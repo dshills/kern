@@ -51,7 +51,7 @@ func Layout(prog *resolve.Program, target string) diag.ShowLayoutResult {
 				continue
 			}
 			li := layout.Of(n)
-			tl := diag.TypeLayout{Name: td.Name, Size: li.Size, Align: li.Align, Fields: []diag.FieldLayout{}}
+			tl := diag.TypeLayout{Name: td.QualName(), Size: li.Size, Align: li.Align, Fields: []diag.FieldLayout{}}
 			switch td.Kind {
 			case resolve.KindStruct:
 				for i, f := range td.Fields {

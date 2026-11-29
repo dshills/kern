@@ -152,7 +152,7 @@ func (l *lowerer) mangle(fd *resolve.FuncDecl, subst map[string]resolve.Type) st
 		sb.WriteString(fd.Module + ".")
 	}
 	if fd.Receiver != nil {
-		sb.WriteString(fd.Receiver.Name + ".")
+		sb.WriteString(fd.Receiver.QualName() + ".")
 	}
 	sb.WriteString(fd.Name)
 	var params []*resolve.TypeParamType

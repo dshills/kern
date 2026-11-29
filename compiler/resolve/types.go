@@ -131,13 +131,13 @@ func (f *Func) String() string {
 }
 func (n *Named) String() string {
 	if len(n.Args) == 0 {
-		return n.Decl.Name
+		return n.Decl.QualName()
 	}
 	parts := make([]string, len(n.Args))
 	for i, a := range n.Args {
 		parts[i] = a.String()
 	}
-	return n.Decl.Name + "[" + strings.Join(parts, ", ") + "]"
+	return n.Decl.QualName() + "[" + strings.Join(parts, ", ") + "]"
 }
 func (t *TypeParamType) String() string { return t.Name }
 

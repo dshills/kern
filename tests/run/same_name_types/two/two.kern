@@ -1,0 +1,31 @@
+module two
+import "one"
+struct Acc { Lo: u8; Hi: u8; Sum: u64; Calls: u64 }
+impl Acc {
+    func Add(edit self, x: u64) { self.Sum = self.Sum + x + x; self.Calls = self.Calls + 1u64 }
+    func Get(view self) -> u64 { return self.Sum * 100u64 + self.Calls }
+}
+func Make() -> Acc { return Acc { Lo: 1u8, Hi: 2u8, Sum: 0u64, Calls: 0u64 } }
+
+struct Tok nocopy { Id: u64; Tag: u64 }
+impl Tok {
+    destructor(edit self) { print_str("two.Tok "); print_u64(self.Id); print_str(" "); print_u64(self.Tag); println() }
+}
+func NewTok(id: u64) -> Tok { return Tok { Id: id, Tag: 7u64 } }
+
+union Kind { One; Two; Three(u64) }
+func Rank(k: Kind) -> u64 {
+    match k {
+        One => { return 10u64 }
+        Two => { return 20u64 }
+        Three(n) => { return 30u64 + n }
+    }
+}
+
+// a type of the other module's name inside this module's: destroying one
+// destroys the other
+struct Node nocopy { Inner: one.Node; Id: u64 }
+impl Node {
+    destructor(edit self) { print_str("two.Node "); print_u64(self.Id); println() }
+}
+func NewNode(id: u64) -> Node { return Node { Inner: one.NewNode(id + 100u64), Id: id } }

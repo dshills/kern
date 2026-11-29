@@ -39,10 +39,13 @@ func (r *resolver) loadStd(name string, stack map[string]bool) *Module {
 		return nil
 	}
 	stack[name] = true
-	f := &source.File{Name: "std/" + name + ".kern", Bytes: b}
-	af, ds := parser.ParseWith(f, parser.Options{AllowBodyless: true})
-	if len(ds) > 0 {
-		panic("std/" + name + " does not parse: " + ds[0].Message)
+	af := r.stdFiles[name]
+	if af == nil {
+		var ds []diag.Diagnostic
+		af, ds = parser.ParseWith(&source.File{Name: "std/" + name + ".kern", Bytes: b}, parser.Options{AllowBodyless: true})
+		if len(ds) > 0 {
+			panic("std/" + name + " does not parse: " + ds[0].Message)
+		}
 	}
 	for _, imp := range af.Imports {
 		if strings.HasPrefix(imp.Path, "std/") {
@@ -104,6 +107,12 @@ type TypeDecl struct {
 	Methods                                 map[string]*FuncDecl    // inherent and interface methods by name
 	Impls                                   map[*InterfaceDecl]bool // interfaces implemented
 	AssertSend, AssertShare, AssertInterior bool
+	// Qualified marks a declaration whose name another module of the
+	// program declares too: it prints with its module (QualName), so that
+	// what is keyed on a type's printed name (a method's lowered name, a
+	// destructor's, an instantiation's, the backend's type and glue names)
+	// tells the two apart. Set when the declaration is made (typeNames).
+	Qualified bool
 	// AssertSendIf and AssertShareIf are the conditions of `unsafe assert
 	// Send for T where P: M, ...`: the asserted marker holds for an
 	// instantiation only when every listed parameter's argument has the
@@ -150,6 +159,15 @@ type FuncDecl struct {
 	AST         *ast.FuncDecl
 	Type        *Func  // function type with receiver as first param when a method
 	File        string // the source file of the declaration (its body is lowered against it)
+}
+
+// QualName is the name a type prints with: its own, or with its module
+// when another module of the program declares a type of that name.
+func (d *TypeDecl) QualName() string {
+	if d.Qualified {
+		return d.Module + "." + d.Name
+	}
+	return d.Name
 }
 
 // ParamDecl is one resolved parameter.
@@ -478,6 +496,12 @@ func ResolveFor(files []*source.File, release bool) *Program {
 			}
 		}
 	}
+	// which type names more than one module declares, before any is made
+	own := map[string][]*ast.File{}
+	for name, mf := range byName {
+		own[name] = mf.mod.Files
+	}
+	r.countTypeNames(own)
 	// embedded std modules the program imports, declarations first
 	for _, name := range sorted {
 		for _, f := range byName[name].mod.Files {
@@ -522,6 +546,116 @@ type resolver struct {
 	pending          []pendingConstraint
 	pendingFFI       []pendingFFI
 	pendingPacked    []pendingPacked
+	// names counts, for each type name, the modules of the program that
+	// declare it (countTypeNames); stdFiles holds the library modules
+	// parsed while counting, which loadStd then uses.
+	names    typeNames
+	stdFiles map[string]*ast.File
+}
+
+// typeNames says which type names more than one module of a program
+// declares: in the prelude, in how many library modules, in how many of
+// the program's own.
+type typeNames struct {
+	core      map[string]bool
+	std, user map[string]int
+}
+
+// qualified reports whether module m's declaration of the type `name`
+// prints with its module. The prelude's never does, so every name a
+// program without a clash sees is the bare one, as before. A library
+// module's does when the prelude or another library module of the program
+// declares the name; one of the program's own does when any other module
+// declares it.
+func (n *typeNames) qualified(m *Module, core *Module, name string) bool {
+	switch {
+	case m == core:
+		return false
+	case m.Std:
+		return n.core[name] || n.std[name] > 1
+	}
+	others := n.std[name] + n.user[name] - 1
+	if n.core[name] {
+		others++
+	}
+	return others > 0
+}
+
+// typeDeclNames lists the struct and union names a file declares.
+func typeDeclNames(f *ast.File) []string {
+	var out []string
+	for _, d := range f.Decls {
+		switch d := d.(type) {
+		case *ast.StructDecl:
+			out = append(out, d.Name)
+		case *ast.UnionDecl:
+			out = append(out, d.Name)
+		}
+	}
+	return out
+}
+
+// countTypeNames fills r.names for a program whose own modules are
+// `user`: the prelude's names, those of every library module the program
+// will load (the modules loadStd reaches from the same imports, parsed
+// here once and kept for it), and the program's own. It runs before any
+// of them is collected, so that a declaration knows from the start
+// whether its name is its own.
+func (r *resolver) countTypeNames(user map[string][]*ast.File) {
+	r.names = typeNames{core: map[string]bool{}, std: map[string]int{}, user: map[string]int{}}
+	r.stdFiles = map[string]*ast.File{}
+	for _, f := range r.core.Files {
+		for _, n := range typeDeclNames(f) {
+			r.names.core[n] = true
+		}
+	}
+	var std func(name string)
+	std = func(name string) {
+		if _, done := r.stdFiles[name]; done {
+			return
+		}
+		b, ok := StdSource(name)
+		if !ok {
+			return
+		}
+		af, ds := parser.ParseWith(&source.File{Name: "std/" + name + ".kern", Bytes: b}, parser.Options{AllowBodyless: true})
+		if len(ds) > 0 {
+			panic("std/" + name + " does not parse: " + ds[0].Message)
+		}
+		r.stdFiles[name] = af
+		seen := map[string]bool{}
+		for _, n := range typeDeclNames(af) {
+			if !seen[n] {
+				seen[n] = true
+				r.names.std[n]++
+			}
+		}
+		for _, imp := range af.Imports {
+			if strings.HasPrefix(imp.Path, "std/") && imp.Path != "std/core" {
+				std(imp.Path[4:])
+			}
+		}
+	}
+	for _, files := range user {
+		seen := map[string]bool{}
+		for _, f := range files {
+			for _, n := range typeDeclNames(f) {
+				if !seen[n] {
+					seen[n] = true
+					r.names.user[n]++
+				}
+			}
+			for _, imp := range f.Imports {
+				// as ResolveFor loads them: a module of the program's own
+				// under a library module's name stands in for it
+				if strings.HasPrefix(imp.Path, "std/") && imp.Path != "std/core" {
+					if _, own := user[imp.Path[4:]]; !own {
+						std(imp.Path[4:])
+					}
+				}
+			}
+		}
+	}
 }
 
 // pendingPacked is an instantiation of a packed generic struct whose fields
@@ -634,12 +768,12 @@ func (r *resolver) collect(m *Module) {
 				if r.dup(m, f.Name, d.Name, d.Pos) {
 					continue
 				}
-				m.Types[d.Name] = &TypeDecl{Kind: KindStruct, Name: d.Name, Module: m.Name, Std: m.Std, Pos: d.Pos, NoCopy: d.NoCopy, Packed: d.Packed, View: d.View, Methods: map[string]*FuncDecl{}, Impls: map[*InterfaceDecl]bool{}, AST: d}
+				m.Types[d.Name] = &TypeDecl{Kind: KindStruct, Name: d.Name, Module: m.Name, Std: m.Std, Qualified: r.names.qualified(m, r.core, d.Name), Pos: d.Pos, NoCopy: d.NoCopy, Packed: d.Packed, View: d.View, Methods: map[string]*FuncDecl{}, Impls: map[*InterfaceDecl]bool{}, AST: d}
 			case *ast.UnionDecl:
 				if r.dup(m, f.Name, d.Name, d.Pos) {
 					continue
 				}
-				m.Types[d.Name] = &TypeDecl{Kind: KindUnion, Name: d.Name, Module: m.Name, Std: m.Std, Pos: d.Pos, Methods: map[string]*FuncDecl{}, Impls: map[*InterfaceDecl]bool{}, AST: d}
+				m.Types[d.Name] = &TypeDecl{Kind: KindUnion, Name: d.Name, Module: m.Name, Std: m.Std, Qualified: r.names.qualified(m, r.core, d.Name), Pos: d.Pos, Methods: map[string]*FuncDecl{}, Impls: map[*InterfaceDecl]bool{}, AST: d}
 			case *ast.InterfaceDecl:
 				if r.dup(m, f.Name, d.Name, d.Pos) {
 					continue

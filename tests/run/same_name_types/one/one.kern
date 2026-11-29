@@ -1,0 +1,27 @@
+module one
+struct Acc { Sum: u64 }
+impl Acc {
+    func Add(edit self, x: u64) { self.Sum = self.Sum + x }
+    func Get(view self) -> u64 { return self.Sum }
+}
+func Make() -> Acc { return Acc { Sum: 0u64 } }
+
+struct Tok nocopy { Id: u64 }
+impl Tok {
+    destructor(edit self) { print_str("one.Tok "); print_u64(self.Id); println() }
+}
+func NewTok(id: u64) -> Tok { return Tok { Id: id } }
+
+union Kind { One; Two }
+func Rank(k: Kind) -> u64 {
+    match k {
+        One => { return 1u64 }
+        Two => { return 2u64 }
+    }
+}
+
+struct Node nocopy { Id: u64 }
+impl Node {
+    destructor(edit self) { print_str("one.Node "); print_u64(self.Id); println() }
+}
+func NewNode(id: u64) -> Node { return Node { Id: id } }

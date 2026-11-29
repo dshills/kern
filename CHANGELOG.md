@@ -12,6 +12,23 @@ Five more examples, written to find flaws, and what they found.
 
 ### Language
 
+- **Two modules' types of one name were one type to the compiler's back
+  half.** A method, a destructor, an instantiation of a generic
+  function or of a container, and the native build's type and glue
+  names were all named after a type's bare name, so with `struct Acc`
+  in two modules of a program the second module's `x.Add(1u64)` ran
+  the first one's `Add`, and on a program whose two types differed in
+  shape the interpreter failed on `==` and clang refused the native
+  build. The same
+  held between a program's type and a library module's of that name
+  (`Span` with `std/regex` imported), and between two library modules
+  (`ErrKind` in `std/io` and `std/regex`). A type name that more than
+  one module of a program declares is now written with its module
+  (`one.Acc`) wherever a type is printed or a function is named after
+  one; every other name is as it was. What changes for such a program:
+  the function and type names of the machine API and of traps
+  (`one.Acc.Add`, `Vec.push[T=one.Acc]`), and the type in a
+  diagnostic's message.
 - **A view of what a lock guards could outlive the lock.** `with g :=
   m.lock() { return g }` was accepted (and the same through a field of
   `g` or a `match` arm's binding inside the `with`), while `return

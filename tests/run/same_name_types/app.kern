@@ -1,0 +1,46 @@
+//! phase: 6
+//! expect: output same_name_types
+// Two modules that each declare types of the same names (Acc, Tok, Kind,
+// Node), with different fields, methods and destructors. Each use must
+// reach its own module's declaration: a method, an instantiation of a
+// generic function and of Vec with each, equality, a match, and the
+// destructors, one type holding the other module's.
+module app
+import "one"
+import "two"
+
+struct Both { X: one.Acc; Y: two.Acc }
+
+func keep[T](v: edit[Vec[T]], x: own T) { v.push(x) }
+
+func main() -> i32 {
+    var x: one.Acc = one.Make()
+    var y: two.Acc = two.Make()
+    x.Add(1u64)
+    y.Add(1u64)
+    print_u64(x.Get()); print_str(" "); print_u64(y.Get()); println()
+
+    var both: Both = Both { X: x, Y: y }
+    both.X.Add(4u64)
+    both.Y.Add(4u64)
+    print_u64(both.X.Get()); print_str(" "); print_u64(both.Y.Get()); println()
+
+    va := Vec[one.Acc].new()
+    vb := Vec[two.Acc].new()
+    keep[one.Acc](va, x)
+    keep[one.Acc](va, both.X)
+    keep[two.Acc](vb, y)
+    keep[two.Acc](vb, both.Y)
+    print_u64(va.get(1usize).Get()); print_str(" "); print_u64(vb.get(1usize).Get()); println()
+    print_bool(x == both.X); print_str(" "); print_bool(y == vb.get(0usize)); println()
+
+    print_u64(one.Rank(one.Kind.Two)); print_str(" "); print_u64(two.Rank(two.Kind.Three(5u64))); println()
+
+    ta := Vec[one.Tok].new()
+    tb := Vec[two.Tok].new()
+    keep[one.Tok](ta, one.NewTok(1u64))
+    keep[two.Tok](tb, two.NewTok(2u64))
+    n := two.NewNode(3u64)
+    print_str("end"); println()
+    return 0i32
+}
