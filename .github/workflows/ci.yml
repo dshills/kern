@@ -16,8 +16,11 @@ jobs:
       fail-fast: false
       matrix:
         # x86-64 and arm64 Linux, arm64 macOS: the native fault handler reads
-        # each platform's signal context its own way (specs/native-trap-loc)
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        # each platform's signal context its own way (specs/native-trap-loc).
+        # Ubuntu is named by release: the install step takes clang 20 from
+        # apt.llvm.org's repository for the runner's release, and there is
+        # none for 26.04, which ubuntu-latest became
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
     env:
       KERN_REQUIRE_QEMU: "1"
     steps:
@@ -72,8 +75,9 @@ jobs:
   # UndefinedBehaviorSanitizer, in the program and in the runtime
   # (specs/runtime RA5).
   sanitize:
-    name: sanitize (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: sanitize (ubuntu-24.04)
+    # the release is named for the reason given at the test matrix
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
