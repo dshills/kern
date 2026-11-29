@@ -503,6 +503,9 @@ func execute(t *testing.T, path string, files []*source.File, h header, ahead *a
 		// FFI fixtures execute natively with their C counterpart (the
 		// interpreter bridge is deferred, docs/reports/phase-2.md); inline
 		// assembly fixtures are native-only by nature
+		if h.cfile != "" {
+			importTraps(t, path, mod)
+		}
 		nativeOnly(t, path, files, h)
 		return
 	}
@@ -766,6 +769,25 @@ func tsanSupported(t *testing.T) bool {
 		tsanProbe.ok = exec.Command(exe).Run() == nil
 	})
 	return tsanProbe.ok
+}
+
+// importTraps runs an FFI fixture in the interpreter, which has no bridge
+// to C: the first call of an imported extern "C" function ends the run with
+// one trap record of kind explicit, as inline assembly does (Rule 6.7).
+func importTraps(t *testing.T, path string, mod *ir.Module) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	if status := interp.New(mod, path, &out, &errb).Run(); status != 134 {
+		t.Fatalf("interpreter: expected trap explicit (status 134) at the imported call, got status %d, stderr %q", status, errb.String())
+	}
+	var rec struct {
+		Trap struct {
+			Kind string `json:"kind"`
+		} `json:"trap"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(errb.Bytes()), &rec); err != nil || rec.Trap.Kind != "explicit" {
+		t.Fatalf("interpreter: expected exactly one trap record of kind explicit, got %q", errb.String())
+	}
 }
 
 // nativeOnly runs an FFI fixture natively against its expected output.

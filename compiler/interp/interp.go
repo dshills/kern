@@ -788,6 +788,21 @@ func (it *Interp) callNamed(name string, args []Value) []Value {
 	return it.call(f, args)
 }
 
+// imported reports whether f is an imported extern "C" function: a
+// declaration without a body, whose code is C's. The interpreter has no
+// bridge to it (docs/reports/phase-2.md), so a call that reaches one traps
+// with kind explicit, as inline assembly does (Rule 6.7); an exported
+// extern "C" function has a body and runs as any other.
+func imported(f *ir.Func) bool { return f.Extern != "" && f.Entry == nil }
+
+// refuseImported traps at pos, the call's position, when the function a
+// function value names is imported.
+func (it *Interp) refuseImported(name string, pos ast.Pos) {
+	if f := it.mod.Func(name); f != nil && imported(f) {
+		it.trap("explicit", pos)
+	}
+}
+
 // frameSize is the activation's stack budget: the §4.1 size of every local
 // plus a fixed cost per value and per frame, so that stack traps are
 // differential with native builds for frames dominated by their locals.
@@ -827,6 +842,11 @@ func (it *Interp) callWith(f *ir.Func, fi *funcInfo, args []Value, span *ast.Pos
 			return fn(it, args, callCtx{pos: f.Pos})
 		}
 		panic(fmt.Sprintf("interp: no intrinsic for %s", f.Name))
+	}
+	if imported(f) {
+		// every call site that has a position traps there before it gets
+		// here; a call that has none reports the declaration
+		it.trap("explicit", f.Pos)
 	}
 	if fi == nil {
 		fi = it.info(f)
@@ -1142,10 +1162,14 @@ func (it *Interp) exec(fr *frame, in ir.Instr) {
 			case ClosureVal:
 				rets = it.callNamed(fv.Name, append(append([]Value(nil), fv.Env...), args...))
 			default:
-				rets = it.callNamed(fv.(FuncVal).Name, args)
+				name := fv.(FuncVal).Name
+				it.refuseImported(name, fr.at(i.Pos))
+				rets = it.callNamed(name, args)
 			}
 		default:
 			switch callee := target.callee; {
+			case callee != nil && imported(callee):
+				it.trap("explicit", fr.at(i.Pos))
 			case callee != nil && callee.Library:
 				// entering (or staying in) the library: traps report this call
 				rets = it.callAt(callee, args, fr.spanAt(&i.Pos))

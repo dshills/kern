@@ -416,6 +416,9 @@ func compileCall(fi *funcInfo, i *ir.Call) op {
 		return func(it *Interp, fr *frame) {
 			store(fr, fn(it, args(fr), callCtx{pos: fr.at(pos), targs: typeArgs}))
 		}
+	case callee != nil && imported(callee):
+		// C's code, which the interpreter cannot call: a trap at the call
+		return func(it *Interp, fr *frame) { it.trap("explicit", fr.at(pos)) }
 	case callee != nil && !callee.Intrinsic:
 		// the arguments go through the thread's buffer: callAt copies them
 		// into the callee's locals first (specs/interp-call-path)

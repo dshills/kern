@@ -606,6 +606,7 @@ func init() {
 			if it.takeFailNextSpawn() || it.takeFailNextAlloc() {
 				return spawnErrValue() // the kern side destroys the own arguments
 			}
+			it.refuseImported(a[0].(FuncVal).Name, c.pos) // a thread cannot run C's code here
 			t := &Thread{done: make(chan struct{})}
 			it.spawned(a[0].(FuncVal).Name, a[1:], func(child *Interp, v Value, tr *Trap) {
 				t.mu.Lock()
@@ -640,6 +641,7 @@ func init() {
 			if it.takeFailNextSpawn() || it.takeFailNextAlloc() {
 				return spawnErrValue()
 			}
+			it.refuseImported(a[0].(FuncVal).Name, c.pos)
 			sc := acc(a[1]).Ref.get().(*Scope)
 			j := &Join{done: make(chan struct{})}
 			sc.Joins = append(sc.Joins, j)
