@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -332,4 +333,245 @@ func TestGateFailures(t *testing.T) {
 	// no manifest and no --baseline
 	inProject(t, map[string]string{"g.kern": gateProgram})
 	one("no manifest", []string{"g.kern"}, "CLI_INVALID_FLAGS", "--baseline=PATH")
+}
+
+func readBaseline(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("kern.gate.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func listing(t *testing.T, dir string) string {
+	t.Helper()
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range es {
+		names = append(names, e.Name())
+	}
+	return strings.Join(names, " ")
+}
+
+// TestGateUpdate is R8: creating a baseline, rewriting it unchanged,
+// changing its roots or its level, and what is refused.
+func TestGateUpdate(t *testing.T) {
+	inProject(t, map[string]string{"kern.mod": `{"entry": "g.kern"}`, "g.kern": gateProgram})
+	// nothing to take roots from
+	code, out, _ := invoke(t, "", "gate", "--update")
+	if ds := response(t, out).Diagnostics; code != 2 || len(ds) != 1 || ds[0].Code != "CLI_INVALID_FLAGS" || !strings.Contains(ds[0].Message, "--root=NAME") {
+		t.Errorf("no baseline and no root: exit %d, %+v", code, ds)
+	}
+	if _, err := os.Stat("kern.gate.json"); err == nil {
+		t.Fatal("a refused update made a baseline")
+	}
+	// creation, with a root named twice
+	code, out, _ = invoke(t, "", "gate", "--update", "--opt=release", "--root=g.hot", "--root=g.cold", "--root=g.hot")
+	if code != 0 {
+		t.Fatalf("creation: exit %d\n%s", code, out)
+	}
+	const want = `{
+  "gate_version": 1,
+  "opt": "release",
+  "roots": [
+    {
+      "name": "g.cold",
+      "label": "unknown",
+      "counts": {"allocations": 0, "bounds_checks": 0, "copies": 0, "unsafe_ops": 0, "foreign_calls": 0, "indirect_calls": 1},
+      "entries": [
+        {"class": "indirect_calls", "function": "g.apply", "text": "f(x)"}
+      ]
+    },
+    {
+      "name": "g.hot",
+      "label": "proven",
+      "counts": {"allocations": 1, "bounds_checks": 1, "copies": 0, "unsafe_ops": 0, "foreign_calls": 0, "indirect_calls": 0},
+      "entries": [
+        {"class": "allocations", "function": "g.helper", "text": "v.push(s)"},
+        {"class": "bounds_checks", "function": "g.helper", "text": "xs[idx[i]]"}
+      ]
+    }
+  ]
+}
+`
+	if got := readBaseline(t); got != want {
+		t.Fatalf("the baseline written:\n%s", got)
+	}
+	// its result is the gate's, the baseline's counts being the counts
+	var resp struct {
+		OK     bool       `json:"ok"`
+		Result GateResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(out), &resp); err != nil || !resp.OK || resp.Result.Opt != "release" || resp.Result.Baseline != "kern.gate.json" || len(resp.Result.Roots) != 2 {
+		t.Fatalf("the update's result: %v\n%s", err, out)
+	}
+	for _, r := range resp.Result.Roots {
+		if r.Counts != r.BaselineCounts {
+			t.Errorf("%s: counts %+v, baseline counts %+v", r.Name, r.Counts, r.BaselineCounts)
+		}
+	}
+	if code, out, _ := invoke(t, "", "gate"); code != 0 {
+		t.Errorf("gate after the update: exit %d\n%s", code, out)
+	}
+	// again, with nothing changed: the same bytes, twice
+	for i := 0; i < 2; i++ {
+		if code, out, _ := invoke(t, "", "gate", "--update"); code != 0 || readBaseline(t) != want {
+			t.Errorf("an update that changes nothing: exit %d\n%s\n%s", code, out, readBaseline(t))
+		}
+	}
+	if got := listing(t, "."); got != "g.kern kern.gate.json kern.mod" {
+		t.Errorf("the directory holds %s", got)
+	}
+	code, out, _ = invoke(t, "", "gate", "--update", "--human")
+	if lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n"); code != 0 || len(lines) != 2 || !strings.HasPrefix(lines[0], "root `g.cold`: unknown; ") || !strings.HasPrefix(lines[1], "root `g.hot`: proven; ") {
+		t.Errorf("--update --human: exit %d\n%s", code, out)
+	}
+	// other roots, the level kept
+	if code, _, _ := invoke(t, "", "gate", "--update", "--root=g.cold"); code != 0 {
+		t.Fatalf("other roots: exit %d", code)
+	}
+	if got := readBaseline(t); !strings.Contains(got, `"opt": "release"`) || strings.Contains(got, "g.hot") || !strings.Contains(got, `"name": "g.cold"`) {
+		t.Errorf("other roots:\n%s", got)
+	}
+	// another level, the roots kept
+	if code, _, _ := invoke(t, "", "gate", "--update", "--opt=debug"); code != 0 {
+		t.Fatalf("another level: exit %d", code)
+	}
+	if got := readBaseline(t); !strings.Contains(got, `"opt": "debug"`) || !strings.Contains(got, `"name": "g.cold"`) {
+		t.Errorf("another level:\n%s", got)
+	}
+	code, out, _ = invoke(t, "", "gate", "--update", "--opt=fast")
+	if ds := response(t, out).Diagnostics; code != 2 || len(ds) != 1 || ds[0].Code != "CLI_INVALID_FLAGS" {
+		t.Errorf("--opt=fast: exit %d, %+v", code, ds)
+	}
+	// nothing is written when a root is not one, or the program has an error
+	before := readBaseline(t)
+	code, out, _ = invoke(t, "", "gate", "--update", "--root=g.nothing", "--root=g.hot")
+	if ds := response(t, out).Diagnostics; code != 2 || len(ds) != 1 || ds[0].Code != "GATE_ROOT_INVALID" {
+		t.Errorf("an invalid root: exit %d, %+v", code, ds)
+	}
+	setProgram(t, strings.Replace(gateProgram, "    v.push(s)\n", "    w := v\n    v.push(s)\n", 1))
+	code, out, _ = invoke(t, "", "gate", "--update")
+	if ds := response(t, out).Diagnostics; code != 2 || len(ds) == 0 || strings.HasPrefix(string(ds[0].Code), "GATE_") {
+		t.Errorf("a program error: exit %d, %+v", code, ds)
+	}
+	if readBaseline(t) != before || listing(t, ".") != "g.kern kern.gate.json kern.mod" {
+		t.Errorf("a refused update changed the baseline or the directory: %s", listing(t, "."))
+	}
+	setProgram(t, gateProgram)
+	// a damaged baseline: read when the roots or the level come from it
+	if err := os.WriteFile("kern.gate.json", []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--update"}, {"--update", "--root=g.hot"}, {"--update", "--opt=debug"}} {
+		code, out, _ := invoke(t, "", append([]string{"gate"}, args...)...)
+		if ds := response(t, out).Diagnostics; code != 2 || len(ds) != 1 || ds[0].Code != "GATE_BASELINE_INVALID" || readBaseline(t) != "{" {
+			t.Errorf("%v on a damaged baseline: exit %d, %+v", args, code, ds)
+		}
+	}
+	// and replaced when both are given
+	if code, out, _ := invoke(t, "", "gate", "--update", "--root=g.hot", "--opt=debug"); code != 0 || !strings.Contains(readBaseline(t), `"name": "g.hot"`) {
+		t.Errorf("replacing a damaged baseline: exit %d\n%s", code, out)
+	}
+	// a first baseline with no --opt is at debug
+	if err := os.Remove("kern.gate.json"); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := invoke(t, "", "gate", "--update", "--root=g.hot"); code != 0 || !strings.Contains(readBaseline(t), `"opt": "debug"`) {
+		t.Errorf("a first baseline with no --opt: exit %d", code)
+	}
+}
+
+// failingWriter is a temporary file whose writes fail.
+type failingWriter struct{ f *os.File }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, fmt.Errorf("the disk is full") }
+func (w failingWriter) Close() error              { return w.f.Close() }
+
+// TestGateUpdateWriteFailures: when the baseline cannot be written the
+// existing one keeps its bytes, nothing else is left beside it, and the
+// command says so (R8).
+func TestGateUpdateWriteFailures(t *testing.T) {
+	gateProject(t, "debug")
+	before := readBaseline(t)
+	run := func(deps gateDeps, args ...string) (int, diag.Response) {
+		t.Helper()
+		var out, errb strings.Builder
+		code := runGate(append([]string{"--update", "--opt=release"}, args...), deps, &out, &errb)
+		return code, response(t, out.String())
+	}
+	unwritable := func(what string, code int, resp diag.Response, file, reason string) {
+		t.Helper()
+		if code != 2 || resp.OK || resp.Result != nil || len(resp.Diagnostics) != 1 {
+			t.Errorf("%s: exit %d, %+v", what, code, resp)
+			return
+		}
+		d := resp.Diagnostics[0]
+		if d.Code != "GATE_BASELINE_UNWRITABLE" || d.Rule != "7.7" || d.File != file || d.Span != (diag.Span{}) || !strings.Contains(d.Message, file) || !strings.Contains(d.Message, reason) {
+			t.Errorf("%s: %+v, want GATE_BASELINE_UNWRITABLE at %s holding %q", what, d, file, reason)
+		}
+	}
+	untouched := func(what string) {
+		t.Helper()
+		if readBaseline(t) != before {
+			t.Errorf("%s: the baseline changed", what)
+		}
+		if got := listing(t, "."); got != "g.kern kern.gate.json kern.mod" {
+			t.Errorf("%s: the directory holds %s", what, got)
+		}
+	}
+	// the rename fails
+	deps := gateDefaults()
+	deps.rename = func(string, string) error { return fmt.Errorf("renaming is refused") }
+	code, resp := run(deps)
+	unwritable("a failed rename", code, resp, "kern.gate.json", "renaming is refused")
+	untouched("a failed rename")
+	// the write fails, after the temporary file exists
+	deps = gateDefaults()
+	create := deps.createTemp
+	made := ""
+	deps.createTemp = func(dir string) (io.WriteCloser, string, error) {
+		w, name, err := create(dir)
+		if err != nil {
+			return nil, "", err
+		}
+		made = name
+		return failingWriter{w.(*os.File)}, name, nil
+	}
+	code, resp = run(deps)
+	unwritable("a failed write", code, resp, "kern.gate.json", "the disk is full")
+	if made == "" {
+		t.Error("a failed write: no temporary file was made, so the test showed nothing")
+	}
+	untouched("a failed write")
+	// a path under something that is not a directory
+	code, resp = run(gateDefaults(), "--root=g.hot", "--baseline=g.kern/kern.gate.json")
+	unwritable("a parent that is a file", code, resp, "g.kern/kern.gate.json", "")
+	untouched("a parent that is a file")
+	// a directory that refuses writes: the one case that is the system's
+	if err := os.Mkdir("locked", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("locked/kern.gate.json", []byte(before), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod("locked", 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod("locked", 0o755) }()
+	if f, err := os.CreateTemp("locked", "probe"); err == nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		t.Log("this user can write to a directory without write permission: that case is skipped")
+		return
+	}
+	code, resp = run(gateDefaults(), "--baseline=locked/kern.gate.json")
+	unwritable("a directory that refuses writes", code, resp, "locked/kern.gate.json", "")
+	if b, _ := os.ReadFile("locked/kern.gate.json"); string(b) != before || listing(t, "locked") != "kern.gate.json" {
+		t.Errorf("a directory that refuses writes: the baseline or the directory changed (%s)", listing(t, "locked"))
+	}
 }
