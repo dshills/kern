@@ -363,6 +363,24 @@ func (c ReachCounts) Count(class string) int {
 	return 0
 }
 
+// Set sets the count of a class.
+func (c *ReachCounts) Set(class string, n int) {
+	switch class {
+	case ClassAllocations:
+		c.Allocations = n
+	case ClassBoundsChecks:
+		c.BoundsChecks = n
+	case ClassCopies:
+		c.Copies = n
+	case ClassUnsafeOps:
+		c.UnsafeOps = n
+	case ClassForeignCalls:
+		c.ForeignCalls = n
+	case ClassIndirectCalls:
+		c.IndirectCalls = n
+	}
+}
+
 // Add counts one entry of a class.
 func (c *ReachCounts) Add(class string) {
 	switch class {

@@ -71,7 +71,9 @@ var Registry = map[Code]Info{
 	"BUDGET_INVALID":  {"7.6", CatLang, 0, "a budget item names an unknown kind, repeats one, or has a suffixed or out-of-range value"},
 	"BUDGET_EXCEEDED": {"7.6", CatLang, 0, "a function has more runtime-checked bounds checks, copies or allocation sites than its budget"},
 	// §7.7 cost gate
-	"GATE_ROOT_INVALID": {"7.7", CatAPI, 0, "a name given as a root of the cost gate is not a live function of the program with a body"},
+	"GATE_ROOT_INVALID":     {"7.7", CatAPI, 0, "a name given as a root of the cost gate is not a live function of the program with a body"},
+	"GATE_REGRESSION":       {"7.7", CatCLI, 0, "a root of the cost gate has more entries of a class than its baseline"},
+	"GATE_BASELINE_INVALID": {"7.7", CatCLI, 0, "the cost gate's baseline file is not a baseline"},
 	// §6 thread-local storage
 	"TLS_INVALID_DECL": {"6.5", CatLang, 2, "thread_local requires a Copy type and a literal or zero() initializer"},
 	// §6 freestanding mode (specs/freestanding-availability)

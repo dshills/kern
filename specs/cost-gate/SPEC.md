@@ -1,8 +1,9 @@
 # Cost gate: what a hot function can reach, recorded and compared in CI
 
-**Version:** 0.2 (2026-11-29; 0.1 the same day, amended when the plan
-was written: R5's `related` holds the new entries of the diagnostic's
-own file). **Scope:** a reach analysis over the
+**Version:** 0.3 (2026-11-29; 0.1 the same day; 0.2 when the plan was
+written: R5's `related` holds the new entries of the diagnostic's own
+file; 0.3 when phase 3 was implemented: §3's example writes a root's
+`counts` on one line, as its text has always said). **Scope:** a reach analysis over the
 lowered module (`compiler/analysis`), one machine-API query
 (`show-reach`), one command (`kern gate`) with a baseline file
 (`kern.gate.json`), the diagnostic registry (`compiler/diag/codes.go`,
@@ -260,8 +261,7 @@ compiler stops seeing.
     {
       "name": "p.hot_checked",
       "label": "proven",
-      "counts": {"allocations": 1, "bounds_checks": 1, "copies": 0,
-                 "unsafe_ops": 0, "foreign_calls": 0, "indirect_calls": 0},
+      "counts": {"allocations": 1, "bounds_checks": 1, "copies": 0, "unsafe_ops": 0, "foreign_calls": 0, "indirect_calls": 0},
       "entries": [
         {"class": "allocations", "function": "p.grow", "text": "v.push(x)"},
         {"class": "bounds_checks", "function": "p.sum_checked", "text": "xs[idx[i]]"}

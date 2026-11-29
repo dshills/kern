@@ -36,6 +36,8 @@ Rule identifiers are `section.bullet` into the specification (`T.n` = spec/types
 | `EDIT_UNRESOLVED_SYMBOL` | 16.2 | edit | 4 | rename_symbol span is not a resolvable declaration |
 | `ENV_HOSTED_ONLY` | 6.8 | lang | 3 | a freestanding program calls a function that needs the hosted runtime |
 | `FFI_UNSUPPORTED_TYPE` | 7.2 | lang | 0 | type not permitted in an extern "C" signature |
+| `GATE_BASELINE_INVALID` | 7.7 | cli | 0 | the cost gate's baseline file is not a baseline |
+| `GATE_REGRESSION` | 7.7 | cli | 0 | a root of the cost gate has more entries of a class than its baseline |
 | `GATE_ROOT_INVALID` | 7.7 | api | 0 | a name given as a root of the cost gate is not a live function of the program with a body |
 | `IMPL_INCOMPLETE` | T.4 | lang | 0 | impl lacks an interface method |
 | `IMPL_SIGNATURE_MISMATCH` | T.4 | lang | 0 | impl method signature differs from the interface |

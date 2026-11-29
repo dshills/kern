@@ -69,6 +69,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if cmd == "debug" {
 		return debugCommand(args[1:], stdout, stderr)
 	}
+	if cmd == "gate" {
+		return gateCommand(args[1:], stdout, stderr)
+	}
 	if cmd == "test" {
 		return testCommand(args[1:], stdout, stderr)
 	}
