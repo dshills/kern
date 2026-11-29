@@ -16,6 +16,7 @@ import (
 // assembly is (Rule 6.7): called by name, through a function value, or as
 // the function of a spawned thread, in both configurations and on both
 // execution paths. What ran before the call has run; nothing after it does.
+// The value of an imported function is made inside unsafe (Rule 7.2).
 func TestImportedExternTraps(t *testing.T) {
 	const decl = "module q\nextern \"C\" func getpid() -> i32\nextern \"C\" func malloc(n: usize) -> RawPtr[u8]\n"
 	cases := []struct {
@@ -39,19 +40,26 @@ func main() -> i32 {
 		{"value", `func call(f: func() -> i32) -> i32 {
     return f()
 }
-func main() -> i32 { return call(getpid) }
+contract { ensures "the process id" }
+func main() -> i32 { unsafe { return call(getpid) } }
 `, 5, ""},
-		{"thread", `func main() -> i32 {
-    match thread.spawn(getpid) {
-        Ok(t) => { return t.join() }
-        Err(e) => { return 1i32 }
+		{"thread", `contract { ensures "the process id" }
+func main() -> i32 {
+    unsafe {
+        match thread.spawn(getpid) {
+            Ok(t) => { return t.join() }
+            Err(e) => { return 1i32 }
+        }
     }
 }
-`, 5, ""},
-		{"scope", `func run() -> Result[i32, SpawnErr] {
+`, 7, ""},
+		{"scope", `contract { ensures "the process id" }
+func run() -> Result[i32, SpawnErr] {
     with s := thread.scope() {
-        j := s.spawn(getpid)?
-        return Ok(j.get())
+        unsafe {
+            j := s.spawn(getpid)?
+            return Ok(j.get())
+        }
     }
 }
 func main() -> i32 {
@@ -60,7 +68,7 @@ func main() -> i32 {
         Err(e) => { return 1i32 }
     }
 }
-`, 6, ""},
+`, 8, ""},
 	}
 	dir := t.TempDir()
 	for _, c := range cases {

@@ -212,8 +212,15 @@ func (c *fnCtx) expr(sc *scope, e ast.Expr, want Type) Type {
 // valueFunc reports whether f can be a function value. A function the
 // runtime provides has no body to refer to: a call of it is compiled in
 // place, so as a value it is refused (it was accepted, and failed in both
-// engines).
+// engines). An imported extern "C" function is a value only inside
+// unsafe: whoever holds the value calls C's code with no unsafe of its
+// own, so the obligation of rule 7.2 is taken where the value is made.
 func (c *fnCtx) valueFunc(f *FuncDecl, pos ast.Pos, name string) bool {
+	if f.Extern != "" && (f.AST == nil || f.AST.Body == nil) && c.unsafe == 0 {
+		// reported, and still a value of its type: one diagnostic, with
+		// nothing after it failing for want of a type
+		c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", pos, "using extern function %s as a function value requires unsafe", name)
+	}
 	if !f.Intrinsic {
 		return true
 	}

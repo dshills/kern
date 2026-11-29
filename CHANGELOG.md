@@ -74,6 +74,14 @@ Five more examples, written to find flaws, and what they found.
   and then failed with an internal error in most runs: the checker and
   the lowering found the variable by position and name across the whole
   program and took the other file's.
+- **An imported `extern "C"` function could be called from safe code
+  through a function value.** Calling one needs `unsafe` (Rule 7.2), but
+  passing it as an argument, storing it or spawning it did not, and
+  whoever held the value called C's code with no `unsafe` anywhere. Using
+  one as a function value is an unsafe operation now
+  (`UNSAFE_OP_OUTSIDE_UNSAFE`). A program that did this no longer
+  compiles; make the value inside `unsafe`, in a function whose contract
+  covers the later calls.
 
 ### Library
 
@@ -146,6 +154,11 @@ Five more examples, written to find flaws, and what they found.
 
 ### Tooling
 
+- `kern run` and `kern test` ended with a Go panic when the program
+  called an imported `extern "C"` function, which the interpreter has no
+  bridge to. The call is a trap of kind `explicit` at its location now,
+  as inline assembly is; an exported `extern "C"` function runs as
+  before.
 - `kern run`, `kern test` and every command but `kern lsp` let Go's heap
   reach 64 MiB before a collection starts (nothing changes above that,
   and `GOGC` or `GOMEMLIMIT` in the environment is obeyed as before).

@@ -1,0 +1,11 @@
+//! expect: reject UNSAFE_OP_OUTSIDE_UNSAFE rule=6.4
+//! twin: extern_value_outside_unsafe_ok
+// An imported extern "C" function as a function value: whoever holds the
+// value calls C's code with no unsafe of its own, so making the value is
+// the unsafe operation (Rule 7.2).
+module m
+extern "C" func c_abs(v: i32) -> i32
+func apply(g: func(i32) -> i32, v: i32) -> i32 { return g(v) }
+func f(v: i32) -> i32 {
+    return apply(c_abs, v)   // UNSAFE_OP_OUTSIDE_UNSAFE
+}
