@@ -265,3 +265,213 @@ func TestReachAmbiguousRoot(t *testing.T) {
 		t.Errorf("fault %d, want %d", fault, analysis.RootAmbiguous)
 	}
 }
+
+// reachBuilt is a program built for the reach analysis at a level: the
+// call structure of the debug build and the show module of the level.
+type reachBuilt struct {
+	cs   *analysis.CallStructure
+	show budgetProgram
+}
+
+func buildReach(t *testing.T, files map[string]string, level string) reachBuilt {
+	t.Helper()
+	plain := buildBudgeted(t, files, "debug")
+	show := plain
+	if level != "debug" {
+		show = buildBudgeted(t, files, level)
+	}
+	return reachBuilt{analysis.NewCallStructure(plain.prog, plain.mod), show}
+}
+
+func (b reachBuilt) entries(t *testing.T, root string) (*analysis.Reach, []diag.ReachEntry) {
+	t.Helper()
+	r, fault := b.cs.Reach(root)
+	if fault != analysis.RootOK {
+		t.Fatalf("root %s: fault %d", root, fault)
+	}
+	return r, b.cs.Entries(r, b.show.mod, "", b.show.srcs)
+}
+
+// assertAgrees is R4: for each root, the entries of the three counted
+// classes are exactly the entries of the three show queries, at the same
+// level, whose location belongs to the reach.
+func assertAgrees(t *testing.T, name string, files map[string]string, roots []string) {
+	t.Helper()
+	for _, level := range []string{"debug", "release"} {
+		b := buildReach(t, files, level)
+		for _, root := range roots {
+			r, es := b.entries(t, root)
+			got := map[string]map[diag.Loc]bool{diag.ClassAllocations: {}, diag.ClassBoundsChecks: {}, diag.ClassCopies: {}}
+			for _, e := range es {
+				if set, counted := got[e.Class]; counted {
+					if set[e.Loc] {
+						t.Errorf("%s %s %s: %s entry at %v twice", name, level, root, e.Class, e.Loc)
+					}
+					set[e.Loc] = true
+				}
+			}
+			want := map[string]map[diag.Loc]bool{diag.ClassAllocations: {}, diag.ClassBoundsChecks: {}, diag.ClassCopies: {}}
+			in := func(class string, l diag.Loc) {
+				if _, ok := r.Function(l); ok {
+					want[class][l] = true
+				}
+			}
+			for _, s := range analysis.Allocations(b.show.mod).Sites {
+				in(diag.ClassAllocations, s.Loc)
+			}
+			for _, c := range analysis.BoundsChecks(b.show.mod).Checks {
+				if c.Kind == diag.CheckBounds && c.Label == diag.LabelRuntimeChecked {
+					in(diag.ClassBoundsChecks, c.Loc)
+				}
+			}
+			for _, c := range analysis.Copies(b.show.mod, "").Copies {
+				in(diag.ClassCopies, c.Loc)
+			}
+			for class := range want {
+				if len(got[class]) != len(want[class]) {
+					t.Errorf("%s %s %s: %d %s entries, the query has %d in the reach", name, level, root, len(got[class]), class, len(want[class]))
+				}
+				for l := range want[class] {
+					if !got[class][l] {
+						t.Errorf("%s %s %s: the %s entry at %v is missing", name, level, root, class, l)
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestReachAgreesWithQueries is R4 over every program of testdata/reach.
+func TestReachAgreesWithQueries(t *testing.T) {
+	for _, c := range reachCases(t) {
+		if c.name == "intest" {
+			continue // the commands load no test file; its root is in TestReach
+		}
+		assertAgrees(t, c.name, c.files, sortedKeys(c.roots))
+	}
+}
+
+const reachCosts = `module rc
+extern "C" func malloc(n: usize) -> RawPtr[u8]
+extern "C" func getpid() -> i32
+struct Page { id: u64; data: [8]u64 }
+struct Pair { a: u64; b: u64 }
+union E { Bad }
+func fill(p: out Page) -> Result[(), E] {
+    p.id = 3u64
+    p.data = zero()
+    return Ok(())
+}
+func boxed() -> Result[u64, E] {
+    b := Box[Page].new_with(fill)?
+    with g := b.get() {
+        return Ok(g.id)
+    }
+}
+func checked(xs: view[]u64, i: usize, v: edit[Vec[u64]]) -> u64 {
+    v.push(1u64)
+    return xs[i]
+}
+func copies(p: view[Pair]) -> u64 {
+    q := p
+    return q.a + q.b
+}
+contract { requires "p points at n values" }
+func raw(p: RawPtr[u64], n: usize) -> u64 {
+    unsafe {
+        q := malloc(n)
+        return ptr_load(ptr_offset(p, 0isize))
+    }
+}
+contract { requires "the C library is linked" }
+func value() -> i32 {
+    var f: func() -> i32
+    unsafe { f = getpid }
+    return f()
+}
+func plain(x: u64) -> u64 { return x + 1u64 }
+contract { requires "nothing: the raw path gets a null pointer and no values" }
+func main() -> i32 {
+    v := Vec[u64].new()
+    xs := [1u64, 2u64]
+    pr := Pair { a: 1u64, b: 2u64 }
+    var r: u64
+    unsafe { r = raw(ptr_null[u64](), 0usize) }
+    match boxed() {
+        Ok(n) => { r = r + n }
+        Err(e) => { }
+    }
+    print_u64(checked(xs, 1usize, v) + copies(pr) + r + plain(1u64) + u64(value()))
+    println()
+    return 0i32
+}
+`
+
+// TestReachEntries checks each class and the label on one program
+// (§2.4, §2.5), at both levels.
+func TestReachEntries(t *testing.T) {
+	files := map[string]string{"rc.kern": reachCosts}
+	type want struct {
+		label  diag.Label
+		counts diag.ReachCounts
+		texts  []string // class:text of every entry, in order
+	}
+	wants := map[string]want{
+		"rc.plain":   {diag.LabelProven, diag.ReachCounts{}, nil},
+		"rc.checked": {diag.LabelProven, diag.ReachCounts{Allocations: 1, BoundsChecks: 1}, []string{"allocations:v.push(1u64)", "bounds_checks:xs[i]"}},
+		"rc.copies":  {diag.LabelProven, diag.ReachCounts{Copies: 1}, []string{"copies:p"}},
+		// the two pointer operations are one inside the other: two entries
+		"rc.raw": {diag.LabelAssumedUnsafe, diag.ReachCounts{UnsafeOps: 2, ForeignCalls: 1}, []string{"unsafe_ops:ptr_load(ptr_offset(p, 0isize))", "unsafe_ops:ptr_offset(p, 0isize)", "foreign_calls:malloc(n)"}},
+		// a foreign function taken as a value is an unsafe operation, and
+		// the call through the value a call through a function value
+		"rc.value": {diag.LabelUnknown, diag.ReachCounts{UnsafeOps: 1, IndirectCalls: 1}, []string{"unsafe_ops:getpid", "indirect_calls:f()"}},
+		// a library function that runs an initializer, counted at the
+		// user-level call; and its own allocation, likewise
+		"rc.boxed": {diag.LabelUnknown, diag.ReachCounts{Allocations: 1, IndirectCalls: 1}, []string{"allocations:Box[Page].new_with(fill)", "indirect_calls:Box[Page].new_with(fill)"}},
+	}
+	for _, level := range []string{"debug", "release"} {
+		b := buildReach(t, files, level)
+		for _, root := range sortedKeys(wants) {
+			w := wants[root]
+			if level == "release" && root == "rc.checked" {
+				// the first three classes are the level's: main calls
+				// checked with a constant index into an array of two, and
+				// the copy inlined there is proven
+				w.counts.BoundsChecks = 0
+				w.texts = []string{"allocations:v.push(1u64)"}
+			}
+			_, es := b.entries(t, root)
+			counts := analysis.ReachCounts(es)
+			if counts != w.counts || analysis.ReachLabel(counts) != w.label {
+				t.Errorf("%s %s: %s with %+v, want %s with %+v", level, root, analysis.ReachLabel(counts), counts, w.label, w.counts)
+			}
+			var texts []string
+			for _, e := range es {
+				texts = append(texts, e.Class+":"+e.Text)
+			}
+			if strings.Join(texts, " | ") != strings.Join(w.texts, " | ") {
+				t.Errorf("%s %s: entries\n got %v\nwant %v", level, root, texts, w.texts)
+			}
+		}
+	}
+	assertAgrees(t, "costs", files, sortedKeys(wants))
+}
+
+// TestReachUnsafeInImportedModule: an unsafe operation in a module the
+// root's module imports is an entry, in that module's file.
+func TestReachUnsafeInImportedModule(t *testing.T) {
+	files := map[string]string{
+		"app.kern":     "module app\nimport \"lib\"\nfunc hot() -> u64 { return lib.Peek() }\nfunc main() -> i32 {\n    print_u64(hot())\n    println()\n    return 0i32\n}\n",
+		"lib/lib.kern": "module lib\ncontract { ensures \"the address of nothing\" }\nfunc Peek() -> u64 {\n    unsafe { return u64(ptr_addr(ptr_null[u64]())) }\n}\n",
+	}
+	b := buildReach(t, files, "debug")
+	_, es := b.entries(t, "app.hot")
+	if len(es) != 2 {
+		t.Fatalf("%d entries, want 2: %+v", len(es), es)
+	}
+	for _, e := range es {
+		if e.Class != diag.ClassUnsafeOps || e.Loc.File != "lib/lib.kern" || e.Function != "lib.Peek" || e.Label != diag.LabelAssumedUnsafe {
+			t.Errorf("entry %+v", e)
+		}
+	}
+}

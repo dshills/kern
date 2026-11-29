@@ -8,15 +8,30 @@ import (
 )
 
 // SchemaVersion is the machine-API schema version this compiler speaks (spec §16).
-const SchemaVersion = "0.5"
+const SchemaVersion = "0.6"
 
 // Accepted lists the request schema versions the compiler answers: the
-// newest (SchemaVersion), whose show-bounds-checks entries carry reason
-// and hint (specs/unproven-reasons); 0.4, answered without them, whose
+// newest (SchemaVersion), which adds the show-reach command and the
+// request's roots (specs/cost-gate) and changes no other shape; 0.5,
+// whose show-bounds-checks entries carry reason and hint
+// (specs/unproven-reasons); 0.4, answered without them, whose
 // show-effects entries carry trap_kinds (specs/effect-trap-kinds); 0.3,
 // answered also without trap_kinds; and 0.2, answered also without the
 // diagnostics' messages (specs/diag-message/SPEC.md F4).
-var Accepted = []string{"0.2", "0.3", "0.4", SchemaVersion}
+var Accepted = []string{"0.2", "0.3", "0.4", "0.5", SchemaVersion}
+
+// Before04 and Before05 report whether a wire version is older than the
+// one that added a show-effects entry's trap_kinds, and a
+// show-bounds-checks entry's reason and hint. They name the versions, so
+// that a newer version does not change what an older one is answered.
+func Before04(version string) bool { return version == "0.2" || version == "0.3" }
+
+// Before05 is Before04 for schema_version 0.5.
+func Before05(version string) bool { return Before04(version) || version == "0.4" }
+
+// Before06 reports whether a wire version is older than the one that
+// added the show-reach command.
+func Before06(version string) bool { return Before05(version) || version == "0.5" }
 
 // Supported reports whether a request's schema_version is answered.
 func Supported(v string) bool {
@@ -119,10 +134,10 @@ func Write(w io.Writer, r Response) error { return WriteAt(w, SchemaVersion, r) 
 // and its result are left as they are: what changes is copied.
 func WriteAt(w io.Writer, version string, r Response) error {
 	r.SchemaVersion = version
-	if version == "0.2" || version == "0.3" {
+	if Before04(version) {
 		r.Result = effectsBefore04(r.Result)
 	}
-	if version != SchemaVersion {
+	if Before05(version) {
 		r.Result = boundsBefore05(r.Result)
 	}
 	ds := make([]Diagnostic, len(r.Diagnostics))

@@ -244,6 +244,21 @@ type Program struct {
 	// Sources are the program's own files as given, by name, for the line
 	// tables a trap's line and column come from (specs/runtime RE1).
 	Sources []*source.File
+	// UnsafeUses are the unsafe operations of Rule 6.4 that the program's
+	// own source holds, each once: the places where the checker reports
+	// UNSAFE_OP_OUTSIDE_UNSAFE when they stand outside `unsafe`, recorded
+	// wherever they stand (specs/cost-gate/SPEC.md §2.4).
+	UnsafeUses []UnsafeUse
+}
+
+// UnsafeUse is one unsafe operation in the program's source: a call of
+// an imported extern "C" function (Foreign), or any other operation of
+// Rule 6.4 (a call of an enumerated unsafe operation, a field of a packed
+// struct, an imported extern "C" function used as a value).
+type UnsafeUse struct {
+	File    string
+	Pos     ast.Pos
+	Foreign bool
 }
 
 // Info records per-node resolution results.
@@ -551,6 +566,26 @@ type resolver struct {
 	// parsed while counting, which loadStd then uses.
 	names    typeNames
 	stdFiles map[string]*ast.File
+	// unsafeSeen guards Program.UnsafeUses against a body checked twice
+	unsafeSeen map[UnsafeUse]bool
+}
+
+// unsafeUse records an unsafe operation of the program's own source,
+// one a place and kind: a body checked twice, or two reasons for one
+// expression to be unsafe, are one use.
+func (c *fnCtx) unsafeUse(pos ast.Pos, foreign bool) {
+	if c.m == nil || c.m.Std {
+		return
+	}
+	u := UnsafeUse{File: c.file, Pos: pos, Foreign: foreign}
+	if c.r.unsafeSeen == nil {
+		c.r.unsafeSeen = map[UnsafeUse]bool{}
+	}
+	if c.r.unsafeSeen[u] {
+		return
+	}
+	c.r.unsafeSeen[u] = true
+	c.r.prog.UnsafeUses = append(c.r.prog.UnsafeUses, u)
 }
 
 // typeNames says which type names more than one module of a program

@@ -20,7 +20,7 @@ import (
 var phase2Commands = map[string]bool{
 	"check": true, "format": true, "emit-ir": true, "explain-ownership": true,
 	"show-layout": true, "show-copies": true, "show-allocations": true, "show-bounds-checks": true, "emit-asm": true,
-	"show-effects": true, "apply-structured-edit": true,
+	"show-effects": true, "apply-structured-edit": true, "show-reach": true,
 }
 
 type command func(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int
@@ -34,6 +34,67 @@ var analysisCommands = map[string]command{
 	"emit-asm":              emitAsm,
 	"show-effects":          showEffects,
 	"apply-structured-edit": applyStructuredEdit,
+	"show-reach":            showReach,
+}
+
+// reachProgram is a program built for the reach analysis (spec §7.7): its
+// call structure, read from the module lowered at debug, where no function
+// is inlined or removed, and the show module the three counted queries
+// report on at the command's level (the same module at debug).
+type reachProgram struct {
+	cs   *analysis.CallStructure
+	show *ir.Module
+}
+
+// buildReach builds srcs for the reach analysis at a level. Diagnostics
+// are the program's own errors.
+func buildReach(srcs []*source.File, level string) (*reachProgram, []diag.Diagnostic, error) {
+	prog, plain, ds, err := buildProg(srcs, "debug", opt.OptionsFor("debug"))
+	if err != nil || len(ds) > 0 {
+		return nil, ds, err
+	}
+	show := plain
+	if level != "debug" {
+		show, ds, err = Build(srcs, level)
+		if err != nil || len(ds) > 0 {
+			return nil, ds, err
+		}
+	}
+	return &reachProgram{cs: analysis.NewCallStructure(prog, plain), show: show}, nil, nil
+}
+
+// reaches computes the reach of every named root, or one
+// GATE_ROOT_INVALID for each name that is not one, located at file.
+func (p *reachProgram) reaches(file string, roots []string) ([]*analysis.Reach, []diag.Diagnostic) {
+	var out []*analysis.Reach
+	var ds []diag.Diagnostic
+	for _, name := range roots {
+		r, fault := p.cs.Reach(name)
+		if fault != analysis.RootOK {
+			ds = append(ds, diag.New("GATE_ROOT_INVALID", file, diag.Span{}, "`%s` is not a root: %s", name, fault.Reason()))
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, ds
+}
+
+// showReach answers show-reach (spec §7.7). Its errors come in stages, a
+// later one only when the earlier found nothing: the request's (no
+// roots), the program's, the roots'.
+func showReach(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
+	p, ds, err := buildReach(srcs, cliOpt)
+	if err != nil {
+		return internal(req, wire, err, stdout, stderr)
+	}
+	if len(ds) > 0 {
+		return respond(stdout, wire, nil, ds)
+	}
+	rs, ds := p.reaches(req.Files[0], req.Roots)
+	if len(ds) > 0 {
+		return respond(stdout, wire, nil, ds)
+	}
+	return respond(stdout, wire, p.cs.ShowReach(rs, p.show, req.Target, srcs), nil)
 }
 
 // respond writes a success response, or the diagnostics with exit 2, at
@@ -105,7 +166,7 @@ func showBoundsChecks(req Request, wire string, srcs []*source.File, stdout, std
 // (specs/unproven-reasons R3); an older version's request never
 // classifies (R5).
 func showBoundsChecksWith(classify analysis.Classifier, req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
-	if wire != diag.SchemaVersion {
+	if diag.Before05(wire) {
 		mod, ds, err := Build(srcs, cliOpt)
 		if err != nil {
 			return internal(req, wire, err, stdout, stderr)

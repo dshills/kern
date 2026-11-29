@@ -32,7 +32,7 @@ const (
 // Labels lists the five labels in §16 order.
 var Labels = []Label{LabelProven, LabelRuntimeChecked, LabelAssumedUnsafe, LabelEstimated, LabelUnknown}
 
-// Commands lists the eleven §7 machine-API commands in §7 order.
+// Commands lists the twelve §7 machine-API commands in §7 order.
 var Commands = []string{
 	"check",
 	"format",
@@ -42,6 +42,7 @@ var Commands = []string{
 	"show-copies",
 	"show-effects",
 	"show-bounds-checks",
+	"show-reach",
 	"emit-ir",
 	"emit-asm",
 	"apply-structured-edit",
@@ -72,6 +73,9 @@ type Request struct {
 	Target        string          `json:"target,omitempty"`
 	Span          *RequestSpan    `json:"span,omitempty"`
 	Edit          *StructuredEdit `json:"edit,omitempty"`
+	// Roots names the functions show-reach reports on (rule 7.7); it is
+	// required by show-reach and ignored by every other command.
+	Roots []string `json:"roots,omitempty"`
 }
 
 // StructuredEdit is the §16 structured edit: the edit of an
@@ -292,6 +296,91 @@ const (
 	CheckOverflow   = "overflow"
 )
 
+// ShowReachResult is the result of show-reach (rule 7.7): one entry per
+// requested root, in request order.
+type ShowReachResult struct {
+	Roots []ReachRoot `json:"roots"`
+}
+
+// ReachRoot is what one root can reach: the declarations that hold its
+// code, and the places of six classes in them.
+type ReachRoot struct {
+	Name      string       `json:"name"`
+	Label     Label        `json:"label"`
+	Functions []string     `json:"functions"`
+	Counts    ReachCounts  `json:"counts"`
+	Entries   []ReachEntry `json:"entries"`
+}
+
+// ReachCounts is the number of a root's entries of each class.
+type ReachCounts struct {
+	Allocations   int `json:"allocations"`
+	BoundsChecks  int `json:"bounds_checks"`
+	Copies        int `json:"copies"`
+	UnsafeOps     int `json:"unsafe_ops"`
+	ForeignCalls  int `json:"foreign_calls"`
+	IndirectCalls int `json:"indirect_calls"`
+}
+
+// ReachEntry is one place of a class in what a root can reach.
+type ReachEntry struct {
+	Class    string `json:"class"`
+	Loc      Loc    `json:"loc"`
+	Function string `json:"function"`
+	Text     string `json:"text"`
+	Label    Label  `json:"label"`
+}
+
+// The six classes of a reach's entries, in rule 7.7's order.
+const (
+	ClassAllocations   = "allocations"
+	ClassBoundsChecks  = "bounds_checks"
+	ClassCopies        = "copies"
+	ClassUnsafeOps     = "unsafe_ops"
+	ClassForeignCalls  = "foreign_calls"
+	ClassIndirectCalls = "indirect_calls"
+)
+
+// ReachClasses lists the six classes in rule 7.7's order.
+var ReachClasses = []string{ClassAllocations, ClassBoundsChecks, ClassCopies, ClassUnsafeOps, ClassForeignCalls, ClassIndirectCalls}
+
+// Count returns the count of a class, and Add counts one entry of it.
+func (c ReachCounts) Count(class string) int {
+	switch class {
+	case ClassAllocations:
+		return c.Allocations
+	case ClassBoundsChecks:
+		return c.BoundsChecks
+	case ClassCopies:
+		return c.Copies
+	case ClassUnsafeOps:
+		return c.UnsafeOps
+	case ClassForeignCalls:
+		return c.ForeignCalls
+	case ClassIndirectCalls:
+		return c.IndirectCalls
+	}
+	return 0
+}
+
+// Add counts one entry of a class.
+func (c *ReachCounts) Add(class string) {
+	switch class {
+	case ClassAllocations:
+		c.Allocations++
+	case ClassBoundsChecks:
+		c.BoundsChecks++
+	case ClassCopies:
+		c.Copies++
+	case ClassUnsafeOps:
+		c.UnsafeOps++
+	case ClassForeignCalls:
+		c.ForeignCalls++
+	case ClassIndirectCalls:
+		c.IndirectCalls++
+	}
+}
+
 // EmitIRResult is the result of emit-ir.
 type EmitIRResult struct {
 	IR string `json:"ir"`
@@ -326,6 +415,7 @@ var ResultTypes = map[string]reflect.Type{
 	"show-copies":           reflect.TypeFor[ShowCopiesResult](),
 	"show-effects":          reflect.TypeFor[ShowEffectsResult](),
 	"show-bounds-checks":    reflect.TypeFor[ShowBoundsChecksResult](),
+	"show-reach":            reflect.TypeFor[ShowReachResult](),
 	"emit-ir":               reflect.TypeFor[EmitIRResult](),
 	"emit-asm":              reflect.TypeFor[EmitAsmResult](),
 	"apply-structured-edit": reflect.TypeFor[ApplyEditResult](),
@@ -343,12 +433,14 @@ var Notes = map[string]string{
 	"show-copies":           "Every copy for the request target.",
 	"show-effects":          "Effects are transitive over statically resolved callees. `true` means the effect is possible; `false` means the compiler proved it impossible and is only emitted with label `proven`. A call through a function pointer or into FFI makes every effect `true` with label `unknown` (FFI: `assumed-unsafe`).",
 	"show-bounds-checks":    "Every `check_*` instruction of the IR, kept or replaced by a recorded proof fact. One entry per source location and kind: the IR occurrences of a location (generic instantiations, the copies the release inliner makes in each caller, and the retained callee while it is still reachable) are aggregated, and the entry is `proven` with the first proven occurrence's `proven_by` only when every occurrence is proven, `runtime-checked` otherwise. The result is computed for the `--opt` level the command runs with: `release` inlines small helpers into their callers before the proof pass, `debug` keeps every call. `show-copies` and `show-allocations` likewise report a location once however many occurrences it has.",
+	"show-reach":            "From schema_version 0.6 (`API_UNKNOWN_COMMAND` at an older one). For each root, what it can reach in the program lowered at `debug`, where no function is inlined or removed: statically resolved callees, the destructors of what is dropped, the functions whose value is created, and for a call through a function value every function the program creates a value of with that signature (rule 7.7). `functions` names the declarations that hold that code. `entries` are the places in it of six classes: `allocations`, `bounds_checks` (runtime-checked only) and `copies` are the entries of the three show queries at the command's `--opt` level whose location lies in it; `unsafe_ops`, `foreign_calls` and `indirect_calls` are the unsafe operations of rule 6.4, the calls of imported `extern \"C\"` functions and the calls through a function value in it (a call of a library function that makes one counts at the user-level call). `label` is `unknown` when there is an `indirect_calls` entry, else `assumed-unsafe` when there is an `unsafe_ops` or `foreign_calls` entry, else `proven`: the counts then cover every such place the root can reach. A name that is not a root is `GATE_ROOT_INVALID`.",
 	"emit-ir":               "Textual semantic IR for the request files. Proven by construction; no `label`.",
 	"emit-asm":              "Native assembly for the request target. Proven by construction; no `label`.",
 	"apply-structured-edit": "The new source of every changed file plus the diagnostics of a `check` on the result. Coordinate, overlap and symbol failures are atomic and set `ok=false` with one `EDIT_OVERLAP`, `EDIT_UNRESOLVED_SYMBOL` or `EDIT_INVALID_SPAN` diagnostic naming the offending op by `op_index`. Once the ops are applied the edit has succeeded (`ok=true`, `applied` = number of ops) even if the result does not parse or does not check. Proven by construction; no `label`.",
 
-	"Request.schema_version":    "`\"0.5\"`, `\"0.4\"`, `\"0.3\"` or `\"0.2\"`, answered at that version; anything else is `API_UNSUPPORTED_SCHEMA`, answered at 0.5.",
-	"Request.command":           "One of the eleven commands.",
+	"Request.schema_version":    "`\"0.6\"`, `\"0.5\"`, `\"0.4\"`, `\"0.3\"` or `\"0.2\"`, answered at that version; anything else is `API_UNSUPPORTED_SCHEMA`, answered at 0.6.",
+	"Request.roots":             "The functions `show-reach` reports on, each named as `show-effects` names it at `--opt=debug` without a specialization suffix (`p.hot`, `Acc.add`). Required by `show-reach`, with at least one name (`API_MALFORMED_REQUEST` otherwise), and ignored by every other command.",
+	"Request.command":           "One of the twelve commands.",
 	"Request.files":             "Source file paths; an empty array is `API_NO_FILES`, an unreadable file `API_FILE_NOT_FOUND`.",
 	"Request.target":            "LLVM-style target triple; when absent, the host target is used. Every result is computed for that target.",
 	"Request.span":              "Names one of `files`. Required by `explain-ownership` (`API_MISSING_SPAN` otherwise) and ignored, never validated, by every other command.",

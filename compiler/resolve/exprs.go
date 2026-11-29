@@ -216,10 +216,13 @@ func (c *fnCtx) expr(sc *scope, e ast.Expr, want Type) Type {
 // unsafe: whoever holds the value calls C's code with no unsafe of its
 // own, so the obligation of rule 7.2 is taken where the value is made.
 func (c *fnCtx) valueFunc(f *FuncDecl, pos ast.Pos, name string) bool {
-	if f.Extern != "" && (f.AST == nil || f.AST.Body == nil) && c.unsafe == 0 {
-		// reported, and still a value of its type: one diagnostic, with
-		// nothing after it failing for want of a type
-		c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", pos, "using extern function %s as a function value requires unsafe", name)
+	if f.Extern != "" && (f.AST == nil || f.AST.Body == nil) {
+		c.unsafeUse(pos, false)
+		if c.unsafe == 0 {
+			// reported, and still a value of its type: one diagnostic, with
+			// nothing after it failing for want of a type
+			c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", pos, "using extern function %s as a function value requires unsafe", name)
+		}
 	}
 	if !f.Intrinsic {
 		return true
@@ -475,8 +478,11 @@ func (c *fnCtx) field(sc *scope, x *ast.FieldExpr) Type { return c.fieldWant(sc,
 // unaligned access and requires unsafe (rule 6.7), on every path.
 func (c *fnCtx) fieldWant(sc *scope, x *ast.FieldExpr, want Type) Type {
 	t := c.fieldWant1(sc, x, want)
-	if n, ok := valueOf(c.r.prog.Info.Types[x.X]).(*Named); ok && n.Decl.Packed && c.unsafe == 0 {
-		c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", x.Pos, "field access on packed struct %s requires unsafe", n.Decl.Name)
+	if n, ok := valueOf(c.r.prog.Info.Types[x.X]).(*Named); ok && n.Decl.Packed {
+		c.unsafeUse(x.Pos, false)
+		if c.unsafe == 0 {
+			c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", x.Pos, "field access on packed struct %s requires unsafe", n.Decl.Name)
+		}
 	}
 	return t
 }

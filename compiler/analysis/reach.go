@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/ir"
 	"github.com/dshills/kern/compiler/resolve"
+	"github.com/dshills/kern/compiler/source"
 )
 
 // RootFault says why a name is not a valid root of the cost gate
@@ -25,6 +27,26 @@ const (
 	RootInTest              // it is in a test file
 	RootNotLive             // nothing the program runs reaches it
 )
+
+// Reason says, for a name that is not a root, which condition of §2.1
+// fails (R2's message).
+func (f RootFault) Reason() string {
+	switch f {
+	case RootNone:
+		return "no function has that name"
+	case RootLibrary:
+		return "it is a function of the standard library"
+	case RootAmbiguous:
+		return "more than one declaration has that name"
+	case RootNoBody:
+		return "its declaration has no body"
+	case RootInTest:
+		return "it is declared in a test file"
+	case RootNotLive:
+		return "it is not live: nothing the program runs reaches it"
+	}
+	return ""
+}
 
 // Extent is the source a member of a reach is written in (§2.3): a
 // closure's expression, or a function's or destructor's declaration.
@@ -98,9 +120,14 @@ type creation struct {
 // program's declarations: what Reach needs for any root. It is built
 // once for a program.
 type CallStructure struct {
+	prog   *resolve.Program
 	mod    *ir.Module
 	decls  []*reachDecl
 	byName map[string][]*reachDecl
+	// summaries are the plain module's effect summaries: a library
+	// function's label says whether it calls through a function value
+	// (unknown) or into foreign code (assumed-unsafe)
+	summaries map[string]*effects
 	// declOf is the declaration each user function belongs to: a
 	// closure's is the one its expression is written in
 	declOf    map[*ir.Func]*reachDecl
@@ -114,6 +141,8 @@ type CallStructure struct {
 // the declarations of prog.
 func NewCallStructure(prog *resolve.Program, plain *ir.Module) *CallStructure {
 	cs := newCallStructure(plain)
+	cs.prog = prog
+	cs.summaries, _ = effectSummaries(plain)
 	cs.indexDecls(prog)
 	cs.attach()
 	for _, f := range plain.Funcs {
@@ -199,8 +228,8 @@ func (cs *CallStructure) declAt(file string, at int) *reachDecl {
 // position, not its own).
 func (cs *CallStructure) attach() {
 	for _, f := range cs.mod.Funcs {
-		if f.Library || f.Intrinsic {
-			continue
+		if f.Library || f.Intrinsic || len(f.Blocks) == 0 {
+			continue // no extent: the library's, the runtime's, an imported foreign function
 		}
 		var d *reachDecl
 		if isDestructorName(f.Name) {
@@ -256,33 +285,47 @@ func (cs *CallStructure) edgesOf(f *ir.Func) *reachEdges {
 			cs.creations[key] = append(cs.creations[key], creation{g, ft})
 		}
 	}
+	indirect := func(ft *resolve.Func) {
+		key := signatureKey(ft)
+		for _, c := range e.indirect {
+			if c.key == key && sameSignature(c.t, ft) {
+				return
+			}
+		}
+		e.indirect = append(e.indirect, indirectCall{ft, key})
+	}
 	for _, b := range f.Blocks {
 		for _, in := range b.Instrs {
 			switch i := in.(type) {
 			case *ir.Call:
 				if i.Fn != nil {
 					if ft, ok := i.Fn.Type.(*resolve.Func); ok {
-						key := signatureKey(ft)
-						known := false
-						for _, c := range e.indirect {
-							known = known || (c.key == key && sameSignature(c.t, ft))
-						}
-						if !known {
-							e.indirect = append(e.indirect, indirectCall{ft, key})
-						}
+						indirect(ft)
 					}
 				} else {
 					add(i.Callee)
 				}
 				// an accessor's release function runs when its access ends
 				add(i.Release)
-				// a runtime-provided generic operation destroys values of
-				// its type arguments where it destroys any (a container's
-				// elements): their destructors are taken as reached
 				if i.Intrinsic != "" {
+					// a runtime-provided generic operation destroys values
+					// of its type arguments where it destroys any (a
+					// container's elements): their destructors are taken as
+					// reached
 					for _, t := range i.TypeArgs {
 						if t != nil {
 							drops(t)
+						}
+					}
+					// and one that is given a function value calls through
+					// it (ptr_init's initializer, a spawned function): the
+					// same rule (e) as a call in kern code
+					for _, a := range i.Args {
+						if a == nil {
+							continue
+						}
+						if ft, ok := a.Type.(*resolve.Func); ok {
+							indirect(ft)
 						}
 					}
 				}
@@ -510,4 +553,172 @@ func (cs *CallStructure) Reach(name string) (*Reach, RootFault) {
 	}
 	sort.Strings(r.Functions)
 	return r, RootOK
+}
+
+// Entries lists the entries of a reach (§2.4) in R1's order: by class,
+// then file, then span. The first three classes are the show queries'
+// entries on show, the module the queries report on at the command's
+// level; the last three come from the checker's record of unsafe
+// operations and from the plain module, so they are the same at every
+// level. srcs supplies the text an entry quotes.
+func (cs *CallStructure) Entries(r *Reach, show *ir.Module, target string, srcs []*source.File) []diag.ReachEntry {
+	return cs.entries(r, cs.facts(show, target, srcs))
+}
+
+// reachFacts is what the entries of every root are taken from: the three
+// queries' results on the show module, the calls through a function
+// value and into foreign code that the plain module's user functions
+// make, and the source text. None of it depends on the root.
+type reachFacts struct {
+	allocs []diag.AllocationSite
+	checks []diag.BoundsCheck
+	copies []diag.Copy
+	calls  []reachCall
+	text   map[string][]byte
+}
+
+// reachCall is a call in a user function that is an entry of one of the
+// last two classes.
+type reachCall struct {
+	class string
+	loc   diag.Loc
+	label diag.Label
+}
+
+func (cs *CallStructure) facts(show *ir.Module, target string, srcs []*source.File) *reachFacts {
+	fx := &reachFacts{allocs: Allocations(show).Sites, checks: Snapshot(show).Result.Checks, copies: Copies(show, target).Copies, text: map[string][]byte{}}
+	for _, s := range srcs {
+		fx.text[s.Name] = s.Bytes
+	}
+	for _, f := range cs.mod.Funcs {
+		if f.Library || f.Intrinsic {
+			continue
+		}
+		for _, b := range f.Blocks {
+			for _, in := range b.Instrs {
+				c, ok := in.(*ir.Call)
+				if !ok {
+					continue
+				}
+				switch {
+				case c.Fn != nil, c.Intrinsic == "ptr_init", c.Intrinsic == "ptr_init_ctx":
+					// a call through a function value: in kern code, or
+					// by the runtime operation that runs an initializer
+					fx.calls = append(fx.calls, reachCall{diag.ClassIndirectCalls, loc(f, b, c.Pos), diag.LabelUnknown})
+				case c.Intrinsic == "":
+					lib := cs.mod.Func(c.Callee)
+					if lib == nil || !lib.Library {
+						continue
+					}
+					// a library function that does one of those itself,
+					// counted at the user-level call as the queries count
+					// a library allocation
+					switch e := cs.summaries[lib.Name]; {
+					case e == nil:
+					case e.label == diag.LabelUnknown:
+						fx.calls = append(fx.calls, reachCall{diag.ClassIndirectCalls, loc(f, b, c.Pos), diag.LabelUnknown})
+					case e.label == diag.LabelAssumedUnsafe:
+						fx.calls = append(fx.calls, reachCall{diag.ClassForeignCalls, loc(f, b, c.Pos), diag.LabelAssumedUnsafe})
+					}
+				}
+			}
+		}
+	}
+	return fx
+}
+
+func (cs *CallStructure) entries(r *Reach, fx *reachFacts) []diag.ReachEntry {
+	text := fx.text
+	var out []diag.ReachEntry
+	seen := map[string]bool{}
+	add := func(class string, l diag.Loc, label diag.Label) {
+		fn, ok := r.Function(l)
+		if !ok {
+			return
+		}
+		key := class + "|" + l.File + "|" + fmt.Sprint(l.Span)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, diag.ReachEntry{Class: class, Loc: l, Function: fn, Text: snippet(text[l.File], l.Span), Label: label})
+	}
+	for _, s := range fx.allocs {
+		add(diag.ClassAllocations, s.Loc, s.Label)
+	}
+	for _, c := range fx.checks {
+		if c.Kind == diag.CheckBounds && c.Label == diag.LabelRuntimeChecked {
+			add(diag.ClassBoundsChecks, c.Loc, diag.LabelRuntimeChecked)
+		}
+	}
+	for _, c := range fx.copies {
+		add(diag.ClassCopies, c.Loc, diag.LabelProven)
+	}
+	for _, u := range cs.prog.UnsafeUses {
+		l := diag.Loc{File: u.File, Span: diag.Span{Start: u.Pos.Start, End: u.Pos.End}}
+		if u.Foreign {
+			add(diag.ClassForeignCalls, l, diag.LabelAssumedUnsafe)
+		} else {
+			add(diag.ClassUnsafeOps, l, diag.LabelAssumedUnsafe)
+		}
+	}
+	for _, c := range fx.calls {
+		add(c.class, c.loc, c.label)
+	}
+	order := map[string]int{}
+	for i, c := range diag.ReachClasses {
+		order[c] = i
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Class != b.Class {
+			return order[a.Class] < order[b.Class]
+		}
+		if a.Loc.File != b.Loc.File {
+			return a.Loc.File < b.Loc.File
+		}
+		if a.Loc.Span.Start != b.Loc.Span.Start {
+			return a.Loc.Span.Start < b.Loc.Span.Start
+		}
+		return a.Loc.Span.End < b.Loc.Span.End
+	})
+	return out
+}
+
+// ReachCounts counts a root's entries by class, and ReachLabel is the
+// root's label (§2.5): unknown with a call through a function value,
+// else assumed-unsafe with an unsafe operation or a foreign call, else
+// proven.
+func ReachCounts(entries []diag.ReachEntry) diag.ReachCounts {
+	var c diag.ReachCounts
+	for _, e := range entries {
+		c.Add(e.Class)
+	}
+	return c
+}
+
+// ReachLabel is the label of a root with the given counts (§2.5).
+func ReachLabel(c diag.ReachCounts) diag.Label {
+	switch {
+	case c.IndirectCalls > 0:
+		return diag.LabelUnknown
+	case c.UnsafeOps > 0 || c.ForeignCalls > 0:
+		return diag.LabelAssumedUnsafe
+	}
+	return diag.LabelProven
+}
+
+// ShowReach answers show-reach for roots that Reach accepted (R1).
+func (cs *CallStructure) ShowReach(reaches []*Reach, show *ir.Module, target string, srcs []*source.File) diag.ShowReachResult {
+	res := diag.ShowReachResult{Roots: []diag.ReachRoot{}}
+	fx := cs.facts(show, target, srcs)
+	for _, r := range reaches {
+		es := cs.entries(r, fx)
+		if es == nil {
+			es = []diag.ReachEntry{}
+		}
+		counts := ReachCounts(es)
+		res.Roots = append(res.Roots, diag.ReachRoot{Name: r.Root, Label: ReachLabel(counts), Functions: r.Functions, Counts: counts, Entries: es})
+	}
+	return res
 }

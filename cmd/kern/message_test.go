@@ -117,7 +117,7 @@ func TestWireMessageVersions(t *testing.T) {
 		t.Errorf("after a 0.2 request, a command-line check answered at %s with %v", got, ds)
 	}
 	// an unknown version, and a missing one, answered at the newest
-	for _, req := range []string{`{"schema_version":"0.6","command":"check","files":["x"]}`, `{"command":"check","files":["x"]}`} {
+	for _, req := range []string{`{"schema_version":"0.7","command":"check","files":["x"]}`, `{"command":"check","files":["x"]}`} {
 		_, out, _ = invoke(t, req, "check")
 		if got, ds := diagnosticsOf(t, out); got != diag.SchemaVersion || ds[0]["code"] != "API_UNSUPPORTED_SCHEMA" || ds[0]["message"] == nil {
 			t.Errorf("%s: answered at %s with %v", req, got, ds)

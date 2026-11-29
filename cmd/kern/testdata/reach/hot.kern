@@ -1,0 +1,60 @@
+// The program of specs/cost-gate/SPEC.md §1: the same work done three
+// ways, checked, through raw pointers and a foreign call, and through a
+// closure.
+module p
+extern "C" func malloc(n: usize) -> RawPtr[u8]
+
+// checked: a runtime bounds check and a library allocation
+func sum_checked(xs: view[]u64, idx: view[]usize) -> u64 {
+    s := 0u64
+    i := 0usize
+    while i < len(idx) { s = s + xs[idx[i]]; i = i + 1usize }
+    return s
+}
+func grow(v: edit[Vec[u64]], x: u64) { v.push(x) }
+
+// the same work behind unsafe: raw loads, and an allocation by a foreign call
+contract { requires "idx holds indexes into xs" }
+func sum_raw(p: RawPtr[u64], idx: RawPtr[usize], n: usize) -> u64 {
+    s := 0u64
+    i := 0usize
+    unsafe {
+        while i < n {
+            k := ptr_load(ptr_offset(idx, isize(i)))
+            s = s + ptr_load(ptr_offset(p, isize(k)))
+            i = i + 1usize
+        }
+    }
+    return s
+}
+contract { requires "the C library is linked" }
+func grab(n: usize) -> RawPtr[u8] { unsafe { return malloc(n) } }
+
+func apply(f: closure(u64) -> u64, x: u64) -> u64 { return f(x) }
+
+func hot_checked(xs: view[]u64, idx: view[]usize, v: edit[Vec[u64]]) -> u64 {
+    grow(v, 1u64)
+    return sum_checked(xs, idx)
+}
+contract { requires "as sum_raw" }
+func hot_raw(p: RawPtr[u64], idx: RawPtr[usize], n: usize) -> u64 {
+    q := grab(64usize)
+    return sum_raw(p, idx, n)
+}
+func hot_indirect(x: u64) -> u64 {
+    k := 3u64
+    return apply(|y| y + k, x)
+}
+contract { requires "nothing: the raw path is given null pointers and no elements" }
+func main() -> i32 {
+    v := Vec[u64].new()
+    xs := [1u64, 2u64, 3u64]
+    idx := [2usize, 0usize]
+    a := hot_checked(xs, idx, v)
+    var b: u64
+    unsafe { b = hot_raw(ptr_null[u64](), ptr_null[usize](), 0usize) }
+    c := hot_indirect(4u64)
+    print_u64(a + b + c)
+    println()
+    return 0i32
+}

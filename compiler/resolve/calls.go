@@ -347,11 +347,17 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 	for _, r := range f.Ret {
 		info.Ret = append(info.Ret, Subst(r, m))
 	}
-	if f.Extern != "" && (f.AST == nil || f.AST.Body == nil) && c.unsafe == 0 {
-		c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", x.Pos, "calling extern function %s requires unsafe", f.Name)
+	if f.Extern != "" && (f.AST == nil || f.AST.Body == nil) {
+		c.unsafeUse(x.Pos, true)
+		if c.unsafe == 0 {
+			c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", x.Pos, "calling extern function %s requires unsafe", f.Name)
+		}
 	}
-	if c.unsafe == 0 && isUnsafeOp(f) {
-		c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", x.Pos, "%s is an unsafe operation and requires unsafe", f.Name)
+	if isUnsafeOp(f) {
+		c.unsafeUse(x.Pos, false)
+		if c.unsafe == 0 {
+			c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", x.Pos, "%s is an unsafe operation and requires unsafe", f.Name)
+		}
 	}
 	return retType(info.Ret)
 }

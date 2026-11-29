@@ -82,8 +82,16 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	wire := diag.SchemaVersion // the response's wire version: the request's once read, else the newest
 	cfg := incremental.Config{Opt: "debug", Env: "hosted"}
 	optSet, envSet := false, false
-	var files []string
+	var files, roots []string
 	for _, a := range args[1:] {
+		if strings.HasPrefix(a, "--root=") {
+			// show-reach: the roots, as the request's `roots`
+			if cmd != "show-reach" {
+				return fail(stdout, "CLI_INVALID_FLAGS", "--root is a flag of show-reach and of gate --update")
+			}
+			roots = append(roots, strings.TrimPrefix(a, "--root="))
+			continue
+		}
 		if a == "--human" {
 			human = true
 			continue
@@ -156,6 +164,19 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	wire = req.SchemaVersion
 	if req.Command != "" && req.Command != cmd {
 		return failAt(stdout, wire, "API_UNKNOWN_COMMAND", "unknown command %q", req.Command)
+	}
+	if cmd == "show-reach" {
+		// the command is 0.6's: an older version does not have it; and it
+		// needs a root
+		if diag.Before06(wire) {
+			return failAt(stdout, wire, "API_UNKNOWN_COMMAND", "show-reach is a command of schema_version 0.6")
+		}
+		if len(roots) > 0 {
+			req.Roots = append(req.Roots, roots...)
+		}
+		if len(req.Roots) == 0 {
+			return failAt(stdout, wire, "API_MALFORMED_REQUEST", "show-reach needs at least one root (`roots` in the request, or --root=NAME)")
+		}
 	}
 	if cliTarget != "" && req.Target != "" && cliTarget != req.Target {
 		return failAt(stdout, wire, "API_TARGET_CONFLICT", "CLI --target %s differs from the request target %s", cliTarget, req.Target)

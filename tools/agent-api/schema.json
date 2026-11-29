@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/dshills/kern/tools/agent-api/schema.json",
-  "title": "kern machine API, schema_version 0.5",
-  "description": "Hand-maintained transcription of spec §7 (Machine API) and §16 (result schemas and structured-edit format). This file is the normative machine-readable copy for schema_version 0.5 (a 0.4 response differs only by the absence of show-bounds-checks reason and hint, a 0.3 response also by the absence of show-effects trap_kinds, and a 0.2 response also by the absence of the diagnostic message); tools/agent-api/schema.md is generated from compiler/diag/schema.go and must agree with it.",
+  "title": "kern machine API, schema_version 0.6",
+  "description": "Hand-maintained transcription of spec §7 (Machine API) and §16 (result schemas and structured-edit format). This file is the normative machine-readable copy for schema_version 0.6 (0.5 lacks the show-reach command and the request's roots and is otherwise the same, a 0.4 response differs also by the absence of show-bounds-checks reason and hint, a 0.3 response also by the absence of show-effects trap_kinds, and a 0.2 response also by the absence of the diagnostic message); tools/agent-api/schema.md is generated from compiler/diag/schema.go and must agree with it.",
   "$comment": "Validate a request against #/$defs/request, a response against #/$defs/response, and a response of a known command against #/$defs/responses/$defs/<command>. The result object of each command is #/$defs/results/$defs/<command>.",
   "oneOf": [
     { "$ref": "#/$defs/request" },
@@ -11,12 +11,12 @@
   "$defs": {
     "schema_version": {
       "type": "string",
-      "const": "0.5",
-      "description": "Schema version carried by every request and response (§7). The compiler also answers 0.4, 0.3 and 0.2 requests in their own shapes."
+      "const": "0.6",
+      "description": "Schema version carried by every request and response (§7). The compiler also answers 0.5, 0.4, 0.3 and 0.2 requests in their own shapes."
     },
     "command": {
       "type": "string",
-      "description": "One of the eleven §7 machine-API commands.",
+      "description": "One of the twelve §7 machine-API commands.",
       "enum": [
         "check",
         "format",
@@ -26,6 +26,7 @@
         "show-copies",
         "show-effects",
         "show-bounds-checks",
+        "show-reach",
         "emit-ir",
         "emit-asm",
         "apply-structured-edit"
@@ -253,6 +254,11 @@
         "edit": {
           "$ref": "#/$defs/structured_edit",
           "description": "The structured edit applied by apply-structured-edit."
+        },
+        "roots": {
+          "type": "array",
+          "description": "The functions show-reach reports on, each named as show-effects names it at --opt=debug without a specialization suffix. Required by show-reach, with at least one name (API_MALFORMED_REQUEST otherwise), and ignored by every other command.",
+          "items": { "type": "string", "minLength": 1 }
         }
       },
       "required": ["schema_version", "command", "files"],
@@ -265,6 +271,10 @@
         {
           "if": { "properties": { "command": { "const": "apply-structured-edit" } }, "required": ["command"] },
           "then": { "required": ["edit"] }
+        },
+        {
+          "if": { "properties": { "command": { "const": "show-reach" } }, "required": ["command"] },
+          "then": { "required": ["roots"], "properties": { "roots": { "minItems": 1 } } }
         }
       ]
     },
@@ -285,6 +295,7 @@
             { "$ref": "#/$defs/results/$defs/show-copies" },
             { "$ref": "#/$defs/results/$defs/show-effects" },
             { "$ref": "#/$defs/results/$defs/show-bounds-checks" },
+            { "$ref": "#/$defs/results/$defs/show-reach" },
             { "$ref": "#/$defs/results/$defs/emit-ir" },
             { "$ref": "#/$defs/results/$defs/emit-asm" },
             { "$ref": "#/$defs/results/$defs/apply-structured-edit" }
@@ -527,6 +538,60 @@
           "required": ["checks"],
           "additionalProperties": false
         },
+        "show-reach": {
+          "type": "object",
+          "description": "show-reach (rule 7.7): for each requested root, in request order, the declarations that hold the code it can reach and the places of six classes in them. label is unknown when the root has an indirect_calls entry, else assumed-unsafe when it has an unsafe_ops or foreign_calls entry, else proven; counts are the numbers of entries of each class.",
+          "properties": {
+            "roots": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": { "type": "string", "minLength": 1 },
+                  "label": { "type": "string", "enum": ["proven", "assumed-unsafe", "unknown"] },
+                  "functions": {
+                    "description": "The names of the declarations that hold code of the reach, sorted, each once.",
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 }
+                  },
+                  "counts": {
+                    "type": "object",
+                    "properties": {
+                      "allocations": { "type": "integer", "minimum": 0 },
+                      "bounds_checks": { "type": "integer", "minimum": 0 },
+                      "copies": { "type": "integer", "minimum": 0 },
+                      "unsafe_ops": { "type": "integer", "minimum": 0 },
+                      "foreign_calls": { "type": "integer", "minimum": 0 },
+                      "indirect_calls": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["allocations", "bounds_checks", "copies", "unsafe_ops", "foreign_calls", "indirect_calls"],
+                    "additionalProperties": false
+                  },
+                  "entries": {
+                    "description": "Sorted by class in the order of counts, then file, then span.",
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "class": { "type": "string", "enum": ["allocations", "bounds_checks", "copies", "unsafe_ops", "foreign_calls", "indirect_calls"] },
+                        "loc": { "$ref": "#/$defs/loc" },
+                        "function": { "description": "The declaration the location lies in.", "type": "string", "minLength": 1 },
+                        "text": { "description": "The source text of the span: runs of whitespace as one space, cut after 40 code points and then followed by three dots.", "type": "string" },
+                        "label": { "$ref": "#/$defs/label" }
+                      },
+                      "required": ["class", "loc", "function", "text", "label"],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": ["name", "label", "functions", "counts", "entries"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": ["roots"],
+          "additionalProperties": false
+        },
         "emit-ir": {
           "type": "object",
           "description": "emit-ir: textual semantic IR for the request files. Proven by construction (no label).",
@@ -627,6 +692,7 @@
         "show-copies": { "allOf": [{ "$ref": "#/$defs/response" }, { "properties": { "result": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/results/$defs/show-copies" }] } } }] },
         "show-effects": { "allOf": [{ "$ref": "#/$defs/response" }, { "properties": { "result": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/results/$defs/show-effects" }] } } }] },
         "show-bounds-checks": { "allOf": [{ "$ref": "#/$defs/response" }, { "properties": { "result": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/results/$defs/show-bounds-checks" }] } } }] },
+        "show-reach": { "allOf": [{ "$ref": "#/$defs/response" }, { "properties": { "result": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/results/$defs/show-reach" }] } } }] },
         "emit-ir": { "allOf": [{ "$ref": "#/$defs/response" }, { "properties": { "result": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/results/$defs/emit-ir" }] } } }] },
         "emit-asm": { "allOf": [{ "$ref": "#/$defs/response" }, { "properties": { "result": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/results/$defs/emit-asm" }] } } }] },
         "apply-structured-edit": { "allOf": [{ "$ref": "#/$defs/response" }, { "properties": { "result": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/results/$defs/apply-structured-edit" }] } } }] }

@@ -199,6 +199,14 @@ func TestSampleResponsesValidate(t *testing.T) {
 			Result: ShowBoundsChecksResult{Checks: []BoundsCheck{
 				{Loc: Loc{File: "a.kern", Span: Span{Start: 1, End: 2}}, Kind: CheckBounds, Label: LabelProven, ProvenBy: str("loop_bound")},
 				{Loc: Loc{File: "a.kern", Span: Span{Start: 5, End: 6}}, Kind: CheckOverflow, Label: LabelRuntimeChecked, ProvenBy: nil}}}},
+		"show-reach": {SchemaVersion: SchemaVersion, OK: true, Diagnostics: []Diagnostic{},
+			Result: ShowReachResult{Roots: []ReachRoot{
+				{Name: "p.hot", Label: LabelAssumedUnsafe, Functions: []string{"p.grab", "p.hot"},
+					Counts: ReachCounts{Allocations: 1, ForeignCalls: 1},
+					Entries: []ReachEntry{
+						{Class: ClassAllocations, Loc: Loc{File: "a.kern", Span: Span{Start: 1, End: 9}}, Function: "p.hot", Text: "v.push(x)", Label: LabelUnknown},
+						{Class: ClassForeignCalls, Loc: Loc{File: "a.kern", Span: Span{Start: 20, End: 29}}, Function: "p.grab", Text: "malloc(n)", Label: LabelAssumedUnsafe}}},
+				{Name: "p.cold", Label: LabelProven, Functions: []string{"p.cold"}, Entries: []ReachEntry{}}}}},
 		"emit-ir":  {SchemaVersion: SchemaVersion, OK: true, Diagnostics: []Diagnostic{}, Result: EmitIRResult{IR: "fn main {}"}},
 		"emit-asm": {SchemaVersion: SchemaVersion, OK: true, Diagnostics: []Diagnostic{}, Result: EmitAsmResult{Target: "aarch64-apple-darwin", Asm: "ret"}},
 		"apply-structured-edit": {SchemaVersion: SchemaVersion, OK: true, Diagnostics: []Diagnostic{},
@@ -259,6 +267,7 @@ func TestRequestSchema(t *testing.T) {
 		{SchemaVersion: SchemaVersion, Command: "check", Files: []string{"a.kern"}},
 		{SchemaVersion: SchemaVersion, Command: "check", Files: []string{"a.kern"}, Span: &RequestSpan{File: "other.kern", Start: 0, End: 1}},
 		{SchemaVersion: SchemaVersion, Command: "explain-ownership", Files: []string{"a.kern"}, Target: "x86_64-unknown-linux-gnu", Span: &RequestSpan{File: "a.kern", Start: 0, End: 1}},
+		{SchemaVersion: SchemaVersion, Command: "show-reach", Files: []string{"a.kern"}, Roots: []string{"p.hot"}},
 		{SchemaVersion: SchemaVersion, Command: "apply-structured-edit", Files: []string{"a.kern"}, Edit: &StructuredEdit{Ops: []StructuredEditOp{
 			{Op: OpReplaceSpan, File: "a.kern", Span: &Span{Start: 0, End: 1}, Text: ""},
 			{Op: OpInsert, File: "a.kern", At: &at, Text: "x"},
@@ -281,6 +290,8 @@ func TestRequestSchema(t *testing.T) {
 		{SchemaVersion: SchemaVersion, Command: "check", Files: []string{}},
 		{SchemaVersion: SchemaVersion, Command: "explain-ownership", Files: []string{"a.kern"}},
 		{SchemaVersion: SchemaVersion, Command: "apply-structured-edit", Files: []string{"a.kern"}},
+		{SchemaVersion: SchemaVersion, Command: "show-reach", Files: []string{"a.kern"}},
+		{SchemaVersion: SchemaVersion, Command: "show-reach", Files: []string{"a.kern"}, Roots: []string{}},
 		{SchemaVersion: SchemaVersion, Command: "check", Files: []string{"a.kern"}, Edit: &StructuredEdit{Ops: []StructuredEditOp{{Op: OpRenameSymbol, File: "a.kern", Span: &Span{Start: 6, End: 7}, NewName: ""}}}},
 	}
 	for i, b := range bad {
@@ -426,12 +437,12 @@ func TestWriteAtVersions(t *testing.T) {
 	if resp.Diagnostics[0].Message != msg || resp.SchemaVersion != SchemaVersion {
 		t.Errorf("WriteAt changed the caller's response: %+v", resp)
 	}
-	for _, v := range []string{"0.2", "0.3", "0.4", "0.5"} {
+	for _, v := range []string{"0.2", "0.3", "0.4", "0.5", "0.6"} {
 		if !Supported(v) {
 			t.Errorf("%s is not supported", v)
 		}
 	}
-	if Supported("0.6") || Supported("") {
+	if Supported("0.7") || Supported("") {
 		t.Errorf("an unknown version is supported")
 	}
 }
@@ -441,7 +452,7 @@ func TestWriteAtVersions(t *testing.T) {
 // that writing an older shape leaves the caller's result untouched.
 func TestEffectsShapeByVersion(t *testing.T) {
 	res := ShowEffectsResult{Target: "f", Functions: []FunctionEffects{{Name: "f", Traps: true, TrapKinds: []string{"bounds", "oom"}, Label: LabelProven}}}
-	for _, v := range []string{"0.2", "0.3", "0.4", "0.5"} {
+	for _, v := range []string{"0.2", "0.3", "0.4", "0.5", "0.6"} {
 		var out bytes.Buffer
 		if err := WriteAt(&out, v, Response{OK: true, Result: res, Diagnostics: []Diagnostic{}}); err != nil {
 			t.Fatal(err)
@@ -482,7 +493,7 @@ func TestEffects03ShapeTracksFunctionEffects(t *testing.T) {
 }
 
 // TestBoundsShapeByVersion checks that show-bounds-checks carries reason
-// and hint at 0.5 only (specs/unproven-reasons R3), that the 0.5 shape
+// and hint from 0.5 on (specs/unproven-reasons R3), that the newest shape
 // validates, null on proven and overflow entries included, and that
 // writing an older shape leaves the caller's result untouched.
 func TestBoundsShapeByVersion(t *testing.T) {
@@ -492,7 +503,7 @@ func TestBoundsShapeByVersion(t *testing.T) {
 		{Loc: Loc{File: "m.kern", Span: Span{Start: 8, End: 13}}, Kind: CheckBounds, Label: LabelProven, ProvenBy: &by},
 		{Loc: Loc{File: "m.kern", Span: Span{Start: 15, End: 20}}, Kind: CheckOverflow, Label: LabelRuntimeChecked},
 	}}
-	for _, v := range []string{"0.2", "0.3", "0.4", "0.5"} {
+	for _, v := range []string{"0.2", "0.3", "0.4", "0.5", "0.6"} {
 		var out bytes.Buffer
 		if err := WriteAt(&out, v, Response{OK: true, Result: res, Diagnostics: []Diagnostic{}}); err != nil {
 			t.Fatal(err)
@@ -505,13 +516,13 @@ func TestBoundsShapeByVersion(t *testing.T) {
 			e := c.(map[string]any)
 			_, hasReason := e["reason"]
 			_, hasHint := e["hint"]
-			if hasReason != (v == "0.5") || hasHint != (v == "0.5") {
+			if hasReason != (v >= "0.5") || hasHint != (v >= "0.5") {
 				t.Errorf("%s entry %d: reason present %v, hint present %v", v, i, hasReason, hasHint)
 			}
 		}
 		if v == SchemaVersion {
 			if err := compileSchema(t, "#/$defs/responses/$defs/show-bounds-checks").Validate(got); err != nil {
-				t.Errorf("0.5 show-bounds-checks does not validate: %v", err)
+				t.Errorf("%s show-bounds-checks does not validate: %v", v, err)
 			}
 		}
 	}

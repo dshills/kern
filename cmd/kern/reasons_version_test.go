@@ -51,16 +51,18 @@ func TestBoundsReasonsByVersion(t *testing.T) {
 		}
 	}
 	for _, args := range [][]string{{"show-bounds-checks", reasonsFixture}, {"show-bounds-checks"}} {
-		stdin := ""
+		// files on the command line answer at the newest version, a
+		// request at 0.5 at 0.5: both carry reason and hint
+		stdin, wantVersion := "", diag.SchemaVersion
 		if len(args) == 1 {
-			stdin = `{"schema_version":"0.5","command":"show-bounds-checks","files":["` + reasonsFixture + `"]}`
+			stdin, wantVersion = `{"schema_version":"0.5","command":"show-bounds-checks","files":["`+reasonsFixture+`"]}`, "0.5"
 		}
 		code, out, _ := invoke(t, stdin, args...)
 		var resp struct {
 			SchemaVersion string                      `json:"schema_version"`
 			Result        diag.ShowBoundsChecksResult `json:"result"`
 		}
-		if err := json.Unmarshal([]byte(out), &resp); err != nil || code != 0 || resp.SchemaVersion != "0.5" {
+		if err := json.Unmarshal([]byte(out), &resp); err != nil || code != 0 || resp.SchemaVersion != wantVersion {
 			t.Fatalf("%v: exit %d, %v\n%s", args, code, err, out)
 		}
 		if len(resp.Result.Checks) != 3 {
@@ -91,7 +93,7 @@ func TestBoundsReasonsClassifyOnlyAt05(t *testing.T) {
 	for _, tc := range []struct {
 		wire  string
 		calls int
-	}{{"0.2", 0}, {"0.3", 0}, {"0.4", 0}, {"0.5", 1}} {
+	}{{"0.2", 0}, {"0.3", 0}, {"0.4", 0}, {"0.5", 1}, {"0.6", 1}} {
 		classify, calls := counting()
 		var out, errb bytes.Buffer
 		req := Request{SchemaVersion: tc.wire, Command: "show-bounds-checks", Files: []string{reasonsFixture}}

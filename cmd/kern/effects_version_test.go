@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/dshills/kern/compiler/diag"
 )
 
 // show-effects carries trap_kinds from 0.4, and the corrected traps of
@@ -65,7 +67,7 @@ func TestEffectsByVersion(t *testing.T) {
 	var resp struct {
 		SchemaVersion string `json:"schema_version"`
 	}
-	if err := json.Unmarshal([]byte(out), &resp); err != nil || resp.SchemaVersion != "0.5" {
+	if err := json.Unmarshal([]byte(out), &resp); err != nil || resp.SchemaVersion != diag.SchemaVersion {
 		t.Errorf("command line: %v %s", err, out)
 	}
 }
