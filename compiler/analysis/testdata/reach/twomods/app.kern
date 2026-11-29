@@ -1,0 +1,34 @@
+// root app.use_one = app.use_one one.Acc.Add one.Acc.Get one.Make
+// root app.use_two = app.use_two two.Acc.Add two.Acc.Get two.Make
+// root app.with_one = app.main app.with_one one.Acc.Get one.Make
+// member app.with_one : app.main$closure1
+// nonmember app.with_one : app.main$closure2 two.Acc.Get
+// Two modules that each declare Acc with the same methods: a root reaches
+// its own module's, and a call through a function value taking one
+// module's Acc does not reach a function taking the other's.
+module app
+import "one"
+import "two"
+func use_one() -> u64 {
+    var x: one.Acc = one.Make()
+    x.Add(1u64)
+    return x.Get()
+}
+func use_two() -> u64 {
+    var y: two.Acc = two.Make()
+    y.Add(1u64)
+    return y.Get()
+}
+func with_one(f: closure(view[one.Acc]) -> u64) -> u64 {
+    x := one.Make()
+    return f(x)
+}
+func with_two(f: closure(view[two.Acc]) -> u64) -> u64 {
+    y := two.Make()
+    return f(y)
+}
+func main() -> i32 {
+    print_u64(use_one() + use_two() + with_one(|a| a.Get()) + with_two(|b| b.Get()))
+    println()
+    return 0i32
+}

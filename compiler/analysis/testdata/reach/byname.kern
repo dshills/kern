@@ -1,0 +1,23 @@
+// root bn.hot = bn.fill bn.hot
+// A function passed by name to a library function.
+module bn
+struct Page { id: u64; data: [8]u64 }
+union E { Bad }
+func fill(p: out Page) -> Result[(), E] {
+    p.id = 3u64
+    p.data = zero()
+    return Ok(())
+}
+func hot() -> Result[u64, E] {
+    b := Box[Page].new_with(fill)?
+    with g := b.get() {
+        return Ok(g.id)
+    }
+}
+func main() -> i32 {
+    match hot() {
+        Ok(v) => { print_u64(v); println() }
+        Err(e) => { print_str("failed"); println() }
+    }
+    return 0i32
+}

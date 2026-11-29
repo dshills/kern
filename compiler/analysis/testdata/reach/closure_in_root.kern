@@ -1,0 +1,14 @@
+// root cl.hot = cl.apply cl.hot
+// member cl.hot : cl.hot$closure1
+// A closure written in the root.
+module cl
+func apply(f: closure(u64) -> u64, x: u64) -> u64 { return f(x) }
+func hot(x: u64) -> u64 {
+    k := 3u64
+    return apply(|y| y + k, x)
+}
+func main() -> i32 {
+    print_u64(hot(4u64))
+    println()
+    return 0i32
+}

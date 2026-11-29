@@ -1,0 +1,22 @@
+// root rc.even = rc.even rc.odd
+// root rc.fact = rc.fact
+// Direct and mutual recursion.
+module rc
+func even(n: u64) -> bool {
+    if n == 0u64 { return true }
+    return odd(n - 1u64)
+}
+func odd(n: u64) -> bool {
+    if n == 0u64 { return false }
+    return even(n - 1u64)
+}
+func fact(n: u64) -> u64 {
+    if n == 0u64 { return 1u64 }
+    return n * fact(n - 1u64)
+}
+func main() -> i32 {
+    print_bool(even(4u64))
+    print_u64(fact(5u64))
+    println()
+    return 0i32
+}

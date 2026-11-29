@@ -1,0 +1,17 @@
+// root generic.hot = generic.hot generic.pick
+// member generic.hot : generic.pick[T=u64] generic.pick[T=u8]
+// nonmember generic.hot : generic.pick[T=u32]
+// A generic helper through each instantiation the reach calls, and not
+// through one it does not.
+module generic
+func pick[T](a: own T, b: own T, first: bool) -> T {
+    if first { return a }
+    return b
+}
+func hot() -> u64 { return pick[u64](1u64, 2u64, true) + u64(pick[u8](1u8, 2u8, false)) }
+func cold() -> u32 { return pick[u32](1u32, 2u32, true) }
+func main() -> i32 {
+    print_u64(hot() + u64(cold()))
+    println()
+    return 0i32
+}

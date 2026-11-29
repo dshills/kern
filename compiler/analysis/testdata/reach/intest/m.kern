@@ -1,0 +1,12 @@
+// fault m.in_test : intest
+// fault m.bodyless_in_test : nobody
+// root m.hot = m.hot
+// A function of a test file is not a root, and a declaration with no body
+// in one is refused for having no body first.
+module m
+func hot() -> u64 { return 1u64 }
+func main() -> i32 {
+    print_u64(hot())
+    println()
+    return 0i32
+}

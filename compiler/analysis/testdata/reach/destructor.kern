@@ -1,0 +1,16 @@
+// root dt.hot = Tok.destructor dt.hot
+// The destructor of a type the root drops, reached through a struct that
+// has none of its own.
+module dt
+struct Tok nocopy { id: u64 }
+impl Tok {
+    destructor(edit self) { print_u64(self.id); println() }
+}
+struct Wrap nocopy { t: Tok; n: u64 }
+func hot(n: u64) {
+    w := Wrap { t: Tok { id: n }, n: n }
+}
+func main() -> i32 {
+    hot(7u64)
+    return 0i32
+}

@@ -1,0 +1,7 @@
+module one
+struct Acc { Sum: u64 }
+impl Acc {
+    func Add(edit self, x: u64) { self.Sum = self.Sum + x }
+    func Get(view self) -> u64 { return self.Sum }
+}
+func Make() -> Acc { return Acc { Sum: 0u64 } }

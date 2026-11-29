@@ -1,0 +1,21 @@
+// fault fl.nothing : none
+// fault Vec.push : library
+// fault fl.getpid : nobody
+// fault fl.unused : notlive
+// fault fl.dead : notlive
+// root fl.via_export = fl.via_export
+// root fl.kern_cb = fl.kern_cb fl.via_export
+// Names that are not roots, and a function that is live only through an
+// exported function.
+module fl
+extern "C" func getpid() -> i32
+func unused[T](x: own T) -> T { return x }
+func dead() -> u64 { return 1u64 }
+func used() -> u64 { return 2u64 }
+extern "C" func kern_cb(x: u64) -> u64 { return via_export(x) }
+func via_export(x: u64) -> u64 { return x + 1u64 }
+func main() -> i32 {
+    print_u64(used())
+    println()
+    return 0i32
+}

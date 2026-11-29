@@ -1,0 +1,18 @@
+// root co.hot = co.apply co.hot co.maker
+// member co.hot : co.maker$closure1
+// nonmember co.hot : co.maker co.main
+// A closure written in a function outside the reach and called through a
+// function value in it: the closure is a member, the function it is
+// written in is not, and the closure captures a local.
+module co
+func apply(f: closure(u64) -> u64, x: u64) -> u64 { return f(x) }
+func hot(f: closure(u64) -> u64, x: u64) -> u64 { return apply(f, x) }
+func maker(x: u64) -> u64 {
+    k := 5u64
+    return hot(|y| y * k, x)
+}
+func main() -> i32 {
+    print_u64(maker(2u64))
+    println()
+    return 0i32
+}

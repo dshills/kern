@@ -1,0 +1,3 @@
+module m
+extern "C" func bodyless_in_test() -> i32
+func in_test() -> u64 { return hot() }
