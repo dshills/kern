@@ -171,6 +171,25 @@ Five more examples, written to find flaws, and what they found.
 
 ### Tooling
 
+- **`kern gate`: a committed record of what the hot functions cost, and
+  a check that fails when the cost grows.** A project names its roots;
+  `kern gate --update` writes `kern.gate.json` with, for each, the
+  allocation sites, runtime bounds checks and copies in everything it
+  can reach (helpers, closures, destructors, functions reached through a
+  function value), and the places in that code the compiler cannot see
+  into: unsafe operations, foreign calls, calls through a function
+  value. `kern gate` compares and reports each new place
+  (`GATE_REGRESSION`). A budget counts one declaration and could be met
+  by moving work into a helper or behind `unsafe`; here a rewrite with
+  raw pointers or a foreign `malloc` makes one count fall and another
+  rise, and fails. `docs/cost-gate.md`, `examples/gate`.
+- `kern show-reach --root=NAME` is the query behind it, in the machine
+  API at `schema_version` 0.6. 0.6 changes no other shape; requests at
+  0.2 to 0.5 are answered as before, byte for byte.
+- Four diagnostic codes under rule 7.7: `GATE_ROOT_INVALID`,
+  `GATE_REGRESSION`, `GATE_BASELINE_INVALID`,
+  `GATE_BASELINE_UNWRITABLE`.
+
 - `kern run` and `kern test` ended with a Go panic when the program
   called an imported `extern "C"` function, which the interpreter has no
   bridge to. The call is a trap of kind `explicit` at its location now,

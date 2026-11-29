@@ -1,0 +1,70 @@
+//! phase: 6
+//! expect: output gate
+// gate: a program that keeps a record of what its hot functions cost, and
+// fails its build when the cost grows (docs/cost-gate.md).
+//
+//     kern gate            compares the program with kern.gate.json
+//     kern gate --update   writes kern.gate.json for the program as it is
+//
+// The record names two roots. `gate.checksum` is the hot function: through
+// what it calls it has one runtime bounds check and one allocation site,
+// and nothing the compiler cannot see, so it is `proven`. `gate.stamp`
+// calls the C library: one foreign call, `assumed-unsafe`. README.md
+// rewrites `checksum` twice, each time to hide a cost, and shows what the
+// gate says.
+//
+// With no arguments the program runs a demonstration and prints gate.out.
+module gate
+extern "C" func getpid() -> i32
+
+// fold adds the samples that idx selects. An index comes from data, so
+// its check stays in the program: one runtime bounds check.
+func fold(xs: view[]u64, idx: view[]usize) -> u64 {
+    s := 0u64
+    i := 0usize
+    while i < len(idx) {
+        s = s + xs[idx[i]]
+        i = i + 1usize
+    }
+    return s
+}
+
+// checksum folds one window and keeps its sum: fold's check, and one place
+// where the Vec may grow.
+func checksum(xs: view[]u64, idx: view[]usize, sums: edit[Vec[u64]]) -> u64 {
+    s := fold(xs, idx)
+    sums.push(s)
+    return s
+}
+
+// stamp asks the C library for the process id.
+contract { ensures "the id of the calling process" }
+func stamp() -> u64 {
+    unsafe { return u64(getpid()) }
+}
+
+func main() -> i32 {
+    data := Vec[u64].new()
+    for x in [3u64, 1u64, 4u64, 1u64, 5u64, 9u64] { data.push(x) }
+    sums := Vec[u64].new()
+    wide := [5usize, 0usize, 2usize]
+    narrow := [1usize, 3usize]
+    first := checksum(data.as_view(), wide, sums)
+    second := checksum(data.as_view(), narrow, sums)
+    print_str("checksums ")
+    print_u64(first)
+    print_str(" ")
+    print_u64(second)
+    println()
+    print_str("kept ")
+    print_u64(u64(sums.len()))
+    println()
+    // the demonstration has no use for the process id; a run whose sums
+    // are both zero stamps its report with it
+    if first + second == 0u64 {
+        print_str("pid ")
+        print_u64(stamp())
+        println()
+    }
+    return 0i32
+}

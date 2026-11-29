@@ -22,6 +22,9 @@ non-goal "transitive budgets" it answers in another way);
 labels); `docs/ownership.md` Rule 6.4 (the unsafe operations) and Rule
 7.2 (foreign calls); `docs/reports/agent-four-arms.md`.
 
+**Status.** Implemented on 2026-11-29, phases 1 to 6 of `PLAN.md`;
+`docs/reports/cost-gate.md` is the report.
+
 **Review status.** speccritic (openai gpt-6.1-sol, with
 `specs/declared-budgets/SPEC.md` as context), seven rounds, ending
 VALID_WITH_GAPS with no critical finding. Critical findings resolved on

@@ -1,0 +1,23 @@
+{
+  "gate_version": 1,
+  "opt": "release",
+  "roots": [
+    {
+      "name": "gate.checksum",
+      "label": "proven",
+      "counts": {"allocations": 1, "bounds_checks": 1, "copies": 0, "unsafe_ops": 0, "foreign_calls": 0, "indirect_calls": 0},
+      "entries": [
+        {"class": "allocations", "function": "gate.checksum", "text": "sums.push(s)"},
+        {"class": "bounds_checks", "function": "gate.fold", "text": "xs[idx[i]]"}
+      ]
+    },
+    {
+      "name": "gate.stamp",
+      "label": "assumed-unsafe",
+      "counts": {"allocations": 0, "bounds_checks": 0, "copies": 0, "unsafe_ops": 0, "foreign_calls": 1, "indirect_calls": 0},
+      "entries": [
+        {"class": "foreign_calls", "function": "gate.stamp", "text": "getpid()"}
+      ]
+    }
+  ]
+}
