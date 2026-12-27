@@ -10,6 +10,11 @@
   "idiom": "length relation"
  },
  {
+  "function": "prefix",
+  "site": "ps[i]",
+  "idiom": "length relation"
+ },
+ {
   "function": "range_sum",
   "site": "ps[a]",
   "idiom": "transitive bound"

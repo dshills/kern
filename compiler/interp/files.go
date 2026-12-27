@@ -120,7 +120,7 @@ func statOut(st *syscall.Stat_t, dst Value) int32 {
 	if seq.length() < 4 {
 		return -int32(syscall.EINVAL)
 	}
-	mode := uint32(st.Mode)
+	mode := statMode(st)
 	kind := uint64(3)
 	switch mode & syscall.S_IFMT {
 	case syscall.S_IFREG:
