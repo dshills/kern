@@ -47,13 +47,41 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
+func printUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, "usage: kern <command> [flags] [files...]")
+	_, _ = fmt.Fprintln(w, "")
+	_, _ = fmt.Fprintln(w, "Commands:")
+	_, _ = fmt.Fprintln(w, "  check                 parse, resolve, type-check and ownership-check")
+	_, _ = fmt.Fprintln(w, "  format                canonical source formatting (-w/--write updates files in place)")
+	_, _ = fmt.Fprintln(w, "  run                   execute in the reference interpreter")
+	_, _ = fmt.Fprintln(w, "  build                 compile to a native executable or freestanding image")
+	_, _ = fmt.Fprintln(w, "  test                  run test_* functions across interpreter and native builds")
+	_, _ = fmt.Fprintln(w, "  gate                  compare reach costs against kern.gate.json (--update writes it)")
+	_, _ = fmt.Fprintln(w, "  debug                 build with DWARF info and launch lldb with kern-own")
+	_, _ = fmt.Fprintln(w, "  lsp                   run the language server on stdin/stdout")
+	_, _ = fmt.Fprintln(w, "  version               print compiler version and supported schema versions")
+	_, _ = fmt.Fprintln(w, "  emit-ir, emit-asm     emit semantic IR or LLVM IR")
+	_, _ = fmt.Fprintln(w, "  explain-ownership     show ownership state, drop points and accesses for a span or --line=N")
+	_, _ = fmt.Fprintln(w, "  show-layout, show-copies, show-allocations, show-bounds-checks, show-effects, show-reach")
+	_, _ = fmt.Fprintln(w, "  apply-structured-edit apply a machine-API semantic edit")
+	_, _ = fmt.Fprintln(w, "")
+	_, _ = fmt.Fprintln(w, "Files default to the entry of kern.mod, which marks the project root and may set")
+	_, _ = fmt.Fprintln(w, "entry, opt, env, target, output, stack_bytes, board, linker_script, startup and heap_bytes.")
+}
+
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: kern <check|format|emit-ir|explain-ownership|show-*|run|build|test|lsp|version> [flags] [files...]")
-		_, _ = fmt.Fprintln(stderr, "  files default to the entry of kern.mod, the manifest that marks the project root and may set entry, opt, env, target and output; imports are found under that root")
+		printUsage(stderr)
 		return 2
 	}
 	cmd := args[0]
+	if cmd == "help" || cmd == "--help" || cmd == "-h" {
+		if len(args) > 1 {
+			return fail(stdout, "CLI_INVALID_FLAGS", "%s takes no further arguments (got %s)", cmd, args[1])
+		}
+		printUsage(stdout)
+		return 0
+	}
 	if cmd == "version" {
 		return versionCommand(args[1:], currentIdentity(), stdout)
 	}
@@ -79,6 +107,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return lspCommand(args[1:], stdin, stdout, stderr)
 	}
 	human := false
+	writeInPlace := false
 	cliTarget := ""
 	cacheDir := ""
 	lineSpan := 0
@@ -87,6 +116,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	optSet, envSet := false, false
 	var files, roots []string
 	for _, a := range args[1:] {
+		if a == "-w" || a == "--write" {
+			if cmd != "format" {
+				return fail(stdout, "CLI_INVALID_FLAGS", "%s is a flag of format", a)
+			}
+			writeInPlace = true
+			continue
+		}
 		if strings.HasPrefix(a, "--root=") {
 			// show-reach: the roots, as the request's `roots`
 			if cmd != "show-reach" {
@@ -233,7 +269,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		req.Span = &diag.RequestSpan{File: srcs[0].Name, Start: lineStart(srcs[0].Bytes, lineSpan), End: lineEnd(srcs[0].Bytes, lineSpan)}
 	}
 	if cmd == "format" {
-		return runFormat(req, wire, srcs, human, stdout, stderr)
+		return runFormat(req, wire, srcs, human, writeInPlace, stdout, stderr)
 	}
 	if cmd == "emit-ir" {
 		return emitIR(req, wire, srcs, stdout, stderr)
@@ -319,19 +355,38 @@ func runCheck(req Request, wire string, srcs []*source.File, human bool, cacheDi
 
 // runFormat formats every requested file. Any parse failure makes the whole
 // request fail with the parse diagnostics (ok=false, exit 2) and no result.
-func runFormat(req Request, wire string, srcs []*source.File, human bool, stdout, stderr io.Writer) int {
+// With writeInPlace set (-w/--write), each changed file is written back to disk
+// only after every file formats cleanly.
+func runFormat(req Request, wire string, srcs []*source.File, human, writeInPlace bool, stdout, stderr io.Writer) int {
 	files, ds, err := formatHook(srcs)
 	if err != nil {
 		if code := internal(req, wire, err, stdout, stderr); code != 0 {
 			return code
 		}
 	}
+	if len(ds) == 0 && writeInPlace {
+		for i, f := range files {
+			if bytes.Equal(srcs[i].Bytes, []byte(f.Formatted)) {
+				continue
+			}
+			mode := os.FileMode(0o644)
+			if fi, serr := os.Stat(f.File); serr == nil {
+				mode = fi.Mode().Perm()
+			}
+			if werr := os.WriteFile(f.File, []byte(f.Formatted), mode); werr != nil {
+				wds := []diag.Diagnostic{diag.New("API_FILE_NOT_FOUND", f.File, diag.Span{}, "cannot write %s: %v", f.File, werr)}
+				return endWith(human, wire, wds, stdout)
+			}
+		}
+	}
 	if human {
 		for _, d := range ds {
 			_, _ = fmt.Fprintln(stdout, diag.Render(d))
 		}
-		for _, f := range files {
-			_, _ = io.WriteString(stdout, f.Formatted)
+		if !writeInPlace {
+			for _, f := range files {
+				_, _ = io.WriteString(stdout, f.Formatted)
+			}
 		}
 		if len(ds) > 0 {
 			return 2

@@ -93,6 +93,53 @@ func TestCLIContracts(t *testing.T) {
 	if code, resp, _ := runWith(t, []string{"frobnicate"}, ""); code != 2 || resp.Diagnostics[0].Code != "API_UNKNOWN_COMMAND" {
 		t.Fatalf("unknown command before stdin: exit %d resp %+v", code, resp)
 	}
+	// help, --help and -h print usage to stdout and exit 0
+	for _, flag := range []string{"help", "--help", "-h"} {
+		var out, errb bytes.Buffer
+		if code := run([]string{flag}, strings.NewReader(""), &out, &errb); code != 0 || !strings.Contains(out.String(), "usage: kern") || !strings.Contains(out.String(), "gate") {
+			t.Fatalf("%s: exit %d out=%q err=%q", flag, code, out.String(), errb.String())
+		}
+	}
+	if code, resp, _ := runWith(t, []string{"--help", "extra"}, ""); code != 2 || resp.Diagnostics[0].Code != "CLI_INVALID_FLAGS" {
+		t.Fatalf("--help extra: exit %d resp %+v", code, resp)
+	}
+	if code, resp, _ := runWith(t, []string{"check", "-w", ok}, ""); code != 2 || resp.Diagnostics[0].Code != "CLI_INVALID_FLAGS" {
+		t.Fatalf("check -w: exit %d resp %+v", code, resp)
+	}
+}
+
+func TestFormatWriteInPlace(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "messy.kern")
+	messy := "module m\nfunc main() -> i32 {\nreturn   0i32\n}\n"
+	if err := os.WriteFile(path, []byte(messy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := run([]string{"format", "-w", "--human", path}, strings.NewReader(""), &out, &errb); code != 0 || out.Len() != 0 {
+		t.Fatalf("format -w --human: exit %d out=%q err=%q", code, out.String(), errb.String())
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := format.Format(&source.File{Name: path, Bytes: []byte(messy)})
+	if string(got) != string(want) {
+		t.Fatalf("formatted file = %q, want %q", got, want)
+	}
+	// syntax error in any file must leave disk untouched
+	bad := filepath.Join(dir, "bad.kern")
+	badSrc := "module m\nfunc (\n"
+	if err := os.WriteFile(bad, []byte(badSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, resp, _ := runWith(t, []string{"format", "--write", bad}, ""); code != 2 || resp.OK || resp.Diagnostics[0].Code != "SYNTAX" {
+		t.Fatalf("format --write bad: exit %d resp %+v", code, resp)
+	}
+	after, _ := os.ReadFile(bad)
+	if string(after) != badSrc {
+		t.Fatalf("bad file was modified on syntax error: %q", after)
+	}
 }
 
 func TestInternalError(t *testing.T) {
