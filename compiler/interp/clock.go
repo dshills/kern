@@ -43,14 +43,49 @@ func sleepChunks(ns uint64) []time.Duration {
 }
 
 // f64Digits is str_f64_digits: the fewest correctly rounded significant
-// digits, 1 to 17, that read back as v, in exponent form, the same search
-// the native runtime makes with snprintf and strtod (specs/float-text).
+// digits, 1 to 17, that read back as v, in exponent form, matching the
+// native runtimes (specs/float-text).
 func f64Digits(v float64) string {
-	var s string
-	for p := 1; p <= 17; p++ {
-		s = strconv.FormatFloat(v, 'e', p-1, 64)
-		if r, err := strconv.ParseFloat(s, 64); err == nil && r == v {
-			break
+	bits := math.Float64bits(v)
+	if bits<<1 == 0 {
+		if bits>>63 != 0 {
+			return "-0e+00"
+		}
+		return "0e+00"
+	}
+	matches := func(s string) bool {
+		r, err := strconv.ParseFloat(s, 64)
+		return err == nil && math.Float64bits(r) == bits
+	}
+	// Normal powers of two have an asymmetric round-back interval; scan linearly.
+	if bits&((1<<52)-1) == 0 && (bits>>52)&0x7ff > 1 {
+		for p := 1; p <= 17; p++ {
+			s := strconv.FormatFloat(v, 'e', p-1, 64)
+			if p == 17 || matches(s) {
+				return s
+			}
+		}
+	}
+	// Every other finite nonzero double has a symmetric round-back interval,
+	// so round-tripping is monotone in p. Probe 15 and 16 first and binary
+	// search [1..15] only when 15 already round-trips.
+	s := strconv.FormatFloat(v, 'e', 14, 64)
+	if !matches(s) {
+		s = strconv.FormatFloat(v, 'e', 15, 64)
+		if !matches(s) {
+			return strconv.FormatFloat(v, 'e', 16, 64)
+		}
+		return s
+	}
+	lo, hi := 1, 15
+	for lo < hi {
+		mid := (lo + hi) / 2
+		probe := strconv.FormatFloat(v, 'e', mid-1, 64)
+		if matches(probe) {
+			hi = mid
+			s = probe
+		} else {
+			lo = mid + 1
 		}
 	}
 	return s

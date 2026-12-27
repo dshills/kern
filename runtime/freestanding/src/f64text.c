@@ -325,15 +325,49 @@ static double f64t_parse(const char *p, int64_t n) {
 // significant digits, 1 to 17, that read back as v. Returns the length.
 int64_t kern_str_f64_digits(double v, char *buf, int64_t n) {
     uint64_t bits = f64t_bits(v);
-    uint8_t dig[18] = {0};
-    int sticky = 0;
-    int64_t E = 0;
-    if ((bits << 1) != 0) E = f64t_digits18(bits, dig, &sticky);
     char tmp[32];
     int len = 0;
-    for (int p = 1; p <= 17; p++) {
-        len = f64t_format(bits, dig, E, sticky, p, tmp);
-        if (f64t_bits(f64t_parse(tmp, len)) == bits) break;
+    if ((bits << 1) == 0) {
+        if (bits >> 63) tmp[len++] = '-';
+        tmp[len++] = '0';
+        tmp[len++] = 'e';
+        tmp[len++] = '+';
+        tmp[len++] = '0';
+        tmp[len++] = '0';
+    } else {
+        uint8_t dig[18] = {0};
+        int sticky = 0;
+        int64_t E = f64t_digits18(bits, dig, &sticky);
+        if ((bits & ((1ull << 52) - 1)) == 0 && ((bits >> 52) & 0x7ffu) > 1u) {
+            // Normal powers of two have an asymmetric round-back interval;
+            // scan linearly so the smallest p is always chosen.
+            for (int p = 1; p <= 17; p++) {
+                len = f64t_format(bits, dig, E, sticky, p, tmp);
+                if (p == 17 || f64t_bits(f64t_parse(tmp, len)) == bits) break;
+            }
+        } else {
+            // Symmetric round-back interval: round-tripping is monotone in p.
+            len = f64t_format(bits, dig, E, sticky, 15, tmp);
+            if (f64t_bits(f64t_parse(tmp, len)) != bits) {
+                len = f64t_format(bits, dig, E, sticky, 16, tmp);
+                if (f64t_bits(f64t_parse(tmp, len)) != bits) {
+                    len = f64t_format(bits, dig, E, sticky, 17, tmp);
+                }
+            } else {
+                int lo = 1, hi = 15, last = 15;
+                while (lo < hi) {
+                    int mid = (lo + hi) / 2;
+                    len = f64t_format(bits, dig, E, sticky, mid, tmp);
+                    last = mid;
+                    if (f64t_bits(f64t_parse(tmp, len)) == bits) {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                if (last != hi) len = f64t_format(bits, dig, E, sticky, hi, tmp);
+            }
+        }
     }
     if (n < 0) n = 0;
     if (len > n) len = (int)n;

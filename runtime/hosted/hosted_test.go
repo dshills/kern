@@ -1,9 +1,14 @@
 package hosted
 
 import (
+	"bufio"
+	"fmt"
+	"math"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -107,5 +112,109 @@ int main(void) {
 	}
 	if out, err := exec.Command(exe).CombinedOutput(); err != nil {
 		t.Fatalf("driver failed: %v\n%s", err, out)
+	}
+}
+
+func linearGoDigits(v float64) string {
+	bits := math.Float64bits(v)
+	var s string
+	for p := 1; p <= 17; p++ {
+		s = strconv.FormatFloat(v, 'e', p-1, 64)
+		if r, _ := strconv.ParseFloat(s, 64); math.Float64bits(r) == bits {
+			break
+		}
+	}
+	return s
+}
+
+// TestHostedF64DigitsDifferential verifies that kern_str_f64_digits in the
+// hosted runtime matches the exact 1..17 linear reference across special
+// values, all powers of two, subnormals, truncation bounds, and 100k random
+// finite doubles.
+func TestHostedF64DigitsDifferential(t *testing.T) {
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Skip("clang not on PATH")
+	}
+	dir := t.TempDir()
+	driver := `
+#include <inttypes.h>
+int main(void) {
+    char line[64];
+    while (fgets(line, sizeof line, stdin) != NULL) {
+        uint64_t bits = 0;
+        long long lim = 40;
+        if (sscanf(line, "%" SCNx64 " %lld", &bits, &lim) < 1) continue;
+        double v;
+        memcpy(&v, &bits, sizeof v);
+        char out[40];
+        int64_t n = kern_str_f64_digits(v, out, (int64_t)lim);
+        fwrite(out, 1, (size_t)n, stdout);
+        fputc('\n', stdout);
+    }
+    return 0;
+}
+`
+	src := filepath.Join(dir, "driver.c")
+	if err := os.WriteFile(src, []byte(Source+"\n"+driver), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "driver")
+	args := []string{"-O2", "-Wall", "-Wextra", "-Wshadow", "-Wmissing-prototypes", "-Wstrict-prototypes", "-Wvla", "-Werror", "-o", exe, src, "-lpthread", "-lm"}
+	if out, err := exec.Command(clang, args...).CombinedOutput(); err != nil {
+		t.Fatalf("clang failed: %v\n%s", err, out)
+	}
+
+	vs := []float64{
+		0, math.Copysign(0, -1),
+		math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64,
+		math.Float64frombits(0x000fffffffffffff), -math.Float64frombits(0x000fffffffffffff),
+		math.Float64frombits(0x0010000000000000), -math.Float64frombits(0x0010000000000000),
+		math.MaxFloat64, -math.MaxFloat64,
+		1, 0.1, 0.3, 9.5, 99.5, 0.095, 999.75, 9.999999999999999e22,
+		math.Nextafter(1, 0), math.Nextafter(1, 2),
+		math.Nextafter(2, 0), math.Nextafter(2, 4),
+	}
+	for e := -323; e <= 308; e++ {
+		v, _ := strconv.ParseFloat("1e"+strconv.Itoa(e), 64)
+		vs = append(vs, v, -v)
+	}
+	for e := -1074; e <= 1023; e++ {
+		p := math.Ldexp(1, e)
+		vs = append(vs, p, -p, math.Nextafter(p, 0), math.Nextafter(p, math.Inf(1)))
+	}
+	r := rand.New(rand.NewSource(20261227))
+	for len(vs) < 100000 {
+		v := math.Float64frombits(r.Uint64())
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			vs = append(vs, v)
+		}
+	}
+
+	var in strings.Builder
+	for _, v := range vs {
+		fmt.Fprintf(&in, "%016x 40\n", math.Float64bits(v))
+	}
+	cmd := exec.Command(exe)
+	cmd.Stdin = strings.NewReader(in.String())
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("driver failed: %v", err)
+	}
+	sc := bufio.NewScanner(strings.NewReader(string(out)))
+	i := 0
+	for sc.Scan() {
+		if i >= len(vs) {
+			t.Fatalf("extra output line %q", sc.Text())
+		}
+		got := sc.Text()
+		want := linearGoDigits(vs[i])
+		if got != want {
+			t.Fatalf("v=%v (%#016x): hosted %q != ref %q", vs[i], math.Float64bits(vs[i]), got, want)
+		}
+		i++
+	}
+	if i != len(vs) {
+		t.Fatalf("got %d lines, want %d", i, len(vs))
 	}
 }

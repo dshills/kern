@@ -7,15 +7,59 @@
 // run in the C locale with round-to-nearest, both correctly rounded; the
 // interpreter runs the same search with Go's strconv.
 
+static int kern_f64_bits_eq(double a, uint64_t bbits) {
+    uint64_t abits;
+    memcpy(&abits, &a, sizeof abits);
+    return abits == bbits;
+}
+
 // kern_str_f64_digits writes the round-trip digits of a finite v in
 // exponent form ([-]d[.ddd]e+XX): the fewest correctly rounded
 // significant digits, 1 to 17, that read back as v. Returns the length.
 int64_t kern_str_f64_digits(double v, char *buf, int64_t n) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
     char tmp[40];
     int len = 0;
-    for (int p = 1; p <= 17; p++) {
-        len = snprintf(tmp, sizeof tmp, "%.*e", p - 1, v);
-        if (strtod(tmp, NULL) == v) break;
+    if ((bits << 1) == 0) {
+        const char *z = (bits >> 63) ? "-0e+00" : "0e+00";
+        len = (bits >> 63) ? 6 : 5;
+        kern_copy(tmp, z, (size_t)len);
+    } else if ((bits & ((1ull << 52) - 1)) == 0 && ((bits >> 52) & 0x7ffu) > 1u) {
+        // Normal powers of two have an asymmetric round-back interval
+        // [v - ulp/4, v + ulp/2], so round-tripping is not guaranteed
+        // monotone in p; scan linearly.
+        for (int p = 1; p <= 17; p++) {
+            len = snprintf(tmp, sizeof tmp, "%.*e", p - 1, v);
+            if (p == 17 || kern_f64_bits_eq(strtod(tmp, NULL), bits)) break;
+        }
+    } else {
+        // Every other finite nonzero double has a symmetric round-back
+        // interval and the p-digit decimal grid embeds in the (p+1)-digit
+        // grid, so round-tripping is monotone in p. Most finite doubles
+        // need 15..17 digits: probe 15 and 16 first and binary-search
+        // [1..15] only when 15 already round-trips.
+        len = snprintf(tmp, sizeof tmp, "%.*e", 14, v);
+        if (!kern_f64_bits_eq(strtod(tmp, NULL), bits)) {
+            len = snprintf(tmp, sizeof tmp, "%.*e", 15, v);
+            if (!kern_f64_bits_eq(strtod(tmp, NULL), bits)) {
+                len = snprintf(tmp, sizeof tmp, "%.*e", 16, v);
+            }
+        } else {
+            int lo = 1, hi = 15;
+            char probe[40];
+            while (lo < hi) {
+                int mid = (lo + hi) / 2;
+                int plen = snprintf(probe, sizeof probe, "%.*e", mid - 1, v);
+                if (kern_f64_bits_eq(strtod(probe, NULL), bits)) {
+                    hi = mid;
+                    len = plen;
+                    kern_copy(tmp, probe, (size_t)plen);
+                } else {
+                    lo = mid + 1;
+                }
+            }
+        }
     }
     if (n < 0) n = 0;
     if (len > n) len = (int)n;
