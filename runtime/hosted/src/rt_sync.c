@@ -4,6 +4,7 @@
 // ---- Shared ----
 
 struct kern_shared { _Atomic uint64_t count; int64_t size; char data[]; };
+_Static_assert(offsetof(kern_shared, data) == 16, "kern_shared.data offset matches inline Shared.get (compiler/backend/llvm/calls.go)");
 void *kern_shared_new(int64_t size, const void *src, const kern_loc *at) {
     kern_shared *s = kern_alloc(sizeof *s + (size_t)size, at);
     atomic_init(&s->count, 1); s->size = size;
@@ -120,7 +121,7 @@ int32_t kern_park_ns(_Atomic(uint32_t) *w, uint32_t expect, uint64_t ns) {
 #endif
 
 struct kern_mutex { _Atomic(uint32_t) state; _Atomic(uintptr_t) owner; int64_t size; char data[]; };
-_Static_assert(offsetof(kern_mutex, owner) == 8 && offsetof(kern_mutex, size) == 16 && offsetof(kern_mutex, data) == 24, "the state and the owner share the first 16 bytes (specs/perf-gaps/SPEC.md R6)");
+_Static_assert(offsetof(kern_mutex, state) == 0 && offsetof(kern_mutex, owner) == 8 && offsetof(kern_mutex, size) == 16 && offsetof(kern_mutex, data) == 24 && sizeof(uintptr_t) == 8 && sizeof(pthread_t) == 8, "the state and the owner share the first 16 bytes (specs/perf-gaps/SPEC.md R6) and match inline Mutex fast paths");
 static inline uintptr_t kern_self(void) { return (uintptr_t)pthread_self(); }
 void *kern_mutex_new(int64_t size, const void *src, const kern_loc *at) {
     kern_mutex *mx = kern_alloc(sizeof *mx + (size_t)size, at);

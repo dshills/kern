@@ -695,3 +695,72 @@ func main() -> i32 {
 		}
 	}
 }
+
+func TestEmitInlineSync(t *testing.T) {
+	src := `module t
+func bump(sh: view[Shared[Mutex[u64]]], delta: u64) -> u64 {
+    var acc: u64 = 0u64
+    with m := sh.get() {
+        with g := m.lock() {
+            g = g + delta
+            acc = g
+        }
+        acc = acc + 1u64
+        if m.try_with(|v: edit[u64]| { v = v + 1u64 }) {
+            acc = acc + 1u64
+        }
+    }
+    return acc
+}
+func main() -> i32 {
+    sh := Shared[Mutex[u64]].new(Mutex[u64].new(1u64))
+    if bump(sh, 2u64) == 5u64 { return 0i32 }
+    return 1i32
+}
+`
+	relIR := emitWith(t, src, llvm.Options{Triple: "aarch64-apple-macosx", Release: true})
+	for _, want := range []string{
+		"declare i64 @pthread_self() nounwind memory(none)",
+		"getelementptr inbounds i8, ptr ", // Shared.get (+16) and Mutex.held (+24)
+		", i64 16",
+		", i64 24",
+		"cmpxchg ptr ",
+		"call ptr @kern_mutex_lock(ptr ",
+		") cold",
+		"atomicrmw xchg ptr ",
+		"call void @kern_unpark_one(ptr ",
+	} {
+		if !strings.Contains(relIR, want) {
+			t.Fatalf("release IR missing %q:\n%s", want, relIR)
+		}
+	}
+	for _, forbid := range []string{"@kern_shared_get", "@kern_mutex_unlock", "@kern_mutex_try_lock", "@kern_mutex_data"} {
+		if strings.Contains(relIR, forbid) {
+			t.Fatalf("release IR unexpectedly calls %s:\n%s", forbid, relIR)
+		}
+	}
+
+	// Debug mode keeps every runtime entry call (ABI coverage and debug frames).
+	dbgIR := emitWith(t, src, llvm.Options{Triple: "aarch64-apple-macosx", Release: false})
+	for _, want := range []string{"@kern_shared_get", "@kern_mutex_lock", "@kern_mutex_unlock", "@kern_mutex_try_lock", "@kern_mutex_data"} {
+		if !strings.Contains(dbgIR, want) {
+			t.Fatalf("debug IR missing %s:\n%s", want, dbgIR)
+		}
+	}
+	if strings.Contains(dbgIR, "@pthread_self") {
+		t.Fatalf("debug IR unexpectedly declares @pthread_self:\n%s", dbgIR)
+	}
+
+	// Verify clang accepts the release IR with curLabel updates across trap PHIs.
+	if clang, err := exec.LookPath("clang"); err == nil {
+		dir := t.TempDir()
+		ll := filepath.Join(dir, "sync.ll")
+		obj := filepath.Join(dir, "sync.o")
+		if err := os.WriteFile(ll, []byte(relIR), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(clang, "-x", "ir", "-O2", "-c", "-Wno-override-module", "-o", obj, ll).CombinedOutput(); err != nil {
+			t.Fatalf("clang rejected release sync IR: %v\n%s", err, out)
+		}
+	}
+}

@@ -500,6 +500,14 @@ func (fe *fnEmit) loadResult(dst *ir.Value, ptr string) {
 }
 
 func (fe *fnEmit) rt(name, sig string, args string) string {
+	return fe.rtCall(name, sig, args, "")
+}
+
+func (fe *fnEmit) rtCold(name, sig string, args string) string {
+	return fe.rtCall(name, sig, args, " cold")
+}
+
+func (fe *fnEmit) rtCall(name, sig string, args string, suffix string) string {
 	fe.e.declare(name, sig)
 	ret := sig[:strings.Index(sig, " (")]
 	if isRuntimeEntry(name) {
@@ -509,12 +517,108 @@ func (fe *fnEmit) rt(name, sig string, args string) string {
 		}
 	}
 	if ret == "void" {
-		fe.emit("call void @%s(%s)", name, args)
+		fe.emit("call void @%s(%s)%s", name, args, suffix)
 		return ""
 	}
 	r := fe.next("t")
-	fe.emit("%s = call %s @%s(%s)", r, ret, name, args)
+	fe.emit("%s = call %s @%s(%s)%s", r, ret, name, args, suffix)
 	return r
+}
+
+// inlineSync reports whether hosted release-only sync fast paths
+// (Shared.get, Mutex.lock/unlock/try_acquire/held) should be emitted inline.
+// Debug, freestanding and recording builds keep the runtime calls.
+func (fe *fnEmit) inlineSync() bool {
+	return fe.e.opts.Release && !fe.e.opts.Freestanding && !fe.e.opts.Record
+}
+
+// pthreadSelf returns the calling thread's pthread_self() value as i64.
+// Declared nounwind memory(none) so LLVM can hoist it out of loops once per
+// thread (kern threads are OS pthreads and never migrate across calls).
+func (fe *fnEmit) pthreadSelf() string {
+	if !fe.e.runtime["pthread_self"] {
+		fe.e.runtime["pthread_self"] = true
+		fe.e.decls.WriteString("declare i64 @pthread_self() nounwind memory(none)\n")
+	}
+	r := fe.next("t")
+	fe.emit("%s = call i64 @pthread_self()", r)
+	return r
+}
+
+// inlineMutexLock emits the uncontended CAS fast path of kern_mutex_lock
+// (state 0 -> 1, owner = pthread_self(), data at +24) and falls back to the
+// runtime's kern_mutex_lock on contention or recursive acquisition.
+func (fe *fnEmit) inlineMutexLock(mx string, pos ast.Pos) string {
+	self := fe.pthreadSelf()
+	cas := fe.next("mxc")
+	ok := fe.next("mxok")
+	fast := fe.next("mxfast")[1:]
+	slow := fe.next("mxslow")[1:]
+	done := fe.next("mxdone")[1:]
+	fe.emit("%s = cmpxchg ptr %s, i32 0, i32 1 acquire monotonic, align 4", cas, mx)
+	fe.emit("%s = extractvalue { i32, i1 } %s, 1", ok, cas)
+	fe.emit("br i1 %s, label %%%s, label %%%s", ok, fast, slow)
+	fmt.Fprintf(&fe.body, "%s:\n", slow)
+	fe.curLabel = slow
+	slowPtr := fe.rtCold("kern_mutex_lock", "ptr (ptr, ptr)", "ptr "+mx+", ptr "+fe.loc(pos))
+	fe.emit("br label %%%s", done)
+	fmt.Fprintf(&fe.body, "%s:\n", fast)
+	fe.curLabel = fast
+	own := fe.next("mxo")
+	fe.emit("%s = getelementptr inbounds i8, ptr %s, i64 8", own, mx)
+	fe.emit("store atomic i64 %s, ptr %s monotonic, align 8", self, own)
+	fastPtr := fe.next("mxfp")
+	fe.emit("%s = getelementptr inbounds i8, ptr %s, i64 24", fastPtr, mx)
+	fe.emit("br label %%%s", done)
+	fmt.Fprintf(&fe.body, "%s:\n", done)
+	fe.curLabel = done
+	res := fe.next("mxp")
+	fe.emit("%s = phi ptr [ %s, %%%s ], [ %s, %%%s ]", res, fastPtr, fast, slowPtr, slow)
+	return res
+}
+
+// inlineMutexUnlock emits the uncontended fast path of kern_mutex_unlock
+// (owner = 0, atomicrmw xchg state -> 0 release) and calls kern_unpark_one
+// only when waiters were parked (prior state == 2).
+func (fe *fnEmit) inlineMutexUnlock(mx string) {
+	own := fe.next("uxo")
+	old := fe.next("uxold")
+	wake := fe.next("uxwake")
+	slow := fe.next("uxslow")[1:]
+	done := fe.next("uxdone")[1:]
+	fe.emit("%s = getelementptr inbounds i8, ptr %s, i64 8", own, mx)
+	fe.emit("store atomic i64 0, ptr %s monotonic, align 8", own)
+	fe.emit("%s = atomicrmw xchg ptr %s, i32 0 release, align 4", old, mx)
+	fe.emit("%s = icmp eq i32 %s, 2", wake, old)
+	fe.emit("br i1 %s, label %%%s, label %%%s", wake, slow, done)
+	fmt.Fprintf(&fe.body, "%s:\n", slow)
+	fe.curLabel = slow
+	fe.rtCold("kern_unpark_one", "void (ptr)", "ptr "+mx)
+	fe.emit("br label %%%s", done)
+	fmt.Fprintf(&fe.body, "%s:\n", done)
+	fe.curLabel = done
+}
+
+// inlineMutexTryAcquire emits the inline fast path of kern_mutex_try_lock
+// (state 0 -> 1, owner = pthread_self() on success).
+func (fe *fnEmit) inlineMutexTryAcquire(mx string) string {
+	cas := fe.next("tlc")
+	ok := fe.next("tlok")
+	acq := fe.next("tlacq")[1:]
+	done := fe.next("tldone")[1:]
+	fe.emit("%s = cmpxchg ptr %s, i32 0, i32 1 acquire monotonic, align 4", cas, mx)
+	fe.emit("%s = extractvalue { i32, i1 } %s, 1", ok, cas)
+	fe.emit("br i1 %s, label %%%s, label %%%s", ok, acq, done)
+	fmt.Fprintf(&fe.body, "%s:\n", acq)
+	fe.curLabel = acq
+	self := fe.pthreadSelf()
+	own := fe.next("tlo")
+	fe.emit("%s = getelementptr inbounds i8, ptr %s, i64 8", own, mx)
+	fe.emit("store atomic i64 %s, ptr %s monotonic, align 8", self, own)
+	fe.emit("br label %%%s", done)
+	fmt.Fprintf(&fe.body, "%s:\n", done)
+	fe.curLabel = done
+	return ok
 }
 
 func (fe *fnEmit) intrinsic(c *ir.Call) {
@@ -1120,22 +1224,46 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		fe.rt("kern_condvar_try_new", "void (ptr, i64, ptr)", "ptr "+out+", i64 "+fmt.Sprintf("%d", off)+", ptr "+fe.loc(c.Pos))
 		fe.loadResult(d, out)
 	case "Shared.get":
-		setDst(fe.rt("kern_shared_get", "ptr (ptr)", "ptr "+fe.handle(a[0])))
+		if fe.inlineSync() {
+			r := fe.next("t")
+			fe.emit("%s = getelementptr inbounds i8, ptr %s, i64 16", r, fe.handle(a[0]))
+			setDst(r)
+		} else {
+			setDst(fe.rt("kern_shared_get", "ptr (ptr)", "ptr "+fe.handle(a[0])))
+		}
 	case "Shared.clone":
 		setDst(fe.rt("kern_shared_clone", "ptr (ptr, ptr)", "ptr "+fe.handle(a[0])+", ptr "+fe.loc(c.Pos)))
 	case "Mutex.new":
 		setDst(fe.rt("kern_mutex_new", "ptr (i64, ptr, ptr)", "i64 "+sz(a[0].Type)+", ptr "+fe.spill(a[0])+", ptr "+fe.loc(c.Pos)))
 	case "Mutex.lock":
-		setDst(fe.rt("kern_mutex_lock", "ptr (ptr, ptr)", "ptr "+fe.handle(a[0])+", ptr "+fe.loc(c.Pos)))
+		if fe.inlineSync() {
+			setDst(fe.inlineMutexLock(fe.handle(a[0]), c.Pos))
+		} else {
+			setDst(fe.rt("kern_mutex_lock", "ptr (ptr, ptr)", "ptr "+fe.handle(a[0])+", ptr "+fe.loc(c.Pos)))
+		}
 	case "Mutex.unlock":
-		fe.rt("kern_mutex_unlock", "void (ptr)", "ptr "+fe.handle(a[0]))
+		if fe.inlineSync() {
+			fe.inlineMutexUnlock(fe.handle(a[0]))
+		} else {
+			fe.rt("kern_mutex_unlock", "void (ptr)", "ptr "+fe.handle(a[0]))
+		}
 	case "Mutex.try_acquire":
-		r := fe.rt("kern_mutex_try_lock", "i32 (ptr)", "ptr "+fe.handle(a[0]))
-		ok := fe.next("t")
-		fe.emit("%s = icmp ne i32 %s, 0", ok, r)
-		setDst(ok)
+		if fe.inlineSync() {
+			setDst(fe.inlineMutexTryAcquire(fe.handle(a[0])))
+		} else {
+			r := fe.rt("kern_mutex_try_lock", "i32 (ptr)", "ptr "+fe.handle(a[0]))
+			ok := fe.next("t")
+			fe.emit("%s = icmp ne i32 %s, 0", ok, r)
+			setDst(ok)
+		}
 	case "Mutex.held":
-		setDst(fe.rt("kern_mutex_data", "ptr (ptr)", "ptr "+fe.handle(a[0])))
+		if fe.inlineSync() {
+			r := fe.next("t")
+			fe.emit("%s = getelementptr inbounds i8, ptr %s, i64 24", r, fe.handle(a[0]))
+			setDst(r)
+		} else {
+			setDst(fe.rt("kern_mutex_data", "ptr (ptr)", "ptr "+fe.handle(a[0])))
+		}
 	// parking (specs/runtime RD1): the atomic's cell is the word waited on
 	case "park":
 		fe.rt("kern_park", "void (ptr, i32)", "ptr "+fe.cell(a[0])+", i32 "+fe.v(a[1]))

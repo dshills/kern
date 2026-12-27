@@ -184,7 +184,7 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 			triple = FreestandingTriple
 		}
 	}
-	lo := llvm.Options{Triple: triple, Freestanding: opts.Freestanding, StackCheck: opts.Freestanding && !opts.NoStackCheck, TSan: opts.TSan, ASan: opts.Sanitize && !opts.Freestanding, StackBytes: opts.StackBytes, Backtrace: opts.Backtrace, KeepFrames: opts.Backtrace && opts.Opt != "release", ElideChecks: opts.ElideChecks}
+	lo := llvm.Options{Triple: triple, Freestanding: opts.Freestanding, StackCheck: opts.Freestanding && !opts.NoStackCheck, TSan: opts.TSan, ASan: opts.Sanitize && !opts.Freestanding, StackBytes: opts.StackBytes, Backtrace: opts.Backtrace, KeepFrames: opts.Backtrace && opts.Opt != "release", ElideChecks: opts.ElideChecks, Release: opts.Opt == "release"}
 	if opts.Debug {
 		lo.Sources = map[string][]byte{}
 		for _, f := range srcs {

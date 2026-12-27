@@ -255,3 +255,111 @@ func main() -> i32 {
 		t.Fatalf("dbg printed %q (%v), want 42", got, err)
 	}
 }
+
+// Release inline Mutex/Shared fast paths stay ThreadSanitizer-clean under
+// contention (lock, unlock, try_with, Condvar.wait, Shared.get) and still
+// trap on recursive acquisition.
+func TestReleaseInlineSyncTSan(t *testing.T) {
+	if !Available() {
+		t.Skip("no clang")
+	}
+	dir := t.TempDir()
+	// Verify recursive acquisition still traps in release mode.
+	recPath := filepath.Join(dir, "rec.kern")
+	recSrc := `module rec
+func main() -> i32 {
+    a := Shared[Mutex[u64]].new(Mutex[u64].new(1u64))
+    b := a.clone()
+    with g := a.get().lock() {
+        with h := b.get().lock() { h = h + 1u64 }
+        g = g + 1u64
+    }
+    return 0i32
+}
+`
+	if err := os.WriteFile(recPath, []byte(recSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rf, err := source.Load(recPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recExe := filepath.Join(dir, "rec")
+	if ds, err := Build([]*source.File{rf}, recExe, Options{Opt: "release"}); err != nil || len(ds) > 0 {
+		t.Fatalf("release recursive build failed: %v %v", ds, err)
+	}
+	if out, err := exec.Command(recExe).CombinedOutput(); err == nil || !strings.Contains(string(out), "explicit") {
+		t.Fatalf("recursive lock in release must trap explicit, got err=%v out=%q", err, out)
+	}
+
+	// Build and run contended Mutex + try_with + Condvar + Shared under release TSan.
+	tsanPath := filepath.Join(dir, "sync_tsan.kern")
+	tsanSrc := `module sync_tsan
+struct State { count: u64; ready: bool }
+struct SharedState { m: Mutex[State]; cv: Condvar }
+func worker(sh: own Shared[SharedState]) -> u64 {
+    var tried: u64 = 0u64
+    with st := sh.get() {
+        for i in 0u64..1000u64 {
+            with g := st.m.lock() {
+                g.count = g.count + 1u64
+                if g.count == 2000u64 {
+                    g.ready = true
+                    st.cv.notify_all()
+                }
+            }
+            if st.m.try_with(|g: edit[State]| { g.count = g.count + 0u64 }) {
+                tried = tried + 1u64
+            }
+        }
+    }
+    return tried
+}
+func run(sh: view[Shared[SharedState]], alias: view[Shared[SharedState]]) -> Result[i32, SpawnErr] {
+    // try_with while already holding the same lock must return false without trapping.
+    with g := sh.get().m.lock() {
+        if alias.get().m.try_with(|h: edit[State]| { h.count = 999u64 }) {
+            return Ok(3i32)
+        }
+        g.count = 0u64
+    }
+    t1 := thread.spawn(worker, sh.clone())?
+    t2 := thread.spawn(worker, sh.clone())?
+    with st := sh.get() {
+        with g := st.m.lock() {
+            while !g.ready { st.cv.wait(g) }
+        }
+    }
+    u1 := t1.join()
+    u2 := t2.join()
+    with g := sh.get().m.lock() {
+        if g.count == 2000u64 && u1 + u2 <= 2000u64 { return Ok(0i32) }
+    }
+    return Ok(1i32)
+}
+func main() -> i32 {
+    sh := Shared[SharedState].new(SharedState { m: Mutex[State].new(State { count: 0u64, ready: false }), cv: Condvar.new() })
+    alias := sh.clone()
+    match run(sh, alias) {
+        Ok(code) => return code
+        Err(e) => return 2i32
+    }
+}
+`
+	if err := os.WriteFile(tsanPath, []byte(tsanSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tf, err := source.Load(tsanPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsanExe := filepath.Join(dir, "sync_tsan")
+	if ds, err := Build([]*source.File{tf}, tsanExe, Options{Opt: "release", TSan: true}); err != nil || len(ds) > 0 {
+		t.Fatalf("TSan release build failed: %v %v", ds, err)
+	}
+	cmd := exec.Command(tsanExe)
+	cmd.Env = append(os.Environ(), "TSAN_OPTIONS=halt_on_error=1:exitcode=66")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("release TSan sync failed: %v\n%s", err, out)
+	}
+}

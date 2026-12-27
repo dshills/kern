@@ -45,6 +45,10 @@ type Options struct {
 	// Sources enables DWARF emission: file name to bytes, for line and
 	// column numbers (PLAN.md Phase 5 debugger).
 	Sources map[string][]byte
+	// Release enables hosted release-only fast paths (inline Mutex lock,
+	// unlock, try_acquire, held and Shared.get) while keeping debug and
+	// freestanding builds on the runtime entry calls.
+	Release bool
 	// Record keeps a RuntimeRef for every request to declare a runtime
 	// entry (specs/freestanding-availability); EmitRecorded sets it. The
 	// emitted text does not depend on it.
