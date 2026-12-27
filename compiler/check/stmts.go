@@ -105,21 +105,72 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 // checkOutCallUse reports INIT_OUT_RESULT_UNHANDLED when a fallible out call
 // is used other than through ? or as a match subject.
 func (f *fn) checkOutCallUse(e ast.Expr) {
-	call, ok := e.(*ast.CallExpr)
-	if !ok {
+	if e == nil {
 		return
 	}
-	if !f.hasOutArg(call) {
-		return
-	}
-	if n, ok := f.c.info.Types[call].(*resolve.Named); ok && n.Decl.Name == "Result" && n.Decl.Module == "core" {
-		f.errorf("INIT_OUT_RESULT_UNHANDLED", call.Pos, "the result of a fallible out call must be consumed by ? or match")
-		// ? is the fix when the enclosing function returns a Result with the
-		// same error type, so the propagated error type-checks
-		if len(f.fd.Ret) == 1 {
-			if r, ok := f.fd.Ret[0].(*resolve.Named); ok && r.Decl == n.Decl && len(r.Args) == 2 && len(n.Args) == 2 && reflect.DeepEqual(r.Args[1], n.Args[1]) {
-				f.fix(diag.InsertAt(f.file, call.End, "?"))
+	var walk func(ast.Expr)
+	walk = func(cur ast.Expr) {
+		if cur == nil {
+			return
+		}
+		switch x := cur.(type) {
+		case *ast.Paren:
+			walk(x.X)
+		case *ast.Try:
+			// The direct operand of ? consumes the fallible out call; still
+			// inspect its arguments (and receiver) for nested unhandled calls.
+			if call := unwrapCall(x.X); call != nil {
+				walk(call.Fn)
+				for _, a := range call.Args {
+					walk(a.X)
+				}
+			} else {
+				walk(x.X)
 			}
+		case *ast.ClosureExpr:
+			// Checked in its own body pass.
+		case *ast.CallExpr:
+			if f.hasOutArg(x) {
+				if n, ok := f.c.info.Types[x].(*resolve.Named); ok && n.Decl.Name == "Result" && n.Decl.Module == "core" {
+					f.errorf("INIT_OUT_RESULT_UNHANDLED", x.Pos, "the result of a fallible out call must be consumed by ? or match")
+					// ? is the fix when the enclosing function returns a Result with the
+					// same error type, so the propagated error type-checks
+					if len(f.fd.Ret) == 1 {
+						if r, ok := f.fd.Ret[0].(*resolve.Named); ok && r.Decl == n.Decl && len(r.Args) == 2 && len(n.Args) == 2 && reflect.DeepEqual(r.Args[1], n.Args[1]) {
+							f.fix(diag.InsertAt(f.file, x.End, "?"))
+						}
+					}
+				}
+			}
+			walk(x.Fn)
+			for _, a := range x.Args {
+				walk(a.X)
+			}
+		default:
+			ast.Walk(cur, func(n any) bool {
+				if n == cur {
+					return false
+				}
+				if sub, ok := n.(ast.Expr); ok {
+					walk(sub)
+					return true
+				}
+				return false
+			})
+		}
+	}
+	walk(e)
+}
+
+func unwrapCall(e ast.Expr) *ast.CallExpr {
+	for {
+		switch x := e.(type) {
+		case *ast.Paren:
+			e = x.X
+		case *ast.CallExpr:
+			return x
+		default:
+			return nil
 		}
 	}
 }
@@ -135,12 +186,27 @@ func (f *fn) hasOutArg(call *ast.CallExpr) bool {
 
 // finish runs the conflict check for the accesses of the statement.
 func (f *fn) finish(st *flow, s ast.Node) {
-	all := append([]*access{}, f.encl...)
+	if len(f.accs) == 0 {
+		return
+	}
+	enclCount := len(f.encl)
+	for _, sc := range f.scopes {
+		enclCount += len(sc.spawns)
+	}
+	all := make([]*access, 0, enclCount+len(f.accs))
+	all = append(all, f.encl...)
+	for _, sc := range f.scopes {
+		all = append(all, sc.spawns...)
+	}
 	all = append(all, f.accs...)
-	reported := map[[2]*access]bool{}
-	reportedRoot := map[*resolve.Symbol]bool{}
+	var reported map[[2]*access]bool
+	var reportedRoot map[*resolve.Symbol]bool
 	for i := 0; i < len(all); i++ {
-		for j := i + 1; j < len(all); j++ {
+		jStart := i + 1
+		if jStart < enclCount {
+			jStart = enclCount
+		}
+		for j := jStart; j < len(all); j++ {
 			a, b := all[i], all[j]
 			if a.kind == accFreeze && b.kind == accFreeze {
 				continue
@@ -159,10 +225,7 @@ func (f *fn) finish(st *flow, s ast.Node) {
 			// report on the statement's own access
 			own := b
 			other := a
-			if j < len(f.encl) {
-				continue
-			}
-			if i >= len(f.encl) {
+			if i >= enclCount {
 				// both in this statement: report on the later one
 				if a.start > b.start {
 					own, other = a, b
@@ -171,6 +234,10 @@ func (f *fn) finish(st *flow, s ast.Node) {
 			key := [2]*access{own, other}
 			if reported[key] || reportedRoot[own.pl.root] {
 				continue
+			}
+			if reported == nil {
+				reported = map[[2]*access]bool{}
+				reportedRoot = map[*resolve.Symbol]bool{}
 			}
 			reported[key] = true
 			reportedRoot[own.pl.root] = true
@@ -270,6 +337,8 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 			if vs.st == stPartial {
 				all := f.outFieldDrops(st)
 				f.c.info.OutFieldDrops[s] = map[*resolve.Symbol][]string{root: all[root]}
+				t := f.tick()
+				f.accs = append(f.accs, &access{pl: *target, kind: accEdit, start: t, end: t, pos: s.Target.Span()})
 			}
 			f.finish(st, s)
 			st.vars[root] = &varState{st: stInit}
@@ -298,6 +367,8 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 				// one replaces its value
 				f.c.info.AssignDrop[s] = true
 			}
+			t := f.tick()
+			f.accs = append(f.accs, &access{pl: *target, kind: accEdit, start: t, end: t, pos: s.Target.Span()})
 			vs.fields[target.path[0].name] = true
 			vs.st = stPartial
 			if f.allFieldsInit(root, vs) {
@@ -405,13 +476,15 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 		t := f.tick()
 		f.accs = append(f.accs, &access{pl: place{root: r.ownedRoot}, kind: accConsume, start: t, end: t, pos: s.Subject.Span()})
 		f.markMoved(st, r.ownedRoot, s.Subject.Span())
-	} else if s.Move && r != nil && r.pl.root != nil && len(r.pl.path) == 0 && !r.isAccess {
-		// `match move x`: the match consumes the whole variable (Rule 5.3.1),
-		// so nothing of it is dropped afterwards (a generic body is checked
-		// once; an instantiation whose payload has a destructor relies on this)
-		t := f.tick()
-		f.accs = append(f.accs, &access{pl: place{root: r.pl.root}, kind: accConsume, start: t, end: t, pos: s.Subject.Span()})
-		f.markMoved(st, r.pl.root, s.Subject.Span())
+	} else if s.Move && r != nil && !r.owned {
+		// `match move x`: the match consumes the whole owned variable
+		// (Rule 5.3.1); borrowed places, accesses, fields and closure
+		// captures cannot be moved out of.
+		if r.pl.root != nil && !r.isAccess {
+			f.consumePlace(st, r, s.Subject.Span())
+		} else if r.isAccess {
+			f.errorf("OWN_PARTIAL_MOVE", s.Subject.Span(), "cannot move out of an access; use take or replace")
+		}
 	}
 	if r != nil && r.isAccess {
 		f.closeAccess(r)
@@ -422,13 +495,29 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 		f.c.info.OwnedSubject[s] = true
 	}
 	outVar := f.outArgOf(s.Subject)
+	seenOk, seenErr := false, false
 	var results []*flow
 	for _, arm := range s.Arms {
 		armSt := st.clone()
 		if outVar != nil {
-			if arm.Variant == "Ok" {
+			switch {
+			case arm.Variant == "Ok":
+				seenOk = true
 				armSt.vars[outVar] = &varState{st: stInit}
-			} else {
+			case arm.Variant == "Err":
+				seenErr = true
+				armSt.vars[outVar] = &varState{st: stUninit}
+			case arm.Wild:
+				switch {
+				case seenOk && !seenErr:
+					armSt.vars[outVar] = &varState{st: stUninit}
+				case seenErr && !seenOk:
+					armSt.vars[outVar] = &varState{st: stInit}
+				default:
+					f.errorf("INIT_OUT_RESULT_UNHANDLED", arm.Pos, "wildcard arm matches both Ok and Err of a fallible out call")
+					armSt.vars[outVar] = &varState{st: stUninit}
+				}
+			default:
 				armSt.vars[outVar] = &varState{st: stUninit}
 			}
 		}
@@ -497,10 +586,10 @@ func armFreeze(info *resolve.Info, arm *ast.Arm) (frozen bool, note *diag.Relate
 }
 
 // outArgOf returns the out-argument symbol of a fallible out call used as a
-// match subject, or nil.
+// match subject or ? operand, or nil.
 func (f *fn) outArgOf(e ast.Expr) *resolve.Symbol {
-	call, ok := e.(*ast.CallExpr)
-	if !ok {
+	call := unwrapCall(e)
+	if call == nil {
 		return nil
 	}
 	for _, a := range call.Args {

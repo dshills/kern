@@ -1003,31 +1003,89 @@ func isUnitType(t Type) bool {
 
 // captures lists the outer symbols a closure body uses, in order of first
 // use, each marked edit when the body assigns to, takes from, replaces,
-// moves, or passes as an edit or out argument a place rooted at it.
+// moves, or passes as an edit or out argument a place rooted at it (including
+// through inner with/match/for access bindings derived from it).
 func (c *fnCtx) captures(body *ast.Block, outer map[*Symbol]bool) []*Capture {
 	var out []*Capture
 	index := map[*Symbol]int{}
+	type origin struct {
+		sym *Symbol
+		id  *ast.Ident
+	}
+	derived := map[*Symbol]origin{}
+	resolveOrigin := func(sym *Symbol, id *ast.Ident) (*Symbol, *ast.Ident) {
+		seen := map[*Symbol]bool{}
+		for sym != nil && !seen[sym] {
+			seen[sym] = true
+			if outer[sym] {
+				return sym, id
+			}
+			o, ok := derived[sym]
+			if !ok {
+				return nil, nil
+			}
+			sym, id = o.sym, o.id
+		}
+		return nil, nil
+	}
 	note := func(e ast.Expr, edit bool) {
 		id := rootIdent(e)
 		if id == nil {
 			return
 		}
-		sym := c.r.prog.Info.Idents[id]
-		if sym == nil || !outer[sym] {
+		sym, origID := resolveOrigin(c.r.prog.Info.Idents[id], id)
+		if sym == nil {
 			return
 		}
 		i, ok := index[sym]
 		if !ok {
 			i = len(out)
 			index[sym] = i
-			out = append(out, &Capture{Sym: sym, Ident: id})
+			out = append(out, &Capture{Sym: sym, Ident: origID})
 		}
 		if edit {
 			out[i].Edit = true
 		}
 	}
+	linkDerived := func(bind *Symbol, srcExpr ast.Expr) {
+		if bind == nil || (bind.Kind != SymAccess && !bind.CopyBound) {
+			return
+		}
+		id := rootIdent(srcExpr)
+		if id == nil {
+			return
+		}
+		if srcSym, origID := resolveOrigin(c.r.prog.Info.Idents[id], id); srcSym != nil {
+			derived[bind] = origin{sym: srcSym, id: origID}
+		}
+	}
 	ast.Walk(body, func(n any) bool {
 		switch x := n.(type) {
+		case *ast.With:
+			if sym := c.r.prog.Info.Decls[x]; sym != nil {
+				linkDerived(sym, x.Subject)
+			}
+			for i := range x.NamePos {
+				if sym := c.r.prog.Info.Decls[&x.NamePos[i]]; sym != nil {
+					linkDerived(sym, x.Subject)
+				}
+			}
+		case *ast.Match:
+			if x.Move {
+				note(x.Subject, true)
+			} else {
+				for _, arm := range x.Arms {
+					for i := range arm.BindPos {
+						if sym := c.r.prog.Info.Decls[&arm.BindPos[i]]; sym != nil {
+							linkDerived(sym, x.Subject)
+						}
+					}
+				}
+			}
+		case *ast.For:
+			if sym := c.r.prog.Info.Decls[x]; sym != nil {
+				linkDerived(sym, x.Iter)
+			}
 		case *ast.Ident:
 			note(x, false)
 		case *ast.Assign:

@@ -515,9 +515,10 @@ func (fl *fnLower) slice(x *ast.SliceExpr) operand {
 	np.Path = append(append([]ir.PathElem{}, seq.Path...), ir.PathElem{Kind: ir.PathSlice, Lo: lo, Hi: hi})
 	fl.emit(&ir.AccessBegin{Dst: v, Edit: permOf2(base) == ast.ConvEdit, Place: np, Pos: x.Pos})
 	if base.access != nil && base.ownsAccess {
-		// the sub-slice derives from the projection; end the parent when the
-		// child ends is handled by the consumer (one access value)
-		fl.endAccess(base.access)
+		// The sub-slice derives from the projection: keep the parent access
+		// (and any release hook / tied temporary it owns) live until this
+		// sub-slice ends.
+		fl.endAfter(v, []*ir.Value{base.access})
 	}
 	return operand{access: v, ownsAccess: true}
 }
@@ -855,9 +856,20 @@ func (fl *fnLower) call(x *ast.CallExpr, want resolve.Type) operand {
 	}
 	rel := ""
 	if fn != nil && fn.Release != "" {
-		rel = fl.l.request(fn.Receiver.Methods[fn.Release], sub, fl.file)
-		if fn.Receiver.Methods[fn.Release].Intrinsic {
-			rel = intrinsicName(fn.Receiver.Methods[fn.Release])
+		var relFn *resolve.FuncDecl
+		if fn.Receiver != nil {
+			relFn = fn.Receiver.Methods[fn.Release]
+		}
+		if relFn == nil {
+			if mod := fl.l.prog.Modules[fn.Module]; mod != nil {
+				relFn = mod.Funcs[fn.Release]
+			}
+		}
+		if relFn != nil {
+			rel = fl.l.request(relFn, sub, fl.file)
+			if relFn.Intrinsic {
+				rel = intrinsicName(relFn)
+			}
 		}
 	}
 	var targs []resolve.Type
@@ -921,10 +933,8 @@ func (fl *fnLower) call(x *ast.CallExpr, want resolve.Type) operand {
 	}
 	if retIsAccess {
 		if len(dsts) > 1 {
-			for _, d := range dsts {
-				if rel != "" {
-					fl.relOf[d] = releaseInfo{fn: rel, recv: args[0]}
-				}
+			if rel != "" {
+				fl.relOf[dsts[0]] = releaseInfo{fn: rel, recv: args[0]}
 			}
 			return operand{tuple: dsts}
 		}

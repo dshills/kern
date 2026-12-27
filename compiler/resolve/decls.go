@@ -683,6 +683,10 @@ func (r *resolver) dup(m *Module, file, name string, pos ast.Pos) bool {
 		r.errorf("NAME_DUPLICATE", file, pos, "%s is already declared", name)
 		return true
 	}
+	if _, ok := m.Globals[name]; ok {
+		r.errorf("NAME_DUPLICATE", file, pos, "%s is already declared", name)
+		return true
+	}
 	return false
 }
 

@@ -288,7 +288,7 @@ func (f *fn) expr(st *flow, e ast.Expr) *result {
 		// after the operand's own moves have taken effect
 		f.c.info.Drops[x] = f.exitSyms(st, 0)
 		f.c.info.OutFieldDrops[x] = f.outFieldDrops(st)
-		if call, ok := x.X.(*ast.CallExpr); ok {
+		if call := unwrapCall(x.X); call != nil {
 			if sym := f.outArgOf(call); sym != nil {
 				st.vars[sym] = &varState{st: stInit}
 			}
@@ -475,7 +475,7 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 				vs.fields = nil
 			}
 		default:
-			if cl, ok := a.X.(*ast.ClosureExpr); ok {
+			if cl := unwrapClosure(a.X); cl != nil {
 				argAccs = append(argAccs, f.closureArg(st, cl)...)
 				continue
 			}
@@ -570,8 +570,7 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 				continue
 			}
 			// scoped: the access lives until the end of the enclosing with-block
-			root := f.underlyingRoot(r.pl.root)
-			if scopeSym != nil && root != nil && root.ID > scopeSym.ID {
+			if scopeSym != nil && f.declaredInsideScope(r.pl.root, scopeSym) {
 				f.errorf("ACC_LIVE_ACROSS_SPAWN", a.Pos, "%s is declared inside the scope block and would be released before the join", r.pl.root.Name)
 			}
 			if r.isAccess {
@@ -580,7 +579,7 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 			acc := &access{pl: r.pl, kind: kind, start: f.tick(), end: forever, pos: a.Pos, label: "spawn"}
 			f.accs = append(f.accs, acc)
 			if sc := f.scopeFor(scopeSym); sc != nil {
-				f.encl = append(f.encl, &access{pl: r.pl, kind: kind, start: 0, end: forever, pos: a.Pos, label: "spawn", twin: acc})
+				sc.spawns = append(sc.spawns, &access{pl: r.pl, kind: kind, start: 0, end: forever, pos: a.Pos, label: "spawn", twin: acc})
 			}
 		default:
 			f.consumeValue(st, a.X)
@@ -599,18 +598,6 @@ func (f *fn) consumed(x ast.Expr) *resolve.Symbol {
 		return f.c.info.Idents[id]
 	}
 	return nil
-}
-
-// underlyingRoot follows access bindings to the variable they derive from.
-func (f *fn) underlyingRoot(sym *resolve.Symbol) *resolve.Symbol {
-	for i := 0; i < 16 && sym != nil && sym.Kind == resolve.SymAccess; i++ {
-		br := f.bindRoots[sym]
-		if br == nil || br.pl.root == nil || br.pl.root == sym {
-			break
-		}
-		sym = br.pl.root
-	}
-	return sym
 }
 
 func (f *fn) scopeFor(sym *resolve.Symbol) *bindScope {
@@ -665,12 +652,26 @@ func (f *fn) checkAtomicOrdering(x *ast.CallExpr, info *resolve.CallInfo) {
 	if !isAtomic && !isFence {
 		return
 	}
+	isOrderingSym := func(sym *resolve.Symbol) bool {
+		return sym != nil && sym.Kind == resolve.SymType && sym.TDecl != nil && sym.TDecl.Name == "Ordering" && sym.TDecl.Module == "core"
+	}
 	name := func(e ast.Expr) string {
+		for {
+			if p, ok := e.(*ast.Paren); ok {
+				e = p.X
+				continue
+			}
+			break
+		}
 		switch v := e.(type) {
 		case *ast.Ident:
-			return v.Name
+			if isOrderingSym(f.c.info.Idents[v]) {
+				return v.Name
+			}
 		case *ast.FieldExpr:
-			return v.Name
+			if id, ok := v.X.(*ast.Ident); ok && isOrderingSym(f.c.info.Idents[id]) {
+				return v.Name
+			}
 		}
 		return ""
 	}
@@ -683,7 +684,7 @@ func (f *fn) checkAtomicOrdering(x *ast.CallExpr, info *resolve.CallInfo) {
 		if !ok || f.shadows(o) {
 			return
 		}
-		if sym := f.c.info.Idents[id]; sym != nil && sym.Kind == resolve.SymType && sym.TDecl != nil && sym.TDecl.Name == "Ordering" && sym.TDecl.Module == "core" {
+		if isOrderingSym(f.c.info.Idents[id]) {
 			f.fix(diag.Replace(f.file, span(a.Pos), o))
 		}
 	}
@@ -704,6 +705,10 @@ func (f *fn) checkAtomicOrdering(x *ast.CallExpr, info *resolve.CallInfo) {
 			f.errorf("ATOMIC_INVALID_ORDERING", args[0].Pos, "fence permits acquire, release, acq_rel or seq_cst")
 			orderFix(args[0], "seq_cst")
 		}
+	case "swap", "fetch_add", "fetch_sub", "fetch_and", "fetch_or", "fetch_xor":
+		if len(args) == 2 && name(args[1].X) == "" {
+			f.errorf("ATOMIC_INVALID_ORDERING", args[1].Pos, "%s requires a constant Ordering variant", info.Fn.Name)
+		}
 	case "compare_exchange", "compare_exchange_weak":
 		if len(args) == 4 {
 			s, fl := name(args[2].X), name(args[3].X)
@@ -715,6 +720,38 @@ func (f *fn) checkAtomicOrdering(x *ast.CallExpr, info *resolve.CallInfo) {
 			}
 		}
 	}
+}
+
+func unwrapClosure(e ast.Expr) *ast.ClosureExpr {
+	for {
+		switch x := e.(type) {
+		case *ast.Paren:
+			e = x.X
+		case *ast.ClosureExpr:
+			return x
+		default:
+			return nil
+		}
+	}
+}
+
+// declaredInsideScope reports whether sym or any binding in its derivation
+// chain was declared inside scopeSym's scope block (so its storage or release
+// hook would end before the scoped thread joins).
+func (f *fn) declaredInsideScope(sym, scopeSym *resolve.Symbol) bool {
+	seen := map[*resolve.Symbol]bool{}
+	for cur := sym; cur != nil && !seen[cur]; {
+		seen[cur] = true
+		if cur.ID > scopeSym.ID {
+			return true
+		}
+		r, ok := f.bindRoots[cur]
+		if !ok || r == nil {
+			break
+		}
+		cur = r.pl.root
+	}
+	return false
 }
 
 // isRawAccessOp reports the prelude intrinsics that open an access on raw

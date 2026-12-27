@@ -96,6 +96,18 @@ func (r *resolver) checkDestructor(m *Module, file string, d *ast.ImplDecl) {
 }
 
 func (r *resolver) checkFunc(m *Module, file string, fd *FuncDecl, _ *scope) {
+	if fd.Release != "" {
+		var relFn *FuncDecl
+		if fd.Receiver != nil {
+			relFn = fd.Receiver.Methods[fd.Release]
+		}
+		if relFn == nil {
+			relFn = m.Funcs[fd.Release]
+		}
+		if relFn == nil {
+			r.errorf("NAME_UNRESOLVED", file, fd.Pos, "unknown release function %s", fd.Release)
+		}
+	}
 	sc := r.typeScope(m, fd.OwnerParams)
 	for _, tp := range fd.bodyParams {
 		sc.vars[tp.Name] = &Symbol{Kind: SymTypeParam, Name: tp.Name, TParam: tp} // the where-clause bounds

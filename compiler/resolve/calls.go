@@ -132,7 +132,11 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 			var recvArgs map[string]Type
 			if explicit != nil {
 				recvArgs = map[string]Type{}
-				for i, tp := range td.TypeParams {
+				owners := m.OwnerParams
+				if len(owners) == 0 {
+					owners = td.TypeParams
+				}
+				for i, tp := range owners {
 					if i < len(explicit) {
 						recvArgs[tp.Name] = explicit[i]
 					}
@@ -158,11 +162,11 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 		recvT := c.expr(sc, fn.X, nil)
 		vt := valueOf(recvT)
 		var td *TypeDecl
-		var recvArgs map[string]Type
+		var recvTypeArgs []Type
 		switch t := vt.(type) {
 		case *Named:
 			td = t.Decl
-			recvArgs = typeArgs(t)
+			recvTypeArgs = t.Args
 			if td.Name == "Scope" && td.Module == "core" && fn.Name == "spawn" {
 				return c.spawn(sc, x, info, "scope.spawn", want)
 			}
@@ -209,10 +213,16 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 			return &Bad{}
 		}
 		info.Method = true
-		if recvArgs == nil {
-			recvArgs = map[string]Type{}
+		recvArgs := map[string]Type{"Self": vt}
+		owners := m.OwnerParams
+		if len(owners) == 0 {
+			owners = td.TypeParams
 		}
-		recvArgs["Self"] = vt
+		for i, tp := range owners {
+			if i < len(recvTypeArgs) {
+				recvArgs[tp.Name] = recvTypeArgs[i]
+			}
+		}
 		c.checkReceiver(sc, fn, m.Params[0].Conv, recvT)
 		return c.callFunc(sc, x, info, m, recvArgs, nil, want)
 	}
@@ -324,6 +334,24 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 	if f.Name == "zero" && f.Module == "core" {
 		if zt, ok := m["T"]; ok && !IsZeroable(zt) {
 			c.errorf("CONSTRAINT_UNSATISFIED", x.Pos, "%s is not zeroable (it contains a function type)", typeString(zt))
+		}
+	}
+	if f.Module == "core" && f.Receiver != nil && f.Receiver.Name == "Atomic" {
+		if at, ok := m["T"]; ok {
+			if _, isTP := at.(*TypeParamType); !isTP {
+				if _, isBad := at.(*Bad); !isBad {
+					switch f.Name {
+					case "fetch_add", "fetch_sub", "fetch_and", "fetch_or", "fetch_xor":
+						if !IsInteger(at) {
+							c.errorf("TYPE_MISMATCH", x.Pos, "Atomic.%s requires an integer type, got %s", f.Name, typeString(at))
+						}
+					default:
+						if !IsInteger(at) && !IsBool(at) {
+							c.errorf("TYPE_MISMATCH", x.Pos, "Atomic.%s requires an integer or bool type, got %s", f.Name, typeString(at))
+						}
+					}
+				}
+			}
 		}
 	}
 	for _, tp := range f.OwnerParams {

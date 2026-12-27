@@ -119,6 +119,14 @@ func (r *resolver) instantiate(m *Module, file string, sc *scope, td *TypeDecl, 
 		n.Args = append(n.Args, at)
 		r.checkConstraints(file, a.Span(), at, td.TypeParams[i])
 	}
+	if td.Module == "core" && td.Name == "Atomic" && len(n.Args) == 1 {
+		arg := n.Args[0]
+		if _, isTP := arg.(*TypeParamType); !isTP {
+			if _, isBad := arg.(*Bad); !isBad && !IsInteger(arg) && !IsBool(arg) {
+				r.errorf("TYPE_MISMATCH", file, t.Args[0].Span(), "Atomic requires an integer or bool type, got %s", typeString(arg))
+			}
+		}
+	}
 	if len(n.Args) > 0 {
 		if r.deferConstraints {
 			r.pendingPacked = append(r.pendingPacked, pendingPacked{file, t.Pos, n})
@@ -328,7 +336,16 @@ func (r *resolver) funcSig(m *Module, file string, outer *scope, d *ast.FuncDecl
 	r.checkBudget(file, d)
 	fd.TypeParams = r.typeParams(m, file, d.TypeParams, d.Name)
 	sc := outer.child()
-	for _, tp := range fd.TypeParams {
+	for i, tp := range fd.TypeParams {
+		for _, op := range ownerParams {
+			if op.Name == tp.Name {
+				pos := d.Pos
+				if i < len(d.TypeParams) {
+					pos = d.TypeParams[i].Pos
+				}
+				r.errorf("NAME_DUPLICATE", file, pos, "type parameter %s shadows enclosing type parameter %s", tp.Name, op.Name)
+			}
+		}
 		sc.vars[tp.Name] = &Symbol{Kind: SymTypeParam, Name: tp.Name, TParam: tp}
 	}
 	// A where clause adds constraints to one of the function's own type
@@ -514,6 +531,28 @@ func VariantFieldTypes(n *Named, v *VariantDecl) []Type {
 	return out
 }
 
+// constraintsSubset reports whether every constraint in sub is already
+// required by sup.
+func constraintsSubset(sub, sup []*Constraint) bool {
+	for _, c := range sub {
+		found := false
+		for _, s := range sup {
+			if c.Marker != "" && c.Marker == s.Marker {
+				found = true
+				break
+			}
+			if c.Iface != nil && c.Iface == s.Iface {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *resolver) collectImpl(m *Module, file string, d *ast.ImplDecl) {
 	tps := r.typeParams(m, file, d.TypeParams, "impl")
 	sc := r.typeScope(m, tps)
@@ -537,6 +576,7 @@ func (r *resolver) collectImpl(m *Module, file string, d *ast.ImplDecl) {
 	case *Named:
 		td = tt.Decl
 		seenParam := map[string]bool{}
+		ordered := make([]*TypeParamType, 0, len(tt.Args))
 		for i, arg := range tt.Args {
 			tp, isParam := arg.(*TypeParamType)
 			if !isParam || seenParam[tp.Name] {
@@ -544,11 +584,13 @@ func (r *resolver) collectImpl(m *Module, file string, d *ast.ImplDecl) {
 				return
 			}
 			seenParam[tp.Name] = true
-			if i < len(td.TypeParams) && len(tp.Constraints) > len(td.TypeParams[i].Constraints) {
+			if i < len(td.TypeParams) && !constraintsSubset(tp.Constraints, td.TypeParams[i].Constraints) {
 				r.errorf("TYPE_MISMATCH", file, d.Target.Span(), "conditional implementations are not supported: %s has constraints beyond those of %s's declaration", tp.Name, td.Name)
 				return
 			}
+			ordered = append(ordered, tp)
 		}
+		tps = ordered
 	case *Prim:
 		name := "prim_" + tt.Name
 		if _, ok := r.core.Types[name]; !ok {

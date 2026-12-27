@@ -188,6 +188,7 @@ type bindScope struct {
 	node     ast.Node
 	bindings []*resolve.Symbol
 	owned    []*resolve.Symbol // owned locals declared in this scope
+	spawns   []*access         // live accesses of scoped spawns belonging to this scope
 	encl     int               // length of f.encl at scope entry
 	scopeSym *resolve.Symbol   // the Scope binding for `with s := thread.scope()`
 	isLoop   bool              // the scope of a loop (break/continue exit up to it)
