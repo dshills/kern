@@ -153,12 +153,14 @@ static void kern_thread_free(kern_thread *t) {
 
 static void *kern_thread_run(void *arg) {
     kern_thread *t = arg;
+    void *altmap = t->altmap;
+    size_t altlen = t->altlen;
     kern_tid = atomic_fetch_add(&kern_next_tid, 1);
-    kern_thread_enter(t->altmap);
+    kern_thread_enter(altmap);
     t->thunk(t->block);
-    kern_thread_leave(t->altmap, t->altlen);
     if (t->scoped) {
         // the record outlives this: nothing frees it before the scope has joined
+        kern_thread_leave(altmap, altlen);
         pthread_mutex_lock(&t->mu);
         t->finished = 1;
         pthread_cond_broadcast(&t->done);
@@ -167,10 +169,12 @@ static void *kern_thread_run(void *arg) {
     }
     int running = KERN_T_RUNNING;
     if (!atomic_compare_exchange_strong(&t->state, &running, KERN_T_FINISHED)) {
-        // detached: nobody will take the result
+        // detached: nobody will take the result; keep the alternate signal
+        // stack active while user destructor code runs in t->glue
         if (t->glue != NULL) t->glue(t->block + t->roff);
         kern_thread_free(t);
     }
+    kern_thread_leave(altmap, altlen);
     return NULL;
 }
 

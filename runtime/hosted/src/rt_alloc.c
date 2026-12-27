@@ -230,23 +230,27 @@ uint32_t kern_next_identity(void) {
 
 struct kern_sysalloc { int unused; };
 void *kern_sysalloc_new(void) { static kern_sysalloc a; return &a; }
+static int kern_valid_layout(uint64_t size, uint64_t align) {
+    return align != 0 && (align & (align - 1)) == 0 && align <= 4096 && (size & (align - 1)) == 0;
+}
 void kern_sysalloc_alloc(kern_sysalloc *a, int64_t size, int64_t align, char *out, int64_t off, const kern_loc *at) {
     (void)a;
-    if (size < 0 || align <= 0 || (align & (align - 1)) != 0 || align > 4096 || (size & (align - 1)) != 0) kern_trap_loc(11, at);
+    uint64_t us = (uint64_t)size, ua = (uint64_t)align;
+    if (!kern_valid_layout(us, ua)) kern_trap_loc(11, at);
     if (kern_fail_armed()) { out[0] = 1; return; } // the armed failure: Err(OutOfMemory)
     // aligned_alloc needs an alignment of at least sizeof(void *) and a size
     // that is a multiple of it (macOS rejects smaller alignments): the
     // request is rounded up; the §6 obligations above are the caller's values
-    size_t al = (size_t)align < sizeof(void *) ? sizeof(void *) : (size_t)align;
-    if ((uint64_t)size > SIZE_MAX - (al - 1)) { out[0] = 1; return; } // unrepresentable after rounding
-    size_t sz = ((size_t)size + al - 1) & ~(al - 1);
+    size_t al = (size_t)ua < sizeof(void *) ? sizeof(void *) : (size_t)ua;
+    if (us > SIZE_MAX - (al - 1)) { out[0] = 1; return; } // unrepresentable after rounding
+    size_t sz = ((size_t)us + al - 1) & ~(al - 1);
     // malloc's block is 16-byte aligned on every supported host (the
     // realloc and zeroed entries rely on the same), and costs less than
     // aligned_alloc, which is kept for the alignments above that
     void *p = al <= 16 ? malloc(sz ? sz : al) : aligned_alloc(al, sz ? sz : al);
     if (p == NULL) { out[0] = 1; return; }
 #ifndef KERN_RELEASE
-    if (!kern_block_new(p, (uint64_t)size, (uint32_t)align, at)) { free(p); out[0] = 1; return; }
+    if (!kern_block_new(p, us, (uint32_t)ua, at)) { free(p); out[0] = 1; return; }
 #endif
     out[0] = 0;
     memcpy(out + off, &p, sizeof p);
@@ -256,7 +260,8 @@ void kern_sysalloc_alloc(kern_sysalloc *a, int64_t size, int64_t align, char *ou
 // else by aligned_alloc, copy and free; on failure the old allocation stays.
 void kern_sysalloc_realloc(kern_sysalloc *a, void *p, int64_t old_size, int64_t size, int64_t align, char *out, int64_t off, const kern_loc *at) {
     (void)a;
-    if (old_size < 0 || size < 0 || align <= 0 || (align & (align - 1)) != 0 || align > 4096 || (size & (align - 1)) != 0) kern_trap_loc(11, at);
+    uint64_t uold = (uint64_t)old_size, us = (uint64_t)size, ua = (uint64_t)align;
+    if (!kern_valid_layout(uold, ua) || !kern_valid_layout(us, ua)) kern_trap_loc(11, at);
 #ifndef KERN_RELEASE
     // The block leaves the table before the allocator may free it, so that
     // another thread given the same address finds its slot free; a call
@@ -268,27 +273,27 @@ void kern_sysalloc_realloc(kern_sysalloc *a, void *p, int64_t old_size, int64_t 
 #define KERN_REALLOC_FAILED { out[0] = 1; return; }
 #endif
     if (kern_fail_armed()) KERN_REALLOC_FAILED
-    size_t al = (size_t)align < sizeof(void *) ? sizeof(void *) : (size_t)align;
-    if ((uint64_t)size > SIZE_MAX - (al - 1)) KERN_REALLOC_FAILED
-    size_t sz = ((size_t)size + al - 1) & ~(al - 1);
+    size_t al = (size_t)ua < sizeof(void *) ? sizeof(void *) : (size_t)ua;
+    if (us > SIZE_MAX - (al - 1)) KERN_REALLOC_FAILED
+    size_t sz = ((size_t)us + al - 1) & ~(al - 1);
     if (sz == 0) sz = al;
     void *np;
     if (al <= 16) np = realloc(p, sz);
     else {
         np = aligned_alloc(al, sz);
-        if (np) { kern_copy(np, p, (size_t)(old_size < size ? old_size : size)); free(p); }
+        if (np) { kern_copy(np, p, (size_t)(uold < us ? uold : us)); free(p); }
     }
     if (np == NULL) KERN_REALLOC_FAILED
 #undef KERN_REALLOC_FAILED
 #ifndef KERN_RELEASE
     if (known) {
         // the block keeps the call site that allocated it (RF2)
-        kern_block now = { (uintptr_t)np, (uint64_t)size, was.file, was.start, was.align };
+        kern_block now = { (uintptr_t)np, us, was.file, was.start, was.align };
         if (!kern_block_put(&now)) atomic_store(&kern_blocks_lost, 1); // the old block is gone, so there is no Err to give
         if (kern_cfg.alloc_report) {
             if (np != p) atomic_fetch_add(&kern_alloc_total, 1);
             atomic_fetch_sub(&kern_alloc_live_bytes, was.size);
-            kern_count_grow((uint64_t)size);
+            kern_count_grow(us);
         }
     }
 #endif
@@ -300,11 +305,12 @@ void kern_sysalloc_realloc(kern_sysalloc *a, void *p, int64_t old_size, int64_t 
 // from fresh zero pages without a memset), else aligned_alloc and memset.
 void kern_sysalloc_alloc_zeroed(kern_sysalloc *a, int64_t size, int64_t align, char *out, int64_t off, const kern_loc *at) {
     (void)a;
-    if (size < 0 || align <= 0 || (align & (align - 1)) != 0 || align > 4096 || (size & (align - 1)) != 0) kern_trap_loc(11, at);
+    uint64_t us = (uint64_t)size, ua = (uint64_t)align;
+    if (!kern_valid_layout(us, ua)) kern_trap_loc(11, at);
     if (kern_fail_armed()) { out[0] = 1; return; }
-    size_t al = (size_t)align < sizeof(void *) ? sizeof(void *) : (size_t)align;
-    if ((uint64_t)size > SIZE_MAX - (al - 1)) { out[0] = 1; return; }
-    size_t sz = ((size_t)size + al - 1) & ~(al - 1);
+    size_t al = (size_t)ua < sizeof(void *) ? sizeof(void *) : (size_t)ua;
+    if (us > SIZE_MAX - (al - 1)) { out[0] = 1; return; }
+    size_t sz = ((size_t)us + al - 1) & ~(al - 1);
     if (sz == 0) sz = al;
     void *p;
     if (al <= 16) p = calloc(1, sz);
@@ -314,7 +320,7 @@ void kern_sysalloc_alloc_zeroed(kern_sysalloc *a, int64_t size, int64_t align, c
     }
     if (p == NULL) { out[0] = 1; return; }
 #ifndef KERN_RELEASE
-    if (!kern_block_new(p, (uint64_t)size, (uint32_t)align, at)) { free(p); out[0] = 1; return; }
+    if (!kern_block_new(p, us, (uint32_t)ua, at)) { free(p); out[0] = 1; return; }
 #endif
     out[0] = 0;
     memcpy(out + off, &p, sizeof p);

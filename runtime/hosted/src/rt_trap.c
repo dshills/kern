@@ -19,7 +19,7 @@ static __thread uintptr_t kern_stack_lo = 0, kern_stack_hi = 0;
 static __thread uint64_t kern_tid = 0;
 static __thread int kern_in_trap = 0;
 static __thread kern_trapinfo kern_info;
-static __thread char kern_record[512];
+static __thread char kern_record[640];
 
 void *kern_set_handler(void *fn) { return atomic_exchange(&kern_handler, fn); }
 void kern_set_file(const char *name) { kern_file = name; }
@@ -160,7 +160,20 @@ static int kern_stack_word(uintptr_t a, uintptr_t floor, uintptr_t *w) {
     if (kern_stack_lo == 0 || a < floor || a < kern_stack_lo || a >= kern_stack_hi || kern_stack_hi - a < 8 || (a & 7) != 0) return 0;
     if (kern_probe[0] < 0) return 0;
     while (atomic_flag_test_and_set_explicit(&kern_probe_busy, memory_order_acquire)) { }
-    int ok = write(kern_probe[1], (const void *)a, 8) == 8 && read(kern_probe[0], w, 8) == 8;
+    ssize_t wn;
+    do wn = write(kern_probe[1], (const void *)a, 8); while (wn < 0 && errno == EINTR);
+    int ok = 0;
+    if (wn > 0) {
+        size_t got = 0;
+        char *dst = (char *)w;
+        while (got < (size_t)wn) {
+            ssize_t rn = read(kern_probe[0], dst + got, (size_t)wn - got);
+            if (rn > 0) { got += (size_t)rn; continue; }
+            if (rn < 0 && errno == EINTR) continue;
+            break;
+        }
+        ok = (wn == 8 && got == 8);
+    }
     atomic_flag_clear_explicit(&kern_probe_busy, memory_order_release);
     return ok;
 }

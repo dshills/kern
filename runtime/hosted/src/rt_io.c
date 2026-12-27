@@ -80,8 +80,9 @@ int32_t kern_io_open(const char *p, int64_t n, uint32_t opts) {
 // made again: std/signal's handlers do not show through as short calls.
 int64_t kern_io_read(int32_t fd, char *buf, int64_t n) {
     if (fd == 0) kern_flush(); // what the program wrote is seen before it waits for input (RB2)
+    size_t want = n > 0 ? kern_io_chunk((size_t)n) : (size_t)n;
     ssize_t r;
-    do r = read(fd, buf, (size_t)n); while (r < 0 && errno == EINTR);
+    do r = read(fd, buf, want); while (r < 0 && errno == EINTR);
     return r < 0 ? -errno : (int64_t)r;
 }
 // kern_io_read_timeout waits up to ns nanoseconds for fd to be ready
@@ -115,13 +116,15 @@ int64_t kern_io_read_timeout(int32_t fd, char *buf, int64_t n, uint64_t ns) {
         break;
     }
     ssize_t r;
-    do r = read(fd, buf, (size_t)n); while (r < 0 && errno == EINTR);
+    size_t want = kern_io_chunk((size_t)n);
+    do r = read(fd, buf, want); while (r < 0 && errno == EINTR);
     return r < 0 ? -errno : (int64_t)r;
 }
 int64_t kern_io_write(int32_t fd, const char *p, int64_t n) {
     if (fd == 1) { kern_out(p, (size_t)n); return n; }
+    size_t want = n > 0 ? kern_io_chunk((size_t)n) : (size_t)n;
     ssize_t r;
-    do r = write(fd, p, (size_t)n); while (r < 0 && errno == EINTR);
+    do r = write(fd, p, want); while (r < 0 && errno == EINTR);
     return r < 0 ? -errno : (int64_t)r;
 }
 // kern_io_close closes a descriptor the program opened (the kern side never

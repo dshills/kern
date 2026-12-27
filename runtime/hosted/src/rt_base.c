@@ -39,6 +39,11 @@ static int kern_out_tty = 0;
 // was last taken (RB3): io.flush_stdout returns and clears it
 static _Atomic int kern_out_err = 0;
 
+// kern_io_chunk caps a single read/write/send/recv count to 2 GiB - 4 KiB:
+// macOS rejects transfer counts > INT_MAX with EINVAL, while Linux already
+// caps to 0x7ffff000 and returns a short count.
+static size_t kern_io_chunk(size_t n) { return n > 0x7ffff000u ? 0x7ffff000u : n; }
+
 // kern_write_all writes the n bytes at p to fd (RB3): an interrupted write
 // is retried, a short one continued, and a descriptor that is non-blocking
 // and not ready is waited for. Any other failure ends the write, dropping
@@ -46,7 +51,7 @@ static _Atomic int kern_out_err = 0;
 // no allocation, so the trap path may call it in signal context.
 static int kern_write_all(int fd, const char *p, size_t n) {
     while (n > 0) {
-        ssize_t w = write(fd, p, n);
+        ssize_t w = write(fd, p, kern_io_chunk(n));
         if (w > 0) { p += w; n -= (size_t)w; continue; }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {

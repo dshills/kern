@@ -358,7 +358,7 @@ int64_t kern_net_unix_recv_from(int32_t fd, char *buf, int64_t n, char *from, in
     for (;;) {
         struct sockaddr_un sa;
         memset(&sa, 0, sizeof sa);
-        struct iovec iov = {buf, (size_t)n};
+        struct iovec iov = {buf, n > 0 ? kern_io_chunk((size_t)n) : (size_t)n};
         union { struct cmsghdr h; char buf[KERN_RIGHTS_ROOM]; } u;
         struct msghdr m;
         memset(&m, 0, sizeof m);
@@ -400,7 +400,7 @@ int64_t kern_net_unix_recv_from(int32_t fd, char *buf, int64_t n, char *from, in
 
 int64_t kern_net_send_fd(int32_t fd, const char *p, int64_t n, int32_t pass) {
     if (n <= 0 || pass < 0) return -EINVAL;
-    struct iovec iov = {(void *)(uintptr_t)p, (size_t)n};
+    struct iovec iov = {(void *)(uintptr_t)p, kern_io_chunk((size_t)n)};
     union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
     memset(&u, 0, sizeof u);
     struct msghdr m;
@@ -428,7 +428,7 @@ int64_t kern_net_recv_fd(int32_t fd, char *buf, int64_t n, int32_t *got, int64_t
     got[0] = -1;
     uint64_t start = timed ? kern_now_ns() : 0;
     for (;;) {
-        struct iovec iov = {buf, (size_t)n};
+        struct iovec iov = {buf, kern_io_chunk((size_t)n)};
         // the first descriptor is the caller's; the others are closed
         union { struct cmsghdr h; char buf[KERN_RIGHTS_ROOM]; } u;
         struct msghdr m;
@@ -592,7 +592,10 @@ int64_t kern_net_poller_wait(int32_t p, uint64_t *out, int64_t cap, uint64_t ns,
         int r = epoll_wait(p, evs, max, ms);
 #else
         struct kevent evs[KERN_POLL_MAX];
-        struct timespec ts = {(time_t)(left / 1000000000u), (long)(left % 1000000000u)};
+        uint64_t sec = left / 1000000000u;
+        long nsec = (long)(left % 1000000000u);
+        if (sec > (uint64_t)INT_MAX) { sec = (uint64_t)INT_MAX; nsec = 0; }
+        struct timespec ts = {(time_t)sec, nsec};
         int r = kevent(p, NULL, 0, evs, max, timed ? &ts : NULL);
 #endif
         if (r < 0) {
@@ -656,9 +659,10 @@ int32_t kern_net_unix_pair(int32_t *fds, int64_t cap) {
 
 int64_t kern_net_recv(int32_t fd, char *buf, int64_t n, uint64_t ns, uint8_t timed) {
     if (n <= 0) return 0;
+    size_t want = kern_io_chunk((size_t)n);
     uint64_t start = timed ? kern_now_ns() : 0;
     for (;;) {
-        ssize_t r = recv(fd, buf, (size_t)n, 0);
+        ssize_t r = recv(fd, buf, want, 0);
         if (r >= 0) return (int64_t)r;
         if (errno == EINTR) continue;
         if (!kern_net_would_block(errno)) return -errno;
@@ -669,8 +673,9 @@ int64_t kern_net_recv(int32_t fd, char *buf, int64_t n, uint64_t ns, uint8_t tim
 }
 int64_t kern_net_send(int32_t fd, const char *p, int64_t n) {
     if (n <= 0) return 0;
+    size_t want = kern_io_chunk((size_t)n);
     for (;;) {
-        ssize_t r = send(fd, p, (size_t)n, KERN_SEND_FLAGS);
+        ssize_t r = send(fd, p, want, KERN_SEND_FLAGS);
         if (r >= 0) return (int64_t)r;
         if (errno == EINTR) continue;
         if (!kern_net_would_block(errno)) return -errno;
@@ -684,9 +689,10 @@ int64_t kern_net_send(int32_t fd, const char *p, int64_t n) {
 // ends on the deadline is followed by no offer (specs/std-streams R8).
 int64_t kern_net_send_timeout(int32_t fd, const char *p, int64_t n, uint64_t ns) {
     if (n <= 0) return 0;
+    size_t want = kern_io_chunk((size_t)n);
     uint64_t start = kern_now_ns();
     for (;;) {
-        ssize_t r = send(fd, p, (size_t)n, KERN_SEND_FLAGS);
+        ssize_t r = send(fd, p, want, KERN_SEND_FLAGS);
         if (r >= 0) return (int64_t)r;
         if (errno == EINTR) continue;
         if (!kern_net_would_block(errno)) return -errno;
@@ -803,12 +809,13 @@ int64_t kern_net_send_to(int32_t fd, const char *p, int64_t n, const uint8_t *ad
 // n when it is longer, and its sender's record into from.
 int64_t kern_net_recv_from(int32_t fd, char *buf, int64_t n, uint8_t *from, int64_t fcap, uint64_t ns, uint8_t timed) {
     if (n < 0 || fcap < KERN_ADDR_BYTES) return -EINVAL;
+    size_t want = kern_io_chunk((size_t)n);
     uint64_t start = timed ? kern_now_ns() : 0;
     for (;;) {
         struct sockaddr_storage ss;
         socklen_t len = sizeof ss;
         memset(&ss, 0, sizeof ss);
-        ssize_t r = recvfrom(fd, buf, (size_t)n, 0, (struct sockaddr *)&ss, &len);
+        ssize_t r = recvfrom(fd, buf, want, 0, (struct sockaddr *)&ss, &len);
         if (r >= 0) {
             int e = kern_net_from_sa(&ss, from);
             return e < 0 ? e : (int64_t)r;

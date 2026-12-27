@@ -98,6 +98,56 @@ int main(void) {
     kern_flush_try();
     assert(atomic_load(&kern_outlock) == 1u);
     atomic_store(&kern_outlock, 0u);
+
+    // 4. SystemAllocator returns Err(OutOfMemory) (out[0]==1) for valid usize >= 2^63
+    kern_sysalloc *sa = kern_sysalloc_new();
+    char res[16];
+    res[0] = 0;
+    kern_sysalloc_alloc(sa, (int64_t)(1ull << 63), 8, res, 8, NULL);
+    assert(res[0] == 1);
+    res[0] = 0;
+    kern_sysalloc_alloc_zeroed(sa, (int64_t)(1ull << 63), 8, res, 8, NULL);
+    assert(res[0] == 1);
+    // valid small alloc -> realloc to 2^63 returns OOM and preserves original block
+    kern_sysalloc_alloc(sa, 16, 8, res, 8, NULL);
+    assert(res[0] == 0);
+    void *ptr = NULL;
+    memcpy(&ptr, res + 8, sizeof ptr);
+    res[0] = 0;
+    kern_sysalloc_realloc(sa, ptr, 16, (int64_t)(1ull << 63), 8, res, 8, NULL);
+    assert(res[0] == 1);
+    kern_sysalloc_free(sa, ptr, 16, 8, NULL);
+
+    // 5. Signal pipe atomics, held exclusion and stale-pending clearing
+    assert(kern_signal_open() == 0);
+    assert(kern_signal_fd() >= 0);
+    assert(kern_signal_catch(4) == 0); // SIGUSR1
+    assert(kern_signal_set(4, 1) == -EBUSY);
+    kern_signal_close();
+    // Simulate a late signal setting pending before reopen; reopen+catch must clear it
+    atomic_fetch_or(&kern_sig_pending, 1u << 4);
+    assert(kern_signal_open() == 0);
+    assert(kern_signal_catch(4) == 0);
+    assert((atomic_load(&kern_sig_pending) & (1u << 4)) == 0);
+    kern_signal_close();
+
+    // 6. Poller wait accepts UINT64_MAX timeout on macOS without -EINVAL
+    int pfds[2];
+    assert(pipe(pfds) == 0);
+    assert(write(pfds[1], "x", 1) == 1);
+    int32_t pol = kern_net_poller_new();
+    assert(pol >= 0);
+    assert(kern_net_poller_set(pol, pfds[0], 77u, 1) == 0);
+    uint64_t ev[2] = {0, 0};
+    assert(kern_net_poller_wait(pol, ev, 2, UINT64_MAX, 1) == 1);
+    assert(ev[0] == 77u && (ev[1] & 1u) != 0);
+    close(pol);
+    close(pfds[0]);
+    close(pfds[1]);
+
+    // 7. Transfer chunk cap and trap record buffer room
+    assert(kern_io_chunk((size_t)0x80000000ull) == 0x7ffff000u);
+    assert(sizeof kern_record >= 640);
     return 0;
 }
 `

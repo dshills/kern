@@ -244,7 +244,8 @@ static _Noreturn void kern_trap_loc(int32_t kind, const kern_loc *at) {
     kern_trap(kind, at->start, at->end, at->file);
 }
 static void kern_check_request(int64_t size, int64_t align, const kern_loc *at) {
-    if (size < 0 || align <= 0 || (align & (align - 1)) != 0 || align > 4096 || size % align != 0) kern_trap_loc(11, at);
+    uint64_t us = (uint64_t)size, ua = (uint64_t)align;
+    if (ua == 0 || (ua & (ua - 1)) != 0 || ua > 4096 || (us & (ua - 1)) != 0) kern_trap_loc(11, at);
 }
 // kern_check_block traps unless p with n bytes lies in the arena on a grain
 // boundary: a pointer that was not one allocation's.

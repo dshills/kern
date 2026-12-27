@@ -337,8 +337,9 @@ int32_t kern_proc_close(int32_t fd) { return close(fd) < 0 ? -errno : 0; }
 // kern_proc_read reads from a pipe end: bytes read, 0 at end of file, or
 // -errno; EINTR is retried.
 int64_t kern_proc_read(int32_t fd, char *buf, int64_t n) {
+    size_t want = n > 0 ? kern_io_chunk((size_t)n) : (size_t)n;
     ssize_t r;
-    do r = read(fd, buf, (size_t)n); while (r < 0 && errno == EINTR);
+    do r = read(fd, buf, want); while (r < 0 && errno == EINTR);
     return r < 0 ? -errno : (int64_t)r;
 }
 // kern_proc_write writes to a pipe end: bytes written or -errno; EINTR is
@@ -348,9 +349,10 @@ int64_t kern_proc_read(int32_t fd, char *buf, int64_t n) {
 // that became pending during it is taken back before the mask is
 // restored; one already pending before is left for the program.
 int64_t kern_proc_write(int32_t fd, const char *data, int64_t n) {
+    size_t want = n > 0 ? kern_io_chunk((size_t)n) : (size_t)n;
 #ifdef __APPLE__
     ssize_t r;
-    do r = write(fd, data, (size_t)n); while (r < 0 && errno == EINTR);
+    do r = write(fd, data, want); while (r < 0 && errno == EINTR);
     return r < 0 ? -errno : (int64_t)r;
 #else
     sigset_t pipeset, old, pending;
@@ -360,14 +362,14 @@ int64_t kern_proc_write(int32_t fd, const char *data, int64_t n) {
     sigpending(&pending);
     int was_pending = sigismember(&pending, SIGPIPE) == 1;
     ssize_t r;
-    do r = write(fd, data, (size_t)n); while (r < 0 && errno == EINTR);
+    do r = write(fd, data, want); while (r < 0 && errno == EINTR);
     int e = errno;
     // the SIGPIPE this write raised: with EPIPE, or with a short write, since
     // when the reader goes away during a blocked write Linux returns the
     // bytes already written and still raises SIGPIPE. A SIGPIPE arriving
     // during a full write (sent to the thread) was not raised by it, and
     // is left pending for the program.
-    int could_raise = (r < 0 && e == EPIPE) || (r >= 0 && r < n);
+    int could_raise = (r < 0 && e == EPIPE) || (r >= 0 && (size_t)r < want);
     sigpending(&pending);
     if (could_raise && !was_pending && sigismember(&pending, SIGPIPE) == 1) {
         struct timespec zero = {0, 0};

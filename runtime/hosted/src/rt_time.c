@@ -15,12 +15,18 @@ uint64_t kern_now_ns(void) { struct timespec ts; clock_gettime(KERN_CLOCK, &ts);
 // kern_time_sleep_ns waits at least ns nanoseconds, resuming with the
 // remainder when a signal interrupts nanosleep; any other failure (none is
 // possible for a well-formed timespec) traps explicit at the call.
+// Chunks to <= INT_MAX seconds because macOS truncates left.tv_sec mod 2^32.
 void kern_time_sleep_ns(uint64_t ns, const kern_loc *at) {
-    struct timespec want = { .tv_sec = (time_t)(ns / 1000000000ull), .tv_nsec = (long)(ns % 1000000000ull) };
-    struct timespec left;
-    while (nanosleep(&want, &left) != 0) {
-        if (errno != EINTR) kern_trap_loc(11, at);
-        want = left;
+    const uint64_t max_chunk = (uint64_t)INT_MAX * 1000000000ull;
+    while (ns > 0) {
+        uint64_t step = ns > max_chunk ? max_chunk : ns;
+        ns -= step;
+        struct timespec want = { .tv_sec = (time_t)(step / 1000000000ull), .tv_nsec = (long)(step % 1000000000ull) };
+        struct timespec left;
+        while (nanosleep(&want, &left) != 0) {
+            if (errno != EINTR) kern_trap_loc(11, at);
+            want = left;
+        }
     }
 }
 
