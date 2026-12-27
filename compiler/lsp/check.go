@@ -156,27 +156,32 @@ func (s *Server) load(d *document) program { return s.loadPath(d.path) }
 func (s *Server) loadPath(path string) program {
 	dir := filepath.Dir(path)
 	entries := []string{path}
-	pro, pds := parser.ParsePrologue(&source.File{Name: path, Bytes: s.textOf(path)})
-	if len(pds) == 0 {
-		if listing, err := os.ReadDir(dir); err == nil {
-			for _, e := range listing {
-				p := filepath.Join(dir, e.Name())
-				if p == path || !strings.HasSuffix(e.Name(), ".kern") || project.TestFile(p) {
-					continue
-				}
-				if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() {
-					continue
-				}
-				text, ok := s.overlay(p)
-				if !ok {
-					b, err := os.ReadFile(p)
-					if err != nil {
-						continue
+	if listing, err := os.ReadDir(dir); err == nil {
+		var siblings []string
+		for _, e := range listing {
+			p := filepath.Join(dir, e.Name())
+			if p == path || !strings.HasSuffix(e.Name(), ".kern") || project.TestFile(p) {
+				continue
+			}
+			if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() {
+				continue
+			}
+			siblings = append(siblings, p)
+		}
+		if len(siblings) > 0 {
+			if pro, pds := parser.ParsePrologue(&source.File{Name: path, Bytes: s.textOf(path)}); len(pds) == 0 {
+				for _, p := range siblings {
+					text, ok := s.overlay(p)
+					if !ok {
+						b, err := os.ReadFile(p)
+						if err != nil {
+							continue
+						}
+						text = b
 					}
-					text = b
-				}
-				if sp, ds := parser.ParsePrologue(&source.File{Name: p, Bytes: text}); len(ds) == 0 && sp.Module == pro.Module {
-					entries = append(entries, p)
+					if sp, ds := parser.ParsePrologue(&source.File{Name: p, Bytes: text}); len(ds) == 0 && sp.Module == pro.Module {
+						entries = append(entries, p)
+					}
 				}
 			}
 		}

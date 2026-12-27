@@ -106,6 +106,7 @@ func load(cwd string, named []string, o Options) Result {
 		}
 	}
 	seen := map[string]*source.File{} // the files in the set, by identity
+	pros := map[*source.File]prologueCache{}
 	for _, name := range named {
 		f, err := readFile(cwd, name, o)
 		if err != nil {
@@ -119,7 +120,7 @@ func load(cwd string, named []string, o Options) Result {
 		}
 	}
 	if tests {
-		more, ds := entryTests(cwd, r.Files, seen, o)
+		more, ds := entryTests(cwd, r.Files, seen, o, pros)
 		r.Files = append(r.Files, more...)
 		if len(ds) > 0 {
 			r.Diags = append(r.Diags, ds...)
@@ -136,7 +137,7 @@ func load(cwd string, named []string, o Options) Result {
 	visited := map[string]bool{}
 	for i := 0; i < len(r.Files); i++ {
 		f := r.Files[i]
-		pro, ds := parser.ParsePrologue(f)
+		pro, ds := parsePrologueCached(f, pros)
 		if len(ds) > 0 {
 			r.Diags = append(r.Diags, ds...)
 			continue
@@ -189,7 +190,7 @@ func load(cwd string, named []string, o Options) Result {
 			// the ones already in the set (named, or found through another
 			// path) are checked here, the new ones when the loop reaches them
 			for _, have := range already {
-				if pro, ds := parser.ParsePrologue(have); len(ds) == 0 && pro.Module != alias {
+				if pro, ds := parsePrologueCached(have, pros); len(ds) == 0 && pro.Module != alias {
 					r.Diags = append(r.Diags, diag.New("MODULE_MISMATCH", have.Name, diag.Span{Start: pro.ModulePos.Start, End: pro.ModulePos.End}, "file declares module %q, expected %q", pro.Module, alias))
 				}
 			}
@@ -230,11 +231,25 @@ func ValidImportPath(p string) bool {
 // the file silently skipped; a directory that cannot be listed or a test
 // file that cannot be read is an API_FILE_NOT_FOUND diagnostic, for the
 // same reason.
-func entryTests(cwd string, entries []*source.File, seen map[string]*source.File, o Options) ([]*source.File, []diag.Diagnostic) {
+type prologueCache struct {
+	pro parser.Prologue
+	ds  []diag.Diagnostic
+}
+
+func parsePrologueCached(f *source.File, cache map[*source.File]prologueCache) (parser.Prologue, []diag.Diagnostic) {
+	if c, ok := cache[f]; ok {
+		return c.pro, c.ds
+	}
+	pro, ds := parser.ParsePrologue(f)
+	cache[f] = prologueCache{pro: pro, ds: ds}
+	return pro, ds
+}
+
+func entryTests(cwd string, entries []*source.File, seen map[string]*source.File, o Options, pros map[*source.File]prologueCache) ([]*source.File, []diag.Diagnostic) {
 	modules := map[string]map[string]bool{} // directory -> modules its entry files declare
 	var dirs []string
 	for _, f := range entries {
-		pro, ds := parser.ParsePrologue(f)
+		pro, ds := parsePrologueCached(f, pros)
 		if len(ds) > 0 {
 			continue
 		}
@@ -275,7 +290,7 @@ func entryTests(cwd string, entries []*source.File, seen map[string]*source.File
 				continue
 			}
 			src.Name = name
-			if pro, ds := parser.ParsePrologue(src); len(ds) == 0 && !modules[dir][pro.Module] {
+			if pro, ds := parsePrologueCached(src, pros); len(ds) == 0 && !modules[dir][pro.Module] {
 				continue // another program's test file in the same directory
 			}
 			seen[identity(cwd, name)] = src

@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/dshills/kern/compiler/ast"
+	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/parser"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/source"
@@ -52,12 +53,10 @@ func (s *Server) documentSymbol(p documentSymbolParams) (any, *rpcError) {
 		return out, nil
 	}
 	text := s.textOf(d.path)
-	file, pds := parser.Parse(&source.File{Name: d.path, Bytes: text})
-	if file == nil || len(pds) > 0 {
-		return out, nil
-	}
-	// the resolved program gives the types; the document's own AST from
-	// it when it has one, so that the two agree
+	// Reuse the document's parsed AST from the resolved program when
+	// available, falling back to a standalone parse if resolution failed
+	// or omitted the file.
+	var file *ast.File
 	var mod *resolve.Module
 	var info *resolve.Info
 	if prog := s.resolveProgram(s.load(d).files); prog != nil {
@@ -68,6 +67,20 @@ func (s *Server) documentSymbol(p documentSymbolParams) (any, *rpcError) {
 					file, mod = f, m
 				}
 			}
+		}
+		if file != nil {
+			for _, dg := range prog.Diags {
+				if dg.Code == "SYNTAX" && dg.File == d.path {
+					return out, nil
+				}
+			}
+		}
+	}
+	if file == nil {
+		var pds []diag.Diagnostic
+		file, pds = parser.Parse(&source.File{Name: d.path, Bytes: text})
+		if file == nil || len(pds) > 0 {
+			return out, nil
 		}
 	}
 	o := outliner{s: s, text: text, lines: s.lines(d.path, text), mod: mod, info: info}
