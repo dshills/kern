@@ -1,0 +1,44 @@
+# Standard Library
+
+The kern standard library is embedded in the `kern` binary from [`std/`](../std/).
+Every container is written in kern over audited `unsafe` blocks
+([`docs/unsafe-audit.md`](unsafe-audit.md)), and every allocating operation has
+a fallible `try_` form that returns `Err(OutOfMemory)` where the convenience
+form traps ([`docs/reports/fallible-alloc.md`](reports/fallible-alloc.md)).
+
+For the exact list of library functions that reach hosted-only runtime entries,
+see [`docs/reports/freestanding-availability.md`](reports/freestanding-availability.md).
+
+## Prelude (`std/core.kern`)
+
+Implicitly imported in every program.
+
+- **Containers**: `Box`, `Vec`, `Pool`, `Arena`, and allocator-parameterized
+  `BoxIn`, `VecIn`, `PoolIn`, `ArenaIn`, with in-place initializers
+  (`new_with`, `alloc_with`) and fallible `try_*` forms.
+- **Concurrency & synchronization**: `Shared`, `Mutex` (with `try_with`),
+  `Condvar` (with timed `wait_ns`), `Atomic`, `park`/`unpark`, and scoped
+  threads (`thread.spawn`, `thread.scope`).
+- **Low-level & numeric intrinsics**: raw pointers (`RawPtr[T]`), `size_of`,
+  `align_of`, `needs_drop`, `zero`, `wrapping_add`/`sub`/`mul`,
+  `count_leading_zeros`/`count_trailing_zeros`/`count_ones`, IEEE-754 `sqrt`
+  for `f32`/`f64`, and endian loads/stores (`load_be`/`load_le`,
+  `store_be`/`store_le`).
+- **Testing & diagnostics**: `expect`, `expect_msg`, `trap_kind`.
+
+## Modules
+
+| Module | Environment | Summary |
+|---|---|---|
+| `std/str` | Hosted & freestanding | Owned `String` with decimal, signed, hexadecimal, padded and round-trip floating-point formatting, `parse_f64`, fallible `try_` appends, byte-view helpers, and UTF-8 decoding, validation, counting and encoding |
+| `std/map` | Hosted & freestanding | Hash map over `Hashable` keys (`Map` and `MapIn` over a caller's allocator), borrowed-key lookup and removal (`get`, `get_mut`, `remove_ref`, `remove_at`), `String`-key lookup and removal by `view[]u8` (`get_text`, `get_text_mut`, `remove_text`, `remove_text_in`), closure visits (`each`/`each_mut`), `for k, v in m` cursor iteration, and `reserve`/`try_reserve` |
+| `std/json` | Hosted & freestanding | JSON values, a parser that keeps numbers' text and rejects invalid UTF-8, numbers read and written as integers or floats, and a writer |
+| `std/regex` | Hosted & freestanding | Regular expressions over bytes in POSIX extended syntax, written in kern with no `unsafe` ([`docs/regex.md`](regex.md), [`specs/std-regex/SPEC.md`](../specs/std-regex/SPEC.md)) |
+| `std/rand` | Mixed | `Rng`, a seeded generator whose sequence is identical everywhere (`below`, `fill`, `shuffle`, usable on bare metal); system CSPRNG (`fill`, `u64`, `below`, hosted only; [`docs/reports/runtime-signal-rand.md`](reports/runtime-signal-rand.md)) |
+| `std/io` | Hosted only | `File` with `OpenOptions`, seeking, `sync`, `set_len`, advisory file/range locks; metadata, links, renames, `canonicalize`, `copy_file`; directories (`read_dir`, `create_dir_all`, `remove_dir_all`) and temporary files; `Reader`/`Writer` interfaces, `BufReader`, `BufWriter`, and non-owning `LineBuf`; standard streams, arguments, and portable `ErrKind` ([`docs/reports/runtime-files.md`](reports/runtime-files.md)) |
+| `std/process` | Hosted only | Child processes with arguments, environment edits, working directory, and inherited, `/dev/null`, or piped streams; waiting, polling, signals, deadlock-free `output`, and process environment ([`docs/reports/std-process.md`](reports/std-process.md)) |
+| `std/time` | Hosted only | Monotonic clock, durations, deadlines, sleep, and wall clock ([`docs/reports/std-time.md`](reports/std-time.md)) |
+| `std/sync` | Hosted only | `RwLock`, `Once`, `WaitGroup`, and bounded `Channel`, written in kern over the prelude's `park` and `Atomic` ([`docs/reports/runtime-sync.md`](reports/runtime-sync.md)) |
+| `std/mem` | Hosted only | Page size, `PageAllocator` (OS-mapped allocations), and `map_file` ([`docs/reports/runtime-memory.md`](reports/runtime-memory.md)) |
+| `std/net` | Hosted only | IPv4/IPv6 parsing, formatting, scoped link-local addresses and system resolver; `TcpListener`, `TcpStream`, `UdpSocket`, `UnixListener`, `UnixStream`, `UnixDatagram` with timed waits, socket options, fd passing, and peer credentials; `Poller` multiplexing sockets and caught signals; streams implement `io.Reader` and `io.Writer` ([`docs/reports/runtime-net.md`](reports/runtime-net.md), [`docs/reports/std-streams.md`](reports/std-streams.md)) |
+| `std/signal` | Hosted only | Signals caught, ignored, reset, and raised; caught signals are queued and delivered synchronously via `wait` or `net.Poller` ([`docs/reports/runtime-signal-rand.md`](reports/runtime-signal-rand.md)) |
