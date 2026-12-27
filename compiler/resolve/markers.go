@@ -1,0 +1,388 @@
+package resolve
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/dshills/kern/compiler/ast"
+)
+
+// ---- marker derivation (spec §5.1, §5.4, §5.5) ----
+
+// IsCopy reports whether t is Copy.
+func IsCopy(t Type) bool { return markerOf(t, markerCopy, map[string]bool{}) }
+
+// NeedsDrop reports whether destroying a value of t does anything: t is
+// neither Copy nor the unit type. It is what the needs_drop intrinsic
+// answers in every engine.
+func NeedsDrop(t Type) bool {
+	_, unit := t.(*Unit)
+	return !unit && !IsCopy(t)
+}
+
+// IsZeroable reports whether t has a valid all-zero value (spec/types.md §1):
+// Copy, and containing no function type.
+func IsZeroable(t Type) bool {
+	if !IsCopy(t) {
+		return false
+	}
+	return !containsFunc(t, map[string]bool{})
+}
+
+func containsFunc(t Type, visiting map[string]bool) bool {
+	switch x := t.(type) {
+	case *Func:
+		return true
+	case *Array:
+		return containsFunc(x.Elem, visiting)
+	case *Named:
+		key := x.String()
+		if visiting[key] || expansionDepth(visiting, x.Decl) > maxExpansion {
+			return false
+		}
+		visiting[key] = true
+		defer delete(visiting, key)
+		args := typeArgs(x)
+		for _, f := range x.Decl.Fields {
+			if containsFunc(Subst(f.Type, args), visiting) {
+				return true
+			}
+		}
+		for _, v := range x.Decl.Variants {
+			for _, f := range v.Fields {
+				if containsFunc(Subst(f.Type, args), visiting) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// IsSend reports whether t is Send.
+func IsSend(t Type) bool { return markerOf(t, markerSend, map[string]bool{}) }
+
+// IsShare reports whether t is Share.
+func IsShare(t Type) bool { return markerOf(t, markerShare, map[string]bool{}) }
+
+// IsInterior reports whether t is Interior.
+func IsInterior(t Type) bool { return markerOf(t, markerInterior, map[string]bool{}) }
+
+// HasDestructor reports whether t or any field type has a destructor.
+func HasDestructor(t Type) bool { return markerOf(t, markerDestructor, map[string]bool{}) }
+
+type marker int
+
+const (
+	markerCopy marker = iota
+	markerSend
+	markerShare
+	markerInterior
+	markerDestructor
+)
+
+// maxExpansion bounds how many instantiations of one declaration may be
+// nested on the marker traversal path.
+const maxExpansion = 8
+
+// expansionDepth counts the instantiations of decl currently on the path.
+func expansionDepth(visiting map[string]bool, decl *TypeDecl) int {
+	n := 0
+	prefix := decl.Name + "["
+	for k := range visiting {
+		if k == decl.Name || strings.HasPrefix(k, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// existential reports whether a marker is "true if any field has it"
+// (Interior, destructor) rather than "true only if every field has it".
+func (mk marker) existential() bool { return mk == markerInterior || mk == markerDestructor }
+
+func hasMarker(tp *TypeParamType, m string) bool {
+	for _, c := range tp.Constraints {
+		if c.Marker == m {
+			return true
+		}
+	}
+	return false
+}
+
+// markerOf evaluates a marker with one traversal state shared across nested
+// fields, so recursive type graphs terminate.
+func markerOf(t Type, mk marker, visiting map[string]bool) bool {
+	switch x := t.(type) {
+	case *Func:
+		if x.Closure {
+			return false // second-class: not Copy, not Send, not Share
+		}
+		return !mk.existential()
+	case *Prim, *Unit, *Bad:
+		return !mk.existential()
+	case *RawPtr:
+		switch mk {
+		case markerCopy:
+			return true
+		case markerSend, markerShare:
+			return false
+		}
+		return false
+	case *Array:
+		return markerOf(x.Elem, mk, visiting)
+	case *Slice:
+		return markerOf(x.Elem, mk, visiting)
+	case *TypeParamType:
+		switch mk {
+		case markerCopy:
+			return hasMarker(x, "Copy")
+		case markerSend:
+			return hasMarker(x, "Send")
+		case markerShare:
+			return hasMarker(x, "Share")
+		}
+		return false
+	case *Named:
+		return namedMarker(x, mk, visiting)
+	}
+	return false
+}
+
+func namedMarker(n *Named, mk marker, visiting map[string]bool) bool {
+	d := n.Decl
+	key := n.String()
+	arg := func(i int) Type {
+		if i < len(n.Args) {
+			return n.Args[i]
+		}
+		return &Bad{}
+	}
+	// Special library rules (spec §5.5): Shared/Mutex/Atomic.
+	switch d.Module + "." + d.Name {
+	case "core.Shared":
+		switch mk {
+		case markerShare:
+			return markerOf(arg(0), markerShare, visiting)
+		case markerSend:
+			return markerOf(arg(0), markerSend, visiting) && markerOf(arg(0), markerShare, visiting)
+		case markerInterior:
+			return true
+		case markerCopy:
+			return false
+		}
+	case "core.Mutex":
+		switch mk {
+		case markerShare, markerSend:
+			return markerOf(arg(0), markerSend, visiting)
+		case markerInterior:
+			return true
+		case markerCopy:
+			return false
+		}
+	case "core.Atomic", "core.Condvar":
+		switch mk {
+		case markerShare, markerSend, markerInterior:
+			return true
+		case markerCopy:
+			return false
+		}
+	case "core.Box", "core.Vec", "core.Pool", "core.Arena":
+		// the containers own their elements through a raw pointer: their
+		// Send, Share and Interior markers are the element's (a RawPtr field
+		// alone would make them neither Send nor Share)
+		switch mk {
+		case markerSend, markerShare, markerInterior:
+			return markerOf(arg(0), mk, visiting)
+		case markerCopy:
+			return false
+		}
+	case "core.BoxIn", "core.VecIn", "core.ArenaIn", "core.PoolIn":
+		// the same, and they hold their allocator inline: Send and Share
+		// hold iff both the element and the allocator have them, Interior
+		// iff either has it, as for a field (specs/alloc-containers §2,
+		// specs/alloc-containers-more)
+		switch mk {
+		case markerSend, markerShare:
+			return markerOf(arg(0), mk, visiting) && markerOf(arg(1), mk, visiting)
+		case markerInterior:
+			return markerOf(arg(0), mk, visiting) || markerOf(arg(1), mk, visiting)
+		case markerCopy:
+			return false
+		}
+	case "map.MapIn":
+		// keys and values out of line, the allocator inline: Send and Share
+		// iff the key, the value and the allocator all have them, Interior
+		// iff any has it (specs/map-in)
+		switch mk {
+		case markerSend, markerShare:
+			return markerOf(arg(0), mk, visiting) && markerOf(arg(1), mk, visiting) && markerOf(arg(2), mk, visiting)
+		case markerInterior:
+			return markerOf(arg(0), mk, visiting) || markerOf(arg(1), mk, visiting) || markerOf(arg(2), mk, visiting)
+		case markerCopy:
+			return false
+		}
+	}
+	switch mk {
+	case markerCopy:
+		if d.NoCopy || d.Destructor != nil {
+			return false
+		}
+	case markerSend:
+		if d.AssertSend && assertHolds(d.AssertSendIf, n, visiting) {
+			return true
+		}
+	case markerShare:
+		if d.AssertShare && assertHolds(d.AssertShareIf, n, visiting) {
+			return true
+		}
+		if d.AssertInterior {
+			return false
+		}
+	case markerInterior:
+		if d.AssertInterior {
+			return true
+		}
+	case markerDestructor:
+		if d.Destructor != nil {
+			return true
+		}
+	}
+	if visiting[key] || expansionDepth(visiting, d) > maxExpansion {
+		// a cycle through this instantiation, or an expanding recursive
+		// instantiation (A[T] containing A[Option[T]]): assume the universal
+		// markers hold and the existential ones do not. Expanding recursion is
+		// rejected at declaration time from Phase 1 (TYPE_RECURSIVE_EXPANSION).
+		return !mk.existential()
+	}
+	visiting[key] = true
+	defer delete(visiting, key)
+	args := typeArgs(n)
+	check := func(ft Type) bool { return markerOf(Subst(ft, args), mk, visiting) }
+	var fields []*FieldDecl
+	fields = append(fields, d.Fields...)
+	for _, v := range d.Variants {
+		fields = append(fields, v.Fields...)
+	}
+	for _, f := range fields {
+		r := check(f.Type)
+		if mk.existential() && r {
+			return true
+		}
+		if !mk.existential() && !r {
+			return false
+		}
+	}
+	return !mk.existential()
+}
+
+// assertHolds reports whether an instantiation satisfies a marker
+// assertion's conditions (none: always).
+func assertHolds(conds []AssertCond, n *Named, visiting map[string]bool) bool {
+	for _, c := range conds {
+		if c.Param >= len(n.Args) {
+			return false
+		}
+		var mk marker
+		switch c.Marker {
+		case "Copy":
+			mk = markerCopy
+		case "Send":
+			mk = markerSend
+		case "Share":
+			mk = markerShare
+		default:
+			return false
+		}
+		if !markerOf(n.Args[c.Param], mk, visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+// assertConds resolves the where clause of a marker assertion: each name
+// must be a type parameter of the asserted type and each constraint one of
+// the markers Copy, Send and Share.
+func (r *resolver) assertConds(file string, td *TypeDecl, d *ast.AssertDecl) ([]AssertCond, bool) {
+	var out []AssertCond
+	ok := true
+	for _, w := range d.Where {
+		idx := -1
+		for i, tp := range td.TypeParams {
+			if tp.Name == w.Name {
+				idx = i
+			}
+		}
+		if idx < 0 {
+			r.errorf("NAME_UNRESOLVED", file, w.Pos, "%s is not a type parameter of %s", w.Name, td.Name)
+			ok = false
+			continue
+		}
+		for _, c := range w.Constraints {
+			if c.Pkg != "" || len(c.Args) > 0 || (c.Name != "Copy" && c.Name != "Send" && c.Name != "Share") {
+				r.errorf("NAME_UNRESOLVED", file, c.Pos, "a marker assertion's condition is Copy, Send or Share, not %s", c.Name)
+				ok = false
+				continue
+			}
+			out = append(out, AssertCond{Param: idx, Marker: c.Name})
+		}
+	}
+	return out, ok
+}
+
+// typeString is a helper for messages.
+func typeString(t Type) string {
+	if t == nil {
+		return "<nil>"
+	}
+	return t.String()
+}
+
+var _ = fmt.Sprintf
+
+// ContainsClosure reports whether t is or holds a closure type (an array
+// or slice of closures, a function type is not a holder: its parameters
+// may be closures).
+func ContainsClosure(t Type) bool {
+	switch x := t.(type) {
+	case *Func:
+		return x.Closure
+	case *Array:
+		return ContainsClosure(x.Elem)
+	case *Slice:
+		return ContainsClosure(x.Elem)
+	case *Access:
+		return ContainsClosure(x.Elem)
+	case *RawPtr:
+		return ContainsClosure(x.Elem)
+	case *Tuple:
+		for _, e := range x.Elems {
+			if ContainsClosure(e) {
+				return true
+			}
+		}
+	case *Named:
+		for _, a := range x.Args {
+			if ContainsClosure(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// noClosure reports ACC_ESCAPE_STORE when t holds a closure type (a
+// second-class value stored), and returns t.
+func (r *resolver) noClosure(file string, pos ast.Pos, t Type, msg string) Type {
+	if ContainsClosure(t) {
+		r.errorf("ACC_ESCAPE_STORE", file, pos, "%s", msg)
+	}
+	return t
+}
+
+// StaticFunc is a type's static function named as a value.
+type StaticFunc struct {
+	Func  *FuncDecl
+	Subst map[string]Type
+}
