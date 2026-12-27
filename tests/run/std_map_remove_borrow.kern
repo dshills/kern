@@ -1,0 +1,61 @@
+//! phase: 6
+//! expect: output std_map_remove_borrow
+// Borrowed-key removal on Map and MapIn: remove_ref keeps an owned key
+// alive, remove_at removes by slot, and remove_text / remove_text_in
+// remove a String-keyed entry by bytes with zero allocations.
+module main
+import "std/map"
+import "std/str"
+
+budget { allocations 0 }
+func drop_by_bytes(m: edit[map.Map[str.String, u64]], key: view[]u8) -> u64 {
+    match map.remove_text(m, key) {
+        Some(v) => return v
+        None => return 0u64
+    }
+}
+
+func main() -> i32 {
+    m := map.Map[str.String, u64].new()
+    m.insert(str.String.from("oak"), 10u64)
+    m.insert(str.String.from("birch"), 20u64)
+    m.insert(str.String.from("cedar"), 30u64)
+
+    // remove_ref borrows the key, so k stays alive and usable after removal
+    k := str.String.from("birch")
+    match m.remove_ref(k) {
+        Some(v) => { print_str("ref "); print_str(k.as_view()); print_str(" "); print_u64(v); println() }
+        None => { print_str("missing\n") }
+    }
+    match m.remove_ref(k) {
+        Some(v) => { print_str("again\n") }
+        None => { print_str("gone "); print_str(k.as_view()); println() }
+    }
+
+    // remove_text removes by view[]u8 under budget { allocations 0 }
+    print_str("text "); print_u64(drop_by_bytes(m, "cedar")); println()
+    print_str("text-miss "); print_u64(drop_by_bytes(m, "cedar")); println()
+
+    // remove_at removes by live slot from find_text
+    match map.find_text(m, "oak") {
+        Some(s) => { print_str("at "); print_u64(m.remove_at(s)); println() }
+        None => { print_str("missing\n") }
+    }
+    print_str("len "); print_u64(u64(m.len())); println()
+
+    // MapIn empty find_text_in / remove_text_in / remove_ref
+    mi := map.MapIn[str.String, u64, SystemAllocator].new_in(SystemAllocator.new())
+    match map.remove_text_in(mi, "none") {
+        Some(v) => { print_str("unexpected\n") }
+        None => { print_str("empty-in ok\n") }
+    }
+    match mi.try_insert(str.String.from("pine"), 77u64) {
+        Ok(o) => { }
+        Err(e) => { trap() }
+    }
+    match map.remove_text_in(mi, "pine") {
+        Some(v) => { print_str("in "); print_u64(v); println() }
+        None => { print_str("missing\n") }
+    }
+    return 0i32
+}

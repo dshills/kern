@@ -193,6 +193,15 @@ impl Map[K, V] {
     // remove takes the value stored under key out of the map, if any.
     func remove(edit self, key: own K) -> Option[V] where K: Hashable { return self.t.remove(key) }
 
+    // remove_ref takes the value stored under key out of the map while
+    // borrowing key, so the caller keeps an owned key such as a String.
+    func remove_ref(edit self, key: view[K]) -> Option[V] where K: Hashable { return self.t.remove_ref(key) }
+
+    // remove_at removes and returns the value at a live slot (one find or
+    // find_text returned); a slot past the table traps bounds, an empty or
+    // deleted slot traps explicit.
+    func remove_at(edit self, slot: usize) -> V { return self.t.remove_at(slot) }
+
     // rebuild makes a table of 2^bits slots, dropping tombstones, and
     // moves the live entries into it in slot order; a table too small for
     // them is made the smallest size that holds them. A table that cannot
@@ -555,21 +564,35 @@ impl[K, V, A: Allocator] MapIn[K, V, A] {
         unsafe { return ptr_edit(self.val_ptr(slot)) }
     }
 
-    // remove takes the entry under key out of the map, leaving a
-    // tombstone: its key is destroyed, its value returned.
+    // remove_at removes and returns the value at a live slot (one find or
+    // find_text_in returned), leaving a tombstone and destroying its key;
+    // a slot past the table traps bounds, a slot without an entry traps
+    // explicit.
     contract { requires "a full slot holds an initialized entry" }
-    func remove(edit self, key: own K) -> Option[V] where K: Hashable {
+    func remove_at(edit self, slot: usize) -> V {
+        self.check_slot(slot)
+        unsafe {
+            ptr_store(ptr_offset(self.states, truncate[isize](slot)), 1u8)
+            k := ptr_take(self.key_ptr(slot))
+            drop(k)
+            self.count = self.count - 1usize
+            return ptr_take(self.val_ptr(slot))
+        }
+    }
+
+    // remove_ref takes the entry under key out of the map while borrowing
+    // key, leaving a tombstone: its stored key is destroyed, its value
+    // returned, and the caller keeps key.
+    func remove_ref(edit self, key: view[K]) -> Option[V] where K: Hashable {
         if self.cap == 0usize { return None }
         i := self.slot(key)
         if self.state(i) != 2u8 { return None }
-        unsafe {
-            ptr_store(ptr_offset(self.states, truncate[isize](i)), 1u8)
-            k := ptr_take(self.key_ptr(i))
-            drop(k)
-            self.count = self.count - 1usize
-            return Some(ptr_take(self.val_ptr(i)))
-        }
+        return Some(self.remove_at(i))
     }
+
+    // remove takes the entry under key out of the map, leaving a
+    // tombstone: its key is destroyed, its value returned.
+    func remove(edit self, key: own K) -> Option[V] where K: Hashable { return self.remove_ref(key) }
 
     // The cursor protocol (spec/types.md §7), each and each_mut visit the
     // entries in slot order; a position is a slot. live_from is the first
@@ -684,21 +707,43 @@ impl[K, V, A: Allocator] MapIn[K, V, A] {
     destructor(edit self) { self.release() }
 }
 
-// find_text finds the slot of a String key by its bytes, without building
-// a String: the hash and the equality String's Hashable uses.
-func find_text[V](m: view[Map[str.String, V]], key: view[]u8) -> Option[usize] {
-    cap := m.t.cap
+// find_text_in finds the slot of a String key in a MapIn by its bytes,
+// without building a String: the hash and equality String's Hashable uses.
+func find_text_in[V, A: Allocator](m: view[MapIn[str.String, V, A]], key: view[]u8) -> Option[usize] {
+    cap := m.cap
+    if cap == 0usize { return None }
     mask := cap - 1usize
-    i := usize(str.hash(key) >> (64u32 - m.t.bits))
+    i := usize(str.hash(key) >> (64u32 - m.bits))
     probes := 0usize
     while probes < cap {
-        st := m.t.state(i)
+        st := m.state(i)
         if st == 0u8 { return None }
         if st == 2u8 {
-            if m.t.key_at(i).equals(key) { return Some(i) }
+            if m.key_at(i).equals(key) { return Some(i) }
         }
         i = (i + 1usize) & mask
         probes = probes + 1usize
     }
     return None
+}
+
+// find_text finds the slot of a String key by its bytes, without building
+// a String: the hash and the equality String's Hashable uses.
+func find_text[V](m: view[Map[str.String, V]], key: view[]u8) -> Option[usize] {
+    return find_text_in(m.t, key)
+}
+
+// remove_text_in removes the entry stored under a String key matching key
+// bytes from a MapIn without allocating a String.
+func remove_text_in[V, A: Allocator](m: edit[MapIn[str.String, V, A]], key: view[]u8) -> Option[V] {
+    match find_text_in(m, key) {
+        Some(slot) => return Some(m.remove_at(slot))
+        None => return None
+    }
+}
+
+// remove_text removes the entry stored under a String key matching key
+// bytes without allocating a String.
+func remove_text[V](m: edit[Map[str.String, V]], key: view[]u8) -> Option[V] {
+    return remove_text_in(m.t, key)
 }

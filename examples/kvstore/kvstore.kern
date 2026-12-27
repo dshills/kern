@@ -70,7 +70,7 @@ func put(data: edit[map.Map[str.String, str.String]], key: view[]u8, value: view
 }
 
 func del(data: edit[map.Map[str.String, str.String]], key: view[]u8) -> bool {
-    match data.remove(str.String.from(key)) {
+    match map.remove_text(data, key) {
         Some(v) => { return true }
         None => { return false }
     }
