@@ -817,7 +817,9 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 	case "exit":
 		fe.rt("kern_exit", "void (i32)", "i32 "+fe.v(a[0]))
 		fe.emit("unreachable")
-		fe.emit("%s:", fe.next("dead")[1:])
+		dead := fe.next("dead")[1:]
+		fe.emit("%s:", dead)
+		fe.curLabel = dead
 	case "asm":
 		tpl, ok := fe.strs[a[0]]
 		if !ok {

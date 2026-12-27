@@ -735,21 +735,28 @@ func unwrapClosure(e ast.Expr) *ast.ClosureExpr {
 	}
 }
 
-// declaredInsideScope reports whether sym or any binding in its derivation
-// chain was declared inside scopeSym's scope block (so its storage or release
-// hook would end before the scoped thread joins).
+// declaredInsideScope reports whether sym's underlying storage, or any
+// intermediate binding with a release hook or owned subject (e.g. a Mutex
+// lock guard), was declared inside scopeSym's scope block and would be
+// released before the scoped thread joins.
 func (f *fn) declaredInsideScope(sym, scopeSym *resolve.Symbol) bool {
 	seen := map[*resolve.Symbol]bool{}
 	for cur := sym; cur != nil && !seen[cur]; {
 		seen[cur] = true
-		if cur.ID > scopeSym.ID {
+		if cur.Kind != resolve.SymAccess {
+			return cur.ID > scopeSym.ID
+		}
+		br := f.bindRoots[cur]
+		if br == nil {
+			return cur.ID > scopeSym.ID
+		}
+		if cur.ID > scopeSym.ID && (br.release || br.owned) {
 			return true
 		}
-		r, ok := f.bindRoots[cur]
-		if !ok || r == nil {
-			break
+		if br.pl.root == nil || br.pl.root == cur {
+			return cur.ID > scopeSym.ID
 		}
-		cur = r.pl.root
+		cur = br.pl.root
 	}
 	return false
 }

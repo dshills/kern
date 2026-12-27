@@ -88,7 +88,7 @@ func prove(f *ir.Func) {
 					// value, so its stored value is not the value it holds
 					unstable[base.Local] = true
 					p.accessed[base.Local] = true
-					if i.Edit {
+					if i.Edit || resolve.IsInterior(base.Local.Type) {
 						p.edits[base.Local] = true
 					}
 				}
@@ -701,7 +701,7 @@ func (p *prover) instr(s *facts, in, prev ir.Instr, mark bool) {
 		}
 		p.forgetReached(s, i.Place.Access)
 	case *ir.AccessBegin:
-		if _, root := p.placeKey(i.Place); root != nil && i.Edit {
+		if _, root := p.placeKey(i.Place); root != nil && (i.Edit || resolve.IsInterior(root.Type)) {
 			s.invalidate(root, true)
 		}
 	case *ir.Call:
@@ -944,7 +944,8 @@ func (p *prover) sliceCheck(s *facts, i *ir.CheckBounds, mark bool) {
 	ln := p.lenKey(s, i.Len)
 	hb, ho := p.index(s, i.Hi)
 	lb, lo := p.index(s, i.Lo)
-	hiIsLen := p.lenKey(s, i.Hi) == ln && hb != nil && hb == p.canon(s, i.Hi)
+	hiKey := p.lenKey(s, i.Hi)
+	hiIsLen := hiKey != nil && ln != nil && s.find(hiKey) == s.find(ln) && hb != nil && hb == p.canon(s, i.Hi)
 	n, hasLen := p.classLen(s, ln)
 	hiOK, hiConst := false, false
 	switch {

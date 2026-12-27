@@ -116,3 +116,74 @@ func f(p: view[Pair]) -> i64 {
 		t.Fatalf("expected 1 release call, got %d", releases)
 	}
 }
+
+func TestWave2LowerFixes(t *testing.T) {
+	// 1. break and continue inside unsafe blocks must balance UnsafeEnd.
+	lowerClean(t, `module t
+contract { requires "demo" }
+func f(n: usize) -> usize {
+    var i: usize = 0usize
+    while i < n {
+        unsafe {
+            if i == 1usize {
+                i = i + 1usize
+                continue
+            }
+            if i == 3usize { break }
+        }
+        i = i + 1usize
+    }
+    return i
+}
+`)
+
+	// 2. Early return via ? inside index, slice, load_be, store_be, replace,
+	// assign, and spawn must close pending accesses and pass ir.Validate.
+	lowerClean(t, `module t
+func get_i(ok: bool) -> Result[usize, u8] {
+    if !ok { return Err(1u8) }
+    return Ok(0usize)
+}
+func get_v(ok: bool) -> Result[u32, u8] {
+    if !ok { return Err(1u8) }
+    return Ok(7u32)
+}
+func make_vec() -> Vec[u64] { v := Vec[u64].new(); v.push(1u64); return v }
+func worker(v: own Vec[u64], n: usize) -> usize { return v.len() + n }
+func f(m: view[Mutex[[8]u8]], ok: bool) -> Result[u64, u8] {
+    a := m.lock()[get_i(ok)?]
+    with s := m.lock()[0usize:get_i(ok)?] {
+        n := len(s)
+        if n > 0usize {}
+    }
+    w := load_be[u32](m.lock(), get_i(ok)?)
+    store_be[u32](m.lock(), 0usize, get_v(ok)?)
+    v := make_vec()
+    v.at(get_i(ok)?) = 9u64
+    var arr: [2]Vec[u64] = [make_vec(), make_vec()]
+    old := replace(arr[get_i(ok)?], make_vec())
+    drop(old)
+    th := thread.spawn(worker, make_vec(), get_i(ok)?)
+    drop(th)
+    return Ok(u64(a) + u64(w) + v.get(0usize))
+}
+`)
+
+	// 3. Float unary negation must NOT emit a CheckOverflow instruction, and
+	// negative float thread_local initializers resolve cleanly.
+	mod := lowerClean(t, `module t
+thread_local bias: f64 = -1.5f64
+func neg_f(x: f64) -> f64 { return -x + bias }
+`)
+	nf := mod.Func("t.neg_f")
+	if nf == nil {
+		t.Fatal("missing t.neg_f")
+	}
+	for _, b := range nf.Blocks {
+		for _, in := range b.Instrs {
+			if _, ok := in.(*ir.CheckOverflow); ok {
+				t.Fatalf("unexpected CheckOverflow emitted for float unary negation")
+			}
+		}
+	}
+}

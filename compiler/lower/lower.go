@@ -329,8 +329,9 @@ type fnLower struct {
 	locals map[*resolve.Symbol]*ir.Local
 	accs   map[*resolve.Symbol]*ir.Value
 	relOf  map[*ir.Value]releaseInfo // release obligations of access values
-	loops  []*loopCtx
-	fd     *resolve.FuncDecl
+	loops       []*loopCtx
+	unsafeDepth int
+	fd          *resolve.FuncDecl
 	frames []*frame
 	// closureAccs are the capture accesses opened by closure arguments of
 	// the call being lowered; the call ends them with its other arguments
@@ -442,6 +443,7 @@ type releaseInfo struct {
 
 type loopCtx struct {
 	breakBlk, continueBlk *ir.Block
+	unsafeDepth           int
 }
 
 func (fl *fnLower) fail(pos ast.Pos, format string, args ...any) {

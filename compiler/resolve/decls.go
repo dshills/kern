@@ -654,6 +654,14 @@ func globalInit(t Type, e ast.Expr) (any, bool) {
 		if p, ok := t.(*Prim); ok && IsFloat(t) && (x.Suffix == "" || x.Suffix == p.Name) {
 			return x.Value, true
 		}
+	case *ast.Unary:
+		if x.Op == "-" {
+			if fl, ok := x.X.(*ast.FloatLit); ok {
+				if p, ok := t.(*Prim); ok && IsFloat(t) && (fl.Suffix == "" || fl.Suffix == p.Name) {
+					return -fl.Value, true
+				}
+			}
+		}
 	case *ast.BoolLit:
 		if IsBool(t) {
 			return x.Value, true

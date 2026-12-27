@@ -168,8 +168,16 @@ func emitWith(mod *ir.Module, opts Options) (*emitter, string, []error) {
 		// drops the thunk's behind it (rt_trap.c).
 		if ret == "void" {
 			fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  call %s %s()%s\n  ret i32 0\n}\n", e.attrRef(), thunkMarker, retOrVoid(ret), fnSym(mod.Entry), thunkCall)
+		} else if len(entry.Rets) == 1 && resolve.IsInteger(entry.Rets[0]) {
+			_, signed := intBits(entry.Rets[0])
+			op := widenOp(ret, signed)
+			if op == "" {
+				fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  %%r = call i32 %s()%s\n  ret i32 %%r\n}\n", e.attrRef(), thunkMarker, fnSym(mod.Entry), thunkCall)
+			} else {
+				fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  %%r = call %s %s()%s\n  %%s = %s %s %%r to i32\n  ret i32 %%s\n}\n", e.attrRef(), thunkMarker, ret, fnSym(mod.Entry), thunkCall, op, ret)
+			}
 		} else {
-			fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  %%r = call %s %s()%s\n  %%s = %s %s %%r to i32\n  ret i32 %%s\n}\n", e.attrRef(), thunkMarker, ret, fnSym(mod.Entry), thunkCall, widenOp(ret), ret)
+			e.errs = append(e.errs, fmt.Errorf("%s: main must return () or an integer type, got %v", mod.Entry, entry.Rets))
 		}
 		fmt.Fprintf(&e.sb, "define i32 %s(%s)%s {\nentry:\n%s%s  %%s = call i32 @kern_run_main(ptr @kern.entry)\n  ret i32 %%s\n}\n", entrySym, params, e.attrRef(), setArgs, e.startCall())
 	}
@@ -293,14 +301,19 @@ func retOrVoid(t string) string {
 	return t
 }
 
-func widenOp(t string) string {
+func widenOp(t string, signed bool) string {
 	switch t {
 	case "i8", "i16":
-		return "sext"
+		if signed {
+			return "sext"
+		}
+		return "zext"
+	case "i32":
+		return ""
 	case "i64":
 		return "trunc"
 	}
-	return "bitcast"
+	return ""
 }
 
 func (e *emitter) externDecl(f *ir.Func) {

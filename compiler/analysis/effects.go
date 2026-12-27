@@ -202,9 +202,12 @@ func effectSummaries(mod *ir.Module) (map[string]*effects, []*ir.Func) {
 						if k, ok := trapping[i.Release]; ok {
 							d.e.traps, d.e.kinds = true, d.e.kinds|k
 						}
+						if mod.Func(i.Release) != nil {
+							d.callees = append(d.callees, i.Release)
+						}
 					}
 				case *ir.Drop:
-					if g := destructorOf(mod, i.Type); g != nil {
+					for _, g := range destructorsOf(mod, i.Type) {
 						d.dtors = append(d.dtors, g.Name)
 					}
 				}

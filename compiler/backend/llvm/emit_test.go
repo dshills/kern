@@ -593,3 +593,105 @@ func main() -> i32 {
 		}
 	}
 }
+
+func TestWave2BackendFixes(t *testing.T) {
+	// 1. Empty struct must have zero-size LLVM type `{}` matching layout.Of.
+	emptySrc := `module t
+struct Empty {}
+struct S { x: i64; e: Empty }
+union U { A(i64, Empty); B }
+func main() -> i32 {
+    e := Empty {}
+    s := S { x: 7i64, e: e }
+    u := A(s.x, Empty {})
+    b := Box[S].new(s)
+    match u {
+        A(v, e2) => { if v == b.get().x { return 0i32 } }
+        B => {}
+    }
+    return 1i32
+}
+`
+	emptyIR := emit(t, emptySrc)
+	if !strings.Contains(emptyIR, `%"T.Empty" = type {}`) {
+		t.Fatalf("expected empty struct to emit type {}:\n%s", emptyIR)
+	}
+
+	// 2. Packed struct equality and access through packed with-binding emit align 1.
+	packedSrc := `module t
+struct Inner { v: u64 }
+struct P packed { a: u8; b: u64; arr: [2]u64; inner: Inner }
+contract { requires "demo" }
+func cmp(x: view[P], y: view[P]) -> bool {
+    var ok: bool = false
+    unsafe {
+        with s := x.arr[0usize:2usize] {
+            ok = s[0usize] == y.arr[0usize]
+        }
+        ok = ok && x == y
+    }
+    return ok
+}
+func main() -> i32 {
+    p := P { a: 1u8, b: 2u64, arr: [3u64, 4u64], inner: Inner { v: 5u64 } }
+    if cmp(p, p) { return 0i32 }
+    return 1i32
+}
+`
+	packedIR := emit(t, packedSrc)
+	if !strings.Contains(packedIR, ", align 1") {
+		t.Fatalf("expected align 1 loads for packed struct:\n%s", packedIR)
+	}
+
+	// 3. exit() followed by a checked op in the same block must update curLabel
+	// so PHI edges in %trap match actual predecessors.
+	exitSrc := `module t
+func f(xs: view[]u64, i: usize) -> u64 {
+    exit(0i32)
+    return xs[i]
+}
+func main() -> i32 {
+    a := [1u64, 2u64]
+    r := f(a[0usize:2usize], 0usize)
+    return i32(r)
+}
+`
+	exitIR := emit(t, exitSrc)
+
+	// 4. Unsigned small-int main return widens with zext (not sext).
+	u8IR := emit(t, "module t\nfunc main() -> u8 { return 200u8 }\n")
+	if !strings.Contains(u8IR, "zext i8 %r to i32") {
+		t.Fatalf("expected zext for u8 main return:\n%s", u8IR)
+	}
+
+	// 5. Non-integer main return must produce a backend error, not invalid bitcast.
+	f := &source.File{Name: "bad_main.kern", Bytes: []byte("module t\nfunc main() -> f64 { return 1.0f64 }\n")}
+	prog := resolve.Resolve([]*source.File{f})
+	if len(prog.Diags) > 0 {
+		t.Fatalf("resolve: %v", prog.Diags)
+	}
+	mod, ds := lower.Lower(prog)
+	if len(ds) > 0 {
+		t.Fatalf("lower: %v", ds)
+	}
+	if _, errs := llvm.Emit(mod, "aarch64-apple-macosx"); len(errs) == 0 {
+		t.Fatalf("expected error for non-integer main return")
+	}
+
+	// Verify clang compiles emptyIR, packedIR, and exitIR cleanly.
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Skip("clang not found")
+	}
+	dir := t.TempDir()
+	for name, irText := range map[string]string{"empty": emptyIR, "packed": packedIR, "exit": exitIR, "u8": u8IR} {
+		ll := filepath.Join(dir, name+".ll")
+		obj := filepath.Join(dir, name+".o")
+		if err := os.WriteFile(ll, []byte(irText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(clang, "-x", "ir", "-O2", "-c", "-Wno-override-module", "-o", obj, ll).CombinedOutput(); err != nil {
+			t.Fatalf("clang rejected %s IR: %v\n%s", name, err, out)
+		}
+	}
+}

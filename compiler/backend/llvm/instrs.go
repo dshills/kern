@@ -51,6 +51,9 @@ func (fe *fnEmit) place(p ir.Place) pl {
 		cur = pl{ptr: globalSym(p.Global), ty: p.Global.Type}
 	} else {
 		cur = accessPlace(fe.v(p.Access), p.Access.Type)
+		if fe.packed[p.Access] {
+			cur.align = 1
+		}
 	}
 	for _, el := range p.Path {
 		cur = fe.step(cur, el)
@@ -412,7 +415,11 @@ func (fe *fnEmit) instr(in ir.Instr) {
 			tagTy = "i16"
 		}
 		r := fe.next("t")
-		fe.emit("%s = load %s, ptr %s", r, tagTy, p.ptr)
+		align := ""
+		if p.align == 1 {
+			align = ", align 1"
+		}
+		fe.emit("%s = load %s, ptr %s%s", r, tagTy, p.ptr, align)
 		fe.emit("%s = zext %s %s to i32", fe.v(i.Dst), tagTy, r)
 	case *ir.MakeClosure:
 		// the environment is a frame slot holding the captured accesses;

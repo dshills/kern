@@ -316,9 +316,13 @@ func mergeGroup(f *ir.Func, group []*ir.Block, diff map[int]bool) bool {
 	}
 	for gi, b := range group {
 		var instrs, tail []ir.Instr
+		var remap map[*ir.Value]*ir.Value
 		for k, in := range b.Instrs {
 			if !keep[k] {
 				continue
+			}
+			if len(remap) > 0 {
+				in = remapMovable(in, remap)
 			}
 			if diff[k] {
 				src := defs(in)[0]
@@ -327,6 +331,10 @@ func mergeGroup(f *ir.Func, group []*ir.Block, diff map[int]bool) bool {
 					fresh := &ir.Value{ID: f.NumValues, Type: src.Type}
 					f.NumValues++
 					in = withDst(in, fresh)
+					if remap == nil {
+						remap = map[*ir.Value]*ir.Value{}
+					}
+					remap[src] = fresh
 					src = fresh
 				}
 				tail = append(tail, &ir.Store{Place: ir.Place{Local: temps[k]}, Src: src}, &ir.Init{Place: ir.Place{Local: temps[k]}})
@@ -405,6 +413,60 @@ func withDst(in ir.Instr, d *ir.Value) ir.Instr {
 		return &c
 	}
 	panic("opt: merge-returns: unexpected instruction")
+}
+
+// remapMovable replaces SSA operand references according to remap on kept
+// instructions in group[0] after an earlier diff instruction was given a fresh
+// destination.
+func remapMovable(in ir.Instr, remap map[*ir.Value]*ir.Value) ir.Instr {
+	sub := func(v *ir.Value) *ir.Value {
+		if r, ok := remap[v]; ok {
+			return r
+		}
+		return v
+	}
+	subSlice := func(vs []*ir.Value) ([]*ir.Value, bool) {
+		var out []*ir.Value
+		for idx, v := range vs {
+			if r, ok := remap[v]; ok {
+				if out == nil {
+					out = append([]*ir.Value(nil), vs...)
+				}
+				out[idx] = r
+			}
+		}
+		if out == nil {
+			return vs, false
+		}
+		return out, true
+	}
+	switch i := in.(type) {
+	case *ir.MakeUnion:
+		if fs, changed := subSlice(i.Fields); changed {
+			c := *i
+			c.Fields = fs
+			return &c
+		}
+	case *ir.MakeStruct:
+		if fs, changed := subSlice(i.Fields); changed {
+			c := *i
+			c.Fields = fs
+			return &c
+		}
+	case *ir.MakeArray:
+		if es, changed := subSlice(i.Elems); changed {
+			c := *i
+			c.Elems = es
+			return &c
+		}
+	case *ir.Copy:
+		if r := sub(i.Src); r != i.Src {
+			c := *i
+			c.Src = r
+			return &c
+		}
+	}
+	return in
 }
 
 // uses lists the values in reads, place operands included.

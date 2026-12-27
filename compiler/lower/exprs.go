@@ -158,8 +158,10 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 		xv := fl.value(x.X, t)
 		v := fl.newValue(t)
 		if x.Op == "-" {
-			zero := fl.constInt(t, 0)
-			fl.emit(&ir.CheckOverflow{Op: "-", L: zero, R: xv, Type: t.String(), Prov: ir.RuntimeChecked, Pos: x.Pos})
+			if resolve.IsInteger(t) {
+				zero := fl.constInt(t, 0)
+				fl.emit(&ir.CheckOverflow{Op: "-", L: zero, R: xv, Type: t.String(), Prov: ir.RuntimeChecked, Pos: x.Pos})
+			}
 			fl.emit(&ir.Unary{Dst: v, Op: "neg", X: xv})
 		} else {
 			fl.emit(&ir.Unary{Dst: v, Op: "!", X: xv})
@@ -210,7 +212,10 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 		return operand{val: v, owned: true}
 	case *ast.Replace:
 		nv := fl.value(x.Value, t)
+		mark := len(fl.held)
+		fl.hold(nv)
 		r := fl.place(x.Place)
+		fl.release(mark)
 		v := fl.newValue(t)
 		fl.emit(&ir.Move{Dst: v, Src: r.pl})
 		fl.emit(&ir.Store{Place: r.pl, Src: nv})
@@ -467,7 +472,12 @@ func (fl *fnLower) materialize(base operand) operand {
 func (fl *fnLower) index(x *ast.IndexExpr) operand {
 	base := fl.materialize(fl.expr(x.X, nil))
 	usize := &resolve.Prim{Name: "usize"}
+	pending := len(fl.pendingAccs)
+	if base.access != nil && base.ownsAccess {
+		fl.pendingAccs = append(fl.pendingAccs, base.access)
+	}
 	idx := fl.value(x.Args[0], usize)
+	fl.pendingAccs = fl.pendingAccs[:pending]
 	var seq ir.Place
 	switch {
 	case base.isPlace():
@@ -497,6 +507,10 @@ func (fl *fnLower) slice(x *ast.SliceExpr) operand {
 	}
 	ln := fl.newValue(usize)
 	fl.emit(&ir.Len{Dst: ln, Place: seq})
+	pending := len(fl.pendingAccs)
+	if base.access != nil && base.ownsAccess {
+		fl.pendingAccs = append(fl.pendingAccs, base.access)
+	}
 	var lo, hi *ir.Value
 	if x.Lo != nil {
 		lo = fl.value(x.Lo, usize)
@@ -508,6 +522,7 @@ func (fl *fnLower) slice(x *ast.SliceExpr) operand {
 	} else {
 		hi = ln
 	}
+	fl.pendingAccs = fl.pendingAccs[:pending]
 	fl.emit(&ir.CheckBounds{Lo: lo, Hi: hi, Len: ln, Prov: ir.RuntimeChecked, Pos: x.Pos})
 	t := fl.typeOf(x)
 	v := fl.newValue(t)
@@ -515,10 +530,16 @@ func (fl *fnLower) slice(x *ast.SliceExpr) operand {
 	np.Path = append(append([]ir.PathElem{}, seq.Path...), ir.PathElem{Kind: ir.PathSlice, Lo: lo, Hi: hi})
 	fl.emit(&ir.AccessBegin{Dst: v, Edit: permOf2(base) == ast.ConvEdit, Place: np, Pos: x.Pos})
 	if base.access != nil && base.ownsAccess {
-		// The sub-slice derives from the projection: keep the parent access
-		// (and any release hook / tied temporary it owns) live until this
-		// sub-slice ends.
-		fl.endAfter(v, []*ir.Value{base.access})
+		// Keep any release hook (and chained parent accesses) or tied
+		// temporaries alive until this sub-slice ends, while ending a
+		// release-free parent access immediately so returning the sub-slice
+		// does not leave the parent open across return.
+		if _, hasRel := fl.relOf[base.access]; hasRel || len(fl.after[base.access]) > 0 {
+			fl.endAfter(v, []*ir.Value{base.access})
+		} else {
+			fl.emit(&ir.AccessEnd{Access: base.access})
+			fl.tie(v, fl.tied[base.access])
+		}
 	}
 	return operand{access: v, ownsAccess: true}
 }
@@ -1067,6 +1088,8 @@ func (fl *fnLower) wideAccess(x *ast.CallExpr, name string, t resolve.Type, edit
 		fl.emit(&ir.AccessBegin{Dst: acc, Edit: edit, Place: ir.Place{Local: tmp}, Pos: x.Args[0].Pos})
 		opened = append(opened, acc)
 	}
+	pending := len(fl.pendingAccs)
+	fl.pendingAccs = append(fl.pendingAccs, opened...)
 	idx := fl.value(x.Args[1].X, usize)
 	last := idx
 	if size := layout.Of(t).Size; size > 1 {
@@ -1088,6 +1111,7 @@ func (fl *fnLower) wideAccess(x *ast.CallExpr, name string, t resolve.Type, edit
 	}
 	if edit {
 		val := fl.value(x.Args[2].X, t)
+		fl.pendingAccs = fl.pendingAccs[:pending]
 		if late {
 			fl.emit(&ir.AccessBegin{Dst: acc, Edit: true, Place: r.pl, Pos: x.Args[0].Pos})
 			opened = append(opened, acc)
@@ -1095,6 +1119,7 @@ func (fl *fnLower) wideAccess(x *ast.CallExpr, name string, t resolve.Type, edit
 		fl.emit(&ir.Call{Intrinsic: name, Args: []*ir.Value{acc, idx, val}, Pos: x.Pos, TypeArgs: []resolve.Type{t}})
 		return nil, end
 	}
+	fl.pendingAccs = fl.pendingAccs[:pending]
 	v := fl.newValue(t)
 	fl.emit(&ir.Call{Dsts: []*ir.Value{v}, Intrinsic: name, Args: []*ir.Value{acc, idx}, Pos: x.Pos, TypeArgs: []resolve.Type{t}})
 	return v, end
@@ -1142,6 +1167,8 @@ func (fl *fnLower) spawn(x *ast.CallExpr, info *resolve.CallInfo, t resolve.Type
 	fnVal := fl.value(x.Args[0].X, nil)
 	args := []*ir.Value{fnVal}
 	var recvAcc *ir.Value
+	pending := len(fl.pendingAccs)
+	heldMark := len(fl.held)
 	scopeFrame := -1
 	if info.Intrinsic == "scope.spawn" {
 		recvExpr := x.Fn.(*ast.FieldExpr).X
@@ -1156,6 +1183,9 @@ func (fl *fnLower) spawn(x *ast.CallExpr, info *resolve.CallInfo, t resolve.Type
 			fl.emit(&ir.AccessBegin{Dst: recvAcc, Edit: true, Place: recv.pl, Pos: x.Pos})
 		} else {
 			recvAcc = recv.access
+		}
+		if recvAcc != nil {
+			fl.pendingAccs = append(fl.pendingAccs, recvAcc)
 		}
 		args = append(args, recvAcc)
 	}
@@ -1181,6 +1211,7 @@ func (fl *fnLower) spawn(x *ast.CallExpr, info *resolve.CallInfo, t resolve.Type
 			}
 			args = append(args, acc)
 			spawned = append(spawned, acc)
+			fl.pendingAccs = append(fl.pendingAccs, acc)
 		default:
 			pt := fl.ty(p.Type)
 			av := fl.value(a.X, pt)
@@ -1190,9 +1221,12 @@ func (fl *fnLower) spawn(x *ast.CallExpr, info *resolve.CallInfo, t resolve.Type
 				fl.emit(&ir.Store{Place: ir.Place{Local: tmp}, Src: av})
 				fl.emit(&ir.Init{Place: ir.Place{Local: tmp}})
 				owned = append(owned, tmp)
+				fl.holdTemp(tmp)
 			}
 		}
 	}
+	fl.pendingAccs = fl.pendingAccs[:pending]
+	fl.release(heldMark)
 	v := fl.newValue(t)
 	fl.emit(&ir.Call{Dsts: []*ir.Value{v}, Intrinsic: info.Intrinsic, Args: args, Pos: x.Pos})
 	if len(owned) > 0 {

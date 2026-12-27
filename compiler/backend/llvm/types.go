@@ -123,9 +123,8 @@ func (e *emitter) namedType(n *resolve.Named) string {
 			fields = append(fields, e.mty(resolve.Subst(f.Type, args)))
 		}
 		if len(fields) == 0 {
-			fields = []string{"i8"}
-		}
-		if n.Decl.Packed {
+			fmt.Fprintf(&e.decls, "%s = type {}\n", name)
+		} else if n.Decl.Packed {
 			fmt.Fprintf(&e.decls, "%s = type <{ %s }>\n", name, strings.Join(fields, ", "))
 		} else {
 			fmt.Fprintf(&e.decls, "%s = type { %s }\n", name, strings.Join(fields, ", "))

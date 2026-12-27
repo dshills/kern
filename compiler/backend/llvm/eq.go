@@ -14,7 +14,17 @@ import (
 // compare with ordered equality (so -0.0 == 0.0 and NaN != NaN) and padding
 // is never read.
 func (e *emitter) eqFor(t resolve.Type) string {
+	return e.eqForAligned(t, 0)
+}
+
+func (e *emitter) eqForAligned(t resolve.Type, align int) string {
+	if n, ok := t.(*resolve.Named); ok && n.Decl.Kind == resolve.KindStruct && n.Decl.Packed {
+		align = 1
+	}
 	name := "eq." + t.String()
+	if align == 1 {
+		name = "eq.u1." + t.String()
+	}
 	sym := fnSym(name)
 	if e.eqs == nil {
 		e.eqs = map[string]bool{}
@@ -23,7 +33,7 @@ func (e *emitter) eqFor(t resolve.Type) string {
 		return sym
 	}
 	e.eqs[name] = true
-	g := &eqGen{e: e, b: &strings.Builder{}}
+	g := &eqGen{e: e, b: &strings.Builder{}, align: align}
 	fmt.Fprintf(g.b, "define internal i1 %s(ptr %%a, ptr %%b)%s {\nentry:\n", sym, e.attrRef())
 	switch x := t.(type) {
 	case *resolve.Array:
@@ -53,9 +63,17 @@ func (e *emitter) eqFor(t resolve.Type) string {
 }
 
 type eqGen struct {
-	e *emitter
-	b *strings.Builder // the body being written; a union's variants swap in their own
-	n int
+	e     *emitter
+	b     *strings.Builder // the body being written; a union's variants swap in their own
+	n     int
+	align int // 1 inside packed structs
+}
+
+func (g *eqGen) alignSuffix() string {
+	if g.align == 1 {
+		return ", align 1"
+	}
+	return ""
 }
 
 func (g *eqGen) next() string {
@@ -71,13 +89,14 @@ func (g *eqGen) label() string {
 // scalar compares the values at pa and pb of type ty, returning an i1 register.
 func (g *eqGen) scalar(pa, pb string, ty resolve.Type) string {
 	e := g.e
+	as := g.alignSuffix()
 	switch x := ty.(type) {
 	case *resolve.Unit:
 		return "true"
 	case *resolve.Prim, *resolve.RawPtr, *resolve.Func:
 		mt := e.mty(ty)
 		a, b, r := g.next(), g.next(), g.next()
-		fmt.Fprintf(g.b, "  %s = load %s, ptr %s\n  %s = load %s, ptr %s\n", a, mt, pa, b, mt, pb)
+		fmt.Fprintf(g.b, "  %s = load %s, ptr %s%s\n  %s = load %s, ptr %s%s\n", a, mt, pa, as, b, mt, pb, as)
 		if resolve.IsFloat(ty) {
 			fmt.Fprintf(g.b, "  %s = fcmp oeq %s %s, %s\n", r, mt, a, b)
 		} else {
@@ -87,7 +106,7 @@ func (g *eqGen) scalar(pa, pb string, ty resolve.Type) string {
 	case *resolve.Named:
 		if layout.Opaque(x) {
 			a, b, r := g.next(), g.next(), g.next()
-			fmt.Fprintf(g.b, "  %s = load ptr, ptr %s\n  %s = load ptr, ptr %s\n  %s = icmp eq ptr %s, %s\n", a, pa, b, pb, r, a, b)
+			fmt.Fprintf(g.b, "  %s = load ptr, ptr %s%s\n  %s = load ptr, ptr %s%s\n  %s = icmp eq ptr %s, %s\n", a, pa, as, b, pb, as, r, a, b)
 			return r
 		}
 	case *resolve.Access, *resolve.Slice:
@@ -95,7 +114,7 @@ func (g *eqGen) scalar(pa, pb string, ty resolve.Type) string {
 		return "true"
 	}
 	r := g.next()
-	fmt.Fprintf(g.b, "  %s = call i1 %s(ptr %s, ptr %s)\n", r, g.e.eqFor(ty), pa, pb)
+	fmt.Fprintf(g.b, "  %s = call i1 %s(ptr %s, ptr %s)\n", r, g.e.eqForAligned(ty, g.align), pa, pb)
 	return r
 }
 
@@ -134,7 +153,8 @@ func (g *eqGen) union(n *resolve.Named) {
 		tagTy = "i16"
 	}
 	ta, tb, same := g.next(), g.next(), g.next()
-	fmt.Fprintf(g.b, "  %s = load %s, ptr %%a\n  %s = load %s, ptr %%b\n  %s = icmp eq %s %s, %s\n", ta, tagTy, tb, tagTy, same, tagTy, ta, tb)
+	as := g.alignSuffix()
+	fmt.Fprintf(g.b, "  %s = load %s, ptr %%a%s\n  %s = load %s, ptr %%b%s\n  %s = icmp eq %s %s, %s\n", ta, tagTy, as, tb, tagTy, as, same, tagTy, ta, tb)
 	g.require(same)
 	var cases []string
 	var bodies []string

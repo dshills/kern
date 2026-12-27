@@ -59,14 +59,24 @@ func (fl *fnLower) stmt(s ast.Stmt) {
 	case *ast.Return:
 		fl.ret(s)
 	case *ast.Break:
+		lp := fl.loops[len(fl.loops)-1]
 		fl.exit(fl.l.info.Drops[s], fl.loopFrame())
-		fl.terminate(&ir.Br{Target: fl.loops[len(fl.loops)-1].breakBlk})
+		for d := fl.unsafeDepth; d > lp.unsafeDepth; d-- {
+			fl.emit(&ir.UnsafeEnd{})
+		}
+		fl.terminate(&ir.Br{Target: lp.breakBlk})
 	case *ast.Continue:
+		lp := fl.loops[len(fl.loops)-1]
 		fl.exit(fl.l.info.Drops[s], fl.loopFrame())
-		fl.terminate(&ir.Br{Target: fl.loops[len(fl.loops)-1].continueBlk})
+		for d := fl.unsafeDepth; d > lp.unsafeDepth; d-- {
+			fl.emit(&ir.UnsafeEnd{})
+		}
+		fl.terminate(&ir.Br{Target: lp.continueBlk})
 	case *ast.Unsafe:
 		fl.emit(&ir.UnsafeBegin{})
+		fl.unsafeDepth++
 		fl.block(s.Body)
+		fl.unsafeDepth--
 		if fl.cur != nil {
 			fl.emit(&ir.UnsafeEnd{})
 		}
@@ -103,18 +113,16 @@ func (fl *fnLower) discard(r operand) {
 }
 
 func (fl *fnLower) assign(s *ast.Assign) {
-	var target operand
-	var v *ir.Value
-	if throughCall(s.Target) {
-		// the target is reached through an accessor's result: the value is
-		// evaluated before that access is made (§4, and the order the
-		// checker judges), so the value may read what the accessor edits
-		v = fl.value(s.Value, fl.typeOf(s.Target))
-		target = fl.place(s.Target)
-	} else {
-		target = fl.place(s.Target)
-		v = fl.value(s.Value, fl.typeOf(s.Target))
-	}
+	// Spec §4 and the checker evaluate the RHS value before evaluating the
+	// target place (so the value may read what the target edits, and an index
+	// or call in the target sees any side effects from the RHS). Hold the
+	// owned RHS value across target evaluation so `?` inside the target drops
+	// it cleanly.
+	v := fl.value(s.Value, fl.typeOf(s.Target))
+	mark := len(fl.held)
+	fl.hold(v)
+	target := fl.place(s.Target)
+	fl.release(mark)
 	for _, sym := range fl.l.info.Drops[s] {
 		fl.dropSym(sym)
 	}
@@ -140,21 +148,6 @@ func (fl *fnLower) assign(s *ast.Assign) {
 	if target.access != nil && target.ownsAccess {
 		fl.endAccess(target.access)
 	}
-}
-
-// throughCall reports whether a target's path starts at a call's result.
-func throughCall(e ast.Expr) bool {
-	switch x := e.(type) {
-	case *ast.CallExpr:
-		return true
-	case *ast.FieldExpr:
-		return throughCall(x.X)
-	case *ast.IndexExpr:
-		return throughCall(x.X)
-	case *ast.Paren:
-		return throughCall(x.X)
-	}
-	return false
 }
 
 func (fl *fnLower) with(s *ast.With) {
@@ -431,7 +424,7 @@ func (fl *fnLower) forStmt(s *ast.For) {
 			fl.emit(&ir.Store{Place: ir.Place{Local: loc}, Src: v})
 			fl.emit(&ir.Init{Place: ir.Place{Local: loc}})
 		}
-		fl.loops = append(fl.loops, &loopCtx{breakBlk: exit, continueBlk: step})
+		fl.loops = append(fl.loops, &loopCtx{breakBlk: exit, continueBlk: step, unsafeDepth: fl.unsafeDepth})
 		fl.block(s.Body)
 		fl.loops = fl.loops[:len(fl.loops)-1]
 		if fl.cur != nil {
@@ -611,7 +604,7 @@ func (fl *fnLower) whileStmt(s *ast.While) {
 	fl.cur = body
 	lf := fl.pushFrame()
 	lf.isLoop = true
-	fl.loops = append(fl.loops, &loopCtx{breakBlk: exit, continueBlk: head})
+	fl.loops = append(fl.loops, &loopCtx{breakBlk: exit, continueBlk: head, unsafeDepth: fl.unsafeDepth})
 	fl.block(s.Body)
 	fl.loops = fl.loops[:len(fl.loops)-1]
 	if fl.cur != nil {
