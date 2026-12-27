@@ -713,6 +713,27 @@ func (e *emitter) function(f *ir.Func) {
 		}
 		fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
 	}
+	if e.dbg != nil {
+		sub := e.dbg.subprogram(f)
+		loc := e.dbg.location(f, nil, f.Pos)
+		for _, l := range f.Locals {
+			if l.Temp || l.Name == "" || l.Name == "_" {
+				continue
+			}
+			pIdx := paramIndex(f, l)
+			arg := 0
+			if pIdx >= 0 && (!f.Closure || pIdx >= f.Captures) {
+				if f.Closure {
+					arg = pIdx - f.Captures + 1
+				} else {
+					arg = pIdx + 1
+				}
+			}
+			varID := e.dbg.localVar(f, sub, l, pIdx >= 0, arg)
+			e.declare("llvm.dbg.declare", "void (metadata, metadata, metadata)")
+			fmt.Fprintf(&fe.pstores, "  call void @llvm.dbg.declare(metadata ptr %s, metadata !%d, metadata !DIExpression()), !dbg %s\n", fe.local(l), varID, loc)
+		}
+	}
 	for _, b := range f.Blocks {
 		fe.cur = b
 		fmt.Fprintf(&fe.body, "%s:\n", fe.labels[b])
@@ -942,13 +963,17 @@ func kernTextSection(triple string) string {
 	return "kern_text"
 }
 
-func isParam(f *ir.Func, l *ir.Local) bool {
-	for _, p := range f.Params {
+func paramIndex(f *ir.Func, l *ir.Local) int {
+	for i, p := range f.Params {
 		if p == l {
-			return true
+			return i
 		}
 	}
-	return false
+	return -1
+}
+
+func isParam(f *ir.Func, l *ir.Local) bool {
+	return paramIndex(f, l) >= 0
 }
 
 // libraryThunk emits, once, a wrapper with the plain signature of a library

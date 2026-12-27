@@ -216,3 +216,42 @@ Configuration file: /opt/homebrew/Cellar/llvm/23.1.4/etc/clang/arm64-apple-darwi
 		t.Fatalf("driverFiles without a -cc1 job = %q, want none", got)
 	}
 }
+
+// Debug builds emit DWARF local/parameter variable debug info and produce a
+// runnable native binary.
+func TestDebugBuildWithVariables(t *testing.T) {
+	if !Available() {
+		t.Skip("no clang")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "dbg.kern")
+	src := `module dbg
+struct Pair { a: i64; b: i64 }
+func sum(p: view[Pair], bonus: i64) -> i64 {
+    total := p.a + p.b + bonus
+    return total
+}
+func main() -> i32 {
+    p := Pair { a: 10i64, b: 20i64 }
+    ans := sum(p, 12i64)
+    print_i64(ans)
+    println()
+    return 0i32
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := source.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "dbg")
+	if ds, err := Build([]*source.File{f}, exe, Options{Opt: "debug", Debug: true}); err != nil || len(ds) > 0 {
+		t.Fatalf("debug build failed: %v %v", ds, err)
+	}
+	got, err := exec.Command(exe).Output()
+	if err != nil || string(got) != "42\n" {
+		t.Fatalf("dbg printed %q (%v), want 42", got, err)
+	}
+}

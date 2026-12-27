@@ -498,3 +498,98 @@ func main() -> i32 {
 		t.Errorf("expected @main and @kern.test0 with #0 in test-mode IR")
 	}
 }
+
+// Debug builds emit !DILocalVariable and type metadata for parameters and
+// named locals across primitives, structs, unions, arrays, tuples, accesses,
+// out parameters, closures and recursive containers, and clang compiles the
+// IR to an object file with valid DWARF entries.
+func TestEmitDebugVariables(t *testing.T) {
+	src := `module t
+struct Point { x: f64; y: f64 }
+union Val { Num(i64); Empty }
+struct Node nocopy { val: i64; kids: Vec[Node] }
+
+func init_point(dst: out Point, x: f64, y: f64) {
+    dst.x = x
+    dst.y = y
+}
+
+func apply(f: closure(i64) -> i64, x: i64) -> i64 { return f(x) }
+
+func inspect(p: view[Point], tag: Val, xs: view[]u8, arr: [2]u32, flag: bool) -> i64 {
+    scale := 2i64
+    acc := apply(|k| k + scale, i64(len(xs)) + i64(arr[0]) + i64(p.x))
+    if !flag { return 0i64 }
+    match tag {
+        Num(v) => { return v + acc }
+        Empty => { return acc }
+    }
+}
+
+func make_tree(v: i64) -> Node {
+    n := Node { val: v, kids: Vec[Node].new() }
+    return n
+}
+
+func main() -> i32 {
+    var pt: Point
+    init_point(out pt, 1.0f64, 2.0f64)
+    n := make_tree(10i64)
+    res := inspect(pt, Num(n.val), "hi", [3u32, 4u32], true)
+    if res > 0i64 { return 0i32 }
+    return 1i32
+}
+`
+	text := emitFiles(t, map[string]string{"t.kern": src}, "debug", true)
+	for _, want := range []string{
+		"declare void @llvm.dbg.declare(metadata, metadata, metadata)",
+		"call void @llvm.dbg.declare(metadata ptr %l",
+		`!DIBasicType(name: "f64", size: 64, encoding: DW_ATE_float)`,
+		`!DIBasicType(name: "i64", size: 64, encoding: DW_ATE_signed)`,
+		`!DIBasicType(name: "bool", size: 8, encoding: DW_ATE_boolean)`,
+		`!DICompositeType(tag: DW_TAG_structure_type, name: "Point"`,
+		`!DICompositeType(tag: DW_TAG_structure_type, name: "Node"`,
+		`!DICompositeType(tag: DW_TAG_array_type,`,
+		`!DILocalVariable(name: "dst", arg: 1,`,
+		`!DILocalVariable(name: "p", arg: 1,`,
+		`!DILocalVariable(name: "xs", arg: 3,`,
+		`!DILocalVariable(name: "scale", scope:`,
+		`!DILocalVariable(name: "k", arg: 1,`,
+		`!DILocalVariable(name: "pt", scope:`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("debug IR missing %q", want)
+		}
+	}
+	// Release/non-debug builds must not emit debug variable metadata.
+	plain := emit(t, src)
+	if strings.Contains(plain, "llvm.dbg.declare") || strings.Contains(plain, "DILocalVariable") {
+		t.Fatalf("non-debug IR should not emit DWARF variable metadata")
+	}
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Skip("clang not found")
+	}
+	dir := t.TempDir()
+	ll := filepath.Join(dir, "t.ll")
+	obj := filepath.Join(dir, "t.o")
+	if err := os.WriteFile(ll, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(clang, "-x", "ir", "-O0", "-g", "-c", "-Wno-override-module", "-o", obj, ll)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("clang rejected debug IR: %v\n%s", err, out)
+	}
+	if dd, err := exec.LookPath("dwarfdump"); err == nil {
+		out, err := exec.Command(dd, obj).CombinedOutput()
+		if err != nil {
+			t.Fatalf("dwarfdump failed: %v\n%s", err, out)
+		}
+		dump := string(out)
+		for _, want := range []string{"DW_TAG_formal_parameter", "DW_TAG_variable", `DW_AT_name	("scale")`, `DW_AT_name	("xs")`, `DW_AT_name	("Point")`, `DW_AT_name	("Node")`} {
+			if !strings.Contains(dump, want) {
+				t.Errorf("dwarfdump missing %q", want)
+			}
+		}
+	}
+}
