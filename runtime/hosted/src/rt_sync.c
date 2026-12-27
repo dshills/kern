@@ -26,13 +26,29 @@ void *kern_shared_clone(kern_shared *s, const kern_loc *at) {
         if (atomic_compare_exchange_weak_explicit(&s->count, &c, c + 1, memory_order_relaxed, memory_order_relaxed)) return s;
     }
 }
+#if defined(__SANITIZE_THREAD__)
+#define KERN_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define KERN_TSAN 1
+#endif
+#endif
 void kern_shared_drop(kern_shared *s, kern_glue g) {
     if (s == NULL) return;
+#ifdef KERN_TSAN
+    // ThreadSanitizer does not model standalone atomic_thread_fence; use
+    // acq_rel on the RMW so TSan tracks happens-before into destruction/free.
+    if (atomic_fetch_sub_explicit(&s->count, 1, memory_order_acq_rel) == 1) {
+        if (g) g(s->data);
+        kern_obj_free(s);
+    }
+#else
     if (atomic_fetch_sub_explicit(&s->count, 1, memory_order_release) == 1) {
         atomic_thread_fence(memory_order_acquire);
         if (g) g(s->data);
         kern_obj_free(s);
     }
+#endif
 }
 #ifdef KERN_TEST_HOOKS
 void kern_test_shared_seed_count(kern_shared *s, int64_t n) { atomic_store(&s->count, (uint64_t)n); }
