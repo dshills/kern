@@ -71,6 +71,22 @@ func TestRuntimeObjectCache(t *testing.T) {
 	if n := objects(); n != 1 {
 		t.Fatalf("%d runtime objects after a second release build, want 1 (reused)", n)
 	}
+	// building from a different working directory reuses the same key and object
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherWD := t.TempDir()
+	if err := os.Chdir(otherWD); err != nil {
+		t.Fatal(err)
+	}
+	build("b-other-wd", "release")
+	if err := os.Chdir(origWD); err != nil {
+		t.Fatal(err)
+	}
+	if n := objects(); n != 1 {
+		t.Fatalf("%d runtime objects after building from another working directory, want 1 (reused)", n)
+	}
 	ms, _ := filepath.Glob(filepath.Join(cache, "*.deps"))
 	if len(ms) != 1 {
 		t.Fatalf("manifests %v, want one", ms)

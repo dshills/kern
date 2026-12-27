@@ -223,8 +223,9 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 	}
 	// the runtime's own flags, everything its object depends on; frame
 	// pointers in it too: the fault handler walks the chain through it
-	// (specs/native-trap-loc)
-	rtFlags := []string{level, "-ffp-model=strict", "-fno-omit-frame-pointer"}
+	// (specs/native-trap-loc); -ffile-compilation-dir=. keeps the object
+	// and fingerprint independent of the caller's working directory
+	rtFlags := []string{level, "-ffp-model=strict", "-fno-omit-frame-pointer", "-ffile-compilation-dir=."}
 	// The runtime is one object, and a program uses a part of it. The
 	// linker drops what the program does not reach, and with it the
 	// system functions only that part imports: the dynamic loader binds
@@ -310,10 +311,11 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 // runtime is half of what clang does for a small program, and it changes
 // only with the compiler.
 //
-// The key covers the source, the flags, the clang binary (its resolved
-// path, size and modification time) and the working directory, which
-// the compile runs in as the program's does. Under the key a manifest
-// names the object and records:
+// The key covers the source, the flags and the clang binary (its resolved
+// path, size and modification time); -ffile-compilation-dir=. keeps the
+// object and its fingerprint independent of the working directory so all
+// projects on a host share one cached object per configuration. Under the
+// key a manifest names the object and records:
 //   - the fingerprint of the compile: the preprocessed source and the
 //     driver's account of the job (`clang -E -v`: its version, the
 //     configuration files it loaded, the -cc1 command with every option
@@ -347,12 +349,8 @@ func runtimeObject(clang string, flags []string) string {
 	if err != nil {
 		return ""
 	}
-	wd, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%d\x00%d\x00wd=%s\x00", bin, fi.Size(), fi.ModTime().UnixNano(), wd) // a hash never fails a write
+	_, _ = fmt.Fprintf(h, "%s\x00%d\x00%d\x00", bin, fi.Size(), fi.ModTime().UnixNano()) // a hash never fails a write
 	for _, f := range flags {
 		_, _ = fmt.Fprintf(h, "%s\x00", f)
 	}
@@ -416,7 +414,9 @@ func runtimeObject(clang string, flags []string) string {
 	fmt.Fprintf(&m, "%s\n%s\n", name, fp)
 	for _, path := range driver {
 		if !filepath.IsAbs(path) {
-			path = filepath.Join(wd, path)
+			if abs, aerr := filepath.Abs(path); aerr == nil {
+				path = abs
+			}
 		}
 		fi, err := os.Stat(path)
 		if err != nil {
