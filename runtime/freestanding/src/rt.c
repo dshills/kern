@@ -158,15 +158,51 @@ float truncf(float x) {
     return u.f;
 }
 
-// memcpy/memset/memmove may be emitted by LLVM for aggregate moves
-void *memcpy(void *d, const void *s, size_t n) { char *dp = d; const char *sp = s; while (n--) *dp++ = *sp++; return d; }
-void *memmove(void *d, const void *s, size_t n) {
-    char *dp = d; const char *sp = s;
-    if ((uintptr_t)dp < (uintptr_t)sp) { while (n--) *dp++ = *sp++; }
-    else { dp += n; sp += n; while (n--) *--dp = *--sp; }
+// memcpy/memset/memmove may be emitted by LLVM for aggregate moves.
+// Word-at-a-time loops run only when pointers are strictly 8-byte aligned
+// so bare-metal AArch64 (-mstrict-align) never issues unaligned accesses.
+typedef uint64_t __attribute__((may_alias)) kern_u64;
+void *memcpy(void *d, const void *s, size_t n) {
+    uint8_t *dp = d;
+    const uint8_t *sp = s;
+    if (n >= 16 && (((uintptr_t)dp & 7u) == ((uintptr_t)sp & 7u))) {
+        while ((uintptr_t)dp & 7u) { *dp++ = *sp++; n--; }
+        while (n >= 8) { *(kern_u64 *)(void *)dp = *(const kern_u64 *)(const void *)sp; dp += 8; sp += 8; n -= 8; }
+    }
+    while (n--) *dp++ = *sp++;
     return d;
 }
-void *memset(void *d, int c, size_t n) { char *dp = d; while (n--) *dp++ = (char)c; return d; }
+void *memmove(void *d, const void *s, size_t n) {
+    uint8_t *dp = d;
+    const uint8_t *sp = s;
+    if ((uintptr_t)dp == (uintptr_t)sp || n == 0) return d;
+    if ((uintptr_t)dp < (uintptr_t)sp) {
+        if (n >= 16 && (((uintptr_t)dp & 7u) == ((uintptr_t)sp & 7u))) {
+            while ((uintptr_t)dp & 7u) { *dp++ = *sp++; n--; }
+            while (n >= 8) { *(kern_u64 *)(void *)dp = *(const kern_u64 *)(const void *)sp; dp += 8; sp += 8; n -= 8; }
+        }
+        while (n--) *dp++ = *sp++;
+    } else {
+        dp += n; sp += n;
+        if (n >= 16 && (((uintptr_t)dp & 7u) == ((uintptr_t)sp & 7u))) {
+            while ((uintptr_t)dp & 7u) { *--dp = *--sp; n--; }
+            while (n >= 8) { dp -= 8; sp -= 8; *(kern_u64 *)(void *)dp = *(const kern_u64 *)(const void *)sp; n -= 8; }
+        }
+        while (n--) *--dp = *--sp;
+    }
+    return d;
+}
+void *memset(void *d, int c, size_t n) {
+    uint8_t *dp = d;
+    uint8_t b = (uint8_t)c;
+    if (n >= 16) {
+        while ((uintptr_t)dp & 7u) { *dp++ = b; n--; }
+        uint64_t w = (uint64_t)b * 0x0101010101010101ull;
+        while (n >= 8) { *(kern_u64 *)(void *)dp = w; dp += 8; n -= 8; }
+    }
+    while (n--) *dp++ = b;
+    return d;
+}
 
 // ---- container identity tags (spec §5.6) ----
 

@@ -6,20 +6,23 @@
 
 // kern_fail_next is armed by testing.fail_next_alloc: the next allocation
 // (a runtime object's, or the system allocator's, which the kern containers
-// use) fails.
+// use) fails. Compiled out in production builds so normal allocations pay
+// no atomic load on a shared cache line.
+#ifdef KERN_TEST_HOOKS
 static _Atomic int kern_fail_next = 0;
 // kern_fail_armed takes the armed failure, if there is one. The flag is
 // read before it is exchanged: an exchange is a write, and every thread
 // that allocates would be writing the one cache line the flag is on (four
 // threads allocating took nine times as long as one).
 static inline int kern_fail_armed(void) {
-    return atomic_load(&kern_fail_next) && atomic_exchange(&kern_fail_next, 0);
+    return atomic_load_explicit(&kern_fail_next, memory_order_relaxed) && atomic_exchange(&kern_fail_next, 0);
 }
-#ifdef KERN_TEST_HOOKS
 void kern_test_fail_next_alloc(void) { atomic_store(&kern_fail_next, 1); }
 // kern_test_require_hooks exists only in a --test-hooks build: a program
 // using the kern-side test hooks without it fails to link.
 void kern_test_require_hooks(void) {}
+#else
+static inline int kern_fail_armed(void) { return 0; }
 #endif
 // Every entry point below that can raise a trap takes the location of the
 // user-level call last, as a pointer to a record the backend emits once

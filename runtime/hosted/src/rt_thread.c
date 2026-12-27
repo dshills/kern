@@ -180,9 +180,14 @@ static void *kern_thread_run(void *arg) {
 
 // kern_fail_spawn is armed by testing.fail_next_spawn: the next spawn
 // fails as a failed pthread_create would, before any thread exists.
-static _Atomic int kern_fail_spawn = 0;
 #ifdef KERN_TEST_HOOKS
+static _Atomic int kern_fail_spawn = 0;
 void kern_test_fail_next_spawn(void) { atomic_store(&kern_fail_spawn, 1); }
+static inline int kern_spawn_fail_armed(void) {
+    return atomic_load_explicit(&kern_fail_spawn, memory_order_relaxed) && atomic_exchange(&kern_fail_spawn, 0);
+}
+#else
+static inline int kern_spawn_fail_armed(void) { return 0; }
 #endif
 
 // kern_spawn_common starts a thread, or returns NULL with nothing left
@@ -191,7 +196,7 @@ void kern_test_fail_next_spawn(void) { atomic_store(&kern_fail_spawn, 1); }
 // are freed as bytes only: the kern side destroys the owned ones it kept
 // (Rule 5.5.3), since no thread took them.
 static kern_thread *kern_spawn_common(void (*thunk)(void *), const void *pack, int64_t size, int64_t roff, const kern_loc *loc, int scoped) {
-    if (atomic_load(&kern_fail_spawn) && atomic_exchange(&kern_fail_spawn, 0)) return NULL;
+    if (kern_spawn_fail_armed()) return NULL;
     // one allocation: the record, then the block at the next multiple of
     // 16 bytes, the alignment malloc gives a block of its own
     const size_t head = (sizeof(kern_thread) + 15) & ~(size_t)15;

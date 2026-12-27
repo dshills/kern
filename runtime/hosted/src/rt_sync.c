@@ -6,29 +6,33 @@
 struct kern_shared { _Atomic uint64_t count; int64_t size; char data[]; };
 void *kern_shared_new(int64_t size, const void *src, const kern_loc *at) {
     kern_shared *s = kern_alloc(sizeof *s + (size_t)size, at);
-    atomic_store(&s->count, 1); s->size = size;
+    atomic_init(&s->count, 1); s->size = size;
     kern_copy(s->data, src, (size_t)size);
     return s;
 }
 void kern_shared_try_new(int64_t size, void *src, void (*glue)(void *), char *out, int64_t off, const kern_loc *at) {
     kern_shared *s = kern_try_alloc(sizeof *s + (size_t)size, at);
     if (s == NULL) { kern_try_failed(glue, src, out); return; }
-    atomic_store(&s->count, 1); s->size = size;
+    atomic_init(&s->count, 1); s->size = size;
     kern_copy(s->data, src, (size_t)size);
     out[0] = 0;
     memcpy(out + off, &s, sizeof s);
 }
 void *kern_shared_get(kern_shared *s) { return s->data; }
 void *kern_shared_clone(kern_shared *s, const kern_loc *at) {
-    uint64_t c = atomic_load(&s->count);
+    uint64_t c = atomic_load_explicit(&s->count, memory_order_relaxed);
     for (;;) {
         if (c == UINT64_MAX) kern_trap_loc(1, at);
-        if (atomic_compare_exchange_weak(&s->count, &c, c + 1)) return s;
+        if (atomic_compare_exchange_weak_explicit(&s->count, &c, c + 1, memory_order_relaxed, memory_order_relaxed)) return s;
     }
 }
 void kern_shared_drop(kern_shared *s, kern_glue g) {
     if (s == NULL) return;
-    if (atomic_fetch_sub(&s->count, 1) == 1) { if (g) g(s->data); kern_obj_free(s); }
+    if (atomic_fetch_sub_explicit(&s->count, 1, memory_order_release) == 1) {
+        atomic_thread_fence(memory_order_acquire);
+        if (g) g(s->data);
+        kern_obj_free(s);
+    }
 }
 #ifdef KERN_TEST_HOOKS
 void kern_test_shared_seed_count(kern_shared *s, int64_t n) { atomic_store(&s->count, (uint64_t)n); }

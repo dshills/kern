@@ -31,11 +31,12 @@ static void f64t_muladd(f64t_big *a, uint32_t m, uint32_t add) {
     if (c) a->w[a->n++] = (uint32_t)c;
 }
 
+static const uint32_t f64t_p10[10] = {1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u, 100000000u, 1000000000u};
+
 // a = a * 10^k
 static void f64t_mulpow10(f64t_big *a, int64_t k) {
-    static const uint32_t p10[10] = {1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u, 100000000u, 1000000000u};
-    for (; k >= 9; k -= 9) f64t_muladd(a, p10[9], 0);
-    if (k > 0) f64t_muladd(a, p10[k], 0);
+    for (; k >= 9; k -= 9) f64t_muladd(a, f64t_p10[9], 0);
+    if (k > 0) f64t_muladd(a, f64t_p10[k], 0);
 }
 
 // a = a << s
@@ -89,9 +90,8 @@ static void f64t_sub(f64t_big *a, const f64t_big *b) {
 static int64_t f64t_bitlen(const f64t_big *a) {
     if (a->n == 0) return 0;
     uint32_t top = a->w[a->n - 1];
-    int64_t b = 0;
-    while (top) { b++; top >>= 1; }
-    return (int64_t)(a->n - 1) * 32 + b;
+    if (top == 0) return (int64_t)(a->n - 1) * 32;
+    return (int64_t)(a->n - 1) * 32 + (32 - __builtin_clz(top));
 }
 
 // compares 2a with b
@@ -280,7 +280,14 @@ static double f64t_parse(const char *p, int64_t n) {
     f64t_big num, den, d;
     f64t_set(&num, 0);
     f64t_set(&den, 1);
-    for (int j = 0; j < nd; j++) f64t_muladd(&num, 10, dig[j]);
+    for (int j = 0; j < nd; ) {
+        int chunk = nd - j;
+        if (chunk > 9) chunk = 9;
+        uint32_t acc = 0;
+        for (int ci = 0; ci < chunk; ci++) acc = acc * 10u + dig[j + ci];
+        f64t_muladd(&num, f64t_p10[chunk], acc);
+        j += chunk;
+    }
     if (E >= 0) f64t_mulpow10(&num, E); else f64t_mulpow10(&den, -E);
     // k = floor(log2(num/den)): the bit-length difference or one less
     int64_t k = f64t_bitlen(&num) - f64t_bitlen(&den);

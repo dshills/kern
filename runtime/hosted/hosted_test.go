@@ -131,7 +131,8 @@ int main(void) {
     assert((atomic_load(&kern_sig_pending) & (1u << 4)) == 0);
     kern_signal_close();
 
-    // 6. Poller wait accepts UINT64_MAX timeout on macOS without -EINVAL
+    // 6. Poller wait accepts UINT64_MAX timeout on macOS without -EINVAL,
+    // and batched poller_set handles add/modify/delete/ENOENT/EBADF cleanly.
     int pfds[2];
     assert(pipe(pfds) == 0);
     assert(write(pfds[1], "x", 1) == 1);
@@ -141,13 +142,37 @@ int main(void) {
     uint64_t ev[2] = {0, 0};
     assert(kern_net_poller_wait(pol, ev, 2, UINT64_MAX, 1) == 1);
     assert(ev[0] == 77u && (ev[1] & 1u) != 0);
+    assert(kern_net_poller_set(pol, pfds[0], 0u, 0) == 0);
+    assert(kern_net_poller_set(pol, pfds[0], 0u, 0) == -ENOENT);
+    assert(kern_net_poller_set(pol, -1, 1u, 1) == -EBADF);
+    int32_t pair[2] = {-1, -1};
+    assert(kern_net_unix_pair(pair, 2) == 0);
+    assert(kern_net_poller_set(pol, pair[0], 11u, 1) == 0);
+    assert(kern_net_poller_set(pol, pair[0], 22u, 3) == 0);
+    assert(kern_net_poller_set(pol, pair[0], 33u, 2) == 0);
+    assert(kern_net_poller_wait(pol, ev, 2, 1000000000ull, 1) == 1);
+    assert(ev[0] == 33u && (ev[1] & 2u) != 0);
+    assert(kern_net_poller_set(pol, pair[0], 44u, 1) == 0);
+    assert(kern_net_send(pair[1], "hi", 2) == 2);
+    assert(kern_net_poller_wait(pol, ev, 2, 1000000000ull, 1) == 1);
+    assert(ev[0] == 44u && (ev[1] & 1u) != 0);
+    assert(kern_net_poller_set(pol, pair[0], 0u, 0) == 0);
+    assert(kern_net_poller_set(pol, pair[0], 0u, 0) == -ENOENT);
+    close(pair[0]);
+    close(pair[1]);
     close(pol);
     close(pfds[0]);
     close(pfds[1]);
 
-    // 7. Transfer chunk cap and trap record buffer room
+    // 7. Transfer chunk cap, trap record buffer room, and Shared clone/drop
     assert(kern_io_chunk((size_t)0x80000000ull) == 0x7ffff000u);
     assert(sizeof kern_record >= 640);
+    uint64_t val = 0xdeadbeefcafebabeull;
+    kern_shared *sh = kern_shared_new((int64_t)sizeof val, &val, NULL);
+    kern_shared *sh2 = kern_shared_clone(sh, NULL);
+    assert(sh2 == sh && *(uint64_t *)kern_shared_get(sh) == val);
+    kern_shared_drop(sh, NULL);
+    kern_shared_drop(sh2, NULL);
     return 0;
 }
 `

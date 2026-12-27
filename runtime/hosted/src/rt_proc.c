@@ -394,14 +394,19 @@ int32_t kern_proc_errno(uint8_t which) {
 // that kind returns instead of making its call. Taking is always there;
 // arming exists only in a --test-hooks build, so a program arming a fault
 // without it fails to link.
+#ifdef KERN_TEST_HOOKS
 static _Atomic int32_t kern_proc_faults[3];
 int32_t kern_proc_fault_take(uint8_t kind) {
     if (kind > 2) return 0;
     if (atomic_load_explicit(&kern_proc_faults[kind], memory_order_relaxed) == 0) return 0;
     return atomic_exchange(&kern_proc_faults[kind], 0);
 }
-#ifdef KERN_TEST_HOOKS
 void kern_proc_fault_arm(uint8_t kind, int32_t code) {
     if (kind <= 2) atomic_store(&kern_proc_faults[kind], code);
+}
+#else
+int32_t kern_proc_fault_take(uint8_t kind) {
+    (void)kind;
+    return 0;
 }
 #endif

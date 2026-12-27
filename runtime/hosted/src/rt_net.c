@@ -84,12 +84,14 @@ static int kern_net_ready(int fd) {
         if (d < 0) return -e;
         fd = d;
     }
+#if !defined(SOCK_CLOEXEC) || !defined(SOCK_NONBLOCK)
     int fl = fcntl(fd, F_GETFL);
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
         int e = errno;
         close(fd);
         return -e;
     }
+#endif
 #if defined(SO_NOSIGPIPE)
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
@@ -554,17 +556,21 @@ int32_t kern_net_poller_set(int32_t p, int32_t fd, uint64_t token, int32_t inter
     if (errno != ENOENT) return -errno;
     return epoll_ctl(p, EPOLL_CTL_ADD, fd, &ev) < 0 ? -errno : 0;
 #else
-    // one filter for each direction: the one wanted is added (again, with
-    // the new token), the other deleted, and deleting what is not there
-    // is not this call's failure
+    // batch both direction updates into one kevent() call with EV_RECEIPT:
+    // the wanted filter is added (again, with the new token), the other
+    // deleted, and deleting what is not there is not this call's failure
+    struct kevent ch[2], res[2];
+    EV_SET(&ch[0], (uintptr_t)fd, EVFILT_READ, (uint16_t)((interest & 1 ? EV_ADD : EV_DELETE) | EV_RECEIPT), 0, 0, (void *)(uintptr_t)token);
+    EV_SET(&ch[1], (uintptr_t)fd, EVFILT_WRITE, (uint16_t)((interest & 2 ? EV_ADD : EV_DELETE) | EV_RECEIPT), 0, 0, (void *)(uintptr_t)token);
+    int nr = kevent(p, ch, 2, res, 2, NULL);
+    if (nr < 0) return -errno;
     int found = 0;
-    for (int f = 0; f < 2; f++) {
-        int want = interest & (1 << f);
-        struct kevent ch;
-        EV_SET(&ch, (uintptr_t)fd, f == 0 ? EVFILT_READ : EVFILT_WRITE, want ? EV_ADD : EV_DELETE, 0, 0, (void *)(uintptr_t)token);
-        if (kevent(p, &ch, 1, NULL, 0, NULL) < 0) {
-            if (!want && errno == ENOENT) continue;
-            return -errno;
+    for (int idx = 0; idx < nr; idx++) {
+        int want = interest & (res[idx].filter == EVFILT_READ ? 1 : 2);
+        int err = (res[idx].flags & EV_ERROR) ? (int)res[idx].data : 0;
+        if (err != 0) {
+            if (!want && err == ENOENT) continue;
+            return -err;
         }
         found = 1;
     }
@@ -647,7 +653,11 @@ int64_t kern_net_poller_wait(int32_t p, uint64_t *out, int64_t cap, uint64_t ns,
 int32_t kern_net_unix_pair(int32_t *fds, int64_t cap) {
     if (cap < 2) return -EINVAL;
     int sv[2];
+#if defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sv) < 0) return -errno;
+#else
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) return -errno;
+#endif
     int a = kern_net_ready(sv[0]);
     if (a < 0) { close(sv[1]); return a; }
     int b = kern_net_ready(sv[1]);

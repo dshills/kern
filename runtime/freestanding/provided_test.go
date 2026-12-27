@@ -128,3 +128,97 @@ func TestProvidedMatchesObjects(t *testing.T) {
 		t.Errorf("objects define\n  %s\nProvided has\n  %s", g, w)
 	}
 }
+
+// TestFreestandingMemOps exhaustively checks rt.c's aligned word-loop
+// memcpy, memmove (forward and backward overlaps) and memset across all
+// 8-byte alignments and sizes 0..136.
+func TestFreestandingMemOps(t *testing.T) {
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Skip("clang not on PATH")
+	}
+	dir := t.TempDir()
+	files := map[string]string{"rt.c": RuntimeC, "kern_rt_fs.h": Header, "kern_board.h": BoardHeader}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	driver := `
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+
+void kern_board_init(void) {}
+void kern_board_putc(char c) { (void)c; }
+_Noreturn void kern_board_poweroff(int code) { _Exit(code); }
+uint64_t kern_board_now_ns(void) { return 0; }
+
+#define memcpy fs_memcpy
+#define memmove fs_memmove
+#define memset fs_memset
+#include "rt.c"
+#undef memcpy
+#undef memmove
+#undef memset
+
+int main(void) {
+    uint8_t src[256], dst[256], ref[256];
+    for (int i = 0; i < 256; i++) src[i] = (uint8_t)(i * 37 + 13);
+
+    // memset across all start alignments and sizes 0..136
+    for (size_t off = 0; off < 8; off++) {
+        for (size_t n = 0; n <= 136; n++) {
+            for (int i = 0; i < 256; i++) dst[i] = 0xAA;
+            void *ret = fs_memset(dst + 8 + off, 0x5C, n);
+            assert(ret == dst + 8 + off);
+            for (size_t i = 0; i < 8 + off; i++) assert(dst[i] == 0xAA);
+            for (size_t i = 0; i < n; i++) assert(dst[8 + off + i] == 0x5C);
+            for (size_t i = 8 + off + n; i < 256; i++) assert(dst[i] == 0xAA);
+        }
+    }
+
+    // memcpy across all (dst_align, src_align) pairs and sizes 0..136
+    for (size_t doff = 0; doff < 8; doff++) {
+        for (size_t soff = 0; soff < 8; soff++) {
+            for (size_t n = 0; n <= 136; n++) {
+                for (int i = 0; i < 256; i++) dst[i] = 0xEE;
+                void *ret = fs_memcpy(dst + 8 + doff, src + 8 + soff, n);
+                assert(ret == dst + 8 + doff);
+                for (size_t i = 0; i < 8 + doff; i++) assert(dst[i] == 0xEE);
+                for (size_t i = 0; i < n; i++) assert(dst[8 + doff + i] == src[8 + soff + i]);
+                for (size_t i = 8 + doff + n; i < 256; i++) assert(dst[i] == 0xEE);
+            }
+        }
+    }
+
+    // memmove overlapping forward (dst < src), backward (dst > src), and identical
+    for (size_t doff = 0; doff < 16; doff++) {
+        for (size_t soff = 0; soff < 16; soff++) {
+            for (size_t n = 0; n <= 96; n++) {
+                for (int i = 0; i < 256; i++) { dst[i] = (uint8_t)(i ^ 0x5A); ref[i] = dst[i]; }
+                void *ret = fs_memmove(dst + 8 + doff, dst + 8 + soff, n);
+                assert(ret == dst + 8 + doff);
+                for (size_t i = 0; i < n; i++) assert(dst[8 + doff + i] == ref[8 + soff + i]);
+                for (size_t i = 0; i < 8 + doff; i++) assert(dst[i] == ref[i]);
+                for (size_t i = 8 + doff + n; i < 256; i++) assert(dst[i] == ref[i]);
+            }
+        }
+    }
+    return 0;
+}
+`
+	srcPath := filepath.Join(dir, "driver.c")
+	if err := os.WriteFile(srcPath, []byte(driver), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "driver")
+	args := []string{"-I", dir, "-fno-builtin", "-O2", "-Wall", "-Wextra", "-Werror", "-o", exe, srcPath}
+	if out, err := exec.Command(clang, args...).CombinedOutput(); err != nil {
+		t.Fatalf("clang failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(exe).CombinedOutput(); err != nil {
+		t.Fatalf("driver failed: %v\n%s", err, out)
+	}
+}
