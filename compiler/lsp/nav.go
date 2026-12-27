@@ -6,7 +6,6 @@ package lsp
 // program declares.
 
 import (
-	"bytes"
 	"fmt"
 	"sort"
 	"strings"
@@ -81,53 +80,7 @@ func fnKey(f *resolve.FuncDecl) string {
 	return fmt.Sprintf("func|%s|%d|%d", f.File, f.Pos.Start, f.Pos.End)
 }
 
-// nameSpan is the span of the first whole-word occurrence of name in
-// src[start:end] after keyword (when keyword is not ""), outside a `//`
-// comment (kern's only comments); the start of the range, with name's
-// length, when there is none.
-func nameSpan(src []byte, start, end int, keyword, name string) diag.Span {
-	if start < 0 {
-		start = 0
-	}
-	if end > len(src) || end < start {
-		end = len(src)
-	}
-	from := start
-	if keyword != "" {
-		if i := bytes.Index(src[start:end], []byte(keyword)); i >= 0 {
-			from = start + i + len(keyword)
-		}
-	}
-	for i := from; i+len(name) <= end; {
-		j := bytes.Index(src[i:end], []byte(name))
-		if j < 0 {
-			break
-		}
-		at := i + j
-		if !wordByte(src, at-1) && !wordByte(src, at+len(name)) && !inComment(src, at) {
-			return diag.Span{Start: at, End: at + len(name)}
-		}
-		i = at + 1
-	}
-	return diag.Span{Start: start, End: start + len(name)}
-}
-
-// inComment reports whether offset at follows a `//` on its line that is
-// not inside a string literal.
-func inComment(src []byte, at int) bool {
-	inString := false
-	for i := bytes.LastIndexByte(src[:at], '\n') + 1; i < at; i++ {
-		switch {
-		case inString && src[i] == '\\':
-			i++ // an escaped byte
-		case src[i] == '"':
-			inString = !inString
-		case !inString && src[i] == '/' && i+1 < at && src[i+1] == '/':
-			return true
-		}
-	}
-	return false
-}
+func posSpan(p ast.Pos) diag.Span { return diag.Span{Start: p.Start, End: p.End} }
 
 func wordByte(src []byte, i int) bool {
 	if i < 0 || i >= len(src) {
@@ -163,7 +116,11 @@ func buildNav(prog *resolve.Program, text map[string][]byte) *navIndex {
 		}
 		switch sym.Kind {
 		case resolve.SymLocal, resolve.SymParam, resolve.SymAccess:
-			add(sym.File, nameSpan(text[sym.File], sym.Pos.Start, sym.Pos.End, "", sym.Name), symKey(sym), true)
+			sp := sym.NamePos
+			if sp.End <= sp.Start {
+				sp = sym.Pos
+			}
+			add(sym.File, posSpan(sp), symKey(sym), true)
 		}
 	}
 	for _, m := range prog.Modules {
@@ -178,7 +135,7 @@ func buildNav(prog *resolve.Program, text map[string][]byte) *navIndex {
 			// declarations
 			declFunc := func(fd *ast.FuncDecl) {
 				if rf := info.Funcs[fd]; rf != nil {
-					add(f.Name, nameSpan(src, fd.HeaderStart(), fd.End, "func", fd.Name), fnKey(rf), true)
+					add(f.Name, posSpan(fd.NamePos), fnKey(rf), true)
 				}
 			}
 			for _, d := range f.Decls {
@@ -191,32 +148,32 @@ func buildNav(prog *resolve.Program, text map[string][]byte) *navIndex {
 					}
 				case *ast.StructDecl:
 					if td := m.Types[x.Name]; td != nil {
-						add(f.Name, nameSpan(src, x.Start, x.End, "struct", x.Name), tyKey(td), true)
+						add(f.Name, posSpan(x.NamePos), tyKey(td), true)
 						for _, fl := range x.Fields {
-							add(f.Name, nameSpan(src, fl.Start, fl.End, "", fl.Name), "field|"+tyKey(td)+"|"+fl.Name, true)
+							add(f.Name, posSpan(fl.NamePos), "field|"+tyKey(td)+"|"+fl.Name, true)
 						}
 					}
 				case *ast.UnionDecl:
 					if td := m.Types[x.Name]; td != nil {
-						add(f.Name, nameSpan(src, x.Start, x.End, "union", x.Name), tyKey(td), true)
+						add(f.Name, posSpan(x.NamePos), tyKey(td), true)
 					}
 				case *ast.InterfaceDecl:
 					if id := m.Ifaces[x.Name]; id != nil {
-						add(f.Name, nameSpan(src, x.Start, x.End, "interface", x.Name), "iface|"+id.Module+"|"+id.Name, true)
+						add(f.Name, posSpan(x.NamePos), "iface|"+id.Module+"|"+id.Name, true)
 						// its methods: what a call through a constraint names
 						for _, fn := range x.Methods {
 							if fd := id.Methods[fn.Name]; fd != nil {
-								add(f.Name, nameSpan(src, fn.HeaderStart(), fn.End, "func", fn.Name), fnKey(fd), true)
+								add(f.Name, posSpan(fn.NamePos), fnKey(fd), true)
 							}
 						}
 					}
 				case *ast.ConstDecl:
 					if cd := m.Consts[x.Name]; cd != nil {
-						add(f.Name, nameSpan(src, x.Start, x.End, "const", x.Name), "const|"+cd.Module+"|"+cd.Name, true)
+						add(f.Name, posSpan(x.NamePos), "const|"+cd.Module+"|"+cd.Name, true)
 					}
 				case *ast.GlobalDecl:
 					if gd := m.Globals[x.Name]; gd != nil {
-						add(f.Name, nameSpan(src, x.Start, x.End, "thread_local", x.Name), "global|"+gd.Module+"|"+gd.Name, true)
+						add(f.Name, posSpan(x.NamePos), "global|"+gd.Module+"|"+gd.Name, true)
 					}
 				}
 			}
@@ -230,11 +187,19 @@ func buildNav(prog *resolve.Program, text map[string][]byte) *navIndex {
 				case *ast.CallExpr:
 					if fe, ok := x.Fn.(*ast.FieldExpr); ok {
 						if ci := info.Calls[x]; ci != nil && ci.Fn != nil {
-							add(f.Name, diag.Span{Start: fe.End - len(fe.Name), End: fe.End}, fnKey(ci.Fn), false)
+							sp := fe.NamePos
+							if sp.End <= sp.Start {
+								sp = ast.Pos{Start: fe.End - len(fe.Name), End: fe.End}
+							}
+							add(f.Name, posSpan(sp), fnKey(ci.Fn), false)
 						}
 					}
 				case *ast.FieldExpr:
-					span := diag.Span{Start: x.End - len(x.Name), End: x.End}
+					sp := x.NamePos
+					if sp.End <= sp.Start {
+						sp = ast.Pos{Start: x.End - len(x.Name), End: x.End}
+					}
+					span := posSpan(sp)
 					if info.Fields[x] != nil {
 						if td := ownerOf(info.Types[x.X]); td != nil {
 							add(f.Name, span, "field|"+tyKey(td)+"|"+x.Name, false)
@@ -246,13 +211,11 @@ func buildNav(prog *resolve.Program, text map[string][]byte) *navIndex {
 				case *ast.TypeName:
 					// a type or interface named in an annotation, a literal,
 					// an impl or a constraint (specs/editor-names R1)
-					from := x.Start
-					if x.Pkg != "" {
-						if i := bytes.IndexByte(src[min(x.Start, len(src)):min(x.End, len(src))], '.'); i >= 0 {
-							from = x.Start + i + 1
-						}
+					sp := x.NamePos
+					if sp.End <= sp.Start {
+						sp = x.Pos
 					}
-					span := nameSpan(src, from, x.End, "", x.Name)
+					span := posSpan(sp)
 					if td := info.TypeNames[x]; td != nil {
 						add(f.Name, span, tyKey(td), false)
 					} else if id := info.IfaceNames[x]; id != nil {
@@ -262,7 +225,7 @@ func buildNav(prog *resolve.Program, text map[string][]byte) *navIndex {
 					// the field names of a struct literal (R1)
 					if td := ownerOf(info.Types[x]); td != nil {
 						for _, fi := range x.Fields {
-							add(f.Name, nameSpan(src, fi.Start, fi.End, "", fi.Name), "field|"+tyKey(td)+"|"+fi.Name, false)
+							add(f.Name, posSpan(fi.NamePos), "field|"+tyKey(td)+"|"+fi.Name, false)
 						}
 					}
 				}

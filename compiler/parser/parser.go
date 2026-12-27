@@ -249,7 +249,8 @@ func (p *parser) parseTypeParams() []*ast.TypeParam {
 func (p *parser) parseStruct() *ast.StructDecl {
 	t := p.expect(lexer.KwStruct)
 	d := &ast.StructDecl{Pos: tokPos(t)}
-	d.Name = p.expect(lexer.Ident).Text
+	sn := p.expect(lexer.Ident)
+	d.Name, d.NamePos = sn.Text, tokPos(sn)
 	d.TypeParams = p.parseTypeParams()
 	if p.accept(lexer.KwNocopy) {
 		d.NoCopy = true
@@ -264,7 +265,7 @@ func (p *parser) parseStruct() *ast.StructDecl {
 		n := p.expect(lexer.Ident)
 		p.expect(lexer.Colon)
 		ty := p.parseType()
-		d.Fields = append(d.Fields, &ast.Field{Pos: span(tokPos(n), ty.Span()), Name: n.Text, Type: ty})
+		d.Fields = append(d.Fields, &ast.Field{Pos: span(tokPos(n), ty.Span()), Name: n.Text, NamePos: tokPos(n), Type: ty})
 		p.stmtEnd()
 		p.skipNewlines()
 	}
@@ -275,13 +276,14 @@ func (p *parser) parseStruct() *ast.StructDecl {
 func (p *parser) parseUnion() *ast.UnionDecl {
 	t := p.expect(lexer.KwUnion)
 	d := &ast.UnionDecl{Pos: tokPos(t)}
-	d.Name = p.expect(lexer.Ident).Text
+	un := p.expect(lexer.Ident)
+	d.Name, d.NamePos = un.Text, tokPos(un)
 	d.TypeParams = p.parseTypeParams()
 	p.expect(lexer.LBrace)
 	p.skipNewlines()
 	for !p.at(lexer.RBrace) {
 		n := p.expect(lexer.Ident)
-		v := &ast.Variant{Pos: tokPos(n), Name: n.Text}
+		v := &ast.Variant{Pos: tokPos(n), Name: n.Text, NamePos: tokPos(n)}
 		if p.at(lexer.LParen) {
 			p.next()
 			p.nesting++
@@ -291,7 +293,7 @@ func (p *parser) parseUnion() *ast.UnionDecl {
 					fn := p.next()
 					p.next()
 					ty := p.parseType()
-					fld = &ast.Field{Pos: span(tokPos(fn), ty.Span()), Name: fn.Text, Type: ty}
+					fld = &ast.Field{Pos: span(tokPos(fn), ty.Span()), Name: fn.Text, NamePos: tokPos(fn), Type: ty}
 				} else {
 					ty := p.parseType()
 					fld = &ast.Field{Pos: ty.Span(), Type: ty}
@@ -315,7 +317,8 @@ func (p *parser) parseUnion() *ast.UnionDecl {
 func (p *parser) parseInterface() *ast.InterfaceDecl {
 	t := p.expect(lexer.KwInterface)
 	d := &ast.InterfaceDecl{Pos: tokPos(t)}
-	d.Name = p.expect(lexer.Ident).Text
+	in := p.expect(lexer.Ident)
+	d.Name, d.NamePos = in.Text, tokPos(in)
 	d.TypeParams = p.parseTypeParams()
 	p.expect(lexer.LBrace)
 	p.skipNewlines()
@@ -350,10 +353,10 @@ func (p *parser) parseImpl() *ast.ImplDecl {
 			dt := p.next()
 			p.expect(lexer.LParen)
 			p.expect(lexer.KwEdit)
-			p.expect(lexer.KwSelf)
+			st := p.expect(lexer.KwSelf)
 			p.expect(lexer.RParen)
 			body := p.parseBlock()
-			d.Destructor = &ast.Destructor{Pos: span(tokPos(dt), body.Pos), Body: body}
+			d.Destructor = &ast.Destructor{Pos: span(tokPos(dt), body.Pos), NamePos: tokPos(dt), SelfPos: tokPos(st), Body: body}
 		} else {
 			fn := p.parseFunc(true)
 			d.Funcs = append(d.Funcs, fn)
@@ -443,7 +446,8 @@ func (p *parser) parseFunc(withBody bool) *ast.FuncDecl {
 	if d.Contract == nil && d.Budget == nil {
 		d.Pos = tokPos(t)
 	}
-	d.Name = p.expect(lexer.Ident).Text
+	fn := p.expect(lexer.Ident)
+	d.Name, d.NamePos = fn.Text, tokPos(fn)
 	d.TypeParams = p.parseTypeParams()
 	d.Params = p.parseParams()
 	d.Ret = p.parseRet()
@@ -482,12 +486,12 @@ func (p *parser) parseParam() *ast.Param {
 		p.next()
 		s := p.next()
 		conv := map[lexer.Kind]ast.Conv{lexer.KwView: ast.ConvView, lexer.KwEdit: ast.ConvEdit, lexer.KwOwn: ast.ConvOwn}[t.Kind]
-		return &ast.Param{Pos: span(tokPos(t), tokPos(s)), Name: "self", Conv: conv, Self: true}
+		return &ast.Param{Pos: span(tokPos(t), tokPos(s)), Name: "self", NamePos: tokPos(s), Conv: conv, Self: true}
 	}
 	n := p.expect(lexer.Ident)
 	p.expect(lexer.Colon)
 	conv, ty := p.parseParamType()
-	return &ast.Param{Pos: span(tokPos(n), ty.Span()), Name: n.Text, Conv: conv, Type: ty}
+	return &ast.Param{Pos: span(tokPos(n), ty.Span()), Name: n.Text, NamePos: tokPos(n), Conv: conv, Type: ty}
 }
 
 func (p *parser) parseParamType() (ast.Conv, ast.TypeExpr) {
@@ -535,7 +539,8 @@ func (p *parser) parseExtern() ast.Decl {
 	abi := p.expect(lexer.String)
 	p.expect(lexer.KwFunc)
 	d := &ast.FuncDecl{Pos: tokPos(t), Extern: abi.Text}
-	d.Name = p.expect(lexer.Ident).Text
+	fn := p.expect(lexer.Ident)
+	d.Name, d.NamePos = fn.Text, tokPos(fn)
 	d.Params = p.parseParams()
 	d.Ret = p.parseRet()
 	d.End = p.toks[p.pos-1].End
@@ -552,7 +557,8 @@ func (p *parser) parseExtern() ast.Decl {
 func (p *parser) parseConst() ast.Decl {
 	t := p.expect(lexer.KwConst)
 	d := &ast.ConstDecl{Pos: tokPos(t)}
-	d.Name = p.expect(lexer.Ident).Text
+	cn := p.expect(lexer.Ident)
+	d.Name, d.NamePos = cn.Text, tokPos(cn)
 	p.expect(lexer.Colon)
 	d.Type = p.parseType()
 	p.expect(lexer.Assign)
@@ -565,7 +571,8 @@ func (p *parser) parseConst() ast.Decl {
 func (p *parser) parseGlobal() ast.Decl {
 	t := p.expect(lexer.KwThreadLocal)
 	d := &ast.GlobalDecl{Pos: tokPos(t)}
-	d.Name = p.expect(lexer.Ident).Text
+	gn := p.expect(lexer.Ident)
+	d.Name, d.NamePos = gn.Text, tokPos(gn)
 	p.expect(lexer.Colon)
 	d.Type = p.parseType()
 	p.expect(lexer.Assign)
@@ -730,11 +737,11 @@ func (p *parser) parseType() ast.TypeExpr {
 
 func (p *parser) parseTypeName() *ast.TypeName {
 	n := p.expect(lexer.Ident)
-	tn := &ast.TypeName{Pos: tokPos(n), Name: n.Text}
+	tn := &ast.TypeName{Pos: tokPos(n), Name: n.Text, NamePos: tokPos(n)}
 	if p.at(lexer.Dot) && p.peekKind(1) == lexer.Ident {
 		p.next()
 		m := p.next()
-		tn.Pkg, tn.Name = n.Text, m.Text
+		tn.Pkg, tn.Name, tn.NamePos = n.Text, m.Text, tokPos(m)
 		tn.End = m.End
 	}
 	if p.at(lexer.LBrack) {
@@ -780,7 +787,7 @@ func (p *parser) parseStmt() ast.Stmt {
 		n := p.expect(lexer.Ident)
 		p.expect(lexer.Colon)
 		ty := p.parseType()
-		d := &ast.VarDecl{Pos: span(tokPos(t), ty.Span()), Name: n.Text, Type: ty}
+		d := &ast.VarDecl{Pos: span(tokPos(t), ty.Span()), Name: n.Text, NamePos: tokPos(n), Type: ty}
 		if p.accept(lexer.Assign) {
 			d.Init = p.parseExpr()
 			d.End = d.Init.Span().End
@@ -842,7 +849,7 @@ func (p *parser) parseStmt() ast.Stmt {
 			p.next()
 			v := p.parseExpr()
 			p.stmtEnd()
-			return &ast.ShortDecl{Pos: span(tokPos(t), v.Span()), Name: t.Text, Value: v}
+			return &ast.ShortDecl{Pos: span(tokPos(t), v.Span()), Name: t.Text, NamePos: tokPos(t), Value: v}
 		}
 	}
 	e := p.parseExpr()
@@ -1068,7 +1075,7 @@ func (p *parser) parseClosure() ast.Expr {
 		p.nesting++
 		for !p.at(lexer.Pipe) {
 			n := p.expect(lexer.Ident)
-			prm := &ast.Param{Pos: tokPos(n), Name: n.Text}
+			prm := &ast.Param{Pos: tokPos(n), Name: n.Text, NamePos: tokPos(n)}
 			if p.accept(lexer.Colon) {
 				prm.Conv, prm.Type = p.parseParamType()
 				prm.End = prm.Type.Span().End
@@ -1099,7 +1106,7 @@ func (p *parser) parsePostfix() ast.Expr {
 		case lexer.Dot:
 			p.next()
 			n := p.expect(lexer.Ident)
-			x = &ast.FieldExpr{Pos: span(x.Span(), tokPos(n)), X: x, Name: n.Text}
+			x = &ast.FieldExpr{Pos: span(x.Span(), tokPos(n)), X: x, Name: n.Text, NamePos: tokPos(n)}
 		case lexer.LBrack:
 			p.next()
 			p.nesting++
@@ -1197,7 +1204,7 @@ func (p *parser) parseStructLit(x ast.Expr) ast.Expr {
 		n := p.expect(lexer.Ident)
 		p.expect(lexer.Colon)
 		v := p.parseExpr()
-		lit.Fields = append(lit.Fields, &ast.FieldInit{Pos: span(tokPos(n), v.Span()), Name: n.Text, Value: v})
+		lit.Fields = append(lit.Fields, &ast.FieldInit{Pos: span(tokPos(n), v.Span()), Name: n.Text, NamePos: tokPos(n), Value: v})
 		if !p.accept(lexer.Comma) {
 			break
 		}
@@ -1211,13 +1218,13 @@ func (p *parser) parseStructLit(x ast.Expr) ast.Expr {
 func (p *parser) exprToTypeName(x ast.Expr) *ast.TypeName {
 	switch e := x.(type) {
 	case *ast.Ident:
-		return &ast.TypeName{Pos: e.Pos, Name: e.Name}
+		return &ast.TypeName{Pos: e.Pos, Name: e.Name, NamePos: e.Pos}
 	case *ast.FieldExpr:
 		id, ok := e.X.(*ast.Ident)
 		if !ok {
 			p.errorf(p.cur(), "expected a module-qualified type name before '{'")
 		}
-		return &ast.TypeName{Pos: e.Pos, Pkg: id.Name, Name: e.Name}
+		return &ast.TypeName{Pos: e.Pos, Pkg: id.Name, Name: e.Name, NamePos: e.NamePos}
 	case *ast.IndexExpr:
 		tn := p.exprToTypeName(e.X)
 		tn.Pos = e.Pos
@@ -1241,10 +1248,10 @@ func (p *parser) ExprToType(x ast.Expr) ast.TypeExpr {
 		if primNames[e.Name] {
 			return &ast.PrimType{Pos: e.Pos, Name: e.Name}
 		}
-		return &ast.TypeName{Pos: e.Pos, Name: e.Name}
+		return &ast.TypeName{Pos: e.Pos, Name: e.Name, NamePos: e.Pos}
 	case *ast.FieldExpr:
 		if id, ok := e.X.(*ast.Ident); ok {
-			return &ast.TypeName{Pos: e.Pos, Pkg: id.Name, Name: e.Name}
+			return &ast.TypeName{Pos: e.Pos, Pkg: id.Name, Name: e.Name, NamePos: e.NamePos}
 		}
 	case *ast.IndexExpr:
 		if id, ok := e.X.(*ast.Ident); ok && id.Name == "RawPtr" && len(e.Args) == 1 {

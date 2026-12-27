@@ -80,7 +80,7 @@ func (r *resolver) checkDestructor(m *Module, file string, d *ast.ImplDecl) {
 		}
 	}
 	target := r.resolveType(m, file, sc, d.Target)
-	fd := &FuncDecl{Name: "destructor", Module: m.Name, Pos: d.Destructor.Pos, Params: []*ParamDecl{{Name: "self", Conv: ast.ConvEdit, Type: target, Self: true, Pos: d.Destructor.Pos}}, Type: &Func{}}
+	fd := &FuncDecl{Name: "destructor", Module: m.Name, Pos: d.Destructor.Pos, Params: []*ParamDecl{{Name: "self", Conv: ast.ConvEdit, Type: target, Self: true, Pos: d.Destructor.Pos, NamePos: d.Destructor.SelfPos}}, Type: &Func{}}
 	if n, ok := target.(*Named); ok {
 		fd.Receiver = n.Decl
 		for _, tp := range n.Decl.TypeParams {
@@ -111,7 +111,11 @@ func (r *resolver) checkFunc(m *Module, file string, fd *FuncDecl, _ *scope) {
 
 func (c *fnCtx) declareParams(sc *scope) {
 	for i, p := range c.fd.Params {
-		sym := &Symbol{Kind: SymParam, Name: p.Name, Type: p.Type, Conv: p.Conv, Pos: p.Pos, ID: c.newID(), File: c.file}
+		namePos := p.NamePos
+		if namePos.End <= namePos.Start {
+			namePos = p.Pos
+		}
+		sym := &Symbol{Kind: SymParam, Name: p.Name, Type: p.Type, Conv: p.Conv, Pos: p.Pos, NamePos: namePos, ID: c.newID(), File: c.file}
 		if a, ok := p.Type.(*Access); ok {
 			sym.Type = a.Elem
 			if a.Seq {
@@ -155,7 +159,7 @@ func (c *fnCtx) declare(sc *scope, node any, name string, kind SymbolKind, t Typ
 	if _, dup := sc.vars[name]; dup {
 		c.errorf("NAME_DUPLICATE", pos, "%s is already declared in this scope", name)
 	}
-	sym := &Symbol{Kind: kind, Name: name, Type: t, Conv: conv, Pos: pos, ID: c.newID(), File: c.file}
+	sym := &Symbol{Kind: kind, Name: name, Type: t, Conv: conv, Pos: pos, NamePos: pos, ID: c.newID(), File: c.file}
 	sc.vars[name] = sym
 	if node != nil {
 		c.r.prog.Info.Decls[node] = sym
@@ -185,7 +189,10 @@ func (c *fnCtx) stmt(sc *scope, s ast.Stmt) {
 		if s.Init != nil {
 			c.exprExpect(sc, s.Init, t)
 		}
-		c.declare(sc, s, s.Name, SymLocal, t, ast.ConvValue, s.Pos)
+		sym := c.declare(sc, s, s.Name, SymLocal, t, ast.ConvValue, s.Pos)
+		if s.NamePos.End > s.NamePos.Start {
+			sym.NamePos = s.NamePos
+		}
 	case *ast.ShortDecl:
 		t := c.expr(sc, s.Value, nil)
 		switch tt := t.(type) {
@@ -203,6 +210,9 @@ func (c *fnCtx) stmt(sc *scope, s ast.Stmt) {
 			}
 		}
 		sym := c.declare(sc, s, s.Name, SymLocal, t, ast.ConvValue, s.Pos)
+		if s.NamePos.End > s.NamePos.Start {
+			sym.NamePos = s.NamePos
+		}
 		if cc, ok := c.cursorCopies[s]; ok {
 			// a cursor loop's Copy variable: a copy unless the body uses it
 			// as an edit (specs/for-bindings F1, F2, F6)
@@ -690,7 +700,7 @@ func (c *fnCtx) cursorFor(sc *scope, s *ast.For, t Type) bool {
 			// a Copy element is bound as a copy of the getter's access,
 			// unless the body turns out to use it as an edit (below)
 			withNames[i] = "#e" + string(rune('0'+i))
-			copyOf[i] = &ast.ShortDecl{Pos: poses[i], Name: names[i], Value: &ast.Ident{Pos: poses[i], Name: withNames[i]}}
+			copyOf[i] = &ast.ShortDecl{Pos: poses[i], NamePos: poses[i], Name: names[i], Value: &ast.Ident{Pos: poses[i], Name: withNames[i]}}
 			copies = append(copies, copyOf[i])
 			if c.cursorCopies == nil {
 				c.cursorCopies = map[ast.Stmt]cursorCopy{}

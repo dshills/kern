@@ -169,11 +169,12 @@ func (d *TypeDecl) QualName() string {
 
 // ParamDecl is one resolved parameter.
 type ParamDecl struct {
-	Name string
-	Conv ast.Conv
-	Type Type // for receivers: the receiver type (Named or TypeParamType)
-	Self bool
-	Pos  ast.Pos
+	Name    string
+	Conv    ast.Conv
+	Type    Type // for receivers: the receiver type (Named or TypeParamType)
+	Self    bool
+	Pos     ast.Pos
+	NamePos ast.Pos
 }
 
 // ConstDecl is a resolved constant.
@@ -386,11 +387,12 @@ const (
 
 // Symbol is a named entity.
 type Symbol struct {
-	Kind   SymbolKind
-	Name   string
-	Type   Type     // for locals/params/access bindings
-	Conv   ast.Conv // for params and access bindings (view/edit/own/out)
-	Pos    ast.Pos
+	Kind    SymbolKind
+	Name    string
+	Type    Type     // for locals/params/access bindings
+	Conv    ast.Conv // for params and access bindings (view/edit/own/out)
+	Pos     ast.Pos
+	NamePos ast.Pos // exact token span of the declared identifier (locals, params, bindings)
 	Func   *FuncDecl
 	TDecl  *TypeDecl
 	Iface  *InterfaceDecl
@@ -1478,7 +1480,7 @@ func (r *resolver) funcSig(m *Module, file string, outer *scope, d *ast.FuncDecl
 	}
 	ft := &Func{}
 	for _, p := range d.Params {
-		pd := &ParamDecl{Name: p.Name, Conv: p.Conv, Self: p.Self, Pos: p.Pos}
+		pd := &ParamDecl{Name: p.Name, Conv: p.Conv, Self: p.Self, Pos: p.Pos, NamePos: p.NamePos}
 		if p.Self {
 			if recv != nil {
 				pd.Type = recv

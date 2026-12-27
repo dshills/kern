@@ -103,10 +103,13 @@ type outliner struct {
 
 func (o *outliner) rng(p ast.Pos) Range { return o.lines.rng(p.Start, p.End, o.s.enc) }
 
-// symbol is an item over span p named name, its selection the name's
-// first whole occurrence inside p.
-func (o *outliner) symbol(name string, kind int, p ast.Pos, detail string) DocumentSymbol {
-	return DocumentSymbol{Name: name, Detail: detail, Kind: kind, Range: o.rng(p), SelectionRange: o.rng(nameIn(o.text, p, name))}
+// symbol is an item over span p named name, using sel (the exact AST
+// NamePos) when present and falling back to nameIn otherwise.
+func (o *outliner) symbol(name string, kind int, p, sel ast.Pos, detail string) DocumentSymbol {
+	if sel.End <= sel.Start {
+		sel = nameIn(o.text, p, name)
+	}
+	return DocumentSymbol{Name: name, Detail: detail, Kind: kind, Range: o.rng(p), SelectionRange: o.rng(sel)}
 }
 
 // nameIn is the span of name's first occurrence as a whole identifier
@@ -164,9 +167,9 @@ func (o *outliner) funcType(fd *ast.FuncDecl) string {
 func (o *outliner) decl(decl ast.Decl) (DocumentSymbol, bool) {
 	switch d := decl.(type) {
 	case *ast.FuncDecl:
-		return o.symbol(d.Name, skFunction, d.Pos, o.funcType(d)), true
+		return o.symbol(d.Name, skFunction, d.Pos, d.NamePos, o.funcType(d)), true
 	case *ast.StructDecl:
-		sym := o.symbol(d.Name, skStructKind, d.Pos, "")
+		sym := o.symbol(d.Name, skStructKind, d.Pos, d.NamePos, "")
 		var td *resolve.TypeDecl
 		if o.mod != nil {
 			td = o.mod.Types[d.Name]
@@ -176,11 +179,11 @@ func (o *outliner) decl(decl ast.Decl) (DocumentSymbol, bool) {
 			if td != nil && i < len(td.Fields) {
 				detail = typeOrBlank(td.Fields[i].Type)
 			}
-			sym.Children = append(sym.Children, o.symbol(f.Name, skField, f.Pos, detail))
+			sym.Children = append(sym.Children, o.symbol(f.Name, skField, f.Pos, f.NamePos, detail))
 		}
 		return sym, true
 	case *ast.UnionDecl:
-		sym := o.symbol(d.Name, skEnum, d.Pos, "")
+		sym := o.symbol(d.Name, skEnum, d.Pos, d.NamePos, "")
 		var td *resolve.TypeDecl
 		if o.mod != nil {
 			td = o.mod.Types[d.Name]
@@ -194,11 +197,11 @@ func (o *outliner) decl(decl ast.Decl) (DocumentSymbol, bool) {
 				}
 				detail = strings.Join(types, ", ")
 			}
-			sym.Children = append(sym.Children, o.symbol(v.Name, skEnumMember, v.Pos, detail))
+			sym.Children = append(sym.Children, o.symbol(v.Name, skEnumMember, v.Pos, v.NamePos, detail))
 		}
 		return sym, true
 	case *ast.InterfaceDecl:
-		sym := o.symbol(d.Name, skInterface, d.Pos, "")
+		sym := o.symbol(d.Name, skInterface, d.Pos, d.NamePos, "")
 		var id *resolve.InterfaceDecl
 		if o.mod != nil {
 			id = o.mod.Ifaces[d.Name]
@@ -210,7 +213,7 @@ func (o *outliner) decl(decl ast.Decl) (DocumentSymbol, bool) {
 					detail = f.Type.String()
 				}
 			}
-			sym.Children = append(sym.Children, o.symbol(m.Name, skMethod, m.Pos, detail))
+			sym.Children = append(sym.Children, o.symbol(m.Name, skMethod, m.Pos, m.NamePos, detail))
 		}
 		return sym, true
 	case *ast.ImplDecl:
@@ -227,10 +230,10 @@ func (o *outliner) decl(decl ast.Decl) (DocumentSymbol, bool) {
 		}
 		var members []member
 		for _, f := range d.Funcs {
-			members = append(members, member{f.Pos, o.symbol(f.Name, skMethod, f.Pos, o.funcType(f))})
+			members = append(members, member{f.Pos, o.symbol(f.Name, skMethod, f.Pos, f.NamePos, o.funcType(f))})
 		}
 		if d.Destructor != nil {
-			members = append(members, member{d.Destructor.Pos, o.symbol(destructorSym, skMethod, d.Destructor.Pos, "")})
+			members = append(members, member{d.Destructor.Pos, o.symbol(destructorSym, skMethod, d.Destructor.Pos, d.Destructor.NamePos, "")})
 		}
 		for i := 1; i < len(members); i++ {
 			for j := i; j > 0 && members[j].pos.Start < members[j-1].pos.Start; j-- {
@@ -248,7 +251,7 @@ func (o *outliner) decl(decl ast.Decl) (DocumentSymbol, bool) {
 				detail = typeOrBlank(c.Type)
 			}
 		}
-		return o.symbol(d.Name, skConstant, d.Pos, detail), true
+		return o.symbol(d.Name, skConstant, d.Pos, d.NamePos, detail), true
 	case *ast.GlobalDecl:
 		detail := ""
 		if o.mod != nil {
@@ -256,7 +259,7 @@ func (o *outliner) decl(decl ast.Decl) (DocumentSymbol, bool) {
 				detail = typeOrBlank(g.Type)
 			}
 		}
-		return o.symbol(d.Name, skVariable, d.Pos, detail), true
+		return o.symbol(d.Name, skVariable, d.Pos, d.NamePos, detail), true
 	}
 	return DocumentSymbol{}, false
 }

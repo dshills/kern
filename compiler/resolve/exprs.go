@@ -968,6 +968,9 @@ func (c *fnCtx) closure(sc *scope, x *ast.ClosureExpr, want Type) Type {
 			c.errorf("PARAM_OWN_REQUIRED", p.Pos, "closure parameter %s has move-only type %s and the closure type must declare it own", p.Name, typeString(fp.Type))
 		}
 		sym := c.declare(csc, p, p.Name, SymParam, fp.Type, fp.Conv, p.Pos)
+		if p.NamePos.End > p.NamePos.Start {
+			sym.NamePos = p.NamePos
+		}
 		if a, ok := fp.Type.(*Access); ok {
 			sym.Type = a.Elem
 			if a.Seq {

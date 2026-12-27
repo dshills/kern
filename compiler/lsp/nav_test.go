@@ -329,40 +329,58 @@ func TestCacheFallback(t *testing.T) {
 	}
 }
 
-// TestNameSpan: the declared name is found after the keyword, as a whole
-// word, outside a comment.
-func TestNameSpan(t *testing.T) {
-	src := []byte("func // Make is built here\n    Make(x: u64) -> u64 { return x }")
-	sp := nameSpan(src, 0, len(src), "func", "Make")
-	if string(src[sp.Start:sp.End]) != "Make" || sp.Start < 27 {
-		t.Errorf("span %v (%q), want the declaration's Make on the second line", sp, src[sp.Start:sp.End])
-	}
-	src = []byte("func MakeAll[Make](m: Make) {}")
-	if sp := nameSpan(src, 0, len(src), "func", "MakeAll"); sp != (diag.Span{Start: 5, End: 12}) {
-		t.Errorf("span %v", sp)
-	}
-	src = []byte("struct S { Make: u64 }")
-	if sp := nameSpan(src, 11, 21, "", "Make"); sp != (diag.Span{Start: 11, End: 15}) {
-		t.Errorf("field span %v", sp)
-	}
+// TestExactNamePos verifies that declaration and reference spans come
+// directly from parser NamePos tokens rather than text scanning, so
+// comments and contract clauses mentioning keywords or the same name
+// before the identifier never skew go-to-definition or rename.
+func TestExactNamePos(t *testing.T) {
+	src := `module m
+struct // struct Pair in comment
+    Pair { // Pair field comment
+    Make: u64
 }
-
-func TestInComment(t *testing.T) {
-	for _, c := range []struct {
-		src  string
-		want bool
-	}{
-		{`x // name`, true},
-		{`requires "a//b" } func name`, false},
-		{`requires "a\"//b" } func name`, false},
-		{`"s" // name`, true},
-		{"line one // c\nname", false},
-	} {
-		at := strings.LastIndex(c.src, "name")
-		if got := inComment([]byte(c.src), at); got != c.want {
-			t.Errorf("inComment(%q) = %v, want %v", c.src, got, c.want)
+contract { requires "func Make builds Make" }
+func // Make is built here
+    Make(x: u64) -> Pair {
+    var MakeVal: u64 = x
+    return Pair { Make: MakeVal }
+}
+func main() -> i32 {
+    p := Make(1u64)
+    if p.Make == 0u64 { return 1i32 }
+    return 0i32
+}
+`
+	f := &source.File{Name: "m.kern", Bytes: []byte(src)}
+	prog := resolve.Resolve([]*source.File{f})
+	if len(prog.Diags) > 0 {
+		t.Fatalf("resolve: %v", prog.Diags)
+	}
+	idx := buildNav(prog, map[string][]byte{"m.kern": []byte(src)})
+	wantDecl := func(needle, label string, delta int, wantDeclNeedle string) {
+		t.Helper()
+		off := strings.Index(src, needle)
+		if off < 0 {
+			t.Fatalf("missing %q", needle)
+		}
+		r, ok := idx.at("m.kern", off+delta)
+		if !ok {
+			t.Fatalf("%s: no nav ref at %d", label, off+delta)
+		}
+		decl, ok := idx.decls[r.key]
+		if !ok {
+			t.Fatalf("%s: no decl for key %s", label, r.key)
+		}
+		got := src[decl.span.Start:decl.span.End]
+		wantStart := strings.Index(src, wantDeclNeedle)
+		if got != label || decl.span.Start != wantStart {
+			t.Fatalf("%s: decl span = %v (%q), want start %d (%q)", label, decl.span, got, wantStart, label)
 		}
 	}
+	wantDecl("Make(1u64)", "Make", 0, "Make(x: u64)")
+	wantDecl("Pair { Make:", "Pair", 0, "Pair { //")
+	wantDecl("p.Make", "Make", 2, "Make: u64")
+	wantDecl("MakeVal }", "MakeVal", 0, "MakeVal: u64")
 }
 
 // TestRename (specs/editor-names R2-R4): a field, a type and a local are

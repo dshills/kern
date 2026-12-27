@@ -14,10 +14,10 @@ func (Converter) ExprToType(e ast.Expr) ast.TypeExpr {
 		if primNames[x.Name] {
 			return &ast.PrimType{Pos: x.Pos, Name: x.Name}
 		}
-		return &ast.TypeName{Pos: x.Pos, Name: x.Name}
+		return &ast.TypeName{Pos: x.Pos, Name: x.Name, NamePos: x.Pos}
 	case *ast.FieldExpr:
 		if id, ok := x.X.(*ast.Ident); ok {
-			return &ast.TypeName{Pos: x.Pos, Pkg: id.Name, Name: x.Name}
+			return &ast.TypeName{Pos: x.Pos, Pkg: id.Name, Name: x.Name, NamePos: x.NamePos}
 		}
 	case *ast.TypeArgExpr:
 		return x.Type
@@ -33,7 +33,7 @@ func (Converter) ExprToType(e ast.Expr) ast.TypeExpr {
 				return nil
 			}
 			pkg = recv.Name
-			id = &ast.Ident{Pos: base.Pos, Name: base.Name}
+			id = &ast.Ident{Pos: base.NamePos, Name: base.Name}
 		default:
 			return nil
 		}
@@ -44,7 +44,7 @@ func (Converter) ExprToType(e ast.Expr) ast.TypeExpr {
 			}
 			return &ast.RawPtrType{Pos: x.Pos, Elem: el}
 		}
-		tn := &ast.TypeName{Pos: x.Pos, Pkg: pkg, Name: id.Name}
+		tn := &ast.TypeName{Pos: x.Pos, Pkg: pkg, Name: id.Name, NamePos: id.Pos}
 		for _, a := range x.Args {
 			at := Converter{}.ExprToType(a)
 			if at == nil {

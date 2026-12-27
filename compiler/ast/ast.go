@@ -39,14 +39,16 @@ type TypeParam struct {
 // Field is `name: type` in a struct or named union variant.
 type Field struct {
 	Pos
-	Name string
-	Type TypeExpr
+	Name    string
+	NamePos Pos
+	Type    TypeExpr
 }
 
 // StructDecl is a struct declaration. View marks the reserved `view struct`.
 type StructDecl struct {
 	Pos
 	Name       string
+	NamePos    Pos
 	TypeParams []*TypeParam
 	Fields     []*Field
 	View       bool
@@ -57,14 +59,16 @@ type StructDecl struct {
 // Variant is one union variant; Fields may be unnamed (Name == "").
 type Variant struct {
 	Pos
-	Name   string
-	Fields []*Field
+	Name    string
+	NamePos Pos
+	Fields  []*Field
 }
 
 // UnionDecl is a tagged union declaration.
 type UnionDecl struct {
 	Pos
 	Name       string
+	NamePos    Pos
 	TypeParams []*TypeParam
 	Variants   []*Variant
 }
@@ -73,6 +77,7 @@ type UnionDecl struct {
 type InterfaceDecl struct {
 	Pos
 	Name       string
+	NamePos    Pos
 	TypeParams []*TypeParam
 	Methods    []*FuncDecl // bodies nil
 }
@@ -90,7 +95,9 @@ type ImplDecl struct {
 // Destructor is `destructor(edit self) { }`.
 type Destructor struct {
 	Pos
-	Body *Block
+	NamePos Pos // span of the `destructor` keyword
+	SelfPos Pos // span of `self`
+	Body    *Block
 }
 
 // Conv is a parameter convention.
@@ -108,10 +115,11 @@ const (
 // Param is one function parameter. For a receiver, Name is "self" and Type nil.
 type Param struct {
 	Pos
-	Name string
-	Conv Conv
-	Type TypeExpr // nil for receiver
-	Self bool
+	Name    string
+	NamePos Pos
+	Conv    Conv
+	Type    TypeExpr // nil for receiver
+	Self    bool
 }
 
 // Contract is a contract block (spec §6).
@@ -144,6 +152,7 @@ type FuncDecl struct {
 	Contract   *Contract
 	Budget     *Budget // nil when the declaration has no budget block
 	Name       string
+	NamePos    Pos
 	TypeParams []*TypeParam
 	Params     []*Param
 	Ret        []TypeExpr   // 0 = unit, 1 = type, >1 = tuple of accesses
@@ -170,9 +179,10 @@ func (d *FuncDecl) HeaderStart() int {
 // ConstDecl is `const name: T = expr`.
 type ConstDecl struct {
 	Pos
-	Name  string
-	Type  TypeExpr
-	Value Expr
+	Name    string
+	NamePos Pos
+	Type    TypeExpr
+	Value   Expr
 }
 
 // GlobalDecl is a module-level `thread_local name: T = init` declaration
@@ -180,9 +190,10 @@ type ConstDecl struct {
 // initializer.
 type GlobalDecl struct {
 	Pos
-	Name  string
-	Type  TypeExpr
-	Value Expr
+	Name    string
+	NamePos Pos
+	Type    TypeExpr
+	Value   Expr
 }
 
 // AssertDecl is `unsafe assert Marker for T`, or with a condition on the
@@ -208,9 +219,10 @@ type PrimType struct {
 // TypeName is a possibly qualified, possibly generic nominal type reference.
 type TypeName struct {
 	Pos
-	Pkg  string
-	Name string
-	Args []TypeExpr
+	Pkg     string
+	Name    string
+	NamePos Pos
+	Args    []TypeExpr
 }
 
 // ArrayType is `[N]T`.
@@ -263,16 +275,18 @@ type Block struct {
 // VarDecl is `var x: T [= expr]`.
 type VarDecl struct {
 	Pos
-	Name string
-	Type TypeExpr
-	Init Expr
+	Name    string
+	NamePos Pos
+	Type    TypeExpr
+	Init    Expr
 }
 
 // ShortDecl is `x := expr`.
 type ShortDecl struct {
 	Pos
-	Name  string
-	Value Expr
+	Name    string
+	NamePos Pos
+	Value   Expr
 }
 
 // Assign is `place = expr`.
@@ -425,8 +439,9 @@ type Qualified struct {
 // FieldExpr is `x.name` (field access or method reference).
 type FieldExpr struct {
 	Pos
-	X    Expr
-	Name string
+	X       Expr
+	Name    string
+	NamePos Pos
 }
 
 // IndexExpr is `x[a, b, ...]`: indexing with one expression, or a generic
@@ -543,8 +558,9 @@ type ConvExpr struct {
 // FieldInit is `name: expr` in a struct literal.
 type FieldInit struct {
 	Pos
-	Name  string
-	Value Expr
+	Name    string
+	NamePos Pos
+	Value   Expr
 }
 
 // StructLit is `T { f: v }`.
