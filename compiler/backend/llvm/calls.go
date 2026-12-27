@@ -492,6 +492,10 @@ func (fe *fnEmit) unionOut(dst *ir.Value) (string, int) {
 }
 
 func (fe *fnEmit) loadResult(dst *ir.Value, ptr string) {
+	if isLarge(dst.Type) {
+		fe.addrs[dst] = ptr
+		return
+	}
 	fe.loadFrom(fe.v(dst), dst.Type, ptr)
 }
 

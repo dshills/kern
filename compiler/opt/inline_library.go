@@ -1,7 +1,6 @@
 package opt
 
 import (
-	"reflect"
 	"sort"
 
 	"github.com/dshills/kern/compiler/ast"
@@ -24,7 +23,13 @@ import (
 func InlineLibrary(mod *ir.Module) {
 	funcs := append([]*ir.Func(nil), mod.Funcs...)
 	sort.Slice(funcs, func(i, j int) bool { return funcs[i].Name < funcs[j].Name })
-	in := &inliner{mod: mod, recursive: recursiveFuncs(mod, funcs), sizes: map[*ir.Func]int{}}
+	in := &inliner{
+		mod:       mod,
+		recursive: recursiveFuncs(mod, funcs),
+		sizes:     make(map[*ir.Func]int, len(funcs)),
+		loops:     make(map[*ir.Func]bool, len(funcs)),
+		rawWr:     make(map[*ir.Func]bool, len(funcs)),
+	}
 	for _, f := range funcs {
 		in.sizes[f] = size(f)
 	}
@@ -51,7 +56,7 @@ func (in *inliner) libraryEligible(f, g *ir.Func) bool {
 		return false
 	case in.sizes[g] > MaxCalleeSize:
 		return false
-	case writesRaw(g):
+	case in.writesRawCached(g):
 		return false
 	}
 	for _, p := range g.Params {
@@ -68,6 +73,15 @@ func (in *inliner) libraryEligible(f, g *ir.Func) bool {
 // rawWrites are the intrinsics that write memory through a raw pointer.
 var rawWrites = map[string]bool{"ptr_store": true, "ptr_take": true, "ptr_copy": true, "ptr_store_seq": true,
 	"ptr_store_volatile": true, "ptr_init": true, "ptr_init_ctx": true}
+
+func (in *inliner) writesRawCached(g *ir.Func) bool {
+	if v, ok := in.rawWr[g]; ok {
+		return v
+	}
+	v := writesRaw(g)
+	in.rawWr[g] = v
+	return v
+}
 
 // writesRaw reports a library function that writes through a raw pointer
 // (Vec.push, Vec.pop): left a call, LLVM inlines it with its receiver
@@ -103,7 +117,7 @@ func (in *inliner) inlineLibraryInto(f *ir.Func) {
 			if !in.libraryEligible(f, g) || !accessRetOK(c, g) {
 				continue
 			}
-			if hasLoop(g) && onCycle(b) {
+			if in.hasLoopCached(g) && onCycle(b) {
 				continue
 			}
 			delta := growthOf(c, g)
@@ -112,6 +126,8 @@ func (in *inliner) inlineLibraryInto(f *ir.Func) {
 			}
 			file := b.FileIn(f)
 			spliced := rewrite(f, b, k, c, g)
+			delete(in.loops, f)
+			delete(in.rawWr, f)
 			if !f.Library {
 				// the copy is user code now: its traps and calls report the
 				// user-level call, in the call's file
@@ -134,12 +150,27 @@ func (in *inliner) inlineLibraryInto(f *ir.Func) {
 
 // setPos gives an instruction the position p, when it has one.
 func setPos(x ir.Instr, p ast.Pos) {
-	v := reflect.ValueOf(x)
-	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
-		return
-	}
-	if fv := v.Elem().FieldByName("Pos"); fv.IsValid() && fv.CanSet() && fv.Type() == reflect.TypeOf(p) {
-		fv.Set(reflect.ValueOf(p))
+	switch i := x.(type) {
+	case *ir.Load:
+		i.Pos = p
+	case *ir.Drop:
+		i.Pos = p
+	case *ir.AccessBegin:
+		i.Pos = p
+	case *ir.Call:
+		i.Pos = p
+	case *ir.CheckOverflow:
+		i.Pos = p
+	case *ir.CheckBounds:
+		i.Pos = p
+	case *ir.CheckConv:
+		i.Pos = p
+	case *ir.FuncRef:
+		i.Pos = p
+	case *ir.MakeClosure:
+		i.Pos = p
+	case *ir.Trap:
+		i.Pos = p
 	}
 }
 

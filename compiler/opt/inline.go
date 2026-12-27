@@ -69,8 +69,9 @@ func Inline(mod *ir.Module) {
 	in := &inliner{
 		mod:       mod,
 		recursive: recursiveFuncs(mod, funcs),
-		sizes:     map[*ir.Func]int{},
+		sizes:     make(map[*ir.Func]int, len(funcs)),
 		sites:     callSites(mod, funcs),
+		loops:     make(map[*ir.Func]bool, len(funcs)),
 	}
 	for _, f := range funcs {
 		in.sizes[f] = size(f)
@@ -92,6 +93,17 @@ type inliner struct {
 	recursive map[*ir.Func]bool
 	sizes     map[*ir.Func]int // size as lowered, before the pass
 	sites     map[*ir.Func]int // direct call sites as lowered; -1 when otherwise referenced
+	loops     map[*ir.Func]bool
+	rawWr     map[*ir.Func]bool
+}
+
+func (in *inliner) hasLoopCached(g *ir.Func) bool {
+	if v, ok := in.loops[g]; ok {
+		return v
+	}
+	v := hasLoop(g)
+	in.loops[g] = v
+	return v
 }
 
 // callSites counts each function's direct call sites over the module as
@@ -397,6 +409,7 @@ func callOrder(mod *ir.Module, funcs []*ir.Func) []*ir.Func {
 // each splice right after its call block.
 func (in *inliner) inlineInto(f *ir.Func) {
 	growth := 0
+	curSize := size(f)
 	work := append([]*ir.Block(nil), f.Blocks...)
 	for bi := 0; bi < len(work); bi++ {
 		b := work[bi]
@@ -409,19 +422,21 @@ func (in *inliner) inlineInto(f *ir.Func) {
 			if !in.eligible(f, g) || !accessRetOK(c, g) {
 				continue
 			}
-			if hasLoop(g) && onCycle(b) {
+			if in.hasLoopCached(g) && onCycle(b) {
 				continue // a loop is not nested into the caller's loop by a copy
 			}
 			delta := growthOf(c, g)
-			single := InlineSingleSite && in.sites[g] == 1 && size(f)+delta <= MaxCallerSize
+			single := InlineSingleSite && in.sites[g] == 1 && curSize+delta <= MaxCallerSize
 			if growth+delta > MaxGrowth && !single {
 				return // this site and the ones after it stay calls
 			}
-			before := size(f)
 			work = append(work, rewrite(f, b, k, c, g)...)
-			if size(f)-before != delta {
-				panic(fmt.Sprintf("opt: inline: growth of %s at %d is %d, estimated %d", c.Callee, c.Pos.Start, size(f)-before, delta))
+			delete(in.loops, f)
+			after := size(f)
+			if after-curSize != delta {
+				panic(fmt.Sprintf("opt: inline: growth of %s at %d is %d, estimated %d", c.Callee, c.Pos.Start, after-curSize, delta))
 			}
+			curSize = after
 			if !single {
 				growth += delta
 			}

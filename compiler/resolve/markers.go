@@ -10,7 +10,7 @@ import (
 // ---- marker derivation (spec §5.1, §5.4, §5.5) ----
 
 // IsCopy reports whether t is Copy.
-func IsCopy(t Type) bool { return markerOf(t, markerCopy, map[string]bool{}) }
+func IsCopy(t Type) bool { return markerOf(t, markerCopy, nil) }
 
 // NeedsDrop reports whether destroying a value of t does anything: t is
 // neither Copy nor the unit type. It is what the needs_drop intrinsic
@@ -26,7 +26,7 @@ func IsZeroable(t Type) bool {
 	if !IsCopy(t) {
 		return false
 	}
-	return !containsFunc(t, map[string]bool{})
+	return !containsFunc(t, nil)
 }
 
 func containsFunc(t Type, visiting map[string]bool) bool {
@@ -36,21 +36,44 @@ func containsFunc(t Type, visiting map[string]bool) bool {
 	case *Array:
 		return containsFunc(x.Elem, visiting)
 	case *Named:
-		key := x.String()
-		if visiting[key] || expansionDepth(visiting, x.Decl) > maxExpansion {
+		if len(x.Decl.Fields) == 0 && len(x.Decl.Variants) == 0 {
 			return false
 		}
-		visiting[key] = true
-		defer delete(visiting, key)
 		args := typeArgs(x)
+		var key string
+		if visiting != nil {
+			key = x.String()
+			if visiting[key] || expansionDepth(visiting, x.Decl) > maxExpansion {
+				return false
+			}
+			visiting[key] = true
+			defer delete(visiting, key)
+		}
+		checkField := func(ft Type) bool {
+			if len(args) > 0 {
+				ft = Subst(ft, args)
+			}
+			switch ft.(type) {
+			case *Func:
+				return true
+			case *Prim, *Unit, *Bad, *RawPtr, *TypeParamType:
+				return false
+			}
+			if visiting == nil {
+				key = x.String()
+				visiting = map[string]bool{key: true}
+				defer delete(visiting, key)
+			}
+			return containsFunc(ft, visiting)
+		}
 		for _, f := range x.Decl.Fields {
-			if containsFunc(Subst(f.Type, args), visiting) {
+			if checkField(f.Type) {
 				return true
 			}
 		}
 		for _, v := range x.Decl.Variants {
 			for _, f := range v.Fields {
-				if containsFunc(Subst(f.Type, args), visiting) {
+				if checkField(f.Type) {
 					return true
 				}
 			}
@@ -60,16 +83,16 @@ func containsFunc(t Type, visiting map[string]bool) bool {
 }
 
 // IsSend reports whether t is Send.
-func IsSend(t Type) bool { return markerOf(t, markerSend, map[string]bool{}) }
+func IsSend(t Type) bool { return markerOf(t, markerSend, nil) }
 
 // IsShare reports whether t is Share.
-func IsShare(t Type) bool { return markerOf(t, markerShare, map[string]bool{}) }
+func IsShare(t Type) bool { return markerOf(t, markerShare, nil) }
 
 // IsInterior reports whether t is Interior.
-func IsInterior(t Type) bool { return markerOf(t, markerInterior, map[string]bool{}) }
+func IsInterior(t Type) bool { return markerOf(t, markerInterior, nil) }
 
 // HasDestructor reports whether t or any field type has a destructor.
-func HasDestructor(t Type) bool { return markerOf(t, markerDestructor, map[string]bool{}) }
+func HasDestructor(t Type) bool { return markerOf(t, markerDestructor, nil) }
 
 type marker int
 
@@ -151,7 +174,6 @@ func markerOf(t Type, mk marker, visiting map[string]bool) bool {
 
 func namedMarker(n *Named, mk marker, visiting map[string]bool) bool {
 	d := n.Decl
-	key := n.String()
 	arg := func(i int) Type {
 		if i < len(n.Args) {
 			return n.Args[i]
@@ -159,58 +181,60 @@ func namedMarker(n *Named, mk marker, visiting map[string]bool) bool {
 		return &Bad{}
 	}
 	// Special library rules (spec §5.5): Shared/Mutex/Atomic.
-	switch d.Module + "." + d.Name {
-	case "core.Shared":
-		switch mk {
-		case markerShare:
-			return markerOf(arg(0), markerShare, visiting)
-		case markerSend:
-			return markerOf(arg(0), markerSend, visiting) && markerOf(arg(0), markerShare, visiting)
-		case markerInterior:
-			return true
-		case markerCopy:
-			return false
+	if d.Module == "core" {
+		switch d.Name {
+		case "Shared":
+			switch mk {
+			case markerShare:
+				return markerOf(arg(0), markerShare, visiting)
+			case markerSend:
+				return markerOf(arg(0), markerSend, visiting) && markerOf(arg(0), markerShare, visiting)
+			case markerInterior:
+				return true
+			case markerCopy:
+				return false
+			}
+		case "Mutex":
+			switch mk {
+			case markerShare, markerSend:
+				return markerOf(arg(0), markerSend, visiting)
+			case markerInterior:
+				return true
+			case markerCopy:
+				return false
+			}
+		case "Atomic", "Condvar":
+			switch mk {
+			case markerShare, markerSend, markerInterior:
+				return true
+			case markerCopy:
+				return false
+			}
+		case "Box", "Vec", "Pool", "Arena":
+			// the containers own their elements through a raw pointer: their
+			// Send, Share and Interior markers are the element's (a RawPtr field
+			// alone would make them neither Send nor Share)
+			switch mk {
+			case markerSend, markerShare, markerInterior:
+				return markerOf(arg(0), mk, visiting)
+			case markerCopy:
+				return false
+			}
+		case "BoxIn", "VecIn", "ArenaIn", "PoolIn":
+			// the same, and they hold their allocator inline: Send and Share
+			// hold iff both the element and the allocator have them, Interior
+			// iff either has it, as for a field (specs/alloc-containers §2,
+			// specs/alloc-containers-more)
+			switch mk {
+			case markerSend, markerShare:
+				return markerOf(arg(0), mk, visiting) && markerOf(arg(1), mk, visiting)
+			case markerInterior:
+				return markerOf(arg(0), mk, visiting) || markerOf(arg(1), mk, visiting)
+			case markerCopy:
+				return false
+			}
 		}
-	case "core.Mutex":
-		switch mk {
-		case markerShare, markerSend:
-			return markerOf(arg(0), markerSend, visiting)
-		case markerInterior:
-			return true
-		case markerCopy:
-			return false
-		}
-	case "core.Atomic", "core.Condvar":
-		switch mk {
-		case markerShare, markerSend, markerInterior:
-			return true
-		case markerCopy:
-			return false
-		}
-	case "core.Box", "core.Vec", "core.Pool", "core.Arena":
-		// the containers own their elements through a raw pointer: their
-		// Send, Share and Interior markers are the element's (a RawPtr field
-		// alone would make them neither Send nor Share)
-		switch mk {
-		case markerSend, markerShare, markerInterior:
-			return markerOf(arg(0), mk, visiting)
-		case markerCopy:
-			return false
-		}
-	case "core.BoxIn", "core.VecIn", "core.ArenaIn", "core.PoolIn":
-		// the same, and they hold their allocator inline: Send and Share
-		// hold iff both the element and the allocator have them, Interior
-		// iff either has it, as for a field (specs/alloc-containers §2,
-		// specs/alloc-containers-more)
-		switch mk {
-		case markerSend, markerShare:
-			return markerOf(arg(0), mk, visiting) && markerOf(arg(1), mk, visiting)
-		case markerInterior:
-			return markerOf(arg(0), mk, visiting) || markerOf(arg(1), mk, visiting)
-		case markerCopy:
-			return false
-		}
-	case "map.MapIn":
+	} else if d.Module == "map" && d.Name == "MapIn" {
 		// keys and values out of line, the allocator inline: Send and Share
 		// iff the key, the value and the allocator all have them, Interior
 		// iff any has it (specs/map-in)
@@ -248,32 +272,59 @@ func namedMarker(n *Named, mk marker, visiting map[string]bool) bool {
 			return true
 		}
 	}
-	if visiting[key] || expansionDepth(visiting, d) > maxExpansion {
-		// a cycle through this instantiation, or an expanding recursive
-		// instantiation (A[T] containing A[Option[T]]): assume the universal
-		// markers hold and the existential ones do not. Expanding recursion is
-		// rejected at declaration time from Phase 1 (TYPE_RECURSIVE_EXPANSION).
+	if len(d.Fields) == 0 && len(d.Variants) == 0 {
 		return !mk.existential()
 	}
-	visiting[key] = true
-	defer delete(visiting, key)
-	args := typeArgs(n)
-	check := func(ft Type) bool { return markerOf(Subst(ft, args), mk, visiting) }
-	var fields []*FieldDecl
-	fields = append(fields, d.Fields...)
-	for _, v := range d.Variants {
-		fields = append(fields, v.Fields...)
+	var key string
+	if visiting != nil {
+		key = n.String()
+		if visiting[key] || expansionDepth(visiting, d) > maxExpansion {
+			// a cycle through this instantiation, or an expanding recursive
+			// instantiation (A[T] containing A[Option[T]]): assume the universal
+			// markers hold and the existential ones do not. Expanding recursion is
+			// rejected at declaration time from Phase 1 (TYPE_RECURSIVE_EXPANSION).
+			return !mk.existential()
+		}
+		visiting[key] = true
+		defer delete(visiting, key)
 	}
-	for _, f := range fields {
-		r := check(f.Type)
-		if mk.existential() && r {
+	args := typeArgs(n)
+	exist := mk.existential()
+	checkField := func(ft Type) bool {
+		if len(args) > 0 {
+			ft = Subst(ft, args)
+		}
+		switch ft.(type) {
+		case *Named, *Array, *Slice:
+			if visiting == nil {
+				key = n.String()
+				visiting = map[string]bool{key: true}
+				defer delete(visiting, key)
+			}
+		}
+		return markerOf(ft, mk, visiting)
+	}
+	for _, f := range d.Fields {
+		r := checkField(f.Type)
+		if exist && r {
 			return true
 		}
-		if !mk.existential() && !r {
+		if !exist && !r {
 			return false
 		}
 	}
-	return !mk.existential()
+	for _, v := range d.Variants {
+		for _, f := range v.Fields {
+			r := checkField(f.Type)
+			if exist && r {
+				return true
+			}
+			if !exist && !r {
+				return false
+			}
+		}
+	}
+	return !exist
 }
 
 // assertHolds reports whether an instantiation satisfies a marker

@@ -81,7 +81,7 @@ func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 		}
 		_, ft := resolve.FieldType(n, el.Name)
 		r := fe.next("t")
-		fe.emit("%s = getelementptr %s, ptr %s, i32 0, i32 %d", r, fe.e.namedType(n), cur.ptr, el.Field)
+		fe.emit("%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d", r, fe.e.namedType(n), cur.ptr, el.Field)
 		al := cur.align
 		if n.Decl.Packed {
 			al = 1
@@ -97,7 +97,7 @@ func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 		offs := layout.VariantLayout(n, vd)
 		fts := resolve.VariantFieldTypes(n, vd)
 		r := fe.next("t")
-		fe.emit("%s = getelementptr i8, ptr %s, i64 %d", r, cur.ptr, offs[el.Field])
+		fe.emit("%s = getelementptr inbounds i8, ptr %s, i64 %d", r, cur.ptr, offs[el.Field])
 		return pl{ptr: r, ty: fts[el.Field]}
 	case ir.PathIndex:
 		idx := fe.v(el.Index)
@@ -105,7 +105,7 @@ func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 			base := fe.next("t")
 			fe.emit("%s = extractvalue { ptr, i64 } %s, 0", base, cur.ptr)
 			r := fe.next("t")
-			fe.emit("%s = getelementptr %s, ptr %s, i64 %s", r, fe.e.mty(cur.elem), base, idx)
+			fe.emit("%s = getelementptr inbounds %s, ptr %s, i64 %s", r, fe.e.mty(cur.elem), base, idx)
 			return pl{ptr: r, ty: cur.elem}
 		}
 		arr, ok := cur.ty.(*resolve.Array)
@@ -114,7 +114,7 @@ func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 			return cur
 		}
 		r := fe.next("t")
-		fe.emit("%s = getelementptr %s, ptr %s, i64 0, i64 %s", r, fe.e.lty(arr), cur.ptr, idx)
+		fe.emit("%s = getelementptr inbounds %s, ptr %s, i64 0, i64 %s", r, fe.e.lty(arr), cur.ptr, idx)
 		return pl{ptr: r, ty: arr.Elem}
 	case ir.PathSlice:
 		lo, hi := fe.v(el.Lo), fe.v(el.Hi)
@@ -133,7 +133,7 @@ func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 			base, elem = cur.ptr, arr.Elem
 		}
 		p := fe.next("t")
-		fe.emit("%s = getelementptr %s, ptr %s, i64 %s", p, fe.e.mty(elem), base, lo)
+		fe.emit("%s = getelementptr inbounds %s, ptr %s, i64 %s", p, fe.e.mty(elem), base, lo)
 		ln := fe.next("t")
 		fe.emit("%s = sub i64 %s, %s", ln, hi, lo)
 		s1 := fe.next("t")
@@ -363,6 +363,20 @@ func (fe *fnEmit) instr(in ir.Instr) {
 	case *ir.MakeStruct:
 		n := i.Dst.Type.(*resolve.Named)
 		ty := e.namedType(n)
+		if isLarge(i.Dst.Type) {
+			tmp := fe.alloca(ty)
+			for k, f := range i.Fields {
+				p := fe.next("t")
+				fe.emit("%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d", p, ty, tmp, k)
+				if n.Decl.Packed {
+					fe.align = 1
+				}
+				fe.storeValue(f, p)
+				fe.align = 0
+			}
+			fe.addrs[i.Dst] = tmp
+			return
+		}
 		cur := "zeroinitializer"
 		args := typeArgs(n)
 		for k, f := range i.Fields {
@@ -383,6 +397,16 @@ func (fe *fnEmit) instr(in ir.Instr) {
 	case *ir.MakeArray:
 		arr := i.Dst.Type.(*resolve.Array)
 		ty := e.lty(arr)
+		if isLarge(i.Dst.Type) {
+			tmp := fe.alloca(ty)
+			for k, el := range i.Elems {
+				p := fe.next("t")
+				fe.emit("%s = getelementptr inbounds %s, ptr %s, i64 0, i64 %d", p, ty, tmp, k)
+				fe.storeValue(el, p)
+			}
+			fe.addrs[i.Dst] = tmp
+			return
+		}
 		cur := "zeroinitializer"
 		for k, el := range i.Elems {
 			val := fe.v(el)
@@ -515,7 +539,11 @@ func (fe *fnEmit) makeUnion(i *ir.MakeUnion) {
 	ty := fe.e.namedType(n)
 	li := layout.Of(n)
 	tmp := fe.alloca(ty)
-	fe.emit("store %s zeroinitializer, ptr %s", ty, tmp)
+	if isLarge(i.Dst.Type) {
+		fe.zeroTo(tmp, li.Size)
+	} else {
+		fe.emit("store %s zeroinitializer, ptr %s", ty, tmp)
+	}
 	tagTy := "i8"
 	if li.TagSize == 2 {
 		tagTy = "i16"

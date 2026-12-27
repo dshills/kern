@@ -5,13 +5,84 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/diag"
+	"github.com/dshills/kern/compiler/lexer"
 	"github.com/dshills/kern/compiler/parser"
 	"github.com/dshills/kern/compiler/source"
 	"github.com/dshills/kern/std"
 )
+
+type cachedStdLex struct {
+	file *source.File
+	toks []lexer.Token
+}
+
+var (
+	preludeDebugOnce   sync.Once
+	preludeDebugCache  cachedStdLex
+	preludeRelOnce     sync.Once
+	preludeRelCache    cachedStdLex
+	stdLexCache        sync.Map // string -> *cachedStdLex
+)
+
+func cachedPrelude(release bool) *cachedStdLex {
+	build := func(rel bool) cachedStdLex {
+		b, err := std.Read("core")
+		if err != nil {
+			panic("prelude missing: " + err.Error())
+		}
+		drop := []byte("//@release")
+		if rel {
+			drop = []byte("//@debug")
+		}
+		lines := bytes.SplitAfter(b, []byte("\n"))
+		for _, ln := range lines {
+			if bytes.HasSuffix(bytes.TrimRight(ln, "\r\n"), drop) {
+				for i := range bytes.TrimRight(ln, "\r\n") {
+					ln[i] = ' '
+				}
+			}
+		}
+		joined := bytes.Join(lines, nil)
+		toks, lerrs := lexer.Lex(joined)
+		if len(lerrs) > 0 {
+			panic("prelude does not lex: " + lerrs[0].Msg)
+		}
+		return cachedStdLex{
+			file: &source.File{Name: "std/core.kern", Bytes: joined},
+			toks: toks,
+		}
+	}
+	if release {
+		preludeRelOnce.Do(func() { preludeRelCache = build(true) })
+		return &preludeRelCache
+	}
+	preludeDebugOnce.Do(func() { preludeDebugCache = build(false) })
+	return &preludeDebugCache
+}
+
+func cachedStd(name string) (*cachedStdLex, bool) {
+	if v, ok := stdLexCache.Load(name); ok {
+		return v.(*cachedStdLex), true
+	}
+	b, ok := StdSource(name)
+	if !ok {
+		return nil, false
+	}
+	toks, lerrs := lexer.Lex(b)
+	if len(lerrs) > 0 {
+		panic("std/" + name + " does not lex: " + lerrs[0].Msg)
+	}
+	entry := &cachedStdLex{
+		file: &source.File{Name: "std/" + name + ".kern", Bytes: b},
+		toks: toks,
+	}
+	actual, _ := stdLexCache.LoadOrStore(name, entry)
+	return actual.(*cachedStdLex), true
+}
 
 // StdModules are the embedded standard-library modules beyond the prelude,
 // loaded when a file imports "std/<name>" (spec/types.md §1).
@@ -30,7 +101,7 @@ func (r *resolver) loadStd(name string, stack map[string]bool) *Module {
 	if m, ok := r.prog.Modules[name]; ok {
 		return m
 	}
-	b, ok := StdSource(name)
+	entry, ok := cachedStd(name)
 	if !ok || stack[name] {
 		return nil
 	}
@@ -38,7 +109,7 @@ func (r *resolver) loadStd(name string, stack map[string]bool) *Module {
 	af := r.stdFiles[name]
 	if af == nil {
 		var ds []diag.Diagnostic
-		af, ds = parser.ParseWith(&source.File{Name: "std/" + name + ".kern", Bytes: b}, parser.Options{AllowBodyless: true})
+		af, ds = parser.ParseTokens(entry.file, entry.toks, parser.Options{AllowBodyless: true})
 		if len(ds) > 0 {
 			panic("std/" + name + " does not parse: " + ds[0].Message)
 		}
@@ -275,11 +346,11 @@ func (r *resolver) countTypeNames(user map[string][]*ast.File) {
 		if _, done := r.stdFiles[name]; done {
 			return
 		}
-		b, ok := StdSource(name)
+		entry, ok := cachedStd(name)
 		if !ok {
 			return
 		}
-		af, ds := parser.ParseWith(&source.File{Name: "std/" + name + ".kern", Bytes: b}, parser.Options{AllowBodyless: true})
+		af, ds := parser.ParseTokens(entry.file, entry.toks, parser.Options{AllowBodyless: true})
 		if len(ds) > 0 {
 			panic("std/" + name + " does not parse: " + ds[0].Message)
 		}
@@ -360,28 +431,12 @@ func PreludeSource() []byte { return Prelude(false) }
 // builds alone, spec §5.6); the other mode's lines become spaces, so every
 // offset, and with it every span, is the same in both texts.
 func Prelude(release bool) []byte {
-	b, err := std.Read("core")
-	if err != nil {
-		panic("prelude missing: " + err.Error())
-	}
-	drop := []byte("//@release")
-	if release {
-		drop = []byte("//@debug")
-	}
-	lines := bytes.SplitAfter(b, []byte("\n"))
-	for _, ln := range lines {
-		if bytes.HasSuffix(bytes.TrimRight(ln, "\r\n"), drop) {
-			for i := range bytes.TrimRight(ln, "\r\n") {
-				ln[i] = ' '
-			}
-		}
-	}
-	return bytes.Join(lines, nil)
+	return bytes.Clone(cachedPrelude(release).file.Bytes)
 }
 
 func (r *resolver) loadPrelude(release bool) *Module {
-	f := &source.File{Name: "std/core.kern", Bytes: Prelude(release)}
-	af, ds := parser.ParseWith(f, parser.Options{AllowBodyless: true})
+	p := cachedPrelude(release)
+	af, ds := parser.ParseTokens(p.file, p.toks, parser.Options{AllowBodyless: true})
 	if len(ds) > 0 {
 		panic("prelude does not parse: " + ds[0].Message)
 	}

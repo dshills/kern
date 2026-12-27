@@ -449,13 +449,21 @@ func (fe *fnEmit) storeValue(src *ir.Value, ptr string) {
 func (fe *fnEmit) local(l *ir.Local) string { return fmt.Sprintf("%%l%d", l.ID) }
 
 func (fe *fnEmit) emit(format string, args ...any) {
+	if fe.dbgLoc == "" {
+		fe.body.WriteString("  ")
+		fmt.Fprintf(&fe.body, format, args...)
+		fe.body.WriteByte('\n')
+		return
+	}
 	line := fmt.Sprintf(format, args...)
 	// instructions of a function with debug info carry their location;
 	// labels and terminators of trap blocks are left alone
-	if fe.dbgLoc != "" && !strings.HasSuffix(line, ":") && !strings.HasPrefix(line, "unreachable") && !strings.HasPrefix(line, "%dead") {
+	if !strings.HasSuffix(line, ":") && !strings.HasPrefix(line, "unreachable") && !strings.HasPrefix(line, "%dead") {
 		line += ", !dbg " + fe.dbgLoc
 	}
-	fmt.Fprintf(&fe.body, "  %s\n", line)
+	fe.body.WriteString("  ")
+	fe.body.WriteString(line)
+	fe.body.WriteByte('\n')
 }
 
 // alloca reserves entry-block storage and returns its pointer register.
@@ -977,6 +985,9 @@ func kernTextSection(triple string) string {
 }
 
 func paramIndex(f *ir.Func, l *ir.Local) int {
+	if l.ID >= 0 && l.ID < len(f.Params) && f.Params[l.ID] == l {
+		return l.ID
+	}
 	for i, p := range f.Params {
 		if p == l {
 			return i

@@ -25,6 +25,13 @@ func ParseWith(f *source.File, opts Options) (file *ast.File, ds []diag.Diagnost
 	if len(ds) > 0 {
 		return nil, ds
 	}
+	return ParseTokens(f, toks, opts)
+}
+
+// ParseTokens parses a pre-lexed token stream with options. The caller must
+// pass a slice whose lexical errors have already been checked and must not
+// mutate the slice while parsing.
+func ParseTokens(f *source.File, toks []lexer.Token, opts Options) (file *ast.File, ds []diag.Diagnostic) {
 	p := &parser{file: f, toks: toks, opts: opts}
 	defer func() {
 		if r := recover(); r != nil {

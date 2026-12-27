@@ -503,7 +503,10 @@ func ffiType(t Type) bool {
 
 // typeArgs maps a Named's declaration parameters to its arguments.
 func typeArgs(n *Named) map[string]Type {
-	m := map[string]Type{}
+	if len(n.Decl.TypeParams) == 0 || len(n.Args) == 0 {
+		return nil
+	}
+	m := make(map[string]Type, len(n.Decl.TypeParams))
 	for i, tp := range n.Decl.TypeParams {
 		if i < len(n.Args) {
 			m[tp.Name] = n.Args[i]

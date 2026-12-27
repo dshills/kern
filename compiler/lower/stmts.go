@@ -262,6 +262,7 @@ func (fl *fnLower) match(s *ast.Match) {
 	head := fl.cur
 	fl.terminate(sw)
 	outVar := fl.outArgOf(s.Subject)
+	joinHasPred := false
 	for _, arm := range s.Arms {
 		blk := fl.newBlock("arm")
 		fl.cur = blk
@@ -329,6 +330,7 @@ func (fl *fnLower) match(s *ast.Match) {
 		if fl.cur != nil {
 			fl.exit(fl.l.info.Drops[arm], len(fl.frames)-1)
 			fl.terminate(&ir.Br{Target: join})
+			joinHasPred = true
 		}
 		fl.popFrame()
 	}
@@ -340,38 +342,13 @@ func (fl *fnLower) match(s *ast.Match) {
 	}
 	_ = head
 	fl.cur = join
-	if noPredecessors(fl.f, join) {
+	if !joinHasPred {
 		fl.popFrame()
 		fl.terminate(&ir.Unreachable{})
 		return
 	}
 	fl.exit(nil, len(fl.frames)-1)
 	fl.popFrame()
-}
-
-func noPredecessors(f *ir.Func, b *ir.Block) bool {
-	for _, blk := range f.Blocks {
-		switch t := blk.Term.(type) {
-		case *ir.Br:
-			if t.Target == b {
-				return false
-			}
-		case *ir.CondBr:
-			if t.Then == b || t.Else == b {
-				return false
-			}
-		case *ir.Switch:
-			if t.Default == b {
-				return false
-			}
-			for _, c := range t.Cases {
-				if c == b {
-					return false
-				}
-			}
-		}
-	}
-	return true
 }
 
 func (fl *fnLower) outArgOf(e ast.Expr) *resolve.Symbol {
@@ -618,6 +595,7 @@ func (fl *fnLower) ifStmt(s *ast.If) {
 	then := fl.newBlock("if.then")
 	join := fl.newBlock("if.join")
 	els := join
+	joinHasPred := s.Else == nil
 	if s.Else != nil {
 		els = fl.newBlock("if.else")
 	}
@@ -626,6 +604,7 @@ func (fl *fnLower) ifStmt(s *ast.If) {
 	fl.block(s.Then)
 	if fl.cur != nil {
 		fl.terminate(&ir.Br{Target: join})
+		joinHasPred = true
 	}
 	if s.Else != nil {
 		fl.cur = els
@@ -637,10 +616,11 @@ func (fl *fnLower) ifStmt(s *ast.If) {
 		}
 		if fl.cur != nil {
 			fl.terminate(&ir.Br{Target: join})
+			joinHasPred = true
 		}
 	}
 	fl.cur = join
-	if noPredecessors(fl.f, join) {
+	if !joinHasPred {
 		fl.terminate(&ir.Unreachable{})
 	}
 }

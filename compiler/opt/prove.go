@@ -71,7 +71,7 @@ func prove(f *ir.Func) {
 	if f.Entry == nil {
 		return
 	}
-	p := &prover{f: f, def: make([]ir.Instr, f.NumValues), gequiv: map[*ir.Value]*ir.Value{}, edits: map[*ir.Local]bool{}, accessed: map[*ir.Local]bool{}, alias: map[*ir.Value][]*ir.Value{}, clen: map[*ir.Value]uint64{}, single: map[*ir.Local]*ir.Value{}, alens: map[string]*ir.Value{}, reborrow: map[*ir.Value]ir.Place{}, closureCaps: map[*ir.Value][]*ir.Value{}, constLens: map[uint64]*ir.Value{}, ubVals: map[uint64]*ir.Value{}, ubOf: map[*ir.Value]uint64{}, loadUb: map[*ir.Value]uint64{}}
+	p := &prover{f: f, def: make([]ir.Instr, f.NumValues), gequiv: map[*ir.Value]*ir.Value{}, edits: map[*ir.Local]bool{}, accessed: map[*ir.Local]bool{}, alias: map[*ir.Value][]*ir.Value{}, clen: map[*ir.Value]uint64{}, single: map[*ir.Local]*ir.Value{}, alens: map[string]*ir.Value{}, reborrow: map[*ir.Value]ir.Place{}, closureCaps: map[*ir.Value][]*ir.Value{}, constLens: map[uint64]*ir.Value{}, constLenOf: map[*ir.Value]uint64{}, ubVals: map[uint64]*ir.Value{}, ubOf: map[*ir.Value]uint64{}, loadUb: map[*ir.Value]uint64{}}
 	stores := map[*ir.Local]int{}
 	unstable := map[*ir.Local]bool{}
 	for _, b := range f.Blocks {
@@ -268,6 +268,7 @@ type prover struct {
 	// that receives the closure may write through them
 	closureCaps map[*ir.Value][]*ir.Value
 	constLens   map[uint64]*ir.Value // one synthetic length value per array length (never in the IR)
+	constLenOf  map[*ir.Value]uint64 // reverse map of constLens for O(1) classLen lookups
 	// upper bounds kept on places (specs/prove-bounds): a place's bound is
 	// stored in the locals map under its key prefixed by ubPrefix, as the
 	// synthetic value of that constant, so that it is forgotten, met
@@ -1021,10 +1022,8 @@ func (p *prover) classLen(s *facts, ln *ir.Value) (uint64, bool) {
 		}
 		if m.ID < 0 {
 			// a synthetic constant-length value
-			for n, cv := range p.constLens {
-				if cv == m && (!found || n < best) {
-					best, found = n, true
-				}
+			if n, ok := p.constLenOf[m]; ok && (!found || n < best) {
+				best, found = n, true
 			}
 		}
 	}
@@ -1053,6 +1052,7 @@ func (p *prover) constLen(n uint64) *ir.Value {
 	}
 	v := &ir.Value{ID: -1 - len(p.constLens), Type: &resolve.Prim{Name: "usize"}}
 	p.constLens[n] = v
+	p.constLenOf[v] = n
 	return v
 }
 
