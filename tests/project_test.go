@@ -24,7 +24,7 @@ func TestModuleNotFound(t *testing.T) {
 	if len(r.Diags) != 1 || r.Diags[0].Code != "MODULE_NOT_FOUND" || r.Diags[0].File != "app.kern" {
 		t.Fatalf("reject: want one MODULE_NOT_FOUND in app.kern, got %v", r.Diags)
 	}
-	if sp := r.Diags[0].Span; string(src[sp.Start:sp.End]) != `import "lib"` {
+	if sp := r.Diags[0].Span; src[sp.Start:sp.End] != `import "lib"` {
 		t.Errorf("reject: span %v is %q, want the import declaration", sp, src[sp.Start:sp.End])
 	}
 	// the accepting twin: the module exists, and the program checks clean

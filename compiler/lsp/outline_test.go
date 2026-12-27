@@ -107,7 +107,7 @@ func TestDocumentSymbols(t *testing.T) {
 	}
 	// a contract and a comment that mention the name come first
 	contracted := "module app\ncontract { requires \"pair is positive\" }\nfunc pair(a: u64) -> u64 { // pair\n    return a\n}\n"
-	if sel := nameIn([]byte(contracted), ast.Pos{Start: 11, End: len(contracted)}, "pair"); string(contracted[sel.Start:sel.End]) != "pair" || sel.Start != strings.Index(contracted, "pair(") {
+	if sel := nameIn([]byte(contracted), ast.Pos{Start: 11, End: len(contracted)}, "pair"); contracted[sel.Start:sel.End] != "pair" || sel.Start != strings.Index(contracted, "pair(") {
 		t.Errorf("nameIn selected %d..%d, want the declaration's pair at %d", sel.Start, sel.End, strings.Index(contracted, "pair("))
 	}
 	if impl := got[7]; impl.SelectionRange.Start != pos(outlineSrc, "Point {\n    func area", 0, 0) {

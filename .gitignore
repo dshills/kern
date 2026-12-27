@@ -2,3 +2,8 @@
 /harness
 /kern
 /dist/
+/bench/.build/
+
+# local tooling and OS artifacts
+.DS_Store
+.claude/worktrees/
