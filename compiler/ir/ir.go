@@ -501,12 +501,13 @@ func (*Switch) term()      {}
 func (*Ret) term()         {}
 func (*Unreachable) term() {}
 
-// ColdLibrary names the prelude functions that are the containers' growth
-// and allocation paths (std/core.kern): they run once per doubling or per
-// object, so the backend emits them noinline cold, which keeps the hot
-// operations around them (push, alloc) small enough to inline into their
-// callers, and the library inliner leaves them calls.
+// ColdLibrary names the prelude container growth paths (std/core.kern):
+// they run once per doubling, so the backend emits them noinline cold,
+// which keeps the hot operations around them (push, alloc) small enough
+// to inline into their callers, and the library inliner leaves them calls.
+// Note: core.heap_* helpers are intentionally omitted here (they are small
+// wrappers around SystemAllocator and marking them cold alters codegen on
+// every allocation caller; see docs/reports/perf-review.md §4.7).
 var ColdLibrary = map[string]bool{
-	"heap_alloc": true, "heap_try_alloc": true, "heap_realloc": true, "heap_try_realloc": true, "heap_free": true,
 	"Vec.grow": true, "Vec.reserve": true, "Pool.grow": true, "Arena.grow": true,
 }

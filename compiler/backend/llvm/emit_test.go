@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/backend/llvm"
 	"github.com/dshills/kern/compiler/check"
 	"github.com/dshills/kern/compiler/ir"
@@ -377,7 +378,7 @@ func TestEmitFunctionMarkers(t *testing.T) {
 	// carries a marker with an entry of its own, the third, and its call
 	// is an ordinary one; the C-level entry hands over the table and
 	// follows the startup contract (specs/runtime/PLAN.md)
-	if !strings.Contains(text, "define internal i32 @kern.entry() "+sec+"2 } {\nentry:\n  %r = call i32 @\"t.main\"()\n") || !strings.Contains(text, "call void @kern_set_fn_locs(ptr @kern.fn_locs, i64 3)") {
+	if !strings.Contains(text, "define internal i32 @kern.entry() #0 "+sec+"2 } {\nentry:\n  %r = call i32 @\"t.main\"()\n") || !strings.Contains(text, "call void @kern_set_fn_locs(ptr @kern.fn_locs, i64 3)") {
 		t.Errorf("the entry thunk must carry the third marker and call main, and the entry hand over the table\n%s", text)
 	}
 	// the line table of the one source file: its seven line starts, the
@@ -385,7 +386,7 @@ func TestEmitFunctionMarkers(t *testing.T) {
 	if !strings.Contains(text, "call void @kern_set_lines(ptr @kern.files, i64 1)") || !regexp.MustCompile(`@kern\.lines\.0 = private constant \[8 x i32\] \[i32 0, i32 9, `).MatchString(text) || !strings.Contains(text, fmt.Sprintf("i64 8, i64 %d }", len(src))) {
 		t.Errorf("no line table for the source file\n%s", text)
 	}
-	if !strings.Contains(text, "define i32 @main(i32 %argc, ptr %argv) {") || !strings.Contains(text, "call void @kern_start(ptr @kern_rt_abi_3)\n  %s = call i32 @kern_run_main(ptr @kern.entry)\n  ret i32 %s") {
+	if !strings.Contains(text, "define i32 @main(i32 %argc, ptr %argv) #0 {") || !strings.Contains(text, "call void @kern_start(ptr @kern_rt_abi_3)\n  %s = call i32 @kern_run_main(ptr @kern.entry)\n  ret i32 %s") {
 		t.Errorf("the entry does not follow the startup contract\n%s", text)
 	}
 	table := regexp.MustCompile(`@kern\.fn_locs = private constant \[3 x \{ i64, i64, ptr, ptr \}\] \[(.*)\]`).FindStringSubmatch(text)
@@ -409,5 +410,91 @@ func TestEmitFunctionMarkers(t *testing.T) {
 	free, errs := llvm.EmitWith(lowerSrc(), llvm.Options{Triple: "x86_64-unknown-none", Freestanding: true, StackCheck: true})
 	if len(errs) > 0 || strings.Contains(free, "prefix") || strings.Contains(free, "kern_set_fn_locs") || !strings.Contains(free, "call void @kern_set_lines(ptr @kern.files, i64 1)") {
 		t.Errorf("a freestanding build carries no marker (errs %v)", errs)
+	}
+}
+
+// Every hosted function definition—entry thunks, @main, spawn thunks,
+// equality glue, drop glue, function-value adapters and extern wrappers—must
+// carry attribute group #0 so frame pointers, stack probes and sanitizer
+// attributes apply everywhere (including an inlined main).
+func TestAllDefinesCarryAttrGroup(t *testing.T) {
+	src := `module t
+struct Big {
+    a0: u64; a1: u64; a2: u64; a3: u64; a4: u64; a5: u64; a6: u64; a7: u64
+    a8: u64; a9: u64; a10: u64; a11: u64; a12: u64; a13: u64; a14: u64; a15: u64
+    a16: u64
+}
+struct Boxed nocopy { v: Vec[u64] }
+extern "C" func c_id(b: Big) -> Big
+func worker(n: u64) -> u64 { return n + 1u64 }
+func apply(f: func(Big) -> Big, b: Big) -> Big { return f(b) }
+func run_check(f: func(bool), v: bool) { f(v) }
+contract { requires "c_id is linked" }
+func use_extern(b: Big) -> Big {
+    unsafe {
+        fn := c_id
+        return apply(fn, b)
+    }
+}
+func spawn_it(n: u64) -> Result[u64, SpawnErr] {
+    th := thread.spawn(worker, n)?
+    return Ok(th.join())
+}
+func main() -> i32 {
+    a := Big { a0: 0u64, a1: 0u64, a2: 0u64, a3: 0u64, a4: 0u64, a5: 0u64, a6: 0u64, a7: 0u64, a8: 0u64, a9: 0u64, a10: 0u64, a11: 0u64, a12: 0u64, a13: 0u64, a14: 0u64, a15: 0u64, a16: 0u64 }
+    b := a
+    same := a == b
+    bx := Boxed { v: Vec[u64].new() }
+    bx.v.push(1u64)
+    run_check(expect, same)
+    c := use_extern(a)
+    match spawn_it(c.a0) {
+        Ok(r) => { if r == 0u64 { return 2i32 } }
+        Err(e) => { }
+    }
+    if same { return 0i32 }
+    return 1i32
+}
+`
+	text := emit(t, src)
+	seen := 0
+	for _, line := range strings.Split(text, "\n") {
+		if !strings.HasPrefix(line, "define ") {
+			continue
+		}
+		seen++
+		if !strings.Contains(line, " #0") {
+			t.Errorf("definition lacks #0 attribute group: %s", line)
+		}
+	}
+	if seen < 8 {
+		t.Fatalf("expected synthetic and user definitions, saw only %d", seen)
+	}
+	for _, want := range []string{"@kern.entry()", "@main(", "@kern.thunk", `"drop.`, `"eq.`, `"core.expect.fnptr"`, `"t.c_id.fnptr"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("expected %s definition in emitted IR", want)
+		}
+	}
+	// test-mode definitions (@main and @kern.test0) must carry #0 too
+	tf := &source.File{Name: "t_test.kern", Bytes: []byte("module t\nfunc test_ok() { expect(true) }\n")}
+	tprog := resolve.Resolve([]*source.File{tf})
+	if ds := check.Check(tprog); len(tprog.Diags)+len(ds) > 0 {
+		t.Fatalf("test-mode check failed")
+	}
+	tmod, tds := lower.LowerWith(tprog, lower.Options{Tests: []*ast.FuncDecl{tprog.Main.Funcs["test_ok"].AST}})
+	if len(tds) > 0 {
+		t.Fatalf("test-mode lower: %s", tds[0].Message)
+	}
+	ttext, terrs := llvm.Emit(tmod, "aarch64-apple-macosx")
+	if len(terrs) > 0 {
+		t.Fatalf("test-mode emit: %v", terrs)
+	}
+	for _, line := range strings.Split(ttext, "\n") {
+		if strings.HasPrefix(line, "define ") && !strings.Contains(line, " #0") {
+			t.Errorf("test-mode definition lacks #0 attribute group: %s", line)
+		}
+	}
+	if !strings.Contains(ttext, "define internal i32 @kern.test0() #0") || !strings.Contains(ttext, "define i32 @main(i32 %argc, ptr %argv) #0") {
+		t.Errorf("expected @main and @kern.test0 with #0 in test-mode IR")
 	}
 }

@@ -24,7 +24,7 @@ func (e *emitter) eqFor(t resolve.Type) string {
 	}
 	e.eqs[name] = true
 	g := &eqGen{e: e, b: &strings.Builder{}}
-	fmt.Fprintf(g.b, "define internal i1 %s(ptr %%a, ptr %%b) {\nentry:\n", sym)
+	fmt.Fprintf(g.b, "define internal i1 %s(ptr %%a, ptr %%b)%s {\nentry:\n", sym, e.attrRef())
 	switch x := t.(type) {
 	case *resolve.Array:
 		g.array(x)

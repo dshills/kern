@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -276,5 +279,51 @@ func TestPerModuleReuse(t *testing.T) {
 		if c.name == "error" && len(got) == 0 {
 			t.Fatalf("the edit must introduce an error")
 		}
+	}
+}
+
+// TestCompilerIdentityInvalidatesCache verifies that changing the compiler's
+// build identity (or binary contents) re-keys every module entry so upgrading
+// or rebuilding kern never serves stale cached diagnostics.
+func TestCompilerIdentityInvalidatesCache(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{Target: "aarch64-apple-macosx", Opt: "debug", Env: "hosted"}
+	fs := files(utilSrc, geoSrc, appSrc)
+
+	// Binary or build-info differences produce distinct compiler fingerprints.
+	binA := filepath.Join(dir, "kern-a")
+	binB := filepath.Join(dir, "kern-b")
+	if err := os.WriteFile(binA, []byte("binary-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binB, []byte("binary-v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	biA := &debug.BuildInfo{GoVersion: "go1.25", Main: debug.Module{Version: "v0.2.3"}, Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "aaa"}}}
+	biB := &debug.BuildInfo{GoVersion: "go1.25", Main: debug.Module{Version: "v0.2.3"}, Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "bbb"}}}
+	if computeCompilerID(biA, true, binA) == computeCompilerID(biA, true, binB) {
+		t.Fatalf("different binary bytes must yield different compiler IDs")
+	}
+	if computeCompilerID(biA, true, "") == computeCompilerID(biB, true, "") {
+		t.Fatalf("different VCS revisions must yield different compiler IDs")
+	}
+
+	orig := compilerID
+	t.Cleanup(func() { compilerID = orig })
+
+	id := "build-1"
+	compilerID = func() string { return id }
+	if _, st, err := Check(dir, fs, cfg); err != nil || st.Hits != 0 {
+		t.Fatalf("cold run: err=%v st=%+v", err, st)
+	}
+	if _, st, err := Check(dir, fs, cfg); err != nil || st.Hits != 3 {
+		t.Fatalf("warm run under same compiler: err=%v st=%+v", err, st)
+	}
+	id = "build-2"
+	if _, st, err := Check(dir, fs, cfg); err != nil || st.Hits != 0 || len(st.Rechecked) != 3 {
+		t.Fatalf("run after compiler upgrade must miss every module: err=%v st=%+v", err, st)
+	}
+	if _, st, err := Check(dir, fs, cfg); err != nil || st.Hits != 3 {
+		t.Fatalf("second run under new compiler must hit every module: err=%v st=%+v", err, st)
 	}
 }

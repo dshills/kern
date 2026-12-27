@@ -31,12 +31,29 @@ static _Noreturn void kern_die(void) {
 }
 
 static size_t kern_cat(char *b, size_t n, const char *s) { size_t l = strlen(s); memcpy(b + n, s, l); return n + l; }
-// kern_cat_json appends s as the body of a JSON string, stopping before
-// the buffer's position reaches limit.
+// kern_cat_json appends s as the body of a JSON string, escaping quotes,
+// backslashes and ASCII control bytes (< 0x20) as \u00XX, and stopping
+// before the buffer's position reaches limit.
 static size_t kern_cat_json(char *b, size_t n, size_t limit, const char *s) {
-    for (const char *c = s; *c && n + 2 < limit; c++) {
-        if (*c == '"' || *c == '\\') b[n++] = '\\';
-        b[n++] = *c;
+    static const char hex[] = "0123456789abcdef";
+    for (const char *c = s; *c; c++) {
+        unsigned char u = (unsigned char)*c;
+        if (u == '"' || u == '\\') {
+            if (n >= limit || limit - n <= 2) break;
+            b[n++] = '\\';
+            b[n++] = (char)u;
+        } else if (u < 0x20) {
+            if (n >= limit || limit - n <= 6) break;
+            b[n++] = '\\';
+            b[n++] = 'u';
+            b[n++] = '0';
+            b[n++] = '0';
+            b[n++] = hex[u >> 4];
+            b[n++] = hex[u & 15];
+        } else {
+            if (n >= limit || limit - n <= 1) break;
+            b[n++] = (char)u;
+        }
     }
     return n;
 }

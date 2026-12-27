@@ -169,11 +169,11 @@ func emitWith(mod *ir.Module, opts Options) (*emitter, string, []error) {
 		// main, and when main keeps a frame of its own the backtrace
 		// drops the thunk's behind it (rt_trap.c).
 		if ret == "void" {
-			fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s {\nentry:\n  call %s %s()%s\n  ret i32 0\n}\n", thunkMarker, retOrVoid(ret), fnSym(mod.Entry), thunkCall)
+			fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  call %s %s()%s\n  ret i32 0\n}\n", e.attrRef(), thunkMarker, retOrVoid(ret), fnSym(mod.Entry), thunkCall)
 		} else {
-			fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s {\nentry:\n  %%r = call %s %s()%s\n  %%s = %s %s %%r to i32\n  ret i32 %%s\n}\n", thunkMarker, ret, fnSym(mod.Entry), thunkCall, widenOp(ret), ret)
+			fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  %%r = call %s %s()%s\n  %%s = %s %s %%r to i32\n  ret i32 %%s\n}\n", e.attrRef(), thunkMarker, ret, fnSym(mod.Entry), thunkCall, widenOp(ret), ret)
 		}
-		fmt.Fprintf(&e.sb, "define i32 %s(%s) {\nentry:\n%s%s  %%s = call i32 @kern_run_main(ptr @kern.entry)\n  ret i32 %%s\n}\n", entrySym, params, setArgs, e.startCall())
+		fmt.Fprintf(&e.sb, "define i32 %s(%s)%s {\nentry:\n%s%s  %%s = call i32 @kern_run_main(ptr @kern.entry)\n  ret i32 %%s\n}\n", entrySym, params, e.attrRef(), setArgs, e.startCall())
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "; kern %s\ntarget triple = \"%s\"\n\n", mod.Name, triple)
@@ -245,7 +245,7 @@ func (e *emitter) testMain(mod *ir.Module) {
 	e.declare("kern_set_args", "void (i32, ptr)")
 	start := e.startCall()
 	var b strings.Builder
-	b.WriteString("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n")
+	b.WriteString("define i32 @main(i32 %argc, ptr %argv)" + e.attrRef() + " {\nentry:\n")
 	b.WriteString(e.fnLocTable())
 	b.WriteString(e.lineTables())
 	b.WriteString("  %few = icmp slt i32 %argc, 2\n  br i1 %few, label %usage, label %pick\n")
@@ -274,7 +274,7 @@ func (e *emitter) testMain(mod *ir.Module) {
 		// configured stack too (specs/runtime RC2).
 		fmt.Fprintf(&b, "  call void @kern_set_args(i32 1, ptr %%argv)\n%s", start)
 		fmt.Fprintf(&b, "  %%s%d = call i32 @kern_run_main(ptr @kern.test%d)\n  ret i32 %%s%d\n", i, i, i)
-		fmt.Fprintf(&e.tail, "define internal i32 @kern.test%d() {\nentry:\n", i)
+		fmt.Fprintf(&e.tail, "define internal i32 @kern.test%d()%s {\nentry:\n", i, e.attrRef())
 		if i < len(mod.TestSetup) && mod.TestSetup[i] != "" {
 			fmt.Fprintf(&e.tail, "  call void %s() noinline\n", fnSym(mod.TestSetup[i]))
 		}
@@ -1869,7 +1869,7 @@ func (e *emitter) libraryThunk(f *ir.Func) string {
 	args = append(args, "i64 0", "i64 0", "ptr null")
 	ret := e.retType(f)
 	var b strings.Builder
-	fmt.Fprintf(&b, "define internal %s %s(%s) {\nentry:\n", ret, sym, strings.Join(ps, ", "))
+	fmt.Fprintf(&b, "define internal %s %s(%s)%s {\nentry:\n", ret, sym, strings.Join(ps, ", "), e.attrRef())
 	if ret == "void" {
 		fmt.Fprintf(&b, "  call void %s(%s)\n  ret void\n}\n", fnSym(f.Name), strings.Join(args, ", "))
 	} else {
@@ -1919,7 +1919,7 @@ func (e *emitter) externThunk(f *ir.Func) string {
 		ps = append(ps, fmt.Sprintf("%s %%p%d", t, i))
 	}
 	callee, cret := "@"+bareName(f.Name), e.retTypeOf(f.Rets)
-	head := fmt.Sprintf("define internal %s %s(%s) {\nentry:\n", e.retTypeOf(nonMemory(f.Rets)), sym, strings.Join(ps, ", "))
+	head := fmt.Sprintf("define internal %s %s(%s)%s {\nentry:\n", e.retTypeOf(nonMemory(f.Rets)), sym, strings.Join(ps, ", "), e.attrRef())
 	switch {
 	case retInMemory(f.Rets):
 		fmt.Fprintf(&b, "  %%r = call %s %s(%s)\n  store %s %%r, ptr %s\n  ret void\n}\n", cret, callee, strings.Join(args, ", "), cret, retSlot)

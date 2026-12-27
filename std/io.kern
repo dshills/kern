@@ -1222,12 +1222,13 @@ impl LineBuf {
     // was read past the line stays held for the next call. An error of
     // r is returned with line unchanged and nothing lost.
     func read_line[R: Reader](edit self, r: edit[R], line: edit[Vec[u8]]) -> Result[bool, IoErr] {
+        if self.next_line(line) { return Ok(true) }
         var chunk: [4096]u8 = zero()
         while true {
-            if self.next_line(line) { return Ok(true) }
             n := r.read(chunk)?
             if n == 0usize { return Ok(self.take_rest(line)) }
             self.feed(chunk[0usize : n])
+            if self.next_line(line) { return Ok(true) }
         }
         return Ok(false)
     }

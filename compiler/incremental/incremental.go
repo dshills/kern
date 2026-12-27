@@ -11,10 +11,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/check"
@@ -25,7 +28,10 @@ import (
 	"github.com/dshills/kern/compiler/source"
 )
 
-// CompilerVersion is part of every cache key.
+// CompilerVersion is the cache format version included in every cache key.
+// Each key also includes compilerIdentity(), which hashes build metadata
+// and the running compiler binary so any compiler upgrade or rebuild
+// invalidates stale cache entries automatically.
 const CompilerVersion = "kern-0.4"
 
 // Config is the build configuration the key covers (PLAN.md §0).
@@ -174,12 +180,57 @@ var libraryHash = func() string {
 	return hex.EncodeToString(h.Sum(nil))
 }()
 
+var (
+	compilerIDOnce sync.Once
+	compilerIDVal  string
+	// compilerID returns the running compiler's fingerprint; tests may swap it
+	// to verify invalidation across compiler upgrades.
+	compilerID = defaultCompilerID
+)
+
+func defaultCompilerID() string {
+	compilerIDOnce.Do(func() {
+		bi, ok := debug.ReadBuildInfo()
+		exe, _ := os.Executable()
+		compilerIDVal = computeCompilerID(bi, ok, exe)
+	})
+	return compilerIDVal
+}
+
+// computeCompilerID hashes build metadata and, when readable, the running
+// executable's bytes so that any compiler upgrade or local rebuild re-keys
+// every cache entry without requiring a manual version bump.
+func computeCompilerID(bi *debug.BuildInfo, ok bool, exePath string) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "fmt=%s\x00", CompilerVersion)
+	if ok && bi != nil {
+		_, _ = fmt.Fprintf(h, "go=%s\x00mod=%s\x00", bi.GoVersion, bi.Main.Version)
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision", "vcs.time", "vcs.modified":
+				_, _ = fmt.Fprintf(h, "%s=%s\x00", s.Key, s.Value)
+			}
+		}
+	}
+	if exePath != "" {
+		if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+			exePath = resolved
+		}
+		if f, err := os.Open(exePath); err == nil {
+			_, _ = h.Write([]byte("exe="))
+			_, _ = io.Copy(h, f)
+			_ = f.Close()
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // keyWith is the module's cache key given its imports' interface hashes;
 // false when one of them is not known. Imports of the embedded library are
 // covered by libraryHash.
 func (m *module) keyWith(cfg Config, ifaces map[string]string) (string, bool) {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s|%s|%v|", CompilerVersion, diag.SchemaVersion, iface.Version, libraryHash, cfg.Target, cfg.Opt, cfg.Env, m.srcHash, m.main)
+	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s|%s|%s|%v|", CompilerVersion, compilerID(), diag.SchemaVersion, iface.Version, libraryHash, cfg.Target, cfg.Opt, cfg.Env, m.srcHash, m.main)
 	for _, imp := range m.imports {
 		if isLibrary(imp) {
 			continue

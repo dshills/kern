@@ -20,7 +20,19 @@ static inline void kern_copy(void *dst, const void *src, size_t n) {
 
 static char kern_outbuf[65536];
 static size_t kern_outlen = 0;
-static pthread_mutex_t kern_outlock = PTHREAD_MUTEX_INITIALIZER;
+// Three-state atomic parking lock (0 free, 1 held, 2 held with a waiter
+// parked), as in kern_mutex and kern_stripe_lock: uncontended writes and
+// kern_flush_try avoid pthread locks altogether, keeping trap paths
+// async-signal-safe.
+static _Atomic(uint32_t) kern_outlock = 0;
+static void kern_out_lock(void) {
+    uint32_t s = 0;
+    if (atomic_compare_exchange_strong_explicit(&kern_outlock, &s, 1, memory_order_acquire, memory_order_relaxed)) return;
+    while (atomic_exchange_explicit(&kern_outlock, 2, memory_order_acquire) != 0) kern_park(&kern_outlock, 2);
+}
+static void kern_out_unlock(void) {
+    if (atomic_exchange_explicit(&kern_outlock, 0, memory_order_release) == 2) kern_unpark_one(&kern_outlock);
+}
 // kern_out_tty: descriptor 1 is a terminal (set once by kern_start)
 static int kern_out_tty = 0;
 // kern_out_err is the first failure of a write to standard output since it
@@ -55,16 +67,23 @@ static void kern_out_write(const char *p, size_t n) {
     }
 }
 static void kern_flush_locked(void) { kern_out_write(kern_outbuf, kern_outlen); kern_outlen = 0; }
-static void kern_flush(void) { pthread_mutex_lock(&kern_outlock); kern_flush_locked(); pthread_mutex_unlock(&kern_outlock); }
-// kern_flush_try flushes without blocking: for trap paths that may run on a
-// thread interrupted while holding the output lock
+static void kern_flush(void) { kern_out_lock(); kern_flush_locked(); kern_out_unlock(); }
+// kern_flush_try flushes without blocking and without touching pthread
+// locks, called only by kern_die right before abort: it uses only a
+// lock-free atomic try-lock and write(2), so it is async-signal-safe. If
+// another thread (or this thread interrupted inside kern_out) already
+// holds kern_outlock, the buffer is left unflushed rather than read
+// unlocked or deadlocked; when acquired, the lock stays held until abort
+// so concurrent threads cannot race into the buffer as the process ends.
 static void kern_flush_try(void) {
-    if (pthread_mutex_trylock(&kern_outlock) == 0) { kern_flush_locked(); pthread_mutex_unlock(&kern_outlock); }
-    else kern_out_write(kern_outbuf, kern_outlen);
+    uint32_t s = 0;
+    if (atomic_compare_exchange_strong_explicit(&kern_outlock, &s, 1, memory_order_acquire, memory_order_relaxed)) {
+        kern_flush_locked();
+    }
 }
 static void kern_out(const char *p, size_t n) {
     if (n == 0) return; // an empty sequence may carry a null pointer (kern_copy)
-    pthread_mutex_lock(&kern_outlock);
+    kern_out_lock();
     if (n > sizeof kern_outbuf) { kern_flush_locked(); kern_out_write(p, n); }
     else {
         if (kern_outlen + n > sizeof kern_outbuf) kern_flush_locked();
@@ -73,7 +92,7 @@ static void kern_out(const char *p, size_t n) {
         // a terminal sees each line as it is written
         if (kern_out_tty && memchr(p, '\n', n) != NULL) kern_flush_locked();
     }
-    pthread_mutex_unlock(&kern_outlock);
+    kern_out_unlock();
 }
 // kern_io_flush_stdout flushes standard output and takes the recorded
 // failure: 0, or -errno of the first failed write since the last call.

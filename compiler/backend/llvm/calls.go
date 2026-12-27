@@ -1313,7 +1313,7 @@ func (fe *fnEmit) spawn(c *ir.Call) {
 	e.thunks++
 	thunk := fmt.Sprintf("@kern.thunk%d", e.thunks)
 	var tb strings.Builder
-	fmt.Fprintf(&tb, "define internal void %s(ptr %%pk) {\nentry:\n  %%fn = load ptr, ptr %%pk\n", thunk)
+	fmt.Fprintf(&tb, "define internal void %s(ptr %%pk)%s {\nentry:\n  %%fn = load ptr, ptr %%pk\n", thunk, e.attrRef())
 	var callArgs []string
 	for k, a := range args {
 		fmt.Fprintf(&tb, "  %%ap%d = getelementptr %s, ptr %%pk, i32 0, i32 %d\n", k, sty, k+2)

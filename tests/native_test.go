@@ -3,6 +3,7 @@ package tests
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os/exec"
 	"path/filepath"
@@ -237,5 +238,28 @@ func main() -> i32 {
 	n := strings.Count(out, "h1\n") + strings.Count(out, "h2\n")
 	if n != 1 || records(errb) != 0 {
 		t.Fatalf("expected exactly one handler run and no default record, out=%q stderr=%q", out, errb)
+	}
+}
+
+// A source filename with ASCII control characters (\n, \t) must produce a
+// valid JSON trap record with those bytes escaped as \u00XX.
+func TestNativeTrapJSONEscapesControlChars(t *testing.T) {
+	name := "dir\twith\nctrl.kern"
+	src := "module t\nfunc main() -> i32 {\n    x := 255u8\n    y := x + 1u8\n    return i32(y)\n}\n"
+	_, errb, aborted, timedOut := runNative(t, name, src)
+	if timedOut || !aborted {
+		t.Fatalf("expected SIGABRT, timedOut=%v aborted=%v stderr=%q", timedOut, aborted, errb)
+	}
+	var rec struct {
+		Trap struct {
+			Kind string `json:"kind"`
+			File string `json:"file"`
+		} `json:"trap"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(errb)), &rec); err != nil {
+		t.Fatalf("trap record is not valid JSON: %v\nraw: %q", err, errb)
+	}
+	if rec.Trap.Kind != "overflow" || rec.Trap.File != name {
+		t.Fatalf("got trap %+v, want kind=overflow file=%q", rec.Trap, name)
 	}
 }

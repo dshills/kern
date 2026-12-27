@@ -218,7 +218,11 @@ uint32_t kern_next_identity(void) {
 #ifdef KERN_RELEASE
     return 0;
 #else
-    return atomic_fetch_add(&kern_identity, 1); // 0 after wrap-around: unchecked
+    uint32_t id = atomic_load_explicit(&kern_identity, memory_order_relaxed);
+    for (;;) {
+        if (id == 0) return 0; // 0 after wrap-around: stay unchecked
+        if (atomic_compare_exchange_weak_explicit(&kern_identity, &id, id + 1, memory_order_relaxed, memory_order_relaxed)) return id;
+    }
 #endif
 }
 
