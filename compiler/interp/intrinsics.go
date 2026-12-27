@@ -1032,10 +1032,13 @@ func deepClone(it *Interp, v Value, pos ast.Pos) Value {
 	switch x := v.(type) {
 	case *Shared:
 		// a clone of a Shared is another owner of the same value
+		atomicMu.Lock()
 		if x.Count == math.MaxUint64 {
+			atomicMu.Unlock()
 			it.trap("overflow", pos)
 		}
 		x.Count++
+		atomicMu.Unlock()
 		return x
 	case *Struct, *Union, *Array:
 		// aggregates: clone fields recursively (library objects inside them too)

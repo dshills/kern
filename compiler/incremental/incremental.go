@@ -321,7 +321,13 @@ func group(srcs []*source.File) ([]*module, []diag.Diagnostic) {
 		}
 		m.files = append(m.files, f)
 		for _, imp := range af.Imports {
-			m.imports = append(m.imports, imp.Path)
+			name := imp.Path
+			if !isLibrary(name) {
+				if i := strings.LastIndex(name, "/"); i >= 0 {
+					name = name[i+1:]
+				}
+			}
+			m.imports = append(m.imports, name)
 		}
 		for _, d := range af.Decls {
 			if fd, ok := d.(*ast.FuncDecl); ok && fd.Name == "main" {

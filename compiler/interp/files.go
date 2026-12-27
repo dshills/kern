@@ -438,3 +438,47 @@ func (it *Interp) unmapFile(addr uint64) {
 		}
 	}
 }
+
+// closeResources closes any open files, sockets, pollers and file mappings
+// left behind when an interpreted program terminates by trap, exit or Stop.
+func (it *Interp) closeResources() {
+	it.sh.mu.Lock()
+	files := it.sh.files
+	it.sh.files = nil
+	socks := it.sh.socks
+	it.sh.socks = nil
+	maps := it.sh.maps
+	it.sh.maps = nil
+	it.sh.mu.Unlock()
+	for _, f := range files {
+		if f != nil {
+			_ = f.Close()
+		}
+	}
+	for _, s := range socks {
+		if s == nil || s.signal {
+			continue
+		}
+		switch {
+		case s.ln != nil:
+			_ = s.ln.Close()
+		case s.conn != nil:
+			_ = s.conn.Close()
+		case s.udp != nil:
+			_ = s.udp.Close()
+		case s.ud != nil:
+			_ = s.ud.Close()
+		case s.poll != nil:
+			_ = syscall.Close(s.poll.fd)
+		case s.hasRaw:
+			_ = syscall.Close(s.raw)
+		}
+	}
+	for addr, m := range maps {
+		if m != nil {
+			if mem := it.heap.release(addr); mem != nil {
+				_ = syscall.Munmap(mem)
+			}
+		}
+	}
+}

@@ -466,6 +466,35 @@ func netRecv(it *Interp, a []Value, _ callCtx) []Value {
 	if len(buf) == 0 {
 		return i64Val(0)
 	}
+	if bool(a[3].(Bool)) && a[2].(Int).Bits == 0 {
+		if sc, ok := s.conn.(syscall.Conn); ok {
+			if rc, err := sc.SyscallConn(); err == nil {
+				var n int
+				var rerr error
+				if err := rc.Read(func(fd uintptr) bool {
+					for {
+						n, rerr = syscall.Read(int(fd), buf)
+						if rerr != syscall.EINTR {
+							break
+						}
+					}
+					return true
+				}); err != nil {
+					return i64Val(netErr(err))
+				}
+				switch {
+				case rerr == syscall.EAGAIN || rerr == syscall.EWOULDBLOCK:
+					return i64Val(timedOut)
+				case rerr != nil:
+					return i64Val(-int64(errnoOf(rerr)))
+				}
+				if n > 0 {
+					putBytes(a[1], buf[:n])
+				}
+				return i64Val(int64(n))
+			}
+		}
+	}
 	_ = s.conn.SetReadDeadline(deadline(a[2], a[3]))
 	n, err := s.conn.Read(buf)
 	if n > 0 {

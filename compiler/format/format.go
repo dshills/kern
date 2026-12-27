@@ -301,7 +301,7 @@ func (p *printer) decl(d ast.Decl) {
 		p.body(d.Pos, items, needsLines)
 		p.afterItem(d.End)
 	case *ast.FuncDecl:
-		if d.Extern != "" {
+		if d.Extern != "" && d.Body == nil {
 			p.beforeItem(d.Start, d.End)
 			p.w("extern ")
 			p.w(quote(d.Extern))
@@ -429,6 +429,11 @@ func (p *printer) budgetItem(it *ast.BudgetItem) {
 func (p *printer) funcDecl(d *ast.FuncDecl, withContract bool) {
 	if withContract && d.Contract != nil {
 		p.contract(d.Contract)
+		p.w(" ")
+	}
+	if d.Extern != "" {
+		p.w("extern ")
+		p.w(quote(d.Extern))
 		p.w(" ")
 	}
 	p.funcHeader(d)
@@ -687,8 +692,9 @@ func (p *printer) block(b *ast.Block) {
 // ---- statements ----
 
 // headerEnd returns the end of a statement's header: the part before its
-// first nested block, or the whole statement when it has none.
-func headerEnd(s ast.Stmt) int {
+// first nested block (including closure bodies and multi-line struct
+// literals), or the whole statement when it has none.
+func (p *printer) headerEnd(s ast.Stmt) int {
 	switch s := s.(type) {
 	case *ast.If:
 		return s.Then.Start
@@ -705,12 +711,32 @@ func headerEnd(s ast.Stmt) int {
 	case *ast.Block:
 		return s.Start
 	}
-	return s.Span().End
+	end := s.Span().End
+	ast.Walk(s, func(n any) bool {
+		switch x := n.(type) {
+		case *ast.ClosureExpr:
+			if x.Body != nil && x.Body.Start < end {
+				end = x.Body.Start
+			}
+			return true
+		case *ast.StructLit:
+			if x.End <= len(p.src) && bytes.IndexByte(p.src[x.Start:x.End], '\n') >= 0 {
+				if br := bytes.IndexByte(p.src[x.Type.End:x.End], '{'); br >= 0 {
+					if at := x.Type.End + br; at < end {
+						end = at
+					}
+				}
+				return true
+			}
+		}
+		return false
+	})
+	return end
 }
 
 // stmtLines prints a statement as its own line(s).
 func (p *printer) stmtLines(s ast.Stmt) {
-	p.beforeItem(s.Span().Start, headerEnd(s))
+	p.beforeItem(s.Span().Start, p.headerEnd(s))
 	p.stmt(s)
 	p.afterItem(s.Span().End)
 }
@@ -1126,14 +1152,16 @@ func (p *printer) structLit(e *ast.StructLit) {
 		p.w(" {")
 		p.nl()
 		p.indent++
+		p.allowBlank = false
 		for _, f := range e.Fields {
-			p.ind()
+			p.beforeItem(f.Start, f.End)
 			p.w(f.Name)
 			p.w(": ")
 			p.expr(f.Value)
 			p.w(",")
-			p.nl()
+			p.afterItem(f.End)
 		}
+		p.flushBefore(e.End)
 		p.indent--
 		p.ind()
 		p.w("}")

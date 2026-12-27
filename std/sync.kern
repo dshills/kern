@@ -61,7 +61,13 @@ impl RwLock[T] {
                 self.sleep(seen)
             }
         }
-        unsafe { return ptr_view(self.data) }
+        unsafe {
+            if ptr_addr(self.data) == 0usize {
+                self.read_unlock()
+                trap_kind(explicit)
+            }
+            return ptr_view(self.data)
+        }
     }
     func read_unlock(view self) {
         if self.state.fetch_sub(1u32, Ordering.seq_cst) == 1u32 { self.changed() }
@@ -79,7 +85,13 @@ impl RwLock[T] {
             }
         }
         left := self.waiting.fetch_sub(1u32, Ordering.seq_cst)
-        unsafe { return ptr_edit(self.data) }
+        unsafe {
+            if ptr_addr(self.data) == 0usize {
+                self.write_unlock()
+                trap_kind(explicit)
+            }
+            return ptr_edit(self.data)
+        }
     }
     func write_unlock(view self) {
         self.state.store(0u32, Ordering.seq_cst)
@@ -98,12 +110,15 @@ impl RwLock[T] {
         left := self.sleepers.fetch_sub(1u32, Ordering.seq_cst)
     }
 
-    contract { requires "data addresses the live T, which nothing reads after this" }
+    contract { requires "data addresses the live T (or is null if already released), which nothing reads after this" }
     func release(edit self) {
         unsafe {
-            v := ptr_take(self.data)
+            if ptr_addr(self.data) == 0usize { return }
+            p := self.data
+            self.data = zero()
+            v := ptr_take(p)
             drop(v)
-            heap_free(ptr_cast[u8, T](self.data), size_of[T](), align_of[T]())
+            heap_free(ptr_cast[u8, T](p), size_of[T](), align_of[T]())
         }
     }
     destructor(edit self) { self.release() }
@@ -271,7 +286,10 @@ impl Channel[T] {
     contract { requires "the caller holds lock and count < cap: the slot is free storage" }
     func put(view self, v: own T) {
         unsafe {
-            at := (self.head + self.count) % self.cap
+            if ptr_addr(self.buf) == 0usize || self.cap == 0usize { trap_kind(explicit) }
+            rem := self.cap - self.head
+            var at: usize = 0usize
+            if self.count < rem { at = self.head + self.count } else { at = self.count - rem }
             ptr_store(ptr_offset(self.buf, truncate[isize](at)), v)
             self.count = self.count + 1usize
         }
@@ -281,8 +299,10 @@ impl Channel[T] {
     contract { requires "the caller holds lock and count > 0: the slot at head holds a live T" }
     func pop(view self) -> T {
         unsafe {
+            if ptr_addr(self.buf) == 0usize || self.cap == 0usize { trap_kind(explicit) }
             v := ptr_take(ptr_offset(self.buf, truncate[isize](self.head)))
-            self.head = (self.head + 1usize) % self.cap
+            next := self.head + 1usize
+            if next == self.cap { self.head = 0usize } else { self.head = next }
             self.count = self.count - 1usize
             return v
         }
@@ -408,17 +428,27 @@ impl Channel[T] {
     }
     func capacity(view self) -> usize { return self.cap }
 
-    contract { requires "no other thread uses the channel: the queued values are live and buf is its allocation" }
+    contract { requires "no other thread uses the channel: the queued values are live and buf is its allocation (or null if already released)" }
     func release(edit self) {
         unsafe {
-            while self.count > 0usize {
-                v := ptr_take(ptr_offset(self.buf, truncate[isize](self.head)))
+            if ptr_addr(self.buf) == 0usize { return }
+            p := self.buf
+            cap := self.cap
+            head := self.head
+            count := self.count
+            self.buf = zero()
+            self.cap = 0usize
+            self.head = 0usize
+            self.count = 0usize
+            while count > 0usize {
+                v := ptr_take(ptr_offset(p, truncate[isize](head)))
                 drop(v)
-                self.head = (self.head + 1usize) % self.cap
-                self.count = self.count - 1usize
+                head = head + 1usize
+                if head == cap { head = 0usize }
+                count = count - 1usize
             }
-            match elems_bytes[T](self.cap) {
-                Some(bytes) => heap_free(ptr_cast[u8, T](self.buf), bytes, align_of[T]())
+            match elems_bytes[T](cap) {
+                Some(bytes) => heap_free(ptr_cast[u8, T](p), bytes, align_of[T]())
                 None => { }
             }
         }

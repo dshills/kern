@@ -452,10 +452,11 @@ func (it *Interp) RunEntry(name string) (status int) {
 func (it *Interp) RunEntries(names []string) (status int) {
 	it.globals = it.freshGlobals()
 	// a program that traps or exits runs no destructor: what it did to
-	// the process's signals ends with it all the same
-	defer releaseSignals()
+	// the process's signals and any open FDs/sockets/mappings end with it
+	defer releaseSignals(it.sh)
+	defer it.closeResources()
 	if it.ownsProcess {
-		defaultSignals()
+		defaultSignals(it.sh)
 	}
 	// a fault in memory the system mapped is a panic to recover, not the
 	// end of the process
@@ -558,7 +559,17 @@ func (it *Interp) trapRecord(tr *Trap) {
 		return
 	}
 	// a custom handler: TrapInfo is a struct {kind, file, start, end, thread_id}
-	info := &Struct{Fields: []Value{&Union{Tag: trapKindIndex(tr.Kind)}, Int{Ty: tyUsize}, mkInt(tyUsize, uint64(tr.Pos.Start)), mkInt(tyUsize, uint64(tr.Pos.End)), mkInt(tyU64, it.tid)}}
+	var fileAddr uint64
+	if tr.File != "" {
+		raw := append([]byte(tr.File), 0)
+		if addr := it.heap.alloc(uint64(len(raw)), 1); addr != 0 {
+			if dst := it.heap.bytes(addr, uint64(len(raw))); dst != nil {
+				copy(dst, raw)
+				fileAddr = addr
+			}
+		}
+	}
+	info := &Struct{Fields: []Value{&Union{Tag: trapKindIndex(tr.Kind)}, mkInt(tyUsize, fileAddr), mkInt(tyUsize, uint64(tr.Pos.Start)), mkInt(tyUsize, uint64(tr.Pos.End)), mkInt(tyU64, it.tid)}}
 	slot := Value(info)
 	h := handler
 	it.inTrap = true // a trap inside the handler terminates

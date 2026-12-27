@@ -153,7 +153,7 @@ func TestVersionCLI(t *testing.T) {
 
 func TestUsageListsVersion(t *testing.T) {
 	var out, errb bytes.Buffer
-	if code := run(nil, strings.NewReader(""), &out, &errb); code != 2 || !strings.Contains(errb.String(), "|version>") {
+	if code := run(nil, strings.NewReader(""), &out, &errb); code != 2 || !strings.Contains(errb.String(), "  version") {
 		t.Fatalf("usage: exit %d %q", code, errb.String())
 	}
 }

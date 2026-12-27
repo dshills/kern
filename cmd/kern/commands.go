@@ -235,7 +235,7 @@ func showEffects(req Request, wire, optLevel string, srcs []*source.File, stdout
 // application, then the new sources with the diagnostics of a check on them.
 func applyStructuredEdit(req Request, wire, _ string, srcs []*source.File, stdout, stderr io.Writer) int {
 	if req.Edit == nil {
-		return fail(stdout, "API_MALFORMED_REQUEST", "apply-structured-edit requires an edit")
+		return failAt(stdout, wire, "API_MALFORMED_REQUEST", "apply-structured-edit requires an edit")
 	}
 	changed, failure := edit.Apply(srcs, req.Edit.Ops)
 	if failure != nil {

@@ -340,6 +340,9 @@ func distinct(idx *navIndex) int {
 // report for files.
 func (s *Server) errorCount(files []*source.File) int {
 	prog := s.resolveProgram(files)
+	if prog == nil {
+		return 0
+	}
 	ds := prog.Diags
 	if len(ds) == 0 {
 		ds = check.Check(prog)

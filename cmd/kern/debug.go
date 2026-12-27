@@ -48,6 +48,12 @@ func debugCommand(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return internal(Request{Files: files}, diag.SchemaVersion, &InternalError{Err: err}, stdout, stderr)
 	}
+	keepDir := false
+	defer func() {
+		if !keepDir {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	exe := filepath.Join(dir, "prog")
 	ds, err := native.Build(srcs, exe, native.Options{Opt: opts.Opt, Debug: true, TestHooks: opts.TestHooks, ElideChecks: opts.ElideChecks})
 	if err != nil {
@@ -71,6 +77,7 @@ func debugCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	lldb, err := exec.LookPath("lldb")
 	if err != nil {
+		keepDir = true
 		_, _ = fmt.Fprintf(stdout, "lldb not found; debug binary: %s\nlldb command file: %s\n", exe, cmds)
 		return 0
 	}

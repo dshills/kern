@@ -39,6 +39,7 @@ var sigNumbers = [...]syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SI
 
 var sigs struct {
 	mu      sync.Mutex
+	owner   *sharedState // interpreter run that currently owns process signal state
 	live    bool
 	held    uint32
 	pending uint32
@@ -99,7 +100,7 @@ var sigFatal = []os.Signal{syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGQUIT}
 // defaultSignals makes the system's default the default of the signals
 // the Go runtime would treat otherwise, for a program that owns the
 // process.
-func defaultSignals() {
+func defaultSignals(sh *sharedState) {
 	sigs.mu.Lock()
 	defer sigs.mu.Unlock()
 	if sigs.dflt == nil {
@@ -120,6 +121,7 @@ func defaultSignals() {
 			}
 		}()
 	}
+	sigs.owner = sh
 	sigs.own = true
 	signal.Notify(sigs.dflt, sigFatal...)
 }
@@ -172,12 +174,17 @@ func init() {
 	}
 }
 
-// releaseSignals ends what a program did to the process's signals: its
+// releaseSignals ends what this program did to the process's signals: its
 // caught signals and its ignored ones go back to the Go runtime's
-// default, and a later program in this process starts clean.
-func releaseSignals() {
+// default, and a later program in this process starts clean. A concurrent
+// interpreter run that never touched signals leaves another run's state
+// untouched.
+func releaseSignals(sh *sharedState) {
 	sigs.mu.Lock()
 	defer sigs.mu.Unlock()
+	if sh != nil && sigs.owner != sh {
+		return
+	}
 	if sigs.ch != nil {
 		signal.Stop(sigs.ch)
 	}
@@ -185,11 +192,11 @@ func releaseSignals() {
 	if sigs.dflt != nil {
 		signal.Stop(sigs.dflt)
 	}
-	sigs.held, sigs.pending, sigs.ignored, sigs.live, sigs.own = 0, 0, 0, false, false
+	sigs.owner, sigs.held, sigs.pending, sigs.ignored, sigs.live, sigs.own = nil, 0, 0, 0, false, false
 	sigDrain()
 }
 
-func signalOpen(_ *Interp, _ []Value, _ callCtx) []Value {
+func signalOpen(it *Interp, _ []Value, _ callCtx) []Value {
 	sigs.mu.Lock()
 	defer sigs.mu.Unlock()
 	if sigs.live {
@@ -206,6 +213,7 @@ func signalOpen(_ *Interp, _ []Value, _ callCtx) []Value {
 		}
 		sigs.pipe, sigs.hasPipe = p, true
 	}
+	sigs.owner = it.sh
 	sigs.live = true
 	if sigs.ch == nil {
 		sigs.ch = make(chan os.Signal, 64)
@@ -258,7 +266,7 @@ func signalClose(_ *Interp, _ []Value, _ callCtx) []Value {
 	return nil
 }
 
-func signalSet(_ *Interp, a []Value, _ callCtx) []Value {
+func signalSet(it *Interp, a []Value, _ callCtx) []Value {
 	i, how := int(u64(a[0])), int32(a[1].(Int).Bits)
 	if i < 0 || i >= len(sigNumbers) || how < 0 || how > 1 {
 		return i32Val(-int32(syscall.EINVAL))
@@ -267,6 +275,9 @@ func signalSet(_ *Interp, a []Value, _ callCtx) []Value {
 	defer sigs.mu.Unlock()
 	if sigs.held&(1<<i) != 0 {
 		return i32Val(-int32(syscall.EBUSY))
+	}
+	if sigs.owner == nil {
+		sigs.owner = it.sh
 	}
 	if how == 1 {
 		sigs.ignored |= 1 << i
@@ -285,7 +296,7 @@ func signalSet(_ *Interp, a []Value, _ callCtx) []Value {
 // signalWait returns the first recorded signal of the mask, in Signal's
 // order, and forgets it; it waits for one, at most the given time when
 // timed.
-func signalWait(_ *Interp, a []Value, _ callCtx) []Value {
+func signalWait(it *Interp, a []Value, _ callCtx) []Value {
 	mask := uint32(a[0].(Int).Bits)
 	timed := bool(a[2].(Bool))
 	var end time.Time
@@ -311,7 +322,11 @@ func signalWait(_ *Interp, a []Value, _ callCtx) []Value {
 		wake := sigs.wake
 		sigs.mu.Unlock()
 		if !timed {
-			<-wake
+			select {
+			case <-wake:
+			case <-it.sh.fatalCh:
+				return i64Val(timedOut)
+			}
 			continue
 		}
 		left := time.Until(end)

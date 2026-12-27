@@ -156,9 +156,12 @@ func applyFile(src []byte, xs []expanded) []byte {
 	}
 	var ps []piece
 	for _, x := range xs {
-		if x.op.Op == diag.OpInsert {
+		switch x.op.Op {
+		case diag.OpInsert:
 			ps = append(ps, piece{at: *x.op.At, end: *x.op.At, text: x.op.Text, insert: true, seq: x.seq})
-		} else {
+		case diag.OpDeleteSpan:
+			ps = append(ps, piece{at: x.op.Span.Start, end: x.op.Span.End, text: "", seq: x.seq})
+		default:
 			ps = append(ps, piece{at: x.op.Span.Start, end: x.op.Span.End, text: x.op.Text, seq: x.seq})
 		}
 	}
@@ -236,7 +239,16 @@ func renameSpans(prog *resolve.Program, srcs []*source.File, file string, span d
 						spans := []located{{file, span}}
 						for id, s := range info.Idents {
 							if s.Kind == resolve.SymFunc && s.Func == fd {
-								spans = append(spans, located{fileOfIdent(prog, id), diag.Span{Start: id.Start, End: id.End}})
+								spans = append(spans, located{fileOfNode(prog, id), diag.Span{Start: id.Start, End: id.End}})
+							}
+						}
+						for call, ci := range info.Calls {
+							if ci != nil && ci.Fn == fd {
+								if fe, ok := call.Fn.(*ast.FieldExpr); ok && fe.Name == name && fe.NamePos.End > fe.NamePos.Start {
+									if fpath := fileOfNode(prog, fe); fpath != "" {
+										spans = append(spans, located{fpath, diag.Span{Start: fe.NamePos.Start, End: fe.NamePos.End}})
+									}
+								}
 							}
 						}
 						return dedupe(spans), true
@@ -295,10 +307,10 @@ func nameAt(src []byte, pos ast.Pos, name string, span diag.Span) bool {
 	return false
 }
 
-func fileOfIdent(prog *resolve.Program, id *ast.Ident) string {
+func fileOfNode(prog *resolve.Program, target any) string {
 	for _, m := range prog.Modules {
 		for _, f := range m.Files {
-			if containsNode(f, id) {
+			if containsNode(f, target) {
 				return f.Name
 			}
 		}
@@ -306,12 +318,10 @@ func fileOfIdent(prog *resolve.Program, id *ast.Ident) string {
 	return ""
 }
 
-// containsNode reports whether the identifier lies within the file's byte
-// range (every file's node positions are file-relative, so the module's
-// files are distinguished by scanning their declarations).
-func containsNode(f *ast.File, id *ast.Ident) bool {
+// containsNode reports whether target lies within the file's AST.
+func containsNode(f *ast.File, target any) bool {
 	for _, d := range f.Decls {
-		if ast.Walk(d, func(n any) bool { return n == id }) {
+		if ast.Walk(d, func(n any) bool { return n == target }) {
 			return true
 		}
 	}
@@ -350,12 +360,21 @@ func typeUses(prog *resolve.Program, srcs []*source.File, m *resolve.Module, nam
 					case mod == m && x.Pkg == "":
 						out = append(out, located{f.Name, diag.Span{Start: x.Start, End: x.Start + len(name)}})
 					case mod != m && x.Pkg == alias:
-						// the identifier after the qualifier within the node's text
-						src := bytesOf[f.Name]
-						if x.Start >= 0 && x.End <= len(src) {
-							rel := strings.LastIndex(string(src[x.Start:x.End]), name)
-							if rel >= 0 {
-								out = append(out, located{f.Name, diag.Span{Start: x.Start + rel, End: x.Start + rel + len(name)}})
+						if x.NamePos.End > x.NamePos.Start {
+							out = append(out, located{f.Name, diag.Span{Start: x.NamePos.Start, End: x.NamePos.End}})
+						} else {
+							src := bytesOf[f.Name]
+							if x.Start >= 0 && x.End <= len(src) {
+								rel := strings.Index(string(src[x.Start:x.End]), ".")
+								if rel >= 0 {
+									start := x.Start + rel + 1
+									for start < x.End && (src[start] == ' ' || src[start] == '\t') {
+										start++
+									}
+									if start+len(name) <= x.End && string(src[start:start+len(name)]) == name {
+										out = append(out, located{f.Name, diag.Span{Start: start, End: start + len(name)}})
+									}
+								}
 							}
 						}
 					}
