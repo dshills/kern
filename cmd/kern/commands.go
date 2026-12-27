@@ -23,7 +23,7 @@ var phase2Commands = map[string]bool{
 	"show-effects": true, "apply-structured-edit": true, "show-reach": true,
 }
 
-type command func(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int
+type command func(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int
 
 // analysisCommands are the §16 commands of PLAN.md 2.5.
 var analysisCommands = map[string]command{
@@ -82,8 +82,8 @@ func (p *reachProgram) reaches(file string, roots []string) ([]*analysis.Reach, 
 // showReach answers show-reach (spec §7.7). Its errors come in stages, a
 // later one only when the earlier found nothing: the request's (no
 // roots), the program's, the roots'.
-func showReach(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
-	p, ds, err := buildReach(srcs, cliOpt)
+func showReach(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
+	p, ds, err := buildReach(srcs, optLevel)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}
@@ -110,8 +110,8 @@ func respond(stdout io.Writer, wire string, result any, ds []diag.Diagnostic) in
 	return 0
 }
 
-func showLayout(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
-	prog, ds, err := resolveChecked(srcs)
+func showLayout(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
+	prog, ds, err := resolveChecked(srcs, optLevel)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}
@@ -122,21 +122,21 @@ func showLayout(req Request, wire string, srcs []*source.File, stdout, stderr io
 }
 
 // resolveChecked resolves and checks, converting panics to InternalError.
-func resolveChecked(srcs []*source.File) (prog *resolve.Program, ds []diag.Diagnostic, err error) {
+func resolveChecked(srcs []*source.File, optLevel string) (prog *resolve.Program, ds []diag.Diagnostic, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = &InternalError{Err: errorf("%v", r)}
 		}
 	}()
-	prog = resolve.ResolveFor(srcs, cliOpt == "release")
+	prog = resolve.ResolveFor(srcs, optLevel == "release")
 	if len(prog.Diags) > 0 {
 		return prog, prog.Diags, nil
 	}
 	return prog, check.Check(prog), nil
 }
 
-func showCopies(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
-	mod, ds, err := Build(srcs, cliOpt)
+func showCopies(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
+	mod, ds, err := Build(srcs, optLevel)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}
@@ -146,8 +146,8 @@ func showCopies(req Request, wire string, srcs []*source.File, stdout, stderr io
 	return respond(stdout, wire, analysis.Copies(mod, req.Target), nil)
 }
 
-func showAllocations(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
-	mod, ds, err := Build(srcs, cliOpt)
+func showAllocations(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
+	mod, ds, err := Build(srcs, optLevel)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}
@@ -157,17 +157,17 @@ func showAllocations(req Request, wire string, srcs []*source.File, stdout, stde
 	return respond(stdout, wire, analysis.Allocations(mod), nil)
 }
 
-func showBoundsChecks(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
-	return showBoundsChecksWith(analysis.ClassifyBounds, req, wire, srcs, stdout, stderr)
+func showBoundsChecks(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
+	return showBoundsChecksWith(analysis.ClassifyBounds, req, wire, optLevel, srcs, stdout, stderr)
 }
 
 // showBoundsChecksWith answers show-bounds-checks, with each unproven
 // bounds entry's reason and hint from classify at schema_version 0.5
 // (specs/unproven-reasons R3); an older version's request never
 // classifies (R5).
-func showBoundsChecksWith(classify analysis.Classifier, req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
+func showBoundsChecksWith(classify analysis.Classifier, req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
 	if diag.Before05(wire) {
-		mod, ds, err := Build(srcs, cliOpt)
+		mod, ds, err := Build(srcs, optLevel)
 		if err != nil {
 			return internal(req, wire, err, stdout, stderr)
 		}
@@ -176,7 +176,7 @@ func showBoundsChecksWith(classify analysis.Classifier, req Request, wire string
 		}
 		return respond(stdout, wire, analysis.BoundsChecks(mod), nil)
 	}
-	prog, mod, ds, err := buildProg(srcs, cliOpt, opt.OptionsFor(cliOpt))
+	prog, mod, ds, err := buildProg(srcs, optLevel, opt.OptionsFor(optLevel))
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}
@@ -209,7 +209,7 @@ func classifyChecks(classify analysis.Classifier, prog *resolve.Program, srcs []
 	return res, nil
 }
 
-func emitAsm(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
+func emitAsm(req Request, wire, _ string, srcs []*source.File, stdout, stderr io.Writer) int {
 	asm, ds, err := native.EmitAsm(srcs, req.Target)
 	if err != nil {
 		return internal(req, wire, &InternalError{Err: err}, stdout, stderr)
@@ -220,8 +220,8 @@ func emitAsm(req Request, wire string, srcs []*source.File, stdout, stderr io.Wr
 	return respond(stdout, wire, diag.EmitAsmResult{Target: req.Target, Asm: asm}, nil)
 }
 
-func showEffects(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
-	mod, ds, err := Build(srcs, cliOpt)
+func showEffects(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
+	mod, ds, err := Build(srcs, optLevel)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}
@@ -233,7 +233,7 @@ func showEffects(req Request, wire string, srcs []*source.File, stdout, stderr i
 
 // applyStructuredEdit implements apply-structured-edit (§16): all-or-nothing
 // application, then the new sources with the diagnostics of a check on them.
-func applyStructuredEdit(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
+func applyStructuredEdit(req Request, wire, _ string, srcs []*source.File, stdout, stderr io.Writer) int {
 	if req.Edit == nil {
 		return fail(stdout, "API_MALFORMED_REQUEST", "apply-structured-edit requires an edit")
 	}

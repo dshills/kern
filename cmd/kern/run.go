@@ -139,10 +139,6 @@ func buildProg(srcs []*source.File, optLevel string, o opt.Options) (*resolve.Pr
 	return prog, mod, nil, nil
 }
 
-// cliOpt is the `--opt` level of the current machine command, set by main
-// before dispatch (the §16 request carries no configuration).
-var cliOpt = "debug"
-
 // parseRunArgs separates the run subcommand's flags, files and program args.
 func parseRunArgs(args []string) (BuildOptions, []string, []string, error) {
 	opts := BuildOptions{Opt: "debug", Env: "hosted", StackBytes: 8 << 20}
@@ -289,8 +285,8 @@ func runProgram(args []string, stdout, stderr io.Writer) int {
 }
 
 // emitIR implements the emit-ir machine command.
-func emitIR(req Request, wire string, srcs []*source.File, stdout, stderr io.Writer) int {
-	mod, ds, err := Build(srcs, cliOpt)
+func emitIR(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
+	mod, ds, err := Build(srcs, optLevel)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}

@@ -255,7 +255,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			cfg.Env = *m.Env
 		}
 	}
-	cliOpt = cfg.Opt
 	if cliTarget != "" {
 		req.Target = cliTarget
 	}
@@ -272,13 +271,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runFormat(req, wire, srcs, human, writeInPlace, stdout, stderr)
 	}
 	if cmd == "emit-ir" {
-		return emitIR(req, wire, srcs, stdout, stderr)
+		return emitIR(req, wire, cfg.Opt, srcs, stdout, stderr)
 	}
 	if cmd == "explain-ownership" {
 		return explainOwnership(req, wire, srcs, stdout, stderr)
 	}
 	if fn, ok := analysisCommands[cmd]; ok {
-		return fn(req, wire, srcs, stdout, stderr)
+		return fn(req, wire, cfg.Opt, srcs, stdout, stderr)
 	}
 	cfg.Target = req.Target
 	return runCheck(req, wire, srcs, human, cacheDir, cfg, freestandingTriple(givenTarget), stdout, stderr, checkDeps{budget: budgetDefaults(), hosted: hostedDefaults()})

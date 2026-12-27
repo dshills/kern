@@ -97,7 +97,7 @@ func TestBoundsReasonsClassifyOnlyAt05(t *testing.T) {
 		classify, calls := counting()
 		var out, errb bytes.Buffer
 		req := Request{SchemaVersion: tc.wire, Command: "show-bounds-checks", Files: []string{reasonsFixture}}
-		if code := showBoundsChecksWith(classify, req, tc.wire, []*source.File{src}, &out, &errb); code != 0 {
+		if code := showBoundsChecksWith(classify, req, tc.wire, "debug", []*source.File{src}, &out, &errb); code != 0 {
 			t.Fatalf("%s: exit %d: %s%s", tc.wire, code, out.String(), errb.String())
 		}
 		if *calls != tc.calls {
@@ -117,7 +117,7 @@ func TestBoundsReasonsClassifierPanic(t *testing.T) {
 	}
 	var out, errb bytes.Buffer
 	req := Request{SchemaVersion: "0.5", Command: "show-bounds-checks", Files: []string{reasonsFixture}}
-	code := showBoundsChecksWith(boom, req, "0.5", []*source.File{src}, &out, &errb)
+	code := showBoundsChecksWith(boom, req, "0.5", "debug", []*source.File{src}, &out, &errb)
 	if code == 0 || !strings.Contains(out.String()+errb.String(), "boom") {
 		t.Errorf("exit %d: %s%s", code, out.String(), errb.String())
 	}
