@@ -118,6 +118,11 @@ type Func struct {
 	// Inlined marks a function every call of which was inlined (opt.Inline)
 	// and that nothing references any more: not emitted, run or reported.
 	Inlined bool
+	// Cold marks a private user growth/reallocation slow path that every
+	// caller enters only conditionally while every path through it allocates
+	// on the heap (opt.Inline). Emitted `noinline cold` so LLVM keeps it out
+	// of its hot caller's stack frame and register budget.
+	Cold bool
 	// Closure marks the function a closure expression lowered to: its
 	// first Captures parameters are the captured accesses, supplied from
 	// the closure value's environment at every call through it (spec §4).

@@ -1303,3 +1303,48 @@ func TestExecOptions(t *testing.T) {
 		t.Fatalf("OptionsFor(release) = %+v, want the user inliner only", o)
 	}
 }
+
+// TestColdGrowthPath checks that a conditional heap-allocating slow path
+// called out of a hot operation (like a growable container's grow method) is
+// marked Cold and kept out of its caller, while unconditional setup helpers
+// and non-allocating helpers are not marked Cold.
+func TestColdGrowthPath(t *testing.T) {
+	src := `module t
+struct Table { data: Vec[u64]; cap: usize; len: usize }
+func new_table(cap: usize) -> Table {
+    v := Vec[u64].new()
+    v.resize(cap, 0u64)
+    return Table { data: move v, cap: cap, len: 0usize }
+}
+impl Table {
+    func grow(edit self) {
+        bigger := new_table(self.cap * 2usize)
+        for i in 0usize..self.len { bigger.insert(self.data.get(i)) }
+        self = bigger
+    }
+    func insert(edit self, x: u64) {
+        if self.len >= self.cap { self.grow() }
+        with slot := self.data.at(self.len) { slot = x }
+        self.len = self.len + 1usize
+    }
+}
+func main() -> i32 {
+    tb := new_table(4usize)
+    for i in 0u64..16u64 { tb.insert(i) }
+    print_u64(tb.data.get(15usize))
+    println()
+    return 0i32
+}
+`
+	_, inl := same(t, src)
+	grow := inl.Func("Table.grow")
+	if grow == nil || !grow.Cold || grow.Inlined {
+		t.Fatalf("Table.grow must be marked Cold and kept out-of-line: %+v", grow)
+	}
+	if nt := inl.Func("t.new_table"); nt != nil && nt.Cold {
+		t.Fatalf("unconditional setup helper t.new_table must not be marked Cold")
+	}
+	if ins := inl.Func("Table.insert"); ins != nil && ins.Cold {
+		t.Fatalf("hot caller Table.insert must not be marked Cold")
+	}
+}

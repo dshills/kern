@@ -593,11 +593,25 @@ func (e *emitter) symOf(f *ir.Func) string {
 	return fnSym(f.Name)
 }
 
+// derefAttr returns the nonnull dereferenceable(N) suffix for a single-object
+// pointer parameter of type t, or "" when t is zero-sized or saturated.
+// Alignment is deliberately omitted because an unsafe caller may pass an
+// access to a field inside a packed struct (docs/reports/perf-review.md §4.6).
+func derefAttr(t resolve.Type) string {
+	sz := layout.Of(t).Size
+	if sz <= 0 || sz >= layout.MaxSize {
+		return ""
+	}
+	return fmt.Sprintf(" nonnull dereferenceable(%d)", sz)
+}
+
 // paramDecls renders one parameter's LLVM declaration(s): a sequence access
 // is two scalars (pointer, length) so that aliasing attributes apply to the
 // pointer. Aliasing per spec §5.4: `edit` is noalias, a `view` of a
 // non-Interior type is noalias readonly, a `view` of an Interior type
-// carries nothing; `out` is noalias.
+// carries nothing; `out` is noalias. Non-sequence accesses, `out`, and
+// by-memory large aggregates also carry nonnull dereferenceable(N) so LLVM
+// LICM can hoist conditional field loads out of loops.
 func (e *emitter) paramDecls(f *ir.Func, p *ir.Local, i int) []string {
 	switch p.Conv {
 	case ast.ConvView, ast.ConvEdit:
@@ -612,13 +626,20 @@ func (e *emitter) paramDecls(f *ir.Func, p *ir.Local, i int) []string {
 		if seq {
 			return []string{fmt.Sprintf("ptr%s %%p%d.p", attrs, i), fmt.Sprintf("i64 %%p%d.n", i)}
 		}
+		if !cABI(f) {
+			attrs += derefAttr(elem)
+		}
 		return []string{fmt.Sprintf("ptr%s %%p%d", attrs, i)}
 	case ast.ConvOut:
-		return []string{fmt.Sprintf("ptr noalias %%p%d", i)}
+		attrs := " noalias"
+		if !cABI(f) {
+			attrs += derefAttr(p.Type)
+		}
+		return []string{fmt.Sprintf("ptr%s %%p%d", attrs, i)}
 	}
 	if !cABI(f) && isLarge(p.Type) {
 		// the caller's copy, read once into this function's slot
-		return []string{fmt.Sprintf("ptr noalias readonly %%p%d", i)}
+		return []string{fmt.Sprintf("ptr noalias readonly%s %%p%d", derefAttr(p.Type), i)}
 	}
 	t := e.lty(p.Type)
 	if t == "i1" && f.Extern != "" {
@@ -684,7 +705,7 @@ func (e *emitter) function(f *ir.Func) {
 	}
 	var ps []string
 	if !cABI(f) && retInMemory(f.Rets) {
-		ps = append(ps, "ptr noalias "+retSlot) // where the result is written
+		ps = append(ps, fmt.Sprintf("ptr noalias%s %s", derefAttr(f.Rets[0]), retSlot)) // where the result is written
 	}
 	if f.Closure {
 		ps = append(ps, "ptr %env") // the captures, stored by MakeClosure
@@ -842,6 +863,11 @@ func (e *emitter) function(f *ir.Func) {
 		// inlines a function called from one place whatever its size and
 		// discards the copy (docs/reports/gap-diagnosis.md)
 		linkage = "internal "
+		if f.Cold && !e.opts.KeepFrames {
+			// a conditional heap-allocation slow path (opt.coldGrowthFuncs):
+			// kept out of its hot caller's stack frame and register budget
+			attrs = " noinline cold"
+		}
 	}
 	if e.opts.KeepFrames && !f.Library {
 		// a debug build made with --backtrace: every user function keeps
@@ -1016,8 +1042,9 @@ func (e *emitter) libraryThunk(f *ir.Func) string {
 	e.glue[name] = true
 	var ps, args []string
 	if retInMemory(f.Rets) {
-		ps = append(ps, "ptr noalias "+retSlot)
-		args = append(args, "ptr noalias "+retSlot)
+		retDecl := fmt.Sprintf("ptr noalias%s %s", derefAttr(f.Rets[0]), retSlot)
+		ps = append(ps, retDecl)
+		args = append(args, retDecl)
 	}
 	for i, p := range f.Params {
 		decls := e.paramDecls(f, p, i)
@@ -1059,12 +1086,12 @@ func (e *emitter) externThunk(f *ir.Func) string {
 	var ps, args []string
 	var b strings.Builder
 	if retInMemory(f.Rets) {
-		ps = append(ps, "ptr noalias "+retSlot)
+		ps = append(ps, fmt.Sprintf("ptr noalias%s %s", derefAttr(f.Rets[0]), retSlot))
 	}
 	for i, p := range f.Params {
 		t := e.lty(p.Type)
 		if isLarge(p.Type) {
-			ps = append(ps, fmt.Sprintf("ptr noalias readonly %%p%d", i))
+			ps = append(ps, fmt.Sprintf("ptr noalias readonly%s %%p%d", derefAttr(p.Type), i))
 			fmt.Fprintf(&b, "  %%a%d = load %s, ptr %%p%d\n", i, t, i)
 			args = append(args, fmt.Sprintf("%s %%a%d", t, i))
 			continue

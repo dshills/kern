@@ -66,17 +66,23 @@ var MaxCallerSize = 2048
 func Inline(mod *ir.Module) {
 	funcs := append([]*ir.Func(nil), mod.Funcs...)
 	sort.Slice(funcs, func(i, j int) bool { return funcs[i].Name < funcs[j].Name })
+	sites := callSites(mod, funcs)
+	cold := coldGrowthFuncs(mod, funcs, sites)
+	for g := range cold {
+		g.Cold = true
+	}
 	in := &inliner{
 		mod:       mod,
-		recursive: recursiveFuncs(mod, funcs),
+		recursive: recursiveFuncsSkip(mod, funcs, cold),
 		sizes:     make(map[*ir.Func]int, len(funcs)),
-		sites:     callSites(mod, funcs),
+		sites:     sites,
+		cold:      cold,
 		loops:     make(map[*ir.Func]bool, len(funcs)),
 	}
 	for _, f := range funcs {
 		in.sizes[f] = size(f)
 	}
-	for _, f := range callOrder(mod, funcs) {
+	for _, f := range callOrderSkip(mod, funcs, cold) {
 		if f.Entry == nil {
 			continue
 		}
@@ -87,12 +93,14 @@ func Inline(mod *ir.Module) {
 
 // inliner holds what the pass decides eligibility from, recorded before
 // any function is rewritten: the functions in recursive components, every
-// function's size as lowered, and its direct call sites over the module.
+// function's size as lowered, its direct call sites over the module, and
+// any detected cold growth slow paths.
 type inliner struct {
 	mod       *ir.Module
 	recursive map[*ir.Func]bool
 	sizes     map[*ir.Func]int // size as lowered, before the pass
 	sites     map[*ir.Func]int // direct call sites as lowered; -1 when otherwise referenced
+	cold      map[*ir.Func]bool
 	loops     map[*ir.Func]bool
 	rawWr     map[*ir.Func]bool
 }
@@ -175,6 +183,8 @@ func (in *inliner) eligible(f, g *ir.Func) bool {
 		return false // library bodies keep their call-site trap spans and reporting
 	case g.Release != "":
 		return false
+	case in.cold[g]:
+		return false // a cold growth slow path stays out of its hot caller
 	case recursive[g]:
 		return false // a recursive function, or one in a recursive component, is never copied
 	}
@@ -292,13 +302,13 @@ func successors(t ir.Term) []*ir.Block {
 	return nil
 }
 
-// directCallees lists the functions f calls directly, in call order.
-func directCallees(mod *ir.Module, f *ir.Func) []*ir.Func {
+// directCalleesSkip lists the functions f calls directly, excluding skip, in call order.
+func directCalleesSkip(mod *ir.Module, f *ir.Func, skip map[*ir.Func]bool) []*ir.Func {
 	var out []*ir.Func
 	for _, b := range f.Blocks {
 		for _, in := range b.Instrs {
 			if c, ok := in.(*ir.Call); ok && c.Fn == nil && c.Intrinsic == "" {
-				if g := mod.Func(c.Callee); g != nil {
+				if g := mod.Func(c.Callee); g != nil && !skip[g] {
 					out = append(out, g)
 				}
 			}
@@ -309,7 +319,7 @@ func directCallees(mod *ir.Module, f *ir.Func) []*ir.Func {
 
 // components computes the strongly connected components of the direct
 // call graph (Tarjan), numbering each function with its component.
-func components(mod *ir.Module, funcs []*ir.Func) map[*ir.Func]int {
+func components(mod *ir.Module, funcs []*ir.Func, skip map[*ir.Func]bool) map[*ir.Func]int {
 	index := map[*ir.Func]int{}
 	low := map[*ir.Func]int{}
 	onStack := map[*ir.Func]bool{}
@@ -323,7 +333,7 @@ func components(mod *ir.Module, funcs []*ir.Func) map[*ir.Func]int {
 		next++
 		stack = append(stack, f)
 		onStack[f] = true
-		for _, g := range directCallees(mod, f) {
+		for _, g := range directCalleesSkip(mod, f, skip) {
 			if _, seen := index[g]; !seen {
 				strong(g)
 				if low[g] < low[f] {
@@ -358,7 +368,11 @@ func components(mod *ir.Module, funcs []*ir.Func) map[*ir.Func]int {
 // member, or that call themselves: never inlined anywhere (which also
 // keeps a component's members from inlining one another).
 func recursiveFuncs(mod *ir.Module, funcs []*ir.Func) map[*ir.Func]bool {
-	componentOf := components(mod, funcs)
+	return recursiveFuncsSkip(mod, funcs, nil)
+}
+
+func recursiveFuncsSkip(mod *ir.Module, funcs []*ir.Func, skip map[*ir.Func]bool) map[*ir.Func]bool {
+	componentOf := components(mod, funcs, skip)
 	members := map[int]int{}
 	for _, c := range componentOf {
 		members[c]++
@@ -369,7 +383,7 @@ func recursiveFuncs(mod *ir.Module, funcs []*ir.Func) map[*ir.Func]bool {
 			rec[f] = true
 			continue
 		}
-		for _, g := range directCallees(mod, f) {
+		for _, g := range directCalleesSkip(mod, f, skip) {
 			if g == f {
 				rec[f] = true
 			}
@@ -382,6 +396,10 @@ func recursiveFuncs(mod *ir.Module, funcs []*ir.Func) map[*ir.Func]bool {
 // order of the component graph; ties by name, which the input order
 // already is).
 func callOrder(mod *ir.Module, funcs []*ir.Func) []*ir.Func {
+	return callOrderSkip(mod, funcs, nil)
+}
+
+func callOrderSkip(mod *ir.Module, funcs []*ir.Func, skip map[*ir.Func]bool) []*ir.Func {
 	var order []*ir.Func
 	seen := map[*ir.Func]bool{}
 	var visit func(f *ir.Func)
@@ -390,7 +408,7 @@ func callOrder(mod *ir.Module, funcs []*ir.Func) []*ir.Func {
 			return
 		}
 		seen[f] = true
-		for _, g := range directCallees(mod, f) {
+		for _, g := range directCalleesSkip(mod, f, skip) {
 			visit(g)
 		}
 		order = append(order, f)

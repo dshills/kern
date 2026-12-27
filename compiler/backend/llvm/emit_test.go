@@ -111,10 +111,10 @@ extern "C" func kern_entry(x: u64) -> u64 { depth = depth + 1u32; return x }
 func main() -> i32 { return 0i32 }
 `)
 	for _, want := range []string{
-		"ptr noalias readonly %p0.p, i64 %p0.n", // sequence view: two scalars with attributes
-		"ptr noalias readonly %p1",              // view of a plain struct
-		"ptr noalias %p2",                       // edit
-		"ptr %p3",                               // view of an Interior type: no attributes
+		"ptr noalias readonly %p0.p, i64 %p0.n",                 // sequence view: two scalars, no nonnull/dereferenceable
+		"ptr noalias readonly nonnull dereferenceable(16) %p1",  // view of a plain struct
+		"ptr noalias nonnull dereferenceable(16) %p2",           // edit
+		"ptr nonnull dereferenceable(8) %p3",                    // view of an Interior type: no aliasing attrs
 		"attributes #0 = { \"probe-stack\"=\"inline-asm\" \"frame-pointer\"=\"all\" }",
 		"thread_local global i32 0",
 		"define i64 @kern_entry(i64 %p0) #0",
@@ -761,6 +761,82 @@ func main() -> i32 {
 		}
 		if out, err := exec.Command(clang, "-x", "ir", "-O2", "-c", "-Wno-override-module", "-o", obj, ll).CombinedOutput(); err != nil {
 			t.Fatalf("clang rejected release sync IR: %v\n%s", err, out)
+		}
+	}
+}
+
+// TestEmitColdAndParamFacts checks that cold growth paths (opt.Inline) emit
+// `noinline cold`, single-object view/edit/out/large-by-ptr parameters carry
+// `nonnull dereferenceable(N)`, and zero-sized/sequence parameters do not.
+func TestEmitColdAndParamFacts(t *testing.T) {
+	src := `module t
+struct Empty {}
+struct Table { data: Vec[u64]; cap: usize; len: usize }
+func new_table(cap: usize) -> Table {
+    v := Vec[u64].new()
+    v.resize(cap, 0u64)
+    return Table { data: move v, cap: cap, len: 0usize }
+}
+impl Table {
+    func grow(edit self) {
+        bigger := new_table(self.cap * 2usize)
+        for i in 0usize..self.len { bigger.insert(self.data.get(i)) }
+        self = bigger
+    }
+    func insert(edit self, x: u64) {
+        if self.len >= self.cap { self.grow() }
+        with slot := self.data.at(self.len) { slot = x }
+        self.len = self.len + 1usize
+    }
+}
+func touch(e: view[Empty], xs: view[[]u64], dst: out u64) {
+    dst = u64(len(xs))
+}
+func main() -> i32 {
+    tb := new_table(4usize)
+    for i in 0u64..16u64 { tb.insert(i) }
+    var d: u64
+    e := Empty {}
+    with v := tb.data.as_view() { touch(e, v, out d) }
+    return i32(d)
+}
+`
+	f := &source.File{Name: "t.kern", Bytes: []byte(src)}
+	prog := resolve.ResolveFor([]*source.File{f}, true)
+	if len(prog.Diags) > 0 {
+		t.Fatalf("resolve: %v", prog.Diags)
+	}
+	if ds := check.Check(prog); len(ds) > 0 {
+		t.Fatalf("check: %v", ds)
+	}
+	mod, ds := lower.Lower(prog)
+	if len(ds) > 0 {
+		t.Fatalf("lower: %v", ds)
+	}
+	if err := opt.Run(mod, opt.ExecOptionsFor("release")); err != nil {
+		t.Fatalf("opt: %v", err)
+	}
+	relIR, errs := llvm.EmitWith(mod, llvm.Options{Triple: "aarch64-apple-macosx", Release: true})
+	if len(errs) > 0 {
+		t.Fatalf("emit: %v", errs)
+	}
+	if !strings.Contains(relIR, `define internal void @"Table.grow"(ptr noalias nonnull dereferenceable(40) %p0) noinline cold #0`) {
+		t.Fatalf("expected Table.grow to be noinline cold with dereferenceable(40):\n%s", relIR)
+	}
+	// Empty struct (size 0) must not get dereferenceable; sequence view must not get nonnull/dereferenceable.
+	dbgIR := emit(t, src)
+	if !strings.Contains(dbgIR, `define internal void @"t.touch"(ptr noalias readonly %p0, ptr noalias readonly %p1.p, i64 %p1.n, ptr noalias nonnull dereferenceable(8) %p2)`) {
+		t.Fatalf("unexpected touch parameter attrs:\n%s", dbgIR)
+	}
+	if clang, err := exec.LookPath("clang"); err == nil {
+		dir := t.TempDir()
+		ll := filepath.Join(dir, "cold.ll")
+		obj := filepath.Join(dir, "cold.o")
+		if err := os.WriteFile(ll, []byte(relIR), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(clang, "-x", "ir", "-O2", "-c", "-Wno-override-module", "-o", obj, ll).CombinedOutput(); err != nil {
+			t.Fatalf("clang rejected cold/param-facts IR: %v\n%s", err, out)
 		}
 	}
 }
