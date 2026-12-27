@@ -35,20 +35,24 @@ struct Output { status: ExitStatus; stdout: Vec[u8]; stderr: Vec[u8] }
 func proc_env_count() -> usize
 func proc_env_at(i: usize, buf: edit[]u8) -> usize
 
-// env_entry returns entry i of the start-time environment, `name=value`.
-func env_entry(i: usize) -> Vec[u8] {
-    buf := Vec[u8].new()
-    buf.resize(256usize, 0u8)
+// env_entry_into reads entry i of the start-time environment into buf,
+// growing buf as needed, and returns the entry's length.
+func env_entry_into(i: usize, buf: edit[Vec[u8]]) -> usize {
+    if buf.len() == 0usize { buf.resize(256usize, 0u8) }
     while true {
         var n: usize = 0usize
         with e := buf.as_edit() { n = proc_env_at(i, e) }
-        if n <= buf.len() {
-            entry := Vec[u8].new()
-            with b := buf.as_view() { entry.extend(b[0usize : n]) }
-            return entry
-        }
+        if n <= buf.len() { return n }
         buf.resize(n, 0u8)
     }
+    return 0usize
+}
+
+// env_entry returns entry i of the start-time environment, `name=value`.
+func env_entry(i: usize) -> Vec[u8] {
+    buf := Vec[u8].new()
+    n := env_entry_into(i, buf)
+    buf.resize(n, 0u8)
     return buf
 }
 
@@ -69,21 +73,21 @@ func valid_name(name: view[]u8) -> bool {
 func env(name: view[]u8) -> Option[Vec[u8]] {
     if !valid_name(name) { return None }
     n := proc_env_count()
+    k := len(name)
+    buf := Vec[u8].new()
     var i: usize = 0usize
     while i < n {
-        e := env_entry(i)
-        k := len(name)
-        if e.len() > k && e.get(k) == 61u8 {
+        m := env_entry_into(i, buf)
+        if m > k && buf.get(k) == 61u8 {
             var same: bool = true
             var j: usize = 0usize
             while j < k {
-                if e.get(j) != name[j] { same = false; break }
+                if buf.get(j) != name[j] { same = false; break }
                 j = j + 1usize
             }
             if same {
                 v := Vec[u8].new()
-                m := e.len()
-                with b := e.as_view() { v.extend(b[k + 1usize : m]) }
+                with b := buf.as_view() { v.extend(b[k + 1usize : m]) }
                 return Some(v)
             }
         }
@@ -272,14 +276,14 @@ impl Command {
                             with nv := name.as_view() { named = names_entry(e, nv) }
                         }
                         if !named {
-                            next.push(list.get(j).clone())
+                            next.push(replace(list.at(j), Vec[u8].new()))
                         } else if !placed {
-                            next.push(entry.clone())
+                            next.push(replace(entry, Vec[u8].new()))
                             placed = true
                         }
                         j = j + 1usize
                     }
-                    if !placed { next.push(entry.clone()) }
+                    if !placed { next.push(replace(entry, Vec[u8].new())) }
                 }
                 Remove(name) => {
                     var j: usize = 0usize
@@ -288,7 +292,7 @@ impl Command {
                         with e := list.get(j).as_view() {
                             with nv := name.as_view() { named = names_entry(e, nv) }
                         }
-                        if !named { next.push(list.get(j).clone()) }
+                        if !named { next.push(replace(list.at(j), Vec[u8].new())) }
                         j = j + 1usize
                     }
                 }

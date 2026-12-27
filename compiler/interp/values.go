@@ -236,16 +236,73 @@ func (s *seqRef) at(i int) ref {
 
 // rawSeq is a run of elements of one type in the interpreter's raw memory.
 type rawSeq struct {
-	it   *Interp
-	base uint64
-	elem resolve.Type
+	it       *Interp
+	base     uint64
+	elem     resolve.Type
+	elemSize uint64
+}
+
+func newRawSeq(it *Interp, base uint64, elem resolve.Type) *rawSeq {
+	return &rawSeq{it: it, base: base, elem: elem, elemSize: uint64(layout.Of(elem).Size)}
 }
 
 func (r *rawSeq) at(i int) ref { return r.elemAt(i) }
 
 // elemAt is at without the ref around its result.
 func (r *rawSeq) elemAt(i int) rawRef {
-	return rawRef{it: r.it, addr: r.base + uint64(i)*uint64(layout.Of(r.elem).Size), t: r.elem}
+	return rawRef{it: r.it, addr: r.base + uint64(i)*r.elemSize, t: r.elem}
+}
+
+// readBytes copies n bytes from the start of s into dst.
+func (s *seqRef) readBytes(dst []byte) {
+	if len(dst) == 0 {
+		return
+	}
+	if s.raw != nil && s.raw.elemSize == 1 {
+		if raw, _ := s.raw.it.rawSpan(s.raw.base+uint64(s.lo), uint64(len(dst))); raw != nil {
+			copy(dst, raw)
+			return
+		}
+	}
+	for i := range dst {
+		dst[i] = byte(u64(s.at(i).get()))
+	}
+}
+
+// writeBytes copies min(len(src), s.length()) bytes from src into s.
+func (s *seqRef) writeBytes(src []byte) int {
+	n := min(len(src), s.length())
+	if n == 0 {
+		return 0
+	}
+	if s.raw != nil && s.raw.elemSize == 1 {
+		if raw, ro := s.raw.it.rawSpan(s.raw.base+uint64(s.lo), uint64(n)); raw != nil && !ro {
+			copy(raw, src[:n])
+			return n
+		}
+	}
+	for i := 0; i < n; i++ {
+		s.at(i).set(intVal(tyU8, uint64(src[i])))
+	}
+	return n
+}
+
+// writeString copies min(len(src), s.length()) bytes from src into s.
+func (s *seqRef) writeString(src string) int {
+	n := min(len(src), s.length())
+	if n == 0 {
+		return 0
+	}
+	if s.raw != nil && s.raw.elemSize == 1 {
+		if raw, ro := s.raw.it.rawSpan(s.raw.base+uint64(s.lo), uint64(n)); raw != nil && !ro {
+			copy(raw, src[:n])
+			return n
+		}
+	}
+	for i := 0; i < n; i++ {
+		s.at(i).set(intVal(tyU8, uint64(src[i])))
+	}
+	return n
 }
 
 // rawRef is a place in raw memory: a value of type t at addr in its §4.1
@@ -290,7 +347,7 @@ func (r rawRef) variantField(tag, i int) ref {
 // elems returns the window over a raw array place.
 func (r rawRef) elems() *seqRef {
 	arr := r.t.(*resolve.Array)
-	return &seqRef{raw: &rawSeq{it: r.it, base: r.addr, elem: arr.Elem}, lo: 0, hi: arr.Len}
+	return &seqRef{raw: newRawSeq(r.it, r.addr, arr.Elem), lo: 0, hi: arr.Len}
 }
 
 // ---- library objects (runtime-provided) ----

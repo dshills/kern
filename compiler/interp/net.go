@@ -237,10 +237,7 @@ func addrRec(ip net.IP, port int, zone string) []byte {
 }
 
 func putBytes(dst Value, b []byte) {
-	seq := byteSeq(acc(dst))
-	for i := 0; i < len(b) && i < seq.length(); i++ {
-		seq.at(i).set(mkInt(tyU8, uint64(b[i])))
-	}
+	byteSeq(acc(dst)).writeBytes(b)
 }
 
 // deadline is the time a timed call gives up, or no time at all. A

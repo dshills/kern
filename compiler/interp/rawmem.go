@@ -754,9 +754,9 @@ func (it *Interp) decode(b []byte, t resolve.Type) Value {
 			return mkFloat("f64", math.Float64frombits(binary.LittleEndian.Uint64(b)))
 		}
 		ty := tyOf(x.Name)
-		return mkInt(ty, getInt(b, int(width(ty)/8)))
+		return intVal(ty, getInt(b, int(width(ty)/8)))
 	case *resolve.RawPtr:
-		return mkInt(tyUsize, getInt(b, 8))
+		return intVal(tyUsize, getInt(b, 8))
 	case *resolve.Func:
 		if v := it.heap.handleValue(getInt(b, 8)); v != nil {
 			return v

@@ -528,9 +528,7 @@ func procRead(it *Interp, a []Value, _ callCtx) []Value {
 		}
 		return i64Val(-int64(errnoOf(err)))
 	}
-	for i := 0; i < n; i++ {
-		seq.at(i).set(mkInt(tyU8, uint64(buf[i])))
-	}
+	seq.writeBytes(buf[:n])
 	return i64Val(int64(n))
 }
 

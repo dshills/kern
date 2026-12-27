@@ -800,8 +800,14 @@ impl Vec[T] {
         res := Vec[T].with_capacity(self.size)
         n := self.size
         unsafe {
-            for i in 0usize..n {
-                ptr_store(ptr_offset(res.data, truncate[isize](i)), copy(self.get(i)))
+            if !needs_drop[T]() {
+                if n > 0usize { ptr_copy(res.data, self.data, n) }
+            } else {
+                for i in 0usize..n {
+                    with elem := ptr_view(ptr_offset(self.data, truncate[isize](i))) {
+                        ptr_store(ptr_offset(res.data, truncate[isize](i)), copy(elem))
+                    }
+                }
             }
         }
         res.size = n

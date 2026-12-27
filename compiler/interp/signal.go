@@ -399,8 +399,6 @@ func randFill(it *Interp, a []Value, _ callCtx) []Value {
 			return i32Val(-int32(syscall.EIO))
 		}
 	}
-	for i, b := range buf {
-		seq.at(i).set(mkInt(tyU8, uint64(b)))
-	}
+	seq.writeBytes(buf)
 	return i32Val(0)
 }

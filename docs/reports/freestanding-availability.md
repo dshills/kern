@@ -369,6 +369,7 @@ The two freestanding targets give the same list.
 | `net.unix_recv` | `kern_net_close`, `kern_net_recv`, `kern_net_recv_fd` |
 | `process.env` | `kern_proc_env_at`, `kern_proc_env_count` |
 | `process.env_entry` | `kern_proc_env_at` |
+| `process.env_entry_into` | `kern_proc_env_at` |
 | `process.errno_err` | `kern_proc_errno` |
 | `process.fail_next_io` | `kern_proc_fault_arm` |
 | `process.gather` | `kern_join_drop`, `kern_join_get`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_read`, `kern_proc_write`, `kern_scope_drop`, `kern_scope_new`, `kern_scope_spawn` |

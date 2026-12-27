@@ -264,6 +264,8 @@ struct Regex nocopy {
     is_lit: bool
     anchored: bool
     nullable: bool
+    has_first_byte: bool
+    first_byte: u8
     first: ByteSet
     ngroups: usize
 }
@@ -1021,6 +1023,16 @@ func compile_with(pattern: view[]u8, o: Options) -> Result[Regex, CompileErr] {
     lit := Vec[u8].new()
     is_lit := c.literal(root, lit)
     if !is_lit { lit.clear() }
+    var first_count: u32 = 0u32
+    var first_byte: u8 = 0u8
+    for wi in 0usize..4usize {
+        word := first.w[wi]
+        if word != 0u64 {
+            first_count = first_count + count_ones(word)
+            first_byte = truncate[u8](wi * 64usize + usize(count_trailing_zeros(word)))
+        }
+    }
+    has_first_byte := !nullable && first_count == 1u32
     return Ok(Regex {
         prog: replace(c.prog, Vec[Inst].new()),
         sets: replace(c.sets, Vec[ByteSet].new()),
@@ -1028,6 +1040,8 @@ func compile_with(pattern: view[]u8, o: Options) -> Result[Regex, CompileErr] {
         is_lit: is_lit,
         anchored: anchored,
         nullable: nullable,
+        has_first_byte: has_first_byte,
+        first_byte: first_byte,
         first: first,
         ngroups: c.ngroups,
     })
@@ -1124,7 +1138,7 @@ struct Best { found: bool; start: usize; end: usize }
 // records the match when it is better than the best so far. An
 // instruction already entered in this generation belongs to a thread that
 // began no later, which is the one to keep.
-func run(prog: view[]Inst, sets: view[]ByteSet, first: view[ByteSet], nullable: bool, anchored: bool, text: view[]u8, from: usize, any: bool, list: edit[]u32, starts: edit[]usize, mark: edit[]u32, stack: edit[]u32, gen: edit[u32]) -> Best {
+func run(prog: view[]Inst, sets: view[]ByteSet, first: view[ByteSet], has_first_byte: bool, first_byte: u8, nullable: bool, anchored: bool, text: view[]u8, from: usize, any: bool, list: edit[]u32, starts: edit[]usize, mark: edit[]u32, stack: edit[]u32, gen: edit[u32]) -> Best {
     n := len(text)
     half := len(list) / 2usize
     best := Best { found: false, start: 0usize, end: 0usize }
@@ -1134,6 +1148,17 @@ func run(prog: view[]Inst, sets: view[]ByteSet, first: view[ByteSet], nullable: 
     stop := 0usize
     g := gen
     pos := from
+    if !nullable && !anchored {
+        if has_first_byte {
+            match str.find_byte(text[pos:n], first_byte) {
+                Some(k) => { pos = pos + k }
+                None => { return best }
+            }
+        } else {
+            while pos < n && (first.w[usize(text[pos] >> 6u32)] >> u32(text[pos] & 63u8)) & 1u64 == 0u64 { pos = pos + 1usize }
+            if pos >= n { return best }
+        }
+    }
     while true {
         // a new generation for the states at this offset
         if g == 4294967295u32 {
@@ -1237,8 +1262,15 @@ func run(prog: view[]Inst, sets: view[]ByteSet, first: view[ByteSet], nullable: 
             // nothing is under way: go on to the next byte that can begin
             // a match
             if !nullable {
-                while pos < n && (first.w[usize(text[pos] >> 6u32)] >> u32(text[pos] & 63u8)) & 1u64 == 0u64 { pos = pos + 1usize }
-                if pos >= n { break }
+                if has_first_byte {
+                    match str.find_byte(text[pos:n], first_byte) {
+                        Some(k) => { pos = pos + k }
+                        None => { break }
+                    }
+                } else {
+                    while pos < n && (first.w[usize(text[pos] >> 6u32)] >> u32(text[pos] & 63u8)) & 1u64 == 0u64 { pos = pos + 1usize }
+                    if pos >= n { break }
+                }
             }
         }
     }
@@ -1264,7 +1296,7 @@ func search(re: view[Regex], sc: edit[Scratch], text: view[]u8, from: usize, any
         }
     }
     if re.anchored && from > 0usize { return Best { found: false, start: 0usize, end: 0usize } }
-    return run(re.prog.as_view(), re.sets.as_view(), re.first, re.nullable, re.anchored, text, from, any, sc.list.as_edit(), sc.starts.as_edit(), sc.mark.as_edit(), sc.stack.as_edit(), sc.gen)
+    return run(re.prog.as_view(), re.sets.as_view(), re.first, re.has_first_byte, re.first_byte, re.nullable, re.anchored, text, from, any, sc.list.as_edit(), sc.starts.as_edit(), sc.mark.as_edit(), sc.stack.as_edit(), sc.gen)
 }
 
 // unset is the offset of a group mark no thread has passed.

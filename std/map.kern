@@ -302,6 +302,22 @@ func probe_in[K: Hashable](states: RawPtr[u8], keys: RawPtr[K], bits: u32, key: 
     return cap
 }
 
+// probe_empty finds the first empty slot for a key guaranteed absent from
+// a fresh table (no tombstones and no duplicate keys), skipping eq calls
+// during rebuild.
+contract { requires "states addresses 2^bits slots with no tombstones and at least one empty slot" }
+func probe_empty[K: Hashable](states: RawPtr[u8], bits: u32, key: view[K]) -> usize {
+    cap := 1usize << bits
+    mask := cap - 1usize
+    i := usize(key.hash() >> (64u32 - bits))
+    unsafe {
+        while ptr_load(ptr_offset(states, truncate[isize](i))) != 0u8 {
+            i = (i + 1usize) & mask
+        }
+    }
+    return i
+}
+
 impl[K, V, A: Allocator] MapIn[K, V, A] {
     func new_in(a: own A) -> MapIn[K, V, A] {
         return MapIn[K, V, A] { states: zero(), keys: zero(), vals: zero(), cap: 0usize, count: 0usize, used: 0usize, bits: 0u32, a: a }
@@ -407,7 +423,7 @@ impl[K, V, A: Allocator] MapIn[K, V, A] {
                 if self.state(j) == 2u8 {
                     k := ptr_take(self.key_ptr(j))
                     v := ptr_take(self.val_ptr(j))
-                    at := probe_in(tab.states, tab.keys, bits, k)
+                    at := probe_empty(tab.states, bits, k)
                     ptr_store(ptr_offset(tab.states, truncate[isize](at)), 2u8)
                     ptr_store(ptr_offset(tab.keys, truncate[isize](at)), k)
                     ptr_store(ptr_offset(tab.vals, truncate[isize](at)), v)
@@ -678,10 +694,14 @@ impl[K, V, A: Allocator] MapIn[K, V, A] {
     // holds a.
     contract { requires "the three buffers address cap slots allocated from a; full slots hold initialized entries" }
     func release(edit self) {
-        i := 0usize
-        while i < self.cap {
-            if self.state(i) == 2u8 { self.destroy_slot(i, true, true) }
-            i = i + 1usize
+        dk := needs_drop[K]()
+        dv := needs_drop[V]()
+        if dk || dv {
+            i := 0usize
+            while i < self.cap {
+                if self.state(i) == 2u8 { self.destroy_slot(i, dk, dv) }
+                i = i + 1usize
+            }
         }
         self.drop_table()
     }
@@ -692,15 +712,19 @@ impl[K, V, A: Allocator] MapIn[K, V, A] {
     // from the last slot to the first.
     contract { requires "the three buffers address cap slots allocated from a; full slots hold initialized entries" }
     func release_map_order(edit self) {
-        i := self.cap
-        while i > 0usize {
-            i = i - 1usize
-            if self.state(i) == 2u8 { self.destroy_slot(i, false, true) }
+        if needs_drop[V]() {
+            i := self.cap
+            while i > 0usize {
+                i = i - 1usize
+                if self.state(i) == 2u8 { self.destroy_slot(i, false, true) }
+            }
         }
-        i = self.cap
-        while i > 0usize {
-            i = i - 1usize
-            if self.state(i) == 2u8 { self.destroy_slot(i, true, false) }
+        if needs_drop[K]() {
+            i := self.cap
+            while i > 0usize {
+                i = i - 1usize
+                if self.state(i) == 2u8 { self.destroy_slot(i, true, false) }
+            }
         }
         self.drop_table()
     }

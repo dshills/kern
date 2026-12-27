@@ -147,9 +147,7 @@ func init() {
 				if p := it.pumpIfStarted(); p != nil {
 					r := p.read(buf, 0, false)
 					if r > 0 {
-						for i := 0; i < int(r); i++ {
-							seq.at(i).set(mkInt(tyU8, uint64(buf[i])))
-						}
+						seq.writeBytes(buf[:r])
 					}
 					return []Value{mkInt(tyI64, uint64(r))}
 				}
@@ -169,9 +167,7 @@ func init() {
 				}
 				return []Value{mkInt(tyI64, uint64(-errnoOf(err)))}
 			}
-			for i := 0; i < n; i++ {
-				seq.at(i).set(mkInt(tyU8, uint64(buf[i])))
-			}
+			seq.writeBytes(buf[:n])
 			return []Value{mkInt(tyI64, uint64(n))}
 		},
 		// io_read_timeout (specs/std-timeouts): one read, waiting at most
@@ -204,8 +200,8 @@ func init() {
 					r = -int64(errnoOf(err))
 				}
 			}
-			for i := 0; i < int(r); i++ {
-				seq.at(i).set(mkInt(tyU8, uint64(buf[i])))
+			if r > 0 {
+				seq.writeBytes(buf[:r])
 			}
 			return []Value{mkInt(tyI64, uint64(r))}
 		},
@@ -305,9 +301,7 @@ func init() {
 			}
 			buf := byteSeq(acc(a[1]))
 			if len(out) <= buf.length() {
-				for i, b := range out {
-					buf.at(i).set(mkInt(tyU8, uint64(b)))
-				}
+				buf.writeBytes(out)
 			}
 			return []Value{mkInt(tyI64, uint64(len(out)))}
 		},
@@ -343,9 +337,7 @@ func init() {
 				_ = os.Remove(name)
 				return fail(int(syscall.ENAMETOOLONG))
 			}
-			for i := 0; i < len(name); i++ {
-				buf.at(i).set(mkInt(tyU8, uint64(name[i])))
-			}
+			buf.writeString(name)
 			return []Value{mkInt(tyI64, uint64(len(name)))}
 		},
 		// std/process (hosted): the start-time environment
@@ -359,9 +351,7 @@ func init() {
 			}
 			e := startEnv[i]
 			seq := byteSeq(acc(a[1]))
-			for k := 0; k < len(e) && k < seq.length(); k++ {
-				seq.at(k).set(mkInt(tyU8, uint64(e[k])))
-			}
+			seq.writeString(e)
 			return []Value{mkInt(tyUsize, uint64(len(e)))}
 		},
 		"io_argc": func(it *Interp, a []Value, _ callCtx) []Value {
@@ -372,11 +362,9 @@ func init() {
 			if i < 0 || i >= len(it.sh.args) {
 				return []Value{mkInt(tyUsize, 0)}
 			}
-			arg := []byte(it.sh.args[i])
+			arg := it.sh.args[i]
 			seq := byteSeq(acc(a[1]))
-			for k := 0; k < len(arg) && k < seq.length(); k++ {
-				seq.at(k).set(mkInt(tyU8, uint64(arg[k])))
-			}
+			seq.writeString(arg)
 			return []Value{mkInt(tyUsize, uint64(len(arg)))}
 		},
 		// now_ns is monotonic: the wall clock at the first reading plus the
@@ -394,10 +382,7 @@ func init() {
 		"str_f64_digits": func(it *Interp, a []Value, _ callCtx) []Value {
 			text := f64Digits(a[0].(Float).V)
 			seq := byteSeq(acc(a[1]))
-			n := 0
-			for ; n < len(text) && n < seq.length(); n++ {
-				seq.at(n).set(mkInt(tyU8, uint64(text[n])))
-			}
+			n := seq.writeString(text)
 			return []Value{mkInt(tyUsize, uint64(n))}
 		},
 		"str_parse_f64": func(it *Interp, a []Value, _ callCtx) []Value {
@@ -770,7 +755,17 @@ func init() {
 			t := c.targ(0)
 			size := uint64(layout.Of(t).Size)
 			base := u64(a[0])
-			for i := 0; i < s.length(); i++ {
+			n := s.length()
+			if s.raw != nil && s.raw.elemSize == size && n > 0 && size > 0 {
+				total := uint64(n) * size
+				src, _ := s.raw.it.rawSpan(s.raw.base+uint64(s.lo)*size, total)
+				dst, ro := it.rawSpan(base, total)
+				if src != nil && dst != nil && !ro {
+					copy(dst, src)
+					return nil
+				}
+			}
+			for i := 0; i < n; i++ {
 				it.encode(it.rawAtW(base+uint64(i)*size, t, c.pos), t, s.at(i).get())
 			}
 			return nil
@@ -804,10 +799,10 @@ func init() {
 		"store_be":       func(it *Interp, a []Value, c callCtx) []Value { it.storeWide(a, c, true); return nil },
 		"store_le":       func(it *Interp, a []Value, c callCtx) []Value { it.storeWide(a, c, false); return nil },
 		"ptr_view_seq": func(it *Interp, a []Value, c callCtx) []Value {
-			return []Value{&Access{Seq: &seqRef{raw: &rawSeq{it: it, base: u64(a[0]), elem: c.targ(0)}, lo: 0, hi: int(u64(a[1]))}}}
+			return []Value{&Access{Seq: &seqRef{raw: newRawSeq(it, u64(a[0]), c.targ(0)), lo: 0, hi: int(u64(a[1]))}}}
 		},
 		"ptr_edit_seq": func(it *Interp, a []Value, c callCtx) []Value {
-			return []Value{&Access{Seq: &seqRef{raw: &rawSeq{it: it, base: u64(a[0]), elem: c.targ(0)}, lo: 0, hi: int(u64(a[1]))}, Edit: true}}
+			return []Value{&Access{Seq: &seqRef{raw: newRawSeq(it, u64(a[0]), c.targ(0)), lo: 0, hi: int(u64(a[1]))}, Edit: true}}
 		},
 		"ptr_edit2": func(it *Interp, a []Value, c callCtx) []Value {
 			return []Value{&Access{Ref: rawRef{it: it, addr: u64(a[0]), t: c.targ(0)}, Edit: true}, &Access{Ref: rawRef{it: it, addr: u64(a[1]), t: c.targ(0)}, Edit: true}}
@@ -1293,9 +1288,7 @@ func (it *Interp) storeWide(a []Value, c callCtx, be bool) {
 func seqBytes(a *Access) []byte {
 	seq := byteSeq(a)
 	b := make([]byte, seq.length())
-	for i := range b {
-		b[i] = byte(u64(seq.at(i).get()))
-	}
+	seq.readBytes(b)
 	return b
 }
 

@@ -211,9 +211,7 @@ func ioChmod(_ *Interp, a []Value, _ callCtx) []Value {
 func textOut(text string, dst Value) []Value {
 	buf := byteSeq(acc(dst))
 	if len(text) <= buf.length() {
-		for i := 0; i < len(text); i++ {
-			buf.at(i).set(mkInt(tyU8, uint64(text[i])))
-		}
+		buf.writeString(text)
 	}
 	return i64Val(int64(len(text)))
 }

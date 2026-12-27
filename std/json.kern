@@ -170,8 +170,14 @@ func parse_string(p: edit[Parser], s: view[]u8) -> Result[str.String, JsonErr] {
             }
             p.at = p.at + 2usize
         } else if c < 128u8 {
-            dst.push(c)
+            from := p.at
             p.at = p.at + 1usize
+            while p.at < len(s) {
+                b := s[p.at]
+                if b < 32u8 || b >= 128u8 || b == 34u8 || b == 92u8 { break }
+                p.at = p.at + 1usize
+            }
+            dst.push_str(s[from:p.at])
         } else {
             match str.utf8_decode(s, p.at) {
                 Some(r) => {
@@ -286,23 +292,26 @@ func write(v: view[Value], dst: edit[str.String]) {
 }
 
 // is_number reports whether s is exactly one JSON number.
-func is_number(s: view[]u8) -> bool {
-    if len(s) == 0usize { return false }
-    var p: Parser = Parser { at: 0usize, depth: 0usize }
-    with r := parse_number(p, s) {
-        match r {
-            Ok(v) => { return p.at == len(s) }
-            Err(e) => { return false }
-        }
-    }
-}
+func is_number(s: view[]u8) -> bool { return str.json_number(s) }
 
 // write_string appends s as a JSON string.
 func write_string(s: view[]u8, dst: edit[str.String]) {
     dst.push(34u8)
+    n := len(s)
     var i: usize = 0usize
-    while i < len(s) {
+    while i < n {
         b := s[i]
+        if b >= 32u8 && b < 128u8 && b != 34u8 && b != 92u8 {
+            from := i
+            i = i + 1usize
+            while i < n {
+                c := s[i]
+                if c < 32u8 || c >= 128u8 || c == 34u8 || c == 92u8 { break }
+                i = i + 1usize
+            }
+            dst.push_str(s[from:i])
+            continue
+        }
         i = i + 1usize
         if b >= 128u8 {
             match str.utf8_decode(s, i - 1usize) {
@@ -326,12 +335,10 @@ func write_string(s: view[]u8, dst: edit[str.String]) {
             dst.push_str("\\r")
         } else if b == 9u8 {
             dst.push_str("\\t")
-        } else if b < 32u8 {
+        } else {
             dst.push_str("\\u00")
             dst.push_padded(u64(b) / 16u64, 1usize, 48u8)
             dst.push_hex(u64(b) % 16u64)
-        } else {
-            dst.push(b)
         }
     }
     dst.push(34u8)
