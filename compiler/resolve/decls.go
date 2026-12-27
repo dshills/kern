@@ -2,7 +2,6 @@ package resolve
 
 import (
 	"bytes"
-	"embed"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -12,10 +11,8 @@ import (
 	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/parser"
 	"github.com/dshills/kern/compiler/source"
+	"github.com/dshills/kern/std"
 )
-
-//go:embed prelude/*.kern
-var preludeFS embed.FS
 
 // StdModules are the embedded standard-library modules beyond the prelude,
 // loaded when a file imports "std/<name>" (spec/types.md §1).
@@ -23,7 +20,7 @@ var StdModules = []string{"str", "map", "io", "json", "process", "time", "sync",
 
 // StdSource returns the text of an embedded std module (std/<name>.kern).
 func StdSource(name string) ([]byte, bool) {
-	b, err := preludeFS.ReadFile("prelude/" + name + ".kern")
+	b, err := std.Read(name)
 	return b, err == nil
 }
 
@@ -734,7 +731,7 @@ func PreludeSource() []byte { return Prelude(false) }
 // builds alone, spec §5.6); the other mode's lines become spaces, so every
 // offset, and with it every span, is the same in both texts.
 func Prelude(release bool) []byte {
-	b, err := preludeFS.ReadFile("prelude/core.kern")
+	b, err := std.Read("core")
 	if err != nil {
 		panic("prelude missing: " + err.Error())
 	}

@@ -271,8 +271,6 @@ func (s *Server) workspaceEntries() []string {
 				return fs.SkipDir
 			case name == "std" && filepath.Dir(path) == s.root:
 				return fs.SkipDir
-			case strings.HasSuffix(path, filepath.Join("compiler", "resolve", "prelude")):
-				return fs.SkipDir
 			}
 			return nil
 		}

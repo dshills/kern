@@ -54,7 +54,7 @@ func TestDumpAllNodes(t *testing.T) {
 // same each time (R1).
 func TestDumpCorpus(t *testing.T) {
 	n := 0
-	for _, dir := range []string{"tests", "std", "examples", filepath.Join("bench", "kern"), filepath.Join("compiler", "resolve", "prelude")} {
+	for _, dir := range []string{"tests", "std", "examples", filepath.Join("bench", "kern")} {
 		werr := filepath.Walk(filepath.Join("..", "..", dir), func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
@@ -66,7 +66,7 @@ func TestDumpCorpus(t *testing.T) {
 			if rerr != nil {
 				t.Fatal(rerr)
 			}
-			bodyless := dir == "std" || strings.Contains(dir, "prelude")
+			bodyless := dir == "std"
 			f, ds := parser.ParseWith(&source.File{Name: path, Bytes: src}, parser.Options{AllowBodyless: bodyless})
 			if len(ds) > 0 {
 				return nil
@@ -133,7 +133,7 @@ func TestDumpSpansStrips(t *testing.T) {
 		t.Error("odd.kern: the span dump without its positions is not Dump")
 	}
 	n := 0
-	for _, dir := range []string{"tests", "std", "examples", filepath.Join("bench", "kern"), filepath.Join("compiler", "resolve", "prelude")} {
+	for _, dir := range []string{"tests", "std", "examples", filepath.Join("bench", "kern")} {
 		werr := filepath.Walk(filepath.Join("..", "..", dir), func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
@@ -145,7 +145,7 @@ func TestDumpSpansStrips(t *testing.T) {
 			if rerr != nil {
 				t.Fatal(rerr)
 			}
-			bodyless := dir == "std" || strings.Contains(dir, "prelude")
+			bodyless := dir == "std"
 			f, ds := parser.ParseWith(&source.File{Name: path, Bytes: src}, parser.Options{AllowBodyless: bodyless})
 			if len(ds) > 0 {
 				return nil

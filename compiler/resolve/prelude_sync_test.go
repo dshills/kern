@@ -1,27 +1,28 @@
 package resolve
 
 import (
-	"bytes"
-	"os"
+	"sort"
 	"testing"
+
+	"github.com/dshills/kern/std"
 )
 
-// TestStdCoreMatchesPrelude keeps std/core.kern, the copy that people, the
-// benchmark harness (unsafe-line count) and the agent benchmark's system
-// prompt read, identical to the embedded prelude the compiler resolves.
-// Edit prelude/core.kern, then copy it to std/core.kern.
-func TestStdCoreMatchesPrelude(t *testing.T) {
-	for _, name := range append([]string{"core"}, StdModules...) {
-		std, err := os.ReadFile("../../std/" + name + ".kern")
-		if err != nil {
-			t.Fatal(err)
+// TestStdModulesEmbedded verifies that every file embedded in std/*.kern is
+// either the implicit prelude ("core") or listed in StdModules, and that
+// every listed module is embedded and non-empty.
+func TestStdModulesEmbedded(t *testing.T) {
+	want := append([]string{"core"}, StdModules...)
+	sort.Strings(want)
+	got := std.Names()
+	if len(got) != len(want) {
+		t.Fatalf("embedded std modules = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("embedded std modules = %v, want %v", got, want)
 		}
-		embedded, err := preludeFS.ReadFile("prelude/" + name + ".kern")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(std, embedded) {
-			t.Fatalf("std/%s.kern differs from compiler/resolve/prelude/%s.kern: copy the embedded file to std/", name, name)
+		if b, ok := StdSource(want[i]); !ok || len(b) == 0 {
+			t.Fatalf("StdSource(%q) missing or empty", want[i])
 		}
 	}
 }

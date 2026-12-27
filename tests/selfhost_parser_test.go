@@ -99,8 +99,8 @@ func TestSelfhostParser(t *testing.T) {
 			}
 		}
 	}
-	for _, d := range []string{"tests", "std", "examples", filepath.Join("bench", "kern"), filepath.Join("compiler", "resolve", "prelude")} {
-		bodyless := d == "std" || strings.Contains(d, "prelude")
+	for _, d := range []string{"tests", "std", "examples", filepath.Join("bench", "kern")} {
+		bodyless := d == "std"
 		_ = filepath.Walk(filepath.Join("..", d), func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !strings.HasSuffix(path, ".kern") {
 				return nil
@@ -192,8 +192,8 @@ func TestSelfhostSpans(t *testing.T) {
 	}
 	bin := selfhostBin(t, filepath.Join("..", "examples", "selfhost_parser"))
 	compared, rejected := 0, 0
-	for _, d := range []string{"tests", "std", "examples", filepath.Join("bench", "kern"), filepath.Join("compiler", "resolve", "prelude")} {
-		bodyless := d == "std" || strings.Contains(d, "prelude")
+	for _, d := range []string{"tests", "std", "examples", filepath.Join("bench", "kern")} {
+		bodyless := d == "std"
 		werr := filepath.Walk(filepath.Join("..", d), func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
