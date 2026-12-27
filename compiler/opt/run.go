@@ -20,6 +20,12 @@ type Options struct {
 	// InlineLibrary, only where the program runs, since the merged block
 	// keeps one source position of the loads and calls it shares.
 	MergeReturns bool
+	// HoistChecks lifts first-iteration loop-body bounds checks on
+	// monotone-decreasing or constant-bounded locals into a guarded pre-loop
+	// check before Prove runs: like MergeReturns and InlineLibrary, only
+	// where the program runs so user-level show-bounds-checks counts stay
+	// exact.
+	HoistChecks bool
 }
 
 // OptionsFor maps a build configuration's opt level to the passes the
@@ -27,10 +33,10 @@ type Options struct {
 func OptionsFor(optLevel string) Options { return Options{Inline: optLevel == "release"} }
 
 // ExecOptionsFor maps an opt level to the passes of a program that runs:
-// OptionsFor's, and in release the return merging and the library inliner.
+// OptionsFor's, and in release the return merging, check hoisting, and library inliner.
 func ExecOptionsFor(optLevel string) Options {
 	release := optLevel == "release"
-	return Options{Inline: release, InlineLibrary: release, MergeReturns: release}
+	return Options{Inline: release, InlineLibrary: release, MergeReturns: release, HoistChecks: release}
 }
 
 // Run applies the passes to a lowered module in the fixed order
@@ -52,6 +58,12 @@ func Run(mod *ir.Module, o Options) error {
 		Inline(mod)
 		if errs := ir.Validate(mod); len(errs) > 0 {
 			return fmt.Errorf("inline: %w", errs[0])
+		}
+	}
+	if o.HoistChecks {
+		HoistChecks(mod)
+		if errs := ir.Validate(mod); len(errs) > 0 {
+			return fmt.Errorf("hoist-checks: %w", errs[0])
 		}
 	}
 	Prove(mod)

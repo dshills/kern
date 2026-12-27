@@ -71,7 +71,7 @@ func prove(f *ir.Func) {
 	if f.Entry == nil {
 		return
 	}
-	p := &prover{f: f, def: make([]ir.Instr, f.NumValues), gequiv: map[*ir.Value]*ir.Value{}, edits: map[*ir.Local]bool{}, accessed: map[*ir.Local]bool{}, alias: map[*ir.Value][]*ir.Value{}, clen: map[*ir.Value]uint64{}, single: map[*ir.Local]*ir.Value{}, alens: map[string]*ir.Value{}, reborrow: map[*ir.Value]ir.Place{}, closureCaps: map[*ir.Value][]*ir.Value{}, constLens: map[uint64]*ir.Value{}, constLenOf: map[*ir.Value]uint64{}, ubVals: map[uint64]*ir.Value{}, ubOf: map[*ir.Value]uint64{}, loadUb: map[*ir.Value]uint64{}}
+	p := &prover{f: f, def: make([]ir.Instr, f.NumValues), gequiv: map[*ir.Value]*ir.Value{}, edits: map[*ir.Local]bool{}, accessed: map[*ir.Local]bool{}, alias: map[*ir.Value][]*ir.Value{}, clen: map[*ir.Value]uint64{}, single: map[*ir.Local]*ir.Value{}, alens: map[string]*ir.Value{}, reborrow: map[*ir.Value]ir.Place{}, closureCaps: map[*ir.Value][]*ir.Value{}, constLens: map[uint64]*ir.Value{}, constLenOf: map[*ir.Value]uint64{}, ubVals: map[uint64]*ir.Value{}, ubOf: map[*ir.Value]uint64{}, loadUb: map[*ir.Value]uint64{}, loadGuardUb: map[*ir.Value]uint64{}}
 	stores := map[*ir.Local]int{}
 	unstable := map[*ir.Local]bool{}
 	for _, b := range f.Blocks {
@@ -278,7 +278,8 @@ type prover struct {
 	// loadUb is the bound of a load's value: the bound its place held at
 	// the load in the latest visit of the load (a value is defined once, so
 	// its uses, later in the same pass, see the bound of that visit)
-	loadUb map[*ir.Value]uint64
+	loadUb      map[*ir.Value]uint64
+	loadGuardUb map[*ir.Value]uint64 // guard/check-derived upper bound at load
 }
 
 // setDef records in as v's defining instruction.
@@ -298,9 +299,13 @@ func (p *prover) defOf(v *ir.Value) ir.Instr {
 	return p.def[v.ID]
 }
 
-// ubPrefix marks a locals key that holds a place's upper bound rather
-// than its value.
-const ubPrefix = "^"
+// ubPrefix marks a locals key that holds a place's constant/mask upper bound
+// rather than its value; guardUbPrefix holds an upper bound learned from a
+// check or comparison guard (labelled dominated_by_check rather than constant).
+const (
+	ubPrefix      = "^"
+	guardUbPrefix = "~"
+)
 
 // ubVal is the synthetic value naming the bound c.
 func (p *prover) ubVal(c uint64) *ir.Value {
@@ -521,7 +526,7 @@ func meet(a, b *facts, ub *prover) *facts {
 		if x == y {
 			return x, true
 		}
-		if ub != nil && strings.HasPrefix(path, ubPrefix) {
+		if ub != nil && (strings.HasPrefix(path, ubPrefix) || strings.HasPrefix(path, guardUbPrefix)) {
 			bx, okx := ub.ubOf[x]
 			by, oky := ub.ubOf[y]
 			if okx && oky {
@@ -655,6 +660,11 @@ func (p *prover) instr(s *facts, in, prev ir.Instr, mark bool) {
 			} else {
 				delete(p.loadUb, i.Dst)
 			}
+			if b, ok := s.getLocal(root, guardUbPrefix+key); ok {
+				p.loadGuardUb[i.Dst] = p.ubOf[b]
+			} else {
+				delete(p.loadGuardUb, i.Dst)
+			}
 			if v, known := s.getLocal(root, key); known {
 				s.putEquiv(i.Dst, v)
 			} else {
@@ -674,6 +684,9 @@ func (p *prover) instr(s *facts, in, prev ir.Instr, mark bool) {
 		if c, ok := p.upper(s, i.Src); ok {
 			s.setLocal(root, ubPrefix+key, p.ubVal(c))
 		}
+		if gc, ok := p.guardUpper(s, i.Src); ok {
+			s.setLocal(root, guardUbPrefix+key, p.ubVal(gc))
+		}
 	case *ir.Move:
 		if _, root := p.placeKey(i.Src); root != nil {
 			s.invalidate(root, false)
@@ -692,11 +705,15 @@ func (p *prover) instr(s *facts, in, prev ir.Instr, mark bool) {
 			// bound names a constant, never a value, so it does not
 			// unsettle the solver as a remembered value would
 			b, keep := s.getLocal(root, ubPrefix+key)
+			gb, keepG := s.getLocal(root, guardUbPrefix+key)
 			st, ok := prev.(*ir.Store)
-			keep = keep && ok && st.Place.Local == root && p.pathKey(st.Place.Path) == p.pathKey(i.Place.Path)
+			sameStore := ok && st.Place.Local == root && p.pathKey(st.Place.Path) == p.pathKey(i.Place.Path)
 			s.invalidate(root, false)
-			if keep {
+			if keep && sameStore {
 				s.setLocal(root, ubPrefix+key, b)
+			}
+			if keepG && sameStore {
+				s.setLocal(root, guardUbPrefix+key, gb)
 			}
 			return
 		}
@@ -820,8 +837,44 @@ func (p *prover) indexCheck(s *facts, i *ir.CheckBounds, mark bool) {
 		if i.Prov.Label != "proven" && p.maskedBelow(s, base, off, ln) {
 			i.Prov = ir.Provenance{Label: "proven", ProvenBy: "dominated_by_check"}
 		}
+		if i.Prov.Label != "proven" {
+			if gc, bounded := p.guardUpper(s, base); bounded {
+				if m, ok := applyOffsetUb(gc, off); ok {
+					if n, ok := p.classLen(s, ln); ok && m < n {
+						i.Prov = ir.Provenance{Label: "proven", ProvenBy: "dominated_by_check"}
+					} else if k, ok := s.bound(nil, ln); ok && k >= 0 && uint64(k) >= m {
+						i.Prov = ir.Provenance{Label: "proven", ProvenBy: "dominated_by_check"}
+					}
+				}
+			}
+		}
 	}
 	s.addLt(base, off, ln) // past the check (proven or passed), the index is in range
+	if base != nil {
+		if n, ok := p.classLen(s, ln); ok && n > 0 {
+			p.recordGuardUb(s, i.Index, base, off, n-1)
+		}
+	}
+}
+
+// applyOffsetUb computes an upper bound for base + off given base <= c
+// (where off comes from checked unsigned arithmetic in p.index).
+func applyOffsetUb(c uint64, off int64) (uint64, bool) {
+	if off > 0 {
+		u := uint64(off)
+		if c > (1<<63)-1 || u > (1<<63)-1 {
+			return 0, false
+		}
+		return c + u, true
+	}
+	if off < 0 {
+		d := uint64(-off)
+		if d <= c {
+			return c - d, true
+		}
+		return 0, true
+	}
+	return c, true
 }
 
 // upper is a constant v is known not to exceed (specs/prove-masks,
@@ -837,7 +890,14 @@ func (p *prover) indexCheck(s *facts, i *ir.CheckBounds, mark bool) {
 // A value's range from its type (a u8's 255) is not a bound: the fourth
 // agent suite counts on byte-indexed tables staying checked.
 func (p *prover) upper(s *facts, v *ir.Value) (uint64, bool) {
-	return p.upperMemo(s, v, map[*ir.Value]ubResult{}, 0)
+	return p.upperMemo(s, v, map[*ir.Value]ubResult{}, 0, false)
+}
+
+// guardUpper is like upper, but also incorporates check/guard-derived local
+// upper bounds and propagates them through checked unsigned subtractions
+// (since checked unsigned x - y <= x, and x - c <= upper(x) - c).
+func (p *prover) guardUpper(s *facts, v *ir.Value) (uint64, bool) {
+	return p.upperMemo(s, v, map[*ir.Value]ubResult{}, 0, true)
 }
 
 // ubResult is a memoized bound: an operand shared by several operations
@@ -848,7 +908,7 @@ type ubResult struct {
 	ok bool
 }
 
-func (p *prover) upperMemo(s *facts, v *ir.Value, memo map[*ir.Value]ubResult, depth int) (uint64, bool) {
+func (p *prover) upperMemo(s *facts, v *ir.Value, memo map[*ir.Value]ubResult, depth int, useGuard bool) (uint64, bool) {
 	if v == nil || depth > 32 {
 		return 0, false
 	}
@@ -856,16 +916,27 @@ func (p *prover) upperMemo(s *facts, v *ir.Value, memo map[*ir.Value]ubResult, d
 	if r, ok := memo[v]; ok {
 		return r.c, r.ok
 	}
-	c, ok := p.upperOf(s, v, memo, depth)
+	c, ok := p.upperOf(s, v, memo, depth, useGuard)
 	memo[v] = ubResult{c, ok}
 	return c, ok
 }
 
-func (p *prover) upperOf(s *facts, v *ir.Value, memo map[*ir.Value]ubResult, depth int) (uint64, bool) {
+func (p *prover) upperOf(s *facts, v *ir.Value, memo map[*ir.Value]ubResult, depth int, useGuard bool) (uint64, bool) {
 	if c, ok := p.constant(v); ok {
 		return c, true
 	}
-	if c, ok := p.loadUb[v]; ok {
+	if useGuard {
+		c1, ok1 := p.loadUb[v]
+		c2, ok2 := p.loadGuardUb[v]
+		switch {
+		case ok1 && ok2:
+			return min(c1, c2), true
+		case ok1:
+			return c1, true
+		case ok2:
+			return c2, true
+		}
+	} else if c, ok := p.loadUb[v]; ok {
 		return c, true
 	}
 	switch d := p.defOf(v).(type) {
@@ -875,8 +946,8 @@ func (p *prover) upperOf(s *facts, v *ir.Value, memo map[*ir.Value]ubResult, dep
 		}
 		switch d.Op {
 		case "&":
-			a, oka := p.upperMemo(s, d.L, memo, depth+1)
-			b, okb := p.upperMemo(s, d.R, memo, depth+1)
+			a, oka := p.upperMemo(s, d.L, memo, depth+1, useGuard)
+			b, okb := p.upperMemo(s, d.R, memo, depth+1, useGuard)
 			switch {
 			case oka && okb:
 				return min(a, b), true
@@ -887,18 +958,93 @@ func (p *prover) upperOf(s *facts, v *ir.Value, memo map[*ir.Value]ubResult, dep
 			}
 		case "%":
 			if c, ok := p.constant(p.canon(s, d.R)); ok && c >= 1 {
-				if a, ok := p.upperMemo(s, d.L, memo, depth+1); ok && a < c-1 {
+				if a, ok := p.upperMemo(s, d.L, memo, depth+1, useGuard); ok && a < c-1 {
 					return a, true
 				}
 				return c - 1, true
 			}
+		case "-":
+			if useGuard && d.Mode == "" {
+				if a, ok := p.upperMemo(s, d.L, memo, depth+1, useGuard); ok {
+					if b, ok := p.constant(p.canon(s, d.R)); ok {
+						if b <= a {
+							return a - b, true
+						}
+						return 0, true
+					}
+					return a, true
+				}
+			}
 		}
 	case *ir.Conv:
 		if unsigned(d.Dst.Type) && unsigned(d.X.Type) {
-			return p.upperMemo(s, d.X, memo, depth+1)
+			return p.upperMemo(s, d.X, memo, depth+1, useGuard)
 		}
 	}
 	return 0, false
+}
+
+// recordGuardUb tightens the guard-derived upper bound of the local holding
+// base when base + off <= limit holds on the current path.
+func (p *prover) recordGuardUb(s *facts, origVal, base *ir.Value, off int64, limit uint64) {
+	var ub uint64
+	if off >= 0 {
+		u := uint64(off)
+		if u > limit {
+			return
+		}
+		ub = limit - u
+	} else {
+		d := uint64(-off)
+		if limit > 1<<62 || d > 1<<62 || limit+d > 1<<62 {
+			return
+		}
+		ub = limit + d
+	}
+	tryLoad := func(v *ir.Value) {
+		ld, ok := p.defOf(v).(*ir.Load)
+		if !ok {
+			return
+		}
+		key, root := p.placeKey(ld.Place)
+		if root == nil {
+			return
+		}
+		cur, ok := s.getLocal(root, key)
+		if !ok || p.canon(s, cur) != base {
+			return
+		}
+		if prev, has := s.getLocal(root, guardUbPrefix+key); !has || ub < p.ubOf[prev] {
+			s.setLocal(root, guardUbPrefix+key, p.ubVal(ub))
+		}
+	}
+	tryLoad(base)
+	if orig := p.origBaseVal(s, origVal); orig != nil && orig != base {
+		tryLoad(orig)
+	}
+}
+
+// origBaseVal walks checked constant +/- steps from v without canonicalizing
+// through equiv, finding the un-canonicalized Load that produced the base.
+func (p *prover) origBaseVal(s *facts, v *ir.Value) *ir.Value {
+	for depth := 0; v != nil && depth < 16; depth++ {
+		bin, ok := p.defOf(v).(*ir.Binary)
+		if !ok || (bin.Op != "+" && bin.Op != "-") || bin.Mode != "" || !unsigned(bin.L.Type) {
+			return v
+		}
+		if _, ok := p.constant(p.canon(s, bin.R)); ok {
+			v = bin.L
+		} else if bin.Op == "+" {
+			if _, ok := p.constant(p.canon(s, bin.L)); ok {
+				v = bin.R
+			} else {
+				return v
+			}
+		} else {
+			return v
+		}
+	}
+	return v
 }
 
 // maskedBelow reports that base + off is below ln because base is a
@@ -1101,11 +1247,21 @@ func (p *prover) edgeFacts(s *facts, pred, b *ir.Block) {
 			return
 		}
 		l, r := p.canon(s, cmp.L), p.canon(s, cmp.R)
-		if k, ok := p.constant(r); ok && k >= 1 {
-			s.addLt(nil, int64(k-1), p.lenKey(s, l)) //nolint:gosec // k <= 2^63 is enforced by constant
+		if k, ok := p.constant(r); ok {
+			if k >= 1 {
+				s.addLt(nil, int64(k-1), p.lenKey(s, l)) //nolint:gosec // k <= 2^63 is enforced by constant
+			}
+			if lb, lo := p.index(s, cmp.L); lb != nil {
+				p.recordGuardUb(s, cmp.L, lb, lo, k)
+			}
 		}
-		if k, ok := p.constant(l); ok && k >= 1 {
-			s.addLt(nil, int64(k-1), p.lenKey(s, r)) //nolint:gosec // as above
+		if k, ok := p.constant(l); ok {
+			if k >= 1 {
+				s.addLt(nil, int64(k-1), p.lenKey(s, r)) //nolint:gosec // as above
+			}
+			if rb, ro := p.index(s, cmp.R); rb != nil {
+				p.recordGuardUb(s, cmp.R, rb, ro, k)
+			}
 		}
 		if _, lc := p.constant(l); !lc {
 			if _, rc := p.constant(r); !rc {
@@ -1119,6 +1275,11 @@ func (p *prover) edgeFacts(s *facts, pred, b *ir.Block) {
 	base, off := p.index(s, lo)
 	if strict {
 		s.addLt(base, off, p.lenKey(s, hi))
+		if base != nil {
+			if c, ok := p.constant(p.canon(s, hi)); ok && c >= 1 {
+				p.recordGuardUb(s, lo, base, off, c-1)
+			}
+		}
 		return
 	}
 	// lo <= hi: the bound lo - 1 < hi, for every offset (specs/prove-nonstrict
@@ -1128,6 +1289,11 @@ func (p *prover) edgeFacts(s *facts, pred, b *ir.Block) {
 	// proves anything: no fact then.
 	if k, ok := sub(off, 1); ok {
 		s.addLt(base, k, p.lenKey(s, hi))
+	}
+	if base != nil {
+		if c, ok := p.constant(p.canon(s, hi)); ok {
+			p.recordGuardUb(s, lo, base, off, c)
+		}
 	}
 }
 

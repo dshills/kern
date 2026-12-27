@@ -370,6 +370,7 @@ type fnEmit struct {
 	traps    []trapEdge           // the checks that branch to the function's trap block
 	dbgLoc   string               // the current instruction's !DILocation, "" without debug info
 	align    int                  // alignment override for the next load/store (1 inside packed structs)
+	retExit  bool                 // merge multi-ret aggregate returns through %ret.slot -> %ret.exit
 	labels   map[*ir.Block]string
 	cur      *ir.Block
 }
@@ -665,6 +666,29 @@ func retInMemory(rets []resolve.Type) bool {
 	return len(rets) == 1 && isLarge(rets[0])
 }
 
+// isAggRet reports whether a function returns a non-empty by-value LLVM
+// aggregate (struct, union, array, slice/sequence access, closure, or tuple).
+func isAggRet(f *ir.Func, rt string) bool {
+	if rt == "void" || rt == "{}" {
+		return false
+	}
+	if len(f.Rets) == 1 && layout.Of(f.Rets[0]).Size == 0 {
+		return false
+	}
+	return strings.HasPrefix(rt, "%") || strings.HasPrefix(rt, "{") || strings.HasPrefix(rt, "[")
+}
+
+// countRets counts the *ir.Ret terminators in f.
+func countRets(f *ir.Func) int {
+	n := 0
+	for _, b := range f.Blocks {
+		if _, ok := b.Term.(*ir.Ret); ok {
+			n++
+		}
+	}
+	return n
+}
+
 // retSlot is the name of the pointer parameter a result in memory is
 // written through.
 const retSlot = "%ret.out"
@@ -702,6 +726,14 @@ func (e *emitter) function(f *ir.Func) {
 	fe := &fnEmit{e: e, f: f, vals: map[*ir.Value]string{}, accs: map[*ir.Value]bool{}, addrs: map[*ir.Value]string{}, strs: map[*ir.Value][]byte{}, tags: map[*ir.Value]int{}, packed: map[*ir.Value]bool{}, labels: map[*ir.Block]string{}}
 	for _, b := range f.Blocks {
 		fe.labels[b] = fmt.Sprintf("bb%d", b.ID)
+	}
+	if rt := e.retType(f); e.opts.Release && isAggRet(f, rt) && countRets(f) > 1 {
+		// Merge multiple aggregate returns through one entry-block slot and a
+		// single exit block: LLVM's SROA splits the slot into scalar PHIs so
+		// inlining into callers never introduces an unsplit aggregate PHI
+		// (which otherwise blocks JumpThreading on Result/Option matches).
+		fe.retExit = true
+		fmt.Fprintf(&fe.allocas, "  %%ret.slot = alloca %s\n", rt)
 	}
 	var ps []string
 	if !cABI(f) && retInMemory(f.Rets) {
@@ -800,6 +832,15 @@ func (e *emitter) function(f *ir.Func) {
 			fe.dbgLoc = e.dbg.location(f, nil, f.Pos)
 		}
 		fe.term(b.Term)
+	}
+	if fe.retExit {
+		rt := e.retType(f)
+		if e.dbg != nil {
+			fe.dbgLoc = e.dbg.location(f, nil, f.Pos)
+		}
+		fmt.Fprintf(&fe.body, "ret.exit:\n")
+		fe.emit("%%ret.val = load %s, ptr %%ret.slot", rt)
+		fe.emit("ret %s %%ret.val", rt)
 	}
 	if len(fe.traps) > 0 {
 		// one trap landing block per function: every check is a compare

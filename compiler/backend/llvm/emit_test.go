@@ -840,3 +840,83 @@ func main() -> i32 {
 		}
 	}
 }
+
+// TestEmitSingleExitAggregateReturn verifies that in release mode, functions
+// returning a by-value aggregate from multiple return sites route through a
+// single %ret.slot / %ret.exit block so LLVM SROA splits the return into
+// scalar PHIs and eliminates aggregate PHIs on inlined Result/Option matches.
+func TestEmitSingleExitAggregateReturn(t *testing.T) {
+	src := `module t
+union ErrKind { Empty; Missing }
+struct Bag { xs: [8]u64; n: usize }
+func pop_one(b: edit[Bag]) -> Result[u64, ErrKind] {
+    if b.n == 0usize { return Err(Empty) }
+    for i in 0usize..8usize {
+        if b.xs[i] != 0u64 {
+            v := b.xs[i]
+            b.xs[i] = 0u64
+            b.n = b.n - 1usize
+            return Ok(v)
+        }
+    }
+    return Err(Missing)
+}
+func main() -> i32 {
+    var b: Bag = zero()
+    b.xs[2] = 42u64
+    b.n = 1usize
+    var total: u64 = 0u64
+    for step in 0u64..4u64 {
+        match pop_one(b) {
+            Ok(v) => total = wrapping_add(total, v)
+            Err(e) => total = wrapping_add(total, 1u64)
+        }
+    }
+    return i32(total)
+}
+`
+	f := &source.File{Name: "t.kern", Bytes: []byte(src)}
+	prog := resolve.ResolveFor([]*source.File{f}, true)
+	if len(prog.Diags) > 0 {
+		t.Fatalf("resolve: %v", prog.Diags)
+	}
+	if ds := check.Check(prog); len(ds) > 0 {
+		t.Fatalf("check: %v", ds)
+	}
+	mod, ds := lower.Lower(prog)
+	if len(ds) > 0 {
+		t.Fatalf("lower: %v", ds)
+	}
+	if err := opt.Run(mod, opt.ExecOptionsFor("release")); err != nil {
+		t.Fatalf("opt: %v", err)
+	}
+	relIR, errs := llvm.EmitWith(mod, llvm.Options{Triple: "aarch64-apple-macosx", Release: true})
+	if len(errs) > 0 {
+		t.Fatalf("emit release: %v", errs)
+	}
+	if !strings.Contains(relIR, "%ret.slot = alloca %\"T.Result[u64, ErrKind]\"") || !strings.Contains(relIR, "ret.exit:") {
+		t.Fatalf("expected single-exit %%ret.slot and ret.exit in release IR:\n%s", relIR)
+	}
+	dbgIR := emit(t, src)
+	if strings.Contains(dbgIR, "ret.exit:") {
+		t.Fatalf("debug IR should not emit ret.exit:\n%s", dbgIR)
+	}
+	if clang, err := exec.LookPath("clang"); err == nil {
+		dir := t.TempDir()
+		ll := filepath.Join(dir, "aggret.ll")
+		optLL := filepath.Join(dir, "aggret_opt.ll")
+		if err := os.WriteFile(ll, []byte(relIR), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(clang, "-x", "ir", "-O2", "-S", "-emit-llvm", "-Wno-override-module", "-o", optLL, ll).CombinedOutput(); err != nil {
+			t.Fatalf("clang rejected single-exit aggregate return IR: %v\n%s", err, out)
+		}
+		optBytes, err := os.ReadFile(optLL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(optBytes), "phi %\"T.Result") {
+			t.Fatalf("expected LLVM -O2 to eliminate aggregate Result PHI:\n%s", string(optBytes))
+		}
+	}
+}

@@ -929,7 +929,13 @@ func (fe *fnEmit) term(t ir.Term) {
 			return
 		}
 		if len(x.Vals) == 1 {
-			fe.emit("ret %s %s", rt, fe.v(x.Vals[0]))
+			v := fe.v(x.Vals[0])
+			if fe.retExit {
+				fe.emit("store %s %s, ptr %%ret.slot", rt, v)
+				fe.emit("br label %%ret.exit")
+				return
+			}
+			fe.emit("ret %s %s", rt, v)
 			return
 		}
 		cur := "undef"
@@ -937,6 +943,11 @@ func (fe *fnEmit) term(t ir.Term) {
 			r := fe.next("t")
 			fe.emit("%s = insertvalue %s %s, %s %s, %d", r, rt, cur, fe.e.lty(val.Type), fe.v(val), k)
 			cur = r
+		}
+		if fe.retExit {
+			fe.emit("store %s %s, ptr %%ret.slot", rt, cur)
+			fe.emit("br label %%ret.exit")
+			return
 		}
 		fe.emit("ret %s %s", rt, cur)
 	case *ir.Unreachable:
