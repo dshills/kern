@@ -40,6 +40,10 @@ var wrappingIntrinsics = map[string]bool{"wrapping_add": true, "wrapping_sub": t
 // like the wrapping forms.
 var bitCountIntrinsics = map[string]bool{"count_trailing_zeros": true, "count_leading_zeros": true, "count_ones": true}
 
+// floatIntrinsics are the prelude's IEEE-754 floating-point operations,
+// restricted to f32 and f64.
+var floatIntrinsics = map[string]bool{"sqrt": true}
+
 // loadIntrinsics are the prelude's byte-order reads and writes, integer-only too.
 var loadIntrinsics = map[string]bool{"load_be": true, "load_le": true, "store_be": true, "store_le": true}
 
@@ -297,6 +301,11 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 	if (wrappingIntrinsics[f.Name] || bitCountIntrinsics[f.Name] || loadIntrinsics[f.Name]) && f.Module == "core" {
 		if t, ok := m["T"]; ok && !IsInteger(t) {
 			c.errorf("TYPE_MISMATCH", x.Pos, "%s requires an integer type, found %s", f.Name, typeString(t))
+		}
+	}
+	if floatIntrinsics[f.Name] && f.Module == "core" {
+		if t, ok := m["T"]; ok && !IsFloat(t) {
+			c.errorf("TYPE_MISMATCH", x.Pos, "%s requires a floating-point type, found %s", f.Name, typeString(t))
 		}
 	}
 	// constraints on inferred parameters (the function's own, and the owner's

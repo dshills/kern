@@ -18,6 +18,9 @@ func wrapping_mul[T: Copy](a: T, b: T) -> T
 func count_trailing_zeros[T: Copy](x: T) -> u32
 func count_leading_zeros[T: Copy](x: T) -> u32
 func count_ones[T: Copy](x: T) -> u32
+// sqrt is the IEEE-754 correctly rounded square root of an f32 or f64:
+// negative inputs yield NaN, -0.0 yields -0.0, and it never traps.
+func sqrt[T: Copy](x: T) -> T
 // load_be and load_le read an integer T from the bytes of a view at offset
 // at, big- or little-endian, one bounds check (at + size_of[T] - 1 < len)
 // the proof pass can discharge and one wide load natively; T is explicit.

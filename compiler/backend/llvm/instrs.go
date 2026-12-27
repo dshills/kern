@@ -305,6 +305,10 @@ func (fe *fnEmit) instr(in ir.Instr) {
 			default:
 				fe.vals[i.Dst] = r
 			}
+		} else if i.Op == "sqrt" {
+			intr := "llvm.sqrt." + fltName(t)
+			fe.e.declare(intr, t+" ("+t+")")
+			fe.emit("%s = call %s @%s(%s %s)", fe.v(i.Dst), t, intr, t, fe.v(i.X))
 		} else if resolve.IsFloat(i.X.Type) {
 			fe.emit("%s = fneg %s %s", fe.v(i.Dst), t, fe.v(i.X))
 		} else {

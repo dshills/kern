@@ -1,0 +1,44 @@
+//! phase: 6
+//! expect: output sqrt
+// IEEE-754 correctly rounded sqrt for f64 and f32, identical in the
+// interpreter and native builds.
+module main
+import "std/str"
+
+func show_f64(label: view[]u8, v: f64) {
+    s := str.String.new()
+    s.push_f64(v)
+    print_str(label); print_str(" "); print_str(s.as_view()); println()
+}
+
+func show_f32(label: view[]u8, v: f32) {
+    s := str.String.new()
+    s.push_f64(f64(v))
+    print_str(label); print_str(" "); print_str(s.as_view()); println()
+}
+
+func main() -> i32 {
+    show_f64("f64 0", sqrt(0.0f64))
+    show_f64("f64 -0", sqrt(-0.0f64))
+    show_f64("f64 9", sqrt(9.0f64))
+    show_f64("f64 2", sqrt(2.0f64))
+    show_f64("f64 0.25", sqrt(0.25f64))
+    match str.parse_f64("5e-324") {
+        Some(sub) => { show_f64("f64 sub", sqrt(sub)) }
+        None => { print_str("bad\n") }
+    }
+    inf := 1.0f64 / 0.0f64
+    show_f64("f64 inf", sqrt(inf))
+    nan_neg := sqrt(-1.0f64)
+    print_str("f64 neg nan "); print_bool(nan_neg != nan_neg); println()
+    nan_in := sqrt(nan_neg)
+    print_str("f64 nan nan "); print_bool(nan_in != nan_in); println()
+
+    show_f32("f32 0", sqrt(0.0f32))
+    show_f32("f32 -0", sqrt(-0.0f32))
+    show_f32("f32 16", sqrt(16.0f32))
+    show_f32("f32 2", sqrt(2.0f32))
+    nan32 := sqrt(-4.0f32)
+    print_str("f32 neg nan "); print_bool(nan32 != nan32); println()
+    return 0i32
+}

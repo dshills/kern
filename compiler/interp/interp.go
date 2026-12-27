@@ -1193,6 +1193,9 @@ func (it *Interp) exec(fr *frame, in ir.Instr) {
 			fr.vals[i.Dst.ID] = !x.(Bool)
 		case "ctz", "clz", "popcount":
 			fr.vals[i.Dst.ID] = bitCount(i.Op, x.(Int))
+		case "sqrt":
+			fv := x.(Float)
+			fr.vals[i.Dst.ID] = mkFloat(fv.Ty, math.Sqrt(fv.V))
 		default:
 			switch v := x.(type) {
 			case Int:

@@ -1,0 +1,9 @@
+//! phase: 1
+//! expect: accept
+//! twin: sqrt_type
+module t
+func main() -> i32 {
+    x := sqrt(4.0f64)
+    if x == 2.0f64 { return 0i32 }
+    return 1i32
+}
