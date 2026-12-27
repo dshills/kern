@@ -47,7 +47,7 @@ func (s *Server) renameTarget(uri string, p Position) (program, map[string][]byt
 	if src == nil {
 		return program{}, nil, nil, nameRef{}, nameRef{}, false
 	}
-	idx := buildNav(s.opts.Resolve(pg.files), text)
+	idx := s.navFor(pg.files, text)
 	r, ok := idx.at(d.path, s.lines(d.path, src).offset(p, s.enc))
 	if !ok {
 		return program{}, nil, nil, nameRef{}, nameRef{}, false
@@ -125,7 +125,7 @@ func (s *Server) rename(p renameParams) (any, *rpcError) {
 		if !holds {
 			continue // unaffected: it does not load the declaring file
 		}
-		if why := run(other, otext, buildNav(s.opts.Resolve(other.files), otext)); why != "" {
+		if why := run(other, otext, s.navFor(other.files, otext)); why != "" {
 			return fail("%s (in the program of %s)", why, entry)
 		}
 	}
@@ -214,7 +214,7 @@ func (s *Server) renameIn(pg program, text map[string][]byte, idx *navIndex, key
 	}
 	// every name keeps its meaning: the name at the shifted position of
 	// each old name has the shifted declaration (or the same library key)
-	nidx := buildNav(s.opts.Resolve(files), newText)
+	nidx := s.navFor(files, newText)
 	byPos := map[site]nameRef{}
 	for _, x := range nidx.refs {
 		byPos[site{x.file, x.span.Start}] = x
@@ -339,7 +339,7 @@ func distinct(idx *navIndex) int {
 // errorCount is the number of error diagnostics resolution and checking
 // report for files.
 func (s *Server) errorCount(files []*source.File) int {
-	prog := s.opts.Resolve(files)
+	prog := s.resolveProgram(files)
 	ds := prog.Diags
 	if len(ds) == 0 {
 		ds = check.Check(prog)

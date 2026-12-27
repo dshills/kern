@@ -113,6 +113,7 @@ type Server struct {
 	stale   map[string]bool
 	pubs    map[string]*published      // by URI
 	docPubs map[string]map[string]bool // document URI -> URIs its last check published
+	rcache  []*resolvedEntry           // MRU cache of resolved programs
 }
 
 // New makes a server reading in and writing out.

@@ -60,7 +60,7 @@ func (s *Server) documentSymbol(p documentSymbolParams) (any, *rpcError) {
 	// it when it has one, so that the two agree
 	var mod *resolve.Module
 	var info *resolve.Info
-	if prog := s.opts.Resolve(s.load(d).files); prog != nil {
+	if prog := s.resolveProgram(s.load(d).files); prog != nil {
 		info = prog.Info
 		for _, m := range prog.Modules {
 			for _, f := range m.Files {
@@ -331,7 +331,7 @@ func (s *Server) callAround(files []*source.File, path string, text []byte, off 
 		}
 		with = append(with, f)
 	}
-	prog := s.opts.Resolve(with)
+	prog := s.resolveProgram(with)
 	if prog == nil {
 		return nil, 0, nil
 	}

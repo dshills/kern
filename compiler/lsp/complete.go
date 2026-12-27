@@ -124,7 +124,7 @@ func (s *Server) completion(p textDocumentPositionParams) (any, *rpcError) {
 		}
 		files = append(files, f)
 	}
-	prog := s.opts.Resolve(files)
+	prog := s.resolveProgram(files)
 	var file *ast.File
 	var mod *resolve.Module
 	for _, m := range prog.Modules {

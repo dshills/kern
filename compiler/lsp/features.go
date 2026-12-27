@@ -6,12 +6,9 @@ import (
 
 	"github.com/dshills/kern/compiler/analysis"
 	"github.com/dshills/kern/compiler/ast"
-	"github.com/dshills/kern/compiler/check"
 	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/edit"
 	"github.com/dshills/kern/compiler/format"
-	"github.com/dshills/kern/compiler/ir"
-	"github.com/dshills/kern/compiler/lower"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/source"
 )
@@ -70,7 +67,11 @@ func (s *Server) hover(p textDocumentPositionParams) (any, *rpcError) {
 	}
 	tab := s.lines(d.path, text)
 	off := tab.offset(p.Position, s.enc)
-	prog := s.opts.Resolve(pg.files)
+	entry := s.resolved(pg.files)
+	if entry == nil {
+		return nil, nil
+	}
+	prog := entry.prog
 	best, found := s.nameAt(prog, d.path, off)
 	if !found {
 		return nil, nil
@@ -78,7 +79,7 @@ func (s *Server) hover(p textDocumentPositionParams) (any, *rpcError) {
 	var b strings.Builder
 	b.WriteString("```kern\n" + signature(best.sym) + "\n```\n")
 	if local(best.sym) && len(pg.diags) == 0 && len(prog.Diags) == 0 {
-		if pl, ok := s.place(prog, best.sym); ok {
+		if pl, ok := s.place(entry, best.sym); ok {
 			b.WriteString(s.renderPlace(pl))
 		}
 	}
@@ -159,16 +160,13 @@ func signature(sym *resolve.Symbol) string {
 
 // place is the explain-ownership place of a local's declaration, on a
 // program that checks cleanly and lowers.
-func (s *Server) place(prog *resolve.Program, sym *resolve.Symbol) (diag.Place, bool) {
-	if len(check.Check(prog)) > 0 {
-		return diag.Place{}, false
-	}
-	mod, lds := lower.Lower(prog)
-	if len(lds) > 0 || len(ir.Validate(mod)) > 0 {
+func (s *Server) place(entry *resolvedEntry, sym *resolve.Symbol) (diag.Place, bool) {
+	mod := entry.lowered()
+	if mod == nil {
 		return diag.Place{}, false
 	}
 	span := diag.Span{Start: sym.Pos.Start, End: sym.Pos.End}
-	for _, pl := range analysis.ExplainOwnership(prog, mod, sym.File, span).Places {
+	for _, pl := range analysis.ExplainOwnership(entry.prog, mod, sym.File, span).Places {
 		if pl.Loc.Span == span {
 			return pl, true
 		}
