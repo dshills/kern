@@ -90,7 +90,7 @@ func writeReport(root string, tc toolchain, workloads []string, rows []*row, run
 	fmt.Fprintf(&b, "- date: %s\n", time.Now().Format(time.RFC3339))
 	fmt.Fprintf(&b, "- hardware: %s\n", hardwareDetails())
 	fmt.Fprintf(&b, "- host: %s\n", hostDescription())
-	fmt.Fprintf(&b, "- clang: %s\n- rustc: %s\n- cargo: %s\n- go: %s\n", tc.clang, tc.rustc, tc.cargo, tc.goVer)
+	fmt.Fprintf(&b, "- clang: %s\n- clang++: %s\n- rustc: %s\n- cargo: %s\n- go: %s\n", tc.clang, tc.clangxx, tc.rustc, tc.cargo, tc.goVer)
 	fmt.Fprintf(&b, "- rows measured in %d interleaved rounds: each round runs every row once, a workload's rows in an order rotated by one each round, so the rows of a workload run seconds apart in every round; per-row intervals are 95%% confidence (Student's t, n-1 degrees of freedom) over the rounds\n", runs)
 	b.WriteString("- targets compare kern with its reference row round by round: the geometric mean of the paired ratios and its 95% interval; a target is met when the whole interval is on the right side of it, missed when the whole interval is on the wrong side, undecided otherwise (bench/PROTOCOL.md)\n")
 	if loads != "" {

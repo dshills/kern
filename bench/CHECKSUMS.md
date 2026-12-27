@@ -1,6 +1,6 @@
 # Benchmark work and checksum definitions
 
-Every implementation (`bench/c`, `bench/rust`, `bench/kern`) of a workload
+Every implementation (`bench/c`, `bench/cpp`, `bench/rust`, `bench/go`, `bench/kern`) of a workload
 must do exactly the work below and print the same `checksum`, so the harness
 can verify agreement. Everything is deterministic: no randomness other than
 the shared LCG, no dependence on addresses or timing.

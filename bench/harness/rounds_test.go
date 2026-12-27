@@ -270,3 +270,26 @@ func TestMachoTextBytes(t *testing.T) {
 		t.Error("no section matched, yet ok")
 	}
 }
+
+func TestPlanRowsLanguages(t *testing.T) {
+	root, err := findRoot()
+	if err != nil {
+		t.Fatalf("findRoot: %v", err)
+	}
+	want := map[string]bool{"c": true, "cpp": true, "rust": true, "go": true, "kern": true}
+	rows := planRows(root, allWorkloads, want)
+	counts := map[string]int{}
+	for _, r := range rows {
+		if r.skip != "" {
+			t.Errorf("%s/%s unexpectedly skipped: %s", r.workload, r.key(), r.skip)
+		}
+		if r.cfg == "release" && r.isMain() {
+			counts[r.lang]++
+		}
+	}
+	for _, lang := range []string{"c", "cpp", "rust", "go", "kern"} {
+		if counts[lang] != len(allWorkloads) {
+			t.Errorf("lang %s has %d main release rows, want %d", lang, counts[lang], len(allWorkloads))
+		}
+	}
+}

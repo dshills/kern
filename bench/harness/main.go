@@ -2,7 +2,7 @@
 // PLAN.md 2.6 and 3.4 (see bench/PROTOCOL.md for the per-program output line).
 //
 //	go run ./bench/harness [-runs 10] [-out bench/REPORT.md] [-only workload[,...]]
-//	    [-lang c,rust,kern] [-experiment] [-max-load 3.5] [-load-wait 30m]
+//	    [-lang c,cpp,rust,go,kern] [-experiment] [-max-load 3.5] [-load-wait 30m]
 //
 // Every row is built first; then the rows are measured in -runs interleaved
 // rounds, each running every row once with a workload's rows rotated by the
@@ -10,7 +10,8 @@
 // round (specs/bench-interleave/SPEC.md, bench/PROTOCOL.md).
 //
 // Rows are grouped by workload, then build configuration, then language.
-// C is built with `clang -O2`, Rust with `cargo build --release`, kern with
+// C is built with `clang -O2`, C++ with `clang++ -O2 -std=c++20 -pthread`,
+// Rust with `cargo build --release`, Go with `go build`, and kern with
 // `kern build --opt=release` and `--opt=debug` (the driver is built once from
 // ./cmd/kern). Every `*.kern` file in bench/kern/<workload>/ is a separate
 // row named by its file stem (e.g. packet_parser and packet_parser_simd).
@@ -112,8 +113,8 @@ func (r *row) isMain() bool { return r.name == "" || r.name == r.workload }
 func (r *row) isFailureTwin() bool { return strings.HasSuffix(r.name, "_fail") }
 
 type toolchain struct {
-	clang, rustc, cargo, goVer string
-	warnings                   []string
+	clang, clangxx, rustc, cargo, goVer string
+	warnings                            []string
 }
 
 var protoRE = regexp.MustCompile(`^ops=(\d+) ns=(\d+) p50=(\d+) p99=(\d+) checksum=(\d+)(?: failures=(\d+))?$`)
@@ -124,7 +125,7 @@ func main() {
 	loadWait := flag.Duration("load-wait", 30*time.Minute, "longest wait for the load before a round starts anyway")
 	out := flag.String("out", "bench/REPORT.md", "report path (relative to the repository root)")
 	only := flag.String("only", "", "comma-separated workloads to run (default: all)")
-	langs := flag.String("lang", "c,rust,kern", "comma-separated languages to run")
+	langs := flag.String("lang", "c,cpp,rust,go,kern", "comma-separated languages to run")
 	experiment := flag.Bool("experiment", false, "run the [unproven] aliasing experiment on the vector workload")
 	flag.Parse()
 	if err := validateRuns(*runs); err != nil {
@@ -159,7 +160,7 @@ func main() {
 	wantLang := map[string]bool{}
 	for _, l := range strings.Split(*langs, ",") {
 		l = strings.TrimSpace(l)
-		if l != "c" && l != "rust" && l != "kern" {
+		if l != "c" && l != "cpp" && l != "rust" && l != "go" && l != "kern" {
 			fatalf("unknown language %q", l)
 		}
 		wantLang[l] = true
@@ -270,12 +271,30 @@ func planRows(root string, workloads []string, want map[string]bool) []*row {
 			r.sources = append(globFiles(r.dir, "*.c", "*.h"), filepath.Join(root, "bench", "c", "bench.h"))
 			rows = append(rows, r)
 		}
+		if want["cpp"] {
+			r := &row{workload: w, cfg: "release", lang: "cpp", name: w, dir: filepath.Join(root, "bench", "cpp", w)}
+			main := filepath.Join(r.dir, "main.cpp")
+			if !exists(main) {
+				r.skip = "bench/cpp/" + w + "/main.cpp not found"
+			}
+			r.sources = append(globFiles(r.dir, "*.cpp", "*.hpp"), filepath.Join(root, "bench", "cpp", "bench.hpp"))
+			rows = append(rows, r)
+		}
 		if want["rust"] {
 			r := &row{workload: w, cfg: "release", lang: "rust", name: w, dir: filepath.Join(root, "bench", "rust", w)}
 			if !exists(filepath.Join(r.dir, "Cargo.toml")) {
 				r.skip = "bench/rust/" + w + "/Cargo.toml not found"
 			}
 			r.sources = append(globFiles(filepath.Join(r.dir, "src"), "*.rs"), filepath.Join(root, "bench", "rust", "bench.rs"))
+			rows = append(rows, r)
+		}
+		if want["go"] {
+			r := &row{workload: w, cfg: "release", lang: "go", name: w, dir: filepath.Join(root, "bench", "go", w)}
+			main := filepath.Join(r.dir, "main.go")
+			if !exists(main) {
+				r.skip = "bench/go/" + w + "/main.go not found"
+			}
+			r.sources = append(globFiles(r.dir, "*.go"), globFiles(filepath.Join(root, "bench", "go", "benchutil"), "*.go")...)
 			rows = append(rows, r)
 		}
 		if want["kern"] {
@@ -336,6 +355,8 @@ func build(root, buildDir, kernBin string, r *row) {
 	switch r.lang {
 	case "c":
 		msg, err = runCmd(root, "clang", "-O2", "-o", r.bin, filepath.Join(r.dir, "main.c"))
+	case "cpp":
+		msg, err = runCmd(root, "clang++", "-O2", "-std=c++20", "-pthread", "-o", r.bin, filepath.Join(r.dir, "main.cpp"))
 	case "rust":
 		target := filepath.Join(dir, "cargo")
 		_ = os.RemoveAll(target)
@@ -343,6 +364,8 @@ func build(root, buildDir, kernBin string, r *row) {
 		if err == nil {
 			err = os.Rename(filepath.Join(target, "release", "bench_"+r.workload), r.bin)
 		}
+	case "go":
+		msg, err = runCmd(root, "go", "build", "-o", r.bin, "./bench/go/"+r.workload)
 	case "kern":
 		msg, err = runCmd(root, kernBin, "build", "--opt="+r.cfg, "-o", r.bin, r.kernFile)
 	}
@@ -713,10 +736,11 @@ func readToolchain(root string) toolchain {
 		return firstLine(string(out))
 	}
 	tc := toolchain{
-		clang: ver(`clang version (\d+\.\d+\.\d+)`, "clang", "--version"),
-		rustc: ver(`rustc (\d+\.\d+\.\d+)`, "rustc", "--version"),
-		cargo: ver(`cargo (\d+\.\d+\.\d+)`, "cargo", "--version"),
-		goVer: ver(`go(\d+\.\d+(?:\.\d+)?)`, "go", "version"),
+		clang:   ver(`clang version (\d+\.\d+\.\d+)`, "clang", "--version"),
+		clangxx: ver(`clang version (\d+\.\d+\.\d+)`, "clang++", "--version"),
+		rustc:   ver(`rustc (\d+\.\d+\.\d+)`, "rustc", "--version"),
+		cargo:   ver(`cargo (\d+\.\d+\.\d+)`, "cargo", "--version"),
+		goVer:   ver(`go(\d+\.\d+(?:\.\d+)?)`, "go", "version"),
 	}
 	data, err := os.ReadFile(filepath.Join(root, "bench", "toolchain.lock"))
 	if err != nil {
