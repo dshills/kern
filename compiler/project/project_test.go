@@ -129,6 +129,61 @@ func TestParseManifest(t *testing.T) {
 	}
 }
 
+func TestParseManifestCaps(t *testing.T) {
+	src := `{
+		"entry": "main.kern",
+		"caps": {
+			"main": ["io", "fs", "clock"],
+			"trusted": ["all"],
+			"dependencies": [],
+			"*": ["io"]
+		}
+	}`
+	m, ds := ParseManifest("kern.mod", []byte(src))
+	if len(ds) > 0 || m == nil || m.Caps == nil {
+		t.Fatalf("unexpected parse failure: %+v %v", m, ds)
+	}
+	if allowed, restricted := m.AllowedCaps("main", true); !restricted || !allowed["io"] || !allowed["fs"] || !allowed["clock"] || allowed["net"] {
+		t.Errorf("main caps = (%v, %v), want io/fs/clock restricted", allowed, restricted)
+	}
+	if _, restricted := m.AllowedCaps("trusted", false); restricted {
+		t.Errorf("trusted with \"all\" should be unrestricted")
+	}
+	if allowed, restricted := m.AllowedCaps("parser", false); !restricted || len(allowed) != 0 {
+		t.Errorf("dependency fallback = (%v, %v), want empty restricted", allowed, restricted)
+	}
+	if allowed, restricted := m.AllowedCaps("other_entry", true); !restricted || !allowed["io"] || len(allowed) != 1 {
+		t.Errorf("wildcard fallback = (%v, %v), want [io] restricted", allowed, restricted)
+	}
+	// Missing wildcard/dependencies leaves unlisted modules unrestricted.
+	m2, ds2 := ParseManifest("kern.mod", []byte(`{"caps": {"dependencies": []}}`))
+	if len(ds2) > 0 || m2 == nil {
+		t.Fatalf("unexpected parse failure: %v", ds2)
+	}
+	if _, restricted := m2.AllowedCaps("main", true); restricted {
+		t.Errorf("entry module should be unrestricted when only dependencies is set")
+	}
+	if allowed, restricted := m2.AllowedCaps("dep", false); !restricted || len(allowed) != 0 {
+		t.Errorf("dependency should be restricted to empty set: (%v, %v)", allowed, restricted)
+	}
+
+	bad := map[string]string{
+		`{"caps": null}`:             `"caps" must be a JSON object`,
+		`{"caps": []}`:               `"caps" must be a JSON object`,
+		`{"caps": {"": []}}`:         `empty module name`,
+		`{"caps": {"a": null}}`:      `must be an array`,
+		`{"caps": {"a": "io"}}`:      `must be an array`,
+		`{"caps": {"a": [1]}}`:       `must be an array`,
+		`{"caps": {"a": ["bogus"]}}`: `unknown capability "bogus"`,
+	}
+	for bsrc, want := range bad {
+		bm, bds := ParseManifest("kern.mod", []byte(bsrc))
+		if bm != nil || len(bds) != 1 || bds[0].Code != "PROJECT_INVALID" || !strings.Contains(bds[0].Message, want) {
+			t.Errorf("%s: got (%+v, %v), want PROJECT_INVALID containing %q", bsrc, bm, bds, want)
+		}
+	}
+}
+
 func TestValidImportPath(t *testing.T) {
 	for p, want := range map[string]bool{"lib": true, "lib/inner": true, "a.b": true, "": false, "/lib": false, "lib/": false, "./lib": false, "lib/../x": false, "a//b": false, "std/str": false, "a\\b": false, "c:lib": false, "a\x01b": false, "a\x7fb": false} {
 		if got := ValidImportPath(p); got != want {

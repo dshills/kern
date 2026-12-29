@@ -86,6 +86,16 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 	if m := pr.Manifest; m != nil && m.Env != nil && *m.Env == "freestanding" {
 		return fail(stdout, "CLI_INVALID_FLAGS", "kern test runs hosted only, and %s sets env freestanding", project.ManifestName)
 	}
+	if pr.Manifest != nil && pr.Manifest.Caps != nil {
+		cds, err := capsDiags(pr.Files, pr.Entry, pr.Manifest)
+		if err != nil {
+			req := Request{SchemaVersion: diag.SchemaVersion, Command: "test", Files: pr.Names()}
+			return internal(req, diag.SchemaVersion, err, stdout, stderr)
+		}
+		if len(cds) > 0 {
+			return endWith(human, diag.SchemaVersion, cds, stdout)
+		}
+	}
 	var configs []testrun.Config
 	var skipped []testrun.Skip
 	_, clangErr := exec.LookPath("clang")

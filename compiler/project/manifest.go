@@ -45,6 +45,54 @@ type Manifest struct {
 	// Startup is a file of start-up code for a freestanding image, in
 	// place of the architecture's own (specs/runtime RL5).
 	Startup *string
+	// Caps restricts which capabilities ("unsafe", "ffi", "fs", "io",
+	// "net", "process", "env", "threads", "clock", "signal", "mem",
+	// "rand", or "all") each module may use. Keys are module names,
+	// "dependencies" (imported non-entry modules), or "*" (fallback).
+	Caps map[string][]string
+}
+
+// ValidCapabilities is the sorted list of capability names accepted in
+// kern.mod's "caps" field.
+var ValidCapabilities = []string{
+	"all", "clock", "env", "ffi", "fs", "io", "mem", "net", "process", "rand", "signal", "threads", "unsafe",
+}
+
+func validCapability(c string) bool {
+	for _, v := range ValidCapabilities {
+		if v == c {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowedCaps returns the capability set permitted for modName and whether
+// the manifest restricts this module. Lookup order is: explicit modName,
+// "dependencies" (when !isEntry), then "*". A missing policy or a list
+// containing "all" leaves the module unrestricted.
+func (m *Manifest) AllowedCaps(modName string, isEntry bool) (map[string]bool, bool) {
+	if m == nil || m.Caps == nil {
+		return nil, false
+	}
+	list, ok := m.Caps[modName]
+	if !ok && !isEntry {
+		list, ok = m.Caps["dependencies"]
+	}
+	if !ok {
+		list, ok = m.Caps["*"]
+	}
+	if !ok {
+		return nil, false
+	}
+	allowed := make(map[string]bool, len(list))
+	for _, c := range list {
+		if c == "all" {
+			return nil, false
+		}
+		allowed[c] = true
+	}
+	return allowed, true
 }
 
 // The bounds of a configured stack size, as in the hosted runtime.
@@ -98,7 +146,7 @@ func ParseManifest(path string, b []byte) (*Manifest, []diag.Diagnostic) {
 	}
 	for field := range raw {
 		switch field {
-		case "schema_version", "entry", "opt", "env", "target", "output", "stack_bytes", "board", "linker_script", "heap_bytes", "startup":
+		case "schema_version", "entry", "opt", "env", "target", "output", "stack_bytes", "board", "linker_script", "heap_bytes", "startup", "caps":
 		default:
 			return nil, invalid("%s: unknown field %q", ManifestName, field)
 		}
@@ -192,6 +240,29 @@ func ParseManifest(path string, b []byte) (*Manifest, []diag.Diagnostic) {
 		if *f.dst != nil && !relativePath(**f.dst) {
 			return nil, invalid("%s: field %q must be a relative path without \"..\" components", ManifestName, f.name)
 		}
+	}
+	if v, ok := raw["caps"]; ok {
+		var rawCaps map[string]json.RawMessage
+		if err := json.Unmarshal(v, &rawCaps); err != nil || rawCaps == nil {
+			return nil, invalid("%s: field %q must be a JSON object mapping module names to arrays of capability strings", ManifestName, "caps")
+		}
+		caps := make(map[string][]string, len(rawCaps))
+		for mod, entry := range rawCaps {
+			if mod == "" {
+				return nil, invalid("%s: field %q cannot contain an empty module name", ManifestName, "caps")
+			}
+			var list []string
+			if err := json.Unmarshal(entry, &list); err != nil || list == nil {
+				return nil, invalid("%s: field %q entry %q must be an array of capability strings", ManifestName, "caps", mod)
+			}
+			for _, capName := range list {
+				if !validCapability(capName) {
+					return nil, invalid("%s: field %q entry %q names unknown capability %q (valid: %s)", ManifestName, "caps", mod, capName, strings.Join(ValidCapabilities, ", "))
+				}
+			}
+			caps[mod] = list
+		}
+		m.Caps = caps
 	}
 	return m, nil
 }

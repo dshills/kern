@@ -27,6 +27,7 @@ Rule identifiers are `section.bullet` into the specification (`T.n` = spec/types
 | `BUDGET_EXCEEDED` | 7.6 | lang | 0 | a function has more runtime-checked bounds checks, copies or allocation sites than its budget |
 | `BUDGET_INVALID` | 7.6 | lang | 0 | a budget item names an unknown kind, repeats one, or has a suffixed or out-of-range value |
 | `CALL_ARITY` | T.5 | lang | 0 | wrong number of arguments |
+| `CAP_DENIED` | 6.9 | cli | 6 | module uses a capability not permitted by kern.mod |
 | `CLI_INVALID_FLAGS` | P.0 | cli | 0 | invalid or incompatible command-line flags |
 | `CONDVAR_NOT_GUARD` | 5.5.4 | lang | 0 | Condvar.wait argument is not the edit bound by a Mutex lock |
 | `CONSTRAINT_REQUIRED` | T.4 | lang | 0 | method call on a type parameter without the interface constraint |

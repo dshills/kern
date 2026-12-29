@@ -125,6 +125,16 @@ func buildCommand(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
+	if pr.Manifest != nil && pr.Manifest.Caps != nil {
+		cds, err := capsDiags(srcs, pr.Entry, pr.Manifest)
+		if err != nil {
+			return internal(req, diag.SchemaVersion, err, stdout, stderr)
+		}
+		if len(cds) > 0 {
+			_ = diag.Write(stdout, diag.Response{SchemaVersion: diag.SchemaVersion, OK: false, Result: nil, Diagnostics: cds})
+			return 2
+		}
+	}
 	ds, err := buildHook(srcs, out, opts)
 	if err != nil {
 		return internal(req, diag.SchemaVersion, &InternalError{Err: err}, stdout, stderr)

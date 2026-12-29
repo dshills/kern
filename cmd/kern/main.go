@@ -280,14 +280,17 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return fn(req, wire, cfg.Opt, srcs, stdout, stderr)
 	}
 	cfg.Target = req.Target
-	return runCheck(req, wire, srcs, human, cacheDir, cfg, freestandingTriple(givenTarget), stdout, stderr, checkDeps{budget: budgetDefaults(), hosted: hostedDefaults()})
+	return runCheck(req, wire, srcs, human, cacheDir, cfg, freestandingTriple(givenTarget), stdout, stderr, checkDeps{budget: budgetDefaults(), hosted: hostedDefaults(), manifest: pr.Manifest, entryCount: pr.Entry})
 }
 
-// checkDeps are runCheck's dependencies: the budget evaluation's and, in
-// freestanding mode, the hosted-only evaluation's.
+// checkDeps are runCheck's dependencies: the budget evaluation's, in
+// freestanding mode the hosted-only evaluation's, and when a manifest sets
+// "caps" the capability policy check.
 type checkDeps struct {
-	budget budgetDeps
-	hosted hostedDeps
+	budget     budgetDeps
+	hosted     hostedDeps
+	manifest   *project.Manifest
+	entryCount int
 }
 
 // runCheck is `kern check` once the request is loaded: resolution and
@@ -332,6 +335,13 @@ func runCheck(req Request, wire string, srcs []*source.File, human bool, cacheDi
 			return internal(req, wire, err, stdout, stderr)
 		}
 		ds = hds
+	}
+	if len(ds) == 0 && deps.manifest != nil && deps.manifest.Caps != nil {
+		cds, err := capsDiags(srcs, deps.entryCount, deps.manifest)
+		if err != nil {
+			return internal(req, wire, err, stdout, stderr)
+		}
+		ds = cds
 	}
 	if human {
 		for _, d := range ds {

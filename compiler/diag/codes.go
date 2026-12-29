@@ -79,6 +79,8 @@ var Registry = map[Code]Info{
 	"TLS_INVALID_DECL": {"6.5", CatLang, 2, "thread_local requires a Copy type and a literal or zero() initializer"},
 	// §6 freestanding mode (specs/freestanding-availability)
 	"ENV_HOSTED_ONLY": {"6.8", CatLang, 3, "a freestanding program calls a function that needs the hosted runtime"},
+	// §6 package capability restrictions (kern.mod "caps")
+	"CAP_DENIED": {"6.9", CatCLI, 6, "module uses a capability not permitted by kern.mod"},
 	// general language errors (spec §4, types.md)
 	"SYNTAX":                  {"4.0", CatLang, 0, "syntax error"},
 	"MODULE_MISMATCH":         {"T.1", CatLang, 0, "files of one directory declare different module names"},
