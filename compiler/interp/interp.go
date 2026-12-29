@@ -147,6 +147,12 @@ type sharedState struct {
 	parkGen chan struct{}
 	// funcs holds each called function's funcInfo
 	funcs sync.Map
+	// env overrides startEnv when SetEnv is called (per-interpreter snapshot
+	// for parallel test runs without mutating host process env).
+	env []string
+	// sched is non-nil when deterministic cooperative concurrency scheduling
+	// is enabled via SetDetSched.
+	sched *detSched
 }
 
 // lockedWriter serializes output from several threads and remembers the
@@ -319,6 +325,30 @@ func (it *Interp) terminated() (int, bool) {
 // await waits for a thread to finish, terminating the program when any
 // spawned thread trapped or exited.
 func (it *Interp) await(done chan struct{}) {
+	if s := it.sh.sched; s != nil {
+		for {
+			select {
+			case <-done:
+				if code, ok := it.terminated(); ok {
+					panic(exitCode(code))
+				}
+				s.yield(it.tid)
+				return
+			default:
+			}
+			s.blockOn(it.tid, done, func() bool {
+				select {
+				case <-done:
+					return true
+				default:
+					return false
+				}
+			})
+			if code, ok := it.terminated(); ok {
+				panic(exitCode(code))
+			}
+		}
+	}
 	select {
 	case <-done:
 	case <-it.sh.fatalCh:
@@ -331,6 +361,33 @@ func (it *Interp) await(done chan struct{}) {
 // awaitFor is await with a time limit: it reports false when ns
 // nanoseconds passed before done was closed.
 func (it *Interp) awaitFor(done chan struct{}, ns uint64) bool {
+	if s := it.sh.sched; s != nil {
+		for {
+			select {
+			case <-done:
+				if code, ok := it.terminated(); ok {
+					panic(exitCode(code))
+				}
+				s.yield(it.tid)
+				return true
+			default:
+			}
+			woken := s.blockTimed(it.tid, done, func() bool {
+				select {
+				case <-done:
+					return true
+				default:
+					return false
+				}
+			})
+			if code, ok := it.terminated(); ok {
+				panic(exitCode(code))
+			}
+			if !woken {
+				return false
+			}
+		}
+	}
 	const maxWait = uint64(1<<63 - 1)
 	if ns > maxWait {
 		ns = maxWait
@@ -450,6 +507,9 @@ func (it *Interp) RunEntry(name string) (status int) {
 // specs/test-runs R2). A trap, an exit or a terminating spawned thread
 // ends the sequence; the status is RunEntry's for the last function run.
 func (it *Interp) RunEntries(names []string) (status int) {
+	if it.sh.sched != nil {
+		defer it.sh.sched.finishMain()
+	}
 	it.globals = it.freshGlobals()
 	// a program that traps or exits runs no destructor: what it did to
 	// the process's signals and any open FDs/sockets/mappings end with it

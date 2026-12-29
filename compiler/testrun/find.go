@@ -6,6 +6,7 @@ package testrun
 import (
 	"bytes"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/dshills/kern/compiler/ast"
@@ -25,13 +26,28 @@ type Expect struct {
 	Kind    string `json:"kind,omitempty"` // the trap kind, for "trap"
 }
 
+// PropSpec configures a property test declared with `//! prop: ...`.
+type PropSpec struct {
+	Cases int    `json:"cases"`
+	Seed  uint64 `json:"seed"`
+}
+
+// DetSchedSpec configures deterministic concurrency scheduling declared with
+// `//! det_sched: ...`.
+type DetSchedSpec struct {
+	Runs int    `json:"runs"`
+	Seed uint64 `json:"seed"`
+}
+
 // Test is one test function.
 type Test struct {
-	Name   string // qualified: <module>.<function>
-	Decl   *ast.FuncDecl
-	File   string    // the test file's display name
-	Span   diag.Span // the declaration's span in File
-	Expect Expect
+	Name     string // qualified: <module>.<function>
+	Decl     *ast.FuncDecl
+	File     string    // the test file's display name
+	Span     diag.Span // the declaration's span in File
+	Expect   Expect
+	Prop     *PropSpec
+	DetSched *DetSchedSpec
 	// Setup and Teardown are the functions named setup and teardown that
 	// the test's file declares, or nil (specs/test-runs R2).
 	Setup, Teardown *ast.FuncDecl
@@ -115,10 +131,10 @@ func FindFiles(files []*ast.File, srcs []*source.File) ([]Test, []diag.Diagnosti
 			}
 			isTest := strings.HasPrefix(fd.Name, "test_")
 			span := diag.Span{Start: fd.Start, End: fd.End}
-			exp, dirs, dds := directive(f.Name, src, fd.Start)
+			exp, propSpec, detSpec, dirs, dds := directive(f.Name, src, fd.Start)
 			if !isTest {
 				for _, at := range dirs {
-					ds = append(ds, diag.New("TEST_DIRECTIVE", f.Name, at, "an expect directive is only allowed on a test function, and %s is not one (its name does not begin with test_)", fd.Name))
+					ds = append(ds, diag.New("TEST_DIRECTIVE", f.Name, at, "test directive is only allowed on a test function, and %s is not one (its name does not begin with test_)", fd.Name))
 				}
 				continue
 			}
@@ -127,7 +143,7 @@ func FindFiles(files []*ast.File, srcs []*source.File) ([]Test, []diag.Diagnosti
 				ds = append(ds, diag.New("TEST_SIGNATURE", f.Name, span, "test function %s %s; a test function takes no parameters, has no type parameters and no results, and has a body", fd.Name, why))
 				continue
 			}
-			tests = append(tests, Test{Name: f.Module + "." + fd.Name, Decl: fd, File: f.Name, Span: span, Expect: exp})
+			tests = append(tests, Test{Name: f.Module + "." + fd.Name, Decl: fd, File: f.Name, Span: span, Expect: exp, Prop: propSpec, DetSched: detSpec})
 		}
 		for i := first; i < len(tests); i++ {
 			tests[i].Setup, tests[i].Teardown = hooks[0], hooks[1]
@@ -153,22 +169,25 @@ func badSignature(fd *ast.FuncDecl) string {
 	return ""
 }
 
-// directive reads the expectation of the function declared at offset at:
+// directive reads the test directives of the function declared at offset at:
 // among the comment lines directly above its line (contiguous, no blank
-// line), the one beginning with `//! expect:` (§2.3). It returns the
-// expectation (return when there is no directive), the spans of every
-// directive line, and the diagnostics of a malformed or repeated one.
-func directive(file string, src []byte, at int) (Expect, []diag.Span, []diag.Diagnostic) {
+// line), lines beginning with `//! expect:`, `//! prop:`, or `//! det_sched:`.
+func directive(file string, src []byte, at int) (Expect, *PropSpec, *DetSchedSpec, []diag.Span, []diag.Diagnostic) {
 	exp := Expect{Outcome: "return"}
 	if at > len(src) {
-		return exp, nil, nil
+		return exp, nil, nil, nil, nil
 	}
 	lineStart := bytes.LastIndexByte(src[:at], '\n') + 1
 	if len(bytes.TrimSpace(src[lineStart:at])) > 0 {
-		return exp, nil, nil // the declaration does not begin its line
+		return exp, nil, nil, nil, nil // the declaration does not begin its line
 	}
-	var spans []diag.Span
-	var texts []string
+	var allSpans []diag.Span
+	var expSpans []diag.Span
+	var expTexts []string
+	var propSpans []diag.Span
+	var propTexts []string
+	var detSpans []diag.Span
+	var detTexts []string
 	for end := lineStart - 1; end >= 0; {
 		start := bytes.LastIndexByte(src[:end], '\n') + 1
 		line := strings.TrimRight(string(src[start:end]), "\r")
@@ -176,28 +195,121 @@ func directive(file string, src []byte, at int) (Expect, []diag.Span, []diag.Dia
 		if !strings.HasPrefix(trimmed, "//") {
 			break
 		}
-		if strings.HasPrefix(trimmed, "//! expect:") {
-			s := start + len(line) - len(trimmed)
-			spans = append([]diag.Span{{Start: s, End: start + len(line)}}, spans...)
-			texts = append([]string{strings.TrimSpace(strings.TrimPrefix(trimmed, "//! expect:"))}, texts...)
+		s := start + len(line) - len(trimmed)
+		sp := diag.Span{Start: s, End: start + len(line)}
+		switch {
+		case strings.HasPrefix(trimmed, "//! expect:"):
+			allSpans = append([]diag.Span{sp}, allSpans...)
+			expSpans = append([]diag.Span{sp}, expSpans...)
+			expTexts = append([]string{strings.TrimSpace(strings.TrimPrefix(trimmed, "//! expect:"))}, expTexts...)
+		case strings.HasPrefix(trimmed, "//! prop:"):
+			allSpans = append([]diag.Span{sp}, allSpans...)
+			propSpans = append([]diag.Span{sp}, propSpans...)
+			propTexts = append([]string{strings.TrimSpace(strings.TrimPrefix(trimmed, "//! prop:"))}, propTexts...)
+		case strings.HasPrefix(trimmed, "//! det_sched:"):
+			allSpans = append([]diag.Span{sp}, allSpans...)
+			detSpans = append([]diag.Span{sp}, detSpans...)
+			detTexts = append([]string{strings.TrimSpace(strings.TrimPrefix(trimmed, "//! det_sched:"))}, detTexts...)
 		}
 		end = start - 1
 	}
 	var ds []diag.Diagnostic
-	if len(spans) > 1 {
-		for _, s := range spans[1:] {
+	if len(expSpans) > 1 {
+		for _, s := range expSpans[1:] {
 			ds = append(ds, diag.New("TEST_DIRECTIVE", file, s, "a test function has at most one expect directive"))
 		}
 	}
-	if len(spans) > 0 {
-		e, ok := parseExpect(texts[0])
+	if len(expSpans) > 0 {
+		e, ok := parseExpect(expTexts[0])
 		if !ok {
-			ds = append(ds, diag.New("TEST_DIRECTIVE", file, spans[0], "expect directive %q is neither `return` nor `trap <kind>` with a kind of spec §6 (%s)", texts[0], strings.Join(TrapKinds, ", ")))
+			ds = append(ds, diag.New("TEST_DIRECTIVE", file, expSpans[0], "expect directive %q is neither `return` nor `trap <kind>` with a kind of spec §6 (%s)", expTexts[0], strings.Join(TrapKinds, ", ")))
 		} else {
 			exp = e
 		}
 	}
-	return exp, spans, ds
+	var propSpec *PropSpec
+	if len(propSpans) > 1 {
+		for _, s := range propSpans[1:] {
+			ds = append(ds, diag.New("TEST_DIRECTIVE", file, s, "a test function has at most one prop directive"))
+		}
+	}
+	if len(propSpans) > 0 {
+		p, errMsg := parseProp(propTexts[0])
+		if errMsg != "" {
+			ds = append(ds, diag.New("TEST_DIRECTIVE", file, propSpans[0], "prop directive %q: %s", propTexts[0], errMsg))
+		} else {
+			propSpec = p
+		}
+	}
+	var detSpec *DetSchedSpec
+	if len(detSpans) > 1 {
+		for _, s := range detSpans[1:] {
+			ds = append(ds, diag.New("TEST_DIRECTIVE", file, s, "a test function has at most one det_sched directive"))
+		}
+	}
+	if len(detSpans) > 0 {
+		d, errMsg := parseDetSched(detTexts[0])
+		if errMsg != "" {
+			ds = append(ds, diag.New("TEST_DIRECTIVE", file, detSpans[0], "det_sched directive %q: %s", detTexts[0], errMsg))
+		} else {
+			detSpec = d
+		}
+	}
+	return exp, propSpec, detSpec, allSpans, ds
+}
+
+func parseProp(text string) (*PropSpec, string) {
+	spec := &PropSpec{Cases: 100, Seed: 1}
+	for _, f := range strings.Fields(text) {
+		k, v, ok := strings.Cut(f, "=")
+		if !ok {
+			return nil, "expected key=value (cases=N, seed=S)"
+		}
+		switch k {
+		case "cases":
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > 100000 {
+				return nil, "cases must be an integer from 1 to 100000"
+			}
+			spec.Cases = n
+		case "seed":
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				return nil, "seed must be an unsigned 64-bit integer"
+			}
+			spec.Seed = n
+		default:
+			return nil, "unknown option " + k + " (expected cases or seed)"
+		}
+	}
+	return spec, ""
+}
+
+func parseDetSched(text string) (*DetSchedSpec, string) {
+	spec := &DetSchedSpec{Runs: 16, Seed: 1}
+	for _, f := range strings.Fields(text) {
+		k, v, ok := strings.Cut(f, "=")
+		if !ok {
+			return nil, "expected key=value (runs=N, seed=S)"
+		}
+		switch k {
+		case "runs":
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > 10000 {
+				return nil, "runs must be an integer from 1 to 10000"
+			}
+			spec.Runs = n
+		case "seed":
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				return nil, "seed must be an unsigned 64-bit integer"
+			}
+			spec.Seed = n
+		default:
+			return nil, "unknown option " + k + " (expected runs or seed)"
+		}
+	}
+	return spec, ""
 }
 
 func parseExpect(text string) (Expect, bool) {

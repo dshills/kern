@@ -342,14 +342,15 @@ func init() {
 		},
 		// std/process (hosted): the start-time environment
 		"proc_env_count": func(it *Interp, a []Value, _ callCtx) []Value {
-			return []Value{mkInt(tyUsize, uint64(len(startEnv)))}
+			return []Value{mkInt(tyUsize, uint64(len(it.envSlice())))}
 		},
 		"proc_env_at": func(it *Interp, a []Value, _ callCtx) []Value {
+			env := it.envSlice()
 			i := u64(a[0])
-			if i >= uint64(len(startEnv)) {
+			if i >= uint64(len(env)) {
 				return []Value{mkInt(tyUsize, 0)}
 			}
-			e := startEnv[i]
+			e := env[i]
 			seq := byteSeq(acc(a[1]))
 			seq.writeString(e)
 			return []Value{mkInt(tyUsize, uint64(len(e)))}
@@ -452,6 +453,7 @@ func init() {
 			return []Value{&Access{Ref: slotRef{&s.Val}}}
 		},
 		"Shared.clone": func(it *Interp, a []Value, c callCtx) []Value {
+			it.schedYield()
 			pos := c.pos
 			s := acc(a[0]).Ref.get().(*Shared)
 			atomicMu.Lock()
@@ -489,12 +491,15 @@ func init() {
 			m.Locked = false
 			m.state.Unlock()
 			<-m.lock
+			it.schedWake(m)
+			it.schedYield()
 			return nil
 		},
 		// try_acquire takes the lock only if it is free; held is the edit
 		// of the guarded value for a caller that holds it (Mutex.try_with,
 		// specs/runtime RD3)
 		"Mutex.try_acquire": func(it *Interp, a []Value, _ callCtx) []Value {
+			it.schedYield()
 			m := acc(a[0]).Ref.get().(*Mutex)
 			select {
 			case m.lock <- struct{}{}:
@@ -525,8 +530,8 @@ func init() {
 			}
 			return []Value{Bool(it.awaitFor(gen, u64(a[2])))}
 		},
-		"unpark_one": func(it *Interp, a []Value, _ callCtx) []Value { it.unpark(); return nil },
-		"unpark_all": func(it *Interp, a []Value, _ callCtx) []Value { it.unpark(); return nil },
+		"unpark_one": func(it *Interp, a []Value, _ callCtx) []Value { it.unpark(); it.schedYield(); return nil },
+		"unpark_all": func(it *Interp, a []Value, _ callCtx) []Value { it.unpark(); it.schedYield(); return nil },
 		"Condvar.wait_ns": func(it *Interp, a []Value, c callCtx) []Value {
 			m, gen := it.condvarRelease(a, c)
 			woken := it.awaitFor(gen, u64(a[2]))
@@ -544,31 +549,40 @@ func init() {
 			return nil
 		},
 		"Condvar.notify_one": func(it *Interp, a []Value, _ callCtx) []Value {
-			notifyAll(acc(a[0]).Ref.get().(*Condvar))
+			it.notifyAll(acc(a[0]).Ref.get().(*Condvar))
+			it.schedYield()
 			return nil
 		},
 		"Condvar.notify_all": func(it *Interp, a []Value, _ callCtx) []Value {
-			notifyAll(acc(a[0]).Ref.get().(*Condvar))
+			it.notifyAll(acc(a[0]).Ref.get().(*Condvar))
+			it.schedYield()
 			return nil
 		},
 		// an Atomic[T] is a struct of its cell (as natively); atomicMu makes
 		// each operation one update of the cell
 		"Atomic.new": func(it *Interp, a []Value, _ callCtx) []Value { return []Value{&Struct{Fields: []Value{a[0]}}} },
 		"Atomic.load": func(it *Interp, a []Value, _ callCtx) []Value {
+			it.schedYield()
 			atomicMu.Lock()
-			defer atomicMu.Unlock()
-			return []Value{atomicLoad(a[0])}
+			v := atomicLoad(a[0])
+			atomicMu.Unlock()
+			it.schedYield()
+			return []Value{v}
 		},
 		"Atomic.store": func(it *Interp, a []Value, _ callCtx) []Value {
+			it.schedYield()
 			atomicUpdate(a[0], func(cell *Value) { *cell = a[1] })
+			it.schedYield()
 			return nil
 		},
 		"Atomic.swap": func(it *Interp, a []Value, _ callCtx) []Value {
+			it.schedYield()
 			var old Value
 			atomicUpdate(a[0], func(cell *Value) {
 				old = *cell
 				*cell = a[1]
 			})
+			it.schedYield()
 			return []Value{old}
 		},
 		"Atomic.compare_exchange":      atomicCmpxchg,
@@ -578,7 +592,7 @@ func init() {
 		"Atomic.fetch_and":             atomicRMW("&"),
 		"Atomic.fetch_or":              atomicRMW("|"),
 		"Atomic.fetch_xor":             atomicRMW("^"),
-		"fence":                        func(it *Interp, a []Value, _ callCtx) []Value { return nil },
+		"fence":                        func(it *Interp, a []Value, _ callCtx) []Value { it.schedYield(); return nil },
 		// threads: goroutines with their own interpreter copy (PLAN.md 3.3)
 		"thread.scope": func(it *Interp, a []Value, c callCtx) []Value {
 			it.runtimeAlloc(c.pos)
@@ -599,10 +613,12 @@ func init() {
 				detached, elem := t.detached, t.elem
 				t.mu.Unlock()
 				close(t.done)
+				child.schedWake(t.done)
 				if detached && tr == nil {
 					child.destroy(v, elem) // nobody will take the result
 				}
 			})
+			it.schedYield()
 			return []Value{&Union{Tag: 0, Fields: []Value{t}}}
 		},
 		"thread.set_stack_bytes": func(it *Interp, a []Value, _ callCtx) []Value {
@@ -630,7 +646,8 @@ func init() {
 			sc := acc(a[1]).Ref.get().(*Scope)
 			j := &Join{done: make(chan struct{})}
 			sc.Joins = append(sc.Joins, j)
-			it.spawned(a[0].(FuncVal).Name, a[2:], func(_ *Interp, v Value, tr *Trap) { j.Result, j.trap, j.Done = v, tr, true; close(j.done) })
+			it.spawned(a[0].(FuncVal).Name, a[2:], func(child *Interp, v Value, tr *Trap) { j.Result, j.trap, j.Done = v, tr, true; close(j.done); child.schedWake(j.done) })
+			it.schedYield()
 			return []Value{&Union{Tag: 0, Fields: []Value{j}}}
 		},
 		"Thread.join": func(it *Interp, a []Value, _ callCtx) []Value {
@@ -855,7 +872,14 @@ func init() {
 			return []Value{acc}
 		},
 		"exit":      func(it *Interp, a []Value, _ callCtx) []Value { panic(exitCode(signedOf(a[0].(Int)))) },
-		"yield_now": func(it *Interp, a []Value, _ callCtx) []Value { runtime.Gosched(); return nil },
+		"yield_now": func(it *Interp, a []Value, _ callCtx) []Value {
+			if it.sh.sched != nil {
+				it.schedYield()
+				return nil
+			}
+			runtime.Gosched()
+			return nil
+		},
 		// test hooks
 		"testing.require_hooks": func(it *Interp, a []Value, c callCtx) []Value {
 			if !it.TestHooks {
@@ -996,6 +1020,7 @@ func atomicUpdate(v Value, f func(cell *Value)) {
 }
 
 func atomicCmpxchg(it *Interp, a []Value, _ callCtx) []Value {
+	it.schedYield()
 	var r Value
 	atomicUpdate(a[0], func(cell *Value) {
 		if equalValues(*cell, a[1]) {
@@ -1006,16 +1031,19 @@ func atomicCmpxchg(it *Interp, a []Value, _ callCtx) []Value {
 		}
 		r = &Union{Tag: 1, Fields: []Value{*cell}}
 	})
+	it.schedYield()
 	return []Value{r}
 }
 
 func atomicRMW(op string) intrinsicFn {
 	return func(it *Interp, a []Value, _ callCtx) []Value {
+		it.schedYield()
 		var old Value
 		atomicUpdate(a[0], func(cell *Value) {
 			old = *cell
 			*cell = it.binary(op, old, a[1], "wrapping")
 		})
+		it.schedYield()
 		return []Value{old}
 	}
 }
@@ -1093,6 +1121,23 @@ const ConsoleAddr = 0x0900_0000
 // on another thread), so a stopped run never stays blocked in a lock
 // (specs/test-runs/SPEC.md R4).
 func (it *Interp) acquire(m *Mutex) {
+	if s := it.sh.sched; s != nil {
+		for {
+			s.yield(it.tid)
+			if code, ok := it.terminated(); ok {
+				panic(exitCode(code))
+			}
+			select {
+			case m.lock <- struct{}{}:
+				return
+			default:
+			}
+			s.blockOn(it.tid, m, func() bool { return len(m.lock) == 0 })
+			if code, ok := it.terminated(); ok {
+				panic(exitCode(code))
+			}
+		}
+	}
 	select {
 	case m.lock <- struct{}{}:
 		return
@@ -1140,6 +1185,7 @@ func (it *Interp) condvarRelease(a []Value, c callCtx) (*Mutex, chan struct{}) {
 	m.Locked = false
 	m.state.Unlock()
 	<-m.lock
+	it.schedWake(m)
 	return m, gen
 }
 
@@ -1169,9 +1215,11 @@ func (it *Interp) parkOn(atomic, expect Value) (chan struct{}, bool) {
 // unpark wakes every parked thread (each re-checks its condition).
 func (it *Interp) unpark() {
 	it.sh.parkMu.Lock()
-	close(it.sh.parkGen)
+	old := it.sh.parkGen
+	close(old)
 	it.sh.parkGen = make(chan struct{})
 	it.sh.parkMu.Unlock()
+	it.schedWake(old)
 }
 
 // atomicMu serializes the interpreter's atomic and reference-count updates.
@@ -1179,11 +1227,13 @@ var atomicMu sync.Mutex
 
 // notifyAll wakes every thread waiting on cv: the current generation's
 // channel is closed and a fresh one opened for later waiters.
-func notifyAll(cv *Condvar) {
+func (it *Interp) notifyAll(cv *Condvar) {
 	cv.state.Lock()
-	close(cv.gen)
+	old := cv.gen
+	close(old)
 	cv.gen = make(chan struct{})
 	cv.state.Unlock()
+	it.schedWake(old)
 }
 
 // spawned starts a thread: a goroutine running the function on a copy of
@@ -1192,7 +1242,18 @@ func notifyAll(cv *Condvar) {
 // end (natively the process aborts at once).
 func (it *Interp) spawned(name string, args []Value, finish func(*Interp, Value, *Trap)) {
 	child := it.child()
+	if s := it.sh.sched; s != nil {
+		s.register(child.tid)
+	}
 	go func() {
+		if s := it.sh.sched; s != nil {
+			s.enter(child.tid)
+			defer s.exit(child.tid)
+			if _, ended := child.terminated(); ended {
+				finish(child, Unit{}, nil)
+				return
+			}
+		}
 		var result Value = Unit{}
 		var trapped *Trap
 		func() {

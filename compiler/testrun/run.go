@@ -72,11 +72,13 @@ type Run struct {
 
 // TestResult is one test's entry in the response (R11).
 type TestResult struct {
-	Name   string   `json:"name"`
-	Loc    diag.Loc `json:"loc"`
-	Expect Expect   `json:"expect"`
-	Status string   `json:"status"` // pass | fail | mismatch | timeout | skipped
-	Runs   []Run    `json:"runs"`
+	Name     string          `json:"name"`
+	Loc      diag.Loc        `json:"loc"`
+	Expect   Expect          `json:"expect"`
+	Status   string          `json:"status"` // pass | fail | mismatch | timeout | skipped
+	Runs     []Run           `json:"runs"`
+	Prop     *PropResult     `json:"prop,omitempty"`
+	DetSched *DetSchedResult `json:"det_sched,omitempty"`
 }
 
 // Summary counts the tests by status.
@@ -109,6 +111,17 @@ type Options struct {
 	// is one. The response does not depend on it, apart from the runs'
 	// times.
 	Jobs int
+	// Seed overrides the default seed for //! prop: and //! det_sched: tests.
+	Seed *uint64
+	// Replay runs property tests on one exact hex choice tape instead of
+	// generating random cases.
+	Replay string
+	// DetSched forces deterministic concurrency scheduling on all tests in
+	// the interpreter. DetRuns sets the number of schedules (default 16).
+	// DetSeed pins a single deterministic schedule seed (1 run).
+	DetSched bool
+	DetRuns  int
+	DetSeed  *uint64
 }
 
 // MaxStdout is how many bytes of a run's output the response carries.
@@ -184,6 +197,8 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 		tests = kept
 	}
 	runs := make([][]Run, len(tests))
+	propResults := make([]*PropResult, len(tests))
+	detResults := make([]*DetSchedResult, len(tests))
 	exes := map[string]string{}
 	var dir string
 	defer func() {
@@ -191,11 +206,8 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 			_ = os.RemoveAll(dir)
 		}
 	}()
-	// the native executables first, then every run, Jobs at a time; the
-	// runs are listed by configuration then test, as they ran in sequence
-	type job struct{ test, cfg int }
-	var jobs []job
-	for ci, c := range o.Configs {
+	// Build native executables needed across all tests first.
+	for _, c := range o.Configs {
 		lv := levels[c.Opt]
 		if c.Engine == "native" && len(tests) > 0 && exes[c.Opt] == "" {
 			if dir == "" {
@@ -212,7 +224,29 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 			exes[c.Opt] = exe
 		}
 		lv.mod.Func("") // build the module's name index before runs share it
-		for i, t := range lv.tests {
+	}
+
+	var replayTape []uint64
+	if o.Replay != "" {
+		var err error
+		replayTape, err = ParseTape(o.Replay)
+		if err != nil {
+			return nil, nil, &InternalError{err}
+		}
+	}
+
+	// Regular tests run in parallel via jobs; property tests and
+	// deterministic-schedule tests run their dedicated harnesses.
+	type job struct{ test, cfg int }
+	var jobs []job
+	var special []int
+	for i, t := range tests {
+		isDet := t.DetSched != nil || o.DetSched || o.DetSeed != nil
+		if t.Prop != nil || isDet {
+			special = append(special, i)
+			continue
+		}
+		for ci, c := range o.Configs {
 			if c.Opt == "release" && t.Expect.Outcome == "trap" && t.Expect.Kind == "identity" {
 				continue // identity tags exist only in debug builds (R6)
 			}
@@ -251,8 +285,253 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 		}
 		runs[j.test] = append(runs[j.test], done[k])
 	}
+
+	// Execute property tests and deterministic-schedule tests.
+	for _, i := range special {
+		t := tests[i]
+		var cfgs []Config
+		for _, c := range o.Configs {
+			if c.Opt == "release" && t.Expect.Outcome == "trap" && t.Expect.Kind == "identity" {
+				continue
+			}
+			cfgs = append(cfgs, c)
+		}
+		if len(cfgs) == 0 {
+			continue
+		}
+		runOne := func(c Config, env map[string]string, detSeed *uint64) (Run, bool, error) {
+			lv := levels[c.Opt]
+			var r Run
+			var dl bool
+			var err error
+			if c.Engine == "interp" {
+				r, dl, err = runInterpWith(lv.mod, lv.tests[i], i, c.Opt, o.Timeout, env, detSeed)
+			} else {
+				r, err = runNativeWith(exes[c.Opt], i, o.Timeout, env)
+			}
+			r.Engine, r.Opt = c.Engine, c.Opt
+			return r, dl, err
+		}
+		if t.Prop != nil {
+			seed := t.Prop.Seed
+			if o.Seed != nil {
+				seed = *o.Seed
+			}
+			cases := t.Prop.Cases
+			if o.Replay != "" {
+				env := map[string]string{"KERN_PROP_TAPE": FormatTape(replayTape)}
+				repStr := FormatTape(replayTape)
+				if repStr == "" {
+					repStr = "-"
+				}
+				pr := &PropResult{Cases: 1, Seed: seed, Counterexample: replayTape, Replay: repStr}
+				allPassed := true
+				for _, c := range cfgs {
+					r, _, err := runOne(c, env, nil)
+					if err != nil {
+						return nil, nil, &InternalError{fmt.Errorf("%s %s run of %s: %v", c.Engine, c.Opt, t.Name, err)}
+					}
+					if !runMatchesExpect(t.Expect, r) {
+						allPassed = false
+					}
+					runs[i] = append(runs[i], r)
+				}
+				if allPassed {
+					pr.Passed = 1
+					pr.Counterexample = nil
+					pr.Replay = ""
+				}
+				propResults[i] = pr
+				continue
+			}
+			// Prefer interpreter as the fast shrinking driver when available.
+			driver := cfgs[0]
+			for _, c := range cfgs {
+				if c.Engine == "interp" && c.Opt == "debug" {
+					driver = c
+					break
+				}
+			}
+			pr := &PropResult{Cases: cases, Seed: seed}
+			var failTape []uint64
+			var lastRuns []Run
+			for k := 0; k < cases; k++ {
+				tape := generateTape(seed, uint64(k))
+				env := map[string]string{"KERN_PROP_TAPE": FormatTape(tape)}
+				r, _, err := runOne(driver, env, nil)
+				if err != nil {
+					return nil, nil, &InternalError{fmt.Errorf("%s %s run of %s: %v", driver.Engine, driver.Opt, t.Name, err)}
+				}
+				if !runMatchesExpect(t.Expect, r) {
+					failTape = tape
+					break
+				}
+				// Verify other selected configs on this trial as well.
+				mismatch := false
+				trialRuns := make([]Run, 0, len(cfgs))
+				for _, c := range cfgs {
+					if c == driver {
+						trialRuns = append(trialRuns, r)
+						continue
+					}
+					cr, _, err := runOne(c, env, nil)
+					if err != nil {
+						return nil, nil, &InternalError{fmt.Errorf("%s %s run of %s: %v", c.Engine, c.Opt, t.Name, err)}
+					}
+					trialRuns = append(trialRuns, cr)
+					if !runMatchesExpect(t.Expect, cr) || !Agree(r, cr) {
+						mismatch = true
+					}
+				}
+				if mismatch {
+					failTape = tape
+					lastRuns = trialRuns
+					break
+				}
+				pr.Passed++
+				lastRuns = trialRuns
+			}
+			if failTape != nil {
+				// Shrink counterexample tape on driver (or whichever config failed).
+				var shrinkErr error
+				shrunk, shrinkSteps := shrinkTape(failTape, func(cand []uint64) bool {
+					if shrinkErr != nil {
+						return false
+					}
+					env := map[string]string{"KERN_PROP_TAPE": FormatTape(cand)}
+					r, _, err := runOne(driver, env, nil)
+					if err != nil {
+						shrinkErr = err
+						return false
+					}
+					if !runMatchesExpect(t.Expect, r) {
+						return true
+					}
+					// Also catch cross-config failures or mismatches during shrinking.
+					for _, c := range cfgs {
+						if c == driver {
+							continue
+						}
+						cr, _, err := runOne(c, env, nil)
+						if err != nil {
+							shrinkErr = err
+							return false
+						}
+						if !runMatchesExpect(t.Expect, cr) || !Agree(r, cr) {
+							return true
+						}
+					}
+					return false
+				}, 256)
+				if shrinkErr != nil {
+					return nil, nil, &InternalError{fmt.Errorf("shrinking %s: %v", t.Name, shrinkErr)}
+				}
+				pr.ShrinkSteps = shrinkSteps
+				pr.Counterexample = shrunk
+				pr.Replay = FormatTape(shrunk)
+				if pr.Replay == "" {
+					pr.Replay = "-"
+				}
+				// Replay minimal shrunk tape across every selected configuration.
+				env := map[string]string{"KERN_PROP_TAPE": FormatTape(shrunk)}
+				for _, c := range cfgs {
+					r, _, err := runOne(c, env, nil)
+					if err != nil {
+						return nil, nil, &InternalError{fmt.Errorf("%s %s replay of %s: %v", c.Engine, c.Opt, t.Name, err)}
+					}
+					runs[i] = append(runs[i], r)
+				}
+			} else {
+				runs[i] = lastRuns
+			}
+			propResults[i] = pr
+			continue
+		}
+
+		// Deterministic concurrency scheduling test.
+		detRuns := 16
+		detSeedBase := uint64(1)
+		if t.DetSched != nil {
+			detRuns = t.DetSched.Runs
+			detSeedBase = t.DetSched.Seed
+		}
+		if o.DetRuns > 0 {
+			detRuns = o.DetRuns
+		}
+		if o.Seed != nil {
+			detSeedBase = *o.Seed
+		}
+		if o.DetSeed != nil {
+			detSeedBase = *o.DetSeed
+			detRuns = 1
+		}
+		dr := &DetSchedResult{Runs: detRuns, Seed: detSeedBase}
+		// Run seeded schedules in every selected interpreter configuration.
+		var interpCfgs []Config
+		var nativeCfgs []Config
+		for _, c := range cfgs {
+			if c.Engine == "interp" {
+				interpCfgs = append(interpCfgs, c)
+			} else {
+				nativeCfgs = append(nativeCfgs, c)
+			}
+		}
+		if len(interpCfgs) > 0 {
+			var finalRuns []Run
+			for k := 0; k < detRuns; k++ {
+				s := detSeedBase + uint64(k)
+				seedCopy := s
+				var iterRuns []Run
+				failed := false
+				deadlocked := false
+				for _, c := range interpCfgs {
+					r, dl, err := runOne(c, nil, &seedCopy)
+					if err != nil {
+						return nil, nil, &InternalError{fmt.Errorf("%s %s det_sched run of %s: %v", c.Engine, c.Opt, t.Name, err)}
+					}
+					if dl {
+						deadlocked = true
+					}
+					if !runMatchesExpect(t.Expect, r) {
+						failed = true
+					}
+					iterRuns = append(iterRuns, r)
+				}
+				if !failed && len(iterRuns) > 1 {
+					for _, r := range iterRuns[1:] {
+						if !Agree(iterRuns[0], r) {
+							failed = true
+							break
+						}
+					}
+				}
+				finalRuns = iterRuns
+				if failed {
+					failSeed := s
+					dr.FailingSeed = &failSeed
+					dr.Deadlock = deadlocked
+					break
+				}
+				dr.Passed++
+			}
+			runs[i] = append(runs[i], finalRuns...)
+		}
+		// If native configs are also selected and no deterministic schedule
+		// failed, run the native configs once for differential parity.
+		if dr.FailingSeed == nil {
+			for _, c := range nativeCfgs {
+				r, _, err := runOne(c, nil, nil)
+				if err != nil {
+					return nil, nil, &InternalError{fmt.Errorf("%s %s run of %s: %v", c.Engine, c.Opt, t.Name, err)}
+				}
+				runs[i] = append(runs[i], r)
+			}
+		}
+		detResults[i] = dr
+	}
+
 	for i, t := range tests {
-		tr := TestResult{Name: t.Name, Loc: diag.Loc{File: t.File, Span: t.Span}, Expect: t.Expect, Runs: runs[i]}
+		tr := TestResult{Name: t.Name, Loc: diag.Loc{File: t.File, Span: t.Span}, Expect: t.Expect, Runs: runs[i], Prop: propResults[i], DetSched: detResults[i]}
 		if tr.Runs == nil {
 			tr.Runs = []Run{}
 		}
@@ -362,6 +641,11 @@ const stopGrace = time.Second
 // runInterp runs test index i of mod: its setup, the test and its
 // teardown as one program (specs/test-runs R2).
 func runInterp(mod *ir.Module, t Test, i int, optLevel string, timeout time.Duration) (Run, error) {
+	r, _, err := runInterpWith(mod, t, i, optLevel, timeout, nil, nil)
+	return r, err
+}
+
+func runInterpWith(mod *ir.Module, t Test, i int, optLevel string, timeout time.Duration, env map[string]string, detSeed *uint64) (Run, bool, error) {
 	names := []string{t.Name}
 	if i < len(mod.TestSetup) && mod.TestSetup[i] != "" {
 		names = append([]string{mod.TestSetup[i]}, names...)
@@ -372,6 +656,12 @@ func runInterp(mod *ir.Module, t Test, i int, optLevel string, timeout time.Dura
 	out, errb := newCapture(0), newCapture(MaxStderrTail)
 	it := interp.New(mod, t.File, out, errb)
 	it.SetIdentityTags(optLevel != "release")
+	for k, v := range env {
+		it.SetEnv(k, v)
+	}
+	if detSeed != nil {
+		it.SetDetSched(*detSeed)
+	}
 	type done struct {
 		status int
 		panic  any
@@ -389,9 +679,9 @@ func runInterp(mod *ir.Module, t Test, i int, optLevel string, timeout time.Dura
 	select {
 	case d := <-ch:
 		if d.panic != nil {
-			return Run{}, fmt.Errorf("interpreter: %v", d.panic)
+			return Run{}, false, fmt.Errorf("interpreter: %v", d.panic)
 		}
-		return classify(d.status, false, false, out.output(), errb.tailBytes(), time.Since(start)), nil
+		return classify(d.status, false, false, out.output(), errb.tailBytes(), time.Since(start)), it.Deadlocked(), nil
 	case <-time.After(timeout):
 		elapsed := time.Since(start)
 		out.Close()
@@ -402,7 +692,7 @@ func runInterp(mod *ir.Module, t Test, i int, optLevel string, timeout time.Dura
 		case <-ch: // it reached a block boundary, or woke in a lock or a wait, and ended
 		case <-time.After(stopGrace): // inside one long intrinsic: left to finish on its own
 		}
-		return classify(-1, true, false, out.output(), nil, elapsed), nil
+		return classify(-1, true, false, out.output(), nil, elapsed), it.Deadlocked(), nil
 	}
 }
 
@@ -411,9 +701,19 @@ func runInterp(mod *ir.Module, t Test, i int, optLevel string, timeout time.Dura
 const MaxStderrTail = 65536
 
 func runNative(exe string, index int, timeout time.Duration) (Run, error) {
+	return runNativeWith(exe, index, timeout, nil)
+}
+
+func runNativeWith(exe string, index int, timeout time.Duration, env map[string]string) (Run, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, strconv.Itoa(index))
+	if len(env) > 0 {
+		cmd.Env = os.Environ()
+		for k, v := range env {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+	}
 	// the test runs in a process group of its own, which its children
 	// inherit, and a timeout kills the whole group
 	// (specs/test-timeout-children)

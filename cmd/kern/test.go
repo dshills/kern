@@ -31,6 +31,11 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 	human := false
 	timeout := 10 * time.Second
 	jobs := runtime.NumCPU()
+	var seed *uint64
+	replay := ""
+	detSched := false
+	detRuns := 0
+	var detSeed *uint64
 	var filter *regexp.Regexp
 	var named []string
 	for _, a := range args {
@@ -38,6 +43,33 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 		switch {
 		case a == "--human":
 			human = true
+		case a == "--det-sched":
+			detSched = true
+		case k == "--det-runs" && hasValue:
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > 10000 {
+				return fail(stdout, "CLI_INVALID_FLAGS", "--det-runs must be a whole number from 1 to 10000")
+			}
+			detRuns = n
+			detSched = true
+		case k == "--det-seed" && hasValue:
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				return fail(stdout, "CLI_INVALID_FLAGS", "--det-seed must be an unsigned 64-bit integer")
+			}
+			detSeed = &n
+			detSched = true
+		case k == "--seed" && hasValue:
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				return fail(stdout, "CLI_INVALID_FLAGS", "--seed must be an unsigned 64-bit integer")
+			}
+			seed = &n
+		case k == "--replay" && hasValue:
+			if _, err := testrun.ParseTape(v); err != nil {
+				return fail(stdout, "CLI_INVALID_FLAGS", "--replay: %v", err)
+			}
+			replay = v
 		case k == "--opt" && hasValue:
 			if v != "debug" && v != "release" {
 				return fail(stdout, "CLI_INVALID_FLAGS", "--opt must be debug or release")
@@ -114,7 +146,18 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 	if engine == "" && clangErr != nil {
 		skipped = append(skipped, testrun.Skip{Engine: "native", Reason: "clang not found on PATH"})
 	}
-	res, ds, err := testHook(pr.Files, testrun.Options{Configs: configs, Skipped: skipped, Timeout: timeout, Filter: filter, Jobs: jobs})
+	res, ds, err := testHook(pr.Files, testrun.Options{
+		Configs:  configs,
+		Skipped:  skipped,
+		Timeout:  timeout,
+		Filter:   filter,
+		Jobs:     jobs,
+		Seed:     seed,
+		Replay:   replay,
+		DetSched: detSched,
+		DetRuns:  detRuns,
+		DetSeed:  detSeed,
+	})
 	if err != nil {
 		var ie *testrun.InternalError
 		if !errors.As(err, &ie) {
@@ -178,6 +221,20 @@ func humanDetail(t testrun.TestResult, srcs []*source.File) string {
 		s += " (" + t.Runs[0].Engine + "/" + t.Runs[0].Opt + " " + t.Runs[0].Outcome + ")"
 	} else if t.Expect.Outcome == "trap" {
 		s += ", expected trap " + t.Expect.Kind
+	}
+	if t.Prop != nil && t.Prop.Counterexample != nil {
+		rep := t.Prop.Replay
+		if rep == "" {
+			rep = "-"
+		}
+		s += fmt.Sprintf(" [prop %d/%d passed, shrunk in %d steps, --replay=%s]", t.Prop.Passed, t.Prop.Cases, t.Prop.ShrinkSteps, rep)
+	}
+	if t.DetSched != nil && t.DetSched.FailingSeed != nil {
+		kind := "schedule"
+		if t.DetSched.Deadlock {
+			kind = "deadlock"
+		}
+		s += fmt.Sprintf(" [det_sched %s, %d/%d passed, --det-seed=%d]", kind, t.DetSched.Passed, t.DetSched.Runs, *t.DetSched.FailingSeed)
 	}
 	return s
 }

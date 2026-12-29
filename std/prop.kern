@@ -1,0 +1,216 @@
+// std/prop: shrinkable property-test value generators. Imported with
+// `import "std/prop"`.
+//
+// Inside a `//! prop:` test run under `kern test`, `Gen.new()` reads the
+// runner's choice tape from the KERN_PROP_TAPE environment variable (comma-
+// separated lowercase hex u64 choices). Shrinking simplifies the choice tape
+// toward shorter tapes and smaller values, so every generator maps smaller
+// choices to simpler values (0, empty slices, shorter strings). Outside
+// `kern test`, Gen falls back to a deterministic splitmix64 PRNG.
+module prop
+
+import "std/process"
+import "std/str"
+
+// Gen draws deterministic, shrinkable values from a choice tape.
+struct Gen {
+    tape: Vec[u64]
+    pos: usize
+    rng: u64
+    exact: bool
+}
+
+func splitmix64(x: u64) -> u64 {
+    z := wrapping_add(x, 11400714819323198485u64)
+    z = wrapping_mul(z ^ (z >> 30u32), 13787848793156543929u64)
+    z = wrapping_mul(z ^ (z >> 27u32), 10723151780598845931u64)
+    return z ^ (z >> 31u32)
+}
+
+func parse_hex_u64(s: view[]u8) -> Option[u64] {
+    if len(s) == 0usize { return None }
+    var v: u64 = 0u64
+    i := 0usize
+    while i < len(s) {
+        b := s[i]
+        var d: u64 = 0u64
+        if b >= 48u8 && b <= 57u8 {
+            d = u64(b - 48u8)
+        } else if b >= 97u8 && b <= 102u8 {
+            d = u64(b - 87u8)
+        } else if b >= 65u8 && b <= 70u8 {
+            d = u64(b - 55u8)
+        } else {
+            return None
+        }
+        v = (v << 4u32) | d
+        i = i + 1usize
+    }
+    return Some(v)
+}
+
+func parse_tape(raw: view[]u8) -> Vec[u64] {
+    res := Vec[u64].new()
+    n := len(raw)
+    i := 0usize
+    while i < n {
+        start := i
+        while i < n && raw[i] != 44u8 { i = i + 1usize }
+        if i > start {
+            match parse_hex_u64(raw[start:i]) {
+                Some(v) => res.push(v)
+                None => { }
+            }
+        }
+        if i < n && raw[i] == 44u8 { i = i + 1usize }
+    }
+    return res
+}
+
+impl Gen {
+    // new reads KERN_PROP_TAPE when running under `kern test`, or seeds a
+    // fallback PRNG from KERN_PROP_SEED (default 1) when invoked directly.
+    func new() -> Gen {
+        match process.env("KERN_PROP_TAPE") {
+            Some(raw) => {
+                t := parse_tape(raw.as_view())
+                return Gen { tape: t, pos: 0usize, rng: 0u64, exact: true }
+            }
+            None => { }
+        }
+        var seed: u64 = 1u64
+        match process.env("KERN_PROP_SEED") {
+            Some(raw) => {
+                match str.parse_u64(raw.as_view()) {
+                    Some(v) => seed = v
+                    None => { }
+                }
+            }
+            None => { }
+        }
+        return Gen.from_seed(seed)
+    }
+
+    // from_seed creates a standalone generator seeded with seed.
+    func from_seed(seed: u64) -> Gen {
+        return Gen { tape: Vec[u64].new(), pos: 0usize, rng: seed, exact: false }
+    }
+
+    // next_u64 draws one raw choice; returns 0 once an exact tape ends.
+    func next_u64(edit self) -> u64 {
+        if self.pos < self.tape.len() {
+            v := self.tape.get(self.pos)
+            self.pos = self.pos + 1usize
+            return v
+        }
+        if self.exact { return 0u64 }
+        self.rng = wrapping_add(self.rng, 11400714819323198485u64)
+        return splitmix64(self.rng)
+    }
+
+    // bool returns false for even choices and true for odd choices (shrinks
+    // toward false).
+    func bool(edit self) -> bool { return (self.next_u64() & 1u64) != 0u64 }
+
+    // u64_range returns an integer in [lo, hi] inclusive, shrinking toward lo.
+    func u64_range(edit self, lo: u64, hi: u64) -> u64 {
+        if hi <= lo { return lo }
+        span := hi - lo
+        c := self.next_u64()
+        if span == 18446744073709551615u64 { return c }
+        return lo + (c % (span + 1u64))
+    }
+
+    // usize_range returns a usize in [lo, hi] inclusive, shrinking toward lo.
+    func usize_range(edit self, lo: usize, hi: usize) -> usize {
+        return usize(self.u64_range(u64(lo), u64(hi)))
+    }
+
+    // i64_range returns a signed integer in [lo, hi] inclusive, shrinking
+    // toward 0 when 0 lies in [lo, hi], or toward the endpoint closest to 0.
+    func i64_range(edit self, lo: i64, hi: i64) -> i64 {
+        if hi <= lo { return lo }
+        c := self.next_u64()
+        if lo > 0i64 {
+            span := u64(hi - lo)
+            return lo + i64(c % (span + 1u64))
+        }
+        if hi < 0i64 {
+            span := u64(hi - lo)
+            return hi - i64(c % (span + 1u64))
+        }
+        if c == 0u64 { return 0i64 }
+        pos_cap := u64(hi)
+        var neg_cap: u64 = 0u64
+        if lo < 0i64 { neg_cap = u64(0i64 - (lo + 1i64)) + 1u64 }
+        if (c & 1u64) == 1u64 {
+            if pos_cap > 0u64 {
+                mag := ((c >> 1u32) % pos_cap) + 1u64
+                return i64(mag)
+            }
+            mag := ((c >> 1u32) % neg_cap) + 1u64
+            return 0i64 - i64(mag - 1u64) - 1i64
+        }
+        if neg_cap > 0u64 {
+            mag := (((c >> 1u32) - 1u64) % neg_cap) + 1u64
+            return 0i64 - i64(mag - 1u64) - 1i64
+        }
+        mag := (((c >> 1u32) - 1u64) % pos_cap) + 1u64
+        return i64(mag)
+    }
+
+    // byte returns a byte in [0, 255], shrinking toward 0.
+    func byte(edit self) -> u8 { return truncate[u8](self.u64_range(0u64, 255u64)) }
+
+    // bytes returns a Vec[u8] of length in [0, max_len], shrinking toward
+    // shorter vectors and zero bytes.
+    func bytes(edit self, max_len: usize) -> Vec[u8] {
+        n := self.usize_range(0usize, max_len)
+        res := Vec[u8].new()
+        i := 0usize
+        while i < n {
+            res.push(self.byte())
+            i = i + 1usize
+        }
+        return res
+    }
+
+    // ascii returns a printable ASCII String (bytes 32..126) of length in
+    // [0, max_len].
+    func ascii(edit self, max_len: usize) -> str.String {
+        n := self.usize_range(0usize, max_len)
+        res := str.String.new()
+        i := 0usize
+        while i < n {
+            res.push(truncate[u8](self.u64_range(32u64, 126u64)))
+            i = i + 1usize
+        }
+        return res
+    }
+
+    // vec_u64 returns a Vec[u64] of length in [0, max_len] with elements in
+    // [0, max_val].
+    func vec_u64(edit self, max_len: usize, max_val: u64) -> Vec[u64] {
+        n := self.usize_range(0usize, max_len)
+        res := Vec[u64].new()
+        i := 0usize
+        while i < n {
+            res.push(self.u64_range(0u64, max_val))
+            i = i + 1usize
+        }
+        return res
+    }
+
+    // vec_i64 returns a Vec[i64] of length in [0, max_len] with elements in
+    // [lo, hi].
+    func vec_i64(edit self, max_len: usize, lo: i64, hi: i64) -> Vec[i64] {
+        n := self.usize_range(0usize, max_len)
+        res := Vec[i64].new()
+        i := 0usize
+        while i < n {
+            res.push(self.i64_range(lo, hi))
+            i = i + 1usize
+        }
+        return res
+    }
+}
