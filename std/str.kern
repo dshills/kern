@@ -2,37 +2,224 @@
 // with `import "std/str"`; every declaration is exported (spec/types.md §1).
 module str
 
+// InlineStr stores up to 23 bytes inline without a heap allocation. It is
+// nocopy so match arms on StringRepr borrow it in place rather than copying
+// 24 bytes on reads or returning a dangling view.
+struct InlineStr nocopy {
+    buf: [23]u8
+    len: u8
+}
+
+union StringRepr {
+    Inline(InlineStr)
+    Heap(Vec[u8])
+}
+
 // String is an owned, growable byte string. The library treats it as
-// bytes; text is UTF-8 by convention.
-struct String nocopy { bytes: Vec[u8] }
+// bytes; text is UTF-8 by convention. Strings up to 23 bytes live inline
+// with no heap allocation; longer strings promote to a heap Vec[u8].
+struct String nocopy { repr: StringRepr }
 
 impl String {
-    func new() -> String { return String { bytes: Vec[u8].new() } }
+    func new() -> String {
+        return String { repr: StringRepr.Inline(InlineStr { buf: zero(), len: 0u8 }) }
+    }
     // from copies the bytes of s into a new String.
     func from(s: view[]u8) -> String {
-        r := String { bytes: Vec[u8].new() }
-        r.bytes.extend(s)
-        return r
+        n := len(s)
+        if n <= 23usize {
+            var buf: [23]u8 = zero()
+            i := 0usize
+            while i < n {
+                buf[i] = s[i]
+                i = i + 1usize
+            }
+            return String { repr: StringRepr.Inline(InlineStr { buf: buf, len: truncate[u8](n) }) }
+        }
+        v := Vec[u8].new()
+        v.extend(s)
+        return String { repr: StringRepr.Heap(v) }
     }
-    func len(view self) -> usize { return self.bytes.len() }
-    func as_view(view self) -> view[]u8 { return self.bytes.as_view() }
-    func push(edit self, b: u8) { self.bytes.push(b) }
-    func push_str(edit self, s: view[]u8) { self.bytes.extend(s) }
-    // capacity and the try_ forms are those of the byte vector
-    // (specs/fallible-alloc/SPEC.md §2): Err(OutOfMemory) where from, push
-    // and push_str trap oom, with the string unchanged.
-    func capacity(view self) -> usize { return self.bytes.capacity() }
+    func len(view self) -> usize {
+        match self.repr {
+            Inline(s) => return usize(s.len)
+            Heap(v) => return v.len()
+        }
+    }
+    func as_view(view self) -> view[]u8 {
+        match self.repr {
+            Inline(s) => return s.buf[0usize : usize(s.len)]
+            Heap(v) => return v.as_view()
+        }
+    }
+    func push(edit self, b: u8) {
+        match self.repr {
+            Inline(s) => {
+                n := usize(s.len)
+                if n < 23usize {
+                    s.buf[n] = b
+                    s.len = truncate[u8](n + 1usize)
+                    return
+                }
+            }
+            Heap(v) => {
+                v.push(b)
+                return
+            }
+        }
+        v := Vec[u8].new()
+        v.reserve(48usize)
+        match self.repr {
+            Inline(s) => v.extend(s.buf[0usize : usize(s.len)])
+            Heap(hv) => trap_kind(unreachable)
+        }
+        v.push(b)
+        self.repr = StringRepr.Heap(v)
+    }
+    func push_str(edit self, src: view[]u8) {
+        m := len(src)
+        if m == 0usize { return }
+        var total: usize = 0usize
+        match self.repr {
+            Inline(s) => {
+                n := usize(s.len)
+                if n <= 23usize && m <= 23usize - n {
+                    i := 0usize
+                    while i < m {
+                        s.buf[n + i] = src[i]
+                        i = i + 1usize
+                    }
+                    s.len = truncate[u8](n + m)
+                    return
+                }
+                total = n + m
+            }
+            Heap(v) => {
+                v.extend(src)
+                return
+            }
+        }
+        want := 48usize
+        if want < total { want = total }
+        v := Vec[u8].new()
+        v.reserve(want)
+        match self.repr {
+            Inline(s) => {
+                k := usize(s.len)
+                if k > 0usize { v.extend(s.buf[0usize : k]) }
+            }
+            Heap(hv) => trap_kind(unreachable)
+        }
+        v.extend(src)
+        self.repr = StringRepr.Heap(v)
+    }
+    // capacity is at least 23 (the inline buffer) and matches the backing
+    // Vec[u8] once promoted to the heap. The try_ forms return
+    // Err(OutOfMemory) where from, push and push_str trap oom, leaving the
+    // string unchanged (specs/fallible-alloc/SPEC.md §2).
+    func capacity(view self) -> usize {
+        match self.repr {
+            Inline(s) => return 23usize
+            Heap(v) => return v.capacity()
+        }
+    }
     func try_from(s: view[]u8) -> Result[String, AllocErr] {
-        r := String { bytes: Vec[u8].new() }
-        r.bytes.try_extend(s)?
-        return Ok(r)
+        n := len(s)
+        if n <= 23usize {
+            var buf: [23]u8 = zero()
+            i := 0usize
+            while i < n {
+                buf[i] = s[i]
+                i = i + 1usize
+            }
+            return Ok(String { repr: StringRepr.Inline(InlineStr { buf: buf, len: truncate[u8](n) }) })
+        }
+        v := Vec[u8].new()
+        v.try_extend(s)?
+        return Ok(String { repr: StringRepr.Heap(v) })
     }
-    func try_reserve(edit self, n: usize) -> Result[(), AllocErr] { return self.bytes.try_reserve(n) }
-    func try_push(edit self, b: u8) -> Result[(), AllocErr] { return self.bytes.try_push(b) }
-    func try_push_str(edit self, s: view[]u8) -> Result[(), AllocErr] { return self.bytes.try_extend(s) }
+    func try_reserve(edit self, n: usize) -> Result[(), AllocErr] {
+        match self.repr {
+            Inline(s) => {
+                if n <= 23usize { return Ok(()) }
+            }
+            Heap(v) => return v.try_reserve(n)
+        }
+        v := Vec[u8].new()
+        v.try_reserve(n)?
+        match self.repr {
+            Inline(s) => {
+                k := usize(s.len)
+                if k > 0usize { v.try_extend(s.buf[0usize : k])? }
+            }
+            Heap(hv) => trap_kind(unreachable)
+        }
+        self.repr = StringRepr.Heap(v)
+        return Ok(())
+    }
+    func try_push(edit self, b: u8) -> Result[(), AllocErr] {
+        match self.repr {
+            Inline(s) => {
+                n := usize(s.len)
+                if n < 23usize {
+                    s.buf[n] = b
+                    s.len = truncate[u8](n + 1usize)
+                    return Ok(())
+                }
+            }
+            Heap(v) => return v.try_push(b)
+        }
+        v := Vec[u8].new()
+        v.try_reserve(48usize)?
+        match self.repr {
+            Inline(s) => v.try_extend(s.buf[0usize : usize(s.len)])?
+            Heap(hv) => trap_kind(unreachable)
+        }
+        v.try_push(b)?
+        self.repr = StringRepr.Heap(v)
+        return Ok(())
+    }
+    func try_push_str(edit self, src: view[]u8) -> Result[(), AllocErr] {
+        m := len(src)
+        if m == 0usize { return Ok(()) }
+        var total: usize = 0usize
+        match self.repr {
+            Inline(s) => {
+                n := usize(s.len)
+                if n <= 23usize && m <= 23usize - n {
+                    i := 0usize
+                    while i < m {
+                        s.buf[n + i] = src[i]
+                        i = i + 1usize
+                    }
+                    s.len = truncate[u8](n + m)
+                    return Ok(())
+                }
+                match checked_add(n, m) {
+                    Some(t) => total = t
+                    None => return Err(OutOfMemory)
+                }
+            }
+            Heap(v) => return v.try_extend(src)
+        }
+        want := 48usize
+        if want < total { want = total }
+        v := Vec[u8].new()
+        v.try_reserve(want)?
+        match self.repr {
+            Inline(s) => {
+                k := usize(s.len)
+                if k > 0usize { v.try_extend(s.buf[0usize : k])? }
+            }
+            Heap(hv) => trap_kind(unreachable)
+        }
+        v.try_extend(src)?
+        self.repr = StringRepr.Heap(v)
+        return Ok(())
+    }
     // push_u64 appends v in decimal.
     func push_u64(edit self, v: u64) {
-        if v == 0u64 { self.bytes.push(48u8); return }
+        if v == 0u64 { self.push(48u8); return }
         var digits: [20]u8 = zero()
         n := 0usize
         x := v
@@ -43,14 +230,14 @@ impl String {
         }
         while n > 0usize {
             n = n - 1usize
-            self.bytes.push(digits[n])
+            self.push(digits[n])
         }
     }
     // push_i64 appends v in decimal, with a leading - when negative; the
     // magnitude is taken in u64, so the minimum i64 needs no wider type.
     func push_i64(edit self, v: i64) {
         if v < 0i64 {
-            self.bytes.push(45u8)
+            self.push(45u8)
             self.push_u64(u64(0i64 - (v + 1i64)) + 1u64)
             return
         }
@@ -59,7 +246,7 @@ impl String {
     // push_hex appends v in lowercase hexadecimal, no prefix, no leading
     // zeros; 0 for zero.
     func push_hex(edit self, v: u64) {
-        if v == 0u64 { self.bytes.push(48u8); return }
+        if v == 0u64 { self.push(48u8); return }
         var digits: [16]u8 = zero()
         n := 0usize
         x := v
@@ -71,7 +258,7 @@ impl String {
         }
         while n > 0usize {
             n = n - 1usize
-            self.bytes.push(digits[n])
+            self.push(digits[n])
         }
     }
     // push_padded appends v in decimal right-aligned in width bytes, filled
@@ -84,7 +271,7 @@ impl String {
             x = x / 10u64
         }
         while digits < width {
-            self.bytes.push(fill)
+            self.push(fill)
             digits = digits + 1usize
         }
         self.push_u64(v)
@@ -96,19 +283,19 @@ impl String {
         if code >= 55296u32 && code <= 57343u32 { return false }
         if code > 1114111u32 { return false }
         if code < 128u32 {
-            self.bytes.push(truncate[u8](code))
+            self.push(truncate[u8](code))
         } else if code < 2048u32 {
-            self.bytes.push(192u8 | truncate[u8](code >> 6u32))
-            self.bytes.push(128u8 | truncate[u8](code & 63u32))
+            self.push(192u8 | truncate[u8](code >> 6u32))
+            self.push(128u8 | truncate[u8](code & 63u32))
         } else if code < 65536u32 {
-            self.bytes.push(224u8 | truncate[u8](code >> 12u32))
-            self.bytes.push(128u8 | truncate[u8]((code >> 6u32) & 63u32))
-            self.bytes.push(128u8 | truncate[u8](code & 63u32))
+            self.push(224u8 | truncate[u8](code >> 12u32))
+            self.push(128u8 | truncate[u8]((code >> 6u32) & 63u32))
+            self.push(128u8 | truncate[u8](code & 63u32))
         } else {
-            self.bytes.push(240u8 | truncate[u8](code >> 18u32))
-            self.bytes.push(128u8 | truncate[u8]((code >> 12u32) & 63u32))
-            self.bytes.push(128u8 | truncate[u8]((code >> 6u32) & 63u32))
-            self.bytes.push(128u8 | truncate[u8](code & 63u32))
+            self.push(240u8 | truncate[u8](code >> 18u32))
+            self.push(128u8 | truncate[u8]((code >> 12u32) & 63u32))
+            self.push(128u8 | truncate[u8]((code >> 6u32) & 63u32))
+            self.push(128u8 | truncate[u8](code & 63u32))
         }
         return true
     }
@@ -197,11 +384,37 @@ impl String {
             }
         }
     }
-    func clear(edit self) { self.bytes.clear() }
-    func clone(view self) -> String { return String { bytes: self.bytes.clone() } }
-    func byte(view self, i: usize) -> u8 { b := self.bytes.get(i); return b }
+    func clear(edit self) {
+        match self.repr {
+            Inline(s) => s.len = 0u8
+            Heap(v) => v.clear()
+        }
+    }
+    func clone(view self) -> String {
+        match self.repr {
+            Inline(s) => return String { repr: StringRepr.Inline(InlineStr { buf: s.buf, len: s.len }) }
+            Heap(v) => {
+                if v.len() <= 23usize {
+                    return String.from(v.as_view())
+                }
+                return String { repr: StringRepr.Heap(v.clone()) }
+            }
+        }
+    }
+    func byte(view self, i: usize) -> u8 {
+        match self.repr {
+            Inline(s) => {
+                if i >= usize(s.len) { trap_kind(bounds) }
+                return s.buf[i]
+            }
+            Heap(v) => {
+                b := v.get(i)
+                return b
+            }
+        }
+    }
     // equals compares the bytes with s.
-    func equals(view self, s: view[]u8) -> bool { return equal(self.bytes.as_view(), s) }
+    func equals(view self, s: view[]u8) -> bool { return equal(self.as_view(), s) }
 }
 
 // Runtime intrinsics for floating-point text (specs/float-text; the

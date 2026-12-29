@@ -1,0 +1,98 @@
+//! phase: 6
+//! expect: output string_sso
+//! test-hooks: true
+// Small-String Optimization: strings up to 23 bytes store their bytes inline
+// with zero heap allocations, promote cleanly to heap storage above 23 bytes,
+// and clone back inline when a heap string has been cleared or shortened to
+// <= 23 bytes.
+module t
+import "std/str"
+
+func show(label: view[]u8, s: view[str.String]) {
+    print_str(label); print_str(": ["); print_str(s.as_view())
+    print_str("] len "); print_u64(u64(s.len()))
+    print_str(" cap "); print_u64(u64(s.capacity()))
+    println()
+}
+
+func main() -> i32 {
+    // Arm a single allocation failure; every inline operation below must
+    // succeed without consuming it, leaving the trap armed for try_reserve(32).
+    testing.fail_next_alloc()
+
+    s0 := str.String.new()
+    show("new", s0)
+
+    s1 := str.String.from("0123456789abcdefghijklm")
+    show("from23", s1)
+    c1 := s1.clone()
+    show("clone23", c1)
+
+    s2 := str.String.new()
+    s2.push_str("hi ")
+    s2.push_u64(18446744073709551615u64)
+    show("u64_23", s2)
+
+    s3 := str.String.new()
+    s3.push_i64(-9223372036854775808i64)
+    show("min_i64", s3)
+
+    s4 := str.String.new()
+    s4.push_hex(18446744073709551615u64)
+    show("hex_max", s4)
+
+    s5 := str.String.new()
+    s5.push_f64(3.141592653589793f64)
+    show("f64", s5)
+
+    match str.String.try_from("exact 23-byte string!!!") {
+        Ok(ts) => {
+            show("try_from23", ts)
+            match ts.try_reserve(23usize) {
+                Ok(u) => { print_str("try_reserve23: ok"); println() }
+                Err(e) => { print_str("try_reserve23: err"); println() }
+            }
+        }
+        Err(e) => { print_str("try_from23: err"); println() }
+    }
+
+    s1.clear()
+    s1.push(65u8)
+    s1.push_str("BC")
+    show("reused", s1)
+    print_str("byte1: "); print_u64(u64(s1.byte(1usize))); println()
+    print_str("eq ABC: "); print_bool(s1.equals("ABC")); println()
+
+    // Now consume the still-armed fail_next_alloc; seeing Err proves none of
+    // the operations above allocated on the heap.
+    match s1.try_reserve(32usize) {
+        Ok(u) => { print_str("sentinel: unexpected ok"); println() }
+        Err(e) => { print_str("sentinel: oom as expected"); println() }
+    }
+
+    // Promotion from 23 -> 24 via push
+    p := str.String.from("abcdefghijklmnopqrstuvw")
+    p.push(120u8)
+    show("promote_push", p)
+    print_str("byte23: "); print_u64(u64(p.byte(23usize))); println()
+
+    // Promotion via push_str
+    q := str.String.from("hello")
+    q.push_str(" world, this crosses 23 bytes!")
+    show("promote_str", q)
+
+    // Clearing a heap string keeps its capacity; cloning it when <= 23 bytes
+    // returns an inline string with zero heap allocation.
+    q.clear()
+    q.push_str("short again")
+    show("heap_reused", q)
+    testing.fail_next_alloc()
+    qc := q.clone()
+    show("heap_cloned_inline", qc)
+    match qc.try_reserve(40usize) {
+        Ok(u) => { print_str("clone_sentinel: unexpected ok"); println() }
+        Err(e) => { print_str("clone_sentinel: oom as expected"); println() }
+    }
+
+    return 0i32
+}

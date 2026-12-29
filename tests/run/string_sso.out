@@ -1,0 +1,19 @@
+new: [] len 0 cap 23
+from23: [0123456789abcdefghijklm] len 23 cap 23
+clone23: [0123456789abcdefghijklm] len 23 cap 23
+u64_23: [hi 18446744073709551615] len 23 cap 23
+min_i64: [-9223372036854775808] len 20 cap 23
+hex_max: [ffffffffffffffff] len 16 cap 23
+f64: [3.141592653589793] len 17 cap 23
+try_from23: [exact 23-byte string!!!] len 23 cap 23
+try_reserve23: ok
+reused: [ABC] len 3 cap 23
+byte1: 66
+eq ABC: true
+sentinel: oom as expected
+promote_push: [abcdefghijklmnopqrstuvwx] len 24 cap 48
+byte23: 120
+promote_str: [hello world, this crosses 23 bytes!] len 35 cap 48
+heap_reused: [short again] len 11 cap 48
+heap_cloned_inline: [short again] len 11 cap 23
+clone_sentinel: oom as expected

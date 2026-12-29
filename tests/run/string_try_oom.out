@@ -1,14 +1,18 @@
 try_from
   err out of memory
 try_reserve
-  abcd len 4 cap 16
+  abcd len 4 cap 23
   err out of memory
-  abcd len 4 cap 16
-try_push on a full string
-  abcdefghijklmnop len 16 cap 16
+  abcd len 4 cap 23
+try_push on a full inline string
+  abcdefghijklmnopqrstuvw len 23 cap 23
   err out of memory
-  abcdefghijklmnop len 16 cap 16
-try_push_str that must grow
-  abcdefghijklmnop len 16 cap 16
+  abcdefghijklmnopqrstuvw len 23 cap 23
+try_push_str that must promote
+  abcdefghijklmnopqrst len 20 cap 23
   err out of memory
-  abcdefghijklmnop len 16 cap 16
+  abcdefghijklmnopqrst len 20 cap 23
+try_push on a full heap string
+  abcdefghijklmnopqrstuvwx len 24 cap 24
+  err out of memory
+  abcdefghijklmnopqrstuvwx len 24 cap 24

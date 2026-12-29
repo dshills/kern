@@ -27,16 +27,20 @@ func from_try(b: view[]u8) -> Result[(), AllocErr] {
 func say(s: view[]u8) { print_str(s); println() }
 func main() -> i32 {
     say("try_from")
-    testing.fail_next_alloc(); res(from_try("hello"))
+    // 24 bytes: exceeds the 23-byte inline buffer and must allocate
+    testing.fail_next_alloc(); res(from_try("abcdefghijklmnopqrstuvwx"))
     say("try_reserve")
     a := str.String.from("abcd"); show(a)
     testing.fail_next_alloc(); res(a.try_reserve(64usize)); show(a)
-    say("try_push on a full string")
-    // sixteen bytes: a string's first storage, so this one is full
-    b := str.String.from("abcdefghijklmnop"); show(b)
-    testing.fail_next_alloc(); res(b.try_push(101u8)); show(b)
-    say("try_push_str that must grow")
-    c := str.String.from("abcdefghijklmnop"); show(c)
+    say("try_push on a full inline string")
+    // 23 bytes: fills the inline buffer, so pushing one more must allocate
+    b := str.String.from("abcdefghijklmnopqrstuvw"); show(b)
+    testing.fail_next_alloc(); res(b.try_push(120u8)); show(b)
+    say("try_push_str that must promote")
+    c := str.String.from("abcdefghijklmnopqrst"); show(c)
     testing.fail_next_alloc(); res(c.try_push_str(", world")); show(c)
+    say("try_push on a full heap string")
+    d := str.String.from("abcdefghijklmnopqrstuvwx"); show(d)
+    testing.fail_next_alloc(); res(d.try_push(121u8)); show(d)
     return 0i32
 }

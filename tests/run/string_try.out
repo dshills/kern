@@ -1,17 +1,17 @@
 from
-  ok hello len 5 cap 16
-  ok hello len 5 cap 16
+  ok hello len 5 cap 23
+  ok hello len 5 cap 23
 from empty
-  ok  len 0 cap 0
-  ok  len 0 cap 0
+  ok  len 0 cap 23
+  ok  len 0 cap 23
 push
-  ok abcde len 5 cap 16
-  ok abcde len 5 cap 16
+  ok abcde len 5 cap 23
+  ok abcde len 5 cap 23
 push_str
-  ok hello, world len 12 cap 16
-  ok hello, world len 12 cap 16
+  ok hello, world len 12 cap 23
+  ok hello, world len 12 cap 23
 try_reserve
   ok hi len 2 cap 32
   ok hi! len 3 cap 32
 new
-  ok  len 0 cap 0
+  ok  len 0 cap 23
