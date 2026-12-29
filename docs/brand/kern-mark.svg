@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="kern">
+  <title>kern</title>
+  <path fill="#3043E8" d="M7 0H47Q51 0 51 4V12Q51 16 47 16H25Q22 16 22 19V81Q22 84 25 84H47Q51 84 51 88V96Q51 100 47 100H7Q0 100 0 93V7Q0 0 7 0Z"/>
+  <path fill="#FA4815" d="M30 42L70 2Q72 0 75 0H96Q100 0 100 4V6Q100 8 98 10L58 50L98 90Q100 92 100 94V96Q100 100 96 100H75Q72 100 70 98L30 58Q28 56 28 53V47Q28 44 30 42Z"/>
+</svg>
