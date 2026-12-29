@@ -8,10 +8,38 @@ section of this file into a GitHub release is `docs/releasing.md`.
 
 ## [Unreleased]
 
-Five more examples, written to find flaws, and what they found.
+## [v0.3.0] - 2026-12-29
+
+A minor release adding compile-time capability injection (`needs`/`provide`),
+per-module `kern.mod` capability restrictions (`caps`), `std/regex`, `std/prop`
+with shrinking property tests and deterministic concurrency scheduling,
+`kern gate` / `show-reach`, 23-byte small-string optimization, parallelized
+compiler and CGU/SSA codegen pipelines, six extended stress-test programs
+(`kdb`, `kvm`, `kpass`, `ksim`, `ksum`, `kawk`), and 7-language execution and
+compile-speed benchmarks.
+
+- **`spec/rules.lock` additions:** `CAP_DENIED` (6.9), `CAP_MISSING` (6.10),
+  `GATE_BASELINE_INVALID` (7.7), `GATE_BASELINE_UNWRITABLE` (7.7),
+  `GATE_REGRESSION` (7.7), and `GATE_ROOT_INVALID` (7.7).
+- **Machine API:** adds `schema_version` `0.6` (`show-reach`); continues to
+  answer `0.2` through `0.5` unchanged.
+- **Tightened checks since v0.2.3:** returning a view guarded by a lock from
+  inside `with` is now `ACC_RELEASE_ESCAPE`, using an imported `extern "C"`
+  function as a value now requires `unsafe` (`UNSAFE_OP_OUTSIDE_UNSAFE`), and
+  types of the same name in two modules are qualified by module name in machine
+  API output and trap/diagnostic messages.
 
 ### Language
 
+- **Compile-time capability injection (`capability`, `needs`, `provide`; Rule 6.10, `CAP_MISSING`).**
+  A module can declare read-only (`capability c: Iface`) or mutable
+  (`capability c: edit Iface`) capabilities over an interface, functions and
+  methods list required capabilities with `needs { ... }`, and lexical
+  `provide { c = expr, ... } { ... }` blocks bind concrete implementations
+  (place or rvalue providers, nested shadowing, closure capture) statically via
+  monomorphization with zero dynamic dispatch. `std/time` ships `Clock` /
+  `time.clock` (`SystemClock`, `FakeClock`) and `std/io` ships `Fs` / `io.fs`
+  (`HostFs`, `MemFs`). `docs/capabilities.md`.
 - **Two modules' types of one name were one type to the compiler's back
   half.** A method, a destructor, an instantiation of a generic
   function or of a container, and the native build's type and glue
@@ -102,6 +130,14 @@ Five more examples, written to find flaws, and what they found.
 
 ### Library
 
+- **`std/str.String` 23-byte small-string optimization (SSO).** Strings up to
+  23 bytes live inline inside the 24-byte `String` value with zero heap
+  allocations, promoting cleanly to heap storage above 23 bytes and cloning
+  back inline when shortened.
+- **`std/prop`: shrinkable property-test value generators.** New module
+  providing `Gen` (`bool`, `u64_range`, `usize_range`, `i64_range`, `byte`,
+  `bytes`, `ascii`, `vec_u64`, `vec_i64`) driven by `kern test`'s choice tape
+  (`KERN_PROP_TAPE`) or deterministic PRNG seed (`KERN_PROP_SEED`).
 - `Vec.clone` (and so `String.clone`) writes its copies straight into
   the new storage: a megabyte of bytes took 50 times the instructions
   through `push`.
@@ -171,6 +207,31 @@ Five more examples, written to find flaws, and what they found.
 
 ### Tooling
 
+- **Per-module capability and `unsafe` restrictions in `kern.mod` (`caps`; Rule 6.9, `CAP_DENIED`).**
+  Projects can restrict `unsafe`, `ffi`, `fs`, `io`, `net`, `process`, `env`,
+  `threads`, `clock`, `signal`, `mem`, and `rand` per module, for
+  `"dependencies"`, or as a `"*"` fallback, enforced across `check`, `build`,
+  `run`, and `test` via AST checks and transitive debug-IR reachability.
+  `docs/capabilities.md`.
+- **Shrinking property tests and deterministic concurrency scheduling in `kern test`.**
+  `//! prop: cases=N seed=S` runs randomized property tests over `std/prop` and
+  automatically shrinks failing choice tapes, printing a `--replay=<tape>` flag
+  for exact reproduction (`--seed=<u64>` overrides the seed).
+  `//! det_sched: runs=N seed=S` (or `--det-sched`, `--det-runs`, `--det-seed`)
+  explores deterministic thread interleavings in the interpreter.
+- **Compiler speed and codegen optimizations.**
+  Parallelized per-function ownership/type checking, IR validation, and
+  optimizer passes (`prove`, `hoist`, `inline`); added parallel LLVM codegen
+  unit (CGU) splitting with `-O0` user IR in debug builds; promoted eligible
+  parameters and locals directly to LLVM SSA registers; inlined hosted release
+  `Mutex` and `Shared` fast paths; added cold growth-path hints,
+  `dereferenceable` parameter facts, and monotone/masked loop bounds-check
+  hoisting (`docs/bounds-checks.md`).
+- **Seven-language execution and compile-speed benchmarks.**
+  Added C++20, Go, Blood (zero `unsafe`), and `linux/amd64`-ready Rattle
+  implementations across all 13 workloads in `bench/` (`bench/REPORT.md`), plus
+  the `bench/compile_stress` synthetic compile-speed suite comparing all 7
+  languages across check, debug, and release builds (`bench/COMPILE_SPEED.md`).
 - **`kern gate`: a committed record of what the hot functions cost, and
   a check that fails when the cost grows.** A project names its roots;
   `kern gate --update` writes `kern.gate.json` with, for each, the
@@ -791,7 +852,8 @@ intend to. Diagnostic codes stay frozen to their rule numbers in
 machine-API versions a release answers, and any change to either is listed
 here.
 
-[Unreleased]: https://github.com/dshills/kern/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/dshills/kern/compare/v0.3.0...HEAD
+[v0.3.0]: https://github.com/dshills/kern/releases/tag/v0.3.0
 [v0.2.3]: https://github.com/dshills/kern/releases/tag/v0.2.3
 [v0.2.2]: https://github.com/dshills/kern/releases/tag/v0.2.2
 [v0.2.1]: https://github.com/dshills/kern/releases/tag/v0.2.1

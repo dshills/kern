@@ -516,6 +516,50 @@ Diagnostics: `UNSAFE_OP_OUTSIDE_UNSAFE`, `ASSIGN_IMMUTABLE`
 
 A freestanding program must not reach a runtime entry that the freestanding runtime does not define. Such entries are the hosted runtime's, for example the clock behind the prelude's `now_ns` and `std/time`, `std/io` and `std/process`. `check`, `build` and `run` in freestanding mode (`--env freestanding` or the manifest's `env`) report `ENV_HOSTED_ONLY` at each call or function reference in the program's own source that reaches one: directly, through an intrinsic, or through the library functions the callee calls or references. The message names the callee and the first entry it reaches, ``call to `time.now` needs the hosted runtime (`kern_now_ns`), which a freestanding image does not have``. The evaluation comes after resolution and checking succeed, and before anything is compiled to native code, linked, written or executed. It reads the compiler's own IR, so a call is reported even where LLVM's optimizer would delete it, and the result is the same at both levels. The entries are the ones the compiler's freestanding emission declares, and the provided set is read from the embedded freestanding runtime (`runtime/freestanding/provided.go`), so the diagnostic and the linker agree (`specs/freestanding-availability`). Hosted mode never evaluates it.
 
+### Rule 6.9 — Per-module capability restrictions
+A project manifest (`kern.mod`) may declare a `"caps"` map restricting which capabilities each user module may use: `"unsafe"`, `"ffi"`, `"fs"`, `"io"`, `"net"`, `"process"`, `"env"`, `"threads"`, `"clock"`, `"signal"`, `"mem"`, `"rand"`, or `"all"`. Policy lookup checks the module's own name, then `"dependencies"` (for imported non-entry modules), then `"*"`; an omitted entry or `"all"` leaves the module unrestricted, while `[]` allows only pure safe computation. `check`, `build`, `run` and `test` enforce the policy via direct AST checks for `unsafe` blocks and `extern "C"` declarations and transitive call-graph reachability over debug IR for host capabilities (`docs/capabilities.md`). Calling a safe abstraction in the standard library or in a module granted `"unsafe"` does not require `"unsafe"` in the caller. Any disallowed use reports `CAP_DENIED`.
+Diagnostics: `CAP_DENIED`
+Accepted:
+```json
+{ "entry": "app.kern", "caps": { "app": ["all"], "dependencies": ["clock"] } }
+```
+Rejected:
+```kern
+// In a dependency module under "dependencies": ["clock"]
+module dep
+import "std/io"
+func read_secret() {
+    _ := io.read_file("/etc/hosts")   // CAP_DENIED: module "dep" uses capability "fs"
+}
+```
+
+### Rule 6.10 — Compile-time capability injection
+`capability name: Iface` (or `capability name: edit Iface`) declares a lexically scoped capability over an interface. A function or method declares its required capabilities with `needs { c1, c2, ... }`, and a `provide { c1 = expr, ... } { body }` block binds concrete implementations of those interfaces for the lexical scope of `body` (nested `provide` blocks may shadow individual bindings; closures inside `provide` capture the active bindings). Capability requirements propagate transitively across calls and are resolved statically by monomorphization with no dynamic dispatch (`docs/capabilities.md`). Calling a function that requires a capability not present in the caller's `needs` clause or an enclosing `provide` block is `CAP_MISSING`.
+Diagnostics: `CAP_MISSING`
+Accepted:
+```kern
+module m
+interface Clock { func now(view self) -> u64 }
+capability clock: Clock
+struct Fixed { t: u64 }
+impl Clock for Fixed { func now(view self) -> u64 { return self.t } }
+func read_time() -> u64 needs { clock } { return clock.now() }
+func main() -> u64 {
+    c := Fixed { t: 42u64 }
+    provide { clock = c } { return read_time() }
+}
+```
+Rejected:
+```kern
+module m
+interface Clock { func now(view self) -> u64 }
+capability clock: Clock
+func read_time() -> u64 needs { clock } { return clock.now() }
+func main() -> u64 {
+    return read_time()   // CAP_MISSING: capability `clock` is not provided in scope
+}
+```
+
 ### Rule 7.2 — FFI: C ABI subset
 A function declared `extern "C"` (exported or imported) uses the target's C calling convention and an unmangled symbol equal to its name. Its parameter and return types must be integer types, `f32`, `f64`, `bool`, raw pointers, or `Copy` structs whose fields are recursively of these types (laid out per Rule 4.1.5); any other type, including `own`/`view`/`edit`/`out` parameters, slices, unions and generics, is an error. Variadic functions are not supported. Calling an imported `extern "C"` function is an unsafe operation (Rule 6.4), and so is using one as a function value (naming it anywhere but as the callee of a call, for example as an argument or as the function of a spawned thread): whoever holds the value calls it with no `unsafe` of its own, so the function that makes the value takes the obligation for every later call in its contract block. Exporting one is safe, and a trap inside it terminates per §6. The interpreter has no bridge to C: there a call that reaches an imported function, by name, through a function value or as the function of a spawned thread, traps with kind `explicit` at that call, as inline assembly does (Rule 6.7), and an exported function runs as any other.
 Diagnostics: `FFI_UNSUPPORTED_TYPE`

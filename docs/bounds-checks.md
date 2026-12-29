@@ -70,6 +70,17 @@ omitted), a literal not above a literal high bound, the same value with
 a smaller offset (`a[i:i + 2usize]`), or under a guard against the high
 bound: `a[s:e]` under `s <= e`, and `a[s:len(a)]` under `s <= len(a)`.
 
+**Loop-invariant and monotone hoisting (release builds).** Before the
+proof pass runs in `--opt=release`, the optimizer (`HoistChecks`) lifts
+loop-body bounds checks that execute on iteration 0 before any observable
+side effect into a pre-loop check guarded by the loop header's own
+condition, whenever every update to the indexed local in the loop body
+preserves the bound established by that check (loop-invariant, monotone
+decreasing via checked unsigned subtraction, or constant-bounded below an
+array's length via mask/remainder). The proof pass then marks the in-loop
+check proven so the hot loop runs check-free while the pre-loop check
+preserves exact trap kind, span, and zero-iteration behavior.
+
 ## What does not prove a check
 
 Nothing beyond the rules above is assumed. In particular:

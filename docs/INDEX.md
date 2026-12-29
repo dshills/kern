@@ -38,7 +38,8 @@ Where code disagrees with them, the code is wrong.
 
 ## Guides and technical references
 
-- [`stdlib.md`](stdlib.md) — standard library overview (prelude and all 12 modules)
+- [`stdlib.md`](stdlib.md) — standard library overview (prelude and all 13 modules)
+- [`capabilities.md`](capabilities.md) — compile-time capability injection (`needs`/`provide`) and `kern.mod` per-module capability restrictions (`caps`)
 - [`regex.md`](regex.md) — `std/regex` syntax, semantics, and guarantees
 - [`runtime.md`](runtime.md) — hosted & freestanding runtime reference, startup/exit, traps, backtraces, environment variables, and full ABI entry table
 - [`freestanding-porting.md`](freestanding-porting.md) — porting the freestanding runtime to a target board
@@ -56,7 +57,9 @@ Where code disagrees with them, the code is wrong.
 - [`research-report.md`](research-report.md) — design research report
 - [`references.md`](references.md) — bibliography checked by `tests/citations_test.go`
 - [`workloads/`](workloads/) — specifications for the thirteen benchmark workloads
-- [`bench/PROTOCOL.md`](../bench/PROTOCOL.md) & [`bench/REPORT.md`](../bench/REPORT.md) — benchmark methodology and latest run
+- [`bench/PROTOCOL.md`](../bench/PROTOCOL.md) & [`bench/REPORT.md`](../bench/REPORT.md) — execution benchmark methodology and latest 7-language run (C, C++20, Rust, Go, kern, Blood, Rattle)
+- [`bench/COMPILE_SPEED.md`](../bench/COMPILE_SPEED.md) — synthetic compile-speed stress benchmark (`bench/compile_stress`) across check, debug, and release builds
+- [`bench/rattle/README.md`](../bench/rattle/README.md) — running the Rattle benchmark rows on `linux/amd64`
 
 ## Historical engineering records
 

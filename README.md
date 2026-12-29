@@ -72,12 +72,13 @@ it (`docs/ownership.md` rule 5.6.4).
 | Specification | `specs/initial/AI_Native_Systems_Language_SPEC.md`, `spec/` | Grammar (`grammar.ebnf`), type system, memory model, formatting, and `rules.lock` freezing every diagnostic code to its rule number |
 | Language reference | `docs/ownership.md` | Normative restatement of the ownership rules, one rule per diagnostic code |
 | Decisions | `docs/decisions/ADR-*.md` | Seventeen architecture decision records with the alternatives considered |
-| Compiler | `compiler/` | Lexer and parser, resolver, ownership checker, lowering to a semantic IR, the kern-level inliner and the bounds-check proof pass, the analyses behind the `show-*` commands and declared budgets, LLVM text backend, interpreter, formatter, incremental driver, language server |
-| Standard library | `std/` ([docs/stdlib.md](docs/stdlib.md)) | Implicitly imported prelude (`Box`, `Vec`, `Pool`, `Arena`, `Shared`, `Mutex`, `Condvar`, `Atomic`, scoped threads, fallible `try_*` allocation, raw pointers, numeric/SIMD intrinsics) and 12 modules (`str`, `map`, `io`, `json`, `process`, `time`, `sync`, `mem`, `net`, `signal`, `rand`, `regex`), written in kern over audited `unsafe` blocks (`docs/unsafe-audit.md`) |
+| Compiler | `compiler/` | Lexer and parser, resolver, parallel ownership/type checker, lowering to semantic IR, parallel IR validation and optimizer passes (inliner, loop bounds-check hoisting, proof pass), analyses behind `show-*` commands, declared budgets and per-module capabilities, parallel-CGU / SSA LLVM text backend, interpreter (with deterministic concurrency scheduler), formatter, incremental driver, language server |
+| Capabilities | [docs/capabilities.md](docs/capabilities.md) | Compile-time capability injection (`capability`/`needs`/`provide`, Rule 6.10) and per-module `kern.mod` capability & `unsafe` restrictions (`caps`, Rule 6.9) |
+| Standard library | `std/` ([docs/stdlib.md](docs/stdlib.md)) | Implicitly imported prelude (`Box`, `Vec`, `Pool`, `Arena`, `Shared`, `Mutex`, `Condvar`, `Atomic`, scoped threads, fallible `try_*` allocation, raw pointers, numeric/SIMD intrinsics) and 13 modules (`str`, `map`, `io`, `json`, `process`, `time`, `sync`, `mem`, `net`, `signal`, `rand`, `regex`, `prop`), written in kern over audited `unsafe` blocks (`docs/unsafe-audit.md`) |
 | Runtimes | `runtime/hosted/`, `runtime/freestanding/` | A small C runtime for Linux/macOS, and a freestanding one for bare-metal x86-64 and AArch64 images that boot under QEMU |
 | Machine API | `tools/agent-api/schema.{json,md}` | JSON request/response schema for every command, with stable diagnostic codes and machine-applicable fixes |
 | Tests | `tests/` | Positive, negative and adversarial fixtures (one rejecting fixture and one accepting twin per rule), trap fixtures, concurrency and FFI fixtures, freestanding images |
-| Benchmarks | `bench/` | Thirteen workloads in C, Rust and kern; `bench/PROTOCOL.md` is the method and `bench/REPORT.md` the latest run |
+| Benchmarks | `bench/` | Thirteen execution workloads in C, C++20, Rust, Go, kern, Blood and Rattle (`bench/PROTOCOL.md`, `bench/REPORT.md`), plus the synthetic compile-speed stress suite (`bench/compile_stress`, `bench/COMPILE_SPEED.md`) |
 | Examples | `examples/` ([examples/README.md](examples/README.md)) | 26 programs: core data structures, self-hosting lexer and parser, runtime apps (`kq`, `kvstore`, `ksearch`, `supervise`, `httpd`), showcases (`klisp`, `ksort`, `kzip`, `kcache`, `kray`), and extended stress tests (`kdb`, `kvm`, `kpass`, `ksim`, `ksum`, `kawk`, `gate`) |
 | Reports | `docs/reports/`, `docs/security-review.md` | One engineering report per phase and per change since, with its measurements; the security review |
 | Runtime reference | `docs/runtime.md`, `docs/freestanding-porting.md`, `docs/decisions/ADR-017-runtime-architecture.md` | What runs under a program: startup and exit, the standard streams, traps and backtraces, threads, memory checks, every environment variable and build option, and every runtime entry (generated from the headers); how to bring the freestanding runtime to a board; why the runtime has the shape it has (`docs/reports/runtime-summary.md`) |
@@ -85,7 +86,7 @@ it (`docs/ownership.md` rule 5.6.4).
 
 ## Installing
 
-The current release is **v0.2.3** (`CHANGELOG.md`). The `kern` binary is
+The current release is **v0.3.0** (`CHANGELOG.md`). The `kern` binary is
 self-contained: the standard library and both runtimes are built into it.
 Native builds need `clang` (the hosted runtime is compiled and linked with
 it; the compiled runtime is kept under the user cache directory,
@@ -106,7 +107,7 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
 ```
 
 ```bash
-tar -xzf kern-v0.2.3-darwin-arm64.tar.gz && sudo install kern-v0.2.3-darwin-arm64/kern /usr/local/bin/
+tar -xzf kern-v0.3.0-darwin-arm64.tar.gz && sudo install kern-v0.3.0-darwin-arm64/kern /usr/local/bin/
 ```
 
 **With Go** (1.25 or newer):
@@ -150,8 +151,10 @@ root. `import "lib"` is the `.kern` files of `<root>/lib/`, each declaring
 `module lib`; the root is the nearest ancestor directory of the entry file
 holding a file named `kern.mod`, else the working directory. `kern.mod` may be
 empty, or hold a JSON object with `entry` (the file or files to start from),
-`opt`, `env`, `target` and `output`, so that a project runs and builds with no
-arguments; a flag always overrides the manifest. For a two-module program:
+`opt`, `env`, `target`, `output`, and `caps` (per-module `unsafe` and host
+capability restrictions; [docs/capabilities.md](docs/capabilities.md)), so
+that a project runs and builds with no arguments; a flag always overrides the
+manifest. For a two-module program:
 
 ```text
 proj/kern.mod            {"entry": "app.kern", "output": "app"}
@@ -198,7 +201,7 @@ Files on the command line get 0.6.
 | `run` | Execute in the reference interpreter; `--opt=debug\|release`, `--env=hosted\|freestanding`, `--stack-bytes=N` (65,536 to 1,073,741,824), `--backtrace`, `--test-hooks` |
 | `build` | Produce an executable or freestanding image; `--debug` emits DWARF line tables and local/parameter variable debug info; `--stack-bytes=N` (or `stack_bytes` in `kern.mod`) gives spawned threads and `main` a stack of N bytes, which `KERN_STACK_BYTES` overrides when the program runs; `--backtrace` makes a trap list the functions on the stack after its record (`KERN_BACKTRACE=1` or `0` decides it at run time); a debug build checks every `free` and `realloc` of the system allocator against its table of live blocks, and run with `KERN_ALLOC_REPORT=1` it reports its allocations when the program ends; a freestanding build takes `--board=<file.c>` (a board file in place of the QEMU default), `--linker-script=<file.ld>`, `--startup=<file.S>`, `--heap-bytes=N` and `--stack-bytes=N` for its one stack (also the `kern.mod` keys `board`, `linker_script`, `startup`, `heap_bytes`, `stack_bytes`) |
 | `debug` | Build with debug info and launch lldb with a `kern-own` command that shows ownership state at the current line |
-| `test` | Run the program's tests in the interpreter and natively, in debug and release, and compare the runs; `--opt=`, `--engine=interp\|native`, `--run=<regexp>`, `--timeout=<seconds>`, `--jobs=<n>`, `--human` |
+| `test` | Run the program's tests in the interpreter and natively, in debug and release, and compare the runs, including shrinking property tests (`//! prop:`, `std/prop`) and deterministic concurrency scheduling (`//! det_sched:`); `--opt=`, `--engine=interp\|native`, `--run=<regexp>`, `--timeout=<seconds>`, `--jobs=<n>`, `--seed=<u64>`, `--replay=<tape>`, `--det-sched`, `--det-runs=<n>`, `--det-seed=<u64>`, `--human` |
 | `lsp` | A language server on standard input and output: diagnostics as you type, formatting, the compiler's fixes as quick fixes, ownership facts on hover, go to definition, find references, rename, completion, an outline and signature help; setup for Neovim, Helix and Emacs is in [docs/editors.md](docs/editors.md) |
 | `version` | The version, commit, Go toolchain, platform and the machine-API schema versions this binary answers, as one JSON response; `--human` (or `kern --version`) prints one line |
 | `help` | Print command summary (`help`, `--help`, `-h`) |
@@ -238,6 +241,18 @@ exceeds `--timeout` is stopped, threads blocked in locks included. `kern check` 
 errors; the other commands leave `*_test.kern` files out of a module.
 `specs/test-command/SPEC.md` is the full contract.
 
+Property tests and deterministic concurrency testing build on the same runner:
+
+- **Shrinking property tests:** place `//! prop: cases=N seed=S` above a
+  `test_` function and draw inputs from `std/prop`'s `prop.Gen.new()`. On a
+  failure, `kern test` automatically shrinks the choice tape toward minimal
+  inputs and prints a `--replay=<tape>` flag to reproduce the exact shrunk
+  failure (`--seed=<u64>` overrides the seed).
+- **Deterministic concurrency scheduling:** place `//! det_sched: runs=N seed=S`
+  above a concurrent `test_` function (or pass `--det-sched`, `--det-runs=N`,
+  `--det-seed=S`) to explore deterministic thread interleavings in the
+  interpreter and reproduce schedule-dependent bugs from a seed.
+
 ## Testing and benchmarks
 
 ```bash
@@ -261,26 +276,55 @@ package mirror fails a run quickly.
 go run ./bench/harness
 ```
 
-regenerates `bench/REPORT.md` and checks that the C, Rust and kern
-implementations agree on their checksums. It measures each row in ten
-interleaved rounds and compares kern with its reference row as a paired ratio
-with a 95% interval; `-max-load` waits for a quiet host before each round.
+regenerates `bench/REPORT.md` and checks that all seven language
+implementations — C, C++20, Rust, Go, kern, Blood and Rattle (with Rattle
+auto-skipped on non-`linux/amd64` hosts; see
+[bench/rattle/README.md](bench/rattle/README.md)) — agree on their checksums
+and failure-path counts. It measures each row in interleaved rounds and
+compares kern with its C/Rust reference row as a paired ratio with a 95%
+interval; `-max-load` waits for a quiet host before each round.
 
-In the latest measurements (2026-10-31, `docs/reports/quiet-host-2026-10-31.md`),
-user-level kern code meets the 10% throughput target on all thirteen workloads:
-four rows needed more rounds than the standard ten to settle (30, and 60 for
-btree). Peak memory meets the target on twelve of the thirteen; btree uses 1.23×
-the memory of C, the width of its checked 8-byte handles (ADR-014). kern's p99
-latency is within the interval of the better of C and Rust on every workload.
+```bash
+go run ./bench/compile_stress -scale=1 -runs=3 -out=bench/COMPILE_SPEED.md
+```
+
+runs the synthetic ~20k-LOC compile-speed stress benchmark across all seven
+languages (front-end `check`, debug, and release cold-cache builds) and checks
+that every generated binary produces the same runtime checksum.
+
+In quiet-host measurements (`docs/reports/quiet-host-2026-10-31.md`),
+user-level kern code meets the 10% throughput target vs. C/Rust on all thirteen
+workloads (four rows needed 30 rounds, and `btree` 60, to settle), meets the
+10% peak-RSS target on twelve of thirteen (`btree` is 1.23× C due to checked
+8-byte handles, ADR-014), and stays within the p99 latency interval of the
+better of C and Rust on every workload.
+
+In the latest 7-language runs on Apple M4 Pro (`darwin/arm64`):
+
+- **Execution ([bench/REPORT.md](bench/REPORT.md)):** across 13 workloads
+  (5 interleaved rounds), kern places #1 (or tied #1) on 5 workloads
+  (`vector`, `hash_table`, `arena_ast`, `ring_buffer`, `thread_pool`), vs.
+  Rust (4), C (3), Blood (2), and C++/Go (0), beats Blood on 10 of 13
+  workloads, compiles 3–6× faster per workload than Blood, and emits 12–19 KiB
+  `.text` sections (vs. ~223–245 KiB for Rust and ~92–279 KiB for Blood).
+- **Compile speed ([bench/COMPILE_SPEED.md](bench/COMPILE_SPEED.md)):** on the
+  ~20k-LOC stress workload (3 cold-cache runs), kern `check` runs in **100.4ms**
+  (`202k LOC/s`, 2.6× faster than Blood), debug builds in **594.0ms** (2.1×
+  faster than Rust, 3.0× faster than Blood), and release builds in **1.263s**
+  (#1 in `LOC/s` at `16.1k LOC/s`, lowest compiler RSS at `174.9 MiB`, 3.5×
+  faster than Blood, 8.6× faster than Rust, and 17.5× faster than C/C++).
 
 ## Status
 
-v0.2.3 packages the state described here: v0.1.0, the first release, the
+v0.3.0 packages the state described here: v0.1.0, the first release, the
 runtime work of v0.2.0 (`specs/runtime`,
-`docs/reports/runtime-summary.md`), and what writing programs on that
-runtime found and asked for (`docs/reports/reference-conformance.md`,
-`docs/reports/std-streams.md`, `docs/reports/match-bindings.md`,
-`docs/reports/for-bindings.md`). Each release's changelog entry
+`docs/reports/runtime-summary.md`), the v0.2.x conformance and binding fixes
+(`docs/reports/reference-conformance.md`, `docs/reports/std-streams.md`,
+`docs/reports/match-bindings.md`, `docs/reports/for-bindings.md`), and the
+v0.3.0 additions (compile-time capability injection, `kern.mod` capability
+restrictions, `std/regex`, `std/prop`, shrinking property tests and
+deterministic concurrency scheduling, `kern gate`, `std/str` SSO, parallel
+compiler/CGU/SSA compilation, and the 7-language benchmark suites). Each release's changelog entry
 (`CHANGELOG.md`) summarizes it by area, and v0.1.0's lists the known
 limitations. The implementation went through five planned phases (`specs/initial/PLAN.md`,
 reports in `docs/reports/`): workload design, the core language and
