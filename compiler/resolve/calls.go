@@ -276,11 +276,16 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 			params[tp.Name] = true
 		}
 	}
+	explicitCount := f.ExplicitTypeParams
+	if explicitCount == 0 && len(f.Needs) == 0 {
+		explicitCount = len(f.TypeParams)
+	}
 	if explicit != nil {
-		if len(explicit) != len(f.TypeParams) {
-			c.errorf("TYPE_ARITY", x.Pos, "%s expects %d type arguments, got %d", f.Name, len(f.TypeParams), len(explicit))
+		if len(explicit) != explicitCount {
+			c.errorf("TYPE_ARITY", x.Pos, "%s expects %d type arguments, got %d", f.Name, explicitCount, len(explicit))
 		}
-		for i, tp := range f.TypeParams {
+		for i := 0; i < explicitCount && i < len(f.TypeParams); i++ {
+			tp := f.TypeParams[i]
 			if i < len(explicit) {
 				m[tp.Name] = explicit[i]
 				c.r.checkConstraints(c.file, x.Fn.Span(), explicit[i], tp)
@@ -304,7 +309,28 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 	for i, p := range fparams {
 		fps[i] = FuncParam{Conv: p.Conv, Type: p.Type}
 	}
-	c.checkArgs(sc, x, info, fps, args, params, m)
+	userCount := len(fps) - len(f.Needs)
+	c.checkArgs(sc, x, info, fps[:userCount], args, params, m)
+	if len(f.Needs) > 0 {
+		extra := make([]*ast.Arg, 0, len(f.Needs))
+		for i, cd := range f.Needs {
+			fp := fps[userCount+i]
+			tpName := "$cap_" + cd.Name
+			b := sc.lookupCap(cd)
+			if b == nil {
+				c.errorf("CAP_MISSING", x.Pos, "call to %s requires capability %s, which is not in scope (add `needs { %s }` or wrap in `provide { %s = ... }`)", f.Name, cd.Name, cd.Name, cd.Name)
+				m[tpName] = &Bad{}
+				continue
+			}
+			argExpr, argT := c.capArgExpr(b, x.Pos)
+			extra = append(extra, &ast.Arg{Pos: x.Pos, X: argExpr})
+			if fp.Conv == ast.ConvEdit && !c.capBindingMutable(b) {
+				c.errorf("ACC_PERMISSION_ESCALATION", x.Pos, "call to %s needs edit access to capability %s, which is read-only", f.Name, cd.Name)
+			}
+			Unify(valueOf(fp.Type), valueOf(argT), params, m)
+		}
+		info.ExtraArgs = extra
+	}
 	if strings.HasPrefix(f.Name, "simd_") && f.Module == "core" {
 		c.checkSIMD(x, f, m)
 	}
@@ -320,15 +346,17 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 	}
 	// constraints on inferred parameters (the function's own, and the owner's
 	// when they were not bound by the receiver or explicit arguments)
-	for _, tp := range f.TypeParams {
+	for i, tp := range f.TypeParams {
 		t, ok := m[tp.Name]
 		if !ok {
 			c.errorf("TYPE_INFER_FAILED", x.Pos, "cannot infer type parameter %s of %s", tp.Name, f.Name)
 			m[tp.Name] = &Bad{}
 			continue
 		}
-		if explicit == nil {
-			c.r.checkConstraints(c.file, x.Pos, t, tp)
+		if explicit == nil || i >= explicitCount {
+			if _, isBad := t.(*Bad); !isBad {
+				c.r.checkConstraints(c.file, x.Pos, t, tp)
+			}
 		}
 	}
 	if f.Name == "zero" && f.Module == "core" {

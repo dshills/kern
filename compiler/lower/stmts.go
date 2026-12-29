@@ -80,6 +80,10 @@ func (fl *fnLower) stmt(s ast.Stmt) {
 		if fl.cur != nil {
 			fl.emit(&ir.UnsafeEnd{})
 		}
+	case *ast.Provide:
+		if b := s.Lowered(); b != nil {
+			fl.block(b)
+		}
 	case *ast.Block:
 		fl.block(s)
 	case *ast.ExprStmt:

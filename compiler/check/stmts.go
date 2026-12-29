@@ -83,6 +83,11 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 		out := f.block(st, s.Body)
 		f.unsafe--
 		return out
+	case *ast.Provide:
+		if b := s.Lowered(); b != nil {
+			return f.block(st, b)
+		}
+		return f.block(st, s.Body)
 	case *ast.Block:
 		return f.block(st, s)
 	case *ast.ExprStmt:

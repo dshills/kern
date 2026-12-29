@@ -1,0 +1,18 @@
+//! expect: reject CAP_MISSING rule=6.10
+//! twin: cap_missing_ok
+module t
+
+interface Ticker {
+    func tick(view self) -> u64
+}
+
+capability ticker: Ticker
+
+func read_tick() -> u64 needs { ticker } {
+    return ticker.tick()
+}
+
+func main() -> i32 {
+    x := read_tick()
+    return i32(x)
+}

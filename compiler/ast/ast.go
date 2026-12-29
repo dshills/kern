@@ -82,6 +82,23 @@ type InterfaceDecl struct {
 	Methods    []*FuncDecl // bodies nil
 }
 
+// CapDecl is `capability name: [edit] Iface`.
+type CapDecl struct {
+	Pos
+	Name    string
+	NamePos Pos
+	Edit    bool
+	Iface   *TypeName
+}
+
+// CapRef names a capability, unqualified (`clock`) or qualified (`time.clock`).
+type CapRef struct {
+	Pos
+	Pkg     string // "" when unqualified
+	Name    string
+	NamePos Pos
+}
+
 // ImplDecl is `impl [TP] Iface for T { }` or `impl [TP] T { }` (inherent).
 type ImplDecl struct {
 	Pos
@@ -156,6 +173,7 @@ type FuncDecl struct {
 	TypeParams []*TypeParam
 	Params     []*Param
 	Ret        []TypeExpr   // 0 = unit, 1 = type, >1 = tuple of accesses
+	Needs      []*CapRef    // `needs { c1, c2 }`, nil if none
 	Where      []*TypeParam // `where T: Copy, ...`: constraints on the owner's or the function's type parameters
 	Release    string       // release function name, "" if none
 	Body       *Block       // nil for interface methods and extern
@@ -382,6 +400,29 @@ type Unsafe struct {
 	Pos
 	Body *Block
 }
+
+// ProvideBind is one `cap = expr` binding in `provide { ... } { ... }`.
+type ProvideBind struct {
+	Pos
+	Cap   *CapRef
+	Value Expr
+}
+
+// Provide is `provide { cap = expr, ... } { body }`.
+type Provide struct {
+	Pos
+	Binds []*ProvideBind
+	Body  *Block
+	// lowered holds the desugared block (temporary locals for non-place
+	// provider expressions followed by Body) that check and lower execute.
+	lowered *Block
+}
+
+// Lowered returns the desugared block of a provide statement, or nil.
+func (p *Provide) Lowered() *Block { return p.lowered }
+
+// SetLowered records the desugared block of a provide statement.
+func (p *Provide) SetLowered(b *Block) { p.lowered = b }
 
 // ExprStmt is an expression used as a statement.
 type ExprStmt struct {

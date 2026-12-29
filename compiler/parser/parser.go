@@ -211,6 +211,9 @@ func (p *parser) parseDecl() ast.Decl {
 			return p.parseAssert()
 		}
 	case lexer.Ident:
+		if t.Text == "capability" {
+			return p.parseCapDecl()
+		}
 		if p.atBudget() {
 			fn := p.parseFunc(true)
 			if fn.Body == nil {
@@ -458,7 +461,13 @@ func (p *parser) parseFunc(withBody bool) *ast.FuncDecl {
 	d.TypeParams = p.parseTypeParams()
 	d.Params = p.parseParams()
 	d.Ret = p.parseRet()
+	if p.atNeeds() {
+		d.Needs = p.parseNeeds()
+	}
 	d.Where = p.parseWhere()
+	if len(d.Needs) == 0 && p.atNeeds() {
+		d.Needs = p.parseNeeds()
+	}
 	if p.at(lexer.Ident) && p.cur().Text == "release" { // contextual keyword
 		p.next()
 		d.Release = p.expect(lexer.Ident).Text
@@ -851,6 +860,9 @@ func (p *parser) parseStmt() ast.Stmt {
 	case lexer.LBrace:
 		return p.parseBlock()
 	case lexer.Ident:
+		if p.atProvide() {
+			return p.parseProvide()
+		}
 		if p.peekKind(1) == lexer.ColonEq {
 			p.next()
 			p.next()
@@ -1445,4 +1457,111 @@ func (p *parser) parseIndexArg() ast.Expr {
 		}
 	}
 	return p.parseExpr()
+}
+
+// parseCapDecl parses `capability name: [edit] Iface`.
+func (p *parser) parseCapDecl() *ast.CapDecl {
+	t := p.next() // contextual keyword "capability"
+	n := p.expect(lexer.Ident)
+	p.expect(lexer.Colon)
+	edit := p.accept(lexer.KwEdit)
+	iface := p.parseTypeName()
+	d := &ast.CapDecl{
+		Pos:     span(tokPos(t), iface.Pos),
+		Name:    n.Text,
+		NamePos: tokPos(n),
+		Edit:    edit,
+		Iface:   iface,
+	}
+	p.stmtEnd()
+	return d
+}
+
+// parseCapRef parses `name` or `pkg.name`.
+func (p *parser) parseCapRef() *ast.CapRef {
+	n := p.expect(lexer.Ident)
+	ref := &ast.CapRef{Pos: tokPos(n), Name: n.Text, NamePos: tokPos(n)}
+	if p.accept(lexer.Dot) {
+		m := p.expect(lexer.Ident)
+		ref.Pkg, ref.Name, ref.NamePos = n.Text, m.Text, tokPos(m)
+		ref.End = m.End
+	}
+	return ref
+}
+
+func (p *parser) atNeeds() bool {
+	return p.at(lexer.Ident) && p.cur().Text == "needs" && p.peekKind(1) == lexer.LBrace
+}
+
+// parseNeeds parses `needs { cap1, cap2 }`.
+func (p *parser) parseNeeds() []*ast.CapRef {
+	p.next() // contextual keyword "needs"
+	p.expect(lexer.LBrace)
+	p.skipNewlines()
+	var out []*ast.CapRef
+	for !p.at(lexer.RBrace) {
+		out = append(out, p.parseCapRef())
+		p.skipNewlines()
+		if !p.accept(lexer.Comma) {
+			break
+		}
+		p.skipNewlines()
+	}
+	p.expect(lexer.RBrace)
+	return out
+}
+
+func (p *parser) atProvide() bool {
+	t := p.cur()
+	if t.Kind != lexer.Ident || t.Text != "provide" || p.peekKind(1) != lexer.LBrace {
+		return false
+	}
+	// Distinguish `provide { cap = expr } { ... }` from a hypothetical struct
+	// literal `provide { field: expr }`.
+	k2 := p.peekKind(2)
+	if k2 == lexer.RBrace {
+		return true
+	}
+	if k2 == lexer.Newline {
+		return true
+	}
+	if k2 == lexer.Ident {
+		k3 := p.peekKind(3)
+		return k3 == lexer.Assign || k3 == lexer.Dot
+	}
+	return false
+}
+
+// parseProvide parses `provide { cap = expr, ... } { body }`.
+func (p *parser) parseProvide() *ast.Provide {
+	t := p.next() // contextual keyword "provide"
+	p.expect(lexer.LBrace)
+	p.skipNewlines()
+	var binds []*ast.ProvideBind
+	for !p.at(lexer.RBrace) {
+		capRef := p.parseCapRef()
+		p.expect(lexer.Assign)
+		val := p.parseExpr()
+		binds = append(binds, &ast.ProvideBind{
+			Pos:   span(capRef.Pos, val.Span()),
+			Cap:   capRef,
+			Value: val,
+		})
+		if p.accept(lexer.Comma) {
+			p.skipNewlines()
+			continue
+		}
+		if p.at(lexer.Newline) || p.at(lexer.Semi) {
+			p.skipNewlines()
+			continue
+		}
+		break
+	}
+	p.expect(lexer.RBrace)
+	body := p.parseBlock()
+	return &ast.Provide{
+		Pos:   span(tokPos(t), body.Pos),
+		Binds: binds,
+		Body:  body,
+	}
 }

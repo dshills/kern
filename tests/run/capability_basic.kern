@@ -1,0 +1,90 @@
+//! phase: 6
+//! expect: output capability_basic
+// Compile-time capability injection (capability / needs / provide):
+// zero-cost static monomorphization for view and edit capabilities,
+// transitive needs threading, generic functions with explicit type args,
+// methods with needs, nested provide shadowing, rvalue and place providers,
+// and closure captures of capabilities.
+module t
+
+interface Counter {
+    func get(view self) -> u64
+    func add(edit self, n: u64)
+}
+
+interface Scale {
+    func factor(view self) -> u64
+}
+
+struct BoxCounter nocopy { total: u64 }
+impl Counter for BoxCounter {
+    func get(view self) -> u64 { return self.total }
+    func add(edit self, n: u64) { self.total = self.total + n }
+}
+
+struct Mul { k: u64 }
+impl Scale for Mul {
+    func factor(view self) -> u64 { return self.k }
+}
+
+capability counter: edit Counter
+capability scale: Scale
+
+func step(n: u64) needs { counter, scale } {
+    counter.add(n * scale.factor())
+}
+
+func run_steps() -> u64 needs { counter, scale } {
+    step(2u64)
+    step(3u64)
+    return counter.get()
+}
+
+func tagged[T: Copy](x: T) -> u64 needs { scale } {
+    return scale.factor()
+}
+
+struct Worker { base: u64 }
+impl Worker {
+    func work(view self, delta: u64) -> u64 needs { counter, scale } {
+        counter.add((self.base + delta) * scale.factor())
+        return counter.get()
+    }
+}
+
+func apply(f: closure(u64) -> u64, x: u64) -> u64 { return f(x) }
+
+func main() -> i32 {
+    c := BoxCounter { total: 10u64 }
+    m2 := Mul { k: 2u64 }
+    m10 := Mul { k: 10u64 }
+
+    provide { counter = c, scale = m2 } {
+        print_u64(run_steps()); println()
+        // Nested provide shadows `scale` while keeping `counter`!
+        provide { scale = m10 } {
+            print_u64(run_steps()); println()
+            print_u64(tagged[bool](true)); println()
+        }
+        // Restored outer `scale` (k = 2)
+        w := Worker { base: 4u64 }
+        print_u64(w.work(1u64)); println()
+
+        // Closure capturing provided capabilities
+        v := apply(|x: u64| {
+            step(x)
+            return counter.get()
+        }, 5u64)
+        print_u64(v); println()
+    }
+
+    // Place provider `c` is still owned and readable after provide ends.
+    print_u64(c.total); println()
+
+    // Rvalue provider evaluated once and owned for the provide block.
+    provide { scale = Mul { k: 7u64 } } {
+        print_u64(scale.factor()); println()
+        print_u64(tagged[u32](0u32)); println()
+    }
+    return 0i32
+}

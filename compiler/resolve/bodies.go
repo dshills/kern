@@ -148,6 +148,13 @@ func (c *fnCtx) declareParams(sc *scope) {
 			c.r.prog.Info.Decls[c.dtor] = sym
 		}
 	}
+	if len(c.fd.Needs) > 0 {
+		for _, cd := range c.fd.Needs {
+			if sym := sc.vars[cd.Name]; sym != nil {
+				sc.bindCap(cd, &capBinding{cap: cd, sym: sym})
+			}
+		}
+	}
 }
 
 func (c *fnCtx) newID() int { c.nextID++; return c.nextID }
@@ -269,6 +276,8 @@ func (c *fnCtx) stmt(sc *scope, s ast.Stmt) {
 		c.unsafe++
 		c.block(sc, s.Body)
 		c.unsafe--
+	case *ast.Provide:
+		c.provideStmt(sc, s)
 	case *ast.Block:
 		c.block(sc, s)
 	case *ast.ExprStmt:
@@ -965,6 +974,11 @@ func (c *fnCtx) placeRoot(sc *scope, e ast.Expr) *Symbol {
 	switch x := e.(type) {
 	case *ast.Ident:
 		sym := sc.lookup(x.Name)
+		if sym == nil {
+			if b := sc.lookupCapName(x.Name); b != nil && b.sym != nil {
+				sym = b.sym
+			}
+		}
 		if sym != nil && (sym.Kind == SymLocal || sym.Kind == SymParam || sym.Kind == SymAccess) {
 			return sym
 		}
@@ -974,6 +988,9 @@ func (c *fnCtx) placeRoot(sc *scope, e ast.Expr) *Symbol {
 			}
 		}
 	case *ast.FieldExpr:
+		if sym := c.r.prog.Info.CapFields[x]; sym != nil {
+			return sym
+		}
 		return c.placeRoot(sc, x.X)
 	case *ast.IndexExpr:
 		return c.placeRoot(sc, x.X)

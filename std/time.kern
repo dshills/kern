@@ -76,3 +76,45 @@ func sleep(d: Duration) {
 // wall_nanos is the wall clock: nanoseconds since the Unix epoch, which
 // may jump when the system time is set.
 func wall_nanos() -> u64 { return time_wall_ns() }
+
+// Clock is a capability interface for monotonic and wall time.
+interface Clock {
+    func now_ns(view self) -> u64
+    func wall_nanos(view self) -> u64
+}
+
+// clock is the standard read-only clock capability.
+capability clock: Clock
+
+// SystemClock delegates Clock operations to the platform clock.
+struct SystemClock { }
+
+impl SystemClock {
+    func new() -> SystemClock { return SystemClock { } }
+}
+
+impl Clock for SystemClock {
+    func now_ns(view self) -> u64 { return now_ns() }
+    func wall_nanos(view self) -> u64 { return time_wall_ns() }
+}
+
+// FakeClock is a deterministic in-memory Clock for testing.
+struct FakeClock { mono: u64; wall: u64 }
+
+impl FakeClock {
+    func new(mono: u64) -> FakeClock { return FakeClock { mono: mono, wall: mono } }
+    func with_wall(mono: u64, wall: u64) -> FakeClock { return FakeClock { mono: mono, wall: wall } }
+    func advance(edit self, ns: u64) {
+        self.mono = self.mono + ns
+        self.wall = self.wall + ns
+    }
+    func set(edit self, mono: u64, wall: u64) {
+        self.mono = mono
+        self.wall = wall
+    }
+}
+
+impl Clock for FakeClock {
+    func now_ns(view self) -> u64 { return self.mono }
+    func wall_nanos(view self) -> u64 { return self.wall }
+}

@@ -1,0 +1,75 @@
+//! phase: 6
+//! expect: output capability_stdlib
+// Built-in stdlib capabilities: std/time's Clock/FakeClock/SystemClock and
+// std/io's Fs/MemFs injected via needs { time.clock, io.fs } and provide.
+module t
+import "std/time"
+import "std/io"
+import "std/str"
+
+func elapsed_since(start: u64) -> u64 needs { time.clock } {
+    return clock.now_ns() - start
+}
+
+func save_stamp(path: view[]u8, prefix: view[]u8) -> Result[(), io.IoErr] needs { time.clock, io.fs } {
+    buf := str.String.from(prefix)
+    buf.push_str(":")
+    buf.push_u64(time.clock.now_ns())
+    fs.write(path, buf.as_view())?
+    return Ok(())
+}
+
+func main() -> i32 {
+    fc := time.FakeClock.new(1000u64)
+    mfs := io.MemFs.new()
+
+    provide { time.clock = fc, io.fs = mfs } {
+        print_u64(elapsed_since(250u64)); println()
+        fc.advance(500u64)
+        print_u64(elapsed_since(250u64)); println()
+
+        match save_stamp("log.txt", "ts") {
+            Ok(u) => { }
+            Err(e) => { trap() }
+        }
+        print_bool(fs.exists("log.txt")); println()
+        match fs.read("log.txt") {
+            Ok(data) => { print_str(data.as_view()); println() }
+            Err(e) => { trap() }
+        }
+
+        // Overwrite existing entry in MemFs
+        fc.advance(42u64)
+        match save_stamp("log.txt", "ts2") {
+            Ok(u) => { }
+            Err(e) => { trap() }
+        }
+        match fs.read("log.txt") {
+            Ok(data) => { print_str(data.as_view()); println() }
+            Err(e) => { trap() }
+        }
+
+        // Remove entry and verify NotFound
+        match fs.remove("log.txt") {
+            Ok(u) => { }
+            Err(e) => { trap() }
+        }
+        print_bool(fs.exists("log.txt")); println()
+        match fs.read("log.txt") {
+            Ok(data) => { trap() }
+            Err(e) => {
+                match e {
+                    io.IoErr.NotFound => { print_str("not_found"); println() }
+                    _ => { trap() }
+                }
+            }
+        }
+    }
+
+    // Also verify SystemClock satisfies time.clock without allocation.
+    provide { time.clock = time.SystemClock.new() } {
+        t0 := elapsed_since(0u64)
+        print_bool(t0 > 0u64); println()
+    }
+    return 0i32
+}

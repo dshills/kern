@@ -224,6 +224,10 @@ func (c *fnCtx) valueFunc(f *FuncDecl, pos ast.Pos, name string) bool {
 			c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", pos, "using extern function %s as a function value requires unsafe", name)
 		}
 	}
+	if len(f.Needs) > 0 {
+		c.errorf("TYPE_MISMATCH", pos, "%s requires capabilities and cannot be used as a function value; wrap it in a closure or function", name)
+		return false
+	}
 	if !f.Intrinsic {
 		return true
 	}
@@ -291,6 +295,11 @@ func (c *fnCtx) globalSym(g *GlobalDecl) *Symbol {
 
 func (c *fnCtx) ident(sc *scope, x *ast.Ident, want Type) Type {
 	sym := sc.lookup(x.Name)
+	if sym == nil {
+		if b := sc.lookupCapName(x.Name); b != nil && b.sym != nil {
+			sym = b.sym
+		}
+	}
 	if sym == nil {
 		if f, ok := c.m.Funcs[x.Name]; ok {
 			sym = &Symbol{Kind: SymFunc, Name: x.Name, Func: f}
@@ -549,6 +558,21 @@ func (c *fnCtx) fieldWant1(sc *scope, x *ast.FieldExpr, want Type) Type {
 					c.errorf("NAME_PRIVATE", x.Pos, "%s.%s is private to module %s", id.Name, x.Name, mod.Name)
 				}
 				return k.Type
+			}
+			if cd, ok := mod.Caps[x.Name]; ok {
+				c.r.prog.Info.Idents[id] = &Symbol{Kind: SymModule, Name: id.Name, Module: mod}
+				if !isExported(x.Name) && !mod.Std {
+					c.errorf("NAME_PRIVATE", x.Pos, "%s.%s is private to module %s", id.Name, x.Name, mod.Name)
+				}
+				b := sc.lookupCap(cd)
+				if b == nil {
+					c.errorf("CAP_MISSING", x.Pos, "capability %s.%s is not in scope (add `needs { %s.%s }` or wrap in `provide { %s.%s = ... }`)", id.Name, x.Name, id.Name, x.Name, id.Name, x.Name)
+					return &Bad{}
+				}
+				if b.sym != nil {
+					c.r.prog.Info.CapFields[x] = b.sym
+					return b.sym.Type
+				}
 			}
 			c.errorf("NAME_UNRESOLVED", x.Pos, "module %s has no %s", id.Name, x.Name)
 			return &Bad{}
@@ -1088,6 +1112,15 @@ func (c *fnCtx) captures(body *ast.Block, outer map[*Symbol]bool) []*Capture {
 			}
 		case *ast.Ident:
 			note(x, false)
+		case *ast.FieldExpr:
+			if sym := c.r.prog.Info.CapFields[x]; sym != nil {
+				if origSym, origID := resolveOrigin(sym, &ast.Ident{Pos: x.Pos, Name: sym.Name}); origSym != nil {
+					if _, ok := index[origSym]; !ok {
+						index[origSym] = len(out)
+						out = append(out, &Capture{Sym: origSym, Ident: origID})
+					}
+				}
+			}
 		case *ast.Assign:
 			note(x.Target, true)
 		case *ast.Take:
@@ -1108,6 +1141,12 @@ func (c *fnCtx) captures(body *ast.Block, outer map[*Symbol]bool) []*Capture {
 			}
 			params := info.Params
 			args := x.Args
+			if len(info.ExtraArgs) > 0 {
+				args = append(append([]*ast.Arg(nil), x.Args...), info.ExtraArgs...)
+				for _, ea := range info.ExtraArgs {
+					note(ea.X, false)
+				}
+			}
 			if info.Method {
 				if fe, ok := x.Fn.(*ast.FieldExpr); ok {
 					args = append([]*ast.Arg{{Pos: fe.X.Span(), X: fe.X}}, args...)

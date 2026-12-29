@@ -282,6 +282,15 @@ func (d *dumper) node(n Node) {
 		d.word(x.Name)
 		list(d, x.TypeParams)
 		list(d, x.Methods)
+	case *CapDecl:
+		d.open("capability")
+		d.word(x.Name)
+		d.flag(x.Edit)
+		d.child(x.Iface)
+	case *CapRef:
+		d.open("capref")
+		d.word(x.Pkg)
+		d.word(x.Name)
 	case *ImplDecl:
 		d.open("impl")
 		list(d, x.TypeParams)
@@ -320,6 +329,9 @@ func (d *dumper) node(n Node) {
 		list(d, x.TypeParams)
 		list(d, x.Params)
 		list(d, x.Ret)
+		if len(x.Needs) > 0 {
+			list(d, x.Needs)
+		}
 		list(d, x.Where)
 		d.word(x.Release)
 		d.child(x.Body)
@@ -430,6 +442,14 @@ func (d *dumper) node(n Node) {
 		d.open("continue")
 	case *Unsafe:
 		d.open("unsafe")
+		d.child(x.Body)
+	case *ProvideBind:
+		d.open("pbind")
+		d.child(x.Cap)
+		d.child(x.Value)
+	case *Provide:
+		d.open("provide")
+		list(d, x.Binds)
 		d.child(x.Body)
 	case *ExprStmt:
 		d.open("expr")

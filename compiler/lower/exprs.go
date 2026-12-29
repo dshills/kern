@@ -125,6 +125,9 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 	case *ast.ClosureExpr:
 		return fl.closure(x)
 	case *ast.FieldExpr:
+		if sym := fl.l.info.CapFields[x]; sym != nil {
+			return fl.identSym(sym, sym.Name, x.Pos, t)
+		}
 		if k := fl.l.info.ImportedConsts[x]; k != nil {
 			if g := fl.l.constGlobal(k); g != nil {
 				return operand{pl: ir.Place{Global: g}, perm: ast.ConvView}
@@ -330,6 +333,10 @@ func (fl *fnLower) ident(x *ast.Ident) operand {
 	if sym == nil {
 		fl.fail(x.Pos, "unresolved identifier %s", x.Name)
 	}
+	return fl.identSym(sym, x.Name, x.Pos, t)
+}
+
+func (fl *fnLower) identSym(sym *resolve.Symbol, name string, pos ast.Pos, t resolve.Type) operand {
 	switch sym.Kind {
 	case resolve.SymLocal, resolve.SymParam:
 		if acc, ok := fl.accs[sym]; ok {
@@ -340,7 +347,7 @@ func (fl *fnLower) ident(x *ast.Ident) operand {
 	case resolve.SymAccess:
 		acc := fl.accs[sym]
 		if acc == nil {
-			fl.fail(x.Pos, "binding %s has no access value", x.Name)
+			fl.fail(pos, "binding %s has no access value", sym.Name)
 		}
 		return operand{pl: ir.Place{Access: acc}, perm: permOf(acc)}
 	case resolve.SymConst:
@@ -352,13 +359,13 @@ func (fl *fnLower) ident(x *ast.Ident) operand {
 		return operand{pl: ir.Place{Global: fl.l.global(sym.Global)}, perm: ast.ConvEdit}
 	case resolve.SymFunc:
 		v := fl.newValue(t)
-		fl.emit(&ir.FuncRef{Dst: v, Name: fl.l.request(sym.Func, nil, fl.file), Pos: x.Pos})
+		fl.emit(&ir.FuncRef{Dst: v, Name: fl.l.request(sym.Func, nil, fl.file), Pos: pos})
 		return operand{val: v}
 	case resolve.SymType:
 		// a bare variant without payload (e.g. None resolved through bareVariant)
 		if n, ok := t.(*resolve.Named); ok && n.Decl.Kind == resolve.KindUnion {
 			for _, vd := range n.Decl.Variants {
-				if vd.Name == x.Name {
+				if vd.Name == name {
 					v := fl.newValue(t)
 					fl.emit(&ir.MakeUnion{Dst: v, Tag: vd.Index})
 					return operand{val: v, owned: !resolve.IsCopy(t)}
@@ -366,7 +373,7 @@ func (fl *fnLower) ident(x *ast.Ident) operand {
 			}
 		}
 	}
-	fl.fail(x.Pos, "identifier %s is not a value", x.Name)
+	fl.fail(pos, "identifier %s is not a value", name)
 	return operand{}
 }
 
@@ -757,6 +764,7 @@ func (fl *fnLower) call(x *ast.CallExpr, want resolve.Type) operand {
 		argExprs = append(argExprs, &ast.Arg{Pos: x.Fn.(*ast.FieldExpr).X.Span(), X: x.Fn.(*ast.FieldExpr).X})
 	}
 	argExprs = append(argExprs, x.Args...)
+	argExprs = append(argExprs, info.ExtraArgs...)
 	var fnVal *ir.Value
 	if info.Fn == nil {
 		fnVal = fl.value(x.Fn, nil)

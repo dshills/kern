@@ -1,0 +1,28 @@
+//! phase: 6
+//! expect: accept
+//! twin: cap_missing
+module t
+
+interface Ticker {
+    func tick(view self) -> u64
+}
+
+struct ConstTicker { v: u64 }
+impl Ticker for ConstTicker {
+    func tick(view self) -> u64 { return self.v }
+}
+
+capability ticker: Ticker
+
+func read_tick() -> u64 needs { ticker } {
+    return ticker.tick()
+}
+
+func main() -> i32 {
+    ct := ConstTicker { v: 7u64 }
+    var x: u64 = 0u64
+    provide { ticker = ct } {
+        x = read_tick()
+    }
+    return i32(x)
+}

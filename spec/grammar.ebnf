@@ -7,8 +7,10 @@
 file          = "module" ident newline , { import } , { decl } ;
 import        = "import" string_lit newline ;
 
-decl          = struct_decl | union_decl | interface_decl | impl_decl | func_decl
+decl          = struct_decl | union_decl | interface_decl | cap_decl | impl_decl | func_decl
               | extern_decl | const_decl | tls_decl | assert_decl ;
+cap_decl      = "capability" ident ":" [ "edit" ] type_name newline ;
+cap_ref       = [ ident "." ] ident ;
 assert_decl   = "unsafe" "assert" ( "Send" | "Share" | "Interior" ) "for" ident [ "where" where_bound { "," where_bound } ] newline ;
                 (* the where clause: on Send and Share only; each constraint one of Copy, Send, Share, on a parameter of the type *)
 
@@ -32,7 +34,8 @@ extern_decl   = "extern" string_lit "func" ident "(" [ params ] ")" [ "->" type 
 tls_decl      = "thread_local" ident ":" type "=" expr newline ;   (* Copy type; literal or zero() *)
 
 func_decl     = [ contract ] [ budget ] "func" ident [ type_params ] "(" [ params ] ")" [ "->" ret_type ]
-                [ "where" where_bound { "," where_bound } ] [ "release" ident ] block ;
+                [ needs_clause ] [ "where" where_bound { "," where_bound } ] [ "release" ident ] block ;
+needs_clause  = "needs" "{" [ cap_ref { "," cap_ref } ] "}" ;
 where_bound   = ident ":" constraint { "+" constraint } ;   (* a type parameter of the function or of its impl *)
 func_sig      = "func" ident [ type_params ] "(" [ params ] ")" [ "->" ret_type ] ;
 contract      = "contract" "{" { contract_clause sep } "}" ;
@@ -62,7 +65,9 @@ prim_type     = "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | 
 block         = "{" { stmt } "}" ;
 stmt          = ( var_decl | short_decl | assign | with_stmt | match_stmt | for_stmt
               | while_stmt | if_stmt | return_stmt | "break" | "continue"
-              | unsafe_block | block | expr ) stmt_end ;
+              | unsafe_block | provide_stmt | block | expr ) stmt_end ;
+provide_stmt  = "provide" "{" [ provide_bind { "," provide_bind } ] "}" block ;
+provide_bind  = cap_ref "=" expr ;
 stmt_end      = newline | ";" ;
 var_decl      = "var" ident ":" type [ "=" expr ] ;
 short_decl    = ident ":=" expr ;

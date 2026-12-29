@@ -8,10 +8,19 @@ import (
 )
 
 // scope is a lexical scope for names.
+type capBinding struct {
+	cap      *CapDecl
+	sym      *Symbol  // non-nil when bound to a parameter, local, or synthetic temp
+	place    ast.Expr // non-nil when bound to a nested place (e.g. self.clock)
+	placeOut *scope   // scope where place was written
+}
+
 type scope struct {
-	parent *scope
-	vars   map[string]*Symbol
-	module *Module
+	parent    *scope
+	vars      map[string]*Symbol
+	caps      map[*CapDecl]*capBinding
+	capByName map[string]*capBinding
+	module    *Module
 }
 
 func (r *resolver) typeScope(m *Module, tps []*TypeParamType) *scope {
@@ -26,6 +35,39 @@ func (s *scope) lookup(name string) *Symbol {
 	for sc := s; sc != nil; sc = sc.parent {
 		if sym, ok := sc.vars[name]; ok {
 			return sym
+		}
+	}
+	return nil
+}
+
+func (s *scope) bindCap(cd *CapDecl, b *capBinding) {
+	if s.caps == nil {
+		s.caps = map[*CapDecl]*capBinding{}
+	}
+	if s.capByName == nil {
+		s.capByName = map[string]*capBinding{}
+	}
+	s.caps[cd] = b
+	s.capByName[cd.Name] = b
+}
+
+func (s *scope) lookupCap(cd *CapDecl) *capBinding {
+	for sc := s; sc != nil; sc = sc.parent {
+		if sc.caps != nil {
+			if b, ok := sc.caps[cd]; ok {
+				return b
+			}
+		}
+	}
+	return nil
+}
+
+func (s *scope) lookupCapName(name string) *capBinding {
+	for sc := s; sc != nil; sc = sc.parent {
+		if sc.capByName != nil {
+			if b, ok := sc.capByName[name]; ok {
+				return b
+			}
 		}
 	}
 	return nil
@@ -335,6 +377,7 @@ func (r *resolver) funcSig(m *Module, file string, outer *scope, d *ast.FuncDecl
 	fd := &FuncDecl{Name: d.Name, Module: m.Name, Pos: d.Pos, Release: d.Release, Contract: d.Contract, Extern: d.Extern, AST: d, OwnerParams: ownerParams, File: file}
 	r.checkBudget(file, d)
 	fd.TypeParams = r.typeParams(m, file, d.TypeParams, d.Name)
+	fd.ExplicitTypeParams = len(fd.TypeParams)
 	sc := outer.child()
 	for i, tp := range fd.TypeParams {
 		for _, op := range ownerParams {
@@ -426,6 +469,50 @@ func (r *resolver) funcSig(m *Module, file string, outer *scope, d *ast.FuncDecl
 			r.errorf("ACC_ESCAPE_RETURN", file, rt.Span(), "a closure cannot be returned")
 		}
 		fd.Ret = append(fd.Ret, t)
+	}
+	if len(d.Needs) > 0 {
+		if selfT != nil {
+			r.errorf("TYPE_MISMATCH", file, d.Needs[0].Pos, "interface method %s cannot declare a needs clause", d.Name)
+		} else {
+			seenCap := map[*CapDecl]bool{}
+			seenCapName := map[string]bool{}
+			for _, p := range fd.Params {
+				seenCapName[p.Name] = true
+			}
+			for _, ref := range d.Needs {
+				cd := r.lookupCap(m, file, ref)
+				if cd == nil {
+					continue
+				}
+				if seenCap[cd] || seenCapName[cd.Name] {
+					r.errorf("NAME_DUPLICATE", file, ref.Pos, "capability %s is already bound in %s", cd.Name, d.Name)
+					continue
+				}
+				seenCap[cd] = true
+				seenCapName[cd.Name] = true
+				tp := &TypeParamType{
+					Name:        "$cap_" + cd.Name,
+					Owner:       d.Name,
+					Constraints: []*Constraint{{Iface: cd.Iface}},
+				}
+				fd.TypeParams = append(fd.TypeParams, tp)
+				conv := ast.ConvView
+				if cd.Edit {
+					conv = ast.ConvEdit
+				}
+				accTy := &Access{Edit: cd.Edit, Elem: tp}
+				pd := &ParamDecl{
+					Name:    cd.Name,
+					Conv:    conv,
+					Type:    accTy,
+					Pos:     ref.Pos,
+					NamePos: ref.NamePos,
+				}
+				fd.Params = append(fd.Params, pd)
+				ft.Params = append(ft.Params, FuncParam{Conv: conv, Type: accTy})
+				fd.Needs = append(fd.Needs, cd)
+			}
+		}
 	}
 	ft.Ret = fd.Ret
 	fd.Type = ft

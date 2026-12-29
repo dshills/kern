@@ -50,6 +50,19 @@ func (f *fn) placeOf(st *flow, e ast.Expr, read bool) *place {
 		}
 		return &place{root: sym, perm: perm}
 	case *ast.FieldExpr:
+		if sym := f.c.info.CapFields[x]; sym != nil {
+			perm := ast.ConvEdit
+			if sym.Kind == resolve.SymAccess && sym.Conv == ast.ConvView || sym.Kind == resolve.SymParam && sym.Conv == ast.ConvView {
+				perm = ast.ConvView
+			}
+			if conv, captured := f.captureConv[sym]; captured && conv == ast.ConvView {
+				perm = ast.ConvView
+			}
+			if read {
+				f.checkReadable(st, sym, x.Pos, nil)
+			}
+			return &place{root: sym, perm: perm}
+		}
 		p := f.placeOf(st, x.X, false)
 		if p == nil {
 			return nil
@@ -410,6 +423,9 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 	var sourcePlace *place
 	var srcResult *result
 	args := x.Args
+	if len(info.ExtraArgs) > 0 {
+		args = append(append([]*ast.Arg(nil), x.Args...), info.ExtraArgs...)
+	}
 	params := info.Params
 	if info.Method {
 		recv := x.Fn.(*ast.FieldExpr).X

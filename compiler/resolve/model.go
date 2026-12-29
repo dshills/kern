@@ -79,15 +79,28 @@ type InterfaceDecl struct {
 	Order      []string
 }
 
+// CapDecl is a resolved `capability name: [edit] Iface` declaration.
+type CapDecl struct {
+	Name   string
+	Module string
+	Edit   bool
+	Iface  *InterfaceDecl
+	Pos    ast.Pos
+	File   string
+	AST    *ast.CapDecl
+}
+
 // FuncDecl is a resolved function, method or extern declaration.
 type FuncDecl struct {
-	Name        string
-	Module      string
-	Pos         ast.Pos
-	TypeParams  []*TypeParamType // own type params (not the impl's)
-	OwnerParams []*TypeParamType // enclosing impl/type params
-	Params      []*ParamDecl
-	Ret         []Type
+	Name               string
+	Module             string
+	Pos                ast.Pos
+	TypeParams         []*TypeParamType // own type params (user-written followed by synthetic capability params)
+	ExplicitTypeParams int              // count of user-written TypeParams before synthetic capability params
+	OwnerParams        []*TypeParamType // enclosing impl/type params
+	Params             []*ParamDecl
+	Needs              []*CapDecl // declared capabilities needed by this function (matched by trailing Params)
+	Ret                []Type
 	Release     string
 	Where       []*TypeParamType // where-clause bounds on the owner's type parameters, checked at each call
 	bodyParams  []*TypeParamType // the owner's parameters as the body sees them: with the where-clause bounds
@@ -145,6 +158,7 @@ type Module struct {
 	Name    string
 	Types   map[string]*TypeDecl
 	Ifaces  map[string]*InterfaceDecl
+	Caps    map[string]*CapDecl
 	Funcs   map[string]*FuncDecl
 	Consts  map[string]*ConstDecl
 	Globals map[string]*GlobalDecl
@@ -168,6 +182,7 @@ func newModule(name string) *Module {
 		Name:    name,
 		Types:   map[string]*TypeDecl{},
 		Ifaces:  map[string]*InterfaceDecl{},
+		Caps:    map[string]*CapDecl{},
 		Funcs:   map[string]*FuncDecl{},
 		Consts:  map[string]*ConstDecl{},
 		Globals: map[string]*GlobalDecl{},
@@ -265,6 +280,9 @@ type Info struct {
 	// (Rule 5.4.3, specs/two-phase-edit): the lowering begins their access
 	// after the other arguments are evaluated.
 	TwoPhase map[TwoPhaseArg]bool
+	// CapFields records qualified module-capability expressions (`time.clock`)
+	// that resolve to a capability parameter or provided local symbol.
+	CapFields map[*ast.FieldExpr]*Symbol
 }
 
 // TwoPhaseArg names one argument of a call.
@@ -281,6 +299,7 @@ func newInfo() *Info {
 		Drops: map[any][]*Symbol{}, OutFieldDrops: map[any]map[*Symbol][]string{}, AssignDrop: map[*ast.Assign]bool{}, OwnedSubject: map[any]bool{},
 		TypeNames: map[*ast.TypeName]*TypeDecl{}, IfaceNames: map[*ast.TypeName]*InterfaceDecl{},
 		CursorCalls: map[*ast.CallExpr]bool{}, CursorViews: map[*ast.With]bool{}, TwoPhase: map[TwoPhaseArg]bool{},
+		CapFields: map[*ast.FieldExpr]*Symbol{},
 	}
 }
 
@@ -291,6 +310,7 @@ type CallInfo struct {
 	TypeArgs    map[string]Type
 	Method      bool        // receiver is Args' implicit first argument (the FieldExpr.X)
 	Params      []FuncParam // instantiated parameter list (receiver first for methods)
+	ExtraArgs   []*ast.Arg  // implicit capability arguments appended after source Args
 	Ret         []Type
 	Release     bool
 	MultiAccess bool

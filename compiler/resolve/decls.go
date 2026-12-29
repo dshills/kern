@@ -467,6 +467,9 @@ func (r *resolver) collect(m *Module) {
 		for name, i := range r.core.Ifaces {
 			m.Ifaces[name] = i
 		}
+		for name, c := range r.core.Caps {
+			m.Caps[name] = c
+		}
 		for name, f := range r.core.Funcs {
 			m.Funcs[name] = f
 		}
@@ -475,7 +478,7 @@ func (r *resolver) collect(m *Module) {
 		file string
 		decl ast.Decl
 	}
-	var impls, funcs, consts, asserts []pending
+	var caps, impls, funcs, consts, asserts []pending
 	var globals []pending
 	for _, f := range m.Files {
 		for _, d := range f.Decls {
@@ -495,6 +498,8 @@ func (r *resolver) collect(m *Module) {
 					continue
 				}
 				m.Ifaces[d.Name] = &InterfaceDecl{Name: d.Name, Module: m.Name, Pos: d.Pos, Methods: map[string]*FuncDecl{}}
+			case *ast.CapDecl:
+				caps = append(caps, pending{f.Name, d})
 			case *ast.ImplDecl:
 				impls = append(impls, pending{f.Name, d})
 			case *ast.FuncDecl:
@@ -595,6 +600,17 @@ func (r *resolver) collect(m *Module) {
 				}
 			}
 		}
+	}
+	for _, p := range caps {
+		d := p.decl.(*ast.CapDecl)
+		if r.dup(m, p.file, d.Name, d.Pos) {
+			continue
+		}
+		id := r.lookupIface(m, p.file, d.Iface)
+		if id == nil {
+			continue
+		}
+		m.Caps[d.Name] = &CapDecl{Name: d.Name, Module: m.Name, Edit: d.Edit, Iface: id, Pos: d.Pos, File: p.file, AST: d}
 	}
 	for _, p := range funcs {
 		d := p.decl.(*ast.FuncDecl)
@@ -738,6 +754,10 @@ func (r *resolver) dup(m *Module, file, name string, pos ast.Pos) bool {
 		r.errorf("NAME_DUPLICATE", file, pos, "%s is already declared", name)
 		return true
 	}
+	if c, ok := m.Caps[name]; ok && c.Module == m.Name {
+		r.errorf("NAME_DUPLICATE", file, pos, "%s is already declared", name)
+		return true
+	}
 	if f, ok := m.Funcs[name]; ok && f.Module == m.Name {
 		r.errorf("NAME_DUPLICATE", file, pos, "%s is already declared", name)
 		return true
@@ -782,6 +802,34 @@ func (r *resolver) lookupIface(m *Module, file string, t *ast.TypeName) *Interfa
 	}
 	r.prog.Info.IfaceNames[t] = id
 	return id
+}
+
+// lookupCap resolves a capability reference (`clock` or `time.clock`),
+// checking module visibility.
+func (r *resolver) lookupCap(m *Module, file string, ref *ast.CapRef) *CapDecl {
+	mod := m
+	if ref.Pkg != "" {
+		im, ok := m.Imports[ref.Pkg]
+		if !ok {
+			r.errorf("NAME_UNRESOLVED", file, ref.Pos, "unknown module %s", ref.Pkg)
+			return nil
+		}
+		mod = im
+	}
+	cd, ok := mod.Caps[ref.Name]
+	if !ok {
+		if ref.Pkg != "" {
+			r.errorf("NAME_UNRESOLVED", file, ref.Pos, "unknown capability %s.%s", ref.Pkg, ref.Name)
+		} else {
+			r.errorf("NAME_UNRESOLVED", file, ref.Pos, "unknown capability %s", ref.Name)
+		}
+		return nil
+	}
+	if mod != m && !isExported(ref.Name) && !mod.Std {
+		r.errorf("NAME_PRIVATE", file, ref.Pos, "%s.%s is private to module %s", ref.Pkg, ref.Name, mod.Name)
+		return nil
+	}
+	return cd
 }
 
 func (r *resolver) typeParams(m *Module, file string, tps []*ast.TypeParam, owner string) []*TypeParamType {

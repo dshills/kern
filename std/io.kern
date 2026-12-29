@@ -1240,3 +1240,99 @@ impl LineBuf {
         return Ok(false)
     }
 }
+
+// Fs is a capability interface for byte-oriented file storage.
+interface Fs {
+    func read(view self, path: view[]u8) -> Result[Vec[u8], IoErr]
+    func write(edit self, path: view[]u8, data: view[]u8) -> Result[(), IoErr]
+    func exists(view self, path: view[]u8) -> bool
+    func remove(edit self, path: view[]u8) -> Result[(), IoErr]
+}
+
+// fs is the standard mutable filesystem capability.
+capability fs: edit Fs
+
+// HostFs delegates Fs operations to the host filesystem.
+struct HostFs { }
+
+impl HostFs {
+    func new() -> HostFs { return HostFs { } }
+}
+
+impl Fs for HostFs {
+    func read(view self, path: view[]u8) -> Result[Vec[u8], IoErr] { return read_file(path) }
+    func write(edit self, path: view[]u8, data: view[]u8) -> Result[(), IoErr] { return write_file(path, data) }
+    func exists(view self, path: view[]u8) -> bool { return exists(path) }
+    func remove(edit self, path: view[]u8) -> Result[(), IoErr] { return remove_file(path) }
+}
+
+// MemEntry is one path/content entry in a MemFs.
+struct MemEntry { path: Vec[u8]; data: Vec[u8] }
+
+// MemFs is a pure in-memory Fs implementation for deterministic testing
+// without host filesystem access.
+struct MemFs nocopy { entries: Vec[MemEntry] }
+
+impl MemFs {
+    func new() -> MemFs { return MemFs { entries: Vec[MemEntry].new() } }
+    func len(view self) -> usize { return self.entries.len() }
+    func find(view self, path: view[]u8) -> Option[usize] {
+        for i in 0usize..self.entries.len() {
+            if str.equal(self.entries.get(i).path.as_view(), path) {
+                return Some(i)
+            }
+        }
+        return None
+    }
+}
+
+impl Fs for MemFs {
+    func read(view self, path: view[]u8) -> Result[Vec[u8], IoErr] {
+        match self.find(path) {
+            Some(i) => {
+                copy_out := Vec[u8].new()
+                copy_out.extend(self.entries.get(i).data.as_view())
+                return Ok(copy_out)
+            }
+            None => return Err(NotFound)
+        }
+    }
+    func write(edit self, path: view[]u8, data: view[]u8) -> Result[(), IoErr] {
+        match self.find(path) {
+            Some(i) => {
+                with e := self.entries.at(i) {
+                    e.data.clear()
+                    e.data.extend(data)
+                }
+                return Ok(())
+            }
+            None => {
+                p := Vec[u8].new()
+                p.extend(path)
+                d := Vec[u8].new()
+                d.extend(data)
+                self.entries.push(MemEntry { path: p, data: d })
+                return Ok(())
+            }
+        }
+    }
+    func exists(view self, path: view[]u8) -> bool {
+        match self.find(path) {
+            Some(i) => return true
+            None => return false
+        }
+    }
+    func remove(edit self, path: view[]u8) -> Result[(), IoErr] {
+        match self.find(path) {
+            Some(i) => {
+                last := self.entries.len() - 1usize
+                if i < last {
+                    with s := self.entries.as_edit() { swap_at(s, i, last) }
+                }
+                dropped := self.entries.pop()
+                return Ok(())
+            }
+            None => return Err(NotFound)
+        }
+    }
+}

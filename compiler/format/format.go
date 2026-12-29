@@ -270,6 +270,16 @@ func (p *printer) decl(d ast.Decl) {
 		}
 		p.body(d.Pos, items, false)
 		p.afterItem(d.End)
+	case *ast.CapDecl:
+		p.beforeItem(d.Start, d.End)
+		p.w("capability ")
+		p.w(d.Name)
+		p.w(": ")
+		if d.Edit {
+			p.w("edit ")
+		}
+		p.typeName(d.Iface)
+		p.afterItem(d.End)
 	case *ast.ImplDecl:
 		p.beforeItem(d.Start, d.Start)
 		p.w("impl ")
@@ -501,6 +511,16 @@ func (p *printer) funcHeader(d *ast.FuncDecl) {
 	}
 	p.w(")")
 	p.ret(d.Ret)
+	if len(d.Needs) > 0 {
+		p.w(" needs { ")
+		for i, c := range d.Needs {
+			if i > 0 {
+				p.w(", ")
+			}
+			p.capRef(c)
+		}
+		p.w(" }")
+	}
 	p.where(d.Where)
 	if d.Release != "" {
 		p.w(" release ")
@@ -676,6 +696,8 @@ func stmtNeedsLines(s ast.Stmt) bool {
 		return stmtsNeedLines(s.Body.Stmts)
 	case *ast.Unsafe:
 		return stmtsNeedLines(s.Body.Stmts)
+	case *ast.Provide:
+		return stmtsNeedLines(s.Body.Stmts)
 	}
 	return false
 }
@@ -707,6 +729,8 @@ func (p *printer) headerEnd(s ast.Stmt) int {
 	case *ast.Match:
 		return s.Subject.Span().End
 	case *ast.Unsafe:
+		return s.Body.Start
+	case *ast.Provide:
 		return s.Body.Start
 	case *ast.Block:
 		return s.Start
@@ -799,6 +823,18 @@ func (p *printer) stmt(s ast.Stmt) {
 		p.w("continue")
 	case *ast.Unsafe:
 		p.w("unsafe ")
+		p.block(s.Body)
+	case *ast.Provide:
+		p.w("provide { ")
+		for i, b := range s.Binds {
+			if i > 0 {
+				p.w(", ")
+			}
+			p.capRef(b.Cap)
+			p.w(" = ")
+			p.expr(b.Value)
+		}
+		p.w(" } ")
 		p.block(s.Body)
 	case *ast.Block:
 		p.block(s)
@@ -1177,6 +1213,14 @@ func (p *printer) structLit(e *ast.StructLit) {
 		p.expr(f.Value)
 	}
 	p.w(" }")
+}
+
+func (p *printer) capRef(c *ast.CapRef) {
+	if c.Pkg != "" {
+		p.w(c.Pkg)
+		p.w(".")
+	}
+	p.w(c.Name)
 }
 
 // quote renders a string literal with the escapes the lexer understands.
