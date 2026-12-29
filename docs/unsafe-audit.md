@@ -42,7 +42,8 @@ Returning an access opened on raw memory (`ptr_view`, `ptr_edit`,
 rule (Rule 6.6); the resolver classifies these intrinsics as unsafe
 operations like every `ptr_*` function.
 
-86 functions, 90 unsafe blocks. Every block is exercised by `tests/run/containers.kern` (nested vectors,
+The table below covers 87 functions and 91 unsafe blocks. The fixtures
+include `tests/run/containers.kern` (nested vectors,
 pool and arena elements with destructors, `Box.into`, `copy` of a vector,
 `pop`, `clear`), `tests/run/vec_resize.kern`, `tests/run/vec_extend.kern`, `tests/run/pool_handles.kern`, `tests/run/hello.kern`,
 the in-place fixtures (`tests/run/{box,pool,arena}_*alloc_with*.kern`, `box_new_with*.kern`),
@@ -50,7 +51,7 @@ the allocator-generic fixtures (`tests/run/vecin_*.kern`, `tests/run/{arenain_po
 `tests/freestanding/try_alloc.kern`), the
 examples and the container benchmarks; the failure paths are the trap
 fixtures `tests/trap/{bounds,vacant,generation,identity,disjoint,oom}.kern`, the `_oom` fixtures
-of the `alloc_with` and `try_` forms (`testing.fail_next_alloc`)
+of the `alloc_with` and `try_` forms and `tests/trap/oom_vec_grow.kern` (`testing.fail_next_alloc`)
 (the span reported is the user-level call that entered the library, as the
 runtime's C containers reported it) and the `_fail` benchmark twins. The
 interpreter runs the same kern code over its byte-addressed heap, so the two
@@ -75,7 +76,8 @@ executions of every fixture compare the containers' behaviour directly.
 | `Box.at` | 1 | `ptr_addr`, `ptr_edit` | requires "p is null or addresses the live T owned by this Box" |
 | `Box.into` | 1 | `heap_free`, `ptr_addr`, `ptr_cast`, `ptr_take` | requires "p is null or addresses the live T owned by this Box; the Box is consumed" |
 | `Box.release` | 1 | `heap_free`, `ptr_addr`, `ptr_cast`, `ptr_take` | requires "p is null (after into) or addresses the live T owned by this Box" |
-| `Vec.reserve` | 1 | `heap_alloc`, `heap_realloc`, `ptr_cast` | requires "data addresses cap elements of which the first size are live" |
+| `ptr_vec_reserve` | 1 | `heap_alloc`, `heap_realloc`, `ptr_cast` | requires "n > cap and data is the allocation for cap elements when cap is nonzero" |
+| `Vec.reserve` | 1 | `ptr_vec_reserve` | requires "data addresses cap elements of which the first size are live" |
 | `Vec.push` | 1 | `ptr_offset`, `ptr_store` | requires "data addresses cap elements of which the first size are live" |
 | `Vec.pop` | 1 | `ptr_offset`, `ptr_take` | requires "data addresses cap elements of which the first size are live" |
 | `Vec.resize` | 3 | `heap_alloc_zeroed`, `ptr_cast`, `ptr_load`, `ptr_offset`, `ptr_store`, `ptr_take` | requires "data addresses cap elements of which the first size are live; an all-zero copy of x owns nothing" |
@@ -270,6 +272,7 @@ in summary:
 | `tests/ffi/{scalars,pointers}.kern` | imported `extern "C"` calls, raw buffer handed to C | "the C counterpart is linked", "p addresses n writable bytes owned by the caller" | the C side never frees; `c_sum` over the filled range is checked |
 | `tests/concurrency/race_raw_ptr.kern` | `unsafe assert Send for Slot`, racing `ptr_store` | "the data race is intentional" | the ThreadSanitizer run must report it (`tsan: race`) |
 | `tests/negative/interior_write_unsafe.kern` | write through a `view` of an `Interior` type in its module | invariant "hits is written only while lock is 1" | the twin without `unsafe` is `ASSIGN_IMMUTABLE` |
+| `tests/negative/vec_raw_reserve_ok.kern` | call the vector buffer growth helper directly | requires "p owns the allocation for four u64 elements" | the twin without `unsafe` is `UNSAFE_OP_OUTSIDE_UNSAFE` |
 | `tests/trap/sysalloc_*.kern`, `tests/freestanding/{double_free,realloc_freed}.kern` | `free` and `realloc` with a wrong size, a wrong alignment, twice, of an address that is not a block | "this fixture breaks the obligation on purpose" | the failure is the point: a debug build, the interpreter and the freestanding allocator trap `explicit` at the call (`specs/runtime` RF1, RJ2) |
 | `tests/run/mem_pages.kern`, `tests/negative/mem_map_unsafe_ok.kern` | `PageAllocator` used directly, `mem_map`/`mem_unmap` | "each block is used within its pages and freed once with its own size" | the interpreter traps `explicit` on a block that is not a live mapping |
 

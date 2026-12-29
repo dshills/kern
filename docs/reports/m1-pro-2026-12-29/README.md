@@ -134,3 +134,81 @@ together with the resize change (`split-sample`). Combining them gave no
 measurable advantage over the resize change alone. These figures measure
 the benchmark implementations. The compiler and standard library were
 unchanged in both follow-ups.
+
+## Vector follow-up
+
+The [24-round vector run](VECTOR.md) measured **1,081.6 million pushes/s**
+for kern, **978.6** for C and **525.5** for Rust. The paired kern/C ratio
+was **1.11×** (95% interval 1.10–1.11). Peak RSS was 42.0 MiB for kern
+and 41.9 MiB for C. Both targets passed. Round-start load was 1.43.
+The full suite above still reports the original vector implementation.
+
+Two changes worked together.
+
+- [Vec.reserve](../../../std/core.kern) now passes the buffer pointer and
+  capacities to a separate allocation helper by value. LLVM can keep the
+  vector's address, length and capacity in registers between reallocations.
+  The capacity policy, allocation checks and out-of-memory traps are unchanged.
+- [The benchmark](../../../bench/kern/vector/vector.kern) runs a loop of
+  ordinary single-element pushes up to the next timed push or round boundary.
+  This removes the countdown from each intervening push. Timing still starts
+  with an empty vector, includes all four sum passes and measures individual
+  pushes at the same indices. C still checks its sample condition per push.
+
+A [60-round comparison](vector.csv) isolated the changes. Each binary ran
+once as a warmup and then 12 times in each of five positions. Round-start
+load was 1.13–1.36. All 300 runs reported 20 million operations and checksum
+`599999970000000`. The median per-run p99 was 42 ns for every variant.
+
+| Variant | Mean Mops/s | Throughput relative to C (paired 95% interval) |
+| --- | ---: | ---: |
+| C (`c`) | 978.71 | 1.000× |
+| Original kern (`base`) | 812.13 | 0.830× (0.825–0.835) |
+| Library and inlining change only (`lib`) | 810.95 | 0.829× (0.824–0.834) |
+| Sampling change only (`sampler`) | 732.38 | 0.742× (0.717–0.768) |
+| Both changes (`final`) | 1,083.21 | 1.107× (1.099–1.114) |
+
+Together they raised throughput **33.4%** over the paired original
+(1.334×, 95% interval 1.325–1.342). Neither change alone improved the
+original benchmark. Separate instrumented debug and release builds on
+the M4 Pro verified all 20 million values and all 4,096 sampled push
+indices, from 0 through 19,991,790 in steps of 4,882.
+
+### How fast is the loop without latency sampling?
+
+In a [separate diagnostic](vector-plain.csv) we removed per-push timing
+from both original sources. The outer timer, pushes, growth, clears, sums
+and checksum stayed in place. This isolates the library change from the
+different sampling strategies. Over 48 balanced rounds at load 1.22–1.28,
+all 144 checksums matched. The zero latency columns mean no samples were taken.
+
+| Unsampled loop | Mean Mops/s | Throughput relative to C (paired 95% interval) |
+| --- | ---: | ---: |
+| C (`plainc`) | 1,133.86 | 1.000× |
+| Original kern (`plain`) | 784.91 | 0.689× (0.670–0.709) |
+| Revised kern (`plainlib`) | 1,108.14 | 0.977× (0.971–0.984) |
+
+The library change alone raised throughput **41.8%** in this loop (95%
+interval 37.8–46.0%). C still led by a small margin. The lead in the
+sampled benchmark depends on how each implementation collects latencies.
+
+### Reproducing the vector comparison
+
+The original compiler, library and vector sources came from `00f6ab0`
+and are identical in `a157101`. The revised builds use the changes to
+`std/core.kern` and `compiler/ir/ir.go` alongside this report. Cross the
+two compiler builds with the two versions of `bench/kern/vector/vector.kern`
+to reproduce the four kern variants. The C source is unchanged.
+Build C with `clang -O2` and kern with `kern build --opt=release`.
+For the unsampled diagnostic, omit the calls to `s.start` and `s.stop`
+in the original kern loop and the three lines calling `sampler_want`,
+`sampler_begin` and `sampler_end` in C.
+
+For the official comparison, run from the revised repository root with
+Apple Clang 21.0.0, Rust 1.99.0 and Go 1.27.5 on the M1 Pro.
+
+```bash
+out=$(mktemp -d)
+KERN_NO_RUNTIME_CACHE=1 go run ./bench/harness -only=vector -lang=c,rust,kern \
+  -runs=24 -max-load=3.5 -load-wait=3m -out="$out/VECTOR.md"
+```

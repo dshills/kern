@@ -514,5 +514,5 @@ func (*Unreachable) term() {}
 // wrappers around SystemAllocator and marking them cold alters codegen on
 // every allocation caller; see docs/reports/perf-review.md §4.7).
 var ColdLibrary = map[string]bool{
-	"Vec.grow": true, "Vec.reserve": true, "Pool.grow": true, "Arena.grow": true,
+	"core.ptr_vec_reserve": true, "Pool.grow": true, "Arena.grow": true,
 }

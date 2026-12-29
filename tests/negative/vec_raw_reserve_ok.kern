@@ -1,0 +1,8 @@
+//! phase: 3
+//! expect: accept
+//! twin: vec_raw_reserve
+module t
+contract { requires "p owns the allocation for four u64 elements" }
+func grow(p: RawPtr[u64]) -> RawPtr[u64] {
+    unsafe { return ptr_vec_reserve[u64](p, 4usize, 8usize) }
+}

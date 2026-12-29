@@ -1,0 +1,6 @@
+//! expect: reject UNSAFE_OP_OUTSIDE_UNSAFE rule=6.4
+//! twin: vec_raw_reserve_ok
+module t
+func grow(p: RawPtr[u64]) -> RawPtr[u64] {
+    return ptr_vec_reserve[u64](p, 4usize, 8usize)
+}

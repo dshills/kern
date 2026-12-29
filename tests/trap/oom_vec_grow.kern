@@ -1,0 +1,14 @@
+//! phase: 3
+//! expect: trap oom
+//! test-hooks: true
+// Filling the last spare slot must not allocate. The next push must
+// propagate the failed reallocation through the cold growth helper.
+module t
+func main() -> i32 {
+    v := Vec[u64].with_capacity(1usize)
+    testing.fail_next_alloc()
+    v.push(42u64)
+    print_u64(v.get(0usize)); println()
+    v.push(43u64)
+    return 0i32
+}

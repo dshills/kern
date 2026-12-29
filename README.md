@@ -263,6 +263,12 @@ standard library stayed the same. The average above excludes these reruns.
 | [Queue](docs/reports/m1-pro-2026-12-29/README.md#queue-follow-up) · time the same 4,096 pops with fewer counter writes | +32.5% | 1.224× (1.136–1.319) |
 | [Hash table](docs/reports/m1-pro-2026-12-29/README.md#hash-table-follow-up) · skip redundant growth checks during resize | +4.9% | 1.000× (0.991–1.009) |
 
+**How close is vector performance to C now?** In a separate
+[M1 Pro follow-up](docs/reports/m1-pro-2026-12-29/README.md#vector-follow-up),
+changing how `Vec` grows and how the benchmark samples pushes took kern
+from **83% to 111% of C's throughput**. With per-push timing removed from
+both programs, the library change alone took kern from **69% to 98%**.
+
 ### Other studies
 
 - On an M4 Pro, [all 13 workloads met the throughput target](docs/reports/quiet-host-2026-10-31.md)

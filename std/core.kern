@@ -472,6 +472,29 @@ impl Box[T] {
     destructor(edit self) { self.release() }
 }
 
+// Pass the allocation by value so a push loop can keep the vector header
+// in registers while the actual allocation stays out of line.
+contract { requires "n > cap and data is the allocation for cap elements when cap is nonzero" }
+func ptr_vec_reserve[T](data: RawPtr[T], cap: usize, n: usize) -> RawPtr[T] {
+    var bytes: usize = 0usize
+    match elems_bytes[T](n) {
+        Some(b) => bytes = b
+        None => trap_kind(oom)
+    }
+    unsafe {
+        if cap > 0usize {
+            var old: usize = 0usize
+            match elems_bytes[T](cap) {
+                Some(b) => old = b
+                None => trap_kind(unreachable)
+            }
+            return ptr_cast[T, u8](heap_realloc(ptr_cast[u8, T](data), old, bytes, align_of[T]()))
+        } else {
+            return ptr_cast[T, u8](heap_alloc(bytes, align_of[T]()))
+        }
+    }
+}
+
 struct Vec[T] nocopy { data: RawPtr[T]; size: usize; cap: usize }
 impl Vec[T] {
     func new() -> Vec[T] {
@@ -488,24 +511,8 @@ impl Vec[T] {
     contract { requires "data addresses cap elements of which the first size are live" }
     func reserve(edit self, n: usize) {
         if n <= self.cap { return }
-        var bytes: usize = 0usize
-        match elems_bytes[T](n) {
-            Some(b) => bytes = b
-            None => trap_kind(oom)
-        }
-        unsafe {
-            if self.cap > 0usize {
-                var old: usize = 0usize
-                match elems_bytes[T](self.cap) {
-                    Some(b) => old = b
-                    None => trap_kind(unreachable)
-                }
-                self.data = ptr_cast[T, u8](heap_realloc(ptr_cast[u8, T](self.data), old, bytes, align_of[T]()))
-            } else {
-                self.data = ptr_cast[T, u8](heap_alloc(bytes, align_of[T]()))
-            }
-            self.cap = n
-        }
+        unsafe { self.data = ptr_vec_reserve[T](self.data, self.cap, n) }
+        self.cap = n
     }
     // grow doubles the capacity (first_cap elements at first).
     func grow(edit self) {

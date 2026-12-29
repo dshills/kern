@@ -1348,3 +1348,32 @@ func main() -> i32 {
 		t.Fatalf("hot caller Table.insert must not be marked Cold")
 	}
 }
+
+// Passing the whole Vec to an out-of-line grow pins the header in memory
+// across pushes. Keep the allocation cold but inline the header updates.
+func TestVecPushGrowthByValue(t *testing.T) {
+	mod := runWith(t, `module app
+func main() -> i32 {
+    v := Vec[u64].new()
+    for i in 0u64..100u64 { v.push(i) }
+    print_u64(v.get(99usize))
+    return 0i32
+}
+`, ExecOptionsFor("release"))
+	push := mod.Func("Vec.push[T=u64]")
+	if push == nil {
+		t.Fatal("missing Vec.push")
+	}
+	found := false
+	for _, callee := range calls(push) {
+		switch baseName(callee) {
+		case "Vec.grow", "Vec.reserve":
+			t.Errorf("push still passes the vector header to %s", callee)
+		case "core.ptr_vec_reserve":
+			found = ir.ColdLibrary[baseName(callee)]
+		}
+	}
+	if !found {
+		t.Errorf("expected a cold buffer allocation call in push, got %v", calls(push))
+	}
+}
