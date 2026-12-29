@@ -410,12 +410,18 @@ func isLarge(t resolve.Type) bool {
 
 // copyTo copies size bytes between places.
 func (fe *fnEmit) copyTo(dst, src string, size int) {
+	if size == 0 {
+		return
+	}
 	fe.e.declare("llvm.memcpy.p0.p0.i64", "void (ptr, ptr, i64, i1)")
 	fe.emit("call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %s, i64 %d, i1 false)", dst, src, size)
 }
 
 // zeroTo clears size bytes at a place.
 func (fe *fnEmit) zeroTo(dst string, size int) {
+	if size == 0 {
+		return
+	}
 	fe.e.declare("llvm.memset.p0.i64", "void (ptr, i8, i64, i1)")
 	fe.emit("call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 %d, i1 false)", dst, size)
 }
@@ -763,7 +769,10 @@ func (e *emitter) function(f *ir.Func) {
 			// a captured access arrives through the environment
 			fmt.Fprintf(&fe.pstores, "  %%p%d.env = getelementptr %s, ptr %%env, i32 0, i32 %d\n  %%p%d = load %s, ptr %%p%d.env\n", i, e.envType(f), i, i, pt, i)
 			if fe.ssa.paramAddr[p] == "" {
-				fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
+				if isZeroSize(p.Type) {
+			continue
+		}
+		fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
 			}
 			continue
 		}
@@ -773,7 +782,10 @@ func (e *emitter) function(f *ir.Func) {
 				fmt.Fprintf(&fe.pstores, "  %%p%d.a = insertvalue { ptr, i64 } undef, ptr %%p%d.p, 0\n  %%p%d = insertvalue { ptr, i64 } %%p%d.a, i64 %%p%d.n, 1\n", i, i, i, i, i)
 			}
 			if fe.ssa.paramAddr[p] == "" {
-				fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
+				if isZeroSize(p.Type) {
+			continue
+		}
+		fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
 			}
 			continue
 		}
@@ -788,6 +800,9 @@ func (e *emitter) function(f *ir.Func) {
 			// passed in memory: copied from the caller's storage
 			e.declare("llvm.memcpy.p0.p0.i64", "void (ptr, ptr, i64, i1)")
 			fmt.Fprintf(&fe.pstores, "  call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %%p%d, i64 %d, i1 false)\n", fe.local(p), i, layout.Of(p.Type).Size)
+			continue
+		}
+		if isZeroSize(p.Type) {
 			continue
 		}
 		fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))

@@ -279,15 +279,18 @@ impl P {
             return s
         }
         if k == LBRACE { return self.parse_block() }
-        if k == IDENT && self.peek(1usize) == COLONEQ {
-            u := self.next()
-            v := self.next()
-            x := self.parse_expr()
-            self.stmt_end()
-            d := self.mk(N_SHORT, t.s, t.e)
-            self.setp(d, t.s, self.pend(x))
-            self.add(d, x)
-            return d
+        if k == IDENT {
+            if self.at_provide() { return self.parse_provide() }
+            if self.peek(1usize) == COLONEQ {
+                u := self.next()
+                v := self.next()
+                x := self.parse_expr()
+                self.stmt_end()
+                d := self.mk(N_SHORT, t.s, t.e)
+                self.setp(d, t.s, self.pend(x))
+                self.add(d, x)
+                return d
+            }
         }
         e := self.parse_expr()
         if self.accept(ASSIGN) {
@@ -439,5 +442,49 @@ impl P {
         self.add(s, th)
         self.add(s, el)
         return s
+    }
+
+    func at_provide(edit self) -> bool {
+        t := self.cur()
+        if t.k != IDENT || !self.tis(t, "provide") || self.peek(1usize) != LBRACE { return false }
+        k2 := self.peek(2usize)
+        if k2 == RBRACE || k2 == NL { return true }
+        if k2 == IDENT {
+            k3 := self.peek(3usize)
+            return k3 == ASSIGN || k3 == DOT
+        }
+        return false
+    }
+
+    // parse_provide parses `provide { cap = expr, ... } { body }`.
+    func parse_provide(edit self) -> usize {
+        t := self.next()
+        l := self.expect(LBRACE)
+        self.skip_nl()
+        binds := self.list()
+        while self.more(RBRACE) {
+            cr := self.parse_cap_ref()
+            a := self.expect(ASSIGN)
+            val := self.parse_expr()
+            b := self.mk(N_PBIND, 0usize, 0usize)
+            self.setp(b, self.pstart(cr), self.pend(val))
+            self.add(b, cr)
+            self.add(b, val)
+            self.add(binds, b)
+            if self.accept(COMMA) {
+                self.skip_nl()
+            } else if self.at(NL) || self.at(SEMI) {
+                self.skip_nl()
+            } else {
+                break
+            }
+        }
+        r := self.expect(RBRACE)
+        body := self.parse_block()
+        pr := self.mk(N_PROVIDE, 0usize, 0usize)
+        self.setp(pr, t.s, self.pend(body))
+        self.add(pr, binds)
+        self.add(pr, body)
+        return pr
     }
 }

@@ -148,6 +148,16 @@ func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 	return cur
 }
 
+// loadVal loads a value into dst from ptr, bypassing memory for zero-sized
+// types so LLVM never emits a 0-byte load.
+func (fe *fnEmit) loadVal(dst *ir.Value, ptr string) {
+	if isZeroSize(dst.Type) {
+		fe.vals[dst] = "zeroinitializer"
+		return
+	}
+	fe.loadFrom(fe.v(dst), dst.Type, ptr)
+}
+
 // loadFrom loads a value of type t from a pointer (bool: i8 -> i1).
 func (fe *fnEmit) loadFrom(dst string, t resolve.Type, ptr string) {
 	if resolve.IsBool(t) {
@@ -175,7 +185,7 @@ func (fe *fnEmit) storeTo(t resolve.Type, val, ptr string) {
 		fe.emit("store i8 %s, ptr %s", r, ptr)
 		return
 	}
-	if isUnit(t) {
+	if isZeroSize(t) {
 		return
 	}
 	fe.emit("store %s %s, ptr %s%s", fe.e.lty(t), val, ptr, fe.alignSuffix())
@@ -257,7 +267,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 			return
 		}
 		fe.align = p.align
-		fe.loadFrom(fe.v(i.Dst), i.Dst.Type, p.ptr)
+		fe.loadVal(i.Dst, p.ptr)
 		fe.align = 0
 	case *ir.Store:
 		if i.Place.Local != nil && len(i.Place.Path) == 0 && fe.ssa.localPromoted[i.Place.Local] {
@@ -303,7 +313,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 			return
 		}
 		fe.align = p.align
-		fe.loadFrom(fe.v(i.Dst), i.Dst.Type, p.ptr)
+		fe.loadVal(i.Dst, p.ptr)
 		fe.align = 0
 	case *ir.Drop:
 		if g := e.glueFor(i.Type); g != "null" {

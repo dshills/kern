@@ -14,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/backend/native"
+	"github.com/dshills/kern/compiler/parser"
 	"github.com/dshills/kern/compiler/source"
 )
 
@@ -62,15 +64,18 @@ type locRecord struct {
 	Span struct{ Start, End int }
 }
 
-// declSpan is the span of the declaration of function fn in src: from
-// `func fn` to the closing brace that ends it at the start of a line.
+// declSpan is the AST declaration span of function fn in src (including any
+// leading contract or budget block, matching ast.FuncDecl.Pos).
 func declSpan(src, fn string) (int, int) {
-	at := strings.Index(src, "func "+fn+"(")
-	end := strings.Index(src[at:], "\n}\n")
-	if end < 0 {
-		end = strings.Index(src[at:], "}\n") - 1
+	f, _ := parser.Parse(&source.File{Name: "test.kern", Bytes: []byte(src)})
+	if f != nil {
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Name == fn {
+				return fd.Start, fd.End
+			}
+		}
 	}
-	return at, at + end + 2
+	return -1, -1
 }
 
 // A native stack trap, or a fault in unsafe code, names the user function

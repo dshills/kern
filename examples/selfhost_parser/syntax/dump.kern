@@ -187,6 +187,15 @@ impl P {
             self.name(n, o)
             self.items(self.kid(n, 0usize), o)
             self.items(self.kid(n, 1usize), o)
+        } else if k == N_CAP {
+            self.open(n, "capability", o)
+            self.name(n, o)
+            self.flag_word(self.has(n, F_EDIT), o)
+            self.child(self.kid(n, 0usize), o)
+        } else if k == N_CAPREF {
+            self.open(n, "capref", o)
+            self.name2(n, o)
+            self.name(n, o)
         } else if k == N_IMPL {
             self.open(n, "impl", o)
             self.items(self.kid(n, 0usize), o)
@@ -226,6 +235,8 @@ impl P {
             self.items(self.kid(n, 1usize), o)
             self.items(self.kid(n, 2usize), o)
             self.items(self.kid(n, 3usize), o)
+            nds := self.kid(n, 8usize)
+            if nds != 0usize && self.nlen(nds) > 0usize { self.items(nds, o) }
             self.items(self.kid(n, 4usize), o)
             self.name2(n, o)
             self.child(self.kid(n, 5usize), o)
@@ -337,6 +348,14 @@ impl P {
         } else if k == N_UNSAFE {
             self.open(n, "unsafe", o)
             self.child(self.kid(n, 0usize), o)
+        } else if k == N_PBIND {
+            self.open(n, "pbind", o)
+            self.child(self.kid(n, 0usize), o)
+            self.child(self.kid(n, 1usize), o)
+        } else if k == N_PROVIDE {
+            self.open(n, "provide", o)
+            self.items(self.kid(n, 0usize), o)
+            self.child(self.kid(n, 1usize), o)
         } else if k == N_EXPR {
             self.open(n, "expr", o)
             self.child(self.kid(n, 0usize), o)

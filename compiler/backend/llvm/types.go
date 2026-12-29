@@ -174,6 +174,15 @@ func isUnit(t resolve.Type) bool {
 	return ok
 }
 
+// isZeroSize reports whether t occupies zero bytes in memory (unit, empty
+// structs, zero-length arrays, or aggregates of zero-sized fields). Emitting
+// an LLVM load or store of a 0-byte type triggers an AddressSanitizer bug at
+// -O0 (checking address - 1), so zero-sized reads yield zeroinitializer and
+// writes are no-ops.
+func isZeroSize(t resolve.Type) bool {
+	return isUnit(t) || layout.Of(t).Size == 0
+}
+
 // glueFor returns the symbol of the drop glue function `void(ptr)` for t,
 // emitting it once, or "null" when t needs no destruction.
 func (e *emitter) glueFor(t resolve.Type) string {

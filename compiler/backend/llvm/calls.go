@@ -496,7 +496,7 @@ func (fe *fnEmit) loadResult(dst *ir.Value, ptr string) {
 		fe.addrs[dst] = ptr
 		return
 	}
-	fe.loadFrom(fe.v(dst), dst.Type, ptr)
+	fe.loadVal(dst, ptr)
 }
 
 func (fe *fnEmit) rt(name, sig string, args string) string {
@@ -989,13 +989,17 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 			fe.loadLarge(d, fe.v(a[0]))
 			return
 		}
-		fe.loadFrom(fe.v(d), d.Type, fe.v(a[0]))
+		fe.loadVal(d, fe.v(a[0]))
 	case "ptr_store":
 		fe.storeValue(a[1], fe.v(a[0]))
 	case "ptr_load_volatile":
 		d := dst()
 		if isLarge(d.Type) {
 			fe.loadLarge(d, fe.v(a[0])) // an aggregate device read is a byte copy
+			return
+		}
+		if isZeroSize(d.Type) {
+			fe.vals[d] = "zeroinitializer"
 			return
 		}
 		if resolve.IsBool(d.Type) {
@@ -1009,6 +1013,9 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		t := a[1].Type
 		if isLarge(t) {
 			fe.storeValue(a[1], fe.v(a[0]))
+			return
+		}
+		if isZeroSize(t) {
 			return
 		}
 		if resolve.IsBool(t) {
@@ -1202,7 +1209,7 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 			}
 			return
 		}
-		fe.loadFrom(fe.v(dst()), dst().Type, fe.v(a[0]))
+		fe.loadVal(dst(), fe.v(a[0]))
 	// Shared / Mutex / Atomic
 	case "Shared.new":
 		setDst(fe.rt("kern_shared_new", "ptr (i64, ptr, ptr)", "i64 "+sz(a[0].Type)+", ptr "+fe.spill(a[0])+", ptr "+fe.loc(c.Pos)))
@@ -1462,6 +1469,8 @@ func (fe *fnEmit) spawn(c *ir.Call) {
 		case !isAccessType(a.Type) && isLarge(a.Type):
 			// in memory: the thread's own copy in the block
 			callArgs = append(callArgs, fmt.Sprintf("ptr %%ap%d", k))
+		case !isAccessType(a.Type) && isZeroSize(a.Type):
+			callArgs = append(callArgs, e.lty(a.Type)+" zeroinitializer")
 		default:
 			fmt.Fprintf(&tb, "  %%a%d = load %s, ptr %%ap%d\n", k, e.lty(a.Type), k)
 			callArgs = append(callArgs, e.lty(a.Type)+" %a"+fmt.Sprint(k))
@@ -1476,7 +1485,7 @@ func (fe *fnEmit) spawn(c *ir.Call) {
 		fmt.Fprintf(&tb, "  %%r = call %s %%fn(%s)\n  %%rp = getelementptr %s, ptr %%pk, i32 0, i32 1\n", e.lty(retType), strings.Join(callArgs, ", "), sty)
 		if resolve.IsBool(retType) {
 			fmt.Fprintf(&tb, "  %%rz = zext i1 %%r to i8\n  store i8 %%rz, ptr %%rp\n")
-		} else {
+		} else if !isZeroSize(retType) {
 			fmt.Fprintf(&tb, "  store %s %%r, ptr %%rp\n", e.lty(retType))
 		}
 	}

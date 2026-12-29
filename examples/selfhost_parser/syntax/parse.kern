@@ -305,10 +305,13 @@ impl P {
             return self.parse_const(N_GLOBAL, KW_THREAD_LOCAL)
         } else if k == KW_UNSAFE {
             if self.peek(1usize) == KW_ASSERT { return self.parse_assert() }
-        } else if k == IDENT && self.at_budget() {
-            f := self.parse_func(true)
-            if self.kid(f, 5usize) == 0usize { self.stmt_end() }
-            return f
+        } else if k == IDENT {
+            if self.tis(t0, "capability") { return self.parse_cap_decl() }
+            if self.at_budget() {
+                f := self.parse_func(true)
+                if self.kid(f, 5usize) == 0usize { self.stmt_end() }
+                return f
+            }
         }
         self.fail_found(t0, "expected declaration, found ")
         return 0usize
@@ -570,7 +573,8 @@ impl P {
     }
 
     // func kids: contract (or nil), type params, params, ret, where, body
-    // (or nil), extern ABI (or nil), budget (or nil); release in s2..e2
+    // (or nil), extern ABI (or nil), budget (or nil), needs (or nil); release
+    // in s2..e2
     func parse_func(edit self, with_body: bool) -> usize {
         var con: usize = 0usize
         if self.at(KW_CONTRACT) { con = self.parse_contract() }
@@ -589,7 +593,10 @@ impl P {
         tps := self.parse_tps()
         ps := self.parse_params()
         ret := self.parse_ret()
+        var nds: usize = 0usize
+        if self.at_needs() { nds = self.parse_needs() }
         wh := self.parse_where()
+        if nds == 0usize && self.at_needs() { nds = self.parse_needs() }
         if self.at(IDENT) && self.tis(self.tok(self.pos), "release") {
             u := self.next()
             r := self.expect(IDENT)
@@ -610,6 +617,7 @@ impl P {
         self.add(d, body)
         self.add(d, 0usize)
         self.add(d, bud)
+        self.add(d, nds)
         return d
     }
 
@@ -781,5 +789,57 @@ impl P {
         self.add(d, tn)
         self.add(d, wh)
         return d
+    }
+
+    // parse_cap_decl parses `capability name: [edit] Iface`.
+    func parse_cap_decl(edit self) -> usize {
+        t := self.next()
+        n := self.expect(IDENT)
+        c := self.expect(COLON)
+        ed := self.accept(KW_EDIT)
+        iface := self.parse_tname()
+        d := self.mk(N_CAP, n.s, n.e)
+        self.setp(d, t.s, self.pend(iface))
+        if ed { self.flag(d, F_EDIT) }
+        self.add(d, iface)
+        self.stmt_end()
+        return d
+    }
+
+    // parse_cap_ref parses `name` or `pkg.name`.
+    func parse_cap_ref(edit self) -> usize {
+        n := self.expect(IDENT)
+        r := self.mk(N_CAPREF, n.s, n.e)
+        self.setp(r, n.s, n.e)
+        if self.accept(DOT) {
+            m := self.expect(IDENT)
+            self.set2(r, n.s, n.e)
+            self.set1(r, m.s, m.e)
+            self.setpe(r, m.e)
+        }
+        return r
+    }
+
+    func at_needs(edit self) -> bool {
+        if !self.at(IDENT) { return false }
+        t := self.cur()
+        return self.tis(t, "needs") && self.peek(1usize) == LBRACE
+    }
+
+    // parse_needs parses `needs { cap1, cap2 }`.
+    func parse_needs(edit self) -> usize {
+        u := self.next()
+        l := self.expect(LBRACE)
+        self.skip_nl()
+        nds := self.list()
+        while self.more(RBRACE) {
+            cr := self.parse_cap_ref()
+            self.add(nds, cr)
+            self.skip_nl()
+            if !self.accept(COMMA) { break }
+            self.skip_nl()
+        }
+        r := self.expect(RBRACE)
+        return nds
     }
 }
