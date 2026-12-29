@@ -1,0 +1,5 @@
+Package {
+    name: "bench_packet_parser"
+    version: "0.1.0"
+    entry: "bench_packet_parser.main"
+}

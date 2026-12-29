@@ -1,0 +1,204 @@
+namespace bench_buffer_pool
+
+const N: u64 = 5000000u64
+const PAGES: u64 = 1024u64
+const FRAMES: u64 = 256u64
+const PAGE_SIZE: u64 = 4096u64
+const NONE32: u32 = 4294967295u32
+const NONE64: u64 = 18446744073709551615u64
+
+@overflow(wrap)
+fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+fn fail_mode() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("KERN_BENCH_FAIL") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+struct Sampler {
+    samples: Vec<u64>,
+    stride: u64,
+    t0: u64,
+}
+
+fn Sampler.new(ops: u64) -> Sampler {
+    let st: u64 = ops / 4096u64
+    let stride: u64 = if st == 0u64 { 1u64 } else { st }
+    Sampler { samples: Vec.with_capacity<u64>(4096u64), stride: stride, t0: 0u64 }
+}
+
+fn Sampler.want(s: Sampler, i: u64) -> bool {
+    (i % s.stride) == 0u64 && s.samples.len() < 4096u64
+}
+
+fn Sampler.begin(mut s: Sampler) {
+    s.t0 = std.perf.now_ns()
+}
+
+fn Sampler.end(mut s: Sampler) {
+    s.samples.push(std.perf.now_ns() - s.t0)
+}
+
+fn Sampler.report_line(mut s: Sampler, ops: u64, ns: u64, checksum: u64, has_fail: bool, failures: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let n: u64 = s.samples.len()
+    if n > 0u64 {
+        s.samples.sort()
+        p50 = s.samples[n / 2u64]
+        p99 = s.samples[(n * 99u64) / 100u64]
+    }
+    if has_fail {
+        std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum failures=$failures\n")?
+    } else {
+        std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum\n")?
+    }
+}
+
+@derive(Copy)
+struct FrameMeta {
+    page: u64,
+    last: u64,
+    pins: u32,
+    dirty: bool,
+}
+
+struct Pool {
+    frame_data: std.bytes.Bytes,
+    meta: Vec<FrameMeta>,
+    table: Vec<u32>,
+    tick: u64,
+    evictions: u64,
+    store: std.bytes.Bytes,
+}
+
+fn Pool.new() -> Pool {
+    let store = std.bytes.Bytes.with_capacity(PAGES * PAGE_SIZE)
+    let zeros: Vec<u8> = Vec.filled<u8>(PAGE_SIZE, 0u8)
+    for p in 0u64..PAGES {
+        let base: u64 = p * PAGE_SIZE
+        store.push_bytes(zeros.view_of())
+        store.put_u64_le(base, p)
+    }
+    let frame_data = std.bytes.Bytes.with_capacity(FRAMES * PAGE_SIZE)
+    for _ in 0u64..FRAMES {
+        frame_data.push_bytes(zeros.view_of())
+    }
+    let empty_meta = FrameMeta { page: NONE64, last: 0u64, pins: 0u32, dirty: false }
+    Pool {
+        frame_data: move frame_data,
+        meta: Vec.filled<FrameMeta>(FRAMES, empty_meta),
+        table: Vec.filled<u32>(PAGES, NONE32),
+        tick: 0u64,
+        evictions: 0u64,
+        store: move store,
+    }
+}
+
+fn Pool.pin(mut pool: Pool, p: u64) -> Option<u64> {
+    let f: u32 = pool.table[p]
+    if f != NONE32 {
+        let fi: u64 = f.to_u64()
+        pool.meta[fi].pins = pool.meta[fi].pins + 1u32
+        return .Some(fi)
+    }
+    let victim: u64 = NONE64
+    let best: u64 = NONE64
+    for i in 0u64..FRAMES {
+        if pool.meta[i].pins == 0u32 && pool.meta[i].last < best {
+            best = pool.meta[i].last
+            victim = i
+        }
+    }
+    if victim == NONE64 {
+        return .None
+    }
+    let old_page: u64 = pool.meta[victim].page
+    if old_page != NONE64 {
+        pool.table[old_page] = NONE32
+        if pool.meta[victim].dirty {
+            pool.store.copy_from_slice(old_page * PAGE_SIZE, pool.frame_data.view_of(), victim * PAGE_SIZE, PAGE_SIZE)
+        }
+        pool.meta[victim].dirty = false
+        pool.evictions = pool.evictions + 1u64
+    }
+    pool.frame_data.copy_from_slice(victim * PAGE_SIZE, pool.store.view_of(), p * PAGE_SIZE, PAGE_SIZE)
+    pool.meta[victim].page = p
+    pool.meta[victim].pins = 1u32
+    pool.table[p] = victim.to_u32()
+    .Some(victim)
+}
+
+fn Pool.unpin(mut pool: Pool, f: u64) {
+    pool.tick = pool.tick + 1u64
+    pool.meta[f].pins = pool.meta[f].pins - 1u32
+    pool.meta[f].last = pool.tick
+}
+
+fn Pool.flush(mut pool: Pool) {
+    for i in 0u64..FRAMES {
+        let pg: u64 = pool.meta[i].page
+        if pg != NONE64 && pool.meta[i].dirty {
+            pool.store.copy_from_slice(pg * PAGE_SIZE, pool.frame_data.view_of(), i * PAGE_SIZE, PAGE_SIZE)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let is_fail: bool = fail_mode()
+    let pool = Pool.new()
+    if is_fail {
+        for p in 0u64..FRAMES {
+            match pool.pin(p) {
+                .Some(f) => { assert f == p },
+                .None => { assert false },
+            }
+        }
+    }
+    let s = Sampler.new(N)
+    let checksum: u64 = 0u64
+    let failures: u64 = 0u64
+    let x: u64 = 42u64
+
+    let start: u64 = std.perf.now_ns()
+    for i in 0u64..N {
+        x = lcg_next(x)
+        let p: u64 = if (x >> 56u64) < 224u64 { (x >> 32u64) & 127u64 } else { (x >> 32u64) & 1023u64 }
+        let w: bool = s.want(i)
+        if w {
+            s.begin()
+        }
+        let r: Option<u64> = pool.pin(p)
+        if r is .Some(f) {
+            let base: u64 = f * PAGE_SIZE
+            let fv: [u8] = pool.frame_data.view_of()
+            assert std.bytes.load_u64_le(fv, base) == p
+            let c: u64 = std.bytes.load_u64_le(fv, base + 8u64) + 1u64
+            pool.frame_data.put_u64_le(base + 8u64, c)
+            pool.meta[f].dirty = true
+            pool.unpin(f)
+        }
+        if w {
+            s.end()
+        }
+        match r {
+            .Some(f) => { checksum = checksum + (p | (f << 16u64)) },
+            .None => { failures = failures + 1u64 },
+        }
+    }
+    let ns: u64 = std.perf.now_ns() - start
+
+    pool.flush()
+    let sv: [u8] = pool.store.view_of()
+    for p in 0u64..PAGES {
+        checksum = checksum + std.bytes.load_u64_le(sv, p * PAGE_SIZE + 8u64) * (p + 1u64)
+    }
+    checksum = checksum + pool.evictions
+    assert is_fail || failures == 0u64
+    s.report_line(N, ns, checksum, is_fail, failures)?
+}

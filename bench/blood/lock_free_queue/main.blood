@@ -1,0 +1,208 @@
+namespace bench_lock_free_queue
+
+const N: u64 = 8000000u64
+const CAP: u64 = 4096u64
+const B: u64 = 64u64
+const FNV: u64 = 1099511628211u64
+const FAIL_PREFIX: u64 = 5120u64
+
+@overflow(wrap)
+fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+fn fail_mode() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("KERN_BENCH_FAIL") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+struct Sampler {
+    samples: Vec<u64>,
+    stride: u64,
+    t0: u64,
+}
+
+fn Sampler.new(ops: u64) -> Sampler {
+    let st: u64 = ops / 4096u64
+    let stride: u64 = if st == 0u64 { 1u64 } else { st }
+    Sampler { samples: Vec.with_capacity<u64>(4096u64), stride: stride, t0: 0u64 }
+}
+
+fn Sampler.want(s: Sampler, i: u64) -> bool {
+    (i % s.stride) == 0u64 && s.samples.len() < 4096u64
+}
+
+fn Sampler.begin(mut s: Sampler) {
+    s.t0 = std.perf.now_ns()
+}
+
+fn Sampler.end(mut s: Sampler) {
+    s.samples.push(std.perf.now_ns() - s.t0)
+}
+
+fn Sampler.report_line(mut s: Sampler, ops: u64, ns: u64, checksum: u64, has_fail: bool, failures: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let n: u64 = s.samples.len()
+    if n > 0u64 {
+        s.samples.sort()
+        p50 = s.samples[n / 2u64]
+        p99 = s.samples[(n * 99u64) / 100u64]
+    }
+    if has_fail {
+        std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum failures=$failures\n")?
+    } else {
+        std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum\n")?
+    }
+}
+
+struct Side {
+    pos: u64,
+    cache: u64,
+}
+
+struct Spsc {
+    slots: Vec<std.sync.Atomic<u64>>,
+    head: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    tail: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    go: std.sync.CachePadded<std.sync.Atomic<bool>>,
+    expected: std.sync.Atomic<u64>,
+}
+
+fn Spsc.new() -> Spsc {
+    let slots: Vec<std.sync.Atomic<u64>> = Vec.with_capacity<std.sync.Atomic<u64>>(CAP)
+    for _ in 0u64..CAP {
+        slots.push(std.sync.Atomic.new<u64>(0u64))
+    }
+    Spsc {
+        slots: move slots,
+        head: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        tail: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        go: std.sync.CachePadded.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false)),
+        expected: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+@overflow(wrap)
+fn Spsc.push(q: Spsc, mut p: Side, v: u64) -> bool {
+    if p.pos - p.cache == CAP {
+        p.cache = q.head.value.load(std.sync.Ordering.Acquire)
+        if p.pos - p.cache == CAP {
+            return false
+        }
+    }
+    q.slots[p.pos & (CAP - 1u64)].store(v, std.sync.Ordering.Relaxed)
+    p.pos = p.pos + 1u64
+    if (p.pos & (B - 1u64)) == 0u64 {
+        q.tail.value.store(p.pos, std.sync.Ordering.Release)
+    }
+    true
+}
+
+fn Spsc.publish_tail(q: Spsc, p: Side) {
+    q.tail.value.store(p.pos, std.sync.Ordering.Release)
+}
+
+@overflow(wrap)
+fn Spsc.pop(q: Spsc, mut c: Side) -> Option<u64> {
+    if c.pos == c.cache {
+        c.cache = q.tail.value.load(std.sync.Ordering.Acquire)
+        if c.pos == c.cache {
+            return .None
+        }
+    }
+    let v: u64 = q.slots[c.pos & (CAP - 1u64)].load(std.sync.Ordering.Relaxed)
+    c.pos = c.pos + 1u64
+    if (c.pos & (B - 1u64)) == 0u64 {
+        q.head.value.store(c.pos, std.sync.Ordering.Release)
+    }
+    .Some(v)
+}
+
+fn Spsc.publish_head(q: Spsc, c: Side) {
+    q.head.value.store(c.pos, std.sync.Ordering.Release)
+}
+
+@overflow(wrap)
+fn consumer(q: Spsc) -> (u64, u64, Sampler) {
+    while !q.go.value.load(std.sync.Ordering.Acquire) {
+    }
+    let expected: u64 = q.expected.load(std.sync.Ordering.Relaxed)
+    let samp = Sampler.new(N)
+    let cs: u64 = 0u64
+    let c = Side { pos: 0u64, cache: 0u64 }
+    for i in 0u64..expected {
+        let w: bool = samp.want(i)
+        if w {
+            samp.begin()
+        }
+        let v: u64 = 0u64
+        while true {
+            match q.pop(mut c) {
+                .Some(val) => {
+                    v = val
+                    break
+                },
+                .None => {
+                    q.publish_head(c)
+                },
+            }
+        }
+        if w {
+            samp.end()
+        }
+        cs = (cs ^ v) * FNV
+    }
+    q.publish_head(c)
+    (cs, expected, move samp)
+}
+
+@overflow(wrap)
+fn run_spsc(is_fail: bool) -> (u64, u64, u64, Sampler) needs { std.tasks.Tasks } {
+    let q = Spsc.new()
+    let x: u64 = 42u64
+    let p = Side { pos: 0u64, cache: 0u64 }
+    let failures: u64 = 0u64
+    let first: u64 = 0u64
+
+    let start: u64 = std.perf.now_ns()
+    let cres = scope {
+        let h = fork { consumer(q) }
+        if is_fail {
+            for _ in 0u64..FAIL_PREFIX {
+                x = lcg_next(x)
+                if !q.push(mut p, x) {
+                    failures = failures + 1u64
+                }
+            }
+            q.publish_tail(p)
+            first = FAIL_PREFIX
+        }
+        q.expected.store(N - failures, std.sync.Ordering.Relaxed)
+        q.go.value.store(true, std.sync.Ordering.Release)
+        for _ in first..N {
+            x = lcg_next(x)
+            while !q.push(mut p, x) {
+                q.publish_tail(p)
+            }
+        }
+        q.publish_tail(p)
+        std.tasks.Task.join_ok(move h)
+    }
+    let ns: u64 = std.perf.now_ns() - start
+
+    assert cres.1 == N - failures
+    assert !is_fail || failures == FAIL_PREFIX - CAP
+    (ns, cres.0 + cres.1, failures, move cres.2)
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let is_fail: bool = fail_mode()
+    let res = provide { std.tasks.PoolTasks } {
+        run_spsc(is_fail)
+    }
+    let samp = move res.3
+    samp.report_line(N, res.0, res.1, is_fail, res.2)?
+}

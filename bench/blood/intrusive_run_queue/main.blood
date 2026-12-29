@@ -1,0 +1,154 @@
+namespace bench_intrusive_run_queue
+
+const N: u64 = 10000000u64
+const TASKS: u64 = 1024u64
+const NONE: u32 = 4294967295u32
+
+@overflow(wrap)
+fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+struct Sampler {
+    samples: Vec<u64>,
+    stride: u64,
+    t0: u64,
+}
+
+fn Sampler.new(ops: u64) -> Sampler {
+    let st: u64 = ops / 4096u64
+    let stride: u64 = if st == 0u64 { 1u64 } else { st }
+    Sampler { samples: Vec.with_capacity<u64>(4096u64), stride: stride, t0: 0u64 }
+}
+
+fn Sampler.want(s: Sampler, i: u64) -> bool {
+    (i % s.stride) == 0u64 && s.samples.len() < 4096u64
+}
+
+fn Sampler.begin(mut s: Sampler) {
+    s.t0 = std.perf.now_ns()
+}
+
+fn Sampler.end(mut s: Sampler) {
+    s.samples.push(std.perf.now_ns() - s.t0)
+}
+
+fn Sampler.report(mut s: Sampler, ops: u64, ns: u64, checksum: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let n: u64 = s.samples.len()
+    if n > 0u64 {
+        s.samples.sort()
+        p50 = s.samples[n / 2u64]
+        p99 = s.samples[(n * 99u64) / 100u64]
+    }
+    std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum\n")?
+}
+
+@derive(Copy)
+struct TaskNode {
+    next: u32,
+    prev: u32,
+    prio: u64,
+    id: u32,
+}
+
+struct RunQueue {
+    tasks: Vec<TaskNode>,
+    head: u32,
+    tail: u32,
+    len: u64,
+}
+
+fn RunQueue.pop(mut q: RunQueue) -> u32 {
+    let t: u32 = q.head
+    if t == NONE {
+        return NONE
+    }
+    let ti: u64 = t.to_u64()
+    let nx: u32 = q.tasks[ti].next
+    q.head = nx
+    if nx == NONE {
+        q.tail = NONE
+    } else {
+        q.tasks[nx.to_u64()].prev = NONE
+    }
+    q.tasks[ti].next = NONE
+    q.tasks[ti].prev = NONE
+    q.len = q.len - 1u64
+    t
+}
+
+fn RunQueue.insert(mut q: RunQueue, t: u32) {
+    let ti: u64 = t.to_u64()
+    let prio: u64 = q.tasks[ti].prio
+    let p: u32 = q.tail
+    while p != NONE && q.tasks[p.to_u64()].prio > prio {
+        p = q.tasks[p.to_u64()].prev
+    }
+    q.tasks[ti].prev = p
+    let nx: u32 = NONE
+    if p == NONE {
+        nx = q.head
+        q.head = t
+    } else {
+        nx = q.tasks[p.to_u64()].next
+        q.tasks[p.to_u64()].next = t
+    }
+    q.tasks[ti].next = nx
+    if nx == NONE {
+        q.tail = t
+    } else {
+        q.tasks[nx.to_u64()].prev = t
+    }
+    q.len = q.len + 1u64
+}
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tasks: Vec<TaskNode> = Vec.with_capacity<TaskNode>(TASKS)
+    for i in 0u64..TASKS {
+        tasks.push(TaskNode { next: NONE, prev: NONE, prio: i, id: i.to_u32() })
+    }
+    let q = RunQueue { tasks: move tasks, head: NONE, tail: NONE, len: 0u64 }
+    for i in 0u64..TASKS {
+        q.insert(i.to_u32())
+    }
+    let s = Sampler.new(N)
+    let checksum: u64 = 0u64
+    let x: u64 = 42u64
+
+    let start: u64 = std.perf.now_ns()
+    for i in 0u64..N {
+        x = lcg_next(x)
+        let delta: u64 = 1024u64 + (x >> 58u64)
+        let w: bool = s.want(i)
+        if w {
+            s.begin()
+        }
+        let t: u32 = q.pop()
+        assert t != NONE
+        let ti: u64 = t.to_u64()
+        let np: u64 = q.tasks[ti].prio + delta
+        q.tasks[ti].prio = np
+        let id: u32 = q.tasks[ti].id
+        q.insert(t)
+        if w {
+            s.end()
+        }
+        checksum = checksum + (id.to_u64() ^ np)
+    }
+    let ns: u64 = std.perf.now_ns() - start
+
+    assert q.len == TASKS
+    let k: u64 = 0u64
+    let cur: u32 = q.head
+    while cur != NONE {
+        let ci: u64 = cur.to_u64()
+        checksum = checksum + (k + 1u64) * (q.tasks[ci].id.to_u64() + 1u64)
+        k = k + 1u64
+        cur = q.tasks[ci].next
+    }
+    assert k == TASKS
+    s.report(N, ns, checksum)?
+}

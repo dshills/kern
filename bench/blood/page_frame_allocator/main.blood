@@ -1,0 +1,169 @@
+namespace bench_page_frame_allocator
+
+const N: u64 = 10000000u64
+const NFRAMES: u32 = 65536u32
+const WORDS: u64 = 1024u64
+const MAX_HELD: u64 = 4096u64
+const FNV: u64 = 1099511628211u64
+const ALL_ONES: u64 = 18446744073709551615u64
+
+@overflow(wrap)
+fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+fn fail_mode() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("KERN_BENCH_FAIL") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+struct Sampler {
+    samples: Vec<u64>,
+    stride: u64,
+    t0: u64,
+}
+
+fn Sampler.new(ops: u64) -> Sampler {
+    let st: u64 = ops / 4096u64
+    let stride: u64 = if st == 0u64 { 1u64 } else { st }
+    Sampler { samples: Vec.with_capacity<u64>(4096u64), stride: stride, t0: 0u64 }
+}
+
+fn Sampler.want(s: Sampler, i: u64) -> bool {
+    (i % s.stride) == 0u64 && s.samples.len() < 4096u64
+}
+
+fn Sampler.begin(mut s: Sampler) {
+    s.t0 = std.perf.now_ns()
+}
+
+fn Sampler.end(mut s: Sampler) {
+    s.samples.push(std.perf.now_ns() - s.t0)
+}
+
+fn Sampler.report_line(mut s: Sampler, ops: u64, ns: u64, checksum: u64, has_fail: bool, failures: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let n: u64 = s.samples.len()
+    if n > 0u64 {
+        s.samples.sort()
+        p50 = s.samples[n / 2u64]
+        p99 = s.samples[(n * 99u64) / 100u64]
+    }
+    if has_fail {
+        std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum failures=$failures\n")?
+    } else {
+        std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum\n")?
+    }
+}
+
+struct FrameAlloc {
+    bits: Vec<u64>,
+    free_count: u64,
+    hint: u64,
+}
+
+fn FrameAlloc.new() -> FrameAlloc {
+    FrameAlloc {
+        bits: Vec.filled<u64>(WORDS, ALL_ONES),
+        free_count: 65536u64,
+        hint: 0u64,
+    }
+}
+
+@overflow(wrap)
+fn FrameAlloc.alloc(mut a: FrameAlloc) -> Option<u32> {
+    if a.free_count == 0u64 {
+        return .None
+    }
+    let w: u64 = a.hint
+    for _ in 0u64..WORDS {
+        let word: u64 = a.bits[w]
+        if word != 0u64 {
+            let bit: u64 = std.u64.trailing_zeros(word)
+            a.bits[w] = word & (word - 1u64)
+            a.free_count = a.free_count - 1u64
+            a.hint = w
+            return .Some((w * 64u64 + bit).to_u32())
+        }
+        w = (w + 1u64) & (WORDS - 1u64)
+    }
+    assert false
+    .None
+}
+
+@overflow(wrap)
+fn FrameAlloc.free(mut a: FrameAlloc, f: u32) -> bool {
+    if f >= NFRAMES {
+        return false
+    }
+    let fu: u64 = f.to_u64()
+    let w: u64 = fu >> 6u64
+    let m: u64 = 1u64 << (fu & 63u64)
+    if (a.bits[w] & m) != 0u64 {
+        return false
+    }
+    a.bits[w] = a.bits[w] | m
+    a.free_count = a.free_count + 1u64
+    if w < a.hint {
+        a.hint = w
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let is_fail: bool = fail_mode()
+    let a = FrameAlloc.new()
+    if is_fail {
+        for w in 16u64..WORDS {
+            a.bits[w] = 0u64
+        }
+        a.free_count = 1024u64
+    }
+    let held: Vec<u32> = Vec.filled<u32>(MAX_HELD, 0u32)
+    let hhead: u64 = 0u64
+    let hlen: u64 = 0u64
+    let s = Sampler.new(N)
+    let checksum: u64 = 0u64
+    let failures: u64 = 0u64
+    let x: u64 = 42u64
+
+    let start: u64 = std.perf.now_ns()
+    for i in 0u64..N {
+        x = lcg_next(x)
+        let do_alloc: bool = hlen == 0u64 || ((x >> 63u64) == 0u64 && hlen < MAX_HELD)
+        let w: bool = s.want(i)
+        if w {
+            s.begin()
+        }
+        if do_alloc {
+            match a.alloc() {
+                .Some(f) => {
+                    held[(hhead + hlen) & (MAX_HELD - 1u64)] = f
+                    hlen = hlen + 1u64
+                    checksum = (checksum ^ f.to_u64()) * FNV
+                },
+                .None => {
+                    failures = failures + 1u64
+                },
+            }
+        } else {
+            let f: u32 = held[hhead]
+            hhead = (hhead + 1u64) & (MAX_HELD - 1u64)
+            hlen = hlen - 1u64
+            assert a.free(f)
+            checksum = (checksum ^ (f.to_u64() | (1u64 << 32u64))) * FNV
+        }
+        if w {
+            s.end()
+        }
+    }
+    let ns: u64 = std.perf.now_ns() - start
+
+    checksum = checksum + a.free_count
+    assert is_fail || failures == 0u64
+    s.report_line(N, ns, checksum, is_fail, failures)?
+}

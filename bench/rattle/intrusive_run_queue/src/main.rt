@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+//! intrusive_run_queue: 1024 tasks in an array; each task embeds next/prev
+//! links (raw pointers), a u64 prio and a u32 id. At the start task i has id
+//! i, prio i and the queue links them in index order (head = task 0), so the
+//! queue is non-decreasing in prio from head to tail. N=10,000,000 ops; op i
+//! pops the head, adds 1024 + (x >> 58) to its prio (x from the LCG), and
+//! re-inserts it by walking prev from the tail while the node's prio is
+//! greater than the new prio, inserting after the node found (at the head
+//! when none). Per op cs += id XOR new prio (wrapping). After the loop the
+//! queue is walked from the head with position k = 0, 1, ...:
+//! cs += (k+1) * (id+1).
+//!
+//! The links are raw pointers into a boxed slice that is never moved or
+//! dropped while the queue is in use; every dereference is inside one of the
+//! four keyword blocks below (pop, insert, the priority bump, the final
+//! walk), the intrusive form of docs/workloads.
+mod bench {
+    use std::time::Instant;
+
+    pub const MAX_SAMPLES: usize = 4096;
+    pub const LCG_SEED: u64 = 42;
+
+    /// The 64-bit LCG shared by all implementations: x = x*a + c, seed 42.
+    pub struct Lcg(pub u64);
+
+    impl Lcg {
+        pub fn new() -> Lcg {
+            Lcg(LCG_SEED)
+        }
+        #[inline]
+        pub fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+    }
+
+    pub struct Sampler {
+        samples: Vec<u64>,
+        stride: u64,
+        t0: Instant,
+    }
+
+    impl Sampler {
+        pub fn new(ops: u64) -> Sampler {
+            let stride = (ops / MAX_SAMPLES as u64).max(1);
+            Sampler { samples: Vec::with_capacity(MAX_SAMPLES), stride, t0: Instant::now() }
+        }
+        /// want reports whether operation i is a sampled one.
+        #[inline]
+        pub fn want(&self, i: u64) -> bool {
+            i % self.stride == 0 && self.samples.len() < MAX_SAMPLES
+        }
+        #[inline]
+        pub fn begin(&mut self) {
+            self.t0 = Instant::now();
+        }
+        #[inline]
+        pub fn end(&mut self) {
+            self.samples.push(self.t0.elapsed().as_nanos() as u64);
+        }
+        fn line(&mut self, ops: u64, ns: u64, checksum: u64) -> String {
+            let (mut p50, mut p99) = (0, 0);
+            if !self.samples.is_empty() {
+                self.samples.sort_unstable();
+                let n = self.samples.len();
+                p50 = self.samples[n / 2];
+                p99 = self.samples[n * 99 / 100];
+            }
+            format!("ops={} ns={} p50={} p99={} checksum={}", ops, ns, p50, p99, checksum)
+        }
+        pub fn report(&mut self, ops: u64, ns: u64, checksum: u64) {
+            println!("{}", self.line(ops, ns, checksum));
+        }
+        /// report_failures prints the protocol line with the ` failures=<N>`
+        /// field that failure-path runs (KERN_BENCH_FAIL=1) add.
+        pub fn report_failures(&mut self, ops: u64, ns: u64, checksum: u64, failures: u64) {
+            println!("{} failures={}", self.line(ops, ns, checksum), failures);
+        }
+    }
+
+    /// fail_mode reports whether KERN_BENCH_FAIL=1 is set (PROTOCOL.md
+    /// failure-path run).
+    pub fn fail_mode() -> bool {
+        std::env::var("KERN_BENCH_FAIL").map(|v| v == "1").unwrap_or(false)
+    }
+}
+
+
+use bench::{Lcg, Sampler};
+use std::ptr;
+use std::time::Instant;
+
+const N: u64 = 10_000_000;
+const TASKS: usize = 1024;
+
+struct Task {
+    next: *mut Task,
+    prev: *mut Task,
+    prio: u64,
+    id: u32,
+}
+
+struct RunQueue {
+    head: *mut Task,
+    tail: *mut Task,
+    len: usize,
+}
+
+impl RunQueue {
+    /// pop unlinks and returns the head, or null when the queue is empty.
+    #[inline]
+    fn pop(&mut self) -> *mut Task {
+        let t = self.head;
+        if t.is_null() {
+            return t;
+        }
+        // SAFETY: t and its successor are live tasks of the one slice the
+        // queue links (see the module comment); no other reference is live.
+        unsafe {
+            self.head = (*t).next;
+            if self.head.is_null() {
+                self.tail = ptr::null_mut();
+            } else {
+                (*self.head).prev = ptr::null_mut();
+            }
+            (*t).next = ptr::null_mut();
+            (*t).prev = ptr::null_mut();
+        }
+        self.len -= 1;
+        t
+    }
+
+    /// insert places t after the last node (from the tail) whose prio is not
+    /// greater than t's.
+    #[inline]
+    fn insert(&mut self, t: *mut Task) {
+        // SAFETY: as in pop; t is unlinked and distinct from every node.
+        unsafe {
+            let mut p = self.tail;
+            while !p.is_null() && (*p).prio > (*t).prio {
+                p = (*p).prev;
+            }
+            (*t).prev = p;
+            if p.is_null() {
+                (*t).next = self.head;
+                self.head = t;
+            } else {
+                (*t).next = (*p).next;
+                (*p).next = t;
+            }
+            if (*t).next.is_null() {
+                self.tail = t;
+            } else {
+                (*(*t).next).prev = t;
+            }
+        }
+        self.len += 1;
+    }
+}
+
+fn main() {
+    let mut tasks: Box<[Task]> = (0..TASKS as u32)
+        .map(|i| Task { next: ptr::null_mut(), prev: ptr::null_mut(), prio: i as u64, id: i })
+        .collect();
+    let mut q = RunQueue { head: ptr::null_mut(), tail: ptr::null_mut(), len: 0 };
+    for t in tasks.iter_mut() {
+        q.insert(t);
+    }
+    let mut s = Sampler::new(N);
+    let mut checksum: u64 = 0;
+    let mut lcg = Lcg::new();
+
+    let start = Instant::now();
+    for i in 0..N {
+        let x = lcg.next();
+        let delta = 1024 + (x >> 58);
+        let w = s.want(i);
+        if w {
+            s.begin();
+        }
+        let t = q.pop();
+        assert!(!t.is_null(), "empty");
+        // SAFETY: t was just popped from the queue and is a live task.
+        let (id, prio) = unsafe {
+            (*t).prio += delta;
+            ((*t).id, (*t).prio)
+        };
+        q.insert(t);
+        if w {
+            s.end();
+        }
+        checksum = checksum.wrapping_add(id as u64 ^ prio);
+    }
+    let ns = start.elapsed().as_nanos() as u64;
+
+    assert_eq!(q.len, TASKS);
+    let mut k: u64 = 0;
+    let mut t = q.head;
+    while !t.is_null() {
+        // SAFETY: walking the live linked tasks; no mutation during the walk.
+        let (id, next) = unsafe { ((*t).id, (*t).next) };
+        checksum = checksum.wrapping_add((k + 1).wrapping_mul(id as u64 + 1));
+        k += 1;
+        t = next;
+    }
+    assert_eq!(k as usize, TASKS);
+    drop(tasks);
+    s.report(N, ns, checksum);
+}

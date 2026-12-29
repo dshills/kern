@@ -1,0 +1,108 @@
+namespace bench_ring_buffer
+
+const N: u64 = 50000000u64
+const CAP: u64 = 1024u64
+const FNV: u64 = 1099511628211u64
+
+struct Sampler {
+    samples: Vec<u64>,
+    stride: u64,
+    t0: u64,
+}
+
+fn Sampler.new(ops: u64) -> Sampler {
+    let st: u64 = ops / 4096u64
+    let stride: u64 = if st == 0u64 { 1u64 } else { st }
+    Sampler { samples: Vec.with_capacity<u64>(4096u64), stride: stride, t0: 0u64 }
+}
+
+fn Sampler.want(s: Sampler, i: u64) -> bool {
+    (i % s.stride) == 0u64 && s.samples.len() < 4096u64
+}
+
+fn Sampler.begin(mut s: Sampler) {
+    s.t0 = std.perf.now_ns()
+}
+
+fn Sampler.end(mut s: Sampler) {
+    s.samples.push(std.perf.now_ns() - s.t0)
+}
+
+fn Sampler.report(mut s: Sampler, ops: u64, ns: u64, checksum: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let n: u64 = s.samples.len()
+    if n > 0u64 {
+        s.samples.sort()
+        p50 = s.samples[n / 2u64]
+        p99 = s.samples[(n * 99u64) / 100u64]
+    }
+    std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum\n")?
+}
+
+struct Ring {
+    slots: Vec<u64>,
+    head: u64,
+    tail: u64,
+    len: u64,
+}
+
+fn Ring.new() -> Ring {
+    Ring { slots: Vec.filled<u64>(CAP, 0u64), head: 0u64, tail: 0u64, len: 0u64 }
+}
+
+@overflow(wrap)
+fn Ring.push(mut r: Ring, v: u64) -> bool {
+    if r.len == CAP {
+        return false
+    }
+    r.slots[r.tail] = v
+    r.tail = (r.tail + 1u64) & (CAP - 1u64)
+    r.len = r.len + 1u64
+    true
+}
+
+@overflow(wrap)
+fn Ring.pop(mut r: Ring) -> Option<u64> {
+    if r.len == 0u64 {
+        return .None
+    }
+    let v: u64 = r.slots[r.head]
+    r.head = (r.head + 1u64) & (CAP - 1u64)
+    r.len = r.len - 1u64
+    .Some(v)
+}
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = Ring.new()
+    for i in 0u64..512u64 {
+        assert r.push(i)
+    }
+    let s = Sampler.new(N)
+    let checksum: u64 = 0u64
+
+    let start: u64 = std.perf.now_ns()
+    for i in 0u64..N {
+        let w: bool = s.want(i)
+        if w {
+            s.begin()
+        }
+        assert r.push(512u64 + i)
+        let p: u64 = match r.pop() {
+            .Some(v) => v,
+            .None => {
+                assert false
+                0u64
+            },
+        }
+        if w {
+            s.end()
+        }
+        checksum = (checksum ^ p) * FNV
+    }
+    let ns: u64 = std.perf.now_ns() - start
+
+    assert r.len == 512u64
+    s.report(N, ns, checksum)?
+}

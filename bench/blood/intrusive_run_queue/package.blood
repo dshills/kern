@@ -1,0 +1,5 @@
+Package {
+    name: "bench_intrusive_run_queue"
+    version: "0.1.0"
+    entry: "bench_intrusive_run_queue.main"
+}

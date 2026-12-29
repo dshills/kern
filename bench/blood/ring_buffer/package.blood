@@ -1,0 +1,5 @@
+Package {
+    name: "bench_ring_buffer"
+    version: "0.1.0"
+    entry: "bench_ring_buffer.main"
+}

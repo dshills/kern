@@ -1,0 +1,78 @@
+namespace bench_vector
+
+const ROUNDS: u64 = 4u64
+const PER: u64 = 5000000u64
+const OPS: u64 = 20000000u64
+
+struct Sampler {
+    samples: Vec<u64>,
+    stride: u64,
+    t0: u64,
+}
+
+fn Sampler.new(ops: u64) -> Sampler {
+    let st: u64 = ops / 4096u64
+    let stride: u64 = if st == 0u64 { 1u64 } else { st }
+    Sampler { samples: Vec.with_capacity<u64>(4096u64), stride: stride, t0: 0u64 }
+}
+
+fn Sampler.want(s: Sampler, i: u64) -> bool {
+    (i % s.stride) == 0u64 && s.samples.len() < 4096u64
+}
+
+fn Sampler.begin(mut s: Sampler) {
+    s.t0 = std.perf.now_ns()
+}
+
+fn Sampler.end(mut s: Sampler) {
+    s.samples.push(std.perf.now_ns() - s.t0)
+}
+
+fn Sampler.report(mut s: Sampler, ops: u64, ns: u64, checksum: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let n: u64 = s.samples.len()
+    if n > 0u64 {
+        s.samples.sort()
+        p50 = s.samples[n / 2u64]
+        p99 = s.samples[(n * 99u64) / 100u64]
+    }
+    std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum\n")?
+}
+
+@overflow(wrap)
+fn sum_slice(items: [u64]) -> u64 {
+    let acc: u64 = 0u64
+    for x in items {
+        acc = acc + x
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let v: Vec<u64> = Vec.new<u64>()
+    let s = Sampler.new(OPS)
+    let checksum: u64 = 0u64
+
+    let start: u64 = std.perf.now_ns()
+    for r in 0u64..ROUNDS {
+        v.clear()
+        for k in 0u64..PER {
+            let g: u64 = r * PER + k
+            let w: bool = s.want(g)
+            if w {
+                s.begin()
+            }
+            v.push(g * 3u64)
+            if w {
+                s.end()
+            }
+        }
+        checksum = checksum + sum_slice(v.view_of())
+    }
+    let ns: u64 = std.perf.now_ns() - start
+
+    assert v[0u64] == (ROUNDS - 1u64) * PER * 3u64
+    s.report(OPS, ns, checksum)?
+}

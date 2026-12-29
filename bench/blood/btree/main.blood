@@ -1,0 +1,210 @@
+namespace bench_btree
+
+const N: u64 = 2000000u64
+const MAXK: u64 = 15u64
+const T: u64 = 8u64
+
+@overflow(wrap)
+fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+struct Sampler {
+    samples: Vec<u64>,
+    stride: u64,
+    t0: u64,
+}
+
+fn Sampler.new(ops: u64) -> Sampler {
+    let st: u64 = ops / 4096u64
+    let stride: u64 = if st == 0u64 { 1u64 } else { st }
+    Sampler { samples: Vec.with_capacity<u64>(4096u64), stride: stride, t0: 0u64 }
+}
+
+fn Sampler.want(s: Sampler, i: u64) -> bool {
+    (i % s.stride) == 0u64 && s.samples.len() < 4096u64
+}
+
+fn Sampler.begin(mut s: Sampler) {
+    s.t0 = std.perf.now_ns()
+}
+
+fn Sampler.end(mut s: Sampler) {
+    s.samples.push(std.perf.now_ns() - s.t0)
+}
+
+fn Sampler.report(mut s: Sampler, ops: u64, ns: u64, checksum: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let n: u64 = s.samples.len()
+    if n > 0u64 {
+        s.samples.sort()
+        p50 = s.samples[n / 2u64]
+        p99 = s.samples[(n * 99u64) / 100u64]
+    }
+    std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum\n")?
+}
+
+@derive(Copy)
+struct Node {
+    keys: [u64; 15],
+    vals: [u64; 15],
+    children: [u32; 16],
+    count: u64,
+    leaf: bool,
+}
+
+fn Node.empty(leaf: bool) -> Node {
+    Node {
+        keys: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        vals: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        children: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+        count: 0u64,
+        leaf: leaf,
+    }
+}
+
+struct BTree {
+    nodes: Vec<Node>,
+    root: u32,
+}
+
+fn BTree.alloc(mut bt: BTree, leaf: bool) -> u32 {
+    bt.nodes.push(Node.empty(leaf))
+    (bt.nodes.len() - 1u64).to_u32()
+}
+
+fn BTree.split_child(mut bt: BTree, p: u32, i: u64) {
+    let pi: u64 = p.to_u64()
+    let l: u64 = bt.nodes[pi].children[i].to_u64()
+    let left_leaf: bool = bt.nodes[l].leaf
+    let r: u64 = bt.alloc(left_leaf).to_u64()
+    let left: Node = bt.nodes[l]
+    bt.nodes[r].count = T - 1u64
+    for j in 0u64..(T - 1u64) {
+        bt.nodes[r].keys[j] = left.keys[T + j]
+        bt.nodes[r].vals[j] = left.vals[T + j]
+    }
+    if !left.leaf {
+        for j in 0u64..T {
+            bt.nodes[r].children[j] = left.children[T + j]
+        }
+    }
+    bt.nodes[l].count = T - 1u64
+    let c: u64 = bt.nodes[pi].count
+    let j: u64 = c
+    while j > i {
+        bt.nodes[pi].children[j + 1u64] = bt.nodes[pi].children[j]
+        j = j - 1u64
+    }
+    bt.nodes[pi].children[i + 1u64] = r.to_u32()
+    let k: u64 = c
+    while k > i {
+        bt.nodes[pi].keys[k] = bt.nodes[pi].keys[k - 1u64]
+        bt.nodes[pi].vals[k] = bt.nodes[pi].vals[k - 1u64]
+        k = k - 1u64
+    }
+    bt.nodes[pi].keys[i] = left.keys[T - 1u64]
+    bt.nodes[pi].vals[i] = left.vals[T - 1u64]
+    bt.nodes[pi].count = c + 1u64
+}
+
+fn BTree.insert(mut bt: BTree, key: u64, val: u64) {
+    if bt.nodes[bt.root.to_u64()].count == MAXK {
+        let s: u32 = bt.alloc(false)
+        bt.nodes[s.to_u64()].children[0u64] = bt.root
+        bt.root = s
+        bt.split_child(s, 0u64)
+    }
+    let x: u32 = bt.root
+    while true {
+        let xi: u64 = x.to_u64()
+        let i: u64 = bt.nodes[xi].count
+        while i > 0u64 && key < bt.nodes[xi].keys[i - 1u64] {
+            i = i - 1u64
+        }
+        if i > 0u64 && bt.nodes[xi].keys[i - 1u64] == key {
+            bt.nodes[xi].vals[i - 1u64] = val
+            return
+        }
+        if bt.nodes[xi].leaf {
+            let c: u64 = bt.nodes[xi].count
+            let k: u64 = c
+            while k > i {
+                bt.nodes[xi].keys[k] = bt.nodes[xi].keys[k - 1u64]
+                bt.nodes[xi].vals[k] = bt.nodes[xi].vals[k - 1u64]
+                k = k - 1u64
+            }
+            bt.nodes[xi].keys[i] = key
+            bt.nodes[xi].vals[i] = val
+            bt.nodes[xi].count = c + 1u64
+            return
+        }
+        let child: u32 = bt.nodes[xi].children[i]
+        if bt.nodes[child.to_u64()].count == MAXK {
+            bt.split_child(x, i)
+            if key == bt.nodes[xi].keys[i] {
+                bt.nodes[xi].vals[i] = val
+                return
+            }
+            if key > bt.nodes[xi].keys[i] {
+                i = i + 1u64
+            }
+            x = bt.nodes[xi].children[i]
+        } else {
+            x = child
+        }
+    }
+}
+
+@overflow(wrap)
+fn BTree.traverse(bt: BTree, id: u32, mut cs: u64, mut pos: u64) -> (u64, u64) {
+    let idx: u64 = id.to_u64()
+    let c: u64 = bt.nodes[idx].count
+    let leaf: bool = bt.nodes[idx].leaf
+    for i in 0u64..c {
+        if !leaf {
+            let res = bt.traverse(bt.nodes[idx].children[i], mut cs, mut pos)
+            cs = res.0
+            pos = res.1
+        }
+        cs = cs + (bt.nodes[idx].keys[i] ^ pos) + bt.nodes[idx].vals[i]
+        pos = pos + 1u64
+    }
+    if !leaf {
+        let res = bt.traverse(bt.nodes[idx].children[c], mut cs, mut pos)
+        cs = res.0
+        pos = res.1
+    }
+    (cs, pos)
+}
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bt = BTree { nodes: Vec.new<Node>(), root: 0u32 }
+    bt.root = bt.alloc(true)
+    let s = Sampler.new(N)
+    let checksum: u64 = 0u64
+    let pos: u64 = 0u64
+
+    let start: u64 = std.perf.now_ns()
+    let x: u64 = 42u64
+    for i in 0u64..N {
+        x = lcg_next(x)
+        let w: bool = s.want(i)
+        if w {
+            s.begin()
+        }
+        bt.insert(x, i)
+        if w {
+            s.end()
+        }
+    }
+    let res = bt.traverse(bt.root, mut checksum, mut pos)
+    checksum = res.0 ^ bt.nodes.len()
+    pos = res.1
+    let ns: u64 = std.perf.now_ns() - start
+
+    assert pos == N
+    s.report(N, ns, checksum)?
+}

@@ -276,8 +276,8 @@ func TestPlanRowsLanguages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("findRoot: %v", err)
 	}
-	want := map[string]bool{"c": true, "cpp": true, "rust": true, "go": true, "kern": true}
-	rows := planRows(root, allWorkloads, want)
+	want := map[string]bool{"c": true, "cpp": true, "rust": true, "go": true, "kern": true, "blood": true, "rattle": true}
+	rows := planRows(root, allWorkloads, want, "/fake/blood", "/fake/rattle", "")
 	counts := map[string]int{}
 	for _, r := range rows {
 		if r.skip != "" {
@@ -287,9 +287,14 @@ func TestPlanRowsLanguages(t *testing.T) {
 			counts[r.lang]++
 		}
 	}
-	for _, lang := range []string{"c", "cpp", "rust", "go", "kern"} {
+	for _, lang := range []string{"c", "cpp", "rust", "go", "kern", "blood", "rattle"} {
 		if counts[lang] != len(allWorkloads) {
 			t.Errorf("lang %s has %d main release rows, want %d", lang, counts[lang], len(allWorkloads))
 		}
+	}
+	// Verify missing rattle toolchain skips cleanly rather than failing.
+	rattleOnly := planRows(root, []string{"vector"}, map[string]bool{"rattle": true}, "", "", "x86_64 Linux only")
+	if len(rattleOnly) != 1 || rattleOnly[0].skip != "x86_64 Linux only" {
+		t.Errorf("rattle skip = %+v, want skip reason", rattleOnly)
 	}
 }

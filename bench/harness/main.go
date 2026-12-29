@@ -113,8 +113,8 @@ func (r *row) isMain() bool { return r.name == "" || r.name == r.workload }
 func (r *row) isFailureTwin() bool { return strings.HasSuffix(r.name, "_fail") }
 
 type toolchain struct {
-	clang, clangxx, rustc, cargo, goVer string
-	warnings                            []string
+	clang, clangxx, rustc, cargo, goVer, blood, rattle string
+	warnings                                           []string
 }
 
 var protoRE = regexp.MustCompile(`^ops=(\d+) ns=(\d+) p50=(\d+) p99=(\d+) checksum=(\d+)(?: failures=(\d+))?$`)
@@ -125,7 +125,7 @@ func main() {
 	loadWait := flag.Duration("load-wait", 30*time.Minute, "longest wait for the load before a round starts anyway")
 	out := flag.String("out", "bench/REPORT.md", "report path (relative to the repository root)")
 	only := flag.String("only", "", "comma-separated workloads to run (default: all)")
-	langs := flag.String("lang", "c,cpp,rust,go,kern", "comma-separated languages to run")
+	langs := flag.String("lang", "c,cpp,rust,go,kern,blood,rattle", "comma-separated languages to run")
 	experiment := flag.Bool("experiment", false, "run the [unproven] aliasing experiment on the vector workload")
 	flag.Parse()
 	if err := validateRuns(*runs); err != nil {
@@ -160,13 +160,15 @@ func main() {
 	wantLang := map[string]bool{}
 	for _, l := range strings.Split(*langs, ",") {
 		l = strings.TrimSpace(l)
-		if l != "c" && l != "cpp" && l != "rust" && l != "go" && l != "kern" {
+		if l != "c" && l != "cpp" && l != "rust" && l != "go" && l != "kern" && l != "blood" && l != "rattle" {
 			fatalf("unknown language %q", l)
 		}
 		wantLang[l] = true
 	}
 
-	rows := planRows(root, workloads, wantLang)
+	bloodBin := findBloodBin()
+	rattleBin, rattleLibArgs, rattleSkip := findRattleToolchain()
+	rows := planRows(root, workloads, wantLang, bloodBin, rattleBin, rattleSkip)
 	kernBin := ""
 	if needsKern(rows) {
 		kernBin = filepath.Join(buildDir, "kern")
@@ -187,7 +189,7 @@ func main() {
 			continue
 		}
 		logf("build %s/%s", r.workload, r.key())
-		build(root, buildDir, kernBin, r)
+		build(root, buildDir, kernBin, bloodBin, rattleBin, rattleLibArgs, r)
 		if r.buildErr != "" {
 			logf("  build failed: %s", firstLine(r.buildErr))
 		}
@@ -258,8 +260,9 @@ func main() {
 }
 
 // planRows lists every row for the requested workloads and languages,
-// marking rows whose sources do not exist as skipped.
-func planRows(root string, workloads []string, want map[string]bool) []*row {
+// marking rows whose sources do not exist or whose toolchain is unavailable
+// as skipped.
+func planRows(root string, workloads []string, want map[string]bool, bloodBin, rattleBin, rattleSkip string) []*row {
 	var rows []*row
 	for _, w := range workloads {
 		if want["c"] {
@@ -324,6 +327,30 @@ func planRows(root string, workloads []string, want map[string]bool) []*row {
 				}
 			}
 		}
+		if want["blood"] {
+			r := &row{workload: w, cfg: "release", lang: "blood", name: w, dir: filepath.Join(root, "bench", "blood", w)}
+			pkg := filepath.Join(r.dir, "package.blood")
+			switch {
+			case !exists(pkg):
+				r.skip = "bench/blood/" + w + "/package.blood not found"
+			case bloodBin == "":
+				r.skip = "blood compiler not found in PATH or $HOME/.blood/bin"
+			}
+			r.sources = globFiles(r.dir, "*.blood")
+			rows = append(rows, r)
+		}
+		if want["rattle"] {
+			r := &row{workload: w, cfg: "release", lang: "rattle", name: w, dir: filepath.Join(root, "bench", "rattle", w)}
+			main := filepath.Join(r.dir, "src", "main.rt")
+			switch {
+			case !exists(main):
+				r.skip = "bench/rattle/" + w + "/src/main.rt not found"
+			case rattleBin == "":
+				r.skip = rattleSkip
+			}
+			r.sources = globFiles(filepath.Join(r.dir, "src"), "*.rt")
+			rows = append(rows, r)
+		}
 	}
 	return rows
 }
@@ -338,7 +365,7 @@ func needsKern(rows []*row) bool {
 }
 
 // build compiles one row, recording compile time and the static metrics.
-func build(root, buildDir, kernBin string, r *row) {
+func build(root, buildDir, kernBin, bloodBin, rattleBin string, rattleLibArgs []string, r *row) {
 	dir := filepath.Join(buildDir, r.workload)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		r.buildErr = err.Error()
@@ -368,6 +395,16 @@ func build(root, buildDir, kernBin string, r *row) {
 		msg, err = runCmd(root, "go", "build", "-o", r.bin, "./bench/go/"+r.workload)
 	case "kern":
 		msg, err = runCmd(root, kernBin, "build", "--opt="+r.cfg, "-o", r.bin, r.kernFile)
+	case "blood":
+		dbDir := filepath.Join(dir, "blood-db")
+		_ = os.RemoveAll(dbDir)
+		msg, err = runCmdEnv(r.dir, []string{"BLOOD_OBJ_CACHE=0"}, bloodBin, "--db", dbDir, "build", "--release", "--opt", "2", "-o", r.bin)
+	case "rattle":
+		main := filepath.Join(r.dir, "src", "main.rt")
+		args := []string{"build", "--unproved", "--crate-name", "bench_" + r.workload, "--output", r.bin}
+		args = append(args, rattleLibArgs...)
+		args = append(args, "bench_"+r.workload+"="+main+",core,std")
+		msg, err = runCmd(r.dir, rattleBin, args...)
 	}
 	r.compile = time.Since(start)
 	if err != nil {
@@ -735,12 +772,24 @@ func readToolchain(root string) toolchain {
 		}
 		return firstLine(string(out))
 	}
+	bloodBin := findBloodBin()
+	rattleBin, _, _ := findRattleToolchain()
+	bloodVer := "not found"
+	if bloodBin != "" {
+		bloodVer = ver(`blood (\d+\.\d+\.\d+)`, bloodBin, "--version")
+	}
+	rattleVer := "not found (x86_64 Linux only)"
+	if rattleBin != "" {
+		rattleVer = ver(`rattle (\S+)`, rattleBin, "--version")
+	}
 	tc := toolchain{
 		clang:   ver(`clang version (\d+\.\d+\.\d+)`, "clang", "--version"),
 		clangxx: ver(`clang version (\d+\.\d+\.\d+)`, "clang++", "--version"),
 		rustc:   ver(`rustc (\d+\.\d+\.\d+)`, "rustc", "--version"),
 		cargo:   ver(`cargo (\d+\.\d+\.\d+)`, "cargo", "--version"),
 		goVer:   ver(`go(\d+\.\d+(?:\.\d+)?)`, "go", "version"),
+		blood:   bloodVer,
+		rattle:  rattleVer,
 	}
 	data, err := os.ReadFile(filepath.Join(root, "bench", "toolchain.lock"))
 	if err != nil {
@@ -858,6 +907,57 @@ func contains(xs []string, x string) bool {
 		}
 	}
 	return false
+}
+
+func findBloodBin() string {
+	if p := os.Getenv("BLOOD_BIN"); p != "" {
+		if exists(p) {
+			return p
+		}
+	}
+	if p, err := exec.LookPath("blood"); err == nil {
+		return p
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		p := filepath.Join(home, ".blood", "bin", "blood")
+		if exists(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// findRattleToolchain resolves the Rattle compiler binary and standard library
+// `.rti` flags. Upstream anthropics/rattle targets x86_64 Linux only.
+func findRattleToolchain() (bin string, libArgs []string, skipReason string) {
+	if (runtime.GOOS != "linux" || runtime.GOARCH != "amd64") && os.Getenv("RATTLE_BIN") == "" {
+		return "", nil, fmt.Sprintf("upstream anthropics/rattle targets linux/amd64 only (host is %s/%s; set RATTLE_BIN + RATTLE_ROOT to override)", runtime.GOOS, runtime.GOARCH)
+	}
+	if p := os.Getenv("RATTLE_BIN"); p != "" && exists(p) {
+		bin = p
+	}
+	if bin == "" {
+		if p, err := exec.LookPath("rattle"); err == nil {
+			bin = p
+		}
+	}
+	if bin == "" {
+		return "", nil, "rattle compiler not found in PATH or RATTLE_BIN"
+	}
+	rattleRoot := os.Getenv("RATTLE_ROOT")
+	if rattleRoot == "" {
+		rattleRoot = filepath.Dir(filepath.Dir(bin))
+	}
+	crates := []string{"core", "os", "access", "heap", "global", "alloc", "std"}
+	libArgs = append(libArgs, "--library-crates", strings.Join(crates, ","))
+	for _, c := range crates {
+		rti := filepath.Join(rattleRoot, "bazel-bin", "library", c, c+".rti")
+		if !exists(rti) {
+			return "", nil, fmt.Sprintf("missing %s (set RATTLE_ROOT to built anthropics/rattle checkout)", rti)
+		}
+		libArgs = append(libArgs, c+"="+rti)
+	}
+	return bin, libArgs, ""
 }
 
 func firstLine(s string) string {

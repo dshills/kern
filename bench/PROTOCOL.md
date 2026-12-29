@@ -1,9 +1,9 @@
 # Benchmark protocol (PLAN.md 2.6)
 
 Every workload has implementations in `bench/c/<w>/`, `bench/cpp/<w>/`,
-`bench/rust/<w>/`, `bench/go/<w>/`, and `bench/kern/<w>/` that do the same
-work on the same inputs with the same operation count and print exactly one
-line on standard output:
+`bench/rust/<w>/`, `bench/go/<w>/`, `bench/kern/<w>/`, `bench/blood/<w>/`,
+and `bench/rattle/<w>/` that do the same work on the same inputs with the same
+operation count and print exactly one line on standard output:
 
 ```
 ops=<N> ns=<total elapsed nanoseconds> p50=<ns per op> p99=<ns per op> checksum=<u64>
@@ -19,8 +19,9 @@ ops=<N> ns=<total elapsed nanoseconds> p50=<ns per op> p99=<ns per op> checksum=
 - No arguments are read: each program hard-codes its workload constant.
 - The program's exit code is 0 on success.
 - C and C++ use `clock_gettime(CLOCK_MONOTONIC_RAW)` on macOS
-  (`CLOCK_MONOTONIC` elsewhere); Rust uses `std::time::Instant`; Go uses
-  `time.Since` (monotonic); kern uses `now_ns()`.
+  (`CLOCK_MONOTONIC` elsewhere); Rust and Rattle use `std::time::Instant`;
+  Go uses `time.Since` (monotonic); kern uses `now_ns()`; Blood uses
+  `std.perf.now_ns()`.
 
 | Workload | ops | What is timed |
 |---|---|---|

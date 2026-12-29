@@ -1,0 +1,196 @@
+namespace bench_thread_pool
+
+const N: u64 = 1000000u64
+const WORKERS: u64 = 4u64
+const BATCH: u64 = 1024u64
+const QCAP: u64 = 2048u64
+const BLOCKS: u64 = 4096u64
+const WORDS: u64 = 64u64
+const GOLD: u64 = 11400714819323198485u64
+
+struct Sampler {
+    samples: Vec<u64>,
+    stride: u64,
+    t0: u64,
+}
+
+fn Sampler.new(ops: u64) -> Sampler {
+    let st: u64 = ops / 4096u64
+    let stride: u64 = if st == 0u64 { 1u64 } else { st }
+    Sampler { samples: Vec.with_capacity<u64>(4096u64), stride: stride, t0: 0u64 }
+}
+
+fn Sampler.want(s: Sampler, i: u64) -> bool {
+    (i % s.stride) == 0u64 && s.samples.len() < 4096u64
+}
+
+fn Sampler.begin(mut s: Sampler) {
+    s.t0 = std.perf.now_ns()
+}
+
+fn Sampler.end(mut s: Sampler) {
+    s.samples.push(std.perf.now_ns() - s.t0)
+}
+
+fn Sampler.report(mut s: Sampler, ops: u64, ns: u64, checksum: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let n: u64 = s.samples.len()
+    if n > 0u64 {
+        s.samples.sort()
+        p50 = s.samples[n / 2u64]
+        p99 = s.samples[(n * 99u64) / 100u64]
+    }
+    std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum\n")?
+}
+
+struct State {
+    ring: Vec<u64>,
+    head: u64,
+    len: u64,
+    total: u64,
+    done_jobs: u64,
+    done: bool,
+    wait_space: bool,
+}
+
+@overflow(wrap)
+fn run_job(words: Vec<u64>, b: u64) -> u64 {
+    let base: u64 = (b & (BLOCKS - 1u64)) * WORDS
+    let sum: u64 = 0u64
+    for i in 0u64..WORDS {
+        sum = sum + words[base + i]
+    }
+    sum ^ b
+}
+
+@overflow(wrap)
+fn worker(
+    mu: view std.sync.Mutex<State>,
+    ready: std.sync.Semaphore,
+    space: std.sync.Semaphore,
+    words: Vec<u64>,
+    sample: bool,
+) -> Sampler {
+    let samp = Sampler.new(N)
+    let has_pending: bool = false
+    let pending: u64 = 0u64
+    let i: u64 = 0u64
+    while true {
+        let w: bool = sample && samp.want(i)
+        if w {
+            samp.begin()
+        }
+        ready.acquire(1u64)
+        let pop_res: (bool, u64, bool) = mu.with { mut st =>
+            if has_pending {
+                st.total = st.total + pending
+                st.done_jobs = st.done_jobs + 1u64
+            }
+            if st.len == 0u64 {
+                (false, 0u64, false)
+            } else {
+                let b: u64 = st.ring[st.head]
+                st.head = (st.head + 1u64) & (QCAP - 1u64)
+                st.len = st.len - 1u64
+                let wake_space: bool = false
+                if st.len <= BATCH && st.wait_space {
+                    st.wait_space = false
+                    wake_space = true
+                }
+                (true, b, wake_space)
+            }
+        }
+        has_pending = false
+        if pop_res.2 {
+            space.release(1u64)
+        }
+        if !pop_res.0 {
+            return samp
+        }
+        pending = run_job(words, pop_res.1)
+        has_pending = true
+        if w {
+            samp.end()
+        }
+        i = i + 1u64
+    }
+    samp
+}
+
+@overflow(wrap)
+fn run_pool(words: Vec<u64>) -> (u64, u64, Sampler) needs { std.tasks.Tasks } {
+    let st = State {
+        ring: Vec.filled<u64>(QCAP, 0u64),
+        head: 0u64,
+        len: 0u64,
+        total: 0u64,
+        done_jobs: 0u64,
+        done: false,
+        wait_space: false,
+    }
+    let mu = std.sync.Mutex.new<State>(move st)
+    let ready = std.sync.Semaphore.new(0u64)
+    let space = std.sync.Semaphore.new(0u64)
+
+    let start: u64 = std.perf.now_ns()
+    let s0 = scope {
+        let t0 = fork { worker(mu, ready, space, words, true) }
+        let t1 = fork { worker(mu, ready, space, words, false) }
+        let t2 = fork { worker(mu, ready, space, words, false) }
+        let t3 = fork { worker(mu, ready, space, words, false) }
+
+        let b: u64 = 0u64
+        while b < N {
+            let rem: u64 = N - b
+            let n: u64 = if rem < BATCH { rem } else { BATCH }
+            while true {
+                let pushed: bool = mu.with { mut s =>
+                    if s.len > BATCH {
+                        s.wait_space = true
+                        false
+                    } else {
+                        for k in 0u64..n {
+                            let slot: u64 = (s.head + s.len) & (QCAP - 1u64)
+                            s.ring[slot] = b + k
+                            s.len = s.len + 1u64
+                        }
+                        true
+                    }
+                }
+                if pushed {
+                    ready.release(n)
+                    break
+                }
+                space.acquire(1u64)
+            }
+            b = b + n
+        }
+        mu.with { mut s => s.done = true }
+        ready.release(WORKERS)
+
+        let res0 = std.tasks.Task.join_ok(move t0)
+        let _r1 = std.tasks.Task.join_ok(move t1)
+        let _r2 = std.tasks.Task.join_ok(move t2)
+        let _r3 = std.tasks.Task.join_ok(move t3)
+        res0
+    }
+    let ns: u64 = std.perf.now_ns() - start
+
+    let final_st = std.sync.Mutex.into_inner(move mu)
+    assert final_st.done_jobs == N
+    (ns, final_st.total + N, move s0)
+}
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let words: Vec<u64> = Vec.with_capacity<u64>(BLOCKS * WORDS)
+    for k in 0u64..(BLOCKS * WORDS) {
+        words.push(k * GOLD)
+    }
+    let res = provide { std.tasks.PoolTasks } {
+        run_pool(words)
+    }
+    let samp = move res.2
+    samp.report(N, res.0, res.1)?
+}

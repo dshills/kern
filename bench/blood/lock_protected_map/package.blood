@@ -1,0 +1,5 @@
+Package {
+    name: "bench_lock_protected_map"
+    version: "0.1.0"
+    entry: "bench_lock_protected_map.main"
+}

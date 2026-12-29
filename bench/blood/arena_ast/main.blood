@@ -1,0 +1,113 @@
+namespace bench_arena_ast
+
+const N: u64 = 1000000u64
+const M: u64 = 4294967291u64
+
+@overflow(wrap)
+fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+struct Sampler {
+    samples: Vec<u64>,
+    stride: u64,
+    t0: u64,
+}
+
+fn Sampler.new(ops: u64) -> Sampler {
+    let st: u64 = ops / 4096u64
+    let stride: u64 = if st == 0u64 { 1u64 } else { st }
+    Sampler { samples: Vec.with_capacity<u64>(4096u64), stride: stride, t0: 0u64 }
+}
+
+fn Sampler.want(s: Sampler, i: u64) -> bool {
+    (i % s.stride) == 0u64 && s.samples.len() < 4096u64
+}
+
+fn Sampler.begin(mut s: Sampler) {
+    s.t0 = std.perf.now_ns()
+}
+
+fn Sampler.end(mut s: Sampler) {
+    s.samples.push(std.perf.now_ns() - s.t0)
+}
+
+fn Sampler.report(mut s: Sampler, ops: u64, ns: u64, checksum: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let n: u64 = s.samples.len()
+    if n > 0u64 {
+        s.samples.sort()
+        p50 = s.samples[n / 2u64]
+        p99 = s.samples[(n * 99u64) / 100u64]
+    }
+    std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum\n")?
+}
+
+@derive(Copy)
+enum Expr {
+    Num(u64),
+    Add { l: u32, r: u32 },
+    Mul { l: u32, r: u32 },
+}
+
+struct Arena {
+    nodes: Vec<Expr>,
+    samp: Sampler,
+    lcg: u64,
+}
+
+fn Arena.alloc(mut a: Arena, e: Expr) -> u32 {
+    let w: bool = a.samp.want(a.nodes.len())
+    if w {
+        a.samp.begin()
+    }
+    a.nodes.push(e)
+    let id: u32 = (a.nodes.len() - 1u64).to_u32()
+    if w {
+        a.samp.end()
+    }
+    id
+}
+
+fn Arena.build(mut a: Arena, n: u64) -> u32 {
+    if n == 1u64 {
+        a.lcg = lcg_next(a.lcg)
+        return a.alloc(Expr.Num(a.lcg >> 40u64))
+    }
+    let m: u64 = n - 1u64
+    let l: u64 = m / 2u64
+    if (l % 2u64) == 0u64 {
+        l = l - 1u64
+    }
+    let left: u32 = a.build(l)
+    let right: u32 = a.build(m - l)
+    a.lcg = lcg_next(a.lcg)
+    let e: Expr = if (a.lcg >> 63u64) == 1u64 {
+        Expr.Add { l: left, r: right }
+    } else {
+        Expr.Mul { l: left, r: right }
+    }
+    a.alloc(e)
+}
+
+fn Arena.eval(a: Arena, id: u32) -> u64 {
+    match a.nodes[id.to_u64()] {
+        Expr.Num(v) => v,
+        Expr.Add { l, r } => (a.eval(l) + a.eval(r)) % M,
+        Expr.Mul { l, r } => (a.eval(l) * a.eval(r)) % M,
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = Arena { nodes: Vec.new<Expr>(), samp: Sampler.new(N), lcg: 42u64 }
+
+    let start: u64 = std.perf.now_ns()
+    let _sentinel = a.alloc(Expr.Num(0u64))
+    let root: u32 = a.build(N - 1u64)
+    let checksum: u64 = a.eval(root) + N
+    let ns: u64 = std.perf.now_ns() - start
+
+    assert a.nodes.len() == N
+    a.samp.report(N, ns, checksum)?
+}

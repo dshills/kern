@@ -1,0 +1,181 @@
+namespace bench_packet_parser
+
+const N: u64 = 10000000u64
+const P: u64 = 4096u64
+const HDR: u64 = 32u64
+const MAGIC: u32 = 3405705229u32
+
+@overflow(wrap)
+fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+struct Sampler {
+    samples: Vec<u64>,
+    stride: u64,
+    t0: u64,
+}
+
+fn Sampler.new(ops: u64) -> Sampler {
+    let st: u64 = ops / 4096u64
+    let stride: u64 = if st == 0u64 { 1u64 } else { st }
+    Sampler { samples: Vec.with_capacity<u64>(4096u64), stride: stride, t0: 0u64 }
+}
+
+fn Sampler.want(s: Sampler, i: u64) -> bool {
+    (i % s.stride) == 0u64 && s.samples.len() < 4096u64
+}
+
+fn Sampler.begin(mut s: Sampler) {
+    s.t0 = std.perf.now_ns()
+}
+
+fn Sampler.end(mut s: Sampler) {
+    s.samples.push(std.perf.now_ns() - s.t0)
+}
+
+fn Sampler.report(mut s: Sampler, ops: u64, ns: u64, checksum: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let n: u64 = s.samples.len()
+    if n > 0u64 {
+        s.samples.sort()
+        p50 = s.samples[n / 2u64]
+        p99 = s.samples[(n * 99u64) / 100u64]
+    }
+    std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum\n")?
+}
+
+@derive(Copy)
+struct Header {
+    magic: u32,
+    version: u8,
+    flags: u8,
+    hdr_len: u16,
+    src: u32,
+    dst: u32,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    payload_len: u16,
+    csum: u16,
+    ts: u32,
+}
+
+@overflow(wrap)
+fn sum16(p: [u8]) -> u16 {
+    let s: u32 = 0u32
+    let n: u64 = p.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let w: u32 = (p[i].to_u32() << 8u32) | p[i + 1u64].to_u32()
+        s = s + w
+        i = i + 2u64
+    }
+    if i < n {
+        s = s + (p[i].to_u32() << 8u32)
+    }
+    while (s >> 16u32) != 0u32 {
+        s = (s & 65535u32) + (s >> 16u32)
+    }
+    s.to_u16()
+}
+
+@overflow(wrap)
+fn parse_hdr(pkt: [u8]) -> Option<Header> {
+    if pkt.len() < HDR {
+        return .None
+    }
+    let h = Header {
+        magic: std.bytes.load_u32_be(pkt, 0u64),
+        version: pkt[4u64],
+        flags: pkt[5u64],
+        hdr_len: std.bytes.load_u16_be(pkt, 6u64),
+        src: std.bytes.load_u32_be(pkt, 8u64),
+        dst: std.bytes.load_u32_be(pkt, 12u64),
+        src_port: std.bytes.load_u16_be(pkt, 16u64),
+        dst_port: std.bytes.load_u16_be(pkt, 18u64),
+        seq: std.bytes.load_u32_be(pkt, 20u64),
+        payload_len: std.bytes.load_u16_be(pkt, 24u64),
+        csum: std.bytes.load_u16_be(pkt, 26u64),
+        ts: std.bytes.load_u32_be(pkt, 28u64),
+    }
+    if h.magic != MAGIC || h.hdr_len.to_u64() != HDR {
+        return .None
+    }
+    if sum16(pkt[0u64..HDR]) != 65535u16 {
+        return .None
+    }
+    if HDR + h.payload_len.to_u64() > pkt.len() {
+        return .None
+    }
+    .Some(h)
+}
+
+@overflow(wrap)
+fn gen_pkt(mut buf: std.bytes.Bytes, mut x: u64) -> u64 {
+    let x1: u64 = lcg_next(x)
+    let x2: u64 = lcg_next(x1)
+    let x3: u64 = lcg_next(x2)
+    let plen: u16 = (16u64 + (x3 >> 57u64)).to_u16()
+    let seq: u32 = x2.to_u32()
+    let base: u64 = buf.len()
+    buf.push_u32_be(MAGIC)
+    buf.push_byte(1u8)
+    buf.push_byte((x3 >> 32u64).to_u8())
+    buf.push_u16_be(HDR.to_u16())
+    buf.push_u32_be((x1 >> 32u64).to_u32())
+    buf.push_u32_be(x1.to_u32())
+    buf.push_u16_be((x2 >> 48u64).to_u16())
+    buf.push_u16_be((x2 >> 32u64).to_u16())
+    buf.push_u32_be(seq)
+    buf.push_u16_be(plen)
+    buf.push_u16_be(0u16)
+    buf.push_u32_be(x3.to_u32())
+    let c: u16 = sum16(buf.view_of()[base..base + HDR]) ^ 65535u16
+    buf.put_u16_be(base + 26u64, c)
+    for j in 0u64..plen.to_u64() {
+        buf.push_byte((seq + j.to_u32()).to_u8())
+    }
+    x3
+}
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(P * (HDR + 144u64))
+    let offsets: Vec<u64> = Vec.filled<u64>(P, 0u64)
+    let x: u64 = 42u64
+    for i in 0u64..P {
+        offsets[i] = buf.len()
+        x = gen_pkt(mut buf, mut x)
+    }
+    let data: [u8] = buf.view_of()
+    let total: u64 = data.len()
+    let s = Sampler.new(N)
+    let checksum: u64 = 0u64
+
+    let start: u64 = std.perf.now_ns()
+    for i in 0u64..N {
+        let off: u64 = offsets[i & (P - 1u64)]
+        let w: bool = s.want(i)
+        if w {
+            s.begin()
+        }
+        let pkt: [u8] = data[off..total]
+        let h: Header = match parse_hdr(pkt) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                Header { magic: 0u32, version: 0u8, flags: 0u8, hdr_len: 0u16, src: 0u32, dst: 0u32, src_port: 0u16, dst_port: 0u16, seq: 0u32, payload_len: 0u16, csum: 0u16, ts: 0u32 }
+            },
+        }
+        let psum: u16 = sum16(pkt[HDR..HDR + h.payload_len.to_u64()])
+        if w {
+            s.end()
+        }
+        checksum = checksum + (h.seq.to_u64() ^ (psum.to_u64() << 32u64))
+    }
+    let ns: u64 = std.perf.now_ns() - start
+
+    s.report(N, ns, checksum)?
+}

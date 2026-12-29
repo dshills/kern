@@ -1,0 +1,149 @@
+namespace bench_hash_table
+
+const N: u64 = 5000000u64
+const EMPTY: u8 = 0u8
+const FULL: u8 = 2u8
+const GOLD: u64 = 11400714819323198485u64
+
+@overflow(wrap)
+fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+struct Sampler {
+    samples: Vec<u64>,
+    stride: u64,
+    t0: u64,
+}
+
+fn Sampler.new(ops: u64) -> Sampler {
+    let st: u64 = ops / 4096u64
+    let stride: u64 = if st == 0u64 { 1u64 } else { st }
+    Sampler { samples: Vec.with_capacity<u64>(4096u64), stride: stride, t0: 0u64 }
+}
+
+fn Sampler.want(s: Sampler, i: u64) -> bool {
+    (i % s.stride) == 0u64 && s.samples.len() < 4096u64
+}
+
+fn Sampler.begin(mut s: Sampler) {
+    s.t0 = std.perf.now_ns()
+}
+
+fn Sampler.end(mut s: Sampler) {
+    s.samples.push(std.perf.now_ns() - s.t0)
+}
+
+fn Sampler.report(mut s: Sampler, ops: u64, ns: u64, checksum: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let n: u64 = s.samples.len()
+    if n > 0u64 {
+        s.samples.sort()
+        p50 = s.samples[n / 2u64]
+        p99 = s.samples[(n * 99u64) / 100u64]
+    }
+    std.sys.Stdio.write_out("ops=$ops ns=$ns p50=$p50 p99=$p99 checksum=$checksum\n")?
+}
+
+struct OpenMap {
+    states: Vec<u8>,
+    keys: Vec<u64>,
+    vals: Vec<u64>,
+    count: u64,
+    bits: u64,
+}
+
+fn OpenMap.new(bits: u64) -> OpenMap {
+    let cap: u64 = 1u64 << bits
+    OpenMap {
+        states: Vec.filled<u8>(cap, EMPTY),
+        keys: Vec.filled<u64>(cap, 0u64),
+        vals: Vec.filled<u64>(cap, 0u64),
+        count: 0u64,
+        bits: bits,
+    }
+}
+
+@overflow(wrap)
+fn OpenMap.probe(m: OpenMap, key: u64) -> u64 {
+    let mask: u64 = m.keys.len() - 1u64
+    let i: u64 = (key * GOLD) >> (64u64 - m.bits)
+    while m.states[i] == FULL && m.keys[i] != key {
+        i = (i + 1u64) & mask
+    }
+    i
+}
+
+@overflow(wrap)
+fn OpenMap.grow(mut m: OpenMap) {
+    let n = OpenMap.new(m.bits + 1u64)
+    let cap: u64 = m.keys.len()
+    for i in 0u64..cap {
+        if m.states[i] == FULL {
+            n.insert(m.keys[i], m.vals[i])
+        }
+    }
+    m = move n
+}
+
+@overflow(wrap)
+fn OpenMap.insert(mut m: OpenMap, key: u64, val: u64) {
+    if m.count * 4u64 >= m.keys.len() * 3u64 {
+        m.grow()
+    }
+    let i: u64 = m.probe(key)
+    if m.states[i] == FULL {
+        m.vals[i] = val
+        return
+    }
+    m.states[i] = FULL
+    m.keys[i] = key
+    m.vals[i] = val
+    m.count = m.count + 1u64
+}
+
+fn OpenMap.find(m: OpenMap, key: u64) -> Option<u64> {
+    let i: u64 = m.probe(key)
+    if m.states[i] != FULL {
+        return .None
+    }
+    .Some(m.vals[i])
+}
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = OpenMap.new(4u64)
+    let s = Sampler.new(N)
+    let checksum: u64 = 0u64
+
+    let start: u64 = std.perf.now_ns()
+    let x: u64 = 42u64
+    for i in 0u64..N {
+        x = lcg_next(x)
+        let w: bool = s.want(i)
+        if w {
+            s.begin()
+        }
+        m.insert(x, i)
+        if w {
+            s.end()
+        }
+    }
+    let x2: u64 = 42u64
+    for _ in 0u64..N {
+        x2 = lcg_next(x2)
+        let val: u64 = match m.find(x2) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                0u64
+            },
+        }
+        checksum = checksum + (val ^ x2)
+    }
+    checksum = checksum + m.count
+    let ns: u64 = std.perf.now_ns() - start
+
+    s.report(N, ns, checksum)?
+}
