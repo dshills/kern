@@ -26,6 +26,9 @@ type Options struct {
 	// where the program runs so user-level show-bounds-checks counts stay
 	// exact.
 	HoistChecks bool
+	// SkipProve omits the bounds-check proof pass for fast debug builds
+	// (where all runtime checks remain active and clang compiles at -O0).
+	SkipProve bool
 }
 
 // OptionsFor maps a build configuration's opt level to the passes the
@@ -33,10 +36,11 @@ type Options struct {
 func OptionsFor(optLevel string) Options { return Options{Inline: optLevel == "release"} }
 
 // ExecOptionsFor maps an opt level to the passes of a program that runs:
-// OptionsFor's, and in release the return merging, check hoisting, and library inliner.
+// in release all optimization passes plus Prove run; in debug Prove is skipped
+// for fast compile turnaround while keeping every runtime check intact.
 func ExecOptionsFor(optLevel string) Options {
 	release := optLevel == "release"
-	return Options{Inline: release, InlineLibrary: release, MergeReturns: release, HoistChecks: release}
+	return Options{Inline: release, InlineLibrary: release, MergeReturns: release, HoistChecks: release, SkipProve: !release}
 }
 
 // Run applies the passes to a lowered module in the fixed order
@@ -66,9 +70,11 @@ func Run(mod *ir.Module, o Options) error {
 			return fmt.Errorf("hoist-checks: %w", errs[0])
 		}
 	}
-	Prove(mod)
-	if errs := ir.Validate(mod); len(errs) > 0 {
-		return fmt.Errorf("prove: %w", errs[0])
+	if !o.SkipProve {
+		Prove(mod)
+		if errs := ir.Validate(mod); len(errs) > 0 {
+			return fmt.Errorf("prove: %w", errs[0])
+		}
 	}
 	if o.InlineLibrary {
 		InlineLibrary(mod)

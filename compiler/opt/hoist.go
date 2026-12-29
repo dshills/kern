@@ -2,6 +2,8 @@ package opt
 
 import (
 	"math"
+	"runtime"
+	"sync"
 
 	"github.com/dshills/kern/compiler/ir"
 	"github.com/dshills/kern/compiler/resolve"
@@ -17,12 +19,39 @@ import (
 // pre-loop check preserves exact trap kind, span, and zero-iteration
 // semantics (specs/prove-guards, ADR-008).
 func HoistChecks(mod *ir.Module) {
+	var todo []*ir.Func
 	for _, f := range mod.Funcs {
-		if f.Entry == nil || f.Intrinsic || f.Extern != "" || f.Inlined {
+		if f.Entry == nil || f.Intrinsic || f.Extern != "" || f.Inlined || !hasBoundsCheck(f) {
 			continue
 		}
-		hoistChecksIn(f)
+		todo = append(todo, f)
 	}
+	if len(todo) < 8 || runtime.NumCPU() < 2 {
+		for _, f := range todo {
+			hoistChecksIn(f)
+		}
+		return
+	}
+	workers := runtime.NumCPU()
+	if workers > len(todo) {
+		workers = len(todo)
+	}
+	jobs := make(chan *ir.Func, len(todo))
+	for _, f := range todo {
+		jobs <- f
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for f := range jobs {
+				hoistChecksIn(f)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func hoistChecksIn(f *ir.Func) {

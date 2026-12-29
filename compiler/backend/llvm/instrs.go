@@ -30,9 +30,12 @@ func (fe *fnEmit) place(p ir.Place) pl {
 	if p.Local != nil {
 		l := p.Local
 		if (l.Conv == ast.ConvView || l.Conv == ast.ConvEdit || l.Conv == ast.ConvOut) && isParam(fe.f, l) {
-			r := fe.next("t")
-			pt := fe.e.paramType(l)
-			fe.emit("%s = load %s, ptr %s", r, pt, fe.local(l))
+			r := fe.ssa.paramAddr[l]
+			if r == "" {
+				r = fe.next("t")
+				pt := fe.e.paramType(l)
+				fe.emit("%s = load %s, ptr %s", r, pt, fe.local(l))
+			}
 			if l.Conv == ast.ConvOut {
 				cur = pl{ptr: r, ty: l.Type}
 			} else {
@@ -227,6 +230,23 @@ func (fe *fnEmit) instr(in ir.Instr) {
 	case *ir.Const:
 		fe.constant(i)
 	case *ir.Load:
+		if i.Place.Local != nil && len(i.Place.Path) == 0 {
+			l := i.Place.Local
+			if reg := fe.ssa.paramVal[l]; reg != "" {
+				fe.vals[i.Dst] = reg
+				return
+			}
+			if fe.ssa.localPromoted[l] {
+				fe.vals[i.Dst] = fe.ssaVal[l]
+				if bs, ok := fe.ssaStr[l]; ok {
+					fe.strs[i.Dst] = bs
+				}
+				if tag, ok := fe.ssaTag[l]; ok {
+					fe.tags[i.Dst] = tag
+				}
+				return
+			}
+		}
 		p := fe.place(i.Place)
 		if p.seq || p.direct {
 			fe.vals[i.Dst] = p.ptr
@@ -240,11 +260,43 @@ func (fe *fnEmit) instr(in ir.Instr) {
 		fe.loadFrom(fe.v(i.Dst), i.Dst.Type, p.ptr)
 		fe.align = 0
 	case *ir.Store:
+		if i.Place.Local != nil && len(i.Place.Path) == 0 && fe.ssa.localPromoted[i.Place.Local] {
+			l := i.Place.Local
+			fe.ssaVal[l] = fe.v(i.Src)
+			if bs, ok := fe.strs[i.Src]; ok {
+				fe.ssaStr[l] = bs
+			} else {
+				delete(fe.ssaStr, l)
+			}
+			if tag, ok := fe.tags[i.Src]; ok {
+				fe.ssaTag[l] = tag
+			} else {
+				delete(fe.ssaTag, l)
+			}
+			return
+		}
 		p := fe.place(i.Place)
 		fe.align = p.align
 		fe.storeValue(i.Src, p.ptr)
 		fe.align = 0
 	case *ir.Move:
+		if i.Src.Local != nil && len(i.Src.Path) == 0 {
+			l := i.Src.Local
+			if reg := fe.ssa.paramVal[l]; reg != "" {
+				fe.vals[i.Dst] = reg
+				return
+			}
+			if fe.ssa.localPromoted[l] {
+				fe.vals[i.Dst] = fe.ssaVal[l]
+				if bs, ok := fe.ssaStr[l]; ok {
+					fe.strs[i.Dst] = bs
+				}
+				if tag, ok := fe.ssaTag[l]; ok {
+					fe.tags[i.Dst] = tag
+				}
+				return
+			}
+		}
 		p := fe.place(i.Src)
 		if isLarge(i.Dst.Type) {
 			fe.loadLarge(i.Dst, p.ptr)

@@ -1,8 +1,11 @@
 package opt
 
 import (
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/dshills/kern/compiler/ir"
 	"github.com/dshills/kern/compiler/resolve"
@@ -59,12 +62,54 @@ var readOnlyIntrinsics = map[string]bool{"load_be": true, "load_le": true,
 // that a test can force the pessimistic fallback.
 var maxRounds = 8
 
-func Prove(mod *ir.Module) {
-	for _, f := range mod.Funcs {
-		if !f.Inlined {
-			prove(f)
+func hasBoundsCheck(f *ir.Func) bool {
+	for _, b := range f.Blocks {
+		for _, in := range b.Instrs {
+			if _, ok := in.(*ir.CheckBounds); ok {
+				return true
+			}
 		}
 	}
+	return false
+}
+
+func Prove(mod *ir.Module) {
+	var todo []*ir.Func
+	for _, f := range mod.Funcs {
+		if !f.Inlined && f.Entry != nil && hasBoundsCheck(f) {
+			todo = append(todo, f)
+		}
+	}
+	if len(todo) < 8 || runtime.NumCPU() < 2 {
+		for _, f := range todo {
+			prove(f)
+		}
+		return
+	}
+	// Dispatch largest functions first (LPT) so giant CFGs start immediately.
+	sort.Slice(todo, func(i, j int) bool {
+		return len(todo[i].Blocks) > len(todo[j].Blocks)
+	})
+	workers := runtime.NumCPU()
+	if workers > len(todo) {
+		workers = len(todo)
+	}
+	jobs := make(chan *ir.Func, len(todo))
+	for _, f := range todo {
+		jobs <- f
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for f := range jobs {
+				prove(f)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func prove(f *ir.Func) {

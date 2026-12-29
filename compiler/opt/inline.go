@@ -58,6 +58,14 @@ var InlineSingleSite = true
 // is linear in the module's size.
 var MaxCallerSize = 2048
 
+// MaxPureCalleeExpansion bounds module-wide duplication of a multi-site pure
+// callee (one with no bounds checks and no access parameters or returns).
+// Inlining such a callee cannot expose any bounds-check proof facts to Prove,
+// so duplicating a high-fan-in utility helper thousands of times before LLVM
+// only bloats IR and slows optimization; LLVM's own cost-modeled inliner still
+// handles it within each codegen unit.
+var MaxPureCalleeExpansion = 4096
+
 // Inline rewrites every eligible direct call site of the module (PLAN.md
 // 6.2, 6.3), callees before callers, and marks the functions nothing
 // references afterwards as Inlined. The result is a function of the module
@@ -78,9 +86,14 @@ func Inline(mod *ir.Module) {
 		sites:     sites,
 		cold:      cold,
 		loops:     make(map[*ir.Func]bool, len(funcs)),
+		pureSkip:  make(map[*ir.Func]bool),
 	}
 	for _, f := range funcs {
-		in.sizes[f] = size(f)
+		sz := size(f)
+		in.sizes[f] = sz
+		if sites[f] > 1 && sites[f]*sz > MaxPureCalleeExpansion && isPureNoCheck(f) {
+			in.pureSkip[f] = true
+		}
 	}
 	for _, f := range callOrderSkip(mod, funcs, cold) {
 		if f.Entry == nil {
@@ -103,6 +116,29 @@ type inliner struct {
 	cold      map[*ir.Func]bool
 	loops     map[*ir.Func]bool
 	rawWr     map[*ir.Func]bool
+	pureSkip  map[*ir.Func]bool
+}
+
+// isPureNoCheck reports whether g contains no bounds checks and takes/returns
+// no accesses, so pre-LLVM inlining of g cannot expose proof facts to Prove.
+func isPureNoCheck(g *ir.Func) bool {
+	if g.Entry == nil {
+		return false
+	}
+	for _, p := range g.Params {
+		if p.Conv == ast.ConvView || p.Conv == ast.ConvEdit || p.Conv == ast.ConvOut {
+			return false
+		}
+		if _, isAcc := p.Type.(*resolve.Access); isAcc {
+			return false
+		}
+	}
+	for _, r := range g.Rets {
+		if _, isAcc := r.(*resolve.Access); isAcc {
+			return false
+		}
+	}
+	return !hasBoundsCheck(g)
 }
 
 func (in *inliner) hasLoopCached(g *ir.Func) bool {
@@ -187,6 +223,8 @@ func (in *inliner) eligible(f, g *ir.Func) bool {
 		return false // a cold growth slow path stays out of its hot caller
 	case recursive[g]:
 		return false // a recursive function, or one in a recursive component, is never copied
+	case in.pureSkip[g]:
+		return false // high-fan-in pure leaf: avoid module-wide IR bloat before LLVM
 	}
 	for _, p := range g.Params {
 		if p.Conv == ast.ConvOut {

@@ -32,8 +32,10 @@ type emitter struct {
 	abiDeclared bool
 	errs        []error
 	thunks      int
-	dbg         *debugInfo // DWARF metadata, nil without debug info
-	rec         *recording // runtime-entry requests, nil unless Options.Record
+	dbg          *debugInfo       // DWARF metadata, nil without debug info
+	rec          *recording       // runtime-entry requests, nil unless Options.Record
+	multiUnit   bool             // true in EmitUnits (parallel codegen units)
+	globalFnLoc map[string]int64 // pre-assigned global fnLoc indices in multiUnit mode
 }
 
 // lty maps a type to its LLVM type in registers (bool is i1).

@@ -2,6 +2,10 @@ package ir
 
 import (
 	"fmt"
+	"runtime"
+	"sort"
+	"sync"
+	"sync/atomic"
 
 	"github.com/dshills/kern/compiler/resolve"
 )
@@ -10,27 +14,71 @@ import (
 // returns one error per violation. It must pass after lowering and after
 // every later pass.
 func Validate(m *Module) []error {
-	var errs []error
 	// a block's File, when set, names a file some function of the module
 	// was lowered against: the backends and the reports never see a file
 	// the program did not load (specs/cross-file-inlining/SPEC.md R4)
 	declared := map[string]bool{}
+	var todo []*Func
 	for _, f := range m.Funcs {
 		if f.File != "" {
 			declared[f.File] = true
 		}
-	}
-	for _, f := range m.Funcs {
 		if f.Intrinsic || f.Extern != "" || f.Entry == nil {
 			continue
 		}
+		todo = append(todo, f)
+	}
+	validateFunc := func(f *Func) []error {
+		var ferrs []error
 		for _, b := range f.Blocks {
 			if b.File != "" && !declared[b.File] {
-				errs = append(errs, fmt.Errorf("%s: block %s: file %q is not declared by any function of the module", f.Name, blockName(b), b.File))
+				ferrs = append(ferrs, fmt.Errorf("%s: block %s: file %q is not declared by any function of the module", f.Name, blockName(b), b.File))
 			}
 		}
 		v := &validator{f: f, consts: map[*Value]bool{}, defs: map[*Value]Instr{}}
-		errs = append(errs, v.run()...)
+		return append(ferrs, v.run()...)
+	}
+	if len(todo) < 16 || runtime.NumCPU() < 2 {
+		var errs []error
+		for _, f := range todo {
+			errs = append(errs, validateFunc(f)...)
+		}
+		return errs
+	}
+	perFunc := make([][]error, len(todo))
+	// Schedule largest functions first (LPT) with atomic work-stealing so
+	// large CFGs never pile onto one worker or start late in the tail.
+	order := make([]int, len(todo))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool {
+		return len(todo[order[a]].Blocks) > len(todo[order[b]].Blocks)
+	})
+	workers := runtime.NumCPU()
+	if workers > len(todo) {
+		workers = len(todo)
+	}
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				k := int(nextIdx.Add(1) - 1)
+				if k >= len(order) {
+					break
+				}
+				i := order[k]
+				perFunc[i] = validateFunc(todo[i])
+			}
+		}()
+	}
+	wg.Wait()
+	var errs []error
+	for _, fe := range perFunc {
+		errs = append(errs, fe...)
 	}
 	return errs
 }
@@ -80,7 +128,6 @@ type validator struct {
 	errs   []error
 	consts map[*Value]bool
 	defs   map[*Value]Instr
-	in     map[*Block]*vstate
 	idx    map[*Local]int // a local's index in every state's own
 	locals []*Local       // by index
 }
@@ -146,7 +193,19 @@ func (v *validator) run() []error {
 			v.setOwn(entry, p, owOwned)
 		}
 	}
-	v.in = map[*Block]*vstate{v.f.Entry: entry}
+	nb := v.f.Entry.ID + 1
+	for _, b := range v.f.Blocks {
+		if b.ID+1 > nb {
+			nb = b.ID + 1
+		}
+		for _, succ := range successors(b) {
+			if succ.ID+1 > nb {
+				nb = succ.ID + 1
+			}
+		}
+	}
+	inState := make([]*vstate, nb)
+	inState[v.f.Entry.ID] = entry
 	// worklist over the CFG. A block is visited again only when its
 	// incoming state changed, and a correct function's state changes at
 	// most once per local (owned becomes moved; a temporary or a trivial
@@ -154,29 +213,44 @@ func (v *validator) run() []error {
 	// predecessor's first contribution. The bound below is that count with
 	// a margin; only a function with an access open on one path and closed
 	// on another, already reported, can exceed it by flipping forever.
-	preds := map[*Block]int{}
+	preds := make([]int, nb)
 	for _, b := range v.f.Blocks {
 		for _, succ := range successors(b) {
-			preds[succ]++
+			preds[succ.ID]++
 		}
 	}
-	work := []*Block{v.f.Entry}
-	visited := map[*Block]int{}
-	for len(work) > 0 {
-		b := work[0]
-		work = work[1:]
-		visited[b]++
-		if visited[b] > 8+preds[b]+len(v.f.Locals)+len(v.f.Params) {
+	work := make([]*Block, 1, nb)
+	work[0] = v.f.Entry
+	inQueue := make([]bool, nb)
+	inQueue[v.f.Entry.ID] = true
+	visited := make([]int, nb)
+	limitBase := 8 + len(v.f.Locals) + len(v.f.Params)
+	for head := 0; head < len(work); head++ {
+		b := work[head]
+		inQueue[b.ID] = false
+		visited[b.ID]++
+		if visited[b.ID] > limitBase+preds[b.ID] {
 			v.errorf("%s: ownership state does not converge", blockName(b))
 			continue
 		}
-		out := v.transfer(b, v.in[b].clone())
-		for _, succ := range successors(b) {
-			if cur, ok := v.in[succ]; !ok {
-				v.in[succ] = out.clone()
-				work = append(work, succ)
+		out := v.transfer(b, inState[b.ID].clone())
+		succs := successors(b)
+		for si, succ := range succs {
+			if cur := inState[succ.ID]; cur == nil {
+				if si == len(succs)-1 {
+					inState[succ.ID] = out
+				} else {
+					inState[succ.ID] = out.clone()
+				}
+				if !inQueue[succ.ID] {
+					inQueue[succ.ID] = true
+					work = append(work, succ)
+				}
 			} else if changed := v.join(succ, cur, out); changed {
-				work = append(work, succ)
+				if !inQueue[succ.ID] {
+					inQueue[succ.ID] = true
+					work = append(work, succ)
+				}
 			}
 		}
 	}

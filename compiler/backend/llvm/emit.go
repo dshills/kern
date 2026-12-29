@@ -131,59 +131,7 @@ func emitWith(mod *ir.Module, opts Options) (*emitter, string, []error) {
 	if len(mod.Tests) > 0 {
 		e.testMain(mod)
 	} else if mod.Entry != "" {
-		entry := mod.Func(mod.Entry)
-		ret := e.retType(entry)
-		entrySym := "@main"
-		if opts.Freestanding {
-			entrySym = "@kern_main" // the startup code calls it and halts with its result
-		}
-		// a hosted program's main receives argc and argv and hands them to
-		// the runtime for std/io's args(); a freestanding image has none
-		// the program's file, which a trap raised by the runtime itself
-		// (a stack check, a mutex misuse) names in its record: the file
-		// declaring main
-		// The thunk that calls main carries main's location under an
-		// entry of its own (entryMarker), made before the table is written.
-		thunkMarker, thunkCall := e.entryMarker(mod.Entry), ""
-		if opts.KeepFrames {
-			thunkCall = " noinline" // a debug --backtrace build keeps every user frame, main's too
-		}
-		params, setArgs := "", e.fnLocTable()+e.lineTables()
-		if entry.File != "" {
-			setArgs += fmt.Sprintf("  call void @kern_set_file(ptr %s)\n", e.fileSym(entry.File))
-			e.declare("kern_set_file", "void (ptr)")
-		}
-		if !opts.Freestanding {
-			params = "i32 %argc, ptr %argv"
-			setArgs += "  call void @kern_set_args(i32 %argc, ptr %argv)\n"
-			e.declare("kern_set_args", "void (i32, ptr)")
-		}
-		// the startup contract (specs/runtime/PLAN.md): the setters, then
-		// kern_start with the ABI symbol's address (the reference that
-		// makes a runtime of another ABI version fail to link), then
-		// kern_run_main with a thunk that calls main and widens its result
-		// to the exit status. LLVM is free to inline main into the thunk,
-		// as it inlined it into the C main before there was a thunk: the
-		// inlined body is then optimized a second time in its caller,
-		// which the benchmark loops depend on (ring_buffer lost a fifth of
-		// its speed to a noinline here). The thunk therefore carries
-		// main's location marker: a fault in the inlined main is found in
-		// main, and when main keeps a frame of its own the backtrace
-		// drops the thunk's behind it (rt_trap.c).
-		if ret == "void" {
-			fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  call %s %s()%s\n  ret i32 0\n}\n", e.attrRef(), thunkMarker, retOrVoid(ret), fnSym(mod.Entry), thunkCall)
-		} else if len(entry.Rets) == 1 && resolve.IsInteger(entry.Rets[0]) {
-			_, signed := intBits(entry.Rets[0])
-			op := widenOp(ret, signed)
-			if op == "" {
-				fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  %%r = call i32 %s()%s\n  ret i32 %%r\n}\n", e.attrRef(), thunkMarker, fnSym(mod.Entry), thunkCall)
-			} else {
-				fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  %%r = call %s %s()%s\n  %%s = %s %s %%r to i32\n  ret i32 %%s\n}\n", e.attrRef(), thunkMarker, ret, fnSym(mod.Entry), thunkCall, op, ret)
-			}
-		} else {
-			e.errs = append(e.errs, fmt.Errorf("%s: main must return () or an integer type, got %v", mod.Entry, entry.Rets))
-		}
-		fmt.Fprintf(&e.sb, "define i32 %s(%s)%s {\nentry:\n%s%s  %%s = call i32 @kern_run_main(ptr @kern.entry)\n  ret i32 %%s\n}\n", entrySym, params, e.attrRef(), setArgs, e.startCall())
+		e.emitHostedEntry(mod)
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "; kern %s\ntarget triple = \"%s\"\n\n", mod.Name, triple)
@@ -202,6 +150,44 @@ func emitWith(mod *ir.Module, opts Options) (*emitter, string, []error) {
 		fmt.Fprintf(&out, "attributes #0 = {%s }\n", attrs)
 	}
 	return e, out.String(), e.errs
+}
+
+func (e *emitter) emitHostedEntry(mod *ir.Module) {
+	opts := e.opts
+	entry := mod.Func(mod.Entry)
+	ret := e.retType(entry)
+	entrySym := "@main"
+	if opts.Freestanding {
+		entrySym = "@kern_main" // the startup code calls it and halts with its result
+	}
+	thunkMarker, thunkCall := e.entryMarker(mod.Entry), ""
+	if opts.KeepFrames {
+		thunkCall = " noinline" // a debug --backtrace build keeps every user frame, main's too
+	}
+	params, setArgs := "", e.fnLocTable()+e.lineTables()
+	if entry.File != "" {
+		setArgs += fmt.Sprintf("  call void @kern_set_file(ptr %s)\n", e.fileSym(entry.File))
+		e.declare("kern_set_file", "void (ptr)")
+	}
+	if !opts.Freestanding {
+		params = "i32 %argc, ptr %argv"
+		setArgs += "  call void @kern_set_args(i32 %argc, ptr %argv)\n"
+		e.declare("kern_set_args", "void (i32, ptr)")
+	}
+	if ret == "void" {
+		fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  call %s %s()%s\n  ret i32 0\n}\n", e.attrRef(), thunkMarker, retOrVoid(ret), fnSym(mod.Entry), thunkCall)
+	} else if len(entry.Rets) == 1 && resolve.IsInteger(entry.Rets[0]) {
+		_, signed := intBits(entry.Rets[0])
+		op := widenOp(ret, signed)
+		if op == "" {
+			fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  %%r = call i32 %s()%s\n  ret i32 %%r\n}\n", e.attrRef(), thunkMarker, fnSym(mod.Entry), thunkCall)
+		} else {
+			fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  %%r = call %s %s()%s\n  %%s = %s %s %%r to i32\n  ret i32 %%s\n}\n", e.attrRef(), thunkMarker, ret, fnSym(mod.Entry), thunkCall, op, ret)
+		}
+	} else {
+		e.errs = append(e.errs, fmt.Errorf("%s: main must return () or an integer type, got %v", mod.Entry, entry.Rets))
+	}
+	fmt.Fprintf(&e.sb, "define i32 %s(%s)%s {\nentry:\n%s%s  %%s = call i32 @kern_run_main(ptr @kern.entry)\n  ret i32 %%s\n}\n", entrySym, params, e.attrRef(), setArgs, e.startCall())
 }
 
 // fnAttrs is the attribute group every function carries. Hosted builds probe
@@ -373,6 +359,10 @@ type fnEmit struct {
 	retExit  bool                 // merge multi-ret aggregate returns through %ret.slot -> %ret.exit
 	labels   map[*ir.Block]string
 	cur      *ir.Block
+	ssa      ssaPlan              // locals promoted directly to LLVM SSA registers
+	ssaVal   map[*ir.Local]string // current SSA register/constant for each promoted local
+	ssaStr   map[*ir.Local][]byte // propagated string literal bytes for promoted locals
+	ssaTag   map[*ir.Local]int    // propagated payload-free union tags for promoted locals
 }
 
 // trapEdge is one check's branch into the function's shared trap block:
@@ -723,7 +713,7 @@ func (e *emitter) function(f *ir.Func) {
 		e.rec.f, e.rec.b, e.rec.in = f, nil, nil
 		defer func() { e.rec.f, e.rec.b, e.rec.in = nil, nil, nil }()
 	}
-	fe := &fnEmit{e: e, f: f, vals: map[*ir.Value]string{}, accs: map[*ir.Value]bool{}, addrs: map[*ir.Value]string{}, strs: map[*ir.Value][]byte{}, tags: map[*ir.Value]int{}, packed: map[*ir.Value]bool{}, labels: map[*ir.Block]string{}}
+	fe := &fnEmit{e: e, f: f, vals: map[*ir.Value]string{}, accs: map[*ir.Value]bool{}, addrs: map[*ir.Value]string{}, strs: map[*ir.Value][]byte{}, tags: map[*ir.Value]int{}, packed: map[*ir.Value]bool{}, labels: map[*ir.Block]string{}, ssa: planSSA(e, f), ssaVal: map[*ir.Local]string{}, ssaStr: map[*ir.Local][]byte{}, ssaTag: map[*ir.Local]int{}}
 	for _, b := range f.Blocks {
 		fe.labels[b] = fmt.Sprintf("bb%d", b.ID)
 	}
@@ -753,8 +743,11 @@ func (e *emitter) function(f *ir.Func) {
 		// library: every trap inside reports them
 		ps = append(ps, "i64 %span.s", "i64 %span.e", "ptr %span.f")
 	}
-	// locals: allocas for every slot; parameters are stored into theirs
+	// locals: allocas for every slot not promoted to SSA; parameters are stored into theirs
 	for _, l := range f.Locals {
+		if fe.ssa.skipAlloca(l) {
+			continue
+		}
 		switch l.Conv {
 		case ast.ConvView, ast.ConvEdit, ast.ConvOut:
 			if isParam(f, l) {
@@ -768,7 +761,10 @@ func (e *emitter) function(f *ir.Func) {
 		pt := e.paramType(p)
 		if f.Closure && i < f.Captures {
 			// a captured access arrives through the environment
-			fmt.Fprintf(&fe.pstores, "  %%p%d.env = getelementptr %s, ptr %%env, i32 0, i32 %d\n  %%p%d = load %s, ptr %%p%d.env\n  store %s %%p%d, ptr %s\n", i, e.envType(f), i, i, pt, i, pt, i, fe.local(p))
+			fmt.Fprintf(&fe.pstores, "  %%p%d.env = getelementptr %s, ptr %%env, i32 0, i32 %d\n  %%p%d = load %s, ptr %%p%d.env\n", i, e.envType(f), i, i, pt, i)
+			if fe.ssa.paramAddr[p] == "" {
+				fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
+			}
 			continue
 		}
 		if p.Conv == ast.ConvOut || p.Conv == ast.ConvView || p.Conv == ast.ConvEdit {
@@ -776,7 +772,12 @@ func (e *emitter) function(f *ir.Func) {
 				// a sequence access arrives as two scalars
 				fmt.Fprintf(&fe.pstores, "  %%p%d.a = insertvalue { ptr, i64 } undef, ptr %%p%d.p, 0\n  %%p%d = insertvalue { ptr, i64 } %%p%d.a, i64 %%p%d.n, 1\n", i, i, i, i, i)
 			}
-			fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
+			if fe.ssa.paramAddr[p] == "" {
+				fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
+			}
+			continue
+		}
+		if fe.ssa.paramVal[p] != "" {
 			continue
 		}
 		if pt == "i1" {
@@ -892,12 +893,22 @@ func (e *emitter) function(f *ir.Func) {
 		dbgSuffix = " !dbg " + e.dbg.subprogram(f)
 	}
 	linkage, attrs := "", ""
-	if f.Library {
+	switch {
+	case e.multiUnit:
+		if f.Extern == "" {
+			linkage = "hidden "
+		}
+		if f.Library && ir.ColdLibrary[baseName(f.Name)] {
+			attrs = " noinline cold"
+		} else if !f.Library && f.Cold && !e.opts.KeepFrames {
+			attrs = " noinline cold"
+		}
+	case f.Library:
 		linkage = "internal " // a library instantiation is private to the program: inlined and discarded
 		if ir.ColdLibrary[baseName(f.Name)] {
 			attrs = " noinline cold" // a growth or allocation path: kept out of the hot operations that call it
 		}
-	} else if (e.mod.Entry != "" || len(e.mod.Tests) > 0) && f.Extern == "" {
+	case (e.mod.Entry != "" || len(e.mod.Tests) > 0) && f.Extern == "":
 		// a program's own functions are reached only from the module (the
 		// entry through its wrapper, the rest by call or function value), so
 		// they are private too, except one exported under a C name: LLVM then
@@ -937,6 +948,12 @@ func (fe *fnEmit) marker() string {
 	e := fe.e
 	if e.opts.Freestanding {
 		return ""
+	}
+	if e.multiUnit {
+		if fe.f.Library {
+			return e.markerFor(-1)
+		}
+		return e.markerFor(e.globalFnLoc[fe.f.Name])
 	}
 	idx := int64(-1)
 	if !fe.f.Library {

@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/dshills/kern/compiler/backend/llvm"
 	"github.com/dshills/kern/compiler/check"
@@ -192,16 +193,16 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 		}
 		lo.Sources["std/core.kern"] = resolve.Prelude(opts.Opt == "release")
 	}
-	text, errs := llvm.EmitWith(mod, lo)
-	if len(errs) > 0 {
-		return fmt.Errorf("backend: %v", errs[0])
-	}
-	if opts.EmitLLVM != "" {
-		if err := os.WriteFile(opts.EmitLLVM, []byte(text), 0o644); err != nil {
-			return err
-		}
-	}
 	if opts.Freestanding {
+		text, errs := llvm.EmitWith(mod, lo)
+		if len(errs) > 0 {
+			return fmt.Errorf("backend: %v", errs[0])
+		}
+		if opts.EmitLLVM != "" {
+			if err := os.WriteFile(opts.EmitLLVM, []byte(text), 0o644); err != nil {
+				return err
+			}
+		}
 		return buildFreestanding(text, out, triple, opts)
 	}
 	clang, err := exec.LookPath("clang")
@@ -213,19 +214,21 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 		return err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	ll := filepath.Join(dir, "prog.ll")
-	if err := os.WriteFile(ll, []byte(text), 0o644); err != nil {
-		return err
-	}
-	level := "-O1"
+
+	// Debug compiles user IR at -O0 for fast build turnaround while keeping
+	// the cached C runtime compiled at -O1 (-O2 in release) so runtime helpers
+	// remain fast and runtime cache keys are unchanged.
+	progLevel := "-O0"
+	rtLevel := "-O1"
 	if opts.Opt == "release" {
-		level = "-O2"
+		progLevel = "-O2"
+		rtLevel = "-O2"
 	}
 	// the runtime's own flags, everything its object depends on; frame
 	// pointers in it too: the fault handler walks the chain through it
 	// (specs/native-trap-loc); -ffile-compilation-dir=. keeps the object
 	// and fingerprint independent of the caller's working directory
-	rtFlags := []string{level, "-ffp-model=strict", "-fno-omit-frame-pointer", "-ffile-compilation-dir=."}
+	rtFlags := []string{rtLevel, "-ffp-model=strict", "-fno-omit-frame-pointer", "-ffile-compilation-dir=."}
 	// The runtime is one object, and a program uses a part of it. The
 	// linker drops what the program does not reach, and with it the
 	// system functions only that part imports: the dynamic loader binds
@@ -257,14 +260,56 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 	if triple != HostTriple() {
 		rtFlags = append(rtFlags, "-target", triple)
 	}
-	rt := runtimeObject(clang, rtFlags)
+	// Resolve/compile the cached runtime object concurrently with LLVM IR
+	// emission and CGU codegen so the clang -E -v cache check adds zero
+	// critical-path latency.
+	rtCh := make(chan string, 1)
+	go func() {
+		rtCh <- runtimeObject(clang, rtFlags)
+	}()
+
+	var linkInputs []string
+	nCGU := 1
+	if opts.EmitLLVM == "" {
+		nCGU = llvm.RecommendedCGUs(mod, opts.Opt == "release")
+	}
+	if nCGU > 1 {
+		objs, err := emitAndCompileUnitsParallel(clang, dir, mod, lo, nCGU, progLevel, triple, strip, apple, opts)
+		if err != nil {
+			<-rtCh
+			return err
+		}
+		linkInputs = objs
+	} else {
+		text, errs := llvm.EmitWith(mod, lo)
+		if len(errs) > 0 {
+			<-rtCh
+			return fmt.Errorf("backend: %v", errs[0])
+		}
+		if opts.EmitLLVM != "" {
+			if err := os.WriteFile(opts.EmitLLVM, []byte(text), 0o644); err != nil {
+				<-rtCh
+				return err
+			}
+		}
+		ll := filepath.Join(dir, "prog.ll")
+		if err := os.WriteFile(ll, []byte(text), 0o644); err != nil {
+			<-rtCh
+			return err
+		}
+		linkInputs = []string{ll}
+	}
+
+	rt := <-rtCh
 	if rt == "" {
 		rt = filepath.Join(dir, "kern_rt.c")
 		if err := os.WriteFile(rt, []byte(hosted.Source), 0o644); err != nil {
 			return err
 		}
 	}
-	args := []string{level, "-Wno-override-module", "-ffp-model=strict", "-fno-omit-frame-pointer", "-o", out, ll, rt}
+	args := []string{progLevel, "-Wno-override-module", "-ffp-model=strict", "-fno-omit-frame-pointer", "-o", out}
+	args = append(args, linkInputs...)
+	args = append(args, rt)
 	switch {
 	case strip && apple:
 		args = append(args, "-Wl,-dead_strip")
@@ -302,6 +347,62 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 		return fmt.Errorf("clang failed: %v: %s", err, msg)
 	}
 	return nil
+}
+
+// emitAndCompileUnitsParallel emits each CGU's LLVM IR in parallel and
+// immediately compiles it with `clang -c` on the same worker goroutine so IR
+// emission and object codegen overlap across cores.
+func emitAndCompileUnitsParallel(clang, dir string, mod *ir.Module, lo llvm.Options, nCGU int, level, triple string, strip, apple bool, opts Options) ([]string, error) {
+	baseArgs := []string{level, "-Wno-override-module", "-ffp-model=strict", "-fno-omit-frame-pointer", "-c"}
+	if strip && !apple {
+		baseArgs = append(baseArgs, "-ffunction-sections", "-fdata-sections")
+	}
+	if opts.TSan {
+		baseArgs = append(baseArgs, "-fsanitize=thread", "-g")
+	}
+	if opts.Sanitize {
+		baseArgs = append(baseArgs, sanitizeFlags...)
+	}
+	if opts.Debug {
+		baseArgs = append(baseArgs, "-g", "-O0")
+	}
+	if triple != HostTriple() {
+		baseArgs = append(baseArgs, "-target", triple)
+	}
+
+	var mu sync.Mutex
+	var objs []string
+	errs := llvm.EmitUnitsEach(mod, lo, nCGU, func(idx, total int, text string) error {
+		ll := filepath.Join(dir, fmt.Sprintf("cgu_%d.ll", idx))
+		obj := filepath.Join(dir, fmt.Sprintf("cgu_%d.o", idx))
+		if err := os.WriteFile(ll, []byte(text), 0o644); err != nil {
+			return err
+		}
+		args := make([]string, 0, len(baseArgs)+3)
+		args = append(args, baseArgs...)
+		args = append(args, "-o", obj, ll)
+		cmd := exec.Command(clang, args...)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			msg := stderr.String()
+			if len(msg) > 4096 {
+				msg = msg[:4096]
+			}
+			return fmt.Errorf("clang failed on unit %d: %v: %s", idx, err, msg)
+		}
+		mu.Lock()
+		if objs == nil {
+			objs = make([]string, total)
+		}
+		objs[idx] = obj
+		mu.Unlock()
+		return nil
+	})
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("backend: %v", errs[0])
+	}
+	return objs, nil
 }
 
 // runtimeObject is the hosted runtime compiled with flags: from the

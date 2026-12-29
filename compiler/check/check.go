@@ -2,7 +2,10 @@ package check
 
 import (
 	"fmt"
+	"runtime"
 	"sort"
+	"sync"
+	"sync/atomic"
 
 	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/diag"
@@ -45,13 +48,20 @@ func CheckModules(prog *resolve.Program, keep func(module string) bool) []diag.D
 	if prog.Main != prog.Core && kept(prog.Main) {
 		files = append(files, prog.Main.Files...)
 	}
+	type checkJob struct {
+		file string
+		fd   *resolve.FuncDecl
+		body *ast.Block
+		impl *ast.ImplDecl // non-nil for destructor check
+	}
+	var jobs []checkJob
 	for _, f := range files {
 		core := prog.IsStd(f.Module)
 		for _, d := range f.Decls {
 			switch d := d.(type) {
 			case *ast.FuncDecl:
 				if fd := c.info.Funcs[d]; fd != nil && d.Body != nil {
-					c.checkFunc(f.Name, fd, d.Body, false)
+					jobs = append(jobs, checkJob{file: f.Name, fd: fd, body: d.Body})
 				}
 				if d.Body == nil && d.Extern == "" && !core {
 					c.errorf("SYNTAX", f.Name, d.Pos, "function %s has no body", d.Name)
@@ -59,7 +69,7 @@ func CheckModules(prog *resolve.Program, keep func(module string) bool) []diag.D
 			case *ast.ImplDecl:
 				for _, fn := range d.Funcs {
 					if fd := c.info.Funcs[fn]; fd != nil && fn.Body != nil {
-						c.checkFunc(f.Name, fd, fn.Body, false)
+						jobs = append(jobs, checkJob{file: f.Name, fd: fd, body: fn.Body})
 					} else if fn.Body == nil && !core {
 						c.errorf("SYNTAX", f.Name, fn.Pos, "method %s has no body", fn.Name)
 					}
@@ -68,7 +78,7 @@ func CheckModules(prog *resolve.Program, keep func(module string) bool) []diag.D
 					if self := c.info.Decls[d.Destructor]; self != nil {
 						_ = self
 					}
-					c.checkDestructor(f.Name, d)
+					jobs = append(jobs, checkJob{file: f.Name, impl: d})
 				}
 			case *ast.StructDecl:
 				for _, fl := range d.Fields {
@@ -87,6 +97,85 @@ func CheckModules(prog *resolve.Program, keep func(module string) bool) []diag.D
 						}
 					}
 				}
+			}
+		}
+	}
+	if len(jobs) < 24 || runtime.NumCPU() < 2 {
+		for _, j := range jobs {
+			if j.impl != nil {
+				c.checkDestructor(j.file, j.impl)
+			} else {
+				c.checkFunc(j.file, j.fd, j.body, false)
+			}
+		}
+	} else {
+		workers := runtime.NumCPU()
+		if workers > len(jobs) {
+			workers = len(jobs)
+		}
+		type workerRes struct {
+			diags         []diag.Diagnostic
+			drops         map[any][]*resolve.Symbol
+			assignDrop    map[*ast.Assign]bool
+			twoPhase      map[resolve.TwoPhaseArg]bool
+			outFieldDrops map[any]map[*resolve.Symbol][]string
+			ownedSubject  map[any]bool
+		}
+		results := make([]workerRes, workers)
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				// Shallow copy of resolve.Info with per-worker write-only maps;
+				// all resolver-populated maps are read-only during check.
+				localInfo := *prog.Info
+				localInfo.Drops = map[any][]*resolve.Symbol{}
+				localInfo.AssignDrop = map[*ast.Assign]bool{}
+				localInfo.TwoPhase = map[resolve.TwoPhaseArg]bool{}
+				localInfo.OutFieldDrops = map[any]map[*resolve.Symbol][]string{}
+				localInfo.OwnedSubject = map[any]bool{}
+				wc := &checker{prog: prog, info: &localInfo}
+				for {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(jobs) {
+						break
+					}
+					j := jobs[i]
+					if j.impl != nil {
+						wc.checkDestructor(j.file, j.impl)
+					} else {
+						wc.checkFunc(j.file, j.fd, j.body, false)
+					}
+				}
+				results[w] = workerRes{
+					diags:         wc.diags,
+					drops:         localInfo.Drops,
+					assignDrop:    localInfo.AssignDrop,
+					twoPhase:      localInfo.TwoPhase,
+					outFieldDrops: localInfo.OutFieldDrops,
+					ownedSubject:  localInfo.OwnedSubject,
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, r := range results {
+			c.diags = append(c.diags, r.diags...)
+			for k, v := range r.drops {
+				prog.Info.Drops[k] = v
+			}
+			for k, v := range r.assignDrop {
+				prog.Info.AssignDrop[k] = v
+			}
+			for k, v := range r.twoPhase {
+				prog.Info.TwoPhase[k] = v
+			}
+			for k, v := range r.outFieldDrops {
+				prog.Info.OutFieldDrops[k] = v
+			}
+			for k, v := range r.ownedSubject {
+				prog.Info.OwnedSubject[k] = v
 			}
 		}
 	}
