@@ -38,6 +38,11 @@ impl Map {
     // insert stores key -> val, replacing the value of a present key.
     func insert(edit self, key: u64, val: u64) {
         if self.count * 4usize >= self.cap * 3usize { self.grow() }
+        self.insert_ready(key, val)
+    }
+
+    // The caller has established room for one more entry.
+    func insert_ready(edit self, key: u64, val: u64) {
         i := self.probe(key)
         if self.states.get(i) == 2u8 {
             with v := self.vals.at(i) { v = val }
@@ -53,8 +58,9 @@ impl Map {
     // destroyed by the reassignment (Rule 5.1.9).
     func grow(edit self) {
         bigger := new_map(self.bits + 1u32)
+        // Even a full old table would fill at most half of the new one.
         for i in 0usize..self.cap {
-            if self.states.get(i) == 2u8 { bigger.insert(self.keys.get(i), self.vals.get(i)) }
+            if self.states.get(i) == 2u8 { bigger.insert_ready(self.keys.get(i), self.vals.get(i)) }
         }
         self = bigger
     }

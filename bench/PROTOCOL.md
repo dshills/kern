@@ -65,6 +65,14 @@ benchmarking (`specs/bench-interleave/SPEC.md`). kern rows exist for `--opt rele
 `--opt debug`; the user-level handle code and the library's internals are
 reported as separate rows where the workload has both (§2.3(a)/(b)).
 
+When Blood or Rattle runs, the report also gives kern's release throughput
+divided by each language's release throughput. A ratio above 1 favors kern.
+These comparisons use the same paired geometric mean and 95% interval as
+the C/Rust targets, computed from the original operation counts and times.
+They require every round and matching work counts and checksums for the two
+main programs. Debug builds, SIMD variants and failure twins stay out of
+the ratios. The C/Rust targets are unchanged.
+
 ## Phase 3 workloads (PLAN.md 3.4)
 
 | Workload | ops | What is timed |

@@ -81,6 +81,49 @@ func aliasingExperiment(root, buildDir, kernBin string, runs int, rows []*row) s
 	return b.String()
 }
 
+// peerComparisons uses the unrounded times from the same rounds. Keep the
+// C/Rust targets independent of which optional toolchains were installed.
+func peerComparisons(rows []*row, rounds int) string {
+	var kern *row
+	for _, r := range rows {
+		if r.lang == "kern" && r.cfg == "release" && r.isMain() {
+			kern = r
+			break
+		}
+	}
+	if kern == nil || len(kern.runs) == 0 {
+		return ""
+	}
+	first := kern.runs[0]
+	valid := func(r *row) bool {
+		for _, x := range r.runs {
+			if x.ops == 0 || x.ops != first.ops || x.checksum != first.checksum || x.ns == 0 {
+				return false
+			}
+		}
+		return true
+	}
+	var b strings.Builder
+	for _, ref := range rows {
+		if (ref.lang != "blood" && ref.lang != "rattle") || ref.cfg != "release" || !ref.isMain() || len(ref.runs) == 0 {
+			continue
+		}
+		// A fast but incomplete or different computation isn't comparable.
+		if !valid(kern) || !valid(ref) {
+			fmt.Fprintf(&b, "Throughput kern/%s unavailable (invalid time, operation count or checksum mismatch).\n\n", ref.lang)
+			continue
+		}
+		ratios := pairedRatios(kern, ref, throughput)
+		mean, lo, hi, ok := geoMeanCI(ratios)
+		if !ok || len(ratios) != rounds {
+			fmt.Fprintf(&b, "Throughput kern/%s unavailable (%d of %d paired rounds).\n\n", ref.lang, len(ratios), rounds)
+			continue
+		}
+		fmt.Fprintf(&b, "Throughput kern/%s %.3f× (95%% CI %.3f–%.3f, %d paired rounds).\n\n", ref.lang, mean, lo, hi, len(ratios))
+	}
+	return b.String()
+}
+
 // writeReport renders the Markdown report.
 func writeReport(root string, tc toolchain, workloads []string, rows []*row, runs int, experiment, loads string) string {
 	var b strings.Builder
@@ -118,6 +161,7 @@ func writeReport(root string, tc toolchain, workloads []string, rows []*row, run
 		b.WriteString(checksumLine(wrows))
 		b.WriteString(failureLine(w, wrows))
 		b.WriteString(targetLine(wrows))
+		b.WriteString(peerComparisons(wrows, runs))
 		for _, r := range wrows {
 			for _, x := range r.runs {
 				if x.wall > slowRun {

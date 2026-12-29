@@ -220,19 +220,68 @@ See the [test runner specification](specs/test-command/SPEC.md).
 
 ## Benchmarks
 
-| Question | What the recorded runs show |
-| --- | --- |
-| How fast does kern compile? | [20,304 generated lines](bench/COMPILE_SPEED.md) on macOS arm64 took **100.4 ms** to check, **594 ms** to build in debug, and **1.263 s** in release. Each is the median of three cold-cache runs on a synthetic workload. |
-| How close did it get to C and Rust? | In the [quiet-host study](docs/reports/quiet-host-2026-10-31.md) on an M4 Pro, all 13 workloads met the throughput target of at least 90% of the selected C or Rust reference. Four needed extra rounds. The B-tree missed the memory target at **1.23×** C's peak RSS with [checked handles](docs/decisions/ADR-014-release-handle-width.md). |
-| Did that hold up in a later run? | The [five-round M4 Pro run](bench/REPORT.md) under higher load settled only one throughput result. The ring buffer met the target. The other 12 were inconclusive. Six languages ran and the harness skipped Rattle on macOS. |
-| Do coding agents benefit from compiler queries? | In the [second task suite](bench/agent/REPORT.md), agents completed 100/100 trials with structured tools and 90/100 with text diagnostics. The structured tools won **1 of 10 tasks** under the [revised scoring rule](docs/reports/agent-metric-revision.md), short of the required 8. |
+On an Apple M1 Pro, kern checked **20,304 generated lines in 64.5 ms**
+and built a release binary in **778 ms**. The [December 2026 study](docs/reports/m1-pro-2026-12-29/)
+compared six languages. All 13 runtime workloads agreed on checksums, and
+all three failure cases matched. [Rattle](bench/rattle/README.md) requires
+x86-64 Linux with AVX2, so this Mac run has no Rattle results.
 
-To repeat the benchmarks, review the [protocol](bench/PROTOCOL.md) and
-[toolchains](bench/toolchain.lock) first. These commands rewrite the reports.
+### Compile time
+
+| [Generated program](docs/reports/m1-pro-2026-12-29/COMPILE_SPEED.md) | kern | Blood |
+| --- | ---: | ---: |
+| Check | 64.5 ms | 237.0 ms |
+| Debug build | 241.1 ms | 805.2 ms |
+| Release build | 778 ms | 3,110 ms |
+
+Each time is the median of three runs. These were clean application builds.
+kern could reuse its compiled C runtime, and Blood's object cache was disabled.
+kern's release build took about a quarter of Blood's time. In a single
+checksum run of each release binary, Blood finished in **82.9 ms** and kern
+in **216.7 ms**.
+
+### Runtime throughput
+
+Across [13 workloads in ten paired rounds](docs/reports/m1-pro-2026-12-29/REPORT.md),
+kern delivered about **1.26× Blood's throughput** by geometric mean. The
+[95% confidence intervals](docs/reports/m1-pro-2026-12-29/README.md#release-throughput)
+favored kern on nine workloads and Blood on two. The write-ahead log and
+packet parser were too close to call.
+
+Nine workloads reached at least 90% of the throughput of the faster C or Rust implementation.
+The vector and lock-free queue missed that target. The hash table and arena
+syntax tree were inconclusive. Twelve stayed within 10% of the smaller
+C or Rust peak memory footprint. The B-tree
+used **1.23×** C's peak memory with [checked handles](docs/decisions/ADR-014-release-handle-width.md).
+
+**What changed in the two workloads where Blood led?** We revised the
+benchmark programs and reran just those two workloads. The compiler and
+standard library stayed the same. The average above excludes these reruns.
+
+| Benchmark change | Throughput gain over original kern | Revised kern / Blood (95% interval) |
+| --- | ---: | ---: |
+| [Queue](docs/reports/m1-pro-2026-12-29/README.md#queue-follow-up) · time the same 4,096 pops with fewer counter writes | +32.5% | 1.224× (1.136–1.319) |
+| [Hash table](docs/reports/m1-pro-2026-12-29/README.md#hash-table-follow-up) · skip redundant growth checks during resize | +4.9% | 1.000× (0.991–1.009) |
+
+### Other studies
+
+- On an M4 Pro, [all 13 workloads met the throughput target](docs/reports/quiet-host-2026-10-31.md)
+  after extra rounds on four workloads. A [busier five-round run](bench/REPORT.md)
+  left 12 inconclusive. See also the [earlier compile results](bench/COMPILE_SPEED.md).
+- In the [second coding-agent suite](bench/agent/REPORT.md), agents completed
+  100/100 trials with structured tools and 90/100 with text diagnostics.
+  Structured tools won **1 of 10 tasks** under the [revised scoring rule](docs/reports/agent-metric-revision.md),
+  short of the required 8.
+
+To run the current benchmarks, review the [protocol](bench/PROTOCOL.md) and
+[toolchains](bench/toolchain.lock). These commands save both reports in a
+fresh directory.
 
 ```bash
-go run ./bench/harness
-go run ./bench/compile_stress -scale=1 -runs=3 -out=bench/COMPILE_SPEED.md
+out=$(mktemp -d)
+go run ./bench/harness -runs 10 -max-load 3.5 -load-wait 5m -out "$out/REPORT.md"
+go run ./bench/compile_stress -scale=1 -runs=3 -out "$out/COMPILE_SPEED.md"
+echo "$out"
 ```
 
 ## Explore the project

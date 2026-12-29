@@ -298,3 +298,41 @@ func TestPlanRowsLanguages(t *testing.T) {
 		t.Errorf("rattle skip = %+v, want skip reason", rattleOnly)
 	}
 }
+
+func TestPeerComparisons(t *testing.T) {
+	k := mkRow("w", "kern", "release", "w")
+	b := mkRow("w", "blood", "release", "w")
+	r := mkRow("w", "rattle", "release", "w")
+	debug := mkRow("w", "kern", "debug", "w")
+	twin := mkRow("w", "kern", "release", "w_fail")
+	k.runs = rounds(5, 1000, func(i int) uint64 { return uint64(1000 + i*300) }, 10)
+	b.runs = rounds(5, 1000, func(i int) uint64 { return 2 * k.runs[i].ns }, 10)
+	r.runs = rounds(5, 1000, func(i int) uint64 { return k.runs[i].ns / 2 }, 10)
+	debug.runs, twin.runs = b.runs, b.runs
+	rows := []*row{debug, twin, b, k, r}
+	// Pair by round even when the order in memory differs.
+	b.runs[0], b.runs[4] = b.runs[4], b.runs[0]
+	got := peerComparisons(rows, 5)
+	if !strings.Contains(got, "kern/blood 2.000× (95% CI 2.000–2.000, 5 paired rounds)") ||
+		!strings.Contains(got, "kern/rattle 0.500×") {
+		t.Fatal(got)
+	}
+	r.runs = nil
+	if got := peerComparisons([]*row{k, r}, 5); got != "" {
+		t.Fatalf("skipped Rattle comparison: %q", got)
+	}
+	b.runs = b.runs[:4]
+	if got := peerComparisons(rows, 5); !strings.Contains(got, "4 of 5 paired rounds") || strings.Contains(got, "×") {
+		t.Fatal(got)
+	}
+	b.runs = b.runs[:5]
+	b.runs[2].checksum++
+	if got := peerComparisons(rows, 5); !strings.Contains(got, "unavailable") {
+		t.Fatal(got)
+	}
+	b.runs[2].checksum--
+	k.runs[4].ops++
+	if got := peerComparisons(rows, 5); !strings.Contains(got, "unavailable") {
+		t.Fatal(got)
+	}
+}

@@ -112,7 +112,7 @@ func consumer(q: view[Spsc], expected: u64, ops: u64) -> COut {
     c := Cursor { pos: 0u64, cache: 0u64 }
     cs := 0u64
     for i in 0u64..expected {
-        sampled := s.start()
+        sampled := s.start(i)
         v := 0u64
         got := false
         while !got {
@@ -185,28 +185,27 @@ func lcg(x: u64) -> u64 {
 
 // Sampler times one operation every ops/4096 operations (operation i is
 // sampled iff i % stride == 0) and keeps at most 4096 latencies.
-struct Sampler { lat: Vec[u64]; stride: u64; until: u64; t0: u64 }
+// Advancing next only on samples avoids a counter write on every pop.
+struct Sampler { lat: Vec[u64]; stride: u64; next: u64; t0: u64 }
 
 func new_sampler(ops: u64) -> Sampler {
     stride := ops / 4096u64
     if stride == 0u64 { stride = 1u64 }
-    return Sampler { lat: Vec[u64].with_capacity(4096usize), stride: stride, until: 0u64, t0: 0u64 }
+    return Sampler { lat: Vec[u64].with_capacity(4096usize), stride: stride, next: 0u64, t0: 0u64 }
 }
 
 impl Sampler {
-    // start reports whether the next operation is sampled and, if so, reads the clock.
-    func start(edit self) -> bool {
-        if self.until > 0u64 || self.lat.len() >= 4096usize { return false }
+    // Start timing before the first attempt so retries count toward latency.
+    func start(edit self, i: u64) -> bool {
+        if i != self.next || self.lat.len() >= 4096usize { return false }
         self.t0 = now_ns()
         return true
     }
-    // stop records the latency of a sampled operation and counts down to the next one.
     func stop(edit self, sampled: bool) {
         if sampled {
             self.lat.push(now_ns() - self.t0)
-            self.until = self.stride
+            self.next = self.next + self.stride
         }
-        if self.until > 0u64 { self.until = self.until - 1u64 }
     }
 }
 
