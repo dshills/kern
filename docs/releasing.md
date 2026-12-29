@@ -24,6 +24,13 @@ A binary reports its version with `kern version` (JSON) or
 
 ## Steps
 
+The release workflow checks Linux CI. The separate
+[macOS workflow](../.github/workflows/macos.yml) runs nightly at 08:37 UTC
+and on tags matching `v*-rc*`, such as `v0.2.0-rc.1`. That tag starts
+macOS testing and publication independently. To check a candidate before
+tagging, run `gh workflow run macos.yml --ref main` and verify the commit
+and result in Actions.
+
 1. Move the `## [Unreleased]` entries into a new `## [vX.Y.Z] - YYYY-MM-DD`
    section of `CHANGELOG.md`, and add its link reference at the end. List
    any change to `spec/rules.lock` and any machine-API version added or

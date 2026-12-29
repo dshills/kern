@@ -1,0 +1,46 @@
+name: macOS
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "37 8 * * *" # 08:37 UTC
+  push:
+    tags: ["v*-rc*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (macos-latest)
+    runs-on: macos-latest
+    env:
+      KERN_REQUIRE_QEMU: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install toolchain (macOS)
+        timeout-minutes: 15
+        run: |
+          brew install llvm lld qemu
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
+      - name: Toolchain versions
+        run: |
+          clang --version
+          ld.lld --version
+          llvm-objcopy --version
+          qemu-system-aarch64 --version
+          qemu-system-x86_64 --version
+
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.16.0
+
+      - name: Test
+        run: go test ./... -timeout 20m

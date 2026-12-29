@@ -302,8 +302,11 @@ echo "$out"
 
 To test the compiler itself, run `go test ./... -timeout 20m`. The suite
 compares interpreter and native results. Freestanding tests can skip when
-QEMU is missing. [CI](.github/workflows/ci.yml) sets `KERN_REQUIRE_QEMU=1`
-to require them.
+QEMU is missing. [Linux CI](.github/workflows/ci.yml) tests x86-64 and
+arm64 and runs sanitizers on x86-64 for pull requests and pushes to `main`.
+The separate [macOS workflow](.github/workflows/macos.yml) runs nightly,
+on release-candidate tags and on demand. Both platforms set
+`KERN_REQUIRE_QEMU=1` for the full suite.
 
 ## Versioning and stability
 

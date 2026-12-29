@@ -15,12 +15,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # x86-64 and arm64 Linux, arm64 macOS: the native fault handler reads
-        # each platform's signal context its own way (specs/native-trap-loc).
+        # The native fault handler reads each platform's signal context
+        # differently (specs/native-trap-loc). macos.yml covers Darwin separately.
         # Ubuntu is named by release: the install step takes clang 20 from
         # apt.llvm.org's repository for the runner's release, and there is
         # none for 26.04, which ubuntu-latest became
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     env:
       KERN_REQUIRE_QEMU: "1"
     steps:
@@ -31,7 +31,6 @@ jobs:
           go-version-file: go.mod
 
       - name: Install toolchain (Ubuntu)
-        if: runner.os == 'Linux'
         # the longest of these on a good day is under four minutes; when the
         # package mirrors cannot be reached the step otherwise retries for
         # an hour or two before it fails
@@ -44,14 +43,6 @@ jobs:
           sudo update-alternatives --install /usr/local/bin/clang clang /usr/bin/clang-20 100
           sudo update-alternatives --install /usr/local/bin/ld.lld ld.lld /usr/bin/ld.lld-20 100
           sudo update-alternatives --install /usr/local/bin/llvm-objcopy llvm-objcopy /usr/bin/llvm-objcopy-20 100
-
-      - name: Install toolchain (macOS)
-        if: runner.os == 'macOS'
-        timeout-minutes: 15
-        run: |
-          brew install llvm lld qemu
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
 
       - name: Toolchain versions
         run: |
