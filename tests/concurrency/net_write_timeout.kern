@@ -56,27 +56,24 @@ func exchange(write: closure(view[]u8, time.Duration) -> Result[Option[usize], i
             rounds = rounds + 1u64
         }
         yes("with a zero duration, a peer that does not read ends in None", none_at_once)
-        // the system may still be moving bytes to the peer's buffer:
-        // write until 20 ms pass with nothing taken
+        // TCP can still free space while bytes move to the peer's buffer.
+        // Time the call that actually returns None, counting every write
+        // accepted in the meantime. An early None must fail immediately.
         var full: bool = false
-        while !full {
+        var waited: u64 = 0u64
+        rounds = 0u64
+        while !full && rounds < 1000000u64 {
             at := sent % 251usize
-            match write(p[at : at + 4096usize], time.millis(20u64))? {
+            start := now_ns()
+            last := write(p[at : at + 4096usize], time.millis(50u64))?
+            waited = now_ns() - start
+            match last {
                 Some(n) => { sent = sent + n }
                 None => { full = true }
             }
+            rounds = rounds + 1u64
         }
-        start := now_ns()
-        at := sent % 251usize
-        last := write(p[at : at + 4096usize], time.millis(50u64))?
-        waited := now_ns() - start
-        match last {
-            Some(n) => {
-                sent = sent + n
-                yes("a full socket gives None after the 50 ms it was given", false)
-            }
-            None => yes("a full socket gives None after the 50 ms it was given", waited >= 50000000u64)
-        }
+        yes("a full socket gives None after the 50 ms it was given", full && waited >= 50000000u64)
         // the peer reads what was sent
         var got: usize = 0usize
         var in_order: bool = true
