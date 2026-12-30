@@ -32,17 +32,18 @@ def run(*args, cwd=ROOT):
     return subprocess.check_output(args, cwd=cwd, text=True).strip()
 
 
-def prepare(work, rev):
-    # Freeze both the build inputs and the search corpus, including ignore rules.
+def prepare(work, rev, local):
+    # Keep the search corpus fixed even when building a new version locally.
     tree = work / "tree"
     tree.mkdir()
     with tempfile.TemporaryFile() as archive:
         subprocess.run(["git", "archive", rev], cwd=ROOT, stdout=archive, check=True)
         archive.seek(0)
         subprocess.run(["tar", "-xf", "-"], cwd=tree, stdin=archive, check=True)
+    source = ROOT if local else tree
     kern = work / "kern"
-    run("go", "build", "-buildvcs=false", "-o", kern, "./cmd/kern", cwd=tree)
-    run(kern, "build", "--opt=release", "-o", work / "krg", cwd=tree / "tools/krg")
+    run("go", "build", "-buildvcs=false", "-o", kern, "./cmd/kern", cwd=source)
+    run(kern, "build", "--opt=release", "-o", work / "krg", cwd=source / "tools/krg")
     (tree / ".git").mkdir()  # repository boundary for ignore-file discovery
     # Same first 100,000 rows as bench/apps/run.py.
     with (work / "large").open("wb") as large, (work / "log").open("wb") as log:
@@ -69,12 +70,12 @@ def sample(tool, args, cwd, env):
     return elapsed, (proc.returncode, output)
 
 
-def measure(work, runs, rev):
+def measure(work, runs, rev, local):
     rg = shutil.which("rg")
     if not rg:
         raise SystemExit("Install ripgrep on PATH first")
     rev = run("git", "rev-parse", "--verify", "--end-of-options", rev + "^{commit}")
-    tree = prepare(work, rev)
+    tree = prepare(work, rev, local)
     env = dict(os.environ, LC_ALL="C", HOME=str(work), XDG_CONFIG_HOME=str(work))
     env.pop("RIPGREP_CONFIG_PATH", None)
     tools = {"krg": work / "krg", "rg": Path(rg).resolve()}
@@ -87,6 +88,11 @@ def measure(work, runs, rev):
         "input_bytes": {name: (work / name).stat().st_size for name in ("log", "large")},
         "runs": runs, "warmups": 2, "cases": {},
     }
+    if local:
+        app = ROOT / "tools/krg"
+        inputs = [app / "kern.mod", *sorted(app.glob("*.kern")), ROOT / "selfhost/stage0.sha256"]
+        report["local_inputs"] = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                  for p in inputs}
     if platform.system() == "Darwin":
         report["cpu"] = run("sysctl", "-n", "machdep.cpu.brand_string")
     expected = {}
@@ -119,8 +125,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--rev", default="HEAD", help="trusted Kern commit to build and search")
+    parser.add_argument("--local", action="store_true",
+                        help="build from the working tree, search the archive selected by --rev")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
     with tempfile.TemporaryDirectory() as tmp:
-        print(json.dumps(measure(Path(tmp), args.runs, args.rev), indent=2))
+        print(json.dumps(measure(Path(tmp), args.runs, args.rev, args.local), indent=2))

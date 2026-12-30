@@ -12,7 +12,7 @@ struct Pattern {
 struct Query {
     flags: Flags
     replacement: str.String
-    prefilter: str.String
+    prefilter: Vec[u8]
     patterns: Vec[Pattern]
 }
 
@@ -93,31 +93,16 @@ func compile_pattern(src: view[]u8, f: Flags) -> Result[Pattern, i32] {
     }
 }
 
-// Restrict the block fast path to unambiguous case-sensitive literals.
-// Even there the normal matcher makes the final decision for -w and -x.
-func prefilter(opts: view[Args], f: Flags) -> str.String {
-    if f.invert || f.events || f.before > 0usize || f.after > 0usize || f.fold || f.smart || opts.patterns.len() != 1usize {
-        return str.String.new()
-    }
-    with s := opts.patterns.get(0usize).as_view() {
-        if !f.fixed {
-            for c in s {
-                match str.find_byte("\\.^$|?*+()[]{}", c) {
-                    Some(k) => return str.String.new()
-                    None => { }
-                }
-            }
-        }
-        return str.String.from(s)
-    }
-}
-
 func compile_query(opts: view[Args], f: Flags) -> Result[Query, i32] {
     programs := Vec[Pattern].new()
     for s in opts.patterns.as_view() {
         programs.push(compile_pattern(s.as_view(), f)?)
     }
-    return Ok(Query { flags: f, prefilter: prefilter(opts, f), patterns: programs, replacement: opts.replacement.clone() })
+    prefix := Vec[u8].new()
+    if !f.invert && !f.events && f.before == 0usize && f.after == 0usize && programs.len() == 1usize {
+        prefix = programs.get(0usize).re.literal_prefix()
+    }
+    return Ok(Query { flags: f, prefilter: prefix, patterns: programs, replacement: opts.replacement.clone() })
 }
 
 func boundary(s: view[]u8, at: usize) -> bool {

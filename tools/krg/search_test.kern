@@ -85,3 +85,24 @@ func test_line_feeds() {
         }
     }
 }
+
+func check_prefix(src: view[]u8, wanted: view[]u8) {
+    match regex.compile(src) {
+        Ok(re) => {
+            prefix := re.literal_prefix()
+            expect(str.equal(prefix.as_view(), wanted))
+        }
+        Err(e) => expect(false)
+    }
+}
+
+func test_required_prefix() {
+    check_prefix("timeout record-[0-9]{6}", "timeout record-")
+    check_prefix("^(ab)c(den|fox)", "abc")
+    check_prefix("x\\.y.*", "x.y")
+    check_prefix("abc?de", "ab")
+    check_prefix("(ab)*c", "")
+    check_prefix("foo|bar", "")
+    check_prefix("x{0,4}y", "")
+    check_prefix("", "")
+}

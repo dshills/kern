@@ -77,6 +77,10 @@ def check(binary, root):
     # Force both a partial literal across the first block and a block of misses.
     sparse = b"skip\n" * 13106 + b"xxneedle\n" + b"skip\n" * 40000 + b"needle"
     expect("-n needle", b"13107:xxneedle\n53108:needle\n", data=sparse)
+    expect("-n 'needle[0-9]+'", b"13107:xxneedle42\n53108:needle42\n",
+           data=sparse.replace(b"needle", b"needle42"))
+    for pattern in ("alpha|beta", "bet(a)?", "be(t|ef)", "z*beta", "^(bet)a$", "bet[a-z]"):
+        expect(f"-n '{pattern}'", b"501:beta\n", data=b"none\n" * 500 + b"beta\n")
     expect("needle", b"needle\n" * 12000, data=b"needle\n" * 12000)
     for bad in ("", "'(' sample", "'[z-a]' sample", "-g '[' hit .", "-e", "--bogus", "-j9999 a", "-m-1 a", "-t unknown a"):
         code, _, err = run(binary, root, shlex.split(bad))

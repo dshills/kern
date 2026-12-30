@@ -1593,6 +1593,23 @@ func substitute(re: view[Regex], sc: edit[Scratch], text: view[]u8, template: vi
 }
 
 impl Regex {
+    // literal_prefix returns bytes guaranteed to start every match. The
+    // result can be shorter than the longest such prefix, including empty.
+    // Anchors and captures consume nothing. Stop before any branch, jump
+    // or variable byte, including optional groups and zero-minimum repeats.
+    func literal_prefix(view self) -> Vec[u8] {
+        prefix := Vec[u8].new()
+        for ins in self.prog.as_view() {
+            match ins {
+                Byte(b) => prefix.push(b)
+                Save(slot) => { }
+                Bol(line) => { }
+                _ => break
+            }
+        }
+        return prefix
+    }
+
     // groups is the number of groups in the pattern, the whole match not
     // counted.
     func groups(view self) -> usize { return self.ngroups }

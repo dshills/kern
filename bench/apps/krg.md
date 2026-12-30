@@ -72,3 +72,15 @@ passed. Count cases check counts only.
 These are warm-cache CLI measurements on a working machine. Startup
 can dominate short runs. Small differences may reflect host load. The
 results describe these builds and inputs only.
+
+## Optimization runs
+
+To compare a local build against the same search corpus, check out the
+desired build revision and run `python3 bench/apps/krg.py --local --rev dc3579a`.
+Each report includes the hashes of the working tree's Kern project inputs
+and stage 0 pin. All phases use the baseline workloads, warmups and sample
+count. The raw files include a fresh ripgrep run for every comparison.
+
+1. [Required regex prefixes](krg-phases/1-prefix.json) reduced the sparse
+   regex median from 82.00 to 26.75 ms. Rust took 10.18 ms. The full-line
+   expression starts with a character class, so it has no literal prefix.
