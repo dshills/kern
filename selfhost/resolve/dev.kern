@@ -8,7 +8,7 @@ import "std/str"
 
 struct DevSession nocopy {
     input: str.String; args: Vec[str.String]
-    failed: Vec[TestSpec]; failure_root: str.String
+    failed: Vec[TestSpec]; failure_root: str.String; retries: RetryInputs
     seq: u64; opt: usize; valid: bool; last: Vec[Option[Unit]]
     config: str.String; runtime: str.String; current: bool
     baseline: TestBaseline; objects: DevObjects
@@ -24,7 +24,8 @@ struct DevCycle nocopy {
 
 func new_dev(opt: usize) -> DevSession {
     return DevSession { input: str.String.new(), args: Vec[str.String].new(),
-        failed: Vec[TestSpec].new(), failure_root: str.String.new(), seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
+        failed: Vec[TestSpec].new(), failure_root: str.String.new(), retries: new_retries(),
+        seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
         config: str.String.new(), runtime: str.String.new(), current: false,
         baseline: new_baseline(), objects: empty_objects(), watch: str.String.new(), pending: str.String.new() }
 }

@@ -34,12 +34,16 @@ type devReply struct {
 		Omitted                 int
 		Tests                   *struct{ Pass, Fail, Skipped int }
 		Reused                  bool `json:"binary_reused"`
-		Failures                []struct{ Name, Status string }
-		Cases                   int `json:"property_cases"`
-		Regressions             int `json:"regression_cases"`
-		Captured                []string
-		Output                  string
-		Run                     *struct {
+		Failures                []struct {
+			Name, Status string
+			Prop         *testrun.PropResult
+		}
+		Cases       int `json:"property_cases"`
+		Retries     int `json:"property_retries"`
+		Regressions int `json:"regression_cases"`
+		Captured    []string
+		Output      string
+		Run         *struct {
 			Engine, Outcome, Stdout, Stderr string
 			Status                          int
 		}

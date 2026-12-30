@@ -133,8 +133,12 @@ impl DevSession {
             self.current = incremental
         }
         if !testing { return self.application(cfg, c, binary) }
+        if !cfg.replay { self.retries.prepare(c.root.as_view(), tests) }
         rows := observe_suite(cfg, c.root.as_view(), binary, binary, tests, c.errors)?
         c.test_report(cfg, tests, rows)
+        if c.errors.len() == 0usize && !cfg.replay && !cfg.once {
+            self.retries = remember_inputs(c.root.as_view(), tests)
+        }
         if cfg.affected && c.errors.len() == 0usize {
             self.baseline = replace(c.next, new_baseline())
         }

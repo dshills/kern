@@ -204,13 +204,24 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
         test.property.tape = take(test.property.saved.at(i).tape)
         return Ok(rows)
     }
-    for k in 0usize..test.property.cases {
+    // A compatible prior failure runs after the saved corpus. A passing
+    // retry must not advance the case index or perturb the seeded stream.
+    extra := 0usize
+    if !cfg.replay && test.property.retry.len() != 0usize { extra = 1usize }
+    for k in 0usize..(test.property.cases + extra) {
         tape := Vec[u64].new()
-        if cfg.replay { tape.extend(cfg.tape.as_view()) } else { tape = test.property.trial(k) }
+        retry := k < extra
+        if retry { tape = take(test.property.retry) } else if cfg.replay {
+            tape.extend(cfg.tape.as_view())
+        } else { tape = test.property.trial(k - extra) }
         rows := trials.observe_case(cfg, tape.as_view(), 0usize, cfg.replay)?
         result := verdict(trials.expected.as_view(), rows)
         trials.runs = rows
-        if result.equals("pass") { test.property.passed = test.property.passed + 1usize; continue }
+        if result.equals("pass") {
+            if retry { test.property.previous = str.String.from("pass") } else { test.property.passed = test.property.passed + 1usize }
+            continue
+        }
+        if retry { test.property.previous = str.String.from("fail") }
         test.property.failed = true
         test.property.tape = tape
         if cfg.replay { break }

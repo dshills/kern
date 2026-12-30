@@ -85,6 +85,7 @@ impl DevCycle {
         captured := Vec[str.String].new()
         counts := zero[Counts]()
         trials := 0usize
+        retries := 0usize
         regressions := 0usize
         for i in 0usize..tests.len() {
             with test := tests.get(i) {
@@ -100,7 +101,10 @@ impl DevCycle {
                 }
                 trials = trials + test.property.passed
                 regressions = regressions + test.property.regressions
-                if test.property.failed && test.property.regression.len() == 0usize { trials = trials + 1usize }
+                if test.property.previous.len() != 0usize { retries = retries + 1usize }
+                if test.property.failed && test.property.regression.len() == 0usize && !test.property.previous.equals("fail") {
+                    trials = trials + 1usize
+                }
                 if test.property.captured.len() != 0usize { captured.push(str.String.from(test.property.captured.as_view())) }
             }
         }
@@ -115,6 +119,7 @@ impl DevCycle {
                 self.extra.push(93u8)
             }
             if trials != 0usize { self.extra.push_str(",\"property_cases\":"); self.extra.push_u64(u64(trials)) }
+            if retries != 0usize { self.extra.push_str(",\"property_retries\":"); self.extra.push_u64(u64(retries)) }
             if regressions != 0usize { self.extra.push_str(",\"regression_cases\":"); self.extra.push_u64(u64(regressions)) }
             if captured.len() != 0usize { self.extra.push_str(",\"captured\":"); dev_strings(captured, self.extra) }
         } else {
@@ -125,6 +130,12 @@ impl DevCycle {
             self.extra.push_str(" failed, ")
             self.extra.push_u64(counts.skipped)
             self.extra.push_str(" skipped")
+            if retries != 0usize {
+                self.extra.push_str(" · retried ")
+                self.extra.push_u64(u64(retries))
+                self.extra.push_str(" prior input")
+                if retries != 1usize { self.extra.push(115u8) }
+            }
             if self.cached { self.extra.push_str(" · native binary reused") }
             self.extra.push(10u8)
         }

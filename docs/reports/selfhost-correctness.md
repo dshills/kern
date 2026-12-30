@@ -239,6 +239,14 @@ accepted it. Agreement alone would have missed the bug.
   The check watcher passed 25 repetitions on each host, including an
   empty file followed by a repair. Each save uses an atomic rename so
   the test controls exactly which snapshots the watcher can observe.
+- The [retry tests](../../tests/selfhost_retry_test.go) cover watch and
+  editor sessions, signature changes, saved cases and failed compilations.
+  On both hosts a separate `u8` property with seed 1 and 105 cases first
+  failed on `x != 96u8` at case 93. An unchanged request previously
+  generated all 93 cases again. It now retries 96 and generates no cases.
+  Changing the expectation to `x != 208u8` passed the retry and found
+  the next failure at case 101, matching a fresh run. These counts exclude
+  shrinking probes.
 - The [object reuse tests](../../tests/selfhost_objects_test.go) count
   Clang invocations independently of the driver's counters. They check
   edits to a shared thread-local initializer and a separate function,

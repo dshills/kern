@@ -413,6 +413,16 @@ write returns exit 2 and retains the test report. Passing cases and timeouts
 create no files. An explicit replay skips the corpus unless `--capture`
 also needs to check for an existing file.
 
+Persistent `dev` sessions [remember](resolve/dev_retry.kern) the last
+minimized failure for each typed property. After saved cases, Kern retries
+that input unless a saved case already covers it. A changed parameter name,
+order or type discards the input, as does a range that excludes it.
+If the retry passes, all scheduled cases still run with the same seed.
+If it fails, Kern shrinks the new failure and stops that property early.
+The response counts retries in `property_retries`, separately from
+`property_cases` and `regression_cases`. A failing property's
+`prop.previous` reports `pass` or `fail` when a retry ran.
+
 ### Native development sessions
 
 Use the [native driver](resolve/dev.kern) in a hosted project. It runs
@@ -518,8 +528,7 @@ with the expected input marker and output path and executes it directly
 without a shell. A successful direct link sets `objects.planned_link`.
 Script wrappers, unfamiliar commands and failed attempts use the ordinary
 Clang driver. See the [paired timings](../docs/reports/dev.md#self-hosted-debug-linking).
-The [Go driver](../docs/dev.md) also offers on-disk caching, previous-input
-retries and guided search.
+The [Go driver](../docs/dev.md) also offers on-disk caching and guided search.
 See the [measured check times](../docs/reports/dev.md#self-hosted-compiler-checks)
 for the compiler and stack projects.
 

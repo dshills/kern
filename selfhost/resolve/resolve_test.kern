@@ -282,6 +282,23 @@ func test_dev_value_edits() {
     expect(!next.check_body(next.ast.child(next.ast.declarations(), 2usize)))
 }
 
+func test_dev_retry_inputs() {
+    p := new_property()
+    p.inputs.push(PropertyInput { name: str.String.from("x"), spelling: str.String.from("u8"),
+        mask: 255u64, sign: 0u64, bounded: true, lo: 0u64, hi: 9u64 })
+    tape := Vec[u64].new()
+    p.prepare_retry(tape.as_view())
+    expect(p.retry.len() == 1usize && p.retry.as_view()[0usize] == 0u64)
+    p.retry.clear()
+    tape.push(10u64)
+    p.prepare_retry(tape.as_view())
+    expect(p.retry.len() == 0usize)
+    tape.clear()
+    p.saved.push(SavedCase { file: str.String.from("zero.json"), tape: Vec[u64].new() })
+    p.prepare_retry(tape.as_view())
+    expect(p.retry.len() == 0usize)
+}
+
 func test_dev_invalidation() {
     old := dev_unit("module app\nfunc f() {}\nfunc g() {}\n")
     signature := dev_unit("module app\nfunc f() { println() }\nfunc g(x: u8) {}\n")

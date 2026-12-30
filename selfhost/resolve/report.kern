@@ -216,6 +216,10 @@ impl Property {
         num_count(o, self.passed)
         o.push_str(",\"seed\":")
         o.push_u64(self.seed)
+        if self.previous.len() != 0usize {
+            o.push_str(",\"previous\":")
+            json.write_string(self.previous.as_view(), o)
+        }
         if self.regressions != 0usize {
             o.push_str(",\"regressions\":")
             num_count(o, self.regressions)
@@ -296,6 +300,8 @@ impl Property {
             o.push_str(" [saved case ")
             o.push_str(self.regression.as_view())
             o.push(93u8)
+        } else if self.previous.equals("fail") {
+            o.push_str(" [previous input still fails]")
         } else {
             o.push_str(" [prop ")
             num_count(o, self.passed)

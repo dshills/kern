@@ -77,12 +77,7 @@ func publish_case(file: own io.File, data: view[]u8, temp: view[]u8, dst: view[]
 func capture_case(root: view[]u8, binary: view[]u8, test: view[TestSpec]) -> Result[str.String, io.IoErr] {
     // --replay --capture can select a tape that already has a custom name.
     for saved in test.property.saved.as_view() {
-        if saved.tape.len() != test.property.tape.len() { continue }
-        same := true
-        for i in 0usize..saved.tape.len() {
-            if saved.tape.as_view()[i] != test.property.tape.as_view()[i] { same = false; break }
-        }
-        if same { return Ok(str.String.from(saved.file.as_view())) }
+        if same_tape(saved.tape.as_view(), test.property.tape.as_view()) { return Ok(str.String.from(saved.file.as_view())) }
     }
     data := case_json(test)
     name := case_name(test.name.as_view(), data.as_view())?

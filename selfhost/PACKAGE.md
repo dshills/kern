@@ -33,6 +33,11 @@ that supports hard links. Both compilers read these saved inputs.
 The last command checks the stack project and runs its tests twice.
 Look for `"binary_reused":true` in the second test response.
 
+Keep `kern dev` running while fixing a typed property. After saved cases,
+it retries the last compatible failing input before generating new ones.
+A passing retry leaves the full set of scheduled cases intact. The session
+reports retries separately in `property_retries`.
+
 To reuse LLVM and C runtime objects between builds, pass `--cache=DIR` to
 `kern build`. Choose a private directory you trust. The compiler uses
 `sha256sum` or `shasum` and recompiles on a miss. It always rechecks the

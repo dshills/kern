@@ -9,6 +9,12 @@ import "std/str"
 struct SavedCase nocopy { file: str.String; tape: Vec[u64] }
 struct SavedKey nocopy { name: str.String; replay: str.String }
 
+func same_tape(a: view[]u64, b: view[]u64) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) { if a[i] != b[i] { return false } }
+    return true
+}
+
 impl Property {
     func outside(view self, tape: view[]u64) -> usize {
         for i in 0usize..self.inputs.len() {

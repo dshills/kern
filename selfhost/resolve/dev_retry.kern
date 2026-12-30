@@ -1,0 +1,66 @@
+// Keep one minimized input per failing typed property. A check or build
+// between test runs may clear capture state without losing these inputs.
+module resolve
+import "std/str"
+
+struct RetryInputs nocopy { index: NameTable; tapes: Vec[Vec[u64]] }
+
+func new_retries() -> RetryInputs {
+    return RetryInputs { index: NameTable.new(), tapes: Vec[Vec[u64]].new() }
+}
+
+func retry_key(root: view[]u8, test: view[TestSpec]) -> str.String {
+    key := str.String.new()
+    dev_part(key, root)
+    dev_part(key, test.name.as_view())
+    for input in test.property.inputs.as_view() {
+        dev_part(key, input.name.as_view())
+        dev_part(key, input.spelling.as_view())
+    }
+    return key
+}
+
+func remember_inputs(root: view[]u8, tests: view[Vec[TestSpec]]) -> RetryInputs {
+    result := new_retries()
+    for test in tests.as_view() {
+        if !test.property.failed || test.property.inputs.len() == 0usize { continue }
+        key := retry_key(root, test)
+        tape := Vec[u64].new()
+        tape.extend(test.property.tape.as_view())
+        result.tapes.push(tape)
+        result.index.insert(key.as_view(), result.tapes.len())
+    }
+    return result
+}
+
+impl RetryInputs {
+    func prepare(view self, root: view[]u8, tests: edit[Vec[TestSpec]]) {
+        if self.tapes.len() == 0usize { return }
+        for i in 0usize..tests.len() {
+            with test := tests.at(i) {
+                if test.property.inputs.len() == 0usize { continue }
+                key := retry_key(root, test)
+                id := lookup(self.index, key.as_view())
+                if id == 0usize { continue }
+                with tape := self.tapes.get(id - 1usize) {
+                    test.property.prepare_retry(tape.as_view())
+                }
+            }
+        }
+    }
+}
+
+impl Property {
+    func prepare_retry(edit self, tape: view[]u64) {
+        if self.outside(tape) != self.inputs.len() { return }
+        for saved in self.saved.as_view() {
+            if same_tape(tape, saved.tape.as_view()) { return }
+        }
+        // Shrinking needs one word per parameter. Even an empty minimized
+        // tape represents a real input when all the arguments were zero.
+        for i in 0usize..self.inputs.len() {
+            word := argument(tape, i, self.inputs.get(i).mask)
+            self.retry.push(word)
+        }
+    }
+}
