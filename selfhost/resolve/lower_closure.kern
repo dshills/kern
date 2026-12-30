@@ -57,7 +57,7 @@ impl Typing {
             fn.Args.push(addr)
         }
         // Each enclosing specialization supplies its own concrete bindings.
-        parent := ctx.work.as_view()[ctx.active - 1usize]
+        parent := ctx.frame
         def := ctx.templates.as_view()[parent.scope]
         def.node = n
         scope := self.offset + n

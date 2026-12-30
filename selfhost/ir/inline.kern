@@ -219,6 +219,20 @@ impl Function {
         return self.emit(at_call(call, Load, call.ty, result, 0usize))
     }
 
+    // A constant slice initializer is an expression with no parameters
+    // and one result. Its slots belong to the enclosing lexical scope,
+    // including any owners that keep the projected storage alive.
+    func expand_projection(edit self, fragment: view[Function], layouts: view[Vec[Layout]], at: Span) -> usize {
+        base := self.Slots.len()
+        call := Op(Call, fragment.Result, 0usize, 0usize, 0usize, at)
+        plan := zero[InlinePlan]()
+        plan.returns = 1usize
+        empty := Vec[usize].new()
+        value := self.expand(fragment, plan, call, empty.as_view(), empty.as_view(), layouts)
+        for i in 0usize..fragment.Live.len() { self.live(base + i, fragment.Live.as_view()[i]) }
+        return value
+    }
+
     func expand_calls(edit self, funcs: view[Vec[Function]], plans: view[]InlinePlan, layouts: view[Vec[Layout]]) -> bool {
         loop := self.has_back_edge()
         old := replace(self.code, Vec[Step].new())

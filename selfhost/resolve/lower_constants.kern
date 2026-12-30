@@ -4,7 +4,7 @@ import "ir"
 import "std/str"
 
 // Keyed by declaration so imported names share the same initializer.
-struct Constant { root: usize; table: usize; initializer: usize; active: bool }
+struct Constant { root: usize; table: usize; initializer: usize; projection: usize; active: bool }
 
 func decimal_text(f: view[Unit], n: usize, ty: usize) -> str.String {
     text := str.String.new()
@@ -38,6 +38,9 @@ impl Lowering {
     func constant_value(edit self, f: view[Unit], n: usize, fn: edit[ir.Function], ty: usize, v: Constant, errors: edit[Diagnostics]) -> usize {
         at := ir_span(f, n)
         if v.root != 0usize { return self.data.scalar(fn, v.root, at) }
+        if v.projection != 0usize {
+            return fn.expand_projection(self.projections.get(v.projection - 1usize), self.layouts, at)
+        }
         if v.initializer == 0usize {
             f.error(n, "IR_UNSUPPORTED", "missing constant initializer", errors)
             return 0usize
@@ -52,7 +55,7 @@ impl Typing {
     // that will require code. The saved offset is the referring file's.
     func prepare_constant(edit self, g: view[Graph], idx: view[Index], id: usize, ctx: edit[Lowering], program: edit[ir.Program], errors: edit[Diagnostics]) {
         cached := ctx.constants.as_view()[id]
-        if cached.root != 0usize || cached.initializer != 0usize { return }
+        if cached.root != 0usize || cached.initializer != 0usize || cached.projection != 0usize { return }
         site := idx.decls.as_view()[id - 1usize].at
         if cached.active {
             g.files.get(site.file).error(site.node, "IR_UNSUPPORTED", "cyclic constant initializer", errors)
@@ -86,34 +89,52 @@ impl Typing {
     func lower_constant(edit self, f: view[Unit], site: Ref, ctx: edit[Lowering], program: edit[ir.Program], errors: edit[Diagnostics]) {
         n := site.node
         declared := self.fact(n)
-        bytes := self.shape(declared).tag == VIEW && self.shape(self.value(declared)).tag == SLICE && self.shape(self.value(declared)).a == U8
-        if bytes { declared = self.value(declared) }
+        projection := self.access_result(declared) && self.shape(self.value(declared)).tag == SLICE
+        if projection { declared = self.value(declared) }
         ty := self.lower_type(f, n, declared, ctx, errors)
         if errors.len() != 0usize { return }
         init := f.ast.child(n, 1usize)
         result := zero[Constant]()
         tls := f.ast.kind(n) == syntax.N_GLOBAL
-        result.root = self.fold(f, init, ty, ctx, errors)
-        if errors.len() != 0usize { return }
-        if bytes {
-            // A literal view already has static storage. Never put a
-            // borrowed descriptor or a pointer to a temporary in a table.
-            if tls || result.root == 0usize {
-                f.error(init, "IR_UNSUPPORTED", "expected a string literal or constant byte view", errors)
+        if projection {
+            // A plain alias can reuse the fragment, but every read must
+            // still evaluate its bounds and acquire fresh temporaries.
+            origin := ungroup(f, init)
+            if (f.ast.kind(origin) == syntax.N_IDENT || f.ast.kind(origin) == syntax.N_FIELDX) && self.symbol(origin).kind == syntax.N_CONST {
+                prior := ctx.constants.as_view()[self.id(origin)]
+                with entry := ctx.constants.at(self.id(n)) { entry = prior }
                 return
             }
-        } else if result.root == 0usize {
+        }
+        result.root = self.fold(f, init, ty, ctx, errors)
+        if errors.len() != 0usize { return }
+        if result.root == 0usize {
             if tls { f.error(init, "IR_UNSUPPORTED", "expected a static thread-local initializer", errors); return }
-            // A call, operator or owner is evaluated at every use. Queue a normal
-            // function in the defining module so diagnostics, private names
-            // and source locations still refer to the initializer.
-            result.initializer = self.offset + n
+            // Resolve nonliteral initializers in their defining module, even
+            // when another module requests the value through an alias.
+            scope := self.offset + n
             source := program.Files.len()
             if site.file != 0usize { source = site.file - 1usize }
-            with def := ctx.templates.at(result.initializer) {
+            with def := ctx.templates.at(scope) {
                 def = Template { file: site.file, source: source, node: n, owner: 0usize, vars: 0usize }
             }
-        } else if tls || ty >= ir.Aggregate {
+            if projection {
+                // A helper returning a slice of a temporary would leave its
+                // caller with an address into a dead frame. Keep a fragment
+                // in the defining module and expand it at each point of use.
+                ctx.frame = zero[Instance]()
+                ctx.frame.scope = scope
+                at := ir_span(f, init)
+                fragment := ir.NewFunction(str.String.new(), source, ty, 0usize)
+                start := fragment.label()
+                fragment.start(start, at)
+                value := self.lower_expr(f, init, ctx, fragment, errors)
+                if errors.len() != 0usize { return }
+                fragment.effect(ir.Return, value, 0usize, 0usize, at)
+                ctx.projections.push(fragment)
+                result.projection = ctx.projections.len()
+            } else { result.initializer = scope }
+        } else if !projection && (tls || ty >= ir.Aggregate) {
             program.Tables.push(ir.Table { Ty: ty, Root: result.root, ThreadLocal: tls })
             result.table = program.Tables.len()
         }

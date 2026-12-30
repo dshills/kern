@@ -51,6 +51,10 @@ impl Typing {
                     f.error(n, "TLS_INVALID_DECL", "thread_local requires a Copy type and a literal or zero() initializer", errors)
                 } else {
                     t := self.expect_expr(f, init, expected, errors)
+                    // Constant accesses retain their declared permission at every use.
+                    if k == syntax.N_CONST && self.access_result(expected) && self.value(t) == self.value(expected) {
+                        self.require_type(f, init, expected, t, errors)
+                    }
                 }
             }
             i = i + 1usize

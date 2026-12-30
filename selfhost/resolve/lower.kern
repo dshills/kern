@@ -104,6 +104,7 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
     while program.Funcs.len() < ctx.work.len() {
         item := ctx.work.as_view()[program.Funcs.len()]
         ctx.active = program.Funcs.len() + 1usize
+        ctx.frame = item
         def := ctx.templates.as_view()[item.scope]
         if def.file == 0usize && def.source == program.Files.len() {
             with core := g.files.get(0usize) { program.Files.push(ir.Source(core.path.as_view(), core.ast.source())) }

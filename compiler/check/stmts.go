@@ -352,7 +352,12 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 		f.accs = append(f.accs, &access{pl: place{root: r.ownedRoot}, kind: accConsume, start: t, end: t, pos: s.Subject.Span()})
 		f.markMoved(st, r.ownedRoot, s.Subject.Span())
 	}
-	if r != nil && r.isAccess {
+	if r != nil {
+		// A slice of a temporary or a named constant can have no local
+		// place to freeze. Its binding still ends on every exit from with.
+		if _, ok := r.t.(*resolve.Access); ok {
+			r.isAccess = true
+		}
 		f.closeAccess(r)
 	}
 	f.finish(st, s)

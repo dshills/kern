@@ -1481,7 +1481,7 @@ to the hosted runtime for traps.
 | --- | --- |
 | Free functions, direct calls, recursion and imports | An executable needs a non-generic `main` with a body, no parameters or capability requirements, and an integer or unit result. Parameters may use value, `own`, `view`, `edit` or `out` conventions. |
 | [Constants](resolve/lower_constants.kern) and thread-local storage | Fold Copy literals, references and projections when they require no run-time initialization or destruction. Share immutable Copy tables. Construct move-only values at each use and retain them through the last borrow. Thread-local storage still requires a static Copy initializer. |
-| Immutable byte views | A `view[]u8` constant can name a string literal or another such constant, including an imported one. Dynamic slice initializers are unsupported. |
+| [Slice constants](resolve/lower_constants.kern) | String literals and their aliases use static storage. Other slice initializers evaluate at each use, including dynamic bounds, accessor calls and projections of temporary arrays or vectors. The declared `view` or `edit` permission must match the initializer. |
 | [C interop](ir/ffi.kern) | Import and export `extern "C"` functions with scalar or `RawPtr[T]` arguments and results. Passing a record by value still requires target-specific ABI lowering. |
 | [Capabilities](#capability-injection) | Specialize functions and methods for concrete providers. Forward implicit borrows through calls, nested blocks and closures. |
 | [Packed records](ir/abi.kern) | Use byte alignment and omit field padding. Owned fields support copying, replacement and destruction. Inline atomic cells require natural alignment and are rejected. |

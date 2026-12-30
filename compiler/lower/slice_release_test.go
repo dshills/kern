@@ -238,3 +238,24 @@ func main() {
     match fill(out b, false) { Ok(v) => print_u64(b.id); _ => return }
 }`)
 }
+
+// A with binding has its own exit even for a string literal or an access
+// hidden by a named constant. Check the joins as well as normal fallthrough.
+func TestWithConstantSliceExits(t *testing.T) {
+	lowerClean(t, `module demo
+const Alias: view[]u8 = "hello"
+const Last: view[]u8 = Alias[1usize:]
+func choose(n: usize) -> u8 {
+    for i in 0usize..n {
+        with v := Last {
+            if i == 0usize { continue }
+            if i == 1usize { break }
+            return v[0usize]
+        }
+    }
+    with text := Alias { print_str(text) }
+    with part := [8u8,9u8][1usize:] { return part[0usize] }
+}
+func main() { print_u64(u64(choose(3usize))) }
+`)
+}

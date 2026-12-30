@@ -175,7 +175,14 @@ func (fl *fnLower) with(s *ast.With) {
 	case r.tuple != nil:
 		bindVals = r.tuple
 	case r.access != nil:
-		bindVals = []*ir.Value{r.access}
+		v := r.access
+		if !r.ownsAccess {
+			// A string literal (including an alias) has static storage.
+			// Give the binding its own access to end at the scope exit.
+			v = fl.newValue(r.access.Type)
+			fl.emit(&ir.AccessBegin{Dst: v, Place: ir.Place{Access: r.access}, Pos: s.Subject.Span()})
+		}
+		bindVals = []*ir.Value{v}
 	case r.isPlace():
 		// a place used as a with subject: open an access on it
 		v := fl.newValue(&resolve.Access{Edit: r.perm == ast.ConvEdit, Elem: fl.typeOf(s.Subject)})

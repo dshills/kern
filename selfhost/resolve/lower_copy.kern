@@ -19,7 +19,7 @@ impl Typing {
             // location. Nested arrays specialize the same site on a smaller
             // element type. Array length never increases the size of the IR.
             scope := self.offset + n
-            parent := ctx.templates.as_view()[ctx.work.as_view()[ctx.active - 1usize].scope]
+            parent := ctx.templates.as_view()[ctx.frame.scope]
             with def := ctx.templates.at(scope) {
                 def = Template { file: parent.file, source: parent.source, node: n, owner: 0usize, vars: 0usize }
             }

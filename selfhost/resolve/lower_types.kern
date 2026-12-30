@@ -14,6 +14,10 @@ struct Lowering nocopy {
     captures: Vec[Capture]
     pending: Vec[PendingElement]
     constants: Vec[Constant]
+    projections: Vec[ir.Function]
+    // A slice fragment can request nested closures or copy helpers
+    // before any function is active in the specialization queue.
+    frame: Instance
     data: ir.StaticData
     templates: Vec[Template]
     budgets: Vec[Budget]
@@ -31,7 +35,7 @@ struct Lowering nocopy {
 }
 
 func lowering(g: view[Graph], c: edit[Typing]) -> Lowering {
-    ctx := Lowering { report: new_ownership_report(), source_effects: false, captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), active: 0usize, depth: 0usize,
+    ctx := Lowering { report: new_ownership_report(), source_effects: false, captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), projections: Vec[ir.Function].new(), frame: zero[Instance](), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), active: 0usize, depth: 0usize,
         bindings: Vec[Argument].new(), destructors: Vec[usize].new(), targets: Vec[usize].new(), hosts: Vec[usize].new(), records: Vec[bool].new(),
         types: Vec[usize].new(), layouts: Vec[ir.Layout].new(), aliases: Vec[Alias].new() }
     ctx.constants.resize(c.symbols.len(), zero[Constant]())

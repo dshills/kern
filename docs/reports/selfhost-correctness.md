@@ -147,6 +147,41 @@ scripts/selfhost-build.sh -o dist/bootstrap/empty-vector --sanitize=address test
 KERN_ALLOC_REPORT=1 dist/bootstrap/empty-vector
 ```
 
+## Slice constants and scoped cleanup
+
+At `795e38b`, the Kern compiler accepted a literal string constant but
+rejected a slice of the same string during lowering. It also discarded
+the distinction between `view` and `edit` when checking the initializer.
+The Go compiler accepted the slice, but its IR validator rejected a
+`with` binding that left an access open at a loop join.
+
+The [Kern lowering](../../selfhost/resolve/lower_constants.kern) now
+prepares the initializer in the declaring module. Each use gets its own
+instructions and temporary storage, so a slice can safely point into an
+array produced by a call. A plain alias shares the initializer description.
+Reading it twice evaluates the bounds twice. A failed bound still points
+to the expression in the declaring file.
+
+The [reference checker](../../compiler/check/stmts.go) records the binding
+on scope exits even when the slice has no named local backing it. Literal
+strings get a separate access for the duration of the binding. The
+[execution tests](../../tests/selfhost_const_slice_test.go) check distinct
+temporaries, evaluation order, permissions, trap locations and release
+before destruction. The [IR regression](../../compiler/lower/slice_release_test.go)
+also checks `break`, `continue` and early return.
+
+On Linux x86-64, each compiler passed 336 generated cases covering all
+21 valid ranges of a five-byte sequence, eight backing expressions and
+both optimization levels. The checks compared output after printing,
+binding, iterating and measuring each slice. A separate 22 executions
+of Kern-generated programs under AddressSanitizer finished with zero
+live allocations.
+
+```sh
+go test -count=1 ./compiler/lower -run '^TestWithConstantSliceExits$'
+go test -count=1 ./tests -run '^TestSelfhostConstSlice'
+```
+
 ## Findings and regressions
 
 | Area | Failure | What the tests now require |
