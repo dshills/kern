@@ -104,9 +104,9 @@ func unsafeIntrinsic(name string) bool {
 }
 
 type effects struct {
-	allocates, traps, spawns, unsafe bool
-	kinds                            kindSet // the trap kinds; traps iff non-empty
-	label                            diag.Label
+	allocates, spawns, unsafe bool
+	kinds                     kindSet // the trap kinds; traps iff non-empty
+	label                     diag.Label
 }
 
 // Effects computes the §16 effect summary of every function in the module:
@@ -118,7 +118,7 @@ func Effects(mod *ir.Module, target string) diag.ShowEffectsResult {
 	summaries, defined := effectSummaries(mod)
 	for _, f := range defined {
 		e := summaries[f.Name]
-		res.Functions = append(res.Functions, diag.FunctionEffects{Name: f.Name, Allocates: e.allocates, Traps: e.traps, TrapKinds: e.kinds.list(), Spawns: e.spawns, Unsafe: e.unsafe, Label: e.label})
+		res.Functions = append(res.Functions, diag.FunctionEffects{Name: f.Name, Allocates: e.allocates, Traps: e.kinds != 0, TrapKinds: e.kinds.list(), Spawns: e.spawns, Unsafe: e.unsafe, Label: e.label})
 	}
 	sort.Slice(res.Functions, func(i, j int) bool { return res.Functions[i].Name < res.Functions[j].Name })
 	return res
@@ -136,7 +136,7 @@ func effectSummaries(mod *ir.Module) (map[string]*effects, []*ir.Func) {
 			continue
 		}
 		if f.Extern != "" && len(f.Blocks) == 0 {
-			summaries[f.Name] = &effects{allocates: true, traps: true, spawns: true, unsafe: true, kinds: allKinds, label: diag.LabelAssumedUnsafe}
+			summaries[f.Name] = &effects{allocates: true, spawns: true, unsafe: true, kinds: allKinds, label: diag.LabelAssumedUnsafe}
 			continue
 		}
 		summaries[f.Name] = &effects{label: diag.LabelProven}
@@ -156,13 +156,13 @@ func effectSummaries(mod *ir.Module) (map[string]*effects, []*ir.Func) {
 			for _, in := range b.Instrs {
 				switch i := in.(type) {
 				case *ir.CheckBounds:
-					d.e.traps, d.e.kinds = true, d.e.kinds|kindsOf("bounds")
+					d.e.kinds |= kindsOf("bounds")
 				case *ir.CheckOverflow:
-					d.e.traps, d.e.kinds = true, d.e.kinds|checkKinds(i.Op, i.Type)
+					d.e.kinds |= checkKinds(i.Op, i.Type)
 				case *ir.CheckConv:
-					d.e.traps, d.e.kinds = true, d.e.kinds|kindsOf("conversion")
+					d.e.kinds |= kindsOf("conversion")
 				case *ir.Trap:
-					d.e.traps, d.e.kinds = true, d.e.kinds|kindOf(i.Kind)
+					d.e.kinds |= kindOf(i.Kind)
 				case *ir.UnsafeBegin:
 					d.e.unsafe = true
 				case *ir.Call:
@@ -171,7 +171,7 @@ func effectSummaries(mod *ir.Module) (map[string]*effects, []*ir.Func) {
 						// a call through a function value (ptr_init and
 						// ptr_init_ctx call their initializer through one):
 						// any effect, unknown
-						d.e.allocates, d.e.traps, d.e.spawns, d.e.unsafe = true, true, true, true
+						d.e.allocates, d.e.spawns, d.e.unsafe = true, true, true
 						d.e.kinds = allKinds
 						d.e.label = diag.LabelUnknown
 					case i.Intrinsic != "":
@@ -179,11 +179,11 @@ func effectSummaries(mod *ir.Module) (map[string]*effects, []*ir.Func) {
 							d.e.allocates = true
 						}
 						if k, ok := trapping[i.Intrinsic]; ok {
-							d.e.traps, d.e.kinds = true, d.e.kinds|k
+							d.e.kinds |= k
 						}
 						if i.Release != "" {
 							if k, ok := trapping[i.Release]; ok {
-								d.e.traps, d.e.kinds = true, d.e.kinds|k
+								d.e.kinds |= k
 							}
 						}
 						if spawning[i.Intrinsic] {
@@ -200,7 +200,7 @@ func effectSummaries(mod *ir.Module) (map[string]*effects, []*ir.Func) {
 				case *ir.AccessEnd:
 					if i.Release != "" {
 						if k, ok := trapping[i.Release]; ok {
-							d.e.traps, d.e.kinds = true, d.e.kinds|k
+							d.e.kinds |= k
 						}
 						if mod.Func(i.Release) != nil {
 							d.callees = append(d.callees, i.Release)
@@ -212,13 +212,9 @@ func effectSummaries(mod *ir.Module) (map[string]*effects, []*ir.Func) {
 					}
 				}
 			}
-			if _, ok := b.Term.(*ir.Unreachable); ok {
-				// the terminator after a Trap is never reached: the trap
-				// already terminated (and set traps)
-				d.e.traps = true
-				if !endsInTrap(b) {
-					d.e.kinds |= kindsOf("unreachable")
-				}
+			// The terminator after a Trap is never reached.
+			if _, ok := b.Term.(*ir.Unreachable); ok && !endsInTrap(b) {
+				d.e.kinds |= kindsOf("unreachable")
 			}
 		}
 		directs[f.Name] = d
@@ -232,7 +228,6 @@ func effectSummaries(mod *ir.Module) (map[string]*effects, []*ir.Func) {
 			}
 		}
 		set(&e.allocates, o.allocates)
-		set(&e.traps, o.traps)
 		set(&e.spawns, o.spawns)
 		set(&e.unsafe, o.unsafe)
 		if o.kinds&^e.kinds != 0 {

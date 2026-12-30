@@ -74,9 +74,9 @@ void kern_test_shared_seed_count(kern_shared *s, int64_t n) { atomic_store(&s->c
 // compare-and-swap attempts, which cost lock_protected_map about 15% of
 // its throughput, and every layout that moved the owner to another line
 // cost thread_pool as much, since each hand-off then migrated one more
-// line between cores (docs/reports/perf-gaps.md). There is no spin loop
-// before parking: spinning makes the pool's hand-off between workers
-// fair and migrates the line on every job, at 0.69 of C.
+// line between cores (docs/reports/perf-gaps.md). Polling the lock before
+// parking also hurt the pool. The bounded retry below uses processor
+// hints without polling. It never delays a thread returning from a park.
 //
 // Parking is os_sync_wait_on_address on macOS and a futex on Linux. Both
 // compare the 32-bit value and sleep only while it is unchanged, so a
@@ -141,6 +141,23 @@ void kern_mutex_try_new(int64_t size, void *src, void (*glue)(void *), char *out
     out[0] = 0;
     memcpy(out + off, &mx, sizeof mx);
 }
+// Only a fresh contender can retry as state 1. Once a thread commits to
+// parking it must acquire as 2 so its unlock passes on the wake, even if
+// another thread acquires and releases the mutex before it runs again.
+// Space the attempts without repeatedly reading the holder's cache line.
+static inline int kern_mutex_retry(kern_mutex *mx, uint32_t observed) {
+    if (observed != 1) return 0;
+#if defined(__linux__) && defined(__x86_64__)
+    for (unsigned i = 0; i < 160; ++i) __builtin_ia32_pause();
+#elif defined(__APPLE__) && defined(__aarch64__)
+    for (unsigned i = 0; i < 2048; ++i) __builtin_arm_yield();
+#else
+    return 0;
+#endif
+    uint32_t expected = 0;
+    return atomic_compare_exchange_strong_explicit(&mx->state, &expected, 1, memory_order_acquire, memory_order_relaxed);
+}
+
 // kern_mutex_acquire takes a lock whose fast path failed: it exchanges
 // the state to 2 (acquiring at once when it was free) and parks while it
 // is 2. A thread that parked cannot know whether another is parked, so it
@@ -153,7 +170,7 @@ void *kern_mutex_lock(kern_mutex *mx, const kern_loc *at) {
     uint32_t s = 0;
     if (!atomic_compare_exchange_strong_explicit(&mx->state, &s, 1, memory_order_acquire, memory_order_relaxed)) {
         if (atomic_load_explicit(&mx->owner, memory_order_relaxed) == self) kern_trap_loc(11, at); // recursive acquisition
-        kern_mutex_acquire(mx);
+        if (!kern_mutex_retry(mx, s)) kern_mutex_acquire(mx);
     }
     atomic_store_explicit(&mx->owner, self, memory_order_relaxed);
     return mx->data;

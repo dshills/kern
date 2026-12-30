@@ -1,0 +1,38 @@
+module lab
+import "std/prop"
+import "std/str"
+
+//! prop: cases=250 seed=42
+func test_marker(a: u8, b: u8, c: u8, d: u8) {
+    word := (u32(a) << 24u32) | (u32(b) << 16u32) | (u32(c) << 8u32) | u32(d)
+    expect(marker(a, b, c, d) == (word == 16909060u32))
+}
+
+//! prop: range.dividend=-100..=100 range.divisor=1..=12
+func test_division(dividend: i32, divisor: i32) {
+    q := dividend / divisor
+    r := dividend % divisor
+    expect(q * divisor + r == dividend)
+}
+
+struct Record {
+    id: u64
+    name: str.String
+}
+
+func record(g: edit[prop.Gen]) -> Record {
+    id := g.u64_range(1u64, 99u64)
+    return Record { id: id, name: g.utf8(1usize, 4usize) }
+}
+
+//! prop: cases=30 seed=9
+func test_records() {
+    g := prop.Gen.new()
+    items := g.vec(1usize, 4usize, record)
+    for item in items.as_view() {
+        match str.utf8_count(item.name.as_view()) {
+            Some(n) => expect(n >= 1usize && n <= 4usize)
+            None => trap()
+        }
+    }
+}

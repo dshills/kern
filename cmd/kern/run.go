@@ -104,30 +104,36 @@ func load(files []string, stdout io.Writer) (project.Result, bool) {
 // commands. Diagnostics are returned for user errors; a validator failure
 // is an internal error.
 func Build(srcs []*source.File, optLevel string) (*ir.Module, []diag.Diagnostic, error) {
-	return buildWith(srcs, optLevel, opt.OptionsFor(optLevel))
+	_, mod, ds, err := buildProg(srcs, optLevel, opt.OptionsFor(optLevel))
+	return mod, ds, err
 }
 
 // buildExec is Build for a program that runs: with the library inliner in
 // release (specs/inline-library).
 func buildExec(srcs []*source.File, optLevel string) (*ir.Module, []diag.Diagnostic, error) {
-	return buildWith(srcs, optLevel, opt.ExecOptionsFor(optLevel))
-}
-
-func buildWith(srcs []*source.File, optLevel string, o opt.Options) (*ir.Module, []diag.Diagnostic, error) {
-	_, mod, ds, err := buildProg(srcs, optLevel, o)
+	_, mod, ds, err := compileProgram(srcs, optLevel, opt.ExecOptionsFor(optLevel), true)
 	return mod, ds, err
 }
 
-// buildProg is buildWith that also returns the resolved program the module
+// buildProg also returns the resolved program the module
 // was lowered from, for a caller that reads the source too (the
 // unproven-reasons classification).
 func buildProg(srcs []*source.File, optLevel string, o opt.Options) (*resolve.Program, *ir.Module, []diag.Diagnostic, error) {
+	return compileProgram(srcs, optLevel, o, false)
+}
+
+func compileProgram(srcs []*source.File, optLevel string, o opt.Options, executable bool) (*resolve.Program, *ir.Module, []diag.Diagnostic, error) {
 	prog := resolve.ResolveFor(srcs, optLevel == "release")
 	if len(prog.Diags) > 0 {
 		return nil, nil, prog.Diags, nil
 	}
 	if ds := check.Check(prog); len(ds) > 0 {
 		return nil, nil, ds, nil
+	}
+	if executable {
+		if ds := check.Entry(prog); len(ds) > 0 {
+			return nil, nil, ds, nil
+		}
 	}
 	mod, ds := lower.Lower(prog)
 	if len(ds) > 0 {

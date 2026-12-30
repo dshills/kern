@@ -1,0 +1,62 @@
+// Stateful properties consume one choice per command. Deleting a word
+// during shrinking removes that command without shifting later arguments.
+module stateful
+
+import "std/prop"
+import "std/str"
+
+func labels(names: view[]u8) -> Vec[str.Bounds] {
+    ranges := Vec[str.Bounds].new()
+    i := 0usize
+    while i < len(names) {
+        while i < len(names) && str.is_space(names[i]) { i = i + 1usize }
+        start := i
+        while i < len(names) && !str.is_space(names[i]) { i = i + 1usize }
+        if i > start { ranges.push(str.Bounds { lo: start, hi: i }) }
+    }
+    return ranges
+}
+
+// Build the trace only when the invariant fails.
+func failed(history: view[Vec[u64]], names: view[]u8, ranges: view[Vec[str.Bounds]]) {
+    msg := str.String.from("stateful step ")
+    msg.push_u64(u64(history.len()))
+    msg.push_str(" [")
+    for i in 0usize..history.len() {
+        if i != 0usize { msg.push_str(", ") }
+        value := history.get(i)
+        label := ranges.get(usize(value % u64(ranges.len())))
+        msg.push_str(names[label.lo:label.hi])
+        msg.push_str("(")
+        msg.push_u64(value / u64(ranges.len()))
+        msg.push_str(")")
+    }
+    msg.push_str("]")
+    expect_msg(false, msg.as_view())
+}
+
+// run checks the initial state and every transition, including the last.
+// The zero-based operation index follows the whitespace-separated names.
+// A zero ends the sequence, so a replay stops exactly at its final word.
+func run[S](state: edit[S], max_steps: usize, names: view[]u8, step: func(edit[S], usize, u64), valid: func(view[S]) -> bool) {
+    g := prop.Gen.new()
+    run_with(g, state, max_steps, names, step, valid)
+}
+
+// run_with continues an existing generator. Use it after drawing initial
+// state or options so the sequence starts at the next unused choice.
+func run_with[S](g: edit[prop.Gen], state: edit[S], max_steps: usize, names: view[]u8, step: func(edit[S], usize, u64), valid: func(view[S]) -> bool) {
+    ranges := labels(names)
+    kinds := u64(ranges.len())
+    expect_msg(kinds > 0u64, "stateful.run requires at least one operation")
+    expect_msg(valid(state), "stateful initial invariant failed")
+    history := Vec[u64].new()
+    while history.len() < max_steps {
+        word := g.next_u64()
+        if word == 0u64 { return }
+        value := word - 1u64
+        history.push(value)
+        step(state, usize(value % kinds), value / kinds)
+        if !valid(state) { failed(history, names, ranges) }
+    }
+}

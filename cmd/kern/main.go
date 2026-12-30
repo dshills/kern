@@ -39,9 +39,8 @@ var ownsProcess bool
 
 func main() {
 	ownsProcess = true
-	// the language server is a long-lived process in an editor and keeps
-	// the collector's default; every other command is one run
-	if len(os.Args) < 2 || os.Args[1] != "lsp" {
+	// Keep the default collector settings for long-lived sessions.
+	if len(os.Args) < 2 || (os.Args[1] != "lsp" && os.Args[1] != "dev") {
 		heapfloor.Set(heapfloor.Default)
 	}
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -52,10 +51,14 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Commands:")
 	_, _ = fmt.Fprintln(w, "  check                 parse, resolve, type-check and ownership-check")
+	_, _ = fmt.Fprintln(w, "  dev                   watch, check and run interpreter tests (dev --help)")
 	_, _ = fmt.Fprintln(w, "  format                canonical source formatting (-w/--write updates files in place)")
 	_, _ = fmt.Fprintln(w, "  run                   execute in the reference interpreter")
 	_, _ = fmt.Fprintln(w, "  build                 compile to a native executable or freestanding image")
+	_, _ = fmt.Fprintln(w, "    --cache=DIR         reuse unchanged hosted LLVM objects in a private directory")
 	_, _ = fmt.Fprintln(w, "  test                  run test_* functions across interpreter and native builds")
+	_, _ = fmt.Fprintln(w, "    --fuzz              use interpreter coverage to guide property inputs")
+	_, _ = fmt.Fprintln(w, "    --capture           save failing inputs for future test and dev runs")
 	_, _ = fmt.Fprintln(w, "  gate                  compare reach costs against kern.gate.json (--update writes it)")
 	_, _ = fmt.Fprintln(w, "  debug                 build with DWARF info and launch lldb with kern-own")
 	_, _ = fmt.Fprintln(w, "  lsp                   run the language server on stdin/stdout")
@@ -102,6 +105,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if cmd == "test" {
 		return testCommand(args[1:], stdout, stderr)
+	}
+	if cmd == "dev" {
+		return devCommand(args[1:], stdin, stdout)
 	}
 	if cmd == "lsp" {
 		return lspCommand(args[1:], stdin, stdout, stderr)
@@ -297,8 +303,7 @@ type checkDeps struct {
 // checking (through the cache when cacheDir is set), the test files'
 // static diagnostics and, for a clean program whose files declare a
 // budget, the budgets at cfg's level and target, lowered and classified
-// with deps (spec §7.6). A request without a budget block is only parsed
-// once more. In freestanding mode a clean program is also evaluated for
+// with deps (spec §7.6). In freestanding mode a clean program is also evaluated for
 // calls that need the hosted runtime, on fsTriple (Rule 6.8,
 // specs/freestanding-availability F3); in hosted mode never.
 func runCheck(req Request, wire string, srcs []*source.File, human bool, cacheDir string, cfg incremental.Config, fsTriple string, stdout, stderr io.Writer, deps checkDeps) int {
@@ -318,39 +323,12 @@ func runCheck(req Request, wire string, srcs []*source.File, human bool, cacheDi
 			return code
 		}
 	}
-	if tds := testrun.StaticDiags(srcs); len(tds) > 0 {
-		ds = append(ds, tds...)
-		diag.Sort(ds)
-	}
-	if len(ds) == 0 {
-		bds, err := budgetDiags(srcs, cfg.Opt, cfg.Target, deps.budget)
-		if err != nil {
-			return internal(req, wire, err, stdout, stderr)
-		}
-		ds = bds
-	}
-	if len(ds) == 0 && cfg.Env == "freestanding" {
-		hds, err := hostedDiags(srcs, cfg.Opt, fsTriple, deps.hosted)
-		if err != nil {
-			return internal(req, wire, err, stdout, stderr)
-		}
-		ds = hds
-	}
-	if len(ds) == 0 && deps.manifest != nil && deps.manifest.Caps != nil {
-		cds, err := capsDiags(srcs, deps.entryCount, deps.manifest)
-		if err != nil {
-			return internal(req, wire, err, stdout, stderr)
-		}
-		ds = cds
+	ds, err = checkExtras(srcs, ds, cfg, fsTriple, deps)
+	if err != nil {
+		return internal(req, wire, err, stdout, stderr)
 	}
 	if human {
-		for _, d := range ds {
-			_, _ = fmt.Fprintln(stdout, diag.Render(d))
-		}
-		if len(ds) > 0 {
-			return 2
-		}
-		return 0
+		return endWith(true, wire, ds, stdout)
 	}
 	resp := diag.Response{OK: len(ds) == 0, Result: diag.CheckResult{Files: req.Files}, Diagnostics: ds}
 	if err := diag.WriteAt(stdout, wire, resp); err != nil {
@@ -360,6 +338,36 @@ func runCheck(req Request, wire string, srcs []*source.File, human bool, cacheDi
 		return 2
 	}
 	return 0
+}
+
+// Project policies and test directives are checked even on a module cache hit.
+func checkExtras(srcs []*source.File, ds []diag.Diagnostic, cfg incremental.Config, fsTriple string, deps checkDeps) ([]diag.Diagnostic, error) {
+	if tds := testrun.StaticDiags(srcs); len(tds) > 0 {
+		ds = append(ds, tds...)
+		diag.Sort(ds)
+	}
+	if len(ds) == 0 {
+		bds, err := budgetDiags(srcs, cfg.Opt, cfg.Target, deps.budget)
+		if err != nil {
+			return nil, err
+		}
+		ds = bds
+	}
+	if len(ds) == 0 && cfg.Env == "freestanding" {
+		hds, err := hostedDiags(srcs, cfg.Opt, fsTriple, deps.hosted)
+		if err != nil {
+			return nil, err
+		}
+		ds = hds
+	}
+	if len(ds) == 0 && deps.manifest != nil && deps.manifest.Caps != nil {
+		cds, err := capsDiags(srcs, deps.entryCount, deps.manifest)
+		if err != nil {
+			return nil, err
+		}
+		ds = cds
+	}
+	return ds, nil
 }
 
 // runFormat formats every requested file. Any parse failure makes the whole

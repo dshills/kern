@@ -5,17 +5,46 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/dshills/kern/compiler/backend/llvm"
 	"github.com/dshills/kern/compiler/backend/native"
 	"github.com/dshills/kern/compiler/check"
+	"github.com/dshills/kern/compiler/ir"
 	"github.com/dshills/kern/compiler/lower"
 	"github.com/dshills/kern/compiler/opt"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/source"
 )
+
+func TestRecommendedCGUs(t *testing.T) {
+	// A large module just below the former 200k debug threshold has
+	// enough work for both caps. Inlined bodies contribute no work.
+	mod := &ir.Module{}
+	for i := 0; i < 40; i++ {
+		b := &ir.Block{Instrs: make([]ir.Instr, 4000)}
+		mod.Funcs = append(mod.Funcs, &ir.Func{Blocks: []*ir.Block{b}})
+	}
+	for _, tc := range []struct {
+		release bool
+		limit   int
+	}{{false, 8}, {true, 16}} {
+		want := min(runtime.NumCPU(), tc.limit)
+		if got := llvm.RecommendedCGUs(mod, tc.release); got != want {
+			t.Errorf("release=%v: got %d units, want %d", tc.release, got, want)
+		}
+	}
+	for _, f := range mod.Funcs[1:] {
+		f.Inlined = true
+	}
+	for _, release := range []bool{false, true} {
+		if got := llvm.RecommendedCGUs(mod, release); got != 1 {
+			t.Errorf("release=%v: got %d units for one emitted function", release, got)
+		}
+	}
+}
 
 func buildMultiFuncSource(nFuncs int, trapInHelper bool) string {
 	var b strings.Builder
@@ -114,11 +143,19 @@ func TestEmitUnitsMatchesMonolithic(t *testing.T) {
 				t.Fatalf("unit 0 missing hidden thread_local global definition")
 			}
 			for i := 1; i < len(units); i++ {
+				// Only main calls a helper in another unit. Each helper's
+				// self-recursion stays local. Many helpers can share leaf.
+				if strings.Contains(units[i], `declare hidden i64 @"cgutest.helper_`) {
+					t.Errorf("unit %d declares an unused helper", i)
+				}
+				if strings.Count(units[i], `declare hidden i64 @"cgutest.leaf"`) > 1 {
+					t.Errorf("unit %d declares leaf more than once", i)
+				}
 				if strings.Contains(units[i], "@kern.fn_locs =") {
 					t.Fatalf("unit %d must not define @kern.fn_locs", i)
 				}
-				if !strings.Contains(units[i], `= external hidden thread_local global`) {
-					t.Fatalf("unit %d missing external hidden thread_local declaration", i)
+				if !strings.Contains(units[i], `= external dso_local thread_local global`) {
+					t.Fatalf("unit %d missing external dso_local thread_local declaration", i)
 				}
 			}
 
@@ -216,5 +253,40 @@ func TestEmitUnitsBacktracePreserved(t *testing.T) {
 	got := string(out)
 	if !strings.Contains(got, `"kind":"bounds"`) || !strings.Contains(got, "trap_cgu.kern") {
 		t.Fatalf("missing bounds trap record/file in multi-CGU binary: %s", got)
+	}
+}
+
+// Cross-unit references also arise outside direct calls, including in
+// synthesized drop glue and the implicit release at the end of an access.
+func TestCrossUnitReferences(t *testing.T) {
+	if !native.Available() {
+		t.Skip("no clang")
+	}
+	for _, name := range []string{"closure_basic", "release_accessor", "generic_func_value", "destruction_order"} {
+		t.Run(name, func(t *testing.T) {
+			f, err := source.Load(filepath.Join("..", "..", "..", "tests", "run", name+".kern"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			prog := resolve.Resolve([]*source.File{f})
+			if ds := check.Check(prog); len(prog.Diags)+len(ds) != 0 {
+				t.Fatalf("check: %v %v", prog.Diags, ds)
+			}
+			mod, ds := lower.Lower(prog)
+			if len(ds) != 0 {
+				t.Fatal(ds)
+			}
+			units, errs := llvm.EmitUnits(mod, llvm.Options{Triple: native.HostTriple()}, 4)
+			if len(errs) != 0 || len(units) < 2 {
+				t.Fatalf("got %d units: %v", len(units), errs)
+			}
+			for i, u := range units {
+				cmd := exec.Command("clang", "-Wno-override-module", "-x", "ir", "-c", "-", "-o", os.DevNull)
+				cmd.Stdin = strings.NewReader(u)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("unit %d: %v\n%s", i, err, out)
+				}
+			}
+		})
 	}
 }

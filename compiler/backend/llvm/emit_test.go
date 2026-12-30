@@ -64,6 +64,24 @@ func emitWith(t *testing.T, src string, opts llvm.Options) string {
 	return text
 }
 
+func TestLiteralIndexCheck(t *testing.T) {
+	for _, tc := range []struct {
+		index string
+		check bool
+	}{
+		{"0usize", false},
+		{"3usize", false},
+		{"4usize", true},
+		{"i", true},
+	} {
+		src := "module t\nfunc get(i: usize) -> u64 { var a: [4]u64 = zero(); return a[" + tc.index + "] }\n"
+		body := emit(t, src)
+		if strings.Contains(body, "icmp uge i64") != tc.check {
+			t.Errorf("index %s: want runtime check = %v", tc.index, tc.check)
+		}
+	}
+}
+
 // Hosted builds keep frame pointers in every function, on x86-64 and
 // arm64; freestanding builds carry no frame-pointer attribute
 // (specs/x86-frame-pointers R1).
@@ -111,10 +129,10 @@ extern "C" func kern_entry(x: u64) -> u64 { depth = depth + 1u32; return x }
 func main() -> i32 { return 0i32 }
 `)
 	for _, want := range []string{
-		"ptr noalias readonly %p0.p, i64 %p0.n",                 // sequence view: two scalars, no nonnull/dereferenceable
-		"ptr noalias readonly nonnull dereferenceable(16) %p1",  // view of a plain struct
-		"ptr noalias nonnull dereferenceable(16) %p2",           // edit
-		"ptr nonnull dereferenceable(8) %p3",                    // view of an Interior type: no aliasing attrs
+		"ptr noalias readonly %p0.p, i64 %p0.n",                // sequence view: two scalars, no nonnull/dereferenceable
+		"ptr noalias readonly nonnull dereferenceable(16) %p1", // view of a plain struct
+		"ptr noalias nonnull dereferenceable(16) %p2",          // edit
+		"ptr nonnull dereferenceable(8) %p3",                   // view of an Interior type: no aliasing attrs
 		"attributes #0 = { \"probe-stack\"=\"inline-asm\" \"frame-pointer\"=\"all\" }",
 		"thread_local global i32 0",
 		"define i64 @kern_entry(i64 %p0) #0",
@@ -497,6 +515,13 @@ func main() -> i32 {
 	if !strings.Contains(ttext, "define internal i32 @kern.test0() #0") || !strings.Contains(ttext, "define i32 @main(i32 %argc, ptr %argv) #0") {
 		t.Errorf("expected @main and @kern.test0 with #0 in test-mode IR")
 	}
+	// The hosted stack probe must see a static frame even when the
+	// dispatcher can exit early for missing or malformed arguments.
+	_, mainIR, _ := strings.Cut(ttext, "define i32 @main(")
+	entry, _, _ := strings.Cut(mainIR, "  br ")
+	if !strings.Contains(entry, "%endp = alloca ptr") {
+		t.Error("test dispatcher must allocate strtol's end pointer in the entry block")
+	}
 }
 
 // Debug builds emit !DILocalVariable and type metadata for parameters and
@@ -692,6 +717,26 @@ func main() -> i32 {
 		}
 		if out, err := exec.Command(clang, "-x", "ir", "-O2", "-c", "-Wno-override-module", "-o", obj, ll).CombinedOutput(); err != nil {
 			t.Fatalf("clang rejected %s IR: %v\n%s", name, err, out)
+		}
+	}
+}
+
+// A pointer load duplicates the handle without retaining its payload.
+// Check the native call even if the interpreter gets the count right.
+func TestExplicitSharedCopyRetainsPayload(t *testing.T) {
+	src := `module t
+struct Item[T] { token: Shared[T] }
+func main() {
+    a := Item[u64] { token: Shared[u64].new(7u64) }
+    b := copy(a)
+    drop(a)
+    print_u64(b.token.get())
+}
+`
+	for _, release := range []bool{false, true} {
+		text := emitWith(t, src, llvm.Options{Triple: "x86_64-unknown-linux-gnu", Release: release})
+		if calls := strings.Count(text, "call ptr @kern_shared_clone("); calls != 1 {
+			t.Fatalf("release=%t: got %d shared retains, want one", release, calls)
 		}
 	}
 }

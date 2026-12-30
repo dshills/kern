@@ -32,7 +32,7 @@ import (
 // Each key also includes compilerIdentity(), which hashes build metadata
 // and the running compiler binary so any compiler upgrade or rebuild
 // invalidates stale cache entries automatically.
-const CompilerVersion = "kern-0.4"
+const CompilerVersion = "kern-0.5"
 
 // Config is the build configuration the key covers (PLAN.md §0).
 type Config struct {
@@ -43,10 +43,12 @@ type Config struct {
 
 // Stats reports what a Check did.
 type Stats struct {
-	Modules   int               // modules in the request
-	Hits      int               // modules served from the cache
-	Rechecked []string          // modules (re)checked in this run, sorted
-	Ifaces    map[string]string // interface hash per module after this run
+	Initializers []string          // sorted const and thread_local edits
+	Functions    []string          // sorted body edits, excluding location-only refreshes
+	Modules      int               // modules in the request
+	Hits         int               // modules served from the cache
+	Rechecked    []string          // modules (re)checked in this run, sorted
+	Ifaces       map[string]string // interface hash per module after this run
 }
 
 type entry struct {
@@ -75,7 +77,7 @@ func Check(dir string, srcs []*source.File, cfg Config) ([]diag.Diagnostic, Stat
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, Stats{}, err
 	}
-	mods, parseDiags := group(srcs)
+	mods, parseDiags := group(srcs, nil)
 	if len(parseDiags) > 0 {
 		// parse errors are reported by the full path; they are not cached
 		return full(srcs), Stats{Modules: len(mods), Rechecked: names(mods)}, nil
@@ -83,8 +85,7 @@ func Check(dir string, srcs []*source.File, cfg Config) ([]diag.Diagnostic, Stat
 	st := Stats{Modules: len(mods)}
 	order, ok := depOrder(mods)
 	if !ok {
-		// a cycle or an import outside the request: the full check reports
-		// it, and nothing is cached
+		// No usable dependency order: rely on the full check.
 		st.Rechecked = names(mods)
 		return full(srcs), st, nil
 	}
@@ -94,7 +95,7 @@ func Check(dir string, srcs []*source.File, cfg Config) ([]diag.Diagnostic, Stat
 	var out []diag.Diagnostic
 	allHit := true
 	for _, m := range order {
-		k, ok := m.keyWith(cfg, stored)
+		k, ok := m.keyWith(cfg, stored, compilerID())
 		e, err := load(dir, k)
 		if !ok || err != nil {
 			allHit = false
@@ -120,8 +121,23 @@ func Check(dir string, srcs []*source.File, cfg Config) ([]diag.Diagnostic, Stat
 		st.Rechecked = names(mods)
 		return ds, st, nil
 	}
+	return checkResolved(prog, order, cfg, compilerID(), func(name, key string) *entry {
+		e, _ := load(dir, key)
+		return e
+	}, func(name string, e *entry) error {
+		return store(dir, e)
+	})
+}
+
+// checkResolved is the common path after resolution for both disk caches
+// and live sessions. A module is checked only after its imports' new
+// interface hashes are known.
+func checkResolved(prog *resolve.Program, order []*module, cfg Config, compiler string,
+	lookup func(name, key string) *entry, save func(name string, e *entry) error,
+) ([]diag.Diagnostic, Stats, error) {
+	st := Stats{Modules: len(order)}
 	srcBytes := map[string][]byte{}
-	for _, m := range mods {
+	for _, m := range order {
 		for _, f := range m.files {
 			srcBytes[f.Name] = f.Bytes
 		}
@@ -130,10 +146,10 @@ func Check(dir string, srcs []*source.File, cfg Config) ([]diag.Diagnostic, Stat
 	// a full check does not report dependents of a module that failed to
 	// resolve, so dependents must be re-keyed when that state changes
 	ifaceHash := map[string]string{}
-	out = nil
+	var out []diag.Diagnostic
 	for _, m := range order {
-		k, _ := m.keyWith(cfg, ifaceHash)
-		if e, err := load(dir, k); err == nil {
+		k, _ := m.keyWith(cfg, ifaceHash, compiler)
+		if e := lookup(m.name, k); e != nil {
 			st.Hits++
 			ifaceHash[m.name] = e.Iface
 			out = append(out, e.Diags...)
@@ -149,10 +165,15 @@ func Check(dir string, srcs []*source.File, cfg Config) ([]diag.Diagnostic, Stat
 			return nil, st, fmt.Errorf("incremental: module %s did not resolve", m.name)
 		}
 		h := sha256.New()
-		h.Write(iface.Interface(rm, srcBytes))
+		h.Write(iface.CheckInterface(rm, srcBytes))
 		_, _ = fmt.Fprintf(h, "\nerrors=%v\n", len(mds) > 0)
+		// An importer can infer a type returned by this module from one
+		// of its own imports. Its printed name may stay constant while
+		// its ownership rules change (e.g. a new nocopy marker). Pass
+		// the imported interface hashes through to indirect consumers.
+		m.writeImports(h, ifaceHash)
 		ifaceHash[m.name] = hex.EncodeToString(h.Sum(nil))
-		if err := store(dir, &entry{Key: k, Iface: ifaceHash[m.name], Diags: mds}); err != nil {
+		if err := save(m.name, &entry{Key: k, Iface: ifaceHash[m.name], Diags: mds}); err != nil {
 			return nil, st, err
 		}
 		st.Rechecked = append(st.Rechecked, m.name)
@@ -228,30 +249,45 @@ func computeCompilerID(bi *debug.BuildInfo, ok bool, exePath string) string {
 // keyWith is the module's cache key given its imports' interface hashes;
 // false when one of them is not known. Imports of the embedded library are
 // covered by libraryHash.
-func (m *module) keyWith(cfg Config, ifaces map[string]string) (string, bool) {
+func (m *module) keyWith(cfg Config, ifaces map[string]string, compiler string) (string, bool) {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s|%s|%s|%v|", CompilerVersion, compilerID(), diag.SchemaVersion, iface.Version, libraryHash, cfg.Target, cfg.Opt, cfg.Env, m.srcHash, m.main)
+	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s|%s|%s|%v|", CompilerVersion, compiler, diag.SchemaVersion, iface.Version, libraryHash, cfg.Target, cfg.Opt, cfg.Env, m.srcHash, m.main)
+	if !m.writeImports(h, ifaces) {
+		return "", false
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
+}
+
+func (m *module) writeImports(h io.Writer, ifaces map[string]string) bool {
 	for _, imp := range m.imports {
 		if isLibrary(imp) {
 			continue
 		}
 		ih, ok := ifaces[imp]
 		if !ok {
-			return "", false
+			return false
 		}
 		_, _ = fmt.Fprintf(h, "%s=%s|", imp, ih)
 	}
-	return hex.EncodeToString(h.Sum(nil)), true
+	return true
 }
 
 func isLibrary(imp string) bool { return strings.HasPrefix(imp, "std/") }
 
 // depOrder lists the modules with every module after the request modules
 // it imports; false on a cycle or an import that is neither a request
-// module nor a library module.
+// module nor a library module, or when a file name is ambiguous.
 func depOrder(mods []*module) ([]*module, bool) {
 	byName := map[string]*module{}
 	for _, m := range mods {
+		// Group sorted these by name. Two buffers with one display
+		// name are ambiguous to the AST and interface lookups, so the
+		// dependency graph cannot safely drive cached checking.
+		for i := 1; i < len(m.files); i++ {
+			if m.files[i-1].Name == m.files[i].Name {
+				return nil, false
+			}
+		}
 		byName[m.name] = m
 	}
 	var order []*module
@@ -302,16 +338,21 @@ func full(srcs []*source.File) []diag.Diagnostic {
 }
 
 // group parses the request files into modules (by module name) with their
-// import lists and source hashes.
-func group(srcs []*source.File) ([]*module, []diag.Diagnostic) {
+// import lists and source hashes. Where resolution already ran, use its
+// ASTs so that a cache miss never needs a second parse for grouping.
+func group(srcs []*source.File, parsed map[string]*ast.File) ([]*module, []diag.Diagnostic) {
 	byName := map[string]*module{}
 	var order []string
 	var pds []diag.Diagnostic
 	for _, f := range srcs {
-		af, ds := parser.Parse(f)
-		if len(ds) > 0 {
-			pds = append(pds, ds...)
-			continue
+		af := parsed[f.Name]
+		if af == nil {
+			var ds []diag.Diagnostic
+			af, ds = parser.Parse(f)
+			if len(ds) > 0 {
+				pds = append(pds, ds...)
+				continue
+			}
 		}
 		m := byName[af.Module]
 		if m == nil {
@@ -341,15 +382,19 @@ func group(srcs []*source.File) ([]*module, []diag.Diagnostic) {
 		sort.Strings(m.imports)
 		m.imports = uniq(m.imports)
 		sort.Slice(m.files, func(i, j int) bool { return m.files[i].Name < m.files[j].Name })
-		h := sha256.New()
-		for _, f := range m.files {
-			_, _ = fmt.Fprintf(h, "%s\x00%d\x00", f.Name, len(f.Bytes))
-			h.Write(f.Bytes)
-		}
-		m.srcHash = hex.EncodeToString(h.Sum(nil))
+		m.srcHash = hashFiles(m.files)
 		out = append(out, m)
 	}
 	return out, pds
+}
+
+func hashFiles(files []*source.File) string {
+	h := sha256.New()
+	for _, f := range files {
+		_, _ = fmt.Fprintf(h, "%s\x00%d\x00", f.Name, len(f.Bytes))
+		h.Write(f.Bytes)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func names(mods []*module) []string {

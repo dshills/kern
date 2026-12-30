@@ -291,10 +291,13 @@ func relativePath(p string) bool {
 
 // loadManifest reads and parses the manifest at path (a display name,
 // accessed under cwd).
-func loadManifest(cwd, path string) (*Manifest, []diag.Diagnostic) {
+func (o loader) loadManifest(cwd, path string) (*Manifest, []diag.Diagnostic) {
 	b, err := os.ReadFile(onDisk(cwd, path))
 	if err != nil {
 		return nil, []diag.Diagnostic{diag.New("PROJECT_INVALID", path, diag.Span{}, "%s: %v", ManifestName, err)}
+	}
+	if o.watch != nil {
+		return o.parseWatchedManifest(path, b)
 	}
 	return ParseManifest(path, b)
 }

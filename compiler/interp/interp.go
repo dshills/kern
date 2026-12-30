@@ -35,7 +35,9 @@ func (t *Trap) Error() string { return "trap " + t.Kind }
 
 // Interp executes a module.
 type Interp struct {
+	mainTrap   *Trap // main entry trap, read only after the run completes
 	mod        *ir.Module
+	coverage   *Coverage // optional, shared with spawned interpreters
 	file       string
 	cur        *frame // the running activation, whose file a trap reports
 	out        io.Writer
@@ -108,6 +110,7 @@ func startHostPoller() {
 // sharedState is the process-wide interpreter state shared by every thread
 // (spawned threads are goroutines with their own Interp copy).
 type sharedState struct {
+	stdin         *string            // optional private input, consumed under mu
 	args          []string           // the program's arguments (std/io args)
 	files         map[int64]*os.File // open files by descriptor (std/io)
 	socks         map[int64]*sock    // open sockets by descriptor (std/net)
@@ -407,12 +410,24 @@ func (it *Interp) awaitFor(done chan struct{}, ns uint64) bool {
 	return woken
 }
 
-// SetIdentityTags disables identity tags (a debug-build feature, PLAN.md
-// 2.2) when off: containers get identity 0 and the check is skipped.
 // SetArgs sets the program's arguments, the first being the program name,
 // as std/io's args() reports them.
 func (it *Interp) SetArgs(args []string) { it.sh.args = args }
 
+// SetStdin supplies finite input for an embedded program. Set this before
+// execution to keep program reads away from the driver's protocol stream.
+func (it *Interp) SetStdin(input string) { it.sh.stdin = &input }
+
+func (it *Interp) readInput(buf []byte) int {
+	it.sh.mu.Lock()
+	defer it.sh.mu.Unlock()
+	n := copy(buf, *it.sh.stdin)
+	*it.sh.stdin = (*it.sh.stdin)[n:]
+	return n
+}
+
+// SetIdentityTags disables identity tags (a debug-build feature, PLAN.md
+// 2.2) when off: containers get identity 0 and the check is skipped.
 func (it *Interp) SetIdentityTags(on bool) {
 	if !on {
 		it.sh.nextIdent = 0
@@ -453,9 +468,14 @@ func (it *Interp) nextStackBytes() uint64 {
 // program's result when it returns an integer, 0 otherwise, 134 on a trap.
 // freshGlobals is a new thread's instances of the thread_locals.
 func (it *Interp) freshGlobals() []Value {
-	gs := make([]Value, len(it.mod.Globals))
-	for i, g := range it.mod.Globals {
-		gs[i] = globalInit(g)
+	n := len(it.mod.Globals)
+	if n == 0 {
+		return nil
+	}
+	// Retained instructions keep their slot after an earlier global dies.
+	gs := make([]Value, it.mod.Globals[n-1].ID+1)
+	for _, g := range it.mod.Globals {
+		gs[g.ID] = globalInit(g)
 	}
 	return gs
 }
@@ -506,7 +526,13 @@ func (it *Interp) RunEntry(name string) (status int) {
 // thread_locals: a test's setup, the test and its teardown (`kern test`,
 // specs/test-runs R2). A trap, an exit or a terminating spawned thread
 // ends the sequence; the status is RunEntry's for the last function run.
-func (it *Interp) RunEntries(names []string) (status int) {
+func (it *Interp) RunEntries(names []string) int {
+	return it.RunTestEntries(names, "", nil)
+}
+
+// RunTestEntries passes scalar bit patterns to the named test only. Its
+// setup and teardown retain their ordinary parameterless calling convention.
+func (it *Interp) RunTestEntries(names []string, test string, words []uint64) (status int) {
 	if it.sh.sched != nil {
 		defer it.sh.sched.finishMain()
 	}
@@ -543,6 +569,7 @@ func (it *Interp) RunEntries(names []string) (status int) {
 					panic(r)
 				}
 			}
+			it.mainTrap = tr
 			it.trapRecord(tr)
 			status = 134
 			it.halt(status)
@@ -550,7 +577,21 @@ func (it *Interp) RunEntries(names []string) (status int) {
 	}()
 	for _, entry := range entries {
 		status = 0
-		rets := it.call(entry, nil)
+		var args []Value
+		if entry.Name == test {
+			if len(entry.Params) != len(words) {
+				return 3
+			}
+			for i, p := range entry.Params {
+				name := p.Type.String()
+				if name == "bool" {
+					args = append(args, Bool(words[i] != 0))
+				} else {
+					args = append(args, mkInt(tyOf(name), words[i]))
+				}
+			}
+		}
+		rets := it.call(entry, args)
 		if len(rets) == 1 {
 			if n, ok := rets[0].(Int); ok {
 				status = int(signedOf(n))
@@ -563,6 +604,15 @@ func (it *Interp) RunEntries(names []string) (status int) {
 	}
 	it.halt(status)
 	return status
+}
+
+// ProgramTrap returns the trap that terminated a completed run, if any.
+// Application stderr is user data and need not end at a line boundary.
+func (it *Interp) ProgramTrap() *Trap {
+	if it.mainTrap != nil {
+		return it.mainTrap
+	}
+	return it.sh.fatal.Load()
 }
 
 // halt writes the freestanding completion line (PLAN.md 3.1); hosted runs
@@ -991,6 +1041,9 @@ func (it *Interp) callWith(f *ir.Func, fi *funcInfo, args []Value, span *ast.Pos
 	for {
 		if it.sh.stop.Load() {
 			panic(exitCode(StoppedStatus))
+		}
+		if it.coverage != nil && !f.Library {
+			it.coverage.hit(fr.block, b)
 		}
 		fr.block = b
 		for _, in := range b.Instrs {
@@ -1486,6 +1539,8 @@ func (it *Interp) binary(op string, l, r Value, mode string) Value {
 			return mkFloat(a.Ty, a.V*b.V)
 		case "/":
 			return mkFloat(a.Ty, a.V/b.V)
+		case "%":
+			return mkFloat(a.Ty, math.Mod(a.V, b.V))
 		case "==":
 			return Bool(a.V == b.V)
 		case "!=":
@@ -1696,7 +1751,15 @@ func (it *Interp) checkConv(x Value, to string, pos ast.Pos) {
 func (it *Interp) conv(x Value, to string, truncate, saturate bool) Value {
 	switch v := x.(type) {
 	case Int:
-		if to == "f32" || to == "f64" {
+		if to == "f32" {
+			// Round directly to binary32 before widening for Float storage.
+			// An intermediate binary64 can turn a near tie into an exact tie.
+			if signed(v.Ty) {
+				return Float{Ty: to, V: float64(float32(signedOf(v)))}
+			}
+			return Float{Ty: to, V: float64(float32(v.Bits))}
+		}
+		if to == "f64" {
 			if signed(v.Ty) {
 				return mkFloat(to, float64(signedOf(v)))
 			}

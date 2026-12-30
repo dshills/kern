@@ -11,7 +11,7 @@ import (
 	"github.com/dshills/kern/compiler/project"
 )
 
-// buildCommand implements `kern build [--target=T] [--opt=O] [--env=E]
+// buildCommand implements `kern build [--target=T] [--opt=O] [--env=E] [--cache=DIR]
 // [--test-hooks] [--emit-llvm=F] [-o out] [files...]`: the files default to
 // the manifest's entry, and -o to its output (specs/module-discovery/SPEC.md).
 // A freestanding build also takes --board=<file.c>, --linker-script=<file.ld>
@@ -28,6 +28,11 @@ func buildCommand(args []string, stdout, stderr io.Writer) int {
 			i++
 		case strings.HasPrefix(a, "--emit-llvm="):
 			opts.EmitLLVM = strings.TrimPrefix(a, "--emit-llvm=")
+		case strings.HasPrefix(a, "--cache="):
+			opts.ObjectCache = strings.TrimPrefix(a, "--cache=")
+			if opts.ObjectCache == "" {
+				return fail(stdout, "CLI_INVALID_FLAGS", "--cache requires a directory")
+			}
 		case strings.HasPrefix(a, "--target="):
 			opts.Triple = strings.TrimPrefix(a, "--target=")
 		default:

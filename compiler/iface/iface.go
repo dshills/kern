@@ -24,6 +24,18 @@ const Version = "1"
 // exported function's effect summary. src maps file names to their bytes
 // (generic bodies and constant values are carried as source text).
 func Interface(m *resolve.Module, src map[string][]byte) []byte {
+	return serialize(m, src, false)
+}
+
+// CheckInterface also includes private type declarations. An importer
+// cannot name a private type, but can still infer it from a function's
+// result, and its Copy and other ownership properties apply there too.
+// Keep that extra information internal to the checker cache.
+func CheckInterface(m *resolve.Module, src map[string][]byte) []byte {
+	return serialize(m, src, true)
+}
+
+func serialize(m *resolve.Module, src map[string][]byte, private bool) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "iface %s module %s\n", Version, m.Name)
 	text := func(file string, p ast.Pos) string {
@@ -49,7 +61,7 @@ func Interface(m *resolve.Module, src map[string][]byte) []byte {
 	fileOf := func(node any) string { return fileOfNode[node] }
 	var names []string
 	for n := range m.Types {
-		if resolve.IsExported(n) || m.Name == "core" {
+		if private || resolve.IsExported(n) || m.Name == "core" {
 			names = append(names, n)
 		}
 	}

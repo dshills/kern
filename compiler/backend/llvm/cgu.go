@@ -16,10 +16,10 @@ const (
 	cguMinFuncs          = 16
 	cguDebugMinInstrs    = 20000
 	cguDebugInstrsPerCGU = 18000
-	cguDebugMaxUnits     = 6
+	cguDebugMaxUnits     = 8
 	cguRelMinInstrs      = 3000
 	cguRelInstrsPerCGU   = 8000
-	cguRelMaxUnits       = 12
+	cguRelMaxUnits       = 16
 )
 
 // RecommendedCGUs returns how many codegen units mod should be split into for
@@ -44,8 +44,6 @@ func RecommendedCGUs(mod *ir.Module, release bool) int {
 		minInstrs = cguRelMinInstrs
 		instrsPerCGU = cguRelInstrsPerCGU
 		maxUnits = cguRelMaxUnits
-	} else if totalInstrs >= 200000 {
-		maxUnits = 8
 	}
 	if totalInstrs < minInstrs {
 		return 1
@@ -100,6 +98,10 @@ func EmitUnits(mod *ir.Module, opts Options, maxUnits int) ([]string, []error) {
 // emits each unit in parallel, and invokes fn immediately on each unit's
 // worker goroutine so downstream compilation overlaps with emission.
 func EmitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, total int, text string) error) []error {
+	return emitUnitsEach(mod, opts, maxUnits, fn, nil)
+}
+
+func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, total int, text string) error, dev *DevUnits) []error {
 	if maxUnits <= 1 || opts.Record || opts.Freestanding {
 		text, errs := EmitWith(mod, opts)
 		if len(errs) > 0 {
@@ -234,6 +236,9 @@ func EmitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 			buckets[0] = append(buckets[0], f)
 			bucketSet[0][f] = true
 			weights[0] += w
+		} else if dev != nil {
+			u := devBucket(f.Name, maxUnits)
+			buckets[u] = append(buckets[u], f)
 		} else {
 			rest = append(rest, weighted{f: f, w: w})
 		}
@@ -289,13 +294,30 @@ func EmitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 
 	// Emit all units concurrently and hand each directly to fn.
 	total := len(active)
+	var cached []string
+	if dev != nil {
+		if len(active) == maxUnits {
+			cached = dev.reusable(mod, opts, active)
+		}
+		for _, text := range cached {
+			if text != "" {
+				dev.hits++
+			}
+		}
+	}
 	unitErrs := make([][]error, total)
 	var wg sync.WaitGroup
 	for u := range active {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			text, ue := emitSingleUnit(mod, opts, idx, active[idx], emitted, externs, allUser, globalFnLoc)
+			if len(cached) > 0 && cached[idx] != "" {
+				if err := fn(idx, total, cached[idx]); err != nil {
+					unitErrs[idx] = []error{err}
+				}
+				return
+			}
+			text, ue := emitSingleUnit(mod, opts, idx, active[idx], externs, allUser, globalFnLoc)
 			if len(ue) > 0 {
 				unitErrs[idx] = ue
 				return
@@ -319,7 +341,6 @@ func emitSingleUnit(
 	opts Options,
 	unitIdx int,
 	owned []*ir.Func,
-	allEmitted []*ir.Func,
 	externs []*ir.Func,
 	allUser []*ir.Func,
 	globalFnLoc map[string]int64,
@@ -360,7 +381,11 @@ func emitSingleUnit(
 			if g.ReadOnly {
 				fmt.Fprintf(&e.decls, "%s = external hidden constant %s\n", globalSym(g), ty)
 			} else {
-				fmt.Fprintf(&e.decls, "%s = external hidden thread_local global %s\n", globalSym(g), ty)
+				// A hidden declaration alone leaves an undefined NOTYPE
+				// symbol in an ELF object when this unit has no surviving
+				// uses. That conflicts with unit zero's TLS definition.
+				// dso_local keeps local addressing without forcing a symbol.
+				fmt.Fprintf(&e.decls, "%s = external dso_local thread_local global %s\n", globalSym(g), ty)
 			}
 		}
 	}
@@ -369,20 +394,11 @@ func emitSingleUnit(
 		e.externDecl(f)
 	}
 
-	ownedSet := make(map[*ir.Func]bool, len(owned))
+	// Emit declarations on first reference instead of repeating every
+	// signature in every unit. Entry and test wrappers call local roots.
+	e.unitFuncs = make(map[*ir.Func]bool, len(owned))
 	for _, f := range owned {
-		ownedSet[f] = true
-	}
-
-	// Declare every emitted function owned by another CGU. Whole-module
-	// inlining (opt.Inline + opt.InlineLibrary) has already run prior to CGU
-	// partitioning, so duplicating bodies across CGUs via available_externally
-	// is unnecessary and avoids redundant per-CGU optimization work.
-	for _, f := range allEmitted {
-		if ownedSet[f] {
-			continue
-		}
-		e.declareCrossFunc(f)
+		e.unitFuncs[f] = true
 	}
 
 	// Emit owned functions.
@@ -428,6 +444,10 @@ func emitSingleUnit(
 
 // declareCrossFunc writes an LLVM `declare` for a function defined in another CGU.
 func (e *emitter) declareCrossFunc(f *ir.Func) {
+	if e.unitFuncs == nil || f == nil || len(f.Blocks) == 0 || e.unitFuncs[f] {
+		return
+	}
+	e.unitFuncs[f] = true
 	ret := e.retType(f)
 	var ps []string
 	if !cABI(f) && retInMemory(f.Rets) {

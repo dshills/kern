@@ -209,6 +209,12 @@ Everything else is built on it.
 | `Shared[T]` | runtime | an atomic reference count |
 | `RwLock`, `Once`, `WaitGroup`, `Channel` | `std/sync`, in kern | each counts its parked threads and wakes only when there are some |
 
+On Linux x86-64 and macOS arm64, a thread arriving at a held mutex
+can [retry once](reports/mutex-contention.md) after a short delay if
+the lock word has no wake request. A thread returning from a park or
+condition-variable wait takes the contended path directly. Its unlock
+requests a wake for one waiter, even if it acquired the mutex immediately.
+
 A trap ends the program, so no lock is ever left poisoned.
 
 ## 7. Memory

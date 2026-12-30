@@ -20,6 +20,21 @@ func codes(p *Program) string {
 	return strings.Join(out, "\n")
 }
 
+func TestOrderingRequiresNumbers(t *testing.T) {
+	for _, expr := range []string{"true < false", "[1, 2] >= [2, 1]", "false <= true", "[1] > [0]"} {
+		src := "module m\nfunc f() -> bool { return " + expr + " }"
+		if p := resolveSrc(t, src); len(p.Diags) != 1 || p.Diags[0].Code != "TYPE_MISMATCH" {
+			t.Errorf("%s: expected TYPE_MISMATCH, got %s", expr, codes(p))
+		}
+	}
+	for _, expr := range []string{"true != false", "[1, 2] == [2, 1]", "2u32 <= 3u32", "1.0f32 > 2.0f32"} {
+		src := "module m\nfunc f() -> bool { return " + expr + " }"
+		if p := resolveSrc(t, src); len(p.Diags) != 0 {
+			t.Errorf("%s: %s", expr, codes(p))
+		}
+	}
+}
+
 func TestResolveBasics(t *testing.T) {
 	p := resolveSrc(t, `module m
 struct Page { id: u64; data: [8]u8 }

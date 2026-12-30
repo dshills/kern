@@ -147,7 +147,7 @@ func NewCallStructure(prog *resolve.Program, plain *ir.Module) *CallStructure {
 	cs.attach()
 	for _, f := range plain.Funcs {
 		if len(f.Blocks) > 0 {
-			cs.edges[f] = cs.edgesOf(f)
+			cs.edges[f] = edgesOf(plain, f, cs.creations)
 		}
 	}
 	var entries []*ir.Func
@@ -254,20 +254,22 @@ func (cs *CallStructure) attach() {
 func isDestructorName(name string) bool { return strings.HasSuffix(name, ".destructor") }
 
 // edgesOf reads the edges of one function with a body.
-func (cs *CallStructure) edgesOf(f *ir.Func) *reachEdges {
+// Pass a creation index for the cost gate's signature-based expansion.
+// With nil, retain the creation edges but skip indexing indirect calls.
+func edgesOf(mod *ir.Module, f *ir.Func, creations map[string][]creation) *reachEdges {
 	e := &reachEdges{}
 	seen := map[*ir.Func]bool{}
 	add := func(name string) {
 		if name == "" {
 			return
 		}
-		if g := cs.mod.Func(name); g != nil && !seen[g] {
+		if g := mod.Func(name); g != nil && !seen[g] {
 			seen[g] = true
 			e.to = append(e.to, g)
 		}
 	}
 	drops := func(t resolve.Type) {
-		for _, g := range destructorsOf(cs.mod, t) {
+		for _, g := range destructorsOf(mod, t) {
 			if !seen[g] {
 				seen[g] = true
 				e.to = append(e.to, g)
@@ -276,16 +278,22 @@ func (cs *CallStructure) edgesOf(f *ir.Func) *reachEdges {
 	}
 	created := func(name string, dst *ir.Value) {
 		add(name)
-		g := cs.mod.Func(name)
+		if creations == nil {
+			return
+		}
+		g := mod.Func(name)
 		if g == nil || dst == nil {
 			return
 		}
 		if ft, ok := dst.Type.(*resolve.Func); ok {
 			key := signatureKey(ft)
-			cs.creations[key] = append(cs.creations[key], creation{g, ft})
+			creations[key] = append(creations[key], creation{g, ft})
 		}
 	}
 	indirect := func(ft *resolve.Func) {
+		if creations == nil {
+			return
+		}
 		key := signatureKey(ft)
 		for _, c := range e.indirect {
 			if c.key == key && sameSignature(c.t, ft) {

@@ -58,7 +58,7 @@ type Options struct {
 // Options{Discover: true}, LoadTests adds Tests, and Entries is the
 // zero Options.
 func LoadWith(cwd string, named []string, o Options) Result {
-	return load(cwd, named, o)
+	return load(cwd, named, loader{Options: o, pros: make(map[*source.File]prologueCache)})
 }
 
 // LoadTests is Load for `kern test` (specs/test-command/SPEC.md §2.1): it
@@ -79,13 +79,22 @@ func Entries(cwd string, named []string) Result { return LoadWith(cwd, named, Op
 // whatever its name.
 func TestFile(name string) bool { return strings.HasSuffix(filepath.Base(name), "_test.kern") }
 
-func load(cwd string, named []string, o Options) Result {
+// loader holds the per-discovery state, optionally reusing the preceding
+// poll's immutable files and their parsed module/import declarations.
+type loader struct {
+	Options
+	pros  map[*source.File]prologueCache
+	watch *Watcher
+	next  *snapshot
+}
+
+func load(cwd string, named []string, o loader) Result {
 	discover, tests := o.Discover, o.Tests
 	var r Result
 	root, mpath, found := FindRoot(cwd, named)
 	r.Root = root
 	if found {
-		m, ds := loadManifest(cwd, mpath)
+		m, ds := o.loadManifest(cwd, mpath)
 		if len(ds) > 0 {
 			r.Diags = ds
 			return r
@@ -106,21 +115,19 @@ func load(cwd string, named []string, o Options) Result {
 		}
 	}
 	seen := map[string]*source.File{} // the files in the set, by identity
-	pros := map[*source.File]prologueCache{}
 	for _, name := range named {
-		f, err := readFile(cwd, name, o)
+		f, err := o.readFile(cwd, name)
 		if err != nil {
 			r.Diags = []diag.Diagnostic{diag.New("API_FILE_NOT_FOUND", name, diag.Span{}, "cannot read %s: %v", name, err)}
 			return r
 		}
-		f.Name = name
 		r.Files = append(r.Files, f)
 		if seen[identity(cwd, name)] == nil {
 			seen[identity(cwd, name)] = f
 		}
 	}
 	if tests {
-		more, ds := entryTests(cwd, r.Files, seen, o, pros)
+		more, ds := entryTests(cwd, r.Files, seen, o)
 		r.Files = append(r.Files, more...)
 		if len(ds) > 0 {
 			r.Diags = append(r.Diags, ds...)
@@ -137,7 +144,7 @@ func load(cwd string, named []string, o Options) Result {
 	visited := map[string]bool{}
 	for i := 0; i < len(r.Files); i++ {
 		f := r.Files[i]
-		pro, ds := parsePrologueCached(f, pros)
+		pro, ds := o.prologue(f)
 		if len(ds) > 0 {
 			r.Diags = append(r.Diags, ds...)
 			continue
@@ -173,13 +180,12 @@ func load(cwd string, named []string, o Options) Result {
 					already = append(already, have)
 					continue
 				}
-				src, err := readFile(cwd, name, o)
+				src, err := o.readFile(cwd, name)
 				if err != nil {
 					r.Diags = append(r.Diags, diag.New("MODULE_NOT_FOUND", f.Name, at, "import %q: cannot read %s: %v", imp.Path, name, err))
 					failed = true
 					break
 				}
-				src.Name = name
 				loaded = append(loaded, src)
 			}
 			if failed {
@@ -190,7 +196,7 @@ func load(cwd string, named []string, o Options) Result {
 			// the ones already in the set (named, or found through another
 			// path) are checked here, the new ones when the loop reaches them
 			for _, have := range already {
-				if pro, ds := parsePrologueCached(have, pros); len(ds) == 0 && pro.Module != alias {
+				if pro, ds := o.prologue(have); len(ds) == 0 && pro.Module != alias {
 					r.Diags = append(r.Diags, diag.New("MODULE_MISMATCH", have.Name, diag.Span{Start: pro.ModulePos.Start, End: pro.ModulePos.End}, "file declares module %q, expected %q", pro.Module, alias))
 				}
 			}
@@ -236,20 +242,24 @@ type prologueCache struct {
 	ds  []diag.Diagnostic
 }
 
-func parsePrologueCached(f *source.File, cache map[*source.File]prologueCache) (parser.Prologue, []diag.Diagnostic) {
-	if c, ok := cache[f]; ok {
+func (o loader) prologue(f *source.File) (parser.Prologue, []diag.Diagnostic) {
+	if c, ok := o.pros[f]; ok {
 		return c.pro, c.ds
 	}
-	pro, ds := parser.ParsePrologue(f)
-	cache[f] = prologueCache{pro: pro, ds: ds}
+	var tokens parser.TokenCache
+	if o.next != nil {
+		tokens = o.next.tokens
+	}
+	pro, ds := tokens.Prologue(f)
+	o.pros[f] = prologueCache{pro: pro, ds: ds}
 	return pro, ds
 }
 
-func entryTests(cwd string, entries []*source.File, seen map[string]*source.File, o Options, pros map[*source.File]prologueCache) ([]*source.File, []diag.Diagnostic) {
+func entryTests(cwd string, entries []*source.File, seen map[string]*source.File, o loader) ([]*source.File, []diag.Diagnostic) {
 	modules := map[string]map[string]bool{} // directory -> modules its entry files declare
 	var dirs []string
 	for _, f := range entries {
-		pro, ds := parsePrologueCached(f, pros)
+		pro, ds := o.prologue(f)
 		if len(ds) > 0 {
 			continue
 		}
@@ -284,13 +294,12 @@ func entryTests(cwd string, entries []*source.File, seen map[string]*source.File
 			if !st.Mode().IsRegular() {
 				continue // a directory or a device named like a test file
 			}
-			src, err := readFile(cwd, name, o)
+			src, err := o.readFile(cwd, name)
 			if err != nil {
 				ds = append(ds, diag.New("API_FILE_NOT_FOUND", name, diag.Span{}, "cannot read test file %s: %v", name, err))
 				continue
 			}
-			src.Name = name
-			if pro, ds := parsePrologueCached(src, pros); len(ds) == 0 && !modules[dir][pro.Module] {
+			if pro, ds := o.prologue(src); len(ds) == 0 && !modules[dir][pro.Module] {
 				continue // another program's test file in the same directory
 			}
 			seen[identity(cwd, name)] = src
@@ -341,7 +350,10 @@ func identity(cwd, name string) string { return filepath.Clean(onDisk(cwd, name)
 // readFile loads a file by display name: from the overlay when it holds
 // the file's identity, else from disk. The name is kept as the display
 // name.
-func readFile(cwd, name string, o Options) (*source.File, error) {
+func (o loader) readFile(cwd, name string) (*source.File, error) {
+	if o.watch != nil {
+		return o.readWatched(cwd, name)
+	}
 	if o.Overlay != nil {
 		if b, ok := o.Overlay(identity(cwd, name)); ok {
 			return &source.File{Name: name, Bytes: b}, nil

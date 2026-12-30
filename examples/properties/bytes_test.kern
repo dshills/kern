@@ -1,0 +1,13 @@
+module bytes
+
+//! prop: cases=100 seed=42
+func test_round_trip(first: u8, second: u8, little: bool) {
+    word := pack(first, second, little)
+    low := truncate[u8](word)
+    high := truncate[u8](word >> 8u32)
+    if little {
+        expect(low == first && high == second)
+    } else {
+        expect(high == first && low == second)
+    }
+}

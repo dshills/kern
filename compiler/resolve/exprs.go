@@ -228,6 +228,12 @@ func (c *fnCtx) valueFunc(f *FuncDecl, pos ast.Pos, name string) bool {
 		c.errorf("TYPE_MISMATCH", pos, "%s requires capabilities and cannot be used as a function value; wrap it in a closure or function", name)
 		return false
 	}
+	// A plain function value carries no release hook. Losing it would
+	// silently skip cleanup when the returned access ends.
+	if f.Release != "" {
+		c.errorf("TYPE_MISMATCH", pos, "%s requires a release function and cannot be used as a function value; call it directly", name)
+		return false
+	}
 	if !f.Intrinsic {
 		return true
 	}
@@ -535,7 +541,7 @@ func (c *fnCtx) fieldWant1(sc *scope, x *ast.FieldExpr, want Type) Type {
 	}
 	if id, ok := x.X.(*ast.Ident); ok {
 		if mod, ok := c.m.Imports[id.Name]; ok && sc.lookup(id.Name) == nil {
-			if f, ok := mod.Funcs[x.Name]; ok {
+			if f, ok := mod.Funcs[x.Name]; ok && f.Module == mod.Name {
 				c.r.prog.Info.Idents[id] = &Symbol{Kind: SymModule, Name: id.Name, Module: mod}
 				if !isExported(x.Name) && !mod.Std {
 					c.errorf("NAME_PRIVATE", x.Pos, "%s.%s is private to module %s", id.Name, x.Name, mod.Name)
@@ -559,7 +565,7 @@ func (c *fnCtx) fieldWant1(sc *scope, x *ast.FieldExpr, want Type) Type {
 				}
 				return k.Type
 			}
-			if cd, ok := mod.Caps[x.Name]; ok {
+			if cd, ok := mod.Caps[x.Name]; ok && cd.Module == mod.Name {
 				c.r.prog.Info.Idents[id] = &Symbol{Kind: SymModule, Name: id.Name, Module: mod}
 				if !isExported(x.Name) && !mod.Std {
 					c.errorf("NAME_PRIVATE", x.Pos, "%s.%s is private to module %s", id.Name, x.Name, mod.Name)
@@ -579,6 +585,9 @@ func (c *fnCtx) fieldWant1(sc *scope, x *ast.FieldExpr, want Type) Type {
 		}
 	}
 	t := valueOf(c.expr(sc, x.X, nil))
+	if _, bad := t.(*Bad); bad {
+		return t
+	}
 	n, ok := t.(*Named)
 	if !ok || n.Decl.Kind != KindStruct {
 		c.errorf("NAME_UNRESOLVED", x.Pos, "%s has no field %s", typeString(t), x.Name)
@@ -634,7 +643,7 @@ func (c *fnCtx) typeExprOf(sc *scope, e ast.Expr) (*TypeDecl, []Type, bool) {
 			return nil, nil, false
 		}
 		td, ok := mod.Types[x.Name]
-		if !ok {
+		if !ok || td.Module != mod.Name {
 			return nil, nil, false
 		}
 		if !isExported(x.Name) && !mod.Std {
@@ -714,6 +723,11 @@ func (c *fnCtx) index(sc *scope, x *ast.IndexExpr, want Type) Type {
 		return &Unit{} // a type used as an expression: only valid as a call receiver
 	}
 	t := c.expr(sc, x.X, nil)
+	// A failed qualified type lookup (e.g. lib.Unknown[T].new())
+	// does not turn the type argument into an array subscript.
+	if _, bad := t.(*Bad); bad {
+		return t
+	}
 	if len(x.Args) != 1 {
 		c.errorf("TYPE_MISMATCH", x.Pos, "indexing takes one index")
 		return &Bad{}
@@ -803,8 +817,7 @@ func (c *fnCtx) binary(sc *scope, x *ast.Binary, want Type) Type {
 		}
 		if !Identical(lt, rt) {
 			c.errorf("TYPE_MISMATCH", x.Pos, "cannot compare %s with %s", typeString(lt), typeString(rt))
-		}
-		if _, isNamed := lt.(*Named); isNamed && x.Op != "==" && x.Op != "!=" {
+		} else if _, bad := lt.(*Bad); !bad && x.Op != "==" && x.Op != "!=" && !IsInteger(lt) && !IsFloat(lt) {
 			c.errorf("TYPE_MISMATCH", x.Pos, "ordering comparison on %s", typeString(lt))
 		}
 		if c.r.prog.Info.Consts[x.L] && c.r.prog.Info.Consts[x.R] {
@@ -1013,7 +1026,7 @@ func (c *fnCtx) closure(sc *scope, x *ast.ClosureExpr, want Type) Type {
 	}
 	saved := c.fd
 	c.fd = &FuncDecl{Name: "closure", Module: c.m.Name, Pos: x.Pos, Ret: ft.Ret, Type: ft}
-	c.block(csc, x.Body)
+	c.functionBody(csc, x.Body)
 	c.fd = saved
 	info.Captures = c.captures(x.Body, outer)
 	c.r.prog.Info.Closures[x] = info

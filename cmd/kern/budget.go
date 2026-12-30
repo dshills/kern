@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -33,12 +34,15 @@ func budgetDefaults() budgetDeps {
 	return budgetDeps{lower: Build, classify: analysis.ClassifyBounds}
 }
 
-// requestHasBudgets parses the request's files, nothing else, and reports
-// whether one declares a budget block (spec §7.6, R6): a request without
-// one is never resolved again or lowered for its budgets.
+// requestHasBudgets reports whether a file declares a budget block (spec
+// §7.6, R6). The contextual identifier must appear literally. Let the
+// parser distinguish declarations from comments, strings and other uses.
 func requestHasBudgets(srcs []*source.File) bool {
 	var trees []*ast.File
 	for _, s := range srcs {
+		if !bytes.Contains(s.Bytes, []byte("budget")) {
+			continue
+		}
 		if f, ds := parser.Parse(s); len(ds) == 0 && f != nil {
 			trees = append(trees, f)
 		}

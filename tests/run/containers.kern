@@ -4,6 +4,7 @@
 // elements with destructors, Box.into, deep copies, pop and clear; every
 // container destroys its elements from the last to the first.
 module run
+struct Batch[T] { rows: Vec[T]; id: u64 }
 struct Noisy { id: u64 }
 impl Noisy {
     destructor(edit self) { print_str("drop "); print_u64(self.id); println() }
@@ -38,6 +39,21 @@ func main() -> i32 {
     b := copy(a)
     with e := b.at(0usize) { e = 10u64 }
     print_u64(a.get(0usize) + b.get(0usize)); println()
+    // Copying a record must also clone the vector inside it.
+    batch := Batch[u64] { rows: a, id: 9u64 }
+    other := copy(batch)
+    with x := other.rows.at(0usize) { x = 7u64 }
+    print_u64(batch.rows.get(0usize)); print_u64(other.rows.get(0usize)); print_u64(other.id); println()
+    // The second box must still be cloned after the first variant joins.
+    options := [Some(Box.new(4u64)), Some(Box.new(5u64))]
+    copied := copy(options)
+    match copied[0usize] {
+        Some(v) => { with n := v.at() { n = 8u64 }; print_u64(v.get()) }
+        None => trap()
+    }
+    match options[0usize] { Some(v) => print_u64(v.get()); None => trap() }
+    match copied[1usize] { Some(v) => print_u64(v.get()); None => trap() }
+    println()
     // pool: free runs the destructor; dropping the pool destroys the live
     // elements from the last slot to the first
     p := Pool[Noisy].new()

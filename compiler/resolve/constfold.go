@@ -6,8 +6,13 @@ import "github.com/dshills/kern/compiler/ast"
 // remembers every result, so that a constant built from other constants
 // is folded once however many times it is named.
 type ConstFolder struct {
-	active map[*ConstDecl]bool // the constants being folded, for cycle detection
-	done   map[*ConstDecl]foldResult
+	// Dev sessions can override an initializer without mutating the
+	// original program. Record edges even on memoized subexpressions.
+	Overrides  map[string]Initializer
+	References map[*ConstDecl][]*ConstDecl
+	parent     *ConstDecl
+	active     map[*ConstDecl]bool // the constants being folded, for cycle detection
+	done       map[*ConstDecl]foldResult
 }
 
 type foldResult struct {
@@ -30,6 +35,9 @@ func NewConstFolder() *ConstFolder {
 // conversion) does not fold, and the constant is then lowered as an
 // expression at each use.
 func (f *ConstFolder) Fold(m *Module, k *ConstDecl) (any, bool) {
+	if f.References != nil && f.parent != nil {
+		f.References[f.parent] = append(f.References[f.parent], k)
+	}
 	if r, ok := f.done[k]; ok {
 		return r.value, r.ok
 	}
@@ -37,7 +45,16 @@ func (f *ConstFolder) Fold(m *Module, k *ConstDecl) (any, bool) {
 		return nil, false // a cycle; the checker reports it
 	}
 	f.active[k] = true
-	v, ok := f.foldExpr(m, k.Type, k.Value)
+	expr := k.Value
+	if f.Overrides != nil {
+		if v, ok := f.Overrides[k.Module+"."+k.Name]; ok {
+			expr = v.Value
+		}
+	}
+	prev := f.parent
+	f.parent = k
+	v, ok := f.foldExpr(m, k.Type, expr)
+	f.parent = prev
 	delete(f.active, k)
 	f.done[k] = foldResult{value: v, ok: ok}
 	return v, ok

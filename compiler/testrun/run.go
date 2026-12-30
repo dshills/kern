@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"github.com/dshills/kern/compiler/ir"
 	"github.com/dshills/kern/compiler/lower"
 	"github.com/dshills/kern/compiler/opt"
+	"github.com/dshills/kern/compiler/project"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/source"
 )
@@ -103,16 +105,22 @@ func (r *Result) OK() bool { return r.Summary.Fail+r.Summary.Mismatch+r.Summary.
 
 // Options select what Execute runs.
 type Options struct {
-	Configs []Config
-	Skipped []Skip
-	Timeout time.Duration
-	Filter  *regexp.Regexp // nil: every test
+	Fuzz        bool // one interpreter configuration, coverage-guided property trials
+	Regressions []Regression
+	Partial     bool // selected source files or affected tests can omit other properties
+	previous    map[string]regression
+	Configs     []Config
+	Skipped     []Skip
+	Timeout     time.Duration
+	Filter      *regexp.Regexp // nil: every test
 	// Jobs is how many runs proceed at once (specs/test-runs R3); below 1
 	// is one. The response does not depend on it, apart from the runs'
 	// times.
 	Jobs int
 	// Seed overrides the default seed for //! prop: and //! det_sched: tests.
 	Seed *uint64
+	// Cases overrides each property case count. Zero uses the directive.
+	Cases int
 	// Replay runs property tests on one exact hex choice tape instead of
 	// generating random cases.
 	Replay string
@@ -139,6 +147,50 @@ func (e *InternalError) Error() string { return e.Err.Error() }
 // check, and nothing runs; an *InternalError when a pass or the native
 // build fails.
 func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error) {
+	return execute(srcs, o, nil, nil)
+}
+
+// ExecuteChecked runs kern dev's debug interpreter tests after a successful
+// incremental check. Pass the session's fresh debug program and sorted
+// Stats.Rechecked for these immutable sources. A nil program (a complete
+// cache hit) falls back to fresh resolution. Only compilation work is
+// reused: each invocation runs all selected tests with fresh interpreters.
+// The runner sets Configs and Skipped. Other options work as in Execute.
+func ExecuteChecked(srcs []*source.File, prog *resolve.Program, rechecked []string, o Options) (*Result, []diag.Diagnostic, error) {
+	return executeChecked(srcs, prog, rechecked, o, nil)
+}
+
+func executeChecked(srcs []*source.File, prog *resolve.Program, rechecked []string, o Options, plan *Plan) (*Result, []diag.Diagnostic, error) {
+	o.Configs = []Config{{Engine: "interp", Opt: "debug"}}
+	o.Skipped = nil
+	if !slices.ContainsFunc(srcs, func(f *source.File) bool { return project.TestFile(f.Name) }) {
+		if ds := o.checkSelection(nil); len(ds) > 0 {
+			return nil, ds, nil
+		}
+		_, ds := o.savedCases(nil)
+		return newResult(o), ds, nil
+	}
+	if prog == nil || !slices.Equal(prog.Sources, srcs) {
+		prog = resolve.Resolve(srcs)
+		rechecked = nil
+	}
+	if len(prog.Diags) > 0 {
+		return nil, prog.Diags, nil
+	}
+	// A cached module's diagnostics suffice for checking, but lowering
+	// needs ownership facts attached to this AST (drops, two-phase edits,
+	// etc.). Populate them for every omitted module, including the prelude.
+	ds := check.CheckModules(prog, func(name string) bool {
+		_, done := slices.BinarySearch(rechecked, name)
+		return !done
+	})
+	if len(ds) > 0 {
+		return nil, ds, nil
+	}
+	return execute(srcs, o, prog, plan)
+}
+
+func newResult(o Options) *Result {
 	res := &Result{Configurations: o.Configs, Skipped: o.Skipped, Tests: []TestResult{}}
 	if res.Configurations == nil {
 		res.Configurations = []Config{}
@@ -146,22 +198,53 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 	if res.Skipped == nil {
 		res.Skipped = []Skip{}
 	}
-	type level struct {
-		mod   *ir.Module
-		tests []Test
+	return res
+}
+
+type level struct {
+	mod   *ir.Module
+	tests []Test
+}
+
+// Check the requested selection before narrowing it for an individual
+// --affected edit. Only explicit property searches require a matching test.
+func (o Options) checkSelection(tests []Test) []diag.Diagnostic {
+	if !o.Fuzz && o.Replay == "" {
+		return nil
 	}
+	for _, t := range tests {
+		if t.Prop == nil {
+			continue
+		}
+		for _, c := range o.Configs {
+			if c.Opt != "release" || t.Expect.Outcome != "trap" || t.Expect.Kind != "identity" {
+				return nil
+			}
+		}
+	}
+	flag := "--replay"
+	if o.Fuzz {
+		flag = "--fuzz"
+	}
+	return []diag.Diagnostic{diag.New("CLI_INVALID_FLAGS", "", diag.Span{}, "%s selected no runnable properties, check --run and the test files", flag)}
+}
+
+func execute(srcs []*source.File, o Options, checked *resolve.Program, plan *Plan) (*Result, []diag.Diagnostic, error) {
 	levels := map[string]*level{}
 	var tests []Test
 	for _, c := range o.Configs {
 		if levels[c.Opt] != nil {
 			continue
 		}
-		prog := resolve.ResolveFor(srcs, c.Opt == "release")
-		if len(prog.Diags) > 0 {
-			return nil, prog.Diags, nil
-		}
-		if ds := check.Check(prog); len(ds) > 0 {
-			return nil, ds, nil
+		prog := checked
+		if prog == nil {
+			prog = resolve.ResolveFor(srcs, c.Opt == "release")
+			if len(prog.Diags) > 0 {
+				return nil, prog.Diags, nil
+			}
+			if ds := check.Check(prog); len(ds) > 0 {
+				return nil, ds, nil
+			}
 		}
 		found, ds := Find(prog, srcs)
 		if len(ds) > 0 {
@@ -173,12 +256,19 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 				kept = append(kept, t)
 			}
 		}
+		if ds := o.checkSelection(kept); len(ds) > 0 {
+			return nil, ds, nil
+		}
+		if checked != nil && len(kept) == 0 {
+			_, ds := o.savedCases(nil)
+			return newResult(o), ds, nil
+		}
 		decls := make([]*ast.FuncDecl, len(kept))
 		setups, teardowns := make([]*ast.FuncDecl, len(kept)), make([]*ast.FuncDecl, len(kept))
 		for i, t := range kept {
 			decls[i], setups[i], teardowns[i] = t.Decl, t.Setup, t.Teardown
 		}
-		mod, lds := lower.LowerWith(prog, lower.Options{Tests: decls, Setup: setups, Teardown: teardowns})
+		mod, lds := lower.LowerWith(prog, lower.Options{Incremental: plan != nil, Tests: decls, Setup: setups, Teardown: teardowns})
 		if len(lds) > 0 {
 			return nil, nil, &InternalError{fmt.Errorf("lowering: %s", lds[0].Message)}
 		}
@@ -196,6 +286,34 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 		levels[c.Opt] = &level{mod: mod, tests: kept}
 		tests = kept
 	}
+	if plan != nil {
+		plan.remember(checked, levels["debug"])
+	}
+	return runLevels(srcs, o, levels, tests)
+}
+
+func runLevels(srcs []*source.File, o Options, levels map[string]*level, tests []Test) (*Result, []diag.Diagnostic, error) {
+	if o.Fuzz && (len(o.Configs) != 1 || o.Configs[0].Engine != "interp" || o.Replay != "") {
+		return nil, []diag.Diagnostic{diag.New("CLI_INVALID_FLAGS", "", diag.Span{}, "--fuzz requires one interpreter configuration without --replay")}, nil
+	}
+	saved, ds := o.savedCases(tests)
+	if len(ds) > 0 {
+		return nil, ds, nil
+	}
+	var replayTape []uint64
+	if o.Replay != "" {
+		var err error
+		replayTape, err = ParseTape(o.Replay)
+		if err != nil {
+			return nil, nil, &InternalError{err}
+		}
+		for _, t := range tests {
+			if name := t.outsideRange(replayTape); name != "" {
+				return nil, []diag.Diagnostic{diag.New("CLI_INVALID_FLAGS", t.File, t.Span, "--replay input for %s is outside range.%s", t.Name, name)}, nil
+			}
+		}
+	}
+	res := newResult(o)
 	runs := make([][]Run, len(tests))
 	propResults := make([]*PropResult, len(tests))
 	detResults := make([]*DetSchedResult, len(tests))
@@ -224,15 +342,6 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 			exes[c.Opt] = exe
 		}
 		lv.mod.Func("") // build the module's name index before runs share it
-	}
-
-	var replayTape []uint64
-	if o.Replay != "" {
-		var err error
-		replayTape, err = ParseTape(o.Replay)
-		if err != nil {
-			return nil, nil, &InternalError{err}
-		}
 	}
 
 	// Regular tests run in parallel via jobs; property tests and
@@ -299,15 +408,28 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 		if len(cfgs) == 0 {
 			continue
 		}
-		runOne := func(c Config, env map[string]string, detSeed *uint64) (Run, bool, error) {
+		var search *guide
+		runOne := func(c Config, tape []uint64, detSeed *uint64) (Run, bool, error) {
+			var env map[string]string
+			if t.Prop != nil {
+				env = map[string]string{"KERN_PROP_TAPE": FormatTape(tape)}
+			}
+			args := t.arguments(tape)
 			lv := levels[c.Opt]
 			var r Run
 			var dl bool
 			var err error
 			if c.Engine == "interp" {
-				r, dl, err = runInterpWith(lv.mod, lv.tests[i], i, c.Opt, o.Timeout, env, detSeed)
+				var coverage *interp.Coverage
+				if search != nil {
+					coverage = &interp.Coverage{}
+				}
+				r, dl, err = runInterpWith(lv.mod, lv.tests[i], i, c.Opt, o.Timeout, env, detSeed, coverage, args...)
+				if search != nil && err == nil {
+					search.observe(tape, coverage)
+				}
 			} else {
-				r, err = runNativeWith(exes[c.Opt], i, o.Timeout, env)
+				r, err = runNativeWith(exes[c.Opt], i, o.Timeout, env, args...)
 			}
 			r.Engine, r.Opt = c.Engine, c.Opt
 			return r, dl, err
@@ -318,30 +440,50 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 				seed = *o.Seed
 			}
 			cases := t.Prop.Cases
+			if o.Cases > 0 {
+				cases = o.Cases
+			}
+			// Saved cases precede generation and never shrink into a
+			// different regression. An explicit replay runs only its tape.
+			pr := &PropResult{Cases: cases, Seed: seed}
+			if o.Fuzz {
+				search = newGuide(seed)
+			}
+			prior := o.previous[t.Name]
+			exact := saved[t.Name]
 			if o.Replay != "" {
-				env := map[string]string{"KERN_PROP_TAPE": FormatTape(replayTape)}
-				repStr := FormatTape(replayTape)
-				if repStr == "" {
-					repStr = "-"
+				pr.Cases = 1
+				exact = []savedCase{{tape: replayTape, replay: replayString(replayTape)}}
+			}
+			for _, sc := range exact {
+				if o.Replay == "" {
+					pr.Regressions++
 				}
-				pr := &PropResult{Cases: 1, Seed: seed, Counterexample: replayTape, Replay: repStr}
-				allPassed := true
+				if slices.Equal(sc.tape, prior.tape) {
+					prior = regression{}
+				}
+				trial := make([]Run, 0, len(cfgs))
 				for _, c := range cfgs {
-					r, _, err := runOne(c, env, nil)
+					r, _, err := runOne(c, sc.tape, nil)
 					if err != nil {
-						return nil, nil, &InternalError{fmt.Errorf("%s %s run of %s: %v", c.Engine, c.Opt, t.Name, err)}
+						return nil, nil, &InternalError{fmt.Errorf("%s %s replay of %s: %v", c.Engine, c.Opt, t.Name, err)}
 					}
-					if !runMatchesExpect(t.Expect, r) {
-						allPassed = false
-					}
-					runs[i] = append(runs[i], r)
+					trial = append(trial, r)
 				}
-				if allPassed {
+				if Status(t.Expect, trial) != "pass" {
+					pr.Regression, pr.Replay, pr.Counterexample = sc.file, sc.replay, sc.tape
+				} else if o.Replay != "" {
 					pr.Passed = 1
-					pr.Counterexample = nil
-					pr.Replay = ""
+				} else {
+					continue
 				}
-				propResults[i] = pr
+				runs[i], propResults[i] = trial, pr
+				break
+			}
+			if propResults[i] != nil {
+				if search != nil {
+					pr.Coverage = search.stats()
+				}
 				continue
 			}
 			// Prefer interpreter as the fast shrinking driver when available.
@@ -352,98 +494,124 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 					break
 				}
 			}
-			pr := &PropResult{Cases: cases, Seed: seed}
+			// Keep the observed driver result. A second execution can pass
+			// after a side effect or timing change, hiding a real failure.
+			complete := func(tape []uint64, observed Run) ([]Run, error) {
+				trial := make([]Run, 0, len(cfgs))
+				for _, c := range cfgs {
+					if c == driver {
+						trial = append(trial, observed)
+						continue
+					}
+					cr, _, err := runOne(c, tape, nil)
+					if err != nil {
+						return nil, fmt.Errorf("%s %s run of %s: %v", c.Engine, c.Opt, t.Name, err)
+					}
+					trial = append(trial, cr)
+				}
+				return trial, nil
+			}
 			var failTape []uint64
+			var failure *Run
 			var lastRuns []Run
-			for k := 0; k < cases; k++ {
-				tape := generateTape(seed, uint64(k))
-				env := map[string]string{"KERN_PROP_TAPE": FormatTape(tape)}
-				r, _, err := runOne(driver, env, nil)
+			// Replay the previous failure first, without displacing any
+			// scheduled cases when the fix succeeds.
+			start := 0
+			if prior.matches(t) {
+				start = -1
+			}
+			for k := start; k < cases; k++ {
+				var tape []uint64
+				if k < 0 {
+					pr.Previous = "fail"
+					tape = t.arguments(prior.tape)
+				} else if search != nil {
+					tape = search.next(t, uint64(k))
+				} else {
+					tape = t.trial(seed, uint64(k))
+				}
+
+				r, _, err := runOne(driver, tape, nil)
 				if err != nil {
 					return nil, nil, &InternalError{fmt.Errorf("%s %s run of %s: %v", driver.Engine, driver.Opt, t.Name, err)}
 				}
 				if !runMatchesExpect(t.Expect, r) {
 					failTape = tape
+					failure = &r
 					break
 				}
-				// Verify other selected configs on this trial as well.
-				mismatch := false
-				trialRuns := make([]Run, 0, len(cfgs))
-				for _, c := range cfgs {
-					if c == driver {
-						trialRuns = append(trialRuns, r)
-						continue
-					}
-					cr, _, err := runOne(c, env, nil)
-					if err != nil {
-						return nil, nil, &InternalError{fmt.Errorf("%s %s run of %s: %v", c.Engine, c.Opt, t.Name, err)}
-					}
-					trialRuns = append(trialRuns, cr)
-					if !runMatchesExpect(t.Expect, cr) || !Agree(r, cr) {
-						mismatch = true
-					}
+				lastRuns, err = complete(tape, r)
+				if err != nil {
+					return nil, nil, &InternalError{err}
 				}
-				if mismatch {
+				if Status(t.Expect, lastRuns) != "pass" {
 					failTape = tape
-					lastRuns = trialRuns
 					break
 				}
-				pr.Passed++
-				lastRuns = trialRuns
+				if k < 0 {
+					pr.Previous = "pass"
+				} else {
+					pr.Passed++
+				}
+			}
+			if search != nil {
+				pr.Coverage = search.stats()
+				search = nil // shrink probes are not search trials
 			}
 			if failTape != nil {
 				// Shrink counterexample tape on driver (or whichever config failed).
 				var shrinkErr error
-				shrunk, shrinkSteps := shrinkTape(failTape, func(cand []uint64) bool {
+				budget := 256
+				if (failure != nil && failure.Outcome == "timeout") || Status(t.Expect, lastRuns) == "timeout" {
+					budget = 0
+				}
+				shrunk, shrinkSteps := t.shrink(failTape, func(cand []uint64) bool {
 					if shrinkErr != nil {
 						return false
 					}
-					env := map[string]string{"KERN_PROP_TAPE": FormatTape(cand)}
-					r, _, err := runOne(driver, env, nil)
+
+					r, _, err := runOne(driver, cand, nil)
 					if err != nil {
 						shrinkErr = err
 						return false
 					}
-					if !runMatchesExpect(t.Expect, r) {
-						return true
-					}
-					// Also catch cross-config failures or mismatches during shrinking.
-					for _, c := range cfgs {
-						if c == driver {
-							continue
-						}
-						cr, _, err := runOne(c, env, nil)
-						if err != nil {
-							shrinkErr = err
+					if failure != nil {
+						// Don't shrink one bug into an unrelated trap or timeout.
+						if !sameFailure(*failure, r) {
 							return false
 						}
-						if !runMatchesExpect(t.Expect, cr) || !Agree(r, cr) {
-							return true
-						}
+						failure = &r
+						return true
 					}
-					return false
-				}, 256)
+					if !runMatchesExpect(t.Expect, r) {
+						return false
+					}
+					trial, err := complete(cand, r)
+					if err != nil {
+						shrinkErr = err
+						return false
+					}
+					if Status(t.Expect, trial) != Status(t.Expect, lastRuns) {
+						return false
+					}
+					lastRuns = trial
+					return true
+				}, budget)
 				if shrinkErr != nil {
 					return nil, nil, &InternalError{fmt.Errorf("shrinking %s: %v", t.Name, shrinkErr)}
 				}
 				pr.ShrinkSteps = shrinkSteps
 				pr.Counterexample = shrunk
-				pr.Replay = FormatTape(shrunk)
-				if pr.Replay == "" {
-					pr.Replay = "-"
-				}
-				// Replay minimal shrunk tape across every selected configuration.
-				env := map[string]string{"KERN_PROP_TAPE": FormatTape(shrunk)}
-				for _, c := range cfgs {
-					r, _, err := runOne(c, env, nil)
+				pr.Replay = replayString(shrunk)
+				if failure != nil {
+					var err error
+					lastRuns, err = complete(shrunk, *failure)
 					if err != nil {
-						return nil, nil, &InternalError{fmt.Errorf("%s %s replay of %s: %v", c.Engine, c.Opt, t.Name, err)}
+						return nil, nil, &InternalError{err}
 					}
-					runs[i] = append(runs[i], r)
 				}
-			} else {
-				runs[i] = lastRuns
 			}
+			runs[i] = lastRuns
 			propResults[i] = pr
 			continue
 		}
@@ -536,6 +704,9 @@ func Execute(srcs []*source.File, o Options) (*Result, []diag.Diagnostic, error)
 			tr.Runs = []Run{}
 		}
 		tr.Status = Status(t.Expect, tr.Runs)
+		if tr.Prop != nil && tr.Prop.Replay != "" {
+			tr.Prop.Arguments = t.describe(tr.Prop.Counterexample)
+		}
 		switch tr.Status {
 		case "pass":
 			res.Summary.Pass++
@@ -641,11 +812,11 @@ const stopGrace = time.Second
 // runInterp runs test index i of mod: its setup, the test and its
 // teardown as one program (specs/test-runs R2).
 func runInterp(mod *ir.Module, t Test, i int, optLevel string, timeout time.Duration) (Run, error) {
-	r, _, err := runInterpWith(mod, t, i, optLevel, timeout, nil, nil)
+	r, _, err := runInterpWith(mod, t, i, optLevel, timeout, nil, nil, nil)
 	return r, err
 }
 
-func runInterpWith(mod *ir.Module, t Test, i int, optLevel string, timeout time.Duration, env map[string]string, detSeed *uint64) (Run, bool, error) {
+func runInterpWith(mod *ir.Module, t Test, i int, optLevel string, timeout time.Duration, env map[string]string, detSeed *uint64, coverage *interp.Coverage, args ...uint64) (Run, bool, error) {
 	names := []string{t.Name}
 	if i < len(mod.TestSetup) && mod.TestSetup[i] != "" {
 		names = append([]string{mod.TestSetup[i]}, names...)
@@ -656,12 +827,63 @@ func runInterpWith(mod *ir.Module, t Test, i int, optLevel string, timeout time.
 	out, errb := newCapture(0), newCapture(MaxStderrTail)
 	it := interp.New(mod, t.File, out, errb)
 	it.SetIdentityTags(optLevel != "release")
+	it.SetCoverage(coverage)
 	for k, v := range env {
 		it.SetEnv(k, v)
 	}
 	if detSeed != nil {
 		it.SetDetSched(*detSeed)
 	}
+	return executeInterp(it, out, errb, timeout, func() int {
+		return it.RunTestEntries(names, t.Name, args)
+	})
+}
+
+// ProgramRun is a single hosted application run with bounded output.
+type ProgramRun struct {
+	Run
+	Stderr          string `json:"stderr"`
+	StderrTruncated bool   `json:"stderr_truncated"`
+}
+
+// ProgramOptions controls a single application execution.
+type ProgramOptions struct {
+	Opt        string
+	Args       []string
+	Stdin      string
+	StackBytes int
+	Backtrace  bool
+	Timeout    time.Duration
+}
+
+// RunProgram starts a fresh interpreter using the same timeout, child
+// cleanup and trap reporting as a test. stdin is independent of the driver.
+func RunProgram(mod *ir.Module, file string, o ProgramOptions) (*ProgramRun, error) {
+	out, errb := newCapture(0), newCapture(MaxStderrTail)
+	it := interp.New(mod, file, out, errb)
+	it.SetIdentityTags(o.Opt != "release")
+	it.SetStackLimit(o.StackBytes)
+	it.SetBacktrace(o.Backtrace)
+	it.SetArgs(append([]string{file}, o.Args...))
+	it.SetStdin(o.Stdin)
+	r, _, err := executeInterp(it, out, errb, o.Timeout, it.Run)
+	if err != nil {
+		return nil, err
+	}
+	r.Engine, r.Opt = "interp", o.Opt
+	if r.Status == 134 {
+		// A program can also return 134 or print arbitrary trap-like text.
+		r.Outcome, r.Trap = "exit", nil
+		if tr := it.ProgramTrap(); tr != nil {
+			r.Outcome = "trap"
+			r.Trap = &TrapInfo{Kind: tr.Kind, File: tr.File, Span: diag.Span{Start: tr.Pos.Start, End: tr.Pos.End}}
+		}
+	}
+	stderr, truncated := render(errb.output())
+	return &ProgramRun{Run: r, Stderr: stderr, StderrTruncated: truncated}, nil
+}
+
+func executeInterp(it *interp.Interp, out, errb *capture, timeout time.Duration, run func() int) (Run, bool, error) {
 	type done struct {
 		status int
 		panic  any
@@ -674,7 +896,7 @@ func runInterpWith(mod *ir.Module, t Test, i int, optLevel string, timeout time.
 				ch <- done{panic: r}
 			}
 		}()
-		ch <- done{status: it.RunEntries(names)}
+		ch <- done{status: run()}
 	}()
 	select {
 	case d := <-ch:
@@ -704,10 +926,14 @@ func runNative(exe string, index int, timeout time.Duration) (Run, error) {
 	return runNativeWith(exe, index, timeout, nil)
 }
 
-func runNativeWith(exe string, index int, timeout time.Duration, env map[string]string) (Run, error) {
+func runNativeWith(exe string, index int, timeout time.Duration, env map[string]string, args ...uint64) (Run, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, strconv.Itoa(index))
+	argv := []string{strconv.Itoa(index)}
+	for _, v := range args {
+		argv = append(argv, strconv.FormatUint(v, 16))
+	}
+	cmd := exec.CommandContext(ctx, exe, argv...)
 	if len(env) > 0 {
 		cmd.Env = os.Environ()
 		for k, v := range env {

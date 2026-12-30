@@ -97,7 +97,7 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 			f.closeAccess(r)
 		}
 		f.finish(st, s)
-		if _, ok := s.X.(*ast.TrapExpr); ok || f.isTrapKindCall(s.X) {
+		if f.c.info.Terminates(s.X) {
 			out := st.clone()
 			out.dead = true
 			return out
@@ -340,8 +340,6 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 		// whole-variable assignment: initializes or replaces
 		if vs != nil && (vs.st == stUninit || vs.st == stMoved || vs.st == stPartial) {
 			if vs.st == stPartial {
-				all := f.outFieldDrops(st)
-				f.c.info.OutFieldDrops[s] = map[*resolve.Symbol][]string{root: all[root]}
 				t := f.tick()
 				f.accs = append(f.accs, &access{pl: *target, kind: accEdit, start: t, end: t, pos: s.Target.Span()})
 			}
@@ -499,31 +497,26 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 	if r != nil && r.owned {
 		f.c.info.OwnedSubject[s] = true
 	}
-	outVar := f.outArgOf(s.Subject)
+	outputs := f.c.info.OutputArgs(s.Subject)
 	seenOk, seenErr := false, false
 	var results []*flow
 	for _, arm := range s.Arms {
 		armSt := st.clone()
-		if outVar != nil {
-			switch {
-			case arm.Variant == "Ok":
-				seenOk = true
-				armSt.vars[outVar] = &varState{st: stInit}
-			case arm.Variant == "Err":
-				seenErr = true
-				armSt.vars[outVar] = &varState{st: stUninit}
-			case arm.Wild:
-				switch {
-				case seenOk && !seenErr:
-					armSt.vars[outVar] = &varState{st: stUninit}
-				case seenErr && !seenOk:
-					armSt.vars[outVar] = &varState{st: stInit}
-				default:
-					f.errorf("INIT_OUT_RESULT_UNHANDLED", arm.Pos, "wildcard arm matches both Ok and Err of a fallible out call")
-					armSt.vars[outVar] = &varState{st: stUninit}
+		if len(outputs) != 0 {
+			// An explicit Err followed by a wildcard makes that wildcard
+			// the success arm. All output arguments share the same result.
+			success := arm.Variant == "Ok" || arm.Wild && seenErr
+			if arm.Wild && seenOk == seenErr {
+				f.errorf("INIT_OUT_RESULT_UNHANDLED", arm.Pos, "wildcard arm matches both Ok and Err of a fallible out call")
+			}
+			seenOk = seenOk || arm.Variant == "Ok"
+			seenErr = seenErr || arm.Variant == "Err"
+			for _, sym := range outputs {
+				if success {
+					armSt.vars[sym] = &varState{st: stInit}
+				} else {
+					armSt.vars[sym] = &varState{st: stUninit}
 				}
-			default:
-				armSt.vars[outVar] = &varState{st: stUninit}
 			}
 		}
 		armScope := f.pushScope(arm)
@@ -590,23 +583,6 @@ func armFreeze(info *resolve.Info, arm *ast.Arm) (frozen bool, note *diag.Relate
 	return frozen, note
 }
 
-// outArgOf returns the out-argument symbol of a fallible out call used as a
-// match subject or ? operand, or nil.
-func (f *fn) outArgOf(e ast.Expr) *resolve.Symbol {
-	call := unwrapCall(e)
-	if call == nil {
-		return nil
-	}
-	for _, a := range call.Args {
-		if a.Out {
-			if id, ok := a.X.(*ast.Ident); ok {
-				return f.c.info.Idents[id]
-			}
-		}
-	}
-	return nil
-}
-
 func (f *fn) forStmt(st *flow, s *ast.For) *flow {
 	if b := s.Cursor(); b != nil {
 		return f.block(st, b) // a cursor-protocol for, desugared by the resolver
@@ -668,7 +644,7 @@ func (f *fn) loop(st *flow, cond ast.Expr, body *ast.Block, pos ast.Pos) *flow {
 	}
 	sc := f.pushScope(body)
 	sc.isLoop = true
-	out := f.loopBodyWith(st, func(in *flow) *flow { return f.block(in, body) }, reeval, pos)
+	out := f.loopBodyWith(st, func(in *flow) *flow { return f.block(in, body) }, reeval, pos, resolve.AlwaysTrue(cond))
 	f.popScope()
 	return out
 }
@@ -677,12 +653,12 @@ func (f *fn) loop(st *flow, cond ast.Expr, body *ast.Block, pos ast.Pos) *flow {
 // state at the back edge to agree with the entry state for variables declared
 // outside the loop (spec §5.1: static moved-ness).
 func (f *fn) loopBody(entry *flow, body func(*flow) *flow, pos ast.Pos) *flow {
-	return f.loopBodyWith(entry, body, nil, pos)
+	return f.loopBodyWith(entry, body, nil, pos, false)
 }
 
 // loopBodyWith is loopBody with a transfer function applied to every back
 // edge (the while condition's re-evaluation) before the comparison.
-func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*flow), pos ast.Pos) *flow {
+func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*flow), pos ast.Pos, unconditional bool) *flow {
 	f.loopDepth++
 	saved := f.loopExits
 	f.loopExits = nil
@@ -716,6 +692,10 @@ func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*fl
 		}
 	}
 	out := entry.clone()
+	// There is no zero-iteration edge for a literal true condition.
+	if unconditional {
+		out.dead = true
+	}
 	all := append([]*flow{out}, breaks...)
 	return f.join(all, pos)
 }
@@ -839,9 +819,6 @@ func (f *fn) ret(st *flow, s *ast.Return) *flow {
 		return out
 	}
 	isErr := f.isErrReturn(s.Value)
-	if isErr {
-		f.c.info.OutFieldDrops[s] = f.outFieldDrops(st)
-	}
 	if len(f.fd.Ret) >= 1 {
 		if _, isAcc := f.fd.Ret[0].(*resolve.Access); isAcc || len(f.fd.Ret) > 1 {
 			f.returnAccess(st, s)
@@ -861,8 +838,8 @@ func (f *fn) ret(st *flow, s *ast.Return) *flow {
 // isErrReturn reports whether e constructs the Err variant of core.Result,
 // using the resolver's symbol for the constructor rather than its spelling.
 func (f *fn) isErrReturn(e ast.Expr) bool {
-	call, ok := e.(*ast.CallExpr)
-	if !ok {
+	call := unwrapCall(e)
+	if call == nil {
 		return false
 	}
 	isResult := func(sym *resolve.Symbol) bool {

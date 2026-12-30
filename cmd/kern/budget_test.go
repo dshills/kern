@@ -20,6 +20,20 @@ import (
 	"github.com/dshills/kern/compiler/source"
 )
 
+func TestRequestHasBudgets(t *testing.T) {
+	files := []*source.File{
+		{Name: "a.kern", Bytes: []byte("module main\nfunc helper() {}\n")},
+		{Name: "b.kern", Bytes: []byte("module main\n// budget { copies 0 }\nfunc budget() {}\n")},
+	}
+	if requestHasBudgets(files) {
+		t.Fatal("comment or identifier counted as a budget")
+	}
+	files = append(files, &source.File{Name: "c.kern", Bytes: []byte(overBudget)})
+	if !requestHasBudgets(files) {
+		t.Fatal("missed budget in a later file")
+	}
+}
+
 // overBudget exceeds its bounds_checks budget at every level: pick's index
 // is checked at run time.
 const overBudget = `module main

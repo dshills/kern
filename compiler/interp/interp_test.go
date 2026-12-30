@@ -2,6 +2,7 @@ package interp
 
 import (
 	"bytes"
+	"math"
 	"strings"
 	"testing"
 
@@ -51,8 +52,36 @@ func TestUnreachableTrap(t *testing.T) {
 	}
 }
 
+func TestIntegerToF32RoundsOnce(t *testing.T) {
+	it := New(&ir.Module{}, "x", &bytes.Buffer{}, &bytes.Buffer{})
+	// The first two inputs are one integer past a midpoint between adjacent
+	// f32s. Rounding to f64 first would erase that last bit and round down.
+	for _, tc := range []struct {
+		input Int
+		want  float64
+	}{
+		{mkInt(tyU64, 1<<63+1<<39+1), 1<<63 + 1<<40},
+		{mkInt(tyI64, sint(-(1<<62 + 1<<38 + 1))), -(1<<62 + 1<<39)},
+		{mkInt(tyU64, 1<<63+1<<39), 1 << 63},
+		{mkInt(tyI64, sint(-(1<<62 + 1<<38))), -(1 << 62)},
+	} {
+		got := it.conv(tc.input, "f32", false, false).(Float)
+		if got.Ty != "f32" || got.V != tc.want {
+			t.Errorf("f32(%v) = %v, want %.0f", tc.input, got, tc.want)
+		}
+	}
+}
+
 func TestArithmeticSemantics(t *testing.T) {
 	it := New(&ir.Module{}, "x", &bytes.Buffer{}, &bytes.Buffer{})
+	for _, ty := range []string{"f32", "f64"} {
+		rem := func(a, b float64) float64 {
+			return it.binary("%", mkFloat(ty, a), mkFloat(ty, b), "").(Float).V
+		}
+		if rem(-5.5, 2) != -1.5 || rem(5.5, -2) != 1.5 || !math.IsNaN(rem(1, 0)) || !math.Signbit(rem(-6, 2)) {
+			t.Fatalf("%s remainder must match LLVM frem", ty)
+		}
+	}
 	// signed division truncates toward zero and remainder takes the dividend's sign (spec §4.1)
 	q := it.binary("/", mkInt(tyI32, sint(-7)), mkInt(tyI32, 2), "")
 	r := it.binary("%", mkInt(tyI32, sint(-7)), mkInt(tyI32, 2), "")

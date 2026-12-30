@@ -187,3 +187,54 @@ func neg_f(x: f64) -> f64 { return -x + bias }
 		}
 	}
 }
+
+func TestReceiverSlicePermissions(t *testing.T) {
+	mod := lowerClean(t, `module t
+struct Buffer { data: [4]u8 }
+impl Buffer {
+    func window(edit self) -> edit[]u8 { return self.data[:] }
+    func all(view self) -> view[]u8 { return self.data[:] }
+}
+func main() {
+    b := Buffer { data: [1u8, 2u8, 3u8, 4u8] }
+    with w := b.window() { w[0] = 5u8 }
+    print_str(b.all())
+}`)
+	for method, edit := range map[string]bool{"Buffer.window": true, "Buffer.all": false} {
+		f := mod.Func(method)
+		if f == nil {
+			t.Fatalf("missing %s", method)
+		}
+		found := false
+		for _, block := range f.Blocks {
+			for _, in := range block.Instrs {
+				if a, ok := in.(*ir.AccessBegin); ok && len(a.Place.Path) > 0 {
+					found = true
+					if a.Edit != edit {
+						t.Errorf("%s: slice edit = %v, want %v", method, a.Edit, edit)
+					}
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("missing slice in %s", method)
+		}
+	}
+}
+
+func TestWildcardInitializesOutputAfterErr(t *testing.T) {
+	lowerClean(t, `module t
+struct Item { id: u64 }
+impl Item { destructor(edit self) { print_u64(self.id) } }
+func fill(x: out Item, ok: bool) -> Result[(), u8] {
+    if !ok { return Err(1u8) }
+    x = Item { id: 7u64 }
+    return Ok(())
+}
+func main() {
+    var a: Item
+    match (fill(out a, true)) { Err(e) => return; _ => print_u64(a.id) }
+    var b: Item
+    match fill(out b, false) { Ok(v) => print_u64(b.id); _ => return }
+}`)
+}

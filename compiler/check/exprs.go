@@ -220,6 +220,23 @@ func (f *fn) closeAccess(r *result) {
 	}
 }
 
+// An exchange reads the old value and writes through the same place.
+// Evaluate the target once, including calls returning a projection. End
+// that projection at the write so the edit cannot conflict with itself.
+func (f *fn) exchange(st *flow, target ast.Expr, pos ast.Pos, op string) {
+	r := f.expr(st, target)
+	if r == nil {
+		return
+	}
+	f.closeAccess(r)
+	if r.pl.perm != ast.ConvEdit {
+		f.errorf("ACC_PERMISSION_ESCALATION", pos, "%s through a view", op)
+		return
+	}
+	tk := f.tick()
+	f.accs = append(f.accs, &access{pl: r.pl, kind: accEdit, start: tk, end: tk, pos: pos})
+}
+
 // expr evaluates an expression for access checking, recording argument
 // accesses in evaluation order (spec §4).
 func (f *fn) expr(st *flow, e ast.Expr) *result {
@@ -300,11 +317,8 @@ func (f *fn) expr(st *flow, e ast.Expr) *result {
 		// the error path exits every scope (spec §4.1 error propagation),
 		// after the operand's own moves have taken effect
 		f.c.info.Drops[x] = f.exitSyms(st, 0)
-		f.c.info.OutFieldDrops[x] = f.outFieldDrops(st)
-		if call := unwrapCall(x.X); call != nil {
-			if sym := f.outArgOf(call); sym != nil {
-				st.vars[sym] = &varState{st: stInit}
-			}
+		for _, sym := range f.c.info.OutputArgs(x.X) {
+			st.vars[sym] = &varState{st: stInit}
 		}
 		return &result{t: t, owned: true}
 	case *ast.Move:
@@ -328,23 +342,11 @@ func (f *fn) expr(st *flow, e ast.Expr) *result {
 		}
 		return &result{t: t, owned: true}
 	case *ast.Take:
-		if p := f.placeOf(st, x.Place, true); p != nil {
-			if p.perm != ast.ConvEdit {
-				f.errorf("ACC_PERMISSION_ESCALATION", x.Pos, "take through a view")
-			}
-			tk := f.tick()
-			f.accs = append(f.accs, &access{pl: *p, kind: accEdit, start: tk, end: tk, pos: x.Pos})
-		}
+		f.exchange(st, x.Place, x.Pos, "take")
 		return &result{t: t, owned: true}
 	case *ast.Replace:
 		f.consumeValue(st, x.Value)
-		if p := f.placeOf(st, x.Place, true); p != nil {
-			if p.perm != ast.ConvEdit {
-				f.errorf("ACC_PERMISSION_ESCALATION", x.Pos, "replace through a view")
-			}
-			tk := f.tick()
-			f.accs = append(f.accs, &access{pl: *p, kind: accEdit, start: tk, end: tk, pos: x.Pos})
-		}
+		f.exchange(st, x.Place, x.Pos, "replace")
 		return &result{t: t, owned: true}
 	case *ast.Drop:
 		if sym := f.consumed(x); sym != nil {
@@ -526,18 +528,21 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 	if !retIsAccess {
 		return &result{t: t, owned: !resolve.IsCopy(t)}
 	}
-	if sourcePlace == nil {
-		// intrinsic without a place source (e.g. String literal slices): fresh root
-		return &result{t: t, isAccess: true, acc: &access{kind: accView, start: start, end: forever}, rawAccess: isRawAccessOp(info.Fn)}
-	}
-	kind := accView
+	kind, perm := accView, ast.ConvView
 	if anyEdit {
-		kind = accEdit
+		kind, perm = accEdit, ast.ConvEdit
 	}
-	acc := &access{pl: *sourcePlace, kind: kind, start: start, end: forever, pos: x.Pos, release: info.Release, cursor: cursor}
+	if sourcePlace == nil {
+		// Intrinsic without a place source (e.g. a raw pointer projection).
+		return &result{pl: place{perm: perm}, t: t, isAccess: true, acc: &access{kind: kind, start: start, end: forever}, rawAccess: isRawAccessOp(info.Fn)}
+	}
+	// A view result stays read-only even when its owner is mutable.
+	projected := *sourcePlace
+	projected.perm = perm
+	acc := &access{pl: projected, kind: kind, start: start, end: forever, pos: x.Pos, release: info.Release, cursor: cursor}
 	_ = sourceAcc
 	f.accs = append(f.accs, acc)
-	return &result{pl: *sourcePlace, isAccess: true, acc: acc, release: info.Release || (srcResult != nil && srcResult.release), t: t}
+	return &result{pl: projected, isAccess: true, acc: acc, release: info.Release || (srcResult != nil && srcResult.release), t: t}
 }
 
 // isCoreMethod reports whether info resolves to the prelude method
@@ -789,16 +794,6 @@ func isRawAccessOp(fd *resolve.FuncDecl) bool {
 		return true
 	}
 	return false
-}
-
-// isTrapKindCall reports a call to the prelude's trap_kind, which never returns.
-func (f *fn) isTrapKindCall(e ast.Expr) bool {
-	call, ok := e.(*ast.CallExpr)
-	if !ok {
-		return false
-	}
-	info := f.c.info.Calls[call]
-	return info != nil && info.Fn != nil && info.Fn.Module == "core" && info.Fn.Receiver == nil && info.Fn.Name == "trap_kind"
 }
 
 // closureArg records a closure argument's captures as accesses live for

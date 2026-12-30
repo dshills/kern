@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/dshills/kern/compiler/ast"
@@ -394,8 +395,15 @@ func (fe *fnEmit) instr(in ir.Instr) {
 			return
 		}
 		if i.Index != nil {
+			// Fold only a successful comparison between literal i64
+			// operands. Keep failing and dynamic checks on the usual
+			// trap path, including their source positions.
+			index, length := fe.v(i.Index), fe.v(i.Len)
+			if literalLess(index, length) {
+				return
+			}
 			c := fe.next("t")
-			fe.emit("%s = icmp uge i64 %s, %s", c, fe.v(i.Index), fe.v(i.Len))
+			fe.emit("%s = icmp uge i64 %s, %s", c, index, length)
 			fe.check(c, "bounds", i.Pos)
 			return
 		}
@@ -459,6 +467,9 @@ func (fe *fnEmit) instr(in ir.Instr) {
 	case *ir.MakeArray:
 		arr := i.Dst.Type.(*resolve.Array)
 		ty := e.lty(arr)
+		if fe.repeatArray(i, arr, ty) {
+			return
+		}
 		if isLarge(i.Dst.Type) {
 			tmp := fe.alloca(ty)
 			for k, el := range i.Elems {
@@ -515,6 +526,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 			fe.fail("unknown closure %s", i.Name)
 			return
 		}
+		e.declareCrossFunc(cf)
 		envTy := e.envType(cf)
 		env := fe.next("env")
 		fmt.Fprintf(&fe.allocas, "  %s = alloca %s\n", env, envTy)
@@ -527,7 +539,9 @@ func (fe *fnEmit) instr(in ir.Instr) {
 		fe.emit("%s = insertvalue { ptr, ptr } undef, ptr %s, 0", a, fnSym(i.Name))
 		fe.emit("%s = insertvalue { ptr, ptr } %s, ptr %s, 1", fe.v(i.Dst), a, env)
 	case *ir.FuncRef:
-		if f := e.mod.Func(i.Name); f != nil && f.Extern != "" {
+		f := e.mod.Func(i.Name)
+		e.declareCrossFunc(f)
+		if f != nil && f.Extern != "" {
 			fe.vals[i.Dst] = e.externThunk(f)
 		} else if f != nil && f.Library {
 			fe.vals[i.Dst] = e.libraryThunk(f)
@@ -546,6 +560,15 @@ func (fe *fnEmit) instr(in ir.Instr) {
 	default:
 		fe.fail("unsupported instruction %T", in)
 	}
+}
+
+func literalLess(index, length string) bool {
+	if strings.HasPrefix(index, "%") || strings.HasPrefix(length, "%") {
+		return false
+	}
+	i, err := strconv.ParseUint(index, 10, 64)
+	n, lenErr := strconv.ParseUint(length, 10, 64)
+	return err == nil && lenErr == nil && i < n
 }
 
 func (fe *fnEmit) constant(c *ir.Const) {
@@ -965,7 +988,11 @@ func (fe *fnEmit) conv(i *ir.Conv) {
 func (fe *fnEmit) term(t ir.Term) {
 	switch x := t.(type) {
 	case *ir.Br:
-		fe.emit("br label %%%s", fe.labels[x.Target])
+		if fe.cur == fe.wideLatch {
+			fe.emit("br label %%%s, !llvm.loop !%d", fe.labels[x.Target], fe.e.reductionHint())
+		} else {
+			fe.emit("br label %%%s", fe.labels[x.Target])
+		}
 	case *ir.CondBr:
 		fe.emit("br i1 %s, label %%%s, label %%%s", fe.v(x.Cond), fe.labels[x.Then], fe.labels[x.Else])
 	case *ir.Switch:

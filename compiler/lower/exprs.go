@@ -129,10 +129,7 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 			return fl.identSym(sym, sym.Name, x.Pos, t)
 		}
 		if k := fl.l.info.ImportedConsts[x]; k != nil {
-			if g := fl.l.constGlobal(k); g != nil {
-				return operand{pl: ir.Place{Global: g}, perm: ast.ConvView}
-			}
-			return fl.expr(k.Value, t) // an imported constant
+			return fl.constant(k, t)
 		}
 		return fl.field(x)
 	case *ast.IndexExpr:
@@ -181,24 +178,19 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 		fl.emit(&ir.Move{Dst: v, Src: ir.Place{Local: fl.local(sym)}})
 		return operand{val: v, owned: true}
 	case *ast.Copy:
-		r := fl.expr(x.X, nil)
-		v := fl.newValue(t)
-		src := r.pl
-		if r.access != nil && !r.isPlace() {
-			src = ir.Place{Access: r.access}
-		}
-		if resolve.IsCopy(t) {
-			fl.emit(&ir.Load{Dst: v, Place: src, Pos: x.Pos})
-		} else {
-			acc := fl.newValue(&resolve.Access{Elem: t})
-			fl.emit(&ir.AccessBegin{Dst: acc, Place: src, Pos: x.Pos})
-			if callee := fl.cloneMethod(t); callee != "" {
-				// a prelude container clones itself in kern (Vec.clone, Box.clone)
-				fl.emit(&ir.Call{Dsts: []*ir.Value{v}, Callee: callee, Args: []*ir.Value{acc}, Pos: x.Pos})
-			} else {
-				fl.emit(&ir.Call{Dsts: []*ir.Value{v}, Intrinsic: "clone", Args: []*ir.Value{acc}, Pos: x.Pos})
+		r := fl.place(x.X)
+		if r.val != nil {
+			if resolve.IsCopy(t) {
+				return r
 			}
-			fl.emit(&ir.AccessEnd{Access: acc})
+			// A temporary owner lives just through this copy.
+			r.pl = ir.Place{Local: fl.newTemp(t)}
+			fl.emit(&ir.Store{Place: r.pl, Src: r.val})
+			fl.emit(&ir.Init{Place: r.pl})
+		}
+		v := fl.copyPlace(r.pl, t, x.Pos)
+		if r.val != nil {
+			fl.emitDrop(r.pl, t, x.Pos)
 		}
 		if r.access != nil && r.ownsAccess {
 			fl.endAccess(r.access)
@@ -351,12 +343,13 @@ func (fl *fnLower) identSym(sym *resolve.Symbol, name string, pos ast.Pos, t res
 		}
 		return operand{pl: ir.Place{Access: acc}, perm: permOf(acc)}
 	case resolve.SymConst:
-		if g := fl.l.constGlobal(sym.Const); g != nil {
-			return operand{pl: ir.Place{Global: g}, perm: ast.ConvView}
-		}
-		return fl.expr(sym.Const.Value, t)
+		return fl.constant(sym.Const, t)
 	case resolve.SymGlobal:
-		return operand{pl: ir.Place{Global: fl.l.global(sym.Global)}, perm: ast.ConvEdit}
+		g := fl.l.global(sym.Global)
+		if fl.l.incremental {
+			fl.l.readValue(g.Name, g)
+		}
+		return operand{pl: ir.Place{Global: g}, perm: ast.ConvEdit}
 	case resolve.SymFunc:
 		v := fl.newValue(t)
 		fl.emit(&ir.FuncRef{Dst: v, Name: fl.l.request(sym.Func, nil, fl.file), Pos: pos})
@@ -640,8 +633,8 @@ func (fl *fnLower) try(x *ast.Try) operand {
 	// and the values those expressions had already evaluated are
 	// destroyed: nothing will consume them
 	fl.dropHeld()
-	fl.outFieldDrops(x)
 	fl.exit(fl.l.info.Drops[x], 0)
+	fl.outputPoint(outputFail, ir.Place{}, x.Pos)
 	retT := fl.f.Rets[0]
 	rv2 := fl.newValue(retT)
 	fl.emit(&ir.MakeUnion{Dst: rv2, Tag: 1, Fields: []*ir.Value{ev}})
@@ -651,7 +644,7 @@ func (fl *fnLower) try(x *ast.Try) operand {
 	okT := fl.ty(n.Args[0])
 	v := fl.newValue(okT)
 	fl.emit(&ir.Move{Dst: v, Src: ir.Place{Local: tmp, Path: []ir.PathElem{{Kind: ir.PathVariant, Tag: 0, Field: 0, Name: "Ok"}}}})
-	if sym := fl.outArgOf(x.X); sym != nil {
+	for _, sym := range fl.l.info.OutputArgs(x.X) {
 		fl.emit(&ir.Init{Place: ir.Place{Local: fl.local(sym)}})
 	}
 	return operand{val: v, owned: !resolve.IsCopy(okT)}
@@ -773,9 +766,10 @@ func (fl *fnLower) call(x *ast.CallExpr, want resolve.Type) operand {
 	// two-phase edit arguments the checker relied on begin their access
 	// after the other arguments (Rule 5.4.3, specs/two-phase-edit)
 	type deferred struct {
-		acc *ir.Value
-		pl  ir.Place
-		pos ast.Pos
+		output bool
+		acc    *ir.Value
+		pl     ir.Place
+		pos    ast.Pos
 	}
 	var late []deferred
 	for i, a := range argExprs {
@@ -841,9 +835,15 @@ func (fl *fnLower) call(x *ast.CallExpr, want resolve.Type) operand {
 			sym := fl.l.info.Idents[id]
 			loc := fl.local(sym)
 			acc := fl.newValue(&resolve.Access{Edit: true, Elem: loc.Type})
-			fl.emit(&ir.AccessBegin{Dst: acc, Edit: true, Place: ir.Place{Local: loc}, Pos: a.Pos})
+			pl := ir.Place{Local: loc}
+			if ownedOutput(loc) {
+				// Evaluate all arguments before retiring earlier partial writes.
+				late = append(late, deferred{acc: acc, pl: pl, pos: a.Pos, output: true})
+			} else {
+				fl.emit(&ir.AccessBegin{Dst: acc, Edit: true, Place: pl, Pos: a.Pos})
+				opened(acc)
+			}
 			args = append(args, acc)
-			opened(acc)
 			outLocals = append(outLocals, loc)
 		default:
 			n := len(fl.closureAccs)
@@ -860,6 +860,9 @@ func (fl *fnLower) call(x *ast.CallExpr, want resolve.Type) operand {
 	// the two-phase accesses begin here, after every argument: no `?` can
 	// come between them and the call, so they are never pending
 	for _, d := range late {
+		if d.output {
+			fl.outputPoint(outputForward, d.pl, d.pos)
+		}
 		fl.emit(&ir.AccessBegin{Dst: d.acc, Edit: true, Place: d.pl, Pos: d.pos})
 		argAccs = append(argAccs, d.acc)
 	}
@@ -1316,11 +1319,118 @@ func (fl *fnLower) trapKindArg(x *ast.CallExpr) string {
 	return ""
 }
 
-// cloneMethod returns the instantiated clone method of a prelude container
+// copyPlace keeps a single evaluation of the source. A whole-record
+// clone would duplicate the backing pointers of nested Vec and Box
+// fields. Project each field and use the same explicit copy as at top level.
+func (fl *fnLower) copyPlace(src ir.Place, t resolve.Type, pos ast.Pos) *ir.Value {
+	v := fl.newValue(t)
+	if resolve.IsCopy(t) {
+		fl.emit(&ir.Load{Dst: v, Place: src, Pos: pos})
+		return v
+	}
+	if a, ok := t.(*resolve.Array); ok {
+		fl.copyArray(v, src, a, pos)
+		return v
+	}
+	if n, ok := t.(*resolve.Named); ok && n.Decl.Kind == resolve.KindUnion && !layout.Opaque(n) {
+		// Only the active payload is initialized. Reconstruct it in its own
+		// block, then move out of the common destination at the join.
+		dst := ir.Place{Local: fl.newTemp(t)}
+		tag := fl.newValue(&resolve.Prim{Name: "u32"})
+		fl.emit(&ir.Tag{Dst: tag, Place: src})
+		join := fl.newBlock("copy.join")
+		bad := fl.newBlock("copy.unreachable")
+		bad.Instrs = append(bad.Instrs, &ir.Trap{Kind: "unreachable", Pos: pos})
+		bad.Term = &ir.Unreachable{}
+		sw := &ir.Switch{Tag: tag, Cases: map[int]*ir.Block{}, Default: bad}
+		fl.terminate(sw)
+		for _, variant := range n.Decl.Variants {
+			fl.cur = fl.newBlock("copy.variant")
+			sw.Cases[variant.Index] = fl.cur
+			fields := make([]*ir.Value, len(variant.Fields))
+			for i, ft := range resolve.VariantFieldTypes(n, variant) {
+				field := fl.extend(operand{pl: src}, ir.PathElem{Kind: ir.PathVariant, Tag: variant.Index, Field: i, Name: variant.Name})
+				fields[i] = fl.copyPlace(field.pl, ft, pos)
+			}
+			value := fl.newValue(t)
+			fl.emit(&ir.MakeUnion{Dst: value, Tag: variant.Index, Fields: fields})
+			fl.emit(&ir.Store{Place: dst, Src: value})
+			fl.emit(&ir.Init{Place: dst})
+			fl.terminate(&ir.Br{Target: join})
+		}
+		fl.cur = join
+		fl.emit(&ir.Move{Dst: v, Src: dst})
+		return v
+	}
+	if n, ok := t.(*resolve.Named); ok && n.Decl.Kind == resolve.KindStruct && !n.Decl.Std && !layout.Opaque(n) {
+		fields := make([]*ir.Value, len(n.Decl.Fields))
+		for i, f := range n.Decl.Fields {
+			_, ft := resolve.FieldType(n, f.Name)
+			field := fl.extend(operand{pl: src}, ir.PathElem{Kind: ir.PathField, Field: i, Name: f.Name})
+			fields[i] = fl.copyPlace(field.pl, ft, pos)
+		}
+		fl.emit(&ir.MakeStruct{Dst: v, Fields: fields})
+		return v
+	}
+	acc := fl.newValue(&resolve.Access{Elem: t})
+	fl.emit(&ir.AccessBegin{Dst: acc, Place: src, Pos: pos})
+	call := &ir.Call{Dsts: []*ir.Value{v}, Callee: fl.cloneMethod(t), Args: []*ir.Value{acc}, Pos: pos}
+	if call.Callee == "" {
+		// The native backend needs the concrete type to retain Shared
+		// handles and reject opaque handles that cannot be cloned.
+		call.Intrinsic = "clone"
+		call.TypeArgs = []resolve.Type{t}
+	}
+	fl.emit(call)
+	fl.emit(&ir.AccessEnd{Access: acc})
+	return v
+}
+
+// copyArray constructs one fresh element at a time. The zeroed temporary
+// only provides backing storage (including for the interpreter). No element
+// can be read or dropped until all the stores complete. The synthesized loop
+// has no early exits and its size is independent of the array length.
+func (fl *fnLower) copyArray(v *ir.Value, src ir.Place, a *resolve.Array, pos ast.Pos) {
+	dst := ir.Place{Local: fl.newTemp(a)}
+	storage := fl.newValue(a)
+	fl.emit(&ir.Zero{Dst: storage})
+	fl.emit(&ir.Store{Place: dst, Src: storage})
+	usize := &resolve.Prim{Name: "usize"}
+	counter := ir.Place{Local: fl.newTemp(usize)}
+	start := fl.constInt(usize, 0)
+	limit := fl.constInt(usize, uint64(a.Len))
+	fl.emit(&ir.Store{Place: counter, Src: start})
+	fl.emit(&ir.Init{Place: counter})
+	head := fl.newBlock("copy.head")
+	body := fl.newBlock("copy.element")
+	done := fl.newBlock("copy.done")
+	fl.terminate(&ir.Br{Target: head})
+	fl.cur = head
+	idx := fl.newValue(usize)
+	fl.emit(&ir.Load{Dst: idx, Place: counter})
+	more := fl.newValue(&resolve.Prim{Name: "bool"})
+	fl.emit(&ir.Binary{Dst: more, Op: "<", L: idx, R: limit})
+	fl.terminate(&ir.CondBr{Cond: more, Then: body, Else: done})
+	fl.cur = body
+	fl.emit(&ir.CheckBounds{Index: idx, Len: limit, Prov: ir.Provenance{Label: "proven", ProvenBy: "loop_bound"}, Pos: pos})
+	path := ir.PathElem{Kind: ir.PathIndex, Index: idx}
+	elem := fl.copyPlace(fl.extend(operand{pl: src}, path).pl, a.Elem, pos)
+	fl.emit(&ir.Store{Place: fl.extend(operand{pl: dst}, path).pl, Src: elem})
+	one := fl.constInt(usize, 1)
+	next := fl.newValue(usize)
+	fl.emit(&ir.Binary{Dst: next, Op: "+", L: idx, R: one, Mode: "wrapping"})
+	fl.emit(&ir.Store{Place: counter, Src: next})
+	fl.terminate(&ir.Br{Target: head})
+	fl.cur = done
+	fl.emit(&ir.Init{Place: dst})
+	fl.emit(&ir.Move{Dst: v, Src: dst})
+}
+
+// cloneMethod returns the instantiated clone method of a standard library
 // type, or "" when t has none.
 func (fl *fnLower) cloneMethod(t resolve.Type) string {
 	n, ok := t.(*resolve.Named)
-	if !ok || n.Decl.Module != "core" {
+	if !ok || !n.Decl.Std {
 		return ""
 	}
 	m := n.Decl.Methods["clone"]
@@ -1328,16 +1438,6 @@ func (fl *fnLower) cloneMethod(t resolve.Type) string {
 		return ""
 	}
 	return fl.l.request(m, typeArgs(n), fl.file)
-}
-
-// isTrapKindCall reports a statement-level call to trap_kind, which never returns.
-func (fl *fnLower) isTrapKindCall(e ast.Expr) bool {
-	call, ok := e.(*ast.CallExpr)
-	if !ok {
-		return false
-	}
-	info := fl.l.info.Calls[call]
-	return info != nil && info.Fn != nil && info.Fn.Module == "core" && info.Fn.Receiver == nil && info.Fn.Name == "trap_kind"
 }
 
 // seqOfArray reports whether a parameter of type param takes a sequence

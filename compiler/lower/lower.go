@@ -29,6 +29,7 @@ func Lower(prog *resolve.Program) (mod *ir.Module, diags []diag.Diagnostic) {
 
 // Options are the lowering's extra inputs.
 type Options struct {
+	Incremental bool // retain typed instantiations and lowering dependencies for dev
 	// Tests are the test functions of `kern test`, lowered as roots in
 	// whatever module declares them and listed, in this order, as the
 	// module's Tests (specs/test-command/SPEC.md R7).
@@ -41,7 +42,7 @@ type Options struct {
 
 // LowerWith is Lower with extra roots.
 func LowerWith(prog *resolve.Program, o Options) (mod *ir.Module, diags []diag.Diagnostic) {
-	l := &lowerer{prog: prog, info: prog.Info, mod: &ir.Module{Name: prog.Main.Name, Files: sourceFiles(prog)}, done: map[string]*ir.Func{}, parent: map[string]string{}, dtorType: map[string]*resolve.Named{}}
+	l := &lowerer{incremental: o.Incremental, prog: prog, info: prog.Info, mod: &ir.Module{Name: prog.Main.Name, Files: sourceFiles(prog)}, done: map[string]*ir.Func{}, parent: map[string]string{}, dtorType: map[string]*resolve.Named{}}
 	defer func() {
 		if r := recover(); r != nil {
 			if le, ok := r.(lowerError); ok {
@@ -119,15 +120,20 @@ type lowerError struct {
 }
 
 type lowerer struct {
-	globals map[*resolve.GlobalDecl]*ir.Global
-	consts  map[*resolve.ConstDecl]*ir.Global // nil for a constant lowered as an expression
-	folder  *resolve.ConstFolder
-	prog    *resolve.Program
-	info    *resolve.Info
-	mod     *ir.Module
-	done    map[string]*ir.Func
-	queue   []*pending
-	diags   []diag.Diagnostic
+	incremental bool
+	versions    Versions
+	original    *resolve.Info
+	retained    map[string]*ir.Global
+	evaluating  map[*resolve.ConstDecl]bool
+	globals     map[*resolve.GlobalDecl]*ir.Global
+	consts      map[*resolve.ConstDecl]*ir.Global // nil for a constant lowered as an expression
+	folder      *resolve.ConstFolder
+	prog        *resolve.Program
+	info        *resolve.Info
+	mod         *ir.Module
+	done        map[string]*ir.Func
+	queue       []*pending
+	diags       []diag.Diagnostic
 	// cur is the function being lowered; parent records which function
 	// first requested each instantiation and dtorType the type whose
 	// destructor an instantiation is, for the expanding-recursion check.
@@ -180,9 +186,13 @@ func (l *lowerer) global(g *resolve.GlobalDecl) *ir.Global {
 	if x, ok := l.globals[g]; ok {
 		return x
 	}
-	x := &ir.Global{ID: len(l.mod.Globals), Name: g.Module + "." + g.Name, Type: g.Type, Init: g.Init}
+	name := g.Module + "." + g.Name
+	init := g.Init
+	if v, ok := l.versions.values[name]; ok {
+		init = v.Init
+	}
+	x := l.storage(name, g.Type, init, false)
 	l.globals[g] = x
-	l.mod.Globals = append(l.mod.Globals, x)
 	return x
 }
 
@@ -196,6 +206,10 @@ func (l *lowerer) constGlobal(k *resolve.ConstDecl) *ir.Global {
 	if l.consts == nil {
 		l.consts = map[*resolve.ConstDecl]*ir.Global{}
 		l.folder = resolve.NewConstFolder()
+		if l.incremental {
+			l.folder.Overrides = l.versions.values
+			l.folder.References = make(map[*resolve.ConstDecl][]*resolve.ConstDecl)
+		}
 	}
 	if x, ok := l.consts[k]; ok {
 		return x
@@ -204,8 +218,7 @@ func (l *lowerer) constGlobal(k *resolve.ConstDecl) *ir.Global {
 	if aggregate(k.Type) && resolve.IsCopy(k.Type) {
 		if m := l.prog.Modules[k.Module]; m != nil {
 			if init, ok := l.folder.Fold(m, k); ok {
-				g = &ir.Global{ID: len(l.mod.Globals), Name: k.Module + "." + k.Name, Type: k.Type, Init: init, ReadOnly: true}
-				l.mod.Globals = append(l.mod.Globals, g)
+				g = l.storage(k.Module+"."+k.Name, k.Type, init, true)
 			}
 		}
 	}
@@ -227,6 +240,7 @@ func aggregate(t resolve.Type) bool {
 // request schedules an instantiation and returns its IR name.
 func (l *lowerer) request(fd *resolve.FuncDecl, subst map[string]resolve.Type, file string) string {
 	name := l.mangle(fd, subst)
+	l.dependency(name)
 	if _, ok := l.done[name]; ok {
 		return name
 	}
@@ -242,6 +256,12 @@ func (l *lowerer) request(fd *resolve.FuncDecl, subst map[string]resolve.Type, f
 		file = fd.File
 	}
 	f := &ir.Func{Name: name, Release: fd.Release, Contract: fd.Contract, Pos: fd.Pos, File: file, Extern: fd.Extern, Intrinsic: fd.Intrinsic, Library: library}
+	if l.incremental {
+		f.Instance = &ir.Instance{Decl: fd, Subst: subst, Root: l.cur == ""}
+		if v, ok := l.versions.funcs[fd]; ok {
+			f.Pos, f.Contract = v.Decl.Pos, v.Decl.Contract
+		}
+	}
 	l.done[name] = f
 	l.parent[name] = l.cur
 	l.mod.Add(f)
@@ -263,6 +283,7 @@ func (l *lowerer) request(fd *resolve.FuncDecl, subst map[string]resolve.Type, f
 
 func (l *lowerer) requestDestructor(n *resolve.Named, file string) string {
 	name := n.String() + ".destructor"
+	l.dependency(name)
 	if _, ok := l.done[name]; ok {
 		return name
 	}
@@ -271,6 +292,9 @@ func (l *lowerer) requestDestructor(n *resolve.Named, file string) string {
 		subst[tp.Name] = n.Args[i]
 	}
 	f := &ir.Func{Name: name, Pos: n.Decl.Pos}
+	if l.incremental {
+		f.Instance = &ir.Instance{Root: l.cur == ""}
+	}
 	f.Params = []*ir.Local{{Name: "self", Type: n, Conv: ast.ConvEdit}}
 	l.done[name] = f
 	l.parent[name] = l.cur
@@ -283,6 +307,9 @@ func (l *lowerer) requestDestructor(n *resolve.Named, file string) string {
 		// maxExpansion growing steps, as marker derivation cuts it. The
 		// instantiation beyond the bound is not compiled: destroying a value
 		// nested that deeply traps `unreachable` rather than leaking silently
+		// This cutoff depends on the request chain. A different root
+		// may need a real body here, so this module cannot be replayed.
+		f.Instance = nil
 		f.Entry = &ir.Block{Name: "entry", Instrs: []ir.Instr{&ir.Trap{Kind: "unreachable", Pos: n.Decl.Pos}}, Term: &ir.Unreachable{}}
 		f.Blocks = []*ir.Block{f.Entry}
 		f.Locals = []*ir.Local{f.Params[0]}
@@ -313,7 +340,14 @@ func (l *lowerer) drain() {
 			l.lowerDestructor(f, p)
 			continue
 		}
-		l.lowerFunc(f, p)
+		if v, ok := l.versions.funcs[p.fd]; ok {
+			prev := l.info
+			l.info, p.fd = v.Info, v.Decl
+			l.lowerFunc(f, p)
+			l.info = prev
+		} else {
+			l.lowerFunc(f, p)
+		}
 	}
 	l.cur = ""
 }
@@ -321,18 +355,19 @@ func (l *lowerer) drain() {
 // ---- per-function lowering context ----
 
 type fnLower struct {
-	l      *lowerer
-	f      *ir.Func
-	file   string
-	subst  map[string]resolve.Type
-	cur    *ir.Block
-	locals map[*resolve.Symbol]*ir.Local
-	accs   map[*resolve.Symbol]*ir.Value
-	relOf  map[*ir.Value]releaseInfo // release obligations of access values
+	outputs     map[*ir.Block][]outputPoint
+	l           *lowerer
+	f           *ir.Func
+	file        string
+	subst       map[string]resolve.Type
+	cur         *ir.Block
+	locals      map[*resolve.Symbol]*ir.Local
+	accs        map[*resolve.Symbol]*ir.Value
+	relOf       map[*ir.Value]releaseInfo // release obligations of access values
 	loops       []*loopCtx
 	unsafeDepth int
 	fd          *resolve.FuncDecl
-	frames []*frame
+	frames      []*frame
 	// closureAccs are the capture accesses opened by closure arguments of
 	// the call being lowered; the call ends them with its other arguments
 	closureAccs []*ir.Value
@@ -521,8 +556,14 @@ func (l *lowerer) lowerFunc(f *ir.Func, p *pending) {
 			fl.locals[sym] = loc
 			fl.bindSym(sym)
 			if pd.Conv == ast.ConvView || pd.Conv == ast.ConvEdit {
-				// an access parameter is itself an open access value
-				v := fl.newValue(fl.ty(pd.Type))
+				// The receiver declaration stores the bare owner type. Its
+				// open access must carry the same permission as other access
+				// parameters so slices of its fields retain edit permission.
+				ty := fl.ty(pd.Type)
+				if pd.Self {
+					ty = &resolve.Access{Edit: pd.Conv == ast.ConvEdit, Elem: ty}
+				}
+				v := fl.newValue(ty)
 				fl.emit(&ir.AccessBegin{Dst: v, Edit: pd.Conv == ast.ConvEdit, Place: ir.Place{Local: loc}, Pos: pd.Pos})
 				fl.accs[sym] = v
 			}
@@ -538,6 +579,7 @@ func (l *lowerer) lowerFunc(f *ir.Func, p *pending) {
 			fl.terminate(&ir.Unreachable{})
 		}
 	}
+	fl.lowerOutputs()
 	sortBlocks(f)
 }
 
@@ -728,35 +770,6 @@ func (fl *fnLower) tie(v *ir.Value, temps []*ir.Local) {
 	fl.tied[v] = append(fl.tied[v], temps...)
 }
 
-func (fl *fnLower) outFieldDrops(key any) {
-	m := fl.l.info.OutFieldDrops[key]
-	for sym, fields := range m {
-		loc := fl.local(sym)
-		n, _ := fl.ty(sym.Type).(*resolve.Named)
-		for _, fname := range fields {
-			if fname == "*" {
-				// the whole value, initialized field by field (the checker
-				// proved every field initialized here): the validator learns
-				// of it as one initialized place before the §5.7 drop
-				// (regression: "drop of %c which is uninitialized" for an
-				// out parameter fully built and then failed,
-				// specs/in-place-init/SPEC.md R10)
-				if loc.Conv == ast.ConvOut {
-					fl.emit(&ir.Init{Place: ir.Place{Local: loc}})
-				}
-				fl.emitDrop(ir.Place{Local: loc}, loc.Type, sym.Pos)
-				continue
-			}
-			if n == nil {
-				continue
-			}
-			idx := fieldIndex(n, fname)
-			_, ft := resolve.FieldType(n, fname)
-			fl.emitDrop(ir.Place{Local: loc, Path: []ir.PathElem{{Kind: ir.PathField, Field: idx, Name: fname}}}, fl.ty(ft), sym.Pos)
-		}
-	}
-}
-
 func fieldIndex(n *resolve.Named, name string) int {
 	for i, f := range n.Decl.Fields {
 		if f.Name == name {
@@ -836,6 +849,8 @@ func nestingDepth(t resolve.Type) int {
 	return max
 }
 
+const closureMarker = "$closure"
+
 // closure lowers a closure expression (spec §4): its body becomes a
 // function of its own whose first parameters are the captured accesses
 // (view or edit, as the resolver classified them) and whose remaining
@@ -848,7 +863,7 @@ func (fl *fnLower) closure(x *ast.ClosureExpr) operand {
 	}
 	ft := fl.ty(info.Type).(*resolve.Func)
 	fl.l.closures++
-	name := fmt.Sprintf("%s$closure%d", fl.f.Name, fl.l.closures)
+	name := fmt.Sprintf("%s"+closureMarker+"%d", fl.f.Name, fl.l.closures)
 	cf := &ir.Func{Name: name, Pos: x.Pos, File: fl.file, Closure: true, Captures: len(info.Captures), Rets: append([]resolve.Type(nil), ft.Ret...)}
 	var caps []*ir.Value
 	for _, cp := range info.Captures {
@@ -902,6 +917,10 @@ func (fl *fnLower) closure(x *ast.ClosureExpr) operand {
 		}
 	}
 	sortBlocks(cf)
+	if fl.l.incremental {
+		cf.Instance = &ir.Instance{}
+		fl.l.dependency(name)
+	}
 	fl.l.done[name] = cf
 	fl.l.parent[name] = fl.l.cur
 	fl.l.mod.Add(cf)

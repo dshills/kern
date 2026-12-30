@@ -106,3 +106,15 @@ func Pick[T: Copy](a: T, b: T) -> T { return a }
 		}
 	}
 }
+
+func TestPrivateTypeInCheckInterface(t *testing.T) {
+	src := "module lib\nstruct hidden { A: u64 }\nfunc Make() -> hidden { trap() }\n"
+	a, as := resolveModule(t, src)
+	b, bs := resolveModule(t, strings.Replace(src, "struct hidden", "struct hidden nocopy", 1))
+	if !bytes.Equal(Interface(a, as), Interface(b, bs)) {
+		t.Fatal("private declarations changed the public interface")
+	}
+	if bytes.Equal(CheckInterface(a, as), CheckInterface(b, bs)) {
+		t.Fatal("checker missed a change in the returned type's ownership")
+	}
+}

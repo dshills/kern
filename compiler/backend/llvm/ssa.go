@@ -11,6 +11,7 @@ import (
 // ssaPlan classifies a function's locals that can bypass stack allocas and
 // memory loads/stores by living directly in LLVM SSA registers.
 type ssaPlan struct {
+	refs map[*ir.Local]int // references including address-taking operations
 	// paramAddr maps view/edit/out parameters directly to their incoming LLVM
 	// pointer (or {ptr, i64} sequence) register, eliminating their stack slot
 	// and every reload in place().
@@ -45,6 +46,7 @@ func planSSA(e *emitter, f *ir.Func) ssaPlan {
 
 	nLoc := len(f.Locals)
 	refs := make(map[*ir.Local]int, nLoc)
+	plan.refs = refs
 	addrTaken := make(map[*ir.Local]bool, nLoc)
 	stores := make(map[*ir.Local]int, nLoc)
 	defBlk := make(map[*ir.Local]*ir.Block, nLoc)
