@@ -64,6 +64,7 @@ impl Typing {
     }
 
     func call(edit self, f: view[Unit], n: usize, want: usize, errors: edit[Diagnostics]) -> usize {
+        before := errors.len()
         callee := f.ast.child(n, 0usize)
         args := f.ast.child(n, 1usize)
         name := callee
@@ -193,7 +194,7 @@ impl Typing {
             p = param.b
             i = i + 1usize
         }
-        if errors.len() == 0usize && (receiver_mode != 0usize || sym.prelude || self.core_owner(n, "Atomic")) {
+        if errors.len() == before && (receiver_mode != 0usize || sym.prelude || self.core_owner(n, "Atomic")) {
             self.check_sync_call(f, n, args, f.ast.spelling(name), sym.prelude && str.equal(f.ast.spelling(name), "fence"), errors)
         }
         first_cap := self.cap_uses.len()

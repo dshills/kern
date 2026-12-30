@@ -311,9 +311,10 @@ impl Typing {
             return self.shape(t.a).a
         }
         if k == syntax.N_STRUCTLIT {
+            before := errors.len()
             t := self.read_type(f, a, errors)
+            if errors.len() != before || t == 0usize { return 0usize }
             owner := self.shape(t)
-            if errors.len() != 0usize { return 0usize }
             if owner.tag != NAMED || self.symbols.as_view()[owner.key].kind != syntax.N_STRUCT {
                 f.error(n, "TYPE_MISMATCH", "expected a struct type", errors)
                 return 0usize

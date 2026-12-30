@@ -223,8 +223,9 @@ impl Typing {
             body := f.ast.child(n, 2usize)
             self.statement(f, body, ret, has_result, errors)
         } else if k == syntax.N_MATCH {
+            before := errors.len()
             subject := self.expr(f, a, 0usize, errors)
-            if errors.len() != 0usize { return }
+            if errors.len() != before || subject == 0usize { return }
             owner := self.shape(self.value(subject))
             if owner.tag != NAMED || self.symbols.as_view()[owner.key].kind != syntax.N_UNION {
                 f.error(a, "TYPE_MISMATCH", "match requires a union", errors)
