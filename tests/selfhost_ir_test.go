@@ -289,9 +289,14 @@ func main() { unsafe { asm(("nop\nnop")) } }
 			manifest := func(value string) {
 				write(t, filepath.Join(dir, "kern.mod"), `{"entry":"main.kern","stack_bytes":`+value+"}")
 			}
-			for _, bad := range []string{"0", "65535", "1073741825", "-1", "1.5", "1e6", "null", `"65536"`, `65536,"stack_bytes":65536`} {
+			for _, bad := range []string{"0", "65535", "1073741825", "-1", "1.5", "1e6", "null", `"65536"`, `65536,"stack_bytes":0`} {
 				manifest(bad)
 				emit(t, dir, "emit-llvm", "PROJECT_INVALID")
+			}
+			// Module discovery R21 validates only the last occurrence.
+			manifest(`0,"stack_bytes":65536`)
+			if !strings.Contains(emit(t, dir, "emit-llvm", ""), "call void @kern_set_stack_bytes(i64 65536)") {
+				t.Fatal("expected the last stack_bytes value to take precedence")
 			}
 			for _, size := range []string{"65536", "1073741824"} {
 				manifest(size)
