@@ -272,11 +272,21 @@ Switching optimization levels invalidates both. A failed link cannot
 replace the prior objects or the published executable. Start a new
 session after changing the toolchain or system headers.
 
+When the optimization level, support sources and every LLVM module
+match the last successful build byte for byte, the session reuses the
+executable even after an intervening error or an edit to unused code.
+It still runs the selected tests. An executable hit sets `binary_reused`
+and omits the object counters.
+
 For a fresh link, `result.objects` reports `units` and `hits` for LLVM
-modules and `support_units` and `support_hits` for C inputs. An exact
-executable hit skips linking and omits these counters. See the
-[paired timings](../docs/reports/dev.md#native-object-reuse). The
-[Go driver](../docs/dev.md) also offers on-disk caching, previous-input
+modules and `support_units` and `support_hits` for C inputs. In persistent
+debug sessions, Kern asks Clang for a [linker command](resolve/dev_link.kern)
+while compiling objects. It accepts a single quoted `/usr/bin/ld` job
+with the expected input marker and output path and executes it directly
+without a shell. A successful direct link sets `objects.planned_link`.
+Script wrappers, unfamiliar commands and failed attempts use the ordinary
+Clang driver. See the [paired timings](../docs/reports/dev.md#self-hosted-debug-linking).
+The [Go driver](../docs/dev.md) also offers on-disk caching, previous-input
 retries and guided search.
 See the [measured check times](../docs/reports/dev.md#self-hosted-compiler-checks)
 for the compiler and stack projects.
@@ -628,6 +638,10 @@ A type error in the caller takes precedence over an ownership error in
 a generic method, even across files. Once types are valid, each function,
 method and destructor gets independent flow state. An invalid move stops
 that body's flow analysis while other bodies still get checked.
+
+During typing, record literals, match subjects and synchronization calls
+check for errors produced by that operation. A diagnostic in a previous
+statement cannot disable those checks or invalidate a later borrow.
 
 Each call records the range of implicit capability arguments selected
 during typing. The ownership pass, closure capture analysis and lowering
@@ -1152,11 +1166,14 @@ KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 -v ./tests -run '^Te
 scripts/selfhost-coverage.sh
 ```
 
-The [command comparison](../tests/selfhost_front_test.go) runs the exact
-front-end binary when `KERN_FRONT` is set. The existing [tree and span](../tests/selfhost_parser_test.go)
-and [diagnostic](../tests/selfhost_diags_test.go) suites independently
-build the example driver. The corpus covers tests, standard library,
-examples, Kern benchmarks and the new compiler sources.
+The [command comparison](../tests/selfhost_front_test.go) uses the exact
+binary named by `KERN_FRONT`. Leave it unset to build the compiler from
+source during a test run. The Go test process builds each compiler
+project once per optimization level and removes those binaries at exit.
+The [tree and span](../tests/selfhost_parser_test.go) and
+[diagnostic](../tests/selfhost_diags_test.go) suites share a separate
+build of the parser example. The corpus covers tests, standard library,
+examples, Kern benchmarks and the compiler sources.
 
 The [resolution tests](../tests/selfhost_resolve_test.go) compare the
 primary diagnostic code, file and byte range with Go on 25 negative cases.
@@ -1168,8 +1185,8 @@ The 28 control-flow cases cover legal and illegal exits, definite
 initialization, moves and live worker borrows.
 Both prelude modes also matched all 162 front-end rejections in the negative
 and adversarial suites, including 75 ownership and initialization cases.
-All 505 valid test fixtures passed with zero deferred expressions in both
-modes. This includes 183 runtime fixtures and 322 other programs.
+All 513 hosted acceptance fixtures passed with zero deferred expressions in both
+modes. This includes 183 runtime fixtures and 330 other programs.
 
 `types` validates budget syntax. For projects with declared budgets,
 `check` and `build` count `bounds_checks`, `copies` and `allocations` on
@@ -1304,31 +1321,31 @@ KERN_FRONT="$PWD/dist/bootstrap/kern-self" KERN_DIFF_SEED=593 KERN_DIFF_PROGRAMS
   go test -count=1 ./tests -run '^TestSelfhostDifferential$'
 ```
 
-The Linux x86-64 run checked 1,652 signatures and 16,423 calls in the
-compiler project, including 172 generic calls, with no deferred expressions
+The Linux x86-64 run checked 1,661 signatures and 16,550 calls in the
+compiler project, including 178 generic calls, with no deferred expressions
 in either prelude mode. All 183 runtime fixtures reached zero deferred
 expressions in both modes, including the 180 single files and three
 multi-file projects. The regression test uses the execution harness's
 `tests/run` inventory and reports source ranges for any deferred expressions.
 The checker also accepted ten example projects with manifests and five
-multi-file import fixtures. The Go reference harness passed all 700 fixtures
-on each host, including 183 runtime, 281 negative and 19 adversarial cases.
+multi-file import fixtures. The Go reference harness passed all 708 fixtures
+on each host, including 183 runtime, 289 negative and 19 adversarial cases.
 
-The self-hosting suite compared 766,732 tokens on lexically valid inputs.
-Both parsers accepted 893 of 895 files, rejected the same two and matched
-every accepted tree and span. All 4,503 diagnostic comparisons passed,
-including 3,572 seeded mutations. All 65 compiler tests passed through the
+The self-hosting suite compared 770,246 tokens on lexically valid inputs.
+Both parsers accepted 907 of 909 files, rejected the same two and matched
+every accepted tree and span. All 4,573 diagnostic comparisons passed,
+including 3,628 seeded mutations. All 67 compiler tests passed through the
 reference test runner and the stage 3 native test driver on Linux and
 macOS. The native test programs finished with zero live allocations.
 The [JSON comparison](../tests/selfhost_json_test.go) matched the reference's
 ordered file lists for accepted programs and its first diagnostic code,
 rule, severity, file, byte span and suggested edit for rejected programs. Both hosts
-matched on all 668 programs in each mode. Debug accepted 505 and rejected
-163. Release accepted 506 and rejected 162.
+matched on all 676 programs in each mode. Debug accepted 513 and rejected
+163. Release accepted 514 and rejected 162.
 
 The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
 ten example projects, 183 runtime fixtures and five C fixtures. On both
-hosts, all 11,145 debug summaries matched Go. In release, all 10,055 common
+hosts, all 11,156 debug summaries matched Go. In release, all 10,062 common
 functions matched, with identical inventories in 49 of 199 projects.
 
 On both hosts [clean recovery](../scripts/selfhost-recovery.sh) rebuilt
@@ -1338,8 +1355,8 @@ broken update the installed binary remained byte-identical and ran
 the effects report, capability example, C round trip and stack tests. In a separate Linux run, changing the emitter
 in a temporary copy produced different LLVM from the older seed. Stages 2
 and 3 still agreed and both binaries matched.
-On Linux, an AddressSanitizer build emitted its own LLVM with 484,534 allocations
-and zero live bytes at exit, and passed the 65 native tests with both
+On Linux, an AddressSanitizer build emitted its own LLVM with 487,912 allocations
+and zero live bytes at exit, and passed the 67 native tests with both
 prelude modes. A separate sanitized run covered 20 runtime fixtures and
 six memory checks, including a 257-variant union. A further 29 sanitized
 fixtures exercised cursor loops, multi-access bindings, swaps, fallible

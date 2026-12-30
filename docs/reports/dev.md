@@ -74,6 +74,42 @@ LLVM module for optimization.
 python3 bench/dev/selfhost_tests.py --before /path/to/previous/kern-self --rounds 10
 ```
 
+## Self-hosted debug linking
+
+In a persistent debug session the Kern-built compiler asks Clang for
+the system linker command while compiling changed objects. That hides
+most of the time Clang spends preparing the link. If it cannot use the
+command or the link fails, Kern retries through the Clang driver.
+
+| Host | Suite | Before (ms) | After (ms) | Reduction |
+| --- | --- | ---: | ---: | ---: |
+| Linux | 4 tiny tests | 24.84 | 19.60 | 21.1% |
+| Linux | 64 tiny tests | 26.63 | 21.45 | 19.4% |
+| Linux | 4 properties, 25 cases each | 37.37 | 32.65 | 12.6% |
+| macOS | 4 tiny tests | 151.88 | 122.11 | 19.6% |
+| macOS | 64 tiny tests | 155.97 | 122.66 | 21.4% |
+| macOS | 4 properties, 25 cases each | 241.81 | 209.06 | 13.5% |
+
+The [Linux samples](dev/linux-selfhost-link.csv) and
+[macOS samples](dev/m4pro-selfhost-link.csv) compare `a3788b0` with
+`ad22925` on a Ryzen 7 9800X3D and an M4 Pro. The
+[benchmark](../../bench/dev/selfhost_tests.py) used two warm
+`dev --stdio --affected` sessions and alternated request order over
+ten edits per suite. The table shows median time from request to reply,
+including one selected test or 25 generated cases. Every edit changed
+one LLVM module. Both support objects were reused, and the new compiler
+reported `planned_link` on all 60 measured edits.
+
+The table excludes initial builds and edits that preserve all link
+inputs. The latter can skip the link altogether. For example, replacing
+a comment with another of equal length preserved the executable in the
+[regression test](../../tests/selfhost_objects_test.go). An extra newline
+changed the embedded line table and required a new link.
+
+```sh
+python3 bench/dev/selfhost_tests.py --before /path/to/a3788b0/kern-self --rounds 10
+```
+
 ## Native test selection
 
 Before object reuse, when only one of four properties depended on an edit, the Kern-built

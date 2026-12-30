@@ -3,8 +3,11 @@
 This guide describes the Go driver. The [Kern-built driver](../selfhost/PLAN.md#native-development-sessions)
 also supports watch mode, `--once` and `--stdio`. Both drivers accept
 `--affected --explain` in persistent test sessions. The native driver
-uses Clang. After source edits it rechecks the program, regenerates LLVM,
-[reuses matching objects](reports/dev.md#native-object-reuse) and links again.
+uses Clang. After source edits it rechecks the program, regenerates LLVM
+and [reuses matching objects](reports/dev.md#native-object-reuse).
+If all build inputs match, it can skip the link and rerun the executable.
+For debug builds it [prepares the link](reports/dev.md#self-hosted-debug-linking)
+while compiling changed objects.
 Its selector [can save time on test execution](reports/dev.md#native-test-selection).
 It measures changes since the last completed test run, so intermediate
 `check` commands preserve them.

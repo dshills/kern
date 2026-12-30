@@ -470,7 +470,9 @@ function and the next run shows which tests reached it and how. The
 session keeps previous failures in the run. If even one edit has no
 known test caller, it runs the whole filtered suite. Native dev sessions
 [reuse unchanged objects in memory](docs/reports/dev.md#native-object-reuse).
-Source edits still require a fresh link.
+If every link input matches the last successful build, Kern skips the
+link and runs the tests again. Otherwise, debug sessions can
+[prepare the link while compiling](docs/reports/dev.md#self-hosted-debug-linking).
 
 **Try a fix without touching the file.** The native compiler flags
 `v.lenn`, suggests replacing just `lenn` with `len` and can recheck its
