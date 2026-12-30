@@ -1,0 +1,71 @@
+// A (2, q) torus knot. Each consecutive group of 32 vertices is one
+// cross-section. The host closes both seams with a static index buffer.
+module knot
+
+const rings: usize = 384usize
+const sides: usize = 32usize
+struct Vertex { x: f32; y: f32; z: f32; nx: f32; ny: f32; nz: f32 }
+
+// Advance a unit vector by a fixed angle without importing libm.
+struct Circle { c: f32; s: f32 }
+func rotate(v: Circle, step: Circle) -> Circle {
+    return Circle { c: v.c * step.c - v.s * step.s, s: v.s * step.c + v.c * step.s }
+}
+
+func mesh(vertices: edit[]Vertex, q: f32, step: Circle, width: f32) {
+    // cos and sin of 2 turns / 384 rings, and 1 turn / 32 sides.
+    around := Circle { c: 0.9994645875f32, s: 0.0327190828f32 }
+    section := Circle { c: 0.9807852804f32, s: 0.1950903220f32 }
+    a := Circle { c: 1.0f32, s: 0.0f32 }
+    b := a
+    i := 0usize
+    while i < rings {
+        r := 1.0f32 + 0.5f32 * b.c
+        // Tangent components in the torus's two angular directions.
+        u := 2.0f32 * r
+        v := 0.5f32 * q
+        scale := 1.0f32 / sqrt(u * u + v * v)
+        h := Circle { c: 1.0f32, s: 0.0f32 }
+        j := 0usize
+        while j < sides {
+            // Sweep from the torus normal toward the in-surface perpendicular.
+            radial := h.c * b.c - h.s * scale * u * b.s
+            azimuth := -h.s * scale * v
+            nx := radial * a.c - azimuth * a.s
+            ny := radial * a.s + azimuth * a.c
+            nz := h.c * b.s + h.s * scale * u * b.c
+            vertices[i * sides + j] = Vertex {
+                x: r * a.c + width * nx, y: r * a.s + width * ny,
+                z: 0.5f32 * b.s + width * nz, nx: nx, ny: ny, nz: nz
+            }
+            h = rotate(h, section)
+            j = j + 1usize
+        }
+        a = rotate(a, around)
+        b = rotate(b, step)
+        i = i + 1usize
+    }
+}
+
+extern "C" func mesh_bytes() -> usize { return rings * sides * size_of[Vertex]() }
+
+contract { requires "p points to mesh_bytes() exclusive writable initialized bytes aligned to 4" }
+func generate(p: RawPtr[Vertex], q: f32, step: Circle, width: f32) {
+    unsafe {
+        with vertices := ptr_edit_seq(p, rings * sides) { mesh(vertices, q, step, width) }
+    }
+}
+
+// Capacity is in bytes. The host guarantees the range for a successful call.
+extern "C" func knot_mesh(p: RawPtr[Vertex], capacity: usize, turns: i32, width: f32) -> i32 {
+    if capacity < mesh_bytes() || !(width >= 0.04f32 && width <= 0.24f32) { return 0i32 }
+    // Steps of 3, 5 or 7 turns / 384 rings.
+    if turns == 3i32 {
+        generate(p, 3.0f32, Circle { c: 0.9987954562f32, s: 0.0490676743f32 }, width)
+    } else if turns == 5i32 {
+        generate(p, 5.0f32, Circle { c: 0.9966552393f32, s: 0.0817210741f32 }, width)
+    } else if turns == 7i32 {
+        generate(p, 7.0f32, Circle { c: 0.9934477790f32, s: 0.1142869650f32 }, width)
+    } else { return 0i32 }
+    return i32(rings * sides)
+}

@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kern · Torus knot</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; color: #142c2b; background: #f6f5ef; font: 16px/1.5 system-ui,sans-serif }
+  main { max-width: 1520px; margin: auto; padding: 0 5vw }
+  header, footer, label, nav { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+  header, footer, output, small, figcaption { font: 500 12px/1.6 ui-monospace,monospace; letter-spacing: .04em }
+  header, footer { min-height: 80px; flex-wrap: wrap; padding: 16px 0 }
+  strong { font: 800 25px/1 system-ui; letter-spacing: -.06em }
+  #status { color: #016856 }
+  section { display: grid; grid-template-columns: minmax(270px, 32%) 1fr; align-items: center;
+    min-height: calc(100svh - 160px); border-block: 1px solid #bfc9c1; gap: 3vw }
+  article { padding: 42px 0 }
+  small { color: #006854 }
+  h1 { font-size: clamp(46px,5.7vw,86px); line-height: 1.02; letter-spacing: -.07em; margin: 16px 0 }
+  p { max-width: 34ch; color: #48605e; margin: 0 0 36px }
+  nav, label { max-width: 310px; margin-top: 18px }
+  button { flex: 1; background: transparent; border: 1px solid #aebdb6; border-radius: 6px;
+    font: 550 14px system-ui; color: inherit; padding: 10px; cursor: pointer }
+  button:hover { background: #e2e9e1 }
+  button[aria-pressed=true] { background: #173d38; color: white; border-color: #173d38 }
+  input { accent-color: #006854; width: min(100%,310px); margin: 10px 0; cursor: pointer }
+  figure { margin: 0; position: relative; overflow: hidden; background:
+    radial-gradient(ellipse closest-side,#e0e9df88,transparent),
+    radial-gradient(#96a69e69 .8px,transparent .9px) center/20px 20px }
+  canvas { display: block; width: 100%; height: clamp(430px,73svh,850px); cursor: grab; touch-action: none }
+  canvas:active { cursor: grabbing }
+  figcaption { text-align: center; color: #425e57; margin-bottom: 12px }
+  footer { color: #425e57 }
+  #error { color: #8a2e10; white-space: pre-wrap; overflow-wrap: anywhere }
+  #error:not(:empty) { padding: 20px 0 }
+  #error:not(:empty) + section { display: none }
+  @media(max-width:760px) {
+    header,footer { min-height: 56px; font-size: 11px }
+    section { grid-template-columns: 1fr; gap: 0 }
+    figure { grid-row: 1 }
+    canvas { height: min(82vw,48svh) }
+    article { padding: 12px 0 28px }
+    h1 { margin: 6px 0 12px }
+    p { max-width: none; margin-bottom: 18px; font-size: 15px }
+    nav,label { max-width: none; margin-top: 12px }
+    input { width: 100% }
+  }
+</style>
+<main>
+  <header><strong>Kern</strong><span id="status" role="status">Loading wasm64…</span></header>
+  <div id="error" role="alert"></div>
+  <section>
+    <article>
+      <small>WEBGL 2 / WASM64</small>
+      <h1>Torus knot</h1>
+      <p>Kern computes each vertex and surface normal. WebGL shades the mesh. Change the winding to tie a different knot.</p>
+      <nav aria-label="Winding">
+        <button data-q="3" aria-pressed="true">2, 3</button>
+        <button data-q="5" aria-pressed="false">2, 5</button>
+        <button data-q="7" aria-pressed="false">2, 7</button>
+      </nav>
+      <label for="width">Tube radius <output id="radius">0.18</output></label>
+      <input type="range" min="4" max="24" value="18" id="width">
+      <nav aria-label="View"><button id="spin">Pause</button><button id="reset">Reset view</button></nav>
+    </article>
+    <figure>
+      <canvas aria-label="Rotating 3D torus knot" tabindex="0"></canvas>
+      <figcaption>Drag or use arrow keys to rotate</figcaption>
+    </figure>
+  </section>
+  <footer><span>knot.kern</span><span id="stats"></span></footer>
+</main>
+<script type="module">
+const $ = id => document.getElementById(id);
+const canvas = document.querySelector('canvas');
+const windings = document.querySelectorAll('[data-q]');
+const bytes = Uint8Array.from(atob('WASM_BASE64'), c => c.charCodeAt(0));
+const rings = 384, sides = 32, stride = 24;
+const vertexShader = `#version 300 es
+layout(location=0) in vec3 position;
+layout(location=1) in vec3 normal;
+uniform vec2 angles, scale;
+out vec3 n;
+out vec2 band;
+out float depth;
+mat2 rot(float a) { return mat2(cos(a),sin(a),-sin(a),cos(a)); }
+vec3 turn(vec3 v) {
+  v.xy = rot(angles.x) * v.xy;
+  v.yz = rot(angles.y) * v.yz;
+  return v;
+}
+void main() {
+  vec3 p = turn(position);
+  n = turn(normal);
+  depth = p.z;
+  float t = float(gl_VertexID % 32) * 6.2831853 / 32.;
+  band = vec2(cos(t),sin(t));
+  gl_Position = vec4(p.xy * scale, -p.z * .25, 1.);
+}`;
+const fragmentShader = `#version 300 es
+precision highp float;
+in vec3 n;
+in vec2 band;
+in float depth;
+out vec4 color;
+void main() {
+  vec3 N = normalize(n);
+  vec3 L = normalize(vec3(-.55,.85,.68));
+  vec3 H = normalize(L + vec3(0,0,1));
+  float lambert = max(0.,dot(N,L));
+  float gloss = max(0.,dot(N,H));
+  float rim = pow(1.-abs(N.z),3.);
+  float stripe = smoothstep(.855,.875,band.x) - smoothstep(.945,.965,band.x);
+  vec3 base = mix(vec3(.025,.22,.29),vec3(.025,.85,.67),.5+.5*band.y);
+  base = mix(base, vec3(1.,.65,.22), stripe);
+  vec3 lit = base * (.45 + .78*lambert) * (.9+.22*depth);
+  lit += vec3(.75,.96,1.) * (.38*pow(gloss,12.)+.53*pow(gloss,100.)+.42*rim);
+  color = vec4(lit,1.);
+}`;
+
+function loadMesh() {
+  // Some engines can construct i64 Memory objects but reject Memory64 modules.
+  let mod;
+  try { mod = new WebAssembly.Module(bytes); }
+  catch (e) {
+    throw Error(`Could not compile the Kern module. Open this file in Chrome or Firefox with WebAssembly Memory64 enabled.\n${e.message}`);
+  }
+  const {memory, mesh_bytes, knot_mesh} = new WebAssembly.Instance(mod, {
+    env: { kern_trap(kind, start, end) { throw Error(`Kern trap ${kind} at ${start}..${end}`); } }
+  }).exports;
+  const size = mesh_bytes();
+  if (size !== BigInt(rings * sides * stride)) throw Error('Unexpected vertex layout');
+  const base = memory.grow((size + 65535n) / 65536n) * 65536n;
+  if (base + size > BigInt(memory.buffer.byteLength)) throw Error('Mesh exceeds memory');
+  const vertices = new Float32Array(memory.buffer, Number(base), Number(size) / 4);
+  return (q, radius) => {
+    if (knot_mesh(base, size, q, radius) !== rings * sides) throw Error('Mesh generation failed');
+    return vertices;
+  };
+}
+
+function indices() {
+  const data = new Uint16Array(rings * sides * 6);
+  let at = 0;
+  for (let i = 0; i < rings; i++) {
+    for (let j = 0; j < sides; j++) {
+      const a = i * sides, b = ((i + 1) % rings) * sides, k = (j + 1) % sides;
+      data.set([a+j, b+j, b+k, a+j, b+k, a+k], at);
+      at += 6;
+    }
+  }
+  return data;
+}
+
+function renderer(gl) {
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertexShader], [gl.FRAGMENT_SHADER, fragmentShader]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+    gl.deleteShader(shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  gl.enable(gl.DEPTH_TEST);
+  const angles = gl.getUniformLocation(program, 'angles'), scale = gl.getUniformLocation(program, 'scale');
+  const elements = indices();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elements, gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, rings * sides * stride, gl.DYNAMIC_DRAW);
+  for (let i = 0; i < 2; i++) {
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribPointer(i, 3, gl.FLOAT, false, stride, i * 12);
+  }
+  return (yaw, tilt, vertices) => {
+    if (vertices) gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertices);
+    const dpr = Math.min(devicePixelRatio, 2);
+    const w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const s = Math.min(w,h) / 1.82;
+    gl.uniform2f(scale, s/w, s/h);
+    gl.uniform2f(angles, yaw, tilt);
+    gl.drawElements(gl.TRIANGLES, elements.length, gl.UNSIGNED_SHORT, 0);
+    if (vertices && gl.getError() !== gl.NO_ERROR) throw Error('WebGL upload or draw failed');
+  };
+}
+
+function start() {
+  const mesh = loadMesh();
+  const gl = canvas.getContext('webgl2', {antialias:true});
+  if (!gl) throw Error('WebGL 2 is unavailable in this browser.');
+  let draw, frame, last, dirty, q = 3, yaw = -0.52, tilt = 0.38;
+  let spin = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function schedule() {
+    if (draw && !frame) frame = requestAnimationFrame(render);
+  }
+  function render(now) {
+    frame = 0;
+    if (spin && last) yaw += Math.min(50, now - last) * 0.00028;
+    last = now;
+    if (gl.isContextLost()) return;
+    try {
+      draw(yaw, tilt, dirty ? mesh(q, Number($('width').value)/100) : null);
+      if (dirty) $('status').textContent = '● WebGL 2 ready';
+      dirty = false;
+    } catch (e) {
+      canvas.removeEventListener('webglcontextrestored', initialize);
+      draw = null;
+      fail(e);
+      return;
+    }
+    if (spin) schedule();
+  }
+  function initialize() {
+    try {
+      draw = renderer(gl);
+      dirty = true;
+      last = 0;
+      schedule();
+    } catch (e) { fail(e); }
+  }
+  canvas.addEventListener('webglcontextlost', e => {
+    e.preventDefault();
+    cancelAnimationFrame(frame);
+    frame = 0;
+    draw = null;
+    $('status').textContent = 'Waiting for WebGL…';
+  });
+  canvas.addEventListener('webglcontextrestored', initialize);
+  for (const button of windings) button.onclick = () => {
+    q = Number(button.dataset.q);
+    for (const other of windings) other.setAttribute('aria-pressed', other === button);
+    dirty = true;
+    schedule();
+  };
+  $('width').oninput = () => {
+    $('radius').value = (Number($('width').value)/100).toFixed(2);
+    dirty = true;
+    schedule();
+  };
+  function setSpin(enabled) {
+    spin = enabled;
+    $('spin').textContent = spin ? 'Pause' : 'Spin';
+    last = 0;
+    schedule();
+  }
+  $('spin').onclick = () => setSpin(!spin);
+  $('reset').onclick = () => { yaw = -0.52; tilt = 0.38; schedule(); };
+  let x, y;
+  canvas.onpointerdown = e => {
+    if (!e.isPrimary) return;
+    canvas.setPointerCapture(e.pointerId);
+    x = e.clientX;
+    y = e.clientY;
+    setSpin(false);
+  };
+  canvas.onpointermove = e => {
+    if (!e.isPrimary || !canvas.hasPointerCapture(e.pointerId)) return;
+    yaw += (e.clientX - x) * .01;
+    tilt += (e.clientY - y) * .01;
+    x = e.clientX;
+    y = e.clientY;
+    schedule();
+  };
+  canvas.onkeydown = e => {
+    if (!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) return;
+    e.preventDefault();
+    setSpin(false);
+    yaw += (Number(e.key === 'ArrowRight') - Number(e.key === 'ArrowLeft')) * .12;
+    tilt += (Number(e.key === 'ArrowDown') - Number(e.key === 'ArrowUp')) * .12;
+  };
+  new ResizeObserver(schedule).observe(canvas);
+  $('stats').textContent = `${bytes.length} B wasm · ${rings*sides} vertices · ${rings*sides*2} triangles`;
+  setSpin(spin);
+  initialize();
+}
+function fail(e) {
+  $('status').textContent = 'Demo unavailable';
+  $('error').textContent = e.message;
+  for (const control of document.querySelectorAll('button,input')) control.disabled = true;
+}
+try { start(); } catch (e) { fail(e); }
+</script>
+</html>

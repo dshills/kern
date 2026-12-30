@@ -1,0 +1,146 @@
+# Scene protocol v1
+
+**Proposed normative appendix to [SPEC.md](SPEC.md) R2 and R6–R9.**
+This protocol is for the stock 3D host. The geometry-only adapter has no
+scene protocol dependency. Freeze v1 after testing both example applications.
+
+## Calls and lifetime
+
+The entry adapter defines exactly these functions in addition to exported
+memory. The signatures below omit the required bodies. All use the
+selected library ABI. No table or callbacks cross it.
+
+```kern
+module browser
+extern "C" func scene_version() -> u32
+extern "C" func scene_state_bytes() -> u32
+extern "C" func scene_output_bytes() -> u32
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32
+```
+
+The first three are pure queries. Require version 1, state size at most
+16 MiB and output size in [16, 16777216]. Allocate once in newly grown
+memory, with distinct 16-byte-aligned ranges for zero-initialized state
+(reserve at least 16 bytes), 80 input bytes and the requested output.
+Pass capacity in bytes. Only pointer arguments change representation across
+targets. The host never grows memory during a session after reserving it.
+Reacquire views after allocation. Treat a later buffer change as fatal.
+
+State belongs exclusively to the application for this instance. Pass the
+same region each step. Store only initialized pointer-free values with
+no ownership cleanup, such as counters, IDs and transforms. The starter
+defines the application's state format and initialization. No JS reads
+of application state, no retained accesses or pointers, no reentry.
+The adapter contracts require initialized, aligned and non-overlapping
+ranges. Input is read-only and output is exclusive until return.
+
+The first step is setup. Subsequent steps are updates. A successful call
+returns total output bytes including the header. Negative results mean
+insufficient capacity (−1), invalid input (−2) or application error (−3).
+Do not consume partial output. Zero, other negatives, invalid lengths and
+malformed output are protocol failures. Stop the session on any failed
+step. Do not retry with larger storage because state may have advanced.
+A visible restart starts from setup. Exceptions follow R9.
+
+## Input and coordinates
+
+All wire values are little-endian 32-bit words. No implicit padding.
+Use unsigned integers for counts, IDs, flags and sizes. All vector,
+quaternion, matrix and color components are f32. Frames use right-handed world
+coordinates, +Y up, camera forward −Z, units in meters, time in seconds,
+angles in radians, linear RGB and column-vector transforms. Quaternions
+are xyzw. Reject nonfinite inputs and outputs.
+
+| Byte offset | Input |
+|---|---|
+| 0, 4, 8, 12 | Version 1, tick starting at 0 modulo 2³², flags, delta f32 clamped to [0, 0.1] |
+| 16, 20 | Positive drawing-buffer width and height in pixels |
+| 24, 28 | Pointer x and y f32 in normalized device coordinates, top left (−1, +1), zero if absent |
+| 32, 36 | Picked node ID or 0, zero-based instance index or 0xffffffff for no instance |
+| 40, 52 | Camera eye and orbit target, each three f32 in world space |
+| 64–79 | Four reserved zero words |
+
+Flag bits 0–3 mean setup, pointer present, pick event and resize respectively.
+Other bits are zero. Setup has tick and delta zero, no pick, eye (0,0,5)
+and target (0,0,0). Zero the first delta after resuming. A primary click
+or tap within four CSS pixels of press triggers one pick. Suppress picks
+during multi-touch. Coalesce to the latest pending pick per tick. Map
+through the canvas CSS rect. Use the nearest visible triangle in the last
+presented scene, breaking ties by smaller node then instance ID.
+[Raycaster](https://threejs.org/docs/pages/Raycaster.html) supplies the
+instance index. A miss has the pick flag and ID zero. Drop pending picks
+on loss or teardown. When the pick flag is clear,
+set the ID to zero and the instance index to 0xffffffff.
+
+## Output records
+
+The 16-byte header contains literal bytes `KSCN`, version 1, total bytes
+and record count. An unchanged frame has just the header and count zero.
+Each record begins with four u32 words for opcode, **total record bytes**
+including its header, subject ID and reserved zero. Fields below are in
+wire order. Counts and IDs are u32. A vec3 is three f32 values. Matrices
+are 16 f32 values in [column-major order](https://threejs.org/docs/pages/Matrix4.html).
+Payloads are inline. No offsets into a later frame or target-sized fields.
+
+| Op | Subject | Payload following the record header |
+|---|---|---|
+| 1 | Group | parent ID |
+| 2 | Geometry | vertex count V, index count I, V pairs of position and normal vec3, then I u32 indices |
+| 3 | Standard material | RGB vec3, roughness and metalness f32, all components in [0,1] |
+| 4 | Mesh | parent ID, geometry ID, material ID |
+| 5 | Instanced mesh | parent ID, geometry ID, material ID, count N, N local matrices |
+| 6 | Transform | translation vec3, rotation quaternion, scale vec3 |
+| 7 | Ambient light | RGB vec3 and intensity f32 |
+| 8 | Directional light | RGB vec3, intensity f32 and direction of light travel vec3 |
+| 9 | Active camera | eye vec3, orbit target vec3, vertical field of view, near and far as f32 |
+| 10 | Model placement | parent ID and manifest asset ID |
+| 11 | Remove | empty |
+| 12 | Instance transforms | count N, N replacement local matrices |
+
+Use one namespace of nonzero u32 IDs for subjects. Zero denotes the implicit
+root only in parent fields. Asset IDs have a separate namespace. Definitions
+create fresh IDs. IDs cannot be reused after removal until a new session.
+Only ops 2, 3, 7, 8 and 9 can also replace an existing definition of the
+same kind. Replacing shared resources updates all users. Op 6 sets local
+TRS on a group, mesh, instanced mesh or model, initially identity. Compose
+as parent × translation × rotation × scale. Require positive scales,
+unit quaternions and unit normals/directions within 0.001 in length.
+Instance matrices must be affine TRS without reflection or shear, last
+row (0,0,0,1), positive column lengths and normalized basis pairwise dot
+products within 0.001 of zero. Op 12 preserves the original count.
+Limit N to 1–65,535. Use f32-representable finite world transforms.
+
+Parents must be root or earlier live groups. Lights and the sole active
+camera attach to root. Require nonnegative intensities, RGB in [0,1],
+distinct eye and target, view direction nonparallel to +Y, field of view
+strictly between 0 and π and 0 < near < far. A camera record resets the
+orbit pose. Camera ID remains fixed after setup. Op 11 requires a live
+subject with no children or references and cannot remove the camera.
+
+Geometry requires V ≥ 3, I positive and divisible by three, and all indices
+below V. Triangles are counterclockwise from the front. Use the same
+24-byte vertex stride on both targets. Interleaved attribute offsets are
+0 and 3 in f32 components. This describes vertex fetch only.
+[WGSL storage alignment](https://www.w3.org/TR/WGSL/#alignment-and-size)
+would pad a pair of vec3f members differently.
+
+## Validation and ownership
+
+Before mutation, validate the complete header, exact sizes, alignment,
+reserved bits, count products and cumulative lengths against both the
+returned range and configured capacity using nonwrapping arithmetic.
+Reject unknown commands, trailing data and invalid references. Simulate
+records in order against a shadow of the live registry. Validate the final
+camera invariant before committing. Limit depth to 64 edges, IDs issued per
+session to 65,535, records per step to 65,535 and retained geometry and
+instance payloads to 64 MiB in aggregate. Bound packaged assets separately
+at build time and report counts and decoded sizes. Never use input counts
+to allocate before validation.
+
+Copy changed arrays into host-owned storage before the next call. Never
+leave a retained Three.js attribute pointing at reusable Wasm output.
+Commit at a frame boundary. Dispose replaced resources after their last
+use. On validation failure keep the previous scene untouched and stop.
+On failure during GPU submission, stop presentation and report the failure.
+There is no promise of rollback of device commands. Renderer recovery
+uses the last fully committed CPU scene.

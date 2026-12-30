@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kern / Knot studio</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0;background:#101417;color:#f8f6f0;font:16px/1.5 system-ui,sans-serif}
+main {max-width:1600px;margin:auto;padding:0 5vw}
+header,footer,nav,label {display:flex;align-items:center;justify-content:space-between;gap:12px}
+header,footer,small,output,figcaption {font:500 12px/1.55 ui-monospace,monospace;letter-spacing:.03em;color:#a2b1b6}
+header,footer {min-height:76px;flex-wrap:wrap;padding-block:12px}
+strong {font:750 26px/1 system-ui;letter-spacing:-.06em;color:white}
+section {display:grid;grid-template-columns:minmax(260px,30%) 1fr;gap:4vw;align-items:center;border-block:1px solid #314045;min-height:calc(100svh - 152px)}
+article {max-width:344px;padding-block:34px}
+small,#status,output {color:#8ae1c1}
+h1 {font-size:clamp(48px,5.3vw,84px);line-height:1;letter-spacing:-.065em;margin:20px 0}
+p {color:#a2b1b6;margin:0 0 36px}
+button,select {flex:1;font:550 14px system-ui;color:inherit;border:1px solid #405054;border-radius:6px;background:#182125;cursor:pointer;padding:11px}
+button:hover,select:hover {background:#283a3c}
+[aria-pressed=true] {background:#98efd1;color:#112723;border-color:transparent}
+label {margin:22px 0 6px} input {accent-color:#98efd1;margin:0;width:100%}
+figure {position:relative;margin:0;background:radial-gradient(ellipse closest-side,#1e363c,transparent)}
+#stage {height:clamp(420px,74svh,890px)}
+canvas {width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+canvas:active {cursor:grabbing}
+figcaption {text-align:center;margin:0 0 16px}
+#error {color:#ffb393;overflow-wrap:anywhere} #error:not(:empty){padding:2em 0}
+#error:not(:empty)+section {display:none}
+@media(max-width:760px) {
+  section {grid-template-columns:1fr;gap:0} figure {grid-row:1}
+  #stage {height:min(85vw,46svh)} header,footer {min-height:58px;font-size:11px}
+  article {padding:10px 0 22px;max-width:none} p {margin-bottom:16px;font-size:14px}
+  h1 {font-size:42px;margin:8px 0} label {margin:12px 0 5px}
+}
+</style>
+<main>
+<header><strong>Kern</strong><span id="status" role="status">Starting renderer…</span></header>
+<div id="error" role="alert"></div>
+<section>
+<article>
+<small>THREE.JS &nbsp;/&nbsp; STUDY 01</small>
+<h1>Torus knot</h1>
+<p>Change the winding to rebuild the mesh in Kern. Drag to orbit or tap the knot to change its finish.</p>
+<nav aria-label="Winding">
+<button data-q="3" aria-pressed="true">2, 3</button>
+<button data-q="5" aria-pressed="false">2, 5</button>
+<button data-q="7" aria-pressed="false">2, 7</button>
+</nav>
+<label for="radius">Tube radius <output id="value">0.18</output></label>
+<input id="radius" type="range" min="4" max="24" value="18">
+<label>Finish <select id="finish"><option>Jade</option><option>Copper</option><option>Porcelain</option></select></label>
+<nav aria-label="Camera"><button id="spin">Pause</button><button id="reset">Reset view</button></nav>
+</article>
+<figure><div id="stage"></div><figcaption id="info">Preparing geometry…</figcaption></figure>
+</section>
+<footer><span>knot.kern</span><span id="stats"></span></footer>
+</main>
+<script>/*BUNDLE*/</script>
+</html>
