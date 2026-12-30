@@ -7,17 +7,16 @@ agree on an incorrect answer. This checks the selected tasks only.
 
 | Task | Kern median | Other program | Median |
 | --- | ---: | --- | ---: |
-| Sum column two across 100,000 rows | [kawk](../../examples/kawk/) 10.87 ms | awk | 55.39 ms |
-| Select IDs from 50,000 JSON records | [kq](../../examples/kq/) 9.03 ms | jq | 35.34 ms |
-| Print 885 numbered timeout lines, one worker | [krg](../../tools/krg/) 4.05 ms | ripgrep | 4.80 ms |
-| Sort 100,000 lines bytewise | [ksort](../../examples/ksort/) 38.11 ms | sort | 18.36 ms |
-| Inflate a 392,955-byte gzip stream | [kzip](../../examples/kzip/) 15.13 ms | gzip | 3.67 ms |
+| Sum column two across 100,000 rows | [kawk](../../examples/kawk/) 10.56 ms | awk | 54.09 ms |
+| Select IDs from 50,000 JSON records | [kq](../../examples/kq/) 9.00 ms | jq | 36.02 ms |
+| Print 885 numbered timeout lines, one worker | [krg](../../tools/krg/) 3.21 ms | ripgrep | 4.10 ms |
+| Sort 100,000 lines bytewise | [ksort](../../examples/ksort/) 12.48 ms | sort | 17.87 ms |
+| Inflate a 392,955-byte gzip stream | [kzip](../../examples/kzip/) 7.94 ms | gzip | 3.29 ms |
 
 [All commands, samples, input sizes and stdout digests](m4-pro.json).
 Local Apple M4 Pro, macOS arm64, Darwin 27.2.0, Clang 23.1.8, ripgrep
 16.0.0, jq 1.7.1-apple, awk 20200816, Apple gzip 487.40.2 and Apple sort
-2.3 (201). The base revision identifies the application sources. The
-benchmark driver was under development in the same working tree.
+2.3 (201). The base revision identifies the application sources and driver.
 These exploratory samples were taken on a working machine without load
 isolation. They do not establish a general language ranking.
 
@@ -33,7 +32,7 @@ timings come from a separate run with three executables.
 same release compiler. Times are median milliseconds from 12 rounds
 after two warmups, rotating launch order. The driver checks output
 after timing each command, including process startup and stdout capture.
-The five-application table above is the earlier run with the original code.
+The five-application table above uses a separate run with the updated code.
 
 | Input | Previous ksort | Updated ksort | sort |
 | --- | ---: | ---: | ---: |
@@ -58,11 +57,11 @@ and checks that both Kern builds produced byte-identical archives.
 | Input and operation | Previous kzip | Updated kzip | gzip |
 | --- | ---: | ---: | ---: |
 | Log, decompress | 14.75 | 8.70 | 4.13 |
-| Log, compress | 36.91 | 16.82 | 17.26 |
+| Log, compress | 36.91 | 16.83 | 17.26 |
 | Random bytes, decompress | 8.53 | 4.55 | 3.09 |
 | Random bytes, compress | 23.31 | 20.84 | 17.95 |
 | Repeated text, decompress | 13.69 | 7.15 | 4.41 |
-| Repeated text, compress | 17.02 | 12.45 | 11.98 |
+| Repeated text, compress | 17.03 | 12.45 | 11.98 |
 
 Archive sizes vary by encoder. The 3,188,805-byte log compressed to 389,712
 bytes with kzip and 392,955 with gzip. Three million bytes of repeated
