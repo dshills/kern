@@ -860,14 +860,22 @@ A read of moved or uninitialized storage, an invalid capture or an
 `out` argument that is already live marks the affected binding on that
 path. The checker can still diagnose the other arm and unrelated locals.
 It avoids deriving another move or initialization error from that binding
-at the join. A whole assignment or fresh `out` initialization starts a
-new lifetime. Other errors can still stop the current body.
+at the join. When the join itself finds inconsistent states, it reports
+each affected binding once and continues checking unrelated uses. Multiple
+diagnostics with the same file, start offset and code sort by message.
+A whole assignment or fresh `out` initialization starts a new lifetime.
+Other errors can still stop the current body.
+
+After a bad read of an `out` parameter, the checker still tracks field
+writes and intersects the initialized fields at joins. A successful return
+requires every field on every path, whichever branch appears first.
 
 The [flow tests](../tests/selfhost_flow_test.go) specify the ordered codes
 and byte spans for 768 combinations of starting state, actions and control
 flow. They cover `if`, `match`, two loop exits and a loop with a
-`continue`. The tests also compare a five-step edit sequence with fresh
-checks as individual errors are repaired.
+`continue`. Separate checks cover multiple bindings at a join, short-circuit
+evaluation, repeated continues, partial outputs and a five-step edit
+sequence compared with fresh checks as individual errors are repaired.
 
 During typing, record literals, match subjects and synchronization calls
 check for errors produced by that operation. A diagnostic in a previous

@@ -96,7 +96,8 @@ impl Diagnostic {
     func before(view self, b: view[Diagnostic]) -> bool {
         if !self.path.equals(b.path.as_view()) { return bytes_before(self.path.as_view(), b.path.as_view()) }
         if self.start != b.start { return self.start < b.start }
-        return bytes_before(self.code.as_view(), b.code.as_view())
+        if !self.code.equals(b.code.as_view()) { return bytes_before(self.code.as_view(), b.code.as_view()) }
+        return bytes_before(self.message.as_view(), b.message.as_view())
     }
     func prepare(edit self, cfg: view[Driver]) {
         self.path = display_name(cfg, self.path.as_view())

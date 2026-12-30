@@ -160,6 +160,7 @@ func (f *fn) checkReadable(st *flow, sym *resolve.Symbol, pos ast.Pos, path []pa
 		if len(path) >= 1 && path[0].kind == peField && vs.fields[path[0].name] {
 			return
 		}
+		vs.invalid = true
 		f.errorf("INIT_UNINITIALIZED_READ", pos, "%s is only partially initialized", sym.Name)
 	}
 }

@@ -126,7 +126,7 @@ func each(f: closure()) { f(); f() }
 	}
 }
 
-func checkFlowFindings(t *testing.T, src string, want []flowFinding) {
+func checkFlowFindings(t *testing.T, src string, want []flowFinding, names ...string) {
 	t.Helper()
 	_, write, run := selfhostJSONProject(t)
 	write("main.kern", src)
@@ -143,11 +143,83 @@ func checkFlowFindings(t *testing.T, src string, want []flowFinding) {
 				t.Fatalf("%s %s: got %d findings, want %d", engine, mode, len(ds), len(want))
 			}
 			for i, d := range ds {
+				if i < len(names) && !strings.HasPrefix(d.Message, names[i]+" ") {
+					t.Fatalf("%s %s diagnostic %d: expected binding %s, got %q", engine, mode, i, names[i], d.Message)
+				}
 				if d.File != "main.kern" || d.Code != want[i].code || d.Span != want[i].span {
 					t.Fatalf("%s %s diagnostic %d: %s at %+v, expected %+v on %q", engine, mode, i, d.Code, d.Span, want[i], src[want[i].span.Start:want[i].span.End])
 				}
 			}
 		}
+	}
+}
+
+// A join is the primary error for each inconsistent binding. Subsequent
+// reads should only diagnose independent failures, including new lifetimes.
+func TestSelfhostFlowJoinRecovery(t *testing.T) {
+	const prefix = `module demo
+func consume(v: own u64) -> bool { return true }
+func demo(b: bool, opt: Option[u64]) {
+    y := 2u64
+    x := 1u64
+    var z: u64
+    `
+	for _, tc := range []struct {
+		name, join, after, last string
+		code, later             diag.Code
+		names                   string
+	}{
+		{"if", "if b { drop(x) }", "print_u64(x)", "z", "OWN_CONDITIONAL_MOVE", "INIT_UNINITIALIZED_READ", "x"},
+		{"match", "match opt { Some(k) => { z = k }; None => {} }", "print_u64(z); drop(y)", "y", "INIT_CONDITIONAL", "OWN_USE_AFTER_MOVE", "z"},
+		{"short circuit", "ok := b || consume(move x)", "print_u64(x)", "z", "OWN_CONDITIONAL_MOVE", "INIT_UNINITIALIZED_READ", "x"},
+		{"break", "while true { if b { drop(x); break }; break }", "print_u64(x)", "z", "OWN_CONDITIONAL_MOVE", "INIT_UNINITIALIZED_READ", "x"},
+		{"back edge", "while b { drop(y); drop(x) }", "print_u64(x); print_u64(y)", "z", "OWN_CONDITIONAL_MOVE", "INIT_UNINITIALIZED_READ", "x y"},
+		{"continue and break", "while b { if b { drop(y); continue }; drop(x); break }", "print_u64(y); print_u64(x)", "z", "OWN_CONDITIONAL_MOVE", "INIT_UNINITIALIZED_READ", "x y"},
+		{"two continues", "while b { drop(x); if b { continue }; continue }", "print_u64(x)", "z", "OWN_CONDITIONAL_MOVE", "INIT_UNINITIALIZED_READ", "x"},
+		{"restored", "if b { drop(x) }", "x = 3u64; drop(x)", "x", "OWN_CONDITIONAL_MOVE", "OWN_USE_AFTER_MOVE", "x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := prefix + tc.join + "; " + tc.after + "; print_u64(" + tc.last + ")\n}\n"
+			// A short-circuit join belongs to the expression itself.
+			join := strings.TrimPrefix(tc.join, "ok := ")
+			end := len(prefix) + len(tc.join)
+			start := strings.LastIndex(src, tc.last+")")
+			names := strings.Fields(tc.names)
+			var want []flowFinding
+			for range names {
+				want = append(want, flowFinding{tc.code, diag.Span{Start: end - len(join), End: end}})
+			}
+			want = append(want, flowFinding{tc.later, diag.Span{Start: start, End: start + len(tc.last)}})
+			checkFlowFindings(t, src, want, append(names, tc.last)...)
+		})
+	}
+}
+
+// A failed read does not change which fields are initialized. Both arm
+// orders must retain the same outstanding obligation at the return.
+func TestSelfhostFlowOutputRecovery(t *testing.T) {
+	const prefix = `module demo
+struct Pair { a: u64; b: u64 }
+func demo(p: out Pair, b: bool) `
+	for _, tc := range []struct {
+		name, body string
+		incomplete bool
+	}{
+		{"complete after read", "print_u64(p.a); p.a = 1u64; p.b = 2u64", false},
+		{"partial read twice", "p.a = 1u64; print_u64(p.b); print_u64(p.b); p.b = 2u64", false},
+		{"left incomplete", "if b { print_u64(p.a) } else { p.a = 1u64 }; p.b = 2u64", true},
+		{"right incomplete", "if b { p.a = 1u64 } else { print_u64(p.a) }; p.b = 2u64", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := prefix + "{ " + tc.body + " }"
+			var want []flowFinding
+			if tc.incomplete {
+				want = append(want, flowFinding{"INIT_OUT_NOT_SET", diag.Span{Start: len(prefix), End: len(src)}})
+			}
+			at := strings.Index(src, "print_u64(") + len("print_u64(")
+			want = append(want, flowFinding{"INIT_UNINITIALIZED_READ", diag.Span{Start: at, End: at + len("p.a")}})
+			checkFlowFindings(t, src+"\n", want)
+		})
 	}
 }
 

@@ -89,7 +89,7 @@ impl Typing {
             yes := st.fork()
             self.flow_statement(f, b, yes, jumps, errors)
             self.flow_statement(f, f.ast.child(n, 2usize), st, jumps, errors)
-            st.merge(f, self.symbols.as_view(), n, yes, errors)
+            st.merge(f, self.symbols.as_view(), n, yes, errors, self.ownership_issues)
         } else if k == syntax.N_FOR || k == syntax.N_WHILE {
             self.flow_loop(f, n, st, errors)
         } else if k == syntax.N_BREAK || k == syntax.N_CONTINUE {
@@ -178,7 +178,7 @@ impl Typing {
                     edge.path.active.resize(st.active.len(), zero[Holding]())
                     edge.path.slots.resize(st.slots.len(), zero[Slot]())
                     self.flow_expr(f, cond, READ, edge.path, errors)
-                    st.back_edge(f, self.symbols.as_view(), n, edge.path, errors)
+                    st.back_edge(f, self.symbols.as_view(), n, edge.path, errors, self.ownership_issues)
                     st.merge_loans(edge.path)
                 }
             }
@@ -194,7 +194,7 @@ impl Typing {
         }
         if cond != 0usize && always_true(f, cond) { st.dead = true }
         for edge in jumps.as_view() {
-            if edge.stop { st.merge(f, self.symbols.as_view(), n, edge.path, errors) }
+            if edge.stop { st.merge(f, self.symbols.as_view(), n, edge.path, errors, self.ownership_issues) }
         }
     }
 
@@ -266,10 +266,10 @@ impl Typing {
             }
             if freeze { self.hold(f, branch, subject, subject, FREEZE, st.active.len(), errors) }
             self.flow_statement(f, f.ast.child(arm, 2usize), branch, jumps, errors)
-            joined.merge(f, self.symbols.as_view(), n, branch, errors)
+            joined.merge(f, self.symbols.as_view(), n, branch, errors, self.ownership_issues)
             i = i + 1usize
         }
         st.dead = true
-        st.merge(f, self.symbols.as_view(), n, joined, errors)
+        st.merge(f, self.symbols.as_view(), n, joined, errors, self.ownership_issues)
     }
 }

@@ -107,8 +107,8 @@ func New(code Code, file string, span Span, format string, args ...any) Diagnost
 	}
 }
 
-// Sort orders diagnostics by file, then start offset, then code, so output is
-// deterministic.
+// Sort orders diagnostics by file, start offset and code. Break ties by
+// message when several bindings fail at one join in map iteration order.
 func Sort(ds []Diagnostic) {
 	sort.SliceStable(ds, func(i, j int) bool {
 		a, b := ds[i], ds[j]
@@ -118,7 +118,10 @@ func Sort(ds []Diagnostic) {
 		if a.Span.Start != b.Span.Start {
 			return a.Span.Start < b.Span.Start
 		}
-		return a.Code < b.Code
+		if a.Code != b.Code {
+			return a.Code < b.Code
+		}
+		return a.Message < b.Message
 	})
 }
 

@@ -304,6 +304,7 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 			if f.allFieldsInit(root, vs) {
 				vs.st = stInit
 				vs.fields = nil
+				vs.invalid = false
 			}
 			f.finish(st, s)
 			return st
@@ -635,6 +636,7 @@ func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*fl
 				// iteration assumes are live, even if both states are partial.
 				for field := range v.fields {
 					if !bv.fields[field] {
+						out.vars[sym].invalid = true
 						f.errorf("OWN_CONDITIONAL_MOVE", pos, "%s must retain its initialized fields before the next iteration", sym.Name)
 						break
 					}
@@ -733,12 +735,15 @@ func (f *fn) join(states []*flow, pos ast.Pos) *flow {
 			if !ok {
 				continue
 			}
-			if v.invalid || w.invalid {
-				v.invalid = true
+			if sym.Conv == ast.ConvOut {
+				// Even after a failed read, successful exits still require
+				// the fields initialized on every incoming path.
+				out.vars[sym] = f.mergeOut(sym, v, w)
+				out.vars[sym].invalid = v.invalid || w.invalid
 				continue
 			}
-			if sym.Conv == ast.ConvOut {
-				out.vars[sym] = f.mergeOut(sym, v, w)
+			if v.invalid || w.invalid {
+				v.invalid = true
 				continue
 			}
 			if v.st == w.st {
@@ -750,10 +755,10 @@ func (f *fn) join(states []*flow, pos ast.Pos) *flow {
 			switch {
 			case v.st == stMoved && w.st == stInit || v.st == stInit && w.st == stMoved:
 				f.errorf("OWN_CONDITIONAL_MOVE", pos, "%s is moved on one path but not on another; add drop(%s) on the non-moving path", sym.Name, sym.Name)
-				out.vars[sym] = &varState{st: stMoved}
+				out.vars[sym] = &varState{st: stMoved, invalid: true}
 			case (v.st == stUninit || v.st == stPartial) && w.st == stInit || v.st == stInit && (w.st == stUninit || w.st == stPartial):
 				f.errorf("INIT_CONDITIONAL", pos, "%s is initialized on one path but not on another", sym.Name)
-				out.vars[sym] = &varState{st: stUninit}
+				out.vars[sym] = &varState{st: stUninit, invalid: true}
 			default:
 				out.vars[sym] = &varState{st: stUninit}
 			}

@@ -30,6 +30,19 @@ func TestNewPanicsOnUnregistered(t *testing.T) {
 	New("NOT_A_CODE", "f", Span{}, "x")
 }
 
+func TestSortSameJoin(t *testing.T) {
+	span := Span{Start: 12, End: 33}
+	ds := []Diagnostic{
+		New("OWN_CONDITIONAL_MOVE", "a.kern", span, "y is moved"),
+		New("OWN_CONDITIONAL_MOVE", "a.kern", span, "x is moved"),
+		New("INIT_CONDITIONAL", "a.kern", span, "z is initialized"),
+	}
+	Sort(ds)
+	if ds[0].Message != "z is initialized" || ds[1].Message != "x is moved" || ds[2].Message != "y is moved" {
+		t.Fatalf("expected code then message order at one join, got %v", ds)
+	}
+}
+
 func TestWriteAndSort(t *testing.T) {
 	ds := []Diagnostic{
 		New("ACC_CONFLICT", "b.kern", Span{Start: 5, End: 6}, "b"),

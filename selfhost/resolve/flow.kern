@@ -120,7 +120,10 @@ impl Flow {
             i = i + 1usize
         }
         with root := self.slots.at(at) {
-            if ready { root.state = LIVE } else { root.state = PARTIAL }
+            if ready {
+                root.state = LIVE
+                root.invalid = false
+            } else { root.state = PARTIAL }
         }
     }
 
@@ -148,7 +151,7 @@ impl Flow {
     // The caller retains just the common lexical prefix. A return or
     // trap contributes no state to a join. For out parameters intersect
     // the initialized fields and check completeness at successful exits.
-    func merge(edit self, f: view[Unit], symbols: view[]SymbolType, site: usize, other: view[Flow], errors: edit[Diagnostics]) {
+    func merge(edit self, f: view[Unit], symbols: view[]SymbolType, site: usize, other: view[Flow], errors: view[Diagnostics], issues: edit[Diagnostics]) {
         // An error stops the walk before later statements (including
         // returns) run. That incomplete path cannot contribute to a join.
         if other.dead || errors.len() != 0usize { return }
@@ -171,11 +174,12 @@ impl Flow {
                     s.invalid = true
                 } else if a != b {
                     if a == LIVE || b == LIVE {
+                        s.invalid = true
                         if a == MOVED || b == MOVED {
-                            f.variable_error(site, symbols[s.id].node, "OWN_CONDITIONAL_MOVE", "is moved on only one path", errors)
+                            f.variable_error(site, symbols[s.id].node, "OWN_CONDITIONAL_MOVE", "is moved on only one path", issues)
                             s.state = MOVED
                         } else {
-                            f.variable_error(site, symbols[s.id].node, "INIT_CONDITIONAL", "is initialized on only one path", errors)
+                            f.variable_error(site, symbols[s.id].node, "INIT_CONDITIONAL", "is initialized on only one path", issues)
                             s.state = UNINIT
                         }
                     } else {
@@ -188,17 +192,22 @@ impl Flow {
         self.dead = false
     }
 
-    func back_edge(view self, f: view[Unit], symbols: view[]SymbolType, site: usize, path: view[Flow], errors: edit[Diagnostics]) {
+    func back_edge(edit self, f: view[Unit], symbols: view[]SymbolType, site: usize, path: view[Flow], errors: view[Diagnostics], issues: edit[Diagnostics]) {
         if path.dead || errors.len() != 0usize { return }
         i := 0usize
+        root := 0usize
         while i < self.slots.len() {
             s := self.slots.as_view()[i]
+            if s.field == 0usize { root = i }
             // A failed forwarded out call can replace one partial set
             // with another. Every field assumed live at entry must survive.
             target := path.slots.as_view()[i]
-            if !s.invalid && !target.invalid && (s.field == 0usize || s.state == LIVE) && target.state != s.state {
-                f.variable_error(site, symbols[s.id].node, "OWN_CONDITIONAL_MOVE", "must be restored before the next iteration", errors)
-                return
+            if (s.field == 0usize || s.state == LIVE) && target.state != s.state &&
+                !self.slots.as_view()[root].invalid && !path.slots.as_view()[root].invalid {
+                // One conflict per binding, even with several lost fields
+                // or several continues. Keep checking unrelated bindings.
+                f.variable_error(site, symbols[s.id].node, "OWN_CONDITIONAL_MOVE", "must be restored before the next iteration", issues)
+                self.invalidate(root)
             }
             i = i + 1usize
         }

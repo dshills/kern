@@ -98,7 +98,10 @@ impl Typing {
                 if errors.len() != 0usize { return }
             }
             slot := st.slots.as_view()[at]
-            if slot.invalid && (mode != STORE || first != 0usize) { return }
+            // A failed read cannot cancel the obligation to initialize
+            // out fields. A later store may complete the output.
+            field_store := field != 0usize && first == n && field <= self.members.len()
+            if slot.invalid && (mode != STORE || (first != 0usize && !field_store)) { return }
             consuming := mode == CONSUME || ((mode == VALUE || mode == TRY_CALL) && self.move_only(self.fact(n)))
             if self.overlaps_live(f, st, id, n, consuming || mode == STORE, st.active.len()) {
                 if consuming && first == 0usize {
@@ -115,7 +118,7 @@ impl Typing {
                 } else if slot.state == MOVED {
                     f.error(n, "OWN_USE_AFTER_MOVE", "cannot assign a field of a moved variable", errors)
                 } else if slot.state != LIVE {
-                    if field != 0usize && first == n && field <= self.members.len() {
+                    if field_store {
                         st.set_field(at, field)
                     } else {
                         f.error(n, "INIT_FIELD_OF_UNINITIALIZED", "initialize the whole variable before assigning a field", errors)
@@ -344,7 +347,7 @@ impl Typing {
             self.flow_expr(f, a, VALUE, st, errors)
             right := st.fork()
             self.flow_expr(f, b, VALUE, right, errors)
-            st.merge(f, self.symbols.as_view(), n, right, errors)
+            st.merge(f, self.symbols.as_view(), n, right, errors, self.ownership_issues)
         } else if k == syntax.N_CLOSURE {
             self.flow_closure(f, n, st.active.len(), false, st, errors)
         } else if k == syntax.N_STRUCTLIT {
