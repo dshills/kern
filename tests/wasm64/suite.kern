@@ -1,0 +1,76 @@
+// Core Wasm conformance cases. Compile with a 65536-byte usable stack.
+module suite
+
+struct Mark nocopy { address: RawPtr[u32] }
+
+contract { requires "p addresses a writable counter" }
+func count(p: RawPtr[u32]) {
+    unsafe { ptr_store(p, ptr_load(p) + 1u32) }
+}
+
+impl Mark {
+    destructor(edit self) { count(self.address) }
+}
+
+func apply(f: closure(i32) -> i32, n: i32) -> i32 { return f(n) }
+
+// Both the early return via a closure and the ordinary exit destroy the marks.
+extern "C" func run(p: RawPtr[u32], x: i32) -> i32 {
+    marks := [Mark { address: p }, Mark { address: p }]
+    a := [x, 2i32]
+    b := [40i32, 2i32]
+    if a == b { return apply(|k| x + k, 2i32) }
+    return 0i32
+}
+
+// Force live indexed storage even under optimization.
+extern "C" func frame(i: usize, j: usize) -> u32 {
+    var bytes: [131072]u8 = zero()
+    bytes[i] = 7u8
+    return u32(bytes[j])
+}
+
+extern "C" func recurse(n: u32, i: usize) -> u64 {
+    var bytes: [4096]u8 = zero()
+    bytes[1usize] = 1u8
+    bytes[usize(n) + 2usize] = 3u8
+    if n == 0u32 { return u64(bytes[i]) }
+    return recurse(n - 1u32, i) + u64(bytes[i])
+}
+
+struct Packed packed { tag: u8; bits: u64 }
+struct Record { slot: Option[u64]; pointers: [2]RawPtr[u8]; value: Packed }
+
+contract { requires "p addresses an aligned 48-byte output buffer" }
+func write_record(p: RawPtr[u8], bits: u64) {
+    unsafe {
+        ptr_store(ptr_cast[Record, u8](p), Record {
+            slot: Some(bits), pointers: [p, ptr_offset(p, 1isize)],
+            value: Packed { tag: 9u8, bits: bits }
+        })
+    }
+}
+
+extern "C" func layout_record(p: RawPtr[u8], bits: u64) -> usize {
+    write_record(p, bits)
+    return size_of[Record]()
+}
+
+contract { requires "src and dst provide n readable and writable bytes, respectively" }
+func move_bytes(dst: RawPtr[u8], src: RawPtr[u8], n: usize) {
+    unsafe { ptr_copy(dst, src, n) }
+}
+
+extern "C" func shift_bytes(dst: RawPtr[u8], src: RawPtr[u8], n: usize) {
+    move_bytes(dst, src, n)
+}
+
+extern "C" func choice(i: usize) -> i32 {
+    values := [42i32, 43i32]
+    return values[i]
+}
+
+extern "C" func times(x: i64, y: i64) -> i64 { return x * y }
+extern "C" func product(x: u64, y: u64) -> u64 { return x * y }
+extern "C" func modulo(x: f64, y: f64) -> f64 { return x % y }
+extern "C" func modulo32(x: f32, y: f32) -> f32 { return x % y }

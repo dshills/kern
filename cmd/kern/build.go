@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/dshills/kern/compiler/backend/native"
+	"github.com/dshills/kern/compiler/backend/wasm"
 	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/project"
 )
@@ -23,6 +24,11 @@ func buildCommand(args []string, stdout, stderr io.Writer) int {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
+		case a == "--":
+			rest = append(rest, args[i:]...)
+			i = len(args)
+		case a == "--emit-llvm=" || a == "--target=":
+			return fail(stdout, "CLI_INVALID_FLAGS", "%s requires a value", a)
 		case a == "-o" && i+1 < len(args):
 			out = args[i+1]
 			i++
@@ -51,17 +57,13 @@ func buildCommand(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stdout, "CLI_INVALID_FLAGS", "%v", err)
 	}
-	if cfg.Library() {
-		return fail(stdout, "CLI_INVALID_FLAGS", "wasm64 requires the library backend")
-	}
+
 	bo.applyManifest(pr.Manifest)
 	if bo.TestHooks && bo.Opt == "release" {
 		return fail(stdout, "CLI_INVALID_FLAGS", "--test-hooks requires --opt debug")
 	}
+	opts.Triple = cfg.Triple
 	if m := pr.Manifest; m != nil {
-		if opts.Triple == "" && m.Target != nil {
-			opts.Triple = *m.Target
-		}
 		if out == "" && m.Output != nil {
 			out = filepath.Join(pr.Root, filepath.FromSlash(*m.Output))
 		}
@@ -111,6 +113,13 @@ func buildCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	srcs := pr.Files
 	req := Request{SchemaVersion: diag.SchemaVersion, Command: "build", Files: pr.Names()}
+	if cfg.Library() {
+		if opts.ObjectCache != "" {
+			return fail(stdout, "CLI_INVALID_FLAGS", "--cache is unavailable for wasm64 builds")
+		}
+		req.Target = cfg.Triple
+		return wasmCommand(req, diag.SchemaVersion, pr, cfg, wasm.Options{Opt: opts.Opt, Out: out, EmitLLVM: opts.EmitLLVM}, stdout, stderr)
+	}
 	// budgets first, at the build's level and target, so that a program
 	// over its budget writes no output (spec §7.6); a program without a
 	// budget block goes straight to the build

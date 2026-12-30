@@ -1,0 +1,31 @@
+// Independently execute the same Kern functions and expected values under
+// the native backend. The Wasm hosts check the layout bytes and traps too.
+module suite
+
+contract { requires "free the 64-byte allocation exactly once with the same alignment" }
+func main() -> i32 {
+    if times(-3i64, 14i64) != -42i64 { return 1i32 }
+    if product(4294967295u64, 4294967297u64) != 18446744073709551615u64 { return 2i32 }
+    if modulo(-3.125f64, 2.0f64) != -1.125f64 { return 3i32 }
+    if modulo32(3.125f32, 2.0f32) != 1.125f32 { return 4i32 }
+    if choice(0usize) != 42i32 || choice(1usize) != 43i32 { return 5i32 }
+    if recurse(2u32, 1usize) != 3u64 { return 6i32 }
+
+    alloc := SystemAllocator.new()
+    unsafe {
+        match alloc.alloc(64usize, 8usize) {
+            Err(e) => { return 7i32 }
+            Ok(p) => {
+                counter := ptr_cast[u32, u8](p)
+                ptr_store(counter, 0u32)
+                a := run(counter, 40i32)
+                b := run(counter, 41i32)
+                n := ptr_load(counter)
+                size := layout_record(p, 42u64)
+                alloc.free(p, 64usize, 8usize)
+                if a != 42i32 || b != 0i32 || n != 4u32 || size != 48usize { return 8i32 }
+            }
+        }
+    }
+    return 0i32
+}

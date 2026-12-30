@@ -186,8 +186,8 @@ func parseRunArgs(args []string) (BuildOptions, []string, []string, error) {
 				}
 				opts.Opt, opts.optSet = v, true
 			case "--env":
-				if v != "hosted" && v != "freestanding" {
-					return opts, nil, nil, fmt.Errorf("--env must be hosted or freestanding")
+				if v != "hosted" && v != "freestanding" && v != "wasm" {
+					return opts, nil, nil, fmt.Errorf("--env must be hosted, freestanding or wasm")
 				}
 				opts.Env, opts.envSet = v, true
 			case "--stack-bytes":
@@ -226,6 +226,9 @@ func runProgram(args []string, stdout, stderr io.Writer) int {
 	pr, ok := load(named, stdout)
 	if !ok {
 		return 2
+	}
+	if opts.Env == "wasm" || wasmProject(pr.Manifest) {
+		return fail(stdout, "CLI_INVALID_FLAGS", wasmHostHint)
 	}
 	opts.applyManifest(pr.Manifest)
 	if opts.TestHooks && opts.Opt == "release" {
@@ -296,7 +299,7 @@ func runProgram(args []string, stdout, stderr io.Writer) int {
 
 // emitIR implements the emit-ir machine command.
 func emitIR(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
-	mod, ds, err := Build(srcs, optLevel)
+	_, mod, ds, err := showProgram(srcs, optLevel, req.Target)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}

@@ -18,7 +18,7 @@ with LLVM and LLD 23.1.8 on macOS arm64.
 
 | Observation | Consequence |
 |---|---|
-| The [driver](../../tools/kern-wasm/main.go) built the [packet parser](../../examples/packet_parser/parser.kern) and an adapter into 358 bytes. Node and Chrome returned 42. | Keep the original parser as an acceptance fixture. Record size changes from stack checks and ABI metadata. Use the measured 358 bytes as a baseline. |
+| The prototype driver (commit `f1ca14d`) built the [packet parser](../../examples/packet_parser/parser.kern) and an adapter into 358 bytes. Node and Chrome returned 42. | Keep the original parser as an acceptance fixture. Record size changes from stack checks and ABI metadata. Use the measured 358 bytes as a baseline. |
 | Hosted function prefixes produced assembler errors. Freestanding emission bypassed them. | Give Wasm its own emitter settings. Neither the hosted fault handler nor bare-metal startup belongs in a module. |
 | A pointer-bearing struct had tag offset 4 on wasm32 and 8 on wasm64. | Require direct inspection of memory as well as layout reports. |
 | Dynamic checked `i64` and `u64` products requested `__multi3`. Dynamic `f64` remainder requested `fmod`. Both failed to link. | Qualify generated helpers before treating general numeric code as supported. |

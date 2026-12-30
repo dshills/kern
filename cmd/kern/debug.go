@@ -11,6 +11,7 @@ import (
 
 	"github.com/dshills/kern/compiler/backend/native"
 	"github.com/dshills/kern/compiler/diag"
+	"github.com/dshills/kern/compiler/project"
 	"github.com/dshills/kern/compiler/source"
 )
 
@@ -29,6 +30,10 @@ func debugCommand(args []string, stdout, stderr io.Writer) int {
 	opts, files, prog, err := parseRunArgs(args)
 	if err != nil {
 		return fail(stdout, "CLI_INVALID_FLAGS", "%v", err)
+	}
+	cwd, _ := os.Getwd()
+	if opts.Env == "wasm" || wasmProject(project.Entries(cwd, files).Manifest) {
+		return fail(stdout, "CLI_INVALID_FLAGS", wasmHostHint)
 	}
 	if len(files) == 0 {
 		return fail(stdout, "API_NO_FILES", "debug names no files")

@@ -430,11 +430,15 @@ func (s *devSession) execute(pr project.Result, r *devResult) ([]diag.Diagnostic
 		bo.Opt = s.opt
 	}
 	bo.applyManifest(pr.Manifest)
-	target := ""
-	if pr.Manifest != nil && pr.Manifest.Target != nil {
-		target = *pr.Manifest.Target
+	selection, selErr := bo.buildTarget("", pr.Manifest, nil)
+	if selErr != nil {
+		return []diag.Diagnostic{diag.New("CLI_INVALID_FLAGS", "", diag.Span{}, "%v", selErr)}, nil
 	}
-	cfg := incremental.Config{Opt: bo.Opt, Env: bo.Env, Target: target}
+	if selection.Library() && r.Action != "check" {
+		return []diag.Diagnostic{diag.New("CLI_INVALID_FLAGS", "", diag.Span{}, wasmHostHint)}, nil
+	}
+	target := selection.Triple
+	cfg := incremental.Config{Opt: bo.Opt, Env: selection.Env, Target: target}
 	if cfg.Target == "" {
 		cfg.Target = native.HostTriple()
 	}

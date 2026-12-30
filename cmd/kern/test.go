@@ -116,6 +116,9 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 	if len(pr.Diags) > 0 {
 		return endWith(human, diag.SchemaVersion, pr.Diags, stdout)
 	}
+	if wasmProject(pr.Manifest) {
+		return fail(stdout, "CLI_INVALID_FLAGS", wasmHostHint)
+	}
 	if m := pr.Manifest; m != nil && m.Env != nil && *m.Env == "freestanding" {
 		return fail(stdout, "CLI_INVALID_FLAGS", "kern test runs hosted only, and %s sets env freestanding", project.ManifestName)
 	}

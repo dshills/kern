@@ -1,8 +1,8 @@
 # WebAssembly Memory64 libraries in Kern
 
-**Version 0.1 · Proposed · 2026-12-30**
+**Version 0.1 · Implemented · 2026-12-30**
 
-**Implementation** [PLAN.md](PLAN.md) · **Evidence** [Experimental driver](../../tools/kern-wasm/README.md)
+**Implementation** [PLAN.md](PLAN.md) · **Evidence** [Packet demo](../../examples/wasm64/README.md)
 
 ## 1. Goals
 
@@ -16,8 +16,7 @@ The first supported target is **`wasm64-unknown-unknown`**, abbreviated
 `wasm64`. It produces a core WebAssembly module with one unshared 64-bit
 linear memory (Memory64). V1 covers synchronous computation, including
 Kern's existing packet parser. It adds no source syntax. The requirements
-below define the proposed behavior of the shipping compiler. Today only
-the standalone experiment exists.
+below define the behavior of the Go reference compiler.
 
 ```kern
 module math
@@ -76,7 +75,7 @@ host imports, a built-in allocator, shared memory, threads, browser APIs,
 native debugging, a Wasm test runner, the self-hosted compiler and wasm32
 are separate work. There is no fallback to a different address width.
 The experiment found that Kern reported 16 bytes for
-[`Slot`](../../tools/kern-wasm/testdata/slot.kern) on both targets while
+[`Slot`](../../tests/wasm64/slot.kern) on both targets while
 LLVM stored the tag at byte 4 on wasm32 and byte 8 on wasm64. A wasm32
 port needs target-dependent layout throughout the compiler.
 
@@ -318,7 +317,7 @@ Zero offsets together denote no span. Preserve call-site attribution
 through standard library calls and inlining. Thread ID is implicitly
 zero. The host reports raw offsets even if source lines are unavailable.
 
-**Proposed clarification to language §6 and ADR-006.** Kern checks its
+**Implemented clarification to language §6 and ADR-006.** Kern checks its
 linear stack. The engine also limits its own call stack and resources.
 Engine exhaustion sometimes stops execution before a Kern instruction runs.
 Classify that as an external execution failure, retire the instance and
@@ -348,7 +347,7 @@ exits. Keep successful build output silent and existing exit statuses.
 
 ### R11. Stable failures
 
-Register the following codes. New language diagnostics share proposed
+Register the following codes. New language diagnostics share
 Rule 6.11, the Wasm library environment. New driver diagnostics share
 Rule P.6. Keep the current wire shape and version negotiation. User,
 configuration and tool installation errors exit 2. Compiler invariant

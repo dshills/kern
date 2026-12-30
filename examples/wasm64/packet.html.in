@@ -30,20 +30,17 @@
   <section aria-live="polite"><small>packet_sum(pointer, length)</small><output id="result">—</output><span id="detail"></span></section>
   <footer><span>examples/packet_parser/parser.kern</span><span>wasm64</span></footer>
 </main>
-<script>
+<script type="module">
+HOST_SOURCE
 const hex = document.getElementById('hex');
 const result = document.getElementById('result');
 const detail = document.getElementById('detail');
 const statusLine = document.getElementById('status');
 try {
   const bytes = Uint8Array.from(atob('WASM_BASE64'), c => c.charCodeAt(0));
-  const mod = new WebAssembly.Module(bytes);
-  const {memory, packet_sum} = new WebAssembly.Instance(mod, {env: {
-    kern_trap(kind, start, end) { throw Error(`Kern trap ${kind} at bytes ${start}..${end}`); }
-  }}).exports;
-  const base = memory.buffer.byteLength;
-  memory.grow(1n);
-  const buf = new Uint8Array(memory.buffer, base);
+  const lib = openLibrary(bytes, {packet_sum: ['usize', 'u32']});
+  const base = lib.reserve(65541);
+  const buf = lib.view(base, 65541);
   statusLine.textContent = `Ready · ${bytes.length} bytes`;
   function parse() {
     const text = hex.value.replace(/\s/g, '');
@@ -55,11 +52,12 @@ try {
     const n = text.length / 2;
     for (let i=0; i<n; i++) buf[i] = parseInt(text.slice(i*2, i*2+2), 16);
     try {
-      const sum = packet_sum(BigInt(base), n);
+      const sum = lib.call('packet_sum', base, n);
       result.textContent = sum === -1n ? 'Short header' : sum === -2n ? 'Truncated payload' : `Payload sum = ${sum}`;
       detail.textContent = `${n} bytes received · returned ${sum}`;
     } catch (err) {
-      result.textContent = 'Module trapped';
+      statusLine.textContent = 'Instance retired';
+      result.textContent = 'Module trapped. Reload to restart.';
       detail.textContent = err.message;
     }
   }

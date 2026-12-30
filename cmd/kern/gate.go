@@ -13,6 +13,7 @@ import (
 	"github.com/dshills/kern/compiler/backend/native"
 	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/project"
+	"github.com/dshills/kern/compiler/target"
 )
 
 // baselineName is the cost gate's record beside a project's kern.mod.
@@ -84,9 +85,12 @@ func runGate(args []string, deps gateDeps, stdout, stderr io.Writer) int {
 	g := &gateRun{deps: deps, stdout: stdout, stderr: stderr}
 	update := false
 	optLevel := ""
+	var triple string
 	var roots, files []string
 	for _, a := range args {
 		switch {
+		case strings.HasPrefix(a, "--target="):
+			triple = strings.TrimPrefix(a, "--target=")
 		case a == "--human":
 			g.human = true
 		case a == "--update":
@@ -130,9 +134,16 @@ func runGate(args []string, deps gateDeps, stdout, stderr io.Writer) int {
 	if g.baseline == "" {
 		g.baseline = filepath.Join(g.pr.Root, baselineName)
 	}
-	g.req = Request{SchemaVersion: diag.SchemaVersion, Command: "gate", Files: g.pr.Names()}
+	selection, err := target.Resolve(triple, "", 0, g.pr.Manifest)
+	if err != nil {
+		return fail(stdout, "CLI_INVALID_FLAGS", "%v", err)
+	}
+	if selection.Triple == "" {
+		selection.Triple = native.HostTriple()
+	}
+	g.req = Request{Target: selection.Triple, SchemaVersion: diag.SchemaVersion, Command: "gate", Files: g.pr.Names()}
 	// the program first: its errors, and nothing about the baseline
-	plain, ds, err := buildReach(g.pr.Files, "debug")
+	plain, ds, err := buildReach(g.pr.Files, "debug", g.req.Target)
 	if err != nil {
 		return internal(g.req, diag.SchemaVersion, err, stdout, stderr)
 	}
@@ -217,7 +228,7 @@ func (g *gateRun) evaluate(plain *reachProgram, level string, names []string) (*
 	if level != "debug" {
 		var ds []diag.Diagnostic
 		var err error
-		p, ds, err = buildReach(g.pr.Files, level)
+		p, ds, err = buildReach(g.pr.Files, level, g.req.Target)
 		if err != nil {
 			return nil, internal(g.req, diag.SchemaVersion, err, g.stdout, g.stderr)
 		}
@@ -229,7 +240,7 @@ func (g *gateRun) evaluate(plain *reachProgram, level string, names []string) (*
 	if len(ds) > 0 {
 		return nil, g.fail(ds)
 	}
-	shown := p.cs.ShowReach(reaches, p.show, native.HostTriple(), g.pr.Files)
+	shown := p.cs.ShowReach(reaches, p.show, g.req.Target, g.pr.Files)
 	return &shown, 0
 }
 

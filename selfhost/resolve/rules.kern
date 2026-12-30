@@ -78,5 +78,11 @@ func rule_for(code: view[]u8) -> str.String {
     if str.equal(code, "TYPE_TOO_MANY_VARIANTS") { return str.String.from("4.1.5") }
     if str.equal(code, "UNSAFE_MISSING_CONTRACT") { return str.String.from("6.4") }
     if str.equal(code, "UNSAFE_OP_OUTSIDE_UNSAFE") { return str.String.from("6.4") }
+    if str.equal(code, "WASM_ABI") { return str.String.from("6.11") }
+    if str.equal(code, "WASM_ENTRY") { return str.String.from("6.11") }
+    if str.equal(code, "WASM_OUTPUT") { return str.String.from("P.6") }
+    if str.equal(code, "WASM_SYMBOL") { return str.String.from("6.11") }
+    if str.equal(code, "WASM_TOOLCHAIN") { return str.String.from("P.6") }
+    if str.equal(code, "WASM_UNAVAILABLE") { return str.String.from("6.11") }
     return str.String.new()
 }

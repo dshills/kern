@@ -17,15 +17,16 @@ import (
 	"strings"
 
 	"github.com/dshills/kern/compiler/backend/native"
-	"github.com/dshills/kern/compiler/heapfloor"
-
+	"github.com/dshills/kern/compiler/backend/wasm"
 	"github.com/dshills/kern/compiler/check"
 	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/format"
+	"github.com/dshills/kern/compiler/heapfloor"
 	"github.com/dshills/kern/compiler/incremental"
 	"github.com/dshills/kern/compiler/project"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/source"
+	"github.com/dshills/kern/compiler/target"
 	"github.com/dshills/kern/compiler/testrun"
 )
 
@@ -54,7 +55,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  dev                   watch, check and run interpreter tests (dev --help)")
 	_, _ = fmt.Fprintln(w, "  format                canonical source formatting (-w/--write updates files in place)")
 	_, _ = fmt.Fprintln(w, "  run                   execute in the reference interpreter")
-	_, _ = fmt.Fprintln(w, "  build                 compile to a native executable or freestanding image")
+	_, _ = fmt.Fprintln(w, "  build                 compile a native executable, board image or --target=wasm64 library")
 	_, _ = fmt.Fprintln(w, "    --cache=DIR         reuse unchanged hosted LLVM objects in a private directory")
 	_, _ = fmt.Fprintln(w, "  test                  run test_* functions across interpreter and native builds")
 	_, _ = fmt.Fprintln(w, "    --fuzz              use interpreter coverage to guide property inputs")
@@ -63,7 +64,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  debug                 build with DWARF info and launch lldb with kern-own")
 	_, _ = fmt.Fprintln(w, "  lsp                   run the language server on stdin/stdout")
 	_, _ = fmt.Fprintln(w, "  version               print compiler version and supported schema versions")
-	_, _ = fmt.Fprintln(w, "  emit-ir, emit-asm     emit semantic IR or LLVM IR")
+	_, _ = fmt.Fprintln(w, "  emit-ir, emit-asm     emit semantic IR or target assembly")
 	_, _ = fmt.Fprintln(w, "  explain-ownership     show ownership state, drop points and accesses for a span or --line=N")
 	_, _ = fmt.Fprintln(w, "  show-layout, show-copies, show-allocations, show-bounds-checks, show-effects, show-reach")
 	_, _ = fmt.Fprintln(w, "  apply-structured-edit apply a machine-API semantic edit")
@@ -90,6 +91,16 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if cmd == "--version" {
 		return dashVersion(args[1:], stdout)
+	}
+	if cmd == "run" || cmd == "test" || cmd == "debug" || cmd == "dev" {
+		for _, arg := range args[1:] {
+			if arg == "--" {
+				break
+			}
+			if arg == "--env=wasm" || arg == "--target=wasm64" || arg == "--target="+target.Wasm64 {
+				return fail(stdout, "CLI_INVALID_FLAGS", wasmHostHint)
+			}
+		}
 	}
 	if cmd == "run" {
 		return runProgram(args[1:], stdout, stderr)
@@ -160,8 +171,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		if strings.HasPrefix(a, "--opt=") || strings.HasPrefix(a, "--env=") {
 			k, v, _ := strings.Cut(a, "=")
-			if (k == "--opt" && v != "debug" && v != "release") || (k == "--env" && v != "hosted" && v != "freestanding") {
-				return fail(stdout, "CLI_INVALID_FLAGS", "%s must be %s", k, map[string]string{"--opt": "debug or release", "--env": "hosted or freestanding"}[k])
+			if (k == "--opt" && v != "debug" && v != "release") || (k == "--env" && v != "hosted" && v != "freestanding" && v != "wasm") {
+				return fail(stdout, "CLI_INVALID_FLAGS", "%s must be %s", k, map[string]string{"--opt": "debug or release", "--env": "hosted, freestanding or wasm"}[k])
 			}
 			if k == "--opt" {
 				cfg.Opt, optSet = v, true
@@ -223,6 +234,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return failAt(stdout, wire, "API_MALFORMED_REQUEST", "show-reach needs at least one root (`roots` in the request, or --root=NAME)")
 		}
 	}
+	cliTarget, req.Target = target.Canonical(cliTarget), target.Canonical(req.Target)
 	if cliTarget != "" && req.Target != "" && cliTarget != req.Target {
 		return failAt(stdout, wire, "API_TARGET_CONFLICT", "CLI --target %s differs from the request target %s", cliTarget, req.Target)
 	}
@@ -250,19 +262,24 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(pr.Diags) > 0 {
 		return endWith(human, wire, pr.Diags, stdout)
 	}
-	if m := pr.Manifest; m != nil {
-		if cliTarget == "" && req.Target == "" && m.Target != nil {
-			req.Target = *m.Target
-		}
-		if !optSet && m.Opt != nil {
-			cfg.Opt = *m.Opt
-		}
-		if !envSet && m.Env != nil {
-			cfg.Env = *m.Env
-		}
+	if m := pr.Manifest; m != nil && !optSet && m.Opt != nil {
+		cfg.Opt = *m.Opt
 	}
 	if cliTarget != "" {
 		req.Target = cliTarget
+	}
+	env := ""
+	if envSet {
+		env = cfg.Env
+	}
+	selected, err := target.Resolve(req.Target, env, 0, pr.Manifest)
+	if err != nil {
+		return failAt(stdout, wire, "CLI_INVALID_FLAGS", "%v", err)
+	}
+	req.Target, cfg.Env = selected.Triple, selected.Env
+	if selected.Library() && cmd == "emit-asm" {
+		req.Files = pr.Names()
+		return wasmCommand(req, wire, pr, selected, wasm.Options{Opt: cfg.Opt}, stdout, stderr)
 	}
 	givenTarget := req.Target // a freestanding check builds for it, else the bare-metal default
 	if req.Target == "" {
@@ -345,6 +362,10 @@ func checkExtras(srcs []*source.File, ds []diag.Diagnostic, cfg incremental.Conf
 	if tds := testrun.StaticDiags(srcs); len(tds) > 0 {
 		ds = append(ds, tds...)
 		diag.Sort(ds)
+	}
+	if len(ds) == 0 && cfg.Target == target.Wasm64 {
+		_, _, ds, err := prepareWasm(project.Result{Files: srcs, Manifest: deps.manifest, Entry: deps.entryCount}, cfg.Opt)
+		return ds, err
 	}
 	if len(ds) == 0 {
 		bds, err := budgetDiags(srcs, cfg.Opt, cfg.Target, deps.budget)

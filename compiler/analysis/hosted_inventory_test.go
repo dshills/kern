@@ -62,7 +62,12 @@ func corpusUnits(t *testing.T) [][]string {
 			units = append(units, files)
 		} else {
 			for _, f := range files {
-				units = append(units, []string{f})
+				unit := []string{f}
+				// The Wasm adapter extends the original packet_parser module.
+				if f == filepath.Join(root, "examples/wasm64/src/packet.kern") {
+					unit = append(unit, filepath.Join(root, "examples/packet_parser/parser.kern"))
+				}
+				units = append(units, unit)
 			}
 		}
 	}

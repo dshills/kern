@@ -10,7 +10,6 @@ import (
 	"github.com/dshills/kern/compiler/edit"
 	"github.com/dshills/kern/compiler/format"
 	"github.com/dshills/kern/compiler/ir"
-	"github.com/dshills/kern/compiler/opt"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/source"
 )
@@ -48,14 +47,14 @@ type reachProgram struct {
 
 // buildReach builds srcs for the reach analysis at a level. Diagnostics
 // are the program's own errors.
-func buildReach(srcs []*source.File, level string) (*reachProgram, []diag.Diagnostic, error) {
-	prog, plain, ds, err := buildProg(srcs, "debug", opt.OptionsFor("debug"))
+func buildReach(srcs []*source.File, level, triple string) (*reachProgram, []diag.Diagnostic, error) {
+	prog, plain, ds, err := showProgram(srcs, "debug", triple)
 	if err != nil || len(ds) > 0 {
 		return nil, ds, err
 	}
 	show := plain
 	if level != "debug" {
-		show, ds, err = Build(srcs, level)
+		_, show, ds, err = showProgram(srcs, level, triple)
 		if err != nil || len(ds) > 0 {
 			return nil, ds, err
 		}
@@ -83,7 +82,7 @@ func (p *reachProgram) reaches(file string, roots []string) ([]*analysis.Reach, 
 // later one only when the earlier found nothing: the request's (no
 // roots), the program's, the roots'.
 func showReach(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
-	p, ds, err := buildReach(srcs, optLevel)
+	p, ds, err := buildReach(srcs, optLevel, req.Target)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}
@@ -136,7 +135,7 @@ func resolveChecked(srcs []*source.File, optLevel string) (prog *resolve.Program
 }
 
 func showCopies(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
-	mod, ds, err := Build(srcs, optLevel)
+	_, mod, ds, err := showProgram(srcs, optLevel, req.Target)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}
@@ -147,7 +146,7 @@ func showCopies(req Request, wire, optLevel string, srcs []*source.File, stdout,
 }
 
 func showAllocations(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
-	mod, ds, err := Build(srcs, optLevel)
+	_, mod, ds, err := showProgram(srcs, optLevel, req.Target)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}
@@ -167,7 +166,7 @@ func showBoundsChecks(req Request, wire, optLevel string, srcs []*source.File, s
 // classifies (R5).
 func showBoundsChecksWith(classify analysis.Classifier, req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
 	if diag.Before05(wire) {
-		mod, ds, err := Build(srcs, optLevel)
+		_, mod, ds, err := showProgram(srcs, optLevel, req.Target)
 		if err != nil {
 			return internal(req, wire, err, stdout, stderr)
 		}
@@ -176,7 +175,7 @@ func showBoundsChecksWith(classify analysis.Classifier, req Request, wire, optLe
 		}
 		return respond(stdout, wire, analysis.BoundsChecks(mod), nil)
 	}
-	prog, mod, ds, err := buildProg(srcs, optLevel, opt.OptionsFor(optLevel))
+	prog, mod, ds, err := showProgram(srcs, optLevel, req.Target)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}
@@ -221,7 +220,7 @@ func emitAsm(req Request, wire, _ string, srcs []*source.File, stdout, stderr io
 }
 
 func showEffects(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
-	mod, ds, err := Build(srcs, optLevel)
+	_, mod, ds, err := showProgram(srcs, optLevel, req.Target)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}

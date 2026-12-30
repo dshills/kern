@@ -8,7 +8,7 @@ digest() { shasum -a 256 | cut -d' ' -f1; }
 inputs() {
     local files=() names file
     names=$({
-        printf '%s\n' go.mod go.sum cmd/kern/kern_lldb.py
+        printf '%s\n' go.mod go.sum cmd/kern/kern_lldb.py compiler/backend/llvm/wasm/support.c
         find cmd/kern compiler runtime std -type f -name '*.go' ! -name '*_test.go' ! -name '.*'
         printf '%s\n' std/*.kern runtime/freestanding/src/*.{c,h,S,ld} runtime/hosted/src/*.[ch]
     } | sort)
