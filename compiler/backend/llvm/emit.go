@@ -8,6 +8,7 @@ import (
 	"github.com/dshills/kern/compiler/ir"
 	"github.com/dshills/kern/compiler/layout"
 	"github.com/dshills/kern/compiler/resolve"
+	"github.com/dshills/kern/compiler/target"
 )
 
 // Emit renders a module as textual LLVM IR for the given target triple.
@@ -21,6 +22,9 @@ type Options struct {
 	// Freestanding emits `kern_main` for the freestanding startup code
 	// instead of `main`.
 	Freestanding bool
+	// Wasm emits a Memory64 library. StackBytes is the usable, rounded
+	// stack size, excluding the 16-byte null guard.
+	Wasm bool
 	// StackCheck inserts the freestanding stack-limit check in every
 	// prologue (spec §6); off only through the unsafe build option.
 	StackCheck bool
@@ -95,6 +99,16 @@ func emitWith(mod *ir.Module, opts Options) (*emitter, string, []error) {
 	e := &emitter{mod: mod, opts: opts, types: map[string]bool{}, glue: map[string]bool{}, runtime: map[string]bool{}, files: map[string]string{}, locs: map[string]string{}, fnLocIdx: map[string]int64{}}
 	if opts.Record {
 		e.rec = &recording{}
+	}
+	if opts.Wasm {
+		if opts.Triple != target.Wasm64 || mod.Entry != "" || len(mod.Tests) != 0 ||
+			opts.ElideChecks || opts.Freestanding || opts.StackCheck || opts.ASan || opts.TSan {
+			return e, "", []error{fmt.Errorf("incompatible entry or options for a Wasm library")}
+		}
+		if e.opts.StackBytes == 0 {
+			e.opts.StackBytes = target.WasmStackDefault
+		}
+		e.declare("llvm.stacksave.p0", "ptr ()")
 	}
 	if opts.Sources != nil {
 		e.dbg = newDebugInfo(opts.Sources)
@@ -197,6 +211,10 @@ func (e *emitter) emitHostedEntry(mod *ir.Module) {
 // freestanding build without ThreadSanitizer needs neither, and LLVM rejects
 // an empty attribute group, so the group is then omitted altogether.
 func (e *emitter) fnAttrs() string {
+	if e.opts.Wasm {
+		// A leaf must not use bytes below the pointer the prologue checks.
+		return " noredzone"
+	}
 	attrs := ""
 	if !e.opts.StackCheck {
 		attrs += " \"probe-stack\"=\"inline-asm\"" // hosted: the guard page must not be skipped
@@ -899,7 +917,9 @@ func (e *emitter) function(f *ir.Func) {
 	// which covers the callee-saved spills LLVM makes at the frame's top;
 	// no stack probes are emitted in that mode), then the parameter stores
 	entry := fe.allocas.String()
-	if e.opts.StackCheck {
+	if e.opts.Wasm {
+		entry += e.wasmStackCheck(fe.span(f.Pos)+", ptr "+fe.funcFile(), "frame")
+	} else if e.opts.StackCheck {
 		entry += fmt.Sprintf("  %%sp = call ptr @llvm.stacksave.p0()\n  %%lim = load ptr, ptr @kern_stack_limit\n  %%ovf = icmp ult ptr %%sp, %%lim\n  br i1 %%ovf, label %%stackovf, label %%frame\nstackovf:\n  call void @kern_trap(i32 %d, %s, ptr %s)\n  unreachable\nframe:\n", trapKind("stack"), fe.span(f.Pos), fe.funcFile())
 	}
 	entry += fe.pstores.String() + fmt.Sprintf("  br label %%bb%d\n", f.Entry.ID)
@@ -923,7 +943,7 @@ func (e *emitter) function(f *ir.Func) {
 		if ir.ColdLibrary[baseName(f.Name)] {
 			attrs = " noinline cold" // a growth or allocation path: kept out of the hot operations that call it
 		}
-	case (e.mod.Entry != "" || len(e.mod.Tests) > 0) && f.Extern == "":
+	case (e.opts.Wasm || e.mod.Entry != "" || len(e.mod.Tests) > 0) && f.Extern == "":
 		// a program's own functions are reached only from the module (the
 		// entry through its wrapper, the rest by call or function value), so
 		// they are private too, except one exported under a C name: LLVM then
@@ -961,7 +981,7 @@ const locMagic = 0x21434f4c4e52454b
 // function's location, so it carries no marker.
 func (fe *fnEmit) marker() string {
 	e := fe.e
-	if e.opts.Freestanding {
+	if e.opts.Wasm || e.opts.Freestanding {
 		return ""
 	}
 	if e.multiUnit {
@@ -1127,7 +1147,7 @@ func (e *emitter) libraryThunk(f *ir.Func) string {
 	args = append(args, "i64 0", "i64 0", "ptr null")
 	ret := e.retType(f)
 	var b strings.Builder
-	fmt.Fprintf(&b, "define internal %s %s(%s)%s {\nentry:\n", ret, sym, strings.Join(ps, ", "), e.attrRef())
+	fmt.Fprintf(&b, "define internal %s %s(%s)%s {\n%s", ret, sym, strings.Join(ps, ", "), e.attrRef(), e.glueEntry())
 	if ret == "void" {
 		fmt.Fprintf(&b, "  call void %s(%s)\n  ret void\n}\n", fnSym(f.Name), strings.Join(args, ", "))
 	} else {
@@ -1177,7 +1197,7 @@ func (e *emitter) externThunk(f *ir.Func) string {
 		ps = append(ps, fmt.Sprintf("%s %%p%d", t, i))
 	}
 	callee, cret := "@"+bareName(f.Name), e.retTypeOf(f.Rets)
-	head := fmt.Sprintf("define internal %s %s(%s)%s {\nentry:\n", e.retTypeOf(nonMemory(f.Rets)), sym, strings.Join(ps, ", "), e.attrRef())
+	head := fmt.Sprintf("define internal %s %s(%s)%s {\n%s", e.retTypeOf(nonMemory(f.Rets)), sym, strings.Join(ps, ", "), e.attrRef(), e.glueEntry())
 	switch {
 	case retInMemory(f.Rets):
 		fmt.Fprintf(&b, "  %%r = call %s %s(%s)\n  store %s %%r, ptr %s\n  ret void\n}\n", cret, callee, strings.Join(args, ", "), cret, retSlot)

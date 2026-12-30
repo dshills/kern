@@ -100,7 +100,7 @@ func EmitUnits(mod *ir.Module, opts Options, maxUnits int) ([]string, []error) {
 // emits each unit in parallel, and invokes fn immediately on each unit's
 // worker goroutine so downstream compilation overlaps with emission.
 func EmitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, total int, text string) error) []error {
-	if maxUnits <= 1 || opts.Record || opts.Freestanding {
+	if maxUnits <= 1 || opts.Record || opts.Freestanding || opts.Wasm {
 		text, errs := EmitWith(mod, opts)
 		if len(errs) > 0 {
 			return errs

@@ -34,7 +34,7 @@ func (e *emitter) eqForAligned(t resolve.Type, align int) string {
 	}
 	e.eqs[name] = true
 	g := &eqGen{e: e, b: &strings.Builder{}, align: align}
-	fmt.Fprintf(g.b, "define internal i1 %s(ptr %%a, ptr %%b)%s {\nentry:\n", sym, e.attrRef())
+	fmt.Fprintf(g.b, "define internal i1 %s(ptr %%a, ptr %%b)%s {\n%s", sym, e.attrRef(), e.glueEntry())
 	switch x := t.(type) {
 	case *resolve.Array:
 		g.array(x)

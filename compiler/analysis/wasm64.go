@@ -255,7 +255,7 @@ func (s wasmSite) loc() diag.Loc {
 // operations that don't go through a runtime call (e.g. atomic loads).
 // Propagate a library cause backwards to each first user site only.
 func wasmUnavailable(cs *CallStructure, mod *ir.Module) ([]diag.Diagnostic, error) {
-	refs, errs := llvm.EmitRecorded(mod, llvm.Options{Triple: target.Wasm64, Freestanding: true})
+	refs, errs := llvm.EmitRecorded(mod, llvm.Options{Triple: target.Wasm64, Wasm: true})
 	if len(errs) != 0 {
 		return nil, fmt.Errorf("wasm64 requirements: %w", errors.Join(errs...))
 	}

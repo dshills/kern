@@ -197,7 +197,7 @@ func (e *emitter) glueFor(t resolve.Type) string {
 	}
 	e.glue[name] = true
 	var b strings.Builder
-	fmt.Fprintf(&b, "define internal void %s(ptr %%p)%s {\nentry:\n", sym, e.attrRef())
+	fmt.Fprintf(&b, "define internal void %s(ptr %%p)%s {\n%s", sym, e.attrRef(), e.glueEntry())
 	switch x := t.(type) {
 	case *resolve.Array:
 		eg := e.glueFor(x.Elem)

@@ -529,7 +529,7 @@ func (fe *fnEmit) rtCall(name, sig string, args string, suffix string) string {
 // (Shared.get, Mutex.lock/unlock/try_acquire/held) should be emitted inline.
 // Debug, freestanding and recording builds keep the runtime calls.
 func (fe *fnEmit) inlineSync() bool {
-	return fe.e.opts.Release && !fe.e.opts.Freestanding && !fe.e.opts.Record
+	return fe.e.opts.Release && !fe.e.opts.Wasm && !fe.e.opts.Freestanding && !fe.e.opts.Record
 }
 
 // pthreadSelf returns the calling thread's pthread_self() value as i64.
