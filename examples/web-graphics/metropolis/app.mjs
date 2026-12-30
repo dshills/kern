@@ -17,7 +17,8 @@ if (TESTING && params.has('stability')) measure.fixedDelta = 0.1;
 for (let id=0;id<=347;id++) $('road').add(new Option(name(id),String(id)));
 
 function paint(view) {
-  view.scene.fog = new Fog(0x7486a3,720,2060);
+  view.scene.fog = new Fog(0,630,1910);
+  view.scene.fog.color = view.get(1199).color;
   view.scene.background = view.scene.fog.color;
   // Reuse Kern's changing window tints for emission, without extra lights.
   for (const id of [24,25,26,27,28,29,1110,1111,1129,1131,1134]) {
@@ -79,7 +80,7 @@ function update(s) {
     busy(false);
     describe(s);
   }
-  if (previous?.tick!==s.tick || previous.selected!==s.selected) {
+  if (previous?.tick!==s.tick || previous.selected!==s.selected || previous.closed!==s.closed) {
     const minute = Math.floor((s.tick+1800)%2400*0.6);
     $('clock').textContent = [Math.floor(minute/60),minute%60].map(v=>String(v).padStart(2,'0')).join(':');
     $('window').textContent = 'Bridge counts · '+(s.tick>=600 ? 'last minute' : 'first '+Math.floor(s.tick/10)+' s');

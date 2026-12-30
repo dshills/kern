@@ -66,12 +66,12 @@ impl Shape {
                     if high { half = w*0.47f32 }
                     base := y-h*0.34f32
                     top := y+h*0.34f32
-                    z := 0.503f32
+                    z := 0.505f32
                     if lit {
                         half = half-w*0.06f32
                         base = base+h*0.07f32
                         top = top-h*(0.07f32+0.11f32*f32(pattern%3usize))
-                        z = 0.508f32
+                        z = 0.511f32
                     }
                     self.quad(side(face,x-half,base,z),side(face,x+half,base,z),
                               side(face,x+half,top,z),side(face,x-half,top,z))
@@ -138,5 +138,19 @@ func templates(s: edit[scene.Writer], shape: edit[Shape]) -> Result[(), scene.Er
         shape.quad(ring(j,0.0f32,0.5f32),ring(j+1usize,0.0f32,0.5f32),
             ring(j+2usize,0.0f32,0.5f32),scene.uniform(0.0f32))
     }
-    return shape.publish(s,disk)
+    shape.publish(s,disk)?
+    // A cut stone cap with a sloped lip around all four sides.
+    for face in 0usize..4usize {
+        a := side(face,-0.5f32,-0.5f32,0.5f32)
+        b := side(face,0.5f32,-0.5f32,0.5f32)
+        c := side(face,0.5f32,0.08f32,0.5f32)
+        d := side(face,-0.5f32,0.08f32,0.5f32)
+        shape.quad(a,b,c,d)
+        shape.quad(d,c,side(face,0.48f32,0.5f32,0.48f32),side(face,-0.48f32,0.5f32,0.48f32))
+    }
+    shape.quad(scene.xyz(-0.48f32,0.5f32,0.48f32),scene.xyz(0.48f32,0.5f32,0.48f32),
+        scene.xyz(0.48f32,0.5f32,-0.48f32),scene.xyz(-0.48f32,0.5f32,-0.48f32))
+    shape.quad(scene.xyz(-0.5f32,-0.5f32,-0.5f32),scene.xyz(0.5f32,-0.5f32,-0.5f32),
+        scene.xyz(0.5f32,-0.5f32,0.5f32),scene.xyz(-0.5f32,-0.5f32,0.5f32))
+    return shape.publish(s,cornice)
 }

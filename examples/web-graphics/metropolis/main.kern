@@ -9,6 +9,7 @@ import "traffic"
 struct App {
     city: traffic.City
     district: skyline.District
+    poses: [2048]scene.Matrix
     fraction: f32
     alpha: f32
 }
@@ -19,6 +20,7 @@ func picked(f: view[scene.Frame], app: view[App], previous: u32) -> u32 {
     if id >= 60u32 && id < 66u32 {
         car := f.pick_instance
         if id < 64u32 { car = car + (id-60u32)*512u32 }
+        if car >= app.city.Cars { return previous }
         return traffic.Pose(app.city,car,app.alpha).Road
     }
     if id == 90u32 { return f.pick_instance/2u32 + 1u32 }
@@ -75,7 +77,7 @@ func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[transport.State[
     if f.setup {
         skyline.Setup(s,st.Summary.Seed,st.App.district)?
         resources(s)?
-        s.camera(scene.node(9u32),scene.xyz(205.0f32,615.0f32,825.0f32),scene.xyz(0.0f32,10.0f32,15.0f32),0.84f32,2.5f32,6000.0f32)?
+        s.camera(scene.node(9u32),scene.xyz(188.0f32,454.0f32,729.0f32),scene.xyz(0.0f32,8.0f32,66.0f32),0.84f32,2.5f32,6000.0f32)?
     }
     step := st.Command.Op == 7u32
     if step {
@@ -95,7 +97,7 @@ func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[transport.State[
     }
     snapshot(st.App.city,st.Summary)
     if before.Tick/10u32 != st.Summary.Tick/10u32 { skyline.Lighting(s,st.Summary.Tick)? }
-    if f.setup || f.delta > 0.0f32 || step { vehicles(s,st.App.city,st.App.alpha,f.setup)? }
+    if f.setup || f.delta > 0.0f32 || step { vehicles(s,st.App.city,st.App.alpha,f.setup,st.App.poses)? }
     if f.setup || before.Tick != st.Summary.Tick { signals(s,st.App.city,f.setup)? }
     if f.setup || before.Overlay != st.Summary.Overlay || (st.Summary.Overlay != 0u32 && before.Tick != st.Summary.Tick) {
         queues(s,st.App.city,st.Summary.Overlay != 0u32,f.setup)?

@@ -50,7 +50,9 @@ const office_lit: u32 = 31u32
 const gable: u32 = 32u32
 const needle: u32 = 33u32
 const disk: u32 = 34u32
-const bins: usize = 35usize
+const shade: u32 = 35u32
+const cornice: u32 = 36u32
+const bins: usize = 37usize
 
 struct Seed { bits: u32 }
 impl Seed {
@@ -74,6 +76,7 @@ struct District {
 func geometry(kind: u32) -> scene.Geometry {
     if kind == lines || kind == dashes || kind >= pine {
         if kind == lime || kind == amber { return scene.geometry(cube+pine) }
+        if kind == shade { return scene.geometry(cube+disk) }
         return scene.geometry(cube+kind)
     }
     return scene.geometry(cube)

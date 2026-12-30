@@ -1,0 +1,41 @@
+// Test-only traffic core. Restore a complete snapshot outside the timed
+// call so repeated closure samples use identical queues and destinations.
+module load
+import "examples/web-graphics/metropolis/traffic"
+
+struct Trial { city: traffic.City; saved: traffic.City }
+
+extern "C" func state_bytes() -> u32 { return u32(size_of[Trial]()) }
+
+contract { requires "ptr exclusively owns an aligned zeroed Trial" }
+func init(ptr: RawPtr[Trial], cars: u32) {
+    unsafe {
+        with t := ptr_edit(ptr) { traffic.InitCount(t.city,42u32,cars) }
+    }
+}
+
+contract { requires "ptr exclusively owns an aligned initialized Trial; save before restore" }
+func run(ptr: RawPtr[Trial], op: u32) -> u64 {
+    unsafe {
+        with t := ptr_edit(ptr) {
+            if op == 0u32 {
+                traffic.Advance(t.city)
+            } else if op == 1u32 {
+                return u64(traffic.Close(t.city,166u32))
+            } else if op == 2u32 {
+                return u64(traffic.Reopen(t.city,166u32))
+            } else if op == 3u32 {
+                t.saved = t.city
+            } else if op == 4u32 {
+                t.city = t.saved
+            } else {
+                traffic.Verify(t.city)
+                return traffic.Digest(t.city)
+            }
+        }
+    }
+    return 0u64
+}
+
+extern "C" func start(ptr: RawPtr[Trial], cars: u32) { init(ptr,cars) }
+extern "C" func run_op(ptr: RawPtr[Trial], op: u32) -> u64 { return run(ptr,op) }

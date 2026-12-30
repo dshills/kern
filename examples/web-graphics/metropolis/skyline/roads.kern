@@ -17,6 +17,10 @@ impl District {
                 x := f32(col)*120.0f32-900.0f32
                 z := f32(row)*120.0f32-660.0f32
                 self.box(junction,x,-0.60f32,z,18.0f32,1.20f32,18.0f32)
+                // One L-shaped mast carries both signals clear of turning cars.
+                self.box(steel,x+7.8f32,1.68f32,z+7.8f32,0.45f32,3.36f32,0.45f32)
+                self.box(steel,x+3.1f32,3.24f32,z+7.8f32,9.8f32,0.32f32,0.84f32)
+                self.box(steel,x+7.8f32,3.24f32,z+3.1f32,0.84f32,0.32f32,9.8f32)
                 if col < 15usize && (col != 7usize || row == 2usize || row == 5usize || row == 9usize) {
                     self.segment(x+60.0f32,z,false)
                 }
@@ -68,8 +72,12 @@ impl District {
                     if sign > 0.0f32 { self.box(jade,x+10.0f32,13.0f32,z,0.8f32,0.94f32,17.2f32) }
                 }
             } else {
+                self.box(coral,0.0f32,1.37f32,u,99.7f32,0.69f32,0.62f32)
                 for i in 0usize..5usize {
                     x := f32(i)*19.0f32-38.0f32
+                    self.box(coral,x,1.9f32,u,1.53f32,3.95f32,1.53f32)
+                    self.box(glow,x,4.32f32,u,1.51f32,1.35f32,1.51f32)
+                    self.box(terra,x,5.15f32,u,1.95f32,0.49f32,1.95f32)
                     self.box(coral,x,-4.5f32,u,3.8f32,7.0f32,2.0f32)
                     for j in 0usize..3usize {
                         self.box(terra,x,-4.8f32+f32(j)*1.23f32,u,4.6f32+f32(j)*3.1f32,1.25f32,2.6f32)

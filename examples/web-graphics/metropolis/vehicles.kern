@@ -4,8 +4,7 @@ import "traffic"
 
 // Reuse each car's orientation and translation for body and paired lights.
 // The three shapes have different local origins baked into their vertices.
-func vehicles(s: edit[scene.Writer], city: view[traffic.City], alpha: f32, setup: bool) -> Result[(),scene.Error] {
-    var poses: [2048]scene.Matrix = zero()
+func vehicles(s: edit[scene.Writer], city: view[traffic.City], alpha: f32, setup: bool, poses: edit[]scene.Matrix) -> Result[(),scene.Error] {
     for i in 0usize..2048usize {
         p := traffic.Pose(city,u32(i),alpha)
         poses[i] = scene.Matrix { values: [

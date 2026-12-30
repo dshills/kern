@@ -1,8 +1,11 @@
 // Operate the real controls offline. The private bundle adds a checked
 // summary and camera probe, never a raw view of the Wasm state.
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
 import {withBrowser} from '../../../examples/web-graphics/test/launch.mjs';
 
+const traces = JSON.parse(readFileSync(new URL('traffic.json',import.meta.url)));
 const dir = new URL('../../../dist/web-graphics/metropolis/',import.meta.url);
 const desktop = {width:1440,height:900}, phone = {width:390,height:844};
 async function test(browser, mode, suffix, touch, release) {
@@ -36,6 +39,11 @@ async function test(browser, mode, suffix, touch, release) {
     if (touch) await click('#action');
     else await page.press('#action','Enter');
     await page.waitForFunction(()=>document.querySelector('#state').textContent==='Closed');
+    if (mode==='auto' && !release && !suffix) {
+      const path = fileURLToPath(new URL(browser.browserType().name()+'-closure.png',dir));
+      await page.screenshot({path});
+    }
+    assert.ok(Number(await page.textContent('#reroutes'))>0,'Paused closure must refresh the counters');
     await click('#step');
     await click('[data-road="75"]');
     await page.waitForFunction(()=>document.querySelector('#road').value==='75');
@@ -94,14 +102,75 @@ async function test(browser, mode, suffix, touch, release) {
       const tick = await page.evaluate(()=>metro.host.stats.summary.tick);
       await click('#step');
       await wait('tick',tick+1);
+      if (mode==='auto') {
+        // Dispatch the lifecycle event with a controlled visibility getter.
+        // Keep RAF running so a host that forgets to suspend fails the test.
+        const state = await page.evaluate(async ()=>{
+          const {host} = metro;
+          const frame = ()=>new Promise(resolve=>requestAnimationFrame(resolve));
+          host.pause(false);
+          Object.defineProperty(document,'hidden',{value:true,configurable:true});
+          document.dispatchEvent(new Event('visibilitychange'));
+          for (let i=0;i<8;i++) await frame();
+          const suspended = host.stats.summary.tick;
+          delete document.hidden;
+          document.dispatchEvent(new Event('visibilitychange'));
+          await frame();
+          host.pause(true);
+          return [suspended,host.stats.summary.tick];
+        });
+        assert.deepEqual(state,[tick+1,tick+1]);
+      }
     }
     assert.deepEqual(errors,[]);
     console.log(browser.browserType().name(),browser.version(),url.pathname.split('/').pop(),mode,backend,touch?'touch':'keyboard','passed');
   } finally { await page.close(); }
 }
 
+async function checkpoints(browser) {
+  const page = await browser.newPage({viewport:desktop,offline:true});
+  try {
+    await page.goto(new URL('index-test.html?paused=1&stability=1',dir).href);
+    await page.waitForFunction(()=>document.documentElement.dataset.ready);
+    for (const name of ['control','intervention']) {
+      const samples = await page.evaluate(async intervene=>{
+        const frame = ()=>new Promise(resolve=>requestAnimationFrame(resolve));
+        metro.reset();
+        const {host} = metro;
+        while (!host.stats.summary && !host.stats.stopped) await frame();
+        if (!host.command(5,4)) throw Error('Speed rejected');
+        while (host.stats.pendingCommands) await frame();
+        const rows = [host.stats.summary];
+        for (const tick of [600,900,1800,3600]) {
+          host.pause(false);
+          while (host.stats.summary.tick<tick) {
+            await frame();
+            if (host.stats.stopped) throw Error('Clock stopped');
+          }
+          host.pause(true);
+          rows.push(host.stats.summary);
+          if (intervene && (tick===600 || tick===1800)) {
+            document.querySelector('#action').click();
+            while (host.stats.pendingCommands) await frame();
+            if (host.stats.summary.closed!==(tick===600?166:0)) throw Error('Unexpected closure');
+          }
+        }
+        return rows;
+      },name==='intervention');
+      assert.deepEqual(samples.map(s=>s.tick),[0,600,900,1800,3600]);
+      for (const sample of samples) {
+        const row = traces[name].find(r=>r.tick===sample.tick && !r.command);
+        assert.equal(String(BigInt(sample.digest_hi)<<32n | BigInt(sample.digest_lo)),row.digest);
+        for (const key of ['cars','queued','trips','reroutes','closed']) assert.equal(sample[key],row[key]);
+      }
+      console.log('Rendered',name,'matches native at all five checkpoints');
+    }
+  } finally { await page.close(); }
+}
+
 await withBrowser(async (browser,args)=>{
   const quick = args.includes('--quick');
+  if (!quick) await checkpoints(browser);
   for (const suffix of quick ? [''] : ['','64']) {
     for (const mode of quick ? ['auto'] : ['auto','webgpu','webgl2']) {
       await test(browser,mode,suffix,false,false);

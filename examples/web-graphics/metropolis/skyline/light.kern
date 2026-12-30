@@ -4,17 +4,18 @@ import "std/scene"
 // Linear RGB. Low-albedo stone and asphalt keep the window ribbons,
 // lamp heads and vehicle markers readable in the same exposure.
 func palette(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    // In bin order from skyline.kern, starting with streets, banks and water.
     colors := [
-        scene.rgb(0.036f32,0.048f32,0.074f32), // asphalt
-        scene.rgb(0.58f32,0.62f32,0.63f32),   // lane edges
-        scene.rgb(0.95f32,0.55f32,0.13f32),   // centerline
-        scene.rgb(0.042f32,0.054f32,0.079f32), // junction
-        scene.rgb(0.29f32,0.295f32,0.30f32), // paving
-        scene.rgb(0.125f32,0.13f32,0.155f32), // quay
-        scene.rgb(0.033f32,0.045f32,0.064f32), // contact
-        scene.rgb(0.015f32,0.105f32,0.166f32), // river
-        scene.rgb(0.02f32,0.19f32,0.235f32), // shallows
-        scene.rgb(0.12f32,0.34f32,0.42f32), // ripples
+        scene.rgb(0.036f32,0.048f32,0.074f32),
+        scene.rgb(0.58f32,0.62f32,0.63f32),
+        scene.rgb(0.95f32,0.55f32,0.13f32),
+        scene.rgb(0.042f32,0.054f32,0.079f32),
+        scene.rgb(0.29f32,0.295f32,0.30f32),
+        scene.rgb(0.125f32,0.13f32,0.155f32),
+        scene.rgb(0.033f32,0.045f32,0.064f32),
+        scene.rgb(0.015f32,0.105f32,0.166f32),
+        scene.rgb(0.02f32,0.19f32,0.235f32),
+        scene.rgb(0.12f32,0.34f32,0.42f32),
         scene.rgb(1.0f32,0.74f32,0.37f32),
         scene.rgb(1.0f32,0.43f32,0.052f32),
         scene.rgb(0.78f32,0.70f32,0.55f32),
@@ -39,7 +40,9 @@ func palette(s: edit[scene.Writer]) -> Result[(), scene.Error] {
         scene.rgb(1.0f32,0.81f32,0.46f32),
         scene.rgb(0.59f32,0.175f32,0.099f32),
         scene.rgb(0.065f32,0.30f32,0.29f32),
-        scene.rgb(1.0f32,0.84f32,0.53f32)
+        scene.rgb(1.0f32,0.84f32,0.53f32),
+        scene.rgb(0.045f32,0.094f32,0.094f32),
+        scene.rgb(0.605f32,0.55f32,0.482f32)
     ]
     for i, c in colors {
         rough := 0.83f32
@@ -64,6 +67,9 @@ func Lighting(s: edit[scene.Writer], tick: u32) -> Result[(), scene.Error] {
     sky := blend(scene.rgb(0.26f32,0.37f32,0.82f32), scene.rgb(0.9f32,0.96f32,1.0f32), day)
     sun := blend(scene.rgb(0.45f32,0.59f32,1.0f32), scene.rgb(1.0f32,0.96f32,0.82f32), day)
     gold := blend(sun, scene.rgb(1.0f32,0.473f32,0.188f32), horizon)
+    // The browser reuses this finish for atmospheric perspective.
+    haze := blend(scene.rgb(0.018f32,0.034f32,0.095f32), scene.rgb(0.38f32,0.56f32,0.72f32), day)
+    s.standard(scene.material(1199u32),haze,1.0f32,0.0f32)?
     s.ambient(scene.node(1200u32), sky, 1.23f32+day*0.31f32)?
     s.directional(scene.node(1201u32), gold, 0.83f32+day*2.6f32+horizon*1.6f32,
         scene.normalized(scene.xyz(0.70f32, -0.47f32-day*0.27f32, -0.55f32)))?
