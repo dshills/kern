@@ -182,10 +182,10 @@ and the compiler’s report on allocation sites and bounds checks.
 | [kvm · Bytecode](https://kernlang.org/#kvm) | Step through `6 + 4 * 3`. Add parentheses to get 30 instead of 18 and see which instruction moves. | [Compiler and stack VM](examples/kvm/kvm.kern) |
 
 **How fast are the native tools?** In a [separate M4 Pro study](#real-applications),
-`krg` printed 885 numbered matches in **4.05 ms** against **4.80 ms** for
-ripgrep. `kawk` summed 100,000 rows in **10.87 ms** against **55.39 ms** for macOS
-`awk`. On a 392,955-byte gzip stream, `gzip` decompressed in **3.67 ms**
-against **15.13 ms** for `kzip`. Each pair produced identical output.
+`krg` printed 885 numbered matches in **3.21 ms** against **4.10 ms** for
+ripgrep. `kawk` summed 100,000 rows in **10.56 ms** against **54.09 ms** for macOS
+`awk`. On a 392,955-byte gzip stream, `gzip` decompressed in **3.29 ms**
+against **7.94 ms** for `kzip`. Each pair produced identical output.
 These medians cover ten runs including process startup and output hashing.
 
 <details>
@@ -389,20 +389,20 @@ missed. Hash table and arena AST were inconclusive.
 ### Real applications
 
 How long does it take to filter 50,000 JSON records or sort 100,000 lines?
-On an M4 Pro, the Kern implementations led on log search, AWK and JSON.
-The comparison tools led on sorting and decompression. Every run
-produced identical stdout within its pair.
+On an M4 Pro, Kern had lower median times for log search, AWK, JSON and
+sorting. System gzip decompressed faster. Every run produced identical
+stdout within its pair.
 
 <details>
 <summary>Five application comparisons · median of ten runs, lower is better</summary>
 
 | Task | Kern | Comparison |
 | --- | ---: | ---: |
-| Sum a column | kawk 10.87 ms | awk 55.39 ms |
-| Filter JSON | kq 9.03 ms | jq 35.34 ms |
-| Print timeout lines | krg 4.05 ms | ripgrep 4.80 ms |
-| Sort lines | ksort 38.11 ms | sort 18.36 ms |
-| Decompress gzip | kzip 15.13 ms | gzip 3.67 ms |
+| Sum a column | kawk 10.56 ms | awk 54.09 ms |
+| Filter JSON | kq 9.00 ms | jq 36.02 ms |
+| Print timeout lines | krg 3.21 ms | ripgrep 4.10 ms |
+| Sort lines | ksort 12.48 ms | sort 17.87 ms |
+| Decompress gzip | kzip 7.94 ms | gzip 3.29 ms |
 
 </details>
 
