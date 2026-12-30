@@ -13,6 +13,7 @@ Where code disagrees with them, the code is wrong.
 - [`spec/format.md`](../spec/format.md) — canonical formatter specification
 - [`spec/rules.md`](../spec/rules.md) & [`spec/rules.lock`](../spec/rules.lock) — rule catalog and frozen diagnostic-code lockfile
 - [`ownership.md`](ownership.md) — normative restatement of ownership and access rules, one rule per diagnostic code
+- [WebAssembly Memory64 libraries](../specs/wasm64/SPEC.md) — target selection, eligibility, ABI v1, stack checks, host obligations and diagnostics
 
 ### Architecture Decision Records
 
@@ -35,13 +36,15 @@ Where code disagrees with them, the code is wrong.
 | [ADR-015](decisions/ADR-015-freestanding-trap-containment.md) | Containing a trap to one task in freestanding mode |
 | [ADR-016](decisions/ADR-016-two-phase-edit-arguments.md) | Two-phase `edit` arguments |
 | [ADR-017](decisions/ADR-017-runtime-architecture.md) | Runtime architecture |
+| [ADR-018](decisions/ADR-018-wasm64.md) | WebAssembly Memory64 libraries and trap termination |
 
 ## Guides and technical references
 
 - [`stdlib.md`](stdlib.md) — standard library overview (prelude and all 13 modules)
 - [`capabilities.md`](capabilities.md) — compile-time capability injection (`needs`/`provide`) and `kern.mod` per-module capability restrictions (`caps`)
 - [`regex.md`](regex.md) — `std/regex` syntax, semantics, and guarantees
-- [`runtime.md`](runtime.md) — hosted & freestanding runtime reference, startup/exit, traps, backtraces, environment variables, and full ABI entry table
+- [`runtime.md`](runtime.md) — hosted and freestanding runtime reference, ABI entry tables and the [Wasm64 host contract](runtime.md#14-wasm64-libraries)
+- [Wasm64 packet parser](../examples/wasm64/README.md) — build a library and call it from a JavaScript host
 - [`freestanding-porting.md`](freestanding-porting.md) — porting the freestanding runtime to a target board
 - [`bounds-checks.md`](bounds-checks.md) — bounds-check proof rules and how to write provably check-free indexing
 - [`cost-gate.md`](cost-gate.md) — `show-reach` and `kern gate` cost budgets
@@ -54,7 +57,7 @@ Where code disagrees with them, the code is wrong.
 - [`security-review.md`](security-review.md) — compiler and runtime security review
 - [`releasing.md`](releasing.md) — release checklist and packaging process
 - [`tools/agent-api/schema.md`](../tools/agent-api/schema.md) — machine API JSON request/response contract
-- [`examples/README.md`](../examples/README.md) — catalog of all 28 example programs
+- [`examples/README.md`](../examples/README.md) — catalog of example programs
 
 ## Research, workloads, and benchmarks
 
@@ -68,6 +71,7 @@ Where code disagrees with them, the code is wrong.
 
 ## Historical engineering records
 
+- [Wasm64 qualification](reports/wasm64.md) — toolchains, engines, test coverage and limitations
 - [`reports/`](reports/) — engineering reports per implementation phase and feature (including [`reports/freestanding-availability.md`](reports/freestanding-availability.md), [`reports/runtime-summary.md`](reports/runtime-summary.md), and [`reports/perf-review.md`](reports/perf-review.md))
 - [`specs/`](../specs/) — per-feature design specifications and implementation plans
 - [`CHANGELOG.md`](../CHANGELOG.md) — release notes and historical changes

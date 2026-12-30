@@ -74,3 +74,10 @@ extern "C" func times(x: i64, y: i64) -> i64 { return x * y }
 extern "C" func product(x: u64, y: u64) -> u64 { return x * y }
 extern "C" func modulo(x: f64, y: f64) -> f64 { return x % y }
 extern "C" func modulo32(x: f32, y: f32) -> f32 { return x % y }
+
+// These exports exercise the unmodified scalar ABI at both integer widths.
+extern "C" func unsigned32(x: u32) -> u32 { return x }
+extern "C" func signed_size(x: isize) -> isize { return x }
+extern "C" func unsigned_size(x: usize) -> usize { return x }
+extern "C" func half(x: f64) -> f64 { return x / 2.0f64 }
+extern "C" func twice(x: i32) -> i32 { return x * 2i32 }

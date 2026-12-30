@@ -63,6 +63,13 @@ function testHosts({suite, packet, slot}) {
 
 const dir = process.argv[2];
 if (!dir) throw Error("usage: node tests/wasm64/hosts.mjs DIR");
+const read = name => JSON.parse(readFileSync(join(dir, name + ".json"), "utf8")).result;
+const layout = read("layout"), copies = read("copies");
+const slot = layout.types.find(t => t.name === "Slot");
+if (layout.target !== "wasm64-unknown-unknown" || copies.target !== layout.target ||
+    slot.size !== 16 || slot.align !== 8 || slot.fields[0].size !== 8 || slot.fields[1].offset !== 8 ||
+    !copies.copies.some(c => c.type === "[2]i32" && c.bytes === 8))
+  throw Error("Kern inspection disagrees with the expected memory layout");
 const modules = {};
 const encoded = {};
 for (const name of ["suite", "packet", "slot"]) {

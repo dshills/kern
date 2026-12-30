@@ -17,8 +17,8 @@ export function testSuite(bytes) {
   const load = (trap = kind => { throw Error(`unexpected trap ${kind}`); }) =>
     new WebAssembly.Instance(mod, {env: {kern_trap: trap}}).exports;
   const e = load();
-  const names = ["choice", "frame", "layout_record", "memory", "modulo", "modulo32",
-    "product", "recurse", "run", "shift_bytes", "times"];
+  const names = ["choice", "frame", "half", "layout_record", "memory", "modulo", "modulo32",
+    "product", "recurse", "run", "shift_bytes", "signed_size", "times", "twice", "unsigned32", "unsigned_size"];
   equal(Object.keys(e).sort().join(), names.join(), "public exports");
 
   // Allocate scratch after all module data and force the host to refresh its view.
@@ -53,6 +53,12 @@ export function testSuite(bytes) {
   equal(e.times(-3n, 14n), -42n, "signed multiplication");
   equal(BigInt.asUintN(64, e.product(0xffffffffn, 0x100000001n)),
     (1n << 64n) - 1n, "max unsigned product");
+
+  equal(e.unsigned32(0xffffffff) >>> 0, 0xffffffff, "unsigned word");
+  equal(e.signed_size(-(1n << 63n)), -(1n << 63n), "minimum isize");
+  equal(BigInt.asUintN(64, e.unsigned_size(bits)), bits, "high usize bits");
+  equal(e.half(5), 2.5, "f64 division");
+  equal(e.twice(21), 42, "i32 multiplication");
 
   const values = [0, -0, 1, -1, 2, 3.125, -3.125, Infinity, -Infinity,
     NaN, Number.MIN_VALUE, Number.MAX_VALUE, 2 ** -149, 2 ** 127];

@@ -8,12 +8,16 @@ the reasons for the runtime's shape are in
 `docs/decisions/ADR-017-runtime-architecture.md`; each area's tests are
 listed in its report under `docs/reports/runtime-*.md`.
 
-## 1. Two runtimes and an interpreter
+## 1. Execution environments
+
+Sections 2–13 cover the interpreter and native runtimes. For a library
+called by a WebAssembly host, see [section 14](#14-wasm64-libraries).
 
 | | Where | For | Size of the idea |
 |---|---|---|---|
 | Hosted runtime | `runtime/hosted/src` | a program run by Linux or macOS | threads, files, sockets, signals, child processes over the system's own |
 | Freestanding runtime | `runtime/freestanding/src` | an image run by a machine with no operating system | a console, a clock, a power switch and a heap, behind four board functions |
+| Wasm64 library | `compiler/backend/wasm` | a host with WebAssembly Memory64 | synchronous exports, one memory and optional trap delivery |
 | Interpreter | `compiler/interp` | `kern run`, `kern test`, and the reference every native build is compared with | the same behaviour, written a second time |
 
 The hosted runtime is one translation unit, `kern_rt.c`, which includes
@@ -24,7 +28,7 @@ the interface `kern_rt.h` and then one file per area (`rt_base.c`,
 the program and links only what the program reaches: a program that opens
 no socket imports no socket call.
 
-Every function compiled kern code may call is declared in the header with
+Every hosted runtime entry is declared in the header with
 a one-line contract; section 13 lists them all. The header's
 `KERN_RT_ABI` (3) is the interface's version: every program references
 the symbol `kern_rt_abi_3`, so a program and a runtime of different
@@ -362,8 +366,9 @@ is named).
 | Option | `kern.mod` | Effect on the runtime |
 |---|---|---|
 | `--opt=debug\|release` | `opt` | the checks of section 1 |
-| `--env=hosted\|freestanding` | `env` | which runtime |
-| `--stack-bytes=N` | `stack_bytes` | hosted: section 5; freestanding: the size of the image's one stack, by default 65536 |
+| `--target=wasm64` | `target` | select a Memory64 library (section 14) |
+| `--env=hosted\|freestanding\|wasm` | `env` | execution environment, inferred as `wasm` for Wasm64 |
+| `--stack-bytes=N` | `stack_bytes` | Hosted and Wasm64 stacks are covered in sections 5 and 14. A freestanding image has one stack of 65536 bytes by default. |
 | `--backtrace` | | section 4 |
 | `--test-hooks` | | links the `testing.*` entries (debug only) |
 | `--board=<file.c>` | `board` | a freestanding image's board file (section 11) |
@@ -750,3 +755,90 @@ entry raises its traps.
 | `double kern_str_parse_f64(const char *p, int64_t n, const kern_loc *at)` | Parses validated decimal text to the nearest double; never traps. |
 
 <!-- entries:end -->
+
+## 14. Wasm64 libraries
+
+`kern build --target=wasm64` produces a synchronous library for a
+WebAssembly host with Memory64. The host instantiates the module and calls
+exports. There is no startup function, board, WASI dependency or native
+runtime. [ADR-018](decisions/ADR-018-wasm64.md) explains the choice.
+The [packet parser](../examples/wasm64/README.md) demonstrates host-owned
+input and an integer result.
+
+### Commands
+
+Select `wasm64` or `wasm64-unknown-unknown` with `--target=` or the
+`target` field of `kern.mod`. This implies `--env=wasm`. A project that
+explicitly sets another environment needs an environment override too.
+`kern check` and `kern dev --check-only` check eligibility without external
+tools. The entry module must define at least one export and omit `main`.
+Code reachable from exports cannot depend on system allocation, I/O,
+threads, foreign imports, inline assembly or explicit SIMD. The
+[full rules](../specs/wasm64/SPEC.md) cover indirect calls and cleanups.
+
+`kern emit-asm` requires Clang. `kern build` also requires `wasm-ld` and
+a destination (`-o` overrides the manifest's `output`). Use
+`--emit-llvm=FILE` on a build to retain the input to Clang. Both
+`--opt=debug` and `--opt=release` keep the safety checks. The library
+target excludes the native object cache, executable commands such as
+`kern run`, `kern test` and `kern debug`, and executable actions of `dev`.
+Use a WebAssembly host to exercise the library.
+
+### ABI v1
+
+Expect exactly one `kern.abi` custom section with a one-byte payload
+`0x01`. Public functions are the entry module's non-test `extern "C"`
+definitions, under their source names. Each takes scalar arguments by
+value and returns at most one scalar. Check argument ranges before
+conversion. The WebAssembly type alone loses signedness and pointer intent.
+
+| Kern | WebAssembly | JavaScript |
+|---|---|---|
+| `i32`, `u32` | `i32` | Number, use `x >>> 0` for an unsigned result |
+| `i64`, `isize`, `u64`, `usize`, `RawPtr[T]` | `i64` | BigInt, use `BigInt.asUintN(64, x)` for unsigned values and offsets |
+| `f32`, `f64` | `f32`, `f64` | Number, rounded to the declared precision |
+
+A raw pointer is a byte offset in the instance's exported `memory`. Zero
+denotes null. Memory is unshared and little-endian. Data pointers and
+`usize` occupy eight bytes. Keep slices and aggregates inside Kern.
+A wrapper can accept a pointer and length and construct a view under an
+explicit `unsafe` contract. The host is responsible for the memory's
+provenance and lifetime.
+
+### Buffers and the linear stack
+
+The module reserves its initial pages for the stack and static data.
+Between calls, the host grows memory and takes the old page count times
+65,536 as the base of the new space. Recreate typed arrays after growth.
+If growth fails, skip the call. Check alignment, length, end offset,
+capacity and exact numeric conversions before constructing each view.
+Initialize input and grant exclusive access to mutable output. Keep
+borrowed ranges valid for the call only. Never reenter the instance or
+mutate its memory concurrently.
+
+`--stack-bytes=N` overrides `stack_bytes` in `kern.mod`. The usable stack
+defaults to 1,048,576 bytes. The compiler accepts 65,536 to 1,073,741,824
+inclusive, rounds up to 16, then adds 16 reserved bytes for the initial
+stack pointer. Each linear frame must fit between address 16 and that
+pointer, even after the host grows memory. A failed check traps with
+`stack`. The module ignores `KERN_STACK_BYTES` and has no system allocator.
+
+### Failure ends the instance
+
+The only permitted import is the optional function
+`env.kern_trap(kind: i32, start: i64, end: i64, file: i64)` with no
+result. A Kern trap calls it once. The host copies the record and throws.
+If the import returns, WebAssembly `unreachable` stops execution. Kern
+runs no destructors or releases on this path.
+
+The kind is the zero-based index in the [ABI v1 table](../specs/wasm64/SPEC.md#r9-traps-and-host-termination).
+Start and end are unsigned byte offsets for a half-open span, both zero
+when absent. File points to a NUL-terminated UTF-8 source name, or is zero
+when unknown. The thread identifier is implicitly zero.
+
+Discard the instance after **any** exceptional invocation. The engine
+can exhaust its own call stack or resources before a Kern check runs.
+Preserve the engine error in that case, without inventing a Kern trap kind
+or span. A fresh instance of the same compiled module can be used.
+The [reference host](../examples/wasm64/host.mjs) hides the exports and
+enforces retirement for trusted ABI v1 modules.

@@ -62,6 +62,55 @@ jobs:
         # package that is only slow should not fail the run
         run: go test ./... -timeout 20m
 
+  wasm64:
+    name: wasm64 (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      KERN_REQUIRE_WASM64: "1"
+      CHROME_VERSION: "159.0.8154.112"
+      CHROME_SHA256: "6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "26.15.1"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install matching LLVM tools and the Wasmtime validator
+        run: |
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-20 lld-20 llvm-20
+          # lld ships distinct wasm-ld and ld.lld front ends.
+          test -x /usr/lib/llvm-20/bin/wasm-ld
+          echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
+          python -m pip install --only-binary=:all: wasmtime==51.0.0
+          echo "PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+
+      - name: Install pinned Chrome for Testing
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip" -o chrome.zip
+          echo "$CHROME_SHA256  chrome.zip" | sha256sum -c -
+          unzip -q chrome.zip
+          ./chrome-linux64/chrome --version
+          echo "CHROME_BIN=$RUNNER_TEMP/chrome-linux64/chrome" >> "$GITHUB_ENV"
+          # Ubuntu restricts user namespaces outside the system Chrome path.
+          # Use the installed Chrome sandbox helper when available.
+          if test -x /opt/google/chrome/chrome-sandbox; then
+            echo "CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox" >> "$GITHUB_ENV"
+          fi
+
+      - name: Qualify debug and release libraries on three hosts
+        run: scripts/test-wasm64.sh
+
   # The fixtures under AddressSanitizer, LeakSanitizer and
   # UndefinedBehaviorSanitizer, in the program and in the runtime
   # (specs/runtime RA5).

@@ -22,6 +22,45 @@ A binary reports its version with `kern version` (JSON) or
   build in a tree with a stray file says `-dirty` even when the tracked
   files are clean.
 
+## Wasm64 qualification
+
+For a release advertising Wasm64, run [the qualification suite](../scripts/test-wasm64.sh)
+on Linux and macOS arm64 at the candidate revision. See the
+[Linux job](../.github/workflows/ci.yml) for tool versions. Check that
+`clang --print-targets` includes `wasm64` and that `llvm-nm` and `wasm-ld`
+are on `PATH` separately from the bare-metal linker `ld.lld`. Set
+`CHROME_BIN` and `PYTHON` if needed to select Chrome and a Python
+interpreter with the Wasmtime package.
+
+```bash
+scripts/test-wasm64.sh
+```
+
+Record the tool versions, compiler revision, debug and release module
+sizes and hashes, engine results and any failures in the
+[qualification report](reports/wasm64.md). For each build, compare the
+same module bytes across Node, headless Chrome and Wasmtime.
+A skipped case leaves that configuration
+unqualified. Keep the native bootstrap and QEMU checks in the release gate.
+
+The distributed Go compiler embeds its Wasm support code. Clang, LLD,
+host code and engines are separate dependencies. Smoke-test the extracted
+compiler outside the checkout with only the following `math.kern` source.
+
+```kern
+module math
+extern "C" func twice(x: i32) -> i32 { return x * 2i32 }
+```
+
+```bash
+kern check --target=wasm64 math.kern
+kern build --target=wasm64 -o math.wasm math.kern
+```
+
+A successful build writes `math.wasm` silently. Confirm that a Memory64
+host gets 42 from `twice(21)`. The self-hosted bootstrap compiler does
+not implement this target.
+
 ## Steps
 
 The release workflow checks Linux CI. The separate

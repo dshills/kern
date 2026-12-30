@@ -1,6 +1,6 @@
 # Examples
 
-Twenty-eight kern programs demonstrating the language, standard library, runtime,
+These Kern programs demonstrate the language, standard library, runtime,
 tooling, and self-hosting components. Every tool in the application groups runs
 a self-contained demonstration when invoked with no arguments.
 
@@ -26,6 +26,7 @@ Run tests inside a project example:
 | [`btree`](btree/) | B-tree using checked `Pool` handles |
 | [`arena_ast`](arena_ast/) | Expression AST allocated in an `Arena` |
 | [`packet_parser`](packet_parser/) | Bounds-checked binary packet decoder (also used in machine-API examples) |
+| [`wasm64`](wasm64/) | Compile the packet decoder into a Memory64 library and call it from an offline browser demo |
 | [`thread_handoff`](thread_handoff/) | Ownership transfer across threads with `Send` and `Mutex` |
 | [`properties`](properties/) | Generate byte pairs and byte orders, check a round trip and [replay failures](../docs/dev.md#property-tests) |
 | [`property_lab`](property_lab/) | [Guide a search](../docs/dev.md#coverage-guided-testing), bound integers, draw Unicode records and compare a two-slot stack to a reference model |

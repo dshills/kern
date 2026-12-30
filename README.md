@@ -12,15 +12,16 @@
 <p align="center">
   <a href="#installing">Install</a> ·
   <a href="#building">Build a ray tracer</a> ·
-  <a href="examples/README.md">28 examples</a> ·
+  <a href="examples/README.md">Examples</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/INDEX.md">Documentation</a>
 </p>
 
 kern is an experimental systems language with Go-inspired syntax, no garbage
-collector, and no lifetime annotations. Run a program in the interpreter or
-compile it to native code through LLVM. Ask the compiler where a value moves,
-which lines can allocate, and why a bounds check survived optimization.
+collector, and no lifetime annotations. Run a program in the interpreter,
+compile a native executable, or build a [WebAssembly library](#webassembly-libraries)
+through LLVM. Ask the compiler where a value moves, which lines can allocate,
+and why a bounds check survived optimization.
 
 ## Same output, one new allocation site
 
@@ -130,6 +131,41 @@ See [clean builds and rebuilds on Linux and M1 Pro](docs/reports/llvm-codegen.md
 AArch64 `virt` and x86-64 `q35` machines. Use `qemu-system-aarch64` or
 `qemu-system-x86_64` to run the images. See the [porting guide](docs/freestanding-porting.md).
 
+### WebAssembly libraries
+
+With the Go compiler built from this checkout, compile the
+[packet parser](examples/packet_parser/parser.kern) and its
+[buffer adapter](examples/wasm64/src/packet.kern) into a single Memory64 module.
+Checking needs only kern. Building requires a Wasm64-capable `clang` and
+`wasm-ld` on `PATH`.
+
+```bash
+kern check --target=wasm64 examples/packet_parser/parser.kern examples/wasm64/src/packet.kern
+kern build --target=wasm64 --opt=release --stack-bytes=65536 -o packet.wasm \
+  examples/packet_parser/parser.kern examples/wasm64/src/packet.kern
+```
+
+A host calls the entry module's `extern "C"` definitions directly. Omit
+`main`. To try the result in a Memory64-capable Node, run this from the
+repository root. The six-byte header declares one byte of payload.
+
+```bash
+node --input-type=module <<'JS'
+import {readFileSync} from "node:fs";
+import {openLibrary} from "./examples/wasm64/host.mjs";
+const lib = openLibrary(readFileSync("packet.wasm"), {packet_sum: ["usize", "u32"]});
+const p = lib.reserve(7);
+lib.view(p, 7).set([0, 1, 0, 2, 0, 1, 42]);
+console.log(lib.call("packet_sum", p, 7)); // 42n
+JS
+```
+
+Set `"target":"wasm64"` in `kern.mod` to select the library environment
+by default. Use `kern check` or `kern dev --check-only` during development.
+The host owns the buffers and must discard an instance after a failed call.
+See the [example](examples/wasm64/README.md), [ABI and memory rules](docs/runtime.md#14-wasm64-libraries)
+and [qualification results](docs/reports/wasm64.md).
+
 ## Ownership you can read
 
 In safe kern, a function can read a value with `view`, change it with `edit`,
@@ -202,7 +238,7 @@ diagnostics, try `kern check --human examples/vector/vector.kern`.
 | `show-reach`, `gate` | Inspect a function and its callees or compare their costs with a baseline. |
 | `format`, `apply-structured-edit` | Format source (`-w` to write) or apply a semantic edit from a JSON request. |
 | `run`, `build`, `debug` | Interpret, compile, or launch LLDB with the `kern-own` ownership command. |
-| `emit-ir`, `emit-asm` | Inspect kern's semantic IR or the LLVM IR emitted by the backend. |
+| `emit-ir`, `emit-asm` | Inspect kern's semantic IR or target assembly. |
 | `test` | Compare tests across the interpreter and native builds. |
 | `lsp` | Start the [language server](docs/editors.md) for diagnostics, hover, navigation, and refactoring. |
 | `version`, `help` | Inspect the compiler version and supported schemas or list commands. |
@@ -432,8 +468,9 @@ reports which bodies it checked. Use `dev --check-only` to watch for saves.
 For isolated tests, try `kern-self dev --affected --explain`. Edit a
 function and the next run shows which tests reached it and how. The
 session keeps previous failures in the run. If even one edit has no
-known test caller, it runs the whole filtered suite. Source edits still
-require a native rebuild.
+known test caller, it runs the whole filtered suite. Native dev sessions
+[reuse unchanged objects in memory](docs/reports/dev.md#native-object-reuse).
+Source edits still require a fresh link.
 
 **Try a fix without touching the file.** The native compiler flags
 `v.lenn`, suggests replacing just `lenn` with `len` and can recheck its
@@ -464,7 +501,7 @@ A passing run writes nothing to the project. On failure, `--capture` uses
 `shasum` to name a JSON file in `kern.regressions/`. Commit that file with
 the fix. Both compilers run the saved input before generating fresh cases.
 The shipping Go CLI still supplies the interpreter,
-incremental object builds, coverage-guided search and deterministic scheduling.
+persistent on-disk object caches, coverage-guided search and deterministic scheduling.
 
 Try compiling [kawk](examples/kawk/), an AWK interpreter written in Kern.
 The following pipeline adds up the second column and prints `12`.
@@ -623,7 +660,7 @@ of the `oom` trap.
 | [Standard library](docs/stdlib.md) | UTF-8 and formatting in `std/str`, borrowed lookups and iteration in `std/map`, plus `std/io`, `std/json`, `std/process`, `std/time`, `std/sync`, `std/mem`, `std/net`, `std/signal`, `std/rand`, `std/regex`, `std/prop`, and `std/stateful`. |
 | [Compiler](compiler/) and [runtime](docs/runtime.md) | The Go implementation, reference interpreter, LLVM backend, and hosted and freestanding C runtimes. |
 | [Capabilities](docs/capabilities.md) | Supply a fake clock for tests or restrict a module's access to host facilities and `unsafe`. |
-| [Documentation index](docs/INDEX.md) | The language specification, ownership reference, 17 architecture decisions, and engineering reports. |
+| [Documentation index](docs/INDEX.md) | The language specification, ownership reference, 18 architecture decisions, and engineering reports. |
 
 To test the compiler itself, run `go test ./... -timeout 20m`. The suite
 compares interpreter and native results. Freestanding tests can skip when

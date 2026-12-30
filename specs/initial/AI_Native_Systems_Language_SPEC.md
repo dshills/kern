@@ -165,9 +165,30 @@ Each must have a fixture and a one-page note stating whether it is expressible i
 intrusive linked lists (unsafe internals, handle API); self-reference, parent pointers, cycles (handles); interior pointers after container growth (rejected by §5.4); two simultaneous edits into one pool (`get2`, runtime disjointness); FFI lifetime mismatch (owned registration object whose destructor unregisters); partially initialized objects (`out` + definite initialization); destructor reentrancy (impossible, §5.7); concurrent container access (`Send`/`Share` derivation, `Mutex`); large-object construction without copies (`out`). Callbacks retaining references are not an adversarial case: they are not expressible in safe code. Async suspension and cancellation are out of scope; the recorded constraint is that no `view`/`edit` is permitted to be live across a suspension point in any future async design, which must be built from owned state machines.
 
 ## 6. Runtime and low-level support
-No mandatory GC or scheduler. Define startup, trap behavior, TLS, stack checks, OOM handling, allocation APIs, and a freestanding mode with no OS assumptions. **Stack exhaustion** on every target is a trap of kind `stack`: hosted targets use a guard page and the runtime's signal or exception handler; freestanding targets use a compiler-inserted stack-limit check in every function prologue (disabled only by an explicit unsafe build option, which then documents stack overflow as a trusted-boundary obligation). Support explicit heap allocators, arenas, slab pools, and custom page allocators as library types (§5.6). Track allocator lifetime versus object lifetime: a container owns its allocator or holds it by `own Shared[Allocator]`.
+No mandatory GC or scheduler. Define startup, trap behavior, TLS, stack checks, OOM handling, allocation APIs, and a freestanding mode with no OS assumptions. **Exhaustion of the Kern stack** is a trap of kind `stack`. For executables, hosted targets use a guard page and the runtime's signal or exception handler; freestanding targets use a compiler-inserted stack-limit check in every function prologue (disabled only by an explicit unsafe build option, which then documents stack overflow as a trusted-boundary obligation). Support explicit heap allocators, arenas, slab pools, and custom page allocators as library types (§5.6). Track allocator lifetime versus object lifetime: a container owns its allocator or holds it by `own Shared[Allocator]`.
 
-**Trap semantics *[ADR-6]*:** A panic is a trap. A trap runs no destructors and no release functions, unwinds no frames, and must not be caught or resumed. The runtime invokes the registered trap handler, `func(view TrapInfo)`, at most once on the trapping thread (a trap inside the handler terminates immediately), then terminates: in freestanding mode by halting, in hosted mode by aborting the process. `trap.set_handler(f: func(view TrapInfo)) -> func(view TrapInfo)` installs `f` process-wide as a single atomic `seq_cst` exchange and returns the previously installed handler; a trapping thread selects the handler by one atomic `seq_cst` load at the moment of the trap, so concurrent replacements are totally ordered and each trap runs exactly one handler; the default handler writes `TrapInfo` to standard error in hosted mode and is a no-op in freestanding mode. `TrapInfo` carries the trap kind (`bounds`, `overflow`, `div_zero`, `shift`, `conversion`, `generation`, `vacant`, `identity`, `disjoint`, `oom`, `stack`, `explicit`, `unreachable`), the source location, and the thread identifier. The trap handler is the only cleanup hook; programs that must flush or release external resources on failure do so there, without relying on destructors. Errors that a program is expected to handle are values (`Result[T, E]`) with `?` propagation. Consequence: no landing pads, no exception-safety obligations in unsafe code, static destructor points.
+**Trap semantics *[ADR-6]*:** A panic is a trap. A trap runs no destructors and no release functions, unwinds no frames, and must not be caught or resumed. For hosted and freestanding programs the runtime invokes the registered trap handler, `func(view TrapInfo)`, at most once on the trapping thread (a trap inside the handler terminates immediately), then terminates: in freestanding mode by halting, in hosted mode by aborting the process. `trap.set_handler(f: func(view TrapInfo)) -> func(view TrapInfo)` installs `f` process-wide as a single atomic `seq_cst` exchange and returns the previously installed handler; a trapping thread selects the handler by one atomic `seq_cst` load at the moment of the trap, so concurrent replacements are totally ordered and each trap runs exactly one handler; the default handler writes `TrapInfo` to standard error in hosted mode and is a no-op in freestanding mode. `TrapInfo` carries the trap kind (`bounds`, `overflow`, `div_zero`, `shift`, `conversion`, `generation`, `vacant`, `identity`, `disjoint`, `oom`, `stack`, `explicit`, `unreachable`), the source location, and the thread identifier. The trap handler is the only cleanup hook; programs that must flush or release external resources on failure do so there, without relying on destructors. Errors that a program is expected to handle are values (`Result[T, E]`) with `?` propagation. Consequence: no landing pads, no exception-safety obligations in unsafe code, static destructor points.
+
+**Wasm64 libraries (Rule 6.11, [ADR-018](../../docs/decisions/ADR-018-wasm64.md)).**
+A WebAssembly host calls exports synchronously. The instance owns one
+unshared little-endian Memory64. Its linear stack grows down to a reserved
+16-byte guard. Check the adjusted pointer against both bounds before frame
+access, including in generated helpers. The host may grow memory between
+calls for its own buffers. A raw pointer is a 64-bit byte offset in this
+instance, with zero reserved for null. The caller must satisfy the wrapper's
+alignment, initialization, lifetime and exclusivity contract.
+
+On a Kern trap, call `env.kern_trap(kind, start, end, file)` once and
+execute `unreachable` if it returns. The kind is the zero-based index in
+the §6 list above. The other arguments are unsigned half-open byte offsets
+and a pointer to the NUL-terminated UTF-8 source name. Zero offsets together
+mean no span, and a zero pointer means no file. Thread ID is implicitly
+zero. The host copies the record and terminates the invocation. Every
+exceptional invocation ends the instance's usable lifetime. Engine
+resource exhaustion, including the engine's own call stack, can precede a
+Kern instruction. Preserve such failures as engine errors without assigning
+a Kern kind or location. [The target contract](../wasm64/SPEC.md) defines
+the memory, stack and failure rules in R7–R10.
 
 **Allocator interface.** `interface Allocator { func alloc(edit self, size: usize, align: usize) -> Result[RawPtr, AllocErr]; func free(edit self, ptr: RawPtr, size: usize, align: usize) }`, with `union AllocErr { OutOfMemory }`. Obligations: `align` must be a power of two not exceeding 4096, and `size` a multiple of `align`, else the implementation traps with kind `explicit`; a successful `alloc` returns uninitialized memory of at least `size` bytes whose address is a multiple of `align`, owned by the caller until passed to `free`; `free` must receive exactly the `ptr`, `size`, and `align` of one prior successful `alloc` on the same allocator, exactly once, and the memory is then no longer the caller's (both are unsafe raw-pointer operations). `size == 0` is permitted and returns a unique non-null pointer that must still be freed. `edit self` makes an allocator exclusive; an allocator shared between threads is `Shared[Mutex[A]]` or an `Interior` allocator with internal synchronization. Every container that allocates takes `own A` where `A: Allocator`, or `own Shared[Mutex[A]]`; the hosted standard library provides `SystemAllocator`, and the freestanding mode provides none (ADR-11 decides which, if any, becomes mandatory). *(As implemented: `Box`, `Vec`, `Pool` and `Arena` allocate from `SystemAllocator`, which both runtimes provide (ADR-011 amendment); `BoxIn[T, A]` and `VecIn[T, A]` take `own A` where `A: Allocator`, `specs/alloc-containers/SPEC.md`, `docs/ownership.md` rule 5.6.5.)*
 
@@ -184,11 +205,32 @@ source / structured agent edits
  -> ownership / initialization / access / Send-Share checker
  -> typed, ownership-aware semantic IR
  -> checked lowering and optimization (IR validator after every pass)
- -> native backend -> native objects / freestanding binaries
+ -> LLVM backend -> native objects / freestanding binaries / Wasm64 libraries
 ```
 **Normative behavior.** The compiler must expose the semantic IR (`emit-ir`), must execute it directly in an interpreter mode that is available from Phase 1, and must produce native objects with the C ABI from Phase 2 and freestanding targets from Phase 3.
 
 **C ABI subset (Phase 2).** A function declared `extern "C"` (exported or imported) uses the target's C calling convention and an unmangled symbol equal to its name. Its parameter and return types must be: integer types, `f32`, `f64`, `bool`, raw pointers, or `Copy` structs whose fields are recursively of these types (laid out per §4.1); any other type, including `own`/`view`/`edit`/`out` parameters, slices, unions, and generics, is `FFI_UNSUPPORTED_TYPE`. Variadic functions are not supported. Calling an imported `extern "C"` function is an unsafe operation, and so is using one as a function value (the function that makes the value takes the obligation for every later call); exporting one is safe, and a trap inside it terminates per §6.
+
+**Wasm64 ABI v1.** The entry module must have at least one non-test
+`extern "C"` function definition and no `main`. After the ordinary C ABI
+checks, export each such definition under its unmangled name. The allowed
+by-value parameters and optional single result are `i32` and `u32` (Wasm
+`i32`), `i64`, `u64`, `isize`, `usize` and `RawPtr[T]` (Wasm `i64`), or
+`f32` and `f64` at their declared width. Also export `memory`. Keep other
+definitions private. The only permitted import is the §6 trap function
+`(i32, i64, i64, i64) -> ()`. Exactly one `kern.abi` custom section carries
+the single byte `0x01`.
+
+Check budgets and capability restrictions before pruning. Validate
+availability over all blocks reached from the exports in unoptimized
+semantic IR, including references, matching indirect targets, intrinsic
+callbacks, releases and nested drops. Internal code may use aggregates,
+slices, generics, closures, destruction and contracted raw accesses.
+Reject reachable foreign declarations without bodies, assembly, explicit
+SIMD, TLS, atomics, synchronization, threads, handler installation and
+unprovided services such as system allocation, clocks and I/O. An
+unreferenced helper may use hosted facilities. The precise rules for
+selection, symbols, signatures and reachability are [R1–R6](../wasm64/SPEC.md).
 
 **Prototype implementation notes (non-normative).** The prototype compiler is written in Go; the compiler's own GC does not imply GC in produced programs. The native backend emits textual LLVM IR and invokes `clang`/`llc`, which avoids native bindings; a C-emitting backend is the fallback for targets LLVM does not serve.
 
@@ -201,7 +243,7 @@ source / structured agent edits
 
 **Testing.** Every fixture is tagged with the earliest phase in which it is executable: ownership, initialization, access, and trap fixtures from Phase 1; FFI fixtures from Phase 2; concurrency and freestanding fixtures from Phase 3. Before its phase a fixture is `check`-only. Every accepted fixture carries an expected-output file. From its phase, the interpreter's observable output must match it, and from Phase 2 or its phase, whichever is later, the native backend's output must match it as well (differential testing). Every rejected fixture must produce the same set of diagnostic codes from `check` regardless of backend; rejected fixtures are not executed.
 
-**Machine API.** Every command reads one JSON request on standard input and writes one JSON response on standard output; both carry `schema_version`. Request: `{"schema_version", "command", "files": [path], "target"?: string, "span"?: {"file": path, "start": int, "end": int}, "edit"?: <structured edit>, "roots"?: [string]}`. `roots` is required by `show-reach` (rule 7.7) and ignored by every other command. `span` names one of `files` and is required by `explain-ownership` (`API_MISSING_SPAN` otherwise) and ignored by every other command. `target` is an LLVM-style target triple; when absent, the host target is used. Every result is computed for that target; exactly the results of `show-layout`, `show-copies`, `show-effects`, and `emit-asm` carry a `target` field. Response: `{"schema_version", "ok": bool, "result": <command-specific object>, "diagnostics": [diagnostic]}`. Failure: `ok=false`, a non-empty `diagnostics` array, and exit code 2 for user errors or 3 for internal errors. Diagnostics carry stable codes, spans, related locations, the violated rule number, and optional machine-applicable fixes. Every code (`OWN_*`, `INIT_*`, `ACC_*`, `SEND_*`, `SHARE_*`, `UNSAFE_*`) maps to one numbered rule in the language reference. Commands: `check`, `format`, `explain-ownership`, `show-layout`, `show-allocations`, `show-copies`, `show-effects`, `show-bounds-checks`, `emit-ir`, `emit-asm`, and `apply-structured-edit`. The `result` schema of each command and the structured-edit format are specified normatively in §16; `tools/agent-api/schema.md` is the machine-readable copy and must match §16 for the same `schema_version`. Every reported fact is labeled `proven`, `runtime-checked`, `assumed-unsafe`, `estimated`, or `unknown`; the label is derived from the IR provenance tags, never from heuristics. Results whose schema in §16 carries no `label` field (`check`, `format`, `show-layout`, `emit-ir`, `emit-asm`, `apply-structured-edit`) are `proven` by construction and are exempt.
+**Machine API.** Every command reads one JSON request on standard input and writes one JSON response on standard output; both carry `schema_version`. Request: `{"schema_version", "command", "files": [path], "target"?: string, "span"?: {"file": path, "start": int, "end": int}, "edit"?: <structured edit>, "roots"?: [string]}`. `roots` is required by `show-reach` (rule 7.7) and ignored by every other command. `span` names one of `files` and is required by `explain-ownership` (`API_MISSING_SPAN` otherwise) and ignored by every other command. `target` selects an LLVM-style target triple under §16, with the host as the default for hosted requests. Every result is computed for that target; exactly the results of `show-layout`, `show-copies`, `show-effects`, and `emit-asm` carry a `target` field. Response: `{"schema_version", "ok": bool, "result": <command-specific object>, "diagnostics": [diagnostic]}`. Failure: `ok=false`, a non-empty `diagnostics` array, and exit code 2 for user errors or 3 for internal errors. Diagnostics carry stable codes, spans, related locations, the violated rule number, and optional machine-applicable fixes. Every code (`OWN_*`, `INIT_*`, `ACC_*`, `SEND_*`, `SHARE_*`, `UNSAFE_*`) maps to one numbered rule in the language reference. Commands: `check`, `format`, `explain-ownership`, `show-layout`, `show-allocations`, `show-copies`, `show-effects`, `show-bounds-checks`, `emit-ir`, `emit-asm`, and `apply-structured-edit`. The `result` schema of each command and the structured-edit format are specified normatively in §16; `tools/agent-api/schema.md` is the machine-readable copy and must match §16 for the same `schema_version`. Every reported fact is labeled `proven`, `runtime-checked`, `assumed-unsafe`, `estimated`, or `unknown`; the label is derived from the IR provenance tags, never from heuristics. Results whose schema in §16 carries no `label` field (`check`, `format`, `show-layout`, `emit-ir`, `emit-asm`, `apply-structured-edit`) are `proven` by construction and are exempt.
 
 Example diagnostic:
 ```json
@@ -313,6 +355,24 @@ The skeptical architecture review this document originally requested has been pe
 - **WAL** — write-ahead log; a database durability structure.
 
 ## 16. Machine API schemas (normative, `schema_version` 0.6)
+
+**Target selection.** Normalize `wasm64` to `wasm64-unknown-unknown`
+before comparing request and CLI targets. A disagreement is
+`API_TARGET_CONFLICT`. Either overrides the manifest target. Report the
+full triple in every result carrying `target`. The triple implies the
+`wasm` environment. An explicit CLI environment overrides the manifest
+environment independently. Reject incompatible combinations and other
+`wasm32` or `wasm64` triples with `CLI_INVALID_FLAGS`.
+
+For Wasm64, `check` and `emit-asm` apply the §7 library rules. Static
+test diagnostics and test budgets still apply to `check`, but only
+non-test files can supply exports. Inspection and editing do not require
+a complete library. `emit-asm` returns Wasm target assembly. Keep the
+negotiated response shape for all diagnostics, including `WASM_ENTRY`,
+`WASM_SYMBOL`, `WASM_ABI`, `WASM_UNAVAILABLE` (Rule 6.11),
+`WASM_TOOLCHAIN` and `WASM_OUTPUT` (Rule P.6). The library ABI version
+is independent of `schema_version`.
+
 Common types: `span = {"start": int, "end": int}` (byte offsets, half-open); `loc = {"file": string, "span": span}`; `label = "proven" | "runtime-checked" | "assumed-unsafe" | "estimated" | "unknown"`; `diagnostic = {"code": string, "severity": "error" | "warning" | "info", "rule": string, "file": string, "span": span, "related": [{"label": string, "start": int, "end": int}], "fix": edit | null, "op_index": int | null, "message": string}`; `op_index` is the zero-based index into the request's `ops` for `EDIT_*` diagnostics and `null` otherwise; `message` is the compiler's one-sentence text for the diagnostic, the one the human rendering prints, and is not stable across compiler versions as `code` and `rule` are. A request at an older `schema_version` is answered at that version, in its shape: 0.5 lacks the `show-reach` command (`API_UNKNOWN_COMMAND`) and is otherwise the same; 0.4 also lacks `reason` and `hint` in `show-bounds-checks`; 0.3 also lacks `trap_kinds` in `show-effects`; 0.2 also lacks the diagnostics' `message`. `tools/agent-api/schema.json` is the machine-readable copy of this section.
 
 | Command | `result` object |

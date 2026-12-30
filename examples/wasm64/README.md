@@ -5,7 +5,7 @@ Clang and wasm-ld on PATH. The demo builder needs Node with Memory64.
 
 ```sh
 mkdir -p dist/wasm
-kern build --target=wasm64 --opt=release -o dist/wasm/packet.wasm \
+kern build --target=wasm64 --opt=release --stack-bytes=65536 -o dist/wasm/packet.wasm \
     examples/wasm64/src/packet.kern examples/packet_parser/parser.kern
 node examples/wasm64/demo.mjs dist/wasm/packet.wasm dist/wasm/packet.html
 ```

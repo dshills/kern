@@ -1,6 +1,8 @@
 # Making wasm64 a first-class Kern target
 
-**Plan for [SPEC.md v0.1](SPEC.md) · Proposed · 2026-12-30**
+**Plan for [SPEC.md v0.1](SPEC.md) · Implemented · 2026-12-30**
+
+[Qualification results and reproduction instructions](../../docs/reports/wasm64.md)
 
 Ship a library target through the Go reference compiler. Use the existing
 LLVM backend and a separate Wasm linker path. Keep the prototype available

@@ -36,7 +36,7 @@ This compiler answers requests at `schema_version` `0.2`, `0.3`, `0.4`, `0.5`, `
 | `SchemaVersion` | `schema_version` | string | `"0.6"`, `"0.5"`, `"0.4"`, `"0.3"` or `"0.2"`, answered at that version; anything else is `API_UNSUPPORTED_SCHEMA`, answered at 0.6. |
 | `Command` | `command` | string | One of the twelve commands. |
 | `Files` | `files` | [string] | Source file paths; an empty array is `API_NO_FILES`, an unreadable file `API_FILE_NOT_FOUND`. |
-| `Target` | `target` | string | Optional. LLVM-style target triple; when absent, the host target is used. Every result is computed for that target. |
+| `Target` | `target` | string | Optional. LLVM-style target triple. The alias `wasm64` resolves to `wasm64-unknown-unknown`. Request and CLI targets must agree and override the manifest. Hosted requests default to the host. |
 | `Span` | `span` | `RequestSpan` | Optional. Names one of `files`. Required by `explain-ownership` (`API_MISSING_SPAN` otherwise) and ignored, never validated, by every other command. |
 | `Edit` | `edit` | `StructuredEdit` | Optional. The structured edit applied by `apply-structured-edit`. |
 | `Roots` | `roots` | [string] | Optional. The functions `show-reach` reports on, each named as `show-effects` names it at `--opt=debug` without a specialization suffix (`p.hot`, `Acc.add`). Required by `show-reach`, with at least one name (`API_MALFORMED_REQUEST` otherwise), and ignored by every other command. |
@@ -351,7 +351,7 @@ Textual semantic IR for the request files. Proven by construction; no `label`.
 
 ### emit-asm
 
-Native assembly for the request target. Proven by construction; no `label`.
+Assembly for the request target, including Wasm64. Proven by construction. No `label`.
 
 #### `EmitAsmResult`
 
