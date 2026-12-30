@@ -125,15 +125,30 @@ jobs:
       - name: Qualify debug and release libraries on three hosts
         run: scripts/test-wasm64.sh
 
+      - name: Install graphics dependencies and pinned Firefox
+        timeout-minutes: 10
+        env:
+          FIREFOX_SHA256: "525d33daba755317d75b9fad1cfadce78336ef40f1225440493cc4045023c2e6"
+        run: |
+          npm --prefix examples/web-graphics ci
+          examples/web-graphics/node_modules/.bin/playwright install-deps firefox
+          # Playwright's downloader stalled after transferring the entire archive.
+          # Keep its patched browser and lockfile revision, with a bounded transfer.
+          revision=$(node -p 'require("./examples/web-graphics/node_modules/playwright-core/browsers.json").browsers.find(b => b.name === "firefox").revision')
+          cd "$RUNNER_TEMP"
+          curl -fsSL --max-time 90 --retry 3 "https://cdn.playwright.dev/dbazure/download/playwright/builds/firefox/$revision/firefox-ubuntu-24.04.zip" -o firefox.zip
+          echo "$FIREFOX_SHA256  firefox.zip" | sha256sum -c -
+          unzip -q firefox.zip
+          "$RUNNER_TEMP/firefox/firefox" --version
+          echo "FIREFOX=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+
       - name: Test both graphics targets in pinned Chrome and Firefox
+        timeout-minutes: 15
         shell: bash
         env:
           FIREFOX_HEADED: "1"
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          npm --prefix examples/web-graphics ci
-          # The lock selects the Playwright Firefox revision.
-          examples/web-graphics/node_modules/.bin/playwright install --with-deps firefox
           xvfb-run -a scripts/test-web-graphics.sh --ci | tee dist-graphics.log
 
       - uses: actions/upload-artifact@v4
