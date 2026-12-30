@@ -75,12 +75,18 @@ func main() -> u64 {
 // the expected output from both (specs/std-process PLAN.md Phase 2,
 // step 8).
 
-// TestMain removes the kern binary the TestProcess* tests share. The
+// TestMain removes the binaries shared by process and compiler tests. The
 // interpreter runs inside this process, so the heap floor the kern command
 // sets for itself is set here too.
 func TestMain(m *testing.M) {
 	heapfloor.Set(heapfloor.Default)
 	code := m.Run()
+	if selfhostBuilds.dir != "" {
+		if err := os.RemoveAll(selfhostBuilds.dir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 1
+		}
+	}
 	if kernBin != "" {
 		_ = os.RemoveAll(filepath.Dir(kernBin))
 	}

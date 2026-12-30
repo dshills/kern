@@ -3,10 +3,12 @@ package tests
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/dshills/kern/compiler/ast"
@@ -171,16 +173,44 @@ func selfhostBin(t *testing.T, dir string) string {
 	return selfhostBinAt(t, dir, "release")
 }
 
+// Each immutable compiler fixture is shared only for this test process.
+// Keep the parser example, debug compiler and release compiler distinct.
+// Explicit KERN_FRONT binaries bypass this helper and remain caller-owned.
+type selfhostBuild struct {
+	project, level string
+}
+
+var selfhostBuilds struct {
+	sync.Mutex
+	dir  string
+	bins map[selfhostBuild]string
+}
+
 func selfhostBinAt(t *testing.T, dir, level string) string {
 	t.Helper()
+	key := selfhostBuild{dir, level}
+	selfhostBuilds.Lock()
+	defer selfhostBuilds.Unlock()
+	if bin := selfhostBuilds.bins[key]; bin != "" {
+		return bin
+	}
+	if selfhostBuilds.dir == "" {
+		tmp, err := os.MkdirTemp("", "kern-compiler-test-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		selfhostBuilds.dir = tmp
+		selfhostBuilds.bins = make(map[selfhostBuild]string)
+	}
 	pr := project.Load(dir, []string{"main.kern"})
 	if len(pr.Diags) > 0 {
 		t.Fatalf("project: %s", pr.Diags[0].Message)
 	}
-	bin := filepath.Join(t.TempDir(), "selfhost_parser")
+	bin := filepath.Join(selfhostBuilds.dir, fmt.Sprintf("compiler-%d", len(selfhostBuilds.bins)))
 	if ds, err := native.Build(pr.Files, bin, native.Options{Opt: level}); err != nil || len(ds) > 0 {
 		t.Fatalf("build: %v %v", err, ds)
 	}
+	selfhostBuilds.bins[key] = bin
 	return bin
 }
 
