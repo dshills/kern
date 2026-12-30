@@ -5,6 +5,29 @@ the tag runs `.github/workflows/release.yml`, which checks the tag and the
 changelog, builds the archives reproducibly and publishes them. The contract
 is `specs/release-v0.1/SPEC.md`.
 
+## Before pushing
+
+Enable the [pre-push hook](../.githooks/pre-push) once per clone from the
+repository root. If you already use a custom hooks directory, call
+`.githooks/pre-push` from your existing hook and pass it Git's ref list
+on standard input instead of replacing your configuration.
+
+```sh
+git config --local core.hooksPath .githooks
+```
+
+The hook runs `TestHostedOnlyInventory` in a temporary snapshot of each
+distinct commit being pushed as a branch or tag tip. It skips deletions
+and leaves the checkout untouched. Adding an example or fixture can
+change the corpus count even when the runtime requirements stay the same.
+To refresh a stale report, run this on the affected branch with the
+intended changes present, then review and commit the [report](reports/freestanding-availability.md).
+
+```sh
+go test ./compiler/analysis -run '^TestHostedOnlyInventory$' -update-hosted-inventory
+git diff -- docs/reports/freestanding-availability.md
+```
+
 ## Versions
 
 Tags are `v` followed by a Semantic Versioning 2.0.0 version without build

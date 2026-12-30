@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Check the outgoing tree even when HEAD or the working files differ.
+check_inventory() (
+    tip=$1
+    snapshot=$(mktemp -d)
+    trap 'rm -rf "$snapshot"' EXIT
+    echo "Checking hosted-only inventory for ${tip:0:12}..." >&2
+    git archive "$tip" | tar -x -C "$snapshot"
+    cd "$snapshot"
+    if ! GOWORK=off go test -trimpath -count=1 ./compiler/analysis -run '^TestHostedOnlyInventory$' >&2; then
+        cat >&2 <<'EOF'
+Push blocked. To refresh a stale inventory, run the following on the affected branch.
+  go test ./compiler/analysis -run '^TestHostedOnlyInventory$' -update-hosted-inventory
+Review and commit docs/reports/freestanding-availability.md before retrying.
+EOF
+        exit 1
+    fi
+)
+
+# Git supplies one line per ref. Branches and annotated tags can share a tip.
+while read -r _ oid _ _; do
+    [[ $oid =~ ^0+$ ]] && continue  # deletion
+    tip=$(git rev-parse --verify "$oid^{}")
+    kind=$(git cat-file -t "$tip")
+    if [[ $kind == commit ]]; then
+        echo "$tip"
+    fi
+done | sort -u | while read -r tip; do
+    check_inventory "$tip" </dev/null
+done
