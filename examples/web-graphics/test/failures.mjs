@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
-import {chromium,firefox} from 'playwright';
+import {withBrowser} from './launch.mjs';
 
 const dir = new URL('../../../dist/web-graphics/',import.meta.url);
-const browser = process.env.FIREFOX ? await firefox.launch({executablePath:process.env.FIREFOX})
-  : await chromium.launch({channel:process.env.CHROME_CHANNEL || 'chrome'});
-try {
+export async function check(browser) {
   for (const test of ['texture','no-renderer','forced','fallback','lifetime']) {
     const page = await browser.newPage({viewport:{width:1200,height:780},reducedMotion:'reduce'});
     const errors = [];
@@ -76,4 +74,5 @@ try {
     console.log(browser.version(),test,'passed');
     await page.close();
   }
-} finally { await browser.close(); }
+}
+if (import.meta.main) await withBrowser(check);

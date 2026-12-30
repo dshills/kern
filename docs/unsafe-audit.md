@@ -249,6 +249,24 @@ a type that is not `Send` refused across threads, and
 exchanges the elements' bytes, so no value is duplicated or lost and no
 destructor runs (`tests/run/swap_at.kern`, with a move-only element type).
 
+## Scene adapter (`std/scene.kern`)
+
+The [scene protocol](../specs/web-graphics/PROTOCOL.md) requires the host
+to provide three live, non-overlapping, 16-byte-aligned regions. The host
+initializes input and state and grants exclusive state and output access.
+The adapter cannot prove provenance or whether an address is mapped.
+
+| Operation | Contract and checks |
+|---|---|
+| `step` | Checks nonzero addresses, alignment, size, wrapping and overlap before opening state as an exclusive `edit[T]`. The caller supplies pointer-free `Copy` state with a valid all-zero representation. Only the callback borrows state. The adapter writes the header after the callback succeeds. |
+| `read_frame` | Reads aligned four-byte words inside the 80 initialized input bytes. The frame passed to the callback contains values only. |
+| `Writer.word`, `Writer.number` | Store one aligned `u32` or `f32` after checking at least four bytes remain. The move-only writer keeps the output pointer and cursor private. |
+
+[Writer tests](../tests/web-graphics/writer/scene_test.kern) check guard
+bytes and capacity failures. [Host tests](../tests/web-graphics/protocol-writer.test.mjs)
+compare both widths with an independent encoder and verify input bytes
+remain unchanged.
+
 ## Benchmarks (`bench/kern/`)
 
 `bench/kern/UNSAFE.md` is the per-block inventory written with the programs;

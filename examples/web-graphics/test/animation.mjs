@@ -1,10 +1,9 @@
 // Measure host-side time. Neither render() return nor RAF implies presentation.
 import {trackUploads} from './uploads.mjs';
 import assert from 'node:assert/strict';
-import {chromium,firefox} from 'playwright';
+import {openBrowser} from './launch.mjs';
 
-const browser = process.env.FIREFOX ? await firefox.launch({executablePath:process.env.FIREFOX})
-  : await chromium.launch(process.env.CHROME_BIN ? {executablePath:process.env.CHROME_BIN} : {channel:process.env.CHROME_CHANNEL || 'chrome'});
+const browser = await openBrowser();
 try {
   for (const mode of ['webgpu','webgl2']) {
     const page = await browser.newPage({viewport:{width:1200,height:780},deviceScaleFactor:1,reducedMotion:'reduce'});

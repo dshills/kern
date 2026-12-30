@@ -7,10 +7,11 @@ import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 
 const path = '/' + randomUUID();
-const scene = process.argv.includes('--scene');
-const file = scene ? 'sculpture-test.html' : 'test.html';
+const box = process.argv.includes('--box');
+const scene = box || process.argv.includes('--scene');
+const file = box ? 'box-test.html' : scene ? 'sculpture-test.html' : 'test.html';
 const page = readFileSync(new URL('../../../dist/web-graphics/'+file,import.meta.url),'utf8');
-async function check(scene) {
+async function check(scene,box) {
   const mode = new URLSearchParams(location.search).get('renderer');
   const status = document.querySelector('#status');
   const info = {mode, userAgent:navigator.userAgent};
@@ -24,14 +25,14 @@ async function check(scene) {
     if (scene) {
       info.backend = host.stats.backend;
       info.before = host.stats;
-      host.pause(false);
-      while (host.stats.frameCount<info.before.frameCount+120) {
+      if (!box) host.pause(false);
+      while (!box && host.stats.frameCount<info.before.frameCount+120) {
         if (host.stats.stopped || performance.now()>deadline) throw Error('Animation stopped');
         await new Promise(resolve=>requestAnimationFrame(resolve));
       }
       host.pause(true);
       info.after = host.stats;
-      if (host.view.get(9).count!==1024 || !host.view.get(1).children.length) throw Error('Incomplete scene');
+      if (!box && (host.view.get(9).count!==1024 || !host.view.get(1).children.length)) throw Error('Incomplete scene');
       const c = document.createElement('canvas');
       c.width=c.height=256;
       const ctx = c.getContext('2d');
@@ -80,13 +81,13 @@ async function check(scene) {
   else status.textContent=info.error || 'Smoke test complete · You can close this tab';
 }
 
-const modes=scene ? ['auto','webgpu','webgl2'] : ['webgpu','webgl2'];
+const modes=['auto','webgpu','webgl2'];
 const results=[];
 const server=createServer(async(req,res)=>{
   if (req.url.split('?')[0]!==path) return res.writeHead(404).end();
   if (req.method==='GET') {
     res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});
-    return res.end(page+'<script>('+check.toString()+')('+scene+')</script>');
+    return res.end(page+'<script>('+check.toString()+')('+scene+','+box+')</script>');
   }
   let body='';
   for await (const chunk of req) {
@@ -114,7 +115,9 @@ for (const [i,r] of results.entries()) {
   if (scene) {
     assert.equal(r.after.instanceUpdates,r.before.instanceUpdates);
     assert.equal(r.after.geometryUpdates,r.before.geometryUpdates);
-    assert.ok(r.after.frameCount>=r.before.frameCount+120);
+    if (box) {
+      assert.equal(r.hit,3);
+    } else assert.ok(r.after.frameCount>=r.before.frameCount+120);
     continue;
   }
   assert.equal(r.before.meshCalls,3);

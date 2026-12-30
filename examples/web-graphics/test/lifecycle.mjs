@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {build} from 'esbuild';
-import {chromium, firefox} from 'playwright';
+import {openBrowser} from './launch.mjs';
 
 const bytes = readFileSync(new URL('../../../dist/web-graphics/box.wasm', import.meta.url));
 const bundle = await build({
@@ -225,9 +225,7 @@ async function exercise({mode, data}) {
   return {mode, cycles:25, attempts, live:host.stats.liveObjects, handlers:handlers.size, frames:app.size};
 }
 
-const browser = process.env.FIREFOX ? await firefox.launch({executablePath:process.env.FIREFOX})
-  : await chromium.launch(process.env.CHROME_BIN ? {executablePath:process.env.CHROME_BIN}
-    : {channel:process.env.CHROME_CHANNEL || 'chrome'});
+const browser = await openBrowser();
 try {
   for (const mode of process.argv.length > 2 ? process.argv.slice(2) : ['webgpu', 'webgl2']) {
     const page = await browser.newPage({viewport:{width:256,height:256}});

@@ -55,8 +55,8 @@ func wasmWrite(t *testing.T, name, content string) {
 func TestWasmCLIExplicitTarget(t *testing.T) {
 	inProject(t, map[string]string{"m.kern": "module m\nfunc helper() {}\n"})
 	t.Setenv("PATH", t.TempDir())
-	if code, out, _ := invoke(t, "", "--help"); code != 0 || !strings.Contains(out, "wasm64") {
-		t.Fatalf("missing wasm64 help: %d %s", code, out)
+	if code, out, _ := invoke(t, "", "--help"); code != 0 || !strings.Contains(out, "--target=wasm32") || !strings.Contains(out, "--target=wasm64") {
+		t.Fatalf("missing Wasm target help: %d %s", code, out)
 	}
 	wasmOK(t, "", "check", "m.kern")
 	wasmReject(t, "WASM_ENTRY", "", "check", "--target=wasm64", "m.kern")

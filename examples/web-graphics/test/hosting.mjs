@@ -9,11 +9,11 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {pathToFileURL} from 'node:url';
-import {chromium} from 'playwright';
+import {openChrome} from './launch.mjs';
 
 const dir = mkdtempSync(join(tmpdir(),'kern-pages-'));
 const dest = resolve(import.meta.dirname,'../../../dist/web-graphics');
-const browser = await chromium.launch({channel:process.env.CHROME_CHANNEL || 'chrome'});
+const browser = await openChrome();
 let server,dev;
 try {
   const project = join(dir,'starter');

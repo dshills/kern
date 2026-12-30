@@ -33,9 +33,9 @@ type Info struct {
 var Registry = map[Code]Info{
 	// §6.11 Wasm libraries
 	"WASM_ENTRY":       {"6.11", CatLang, 5, "a Wasm library declares main or lacks a C export"},
-	"WASM_SYMBOL":      {"6.11", CatLang, 5, "a live C symbol is invalid, reserved or duplicated on wasm64"},
-	"WASM_ABI":         {"6.11", CatLang, 5, "an export uses a type outside the wasm64 ABI"},
-	"WASM_UNAVAILABLE": {"6.11", CatLang, 5, "an export reaches an operation unavailable on wasm64"},
+	"WASM_SYMBOL":      {"6.11", CatLang, 5, "a live C symbol is invalid, reserved or duplicated in a Wasm library"},
+	"WASM_ABI":         {"6.11", CatLang, 5, "a signature or layout exceeds the selected Wasm ABI"},
+	"WASM_UNAVAILABLE": {"6.11", CatLang, 5, "an export reaches an operation unavailable on the selected Wasm target"},
 	// §5.1 unique ownership and moves
 	"OWN_USE_AFTER_MOVE":          {"5.1.4", CatLang, 0, "value used after it was moved"},
 	"OWN_CONDITIONAL_MOVE":        {"5.1.5", CatLang, 0, "variable moved on one path but not another"},

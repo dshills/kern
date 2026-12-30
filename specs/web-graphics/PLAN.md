@@ -1,6 +1,11 @@
 # Implementing browser 3D in Kern
 
-**Proposed · 2026-12-30** · [Requirements](SPEC.md) · [Wire format](PROTOCOL.md)
+**Desktop implementation · 2026-12-30** · [Requirements](SPEC.md) · [Wire format](PROTOCOL.md)
+
+The [desktop report](../../docs/reports/web-graphics.md) records P6 timings
+and P7 coverage. Run [the qualification script](../../scripts/test-web-graphics.sh)
+with `--desktop` on a Mac to defer the physical iPhone. M4 remains open
+until the mandatory device and CI rows pass.
 
 ## Delivery order
 
@@ -283,15 +288,16 @@ device for each Apple row. Record any additional older-device compatibility
 runs separately. A missing mandatory engine, device or check fails release
 qualification even when a developer command permits named skips.
 
-The release job runs the following commands once implemented.
+The full Apple job uses the following checks with the Linux CI artifact in `dist/`.
 
 ```sh
 go build ./...
 go test ./... -timeout 20m
-go test -race ./compiler/... ./cmd/kern/...
+go test -race -timeout 30m ./compiler/... ./cmd/kern/...
 golangci-lint run ./...
-scripts/test-wasm64.sh
-scripts/test-web-graphics.sh --require-all
+scripts/bootstrap.sh
+KERN_WASM_PLAYWRIGHT=1 scripts/test-wasm64.sh
+scripts/test-web-graphics.sh --require-all --reuse
 ```
 
 Keep the repository's native bootstrap and freestanding gates. Save the

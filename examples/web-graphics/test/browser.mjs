@@ -1,19 +1,17 @@
 import {trackUploads} from './uploads.mjs';
 import assert from 'node:assert/strict';
-import {chromium, firefox} from 'playwright';
+import {withBrowser} from './launch.mjs';
 
 const dir = new URL('../../../dist/web-graphics/', import.meta.url);
-const browser = process.env.FIREFOX ? await firefox.launch({executablePath:process.env.FIREFOX})
-  : await chromium.launch({channel: process.env.CHROME_CHANNEL || 'chrome'});
-console.log(browser.version());
-try {
-  for (const mode of process.argv.length > 2 ? process.argv.slice(2) : ['auto','webgpu','webgl2','legacy','fallback']) {
+export async function check(browser,modes=[],wide=!!process.env.WASM64) {
+  const engine=browser.browserType().name();
+  for (const mode of modes.length ? modes : ['auto','webgpu','webgl2','legacy','fallback']) {
     const page = await browser.newPage({viewport:{width:1200,height:780}, reducedMotion:'reduce'});
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
     await page.addInitScript(trackUploads,mode==='fallback');
-    const url = new URL(process.env.WASM64 ? 'test64.html' : 'test.html',dir);
+    const url = new URL(wide ? 'test64.html' : 'test.html',dir);
     url.searchParams.set('renderer',mode === 'fallback' ? 'auto' : mode);
     await page.goto(url.href);
     await page.waitForFunction(() => window.preview || document.querySelector('#error').textContent);
@@ -21,7 +19,7 @@ try {
     const backend = await page.evaluate(() => preview.backend);
     console.log(mode, backend);
     if (mode !== 'auto') assert.equal(backend, mode === 'fallback' ? 'webgl2' : mode);
-    const path = new URL(mode+'.png',dir).pathname;
+    const path = new URL(engine+'-'+(wide?'64-':'')+mode+'.png',dir).pathname;
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => { preview.draw(); requestAnimationFrame(() => resolve()); })));
     const png = await page.screenshot({path});
     // Find a visible jade pixel inside the canvas and confirm its ray hits the mesh.
@@ -71,4 +69,5 @@ try {
     console.log('pixels', point.visible, 'orbit',after.frames-before.frames,'extra uploads',after.uploads-before.uploads);
     await page.close();
   }
-} finally { await browser.close(); }
+}
+if (import.meta.main) await withBrowser(check);

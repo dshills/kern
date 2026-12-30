@@ -80,9 +80,9 @@ Rule identifiers are `section.bullet` into the specification (`T.n` = spec/types
 | `TYPE_TOO_MANY_VARIANTS` | 4.1.5 | lang | 0 | union has more than 65,536 variants |
 | `UNSAFE_MISSING_CONTRACT` | 6.4 | lang | 0 | function containing unsafe has no contract block |
 | `UNSAFE_OP_OUTSIDE_UNSAFE` | 6.4 | lang | 0 | unsafe operation outside an unsafe block |
-| `WASM_ABI` | 6.11 | lang | 5 | an export uses a type outside the wasm64 ABI |
+| `WASM_ABI` | 6.11 | lang | 5 | a signature or layout exceeds the selected Wasm ABI |
 | `WASM_ENTRY` | 6.11 | lang | 5 | a Wasm library declares main or lacks a C export |
 | `WASM_OUTPUT` | P.6 | cli | 0 | a Wasm output destination is invalid or cannot be written |
-| `WASM_SYMBOL` | 6.11 | lang | 5 | a live C symbol is invalid, reserved or duplicated on wasm64 |
+| `WASM_SYMBOL` | 6.11 | lang | 5 | a live C symbol is invalid, reserved or duplicated in a Wasm library |
 | `WASM_TOOLCHAIN` | P.6 | cli | 0 | a required Wasm tool is missing, incompatible or failed |
-| `WASM_UNAVAILABLE` | 6.11 | lang | 5 | an export reaches an operation unavailable on wasm64 |
+| `WASM_UNAVAILABLE` | 6.11 | lang | 5 | an export reaches an operation unavailable on the selected Wasm target |

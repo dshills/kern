@@ -1,20 +1,17 @@
 import {trackUploads} from './uploads.mjs';
 import assert from 'node:assert/strict';
-import {chromium,firefox} from 'playwright';
+import {withBrowser} from './launch.mjs';
 
 const dir = new URL('../../../dist/web-graphics/',import.meta.url);
-const browser = process.env.FIREFOX ? await firefox.launch({executablePath:process.env.FIREFOX})
-  : await chromium.launch({channel:process.env.CHROME_CHANNEL || 'chrome'});
-console.log(browser.version());
-const modes = process.argv.slice(2);
-try {
+export async function check(browser,modes=[],wide=!!process.env.WASM64) {
+  const engine=browser.browserType().name();
   for (const mode of modes.length ? modes : ['webgpu','webgl2']) {
     for (const name of ['sculpture','box']) {
       const page = await browser.newPage({viewport:{width:1200,height:780},reducedMotion:'reduce',hasTouch:!process.env.FIREFOX || !!process.env.TOUCH});
       const errors = [];
       page.on('pageerror',e=>{ console.error(e); errors.push(e.message); });
       page.on('console',msg=>{ if (msg.type()==='error') console.error(msg.text()); });
-      const file = name+(process.env.WASM64?'64':'');
+      const file = name+(wide?'64':'');
       const url = new URL(file+'-test.html?renderer='+mode,process.env.SCENE_URL || dir);
       await page.addInitScript(trackUploads,false);
       await page.goto(url.href);
@@ -26,7 +23,8 @@ try {
       await healthy();
       const stats = () => page.evaluate(()=>host.stats);
       const start = await stats();
-      assert.equal(start.backend,mode);
+      if (mode==='auto') assert.ok(['webgl2','webgpu'].includes(start.backend));
+      else assert.equal(start.backend,mode);
       console.log(file,mode,start);
       const click = async (id,touch=false) => {
         const point = await page.evaluate(id=>{
@@ -47,7 +45,7 @@ try {
         await healthy();
         assert.match(await page.locator('#selection').textContent(),new RegExp('Node '+id+'\\b'));
       };
-      await page.screenshot({path:new URL(file+'-'+mode+'.png',dir).pathname});
+      await page.screenshot({path:new URL(engine+'-'+file+'-'+mode+'.png',dir).pathname});
       const uploads = () => page.evaluate(()=>window.uploads);
       const initial = await uploads();
       await click(name==='box'?3:4);
@@ -72,11 +70,11 @@ try {
         });
         await page.waitForFunction(()=>host.stats.stopped || (host.renderer() && original!==host.renderer().domElement),null,{timeout:8000});
         await healthy();
-        assert.equal((await stats()).backend,mode);
+        assert.equal((await stats()).backend,start.backend);
         assert.ok(await page.evaluate(()=>batch===host.view.get(21) && document.querySelectorAll('canvas').length===1));
         await page.setViewportSize({width:390,height:844});
         await page.waitForFunction(()=>host.renderer().domElement.width===390);
-        await page.screenshot({path:new URL(file+'-'+mode+'-mobile.png',dir).pathname});
+        await page.screenshot({path:new URL(engine+'-'+file+'-'+mode+'-mobile.png',dir).pathname});
         assert.equal((await page.locator('canvas').boundingBox()).x,0);
         await click(4,true);
       }
@@ -89,4 +87,5 @@ try {
       await page.close();
     }
   }
-} finally { await browser.close(); }
+}
+if (import.meta.main) await withBrowser(check);

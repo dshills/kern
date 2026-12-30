@@ -1,44 +1,56 @@
 # Experimental browser graphics
 
 Desktop checkpoint on 2026-12-30 for the [web graphics plan](../../specs/web-graphics/PLAN.md).
-P6 desktop checks cover the interactive examples introduced in `f8bed31`. This report covers
-the Go-based compiler, the typed scene writer and the Three.js host.
-Physical iOS Safari, full target regression testing and the release matrix
-are still open.
+The Go compiler, scene writer and Three.js host are experimental. P6 desktop
+work landed in `396d5b2`. P7 uses a separate release gate for the full matrix.
+Physical iPhone testing is deferred. No desktop result qualifies iOS.
 
 ## Reproduce
 
-On macOS 27.2.1 arm64 with an Apple M4 Pro, this run used Go 1.27.5,
-Clang and LLD 23.1.8, Node 26.15.1, Three.js 0.188.0 and Playwright 1.59.1.
-Use the [starter guide](../../examples/web-graphics/README.md) for setup.
-The commands below use a clean build of the Go CLI and release Wasm.
+On macOS 27.2.1 arm64 with an Apple M4 Pro, the local runs used Go 1.27.5,
+Clang and LLD 23.1.8, Node 26.15.1, Three.js 0.188.0, Playwright 1.59.1
+and Wasmtime 51.0.0. Install the toolchain in the [starter guide](../../examples/web-graphics/README.md)
+and provide OpenSSL, Chrome and Python. Run at the repository root.
 
 ```sh
-mkdir -p dist
-go build -o dist/kern-scenes ./cmd/kern
-export KERN="$PWD/dist/kern-scenes"
+python3 -m venv dist/graphics-env
+export PYTHON="$PWD/dist/graphics-env/bin/python"
+"$PYTHON" -m pip install --only-binary=:all: wasmtime==51.0.0
 npm --prefix examples/web-graphics ci
-npm --prefix examples/web-graphics run scenes
-npm --prefix examples/web-graphics run scenes -- --target wasm64
-node --test tests/web-graphics/*.test.mjs
-npm --prefix examples/web-graphics run test:scenes
-WASM64=1 npm --prefix examples/web-graphics run test:scenes
-node examples/web-graphics/test/hosting.mjs
-node examples/web-graphics/test/local-smoke.mjs --scene
-node tests/web-graphics/view-browser.mjs
-node examples/web-graphics/test/failures.mjs
-node examples/web-graphics/test/animation.mjs
-node examples/web-graphics/test/lifecycle.mjs
-node examples/web-graphics/test/knot-bench.mjs
+examples/web-graphics/node_modules/.bin/playwright install firefox
+scripts/test-web-graphics.sh --ci
+scripts/test-web-graphics.sh --desktop --reuse
 ```
 
-To replay the wasm32 interaction, diagnostic and failure checks in Firefox,
-set `FIREFOX` to the Playwright Firefox executable for the locked revision
-and repeat those three commands. Test pages and screenshots are generated
-under `dist/web-graphics`. Each bundle has an adjacent inventory file.
+The default `--fast` path builds the examples and runs compiler, protocol,
+Wasmtime and Chrome tests. The `--ci` run adds the locked Firefox and a
+short knot transfer check. The desktop run adds full host teardown, timing
+runs and local Safari smoke pages. It uses the installed Safari even when
+remote automation is disabled. `--reuse` validates the original 23 files,
+the dependency lock and source revision before loading the pages. No
+graphics artifact is recompiled in that mode. The compiler and its test
+fixtures are still built locally.
 
-| wasm32 input | Bytes | SHA-256 |
+The local `--ci` rehearsal passed from an empty output directory on
+`3dd78dd` plus the P7 changes. A second checkout passed `--desktop --reuse`
+with that artifact set. The box smoke page also passed separately. The manifest SHA-256 was
+`7107096ee3fbbd81e7d1021111b44bb8079d32f95693c49296ceeff07f13949f`.
+The manifest includes its producing revision, so a new commit changes that
+digest. The package lock SHA-256 was
+`6462850be7332b4dae5e85300139a7b9bfbab5ab57ebc5a3cac721af2d55fb60`.
+Each production and test page was checked for its matching embedded module.
+See `dist/web-graphics/artifacts.json` for per-file hashes. The browser
+tests save screenshots such as `chromium-sculpture-webgpu.png` and
+`firefox-sculpture-webgl2-mobile.png` in that directory. Mobile screenshots
+exercise a resized desktop viewport. The two timing files are
+`animation.log` and `knot.jsonl`.
+
+| Input | Bytes | SHA-256 |
 |---|---:|---|
+| knot32.wasm | 1,381 | `65e1b85229a78e2dd6a5c28f17a2889b6cf7afe74008a3a4edf2421dbfa0fc1f` |
+| knot.wasm (Memory64) | 1,409 | `f8210013d5318e9a0db0a5b708bbd785c49418c833c40a8bf6fd3d56d9552f3a` |
+| box64.wasm | 14,241 | `52fa95ff0f3ebe312eb69db3b1b6085d41fb42396bb8a1f09a2ecaefeb916619` |
+| sculpture64.wasm | 26,558 | `2109206062c849c0077e034930c9775f970ab6bc2e2a7c1ffc4962a3f2c298fc` |
 | box.wasm | 13,192 | `dd4a10db9e49b842fd36f86d2b322dd4b78ab33101f6536daadad99a100bb417` |
 | sculpture.wasm | 24,783 | `d1124d033ba9c0a0a5be8e71277c19a0720ef783e6b5b1625636ef9bfab67d7a` |
 | base.glb | 60,968 | `83d650c1685906e8a92815af459af511f8a6f6a4413b8a3971d023c49c08ba91` |
@@ -47,9 +59,9 @@ under `dist/web-graphics`. Each bundle has an adjacent inventory file.
 
 | Environment | Results |
 |---|---|
-| Installed Safari 27.2 on macOS | wasm32 sculpture selected WebGPU in auto mode. Both forced modes also passed. Each run drew 120 animated frames with stable geometry and instance update counts, over 15,000 visible pixels at 256 × 256 and a ray hit on node 4. |
-| Headless Chrome 159.0.8154.113 | wasm32 and wasm64 box and sculpture on both forced backends. Mouse and touch, pin selection, group replacement, material change, real context and device loss, resize, teardown. Standalone box offline, external starter on loopback and sculpture over local HTTPS with an ephemeral test certificate. |
-| Playwright Firefox 148.0.2 | wasm32 and wasm64 box and sculpture on both forced backends with mouse picking, edits, loss, recovery, resize and teardown. |
+| Installed Safari 27.2 on macOS | The wasm32 knot, box and sculpture passed auto, forced WebGPU and forced WebGL 2. The box picked node 3. The sculpture selected WebGPU in auto mode. Each sculpture run drew 120 animated frames with stable geometry and instance update counts, 13,583 to 14,565 visible pixels at 256 × 256 and a ray hit on node 4. |
+| Headless Chrome 159.0.8154.113 | wasm32 auto and both widths on both forced backends. Mouse and touch, pin selection, group replacement, material change, real context and device loss, resize, teardown. Standalone box offline, external starter on loopback and sculpture over local HTTPS with an ephemeral test certificate. |
+| Playwright Firefox 148.0.2 | wasm32 auto and both widths on both forced backends with mouse picking, edits, loss, recovery, resize and teardown. |
 | Chrome and Firefox | Forced WebGPU rejection, automatic WebGL 2 fallback, both renderers unavailable, failed texture decode, zero size, DPR change, simulated visibility transitions, failed update and retirement. |
 
 The independent CPU reference and stock starter agreed on 441 ray probes
@@ -111,7 +123,7 @@ adapter now updates the attribute only when its version changes.
 Each 600-edit replay uploaded 176,947,200 vertex bytes and zero index
 bytes. Three copied the same number of bytes into its retained geometry.
 Raw submitted a view into Wasm memory directly. Its single draw used two
-buffers and one program. Three used two draws including the output pass.
+buffers and one program. Three used two draws including the output pass, two geometries and four programs.
 Resource counts stayed constant after warm-up. These runs establish a
 transfer baseline. Repeat them before setting time limits on other devices.
 
@@ -124,3 +136,24 @@ objects. The tests injected startup loss and failed recovery, delivered
 stale callbacks, checked retired sessions, and verified object identity
 and picking after real WebGL context loss and WebGPU device destruction.
 Physical iPhone timings and qualification are deferred.
+
+## Qualification status
+
+| Row | Evidence and remaining work |
+|---|---|
+| A1 | Debug and release cross-engine checks passed. The Go compiler and standard library bootstrap passed. Native and board release CI remain separate gates. |
+| A2 | The width-specific compiler tests and the slot, packet and suite fixtures checked layouts, growth, arithmetic, memory operations and traps. Wasmtime validated all six graphics modules. |
+| A3 | Both knot binaries passed trig and guard tests. The desktop transfer replay passed all three paths. |
+| A4 | Interactive examples and the independent Three.js comparison passed. |
+| A5 | The Chrome and Firefox diagnostics passed on both backends. The same engines passed auto mode, forced fallback and editing. |
+| A6 | All 30 Node tests and the lifecycle checks passed. Both Kern writer tests ran under the interpreter and native backend at both optimization levels. |
+| A7 | Desktop browser versions are listed above. Real iOS Safari and the full WebDriver run are open. |
+| A8 | Desktop timing, screenshots and hashes are reproducible with the commands above. Physical phone measurements and the hosted workflow run remain open. |
+
+Chrome's command-line DOM dump crashed during shutdown on this Mac. Running
+`KERN_WASM_PLAYWRIGHT=1 scripts/test-wasm64.sh` passed the same page checks
+in sandboxed Chrome, alongside Node and Wasmtime, at both optimization levels.
+Safari WebDriver declined to start a session because Remote Automation was
+disabled. No settings were changed. The [release checklist](../releasing.md#web-graphics-qualification)
+describes the provisioned Apple job. The full check requires actual
+devices and a matching HTTPS deployment. A missing device leaves M4 open.

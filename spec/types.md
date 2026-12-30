@@ -23,6 +23,7 @@ Every rule below that names a diagnostic code has a rejecting fixture under `tes
 
 ### 2. Types
 - Primitive: `i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64 bool`; the unit type `()`.
+- `isize` and `usize` have the target pointer width, including in the implicit prelude. On wasm32 their ranges are those of `i32` and `u32`. On wasm64 their ranges are those of `i64` and `u64`. Integer literal checking uses these ranges before conversion or optimization.
 - Nominal: `struct`, `union` (tagged), declared per `grammar.ebnf`. Types are nominal; two declarations are never the same type. Two modules may declare types of one name; they are two types. Where the compiler writes such a type's name (a diagnostic's message; the function and type names of the machine API, of traps and of a native build) it writes it with its module, `one.Acc`, and a name that only one module of the program declares it writes bare, `Acc`; the prelude's types are always written bare.
 - Arrays `[N]T` (N a non-negative integer literal), slices `[]T` (unsized; only reachable through `view[]T`/`edit[]T` or container APIs).
 - Access types: `view[T]`, `edit[T]`, `view[]T`, `edit[]T` are second-class (spec §5.2) and must appear only as parameter types, as return types under the elision rule, in `with`/`match`/`for` bindings, and inside `view struct` (reserved extension; rejected in Phase 0 with `ACC_ESCAPE_STORE` unless the extension is enabled).

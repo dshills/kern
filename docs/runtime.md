@@ -11,13 +11,13 @@ listed in its report under `docs/reports/runtime-*.md`.
 ## 1. Execution environments
 
 Sections 2–13 cover the interpreter and native runtimes. For a library
-called by a WebAssembly host, see [section 14](#14-wasm64-libraries).
+called by a WebAssembly host, see [section 14](#14-webassembly-libraries).
 
 | | Where | For | Size of the idea |
 |---|---|---|---|
 | Hosted runtime | `runtime/hosted/src` | a program run by Linux or macOS | threads, files, sockets, signals, child processes over the system's own |
 | Freestanding runtime | `runtime/freestanding/src` | an image run by a machine with no operating system | a console, a clock, a power switch and a heap, behind four board functions |
-| Wasm64 library | `compiler/backend/wasm` | a host with WebAssembly Memory64 | synchronous exports, one memory and optional trap delivery |
+| WebAssembly library | `compiler/backend/wasm` | a host with memory32 or Memory64 | synchronous exports, one memory and optional trap delivery |
 | Interpreter | `compiler/interp` | `kern run`, `kern test`, and the reference every native build is compared with | the same behaviour, written a second time |
 
 The hosted runtime is one translation unit, `kern_rt.c`, which includes
@@ -366,9 +366,9 @@ is named).
 | Option | `kern.mod` | Effect on the runtime |
 |---|---|---|
 | `--opt=debug\|release` | `opt` | the checks of section 1 |
-| `--target=wasm64` | `target` | select a Memory64 library (section 14) |
-| `--env=hosted\|freestanding\|wasm` | `env` | execution environment, inferred as `wasm` for Wasm64 |
-| `--stack-bytes=N` | `stack_bytes` | Hosted and Wasm64 stacks are covered in sections 5 and 14. A freestanding image has one stack of 65536 bytes by default. |
+| `--target=wasm32` or `--target=wasm64` | `target` | select a WebAssembly library (section 14) |
+| `--env=hosted\|freestanding\|wasm` | `env` | execution environment, inferred as `wasm` for either Wasm target |
+| `--stack-bytes=N` | `stack_bytes` | Hosted and Wasm stacks are covered in sections 5 and 14. A freestanding image has one stack of 65536 bytes by default. |
 | `--backtrace` | | section 4 |
 | `--test-hooks` | | links the `testing.*` entries (debug only) |
 | `--board=<file.c>` | `board` | a freestanding image's board file (section 11) |
@@ -756,10 +756,11 @@ entry raises its traps.
 
 <!-- entries:end -->
 
-## 14. Wasm64 libraries
+## 14. WebAssembly libraries
 
-`kern build --target=wasm64` produces a synchronous library for a
-WebAssembly host with Memory64. The host instantiates the module and calls
+Use `--target=wasm32` for the [browser starter](../examples/web-graphics/README.md),
+including Safari. Select `--target=wasm64` explicitly for a Memory64 host.
+Both produce a synchronous library. The host instantiates it and calls
 exports. There is no startup function, board, WASI dependency or native
 runtime. [ADR-018](decisions/ADR-018-wasm64.md) explains the choice.
 The [packet parser](../examples/wasm64/README.md) demonstrates host-owned
@@ -767,9 +768,10 @@ input and an integer result.
 
 ### Commands
 
-Select `wasm64` or `wasm64-unknown-unknown` with `--target=` or the
-`target` field of `kern.mod`. This implies `--env=wasm`. A project that
-explicitly sets another environment needs an environment override too.
+Select the width with `--target=` or the `target` field of `kern.mod`.
+The full triples are `wasm32-unknown-unknown` and `wasm64-unknown-unknown`.
+Both imply `--env=wasm`. If the project explicitly sets another
+environment, override it on the command line too.
 `kern check` and `kern dev --check-only` check eligibility without external
 tools. The entry module must define at least one export and omit `main`.
 Code reachable from exports cannot depend on system allocation, I/O,
@@ -784,10 +786,27 @@ target excludes the native object cache, executable commands such as
 `kern run`, `kern test` and `kern debug`, and executable actions of `dev`.
 Use a WebAssembly host to exercise the library.
 
-### ABI v1
+From the repository root, run the same layout query twice to inspect
+the effect of width on a pointer followed by a `u32` tag. The tag offset
+is 4 on wasm32 and 8 on wasm64. The struct sizes are 8 and 16 respectively.
 
-Expect exactly one `kern.abi` custom section with a one-byte payload
-`0x01`. Public functions are the entry module's non-test `extern "C"`
+```sh
+kern show-layout --target=wasm32 tests/wasm64/slot.kern
+kern show-layout --target=wasm64 tests/wasm64/slot.kern
+```
+
+### ABI selection
+
+Check the actual memory type and the one-byte payload of the single
+`kern.abi` custom section against the [ABI registry](../specs/wasm64/SPEC.md#r5-wasm-application-binary-interface-abi-registry).
+Use the matching host types even when all pointers happen to be small.
+
+| Target | ABI byte | Memory | `RawPtr[T]`, `usize`, `isize` | Grow one page |
+|---|---|---|---|---|
+| wasm32 | `0x02` | memory32 | `i32` / Number | `memory.grow(1)` |
+| wasm64 | `0x01` | Memory64 | `i64` / BigInt | `memory.grow(1n)` |
+
+Public functions are the entry module's non-test `extern "C"`
 definitions, under their source names. Each takes scalar arguments by
 value and returns at most one scalar. Check argument ranges before
 conversion. The WebAssembly type alone loses signedness and pointer intent.
@@ -795,12 +814,14 @@ conversion. The WebAssembly type alone loses signedness and pointer intent.
 | Kern | WebAssembly | JavaScript |
 |---|---|---|
 | `i32`, `u32` | `i32` | Number, use `x >>> 0` for an unsigned result |
-| `i64`, `isize`, `u64`, `usize`, `RawPtr[T]` | `i64` | BigInt, use `BigInt.asUintN(64, x)` for unsigned values and offsets |
+| `i64`, `u64` | `i64` | BigInt, use `BigInt.asUintN(64, x)` for unsigned values and offsets |
 | `f32`, `f64` | `f32`, `f64` | Number, rounded to the declared precision |
 
 A raw pointer is a byte offset in the instance's exported `memory`. Zero
-denotes null. Memory is unshared and little-endian. Data pointers and
-`usize` occupy eight bytes. Keep slices and aggregates inside Kern.
+denotes null. Interpret offsets and `usize` as unsigned and `isize` as
+signed. Validate inputs before narrowing and convert unsigned results
+after the call. Even wasm32 uses BigInt for `i64` and `u64` values.
+Memory is unshared and little-endian. Keep slices and aggregates inside Kern.
 A wrapper can accept a pointer and length and construct a view under an
 explicit `unsafe` contract. The host is responsible for the memory's
 provenance and lifetime.
@@ -812,6 +833,8 @@ Between calls, the host grows memory and takes the old page count times
 65,536 as the base of the new space. Recreate typed arrays after growth.
 If growth fails, skip the call. Check alignment, length, end offset,
 capacity and exact numeric conversions before constructing each view.
+Compute the exclusive end without wrapping. A wasm32 range may end at
+2³² if the memory is that large, but that end cannot be a wasm32 pointer.
 Initialize input and grant exclusive access to mutable output. Keep
 borrowed ranges valid for the call only. Never reenter the instance or
 mutate its memory concurrently.
@@ -825,13 +848,14 @@ pointer, even after the host grows memory. A failed check traps with
 
 ### Failure ends the instance
 
-The only permitted import is the optional function
-`env.kern_trap(kind: i32, start: i64, end: i64, file: i64)` with no
-result. A Kern trap calls it once. The host copies the record and throws.
+The only permitted import is the optional `env.kern_trap` function.
+It takes a kind (`i32`), start and end (`i64` each) and a file pointer
+(`i32` on wasm32 or `i64` on wasm64). It has no result. A Kern trap
+calls it once. The host copies the record and throws.
 If the import returns, WebAssembly `unreachable` stops execution. Kern
 runs no destructors or releases on this path.
 
-The kind is the zero-based index in the [ABI v1 table](../specs/wasm64/SPEC.md#r9-traps-and-host-termination).
+The kind is the zero-based index in the [trap table](../specs/wasm64/SPEC.md#r9-traps-and-host-termination).
 Start and end are unsigned byte offsets for a half-open span, both zero
 when absent. File points to a NUL-terminated UTF-8 source name, or is zero
 when unknown. The thread identifier is implicitly zero.
@@ -841,4 +865,6 @@ can exhaust its own call stack or resources before a Kern check runs.
 Preserve the engine error in that case, without inventing a Kern trap kind
 or span. A fresh instance of the same compiled module can be used.
 The [reference host](../examples/wasm64/host.mjs) hides the exports and
-enforces retirement for trusted ABI v1 modules.
+enforces retirement for trusted modules. Pass `"wasm32"` as the third
+argument of `openLibrary` for a memory32 module. The reference host
+retains its `"wasm64"` default for existing callers.

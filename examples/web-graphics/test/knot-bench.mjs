@@ -6,7 +6,7 @@ import {readFileSync} from 'node:fs';
 import {platform,release,arch} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {build} from 'esbuild';
-import {chromium,firefox} from 'playwright';
+import {openBrowser} from './launch.mjs';
 
 const quick = process.argv.includes('--quick');
 const modes = process.argv.slice(2).filter(arg => arg !== '--quick');
@@ -15,9 +15,7 @@ for (const mode of modes) assert.ok(['raw','webgl2','webgpu'].includes(mode), 'U
 const wasm = readFileSync(new URL('../../../dist/wasm/webgl/knot32.wasm', import.meta.url));
 const {outputFiles} = await build({entryPoints:[fileURLToPath(new URL('knot-bench-page.mjs',import.meta.url))],
   bundle:true,format:'iife',target:'es2022',minify:true,write:false});
-const browser = process.env.FIREFOX ? await firefox.launch({executablePath:process.env.FIREFOX})
-  : await chromium.launch(process.env.CHROME_BIN ? {executablePath:process.env.CHROME_BIN}
-    : {channel:process.env.CHROME_CHANNEL || 'chrome'});
+const browser = await openBrowser();
 const env = {browser:browser.browserType().name(),version:browser.version(),os:[platform(),release(),arch()].join(' '),
   target:'wasm32',sha256:createHash('sha256').update(wasm).digest('hex')};
 const warmup = quick ? 6 : 120, frames = quick ? 20 : 600;

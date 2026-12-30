@@ -1,23 +1,70 @@
-"""Verify the wasm32 example on the installed Safari with Remote Automation enabled."""
+"""Run wasm32 qualification on macOS or an explicitly selected physical iPhone."""
+import argparse
 from base64 import b64decode
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import socket
 import subprocess
+from threading import Thread
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 DIST = Path(__file__).resolve().parents[3] / "dist/web-graphics"
+FILES = ("test.html", "box-test.html", "sculpture-test.html")
 
 
-def run(port):
+@contextmanager
+def origin(remote):
+    # Serve exactly the previously verified pages. A remote HTTPS deployment
+    # must contain the same bytes before a browser session can start.
+    pages = {name: (DIST / name).read_bytes() for name in FILES}
+    if remote:
+        url = urlsplit(remote)
+        if url.scheme != "https" or not url.hostname or url.query or url.fragment:
+            raise ValueError("Expected an HTTPS directory URL")
+        base = remote.rstrip("/") + "/"
+        for name, data in pages.items():
+            with urlopen(base + name, timeout=30) as response:
+                if response.geturl() != base + name or response.read(len(data) + 1) != data:
+                    raise ValueError("Wrong deployed artifact " + name)
+        yield base
+        return
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path[1:] not in pages:
+                self.send_error(404)
+                return
+            data = pages[path[1:]]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{http.server_port}/"
+        finally:
+            http.shutdown()
+            thread.join()
+
+
+def run(port, base, phone):
     def request(route, body=None, method=None):
         data = None if body is None else json.dumps(body).encode()
         req = Request(f"http://127.0.0.1:{port}/{route}", data=data, method=method,
                       headers={"Content-Type": "application/json"})
         try:
-            with urlopen(req, timeout=30) as response:
+            with urlopen(req, timeout=60) as response:
                 return json.load(response)["value"]
         except HTTPError as error:
             raise RuntimeError(error.read().decode()) from error
@@ -28,49 +75,87 @@ def run(port):
             break
         except URLError:
             time.sleep(0.1)
-    session = request("session", {"capabilities": {"alwaysMatch": {"browserName": "Safari"}}})
+    options = {"browserName": "Safari", "platformName": "iOS" if phone else "macOS"}
+    if phone:
+        options.update({"safari:useSimulator": False, "safari:deviceType": "iPhone"})
+    session = request("session", {"capabilities": {"alwaysMatch": options}})
     root = "session/" + session["sessionId"]
-    print("Safari", session["capabilities"]["browserVersion"])
+    platform = "iphone" if phone else "mac"
 
     def evaluate(script):
         return request(root + "/execute/sync", {"script": script, "args": []})
 
     try:
-        for mode in ("webgpu", "webgl2"):
-            request(root + "/url", {"url": (DIST / "test.html").as_uri() + "?renderer=" + mode})
-            for _ in range(100):
-                status = evaluate("return window.preview?.backend || document.querySelector('#error').textContent")
-                if status:
-                    break
-                time.sleep(0.1)
-            if status != mode:
-                raise RuntimeError(f"{mode}: {status}")
-            result = evaluate("""
-              const a = preview.stats();
-              document.querySelector('[data-q="5"]').click();
-              preview.draw();
-              const b = preview.stats();
-              preview.orbit();
-              const c = preview.stats();
-              const hit = Array.from({length:19},(_,i)=>preview.pick((i-9)/10,0)).some(Boolean);
-              return {a,b,c,hit,miss:!preview.pick(-.99,.99)};
-            """)
-            assert result["hit"] and result["miss"], result
-            assert result["b"]["meshCalls"] == result["a"]["meshCalls"] + 1
-            assert result["c"] == {**result["b"], "frames":result["b"]["frames"]+120}
-            image = b64decode(request(root + "/screenshot"))
-            (DIST / f"safari-{mode}.png").write_bytes(image)
-            print(mode, result)
+        caps = session["capabilities"]
+        print(platform, "Safari", caps["browserVersion"], caps["platformName"], caps.get("platformVersion"))
+        if phone:
+            assert caps["platformName"].lower() == "ios" and not caps.get("safari:useSimulator")
+        for mode in ("auto", "webgl2", "webgpu"):
+            for name in FILES:
+                request(root + "/url", {"url": base + name + "?renderer=" + mode})
+                for _ in range(150):
+                    status = evaluate("""
+                      return document.querySelector('#error')?.textContent || window.preview?.backend ||
+                        (window.host?.stats.frameCount && host.stats.backend);
+                    """)
+                    if status:
+                        break
+                    time.sleep(0.1)
+                if status not in (("webgpu", "webgl2") if mode == "auto" else (mode,)):
+                    raise RuntimeError(f"{name} {mode}: {status}")
+                if name == "test.html":
+                    result = evaluate("""
+                      const a = preview.stats();
+                      document.querySelector('[data-q="5"]').click();
+                      preview.draw();
+                      const b = preview.stats();
+                      preview.orbit();
+                      const c = preview.stats();
+                      const hit = Array.from({length:19},(_,i)=>preview.pick((i-9)/10,0)).some(Boolean);
+                      return {a,b,c,hit,miss:!preview.pick(-.99,.99)};
+                    """)
+                    assert result["hit"] and result["miss"], result
+                    assert result["b"]["meshCalls"] == result["a"]["meshCalls"] + 1
+                    assert result["c"] == {**result["b"], "frames": result["b"]["frames"]+120}
+                else:
+                    result = evaluate("""
+                      host.pause(true);
+                      const {width,height}=host.renderer().domElement;
+                      const c = document.createElement('canvas');
+                      c.width=c.height=256;
+                      const ctx=c.getContext('2d');
+                      host.renderer().render(host.view.scene,host.view.camera);
+                      ctx.drawImage(host.renderer().domElement,0,0,256,256);
+                      const pixels=ctx.getImageData(0,0,256,256).data;
+                      let visible=0,hit=0;
+                      for(let i=0;i<pixels.length;i+=4) {
+                        if(pixels[i+3]<128 || pixels[i+1]<60) continue;
+                        visible++;
+                        if(!hit && visible>50) hit=host.view.pick((i/4%256)/128-1,1-Math.floor(i/1024)/128).id;
+                      }
+                      return {width,height,visible,hit,pins:host.view.get(9)?.count || 0,...host.stats};
+                    """)
+                    assert result["visible"] > 100 and result["hit"] and not result["stopped"], result
+                    assert result["pins"] == (1024 if name == "sculpture-test.html" else 0)
+                image = b64decode(request(root + "/screenshot"))
+                (DIST / f"safari-{platform}-{name[:-5]}-{mode}.png").write_bytes(image)
+                print(name, mode, status, result)
     finally:
         request(root, method="DELETE")
 
 
 if __name__ == "__main__":
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    with subprocess.Popen(["/usr/bin/safaridriver", "-p", str(port)]) as driver:
-        try:
-            run(port)
-        finally:
-            driver.terminate()
+    if not __debug__:
+        raise SystemExit("Safari qualification requires Python assertions")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--iphone", metavar="HTTPS_DIRECTORY")
+    args = parser.parse_args()
+    with origin(args.iphone) as base:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with subprocess.Popen(["/usr/bin/safaridriver", "-p", str(port)]) as driver:
+            try:
+                run(port, base, args.iphone is not None)
+            finally:
+                driver.terminate()

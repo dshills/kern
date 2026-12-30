@@ -61,6 +61,45 @@ A successful build writes `math.wasm` silently. Confirm that a Memory64
 host gets 42 from `twice(21)`. The self-hosted bootstrap compiler does
 not implement this target.
 
+## Web graphics qualification
+
+Keep wasm32 browser support experimental until the
+[release matrix](../specs/web-graphics/PLAN.md#p7--qualification-and-handoff)
+is complete. Check both LLVM targets and run the Wasm library suite above.
+Use the same release artifact hashes across browsers. Verify the backend
+actually selected in auto mode, forced WebGL 2 and forced WebGPU on capable
+hardware. Record unavailable backends and skips separately. A desktop
+Safari result cannot qualify physical iOS Safari.
+
+Use [the graphics script](../scripts/test-web-graphics.sh) after installing
+the pinned dependencies in the [report](reports/web-graphics.md#reproduce).
+The Linux job runs `--ci`. It saves the tested pages, Wasm modules, inventories
+and `artifacts.json` as the `web-graphics` artifact. Download that artifact
+under `dist/` at the same revision and pass `--reuse` on the Mac. The script
+verifies the revision, dependency lock, hashes and embedded Wasm before use.
+
+For the manual [CI workflow](../.github/workflows/ci.yml), choose main and
+the `desktop` or `full` Apple job. Use a physical arm64 Mac runner with an
+interactive login, LLVM, LLD, QEMU, golangci-lint, Chrome and Safari. The
+desktop job opens loopback pages in Safari. The full job uses
+`scripts/test-web-graphics.sh --require-all --reuse`. Configure Safari Remote
+Automation on the Mac and attached iPhone for this job. Set the repository
+variable `KERN_IOS_URL` to a trusted HTTPS directory serving the exact
+`test.html`, `box-test.html` and `sculpture-test.html` files from the same
+build. The driver checks bytes before selecting a physical iPhone with
+[Safari WebDriver](https://webkit.org/blog/9395/webdriver-is-coming-to-safari-in-ios-13/).
+The workflow does not deploy these files. A missing URL fails the full job.
+
+For a Chrome command-line shutdown failure on macOS, set
+`KERN_WASM_PLAYWRIGHT=1` for `scripts/test-wasm64.sh` after the graphics
+npm install. This drives the selected Chrome binary through Playwright
+and requires the same two page results in both optimization modes.
+
+Record the OS, browser, device, toolchain, artifact hashes, commands,
+rendering evidence and outstanding checks in the
+[web graphics report](reports/web-graphics.md). Keep the compiler and
+native regression gates in place for both target widths.
+
 ## Steps
 
 The release workflow checks Linux CI. The separate

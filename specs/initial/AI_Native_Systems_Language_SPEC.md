@@ -59,6 +59,7 @@ func checksum(data: view[]u8) -> u64 {
 ### 4.1 Execution semantics (normative for the Phase 1 subset)
 These rules are the behavioral oracle shared by the interpreter and every native backend. Undefined behavior must not be reachable through safe language constructs.
 - **Integer types:** `i8 i16 i32 i64 u8 u16 u32 u64 isize usize`; `isize`/`usize` have the target pointer width. Two's complement representation.
+- **WebAssembly widths.** Select the target before resolving literal ranges and loading the prelude. `RawPtr[T]`, `usize`, `isize`, scalar accesses and ordinary function values have size and natural alignment 4 on wasm32 and 8 on wasm64. A sequence access and a closure each occupy two words. `i64`, `u64` and `f64` retain size and alignment 8 on both targets. Apply the selected width throughout specialization, arithmetic, layout, proofs and reporting. Reject out-of-range integer literals with `TYPE_MISMATCH` and unrepresentable aggregate layouts with `WASM_ABI` (§7).
 - **Arithmetic** (trap kinds per §6 in parentheses): `+ - *` and unary negation on integers trap on overflow in every build configuration (`overflow`). The explicit alternative forms are exactly: `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_neg`, `wrapping_shl`, `wrapping_shr` (the wrapping shifts mask the count to `width - 1` and never trap); `saturating_add`, `saturating_sub`, `saturating_mul`; and `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem`, `checked_shl`, `checked_shr`, which return `Option[T]` (`union Option[T] { Some(T); None }`) with `None` where the trapping form would trap. Signed division truncates toward zero and the remainder takes the sign of the dividend, so `a == (a / b) * b + a % b` always holds. Division and remainder by zero trap (`div_zero`); dividing the minimum value of a signed type by `-1` traps (`overflow`). Shift counts are of type `u32` (so a negative count is not expressible); a count greater than or equal to the operand width traps (`shift`). Right shift of a signed value is arithmetic (sign-extending); right shift of an unsigned value is logical; left shift on either traps when a set bit is shifted out (`overflow`). Conversions between integer types are explicit. For every source and destination type, `T(x)` yields the mathematical value of `x` when it lies within the range of `T`, for any combination of widths and signedness (so `u16(i8(-1))` and `i8(u8(200))` both trap), and otherwise traps (`conversion`). `truncate[T](x)` never traps: it yields the low `width(T)` bits of the two's complement representation of `x` (sign- or zero-extended first when `T` is wider), interpreted in `T`'s signedness. The bit-count operations `count_trailing_zeros`, `count_leading_zeros` and `count_ones` are library intrinsics on any integer type returning `u32`; they never trap, and the trailing- or leading-zero count of a zero operand is the operand width. The byte-order reads `load_be[T](p, at)` and `load_le[T](p, at)` are library intrinsics reading an integer `T` from the bytes `at .. at + size_of[T]` of a `view[]u8`, most or least significant byte first; the one bounds check, on the last byte (`bounds`), is reported and proven like an index. The byte-order writes `store_be[T](p, at, v)` and `store_le[T](p, at, v)` write an integer `T` into the bytes `at .. at + size_of[T]` of an `edit[]u8` in the same orders, with the same one check.
 - **Prelude sequence operations:** `Vec[T].extend(src: view[]T)` appends the elements of `src` to a vector whose element type is `Copy` (`CONSTRAINT_UNSATISFIED` otherwise) by one reservation for `len + len(src)` (checked arithmetic; a failed allocation traps `oom`) and one block copy of the elements, so a loop of `push` calls over a byte sequence is written as one `extend`. Beneath it, `ptr_store_seq(p, src)` writes the elements of a sequence view into raw memory at `p`; it is an unsafe operation with the §6 obligations (the destination is writable for `len(src)` elements and does not overlap the source).
 - **Floats:** `f32`, `f64` are IEEE 754 binary32/binary64 with round-to-nearest-even; the compiler must not reassociate or otherwise perform value-changing float optimizations; not-a-number values propagate per IEEE 754; float-to-integer conversion truncates toward zero and traps (`conversion`) when the value is not-a-number or, after truncation, outside the destination range; the `saturate` form instead yields the destination's minimum or maximum for out-of-range values and 0 for not-a-number.
@@ -169,21 +170,22 @@ No mandatory GC or scheduler. Define startup, trap behavior, TLS, stack checks, 
 
 **Trap semantics *[ADR-6]*:** A panic is a trap. A trap runs no destructors and no release functions, unwinds no frames, and must not be caught or resumed. For hosted and freestanding programs the runtime invokes the registered trap handler, `func(view TrapInfo)`, at most once on the trapping thread (a trap inside the handler terminates immediately), then terminates: in freestanding mode by halting, in hosted mode by aborting the process. `trap.set_handler(f: func(view TrapInfo)) -> func(view TrapInfo)` installs `f` process-wide as a single atomic `seq_cst` exchange and returns the previously installed handler; a trapping thread selects the handler by one atomic `seq_cst` load at the moment of the trap, so concurrent replacements are totally ordered and each trap runs exactly one handler; the default handler writes `TrapInfo` to standard error in hosted mode and is a no-op in freestanding mode. `TrapInfo` carries the trap kind (`bounds`, `overflow`, `div_zero`, `shift`, `conversion`, `generation`, `vacant`, `identity`, `disjoint`, `oom`, `stack`, `explicit`, `unreachable`), the source location, and the thread identifier. The trap handler is the only cleanup hook; programs that must flush or release external resources on failure do so there, without relying on destructors. Errors that a program is expected to handle are values (`Result[T, E]`) with `?` propagation. Consequence: no landing pads, no exception-safety obligations in unsafe code, static destructor points.
 
-**Wasm64 libraries (Rule 6.11, [ADR-018](../../docs/decisions/ADR-018-wasm64.md)).**
+**WebAssembly libraries (Rule 6.11, [ADR-018](../../docs/decisions/ADR-018-wasm64.md)).**
 A WebAssembly host calls exports synchronously. The instance owns one
-unshared little-endian Memory64. Its linear stack grows down to a reserved
+unshared little-endian linear memory. The stack grows down to a reserved
 16-byte guard. Check the adjusted pointer against both bounds before frame
 access, including in generated helpers. The host may grow memory between
-calls for its own buffers. A raw pointer is a 64-bit byte offset in this
-instance, with zero reserved for null. The caller must satisfy the wrapper's
+calls for its own buffers. A raw pointer is a byte offset at the target's
+address width, with zero reserved for null. The caller must satisfy the wrapper's
 alignment, initialization, lifetime and exclusivity contract.
 
 On a Kern trap, call `env.kern_trap(kind, start, end, file)` once and
 execute `unreachable` if it returns. The kind is the zero-based index in
-the §6 list above. The other arguments are unsigned half-open byte offsets
-and a pointer to the NUL-terminated UTF-8 source name. Zero offsets together
-mean no span, and a zero pointer means no file. Thread ID is implicitly
-zero. The host copies the record and terminates the invocation. Every
+the §6 list above. The other arguments are unsigned 64-bit half-open byte
+offsets and a target-width pointer to the NUL-terminated UTF-8 source name.
+Zero offsets together mean no span, and a zero pointer means no file.
+Thread ID is implicitly zero. The host copies the record and terminates
+the invocation. Every
 exceptional invocation ends the instance's usable lifetime. Engine
 resource exhaustion, including the engine's own call stack, can precede a
 Kern instruction. Preserve such failures as engine errors without assigning
@@ -205,21 +207,23 @@ source / structured agent edits
  -> ownership / initialization / access / Send-Share checker
  -> typed, ownership-aware semantic IR
  -> checked lowering and optimization (IR validator after every pass)
- -> LLVM backend -> native objects / freestanding binaries / Wasm64 libraries
+ -> LLVM backend -> native objects / freestanding binaries / WebAssembly libraries
 ```
 **Normative behavior.** The compiler must expose the semantic IR (`emit-ir`), must execute it directly in an interpreter mode that is available from Phase 1, and must produce native objects with the C ABI from Phase 2 and freestanding targets from Phase 3.
 
 **C ABI subset (Phase 2).** A function declared `extern "C"` (exported or imported) uses the target's C calling convention and an unmangled symbol equal to its name. Its parameter and return types must be: integer types, `f32`, `f64`, `bool`, raw pointers, or `Copy` structs whose fields are recursively of these types (laid out per §4.1); any other type, including `own`/`view`/`edit`/`out` parameters, slices, unions, and generics, is `FFI_UNSUPPORTED_TYPE`. Variadic functions are not supported. Calling an imported `extern "C"` function is an unsafe operation, and so is using one as a function value (the function that makes the value takes the obligation for every later call); exporting one is safe, and a trap inside it terminates per §6.
 
-**Wasm64 ABI v1.** The entry module must have at least one non-test
+**WebAssembly library ABI.** The entry module must have at least one non-test
 `extern "C"` function definition and no `main`. After the ordinary C ABI
 checks, export each such definition under its unmangled name. The allowed
 by-value parameters and optional single result are `i32` and `u32` (Wasm
-`i32`), `i64`, `u64`, `isize`, `usize` and `RawPtr[T]` (Wasm `i64`), or
-`f32` and `f64` at their declared width. Also export `memory`. Keep other
-definitions private. The only permitted import is the §6 trap function
-`(i32, i64, i64, i64) -> ()`. Exactly one `kern.abi` custom section carries
-the single byte `0x01`.
+`i32`), `i64` and `u64` (Wasm `i64`), `f32` and `f64` at their declared
+width, or `isize`, `usize` and `RawPtr[T]` at the target address width.
+Also export `memory`. Keep other definitions private. The only permitted
+import is the §6 trap function `(i32, i64, i64, address) -> ()`. Exactly
+one `kern.abi` custom section identifies the interface. Its payload is
+one byte, `0x02` for wasm32 (`i32` addresses, memory32) or `0x01` for
+wasm64 (`i64` addresses, Memory64).
 
 Check budgets and capability restrictions before pruning. Validate
 availability over all blocks reached from the exports in unoptimized
@@ -356,15 +360,16 @@ The skeptical architecture review this document originally requested has been pe
 
 ## 16. Machine API schemas (normative, `schema_version` 0.6)
 
-**Target selection.** Normalize `wasm64` to `wasm64-unknown-unknown`
-before comparing request and CLI targets. A disagreement is
-`API_TARGET_CONFLICT`. Either overrides the manifest target. Report the
+**Target selection.** Normalize `wasm32` to `wasm32-unknown-unknown`
+and `wasm64` to `wasm64-unknown-unknown` before comparing request and CLI
+targets. A disagreement is `API_TARGET_CONFLICT`. Either overrides the
+manifest target. Report the
 full triple in every result carrying `target`. The triple implies the
 `wasm` environment. An explicit CLI environment overrides the manifest
 environment independently. Reject incompatible combinations and other
 `wasm32` or `wasm64` triples with `CLI_INVALID_FLAGS`.
 
-For Wasm64, `check` and `emit-asm` apply the §7 library rules. Static
+For both Wasm targets, `check` and `emit-asm` apply the §7 library rules. Static
 test diagnostics and test budgets still apply to `check`, but only
 non-test files can supply exports. Inspection and editing do not require
 a complete library. `emit-asm` returns Wasm target assembly. Keep the

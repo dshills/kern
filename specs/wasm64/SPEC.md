@@ -1,6 +1,6 @@
-# WebAssembly Memory64 libraries in Kern
+# WebAssembly libraries in Kern
 
-**Version 0.1 · Implemented · 2026-12-30**
+**Version 0.1 · Implemented · Amended for wasm32 · 2026-12-30**
 
 **Implementation** [PLAN.md](PLAN.md) · **Evidence** [Packet demo](../../examples/wasm64/README.md)
 
@@ -12,11 +12,12 @@ target selection, checking, diagnostics, code generation and linking.
 The host owns the application lifecycle and supplies data. Developers
 test the same Kern logic on a native host and ship it as a Wasm library.
 
-The first supported target is **`wasm64-unknown-unknown`**, abbreviated
-`wasm64`. It produces a core WebAssembly module with one unshared 64-bit
-linear memory (Memory64). V1 covers synchronous computation, including
-Kern's existing packet parser. It adds no source syntax. The requirements
-below define the behavior of the Go reference compiler.
+The [web graphics amendment](../web-graphics/SPEC.md#r4-relationship-to-the-wasm64-proposal)
+extends R1–R12 to `wasm32-unknown-unknown` (`wasm32`). Both widths produce
+a core module with one unshared linear memory. Use `wasm32` for the
+[browser starter](../../examples/web-graphics/README.md) and
+`wasm64-unknown-unknown` (`wasm64`) for hosts that support Memory64.
+The original wasm64 ABI remains unchanged. Select the width at compile time.
 
 ```kern
 module math
@@ -24,8 +25,10 @@ extern "C" func twice(x: i32) -> i32 { return x * 2i32 }
 ```
 
 ```sh
+kern check --target=wasm32 math.kern
+kern build --target=wasm32 --opt=release -o math32.wasm math.kern
 kern check --target=wasm64 math.kern
-kern build --target=wasm64 --opt=release -o math.wasm math.kern
+kern build --target=wasm64 --opt=release -o math64.wasm math.kern
 ```
 
 Or put this in `kern.mod` and run `kern check` and `kern build` from the
@@ -52,7 +55,7 @@ const { instance } = await WebAssembly.instantiate(bytes, {
 console.log(instance.exports.twice(21)); // 42
 ```
 
-This minimal example assumes a known v1 artifact.
+This minimal example assumes a known artifact with the expected ABI (§3).
 A failed invocation ends the instance's usable lifetime (§5). Production
 hosts must enforce that rule even when an exception is caught outside Wasm.
 
@@ -72,37 +75,33 @@ hosts must enforce that rule even when an exception is caught outside Wasm.
 
 Executables with `main`, WASI, the component model, arbitrary
 host imports, a built-in allocator, shared memory, threads, browser APIs,
-native debugging, a Wasm test runner, the self-hosted compiler and wasm32
-are separate work. There is no fallback to a different address width.
-The experiment found that Kern reported 16 bytes for
-[`Slot`](../../tests/wasm64/slot.kern) on both targets while
-LLVM stored the tag at byte 4 on wasm32 and byte 8 on wasm64. A wasm32
-port needs target-dependent layout throughout the compiler.
+native debugging, a Wasm test runner and the self-hosted compiler are
+separate work. There is no fallback to a different address width.
 
 ## 2. Requirements for targets and commands
 
 ### R1. Selection and compatibility
 
-Normalize the two spellings before comparing targets, evaluating budgets,
+Normalize each alias to its triple before comparing targets, evaluating budgets,
 forming cache keys or writing target fields. The canonical spelling is
 always the full triple. A CLI target and a machine request target must
 agree after normalization (`API_TARGET_CONFLICT`). Either overrides the
 manifest. The existing host and bare-metal defaults remain unchanged.
 Reject any other target with architecture component `wasm32` or `wasm64`,
-including WASI triples, with `CLI_INVALID_FLAGS` naming the supported triple.
+including WASI triples, with `CLI_INVALID_FLAGS` naming the supported triples.
 Do not infer a target from an output extension.
 
 The triple selects a library automatically. With no explicit environment,
 infer the Wasm library environment. Accept `--env=wasm` and manifest
-`"env": "wasm"` only with this target. An explicit CLI environment
+`"env": "wasm"` only with a supported Wasm target. An explicit CLI environment
 overrides the manifest environment independently of target selection.
-An effective `hosted` or `freestanding` conflicts with wasm64. An
+An effective `hosted` or `freestanding` conflicts with either Wasm target. An
 incompatible combination is `CLI_INVALID_FLAGS` after merging settings.
 Keep manifest syntax and field type errors under `PROJECT_INVALID`.
 
 ### R2. Commands and options
 
-| Surface | Required behavior for wasm64 |
+| Surface | Required behavior for wasm32 and wasm64 |
 |---|---|
 | `check`, including JSON, `--human`, incremental checks and `dev --check-only` | Apply R3–R6 without invoking external tools, including on cache hits. |
 | `build` | Apply the same library checks, then R7–R10. Accept `-o` or manifest `output`, CLI first. Keep the usual manifest-relative path resolution and mandatory output. |
@@ -170,7 +169,17 @@ Use the later declaration by file and byte offset for duplicates. Check
 reserved names on live C declarations as well as public roots. A user
 declaration cannot impersonate the trap import or a compiler helper.
 
-### R5. Wasm application binary interface (ABI), version 1
+### R5. Wasm application binary interface (ABI) registry
+
+Each target has a fixed ABI. The single byte in `kern.abi` identifies
+both the memory width and calling convention. A loader must verify the
+expected byte and actual memory type before invoking any export. The ABI
+number is independent of the compiler's machine API and scene format.
+
+| Target | `kern.abi` | Memory | Address type | `env.kern_trap` parameters |
+|---|---|---|---|---|
+| `wasm64` | `0x01` | Memory64 | `i64` | `i32, i64, i64, i64` |
+| `wasm32` | `0x02` | memory32 | `i32` | `i32, i64, i64, i32` |
 
 After the ordinary Rule 7.2 checks, the public signature permits zero or
 more by-value parameters and zero or one result from the following table.
@@ -179,8 +188,9 @@ A function with no result has no Wasm result.
 | Kern | Wasm | JavaScript host representation |
 |---|---|---|
 | `i32`, `u32` | `i32` | Number, use `>>> 0` to read unsigned results |
-| `i64`, `u64`, `isize`, `usize` | `i64` | BigInt, use `BigInt.asUintN(64, value)` for unsigned results |
-| `RawPtr[T]` | `i64` | BigInt byte offset in this instance's memory, zero denotes null |
+| `i64`, `u64` | `i64` | BigInt, use `BigInt.asUintN(64, value)` for unsigned results |
+| `isize`, `usize` | address type | As above at the target width, signed and unsigned respectively |
+| `RawPtr[T]` | address type | Unsigned byte offset in this instance's memory, zero denotes null |
 | `f32`, `f64` | `f32`, `f64` | Number, rounded to the declared precision |
 
 Preserve integer bit patterns. The host must validate input ranges before
@@ -217,7 +227,7 @@ primitives, trap handler installation and operations requiring an
 unprovided runtime or platform service. This includes console output,
 system allocation, files, clocks, process and network access. Detect
 operations lowered directly to instructions as well as runtime calls.
-Reject all explicit SIMD operations in v1. Compiler-generated
+Reject explicit SIMD operations at both widths. Compiler-generated
 memory copies, arithmetic helpers and trap delivery belong to the
 backend. They are never user-declared host dependencies.
 
@@ -226,38 +236,39 @@ backend. They are never user-declared host dependencies.
 ### R7. Module shape and linking
 
 Produce one valid core Wasm binary with a single defined, exported,
-unshared Memory64 named `memory`. Include exactly the R4 function exports
-and no other exports. No start section, entry thunk, imported memory,
-exported table, native startup, board code, hosted runtime, WASI or
+unshared linear memory named `memory` as specified by R5. Include exactly
+the R4 function exports and no other exports. No start section, entry
+thunk, imported memory, exported table, native startup, board code, hosted runtime, WASI or
 JavaScript glue is required. Internal tables are allowed. The only
-permitted import is zero or one instance of
-
-```text
-env.kern_trap (i32, i64, i64, i64) -> ()
-```
+permitted import is `env.kern_trap`, with R5's parameter types and no result.
 
 It is required if a remaining code path calls it. Reject stubs that
 substitute for a missing dependency. Use explicit exports, strict signature checking
 and an import allowlist. Inspect the final linked module's actual section
 types and names before publishing. Include exactly one custom section
-`kern.abi` with payload byte `0x01` after its name. A breaking change to
+`kern.abi` with the target's payload byte after its name. A breaking change to
 the interface or trap contract requires another version. The reference
-loader rejects missing, duplicate or unknown versions before calling code.
+loader rejects missing, duplicate, mismatched or unknown versions before calling code.
 
-Use baseline scalar WebAssembly plus Memory64, bulk memory, mutable
-globals, sign extension, nontrapping float-to-int conversions, reference
-types and multivalue. Disable optional features outside that
-set, including SIMD, threads, tail calls and exceptions. Require successful
+Use baseline scalar WebAssembly plus bulk memory, mutable globals, sign
+extension, nontrapping float-to-int conversions, reference types and
+multivalue. Require Memory64 only for wasm64 and forbid it on wasm32.
+Disable optional features outside that set, including SIMD, threads,
+tail calls and exceptions. Require successful
 independent validation under the documented feature set in CI.
 
 ### R8. Layout, buffers and stack
 
-Use little-endian storage. Data pointers, `usize` and `isize` occupy eight
-bytes, aligned to eight outside packed storage. Follow Kern §4.1 for
+Use little-endian storage. Data pointers, `usize` and `isize` have size
+and natural alignment 4 on wasm32 and 8 on wasm64. Fixed-width 64-bit
+scalars retain size and alignment 8 on both. Follow Kern §4.1 for
 fields, padding, arrays, unions and access representations. Confirm
 `show-layout`, `show-copies`, size and alignment intrinsics and observed
 loads and stores agree. A slice inside the module consists of a pointer
-and 64-bit length. It never crosses the ABI by value.
+and a `usize` length. It never crosses the ABI by value. The unpacked
+[`Slot`](../../tests/wasm64/slot.kern) has size 8 with its tag at byte 4
+on wasm32, and size 16 with its tag at byte 8 on wasm64. Select this
+layout before loading the prelude or resolving pointer-sized literals.
 
 The module owns its initial pages. Place the downward-growing linear
 stack first, reserve the lowest 16 bytes, and place static data above the
@@ -268,7 +279,9 @@ the initial stack pointer. CLI overrides manifest. Ignore
 
 A host reserves scratch space by growing memory between calls. Use the
 old page count times 65,536 as the base offset and recreate views after
-growth. On failure, do not call the export. Check offset, length, end,
+growth. JavaScript passes a Number page count on wasm32 and a BigInt on
+wasm64. Compute exclusive ends without wrapping, including a wasm32 end
+exactly at 2³². Such an end is never a valid wasm32 pointer. On failure, do not call the export. Check offset, length, end,
 alignment, exact conversion to host indices and buffer capacity before
 constructing a view. The host supplies initialized input, exclusive
 mutable output and any lifetimes required by the wrapper contract.
@@ -311,7 +324,8 @@ The kind is the following stable zero-based index in order.
 10 stack      11 explicit    12 unreachable
 ```
 
-Start and end are unsigned half-open byte offsets. File is a pointer
+Start and end are unsigned half-open 64-bit byte offsets on both targets.
+Their JavaScript representation is BigInt even on wasm32. File is a pointer
 to a zero-terminated UTF-8 source name in module memory, zero if unknown.
 Zero offsets together denote no span. Preserve call-site attribution
 through standard library calls and inlining. Thread ID is implicitly
@@ -357,7 +371,7 @@ failures exit 3 with `INTERNAL`.
 |---|---|
 | `WASM_ENTRY` | Offending `main` declaration or first entry file at 0–0 for missing exports. Explain that the module needs an `extern "C"` definition and no `main`. |
 | `WASM_SYMBOL` | Offending name and collision or reservation reason, including the earlier file and span for duplicates. |
-| `WASM_ABI` | First offending parameter or result per export. Name the export, position, type and supported representation. |
+| `WASM_ABI` | First offending parameter or result per export. Name the export, position, type and supported representation. For an unrepresentable aggregate report the type use, size or length and target. |
 | `WASM_UNAVAILABLE` | User operation or reference. Name the unsupported operation or symbol and the Wasm target. Attribute library-only paths to the user call, implicit work to the containing declaration if no span exists. |
 | `WASM_TOOLCHAIN` | Missing or incompatible tool, failed feature probe or external tool failure. Include tool, stage, triple and actionable reason. |
 | `WASM_OUTPUT` | Invalid destination, path alias or write failure. Identify the path and operation. |
@@ -385,7 +399,7 @@ engine or tool is an incomplete qualification.
 | A1 | CLI, manifest and JSON selection agree, conflicts and unsupported commands fail early, cache changes do not leak between targets. |
 | A2 | Cold and warm checks, build and assembly agree on program errors, including capabilities, budgets, bad exports, transitive unsupported calls and an unused hosted helper that passes. |
 | A3 | Inspect binary sections and independently validate. Compare actual imports, exports, signatures and ABI version against expected values. Assemble `emit-asm` output. |
-| A4 | Run the same binaries on Node, headless Chrome and an independent non-V8 Memory64 engine. Exercise scalar boundaries, signed and unsigned results, layout, callbacks, memory growth, cleanup, traps and instance retirement. |
+| A4 | Run the same binaries on Node, headless Chrome and an independent non-V8 engine supporting the selected width. Exercise scalar boundaries, signed and unsigned results, layout, callbacks, memory growth, cleanup, traps and instance retirement. |
 | A5 | Run the unchanged packet parser with only a boundary adapter. Require sum 42, short header −1, truncated data −2, empty payload 0, ignored trailing bytes and 65,535 bytes of 255 summing to 16,711,425. |
 | A6 | Compare deterministic native or interpreter results with Wasm for supported programs. Include checked i64/u64 products, float remainder, large copies, intentional traps, recursion and a single oversized frame. Verify kind and span for Kern traps. |
 | A7 | Inject missing tools, invalid linker output and write failures. Verify no fallback, leaked temporary files or damaged previous module. |

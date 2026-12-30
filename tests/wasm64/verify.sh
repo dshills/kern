@@ -18,6 +18,10 @@ for opt in debug release; do
     "$python" tests/wasm64/wasmtime_host.py "$dir"
     node tests/wasm64/hosts.mjs "$dir"
     node examples/wasm64/demo.mjs "$dir/packet.wasm" "$dir/packet.html"
+    if [[ ${KERN_WASM_PLAYWRIGHT:-0} == 1 ]]; then
+        node examples/web-graphics/test/wasm-host.mjs "$chrome" "$dir"
+        continue
+    fi
     for page in index packet; do
         uri=$("$python" -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).as_uri())' "$dir/$page.html")
         "$chrome" --headless --disable-gpu --disable-background-networking --no-first-run --no-default-browser-check \

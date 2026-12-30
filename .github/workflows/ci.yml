@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      apple:
+        description: Run the Apple graphics checks on a provisioned Mac
+        type: choice
+        default: skip
+        options: [skip, desktop, full]
 
 permissions:
   contents: read
@@ -65,7 +72,7 @@ jobs:
   wasm64:
     name: wasm64 (ubuntu-24.04)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       KERN_REQUIRE_WASM64: "1"
       CHROME_VERSION: "159.0.8154.112"
@@ -117,6 +124,92 @@ jobs:
 
       - name: Qualify debug and release libraries on three hosts
         run: scripts/test-wasm64.sh
+
+      - name: Test both graphics targets in pinned Chrome and Firefox
+        shell: bash
+        env:
+          FIREFOX_HEADED: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          npm --prefix examples/web-graphics ci
+          # The lock selects the Playwright Firefox revision.
+          examples/web-graphics/node_modules/.bin/playwright install --with-deps firefox
+          xvfb-run -a scripts/test-web-graphics.sh --ci | tee dist-graphics.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-graphics
+          if-no-files-found: error
+          path: |
+            dist/web-graphics/*.html
+            dist/web-graphics/*.json
+            dist/web-graphics/*.wasm
+            dist/wasm/webgl/*.wasm
+            dist/wasm/webgl/index.html
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-rendering-evidence
+          path: |
+            dist-graphics.log
+            dist/web-graphics/*.png
+
+  graphics-mac:
+    name: Apple graphics qualification
+    needs: [test, wasm64]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.apple != 'skip'
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 90
+    env:
+      KERN_REQUIRE_QEMU: "1"
+      KERN_WASM_PLAYWRIGHT: "1"
+      KERN_IOS_URL: ${{ vars.KERN_IOS_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "26.15.1"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-graphics
+          path: dist
+      - name: Verify native, board and Wasm regressions
+        run: |
+          PYTHON="$(command -v python)"
+          export PYTHON
+          echo "PYTHON=$PYTHON" >> "$GITHUB_ENV"
+          python -m pip install --only-binary=:all: wasmtime==51.0.0
+          npm --prefix examples/web-graphics ci
+          examples/web-graphics/node_modules/.bin/playwright install firefox
+          go build ./...
+          go test ./... -timeout 20m
+          go test -race -timeout 30m ./compiler/... ./cmd/kern/...
+          golangci-lint run ./...
+          scripts/bootstrap.sh
+          scripts/test-wasm64.sh
+      - name: Verify the Linux-built artifacts on physical Apple hardware
+        shell: bash
+        run: |
+          flags=--desktop
+          if [[ "${{ inputs.apple }}" == full ]]; then flags=--require-all; fi
+          scripts/test-web-graphics.sh "$flags" --reuse | tee apple-graphics.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apple-rendering-evidence
+          path: |
+            apple-graphics.log
+            dist/web-graphics/*.png
+            dist/web-graphics/*.log
+            dist/web-graphics/*.jsonl
+            dist/web-graphics/artifacts.json
 
   # The fixtures under AddressSanitizer, LeakSanitizer and
   # UndefinedBehaviorSanitizer, in the program and in the runtime

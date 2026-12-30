@@ -96,7 +96,14 @@ replacement, device loss, resize and disposal. Use `WASM64=1` after a
 wide build. Set `FIREFOX` to a matching Playwright Firefox executable
 to exercise that browser. Use `TOUCH=1` to drive every pick by touch.
 See the [desktop measurements and qualification gaps](../../docs/reports/web-graphics.md).
-Physical iOS Safari and performance qualification remain open.
+The [qualification script](../../scripts/test-web-graphics.sh) builds both
+targets, runs the compiler and browser tests and verifies the embedded Wasm.
+Use Node 26, Python with `wasmtime==51.0.0` and the locked npm dependencies.
+For the desktop matrix, install Firefox with
+`examples/web-graphics/node_modules/.bin/playwright install firefox` and run
+`scripts/test-web-graphics.sh --desktop` on macOS. This opens local Safari
+smoke pages and defers physical iOS. See the [release checklist](../../docs/releasing.md#web-graphics-qualification)
+for the stricter device gate.
 
 ## Embed Kern geometry in an existing Three.js app
 
@@ -151,9 +158,10 @@ Both pages embed the same CLI output. Three.js 0.188.0 and its MIT license
 are bundled locally. The test page also includes the legacy WebGLRenderer.
 
 Chrome 159 passed auto, forced WebGPU, forced WebGL 2, legacy WebGL and
-simulated missing WebGPU. The harness checks rendered pixels against a
-ray pick, changes both parameters, and counts actual buffer writes during
-a 120-frame orbit. Each path made zero extra vertex or index uploads.
+simulated missing WebGPU. The original harness checked rendered pixels against a
+ray pick, changed both parameters, and counted writes over 120 synchronous
+draws. The [frame-by-frame test](../../docs/reports/web-graphics.md#matched-knot-comparison)
+subsequently caught and fixed repeated uploads across animation frames.
 Screenshots go to `dist/web-graphics`. The browser test requires an installed
 Chrome by default. Select a Playwright channel with CHROME_CHANNEL, or set
 FIREFOX to a Playwright Firefox executable and pass the desired modes as

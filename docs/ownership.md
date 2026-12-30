@@ -574,14 +574,19 @@ func main() -> u64 {
 
 ### Rule 6.11 — WebAssembly libraries
 
-A `wasm64-unknown-unknown` library has no `main`. Its roots are the entry
-module's non-test `extern "C"` definitions. Each exports its source name.
+A `wasm32-unknown-unknown` or `wasm64-unknown-unknown` library has no
+`main`. Its roots are the entry module's non-test `extern "C"` definitions.
+Each exports its source name.
 Live C symbols must be distinct ASCII identifiers and must avoid runtime,
 compiler and linker names reserved by [the Wasm specification](../specs/wasm64/SPEC.md).
 After Rule 7.2, a public parameter or result must be a 32- or 64-bit
 integer, a pointer-sized integer, a float or a raw pointer. A function
 returning unit exports no result. The host must uphold each raw pointer
-contract, including lifetime, alignment and exclusivity.
+contract, including lifetime, alignment and exclusivity. The selected
+width governs pointer-sized integers and the layout of nested types.
+An unrepresentable aggregate is a `WASM_ABI` error, including after
+generic substitution. The [ABI registry](../specs/wasm64/SPEC.md#r5-wasm-application-binary-interface-abi-registry)
+assigns a distinct marker and trap signature to each width.
 
 Target checks follow calls, function references, matching indirect calls,
 closures, drops and releases before optimization. Reachable foreign

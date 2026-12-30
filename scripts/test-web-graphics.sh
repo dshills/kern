@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Reproduce the web graphics checks from a checkout with the pinned npm
+# dependencies installed. Never turn a missing device into release evidence.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+usage() {
+    echo 'usage: scripts/test-web-graphics.sh [--fast|--ci|--desktop|--require-all] [--reuse]'
+    echo '  --fast          compiler, Node, Wasmtime and Chrome (default)'
+    echo '  --ci            add locked Firefox and short transfer probes'
+    echo '  --desktop       include desktop Safari, lifetime tests and full timings'
+    echo '  --require-all   require Apple WebDriver and physical iOS over HTTPS too'
+    echo '  --reuse         verify and consume the CI artifacts in dist without rebuilding'
+}
+mode='' reuse=0
+for arg in "$@"; do
+    case "$arg" in
+        --fast|--ci|--desktop|--require-all) [[ -z "$mode" ]] || { usage; exit 2; }; mode=$arg ;;
+        --reuse) reuse=1 ;;
+        --help) usage; exit 0 ;;
+        *) usage; exit 2 ;;
+    esac
+done
+mode=${mode:---fast}
+if [[ "$mode" == --require-all && ${KERN_IOS_URL:-} != https://* ]]; then
+    echo 'Missing KERN_IOS_URL for the physical iPhone. Use --desktop for deferred mobile testing.' >&2
+    exit 2
+fi
+if [[ "$mode" == --desktop || "$mode" == --require-all ]]; then
+    [[ $(uname) == Darwin ]] || { echo 'Desktop Safari requires a Mac.' >&2; exit 2; }
+fi
+web=examples/web-graphics
+python=${PYTHON:-python3}
+for tool in node go clang wasm-ld "$python"; do command -v "$tool" >/dev/null || { echo "Missing $tool"; exit 1; }; done
+[[ -d "$web/node_modules/playwright" ]] || { echo "Run npm --prefix $web ci first"; exit 1; }
+tmp=$(mktemp -d)
+tmp=$(cd "$tmp" && pwd)
+trap 'rm -rf "$tmp"' EXIT
+export KERN="$tmp/kern"
+firefox=${FIREFOX:-}
+unset FIREFOX WASM64 SCENE_URL
+echo "Kern graphics $mode"
+git rev-parse HEAD
+go version
+node --version
+clang --version
+wasm-ld --version
+go build -o "$KERN" ./cmd/kern
+export KERN_REQUIRE_WASM64=1
+go test -count=1 ./compiler/target ./compiler/backend/wasm
+go test -count=1 ./compiler/analysis ./compiler/backend/llvm ./cmd/kern -run '^TestWasm'
+"$KERN" test tests/web-graphics/writer/main.kern
+for opt in debug release; do
+    dir="$tmp/$opt"
+    mkdir -p "$dir"
+    flags=(--target=wasm32 --stack-bytes=65536 --opt="$opt")
+    "$KERN" build "${flags[@]}" -o "$dir/packet.wasm" examples/wasm64/src/packet.kern examples/packet_parser/parser.kern
+    for name in slot suite; do
+        "$KERN" build "${flags[@]}" -o "$dir/$name.wasm" "tests/wasm64/$name.kern"
+    done
+    "$python" tests/wasm64/wasmtime_host.py "$dir" --wasm32
+    node --input-type=module - "$dir" <<'JS'
+import {readFileSync} from 'node:fs';
+import {testSuite} from './tests/wasm64/suite.mjs';
+testSuite(readFileSync(process.argv[2]+'/suite.wasm'),'wasm32');
+JS
+done
+if [[ "$reuse" == 0 ]]; then
+    node tools/kern-wasm/webgl/build.mjs
+    npm --prefix "$web" run build
+    npm --prefix "$web" run scenes
+    npm --prefix "$web" run scenes -- --target wasm64
+    "$python" -B "$web/test/artifacts.py"
+    node "$web/test/hosting.mjs"
+else
+    "$python" -B "$web/test/artifacts.py" --verify --same-revision
+fi
+node --test "$web"/test/*.test.mjs tests/web-graphics/*.test.mjs
+node "$web/test/qualify.mjs"
+if [[ "$mode" != --fast ]]; then
+    if [[ -z "$firefox" ]]; then
+        firefox=$(cd "$web" && node -p 'require("playwright").firefox.executablePath()')
+    fi
+    [[ -x "$firefox" ]] || { echo 'Install the locked Playwright Firefox or set FIREFOX.' >&2; exit 1; }
+    FIREFOX="$firefox" node "$web/test/qualify.mjs"
+fi
+case "$mode" in
+    --ci)
+        node "$web/test/knot-bench.mjs" --quick raw webgl2
+        ;;
+    --desktop|--require-all)
+        node "$web/test/lifecycle.mjs"
+        FIREFOX="$firefox" node "$web/test/lifecycle.mjs"
+        node "$web/test/animation.mjs" | tee dist/web-graphics/animation.log
+        node "$web/test/knot-bench.mjs" | tee dist/web-graphics/knot.jsonl
+        if [[ "$mode" == --require-all ]]; then
+            "$python" "$web/test/safari.py"
+            "$python" "$web/test/safari.py" --iphone "$KERN_IOS_URL"
+        else
+            node "$web/test/local-smoke.mjs"
+            node "$web/test/local-smoke.mjs" --scene
+            node "$web/test/local-smoke.mjs" --box
+            echo 'Physical iOS Safari deferred. Desktop evidence only.'
+        fi
+        ;;
+esac
+"$python" -B "$web/test/artifacts.py" --verify
+echo "Passed $mode"

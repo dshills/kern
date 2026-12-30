@@ -4,6 +4,11 @@
 
 [Qualification results and reproduction instructions](../../docs/reports/wasm64.md)
 
+This plan records the original Memory64 implementation. The
+[web graphics plan](../web-graphics/PLAN.md) extends the compiler to
+wasm32. The [ABI registry](SPEC.md#r5-wasm-application-binary-interface-abi-registry)
+assigns separate interface versions to the two widths.
+
 Ship a library target through the Go reference compiler. Use the existing
 LLVM backend and a separate Wasm linker path. Keep the prototype available
 as a reproducible comparison until the normal CLI passes the same tests.
