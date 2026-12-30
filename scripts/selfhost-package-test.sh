@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Build, move, rebuild and repack using only the files a recipient gets.
 set -euo pipefail
-if [[ $# != 0 ]]; then echo 'usage: scripts/selfhost-package-test.sh' >&2; exit 2; fi
+if (( $# != 0 )) && [[ $# != 2 || $1 != --version ]]; then
+    echo 'usage: scripts/selfhost-package-test.sh [--version vX.Y.Z[-LABEL]]' >&2
+    exit 2
+fi
+version=${2-devel}
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -13,12 +17,25 @@ exit 1
 SH
 chmod +x "$tmp/bin/go"
 export KERN_GO_INVOKED="$tmp/go-invoked" PATH="$tmp/bin:$PATH"
-"$root/scripts/selfhost-package.sh" "$tmp/one"
+for invalid in '' '../other' 'v1.2.3/' 'v1.2.3-rc"' 'v1.2.3-' "v1.2.3-$(printf '%050d' 0)"; do
+    status=0
+    "$root/scripts/selfhost-package.sh" --version "$invalid" "$tmp/rejected" > "$tmp/log" 2>&1 || status=$?
+    if [[ $status != 2 || -e "$tmp/rejected" ]]; then
+        echo "Did not reject invalid kit version '$invalid' before staging" >&2
+        exit 1
+    fi
+done
+"$root/scripts/selfhost-package.sh" "$@" "$tmp/one"
 unset KERN_FRONT KERN_FRONT_SHA256 KERN_ROOT
 cd "$tmp/one"
 shasum -a 256 -c ./*.tar.gz.sha256
 archives=(*.tar.gz)
 name=${archives[0]%.tar.gz}
+if [[ $version == devel ]]; then
+    [[ $name == kern-self-linux-* || $name == kern-self-darwin-* ]]
+else
+    [[ $name == "kern-self-$version-"* ]]
+fi
 tar -xzf "$name.tar.gz" -C "$tmp/another location"
 cd "$tmp/another location/$name"
 if [[ -n $(find . \( -name '*.go' -o -name go.mod -o -name kern0 -o -name kern-front \) -print) ]]; then
@@ -55,6 +72,9 @@ bin/kern dev --help | cmp - "$tmp/help"
     kern guide --search BoUnDs > "$tmp/topics"
     grep -Fq 'costs' "$tmp/topics"
     kern doctor --json --target=native > "$tmp/tools"
+    grep -Fq "\"version\":\"$version\"" "$tmp/tools"
+    kern doctor > "$tmp/human"
+    grep -Fq "Kern $version · " "$tmp/human"
     grep -Fq '"native":true' "$tmp/tools"
     kern new 'first project'
     cd 'first project'
@@ -110,6 +130,7 @@ test "$(find "$tmp/object cache/kern-runtime-v1" -name '*.obj' | wc -l)" -eq 2
 bin/kern check selfhost/main.kern > "$tmp/check"
 grep -Fq '"ok":true' "$tmp/check"
 bin/kern version > "$tmp/version"
+grep -Fq "\"version\":\"$version\",\"commit\":\"\",\"go\":\"\"" "$tmp/version"
 grep -Fq '"schema_versions":["0.2","0.3","0.4","0.5","0.6"]' "$tmp/version"
 bin/kern --version | cmp - <(bin/kern version --human)
 printf '%s\n' '{"schema_version":"0.2","command":"check","files":["examples/selfhost_ir/main.kern"]}' |

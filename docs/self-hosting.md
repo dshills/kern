@@ -200,3 +200,23 @@ Keep a trusted digest separately. The kit includes sources, the standard
 library, the hosted C runtime and the native test runner. Read the
 [recovery procedure](../selfhost/PLAN.md#rebuilding-without-go) before
 replacing your only working compiler.
+
+For a local test build, give the kit a version label.
+
+```sh
+scripts/selfhost-package.sh --version v0.0.0-rc.1
+scripts/selfhost-package-test.sh --version v0.0.0-rc.1
+```
+
+The first command writes a separate archive such as
+`kern-self-v0.0.0-rc.1-linux-amd64.tar.gz` and a checksum. It sets the
+version in the staged sources only. The second command tests relocation,
+rebuilding and byte-identical repacking in temporary directories with
+Go blocked. Neither command creates a Git tag or publishes a release.
+
+Labels take the form `vX.Y.Z` with an optional suffix such as `-rc.1`.
+Use decimal numbers for the three components and groups of ASCII letters
+or digits separated by dots or hyphens for the suffix. The whole label
+may contain up to 48 characters. Use `--version devel` to return to the
+unversioned archive name. Omitting the option preserves the source label,
+which defaults to `devel` in a checkout.

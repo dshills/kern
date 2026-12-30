@@ -3,8 +3,25 @@
 set -euo pipefail
 export LC_ALL=C TZ=UTC COPYFILE_DISABLE=1
 umask 022
-if (( $# > 1 )); then echo 'usage: scripts/selfhost-package.sh [OUTPUT-DIR]' >&2; exit 2; fi
+usage() { echo 'usage: scripts/selfhost-package.sh [--version vX.Y.Z[-LABEL]] [OUTPUT-DIR]' >&2; exit 2; }
+version=
+if [[ ${1:-} == --version ]]; then
+    (( $# >= 2 )) && [[ -n $2 ]] || usage
+    version=$2
+    shift 2
+fi
+if (( $# > 1 )) || [[ ${1:-} == -* ]]; then usage; fi
 root=$(cd "$(dirname "$0")/.." && pwd -P)
+source_file=selfhost/resolve/version.kern
+# Repacking without an override preserves the label in the kit's sources.
+if [[ -z $version ]]; then
+    version=$(sed -n 's/^const KIT_VERSION: view\[\]u8 = "\([^"]*\)"$/\1/p' "$root/$source_file")
+fi
+tag='^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$'
+if [[ $version != devel && ! $version =~ $tag ]] || (( ${#version} > 48 )); then
+    echo 'Expected devel or a version such as v1.2.3-rc.1 (up to 48 characters).' >&2
+    exit 2
+fi
 case $(uname -s) in
     Darwin) os=darwin ;;
     Linux) os=linux ;;
@@ -16,6 +33,7 @@ case $(uname -m) in
     *) echo 'Expected an arm64 or x86-64 host.' >&2; exit 2 ;;
 esac
 name=kern-self-$os-$arch
+if [[ $version != devel ]]; then name=kern-self-$version-$os-$arch; fi
 out=${1:-"$root/dist/seeds"}
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
@@ -23,6 +41,8 @@ tmp=$(mktemp -d "$out/.package.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 tree="$tmp/$name"
 "$root/scripts/selfhost-stage.sh" "$tree"
+sed "s/^const KIT_VERSION: .*/const KIT_VERSION: view[]u8 = \"$version\"/" "$tree/$source_file" > "$tmp/version.kern"
+mv "$tmp/version.kern" "$tree/$source_file"
 unset KERN_ROOT
 # Always build the shipped binary from the staged sources. The supplied
 # compiler is only the input, and may belong to an older revision.
@@ -61,6 +81,7 @@ kit="$tmp/unpacked kit/$name"
 (
     export PATH="$kit/bin:$PATH"
     cd "$kit/examples/selfhost_ir"
+    kern --version | cmp - <(printf 'kern %s (self-hosted, %s/%s)\n' "$version" "$os" "$arch")
     kern run --opt=release | cmp - <(printf 'sum = 50\n')
     cd "$kit/examples/testing"
     kern test --human --jobs=2 > "$tmp/test.log"

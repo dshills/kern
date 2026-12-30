@@ -45,11 +45,15 @@ func doctor_command(args: view[Vec[Vec[u8]]], cfg: view[Driver]) -> Result[i32, 
     platform.push_str(host.arch.as_view())
     o := str.String.new()
     if machine {
-        o.push_str("{\"version\":\"devel\",\"host\":")
+        o.push_str("{\"version\":")
+        json.write_string(KIT_VERSION, o)
+        o.push_str(",\"host\":")
         json.write_string(platform.as_view(), o)
         o.push_str(",\"tools\":{")
     } else {
-        o.push_str("Kern devel · ")
+        o.push_str("Kern ")
+        o.push_str(KIT_VERSION)
+        o.push_str(" · ")
         o.push_str(platform.as_view())
         o.push_str("\nNative compiler. Tools on PATH\n")
     }

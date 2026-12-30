@@ -81,8 +81,11 @@ kern gate --update --opt=release --root=app.main examples/testing/app.kern
 kern gate --human examples/testing/app.kern
 ```
 
-The kit reports version `devel`. Its JSON `commit` and `go` fields are
-empty because the kit embeds neither a revision nor a Go runtime.
+`kern --version`, `kern version` and `kern doctor` report the kit label,
+which defaults to `devel`. Rebuilding and repacking keep that label even
+if you edit the sources. Use the trusted archive digest to identify an
+exact build. The JSON `commit` and `go` fields remain empty because the
+kit embeds neither a revision nor a Go runtime.
 
 Preview a file with `kern format --human app.kern`. Use
 `kern format --human -w app.kern` to rewrite it quietly. The formatter
