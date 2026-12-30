@@ -124,6 +124,17 @@ Look for `sum = 50`, two passing stack tests and `12` from the
 [AWK interpreter](../examples/kawk/corpus/README.md). The sum loop skips
 five. The test filter includes the case that pushes past capacity.
 
+To see a native backtrace, run this deliberately failing example.
+
+```sh
+"$compiler" run --opt=debug --backtrace --trim-paths tests/trap/bounds.kern
+```
+
+The program exits with status 134. The first JSON record points to the
+out-of-bounds access on line 9. The second names `t.main` and points to
+its declaration on line 6. For an existing binary, set `KERN_BACKTRACE=1`
+to show the frames that survived optimization.
+
 For repeated builds across separate compiler invocations, add
 [`--cache=DIR`](../selfhost/PLAN.md#reusing-objects-across-builds).
 Use a private directory you trust. For example, run this command twice.

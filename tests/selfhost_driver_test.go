@@ -179,9 +179,10 @@ func test_after() { print_str("after\n") }
 		write("app.kern", "module app\nfunc main() -> "+tc.ty+" { return "+tc.literal+tc.ty+" }\n")
 		for _, mode := range []string{"debug", "release"} {
 			run(0, "", "", "build", "--opt="+mode, "--emit-llvm=status.ll")
-			_, entry, found := strings.Cut(string(read("status.ll")), "define internal i32 @kern.entry() {")
+			_, entry, found := strings.Cut(string(read("status.ll")), "define internal i32 @kern.entry()")
+			_, entry, body := strings.Cut(entry, " {\n")
 			entry, _, _ = strings.Cut(entry, "}")
-			if !found || !strings.Contains(entry, tc.conversion) {
+			if !found || !body || !strings.Contains(entry, tc.conversion) {
 				t.Fatalf("%s %s: %s", tc.ty, mode, entry)
 			}
 			cmd := exec.Command(filepath.Join(dir, "my app"))

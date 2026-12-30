@@ -1,0 +1,83 @@
+// Hosted functions carry a location index in their text prefix. The
+// runtime can look up a faulting PC without any relocations in code or
+// a table of function pointers that would keep dead functions alive.
+module ir
+import "std/str"
+
+struct HostedCode {
+    StackBytes: u64
+    ExtendC: bool
+    MachO: bool
+    Backtrace: bool
+    KeepFrames: bool
+}
+
+impl HostedCode {
+    // Slots are one-based here. The runtime uses -1 for library code.
+    func marker(view self, o: edit[str.String], slot: usize) {
+        if self.KeepFrames && slot != 0usize {
+            o.push_str(" noinline \"disable-tail-calls\"=\"true\"")
+        }
+        o.push_str(" \"probe-stack\"=\"inline-asm\" \"frame-pointer\"=\"all\" section \"")
+        if self.MachO { o.push_str("__TEXT,__kern_text,regular,pure_instructions") } else { o.push_str("kern_text") }
+        // KERNLOC! and an i64 table index, aligned for the runtime walk.
+        o.push_str("\" align 4 prefix { i64, i64 } { i64 2396846615841359179, i64 ")
+        if slot == 0usize { o.push_str("-1") } else { o.push_u64(u64(slot - 1usize)) }
+        o.push_str(" }")
+    }
+}
+
+impl Function {
+    func has_location(view self) -> bool {
+        return !self.Omitted && !self.Imported && self.Declaration.End > self.Declaration.Start
+    }
+
+    func location_row(view self, o: edit[str.String], id: usize) {
+        ref(o, "{ i64, i64, ptr, ptr } { i64 ", self.Declaration.Start)
+        ref(o, ", i64 ", self.Declaration.End)
+        ref(o, ", ptr @file.", self.File)
+        ref(o, ", ptr @kern.name.", id)
+        o.push_str(" }")
+    }
+}
+
+impl Program {
+    // All partitions number the same complete set of live user functions
+    // in module order. Only partition zero owns the table and name strings.
+    func locations(view self, o: edit[str.String]) -> usize {
+        count := 0usize
+        for id in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.get(id) {
+                if !fn.has_location() { continue }
+                ref(o, "@kern.name.", id)
+                ref(o, " = private constant [", fn.name.len() + 1usize)
+                o.push_str(" x i8] c\"")
+                escaped(o, fn.name.as_view())
+                o.push_str("\\00\"\n")
+                count = count + 1usize
+            }
+        }
+        // The entry thunk needs a distinct row sharing main's name so
+        // the runtime can suppress that frame without hiding recursion.
+        thunk := self.Funcs.get(self.Entry).has_location()
+        if thunk { count = count + 1usize }
+        o.push_str("declare void @kern_set_fn_locs(ptr, i64)\n")
+        ref(o, "@kern.locations = private constant [", count)
+        o.push_str(" x { i64, i64, ptr, ptr }] [")
+        first := true
+        for id in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.get(id) {
+                if !fn.has_location() { continue }
+                if !first { o.push_str(", ") }
+                fn.location_row(o, id)
+                first = false
+            }
+        }
+        if thunk {
+            o.push_str(", ")
+            self.Funcs.get(self.Entry).location_row(o, self.Entry)
+        }
+        o.push_str("]\n")
+        return count
+    }
+}

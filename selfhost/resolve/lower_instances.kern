@@ -266,6 +266,7 @@ impl Typing {
         needs := f.ast.child(n, 8usize)
         if ctx.source_effects { name = self.effect_name(f, def, item, dtor) }
         fn := ir.NewFunction(name, def.source, result, count + f.ast.child_count(needs))
+        if !f.standard { fn.Declaration = ir_span(f, n) }
         fn.ReturnsAddress = borrowed
         if dtor {
             storage := self.lower_type(f, n, item.owner, ctx, errors)

@@ -219,6 +219,7 @@ func with_hooks(f: view[Unit], def: Template, target: usize, offset: usize, ctx:
     wrapper := ir.NewFunction(name, def.source, ir.Void, 0usize)
     at := ir_span(f, def.node)
     first := wrapper.label()
+    wrapper.TestWrapper = true
     wrapper.start(first, at)
     steps := [before, def.node, after]
     for n in steps {

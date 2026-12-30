@@ -197,37 +197,43 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
         program.dump(text)
         return
     }
-    if emit == EMIT_TESTS && g.guided {
-        // The work list ends before generated wrappers and test dispatch.
+    if (!g.release && executable) || (emit == EMIT_TESTS && g.guided) {
         libraries := Vec[bool].new()
         for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
         libraries.push(true)
-        if !program.cover_tests(ctx.work.len(), libraries.as_view()) {
+        // Debug builds keep all bodies. A rename of an unreachable
+        // helper must not change the executable's location table.
+        if !g.release && executable {
+            live := program.live_functions(libraries.as_view(), true)
+            for i in 0usize..live.len() {
+                if !live.as_view()[i] {
+                    with fn := program.Funcs.at(i) { fn.Declaration = zero[ir.Span]() }
+                }
+            }
+        }
+        // The work list ends before generated wrappers and test dispatch.
+        if emit == EMIT_TESTS && g.guided && !program.cover_tests(ctx.work.len(), libraries.as_view()) {
             errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", "program exceeds the --fuzz coverage limit")
             return
         }
     }
-    // Only external C bridges need the target calling convention. On Linux
-    // AArch64 the upper bits of narrow arguments and results are unspecified.
-    extend_c := false
-    for fn in program.Funcs.as_view() {
-        if fn.CName.len() == 0usize { continue }
-        if g.codegen_target.len() != 0usize {
-            extend_c = !g.codegen_target.equals("aarch64-unknown-linux-gnu")
-            break
-        }
+    // Use the selected target for both the runtime text section and the
+    // narrow C argument convention. Leave implicit LLVM triples implicit.
+    actual := str.String.from(g.codegen_target.as_view())
+    if actual.len() == 0usize {
         match host_target() {
-            Ok(triple) => extend_c = !triple.equals("aarch64-unknown-linux-gnu")
+            Ok(triple) => actual = triple
             Err(e) => {
-                errors.add("", 0usize, 0usize, "BUILD_IO", "cannot determine host C calling convention")
+                errors.add("", 0usize, 0usize, "BUILD_IO", "cannot determine hosted code generation target")
                 return
             }
         }
-        break
     }
+    options := ir.HostedCode { StackBytes: g.stack_bytes, ExtendC: !actual.equals("aarch64-unknown-linux-gnu"),
+        MachO: str.ends_with(actual.as_view(), "-apple-macosx"), Backtrace: g.backtrace, KeepFrames: g.backtrace && !g.release }
     if split {
-        program.object_units(units, g.stack_bytes, g.trim_prefix.as_view(), extend_c, g.codegen_target.as_view())
-    } else { program.llvm(text, g.stack_bytes, g.trim_prefix.as_view(), extend_c, g.codegen_target.as_view()) }
+        program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view())
+    } else { program.llvm(text, options, g.trim_prefix.as_view(), g.codegen_target.as_view()) }
 }
 
 // Only a reachable break can leave an unconditional loop. Allocate

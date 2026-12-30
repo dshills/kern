@@ -45,7 +45,15 @@ func main() { print_u64(42u64) }
 			}
 			program := sourceCommand(t, dir, nil, 0, "emit-llvm", "--release", "--std", std)
 			runner := sourceCommand(t, dir, nil, 0, "emit-tests", "--target="+tc.triple, "--std", std)
+			section := "kern_text"
+			if tc.cpu != 0 {
+				section = "__TEXT,__kern_text,regular,pure_instructions"
+			}
 			for name, ir := range map[string][]byte{"program": program, "runner": runner} {
+				if !bytes.Contains(ir, []byte(fmt.Sprintf("section %q", section))) ||
+					!bytes.Contains(ir, []byte("call void @kern_set_fn_locs(")) {
+					t.Errorf("%s missing runtime markers for %s", name, tc.triple)
+				}
 				if !bytes.HasPrefix(ir, []byte(fmt.Sprintf("target triple = %q\n", tc.triple))) || !bytes.Contains(ir, []byte(want)) {
 					t.Errorf("%s missing target triple or %s in %.180s", name, want, ir)
 				}

@@ -247,6 +247,8 @@ struct Function nocopy {
     Omitted: bool
     Root: bool
     File: usize
+    Declaration: Span
+    TestWrapper: bool
     Result: usize
     ReturnsAddress: bool
     ClosureType: usize
@@ -278,7 +280,7 @@ func Source(path: view[]u8, src: view[]u8) -> File {
 }
 
 func NewFunction(name: own str.String, file: usize, result: usize, params: usize) -> Function {
-    return Function { name: name, CName: str.String.new(), SourceEffects: 0usize, outputs_lowered: false, Imported: false, Omitted: false, Root: false, File: file, Result: result, ReturnsAddress: false, ClosureType: Void, params: params,
+    return Function { name: name, CName: str.String.new(), SourceEffects: 0usize, outputs_lowered: false, Imported: false, Omitted: false, Root: false, File: file, Declaration: zero[Span](), TestWrapper: false, Result: result, ReturnsAddress: false, ClosureType: Void, params: params,
         edge_base: 0usize, Live: Vec[bool].new(), Slots: Vec[Slot].new(), code: Vec[Step].new(), labels: Vec[usize].new(),
         Args: Vec[usize].new(), Strings: Vec[str.String].new() }
 }

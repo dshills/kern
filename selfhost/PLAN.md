@@ -95,9 +95,9 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `show-copies [--target=TRIPLE] [FILE...]` | Report aggregate loads and explicit deep copies with type, byte size and heap flag. |
 | `show-bounds-checks [FILE...]` | Locate bounds, overflow, generation and disjointness checks. Explain proofs and remaining bounds checks. |
 | `emit-ir --json [FILE...]` | Return validated semantic IR in `result.ir`. Plain `emit-ir` retains the bootstrap text format and requires a main function. |
-| `emit-asm [--target=TRIPLE] [--human] [FILE...]` | Return `result.target` and `result.asm`. Use `--human` for assembly text suitable for Clang. |
-| `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
-| `run [--target=TRIPLE] [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
+| `emit-asm [--target=TRIPLE] [--backtrace] [--human] [FILE...]` | Return `result.target` and `result.asm`. Use `--human` for assembly text suitable for Clang. |
+| `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [--backtrace] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
+| `run [--target=TRIPLE] [--backtrace] [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
 | `test [--target=TRIPLE] [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
 
 The hosted commands read `entry`, `output`, `opt`, `stack_bytes`, `target`, `caps` and
@@ -112,6 +112,15 @@ commands that link accept `--stack-bytes=N`, repeated `--c-source=FILE.c`
 and debug-only `--test-hooks`. A source or link error leaves an existing
 binary in place. The compiler renames a completed file into place and
 stages a sibling copy if the temporary directory is on a different mount.
+
+Use `--backtrace` with `build`, `run`, `emit-llvm` or `emit-asm` to print a
+second JSON record after a trap. The trap identifies the failing operation.
+Each frame names a user function and its declaration line, innermost first.
+Use `--opt=debug --backtrace` with `build` or `run` to preserve calls that
+release optimization can remove. At runtime, `KERN_BACKTRACE=0` suppresses
+the trace and `KERN_BACKTRACE=1` enables it for the frames that remain.
+`--trim-paths` applies to both records. The runtime prints up to 64 frames
+and marks the trace as truncated if it omits further frames.
 
 ### Hosted build targets
 

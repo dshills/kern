@@ -279,7 +279,8 @@ impl Program {
         with fn := self.Funcs.get(i) {
             // Library bodies are excluded from user site reports. Copying
             // user callbacks into them would hide their allocations.
-            if libraries[fn.File] { return false }
+            // Tests and hooks need their own frames for native faults.
+            if libraries[fn.File] || fn.TestWrapper { return false }
             // Output lowering already chose cleanup edges for explicit Err
             // returns. Don't expose a new Err after that decision.
             if fn.outputs_lowered && fn.fallible_output(self.Layouts) { return false }
@@ -350,6 +351,18 @@ impl Program {
         // Walk the remaining call graph after expansion. A dead wrapper
         // must not keep its private callees in the budget inventory.
         // Keep indices stable for layout hooks and function values.
+        live := self.live_functions(libraries, has_entry)
+        for i in 0usize..n {
+            with fn := self.Funcs.at(i) {
+                fn.Omitted = !live.as_view()[i]
+                if fn.Omitted { changed = true }
+            }
+        }
+        return changed
+    }
+
+    func live_functions(view self, libraries: view[]bool, has_entry: bool) -> Vec[bool] {
+        n := self.Funcs.len()
         live := Vec[bool].new()
         live.resize(n, false)
         queue := Vec[usize].new()
@@ -372,13 +385,7 @@ impl Program {
                 if function_reference(s.op) { keep_function(live, queue, s.x) }
             }
         }
-        for i in 0usize..n {
-            with fn := self.Funcs.at(i) {
-                fn.Omitted = !live.as_view()[i]
-                if fn.Omitted { changed = true }
-            }
-        }
-        return changed
+        return live
     }
 }
 

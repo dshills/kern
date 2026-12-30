@@ -69,10 +69,11 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     } else if str.equal(cmd, "build") || str.equal(cmd, "run") {
         build := str.equal(cmd, "build")
         if build { message.push_str(" [-o PATH] [--cache=DIR] [--emit-llvm=FILE] [--tests]") }
-        message.push_str(" [--opt=debug|release] [--target=TRIPLE] [--env=hosted] [FILE...]")
+        message.push_str(" [--opt=debug|release] [--backtrace] [--target=TRIPLE] [--env=hosted] [FILE...]")
         if !build { message.push_str(" [-- ARGS...]") }
         message.push_str("\nUse --c-source=FILE.c to link C code, --stack-bytes=N for stack size,\n")
         message.push_str("and --trim-paths to remove the project path from trap records.\n")
+        message.push_str("Use --backtrace to print call frames after a trap. KERN_BACKTRACE=0 or 1 overrides this at runtime.\n")
         if build { message.push_str("Use --cache=DIR to reuse LLVM and runtime objects in a private directory across builds.\n") }
     } else if str.equal(cmd, "version") {
         message.push_str(" [--human]\n")
@@ -89,6 +90,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     } else if str.equal(cmd, "emit-ir") {
         message.push_str(" [--json] [FILE...]\n")
     } else if str.equal(cmd, "emit-llvm") || str.equal(cmd, "emit-tests") {
+        if str.equal(cmd, "emit-llvm") { message.push_str(" [--backtrace]") }
         message.push_str(" [--target=TRIPLE] [--release] [--trim-paths] [--stack-bytes=N] [--std DIR] [FILE...]\n")
     } else if str.equal(cmd, "lex") {
         message.push_str(" FILE\n")
@@ -105,6 +107,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     } else if str.equal(cmd, "help") {
         message.push_str(" [COMMAND]\n")
     } else if str.equal(cmd, "check") || str.equal(cmd, "emit-asm") || (str.starts_with(cmd, "show-") && resolve.DriverCommand(cmd)) {
+        if str.equal(cmd, "emit-asm") { message.push_str(" [--backtrace]") }
         message.push_str(" [--human | --json] [--target=TRIPLE] [FILE...]\n")
     } else { return false }
     return true

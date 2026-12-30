@@ -79,6 +79,7 @@ impl Typing {
         ps := f.ast.child(n, 0usize)
         count := f.ast.child_count(ps)
         fn := ir.NewFunction(name, def.source, ctx.layouts.get(ty - ir.Aggregate).Result, count + item.captures)
+        if !f.standard { fn.Declaration = ir_span(f, n) }
         fn.ClosureType = ty
         for j in 0usize..count {
             decl := self.id(f.ast.child(ps, j))

@@ -264,9 +264,11 @@ static atomic_flag kern_bt_busy = ATOMIC_FLAG_INIT;
 
 static void kern_backtrace(const kern_regs *r) {
     if (atomic_flag_test_and_set(&kern_bt_busy)) return;
-    const kern_fnloc *frames[KERN_BT_FRAMES];
+    // One extra slot lets us distinguish a 65th user frame from the
+    // entry thunk when main is exactly the 64th frame.
+    const kern_fnloc *frames[KERN_BT_FRAMES + 1];
     int more = 0;
-    int count = kern_walk(r, frames, KERN_BT_FRAMES, &more);
+    int count = kern_walk(r, frames, KERN_BT_FRAMES + 1, &more);
     char *b = kern_bt_buf;
     const size_t limit = sizeof kern_bt_buf - 64; // room for the line's end
     size_t n = 0;
@@ -281,6 +283,7 @@ static void kern_backtrace(const kern_regs *r) {
         // main's own is not a second main. (When main was inlined into the
         // thunk, the thunk's is the only frame, and it is listed.)
         if (i > 0 && f != frames[i - 1] && f->name != NULL && f->name == frames[i - 1]->name) continue;
+        if (listed == KERN_BT_FRAMES) { more = 1; break; }
         if (n + 96 >= limit) { more = 1; break; } // a frame's fixed text and its line number always fit
         uint64_t line, col;
         kern_line_col(f->file, f->start, f->end, &line, &col);

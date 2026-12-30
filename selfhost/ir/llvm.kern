@@ -243,6 +243,7 @@ impl Function {
                 j = j + 1usize
             }
             o.push(41u8)
+            if self.TestWrapper { o.push_str(" noinline") }
         } else if op == Print {
             ty := self.code.as_view()[s.x].ty
             if ty == Bool {
@@ -337,9 +338,9 @@ impl Function {
         }
     }
 
-    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool, split: bool, extend_c: bool) {
+    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool, split: bool, options: HostedCode, location: usize) {
         if self.CName.len() != 0usize {
-            self.c_bridge(id, o, split, extend_c)
+            self.c_bridge(id, o, split, options.ExtendC)
             if self.Imported { return }
         }
         i := 0usize
@@ -359,7 +360,9 @@ impl Function {
         count := self.argument_count(layouts)
         if split { o.push_str("define hidden ") } else { o.push_str("define internal ") }
         self.function_header(id, o, count)
-        o.push_str(") {\nentry:\n")
+        o.push(41u8)
+        options.marker(o, location)
+        o.push_str(" {\nentry:\n")
         if self.ClosureType != Void { self.unpack_environment(o, id, count) }
         i = 0usize
         for slot in self.Slots.as_view() {
@@ -468,7 +471,7 @@ impl Program {
         o.push_str("]\n")
     }
 
-    func llvm_part(view self, o: edit[str.String], stack_bytes: u64, trim_prefix: view[]u8, extend_c: bool, target: view[]u8, part: Partition) {
+    func llvm_part(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: Partition) {
         if len(target) != 0usize {
             o.push_str("target triple = \"")
             o.push_str(target)
@@ -504,7 +507,7 @@ impl Program {
         self.reduction_declarations(o)
         self.tables(o, trim_prefix, part)
         self.host_declarations(o, part)
-        if stack_bytes != 0u64 { o.push_str("declare void @kern_set_stack_bytes(i64)\n") }
+        if options.StackBytes != 0u64 { o.push_str("declare void @kern_set_stack_bytes(i64)\n") }
         // Borrows may cross calls and slice boundaries. When the program
         // has packed records, their fields can reach any borrowed slot.
         unaligned := false
@@ -524,9 +527,15 @@ impl Program {
         sync_declarations(o)
         self.emit_equality(o)
         self.constant_tables(o, true, part)
+        next_location := 0usize
         i := 0usize
         while i < self.Funcs.len() {
             if self.Funcs.get(i).Omitted { i = i + 1usize; continue }
+            location := 0usize
+            if self.Funcs.get(i).has_location() {
+                next_location = next_location + 1usize
+                location = next_location
+            }
             if !part.contains(i, self.Entry, self.Funcs.get(i).CName.len() != 0usize) {
                 with fn := self.Funcs.get(i) {
                     o.push_str("declare hidden ")
@@ -538,10 +547,10 @@ impl Program {
             }
             if self.declare_import(i) {
                 o.push_str("declare ")
-                self.Funcs.get(i).bridge_signature(i, o, true, false, extend_c)
+                self.Funcs.get(i).bridge_signature(i, o, true, false, options.ExtendC)
                 o.push(10u8)
             }
-            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize || self.Entry == self.Funcs.len(), extend_c)
+            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize || self.Entry == self.Funcs.len(), options, location)
             i = i + 1usize
         }
         if self.Entry == self.Funcs.len() { return }
@@ -551,7 +560,13 @@ impl Program {
             return
         }
         if isolated { self.Funcs.get(self.Entry).test_table(o) }
-        o.push_str("define internal i32 @kern.entry() {\n")
+        locations := self.locations(o)
+        if options.Backtrace { o.push_str("declare void @kern_set_backtrace(i32)\n") }
+        o.push_str("define internal i32 @kern.entry()")
+        thunk := 0usize
+        if self.Funcs.get(self.Entry).has_location() { thunk = locations }
+        options.marker(o, thunk)
+        o.push_str(" {\n")
         result := self.Funcs.get(self.Entry).Result
         if result == Void {
             ref(o, "  call void @f.", self.Entry)
@@ -577,11 +592,14 @@ impl Program {
         ref(o, ")\n  call void @kern_set_file(ptr @file.", self.Funcs.get(self.Entry).File)
         o.push_str(")\n  call void @kern_set_args(i32 %argc, ptr %argv)\n")
         // Install the build default before the runtime reads KERN_STACK_BYTES.
-        if stack_bytes != 0u64 {
+        if options.StackBytes != 0u64 {
             o.push_str("  call void @kern_set_stack_bytes(i64 ")
-            o.push_u64(stack_bytes)
+            o.push_u64(options.StackBytes)
             o.push_str(")\n")
         }
+        ref(o, "  call void @kern_set_fn_locs(ptr @kern.locations, i64 ", locations)
+        o.push_str(")\n")
+        if options.Backtrace { o.push_str("  call void @kern_set_backtrace(i32 1)\n") }
         o.push_str("  call void @kern_start(ptr @kern_rt_abi_3)\n")
         if isolated {
             ref(o, "  %status = call i32 @kern_test_main(i32 %argc, ptr %argv, ptr @kern.entry, ptr @kern.tests, i64 ", self.Funcs.get(self.Entry).code.len())

@@ -2512,7 +2512,8 @@ func Read() -> u64 needs { Timer } { return Timer.Now() }
 // lengths let the test catch both swapped descriptors and incorrect forwarding.
 func supplySlicePair(t *testing.T, llvm string) string {
 	t.Helper()
-	provider := regexp.MustCompile(`(?ms)^define internal (%t[0-9]+) @f\.[0-9]+\(ptr (%s[0-9]+)\) \{\n(.*?)^\}`)
+	// Attributes and the function-location prefix precede the opening brace.
+	provider := regexp.MustCompile(`(?ms)^define internal (%t[0-9]+) @f\.[0-9]+\(ptr (%s[0-9]+)\)[^\n]* \{\n(.*?)^\}`)
 	m := provider.FindAllStringSubmatch(llvm, -1)
 	if len(m) != 1 || !strings.Contains(m[0][3], "@kern_trap(") {
 		t.Fatal("missing unique trapping slice provider")

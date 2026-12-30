@@ -221,6 +221,22 @@ go test -count=1 ./compiler/check -run '^Test(ConstantAccessRoots|ImportedConsta
 go test -count=1 ./tests -run '^TestSelfhostConstLoans'
 ```
 
+## Native backtraces
+
+At `ee52cd3`, a hosted program built by the Kern compiler could report a
+trap but returned no frames with `KERN_BACKTRACE=1`. The emitter now
+records user function names and declaration spans. Cached LLVM units use
+the same location indices as a single module. The
+[native regressions](../../tests/selfhost_backtrace_test.go) check these
+indices after a rename, a failing test with hooks, recursion on a worker
+thread and a stack overflow with and without a backtrace.
+
+Both native compilers also reported a truncated trace at exactly 64 user
+frames. The runtime counted the entry wrapper before hiding it. The
+[boundary regression](../../tests/backtrace_limit_test.go) checks the
+interpreter and both native compilers at 63, 64 and 65 frames. Only the
+last case should report truncation.
+
 ## Findings and regressions
 
 | Area | Failure | What the tests now require |

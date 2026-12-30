@@ -19,7 +19,7 @@ struct Driver nocopy {
     filter: TestFilter; flag_error: str.String; target: str.String
     native: bool; check: bool; build: bool; run: bool; test: bool
     types: bool; bindings: bool; show: bool; emit: usize
-    opt: usize; hooks: bool; stack: u64
+    opt: usize; hooks: bool; stack: u64; backtrace: bool
     home: str.String; std: str.String; output: str.String; llvm: str.String; cache: str.String
     files: Vec[str.String]; companions: Vec[str.String]; arguments: Vec[str.String]
 }
@@ -53,7 +53,7 @@ func new_driver(cmd: view[]u8) -> Driver {
         guided: false, machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
         run: str.equal(cmd, "run"), test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
-        bindings: false, show: false, emit: emit, opt: 0usize, hooks: false, stack: 0u64,
+        bindings: false, show: false, emit: emit, opt: 0usize, hooks: false, stack: 0u64, backtrace: false,
         home: str.String.new(), std: str.String.new(), output: str.String.new(), llvm: str.String.new(), cache: str.String.new(),
         files: Vec[str.String].new(), companions: Vec[str.String].new(), arguments: Vec[str.String].new() }
 }
@@ -183,6 +183,8 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     Some(bytes) => { if !valid_stack(bytes) { return false }; cfg.stack = bytes }
                     None => return false
                 }
+            } else if !cfg.dev && (cfg.build || cfg.emit == EMIT_LLVM || cfg.emit == EMIT_ASM) && str.equal(arg, "--backtrace") {
+                cfg.backtrace = true
             } else if !cfg.dev && cfg.codegen() && str.equal(arg, "--trim-paths") {
                 // Keep this separate from diagnostic paths, which depend
                 // on whether the caller named the first file absolutely.
