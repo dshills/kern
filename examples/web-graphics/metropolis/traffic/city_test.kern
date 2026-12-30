@@ -1,0 +1,103 @@
+module traffic
+
+func test_graph() {
+    var c: City = zero()
+    Init(c,42u32)
+    Verify(c)
+    for j in 1usize..193usize {
+        expect(c.junctions[j].size >= 2u32 && c.junctions[j].size <= 4u32)
+        for h in 0usize..12usize {
+            expect(c.routes[h].cost[j] < far)
+            if c.routes[h].cost[j] == 0u32 { expect(hubs[h] == u32(j)) }
+        }
+    }
+    for h in 0usize..12usize {
+        expect(hubs[h] >= 1u32 && hubs[h] <= 192u32)
+        expect(((hubs[h]-1u32)%16u32 < 8u32) == (h < 6usize))
+        for k in 0usize..h { expect(hubs[k] != hubs[h]) }
+    }
+    for l in 1usize..695usize {
+        expect(c.lanes[l].size == 2u32 || c.lanes[l].size == 3u32)
+    }
+    expect(Road(c,75u32).A == 40u32 && Road(c,75u32).B == 41u32)
+    expect(Road(c,166u32).A == 88u32 && Road(c,166u32).B == 89u32)
+    expect(Road(c,287u32).A == 152u32 && Road(c,287u32).B == 153u32)
+}
+
+func test_light_and_priority() {
+    var c: City = zero()
+    // Two north-south heads. With equal waits the lower lane ID wins
+    // even though the higher lane ID was added first.
+    connect(c,4u32,17u32,1u32)
+    connect(c,1u32,33u32,1u32)
+    connect(c,2u32,1u32,33u32)
+    c.lanes[4].size = 1u32
+    c.lanes[1].size = 1u32
+    c.lanes[1].ids[0] = 1u32
+    for i in 0usize..2usize {
+        c.fleet[i].pos = length
+        c.fleet[i].exit = 2u32
+    }
+    c.Tick = 119u32
+    expect(winner(c,1usize) == 1u32)
+    c.fleet[0].wait = 1u32
+    expect(winner(c,1usize) == 4u32)
+    c.fleet[0].exit = 4u32 // This lane ends at the junction. It cannot be an outlet.
+    expect(winner(c,1usize) == 1u32)
+    c.fleet[0].exit = 2u32
+    c.Closed = 1u32
+    expect(winner(c,1usize) == 0u32)
+    c.Closed = 0u32
+    c.junctions[1].occupant = 3u32
+    expect(winner(c,1usize) == 0u32)
+    c.junctions[1].occupant = 0u32
+    c.lanes[2].size = 1u32
+    c.lanes[2].ids[0] = 2u32
+    expect(winner(c,1usize) == 0u32)
+    c.fleet[2].pos = spacing
+    expect(winner(c,1usize) == 4u32)
+    c.Tick = 120u32
+    expect(Phase(c,1u32) == 1u32 && winner(c,1usize) == 0u32)
+    c.Tick = 140u32
+    expect(Phase(c,1u32) == 2u32 && winner(c,1usize) == 0u32)
+    c.Tick = 150u32
+    expect(Phase(c,1u32) == 3u32 && winner(c,1usize) == 0u32)
+    c.Tick = 270u32
+    expect(Phase(c,1u32) == 4u32)
+    c.Tick = 290u32
+    expect(Phase(c,1u32) == 5u32)
+    c.Tick = 300u32
+    expect(Phase(c,1u32) == 0u32)
+}
+
+func test_rejection_preserves_state() {
+    var c: City = zero()
+    // An isolated edge cannot be closed.
+    link(c,1u32,19u32,20u32)
+    expect(Close(c,1u32) == 3u32 && c.Closed == 0u32)
+    var full: City = zero()
+    Init(full,42u32)
+    initial := fingerprint(full)
+    expect(Close(full,0u32) == 1u32)
+    expect(Close(full,348u32) == 1u32)
+    expect(Reopen(full,166u32) == 1u32)
+    expect(fingerprint(full) == initial)
+    expect(Close(full,166u32) == 0u32)
+    closed := fingerprint(full)
+    expect(Close(full,287u32) == 2u32)
+    expect(Reopen(full,75u32) == 1u32)
+    expect(fingerprint(full) == closed && Digest(full) == initial)
+}
+
+func test_stops() {
+    var car: Car = zero()
+    for i in 0usize..140usize {
+        old := car.speed
+        drive(car,length-11u32)
+        expect(car.pos <= length-11u32 && car.pos >= car.prior)
+        expect(car.speed <= old+40u32 && car.speed+80u32 >= old)
+    }
+    expect(car.pos == length-11u32 && car.speed == 0u32 && car.still >= 10u32)
+    drive(car,length)
+    expect(car.pos == length && car.still == 0u32)
+}

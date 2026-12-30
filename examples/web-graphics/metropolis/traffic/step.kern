@@ -1,0 +1,170 @@
+module traffic
+
+func room(c: view[City], id: u32) -> bool {
+    l := usize(id)
+    count := c.lanes[l].size
+    if count == 0u32 { return true }
+    last := c.lanes[l].ids[usize(count-1u32)]
+    return count < 18u32 && c.fleet[usize(last)].pos >= spacing
+}
+
+// Every outgoing lane originates at a single junction. Reserving the
+// junction for a car also reserves its outlet until it finishes crossing.
+func winner(c: view[City], j: usize) -> u32 {
+    if c.junctions[j].occupant != 0u32 { return 0u32 }
+    light := Phase(c,u32(j))
+    if light != 0u32 && light != 3u32 { return 0u32 }
+    best := 0u32
+    waited := 0u32
+    for k in 0usize..usize(c.junctions[j].size) {
+        id := c.junctions[j].incoming[k]
+        l := usize(id)
+        if c.lanes[l].size == 0u32 { continue }
+        vertical := (c.lanes[l].start-1u32)%16u32 == (u32(j)-1u32)%16u32
+        if vertical != (light == 0u32) { continue }
+        car := c.fleet[usize(c.lanes[l].ids[0usize])]
+        if car.pos != length || road_id(car.exit) == c.Closed { continue }
+        if c.lanes[usize(car.exit)].start != u32(j) || !room(c,car.exit) { continue }
+        if best == 0u32 || car.wait > waited || (car.wait == waited && id < best) {
+            waited = car.wait
+            best = id
+        }
+    }
+    return best
+}
+
+// Discrete stopping distance including the proposed step. Since each
+// leader can only advance, even an emergency stop preserves the 6 m gap.
+func stopping(v: u32) -> u32 {
+    n := (v+79u32)/80u32
+    if n == 0u32 { return 0u32 }
+    return n*v - 40u32*n*(n-1u32)
+}
+func drive(car: edit[Car], limit: u32) {
+    gap := limit - car.pos
+    v := car.speed + 40u32
+    if v > 1500u32 { v = 1500u32 }
+    if stopping(v) > gap {
+        if stopping(car.speed) <= gap { v = car.speed } else if car.speed > 80u32 { v = car.speed-80u32 } else { v = 0u32 }
+    }
+    // Settle exactly at the limit instead of idling a few mm short.
+    if gap < 40u32 { v = gap }
+    car.prior = car.pos
+    car.from = 0u32
+    car.speed = v
+    car.pos = car.pos + v
+    if v == 0u32 { car.still = car.still + 1u32 } else { car.still = 0u32 }
+    if car.pos == length { car.wait = car.wait+1u32 }
+}
+
+func expire(c: edit[City], slot: usize) {
+    c.Trips = c.Trips - c.recent_trips[slot]
+    c.recent_trips[slot] = 0u32
+    for i in 0usize..11usize {
+        word := c.recent[slot][i]
+        c.recent[slot][i] = 0u64
+        lane := u32(i)*64u32
+        while word != 0u64 {
+            if (word & 1u64) == 1u64 {
+                r := usize(road_id(lane))
+                c.flow_count[r] = c.flow_count[r] - 1u32
+            }
+            word = word >> 1u32
+            lane = lane + 1u32
+        }
+    }
+}
+
+func admit(c: edit[City], j: usize, id: u32, slot: usize) {
+    l := usize(id)
+    i := usize(c.lanes[l].ids[0usize])
+    for k in 1usize..usize(c.lanes[l].size) {
+        c.lanes[l].ids[k-1usize] = c.lanes[l].ids[k]
+    }
+    c.lanes[l].size = c.lanes[l].size-1u32
+    c.junctions[j].occupant = u32(i)+1u32
+    c.fleet[i].turn = 1u32
+    c.fleet[i].still = 0u32
+    c.fleet[i].wait = 0u32
+    if c.fleet[i].arriving {
+        c.recent_trips[slot] = c.recent_trips[slot]+1u32
+        c.Trips = c.Trips+1u32
+        c.Total_trips = c.Total_trips+1u64
+        c.fleet[i].arriving = false
+    }
+    r := usize(road_id(id))
+    c.flow_count[r] = c.flow_count[r]+1u32
+    c.Total_flow[r] = c.Total_flow[r]+1u64
+    w := l/64usize
+    c.recent[slot][w] = c.recent[slot][w] | (1u64 << (id%64u32))
+}
+
+func leave(c: edit[City], j: usize, i: usize) {
+    l := usize(c.fleet[i].exit)
+    c.junctions[j].occupant = 0u32
+    c.lanes[l].ids[usize(c.lanes[l].size)] = u32(i)
+    c.lanes[l].size = c.lanes[l].size + 1u32
+    c.fleet[i].from = c.fleet[i].lane
+    c.fleet[i].lane = u32(l)
+    c.fleet[i].turn = 0u32
+    c.fleet[i].prior = 0u32
+    c.fleet[i].pos = 0u32
+    c.fleet[i].speed = 0u32
+    c.fleet[i].exit = 0u32
+    goal := c.fleet[i].goal
+    // Look ahead one lane: on the final approach, reserve an onward
+    // destination. The trip is counted only once departure is granted.
+    if c.lanes[l].end == hubs[usize(goal)] {
+        c.fleet[i].arriving = true
+        c.fleet[i].goal = destination(c,hubs[usize(goal)])
+    }
+    c.fleet[i].exit = plan(c,c.fleet[i])
+}
+
+func Advance(c: edit[City]) {
+    slot := usize(c.Tick%600u32)
+    c.Tick = c.Tick+1u32
+    if c.Tick%10u32 == 0u32 {
+        for l in 1usize..695usize {
+            old := c.lanes[l].penalty
+            c.lanes[l].penalty = (3u32*old + 16u32*c.lanes[l].Queued)/4u32
+        }
+        route(c)
+    }
+    expire(c,slot)
+    for j in 1usize..193usize {
+        c.junctions[j].grant = winner(c,j)
+    }
+    // Each queue is disjoint. Save the leader's start position before
+    // modifying it. No transfers are committed during this pass.
+    c.Queued = 0u32
+    for l in 1usize..695usize {
+        limit := length
+        count := 0u32
+        for k in 0usize..usize(c.lanes[l].size) {
+            i := usize(c.lanes[l].ids[k])
+            start := c.fleet[i].pos
+            drive(c.fleet[i],limit)
+            if c.fleet[i].still >= 10u32 { count = count+1u32 }
+            if start >= spacing { limit = start-spacing }
+        }
+        c.lanes[l].Queued = count
+    }
+    for j in 1usize..193usize {
+        occupant := c.junctions[j].occupant
+        grant := c.junctions[j].grant
+        if occupant != 0u32 {
+            i := usize(occupant-1u32)
+            c.fleet[i].turn = c.fleet[i].turn+1u32
+            if c.fleet[i].turn == crossing { leave(c,j,i) }
+        } else if grant != 0u32 {
+            if c.fleet[usize(c.lanes[usize(grant)].ids[0usize])].still >= 10u32 {
+                c.lanes[usize(grant)].Queued = c.lanes[usize(grant)].Queued-1u32
+            }
+            admit(c,j,grant,slot)
+        }
+    }
+    for l in 1usize..695usize { c.Queued = c.Queued+c.lanes[l].Queued }
+    if c.recent_trips[slot] > 0u32 { c.Stalled = 0u32 } else { c.Stalled = c.Stalled+1u32 }
+    c.cached = fingerprint(c)
+}

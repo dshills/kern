@@ -1,0 +1,137 @@
+// river-v1. All model state is integer, pointer-free and initialized in place.
+// Distances are in mm, speeds in mm per 100 ms tick. IDs are one-based
+// except vehicles and hubs. Each lane runs from +9 m to the opposite stop
+// line at +111 m, with room for 18 centers separated by 6 m.
+module traffic
+
+const length: u32 = 102000u32
+const spacing: u32 = 6000u32
+const crossing: u32 = 16u32
+const hubs: [12]u32 = [19u32, 39u32, 66u32, 102u32, 131u32, 166u32,
+                       30u32, 42u32, 79u32, 107u32, 142u32, 171u32]
+
+struct Segment { A: u32; B: u32 }
+struct Lane {
+    start: u32; end: u32
+    size: u32; ids: [18]u32
+    Queued: u32; penalty: u32
+}
+struct Junction {
+    size: u32; incoming: [4]u32
+    occupant: u32 // id + 1, or zero
+    grant: u32 // incoming lane during the proposal pass
+}
+struct Car {
+    lane: u32; pos: u32; speed: u32
+    goal: u32; arriving: bool; exit: u32
+    wait: u32; still: u32; turn: u32
+    // Previous pose, only for interpolation.
+    prior: u32; from: u32
+}
+struct Table { cost: [193]u32; next: [193]u32 }
+
+struct City {
+    Tick: u32; Seed: u32; Cars: u32; Closed: u32
+    Trips: u32; Total_trips: u64; Queued: u32; Reroutes: u32; Stalled: u32
+    rng: u32; cached: u64
+    junctions: [193]Junction; lanes: [695]Lane; fleet: [2048]Car
+    routes: [12]Table
+    flow_count: [348]u32; Total_flow: [348]u64
+    // One bit per directed lane. A head can leave at most once per tick.
+    recent: [600][11]u64; recent_trips: [600]u32
+}
+
+func road_id(lane: u32) -> u32 { return (lane + 1u32) / 2u32 }
+func opposite(lane: u32) -> u32 {
+    if lane % 2u32 == 1u32 { return lane + 1u32 }
+    return lane - 1u32
+}
+func Road(city: view[City], id: u32) -> Segment {
+    l := usize(id * 2u32)
+    return Segment { A: city.lanes[l].end, B: city.lanes[l].start }
+}
+func Flow(city: view[City], id: u32) -> u32 { return city.flow_count[usize(id)] }
+func Direction_queue(city: view[City], lane: u32) -> u32 { return city.lanes[usize(lane)].Queued }
+func Queue(city: view[City], id: u32) -> u32 {
+    if id == 0u32 { return 0u32 }
+    return Direction_queue(city, id*2u32-1u32) + Direction_queue(city, id*2u32)
+}
+func Digest(city: view[City]) -> u64 { return city.cached }
+
+// Green, amber and clearance for each axis. The offset staggers the grid.
+func Phase(city: view[City], junction: u32) -> u32 {
+    offset := ((junction-1u32)%16u32)*37u32 + ((junction-1u32)/16u32)*71u32
+    t := (city.Tick%300u32 + offset)%300u32
+    half := t / 150u32 * 3u32
+    if t%150u32 < 120u32 { return half }
+    if t%150u32 < 140u32 { return half+1u32 }
+    return half+2u32
+}
+
+// Traffic has a private 32-bit LCG. Use the high bits for choices. Avoid
+// drawing repeatedly until a distinct hub appears, even for adversarial seeds.
+func draw(c: edit[City]) -> u32 {
+    c.rng = wrapping_add(wrapping_mul(c.rng, 1664525u32), 1013904223u32)
+    return c.rng >> 8u32
+}
+func destination(c: edit[City], j: u32) -> u32 {
+    east := (j-1u32)%16u32 >= 8u32
+    if draw(c)%100u32 < 8u32 { east = !east }
+    offset := 0u32
+    if east { offset = 6u32 }
+    choice := draw(c)%6u32
+    if hubs[usize(offset+choice)] == j { choice = (choice+1u32)%6u32 }
+    return offset+choice
+}
+func connect(c: edit[City], id: u32, a: u32, b: u32) {
+    c.lanes[usize(id)].start = a
+    c.lanes[usize(id)].end = b
+    c.junctions[usize(b)].incoming[usize(c.junctions[usize(b)].size)] = id
+    c.junctions[usize(b)].size = c.junctions[usize(b)].size + 1u32
+}
+func link(c: edit[City], id: u32, a: u32, b: u32) {
+    connect(c, id*2u32-1u32, a, b)
+    connect(c, id*2u32, b, a)
+}
+
+// Caller provides a fresh zeroed City. Restart by creating a new session.
+func Init(c: edit[City], seed: u32) {
+    InitCount(c,seed,2048u32)
+}
+
+// Reduced fleet sizes are reserved for the benchmark harness.
+func InitCount(c: edit[City], seed: u32, count: u32) {
+    if count == 0u32 || count > 2048u32 { trap() }
+    c.Seed = seed
+    c.rng = seed ^ 1919514161u32
+    c.Cars = count
+    id := 1u32
+    for j in 1u32..193u32 {
+        x := (j-1u32)%16u32
+        z := (j-1u32)/16u32
+        if x < 15u32 && (x != 7u32 || z == 2u32 || z == 5u32 || z == 9u32) {
+            link(c, id, j, j+1u32)
+            id = id + 1u32
+        }
+        if z < 11u32 {
+            link(c, id, j, j+16u32)
+            id = id + 1u32
+        }
+    }
+    // Three bands with independent jitter, 2 or 3 cars on every lane.
+    start := draw(c)%694u32
+    for i in 0u32..count {
+        lane := (start + i)%694u32 + 1u32
+        at := 85000u32 + draw(c)%15000u32 - i/694u32*34000u32
+        goal := destination(c,c.lanes[usize(lane)].end)
+        c.fleet[usize(i)].lane = lane
+        c.fleet[usize(i)].pos = at
+        c.fleet[usize(i)].prior = at
+        c.fleet[usize(i)].speed = 400u32
+        c.fleet[usize(i)].goal = goal
+        c.lanes[usize(lane)].ids[usize(c.lanes[usize(lane)].size)] = i
+        c.lanes[usize(lane)].size = c.lanes[usize(lane)].size+1u32
+    }
+    route(c)
+    c.cached = fingerprint(c)
+}

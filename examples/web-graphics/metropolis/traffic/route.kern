@@ -1,0 +1,117 @@
+// Reverse Dijkstra, one indexed heap per search, shared by all cars heading
+// for the same hub. The maximum finite path cost is 191 × (100 + 18 × 16).
+module traffic
+
+struct Heap { nodes: [193]u32; indices: [193]u32; n: u32 }
+const far: u32 = 1000000u32
+
+func put(h: edit[Heap], i: usize, node: u32) {
+    h.nodes[i] = node
+    h.indices[usize(node)] = u32(i)
+}
+
+func decrease(h: edit[Heap], t: view[Table], node: u32) {
+    i := usize(h.indices[usize(node)])
+    if i == 0usize {
+        h.n = h.n + 1u32
+        i = usize(h.n)
+    }
+    while i > 1usize {
+        parent := h.nodes[i/2usize]
+        if t.cost[usize(parent)] <= t.cost[usize(node)] { break }
+        put(h, i, parent)
+        i = i/2usize
+    }
+    put(h, i, node)
+}
+
+func pop(h: edit[Heap], t: view[Table]) -> u32 {
+    first := h.nodes[1usize]
+    last := h.nodes[usize(h.n)]
+    h.indices[usize(first)] = 0u32
+    h.n = h.n-1u32
+    if h.n == 0u32 { return first }
+    i := 1usize
+    while i*2usize <= usize(h.n) {
+        child := 2usize*i
+        if child < usize(h.n) && t.cost[usize(h.nodes[child+1usize])] < t.cost[usize(h.nodes[child])] {
+            child = child+1usize
+        }
+        lower := h.nodes[child]
+        if t.cost[usize(last)] <= t.cost[usize(lower)] { break }
+        put(h, i, lower)
+        i = child
+    }
+    put(h, i, last)
+    return first
+}
+
+func search(c: view[City], hub: u32, closed: u32) -> Table {
+    var t: Table = zero()
+    var heap: Heap = zero()
+    for i in 1usize..193usize { t.cost[i] = far }
+    t.cost[usize(hub)] = 0u32
+    decrease(heap, t, hub)
+    while heap.n > 0u32 {
+        v := usize(pop(heap,t))
+        for k in 0usize..usize(c.junctions[v].size) {
+            id := c.junctions[v].incoming[k]
+            if road_id(id) == closed { continue }
+            u := usize(c.lanes[usize(id)].start)
+            d := t.cost[v] + 100u32 + c.lanes[usize(id)].penalty
+            if d < t.cost[u] {
+                t.cost[u] = d
+                t.next[u] = id
+                decrease(heap, t, u32(u))
+            } else if d == t.cost[u] && id < t.next[u] {
+                t.next[u] = id
+            }
+        }
+    }
+    return t
+}
+
+func plan(c: view[City], car: Car) -> u32 {
+    h := usize(car.goal)
+    j := usize(c.lanes[usize(car.lane)].end)
+    old := usize(car.exit)
+    if old > 0usize && road_id(car.exit) != c.Closed {
+        best := c.routes[h].cost[j]
+        next := c.routes[h].cost[usize(c.lanes[old].end)]
+        // Keep a downhill commitment until a new choice saves at least 2 s.
+        if next < best && next + 100u32 + c.lanes[old].penalty < best + 20u32 {
+            return car.exit
+        }
+    }
+    return c.routes[h].next[j]
+}
+
+func route(c: edit[City]) {
+    var updated: [12]Table = zero()
+    for h in 0usize..12usize { updated[h] = search(c,hubs[h],c.Closed) }
+    c.routes = updated
+    for i in 0usize..usize(c.Cars) {
+        car := c.fleet[i]
+        if car.turn != 0u32 { continue }
+        next := plan(c,car)
+        if car.exit != 0u32 && car.exit != next { c.Reroutes = c.Reroutes+1u32 }
+        c.fleet[i].exit = next
+    }
+}
+
+func Close(c: edit[City], id: u32) -> u32 {
+    if id == 0u32 || id > 347u32 { return 1u32 }
+    if c.Closed != 0u32 { return 2u32 }
+    // Streets are bidirectional, so one hub can witness connectivity.
+    probe := search(c,hubs[0usize],id)
+    for i in 1usize..193usize { if probe.cost[i] == far { return 3u32 } }
+    c.Closed = id
+    route(c)
+    return 0u32
+}
+func Reopen(c: edit[City], id: u32) -> u32 {
+    if id == 0u32 || id != c.Closed { return 1u32 }
+    c.Closed = 0u32
+    route(c)
+    return 0u32
+}

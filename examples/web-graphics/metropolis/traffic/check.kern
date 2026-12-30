@@ -1,0 +1,77 @@
+// The replay executables run these checks on every tick. Nothing here is
+// reachable from the released browser scene.
+module traffic
+
+// Include vehicles already committed to entering the selected road.
+func Occupants(c: view[City], id: u32) -> u32 {
+    count := 0u32
+    for i in 0usize..usize(c.Cars) {
+        car := c.fleet[i]
+        if road_id(car.lane) == id || (car.turn != 0u32 && road_id(car.exit) == id) {
+            count = count + 1u32
+        }
+    }
+    return count
+}
+
+// Lane and conflict-area membership must partition all active IDs. Check
+// the actual positions and links independently of the queued counters.
+func Verify(c: view[City]) {
+    var seen: [2048]bool = zero()
+    count := 0u32
+    queued := 0u32
+    for l in 1usize..695usize {
+        a := c.lanes[l].start
+        b := c.lanes[l].end
+        rev := usize(opposite(u32(l)))
+        if a != c.lanes[rev].end || b != c.lanes[rev].start || a == b { trap() }
+        last := length+spacing
+        stopped := 0u32
+        for k in 0usize..usize(c.lanes[l].size) {
+            i := usize(c.lanes[l].ids[k])
+            car := c.fleet[i]
+            if i >= usize(c.Cars) || seen[i] || car.lane != u32(l) || car.turn != 0u32 { trap() }
+            if car.pos + spacing > last || car.pos < car.prior || car.speed > 1500u32 { trap() }
+            end := usize(c.lanes[usize(car.exit)].end)
+            if car.exit == 0u32 || c.lanes[usize(car.exit)].start != b || road_id(car.exit) == c.Closed { trap() }
+            if c.routes[usize(car.goal)].cost[end] >= c.routes[usize(car.goal)].cost[usize(b)] { trap() }
+            last = car.pos
+            if car.still >= 10u32 { stopped = stopped+1u32 }
+            seen[i] = true
+            count = count+1u32
+        }
+        if c.lanes[l].Queued != stopped { trap() }
+        queued = queued+stopped
+    }
+    for j in 1usize..193usize {
+        occupant := c.junctions[j].occupant
+        grant := c.junctions[j].grant
+        if occupant == 0u32 {
+            if grant != 0u32 { trap() }
+            continue
+        }
+        i := usize(occupant-1u32)
+        car := c.fleet[i]
+        if i >= usize(c.Cars) || seen[i] || car.turn == 0u32 || car.turn >= crossing { trap() }
+        if c.lanes[usize(car.lane)].end != u32(j) || c.lanes[usize(car.exit)].start != u32(j) || !room(c,car.exit) { trap() }
+        if car.turn == 1u32 {
+            p := Phase(c,u32(j))
+            ns := (u32(j)-1u32)%16u32 == (c.lanes[usize(car.lane)].start-1u32)%16u32
+            if grant != car.lane || (ns && p != 0u32) || (!ns && p != 3u32) { trap() }
+            if road_id(car.exit) == c.Closed { trap() }
+        } else if grant != 0u32 { trap() }
+        seen[i] = true
+        count = count+1u32
+    }
+    if count != c.Cars || queued != c.Queued { trap() }
+}
+
+// Validate rather than export internal pose data to the test-only host.
+func VerifyPoses(c: view[City]) {
+    for i in 0u32..c.Cars {
+        p := Pose(c,i,0.5f32)
+        norm := p.DX*p.DX+p.DZ*p.DZ
+        if !(norm >= 0.999f32 && norm <= 1.001f32) { trap() }
+        if !(p.X >= -910.0f32 && p.X <= 910.0f32 && p.Z >= -670.0f32 && p.Z <= 670.0f32) { trap() }
+    }
+}

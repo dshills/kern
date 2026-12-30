@@ -1,0 +1,68 @@
+// Replay-only adapter. Each pointer denotes one aligned City, initially zero,
+// reserved for the entire replay. No host access to application fields.
+module replay
+import "examples/web-graphics/metropolis/traffic"
+
+extern "C" func state_bytes() -> u32 { return u32(size_of[traffic.City]()) }
+
+contract { requires "ptr exclusively owns an aligned zeroed traffic.City" }
+func init(ptr: RawPtr[traffic.City], seed: u32) {
+    unsafe {
+        with c := ptr_edit(ptr) {
+            traffic.Init(c,seed)
+            traffic.Verify(c)
+        }
+    }
+}
+
+contract { requires "ptr exclusively owns an aligned initialized traffic.City" }
+func run(ptr: RawPtr[traffic.City], steps: u32) {
+    unsafe {
+        with c := ptr_edit(ptr) {
+            for i in 0u32..steps {
+                traffic.Advance(c)
+                traffic.Verify(c)
+                if c.Tick%30u32 == 0u32 { traffic.VerifyPoses(c) }
+            }
+        }
+    }
+}
+
+contract { requires "ptr exclusively owns an aligned initialized traffic.City" }
+func apply(ptr: RawPtr[traffic.City], road: u32) -> u32 {
+    unsafe {
+        with c := ptr_edit(ptr) {
+            if road == 0u32 { return traffic.Reopen(c,c.Closed) }
+            return traffic.Close(c,road)
+        }
+    }
+}
+
+contract { requires "ptr exclusively owns an aligned initialized traffic.City" }
+func read(ptr: RawPtr[traffic.City], field: u32) -> u64 {
+    unsafe {
+        with c := ptr_view(ptr) {
+            if field == 0u32 { return traffic.Digest(c) }
+            if field == 1u32 { return u64(c.Tick) }
+            if field == 2u32 { return u64(c.Seed) }
+            if field == 3u32 { return u64(c.Cars) }
+            if field == 4u32 { return u64(c.Queued) }
+            if field == 5u32 { return u64(c.Closed) }
+            if field == 6u32 { return u64(c.Reroutes) }
+            if field == 7u32 { return u64(c.Trips) }
+            if field == 8u32 { return c.Total_trips }
+            if field == 9u32 { return c.Total_flow[75usize] }
+            if field == 10u32 { return c.Total_flow[166usize] }
+            if field == 11u32 { return c.Total_flow[287usize] }
+            if field == 12u32 { return u64(traffic.Occupants(c,166u32)) }
+            if field == 13u32 { return u64(traffic.Flow(c,166u32)) }
+            if field == 14u32 { return u64(c.Stalled) }
+            trap()
+        }
+    }
+}
+
+extern "C" func start(ptr: RawPtr[traffic.City], seed: u32) { init(ptr,seed) }
+extern "C" func advance(ptr: RawPtr[traffic.City], steps: u32) { run(ptr,steps) }
+extern "C" func change(ptr: RawPtr[traffic.City], road: u32) -> u32 { return apply(ptr,road) }
+extern "C" func readstat(ptr: RawPtr[traffic.City], field: u32) -> u64 { return read(ptr,field) }

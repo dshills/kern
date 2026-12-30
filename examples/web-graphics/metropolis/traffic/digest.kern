@@ -1,0 +1,56 @@
+// The replay fingerprint is a stream of unsigned logical words, independent
+// of padding, pointers and renderer interpolation. Mix once per word.
+// The scene reads only the cached value, never recomputes it on idle frames.
+module traffic
+
+func mix(h: u64, w: u64) -> u64 { return wrapping_mul(h ^ w,1099511628211u64) }
+
+func fingerprint(c: view[City]) -> u64 {
+    h := mix(14695981039346656037u64,u64(c.Seed))
+    h = mix(h,u64(c.Tick))
+    h = mix(h,u64(c.rng))
+    h = mix(h,u64(c.Closed))
+    h = mix(h,u64(c.Cars))
+    h = mix(h,u64(c.Queued))
+    h = mix(h,u64(c.Reroutes))
+    h = mix(h,u64(c.Stalled))
+    h = mix(h,u64(c.Trips))
+    h = mix(h,c.Total_trips)
+    for j in 1usize..193usize {
+        h = mix(h,u64(Phase(c,u32(j))))
+        h = mix(h,u64(c.junctions[j].occupant))
+    }
+    for l in 1usize..695usize {
+        h = mix(h,u64(c.lanes[l].size))
+        h = mix(h,u64(c.lanes[l].penalty))
+        for k in 0usize..usize(c.lanes[l].size) {
+            h = mix(h,u64(c.lanes[l].ids[k]))
+        }
+    }
+    for v in c.fleet {
+        h = mix(h,u64(v.lane))
+        h = mix(h,u64(v.pos))
+        h = mix(h,u64(v.speed))
+        h = mix(h,u64(v.goal))
+        if v.arriving { h = mix(h,1u64) } else { h = mix(h,0u64) }
+        h = mix(h,u64(v.exit))
+        h = mix(h,u64(v.wait))
+        h = mix(h,u64(v.still))
+        h = mix(h,u64(v.turn))
+    }
+    for i in 0usize..12usize {
+        for j in 1usize..193usize {
+            h = mix(h,u64(c.routes[i].cost[j]))
+            h = mix(h,u64(c.routes[i].next[j]))
+        }
+    }
+    for r in 1usize..348usize {
+        h = mix(h,u64(c.flow_count[r]))
+        h = mix(h,c.Total_flow[r])
+    }
+    for i in 0usize..600usize {
+        h = mix(h,u64(c.recent_trips[i]))
+        for word in c.recent[i] { h = mix(h,word) }
+    }
+    return h
+}

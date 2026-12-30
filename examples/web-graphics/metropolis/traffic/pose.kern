@@ -1,0 +1,48 @@
+// A display-only projection. Integer occupancy and motion are authoritative.
+// On straights +Z points south. Each lane is 3 m right of its centerline.
+module traffic
+
+struct Position { X: f32; Z: f32; DX: f32; DZ: f32; Road: u32 }
+
+func along(c: view[City], lane: u32, distance: f32) -> Position {
+    k := usize(lane)
+    a := c.lanes[k].start-1u32
+    b := c.lanes[k].end-1u32
+    east := f32(a%16u32)
+    south := f32(a/16u32)
+    dx := f32(b%16u32)-east
+    dz := f32(b/16u32)-south
+    x := (east-7.5f32)*120.0f32 + dx*distance - dz*3.0f32
+    z := (south-5.5f32)*120.0f32 + dz*distance + dx*3.0f32
+    return Position { X: x, Z: z, DX: dx, DZ: dz, Road: road_id(lane) }
+}
+
+func turn(c: view[City], before: u32, after: u32, t: f32) -> Position {
+    a := along(c,before,111.0f32)
+    b := along(c,after,9.0f32)
+    // Cubic Hermite position, with tangents aligned to lane directions.
+    // The lateral separation makes the U-turn's midpoint tangent nonzero.
+    d := 18.0f32
+    u := 1.0f32-t
+    w := t*t*(3.0f32-2.0f32*t)
+    x := a.X + (b.X-a.X)*w + d*u*t*(u*a.DX-t*b.DX)
+    z := a.Z + (b.Z-a.Z)*w + d*u*t*(u*a.DZ-t*b.DZ)
+    dx := 6.0f32*u*t*(b.X-a.X) + d*(u*(1.0f32-3.0f32*t)*a.DX+t*(3.0f32*t-2.0f32)*b.DX)
+    dz := 6.0f32*u*t*(b.Z-a.Z) + d*(u*(1.0f32-3.0f32*t)*a.DZ+t*(3.0f32*t-2.0f32)*b.DZ)
+    norm := sqrt(dx*dx+dz*dz)
+    id := a.Road
+    if t >= 0.5f32 { id = b.Road }
+    return Position { X: x, Z: z, DX: dx/norm, DZ: dz/norm, Road: id }
+}
+
+// alpha=0 shows the previous committed position; alpha=1 shows this tick.
+func Pose(c: view[City], id: u32, alpha: f32) -> Position {
+    car := c.fleet[usize(id)]
+    if car.turn != 0u32 {
+        return turn(c,car.lane,car.exit,(f32(car.turn-1u32)+alpha)/f32(crossing))
+    }
+    if car.from != 0u32 {
+        return turn(c,car.from,car.lane,(f32(crossing-1u32)+alpha)/f32(crossing))
+    }
+    return along(c,car.lane,9.0f32+(f32(car.prior)+alpha*f32(car.pos-car.prior))*0.001f32)
+}

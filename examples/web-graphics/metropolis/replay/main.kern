@@ -1,0 +1,106 @@
+// Native headless replay. The output is JSON Lines, with a sample at each
+// requested boundary before any commands there. Command order is explicit.
+module replay
+import "traffic"
+import "std/io"
+import "std/str"
+
+func field(name: view[]u8, value: u64) {
+    print_str(",\"")
+    print_str(name)
+    print_str("\":")
+    print_u64(value)
+}
+func sample(c: view[traffic.City]) {
+    print_str("{\"tick\":")
+    print_u64(u64(c.Tick))
+    print_str(",\"digest\":\"")
+    print_u64(traffic.Digest(c))
+    print_str("\"")
+    field("seed",u64(c.Seed))
+    field("cars",u64(c.Cars))
+    field("queued",u64(c.Queued))
+    field("closed",u64(c.Closed))
+    field("reroutes",u64(c.Reroutes))
+    field("trips",u64(c.Trips))
+    field("totalTrips",c.Total_trips)
+    field("north",c.Total_flow[75usize])
+    field("central",c.Total_flow[166usize])
+    field("south",c.Total_flow[287usize])
+    field("centralOccupants",u64(traffic.Occupants(c,166u32)))
+    field("centralFlow",u64(traffic.Flow(c,166u32)))
+    field("stalled",u64(c.Stalled))
+    print_str("}\n")
+}
+
+func number(input: view[]u8) -> Option[u32] {
+    match str.parse_u64(input) {
+        Some(n) => { if n <= 4294967295u64 { return Some(u32(n)) } }
+        None => {}
+    }
+    return None
+}
+
+func usage() -> i32 {
+    eprint_str("usage: replay SEED TICKS [TICK ROAD]...  (road 0 reopens)\n")
+    return 2i32
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() < 3usize || args.len()%2usize == 0usize { return usage() }
+    seed := 0u32
+    until := 0u32
+    match number(args.get(1usize).as_view()) { Some(n) => seed = n; None => return usage() }
+    match number(args.get(2usize).as_view()) { Some(n) => until = n; None => return usage() }
+    if until > 864000u32 { return usage() }
+    var c: traffic.City = zero()
+    traffic.Init(c,seed)
+    traffic.Verify(c)
+    index := 3usize
+    lastSample := until+1u32
+    while true {
+        event := until+1u32
+        if index < args.len() {
+            match number(args.get(index).as_view()) { Some(t) => event = t; None => return usage() }
+            if event < c.Tick || event >= until { return usage() }
+        }
+        if lastSample != c.Tick && (c.Tick%300u32 == 0u32 || c.Tick == event || c.Tick == until) {
+            sample(c)
+            lastSample = c.Tick
+        }
+        if c.Tick == until { break }
+        if event == c.Tick {
+            road := 0u32
+            match number(args.get(index+1usize).as_view()) { Some(r) => road = r; None => return usage() }
+            code := 0u32
+            before := c.Reroutes
+            selected := c.Closed
+            if road == 0u32 { code = traffic.Reopen(c,c.Closed) } else { code = traffic.Close(c,road) }
+            if code != 0u32 { return usage() }
+            print_str("{\"command\":")
+            print_u64(u64((index-1usize)/2usize))
+            field("tick",u64(c.Tick))
+            if road == 0u32 {
+                print_str(",\"op\":\"reopen\"")
+                field("road",u64(selected))
+            } else {
+                print_str(",\"op\":\"close\"")
+                field("road",u64(road))
+            }
+            field("changedExits",u64(c.Reroutes-before))
+            print_str("}\n")
+            index = index+2usize
+            continue
+        }
+        next := (c.Tick/300u32+1u32)*300u32
+        if next > event { next = event }
+        if next > until { next = until }
+        while c.Tick < next {
+            traffic.Advance(c)
+            traffic.Verify(c)
+            if c.Tick%30u32 == 0u32 { traffic.VerifyPoses(c) }
+        }
+    }
+    return 0i32
+}

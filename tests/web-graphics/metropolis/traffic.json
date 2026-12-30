@@ -1,0 +1,36 @@
+{
+  "scenario": "river-v1",
+  "seed": 42,
+  "control": [
+    {"tick": 0, "digest": "14988561369103978964", "seed": 42, "cars": 2048, "queued": 0, "closed": 0, "reroutes": 0, "trips": 0, "totalTrips": 0, "north": 0, "central": 0, "south": 0, "centralOccupants": 6, "centralFlow": 0, "stalled": 0},
+    {"tick": 300, "digest": "1590835847700119189", "seed": 42, "cars": 2048, "queued": 928, "closed": 0, "reroutes": 1415, "trips": 3, "totalTrips": 3, "north": 5, "central": 5, "south": 5, "centralOccupants": 2, "centralFlow": 5, "stalled": 6},
+    {"tick": 600, "digest": "5720417809565303676", "seed": 42, "cars": 2048, "queued": 918, "closed": 0, "reroutes": 3054, "trips": 62, "totalTrips": 62, "north": 10, "central": 10, "south": 8, "centralOccupants": 3, "centralFlow": 10, "stalled": 5},
+    {"tick": 900, "digest": "12659411859190661482", "seed": 42, "cars": 2048, "queued": 926, "closed": 0, "reroutes": 4846, "trips": 128, "totalTrips": 131, "north": 15, "central": 17, "south": 14, "centralOccupants": 4, "centralFlow": 12, "stalled": 0},
+    {"tick": 1200, "digest": "230380033098279968", "seed": 42, "cars": 2048, "queued": 971, "closed": 0, "reroutes": 6709, "trips": 161, "totalTrips": 223, "north": 19, "central": 24, "south": 21, "centralOccupants": 2, "centralFlow": 14, "stalled": 1},
+    {"tick": 1500, "digest": "12284132910344019907", "seed": 42, "cars": 2048, "queued": 924, "closed": 0, "reroutes": 8727, "trips": 192, "totalTrips": 323, "north": 26, "central": 27, "south": 28, "centralOccupants": 3, "centralFlow": 10, "stalled": 2},
+    {"tick": 1800, "digest": "11625018788930614076", "seed": 42, "cars": 2048, "queued": 949, "closed": 0, "reroutes": 11025, "trips": 219, "totalTrips": 442, "north": 34, "central": 33, "south": 31, "centralOccupants": 3, "centralFlow": 9, "stalled": 1},
+    {"tick": 2100, "digest": "13974436377091920411", "seed": 42, "cars": 2048, "queued": 975, "closed": 0, "reroutes": 13337, "trips": 239, "totalTrips": 562, "north": 41, "central": 39, "south": 38, "centralOccupants": 5, "centralFlow": 12, "stalled": 2},
+    {"tick": 2400, "digest": "10345981077842162760", "seed": 42, "cars": 2048, "queued": 995, "closed": 0, "reroutes": 15761, "trips": 255, "totalTrips": 697, "north": 51, "central": 48, "south": 46, "centralOccupants": 5, "centralFlow": 15, "stalled": 3},
+    {"tick": 2700, "digest": "8560023702917264652", "seed": 42, "cars": 2048, "queued": 1027, "closed": 0, "reroutes": 18186, "trips": 263, "totalTrips": 825, "north": 58, "central": 58, "south": 53, "centralOccupants": 3, "centralFlow": 19, "stalled": 5},
+    {"tick": 3000, "digest": "2661546401717305191", "seed": 42, "cars": 2048, "queued": 1081, "closed": 0, "reroutes": 20705, "trips": 269, "totalTrips": 966, "north": 67, "central": 63, "south": 56, "centralOccupants": 3, "centralFlow": 15, "stalled": 5},
+    {"tick": 3300, "digest": "5562444763646504629", "seed": 42, "cars": 2048, "queued": 1064, "closed": 0, "reroutes": 23366, "trips": 281, "totalTrips": 1106, "north": 72, "central": 67, "south": 63, "centralOccupants": 2, "centralFlow": 9, "stalled": 2},
+    {"tick": 3600, "digest": "11845303879289559177", "seed": 42, "cars": 2048, "queued": 1080, "closed": 0, "reroutes": 25881, "trips": 282, "totalTrips": 1248, "north": 76, "central": 69, "south": 66, "centralOccupants": 0, "centralFlow": 6, "stalled": 4}
+  ],
+  "intervention": [
+    {"tick": 0, "digest": "14988561369103978964", "seed": 42, "cars": 2048, "queued": 0, "closed": 0, "reroutes": 0, "trips": 0, "totalTrips": 0, "north": 0, "central": 0, "south": 0, "centralOccupants": 6, "centralFlow": 0, "stalled": 0},
+    {"tick": 300, "digest": "1590835847700119189", "seed": 42, "cars": 2048, "queued": 928, "closed": 0, "reroutes": 1415, "trips": 3, "totalTrips": 3, "north": 5, "central": 5, "south": 5, "centralOccupants": 2, "centralFlow": 5, "stalled": 6},
+    {"tick": 600, "digest": "5720417809565303676", "seed": 42, "cars": 2048, "queued": 918, "closed": 0, "reroutes": 3054, "trips": 62, "totalTrips": 62, "north": 10, "central": 10, "south": 8, "centralOccupants": 3, "centralFlow": 10, "stalled": 5},
+    {"command": 1, "tick": 600, "op": "close", "road": 166, "changedExits": 14},
+    {"tick": 900, "digest": "6343455676398561806", "seed": 42, "cars": 2048, "queued": 921, "closed": 166, "reroutes": 4829, "trips": 128, "totalTrips": 131, "north": 15, "central": 13, "south": 14, "centralOccupants": 0, "centralFlow": 8, "stalled": 0},
+    {"tick": 1200, "digest": "5841968633376614480", "seed": 42, "cars": 2048, "queued": 935, "closed": 166, "reroutes": 6664, "trips": 165, "totalTrips": 227, "north": 19, "central": 13, "south": 22, "centralOccupants": 0, "centralFlow": 3, "stalled": 2},
+    {"tick": 1500, "digest": "9635110989217029425", "seed": 42, "cars": 2048, "queued": 909, "closed": 166, "reroutes": 8690, "trips": 202, "totalTrips": 333, "north": 27, "central": 13, "south": 29, "centralOccupants": 0, "centralFlow": 0, "stalled": 6},
+    {"tick": 1800, "digest": "10966500029419202025", "seed": 42, "cars": 2048, "queued": 935, "closed": 166, "reroutes": 10992, "trips": 220, "totalTrips": 447, "north": 35, "central": 13, "south": 35, "centralOccupants": 0, "centralFlow": 0, "stalled": 0},
+    {"command": 2, "tick": 1800, "op": "reopen", "road": 166, "changedExits": 13},
+    {"tick": 2100, "digest": "16896204669833252300", "seed": 42, "cars": 2048, "queued": 990, "closed": 0, "reroutes": 13291, "trips": 234, "totalTrips": 567, "north": 42, "central": 13, "south": 43, "centralOccupants": 4, "centralFlow": 0, "stalled": 0},
+    {"tick": 2400, "digest": "7069862168711147087", "seed": 42, "cars": 2048, "queued": 1011, "closed": 0, "reroutes": 15623, "trips": 253, "totalTrips": 700, "north": 50, "central": 20, "south": 51, "centralOccupants": 5, "centralFlow": 7, "stalled": 5},
+    {"tick": 2700, "digest": "9038498864037951349", "seed": 42, "cars": 2048, "queued": 1031, "closed": 0, "reroutes": 18016, "trips": 269, "totalTrips": 836, "north": 58, "central": 29, "south": 59, "centralOccupants": 6, "centralFlow": 16, "stalled": 0},
+    {"tick": 3000, "digest": "305094822010708740", "seed": 42, "cars": 2048, "queued": 1066, "closed": 0, "reroutes": 20591, "trips": 270, "totalTrips": 970, "north": 68, "central": 37, "south": 67, "centralOccupants": 3, "centralFlow": 17, "stalled": 11},
+    {"tick": 3300, "digest": "2378718402235178501", "seed": 42, "cars": 2048, "queued": 1061, "closed": 0, "reroutes": 23242, "trips": 272, "totalTrips": 1108, "north": 75, "central": 42, "south": 73, "centralOccupants": 1, "centralFlow": 13, "stalled": 4},
+    {"tick": 3600, "digest": "11859751937965592879", "seed": 42, "cars": 2048, "queued": 1092, "closed": 0, "reroutes": 25807, "trips": 280, "totalTrips": 1250, "north": 81, "central": 43, "south": 79, "centralOccupants": 2, "centralFlow": 6, "stalled": 2}
+  ]
+}

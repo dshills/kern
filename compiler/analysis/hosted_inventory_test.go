@@ -29,7 +29,7 @@ const (
 // corpusUnits are the programs of specs/freestanding-availability R7: one
 // per file under bench/kern/*/, tests/run, tests/trap and tests/positive,
 // one per examples/ directory (a project when it has a manifest, else
-// each file), and one per agent-suite reference directory.
+// each file or nested manifest entry set), and one per agent-suite reference directory.
 func corpusUnits(t *testing.T) [][]string {
 	t.Helper()
 	root := filepath.Join("..", "..")
@@ -61,8 +61,31 @@ func corpusUnits(t *testing.T) [][]string {
 		if _, err := os.Stat(filepath.Join(d, project.ManifestName)); err == nil {
 			units = append(units, files)
 		} else {
+			// A nested manifest can name a multi-file entry module. Lower
+			// its files together, keeping other programs (e.g. a native
+			// replay alongside a Wasm scene) as independent units.
+			covered := map[string]bool{}
 			for _, f := range files {
+				if covered[f] {
+					continue
+				}
 				unit := []string{f}
+				pr := project.LoadWith(".", unit, project.Options{})
+				if pr.Manifest != nil && len(pr.Manifest.Entry) > 1 {
+					var entries []string
+					member := false
+					for _, name := range pr.Manifest.Entry {
+						path := filepath.Join(pr.Root, name)
+						entries = append(entries, path)
+						member = member || path == f
+					}
+					if member {
+						unit = entries
+						for _, path := range entries {
+							covered[path] = true
+						}
+					}
+				}
 				// The Wasm adapter extends the original packet_parser module.
 				if f == filepath.Join(root, "examples/wasm64/src/packet.kern") {
 					unit = append(unit, filepath.Join(root, "examples/packet_parser/parser.kern"))
