@@ -218,7 +218,7 @@ func policy_errors(g: view[Graph], idx: view[Index], c: view[Typing], ctx: view[
         missing := needed & (ir.CapAll ^ mask)
         if missing == 0usize { continue }
         at := site.At
-        if at.End == 0usize {
+        if site.Binding == 0usize && at.End == 0usize {
             // Anonymous owners have no declaration. As in the reference
             // IR, charge their implicit cleanup to the enclosing function.
             def := ctx.templates.as_view()[ctx.work.as_view()[site.Caller].scope]

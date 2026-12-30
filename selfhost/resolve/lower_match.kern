@@ -144,7 +144,7 @@ impl Typing {
             } else if owned {
                 // A wildcard has no bindings. Drop the discarded subject
                 // before running the arm's first observable effect.
-                fn.destroy(ctx.layouts, source, at)
+                fn.destroy(ctx.layouts, source, ir_span(f, arm))
             }
             if success && owned && ctx.layouts.get(ty - ir.Aggregate).ResultType { fn.accept_outputs(v, at) }
             self.lower_stmt(f, f.ast.child(arm, 2usize), ctx, fn, lp, errors)

@@ -145,10 +145,21 @@ impl Function {
     }
 
     func cleanup(edit self, layouts: view[Vec[Layout]], mark: usize, at: Span) {
+        self.cleanup_receiver(layouts, mark, at, 0usize)
+    }
+
+    // A direct temporary receiver dies at this call. Tag its drop with
+    // the call span, without changing the order of argument cleanups.
+    func cleanup_receiver(edit self, layouts: view[Vec[Layout]], mark: usize, at: Span, receiver: usize) {
+        temporary := self.Slots.len()
+        if receiver != 0usize {
+            addr := self.code.as_view()[receiver]
+            if addr.op == SlotAddr { temporary = addr.x }
+        }
         i := self.Slots.len()
         while i > mark {
             i = i - 1usize
-            self.destroy_slot(layouts, i, at, true)
+            self.destroy_slot(layouts, i, at, i != temporary)
         }
     }
 }

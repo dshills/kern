@@ -86,9 +86,9 @@ impl Typing {
             params := self.shape(signature).a
             args := Vec[ir.Operand].new()
             mode := self.call_modes.as_view()[self.offset + n].receiver
+            receiver := 0usize
             if mode != 0u8 {
                 base := f.ast.child(a, 0usize)
-                receiver := 0usize
                 if mode == 3u8 {
                     receiver = self.lower_expr(f, base, ctx, fn, errors)
                 } else {
@@ -104,7 +104,7 @@ impl Typing {
                 if param.key == 4usize {
                     slot := fn.find(self.id(x))
                     if slot == fn.Slots.len() { f.error(x, "IR_UNSUPPORTED", "expected local output storage", errors); return 0usize }
-                    v = fn.destination(slot, ir_span(f, x))
+                    v = fn.destination(slot, ir_span(f, f.ast.child(b, i)))
                 } else if param.key == 1usize || param.key == 2usize {
                     v = self.sequence_arg(f, x, self.value(param.a), ctx, fn, errors)
                 } else {
@@ -140,7 +140,7 @@ impl Typing {
             }
             if !self.result_call(n) { fn.accept_outputs(call, at) }
             // A borrowed result can still depend on a temporary receiver.
-            if !self.access_result(actual) { fn.cleanup(ctx.layouts, mark, at) }
+            if !self.access_result(actual) { fn.cleanup_receiver(ctx.layouts, mark, at, receiver) }
             return call
         }
         if count == 1usize && f.ast.kind(a) == syntax.N_IDENT && self.symbol(a).kind == 0u32 && str.equal(f.ast.spelling(a), "simd_reduce_add") {

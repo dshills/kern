@@ -125,6 +125,47 @@ impl EffectGraph {
     }
 }
 
+impl Function {
+    // Both effects and module permissions must follow destruction performed
+    // by the backend as well as explicit drops. A single instruction can
+    // retire several owners. Reuse the caller's scratch list across steps.
+    func cleanup_targets(view self, layouts: view[Vec[Layout]], count: usize, s: Step, targets: edit[Vec[usize]]) {
+        targets.clear()
+        if s.op == Spawn {
+            // Failure destroys owned arguments here. Borrowed arguments
+            // still belong to their caller, and slot zero is the worker.
+            for k in 1usize..s.z {
+                arg := self.code.as_view()[self.Args.as_view()[s.y + k]]
+                if !address(arg.op) && Owns(layouts, arg.ty) { targets.push(count + (arg.ty - Aggregate)) }
+            }
+            return
+        }
+        if s.op == Return && self.fallible_output(layouts) && self.code.as_view()[s.x].op != Variant {
+            // Explicit Err paths already have drops after lower_outputs.
+            // An arbitrary Result is tested at runtime by failed_outputs.
+            for k in 0usize..self.params {
+                if self.owns_output(layouts, k) { targets.push(count + (self.Slots.as_view()[k].ty - Aggregate)) }
+            }
+            return
+        }
+        ty := Void
+        if s.op == BoxBuild && s.z == BoxTry { ty = self.code.as_view()[s.x].ty }
+        if s.op == Drop { ty = self.Slots.as_view()[s.x].ty }
+        if s.op == DropField {
+            owner := self.Slots.as_view()[s.x].ty
+            ty = layouts.get(owner - Aggregate).Fields.as_view()[s.z - 1usize]
+        }
+        if s.op == Write { ty = self.code.as_view()[s.y].ty }
+        if s.op == VecClear || s.op == VecResize || s.op == VecRemovePrefix { ty = self.code.as_view()[s.x].ty }
+        if !Owns(layouts, ty) { return }
+        // A release guard only invokes its hook. Retain its method name.
+        with layout := layouts.get(ty - Aggregate) {
+            if layout.Kind == ReleaseGuard { targets.push(layout.Destructor - 1usize); return }
+        }
+        targets.push(count + (ty - Aggregate))
+    }
+}
+
 impl Program {
     // Validated IR only. Keep the same indices as Funcs, including imports.
     func cleanup_graph(view self) -> EffectGraph {
@@ -151,6 +192,7 @@ impl Program {
 
     func effect_graph(view self) -> EffectGraph {
         graph := self.cleanup_graph()
+        targets := Vec[usize].new()
         n := self.Funcs.len()
         for i in 0usize..n {
             with fn := self.Funcs.get(i) {
@@ -163,30 +205,9 @@ impl Program {
                     if allocation(s) { bits = bits | MayAllocate }
                     if s.op == Call || s.op == CallAddr || s.op == ArrayClone || s.op == RunTest {
                         graph.edge(i, s.x)
-                    } else if s.op == Spawn {
-                        // A failed spawn destroys the owned arguments locally.
-                        // The worker body itself executes on a different thread.
-                        for k in 1usize..s.z {
-                            id := fn.Args.as_view()[s.y + k]
-                            arg := fn.code.as_view()[id]
-                            if !address(arg.op) { graph.cleanup_edge(i, arg.ty) }
-                        }
-                    } else if s.op == BoxBuild && s.z == BoxTry {
-                        graph.cleanup_edge(i, fn.code.as_view()[s.x].ty)
-                    } else if s.op == DropField {
-                        ty := fn.Slots.as_view()[s.x].ty
-                        graph.cleanup_edge(i, self.Layouts.get(ty - Aggregate).Fields.as_view()[s.z - 1usize])
-                    } else if s.op == Return && fn.fallible_output(self.Layouts) && fn.code.as_view()[s.x].op != Variant {
-                        for k in 0usize..fn.params {
-                            if fn.owns_output(self.Layouts, k) { graph.cleanup_edge(i, fn.Slots.as_view()[k].ty) }
-                        }
-                    } else if s.op == Drop {
-                        graph.cleanup_edge(i, fn.Slots.as_view()[s.x].ty)
-                    } else if s.op == Write {
-                        graph.cleanup_edge(i, fn.code.as_view()[s.y].ty)
-                    } else if s.op == VecClear || s.op == VecResize || s.op == VecRemovePrefix {
-                        graph.cleanup_edge(i, fn.code.as_view()[s.x].ty)
                     }
+                    fn.cleanup_targets(self.Layouts, n, s, targets)
+                    for target in targets.as_view() { graph.edge(i, target) }
                 }
                 graph.add(i, bits)
             }

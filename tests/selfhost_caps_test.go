@@ -191,6 +191,89 @@ func TestSelfhostCapsProduction(t *testing.T) {
 	run(0, &files, "check")
 }
 
+// Keep the destructor in a different module. With a local destructor its
+// own println would mask a missed cleanup edge in the caller.
+func TestSelfhostCapsImplicitDrops(t *testing.T) {
+	const dep = `module dep
+struct Tok nocopy { n: u64 }
+impl Tok {
+    func Peek(view self) -> u64 { return self.n }
+    destructor(edit self) { println() }
+}
+func New() -> Tok { return Tok { n: 1u64 } }
+func Keep(x: own Tok) -> Tok { return move x }
+func TakeSecond(first: u64, x: own Tok) -> Tok { return move x }
+func Read(x: view[Tok]) -> u64 { return x.n }
+func Fill(p: out Tok) { p = New() }
+`
+	for _, tc := range []struct {
+		name, body string
+		sites      []string
+	}{
+		{"local", "func main() { t := dep.New() }", []string{"t := dep.New()"}},
+		{"receiver", "func main() { n := dep.New().Peek() }", []string{"dep.New().Peek()"}},
+		{"wildcard", `func main() { x := Some(dep.New()); match move x { None => {}; _ => {} } }`, []string{"_ => {}"}},
+		{"forwarded output", `func fill(p: out dep.Tok, b: bool) { if b { p = dep.New() }; dep.Fill(out p) }
+func main() {}`, []string{"out p"}},
+		{"output", `union E { Bad }
+func result(b: bool) -> Result[(), E] { if b { return Err(Bad) }; return Ok(()) }
+func fill(p: out dep.Tok, b: bool) -> Result[(), E] { p = dep.New(); return result(b) }
+func main() {}`, []string{"return result(b)"}},
+		{"multiple outputs", `union E { Bad }
+func result(b: bool) -> Result[(), E] { if b { return Err(Bad) }; return Ok(()) }
+func fill(x: out u64, p: out dep.Tok, q: out dep.Tok, b: bool) -> Result[(), E] {
+    x = 1u64; p = dep.New(); q = dep.New(); return result(b)
+}
+func main() {}`, []string{"return result(b)"}},
+		{"output success", `union E { Bad }
+func fill(p: out dep.Tok) -> Result[(), E] { p = dep.New(); return Ok(()) }
+func main() {}`, nil},
+		{"spawn", `func launch() -> Result[Thread[dep.Tok], SpawnErr] { return thread.spawn(dep.Keep, dep.New()) }
+func forward() -> Result[Thread[dep.Tok], SpawnErr] { return launch() }
+func main() {}`, []string{"thread.spawn(dep.Keep, dep.New())", "launch()"}},
+		{"later argument", `func launch() -> Result[Thread[dep.Tok], SpawnErr] { return thread.spawn(dep.TakeSecond, 2u64, dep.New()) }
+func main() {}`, []string{"thread.spawn(dep.TakeSecond, 2u64, dep.New())"}},
+		{"borrowed argument", `func read(t: view[dep.Tok]) { with s := thread.scope() { r := s.spawn(dep.Read, t) } }
+func main() {}`, nil},
+		{"box", `func wrap() -> Result[Box[dep.Tok], AllocErr] { return Box[dep.Tok].try_new(dep.New()) }
+func main() {}`, []string{"Box[dep.Tok].try_new(dep.New())"}},
+		{"transfer", `func wrap() -> Box[dep.Tok] { return Box[dep.Tok].new(dep.New()) }
+func main() {}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, write, run := selfhostJSONProject(t)
+			if err := os.Mkdir(filepath.Join(dir, "dep"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			write("dep/d.kern", dep)
+			src := "module app\nimport \"dep\"\n" + tc.body + "\n"
+			write("app.kern", src)
+			write("kern.mod", `{"entry":"app.kern","caps":{"app":["threads"],"dep":["io"]}}`)
+			var files diag.CheckResult
+			for _, opt := range []string{"debug", "release"} {
+				if len(tc.sites) == 0 {
+					run(0, &files, "check", "--opt="+opt)
+					continue
+				}
+				ds := run(2, &files, "check", "--opt="+opt)
+				if len(ds) != len(tc.sites) {
+					t.Fatalf("want denials at %q, got %+v", tc.sites, ds)
+				}
+				for i, site := range tc.sites {
+					d := ds[i]
+					start := strings.LastIndex(src, site)
+					if d.Code != "CAP_DENIED" || d.File != "app.kern" || !strings.Contains(d.Message, `"io"`) ||
+						d.Span.Start != start || d.Span.End != start+len(site) {
+						t.Fatalf("want io denial at %q, got %+v", site, d)
+					}
+				}
+			}
+			write("kern.mod", `{"entry":"app.kern","caps":{"app":["threads","io"],"dep":["io"]}}`)
+			run(0, &files, "check")
+		})
+	}
+}
+
 func TestSelfhostCapsCleanup(t *testing.T) {
 	for _, tc := range []struct{ name, dep, body string }{
 		{"drop", `struct Meter nocopy { n: u64 }

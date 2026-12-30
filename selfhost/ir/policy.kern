@@ -47,27 +47,6 @@ func direct_cap(s: Step) -> usize {
 struct CapSite { File: usize; At: Span; Required: usize; Target: usize; Binding: usize; Caller: usize; StepIndex: usize }
 
 impl Function {
-    // A one-based node identifies either the referenced function or the
-    // cleanup for a layout. The latter includes release hooks and nested drops.
-    func cap_target(view self, layouts: view[Vec[Layout]], count: usize, s: Step) -> usize {
-        if s.op == Call || s.op == CallAddr || s.op == ArrayClone || s.op == FunctionRef || s.op == MakeClosure { return s.x + 1usize }
-        ty := Void
-        if s.op == Drop { ty = self.Slots.as_view()[s.x].ty }
-        if s.op == DropField {
-            owner := self.Slots.as_view()[s.x].ty
-            ty = layouts.get(owner - Aggregate).Fields.as_view()[s.z - 1usize]
-        }
-        if s.op == Write { ty = self.code.as_view()[s.y].ty }
-        if s.op == VecClear || s.op == VecResize || s.op == VecRemovePrefix { ty = self.code.as_view()[s.x].ty }
-        if ty < Aggregate { return 0usize }
-        // A release guard only invokes its hook. Keep the function as the
-        // target so a denial can identify the method that will run.
-        with layout := layouts.get(ty - Aggregate) {
-            if layout.Kind == ReleaseGuard { return layout.Destructor }
-        }
-        return count + (ty - Aggregate) + 1usize
-    }
-
     func operation_name(view self, index: usize) -> str.String {
         s := self.code.as_view()[index]
         if s.op == HostCall {
@@ -101,6 +80,7 @@ impl Program {
         count := self.Funcs.len()
         masks := Vec[usize].new()
         sites := Vec[CapSite].new()
+        targets := Vec[usize].new()
         for i in 0usize..self.Funcs.len() {
             with fn := self.Funcs.get(i) {
                 library := libraries[fn.File]
@@ -122,18 +102,26 @@ impl Program {
                 masks.push(mask)
                 for j in 0usize..fn.code.len() {
                     s := fn.code.as_view()[j]
-                    target := fn.cap_target(self.Layouts, count, s)
+                    fn.cleanup_targets(self.Layouts, count, s, targets)
+                    if s.op == Call || s.op == CallAddr || s.op == ArrayClone || s.op == FunctionRef || s.op == MakeClosure {
+                        targets.push(s.x)
+                    }
                     direct := direct_cap(s)
-                    if target != 0usize { graph.edge(i, target - 1usize) }
                     bits = bits | direct
-                    if !library && (target != 0usize || direct != 0usize) {
+                    if !library && direct != 0usize {
+                        sites.push(CapSite { File: fn.File, At: s.at, Required: direct, Target: 0usize,
+                            Binding: 0usize, Caller: i, StepIndex: j })
+                    }
+                    for target in targets.as_view() {
+                        graph.edge(i, target)
+                        if library { continue }
                         binding := 0usize
                         at := s.at
                         if s.op == Drop && s.internal {
                             binding = fn.Slots.as_view()[s.x].decl
                             if binding == 0usize { at = zero[Span]() }
                         }
-                        sites.push(CapSite { File: fn.File, At: at, Required: direct, Target: target,
+                        sites.push(CapSite { File: fn.File, At: at, Required: 0usize, Target: target + 1usize,
                             Binding: binding, Caller: i, StepIndex: j })
                     }
                 }

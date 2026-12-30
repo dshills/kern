@@ -76,6 +76,7 @@ accepted it. Agreement alone would have missed the bug.
 | Test integration | Three bootstrap examples lacked fixture expectations. | The ordinary execution harness checks their output, including the order in which queued jobs are destroyed. |
 | Native test discovery | The driver tried to call bodyless C declarations named `test_*`. It stopped at the first expected trap in the stack example. | Reject external test declarations. Check all 13 trap kinds in child processes. Reject mismatches, ordinary returns, explicit exits and malformed directives. |
 | Module policy | The native driver rejected valid `caps` manifests. Its first implementation pointed implicit socket cleanup at an entire match. | [Compare denials](../../tests/selfhost_caps_test.go) against Go for all twelve categories in debug and release, including the socket binding span. Check transitive calls, callbacks, cleanup, edits and a policy change between cached builds. |
+| Cleanup on failure | A module could invoke a dependency's printing destructor without `io` when returning a computed error after writing an output, or when a thread failed to start. | [Keep the destructor in a separate module](../../tests/selfhost_caps_test.go) and check the return, spawn and caller locations. Exercise multiple owners, forwarded outputs and successful transfers. |
 | Test capabilities | Both checkers accepted a test with `needs { meter }`. Go then reported an internal lowering error and Kern reported a missing body. | Reject capabilities on tests and hooks with `TEST_SIGNATURE` at the declaration, even when filtered out. Exercise a working `provide` block that calls a helper with `needs`. |
 | Test isolation | Two tests incremented the same thread-local counter and the second observed 2. An early `exit(0)` also skipped the remaining tests. | Start a fresh child for each test. Check the counter, output order after an early exit, single-test selection and invalid indices. |
 | Test selection | A passing suite hid a different execution order. The entry module came before an imported file with an earlier name. | Sort by displayed file and byte position. Keep the binary ordinal with each declaration. Verify the actual output from each selected function and check that hooks run only for their own file. |
@@ -488,10 +489,20 @@ accepted it. Agreement alone would have missed the bug.
   accepted the same source with the required permissions granted.
   Checking each of the 181 standalone `tests/run/*.kern` programs as
   the sole entry under `"caps": {"*": []}` produced identical sets of
-  denied capabilities for every program. Of those, 157 matched exactly.
-  The other 24 differed in individual sites, chiefly the attribution of
-  implicit cleanup. The native compiler also reports some closure and
-  constant references separately.
+  denied capabilities for every program. Of those, 173 matched exactly.
+  In three programs the native compiler also points to the assignment
+  that destroys a previous value. Two have additional closure sites, one
+  attributes constant cleanup to its initializer and use, and two name
+  the spawn operation where Go reports `an operation`.
+- A per-program comparison can hide a missing requirement when another
+  expression already requires the same permission. A three-module check
+  put a printing destructor in a dependency, denied `io` to the module
+  returning an initialized output and a thread handle, and allowed it
+  in the driver. The driver exercised an error return and forced a spawn
+  failure with `testing.fail_next_spawn()`. On both hosts the old compiler
+  built the program, which printed `11` and `22` from the two destructors.
+  The revised compiler reported both sites and produced no binary.
+  Granting `io` to the middle module restored the same output.
 - On macOS and Linux the two checkers agreed on the diagnostic code
   and span for nine invalid loop, slice and method calls in debug and
   release. In a live session, replacing `working` with `lib.TAB` kept

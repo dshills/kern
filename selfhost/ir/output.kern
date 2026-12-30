@@ -211,7 +211,7 @@ impl Function {
                         id := args.as_view()[range[0usize] + j]
                         arg := code.as_view()[id]
                         if arg.op == OutAddr && self.owns_output(layouts, arg.x) {
-                            self.retire_output(layouts, parts, arg.x, 0usize, true, s.at)
+                            self.retire_output(layouts, parts, arg.x, 0usize, true, arg.at)
                             addr := self.emit(arg)
                             self.Args.push(addr)
                         } else { self.Args.push(ids.as_view()[id]) }
