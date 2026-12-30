@@ -711,6 +711,10 @@ func (r *resolver) collectImpl(m *Module, file string, d *ast.ImplDecl) {
 		if iface == nil {
 			return
 		}
+		if td.Impls[iface] {
+			r.errorf("NAME_DUPLICATE", file, d.Iface.Pos, "%s already implements %s", td.Name, iface.Name)
+			return
+		}
 		if len(d.Iface.Args) != len(iface.TypeParams) {
 			r.errorf("TYPE_ARITY", file, d.Iface.Pos, "%s expects %d type arguments, got %d", iface.Name, len(iface.TypeParams), len(d.Iface.Args))
 			return

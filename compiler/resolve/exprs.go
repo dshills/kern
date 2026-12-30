@@ -269,10 +269,23 @@ func (c *fnCtx) intLit(x *ast.IntLit, want Type) Type {
 			name = "i64"
 		}
 	}
-	if !fits(x, name, c.r.prog.Target) {
+	if name != "f32" && name != "f64" && !fits(x, name, c.r.prog.Target) {
 		c.errorf("TYPE_MISMATCH", x.Pos, "literal does not fit in %s", name)
 	}
 	return &Prim{Name: name}
+}
+
+// IntegerFloat rounds an integer literal to its resolved floating type.
+// Rounding through float64 first can lose the bit that breaks an f32 tie.
+func IntegerFloat(x *ast.IntLit, t Type) float64 {
+	v := float64(x.Value)
+	if t.(*Prim).Name == "f32" {
+		v = float64(float32(x.Value))
+	}
+	if x.Neg {
+		return -v
+	}
+	return v
 }
 
 // fits reports whether the literal's value is representable in the integer

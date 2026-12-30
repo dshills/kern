@@ -129,6 +129,13 @@ impl Typing {
                 f.error(f.ast.child(n, 2usize), "TYPE_MISMATCH", "invalid or specialized impl target", errors)
             } else if name != 0usize {
                 self.validate_interface(f, n, target, name, errors)
+            } else if f.mid != 0usize {
+                // Only the defining module can add inherent methods.
+                // Primitives belong to the prelude (module zero).
+                owner := self.shape(target)
+                if owner.tag != NAMED || self.symbols.as_view()[owner.key].mid != f.mid {
+                    f.error(f.ast.child(n, 2usize), "NAME_PRIVATE", "inherent impl of a type from another module", errors)
+                }
             }
         }
     }

@@ -781,6 +781,9 @@ func (r *resolver) collect(m *Module) {
 func globalInit(t Type, e ast.Expr, triple string) (any, bool) {
 	switch x := e.(type) {
 	case *ast.IntLit:
+		if IsFloat(t) && (x.Suffix == "" || x.Suffix == t.(*Prim).Name) {
+			return IntegerFloat(x, t), true
+		}
 		if p, ok := t.(*Prim); ok && IsInteger(t) && (x.Suffix == "" || x.Suffix == p.Name) {
 			if !fits(x, p.Name, triple) {
 				return nil, false // out of the declared type's range

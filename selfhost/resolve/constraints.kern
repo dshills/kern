@@ -51,6 +51,14 @@ impl Typing {
                     if self.symbol(name).kind != syntax.N_INTERFACE {
                         f.error(name, "NAME_UNRESOLVED", f.ast.spelling(name), errors)
                     } else {
+                        // An empty interface has no methods to collide in
+                        // the member table, but its impl must still be unique.
+                        for entry in self.impls.as_view() {
+                            if owner != 0usize && entry.owner == owner && entry.iface == iface {
+                                f.error(name, "NAME_DUPLICATE", "type already implements interface", errors)
+                                break
+                            }
+                        }
                         self.impls.push(Implementation { owner: owner, iface: iface })
                     }
                 }

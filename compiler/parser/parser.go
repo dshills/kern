@@ -360,6 +360,9 @@ func (p *parser) parseImpl() *ast.ImplDecl {
 	p.skipNewlines()
 	for !p.at(lexer.RBrace) {
 		if p.at(lexer.KwDestructor) {
+			if d.Destructor != nil {
+				p.errorf(p.cur(), "only one destructor is allowed per impl")
+			}
 			dt := p.next()
 			p.expect(lexer.LParen)
 			p.expect(lexer.KwEdit)
@@ -1295,7 +1298,7 @@ func (p *parser) parsePrimary() ast.Expr {
 		p.next()
 		text, suffix := splitSuffix(t.Text)
 		v, err := strconv.ParseFloat(strings.ReplaceAll(text, "_", ""), 64)
-		if err != nil {
+		if err != nil || (suffix != "" && suffix != "f32" && suffix != "f64") {
 			p.errorf(t, "invalid float literal")
 		}
 		return &ast.FloatLit{Pos: tokPos(t), Value: v, Suffix: suffix, Text: t.Text}

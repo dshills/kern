@@ -142,7 +142,16 @@ impl Typing {
         k := f.ast.kind(n)
         a := f.ast.child(n, 0usize)
         b := f.ast.child(n, 1usize)
-        if k == syntax.N_UNITLIT || k == syntax.N_TRAP || k == syntax.N_DROP { return UNIT }
+        if k == syntax.N_UNITLIT || k == syntax.N_TRAP { return UNIT }
+        if k == syntax.N_DROP {
+            // Only value and own parameters are drop targets. This depends
+            // on the declaration, even on paths skipped by ownership flow.
+            sym := self.symbol(n)
+            if sym.kind == syntax.N_PARAM && sym.convention != 0usize && sym.convention != 3usize {
+                f.error(n, "NAME_UNRESOLVED", "drop requires an owned local", errors)
+            }
+            return UNIT
+        }
         if k == syntax.N_BOOL { return BOOL }
         if k == syntax.N_INT || k == syntax.N_FLOAT { return literal_type(f, n, want, errors) }
         if k == syntax.N_STRING {

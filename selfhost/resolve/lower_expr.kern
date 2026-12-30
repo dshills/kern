@@ -108,7 +108,7 @@ impl Typing {
             return fn.emit(ir.Op(ir.Read, ty, ptr, 0usize, 0usize, at))
         }
         if ir.Floating(ty) && (k == syntax.N_FLOAT || k == syntax.N_INT) {
-            text := decimal_text(f, n)
+            text := decimal_text(f, n, ty)
             slot := fn.Strings.len()
             fn.Strings.push(text)
             return fn.emit(ir.Op(ir.Decimal, ty, slot, 0usize, 0usize, at))
@@ -145,8 +145,12 @@ impl Typing {
             } else {
                 replacement = self.lower_expr(f, b, ctx, fn, errors)
             }
+            if errors.len() != 0usize { return 0usize }
             mark := fn.Slots.len()
+            pending := fn.stage(ctx.layouts, replacement, target_propagates(f, a))
             ptr := self.lower_place(f, a, ctx, fn, errors)
+            if errors.len() != 0usize { return 0usize }
+            replacement = fn.unstage(pending)
             if ctx.report.active && f.ast.kind(ungroup(f, a)) == syntax.N_IDENT { ctx.report.record(self.local_root(f, a), 3usize, at) }
             prior := fn.emit(ir.Op(ir.Exchange, ty, ptr, replacement, 0usize, at))
             fn.cleanup(ctx.layouts, mark, at)

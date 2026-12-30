@@ -6,11 +6,16 @@ import "std/str"
 // Keyed by declaration so imported names share the same initializer.
 struct Constant { root: usize; table: usize; initializer: usize; active: bool }
 
-func decimal_text(f: view[Unit], n: usize) -> str.String {
+func decimal_text(f: view[Unit], n: usize, ty: usize) -> str.String {
     text := str.String.new()
     if f.ast.kind(n) == syntax.N_INT {
         if f.ast.flagged(n, syntax.F_VIEW) { text.push(45u8) }
-        text.push_u64(f.ast.number(n))
+        // Above 2^53 a double can lose the bit that breaks an f32 tie.
+        // Round directly and print the exact widening. Even 2^64 fits
+        // the plain integer range of push_f64.
+        if ty == ir.Single && f.ast.number(n) > 9007199254740992u64 {
+            text.push_f64(f64(f32(f.ast.number(n))))
+        } else { text.push_u64(f.ast.number(n)) }
         text.push_str(".0")
     } else {
         // Leave the decimal-to-binary rounding to LLVM. Its
@@ -145,7 +150,7 @@ impl Typing {
                 literal = f.ast.child(literal, 0usize)
             }
             if f.ast.kind(literal) != syntax.N_FLOAT && f.ast.kind(literal) != syntax.N_INT { return 0usize }
-            text := decimal_text(f, literal)
+            text := decimal_text(f, literal, ty)
             if negate {
                 signed := str.String.new()
                 if str.starts_with(text.as_view(), "-") { signed.push_str(text.as_view()[1usize:]) } else {

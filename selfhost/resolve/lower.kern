@@ -13,6 +13,17 @@ func binding_span(f: view[Unit], n: usize) -> ir.Span {
     return ir.Span { Start: f.ast.name_start(n), End: f.ast.name_end(n) }
 }
 
+// A projected write evaluates its new owner before the target. Only a
+// propagating target needs a cleanup slot. A closure has its own return.
+func target_propagates(f: view[Unit], n: usize) -> bool {
+    if n == 0usize || f.ast.kind(n) == syntax.N_CLOSURE { return false }
+    if f.ast.kind(n) == syntax.N_TRY { return true }
+    for i in 0usize..f.ast.child_count(n) {
+        if target_propagates(f, f.ast.child(n, i)) { return true }
+    }
+    return false
+}
+
 func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline]) {
     report := new_ownership_report()
     generate_with_report(g, idx, c, emit, costs, text, tests, errors, split, units, gate, report)
@@ -315,6 +326,7 @@ impl Typing {
             if init != 0usize {
                 local := slot < fn.Slots.len() && !fn.Slots.as_view()[slot].Borrowed
                 value := self.lower_expr(f, init, ctx, fn, errors)
+                if errors.len() != 0usize { return }
                 if local {
                     fn.destroy(ctx.layouts, slot, at)
                     fn.effect(ir.Store, slot, value, 0usize, at)
@@ -339,7 +351,10 @@ impl Typing {
                     // A projected target may own a temporary lock guard.
                     // Its access ends as soon as the write is complete.
                     mark := fn.Slots.len()
+                    pending := fn.stage(ctx.layouts, value, target_propagates(f, a))
                     addr := self.lower_place(f, a, ctx, fn, errors)
+                    if errors.len() != 0usize { return }
+                    value = fn.unstage(pending)
                     fn.effect(ir.Write, addr, value, 0usize, at)
                     fn.cleanup(ctx.layouts, mark, at)
                 }

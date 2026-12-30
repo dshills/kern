@@ -479,6 +479,7 @@ impl P {
         self.skip_nl()
         while self.more(RBRACE) {
             if self.at(KW_DESTRUCTOR) {
+                if dtor != 0usize { self.fail_cur("only one destructor is allowed per impl"); break }
                 u := self.next()
                 a := self.expect(LPAREN)
                 c := self.expect(KW_EDIT)

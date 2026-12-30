@@ -218,6 +218,9 @@ impl Typing {
                 target := self.read_type(f, f.ast.child(n, 2usize), errors)
                 if f.ast.child(n, 4usize) != 0usize && self.shape(target).tag == NAMED {
                     key := self.shape(target).key
+                    if self.symbols.as_view()[key].destructor_declared {
+                        f.error(f.ast.child(n, 4usize), "NAME_DUPLICATE", "type already has a destructor", errors)
+                    }
                     with owner := self.symbols.at(key) { owner.nocopy_type = true; owner.destructor_declared = true }
                     self.define(f.ast.child(n, 4usize), target)
                 }

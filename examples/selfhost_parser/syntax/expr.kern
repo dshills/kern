@@ -597,6 +597,7 @@ impl P {
     func float_ok(view self, t: Tok) -> bool {
         with s := self.src.as_view() {
             end := t.e - suffix_len(s, t.s, t.e)
+            if end < t.e && s[end] != 102u8 { return false }
             match FloatValue(s[t.s:end]) {
                 Some(f) => return true
                 None => return false

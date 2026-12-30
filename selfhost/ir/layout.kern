@@ -164,8 +164,8 @@ impl Function {
     }
 }
 
-// A later argument can return early through ?. Keep already evaluated
-// owners in ordinary live slots until the whole operand list is ready.
+// A later argument or assignment target can return early through ?.
+// Keep evaluated owners in live slots until the operation is ready.
 struct Operand { Value: usize; slot: usize }
 
 impl Function {
@@ -180,16 +180,19 @@ impl Function {
         return Operand { Value: value, slot: 0usize }
     }
 
+    func unstage(edit self, arg: Operand) -> usize {
+        if arg.slot == 0usize { return arg.Value }
+        tmp := arg.slot - 1usize
+        s := self.code.as_view()[arg.Value]
+        value := self.emit(Op(Move, s.ty, tmp, 0usize, 0usize, s.at))
+        self.live(tmp, false)
+        return value
+    }
+
     func operands(edit self, args: view[]Operand) -> usize {
         first := self.Args.len()
         for arg in args {
-            value := arg.Value
-            if arg.slot != 0usize {
-                tmp := arg.slot - 1usize
-                s := self.code.as_view()[value]
-                value = self.emit(Op(Move, s.ty, tmp, 0usize, 0usize, s.at))
-                self.live(tmp, false)
-            }
+            value := self.unstage(arg)
             self.Args.push(value)
         }
         return first

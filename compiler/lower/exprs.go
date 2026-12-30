@@ -118,7 +118,11 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 		return fl.expr(x.X, want)
 	case *ast.IntLit:
 		v := fl.newValue(t)
-		fl.emit(&ir.Const{Dst: v, Int: x.Value, Neg: x.Neg})
+		if resolve.IsFloat(t) {
+			fl.emit(&ir.Const{Dst: v, Float: resolve.IntegerFloat(x, t)})
+		} else {
+			fl.emit(&ir.Const{Dst: v, Int: x.Value, Neg: x.Neg})
+		}
 		return operand{val: v}
 	case *ast.FloatLit:
 		v := fl.newValue(t)

@@ -10,6 +10,28 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Review of literals, ownership and declarations
+
+These cases were reproduced on the development compiler at `bc81bfc`.
+The severity reflects the effect on a user program. Each row has a focused
+regression with an independent expectation.
+
+| Severity | Reproducer and failure | Required result |
+| --- | --- | --- |
+| High | [Integer literals in floating contexts](../../tests/selfhost_numeric_literals_test.go) such as `var x: f32 = 42` became zero in Go lowering. The native compiler could round large integers twice. | Preserve the value in locals, arguments, constant arrays and thread-local storage. Round directly to the destination width, including one integer beyond an exact midpoint. Reject decimal tokens such as `1.25u8` at their full byte span. |
+| High | [Projected assignment](../../tests/selfhost_projection_cleanup_test.go) with `xs[index(fail)?] = make()` reached IR validation with an unaccounted owner. | Evaluate the replacement first. Destroy it before the old element on propagation. Verify the exact success and failure traces for assignment, `replace` and `take`. |
+| High | [Duplicate declarations](../../tests/selfhost_impl_scope_test.go) could silently replace a destructor within one block. An empty interface could be implemented twice. | Reject the second destructor in either the same or a different block. Check interface identity even with no methods. Reject foreign inherent methods while allowing interface implementations. |
+| Medium | [An explicit drop](../../tests/selfhost_drop_target_test.go) could treat an initialized output parameter as a local. | Reject the drop, even after a return, while preserving legal moves and reinitialization. |
+
+The numeric and cleanup tests check the interpreter and both native
+compilers in debug and release builds. Run the focused checks with a
+freshly rebuilt compiler.
+
+```sh
+KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./tests \
+  -run '^TestSelfhost(IntegerFloatLiterals|FloatSuffix|ProjectionCleanup|DropTarget|ImplScope|DuplicateImpl)$'
+```
+
 ## Findings and regressions
 
 | Area | Failure | What the tests now require |

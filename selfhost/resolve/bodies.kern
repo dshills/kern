@@ -63,6 +63,7 @@ impl Typing {
         if kind == syntax.N_BOOL { return ty == BOOL }
         if kind == syntax.N_INT {
             suffix := primitive(f.ast.suffix(init))
+            if ty == F32 || ty == F64 { return suffix == 0usize || suffix == ty }
             return integer(ty) && (suffix == 0usize || suffix == ty) && fits_integer(ty, f.ast.number(init), f.ast.flagged(init, syntax.F_VIEW))
         }
         a := f.ast.child(init, 0usize)
