@@ -69,6 +69,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `dev [--stdio \| --once] [--check-only \| --build -o PATH] [--affected [--explain]] [FILE...]` | Watch a project, run one cycle or accept commands on stdin. |
 | `format [-w \| --write] [--human] [FILE...]` | Preview formatted entry files as JSON or print source with `--human`. Add `-w` to write changes. |
 | `apply-structured-edit` | Read one JSON request on stdin, apply all operations in memory and check the resulting project. |
+| `show-layout [--target=TRIPLE] [FILE...]` | List concrete struct and union sizes, alignments, field offsets and sizes. |
 | `show-effects [--target=TRIPLE] [FILE...]` | Report allocation, traps, spawning, unsafe operations and confidence for each function. Works without a main function. |
 | `show-allocations [FILE...]` | Locate constructors and calls that can allocate. Show the payload size when known. |
 | `show-copies [--target=TRIPLE] [FILE...]` | Report aggregate loads and explicit deep copies with type, byte size and heap flag. |
@@ -98,7 +99,7 @@ string literals. The default behavior is unchanged.
 
 ### Inspecting effects
 
-All four `show-*` commands write schema 0.6 JSON by default. A command-line or
+All five `show-*` commands write schema 0.6 JSON by default. A command-line or
 request target overrides the manifest's `target` field, which defaults
 to the host. An explicit `--target=TRIPLE` and request target must agree.
 Setting a label does not enable cross-compilation. Inspection excludes test files
@@ -115,6 +116,16 @@ For inspection, the compiler lowers the prelude implementations of `Vec`
 and `Box` and preserves source checks before execution-only loop changes.
 Use debug mode to compare full function lists. The release inliners can
 remove different functions.
+
+### Inspecting layouts
+
+`show-layout` measures non-generic structs and unions with the native
+[ABI rules](ir/abi.kern). Packed fields have no inter-field padding.
+Union fields start after an aligned tag and share storage across variants.
+The report lists concrete declarations in module-name order, including
+visible non-opaque prelude types in each module. Within a module it sorts
+by byte offset and keeps declaration order for ties across files.
+Nested generic values contribute to their containing field's size.
 
 ### Inspecting source sites
 
@@ -150,7 +161,7 @@ Run `kern-self version` to read `result.schema_versions`. A native
 development build reports `devel` and leaves `go` and `commit` empty.
 It does not embed a Go runtime or the revision of the bootstrap compiler.
 
-In JSON mode, `check`, the four inspection commands, `format` and `apply-structured-edit`
+In JSON mode, `check`, the five inspection commands, `format` and `apply-structured-edit`
 share a [request reader](resolve/edit_request.kern). With no filenames on
 the command line, pipe one JSON document and close the input stream.
 Named files take precedence over stdin. At a terminal or with empty input,
@@ -1181,7 +1192,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · in progress | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. Compare the remaining control-flow and ownership cases. | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, four `show-*` commands, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, five `show-*` commands, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 
@@ -1390,8 +1401,9 @@ KERN_FRONT="$PWD/dist/bootstrap/kern-self" KERN_DIFF_SEED=593 KERN_DIFF_PROGRAMS
   go test -count=1 ./tests -run '^TestSelfhostDifferential$'
 ```
 
-The Linux x86-64 run checked 1,668 signatures and 16,672 calls in the
-compiler project, including 185 generic calls, with no deferred expressions
+The inspection milestone used the Go reference sources at `dddaf3c` on
+Linux x86-64 and macOS arm64. Both runs checked 1,724 signatures and
+17,434 calls in the compiler project, including 197 generic calls, with no deferred expressions
 in either prelude mode. All 183 runtime fixtures reached zero deferred
 expressions in both modes, including the 180 single files and three
 multi-file projects. The regression test uses the execution harness's
@@ -1400,10 +1412,10 @@ The checker also accepted ten example projects with manifests and five
 multi-file import fixtures. The Go reference harness passed all 712 fixtures
 on each host, including 183 runtime, 293 negative and 19 adversarial cases.
 
-The self-hosting suite compared 772,425 tokens on lexically valid inputs.
-Both parsers accepted 912 of 914 files, rejected the same two and matched
-every accepted tree and span. All 4,598 diagnostic comparisons passed,
-including 3,648 seeded mutations. All 68 compiler tests passed through the
+The self-hosting suite compared 787,441 tokens on lexically valid inputs.
+Both parsers accepted 918 of 920 files, rejected the same two and matched
+every accepted tree and span. All 4,628 diagnostic comparisons passed,
+including 3,672 seeded mutations. All 72 compiler tests passed through the
 reference test runner and the stage 3 native test driver on Linux and
 macOS. The native test programs finished with zero live allocations.
 The [JSON comparison](../tests/selfhost_json_test.go) matched the reference's
@@ -1414,8 +1426,31 @@ matched on all 680 programs in each mode. Debug accepted 515 and rejected
 
 The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
 ten example projects, 183 runtime fixtures and five C fixtures. On both
-hosts, all 11,177 debug summaries matched Go. In release, all 10,088 common
+hosts, all 11,283 debug summaries matched Go. In release, all 10,174 common
 functions matched, with identical inventories in 49 of 199 projects.
+
+The [site tests](../tests/selfhost_sites_test.go) cover every accepted schema.
+The [layout tests](../tests/selfhost_layout_test.go) cover packed records,
+recursive pointers, parameterized fields and a 257-variant union.
+The [reason tests](../tests/selfhost_reasons_test.go) check all nine
+reason codes and their full hints.
+
+For 180 single-file run fixtures, the two native hosts produced identical
+report data with a common target label. The table counts fixtures matching
+the Go reference. Layout comparisons ignore ordering ties between files.
+
+| Report | Debug | Release |
+| --- | ---: | ---: |
+| Layout | 180 | 180 |
+| Allocations | 180 | 177 |
+| Copies | 180 | 110 |
+| Bounds checks | 169 | 163 |
+
+These are comparisons of static reports. The inliners can introduce
+different aggregate loads, and the proof engines can keep different
+runtime checks. The native execution comparison found zero differences
+in 556 cases on macOS and 529 cases on Linux. Linux skipped 27 cases
+whose expected output depends on macOS commands.
 
 On both hosts [clean recovery](../scripts/selfhost-recovery.sh) rebuilt
 from a local copy of `kern-self` without Go source, `kern0` or `kern-front`.
@@ -1424,8 +1459,8 @@ broken update the installed binary remained byte-identical and ran
 the effects report, capability example, C round trip and stack tests. In a separate Linux run, changing the emitter
 in a temporary copy produced different LLVM from the older seed. Stages 2
 and 3 still agreed and both binaries matched.
-On Linux, an AddressSanitizer build emitted its own LLVM with 491,131 allocations
-and zero live bytes at exit, and passed the 68 native tests with both
+On Linux, an AddressSanitizer build emitted its own LLVM with 510,735 allocations
+and zero live bytes at exit, and passed the 72 native tests with both
 prelude modes. A separate sanitized run covered 20 runtime fixtures and
 six memory checks, including a 257-variant union. A further 29 sanitized
 fixtures exercised cursor loops, multi-access bindings, swaps, fallible

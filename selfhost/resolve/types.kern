@@ -378,6 +378,10 @@ func check_with_units(g: view[Graph], idx: view[Index], show: bool, emit: usize,
         if errors.len() == 0usize && c.deferred != 0usize { errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types") }
         if emit == CHECK_ONLY { return }
     }
+    if emit == SHOW_LAYOUT {
+        if errors.len() == 0usize { layout_rows(g, idx, c, report, errors) }
+        return
+    }
     if emit == EMIT_TESTS && tests.len() == 0usize { return }
     if emit != 0usize {
         if errors.len() == 0usize {

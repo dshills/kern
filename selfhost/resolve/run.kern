@@ -10,9 +10,10 @@ const SHOW_EFFECTS: usize = 5usize
 const SHOW_ALLOCATIONS: usize = 6usize
 const SHOW_CHECKS: usize = 7usize
 const SHOW_COPIES: usize = 8usize
+const SHOW_LAYOUT: usize = 9usize
 
 func inspection(emit: usize) -> bool {
-    return emit == SHOW_EFFECTS || emit == SHOW_ALLOCATIONS || emit == SHOW_CHECKS || emit == SHOW_COPIES
+    return emit == SHOW_EFFECTS || emit == SHOW_ALLOCATIONS || emit == SHOW_CHECKS || emit == SHOW_COPIES || emit == SHOW_LAYOUT
 }
 
 func Run(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {

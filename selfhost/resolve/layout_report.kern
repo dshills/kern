@@ -1,0 +1,115 @@
+// Layout inspection uses the same type interning and ABI measurements
+// as code generation, without requiring executable function bodies.
+module resolve
+import "syntax"
+import "ir"
+import "std/json"
+import "std/str"
+
+func layout_field(o: edit[str.String], name: view[]u8, offset: usize, size: usize) {
+    o.push_str("{\"name\":")
+    json.write_string(name, o)
+    o.push_str(",\"offset\":")
+    o.push_u64(u64(offset))
+    o.push_str(",\"size\":")
+    o.push_u64(u64(size))
+    o.push(125u8)
+}
+
+func layout_json(f: view[Unit], n: usize, name: view[]u8, layouts: view[Vec[ir.Layout]], ty: usize, o: edit[str.String]) {
+    abi := layouts.get(ty - ir.Aggregate).ABI
+    fields := ir.FieldLocations(layouts, ty)
+    o.push_str("{\"name\":")
+    json.write_string(name, o)
+    o.push_str(",\"size\":")
+    o.push_u64(u64(abi.Size))
+    o.push_str(",\"align\":")
+    o.push_u64(u64(abi.Alignment))
+    o.push_str(",\"fields\":[")
+    list := f.ast.child(n, 1usize)
+    tagged := f.ast.kind(n) == syntax.N_UNION
+    if tagged { layout_field(o, "tag", 0usize, layouts.get(ty - ir.Aggregate).tag_bytes()) }
+    k := 0usize
+    for i in 0usize..f.ast.child_count(list) {
+        part := f.ast.child(list, i)
+        if !tagged {
+            if i > 0usize { o.push(44u8) }
+            loc := fields.as_view()[i]
+            layout_field(o, f.ast.spelling(part), loc.Offset, loc.Size)
+            continue
+        }
+        payload := f.ast.child(part, 0usize)
+        for j in 0usize..f.ast.child_count(payload) {
+            field := str.String.from(f.ast.spelling(part))
+            field.push(46u8)
+            field.push_str(f.ast.spelling(f.ast.child(payload, j)))
+            loc := fields.as_view()[k]
+            o.push(44u8)
+            layout_field(o, field.as_view(), loc.Offset, loc.Size)
+            k = k + 1usize
+        }
+    }
+    o.push_str("]}")
+}
+
+func opaque_core_type(name: view[]u8) -> bool {
+    return str.equal(name, "SystemAllocator") || str.equal(name, "Condvar") ||
+        str.equal(name, "Scope") || str.equal(name, "thread") ||
+        str.equal(name, "trap") || str.equal(name, "testing")
+}
+
+struct LayoutDecl { id: usize; start: usize }
+
+func layout_rows(g: view[Graph], idx: view[Index], c: edit[Typing], o: edit[str.String], errors: edit[Diagnostics]) {
+    ctx := lowering(g, c)
+    ctx.source_effects = true
+    c.qualify_names(g, idx)
+    modules := Vec[usize].new()
+    for fid in 1usize..g.files.len() {
+        with f := g.files.get(fid) {
+            if f.standard || f.mid != fid || str.equal(f.ast.module_name(), "core") { continue }
+        }
+        modules.push(fid)
+        j := modules.len() - 1usize
+        while j > 0usize {
+            prev := modules.as_view()[j - 1usize]
+            if !bytes_before(g.files.get(fid).ast.module_name(), g.files.get(prev).ast.module_name()) { break }
+            swap_at(modules.as_edit(), j, j - 1usize)
+            j = j - 1usize
+        }
+    }
+    first := true
+    for mid in modules.as_view() {
+        // The reference command walks each module's type table. Visible
+        // prelude declarations appear once per module unless shadowed.
+        decls := Vec[LayoutDecl].new()
+        for id in 1usize..ctx.records.len() {
+            if !ctx.records.as_view()[id] || c.symbols.as_view()[id].arity != 0usize { continue }
+            ref := idx.decls.as_view()[id - 1usize].at
+            if ref.file == 0usize {
+                with name := c.labels.get(id).as_view() {
+                    if opaque_core_type(name) || idx.global(mid, name) != 0usize { continue }
+                }
+            } else if g.files.get(ref.file).mid != mid { continue }
+            start := g.files.get(ref.file).ast.start(ref.node)
+            decls.push(LayoutDecl { id: id, start: start })
+            j := decls.len() - 1usize
+            while j > 0usize && decls.as_view()[j - 1usize].start > start {
+                swap_at(decls.as_edit(), j, j - 1usize)
+                j = j - 1usize
+            }
+        }
+        for item in decls.as_view() {
+            ref := idx.decls.as_view()[item.id - 1usize].at
+            c.offset = c.offsets.as_view()[ref.file]
+            actual := c.intern(NAMED, item.id, 0usize, 0usize)
+            ty := c.lower_type(g.files.get(ref.file), ref.node, actual, ctx, errors)
+            if errors.len() != 0usize { return }
+            name := str.String.new()
+            c.type_label(item.id, name)
+            if !first { o.push(44u8) }
+            first = false
+            layout_json(g.files.get(ref.file), ref.node, name.as_view(), ctx.layouts, ty, o)
+        }
+    }
+}

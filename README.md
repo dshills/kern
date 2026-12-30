@@ -438,8 +438,9 @@ destructors, too. You can inspect a library without writing a `main`.
 
 **Where does the work happen?** Use `kern-self show-allocations` and
 `kern-self show-copies` to find the source expressions and see known
-sizes in bytes. `kern-self show-bounds-checks` explains which checks
-Kern proved and suggests guards for the ones that remain. The native
+sizes in bytes. `kern-self show-layout` shows field offsets and alignment.
+`kern-self show-bounds-checks` explains which checks Kern proved and
+suggests guards for the ones that remain. The native
 and Go compilers can [prove different checks](selfhost/PLAN.md#inspecting-source-sites).
 
 **The compiler can report its own test results to an editor or agent.**

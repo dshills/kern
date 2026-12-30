@@ -21,6 +21,7 @@ struct Driver nocopy {
 }
 
 func inspection_mode(cmd: view[]u8) -> usize {
+    if str.equal(cmd, "show-layout") { return SHOW_LAYOUT }
     if str.equal(cmd, "show-effects") { return SHOW_EFFECTS }
     if str.equal(cmd, "show-allocations") { return SHOW_ALLOCATIONS }
     if str.equal(cmd, "show-bounds-checks") { return SHOW_CHECKS }

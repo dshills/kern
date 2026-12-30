@@ -67,6 +67,9 @@ func inspect(p: Point, xs: view[]u8, i: usize) -> u8 {
     return xs[i]
 }
 KERN
+bin/kern show-layout "$tmp/sites.kern" > "$tmp/layout"
+grep -Fq '"name":"Point","size":16,"align":8' "$tmp/layout"
+grep -Fq '"name":"y","offset":8,"size":8' "$tmp/layout"
 bin/kern show-allocations "$tmp/sites.kern" > "$tmp/allocations"
 grep -Fq '"size":16,"label":"proven"' "$tmp/allocations"
 bin/kern show-copies "$tmp/sites.kern" > "$tmp/copies"

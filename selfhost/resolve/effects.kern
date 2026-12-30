@@ -96,13 +96,14 @@ func effect_rows(g: view[Graph], ctx: view[Lowering], program: edit[ir.Program],
 func report_analysis(cfg: view[Driver], rows: view[]u8) -> Result[i32, io.IoErr] {
     o := envelope_at(cfg.wire.as_view(), true)
     o.push(123u8)
-    if cfg.emit == SHOW_EFFECTS || cfg.emit == SHOW_COPIES {
+    if cfg.emit == SHOW_EFFECTS || cfg.emit == SHOW_COPIES || cfg.emit == SHOW_LAYOUT {
         target := str.String.from(cfg.target.as_view())
         if target.len() == 0usize { target = host_target()? }
         o.push_str("\"target\":")
         json.write_string(target.as_view(), o)
         o.push(44u8)
     }
+    if cfg.emit == SHOW_LAYOUT { o.push_str("\"types\":[") }
     if cfg.emit == SHOW_EFFECTS { o.push_str("\"functions\":[") }
     if cfg.emit == SHOW_COPIES { o.push_str("\"copies\":[") }
     if cfg.emit == SHOW_ALLOCATIONS { o.push_str("\"sites\":[") }

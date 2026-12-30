@@ -34,6 +34,11 @@ func record_abi(layouts: view[Vec[Layout]], fields: view[]usize) -> Representati
 }
 
 impl Layout {
+    func tag_bytes(view self) -> usize {
+        if self.Count > 256usize { return 2usize }
+        return 1usize
+    }
+
     func measure(edit self, layouts: view[Vec[Layout]]) -> Representation {
         offsets := Vec[usize].new()
         abi := self.compute(layouts, offsets)
@@ -62,8 +67,7 @@ impl Layout {
         if self.Kind == Tagged {
             // Lay out each alternative like a struct, starting all payloads
             // at the same aligned offset just after the discriminant.
-            tag := 1usize
-            if self.Count > 256usize { tag = 2usize }
+            tag := self.tag_bytes()
             payload := 0usize
             alignment := 1usize
             for i in 0usize..self.Count {
@@ -94,4 +98,23 @@ impl Layout {
 
 func unit_type(layouts: view[Vec[Layout]], ty: usize) -> bool {
     return ty >= Aggregate && layouts.get(ty - Aggregate).Kind == Record && layouts.get(ty - Aggregate).Name.equals("()")
+}
+
+// Report the same offsets used by field projections. Union offsets
+// include the aligned tag prefix and restart at each variant.
+struct FieldLocation { Offset: usize; Size: usize }
+
+func FieldLocations(layouts: view[Vec[Layout]], id: usize) -> Vec[FieldLocation] {
+    result := Vec[FieldLocation].new()
+    pos := id - Aggregate
+    packed := layouts.get(pos).Packed
+    tagged := layouts.get(pos).Kind == Tagged
+    offset := 0usize
+    for i in 0usize..layouts.get(pos).Fields.len() {
+        field := representation(layouts, layouts.get(pos).Fields.as_view()[i])
+        if tagged { offset = layouts.get(pos).Offsets.as_view()[i] } else if !packed { offset = rounded(offset, field.Alignment) }
+        result.push(FieldLocation { Offset: offset, Size: field.Size })
+        offset = offset + field.Size
+    }
+    return result
 }

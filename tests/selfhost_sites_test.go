@@ -3,6 +3,7 @@ package tests
 import (
 	"bytes"
 	"encoding/json"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -39,6 +40,7 @@ func referenceSites(t *testing.T, dir string, files []string, mode, target strin
 		snap.Result.Checks[i].Hint = &reason.Hint
 	}
 	return map[string]any{
+		"show-layout":        analysis.Layout(prog, target),
 		"show-allocations":   analysis.Allocations(mod),
 		"show-copies":        analysis.Copies(mod, target),
 		"show-bounds-checks": snap.Result,
@@ -148,7 +150,7 @@ func main() {
 func TestSelfhostSiteErrors(t *testing.T) {
 	dir, write, run := selfhostJSONProject(t)
 	write("bad.kern", "module app\nfunc f() -> i32 { return false }\n")
-	for _, command := range []string{"show-allocations", "show-copies", "show-bounds-checks"} {
+	for _, command := range []string{"show-allocations", "show-copies", "show-bounds-checks", "show-layout"} {
 		t.Run(command, func(t *testing.T) {
 			if ds := run(2, nil, command, "bad.kern"); len(ds) != 1 || ds[0].Code != "TYPE_MISMATCH" || ds[0].File != "bad.kern" {
 				t.Fatal(ds)
@@ -197,6 +199,24 @@ func use() {
 	for command, want := range referenceSites(t, dir, []string{"origin.kern"}, "debug", native.HostTriple()) {
 		t.Run(command, func(t *testing.T) {
 			compareSiteReport(t, dir, nil, diag.SchemaVersion, want, command, "--opt=debug", "origin.kern")
+		})
+	}
+}
+
+// Before inlining, the two compilers must agree on each user allocation
+// and copy. The proof passes can discharge different checks, so compare
+// those against focused cases with known guards and proof provenance.
+func TestSelfhostSiteCorpus(t *testing.T) {
+	paths, err := filepath.Glob("run/*.kern")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("run fixtures: %v", err)
+	}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			want := referenceSites(t, ".", []string{path}, "debug", native.HostTriple())
+			for _, cmd := range []string{"show-layout", "show-allocations", "show-copies"} {
+				compareSiteReport(t, ".", nil, diag.SchemaVersion, want[cmd], cmd, "--opt=debug", path)
+			}
 		})
 	}
 }
