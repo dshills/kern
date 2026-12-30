@@ -1,0 +1,386 @@
+module krg
+import "std/io"
+import "std/str"
+import "std/regex"
+
+// Keep output bounded even when every line matches. The lock covers a
+// complete group of lines, never a read, a search or a directory scan.
+struct Report { totals: Totals; found: bool; errors: bool; broken: bool; wrote: bool }
+
+func failure(report: view[Mutex[Report]], f: Flags, path: view[]u8, message: view[]u8) {
+    with r := report.lock() {
+        r.errors = true
+        if !f.silent { status := problem(message, path) }
+    }
+}
+
+func send(report: view[Mutex[Report]], data: view[]u8, separate: bool, context: bool) -> bool {
+    with r := report.lock() {
+        if r.broken { return false }
+        if separate && r.wrote {
+            if context { print_str("--\n") } else { println() }
+        }
+        match io.write_stdout(data) {
+            Ok(u) => r.wrote = true
+            Err(e) => { r.broken = true; return false }
+        }
+    }
+    return true
+}
+
+func path_field(buf: edit[str.String], path: view[]u8, f: Flags, end: u8) {
+    if f.color { buf.push_str("\x1b[35m") }
+    buf.push_str(path)
+    if f.color { buf.push_str("\x1b[0m") }
+    if f.null_sep { buf.push(0u8) } else { buf.push(end) }
+}
+
+func prefix(buf: edit[str.String], path: view[]u8, f: Flags, n: usize, col: usize, sep: u8) {
+    if f.filename && !f.heading { path_field(buf, path, f, sep) }
+    if f.number {
+        if f.color { buf.push_str("\x1b[32m") }
+        buf.push_u64(u64(n))
+        if f.color { buf.push_str("\x1b[0m") }
+        buf.push(sep)
+    }
+    if f.column && col != 0usize {
+        buf.push_u64(u64(col))
+        buf.push(sep)
+    }
+}
+
+struct Page {
+    buf: str.String
+    prior: Vec[str.String]
+    n: usize
+    last: usize
+    hits: usize
+    matches: usize
+    remaining: usize
+    printed: bool
+    flushed: bool
+    binary: bool
+    binary_at: usize
+    start: u64
+    sent: usize
+    offset: usize
+    scanned: usize
+    newline: bool
+}
+
+func page() -> Page {
+    return Page {
+        buf: str.String.new(),
+        prior: Vec[str.String].new(),
+        n: 0usize,
+        last: 0usize,
+        hits: 0usize,
+        matches: 0usize,
+        remaining: 0usize,
+        printed: false,
+        flushed: false,
+        binary: false,
+        binary_at: 0usize,
+        start: now_ns(),
+        sent: 0usize,
+        offset: 0usize,
+        scanned: 0usize,
+        newline: true,
+    }
+}
+
+func flush(pg: edit[Page], report: view[Mutex[Report]], f: Flags) -> bool {
+    if pg.buf.len() == 0usize { return true }
+    grouped := f.mode == lines && f.filename && f.heading
+    context := f.mode == lines && (f.before > 0usize || f.after > 0usize)
+    pg.sent = pg.sent + pg.buf.len()
+    ok := send(report, pg.buf.as_view(), !f.events && !pg.flushed && (grouped || context), context && !grouped)
+    pg.flushed = true
+    pg.buf.clear()
+    return ok
+}
+
+// Begin a new context group only if a line was actually omitted.
+func lead(pg: edit[Page], f: Flags, path: view[]u8) {
+    start := pg.n - pg.prior.len()
+    if start <= pg.last { start = pg.last + 1usize }
+    if !pg.printed {
+        if f.events { event(pg.buf, "begin", path); pg.buf.push_str("}}\n") }
+        if f.filename && f.heading { path_field(pg.buf, path, f, 10u8) }
+        pg.printed = true
+    } else if !f.events && (f.before > 0usize || f.after > 0usize) && start > pg.last + 1usize {
+        pg.buf.push_str("--\n")
+    }
+    base := pg.offset
+    if f.events {
+        for n in start..pg.n { base = base - (pg.prior.get((n - 1usize) % f.before).len() + 1usize) }
+    }
+    for n in start..pg.n {
+        with line := pg.prior.get((n - 1usize) % f.before).as_view() {
+            if f.events {
+                begin_line(pg.buf, path, line, n, base, true, true)
+                pg.buf.push_str("]}}\n")
+                base = base + len(line) + 1usize
+            } else {
+                prefix(pg.buf, path, f, n, 0usize, 45u8)
+                pg.buf.push_str(line)
+                pg.buf.push(10u8)
+            }
+        }
+    }
+    pg.last = pg.n
+}
+
+func context_line(pg: edit[Page], f: Flags, path: view[]u8, line: view[]u8) {
+    if pg.remaining > 0usize {
+        if pg.binary && !f.events { pg.remaining = 0usize; return }
+        if f.events {
+            begin_line(pg.buf, path, line, pg.n, pg.offset, pg.newline, true)
+            pg.buf.push_str("]}}\n")
+        } else {
+            prefix(pg.buf, path, f, pg.n, 0usize, 45u8)
+            pg.buf.push_str(line)
+            pg.buf.push(10u8)
+        }
+        pg.last = pg.n
+        pg.remaining = pg.remaining - 1usize
+    }
+}
+
+// Keep just the last B lines. Allocate lazily if B is much larger than
+// the file. Use the same slots for matched and unmatched lines.
+func remember(pg: edit[Page], before: usize, line: view[]u8) {
+    if before == 0usize { return }
+    if pg.prior.len() < before {
+        pg.prior.push(str.String.from(line))
+    } else {
+        with slot := pg.prior.at((pg.n - 1usize) % before) {
+            slot.clear()
+            slot.push_str(line)
+        }
+    }
+}
+
+func selected(pg: edit[Page], q: view[Query], scratch: edit[regex.Scratch], path: view[]u8, line: view[]u8, initial: Option[Hit]) {
+    f := q.flags
+    pg.hits = pg.hits + 1usize
+    if f.quiet || f.mode == names || f.mode == missing || f.mode == count { return }
+    if pg.binary && f.mode == lines && !f.events { return }
+    if f.events {
+        lead(pg, f, path)
+        begin_line(pg.buf, path, line, pg.n, pg.offset, pg.newline, false)
+    }
+    if f.invert {
+        if f.events { pg.buf.push_str("]}}\n"); return }
+        pg.matches = pg.matches + 1usize
+        if f.mode == lines {
+            lead(pg, f, path)
+            prefix(pg.buf, path, f, pg.n, 0usize, 58u8)
+            pg.buf.push_str(line)
+            pg.buf.push(10u8)
+        }
+        return
+    }
+    next := initial
+    pos := 0usize
+    begun := false
+    seen := false
+    while true {
+        match next {
+            None => break
+            Some(hit) => {
+                // A zero-width match at the previous end is suppressed.
+                if hit.start == hit.end && hit.start == pos && seen {
+                    next = find(q, scratch, line, hit.end + 1usize)
+                    continue
+                }
+                if !pg.newline && seen && hit.start == len(line) { break }
+                if f.events { submatch(pg.buf, line, hit, seen) }
+                seen = true
+                pg.matches = pg.matches + 1usize
+                if !f.events && f.mode == lines {
+                    if !begun { lead(pg, f, path) }
+                    if !begun || f.only { prefix(pg.buf, path, f, pg.n, hit.start + 1usize, 58u8) }
+                    begun = true
+                    if !f.only && !f.color && !f.subst { pg.buf.push_str(line); break }
+                    if !f.only { pg.buf.push_str(line[pos:hit.start]) }
+                    if hit.end > hit.start || f.subst {
+                        if f.color { pg.buf.push_str("\x1b[1;31m") }
+                        if f.subst {
+                            substitute(pg.buf, q, scratch, line, hit)
+                        } else { pg.buf.push_str(line[hit.start:hit.end]) }
+                        if f.color { pg.buf.push_str("\x1b[0m") }
+                    }
+                    if f.only { pg.buf.push(10u8) }
+                }
+                pos = hit.end
+                from := hit.end
+                if hit.end == hit.start { from = from + 1usize }
+                if from > len(line) { break }
+                next = find(q, scratch, line, from)
+            }
+        }
+    }
+    if f.events { pg.buf.push_str("]}}\n") }
+    if begun && !f.only {
+        if f.color || f.subst { pg.buf.push_str(line[pos:len(line)]) }
+        pg.buf.push(10u8)
+    }
+}
+
+func scan_line(pg: edit[Page], q: view[Query], sc: edit[regex.Scratch], path: view[]u8, line: view[]u8) -> bool {
+    pg.offset = pg.scanned
+    pg.scanned = pg.scanned + len(line)
+    if pg.newline { pg.scanned = pg.scanned + 1usize }
+    pg.n = pg.n + 1usize
+    f := q.flags
+    limited := pg.hits >= f.limit
+    hit := find(q, sc, line, 0usize)
+    found := false
+    match hit {
+        Some(span) => found = true
+        None => { }
+    }
+    if found != f.invert {
+        selected(pg, q, sc, path, line, hit)
+        if f.mode == names || f.mode == missing || f.quiet { return true }
+        if f.mode == lines {
+            if limited { pg.remaining = pg.remaining - 1usize } else { pg.remaining = f.after }
+        }
+    } else if f.mode == lines {
+        context_line(pg, f, path, line)
+    }
+    if f.mode == lines { remember(pg, f.before, line) }
+    return pg.hits >= f.limit && pg.remaining == 0usize
+}
+
+func finish(pg: edit[Page], f: Flags, path: view[]u8, report: view[Mutex[Report]]) {
+    if f.events && !f.quiet { end_file(pg, path, report) }
+    matched := pg.hits > 0usize
+    if f.mode == missing { matched = !matched }
+    if matched {
+        with r := report.lock() { r.found = true }
+        if f.quiet { return }
+        if pg.binary && f.mode == lines && !f.events {
+            if f.filename { path_field(pg.buf, path, f, 58u8); pg.buf.push(32u8) }
+            pg.buf.push_str("binary file matches (found \"\\0\" byte around offset ")
+            pg.buf.push_u64(u64(pg.binary_at))
+            pg.buf.push_str(")\n")
+        } else if f.mode == names || f.mode == missing {
+            path_field(pg.buf, path, f, 10u8)
+        } else if f.mode == count || f.mode == occurrences {
+            if f.filename { path_field(pg.buf, path, f, 58u8) }
+            if f.mode == count { pg.buf.push_u64(u64(pg.hits)) } else { pg.buf.push_u64(u64(pg.matches)) }
+            pg.buf.push(10u8)
+        }
+    }
+    ok := flush(pg, report, f)
+}
+
+// Borrow complete lines directly from the read buffer. Only a line
+// straddling a read needs an owned copy, including a final partial line.
+func scan[R: io.Reader](reader: edit[R], path: view[]u8, q: view[Query], sc: edit[regex.Scratch], report: view[Mutex[Report]], block: edit[]u8, explicit: bool) -> Result[(), io.IoErr] {
+    pg := page()
+    carry := Vec[u8].new()
+    offset := 0usize
+    if q.flags.limit == 0usize { return Ok(()) }
+    fast := q.prefilter.len() > 0usize
+    stop := false
+    while !stop {
+        n := reader.read(block)?
+        if n == 0usize {
+            pg.newline = false
+            if carry.len() > 0usize { stop = scan_line(pg, q, sc, path, carry.as_view()) }
+            break
+        }
+        if !q.flags.text {
+            match str.find_byte(block[:n], 0u8) {
+                Some(i) => {
+                    if !explicit && !q.flags.binary {
+                        // A later block can reveal a binary file after matches
+                        // have reached stdout. Close that result stream cleanly.
+                        if pg.flushed {
+                            pg.binary = true
+                            pg.binary_at = offset + i
+                            finish(pg, q.flags, path, report)
+                        }
+                        return Ok(())
+                    }
+                    if !pg.binary {
+                        pg.binary = true
+                        pg.binary_at = offset + i
+                        if !q.flags.events { pg.buf.clear() }
+                    }
+                    for j in i..n { if block[j] == 0u8 { block[j] = 10u8 } }
+                }
+                None => { }
+            }
+        }
+        offset = offset + n
+        pos := 0usize
+        sparse := fast
+        while pos < n {
+            if sparse && carry.len() == 0usize {
+                skip := skip_lines(pg, q, block[pos:n])
+                pos = pos + skip
+                if pos >= n { break }
+                // Avoid searching twice on dense input.
+                if skip < 96usize { sparse = false }
+            }
+            match str.find_byte(block[pos:n], 10u8) {
+                Some(k) => {
+                    end := pos + k
+                    if carry.len() > 0usize {
+                        carry.extend(block[pos:end])
+                        stop = scan_line(pg, q, sc, path, carry.as_view())
+                        carry.clear()
+                    } else { stop = scan_line(pg, q, sc, path, block[pos:end]) }
+                    pos = end + 1usize
+                    if stop { break }
+                    if pg.buf.len() >= 65536usize || (q.flags.line_buffered && pg.buf.len() > 0usize) {
+                        if !flush(pg, report, q.flags) { return Ok(()) }
+                        if q.flags.line_buffered { io.flush_stdout()? }
+                    }
+                }
+                None => { carry.extend(block[pos:n]); break }
+            }
+        }
+    }
+    finish(pg, q.flags, path, report)
+    return Ok(())
+}
+
+// Count line feeds in eight independent byte lanes. Masking the high bit
+// before addition prevents carries into adjacent lanes. A high bit stays
+// clear only where both halves of the original byte were zero after XOR.
+func line_feeds(s: view[]u8) -> usize {
+    low := 9187201950435737471u64
+    high := 9259542123273814144u64
+    n := 0usize
+    i := 0usize
+    while i + 8usize <= len(s) {
+        x := load_le[u64](s, i) ^ 723401728380766730u64
+        flags := (((x & low) + low) | x) & high
+        n = n + (8usize - usize(count_ones(flags)))
+        i = i + 8usize
+    }
+    while i < len(s) {
+        if s[i] == 10u8 { n = n + 1usize }
+        i = i + 1usize
+    }
+    return n
+}
+
+// For a sparse literal, find the next candidate in the whole block.
+// Never skip the last partial line: its match can straddle two reads.
+func skip_lines(pg: edit[Page], q: view[Query], s: view[]u8) -> usize {
+    end := len(s)
+    match str.find(s, q.prefilter.as_view()) {
+        Some(k) => end = k
+        None => { }
+    }
+    while end > 0usize && s[end - 1usize] != 10u8 { end = end - 1usize }
+    if q.flags.number { pg.n = pg.n + line_feeds(s[:end]) }
+    pg.scanned = pg.scanned + end
+    return end
+}

@@ -1,0 +1,87 @@
+module krg
+import "std/str"
+import "std/regex"
+
+func accepts(src: view[]u8, text: view[]u8, f: Flags) -> bool {
+    match compile_pattern(src, f) {
+        Err(e) => return false
+        Ok(p) => {
+            sc := regex.Scratch.new()
+            match first(p, sc, text, 0usize, f.word) {
+                Some(hit) => return true
+                None => return false
+            }
+        }
+    }
+}
+
+func test_regex_classes() {
+    var f: Flags = zero()
+    expect(accepts("^(foo|bar)\\s+\\w+=\\d{2,4}$", "bar A_2=104", f))
+    expect(!accepts("^\\D+$", "tree3", f))
+    expect(accepts("[\\d_]+", "_", f))
+    expect(accepts("(?i)green", "GREEN", f))
+    expect(accepts("\\bfoo\\b", "fool foo!", f))
+    expect(!accepts("\\bfoo\\b", "_foo", f))
+}
+
+func test_fixed_whole_lines() {
+    var f: Flags = zero()
+    f.fixed = true
+    f.exact = true
+    f.fold = true
+    expect(accepts("a.b[0]", "A.B[0]", f))
+    expect(!accepts("a.b[0]", "aXb0", f))
+    expect(!accepts("a.b[0]", "a.b[0]x", f))
+}
+
+func test_smart_case_and_words() {
+    var f: Flags = zero()
+    f.smart = true
+    f.word = true
+    expect(accepts("code", "CODE", f))
+    expect(!accepts("Code", "CODE", f))
+    expect(!accepts("code", "codes code_ CODE4", f))
+    expect(accepts("code", "codes CODE!", f))
+}
+
+func test_anchored_globs() {
+    rules := Filters {
+        parents: Vec[str.String].new(),
+        rules: Vec[Rule].new(),
+        scratch: regex.Scratch.new(),
+        positive: false,
+        typed: false,
+    }
+    expect(add_rule(rules, "/out/", vcs, 6usize, false))
+    expect(!allowed(rules, "/root/out", "out", true, false))
+    expect(allowed(rules, "/root/out", "out", false, false))
+    expect(allowed(rules, "/root/sub/out", "out", true, false))
+    expect(add_rule(rules, "**/test?.{go,c}", ignore_file, 6usize, false))
+    expect(!allowed(rules, "/root/test1.go", "test1.go", false, false))
+    expect(!allowed(rules, "/root/sub/a/test2.c", "test2.c", false, false))
+    expect(add_rule(rules, "!test2.c", ignore_file, 6usize, false))
+    expect(allowed(rules, "/root/sub/a/test2.c", "test2.c", false, false))
+}
+
+func test_bytes_have_lossless_json() {
+    s := str.String.new()
+    raw := [255u8, 0u8, 97u8, 10u8]
+    bytes_json(s, raw)
+    expect(s.equals("{\"bytes\":\"/wBhCg==\"}"))
+    s.clear()
+    bytes_json(s, "a\"\n")
+    expect(s.equals("{\"text\":\"a\\\"\\n\"}"))
+}
+
+func test_line_feeds() {
+    // Cover adjacent LF bytes, high-bit bytes, unaligned reads and tails.
+    s := [10u8, 10u8, 11u8, 138u8, 0u8, 128u8, 255u8, 10u8, 9u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8]
+    for i in 0usize..len(s) {
+        n := 0usize
+        for j in i..len(s) {
+            if s[j] == 10u8 { n = n + 1usize }
+            expect(line_feeds(s[i:j + 1usize]) == n)
+        }
+    }
+}

@@ -1,0 +1,166 @@
+module krg
+import "std/io"
+import "std/str"
+import "std/regex"
+import "std/sync"
+
+func buffer() -> Vec[u8] {
+    b := Vec[u8].new()
+    b.resize(65536usize, 0u8)
+    return b
+}
+
+func stopped(r: view[Mutex[Report]], quiet: bool) -> bool {
+    with status := r.lock() { return status.broken || (quiet && status.found) }
+}
+
+func visit(path: view[]u8, q: view[Query], r: view[Mutex[Report]], sc: edit[regex.Scratch], buf: edit[]u8, explicit: bool) {
+    f := q.flags
+    if f.mode == files {
+        with status := r.lock() { status.found = true }
+        if !f.quiet {
+            name := str.String.new()
+            path_field(name, path, f, 10u8)
+            sent := send(r, name.as_view(), false, false)
+        }
+        return
+    }
+    if explicit && str.equal(path, "-") {
+        input := io.stdin()
+        match scan(input, "<stdin>", q, sc, r, buf, explicit) {
+            Ok(u) => { }
+            Err(e) => failure(r, f, path, "cannot read stdin: ")
+        }
+        return
+    }
+    match io.open_read(path) {
+        Err(e) => failure(r, f, path, "cannot open ")
+        Ok(file) => {
+            match scan(file, path, q, sc, r, buf, explicit) {
+                Err(e) => failure(r, f, path, "cannot read ")
+                Ok(u) => { }
+            }
+        }
+    }
+}
+
+func worker(queue: view[sync.Channel[Vec[u8]]], q: view[Query], r: view[Mutex[Report]]) -> u64 {
+    sc := regex.Scratch.new()
+    buf := buffer()
+    while true {
+        match queue.recv() {
+            Some(path) => {
+                if !stopped(r, q.flags.quiet) { visit(path.as_view(), q, r, sc, buf.as_edit(), false) }
+            }
+            None => break
+        }
+    }
+    return 0u64
+}
+
+func enqueue(queue: view[sync.Channel[Vec[u8]]], path: view[]u8) {
+    name := Vec[u8].new()
+    name.extend(path)
+    match queue.send(name) {
+        Ok(u) => { }
+        Err(v) => { }
+    }
+}
+
+func tree(path: view[]u8, opts: view[Args], q: view[Query], r: view[Mutex[Report]], implicit: bool) {
+    queue := sync.Channel[Vec[u8]].new(64usize)
+    workers := Vec[Join[u64]].new()
+    with scope := thread.scope() {
+        if q.flags.jobs > 1usize && q.flags.mode != files && !q.flags.heading && q.flags.before == 0usize && q.flags.after == 0usize {
+            for j in 0usize..q.flags.jobs {
+                match scope.spawn(worker, queue, q, r) {
+                    Ok(handle) => workers.push(handle)
+                    Err(e) => break
+                }
+            }
+        }
+        if workers.len() > 0usize {
+            traverse(path, opts, r, implicit, |name| enqueue(queue, name))
+        } else {
+            sc := regex.Scratch.new()
+            buf := buffer()
+            traverse(path, opts, r, implicit, |name| visit(name, q, r, sc, buf.as_edit(), false))
+        }
+        queue.close()
+        while true {
+            match workers.pop() {
+                Some(handle) => { done := handle.get() }
+                None => break
+            }
+        }
+    }
+}
+
+func run(opts: view[Args]) -> i32 {
+    f := opts.flags
+    implicit := opts.paths.len() == 0usize
+    stdin := implicit && f.mode != files && !io.is_terminal(io.Stream.Stdin)
+    if !f.force_name {
+        f.filename = !stdin
+        if opts.paths.len() == 1usize {
+            f.filename = false
+            match io.kind_of(opts.paths.get(0usize).as_view()) {
+                Ok(kind) => {
+                    match kind {
+                        Directory => f.filename = true
+                        _ => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+    var empty: Report = zero()
+    report := Mutex[Report].new(empty)
+    start := now_ns()
+    match compile_query(opts, f) {
+        Err(code) => return code
+        Ok(q) => {
+            sc := regex.Scratch.new()
+            buf := buffer()
+            if implicit {
+                if stdin { visit("-", q, report, sc, buf.as_edit(), true) } else { tree(".", opts, q, report, true) }
+            }
+            for i in 0usize..opts.paths.len() {
+                if stopped(report, f.quiet) { break }
+                name := opts.paths.get(i).clone()
+                with p := name.as_view() {
+                    if str.equal(p, "-") && f.mode != files { visit(p, q, report, sc, buf.as_edit(), true); continue }
+                    match io.kind_of(p) {
+                        Ok(kind) => {
+                            match kind {
+                                Directory => tree(p, opts, q, report, false)
+                                _ => visit(p, q, report, sc, buf.as_edit(), true)
+                            }
+                        }
+                        Err(e) => failure(report, f, p, "cannot access ")
+                    }
+                }
+            }
+        }
+    }
+    if f.events && !f.quiet { summary_json(report, start) }
+    match io.flush_stdout() {
+        Err(e) => return problem("error writing stdout", "")
+        Ok(u) => { }
+    }
+    with r := report.lock() {
+        if f.quiet && r.found { return 0i32 }
+        if r.errors || r.broken { return 2i32 }
+        if r.found { return 0i32 }
+    }
+    return 1i32
+}
+
+func main() -> i32 {
+    args := io.args()
+    match parse(args.as_view()) {
+        Ok(opts) => return run(opts)
+        Err(status) => return status
+    }
+}

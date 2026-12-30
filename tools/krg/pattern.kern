@@ -1,0 +1,198 @@
+module krg
+import "std/str"
+import "std/regex"
+
+// Compile once. Each worker supplies its own scratch space. The standard
+// engine recognizes literal programs and uses str.find for those.
+struct Pattern {
+    re: regex.Regex
+    left: bool
+    right: bool
+}
+struct Query {
+    flags: Flags
+    replacement: str.String
+    prefilter: str.String
+    patterns: Vec[Pattern]
+}
+
+func word_byte(c: u8) -> bool {
+    return c == 95u8 || (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+func quote(dst: edit[str.String], c: u8) {
+    match str.find_byte("\\.^$|?*+()[]{}", c) {
+        Some(k) => dst.push(92u8)
+        None => { }
+    }
+    dst.push(c)
+}
+
+// Translate the common Perl classes into byte classes. Unknown escapes
+// go to the regex compiler so a typo produces a diagnostic.
+func expand(dst: edit[str.String], src: view[]u8, fixed: bool) {
+    i := 0usize
+    bracket := false
+    while i < len(src) {
+        c := src[i]
+        i = i + 1usize
+        if fixed { quote(dst, c); continue }
+        if c == 91u8 { bracket = true }
+        if c == 93u8 { bracket = false }
+        if c != 92u8 || i == len(src) { dst.push(c); continue }
+        d := src[i]
+        i = i + 1usize
+        kind := d | 32u8
+        if (kind == 100u8 || kind == 119u8 || kind == 115u8) && (!bracket || d == kind) {
+            if !bracket { dst.push(91u8) }
+            if d != kind { dst.push(94u8) }
+            if kind == 100u8 { dst.push_str("0-9") } else if kind == 119u8 {
+                dst.push_str("a-zA-Z0-9_")
+            } else { dst.push_str("[:space:]") }
+            if !bracket { dst.push(93u8) }
+        } else {
+            dst.push(92u8)
+            dst.push(d)
+        }
+    }
+}
+
+func compile_pattern(src: view[]u8, f: Flags) -> Result[Pattern, i32] {
+    opt := regex.options()
+    opt.ignore_case = f.fold
+    if f.smart {
+        opt.ignore_case = true
+        for c in src { if c >= 65u8 && c <= 90u8 { opt.ignore_case = false; break } }
+    }
+    lo := 0usize
+    hi := len(src)
+    left := false
+    right := false
+    if !f.fixed {
+        if str.starts_with(src, "(?i)") { opt.ignore_case = true; lo = 4usize }
+        if str.starts_with(src[lo:hi], "\\b") { left = true; lo = lo + 2usize }
+        if hi >= lo + 2usize && str.ends_with(src, "\\b") {
+            k := hi - 1usize
+            while k > lo && src[k - 1usize] == 92u8 { k = k - 1usize }
+            if (hi - 1usize - k) % 2usize == 1usize { right = true; hi = hi - 2usize }
+        }
+    }
+    body := str.String.new()
+    if f.exact { body.push_str("^(") }
+    expand(body, src[lo:hi], f.fixed)
+    if f.exact { body.push_str(")$") }
+    match regex.compile_with(body.as_view(), opt) {
+        Ok(re) => return Ok(Pattern { re: re, left: left, right: right })
+        Err(e) => {
+            msg := str.String.from("invalid regex at byte ")
+            msg.push_u64(u64(e.at))
+            msg.push_str(" in ")
+            msg.push_str(body.as_view())
+            return Err(problem(msg.as_view(), ""))
+        }
+    }
+}
+
+// Restrict the block fast path to unambiguous case-sensitive literals.
+// Even there the normal matcher makes the final decision for -w and -x.
+func prefilter(opts: view[Args], f: Flags) -> str.String {
+    if f.invert || f.events || f.before > 0usize || f.after > 0usize || f.fold || f.smart || opts.patterns.len() != 1usize {
+        return str.String.new()
+    }
+    with s := opts.patterns.get(0usize).as_view() {
+        if !f.fixed {
+            for c in s {
+                match str.find_byte("\\.^$|?*+()[]{}", c) {
+                    Some(k) => return str.String.new()
+                    None => { }
+                }
+            }
+        }
+        return str.String.from(s)
+    }
+}
+
+func compile_query(opts: view[Args], f: Flags) -> Result[Query, i32] {
+    programs := Vec[Pattern].new()
+    for s in opts.patterns.as_view() {
+        programs.push(compile_pattern(s.as_view(), f)?)
+    }
+    return Ok(Query { flags: f, prefilter: prefilter(opts, f), patterns: programs, replacement: opts.replacement.clone() })
+}
+
+func boundary(s: view[]u8, at: usize) -> bool {
+    return (at > 0usize && word_byte(s[at - 1usize])) != (at < len(s) && word_byte(s[at]))
+}
+
+func first(p: view[Pattern], scratch: edit[regex.Scratch], s: view[]u8, from: usize, whole: bool) -> Option[regex.Span] {
+    i := from
+    while i <= len(s) {
+        match p.re.find(scratch, s, i) {
+            Some(hit) => {
+                ok := (!p.left || boundary(s, hit.start)) && (!p.right || boundary(s, hit.end))
+                if whole {
+                    if hit.start > 0usize && word_byte(s[hit.start - 1usize]) { ok = false }
+                    if hit.end < len(s) && word_byte(s[hit.end]) { ok = false }
+                }
+                if ok { return Some(hit) }
+                i = hit.start + 1usize
+            }
+            None => return None
+        }
+    }
+    return None
+}
+
+struct Hit { start: usize; end: usize; program: usize }
+
+// Across separate -e programs, the earliest match wins. Break ties in
+// command-line order, even when the earlier expression matches less text.
+func find(q: view[Query], scratch: edit[regex.Scratch], s: view[]u8, from: usize) -> Option[Hit] {
+    best := Hit { start: len(s) + 1usize, end: 0usize, program: 0usize }
+    i := 0usize
+    for p in q.patterns.as_view() {
+        match first(p, scratch, s, from, q.flags.word) {
+            Some(hit) => {
+                if hit.start < best.start { best = Hit { start: hit.start, end: hit.end, program: i } }
+                if hit.start == from { break }
+            }
+            None => { }
+        }
+        i = i + 1usize
+    }
+    if best.start <= len(s) { return Some(best) }
+    return None
+}
+
+// Captures are requested only for a replacement with $1 through $9.
+// The group added for whole-line matching is private to the compiler.
+func substitute(dst: edit[str.String], q: view[Query], sc: edit[regex.Scratch], s: view[]u8, hit: Hit) {
+    var groups: [11]Option[regex.Span] = zero()
+    have := false
+    with text := q.replacement.as_view() {
+        i := 0usize
+        while i < len(text) {
+            c := text[i]
+            i = i + 1usize
+            if c != 36u8 || i == len(text) { dst.push(c); continue }
+            if text[i] == 36u8 { dst.push(36u8); i = i + 1usize; continue }
+            braced := i + 2usize < len(text) && text[i] == 123u8 && text[i + 2usize] == 125u8
+            if braced { i = i + 1usize }
+            if text[i] < 48u8 || text[i] > 57u8 {
+                dst.push(c)
+                if braced { dst.push(123u8) }
+                continue
+            }
+            n := usize(text[i] - 48u8)
+            i = i + 1usize
+            if braced { i = i + 1usize }
+            if n == 0usize { dst.push_str(s[hit.start:hit.end]); continue }
+            if q.flags.exact { n = n + 1usize }
+            if !have { have = q.patterns.get(hit.program).re.captures(sc, s, hit.start, groups) }
+            match groups[n] {
+                Some(part) => dst.push_str(s[part.start:part.end])
+                None => { }
+            }
+        }
+    }
+}

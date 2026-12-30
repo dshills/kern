@@ -1,0 +1,279 @@
+module krg
+import "std/io"
+import "std/str"
+import "std/regex"
+
+// A basename rule tests only the last component. A path rule stores the
+// offset after its declaring directory in the canonical absolute path.
+// The walker pushes local rules on entry and removes them on return.
+const vcs: u8 = 1u8
+const ignore_file: u8 = 2u8
+const rg_ignore: u8 = 3u8
+const file_type: u8 = 4u8
+const command_glob: u8 = 5u8
+struct Rule {
+    re: regex.Regex
+    source: u8
+    start: usize
+    basename: bool
+    directory: bool
+    accept: bool
+}
+struct Filters {
+    parents: Vec[str.String]
+    rules: Vec[Rule]
+    scratch: regex.Scratch
+    positive: bool
+    typed: bool
+}
+
+func glob_regex(pattern: view[]u8) -> str.String {
+    body := str.String.from("^")
+    i := 0usize
+    group := false
+    while i < len(pattern) {
+        c := pattern[i]
+        i = i + 1usize
+        if c == 92u8 && i < len(pattern) {
+            quote(body, pattern[i])
+            i = i + 1usize
+        } else if c == 42u8 {
+            if i < len(pattern) && pattern[i] == 42u8 && (i == 1usize || pattern[i - 2usize] == 47u8) {
+                i = i + 1usize
+                if i < len(pattern) && pattern[i] == 47u8 {
+                    i = i + 1usize
+                    body.push_str("(.*/)?")
+                } else { body.push_str(".*") }
+            } else { body.push_str("[^/]*") }
+        } else if c == 63u8 {
+            body.push_str("[^/]")
+        } else if c == 91u8 {
+            body.push(c)
+            if i < len(pattern) && pattern[i] == 33u8 { body.push(94u8); i = i + 1usize }
+            while i < len(pattern) && pattern[i] != 93u8 {
+                body.push(pattern[i])
+                i = i + 1usize
+            }
+            if i < len(pattern) { i = i + 1usize; body.push(93u8) }
+        } else if c == 123u8 && !group {
+            group = true
+            body.push(40u8)
+        } else if c == 125u8 && group {
+            group = false
+            body.push(41u8)
+        } else if c == 44u8 && group {
+            body.push(124u8)
+        } else { quote(body, c) }
+    }
+    body.push(36u8)
+    return body
+}
+
+func add_rule(set: edit[Filters], src: view[]u8, source: u8, start: usize, include: bool) -> bool {
+    lo := 0usize
+    hi := len(src)
+    accept := include
+    if source < file_type {
+        if hi == 0usize || src[0usize] == 35u8 { return true }
+        while hi > 0usize && (src[hi - 1usize] == 13u8 || src[hi - 1usize] == 32u8) {
+            if hi >= 2usize && src[hi - 2usize] == 92u8 { break }
+            hi = hi - 1usize
+        }
+    }
+    if lo < hi && src[lo] == 33u8 { accept = !accept; lo = lo + 1usize }
+    dir := lo < hi && src[hi - 1usize] == 47u8
+    if dir { hi = hi - 1usize }
+    if hi <= lo { return source < file_type }
+    base := true
+    if src[lo] == 47u8 { base = false; lo = lo + 1usize }
+    match str.find_byte(src[lo:hi], 47u8) {
+        Some(k) => base = false
+        None => { }
+    }
+    body := glob_regex(src[lo:hi])
+    match regex.compile(body.as_view()) {
+        Ok(re) => {
+            set.rules.push(Rule { re: re, source: source, start: start, basename: base, directory: dir, accept: accept })
+            if source == command_glob && accept { set.positive = true }
+            if source == file_type && accept { set.typed = true }
+            return true
+        }
+        Err(e) => return false
+    }
+}
+
+func applies(rule: view[Rule], sc: edit[regex.Scratch], full: view[]u8, name: view[]u8) -> bool {
+    if rule.basename { return rule.re.is_match(sc, name) }
+    if rule.start > len(full) { return false }
+    return rule.re.is_match(sc, full[rule.start:len(full)])
+}
+
+func allowed(set: edit[Filters], full: view[]u8, name: view[]u8, dir: bool, hidden: bool) -> bool {
+    active := 0u8
+    visible := hidden || name[0usize] != 46u8
+    typed := !set.typed
+    glob := !set.positive
+    for rule in set.rules.as_view() {
+        if rule.directory && !dir { continue }
+        if rule.source == file_type && dir { continue }
+        if rule.source < file_type && rule.source < active { continue }
+        if !applies(rule, set.scratch, full, name) { continue }
+        if rule.source == command_glob {
+            if !dir { glob = rule.accept }
+            active = command_glob
+            visible = rule.accept
+        } else if rule.source == file_type {
+            typed = rule.accept
+        } else {
+            active = rule.source
+            visible = rule.accept
+        }
+    }
+    return visible && (dir || ((active == command_glob || typed) && glob))
+}
+
+func after_dir(dir: view[]u8) -> usize {
+    if len(dir) == 1usize && dir[0usize] == 47u8 { return 1usize }
+    return len(dir) + 1usize
+}
+
+func read_rules(set: edit[Filters], dir: view[]u8, file: view[]u8, source: u8) {
+    path := io.join(dir, file)
+    // Never open a pipe or follow a symlink named .ignore.
+    match io.symlink_metadata(path.as_view()) {
+        Err(e) => return
+        Ok(m) => {
+            match m.kind {
+                RegularFile => { }
+                _ => return
+            }
+        }
+    }
+    match io.read_file(path.as_view()) {
+        Err(e) => { }
+        Ok(data) => {
+            with src := data.as_view() {
+                i := 0usize
+                while i < len(src) {
+                    n := len(src)
+                    match str.find_byte(src[i:len(src)], 10u8) {
+                        Some(k) => n = i + k
+                        None => { }
+                    }
+                    valid := add_rule(set, src[i:n], source, after_dir(dir), false)
+                    i = n + 1usize
+                }
+            }
+        }
+    }
+}
+
+func local_rules(set: edit[Filters], dir: view[]u8, f: Flags) {
+    if f.no_ignore { return }
+    if !f.no_vcs {
+        marker := io.join(dir, ".git")
+        if io.exists(marker.as_view()) { read_rules(set, dir, ".git/info/exclude", vcs) }
+        read_rules(set, dir, ".gitignore", vcs)
+    }
+    read_rules(set, dir, ".ignore", ignore_file)
+    read_rules(set, dir, ".rgignore", rg_ignore)
+}
+
+// Inherit rules when the caller starts in a subdirectory. Stop at the
+// repository boundary. A path explicitly given is always entered.
+func ancestors(set: edit[Filters], dir: view[]u8, f: Flags) {
+    if len(dir) <= 1usize { return }
+    marker := io.join(dir, ".git")
+    if io.exists(marker.as_view()) { return }
+    i := len(dir) - 1usize
+    while i > 0usize && dir[i] != 47u8 { i = i - 1usize }
+    if i == 0usize { i = 1usize }
+    ancestors(set, dir[:i], f)
+    local_rules(set, dir[:i], f)
+}
+
+func descend(dir: view[]u8, full: view[]u8, level: usize, set: edit[Filters], f: Flags, report: view[Mutex[Report]], emit: closure(view[]u8)) {
+    if level >= f.depth { return }
+    if f.follow {
+        // Track only ancestors, so distinct aliases to the same subtree
+        // remain searchable. Keep rule offsets relative to the spelling
+        // used during traversal, even if the link target is elsewhere.
+        match io.canonicalize(full) {
+            Err(e) => { failure(report, f, full, "cannot follow "); return }
+            Ok(real) => {
+                for ancestor in set.parents.as_view() {
+                    if ancestor.equals(real.as_view()) {
+                        failure(report, f, full, "symlink loop at ")
+                        return
+                    }
+                }
+                set.parents.push(str.String.from(real.as_view()))
+            }
+        }
+    }
+    saved := set.rules.len()
+    local_rules(set, full, f)
+    match io.list_dir(full) {
+        Err(e) => failure(report, f, full, "cannot list ")
+        Ok(entries) => {
+            for entry in entries.as_view() {
+                if stopped(report, f.quiet) { break }
+                with name := entry.as_view() {
+                    absolute := io.join(full, name)
+                    match io.symlink_metadata(absolute.as_view()) {
+                        Err(e) => failure(report, f, absolute.as_view(), "cannot stat ")
+                        Ok(m) => {
+                            kind := m.kind
+                            match m.kind {
+                                Symlink => {
+                                    if !f.follow { continue }
+                                    match io.kind_of(absolute.as_view()) {
+                                        Ok(target) => kind = target
+                                        Err(e) => { failure(report, f, absolute.as_view(), "cannot follow "); continue }
+                                    }
+                                }
+                                _ => { }
+                            }
+                            sub := false
+                            match kind {
+                                Directory => sub = true
+                                RegularFile => { }
+                                _ => continue
+                            }
+                            if !allowed(set, absolute.as_view(), name, sub, f.hidden) { continue }
+                            path := io.join(dir, name)
+                            if sub {
+                                descend(path.as_view(), absolute.as_view(), level + 1usize, set, f, report, emit)
+                            } else { emit(path.as_view()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if f.follow { prior := set.parents.pop() }
+    while set.rules.len() > saved { removed := set.rules.pop() }
+}
+
+func traverse(path: view[]u8, opts: view[Args], report: view[Mutex[Report]], implicit: bool, emit: closure(view[]u8)) {
+    f := opts.flags
+    set := Filters { parents: Vec[str.String].new(), rules: Vec[Rule].new(), scratch: regex.Scratch.new(), positive: false, typed: false }
+    match io.canonicalize(path) {
+        Err(e) => failure(report, f, path, "cannot resolve ")
+        Ok(full) => {
+            start := after_dir(full.as_view())
+            for pattern in opts.globs.as_view() {
+                if !add_rule(set, pattern.as_view(), command_glob, start, true) {
+                    failure(report, f, pattern.as_view(), "invalid glob: ")
+                    return
+                }
+            }
+            for pattern in opts.types.as_view() { valid := add_rule(set, pattern.as_view(), file_type, start, true) }
+            for pattern in opts.excludes.as_view() { valid := add_rule(set, pattern.as_view(), file_type, start, false) }
+            if f.parents && !f.no_ignore { ancestors(set, full.as_view(), f) }
+            if implicit {
+                descend("", full.as_view(), 0usize, set, f, report, emit)
+            } else { descend(path, full.as_view(), 0usize, set, f, report, emit) }
+        }
+    }
+}

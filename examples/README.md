@@ -92,7 +92,7 @@ printf 'oak 7\nelm 5\n' | dist/kawk '{ total += $2 } END { print total }'
 | --- | --- |
 | Languages | [kawk](kawk/) with its [comparison corpus](kawk/corpus/README.md), [klisp](klisp/) with a collected heap, and [kvm](kvm/) with a compiler and stack VM |
 | Data and storage | [kq](kq/) for JSON queries, [kdb](kdb/) for a paged B+ tree, [ksort](ksort/) for external merge sorting under a memory budget |
-| Files and processes | [ksearch](ksearch/) for parallel search over mapped files, [ksum](ksum/) for pipelined file digests, [supervise](supervise/) for child process management |
+| Files and processes | [ksearch](ksearch/) for parallel search over mapped files, [krg](../tools/krg/) for recursive regex search, [ksum](ksum/) for pipelined file digests, [supervise](supervise/) for child process management |
 | Servers | [httpd](httpd/) with a worker pool, [kvstore](kvstore/) with a poller and write-ahead log, [kcache](kcache/) with eviction over UDP, [kpass](kpass/) with socket handoff over a Unix stream |
 | Simulation | [ksim](ksim/) runs discrete events using generic containers and a bounded allocator. |
 

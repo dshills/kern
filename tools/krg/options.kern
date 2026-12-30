@@ -1,0 +1,471 @@
+module krg
+import "std/io"
+import "std/str"
+
+const lines: u8 = 0u8
+const count: u8 = 1u8
+const occurrences: u8 = 2u8
+const names: u8 = 3u8
+const missing: u8 = 4u8
+const files: u8 = 5u8
+
+struct Flags {
+    mode: u8
+    fold: bool
+    smart: bool
+    fixed: bool
+    word: bool
+    exact: bool
+    invert: bool
+    number: bool
+    column: bool
+    only: bool
+    heading: bool
+    color: bool
+    null_sep: bool
+    events: bool
+    subst: bool
+    binary: bool
+    line_buffered: bool
+    quiet: bool
+    silent: bool
+    filename: bool
+    force_name: bool
+    text: bool
+    follow: bool
+    hidden: bool
+    no_ignore: bool
+    no_vcs: bool
+    parents: bool
+    sorted: bool
+    limit: usize
+    before: usize
+    after: usize
+    depth: usize
+    jobs: usize
+}
+struct Args {
+    flags: Flags
+    replacement: str.String
+    patterns: Vec[str.String]
+    paths: Vec[str.String]
+    globs: Vec[str.String]
+    types: Vec[str.String]
+    excludes: Vec[str.String]
+}
+
+func help() {
+    print_str("krg 0.1 - recursive search in Kern\n\n")
+    print_str("Usage: krg [OPTIONS] PATTERN [PATH ...]\n")
+    print_str("       krg [OPTIONS] -e PATTERN ... [PATH ...]\n")
+    print_str("       krg --files [OPTIONS] [PATH ...]\n\n")
+    print_str("Search byte regexes in files, directories or stdin (-). With no path,\n")
+    print_str("search piped input or the current directory in a terminal.\n\n")
+    print_str("Matching\n")
+    print_str("  -e, --regexp PATTERN     Add a pattern (logical OR)\n")
+    print_str("  -f, --file FILE          Read one pattern per line\n")
+    print_str("  -F, --fixed-strings      Treat patterns as literals\n")
+    print_str("  -i, -s, -S               Ignore, respect or infer ASCII case\n")
+    print_str("  -w, -x, -v               Whole words, whole lines or invert\n")
+    print_str("  -m, --max-count N        Stop after N selected lines per file\n\n")
+    print_str("Filtering\n")
+    print_str("  -g, --glob GLOB          Include a glob or exclude with ! (repeatable)\n")
+    print_str("  -t TYPE, -T TYPE         Include or exclude a file type (--type-list)\n")
+    print_str("  -d, --max-depth N        Limit directory traversal\n")
+    print_str("  -L, --follow             Follow symlinks and diagnose directory loops\n")
+    print_str("  --hidden, --no-ignore    Search dotfiles or bypass ignore files\n")
+    print_str("  -a, --text               Search binary data too\n")
+    print_str("  -u, -uu, -uuu            Disable ignores, add hidden, add binary\n")
+    print_str("  -j, --threads N          File workers (0 for automatic)\n")
+    print_str("  --sort path              Search serially in directory order\n\n")
+    print_str("Output\n")
+    print_str("  -n, -N, --column         Show or hide line numbers, show byte column\n")
+    print_str("  -H, -I, -0               Show or hide paths, NUL after path\n")
+    print_str("  --json                   Stream JSON lines with byte offsets and submatches\n")
+    print_str("  --binary                 Report matches in binary files without dumping bytes\n")
+    print_str("  --line-buffered          Flush each matching line immediately\n")
+    print_str("  -r, --replace TEXT       Substitute $0, $1 ... $9 in output only\n")
+    print_str("  -o, --only-matching      Print matches separately\n")
+    print_str("  -c, --count              Count matching lines by file\n")
+    print_str("  --count-matches          Count individual matches by file\n")
+    print_str("  -l, --files-with-matches List matching files (--files-without-match for inverse)\n")
+    print_str("  --files                  List candidates without searching\n")
+    print_str("  -A N, -B N, -C N         Context after, before or both\n")
+    print_str("  --[no-]heading           Group output under filenames\n")
+    print_str("  --color WHEN             auto, always or never\n")
+    print_str("  -q, --quiet              Only set exit status (0 match, 1 none, 2 error)\n")
+    print_str("  --no-messages            Suppress file diagnostics\n")
+    print_str("  -h, --help  -V, --version\n")
+}
+
+func problem(message: view[]u8, detail: view[]u8) -> i32 {
+    eprint_str("krg: ")
+    eprint_str(message)
+    eprint_str(detail)
+    eprint_str("\n")
+    return 2i32
+}
+
+func pattern_file(path: view[]u8) -> Result[Vec[u8], io.IoErr] {
+    if str.equal(path, "-") { return io.read_stdin() }
+    return io.read_file(path)
+}
+
+func read_patterns(dst: edit[Vec[str.String]], path: view[]u8) -> Result[(), i32] {
+    match pattern_file(path) {
+        Err(e) => return Err(problem("cannot read patterns from ", path))
+        Ok(data) => {
+            with b := data.as_view() {
+                i := 0usize
+                while i < len(b) {
+                    end := len(b)
+                    match str.find_byte(b[i:len(b)], 10u8) {
+                        Some(k) => end = i + k
+                        None => { }
+                    }
+                    n := end
+                    if n > i && b[n - 1usize] == 13u8 { n = n - 1usize }
+                    dst.push(str.String.from(b[i:n]))
+                    i = end + 1usize
+                }
+            }
+        }
+    }
+    return Ok(())
+}
+
+// Short options use ASCII. Long-only options have codes above 127.
+const opt_null: u8 = 48u8  // -0
+const opt_after_context: u8 = 65u8  // -A
+const opt_before_context: u8 = 66u8  // -B
+const opt_context: u8 = 67u8  // -C
+const opt_fixed_strings: u8 = 70u8  // -F
+const opt_with_filename: u8 = 72u8  // -H
+const opt_no_filename: u8 = 73u8  // -I
+const opt_follow: u8 = 76u8  // -L
+const opt_no_line_number: u8 = 78u8  // -N
+const opt_smart_case: u8 = 83u8  // -S
+const opt_type_not: u8 = 84u8  // -T
+const opt_version: u8 = 86u8  // -V
+const opt_text: u8 = 97u8  // -a
+const opt_count: u8 = 99u8  // -c
+const opt_max_depth: u8 = 100u8  // -d
+const opt_regexp: u8 = 101u8  // -e
+const opt_file: u8 = 102u8  // -f
+const opt_glob: u8 = 103u8  // -g
+const opt_help: u8 = 104u8  // -h
+const opt_ignore_case: u8 = 105u8  // -i
+const opt_threads: u8 = 106u8  // -j
+const opt_files_with_matches: u8 = 108u8  // -l
+const opt_max_count: u8 = 109u8  // -m
+const opt_line_number: u8 = 110u8  // -n
+const opt_only_matching: u8 = 111u8  // -o
+const opt_quiet: u8 = 113u8  // -q
+const opt_replace: u8 = 114u8  // -r
+const opt_case_sensitive: u8 = 115u8  // -s
+const opt_type: u8 = 116u8  // -t
+const opt_unrestricted: u8 = 117u8  // -u
+const opt_invert_match: u8 = 118u8  // -v
+const opt_word_regexp: u8 = 119u8  // -w
+const opt_line_regexp: u8 = 120u8  // -x
+const opt_files: u8 = 128u8
+const opt_files_without_match: u8 = 129u8
+const opt_count_matches: u8 = 130u8
+const opt_column: u8 = 131u8
+const opt_hidden: u8 = 132u8
+const opt_no_ignore: u8 = 133u8
+const opt_no_ignore_vcs: u8 = 134u8
+const opt_no_ignore_parent: u8 = 135u8
+const opt_heading: u8 = 136u8
+const opt_no_heading: u8 = 137u8
+const opt_no_messages: u8 = 138u8
+const opt_type_list: u8 = 139u8
+const opt_color: u8 = 141u8
+const opt_sort: u8 = 142u8
+const opt_binary: u8 = 143u8
+const opt_line_buffered: u8 = 144u8
+const opt_json: u8 = 145u8
+
+// All spellings use the same handlers, including clustered short switches.
+func long_code(s: view[]u8) -> u8 {
+    if str.equal(s, "null") { return opt_null }
+    if str.equal(s, "files") { return opt_files }
+    if str.equal(s, "files-without-match") { return opt_files_without_match }
+    if str.equal(s, "count-matches") { return opt_count_matches }
+    if str.equal(s, "column") { return opt_column }
+    if str.equal(s, "hidden") { return opt_hidden }
+    if str.equal(s, "no-ignore") { return opt_no_ignore }
+    if str.equal(s, "no-ignore-vcs") { return opt_no_ignore_vcs }
+    if str.equal(s, "no-ignore-parent") { return opt_no_ignore_parent }
+    if str.equal(s, "heading") { return opt_heading }
+    if str.equal(s, "no-heading") { return opt_no_heading }
+    if str.equal(s, "no-messages") { return opt_no_messages }
+    if str.equal(s, "type-list") { return opt_type_list }
+    if str.equal(s, "color") { return opt_color }
+    if str.equal(s, "sort") { return opt_sort }
+    if str.equal(s, "follow") { return opt_follow }
+    if str.equal(s, "json") { return opt_json }
+    if str.equal(s, "replace") { return opt_replace }
+    if str.equal(s, "binary") { return opt_binary }
+    if str.equal(s, "line-buffered") { return opt_line_buffered }
+    if str.equal(s, "help") { return opt_help }
+    if str.equal(s, "version") { return opt_version }
+    if str.equal(s, "ignore-case") { return opt_ignore_case }
+    if str.equal(s, "case-sensitive") { return opt_case_sensitive }
+    if str.equal(s, "smart-case") { return opt_smart_case }
+    if str.equal(s, "fixed-strings") { return opt_fixed_strings }
+    if str.equal(s, "word-regexp") { return opt_word_regexp }
+    if str.equal(s, "line-regexp") { return opt_line_regexp }
+    if str.equal(s, "invert-match") { return opt_invert_match }
+    if str.equal(s, "line-number") { return opt_line_number }
+    if str.equal(s, "no-line-number") { return opt_no_line_number }
+    if str.equal(s, "with-filename") { return opt_with_filename }
+    if str.equal(s, "no-filename") { return opt_no_filename }
+    if str.equal(s, "only-matching") { return opt_only_matching }
+    if str.equal(s, "count") { return opt_count }
+    if str.equal(s, "files-with-matches") { return opt_files_with_matches }
+    if str.equal(s, "quiet") { return opt_quiet }
+    if str.equal(s, "text") { return opt_text }
+    if str.equal(s, "unrestricted") { return opt_unrestricted }
+    if str.equal(s, "regexp") { return opt_regexp }
+    if str.equal(s, "file") { return opt_file }
+    if str.equal(s, "glob") { return opt_glob }
+    if str.equal(s, "type") { return opt_type }
+    if str.equal(s, "type-not") { return opt_type_not }
+    if str.equal(s, "max-count") { return opt_max_count }
+    if str.equal(s, "after-context") { return opt_after_context }
+    if str.equal(s, "before-context") { return opt_before_context }
+    if str.equal(s, "context") { return opt_context }
+    if str.equal(s, "threads") { return opt_threads }
+    if str.equal(s, "max-depth") { return opt_max_depth }
+    return 0u8
+}
+
+func takes_value(c: u8) -> bool {
+    if c == opt_replace || c == opt_color || c == opt_sort { return true }
+    if c == opt_regexp || c == opt_file || c == opt_glob { return true }
+    if c == opt_type || c == opt_type_not || c == opt_max_count { return true }
+    if c == opt_after_context || c == opt_before_context || c == opt_context { return true }
+    return c == opt_threads || c == opt_max_depth
+}
+
+func toggle(f: edit[Flags], c: u8) -> Result[(), i32] {
+    if c == opt_follow { f.follow = true; return Ok(()) }
+    if c == opt_json { f.events = true; return Ok(()) }
+    if c == opt_binary { f.binary = true; return Ok(()) }
+    if c == opt_line_buffered { f.line_buffered = true; return Ok(()) }
+    if c == opt_null { f.null_sep = true; return Ok(()) }
+    if c == opt_files { f.mode = files; return Ok(()) }
+    if c == opt_files_without_match { f.mode = missing; return Ok(()) }
+    if c == opt_count_matches { f.mode = occurrences; return Ok(()) }
+    if c == opt_column { f.column = true; f.number = true; return Ok(()) }
+    if c == opt_hidden { f.hidden = true; return Ok(()) }
+    if c == opt_no_ignore { f.no_ignore = true; return Ok(()) }
+    if c == opt_no_ignore_vcs { f.no_vcs = true; return Ok(()) }
+    if c == opt_no_ignore_parent { f.parents = false; return Ok(()) }
+    if c == opt_heading { f.heading = true; return Ok(()) }
+    if c == opt_no_heading { f.heading = false; return Ok(()) }
+    if c == opt_no_messages { f.silent = true; return Ok(()) }
+    if c == opt_type_list { list_types(); return Err(0i32) }
+    if c == opt_help { help(); return Err(0i32) }
+    if c == opt_version { print_str("krg 0.1 (Kern)\n"); return Err(0i32) }
+    if c == opt_ignore_case { f.fold = true; f.smart = false; return Ok(()) }
+    if c == opt_case_sensitive { f.fold = false; f.smart = false; return Ok(()) }
+    if c == opt_smart_case { f.smart = true; return Ok(()) }
+    if c == opt_fixed_strings { f.fixed = true; return Ok(()) }
+    if c == opt_word_regexp { f.word = true; return Ok(()) }
+    if c == opt_line_regexp { f.exact = true; return Ok(()) }
+    if c == opt_invert_match { f.invert = true; return Ok(()) }
+    if c == opt_line_number { f.number = true; return Ok(()) }
+    if c == opt_no_line_number { f.number = false; return Ok(()) }
+    if c == opt_with_filename { f.force_name = true; f.filename = true; return Ok(()) }
+    if c == opt_no_filename { f.force_name = true; f.filename = false; return Ok(()) }
+    if c == opt_only_matching { f.only = true; return Ok(()) }
+    if c == opt_count { f.mode = count; return Ok(()) }
+    if c == opt_files_with_matches { f.mode = names; return Ok(()) }
+    if c == opt_quiet { f.quiet = true; return Ok(()) }
+    if c == opt_text { f.text = true; return Ok(()) }
+    if c == opt_unrestricted {
+        if !f.no_ignore { f.no_ignore = true } else if !f.hidden { f.hidden = true } else { f.text = true }
+        return Ok(())
+    }
+    return Err(2i32)
+}
+
+func value(o: edit[Args], c: u8, s: view[]u8) -> Result[(), i32] {
+    if c == opt_replace { o.flags.subst = true; o.replacement = str.String.from(s); return Ok(()) }
+    if c == opt_regexp { o.patterns.push(str.String.from(s)); return Ok(()) }
+    if c == opt_file { return read_patterns(o.patterns, s) }
+    if c == opt_glob { o.globs.push(str.String.from(s)); return Ok(()) }
+    if c == opt_type || c == opt_type_not {
+        glob := type_glob(s)
+        if glob.len() == 0usize { return Err(problem("unknown file type: ", s)) }
+        if c == opt_type { o.types.push(glob) } else { o.excludes.push(glob) }
+        return Ok(())
+    }
+    if c == opt_color {
+        if str.equal(s, "auto") { o.flags.color = io.is_terminal(io.Stream.Stdout) } else if str.equal(s, "always") {
+            o.flags.color = true
+        } else if str.equal(s, "never") { o.flags.color = false } else { return Err(problem("invalid color mode: ", s)) }
+        return Ok(())
+    }
+    if c == opt_sort {
+        if !str.equal(s, "path") { return Err(problem("expected --sort path, got ", s)) }
+        o.flags.sorted = true
+        return Ok(())
+    }
+    match str.parse_u64(s) {
+        Some(n) => {
+            if n > 4294967295u64 || (c == opt_threads && n > 256u64) { return Err(problem("value too large: ", s)) }
+            if c == opt_threads { o.flags.jobs = usize(n) }
+            if c == opt_max_count { o.flags.limit = usize(n) }
+            if c == opt_max_depth { o.flags.depth = usize(n) }
+            if c == opt_after_context || c == opt_context { o.flags.after = usize(n) }
+            if c == opt_before_context || c == opt_context { o.flags.before = usize(n) }
+        }
+        None => return Err(problem("expected a nonnegative integer, got ", s))
+    }
+    return Ok(())
+}
+
+func parse(argv: view[]Vec[u8]) -> Result[Args, i32] {
+    var flags: Flags = zero()
+    flags.limit = 4294967295usize
+    flags.depth = 4294967295usize
+    flags.parents = true
+    flags.number = io.is_terminal(io.Stream.Stdout)
+    flags.heading = flags.number
+    flags.color = flags.number
+    o := Args {
+        flags: flags,
+        replacement: str.String.new(),
+        patterns: Vec[str.String].new(),
+        paths: Vec[str.String].new(),
+        globs: Vec[str.String].new(),
+        types: Vec[str.String].new(),
+        excludes: Vec[str.String].new(),
+    }
+    i := 1usize
+    positional := false
+    explicit := false
+    while i < len(argv) {
+        arg := str.String.from(argv[i].as_view())
+        with a := arg.as_view() {
+            i = i + 1usize
+            if positional || len(a) < 2usize || a[0usize] != 45u8 {
+                o.paths.push(str.String.from(a))
+            } else if str.equal(a, "--") {
+                positional = true
+            } else {
+                j := 1usize
+                long := a[1usize] == 45u8
+                while j < len(a) {
+                    c := a[j]
+                    j = j + 1usize
+                    attached := false
+                    if long {
+                        end := len(a)
+                        match str.find_byte(a[2usize:len(a)], 61u8) {
+                            Some(k) => { end = 2usize + k; attached = true }
+                            None => { }
+                        }
+                        c = long_code(a[2usize:end])
+                        j = len(a)
+                        if attached { j = end + 1usize }
+                    } else {
+                        attached = j < len(a)
+                        if c >= 128u8 { c = 0u8 }
+                    }
+                    if takes_value(c) {
+                        if c == opt_regexp || c == opt_file { explicit = true }
+                        if attached { value(o, c, a[j:len(a)])? } else {
+                            if i == len(argv) { return Err(problem("missing value for ", a)) }
+                            value(o, c, argv[i].as_view())?
+                            i = i + 1usize
+                        }
+                        break
+                    }
+                    if long && attached { return Err(problem("unexpected value for ", a)) }
+                    match toggle(o.flags, c) {
+                        Ok(u) => { }
+                        Err(status) => {
+                            if status == 0i32 { return Err(status) }
+                            return Err(problem("unknown option: ", a))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if o.flags.mode != files && !explicit {
+        if o.paths.len() == 0usize { return Err(problem("expected a pattern. Try ", "krg --help")) }
+        o.patterns.push(o.paths.get(0usize).clone())
+        o.paths.remove_prefix(1usize)
+    }
+    if o.flags.events {
+        if o.flags.mode != lines || o.flags.subst {
+            return Err(problem("--json cannot be combined with ", "counts, file lists or --replace"))
+        }
+        o.flags.jobs = 1usize
+        o.flags.heading = false
+        o.flags.color = false
+        o.flags.only = false
+    }
+    if o.flags.jobs == 0usize {
+        o.flags.jobs = thread.available_parallelism()
+        if o.flags.jobs > 12usize { o.flags.jobs = 12usize }
+    }
+    if o.flags.sorted || o.flags.quiet { o.flags.jobs = 1usize }
+    if o.flags.only && o.flags.mode == count { o.flags.mode = occurrences }
+    return Ok(o)
+}
+func type_glob(s: view[]u8) -> str.String {
+    if str.equal(s, "kern") { return str.String.from("*.kern") }
+    if str.equal(s, "go") { return str.String.from("*.go") }
+    if str.equal(s, "rust") { return str.String.from("*.rs") }
+    if str.equal(s, "py") { return str.String.from("*.{py,pyi,pyw}") }
+    if str.equal(s, "js") { return str.String.from("*.{js,mjs,cjs,jsx}") }
+    if str.equal(s, "ts") { return str.String.from("*.{ts,tsx,mts,cts}") }
+    if str.equal(s, "c") { return str.String.from("*.{c,h}") }
+    if str.equal(s, "cpp") { return str.String.from("*.{cpp,cc,cxx,h,hpp,hh,hxx}") }
+    if str.equal(s, "java") { return str.String.from("*.java") }
+    if str.equal(s, "swift") { return str.String.from("*.swift") }
+    if str.equal(s, "json") { return str.String.from("*.{json,jsonl}") }
+    if str.equal(s, "md") { return str.String.from("*.{md,markdown,mdx}") }
+    if str.equal(s, "txt") { return str.String.from("*.txt") }
+    if str.equal(s, "html") { return str.String.from("*.{html,htm}") }
+    if str.equal(s, "css") { return str.String.from("*.css") }
+    if str.equal(s, "sh") { return str.String.from("*.{sh,zsh,bash}") }
+    if str.equal(s, "toml") { return str.String.from("*.toml") }
+    if str.equal(s, "yaml") { return str.String.from("*.{yaml,yml}") }
+    if str.equal(s, "xml") { return str.String.from("*.xml") }
+    if str.equal(s, "sql") { return str.String.from("*.sql") }
+    if str.equal(s, "rb") { return str.String.from("*.rb") }
+    if str.equal(s, "zig") { return str.String.from("*.zig") }
+    return str.String.new()
+}
+
+func list_types() {
+    print_str("kern: *.kern\n")
+    print_str("go: *.go\n")
+    print_str("rust: *.rs\n")
+    print_str("py: *.{py,pyi,pyw}\n")
+    print_str("js: *.{js,mjs,cjs,jsx}\n")
+    print_str("ts: *.{ts,tsx,mts,cts}\n")
+    print_str("c: *.{c,h}\n")
+    print_str("cpp: *.{cpp,cc,cxx,h,hpp,hh,hxx}\n")
+    print_str("java: *.java\n")
+    print_str("swift: *.swift\n")
+    print_str("json: *.{json,jsonl}\n")
+    print_str("md: *.{md,markdown,mdx}\n")
+    print_str("txt: *.txt\n")
+    print_str("html: *.{html,htm}\n")
+    print_str("css: *.css\n")
+    print_str("sh: *.{sh,zsh,bash}\n")
+    print_str("toml: *.toml\n")
+    print_str("yaml: *.{yaml,yml}\n")
+    print_str("xml: *.xml\n")
+    print_str("sql: *.sql\n")
+    print_str("rb: *.rb\n")
+    print_str("zig: *.zig\n")
+}

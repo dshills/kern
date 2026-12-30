@@ -1,0 +1,139 @@
+module krg
+import "std/str"
+import "std/json"
+
+// Newline-delimited search events. Offsets always refer to the input,
+// including when non-UTF-8 bytes have to be represented with base64.
+struct Totals {
+    searches: usize
+    positive: usize
+    scanned: usize
+    printed: usize
+    selected: usize
+    matches: usize
+    nanos: u64
+}
+
+func digit64(dst: edit[str.String], n: u32) {
+    with alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" {
+        dst.push(alphabet[usize(n & 63u32)])
+    }
+}
+
+func bytes_json(dst: edit[str.String], s: view[]u8) {
+    if str.utf8_valid(s) {
+        dst.push_str("{\"text\":")
+        json.write_string(s, dst)
+        dst.push(125u8)
+        return
+    }
+    dst.push_str("{\"bytes\":\"")
+    i := 0usize
+    while i < len(s) {
+        bits := u32(s[i]) << 16u32
+        if i + 1usize < len(s) { bits = bits | (u32(s[i + 1usize]) << 8u32) }
+        if i + 2usize < len(s) { bits = bits | u32(s[i + 2usize]) }
+        digit64(dst, bits >> 18u32)
+        digit64(dst, bits >> 12u32)
+        if i + 1usize < len(s) { digit64(dst, bits >> 6u32) } else { dst.push(61u8) }
+        if i + 2usize < len(s) { digit64(dst, bits) } else { dst.push(61u8) }
+        i = i + 3usize
+    }
+    dst.push_str("\"}")
+}
+
+func event(dst: edit[str.String], kind: view[]u8, path: view[]u8) {
+    dst.push_str("{\"type\":\"")
+    dst.push_str(kind)
+    dst.push_str("\",\"data\":{\"path\":")
+    bytes_json(dst, path)
+}
+
+func begin_line(dst: edit[str.String], path: view[]u8, line: view[]u8, n: usize, offset: usize, newline: bool, context: bool) {
+    if context { event(dst, "context", path) } else { event(dst, "match", path) }
+    dst.push_str(",\"lines\":")
+    if newline {
+        raw := str.String.from(line)
+        raw.push(10u8)
+        bytes_json(dst, raw.as_view())
+    } else { bytes_json(dst, line) }
+    dst.push_str(",\"line_number\":")
+    dst.push_u64(u64(n))
+    dst.push_str(",\"absolute_offset\":")
+    dst.push_u64(u64(offset))
+    dst.push_str(",\"submatches\":[")
+}
+
+func submatch(dst: edit[str.String], line: view[]u8, hit: Hit, comma: bool) {
+    if comma { dst.push(44u8) }
+    dst.push_str("{\"match\":")
+    bytes_json(dst, line[hit.start:hit.end])
+    dst.push_str(",\"start\":")
+    dst.push_u64(u64(hit.start))
+    dst.push_str(",\"end\":")
+    dst.push_u64(u64(hit.end))
+    dst.push(125u8)
+}
+
+func elapsed_json(dst: edit[str.String], ns: u64) {
+    dst.push_str("{\"secs\":")
+    dst.push_u64(ns / 1000000000u64)
+    dst.push_str(",\"nanos\":")
+    dst.push_u64(ns % 1000000000u64)
+    dst.push_str(",\"human\":\"")
+    dst.push_u64(ns / 1000000000u64)
+    dst.push(46u8)
+    dst.push_padded(ns % 1000000000u64 / 1000u64, 6usize, 48u8)
+    dst.push_str("s\"}")
+}
+
+func stats_json(dst: edit[str.String], t: Totals) {
+    dst.push_str(",\"stats\":{\"elapsed\":")
+    elapsed_json(dst, t.nanos)
+    dst.push_str(",\"searches\":")
+    dst.push_u64(u64(t.searches))
+    dst.push_str(",\"searches_with_match\":")
+    dst.push_u64(u64(t.positive))
+    dst.push_str(",\"bytes_searched\":")
+    dst.push_u64(u64(t.scanned))
+    dst.push_str(",\"bytes_printed\":")
+    dst.push_u64(u64(t.printed))
+    dst.push_str(",\"matched_lines\":")
+    dst.push_u64(u64(t.selected))
+    dst.push_str(",\"matches\":")
+    dst.push_u64(u64(t.matches))
+    dst.push_str("}}}\n")
+}
+
+func end_file(pg: edit[Page], path: view[]u8, report: view[Mutex[Report]]) {
+    var t: Totals = zero()
+    t.searches = 1usize
+    t.scanned = pg.scanned
+    t.printed = pg.sent + pg.buf.len()
+    t.selected = pg.hits
+    t.matches = pg.matches
+    t.nanos = now_ns() - pg.start
+    if pg.printed {
+        t.positive = 1usize
+        event(pg.buf, "end", path)
+        pg.buf.push_str(",\"binary_offset\":")
+        if pg.binary { pg.buf.push_u64(u64(pg.binary_at)) } else { pg.buf.push_str("null") }
+        stats_json(pg.buf, t)
+    }
+    with r := report.lock() {
+        r.totals.searches = r.totals.searches + 1usize
+        r.totals.positive = r.totals.positive + t.positive
+        r.totals.scanned = r.totals.scanned + t.scanned
+        r.totals.printed = r.totals.printed + t.printed
+        r.totals.selected = r.totals.selected + t.selected
+        r.totals.matches = r.totals.matches + t.matches
+        r.totals.nanos = r.totals.nanos + t.nanos
+    }
+}
+
+func summary_json(report: view[Mutex[Report]], start: u64) {
+    dst := str.String.from("{\"type\":\"summary\",\"data\":{\"elapsed_total\":")
+    elapsed_json(dst, now_ns() - start)
+    with r := report.lock() { stats_json(dst, r.totals) }
+    ok := send(report, dst.as_view(), false, false)
+}
