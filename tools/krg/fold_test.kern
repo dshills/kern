@@ -17,7 +17,7 @@ func check_folded(s: view[]u8, needle: view[]u8) {
         if i == len(needle) { break }
         expected = expected + 1usize
     }
-    match find_folded(s, needle) {
+    match find_literal(s, needle, true) {
         Some(at) => expect(expected + len(needle) <= len(s) && at == expected)
         None => expect(expected + len(needle) > len(s))
     }
@@ -40,7 +40,7 @@ func test_folded_offsets() {
 func test_folded_byte_aliases() {
     // Pairs differing only by 0x20 include punctuation and non-ASCII.
     // A failed first candidate must leave later candidates in the word.
-    var s: [10]u8 = zero()
+    var s: [40]u8 = zero()
     for i in 0usize..256usize {
         b := u8(i)
         s[0usize] = b ^ 32u8

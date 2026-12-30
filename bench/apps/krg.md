@@ -2,10 +2,39 @@
 
 [krg 0.1](../../tools/krg/) and [ripgrep 16.0.0](https://github.com/BurntSushi/ripgrep)
 searched the same generated logs and the same Kern source snapshot.
-The closest result was a count of a very common literal. The biggest gap
-was a regex selecting fewer than 1% of log lines.
+The final build had a lower median on five of twelve tasks, including both
+eight-worker repository searches. The full-line regex remains the largest
+gap at 2.39 times the Rust median.
 
-## Median wall time
+## Results after each change
+
+Median wall times in milliseconds. Each Kern column includes the preceding
+changes. The last column is the paired Rust measurement from phase 4.
+[All four comparisons](#optimization-runs) include their own Rust samples.
+
+| Task | Original | 1 Prefix | 2 ASCII | 3 Walk | 4 Final | Rust |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Small log, numbered lines | 4.96 | 5.23 | 5.12 | 4.93 | 4.20 | 4.74 |
+| Rare literal | 23.99 | 24.17 | 23.89 | 23.49 | 9.94 | 9.01 |
+| Missing literal | 10.33 | 10.63 | 10.57 | 10.34 | 9.49 | 8.86 |
+| Common literal | 36.07 | 36.90 | 37.47 | 36.06 | 35.48 | 34.87 |
+| Ignore ASCII case | 84.99 | 84.93 | 15.63 | 15.57 | 10.91 | 13.09 |
+| Sparse regex | 82.00 | 26.75 | 25.90 | 25.83 | 11.68 | 9.68 |
+| Full-line regex | 24.45 | 24.47 | 23.21 | 23.48 | 23.75 | 9.93 |
+| List files | 25.77 | 27.77 | 25.28 | 12.26 | 12.23 | 12.94 |
+| Literal, 1 worker | 43.15 | 51.88 | 42.96 | 43.19 | 40.65 | 34.20 |
+| Literal, 8 workers | 34.96 | 39.54 | 35.19 | 21.30 | 21.33 | 23.45 |
+| Regex, 1 worker | 45.85 | 49.44 | 44.79 | 44.58 | 42.47 | 34.28 |
+| Regex, 8 workers | 35.42 | 38.14 | 35.97 | 20.89 | 20.87 | 24.33 |
+
+The 51.6 MB log contains 14,160 timeouts. Searching for these lines with
+ASCII case folding was 7.8× faster than in the original build.
+The sparse regex was 7.0× faster. Both benefit from reducing how
+often a whole line reaches the regex engine. The full-line expression
+requires matching every row, so these filters offer little help there.
+The next place to profile is the regex engine on dense matches.
+
+## Original baseline at `dc3579a`
 
 Each ratio divides Kern time by Rust time. A ratio of 2 means `krg` took
 twice as long. Results count selected lines, or paths for `--files`.
@@ -27,7 +56,7 @@ twice as long. Results count selected lines, or paths for `--files`.
 
 [Raw timings, arguments, output digests and tool versions](krg-m4-pro.json)
 
-## What to investigate
+## Observations from the original baseline
 
 Three searches select the same 14,160 rows in the large log. Switching
 from `timeout` to the case-insensitive version or the regex more than
@@ -38,8 +67,8 @@ simple regexes, then run the existing matcher on candidate lines. Profiling
 would help separate the cost of finding candidates from matching them.
 
 With eight workers, the recursive regex took 23% less time in Kern and
-32% less in ripgrep than with one worker. Kern parallelizes file searches
-but walks directories serially, including for `--files`. File listing alone
+32% less in ripgrep than with one worker. The original Kern build parallelized file searches
+but walked directories serially, including for `--files`. File listing alone
 costs nearly 26 ms here. Listing and searching do different work, so their
 times cannot be subtracted to isolate matching cost.
 
@@ -92,3 +121,9 @@ count. The raw files include a fresh ripgrep run for every comparison.
    took 21.30 and 20.89 ms, versus 23.60 and 23.81 ms for Rust. The serial
    searches remained slower than Rust. This phase shares directory jobs
    and file jobs on the same bounded queue.
+4. [Batched literal scanning](krg-phases/4-literal.json) reduced the sparse
+   literal median from 23.49 to 9.94 ms. Rust took 9.01 ms. Exact and
+   case-insensitive searches now share a filter that checks two positions
+   of the prefix at 32 possible starting offsets. It also batches NUL
+   detection and waits for two nearby candidates before switching a block
+   to line-by-line scanning.

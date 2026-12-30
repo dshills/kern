@@ -1,0 +1,105 @@
+module krg
+import "std/str"
+
+func ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b | 32u8 }
+    return b
+}
+
+func folded_at(s: view[]u8, needle: view[]u8, at: usize) -> bool {
+    for i in 0usize..len(needle) {
+        if ascii_lower(s[at + i]) != ascii_lower(needle[i]) { return false }
+    }
+    return true
+}
+
+// A zero byte sets its high bit here. A borrow may also flag the
+// following lane, so always verify a candidate against the full needle.
+func zero_lanes(d: u64) -> u64 {
+    high := 9259542123273814144u64
+    return wrapping_sub(d, 72340172838076673u64) & (d ^ high) & high
+}
+
+func pair_mask(head: u64, tail: u64, a: u64, b: u64, mask: u64) -> u64 {
+    return zero_lanes(((head ^ a) | (tail ^ b)) & mask)
+}
+
+// Search long byte streams in four-word batches. Once a candidate
+// batch appears, let the standard routine locate the first matching lane.
+func find_bulk_byte(s: view[]u8, byte: u8) -> Option[usize] {
+    i := 0usize
+    key := wrapping_mul(u64(byte), 72340172838076673u64)
+    while i + 32usize <= len(s) {
+        w := zero_lanes(load_le[u64](s, i) ^ key)
+        x := zero_lanes(load_le[u64](s, i + 8usize) ^ key)
+        y := zero_lanes(load_le[u64](s, i + 16usize) ^ key)
+        z := zero_lanes(load_le[u64](s, i + 24usize) ^ key)
+        if (w | x | y | z) != 0u64 { break }
+        i = i + 32usize
+    }
+    match str.find_byte(s[i:len(s)], byte) {
+        Some(k) => return Some(i + k)
+        None => return None
+    }
+}
+
+// Check 32 candidate starts at once. Probe the first byte and, if
+// possible, the last byte that differs from it. Folding ignores bit 5
+// during filtering only. The full check handles punctuation and high bytes.
+func find_literal(s: view[]u8, needle: view[]u8, folded: bool) -> Option[usize] {
+    m := len(needle)
+    if m == 0usize { return Some(0usize) }
+    if m > len(s) { return None }
+    last := len(s) - m
+    i := 0usize
+    ones := 72340172838076673u64
+    mask := 255u64 * ones
+    if folded {
+        mask = 223u64 * ones
+    } else {
+        if m == 1usize { return find_bulk_byte(s, needle[0usize]) }
+        match find_bulk_byte(s, needle[0usize]) {
+            None => return None
+            Some(start) => i = start
+        }
+        if i > last { return None }
+    }
+    j := m - 1usize
+    while j > 1usize && ascii_lower(needle[j]) == ascii_lower(needle[0usize]) { j = j - 1usize }
+    a := u64(needle[0usize]) * ones
+    b := u64(needle[j]) * ones
+    // Guard the two loads separately for the bounds prover. The second
+    // probe can precede the end of the needle, so check last before use.
+    while i + 32usize <= len(s) && i + j + 32usize <= len(s) {
+        w := pair_mask(load_le[u64](s, i), load_le[u64](s, i + j), a, b, mask)
+        x := pair_mask(load_le[u64](s, i + 8usize), load_le[u64](s, i + j + 8usize), a, b, mask)
+        y := pair_mask(load_le[u64](s, i + 16usize), load_le[u64](s, i + j + 16usize), a, b, mask)
+        z := pair_mask(load_le[u64](s, i + 24usize), load_le[u64](s, i + j + 24usize), a, b, mask)
+        if (w | x | y | z) == 0u64 { i = i + 32usize; continue }
+        hits := w
+        if hits == 0u64 { hits = x; i = i + 8usize }
+        if hits == 0u64 { hits = y; i = i + 8usize }
+        if hits == 0u64 { hits = z; i = i + 8usize }
+        while hits != 0u64 {
+            start := i + usize(count_trailing_zeros(hits) >> 3u32)
+            if start > last { return None }
+            if folded {
+                if folded_at(s, needle, start) { return Some(start) }
+            } else if str.equal(s[start:start + m], needle) { return Some(start) }
+            hits = hits & (hits - 1u64)
+        }
+        // Rescan subsequent words if this one had only false positives.
+        i = i + 8usize
+    }
+    if folded {
+        while i <= last {
+            if folded_at(s, needle, i) { return Some(i) }
+            i = i + 1usize
+        }
+        return None
+    }
+    match str.find(s[i:len(s)], needle) {
+        Some(k) => return Some(i + k)
+        None => return None
+    }
+}

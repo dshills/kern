@@ -1,0 +1,61 @@
+module krg
+import "std/str"
+
+func check_literal(s: view[]u8, needle: view[]u8) {
+    expected := str.find(s, needle)
+    match find_literal(s, needle, false) {
+        Some(k) => {
+            match expected {
+                Some(ref) => expect(k == ref)
+                None => expect(false)
+            }
+        }
+        None => {
+            match expected {
+                Some(ref) => expect(false)
+                None => { }
+            }
+        }
+    }
+}
+
+func test_literal_lanes() {
+    // The decoy has the correct two probe bytes and the wrong middle.
+    // Move a real match through each lane and across two batch boundaries.
+    s := Vec[u8].new()
+    for i in 0usize..65usize {
+        s.clear()
+        s.extend("tzzzzut")
+        s.resize(i + 7usize, 116u8)
+        s.extend("timeout")
+        check_literal(s.as_view(), "timeout")
+        s.resize(120usize, 116u8)
+        check_literal(s.as_view(), "timeout")
+        check_folded(s.as_view(), "TiMeOuT")
+        check_literal(s.as_view(), "i")
+    }
+}
+
+func test_literal_edges() {
+    s := Vec[u8].new()
+    s.resize(64usize, 97u8)
+    check_literal(s.as_view(), "")
+    check_literal(s.as_view(), "a")
+    check_literal(s.as_view(), "b")
+    check_literal(s.as_view(), "aa")
+    check_literal(s.as_view(), "aabaaa")
+    check_literal(s.as_view(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    s.push(98u8)
+    s.resize(160usize, 97u8)
+    check_literal(s.as_view(), "aabaaa")
+    check_literal(s.as_view(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    s.clear()
+    // Zero-byte detection can set extra bits on adjacent 0x01 lanes.
+    raw := [0u8, 1u8, 255u8, 254u8, 0u8, 1u8, 255u8, 254u8]
+    for i in 0usize..9usize { s.extend(raw) }
+    present := [0u8, 9u8, 255u8]
+    absent := [0u8, 255u8]
+    s.extend(present)
+    check_literal(s.as_view(), present)
+    check_literal(s.as_view(), absent)
+}
