@@ -253,8 +253,12 @@ impl Typing {
         } else if k == syntax.N_SHORT || k == syntax.N_VAR || k == syntax.N_ASSIGN {
             init := b
             slot := fn.Slots.len()
+            target := a
             if k == syntax.N_ASSIGN {
-                if f.ast.kind(a) == syntax.N_IDENT { slot = fn.find(self.id(a)) }
+                // A grouped local can be uninitialized or moved. It needs
+                // the same store and liveness update as a bare identifier.
+                target = ungroup(f, a)
+                if f.ast.kind(target) == syntax.N_IDENT { slot = fn.find(self.id(target)) }
             } else {
                 if k == syntax.N_SHORT { init = a }
                 actual := self.concrete(n, ctx)
@@ -269,12 +273,9 @@ impl Typing {
                     fn.effect(ir.Store, slot, value, 0usize, at)
                     fn.live(slot, true)
                 } else {
-                    target := a
-                    while f.ast.kind(target) == syntax.N_PAREN { target = f.ast.child(target, 0usize) }
                     root := target
                     if f.ast.kind(target) == syntax.N_FIELDX {
-                        root = f.ast.child(target, 0usize)
-                        while f.ast.kind(root) == syntax.N_PAREN { root = f.ast.child(root, 0usize) }
+                        root = ungroup(f, f.ast.child(target, 0usize))
                     }
                     if f.ast.kind(root) == syntax.N_IDENT {
                         dst := fn.find(self.id(root))

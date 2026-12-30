@@ -293,6 +293,36 @@ func f() -> u64 { return step }
 	}
 }
 
+func TestSelfhostDevCaptureEdits(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	dev := nativeDev(t, dir, "--stdio", "main.kern")
+	const prefix = "module app\nfunc run(fn: closure()) { fn() }\nfunc f(c: bool) { v := Vec[u8].new(); "
+	const suffix = "run(|| { v = Vec[u8].new() }) }\n"
+	for _, tc := range []struct {
+		body, function string
+		code           diag.Code
+	}{
+		{"", "", ""},
+		{"drop(v); ", "app.f", "OWN_USE_AFTER_MOVE"},
+		{"if c { drop(v) } else { return }; ", "app.f", "OWN_USE_AFTER_MOVE"},
+		{"drop(v); v = Vec[u8].new(); ", "app.f", ""},
+		{"while true { drop(v); break }; ", "app.f", "OWN_USE_AFTER_MOVE"},
+		{"", "app.f", ""},
+	} {
+		write("main.kern", prefix+tc.body+suffix)
+		status := 0
+		if tc.code != "" {
+			status = 2
+		}
+		got := dev("check")
+		want := clean(status, &diag.CheckResult{}, "check", "main.kern")
+		if got.OK != (status == 0) || got.Result == nil || got.Result.Function != tc.function ||
+			!reflect.DeepEqual(got.Diagnostics, want) || (tc.code != "" && (len(want) != 1 || want[0].Code != tc.code)) {
+			t.Fatalf("%q: result %+v diagnostics %+v, clean %+v", tc.body, got.Result, got.Diagnostics, want)
+		}
+	}
+}
+
 func TestSelfhostDevWorkerEdits(t *testing.T) {
 	dir, write, clean := selfhostJSONProject(t)
 	dev := nativeDev(t, dir, "--stdio", "main.kern")

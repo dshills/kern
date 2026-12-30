@@ -172,15 +172,47 @@ impl Typing {
         }
     }
 
+    // Capturing borrows a whole binding before the callee runs. A write
+    // in the callback cannot initialize the caller's storage, even when
+    // it precedes every read in the body.
+    func check_captures(view self, f: view[Unit], inner: edit[Flow], live: view[]Borrow, errors: edit[Diagnostics]) {
+        for capture in live {
+            at := inner.find(capture.id)
+            if at == inner.slots.len() { continue }
+            state := inner.slots.as_view()[at].state
+            if state == LIVE { continue }
+            sym := self.symbols.as_view()[capture.id]
+            if state == MOVED {
+                f.variable_error(capture.expr, sym.node, "OWN_USE_AFTER_MOVE", "is captured after being moved", errors)
+            } else {
+                f.variable_error(capture.expr, sym.node, "INIT_UNINITIALIZED_READ", "must be fully initialized before capture", errors)
+            }
+            // Check the callback independently with initialized borrows.
+            // Only this fork changes. The caller still owns its prior state.
+            inner.set_whole(at, LIVE)
+        }
+    }
+
     func flow_closure(edit self, f: view[Unit], n: usize, mark: usize, argument: bool, st: edit[Flow], errors: edit[Diagnostics]) {
         // call_borrows checks the capture modes against sibling arguments.
         // A freeze inside the body is local to that invocation. Keep the
         // enclosing scope's borrows, including those of surrounding calls.
-        inner := st.fork()
-        inner.active.resize(mark, zero[Holding]())
         live := Vec[Borrow].new()
         self.captures(f, n, n, 0usize, live, errors)
         if st.loans.len() != 0usize { self.worker_captures(f, st, n, live.as_view(), errors) }
+        if errors.len() != 0usize { return }
+        inner := st.fork()
+        inner.active.resize(mark, zero[Holding]())
+        for capture in live.as_view() {
+            if self.overlaps_active(f, st, capture.id, self.symbols.as_view()[capture.id].source, capture.mutable, mark) {
+                f.error(n, "ACC_CONFLICT", "closure captures a borrowed place", errors)
+                // The call is invalid. Check the callback in isolation so
+                // its first use does not repeat the caller's conflict.
+                inner.active.clear()
+                break
+            }
+        }
+        self.check_captures(f, inner, live.as_view(), errors)
         if argument {
             // Later arguments execute while the closure holds its captures.
             for capture in live.as_view() {
@@ -195,13 +227,15 @@ impl Typing {
             with s := inner.slots.at(i) { s.borrowed = true; s.output = false }
             i = i + 1usize
         }
-        self.flow_params(f, f.ast.child(n, 0usize), inner, errors)
+        body_errors := new_diagnostics()
+        self.flow_params(f, f.ast.child(n, 0usize), inner, body_errors)
         jumps := Vec[LoopExit].new()
         previous := self.return_type
         self.return_type = self.shape(self.fact(n)).b
-        self.flow_expr(f, f.ast.child(n, 1usize), VALUE, inner, errors)
-        self.flow_statement(f, f.ast.child(n, 2usize), inner, jumps, errors)
+        self.flow_expr(f, f.ast.child(n, 1usize), VALUE, inner, body_errors)
+        self.flow_statement(f, f.ast.child(n, 2usize), inner, jumps, body_errors)
         self.return_type = previous
+        errors.append_all(body_errors)
         // A callback may return from one arm and fall through another.
         // Only workers in a scope already live at the call can survive it.
         if !inner.dead { self.callback_exits.extend(inner.loans.as_view()) }

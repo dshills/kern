@@ -60,6 +60,9 @@ accepted it. Agreement alone would have missed the bug.
 | Shared copies | The Go lowerer omitted the type argument to the clone intrinsic. Native code loaded the handle without retaining it. The interpreter retained it. | Check for exactly one `kern_shared_clone` call on a nested shared field in both modes and check the payload after dropping the original. |
 | Constant storage | A swap could modify a projected element of a read-only table even though an ordinary write was rejected. | Validate the same operations on immutable and thread-local arrays. Reject cycles, missing roots and roots of the wrong type. |
 | Provider captures | A closure can depend on a provider solely through a nested call. | Keep the implicit argument through two nested closures. Two providers with identical layouts must still dispatch to distinct implementations. |
+| Capture state | A callback that wrote first could capture an uninitialized or moved local. A destructor could lend a field and simultaneously capture `self`. | Check the whole binding at argument evaluation, including partial outputs and nested callbacks. Report an independent invalid `out` call inside the callback. |
+| Replacing a capture | The Go checker scheduled a drop of the borrowed callback parameter, which failed IR validation. | Destroy the prior owner through the borrow. Verify the exact destructor order after a move, restoration, replacement and scope exit. |
+| Parenthesized assignment | Assigning to `(x)` after a move or before the first initialization failed IR validation. | Recognize a grouped local before choosing between a local store and a write through a borrow. Verify the trace `123!4` with both forms in one program. |
 | Trap reports | Both compilers reported `traps: true` and no listed kinds for `trap_kind(stack)`. Kern counted overflow on one-byte loads and stores. | Derive the flag from listed kinds. Check single-byte and wider operations separately. |
 | Output cleanup | Effects included a destructor on a first write and a whole-record destructor on partial failure. | Track initialized fields across branches, replacements, forwarding and error returns. Check actual destructor order on both paths. |
 | Test integration | Three bootstrap examples lacked fixture expectations. | The ordinary execution harness checks their output, including the order in which queued jobs are destroyed. |
@@ -88,7 +91,15 @@ accepted it. Agreement alone would have missed the bug.
   All 515 hosted acceptance fixtures type-check with no deferred
   expressions. The hosted comparison checks Wasm-only rejections as
   ordinary hosted source and excludes freestanding-only rejections.
-- The [native tests](../../tests/selfhost_ir_test.go) compare 189 programs
+- A separate replay of 133 closure programs on macOS arm64 and Linux
+  x86-64 matched the Go driver on acceptance and every diagnostic code
+  and byte range in debug and release. The comparison excluded message
+  text and suggestions. Seven executable cases per compiler, host and
+  mode checked destructor order for locals, nested calls, parameters
+  and parenthesized stores. The [capture tests](../../tests/selfhost_types_test.go)
+  preserve representative cases, including replacement after a move
+  and conflicts with a destructor receiver.
+- The [native tests](../../tests/selfhost_ir_test.go) compare 192 programs
   against the interpreter. A separate pass executes all 183 runtime
   fixtures at both optimization levels. The inventory includes three
   multi-file projects. Future additions to `tests/run` are discovered

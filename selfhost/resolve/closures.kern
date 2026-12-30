@@ -151,7 +151,8 @@ impl Typing {
             id = sym.origin
             sym = self.symbols.as_view()[id]
         }
-        if k != syntax.N_CAPREF && k != syntax.N_PBIND && k != syntax.N_SHORT && k != syntax.N_VAR && k != syntax.N_PARAM && k != syntax.N_NAME && k != syntax.N_FOR { return }
+        if k != syntax.N_CAPREF && k != syntax.N_PBIND && k != syntax.N_SHORT && k != syntax.N_VAR && k != syntax.N_PARAM &&
+            k != syntax.N_NAME && k != syntax.N_FOR && k != syntax.N_DESTRUCTOR { return }
         // An alias introduced inside the closure can still edit a captured
         // place. Copy bindings that are snapshots end the chain.
         while f.ast.name_start(sym.node) >= f.ast.start(literal) {
@@ -159,10 +160,11 @@ impl Typing {
             if id == 0usize { return }
             sym = self.symbols.as_view()[id]
         }
-        if f.ast.kind(n) == syntax.N_MOVE || f.ast.kind(n) == syntax.N_DROP || (mode == 3usize && !self.holds_closure(sym.ty) && !self.has_marker(sym.ty, COPY_BOUND)) {
+        consumed := f.ast.kind(n) == syntax.N_MOVE || f.ast.kind(n) == syntax.N_DROP
+        if consumed || (mode == 3usize && !self.holds_closure(sym.ty) && !self.has_marker(sym.ty, COPY_BOUND)) {
             f.error(n, "OWN_PARTIAL_MOVE", "cannot consume a captured variable", errors)
         }
-        mutable := mode == 2usize || mode == 4usize
+        mutable := consumed || mode == 2usize || mode == 4usize
         if mutable && sym.kind == syntax.N_PARAM && sym.convention < 2usize {
             f.error(n, "ACC_PERMISSION_ESCALATION", "closure edits a view", errors)
         }

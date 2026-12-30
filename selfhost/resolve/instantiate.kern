@@ -167,6 +167,9 @@ impl Typing {
             x := f.ast.child(arg, 0usize)
             if (param.key == 4usize) != f.ast.flagged(arg, syntax.F_VIEW) {
                 f.error(arg, "TYPE_MISMATCH", "out argument convention", errors)
+            } else if param.key == 4usize && (f.ast.kind(x) != syntax.N_IDENT ||
+                (self.symbol(x).kind == syntax.N_PARAM && self.symbol(x).convention != 4usize)) {
+                f.error(arg, "PLACE_REQUIRED", "out requires an uninitialized local or out parameter", errors)
             }
             pattern := self.value(param.a)
             guide := self.substitute(pattern, subst)

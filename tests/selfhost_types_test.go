@@ -596,6 +596,36 @@ func f() { n := apply(3u64, |a| a + 1); b := apply(true, |a| !a) }`, "",
 	t.Run("mutable closure local", func(t *testing.T) {
 		check(t, runClosure+`func f() { run(|| { v := Box[u64].new(1u64); drop(v) }) }`, "", "v : Box[u64]\n")
 	})
+	t.Run("closure capture state", func(t *testing.T) {
+		const prefix = runClosure + `struct P { a: u8; b: u8 }
+func alias(x: edit[u8]) -> edit[u8] { return x }
+func store(x: edit[u8], fn: closure()) { fn() }
+func send(x: u8, fn: closure()) { fn() }
+func fill(x: out u8) { x = 1 }
+`
+		for _, tc := range []struct{ name, code, body string }{
+			{"first write", "INIT_UNINITIALIZED_READ", "func f() { var x: u8; run(|| { x = 1 }) }"},
+			{"unreachable use", "INIT_UNINITIALIZED_READ", "func f() { var x: u8; run(|| { return; y := x }) }"},
+			{"out first write", "INIT_UNINITIALIZED_READ", "func f(x: out u8) { run(|| { x = 1 }); x = 2 }"},
+			{"partial record", "INIT_UNINITIALIZED_READ", "func f(p: out P) { p.a = 1; run(|| { y := p.a }); p.b = 2 }"},
+			{"moved on live path", "OWN_USE_AFTER_MOVE", "func f(c: bool) { x := 1u8; if c { drop(x) } else { return }; run(|| { x = 2 }) }"},
+			{"moved before break", "OWN_USE_AFTER_MOVE", "func f() { x := 1u8; while true { drop(x); break }; run(|| { x = 2 }) }"},
+			{"prior argument", "OWN_USE_AFTER_MOVE", "func f() { x := 1u8; send(move x, || { x = 1 }) }"},
+			{"nested owner", "OWN_USE_AFTER_MOVE", "func f() { v := Vec[u8].new(); drop(v); run(|| { run(|| { v = Vec[u8].new() }) }) }"},
+			{"captured out call", "ACC_CONFLICT", "func f() { x := 1u8; run(|| { fill(out x) }) }"},
+			{"frozen parent", "ACC_CONFLICT", "func f(p: own P) { with a := alias(p.a) { run(|| { y := p.b }) } }"},
+			{"destructor argument", "ACC_CONFLICT", "impl P { destructor(edit self) { store(self.a, || { self.b = 2 }) } }"},
+			{"destructor freeze", "ACC_CONFLICT", "impl P { destructor(edit self) { with x := alias(self.a) { run(|| { self.b = 2 }) } } }"},
+			{"destructor edit", "", "impl P { destructor(edit self) { run(|| { self.a = 2 }) } }"},
+			{"initialized on live path", "", "func f(c: bool) { var x: u8; if c { x = 1 } else { return }; run(|| { x = 2 }) }"},
+			{"restored owner", "", "func f() { v := Vec[u8].new(); drop(v); v = Vec[u8].new(); run(|| { v.push(1u8) }) }"},
+			{"local out", "", "func f() { run(|| { var x: u8; fill(out x); run(|| { x = 2 }) }) }"},
+			{"shadowed local", "", "func f() { var x: u8; run(|| { x := 1u8; run(|| { x = 2 }) }) }"},
+			{"bound alias", "", "func f(p: own P) { with a := alias(p.a) { run(|| { a = 2 }) } }"},
+		} {
+			t.Run(tc.name, func(t *testing.T) { check(t, prefix+tc.body, tc.code) })
+		}
+	})
 	t.Run("spawn inferred result", func(t *testing.T) {
 		check(t, job+`func f() -> Result[u32, SpawnErr] {
     started := thread.spawn(job, 1)

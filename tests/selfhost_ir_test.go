@@ -89,6 +89,8 @@ func main() {
 		{"entry parameter", "IR_ENTRY", "func main(x: i32) -> i32 { return x }"},
 		{"stray break", "TYPE_MISMATCH", "func main() { break }"},
 		{"closure continue", "TYPE_MISMATCH", "func run(f: closure()) { f() }\nfunc main() { while true { run(|| { continue }) } }"},
+		{"closure moved capture", "OWN_USE_AFTER_MOVE", "func run(f: closure()) { f() }\nfunc main() { v := Vec[u8].new(); drop(v); run(|| { v = Vec[u8].new() }) }"},
+		{"closure uninitialized capture", "INIT_UNINITIALIZED_READ", "func run(f: closure()) { f() }\nfunc main() { var x: u8; run(|| { x = 1 }) }"},
 		{"fallthrough", "TYPE_MISMATCH", "func main() -> i32 { if false { return 1 } }"},
 		{"types first", "TYPE_MISMATCH", "func main() -> i32 { return true }"},
 		{"boolean ordering", "TYPE_MISMATCH", "func main() { print_bool(true < false) }"},
@@ -1690,6 +1692,30 @@ func main() {
     run(|it| { print_u64(n + it.id) })
     print_str("!")
 }`, "closure @demo."},
+			{"grouped local stores", `struct Item nocopy { id: u64 }
+impl Item { destructor(edit self) { print_u64(self.id) } }
+func run(f: closure()) { f() }
+func main() {
+    var it: Item
+    ((it)) = Item { id: 1u64 }
+    drop(it)
+    (it) = Item { id: 2u64 }
+    run(|| { (it) = Item { id: 3u64 } })
+    (it) = Item { id: 4u64 }
+    print_str("!")
+}`, "closure @demo."},
+			{"closure restored capture", `struct Item nocopy { id: u64 }
+func run(f: closure()) { f() }
+impl Item {
+    destructor(edit self) { run(|| { print_u64(self.id) }) }
+}
+func main() {
+    it := Item { id: 1u64 }
+    drop(it)
+    it = Item { id: 2u64 }
+    run(|| { it = Item { id: 3u64 } })
+    print_str("!")
+}`, "closure @demo."},
 			{"closure shadow and loop", `func apply(x: u64, f: closure(u64) -> u64) -> u64 { return f(x) }
 func main() {
     x := 20u64
@@ -2244,6 +2270,8 @@ func Read() -> u64 needs { Timer } { return Timer.Now() }
 					"closure nested slices":        "99",
 					"closure generic":              "42true",
 					"closure owned argument":       "52!",
+					"grouped local stores":         "123!4",
+					"closure restored capture":     "12!3",
 					"closure shadow and loop":      "38",
 					"closure stack":                "49995000",
 					"release pair":                 "8!.",

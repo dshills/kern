@@ -343,12 +343,14 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 			st.vars[root] = &varState{st: stInit}
 			return st
 		}
-		if (vs == nil || vs.st == stInit) && !resolve.IsCopy(root.Type) && (root.Kind == resolve.SymLocal || root.Kind == resolve.SymParam && root.Conv != ast.ConvView && root.Conv != ast.ConvEdit) {
-			f.c.info.Drops[s] = []*resolve.Symbol{root}
-		} else if root.Kind == resolve.SymAccess || root.Kind == resolve.SymParam && (root.Conv == ast.ConvView || root.Conv == ast.ConvEdit) {
-			// the whole value behind an access (an edit parameter, self, a
-			// with binding): it is initialized, and the store replaces it
+		// A callback receives a capture as an access, even when the
+		// enclosing function owns the local. Replace its referent without
+		// dropping the capture parameter itself.
+		_, captured := f.captureConv[root]
+		if captured || root.Kind == resolve.SymAccess || root.Kind == resolve.SymParam && (root.Conv == ast.ConvView || root.Conv == ast.ConvEdit) {
 			f.c.info.AssignDrop[s] = true
+		} else if (vs == nil || vs.st == stInit) && !resolve.IsCopy(root.Type) && (root.Kind == resolve.SymLocal || root.Kind == resolve.SymParam) {
+			f.c.info.Drops[s] = []*resolve.Symbol{root}
 		}
 	} else if vs != nil && vs.st != stInit {
 		// field assignment on uninitialized or moved storage

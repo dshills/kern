@@ -582,7 +582,12 @@ their bounds, receiver conventions, parameter types and results.
 
 A [closure](resolve/closures.kern) gets its parameter and result types
 from the call that accepts it. The checker follows nested captures by
-declaration ID. A closure can borrow a local for the duration of a call.
+declaration ID. A closure borrows a whole binding when the caller evaluates
+the closure argument. The binding must already be fully initialized and
+available, even if the callback immediately overwrites it. This includes
+the `self` binding of a destructor. Replacing a captured owner destroys
+the old value through the borrow. The caller owns the replacement.
+
 The capture stays live while the caller evaluates later arguments. Those
 arguments can read a shared capture, but cannot move it or edit it. A
 mutable capture also excludes reads. An edit to an aliased match payload
@@ -1431,11 +1436,11 @@ errors into temporary library copies to verify that failures reach the CLI.
 The scoped worker tests include 35 parent-access cases compared with Go
 and seven pairs of accepted and rejected lifetime examples.
 
-The [IR tests](../tests/selfhost_ir_test.go) compare 189 native programs
+The [IR tests](../tests/selfhost_ir_test.go) compare 192 native programs
 at `-O0` and `-O2` with the Go interpreter, including trap kinds, files and
 byte ranges. All 183 programs in the runtime corpus run against their
 expected output at both optimization levels, including all three multi-file
-projects. Both emitters must leave stdout empty on 38 inline rejection cases
+projects. Both emitters must leave stdout empty on 40 inline rejection cases
 and all 164 front-end rejection fixtures. The additional budget violation
 is enforced by `check` and `build` in debug. Release drops that library's
 unreferenced function. The budget tests also take function addresses

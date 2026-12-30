@@ -32,6 +32,10 @@ impl Typing {
             // has gone out of scope. Compare the original paths as well.
             if self.worker_conflict(f, st, self.storage_root(f, path), path, write) { return true }
         }
+        return self.overlaps_active(f, st, root, path, write, mark)
+    }
+
+    func overlaps_active(view self, f: view[Unit], st: view[Flow], root: usize, path: usize, write: bool, mark: usize) -> bool {
         i := 0usize
         while i < st.active.len() {
             held := st.active.as_view()[i]
@@ -64,7 +68,10 @@ impl Typing {
         x := f.ast.child(arg, 0usize)
         sym := self.symbol(x)
         at := st.find(self.id(x))
-        if f.ast.kind(x) != syntax.N_IDENT || at == st.slots.len() || st.slots.as_view()[at].borrowed || (sym.kind == syntax.N_PARAM && sym.convention != 4usize) {
+        // A captured local or out parameter is already initialized
+        // when the callback receives it. Other borrows are not out places.
+        captured := st.callback && (sym.kind == syntax.N_VAR || sym.kind == syntax.N_SHORT || sym.kind == syntax.N_PARAM)
+        if at == st.slots.len() || (st.slots.as_view()[at].borrowed && !captured) {
             f.error(arg, "PLACE_REQUIRED", "out requires an uninitialized local or out parameter", errors)
         } else if st.slots.as_view()[at].state == LIVE {
             f.error(arg, "ACC_CONFLICT", "out requires uninitialized storage", errors)
