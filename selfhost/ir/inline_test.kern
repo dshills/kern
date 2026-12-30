@@ -1,0 +1,59 @@
+module ir
+import "std/str"
+
+// An inlined owner crosses both a parameter boundary and a return join.
+// Only one arm forwards the input. The other drops it and returns a new box.
+func test_inline_owner_join() {
+    p := New()
+    p.Files.push(Source("caller.kern", "choose(x)"))
+    p.Files.push(Source("helper.kern", ""))
+    box := NewLayout(Heap, "Box", 1usize, true)
+    box.Fields.push(U64)
+    box.ABI = box.measure(p.Layouts)
+    p.Layouts.push(box)
+
+    at := zero[Span]()
+    call_at := Span { Start: 0usize, End: 9usize }
+    caller := NewFunction(str.String.from("demo.main"), 0usize, U64, 0usize)
+    entry := caller.label()
+    caller.start(entry, at)
+    v := caller.literal(U64, 7u64, false, at)
+    input := caller.emit(Op(BoxNew, Aggregate, v, 0usize, 0usize, at))
+    caller.Args.push(input)
+    call := caller.emit(Op(Call, Aggregate, 1usize, 0usize, 1usize, call_at))
+    n := caller.emit(Op(Unbox, U64, call, 0usize, 0usize, at))
+    caller.effect(Return, n, 0usize, 0usize, at)
+    p.Funcs.push(caller)
+
+    helper := NewFunction(str.String.from("demo.choose"), 1usize, Aggregate, 1usize)
+    arg := helper.slot(1usize, Aggregate)
+    first := helper.label()
+    yes := helper.label()
+    no := helper.label()
+    helper.start(first, at)
+    flag := helper.literal(Bool, 1u64, false, at)
+    helper.effect(Branch, flag, yes, no, at)
+    helper.start(yes, at)
+    moved := helper.emit(Op(Move, Aggregate, arg, 0usize, 0usize, at))
+    helper.effect(Return, moved, 0usize, 0usize, at)
+    helper.start(no, at)
+    helper.effect(Drop, arg, 0usize, 0usize, at)
+    other := helper.literal(U64, 9u64, false, at)
+    fresh := helper.emit(Op(BoxNew, Aggregate, other, 0usize, 0usize, at))
+    helper.effect(Return, fresh, 0usize, 0usize, at)
+    p.Funcs.push(helper)
+
+    expect(p.valid())
+    libraries := [false, false]
+    expect(p.inline_calls(libraries, true))
+    expect(p.valid() && p.Funcs.get(1usize).Omitted)
+    with fn := p.Funcs.at(0usize) {
+        expect(fn.Args.len() == 0usize)
+        result := fn.code.as_view()[fn.code.len() - 2usize].x
+        with join := fn.code.at(result) {
+            expect(join.op == Move && join.at == call_at && join.origin == 0usize)
+            join.op = Load
+        }
+    }
+    expect(!p.valid())
+}

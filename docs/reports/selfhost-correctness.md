@@ -307,6 +307,23 @@ accepted it. Agreement alone would have missed the bug.
   returns, evaluation order, callbacks, recursion and string literals.
   A separate packed-field test verifies byte alignment of both the load
   and store after the call disappears.
+- The aggregate inliner test runs both return paths at one call site.
+  The first passes a ticket to a tagged union. The second drops its
+  ticket and constructs an empty variant. Each iteration frees exactly
+  one box. A [Kern test](../../selfhost/ir/inline_test.kern) also changes
+  the return join from a move to a load and requires validation to fail.
+  The `held_values` regression checks the source span of an allocation
+  in a user method reached only through prelude specializations.
+  Both hosts passed the five differential generators for seeds 593
+  through 624 at both optimization levels, 320 cases per host.
+- On macOS arm64, we compared the inliner at `2caae33` and the new one
+  on the same updated compiler sources with `emit-llvm --trim-paths --release`.
+  Direct calls to Kern functions fell from 13,746 to 13,693 and function
+  definitions from 1,263 to 1,160. LLVM text grew from 8,675,346 to
+  8,889,820 bytes and bounds blocks from 1,991 to 1,997. An earlier
+  experiment without the four-site limit produced 2,293 bounds blocks.
+  These are static counts before Clang optimization. They do not
+  measure runtime speed.
 - On the compiler sources at the inlining milestone, the pre-inlining
   seed and new compiler emitted 10,371 and 10,266 direct calls to Kern
   functions respectively. Both emitted 1,334 bounds-check blocks on

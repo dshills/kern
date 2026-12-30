@@ -1,11 +1,14 @@
-// Inline small direct calls on validated release IR. A leaf has no calls
-// left. Expanding leaves in rounds handles helper chains without copying
-// recursive components, or relying on declaration order.
+// Inline direct calls on validated release IR, callees before callers.
 module ir
 import "std/str"
 
 const InlineSize: usize = 64usize
+const InlineCaller: usize = 2048usize
 const InlineGrowth: usize = 512usize
+// Duplicating result joins and nested calls in common helpers bloats
+// the module even when individual bodies are tiny. Keep scalar leaves
+// eligible so the bounds pass can see through shared accessors.
+const InlineSharedSites: usize = 4usize
 const InlineFanout: usize = 4096usize
 
 // Which of x, y, z name instruction results? All other fields (including
@@ -45,96 +48,138 @@ func renumber(s: Step, ids: view[]usize) -> Step {
     return step
 }
 
+struct InlinePlan {
+    returns: usize
+    owned: bool
+    loop: bool
+    single: bool
+}
+
+// Arguments name instructions in the body being copied. Rebuild each
+// pack exactly once, including packs in the caller after expansion.
 impl Function {
+    func remap_args(edit self, step: Step, args: view[]usize, ids: view[]usize) -> Step {
+        s := step
+        range := arg_range(s)
+        if range[0usize] == 0usize && range[1usize] == 0usize { return s }
+        if s.op == Construct || s.op == Variant { s.x = self.Args.len() } else { s.y = self.Args.len() }
+        for j in 0usize..range[1usize] { self.Args.push(ids[args[range[0usize] + j]]) }
+        return s
+    }
+
     func ordered(view self) -> bool {
         for i in 0usize..self.code.len() {
             s := self.code.as_view()[i]
             mask := result_fields(s.op)
             if mask == 8usize || ((mask & 1usize) != 0usize && s.x >= i) ||
                 ((mask & 2usize) != 0usize && s.y >= i) || ((mask & 4usize) != 0usize && s.z >= i) { return false }
-            if s.op == Call {
-                for j in 0usize..s.z { if self.Args.as_view()[s.y + j] >= i { return false } }
+            range := arg_range(s)
+            for j in 0usize..range[1usize] {
+                if self.Args.as_view()[range[0usize] + j] >= i { return false }
             }
         }
-        for id in self.Args.as_view() { if id >= self.code.len() { return false } }
         return true
     }
 
-    // Leave ownership, outputs and lifetime-sensitive returns at the
-    // original call boundary. Value parameters are immutable snapshots.
-    // An address parameter, in contrast, must be read at the point of use.
-    func leaf(view self, layouts: view[Vec[Layout]], sites: usize) -> bool {
-        if self.Imported || self.CName.len() != 0usize || self.ClosureType != Void ||
-            self.ReturnsAddress || self.Result >= Aggregate || self.code.len() > InlineSize ||
-            !self.ordered() { return false }
-        // Multiple copies should have a chance to expose a caller's
-        // length guard. Replicating vector-backed accessors mostly
-        // duplicates checks on freshly loaded, unrelated lengths.
+    func has_back_edge(view self) -> bool {
+        for i in 0usize..self.code.len() {
+            s := self.code.as_view()[i]
+            if s.op == Jump && self.labels.as_view()[s.x] <= i { return true }
+            if s.op == Branch && (self.labels.as_view()[s.y] <= i || self.labels.as_view()[s.z] <= i) { return true }
+        }
+        return false
+    }
+
+    func inline_plan(view self, layouts: view[Vec[Layout]], sites: usize, retained: bool) -> InlinePlan {
+        skip := zero[InlinePlan]()
+        // A single-use aggregate wrapper can disappear entirely. Permit
+        // larger bodies here, with a separate cap on the resulting caller.
+        single := sites == 1usize && !retained && self.Result >= Aggregate
+        if sites == 0usize || self.Imported || self.CName.len() != 0usize || self.ClosureType != Void ||
+            self.ReturnsAddress || sequence(layouts, self.Result) || access_group(layouts, self.Result) ||
+            (!single && self.code.len() > InlineSize) || self.code.len() * sites > InlineFanout || !self.ordered() { return skip }
+        if sites > InlineSharedSites && self.Result >= Aggregate { return skip }
         exposes_length := false
         for i in 0usize..self.params {
             ty := self.Slots.as_view()[i].ty
+            if self.Slots.as_view()[i].Output || closure_type(layouts, ty) { return skip }
             if sequence(layouts, ty) || (ty >= Aggregate && layouts.get(ty - Aggregate).Kind == Fixed) {
                 exposes_length = true
             }
         }
-        if sites > 1usize && !exposes_length && self.code.len() > 6usize { return false }
-        for slot in self.Slots.as_view() {
-            if slot.Output || closure_type(layouts, slot.ty) || (!slot.Borrowed && Owns(layouts, slot.ty)) { return false }
-        }
-        returns := false
+        if sites > 1usize && !exposes_length && self.Result < Aggregate && self.code.len() > 6usize { return skip }
+        loop := self.has_back_edge()
+        if loop && !single { return skip }
+        returns := 0usize
         for i in 1usize..self.code.len() {
             s := self.code.as_view()[i]
             op := s.op
-            if sites > 1usize && (op == VecView || (!exposes_length && bounds_check(op))) { return false }
-            if op == Return { returns = true; continue }
-            if op == Jump {
-                if self.labels.as_view()[s.x] <= i { return false }
-                continue
-            }
-            if op == Branch {
-                if self.labels.as_view()[s.y] <= i || self.labels.as_view()[s.z] <= i { return false }
-                continue
-            }
-            if op == Store && s.x < self.params { return false }
-            if op == SlotAddr && s.x < self.params && !self.Slots.as_view()[s.x].Borrowed { return false }
-            if op == Label || op == Literal || op == Load || op == Store || op == Trap ||
-                op == Print || op == PrintBytes || op == Newline || op == Text || op == Decimal ||
-                op == Bytes || (op >= Widen && op <= Ge) || op == Zero ||
-                (op >= SlotAddr && op <= Write) || op == Slice || op == Length || op == TableAddr ||
-                (op >= BitAnd && op <= Truncate) || op == Wrapping || op == Saturating ||
-                op == CountBits || (op >= LoadLE && op <= StoreBE) || op == FloatNeg ||
-                op == ToFloat || op == Sqrt || op == FromFloat || op == SizeOf || op == AlignOf ||
-                op == VecLen || op == VecCap || op == VecView || op == Tag { continue }
-            return false
+            if sites > 1usize && self.Result < Aggregate && (op == VecView || (!exposes_length && bounds_check(op))) { return skip }
+            if sites > InlineSharedSites && op == Call { return skip }
+            if op == Return { returns = returns + 1usize; continue }
+            if op == Unpack && s.y < self.params { return skip }
+            // OutReady refers to a call that must survive. Its target
+            // has an output parameter, so cannot be an inline candidate.
+            if (op == OutAddr || op == OutReady) && s.x < self.params { return skip }
+            if op == Jump || op == Branch || op == Trap || (op >= Label && op <= ToFloat) ||
+                op == OutAddr || op == OutReady || (op >= FunctionRef && op <= AlignOf) ||
+                (op >= SysNew && op <= WorkerJoin) || op == ArrayClone { continue }
+            return skip
         }
-        return returns
+        return InlinePlan { returns: returns, owned: Owns(layouts, self.Result), loop: loop, single: single }
     }
 
-    func expand(edit self, callee: view[Function], call: Step, caller_ids: view[]usize) -> usize {
+    // A borrowed argument aliases the caller. Immutable scalars and
+    // sequence descriptors can use the argument SSA value directly.
+    // Give all other values private storage, including unmodified
+    // aggregates whose loads are observable in show-copies.
+    func direct_param(view self, i: usize, layouts: view[Vec[Layout]]) -> bool {
+        slot := self.Slots.as_view()[i]
+        if slot.Borrowed { return true }
+        if slot.ty >= Aggregate { return sequence(layouts, slot.ty) }
+        for s in self.code.as_view() {
+            if (s.op == Store || s.op == SlotAddr) && s.x == i { return false }
+        }
+        return true
+    }
+
+    func expand(edit self, callee: view[Function], plan: InlinePlan, call: Step, args: view[]usize,
+        caller_ids: view[]usize, layouts: view[Vec[Layout]]) -> usize {
         ids := Vec[usize].new()
         self.SourceEffects = self.SourceEffects | callee.SourceEffects
         ids.push(0usize)
-        slots := self.Slots.len()
-        for i in callee.params..callee.Slots.len() {
-            self.slot(0usize, callee.Slots.as_view()[i].ty)
+        slots := Vec[usize].new()
+        for i in 0usize..callee.Slots.len() {
+            if i < callee.params && callee.direct_param(i, layouts) {
+                slots.push(0usize)
+                continue
+            }
+            slot := callee.Slots.as_view()[i]
+            id := self.slot(slot.decl, slot.ty)
+            slots.push(id + 1usize)
+            if i < callee.params {
+                arg := caller_ids[args[call.y + i]]
+                self.emit(at_call(call, Store, Void, id, arg))
+            }
         }
-        // Entry merges with the caller. Each other block gets a fresh
-        // label. Multiple exits write a result and jump to a common tail.
+        // A zero-field Unpack may name the end of the slot range.
+        slots.push(self.Slots.len() + 1usize)
         labels := self.labels.len() - 1usize
         tail := 0usize
         result := 0usize
+        join := plan.returns > 1usize && call.ty != Void
         if callee.labels.len() > 1usize {
             for i in 1usize..callee.labels.len() { self.label() }
             tail = self.label()
-            if call.ty != Void { result = self.slot(0usize, call.ty) }
+            if join { result = self.slot(0usize, call.ty) }
         }
         for i in 1usize..callee.code.len() {
             s := renumber(callee.code.as_view()[i], ids.as_view())
             if s.origin == 0usize { s.origin = callee.File + 1usize }
             if s.op == Return {
                 if tail == 0usize { return s.x }
-                if call.ty != Void { self.effect(Store, result, s.x, 0usize, call.at) }
-                self.effect(Jump, tail, 0usize, 0usize, call.at)
+                if join { self.emit(at_call(call, Store, Void, result, s.x)) } else { result = s.x }
+                self.emit(at_call(call, Jump, Void, tail, 0usize))
                 ids.push(0usize)
                 continue
             }
@@ -144,95 +189,146 @@ impl Function {
             }
             if s.op == Jump { s.x = labels + s.x }
             if s.op == Branch { s.y = labels + s.y; s.z = labels + s.z }
-            if s.op == Load || s.op == Store || s.op == SlotAddr {
-                if s.x < callee.params {
-                    arg := caller_ids[self.Args.as_view()[call.y + s.x]]
+            if s.op == Load || s.op == Store || s.op == SlotAddr || s.op == Move || s.op == Drop ||
+                s.op == Unpack || s.op == OutAddr || s.op == OutReady {
+                if slots.as_view()[s.x] == 0usize {
+                    arg := caller_ids[args[call.y + s.x]]
                     if s.op == SlotAddr || !callee.Slots.as_view()[s.x].Borrowed {
                         ids.push(arg)
                         continue
                     }
                     s.op = Read
                     s.x = arg
-                } else { s.x = slots + (s.x - callee.params) }
+                } else { s.x = slots.as_view()[s.x] - 1usize }
+                if s.op == Unpack { s.y = slots.as_view()[s.y] - 1usize }
             }
             if s.op == Text || s.op == Decimal || s.op == Bytes {
                 self.Strings.push(str.String.from(callee.Strings.get(s.x).as_view()))
                 s.x = self.Strings.len() - 1usize
             }
+            s = self.remap_args(s, callee.Args.as_view(), ids.as_view())
             ids.push(self.emit(s))
         }
-        self.start(tail, call.at)
-        if call.ty == Void { return 0usize }
-        return self.emit(Op(Load, call.ty, result, 0usize, 0usize, call.at))
+        with at := self.labels.at(tail) { at = self.code.len() }
+        self.emit(at_call(call, Label, Void, tail, 0usize))
+        if !join { return result }
+        if plan.owned { return self.emit(at_call(call, Move, call.ty, result, 0usize)) }
+        return self.emit(at_call(call, Load, call.ty, result, 0usize))
     }
 
-    func expand_calls(edit self, funcs: view[Vec[Function]], leaves: view[]bool, growth: edit[usize]) -> bool {
+    func expand_calls(edit self, funcs: view[Vec[Function]], plans: view[]InlinePlan, layouts: view[Vec[Layout]]) -> bool {
+        loop := self.has_back_edge()
         old := replace(self.code, Vec[Step].new())
+        args := replace(self.Args, Vec[usize].new())
         ids := Vec[usize].new()
+        growth := 0usize
+        size := old.len()
         changed := false
         for s in old.as_view() {
-            if s.op == Call && leaves[s.x] {
+            if s.op == Call && plans[s.x].returns != 0usize {
                 with target := funcs.get(s.x) {
+                    plan := plans[s.x]
                     cost := target.code.len() * 2usize
-                    if growth + cost <= InlineGrowth {
-                        ids.push(self.expand(target, s, ids.as_view()))
-                        growth = growth + cost
+                    // Include new parameter stores and the exit join in
+                    // the size bound even when very few arguments are used.
+                    bound := size + target.code.len() + target.params + plan.returns
+                    free := plan.single && bound <= InlineCaller
+                    if !(loop && plan.loop) && (free || (target.code.len() <= InlineSize && growth + cost <= InlineGrowth)) {
+                        ids.push(self.expand(target, plans[s.x], s, args.as_view(), ids.as_view(), layouts))
+                        if !free { growth = growth + cost }
+                        size = bound
                         changed = true
                         continue
                     }
                 }
             }
             if s.op == Label { with at := self.labels.at(s.x) { at = self.code.len() } }
-            ids.push(self.emit(renumber(s, ids.as_view())))
-        }
-        for i in 0usize..self.Args.len() {
-            with arg := self.Args.at(i) { arg = ids.as_view()[arg] }
+            step := self.remap_args(renumber(s, ids.as_view()), args.as_view(), ids.as_view())
+            ids.push(self.emit(step))
         }
         return changed
     }
 }
 
+func at_call(call: Step, op: usize, ty: usize, x: usize, y: usize) -> Step {
+    step := Op(op, ty, x, y, 0usize, call.at)
+    step.origin = call.origin
+    step.internal = call.internal
+    return step
+}
+
 impl Program {
+    func inline_into(edit self, i: usize, plans: view[]InlinePlan, libraries: view[]bool) -> bool {
+        with fn := self.Funcs.get(i) {
+            // Library bodies are excluded from user site reports. Copying
+            // user callbacks into them would hide their allocations.
+            if libraries[fn.File] { return false }
+            // Output lowering already chose cleanup edges for explicit Err
+            // returns. Don't expose a new Err after that decision.
+            if fn.outputs_lowered && fn.fallible_output(self.Layouts) { return false }
+            found := false
+            for s in fn.code.as_view() {
+                if s.op == Call && plans[s.x].returns != 0usize { found = true; break }
+            }
+            if !found || !fn.ordered() { return false }
+        }
+        caller := NewFunction(str.String.new(), 0usize, Void, 0usize)
+        with slot := self.Funcs.at(i) { caller = replace(slot, NewFunction(str.String.new(), 0usize, Void, 0usize)) }
+        changed := caller.expand_calls(self.Funcs, plans, self.Layouts)
+        with slot := self.Funcs.at(i) { slot = caller }
+        return changed
+    }
+
     func inline_calls(edit self, libraries: view[]bool, has_entry: bool) -> bool {
         n := self.Funcs.len()
-        sites := Vec[usize].new()
-        sites.resize(n, 0usize)
-        growth := Vec[usize].new()
-        growth.resize(n, 0usize)
-        for fn in self.Funcs.as_view() {
-            for s in fn.code.as_view() {
-                if s.op == Call { with count := sites.at(s.x) { count = count + 1usize } }
+        // Process callees before callers. Count duplicate edges so the
+        // reverse lists also give us the original number of call sites.
+        callers := Vec[Vec[usize]].new()
+        pending := Vec[usize].new()
+        retained := Vec[bool].new()
+        retained.resize(n, false)
+        for layout in self.Layouts.as_view() {
+            if layout.Destructor != 0usize { with bit := retained.at(layout.Destructor - 1usize) { bit = true } }
+        }
+        plans := Vec[InlinePlan].new()
+        order := Vec[usize].new()
+        for i in 0usize..n { callers.push(Vec[usize].new()) }
+        plans.resize(n, zero[InlinePlan]())
+        for i in 0usize..n {
+            count := 0usize
+            for s in self.Funcs.get(i).code.as_view() {
+                if s.op == Call {
+                    callers.at(s.x).push(i)
+                    count = count + 1usize
+                } else if function_reference(s.op) {
+                    with bit := retained.at(s.x) { bit = true }
+                }
             }
+            pending.push(count)
+            if count == 0usize { order.push(i) }
         }
         changed := false
-        for round in 0usize..8usize {
-            leaves := Vec[bool].new()
-            for i in 0usize..n {
-                with fn := self.Funcs.get(i) {
-                    count := sites.as_view()[i]
-                    leaves.push(count > 0usize && !libraries[fn.File] && (!has_entry || i != self.Entry) &&
-                        !fn.Root && fn.code.len() * count <= InlineFanout && fn.leaf(self.Layouts, count))
+        pos := 0usize
+        while pos < order.len() {
+            i := order.as_view()[pos]
+            pos = pos + 1usize
+            if self.inline_into(i, plans.as_view(), libraries) { changed = true }
+            with fn := self.Funcs.get(i) {
+                if !libraries[fn.File] && (!has_entry || i != self.Entry) && !fn.Root {
+                    with plan := plans.at(i) { plan = fn.inline_plan(self.Layouts, callers.get(i).len(), retained.as_view()[i]) }
                 }
             }
-            progress := false
-            for i in 0usize..n {
-                found := false
-                with fn := self.Funcs.get(i) {
-                    for s in fn.code.as_view() {
-                        if s.op == Call && leaves.as_view()[s.x] { found = true; break }
-                    }
-                    if !found || !fn.ordered() { continue }
+            for id in callers.get(i).as_view() {
+                with count := pending.at(id) {
+                    count = count - 1usize
+                    if count == 0usize { order.push(id) }
                 }
-                // Detach the caller while reading the other functions.
-                caller := NewFunction(str.String.new(), 0usize, Void, 0usize)
-                with slot := self.Funcs.at(i) { caller = replace(slot, NewFunction(str.String.new(), 0usize, Void, 0usize)) }
-                with cost := growth.at(i) {
-                    if caller.expand_calls(self.Funcs, leaves.as_view(), cost) { progress = true }
-                }
-                with slot := self.Funcs.at(i) { slot = caller }
             }
-            if !progress { break }
-            changed = true
+        }
+        // Recursive components and their callers may still absorb
+        // independent helpers, but are never themselves copied.
+        for i in 0usize..n {
+            if pending.as_view()[i] != 0usize && self.inline_into(i, plans.as_view(), libraries) { changed = true }
         }
         // Walk the remaining call graph after expansion. A dead wrapper
         // must not keep its private callees in the budget inventory.

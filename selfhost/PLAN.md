@@ -1307,14 +1307,32 @@ ABI symbols, library functions, closures and destructors. A native test
 driver supplies references to its tests. The IR keeps indices stable,
 and the validator rejects any live reference to an omitted body.
 
-The pass works from leaves toward callers for up to eight rounds.
-It considers bodies of at most 64 instructions and charges twice the
-body size against a 512-instruction growth limit per caller. It skips
-a helper if its size times its original call count exceeds 4,096.
-Frequently used vector accessors stay with LLVM.
-Branching helpers can have multiple returns. Loops, recursion, output
-parameters, ownership transfers and aggregate or address returns stay
-at their original call boundaries.
+The pass walks a reverse call graph, processing each callee before its
+callers. Recursive components and functions that depend on them can
+absorb independent helpers but stay callable themselves. Library
+boundaries remain intact in both directions. In particular, user
+allocations in callbacks invoked by the prelude stay visible.
+
+Ordinary candidates have at most 64 instructions. Each expansion costs
+twice the current body size against a per-caller budget of 512. A helper
+whose size times its original call count exceeds 4,096 stays a call.
+An aggregate helper with one direct call and no other references can
+exceed the ordinary limits if the estimated caller stays within 2,048
+instructions. Only these single-use helpers can bring in a loop, and
+only if the original caller has no back edge. Helpers with more than
+four call sites stay separate if they return aggregates or contain
+direct calls. Scalar leaves can still expose bounds proofs at many sites.
+
+The [inliner tests](../tests/selfhost_inline_test.go) exercise nested
+calls, argument evaluation, recursion, cross-file traps and partial
+expansion. Borrowed parameters keep their caller addresses. Value
+aggregates get fresh slots, and unpacked fields retain their declaration
+IDs. Multiple returns share a result slot. The join loads a Copy value
+at the call span or moves an owner exactly once. A [native regression](ir/inline_test.kern)
+checks that the validator rejects a load in place of that move.
+Callees with output parameters, closure parameters or borrowed results
+stay separate. A fallible caller with lowered output cleanup keeps its
+calls so an inlined error cannot bypass a destructor.
 
 The [loop pass](ir/hoist.kern) runs after budget accounting in release.
 For a single-entry loop, it copies the pure header and a straight-line
@@ -1342,7 +1360,6 @@ length fact.
 Release counts can still differ. Go can inline larger helpers. Kern can
 omit a chain of unreachable helpers even when the Go pass keeps a
 reference from one unused body to another.
-The Kern diagnostics also lack Go's detailed reasons for unproven checks.
 The hosted checker has no freestanding target mode for `ENV_HOSTED_ONLY`.
 
 Positive tests inspect inferred types
@@ -1412,10 +1429,19 @@ The checker also accepted ten example projects with manifests and five
 multi-file import fixtures. The Go reference harness passed all 712 fixtures
 on each host, including 183 runtime, 293 negative and 19 adversarial cases.
 
-The self-hosting suite compared 787,441 tokens on lexically valid inputs.
-Both parsers accepted 918 of 920 files, rejected the same two and matched
-every accepted tree and span. All 4,628 diagnostic comparisons passed,
-including 3,672 seeded mutations. All 72 compiler tests passed through the
+After the inliner changes, both hosts rebuilt from a verified native
+seed using the source tree at `2caae33` plus the changes under test.
+Stages 2 and 3 produced identical LLVM and byte-identical executables
+on each host. The compiler checked 1,729 signatures and 17,499 calls,
+including 199 generic calls, with zero deferred expressions.
+On macOS we also rebuilt the new front end against the pinned Go
+inputs from `93435f2`. Its trimmed release LLVM for the compiler
+matched the build made with the newer Go sources.
+
+The self-hosting suite compared 795,850 tokens on lexically valid inputs.
+Both parsers accepted 922 of 924 files, rejected the same two and matched
+every accepted tree and span. All 4,648 diagnostic comparisons passed,
+including 3,688 seeded mutations. All 73 compiler tests passed through the
 reference test runner and the stage 3 native test driver on Linux and
 macOS. The native test programs finished with zero live allocations.
 The [JSON comparison](../tests/selfhost_json_test.go) matched the reference's
@@ -1426,8 +1452,8 @@ matched on all 680 programs in each mode. Debug accepted 515 and rejected
 
 The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
 ten example projects, 183 runtime fixtures and five C fixtures. On both
-hosts, all 11,283 debug summaries matched Go. In release, all 10,174 common
-functions matched, with identical inventories in 49 of 199 projects.
+hosts, all 11,298 debug summaries matched Go. In release, all 10,103 common
+functions matched, with identical inventories in 83 of 199 projects.
 
 The [site tests](../tests/selfhost_sites_test.go) cover every accepted schema.
 The [layout tests](../tests/selfhost_layout_test.go) cover packed records,
@@ -1443,14 +1469,16 @@ the Go reference. Layout comparisons ignore ordering ties between files.
 | --- | ---: | ---: |
 | Layout | 180 | 180 |
 | Allocations | 180 | 177 |
-| Copies | 180 | 110 |
+| Copies | 180 | 162 |
 | Bounds checks | 169 | 163 |
 
-These are comparisons of static reports. The inliners can introduce
-different aggregate loads, and the proof engines can keep different
-runtime checks. The native execution comparison found zero differences
-in 556 cases on macOS and 529 cases on Linux. Linux skipped 27 cases
-whose expected output depends on macOS commands.
+Release copy reports previously matched on 110 fixtures. The new pass
+matches 52 more. The remaining 18 differences include different choices
+of which helpers to expand. A reported copy is an IR operation. LLVM
+can still eliminate it. The proof engines also retain different checks.
+The three allocation differences are user allocator and writer methods
+called from standard-library specializations. Kern keeps their sites
+visible in release, as in debug.
 
 On both hosts [clean recovery](../scripts/selfhost-recovery.sh) rebuilt
 from a local copy of `kern-self` without Go source, `kern0` or `kern-front`.
@@ -1459,10 +1487,9 @@ broken update the installed binary remained byte-identical and ran
 the effects report, capability example, C round trip and stack tests. In a separate Linux run, changing the emitter
 in a temporary copy produced different LLVM from the older seed. Stages 2
 and 3 still agreed and both binaries matched.
-On Linux, an AddressSanitizer build emitted its own LLVM with 510,735 allocations
-and zero live bytes at exit, and passed the 72 native tests with both
-prelude modes. A separate sanitized run covered 20 runtime fixtures and
-six memory checks, including a 257-variant union. A further 29 sanitized
+On Linux, an AddressSanitizer build emitted its own LLVM with zero live
+bytes at exit and passed the 73 native tests in both prelude modes.
+A separate sanitized run covered 20 runtime fixtures and six memory checks, including a 257-variant union. A further 29 sanitized
 fixtures exercised cursor loops, multi-access bindings, swaps, fallible
 containers, file operations and clocks. A separate set of 22 process,
 thread and map programs matched expected output under AddressSanitizer.
