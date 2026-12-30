@@ -324,8 +324,7 @@ func TestSelfhostGatePaths(t *testing.T) {
 	}
 }
 
-// Verify both release shapes directly on this compiler. The large Go
-// property fixture includes a scalar loop which Kern keeps out of line.
+// Check that a cost in an inlined leaf survives both release shapes.
 func TestSelfhostGateInlinedSites(t *testing.T) {
 	for _, keep := range []bool{true, false} {
 		_, write, run := selfhostJSONProject(t)

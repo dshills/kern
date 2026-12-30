@@ -1,0 +1,201 @@
+package tests
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/dshills/kern/compiler/diag"
+)
+
+// The caller already has a closure and a similarly named local. The
+// copied environment must still refer to the helper's own mutable slot
+// and its scalar parameter, with the original lexical name in effects.
+func TestSelfhostInlineScalarCaptures(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("main.kern", `module demo
+func apply(f: closure(u64) -> u64, x: u64) -> u64 { return f(x) }
+func compute(scale: u64) -> u64 {
+    total := 3u64
+    value := apply(|x| {
+        total = total + x * scale
+        return total + 1u64
+    }, 4u64)
+    return total * 100u64 + value
+}
+func main() {
+    total := 7u64
+    scale := apply(|x| total + x, 2u64)
+    print_u64(compute(scale))
+    print_str(" ")
+    print_u64(total)
+}
+`)
+	for _, mode := range []string{"debug", "release"} {
+		t.Run(mode, func(t *testing.T) {
+			opt := "--opt=" + mode
+			if got := string(sourceCommand(t, dir, nil, 0, "run", opt, "main.kern")); got != "3940 7" {
+				t.Fatalf("captured values: %q", got)
+			}
+			ir := string(sourceCommand(t, dir, nil, 0, "emit-ir", opt, "main.kern"))
+			if strings.Contains(ir, "call @demo.compute(") != (mode == "debug") || strings.Count(ir, "closure @") != 2 {
+				t.Fatalf("unexpected closure expansion:\n%s", ir)
+			}
+			var names []string
+			for _, f := range effectReport(t, frontBinary(t), dir, opt, "main.kern").Functions {
+				if strings.Contains(f.Name, "$closure") {
+					names = append(names, f.Name)
+				}
+			}
+			if got := strings.Join(names, " "); got != "demo.compute$closure1 demo.main$closure2" {
+				t.Fatalf("lexical closure names: %q", got)
+			}
+		})
+	}
+}
+
+// Use an interior pointer only after the final push. The vector stays
+// live and unchanged while the helper reads its three remaining elements.
+func TestSelfhostInlineScalarPointerLoop(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("main.kern", `module demo
+contract { requires "p points at n initialized u64 values" }
+func digits(p: RawPtr[u64], n: usize) -> u64 {
+    value := 0u64
+    for i in 0usize..n {
+        unsafe { value = value * 10u64 + ptr_load(ptr_offset(p, isize(i))) }
+    }
+    return value
+}
+func main() {
+    data := Vec[u64].new()
+    data.push(9u64)
+    data.push(4u64)
+    data.push(7u64)
+    data.push(2u64)
+    print_u64(digits(data.ptr_at(1usize), 3usize))
+    print_str(" ")
+    print_u64(data.get(0usize))
+}
+`)
+	for _, mode := range []string{"debug", "release"} {
+		t.Run(mode, func(t *testing.T) {
+			opt := "--opt=" + mode
+			if got := string(sourceCommand(t, dir, nil, 0, "run", opt, "main.kern")); got != "472 9" {
+				t.Fatalf("pointer loop: %q", got)
+			}
+			ir := string(sourceCommand(t, dir, nil, 0, "emit-ir", opt, "main.kern"))
+			if strings.Contains(ir, "call @demo.digits(") != (mode == "debug") {
+				t.Fatalf("unexpected loop expansion:\n%s", ir)
+			}
+			name := "demo.digits"
+			if mode == "release" {
+				name = "demo.main"
+			}
+			_, tail, _ := strings.Cut(ir, "func @"+name+"(")
+			body, _, _ := strings.Cut(tail, "\n}")
+			offset := regexp.MustCompile(`(%v[0-9]+) : %t[0-9]+ = ptr_offset %v[0-9]+, %v[0-9]+`).FindStringSubmatch(body)
+			if len(offset) != 2 || !strings.Contains(body, " = ptr_load "+offset[1]+" ") {
+				t.Fatalf("load must use the offset computed in %s:\n%s", name, body)
+			}
+		})
+	}
+}
+
+// Inlining exposes both lengths. The loop reads element zero twice in
+// every variant, so only the final access can fail. Both the gate and
+// executable must agree on the original check, even two calls deep.
+func TestSelfhostInlineScalarBounds(t *testing.T) {
+	const program = `module demo
+func helper(xs: view[]u64, idx: view[]usize) -> u64 {
+    sum := 0u64
+    i := 0usize
+    while i < len(idx) {
+        sum = sum + xs[idx[i]]
+        i = i + 1usize
+    }
+    return sum // EDIT
+}
+func hot(xs: view[]u64, idx: view[]usize) -> u64 { return helper(xs, idx) }
+func main() {
+    xs := [%s]
+    idx := [0usize, 0usize]
+    print_u64(hot(xs, idx))
+}
+`
+	const expr = "xs[len(idx)]"
+	for n := 1; n <= 3; n++ {
+		for _, mode := range []string{"debug", "release"} {
+			t.Run(fmt.Sprintf("%s/%d", mode, n), func(t *testing.T) {
+				dir, write, run := selfhostJSONProject(t)
+				write("kern.mod", `{"entry":"main.kern"}`)
+				src := fmt.Sprintf(program, strings.Repeat("1u64, ", n-1)+"1u64")
+				write("main.kern", src)
+				opt := "--opt=" + mode
+				var result map[string]any
+				run(0, &result, "gate", "--update", opt, "--root=demo.hot")
+				src = strings.Replace(src, "// EDIT", "+ "+expr, 1)
+				write("main.kern", src)
+				start := strings.Index(src, expr)
+				span := diag.Span{Start: start, End: start + len(expr)}
+				ir := string(sourceCommand(t, dir, nil, 0, "emit-ir", opt, "main.kern"))
+				for _, fn := range []string{"hot", "helper"} {
+					if strings.Contains(ir, "call @demo."+fn+"(") != (mode == "debug") {
+						t.Fatalf("unexpected expansion of %s: %s", fn, ir)
+					}
+				}
+				if n == 3 && mode == "release" {
+					run(0, &result, "gate")
+				} else {
+					ds := run(2, nil, "gate")
+					if len(ds) != 1 || ds[0].Code != "GATE_REGRESSION" || ds[0].Span != span || !strings.Contains(ds[0].Message, expr) {
+						t.Fatalf("wrong gate diagnostic: %+v", ds)
+					}
+				}
+				if n == 3 {
+					if got := string(sourceCommand(t, dir, nil, 0, "run", opt, "main.kern")); got != "3" {
+						t.Fatalf("sum: %s", got)
+					}
+				} else {
+					data := sourceCommand(t, dir, nil, 134, "run", opt, "main.kern")
+					var r trapRecord
+					if err := json.Unmarshal(data, &r); err != nil || r.Trap.Kind != "bounds" || r.Trap.Span.Start != span.Start || r.Trap.Span.End != span.End || !strings.HasSuffix(r.Trap.File, "/main.kern") {
+						t.Fatalf("trap: %s", data)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSelfhostInlineScalarLimits(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	const src = `module demo
+func walk(n: u64) -> u64 {
+    sum := 0u64
+    for i in 0u64..n { sum = sum + i }
+%s    return sum
+}
+func main() { %s }
+`
+	for _, tc := range []struct {
+		name, main   string
+		extra, calls int
+	}{
+		{"large single use", "print_u64(walk(3u64))", 30, 0},
+		{"caller loop", "for i in 1u64..4u64 { print_u64(walk(i)) }", 0, 1},
+		{"function value", "f := walk; print_u64(walk(3u64))", 0, 1},
+		{"multiple calls", "print_u64(walk(2u64) + walk(3u64))", 0, 2},
+		{"caller size limit", "print_u64(walk(3u64))", 600, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write("main.kern", fmt.Sprintf(src, strings.Repeat("    sum = sum + 1u64\n", tc.extra), tc.main))
+			ir := string(sourceCommand(t, dir, nil, 0, "emit-ir", "--opt=release", "main.kern"))
+			if got := strings.Count(ir, "call @demo.walk("); got != tc.calls {
+				t.Fatalf("got %d calls, want %d", got, tc.calls)
+			}
+		})
+	}
+}

@@ -34,7 +34,7 @@ func effect_flag(o: edit[str.String], bits: usize, mask: usize) {
     if (bits & mask) == 0usize { o.push_str("false") } else { o.push_str("true") }
 }
 
-func effect_rows(g: view[Graph], ctx: view[Lowering], program: edit[ir.Program], o: edit[str.String]) {
+func effect_rows(g: view[Graph], ctx: view[Lowering], program: view[ir.Program], o: edit[str.String]) {
     roots := Vec[bool].new()
     hidden := Vec[bool].new()
     for item in ctx.work.as_view() {
@@ -46,7 +46,6 @@ func effect_rows(g: view[Graph], ctx: view[Lowering], program: edit[ir.Program],
         hidden.push(synthetic)
         roots.push(!synthetic && item.parent == 0usize && g.files.get(def.file).mid == g.files.get(1usize).mid)
     }
-    program.name_closures()
     summaries := program.effect_summaries(roots)
     ids := Vec[usize].new()
     for i in 0usize..program.Funcs.len() {

@@ -153,7 +153,7 @@ func TestGateRegressions(t *testing.T) {
 		related     string
 	}{
 		{"an allocation", "    v.push(1u64)\n", "root `g.hot` has 2 allocation sites, baseline 1: ", []newEntry{{"g.helper", "v.push(1u64)", 0}}, "", "new allocation site"},
-		{"an unproven index", "    s = s + xs[len(idx)]\n", "root `g.hot` has 2 runtime-checked bounds checks, baseline 1: ", []newEntry{{"g.helper", "xs[len(idx)]", 0}}, "", ""},
+		{"an unproven index", "    s = s + xs[v.len() / 2usize]\n", "root `g.hot` has 2 runtime-checked bounds checks, baseline 1: ", []newEntry{{"g.helper", "xs[v.len() / 2usize]", 0}}, "", ""},
 		{"a copy", "    q := pr\n    s = s + q.b\n", "root `g.hot` has 1 copy, baseline 0: ", []newEntry{{"g.helper", "pr", 2}}, "", ""},
 		{"unsafe operations", "    unsafe { s = s + u64(ptr_addr(ptr_null[u64]())) }\n", "root `g.hot` has 2 unsafe operations, baseline 0: ", []newEntry{{"g.helper", "ptr_addr(ptr_null[u64]())", 0}, {"g.helper", "ptr_null[u64]()", 0}}, "; its counts were proven and are now assumed-unsafe", "new unsafe operation"},
 		{"a foreign call", "    unsafe { s = s + u64(getpid()) }\n", "root `g.hot` has 1 foreign call, baseline 0: ", []newEntry{{"g.helper", "getpid()", 1}}, "; its counts were proven and are now assumed-unsafe", ""},

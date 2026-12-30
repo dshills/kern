@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -157,7 +160,10 @@ func propRows() []propRow {
 		{name: "an allocation in a closure passed to a library function", edit: [][2]string{{"m.each(|kk, vv| { n = n + kk + vv })", "m.each(|kk, vv| { n = n + kk + vv; v.push(n) })"}}, rise: hotAlloc, text: "v.push(n)", delta: one("t.hot", diag.ClassAllocations, 1)},
 		{name: "an allocation in the destructor of a dropped type", edit: [][2]string{{"        // DTOR\n", "        b := Box[u64].new(self.id)\n"}}, rise: hotAlloc, text: "Box[u64].new(self.id)", delta: one("t.hot", diag.ClassAllocations, 1)},
 		{name: "an allocation in a function reached through a function value", edit: [][2]string{{"    // TRIPLE\n", "    tv := Vec[u64].new()\n    tv.push(y)\n"}}, rise: hotAlloc, text: "tv.push(y)", delta: one("t.hot", diag.ClassAllocations, 1)},
-		{name: "an unproven index in a helper", edit: [][2]string{{"    // HELPER\n", "    s = s + xs[len(idx)]\n"}}, rise: map[string][]string{"t.hot": {diag.ClassBoundsChecks}}, text: "xs[len(idx)]", delta: one("t.hot", diag.ClassBoundsChecks, 1), inlined: "t.helper"},
+		// A fixed slice length can become a constant when this loop
+		// reaches main. The vector grows twice per call, so this index
+		// is 1 and then 2 at runtime, inside the three-element array.
+		{name: "an unproven index in a helper", edit: [][2]string{{"    // HELPER\n", "    s = s + xs[v.len() / 2usize]\n"}}, rise: map[string][]string{"t.hot": {diag.ClassBoundsChecks}}, text: "xs[v.len() / 2usize]", delta: one("t.hot", diag.ClassBoundsChecks, 1), inlined: "t.helper"},
 		{name: "an indexed read rewritten as a raw load", edit: [][2]string{{"        s = s + xs[idx[i]]\n", "        unsafe { s = s + ptr_load(ptr_offset(p, isize(idx[i]))) }\n"}},
 			rise: map[string][]string{"t.hot": {diag.ClassUnsafeOps}}, text: "ptr_load(ptr_offset(p, isize(idx[i])))",
 			delta: map[string]map[string]int{"t.hot": {diag.ClassUnsafeOps: 2, diag.ClassBoundsChecks: -1}}, inlined: "t.helper"},
@@ -200,7 +206,9 @@ var propNouns = map[string]string{
 	"call through a function value": diag.ClassIndirectCalls, "calls through a function value": diag.ClassIndirectCalls,
 }
 
-func propCounts(t *testing.T, level string) map[string]diag.ReachCounts {
+type gateInvoke func(*testing.T, string, ...string) (int, string, string)
+
+func propCounts(t *testing.T, invoke gateInvoke, level string) map[string]diag.ReachCounts {
 	t.Helper()
 	args := []string{"show-reach", "--opt=" + level}
 	for _, r := range propRoots {
@@ -219,7 +227,7 @@ func propCounts(t *testing.T, level string) map[string]diag.ReachCounts {
 
 // keptAtRelease lists the program's own functions the release build
 // keeps, as show-effects reports them.
-func keptAtRelease(t *testing.T) map[string]bool {
+func keptAtRelease(t *testing.T, invoke gateInvoke) map[string]bool {
 	t.Helper()
 	code, out, _ := invoke(t, "", "show-effects", "--opt=release", "t.kern")
 	if code != 0 {
@@ -244,6 +252,36 @@ func keptAtRelease(t *testing.T) map[string]bool {
 // release, on a program whose roots the release build keeps (PA) and on
 // one whose roots it inlines into main (PB).
 func TestGateProperty(t *testing.T) {
+	testGateProperty(t, invoke)
+}
+
+// Run the same edits, output checks and inlining assertions against an
+// explicitly selected bootstrap stage. Resolve paths before inProject
+// switches into each temporary project.
+func TestSelfhostGateProperty(t *testing.T) {
+	bin := os.Getenv("KERN_FRONT")
+	if bin == "" {
+		t.Skip("set KERN_FRONT to test a self-hosted compiler")
+	}
+	bin, err := filepath.Abs(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testGateProperty(t, func(t *testing.T, stdin string, args ...string) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		cmd := exec.CommandContext(t.Context(), bin, args...)
+		cmd.Env = append(os.Environ(), "KERN_ROOT="+filepath.Dir(testsRoot), "KERN_ALLOC_REPORT=0")
+		cmd.Stdin = strings.NewReader(stdin)
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+			t.Fatal(err)
+		}
+		return cmd.ProcessState.ExitCode(), stdout.String(), stderr.String()
+	})
+}
+
+func testGateProperty(t *testing.T, invoke gateInvoke) {
 	variants := map[string]string{
 		"PA": strings.Replace(propProgram, "    // CALLS\n", propKeep, 1),
 		"PB": strings.Replace(propProgram, "    // CALLS\n", "", 1),
@@ -252,7 +290,10 @@ func TestGateProperty(t *testing.T) {
 		base := variants[vname]
 		for _, level := range []string{"debug", "release"} {
 			inProject(t, map[string]string{"kern.mod": `{"entry": "t.kern"}`, "t.kern": base})
-			_, baseOut, _ := invoke(t, "", "run", "t.kern")
+			status, baseOut, stderr := invoke(t, "", "run", "--opt="+level, "t.kern")
+			if status != 0 {
+				t.Fatalf("base program: exit %d: %s%s", status, baseOut, stderr)
+			}
 			args := []string{"gate", "--update", "--opt=" + level}
 			for _, r := range propRoots {
 				args = append(args, "--root="+r)
@@ -260,7 +301,7 @@ func TestGateProperty(t *testing.T) {
 			if code, out, _ := invoke(t, "", args...); code != 0 {
 				t.Fatalf("%s %s: the baseline: exit %d\n%s", vname, level, code, out)
 			}
-			baseCounts := propCounts(t, level)
+			baseCounts := propCounts(t, invoke, level)
 			// what the rows rely on, so that a change to the program
 			// that removes a row's ground fails here
 			if got, want := baseCounts["t.hot"], (diag.ReachCounts{Allocations: 3, BoundsChecks: 1, IndirectCalls: 3}); got != want {
@@ -319,7 +360,7 @@ func TestGateProperty(t *testing.T) {
 						t.Errorf("%s: no message names `%s`:\n%s", what, row.text, out)
 					}
 					// the counts, whatever the gate said
-					counts := propCounts(t, level)
+					counts := propCounts(t, invoke, level)
 					for _, root := range propRoots {
 						wantCounts := baseCounts[root]
 						for class, d := range row.delta[root] {
@@ -333,13 +374,16 @@ func TestGateProperty(t *testing.T) {
 					if _, out, _ := invoke(t, "", "show-reach", "--root=t.hot", "--root=t.plain", "--root=t.sys", "t.kern"); strings.Contains(out, `"t.cold"`) {
 						t.Errorf("%s: t.cold is in a reach", what)
 					}
-					if row.same {
-						if _, ran, _ := invoke(t, "", "run", "t.kern"); ran != baseOut {
+					if row.same || row.delta["t.hot"][diag.ClassBoundsChecks] > 0 {
+						exit, ran, stderr := invoke(t, "", "run", "--opt="+level, "t.kern")
+						if exit != 0 {
+							t.Errorf("%s: edited program exited %d: %s%s", what, exit, ran, stderr)
+						} else if row.same && ran != baseOut {
 							t.Errorf("%s: the program prints %q, the base %q", what, ran, baseOut)
 						}
 					}
 					if level == "release" {
-						kept := keptAtRelease(t)
+						kept := keptAtRelease(t, invoke)
 						root := "t.hot"
 						if _, plain := row.rise["t.plain"]; plain {
 							root = "t.plain"

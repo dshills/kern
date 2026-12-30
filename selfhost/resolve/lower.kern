@@ -134,6 +134,9 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
     if emit == EMIT_TESTS && g.edits.len() != 0usize && tests.len() > 1usize {
         affected_tests(g, idx, c, ctx, program, tests)
     }
+    // A copied closure still belongs to the declaration that wrote it.
+    // Assign lexical names once before a caller also holds its creation.
+    if emit == SHOW_EFFECTS { program.name_closures() }
     sites := inspection(emit) && emit != SHOW_EFFECTS
     if sites || g.release || (costs != NoCosts && ctx.budgets.len() != 0usize) {
         libraries := Vec[bool].new()

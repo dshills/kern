@@ -611,6 +611,16 @@ litmus/message_passing litmus/store_buffering
 impl T { destructor(edit self) { print_u64(self.id) } }
 func make(id: u64) -> T { return T { id: id } }
 `
+		const cursorLoop = `func read(xs: view[[4]u64], start: usize) {
+    k := start
+    for i in 0usize..6usize { print_u64(xs[k]); k = (k + 1usize) & 3usize }
+}
+`
+		const shiftLoop = `func shift(xs: edit[[3]u64], n: usize) {
+    k := n
+    while k > 0usize { xs[k] = xs[k - 1usize]; k = k - 1usize }
+}
+`
 		for _, tc := range []struct{ name, src, want string }{
 			{"exit", "func main() -> i32 { return 42 }", "const 42"},
 			{"recursive", "func main() -> i32 { return fact(5) }\nfunc fact(x: i32) -> i32 { if x <= 1 { return 1 }; return x * fact(x - 1) }", "checked.smul"},
@@ -690,21 +700,11 @@ func main() { a := [8u64]; read(a, 0usize, 99usize); read(a, 2usize, 0usize) }`,
     while k > 0usize { print_u64(xs[k - 1usize]); k = k - 1usize }
 }
 func main() { a := [1u64,2u64,3u64]; read(a, 3usize); read(a, 0usize) }`, "checked.index"},
-			{"loop guard cursor", `func read(xs: view[[4]u64], start: usize) {
-    k := start
-    for i in 0usize..6usize { print_u64(xs[k]); k = (k + 1usize) & 3usize }
-}
-func main() { a := [1u64,2u64,3u64,4u64]; read(a, 3usize) }`, "checked.index"},
-			{"proof loop first fault", `func shift(xs: edit[[3]u64], n: usize) {
-    k := n
-    while k > 0usize { xs[k] = xs[k - 1usize]; k = k - 1usize }
-}
-func main() { a := [1u64,2u64,3u64]; shift(a, 4usize) }`, "checked.index"},
-			{"proof loop second fault", `func shift(xs: edit[[3]u64], n: usize) {
-    k := n
-    while k > 0usize { xs[k] = xs[k - 1usize]; k = k - 1usize }
-}
-func main() { a := [1u64,2u64,3u64]; shift(a, 3usize) }`, "checked.index"},
+			{"loop guard cursor", cursorLoop + `func main() { a := [1u64,2u64,3u64,4u64]; read(a, 3usize); read(a, 0usize) }`, "checked.index"},
+			{"loop guard constant cursor", cursorLoop + `func main() { a := [1u64,2u64,3u64,4u64]; read(a, 3usize) }`, "checked.index"},
+			{"proof loop first fault", shiftLoop + `func main() { a := [1u64,2u64,3u64]; shift(a, 4usize) }`, "checked.index"},
+			{"proof loop second fault", shiftLoop + `func main() { a := [1u64,2u64,3u64]; shift(a, 0usize); shift(a, 3usize) }`, "checked.index"},
+			{"proof loop constant second fault", shiftLoop + `func main() { a := [1u64,2u64,3u64]; shift(a, 3usize) }`, "checked.index"},
 			{"proof loop effect", `func read(xs: view[]u64, n: usize) {
     k := n
     while k > 0usize { print_str("before"); print_u64(xs[k]); k = k - 1usize }
@@ -2347,19 +2347,26 @@ func Read() -> u64 needs { Timer } { return Timer.Now() }
 					t.Fatalf("unstable or incomplete IR: %s", dump)
 				}
 				if strings.HasPrefix(tc.name, "loop guard ") || strings.HasPrefix(tc.name, "proof loop ") {
-					want := 1
+					// With two calls the loop needs entry guards. Inlining a
+					// single call proves the constant cursor safe and, for
+					// shift(a, 3), proves the first read but not the write.
+					debug, proven, checked := 1, 1, 1
 					switch tc.name {
+					case "loop guard constant cursor":
+						checked = 0
 					case "proof loop first fault", "proof loop second fault":
-						want = 2
+						debug, proven, checked = 2, 2, 2
+					case "proof loop constant second fault":
+						debug, proven, checked = 2, 3, 1
 					case "proof loop effect", "proof loop growing path":
-						want = 0
+						proven = 0
 					}
 					release := emit(t, dir, "emit-ir", "", "--release", path)
-					// Array-to-slice conversions can add proven slices but
-					// only the guarded loop should gain proven indices.
-					if strings.Count(release, "proven.checked.index") != want || strings.Contains(dump, "proven.checked.index") ||
-						strings.Count(release, "= checked.index") != strings.Count(dump, "= checked.index") {
-						t.Fatalf("expected %d checks moved to guarded entry: %s", want, release)
+					if strings.Contains(dump, "proven.checked.index") || strings.Count(dump, "= checked.index") != debug {
+						t.Fatalf("expected %d runtime indices in debug: %s", debug, dump)
+					}
+					if strings.Count(release, "proven.checked.index") != proven || strings.Count(release, "= checked.index") != checked {
+						t.Fatalf("expected %d proven and %d runtime indices: %s", proven, checked, release)
 					}
 				}
 				if tc.name == "constant per use" && strings.Count(dump, "call @demo.const.CALLS(") != 2 {

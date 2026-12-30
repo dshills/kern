@@ -229,6 +229,16 @@ sorts the entries and renames a fully written sibling over the old file.
 [Regression tests](../tests/selfhost_gate_test.go) cover all six classes,
 including a cost in a helper whose caller is itself inlined away.
 
+Run the same 21 edits through both drivers in debug and release. One
+variant calls `hot` and `plain` again through function values, keeping
+both roots callable. In the other, both inline into `main`.
+The [property tests](../cmd/kern/gate_property_test.go)
+check the counts, source locations and which functions remain after inlining.
+
+```sh
+KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./cmd/kern -run '^Test(Selfhost)?GateProperty$'
+```
+
 ### Inspecting layouts
 
 `show-layout` measures non-generic structs and unions with the native
@@ -1461,12 +1471,20 @@ allocations in callbacks invoked by the prelude stay visible.
 Ordinary candidates have at most 64 instructions. Each expansion costs
 twice the current body size against a per-caller budget of 512. A helper
 whose size times its original call count exceeds 4,096 stays a call.
-An aggregate helper with one direct call and no other references can
+A helper with one direct call and no other references can
 exceed the ordinary limits if the estimated caller stays within 2,048
 instructions. Only these single-use helpers can bring in a loop, and
 only if the original caller has no back edge. Helpers with more than
 four call sites stay separate if they return aggregates or contain
 direct calls. Scalar leaves can still expose bounds proofs at many sites.
+
+Single-use bodies can also create closures and read through raw pointer
+offsets. The compiler remaps captures and pointer operands into the caller.
+It names closures before expansion so `show-effects` retains their lexical
+names. The [scalar tests](../tests/selfhost_scalar_inline_test.go) also
+exercise `xs[len(idx)]` after two calls disappear. With two indices and
+three elements the release build proves the access safe. With one or two
+elements the check still traps at the helper's original source span.
 
 The [inliner tests](../tests/selfhost_inline_test.go) exercise nested
 calls, argument evaluation, recursion, cross-file traps and partial
@@ -1502,9 +1520,11 @@ its vector descriptor. A current length guard on the same vector slot
 can prove an access safe. Calls and possible mutations invalidate that
 length fact.
 
-Release counts can still differ. Go can inline larger helpers. Kern can
-omit a chain of unreachable helpers even when the Go pass keeps a
-reference from one unused body to another.
+Release counts can still differ. Go can inline a loop at a call outside
+another loop in the same caller. Kern checks the whole caller for back
+edges before inlining a loop. Kern can also omit a chain of unreachable
+helpers even when the Go pass keeps a reference from one unused body
+to another.
 The hosted checker has no freestanding target mode for `ENV_HOSTED_ONLY`.
 
 Positive tests inspect inferred types
@@ -1513,15 +1533,15 @@ receiver inference, interface dispatch, variant payloads, integer limits,
 nested closures, thread handles, capability providers and the exact byte
 ranges and permissions of access bindings.
 
-On Linux x86-64 the suite checked all 795 concrete bodies across 15 library
+On Linux x86-64 and macOS arm64 the suite checked all 850 concrete bodies across 16 library
 files in both prelude modes. The Go parser independently counted the
-bodies. The debug library contained 3,403 calls and the release library
-3,399, including 1,193 generic calls in each. Tests inject type and move
+bodies. The debug library contained 3,678 calls and the release library
+3,674, including 1,310 generic calls in each. Tests inject type and move
 errors into temporary library copies to verify that failures reach the CLI.
 The scoped worker tests include 35 parent-access cases compared with Go
 and seven pairs of accepted and rejected lifetime examples.
 
-The [IR tests](../tests/selfhost_ir_test.go) compare 192 native programs
+The [IR tests](../tests/selfhost_ir_test.go) compare 194 native programs
 at `-O0` and `-O2` with the Go interpreter, including trap kinds, files and
 byte ranges. All 183 programs in the runtime corpus run against their
 expected output at both optimization levels, including all three multi-file
@@ -1583,10 +1603,13 @@ During the earlier inliner work on macOS we rebuilt the front end against the pi
 inputs from `93435f2`. Its trimmed release LLVM for the compiler
 matched the build made with the newer Go sources.
 
-The self-hosting suite compared 797,222 tokens on lexically valid inputs.
-Both parsers accepted 924 of 926 files, rejected the same two and matched
-every accepted tree and span. All 4,658 diagnostic comparisons passed,
-including 3,696 seeded mutations. All 74 compiler tests passed through the
+With single-use scalar inlining, stages 2 and 3 again produced identical
+LLVM and matching binaries on each host. Both modes checked 1,805
+signatures and 18,900 calls, including 228 generic calls, with no deferred
+expressions. The suite compared 829,242 tokens on lexically valid inputs.
+Both parsers accepted 935 of 937 files, rejected the same two and matched
+every accepted tree and span. All 4,713 diagnostic comparisons passed,
+including 3,740 seeded mutations. All 76 compiler tests passed through the
 reference test runner and the stage 3 native test driver on Linux and
 macOS. The native test programs finished with zero live allocations.
 The [JSON comparison](../tests/selfhost_json_test.go) matched the reference's
@@ -1597,8 +1620,8 @@ matched on all 680 programs in each mode. Debug accepted 515 and rejected
 
 The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
 ten example projects, 183 runtime fixtures and five C fixtures. On both
-hosts, all 11,304 debug summaries matched Go. In release, all 10,108 common
-functions matched, with identical inventories in 83 of 199 projects.
+hosts, all 11,520 debug summaries matched Go. In release, all 10,263 common
+functions matched, with identical inventories in 85 of 199 projects.
 
 The [site tests](../tests/selfhost_sites_test.go) cover every accepted schema.
 The [layout tests](../tests/selfhost_layout_test.go) cover packed records,
