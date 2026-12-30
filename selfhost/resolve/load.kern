@@ -85,15 +85,29 @@ impl Graph {
         i := self.files.len()
         if i < self.prior.len() {
             hit := false
+            mid := 0usize
             match self.prior.get(i) {
-                Some(prev) => hit = prev.standard == standard && prev.path.equals(path) && str.equal(prev.ast.source(), src.as_view())
+                Some(prev) => {
+                    hit = prev.standard == standard && prev.path.equals(path) && str.equal(prev.ast.source(), src.as_view())
+                    // A rejected module never occupies a discovery slot.
+                    // Leave its tree in the old snapshot for recovery.
+                    if hit {
+                        match module_id(self.files.as_view(), path, expected, standard, prev.ast, errors) {
+                            Some(id) => mid = id
+                            None => return
+                        }
+                    }
+                }
                 None => {}
             }
             if hit {
                 match replace(self.prior.at(i), None) {
                     Some(prev) => {
                         self.reused = self.reused + 1usize
-                        self.attach(path, expected, standard, prev, errors)
+                        prev.mid = mid
+                        prev.partial = false
+                        prev.dirty.clear()
+                        self.files.push(prev)
                         return
                     }
                     None => {}
@@ -108,36 +122,36 @@ impl Graph {
             }
             return
         }
-        self.attach(path, expected, standard, Unit { partial: false, dirty: Vec[usize].new(),
-            path: str.String.from(path), ast: ast, mid: 0usize, standard: standard }, errors)
+        match module_id(self.files.as_view(), path, expected, standard, ast, errors) {
+            Some(mid) => self.files.push(Unit { partial: false, dirty: Vec[usize].new(),
+                path: str.String.from(path), ast: ast, mid: mid, standard: standard })
+            None => return
+        }
     }
+}
 
-    func attach(edit self, path: view[]u8, expected: view[]u8, standard: bool, unit: own Unit, errors: edit[Diagnostics]) {
-        mid := self.files.len()
-        lo := unit.ast.name_start(unit.ast.root_node())
-        hi := unit.ast.name_end(unit.ast.root_node())
-        start := unit.ast.start(unit.ast.root_node())
-        with name := unit.ast.module_name() {
-            if len(expected) > 0usize && !str.equal(expected, name) {
-                errors.mismatch(path, lo, hi, expected)
-                return
-            }
-            for f in self.files.as_view() {
-                if standard == f.standard {
-                    if str.equal(name, f.ast.module_name()) {
-                        mid = f.mid
-                    } else if !standard && same_dir(path, f.path.as_view()) {
-                        errors.mismatch(path, start, start + 6usize, f.ast.module_name())
-                        return
-                    }
+func module_id(files: view[]Unit, path: view[]u8, expected: view[]u8, standard: bool, ast: view[syntax.File], errors: edit[Diagnostics]) -> Option[usize] {
+    mid := len(files)
+    lo := ast.name_start(ast.root_node())
+    hi := ast.name_end(ast.root_node())
+    start := ast.start(ast.root_node())
+    with name := ast.module_name() {
+        if len(expected) > 0usize && !str.equal(expected, name) {
+            errors.mismatch(path, lo, hi, expected)
+            return None
+        }
+        for f in files {
+            if standard == f.standard {
+                if str.equal(name, f.ast.module_name()) {
+                    mid = f.mid
+                } else if !standard && same_dir(path, f.path.as_view()) {
+                    errors.mismatch(path, start, start + 6usize, f.ast.module_name())
+                    return None
                 }
             }
         }
-        unit.mid = mid
-        unit.partial = false
-        unit.dirty.clear()
-        self.files.push(unit)
     }
+    return Some(mid)
 }
 
 func same_dir(a: view[]u8, b: view[]u8) -> bool {

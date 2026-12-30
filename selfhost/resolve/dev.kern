@@ -202,14 +202,14 @@ impl DevSession {
             self.pending.clear()
         }
         self.seq = self.seq + 1u64
-        eligible := self.valid && c.errors.len() == 0usize && self.config.equals(c.manifest_data.as_view())
+        had_valid := self.valid
+        eligible := had_valid && c.errors.len() == 0usize && self.config.equals(c.manifest_data.as_view())
         same := eligible && c.graph.reused == c.graph.files.len() && c.graph.prior.len() == c.graph.files.len()
         partial := !same && eligible && c.action.equals("check") && c.graph.can_recheck(c.names)
         if !partial { c.names.clear() }
         if !same { self.current = false }
         self.valid = false
-        self.config = replace(c.manifest_data, str.String.new())
-        c.graph.prior.clear()
+        if !had_valid { c.graph.prior.clear() }
         c.inventory(same, partial)
         if c.errors.len() == 0usize {
             match self.execute(cfg, c, same) {
@@ -221,6 +221,15 @@ impl DevSession {
                 }
             }
         }
+        // Compare repairs to the last successful check, including every
+        // body still changed since then. Never certify a broken edit.
+        if had_valid && !self.valid {
+            restore_prior(c.graph)
+            self.last = take(c.graph.prior)
+            self.valid = true
+            return c.reply(cfg, self.seq)
+        }
+        self.config = replace(c.manifest_data, str.String.new())
         while c.graph.files.len() != 0usize { self.last.push(c.graph.files.pop()) }
         for i in 0usize..(self.last.len() / 2usize) {
             j := self.last.len() - i - 1usize

@@ -50,6 +50,13 @@ func test_thread() {
 	dev := nativeDev(t, dir, "--stdio", "--affected", "--explain", "--opt=release", "app.kern")
 	expectSelection(t, dev("test"), "full_compile", 5, 0, 0)
 	expectSelection(t, dev("test"), "unchanged", 5, 0, 0)
+	// A failed test compilation must leave both the check snapshot and
+	// the last completed run available for the repair.
+	write("app.kern", strings.Replace(app, "x + 1u64", "false", 1))
+	if r := dev("test"); r.OK || r.Result == nil || r.Result.Tests != nil || r.Result.Reused ||
+		len(r.Diagnostics) != 1 || r.Diagnostics[0].Code != "TYPE_MISMATCH" {
+		t.Fatalf("expected failed compilation, got %+v %+v", r.Result, r.Diagnostics)
+	}
 	app = strings.Replace(app, "+ 1u64", "+ 2u64", 1)
 	write("app.kern", app)
 	if r := dev("check"); !r.OK || r.Result.Function != "app.leaf" {

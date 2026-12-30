@@ -192,6 +192,14 @@ accepted it. Agreement alone would have missed the bug.
   Changing the test helper or runtime header forced a new link. Both
   unpacked kits passed a six-request session covering checks, tests,
   running and building. The resulting program printed `12`.
+- A failed edit used to discard the last successful check. The session
+  now retains it across failed checks and test compilations. Regression
+  tests cover edits to a caller while the callee is still broken, a
+  module rename that rejects an unchanged test file, a broken manifest
+  and a watcher recovering from an empty file. In a separate replay of
+  85 scoped-worker edits on macOS arm64 and Linux x86-64, function-level
+  checks increased from 29 to 80 in both debug and release. All 85
+  responses matched a fresh check for success and diagnostics in each run.
 - The [native selection tests](../../tests/selfhost_affected_test.go)
   exercise edits between checks, callbacks in release mode, closures,
   threads, two generic specializations, methods, hooks, destructors,

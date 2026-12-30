@@ -161,13 +161,16 @@ func TestSelfhostDevChecks(t *testing.T) {
 	check(0, 1, "lib.Cell.Score", "lib.Identity")
 	write("lib/lib.kern", strings.Replace(edit, "self.n + 5u64", "false", 1))
 	check(2, 1, "lib.Cell.Score")
-	check(2, 0)
+	check(2, 1, "lib.Cell.Score")
+	// Editing the caller must not hide the outstanding error in the callee.
+	write("app.kern", app)
+	check(2, 0, "app.other", "lib.Cell.Score")
 	write("lib/lib.kern", lib)
-	check(0, 0)
+	check(0, 0, "app.other", "lib.Cell.Score", "lib.Identity")
 	write("lib/lib.kern", strings.Replace(lib, "Score", "renamed", 1))
 	check(2, 0)
 	write("lib/lib.kern", lib)
-	check(0, 0)
+	check(0, 2)
 	write("extra_test.kern", "module app\nfunc test_oops(){ expect(false) }\n")
 	check(0, 0)
 	write("extra_test.kern", "module app\nfunc test_oops(){ invalid() }\n")
@@ -183,12 +186,56 @@ func TestSelfhostDevChecks(t *testing.T) {
 	if r.OK || len(r.Diagnostics) != 1 || r.Diagnostics[0].Code != "PROJECT_INVALID" {
 		t.Fatal(r)
 	}
+	write("kern.mod", `{"entry":"app.kern"}`)
+	check(0, 2)
 	write("kern.mod", `{"entry":"app.kern","opt":"release"}`)
 	check(0, 0)
 	if bad := dev("nonsense"); bad.OK || bad.Result != nil || bad.Diagnostics[0].Code != "API_UNKNOWN_COMMAND" {
 		t.Fatal(bad)
 	}
 	check(0, 2)
+}
+
+func TestSelfhostDevCheckRecovery(t *testing.T) {
+	for _, mode := range []string{"debug", "release"} {
+		t.Run(mode, func(t *testing.T) {
+			dir, write, clean := selfhostJSONProject(t)
+			opt := "--opt=" + mode
+			dev := nativeDev(t, dir, "--stdio", opt, "main.kern")
+			check := func(status, hits int, function string) {
+				t.Helper()
+				r := dev("check")
+				want := clean(status, &diag.CheckResult{}, "check", opt, "main.kern")
+				if r.OK != (status == 0) || !reflect.DeepEqual(r.Diagnostics, want) {
+					t.Fatalf("session %+v, clean %+v", r.Diagnostics, want)
+				}
+				if x := r.Result; x == nil || x.Hits != hits || x.Function != function || len(x.Functions) != 0 {
+					t.Fatalf("want %d hits, function %q, got %+v", hits, function, x)
+				}
+			}
+			const main = "module app\nfunc f() -> u64 { return 1u64 }\n"
+			const second = "module app\nfunc test_b() {}\n"
+			write("a_test.kern", "module app\nfunc test_a() {}\n")
+			write("b_test.kern", second)
+			write("main.kern", strings.Replace(main, "1u64", "false", 1))
+			check(2, 0, "")
+			check(2, 0, "")
+			write("main.kern", main)
+			check(0, 0, "")
+			// Reject the unchanged first test file, then load the second
+			// into its discovery slot. Rollback must retain both originals.
+			write("main.kern", strings.Replace(main, "app", "changed", 1))
+			write("b_test.kern", strings.Replace(second, "app", "changed", 1))
+			check(2, 0, "")
+			write("main.kern", main)
+			write("b_test.kern", second)
+			check(0, 1, "")
+			write("main.kern", "module app\nfunc f(")
+			check(2, 0, "")
+			write("main.kern", strings.Replace(main, "1u64", "2u64", 1))
+			check(0, 0, "app.f")
+		})
+	}
 }
 
 func TestSelfhostDevWorkerEdits(t *testing.T) {
@@ -204,7 +251,7 @@ func work(c: bool) {
         twice(|| { if c { with t := alias(s) { j := t.spawn(read, x); return } } })
 `
 	const suffix = "\n    }\n}\n"
-	for _, edit := range []struct {
+	for i, edit := range []struct {
 		body   string
 		status int
 	}{{"n := x", 0}, {"x = 1", 2}, {"y := x", 0}, {"x = 2", 2}, {"n := x", 0}} {
@@ -218,7 +265,7 @@ func work(c: bool) {
 		if r.OK != (status == 0) || r.Result == nil || !reflect.DeepEqual(r.Diagnostics, want) {
 			t.Fatalf("%s: session %+v, clean %+v", body, r.Diagnostics, want)
 		}
-		if status == 2 && r.Result.Function != "app.work" {
+		if i > 0 && r.Result.Function != "app.work" {
 			t.Fatalf("expected incremental check of app.work, got %+v", r.Result)
 		}
 	}
@@ -291,7 +338,11 @@ func TestSelfhostDevWatch(t *testing.T) {
 		t.Fatal(r)
 	}
 	write("a.kern", init)
-	if r := read("check"); !r.OK {
+	if r := read("check"); !r.OK || r.Result.Hits != 1 {
+		t.Fatal(r)
+	}
+	write("a.kern", strings.Replace(init, "1u64", "2u64", 1))
+	if r := read("check"); !r.OK || r.Result.Function != "app.f" {
 		t.Fatal(r)
 	}
 }

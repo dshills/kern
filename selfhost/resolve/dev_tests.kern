@@ -60,7 +60,7 @@ impl DevSession {
             incremental = cacheable && !cfg.once
             if testing && cfg.affected {
                 c.mode = str.String.from("full_compile")
-                if cacheable { self.baseline.compare(c, self.config.as_view(), key.as_view()) }
+                if cacheable { self.baseline.compare(c, key.as_view()) }
             }
             c.cached = same && cacheable && self.current && self.runtime.equals(key.as_view())
             if !c.cached {

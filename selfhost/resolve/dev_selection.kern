@@ -31,9 +31,9 @@ impl TestBaseline {
     // Frame every gap, including trailing bytes and file boundaries. A
     // declaration change invalidates the whole comparison, even if all
     // body bytes match. Keep current AST references only for this cycle.
-    func compare(view self, c: edit[DevCycle], config: view[]u8, runtime: view[]u8) {
+    func compare(view self, c: edit[DevCycle], runtime: view[]u8) {
         dev_part(c.next.context, c.root.as_view())
-        dev_part(c.next.context, config)
+        dev_part(c.next.context, c.manifest_data.as_view())
         dev_part(c.next.context, runtime)
         for file in 0usize..c.graph.files.len() {
             with f := c.graph.files.get(file) {

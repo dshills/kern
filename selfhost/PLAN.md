@@ -326,8 +326,12 @@ syntax trees at matching discovery positions and rebuilds import edges.
 On an unchanged successful snapshot, `check` skips semantic work. After
 body-only edits, it reruns resolution and declaration checks and limits
 function body typing and ownership checks to the changed functions and
-methods. A previous error, edited header, changed inventory, initializer
-edit or declared budget can require a full check.
+methods. A failed check preserves the last successful snapshot. The next
+check compares every file against that snapshot, so a second edit cannot
+hide an outstanding error in another function. Reverting exactly to the
+snapshot reuses all module checks. Before the first success, or after a
+change to headers, initializers, the manifest or the file inventory, the
+checker runs a full check. Declared budgets can also require a full check.
 
 `result.trees_reused` includes library trees. `hits` counts project modules
 whose bodies were reused. `rechecked` lists the remaining modules.

@@ -84,8 +84,7 @@ impl Graph {
                 }
             }
         }
-        // A discarded watch poll can lose a tree on a module mismatch.
-        // Treat a missing predecessor as a miss, never an implicit hit.
+        // Every empty slot must correspond to a tree borrowed this cycle.
         if retained != self.reused { return false }
         for i in 0usize..self.files.len() { self.files.at(i).partial = true }
         return true
