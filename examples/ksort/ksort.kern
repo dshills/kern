@@ -26,8 +26,9 @@
 //     runs' next lines, into longer runs until sixteen or fewer are
 //     left, which are merged into the output. Runs are read and written
 //     through io.BufReader and io.BufWriter.
-//   - The sort and the heap are generic functions that take the order
-//     as a closure, so one of each serves every flag.
+//   - Byte sorting partitions spans in place by their first differing
+//     byte. Numeric sorting and the depth fallback use a generic heap
+//     sort. The merge heap uses the same order as the in-memory sort.
 //
 // With no arguments the program sorts data of its own under a budget of
 // 4,096 bytes, which is how it runs as a test.
@@ -147,6 +148,12 @@ func leading(s: view[]u8) -> i64 {
 
 func bytes_before(a: view[]u8, b: view[]u8) -> bool {
     var i: usize = 0usize
+    while i + 8usize <= len(a) && i + 8usize <= len(b) {
+        x := load_be[u64](a, i)
+        y := load_be[u64](b, i)
+        if x != y { return x < y }
+        i = i + 8usize
+    }
     while i < len(a) && i < len(b) {
         if a[i] != b[i] { return a[i] < b[i] }
         i = i + 1usize
@@ -200,6 +207,75 @@ func sort[T](xs: edit[]T, less: closure(view[T], view[T]) -> bool) {
     }
 }
 
+// The bucket for a finished line precedes every byte, including NUL.
+func digit(data: view[]u8, s: Span, pos: usize) -> usize {
+    if pos >= s.n { return 0usize }
+    return usize(data[s.at + pos]) + 1usize
+}
+
+// Sort a range with a known common prefix. Each swap places one span
+// into its final bucket. Only offsets move, even for very long lines.
+// Skip shared prefixes without recursion, and cap the number of nested
+// partitions on skewed inputs by falling back to the in-place heap.
+func radix(xs: edit[]Span, data: view[]u8, prefix: usize, depth: usize) {
+    if len(xs) < 2usize { return }
+    if len(xs) <= 24usize {
+        for i in 1usize..len(xs) {
+            x := xs[i]
+            j := i
+            while j > 0usize {
+                y := xs[j - 1usize]
+                if !bytes_before(data[x.at + prefix:x.at + x.n], data[y.at + prefix:y.at + y.n]) { break }
+                xs[j] = y
+                j = j - 1usize
+            }
+            xs[j] = x
+        }
+        return
+    }
+    if depth >= 16usize {
+        sort(xs, |x, y| bytes_before(data[x.at + prefix:x.at + x.n], data[y.at + prefix:y.at + y.n]))
+        return
+    }
+    first := xs[0usize]
+    pos := first.n
+    for i in 1usize..len(xs) {
+        if pos == prefix { break }
+        x := xs[i]
+        if x.n < pos { pos = x.n }
+        j := prefix
+        while j + 8usize <= pos {
+            if load_le[u64](data, first.at + j) != load_le[u64](data, x.at + j) { break }
+            j = j + 8usize
+        }
+        while j < pos && data[first.at + j] == data[x.at + j] { j = j + 1usize }
+        pos = j
+    }
+    var ends: [257]usize = zero()
+    var next: [257]usize = zero()
+    for x in xs {
+        b := digit(data, x, pos)
+        ends[b] = ends[b] + 1usize
+    }
+    for b in 1usize..257usize {
+        next[b] = ends[b - 1usize]
+        ends[b] = ends[b] + next[b]
+    }
+    for b in 0usize..257usize {
+        while next[b] < ends[b] {
+            at := next[b]
+            dest := digit(data, xs[at], pos)
+            if dest != b { swap_at(xs, at, next[dest]) }
+            next[dest] = next[dest] + 1usize
+        }
+    }
+    for b in 1usize..257usize {
+        lo := ends[b - 1usize]
+        hi := ends[b]
+        if hi > lo + 1usize { radix(xs[lo:hi], data, pos + 1usize, depth + 1usize) }
+    }
+}
+
 // heap_push adds v to a heap whose first element is the one that less
 // puts before every other, and heap_pop takes that element out.
 func heap_push[T](h: edit[Vec[T]], v: own T, less: closure(view[T], view[T]) -> bool) {
@@ -246,7 +322,25 @@ impl Sorter {
     func order(edit self) {
         o := self.o
         with b := self.chunk.bytes.as_view() {
-            sort(self.chunk.spans.as_edit(), |x, y| before(b[x.at : x.at + x.n], b[y.at : y.at + y.n], o))
+            with xs := self.chunk.spans.as_edit() {
+                // Avoid partitioning an already ordered chunk.
+                i := 1usize
+                while i < len(xs) {
+                    prev := xs[i - 1usize]
+                    cur := xs[i]
+                    if before(b[cur.at:cur.at + cur.n], b[prev.at:prev.at + prev.n], o) { break }
+                    i = i + 1usize
+                }
+                if i >= len(xs) { return }
+                if o.numeric {
+                    sort(xs, |x, y| before(b[x.at:x.at + x.n], b[y.at:y.at + y.n], o))
+                } else {
+                    radix(xs, b, 0usize, 0usize)
+                    if o.reverse {
+                        for k in 0usize..len(xs) / 2usize { swap_at(xs, k, len(xs) - 1usize - k) }
+                    }
+                }
+            }
         }
     }
 
@@ -259,12 +353,12 @@ impl Sorter {
                 var same: bool = false
                 if only {
                     match last {
-                        Some(p) => { same = str.equal(b[p.at : p.at + p.n], b[s.at : s.at + s.n]) }
+                        Some(p) => { same = str.equal(b[p.at:p.at + p.n], b[s.at:s.at + s.n]) }
                         None => { }
                     }
                 }
                 if !same {
-                    io.write_to(w, b[s.at : s.at + s.n])?
+                    io.write_to(w, b[s.at:s.at + s.n])?
                     io.write_to(w, "\n")?
                 }
                 last = Some(s)
@@ -304,15 +398,43 @@ impl Sorter {
         return Err(no_memory())
     }
 
-    // feed takes every line of a reader.
+    // Copy complete lines straight from the read buffer into the chunk.
+    // Accumulate only a line that crosses a read, stripping CR only at LF.
     func feed[R: io.Reader](edit self, r: own R) -> Result[(), io.IoErr] {
-        lines := io.BufReader[R].new(r)
-        line := Vec[u8].new()
-        while lines.read_line(line)? {
-            self.take_line(line.as_view())?
-            line.clear()
+        block := Vec[u8].new()
+        block.resize(65536usize, 0u8)
+        carry := Vec[u8].new()
+        while true {
+            n := r.read(block.as_edit())?
+            if n == 0usize { break }
+            with data := block.as_view() {
+                pos := 0usize
+                while pos < n {
+                    match str.find_byte(data[pos:n], 10u8) {
+                        None => { carry.extend(data[pos:n]); break }
+                        Some(k) => {
+                            end := pos + k
+                            if carry.len() == 0usize {
+                                self.terminated(data[pos:end])?
+                            } else {
+                                carry.extend(data[pos:end])
+                                self.terminated(carry.as_view())?
+                                carry.clear()
+                            }
+                            pos = end + 1usize
+                        }
+                    }
+                }
+            }
         }
+        if carry.len() > 0usize { self.take_line(carry.as_view())? }
         return Ok(())
+    }
+
+    func terminated(edit self, line: view[]u8) -> Result[(), io.IoErr] {
+        n := len(line)
+        if n > 0usize && line[n - 1usize] == 13u8 { n = n - 1usize }
+        return self.take_line(line[:n])
     }
 
     // finish writes everything in order to w: the lines in memory when
@@ -327,7 +449,7 @@ impl Sorter {
             path := self.next_run()
             f := io.create(path.as_view())?
             longer := io.BufWriter[io.File].new(f)
-            with rs := self.runs.as_view() { merge(rs[0usize : fan_in], longer, self.o, false)? }
+            with rs := self.runs.as_view() { merge(rs[0usize:fan_in], longer, self.o, false)? }
             longer.flush()?
             for i in 0usize..fan_in { io.remove_file(self.runs.get(i).as_view())? }
             self.runs.remove_prefix(fan_in)
@@ -442,8 +564,8 @@ func check(text: view[]u8, o: Options) -> Checked {
     var prev: Span = Span { at: 0usize, n: 0usize }
     for i in 0usize..len(text) {
         if text[i] == 10u8 {
-            if c.lines > 0u64 && before(text[start : i], text[prev.at : prev.at + prev.n], o) { c.in_order = false }
-            c.sum = wrapping_add(c.sum, str.hash(text[start : i]))
+            if c.lines > 0u64 && before(text[start:i], text[prev.at:prev.at + prev.n], o) { c.in_order = false }
+            c.sum = wrapping_add(c.sum, str.hash(text[start:i]))
             c.lines = c.lines + 1u64
             prev = Span { at: start, n: i - start }
             start = i + 1usize
@@ -478,7 +600,7 @@ func small(label: view[]u8, text: view[]u8, o: Options, dir: view[]u8) -> Result
         for i in 0usize..len(b) {
             if b[i] == 10u8 {
                 print_str("  ")
-                say(b[start : i])
+                say(b[start:i])
                 start = i + 1usize
             }
         }
@@ -623,7 +745,7 @@ func main() -> i32 {
             match io.create(beside.as_view()) {
                 Ok(f) => {
                     w := io.BufWriter[io.File].new(f)
-                    match sort_files(all[at : len(all)], w, o, limit) {
+                    match sort_files(all[at:len(all)], w, o, limit) {
                         Ok(r) => {
                             match w.flush() {
                                 Ok(u) => {
@@ -642,7 +764,7 @@ func main() -> i32 {
             }
         } else {
             w := io.BufWriter[io.Stdout].new(io.stdout())
-            match sort_files(all[at : len(all)], w, o, limit) {
+            match sort_files(all[at:len(all)], w, o, limit) {
                 Ok(r) => {
                     match w.flush() {
                         Ok(u) => { }
