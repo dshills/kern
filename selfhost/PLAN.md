@@ -896,8 +896,14 @@ Cleanup follows the actual writes on each path.
 A successful return requires all fields. Parentheses around a core
 `Result.Err` constructor preserve the failure path. A function or method
 named `Err` can return success and must satisfy the normal output checks.
-For a fallible call with an `out` argument, the caller can use the result
-on the continuing path of `?` or in the successful arm of a `match`.
+A fallible call with an `out` argument must itself be the operand of
+`?` or the subject of a `match`. Parentheses preserve this relationship.
+In `keep(fill(out p))?`, the `?` handles only `keep`. The checker flags
+`fill(out p)` even inside a condition, return or callback. It suggests
+inserting `?` only for a standalone call with a compatible error type.
+The [output tests](../tests/selfhost_output_test.go) compare clean and
+incremental diagnostics and trace destruction when the call is a loop
+condition that can succeed, stop the loop or propagate an error.
 
 [Borrow checks](resolve/loans.kern) distinguish disjoint fields, keep
 arguments borrowed through a call and protect a `with` subject for the

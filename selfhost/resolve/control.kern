@@ -63,7 +63,7 @@ impl Typing {
             self.flow_expr(f, b, VALUE, st, errors)
             self.flow_expr(f, a, STORE, st, errors)
         } else if k == syntax.N_EXPR {
-            self.flow_expr(f, a, READ, st, errors)
+            self.flow_expr(f, a, DISCARD, st, errors)
             if self.terminates(f, a) { st.dead = true }
         } else if k == syntax.N_RETURN {
             mode := VALUE

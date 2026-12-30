@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/dshills/kern/compiler/diag"
+	"github.com/dshills/kern/compiler/incremental"
 	"github.com/dshills/kern/compiler/source"
 )
 
@@ -158,5 +159,156 @@ func TestSelfhostDevOutputEdits(t *testing.T) {
 				t.Fatal(r.Diagnostics)
 			}
 		})
+	}
+}
+
+// Only a direct match or ? owns the success edge of an out call. Using
+// another function's Result would initialize the wrong storage.
+func TestSelfhostOutputResultUse(t *testing.T) {
+	const prefix = `module demo
+func fill(p: out u64) -> Result[(), u8] { p = 5u64; return Ok(()) }
+func keep(r: Result[(), u8]) -> Result[(), u8] { return r }
+func test(r: Result[(), u8]) -> bool { return true }
+func count(r: Result[(), u8]) -> usize { return 1usize }
+func act(f: closure() -> Result[(), u8]) { f() }
+func other(f: closure() -> Result[(), u16]) { f() }
+`
+
+	for _, tc := range []struct {
+		name, body string
+		valid, fix bool
+	}{
+		{"return", "return ((fill(out p)))", false, false},
+		{"indirect return", "fn := fill; return fn(out p)", false, false},
+		{"branch", "if test(fill(out p)) {}", false, false},
+		{"loop", "while test(fill(out p)) { break }", false, false},
+		{"range", "for i in 0usize..count(fill(out p)) {}", false, false},
+		{"nested match", "match keep(fill(out p)) { Ok(x) => {}; Err(e) => {} }", false, false},
+		{"nested try", "keep(fill(out p))?", false, false},
+		{"callback", "act(|| { var p: u64; return fill(out p) })", false, false},
+		{"stored", "r := fill(out p)", false, false},
+		{"statement", "((fill(out p)))", false, true},
+		{"callback statement", "act(|| { var p: u64; fill(out p); return Ok(()) })", false, true},
+		{"try", "return Ok(((fill(out p)))?)", true, false},
+		{"match", "match ((fill(out p))) { Ok(x) => print_u64(p); Err(e) => return Err(e) }", true, false},
+		{"callback error type", "other(|| { var p: u64; fill(out p); return Ok(()) })", false, false},
+		{"callback try", "act(|| { var p: u64; fill(out p)?; print_u64(p); return Ok(()) })", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tc.body
+			if !strings.HasPrefix(body, "return ") {
+				body += "; return Ok(())"
+			}
+			src := prefix + "func run() -> Result[(), u8] { var p: u64; " + body + " }\n"
+			files := []*source.File{{Name: "main.kern", Bytes: []byte(src)}}
+			_, write, run := selfhostJSONProject(t)
+			call := "fill(out p)"
+			if strings.Contains(body, "fn(out p)") {
+				call = "fn(out p)"
+			}
+			start := strings.Index(src, call)
+			at := diag.Span{Start: start, End: start + len(call)}
+			status := 2
+			if tc.valid {
+				status = 0
+			}
+			for _, level := range []string{"debug", "release"} {
+				write("main.kern", src)
+				ref := checkFilesAt(files, "hosted", level)
+				got := run(status, &diag.CheckResult{}, "check", "--opt="+level, "main.kern")
+				for engine, ds := range map[string][]diag.Diagnostic{"Go": ref, "Kern": got} {
+					if tc.valid && len(ds) == 0 {
+						continue
+					}
+					if tc.valid || len(ds) != 1 || ds[0].Code != "INIT_OUT_RESULT_UNHANDLED" || ds[0].Span != at || ds[0].File != "main.kern" || ds[0].Rule != "5.2.3" {
+						t.Errorf("%s %s: unexpected diagnostics %+v", engine, level, ds)
+						continue
+					}
+					var want *diag.StructuredEdit
+					if tc.fix {
+						want = &diag.StructuredEdit{Ops: []diag.StructuredEditOp{diag.InsertAt("main.kern", at.End, "?")}}
+					}
+					if !reflect.DeepEqual(ds[0].Fix, want) {
+						t.Errorf("%s %s: fix %s, want %s", engine, level, fixText(ds[0].Fix), fixText(want))
+					} else if tc.fix {
+						applyFix(t, files, ds[0].Fix)
+						write("main.kern", src[:at.End]+"?"+src[at.End:])
+						run(0, &diag.CheckResult{}, "check", "--opt="+level, "main.kern")
+					}
+				}
+			}
+		})
+	}
+}
+
+// Each successful condition initializes t, even the final false result.
+// On failure next destroys its own output, then drive drops outer.
+func TestSelfhostOutputWhileCondition(t *testing.T) {
+	const src = `module demo
+struct Token nocopy { id: u64 }
+impl Token { destructor(edit self) { print_u64(self.id) } }
+func next(x: out Token, n: u64, fail: bool) -> Result[bool, u8] {
+    x = Token { id: n + 1u64 }
+    if n == 1u64 && fail { return Err(9u8) }
+    return Ok(n < 2u64)
+}
+func drive(fail: bool) -> Result[(), u8] {
+    outer := Token { id: 7u64 }
+    var t: Token
+    n := 0u64
+    while ((next(out t, n, fail)))? {
+        print_str("+")
+        drop(t)
+        n = n + 1u64
+        if n == 1u64 { continue }
+    }
+    print_str("=")
+    print_u64(t.id)
+    return Ok(())
+}
+func main() {
+    match drive(false) { Ok(x) => print_str("Y"); Err(e) => print_str("N") }
+    print_str("|")
+    match drive(true) { Ok(x) => print_str("Y"); Err(e) => print_str("N") }
+}
+`
+	checkOutputTrace(t, src, []byte("+1+2=337Y|+127N"))
+}
+
+func TestSelfhostDevOutputResult(t *testing.T) {
+	const prefix = `module demo
+func fill(p: out u64) -> Result[(), u8] { p = 5u64; return Ok(()) }
+func run() -> Result[(), u8] { var p: u64; `
+	dir, write, clean := selfhostJSONProject(t)
+	dev := nativeDev(t, dir, "--stdio", "main.kern")
+	var session incremental.Session
+	for i, step := range []struct {
+		body  string
+		valid bool
+	}{
+		{"return Ok(fill(out p)?)", true},
+		{"return fill(out p)", false},
+		{"fill(out p)?; return Ok(())", true},
+		{"fill(out p); return Ok(())", false},
+		{"return Ok(fill(out p)?)", true},
+	} {
+		src := prefix + step.body + " }\n"
+		write("main.kern", src)
+		files := []*source.File{{Name: "main.kern", Bytes: []byte(src)}}
+		ds, _, fn, err := session.CheckEdits(files, incremental.Config{Opt: "debug"}, nil)
+		ref := checkFiles(files)
+		if err != nil || (len(ds) == 0) != step.valid || (!step.valid && fn != "demo.run") ||
+			len(ds) != len(ref) || (len(ds) != 0 && !reflect.DeepEqual(ds, ref)) {
+			t.Fatalf("edit %d Go: %q %+v %v, clean %+v", i, fn, ds, err, ref)
+		}
+		r := dev("check")
+		status := 0
+		if !step.valid {
+			status = 2
+		}
+		want := clean(status, &diag.CheckResult{}, "check", "main.kern")
+		if r.OK != step.valid || r.Result == nil || (!step.valid && r.Result.Function != "demo.run") || !reflect.DeepEqual(r.Diagnostics, want) {
+			t.Fatalf("edit %d Kern: %+v %+v, clean %+v", i, r.Result, r.Diagnostics, want)
+		}
 	}
 }

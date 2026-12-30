@@ -2,7 +2,6 @@ package check
 
 import (
 	"fmt"
-	"reflect"
 	"slices"
 
 	"github.com/dshills/kern/compiler/ast"
@@ -35,7 +34,6 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 	case *ast.VarDecl:
 		sym := f.c.info.Decls[s]
 		if s.Init != nil {
-			f.checkOutCallUse(s.Init)
 			f.consumeValue(st, s.Init)
 			f.finish(st, s)
 			if sym != nil {
@@ -50,7 +48,6 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 		}
 		return st
 	case *ast.ShortDecl:
-		f.checkOutCallUse(s.Value)
 		f.consumeValue(st, s.Value)
 		f.finish(st, s)
 		if sym := f.c.info.Decls[s]; sym != nil {
@@ -92,8 +89,7 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 	case *ast.Block:
 		return f.block(st, s)
 	case *ast.ExprStmt:
-		f.checkOutCallUse(s.X)
-		r := f.expr(st, s.X)
+		r := f.exprUse(st, s.X, outDiscarded)
 		if r != nil && r.isAccess {
 			f.closeAccess(r)
 		}
@@ -108,78 +104,9 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 	return st
 }
 
-// checkOutCallUse reports INIT_OUT_RESULT_UNHANDLED when a fallible out call
-// is used other than through ? or as a match subject.
-func (f *fn) checkOutCallUse(e ast.Expr) {
-	if e == nil {
-		return
-	}
-	var walk func(ast.Expr)
-	walk = func(cur ast.Expr) {
-		if cur == nil {
-			return
-		}
-		switch x := cur.(type) {
-		case *ast.Paren:
-			walk(x.X)
-		case *ast.Try:
-			// The direct operand of ? consumes the fallible out call; still
-			// inspect its arguments (and receiver) for nested unhandled calls.
-			if call := unwrapCall(x.X); call != nil {
-				walk(call.Fn)
-				for _, a := range call.Args {
-					walk(a.X)
-				}
-			} else {
-				walk(x.X)
-			}
-		case *ast.ClosureExpr:
-			// Checked in its own body pass.
-		case *ast.CallExpr:
-			if f.hasOutArg(x) {
-				if n, ok := f.c.info.Types[x].(*resolve.Named); ok && n.Decl.Name == "Result" && n.Decl.Module == "core" {
-					f.errorf("INIT_OUT_RESULT_UNHANDLED", x.Pos, "the result of a fallible out call must be consumed by ? or match")
-					// ? is the fix when the enclosing function returns a Result with the
-					// same error type, so the propagated error type-checks
-					if len(f.fd.Ret) == 1 {
-						if r, ok := f.fd.Ret[0].(*resolve.Named); ok && r.Decl == n.Decl && len(r.Args) == 2 && len(n.Args) == 2 && reflect.DeepEqual(r.Args[1], n.Args[1]) {
-							f.fix(diag.InsertAt(f.file, x.End, "?"))
-						}
-					}
-				}
-			}
-			walk(x.Fn)
-			for _, a := range x.Args {
-				walk(a.X)
-			}
-		default:
-			ast.Walk(cur, func(n any) bool {
-				if n == cur {
-					return false
-				}
-				if sub, ok := n.(ast.Expr); ok {
-					walk(sub)
-					return true
-				}
-				return false
-			})
-		}
-	}
-	walk(e)
-}
-
 func unwrapCall(e ast.Expr) *ast.CallExpr {
 	call, _ := unparen(e).(*ast.CallExpr)
 	return call
-}
-
-func (f *fn) hasOutArg(call *ast.CallExpr) bool {
-	for _, a := range call.Args {
-		if a.Out {
-			return true
-		}
-	}
-	return false
 }
 
 // finish runs the conflict check for the accesses of the statement.
@@ -308,7 +235,6 @@ func describePlace(p place) string {
 
 func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 	// RHS first (spec §4), then the target's edit access at store time.
-	f.checkOutCallUse(s.Value)
 	f.consumeValue(st, s.Value)
 	target := f.placeOf(st, s.Target, false)
 	if target == nil {
@@ -477,7 +403,7 @@ func (f *fn) bindAccess(sym *resolve.Symbol, r *result) {
 }
 
 func (f *fn) match(st *flow, s *ast.Match) *flow {
-	r := f.expr(st, s.Subject)
+	r := f.exprUse(st, s.Subject, outHandled)
 	if r != nil && r.owned && r.ownedRoot != nil {
 		t := f.tick()
 		f.accs = append(f.accs, &access{pl: place{root: r.ownedRoot}, kind: accConsume, start: t, end: t, pos: s.Subject.Span()})

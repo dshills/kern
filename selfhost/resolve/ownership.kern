@@ -9,6 +9,7 @@ const READ: usize = 0usize
 const VALUE: usize = 1usize
 const CONSUME: usize = 2usize
 const STORE: usize = 3usize
+const DISCARD: usize = 4usize
 const TRY_CALL: usize = 5usize
 const MATCH_CALL: usize = 6usize
 
@@ -315,7 +316,8 @@ impl Typing {
                 self.set_outputs(f, args, st, LIVE)
             } else if mode != MATCH_CALL {
                 f.error(n, "INIT_OUT_RESULT_UNHANDLED", "consume a fallible out call with ? or match", errors)
-                if self.can_propagate(self.shape(self.fact(n))) {
+                // Only a discarded result can change type without affecting its caller.
+                if mode == DISCARD && self.can_propagate(self.shape(self.fact(n))) {
                     errors.suggest(f.ast.end(n), f.ast.end(n), "?")
                 }
             }

@@ -180,7 +180,10 @@ func (f *fn) markMoved(st *flow, sym *resolve.Symbol, pos ast.Pos) {
 // (consume), a Copy place is read (instantaneous view), a projection is read
 // and closed.
 func (f *fn) consumeValue(st *flow, e ast.Expr) *result {
-	r := f.expr(st, e)
+	return f.consumeResult(st, e, f.expr(st, e))
+}
+
+func (f *fn) consumeResult(st *flow, e ast.Expr, r *result) *result {
 	if r == nil {
 		return nil
 	}
@@ -250,10 +253,24 @@ func (f *fn) exchange(st *flow, target ast.Expr, pos ast.Pos, op string) {
 // expr evaluates an expression for access checking, recording argument
 // accesses in evaluation order (spec §4).
 func (f *fn) expr(st *flow, e ast.Expr) *result {
+	return f.exprUse(st, e, outValue)
+}
+
+type outUse uint8
+
+const (
+	outValue     outUse = iota
+	outDiscarded        // expression statement
+	outHandled          // direct operand of ? or match
+)
+
+// Only parentheses preserve the enclosing use. A receiver or argument
+// of a handled call must have its own match or ? to initialize its outputs.
+func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 	t := f.c.info.Types[e]
 	switch x := e.(type) {
 	case *ast.Paren:
-		return f.expr(st, x.X)
+		return f.exprUse(st, x.X, use)
 	case *ast.Ident, *ast.FieldExpr, *ast.IndexExpr, *ast.SliceExpr:
 		if p := f.placeOf(st, e, true); p != nil {
 			r := &result{pl: *p, t: t}
@@ -306,6 +323,9 @@ func (f *fn) expr(st *flow, e ast.Expr) *result {
 		}
 		return &result{t: t}
 	case *ast.CallExpr:
+		if use != outHandled {
+			f.checkOutResult(x, use)
+		}
 		return f.call(st, x)
 	case *ast.Binary:
 		f.consumeValue(st, x.L)
@@ -324,7 +344,7 @@ func (f *fn) expr(st *flow, e ast.Expr) *result {
 		f.consumeValue(st, x.X)
 		return &result{t: t}
 	case *ast.Try:
-		f.consumeValue(st, x.X)
+		f.consumeResult(st, x.X, f.exprUse(st, x.X, outHandled))
 		// the error path exits every scope (spec §4.1 error propagation),
 		// after the operand's own moves have taken effect
 		f.c.info.Drops[x] = f.exitSyms(st, 0)
@@ -403,6 +423,27 @@ func valueType(t resolve.Type) resolve.Type {
 		return a.Elem
 	}
 	return t
+}
+
+func (f *fn) checkOutResult(call *ast.CallExpr, use outUse) {
+	result, ok := f.c.info.Types[call].(*resolve.Named)
+	if !ok || result.Decl.Name != "Result" || result.Decl.Module != "core" {
+		return
+	}
+	for _, arg := range call.Args {
+		if !arg.Out {
+			continue
+		}
+		f.errorf("INIT_OUT_RESULT_UNHANDLED", call.Pos, "the result of a fallible out call must be consumed by ? or match")
+		// A value context may require the Result itself. Appending ?
+		// would change the type of the expression to its success payload.
+		if use == outDiscarded && len(f.fd.Ret) == 1 {
+			if ret, ok := f.fd.Ret[0].(*resolve.Named); ok && ret.Decl == result.Decl && len(ret.Args) == 2 && len(result.Args) == 2 && resolve.Identical(ret.Args[1], result.Args[1]) {
+				f.fix(diag.InsertAt(f.file, call.End, "?"))
+			}
+		}
+		return
+	}
 }
 
 // call records argument accesses in evaluation order, closes them when the
