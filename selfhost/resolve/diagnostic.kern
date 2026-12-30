@@ -97,6 +97,9 @@ impl Diagnostic {
         if !self.path.equals(b.path.as_view()) { return bytes_before(self.path.as_view(), b.path.as_view()) }
         if self.start != b.start { return self.start < b.start }
         if !self.code.equals(b.code.as_view()) { return bytes_before(self.code.as_view(), b.code.as_view()) }
+        // Invalid roots share the first file's empty span. Keep their
+        // request order, as the reference show-reach driver does.
+        if self.code.equals("GATE_ROOT_INVALID") { return false }
         return bytes_before(self.message.as_view(), b.message.as_view())
     }
     func prepare(edit self, cfg: view[Driver]) {
