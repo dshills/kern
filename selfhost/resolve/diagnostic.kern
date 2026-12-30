@@ -167,8 +167,16 @@ impl Diagnostic {
     }
 }
 
+const CURRENT_SCHEMA: view[]u8 = "0.6"
+
 func envelope(ok: bool) -> str.String {
-    o := str.String.from("{\"schema_version\":\"0.6\",\"ok\":")
+    return envelope_at(CURRENT_SCHEMA, ok)
+}
+
+func envelope_at(wire: view[]u8, ok: bool) -> str.String {
+    o := str.String.from("{\"schema_version\":")
+    json.write_string(wire, o)
+    o.push_str(",\"ok\":")
     if ok { o.push_str("true") } else { o.push_str("false") }
     o.push_str(",\"result\":")
     return o
@@ -198,7 +206,7 @@ func respond(cfg: view[Driver], errors: edit[Diagnostics], sources: view[Vec[str
         if d.code.equals("INTERNAL") { status = 3i32; files = false }
         if status == 0i32 { status = 2i32 }
     }
-    o := envelope(status == 0i32)
+    o := envelope_at(cfg.wire.as_view(), status == 0i32)
     if files {
         o.push_str("{\"files\":[")
         for i in 0usize..sources.len() {
@@ -211,7 +219,7 @@ func respond(cfg: view[Driver], errors: edit[Diagnostics], sources: view[Vec[str
     o.push_str(",\"diagnostics\":[")
     for i in 0usize..errors.len() {
         if i != 0usize { o.push(44u8) }
-        errors.items.get(i).write_json(o)
+        errors.items.get(i).write_version(o, !cfg.wire.equals("0.2"), None)
     }
     o.push_str("]}\n")
     io.write_stdout(o.as_view())?

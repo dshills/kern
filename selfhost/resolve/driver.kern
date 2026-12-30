@@ -11,7 +11,7 @@ const RELEASE_BUILD: usize = 2usize
 struct Driver nocopy {
     dev: bool; stdio: bool; once: bool; affected: bool; explain: bool; destination: str.String
     cases: usize; seed: Option[u64]; capture: bool; replay: bool; tape: Vec[u64]
-    machine: bool; write_format: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
+    machine: bool; wire: str.String; write_format: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
     filter: TestFilter; flag_error: str.String; target: str.String
     native: bool; check: bool; build: bool; run: bool; test: bool
     types: bool; bindings: bool; show: bool; emit: usize
@@ -21,7 +21,7 @@ struct Driver nocopy {
 }
 
 func DriverCommand(cmd: view[]u8) -> bool {
-    return str.equal(cmd, "dev") || str.equal(cmd, "format") || str.equal(cmd, "apply-structured-edit") || str.equal(cmd, "check") || str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "test") || str.equal(cmd, "show-effects")
+    return str.equal(cmd, "version") || str.equal(cmd, "--version") || str.equal(cmd, "dev") || str.equal(cmd, "format") || str.equal(cmd, "apply-structured-edit") || str.equal(cmd, "check") || str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "test") || str.equal(cmd, "show-effects")
 }
 
 func new_driver(cmd: view[]u8) -> Driver {
@@ -32,7 +32,7 @@ func new_driver(cmd: view[]u8) -> Driver {
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
     dev := str.equal(cmd, "dev")
     return Driver { dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
-        machine: DriverCommand(cmd) && !dev, write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
+        machine: DriverCommand(cmd) && !dev, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
         run: str.equal(cmd, "run"), test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
         bindings: false, show: false, emit: emit, opt: 0usize, hooks: false, stack: 0u64,
@@ -75,9 +75,9 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 i = i + 1usize
                 if i >= args.len() || args.get(i).len() == 0usize { return false }
                 if str.equal(arg, "--std") { cfg.std = str.String.from(args.get(i).as_view()) } else if str.equal(arg, "--root") { cfg.home = absolute(cwd, args.get(i).as_view()) } else { cfg.output = absolute(cwd, args.get(i).as_view()) }
-            } else if cfg.emit == SHOW_EFFECTS && str.starts_with(arg, "--target=") {
+            } else if (cfg.emit == SHOW_EFFECTS || (cfg.check && !cfg.dev)) && str.starts_with(arg, "--target=") {
                 cfg.target = str.String.from(arg[9usize:])
-            } else if cfg.test && (str.equal(arg, "--engine=native") || str.equal(arg, "--env=hosted")) {
+            } else if (cfg.test && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.check || cfg.emit == SHOW_EFFECTS) && str.equal(arg, "--env=hosted")) {
                 // The bootstrap compiler has only the hosted native engine.
             } else if cfg.test && str.equal(arg, "--capture") {
                 cfg.capture = true

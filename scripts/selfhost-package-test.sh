@@ -45,6 +45,20 @@ test ! -L "$boot/kern-self"
 cmp "$boot/kern-seed" "$boot/kern-self"
 bin/kern check selfhost/main.kern > "$tmp/check"
 grep -Fq '"ok":true' "$tmp/check"
+bin/kern version > "$tmp/version"
+grep -Fq '"schema_versions":["0.2","0.3","0.4","0.5","0.6"]' "$tmp/version"
+bin/kern --version | cmp - <(bin/kern version --human)
+printf '%s\n' '{"schema_version":"0.2","command":"check","files":["examples/selfhost_ir/main.kern"]}' |
+    bin/kern check > "$tmp/request"
+grep -Fq '"schema_version":"0.2","ok":true' "$tmp/request"
+grep -Fq '"files":["examples/selfhost_ir/main.kern"' "$tmp/request"
+printf '%s\n' '{"schema_version":"0.3","command":"show-effects","files":["examples/selfhost_ir/main.kern"]}' |
+    bin/kern show-effects > "$tmp/effects"
+grep -Fq '"schema_version":"0.3","ok":true' "$tmp/effects"
+grep -Fq '"functions":[{' "$tmp/effects"
+if grep -Fq '"trap_kinds"' "$tmp/effects"; then
+    echo 'Unexpected trap_kinds in a schema 0.3 response' >&2; exit 1
+fi
 printf 'module app\nfunc main( ) {  }\n' > "$tmp/format me.kern"
 bin/kern format --human "$tmp/format me.kern" > "$tmp/canonical"
 test -s "$tmp/canonical"

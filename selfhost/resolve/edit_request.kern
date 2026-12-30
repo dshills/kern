@@ -1,11 +1,12 @@
-// Decode machine edits separately from validation. A numeric offset outside
-// the file is an indexed edit error. A non-integer is a malformed request.
+// Decode the common machine request before project discovery. Keep edit
+// offsets separate from range validation so rejected edits name their op.
 module resolve
 import "std/json"
+import "std/io"
 import "std/str"
 
-struct EditRequest nocopy {
-    version: str.String; command: str.String
+struct MachineRequest nocopy {
+    version: str.String; command: str.String; target: str.String
     present: bool; ops: Vec[EditOp]
 }
 
@@ -78,7 +79,7 @@ func read_edit_op(v: view[json.Value], ops: edit[Vec[EditOp]]) -> bool {
     return true
 }
 
-func read_ops(v: view[json.Value], req: edit[EditRequest]) -> bool {
+func read_ops(v: view[json.Value], req: edit[MachineRequest]) -> bool {
     match v {
         Null => { req.present = false; return true }
         Object(fields) => {
@@ -103,7 +104,8 @@ func read_ops(v: view[json.Value], req: edit[EditRequest]) -> bool {
     }
 }
 
-func decode_edit(v: view[json.Value], req: edit[EditRequest], cfg: edit[Driver], cwd: view[]u8) -> bool {
+func decode_request(v: view[json.Value], req: edit[MachineRequest], cfg: edit[Driver], cwd: view[]u8) -> bool {
+    absolute_names := false
     match v {
         Object(fields) => {
             for field in fields.as_view() {
@@ -112,18 +114,20 @@ func decode_edit(v: view[json.Value], req: edit[EditRequest], cfg: edit[Driver],
                         Text(s) => {
                             if field.key.equals("schema_version") { req.version = str.String.from(s.as_view()) }
                             if field.key.equals("command") { req.command = str.String.from(s.as_view()) }
+                            if field.key.equals("target") { req.target = str.String.from(s.as_view()) }
                         }
                         Null => {}
                         _ => return false
                     }
                 } else if field.key.equals("files") {
                     cfg.files.clear()
+                    absolute_names = false
                     match field.value {
                         Array(files) => {
                             for file in files.as_view() {
                                 match file {
                                     Text(s) => {
-                                        if cfg.files.len() == 0usize && str.starts_with(s.as_view(), "/") { cfg.prefix.clear() }
+                                        if cfg.files.len() == 0usize { absolute_names = str.starts_with(s.as_view(), "/") }
                                         cfg.files.push(absolute(cwd, s.as_view()))
                                     }
                                     _ => return false
@@ -133,10 +137,23 @@ func decode_edit(v: view[json.Value], req: edit[EditRequest], cfg: edit[Driver],
                         Null => {}
                         _ => return false
                     }
+                } else if field.key.equals("roots") {
+                    match field.value {
+                        Null => {}
+                        Array(items) => {
+                            for item in items.as_view() {
+                                match item { Text(s) => {}; _ => return false }
+                            }
+                        }
+                        _ => return false
+                    }
+                } else if field.key.equals("span") {
+                    if !valid_request_span(field.value) { return false }
                 } else if field.key.equals("edit") {
                     if !read_ops(field.value, req) { return false }
                 }
             }
+            if absolute_names { cfg.prefix.clear() }
             return true
         }
         Null => return true
@@ -148,3 +165,58 @@ func known_version(v: view[]u8) -> bool {
     return len(v) == 3usize && str.starts_with(v, "0.") && v[2usize] >= 50u8 && v[2usize] <= 54u8
 }
 
+// A shared request may contain fields used only by other commands.
+// Validate their types before choosing a response version.
+func valid_request_span(v: view[json.Value]) -> bool {
+    match v {
+        Null => return true
+        Object(fields) => {
+            for field in fields.as_view() {
+                if field.key.equals("file") {
+                    match field.value { Text(s) => {}; Null => {}; _ => return false }
+                } else if field.key.equals("start") || field.key.equals("end") {
+                    match field.value {
+                        Null => {}
+                        _ => { match json.as_i64(field.value) { Some(n) => {}; None => return false } }
+                    }
+                }
+            }
+            return true
+        }
+        _ => return false
+    }
+}
+
+func new_request() -> MachineRequest {
+    return MachineRequest { version: str.String.new(), command: str.String.new(), target: str.String.new(),
+        present: false, ops: Vec[EditOp].new() }
+}
+
+// A named entry always wins. Never block a terminal waiting for a JSON
+// document when a project can be loaded from its manifest instead.
+func read_request(cfg: edit[Driver], cwd: view[]u8, command: view[]u8, req: edit[MachineRequest]) -> Result[i32, io.IoErr] {
+    if cfg.files.len() != 0usize || io.is_terminal(io.Stream.Stdin) { return Ok(0i32) }
+    input := io.read_stdin()?
+    bounds := str.trim(input.as_view())
+    if bounds.lo == bounds.hi { return Ok(0i32) }
+    valid := false
+    match json.parse(input.as_view()) {
+        Ok(v) => valid = decode_request(v, req, cfg, cwd)
+        Err(e) => {}
+    }
+    if !valid {
+        return problem(cfg, "", "API_MALFORMED_REQUEST", "expected one JSON request", 2i32)
+    }
+    supported := known_version(req.version.as_view())
+    if supported { cfg.wire = replace(req.version, str.String.new()) }
+    if req.command.len() != 0usize && !req.command.equals(command) {
+        return problem(cfg, "", "API_UNKNOWN_COMMAND", "request command does not match command line", 2i32)
+    }
+    if !supported { return problem(cfg, "", "API_UNSUPPORTED_SCHEMA", "unsupported schema version", 2i32) }
+    if cfg.target.len() == 0usize {
+        cfg.target = replace(req.target, str.String.new())
+    } else if req.target.len() != 0usize && !cfg.target.equals(req.target.as_view()) {
+        return problem(cfg, "", "API_TARGET_CONFLICT", "command line and request targets differ", 2i32)
+    }
+    return Ok(0i32)
+}

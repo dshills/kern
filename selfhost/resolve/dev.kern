@@ -3,7 +3,6 @@
 module resolve
 import "std/io"
 import "std/signal"
-import "std/json"
 import "std/time"
 import "std/str"
 
@@ -100,10 +99,7 @@ impl DevCycle {
             match io.read_file(m.as_view()) {
                 Ok(data) => {
                     self.manifest_data = str.String.from(data.as_view())
-                    match json.parse(data.as_view()) {
-                        Ok(v) => valid = manifest(v, self.root.as_view(), entries, defaults, true, false)
-                        Err(e) => {}
-                    }
+                    valid = parse_manifest(data.as_view(), self.root.as_view(), entries, defaults, true, false)
                 }
                 Err(e) => {}
             }

@@ -1,5 +1,6 @@
 module resolve
 import "std/str"
+import "std/json"
 
 func test_edit_order() {
     ops := Vec[EditOp].new()
@@ -39,3 +40,21 @@ func test_edit_conflicts() {
     expect(failure.reason == INVALID_COORD)
 }
 
+
+func test_machine_request() {
+    cfg := new_driver("check")
+    req := new_request()
+    cfg.prefix.push_str("/project/")
+    match json.parse("{\"schema_version\":\"0.2\",\"files\":[\"/ignored\"],\"files\":[\"src/app.kern\"],\"target\":\"host\"}") {
+        Ok(v) => expect(decode_request(v, req, cfg, "/project"))
+        Err(e) => expect(false)
+    }
+    expect(req.version.equals("0.2"))
+    expect(known_version(req.version.as_view()))
+    expect(known_version(CURRENT_SCHEMA))
+    expect(!known_version("0.1"))
+    expect(req.target.equals("host"))
+    expect(cfg.prefix.equals("/project/"))
+    expect(cfg.files.len() == 1usize)
+    expect(cfg.files.get(0usize).equals("/project/src/app.kern"))
+}

@@ -79,6 +79,7 @@ func effect_rows(g: view[Graph], ctx: view[Lowering], program: edit[ir.Program],
         effect_flag(o, bits, ir.UsesUnsafe)
         o.push_str(",\"label\":\"")
         if (bits & ir.UnknownCall) != 0usize { o.push_str("unknown") } else if (bits & ir.Foreign) != 0usize { o.push_str("assumed-unsafe") } else { o.push_str("proven") }
+        if g.legacy_effects { o.push_str("\"}"); continue }
         o.push_str("\",\"trap_kinds\":[")
         first := true
         for kind in 0usize..13usize {
@@ -95,7 +96,7 @@ func effect_rows(g: view[Graph], ctx: view[Lowering], program: edit[ir.Program],
 func report_effects(cfg: view[Driver], rows: view[]u8) -> Result[i32, io.IoErr] {
     target := str.String.from(cfg.target.as_view())
     if target.len() == 0usize { target = host_target()? }
-    o := envelope(true)
+    o := envelope_at(cfg.wire.as_view(), true)
     o.push_str("{\"target\":")
     json.write_string(target.as_view(), o)
     o.push_str(",\"functions\":[")

@@ -16,6 +16,7 @@ From the extracted directory, run these commands in a fresh shell.
 ```sh
 unset KERN_ROOT KERN_FRONT KERN_FRONT_SHA256
 export PATH="$PWD/bin:$PATH"
+kern --version
 kern check selfhost/main.kern
 kern run examples/selfhost_ir/main.kern
 kern test --human examples/testing/app.kern
@@ -26,6 +27,18 @@ Expect `sum = 50`, four passing stack project tests and eight passing
 byte-packing trials. Add `--capture` to keep minimized failures under
 `kern.regressions/` in your project. Capture needs `shasum` and a filesystem
 that supports hard links. Both compilers read these saved inputs.
+
+For an editor or agent, `kern version` lists supported response schemas.
+With no filenames on the command line, `check`, `show-effects`, `format`
+and `apply-structured-edit` accept one JSON request on standard input.
+For example, run this in the extracted directory.
+
+```sh
+printf '%s\n' '{"schema_version":"0.6","command":"check","files":["examples/testing/app.kern"]}' | kern check
+```
+
+The kit reports version `devel`. Its JSON `commit` and `go` fields are
+empty because the kit embeds neither a revision nor a Go runtime.
 
 Preview a file with `kern format --human app.kern`. Use
 `kern format --human -w app.kern` to rewrite it quietly. The formatter

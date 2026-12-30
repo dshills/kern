@@ -103,12 +103,34 @@ func valid_stack(bytes: u64) -> bool {
 
 struct Defaults nocopy { stack: u64; opt: usize; output: str.String; target: str.String }
 
-func manifest(v: view[json.Value], root: view[]u8, entries: edit[Vec[str.String]], defaults: edit[Defaults], hosted: bool, effects: bool) -> bool {
+// An empty kern.mod marks the root. Only commands without explicit
+// files require an entry, which the caller checks after parsing.
+func parse_manifest(data: view[]u8, root: view[]u8, entries: edit[Vec[str.String]], defaults: edit[Defaults], hosted: bool, allow_target: bool) -> bool {
+    bounds := str.trim(data)
+    if bounds.lo == bounds.hi { return true }
+    match json.parse(data) {
+        Ok(v) => return manifest(v, root, entries, defaults, hosted, allow_target)
+        Err(e) => return false
+    }
+}
+
+func manifest(v: view[json.Value], root: view[]u8, entries: edit[Vec[str.String]], defaults: edit[Defaults], hosted: bool, allow_target: bool) -> bool {
     match v {
         Object(fields) => {
+            // std/json retains repeated keys. Only the final occurrence
+            // of a manifest field is validated (module discovery R21).
+            last := NameTable.new()
+            for i in 0usize..fields.len() { last.insert(fields.get(i).key.as_view(), i + 1usize) }
+            index := 0usize
             for field in fields.as_view() {
-                if field.key.equals("stack_bytes") {
-                    if defaults.stack != 0u64 { return false }
+                index = index + 1usize
+                if lookup(last, field.key.as_view()) != index { continue }
+                if field.key.equals("schema_version") {
+                    match field.value {
+                        Text(s) => { if !known_version(s.as_view()) { return false } }
+                        _ => return false
+                    }
+                } else if field.key.equals("stack_bytes") {
                     match json.as_u64(field.value) {
                         Some(bytes) => {
                             if !valid_stack(bytes) { return false }
@@ -124,13 +146,12 @@ func manifest(v: view[json.Value], root: view[]u8, entries: edit[Vec[str.String]
                         }
                         _ => return false
                     }
-                } else if effects && field.key.equals("target") {
+                } else if allow_target && field.key.equals("target") {
                     match field.value {
                         Text(triple) => { defaults.target = str.String.from(triple.as_view()) }
                         _ => return false
                     }
                 } else if hosted && field.key.equals("output") {
-                    if defaults.output.len() != 0usize { return false }
                     match field.value {
                         Text(path) => {
                             if !valid_path(path.as_view(), true) { return false }
@@ -144,7 +165,6 @@ func manifest(v: view[json.Value], root: view[]u8, entries: edit[Vec[str.String]
                         _ => return false
                     }
                 } else if field.key.equals("entry") {
-                    if entries.len() > 0usize { return false }
                     match field.value {
                         Array(items) => {
                             if items.len() == 0usize { return false }

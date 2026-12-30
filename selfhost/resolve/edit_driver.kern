@@ -4,35 +4,31 @@ import "std/str"
 import "std/json"
 import "syntax"
 
-func edit_response(cfg: view[Driver], wire: view[]u8, result: view[]u8, errors: edit[Diagnostics], index: Option[usize]) -> Result[i32, io.IoErr] {
+func edit_response(cfg: view[Driver], result: view[]u8, errors: edit[Diagnostics], index: Option[usize]) -> Result[i32, io.IoErr] {
     prepare_diagnostics(cfg, errors)
-    o := str.String.from("{\"schema_version\":")
-    json.write_string(wire, o)
+    o := envelope_at(cfg.wire.as_view(), len(result) != 0usize)
     code := 0i32
     if len(result) == 0usize {
-        o.push_str(",\"ok\":false,\"result\":null")
+        o.push_str("null")
         code = 2i32
-    } else {
-        o.push_str(",\"ok\":true,\"result\":")
-        o.push_str(result)
-    }
+    } else { o.push_str(result) }
     o.push_str(",\"diagnostics\":[")
     for i in 0usize..errors.len() {
         if i != 0usize { o.push(44u8) }
-        errors.items.get(i).write_version(o, !str.equal(wire, "0.2"), index)
+        errors.items.get(i).write_version(o, !cfg.wire.equals("0.2"), index)
     }
     o.push_str("]}\n")
     io.write_stdout(o.as_view())?
     return Ok(code)
 }
 
-func edit_error(cfg: view[Driver], version: view[]u8, code: view[]u8, msg: view[]u8) -> Result[i32, io.IoErr] {
+func edit_error(cfg: view[Driver], code: view[]u8, msg: view[]u8) -> Result[i32, io.IoErr] {
     errors := new_diagnostics()
     errors.add("", 0usize, 0usize, code, msg)
-    return edit_response(cfg, version, "", errors, None)
+    return edit_response(cfg, "", errors, None)
 }
 
-func reject_edit(cfg: view[Driver], req: view[EditRequest], path: view[]u8, failure: EditFailure) -> Result[i32, io.IoErr] {
+func reject_edit(cfg: view[Driver], req: view[MachineRequest], path: view[]u8, failure: EditFailure) -> Result[i32, io.IoErr] {
     errors := new_diagnostics()
     if failure.reason == UNKNOWN_DECL {
         errors.add(path, 0usize, 0usize, "EDIT_UNRESOLVED_SYMBOL", "rename_symbol span is not a resolvable declaration")
@@ -41,18 +37,18 @@ func reject_edit(cfg: view[Driver], req: view[EditRequest], path: view[]u8, fail
     } else {
         errors.add(path, 0usize, 0usize, "EDIT_INVALID_SPAN", "invalid edit operation, file or byte range")
     }
-    return edit_response(cfg, req.version.as_view(), "", errors, Some(failure.index))
+    return edit_response(cfg, "", errors, Some(failure.index))
 }
 
 // Parse the edited bytes in memory. Do not load the unedited contents from
 // disk a second time or save anything to the project, even on success.
-func recheck_edits(cfg: view[Driver], root: view[]u8, original: view[Graph], req: view[EditRequest], pieces: view[]Piece) -> Result[i32, io.IoErr] {
+func recheck_edits(cfg: view[Driver], root: view[]u8, original: view[Graph], req: view[MachineRequest], pieces: view[]Piece) -> Result[i32, io.IoErr] {
     errors := new_diagnostics()
     updated := new_graph()
     updated.enforce_budgets = true
     core := library(cfg.std.as_view(), "core")
     if !updated.add(core.as_view(), "core", true, errors) {
-        return edit_error(cfg, req.version.as_view(), "API_FILE_NOT_FOUND", "missing prelude")
+        return edit_error(cfg, "API_FILE_NOT_FOUND", "missing prelude")
     }
     result := str.String.from("{\"files\":[")
     cursor := 0usize
@@ -91,10 +87,10 @@ func recheck_edits(cfg: view[Driver], root: view[]u8, original: view[Graph], req
             check_types(updated, idx, false, CHECK_ONLY, report, tests, cfg.filter, errors)
         }
     }
-    return edit_response(cfg, req.version.as_view(), result.as_view(), errors, None)
+    return edit_response(cfg, result.as_view(), errors, None)
 }
 
-func edit_project(cfg: edit[Driver], req: view[EditRequest], cwd: view[]u8, formatting: bool) -> Result[i32, io.IoErr] {
+func edit_project(cfg: edit[Driver], req: view[MachineRequest], cwd: view[]u8, formatting: bool) -> Result[i32, io.IoErr] {
     first := str.String.new()
     if cfg.files.len() != 0usize { first.push_str(cfg.files.get(0usize).as_view()) }
     root := root_dir(cwd, first.as_view())
@@ -103,19 +99,15 @@ func edit_project(cfg: edit[Driver], req: view[EditRequest], cwd: view[]u8, form
     if regular(m.as_view()) {
         data := io.read_file(m.as_view())?
         defaults := Defaults { stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
-        valid := false
-        match json.parse(data.as_view()) {
-            Ok(v) => valid = manifest(v, root.as_view(), entries, defaults, true, true)
-            Err(e) => {}
-        }
+        valid := parse_manifest(data.as_view(), root.as_view(), entries, defaults, true, true)
         if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
-            return edit_error(cfg, req.version.as_view(), "PROJECT_INVALID", "invalid manifest or missing entry")
+            return edit_error(cfg, "PROJECT_INVALID", "invalid manifest or missing entry")
         }
     } else if cfg.files.len() == 0usize {
-        return edit_error(cfg, req.version.as_view(), "API_NO_FILES", "no project or request files")
+        return edit_error(cfg, "API_NO_FILES", "no project or request files")
     }
     if cfg.files.len() != 0usize { entries = replace(cfg.files, Vec[str.String].new()) }
-    if formatting { return format_entries(cfg, req.version.as_view(), entries) }
+    if formatting { return format_entries(cfg, entries) }
     original := new_graph()
     original.snapshot = true
     errors := new_diagnostics()
@@ -125,9 +117,9 @@ func edit_project(cfg: edit[Driver], req: view[EditRequest], cwd: view[]u8, form
     for d in errors.items.as_view() {
         if !d.code.equals("SYNTAX") { blocked = true }
     }
-    if blocked { return edit_response(cfg, req.version.as_view(), "", errors, None) }
+    if blocked { return edit_response(cfg, "", errors, None) }
     if !req.present {
-        return edit_error(cfg, req.version.as_view(), "API_MALFORMED_REQUEST", "apply-structured-edit requires an edit")
+        return edit_error(cfg, "API_MALFORMED_REQUEST", "apply-structured-edit requires an edit")
     }
     pieces := Vec[Piece].new()
     failure := plan_edits(original, cfg, req.ops, pieces)
@@ -138,33 +130,17 @@ func edit_project(cfg: edit[Driver], req: view[EditRequest], cwd: view[]u8, form
 }
 
 func run_edit(cfg: edit[Driver], cwd: view[]u8, command: view[]u8) -> Result[i32, io.IoErr] {
-    req := EditRequest { version: str.String.new(), command: str.String.new(), present: false, ops: Vec[EditOp].new() }
-    if cfg.files.len() == 0usize {
-        input := io.read_stdin()?
-        valid := false
-        if input.len() == 0usize { valid = true; req.version = str.String.from("0.6") } else {
-            match json.parse(input.as_view()) {
-                Ok(v) => valid = decode_edit(v, req, cfg, cwd)
-                Err(e) => {}
-            }
-        }
-        if !valid { return edit_error(cfg, "0.6", "API_MALFORMED_REQUEST", "expected one structured edit request") }
-    } else { req.version = str.String.from("0.6") }
-    supported := known_version(req.version.as_view())
-    if req.command.len() != 0usize && !req.command.equals(command) {
-        if !supported { req.version = str.String.from("0.6") }
-        return edit_error(cfg, req.version.as_view(), "API_UNKNOWN_COMMAND", "request command does not match command line")
-    }
-    if !supported { return edit_error(cfg, "0.6", "API_UNSUPPORTED_SCHEMA", "unsupported schema version") }
+    req := new_request()
+    status := read_request(cfg, cwd, command, req)?
+    if status != 0i32 { return Ok(status) }
     return edit_project(cfg, req, cwd, str.equal(command, "format"))
 }
-
 
 struct FormatChange nocopy { entry: usize; data: Vec[u8] }
 
 // Format only the named entries. Defer writes until every input has
 // parsed, and leave canonical files alone so their timestamps stay put.
-func format_entries(cfg: view[Driver], wire: view[]u8, entries: view[Vec[str.String]]) -> Result[i32, io.IoErr] {
+func format_entries(cfg: view[Driver], entries: view[Vec[str.String]]) -> Result[i32, io.IoErr] {
     errors := new_diagnostics()
     result := str.String.new()
     changes := Vec[FormatChange].new()
@@ -215,7 +191,7 @@ func format_entries(cfg: view[Driver], wire: view[]u8, entries: view[Vec[str.Str
     if cfg.machine {
         result.push_str("]}")
         if errors.len() != 0usize { result.clear() }
-        return edit_response(cfg, wire, result.as_view(), errors, None)
+        return edit_response(cfg, result.as_view(), errors, None)
     }
     if errors.len() != 0usize {
         prepare_diagnostics(cfg, errors)
