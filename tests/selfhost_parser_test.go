@@ -11,11 +11,12 @@ import (
 
 	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/backend/native"
-	"github.com/dshills/kern/compiler/lexer"
 	"github.com/dshills/kern/compiler/parser"
 	"github.com/dshills/kern/compiler/project"
 	"github.com/dshills/kern/compiler/source"
 )
+
+var selfhostDirs = []string{"tests", "std", "examples", filepath.Join("bench", "kern"), "selfhost"}
 
 // selfhostRejects are syntax errors both parsers must reject
 // (specs/selfhost-parser R3).
@@ -79,12 +80,8 @@ func TestSelfhostParser(t *testing.T) {
 		}
 		return true, ast.Dump(f)
 	}
-	compared, accepted, skipped := 0, 0, 0
+	compared, accepted := 0, 0
 	check := func(path string, src []byte, bodyless bool) {
-		if nonASCIIIdent(src) {
-			skipped++
-			return
-		}
 		compared++
 		gok, gdump := goParse(path, src, bodyless)
 		kok, kdump := run(path, bodyless)
@@ -99,7 +96,7 @@ func TestSelfhostParser(t *testing.T) {
 			}
 		}
 	}
-	for _, d := range []string{"tests", "std", "examples", filepath.Join("bench", "kern")} {
+	for _, d := range selfhostDirs {
 		bodyless := d == "std"
 		_ = filepath.Walk(filepath.Join("..", d), func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !strings.HasSuffix(path, ".kern") {
@@ -162,13 +159,13 @@ func TestSelfhostParser(t *testing.T) {
 	if ok, d := goParse("sample.kern", []byte(sample), false); !ok || d != string(want) {
 		t.Errorf("selfhost_parser.out is not the Go parser's dump of the sample")
 	}
-	t.Logf("compared %d files (%d accepted, %d rejected), skipped %d with non-ASCII identifiers", compared, accepted, compared-accepted, skipped)
+	t.Logf("compared %d files (%d accepted, %d rejected)", compared, accepted, compared-accepted)
 	if compared < 400 {
 		t.Errorf("only %d corpus files compared", compared)
 	}
 }
 
-// selfhostBin builds examples/selfhost_parser natively at release.
+// selfhostBin builds a Kern front-end project natively at release.
 func selfhostBin(t *testing.T, dir string) string {
 	t.Helper()
 	pr := project.Load(dir, []string{"main.kern"})
@@ -192,7 +189,7 @@ func TestSelfhostSpans(t *testing.T) {
 	}
 	bin := selfhostBin(t, filepath.Join("..", "examples", "selfhost_parser"))
 	compared, rejected := 0, 0
-	for _, d := range []string{"tests", "std", "examples", filepath.Join("bench", "kern")} {
+	for _, d := range selfhostDirs {
 		bodyless := d == "std"
 		werr := filepath.Walk(filepath.Join("..", d), func(path string, info os.FileInfo, err error) error {
 			if err != nil {
@@ -235,22 +232,6 @@ func TestSelfhostSpans(t *testing.T) {
 	if compared < 400 {
 		t.Errorf("only %d corpus files compared", compared)
 	}
-}
-
-// nonASCIIIdent reports whether the Go lexer finds an identifier holding a
-// byte at or above 0x80, which the kern lexer does not support.
-func nonASCIIIdent(src []byte) bool {
-	toks, _ := lexer.Lex(src)
-	for _, tk := range toks {
-		if tk.Kind == lexer.Ident {
-			for i := 0; i < len(tk.Text); i++ {
-				if tk.Text[i] >= 0x80 {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 func firstDiff(a, b string) int {

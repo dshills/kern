@@ -10,6 +10,14 @@ runs every case, comparing the standard output and the exit status, byte
 for byte, with the record. It needs no awk on the host
 (`specs/std-regex/SPEC.md` R22).
 
+To run the same cases through the [Kern-built compiler](../../../selfhost/PLAN.md),
+run this from the repository root after rebuilding `kern-self`.
+
+```sh
+KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -v -count=1 ./tests \
+  -run '^TestSelfhostIR$/^native$/^runtime$/^examples$/^kawk$'
+```
+
 ## What is here
 
 - `cases/NNN-name.awk`: the program.

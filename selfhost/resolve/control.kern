@@ -1,0 +1,268 @@
+module resolve
+import "syntax"
+import "std/str"
+
+impl Typing {
+    func check_ownership(edit self, f: view[Unit], list: usize, errors: edit[Diagnostics]) {
+        for i in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            k := f.ast.kind(n)
+            if k == syntax.N_IMPL {
+                self.check_ownership(f, f.ast.child(n, 3usize), errors)
+                dtor := f.ast.child(n, 4usize)
+                if dtor != 0usize && !f.partial { self.ownership(f, dtor, f.ast.child(dtor, 0usize), UNIT, errors) }
+            } else if k == syntax.N_FUNC && f.check_body(n) {
+                self.ownership(f, n, f.ast.child(n, 5usize), self.shape(self.fact(n)).b, errors)
+            }
+        }
+    }
+
+    func ownership(edit self, f: view[Unit], n: usize, body: usize, result: usize, findings: edit[Diagnostics]) {
+        if body == 0usize { return }
+        // Stop on invalid flow in this body, but check independent functions.
+        errors := new_diagnostics()
+        self.context = self.offset + n
+        self.return_type = result
+        st := new_flow(self.access_result(result))
+        if f.ast.kind(n) == syntax.N_DESTRUCTOR {
+            st.bind(self.id(n), LIVE, true, false)
+        } else {
+            self.flow_params(f, f.ast.child(n, 2usize), st, errors)
+        }
+        jumps := Vec[LoopExit].new()
+        self.flow_statement(f, body, st, jumps, errors)
+        if !st.dead && errors.len() == 0usize { st.normal_exit(f, self.symbols.as_view(), body, errors) }
+        self.context = 0usize
+        self.return_type = UNIT
+        if errors.len() != 0usize { findings.append_all(errors) }
+    }
+
+    func flow_statement(edit self, f: view[Unit], n: usize, st: edit[Flow], jumps: edit[Vec[LoopExit]], errors: edit[Diagnostics]) {
+        if n == 0usize || st.dead || errors.len() != 0usize { return }
+        k := f.ast.kind(n)
+        a := f.ast.child(n, 0usize)
+        b := f.ast.child(n, 1usize)
+        if k == syntax.N_BLOCK || k == syntax.N_LIST || k == syntax.N_UNSAFE {
+            mark := st.slots.len()
+            i := 0usize
+            while i < f.ast.child_count(n) && !st.dead && errors.len() == 0usize {
+                self.flow_statement(f, f.ast.child(n, i), st, jumps, errors)
+                i = i + 1usize
+            }
+            st.slots.resize(mark, zero[Slot]())
+        } else if k == syntax.N_SHORT || k == syntax.N_VAR {
+            init := a
+            if k == syntax.N_VAR { init = b }
+            self.flow_expr(f, init, VALUE, st, errors)
+            state := LIVE
+            if init == 0usize { state = UNINIT }
+            st.bind(self.id(n), state, false, false)
+        } else if k == syntax.N_ASSIGN {
+            // Replacing a whole variable can restore a value just moved
+            // by the right hand side. Evaluate the target at store time.
+            self.flow_expr(f, b, VALUE, st, errors)
+            self.flow_expr(f, a, STORE, st, errors)
+        } else if k == syntax.N_EXPR {
+            self.flow_expr(f, a, READ, st, errors)
+            if self.terminates(f, a) { st.dead = true }
+        } else if k == syntax.N_RETURN {
+            mode := VALUE
+            if st.returns_access {
+                // Edits anywhere in the body determine whether a Copy
+                // binding represents its own snapshot or an alias.
+                self.check_access_return(f, a, errors)
+                mode = READ
+            }
+            self.flow_expr(f, a, mode, st, errors)
+            callee := f.ast.child(a, 0usize)
+            failure := f.ast.kind(a) == syntax.N_CALL && self.result_call(a) && str.equal(f.ast.spelling(callee), "Err")
+            if !failure { st.normal_exit(f, self.symbols.as_view(), n, errors) }
+            st.dead = true
+        } else if k == syntax.N_IF {
+            self.flow_expr(f, a, VALUE, st, errors)
+            yes := st.fork()
+            self.flow_statement(f, b, yes, jumps, errors)
+            self.flow_statement(f, f.ast.child(n, 2usize), st, jumps, errors)
+            st.merge(f, self.symbols.as_view(), n, yes, errors)
+        } else if k == syntax.N_FOR || k == syntax.N_WHILE {
+            self.flow_loop(f, n, st, errors)
+        } else if k == syntax.N_BREAK || k == syntax.N_CONTINUE {
+            jumps.push(LoopExit { stop: k == syntax.N_BREAK, path: st.fork() })
+            st.dead = true
+        } else if k == syntax.N_MATCH {
+            self.flow_match(f, n, st, jumps, errors)
+        } else if k == syntax.N_WITH {
+            self.flow_expr(f, b, READ, st, errors)
+            held := st.active.len()
+            if self.access_result(self.fact(b)) { self.hold(f, st, b, b, FREEZE, held, errors) }
+            mark := st.slots.len()
+            i := 0usize
+            while i < f.ast.child_count(a) {
+                st.bind(self.id(f.ast.child(a, i)), LIVE, true, false)
+                i = i + 1usize
+            }
+            edge := jumps.len()
+            self.flow_statement(f, f.ast.child(n, 2usize), st, jumps, errors)
+            // Every exit from this scope joins its workers, including
+            // a break or continue targeting an enclosing loop.
+            scope := self.id(f.ast.child(a, 0usize))
+            st.finish_scope(scope)
+            while edge < jumps.len() {
+                with jump := jumps.at(edge) { jump.path.finish_scope(scope) }
+                edge = edge + 1usize
+            }
+            st.slots.resize(mark, zero[Slot]())
+            st.active.resize(held, zero[Holding]())
+        } else if k == syntax.N_PROVIDE {
+            i := 0usize
+            while i < f.ast.child_count(a) {
+                entry := f.ast.child(a, i)
+                self.flow_expr(f, f.ast.child(entry, 1usize), READ, st, errors)
+                i = i + 1usize
+            }
+            self.flow_statement(f, b, st, jumps, errors)
+        }
+    }
+
+    func cursor_edit(view self, id: usize) -> bool {
+        binding := self.symbols.as_view()[id]
+        return binding.convention == 2usize && self.borrowed_element(id)
+    }
+
+    // A cursor loop can share an enclosing read-only cursor's borrow.
+    // Only the implicit traversal gets this exception, never body reads.
+    func nested_cursor(view self, f: view[Unit], iter: usize, st: view[Flow]) -> bool {
+        base := iter
+        while f.ast.kind(base) == syntax.N_FIELDX || f.ast.kind(base) == syntax.N_PAREN {
+            base = f.ast.child(base, 0usize)
+        }
+        if f.ast.kind(base) != syntax.N_IDENT { return false }
+        for held in st.active.as_view() {
+            if held.cursor_view && held.root == self.id(base) && self.paths_overlap(f, iter, held.path) { return true }
+        }
+        return false
+    }
+
+    func flow_loop(edit self, f: view[Unit], n: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        iter := f.ast.child(n, 0usize)
+        cond := 0usize
+        if f.ast.kind(n) == syntax.N_WHILE { cond = iter }
+        first := self.id(n)
+        second := 0usize
+        if cond == 0usize && len(f.ast.second(n)) != 0usize {
+            for binding in self.second.as_view() {
+                if binding.slot == self.offset + n { second = binding.id }
+            }
+        }
+        cursor := cond == 0usize && self.shape(self.value(self.fact(iter))).tag == NAMED
+        sharing := cursor && !self.cursor_edit(first) && !self.cursor_edit(second)
+        nested := sharing && self.nested_cursor(f, iter, st)
+        if !nested { self.flow_expr(f, iter, READ, st, errors) }
+        jumps := Vec[LoopExit].new()
+        self.loop_paths(f, n, st, first, second, nested, sharing, jumps, errors)
+        before := st.loans.len()
+        // Compare every continuing path with the state just after the
+        // first condition. A break goes directly to the zero-trip join.
+        i := 0usize
+        while i < jumps.len() && errors.len() == 0usize {
+            with edge := jumps.at(i) {
+                if !edge.stop && !edge.path.dead {
+                    // A continue exits any enclosing bindings inside the loop.
+                    edge.path.active.resize(st.active.len(), zero[Holding]())
+                    edge.path.slots.resize(st.slots.len(), zero[Slot]())
+                    self.flow_expr(f, cond, READ, edge.path, errors)
+                    st.back_edge(f, self.symbols.as_view(), n, edge.path, errors)
+                    st.merge_loans(edge.path)
+                }
+            }
+            i = i + 1usize
+        }
+        // A worker from an earlier iteration can still be running. One
+        // replay suffices: the first walk already visited every spawn site.
+        if st.loans.len() > before && errors.len() == 0usize {
+            replay := Vec[LoopExit].new()
+            self.loop_paths(f, n, st, first, second, nested, sharing, replay, errors)
+            // Breaks on later iterations inherit earlier workers too.
+            jumps = replay
+        }
+        if cond != 0usize && always_true(f, cond) { st.dead = true }
+        for edge in jumps.as_view() {
+            if edge.stop { st.merge(f, self.symbols.as_view(), n, edge.path, errors) }
+        }
+    }
+
+    func loop_paths(edit self, f: view[Unit], n: usize, st: view[Flow], first: usize, second: usize, nested: bool, sharing: bool, jumps: edit[Vec[LoopExit]], errors: edit[Diagnostics]) {
+        iter := f.ast.child(n, 0usize)
+        body := st.fork()
+        if f.ast.kind(n) == syntax.N_FOR {
+            body.bind(first, LIVE, self.borrowed_element(first), false)
+            body.bind(second, LIVE, self.borrowed_element(second), false)
+            if !nested && f.ast.kind(iter) != syntax.N_RANGE {
+                hold := FREEZE
+                if sharing { hold = CURSOR_VIEW }
+                self.hold(f, body, iter, iter, hold, st.active.len(), errors)
+            }
+        }
+        self.flow_statement(f, f.ast.child(n, 1usize), body, jumps, errors)
+        jumps.push(LoopExit { stop: false, path: body })
+    }
+
+    func flow_match(edit self, f: view[Unit], n: usize, st: edit[Flow], jumps: edit[Vec[LoopExit]], errors: edit[Diagnostics]) {
+        subject := f.ast.child(n, 0usize)
+        arms := f.ast.child(n, 1usize)
+        move_subject := f.ast.flagged(n, syntax.F_VIEW)
+        mode := MATCH_CALL
+        if move_subject { mode = CONSUME }
+        self.flow_expr(f, subject, mode, st, errors)
+        call := subject
+        while f.ast.kind(call) == syntax.N_PAREN { call = f.ast.child(call, 0usize) }
+        outputs := 0usize
+        if f.ast.kind(call) == syntax.N_CALL && self.result_call(call) {
+            args := f.ast.child(call, 1usize)
+            j := 0usize
+            while j < f.ast.child_count(args) {
+                if f.ast.flagged(f.ast.child(args, j), syntax.F_VIEW) { outputs = args }
+                j = j + 1usize
+            }
+        }
+        joined := st.fork()
+        joined.dead = true
+        seen_ok := false
+        seen_err := false
+        i := 0usize
+        while i < f.ast.child_count(arms) {
+            arm := f.ast.child(arms, i)
+            branch := st.fork()
+            if outputs != 0usize {
+                state := UNINIT
+                if str.equal(f.ast.spelling(arm), "Ok") {
+                    state = LIVE
+                    seen_ok = true
+                } else if str.equal(f.ast.spelling(arm), "Err") {
+                    seen_err = true
+                } else if f.ast.flagged(arm, syntax.F_VIEW) {
+                    if seen_ok == seen_err {
+                        f.error(arm, "INIT_OUT_RESULT_UNHANDLED", "wildcard does not distinguish success from failure", errors)
+                    } else if seen_err { state = LIVE }
+                }
+                self.set_outputs(f, outputs, branch, state)
+            }
+            names := f.ast.child(arm, 1usize)
+            j := 0usize
+            freeze := false
+            while j < f.ast.child_count(names) {
+                id := self.id(f.ast.child(names, j))
+                borrowed := self.borrowed_element(id)
+                if borrowed { freeze = true }
+                branch.bind(id, LIVE, borrowed, false)
+                j = j + 1usize
+            }
+            if freeze { self.hold(f, branch, subject, subject, FREEZE, st.active.len(), errors) }
+            self.flow_statement(f, f.ast.child(arm, 2usize), branch, jumps, errors)
+            joined.merge(f, self.symbols.as_view(), n, branch, errors)
+            i = i + 1usize
+        }
+        st.dead = true
+        st.merge(f, self.symbols.as_view(), n, joined, errors)
+    }
+}

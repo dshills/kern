@@ -1,0 +1,128 @@
+// A parsed file owns its bytes, tokens and node arena together. Consumers
+// use node indices for as long as the file is alive. Zero is the nil node.
+module syntax
+import "std/str"
+
+struct File nocopy {
+    tree: P
+    root: usize
+    errors: Vec[LexErr]
+}
+
+func ParseFile(src: own Vec[u8], bodyless: bool) -> File {
+    toks := Vec[Tok].new()
+    errors := Vec[LexErr].new()
+    with s := src.as_view() { Lex(s, toks, errors) }
+    tree := new_parser(src, toks, bodyless)
+    root := 0usize
+    if errors.len() == 0usize {
+        root = tree.parse_file()
+        if tree.failed { root = 0usize }
+    }
+    return File { tree: tree, root: root, errors: errors }
+}
+
+struct Issue nocopy { Start: usize; End: usize; Message: str.String }
+
+impl File {
+    func error_count(view self) -> usize {
+        if self.tree.failed { return 1usize }
+        return self.errors.len()
+    }
+    func issue(view self, i: usize) -> Issue {
+        if self.tree.failed {
+            return Issue { Start: self.tree.es, End: self.tree.ee, Message: str.String.from(self.tree.emsg.as_view()) }
+        }
+        e := self.errors.as_view()[i]
+        return Issue { Start: e.s, End: e.e, Message: lex_message(self.tree.src.as_view(), e) }
+    }
+    func valid(view self) -> bool { return self.root != 0usize }
+    // Node handles belong to this file. Use valid() before traversal.
+    func root_node(view self) -> usize { return self.root }
+    func module_name(view self) -> view[]u8 {
+        return self.tree.src.as_view()[self.tree.ns(self.root):self.tree.ne(self.root)]
+    }
+    // The primary source spelling is the declaration name or the raw
+    // import literal. Anonymous nodes (such as impl) have no spelling.
+    func spelling(view self, n: usize) -> view[]u8 {
+        return self.tree.src.as_view()[self.tree.ns(n):self.tree.ne(n)]
+    }
+    func name_start(view self, n: usize) -> usize { return self.tree.ns(n) }
+    func name_end(view self, n: usize) -> usize { return self.tree.ne(n) }
+    func second_start(view self, n: usize) -> usize {
+        with x := self.tree.nodes.get(n) { return x.s2 }
+    }
+    func second_end(view self, n: usize) -> usize {
+        with x := self.tree.nodes.get(n) { return x.e2 }
+    }
+    // Module qualifier, release name or second loop variable.
+    func second(view self, n: usize) -> view[]u8 {
+        return self.tree.src.as_view()[self.second_start(n):self.second_end(n)]
+    }
+    func source(view self) -> view[]u8 { return self.tree.src.as_view() }
+    func import_path(view self, n: usize) -> str.String {
+        return self.string_literal(n)
+    }
+    func string_literal(view self, n: usize) -> str.String {
+        path := str.String.new()
+        if self.kind(n) == N_IMPORT || self.kind(n) == N_STRING {
+            string_value(self.tree.src.as_view(), self.name_start(n), self.name_end(n), path, false)
+        }
+        return path
+    }
+    func primitive_name(view self, n: usize) -> bool {
+        return self.tree.is_prim(self.name_start(n), self.name_end(n))
+    }
+    func node_count(view self) -> usize { return self.tree.nodes.len() }
+    func number(view self, n: usize) -> u64 { return self.tree.nv(n) }
+    func flagged(view self, n: usize, flag: u32) -> bool { return self.tree.has(n, flag) }
+    func suffix(view self, n: usize) -> view[]u8 {
+        end := self.name_end(n)
+        size := suffix_len(self.tree.src.as_view(), self.name_start(n), end)
+        return self.tree.src.as_view()[end - size:end]
+    }
+    func kind(view self, n: usize) -> u32 { return self.tree.nk(n) }
+    func child_count(view self, n: usize) -> usize { return self.tree.nlen(n) }
+    func child(view self, n: usize, i: usize) -> usize { return self.tree.kid(n, i) }
+    func start(view self, n: usize) -> usize { return self.tree.pstart(n) }
+    func end(view self, n: usize) -> usize { return self.tree.pend(n) }
+    func imports(view self) -> usize { return self.tree.kid(self.root, 0usize) }
+    func declarations(view self) -> usize { return self.tree.kid(self.root, 1usize) }
+
+    func diagnostics(view self, o: edit[str.String]) {
+        self.report_errors("", o)
+    }
+    func report_errors(view self, path: view[]u8, o: edit[str.String]) {
+        if self.tree.failed {
+            diag_line(path, self.tree.es, self.tree.ee, self.tree.emsg.as_view(), o)
+        } else {
+            lexical_errors(path, self.tree.src.as_view(), self.errors, o)
+        }
+    }
+    func dump(edit self, spans: bool, o: edit[str.String]) {
+        if !self.valid() { return }
+        self.tree.spans = spans
+        self.tree.node(self.root, o)
+        o.push(10u8)
+    }
+}
+
+func lexical_errors(path: view[]u8, s: view[]u8, errs: view[Vec[LexErr]], o: edit[str.String]) {
+    for e in errs.as_view() {
+        m := lex_message(s, e)
+        diag_line(path, e.s, e.e, m.as_view(), o)
+    }
+}
+
+func lex_message(s: view[]u8, e: LexErr) -> str.String {
+    m := Vec[u8].new()
+    if e.k == LE_ESCAPE {
+        m.extend("unknown escape")
+    } else if e.k == LE_UNTERMINATED {
+        m.extend("unterminated string")
+    } else {
+        m.extend("unexpected character ")
+        quote_char(s[e.s:e.e], m)
+    }
+    return str.String.from(m.as_view())
+}

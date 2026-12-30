@@ -27,11 +27,6 @@ func run_on(src: own Vec[u8], bodyless: bool, spans: bool, diags: bool) -> i32 {
         println()
         return 1i32
     }
-    if r == 2u32 {
-        print_str("unsupported")
-        println()
-        return 1i32
-    }
     print_str(o.as_view())
     return 1i32
 }

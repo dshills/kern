@@ -1,0 +1,332 @@
+// Linked only into native test binaries. Run each test in a fresh
+// process, even if the parent has a configured main thread or live workers.
+// The handler sends the TrapInfo kind over a separate pipe. Neither an exit
+// code nor text written by the test can stand in for that notification.
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <spawn.h>
+#include <signal.h>
+#include <time.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
+extern char **environ;
+extern void kern_set_args(int32_t, char **);
+extern int32_t kern_io_flush_stdout(void);
+extern void *kern_set_handler(void *);
+extern int32_t kern_run_main(int32_t (*)(void));
+static char *executable;
+static void (*selected)(void);
+enum { report_fd = 3 };
+
+static void report_trap(void *info) {
+    // TrapInfo.kind is the first byte. The handler may run on a signal stack.
+    ssize_t n;
+    do n = write(report_fd, info, 1); while (n < 0 && errno == EINTR);
+    _exit(n == 1 ? 0 : 1);
+}
+
+// The Kern driver supplies canonical lowercase hex. Read the same tape
+// as std/prop, with implicit zero words after the last replay entry.
+uint64_t kern_test_input(uint64_t index) {
+    const char *p = getenv("KERN_PROP_TAPE");
+    if (!p) abort();
+    while (index) {
+        p = strchr(p, ',');
+        if (!p) return 0;
+        ++p;
+        --index;
+    }
+    return strtoull(p, NULL, 16);
+}
+
+static int32_t run_normal(void) {
+    selected();
+    return 0;
+}
+
+static int32_t run_child(void) {
+    kern_set_handler(report_trap);
+    selected();
+    return 1; // A normal return never satisfies an expected trap.
+}
+
+// The machine driver starts this supervisor once per test. A test can
+// spawn children that inherit its pipes. Give it a fresh process group
+// and a monotonic deadline, independent of activity on either pipe.
+enum { capture_limit = 65536 };
+struct capture {
+    unsigned char head[capture_limit], tail[capture_limit];
+    size_t out, err;
+    int truncated, different;
+    FILE *spill;
+    const char *path;
+    char mode;
+};
+
+static int capture_bytes(struct capture *c, int stream, unsigned char *buf, size_t n) {
+    if (stream) {
+        size_t offset = c->err % capture_limit;
+        size_t first = capture_limit - offset;
+        if (first > n) first = n;
+        memcpy(c->tail + offset, buf, first);
+        memcpy(c->tail, buf + first, n - first);
+        c->err += n;
+        return 0;
+    }
+    size_t first = capture_limit - c->out;
+    if (first > n) first = n;
+    memcpy(c->head + c->out, buf, first);
+    c->out += first;
+    if (first == n) return 0;
+    c->truncated = 1;
+    // Only overflow from a two-configuration run needs disk space.
+    // Keep it in the compiler's private scratch directory for an exact
+    // comparison even when the first 64 KiB agree.
+    if (c->mode == 'n' || c->different) return 0;
+    if (!c->spill) {
+        c->spill = fopen(c->path, c->mode == 'w' ? "wbx" : "rb");
+        if (!c->spill) {
+            if (c->mode != 'r' || errno != ENOENT) return -1;
+            c->different = 1;
+            return 0;
+        }
+    }
+    buf += first;
+    n -= first;
+    if (c->mode == 'w') return fwrite(buf, 1, n, c->spill) == n ? 0 : -1;
+    unsigned char other[8192];
+    if (fread(other, 1, n, c->spill) != n || memcmp(buf, other, n)) c->different = 1;
+    return ferror(c->spill) ? -1 : 0;
+}
+
+static int64_t monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int observe(char **argv) {
+    char *end;
+    long seconds = strtol(argv[2], &end, 10);
+    if (*end || seconds < 1 || seconds > 3600 || strlen(argv[3]) != 1 ||
+        !strchr("nwr", argv[3][0])) return 2;
+    struct capture c = {.mode = argv[3][0], .path = argv[4]};
+    char *args[] = {executable, "--kern-observed", argv[5], NULL};
+    int fd[2][2] = {{-1, -1}, {-1, -1}};
+    int result = 1, status = 0, timeout = 0, pending[2] = {-1, -1};
+    pid_t child = -1;
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t actions;
+    if (posix_spawnattr_init(&attr)) return 1;
+    if (posix_spawn_file_actions_init(&actions)) {
+        posix_spawnattr_destroy(&attr);
+        return 1;
+    }
+    if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP) ||
+        posix_spawnattr_setpgroup(&attr, 0)) goto done;
+    struct pollfd p[2];
+    for (int i = 0; i < 2; i++) {
+        if (pipe(fd[i]) || fcntl(fd[i][0], F_SETFL, O_NONBLOCK) < 0 ||
+            posix_spawn_file_actions_addclose(&actions, fd[i][0]) ||
+            posix_spawn_file_actions_adddup2(&actions, fd[i][1], i + 1) ||
+            posix_spawn_file_actions_addclose(&actions, fd[i][1])) goto done;
+        p[i] = (struct pollfd){.fd = fd[i][0], .events = POLLIN};
+    }
+    int64_t start = monotonic_ms();
+    if (start < 0 || posix_spawnp(&child, executable, &actions, &attr, args, environ)) {
+        child = -1;
+        goto done;
+    }
+    for (int i = 0; i < 2; i++) { close(fd[i][1]); fd[i][1] = -1; }
+    for (;;) {
+        int64_t now = monotonic_ms();
+        if (now < 0) goto done;
+        int64_t left = start + seconds * 1000 - now;
+        if (child > 0) {
+            pid_t r = waitpid(child, &status, WNOHANG);
+            if (r < 0 && errno != EINTR) goto done;
+            if (r == child) child = -1;
+            else if (r == 0 && left <= 0) {
+                timeout = 1;
+                if (kill(-child, SIGKILL) && errno != ESRCH) goto done;
+                do r = waitpid(child, &status, 0); while (r < 0 && errno == EINTR);
+                if (r != child) goto done;
+                child = -1;
+            }
+        }
+        // A descendant may keep writing after a normal exit. Drain only
+        // bytes already in each pipe, even if it never reaches EOF.
+        if (child < 0) {
+            for (int i = 0; i < 2; i++) {
+                if (p[i].fd < 0) continue;
+                if (pending[i] < 0 && ioctl(p[i].fd, FIONREAD, &pending[i])) goto done;
+                if (!pending[i]) p[i].fd = -1;
+            }
+            if (p[0].fd < 0 && p[1].fd < 0) break;
+        }
+        int wait = p[0].fd < 0 && p[1].fd < 0 ? 1 : 20;
+        if (left < wait) wait = left > 0 ? (int)left : 0;
+        if (child < 0) wait = 0;
+        int ready = poll(p, 2, wait);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) goto done;
+        if (child < 0 && !ready) break;
+        for (int i = 0; i < 2; i++) {
+            if (!p[i].revents) continue;
+            unsigned char buf[8192];
+            size_t limit = sizeof buf;
+            if (pending[i] >= 0 && (size_t)pending[i] < limit) limit = (size_t)pending[i];
+            ssize_t n = read(p[i].fd, buf, limit);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            if (n < 0 || capture_bytes(&c, i, buf, (size_t)n)) goto done;
+            if (pending[i] >= 0) pending[i] -= (int)n;
+            if (!n) p[i].fd = -1;
+        }
+    }
+    if (c.spill && c.mode == 'r') {
+        if (fgetc(c.spill) != EOF) c.different = 1;
+        if (ferror(c.spill)) goto done;
+    }
+    // Five bytes precede the stdout head. Stderr carries its own tail.
+    // Keep the status and signal distinct, including a deliberate exit(134).
+    unsigned char header[] = {WIFEXITED(status) ? WEXITSTATUS(status) : 0,
+        WIFSIGNALED(status) ? WTERMSIG(status) : 0, timeout, c.truncated, c.different};
+    size_t endpos = c.err % capture_limit;
+    if (fwrite(header, 1, sizeof header, stdout) != sizeof header ||
+        fwrite(c.head, 1, c.out, stdout) != c.out || fflush(stdout)) goto done;
+    if (c.err >= capture_limit &&
+        fwrite(c.tail + endpos, 1, capture_limit - endpos, stderr) != capture_limit - endpos) goto done;
+    if (fwrite(c.tail, 1, endpos, stderr) != endpos || fflush(stderr)) goto done;
+    result = 0;
+done:
+    if (child > 0) {
+        kill(-child, SIGKILL);
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    }
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++)
+        if (fd[i][j] >= 0) close(fd[i][j]);
+    if (c.spill && fclose(c.spill)) result = 1;
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    return result;
+}
+
+int32_t kern_test_main(int32_t argc, char **argv, int32_t (*driver)(void),
+                       void (*const *cases)(void), uint64_t count) {
+    if (argc < 1) return 1;
+    executable = argv[0];
+    if (argc == 6 && strcmp(argv[1], "--kern-observe") == 0) {
+        if (!*argv[5] || argv[5][strspn(argv[5], "0123456789")]) return 2;
+        return observe(argv);
+    }
+    kern_set_args(1, argv);
+    if (argc == 1) return kern_run_main(driver);
+    // A decimal argument selects a single test in discovery order.
+    // Internal runner calls address the validated instruction directly.
+    int trap = argc == 3 && strcmp(argv[1], "--kern-trap-test") == 0;
+    int ordinary = argc == 3 && strcmp(argv[1], "--kern-test") == 0;
+    int observed = argc == 3 && strcmp(argv[1], "--kern-observed") == 0;
+    if (!trap && !ordinary && !observed && argc != 2) return 2;
+    const char *number = argv[argc - 1];
+    if (!*number || number[strspn(number, "0123456789")]) return 2;
+    uint64_t i = strtoull(number, NULL, 10);
+    if (argc == 2 || observed) {
+        uint64_t ordinal = i;
+        for (i = 0; i < count; i++) {
+            if (!cases[i]) continue;
+            if (!ordinal) break;
+            ordinal--;
+        }
+    }
+    if (i >= count || !cases[i]) return 2;
+    selected = cases[i];
+#ifdef __linux__
+    // Piped core handlers can serialize simultaneous expected traps, even
+    // with RLIMIT_CORE set to zero. Only the supervised test opts out.
+    // Running the executable by ordinal still allows normal debugging.
+    if (observed) (void)prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L);
+#endif
+    if (!trap) return kern_run_main(run_normal);
+    if (fcntl(report_fd, F_SETFD, FD_CLOEXEC) < 0) return 1;
+    return kern_run_main(run_child);
+}
+
+static int wait_status(pid_t child) {
+    int status;
+    pid_t waited;
+    do waited = waitpid(child, &status, 0); while (waited < 0 && errno == EINTR);
+    if (waited != child) return -1;
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int run_case(uint64_t index, int trap) {
+    char id[24];
+    snprintf(id, sizeof id, "%" PRIu64, index);
+    char *args[] = {executable, trap ? "--kern-trap-test" : "--kern-test", id, NULL};
+    pid_t child;
+    if (kern_io_flush_stdout() != 0) return -1;
+    if (!trap) {
+        if (posix_spawnp(&child, executable, NULL, NULL, args, environ) != 0) return -1;
+        return wait_status(child);
+    }
+    int fd[2];
+    if (pipe(fd) != 0) return -1;
+    // A child may start another process. Never wait for an inherited
+    // descriptor to close after the test process has already terminated.
+    if (fcntl(fd[0], F_SETFL, O_NONBLOCK) < 0) {
+        close(fd[0]);
+        close(fd[1]);
+        return -1;
+    }
+    posix_spawn_file_actions_t actions;
+    int err = posix_spawn_file_actions_init(&actions);
+    if (!err) {
+        err = posix_spawn_file_actions_addclose(&actions, fd[0]);
+        if (!err) err = posix_spawn_file_actions_adddup2(&actions, fd[1], report_fd);
+        if (!err && fd[1] != report_fd) err = posix_spawn_file_actions_addclose(&actions, fd[1]);
+        if (!err) err = posix_spawnp(&child, executable, &actions, NULL, args, environ);
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(fd[1]);
+    int result = -1;
+    if (!err && wait_status(child) == 0) {
+        unsigned char kind;
+        ssize_t n;
+        do n = read(fd[0], &kind, 1); while (n < 0 && errno == EINTR);
+        if (n == 1) result = kind;
+    }
+    close(fd[0]);
+    return result;
+}
+
+void kern_test_expect(uint64_t index, int32_t expected, const char *name, uint64_t length) {
+    static const char *const kinds[] = {"bounds", "overflow", "div_zero", "shift",
+        "conversion", "generation", "vacant", "identity", "disjoint", "oom",
+        "stack", "explicit", "unreachable"};
+    // NormalReturn follows the last trap kind in the compiler IR.
+    if (expected == (int32_t)(sizeof kinds / sizeof *kinds)) {
+        int code = run_case(index, 0);
+        if (code < 0) {
+            fprintf(stderr, "FAIL %.*s could not run test\n", (int)length, name);
+            exit(1);
+        }
+        if (code) exit(code);
+        return;
+    }
+    int actual = run_case(index, 1);
+    if (actual == expected) return;
+    const char *got = (unsigned)actual < sizeof kinds / sizeof *kinds ? kinds[actual] : "no trap report";
+    fprintf(stderr, "FAIL %.*s expected trap %s, got %s\n", (int)length, name, kinds[expected], got);
+    exit(1);
+}

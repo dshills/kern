@@ -1,0 +1,97 @@
+// Section 4.1 layout on the supported 64-bit targets. Compute each
+// aggregate once, after its inline children. Pointers break recursion.
+module ir
+
+const MaxSize: usize = 1099511627776usize
+struct Representation { Size: usize; Alignment: usize }
+
+func scalar(size: usize) -> Representation {
+    return Representation { Size: size, Alignment: size }
+}
+
+func representation(layouts: view[Vec[Layout]], ty: usize) -> Representation {
+    if ty >= Aggregate { return layouts.get(ty - Aggregate).ABI }
+    if ty == Byte || ty == S8 || ty == Bool { return scalar(1usize) }
+    if ty == S16 || ty == U16 { return scalar(2usize) }
+    if ty == S32 || ty == U32 || ty == Single { return scalar(4usize) }
+    return scalar(8usize)
+}
+
+func rounded(size: usize, alignment: usize) -> usize {
+    return ((size + alignment - 1usize) / alignment) * alignment
+}
+
+func record_abi(layouts: view[Vec[Layout]], fields: view[]usize) -> Representation {
+    result := Representation { Size: 0usize, Alignment: 1usize }
+    for field in fields {
+        child := representation(layouts, field)
+        if child.Alignment > result.Alignment { result.Alignment = child.Alignment }
+        result.Size = rounded(result.Size, child.Alignment) + child.Size
+        if result.Size >= MaxSize { result.Size = MaxSize }
+    }
+    result.Size = rounded(result.Size, result.Alignment)
+    return result
+}
+
+impl Layout {
+    func measure(edit self, layouts: view[Vec[Layout]]) -> Representation {
+        offsets := Vec[usize].new()
+        abi := self.compute(layouts, offsets)
+        self.Offsets = offsets
+        return abi
+    }
+
+    func compute(view self, layouts: view[Vec[Layout]], offsets: edit[Vec[usize]]) -> Representation {
+        offsets.clear()
+        if self.Packed {
+            size := 0usize
+            for field in self.Fields.as_view() {
+                size = size + representation(layouts, field).Size
+                if size >= MaxSize { return Representation { Size: MaxSize, Alignment: 1usize } }
+            }
+            return Representation { Size: size, Alignment: 1usize }
+        }
+        if self.Kind == Record || self.Kind == AccessGroup || self.Kind == AtomicCell { return record_abi(layouts, self.Fields.as_view()) }
+        if self.Kind == Fixed {
+            elem := representation(layouts, self.Fields.as_view()[0usize])
+            if elem.Size != 0usize && self.Count > MaxSize / elem.Size { elem.Size = MaxSize } else {
+                elem.Size = elem.Size * self.Count
+            }
+            return elem
+        }
+        if self.Kind == Tagged {
+            // Lay out each alternative like a struct, starting all payloads
+            // at the same aligned offset just after the discriminant.
+            tag := 1usize
+            if self.Count > 256usize { tag = 2usize }
+            payload := 0usize
+            alignment := 1usize
+            for i in 0usize..self.Count {
+                start := self.Starts.as_view()[i]
+                end := self.Starts.as_view()[i + 1usize]
+                alt := record_abi(layouts, self.Fields.as_view()[start:end])
+                if alt.Size > payload { payload = alt.Size }
+                if alt.Alignment > alignment { alignment = alt.Alignment }
+            }
+            base := rounded(tag, alignment)
+            for i in 0usize..self.Count {
+                offset := base
+                for j in self.Starts.as_view()[i]..self.Starts.as_view()[i + 1usize] {
+                    field := representation(layouts, self.Fields.as_view()[j])
+                    offset = rounded(offset, field.Alignment)
+                    offsets.push(offset)
+                    offset = offset + field.Size
+                }
+            }
+            if alignment < tag { alignment = tag }
+            return Representation { Size: rounded(base + payload, alignment), Alignment: alignment }
+        }
+        if self.Kind == Vector { return Representation { Size: 24usize, Alignment: 8usize } }
+        if self.Kind == Sequence || self.Kind == Closure { return Representation { Size: 16usize, Alignment: 8usize } }
+        return scalar(8usize)
+    }
+}
+
+func unit_type(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    return ty >= Aggregate && layouts.get(ty - Aggregate).Kind == Record && layouts.get(ty - Aggregate).Name.equals("()")
+}

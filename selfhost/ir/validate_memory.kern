@@ -1,0 +1,356 @@
+module ir
+
+// Only inline storage inherits the alignment of a packed record.
+// Box, vector and handle headers may be unaligned. Their payloads
+// live elsewhere, so their alignment (including atomics) is independent.
+func packable(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    if ty < Aggregate { return true }
+    kind := layouts.get(ty - Aggregate).Kind
+    if kind == AtomicCell { return false }
+    if kind == Record || kind == Fixed || kind == Tagged {
+        for i in 0usize..layouts.get(ty - Aggregate).Fields.len() {
+            child := layouts.get(ty - Aggregate).Fields.as_view()[i]
+            if child >= ty || !packable(layouts, child) { return false }
+        }
+    }
+    return true
+}
+
+impl Layout {
+    func matches(view self, fn: view[Function]) -> bool {
+        if self.Kind != Callback || fn.ClosureType != Void || fn.ReturnsAddress != self.ReturnsAddress || fn.Result != self.Result || fn.params != self.Params.len() || fn.Slots.len() < fn.params { return false }
+        for i in 0usize..fn.params {
+            a := self.Params.as_view()[i]
+            b := fn.Slots.as_view()[i]
+            if a.ty != b.ty || a.Borrowed != b.Borrowed || a.Output != b.Output { return false }
+        }
+        return true
+    }
+
+    func valid(view self, ty: usize, p: view[Program]) -> bool {
+        if self.ReturnsAddress && self.Kind != Callback { return false }
+        if self.Packed && self.Kind != Record { return false }
+        if self.Kind == AccessGroup {
+            if self.Count < 2usize || self.Fields.len() != self.Count || self.Owned || self.Destructor != 0usize { return false }
+            for field in self.Fields.as_view() {
+                if field < Aggregate || field >= ty { return false }
+                kind := p.Layouts.get(field - Aggregate).Kind
+                if kind != Raw && kind != Sequence { return false }
+            }
+            return true
+        }
+        if worker_handle(self.Kind) {
+            return self.Owned && self.Destructor == 0usize && self.Fields.len() == 0usize && self.Count == 0usize &&
+                self.Result < ty && !sequence(p.Layouts, self.Result) && !access_group(p.Layouts, self.Result) && !closure_type(p.Layouts, self.Result) && (self.Kind != ScopeHandle || self.Result == Void)
+        }
+        if self.Kind == ReleaseGuard {
+            if !self.Owned || self.Count != 1usize || self.Fields.len() != 1usize || self.Destructor == 0usize || self.Destructor > p.Funcs.len() { return false }
+            receiver := self.Fields.as_view()[0usize]
+            if receiver == Void || receiver >= ty || sequence(p.Layouts, receiver) || access_group(p.Layouts, receiver) { return false }
+            with fn := p.Funcs.get(self.Destructor - 1usize) {
+                if fn.ClosureType != Void || fn.params != 1usize || fn.Result != Void || fn.Slots.len() == 0usize { return false }
+                slot := fn.Slots.as_view()[0usize]
+                return slot.Borrowed && !slot.Output && slot.ty == receiver
+            }
+        }
+        if sync_handle(self.Kind) {
+            if !self.Owned || self.Destructor != 0usize { return false }
+            if self.Kind == Condition { return self.Fields.len() == 0usize && self.Count == 0usize }
+            if self.Fields.len() != 1usize || self.Count != 1usize { return false }
+            child := self.Fields.as_view()[0usize]
+            if self.Kind == Guard { return child >= Aggregate && child < ty && p.Layouts.get(child - Aggregate).Kind == MutexHandle }
+            return child != Void && child < Aggregate + p.Layouts.len() && !sequence(p.Layouts, child) && !access_group(p.Layouts, child) && !closure_type(p.Layouts, child)
+        }
+        if self.Kind == AtomicCell {
+            return !self.Owned && self.Destructor == 0usize && self.Fields.len() == 1usize && self.Count == 1usize &&
+                self.Fields.as_view()[0usize] >= Bool && self.Fields.as_view()[0usize] < Float
+        }
+        if self.Kind == System {
+            return self.Owned && self.Destructor == 0usize && self.Fields.len() == 0usize && self.Count == 0usize
+        }
+        if self.Kind == Raw {
+            if self.Owned || self.Destructor != 0usize || self.Fields.len() != 1usize || self.Count != 1usize { return false }
+            elem := self.Fields.as_view()[0usize]
+            return elem != Void && elem < Aggregate + p.Layouts.len() && !sequence(p.Layouts, elem) && !access_group(p.Layouts, elem) && !closure_type(p.Layouts, elem)
+        }
+        if self.Kind == Callback || self.Kind == Closure {
+            if self.Owned || self.Destructor != 0usize || self.Fields.len() != 0usize || self.Result >= ty || closure_type(p.Layouts, self.Result) { return false }
+            sources := 0usize
+            for arg in self.Params.as_view() {
+                if arg.ty == Void || arg.ty >= ty || access_group(p.Layouts, arg.ty) || (arg.Output && !arg.Borrowed) || (arg.Borrowed && sequence(p.Layouts, arg.ty)) { return false }
+                if !arg.Output && (arg.Borrowed || sequence(p.Layouts, arg.ty)) { sources = sources + 1usize }
+            }
+            descriptor := sequence(p.Layouts, self.Result) || access_group(p.Layouts, self.Result)
+            if self.ReturnsAddress && (self.Result == Void || descriptor) { return false }
+            if self.ReturnsAddress || descriptor { return self.Kind == Callback && sources == 1usize }
+            return true
+        }
+        if self.Kind == Tagged {
+            if self.ResultType && (self.Count != 2usize || self.Fields.len() != 2usize || self.Starts.len() != 3usize || self.Starts.as_view()[1usize] != 1usize) { return false }
+            if self.Count == 0usize || self.Starts.len() == 0usize || self.Starts.len() - 1usize != self.Count { return false }
+            if self.Starts.as_view()[0usize] != 0usize || self.Starts.as_view()[self.Count] != self.Fields.len() { return false }
+            for j in 0usize..self.Count {
+                if self.Starts.as_view()[j] > self.Starts.as_view()[j + 1usize] { return false }
+            }
+        } else if self.Kind == Record {
+            if self.Fields.len() != self.Count { return false }
+        } else {
+            if self.Kind == Sequence && (self.Owned || self.Count != 0usize) { return false }
+            if self.Kind == Vector && (!self.Owned || self.Count != 0usize) { return false }
+            if self.Kind != Fixed && self.Kind != Heap && self.Kind != Sequence && self.Kind != Vector { return false }
+            if self.Fields.len() != 1usize || self.Destructor != 0usize { return false }
+            if self.Kind == Heap && (!self.Owned || self.Count != 1usize) { return false }
+        }
+        for field in self.Fields.as_view() {
+            if field == Void || field >= Aggregate + p.Layouts.len() || closure_type(p.Layouts, field) || (field >= ty && self.Kind != Vector && self.Kind != Heap) || sequence(p.Layouts, field) || access_group(p.Layouts, field) || (self.Kind != Sequence && !self.Owned && Owns(p.Layouts, field)) { return false }
+            if self.Packed && !packable(p.Layouts, field) { return false }
+        }
+        if self.Destructor != 0usize {
+            if !self.Owned || self.Destructor > p.Funcs.len() { return false }
+            with fn := p.Funcs.get(self.Destructor - 1usize) {
+                if fn.ClosureType != Void || fn.params != 1usize || fn.Result != Void || fn.Slots.len() == 0usize { return false }
+                receiver := fn.Slots.as_view()[0usize]
+                if receiver.Output || !receiver.Borrowed || receiver.ty != ty { return false }
+            }
+        }
+        return true
+    }
+}
+
+impl Function {
+    func pointee(view self, layouts: view[Vec[Layout]], ready: view[]bool, id: usize) -> usize {
+        if id >= self.code.len() || !ready[self.Slots.len() + id] { return Void }
+        s := self.code.as_view()[id]
+        if !address(s.op) { return Void }
+        // A projection is valid only while its root slot is initialized.
+        base := s
+        field := 0usize
+        while base.op != SlotAddr {
+            if base.op == OutAddr { return Void }
+            field = 0usize
+            if base.op == FieldPtr { field = base.y + 1usize }
+            if base.op == PtrBorrow || base.op == CallAddr || base.op == IndirectAddr || base.op == TableAddr { return s.ty }
+            if base.x >= self.code.len() || !ready[self.Slots.len() + base.x] { return Void }
+            base = self.code.as_view()[base.x]
+            if base.op == PtrSpan || base.op == AccessPart || base.op == Load || base.op == Bytes || base.op == Call || base.op == Indirect { return s.ty }
+            if !address(base.op) && base.op != Slice && base.op != VecView { return Void }
+        }
+        if !ready[base.x] {
+            if field == 0usize || !self.Slots.as_view()[base.x].Output || !ready[self.field_start(layouts, base.x) + field - 1usize] { return Void }
+        }
+        return s.ty
+    }
+
+    // A returned borrow must trace back to caller-owned storage or
+    // immutable literal bytes. Follow projections and forwarding calls.
+    func returnable(view self, p: view[Program], id: usize) -> bool {
+        pos := id
+        while pos != 0usize {
+            step := self.code.as_view()[pos]
+            if step.op == TableAddr { return !p.Tables.as_view()[step.x].ThreadLocal }
+            // A raw intrinsic creates a projection under its contract.
+            // Extracting a callback result must retain the call's lifetime.
+            if step.op == PtrBorrow && self.code.as_view()[step.x].op == AccessPart {
+                pos = step.x
+                continue
+            }
+            if step.op == AccessPart { pos = step.x; continue }
+            if step.op == Construct && access_group(p.Layouts, step.ty) { return true }
+            if step.op == PtrSpan || step.op == PtrBorrow || step.op == Bytes { return true }
+            if step.op == SlotAddr { return self.Slots.as_view()[step.x].Borrowed }
+            if step.op == Load { return step.x < self.params && sequence(p.Layouts, step.ty) }
+            if invocation(step.op) {
+                // Arguments have already been checked against the direct
+                // or indirect signature. Only input borrows can be sources.
+                source := 0usize
+                for j in 0usize..step.z {
+                    id_arg := self.Args.as_view()[step.y + j]
+                    arg := self.code.as_view()[id_arg]
+                    if arg.op != OutAddr && (address(arg.op) || sequence(p.Layouts, arg.ty)) {
+                        if source != 0usize { return false }
+                        source = id_arg
+                    }
+                }
+                if source == 0usize { return false }
+                pos = source
+            } else if step.op == Slice || step.op == VecView || address(step.op) {
+                pos = step.x
+            } else { return false }
+        }
+        return false
+    }
+
+    func valid_vector(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
+        ty := s.ty
+        if s.op != VecNew { ty = self.pointee(p.Layouts, ready, s.x) }
+        if ty < Aggregate || p.Layouts.get(ty - Aggregate).Kind != Vector { return false }
+        if s.op == VecNew { return true }
+        elem := p.Layouts.get(ty - Aggregate).Fields.as_view()[0usize]
+        if s.op == VecPop {
+            if s.ty < Aggregate { return false }
+            with result := p.Layouts.get(s.ty - Aggregate) {
+                return result.Kind == Tagged && result.Count == 2usize && result.Fields.len() == 1usize &&
+                    result.Starts.as_view()[1usize] == 1usize && result.Fields.as_view()[0usize] == elem
+            }
+        }
+        if s.op == VecLen || s.op == VecCap { return s.ty == U64 }
+        if s.op == VecView { return sequence(p.Layouts, s.ty) && p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize] == elem }
+        if s.ty != Void { return false }
+        if s.op == VecClear { return true }
+        y := self.operand(ready, s.y)
+        if s.op == VecPush { return y == elem }
+        if s.op == VecReserve || s.op == VecRemovePrefix { return y == U64 }
+        if Owns(p.Layouts, elem) { return false }
+        if s.op == VecExtend { return sequence(p.Layouts, y) && p.Layouts.get(y - Aggregate).Fields.as_view()[0usize] == elem }
+        return s.op == VecResize && y == U64 && self.operand(ready, s.z) == elem
+    }
+
+    // Trace direct projections, including an index through a subslice.
+    func immutable_table(view self, p: view[Program], id: usize) -> bool {
+        current := id
+        while current != 0usize {
+            s := self.code.as_view()[current]
+            if s.op == Bytes { return true }
+            if s.op == TableAddr { return !p.Tables.as_view()[s.x].ThreadLocal }
+            if s.op != FieldPtr && s.op != IndexPtr && s.op != Slice && s.op != PayloadPtr { return false }
+            current = s.x
+        }
+        return false
+    }
+
+    func valid_memory(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
+        op := s.op
+        if op == Bytes {
+            return sequence(p.Layouts, s.ty) && p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize] == Byte && s.x < self.Strings.len()
+        }
+        if op == Length || op == PrintBytes {
+            seq := self.operand(ready, s.x)
+            if !sequence(p.Layouts, seq) { return false }
+            if op == Length { return s.ty == U64 }
+            return s.ty == Void && s.y <= 1usize && s.z == 0usize && p.Layouts.get(seq - Aggregate).Fields.as_view()[0usize] == Byte
+        }
+        if op == Slice || op == IndexPtr {
+            base := self.pointee(p.Layouts, ready, s.x)
+            if base == Void {
+                base = self.operand(ready, s.x)
+                if !sequence(p.Layouts, base) { return false }
+            } else if base < Aggregate || p.Layouts.get(base - Aggregate).Kind != Fixed { return false }
+            elem := p.Layouts.get(base - Aggregate).Fields.as_view()[0usize]
+            if op == IndexPtr {
+                base_step := self.code.as_view()[s.x]
+                if s.z != 0usize && (s.z != PreludeIndex || base_step.op != VecView ||
+                    base_step.at != s.at || base_step.origin != s.origin) { return false }
+                return s.ty == elem && self.operand(ready, s.y) == U64
+            }
+            if !sequence(p.Layouts, s.ty) || p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize] != elem { return false }
+            return (s.y == 0usize || self.operand(ready, s.y) == U64) && (s.z == 0usize || self.operand(ready, s.z) == U64)
+        }
+        if op == SlotAddr || op == Move || op == Drop || op == Load {
+            if s.x >= self.Slots.len() { return false }
+            slot := self.Slots.as_view()[s.x]
+            if !ready[s.x] && (op != SlotAddr || !slot.Output) { return false }
+            if op != Load && sequence(p.Layouts, slot.ty) { return false }
+            if op == Move || op == Drop {
+                if (slot.Borrowed && !slot.Output) || !Owns(p.Layouts, slot.ty) { return false }
+                if op == Drop { return s.ty == Void }
+            }
+            return s.ty == slot.ty && (op != Load || !Owns(p.Layouts, s.ty))
+        }
+        if op == Zero { return zero_type(p.Layouts, s.ty) }
+        if op == Construct || op == Variant {
+            if s.ty < Aggregate || s.x > self.Args.len() || s.y > self.Args.len() - s.x { return false }
+            // Only the raw pair intrinsics construct groups. Slice
+            // results can be forwarded but never forged from locals.
+            if access_group(p.Layouts, s.ty) {
+                for j in 0usize..p.Layouts.get(s.ty - Aggregate).Fields.len() {
+                    field := p.Layouts.get(s.ty - Aggregate).Fields.as_view()[j]
+                    if sequence(p.Layouts, field) { return false }
+                }
+            }
+            with layout := p.Layouts.get(s.ty - Aggregate) {
+                start := 0usize
+                if op == Variant {
+                    if layout.Kind != Tagged || s.z >= layout.Count { return false }
+                    start = layout.Starts.as_view()[s.z]
+                    if s.y != layout.Starts.as_view()[s.z + 1usize] - start { return false }
+                } else if (layout.Kind != Record && layout.Kind != AccessGroup && layout.Kind != Fixed) || s.y != layout.Count { return false }
+                for j in 0usize..s.y {
+                    field := start + j
+                    if layout.Kind == Fixed { field = 0usize }
+                    if self.operand(ready, self.Args.as_view()[s.x + j]) != layout.Fields.as_view()[field] { return false }
+                }
+            }
+            return true
+        }
+        if op == BoxNew || op == Unbox {
+            box := s.ty
+            inner := self.operand(ready, s.x)
+            if op == Unbox { box = inner; inner = s.ty }
+            if box < Aggregate { return false }
+            with layout := p.Layouts.get(box - Aggregate) {
+                return layout.Kind == Heap && layout.Fields.as_view()[0usize] == inner
+            }
+        }
+        base := self.pointee(p.Layouts, ready, s.x)
+        if base == Void && op == FieldPtr && s.x < self.code.len() && ready[self.Slots.len() + s.x] {
+            root := self.code.as_view()[s.x]
+            if root.op == SlotAddr && self.Slots.as_view()[root.x].Output && s.y < output_width(p.Layouts, root.ty) && ready[self.field_start(p.Layouts, root.x) + s.y] {
+                base = root.ty
+            }
+        }
+        if base == Void { return false }
+        if op == Read { return s.ty == base && !Owns(p.Layouts, base) }
+        if op == Write || op == Exchange {
+            if self.immutable_table(p, s.x) { return false }
+            return self.operand(ready, s.y) == base && ((op == Write && s.ty == Void) || (op == Exchange && s.ty == base))
+        }
+        if base < Aggregate { return false }
+        // Prelude Vec methods see { RawPtr[T], usize, usize }. The
+        // vector IR keeps the pointee as its only type parameter.
+        if op == FieldPtr && p.Layouts.get(base - Aggregate).Kind == Vector {
+            if s.y == 0usize { return raw_element(p.Layouts, s.ty) == p.Layouts.get(base - Aggregate).Fields.as_view()[0usize] }
+            return s.y < 3usize && s.ty == U64
+        }
+        with layout := p.Layouts.get(base - Aggregate) {
+            if op == Tag { return layout.Kind == Tagged && s.ty == U32 }
+            if op == PayloadPtr {
+                return layout.Kind == Tagged && s.z < layout.Count && s.y >= layout.Starts.as_view()[s.z] &&
+                    s.y < layout.Starts.as_view()[s.z + 1usize] && s.ty == layout.Fields.as_view()[s.y]
+            }
+            if op == FieldPtr { return layout.Kind == Record && s.y < layout.Count && s.ty == layout.Fields.as_view()[s.y] }
+            return op == BoxPtr && layout.Kind == Heap && s.ty == layout.Fields.as_view()[0usize]
+        }
+    }
+
+    // A transfer consumes the SSA owner. In particular, passing the same
+    // owner twice in one argument list cannot pass validation.
+    func consume(view self, owners: view[]bool, ready: edit[Vec[bool]], id: usize) -> bool {
+        pos := self.Slots.len() + id
+        if owners[pos] {
+            if !ready.as_view()[pos] { return false }
+            with bit := ready.at(pos) { bit = false }
+        }
+        return true
+    }
+
+    func transfer(view self, owners: view[]bool, ready: edit[Vec[bool]], s: Step) -> bool {
+        if s.op == PtrStore || s.op == InitOut || s.op == Store || s.op == Write || s.op == Exchange || s.op == VecPush { return self.consume(owners, ready, s.y) }
+        if (s.op == HandleNew || s.op == HandleTry) && s.x != 0usize { return self.consume(owners, ready, s.x) }
+        if s.op == WorkerJoin || s.op == BoxNew || s.op == BoxBuild || s.op == Unbox { return self.consume(owners, ready, s.x) }
+        if s.op == Construct || s.op == Variant || invocation(s.op) || s.op == Spawn {
+            start := s.x
+            count := s.y
+            if s.op != Construct && s.op != Variant { start = s.y; count = s.z }
+            for i in 0usize..count {
+                if !self.consume(owners, ready, self.Args.as_view()[start + i]) { return false }
+            }
+        }
+        if s.op == Return {
+            if self.Result != Void && !self.consume(owners, ready, s.x) { return false }
+            for i in 0usize..len(owners) {
+                if owners[i] && ready.as_view()[i] { return false }
+            }
+        }
+        return true
+    }
+}

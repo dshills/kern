@@ -1,0 +1,251 @@
+// Definite assignment intersects predecessor states. Destruction must
+// instead follow the fields actually written on each path (rule 5.2.3).
+// Version a block by its live output fields and incoming SSA operands.
+// Once both agree, the rest of the function is shared again.
+module ir
+
+struct OutputPart { slot: usize; field: usize }
+struct OutputVersion nocopy { block: usize; parts: Vec[OutputPart]; values: Vec[usize] }
+struct OutputBlock nocopy { end: usize; inputs: Vec[usize]; versions: Vec[usize] }
+struct OutputFlow nocopy { blocks: Vec[OutputBlock]; queue: Vec[OutputVersion] }
+
+func arg_range(s: Step) -> [2]usize {
+    if s.op == Construct || s.op == Variant { return [s.x, s.y] }
+    if invocation(s.op) || s.op == Spawn || s.op == MakeClosure || s.op == HostCall ||
+        (s.op >= SysAlloc && s.op <= SysFree) { return [s.y, s.z] }
+    return [0usize, 0usize]
+}
+
+impl OutputBlock {
+    func input(edit self, first: usize, id: usize) {
+        if id == 0usize || (id >= first && id <= self.end) { return }
+        for old in self.inputs.as_view() { if id == old { return } }
+        self.inputs.push(id)
+    }
+}
+
+impl Function {
+    func output_flow(view self) -> OutputFlow {
+        flow := OutputFlow { blocks: Vec[OutputBlock].new(), queue: Vec[OutputVersion].new() }
+        for start in self.labels.as_view() {
+            last := start
+            while self.code.as_view()[last].op < Jump { last = last + 1usize }
+            b := OutputBlock { end: last, inputs: Vec[usize].new(), versions: Vec[usize].new() }
+            for i in (start + 1usize)..(last + 1usize) {
+                s := self.code.as_view()[i]
+                mask := result_fields(s.op)
+                if (mask & 1usize) != 0usize { b.input(start, s.x) }
+                if (mask & 2usize) != 0usize { b.input(start, s.y) }
+                if (mask & 4usize) != 0usize { b.input(start, s.z) }
+                args := arg_range(s)
+                for j in 0usize..args[1usize] { b.input(start, self.Args.as_view()[args[0usize] + j]) }
+            }
+            flow.blocks.push(b)
+        }
+        changed := true
+        while changed {
+            changed = false
+            id := flow.blocks.len()
+            while id != 0usize {
+                id = id - 1usize
+                step := self.code.as_view()[flow.blocks.get(id).end]
+                count := 0usize
+                if step.op == Jump { count = 1usize }
+                if step.op == Branch { count = 2usize }
+                for edge in 0usize..count {
+                    target := step.x
+                    if step.op == Branch { target = step.y; if edge != 0usize { target = step.z } }
+                    if target == id { continue }
+                    for j in 0usize..flow.blocks.get(target).inputs.len() {
+                        value := flow.blocks.get(target).inputs.as_view()[j]
+                        with current := flow.blocks.at(id) {
+                            before := current.inputs.len()
+                            current.input(self.labels.as_view()[id], value)
+                            if current.inputs.len() != before { changed = true }
+                        }
+                    }
+                }
+            }
+        }
+        return flow
+    }
+}
+
+impl OutputFlow {
+    func version(edit self, block: usize, parts: view[]OutputPart, ids: view[]usize) -> usize {
+        with b := self.blocks.get(block) {
+            for index in b.versions.as_view() {
+                with old := self.queue.get(index) {
+                    if old.parts.len() != len(parts) { continue }
+                    same := true
+                    for i in 0usize..len(parts) {
+                        if old.parts.as_view()[i] != parts[i] { same = false; break }
+                    }
+                    if !same { continue }
+                    for i in 0usize..b.inputs.len() {
+                        if old.values.as_view()[i] != ids[b.inputs.as_view()[i]] { same = false; break }
+                    }
+                    if same { return index }
+                }
+            }
+        }
+        item := OutputVersion { block: block, parts: Vec[OutputPart].new(), values: Vec[usize].new() }
+        item.parts.extend(parts)
+        for id in self.blocks.get(block).inputs.as_view() { item.values.push(ids[id]) }
+        index := self.queue.len()
+        self.blocks.at(block).versions.push(index)
+        self.queue.push(item)
+        return index
+    }
+}
+
+// Field zero represents the complete object. A field overwrite replaces
+// only that field, even when the record already has a user destructor.
+impl Function {
+    func retire_output(edit self, layouts: view[Vec[Layout]], parts: edit[Vec[OutputPart]], slot: usize, field: usize, destroy: bool, at: Span) {
+        ty := self.Slots.as_view()[slot].ty
+        j := parts.len()
+        while j != 0usize {
+            j = j - 1usize
+            old := parts.as_view()[j]
+            if old.slot != slot { continue }
+            if field != 0usize && old.field != 0usize && field != old.field { continue }
+            if destroy {
+                which := old.field
+                if field != 0usize { which = field }
+                if which == 0usize {
+                    self.effect(Drop, slot, 0usize, 0usize, at)
+                } else if Owns(layouts, layouts.get(ty - Aggregate).Fields.as_view()[which - 1usize]) {
+                    self.effect(DropField, slot, 0usize, which, at)
+                }
+            }
+            if field != 0usize && old.field == 0usize { return }
+            for k in (j + 1usize)..parts.len() { swap_at(parts.as_edit(), k - 1usize, k) }
+            size := parts.len() - 1usize
+            parts.resize(size, zero[OutputPart]())
+        }
+    }
+
+    func output_write(edit self, layouts: view[Vec[Layout]], parts: edit[Vec[OutputPart]], s: Step) {
+        slot := s.x
+        ty := self.Slots.as_view()[slot].ty
+        if !self.Slots.as_view()[slot].Output || !Owns(layouts, ty) { return }
+        field := 0usize
+        if s.op == InitOut { field = s.z }
+        self.retire_output(layouts, parts, slot, field, s.op == InitOut, s.at)
+        if s.op == Move || s.op == Drop { return }
+        if field != 0usize {
+            count := 1usize
+            for part in parts.as_view() {
+                if part.slot != slot { continue }
+                if part.field == 0usize { return }
+                count = count + 1usize
+            }
+            if count == output_width(layouts, ty) {
+                self.retire_output(layouts, parts, slot, 0usize, false, s.at)
+                field = 0usize
+            }
+        }
+        parts.push(OutputPart { slot: slot, field: field })
+        // Parameters unwind in declaration order reversed. Only writes
+        // within the same parameter need their original relative order.
+        // Keep slots grouped so equivalent paths share the next block.
+        i := parts.len() - 1usize
+        while i > 0usize && parts.as_view()[i - 1usize].slot > slot {
+            swap_at(parts.as_edit(), i - 1usize, i)
+            i = i - 1usize
+        }
+    }
+
+    func owns_output(view self, layouts: view[Vec[Layout]], slot: usize) -> bool {
+        param := self.Slots.as_view()[slot]
+        return param.Output && Owns(layouts, param.ty)
+    }
+
+    func specialize_outputs(edit self, layouts: view[Vec[Layout]]) -> bool {
+        self.outputs_lowered = true
+        flow := self.output_flow()
+        code := replace(self.code, Vec[Step].new())
+        args := replace(self.Args, Vec[usize].new())
+        labels := replace(self.labels, Vec[usize].new())
+        parts := Vec[OutputPart].new()
+        ids := Vec[usize].new()
+        ids.resize(code.len(), 0usize)
+        flow.version(0usize, parts.as_view(), ids.as_view())
+        next := 0usize
+        while next < flow.queue.len() {
+            block := flow.queue.get(next).block
+            start := labels.as_view()[block]
+            parts.clear()
+            parts.extend(flow.queue.get(next).parts.as_view())
+            for j in 0usize..flow.blocks.get(block).inputs.len() {
+                id := flow.blocks.get(block).inputs.as_view()[j]
+                with value := ids.at(id) { value = flow.queue.get(next).values.as_view()[j] }
+            }
+            self.label()
+            self.start(next, code.as_view()[start].at)
+            for i in (start + 1usize)..(flow.blocks.get(block).end + 1usize) {
+                old := code.as_view()[i]
+                if result_fields(old.op) == 8usize { return false }
+                s := renumber(old, ids.as_view())
+                // Forwarding consumes earlier partial writes only after
+                // all arguments have succeeded, including any later '?'.
+                if s.op == OutAddr && self.owns_output(layouts, s.x) { continue }
+                if s.op == InitOut || s.op == OutReady || s.op == Move || s.op == Drop {
+                    self.output_write(layouts, parts, s)
+                }
+                if s.op == Return && self.fallible_output(layouts) {
+                    value := code.as_view()[old.x]
+                    if value.op == Variant && value.z == 1usize {
+                        slot := self.params
+                        while slot > 0usize {
+                            slot = slot - 1usize
+                            self.retire_output(layouts, parts, slot, 0usize, true, s.at)
+                        }
+                    }
+                }
+                range := arg_range(old)
+                if range[1usize] != 0usize {
+                    if s.op == Construct || s.op == Variant { s.x = self.Args.len() } else { s.y = self.Args.len() }
+                    for j in 0usize..range[1usize] {
+                        id := args.as_view()[range[0usize] + j]
+                        arg := code.as_view()[id]
+                        if arg.op == OutAddr && self.owns_output(layouts, arg.x) {
+                            self.retire_output(layouts, parts, arg.x, 0usize, true, s.at)
+                            addr := self.emit(arg)
+                            self.Args.push(addr)
+                        } else { self.Args.push(ids.as_view()[id]) }
+                    }
+                } else if s.op == Construct || s.op == Variant { s.x = 0usize } else if invocation(s.op) || s.op == HostCall || s.op == MakeClosure { s.y = 0usize }
+                if s.op == Jump { s.x = flow.version(old.x, parts.as_view(), ids.as_view()) }
+                if s.op == Branch {
+                    s.y = flow.version(old.y, parts.as_view(), ids.as_view())
+                    s.z = flow.version(old.z, parts.as_view(), ids.as_view())
+                }
+                with value := ids.at(i) { value = self.emit(s) }
+            }
+            next = next + 1usize
+        }
+        return true
+    }
+
+    func fallible_output(view self, layouts: view[Vec[Layout]]) -> bool {
+        return !self.ReturnsAddress && self.Result >= Aggregate && layouts.get(self.Result - Aggregate).ResultType
+    }
+}
+
+impl Program {
+    func lower_outputs(edit self) -> bool {
+        for i in 0usize..self.Funcs.len() {
+            required := false
+            with fn := self.Funcs.get(i) {
+                if fn.Imported || fn.Omitted || fn.outputs_lowered { continue }
+                for j in 0usize..fn.params { if fn.owns_output(self.Layouts, j) { required = true; break } }
+            }
+            if !required { continue }
+            if !self.Funcs.at(i).specialize_outputs(self.Layouts) { return false }
+            if !self.Funcs.get(i).validate(self) { return false }
+        }
+        return true
+    }
+}

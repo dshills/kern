@@ -1,0 +1,361 @@
+// Closed subset of the hosted ABI. A descriptor is passed as (ptr, len).
+// A symbolic host ID comes only from a bodyless standard library declaration.
+module ir
+import "std/str"
+
+const ByteSpan: usize = 100usize
+const WordSpan: usize = 101usize
+const IntSpan: usize = 102usize
+const UintSpan: usize = 103usize
+const BytePointer: usize = 104usize
+const FailNextAlloc: usize = 18usize
+const NextIdentity: usize = 19usize
+const RequireHooks: usize = 40usize
+const FailNextSpawn: usize = 55usize
+const SetStack: usize = 56usize
+const FailRandom: usize = 61usize
+const MemMap: usize = 63usize
+const MemMapFile: usize = 65usize
+const Hosts: usize = 107usize
+
+func ThreadQuery(name: view[]u8) -> usize {
+    if str.equal(name, "set_stack_bytes") { return SetStack }
+    if str.equal(name, "stack_bytes") { return 57usize }
+    if str.equal(name, "available_parallelism") { return 58usize }
+    if str.equal(name, "current_id") { return 59usize }
+    return 0usize
+}
+
+struct Signature nocopy {
+    name: str.String
+    result: usize
+    args: [10]usize
+    location: bool
+}
+
+func host(name: view[]u8, result: usize, a: usize, b: usize, c: usize) -> Signature {
+    return Signature { name: str.String.from(name), result: result, args: [a, b, c, Void, Void, Void, Void, Void, Void, Void],
+        location: str.equal(name, "str_parse_f64") || str.equal(name, "time_sleep_ns") || str.equal(name, "time_wall_ns") }
+}
+
+func signature(id: usize) -> Signature {
+    if id == 1usize { return host("io_open", S32, ByteSpan, U32, Void) }
+    if id == 2usize { return host("io_read", S64, S32, ByteSpan, Void) }
+    if id == 3usize { return host("io_write", S64, S32, ByteSpan, Void) }
+    if id == 4usize { return host("io_close", S32, S32, Void, Void) }
+    if id == 5usize { return host("io_kind", S32, ByteSpan, Void, Void) }
+    if id == 6usize { return host("io_list", S64, ByteSpan, ByteSpan, Void) }
+    if id == 7usize { return host("io_argc", U64, Void, Void, Void) }
+    if id == 8usize { return host("io_arg", U64, U64, ByteSpan, Void) }
+    if id == 9usize { return host("io_getcwd", S64, ByteSpan, Void, Void) }
+    if id == 10usize { return host("io_readlink", S64, ByteSpan, ByteSpan, Void) }
+    if id == 11usize { return host("io_realpath", S64, ByteSpan, ByteSpan, Void) }
+    if id == 12usize { return host("io_seek", S64, S32, S64, S32) }
+    if id == 13usize { return host("io_fstat", S32, S32, WordSpan, Void) }
+    if id == 14usize { return host("io_err_kind", S32, S32, Void, Void) }
+    if id == 15usize { return host("str_parse_f64", Float, ByteSpan, Void, Void) }
+    if id == 16usize { return host("io_err_code", S32, S32, Void, Void) }
+    if id == 17usize { return host("str_f64_digits", U64, Float, ByteSpan, Void) }
+    if id == NextIdentity { return host("next_identity", U32, Void, Void, Void) }
+    if id == FailNextAlloc { return host("test_fail_next_alloc", Void, Void, Void, Void) }
+    if id == RequireHooks { return host("test_require_hooks", Void, Void, Void, Void) }
+    if id == 20usize { return host("now_ns", U64, Void, Void, Void) }
+    if id == 21usize { return host("exit", Void, S32, Void, Void) }
+    if id == 22usize { return host("time_sleep_ns", Void, U64, Void, Void) }
+    if id == 23usize { return host("time_wall_ns", U64, Void, Void, Void) }
+    if id == 24usize { return host("io_sync", S32, S32, Void, Void) }
+    if id == 25usize { return host("io_flock", S32, S32, S32, Void) }
+    if id == 26usize { return host("io_stat", S32, ByteSpan, Bool, WordSpan) }
+    if id == 27usize { return host("io_remove", S32, ByteSpan, Void, Void) }
+    if id == 28usize { return host("io_mkdir", S32, ByteSpan, Void, Void) }
+    if id == 29usize { return host("io_rmdir", S32, ByteSpan, Void, Void) }
+    if id == 30usize { return host("io_temp", S64, ByteSpan, Bool, ByteSpan) }
+    if id == 31usize { return host("io_flush_stdout", S32, Void, Void, Void) }
+    if id == 32usize { return host("io_is_terminal", S32, S32, Void, Void) }
+    if id == 33usize { return host("io_set_len", S32, S32, U64, Void) }
+    if id == 34usize { return host("io_rename", S32, ByteSpan, ByteSpan, Void) }
+    if id == 35usize { return host("io_link", S32, ByteSpan, ByteSpan, Void) }
+    if id == 36usize { return host("io_symlink", S32, ByteSpan, ByteSpan, Void) }
+    if id == 37usize { return host("io_chmod", S32, ByteSpan, U32, Void) }
+    if id == 38usize { return host("io_read_timeout", S64, S32, ByteSpan, U64) }
+    if id == 39usize {
+        h := host("io_lock_range", S32, S32, S32, U64)
+        h.args[3] = U64
+        return h
+    }
+    if id == 41usize { return host("proc_env_count", U64, Void, Void, Void) }
+    if id == 42usize { return host("proc_env_at", U64, U64, ByteSpan, Void) }
+    if id == 43usize {
+        // Seven slices expand to pointer/length pairs at the C boundary.
+        return Signature { name: str.String.from("proc_spawn"), result: S64,
+            args: [ByteSpan, ByteSpan, U64, ByteSpan, U64, ByteSpan, Bool, ByteSpan, ByteSpan, IntSpan],
+            location: false }
+    }
+    if id == 44usize { return host("proc_pid", U32, S64, Void, Void) }
+    if id == 45usize { return host("proc_wait", S32, S64, Bool, IntSpan) }
+    if id == 46usize { return host("proc_signal", S32, S64, S32, Void) }
+    if id == 47usize { return host("proc_release", Void, S64, Void, Void) }
+    if id == 48usize { return host("proc_flush_inherited", Void, S64, Void, Void) }
+    if id == 49usize { return host("proc_close", S32, S32, Void, Void) }
+    if id == 50usize { return host("proc_read", S64, S32, ByteSpan, Void) }
+    if id == 51usize { return host("proc_write", S64, S32, ByteSpan, Void) }
+    if id == 52usize { return host("proc_errno", S32, Byte, Void, Void) }
+    if id == 53usize { return host("proc_fault_arm", Void, Byte, S32, Void) }
+    if id == 54usize { return host("proc_fault_take", S32, Byte, Void, Void) }
+    if id == FailNextSpawn { return host("test_fail_next_spawn", Void, Void, Void, Void) }
+    if id == SetStack { return host("thread_set_stack_bytes", Bool, U64, Void, Void) }
+    if id == 57usize { return host("thread_stack_bytes", U64, Void, Void, Void) }
+    if id == 58usize { return host("thread_available_parallelism", U64, Void, Void, Void) }
+    if id == 59usize { return host("thread_current_id", U64, Void, Void, Void) }
+    if id == 60usize { return host("yield", Void, Void, Void, Void) }
+    if id == FailRandom { return host("test_fail_random", Void, U32, Void, Void) }
+    if id == 62usize { return host("mem_page_size", U64, Void, Void, Void) }
+    if id == MemMap { return host("mem_map", BytePointer, U64, Void, Void) }
+    if id == 64usize { return host("mem_unmap", Void, BytePointer, U64, Void) }
+    if id == MemMapFile { return host("mem_map_file", S64, S32, U64, Bool) }
+    if id == 66usize { return host("mem_sync", S32, BytePointer, U64, Void) }
+    if id == 67usize { return host("rand_fill", S32, ByteSpan, Void, Void) }
+    if id == 68usize { return host("signal_open", S32, Void, Void, Void) }
+    if id == 69usize { return host("signal_catch", S32, U32, Void, Void) }
+    if id == 70usize { return host("signal_close", Void, Void, Void, Void) }
+    if id == 71usize { return host("signal_set", S32, U32, S32, Void) }
+    if id == 72usize { return host("signal_wait", S64, U32, U64, Bool) }
+    if id == 73usize { return host("signal_raise", S32, U32, Void, Void) }
+    if id == 74usize { return host("signal_fd", S32, Void, Void, Void) }
+    if id == 75usize { return host("net_tcp_listen", S32, ByteSpan, S32, Void) }
+    if id == 76usize { return host("net_udp_bind", S32, ByteSpan, Void, Void) }
+    if id == 77usize { return host("net_accept", S64, S32, U64, Bool) }
+    if id == 78usize { return host("net_connect", S64, ByteSpan, U64, Bool) }
+    if id == 79usize { return host("net_unix_listen", S32, ByteSpan, S32, Void) }
+    if id == 80usize { return host("net_unix_connect", S64, ByteSpan, U64, Bool) }
+    if id == 81usize { return host("net_unix_pair", S32, IntSpan, Void, Void) }
+    if id == 82usize { return host("net_unix_dgram", S32, ByteSpan, Void, Void) }
+    if id == 83usize { return host("net_unix_send_to", S64, S32, ByteSpan, ByteSpan) }
+    if id == 84usize {
+        h := host("net_unix_recv_from", S64, S32, ByteSpan, ByteSpan)
+        h.args[3] = U64
+        h.args[4] = Bool
+        return h
+    }
+    if id == 85usize {
+        h := host("net_recv", S64, S32, ByteSpan, U64)
+        h.args[3] = Bool
+        return h
+    }
+    if id == 86usize { return host("net_send", S64, S32, ByteSpan, Void) }
+    if id == 87usize { return host("net_send_timeout", S64, S32, ByteSpan, U64) }
+    if id == 88usize { return host("net_shutdown", S32, S32, S32, Void) }
+    if id == 89usize { return host("net_set_nodelay", S32, S32, Bool, Void) }
+    if id == 90usize { return host("net_set_opt", S32, S32, S32, S64) }
+    if id == 91usize { return host("net_get_opt", S64, S32, S32, Void) }
+    if id == 92usize { return host("net_if_index", U32, ByteSpan, Void, Void) }
+    if id == 93usize { return host("net_if_name", S64, U32, ByteSpan, Void) }
+    if id == 94usize { return host("net_poller_new", S32, Void, Void, Void) }
+    if id == 95usize {
+        h := host("net_poller_set", S32, S32, S32, U64)
+        h.args[3] = S32
+        return h
+    }
+    if id == 96usize {
+        h := host("net_poller_wait", S64, S32, WordSpan, U64)
+        h.args[3] = Bool
+        return h
+    }
+    if id == 97usize { return host("net_send_fd", S64, S32, ByteSpan, S32) }
+    if id == 98usize {
+        h := host("net_recv_fd", S64, S32, ByteSpan, IntSpan)
+        h.args[3] = U64
+        h.args[4] = Bool
+        return h
+    }
+    if id == 99usize { return host("net_fd_kind", S32, S32, Void, Void) }
+    if id == 100usize { return host("net_fd_adopt", S32, S32, S32, Void) }
+    if id == 101usize { return host("net_peer_cred", S32, S32, UintSpan, Void) }
+    if id == 102usize { return host("net_addr", S32, S32, Bool, ByteSpan) }
+    if id == 103usize { return host("net_send_to", S64, S32, ByteSpan, ByteSpan) }
+    if id == 104usize {
+        h := host("net_recv_from", S64, S32, ByteSpan, ByteSpan)
+        h.args[3] = U64
+        h.args[4] = Bool
+        return h
+    }
+    if id == 105usize { return host("net_close", S32, S32, Void, Void) }
+    if id == 106usize { return host("net_resolve", S64, ByteSpan, U16, ByteSpan) }
+    return host("", Void, Void, Void, Void)
+}
+
+func HostID(modname: view[]u8, name: view[]u8) -> usize {
+    if str.equal(modname, "core") && str.equal(name, "yield_now") { return 60usize }
+    if !((str.equal(modname, "core") && (str.equal(name, "exit") || str.equal(name, "now_ns"))) ||
+        (str.equal(modname, "mem") && str.starts_with(name, "mem_")) ||
+        (str.equal(modname, "rand") && str.equal(name, "rand_fill")) ||
+        (str.equal(modname, "signal") && str.starts_with(name, "signal_")) ||
+        (str.equal(modname, "net") && str.starts_with(name, "net_")) ||
+        (str.equal(modname, "time") && str.starts_with(name, "time_")) ||
+        (str.equal(modname, "process") && str.starts_with(name, "proc_")) ||
+        (str.equal(modname, "io") && str.starts_with(name, "io_")) ||
+        (str.equal(modname, "str") && (str.equal(name, "str_parse_f64") || str.equal(name, "str_f64_digits")))) { return 0usize }
+    for id in 1usize..Hosts {
+        h := signature(id)
+        if h.name.equals(name) { return id }
+    }
+    return 0usize
+}
+
+func span_element(ty: usize) -> usize {
+    if ty == ByteSpan { return Byte }
+    if ty == WordSpan { return U64 }
+    if ty == IntSpan { return S32 }
+    if ty == UintSpan { return U32 }
+    return Void
+}
+
+func host_result(o: edit[str.String], ty: usize) {
+    if ty == BytePointer { o.push_str("ptr") } else if ty == Bool { o.push_str("i32") } else { type_name(o, ty, true) }
+}
+
+impl Function {
+    func valid_host(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
+        if s.x == 0usize || s.x >= Hosts || s.y > self.Args.len() || s.z > self.Args.len() - s.y { return false }
+        h := signature(s.x)
+        if s.z > len(h.args) { return false }
+        if h.result == BytePointer {
+            if raw_element(p.Layouts, s.ty) != Byte { return false }
+        } else if s.ty != h.result { return false }
+        for j in 0usize..len(h.args) {
+            want := h.args[j]
+            if j >= s.z { return want == Void }
+            if want == Void { return false }
+            ty := self.operand(ready, self.Args.as_view()[s.y + j])
+            if span_element(want) != Void {
+                if !sequence(p.Layouts, ty) { return false }
+                elem := p.Layouts.get(ty - Aggregate).Fields.as_view()[0usize]
+                if elem != span_element(want) { return false }
+            } else if want == BytePointer {
+                if raw_element(p.Layouts, ty) != Byte { return false }
+            } else if ty != want { return false }
+        }
+        return true
+    }
+
+    func host_call(view self, o: edit[str.String], id: usize, i: usize, s: Step) {
+        h := signature(s.x)
+        for j in 0usize..s.z {
+            arg := self.Args.as_view()[s.y + j]
+            if h.args[j] == BytePointer {
+                ref(o, "  %raw", i)
+                ref(o, ".", j)
+                o.push_str(" = extractvalue ")
+                value(o, self.code.as_view()[arg].ty, arg)
+                o.push_str(", 0\n")
+            }
+            if h.args[j] == Bool {
+                ref(o, "  %arg", i)
+                ref(o, ".", j)
+                ref(o, " = zext i1 %v", arg)
+                o.push_str(" to i8\n")
+            }
+            if span_element(h.args[j]) == Void { continue }
+            for k in 0usize..2usize {
+                ref(o, "  %arg", i)
+                ref(o, ".", j)
+                ref(o, ".", k)
+                o.push_str(" = extractvalue ")
+                value(o, self.code.as_view()[arg].ty, arg)
+                ref(o, ", ", k)
+                o.push(10u8)
+            }
+        }
+        if h.result == BytePointer {
+            ref(o, "  %ptr", i)
+            o.push_str(" = ")
+        } else if h.result == Bool {
+            ref(o, "  %flag", i)
+            o.push_str(" = ")
+        } else if h.result == Void { o.push_str("  ") } else { result_name(o, i) }
+        o.push_str("call ")
+        host_result(o, h.result)
+        o.push_str(" @kern_")
+        o.push_str(h.name.as_view())
+        o.push(40u8)
+        for j in 0usize..s.z {
+            if j != 0usize { o.push_str(", ") }
+            if span_element(h.args[j]) != Void {
+                ref(o, "ptr %arg", i)
+                ref(o, ".", j)
+                ref(o, ".0, i64 %arg", i)
+                ref(o, ".", j)
+                o.push_str(".1")
+            } else if h.args[j] == BytePointer {
+                ref(o, "ptr %raw", i)
+                ref(o, ".", j)
+            } else if h.args[j] == U16 {
+                ref(o, "i16 zeroext %v", self.Args.as_view()[s.y + j])
+            } else if h.args[j] == Bool {
+                ref(o, "i8 zeroext %arg", i)
+                ref(o, ".", j)
+            } else if h.args[j] == Byte {
+                ref(o, "i8 zeroext %v", self.Args.as_view()[s.y + j])
+            } else { value(o, h.args[j], self.Args.as_view()[s.y + j]) }
+        }
+        if h.location {
+            if s.z != 0usize { o.push_str(", ") }
+            ref(o, "ptr @loc.", id)
+            ref(o, ".", i)
+        }
+        o.push_str(")\n")
+        if h.result == BytePointer { wrap_pointer(o, i, s.ty) }
+        if h.result == Bool {
+            result_name(o, i)
+            ref(o, "icmp ne i32 %flag", i)
+            o.push_str(", 0\n")
+        }
+    }
+}
+
+impl Program {
+    func host_declarations(view self, o: edit[str.String]) {
+        for id in 1usize..Hosts {
+            h := signature(id)
+            o.push_str("declare ")
+            host_result(o, h.result)
+            o.push_str(" @kern_")
+            o.push_str(h.name.as_view())
+            o.push(40u8)
+            for j in 0usize..len(h.args) {
+                ty := h.args[j]
+                if ty == Void { break }
+                if j != 0usize { o.push_str(", ") }
+                if span_element(ty) != Void { o.push_str("ptr, i64") } else if ty == Bool || ty == Byte {
+                    o.push_str("i8 zeroext")
+                } else if ty == U16 {
+                    o.push_str("i16 zeroext")
+                } else if ty == BytePointer {
+                    o.push_str("ptr")
+                } else { type_name(o, ty, true) }
+            }
+            if h.location {
+                if h.args[0usize] != Void { o.push_str(", ") }
+                o.push_str("ptr")
+            }
+            o.push_str(")\n")
+        }
+        for id in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.get(id) {
+                for i in 0usize..fn.code.len() {
+                    s := fn.code.as_view()[i]
+                    if s.op == HostCall {
+                        h := signature(s.x)
+                        if !h.location { continue }
+                    } else if !handle_location(s.op) && s.op != Spawn && s.op != NewScope && (s.op < SysAlloc || s.op > SysFree) { continue }
+                    ref(o, "@loc.", id)
+                    ref(o, ".", i)
+                    ref(o, " = private constant { i64, i64, ptr } { i64 ", s.at.Start)
+                    ref(o, ", i64 ", s.at.End)
+                    ref(o, ", ptr @file.", source_file(fn.File, s))
+                    o.push_str(" }\n")
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,170 @@
+module ir
+import "std/str"
+
+// Constructors write the active fields into a common payload. Keep their
+// scratch storage inside a helper, so construction in a loop is bounded.
+func variant_call(o: edit[str.String], ty: usize, which: usize) {
+    ref(o, "call %t", ty)
+    ref(o, " @make.", ty)
+    ref(o, ".", which)
+    o.push(40u8)
+}
+
+impl Layout {
+    func tag_type(view self, o: edit[str.String]) {
+        if self.Count > 256usize { o.push_str("i16") } else { o.push_str("i8") }
+    }
+
+    func variant_helpers(view self, o: edit[str.String], ty: usize) {
+        for which in 0usize..self.Count {
+            first := self.Starts.as_view()[which]
+            end := self.Starts.as_view()[which + 1usize]
+            ref(o, "define internal %t", ty)
+            ref(o, " @make.", ty)
+            ref(o, ".", which)
+            o.push(40u8)
+            for j in first..end {
+                if j > first { o.push_str(", ") }
+                type_name(o, self.Fields.as_view()[j], true)
+                ref(o, " %p", j)
+            }
+            ref(o, ") {\nentry:\n  %storage = alloca %t", ty)
+            ref(o, "\n  store %t", ty)
+            o.push_str(" zeroinitializer, ptr %storage\n  store ")
+            self.tag_type(o)
+            ref(o, " ", which)
+            o.push_str(", ptr %storage\n")
+            for j in first..end {
+                ref(o, "  %field", j)
+                ref(o, " = getelementptr i8, ptr %storage, i64 ", self.Offsets.as_view()[j])
+                o.push_str("\n  store ")
+                type_name(o, self.Fields.as_view()[j], true)
+                ref(o, " %p", j)
+                ref(o, ", ptr %field", j)
+                o.push(10u8)
+            }
+            // Integer payload words may straddle padding in a field.
+            ref(o, "  %bits = load %t", ty)
+            ref(o, ", ptr %storage\n  %v = freeze %t", ty)
+            ref(o, " %bits\n  ret %t", ty)
+            o.push_str(" %v\n}\n")
+        }
+    }
+
+    func drop_tagged(view self, o: edit[str.String], ty: usize, layouts: view[Vec[Layout]], unaligned: bool) {
+        o.push_str("  %rawtag = load ")
+        self.tag_type(o)
+        o.push_str(", ptr %p")
+        access_alignment(o, unaligned)
+        o.push_str("\n  %tag = zext ")
+        self.tag_type(o)
+        o.push_str(" %rawtag to i32\n  switch i32 %tag, label %bad [\n")
+        for j in 0usize..self.Count {
+            ref(o, "    i32 ", j)
+            ref(o, ", label %case", j)
+            o.push(10u8)
+        }
+        o.push_str("  ]\nbad:\n  unreachable\n")
+        for j in 0usize..self.Count {
+            ref(o, "case", j)
+            o.push_str(":\n")
+            i := self.Starts.as_view()[j + 1usize]
+            while i > self.Starts.as_view()[j] {
+                i = i - 1usize
+                field := self.Fields.as_view()[i]
+                if Owns(layouts, field) {
+                    ref(o, "  %field", i)
+                    ref(o, " = getelementptr i8, ptr %p, i64 ", self.Offsets.as_view()[i])
+                    ref(o, "\n  call void @drop.", field)
+                    ref(o, "(ptr %field", i)
+                    o.push_str(")\n")
+                }
+            }
+            o.push_str("  br label %exit\n")
+        }
+        o.push_str("exit:\n")
+    }
+}
+
+impl Function {
+    // Move all the fields together. No instruction can observe a
+    // partially initialized destination or drop the old union again.
+    func unpack(view self, p: view[Program], s: Step, ready: edit[Vec[bool]]) -> bool {
+        if s.ty != Void || s.x >= self.Slots.len() || !ready.as_view()[s.x] { return false }
+        slot := self.Slots.as_view()[s.x]
+        if slot.Borrowed || slot.ty < Aggregate || s.y > self.Slots.len() { return false }
+        with layout := p.Layouts.get(slot.ty - Aggregate) {
+            if layout.Kind != Tagged || layout.Destructor != 0usize || s.z >= layout.Count { return false }
+            start := layout.Starts.as_view()[s.z]
+            count := layout.Starts.as_view()[s.z + 1usize] - start
+            if count > self.Slots.len() - s.y { return false }
+            for j in 0usize..count {
+                dst := self.Slots.as_view()[s.y + j]
+                if dst.Borrowed || dst.ty != layout.Fields.as_view()[start + j] || (ready.as_view()[s.y + j] && layout.Owned) { return false }
+                with bit := ready.at(s.y + j) { bit = true }
+            }
+        }
+        with bit := ready.at(s.x) { bit = false }
+        return true
+    }
+
+    func tagged_op(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
+        if s.op == Unpack {
+            ty := self.Slots.as_view()[s.x].ty
+            with layout := layouts.get(ty - Aggregate) {
+                start := layout.Starts.as_view()[s.z]
+                for j in start..layout.Starts.as_view()[s.z + 1usize] {
+                    field := layout.Fields.as_view()[j]
+                    ref(o, "  %src", i)
+                    ref(o, ".", j)
+                    ref(o, " = getelementptr i8, ptr %s", s.x)
+                    ref(o, ", i64 ", layout.Offsets.as_view()[j])
+                    ref(o, "\n  %part", i)
+                    ref(o, ".", j)
+                    o.push_str(" = load ")
+                    type_name(o, field, true)
+                    ref(o, ", ptr %src", i)
+                    ref(o, ".", j)
+                    o.push_str("\n  store ")
+                    type_name(o, field, true)
+                    ref(o, " %part", i)
+                    ref(o, ".", j)
+                    ref(o, ", ptr %s", s.y + j - start)
+                    o.push(10u8)
+                }
+            }
+            return
+        }
+        if s.op == Variant {
+            result_name(o, i)
+            variant_call(o, s.ty, s.z)
+            for j in 0usize..s.y {
+                if j != 0usize { o.push_str(", ") }
+                arg := self.Args.as_view()[s.x + j]
+                value(o, self.code.as_view()[arg].ty, arg)
+            }
+            o.push_str(")\n")
+            return
+        }
+        with layout := layouts.get(self.code.as_view()[s.x].ty - Aggregate) {
+            if s.op == Tag {
+                ref(o, "  %rawtag", i)
+                o.push_str(" = load ")
+                layout.tag_type(o)
+                ref(o, ", ptr %v", s.x)
+                access_alignment(o, unaligned)
+                o.push(10u8)
+                result_name(o, i)
+                o.push_str("zext ")
+                layout.tag_type(o)
+                ref(o, " %rawtag", i)
+                o.push_str(" to i32")
+            } else {
+                result_name(o, i)
+                ref(o, "getelementptr i8, ptr %v", s.x)
+                ref(o, ", i64 ", layout.Offsets.as_view()[s.y])
+            }
+        }
+        o.push(10u8)
+    }
+}

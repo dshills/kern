@@ -1,0 +1,154 @@
+// Keep the Kern calling convention for all internal calls, including
+// function values. Adapt raw pointer wrappers and narrow C scalars once
+// at the external symbol.
+module ir
+import "std/str"
+
+func c_value(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    if ty < Aggregate { return true }
+    return ty - Aggregate < layouts.len() && layouts.get(ty - Aggregate).Kind == Raw
+}
+
+func c_type(o: edit[str.String], ty: usize, result: bool) {
+    if ty >= Aggregate { o.push_str("ptr"); return }
+    signed := ty == S8 || ty == S16
+    narrow := signed || ty == Bool || ty == Byte || ty == U16
+    if narrow && result {
+        if signed { o.push_str("signext ") } else { o.push_str("zeroext ") }
+    }
+    type_name(o, ty, true)
+    if narrow && !result {
+        if signed { o.push_str(" signext") } else { o.push_str(" zeroext") }
+    }
+}
+
+// Generated functions live under dotted names, which cannot be Kern
+// identifiers. Keep the startup and runtime symbols out of the C namespace.
+func ReservedSymbol(name: view[]u8) -> bool {
+    if str.equal(name, "main") || str.equal(name, "print_str") || str.equal(name, "eprint_str") ||
+        str.equal(name, "println") || str.equal(name, "print_bool") || str.equal(name, "print_i64") || str.equal(name, "print_u64") { return true }
+    if !str.starts_with(name, "kern_") { return false }
+    for i in 1usize..Hosts {
+        h := signature(i)
+        if h.name.equals(name[5usize:]) { return true }
+    }
+    // Non-table runtime functions declared by the memory, threading and
+    // startup emitters. Do not reserve whole prefixes used by other code.
+    return listed(name[5usize:], "start run_main test_main test_expect trap set_stack_bytes set_args set_file set_lines rt_abi_3 park park_ns unpark_one unpark_all") ||
+        listed(name[5usize:], "set_handler set_fn_locs set_backtrace test_shared_seed_count") ||
+        listed(name[5usize:], "sysalloc_alloc sysalloc_alloc_zeroed sysalloc_free sysalloc_new sysalloc_realloc") ||
+        listed(name[5usize:], "thread_spawn thread_drop thread_join join_drop join_get scope_drop scope_new scope_spawn") ||
+        listed(name[5usize:], "shared_new shared_try_new shared_get shared_clone shared_drop") ||
+        listed(name[5usize:], "mutex_new mutex_try_new mutex_lock mutex_try_lock mutex_unlock mutex_data mutex_drop") ||
+        listed(name[5usize:], "condvar_new condvar_try_new condvar_wait condvar_wait_ns condvar_notify_one condvar_notify_all condvar_drop")
+}
+
+func listed(name: view[]u8, list: view[]u8) -> bool {
+    start := 0usize
+    for i in 0usize..len(list) {
+        if list[i] != 32u8 { continue }
+        if str.equal(list[start:i], name) { return true }
+        start = i + 1usize
+    }
+    return str.equal(list[start:], name)
+}
+
+impl Program {
+    // Separate modules can independently declare the same C function.
+    // Only one LLVM declaration is needed, and a definition supersedes it.
+    func declare_import(view self, id: usize) -> bool {
+        if !self.Funcs.get(id).Imported { return false }
+        for i in 0usize..self.Funcs.len() {
+            if i >= id && self.Funcs.get(i).Imported { continue }
+            if self.Funcs.get(i).CName.equals(self.Funcs.get(id).CName.as_view()) { return false }
+        }
+        return true
+    }
+}
+
+impl Function {
+    func compatible_symbol(view self, other: view[Function]) -> bool {
+        if !self.CName.equals(other.CName.as_view()) { return true }
+        if (!self.Imported && !other.Imported) || self.Result != other.Result || self.params != other.params { return false }
+        for i in 0usize..self.params {
+            if self.Slots.as_view()[i].ty != other.Slots.as_view()[i].ty { return false }
+        }
+        return true
+    }
+
+    func c_signature(view self, layouts: view[Vec[Layout]]) -> bool {
+        if self.CName.len() == 0usize || ReservedSymbol(self.CName.as_view()) || self.ReturnsAddress || self.ClosureType != Void ||
+            !c_value(layouts, self.Result) || self.params > self.Slots.len() { return false }
+        for ch in self.CName.as_view() {
+            if ch < 128u8 && !(ch == 95u8 || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8)) { return false }
+        }
+        for i in 0usize..self.params {
+            slot := self.Slots.as_view()[i]
+            if slot.Borrowed || slot.Output || slot.ty == Void || !c_value(layouts, slot.ty) { return false }
+        }
+        return true
+    }
+
+    // The same signature is used by the declaration, wrapper and call.
+    func bridge_signature(view self, id: usize, o: edit[str.String], external: bool, call: bool) {
+        if external {
+            c_type(o, self.Result, true)
+            o.push_str(" @\"")
+            escaped(o, self.CName.as_view())
+            o.push(34u8)
+        } else {
+            type_name(o, self.Result, true)
+            ref(o, " @f.", id)
+        }
+        o.push(40u8)
+        for i in 0usize..self.params {
+            if i != 0usize { o.push_str(", ") }
+            ty := self.Slots.as_view()[i].ty
+            if external { c_type(o, ty, false) } else { type_name(o, ty, true) }
+            if call && ty >= Aggregate { ref(o, " %arg", i) } else { ref(o, " %p", i) }
+        }
+        o.push(41u8)
+    }
+
+    func c_bridge(view self, id: usize, o: edit[str.String]) {
+        if self.Imported {
+            o.push_str("define internal ")
+        } else { o.push_str("define ") }
+        self.bridge_signature(id, o, !self.Imported, false)
+        o.push_str(" {\nentry:\n")
+        for i in 0usize..self.params {
+            ty := self.Slots.as_view()[i].ty
+            if ty < Aggregate { continue }
+            ref(o, "  %arg", i)
+            if self.Imported {
+                ref(o, " = extractvalue %t", ty)
+                ref(o, " %p", i)
+            } else {
+                ref(o, " = insertvalue %t", ty)
+                ref(o, " poison, ptr %p", i)
+            }
+            o.push_str(", 0\n")
+        }
+        o.push_str("  ")
+        if self.Result != Void { o.push_str("%result = ") }
+        o.push_str("call ")
+        self.bridge_signature(id, o, self.Imported, true)
+        o.push(10u8)
+        if self.Result >= Aggregate {
+            if self.Imported {
+                ref(o, "  %wrapped = insertvalue %t", self.Result)
+                ref(o, " poison, ptr %result, 0\n  ret %t", self.Result)
+                o.push_str(" %wrapped\n")
+            } else {
+                ref(o, "  %raw = extractvalue %t", self.Result)
+                o.push_str(" %result, 0\n  ret ptr %raw\n")
+            }
+        } else {
+            o.push_str("  ret ")
+            type_name(o, self.Result, true)
+            if self.Result != Void { o.push_str(" %result") }
+            o.push(10u8)
+        }
+        o.push_str("}\n")
+    }
+}

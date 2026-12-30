@@ -1,0 +1,28 @@
+module ir
+
+// One owner per accessor call, even when a tuple is projected several
+// times. Its only payload is the already evaluated receiver address.
+// Ordinary slot cleanup handles reverse order and every control-flow exit.
+func release_type(layouts: edit[Vec[Layout]], receiver: usize, cleanup: usize) -> usize {
+    for i in 0usize..layouts.len() {
+        with l := layouts.get(i) {
+            if l.Kind == ReleaseGuard && l.Destructor == cleanup + 1usize && l.Fields.as_view()[0usize] == receiver { return Aggregate + i }
+        }
+    }
+    guard := NewLayout(ReleaseGuard, "ReleaseGuard", 1usize, true)
+    guard.Fields.push(receiver)
+    guard.Destructor = cleanup + 1usize
+    guard.ABI = guard.measure(layouts)
+    layouts.push(guard)
+    return Aggregate + layouts.len() - 1usize
+}
+
+impl Function {
+    func defer_access(edit self, layouts: edit[Vec[Layout]], receiver: usize, cleanup: usize, at: Span) {
+        ty := release_type(layouts, self.step_type(receiver), cleanup)
+        token := self.emit(Op(DeferAccess, ty, receiver, 0usize, 0usize, at))
+        slot := self.slot(0usize, ty)
+        self.effect(Store, slot, token, 0usize, at)
+        self.live(slot, true)
+    }
+}

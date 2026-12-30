@@ -1,0 +1,380 @@
+module resolve
+import "ir"
+import "syntax"
+import "std/str"
+
+impl Typing {
+    func single_address(view self, ty: usize) -> bool {
+        tag := self.shape(self.value(ty)).tag
+        return tag != SLICE && tag != TUPLE
+    }
+
+    func lower_call(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        a := f.ast.child(n, 0usize)
+        b := f.ast.child(n, 1usize)
+        at := ir_span(f, n)
+        actual := self.concrete(n, ctx)
+        if !ctx.source_effects && self.symbol(a).prelude && str.equal(f.ast.spelling(a), "expect") {
+            cond := self.lower_expr(f, f.ast.child(f.ast.child(b, 0usize), 0usize), ctx, fn, errors)
+            yes := fn.label()
+            no := fn.label()
+            fn.effect(ir.Branch, cond, yes, no, at)
+            fn.start(no, at)
+            fn.effect(ir.Trap, 11usize, 0usize, 0usize, at)
+            fn.start(yes, at)
+            return 0usize
+        }
+        if self.symbol(a).prelude && str.equal(f.ast.spelling(a), "trap_kind") {
+            arg := f.ast.child(f.ast.child(b, 0usize), 0usize)
+            arg_type := self.concrete(arg, ctx)
+            tag := self.variant_id(arg_type, f.ast.spelling(arg))
+            if tag == 0usize { f.error(n, "IR_UNSUPPORTED", "expected a literal trap kind", errors); return 0usize }
+            fn.effect(ir.Trap, tag - 1usize, 0usize, 0usize, at)
+            return 0usize
+        }
+        sync := self.sync_op(f, n, a)
+        if sync != 0usize { return self.lower_sync(f, n, sync, ctx, fn, errors) }
+        target := self.target(f, n, ctx, errors)
+        count := f.ast.child_count(b)
+        host := ctx.hosts.as_view()[self.id(a)]
+        mode_info := self.call_modes.as_view()[self.offset + n]
+        owner := self.substitute(mode_info.owner, ctx.bindings)
+        if owner != 0usize {
+            base := self.shape(self.value(owner))
+            if base.tag == NAMED && base.key == self.core.thread {
+                if str.equal(f.ast.spelling(a), "scope") {
+                    ty := self.lower_type(f, n, actual, ctx, errors)
+                    return fn.emit(ir.Op(ir.NewScope, ty, 0usize, 0usize, 0usize, at))
+                }
+                host = ir.ThreadQuery(f.ast.spelling(a))
+            }
+            if base.tag == NAMED && ((base.key == self.core.join && str.equal(f.ast.spelling(a), "get")) ||
+                (base.key == self.core.handle && str.equal(f.ast.spelling(a), "join"))) {
+                handle := self.lower_expr(f, f.ast.child(a, 0usize), ctx, fn, errors)
+                result := ir.Void
+                if actual != UNIT { result = self.lower_type(f, n, actual, ctx, errors) }
+                return fn.emit(ir.Op(ir.WorkerJoin, result, handle, 0usize, 0usize, at))
+            }
+        }
+        dynamic := !mode_info.spawn && owner == 0usize && target == 0usize && host == 0usize && self.symbol(a).kind != syntax.N_FUNC &&
+            self.call_modes.as_view()[self.offset + n].method == 0usize &&
+            (self.symbol(a).kind != 0u32 || f.ast.kind(a) != syntax.N_IDENT) &&
+            !(f.ast.kind(a) == syntax.N_INDEX && self.symbol(f.ast.child(a, 0usize)).kind == syntax.N_FUNC)
+        if target != 0usize || host != 0usize || dynamic || mode_info.spawn {
+            // Nested calls append their own argument lists first.
+            mark := fn.Slots.len()
+            signature := self.concrete(a, ctx)
+            callback := 0usize
+            if mode_info.scoped {
+                callback = self.lower_place(f, f.ast.child(a, 0usize), ctx, fn, errors)
+            }
+            if dynamic {
+                if self.shape(signature).tag != FUNCTION {
+                    f.error(n, "IR_UNSUPPORTED", "expected a function or closure value", errors)
+                    return 0usize
+                }
+                callback = self.lower_expr(f, a, ctx, fn, errors)
+            }
+            params := self.shape(signature).a
+            args := Vec[ir.Operand].new()
+            mode := self.call_modes.as_view()[self.offset + n].receiver
+            if mode != 0u8 {
+                base := f.ast.child(a, 0usize)
+                receiver := 0usize
+                if mode == 3u8 {
+                    receiver = self.lower_expr(f, base, ctx, fn, errors)
+                } else {
+                    receiver = self.lower_place(f, base, ctx, fn, errors)
+                }
+                args.push(fn.stage(ctx.layouts, receiver, count != 0usize))
+            }
+            i := 0usize
+            while i < count {
+                x := f.ast.child(f.ast.child(b, i), 0usize)
+                param := self.shape(params)
+                v := 0usize
+                if param.key == 4usize {
+                    slot := fn.find(self.id(x))
+                    if slot == fn.Slots.len() { f.error(x, "IR_UNSUPPORTED", "expected local output storage", errors); return 0usize }
+                    v = fn.destination(slot, ir_span(f, x))
+                } else if param.key == 1usize || param.key == 2usize {
+                    v = self.sequence_arg(f, x, self.value(param.a), ctx, fn, errors)
+                } else {
+                    v = self.lower_expr(f, x, ctx, fn, errors)
+                }
+                params = param.b
+                args.push(fn.stage(ctx.layouts, v, i + 1usize < count))
+                i = i + 1usize
+            }
+            for j in 0usize..mode_info.provider_count {
+                ref := self.provider_node(mode_info, j)
+                addr := self.lower_place(f, ref, ctx, fn, errors)
+                if errors.len() != 0usize { return 0usize }
+                args.push(fn.stage(ctx.layouts, addr, false))
+            }
+            first := fn.operands(args.as_view())
+            ty := ir.Void
+            if actual != UNIT { ty = self.lower_type(f, n, self.value(actual), ctx, errors) }
+            op := ir.Call
+            if self.access_result(actual) && self.single_address(actual) { op = ir.CallAddr }
+            index := host
+            if mode_info.spawn {
+                op = ir.Spawn
+                index = callback
+            } else if dynamic {
+                if op == ir.CallAddr { op = ir.IndirectAddr } else { op = ir.Indirect }
+                index = callback
+            } else if host != 0usize { op = ir.HostCall } else { index = target - 1usize }
+            call := fn.emit(ir.Op(op, ty, index, first, args.len(), at))
+            if target != 0usize && self.access_result(actual) && errors.len() == 0usize {
+                callee := ctx.work.as_view()[target - 1usize]
+                self.defer_release(f, n, callee, first, args.len(), ctx, fn, errors)
+            }
+            if !self.result_call(n) { fn.accept_outputs(call, at) }
+            // A borrowed result can still depend on a temporary receiver.
+            if !self.access_result(actual) { fn.cleanup(ctx.layouts, mark, at) }
+            return call
+        }
+        if count == 1usize && f.ast.kind(a) == syntax.N_IDENT && self.symbol(a).kind == 0u32 && str.equal(f.ast.spelling(a), "simd_reduce_add") {
+            return self.lower_simd(f, n, ir.SimdReduce, actual, ctx, fn, errors)
+        }
+        if count == 1usize && f.ast.kind(a) == syntax.N_IDENT && self.symbol(a).kind == 0u32 && str.equal(f.ast.spelling(a), "len") {
+            seq := f.ast.child(f.ast.child(b, 0usize), 0usize)
+            seq_type := self.concrete(seq, ctx)
+            array := self.shape(self.value(seq_type))
+            if array.tag == SLICE {
+                mark := fn.Slots.len()
+                descriptor := self.lower_place(f, seq, ctx, fn, errors)
+                length := fn.emit(ir.Op(ir.Length, ir.U64, descriptor, 0usize, 0usize, at))
+                fn.cleanup(ctx.layouts, mark, at)
+                return length
+            }
+            if array.tag == ARRAY {
+                // Compute the place even for a constant length. An index
+                // may trap and a temporary owner still needs cleanup.
+                mark := fn.Slots.len()
+                addr := self.lower_place(f, seq, ctx, fn, errors)
+                fn.cleanup(ctx.layouts, mark, at)
+                return fn.literal(ir.U64, u64(array.key), false, at)
+            }
+        }
+        name := a
+        if f.ast.kind(a) == syntax.N_INDEX { name = f.ast.child(a, 0usize) }
+        if self.symbol(name).prelude && self.symbol(name).intrinsic {
+            if str.starts_with(f.ast.spelling(name), "simd_") {
+                op := simd_op(f.ast.spelling(name))
+                if op != 0usize { return self.lower_simd(f, n, op, actual, ctx, fn, errors) }
+            }
+            if str.equal(f.ast.spelling(name), "sqrt") {
+                ty := self.lower_type(f, n, actual, ctx, errors)
+                x := self.lower_expr(f, f.ast.child(f.ast.child(b, 0usize), 0usize), ctx, fn, errors)
+                return fn.emit(ir.Op(ir.Sqrt, ty, x, 0usize, 0usize, at))
+            }
+            if str.equal(f.ast.spelling(name), "swap_at") {
+                mark := fn.Slots.len()
+                xs := f.ast.child(f.ast.child(b, 0usize), 0usize)
+                source := self.concrete(xs, ctx)
+                elem := self.shape(self.value(source)).a
+                ty := self.lower_type(f, n, elem, ctx, errors)
+                base := self.lower_place(f, xs, ctx, fn, errors)
+                // Evaluate both arguments before either bounds check.
+                i := self.lower_expr(f, f.ast.child(f.ast.child(b, 1usize), 0usize), ctx, fn, errors)
+                j := self.lower_expr(f, f.ast.child(f.ast.child(b, 2usize), 0usize), ctx, fn, errors)
+                left := fn.emit(ir.Op(ir.IndexPtr, ty, base, i, 0usize, at))
+                right := fn.emit(ir.Op(ir.IndexPtr, ty, base, j, 0usize, at))
+                fn.effect(ir.Swap, left, right, 0usize, at)
+                fn.cleanup(ctx.layouts, mark, at)
+                return 0usize
+            }
+            if str.equal(f.ast.spelling(name), "container_identity") {
+                return fn.emit(ir.Op(ir.HostCall, ir.U32, ir.NextIdentity, 0usize, 0usize, at))
+            }
+            if str.equal(f.ast.spelling(name), "ptr_edit2") || str.equal(f.ast.spelling(name), "ptr_view2") || str.equal(f.ast.spelling(name), "ptr_view_edit") {
+                ty := self.lower_type(f, n, actual, ctx, errors)
+                left := self.lower_expr(f, f.ast.child(f.ast.child(b, 0usize), 0usize), ctx, fn, errors)
+                right := self.lower_expr(f, f.ast.child(f.ast.child(b, 1usize), 0usize), ctx, fn, errors)
+                first := fn.Args.len()
+                fn.Args.push(left)
+                fn.Args.push(right)
+                return fn.emit(ir.Op(ir.Construct, ty, first, 2usize, 0usize, at))
+            }
+            raw := raw_op(f.ast.spelling(name))
+            if raw != 0usize { return self.lower_raw(f, n, raw, actual, ctx, fn, errors) }
+            if str.equal(f.ast.spelling(name), "size_of") || str.equal(f.ast.spelling(name), "align_of") || str.equal(f.ast.spelling(name), "needs_drop") {
+                args := self.call_modes.as_view()[self.offset + n].arguments
+                concrete := self.substitute(self.shape(args).a, ctx.bindings)
+                queried := self.lower_type(f, n, concrete, ctx, errors)
+                if str.equal(f.ast.spelling(name), "needs_drop") {
+                    if ir.Owns(ctx.layouts, queried) { return fn.literal(ir.Bool, 1u64, false, at) }
+                    return fn.literal(ir.Bool, 0u64, false, at)
+                }
+                op := ir.SizeOf
+                if str.equal(f.ast.spelling(name), "align_of") { op = ir.AlignOf }
+                return fn.emit(ir.Op(op, ir.U64, queried, 0usize, 0usize, at))
+            }
+            wide := 0usize
+            with text := f.ast.spelling(name) {
+                if str.equal(text, "load_le") { wide = ir.LoadLE }
+                if str.equal(text, "load_be") { wide = ir.LoadBE }
+                if str.equal(text, "store_le") { wide = ir.StoreLE }
+                if str.equal(text, "store_be") { wide = ir.StoreBE }
+            }
+            if wide != 0usize {
+                mark := fn.Slots.len()
+                bytes := self.intern(SLICE, 0usize, U8, 0usize)
+                seq := self.sequence_arg(f, f.ast.child(f.ast.child(b, 0usize), 0usize), bytes, ctx, fn, errors)
+                index := self.lower_expr(f, f.ast.child(f.ast.child(b, 1usize), 0usize), ctx, fn, errors)
+                ty := ir.Void
+                v := 0usize
+                if wide < ir.StoreLE {
+                    ty = self.lower_type(f, n, actual, ctx, errors)
+                } else {
+                    v = self.lower_expr(f, f.ast.child(f.ast.child(b, 2usize), 0usize), ctx, fn, errors)
+                }
+                value := fn.emit(ir.Op(wide, ty, seq, index, v, at))
+                fn.cleanup(ctx.layouts, mark, at)
+                return value
+            }
+            text := str.String.from(f.ast.spelling(name))
+            if count == 1usize && text.equals("wrapping_neg") {
+                ty := self.lower_type(f, n, actual, ctx, errors)
+                zero_id := fn.literal(ty, 0u64, false, at)
+                x := self.lower_expr(f, f.ast.child(f.ast.child(b, 0usize), 0usize), ctx, fn, errors)
+                return fn.emit(ir.Op(ir.Wrapping, ty, zero_id, x, ir.Sub, at))
+            }
+            if count == 1usize && (text.equals("count_ones") || text.equals("count_leading_zeros") || text.equals("count_trailing_zeros")) {
+                kind := 0usize
+                if text.equals("count_leading_zeros") { kind = 1usize }
+                if text.equals("count_trailing_zeros") { kind = 2usize }
+                x := self.lower_expr(f, f.ast.child(f.ast.child(b, 0usize), 0usize), ctx, fn, errors)
+                return fn.emit(ir.Op(ir.CountBits, ir.U32, x, kind, 0usize, at))
+            }
+            if count == 2usize && (str.starts_with(text.as_view(), "checked_") || str.starts_with(text.as_view(), "wrapping_") || str.starts_with(text.as_view(), "saturating_")) {
+                op := ir.Wrapping
+                if str.starts_with(text.as_view(), "checked_") { op = ir.Optional }
+                if str.starts_with(text.as_view(), "saturating_") { op = ir.Saturating }
+                arithmetic := 0usize
+                if str.ends_with(text.as_view(), "_add") { arithmetic = ir.Add }
+                if str.ends_with(text.as_view(), "_sub") { arithmetic = ir.Sub }
+                if str.ends_with(text.as_view(), "_mul") { arithmetic = ir.Mul }
+                if str.ends_with(text.as_view(), "_div") { arithmetic = ir.Divide }
+                if str.ends_with(text.as_view(), "_rem") { arithmetic = ir.Rem }
+                if str.ends_with(text.as_view(), "_shl") { arithmetic = ir.ShiftLeft }
+                if str.ends_with(text.as_view(), "_shr") { arithmetic = ir.ShiftRight }
+                if arithmetic != 0usize {
+                    ty := self.lower_type(f, n, actual, ctx, errors)
+                    x := self.lower_expr(f, f.ast.child(f.ast.child(b, 0usize), 0usize), ctx, fn, errors)
+                    y := self.lower_expr(f, f.ast.child(f.ast.child(b, 1usize), 0usize), ctx, fn, errors)
+                    return fn.emit(ir.Op(op, ty, x, y, arithmetic, at))
+                }
+            }
+        }
+        if count == 0usize && self.symbol(name).prelude && self.symbol(name).intrinsic && str.equal(f.ast.spelling(name), "zero") {
+            ty := self.lower_type(f, n, actual, ctx, errors)
+            if ir.Owns(ctx.layouts, ty) {
+                f.error(n, "IR_UNSUPPORTED", "cannot zero initialize an owner", errors)
+                return 0usize
+            }
+            return fn.emit(ir.Op(ir.Zero, ty, 0usize, 0usize, 0usize, at))
+        }
+        if f.ast.kind(a) == syntax.N_FIELDX {
+            receiver := f.ast.child(a, 0usize)
+            receiver_type := self.concrete(receiver, ctx)
+            if self.system_allocator(owner) {
+                return self.lower_system(f, n, actual, ctx, fn, errors)
+            }
+            if self.is_vec(receiver_type) || (self.is_vec(actual) && self.call_modes.as_view()[self.offset + n].receiver == 0u8 && self.is_vec(self.call_modes.as_view()[self.offset + n].owner)) {
+                return self.lower_vec(f, n, actual, receiver_type, ctx, fn, errors)
+            }
+            box_name := receiver
+            if f.ast.kind(receiver) == syntax.N_INDEX { box_name = f.ast.child(receiver, 0usize) }
+            if self.symbol(receiver).prelude && str.equal(f.ast.spelling(receiver), "testing") {
+                if count == 1usize && str.equal(f.ast.spelling(a), "fail_random") {
+                    arg := self.lower_expr(f, f.ast.child(f.ast.child(b, 0usize), 0usize), ctx, fn, errors)
+                    first := fn.Args.len()
+                    fn.Args.push(arg)
+                    return fn.emit(ir.Op(ir.HostCall, ir.Void, ir.FailRandom, first, 1usize, at))
+                }
+                // These symbols only exist in a KERN_TEST_HOOKS runtime.
+                hook := 0usize
+                if str.equal(f.ast.spelling(a), "fail_next_spawn") { hook = ir.FailNextSpawn }
+                if str.equal(f.ast.spelling(a), "fail_next_alloc") { hook = ir.FailNextAlloc }
+                if str.equal(f.ast.spelling(a), "require_hooks") { hook = ir.RequireHooks }
+                if count == 0usize && hook != 0usize { return fn.emit(ir.Op(ir.HostCall, ir.Void, hook, 0usize, 0usize, at)) }
+            }
+            if self.symbol(box_name).prelude && str.equal(f.ast.spelling(box_name), "Box") {
+                method := str.String.from(f.ast.spelling(a))
+                if method.equals("try_new") || method.equals("new_with") || method.equals("new_with_ctx") ||
+                    method.equals("try_new_with") || method.equals("try_new_with_ctx") {
+                    kind := ir.BoxInit
+                    if method.equals("try_new") { kind = ir.BoxTry } else if str.starts_with(method.as_view(), "try_") { kind = ir.BoxTryInit }
+                    mark := fn.Slots.len()
+                    ty := self.lower_type(f, n, actual, ctx, errors)
+                    arg := self.lower_expr(f, f.ast.child(f.ast.child(b, 0usize), 0usize), ctx, fn, errors)
+                    context := 0usize
+                    if count == 2usize {
+                        context = self.lower_place(f, f.ast.child(f.ast.child(b, 1usize), 0usize), ctx, fn, errors)
+                    }
+                    result := fn.emit(ir.Op(ir.BoxBuild, ty, arg, context, kind, at))
+                    fn.cleanup(ctx.layouts, mark, at)
+                    return result
+                }
+            }
+            if count == 1usize && self.is_box(actual) && str.equal(f.ast.spelling(a), "new") && self.symbol(box_name).prelude && str.equal(f.ast.spelling(box_name), "Box") {
+                ty := self.lower_type(f, n, actual, ctx, errors)
+                v := self.lower_expr(f, f.ast.child(f.ast.child(b, 0usize), 0usize), ctx, fn, errors)
+                return fn.emit(ir.Op(ir.BoxNew, ty, v, 0usize, 0usize, at))
+            }
+            if count == 0usize && self.is_box(receiver_type) && str.equal(f.ast.spelling(a), "into") {
+                ty := self.lower_type(f, n, self.value(actual), ctx, errors)
+                v := self.lower_expr(f, receiver, ctx, fn, errors)
+                return fn.emit(ir.Op(ir.Unbox, ty, v, 0usize, 0usize, at))
+            }
+        }
+        sym := self.symbol(a)
+        if sym.prelude && sym.intrinsic {
+            if str.equal(f.ast.spelling(a), "println") && count == 0usize {
+                return fn.emit(ir.Op(ir.Newline, ir.Void, 0usize, 0usize, 0usize, at))
+            }
+            if count == 1usize {
+                x := f.ast.child(f.ast.child(b, 0usize), 0usize)
+                if str.equal(f.ast.spelling(a), "asm") {
+                    while f.ast.kind(x) == syntax.N_PAREN { x = f.ast.child(x, 0usize) }
+                    if f.ast.kind(x) != syntax.N_STRING {
+                        f.error(x, "IR_UNSUPPORTED", "asm template must be a string literal", errors)
+                        return 0usize
+                    }
+                    slot := fn.Strings.len()
+                    fn.Strings.push(f.ast.string_literal(x))
+                    return fn.emit(ir.Op(ir.InlineAsm, ir.Void, slot, 0usize, 0usize, at))
+                }
+                if str.equal(f.ast.spelling(a), "print_str") && f.ast.kind(x) == syntax.N_STRING {
+                    slot := fn.Strings.len()
+                    fn.Strings.push(f.ast.string_literal(x))
+                    return fn.emit(ir.Op(ir.Text, ir.Void, slot, 0usize, 0usize, at))
+                }
+                if str.equal(f.ast.spelling(a), "print_str") || str.equal(f.ast.spelling(a), "eprint_str") {
+                    mark := fn.Slots.len()
+                    data := self.lower_place(f, x, ctx, fn, errors)
+                    raw := self.concrete(x, ctx)
+                    if self.shape(self.value(raw)).tag == ARRAY {
+                        bytes := self.intern(SLICE, 0usize, U8, 0usize)
+                        slice := self.lower_type(f, x, bytes, ctx, errors)
+                        data = fn.emit(ir.Op(ir.Slice, slice, data, 0usize, 0usize, ir_span(f, x)))
+                    }
+                    stream := 0usize
+                    if str.equal(f.ast.spelling(a), "eprint_str") { stream = 1usize }
+                    printed := fn.emit(ir.Op(ir.PrintBytes, ir.Void, data, stream, 0usize, at))
+                    fn.cleanup(ctx.layouts, mark, at)
+                    return printed
+                }
+                if str.equal(f.ast.spelling(a), "print_i64") || str.equal(f.ast.spelling(a), "print_u64") || str.equal(f.ast.spelling(a), "print_bool") {
+                    v := self.lower_expr(f, x, ctx, fn, errors)
+                    return fn.emit(ir.Op(ir.Print, ir.Void, v, 0usize, 0usize, at))
+                }
+            }
+        }
+        f.error(n, "IR_UNSUPPORTED", "expected a direct function call or supported print intrinsic", errors)
+        return 0usize
+    }
+}

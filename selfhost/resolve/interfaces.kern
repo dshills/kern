@@ -1,0 +1,135 @@
+// Validate after collecting signatures so an impl can precede its interface.
+// Match method type parameters by position, then compare interned signatures.
+module resolve
+import "std/str"
+import "syntax"
+
+impl Typing {
+    func next_bound(view self, variable: usize, start: usize) -> usize {
+        i := start
+        while i < self.bounds.len() {
+            b := self.bounds.as_view()[i]
+            if b.variable == variable && b.scope == 0usize { return i }
+            i = i + 1usize
+        }
+        return i
+    }
+
+    func same_bounds(view self, a: usize, b: usize) -> bool {
+        i := self.next_bound(a, 0usize)
+        j := self.next_bound(b, 0usize)
+        while i < self.bounds.len() && j < self.bounds.len() {
+            x := self.bounds.as_view()[i]
+            y := self.bounds.as_view()[j]
+            if x.iface != y.iface || x.marker != y.marker { return false }
+            i = self.next_bound(a, i + 1usize)
+            j = self.next_bound(b, j + 1usize)
+        }
+        return i == j
+    }
+
+    func matches_method(edit self, f: view[Unit], n: usize, method: usize, subst: edit[Vec[Argument]]) -> bool {
+        if method == self.members.len() { return false }
+        receiver := f.ast.flagged(f.ast.child(f.ast.child(n, 2usize), 0usize), syntax.F_VIEW)
+        if self.members.get(method).receiver != receiver { return false }
+        expected := self.members.get(method).params
+        actual := f.ast.child(n, 1usize)
+        if self.count(expected) != f.ast.child_count(actual) { return false }
+        i := 0usize
+        while expected != 0usize {
+            link := self.shape(expected)
+            variable := self.symbol(f.ast.child(actual, i)).ty
+            if !self.same_bounds(link.a, variable) { return false }
+            subst.push(Argument { variable: link.a, actual: variable })
+            expected = link.b
+            i = i + 1usize
+        }
+        sig := self.members.get(method).ty
+        want := self.substitute(sig, subst)
+        return want == self.facts.as_view()[self.offset + n]
+    }
+
+    func validate_interface(edit self, f: view[Unit], n: usize, target: usize, name: usize, errors: edit[Diagnostics]) {
+        iface := self.id(name)
+        sym := self.symbol(name)
+        args := f.ast.child(name, 0usize)
+        if sym.arity != f.ast.child_count(args) {
+            f.error(name, "TYPE_ARITY", f.ast.spelling(name), errors)
+            return
+        }
+        subst := self.arguments(f, name, sym.params, args, errors)
+        i := 0usize
+        for v in subst.as_view() {
+            self.check_constraints(f, f.ast.child(args, i), v.variable, v.actual, errors)
+            i = i + 1usize
+        }
+        subst.push(Argument { variable: sym.self_type, actual: target })
+        fixed := subst.len()
+        methods := f.ast.child(n, 3usize)
+        i = 0usize
+        while i < f.ast.child_count(methods) {
+            fn := f.ast.child(methods, i)
+            method := self.member_index(iface, f.ast.spelling(fn), syntax.N_FUNC)
+            if !self.matches_method(f, fn, method, subst) {
+                f.error(fn, "IMPL_SIGNATURE_MISMATCH", f.ast.spelling(fn), errors)
+            }
+            subst.resize(fixed, zero[Argument]())
+            i = i + 1usize
+        }
+        for m in self.members.as_view() {
+            if m.owner != iface { continue }
+            found := false
+            j := 0usize
+            while j < f.ast.child_count(methods) {
+                if m.name.equals(f.ast.spelling(f.ast.child(methods, j))) { found = true; break }
+                j = j + 1usize
+            }
+            if !found { f.error(n, "IMPL_INCOMPLETE", m.name.as_view(), errors) }
+        }
+    }
+
+    // A single owner key is sound only for unconditional, fully generic impls.
+    func valid_target(view self, target: usize) -> bool {
+        if self.owner_key(target) == 0usize { return false }
+        t := self.shape(target)
+        if t.tag != NAMED { return true }
+        args := t.a
+        params := self.symbols.as_view()[t.key].params
+        while args != 0usize {
+            arg := self.shape(args)
+            if self.shape(arg.a).tag != PARAM { return false }
+            prev := t.a
+            while prev != args {
+                if self.shape(prev).a == arg.a { return false }
+                prev = self.shape(prev).b
+            }
+            p := self.shape(params)
+            j := 0usize
+            while j < self.bounds.len() {
+                b := self.bounds.as_view()[j]
+                j = j + 1usize
+                if b.scope == 0usize && b.variable == arg.a && !self.satisfies(p.a, b) { return false }
+            }
+            args = arg.b
+            params = p.b
+        }
+        return true
+    }
+
+    func validate_impls(edit self, f: view[Unit], errors: edit[Diagnostics]) {
+        decls := f.ast.declarations()
+        i := 0usize
+        while i < f.ast.child_count(decls) {
+            n := f.ast.child(decls, i)
+            i = i + 1usize
+            if f.ast.kind(n) != syntax.N_IMPL { continue }
+            target := self.facts.as_view()[self.offset + n]
+            name := f.ast.child(n, 1usize)
+            if !self.valid_target(target) {
+                f.error(f.ast.child(n, 2usize), "TYPE_MISMATCH", "invalid or specialized impl target", errors)
+            } else if name != 0usize {
+                self.validate_interface(f, n, target, name, errors)
+            }
+        }
+    }
+}

@@ -1,0 +1,245 @@
+// Sequential development sessions. Re-discover the complete graph on
+// each request, including tests and imports added since the last edit.
+module resolve
+import "std/io"
+import "std/signal"
+import "std/json"
+import "std/time"
+import "std/str"
+
+struct DevSession nocopy {
+    input: str.String; args: Vec[str.String]
+    failed: Vec[TestSpec]; failure_root: str.String
+    seq: u64; opt: usize; valid: bool; last: Vec[Option[Unit]]
+    config: str.String; runtime: str.String; binary: Vec[u8]
+    watch: str.String; pending: str.String
+}
+
+struct DevCycle nocopy {
+    action: str.String; started: time.Instant; root: str.String; manifest_data: str.String
+    graph: Graph; errors: Diagnostics; names: Vec[str.String]; modules: usize; rechecked: Vec[str.String]
+    extra: str.String; status: i32; cached: bool
+}
+
+func new_dev(opt: usize) -> DevSession {
+    return DevSession { input: str.String.new(), args: Vec[str.String].new(),
+        failed: Vec[TestSpec].new(), failure_root: str.String.new(), seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
+        config: str.String.new(), runtime: str.String.new(), binary: Vec[u8].new(),
+        watch: str.String.new(), pending: str.String.new() }
+}
+
+func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
+    session := new_dev(cfg.opt)
+    if cfg.stdio {
+        app := new_dev(cfg.opt)
+        input := io.BufReader[io.Stdin].new(io.stdin())
+        line := Vec[u8].new()
+        while input.read_line(line)? {
+            b := str.trim(line.as_view())
+            command := str.String.from(line.as_view()[b.lo:b.hi])
+            line.clear()
+            code := 0i32
+            if command.equals("check") || command.equals("test") {
+                session.failed.clear()
+                code = session.cycle(cfg, cwd, command.as_view(), false)?
+            } else if command.equals("capture") {
+                code = session.save_failures(cfg)?
+            } else if command.equals("run") || command.equals("build") || str.starts_with(command.as_view(), "run ") {
+                app.input.clear()
+                app.args.clear()
+                if command.equals("build") && cfg.destination.len() == 0usize {
+                    code = problem(cfg, "", "CLI_INVALID_FLAGS", "build requires -o PATH at startup", 2i32)?
+                } else if command.len() > 3usize && !command.equals("build") && !app.run_input(command.as_view()[4usize:]) {
+                    code = problem(cfg, "", "API_MALFORMED_REQUEST", "expected run with optional args and stdin", 2i32)?
+                } else {
+                    session.failed.clear()
+                    app.seq = session.seq
+                    if command.equals("build") { code = app.cycle(cfg, cwd, "build", false)? } else { code = app.cycle(cfg, cwd, "run", false)? }
+                    session.seq = app.seq
+                }
+            } else {
+                code = problem(cfg, "", "API_UNKNOWN_COMMAND", "expected check, test, capture, run or build", 2i32)?
+            }
+            io.flush_stdout()?
+            if code == 3i32 { return Ok(code) }
+        }
+        return Ok(0i32)
+    }
+    cmd := str.String.from("test")
+    if cfg.check { cmd = str.String.from("check") }
+    if cfg.build { cmd = str.String.from("build") }
+    if cfg.once { return session.cycle(cfg, cwd, cmd.as_view(), false) }
+    with signals := signal.catch(signal.Signal.Interrupt) {
+        signals.add(signal.Signal.Terminate)
+        while true {
+            code := session.cycle(cfg, cwd, cmd.as_view(), true)?
+            if code == 3i32 { return Ok(code) }
+            delay := 0u64
+            if code == -1i32 { delay = 25u64 }
+            if code == -2i32 { delay = 5u64 }
+            match signals.wait_timeout(time.millis(delay)) { Some(sig) => return Ok(0i32); None => {} }
+        }
+    }
+}
+
+func dev_part(key: edit[str.String], bytes: view[]u8) {
+    key.push_u64(u64(len(bytes)))
+    key.push(58u8)
+    key.push_str(bytes)
+}
+
+impl DevCycle {
+    func read_project(edit self, cfg: edit[Driver], opt: usize) {
+        entries := Vec[str.String].new()
+        defaults := Defaults { stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+        m := io.join(self.root.as_view(), "kern.mod")
+        if regular(m.as_view()) {
+            valid := false
+            match io.read_file(m.as_view()) {
+                Ok(data) => {
+                    self.manifest_data = str.String.from(data.as_view())
+                    match json.parse(data.as_view()) {
+                        Ok(v) => valid = manifest(v, self.root.as_view(), entries, defaults, true, false)
+                        Err(e) => {}
+                    }
+                }
+                Err(e) => {}
+            }
+            if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
+                self.errors.add("kern.mod", 0usize, 0usize, "PROJECT_INVALID", "invalid manifest or missing entry")
+                return
+            }
+        } else if cfg.files.len() == 0usize {
+            self.errors.add("", 0usize, 0usize, "PROJECT_NOT_FOUND", "no kern.mod or named files")
+            return
+        }
+        cfg.opt = opt
+        if cfg.opt == 0usize { cfg.opt = defaults.opt }
+        if cfg.opt == 0usize { cfg.opt = DEBUG_BUILD }
+        self.graph.release = cfg.opt == RELEASE_BUILD
+        self.graph.supervised = self.action.equals("test")
+        self.graph.enforce_budgets = true
+        self.graph.stack_bytes = defaults.stack
+        include_tests := self.action.equals("check") || self.action.equals("test")
+        if cfg.files.len() != 0usize {
+            load(self.graph, self.root.as_view(), cfg.std.as_view(), cfg.files, include_tests, self.errors)
+        } else {
+            load(self.graph, self.root.as_view(), cfg.std.as_view(), entries, include_tests, self.errors)
+        }
+    }
+
+    func inventory(edit self, same: bool, partial: bool) {
+        for i in 0usize..self.graph.files.len() {
+            if self.graph.files.get(i).standard || self.graph.files.get(i).mid != i { continue }
+            self.modules = self.modules + 1usize
+            if same { continue }
+            dirty := !partial
+            if partial {
+                for file in self.graph.files.as_view() {
+                    if file.mid == i && file.dirty.len() != 0usize { dirty = true }
+                }
+            }
+            if dirty { self.rechecked.push(str.String.from(self.graph.files.get(i).ast.module_name())) }
+        }
+    }
+
+    func key(view self) -> str.String {
+        key := str.String.new()
+        dev_part(key, self.root.as_view())
+        dev_part(key, self.manifest_data.as_view())
+        for i in 0usize..self.graph.sources.len() {
+            dev_part(key, self.graph.sources.get(i).as_view())
+            dev_part(key, self.graph.originals.get(i).as_view())
+        }
+        for f in self.graph.files.as_view() {
+            if f.standard { dev_part(key, f.path.as_view()); dev_part(key, f.ast.source()) }
+        }
+        self.errors.text(key)
+        if self.action.equals("test") {
+            dir := io.join(self.root.as_view(), "kern.regressions")
+            match io.symlink_metadata(dir.as_view()) {
+                Ok(info) => {
+                    match info.kind {
+                        Directory => { valid := dev_directory(dir.as_view(), true, key) }
+                        _ => key.push_str("invalid")
+                    }
+                }
+                Err(e) => {}
+            }
+        }
+        return key
+    }
+}
+
+impl DevSession {
+    func cycle(edit self, cfg: edit[Driver], cwd: view[]u8, action: view[]u8, watch: bool) -> Result[i32, io.IoErr] {
+        started := time.now()
+        first := str.String.new()
+        if cfg.files.len() != 0usize { first.push_str(cfg.files.get(0usize).as_view()) }
+        g := new_graph()
+        g.prior = take(self.last)
+        g.snapshot = watch
+        c := DevCycle { action: str.String.from(action), started: started, root: root_dir(cwd, first.as_view()),
+            graph: g, manifest_data: str.String.new(), errors: new_diagnostics(), names: Vec[str.String].new(),
+            modules: 0usize, rechecked: Vec[str.String].new(), extra: str.String.new(), status: 0i32, cached: false }
+        c.read_project(cfg, self.opt)
+        if watch {
+            key := c.key()
+            if !c.action.equals("check") {
+                rt := str.String.new()
+                ok := dev_runtime(cfg, c.action.equals("test"), rt)
+                if ok { dev_part(key, rt.as_view()) }
+            }
+            if self.seq != 0u64 && (self.watch.equals(key.as_view()) || !self.pending.equals(key.as_view())) {
+                // Return the borrowed trees to their original slots before
+                // the quiet poll. The previous check remains authoritative.
+                restore_prior(c.graph)
+                self.last = take(c.graph.prior)
+                if self.watch.equals(key.as_view()) { self.pending.clear(); return Ok(-1i32) }
+                self.pending = key
+                return Ok(-2i32)
+            }
+            self.watch = key
+            self.pending.clear()
+        }
+        self.seq = self.seq + 1u64
+        eligible := self.valid && c.errors.len() == 0usize && self.config.equals(c.manifest_data.as_view())
+        same := eligible && c.graph.reused == c.graph.files.len() && c.graph.prior.len() == c.graph.files.len()
+        partial := !same && eligible && c.action.equals("check") && c.graph.can_recheck(c.names)
+        if !partial { c.names.clear() }
+        if !same { self.binary.clear() }
+        self.valid = false
+        self.config = replace(c.manifest_data, str.String.new())
+        c.graph.prior.clear()
+        c.inventory(same, partial)
+        if c.errors.len() == 0usize {
+            match self.execute(cfg, c, same) {
+                Ok(u) => {}
+                Err(e) => {
+                    self.binary.clear()
+                    c.errors.add("", 0usize, 0usize, "INTERNAL", "development cycle I/O failure")
+                    c.status = 3i32
+                }
+            }
+        }
+        while c.graph.files.len() != 0usize { self.last.push(c.graph.files.pop()) }
+        for i in 0usize..(self.last.len() / 2usize) {
+            j := self.last.len() - i - 1usize
+            swap_at(self.last.as_edit(), i, j)
+        }
+        return c.reply(cfg, self.seq)
+    }
+}
+
+func restore_prior(g: edit[Graph]) {
+    while g.files.len() != 0usize {
+        i := g.files.len() - 1usize
+        file := g.files.pop()
+        if i < g.prior.len() {
+            match g.prior.get(i) {
+                None => { with slot := g.prior.at(i) { slot = replace(file, None) } }
+                Some(old) => {}
+            }
+        }
+    }
+}

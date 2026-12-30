@@ -1,0 +1,166 @@
+module ir
+import "std/str"
+
+func sync_declarations(o: edit[str.String]) {
+    handle_declarations(o)
+    o.push_str("declare void @kern_park(ptr, i32)\ndeclare i32 @kern_park_ns(ptr, i32, i64)\n")
+    o.push_str("declare void @kern_unpark_one(ptr)\ndeclare void @kern_unpark_all(ptr)\n")
+}
+
+func memory_order(o: edit[str.String], ord: usize) {
+    if ord == RELAXED { o.push_str(" monotonic") }
+    if ord == ACQUIRE { o.push_str(" acquire") }
+    if ord == RELEASE { o.push_str(" release") }
+    if ord == ACQ_REL { o.push_str(" acq_rel") }
+    if ord == SEQ_CST { o.push_str(" seq_cst") }
+}
+
+func update_name(o: edit[str.String], op: usize) {
+    if op == AtomicSwap { o.push_str("xchg") }
+    if op == AtomicAdd { o.push_str("add") }
+    if op == AtomicSub { o.push_str("sub") }
+    if op == AtomicAnd { o.push_str("and") }
+    if op == AtomicOr { o.push_str("or") }
+    if op == AtomicXor { o.push_str("xor") }
+}
+
+func dump_atomic(o: edit[str.String], s: Step) {
+    if s.op == AtomicNew { o.push_str("atomic.new") }
+    if s.op == AtomicLoad { o.push_str("atomic.load") }
+    if s.op == AtomicStore { o.push_str("atomic.store") }
+    if s.op >= AtomicSwap && s.op <= AtomicXor { o.push_str("atomic."); update_name(o, s.op) }
+    if s.op == AtomicCas { o.push_str("atomic.cmpxchg") }
+    if s.op == AtomicWeak { o.push_str("atomic.cmpxchg.weak") }
+    if s.op == Fence { o.push_str("fence") }
+    if s.op == Park { o.push_str("park") }
+    if s.op == ParkNs { o.push_str("park_ns") }
+    if s.op == WakeOne { o.push_str("unpark_one") }
+    if s.op == WakeAll { o.push_str("unpark_all") }
+    if s.x != 0usize { ref(o, " %v", s.x) }
+    if s.y != 0usize { ref(o, ", %v", s.y) }
+    if s.z != 0usize { ref(o, ", %v", s.z) }
+    memory_order(o, success_order(s.magnitude))
+    memory_order(o, failure_order(s.magnitude))
+}
+
+func runtime_bool(o: edit[str.String], i: usize) {
+    result_name(o, i)
+    ref(o, "icmp ne i32 %status", i)
+    o.push_str(", 0\n")
+}
+
+func parking(o: edit[str.String], i: usize, s: Step) {
+    if s.op == Park { o.push_str("  call void @kern_park") }
+    if s.op == ParkNs { ref(o, "  %status", i); o.push_str(" = call i32 @kern_park_ns") }
+    if s.op == WakeOne { o.push_str("  call void @kern_unpark_one") }
+    if s.op == WakeAll { o.push_str("  call void @kern_unpark_all") }
+    ref(o, "(ptr %v", s.x)
+    if s.op == Park || s.op == ParkNs { ref(o, ", i32 %v", s.y) }
+    if s.op == ParkNs { ref(o, ", i64 %v", s.z) }
+    o.push_str(")\n")
+    if s.op == ParkNs { runtime_bool(o, i) }
+}
+
+// LLVM atomics operate on whole bytes. Widen bool operands only at
+// the cell boundary, keeping the language's SSA boolean type i1.
+func cell_arg(o: edit[str.String], elem: usize, i: usize, arg: usize) {
+    if elem == Bool { indexed_name(o, "i8 %byte.", i, arg) } else { value(o, elem, arg) }
+}
+
+func widen_cell(o: edit[str.String], i: usize, arg: usize) {
+    indexed_name(o, "  %byte.", i, arg)
+    ref(o, " = zext i1 %v", arg)
+    o.push_str(" to i8\n")
+}
+
+// Result[T,T] has a byte tag and one naturally aligned payload word.
+// Both variants contain the prior cell value, including on weak failure.
+func cas_result(o: edit[str.String], s: Step, i: usize, ty: usize) {
+    ref(o, "  %old", i)
+    o.push_str(" = extractvalue { ")
+    type_name(o, ty, true)
+    ref(o, ", i1 } %pair", i)
+    ref(o, ", 0\n  %ok", i)
+    o.push_str(" = extractvalue { ")
+    type_name(o, ty, true)
+    ref(o, ", i1 } %pair", i)
+    ref(o, ", 1\n  %tag", i)
+    ref(o, " = select i1 %ok", i)
+    ref(o, ", i8 0, i8 1\n  %tagged", i)
+    ref(o, " = insertvalue %t", s.ty)
+    ref(o, " zeroinitializer, i8 %tag", i)
+    o.push_str(", 0\n")
+    result_name(o, i)
+    ref(o, "insertvalue %t", s.ty)
+    ref(o, " %tagged", i)
+    o.push_str(", ")
+    type_name(o, ty, true)
+    ref(o, " %old", i)
+    o.push_str(", 1, 0\n")
+}
+
+impl Function {
+    func atomic(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]]) {
+        if s.op >= Park { parking(o, i, s); return }
+        if s.op == Fence {
+            o.push_str("  fence")
+            memory_order(o, success_order(s.magnitude))
+            o.push(10u8)
+            return
+        }
+        if s.op == AtomicNew {
+            elem := self.code.as_view()[s.x].ty
+            if elem == Bool { widen_cell(o, i, s.x) }
+            result_name(o, i)
+            ref(o, "insertvalue %t", s.ty)
+            o.push_str(" poison, ")
+            cell_arg(o, elem, i, s.x)
+            o.push_str(", 0\n")
+            return
+        }
+        cell := self.code.as_view()[s.x].ty
+        elem := layouts.get(cell - Aggregate).Fields.as_view()[0usize]
+        ty := cell_type(elem)
+        cas := s.op == AtomicCas || s.op == AtomicWeak
+        if elem == Bool && s.op != AtomicLoad {
+            widen_cell(o, i, s.y)
+            if cas && s.y != s.z { widen_cell(o, i, s.z) }
+        }
+        if s.op == AtomicStore {
+            o.push_str("  store atomic ")
+            cell_arg(o, elem, i, s.y)
+            ref(o, ", ptr %v", s.x)
+        } else if cas {
+            ref(o, "  %pair", i)
+            o.push_str(" = cmpxchg ")
+            if s.op == AtomicWeak { o.push_str("weak ") }
+            ref(o, "ptr %v", s.x)
+            o.push_str(", ")
+            cell_arg(o, elem, i, s.y)
+            o.push_str(", ")
+            cell_arg(o, elem, i, s.z)
+        } else {
+            if elem == Bool { ref(o, "  %old", i); o.push_str(" = ") } else { result_name(o, i) }
+            if s.op == AtomicLoad {
+                o.push_str("load atomic ")
+                type_name(o, ty, true)
+                ref(o, ", ptr %v", s.x)
+            } else {
+                o.push_str("atomicrmw ")
+                update_name(o, s.op)
+                ref(o, " ptr %v", s.x)
+                o.push_str(", ")
+                cell_arg(o, elem, i, s.y)
+            }
+        }
+        memory_order(o, success_order(s.magnitude))
+        if cas { memory_order(o, failure_order(s.magnitude)) }
+        ref(o, ", align ", width(ty) / 8usize)
+        o.push(10u8)
+        if cas { cas_result(o, s, i, ty) } else if elem == Bool && s.op != AtomicStore {
+            result_name(o, i)
+            ref(o, "trunc i8 %old", i)
+            o.push_str(" to i1\n")
+        }
+    }
+}

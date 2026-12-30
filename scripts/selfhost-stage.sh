@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Share one explicit source inventory between packaging and clean recovery.
+set -euo pipefail
+if [[ $# != 1 || $1 != /* ]]; then
+    echo 'usage: scripts/selfhost-stage.sh NEW-ABSOLUTE-DIRECTORY' >&2; exit 2
+fi
+tree=$1
+cd "$(dirname "$0")/.."
+mkdir "$tree"
+mkdir -p "$tree"/{scripts,examples/selfhost_ir,examples/properties,examples/selfhost_parser/syntax,examples/testing/stack,selfhost/ir,selfhost/resolve,runtime/hosted/src,std,tests/run,tests/ffi}
+for dir in selfhost selfhost/ir selfhost/resolve examples/selfhost_parser/syntax examples/selfhost_ir examples/properties examples/testing examples/testing/stack std; do
+    cp "$dir"/*.kern "$tree/$dir/"
+done
+for dir in selfhost examples/selfhost_ir examples/properties examples/testing; do
+    cp "$dir/kern.mod" "$tree/$dir/"
+done
+cp selfhost/{test_runner.c,PACKAGE.md} "$tree/selfhost/"
+ln -s ../examples/selfhost_parser/syntax "$tree/selfhost/syntax"
+cp runtime/hosted/src/*.[ch] "$tree/runtime/hosted/src/"
+cp scripts/selfhost-{rebuild,recovery,stage,package}.sh "$tree/scripts/"
+cp tests/run/capability_stdlib.{kern,out} "$tree/tests/run/"
+cp tests/ffi/roundtrip.{kern,c,out} "$tree/tests/ffi/"
+cp LICENSE "$tree/"
+cp selfhost/PACKAGE.md "$tree/README.md"

@@ -1,0 +1,215 @@
+module resolve
+import "syntax"
+import "ir"
+import "std/str"
+
+impl Typing {
+    // One-based to distinguish an unknown constructor from tag zero.
+    func variant_id(view self, t: usize, name: view[]u8) -> usize {
+        key := self.owner_key(self.value(t))
+        i := 0usize
+        for member in self.members.as_view() {
+            if member.owner == key && member.kind == syntax.N_VARIANT {
+                i = i + 1usize
+                if member.name.equals(name) { return i }
+            }
+        }
+        return 0usize
+    }
+
+    func lower_variant(edit self, f: view[Unit], n: usize, actual: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        ty := self.lower_type(f, n, actual, ctx, errors)
+        name := n
+        args := Vec[ir.Operand].new()
+        if f.ast.kind(n) == syntax.N_CALL {
+            name = f.ast.child(n, 0usize)
+            if f.ast.kind(name) == syntax.N_INDEX { name = f.ast.child(name, 0usize) }
+            list := f.ast.child(n, 1usize)
+            for i in 0usize..f.ast.child_count(list) {
+                v := self.lower_expr(f, f.ast.child(f.ast.child(list, i), 0usize), ctx, fn, errors)
+                args.push(fn.stage(ctx.layouts, v, i + 1usize < f.ast.child_count(list)))
+            }
+        }
+        id := self.variant_id(actual, f.ast.spelling(name))
+        if id == 0usize { f.error(n, "IR_UNSUPPORTED", "unknown variant", errors); return 0usize }
+        first := fn.operands(args.as_view())
+        return fn.emit(ir.Op(ir.Variant, ty, first, args.len(), id - 1usize, ir_span(f, n)))
+    }
+
+    func lower_match(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], lp: edit[LoopTargets], errors: edit[Diagnostics]) {
+        subject := f.ast.child(n, 0usize)
+        arms := f.ast.child(n, 1usize)
+        at := ir_span(f, n)
+        raw := self.concrete(subject, ctx)
+        actual := self.value(raw)
+        ty := self.lower_type(f, n, actual, ctx, errors)
+        if errors.len() != 0usize { return }
+        if ty < ir.Aggregate || ctx.layouts.get(ty - ir.Aggregate).Kind != ir.Tagged {
+            f.error(n, "IR_UNSUPPORTED", "expected a union subject", errors)
+            return
+        }
+        mark := fn.Slots.len()
+        owned := f.ast.flagged(n, syntax.F_VIEW) || !self.is_place(f, subject)
+        addr := 0usize
+        source := 0usize
+        v := 0usize
+        if owned {
+            v = self.lower_expr(f, subject, ctx, fn, errors)
+            source = fn.slot(0usize, ty)
+            fn.effect(ir.Store, source, v, 0usize, at)
+            fn.live(source, true)
+            addr = fn.emit(ir.Op(ir.SlotAddr, ty, source, 0usize, 0usize, at))
+        } else {
+            addr = self.lower_place(f, subject, ctx, fn, errors)
+        }
+        tag := fn.emit(ir.Op(ir.Tag, ir.U32, addr, 0usize, 0usize, at))
+        before := fn.snapshot()
+        after := Vec[bool].new()
+        join := 0usize
+        seen := Vec[bool].new()
+        seen.resize(ctx.layouts.get(ty - ir.Aggregate).Count, false)
+        count := f.ast.child_count(arms)
+        for i in 0usize..count {
+            if errors.len() != 0usize { return }
+            arm := f.ast.child(arms, i)
+            names := f.ast.child(arm, 1usize)
+            wildcard := f.ast.flagged(arm, syntax.F_VIEW)
+            next := 0usize
+            aliases := ctx.aliases.len()
+            success := wildcard && seen.len() == 2usize && seen.as_view()[1usize] && !seen.as_view()[0usize]
+            if !wildcard {
+                id := self.variant_id(actual, f.ast.spelling(arm))
+                if id == 0usize || seen.as_view()[id - 1usize] {
+                    f.error(arm, "IR_UNSUPPORTED", "invalid or repeated match arm", errors)
+                    return
+                }
+                which := id - 1usize
+                success = which == 0usize
+                with bit := seen.at(which) { bit = true }
+                // Before the final tag test is folded away, an exhaustive
+                // match has an unreachable default edge in source IR.
+                if ctx.source_effects && i + 1usize == count {
+                    fn.SourceEffects = fn.SourceEffects | ir.MayUnreachable
+                }
+                if i + 1usize < count {
+                    label := fn.label()
+                    next = fn.label()
+                    expected := fn.literal(ir.U32, u64(which), false, at)
+                    test := fn.emit(ir.Op(ir.Eq, ir.Bool, tag, expected, 0usize, at))
+                    fn.effect(ir.Branch, test, label, next, at)
+                    fn.start(label, at)
+                } else if count != seen.len() {
+                    f.error(arm, "IR_UNSUPPORTED", "non-exhaustive match", errors)
+                    return
+                }
+                start := ctx.layouts.get(ty - ir.Aggregate).Starts.as_view()[which]
+                end := ctx.layouts.get(ty - ir.Aggregate).Starts.as_view()[id]
+                if end - start != f.ast.child_count(names) {
+                    f.error(arm, "IR_UNSUPPORTED", "incomplete match bindings", errors)
+                    return
+                }
+                first := fn.Slots.len()
+                for j in start..end {
+                    decl := self.id(f.ast.child(names, j - start))
+                    field := ctx.layouts.get(ty - ir.Aggregate).Fields.as_view()[j]
+                    if owned {
+                        slot := fn.slot(decl, field)
+                        fn.live(slot, true)
+                    } else {
+                        ptr := fn.emit(ir.Op(ir.PayloadPtr, field, addr, j, which, at))
+                        if self.borrowed_element(decl) {
+                            ctx.aliases.push(Alias { decl: decl, addr: ptr })
+                        } else {
+                            // A read-only Copy binding survives reassignment of the subject.
+                            v := fn.emit(ir.Op(ir.Read, field, ptr, 0usize, 0usize, at))
+                            slot := fn.slot(decl, field)
+                            fn.effect(ir.Store, slot, v, 0usize, at)
+                            fn.live(slot, true)
+                        }
+                    }
+                }
+                if owned {
+                    fn.effect(ir.Unpack, source, first, which, at)
+                    fn.live(source, false)
+                }
+            } else if i + 1usize != count {
+                f.error(arm, "IR_UNSUPPORTED", "wildcard must be last", errors)
+                return
+            } else if owned {
+                // A wildcard has no bindings. Drop the discarded subject
+                // before running the arm's first observable effect.
+                fn.destroy(ctx.layouts, source, at)
+            }
+            if success && owned && ctx.layouts.get(ty - ir.Aggregate).ResultType { fn.accept_outputs(v, at) }
+            self.lower_stmt(f, f.ast.child(arm, 2usize), ctx, fn, lp, errors)
+            ctx.aliases.resize(aliases, zero[Alias]())
+            if !fn.closed() {
+                fn.cleanup(ctx.layouts, mark, at)
+                if join == 0usize { join = fn.label(); after = fn.snapshot() }
+                fn.effect(ir.Jump, join, 0usize, 0usize, at)
+            }
+            if next != 0usize {
+                fn.restore(before.as_view())
+                fn.start(next, at)
+            }
+        }
+        if ctx.source_effects && join == 0usize { fn.SourceEffects = fn.SourceEffects | ir.MayUnreachable }
+        if join != 0usize {
+            fn.restore(after.as_view())
+            fn.start(join, at)
+        }
+    }
+}
+
+impl Typing {
+    func lower_try(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        a := f.ast.child(n, 0usize)
+        at := ir_span(f, n)
+        raw := self.concrete(a, ctx)
+        ty := self.lower_type(f, n, raw, ctx, errors)
+        if errors.len() != 0usize { return 0usize }
+        if ty < ir.Aggregate || fn.Result < ir.Aggregate || !ctx.layouts.get(ty - ir.Aggregate).ResultType ||
+            !ctx.layouts.get(fn.Result - ir.Aggregate).ResultType {
+            f.error(n, "IR_UNSUPPORTED", "propagation requires a Result return type", errors)
+            return 0usize
+        }
+        ok := ctx.layouts.get(ty - ir.Aggregate).Fields.as_view()[0usize]
+        err := ctx.layouts.get(ty - ir.Aggregate).Fields.as_view()[1usize]
+        if ctx.layouts.get(fn.Result - ir.Aggregate).Fields.as_view()[1usize] != err {
+            f.error(n, "IR_UNSUPPORTED", "cannot propagate a different error type", errors)
+            return 0usize
+        }
+        v := self.lower_expr(f, a, ctx, fn, errors)
+        source := fn.slot(0usize, ty)
+        fn.effect(ir.Store, source, v, 0usize, at)
+        ptr := fn.emit(ir.Op(ir.SlotAddr, ty, source, 0usize, 0usize, at))
+        tag := fn.emit(ir.Op(ir.Tag, ir.U32, ptr, 0usize, 0usize, at))
+        zero_tag := fn.literal(ir.U32, 0u64, false, at)
+        test := fn.emit(ir.Op(ir.Eq, ir.Bool, tag, zero_tag, 0usize, at))
+        yes := fn.label()
+        no := fn.label()
+        fn.effect(ir.Branch, test, yes, no, at)
+        // Both paths unpack the source. Only the error path leaves the
+        // function and must destroy the other active locals.
+        before := fn.snapshot()
+        fn.start(no, at)
+        failure := fn.slot(0usize, err)
+        fn.effect(ir.Unpack, source, failure, 1usize, at)
+        op := ir.Load
+        if ir.Owns(ctx.layouts, err) { op = ir.Move }
+        e := fn.emit(ir.Op(op, err, failure, 0usize, 0usize, at))
+        first := fn.Args.len()
+        fn.Args.push(e)
+        propagated := fn.emit(ir.Op(ir.Variant, fn.Result, first, 1usize, 1usize, at))
+        fn.cleanup(ctx.layouts, 0usize, at)
+        fn.effect(ir.Return, propagated, 0usize, 0usize, at)
+        fn.restore(before.as_view())
+        fn.start(yes, at)
+        fn.accept_outputs(v, at)
+        success := fn.slot(0usize, ok)
+        fn.effect(ir.Unpack, source, success, 0usize, at)
+        op = ir.Load
+        if ir.Owns(ctx.layouts, ok) { op = ir.Move }
+        return fn.emit(ir.Op(op, ok, success, 0usize, 0usize, at))
+    }
+}

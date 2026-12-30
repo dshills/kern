@@ -1,0 +1,240 @@
+module resolve
+import "ir"
+import "syntax"
+import "std/str"
+import "std/regex"
+
+struct TestSpec nocopy {
+    property: Property
+    decl: Ref; name: str.String; file: str.String; start: usize; end: usize; expected: usize; ordinal: usize
+}
+
+// The driver is a normal validated function. Call the test via its
+// resolved declaration so duplicate short names across modules work.
+func test_driver(g: view[Graph], c: view[Typing], ctx: edit[Lowering], program: edit[ir.Program], tests: view[Vec[TestSpec]], errors: edit[Diagnostics]) {
+    driver := ir.NewFunction(str.String.from("test.runner"), 0usize, ir.Void, 0usize)
+    at := zero[ir.Span]()
+    first := driver.label()
+    driver.start(first, at)
+    for test in tests.as_view() {
+        offset := c.offsets.as_view()[test.decl.file]
+        scope := offset + test.decl.node
+        def := ctx.templates.as_view()[scope]
+        with f := g.files.get(test.decl.file) {
+            target := ctx.request(f, test.decl.node, scope, 0usize, 0usize, errors)
+            if target >= program.Funcs.len() { f.error(test.decl.node, "IR_TEST", "missing test body", errors); return }
+            target = with_hooks(f, def, target, offset, ctx, program, errors)
+            if errors.len() != 0usize { return }
+            // The report reserves zero for return. IR numbers traps from zero.
+            expected := ir.NormalReturn
+            if test.expected != 0usize { expected = test.expected - 1usize }
+            driver.effect(ir.RunTest, target, expected, driver.Strings.len(), at)
+            driver.Strings.push(str.String.from(test.name.as_view()))
+            message := str.String.from("PASS ")
+            message.push_str(test.name.as_view())
+            message.push(10u8)
+            driver.effect(ir.Text, driver.Strings.len(), 0usize, 0usize, at)
+            driver.Strings.push(message)
+        }
+    }
+    driver.effect(ir.Return, 0usize, 0usize, 0usize, at)
+    program.Entry = program.Funcs.len()
+    program.Funcs.push(driver)
+}
+
+// Zero denotes a normal return. Positive values are one plus the ABI kind.
+func expected_outcome(text: view[]u8) -> usize {
+    b := str.trim(text)
+    return parse_outcome(text[b.lo:b.hi])
+}
+
+func parse_outcome(text: view[]u8) -> usize {
+    if str.equal(text, "return") { return 0usize }
+    if !str.starts_with(text, "trap") || len(text) < 6usize || !str.is_space(text[4usize]) { return 14usize }
+    pos := 5usize
+    while pos < len(text) && str.is_space(text[pos]) { pos = pos + 1usize }
+    kinds := trap_kinds()
+    return trap_number(text[pos:], kinds.as_view())
+}
+
+func trap_kinds() -> str.String { return str.String.from("bounds overflow div_zero shift conversion generation vacant identity disjoint oom stack explicit unreachable ") }
+
+func trap_name(kind: usize, kinds: view[]u8) -> str.String {
+    first := 0usize
+    number := 1usize
+    for i in 0usize..len(kinds) {
+        if kinds[i] != 32u8 { continue }
+        if number == kind { return str.String.from(kinds[first:i]) }
+        first = i + 1usize
+        number = number + 1usize
+    }
+    return str.String.new()
+}
+
+func trap_number(text: view[]u8, kinds: view[]u8) -> usize {
+    first := 0usize
+    kind := 1usize
+    for i in 0usize..len(kinds) {
+        if kinds[i] != 32u8 { continue }
+        if str.equal(text, kinds[first:i]) { return kind }
+        first = i + 1usize
+        kind = kind + 1usize
+    }
+    return 14usize
+}
+
+// Match the reference runner's contiguous comment block immediately
+// preceding the declaration. A blank line detaches the directive.
+func test_outcome(f: view[Unit], node: usize, src: view[]u8, property: edit[Property], errors: edit[Diagnostics]) -> usize {
+    pos := f.ast.start(node)
+    while pos > 0usize && src[pos - 1usize] != 10u8 {
+        if !str.is_space(src[pos - 1usize]) { return 0usize }
+        pos = pos - 1usize
+    }
+    seen := false
+    prop_start := 0usize
+    prop_end := 0usize
+    outcome := 0usize
+    while pos > 0usize {
+        end := pos - 1usize
+        pos = end
+        while pos > 0usize && src[pos - 1usize] != 10u8 { pos = pos - 1usize }
+        b := str.trim(src[pos:end])
+        with line := src[pos + b.lo:pos + b.hi] {
+            if !str.starts_with(line, "//") { break }
+            if str.starts_with(line, "//! prop:") {
+                if !str.starts_with(f.ast.spelling(node), "test_") {
+                    errors.add(f.path.as_view(), pos + b.lo, pos + b.hi, "TEST_DIRECTIVE", "property directive requires a test function")
+                    continue
+                }
+                if prop_end != 0usize {
+                    errors.add(f.path.as_view(), prop_start, prop_end, "TEST_DIRECTIVE", "duplicate property directive")
+                }
+                prop_start = pos + b.lo
+                prop_end = pos + b.hi
+                continue
+            }
+            if str.starts_with(line, "//! det_sched:") {
+                f.error(node, "IR_TEST", "native driver does not support schedule directives", errors)
+                return 0usize
+            }
+            if !str.starts_with(line, "//! expect:") { continue }
+            if !str.starts_with(f.ast.spelling(node), "test_") || seen {
+                f.error(node, "TEST_DIRECTIVE", "expected one directive on a test function", errors)
+                return 0usize
+            }
+            seen = true
+            outcome = expected_outcome(line[11usize:])
+            if outcome > 13usize {
+                f.error(node, "TEST_DIRECTIVE", "expected return or trap followed by a valid kind", errors)
+                return 0usize
+            }
+        }
+    }
+    if prop_end != 0usize {
+        if !property.parameters(f, node) {
+            f.error(node, "TEST_SIGNATURE", "property arguments must be by-value integers or bool", errors)
+        } else if !property.options(src[prop_start + 9usize:prop_end]) {
+            if property.invalid_range {
+                f.error(node, "TEST_DIRECTIVE", "expected range.NAME=LOW..=HIGH for an integer parameter", errors)
+            } else {
+                errors.add(f.path.as_view(), prop_start, prop_end, "TEST_DIRECTIVE", "expected cases=1..100000, seed=N or range.NAME=LOW..=HIGH")
+            }
+        }
+    }
+    return outcome
+}
+
+// Validate declarations even for check, which never constructs a test
+// executable. Only top-level functions of test files can be hooks.
+func test_entry(name: view[]u8) -> bool {
+    return str.starts_with(name, "test_") || str.equal(name, "setup") || str.equal(name, "teardown")
+}
+
+// Validate the whole suite before lowering. Only selected declarations
+// acquire ordinals, which remain stable when the report sorts by path.
+func discover_tests(g: view[Graph], checking: bool, tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics]) {
+    scratch := regex.Scratch.new()
+    fid := 0usize
+    for f in g.files.as_view() {
+        file := fid
+        fid = fid + 1usize
+        if f.standard || !str.ends_with(f.path.as_view(), "_test.kern") { continue }
+        list := f.ast.declarations()
+        for i in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            if f.ast.kind(n) != syntax.N_FUNC { continue }
+            property := new_property()
+            before := errors.len()
+            outcome := test_outcome(f, n, f.ast.source(), property, errors)
+            if errors.len() != before { continue }
+            if property.cases != 0usize && !checking && !g.supervised {
+                f.error(n, "IR_TEST", "property trials require the test command", errors)
+                continue
+            }
+            if !test_entry(f.ast.spelling(n)) { continue }
+            if f.ast.child(n, 6usize) != 0usize || f.ast.child(n, 5usize) == 0usize {
+                f.error(n, "IR_TEST", "test requires a Kern function body without extern", errors)
+            } else if f.ast.child_count(f.ast.child(n, 1usize)) != 0usize ||
+                (property.cases == 0usize && f.ast.child_count(f.ast.child(n, 2usize)) != 0usize) || f.ast.child_count(f.ast.child(n, 3usize)) != 0usize {
+                f.error(n, "IR_TEST", "expected a non-generic test with no arguments or result", errors)
+            } else if f.ast.child_count(f.ast.child(n, 8usize)) != 0usize {
+                f.error(n, "IR_TEST", "test and hook functions cannot require capabilities", errors)
+            }
+            if checking || errors.len() != 0usize || !str.starts_with(f.ast.spelling(n), "test_") { continue }
+            name := str.String.from(f.ast.module_name())
+            name.push(46u8)
+            name.push_str(f.ast.spelling(n))
+            if !filter.accepts(name.as_view(), scratch) { continue }
+            ordinal := tests.len()
+            tests.push(TestSpec { property: property, decl: Ref { file: file, node: n }, ordinal: ordinal, name: name,
+                file: str.String.from(f.path.as_view()), start: f.ast.start(n), end: f.ast.end(n), expected: outcome })
+        }
+    }
+}
+
+// A wrapper is a normal validated IR function. Each step runs in the
+// same test process, so an exit or trap naturally skips the later calls.
+func with_hooks(f: view[Unit], def: Template, target: usize, offset: usize, ctx: edit[Lowering],
+                program: edit[ir.Program], errors: edit[Diagnostics]) -> usize {
+    before := 0usize
+    after := 0usize
+    list := f.ast.declarations()
+    for i in 0usize..f.ast.child_count(list) {
+        n := f.ast.child(list, i)
+        if f.ast.kind(n) != syntax.N_FUNC { continue }
+        if str.equal(f.ast.spelling(n), "setup") { before = n }
+        if str.equal(f.ast.spelling(n), "teardown") { after = n }
+    }
+    inputs := f.ast.child_count(f.ast.child(def.node, 2usize))
+    if before == 0usize && after == 0usize && inputs == 0usize { return target }
+    name := str.String.from("test.wrapper.")
+    name.push_u64(u64(target))
+    wrapper := ir.NewFunction(name, def.source, ir.Void, 0usize)
+    at := ir_span(f, def.node)
+    first := wrapper.label()
+    wrapper.start(first, at)
+    steps := [before, def.node, after]
+    for n in steps {
+        if n == 0usize { continue }
+        id := ctx.request(f, n, offset + n, 0usize, 0usize, errors)
+        if id >= ctx.work.len() || id >= program.Funcs.len() {
+            f.error(n, "IR_TEST", "missing test hook body", errors)
+            return target
+        }
+        count := 0usize
+        if n == def.node {
+            count = inputs
+            for i in 0usize..inputs {
+                ty := program.Funcs.get(target).slot_type(i)
+                arg := wrapper.emit(ir.Op(ir.TestInput, ty, i, 0usize, 0usize, at))
+                wrapper.Args.push(arg)
+            }
+        }
+        wrapper.effect(ir.Call, id, 0usize, count, ir_span(f, n))
+    }
+    wrapper.effect(ir.Return, 0usize, 0usize, 0usize, at)
+    id := program.Funcs.len()
+    program.Funcs.push(wrapper)
+    return id
+}

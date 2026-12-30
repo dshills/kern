@@ -479,7 +479,7 @@ impl P {
                 s := self.expect(KW_SELF)
                 r := self.expect(RPAREN)
                 body := self.parse_block()
-                dtor = self.mk(N_DESTRUCTOR, 0usize, 0usize)
+                dtor = self.mk(N_DESTRUCTOR, s.s, s.e)
                 self.setp(dtor, u.s, self.pend(body))
                 self.add(dtor, body)
             } else {
@@ -516,6 +516,8 @@ impl P {
             k := self.next()
             s := self.expect(STR)
             sv := self.mk(N_STRV, s.s, s.e)
+            self.set2(sv, k.s, k.e)
+            self.setp(sv, k.s, s.e)
             if k.k == KW_INVARIANT {
                 self.add(inv, sv)
             } else if k.k == KW_REQUIRES {

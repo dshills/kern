@@ -1,0 +1,41 @@
+module resolve
+import "std/str"
+
+func test_edit_order() {
+    ops := Vec[EditOp].new()
+    pieces := Vec[Piece].new()
+    for i in 0usize..4usize {
+        kind := INSERT_TEXT
+        if i == 0usize { kind = REPLACE_TEXT }
+        if i == 3usize { kind = DELETE_TEXT }
+        text := str.String.new()
+        text.push(65u8 + u8(i))
+        ops.push(EditOp { kind: kind, file: str.String.new(), start: 0usize, end: 0usize, text: text })
+    }
+    pieces.push(Piece { file: 0usize, start: 2usize, end: 3usize, op: 0usize })
+    pieces.push(Piece { file: 0usize, start: 2usize, end: 2usize, op: 1usize })
+    pieces.push(Piece { file: 0usize, start: 2usize, end: 2usize, op: 2usize })
+    pieces.push(Piece { file: 0usize, start: 0usize, end: 2usize, op: 3usize })
+    failure := EditFailure { index: 4usize, reason: 0usize }
+    check_pieces(pieces, failure)
+    expect(failure.reason == 0usize)
+    edited := apply_pieces("0123", pieces.as_view(), ops)
+    expect(str.equal(edited.as_view(), "BCA3"))
+    expect(!byte_boundary("π", 1usize))
+    expect(byte_boundary("π", 2usize))
+    expect(!byte_boundary("π", BAD_COORD))
+}
+
+func test_edit_conflicts() {
+    pieces := Vec[Piece].new()
+    pieces.push(Piece { file: 0usize, start: 5usize, end: 5usize, op: 0usize })
+    pieces.push(Piece { file: 1usize, start: 0usize, end: 10usize, op: 1usize })
+    pieces.push(Piece { file: 0usize, start: 1usize, end: 3usize, op: 2usize })
+    pieces.push(Piece { file: 0usize, start: 0usize, end: 10usize, op: 3usize })
+    failure := EditFailure { index: 4usize, reason: INVALID_COORD }
+    check_pieces(pieces, failure)
+    expect(failure.index == 0usize && failure.reason == OVERLAP)
+    failure.report(0usize, INVALID_COORD)
+    expect(failure.reason == INVALID_COORD)
+}
+

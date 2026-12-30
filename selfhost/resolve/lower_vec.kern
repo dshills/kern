@@ -1,0 +1,95 @@
+module resolve
+import "syntax"
+import "ir"
+import "std/str"
+
+// Leave hot operations on the dedicated IR path. All other Vec methods
+// specialize their actual prelude bodies, including fallible growth.
+func vector_intrinsic(name: view[]u8) -> bool {
+    return str.equal(name, "new") || str.equal(name, "with_capacity") ||
+        str.equal(name, "get") || str.equal(name, "at") || str.equal(name, "as_view") ||
+        str.equal(name, "as_edit") || str.equal(name, "len") || str.equal(name, "capacity") ||
+        str.equal(name, "remove_prefix") || str.equal(name, "pop") || str.equal(name, "clear") ||
+        str.equal(name, "push") || str.equal(name, "reserve") ||
+        str.equal(name, "extend")
+}
+
+impl Typing {
+    // A sequence argument can be an array place. The descriptor borrows
+    // the element storage and does not copy its contents.
+    func sequence_arg(edit self, f: view[Unit], x: usize, expected: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        addr := self.lower_place(f, x, ctx, fn, errors)
+        raw := self.concrete(x, ctx)
+        if self.shape(expected).tag == SLICE && self.shape(self.value(raw)).tag == ARRAY {
+            slice := self.lower_type(f, x, expected, ctx, errors)
+            return fn.emit(ir.Op(ir.Slice, slice, addr, 0usize, 0usize, ir_span(f, x)))
+        }
+        return addr
+    }
+
+    func lower_vec(edit self, f: view[Unit], n: usize, result: usize, recv: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        method := f.ast.child(n, 0usize)
+        base := f.ast.child(method, 0usize)
+        args := f.ast.child(n, 1usize)
+        at := ir_span(f, n)
+        name := str.String.from(f.ast.spelling(method))
+        if name.equals("new") || name.equals("with_capacity") {
+            ty := self.lower_type(f, n, result, ctx, errors)
+            value := fn.emit(ir.Op(ir.VecNew, ty, 0usize, 0usize, 0usize, at))
+            if name.equals("new") { return value }
+            cap := self.lower_expr(f, f.ast.child(f.ast.child(args, 0usize), 0usize), ctx, fn, errors)
+            slot := fn.slot(0usize, ty)
+            fn.effect(ir.Store, slot, value, 0usize, at)
+            ptr := fn.emit(ir.Op(ir.SlotAddr, ty, slot, 0usize, 0usize, at))
+            fn.effect(ir.VecReserve, ptr, cap, 0usize, at)
+            return fn.emit(ir.Op(ir.Move, ty, slot, 0usize, 0usize, at))
+        }
+        mark := fn.Slots.len()
+        addr := self.lower_place(f, base, ctx, fn, errors)
+        elem := self.shape(self.shape(self.value(recv)).a).a
+        first := f.ast.child(f.ast.child(args, 0usize), 0usize)
+        if name.equals("get") || name.equals("at") || name.equals("as_view") || name.equals("as_edit") {
+            seq := self.intern(SLICE, 0usize, elem, 0usize)
+            ty := self.lower_type(f, n, seq, ctx, errors)
+            if first == 0usize { return fn.emit(ir.Op(ir.VecView, ty, addr, 0usize, 0usize, at)) }
+            index := self.lower_expr(f, first, ctx, fn, errors)
+            descriptor := fn.emit(ir.Op(ir.VecView, ty, addr, 0usize, 0usize, at))
+            inner := self.lower_type(f, n, elem, ctx, errors)
+            return fn.emit(ir.Op(ir.IndexPtr, inner, descriptor, index, ir.PreludeIndex, at))
+        }
+        op := 0usize
+        ty := ir.Void
+        y := 0usize
+        z := 0usize
+        if name.equals("len") { op = ir.VecLen; ty = ir.U64 }
+        if name.equals("capacity") { op = ir.VecCap; ty = ir.U64 }
+        if name.equals("remove_prefix") { op = ir.VecRemovePrefix }
+        if name.equals("pop") { op = ir.VecPop; ty = self.lower_type(f, n, result, ctx, errors) }
+        if name.equals("clear") { op = ir.VecClear }
+        if name.equals("push") { op = ir.VecPush }
+        if name.equals("reserve") { op = ir.VecReserve }
+        if name.equals("resize") { op = ir.VecResize }
+        if name.equals("extend") { op = ir.VecExtend }
+        if op == 0usize {
+            f.error(n, "IR_UNSUPPORTED", "unsupported Vec method", errors)
+            return 0usize
+        }
+        if op == ir.VecExtend {
+            seq := self.intern(SLICE, 0usize, elem, 0usize)
+            y = self.sequence_arg(f, first, seq, ctx, fn, errors)
+        } else if first != 0usize {
+            y = self.lower_expr(f, first, ctx, fn, errors)
+            if op == ir.VecResize {
+                inner := self.lower_type(f, n, elem, ctx, errors)
+                if ir.Owns(ctx.layouts, inner) {
+                    f.error(n, "IR_UNSUPPORTED", "resize requires Copy elements", errors)
+                    return 0usize
+                }
+                z = self.lower_expr(f, f.ast.child(f.ast.child(args, 1usize), 0usize), ctx, fn, errors)
+            }
+        }
+        call := fn.emit(ir.Op(op, ty, addr, y, z, at))
+        fn.cleanup(ctx.layouts, mark, at)
+        return call
+    }
+}

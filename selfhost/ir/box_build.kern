@@ -1,0 +1,144 @@
+module ir
+import "std/str"
+
+// BoxBuild always returns Result[Box[T], E]. x is the owned T or a
+// callback, y is the optional context address, and z selects the failure ABI.
+const BoxTry: usize = 1usize
+const BoxInit: usize = 2usize
+const BoxTryInit: usize = 3usize
+
+func allocation_error(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    if ty < Aggregate { return false }
+    with l := layouts.get(ty - Aggregate) {
+        return l.Kind == Tagged && l.Count == 1usize && l.Fields.len() == 0usize
+    }
+}
+
+func pair_union(layouts: view[Vec[Layout]], ty: usize, result: bool) -> bool {
+    if ty < Aggregate { return false }
+    with l := layouts.get(ty - Aggregate) {
+        return l.Kind == Tagged && l.Count == 2usize && l.ResultType == result &&
+            l.Fields.len() == 2usize && l.Starts.as_view()[1usize] == 1usize
+    }
+}
+
+impl Function {
+    func valid_box_build(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
+        if !pair_union(p.Layouts, s.ty, true) { return false }
+        box := p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize]
+        if box < Aggregate || p.Layouts.get(box - Aggregate).Kind != Heap { return false }
+        elem := p.Layouts.get(box - Aggregate).Fields.as_view()[0usize]
+        err := p.Layouts.get(s.ty - Aggregate).Fields.as_view()[1usize]
+        arg := self.operand(ready, s.x)
+        if s.z == BoxTry { return arg == elem && s.y == 0usize && allocation_error(p.Layouts, err) }
+        if s.z == BoxTryInit {
+            if !pair_union(p.Layouts, err, false) { return false }
+            alloc := p.Layouts.get(err - Aggregate).Fields.as_view()[0usize]
+            if !allocation_error(p.Layouts, alloc) { return false }
+            err = p.Layouts.get(err - Aggregate).Fields.as_view()[1usize]
+        } else if s.z != BoxInit { return false }
+        if arg < Aggregate { return false }
+        count := 1usize
+        if s.y != 0usize { count = 2usize }
+        result := p.Layouts.get(arg - Aggregate).Result
+        if !pair_union(p.Layouts, result, true) || !unit_type(p.Layouts, p.Layouts.get(result - Aggregate).Fields.as_view()[0usize]) ||
+            p.Layouts.get(result - Aggregate).Fields.as_view()[1usize] != err { return false }
+        context := self.pointee(p.Layouts, ready, s.y)
+        with sig := p.Layouts.get(arg - Aggregate) {
+            if sig.Kind != Callback || sig.ReturnsAddress || sig.Params.len() != count { return false }
+            dst := sig.Params.as_view()[0usize]
+            if !dst.Output || dst.ty != elem { return false }
+            if count == 2usize {
+                c := sig.Params.as_view()[1usize]
+                if !c.Borrowed || c.Output || c.ty != context { return false }
+            }
+        }
+        return true
+    }
+
+    func box_build_call(view self, o: edit[str.String], id: usize, i: usize, s: Step) {
+        result_name(o, i)
+        ref(o, "call %t", s.ty)
+        ref(o, " @box.build.", id)
+        ref(o, ".", i)
+        o.push_str("(")
+        value(o, self.code.as_view()[s.x].ty, s.x)
+        if s.y != 0usize { ref(o, ", ptr %v", s.y) }
+        o.push_str(")\n")
+    }
+
+    // Use a helper so temporary storage for an owned input on allocation
+    // failure never accumulates in a loop. The initializer writes directly
+    // into the heap allocation. On error it already cleaned its own output.
+    func box_builder(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]]) {
+        box := layouts.get(s.ty - Aggregate).Fields.as_view()[0usize]
+        elem := layouts.get(box - Aggregate).Fields.as_view()[0usize]
+        err := layouts.get(s.ty - Aggregate).Fields.as_view()[1usize]
+        arg := self.code.as_view()[s.x].ty
+        ref(o, "define internal %t", s.ty)
+        ref(o, " @box.build.", id)
+        ref(o, ".", i)
+        o.push_str("(")
+        type_name(o, arg, true)
+        o.push_str(" %arg")
+        if s.y != 0usize { o.push_str(", ptr %ctx") }
+        o.push_str(") {\nentry:\n  %p = call ptr @box.try(")
+        size_align(o, elem)
+        o.push_str(")\n  %null = icmp eq ptr %p, null\n  br i1 %null, label %oom, label %allocated\noom:\n")
+        if s.z == BoxInit {
+            trap_call(o, source_file(self.File, s), s.at, 9usize)
+        } else {
+            if s.z == BoxTry && Owns(layouts, elem) {
+                ref(o, "  %tmp = alloca %t", elem)
+                ref(o, "\n  store %t", elem)
+                ref(o, " %arg, ptr %tmp\n  call void @drop.", elem)
+                o.push_str("(ptr %tmp)\n")
+            }
+            // OutOfMemory and Alloc(OutOfMemory) are the zero variants.
+            ref(o, "  %oomval = insertvalue %t", s.ty)
+            ref(o, " zeroinitializer, i8 1, 0\n  ret %t", s.ty)
+            o.push_str(" %oomval\n")
+        }
+        o.push_str("allocated:\n")
+        if s.z == BoxTry {
+            o.push_str("  store ")
+            type_name(o, arg, true)
+            o.push_str(" %arg, ptr %p\n  br label %success\n")
+        } else {
+            result := layouts.get(arg - Aggregate).Result
+            cause := layouts.get(result - Aggregate).Fields.as_view()[1usize]
+            ref(o, "  %init = extractvalue %t", arg)
+            ref(o, " %arg, 0\n  %r = call %t", result)
+            o.push_str(" %init(ptr %p")
+            if s.y != 0usize { o.push_str(", ptr %ctx") }
+            ref(o, ")\n  %tag = extractvalue %t", result)
+            o.push_str(" %r, 0\n  %ok = icmp eq i8 %tag, 0\n  br i1 %ok, label %success, label %failure\nfailure:\n")
+            o.push_str("  call void @box.free(ptr %p, ")
+            size_align(o, elem)
+            ref(o, ")\n  %slot = alloca %t", result)
+            ref(o, "\n  store %t", result)
+            ref(o, " %r, ptr %slot\n  %addr = getelementptr i8, ptr %slot, i64 ", layouts.get(result - Aggregate).Offsets.as_view()[1usize])
+            o.push_str("\n  %cause = load ")
+            type_name(o, cause, true)
+            o.push_str(", ptr %addr\n")
+            if s.z == BoxTryInit {
+                o.push_str("  %wrapped = ")
+                variant_call(o, err, 1usize)
+                type_name(o, cause, true)
+                o.push_str(" %cause)\n")
+            }
+            o.push_str("  %failed = ")
+            variant_call(o, s.ty, 1usize)
+            type_name(o, err, true)
+            if s.z == BoxTryInit { o.push_str(" %wrapped") } else { o.push_str(" %cause") }
+            ref(o, ")\n  ret %t", s.ty)
+            o.push_str(" %failed\n")
+        }
+        ref(o, "success:\n  %box = insertvalue %t", box)
+        o.push_str(" poison, ptr %p, 0\n  %done = ")
+        variant_call(o, s.ty, 0usize)
+        ref(o, "%t", box)
+        ref(o, " %box)\n  ret %t", s.ty)
+        o.push_str(" %done\n}\n")
+    }
+}

@@ -1,0 +1,158 @@
+// Compare fields, never padding. A union compares only its active case.
+// Arrays use a loop so a large bound doesn't expand the generated program.
+module ir
+import "std/str"
+
+func compare_pair(o: edit[str.String], ty: usize, j: usize) {
+    ref(o, "  %same", j)
+    if ty >= Aggregate {
+        ref(o, " = call i1 @equal.", ty)
+        o.push(40u8)
+    } else if Floating(ty) { o.push_str(" = fcmp oeq ") } else { o.push_str(" = icmp eq ") }
+    type_name(o, ty, true)
+    ref(o, " %a", j)
+    o.push_str(", ")
+    if ty >= Aggregate { type_name(o, ty, true); o.push(32u8) }
+    ref(o, "%b", j)
+    if ty >= Aggregate { o.push(41u8) }
+    ref(o, "\n  br i1 %same", j)
+    ref(o, ", label %next", j)
+    ref(o, ", label %no\nnext", j)
+    o.push_str(":\n")
+}
+
+func array_operand(o: edit[str.String], name: view[]u8, ty: usize, elem: usize) {
+    o.push_str("  %")
+    o.push_str(name)
+    ref(o, ".addr = getelementptr %t", ty)
+    o.push_str(", ptr %")
+    o.push_str(name)
+    o.push_str(".base, i32 0, i32 0, i64 %index\n  %")
+    o.push_str(name)
+    o.push_str("0 = load ")
+    type_name(o, elem, true)
+    o.push_str(", ptr %")
+    o.push_str(name)
+    o.push_str(".addr\n")
+}
+
+impl Layout {
+    func payload_operand(view self, o: edit[str.String], name: view[]u8, field: usize) {
+        o.push_str("  %")
+        o.push_str(name)
+        ref(o, ".ptr", field)
+        o.push_str(" = getelementptr i8, ptr %")
+        o.push_str(name)
+        ref(o, ".base, i64 ", self.Offsets.as_view()[field])
+        o.push_str("\n  %")
+        ref(o, name, field)
+        o.push_str(" = load ")
+        type_name(o, self.Fields.as_view()[field], true)
+        o.push_str(", ptr %")
+        o.push_str(name)
+        ref(o, ".ptr", field)
+        o.push(10u8)
+    }
+
+    func compare_fields(view self, o: edit[str.String], ty: usize, start: usize, end: usize, offset: usize) {
+        for j in start..end {
+            if self.Kind == Tagged {
+                self.payload_operand(o, "a", j)
+                self.payload_operand(o, "b", j)
+                compare_pair(o, self.Fields.as_view()[j], j)
+                continue
+            }
+            ref(o, "  %a", j)
+            ref(o, " = extractvalue %t", ty)
+            ref(o, " %a, ", j + offset)
+            ref(o, "\n  %b", j)
+            ref(o, " = extractvalue %t", ty)
+            ref(o, " %b, ", j + offset)
+            o.push(10u8)
+            compare_pair(o, self.Fields.as_view()[j], j)
+        }
+        o.push_str("  ret i1 true\n")
+    }
+
+    func equality(view self, o: edit[str.String], ty: usize) {
+        ref(o, "define internal i1 @equal.", ty)
+        ref(o, "(%t", ty)
+        ref(o, " %a, %t", ty)
+        o.push_str(" %b) {\nentry:\n")
+        if self.Kind == Callback || self.Kind == Raw {
+            ref(o, "  %left = extractvalue %t", ty)
+            ref(o, " %a, 0\n  %right = extractvalue %t", ty)
+            o.push_str(" %b, 0\n  %same = icmp eq ptr %left, %right\n  ret i1 %same\n")
+        } else if self.Kind == Fixed {
+            elem := self.Fields.as_view()[0usize]
+            ref(o, "  %a.base = alloca %t", ty)
+            ref(o, "\n  %b.base = alloca %t", ty)
+            ref(o, "\n  store %t", ty)
+            ref(o, " %a, ptr %a.base\n  store %t", ty)
+            o.push_str(" %b, ptr %b.base\n  br label %test\ntest:\n")
+            o.push_str("  %index = phi i64 [ 0, %entry ], [ %inc, %next0 ]\n")
+            ref(o, "  %done = icmp eq i64 %index, ", self.Count)
+            o.push_str("\n  br i1 %done, label %yes, label %item\nitem:\n")
+            array_operand(o, "a", ty, elem)
+            array_operand(o, "b", ty, elem)
+            compare_pair(o, elem, 0usize)
+            o.push_str("  %inc = add i64 %index, 1\n  br label %test\nyes:\n  ret i1 true\n")
+        } else if self.Kind == Tagged {
+            ref(o, "  %a.base = alloca %t", ty)
+            ref(o, "\n  %b.base = alloca %t", ty)
+            ref(o, "\n  store %t", ty)
+            ref(o, " %a, ptr %a.base\n  store %t", ty)
+            ref(o, " %b, ptr %b.base\n  %left.raw = extractvalue %t", ty)
+            ref(o, " %a, 0\n  %right.raw = extractvalue %t", ty)
+            o.push_str(" %b, 0\n  %left = zext ")
+            self.tag_type(o)
+            o.push_str(" %left.raw to i32\n  %match = icmp eq ")
+            self.tag_type(o)
+            o.push_str(" %left.raw, %right.raw\n  br i1 %match, label %tag, label %no\ntag:\n")
+            o.push_str("  switch i32 %left, label %no [\n")
+            for j in 0usize..self.Count {
+                ref(o, "    i32 ", j)
+                ref(o, ", label %case", j)
+                o.push(10u8)
+            }
+            o.push_str("  ]\n")
+            for j in 0usize..self.Count {
+                ref(o, "case", j)
+                o.push_str(":\n")
+                self.compare_fields(o, ty, self.Starts.as_view()[j], self.Starts.as_view()[j + 1usize], 1usize)
+            }
+        } else {
+            self.compare_fields(o, ty, 0usize, self.Count, 0usize)
+        }
+        o.push_str("no:\n  ret i1 false\n}\n")
+    }
+}
+
+impl Program {
+    func emit_equality(view self, o: edit[str.String]) {
+        needed := Vec[bool].new()
+        needed.resize(self.Layouts.len(), false)
+        for fn in self.Funcs.as_view() {
+            for i in 0usize..fn.code.len() {
+                step := fn.code.as_view()[i]
+                if step.op == Eq || step.op == Ne {
+                    ty := fn.code.as_view()[step.x].ty
+                    if ty >= Aggregate { with bit := needed.at(ty - Aggregate) { bit = true } }
+                }
+            }
+        }
+        // All inline children have smaller layout indices.
+        j := self.Layouts.len()
+        while j > 0usize {
+            j = j - 1usize
+            if !needed.as_view()[j] { continue }
+            with layout := self.Layouts.get(j) {
+                layout.equality(o, j + Aggregate)
+                if layout.Kind == Raw { continue }
+                for field in layout.Fields.as_view() {
+                    if field >= Aggregate { with bit := needed.at(field - Aggregate) { bit = true } }
+                }
+            }
+        }
+    }
+}

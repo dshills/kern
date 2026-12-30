@@ -1,0 +1,116 @@
+module resolve
+import "syntax"
+import "ir"
+import "std/str"
+
+struct Capture { decl: usize; ty: usize }
+
+// Walk nested literals as well: an intermediate closure must be able to
+// supply outer bindings to its children. Only bindings already in the
+// enclosing frame are captures. Declaration IDs distinguish shadowed names.
+impl Typing {
+    func capture_sites(view self, f: view[Unit], n: usize, ctx: view[Lowering], fn: view[ir.Function], sites: edit[Vec[usize]]) {
+        if n == 0usize { return }
+        k := f.ast.kind(n)
+        if k == syntax.N_CALL {
+            call := self.call_modes.as_view()[self.offset + n]
+            for i in 0usize..call.provider_count {
+                ref := self.provider_node(call, i)
+                self.capture_sites(f, ref, ctx, fn, sites)
+            }
+        }
+        if self.local_binding(k, n) {
+            decl := self.id(n)
+            if decl == 0usize { return }
+            for prior in sites.as_view() { if self.id(prior) == decl { return } }
+            if fn.find(decl) < fn.Slots.len() { sites.push(n); return }
+            for alias in ctx.aliases.as_view() {
+                if alias.decl == decl { sites.push(n); return }
+            }
+            return
+        }
+        for i in 0usize..f.ast.child_count(n) {
+            self.capture_sites(f, f.ast.child(n, i), ctx, fn, sites)
+        }
+    }
+
+    func make_closure(edit self, f: view[Unit], n: usize, actual: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        ty := self.lower_type(f, n, actual, ctx, errors)
+        if errors.len() != 0usize { return 0usize }
+        sites := Vec[usize].new()
+        self.capture_sites(f, n, ctx, fn, sites)
+        first := fn.Args.len()
+        start := ctx.captures.len()
+        for site in sites.as_view() {
+            addr := self.lower_place(f, site, ctx, fn, errors)
+            if errors.len() != 0usize { return 0usize }
+            ctx.captures.push(Capture { decl: self.id(site), ty: fn.step_type(addr) })
+            fn.Args.push(addr)
+        }
+        // Each enclosing specialization supplies its own concrete bindings.
+        parent := ctx.work.as_view()[ctx.active - 1usize]
+        def := ctx.templates.as_view()[parent.scope]
+        def.node = n
+        scope := self.offset + n
+        with template := ctx.templates.at(scope) { template = def }
+        target := ctx.request(f, n, scope, parent.owner, parent.args, errors)
+        if errors.len() != 0usize { return 0usize }
+        with item := ctx.work.at(target) { item.first = start; item.captures = sites.len() }
+        return fn.emit(ir.Op(ir.MakeClosure, ty, target, first, sites.len(), ir_span(f, n)))
+    }
+
+    func lower_closure(edit self, f: view[Unit], def: Template, item: Instance, ctx: edit[Lowering], program: edit[ir.Program], errors: edit[Diagnostics]) {
+        n := def.node
+        actual := self.concrete(n, ctx)
+        ty := self.lower_type(f, n, actual, ctx, errors)
+        if errors.len() != 0usize { return }
+        name := str.String.from(f.ast.module_name())
+        name.push_str(".closure.")
+        name.push_u64(u64(ctx.active - 1usize))
+        ps := f.ast.child(n, 0usize)
+        count := f.ast.child_count(ps)
+        fn := ir.NewFunction(name, def.source, ctx.layouts.get(ty - ir.Aggregate).Result, count + item.captures)
+        fn.ClosureType = ty
+        for j in 0usize..count {
+            decl := self.id(f.ast.child(ps, j))
+            param := ctx.layouts.get(ty - ir.Aggregate).Params.as_view()[j]
+            fn.parameter(decl, param)
+        }
+        for j in 0usize..item.captures {
+            capture := ctx.captures.as_view()[item.first + j]
+            if capture.ty >= ir.Aggregate && ctx.layouts.get(capture.ty - ir.Aggregate).Kind == ir.Sequence {
+                slot := fn.slot(capture.decl, capture.ty)
+            } else { fn.borrow_slot(capture.decl, capture.ty) }
+        }
+        at := ir_span(f, n)
+        first := fn.label()
+        fn.start(first, at)
+        expr := f.ast.child(n, 1usize)
+        block := f.ast.child(n, 2usize)
+        value := 0usize
+        if block != 0usize {
+            outer := loop_targets(0usize, 0usize, 0usize)
+            self.lower_stmt(f, block, ctx, fn, outer, errors)
+            if !fn.closed() && fn.Result != ir.Void && errors.len() == 0usize {
+                f.error(block, "IR_MISSING_RETURN", "value closure can reach its end", errors)
+            }
+        } else {
+            value = self.lower_expr(f, expr, ctx, fn, errors)
+            if fn.Result == ir.Void && errors.len() == 0usize && !fn.closed() {
+                if ir.Owns(ctx.layouts, fn.step_type(value)) {
+                    unused := fn.step_type(value)
+                    slot := fn.slot(0usize, unused)
+                    fn.effect(ir.Store, slot, value, 0usize, at)
+                    fn.live(slot, true)
+                }
+                value = 0usize
+            }
+        }
+        if errors.len() != 0usize { return }
+        if !fn.closed() {
+            fn.cleanup(ctx.layouts, 0usize, at)
+            fn.effect(ir.Return, value, 0usize, 0usize, at)
+        }
+        program.Funcs.push(fn)
+    }
+}

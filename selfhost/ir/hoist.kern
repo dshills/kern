@@ -1,0 +1,204 @@
+// A release loop guard replays the header and a straight-line prefix
+// before entering the original loop. The back edge still goes directly
+// to the header. Both guard paths rejoin there so the original header
+// values continue to dominate every exit.
+module ir
+
+struct LoopPrefix { head: usize; branch: usize; last: usize; exit: usize }
+
+impl Function {
+    // A check on k (or checked k - constant) remains true if k cannot
+    // increase. For a fixed array a fresh value below its length also
+    // suffices. Checked subtraction still traps on underflow in the body.
+    func preserves_index(view self, layouts: view[Vec[Layout]], exposed: view[]bool, loop: LoopPrefix, access: Step) -> bool {
+        fixed := 0usize
+        base := self.code.as_view()[access.x]
+        with layout := layouts.get(base.ty - Aggregate) {
+            if layout.Kind == Fixed { fixed = layout.Count } else if base.op != Load || exposed[base.x] { return false }
+        }
+        id := access.y
+        index := self.code.as_view()[id]
+        if index.op == Sub && self.code.as_view()[index.y].op == Literal {
+            id = index.x
+            index = self.code.as_view()[id]
+        }
+        if index.op != Load || id <= loop.branch || exposed[index.x] { return false }
+        // Require a fresh load in the same block for every decrement.
+        // A snapshot from before the loop could raise the cursor again.
+        start := loop.head
+        for i in loop.head..loop.exit {
+            s := self.code.as_view()[i]
+            if s.op == Label { start = i }
+            if s.op != Store || s.x != index.x { continue }
+            if i < id { return false }
+            value := self.code.as_view()[s.y]
+            if value.op == Sub && value.x > start {
+                src := self.code.as_view()[value.x]
+                if src.op == Load && src.x == index.x { continue }
+            }
+            limit := self.value_limit(value)
+            if limit < UnknownLimit && limit <= u64(fixed) { continue }
+            return false
+        }
+        return true
+    }
+
+    // Only the immediate true successor is guaranteed to run. Stop at
+    // the first effect or control transfer. Local cursor stores in for
+    // loops can be skipped if no subsequent replayed load observes them.
+    func loop_prefix(view self, layouts: view[Vec[Layout]], exposed: view[]bool, head: usize) -> LoopPrefix {
+        loop := zero[LoopPrefix]()
+        loop.head = head
+        for i in head + 1usize..self.code.len() {
+            if i - head > 48usize { break }
+            s := self.code.as_view()[i]
+            if s.op == Literal || s.op == Length || s.op == Widen || (s.op >= Eq && s.op <= Ge) { continue }
+            if s.op == Load {
+                if exposed[s.x] || (s.ty >= Aggregate && !sequence(layouts, s.ty)) { break }
+                changed := false
+                for j in head + 1usize..i {
+                    prev := self.code.as_view()[j]
+                    if prev.op == Store && prev.x == s.x { changed = true; break }
+                }
+                if changed { break }
+                continue
+            }
+            if loop.branch == 0usize {
+                if s.op != Branch || self.labels.as_view()[s.y] != i + 1usize { break }
+                loop.branch = i
+                loop.exit = self.labels.as_view()[s.z]
+                if loop.exit <= i + 1usize { break }
+                continue
+            }
+            if i == loop.branch + 1usize { continue }
+            if s.op == SlotAddr || s.op == FieldPtr || (s.op == Read && s.ty < Aggregate) ||
+                ((s.op == Add || s.op == Sub) && unsigned(s.ty)) { continue }
+            if s.op == Store && !exposed[s.x] && self.Slots.as_view()[s.x].ty < Aggregate { continue }
+            if s.op != IndexPtr || !self.preserves_index(layouts, exposed, loop, s) { break }
+            loop.last = i
+        }
+        return loop
+    }
+
+    // Before rewriting, only the jump immediately preceding the header
+    // may enter. Afterwards only the copied branch and guard jump may
+    // enter. Reject side entrances, including those from a later block.
+    func single_entry(view self, loop: LoopPrefix, first: usize, second: usize) -> bool {
+        back := false
+        for i in 0usize..self.code.len() {
+            s := self.code.as_view()[i]
+            inside := i >= loop.head && i < loop.exit
+            if s.op == Jump {
+                dest := self.labels.as_view()[s.x]
+                if inside && dest == loop.head { back = true }
+                if !inside && dest >= loop.head && dest < loop.exit && i != first && i != second { return false }
+            }
+            if !inside && s.op == Branch && i != first {
+                yes := self.labels.as_view()[s.y]
+                no := self.labels.as_view()[s.z]
+                if (yes >= loop.head && yes < loop.exit) || (no >= loop.head && no < loop.exit) { return false }
+            }
+        }
+        return back
+    }
+
+    // Use the same construction to recognize a guard when proving
+    // accesses. No instruction carries a trusted "skip check" flag.
+    func guard_steps(view self, loop: LoopPrefix, pos: usize, label: usize) -> Vec[Step] {
+        ids := Vec[usize].new()
+        for i in 0usize..loop.head { ids.push(i) }
+        steps := Vec[Step].new()
+        head := self.code.as_view()[loop.head]
+        for i in loop.head..loop.last + 1usize {
+            s := renumber(self.code.as_view()[i], ids.as_view())
+            ids.push(pos + steps.len())
+            if s.op == Store { continue }
+            if i == loop.head { s.x = label }
+            if i == loop.branch { s.y = label + 1usize; s.z = head.x }
+            if i == loop.branch + 1usize { s.x = label + 1usize }
+            steps.push(s)
+        }
+        steps.push(Op(Jump, Void, head.x, 0usize, 0usize, head.at))
+        return steps
+    }
+
+    func guarded_proofs(view self, layouts: view[Vec[Layout]], exposed: view[]bool, proven: edit[Vec[bool]]) {
+        ordered := false
+        for label in 0usize..self.labels.len() {
+            head := self.labels.as_view()[label]
+            if head == 0usize { continue }
+            entry := self.code.as_view()[head - 1usize]
+            if entry.op != Jump { continue }
+            pos := self.labels.as_view()[entry.x]
+            if pos <= head || entry.x + 1usize >= self.labels.len() { continue }
+            if !ordered {
+                if !self.ordered() { return }
+                ordered = true
+            }
+            loop := self.loop_prefix(layouts, exposed, head)
+            if loop.last == 0usize || pos < loop.exit { continue }
+            guard := self.guard_steps(loop, pos, entry.x)
+            if guard.len() > self.code.len() - pos { continue }
+            same := true
+            for i in 0usize..guard.len() {
+                if self.code.as_view()[pos + i] != guard.as_view()[i] { same = false; break }
+            }
+            if !same || !self.single_entry(loop, pos + (loop.branch - head), pos + guard.len() - 1usize) { continue }
+            for i in loop.branch + 2usize..loop.last + 1usize {
+                if self.code.as_view()[i].op == IndexPtr { with bit := proven.at(i) { bit = true } }
+            }
+        }
+    }
+
+    func hoist(edit self, layouts: view[Vec[Layout]]) -> bool {
+        if self.Omitted || self.labels.len() < 4usize { return false }
+        access := false
+        back := false
+        for i in 0usize..self.code.len() {
+            s := self.code.as_view()[i]
+            if s.op == IndexPtr { access = true }
+            if s.op == Jump && self.labels.as_view()[s.x] < i { back = true }
+            if access && back { break }
+        }
+        if !access || !back || !self.ordered() { return false }
+        exposed := self.exposed_slots(layouts)
+        proofs := Vec[bool].new()
+        count := self.labels.len()
+        for label in 1usize..count {
+            if self.labels.len() - count >= 16usize { break }
+            head := self.labels.as_view()[label]
+            entry := self.code.as_view()[head - 1usize]
+            if entry.op != Jump || entry.x != label { continue }
+            loop := self.loop_prefix(layouts, exposed.as_view(), head)
+            if loop.last == 0usize || !self.single_entry(loop, head - 1usize, head - 1usize) { continue }
+            if proofs.len() == 0usize { proofs = self.bounds(layouts) }
+            needed := false
+            for i in loop.branch + 2usize..loop.last + 1usize {
+                if self.code.as_view()[i].op == IndexPtr && !proofs.as_view()[i] { needed = true; break }
+            }
+            if !needed { continue }
+            gate := self.labels.len()
+            guard := self.guard_steps(loop, self.code.len(), gate)
+            with jump := self.code.at(head - 1usize) { jump.x = gate }
+            for s in guard.as_view() {
+                if s.op == Label { self.labels.push(self.code.len()) }
+                self.emit(s)
+            }
+        }
+        return self.labels.len() != count
+    }
+}
+
+impl Program {
+    // This rewrite only redirects a local jump and appends blocks.
+    // Signatures and the module graph are unchanged. Revalidate every
+    // rewritten body against the previously validated module.
+    func hoist_checks(edit self) -> bool {
+        for i in 0usize..self.Funcs.len() {
+            changed := false
+            with fn := self.Funcs.at(i) { changed = fn.hoist(self.Layouts) }
+            if changed && !self.Funcs.get(i).validate(self) { return false }
+        }
+        return true
+    }
+}

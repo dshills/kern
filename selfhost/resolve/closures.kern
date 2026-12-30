@@ -1,0 +1,227 @@
+// Closure literals borrow the signature of their expected parameter. Each
+// parameter already has its own declaration ID, including in nested bodies.
+module resolve
+import "std/str"
+import "syntax"
+
+impl Typing {
+    func holds_closure(view self, id: usize) -> bool {
+        if id <= UNIT { return false }
+        t := self.shape(id)
+        // A function accepting closures is itself an ordinary function.
+        if t.tag == FUNCTION { return t.key != 0usize }
+        return self.holds_closure(t.a) || self.holds_closure(t.b)
+    }
+
+    func access_result(view self, id: usize) -> bool {
+        result := self.shape(id)
+        if result.tag == VIEW || result.tag == EDIT { return true }
+        if result.tag != TUPLE { return false }
+        list := result.a
+        while list != 0usize {
+            if self.access_result(self.shape(list).a) { return true }
+            list = self.shape(list).b
+        }
+        return false
+    }
+
+    func closure_expr(edit self, f: view[Unit], n: usize, want: usize, errors: edit[Diagnostics]) -> usize {
+        sig := self.shape(want)
+        params := f.ast.child(n, 0usize)
+        if sig.tag != FUNCTION || sig.key == 0usize {
+            f.error(n, "TYPE_MISMATCH", "closure parameter expected", errors)
+            return 0usize
+        }
+        if self.count(sig.a) != f.ast.child_count(params) {
+            f.error(n, "CALL_ARITY", "wrong number of closure parameters", errors)
+            return 0usize
+        }
+        if self.access_result(sig.b) {
+            f.error(n, "TYPE_MISMATCH", "closure cannot return an access", errors)
+            return 0usize
+        }
+        p := sig.a
+        i := 0usize
+        while p != 0usize {
+            param := f.ast.child(params, i)
+            expected := self.shape(p)
+            annotation := f.ast.child(param, 0usize)
+            if annotation != 0usize {
+                declared := self.read_type(f, annotation, errors)
+                if declared != expected.a || usize(f.ast.number(param)) != expected.key {
+                    f.error(param, "TYPE_MISMATCH", "closure parameter differs from signature", errors)
+                }
+            }
+            if expected.key == 0usize && !self.has_marker(expected.a, COPY_BOUND) {
+                f.error(param, "PARAM_OWN_REQUIRED", f.ast.spelling(param), errors)
+            }
+            value := self.value(expected.a)
+            self.define(param, value)
+            id := self.id(param)
+            if id != 0usize { with sym := self.symbols.at(id) { sym.convention = expected.key } }
+            p = expected.b
+            i = i + 1usize
+        }
+        expr := f.ast.child(n, 1usize)
+        block := f.ast.child(n, 2usize)
+        previous := self.return_type
+        self.return_type = sig.b
+        if block != 0usize {
+            self.function_body(f, block, sig.b, sig.b != UNIT, errors)
+        } else if sig.b == UNIT {
+            ignored := self.expr(f, expr, 0usize, errors)
+        } else {
+            result := self.expect_expr(f, expr, sig.b, errors)
+        }
+        self.return_type = previous
+        return want
+    }
+}
+
+// A closure's captures are live for the entire call. Keep the argument
+// boundary so multiple uses in one closure can strengthen the same borrow.
+struct Borrow { id: usize; site: usize; expr: usize; mutable: bool; captured: bool }
+
+impl Typing {
+    func call_borrows(edit self, f: view[Unit], site: usize, args: usize, params: usize, receiver_mode: usize, first_cap: usize, errors: edit[Diagnostics]) {
+        live := Vec[Borrow].new()
+        if receiver_mode == 1usize || receiver_mode == 2usize {
+            base := f.ast.child(f.ast.child(site, 0usize), 0usize)
+            root := self.storage_root(f, base)
+            if root != 0usize {
+                live.push(Borrow { id: root, site: base, expr: base, mutable: receiver_mode == 2usize, captured: false })
+            }
+        }
+        p := params
+        i := 0usize
+        while p != 0usize {
+            param := self.shape(p)
+            arg := f.ast.child(args, i)
+            x := f.ast.child(arg, 0usize)
+            while f.ast.kind(x) == syntax.N_PAREN { x = f.ast.child(x, 0usize) }
+            before := live.len()
+            if f.ast.kind(x) == syntax.N_CLOSURE {
+                self.captures(f, x, x, 0usize, live, errors)
+            } else if param.key == 1usize || param.key == 2usize || param.key == 4usize {
+                root := self.storage_root(f, x)
+                if root != 0usize {
+                    live.push(Borrow { id: root, site: arg, expr: x, mutable: param.key != 1usize, captured: false })
+                }
+            }
+            j := before
+            while j < live.len() {
+                current := live.as_view()[j]
+                k := 0usize
+                while k < before {
+                    prior := live.as_view()[k]
+                    if prior.id == current.id && (prior.mutable || current.mutable) && (prior.captured || current.captured) {
+                        f.error(current.site, "ACC_CONFLICT", "overlapping closure capture and argument", errors)
+                        break
+                    }
+                    k = k + 1usize
+                }
+                j = j + 1usize
+            }
+            p = param.b
+            i = i + 1usize
+        }
+        // Implicit capability arguments are borrowed after the written ones.
+        i = first_cap
+        while i < self.cap_uses.len() {
+            use := self.cap_uses.as_view()[i]
+            local := self.symbols.as_view()[use.binding]
+            root := use.binding
+            if local.origin != 0usize { root = local.origin }
+            for prior in live.as_view() {
+                if prior.id == root && (prior.mutable || use.mode == 2usize) && self.paths_overlap(f, prior.expr, local.source) {
+                    f.error(site, "ACC_CONFLICT", "capability overlaps another argument", errors)
+                    break
+                }
+            }
+            live.push(Borrow { id: root, site: site, expr: local.source, mutable: use.mode == 2usize, captured: false })
+            i = i + 1usize
+        }
+    }
+
+    func capture_name(edit self, f: view[Unit], literal: usize, n: usize, binding: usize, mode: usize, live: edit[Vec[Borrow]], errors: edit[Diagnostics]) {
+        id := binding
+        sym := self.symbols.as_view()[id]
+        k := sym.kind
+        if k == syntax.N_PBIND && sym.origin != 0usize {
+            id = sym.origin
+            sym = self.symbols.as_view()[id]
+        }
+        if k != syntax.N_CAPREF && k != syntax.N_PBIND && k != syntax.N_SHORT && k != syntax.N_VAR && k != syntax.N_PARAM && k != syntax.N_NAME && k != syntax.N_FOR { return }
+        // An alias introduced inside the closure can still edit a captured
+        // place. Copy bindings that are snapshots end the chain.
+        while f.ast.name_start(sym.node) >= f.ast.start(literal) {
+            if sym.origin != 0usize { id = sym.origin } else if self.borrowed_element(id) { id = sym.derived } else { return }
+            if id == 0usize { return }
+            sym = self.symbols.as_view()[id]
+        }
+        if f.ast.kind(n) == syntax.N_MOVE || f.ast.kind(n) == syntax.N_DROP || (mode == 3usize && !self.holds_closure(sym.ty) && !self.has_marker(sym.ty, COPY_BOUND)) {
+            f.error(n, "OWN_PARTIAL_MOVE", "cannot consume a captured variable", errors)
+        }
+        mutable := mode == 2usize || mode == 4usize
+        if mutable && sym.kind == syntax.N_PARAM && sym.convention < 2usize {
+            f.error(n, "ACC_PERMISSION_ESCALATION", "closure edits a view", errors)
+        }
+        i := live.len()
+        while i > 0usize {
+            i = i - 1usize
+            with prev := live.at(i) {
+                if prev.site != literal { break }
+                if prev.id == id {
+                    if mutable { prev.mutable = true }
+                    return
+                }
+            }
+        }
+        live.push(Borrow { id: id, site: literal, expr: n, mutable: mutable, captured: true })
+    }
+
+    // Walk the typed body. Propagate an edit through the base of a place,
+    // never through an index expression or a value computed to store in it.
+    func captures(edit self, f: view[Unit], literal: usize, n: usize, mode: usize, live: edit[Vec[Borrow]], errors: edit[Diagnostics]) {
+        if n == 0usize { return }
+        k := f.ast.kind(n)
+        if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP || (k == syntax.N_FIELDX && self.symbol(n).capability != 0usize) {
+            id := self.id(n)
+            self.capture_name(f, literal, n, id, mode, live, errors)
+            return
+        }
+        a := f.ast.child(n, 0usize)
+        if k == syntax.N_CALL {
+            call := self.call_modes.as_view()[self.offset + n]
+            for j in 0usize..call.provider_count {
+                use := self.cap_uses.as_view()[call.provider_start + j]
+                self.capture_name(f, literal, n, use.binding, use.mode, live, errors)
+            }
+            sig := self.shape(self.facts.as_view()[self.offset + a])
+            receiver := usize(call.receiver)
+            self.captures(f, literal, a, receiver, live, errors)
+            args := f.ast.child(n, 1usize)
+            p := sig.a
+            i := 0usize
+            while i < f.ast.child_count(args) {
+                arg := f.ast.child(args, i)
+                param := self.shape(p)
+                self.captures(f, literal, f.ast.child(arg, 0usize), param.key, live, errors)
+                p = param.b
+                i = i + 1usize
+            }
+            return
+        }
+        i := 0usize
+        while i < f.ast.child_count(n) {
+            child_mode := 0usize
+            if i == 0usize {
+                if k == syntax.N_SHORT || k == syntax.N_RETURN { child_mode = 3usize }
+                if k == syntax.N_ASSIGN || k == syntax.N_TAKE || k == syntax.N_REPLACE { child_mode = 2usize }
+                if k == syntax.N_PAREN || (mode != 3usize && (k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX)) { child_mode = mode }
+            }
+            self.captures(f, literal, f.ast.child(n, i), child_mode, live, errors)
+            i = i + 1usize
+        }
+    }
+}

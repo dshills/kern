@@ -594,33 +594,14 @@ impl P {
         return 0usize
     }
 
-    // float_ok reports whether a float literal's value is finite, as Go's
-    // strconv.ParseFloat of its text without the suffix and underscores
-    // accepts it: leading zeros are dropped so the digits are one JSON
-    // number, and str.parse_f64 is None only for a value that overflows.
     func float_ok(view self, t: Tok) -> bool {
-        var e: usize = t.e
-        with s := self.src.as_view() { e = t.e - suffix_len(s, t.s, t.e) }
-        d := Vec[u8].new()
-        var i: usize = t.s
         with s := self.src.as_view() {
-            while i < e {
-                c := s[i]
-                if c != 95u8 { d.push(c) }
-                i = i + 1usize
+            end := t.e - suffix_len(s, t.s, t.e)
+            match FloatValue(s[t.s:end]) {
+                Some(f) => return true
+                None => return false
             }
         }
-        var ok: bool = false
-        with v := d.as_view() {
-            // drop leading zeros before the integer part's last digit
-            var k: usize = 0usize
-            while k + 1usize < len(v) && v[k] == 48u8 && v[k + 1usize] != 46u8 { k = k + 1usize }
-            match str.parse_f64(v[k:len(v)]) {
-                Some(f) => ok = true
-                None => ok = false
-            }
-        }
-        return ok
     }
 
     func paren_expr(edit self) -> usize {
@@ -647,6 +628,19 @@ impl P {
             return a
         }
         return self.parse_expr()
+    }
+}
+
+// Parse an unsigned float token without its suffix. Drop underscores and
+// redundant leading zeros so the text is a single JSON number. Suggestions
+// for narrower suffixes need the very same rounding as the parser.
+func FloatValue(raw: view[]u8) -> Option[f64] {
+    digits := Vec[u8].new()
+    for c in raw { if c != 95u8 { digits.push(c) } }
+    with v := digits.as_view() {
+        k := 0usize
+        while k + 1usize < len(v) && v[k] == 48u8 && v[k + 1usize] != 46u8 { k = k + 1usize }
+        return str.parse_f64(v[k:])
     }
 }
 

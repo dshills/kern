@@ -1,0 +1,286 @@
+module resolve
+import "std/str"
+import "syntax"
+
+impl Typing {
+    // Type arguments in calls share index syntax with subscripts. Use the
+    // binding of the base to disambiguate, then read the same type grammar.
+    func read_type(edit self, f: view[Unit], n: usize, errors: edit[Diagnostics]) -> usize {
+        if n == 0usize { return 0usize }
+        k := f.ast.kind(n)
+        a := f.ast.child(n, 0usize)
+        if k == syntax.N_UNIT { return UNIT }
+        if k == syntax.N_PRIM || (k == syntax.N_IDENT && f.ast.primitive_name(n)) {
+            return primitive(f.ast.spelling(n))
+        }
+        if k == syntax.N_TYPEARG { return self.read_type(f, a, errors) }
+        if k == syntax.N_FUNCTYPE {
+            return self.function_type(f, a, f.ast.child(n, 1usize), f.ast.flagged(n, syntax.F_VIEW), errors)
+        }
+        if k == syntax.N_ARRAY || k == syntax.N_RAWPTR || k == syntax.N_SLICE || k == syntax.N_ACCESS {
+            elem := self.read_type(f, a, errors)
+            if k == syntax.N_ARRAY { return self.intern(ARRAY, usize(f.ast.number(n)), elem, 0usize) }
+            if k == syntax.N_RAWPTR { return self.intern(PTR, 0usize, elem, 0usize) }
+            if k == syntax.N_SLICE || f.ast.flagged(n, syntax.F_SEQ) {
+                elem = self.intern(SLICE, 0usize, elem, 0usize)
+                if k == syntax.N_SLICE { return elem }
+            }
+            tag := VIEW
+            if f.ast.flagged(n, syntax.F_EDIT) { tag = EDIT }
+            return self.intern(tag, 0usize, elem, 0usize)
+        }
+        name := n
+        args := 0usize
+        if k == syntax.N_TNAME { args = a }
+        if k == syntax.N_INDEX {
+            name = a
+            args = f.ast.child(n, 1usize)
+        }
+        sym := self.symbol(name)
+        if !type_kind(sym.kind) {
+            f.error(n, "TYPE_MISMATCH", "expected a type argument", errors)
+            return 0usize
+        }
+        if f.ast.child_count(args) != sym.arity {
+            f.error(n, "TYPE_ARITY", f.ast.spelling(name), errors)
+            return 0usize
+        }
+        if sym.ty != 0usize { return sym.ty }
+        if sym.kind == syntax.N_INTERFACE {
+            f.error(n, "TYPE_MISMATCH", "interface used as a value type", errors)
+            return 0usize
+        }
+        children := self.type_list(f, args, false, errors)
+        vars := sym.params
+        actuals := children
+        i := 0usize
+        while vars != 0usize && actuals != 0usize {
+            v := self.shape(vars)
+            t := self.shape(actuals)
+            if self.holds_closure(t.a) {
+                f.error(f.ast.child(args, i), "ACC_ESCAPE_STORE", "closure used as a type argument", errors)
+            }
+            self.check_constraints(f, f.ast.child(args, i), v.a, t.a, errors)
+            vars = v.b
+            actuals = t.b
+            i = i + 1usize
+        }
+        id := self.id(name)
+        if k != syntax.N_INDEX && sym.prelude && self.labels.get(id).equals("Atomic") && children != 0usize {
+            elem := self.shape(children).a
+            if elem != 0usize && self.shape(elem).tag != PARAM && !integer(elem) && elem != BOOL {
+                f.error(f.ast.child(args, 0usize), "TYPE_MISMATCH", "Atomic requires an integer or bool", errors)
+            }
+        }
+        ty := self.intern(NAMED, id, children, 0usize)
+        if self.has_packed && children != 0usize {
+            self.require_bound(f, n, ty, Bound { variable: 0usize, iface: 0usize, marker: VALID_PACKED_LAYOUT, scope: 0usize }, errors)
+        }
+        return ty
+    }
+
+    func type_list(edit self, f: view[Unit], list: usize, params: bool, errors: edit[Diagnostics]) -> usize {
+        tail := 0usize
+        i := f.ast.child_count(list)
+        while i > 0usize {
+            i = i - 1usize
+            n := f.ast.child(list, i)
+            mode := 0usize
+            ty := n
+            if params {
+                mode = usize(f.ast.number(n))
+                ty = f.ast.child(n, 0usize)
+            }
+            t := self.read_type(f, ty, errors)
+            if params {
+                if f.ast.flagged(n, syntax.F_VIEW) {
+                    t = self.receiver
+                    owner := self.shape(t)
+                    if owner.tag == NAMED {
+                        self_type := self.symbols.as_view()[owner.key].self_type
+                        if self_type != 0usize { t = self_type }
+                    }
+                }
+                val := self.value(t)
+                self.define(n, val)
+            }
+            tail = self.intern(LINK, mode, t, tail)
+        }
+        return tail
+    }
+
+    func function_type(edit self, f: view[Unit], params: usize, ret: usize, closure: bool, errors: edit[Diagnostics]) -> usize {
+        inputs := self.type_list(f, params, true, errors)
+        result := UNIT
+        size := f.ast.child_count(ret)
+        if size == 1usize {
+            result = self.read_type(f, f.ast.child(ret, 0usize), errors)
+        } else if size > 1usize {
+            parts := self.type_list(f, ret, false, errors)
+            result = self.intern(TUPLE, 0usize, parts, 0usize)
+        }
+        kind := 0usize
+        if closure {
+            kind = 1usize
+            i := 0usize
+            while i < f.ast.child_count(params) {
+                p := f.ast.child(params, i)
+                if f.ast.number(p) == 4u64 { f.error(p, "TYPE_MISMATCH", "closure cannot take out parameters", errors) }
+                i = i + 1usize
+            }
+        }
+        return self.intern(FUNCTION, kind, inputs, result)
+    }
+
+    func signature(edit self, f: view[Unit], n: usize, errors: edit[Diagnostics]) {
+        budget := f.ast.child(n, 7usize)
+        if budget != 0usize {
+            items := f.ast.child(budget, 0usize)
+            if !f.standard && f.ast.child_count(items) != 0usize {
+                if str.ends_with(f.path.as_view(), "_test.kern") { self.test_budgets = true } else { self.has_budgets = true }
+            }
+            check_budget(f, items, errors)
+        }
+        params := f.ast.child(n, 2usize)
+        ret := f.ast.child(n, 3usize)
+        t := self.function_type(f, params, ret, false, errors)
+        inputs := self.shape(t).a
+        external := f.ast.child(n, 6usize) != 0usize
+        ffi := Bound { variable: 0usize, iface: 0usize, marker: FFI_VALUE, scope: 0usize }
+        pos := 0usize
+        while inputs != 0usize {
+            param := self.shape(inputs)
+            if external {
+                site := f.ast.child(params, pos)
+                if param.key != 0usize {
+                    f.error(site, "FFI_UNSUPPORTED_TYPE", "extern parameters must be passed by value", errors)
+                } else {
+                    self.require_bound(f, site, param.a, ffi, errors)
+                }
+            }
+            if self.shape(param.a).tag != FUNCTION && self.holds_closure(param.a) {
+                f.error(f.ast.child(f.ast.child(params, pos), 0usize), "TYPE_MISMATCH", "closure must be a direct parameter", errors)
+            }
+            inputs = param.b
+            pos = pos + 1usize
+        }
+        if external { self.require_bound(f, n, self.shape(t).b, ffi, errors) }
+        if self.holds_closure(self.shape(t).b) {
+            i := 0usize
+            while i < f.ast.child_count(ret) {
+                item := f.ast.child(ret, i)
+                ty := self.read_type(f, item, errors)
+                if self.holds_closure(ty) { f.error(item, "ACC_ESCAPE_RETURN", "closure cannot be returned", errors) }
+                i = i + 1usize
+            }
+        }
+        self.define(n, t)
+        self.signatures = self.signatures + 1usize
+        head := self.record_needs(f, n)
+        id := self.id(n)
+        if id == 0usize { return }
+        vars := self.parameters(f, f.ast.child(n, 1usize))
+        with sym := self.symbols.at(id) {
+            sym.params = vars
+            sym.needs_head = head
+            sym.releases = len(f.ast.second(n)) != 0usize
+        }
+    }
+
+    func parameters(edit self, f: view[Unit], ps: usize) -> usize {
+        i := f.ast.child_count(ps)
+        vars := 0usize
+        while i > 0usize {
+            i = i - 1usize
+            param := self.symbol(f.ast.child(ps, i))
+            vars = self.intern(LINK, 0usize, param.ty, vars)
+        }
+        return vars
+    }
+
+    func collect_types(edit self, f: view[Unit], list: usize, errors: edit[Diagnostics]) {
+        i := 0usize
+        while i < f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            k := f.ast.kind(n)
+            if k == syntax.N_FUNC {
+                self.context = self.offset + n
+                self.signature(f, n, errors)
+                self.context = 0usize
+                key := self.owner_key(self.receiver)
+                if key != 0usize && self.member_index(key, f.ast.spelling(n), syntax.N_FUNC) != self.members.len() {
+                    f.error(n, "NAME_DUPLICATE", f.ast.spelling(n), errors)
+                }
+                self.add_member(f, n, self.receiver)
+            } else if k == syntax.N_ASSERT {
+                self.assert_marker(f, n, errors)
+            } else if k == syntax.N_IMPL {
+                target := self.read_type(f, f.ast.child(n, 2usize), errors)
+                if f.ast.child(n, 4usize) != 0usize && self.shape(target).tag == NAMED {
+                    key := self.shape(target).key
+                    with owner := self.symbols.at(key) { owner.nocopy_type = true; owner.destructor_declared = true }
+                    self.define(f.ast.child(n, 4usize), target)
+                }
+                self.remember(n, target)
+                self.receiver = target
+                self.collect_types(f, f.ast.child(n, 3usize), errors)
+                self.receiver = 0usize
+            } else if k == syntax.N_INTERFACE || k == syntax.N_STRUCT || k == syntax.N_UNION {
+                if k == syntax.N_STRUCT && f.ast.flagged(n, syntax.F_VIEW) {
+                    f.error(n, "ACC_ESCAPE_STORE", "view structs cannot be stored", errors)
+                }
+                owner := self.owner_pattern(f, n)
+                self.receiver = owner
+                self.collect_types(f, f.ast.child(n, 1usize), errors)
+                self.receiver = 0usize
+            } else if k == syntax.N_VARIANT {
+                self.collect_types(f, f.ast.child(n, 0usize), errors)
+                self.variant(f, n)
+            } else if k == syntax.N_CONST || k == syntax.N_GLOBAL || k == syntax.N_FIELD {
+                t := self.read_type(f, f.ast.child(n, 0usize), errors)
+                self.define(n, t)
+                if self.holds_closure(t) { f.error(n, "ACC_ESCAPE_STORE", "closure cannot be stored", errors) }
+                if k == syntax.N_FIELD && self.symbols.as_view()[self.shape(self.receiver).key].packed_record {
+                    self.require_bound(f, n, t, Bound { variable: 0usize, iface: 0usize, marker: NO_INLINE_ATOMIC, scope: 0usize }, errors)
+                }
+                if k == syntax.N_FIELD && self.access_result(t) {
+                    f.error(n, "ACC_ESCAPE_STORE", "an access cannot be stored in a field", errors)
+                }
+                if k == syntax.N_FIELD && len(f.ast.spelling(n)) != 0usize { self.add_member(f, n, self.receiver) }
+            }
+            i = i + 1usize
+        }
+    }
+}
+
+// Validate the declaration here. Counting operations needs optimized IR.
+func check_budget(f: view[Unit], items: usize, errors: edit[Diagnostics]) {
+    bounds := false
+    copies := false
+    allocations := false
+    i := 0usize
+    while i < f.ast.child_count(items) {
+        item := f.ast.child(items, i)
+        i = i + 1usize
+        valid := false
+        with name := f.ast.spelling(item) {
+            if str.equal(name, "bounds_checks") { valid = !bounds; bounds = true }
+            if str.equal(name, "copies") { valid = !copies; copies = true }
+            if str.equal(name, "allocations") { valid = !allocations; allocations = true }
+        }
+        if !valid {
+            errors.add(f.path.as_view(), f.ast.name_start(item), f.ast.name_end(item), "BUDGET_INVALID", "unknown or repeated budget item")
+            continue
+        }
+        value := 0u64
+        for c in f.ast.second(item) {
+            if c == 95u8 { continue }
+            if c < 48u8 || c > 57u8 { valid = false; break }
+            value = value * 10u64 + u64(c - 48u8)
+            if value > 2147483647u64 { valid = false; break }
+        }
+        if !valid {
+            errors.add(f.path.as_view(), f.ast.second_start(item), f.ast.second_end(item), "BUDGET_INVALID", "expected a plain integer up to 2147483647")
+        }
+    }
+}

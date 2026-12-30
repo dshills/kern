@@ -1,0 +1,131 @@
+module resolve
+import "std/str"
+import "syntax"
+
+// Declaration IDs are one-based, independent of hash table iteration.
+// A for statement can introduce two separate declarations at one node.
+struct Decl { at: Ref; kind: u32; second: bool }
+struct Binding { use_site: Ref; id: usize }
+struct Names nocopy {
+    globals: NameTable
+    variants: NameTable
+    imports: NameTable
+    state: u8
+    standard: bool
+}
+struct Index nocopy {
+    modules: Vec[Names]
+    decls: Vec[Decl]
+    bindings: Vec[Binding]
+    locals: Vec[usize]
+    file: usize
+}
+
+impl Index {
+    func add(edit self, at: Ref, kind: u32, second: bool) -> usize {
+        self.decls.push(Decl { at: at, kind: kind, second: second })
+        return self.decls.len()
+    }
+    func bind(edit self, site: Ref, id: usize) {
+        self.bindings.push(Binding { use_site: site, id: id })
+    }
+    func global(view self, mid: usize, name: view[]u8) -> usize {
+        return lookup(self.modules.get(mid).globals, name)
+    }
+    func visit(edit self, g: view[Graph], mid: usize, errors: edit[Diagnostics]) {
+        if self.modules.get(mid).state != 0u8 { return }
+        with m := self.modules.at(mid) { m.state = 1u8 }
+        j := 0usize
+        while j < g.edges.len() {
+            edge := g.edges.as_view()[j]
+            j = j + 1usize
+            if edge.source == mid {
+                with m := self.modules.at(mid) {
+                    m.imports.insert(g.files.get(edge.target).ast.module_name(), edge.target + 1usize)
+                }
+            }
+            if edge.source == mid && edge.target != mid {
+                if self.modules.get(edge.target).state == 1u8 {
+                    g.error(edge.origin, "NAME_UNRESOLVED", "cyclic import", errors)
+                } else {
+                    self.visit(g, edge.target, errors)
+                }
+            }
+        }
+        with m := self.modules.at(mid) { m.state = 2u8 }
+    }
+    func collect(edit self, g: view[Graph], errors: edit[Diagnostics]) {
+        for f in g.files.as_view() {
+            self.modules.push(Names { globals: NameTable.new(), variants: NameTable.new(), imports: NameTable.new(), state: 0u8, standard: f.standard })
+        }
+        fid := 0usize
+        while fid < g.files.len() {
+            self.visit(g, g.files.get(fid).mid, errors)
+            fid = fid + 1usize
+        }
+        // Match the seed's declaration order even for cross-kind duplicates.
+        phase := 1u32
+        while phase <= 5u32 {
+            i := 0usize
+            for f in g.files.as_view() {
+                list := f.ast.declarations()
+                j := 0usize
+                while j < f.ast.child_count(list) {
+                    n := f.ast.child(list, j)
+                    k := f.ast.kind(n)
+                    if order(k) == phase {
+                        at := Ref { file: i, node: n }
+                        if self.global(f.mid, f.ast.spelling(n)) != 0usize {
+                            f.error(n, "NAME_DUPLICATE", f.ast.spelling(n), errors)
+                        } else {
+                            id := self.add(at, k, false)
+                            with m := self.modules.at(f.mid) {
+                                m.globals.insert(f.ast.spelling(n), id)
+                            }
+                        }
+                        if k == syntax.N_UNION { self.union_names(f, i, f.ast.child(n, 1usize)) }
+                    }
+                    j = j + 1usize
+                }
+                i = i + 1usize
+            }
+            phase = phase + 1u32
+        }
+    }
+    func union_names(edit self, f: view[Unit], i: usize, list: usize) {
+        j := 0usize
+        while j < f.ast.child_count(list) {
+            n := f.ast.child(list, j)
+            id := self.add(Ref { file: i, node: n }, syntax.N_VARIANT, false)
+            with m := self.modules.at(f.mid) {
+                // Repeated names among unions need the expected type.
+                if map_has(m.variants, f.ast.spelling(n)) { id = 0usize }
+                m.variants.insert(f.ast.spelling(n), id)
+            }
+            j = j + 1usize
+        }
+    }
+}
+
+func order(k: u32) -> u32 {
+    if k == syntax.N_STRUCT || k == syntax.N_UNION || k == syntax.N_INTERFACE { return 1u32 }
+    if k == syntax.N_CAP { return 2u32 }
+    if k == syntax.N_FUNC { return 3u32 }
+    if k == syntax.N_GLOBAL { return 4u32 }
+    if k == syntax.N_CONST { return 5u32 }
+    return 0u32
+}
+
+// Keep the semantic result separate from the CLI. The graph owns source
+// bytes and nodes. The index refers to them only by file and node ID.
+func resolve_graph(g: view[Graph], errors: edit[Diagnostics]) -> Index {
+    idx := Index { modules: Vec[Names].new(), decls: Vec[Decl].new(), bindings: Vec[Binding].new(), locals: Vec[usize].new(), file: 0usize }
+    idx.collect(g, errors)
+    if errors.len() == 0usize {
+        for f in g.files.as_view() {
+            idx.walk(f, f.ast.declarations(), 0usize, errors)
+            idx.file = idx.file + 1usize
+        }
+    }
+    return idx
+}

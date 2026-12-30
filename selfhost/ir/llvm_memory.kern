@@ -1,0 +1,169 @@
+module ir
+import "std/str"
+
+// Borrowed storage can originate in a packed field, even across calls.
+// The header inherits the field alignment. Separately allocated payloads
+// and local scratch slots keep their natural alignment.
+func access_alignment(o: edit[str.String], unaligned: bool) {
+    if unaligned { o.push_str(", align 1") }
+}
+
+func result_name(o: edit[str.String], i: usize) {
+    ref(o, "  %v", i)
+    o.push_str(" = ")
+}
+
+impl Function {
+    func memory(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
+        op := s.op
+        if op == Zero || (op == Construct && s.y == 0usize) {
+            result_name(o, i)
+            o.push_str("freeze ")
+            type_name(o, s.ty, true)
+            o.push_str(" zeroinitializer")
+        } else if op == Construct {
+            array := layouts.get(s.ty - Aggregate).Kind == Fixed
+            for j in 0usize..s.y {
+                if j + 1usize == s.y { result_name(o, i) } else {
+                    ref(o, "  %init", i)
+                    ref(o, ".", j)
+                    o.push_str(" = ")
+                }
+                ref(o, "insertvalue %t", s.ty)
+                if j == 0usize { o.push_str(" poison") } else {
+                    ref(o, " %init", i)
+                    ref(o, ".", j - 1usize)
+                }
+                arg := self.Args.as_view()[s.x + j]
+                o.push_str(", ")
+                value(o, self.code.as_view()[arg].ty, arg)
+                if array { o.push_str(", 0") }
+                ref(o, ", ", j)
+                if j + 1usize != s.y { o.push(10u8) }
+            }
+        } else if op == SlotAddr || op == OutAddr {
+            result_name(o, i)
+            o.push_str("getelementptr ")
+            type_name(o, s.ty, true)
+            ref(o, ", ptr %s", s.x)
+            o.push_str(", i32 0")
+        } else if op == FieldPtr {
+            base := self.code.as_view()[s.x].ty
+            result_name(o, i)
+            ref(o, "getelementptr %t", base)
+            ref(o, ", ptr %v", s.x)
+            ref(o, ", i32 0, i32 ", s.y)
+        } else if op == Read || op == Move {
+            result_name(o, i)
+            o.push_str("load ")
+            type_name(o, s.ty, true)
+            if op == Move { ref(o, ", ptr %s", s.x) } else { ref(o, ", ptr %v", s.x) }
+            access_alignment(o, unaligned && op == Read)
+        } else if op == Drop {
+            ref(o, "  call void @drop.", self.Slots.as_view()[s.x].ty)
+            ref(o, "(ptr %s", s.x)
+            o.push_str(")")
+        } else if op == Write || op == Exchange {
+            ty := self.code.as_view()[s.y].ty
+            if op == Exchange {
+                result_name(o, i)
+                o.push_str("load ")
+                type_name(o, ty, true)
+                ref(o, ", ptr %v", s.x)
+                access_alignment(o, unaligned)
+                o.push(10u8)
+            } else if Owns(layouts, ty) {
+                ref(o, "  call void @drop.", ty)
+                ref(o, "(ptr %v", s.x)
+                o.push_str(")\n")
+            }
+            o.push_str("  store ")
+            value(o, ty, s.y)
+            ref(o, ", ptr %v", s.x)
+            access_alignment(o, unaligned)
+        } else if op == BoxPtr {
+            result_name(o, i)
+            ref(o, "load ptr, ptr %v", s.x)
+            access_alignment(o, unaligned)
+        } else if op == BoxNew {
+            ty := self.code.as_view()[s.x].ty
+            ref(o, "  %box", i)
+            o.push_str(" = call ptr @box.alloc(")
+            size_align(o, ty)
+            ref(o, ", i64 ", s.at.Start)
+            ref(o, ", i64 ", s.at.End)
+            ref(o, ", ptr @file.", source_file(self.File, s))
+            o.push_str(")\n  store ")
+            value(o, ty, s.x)
+            ref(o, ", ptr %box", i)
+            o.push(10u8)
+            result_name(o, i)
+            ref(o, "insertvalue %t", s.ty)
+            ref(o, " poison, ptr %box", i)
+            o.push_str(", 0")
+        } else if op == Unbox {
+            ref(o, "  %box", i)
+            o.push_str(" = extractvalue ")
+            value(o, self.code.as_view()[s.x].ty, s.x)
+            o.push_str(", 0\n")
+            result_name(o, i)
+            o.push_str("load ")
+            type_name(o, s.ty, true)
+            ref(o, ", ptr %box", i)
+            ref(o, "\n  call void @box.free(ptr %box", i)
+            o.push_str(", ")
+            size_align(o, s.ty)
+            o.push_str(")")
+        }
+        o.push(10u8)
+    }
+}
+
+// Scratch storage lives in the entry block. Even a copy in a loop uses
+// a single stack slot. Publish the owner only after all elements are live.
+func array_clone(o: edit[str.String], i: usize, s: Step, array: view[Layout]) {
+    if array.Count == 0usize {
+        result_name(o, i)
+        ref(o, "freeze %t", s.ty)
+        o.push_str(" zeroinitializer\n")
+        return
+    }
+    elem := array.Fields.as_view()[0usize]
+    ref(o, "  br label %copy.start", i)
+    ref(o, "\ncopy.start", i)
+    ref(o, ":\n  br label %copy.loop", i)
+    ref(o, "\ncopy.loop", i)
+    ref(o, ":\n  %index", i)
+    ref(o, " = phi i64 [ 0, %copy.start", i)
+    ref(o, " ], [ %next", i)
+    ref(o, ", %copy.loop", i)
+    ref(o, " ]\n  %from", i)
+    ref(o, " = getelementptr %t", s.ty)
+    ref(o, ", ptr %v", s.y)
+    ref(o, ", i32 0, i32 0, i64 %index", i)
+    ref(o, "\n  %item", i)
+    ref(o, " = call %t", elem)
+    ref(o, " @f.", s.x)
+    ref(o, "(ptr %from", i)
+    ref(o, ")\n  %to", i)
+    ref(o, " = getelementptr %t", s.ty)
+    ref(o, ", ptr %scratch", i)
+    ref(o, ", i32 0, i32 0, i64 %index", i)
+    ref(o, "\n  store %t", elem)
+    ref(o, " %item", i)
+    ref(o, ", ptr %to", i)
+    ref(o, "\n  %next", i)
+    ref(o, " = add i64 %index", i)
+    ref(o, ", 1\n  %done", i)
+    ref(o, " = icmp eq i64 %next", i)
+    ref(o, ", ", array.Count)
+    ref(o, "\n  br i1 %done", i)
+    ref(o, ", label %copy.end", i)
+    ref(o, ", label %copy.loop", i)
+    ref(o, "\ncopy.end", i)
+    o.push_str(":\n")
+    result_name(o, i)
+    ref(o, "load %t", s.ty)
+    ref(o, ", ptr %scratch", i)
+    o.push(10u8)
+}

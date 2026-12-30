@@ -70,28 +70,6 @@ func goLines(name string, src []byte, bodyless bool) (string, []string) {
 	return b.String(), msgs
 }
 
-// nonASCIIOutside reports a byte at or above 0x80 outside string
-// literals and comments, which the kern lexer does not support.
-func nonASCIIOutside(src []byte) bool {
-	for i := 0; i < len(src); i++ {
-		switch c := src[i]; {
-		case c == '/' && i+1 < len(src) && src[i+1] == '/':
-			for i < len(src) && src[i] != '\n' {
-				i++
-			}
-		case c == '"':
-			for i++; i < len(src) && src[i] != '"' && src[i] != '\n'; i++ {
-				if src[i] == '\\' {
-					i++
-				}
-			}
-		case c >= 0x80:
-			return true
-		}
-	}
-	return false
-}
-
 // diagCases reach the message forms the mutants rarely do.
 var diagCases = map[string]string{
 	"interface name expected": "module m\nimpl () for T { }\n",
@@ -217,7 +195,7 @@ func TestSelfhostDiags(t *testing.T) {
 	bin := selfhostBin(t, filepath.Join("..", "examples", "selfhost_parser"))
 	dir := t.TempDir()
 	r := rand.New(rand.NewSource(20261104))
-	var inputs, lexical, syntax, skippedCorpus, skippedMutants, mutantCount int
+	var inputs, lexical, syntax, mutantCount int
 	seen := map[string]int{}
 	var all []*diagInput
 	queue := make(chan *diagInput)
@@ -234,15 +212,7 @@ func TestSelfhostDiags(t *testing.T) {
 		wg.Wait()
 	})
 	defer finish()
-	check := func(name string, src []byte, bodyless, corpus bool) {
-		if nonASCIIOutside(src) {
-			if corpus {
-				skippedCorpus++
-			} else {
-				skippedMutants++
-			}
-			return
-		}
+	check := func(name string, src []byte, bodyless bool) {
 		in := &diagInput{name: name, path: filepath.Join(dir, fmt.Sprintf("in%d.kern", len(all))), src: src, bodyless: bodyless}
 		in.want, in.msgs = goLines(name, src, bodyless)
 		all = append(all, in)
@@ -255,7 +225,7 @@ func TestSelfhostDiags(t *testing.T) {
 	}
 	errStopped := errors.New("stopped")
 	produce := func() {
-		for _, d := range []string{"tests", "std", "examples", filepath.Join("bench", "kern")} {
+		for _, d := range selfhostDirs {
 			bodyless := d == "std"
 			werr := filepath.Walk(filepath.Join("..", d), func(path string, info os.FileInfo, err error) error {
 				if err != nil {
@@ -269,11 +239,11 @@ func TestSelfhostDiags(t *testing.T) {
 					stop(rerr.Error())
 					return errStopped
 				}
-				check(path, src, bodyless, true)
+				check(path, src, bodyless)
 				if _, ds := parser.ParseWith(&source.File{Name: path, Bytes: src}, parser.Options{AllowBodyless: bodyless}); len(ds) == 0 {
 					for _, m := range mutants(r, src, 4) {
 						mutantCount++
-						check(path+" ("+m.what+")", m.src, bodyless, false)
+						check(path+" ("+m.what+")", m.src, bodyless)
 					}
 				}
 				return nil
@@ -292,7 +262,7 @@ func TestSelfhostDiags(t *testing.T) {
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			check("reject "+name, []byte(selfhostRejects[name]), false, false)
+			check("reject "+name, []byte(selfhostRejects[name]), false)
 		}
 		cases := make([]string, 0, len(diagCases))
 		for name := range diagCases {
@@ -300,7 +270,7 @@ func TestSelfhostDiags(t *testing.T) {
 		}
 		sort.Strings(cases)
 		for _, name := range cases {
-			check("case "+name, []byte(diagCases[name]), false, false)
+			check("case "+name, []byte(diagCases[name]), false)
 		}
 	}
 	produce()
@@ -330,11 +300,8 @@ func TestSelfhostDiags(t *testing.T) {
 		forms = append(forms, fmt.Sprintf("%s (%d)", f, c))
 	}
 	sort.Strings(forms)
-	t.Logf("%d inputs (%d mutants): %d with lexical errors, %d with a syntax error; skipped %d corpus files and %d mutants with non-ASCII outside strings", inputs, mutantCount, lexical, syntax, skippedCorpus, skippedMutants)
+	t.Logf("%d inputs (%d mutants): %d with lexical errors, %d with a syntax error", inputs, mutantCount, lexical, syntax)
 	t.Logf("message forms seen (%d): %s", len(seen), strings.Join(forms, "; "))
-	if skippedCorpus > 0 {
-		t.Errorf("%d corpus files skipped", skippedCorpus)
-	}
 	if inputs < 2000 || mutantCount < 1500 {
 		t.Errorf("only %d inputs, %d mutants", inputs, mutantCount)
 	}

@@ -1,0 +1,180 @@
+module ir
+import "std/str"
+
+const Record: usize = 1usize
+const Fixed: usize = 2usize
+const Heap: usize = 3usize
+const Sequence: usize = 4usize
+const Vector: usize = 5usize
+
+const Tagged: usize = 6usize
+const Callback: usize = 7usize
+const Raw: usize = 8usize
+const System: usize = 9usize
+const ScopeHandle: usize = 10usize
+const ThreadHandle: usize = 11usize
+const JoinHandle: usize = 12usize
+
+const AtomicCell: usize = 13usize
+
+const SharedHandle: usize = 14usize
+const MutexHandle: usize = 15usize
+const Condition: usize = 16usize
+const Guard: usize = 17usize
+const Closure: usize = 18usize
+const ReleaseGuard: usize = 19usize
+const AccessGroup: usize = 20usize
+
+func access_group(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    return ty >= Aggregate && layouts.get(ty - Aggregate).Kind == AccessGroup
+}
+
+func sync_handle(kind: usize) -> bool { return kind >= SharedHandle && kind <= Guard }
+
+func worker_handle(kind: usize) -> bool {
+    return kind == ScopeHandle || kind == ThreadHandle || kind == JoinHandle
+}
+
+func sequence(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    return ty >= Aggregate && layouts.get(ty - Aggregate).Kind == Sequence
+}
+
+// Inline children precede their parents. Arrays and boxes have one element
+// type. Destructor uses a one-based function index, zero for none.
+struct Layout nocopy {
+    ABI: Representation
+    Offsets: Vec[usize]
+    Kind: usize
+    Packed: bool
+    ResultType: bool
+    // A callback carries a code pointer. Its signature describes the
+    // call ABI and does not contribute inline data or ownership.
+    Params: Vec[Slot]
+    Result: usize
+    ReturnsAddress: bool
+    Name: str.String
+    Fields: Vec[usize]
+    // Half-open field ranges for tagged union payloads, including an end sentinel.
+    Starts: Vec[usize]
+    Count: usize
+    Owned: bool
+    Destructor: usize
+}
+
+func NewLayout(kind: usize, name: view[]u8, count: usize, owned: bool) -> Layout {
+    return Layout { ABI: zero[Representation](), Offsets: Vec[usize].new(), Kind: kind, Packed: false, ResultType: false, Params: Vec[Slot].new(), Result: Void, ReturnsAddress: false, Name: str.String.from(name), Count: count,
+        Fields: Vec[usize].new(), Starts: Vec[usize].new(), Owned: owned, Destructor: 0usize }
+}
+
+impl Layout {
+    func callback_param(edit self, ty: usize, borrowed: bool, output: bool) {
+        self.Params.push(Slot { decl: 0usize, ty: ty, Borrowed: borrowed || output, Output: output })
+    }
+}
+
+func Owns(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    return ty >= Aggregate && layouts.get(ty - Aggregate).Owned
+}
+
+func indirect_call(op: usize) -> bool { return op == Indirect || op == IndirectAddr }
+func invocation(op: usize) -> bool { return op == Call || op == CallAddr || indirect_call(op) }
+
+func address(op: usize) -> bool { return op == SharedPtr || op == GuardPtr || op == MutexData || op == PtrBorrow || op == OutAddr || (op >= SlotAddr && op <= BoxPtr) || op == CallAddr || op == IndirectAddr || op == TableAddr || op == PayloadPtr }
+
+impl Function {
+    func borrow_slot(edit self, decl: usize, ty: usize) {
+        id := self.slot(decl, ty)
+        with s := self.Slots.at(id) { s.Borrowed = true }
+    }
+
+    func output_slot(edit self, decl: usize, ty: usize) {
+        id := self.slot(decl, ty)
+        with s := self.Slots.at(id) { s.Borrowed = true; s.Output = true }
+    }
+
+    func destination(edit self, slot: usize, at: Span) -> usize {
+        ty := self.Slots.as_view()[slot].ty
+        return self.emit(Op(OutAddr, ty, slot, 0usize, 0usize, at))
+    }
+
+    func accept_outputs(edit self, id: usize, at: Span) {
+        if id >= self.code.len() { return }
+        call := self.code.as_view()[id]
+        if !invocation(call.op) { return }
+        for j in 0usize..call.z {
+            arg := self.code.as_view()[self.Args.as_view()[call.y + j]]
+            if arg.op == OutAddr {
+                self.effect(OutReady, arg.x, id, j, at)
+                self.live(arg.x, true)
+            }
+        }
+    }
+
+    func snapshot(view self) -> Vec[bool] {
+        bits := Vec[bool].new()
+        bits.extend(self.Live.as_view())
+        return bits
+    }
+
+    func restore(edit self, bits: view[]bool) {
+        self.Live.clear()
+        self.Live.extend(bits)
+        self.Live.resize(self.Slots.len(), false)
+    }
+
+    func live(edit self, slot: usize, value: bool) {
+        with bit := self.Live.at(slot) { bit = value }
+    }
+
+    func drop_output(edit self, layouts: view[Vec[Layout]], id: usize, at: Span) {
+        if Owns(layouts, self.Slots.as_view()[id].ty) { self.effect(Drop, id, 0usize, 0usize, at) }
+    }
+
+    func destroy(edit self, layouts: view[Vec[Layout]], id: usize, at: Span) {
+        slot := self.Slots.as_view()[id]
+        if self.Live.as_view()[id] && !slot.Borrowed && Owns(layouts, slot.ty) {
+            self.effect(Drop, id, 0usize, 0usize, at)
+            self.live(id, false)
+        }
+    }
+
+    func cleanup(edit self, layouts: view[Vec[Layout]], mark: usize, at: Span) {
+        i := self.Slots.len()
+        while i > mark {
+            i = i - 1usize
+            self.destroy(layouts, i, at)
+        }
+    }
+}
+
+// A later argument can return early through ?. Keep already evaluated
+// owners in ordinary live slots until the whole operand list is ready.
+struct Operand { Value: usize; slot: usize }
+
+impl Function {
+    func stage(edit self, layouts: view[Vec[Layout]], value: usize, more: bool) -> Operand {
+        s := self.code.as_view()[value]
+        if more && !address(s.op) && Owns(layouts, s.ty) {
+            tmp := self.slot(0usize, s.ty)
+            self.effect(Store, tmp, value, 0usize, s.at)
+            self.live(tmp, true)
+            return Operand { Value: value, slot: tmp + 1usize }
+        }
+        return Operand { Value: value, slot: 0usize }
+    }
+
+    func operands(edit self, args: view[]Operand) -> usize {
+        first := self.Args.len()
+        for arg in args {
+            value := arg.Value
+            if arg.slot != 0usize {
+                tmp := arg.slot - 1usize
+                s := self.code.as_view()[value]
+                value = self.emit(Op(Move, s.ty, tmp, 0usize, 0usize, s.at))
+                self.live(tmp, false)
+            }
+            self.Args.push(value)
+        }
+        return first
+    }
+}

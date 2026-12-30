@@ -1,0 +1,77 @@
+module resolve
+import "std/str"
+import "syntax"
+import "ir"
+
+// A vector is an ordinary fixed-size array. Its lane count and element
+// type are constrained only at the intrinsic call.
+func vector_lanes(t: Ty) -> bool {
+    return t.tag == ARRAY && (t.key == 2usize || t.key == 4usize || t.key == 8usize || t.key == 16usize) && numeric(t.a)
+}
+
+impl Typing {
+    // The result of a reduction depends on the input's element type.
+    // An expected scalar result must not change the type of the argument.
+    func reduce_add(edit self, f: view[Unit], n: usize, callee: usize, args: usize, errors: edit[Diagnostics]) -> usize {
+        if f.ast.child_count(args) != 1usize {
+            f.error(n, "CALL_ARITY", "simd_reduce_add takes one argument", errors)
+            return 0usize
+        }
+        arg := f.ast.child(args, 0usize)
+        raw := self.expr(f, f.ast.child(arg, 0usize), 0usize, errors)
+        t := self.value(raw)
+        if t == 0usize { return 0usize }
+        vec := self.shape(t)
+        if !vector_lanes(vec) {
+            f.error(arg, "TYPE_MISMATCH", "expected a numeric vector with 2, 4, 8 or 16 lanes", errors)
+            return 0usize
+        }
+        inputs := self.intern(LINK, 0usize, t, 0usize)
+        fn := self.intern(FUNCTION, 0usize, inputs, vec.a)
+        self.remember(callee, fn)
+        self.calls = self.calls + 1usize
+        return vec.a
+    }
+
+    func check_simd(view self, f: view[Unit], n: usize, name: view[]u8, subst: view[Vec[Argument]], errors: edit[Diagnostics]) {
+        if subst.len() == 0usize { return }
+        vec := self.shape(subst.as_view()[0usize].actual)
+        if !vector_lanes(vec) {
+            f.error(n, "TYPE_MISMATCH", "expected a numeric vector with 2, 4, 8 or 16 lanes", errors)
+        } else if str.equal(name, "simd_and") || str.equal(name, "simd_or") || str.equal(name, "simd_xor") {
+            if !integer(vec.a) { f.error(n, "TYPE_MISMATCH", "bitwise SIMD requires integer lanes", errors) }
+        } else if str.equal(name, "simd_shuffle") && subst.len() == 2usize {
+            indices := self.shape(subst.as_view()[1usize].actual)
+            if indices.tag != ARRAY || indices.key != vec.key || indices.a != U32 {
+                f.error(n, "TYPE_MISMATCH", "shuffle requires matching u32 indices", errors)
+            }
+        }
+    }
+}
+
+func simd_op(name: view[]u8) -> usize {
+    if str.equal(name, "simd_add") { return ir.SimdAdd }
+    if str.equal(name, "simd_sub") { return ir.SimdSub }
+    if str.equal(name, "simd_mul") { return ir.SimdMul }
+    if str.equal(name, "simd_and") { return ir.SimdAnd }
+    if str.equal(name, "simd_or") { return ir.SimdOr }
+    if str.equal(name, "simd_xor") { return ir.SimdXor }
+    if str.equal(name, "simd_shuffle") { return ir.SimdShuffle }
+    return 0usize
+}
+
+impl Typing {
+    func lower_simd(edit self, f: view[Unit], n: usize, op: usize, actual: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        ty := self.lower_type(f, n, actual, ctx, errors)
+        args := f.ast.child(n, 1usize)
+        mark := fn.Slots.len()
+        values := zero[[3]usize]()
+        for i in 0usize..f.ast.child_count(args) {
+            arg := f.ast.child(f.ast.child(args, i), 0usize)
+            values[i] = self.lower_expr(f, arg, ctx, fn, errors)
+        }
+        result := fn.emit(ir.Op(op, ty, values[0], values[1], values[2], ir_span(f, n)))
+        fn.cleanup(ctx.layouts, mark, ir_span(f, n))
+        return result
+    }
+}

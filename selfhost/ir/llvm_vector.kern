@@ -1,0 +1,310 @@
+module ir
+import "std/str"
+
+// All vectors share the header {data, length, capacity}. The element
+// stride and alignment come from LLVM. Match std/core's first_cap and
+// doubling policy, and publish the new buffer only after success.
+func header_op(o: edit[str.String], text: view[]u8, unaligned: bool) {
+    o.push_str(text)
+    access_alignment(o, unaligned)
+    o.push(10u8)
+}
+
+func vector_helpers(o: edit[str.String], unaligned: bool) {
+    o.push_str("define internal ptr @vec.reserve(ptr %v, i64 %n, i1 %grow, i64 %stride, i64 %align, i64 %start, i64 %end, ptr %file) {\n")
+    o.push_str("entry:\n")
+    o.push_str("  %capaddr = getelementptr { ptr, i64, i64 }, ptr %v, i32 0, i32 2\n")
+    header_op(o, "  %cap = load i64, ptr %capaddr", unaligned)
+    header_op(o, "  %data = load ptr, ptr %v", unaligned)
+    o.push_str("  %enough = icmp ule i64 %n, %cap\n")
+    o.push_str("  br i1 %enough, label %reuse, label %expand\n")
+    o.push_str("reuse:\n")
+    o.push_str("  ret ptr %data\n")
+    o.push_str("expand:\n")
+    o.push_str("  %empty = icmp eq i64 %cap, 0\n")
+    o.push_str("  %small = icmp ult i64 %stride, 4\n")
+    o.push_str("  %positive = icmp ne i64 %stride, 0\n")
+    o.push_str("  %tiny = and i1 %small, %positive\n")
+    o.push_str("  %divisor = select i1 %tiny, i64 %stride, i64 4\n")
+    o.push_str("  %first = udiv i64 16, %divisor\n")
+    o.push_str("  %twice = shl i64 %cap, 1\n")
+    o.push_str("  %startcap = select i1 %empty, i64 %first, i64 %twice\n")
+    o.push_str("  %larger = icmp ugt i64 %startcap, %n\n")
+    o.push_str("  %double = and i1 %grow, %larger\n")
+    o.push_str("  %wanted = select i1 %double, i64 %startcap, i64 %n\n")
+    o.push_str("  %sizepair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %wanted, i64 %stride)\n")
+    o.push_str("  %size = extractvalue { i64, i1 } %sizepair, 0\n")
+    o.push_str("  %overflow = extractvalue { i64, i1 } %sizepair, 1\n")
+    o.push_str("  %huge = icmp slt i64 %cap, 0\n")
+    o.push_str("  %wrap = and i1 %grow, %huge\n")
+    o.push_str("  %failed = or i1 %overflow, %wrap\n")
+    o.push_str("  br i1 %failed, label %oom, label %allocate\n")
+    o.push_str("allocate:\n")
+    o.push_str("  %out = alloca { i8, ptr }\n")
+    o.push_str("  %a = call ptr @kern_sysalloc_new()\n")
+    o.push_str("  br i1 %empty, label %fresh, label %resize\n")
+    o.push_str("fresh:\n")
+    o.push_str("  call void @kern_sysalloc_alloc(ptr %a, i64 %size, i64 %align, ptr %out, i64 8, ptr null)\n")
+    o.push_str("  br label %test\n")
+    o.push_str("resize:\n")
+    o.push_str("  %old = mul i64 %cap, %stride\n")
+    o.push_str("  call void @kern_sysalloc_realloc(ptr %a, ptr %data, i64 %old, i64 %size, i64 %align, ptr %out, i64 8, ptr null)\n")
+    o.push_str("  br label %test\n")
+    o.push_str("test:\n")
+    o.push_str("  %tag = load i8, ptr %out\n")
+    o.push_str("  %ok = icmp eq i8 %tag, 0\n")
+    o.push_str("  br i1 %ok, label %commit, label %oom\n")
+    o.push_str("commit:\n")
+    o.push_str("  %addr = getelementptr { i8, ptr }, ptr %out, i32 0, i32 1\n")
+    o.push_str("  %p = load ptr, ptr %addr\n")
+    header_op(o, "  store ptr %p, ptr %v", unaligned)
+    header_op(o, "  store i64 %wanted, ptr %capaddr", unaligned)
+    o.push_str("  ret ptr %p\n")
+    o.push_str("oom:\n")
+    o.push_str("  call void @kern_trap(i32 9, i64 %start, i64 %end, ptr %file)\n")
+    o.push_str("  unreachable\n")
+    o.push_str("}\n")
+    o.push_str("define internal void @vec.release(ptr %v, i64 %stride, i64 %align) {\n")
+    o.push_str("  %addr = getelementptr { ptr, i64, i64 }, ptr %v, i32 0, i32 2\n")
+    header_op(o, "  %cap = load i64, ptr %addr", unaligned)
+    o.push_str("  %empty = icmp eq i64 %cap, 0\n")
+    o.push_str("  br i1 %empty, label %done, label %free\n")
+    o.push_str("free:\n")
+    o.push_str("  %size = mul i64 %cap, %stride\n")
+    header_op(o, "  %p = load ptr, ptr %v", unaligned)
+    o.push_str("  call void @box.free(ptr %p, i64 %size, i64 %align)\n")
+    o.push_str("  br label %done\n")
+    o.push_str("done:\n")
+    o.push_str("  ret void\n")
+    o.push_str("}\n")
+}
+
+func clear_vector(o: edit[str.String], ty: usize, elem: usize, owned: bool, unaligned: bool) {
+    ref(o, "define internal void @vec.clear", ty)
+    o.push_str("(ptr %v) {\nentry:\n")
+    ref(o, "  %size = getelementptr %t", ty)
+    o.push_str(", ptr %v, i32 0, i32 1\n")
+    header_op(o, "  %n = load i64, ptr %size", unaligned)
+    ref(o, "  call void @vec.remove", ty)
+    o.push_str("(ptr %v, i64 %n)\n  ret void\n}\n")
+    ref(o, "define internal void @vec.remove", ty)
+    o.push_str("(ptr %v, i64 %n) {\nentry:\n")
+    o.push_str("  %empty = icmp eq i64 %n, 0\n  br i1 %empty, label %done, label %begin\nbegin:\n")
+    ref(o, "  %size = getelementptr %t", ty)
+    o.push_str(", ptr %v, i32 0, i32 1\n")
+    header_op(o, "  %old = load i64, ptr %size", unaligned)
+    header_op(o, "  %p = load ptr, ptr %v", unaligned)
+    if owned {
+        o.push_str("  br label %drop\ndrop:\n  %left = phi i64 [ %n, %begin ], [ %i, %drop ]\n")
+        o.push_str("  %i = sub i64 %left, 1\n  %item = getelementptr ")
+        type_name(o, elem, true)
+        o.push_str(", ptr %p, i64 %i\n")
+        ref(o, "  call void @drop.", elem)
+        o.push_str("(ptr %item)\n  %last = icmp eq i64 %i, 0\n  br i1 %last, label %finish, label %drop\nfinish:\n")
+    }
+    // The surviving suffix can overlap the destination. It is moved,
+    // never cloned, so the old tail must not be dropped.
+    header_op(o, "  %rest = sub i64 %old, %n\n  store i64 %rest, ptr %size", unaligned)
+    o.push_str("  %all = icmp eq i64 %rest, 0\n  br i1 %all, label %done, label %shift\nshift:\n")
+    o.push_str("  %src = getelementptr ")
+    type_name(o, elem, true)
+    o.push_str(", ptr %p, i64 %n\n  %bytes = mul i64 %rest, ptrtoint (ptr getelementptr (")
+    type_name(o, elem, true)
+    o.push_str(", ptr null, i64 1) to i64)\n")
+    o.push_str("  call void @llvm.memmove.p0.p0.i64(ptr %p, ptr %src, i64 %bytes, i1 false)\n")
+    o.push_str("  br label %done\ndone:\n  ret void\n}\n")
+}
+
+impl Function {
+    func vector_op(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
+        op := s.op
+        if op == VecNew {
+            result_name(o, i)
+            ref(o, "freeze %t", s.ty)
+            o.push_str(" zeroinitializer\n")
+            return
+        }
+        if op == VecView {
+            result_name(o, i)
+            ref(o, "load %t", s.ty)
+            ref(o, ", ptr %v", s.x)
+            access_alignment(o, unaligned)
+            o.push(10u8)
+            return
+        }
+        ty := self.code.as_view()[s.x].ty
+        elem := layouts.get(ty - Aggregate).Fields.as_view()[0usize]
+        if op == VecClear {
+            ref(o, "  call void @vec.clear", ty)
+            ref(o, "(ptr %v", s.x)
+            o.push_str(")\n")
+            return
+        }
+        ref(o, "  %sizeptr", i)
+        ref(o, " = getelementptr %t", ty)
+        ref(o, ", ptr %v", s.x)
+        o.push_str(", i32 0, i32 ")
+        if op == VecCap { o.push_str("2\n") } else { o.push_str("1\n") }
+        if op == VecLen || op == VecCap {
+            result_name(o, i)
+            ref(o, "load i64, ptr %sizeptr", i)
+            access_alignment(o, unaligned)
+            o.push(10u8)
+            return
+        }
+        ref(o, "  %old", i)
+        ref(o, " = load i64, ptr %sizeptr", i)
+        access_alignment(o, unaligned)
+        o.push(10u8)
+        if op == VecRemovePrefix {
+            ref(o, "  %bad0.", i)
+            ref(o, " = icmp ugt i64 %v", s.y)
+            ref(o, ", %old", i)
+            guard(o, source_file(self.File, s), i, s, 0usize)
+            ref(o, "  call void @vec.remove", ty)
+            ref(o, "(ptr %v", s.x)
+            ref(o, ", i64 %v", s.y)
+            o.push_str(")\n")
+            return
+        }
+        if op == VecPop {
+            ref(o, "  %empty", i)
+            ref(o, " = icmp eq i64 %old", i)
+            ref(o, ", 0\n  br i1 %empty", i)
+            ref(o, ", label %none", i)
+            ref(o, ", label %some", i)
+            ref(o, "\nnone", i)
+            ref(o, ":\n  %emptyopt", i)
+            ref(o, " = insertvalue %t", s.ty)
+            ref(o, " zeroinitializer, i8 1, 0\n  br label %popped", i)
+            ref(o, "\nsome", i)
+            ref(o, ":\n  %last", i)
+            ref(o, " = sub i64 %old", i)
+            ref(o, ", 1\n  store i64 %last", i)
+            ref(o, ", ptr %sizeptr", i)
+            access_alignment(o, unaligned)
+            ref(o, "\n  %data", i)
+            ref(o, " = load ptr, ptr %v", s.x)
+            access_alignment(o, unaligned)
+            ref(o, "\n  %item", i)
+            o.push_str(" = getelementptr ")
+            type_name(o, elem, true)
+            ref(o, ", ptr %data", i)
+            ref(o, ", i64 %last", i)
+            ref(o, "\n  %taken", i)
+            o.push_str(" = load ")
+            type_name(o, elem, true)
+            ref(o, ", ptr %item", i)
+            ref(o, "\n  %found", i)
+            o.push_str(" = ")
+            variant_call(o, s.ty, 0usize)
+            type_name(o, elem, true)
+            ref(o, " %taken", i)
+            ref(o, ")\n  br label %popped", i)
+            ref(o, "\npopped", i)
+            o.push_str(":\n")
+            result_name(o, i)
+            ref(o, "phi %t", s.ty)
+            ref(o, " [ %found", i)
+            ref(o, ", %some", i)
+            ref(o, " ], [ %emptyopt", i)
+            ref(o, ", %none", i)
+            o.push_str(" ]\n")
+            return
+        }
+        grow := op == VecPush || op == VecExtend
+        if op == VecExtend {
+            seq := self.code.as_view()[s.y].ty
+            ref(o, "  %count", i)
+            o.push_str(" = extractvalue ")
+            value(o, seq, s.y)
+            ref(o, ", 1\n  %src", i)
+            o.push_str(" = extractvalue ")
+            value(o, seq, s.y)
+            o.push_str(", 0\n")
+        }
+        if grow {
+            ref(o, "  %total", i)
+            ref(o, " = add i64 %old", i)
+            if op == VecPush { o.push_str(", 1") } else { ref(o, ", %count", i) }
+            ref(o, "\n  %bad1.", i)
+            ref(o, " = icmp ult i64 %total", i)
+            ref(o, ", %old", i)
+            guard(o, source_file(self.File, s), i, s, 1usize)
+        }
+        ref(o, "  %buffer", i)
+        ref(o, " = call ptr @vec.reserve(ptr %v", s.x)
+        if grow {
+            ref(o, ", i64 %total", i)
+            o.push_str(", i1 true, ")
+        } else {
+            ref(o, ", i64 %v", s.y)
+            o.push_str(", i1 false, ")
+        }
+        size_align(o, elem)
+        ref(o, ", i64 ", s.at.Start)
+        ref(o, ", i64 ", s.at.End)
+        ref(o, ", ptr @file.", source_file(self.File, s))
+        o.push_str(")\n")
+        if op == VecReserve { return }
+        // A zero-sized Copy element has no bytes to initialize. Preserve
+        // the allocation and logical capacity even at usize::MAX.
+        if op == VecResize && representation(layouts, elem).Size == 0usize {
+            ref(o, "  store i64 %v", s.y)
+            ref(o, ", ptr %sizeptr", i)
+            access_alignment(o, unaligned)
+            o.push(10u8)
+            return
+        }
+        if op == VecResize {
+            ref(o, "  br label %fillstart", i)
+            ref(o, "\nfillstart", i)
+            ref(o, ":\n  br label %filltest", i)
+            ref(o, "\nfilltest", i)
+            ref(o, ":\n  %pos", i)
+            ref(o, " = phi i64 [ %old", i)
+            ref(o, ", %fillstart", i)
+            ref(o, " ], [ %next", i)
+            ref(o, ", %fill", i)
+            ref(o, " ]\n  %more", i)
+            ref(o, " = icmp ult i64 %pos", i)
+            ref(o, ", %v", s.y)
+            ref(o, "\n  br i1 %more", i)
+            ref(o, ", label %fill", i)
+            ref(o, ", label %filled", i)
+            ref(o, "\nfill", i)
+            o.push_str(":\n")
+        }
+        ref(o, "  %dst", i)
+        o.push_str(" = getelementptr ")
+        type_name(o, elem, true)
+        ref(o, ", ptr %buffer", i)
+        if grow { ref(o, ", i64 %old", i) } else { ref(o, ", i64 %pos", i) }
+        if op == VecExtend {
+            ref(o, "\n  %bytes", i)
+            ref(o, " = mul i64 %count", i)
+            o.push_str(", ptrtoint (ptr getelementptr (")
+            type_name(o, elem, true)
+            o.push_str(", ptr null, i64 1) to i64)\n")
+            ref(o, "  call void @llvm.memcpy.p0.p0.i64(ptr %dst", i)
+            ref(o, ", ptr %src", i)
+            ref(o, ", i64 %bytes", i)
+            o.push_str(", i1 false)\n")
+        } else {
+            o.push_str("\n  store ")
+            if op == VecPush { value(o, elem, s.y) } else { value(o, elem, s.z) }
+            ref(o, ", ptr %dst", i)
+            o.push(10u8)
+        }
+        if op == VecResize {
+            ref(o, "  %next", i)
+            ref(o, " = add i64 %pos", i)
+            ref(o, ", 1\n  br label %filltest", i)
+            ref(o, "\nfilled", i)
+            ref(o, ":\n  store i64 %v", s.y)
+        } else { ref(o, "  store i64 %total", i) }
+        ref(o, ", ptr %sizeptr", i)
+        access_alignment(o, unaligned)
+        o.push(10u8)
+    }
+}

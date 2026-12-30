@@ -1,0 +1,293 @@
+// Only the two prelude declarations have compiler-defined spawn signatures.
+// A user type with a method called spawn follows ordinary member lookup.
+module resolve
+import "std/str"
+import "syntax"
+
+struct SpawnTypes {
+    thread: usize
+    scope: usize
+    handle: usize
+    join: usize
+    result: usize
+    failure: usize
+}
+
+func spawn_types(idx: view[Index]) -> SpawnTypes {
+    return SpawnTypes {
+        thread: idx.global(0usize, "thread"), scope: idx.global(0usize, "Scope"),
+        handle: idx.global(0usize, "Thread"), join: idx.global(0usize, "Join"),
+        result: idx.global(0usize, "Result"), failure: idx.global(0usize, "SpawnErr")
+    }
+}
+
+impl Typing {
+    // Synthesize func(callback, args...) -> Result[Thread[R] or Join[R], SpawnErr]
+    // and let the regular call checker handle the callback's parameter list.
+    func spawn_signature(edit self, f: view[Unit], site: usize, args: usize, wrapper: usize, errors: edit[Diagnostics]) -> usize {
+        if f.ast.child_count(args) == 0usize {
+            f.error(site, "CALL_ARITY", "spawn requires a function", errors)
+            return 0usize
+        }
+        first := f.ast.child(args, 0usize)
+        raw := self.expr(f, f.ast.child(first, 0usize), 0usize, errors)
+        callback := self.value(raw)
+        sig := self.shape(callback)
+        if sig.tag != FUNCTION {
+            if callback != 0usize { f.error(first, "TYPE_MISMATCH", "spawn requires a function", errors) }
+            return 0usize
+        }
+        if sig.key != 0usize { f.error(first, "SEND_NOT_SEND", "spawn cannot take a closure", errors) }
+        p := sig.a
+        while p != 0usize {
+            param := self.shape(p)
+            if wrapper == self.core.handle && param.key != 0usize && param.key != 3usize {
+                f.error(first, "ACC_LIVE_ACROSS_SPAWN", "thread.spawn requires owned arguments", errors)
+                break
+            }
+            if param.key == 4usize {
+                f.error(first, "ACC_LIVE_ACROSS_SPAWN", "a worker cannot initialize an out argument at spawn time", errors)
+                break
+            }
+            p = param.b
+        }
+        result := self.intern(LINK, 0usize, sig.b, 0usize)
+        handle := self.intern(NAMED, wrapper, result, 0usize)
+        failure := self.intern(NAMED, self.core.failure, 0usize, 0usize)
+        tail := self.intern(LINK, 0usize, failure, 0usize)
+        pair := self.intern(LINK, 0usize, handle, tail)
+        ret := self.intern(NAMED, self.core.result, pair, 0usize)
+        params := self.intern(LINK, 0usize, callback, sig.a)
+        return self.intern(FUNCTION, 0usize, params, ret)
+    }
+
+    func check_spawn(edit self, f: view[Unit], site: usize, args: usize, params: usize, errors: edit[Diagnostics]) {
+        sig := self.shape(self.shape(params).a)
+        p := sig.a
+        i := 1usize
+        while p != 0usize {
+            param := self.shape(p)
+            arg := f.ast.child(args, i)
+            ty := self.value(param.a)
+            if param.key == 1usize {
+                if !self.has_marker(ty, SHARE_BOUND) { f.error(arg, "SHARE_NOT_SHARE", "scoped view requires Share", errors) }
+            } else if !self.has_marker(ty, SEND_BOUND) {
+                f.error(arg, "SEND_NOT_SEND", "spawn argument requires Send", errors)
+            }
+            i = i + 1usize
+            p = param.b
+        }
+        if !self.has_marker(sig.b, SEND_BOUND) {
+            f.error(site, "SEND_NOT_SEND", "thread result requires Send", errors)
+        }
+    }
+}
+
+impl Typing {
+    // Trace projections and with-bindings back to the storage they borrow.
+    // A fresh slice of an outer array can outlive a nested with binding.
+    func storage_root(view self, f: view[Unit], expr: usize) -> usize {
+        n := expr
+        while n != 0usize {
+            k := f.ast.kind(n)
+            if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP || (k == syntax.N_FIELDX && self.symbol(n).capability != 0usize) {
+                id := self.id(n)
+                origin := self.symbols.as_view()[id].origin
+                if origin != 0usize { return origin }
+                return id
+            }
+            if k == syntax.N_CALL {
+                sig := self.shape(self.facts.as_view()[self.offset + n])
+                if sig.tag != VIEW && sig.tag != EDIT && sig.tag != TUPLE { return 0usize }
+                n = self.projection_source(f, n)
+                continue
+            } else if k != syntax.N_FIELDX && k != syntax.N_INDEX && k != syntax.N_SLICEX && k != syntax.N_PAREN {
+                return 0usize
+            }
+            n = f.ast.child(n, 0usize)
+        }
+        return 0usize
+    }
+
+    // Trace each intermediate binding, including guards hidden behind a
+    // projection. A slice can outlive its local name, but a lock or owned
+    // temporary created inside the scope is destroyed before the join.
+    func survives_join(view self, f: view[Unit], scope: usize, expr: usize) -> bool {
+        n := expr
+        while n != 0usize {
+            k := f.ast.kind(n)
+            if k == syntax.N_IDENT || (k == syntax.N_FIELDX && self.symbol(n).capability != 0usize) {
+                id := self.id(n)
+                sym := self.symbols.as_view()[id]
+                if id == 0usize { return false }
+                if id <= scope || sym.kind == syntax.N_GLOBAL { return true }
+                if sym.source == 0usize || !self.access_result(self.fact(sym.source)) { return false }
+                n = sym.source
+            } else if k == syntax.N_CALL && self.access_result(self.fact(n)) {
+                if self.call_modes.as_view()[self.offset + n].releases { return false }
+                n = self.projection_source(f, n)
+            } else if k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX || k == syntax.N_PAREN {
+                n = f.ast.child(n, 0usize)
+            } else { return false }
+        }
+        return false
+    }
+
+    // Worker borrows belong to the lexical scope, outside the statement's
+    // temporary holds. They are active immediately, even while later spawn
+    // arguments are evaluated. Dropping a Join does not release them.
+    func scoped_access(edit self, f: view[Unit], st: edit[Flow], scope: usize, arg: usize, mutable: bool, mark: usize, errors: edit[Diagnostics]) {
+        if errors.len() != 0usize { return }
+        x := f.ast.child(arg, 0usize)
+        root := self.storage_root(f, x)
+        if root == 0usize && f.ast.kind(x) == syntax.N_STRING { return }
+        if scope == 0usize || self.symbols.as_view()[scope].kind != syntax.N_NAME {
+            f.error(arg, "ACC_LIVE_ACROSS_SPAWN", "borrowed worker arguments need a scope bound by with", errors)
+            return
+        }
+        if !self.survives_join(f, scope, x) {
+            f.error(arg, "ACC_LIVE_ACROSS_SPAWN", "borrowed storage would be released before the scope joins", errors)
+            return
+        }
+        // An edit projection (including a slice of a mutable array)
+        // already has exclusive access in the spawning statement.
+        if self.shape(self.fact(x)).tag == EDIT {
+            f.error(x, "ACC_CONFLICT", "bind the edit projection before spawning a worker", errors)
+            return
+        }
+        if self.overlaps_live(f, st, self.local_root(f, x), x, mutable, mark) {
+            f.error(arg, "ACC_CONFLICT", "scoped worker conflicts with a live borrow", errors)
+            return
+        }
+        st.add_loan(ScopedLoan { scope: scope, root: root, expr: x, mutable: mutable })
+    }
+
+    func worker_conflict(view self, f: view[Unit], st: view[Flow], storage: usize, path: usize, write: bool) -> bool {
+        i := 0usize
+        while i < st.loans.len() {
+            loan := st.loans.as_view()[i]
+            i = i + 1usize
+            if !write && !loan.mutable { continue }
+            // Split results can be borrowed independently. The worker
+            // still prevents reuse of their backing pool after the with.
+            root := loan.root
+            while root != storage && self.multi_binding(self.symbols.as_view()[root]) {
+                root = self.storage_root(f, self.symbols.as_view()[root].source)
+            }
+            if root == storage && self.paths_overlap(f, loan.expr, path) { return true }
+        }
+        return false
+    }
+
+    // Closures borrow each captured variable as a whole for the call,
+    // even if the body only mentions a single field of that variable.
+    func worker_captures(view self, f: view[Unit], st: view[Flow], literal: usize, live: view[]Borrow, errors: edit[Diagnostics]) {
+        for capture in live {
+            sym := self.symbols.as_view()[capture.id]
+            root := capture.id
+            if sym.origin != 0usize { root = sym.origin }
+            if self.worker_conflict(f, st, root, sym.source, capture.mutable) {
+                f.error(literal, "ACC_CONFLICT", "closure capture conflicts with a scoped worker", errors)
+                return
+            }
+        }
+    }
+}
+
+// The scope owns these borrows until its with-block exits, even when a
+// join handle goes out of scope earlier. Record the path as a source node.
+struct ScopedLoan { scope: usize; root: usize; expr: usize; mutable: bool }
+struct Interval { known: bool; lo: u64; hi: u64 }
+
+func interval(f: view[Unit], n: usize) -> Interval {
+    a := f.ast.child(n, 1usize)
+    if f.ast.kind(n) == syntax.N_INDEX {
+        index := f.ast.child(a, 0usize)
+        if f.ast.kind(index) == syntax.N_INT {
+            v := f.ast.number(index)
+            if v < 18446744073709551615u64 { return Interval { known: true, lo: v, hi: v + 1u64 } }
+        }
+    } else if f.ast.kind(n) == syntax.N_SLICEX {
+        b := f.ast.child(n, 2usize)
+        if f.ast.kind(a) == syntax.N_INT && f.ast.kind(b) == syntax.N_INT {
+            return Interval { known: true, lo: f.ast.number(a), hi: f.ast.number(b) }
+        }
+    }
+    return zero[Interval]()
+}
+
+impl Typing {
+    func loan_path(view self, f: view[Unit], expr: usize) -> Vec[usize] {
+        parts := Vec[usize].new()
+        n := expr
+        while n != 0usize {
+            k := f.ast.kind(n)
+            if k == syntax.N_IDENT || (k == syntax.N_FIELDX && self.symbol(n).capability != 0usize) {
+                n = self.symbol(n).source
+                continue
+            }
+            if k == syntax.N_CALL {
+                tag := self.shape(self.facts.as_view()[self.offset + n]).tag
+                if tag != VIEW && tag != EDIT && tag != TUPLE { break }
+                n = self.projection_source(f, n)
+                continue
+            }
+            if k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX {
+                parts.push(n)
+            } else if k != syntax.N_PAREN { break }
+            n = f.ast.child(n, 0usize)
+        }
+        return parts
+    }
+
+    func paths_overlap(view self, f: view[Unit], x: usize, y: usize) -> bool {
+        left := self.loan_path(f, x)
+        right := self.loan_path(f, y)
+        i := 0usize
+        while i < left.len() && i < right.len() {
+            i = i + 1usize
+            a := left.as_view()[left.len() - i]
+            b := right.as_view()[right.len() - i]
+            if f.ast.kind(a) == syntax.N_FIELDX && f.ast.kind(b) == syntax.N_FIELDX {
+                if !str.equal(f.ast.spelling(a), f.ast.spelling(b)) { return false }
+            } else {
+                l := interval(f, a)
+                r := interval(f, b)
+                if !l.known || !r.known { return true }
+                if l.hi <= r.lo || r.hi <= l.lo { return false }
+                if f.ast.kind(a) != syntax.N_INDEX || f.ast.kind(b) != syntax.N_INDEX { return true }
+            }
+        }
+        return true
+    }
+}
+
+impl Flow {
+    // One entry per argument site. Joining control paths takes the union
+    // of loans that can still be live. Revisiting a shared view in a loop
+    // does not introduce a new site.
+    func add_loan(edit self, loan: ScopedLoan) {
+        for prev in self.loans.as_view() {
+            if prev.expr == loan.expr { return }
+        }
+        self.loans.push(loan)
+    }
+
+    func merge_loans(edit self, other: view[Flow]) {
+        for loan in other.loans.as_view() { self.add_loan(loan) }
+    }
+
+    func finish_scope(edit self, scope: usize) {
+        keep := 0usize
+        i := 0usize
+        while i < self.loans.len() {
+            loan := self.loans.as_view()[i]
+            if loan.scope != scope {
+                if keep != i { with dest := self.loans.at(keep) { dest = loan } }
+                keep = keep + 1usize
+            }
+            i = i + 1usize
+        }
+        self.loans.resize(keep, zero[ScopedLoan]())
+    }
+}

@@ -1,0 +1,150 @@
+// Decode machine edits separately from validation. A numeric offset outside
+// the file is an indexed edit error. A non-integer is a malformed request.
+module resolve
+import "std/json"
+import "std/str"
+
+struct EditRequest nocopy {
+    version: str.String; command: str.String
+    present: bool; ops: Vec[EditOp]
+}
+
+func read_coordinate(v: view[json.Value], dst: edit[usize]) -> bool {
+    match json.as_i64(v) {
+        None => return false
+        Some(n) => {
+            if n < 0i64 { dst = BAD_COORD } else { dst = usize(n) }
+            return true
+        }
+    }
+}
+
+func read_edit_span(v: view[json.Value], op: edit[EditOp]) -> bool {
+    match v {
+        Null => return true
+        Object(fields) => {
+            op.start = 0usize
+            op.end = 0usize
+            for field in fields.as_view() {
+                if field.key.equals("start") && !read_coordinate(field.value, op.start) { return false }
+                if field.key.equals("end") && !read_coordinate(field.value, op.end) { return false }
+            }
+            return true
+        }
+        _ => return false
+    }
+}
+
+func read_edit_op(v: view[json.Value], ops: edit[Vec[EditOp]]) -> bool {
+    op := EditOp { kind: 0usize, file: str.String.new(), start: BAD_COORD, end: BAD_COORD, text: str.String.new() }
+    offset := BAD_COORD
+    name := str.String.new()
+    match v {
+        Object(fields) => {
+            for field in fields.as_view() {
+                if field.key.equals("span") {
+                    if !read_edit_span(field.value, op) { return false }
+                } else if field.key.equals("at") {
+                    match field.value {
+                        Null => offset = BAD_COORD
+                        _ => { if !read_coordinate(field.value, offset) { return false } }
+                    }
+                } else if field.key.equals("op") || field.key.equals("text") || field.key.equals("new_name") || field.key.equals("file") {
+                    match field.value {
+                        Text(s) => {
+                            if field.key.equals("file") { op.file = str.String.from(s.as_view()) }
+                            if field.key.equals("text") { op.text = str.String.from(s.as_view()) }
+                            if field.key.equals("new_name") { name = str.String.from(s.as_view()) }
+                            if field.key.equals("op") {
+                                op.kind = 0usize
+                                if s.equals("insert") { op.kind = INSERT_TEXT }
+                                if s.equals("delete_span") { op.kind = DELETE_TEXT }
+                                if s.equals("replace_span") { op.kind = REPLACE_TEXT }
+                                if s.equals("rename_symbol") { op.kind = RENAME_SYMBOL }
+                            }
+                        }
+                        Null => {}
+                        _ => return false
+                    }
+                }
+            }
+        }
+        Null => {}
+        _ => return false
+    }
+    if op.kind == INSERT_TEXT { op.start = offset; op.end = offset }
+    if op.kind == RENAME_SYMBOL { op.text = replace(name, str.String.new()) }
+    ops.push(op)
+    return true
+}
+
+func read_ops(v: view[json.Value], req: edit[EditRequest]) -> bool {
+    match v {
+        Null => { req.present = false; return true }
+        Object(fields) => {
+            req.present = true
+            for field in fields.as_view() {
+                if field.key.equals("ops") {
+                    req.ops.clear()
+                    match field.value {
+                        Null => {}
+                        Array(items) => {
+                            for item in items.as_view() {
+                                if !read_edit_op(item, req.ops) { return false }
+                            }
+                        }
+                        _ => return false
+                    }
+                }
+            }
+            return true
+        }
+        _ => return false
+    }
+}
+
+func decode_edit(v: view[json.Value], req: edit[EditRequest], cfg: edit[Driver], cwd: view[]u8) -> bool {
+    match v {
+        Object(fields) => {
+            for field in fields.as_view() {
+                if field.key.equals("schema_version") || field.key.equals("command") || field.key.equals("target") {
+                    match field.value {
+                        Text(s) => {
+                            if field.key.equals("schema_version") { req.version = str.String.from(s.as_view()) }
+                            if field.key.equals("command") { req.command = str.String.from(s.as_view()) }
+                        }
+                        Null => {}
+                        _ => return false
+                    }
+                } else if field.key.equals("files") {
+                    cfg.files.clear()
+                    match field.value {
+                        Array(files) => {
+                            for file in files.as_view() {
+                                match file {
+                                    Text(s) => {
+                                        if cfg.files.len() == 0usize && str.starts_with(s.as_view(), "/") { cfg.prefix.clear() }
+                                        cfg.files.push(absolute(cwd, s.as_view()))
+                                    }
+                                    _ => return false
+                                }
+                            }
+                        }
+                        Null => {}
+                        _ => return false
+                    }
+                } else if field.key.equals("edit") {
+                    if !read_ops(field.value, req) { return false }
+                }
+            }
+            return true
+        }
+        Null => return true
+        _ => return false
+    }
+}
+
+func known_version(v: view[]u8) -> bool {
+    return len(v) == 3usize && str.starts_with(v, "0.") && v[2usize] >= 50u8 && v[2usize] <= 54u8
+}
+

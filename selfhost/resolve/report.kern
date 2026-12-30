@@ -1,0 +1,343 @@
+module resolve
+import "std/io"
+import "std/str"
+import "std/json"
+
+func agree(a: view[Observation], b: view[Observation]) -> bool {
+    if !a.outcome.equals(b.outcome.as_view()) || a.truncated != b.truncated ||
+        b.different || !str.equal(a.output.as_view(), b.output.as_view()) { return false }
+    if a.outcome.equals("exit") { return a.status == b.status }
+    if !a.outcome.equals("trap") { return true }
+    if !a.kind.equals(b.kind.as_view()) { return false }
+    return a.kind.equals("stack") || (a.file.equals(b.file.as_view()) && a.start == b.start && a.end == b.end)
+}
+
+func verdict(expected: view[]u8, runs: view[Vec[Observation]]) -> str.String {
+    if runs.len() == 0usize { return str.String.from("skipped") }
+    for run in runs.as_view() {
+        if run.outcome.equals("timeout") { return str.String.from("timeout") }
+    }
+    if runs.len() == 2usize && !agree(runs.get(0usize), runs.get(1usize)) { return str.String.from("mismatch") }
+    with first := runs.get(0usize) {
+        if len(expected) == 0usize && first.outcome.equals("return") { return str.String.from("pass") }
+        if first.outcome.equals("trap") && first.kind.equals(expected) { return str.String.from("pass") }
+    }
+    return str.String.from("fail")
+}
+
+func configuration(release: bool, o: edit[str.String]) {
+    o.push_str("{\"engine\":\"native\",\"opt\":")
+    if release { o.push_str("\"release\"") } else { o.push_str("\"debug\"") }
+}
+
+impl Observation {
+    func write_run(view self, o: edit[str.String]) {
+        self.write_streams(o)
+        o.push(125u8)
+    }
+    func write_streams(view self, o: edit[str.String]) {
+        configuration(self.release, o)
+        o.push_str(",\"outcome\":")
+        json.write_string(self.outcome.as_view(), o)
+        o.push_str(",\"status\":")
+        o.push_i64(i64(self.status))
+        o.push_str(",\"trap\":")
+        if self.kind.len() == 0usize { o.push_str("null") } else {
+            o.push_str("{\"kind\":")
+            json.write_string(self.kind.as_view(), o)
+            o.push(44u8)
+            json_location(self.file.as_view(), self.start, self.end, o)
+            o.push(125u8)
+            if self.message.len() > 0usize {
+                o.push_str(",\"message\":")
+                json.write_string(self.message.as_view(), o)
+            }
+        }
+        o.push_str(",\"stdout\":")
+        json.write_string(self.output.as_view(), o)
+        o.push_str(",\"stdout_truncated\":")
+        if self.truncated { o.push_str("true") } else { o.push_str("false") }
+        o.push_str(",\"millis\":")
+        o.push_u64(self.millis)
+    }
+}
+
+struct Counts { passed: u64; failed: u64; mismatch: u64; timeout: u64; skipped: u64 }
+
+func write_test(cfg: view[Driver], test: view[TestSpec], runs: view[Vec[Observation]], counts: edit[Counts], o: edit[str.String]) {
+    kinds := trap_kinds()
+    expected := trap_name(test.expected, kinds.as_view())
+    status := verdict(expected.as_view(), runs)
+    if status.equals("pass") { counts.passed = counts.passed + 1u64 }
+    if status.equals("fail") { counts.failed = counts.failed + 1u64 }
+    if status.equals("mismatch") { counts.mismatch = counts.mismatch + 1u64 }
+    if status.equals("timeout") { counts.timeout = counts.timeout + 1u64 }
+    if status.equals("skipped") { counts.skipped = counts.skipped + 1u64 }
+    if !cfg.machine {
+        human_test(test.name.as_view(), status.as_view(), expected.as_view(), runs, o)
+        if test.property.cases != 0usize && runs.len() != 0usize { test.property.explain(cfg, test.name.as_view(), o) }
+        o.push(10u8)
+        return
+    }
+    o.push_str("{\"name\":")
+    json.write_string(test.name.as_view(), o)
+    o.push_str(",\"loc\":{")
+    json_location(test.file.as_view(), test.start, test.end, o)
+    o.push_str("},\"expect\":{\"outcome\":")
+    if test.expected == 0usize { o.push_str("\"return\"") } else {
+        o.push_str("\"trap\",\"kind\":")
+        json.write_string(expected.as_view(), o)
+    }
+    o.push_str("},\"status\":")
+    json.write_string(status.as_view(), o)
+    o.push_str(",\"runs\":[")
+    for j in 0usize..runs.len() {
+        if j > 0usize { o.push(44u8) }
+        runs.get(j).write_run(o)
+    }
+    o.push(93u8)
+    if test.property.cases != 0usize && runs.len() != 0usize { test.property.write_result(o) }
+    o.push(125u8)
+}
+
+func report_suite(cfg: view[Driver], tests: view[Vec[TestSpec]], rows: view[Vec[Vec[Observation]]], errors: view[Diagnostics]) -> Result[i32, io.IoErr] {
+    counts := zero[Counts]()
+    body := str.String.new()
+    if cfg.machine {
+        body.push_str("{\"configurations\":[")
+        if cfg.opt != RELEASE_BUILD { configuration(false, body); body.push(125u8) }
+        if cfg.opt == 0usize { body.push(44u8) }
+        if cfg.opt != DEBUG_BUILD { configuration(true, body); body.push(125u8) }
+        body.push_str("],\"skipped\":[],\"tests\":[")
+    }
+    for i in 0usize..tests.len() {
+        if cfg.machine && i != 0usize { body.push(44u8) }
+        write_test(cfg, tests.get(i), rows.get(i), counts, body)
+    }
+    ok := counts.failed + counts.mismatch + counts.timeout == 0u64
+    if !cfg.machine {
+        body.push_u64(counts.passed)
+        body.push_str(" passed, ")
+        body.push_u64(counts.failed)
+        body.push_str(" failed, ")
+        body.push_u64(counts.mismatch)
+        body.push_str(" mismatched, ")
+        body.push_u64(counts.timeout)
+        body.push_str(" timed out, ")
+        body.push_u64(counts.skipped)
+        body.push_str(" skipped\n")
+        io.write_stdout(body.as_view())?
+        if errors.len() != 0usize {
+            text := str.String.new()
+            errors.text(text)
+            io.write_stderr(text.as_view())?
+        }
+    } else {
+        body.push_str("],\"summary\":")
+        write_counts(counts, body)
+        body.push(125u8)
+        o := envelope(ok)
+        o.push_str(body.as_view())
+        o.push_str(",\"diagnostics\":[")
+        for i in 0usize..errors.len() {
+            if i != 0usize { o.push(44u8) }
+            errors.items.get(i).write_json(o)
+        }
+        o.push_str("]}\n")
+        io.write_stdout(o.as_view())?
+    }
+    if errors.len() != 0usize { return Ok(2i32) }
+    if ok { return Ok(0i32) }
+    return Ok(1i32)
+}
+
+func human_test(name: view[]u8, status: view[]u8, expected: view[]u8, runs: view[Vec[Observation]], o: edit[str.String]) {
+    if str.equal(status, "pass") { o.push_str("PASS ") }
+    if str.equal(status, "skipped") { o.push_str("SKIP ") }
+    if str.equal(status, "timeout") { o.push_str("TIMEOUT ") }
+    if str.equal(status, "mismatch") { o.push_str("MISMATCH ") }
+    if str.equal(status, "fail") { o.push_str("FAIL ") }
+    o.push_str(name)
+    if str.equal(status, "pass") || runs.len() == 0usize { return }
+    pick := 0usize
+    if str.equal(status, "mismatch") || (str.equal(status, "timeout") && !runs.get(0usize).outcome.equals("timeout")) {
+        pick = 1usize
+    }
+    with r := runs.get(pick) {
+        if r.release { o.push_str(": native/release ") } else { o.push_str(": native/debug ") }
+        o.push_str(r.outcome.as_view())
+        if r.outcome.equals("trap") {
+            o.push(32u8)
+            o.push_str(r.kind.as_view())
+            o.push_str(" at ")
+            position(r.file.as_view(), usize(r.line), usize(r.col), o)
+        } else if r.outcome.equals("exit") || r.outcome.equals("crash") {
+            o.push(32u8)
+            o.push_i64(i64(r.status))
+        }
+        if r.message.len() != 0usize { o.push(32u8); json.write_string(r.message.as_view(), o) }
+    }
+    if str.equal(status, "mismatch") {
+        o.push_str(" (native/debug ")
+        o.push_str(runs.get(0usize).outcome.as_view())
+        o.push(41u8)
+    } else if len(expected) != 0usize {
+        o.push_str(", expected trap ")
+        o.push_str(expected)
+    }
+}
+
+impl PropertyInput {
+    // Keep the full magnitude in unsigned form. Decimal strings survive
+    // JSON consumers whose numeric representation rounds 64-bit values.
+    func decimal(view self, value: u64) -> str.String {
+        s := str.String.new()
+        if self.mask == 1u64 {
+            if value == 0u64 { s.push_str("false") } else { s.push_str("true") }
+        } else {
+            negative := (value & self.sign) != 0u64
+            if negative { s.push(45u8) }
+            s.push_u64(magnitude(value, self.mask, negative))
+        }
+        return s
+    }
+}
+
+impl Property {
+    func replay(view self) -> str.String {
+        if self.tape.len() == 0usize { return str.String.from("-") }
+        return format_tape(self.tape.as_view())
+    }
+
+    func write_result(view self, o: edit[str.String]) {
+        o.push_str(",\"prop\":{\"cases\":")
+        num_count(o, self.cases)
+        o.push_str(",\"passed\":")
+        num_count(o, self.passed)
+        o.push_str(",\"seed\":")
+        o.push_u64(self.seed)
+        if self.regressions != 0usize {
+            o.push_str(",\"regressions\":")
+            num_count(o, self.regressions)
+            if self.regression.len() != 0usize {
+                o.push_str(",\"regression\":")
+                json.write_string(self.regression.as_view(), o)
+            }
+        }
+        if self.captured.len() != 0usize {
+            o.push_str(",\"captured\":")
+            json.write_string(self.captured.as_view(), o)
+        }
+        if self.failed {
+            if self.steps != 0usize {
+                o.push_str(",\"shrink_steps\":")
+                num_count(o, self.steps)
+            }
+            if self.tape.len() != 0usize {
+                o.push_str(",\"counterexample\":[")
+                for i in 0usize..self.tape.len() {
+                    if i != 0usize { o.push(44u8) }
+                    o.push_u64(self.tape.as_view()[i])
+                }
+                o.push(93u8)
+            }
+            if self.inputs.len() != 0usize {
+                o.push_str(",\"arguments\":[")
+                for i in 0usize..self.inputs.len() {
+                    if i != 0usize { o.push(44u8) }
+                    with spec := self.inputs.get(i) {
+                        o.push_str("{\"name\":")
+                        json.write_string(spec.name.as_view(), o)
+                        o.push_str(",\"type\":")
+                        json.write_string(spec.spelling.as_view(), o)
+                        o.push_str(",\"value\":")
+                        text := spec.decimal(argument(self.tape.as_view(), i, spec.mask))
+                        json.write_string(text.as_view(), o)
+                        o.push(125u8)
+                    }
+                }
+                o.push(93u8)
+            }
+            o.push_str(",\"replay\":")
+            tape := self.replay()
+            json.write_string(tape.as_view(), o)
+        }
+        o.push(125u8)
+    }
+
+    func explain(view self, cfg: view[Driver], name: view[]u8, o: edit[str.String]) {
+        if !self.failed {
+            o.push_str(" [")
+            num_count(o, self.passed)
+            o.push_str(" property case")
+            if self.passed != 1usize { o.push(115u8) }
+            o.push_str(", seed ")
+            o.push_u64(self.seed)
+            o.push(93u8)
+            if self.regressions != 0usize {
+                o.push_str(" [")
+                num_count(o, self.regressions)
+                o.push_str(" saved case")
+                if self.regressions != 1usize { o.push(115u8) }
+                o.push(93u8)
+            }
+            return
+        }
+        for i in 0usize..self.inputs.len() {
+            with spec := self.inputs.get(i) {
+                o.push(32u8)
+                o.push_str(spec.name.as_view())
+                o.push(61u8)
+                text := spec.decimal(argument(self.tape.as_view(), i, spec.mask))
+                o.push_str(text.as_view())
+            }
+        }
+        if self.regression.len() != 0usize {
+            o.push_str(" [saved case ")
+            o.push_str(self.regression.as_view())
+            o.push(93u8)
+        } else {
+            o.push_str(" [prop ")
+            num_count(o, self.passed)
+            o.push(47u8)
+            num_count(o, self.cases)
+            o.push_str(" passed, seed ")
+            o.push_u64(self.seed)
+            o.push_str(", ")
+            num_count(o, self.steps)
+            o.push_str(" shrinks]")
+        }
+        o.push_str("\n  kern test --run='^")
+        for c in name { if c == 46u8 { o.push(92u8) }; o.push(c) }
+        o.push_str("$' --replay=")
+        tape := self.replay()
+        o.push_str(tape.as_view())
+        for arg in cfg.arguments.as_view() {
+            o.push_str(" '")
+            for c in arg.as_view() {
+                if c == 39u8 { o.push_str("'\"'\"'") } else { o.push(c) }
+            }
+            o.push(39u8)
+        }
+        if self.captured.len() != 0usize {
+            o.push_str("\n  Saved ")
+            o.push_str(self.captured.as_view())
+        }
+    }
+}
+
+func num_count(o: edit[str.String], n: usize) { o.push_u64(u64(n)) }
+
+func write_counts(counts: Counts, body: edit[str.String]) {
+    body.push_str("{\"pass\":")
+    body.push_u64(counts.passed)
+    body.push_str(",\"fail\":")
+    body.push_u64(counts.failed)
+    body.push_str(",\"mismatch\":")
+    body.push_u64(counts.mismatch)
+    body.push_str(",\"timeout\":")
+    body.push_u64(counts.timeout)
+    body.push_str(",\"skipped\":")
+    body.push_u64(counts.skipped)
+    body.push(125u8)
+}

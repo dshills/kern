@@ -1,0 +1,521 @@
+# Self-hosted compiler correctness review
+
+This is the implementation record. The [final compiler review](../../selfhost/PLAN.md#full-compiler-review-after-implementation)
+is still pending. Full coverage of `tests/run` leaves open questions about
+other targets, optimization, incremental builds and the shipping CLI.
+
+This review followed source programs through parsing, module loading, name
+resolution, type and ownership checks, specialization, IR validation, LLVM
+emission and execution. It also checked the Go seed against the same examples.
+The most useful counterexample was a write through `Vec.get`. Both compilers
+accepted it. Agreement alone would have missed the bug.
+
+## Findings and regressions
+
+| Area | Failure | What the tests now require |
+| --- | --- | --- |
+| Place permissions | `take` and `replace` skipped checks on projections returned by calls. | A view from `get` stays read-only, including a field reached through it. A writable `at` projection works. A literal cannot be a target. |
+| Generic borrows | Specializing an unconstrained type to a Copy type could turn a borrowed match payload or loop element into a snapshot. | Preserve the binding mode established in the generic body. Check successful borrowed returns and reject escapes from temporaries and owned payloads. |
+| Go lowering | Slicing an `edit self` field lost edit permission. Inlining exposed the mismatch. | Execute the [generic buffer example](../../examples/selfhost_slices/main.kern) in both modes. Check both editable and read-only receivers in lowered IR. |
+| Fallible output | The Go checker knew that a wildcard after `Err` means success, but the lowerer omitted initialization. | Both compilers must produce `7drop72` for the two paths combined. Only success runs the output destructor. |
+| Data and control flow | Private fields, malformed records, incomplete matches, incompatible error propagation and invalid indices could pass the Kern checker. | Match the first Go diagnostic, file and byte range. Reject bad inputs before either emitter writes a module. |
+| Loop jumps and missing returns | Both checkers accepted jumps outside loops and value functions that could fall through. Lowering a stray `break` panicked in Go. | Reject invalid paths during checking, including closures and unused generics. Recheck edits that remove and restore a return in the same session. |
+| Unconditional loops | Treating `while true` as a loop that might never run lost definite initialization on `break`. | Merge only reachable exits from that loop. Preserve earlier worker borrows, check destructor order and compare native results with the interpreter. |
+| Trap locations | The Go seed included surrounding parentheses in the reported span of a trap statement. | Compare the file and byte range against the interpreter and check the exact call range independently for `((trap()))` and `(trap_kind(overflow))`. |
+| Budget enforcement | The hosted checker accepted excess costs. Inspection could instead fail during emission. | Check library bodies without requiring `main`. Refuse an over-budget build before publishing an executable or LLVM. Keep inspection, execution and tests available. |
+| Copy locations | Copying an aggregate place attributed the cost to the argument alone. | Report the entire `copy(p)` expression, including both parentheses. |
+| Bounds proofs | A guard can be true on the first loop iteration and stale on the next. | Revisit the loop after processing back edges. Check the output before the trap and its exact span. Also cover an index edited by a call, a disjunction and a short buffer for a wide load. |
+| Vector budgets | Kern charged the caller for the prelude check in `get` and `at`. | Preserve the runtime trap. Charge the caller for explicit indexing through `as_view` and aggregate copies. A length guard applies to the same vector only until a possible mutation. |
+| Cursor bounds | Joining a literal initializer and a masked update lost a valid upper bound in debug. | Accept a zero-check budget for safe initial values and updates. Keep a check for an out-of-range initializer or an assignment that can exceed the bound. |
+| Declarations and core calls | The checker missed packed atomic fields, unsupported C signatures, invalid thread-local values, invalid orderings and condition-variable waits without a lock guard. | Exercise nested generic substitutions, pointer and container boundaries, valid counterparts and bad calls. |
+| Cross-file ownership | A bad move in an early function could hide a type error in a later file. After fixing the type, only one bad move was reported. | Type all bodies first. Then report both independent moves in source order and accept the corrected program. |
+| Capability arguments | The ownership walk depended on per-file scratch storage. Syntax node numbers repeat across files. | Keep a range of provider bindings per call. Two closures in separate files capture different gauges and print `42` together. |
+| Executable entry | A capability-dependent `main` could reach the Go backend without a callable entry. Kern rejected integer results other than `i32`. | Diagnose an invalid signature before launch or publication. Test all ten integer types under both optimization levels and check the LLVM conversion as well as the observable exit status. |
+| Project diagnostics | Syntax errors could lack a code, and later lexical errors could lack a file path. | Project diagnostics carry the path, range and code. Standalone lex and parse output retains its existing format. |
+| Integer rounding | The interpreter converted large integers to `f64` before rounding to `f32`. An integer one past the midpoint could round back to the midpoint and produce the wrong result. | Convert directly to `f32`. Check exact ties and neighboring values in the interpreter. Compare signed and unsigned cases just past a midpoint at both native optimization levels. |
+| Arithmetic | The interpreter lacked floating-point remainder. The Kern validator rejected unsigned negative zero for widths below 64 bits. | Match the Go backend's `frem` behavior on both float widths, including signed zero and NaN. Normalize integer zero for literals, constants and tables. |
+| Comparisons | Both checkers accepted ordering on booleans and arrays, leaving the failure to the interpreter or backend. | Reject nonnumeric ordering with `TYPE_MISMATCH`. Retain equality on booleans and arrays. |
+| Numeric IR | A decimal without a point or with a misplaced minus sign could pass validation. | Reject malformed literals before LLVM emission. Validate float widths, reduction result types, shuffle masks and lane counts. |
+| Spawn failure | A failed spawn destroyed multiple owned arguments in reverse order. A single-argument test had missed the difference. | Check the exact destructor trace for scoped and independent workers. Also test early return during argument evaluation. |
+| Worker results | Storing a `join()` result of type `()` failed IR validation because a void call has no LLVM result. | Materialize a zero-sized value when the caller uses the result. Check a retained handle after its scope ends and reject repeated consumption. |
+| Atomic element types | Checking memory orders alone allowed boolean arithmetic, floating-point loads and constructors with aggregate payloads. | Match the reference diagnostic and source span for explicit and inferred types. Verify LLVM orders and byte-wide boolean operations. |
+| Temporary locks | Assignment and `replace` through `m.lock().n` held the mutex until block exit. | Immediately reacquire the mutex and read the new value. Verify unlock on `?`, return, break and continue. |
+| Release accessors | A missing release function could pass name resolution. | Match the Go diagnostic and range. Check release once per pair, cleanup on a later argument's `?` and release before destruction of a temporary receiver. |
+| Callback results | A valid callback returning a borrow failed during lowering. | Preserve the address or slice descriptor. Check editable array elements, a generic function in a field and a borrowed box. Reject a borrow that escapes local storage. |
+| Multiple callback results | A plain callback returning two borrows failed during lowering. | Project each result from one call and preserve its source. Reject invalid indices, wrong types and attempts to return a borrow of a local. |
+| Packed owners | The native compiler rejected packed records containing owned values. | Use byte alignment for packed storage through nested copies, vector operations and destruction. Keep inline atomics out of packed storage. |
+| Callback cleanup | The Go seed dropped the release hook when an accessor became a plain function pointer. A counter printed `11` instead of `12`. | Both checkers reject the conversion with `TYPE_MISMATCH`. Calling the accessor directly prints `12`. Also reject generic, static and imported intrinsics as function values. |
+| Captures | A later argument could move a captured variable or read an edited capture. A shared slice inside a closure could be rejected. | Keep each capture live through argument evaluation. Check the exact spans for moves and aliased match edits. Allow shared reads. Exercise shadowing, nested captures, generic bodies and a loop with zero heap allocations. |
+| `take` defaults | Zeroing every replacement can leave a function-valued option holding an invalid function. | Leave `None` for a function-valued option, `Some(0)` for `Option[u64]` and an empty vector after transferring its contents. |
+| Hosted calls | C pointers, signed descriptor slices and unsigned peer IDs need distinct validation. | Reject a non-byte mapping pointer, the wrong slice element type, missing arguments and a host name in the wrong module. |
+| Record copies | In the Go compiler, copying a record containing a vector duplicated the backing pointer. An edit changed both records and destruction trapped. | The [container fixture](../../tests/run/containers.kern) mutates just the copy and checks both values. Both lowerers now rebuild user records field by field. |
+| Array and union copies | Kern rejected owned arrays and unions. The Go native compiler shared storage between copies of boxed values and trapped on cleanup. | Copy each element in a loop and reconstruct only the active variant. The [container fixture](../../tests/run/containers.kern) prints `845` after editing one copy. The original printed `885` and trapped. |
+| String copies | Copying a heap-backed string inside an array duplicated its backing pointer in the Go native build. | Both compilers call the standard library’s `String.clone`. The [string fixture](../../tests/run/string_sso.kern) checks that clearing and reusing the copy preserves the original bytes. |
+| Shared copies | The Go lowerer omitted the type argument to the clone intrinsic. Native code loaded the handle without retaining it. The interpreter retained it. | Check for exactly one `kern_shared_clone` call on a nested shared field in both modes and check the payload after dropping the original. |
+| Constant storage | A swap could modify a projected element of a read-only table even though an ordinary write was rejected. | Validate the same operations on immutable and thread-local arrays. Reject cycles, missing roots and roots of the wrong type. |
+| Provider captures | A closure can depend on a provider solely through a nested call. | Keep the implicit argument through two nested closures. Two providers with identical layouts must still dispatch to distinct implementations. |
+| Trap reports | Both compilers reported `traps: true` and no listed kinds for `trap_kind(stack)`. Kern counted overflow on one-byte loads and stores. | Derive the flag from listed kinds. Check single-byte and wider operations separately. |
+| Output cleanup | Effects included a destructor on a first write and a whole-record destructor on partial failure. | Track initialized fields across branches, replacements, forwarding and error returns. Check actual destructor order on both paths. |
+| Test integration | Three bootstrap examples lacked fixture expectations. | The ordinary execution harness checks their output, including the order in which queued jobs are destroyed. |
+| Native test discovery | The driver tried to call bodyless C declarations named `test_*`. It stopped at the first expected trap in the stack example. | Reject external test declarations. Check all 13 trap kinds in child processes. Reject mismatches, ordinary returns, explicit exits and malformed directives. |
+| Test capabilities | Both checkers accepted a test with `needs { meter }`. Go then reported an internal lowering error and Kern reported a missing body. | Reject capabilities on tests and hooks with `TEST_SIGNATURE` at the declaration, even when filtered out. Exercise a working `provide` block that calls a helper with `needs`. |
+| Test isolation | Two tests incremented the same thread-local counter and the second observed 2. An early `exit(0)` also skipped the remaining tests. | Start a fresh child for each test. Check the counter, output order after an early exit, single-test selection and invalid indices. |
+| Test selection | A passing suite hid a different execution order. The entry module came before an imported file with an earlier name. | Sort by displayed file and byte position. Keep the binary ordinal with each declaration. Verify the actual output from each selected function and check that hooks run only for their own file. |
+| Test output | A visible prefix can hide a debug and release disagreement. | Change one byte after 65,536 matching bytes and require a mismatch. Compare a second pair with identical overflow and require a pass. |
+| Test timeout | A child can inherit the test’s pipes and outlive its parent. | Start a shell that tries to write a delayed marker. Stop the process group on timeout, keep the output prefix and run the following test. Verify the marker never appears. |
+| Bootstrap reproducibility | The new linker driver and the bootstrap script chose different output basenames. The macOS linker embedded different ad hoc signature identifiers for identical LLVM. | Link both stages with the same basename and compare LLVM and executable bytes separately. |
+| C symbols | Four hosted symbols were missing from the reserved names. An imported declaration could disagree with the runtime function at link time. | Check the `kern_*` prototypes and ABI symbol from the hosted header. Also cover duplicate imports, conflicting signatures and a matching export in a second module. |
+
+## Evidence and limits
+
+- On macOS and Linux, both drivers rejected a stray `break`, a `continue`
+  crossing a closure boundary and a missing return through `check` and
+  `build`. All 12 checks per host reported the expected byte ranges.
+  The failed builds produced no executable. Both drivers also reported
+  the exact inner call range for both grouped traps in debug and release.
+- In the original 160 single-file rejection cases, the Kern type pass
+  accepted 21. After the fixes, 159 report the expected code. The remaining
+  program requires an IR bounds-check count and is rejected by debug `check`.
+- Including multi-file projects, both prelude modes match Go's first
+  diagnostic and range on all 162 front-end rejection fixtures. Both
+  emitters leave stdout empty on those 162 fixtures.
+  All 505 valid test fixtures type-check with no deferred
+  expressions. The separate freestanding-only rejection requires target
+  selection, which the hosted Kern checker doesn't implement.
+- The [native tests](../../tests/selfhost_ir_test.go) compare 189 programs
+  against the interpreter. A separate pass executes all 183 runtime
+  fixtures at both optimization levels. The inventory includes three
+  multi-file projects. Future additions to `tests/run` are discovered
+  automatically. These fixtures cover a subset of the language.
+- All ten [example projects](../../selfhost/PLAN.md#verification) with a
+  manifest and all five C fixtures ran at both optimization levels on each
+  host. Release kawk matched 556 records on macOS and 529 on Linux, where
+  27 macOS-specific records were skipped. The native driver passed 13 Lisp
+  tests and four stack project tests per mode. Native property tests also ran
+  500 generated cases across the two property examples per host.
+- The [effects tests](../../tests/selfhost_effects_test.go) compare the
+  compiler, 183 runtime programs, five C fixtures and ten example projects
+  on both hosts. Debug matched all 11,106 summaries. In release, the
+  inliners kept 10,912 functions in Kern and 10,061 in Go. All 10,025
+  shared names matched on every field. Only 49 projects had identical
+  release inventories. Separate expectations cover recursive calls,
+  indirect and foreign calls, output initialization and nested cleanup.
+- **Conditional output cleanup fixed in both compilers.** The Go validator
+  reported an internal error when only one branch wrote an owner before
+  a second assignment. The [driver test](../../tests/selfhost_driver_test.go)
+  checks the destructor sequence `1, 2, 2`. The [runtime fixture](../../tests/run/out_paths.kern)
+  covers 14 paths, including reversed field writes, loop exits, forwarding
+  and a returned call whose `Result` tag determines cleanup.
+- The [output matrix](../../tests/selfhost_diff_test.go) runs both native
+  compilers in debug and release. It checks all 32 subsets of five fields
+  for both explicit failure and `?` against independently calculated output.
+  A second program tests all 81 ways of replacing one of three fields on
+  each of four iterations. A rejected variant revealed that ownership
+  diagnostics highlighted the loop index. They now cover the entire
+  loop for both partial initialization and a moved variable.
+  A [separate test](../../compiler/lower/output_test.go) bounds the Go
+  block count for 16 consecutive joins where each overwrite makes the
+  previous paths equivalent. Kern originally kept separate paths when
+  two output parameters were initialized in opposite orders. Grouping
+  fields by parameter reduced five independent pairs from 31 branches
+  to five. Independent live fields can still multiply the number of
+  blocks until the cleanup states agree.
+- The [IR suite](../../tests/selfhost_ir_test.go) checks two other Go fixes.
+  Success through `?` or `match` initializes both destinations in a paired
+  call. On failure, locals unwind before the caller's output, including
+  when a later argument fails before the callee runs. The exact traces
+  are `21ES12` and `21E|251E|R21E|R1243|`.
+- The [hosted driver tests](../../tests/selfhost_driver_test.go) use a
+  temporary project with spaces in its paths. They check manifest defaults,
+  overrides, literal arguments, inherited stdin, output, exit and trap status,
+  cleanup and preservation of a previous build after type and link errors.
+  On Linux, a separate run published an executable and LLVM across filesystems.
+- The [schema 0.6 tests](../../tests/selfhost_json_test.go) decode reports
+  using the Go reference types. They cover paths with quotes and newlines,
+  sorted diagnostics, empty suites, invalid flags and signatures, all 13
+  trap kinds, release skips, failing assertions and tests after a failure.
+  In each mode the first diagnostic's suggested edit matched Go on
+  every rejection, including nine with edits. A separate set of 29 cases
+  covers file names containing quotes and newlines, UTF-8 identifiers,
+  numeric limits, scope, atomic orderings and error propagation. The
+  [tests](../../tests/selfhost_json_test.go) apply suggested edits to
+  temporary copies and run both checkers again. A batch test applies
+  three insertions across two files after the diagnostics change order.
+  Linux AddressSanitizer passed the focused tests and reported zero
+  live allocations on each of the nine fixtures with a suggested edit.
+  Each unpacked kit produced the same six replacements and three
+  insertions as Go. Each kit applied its own suggestions in memory and
+  accepted all nine resulting sources in debug and release. The original
+  fixture files stayed unchanged.
+- The [formatter and edit tests](../../tests/selfhost_edit_test.go) compare
+  native results to Go on both hosts. In ordinary source mode the formatters
+  accepted 880 of 891 files and rejected the same 11. All 880 formatted
+  outputs matched byte for byte and stayed unchanged on a second pass.
+  The parser comparison separately allows bodyless library declarations.
+  Edit tests include cross-module renames, shadowing, Unicode boundaries,
+  insertion order, overlap priority, syntax repairs and successful edits
+  with remaining errors. Linux AddressSanitizer passed the formatter,
+  edit and suggestion tests. All nine fixture edits ended with zero live
+  allocations.
+- The [native session tests](../../tests/selfhost_dev_test.go) ran on both
+  hosts and under Linux AddressSanitizer. They compared live diagnostics
+  with clean checks after method and generic edits, a same-size edit with
+  a restored timestamp, syntax repair, test discovery changes, ownership
+  errors, constant changes and budget violations. A test that read an
+  external file changed from failing to passing on the same executable.
+  Changing the test helper or runtime header forced a new link. Both
+  unpacked kits passed a six-request session covering checks, tests,
+  running and building. The resulting program printed `12`.
+- The compiler’s own 65 tests matched Go in order, name, location,
+  expectation and verdict on Linux and macOS. With timings removed and
+  only native configurations selected, the complete reports matched Go
+  for the compiler, stack and Lisp projects, covering 82 tests per host.
+  Both hosts matched the first diagnostic code, file, rule, severity and
+  span for 163 rejections in debug and 162 in release. The ordered file
+  lists matched for 505 accepted fixtures in debug and 506 in release.
+  An earlier comparison invoked both command-line compilers on 667
+  inputs with matching optimization settings.
+- The [native property tests](../../tests/selfhost_property_test.go) compare
+  minimized inputs, hooks, spans and output with Go's interpreter. On
+  Linux x86-64 and macOS arm64, the Go CLI saved a manual generator
+  failure with tape `c`. Kern saved a typed failure with tape `3,fffb,1`.
+  Both CLIs replayed both files with matching property reports. The tests
+  also cover stale saved cases, overflow output during shrinking, timeouts
+  and a write failure after the property ran. All five test groups passed
+  with an AddressSanitizer build of the compiler on Linux.
+- The native runner produced identical reports apart from timings with
+  one worker, eight workers and the CPU default. Two tests waited for
+  each other while a third checked that one had finished before it
+  started. Eight filters matched Go's selections on names including
+  `test_ππ` and `test_東京`. An empty selection succeeded with a missing
+  C companion. A filtered run after clean recovery selected both stack
+  push tests without Go.
+- Moving discovery before IR generation reduced the median time for
+  `kern-self test --run='^nothing$' selfhost/main.kern` on macOS arm64
+  from 275 to 233 ms. Peak tracked payload fell from 101 to 72 MB.
+  These were six runs per build with `KERN_ALLOC_REPORT=1`, alternating
+  the two builds. A nonempty selection still needs compilation and linking.
+- On Linux, AddressSanitizer ran the parallel driver on 40 IR tests in
+  debug and release with eight workers. An earlier ThreadSanitizer run
+  covered 37 IR tests in debug. Both drivers reported zero live allocations.
+  The sanitized compiler reported its own effects with 353,859 allocations,
+  zero live bytes and byte-identical output to the ordinary build.
+- Linux sent concurrent trap core dumps to Apport. One of 13 supervised
+  cases timed out after 10 seconds. With core dumps disabled in just the
+  supervised children, all 13 finished in 1–2 ms each on that host.
+  Direct execution by ordinal retains the normal core dump settings.
+- When multiple Linux suites ran expected traps at once, a Go stack
+  test timed out and an earlier JSON run exceeded its 90-second limit.
+  During the callback work, `TestStatefulStack` also timed out while the
+  suites overlapped. It passed in isolation and again in the full Go
+  compiler suite with the original timeouts. The JSON suite passed in
+  36.88 seconds. During output lowering work, `TestAutoPropertyShrink`
+  timed out twice on Linux with the native suites running. It passed alone
+  and again in `go test -p 1 -count=1 ./compiler/...` after those suites
+  finished. All 23 packages passed with the original timeouts. Run the
+  trap-heavy groups separately when measuring latency.
+- A separate supervisor run under AddressSanitizer and UndefinedBehaviorSanitizer
+  on both hosts compared 2 MiB of stdout, detected a last-byte difference,
+  retained the assertion and trap after more than 128 KiB of stderr, and
+  stopped a continuously printing test at its one-second deadline.
+- The C round trip checks signed and unsigned narrow integers, boolean
+  returns, an indirect function call and pointers passed in both directions.
+  The native emitter still rejects records passed by value. Stack checks
+  cover invalid manifests and flags, both limits and startup precedence.
+- Eight allocation-budget cases check direct, nested, library, fallible
+  and closure calls, two specializations of one allocation site, attribution
+  to the user-defined callee and an empty vector. The first excess source
+  range is checked through `check` and `build`.
+- The [budget tests](../../tests/selfhost_budget_test.go) compare 26 cases
+  against the Go debug checker in both Kern modes, including related
+  locations. A separate matrix uses concrete index and length combinations
+  to identify failing accesses for offsets from −2 through 2. In each mode,
+  LLVM retained the trap at all 140 sites with a failing input and omitted
+  it at the other 85. These cases cover indexing and slicing.
+- On macOS, compiling the same compiler sources with the previous seed and
+  the new compiler reduced the number of bounds-check blocks in release
+  LLVM from 1,568 to 1,281. The IR marked 287 accesses as proven. These
+  are static counts before Clang optimization. Runtime impact is unmeasured.
+- The [release inlining tests](../../tests/selfhost_inline_test.go) put
+  two calls between a loop and a budgeted array access in an imported
+  file. With `i`, release removes the check and computes 10. With
+  `i + 1usize`, both modes report the budget error and trap at the
+  original `xs[i]` in the imported file. A second cross-file case checks
+  overflow attribution. An 80-call program exhausts the growth limit
+  partway through a function. It keeps the remaining helper definition,
+  reports one source site and prints 240. Other cases exercise multiple
+  returns, evaluation order, callbacks, recursion and string literals.
+  A separate packed-field test verifies byte alignment of both the load
+  and store after the call disappears.
+- On the compiler sources at the inlining milestone, the pre-inlining
+  seed and new compiler emitted 10,371 and 10,266 direct calls to Kern
+  functions respectively. Both emitted 1,334 bounds-check blocks on
+  each host. The change in LLVM text size was under 0.2%. These counts
+  use the same sources for both compilers and precede LLVM optimization.
+- The corpus originally compared both modes with Go debug. Direct CLI
+  comparisons found a release difference on `negative/budget_exceeded.kern`.
+  Kern kept the unused body and Go removed it. The revised harness checks
+  each mode independently. Five additional project cases separate test
+  and production budgets, including an otherwise unused generic that only
+  a test instantiates. In separate runs with 1, 2, 8 and 13 budgeted
+  functions in each file, both CLIs matched on all 48 debug and 24
+  release diagnostics per host, including related locations. A test
+  executable using the generic passed in both modes.
+- The [loop tests](../../tests/selfhost_budget_test.go) cover 15 ways to
+  update or exit a loop. Every example with an unknown initial index
+  retains a single check at the original source location. The
+  [native cases](../../tests/selfhost_ir_test.go) compare output and
+  traps for zero trips, descending indices, a masked cursor, a write
+  preceded by a read and a cursor that grows on only one branch. An IR
+  test changes the copied index and then the update operator separately.
+  Both variants still validate and both lose the proof.
+- The final cursor invariant changed four of the 182 runtime modules
+  compared with the initial loop rewrite. The three network cases share
+  a formatter whose group count is either six or eight. The fourth is
+  `prove_forms`. Both hosts reran the four changed programs in both modes.
+  All 336 LLVM comparisons for the 168 native cases were byte-identical
+  across that revision.
+- On the same compiler sources, the previous seed emitted 1,390 static
+  bounds branches and the updated compiler emitted 1,377 on macOS.
+  Revalidating only rewritten functions reduced allocations during
+  release LLVM emission from 418,654 to 373,079 on that host. The
+  previous seed used 371,432. These measurements do not establish
+  a runtime speedup.
+- In a macOS Clang `-O2` probe, an exported function iterated over
+  `xs[k]` with an eight-element array, a runtime starting index and
+  `k = (k + 3usize) & 7usize`. The bounds trap moved to entry and kept
+  the same source range. Clang retained an overflow branch inside the
+  loop for the addition. In the earlier version the in-loop bounds
+  comparison let Clang prove that addition safe. Inspect both kinds
+  of branches when measuring the effect of hoisting.
+- On both hosts, a separate 512-element `f32` table matched the bit patterns
+  from Python's `struct.pack` in debug and release builds. The inputs
+  included both signs of zero, subnormals, rounding ties and 502 values
+  generated with seed 3201.
+- A separate 16 concurrency programs check output and zero live allocations
+  in debug and release builds. These include release/acquire message passing,
+  sequentially consistent store buffering and a 300-worker destruction test.
+  Six trap cases check the exact constructor, lock or wait expression.
+- The [ordering tests](../../tests/selfhost_types_test.go) cover all 25
+  success and failure order pairs for each form of compare-exchange and
+  all five orderings for load, store and fence. The 65 cases compare both
+  compilers with explicit expectations, including the span of a bad order.
+- On Linux, 21 synchronization and runtime programs passed AddressSanitizer.
+  ThreadSanitizer passed eight programs covering atomic counters, mutexes,
+  shared handoff, condition variables, a channel and both memory-order tests.
+  Ten additional closure and cleanup programs and 15 hosted-service
+  fixtures passed AddressSanitizer. Both `sync_types` and `sync_basics`
+  passed ThreadSanitizer. The compiler tests also passed AddressSanitizer
+  in both prelude modes. An additional eight-program AddressSanitizer run
+  included owner copies and destructor-bearing vector elements.
+  Nine additional programs covering constants, thread-local storage,
+  packed records, assembly, capabilities and map removal passed
+  AddressSanitizer. The shared-constant and thread-local fixtures also
+  passed ThreadSanitizer.
+  Generated LLVM functions carried the sanitizer attributes. Inspection of
+  the instrumented counter confirmed both memory checks and atomic callbacks
+  in the respective builds. These executions sample thread schedules.
+- A regression combines a packed constant table, a captured capability,
+  recursive calls and 128 workers. Worker `k` must return
+  `10 + 64*k + 16*(1+2+3+4)`. The sum was 541,952, and the parent retained
+  its own thread-local value of 999. Both hosts matched in debug and
+  release. Linux also passed AddressSanitizer and ThreadSanitizer.
+- A loop created and called a closure one million times with a 1 MiB stack
+  limit. The captured sum reached 499,999,500,000 with zero heap allocations
+  in debug and release builds on both hosts.
+- A separate rounding check covered 474 integers on macOS arm64 and Linux
+  x86-64. For each exponent from 24 to 63, it tested both even and odd
+  lower significands, at the midpoint and one integer on either side.
+  Negative inputs covered exponents through 62. The interpreter and both
+  native compilers matched integer-derived expectations in every case.
+- The SIMD matrix exercises 12 numeric types at 2, 4, 8 and 16 lanes.
+  Each case checks individual lane results. Additional programs check
+  wrapping, reduction order, signed zero and the location of a shuffle trap.
+- A separate stress test started 256 workers across 64 scopes. It dropped
+  two handles per scope before the join and kept the other two in a vector.
+  After all scopes ended it retrieved half the retained results and let the
+  vector destroy the rest. On both hosts, debug and release runs matched
+  the exact order of all 256 destructors and finished with zero live bytes.
+- Six explicit copy programs ran through both native compilers in debug
+  and release on both hosts. All 48 executions matched independently
+  specified output. The two destructor traces were `132321` and `121`.
+  The generic union covered both a pair of boxes and an empty alternative.
+  All debug allocation reports showed zero live bytes. Linux AddressSanitizer
+  also passed the container and string fixtures in both modes.
+- The [seeded tests](../../tests/selfhost_diff_test.go) compare output,
+  exit status and trap information on arithmetic, bounds and loop programs.
+  Seeds 161 through 208 covered 96 generated programs at two optimization
+  levels, for 192 native comparisons per host on Linux and macOS. The
+  last 16 seeds ran after the fixes to owner copying. Seeds 209 through
+  240 added another 128 comparisons per host after capability lowering.
+  Seeds 241 through 272 added 128 per host after C interop and stack settings.
+  Seeds 273 through 304 added another 128 per host for the hosted driver.
+  Seeds 305 through 336 added 128 per host after structured output.
+  Seeds 337 through 368 covered 192 comparisons per host, including
+  64 loop runs. Each loop program checks eight independently computed
+  decimal prefixes across nested breaks, continues and early returns.
+  Seeds 369 through 432 added 384 comparisons per host across the bounds
+  analysis and budget changes. Seeds 433 through 528 added 768 comparisons
+  per host across three revisions, including 192 helper-chain runs with independently computed
+  results and an argument evaluation counter. Seeds 529 through 560
+  added 320 comparisons per host, including 64 cursor runs with independently
+  calculated forward and reverse sequences. Seeds 561 through 592 added
+  320 comparisons per host after the callback changes. Seeds 593 through
+  624 repeated those 320 comparisons per host after splitting type and
+  ownership checking. Seeds 625 through 656 added 320 comparisons per host
+  after the effects work. Seeds 657 through 688 added 320 comparisons
+  per host during output lowering work. Seeds 689 through 720 added
+  another 320 comparisons per host after the property runner changes.
+  Seeds 721 through 752 added 320 per host for the packed storage and
+  callback changes. Seeds 753 through 784 added another 320 per host
+  after the suggested edits work. Seeds 785 through 816 added 320 per
+  host after native formatting and edit application. Seeds 817 through
+  848 added 320 per host after adding native development sessions.
+- On both macOS arm64 and Linux x86-64, all three stages emitted identical
+  LLVM on the same host. Stage 2 and stage 3 binaries matched on each
+  host. The compiler ran 65 native tests with zero live allocations.
+  Both hosts also passed [clean recovery](../../scripts/selfhost-recovery.sh)
+  without Go sources or the build wrapper. After a failed update, the recovered compiler still
+  built and ran the clock and filesystem example, the C round trip and
+  all four tests in the stack project.
+- The [package test](../../scripts/selfhost-package-test.sh) ran on Apple
+  Silicon and Linux x86-64. On each host an unpacked kit built the same
+  executable and a byte-identical archive in a different directory with
+  a different umask. A changed seed never ran. A broken source update
+  left the working compiler and the previous archive intact. These checks
+  used the same toolchain on each host throughout. In each unpacked kit,
+  two simultaneous captures of the same input produced a single file.
+  After the assertion was fixed, the runner passed the saved case and
+  all three generated trials.
+- [Path trimming](../../tests/selfhost_driver_test.go) produced identical
+  release LLVM from projects at different absolute paths. A sibling with a
+  shared name prefix kept its absolute path. A trap reported the relative
+  file and exact byte span. An absolute path in a string literal and an
+  absolute compiler diagnostic both stayed intact.
+  On Linux, AddressSanitizer also passed the self-emission and native tests
+  in both prelude modes. The stack test project passed under AddressSanitizer
+  in both modes. Separate release runs covered kawk, klisp, gate and five
+  C fixtures. All 22 process, worker and map fixtures in the
+  additional sanitizer run produced their expected output with zero live bytes.
+  Go race tests passed for the checker, resolver, lowerer, IR and optimizer.
+
+Four packed-owner programs and a callback returning two addresses passed
+at both optimization levels on both hosts. Linux AddressSanitizer confirmed
+their expected output and zero live bytes in both modes. The [IR suite](../../tests/selfhost_ir_test.go)
+also checks the alignment of the generated loads and stores directly. A packed box
+pointer uses byte alignment while the separately allocated 32-bit atomic
+keeps four-byte alignment.
+
+Kern has no literal for creating a pair of slices. The callback test first
+compares a trapping provider against the interpreter. It then replaces only
+that provider's LLVM body with a split into one byte and three bytes.
+Both compiled consumers ran at both optimization levels on each host.
+The output `3AACDA` checks the second length, the write through the second
+slice and the contents of the first slice returned by a forwarding function.
+
+Seven additional callback programs passed on each host with both compilers
+in debug and release. They read and wrote fields through a returned borrow,
+sliced a returned slice, forwarded nested calls, indexed returned bytes,
+shared one capture between two closures and used a capture after the call.
+
+The four diagnostic differences from the callback work now have
+[regression cases](../../tests/selfhost_types_test.go). Each compiler
+reports the same code and byte range. The generic cases are also in
+[resolve_test.go](../../compiler/resolve/resolve_test.go).
+
+| Input | First diagnostic | Follow-up |
+| --- | --- | --- |
+| `now := time.now_ns` after importing `std/time` | `NAME_UNRESOLVED` | The prelude call `now_ns()` and the declared function `time.nanos` resolve. |
+| `interface Reader { func run(view self) needs { unknown } }` | `TYPE_MISMATCH` | An ordinary function with the same requirement gets `NAME_UNRESOLVED`. |
+| `renamed_impl_param_type_confusion` | `TYPE_MISMATCH` | Correcting the caller reveals `OWN_PARTIAL_MOVE`. A `Copy` bound makes the projection legal. |
+| `permuted_impl_params_type_safety` | `TYPE_MISMATCH` | The same sequence holds when the implementation renames and swaps two parameters. |
+
+The fixed point shows the compiler can rebuild one substantial program
+consistently. The independent output and diagnostic checks are what caught
+mistakes that survived a successful rebuild.
+
+After tightening external test discovery and the runtime symbol checks,
+we reran the affected suites on both hosts. We also compared the LLVM
+before and after these changes for all 182 runtime fixtures. We repeated
+the comparison when adding per-test process isolation. All 364 modules
+per host matched byte for byte across debug and release in both checks.
+
+## Reproducing the nested copy bug
+
+The small [container regression](../../tests/run/containers.kern) checks
+that an edit to a copy leaves the original vector unchanged. The
+[LLVM test](../../compiler/backend/llvm/emit_test.go) checks the retain
+call separately. A larger run combined both cases. On each iteration
+the copy should contribute 11 + 2 + 7 + 9 to the sum. The original
+values must still be 3, 5 and 7 after all copies have been destroyed.
+
+<details>
+<summary>Mixed ownership test program</summary>
+
+```kern
+module main
+struct Batch[T] { id: u64; xs: Vec[T]; box: Box[T]; token: Shared[T] }
+struct Envelope[T] { batch: Batch[T] }
+func create() -> Envelope[u64] {
+    xs := Vec[u64].new()
+    xs.push(3u64)
+    return Envelope[u64] { batch: Batch[u64] {
+        id: 9u64, xs: xs, box: Box[u64].new(5u64), token: Shared[u64].new(7u64)
+    } }
+}
+func main() {
+    a := Box[Envelope[u64]].new(create())
+    total := 0u64
+    for i in 0u64..10000u64 {
+        b := copy(a.get())
+        with x := b.batch.xs.at(0usize) { x = 11u64 }
+        with y := b.batch.box.at() { y = 2u64 }
+        total = total + b.batch.xs.get(0usize) + b.batch.box.get() + b.batch.token.get() + b.batch.id
+    }
+    print_u64(total)
+    println()
+    print_u64(a.get().batch.xs.get(0usize))
+    print_u64(a.get().batch.box.get())
+    print_u64(a.get().batch.token.get())
+    println()
+}
+```
+
+</details>
+
+Both compilers produced `290000` followed by `357` in debug and release
+builds on macOS and Linux. On Linux, AddressSanitizer with allocation
+reporting enabled counted 20,004 allocations, 128 peak live payload bytes
+and zero live bytes at exit in all four builds. These measurements cover
+the generated programs and exclude compiler memory usage.
+
+## Reproduce
+
+Run from the repository root with Go and Clang available.
+
+```sh
+scripts/bootstrap.sh
+scripts/selfhost-rebuild.sh
+scripts/selfhost-recovery.sh
+scripts/selfhost-package-test.sh
+export KERN_FRONT="$PWD/dist/bootstrap/kern-self"
+go test -timeout 20m ./...
+scripts/selfhost-coverage.sh
+go test -count=1 ./tests -run '^TestSelfhostProperties$'
+KERN_DIFF_SEED=689 KERN_DIFF_PROGRAMS=32 go test -count=1 ./tests -run '^TestSelfhostDifferential$'
+```
+
+To instrument the generated code and hosted runtime, use a Clang installation
+with the matching sanitizer runtimes. These examples exercise a condition
+variable and a release/acquire handoff.
+
+```sh
+scripts/selfhost-build.sh -o dist/bootstrap/queue --release --sanitize=address tests/concurrency/condvar_handoff.kern
+KERN_ALLOC_REPORT=1 dist/bootstrap/queue
+scripts/selfhost-build.sh -o dist/bootstrap/message --release --sanitize=thread tests/concurrency/litmus/message_passing.kern
+KERN_ALLOC_REPORT=1 dist/bootstrap/message
+```
+
+The [bootstrap plan](../../selfhost/PLAN.md#verification) describes the
+seed boundary, stage comparisons and the distinction between compiling
+LLVM and running the resulting programs.

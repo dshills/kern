@@ -1,0 +1,136 @@
+module resolve
+import "std/io"
+import "std/str"
+import "std/json"
+import "std/process"
+import "std/time"
+
+func valid_dev_output(cfg: view[Driver], g: view[Graph]) -> bool {
+    path := str.String.new()
+    for ch in cfg.destination.as_view() {
+        if ch >= 65u8 && ch <= 90u8 { path.push(ch + 32u8) } else { path.push(ch) }
+    }
+    if str.ends_with(path.as_view(), ".kern") || str.ends_with(path.as_view(), "/kern.mod") { return false }
+    for f in g.files.as_view() { if cfg.destination.equals(f.path.as_view()) { return false } }
+    return true
+}
+
+impl DevSession {
+    func run_input(edit self, raw: view[]u8) -> bool {
+        match json.parse(raw) {
+            Err(e) => return false
+            Ok(v) => {
+                match v {
+                    Object(fields) => {
+                        for field in fields.as_view() {
+                            if field.key.equals("stdin") {
+                                match field.value {
+                                    Text(s) => self.input = str.String.from(s.as_view())
+                                    _ => return false
+                                }
+                            } else if field.key.equals("args") {
+                                self.args.clear()
+                                match field.value {
+                                    Array(items) => {
+                                        for item in items.as_view() {
+                                            match item {
+                                                Text(s) => {
+                                                    for ch in s.as_view() { if ch == 0u8 { return false } }
+                                                    self.args.push(str.String.from(s.as_view()))
+                                                }
+                                                _ => return false
+                                            }
+                                        }
+                                    }
+                                    _ => return false
+                                }
+                            } else { return false }
+                        }
+                    }
+                    _ => return false
+                }
+            }
+        }
+        return true
+    }
+
+    func application(view self, cfg: view[Driver], c: edit[DevCycle], binary: view[]u8) -> Result[(), io.IoErr] {
+        if cfg.machine {
+            c.extra.push_str(",\"binary_reused\":")
+            if c.cached { c.extra.push_str("true") } else { c.extra.push_str("false") }
+        }
+        if c.action.equals("build") {
+            match publish(binary, cfg.destination.as_view()) {
+                Err(e) => c.errors.add("", 0usize, 0usize, "BUILD_IO", "failed to publish executable")
+                Ok(u) => {
+                    name := display_name(cfg, cfg.destination.as_view())
+                    if cfg.machine {
+                        c.extra.push_str(",\"output\":")
+                        json.write_string(name.as_view(), c.extra)
+                    } else { c.extra.push_str(name.as_view()); c.extra.push(10u8) }
+                }
+            }
+            return Ok(())
+        }
+        cmd := process.Command.new(binary)
+        for arg in self.args.as_view() { cmd.arg(arg.as_view()) }
+        cmd.env_remove("KERN_ALLOC_REPORT")
+        started := time.now()
+        output := cmd.output_timeout(self.input.as_view(), time.seconds(cfg.timeout))?
+        elapsed := started.elapsed()
+        data := Vec[u8].new()
+        data.resize(5usize, 0u8)
+        stderr := Vec[u8].new()
+        truncated := false
+        match output {
+            None => { with header := data.as_edit() { header[2usize] = 1u8 } }
+            Some(raw) => {
+                with header := data.as_edit() {
+                    match raw.status {
+                        Exited(code) => header[0usize] = u8(code)
+                        Signaled(sig) => header[1usize] = u8(sig)
+                    }
+                    if raw.stdout.len() > 65536usize { header[3usize] = 1u8 }
+                }
+                if raw.stdout.len() > 65536usize { data.extend(raw.stdout.as_view()[:65536usize]) } else { data.extend(raw.stdout.as_view()) }
+                truncated = raw.stderr.len() > 65536usize
+                if truncated { stderr.extend(raw.stderr.as_view()[:65536usize]) } else { stderr.extend(raw.stderr.as_view()) }
+            }
+        }
+        run := observe(cfg, data.as_view(), stderr.as_view(), c.graph.release, elapsed.as_millis())
+        if !run.outcome.equals("return") { c.status = 1i32 }
+        c.extra.push_str(",\"run\":")
+        run.write_streams(c.extra)
+        c.extra.push_str(",\"stderr\":")
+        json.write_string(stderr.as_view(), c.extra)
+        c.extra.push_str(",\"stderr_truncated\":")
+        if truncated { c.extra.push_str("true}") } else { c.extra.push_str("false}") }
+        return Ok(())
+    }
+
+    // Capture the minimized tape from the observed failure, even after
+    // the source file has changed. A second request cannot reuse it.
+    func save_failures(edit self, cfg: view[Driver]) -> Result[i32, io.IoErr] {
+        if self.failed.len() == 0usize {
+            return problem(cfg, "", "CLI_INVALID_FLAGS", "capture needs a preceding failing property test", 2i32)
+        }
+        paths := Vec[str.String].new()
+        for i in 0usize..self.failed.len() {
+            j := self.failed.len() - i - 1usize
+            match capture_case(self.failure_root.as_view(), cfg.output.as_view(), self.failed.get(j)) {
+                Ok(path) => paths.push(path)
+                Err(e) => return problem(cfg, "kern.regressions", "TEST_REGRESSION", "unable to save regression", 2i32)
+            }
+        }
+        self.failed.clear()
+        self.seq = self.seq + 1u64
+        o := envelope(true)
+        o.push_str("{\"action\":\"capture\",\"sequence\":")
+        o.push_u64(self.seq)
+        o.push_str(",\"elapsed_ms\":0,\"modules\":0,\"hits\":0,\"rechecked\":[],\"captured\":")
+        dev_strings(paths, o)
+        o.push_str("},\"diagnostics\":[]}\n")
+        io.write_stdout(o.as_view())?
+        return Ok(0i32)
+    }
+}

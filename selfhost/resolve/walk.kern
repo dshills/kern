@@ -1,0 +1,298 @@
+// Resolve lexical names now. Field and method selection on a value needs
+// its type and stays on the tree for the type checker.
+module resolve
+import "std/str"
+import "syntax"
+
+func type_kind(k: u32) -> bool {
+    return k == syntax.N_STRUCT || k == syntax.N_UNION || k == syntax.N_INTERFACE || k == syntax.N_TP
+}
+
+func builtin(name: view[]u8, kind: u32) -> bool {
+    if kind == syntax.N_TNAME {
+        return str.equal(name, "Copy") || str.equal(name, "Send") || str.equal(name, "Share")
+    }
+    return kind == syntax.N_IDENT && (str.equal(name, "len") || str.equal(name, "simd_reduce_add"))
+}
+
+impl Index {
+    func local(view self, f: view[Unit], name: view[]u8, types: bool) -> usize {
+        provider := 0usize
+        i := self.locals.len()
+        while i > 0usize {
+            i = i - 1usize
+            id := self.locals.as_view()[i]
+            d := self.decls.as_view()[id - 1usize]
+            // A provided name is a fallback after ordinary lexical names.
+            if d.kind == syntax.N_PBIND {
+                if !types && provider == 0usize && str.equal(f.ast.spelling(d.at.node), name) { provider = id }
+            } else if d.kind == syntax.N_INTERFACE {
+                if str.equal(name, "Self") { return id }
+            } else if !types || d.kind == syntax.N_TP {
+                if d.second {
+                    if str.equal(f.ast.second(d.at.node), name) { return id }
+                } else if str.equal(f.ast.spelling(d.at.node), name) { return id }
+            }
+        }
+        return provider
+    }
+
+    func declare(edit self, f: view[Unit], n: usize, second: bool, mark: usize, errors: edit[Diagnostics]) {
+        if second {
+            self.declare_name(f, n, second, mark, f.ast.second(n), errors)
+        } else {
+            self.declare_name(f, n, second, mark, f.ast.spelling(n), errors)
+        }
+    }
+    func declare_name(edit self, f: view[Unit], n: usize, second: bool, mark: usize, name: view[]u8, errors: edit[Diagnostics]) {
+        k := f.ast.kind(n)
+        if len(name) == 0usize || (k != syntax.N_CAPREF && str.equal(name, "_")) { return }
+        prev := self.local(f, name, false)
+        if prev != 0usize {
+            old := self.decls.as_view()[prev - 1usize]
+            if (old.kind == syntax.N_PARAM || old.kind == syntax.N_CAPREF) && k != syntax.N_PARAM && k != syntax.N_CAPREF {
+                f.error(n, "NAME_SHADOWS_PARAM", name, errors)
+            } else if (k == syntax.N_TP && old.kind == syntax.N_TP) || (self.locals.len() > mark && prev >= self.locals.as_view()[mark]) {
+                f.error(n, "NAME_DUPLICATE", name, errors)
+            }
+        }
+        id := self.add(Ref { file: self.file, node: n }, k, second)
+        self.locals.push(id)
+    }
+    func declare_list(edit self, f: view[Unit], list: usize, mark: usize, errors: edit[Diagnostics]) {
+        j := 0usize
+        while j < f.ast.child_count(list) {
+            self.declare(f, f.ast.child(list, j), false, mark, errors)
+            j = j + 1usize
+        }
+    }
+    func imported(view self, mid: usize, name: view[]u8) -> usize {
+        return lookup(self.modules.get(mid).imports, name)
+    }
+    func resolve_name(edit self, f: view[Unit], n: usize, imported: usize, errors: edit[Diagnostics]) {
+        self.resolve_text(f, n, imported, f.ast.spelling(n), false, errors)
+    }
+    func resolve_text(edit self, f: view[Unit], n: usize, imported: usize, name: view[]u8, call: bool, errors: edit[Diagnostics]) {
+        k := f.ast.kind(n)
+        site := Ref { file: self.file, node: n }
+        id := 0usize
+        if imported != 0usize {
+            target := imported - 1usize
+            id = self.global(target, name)
+            if id != 0usize && !self.modules.get(target).standard && (name[0usize] < 65u8 || name[0usize] > 90u8) {
+                f.error(n, "NAME_PRIVATE", name, errors)
+                return
+            }
+        } else {
+            if k != syntax.N_CAPREF { id = self.local(f, name, k == syntax.N_TNAME) }
+            if id == 0usize && k != syntax.N_MOVE && k != syntax.N_DROP {
+                id = self.global(f.mid, name)
+                if id == 0usize { id = self.global(0usize, name) }
+                if k == syntax.N_IDENT {
+                    if call && id == 0usize && builtin(name, k) { return }
+                    // A struct name is a type, not a callable. In call
+                    // position a variant can share it (e.g. Shape.Box).
+                    if id == 0usize || (call && self.decls.as_view()[id - 1usize].kind == syntax.N_STRUCT) {
+                        if !call && self.imported(f.mid, name) != 0usize { return }
+                        // Both the current module and the prelude contribute
+                        // variants. Leave collisions for expected-type lookup.
+                        if map_has(self.modules.get(f.mid).variants, name) {
+                            if f.mid != 0usize && map_has(self.modules.get(0usize).variants, name) { return }
+                            id = lookup(self.modules.get(f.mid).variants, name)
+                            if id == 0usize { return }
+                        } else {
+                            id = lookup(self.modules.get(0usize).variants, name)
+                        }
+                    }
+                }
+            }
+        }
+        if id != 0usize {
+            dk := self.decls.as_view()[id - 1usize].kind
+            if k == syntax.N_TNAME && !type_kind(dk) { id = 0usize }
+            if k == syntax.N_CAPREF && dk != syntax.N_CAP { id = 0usize }
+        }
+        if id == 0usize {
+            f.error(n, "NAME_UNRESOLVED", name, errors)
+            if k == syntax.N_IDENT && imported == 0usize { self.name_fix(f, n, name, errors) }
+        } else {
+            self.bind(site, id)
+        }
+    }
+
+    // In impl Box[T], a bare argument which names no type introduces
+    // an owner type parameter. Explicit impl parameters take precedence.
+    func owner_params(edit self, f: view[Unit], target: usize) {
+        if f.ast.kind(target) != syntax.N_TNAME { return }
+        args := f.ast.child(target, 0usize)
+        i := 0usize
+        while i < f.ast.child_count(args) {
+            n := f.ast.child(args, i)
+            i = i + 1usize
+            if f.ast.kind(n) == syntax.N_TNAME && len(f.ast.second(n)) == 0usize && f.ast.child_count(f.ast.child(n, 0usize)) == 0usize {
+                if self.local(f, f.ast.spelling(n), true) == 0usize && self.global(f.mid, f.ast.spelling(n)) == 0usize && self.global(0usize, f.ast.spelling(n)) == 0usize {
+                    id := self.add(Ref { file: self.file, node: n }, syntax.N_TP, false)
+                    self.locals.push(id)
+                }
+            }
+        }
+    }
+
+    // Where clauses reuse type parameter syntax, but name an existing
+    // parameter of this function or its owner.
+    func where_names(edit self, f: view[Unit], list: usize, errors: edit[Diagnostics]) {
+        i := 0usize
+        while i < f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            id := self.local(f, f.ast.spelling(n), true)
+            if id == 0usize {
+                f.error(n, "NAME_UNRESOLVED", f.ast.spelling(n), errors)
+            } else {
+                self.bind(Ref { file: self.file, node: n }, id)
+            }
+            i = i + 1usize
+        }
+    }
+
+    // Dispatch through an interface promises an unconditional method.
+    // Reject extra requirements before trying to bind their names.
+    func walk_interface_methods(edit self, f: view[Unit], methods: usize, scope: usize, errors: edit[Diagnostics]) {
+        for i in 0usize..f.ast.child_count(methods) {
+            method := f.ast.child(methods, i)
+            clauses := f.ast.child(method, 4usize)
+            needs_list := f.ast.child(method, 8usize)
+            if f.ast.child_count(clauses) != 0usize {
+                f.error(f.ast.child(clauses, 0usize), "TYPE_MISMATCH", "interface method cannot add a bound", errors)
+            }
+            if f.ast.child_count(needs_list) != 0usize {
+                f.error(f.ast.child(needs_list, 0usize), "TYPE_MISMATCH", "interface method cannot require capabilities", errors)
+            }
+            if f.ast.child_count(clauses) == 0usize && f.ast.child_count(needs_list) == 0usize {
+                self.walk(f, method, scope, errors)
+            }
+        }
+    }
+
+    func walk(edit self, f: view[Unit], n: usize, scope: usize, errors: edit[Diagnostics]) {
+        if n == 0usize { return }
+        k := f.ast.kind(n)
+        a := f.ast.child(n, 0usize)
+        b := f.ast.child(n, 1usize)
+        mark := self.locals.len()
+        inner := scope
+        walk_children := true
+        if k == syntax.N_FUNC || k == syntax.N_CLOSURE || k == syntax.N_IMPL || k == syntax.N_BLOCK || k == syntax.N_DESTRUCTOR || type_kind(k) {
+            inner = mark
+        }
+        if k == syntax.N_FUNC {
+            self.declare_list(f, b, mark, errors)
+            self.where_names(f, f.ast.child(n, 4usize), errors)
+            self.declare_list(f, f.ast.child(n, 2usize), mark, errors)
+            self.declare_list(f, f.ast.child(n, 8usize), mark, errors)
+        } else if k == syntax.N_IMPL || k == syntax.N_STRUCT || k == syntax.N_UNION || k == syntax.N_INTERFACE || k == syntax.N_CLOSURE {
+            self.declare_list(f, a, mark, errors)
+            if k == syntax.N_IMPL { self.owner_params(f, f.ast.child(n, 2usize)) }
+            if k == syntax.N_INTERFACE {
+                id := self.add(Ref { file: self.file, node: n }, k, false)
+                self.locals.push(id)
+            }
+        } else if k == syntax.N_TP {
+            // Marker names are intrinsic in a constraint list only.
+            j := 0usize
+            while j < f.ast.child_count(a) {
+                bound := f.ast.child(a, j)
+                if len(f.ast.second(bound)) == 0usize && builtin(f.ast.spelling(bound), syntax.N_TNAME) {
+                    self.walk(f, f.ast.child(bound, 0usize), scope, errors)
+                } else {
+                    self.walk(f, bound, scope, errors)
+                }
+                j = j + 1usize
+            }
+            return
+        } else if k == syntax.N_CALL && f.ast.kind(a) == syntax.N_IDENT {
+            self.resolve_text(f, a, 0usize, f.ast.spelling(a), true, errors)
+            self.walk(f, b, scope, errors)
+            return
+        } else if k == syntax.N_INDEX {
+            self.walk(f, a, scope, errors)
+            j := 0usize
+            while j < f.ast.child_count(b) {
+                arg := f.ast.child(b, j)
+                if f.ast.kind(arg) != syntax.N_IDENT || !f.ast.primitive_name(arg) {
+                    self.walk(f, arg, scope, errors)
+                }
+                j = j + 1usize
+            }
+            return
+        } else if k == syntax.N_DESTRUCTOR {
+            self.declare(f, n, false, mark, errors)
+        } else if k == syntax.N_PROVIDE {
+            walk_children = false
+            // Evaluate every provider in the outer scope before exposing
+            // any of the capability names to the body.
+            self.walk(f, a, scope, errors)
+            j := 0usize
+            while j < f.ast.child_count(a) {
+                binding := f.ast.child(a, j)
+                // Duplicate providers are checked by capability declaration ID,
+                // so two imports may provide distinct namesakes together.
+                name := f.ast.child(binding, 0usize)
+                id := self.add(Ref { file: self.file, node: name }, syntax.N_PBIND, false)
+                self.locals.push(id)
+                j = j + 1usize
+            }
+            self.walk(f, b, mark, errors)
+        } else if k == syntax.N_FOR {
+            walk_children = false
+            self.walk(f, a, scope, errors)
+            self.declare(f, n, false, mark, errors)
+            self.declare(f, n, true, mark, errors)
+            self.walk(f, b, mark, errors)
+        } else if k == syntax.N_ARM || k == syntax.N_WITH {
+            walk_children = false
+            if k == syntax.N_ARM {
+                self.walk(f, a, scope, errors)
+                self.declare_list(f, b, mark, errors)
+            } else {
+                self.walk(f, b, scope, errors)
+                self.declare_list(f, a, mark, errors)
+            }
+            self.walk(f, f.ast.child(n, 2usize), mark, errors)
+        } else if k == syntax.N_FIELDX && f.ast.kind(a) == syntax.N_IDENT {
+            target := self.imported(f.mid, f.ast.spelling(a))
+            if target != 0usize && self.local(f, f.ast.spelling(a), false) == 0usize {
+                self.resolve_name(f, n, target, errors)
+                return
+            }
+        } else if k == syntax.N_TNAME || k == syntax.N_CAPREF {
+            target := self.imported(f.mid, f.ast.second(n))
+            if target == 0usize && len(f.ast.second(n)) != 0usize {
+                f.error(n, "NAME_UNRESOLVED", f.ast.second(n), errors)
+                return
+            }
+            self.resolve_name(f, n, target, errors)
+        } else if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP {
+            self.resolve_name(f, n, 0usize, errors)
+        }
+        if walk_children {
+            i := 0usize
+            while i < f.ast.child_count(n) {
+                child := f.ast.child(n, i)
+                if (k == syntax.N_INTERFACE && i == 1usize) || (k == syntax.N_IMPL && b != 0usize && i == 3usize) {
+                    self.walk_interface_methods(f, child, inner, errors)
+                } else {
+                    self.walk(f, child, inner, errors)
+                }
+                i = i + 1usize
+            }
+        }
+        if k == syntax.N_VAR || k == syntax.N_SHORT {
+            self.declare(f, n, false, scope, errors)
+            return
+        }
+        // Statement lists carry new declarations forward to later siblings.
+        if k != syntax.N_LIST {
+            while self.locals.len() > mark { prev := self.locals.pop() }
+        }
+    }
+}

@@ -1,0 +1,179 @@
+module resolve
+import "std/io"
+import "std/str"
+import "std/json"
+
+const EMIT_IR: usize = 1usize
+const EMIT_LLVM: usize = 2usize
+const EMIT_TESTS: usize = 3usize
+const CHECK_ONLY: usize = 4usize
+const SHOW_EFFECTS: usize = 5usize
+
+func Run(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
+    cwd := io.current_dir()?
+    cfg := new_driver(args.get(1usize).as_view())
+    if !parse_flags(args, cwd.as_view(), cfg) {
+        if cfg.flag_error.len() != 0usize {
+            return problem(cfg, "", "CLI_INVALID_FLAGS", cfg.flag_error.as_view(), 2i32)
+        }
+        msg := str.String.from("invalid options for ")
+        msg.push_str(args.get(1usize).as_view())
+        if !cfg.machine { msg.push_str("\nusage: kern-front COMMAND [OPTIONS] [FILE...]") }
+        return problem(cfg, "", "CLI_INVALID_FLAGS", msg.as_view(), 2i32)
+    }
+    match project(args, cwd.as_view(), cfg) {
+        Ok(code) => return Ok(code)
+        Err(e) => {
+            if !cfg.machine { return Err(e) }
+            return problem(cfg, "", "INTERNAL", "project I/O failure", 3i32)
+        }
+    }
+}
+
+func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Result[i32, io.IoErr] {
+    if str.equal(args.get(1usize).as_view(), "format") { return run_edit(cfg, cwd, "format") }
+    if cfg.native {
+        if cfg.home.len() == 0usize { cfg.home = compiler_home(args.get(0usize).as_view()) }
+        if cfg.home.len() == 0usize && ((!cfg.check && cfg.emit != SHOW_EFFECTS) || cfg.std.len() == 0usize) {
+            return problem(cfg, "", "CLI_INVALID_FLAGS", "set KERN_ROOT or pass --root DIR for this compiler location", 2i32)
+        }
+        if cfg.std.len() == 0usize {
+            dir := io.join(cfg.home.as_view(), "std")
+            cfg.std = str.String.from(dir.as_view())
+        }
+    } else if cfg.std.len() == 0usize { cfg.std = str.String.from("std") }
+    if str.equal(args.get(1usize).as_view(), "apply-structured-edit") { return run_edit(cfg, cwd, "apply-structured-edit") }
+    if cfg.dev { return run_dev(cfg, cwd) }
+    first := str.String.new()
+    if cfg.files.len() != 0usize { first.push_str(cfg.files.get(0usize).as_view()) }
+    root := root_dir(cwd, first.as_view())
+    m := io.join(root.as_view(), "kern.mod")
+    entries := Vec[str.String].new()
+    defaults := Defaults { stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+    if regular(m.as_view()) {
+        data := io.read_file(m.as_view())?
+        valid := false
+        match json.parse(data.as_view()) {
+            Ok(v) => { valid = manifest(v, root.as_view(), entries, defaults, cfg.native, cfg.emit == SHOW_EFFECTS) }
+            Err(e) => {}
+        }
+        if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
+            return problem(cfg, "kern.mod", "PROJECT_INVALID", "invalid or unsupported manifest or missing entry", 1i32)
+        }
+    } else if cfg.files.len() == 0usize {
+        return problem(cfg, "", "PROJECT_NOT_FOUND", "no kern.mod or named files", 1i32)
+    }
+    if cfg.files.len() != 0usize { entries = replace(cfg.files, Vec[str.String].new()) }
+    if cfg.output.len() == 0usize && cfg.build { cfg.output = replace(defaults.output, str.String.new()) }
+    if cfg.build && cfg.output.len() == 0usize {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "build needs -o FILE or a manifest output", 2i32)
+    }
+    if cfg.build && (cfg.output.equals(cfg.llvm.as_view()) || cfg.output.equals(m.as_view()) || cfg.llvm.equals(m.as_view())) {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "output paths must be distinct from each other and kern.mod", 2i32)
+    }
+    if cfg.target.len() == 0usize { cfg.target = replace(defaults.target, str.String.new()) }
+    if cfg.stack == 0u64 { cfg.stack = defaults.stack }
+    if cfg.opt == 0usize { cfg.opt = defaults.opt }
+    if cfg.hooks && (cfg.opt == RELEASE_BUILD || (cfg.test && cfg.opt == 0usize)) {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "--test-hooks requires --opt=debug", 2i32)
+    }
+    if cfg.test {
+        match run_suite(cfg, root.as_view(), entries) {
+            Ok(code) => return Ok(code)
+            Err(e) => return problem(cfg, "", "INTERNAL", "could not build or execute native tests", 3i32)
+        }
+    }
+    tests := Vec[TestSpec].new()
+    return compile(cfg, root.as_view(), entries, cfg.opt == RELEASE_BUILD, tests)
+}
+
+func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], release: bool, tests: edit[Vec[TestSpec]]) -> Result[i32, io.IoErr] {
+    emit := cfg.emit
+    g := new_graph()
+    g.release = release
+    g.supervised = cfg.test
+    g.enforce_budgets = cfg.check || cfg.build
+    g.stack_bytes = cfg.stack
+    g.trim_prefix = str.String.from(cfg.trim_prefix.as_view())
+    errors := new_diagnostics()
+    load(g, root, cfg.std.as_view(), entries, emit == EMIT_TESTS || cfg.check, errors)
+    if cfg.build {
+        for source in g.files.as_view() {
+            if output_conflict(cfg, source.path.as_view()) {
+                return problem(cfg, "", "CLI_INVALID_FLAGS", "output would replace a source file", 2i32)
+            }
+        }
+        for i in 0usize..cfg.companions.len() {
+            if output_conflict(cfg, cfg.companions.get(i).as_view()) {
+                return problem(cfg, "", "CLI_INVALID_FLAGS", "output would replace a C source file", 2i32)
+            }
+        }
+    }
+    report := str.String.new()
+    if errors.len() == 0usize {
+        idx := resolve_graph(g, errors)
+        if emit == 0usize && !cfg.check {
+            fid := 0usize
+            for f in g.files.as_view() {
+                report.push_str("file ")
+                report.push_u64(u64(fid))
+                fid = fid + 1usize
+                report.push_str(" module ")
+                report.push_u64(u64(f.mid))
+                report.push(32u8)
+                report.push_str(f.ast.module_name())
+                report.push(32u8)
+                report.push_str(f.path.as_view())
+                report.push(10u8)
+            }
+            report.push_str("declarations=")
+            report.push_u64(u64(idx.decls.len()))
+            report.push_str(" bindings=")
+            report.push_u64(u64(idx.bindings.len()))
+            report.push(10u8)
+            if cfg.bindings { dump_bindings(g, idx, report) }
+        }
+        if (cfg.types || cfg.check || emit != 0usize) && errors.len() == 0usize {
+            if cfg.check { emit = CHECK_ONLY }
+            check_types(g, idx, cfg.show, emit, report, tests, cfg.filter, errors)
+        }
+    }
+    if emit == EMIT_TESTS && errors.len() == 0usize && tests.len() == 0usize {
+        if cfg.test { return Ok(0i32) }
+        errors.add("", 0usize, 0usize, "IR_TEST", "no test functions found")
+    }
+    if cfg.machine && (errors.len() != 0usize || cfg.check) { return respond(cfg, errors, g.sources) }
+    if errors.len() != 0usize {
+        msg := str.String.new()
+        errors.text(msg)
+        io.write_stderr(msg.as_view())?
+        return Ok(1i32)
+    }
+    if cfg.check { return Ok(0i32) }
+    if emit == SHOW_EFFECTS { return report_effects(cfg, report.as_view()) }
+    if cfg.native { return link_and_run(cfg, report.as_view(), release) }
+    io.write_stdout(report.as_view())?
+    return Ok(0i32)
+}
+
+func dump_bindings(g: view[Graph], idx: view[Index], report: edit[str.String]) {
+    for b in idx.bindings.as_view() {
+        d := idx.decls.as_view()[b.id - 1usize]
+        with f := g.files.get(b.use_site.file) {
+            n := b.use_site.node
+            position(f.path.as_view(), f.ast.start(n), f.ast.end(n), report)
+            report.push(32u8)
+            report.push_str(f.ast.spelling(n))
+        }
+        report.push_str(" -> ")
+        with target := g.files.get(d.at.file) {
+            n := d.at.node
+            if d.second {
+                position(target.path.as_view(), target.ast.second_start(n), target.ast.second_end(n), report)
+            } else {
+                position(target.path.as_view(), target.ast.name_start(n), target.ast.name_end(n), report)
+            }
+        }
+        report.push(10u8)
+    }
+}

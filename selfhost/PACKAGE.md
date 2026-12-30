@@ -1,0 +1,53 @@
+# Kern native compiler kit
+
+This development build contains a hosted Kern compiler, its source,
+standard library, C runtime and native test runner. Use it on the same
+operating system and architecture as the package. You need Clang, a
+linker and system headers. Go is unnecessary.
+
+Verify the archive against a digest from a trusted source before extracting
+it into an empty directory. A checksum bundled with an untrusted download
+cannot establish its origin. Keep the archive for recovery.
+
+## Try it
+
+From the extracted directory, run these commands in a fresh shell.
+
+```sh
+unset KERN_ROOT KERN_FRONT KERN_FRONT_SHA256
+export PATH="$PWD/bin:$PATH"
+kern check selfhost/main.kern
+kern run examples/selfhost_ir/main.kern
+kern test --human examples/testing/app.kern
+(cd examples/properties && kern test --human --cases=8 --seed=0)
+```
+
+Expect `sum = 50`, four passing stack project tests and eight passing
+byte-packing trials. Add `--capture` to keep minimized failures under
+`kern.regressions/` in your project. Capture needs `shasum` and a filesystem
+that supports hard links. Both compilers read these saved inputs.
+
+Keep the directory together.
+The relative link in `bin` lets you move it and add its new location to
+`PATH`. The compiler locates the standard library and runtime beside its
+own executable. Use `--root DIR` to choose a different support tree.
+
+## Rebuild
+
+```sh
+scripts/selfhost-rebuild.sh
+kern test --human selfhost/main.kern
+scripts/selfhost-recovery.sh
+```
+
+The script checks the archived seed against `dist/bootstrap/seed.sha256`
+before use. It builds two generations, compares their LLVM and runs the
+compiler tests before replacing `dist/bootstrap/kern-self`. The original
+`kern-seed` stays in place. Rebuilds use `--trim-paths` to keep the
+working directory out of compiler trap locations. To make a new kit from
+the working compiler and sources, run `scripts/selfhost-package.sh`.
+
+The native driver supports hosted `check`, `show-effects`, `build`, `run`
+and `test`. The Go toolchain still provides additional commands, guided
+fuzzing, deterministic scheduling, the interpreter and freestanding targets. This kit is a development
+snapshot and does not replace the official distribution.

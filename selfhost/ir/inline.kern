@@ -1,0 +1,282 @@
+// Inline small direct calls on validated release IR. A leaf has no calls
+// left. Expanding leaves in rounds handles helper chains without copying
+// recursive components, or relying on declaration order.
+module ir
+import "std/str"
+
+const InlineSize: usize = 64usize
+const InlineGrowth: usize = 512usize
+const InlineFanout: usize = 4096usize
+
+// Which of x, y, z name instruction results? All other fields (including
+// slot, function and label IDs, argument-list offsets and orderings) keep
+// their meaning when the caller's instructions move. Zero is the sentinel
+// for an omitted operand and always maps to zero.
+func result_fields(op: usize) -> usize {
+    if op == ArrayClone || op == Store || op == InitOut || op == OutReady { return 2usize }
+    if op == Slice || op == StoreLE || op == StoreBE || op == SimdShuffle ||
+        (op >= VecLen && op <= VecResize) || (op >= PtrFromAddr && op <= PtrInit) ||
+        (op >= AtomicNew && op <= NotifyAll) { return 7usize }
+    if (op >= Add && op <= Ge) || (op >= BitAnd && op <= Rem) ||
+        op == IndexPtr || op == Write || op == Exchange || op == Wrapping || op == Optional ||
+        op == Saturating || op == VecRemovePrefix || op == LoadLE || op == LoadBE ||
+        op == BoxBuild || op == Swap || (op >= SimdAdd && op < SimdShuffle) { return 3usize }
+    if op == Print || op == Widen || op == AccessPart || op == FieldPtr || op == BoxPtr || op == Read ||
+        op == BoxNew || op == Unbox || op == Length || op == PrintBytes || op == Narrow ||
+        op == Truncate || op == Tag || op == PayloadPtr || op == CountBits || op == VecPop ||
+        op == FloatNeg || op == ToFloat || indirect_call(op) || (op >= SysAlloc && op <= SysFree) ||
+        op == Sqrt || op == FromFloat || op == SimdReduce || op == Spawn || op == WorkerJoin ||
+        op == DeferAccess || op == Branch || op == Return { return 1usize }
+    if op == Label || op == Literal || op == Load || op == Call || op == Text || op == Newline ||
+        op == Construct || op == Zero || op == SlotAddr || op == Move || op == Drop || op == DropField || op == Bytes ||
+        op == CallAddr || op == TableAddr || op == VecNew || op == Variant || op == Unpack ||
+        op == HostCall || op == Decimal || op == OutAddr || op == FunctionRef || op == SizeOf ||
+        op == AlignOf || op == PtrNull || op == SysNew || op == NewScope || op == MakeClosure ||
+        op == InlineAsm || op == TestInput || op == RunTest || op == Jump || op == Trap { return 0usize }
+    return 8usize
+}
+
+func renumber(s: Step, ids: view[]usize) -> Step {
+    step := s
+    mask := result_fields(s.op)
+    if (mask & 1usize) != 0usize { step.x = ids[s.x] }
+    if (mask & 2usize) != 0usize { step.y = ids[s.y] }
+    if (mask & 4usize) != 0usize { step.z = ids[s.z] }
+    return step
+}
+
+impl Function {
+    func ordered(view self) -> bool {
+        for i in 0usize..self.code.len() {
+            s := self.code.as_view()[i]
+            mask := result_fields(s.op)
+            if mask == 8usize || ((mask & 1usize) != 0usize && s.x >= i) ||
+                ((mask & 2usize) != 0usize && s.y >= i) || ((mask & 4usize) != 0usize && s.z >= i) { return false }
+            if s.op == Call {
+                for j in 0usize..s.z { if self.Args.as_view()[s.y + j] >= i { return false } }
+            }
+        }
+        for id in self.Args.as_view() { if id >= self.code.len() { return false } }
+        return true
+    }
+
+    // Leave ownership, outputs and lifetime-sensitive returns at the
+    // original call boundary. Value parameters are immutable snapshots.
+    // An address parameter, in contrast, must be read at the point of use.
+    func leaf(view self, layouts: view[Vec[Layout]], sites: usize) -> bool {
+        if self.Imported || self.CName.len() != 0usize || self.ClosureType != Void ||
+            self.ReturnsAddress || self.Result >= Aggregate || self.code.len() > InlineSize ||
+            !self.ordered() { return false }
+        // Multiple copies should have a chance to expose a caller's
+        // length guard. Replicating vector-backed accessors mostly
+        // duplicates checks on freshly loaded, unrelated lengths.
+        exposes_length := false
+        for i in 0usize..self.params {
+            ty := self.Slots.as_view()[i].ty
+            if sequence(layouts, ty) || (ty >= Aggregate && layouts.get(ty - Aggregate).Kind == Fixed) {
+                exposes_length = true
+            }
+        }
+        if sites > 1usize && !exposes_length && self.code.len() > 6usize { return false }
+        for slot in self.Slots.as_view() {
+            if slot.Output || closure_type(layouts, slot.ty) || (!slot.Borrowed && Owns(layouts, slot.ty)) { return false }
+        }
+        returns := false
+        for i in 1usize..self.code.len() {
+            s := self.code.as_view()[i]
+            op := s.op
+            if sites > 1usize && (op == VecView || (!exposes_length && bounds_check(op))) { return false }
+            if op == Return { returns = true; continue }
+            if op == Jump {
+                if self.labels.as_view()[s.x] <= i { return false }
+                continue
+            }
+            if op == Branch {
+                if self.labels.as_view()[s.y] <= i || self.labels.as_view()[s.z] <= i { return false }
+                continue
+            }
+            if op == Store && s.x < self.params { return false }
+            if op == SlotAddr && s.x < self.params && !self.Slots.as_view()[s.x].Borrowed { return false }
+            if op == Label || op == Literal || op == Load || op == Store || op == Trap ||
+                op == Print || op == PrintBytes || op == Newline || op == Text || op == Decimal ||
+                op == Bytes || (op >= Widen && op <= Ge) || op == Zero ||
+                (op >= SlotAddr && op <= Write) || op == Slice || op == Length || op == TableAddr ||
+                (op >= BitAnd && op <= Truncate) || op == Wrapping || op == Saturating ||
+                op == CountBits || (op >= LoadLE && op <= StoreBE) || op == FloatNeg ||
+                op == ToFloat || op == Sqrt || op == FromFloat || op == SizeOf || op == AlignOf ||
+                op == VecLen || op == VecCap || op == VecView || op == Tag { continue }
+            return false
+        }
+        return returns
+    }
+
+    func expand(edit self, callee: view[Function], call: Step, caller_ids: view[]usize) -> usize {
+        ids := Vec[usize].new()
+        self.SourceEffects = self.SourceEffects | callee.SourceEffects
+        ids.push(0usize)
+        slots := self.Slots.len()
+        for i in callee.params..callee.Slots.len() {
+            self.slot(0usize, callee.Slots.as_view()[i].ty)
+        }
+        // Entry merges with the caller. Each other block gets a fresh
+        // label. Multiple exits write a result and jump to a common tail.
+        labels := self.labels.len() - 1usize
+        tail := 0usize
+        result := 0usize
+        if callee.labels.len() > 1usize {
+            for i in 1usize..callee.labels.len() { self.label() }
+            tail = self.label()
+            if call.ty != Void { result = self.slot(0usize, call.ty) }
+        }
+        for i in 1usize..callee.code.len() {
+            s := renumber(callee.code.as_view()[i], ids.as_view())
+            if s.origin == 0usize { s.origin = callee.File + 1usize }
+            if s.op == Return {
+                if tail == 0usize { return s.x }
+                if call.ty != Void { self.effect(Store, result, s.x, 0usize, call.at) }
+                self.effect(Jump, tail, 0usize, 0usize, call.at)
+                ids.push(0usize)
+                continue
+            }
+            if s.op == Label {
+                s.x = labels + s.x
+                with at := self.labels.at(s.x) { at = self.code.len() }
+            }
+            if s.op == Jump { s.x = labels + s.x }
+            if s.op == Branch { s.y = labels + s.y; s.z = labels + s.z }
+            if s.op == Load || s.op == Store || s.op == SlotAddr {
+                if s.x < callee.params {
+                    arg := caller_ids[self.Args.as_view()[call.y + s.x]]
+                    if s.op == SlotAddr || !callee.Slots.as_view()[s.x].Borrowed {
+                        ids.push(arg)
+                        continue
+                    }
+                    s.op = Read
+                    s.x = arg
+                } else { s.x = slots + (s.x - callee.params) }
+            }
+            if s.op == Text || s.op == Decimal || s.op == Bytes {
+                self.Strings.push(str.String.from(callee.Strings.get(s.x).as_view()))
+                s.x = self.Strings.len() - 1usize
+            }
+            ids.push(self.emit(s))
+        }
+        self.start(tail, call.at)
+        if call.ty == Void { return 0usize }
+        return self.emit(Op(Load, call.ty, result, 0usize, 0usize, call.at))
+    }
+
+    func expand_calls(edit self, funcs: view[Vec[Function]], leaves: view[]bool, growth: edit[usize]) -> bool {
+        old := replace(self.code, Vec[Step].new())
+        ids := Vec[usize].new()
+        changed := false
+        for s in old.as_view() {
+            if s.op == Call && leaves[s.x] {
+                with target := funcs.get(s.x) {
+                    cost := target.code.len() * 2usize
+                    if growth + cost <= InlineGrowth {
+                        ids.push(self.expand(target, s, ids.as_view()))
+                        growth = growth + cost
+                        changed = true
+                        continue
+                    }
+                }
+            }
+            if s.op == Label { with at := self.labels.at(s.x) { at = self.code.len() } }
+            ids.push(self.emit(renumber(s, ids.as_view())))
+        }
+        for i in 0usize..self.Args.len() {
+            with arg := self.Args.at(i) { arg = ids.as_view()[arg] }
+        }
+        return changed
+    }
+}
+
+impl Program {
+    func inline_calls(edit self, libraries: view[]bool, has_entry: bool) -> bool {
+        n := self.Funcs.len()
+        sites := Vec[usize].new()
+        sites.resize(n, 0usize)
+        growth := Vec[usize].new()
+        growth.resize(n, 0usize)
+        for fn in self.Funcs.as_view() {
+            for s in fn.code.as_view() {
+                if s.op == Call { with count := sites.at(s.x) { count = count + 1usize } }
+            }
+        }
+        changed := false
+        for round in 0usize..8usize {
+            leaves := Vec[bool].new()
+            for i in 0usize..n {
+                with fn := self.Funcs.get(i) {
+                    count := sites.as_view()[i]
+                    leaves.push(count > 0usize && !libraries[fn.File] && (!has_entry || i != self.Entry) &&
+                        !fn.Root && fn.code.len() * count <= InlineFanout && fn.leaf(self.Layouts, count))
+                }
+            }
+            progress := false
+            for i in 0usize..n {
+                found := false
+                with fn := self.Funcs.get(i) {
+                    for s in fn.code.as_view() {
+                        if s.op == Call && leaves.as_view()[s.x] { found = true; break }
+                    }
+                    if !found || !fn.ordered() { continue }
+                }
+                // Detach the caller while reading the other functions.
+                caller := NewFunction(str.String.new(), 0usize, Void, 0usize)
+                with slot := self.Funcs.at(i) { caller = replace(slot, NewFunction(str.String.new(), 0usize, Void, 0usize)) }
+                with cost := growth.at(i) {
+                    if caller.expand_calls(self.Funcs, leaves.as_view(), cost) { progress = true }
+                }
+                with slot := self.Funcs.at(i) { slot = caller }
+            }
+            if !progress { break }
+            changed = true
+        }
+        // Walk the remaining call graph after expansion. A dead wrapper
+        // must not keep its private callees in the budget inventory.
+        // Keep indices stable for layout hooks and function values.
+        live := Vec[bool].new()
+        live.resize(n, false)
+        queue := Vec[usize].new()
+        if has_entry { keep_function(live, queue, self.Entry) }
+        for i in 0usize..n {
+            with fn := self.Funcs.get(i) {
+                if fn.Root || libraries[fn.File] || fn.Imported || fn.CName.len() != 0usize || fn.ClosureType != Void {
+                    keep_function(live, queue, i)
+                }
+            }
+        }
+        for layout in self.Layouts.as_view() {
+            if layout.Destructor != 0usize { keep_function(live, queue, layout.Destructor - 1usize) }
+        }
+        next := 0usize
+        while next < queue.len() {
+            id := queue.as_view()[next]
+            next = next + 1usize
+            for s in self.Funcs.get(id).code.as_view() {
+                if function_reference(s.op) { keep_function(live, queue, s.x) }
+            }
+        }
+        for i in 0usize..n {
+            with fn := self.Funcs.at(i) {
+                fn.Omitted = !live.as_view()[i]
+                if fn.Omitted { changed = true }
+            }
+        }
+        return changed
+    }
+}
+
+func keep_function(live: edit[Vec[bool]], queue: edit[Vec[usize]], id: usize) {
+    with bit := live.at(id) {
+        if bit { return }
+        bit = true
+    }
+    queue.push(id)
+}
+
+func function_reference(op: usize) -> bool {
+    return op == ArrayClone || op == Call || op == CallAddr || op == MakeClosure || op == FunctionRef || op == RunTest
+}

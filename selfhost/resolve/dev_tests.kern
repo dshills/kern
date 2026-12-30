@@ -1,0 +1,133 @@
+module resolve
+import "std/str"
+import "std/io"
+
+func dev_directory(dir: view[]u8, saved: bool, key: edit[str.String]) -> bool {
+    match io.list_dir(dir) {
+        Err(e) => return false
+        Ok(names) => {
+            for name in names.as_view() {
+                if saved && !str.ends_with(name.as_view(), ".json") { continue }
+                if !saved && !str.ends_with(name.as_view(), ".c") && !str.ends_with(name.as_view(), ".h") { continue }
+                dev_part(key, name.as_view())
+                file := io.join(dir, name.as_view())
+                if saved {
+                    match io.symlink_metadata(file.as_view()) {
+                        Ok(info) => { match info.kind { RegularFile => {}; _ => { key.push_str("invalid"); continue } } }
+                        Err(e) => return false
+                    }
+                }
+                match io.read_file(file.as_view()) {
+                    Ok(data) => dev_part(key, data.as_view())
+                    Err(e) => return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+// The executable lives in memory between requests. Never trust an old
+// output path, and never cache test outcomes or a regression inventory.
+func dev_runtime(cfg: view[Driver], testing: bool, key: edit[str.String]) -> bool {
+    dir := io.join(cfg.home.as_view(), "runtime/hosted/src")
+    if !dev_directory(dir.as_view(), false, key) { return false }
+    if !testing { return true }
+    helper := io.join(cfg.home.as_view(), "selfhost/test_runner.c")
+    match io.read_file(helper.as_view()) {
+        Ok(data) => dev_part(key, data.as_view())
+        Err(e) => return false
+    }
+    return true
+}
+
+impl DevSession {
+    func execute(edit self, cfg: edit[Driver], c: edit[DevCycle], same: bool) -> Result[(), io.IoErr] {
+        tests := Vec[TestSpec].new()
+        llvm := str.String.new()
+        testing := c.action.equals("test")
+        application := c.action.equals("build") || c.action.equals("run")
+        if c.action.equals("build") && !valid_dev_output(cfg, c.graph) {
+            c.errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", "choose a binary output distinct from source and manifest files")
+            return Ok(())
+        }
+        if testing || application {
+            if testing { cfg.emit = EMIT_TESTS } else { cfg.emit = EMIT_LLVM }
+            key := str.String.new()
+            cacheable := dev_runtime(cfg, testing, key)
+            c.cached = same && cacheable && self.binary.len() != 0usize && self.runtime.equals(key.as_view())
+            if !c.cached {
+                self.binary.clear()
+                self.runtime = replace(key, str.String.new())
+                if same { c.modules = 0usize; c.inventory(false, false) }
+            }
+        }
+        if c.cached {
+            if testing { discover_tests(c.graph, false, tests, cfg.filter, c.errors) }
+        } else if !same || testing || application {
+            idx := resolve_graph(c.graph, c.errors)
+            if c.errors.len() == 0usize {
+                emit := CHECK_ONLY
+                if testing || application { emit = cfg.emit }
+                check_types(c.graph, idx, false, emit, llvm, tests, cfg.filter, c.errors)
+            }
+        }
+        self.valid = c.errors.len() == 0usize
+        if !self.valid || (!testing && !application) { return Ok(()) }
+        if testing { prepare_suite(cfg, c.root.as_view(), tests, c.errors) }
+        if c.errors.len() != 0usize { return Ok(()) }
+        dir := io.make_temp_dir("kern-dev-")?
+        binary := io.join(dir.as_view(), "suite")
+        input := io.join(dir.as_view(), "suite.ll")
+        cfg.output = str.String.from(binary.as_view())
+        result := self.execute_binary(cfg, c, tests, llvm.as_view(), input.as_view(), binary.as_view())
+        discard_file(input.as_view())
+        discard_file(binary.as_view())
+        discard_probes(binary.as_view(), tests)
+        io.remove_dir(dir.as_view())?
+        if cfg.stdio && !cfg.capture && c.status == 1i32 {
+            self.failure_root = str.String.from(c.root.as_view())
+            while tests.len() > 0usize {
+                match tests.pop() {
+                    Some(test) => {
+                        if test.property.failed && test.property.regression.len() == 0usize {
+                            self.failed.push(test)
+                        } else { drop(test) }
+                    }
+                    None => break
+                }
+            }
+        }
+        return result
+    }
+
+    func execute_binary(edit self, cfg: view[Driver], c: edit[DevCycle], tests: edit[Vec[TestSpec]],
+                   llvm: view[]u8, input: view[]u8, binary: view[]u8) -> Result[(), io.IoErr] {
+        testing := c.action.equals("test")
+        if !testing || tests.len() != 0usize {
+            if c.cached {
+                io.write_file(binary, self.binary.as_view())?
+                io.set_mode(binary, 448u32)?
+            } else {
+                io.write_file(input, llvm)?
+                linked := false
+                match link_native(cfg, c.graph.release, input, binary) {
+                    Ok(code) => linked = code == 0i32
+                    Err(e) => {}
+                }
+                if !linked {
+                    c.errors.add("", 0usize, 0usize, "BUILD_LINK", "could not link native program")
+                    return Ok(())
+                }
+                key := str.String.new()
+                if dev_runtime(cfg, testing, key) && self.runtime.equals(key.as_view()) {
+                    self.binary = io.read_file(binary)?
+                }
+            }
+        }
+        if !testing { return self.application(cfg, c, binary) }
+        rows := observe_suite(cfg, c.root.as_view(), binary, binary, tests, c.errors)?
+        c.test_report(cfg, tests, rows)
+        return Ok(())
+    }
+}

@@ -1,0 +1,135 @@
+module resolve
+import "ir"
+import "std/str"
+
+const NoCosts: usize = 0usize
+const ProgramCosts: usize = 1usize
+const TestCosts: usize = 2usize
+
+struct Budget { node: usize; owner: usize; item: usize; file: usize; source: usize; body: ir.Span; kind: usize; limit: usize }
+
+func register_budget(f: view[Unit], def: Template, ctx: edit[Lowering]) {
+    items := f.ast.child(f.ast.child(def.node, 7usize), 0usize)
+    for i in 0usize..f.ast.child_count(items) {
+        item := f.ast.child(items, i)
+        kind := ir.AllocationSites
+        if str.equal(f.ast.spelling(item), "bounds_checks") { kind = ir.BoundsSites }
+        if str.equal(f.ast.spelling(item), "copies") { kind = ir.CopySites }
+        // The signature pass verified the spelling and upper limit.
+        limit := 0usize
+        for c in f.ast.second(item) {
+            if c != 95u8 { limit = limit * 10usize + usize(c - 48u8) }
+        }
+        ctx.budgets.push(Budget { node: def.node, owner: def.owner, item: item, file: def.file, source: def.source, body: ir_span(f, def.node), kind: kind, limit: limit })
+    }
+}
+
+func check_ir_budgets(g: view[Graph], c: view[Typing], budgets: view[]Budget, program: view[ir.Program], libraries: view[]bool, costs: usize, errors: edit[Diagnostics]) {
+    effects := Vec[bool].new()
+    for budget in budgets {
+        if budget.kind == ir.AllocationSites { effects = program.allocation_effects(); break }
+    }
+    for budget in budgets {
+        if str.ends_with(g.files.get(budget.file).path.as_view(), "_test.kern") != (costs == TestCosts) { continue }
+        sites := program.budget_sites(budget.kind, libraries, effects.as_view(), budget.source, budget.body)
+        if sites.len() > budget.limit {
+            budget_error(g.files.get(budget.file), c, budget, sites.as_view(), errors)
+        }
+    }
+}
+
+func budget_space(ch: u32) -> bool {
+    return (ch >= 9u32 && ch <= 13u32) || ch == 32u32 || ch == 133u32 || ch == 160u32 ||
+        ch == 5760u32 || (ch >= 8192u32 && ch <= 8202u32) || ch == 8232u32 || ch == 8233u32 ||
+        ch == 8239u32 || ch == 8287u32 || ch == 12288u32
+}
+
+func budget_snippet(src: view[]u8, msg: edit[str.String]) {
+    at := 0usize
+    count := 0usize
+    space := false
+    while at < len(src) {
+        match str.utf8_decode(src, at) {
+            None => return
+            Some(r) => {
+                first := at
+                at = at + r.len
+                if budget_space(r.code) { space = true; continue }
+                if space && count != 0usize && count < 40usize {
+                    msg.push(32u8)
+                    count = count + 1usize
+                }
+                if count == 40usize { msg.push_str("..."); return }
+                space = false
+                msg.push_str(src[first:at])
+                count = count + 1usize
+            }
+        }
+    }
+}
+
+func budget_noun(kind: usize, plural: bool) -> str.String {
+    if kind == ir.BoundsSites {
+        if plural { return str.String.from("runtime-checked bounds checks") }
+        return str.String.from("runtime-checked bounds check")
+    }
+    if kind == ir.CopySites {
+        if plural { return str.String.from("copies") }
+        return str.String.from("copy")
+    }
+    if plural { return str.String.from("allocation sites") }
+    return str.String.from("allocation site")
+}
+
+func budget_error(f: view[Unit], c: view[Typing], b: Budget, sites: view[]ir.Span, errors: edit[Diagnostics]) {
+    at := sites[b.limit]
+    msg := str.String.from("function `")
+    if b.owner != 0usize { c.describe(b.owner, msg); msg.push(46u8) }
+    msg.push_str(f.ast.spelling(b.node))
+    msg.push_str("` has ")
+    msg.push_u64(u64(len(sites)))
+    msg.push(32u8)
+    noun := budget_noun(b.kind, len(sites) != 1usize)
+    msg.push_str(noun.as_view())
+    msg.push_str(", budget ")
+    msg.push_u64(u64(b.limit))
+    msg.push_str(": ")
+    line := 1usize
+    col := 1usize
+    cursor := 0usize
+    with src := f.ast.source() {
+        for i in 0usize..len(sites) {
+            if i != 0usize {
+                if b.kind == ir.BoundsSites { msg.push_str("; ") } else { msg.push_str(", ") }
+            }
+            if i == 10usize {
+                msg.push_str("and ")
+                msg.push_u64(u64(len(sites) - i))
+                msg.push_str(" more")
+                break
+            }
+            site := sites[i]
+            while cursor < site.Start {
+                ch := src[cursor]
+                if ch == 10u8 { line = line + 1usize; col = 1usize } else if (ch & 192u8) != 128u8 { col = col + 1usize }
+                cursor = cursor + 1usize
+            }
+            msg.push_u64(u64(line))
+            msg.push(58u8)
+            msg.push_u64(u64(col))
+            msg.push_str(" `")
+            budget_snippet(src[site.Start:site.End], msg)
+            msg.push(96u8)
+        }
+    }
+    index := errors.len()
+    errors.add(f.path.as_view(), at.Start, at.End, "BUDGET_EXCEEDED", msg.as_view())
+    with d := errors.items.at(index) {
+        d.related.push(Related { label: str.String.from("budget declared here"), start: f.ast.start(b.item), end: f.ast.end(b.item) })
+        for i in 0usize..len(sites) {
+            if i != b.limit {
+                d.related.push(Related { label: budget_noun(b.kind, false), start: sites[i].Start, end: sites[i].End })
+            }
+        }
+    }
+}

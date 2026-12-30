@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Link a supported Kern program after bootstrap. No seed or Go invocation.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+front=${KERN_FRONT:-"$root/dist/bootstrap/kern-front"}
+if [[ $# -lt 2 || $1 != -o || -z $2 ]]; then
+    echo 'usage: scripts/selfhost-build.sh -o OUTPUT [--tests] [--test-hooks] [--release] [--stack-bytes=N] [--c-source=FILE.c] [--sanitize=address|thread] [FILE...]' >&2
+    exit 2
+fi
+output=$2
+shift 2
+if [[ ! -x $front ]]; then
+    echo 'Run scripts/bootstrap.sh first or set KERN_FRONT.' >&2
+    exit 2
+fi
+emitter=emit-llvm
+level=-O0
+sanitizer=
+runtime_flags=(-fno-omit-frame-pointer)
+sources=("$root/runtime/hosted/src/kern_rt.c")
+front_flags=(--std "$root/std")
+while (( $# )); do
+    case "$1" in
+        --tests) emitter=emit-tests ;;
+        --test-hooks) runtime_flags+=(-DKERN_TEST_HOOKS) ;;
+        --release) level=-O2; front_flags+=(--release) ;;
+        --stack-bytes=*) front_flags+=("$1") ;;
+        --c-source=*)
+            source_file=${1#*=}
+            if [[ $source_file != *.c || ! -f $source_file ]]; then
+                echo "Expected a C source file: $source_file" >&2
+                exit 2
+            fi
+            if [[ $source_file != /* ]]; then source_file="$PWD/$source_file"; fi
+            sources+=("$source_file")
+            ;;
+        --sanitize=address|--sanitize=thread) sanitizer=${1#*=} ;;
+        --sanitize=*) echo "Unsupported sanitizer $1" >&2; exit 2 ;;
+        *) break ;;
+    esac
+    shift
+done
+if [[ $emitter == emit-tests ]]; then sources+=("$root/selfhost/test_runner.c"); fi
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+"$front" "$emitter" "${front_flags[@]}" "$@" > "$tmp/program.ll"
+if [[ -n $sanitizer ]]; then
+    # Clang adds sanitizer attributes to C functions. LLVM input already
+    # passed the frontend, so mark every Kern function before optimization.
+    # Fail if the emitter changes its function header format.
+    awk -v attr="sanitize_$sanitizer" '
+        /^define / {
+            if (!sub(/ *[{]$/, " " attr " {")) exit 1
+            seen++
+        }
+        { print }
+        END { if (!seen) exit 1 }
+    ' "$tmp/program.ll" > "$tmp/checked.ll" || {
+        echo "Could not mark generated functions for $sanitizer sanitizer" >&2
+        exit 1
+    }
+    mv "$tmp/checked.ll" "$tmp/program.ll"
+    runtime_flags+=("-fsanitize=$sanitizer")
+fi
+clang -Wno-override-module "${runtime_flags[@]}" "$level" "$tmp/program.ll" \
+    "${sources[@]}" -lpthread -lm -o "$output"

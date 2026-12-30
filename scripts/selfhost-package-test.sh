@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Build, move, rebuild and repack using only the files a recipient gets.
+set -euo pipefail
+if [[ $# != 0 ]]; then echo 'usage: scripts/selfhost-package-test.sh' >&2; exit 2; fi
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/bin" "$tmp/another location"
+cat > "$tmp/bin/go" <<'SH'
+#!/bin/sh
+touch "$KERN_GO_INVOKED"
+exit 1
+SH
+chmod +x "$tmp/bin/go"
+export KERN_GO_INVOKED="$tmp/go-invoked" PATH="$tmp/bin:$PATH"
+"$root/scripts/selfhost-package.sh" "$tmp/one"
+unset KERN_FRONT KERN_FRONT_SHA256 KERN_ROOT
+cd "$tmp/one"
+shasum -a 256 -c ./*.tar.gz.sha256
+archives=(*.tar.gz)
+name=${archives[0]%.tar.gz}
+tar -xzf "$name.tar.gz" -C "$tmp/another location"
+cd "$tmp/another location/$name"
+if [[ -n $(find . \( -name '*.go' -o -name go.mod -o -name kern0 -o -name kern-front \) -print) ]]; then
+    echo 'Go bootstrap files in the package' >&2; exit 1
+fi
+
+# No compiler should execute before the packaged seed pin passes.
+boot=dist/bootstrap
+mv "$boot/kern-seed" "$tmp/original"
+cat > "$boot/kern-seed" <<'SH'
+#!/bin/sh
+touch "$KERN_UNVERIFIED"
+exit 1
+SH
+chmod +x "$boot/kern-seed"
+if KERN_UNVERIFIED="$tmp/ran" scripts/selfhost-rebuild.sh > "$tmp/log" 2>&1; then
+    echo 'Accepted a changed seed' >&2; exit 1
+fi
+grep -Fq 'does not match seed.sha256' "$tmp/log"
+test ! -e "$tmp/ran"
+mv "$tmp/original" "$boot/kern-seed"
+scripts/selfhost-rebuild.sh
+test ! -L "$boot/kern-self"
+cmp "$boot/kern-seed" "$boot/kern-self"
+bin/kern check selfhost/main.kern > "$tmp/check"
+grep -Fq '"ok":true' "$tmp/check"
+(cd examples/properties && ../../bin/kern test --human --cases=8 --seed=0) > "$tmp/prop"
+grep -Fxq 'PASS bytes.test_round_trip [8 property cases, seed 0]' "$tmp/prop"
+
+# A second archive must be independent of the build path, input compiler
+# location, timestamps and umask. Reuse the packaged scripts and sources.
+(umask 077; scripts/selfhost-package.sh "$tmp/second build")
+cmp "$tmp/one/$name.tar.gz" "$tmp/second build/$name.tar.gz"
+echo 'Relocated kit produced the same compiler and byte-identical archive.'
+
+# An invalid edit must leave the working compiler and archive untouched.
+printf '\nfunc broken(\n' >> selfhost/main.kern
+if scripts/selfhost-rebuild.sh > "$tmp/log" 2>&1; then
+    echo 'Accepted a broken update' >&2; exit 1
+fi
+grep -q 'main.kern:' "$tmp/log"
+cmp "$boot/kern-seed" "$boot/kern-self"
+if scripts/selfhost-package.sh "$tmp/one" > "$tmp/log" 2>&1; then
+    echo 'Packaged a broken update' >&2; exit 1
+fi
+grep -q 'main.kern:' "$tmp/log"
+cmp "$tmp/one/$name.tar.gz" "$tmp/second build/$name.tar.gz"
+bin/kern run examples/selfhost_ir/main.kern | cmp - <(printf 'sum = 50\n')
+test ! -e "$KERN_GO_INVOKED"
+echo 'Seed verification and failed-update recovery passed without Go.'

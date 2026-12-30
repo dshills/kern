@@ -1,0 +1,81 @@
+module ir
+import "std/str"
+
+impl Function {
+    func float_op(view self, o: edit[str.String], i: usize, s: Step) {
+        if s.op == Decimal {
+            // LLVM accepts a decimal float only when it represents an
+            // exact f32. Match the seed's decimal -> f64 -> f32 rounding.
+            result_name(o, i)
+            if s.ty == Single { o.push_str("fptrunc double ") } else { o.push_str("freeze double ") }
+            o.push_str(self.Strings.get(s.x).as_view())
+            if s.ty == Single { o.push_str(" to float") }
+            o.push(10u8)
+            return
+        }
+        src := self.code.as_view()[s.x].ty
+        if s.op == FromFloat {
+            self.checked_float_cast(o, i, s, src)
+            return
+        }
+        result_name(o, i)
+        if s.op == ToFloat {
+            if src == Float { o.push_str("fptrunc ") } else if src == Single { o.push_str("fpext ") } else if unsigned(src) { o.push_str("uitofp ") } else { o.push_str("sitofp ") }
+            value(o, src, s.x)
+            o.push_str(" to ")
+            type_name(o, s.ty, true)
+        } else if s.op == FloatNeg {
+            o.push_str("fneg ")
+            value(o, src, s.x)
+        } else if s.op == Sqrt {
+            if src == Single { o.push_str("call float @llvm.sqrt.f32(") } else { o.push_str("call double @llvm.sqrt.f64(") }
+            value(o, src, s.x)
+            o.push(41u8)
+        } else {
+            if s.op == Rem { o.push_str("frem ") } else { o.push_str("fdiv ") }
+            value(o, src, s.x)
+            ref(o, ", %v", s.y)
+        }
+        o.push(10u8)
+    }
+
+    // Compare the truncated value with the half-open target range before
+    // fptosi/fptoui. Widening an f32 is exact. Unordered comparisons also
+    // reject NaN, and powers of two give exact endpoints even for u64.
+    func checked_float_cast(view self, o: edit[str.String], i: usize, s: Step, src: usize) {
+        if src == Single {
+            ref(o, "  %widefp", i)
+            ref(o, " = fpext float %v", s.x)
+            o.push_str(" to double\n")
+        }
+        ref(o, "  %whole", i)
+        o.push_str(" = call double @llvm.trunc.f64(double ")
+        if src == Single { ref(o, "%widefp", i) } else { ref(o, "%v", s.x) }
+        ref(o, ")\n  %below", i)
+        ref(o, " = fcmp ult double %whole", i)
+        o.push_str(", ")
+        bits := width(s.ty)
+        if unsigned(s.ty) {
+            o.push_str("0.0")
+        } else {
+            bits = bits - 1usize
+            o.push(45u8)
+            o.push_u64(1u64 << u32(bits))
+            o.push_str(".0")
+        }
+        ref(o, "\n  %above", i)
+        ref(o, " = fcmp uge double %whole", i)
+        o.push_str(", ")
+        if bits == 64usize { o.push_str("18446744073709551616") } else { o.push_u64(1u64 << u32(bits)) }
+        ref(o, ".0\n  %bad4.", i)
+        ref(o, " = or i1 %below", i)
+        ref(o, ", %above", i)
+        guard(o, source_file(self.File, s), i, s, 4usize)
+        result_name(o, i)
+        if unsigned(s.ty) { o.push_str("fptoui ") } else { o.push_str("fptosi ") }
+        ref(o, "double %whole", i)
+        o.push_str(" to ")
+        type_name(o, s.ty, true)
+        o.push(10u8)
+    }
+}

@@ -1,0 +1,287 @@
+module resolve
+import "ir"
+import "syntax"
+import "std/str"
+
+struct Alias { decl: usize; addr: usize }
+struct PendingElement { layout: usize; elem: usize; depth: usize }
+struct Lowering nocopy {
+    // Source-level analysis follows the actual prelude methods, including
+    // their unsafe blocks, allocator calls and cleanup. Native execution
+    // can replace those methods with specialized instructions.
+    source_effects: bool
+    captures: Vec[Capture]
+    pending: Vec[PendingElement]
+    constants: Vec[Constant]
+    data: ir.StaticData
+    templates: Vec[Template]
+    budgets: Vec[Budget]
+    work: Vec[Instance]
+    active: usize
+    depth: usize
+    bindings: Vec[Argument]
+    destructors: Vec[usize]
+    targets: Vec[usize]
+    hosts: Vec[usize]
+    records: Vec[bool]
+    types: Vec[usize]
+    layouts: Vec[ir.Layout]
+    aliases: Vec[Alias]
+}
+
+func lowering(g: view[Graph], c: edit[Typing]) -> Lowering {
+    ctx := Lowering { source_effects: false, captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), active: 0usize, depth: 0usize,
+        bindings: Vec[Argument].new(), destructors: Vec[usize].new(), targets: Vec[usize].new(), hosts: Vec[usize].new(), records: Vec[bool].new(),
+        types: Vec[usize].new(), layouts: Vec[ir.Layout].new(), aliases: Vec[Alias].new() }
+    ctx.constants.resize(c.symbols.len(), zero[Constant]())
+    ctx.templates.resize(c.facts.len(), zero[Template]())
+    ctx.destructors.resize(c.symbols.len(), 0usize)
+    ctx.hosts.resize(c.symbols.len(), 0usize)
+    ctx.targets.resize(c.symbols.len(), 0usize)
+    ctx.records.resize(c.symbols.len(), false)
+    ctx.types.resize(c.arena.len(), 0usize)
+    fid := 0usize
+    for f in g.files.as_view() {
+        if f.ast.declarations() != 0usize {
+            c.offset = c.offsets.as_view()[fid]
+            list := f.ast.declarations()
+            for i in 0usize..f.ast.child_count(list) {
+                n := f.ast.child(list, i)
+                if f.ast.kind(n) == syntax.N_UNION || f.ast.kind(n) == syntax.N_STRUCT {
+                    with bit := ctx.records.at(c.id(n)) { bit = true }
+                }
+            }
+        }
+        fid = fid + 1usize
+    }
+    return ctx
+}
+
+impl Typing {
+    func is_vec(view self, t: usize) -> bool {
+        s := self.shape(self.value(t))
+        return s.tag == NAMED && self.symbols.as_view()[s.key].prelude && self.labels.get(s.key).equals("Vec")
+    }
+
+    func system_allocator(view self, t: usize) -> bool {
+        s := self.shape(self.value(t))
+        return s.tag == NAMED && self.symbols.as_view()[s.key].prelude && self.labels.get(s.key).equals("SystemAllocator")
+    }
+
+    func is_box(view self, t: usize) -> bool {
+        s := self.shape(self.value(t))
+        return s.tag == NAMED && self.symbols.as_view()[s.key].prelude && self.labels.get(s.key).equals("Box")
+    }
+
+    // Index by interned source type, never by the spelling of a struct.
+    // The in-progress sentinel catches cycles before recursive layout.
+    func lower_type(edit self, f: view[Unit], n: usize, t: usize, ctx: edit[Lowering], errors: edit[Diagnostics]) -> usize {
+        if errors.len() != 0usize { return ir.Void }
+        if t == I8 { return ir.S8 }
+        if t == I16 { return ir.S16 }
+        if t == U16 { return ir.U16 }
+        if t == F32 { return ir.Single }
+        if t == F64 { return ir.Float }
+        if t == U32 { return ir.U32 }
+        if t == U8 { return ir.Byte }
+        if t == BOOL { return ir.Bool }
+        if t == I32 { return ir.S32 }
+        if t == I64 || t == ISIZE { return ir.S64 }
+        if t == U64 || t == USIZE { return ir.U64 }
+        if t >= ctx.types.len() { ctx.types.resize(self.arena.len(), 0usize) }
+        cached := ctx.types.as_view()[t]
+        if cached >= ir.Aggregate { return cached }
+        // Expanding generic fields can form a cycle without repeating
+        // the exact interned type. Bound that path before recursing.
+        if cached != 0usize || ctx.depth >= 64usize {
+            f.error(n, "IR_UNSUPPORTED", "recursive or excessively nested layout", errors)
+            return ir.Void
+        }
+        ctx.depth = ctx.depth + 1usize
+        with x := ctx.types.at(t) { x = 1usize }
+        s := self.shape(t)
+        layout := ir.NewLayout(ir.Fixed, "array", s.key, false)
+        if t == UNIT {
+            layout = ir.NewLayout(ir.Record, "()", 0usize, false)
+        } else if s.tag == TUPLE {
+            // Each result carries a typed pointer or a slice descriptor.
+            // This temporary can only be projected or forwarded.
+            layout = ir.NewLayout(ir.AccessGroup, "accesses", self.count(s.a), false)
+            parts := s.a
+            while parts != 0usize {
+                part := self.shape(parts)
+                elem := self.value(part.a)
+                if part.a == elem {
+                    f.error(n, "IR_UNSUPPORTED", "expected a borrowed result", errors)
+                    return ir.Void
+                }
+                storage := elem
+                if self.shape(elem).tag != SLICE { storage = self.intern(PTR, 0usize, elem, 0usize) }
+                field := self.lower_type(f, n, storage, ctx, errors)
+                layout.Fields.push(field)
+                parts = part.b
+            }
+        } else if s.tag == PTR {
+            layout = ir.NewLayout(ir.Raw, "RawPtr", 1usize, false)
+            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: s.a, depth: ctx.depth })
+        } else if self.system_allocator(t) {
+            layout = ir.NewLayout(ir.System, "SystemAllocator", 0usize, true)
+        } else if s.tag == NAMED && s.key == self.core.scope {
+            layout = ir.NewLayout(ir.ScopeHandle, "Scope", 0usize, true)
+        } else if s.tag == NAMED && (s.key == self.core.join || s.key == self.core.handle) {
+            name := str.String.new()
+            self.describe(t, name)
+            layout = ir.NewLayout(ir.ThreadHandle, name.as_view(), 0usize, true)
+            if s.key == self.core.join { layout.Kind = ir.JoinHandle }
+            result := self.shape(s.a).a
+            if result != UNIT { layout.Result = self.lower_type(f, n, result, ctx, errors) }
+        } else if s.tag == FUNCTION {
+            borrowed_result := self.access_result(s.b)
+            if borrowed_result && s.key != 0usize {
+                f.error(n, "IR_UNSUPPORTED", "only a plain callback can return borrows", errors)
+                return ir.Void
+            }
+            name := str.String.new()
+            self.describe(t, name)
+            layout = ir.NewLayout(ir.Callback, name.as_view(), 0usize, false)
+            if s.key != 0usize { layout.Kind = ir.Closure }
+            layout.ReturnsAddress = borrowed_result && self.single_address(s.b)
+            if s.b != UNIT { layout.Result = self.lower_type(f, n, self.value(s.b), ctx, errors) }
+            sources := 0usize
+            args := s.a
+            while args != 0usize {
+                param := self.shape(args)
+                actual := self.value(param.a)
+                ty := self.lower_type(f, n, actual, ctx, errors)
+                borrowed := (param.key == 1usize || param.key == 2usize) && self.shape(actual).tag != SLICE
+                layout.callback_param(ty, borrowed, param.key == 4usize)
+                if param.key == 1usize || param.key == 2usize { sources = sources + 1usize }
+                args = param.b
+            }
+            if borrowed_result && sources != 1usize {
+                f.error(n, "IR_UNSUPPORTED", "a callback returning a borrow needs one lifetime source", errors)
+                return ir.Void
+            }
+        } else if s.tag == SLICE {
+            layout = ir.NewLayout(ir.Sequence, "slice", 0usize, false)
+            inner := self.lower_type(f, n, s.a, ctx, errors)
+            layout.Fields.push(inner)
+        } else if s.tag == ARRAY {
+            inner := self.lower_type(f, n, s.a, ctx, errors)
+            layout.Fields.push(inner)
+        } else if s.tag == NAMED && self.symbols.as_view()[s.key].prelude && self.labels.get(s.key).equals("Condvar") {
+            layout = ir.NewLayout(ir.Condition, "Condvar", 0usize, true)
+        } else if s.tag == NAMED && self.symbols.as_view()[s.key].prelude && (self.labels.get(s.key).equals("Shared") || self.labels.get(s.key).equals("Mutex")) {
+            kind := ir.SharedHandle
+            if self.labels.get(s.key).equals("Mutex") { kind = ir.MutexHandle }
+            layout = ir.NewLayout(kind, self.labels.get(s.key).as_view(), 1usize, true)
+            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: self.shape(s.a).a, depth: ctx.depth })
+        } else if s.tag == NAMED && self.symbols.as_view()[s.key].prelude && self.labels.get(s.key).equals("Atomic") {
+            elem := self.shape(s.a).a
+            if !integer(elem) && elem != BOOL {
+                f.error(n, "TYPE_MISMATCH", "atomic cell requires an integer or bool", errors)
+                return ir.Void
+            }
+            layout = ir.NewLayout(ir.AtomicCell, "Atomic", 1usize, false)
+            inner := self.lower_type(f, n, elem, ctx, errors)
+            layout.Fields.push(inner)
+        } else if !ctx.source_effects && self.is_vec(t) && s.tag == NAMED {
+            layout = ir.NewLayout(ir.Vector, "Vec", 0usize, true)
+            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: self.shape(s.a).a, depth: ctx.depth })
+        } else if !ctx.source_effects && self.is_box(t) && s.tag == NAMED {
+            layout = ir.NewLayout(ir.Heap, "Box", 1usize, true)
+            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: self.shape(s.a).a, depth: ctx.depth })
+        } else if s.tag == NAMED && ctx.records.as_view()[s.key] {
+            name := str.String.new()
+            self.describe(t, name)
+            layout = ir.NewLayout(ir.Record, name.as_view(), 0usize, self.symbols.as_view()[s.key].nocopy_type)
+            layout.Packed = self.symbols.as_view()[s.key].packed_record
+            dtor := ctx.destructors.as_view()[s.key]
+            if dtor != 0usize {
+                layout.Destructor = ctx.request(f, n, dtor, t, 0usize, errors) + 1usize
+            }
+            fields := Vec[Argument].new()
+            if !self.bind_types(self.symbols.as_view()[s.key].params, s.a, fields) {
+                f.error(n, "IR_UNSUPPORTED", "incomplete record type arguments", errors)
+                return ir.Void
+            }
+            tagged := self.symbols.as_view()[s.key].kind == syntax.N_UNION
+            if tagged { layout.Kind = ir.Tagged }
+            if tagged && self.symbols.as_view()[s.key].prelude && self.labels.get(s.key).equals("Result") {
+                layout.ResultType = true
+            }
+            for i in 0usize..self.members.len() {
+                if self.members.get(i).owner == s.key && self.members.get(i).kind == syntax.N_VARIANT {
+                    layout.Starts.push(layout.Fields.len())
+                    args := self.shape(self.members.get(i).ty).a
+                    while args != 0usize {
+                        actual := self.substitute(self.shape(args).a, fields)
+                        field := self.lower_type(f, n, actual, ctx, errors)
+                        layout.Fields.push(field)
+                        args = self.shape(args).b
+                    }
+                }
+                if !tagged && self.members.get(i).owner == s.key && self.members.get(i).kind == syntax.N_FIELD {
+                    pattern := self.members.get(i).ty
+                    actual := self.substitute(pattern, fields)
+                    field := self.lower_type(f, n, actual, ctx, errors)
+                    layout.Fields.push(field)
+                }
+            }
+            layout.Count = layout.Fields.len()
+            if tagged {
+                layout.Count = layout.Starts.len()
+                layout.Starts.push(layout.Fields.len())
+            }
+        } else {
+            reason := str.String.from("unsupported storage type ")
+            self.describe(t, reason)
+            f.error(n, "IR_UNSUPPORTED", reason.as_view(), errors)
+            return ir.Void
+        }
+        if errors.len() != 0usize { return ir.Void }
+        for field in layout.Fields.as_view() {
+            if s.tag != SLICE && ir.Owns(ctx.layouts, field) {
+                layout.Owned = true
+            }
+        }
+        layout.ABI = layout.measure(ctx.layouts)
+        if layout.ABI.Size >= ir.MaxSize {
+            f.error(n, "IR_UNSUPPORTED", "storage layout is too large", errors)
+            return ir.Void
+        }
+        id := ir.Aggregate + ctx.layouts.len()
+        ctx.depth = ctx.depth - 1usize
+        ctx.layouts.push(layout)
+        with x := ctx.types.at(t) { x = id }
+        // Indirect layouts contain pointers. Resolve the pointees after the
+        // enclosing value layout is complete (e.g. Vec[json.Value]).
+        // Preserve path depth to bound expanding generic recursion.
+        if ctx.depth == 0usize {
+            i := 0usize
+            while i < ctx.pending.len() {
+                p := ctx.pending.as_view()[i]
+                ctx.depth = p.depth
+                child := self.lower_type(f, n, p.elem, ctx, errors)
+                ctx.depth = 0usize
+                if errors.len() != 0usize { return ir.Void }
+                with descriptor := ctx.layouts.at(p.layout) { descriptor.Fields.push(child) }
+                i = i + 1usize
+            }
+            ctx.pending.clear()
+        }
+        return id
+    }
+
+    func ordinal(view self, t: usize, name: view[]u8) -> usize {
+        key := self.owner_key(self.value(t))
+        i := 0usize
+        for member in self.members.as_view() {
+            if member.owner == key && member.kind == syntax.N_FIELD {
+                if member.name.equals(name) { return i }
+                i = i + 1usize
+            }
+        }
+        return i
+    }
+}

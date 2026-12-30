@@ -1,0 +1,160 @@
+module ir
+import "std/str"
+
+func range_end(o: edit[str.String], bound: usize, i: usize, upper: bool) {
+    if bound != 0usize { ref(o, "%v", bound) } else if upper { ref(o, "%len", i) } else { o.push_str("0") }
+}
+
+impl Function {
+    func sequence_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], proven: bool) {
+        if s.op == Bytes {
+            result_name(o, i)
+            ref(o, "insertvalue %t", s.ty)
+            ref(o, " { ptr @str.", id)
+            ref(o, ".", s.x)
+            ref(o, ", i64 0 }, i64 ", self.Strings.get(s.x).len())
+            o.push_str(", 1\n")
+            return
+        }
+        base := self.code.as_view()[s.x].ty
+        if s.op == Length {
+            result_name(o, i)
+            ref(o, "extractvalue %t", base)
+            ref(o, " %v", s.x)
+            o.push_str(", 1\n")
+            return
+        }
+        with layout := layouts.get(base - Aggregate) {
+            if layout.Kind == Fixed {
+                // The array wrapper and the first element share an address.
+                ref(o, "  %data", i)
+                ref(o, " = getelementptr %t", base)
+                ref(o, ", ptr %v", s.x)
+                ref(o, ", i32 0, i32 0\n  %len", i)
+                ref(o, " = add i64 0, ", layout.Count)
+            } else {
+                ref(o, "  %data", i)
+                ref(o, " = extractvalue %t", base)
+                ref(o, " %v", s.x)
+                ref(o, ", 0\n  %len", i)
+                ref(o, " = extractvalue %t", base)
+                ref(o, " %v", s.x)
+                o.push_str(", 1")
+            }
+            if s.op == PrintBytes {
+                o.push_str("\n  call void @")
+                if s.y == 1usize { o.push_str("e") }
+                ref(o, "print_str(ptr %data", i)
+                ref(o, ", i64 %len", i)
+                o.push_str(")\n")
+                return
+            }
+            if s.op >= LoadLE && s.op <= StoreBE {
+                word := s.ty
+                if s.op >= StoreLE { word = self.code.as_view()[s.z].ty }
+                // Match the language's checked last-byte addition.
+                // Overflow takes precedence over a bounds trap.
+                ref(o, "\n  %last", i)
+                ref(o, " = add i64 %v", s.y)
+                ref(o, ", ", width(word) / 8usize - 1usize)
+                ref(o, "\n  %bad1.", i)
+                ref(o, " = icmp ult i64 %last", i)
+                ref(o, ", %v", s.y)
+                guard(o, source_file(self.File, s), i, s, 1usize)
+            }
+            if proven {
+                o.push(10u8)
+            } else {
+                if s.op >= LoadLE && s.op <= StoreBE {
+                    ref(o, "  %inside", i)
+                    ref(o, " = icmp ult i64 %last", i)
+                    ref(o, ", %len", i)
+                } else if s.op == IndexPtr {
+                    ref(o, "\n  %inside", i)
+                    ref(o, " = icmp ult i64 %v", s.y)
+                    ref(o, ", %len", i)
+                } else {
+                    // Unsigned lo <= hi <= len permits the empty suffix.
+                    ref(o, "\n  %ordered", i)
+                    o.push_str(" = icmp ule i64 ")
+                    range_end(o, s.y, i, false)
+                    o.push_str(", ")
+                    range_end(o, s.z, i, true)
+                    ref(o, "\n  %fits", i)
+                    o.push_str(" = icmp ule i64 ")
+                    range_end(o, s.z, i, true)
+                    ref(o, ", %len", i)
+                    ref(o, "\n  %inside", i)
+                    ref(o, " = and i1 %ordered", i)
+                    ref(o, ", %fits", i)
+                }
+                ref(o, "\n  br i1 %inside", i)
+                ref(o, ", label %ok", i)
+                ref(o, ", label %bounds", i)
+                ref(o, "\nbounds", i)
+                o.push_str(":\n")
+                trap_call(o, source_file(self.File, s), s.at, 0usize)
+                ref(o, "ok", i)
+                o.push_str(":\n")
+            }
+            if s.op == IndexPtr { result_name(o, i) } else {
+                ref(o, "  %start", i)
+                o.push_str(" = ")
+            }
+            o.push_str("getelementptr ")
+            type_name(o, layout.Fields.as_view()[0usize], true)
+            ref(o, ", ptr %data", i)
+            o.push_str(", i64 ")
+            range_end(o, s.y, i, false)
+            o.push(10u8)
+        }
+        // Supported hosted targets are little endian. Byte slices
+        // make no alignment promise, including at a nonzero offset.
+        if s.op >= LoadLE && s.op <= StoreBE {
+            write := s.op >= StoreLE
+            word := s.ty
+            if write { word = self.code.as_view()[s.z].ty }
+            swap := (s.op == LoadBE || s.op == StoreBE) && width(word) > 8usize
+            if !write {
+                if swap { ref(o, "  %raw", i); o.push_str(" = ") } else { result_name(o, i) }
+                o.push_str("load ")
+                type_name(o, word, true)
+                ref(o, ", ptr %start", i)
+                o.push_str(", align 1\n")
+            }
+            if swap {
+                if write { ref(o, "  %swapped", i); o.push_str(" = ") } else { result_name(o, i) }
+                o.push_str("call ")
+                type_name(o, word, true)
+                ref(o, " @llvm.bswap.i", width(word))
+                o.push(40u8)
+                type_name(o, word, true)
+                if write { ref(o, " %v", s.z) } else { ref(o, " %raw", i) }
+                o.push_str(")\n")
+            }
+            if write {
+                o.push_str("  store ")
+                type_name(o, word, true)
+                if swap { ref(o, " %swapped", i) } else { ref(o, " %v", s.z) }
+                ref(o, ", ptr %start", i)
+                o.push_str(", align 1\n")
+            }
+        }
+        if s.op == Slice {
+            ref(o, "  %width", i)
+            o.push_str(" = sub i64 ")
+            range_end(o, s.z, i, true)
+            o.push_str(", ")
+            range_end(o, s.y, i, false)
+            ref(o, "\n  %head", i)
+            ref(o, " = insertvalue %t", s.ty)
+            ref(o, " poison, ptr %start", i)
+            o.push_str(", 0\n")
+            result_name(o, i)
+            ref(o, "insertvalue %t", s.ty)
+            ref(o, " %head", i)
+            ref(o, ", i64 %width", i)
+            o.push_str(", 1\n")
+        }
+    }
+}

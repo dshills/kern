@@ -1,0 +1,381 @@
+// Register declarations before lowering bodies. Calls select concrete
+// instances from a work list shared across the project.
+module resolve
+import "syntax"
+import "ir"
+import "std/str"
+
+func ir_span(f: view[Unit], n: usize) -> ir.Span {
+    return ir.Span { Start: f.ast.start(n), End: f.ast.end(n) }
+}
+
+func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: view[Vec[TestSpec]], errors: edit[Diagnostics]) {
+    if c.deferred != 0usize {
+        errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types")
+        return
+    }
+    production := emit == CHECK_ONLY && costs == ProgramCosts
+    program := ir.New()
+    ctx := lowering(g, c)
+    ctx.source_effects = emit == SHOW_EFFECTS
+    if ctx.source_effects { c.qualify_names(g, idx) }
+    entry := idx.global(g.files.get(1usize).mid, "main")
+    fid := 0usize
+    for f in g.files.as_view() {
+        if fid != 0usize {
+            c.offset = c.offsets.as_view()[fid]
+            program.Files.push(ir.Source(f.path.as_view(), f.ast.source()))
+            // Keep file IDs stable even when excluding test bodies.
+            if production && str.ends_with(f.path.as_view(), "_test.kern") { fid = fid + 1usize; continue }
+            c.collect_functions(f, fid, program.Files.len() - 1usize, f.ast.declarations(), 0usize, ctx, errors)
+            if errors.len() != 0usize { return }
+        }
+        fid = fid + 1usize
+    }
+    // File zero is the implicit prelude. Its ordinary Kern functions share
+    // the specialization queue. Keep the project entry at file table index
+    // zero and add the prelude's source table only if a body is used.
+    c.offset = c.offsets.as_view()[0usize]
+    with core := g.files.get(0usize) {
+        c.collect_functions(core, 0usize, program.Files.len(), core.ast.declarations(), 0usize, ctx, errors)
+    }
+    if errors.len() != 0usize { return }
+    // Preserve eager diagnostics for concrete records, even when unused.
+    // All destructor definitions are available now, including later files.
+    for id in 1usize..ctx.records.len() {
+        if ctx.records.as_view()[id] && c.symbols.as_view()[id].arity == 0usize {
+            at := idx.decls.as_view()[id - 1usize].at
+            if g.files.get(at.file).standard { continue }
+            if production && str.ends_with(g.files.get(at.file).path.as_view(), "_test.kern") { continue }
+            c.offset = c.offsets.as_view()[at.file]
+            record := c.intern(NAMED, id, 0usize, 0usize)
+            storage := c.lower_type(g.files.get(at.file), at.node, record, ctx, errors)
+            if errors.len() != 0usize { return }
+        }
+    }
+    for id in 1usize..c.symbols.len() {
+        kind := c.symbols.as_view()[id].kind
+        if kind != syntax.N_CONST && kind != syntax.N_GLOBAL { continue }
+        if production && str.ends_with(g.files.get(idx.decls.as_view()[id - 1usize].at.file).path.as_view(), "_test.kern") { continue }
+        c.prepare_constant(g, idx, id, ctx, program, errors)
+        if errors.len() != 0usize { return }
+    }
+    scope := ctx.targets.as_view()[entry]
+    inspect := emit == CHECK_ONLY || emit == SHOW_EFFECTS
+    missing := !inspect && emit != EMIT_TESTS && scope == 0usize
+    if !inspect && emit != EMIT_TESTS && !missing {
+        main := ctx.templates.as_view()[scope]
+        with f := g.files.get(main.file) {
+            c.offset = c.offsets.as_view()[main.file]
+            signature := c.shape(c.fact(main.node))
+            if main.vars != 0usize || signature.a != 0usize || (signature.b != UNIT && !integer(signature.b)) || f.ast.child(main.node, 5usize) == 0usize {
+                f.error(main.node, "IR_ENTRY", "main must have a body, take no parameters or capabilities, be non-generic and return an integer or unit", errors)
+                return
+            }
+            program.Entry = ctx.request(f, main.node, scope, 0usize, 0usize, errors)
+        }
+    }
+    // Each item has its final function index before its body is visited.
+    // Calls and concrete record layouts can append more items.
+    while program.Funcs.len() < ctx.work.len() {
+        item := ctx.work.as_view()[program.Funcs.len()]
+        ctx.active = program.Funcs.len() + 1usize
+        def := ctx.templates.as_view()[item.scope]
+        if def.file == 0usize && def.source == program.Files.len() {
+            with core := g.files.get(0usize) { program.Files.push(ir.Source(core.path.as_view(), core.ast.source())) }
+        }
+        c.offset = c.offsets.as_view()[def.file]
+        c.lower_instance(g.files.get(def.file), def, item, ctx, program, errors)
+        if errors.len() != 0usize { return }
+        // Checking has no executable entry or synthetic test driver.
+        // Keep main if present, just as the reference show module does.
+        if inspect && g.release && item.scope == scope {
+            with fn := program.Funcs.at(program.Funcs.len() - 1usize) { fn.Root = true }
+        }
+    }
+    if emit == EMIT_TESTS {
+        test_driver(g, c, ctx, program, tests, errors)
+        if errors.len() != 0usize { return }
+    }
+    program.Data = replace(ctx.data, ir.NewData())
+    program.Layouts = replace(ctx.layouts, Vec[ir.Layout].new())
+    executable := !inspect && !missing
+    if !program.validate_module(executable) { errors.add("", 0usize, 0usize, "IR_INVALID", "generated module failed validation"); return }
+    if !program.lower_outputs() {
+        errors.add("", 0usize, 0usize, "IR_INVALID", "output cleanup failed validation")
+        return
+    }
+    if g.release || (costs != NoCosts && ctx.budgets.len() != 0usize) {
+        libraries := Vec[bool].new()
+        for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
+        libraries.push(true) // The implicit prelude follows the explicit files.
+        if g.release && program.inline_calls(libraries.as_view(), executable) && !program.validate_module(executable) {
+            errors.add("", 0usize, 0usize, "IR_INVALID", "inlined module failed validation")
+            return
+        }
+        if costs != NoCosts && ctx.budgets.len() != 0usize {
+            check_ir_budgets(g, c, ctx.budgets.as_view(), program, libraries.as_view(), costs, errors)
+        }
+        if errors.len() != 0usize { return }
+    }
+    if emit == CHECK_ONLY { return }
+    if emit == SHOW_EFFECTS { effect_rows(g, ctx, program, text); return }
+    if missing {
+        errors.add("", 0usize, 0usize, "IR_ENTRY", "program has no main function")
+        return
+    }
+    // Like the reference compiler, account for source sites before
+    // moving any checks into an execution-only loop guard.
+    if g.release && !program.hoist_checks() {
+        errors.add("", 0usize, 0usize, "IR_INVALID", "loop guard failed validation")
+        return
+    }
+    if emit == EMIT_IR { program.dump(text) } else { program.llvm(text, g.stack_bytes, g.trim_prefix.as_view()) }
+}
+
+// Only a reachable break can leave an unconditional loop. Allocate
+// its exit lazily and keep the live slots from that first break.
+// Ownership checking requires subsequent breaks to agree.
+struct LoopTargets nocopy { head: usize; done: usize; mark: usize; after: Vec[bool] }
+
+func loop_targets(head: usize, done: usize, mark: usize) -> LoopTargets {
+    return LoopTargets { head: head, done: done, mark: mark, after: Vec[bool].new() }
+}
+
+impl Typing {
+    // Branch directly on the operands in condition position. The true
+    // successor of a conjunction inherits both guards, even under !.
+    func lower_condition(edit self, f: view[Unit], n: usize, yes: usize, no: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) {
+        x := ungroup(f, n)
+        k := f.ast.kind(x)
+        a := f.ast.child(x, 0usize)
+        if k == syntax.N_UNARY && str.equal(f.ast.spelling(x), "!") {
+            self.lower_condition(f, a, no, yes, ctx, fn, errors)
+            return
+        }
+        if k == syntax.N_BINARY {
+            both := str.equal(f.ast.spelling(x), "&&")
+            if both || str.equal(f.ast.spelling(x), "||") {
+                rhs := fn.label()
+                if both { self.lower_condition(f, a, rhs, no, ctx, fn, errors) } else {
+                    self.lower_condition(f, a, yes, rhs, ctx, fn, errors)
+                }
+                fn.start(rhs, ir_span(f, x))
+                self.lower_condition(f, f.ast.child(x, 1usize), yes, no, ctx, fn, errors)
+                return
+            }
+        }
+        cond := self.lower_expr(f, x, ctx, fn, errors)
+        fn.effect(ir.Branch, cond, yes, no, ir_span(f, x))
+    }
+
+    func lower_stmt(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], lp: edit[LoopTargets], errors: edit[Diagnostics]) {
+        if n == 0usize || errors.len() != 0usize { return }
+        k := f.ast.kind(n)
+        a := f.ast.child(n, 0usize)
+        b := f.ast.child(n, 1usize)
+        at := ir_span(f, n)
+        if k == syntax.N_BLOCK || k == syntax.N_LIST || k == syntax.N_UNSAFE {
+            if k == syntax.N_UNSAFE { fn.SourceEffects = fn.SourceEffects | ir.UsesUnsafe }
+            mark := fn.Slots.len()
+            i := 0usize
+            while i < f.ast.child_count(n) && errors.len() == 0usize {
+                // All statements have been checked. Once every path has
+                // terminated there is no block to emit a trailing fallback in.
+                if fn.closed() { break }
+                self.lower_stmt(f, f.ast.child(n, i), ctx, fn, lp, errors)
+                i = i + 1usize
+            }
+            if !fn.closed() { fn.cleanup(ctx.layouts, mark, at) }
+        } else if k == syntax.N_PROVIDE {
+            mark := fn.Slots.len()
+            aliases := ctx.aliases.len()
+            // Alias existing places. Materialize each temporary just once
+            // and keep its cleanup active through the provider block.
+            for i in 0usize..f.ast.child_count(a) {
+                binding := f.ast.child(a, i)
+                ref := f.ast.child(binding, 0usize)
+                addr := self.lower_place(f, f.ast.child(binding, 1usize), ctx, fn, errors)
+                if errors.len() != 0usize { return }
+                ctx.aliases.push(Alias { decl: self.id(ref), addr: addr })
+            }
+            self.lower_stmt(f, b, ctx, fn, lp, errors)
+            if !fn.closed() { fn.cleanup(ctx.layouts, mark, at) }
+            ctx.aliases.resize(aliases, zero[Alias]())
+        } else if k == syntax.N_SHORT || k == syntax.N_VAR || k == syntax.N_ASSIGN {
+            init := b
+            slot := fn.Slots.len()
+            if k == syntax.N_ASSIGN {
+                if f.ast.kind(a) == syntax.N_IDENT { slot = fn.find(self.id(a)) }
+            } else {
+                if k == syntax.N_SHORT { init = a }
+                actual := self.concrete(n, ctx)
+                ty := self.lower_type(f, n, actual, ctx, errors)
+                slot = fn.slot(self.id(n), ty)
+            }
+            if init != 0usize {
+                local := slot < fn.Slots.len() && !fn.Slots.as_view()[slot].Borrowed
+                value := self.lower_expr(f, init, ctx, fn, errors)
+                if local {
+                    fn.destroy(ctx.layouts, slot, at)
+                    fn.effect(ir.Store, slot, value, 0usize, at)
+                    fn.live(slot, true)
+                } else {
+                    target := a
+                    while f.ast.kind(target) == syntax.N_PAREN { target = f.ast.child(target, 0usize) }
+                    root := target
+                    if f.ast.kind(target) == syntax.N_FIELDX {
+                        root = f.ast.child(target, 0usize)
+                        while f.ast.kind(root) == syntax.N_PAREN { root = f.ast.child(root, 0usize) }
+                    }
+                    if f.ast.kind(root) == syntax.N_IDENT {
+                        dst := fn.find(self.id(root))
+                        if dst < fn.Slots.len() && fn.Slots.as_view()[dst].Output {
+                            field := 0usize
+                            if root != target {
+                                base := self.concrete(root, ctx)
+                                field = self.ordinal(base, f.ast.spelling(target)) + 1usize
+                            }
+                            fn.effect(ir.InitOut, dst, value, field, at)
+                            return
+                        }
+                    }
+                    // A projected target may own a temporary lock guard.
+                    // Its access ends as soon as the write is complete.
+                    mark := fn.Slots.len()
+                    addr := self.lower_place(f, a, ctx, fn, errors)
+                    fn.effect(ir.Write, addr, value, 0usize, at)
+                    fn.cleanup(ctx.layouts, mark, at)
+                }
+            }
+        } else if k == syntax.N_WITH {
+            mark := fn.Slots.len()
+            aliases := ctx.aliases.len()
+            count := f.ast.child_count(a)
+            if count == 1usize {
+                addr := self.lower_place(f, b, ctx, fn, errors)
+                ctx.aliases.push(Alias { decl: self.id(f.ast.child(a, 0usize)), addr: addr })
+            } else {
+                actual := self.concrete(b, ctx)
+                ty := self.lower_type(f, b, actual, ctx, errors)
+                value := self.lower_expr(f, b, ctx, fn, errors)
+                if errors.len() != 0usize { return }
+                for i in 0usize..count {
+                    addr := ctx.access_field(fn, ty, value, i, at)
+                    ctx.aliases.push(Alias { decl: self.id(f.ast.child(a, i)), addr: addr })
+                }
+            }
+            self.lower_stmt(f, f.ast.child(n, 2usize), ctx, fn, lp, errors)
+            if !fn.closed() { fn.cleanup(ctx.layouts, mark, at) }
+            ctx.aliases.resize(aliases, zero[Alias]())
+        } else if k == syntax.N_EXPR {
+            a = ungroup(f, a)
+            if f.ast.kind(a) == syntax.N_TRAP {
+                fn.effect(ir.Trap, 11usize, 0usize, 0usize, ir_span(f, a))
+            } else if self.is_place(f, a) {
+                // A discarded place is evaluated for its side effects.
+                // Only a temporary receiver transfers ownership here.
+                mark := fn.Slots.len()
+                addr := self.lower_place(f, a, ctx, fn, errors)
+                fn.cleanup(ctx.layouts, mark, at)
+            } else {
+                mark := fn.Slots.len()
+                actual := self.concrete(a, ctx)
+                unused := 0usize
+                if actual == UNIT && f.ast.kind(a) == syntax.N_CALL {
+                    unused = self.lower_call(f, a, ctx, fn, errors)
+                } else {
+                    unused = self.lower_expr(f, a, ctx, fn, errors)
+                }
+                if errors.len() == 0usize && actual != UNIT {
+                    ty := self.lower_type(f, a, self.value(actual), ctx, errors)
+                    if ir.Owns(ctx.layouts, ty) {
+                        tmp := fn.slot(0usize, ty)
+                        fn.effect(ir.Store, tmp, unused, 0usize, at)
+                        fn.live(tmp, true)
+                    }
+                }
+                if self.terminates(f, a) {
+                    // exit has no normal successor even though its host ABI is void.
+                    if !fn.closed() { fn.effect(ir.Trap, 12usize, 0usize, 0usize, at) }
+                } else { fn.cleanup(ctx.layouts, mark, at) }
+            }
+        } else if k == syntax.N_RETURN {
+            value := 0usize
+            if a != 0usize && f.ast.kind(a) != syntax.N_UNITLIT {
+                returned := self.concrete(a, ctx)
+                if (fn.ReturnsAddress || self.shape(self.value(returned)).tag == SLICE) && self.storage_root(f, a) == 0usize && f.ast.kind(a) != syntax.N_STRING && !self.raw_projection(f, a) {
+                    f.error(a, "IR_UNSUPPORTED", "returned access needs a borrowed source", errors)
+                    return
+                }
+                if fn.ReturnsAddress {
+                    value = self.lower_place(f, a, ctx, fn, errors)
+                } else {
+                    value = self.lower_expr(f, a, ctx, fn, errors)
+                }
+                if fn.Result == ir.Void { value = 0usize }
+            }
+            fn.cleanup(ctx.layouts, 0usize, at)
+            fn.effect(ir.Return, value, 0usize, 0usize, at)
+        } else if k == syntax.N_MATCH {
+            self.lower_match(f, n, ctx, fn, lp, errors)
+        } else if k == syntax.N_IF {
+            yes := fn.label()
+            no := fn.label()
+            self.lower_condition(f, a, yes, no, ctx, fn, errors)
+            before := fn.snapshot()
+            fn.start(yes, at)
+            self.lower_stmt(f, b, ctx, fn, lp, errors)
+            join := 0usize
+            if !fn.closed() {
+                join = fn.label()
+                fn.effect(ir.Jump, join, 0usize, 0usize, at)
+            }
+            after := fn.snapshot()
+            fn.restore(before.as_view())
+            fn.start(no, at)
+            self.lower_stmt(f, f.ast.child(n, 2usize), ctx, fn, lp, errors)
+            if join != 0usize {
+                if !fn.closed() { fn.effect(ir.Jump, join, 0usize, 0usize, at) }
+                fn.restore(after.as_view())
+                fn.start(join, at)
+            }
+        } else if k == syntax.N_FOR {
+            self.lower_for(f, n, ctx, fn, errors)
+        } else if k == syntax.N_WHILE {
+            head := fn.label()
+            body := fn.label()
+            fn.effect(ir.Jump, head, 0usize, 0usize, at)
+            fn.start(head, at)
+            loop := loop_targets(head, 0usize, fn.Slots.len())
+            if always_true(f, a) {
+                fn.effect(ir.Jump, body, 0usize, 0usize, at)
+            } else {
+                loop.done = fn.label()
+                self.lower_condition(f, a, body, loop.done, ctx, fn, errors)
+                loop.after = fn.snapshot()
+                loop.mark = fn.Slots.len()
+            }
+            fn.start(body, at)
+            self.lower_stmt(f, b, ctx, fn, loop, errors)
+            if !fn.closed() { fn.effect(ir.Jump, head, 0usize, 0usize, at) }
+            if loop.done != 0usize {
+                fn.restore(loop.after.as_view())
+                fn.start(loop.done, at)
+            }
+        } else if (k == syntax.N_BREAK || k == syntax.N_CONTINUE) && lp.head != 0usize {
+            fn.cleanup(ctx.layouts, lp.mark, at)
+            target := lp.head
+            if k == syntax.N_BREAK {
+                if lp.done == 0usize {
+                    lp.done = fn.label()
+                    lp.after = fn.snapshot()
+                }
+                target = lp.done
+            }
+            fn.effect(ir.Jump, target, 0usize, 0usize, at)
+        } else {
+            f.error(n, "IR_UNSUPPORTED", "unsupported statement in typed IR", errors)
+        }
+    }
+}

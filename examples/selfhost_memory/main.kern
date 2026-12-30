@@ -1,0 +1,25 @@
+//! phase: 6
+//! expect: output selfhost_memory
+module demo
+
+struct Job { id: u64 }
+impl Job {
+    destructor(edit self) {
+        print_str("done ")
+        print_u64(self.id)
+        println()
+    }
+}
+
+func main() {
+    queue := Box[[2]Job].new([Job { id: 1u64 }, Job { id: 2u64 }])
+    with jobs := queue.at() {
+        first := replace(jobs[0], Job { id: 3u64 })
+        print_str("running ")
+        print_u64(first.id)
+        println()
+    }
+    print_str("draining")
+    println()
+    drop(queue)
+}

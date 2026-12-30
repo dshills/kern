@@ -1,0 +1,126 @@
+module ir
+import "std/str"
+
+func handle_declarations(o: edit[str.String]) {
+    o.push_str("declare ptr @kern_shared_new(i64, ptr, ptr)\ndeclare ptr @kern_mutex_new(i64, ptr, ptr)\n")
+    o.push_str("declare void @kern_shared_try_new(i64, ptr, ptr, ptr, i64, ptr)\n")
+    o.push_str("declare void @kern_mutex_try_new(i64, ptr, ptr, ptr, i64, ptr)\n")
+    o.push_str("declare ptr @kern_shared_get(ptr)\ndeclare ptr @kern_shared_clone(ptr, ptr)\n")
+    o.push_str("declare void @kern_shared_drop(ptr, ptr)\ndeclare void @kern_mutex_drop(ptr, ptr)\n")
+    o.push_str("declare ptr @kern_mutex_lock(ptr, ptr)\ndeclare void @kern_mutex_unlock(ptr)\n")
+    o.push_str("declare i32 @kern_mutex_try_lock(ptr)\ndeclare ptr @kern_mutex_data(ptr)\n")
+    o.push_str("declare ptr @kern_condvar_new(ptr)\ndeclare void @kern_condvar_try_new(ptr, i64, ptr)\n")
+    o.push_str("declare void @kern_condvar_drop(ptr)\ndeclare void @kern_condvar_wait(ptr, ptr, ptr)\n")
+    o.push_str("declare i32 @kern_condvar_wait_ns(ptr, ptr, i64, ptr)\n")
+    o.push_str("declare void @kern_condvar_notify_one(ptr)\ndeclare void @kern_condvar_notify_all(ptr)\n")
+}
+
+func handle_symbol(o: edit[str.String], kind: usize) {
+    if kind == SharedHandle { o.push_str("@kern_shared") }
+    if kind == MutexHandle { o.push_str("@kern_mutex") }
+    if kind == Condition { o.push_str("@kern_condvar") }
+}
+
+func drop_pointer(o: edit[str.String], layouts: view[Vec[Layout]], ty: usize) {
+    if Owns(layouts, ty) { ref(o, "@drop.", ty) } else { o.push_str("null") }
+}
+
+func wrap_handle(o: edit[str.String], i: usize, ty: usize, prefix: view[]u8) {
+    result_name(o, i)
+    ref(o, "insertvalue %t", ty)
+    o.push_str(" poison, ptr ")
+    ref(o, prefix, i)
+    o.push_str(", 0\n")
+}
+
+impl Function {
+    func handle_storage(view self, o: edit[str.String], i: usize, s: Step) {
+        if s.x != 0usize {
+            ref(o, "  %source", i)
+            o.push_str(" = alloca ")
+            type_name(o, self.code.as_view()[s.x].ty, true)
+            o.push(10u8)
+        }
+        if s.op == HandleTry {
+            ref(o, "  %created", i)
+            ref(o, " = alloca %t", s.ty)
+            o.push(10u8)
+        }
+    }
+}
+
+func make_handle(o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]]) {
+    ty := handle_type(layouts, s)
+    kind := layouts.get(ty - Aggregate).Kind
+    elem := Void
+    if kind != Condition {
+        elem = layouts.get(ty - Aggregate).Fields.as_view()[0usize]
+        o.push_str("  store ")
+        value(o, elem, s.x)
+        ref(o, ", ptr %source", i)
+        o.push(10u8)
+    }
+    if s.op == HandleTry {
+        o.push_str("  call void ")
+        handle_symbol(o, kind)
+        o.push_str("_try_new(")
+    } else {
+        ref(o, "  %created", i)
+        o.push_str(" = call ptr ")
+        handle_symbol(o, kind)
+        o.push_str("_new(")
+    }
+    if kind != Condition {
+        ref(o, "i64 ", representation(layouts, elem).Size)
+        ref(o, ", ptr %source", i)
+        o.push_str(", ")
+        // On failure the runtime destroys the source exactly once.
+        if s.op == HandleTry {
+            o.push_str("ptr ")
+            drop_pointer(o, layouts, elem)
+            o.push_str(", ")
+        }
+    }
+    if s.op == HandleTry {
+        ref(o, "ptr %created", i)
+        ref(o, ", i64 ", layouts.get(s.ty - Aggregate).Offsets.as_view()[0usize])
+        o.push_str(", ")
+    }
+    indexed_name(o, "ptr @loc.", id, i)
+    o.push_str(")\n")
+    if s.op == HandleTry {
+        result_name(o, i)
+        ref(o, "load %t", s.ty)
+        ref(o, ", ptr %created", i)
+        o.push(10u8)
+    } else { wrap_handle(o, i, s.ty, "%created") }
+}
+
+impl Function {
+    func handle_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
+        op := s.op
+        if op == HandleNew || op == HandleTry { make_handle(o, id, i, s, layouts); return }
+        ref(o, "  %handle", i)
+        ref(o, " = load ptr, ptr %v", s.x)
+        access_alignment(o, unaligned)
+        o.push(10u8)
+        if op == SharedPtr { result_name(o, i); o.push_str("call ptr @kern_shared_get") }
+        if op == SharedClone { ref(o, "  %clone", i); o.push_str(" = call ptr @kern_shared_clone") }
+        if op == MutexLock { o.push_str("  call ptr @kern_mutex_lock") }
+        if op == GuardPtr || op == MutexData { result_name(o, i); o.push_str("call ptr @kern_mutex_data") }
+        if op == MutexTry { ref(o, "  %status", i); o.push_str(" = call i32 @kern_mutex_try_lock") }
+        if op == MutexUnlock { o.push_str("  call void @kern_mutex_unlock") }
+        if op == NotifyOne { o.push_str("  call void @kern_condvar_notify_one") }
+        if op == NotifyAll { o.push_str("  call void @kern_condvar_notify_all") }
+        if op == CondWait { o.push_str("  call void @kern_condvar_wait") }
+        if op == CondWaitNs { ref(o, "  %status", i); o.push_str(" = call i32 @kern_condvar_wait_ns") }
+        ref(o, "(ptr %handle", i)
+        if op == CondWait || op == CondWaitNs { ref(o, ", ptr %v", s.y) }
+        if op == CondWaitNs { ref(o, ", i64 %v", s.z) }
+        if handle_location(op) { indexed_name(o, ", ptr @loc.", id, i) }
+        o.push_str(")\n")
+        if op == MutexLock { wrap_handle(o, i, s.ty, "%handle") }
+        if op == SharedClone { wrap_handle(o, i, s.ty, "%clone") }
+        if op == MutexTry || op == CondWaitNs { runtime_bool(o, i) }
+    }
+}

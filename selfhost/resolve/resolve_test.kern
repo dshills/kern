@@ -1,0 +1,259 @@
+module resolve
+import "std/str"
+import "std/regex"
+import "syntax"
+
+func test_paths() {
+    p := absolute("/a/b", ".././c//main.kern")
+    expect(p.equals("/a/c/main.kern"))
+    expect(valid_path("lib/codec", false))
+    expect(!valid_path("lib/../codec", false))
+    expect(!valid_path("lib//codec", false))
+    expect(!valid_path("lib\\codec", false))
+    expect(!valid_path("lib/\x00", false))
+    expect(!valid_path("/lib", true))
+}
+
+func test_prelude_offsets() {
+    src := Vec[u8].new()
+    src.extend("a //@debug\r\nb //@release\nlast")
+    with buf := src.as_edit() { select_prelude(buf, "//@release") }
+    expect(str.equal(src.as_view(), "a //@debug\r\n            \nlast"))
+}
+
+func test_lexical_binding() {
+    src := Vec[u8].new()
+    src.extend("module app\nfunc f(x: u64) -> u64 { y := x; return y }\n")
+    ast := syntax.ParseFile(src, false)
+    expect(ast.valid())
+    g := new_graph()
+    g.files.push(Unit { partial: false, dirty: Vec[usize].new(), path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize })
+    errors := new_diagnostics()
+    idx := resolve_graph(g, errors)
+    expect(errors.len() == 0usize)
+    expect(idx.decls.len() == 3usize)
+    expect(idx.bindings.len() == 2usize)
+    expect(idx.bindings.get(0usize).id == 2usize)
+    expect(idx.bindings.get(1usize).id == 3usize)
+    expect(idx.locals.len() == 0usize)
+}
+
+func expect_types(src: own Vec[u8], summary: view[]u8) {
+    ast := syntax.ParseFile(src, false)
+    expect(ast.valid())
+    g := new_graph()
+    g.files.push(Unit { partial: false, dirty: Vec[usize].new(), path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize })
+    errors := new_diagnostics()
+    idx := resolve_graph(g, errors)
+    expect(errors.len() == 0usize)
+    text := str.String.new()
+    tests := Vec[TestSpec].new()
+    filter := TestFilter { pattern: None }
+    check_types(g, idx, false, 0usize, text, tests, filter, errors)
+    expect(errors.len() == 0usize)
+    expect(text.equals(summary))
+}
+
+func test_closure_types() {
+    src := Vec[u8].new()
+    src.extend("module app\nfunc apply(f: closure(u8) -> u8, x: u8) -> u8 { return f(x) }\n")
+    src.extend("func sum(k: u8) -> u8 { return apply(|x| apply(|y| x + y + k, 1), 2) }\n")
+    expect_types(src, "signatures=2 calls=3 generic_calls=0 deferred=0\n")
+}
+
+func test_instantiation() {
+    src := Vec[u8].new()
+    src.extend("module app\nfunc id[T: Copy](x: T) -> T { return x }\nfunc f() -> bool { n := id(1u8); return id(true) }\n")
+    expect_types(src, "signatures=2 calls=2 generic_calls=2 deferred=0\n")
+}
+
+func test_integer_limits() {
+    expect(fits_integer(I8, 128u64, true))
+    expect(!fits_integer(I8, 128u64, false))
+    expect(!fits_integer(U64, 1u64, true))
+    expect(fits_integer(U64, 18446744073709551615u64, false))
+    expect(!fits_integer(I64, 9223372036854775808u64, false))
+    expect(fits_integer(I64, 9223372036854775808u64, true))
+}
+
+func test_generic_dispatch() {
+    src := Vec[u8].new()
+    src.extend("module app\ninterface Echo { func echo[A: Copy](view self, x: A) -> A }\n")
+    src.extend("impl Echo for u8 { func echo[B: Copy](view self, x: B) -> B { return x } }\n")
+    src.extend("func call[T: Echo](v: view[T]) -> bool { return v.echo(true) }\n")
+    src.extend("func f() -> bool { x := 1u8; return call(x) }\n")
+    expect_types(src, "signatures=4 calls=2 generic_calls=2 deferred=0\n")
+}
+
+func test_capability_forwarding() {
+    src := Vec[u8].new()
+    src.extend("module app\ninterface Clock { func now(view self) -> u64 }\n")
+    src.extend("capability clock: Clock\nimpl Clock for u64 { func now(view self) -> u64 { return self } }\n")
+    src.extend("func now() -> u64 needs { clock } { return clock.now() }\n")
+    src.extend("func read() -> u64 needs { clock } { return now() }\n")
+    src.extend("func f(x: u64) -> u64 { provide { clock = x } { return read() } }\n")
+    expect_types(src, "signatures=5 calls=3 generic_calls=0 deferred=0\n")
+}
+
+func test_with_bindings() {
+    src := Vec[u8].new()
+    src.extend("module app\nfunc f(pair: func() -> (view[u8], edit[bool])) {\n")
+    src.extend("    with a, b := pair() { b = a != 0u8 }\n}\n")
+    expect_types(src, "signatures=1 calls=1 generic_calls=0 deferred=0\n")
+}
+
+func test_variant_context() {
+    src := Vec[u8].new()
+    src.extend("module app\nunion A { Miss; Hit(u8) }\nunion B { Miss; Hit(bool) }\n")
+    src.extend("func f() -> A { var x: B = Miss; x = Hit(true); return Hit(1) }\n")
+    expect_types(src, "signatures=1 calls=2 generic_calls=0 deferred=0\n")
+}
+
+func test_vector_reduction() {
+    src := Vec[u8].new()
+    src.extend("module app\nfunc f(v: [4]f32) -> f32 { return simd_reduce_add(v) }\n")
+    expect_types(src, "signatures=1 calls=1 generic_calls=0 deferred=0\n")
+}
+
+func test_ownership_join() {
+    src := Vec[u8].new()
+    src.extend("module app\nstruct Token nocopy { value: u8 }\nfunc sink(x: own Token) {}\n")
+    src.extend("func f(x: own Token, c: bool) -> u8 {\n")
+    src.extend("    if c { sink(x); x = Token { value: 2 } }\n    return x.value\n}\n")
+    expect_types(src, "signatures=2 calls=1 generic_calls=0 deferred=0\n")
+}
+
+func test_out_fields() {
+    src := Vec[u8].new()
+    src.extend("module app\nstruct P { a: u8; b: u8 }\n")
+    src.extend("func fill(x: out P, c: bool) { if c { x.a = 1 } else { x.a = 2 }; x.b = x.a }\n")
+    src.extend("func read(c: bool) -> u8 { var x: P; fill(out x, c); return x.b }\n")
+    expect_types(src, "signatures=2 calls=1 generic_calls=0 deferred=0\n")
+}
+
+func test_scoped_loan_join() {
+    // An outer worker can be spawned inside an inner scope. Ending the
+    // inner scope removes only its own loans, regardless of insertion order.
+    st := new_flow(false)
+    child := st.fork()
+    child.add_loan(ScopedLoan { scope: 2usize, root: 3usize, expr: 4usize, mutable: false })
+    child.add_loan(ScopedLoan { scope: 1usize, root: 5usize, expr: 6usize, mutable: true })
+    child.finish_scope(2usize)
+    st.merge_loans(child)
+    st.merge_loans(child)
+    expect(st.loans.len() == 1usize)
+    expect(st.loans.as_view()[0usize].root == 5usize)
+    st.finish_scope(1usize)
+    expect(st.loans.len() == 0usize)
+}
+
+func test_name_table_growth() {
+    table := NameTable.new()
+    for i in 0usize..257usize {
+        name := str.String.from("entry")
+        name.push_u64(u64(i))
+        table.insert(name.as_view(), i + 1usize)
+    }
+    for i in 0usize..257usize {
+        name := str.String.from("entry")
+        name.push_u64(u64(i))
+        expect(lookup(table, name.as_view()) == i + 1usize)
+    }
+    table.insert("entry0", 0usize)
+    expect(map_has(table, "entry0"))
+    expect(lookup(table, "entry0") == 0usize)
+    expect(!map_has(table, "entry257"))
+    expect(table.entries.len() == 257usize)
+}
+
+func test_directive_kinds() {
+    expect(expected_outcome(" return\r") == 0usize)
+    expect(expected_outcome("trap\tbounds") == 1usize)
+    expect(expected_outcome("trap  overflow ") == 2usize)
+    expect(expected_outcome("trap explicit") == 12usize)
+    expect(expected_outcome("trap unreachable") == 13usize)
+    expect(expected_outcome("trap") > 13usize)
+    expect(expected_outcome("trap bad") > 13usize)
+    expect(expected_outcome("trap explicit again") > 13usize)
+}
+
+func test_name_filter() {
+    filter := TestFilter { pattern: None }
+    scratch := regex.Scratch.new()
+    expect(filter.accepts("lib.test_first", scratch))
+    expect(filter.compile("^app\\.test_(?:push|pop)\\d+$"))
+    expect(filter.accepts("app.test_push17", scratch))
+    expect(!filter.accepts("lib.test_pop1", scratch))
+    expect(!filter.accepts("app.test_push", scratch))
+    expect(filter.compile("test_.$"))
+    expect(filter.accepts("lib.test_π", scratch))
+    expect(!filter.accepts("lib.test_東京", scratch))
+    expect(!filter.compile("("))
+    expect(!filter.compile("a**"))
+    expect(!filter.compile("[z-a]"))
+}
+
+func test_name_corrections() {
+    expect(name_distance("total", "totl", 1usize) == 1usize)
+    expect(name_distance("totl", "total", 1usize) == 1usize)
+    expect(name_distance("abc", "abc", 0usize) == 0usize)
+    expect(name_distance("値段", "値断", 1usize) == 1usize)
+    expect(name_distance("π", "π東京", 2usize) == 2usize)
+    expect(name_distance("π東京", "π", 1usize) > 1usize)
+    expect(name_distance("abcdef", "abcxyz", 2usize) > 2usize)
+    near := Nearest.new("count")
+    near.consider("count", "count")
+    near.consider("count", "court")
+    near.consider("count", "couch")
+    near.consider("count", "bound")
+    near.consider("count", "counT")
+    expect(near.name.equals("counT"))
+    short := Nearest.new("ab")
+    short.consider("ab", "xy")
+    expect(short.name.len() == 0usize)
+}
+
+func dev_unit(text: view[]u8) -> Unit {
+    src := Vec[u8].new()
+    src.extend(text)
+    ast := syntax.ParseFile(src, false)
+    expect(ast.valid())
+    return Unit { partial: false, dirty: Vec[usize].new(), path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize }
+}
+
+func test_dev_body_edits() {
+    old := dev_unit("module app\nfunc f() { print_u64(1) }\nfunc g() {}\nfunc h() {}\n")
+    next := dev_unit("module app\nfunc f() { x := 42u64; print_u64(x) }\nfunc g() {}\nfunc h() { println() }\n")
+    names := Vec[str.String].new()
+    expect(next.changes(old, names))
+    expect(names.len() == 2usize)
+    expect(names.get(0usize).equals("app.f"))
+    expect(names.get(1usize).equals("app.h"))
+    next.partial = true
+    list := next.ast.declarations()
+    expect(next.check_body(next.ast.child(list, 0usize)))
+    expect(!next.check_body(next.ast.child(list, 1usize)))
+    expect(next.check_body(next.ast.child(list, 2usize)))
+}
+
+func test_dev_invalidation() {
+    old := dev_unit("module app\nfunc f() {}\nfunc g() {}\n")
+    signature := dev_unit("module app\nfunc f() { println() }\nfunc g(x: u8) {}\n")
+    directive := dev_unit("module app\nfunc f() {}\n//! prop: cases=10\nfunc g() {}\n")
+    names := Vec[str.String].new()
+    expect(!signature.changes(old, names))
+    expect(!directive.changes(old, names))
+    // The AST was exchanged for a quiet poll. Restore the old snapshot
+    // before a new edit can reuse any of its bodies.
+    g := new_graph()
+    g.prior.push(None)
+    g.prior.push(Some(signature))
+    g.files.push(old)
+    g.files.push(directive)
+    restore_prior(g)
+    expect(g.files.len() == 0usize)
+    match g.prior.get(1usize) {
+        Some(f) => expect(str.equal(f.ast.source(), "module app\nfunc f() { println() }\nfunc g(x: u8) {}\n"))
+        None => expect(false)
+    }
+}

@@ -1,0 +1,200 @@
+module resolve
+import "syntax"
+import "ir"
+import "std/str"
+
+struct CursorMethod { target: usize; result: usize }
+
+impl CursorMethod {
+    func call(view self, fn: edit[ir.Function], receiver: usize, index: usize, op: usize, ty: usize, at: ir.Span) -> usize {
+        first := fn.Args.len()
+        fn.Args.push(receiver)
+        if index != 0usize { fn.Args.push(index) }
+        return fn.emit(ir.Op(op, ty, self.target, first, fn.Args.len() - first, at))
+    }
+}
+
+impl Typing {
+    // Resolve the implicit calls against the concrete receiver. The same
+    // specialization cache serves explicit calls and cursor operations.
+    func cursor_method(edit self, f: view[Unit], iter: usize, owner: usize, name: view[]u8, ctx: edit[Lowering], errors: edit[Diagnostics]) -> CursorMethod {
+        if errors.len() != 0usize { return zero[CursorMethod]() }
+        i := self.member_index(self.owner_key(owner), name, syntax.N_FUNC)
+        if i != self.members.len() {
+            selected := self.select_member(f, iter, owner, i, errors)
+            scope := self.members.get(i).scope
+            sig := self.shape(selected.ty)
+            param := self.shape(sig.a)
+            getter := str.starts_with(name, "cursor_get") || str.starts_with(name, "cursor_entry")
+            indexed := getter || str.equal(name, "cursor_next")
+            args := sig.a == 0usize
+            if indexed { args = param.a == USIZE && param.b == 0usize && param.key == 0usize }
+            mode := 1usize
+            if str.equal(name, "cursor_get_mut") || str.equal(name, "cursor_entry_mut") { mode = 2usize }
+            if args && selected.params == 0usize && selected.receiver_mode == mode &&
+                ctx.templates.as_view()[scope].node != 0usize && (getter || sig.b == USIZE) {
+                id := ctx.request(f, iter, scope, owner, 0usize, errors)
+                return CursorMethod { target: id, result: sig.b }
+            }
+        }
+        f.error(iter, "IR_UNSUPPORTED", "invalid cursor method signature", errors)
+        return zero[CursorMethod]()
+    }
+
+    func loop_binding(view self, decl: usize, elem: usize, addr: usize, ctx: edit[Lowering], fn: edit[ir.Function], at: ir.Span) {
+        if self.borrowed_element(decl) {
+            ctx.aliases.push(Alias { decl: decl, addr: addr })
+        } else {
+            value := fn.emit(ir.Op(ir.Read, elem, addr, 0usize, 0usize, at))
+            snapshot := fn.slot(decl, elem)
+            fn.effect(ir.Store, snapshot, value, 0usize, at)
+        }
+    }
+
+    func cursor_binding(edit self, f: view[Unit], iter: usize, owner: usize, receiver: usize, index: usize, first: usize, second: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) {
+        at := ir_span(f, iter)
+        mut := self.cursor_edit(first) || self.cursor_edit(second)
+        getter := str.String.from("cursor_get")
+        if second != 0usize { getter = str.String.from("cursor_entry") }
+        if mut { getter.push_str("_mut") }
+        method := self.cursor_method(f, iter, owner, getter.as_view(), ctx, errors)
+        if errors.len() != 0usize { return }
+        result := self.shape(method.result)
+        part := method.result
+        other := 0usize
+        if second != 0usize && result.tag == TUPLE && self.count(result.a) == 2usize {
+            pair := self.shape(result.a)
+            part = pair.a
+            other = self.shape(pair.b).a
+        }
+        if !self.cursor_part(first, part, ctx) || !self.cursor_part(second, other, ctx) {
+            f.error(iter, "IR_UNSUPPORTED", "cursor getter has incompatible accesses", errors)
+            return
+        }
+        ty := self.lower_type(f, iter, self.value(method.result), ctx, errors)
+        if errors.len() != 0usize { return }
+        if second == 0usize {
+            addr := method.call(fn, receiver, index, ir.CallAddr, ty, at)
+            self.loop_binding(first, ty, addr, ctx, fn, at)
+        } else {
+            value := method.call(fn, receiver, index, ir.Call, ty, at)
+            for i in 0usize..2usize {
+                decl := first
+                if i == 1usize { decl = second }
+                addr := ctx.access_field(fn, ty, value, i, at)
+                field := ctx.layouts.get(ty - ir.Aggregate).Fields.as_view()[i]
+                elem := ctx.layouts.get(field - ir.Aggregate).Fields.as_view()[0usize]
+                self.loop_binding(decl, elem, addr, ctx, fn, at)
+            }
+        }
+    }
+
+    func cursor_part(edit self, decl: usize, part: usize, ctx: view[Lowering]) -> bool {
+        if decl == 0usize { return part == 0usize }
+        tag := self.shape(part).tag
+        if tag != EDIT && (tag != VIEW || self.cursor_edit(decl)) { return false }
+        expected := self.substitute(self.symbols.as_view()[decl].ty, ctx.bindings)
+        return self.single_address(part) && self.value(part) == expected
+    }
+
+    // Evaluate the source once and keep its temporary owners alive until
+    // the loop exits. The private cursor advances before the body, so
+    // continue and assignments to the visible index cannot skip an update.
+    func lower_for(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) {
+        iter := f.ast.child(n, 0usize)
+        at := ir_span(f, iter)
+        mark := fn.Slots.len()
+        index_type := ir.U64
+        elem := ir.Void
+        seq := 0usize
+        begin := 0usize
+        end := 0usize
+        cursor := 0usize
+        advance := zero[CursorMethod]()
+        limit := zero[CursorMethod]()
+        range := f.ast.kind(iter) == syntax.N_RANGE
+        if range {
+            actual := self.concrete(n, ctx)
+            index_type = self.lower_type(f, n, actual, ctx, errors)
+            begin = self.lower_expr(f, f.ast.child(iter, 0usize), ctx, fn, errors)
+            end = self.lower_expr(f, f.ast.child(iter, 1usize), ctx, fn, errors)
+        } else {
+            actual := self.concrete(iter, ctx)
+            shape := self.shape(self.value(actual))
+            seq = self.lower_place(f, iter, ctx, fn, errors)
+            if shape.tag == NAMED {
+                cursor = self.value(actual)
+                start := self.cursor_method(f, iter, cursor, "cursor_first", ctx, errors)
+                advance = self.cursor_method(f, iter, cursor, "cursor_next", ctx, errors)
+                limit = self.cursor_method(f, iter, cursor, "cursor_end", ctx, errors)
+                if errors.len() != 0usize { return }
+                begin = start.call(fn, seq, 0usize, ir.Call, ir.U64, at)
+            } else if shape.tag == ARRAY || shape.tag == SLICE {
+                elem = self.lower_type(f, iter, shape.a, ctx, errors)
+                begin = fn.literal(ir.U64, 0u64, false, at)
+                if shape.tag == ARRAY {
+                    end = fn.literal(ir.U64, u64(shape.key), false, at)
+                } else {
+                    end = fn.emit(ir.Op(ir.Length, ir.U64, seq, 0usize, 0usize, at))
+                }
+            } else {
+                f.error(iter, "IR_UNSUPPORTED", "expected a range, array, slice or cursor", errors)
+                return
+            }
+        }
+        if errors.len() != 0usize { return }
+        counter := fn.slot(0usize, index_type)
+        fn.effect(ir.Store, counter, begin, 0usize, at)
+        head := fn.label()
+        body := fn.label()
+        done := fn.label()
+        fn.effect(ir.Jump, head, 0usize, 0usize, at)
+        fn.start(head, at)
+        index := fn.emit(ir.Op(ir.Load, index_type, counter, 0usize, 0usize, at))
+        if cursor != 0usize { end = limit.call(fn, seq, 0usize, ir.Call, ir.U64, at) }
+        inside := fn.emit(ir.Op(ir.Lt, ir.Bool, index, end, 0usize, at))
+        fn.effect(ir.Branch, inside, body, done, at)
+        before := fn.snapshot()
+        fn.start(body, at)
+        next := 0usize
+        if cursor != 0usize {
+            next = advance.call(fn, seq, index, ir.Call, ir.U64, at)
+        } else {
+            one := fn.literal(index_type, 1u64, false, at)
+            // The loop condition ensures the increment is representable.
+            // The source-level loop has no checked arithmetic operation.
+            if ctx.source_effects {
+                next = fn.emit(ir.Op(ir.Wrapping, index_type, index, one, ir.Add, at))
+            } else { next = fn.emit(ir.Op(ir.Add, index_type, index, one, 0usize, at)) }
+        }
+        fn.effect(ir.Store, counter, next, 0usize, at)
+        aliases := ctx.aliases.len()
+        decl := self.id(n)
+        second := 0usize
+        if len(f.ast.second(n)) != 0usize {
+            for binding in self.second.as_view() {
+                if binding.slot == self.offset + n { second = binding.id }
+            }
+        }
+        if cursor != 0usize {
+            self.cursor_binding(f, iter, cursor, seq, index, decl, second, ctx, fn, errors)
+        } else {
+            if range || second != 0usize {
+                visible := fn.slot(decl, index_type)
+                fn.effect(ir.Store, visible, index, 0usize, at)
+                decl = second
+            }
+            if !range {
+                addr := fn.emit(ir.Op(ir.IndexPtr, elem, seq, index, 0usize, at))
+                self.loop_binding(decl, elem, addr, ctx, fn, at)
+            }
+        }
+        lp := loop_targets(head, done, fn.Slots.len())
+        self.lower_stmt(f, f.ast.child(n, 1usize), ctx, fn, lp, errors)
+        ctx.aliases.resize(aliases, zero[Alias]())
+        if !fn.closed() { fn.effect(ir.Jump, head, 0usize, 0usize, at) }
+        fn.restore(before.as_view())
+        fn.start(done, at)
+        fn.cleanup(ctx.layouts, mark, at)
+    }
+}

@@ -1,0 +1,97 @@
+module resolve
+import "ir"
+import "std/str"
+
+impl Typing {
+    func sync_op(view self, f: view[Unit], n: usize, a: usize) -> usize {
+        with name := f.ast.spelling(a) {
+            if self.core_owner(n, "Atomic") { return ir.AtomicMethod(name) }
+            if self.core_owner(n, "Shared") || self.core_owner(n, "Mutex") || self.core_owner(n, "Condvar") {
+                if str.equal(name, "new") { return ir.HandleNew }
+                if str.equal(name, "try_new") { return ir.HandleTry }
+                if str.equal(name, "get") { return ir.SharedPtr }
+                if str.equal(name, "clone") { return ir.SharedClone }
+                if str.equal(name, "lock") { return ir.MutexLock }
+                if str.equal(name, "try_acquire") { return ir.MutexTry }
+                if str.equal(name, "held") { return ir.MutexData }
+                if str.equal(name, "unlock") { return ir.MutexUnlock }
+                if str.equal(name, "notify_one") { return ir.NotifyOne }
+                if str.equal(name, "notify_all") { return ir.NotifyAll }
+                if str.equal(name, "wait") { return ir.CondWait }
+                if str.equal(name, "wait_ns") { return ir.CondWaitNs }
+            }
+            if self.symbol(a).prelude {
+                if str.equal(name, "fence") { return ir.Fence }
+                if str.equal(name, "park") { return ir.Park }
+                if str.equal(name, "park_ns") { return ir.ParkNs }
+                if str.equal(name, "unpark_one") { return ir.WakeOne }
+                if str.equal(name, "unpark_all") { return ir.WakeAll }
+            }
+        }
+        return 0usize
+    }
+
+    func lower_sync(edit self, f: view[Unit], n: usize, op: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        mark := fn.Slots.len()
+        at := ir_span(f, n)
+        a := f.ast.child(n, 0usize)
+        args := f.ast.child(n, 1usize)
+        actual := self.concrete(n, ctx)
+        ty := ir.Void
+        if actual != UNIT { ty = self.lower_type(f, n, self.value(actual), ctx, errors) }
+        x := 0usize
+        y := 0usize
+        z := 0usize
+        orders := 0u64
+        if op == ir.HandleNew || op == ir.HandleTry {
+            if f.ast.child_count(args) != 0usize {
+                x = self.lower_expr(f, f.ast.child(f.ast.child(args, 0usize), 0usize), ctx, fn, errors)
+            }
+        } else if op >= ir.SharedPtr && op <= ir.NotifyAll {
+            receiver := f.ast.child(a, 0usize)
+            x = self.lower_place(f, receiver, ctx, fn, errors)
+            if op == ir.MutexLock {
+                recv := self.concrete(receiver, ctx)
+                mutex := self.lower_type(f, receiver, self.value(recv), ctx, errors)
+                if errors.len() != 0usize { return 0usize }
+                guard := ir.GuardType(ctx.layouts, mutex)
+                lock := fn.emit(ir.Op(op, guard, x, 0usize, 0usize, at))
+                slot := fn.slot(0usize, guard)
+                fn.effect(ir.Store, slot, lock, 0usize, at)
+                fn.live(slot, true)
+                addr := fn.emit(ir.Op(ir.SlotAddr, guard, slot, 0usize, 0usize, at))
+                return fn.emit(ir.Op(ir.GuardPtr, ty, addr, 0usize, 0usize, at))
+            }
+            if op == ir.CondWait || op == ir.CondWaitNs {
+                y = self.lower_place(f, f.ast.child(f.ast.child(args, 0usize), 0usize), ctx, fn, errors)
+                if op == ir.CondWaitNs {
+                    z = self.lower_expr(f, f.ast.child(f.ast.child(args, 1usize), 0usize), ctx, fn, errors)
+                }
+            }
+        } else if op == ir.AtomicNew {
+            x = self.lower_expr(f, f.ast.child(f.ast.child(args, 0usize), 0usize), ctx, fn, errors)
+        } else if op >= ir.Park && op <= ir.WakeAll {
+            x = self.lower_place(f, f.ast.child(f.ast.child(args, 0usize), 0usize), ctx, fn, errors)
+            if op == ir.Park || op == ir.ParkNs {
+                y = self.lower_expr(f, f.ast.child(f.ast.child(args, 1usize), 0usize), ctx, fn, errors)
+            }
+            if op == ir.ParkNs {
+                z = self.lower_expr(f, f.ast.child(f.ast.child(args, 2usize), 0usize), ctx, fn, errors)
+            }
+        } else {
+            orders = self.orders(f, args, op)
+            if op != ir.Fence {
+                x = self.lower_place(f, f.ast.child(a, 0usize), ctx, fn, errors)
+                if op != ir.AtomicLoad {
+                    y = self.lower_expr(f, f.ast.child(f.ast.child(args, 0usize), 0usize), ctx, fn, errors)
+                }
+                if op == ir.AtomicCas || op == ir.AtomicWeak {
+                    z = self.lower_expr(f, f.ast.child(f.ast.child(args, 1usize), 0usize), ctx, fn, errors)
+                }
+            }
+        }
+        result := fn.emit(ir.SyncOp(op, ty, x, y, z, orders, at))
+        if !self.access_result(actual) { fn.cleanup(ctx.layouts, mark, at) }
+        return result
+    }
+}

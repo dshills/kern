@@ -1,9 +1,6 @@
-// The kern lexer, ported from compiler/lexer (specs/selfhost-parser): the
-// same tokens and the same newline rule (a newline token only where a
-// statement may end), for files whose identifiers are ASCII. A byte at or
-// above 0x80 outside a string or a comment is an error here, where the Go
-// lexer accepts a non-ASCII letter.
+// The compiler lexer keeps byte offsets into the owned source.
 module syntax
+import "std/str"
 
 // Token kinds.
 const EOF: u32 = 0u32
@@ -316,7 +313,7 @@ func suffix_at(src: view[]u8, i: usize) -> usize {
             while j < wl && src[i + j] == w[j] { j = j + 1usize }
             if j == wl {
                 after := i + wl
-                if !(after < n && is_word(src[after])) { return wl }
+                if !(after < n && (is_word(src[after]) || src[after] >= 128u8)) { return wl }
             }
         }
         k = k + 1usize
@@ -387,11 +384,74 @@ func one(c: u8) -> u32 {
     return 0u32
 }
 
-// lex tokenizes src into toks, recording lexical errors in errs with the
-// Go lexer's recovery (specs/selfhost-diags), and reports whether src is
-// supported: false at a byte at or above 0x80 outside a string or a
-// comment, which the Go lexer may read as a letter.
-func lex(src: view[]u8, toks: edit[Vec[Tok]], errs: edit[Vec[LexErr]]) -> bool {
+// The low two bits give the class of the last range starting at or
+// before this non-ASCII scalar. See selfhost/tools/unicode.go.
+func unicode_class(code: u32) -> u32 {
+    lo := 0usize
+    hi := len(unicode_ranges)
+    while lo + 1usize < hi {
+        mid := (lo + hi) / 2usize
+        if (unicode_ranges[mid] >> 2u32) <= code { lo = mid } else { hi = mid }
+    }
+    return unicode_ranges[lo] & 3u32
+}
+
+func quote_char(s: view[]u8, m: edit[Vec[u8]]) {
+    if len(s) == 1usize {
+        go_quote(s[0usize], m)
+        return
+    }
+    match str.utf8_decode(s, 0usize) {
+        Some(r) => {
+            m.push(34u8)
+            if unicode_class(r.code) != 0u32 {
+                m.extend(s)
+            } else {
+                var bits: u32 = 16u32
+                if r.code > 65535u32 {
+                    m.extend("\\U")
+                    bits = 32u32
+                } else {
+                    m.extend("\\u")
+                }
+                while bits > 0u32 {
+                    bits = bits - 4u32
+                    d := truncate[u8]((r.code >> bits) & 15u32)
+                    if d < 10u8 { m.push(48u8 + d) } else { m.push(87u8 + d) }
+                }
+            }
+            m.push(34u8)
+        }
+        None => trap()
+    }
+}
+
+// Stop before the first non-word rune. A digit can only continue a word.
+func word_end(src: view[]u8, start: usize) -> usize {
+    i := start
+    while i < len(src) {
+        c := src[i]
+        if c < 128u8 {
+            if !is_word(c) { return i }
+            i = i + 1usize
+        } else {
+            match str.utf8_decode(src, i) {
+                None => return i
+                Some(r) => {
+                    k := unicode_class(r.code)
+                    if k != 2u32 && !(k == 3u32 && i > start) { return i }
+                    i = i + r.len
+                }
+            }
+        }
+    }
+    return i
+}
+
+// Lex preserves every error and continues through a final EOF token.
+func Lex(src: view[]u8, toks: edit[Vec[Tok]], errs: edit[Vec[LexErr]]) {
+    toks.clear()
+    errs.clear()
     n := len(src)
     pos := 0usize
     while pos < n {
@@ -447,11 +507,21 @@ func lex(src: view[]u8, toks: edit[Vec[Tok]], errs: edit[Vec[LexErr]]) -> bool {
             }
             pos = pos + suffix_at(src, pos)
             if is_float { emit(toks, FLOAT, start, pos) } else { emit(toks, INT, start, pos) }
-        } else if c == 95u8 || is_letter(c) {
-            start := pos
-            while pos < n && is_word(src[pos]) { pos = pos + 1usize }
-            if pos < n && src[pos] >= 128u8 { return false }
-            emit(toks, keyword(src, start, pos), start, pos)
+        } else if c == 95u8 || is_letter(c) || c >= 128u8 {
+            end := word_end(src, pos)
+            if end > pos {
+                emit(toks, keyword(src, pos, end), pos, end)
+                pos = end
+            } else {
+                // Invalid UTF-8 consumes one byte. A valid symbol consumes
+                // its entire encoding, including when followed by a word.
+                match str.utf8_decode(src, pos) {
+                    Some(r) => { end = pos + r.len }
+                    None => { end = pos + 1usize }
+                }
+                errs.push(LexErr { s: pos, e: end, k: LE_CHAR })
+                pos = end
+            }
         } else {
             if pos + 1usize < n {
                 k := two(c, src[pos + 1usize])
@@ -463,7 +533,6 @@ func lex(src: view[]u8, toks: edit[Vec[Tok]], errs: edit[Vec[LexErr]]) -> bool {
             }
             k := one(c)
             if k == 0u32 {
-                if c >= 128u8 { return false }
                 errs.push(LexErr { s: pos, e: pos + 1usize, k: LE_CHAR })
                 pos = pos + 1usize
                 continue
@@ -474,7 +543,6 @@ func lex(src: view[]u8, toks: edit[Vec[Tok]], errs: edit[Vec[LexErr]]) -> bool {
     }
     if allows_nl(toks) { emit(toks, NL, pos, pos) }
     emit(toks, EOF, pos, pos)
-    return true
 }
 
 // hex_digit is the value of a hexadecimal digit, or 16 for any other byte.

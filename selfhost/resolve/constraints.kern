@@ -1,0 +1,174 @@
+// Bounds refer to declarations, never to an interface name alone. A where
+// clause on an owner parameter is visible only in its method's scope.
+module resolve
+import "std/str"
+import "syntax"
+
+const COPY_BOUND: usize = 1usize
+const SEND_BOUND: usize = 2usize
+const SHARE_BOUND: usize = 3usize
+
+struct Bound { variable: usize; iface: usize; marker: usize; scope: usize }
+struct MarkerCheck { offset: usize; context: usize; site: usize; actual: usize; bound: Bound }
+struct Implementation { owner: usize; iface: usize }
+
+impl Typing {
+    func record_bounds(edit self, f: view[Unit], n: usize, scope: usize, errors: edit[Diagnostics]) {
+        variable := self.symbol(n).ty
+        list := f.ast.child(n, 0usize)
+        i := 0usize
+        while i < f.ast.child_count(list) {
+            b := f.ast.child(list, i)
+            i = i + 1usize
+            iface := self.id(b)
+            marker := 0usize
+            if iface == 0usize {
+                marker = marker_id(f.ast.spelling(b))
+            }
+            if marker == 0usize && self.symbol(b).kind != syntax.N_INTERFACE {
+                f.error(b, "NAME_UNRESOLVED", f.ast.spelling(b), errors)
+                continue
+            }
+            self.bounds.push(Bound { variable: variable, iface: iface, marker: marker, scope: scope })
+        }
+    }
+
+    // Register the whole graph before reading signatures. A type argument
+    // in an earlier declaration may rely on an impl in a later file.
+    func index_impls(edit self, f: view[Unit], list: usize, errors: edit[Diagnostics]) {
+        i := 0usize
+        while i < f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            i = i + 1usize
+            k := f.ast.kind(n)
+            if k == syntax.N_IMPL {
+                name := f.ast.child(n, 1usize)
+                if name != 0usize {
+                    target := f.ast.child(n, 2usize)
+                    owner := self.id(target)
+                    if f.ast.kind(target) == syntax.N_PRIM { owner = self.owner_key(primitive(f.ast.spelling(target))) }
+                    iface := self.id(name)
+                    if self.symbol(name).kind != syntax.N_INTERFACE {
+                        f.error(name, "NAME_UNRESOLVED", f.ast.spelling(name), errors)
+                    } else {
+                        self.impls.push(Implementation { owner: owner, iface: iface })
+                    }
+                }
+                self.index_impls(f, f.ast.child(n, 3usize), errors)
+            } else if k == syntax.N_FUNC {
+                clauses := f.ast.child(n, 4usize)
+                j := 0usize
+                while j < f.ast.child_count(clauses) {
+                    clause := f.ast.child(clauses, j)
+                    scope := self.offset + n
+                    own_params := f.ast.child(n, 1usize)
+                    p := 0usize
+                    while p < f.ast.child_count(own_params) {
+                        if self.id(f.ast.child(own_params, p)) == self.id(clause) { scope = 0usize }
+                        p = p + 1usize
+                    }
+                    self.record_bounds(f, clause, scope, errors)
+                    j = j + 1usize
+                }
+            }
+        }
+    }
+
+    func satisfies(view self, actual: usize, required: Bound) -> bool {
+        if self.shape(actual).tag == PARAM {
+            for b in self.bounds.as_view() {
+                if b.variable == actual && (b.scope == 0usize || b.scope == self.context) && b.iface == required.iface && b.marker == required.marker { return true }
+            }
+            return false
+        }
+        key := self.owner_key(actual)
+        for pair in self.impls.as_view() {
+            if pair.owner == key && pair.iface == required.iface { return true }
+        }
+        return false
+    }
+
+    // Signature types can depend on a later struct's fields, destructor
+    // or conditional marker assertions. Replay these in declaration order.
+    func finish_markers(edit self, g: view[Graph], errors: edit[Diagnostics]) {
+        file := 0usize
+        i := 0usize
+        while i < self.obligations.len() {
+            check := self.obligations.as_view()[i]
+            while self.offsets.as_view()[file] != check.offset { file = file + 1usize }
+            self.context = check.context
+            self.require_bound(g.files.get(file), check.site, check.actual, check.bound, errors)
+            i = i + 1usize
+        }
+        self.context = 0usize
+        self.obligations.clear()
+    }
+
+    func require_bound(edit self, f: view[Unit], site: usize, actual: usize, b: Bound, errors: edit[Diagnostics]) {
+        if actual == 0usize { return }
+        if b.marker != 0usize {
+            if self.collecting {
+                self.obligations.push(MarkerCheck { offset: self.offset, context: self.context, site: site, actual: actual, bound: b })
+                return
+            }
+            if self.has_marker(actual, b.marker) { return }
+            if b.marker == FFI_VALUE {
+                f.error(site, "FFI_UNSUPPORTED_TYPE", "type cannot cross the C ABI", errors)
+                return
+            }
+            if b.marker == NO_INLINE_ATOMIC || b.marker == VALID_PACKED_LAYOUT {
+                f.error(site, "TYPE_PACKED_ATOMIC", "an Atomic must keep its natural alignment in a packed struct", errors)
+                return
+            }
+        } else if self.satisfies(actual, b) { return }
+        msg := str.String.new()
+        self.describe(actual, msg)
+        msg.push_str(" does not satisfy ")
+        if b.marker == COPY_BOUND { msg.push_str("Copy") }
+        if b.marker == SEND_BOUND { msg.push_str("Send") }
+        if b.marker == SHARE_BOUND { msg.push_str("Share") }
+        if b.iface != 0usize { msg.push_str(self.labels.get(b.iface).as_view()) }
+        f.error(site, "CONSTRAINT_UNSATISFIED", msg.as_view(), errors)
+    }
+
+    func check_constraints(edit self, f: view[Unit], site: usize, variable: usize, actual: usize, errors: edit[Diagnostics]) {
+        j := 0usize
+        while j < self.bounds.len() {
+            b := self.bounds.as_view()[j]
+            j = j + 1usize
+            if b.scope == 0usize && b.variable == variable { self.require_bound(f, site, actual, b, errors) }
+        }
+    }
+
+    func check_where(edit self, f: view[Unit], site: usize, scope: usize, subst: view[Vec[Argument]], errors: edit[Diagnostics]) {
+        i := 0usize
+        while i < self.bounds.len() {
+            b := self.bounds.as_view()[i]
+            i = i + 1usize
+            if b.scope == scope {
+                actual := self.substitute(b.variable, subst)
+                self.require_bound(f, site, actual, b, errors)
+            }
+        }
+    }
+
+    func bound_method(edit self, f: view[Unit], n: usize, recv: usize, static_call: bool, errors: edit[Diagnostics]) -> Selection {
+        i := 0usize
+        while i < self.bounds.len() {
+            b := self.bounds.as_view()[i]
+            i = i + 1usize
+            if b.variable != recv || b.iface == 0usize || (b.scope != 0usize && b.scope != self.context) { continue }
+            method := self.member_index(b.iface, f.ast.spelling(n), syntax.N_FUNC)
+            if method == self.members.len() { continue }
+            if self.members.get(method).receiver == static_call {
+                f.error(n, "TYPE_MISMATCH", "wrong receiver for interface function", errors)
+                return zero[Selection]()
+            }
+            subst := Vec[Argument].new()
+            subst.push(Argument { variable: self.symbols.as_view()[b.iface].self_type, actual: recv })
+            return self.specialize(method, subst)
+        }
+        f.error(n, "CONSTRAINT_REQUIRED", f.ast.spelling(n), errors)
+        return zero[Selection]()
+    }
+}

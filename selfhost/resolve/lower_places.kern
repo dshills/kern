@@ -1,0 +1,140 @@
+module resolve
+import "ir"
+import "syntax"
+import "std/str"
+
+impl Typing {
+    // A qualified capability use has field syntax, but the checker has
+    // already resolved it to the same binding as an unqualified use.
+    func local_binding(view self, k: u32, n: usize) -> bool {
+        if k == syntax.N_IDENT || k == syntax.N_CAPREF { return true }
+        if k != syntax.N_FIELDX { return false }
+        kind := self.symbol(n).kind
+        return kind == syntax.N_PBIND || kind == syntax.N_CAPREF
+    }
+
+    // Compute a place once. A temporary used as a receiver stays alive
+    // until the caller ends the access, including through a with block.
+    func lower_place(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        if errors.len() != 0usize { return 0usize }
+        k := f.ast.kind(n)
+        a := f.ast.child(n, 0usize)
+        at := ir_span(f, n)
+        actual := self.concrete(n, ctx)
+        if k == syntax.N_PAREN { return self.lower_place(f, a, ctx, fn, errors) }
+        ty := self.lower_type(f, n, self.value(actual), ctx, errors)
+        if ty == ir.Void { return 0usize }
+        seq := self.shape(self.value(actual)).tag == SLICE
+        if (k == syntax.N_IDENT || k == syntax.N_FIELDX) && (self.symbol(n).kind == syntax.N_CONST || self.symbol(n).kind == syntax.N_GLOBAL) {
+            v := ctx.constants.as_view()[self.id(n)]
+            if v.table != 0usize { return fn.emit(ir.Op(ir.TableAddr, ty, v.table - 1usize, 0usize, 0usize, at)) }
+            value := ctx.constant_value(f, n, fn, ty, v, errors)
+            if seq { return value }
+            local := fn.slot(0usize, ty)
+            fn.effect(ir.Store, local, value, 0usize, at)
+            return fn.emit(ir.Op(ir.SlotAddr, ty, local, 0usize, 0usize, at))
+        }
+        if k == syntax.N_STRING {
+            slot := fn.Strings.len()
+            fn.Strings.push(f.ast.string_literal(n))
+            return fn.emit(ir.Op(ir.Bytes, ty, slot, 0usize, 0usize, at))
+        }
+        if k == syntax.N_SLICEX {
+            base := self.lower_place(f, a, ctx, fn, errors)
+            lo := f.ast.child(n, 1usize)
+            hi := f.ast.child(n, 2usize)
+            if lo != 0usize { lo = self.lower_expr(f, lo, ctx, fn, errors) }
+            if hi != 0usize { hi = self.lower_expr(f, hi, ctx, fn, errors) }
+            // Distinguish a written slice from implicit array decay.
+            if lo == 0usize && hi == 0usize { fn.SourceEffects = fn.SourceEffects | ir.MayBounds }
+            return fn.emit(ir.Op(ir.Slice, ty, base, lo, hi, at))
+        }
+        if k == syntax.N_CALL && seq { return self.lower_call(f, n, ctx, fn, errors) }
+        if self.local_binding(k, n) {
+            decl := self.id(n)
+            for alias in ctx.aliases.as_view() {
+                if alias.decl == decl { return alias.addr }
+            }
+            slot := fn.find(decl)
+            if seq && slot < fn.Slots.len() { return fn.emit(ir.Op(ir.Load, ty, slot, 0usize, 0usize, at)) }
+            if slot < fn.Slots.len() { return fn.emit(ir.Op(ir.SlotAddr, ty, slot, 0usize, 0usize, at)) }
+            f.error(n, "IR_UNSUPPORTED", "expected a local place", errors)
+            return 0usize
+        }
+        if k == syntax.N_FIELDX || k == syntax.N_INDEX {
+            base := self.lower_place(f, a, ctx, fn, errors)
+            if k == syntax.N_FIELDX {
+                base_type := self.concrete(a, ctx)
+                field := self.ordinal(base_type, f.ast.spelling(n))
+                return fn.emit(ir.Op(ir.FieldPtr, ty, base, field, 0usize, at))
+            }
+            args := f.ast.child(n, 1usize)
+            if f.ast.child_count(args) != 1usize {
+                f.error(n, "IR_UNSUPPORTED", "expected one array index", errors)
+                return 0usize
+            }
+            index := self.lower_expr(f, f.ast.child(args, 0usize), ctx, fn, errors)
+            return fn.emit(ir.Op(ir.IndexPtr, ty, base, index, 0usize, at))
+        }
+        if self.access_result(actual) {
+            receiver := f.ast.child(a, 0usize)
+            receiver_type := self.concrete(receiver, ctx)
+            if !ctx.source_effects && k == syntax.N_CALL && f.ast.kind(a) == syntax.N_FIELDX && self.is_box(receiver_type) && (str.equal(f.ast.spelling(a), "get") || str.equal(f.ast.spelling(a), "at")) {
+                box := self.lower_place(f, receiver, ctx, fn, errors)
+                return fn.emit(ir.Op(ir.BoxPtr, ty, box, 0usize, 0usize, at))
+            }
+            if k == syntax.N_CALL { return self.lower_call(f, n, ctx, fn, errors) }
+            f.error(n, "IR_UNSUPPORTED", "unsupported access projection", errors)
+            return 0usize
+        }
+        value := self.lower_expr(f, n, ctx, fn, errors)
+        slot := fn.slot(0usize, ty)
+        fn.effect(ir.Store, slot, value, 0usize, at)
+        fn.live(slot, true)
+        return fn.emit(ir.Op(ir.SlotAddr, ty, slot, 0usize, 0usize, at))
+    }
+
+    func construct(edit self, f: view[Unit], n: usize, ty: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        actual := self.concrete(n, ctx)
+        record := f.ast.kind(n) == syntax.N_STRUCTLIT
+        list := f.ast.child(n, 0usize)
+        if record { list = f.ast.child(n, 1usize) }
+        count := f.ast.child_count(list)
+        if ty < ir.Aggregate || ctx.layouts.get(ty - ir.Aggregate).Kind == ir.Heap || ctx.layouts.get(ty - ir.Aggregate).Count != count {
+            f.error(n, "IR_UNSUPPORTED", "expected a complete aggregate literal", errors)
+            return 0usize
+        }
+        // Evaluate in source order, then arrange the operands in layout order.
+        args := Vec[ir.Operand].new()
+        args.resize(count, zero[ir.Operand]())
+        for i in 0usize..count {
+            x := f.ast.child(list, i)
+            pos := i
+            if record {
+                pos = self.ordinal(actual, f.ast.spelling(x))
+                x = f.ast.child(x, 0usize)
+            }
+            if pos >= count || args.as_view()[pos].Value != 0usize {
+                f.error(n, "IR_UNSUPPORTED", "invalid or duplicate initializer", errors)
+                return 0usize
+            }
+            v := self.lower_expr(f, x, ctx, fn, errors)
+            if errors.len() != 0usize { return 0usize }
+            with arg := args.at(pos) { arg = fn.stage(ctx.layouts, v, i + 1usize < count) }
+        }
+        first := fn.operands(args.as_view())
+        return fn.emit(ir.Op(ir.Construct, ty, first, count, 0usize, ir_span(f, n)))
+    }
+}
+
+// Read the shared SSA result directly. A slice is already a descriptor,
+// while a RawPtr still needs opening as a typed borrowed place.
+impl Lowering {
+    func access_field(view self, fn: edit[ir.Function], ty: usize, value: usize, i: usize, at: ir.Span) -> usize {
+        field := self.layouts.get(ty - ir.Aggregate).Fields.as_view()[i]
+        part := fn.emit(ir.Op(ir.AccessPart, field, value, i, 0usize, at))
+        if self.layouts.get(field - ir.Aggregate).Kind == ir.Sequence { return part }
+        elem := self.layouts.get(field - ir.Aggregate).Fields.as_view()[0usize]
+        return fn.emit(ir.Op(ir.PtrBorrow, elem, part, 0usize, 0usize, at))
+    }
+}

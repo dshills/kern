@@ -1,0 +1,1433 @@
+module ir
+import "std/str"
+
+func test_ir_invalid_edges() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    fn := NewFunction(str.String.from("demo.main"), 0usize, Void, 0usize)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    expect(!fn.validate(p))
+    fn.effect(Jump, 1usize, 0usize, 0usize, at)
+    expect(!fn.validate(p))
+    next := fn.label()
+    fn.start(next, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(!fn.validate(p))
+}
+
+func test_ir_dominance() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    fn := NewFunction(str.String.from("demo.main"), 0usize, S32, 0usize)
+    at := zero[Span]()
+    first := fn.label()
+    yes := fn.label()
+    no := fn.label()
+    merge := fn.label()
+    fn.start(first, at)
+    x := fn.slot(1usize, S32)
+    c := fn.literal(Bool, 1u64, false, at)
+    fn.effect(Branch, c, yes, no, at)
+    fn.start(yes, at)
+    a := fn.literal(S32, 1u64, false, at)
+    fn.effect(Store, x, a, 0usize, at)
+    fn.effect(Jump, merge, 0usize, 0usize, at)
+    fn.start(no, at)
+    b := fn.literal(S32, 2u64, false, at)
+    store := fn.code.len()
+    fn.effect(Store, x, b, 0usize, at)
+    fn.effect(Jump, merge, 0usize, 0usize, at)
+    fn.start(merge, at)
+    v := fn.emit(Op(Load, S32, x, 0usize, 0usize, at))
+    ret := fn.code.len()
+    fn.effect(Return, v, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    // Neither arm's private result dominates the join.
+    with s := fn.code.at(ret) { s.x = a }
+    expect(!fn.validate(p))
+    with s := fn.code.at(ret) { s.x = v }
+    // A type-correct load still requires initialization on both paths.
+    with s := fn.code.at(store) { s = Op(Newline, Void, 0usize, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+}
+
+func test_ir_bad_call() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    fn := NewFunction(str.String.from("demo.main"), 0usize, S32, 0usize)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    result := fn.emit(Op(Call, S32, 0usize, 0usize, 0usize, at))
+    fn.effect(Return, result, 0usize, 0usize, at)
+    expect(!fn.validate(p))
+    p.Funcs.push(fn)
+    expect(p.valid())
+    with callee := p.Funcs.at(0usize) {
+        with call := callee.code.at(result) { call.z = 1usize }
+    }
+    expect(!p.valid())
+}
+
+func test_ir_owner_transfers() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    box := NewLayout(Heap, "Box", 1usize, true)
+    box.Fields.push(U64)
+    p.Layouts.push(box)
+    fn := NewFunction(str.String.from("demo.main"), 0usize, Void, 0usize)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    local := fn.slot(1usize, Aggregate)
+    v := fn.literal(U64, 7u64, false, at)
+    owner := fn.emit(Op(BoxNew, Aggregate, v, 0usize, 0usize, at))
+    fn.effect(Store, local, owner, 0usize, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate, local, 0usize, 0usize, at))
+    payload := fn.emit(Op(BoxPtr, U64, addr, 0usize, 0usize, at))
+    read := fn.emit(Op(Read, U64, payload, 0usize, 0usize, at))
+    cleanup := fn.code.len()
+    fn.effect(Drop, local, 0usize, 0usize, at)
+    end := fn.code.len()
+    fn.effect(Newline, 0usize, 0usize, 0usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    // The slot is empty, the payload address is stale and the original
+    // value has already been consumed by the first store.
+    with s := fn.code.at(end) { s = Op(Drop, Void, local, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(end) { s = Op(Read, U64, payload, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(end) { s = Op(Store, Void, local, owner, 0usize, at) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(end) { s = Op(Newline, Void, 0usize, 0usize, 0usize, at) }
+    with s := fn.code.at(cleanup) { s = Op(Newline, Void, 0usize, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+}
+
+func test_ir_layout_and_projection() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    pair := NewLayout(Record, "Pair", 2usize, false)
+    pair.Fields.push(Bool)
+    pair.Fields.push(S32)
+    pair.ABI = pair.measure(p.Layouts)
+    p.Layouts.push(pair)
+    fn := NewFunction(str.String.from("demo.main"), 0usize, S32, 0usize)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    slot := fn.slot(1usize, Aggregate)
+    init := fn.emit(Op(Zero, Aggregate, 0usize, 0usize, 0usize, at))
+    fn.effect(Store, slot, init, 0usize, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate, slot, 0usize, 0usize, at))
+    field := fn.emit(Op(FieldPtr, S32, addr, 1usize, 0usize, at))
+    read := fn.emit(Op(Read, S32, field, 0usize, 0usize, at))
+    fn.effect(Return, read, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with s := fn.code.at(field) { s.y = 0usize }
+    expect(!fn.validate(p))
+    with s := fn.code.at(field) { s.y = 2usize }
+    expect(!fn.validate(p))
+    with s := fn.code.at(field) { s.y = 1usize; s.x = init }
+    expect(!fn.validate(p))
+    with s := fn.code.at(field) { s.x = addr }
+    p.Funcs.push(fn)
+    expect(p.valid())
+    with layout := p.Layouts.at(0usize) {
+        with t := layout.Fields.at(0usize) { t = Aggregate }
+    }
+    expect(!p.valid())
+}
+
+func test_ir_slice_sources() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    array := NewLayout(Fixed, "array", 3usize, false)
+    array.Fields.push(S32)
+    p.Layouts.push(array)
+    seq := NewLayout(Sequence, "slice", 0usize, false)
+    seq.Fields.push(S32)
+    p.Layouts.push(seq)
+    slice := Aggregate + 1usize
+    fn := NewFunction(str.String.from("demo.tail"), 0usize, slice, 1usize)
+    fn.borrow_slot(1usize, Aggregate)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate, 0usize, 0usize, 0usize, at))
+    lo := fn.literal(U64, 1u64, false, at)
+    bad := fn.literal(S32, 1u64, false, at)
+    tail := fn.emit(Op(Slice, slice, addr, lo, 0usize, at))
+    len_id := fn.emit(Op(Length, U64, tail, 0usize, 0usize, at))
+    elem := fn.emit(Op(IndexPtr, S32, tail, lo, 0usize, at))
+    swap := fn.code.len()
+    fn.effect(Swap, elem, elem, 0usize, at)
+    fn.effect(Return, tail, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with step := fn.code.at(swap) { step.y = bad }
+    expect(!fn.validate(p))
+    with step := fn.code.at(swap) { step.y = elem }
+    with step := fn.code.at(tail) { step.z = bad }
+    expect(!fn.validate(p))
+    with step := fn.code.at(tail) { step.z = 0usize }
+    with step := fn.code.at(elem) { step.ty = Bool }
+    expect(!fn.validate(p))
+    with step := fn.code.at(elem) { step.ty = S32 }
+    // A by-value array lives in this function's frame.
+    with slot := fn.Slots.at(0usize) { slot.Borrowed = false }
+    expect(!fn.validate(p))
+    with slot := fn.Slots.at(0usize) { slot.Borrowed = true }
+    expect(fn.validate(p))
+}
+
+func test_ir_returned_place() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    fn := NewFunction(str.String.from("demo.borrow"), 0usize, S32, 1usize)
+    fn.ReturnsAddress = true
+    fn.borrow_slot(1usize, S32)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    addr := fn.emit(Op(SlotAddr, S32, 0usize, 0usize, 0usize, at))
+    fn.effect(Return, addr, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    fn.ReturnsAddress = false
+    expect(!fn.validate(p))
+    fn.ReturnsAddress = true
+    with slot := fn.Slots.at(0usize) { slot.Borrowed = false }
+    expect(!fn.validate(p))
+}
+
+func test_ir_tagged_transfer() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    choice := NewLayout(Tagged, "Choice", 2usize, false)
+    choice.Starts.push(0usize)
+    choice.Starts.push(1usize)
+    choice.Starts.push(1usize)
+    choice.Fields.push(S32)
+    choice.ABI = choice.measure(p.Layouts)
+    p.Layouts.push(choice)
+    fn := NewFunction(str.String.from("demo.main"), 0usize, S32, 0usize)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    subject := fn.slot(1usize, Aggregate)
+    target := fn.slot(2usize, S32)
+    v := fn.literal(S32, 34u64, false, at)
+    fn.Args.push(v)
+    ctor := fn.emit(Op(Variant, Aggregate, 0usize, 1usize, 0usize, at))
+    fn.effect(Store, subject, ctor, 0usize, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate, subject, 0usize, 0usize, at))
+    part := fn.emit(Op(PayloadPtr, S32, addr, 0usize, 0usize, at))
+    unpack := fn.emit(Op(Unpack, Void, subject, target, 0usize, at))
+    value := fn.emit(Op(Load, S32, target, 0usize, 0usize, at))
+    fn.effect(Return, value, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with s := fn.code.at(part) { s.z = 1usize }
+    expect(!fn.validate(p))
+    with s := fn.code.at(part) { s.z = 0usize }
+    with s := fn.code.at(unpack) { s.y = subject }
+    expect(!fn.validate(p))
+    with s := fn.code.at(unpack) { s.y = target }
+    with s := fn.code.at(value) { s.op = Read; s.x = part }
+    expect(!fn.validate(p))
+    with s := fn.code.at(value) { s.op = Load; s.x = target }
+    with s := fn.code.at(ctor) { s.z = 1usize }
+    expect(!fn.validate(p))
+    with s := fn.code.at(ctor) { s.z = 0usize }
+    p.Funcs.push(fn)
+    expect(p.valid())
+    with layout := p.Layouts.at(0usize) {
+        with pos := layout.Offsets.at(0usize) { pos = 0usize }
+    }
+    expect(!p.valid())
+    with layout := p.Layouts.at(0usize) {
+        with pos := layout.Offsets.at(0usize) { pos = 4usize }
+        with end := layout.Starts.at(1usize) { end = 2usize }
+    }
+    expect(!p.valid())
+}
+
+func test_ir_output_storage() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    at := zero[Span]()
+    write := NewFunction(str.String.from("demo.write"), 0usize, Void, 1usize)
+    write.output_slot(1usize, S32)
+    entry := write.label()
+    write.start(entry, at)
+    v := write.literal(S32, 7u64, false, at)
+    init := write.code.len()
+    write.effect(InitOut, 0usize, v, 0usize, at)
+    write.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(write.validate(p))
+    with s := write.code.at(init) { s.z = 1usize }
+    expect(!write.validate(p))
+    with s := write.code.at(init) { s = Op(Load, S32, 0usize, 0usize, 0usize, at) }
+    expect(!write.validate(p))
+    with s := write.code.at(init) { s = Op(Newline, Void, 0usize, 0usize, 0usize, at) }
+    expect(!write.validate(p))
+    with s := write.code.at(init) { s = Op(InitOut, Void, 0usize, v, 0usize, at) }
+    p.Funcs.push(write)
+
+    fn := NewFunction(str.String.from("demo.main"), 0usize, S32, 0usize)
+    dst := fn.slot(1usize, S32)
+    first := fn.label()
+    fn.start(first, at)
+    addr := fn.destination(dst, at)
+    fn.Args.push(addr)
+    call := fn.emit(Op(Call, Void, 0usize, 0usize, 1usize, at))
+    accept := fn.code.len()
+    fn.accept_outputs(call, at)
+    result := fn.emit(Op(Load, S32, dst, 0usize, 0usize, at))
+    fn.effect(Return, result, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with s := fn.code.at(result) { s = Op(Read, S32, addr, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(result) { s = Op(Load, S32, dst, 0usize, 0usize, at) }
+    with s := fn.code.at(accept) { s = Op(Newline, Void, 0usize, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+}
+
+func test_ir_output_drop() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    vec := NewLayout(Vector, "Vec", 0usize, true)
+    vec.Fields.push(U64)
+    vec.ABI = vec.measure(p.Layouts)
+    p.Layouts.push(vec)
+    pair := NewLayout(Record, "Pair", 2usize, true)
+    pair.Fields.push(Aggregate)
+    pair.Fields.push(U64)
+    pair.ABI = pair.measure(p.Layouts)
+    p.Layouts.push(pair)
+    fn := NewFunction(str.String.from("demo.write"), 0usize, Void, 1usize)
+    fn.output_slot(1usize, Aggregate + 1usize)
+    at := zero[Span]()
+    entry := fn.label()
+    fn.start(entry, at)
+    first := fn.emit(Op(VecNew, Aggregate, 0usize, 0usize, 0usize, at))
+    fn.effect(InitOut, 0usize, first, 1usize, at)
+    second := fn.emit(Op(VecNew, Aggregate, 0usize, 0usize, 0usize, at))
+    pos := fn.code.len()
+    fn.effect(InitOut, 0usize, second, 1usize, at)
+    n := fn.literal(U64, 1u64, false, at)
+    fn.effect(InitOut, 0usize, n, 2usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    expect(fn.specialize_outputs(p.Layouts))
+    expect(fn.validate(p))
+    expect(fn.code.as_view()[pos].op == DropField)
+    with s := fn.code.at(pos) { s.z = 2usize }
+    expect(!fn.validate(p))
+    with s := fn.code.at(pos) { s.z = 3usize }
+    expect(!fn.validate(p))
+    with s := fn.code.at(pos) { s = Op(Newline, Void, 0usize, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+}
+
+func test_ir_callback_abi() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    sig := NewLayout(Callback, "func(out u64)", 0usize, false)
+    sig.callback_param(U64, false, true)
+    p.Layouts.push(sig)
+    at := zero[Span]()
+    write := NewFunction(str.String.from("demo.write"), 0usize, Void, 1usize)
+    write.output_slot(1usize, U64)
+    entry := write.label()
+    write.start(entry, at)
+    v := write.literal(U64, 7u64, false, at)
+    write.effect(InitOut, 0usize, v, 0usize, at)
+    write.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(write)
+    fn := NewFunction(str.String.from("demo.run"), 0usize, U64, 0usize)
+    dst := fn.slot(1usize, U64)
+    first := fn.label()
+    fn.start(first, at)
+    callback := fn.emit(Op(FunctionRef, Aggregate, 0usize, 0usize, 0usize, at))
+    addr := fn.destination(dst, at)
+    fn.Args.push(addr)
+    call := fn.emit(Op(Indirect, Void, callback, 0usize, 1usize, at))
+    fn.accept_outputs(call, at)
+    result := fn.emit(Op(Load, U64, dst, 0usize, 0usize, at))
+    fn.effect(Return, result, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with s := fn.code.at(call) { s.x = addr }
+    expect(!fn.validate(p))
+    with s := fn.code.at(call) { s.x = callback }
+    // A borrow and an output have the same LLVM representation.
+    // Substituting one for the other must still be rejected.
+    with l := p.Layouts.at(0usize) {
+        with param := l.Params.at(0usize) { param.Output = false }
+    }
+    expect(!fn.validate(p))
+}
+
+func test_ir_raw_transfers() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    box := NewLayout(Heap, "Box", 1usize, true)
+    box.Fields.push(U64)
+    box.ABI = box.measure(p.Layouts)
+    p.Layouts.push(box)
+    ptr := NewLayout(Raw, "RawPtr", 1usize, false)
+    ptr.Fields.push(Aggregate)
+    ptr.ABI = ptr.measure(p.Layouts)
+    p.Layouts.push(ptr)
+    at := zero[Span]()
+    fn := NewFunction(str.String.from("demo.transfer"), 0usize, Void, 1usize)
+    arg := fn.slot(1usize, Aggregate + 1usize)
+    entry := fn.label()
+    fn.start(entry, at)
+    raw := fn.emit(Op(Load, Aggregate + 1usize, arg, 0usize, 0usize, at))
+    take_id := fn.emit(Op(PtrTake, Aggregate, raw, 0usize, 0usize, at))
+    fn.effect(PtrStore, raw, take_id, 0usize, at)
+    end := fn.code.len()
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with step := fn.code.at(take_id) { step.op = PtrLoad }
+    expect(!fn.validate(p))
+    with step := fn.code.at(take_id) { step.op = PtrTake }
+    with step := fn.code.at(end) { step = Op(PtrStore, Void, raw, take_id, 0usize, at) }
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(!fn.validate(p))
+}
+
+func test_ir_variant_layout() {
+    layouts := Vec[Layout].new()
+    choice := NewLayout(Tagged, "Choice", 3usize, false)
+    choice.Starts.push(0usize)
+    choice.Starts.push(0usize)
+    choice.Starts.push(2usize)
+    choice.Starts.push(3usize)
+    choice.Fields.push(Byte)
+    choice.Fields.push(U64)
+    choice.Fields.push(U32)
+    repr := choice.measure(layouts)
+    expect(repr.Alignment == 8usize && repr.Size == 24usize)
+    expect(choice.Offsets.as_view()[0usize] == 8usize && choice.Offsets.as_view()[1usize] == 16usize)
+    expect(choice.Offsets.as_view()[2usize] == 8usize)
+    wide := NewLayout(Tagged, "Wide", 256usize, false)
+    wide.Starts.resize(257usize, 0usize)
+    expect(wide.measure(layouts).Size == 1usize)
+    wide.Count = 257usize
+    wide.Starts.push(0usize)
+    expect(wide.measure(layouts).Size == 2usize)
+}
+
+func test_ir_vector_header() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    vec := NewLayout(Vector, "Vec", 0usize, true)
+    vec.Fields.push(S32)
+    vec.ABI = vec.measure(p.Layouts)
+    p.Layouts.push(vec)
+    ptr := NewLayout(Raw, "RawPtr", 1usize, false)
+    ptr.Fields.push(S32)
+    ptr.ABI = ptr.measure(p.Layouts)
+    p.Layouts.push(ptr)
+    fn := NewFunction(str.String.from("demo.header"), 0usize, Void, 1usize)
+    fn.borrow_slot(1usize, Aggregate)
+    at := zero[Span]()
+    start := fn.label()
+    fn.start(start, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate, 0usize, 0usize, 0usize, at))
+    data := fn.emit(Op(FieldPtr, Aggregate + 1usize, addr, 0usize, 0usize, at))
+    cap := fn.emit(Op(FieldPtr, U64, addr, 2usize, 0usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with raw := p.Layouts.at(1usize) { with ty := raw.Fields.at(0usize) { ty = U32 } }
+    expect(!fn.validate(p))
+    with raw := p.Layouts.at(1usize) { with ty := raw.Fields.at(0usize) { ty = S32 } }
+    with step := fn.code.at(cap) { step.y = 3usize }
+    expect(!fn.validate(p))
+    with step := fn.code.at(cap) { step.y = 1usize }
+    expect(fn.validate(p))
+    with step := fn.code.at(data) { step.ty = U64 }
+    expect(!fn.validate(p))
+}
+
+func test_ir_host_mapping() {
+    map_id := HostID("mem", "mem_map")
+    unmap := HostID("mem", "mem_unmap")
+    expect(map_id != 0usize && unmap != 0usize && HostID("io", "mem_map") == 0usize)
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    for elem in [Byte, U32] {
+        ptr := NewLayout(Raw, "RawPtr", 1usize, false)
+        ptr.Fields.push(elem)
+        ptr.ABI = ptr.measure(p.Layouts)
+        p.Layouts.push(ptr)
+    }
+    at := zero[Span]()
+    fn := NewFunction(str.String.from("demo.pages"), 0usize, Void, 0usize)
+    entry := fn.label()
+    fn.start(entry, at)
+    size := fn.literal(U64, 4096u64, false, at)
+    fn.Args.push(size)
+    raw := fn.emit(Op(HostCall, Aggregate, map_id, 0usize, 1usize, at))
+    fn.Args.push(raw)
+    fn.Args.push(size)
+    call := fn.emit(Op(HostCall, Void, unmap, 1usize, 2usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with step := fn.code.at(raw) { step.ty = Aggregate + 1usize }
+    expect(!fn.validate(p))
+    with step := fn.code.at(raw) { step.ty = Aggregate }
+    with arg := fn.Args.at(1usize) { arg = size }
+    expect(!fn.validate(p))
+    with arg := fn.Args.at(1usize) { arg = raw }
+    with step := fn.code.at(call) { step.z = 1usize }
+    expect(!fn.validate(p))
+}
+
+func test_ir_host_descriptors() {
+    peer := HostID("net", "net_peer_cred")
+    expect(peer != 0usize && HostID("app", "net_peer_cred") == 0usize)
+    expect(HostID("rand", "test_fail_random") == 0usize)
+    expect(HostID("signal", "signal_raise") != 0usize)
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    for elem in [U32, S32] {
+        seq := NewLayout(Sequence, "slice", 0usize, false)
+        seq.Fields.push(elem)
+        p.Layouts.push(seq)
+    }
+    fn := NewFunction(str.String.from("demo.peer"), 0usize, S32, 2usize)
+    buf := fn.slot(1usize, Aggregate)
+    other := fn.slot(2usize, Aggregate + 1usize)
+    at := zero[Span]()
+    start := fn.label()
+    fn.start(start, at)
+    ids := fn.emit(Op(Load, Aggregate, buf, 0usize, 0usize, at))
+    fds := fn.emit(Op(Load, Aggregate + 1usize, other, 0usize, 0usize, at))
+    fd := fn.literal(S32, 1u64, false, at)
+    fn.Args.push(fd)
+    fn.Args.push(ids)
+    call := fn.emit(Op(HostCall, S32, peer, 0usize, 2usize, at))
+    fn.effect(Return, call, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with arg := fn.Args.at(1usize) { arg = fds }
+    expect(!fn.validate(p))
+}
+
+func test_ir_host_arguments() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    fn := NewFunction(str.String.from("demo.lock"), 0usize, Void, 0usize)
+    at := zero[Span]()
+    start := fn.label()
+    fn.start(start, at)
+    fd := fn.literal(S32, 1u64, false, at)
+    count := fn.literal(U64, 0u64, false, at)
+    fn.Args.push(fd)
+    fn.Args.push(fd)
+    fn.Args.push(count)
+    fn.Args.push(count)
+    host_id := HostID("io", "io_lock_range")
+    expect(host_id != 0usize && HostID("app", "io_lock_range") == 0usize)
+    call := fn.emit(Op(HostCall, S32, host_id, 0usize, 4usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with step := fn.code.at(call) { step.z = 3usize }
+    expect(!fn.validate(p))
+    with step := fn.code.at(call) { step.z = 4usize }
+    with arg := fn.Args.at(3usize) { arg = fd }
+    expect(!fn.validate(p))
+}
+
+func test_ir_simd() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    for lane in [Single, U32, U16] {
+        array := NewLayout(Fixed, "array", 4usize, false)
+        array.Fields.push(lane)
+        array.ABI = array.measure(p.Layouts)
+        p.Layouts.push(array)
+    }
+    fn := NewFunction(str.String.from("demo.simd"), 0usize, Void, 0usize)
+    at := zero[Span]()
+    start := fn.label()
+    fn.start(start, at)
+    a := fn.emit(Op(Zero, Aggregate, 0usize, 0usize, 0usize, at))
+    idx := fn.emit(Op(Zero, Aggregate + 1usize, 0usize, 0usize, 0usize, at))
+    narrow := fn.emit(Op(Zero, Aggregate + 2usize, 0usize, 0usize, 0usize, at))
+    add := fn.emit(Op(SimdAdd, Aggregate, a, a, 0usize, at))
+    mixed := fn.emit(Op(SimdShuffle, Aggregate, a, add, idx, at))
+    total := fn.emit(Op(SimdReduce, Single, mixed, 0usize, 0usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with step := fn.code.at(add) { step.op = SimdAnd }
+    expect(!fn.validate(p))
+    with step := fn.code.at(add) { step.op = SimdAdd; step.y = idx }
+    expect(!fn.validate(p))
+    with step := fn.code.at(add) { step.y = a }
+    with step := fn.code.at(mixed) { step.z = narrow }
+    expect(!fn.validate(p))
+    with step := fn.code.at(mixed) { step.z = idx }
+    with array := p.Layouts.at(1usize) { array.Count = 2usize }
+    expect(!fn.validate(p))
+    with array := p.Layouts.at(1usize) { array.Count = 4usize }
+    expect(fn.validate(p))
+    with step := fn.code.at(total) { step.ty = Float }
+    expect(!fn.validate(p))
+    with step := fn.code.at(total) { step.ty = Single }
+    with array := p.Layouts.at(0usize) { array.Count = 3usize }
+    with array := p.Layouts.at(1usize) { array.Count = 3usize }
+    expect(!fn.validate(p))
+}
+
+func test_ir_floating() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    expect(representation(p.Layouts, Single).Size == 4usize)
+    fn := NewFunction(str.String.from("demo.convert"), 0usize, Void, 0usize)
+    at := zero[Span]()
+    start := fn.label()
+    fn.start(start, at)
+    fn.Strings.push(str.String.from("-000.5e+3"))
+    fn.Strings.push(str.String.from("1"))
+    fn.Strings.push(str.String.from("0-1.0"))
+    decimal := fn.emit(Op(Decimal, Single, 0usize, 0usize, 0usize, at))
+    u := fn.literal(U64, 42u64, false, at)
+    x := fn.emit(Op(ToFloat, Single, u, 0usize, 0usize, at))
+    root := fn.emit(Op(Sqrt, Single, x, 0usize, 0usize, at))
+    wide := fn.emit(Op(ToFloat, Float, root, 0usize, 0usize, at))
+    result := fn.emit(Op(FromFloat, S16, wide, 0usize, 0usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with step := fn.code.at(decimal) { step.x = 1usize }
+    expect(!fn.validate(p))
+    with step := fn.code.at(decimal) { step.x = 2usize }
+    expect(!fn.validate(p))
+    with step := fn.code.at(decimal) { step.x = 0usize }
+    expect(fn.validate(p))
+    with step := fn.code.at(root) { step.ty = Float }
+    expect(!fn.validate(p))
+    with step := fn.code.at(root) { step.ty = Single }
+    with step := fn.code.at(wide) { step.ty = Single }
+    expect(!fn.validate(p))
+    with step := fn.code.at(wide) { step.ty = Float }
+    expect(fn.validate(p))
+    with step := fn.code.at(result) { step.ty = Bool }
+    expect(!fn.validate(p))
+    with step := fn.code.at(result) { step.ty = S16; step.x = u }
+    expect(!fn.validate(p))
+}
+
+func test_ir_worker_handles() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    sig := NewLayout(Callback, "func(view[u64]) -> u64", 0usize, false)
+    sig.callback_param(U64, true, false)
+    sig.Result = U64
+    p.Layouts.push(sig)
+    p.Layouts.push(NewLayout(ScopeHandle, "Scope", 0usize, true))
+    handle := NewLayout(JoinHandle, "Join[u64]", 0usize, true)
+    handle.Result = U64
+    p.Layouts.push(handle)
+    failure := NewLayout(Tagged, "SpawnErr", 1usize, false)
+    failure.Starts.resize(2usize, 0usize)
+    p.Layouts.push(failure)
+    result := NewLayout(Tagged, "Result", 2usize, true)
+    result.ResultType = true
+    result.Fields.push(Aggregate + 2usize)
+    result.Fields.push(Aggregate + 3usize)
+    result.Starts.push(0usize)
+    result.Starts.push(1usize)
+    result.Starts.push(2usize)
+    p.Layouts.push(result)
+    at := zero[Span]()
+    fn := NewFunction(str.String.from("demo.start"), 0usize, Aggregate + 4usize, 2usize)
+    cb := fn.slot(1usize, Aggregate)
+    input := fn.slot(2usize, U64)
+    local := fn.slot(3usize, Aggregate + 1usize)
+    start := fn.label()
+    fn.start(start, at)
+    scope := fn.emit(Op(NewScope, Aggregate + 1usize, 0usize, 0usize, 0usize, at))
+    fn.effect(Store, local, scope, 0usize, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate + 1usize, local, 0usize, 0usize, at))
+    callback := fn.emit(Op(Load, Aggregate, cb, 0usize, 0usize, at))
+    arg := fn.emit(Op(SlotAddr, U64, input, 0usize, 0usize, at))
+    fn.Args.push(callback)
+    fn.Args.push(arg)
+    job := fn.emit(Op(Spawn, Aggregate + 4usize, addr, 0usize, 2usize, at))
+    fn.effect(Drop, local, 0usize, 0usize, at)
+    fn.effect(Return, job, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with step := fn.code.at(job) { step.z = 1usize }
+    expect(!fn.validate(p))
+    with step := fn.code.at(job) { step.z = 2usize; step.x = arg }
+    expect(!fn.validate(p))
+    with step := fn.code.at(job) { step.x = addr }
+    with h := p.Layouts.at(2usize) { h.Result = Bool }
+    expect(!fn.validate(p))
+    with h := p.Layouts.at(2usize) { h.Result = U64; h.Kind = ThreadHandle }
+    expect(!fn.validate(p))
+    // A detached thread cannot borrow the local even with the right handle.
+    with step := fn.code.at(job) { step.x = 0usize }
+    expect(!fn.validate(p))
+    with h := p.Layouts.at(2usize) { h.Kind = JoinHandle }
+    with step := fn.code.at(job) { step.x = addr }
+    expect(fn.validate(p))
+
+    wait := NewFunction(str.String.from("demo.wait"), 0usize, U64, 1usize)
+    slot := wait.slot(1usize, Aggregate + 2usize)
+    first := wait.label()
+    wait.start(first, at)
+    moved := wait.emit(Op(Move, Aggregate + 2usize, slot, 0usize, 0usize, at))
+    got := wait.emit(Op(WorkerJoin, U64, moved, 0usize, 0usize, at))
+    more := wait.code.len()
+    wait.effect(Newline, 0usize, 0usize, 0usize, at)
+    wait.effect(Return, got, 0usize, 0usize, at)
+    expect(wait.validate(p))
+    with step := wait.code.at(more) { step = Op(WorkerJoin, U64, moved, 0usize, 0usize, at) }
+    expect(!wait.validate(p))
+}
+
+func test_ir_process_signature() {
+    spawn := HostID("process", "proc_spawn")
+    expect(spawn != 0usize && HostID("io", "proc_spawn") == 0usize)
+    expect(HostID("process", "thread_spawn") == 0usize)
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    for ty in [Byte, S32, U32] {
+        seq := NewLayout(Sequence, "slice", 0usize, false)
+        seq.Fields.push(ty)
+        p.Layouts.push(seq)
+    }
+    fn := NewFunction(str.String.from("demo.process"), 0usize, S64, 3usize)
+    buf := fn.slot(1usize, Aggregate)
+    dest := fn.slot(2usize, Aggregate + 1usize)
+    other := fn.slot(3usize, Aggregate + 2usize)
+    at := zero[Span]()
+    start := fn.label()
+    fn.start(start, at)
+    bytes := fn.emit(Op(Load, Aggregate, buf, 0usize, 0usize, at))
+    fds := fn.emit(Op(Load, Aggregate + 1usize, dest, 0usize, 0usize, at))
+    wrong := fn.emit(Op(Load, Aggregate + 2usize, other, 0usize, 0usize, at))
+    n := fn.literal(U64, 0u64, false, at)
+    flag := fn.literal(Bool, 0u64, false, at)
+    for arg in [bytes, bytes, n, bytes, n, bytes, flag, bytes, bytes, fds] { fn.Args.push(arg) }
+    call := fn.emit(Op(HostCall, S64, spawn, 0usize, 10usize, at))
+    fn.effect(Return, call, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with arg := fn.Args.at(9usize) { arg = wrong }
+    expect(!fn.validate(p))
+    with arg := fn.Args.at(9usize) { arg = fds }
+    with step := fn.code.at(call) { step.z = 9usize }
+    expect(!fn.validate(p))
+}
+
+func test_ir_atomic_cells() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    cell := NewLayout(AtomicCell, "Atomic", 1usize, false)
+    cell.Fields.push(U32)
+    p.Layouts.push(cell)
+    fn := NewFunction(str.String.from("demo.cell"), 0usize, Void, 1usize)
+    fn.borrow_slot(1usize, Aggregate)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate, 0usize, 0usize, 0usize, at))
+    v := fn.literal(U32, 1u64, false, at)
+    put := fn.emit(SyncOp(AtomicStore, Void, addr, v, 0usize, Orders(RELEASE, 0usize), at))
+    get := fn.emit(SyncOp(AtomicLoad, U32, addr, 0usize, 0usize, Orders(ACQUIRE, 0usize), at))
+    fn.effect(WakeAll, addr, 0usize, 0usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with s := fn.code.at(put) { s.magnitude = Orders(ACQUIRE, 0usize) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(put) { s.magnitude = Orders(SEQ_CST, 0usize) }
+    with s := fn.code.at(get) { s.magnitude = Orders(RELEASE, 0usize) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(get) { s.magnitude = Orders(ACQUIRE, RELAXED) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(get) { s.magnitude = Orders(RELAXED, 0usize); s.ty = S32 }
+    expect(!fn.validate(p))
+    with s := fn.code.at(get) { s.ty = U32; s.x = v }
+    expect(!fn.validate(p))
+    expect(ValidOrder(AtomicWeak, Orders(ACQ_REL, ACQUIRE)))
+    expect(!ValidOrder(AtomicCas, Orders(RELEASE, ACQUIRE)))
+    expect(!ValidOrder(AtomicWeak, Orders(SEQ_CST, RELEASE)))
+    expect(!ValidOrder(Fence, Orders(RELAXED, 0usize)))
+}
+
+func test_ir_mutex_guard() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    mutex := NewLayout(MutexHandle, "Mutex", 1usize, true)
+    mutex.Fields.push(U64)
+    p.Layouts.push(mutex)
+    guard := GuardType(p.Layouts, Aggregate)
+    p.Layouts.push(NewLayout(Condition, "Condvar", 0usize, true))
+    fn := NewFunction(str.String.from("demo.lock"), 0usize, Void, 2usize)
+    fn.borrow_slot(1usize, Aggregate)
+    fn.borrow_slot(2usize, Aggregate + 2usize)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    local := fn.slot(0usize, guard)
+    m := fn.emit(Op(SlotAddr, Aggregate, 0usize, 0usize, 0usize, at))
+    cv := fn.emit(Op(SlotAddr, Aggregate + 2usize, 1usize, 0usize, 0usize, at))
+    lock := fn.emit(Op(MutexLock, guard, m, 0usize, 0usize, at))
+    fn.effect(Store, local, lock, 0usize, at)
+    addr := fn.emit(Op(SlotAddr, guard, local, 0usize, 0usize, at))
+    data := fn.emit(Op(GuardPtr, U64, addr, 0usize, 0usize, at))
+    wait := fn.emit(Op(CondWait, Void, cv, data, 0usize, at))
+    unlock := fn.emit(Op(Drop, Void, local, 0usize, 0usize, at))
+    end := fn.emit(Op(Newline, Void, 0usize, 0usize, 0usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with s := fn.code.at(wait) { s.y = m }
+    expect(!fn.validate(p))
+    with s := fn.code.at(wait) { s.y = data }
+    with s := fn.code.at(end) { s = Op(Read, U64, data, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(end) { s = Op(Newline, Void, 0usize, 0usize, 0usize, at) }
+    with s := fn.code.at(unlock) { s = Op(Newline, Void, 0usize, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+}
+
+func test_ir_shared_clone() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    box := NewLayout(Heap, "Box", 1usize, true)
+    box.Fields.push(U64)
+    p.Layouts.push(box)
+    shared := NewLayout(SharedHandle, "Shared", 1usize, true)
+    shared.Fields.push(Aggregate)
+    p.Layouts.push(shared)
+    fn := NewFunction(str.String.from("demo.share"), 0usize, Aggregate + 1usize, 0usize)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    local := fn.slot(0usize, Aggregate + 1usize)
+    v := fn.literal(U64, 7u64, false, at)
+    payload := fn.emit(Op(BoxNew, Aggregate, v, 0usize, 0usize, at))
+    owner := fn.emit(Op(HandleNew, Aggregate + 1usize, payload, 0usize, 0usize, at))
+    fn.effect(Store, local, owner, 0usize, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate + 1usize, local, 0usize, 0usize, at))
+    clone := fn.emit(Op(SharedClone, Aggregate + 1usize, addr, 0usize, 0usize, at))
+    fn.effect(Drop, local, 0usize, 0usize, at)
+    fn.effect(Return, clone, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with s := fn.code.at(clone) { s = Op(HandleNew, Aggregate + 1usize, payload, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(clone) { s = Op(SharedClone, Aggregate + 1usize, owner, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+}
+
+func test_ir_closure_frame() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    sig := NewLayout(Closure, "closure()", 0usize, false)
+    p.Layouts.push(sig)
+    box := NewLayout(Heap, "Box", 1usize, true)
+    box.Fields.push(U64)
+    p.Layouts.push(box)
+    at := zero[Span]()
+    body := NewFunction(str.String.from("demo.body"), 0usize, Void, 1usize)
+    body.ClosureType = Aggregate
+    body.borrow_slot(1usize, Aggregate + 1usize)
+    entry := body.label()
+    body.start(entry, at)
+    body.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(body.validate(p))
+    p.Funcs.push(body)
+    fn := NewFunction(str.String.from("demo.run"), 0usize, Void, 1usize)
+    local := fn.slot(1usize, Aggregate + 1usize)
+    start := fn.label()
+    fn.start(start, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate + 1usize, local, 0usize, 0usize, at))
+    fn.Args.push(addr)
+    bound := fn.emit(Op(MakeClosure, Aggregate, 0usize, 0usize, 1usize, at))
+    call := fn.emit(Op(Indirect, Void, bound, 0usize, 0usize, at))
+    drop_at := fn.emit(Op(Drop, Void, local, 0usize, 0usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with step := fn.code.at(bound) { step.z = 0usize }
+    expect(!fn.validate(p))
+    with step := fn.code.at(bound) { step.z = 1usize }
+    // The implementation has an implicit environment. It cannot be
+    // invoked as an ordinary function even with matching slot types.
+    with step := fn.code.at(call) { step = Op(Call, Void, 0usize, 0usize, 1usize, at) }
+    expect(!fn.validate(p))
+    // Moving destruction before the call invalidates the borrowed frame.
+    with step := fn.code.at(call) { step = Op(Drop, Void, local, 0usize, 0usize, at) }
+    with step := fn.code.at(drop_at) { step = Op(Indirect, Void, bound, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+    with step := fn.code.at(drop_at) { step = Op(Newline, Void, 0usize, 0usize, 0usize, at) }
+    with step := fn.code.at(drop_at + 1usize) { step = Op(Return, Void, bound, 0usize, 0usize, at) }
+    fn.Result = Aggregate
+    expect(!fn.validate(p))
+}
+
+func test_ir_release_guard() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    at := zero[Span]()
+    release := NewFunction(str.String.from("demo.release"), 0usize, Void, 1usize)
+    release.borrow_slot(1usize, U64)
+    entry := release.label()
+    release.start(entry, at)
+    release.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(release)
+    fn := NewFunction(str.String.from("demo.run"), 0usize, Void, 1usize)
+    fn.borrow_slot(1usize, U64)
+    start := fn.label()
+    fn.start(start, at)
+    addr := fn.emit(Op(SlotAddr, U64, 0usize, 0usize, 0usize, at))
+    fn.defer_access(p.Layouts, addr, 0usize, at)
+    cleanup := fn.code.len()
+    fn.cleanup(p.Layouts, 0usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(p.Layouts.get(0usize).valid(Aggregate, p))
+    expect(fn.validate(p))
+    with step := fn.code.at(cleanup) { step = Op(Newline, Void, 0usize, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+    with target := p.Funcs.at(0usize) {
+        with slot := target.Slots.at(0usize) { slot.Borrowed = false }
+    }
+    expect(!p.Layouts.get(0usize).valid(Aggregate, p))
+}
+
+func test_ir_static_data() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    array := NewLayout(Fixed, "array", 2usize, false)
+    array.Fields.push(U32)
+    array.ABI = array.measure(p.Layouts)
+    p.Layouts.push(array)
+    at := zero[Span]()
+    value := p.Data.add(Number(U32, 7u64, false, at))
+    children := [value, value]
+    root := p.Data.group(Aggregate, children, at)
+    p.Tables.push(Table { Ty: Aggregate, Root: root, ThreadLocal: false })
+
+    fn := NewFunction(str.String.from("demo.main"), 0usize, Void, 0usize)
+    entry := fn.label()
+    fn.start(entry, at)
+    base := fn.emit(Op(TableAddr, Aggregate, 0usize, 0usize, 0usize, at))
+    i := fn.literal(U64, 0u64, false, at)
+    j := fn.literal(U64, 1u64, false, at)
+    a := fn.emit(Op(IndexPtr, U32, base, i, 0usize, at))
+    b := fn.emit(Op(IndexPtr, U32, base, j, 0usize, at))
+    v := fn.emit(Op(Read, U32, a, 0usize, 0usize, at))
+    change := fn.code.len()
+    fn.effect(Write, b, v, 0usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(!fn.validate(p))
+    with table := p.Tables.at(0usize) { table.ThreadLocal = true }
+    expect(fn.validate(p))
+    with step := fn.code.at(change) { step = Op(Swap, Void, a, b, 0usize, at) }
+    expect(fn.validate(p))
+    with table := p.Tables.at(0usize) { table.ThreadLocal = false }
+    expect(!fn.validate(p))
+    with step := fn.code.at(change) { step = Op(Read, U32, b, 0usize, 0usize, at) }
+    p.Funcs.push(fn)
+    expect(p.valid())
+    with child := p.Data.Children.at(0usize) { child = root }
+    expect(!p.valid())
+    with child := p.Data.Children.at(0usize) { child = value }
+    with table := p.Tables.at(0usize) { table.Root = value }
+    expect(!p.valid())
+    with table := p.Tables.at(0usize) { table.Root = 0usize }
+    expect(!p.valid())
+}
+
+func test_ir_packed_layout() {
+    p := New()
+    cell := NewLayout(AtomicCell, "Atomic", 1usize, false)
+    cell.Fields.push(U32)
+    p.Layouts.push(cell)
+    inner := NewLayout(Record, "Inner", 1usize, false)
+    inner.Fields.push(Aggregate)
+    p.Layouts.push(inner)
+    l := NewLayout(Record, "Packet", 3usize, false)
+    l.Packed = true
+    l.Fields.push(Byte)
+    l.Fields.push(U32)
+    l.Fields.push(U16)
+    layout := l.measure(p.Layouts)
+    expect(layout.Size == 7usize && layout.Alignment == 1usize)
+    expect(l.valid(Aggregate + 2usize, p))
+    with field := l.Fields.at(1usize) { field = Aggregate + 1usize }
+    expect(!l.valid(Aggregate + 2usize, p))
+    l.Packed = false
+    expect(l.valid(Aggregate + 2usize, p))
+    // A box can hold the same atomic because the allocation is aligned.
+    box := NewLayout(Heap, "Box", 1usize, true)
+    box.Fields.push(Aggregate)
+    expect(box.valid(Aggregate + 2usize, p))
+    p.Layouts.push(box)
+    l.Packed = true
+    with field := l.Fields.at(1usize) { field = Aggregate + 2usize }
+    expect(!l.valid(Aggregate + 3usize, p))
+    l.Owned = true
+    expect(l.valid(Aggregate + 3usize, p))
+}
+
+func test_ir_allocation_effects() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    at := zero[Span]()
+    vec := NewLayout(Vector, "Vec", 0usize, true)
+    vec.Fields.push(U64)
+    vec.ABI = vec.measure(p.Layouts)
+    p.Layouts.push(vec)
+    change := 0usize
+    for i in 0usize..3usize {
+        fn := NewFunction(str.String.from("demo.call"), 0usize, Void, 0usize)
+        entry := fn.label()
+        fn.start(entry, at)
+        fn.effect(Call, (i + 1usize) % 3usize, 0usize, 0usize, at)
+        if i == 2usize {
+            slot := fn.slot(1usize, Aggregate)
+            empty := fn.emit(Op(VecNew, Aggregate, 0usize, 0usize, 0usize, at))
+            fn.effect(Store, slot, empty, 0usize, at)
+            addr := fn.emit(Op(SlotAddr, Aggregate, slot, 0usize, 0usize, at))
+            n := fn.literal(U64, 0u64, false, at)
+            change = fn.code.len()
+            fn.effect(VecRemovePrefix, addr, n, 0usize, at)
+            fn.effect(Drop, slot, 0usize, 0usize, at)
+        }
+        fn.effect(Return, 0usize, 0usize, 0usize, at)
+        p.Funcs.push(fn)
+    }
+    expect(p.valid())
+    pure := p.allocation_effects()
+    for effect in pure.as_view() { expect(!effect) }
+    with last := p.Funcs.at(2usize) {
+        with step := last.code.at(change) { step.op = VecReserve }
+    }
+    expect(p.valid())
+    allocating := p.allocation_effects()
+    for effect in allocating.as_view() { expect(effect) }
+}
+
+func test_ir_cleanup_effects() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    at := zero[Span]()
+    item := NewLayout(Record, "Item", 0usize, true)
+    item.Destructor = 1usize
+    item.ABI = item.measure(p.Layouts)
+    p.Layouts.push(item)
+    array := NewLayout(Fixed, "array", 2usize, true)
+    array.Fields.push(Aggregate)
+    array.ABI = array.measure(p.Layouts)
+    p.Layouts.push(array)
+    vec := NewLayout(Vector, "Vec", 0usize, true)
+    vec.Fields.push(U64)
+    vec.ABI = vec.measure(p.Layouts)
+    p.Layouts.push(vec)
+
+    cleanup := NewFunction(str.String.from("Item.destructor"), 0usize, Void, 1usize)
+    cleanup.borrow_slot(1usize, Aggregate)
+    start := cleanup.label()
+    cleanup.start(start, at)
+    ty := Aggregate + 2usize
+    slot := cleanup.slot(2usize, ty)
+    empty := cleanup.emit(Op(VecNew, ty, 0usize, 0usize, 0usize, at))
+    cleanup.effect(Store, slot, empty, 0usize, at)
+    addr := cleanup.emit(Op(SlotAddr, ty, slot, 0usize, 0usize, at))
+    n := cleanup.literal(U64, 1u64, false, at)
+    cleanup.effect(VecReserve, addr, n, 0usize, at)
+    cleanup.effect(Drop, slot, 0usize, 0usize, at)
+    cleanup.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(cleanup)
+
+    fn := NewFunction(str.String.from("consume"), 0usize, Void, 1usize)
+    arg := fn.slot(1usize, Aggregate + 1usize)
+    entry := fn.label()
+    fn.start(entry, at)
+    fn.effect(Drop, arg, 0usize, 0usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(fn)
+    expect(p.validate_module(false))
+    roots := Vec[bool].new()
+    roots.push(false)
+    roots.push(true)
+    effects := p.effect_summaries(roots)
+    expect(roots.as_view()[0usize])
+    expect(effects.as_view()[1usize] == (MayAllocate | MayOOM))
+    budget := p.allocation_effects()
+    expect(budget.as_view()[1usize])
+}
+
+func test_ir_external_signatures() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    fn := NewFunction(str.String.from("demo.f0"), 0usize, S8, 1usize)
+    fn.CName = str.String.from("f0")
+    fn.Imported = true
+    slot := fn.slot(1usize, S8)
+    expect(fn.validate(p))
+    with param := fn.Slots.at(slot) { param.Borrowed = true }
+    expect(!fn.validate(p))
+    with param := fn.Slots.at(slot) { param.Borrowed = false }
+    other := NewFunction(str.String.from("other.f0"), 0usize, S8, 1usize)
+    other.CName = str.String.from("f0")
+    other.Imported = true
+    second := other.slot(2usize, S8)
+    expect(fn.compatible_symbol(other))
+    other.Result = Bool
+    expect(!fn.compatible_symbol(other))
+    other.Result = S8
+    other.Imported = false
+    expect(!other.validate(p))
+    fn.CName = str.String.from("kern_thread_spawn")
+    expect(!fn.validate(p))
+    fn.CName = str.String.from("kern_thread_custom")
+    expect(fn.validate(p))
+    entry := fn.label()
+    fn.start(entry, zero[Span]())
+    expect(!fn.validate(p))
+}
+
+func test_ir_static_bytes() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    seq := NewLayout(Sequence, "slice", 0usize, false)
+    seq.Fields.push(Byte)
+    seq.ABI = seq.measure(p.Layouts)
+    p.Layouts.push(seq)
+    at := zero[Span]()
+    root := p.Data.add(Op(Bytes, Aggregate, 0usize, 0usize, 0usize, at))
+    expect(!p.Data.valid(p.Layouts))
+    p.Data.Strings.push(str.String.from("abc"))
+    expect(p.Data.valid(p.Layouts))
+    fn := NewFunction(str.String.from("demo.main"), 0usize, Void, 0usize)
+    entry := fn.label()
+    fn.start(entry, at)
+    bytes := p.Data.scalar(fn, root, at)
+    index := fn.literal(U64, 1u64, false, at)
+    addr := fn.emit(Op(IndexPtr, Byte, bytes, index, 0usize, at))
+    value := fn.emit(Op(Read, Byte, addr, 0usize, 0usize, at))
+    print := fn.code.len()
+    fn.effect(PrintBytes, bytes, 1usize, 0usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with step := fn.code.at(print) { step.y = 2usize }
+    expect(!fn.validate(p))
+    with step := fn.code.at(print) { step = Op(Write, Void, addr, value, 0usize, at) }
+    expect(!fn.validate(p))
+}
+
+func test_ir_trap_dispatch() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    at := zero[Span]()
+    fn := NewFunction(str.String.from("demo.test_trap"), 0usize, Void, 0usize)
+    block := fn.label()
+    fn.start(block, at)
+    fn.effect(Trap, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(fn)
+    driver := NewFunction(str.String.from("test.runner"), 0usize, Void, 0usize)
+    first := driver.label()
+    driver.start(first, at)
+    driver.Strings.push(str.String.from("demo.test_trap"))
+    driver.effect(RunTest, 0usize, 0usize, 0usize, at)
+    driver.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(driver)
+    p.Entry = 1usize
+    expect(p.valid())
+    with d := p.Funcs.at(1usize) { with step := d.code.at(1usize) { step.y = NormalReturn } }
+    expect(p.valid())
+    with d := p.Funcs.at(1usize) { with step := d.code.at(1usize) { step.y = NormalReturn + 1usize } }
+    expect(!p.valid())
+    with d := p.Funcs.at(1usize) { with step := d.code.at(1usize) { step.y = 0usize; step.z = 1usize } }
+    expect(!p.valid())
+    with d := p.Funcs.at(1usize) { with step := d.code.at(1usize) { step.z = 0usize; step.x = 1usize } }
+    expect(!p.valid())
+}
+
+func test_bounds_loop_recheck() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    array := NewLayout(Fixed, "array", 3usize, false)
+    array.Fields.push(U64)
+    p.Layouts.push(array)
+    fn := NewFunction(str.String.from("demo.loop"), 0usize, Void, 1usize)
+    at := zero[Span]()
+    entry := fn.label()
+    loop := fn.label()
+    fn.start(entry, at)
+    xs := fn.slot(1usize, Aggregate)
+    i := fn.slot(2usize, U64)
+    addr := fn.emit(Op(SlotAddr, Aggregate, xs, 0usize, 0usize, at))
+    first := fn.literal(U64, 0u64, false, at)
+    bad := fn.literal(U64, 3u64, false, at)
+    fn.effect(Store, i, first, 0usize, at)
+    fn.effect(Jump, loop, 0usize, 0usize, at)
+    fn.start(loop, at)
+    index := fn.emit(Op(Load, U64, i, 0usize, 0usize, at))
+    read := fn.emit(Op(IndexPtr, U64, addr, index, 0usize, at))
+    again := fn.emit(Op(IndexPtr, U64, addr, index, 0usize, at))
+    update := fn.code.len()
+    fn.effect(Store, i, bad, 0usize, at)
+    fn.effect(Jump, loop, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with access := fn.code.at(read) { access.z = PreludeIndex }
+    expect(!fn.validate(p))
+    with access := fn.code.at(read) { access.z = 0usize }
+    // Iteration zero is safe, iteration one traps at the first read.
+    proof := fn.bounds(p.Layouts)
+    expect(!proof.as_view()[read])
+    expect(proof.as_view()[again])
+    with store := fn.code.at(update) { store.y = first }
+    stable := fn.bounds(p.Layouts)
+    expect(stable.as_view()[read])
+    expect(stable.as_view()[again])
+}
+
+func test_inline_validation() {
+    p := New()
+    p.Files.push(Source("main.kern", ""))
+    p.Files.push(Source("helper.kern", "12345"))
+    at := zero[Span]()
+    caller := NewFunction(str.String.from("demo.main"), 0usize, S32, 0usize)
+    entry := caller.label()
+    caller.start(entry, at)
+    value := caller.emit(Op(Call, S32, 1usize, 0usize, 0usize, at))
+    caller.effect(Return, value, 0usize, 0usize, at)
+    p.Funcs.push(caller)
+    helper := NewFunction(str.String.from("demo.answer"), 1usize, S32, 0usize)
+    block := helper.label()
+    helper.start(block, at)
+    answer := helper.literal(S32, 42u64, false, Span { Start: 3usize, End: 5usize })
+    helper.effect(Return, answer, 0usize, 0usize, at)
+    p.Funcs.push(helper)
+    expect(p.valid())
+    with target := p.Funcs.at(1usize) { target.Omitted = true }
+    expect(!p.valid())
+    with target := p.Funcs.at(1usize) { target.Omitted = false }
+    libraries := [false, false]
+    expect(p.inline_calls(libraries, true))
+    expect(p.valid())
+    expect(p.Funcs.get(1usize).Omitted)
+    value_step := p.Funcs.get(0usize).code.as_view()[1usize]
+    expect(value_step.op == Literal && value_step.magnitude == 42u64 && value_step.origin == 2usize)
+    with fn := p.Funcs.at(0usize) { with step := fn.code.at(1usize) { step.origin = 0usize } }
+    expect(!p.valid())
+    with fn := p.Funcs.at(0usize) { with step := fn.code.at(1usize) { step.origin = 3usize } }
+    expect(!p.valid())
+}
+
+func test_loop_guard_recheck() {
+    p := New()
+    p.Files.push(Source("loop.kern", ""))
+    array := NewLayout(Fixed, "array", 3usize, false)
+    array.Fields.push(U64)
+    p.Layouts.push(array)
+    fn := NewFunction(str.String.from("demo.loop"), 0usize, Void, 2usize)
+    at := zero[Span]()
+    entry := fn.label()
+    head := fn.label()
+    body := fn.label()
+    done := fn.label()
+    fn.start(entry, at)
+    xs := fn.slot(1usize, Aggregate)
+    i := fn.slot(2usize, U64)
+    fn.effect(Jump, head, 0usize, 0usize, at)
+    fn.start(head, at)
+    n := fn.emit(Op(Load, U64, i, 0usize, 0usize, at))
+    zero_value := fn.literal(U64, 0u64, false, at)
+    cond := fn.emit(Op(Gt, Bool, n, zero_value, 0usize, at))
+    fn.effect(Branch, cond, body, done, at)
+    fn.start(body, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate, xs, 0usize, 0usize, at))
+    index := fn.emit(Op(Load, U64, i, 0usize, 0usize, at))
+    access := fn.emit(Op(IndexPtr, U64, addr, index, 0usize, at))
+    one := fn.literal(U64, 1u64, false, at)
+    update := fn.emit(Op(Sub, U64, index, one, 0usize, at))
+    fn.effect(Store, i, update, 0usize, at)
+    fn.effect(Jump, head, 0usize, 0usize, at)
+    fn.start(done, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    expect(fn.hoist(p.Layouts))
+    expect(fn.validate(p))
+    guard := fn.code.len() - 2usize
+    proof := fn.bounds(p.Layouts)
+    expect(proof.as_view()[access] && !proof.as_view()[guard])
+    // Both changes preserve well-typed IR but invalidate the proof.
+    saved := fn.code.as_view()[guard]
+    // The original header does not dominate the copy. Use the copied zero.
+    copied_zero := fn.labels.as_view()[4usize] + 2usize
+    with check := fn.code.at(guard) { check.y = copied_zero }
+    expect(fn.validate(p))
+    changed := fn.bounds(p.Layouts)
+    expect(!changed.as_view()[access])
+    with check := fn.code.at(guard) { check = saved }
+    with step := fn.code.at(update) { step.op = Add }
+    expect(fn.validate(p))
+    growing := fn.bounds(p.Layouts)
+    expect(!growing.as_view()[access])
+}
+
+func test_ir_callback_returned_place() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    sig := NewLayout(Callback, "func(view[u64]) -> view[u64]", 0usize, false)
+    sig.Result = U64
+    sig.ReturnsAddress = true
+    expect(!sig.valid(Aggregate, p))
+    sig.callback_param(U64, true, false)
+    expect(sig.valid(Aggregate, p))
+    sig.callback_param(U64, true, false)
+    expect(!sig.valid(Aggregate, p))
+    sig.Params.resize(1usize, zero[Slot]())
+    p.Layouts.push(sig)
+    at := zero[Span]()
+    identity := NewFunction(str.String.from("demo.identity"), 0usize, U64, 1usize)
+    identity.ReturnsAddress = true
+    identity.borrow_slot(1usize, U64)
+    entry := identity.label()
+    identity.start(entry, at)
+    place := identity.emit(Op(SlotAddr, U64, 0usize, 0usize, 0usize, at))
+    identity.effect(Return, place, 0usize, 0usize, at)
+    expect(identity.validate(p))
+    p.Funcs.push(identity)
+    fn := NewFunction(str.String.from("demo.forward"), 0usize, U64, 1usize)
+    fn.ReturnsAddress = true
+    fn.borrow_slot(1usize, U64)
+    first := fn.label()
+    fn.start(first, at)
+    callback := fn.emit(Op(FunctionRef, Aggregate, 0usize, 0usize, 0usize, at))
+    addr := fn.emit(Op(SlotAddr, U64, 0usize, 0usize, 0usize, at))
+    fn.Args.push(addr)
+    call := fn.emit(Op(IndirectAddr, U64, callback, 0usize, 1usize, at))
+    fn.effect(Return, call, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with step := fn.code.at(call) { step.op = Indirect }
+    expect(!fn.validate(p))
+    with step := fn.code.at(call) { step.op = IndirectAddr }
+    with layout := p.Layouts.at(0usize) { layout.ReturnsAddress = false }
+    expect(!fn.validate(p))
+    with layout := p.Layouts.at(0usize) { layout.ReturnsAddress = true }
+    // The ABI still matches, but the original argument is now a local copy.
+    with slot := fn.Slots.at(0usize) { slot.Borrowed = false }
+    expect(!fn.validate(p))
+}
+
+func test_ir_entry_results() {
+    for ty in Bool..Float {
+        p := New()
+        p.Files.push(Source("main.kern", ""))
+        fn := NewFunction(str.String.from("demo.main"), 0usize, ty, 0usize)
+        at := zero[Span]()
+        first := fn.label()
+        fn.start(first, at)
+        result := fn.literal(ty, 1u64, false, at)
+        fn.effect(Return, result, 0usize, 0usize, at)
+        p.Funcs.push(fn)
+        expect(p.validate_module(false))
+        expect(p.valid() == (ty != Bool))
+    }
+}
+
+func test_ir_array_clone() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    p.Layouts.push(NewLayout(Record, "Item", 0usize, true))
+    array := NewLayout(Fixed, "array", 2usize, true)
+    array.Fields.push(Aggregate)
+    p.Layouts.push(array)
+    ty := Aggregate + 1usize
+    copier := NewFunction(str.String.from("element"), 0usize, Aggregate, 1usize)
+    copier.borrow_slot(0usize, Aggregate)
+    p.Funcs.push(copier)
+    fn := NewFunction(str.String.from("duplicate"), 0usize, ty, 1usize)
+    fn.borrow_slot(0usize, ty)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    src := fn.emit(Op(SlotAddr, ty, 0usize, 0usize, 0usize, at))
+    result := fn.emit(Op(ArrayClone, ty, 0usize, src, 0usize, at))
+    fn.effect(Return, result, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with s := fn.code.at(result) { s.y = result }
+    expect(!fn.validate(p))
+    with s := fn.code.at(result) { s.y = src; s.x = 1usize }
+    expect(!fn.validate(p))
+    with s := fn.code.at(result) { s.x = 0usize }
+    with target := p.Funcs.at(0usize) { target.ReturnsAddress = true }
+    expect(!fn.validate(p))
+    with target := p.Funcs.at(0usize) {
+        target.ReturnsAddress = false
+        with slot := target.Slots.at(0usize) { slot.Borrowed = false }
+    }
+    expect(!fn.validate(p))
+}
+
+// An indirect call returns a descriptor and a pointer in one SSA value.
+// Neither may outlive the input, even through a further projection.
+func test_ir_callback_access_group() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    raw := NewLayout(Raw, "RawPtr", 1usize, false)
+    raw.Fields.push(U64)
+    p.Layouts.push(raw)
+    slice := NewLayout(Sequence, "slice", 0usize, false)
+    slice.Fields.push(Byte)
+    p.Layouts.push(slice)
+    group := NewLayout(AccessGroup, "accesses", 2usize, false)
+    group.Fields.push(Aggregate)
+    group.Fields.push(U64)
+    expect(!group.valid(Aggregate + 2usize, p))
+    with field := group.Fields.at(1usize) { field = Aggregate + 1usize }
+    expect(group.valid(Aggregate + 2usize, p))
+    p.Layouts.push(group)
+    sig := NewLayout(Callback, "split", 0usize, false)
+    sig.Result = Aggregate + 2usize
+    expect(!sig.valid(Aggregate + 3usize, p))
+    sig.callback_param(U64, true, false)
+    expect(sig.valid(Aggregate + 3usize, p))
+    sig.ReturnsAddress = true
+    expect(!sig.valid(Aggregate + 3usize, p))
+    sig.ReturnsAddress = false
+    p.Layouts.push(sig)
+    at := zero[Span]()
+    fn := NewFunction(str.String.from("demo.split"), 0usize, U64, 2usize)
+    fn.ReturnsAddress = true
+    fn.borrow_slot(1usize, U64)
+    cb := fn.slot(2usize, Aggregate + 3usize)
+    block := fn.label()
+    fn.start(block, at)
+    callback := fn.emit(Op(Load, Aggregate + 3usize, cb, 0usize, 0usize, at))
+    place := fn.emit(Op(SlotAddr, U64, 0usize, 0usize, 0usize, at))
+    fn.Args.push(place)
+    value := fn.emit(Op(Indirect, Aggregate + 2usize, callback, 0usize, 1usize, at))
+    part := fn.emit(Op(AccessPart, Aggregate, value, 0usize, 0usize, at))
+    address := fn.emit(Op(PtrBorrow, U64, part, 0usize, 0usize, at))
+    bytes := fn.emit(Op(AccessPart, Aggregate + 1usize, value, 1usize, 0usize, at))
+    ret := fn.code.len()
+    fn.effect(Return, address, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    with field := fn.code.at(part) { field.y = 2usize }
+    expect(!fn.validate(p))
+    with field := fn.code.at(part) { field.y = 1usize }
+    expect(!fn.validate(p))
+    with field := fn.code.at(part) { field.y = 0usize }
+    with source := fn.Slots.at(0usize) { source.Borrowed = false }
+    expect(!fn.validate(p))
+    fn.ReturnsAddress = false
+    fn.Result = Aggregate + 1usize
+    with result := fn.code.at(ret) { result.x = bytes }
+    expect(!fn.validate(p))
+    with source := fn.Slots.at(0usize) { source.Borrowed = true }
+    expect(fn.validate(p))
+    local := fn.slot(3usize, Aggregate + 2usize)
+    expect(!fn.validate(p))
+}

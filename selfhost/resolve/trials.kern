@@ -1,0 +1,232 @@
+// Execute property cases using the same supervised binaries as ordinary
+// tests. Probes consume a finite budget and never count as generated cases.
+module resolve
+import "std/io"
+import "std/str"
+
+struct Trials nocopy {
+    debug: str.String; release: str.String; paths: Vec[str.String]; active: usize; timeout: str.String
+    ordinal: usize; expected: str.String; skip_release: bool
+    remaining: usize; runs: Vec[Observation]
+}
+
+func argument(tape: view[]u64, index: usize, mask: u64) -> u64 {
+    if index >= len(tape) { return 0u64 }
+    return tape[index] & mask
+}
+
+func matches_expected(expected: view[]u8, r: view[Observation]) -> bool {
+    if len(expected) == 0usize { return r.outcome.equals("return") }
+    return r.outcome.equals("trap") && r.kind.equals(expected)
+}
+
+func same_failure(a: view[Observation], b: view[Observation]) -> bool {
+    return a.outcome.equals(b.outcome.as_view()) && a.status == b.status &&
+        a.kind.equals(b.kind.as_view()) && a.file.equals(b.file.as_view()) &&
+        a.start == b.start && a.end == b.end
+}
+
+impl Trials {
+    func observe_case(view self, cfg: view[Driver], tape: view[]u64, slot: usize, exact: bool) -> Result[Vec[Observation], io.IoErr] {
+        // Overflow belongs to exactly this pair of runs, never to a
+        // previous trial. The supervisor creates its spill exclusively.
+        discard_file(self.paths.get(slot).as_view())
+        text := format_tape(tape)
+        rows := Vec[Observation].new()
+        if cfg.opt != RELEASE_BUILD {
+            r := run_observed(cfg, self.debug.as_view(), self.paths.get(slot).as_view(), self.ordinal,
+                self.timeout.as_view(), false, true, text.as_view())?
+            rows.push(r)
+            // A driver failure only needs the other mode once, after
+            // shrinking. Keep the original observation even if a rerun
+            // might pass. Mismatches still need both modes for each probe.
+            if !exact && (!matches_expected(self.expected.as_view(), rows.get(0usize)) ||
+                (slot != self.active && !matches_expected(self.expected.as_view(), self.runs.get(0usize)))) {
+                return Ok(rows)
+            }
+        }
+        if cfg.opt != DEBUG_BUILD && !self.skip_release {
+            r := run_observed(cfg, self.release.as_view(), self.paths.get(slot).as_view(), self.ordinal,
+                self.timeout.as_view(), true, true, text.as_view())?
+            rows.push(r)
+        }
+        return Ok(rows)
+    }
+
+    func preserves(view self, rows: view[Vec[Observation]]) -> bool {
+        if !matches_expected(self.expected.as_view(), self.runs.get(0usize)) {
+            return same_failure(self.runs.get(0usize), rows.get(0usize))
+        }
+        if !matches_expected(self.expected.as_view(), rows.get(0usize)) { return false }
+        old := verdict(self.expected.as_view(), self.runs)
+        next := verdict(self.expected.as_view(), rows)
+        return old.equals(next.as_view())
+    }
+
+    func probe(edit self, cfg: view[Driver], p: edit[Property], candidate: own Vec[u64]) -> Result[bool, io.IoErr] {
+        if self.remaining == 0usize { return Ok(false) }
+        self.remaining = self.remaining - 1usize
+        // A rejected probe must not overwrite the accepted stdout spill.
+        slot := 1usize - self.active
+        rows := self.observe_case(cfg, candidate.as_view(), slot, false)?
+        if !self.preserves(rows) { return Ok(false) }
+        self.active = slot
+        self.runs = rows
+        p.tape = candidate
+        p.steps = p.steps + 1usize
+        return Ok(true)
+    }
+
+    func change(edit self, cfg: view[Driver], p: edit[Property], i: usize, v: u64) -> Result[bool, io.IoErr] {
+        candidate := Vec[u64].new()
+        candidate.extend(p.tape.as_view())
+        with word := candidate.at(i) { word = v }
+        return self.probe(cfg, p, candidate)
+    }
+
+    // Keep every argument in its original position. Work in unsigned
+    // magnitudes so the most negative signed value can be reduced too.
+    func shrink_inputs(edit self, cfg: view[Driver], p: edit[Property]) -> Result[(), io.IoErr] {
+        while self.remaining != 0usize {
+            before := p.steps
+            for i in 0usize..p.inputs.len() {
+                raw := p.tape.as_view()[i]
+                if raw == 0u64 || self.remaining == 0usize { continue }
+                mask := p.inputs.get(i).mask
+                negative := (raw & p.inputs.get(i).sign) != 0u64
+                hi := magnitude(raw, mask, negative)
+                lo := magnitude(p.inputs.get(i).constrain(0u64, true), mask, negative)
+                if lo == hi { continue }
+                if self.change(cfg, p, i, magnitude(lo, mask, negative))? { continue }
+                for n in [1u64, 16u64, 256u64, 65536u64] {
+                    if n <= lo { continue }
+                    if n >= hi || self.remaining == 0usize { break }
+                    if self.change(cfg, p, i, magnitude(n, mask, negative))? { hi = n; break }
+                    lo = n
+                }
+                while lo + 1u64 < hi && self.remaining != 0usize {
+                    mid := lo + (hi - lo) / 2u64
+                    if self.change(cfg, p, i, magnitude(mid, mask, negative))? { hi = mid } else { lo = mid }
+                }
+            }
+            if p.steps == before { break }
+        }
+        while p.tape.len() > 0usize && p.tape.as_view()[p.tape.len() - 1usize] == 0u64 {
+            last := p.tape.pop()
+        }
+        return Ok(())
+    }
+
+    func remove_words(edit self, cfg: view[Driver], p: edit[Property], at: usize, count: usize) -> Result[bool, io.IoErr] {
+        candidate := Vec[u64].new()
+        candidate.extend(p.tape.as_view()[0usize:at])
+        candidate.extend(p.tape.as_view()[at + count:])
+        return self.probe(cfg, p, candidate)
+    }
+
+    func trim_zeros(edit self, cfg: view[Driver], p: edit[Property]) -> Result[(), io.IoErr] {
+        while self.remaining != 0usize && p.tape.len() != 0usize {
+            last := p.tape.len() - 1usize
+            if p.tape.as_view()[last] != 0u64 { break }
+            if !self.remove_words(cfg, p, last, 1usize)? { break }
+        }
+        return Ok(())
+    }
+
+    // An untyped std/prop tape can also get shorter. Minimize the prefix,
+    // then delete chunks and reduce individual words until a fixed point.
+    func shrink_tape(edit self, cfg: view[Driver], p: edit[Property]) -> Result[(), io.IoErr] {
+        if self.probe(cfg, p, Vec[u64].new())? { return Ok(()) }
+        left := 0usize
+        while left + 1usize < p.tape.len() && self.remaining != 0usize {
+            mid := left + (p.tape.len() - left) / 2usize
+            count := p.tape.len() - mid
+            if !self.remove_words(cfg, p, mid, count)? { left = mid }
+        }
+        self.trim_zeros(cfg, p)?
+        while self.remaining != 0usize {
+            before := p.steps
+            for size in [8usize, 4usize, 2usize, 1usize] {
+                at := 0usize
+                while at + size <= p.tape.len() && self.remaining != 0usize {
+                    if !self.remove_words(cfg, p, at, size)? { at = at + 1usize }
+                }
+            }
+            for i in 0usize..p.tape.len() {
+                if p.tape.as_view()[i] == 0u64 || self.remaining == 0usize { continue }
+                if self.change(cfg, p, i, 0u64)? { continue }
+                for mask in [255u64, 65535u64, 4294967295u64] {
+                    word := p.tape.as_view()[i]
+                    if word > mask && self.remaining > 0usize { reduced := self.change(cfg, p, i, word & mask)? }
+                }
+                lo := 0u64
+                hi := p.tape.as_view()[i]
+                while lo + 1u64 < hi && self.remaining != 0usize {
+                    mid := lo + (hi - lo) / 2u64
+                    if self.change(cfg, p, i, mid)? { hi = mid } else { lo = mid }
+                }
+            }
+            self.trim_zeros(cfg, p)?
+            if p.steps == before { break }
+        }
+        return Ok(())
+    }
+}
+
+func magnitude(v: u64, mask: u64, negative: bool) -> u64 {
+    if negative { return wrapping_sub(0u64, v) & mask }
+    return v
+}
+
+func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, release: view[]u8, path: view[]u8) -> Result[Vec[Observation], io.IoErr] {
+    kinds := trap_kinds()
+    timeout := str.String.new()
+    timeout.push_u64(cfg.timeout)
+    paths := Vec[str.String].new()
+    paths.push(str.String.from(path))
+    spare := str.String.from(path)
+    spare.push_str(".probe")
+    paths.push(spare)
+    trials := Trials { debug: str.String.from(debug), release: str.String.from(release), paths: paths, active: 0usize,
+        timeout: timeout, ordinal: test.ordinal, expected: trap_name(test.expected, kinds.as_view()),
+        skip_release: test.expected == 8usize, remaining: 256usize, runs: Vec[Observation].new() }
+    if cfg.cases != 0usize { test.property.cases = cfg.cases }
+    if cfg.replay { test.property.cases = 1usize }
+    match cfg.seed { Some(seed) => test.property.seed = seed; None => {} }
+    for i in 0usize..test.property.saved.len() {
+        if cfg.replay { break }
+        test.property.regressions = test.property.regressions + 1usize
+        rows := trials.observe_case(cfg, test.property.saved.get(i).tape.as_view(), 0usize, true)?
+        result := verdict(trials.expected.as_view(), rows)
+        if result.equals("pass") { continue }
+        test.property.failed = true
+        test.property.regression = str.String.from(test.property.saved.get(i).file.as_view())
+        test.property.tape = take(test.property.saved.at(i).tape)
+        return Ok(rows)
+    }
+    for k in 0usize..test.property.cases {
+        tape := Vec[u64].new()
+        if cfg.replay { tape.extend(cfg.tape.as_view()) } else { tape = test.property.trial(k) }
+        rows := trials.observe_case(cfg, tape.as_view(), 0usize, cfg.replay)?
+        result := verdict(trials.expected.as_view(), rows)
+        trials.runs = rows
+        if result.equals("pass") { test.property.passed = test.property.passed + 1usize; continue }
+        test.property.failed = true
+        test.property.tape = tape
+        if cfg.replay { break }
+        if result.equals("timeout") { trials.remaining = 0usize }
+        if test.property.inputs.len() == 0usize {
+            trials.shrink_tape(cfg, test.property)?
+        } else {
+            trials.shrink_inputs(cfg, test.property)?
+        }
+        break
+    }
+    if cfg.opt == 0usize && !trials.skip_release && trials.runs.len() == 1usize {
+        text := format_tape(test.property.tape.as_view())
+        r := run_observed(cfg, release, trials.paths.get(trials.active).as_view(), test.ordinal,
+            trials.timeout.as_view(), true, true, text.as_view())?
+        trials.runs.push(r)
+    }
+    return Ok(take(trials.runs))
+}

@@ -1,0 +1,217 @@
+// Transfer checks inspect instantiated fields and variant payloads. A
+// container's representation may include pointers the container owns.
+module resolve
+import "syntax"
+import "std/str"
+
+const NO_FUNCTION: usize = 4usize
+// A packed field cannot hold an Atomic inline. A generic wrapper can
+// also put an Atomic in a nested packed type, even behind a pointer.
+const NO_INLINE_ATOMIC: usize = 5usize
+const VALID_PACKED_LAYOUT: usize = 6usize
+const FFI_VALUE: usize = 7usize
+struct Visit { ty: usize; marker: usize; ok: bool }
+struct MarkerWalk nocopy { entries: Vec[Visit]; depth: usize }
+
+func marker_id(name: view[]u8) -> usize {
+    if str.equal(name, "Copy") { return COPY_BOUND }
+    if str.equal(name, "Send") { return SEND_BOUND }
+    if str.equal(name, "Share") { return SHARE_BOUND }
+    return 0usize
+}
+
+impl Typing {
+    // Zero means no assertion. UNIT terminates a list of conditions and
+    // on its own represents an unconditional assertion.
+    func assert_marker(edit self, f: view[Unit], n: usize, errors: edit[Diagnostics]) {
+        target := f.ast.child(n, 0usize)
+        owner := self.id(target)
+        sym := self.symbol(target)
+        if sym.mid != f.mid || (sym.kind != syntax.N_STRUCT && sym.kind != syntax.N_UNION) {
+            f.error(target, "NAME_UNRESOLVED", f.ast.spelling(target), errors)
+            return
+        }
+        clauses := f.ast.child(n, 1usize)
+        conditions := UNIT
+        i := 0usize
+        while i < f.ast.child_count(clauses) {
+            clause := f.ast.child(clauses, i)
+            params := sym.params
+            while params != 0usize {
+                link := self.shape(params)
+                key := self.shape(link.a).key
+                if self.labels.get(key).equals(f.ast.spelling(clause)) { break }
+                params = link.b
+            }
+            if params == 0usize {
+                f.error(clause, "NAME_UNRESOLVED", f.ast.spelling(clause), errors)
+                return
+            }
+            variable := self.shape(params).a
+            bounds := f.ast.child(clause, 0usize)
+            j := 0usize
+            while j < f.ast.child_count(bounds) {
+                b := f.ast.child(bounds, j)
+                marker := marker_id(f.ast.spelling(b))
+                if marker == 0usize || len(f.ast.second(b)) != 0usize || f.ast.child_count(f.ast.child(b, 0usize)) != 0usize {
+                    f.error(b, "NAME_UNRESOLVED", f.ast.spelling(b), errors)
+                    return
+                }
+                conditions = self.intern(LINK, marker, variable, conditions)
+                j = j + 1usize
+            }
+            i = i + 1usize
+        }
+        if str.equal(f.ast.spelling(n), "Send") {
+            with x := self.symbols.at(owner) { x.send_if = conditions }
+        } else if str.equal(f.ast.spelling(n), "Share") {
+            with x := self.symbols.at(owner) { x.share_if = conditions }
+        } else if str.equal(f.ast.spelling(n), "Interior") {
+            if conditions != UNIT { f.error(f.ast.child(clauses, 0usize), "NAME_UNRESOLVED", "conditional Interior", errors) }
+            with x := self.symbols.at(owner) { x.interior = true }
+        } else {
+            f.error(n, "NAME_UNRESOLVED", f.ast.spelling(n), errors)
+        }
+    }
+
+    func has_marker(edit self, id: usize, marker: usize) -> bool {
+        path := MarkerWalk { entries: Vec[Visit].new(), depth: 0usize }
+        return self.marker_of(id, marker, path)
+    }
+
+    func marker_of(edit self, id: usize, marker: usize, path: edit[MarkerWalk]) -> bool {
+        if id <= UNIT { return true }
+        t := self.shape(id)
+        if marker == FFI_VALUE {
+            if t.tag == PTR { return true }
+            if t.tag != NAMED { return false }
+            owner := self.symbols.as_view()[t.key]
+            if owner.kind != syntax.N_STRUCT || owner.nocopy_type { return false }
+        }
+        if marker == NO_INLINE_ATOMIC || marker == VALID_PACKED_LAYOUT {
+            if t.tag == ARRAY { return self.marker_of(t.a, marker, path) }
+            if marker == VALID_PACKED_LAYOUT && (t.tag == PTR || t.tag == SLICE || t.tag == VIEW || t.tag == EDIT) {
+                return self.marker_of(t.a, marker, path)
+            }
+            if t.tag != NAMED { return true }
+        }
+        if t.tag == FUNCTION { return marker != NO_FUNCTION && t.key == 0usize }
+        if t.tag == ARRAY || t.tag == SLICE { return self.marker_of(t.a, marker, path) }
+        if t.tag == PTR { return marker == COPY_BOUND || marker == NO_FUNCTION }
+        if t.tag == PARAM {
+            if marker == NO_FUNCTION { return true }
+            return self.satisfies(id, Bound { variable: id, marker: marker, iface: 0usize, scope: 0usize })
+        }
+        if t.tag != NAMED { return marker == NO_FUNCTION }
+        // Cache for this query only. Two fields of the same nested type
+        // should not double the work at every level. A back edge to an
+        // active entry contributes no new requirement.
+        for entry in path.entries.as_view() {
+            if entry.ty == id && entry.marker == marker { return entry.ok }
+        }
+        if path.depth >= 64usize { return false }
+        index := path.entries.len()
+        path.entries.push(Visit { ty: id, marker: marker, ok: true })
+        path.depth = path.depth + 1usize
+        ok := self.named_marker(t, marker, path)
+        path.depth = path.depth - 1usize
+        with entry := path.entries.at(index) { entry.ok = ok }
+        return ok
+    }
+
+    func named_marker(edit self, t: Ty, marker: usize, path: edit[MarkerWalk]) -> bool {
+        sym := self.symbols.as_view()[t.key]
+        if sym.prelude && (marker == NO_INLINE_ATOMIC || marker == VALID_PACKED_LAYOUT) {
+            if self.labels.get(t.key).equals("Atomic") { return marker != NO_INLINE_ATOMIC }
+            if out_of_line(self.labels.get(t.key).as_view()) {
+                if marker == NO_INLINE_ATOMIC { return true }
+                args := t.a
+                while args != 0usize {
+                    a := self.shape(args)
+                    if !self.marker_of(a.a, marker, path) { return false }
+                    args = a.b
+                }
+                return true
+            }
+        }
+        if marker == COPY_BOUND && sym.nocopy_type { return false }
+        if marker == SEND_BOUND || marker == SHARE_BOUND {
+            if sym.prelude {
+                arg := self.shape(t.a).a
+                if self.labels.get(t.key).equals("Shared") {
+                    if marker == SEND_BOUND && !self.marker_of(arg, SEND_BOUND, path) { return false }
+                    return self.marker_of(arg, SHARE_BOUND, path)
+                }
+                if self.labels.get(t.key).equals("Mutex") { return self.marker_of(arg, SEND_BOUND, path) }
+                if self.labels.get(t.key).equals("Atomic") || self.labels.get(t.key).equals("Condvar") { return true }
+            }
+            if sym.map_in || (sym.prelude && owning_container(self.labels.get(t.key).as_view())) {
+                args := t.a
+                while args != 0usize {
+                    a := self.shape(args)
+                    if !self.marker_of(a.a, marker, path) { return false }
+                    args = a.b
+                }
+                return true
+            }
+        }
+        subst := Vec[Argument].new()
+        vars := sym.params
+        args := t.a
+        while args != 0usize && vars != 0usize {
+            v := self.shape(vars)
+            a := self.shape(args)
+            subst.push(Argument { variable: v.a, actual: a.a })
+            vars = v.b
+            args = a.b
+        }
+        conditions := 0usize
+        if marker == SEND_BOUND { conditions = sym.send_if }
+        if marker == SHARE_BOUND { conditions = sym.share_if }
+        while conditions != 0usize {
+            if conditions == UNIT { return true }
+            cond := self.shape(conditions)
+            arg := self.substitute(cond.a, subst)
+            if !self.marker_of(arg, cond.key, path) { break }
+            conditions = cond.b
+        }
+        if marker == SHARE_BOUND && sym.interior { return false }
+        i := 0usize
+        while i < self.members.len() {
+            field := 0usize
+            payload := 0usize
+            with m := self.members.get(i) {
+                if m.owner == t.key {
+                    if m.kind == syntax.N_FIELD { field = m.ty }
+                    if m.kind == syntax.N_VARIANT { payload = m.ty }
+                }
+            }
+            if field != 0usize {
+                actual := self.substitute(field, subst)
+                if marker == VALID_PACKED_LAYOUT && sym.packed_record && actual != field &&
+                    self.marker_of(field, NO_INLINE_ATOMIC, path) && !self.marker_of(actual, NO_INLINE_ATOMIC, path) { return false }
+                if !self.marker_of(actual, marker, path) { return false }
+            }
+            fields := self.shape(payload).a
+            while fields != 0usize {
+                link := self.shape(fields)
+                actual := self.substitute(link.a, subst)
+                if !self.marker_of(actual, marker, path) { return false }
+                fields = link.b
+            }
+            i = i + 1usize
+        }
+        return true
+    }
+}
+
+func out_of_line(name: view[]u8) -> bool {
+    return str.equal(name, "Box") || str.equal(name, "Vec") || str.equal(name, "Pool") || str.equal(name, "Arena") ||
+        str.equal(name, "Shared") || str.equal(name, "Mutex") || str.equal(name, "Condvar") || str.equal(name, "Thread") ||
+        str.equal(name, "Join") || str.equal(name, "Scope") || str.equal(name, "SystemAllocator")
+}
+
+func owning_container(name: view[]u8) -> bool {
+    return str.equal(name, "Box") || str.equal(name, "Vec") || str.equal(name, "Pool") || str.equal(name, "Arena") ||
+        str.equal(name, "BoxIn") || str.equal(name, "VecIn") || str.equal(name, "PoolIn") || str.equal(name, "ArenaIn")
+}

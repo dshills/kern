@@ -1,0 +1,152 @@
+module resolve
+import "syntax"
+import "std/str"
+
+// Preserve the literal's separators and spelling. Integer negation
+// is part of the node's span, but a float's minus is a separate operator.
+func literal_fix(f: view[Unit], expr: usize, want: usize, errors: edit[Diagnostics]) {
+    n := expr
+    if f.ast.kind(n) == syntax.N_UNARY && str.equal(f.ast.spelling(n), "-") {
+        n = f.ast.child(n, 0usize)
+        if f.ast.kind(n) != syntax.N_FLOAT { return }
+    }
+    k := f.ast.kind(n)
+    if k != syntax.N_INT && k != syntax.N_FLOAT { return }
+    suffix := len(f.ast.suffix(n))
+    if suffix == 0usize { return }
+    text := str.String.new()
+    if k == syntax.N_INT {
+        neg := f.ast.flagged(n, syntax.F_VIEW)
+        if !integer(want) || !fits_integer(want, f.ast.number(n), neg) { return }
+        if neg { text.push(45u8) }
+    } else if want != F32 && want != F64 { return }
+    end := len(f.ast.spelling(n)) - suffix
+    with raw := f.ast.spelling(n)[:end] {
+        if want == F32 {
+            match syntax.FloatValue(raw) {
+                Some(x) => { if x > 340282346638528859811704183484516925440.0f64 { return } }
+                None => return
+            }
+        }
+        text.push_str(raw)
+    }
+    primitive_text(want, text)
+    errors.suggest(f.ast.start(n), f.ast.end(n), text.as_view())
+}
+
+// Identifiers have already passed UTF-8 validation. Advance a whole code
+// point even if two different names share the first byte of a character.
+func next_letter(name: view[]u8, at: usize) -> usize {
+    i := at + 1usize
+    while i < len(name) && (name[i] & 192u8) == 128u8 { i = i + 1usize }
+    return i
+}
+
+// At most two edits. Skip equal prefixes iteratively, branching only at
+// a mismatch. This bounds recursion independently of identifier length.
+func name_distance(a: view[]u8, b: view[]u8, limit: usize) -> usize {
+    if len(a) > len(b) + limit * 4usize || len(b) > len(a) + limit * 4usize { return limit + 1usize }
+    i := 0usize
+    while i < len(a) && i < len(b) {
+        left := next_letter(a, i)
+        right := next_letter(b, i)
+        if left != right || !str.equal(a[i:left], b[i:right]) {
+            if limit == 0usize { return 1usize }
+            best := name_distance(a[left:], b[right:], limit - 1usize)
+            if best > 0usize {
+                remove := name_distance(a[left:], b[i:], limit - 1usize)
+                if remove < best { best = remove }
+            }
+            if best > 0usize {
+                insert := name_distance(a[i:], b[right:], limit - 1usize)
+                if insert < best { best = insert }
+            }
+            return best + 1usize
+        }
+        i = left
+    }
+    extra := 0usize
+    while i < len(a) && extra <= limit { i = next_letter(a, i); extra = extra + 1usize }
+    while i < len(b) && extra <= limit { i = next_letter(b, i); extra = extra + 1usize }
+    return extra
+}
+
+struct Nearest nocopy { name: str.String; limit: usize }
+
+impl Nearest {
+    func new(name: view[]u8) -> Nearest {
+        // The reference chooses the threshold by byte length but counts
+        // edits in Unicode code points.
+        limit := 1usize
+        if len(name) >= 5usize { limit = 2usize }
+        return Nearest { name: str.String.new(), limit: limit }
+    }
+
+    func consider(edit self, name: view[]u8, candidate: view[]u8) {
+        if len(candidate) == 0usize { return }
+        d := name_distance(name, candidate, self.limit)
+        if d == 0usize || d > self.limit { return }
+        if d == self.limit && self.name.len() != 0usize && !bytes_before(candidate, self.name.as_view()) { return }
+        self.limit = d
+        self.name = str.String.from(candidate)
+    }
+}
+
+impl Index {
+    func name_fix(view self, f: view[Unit], n: usize, name: view[]u8, errors: edit[Diagnostics]) {
+        best := Nearest.new(name)
+        for id in self.locals.as_view() {
+            d := self.decls.as_view()[id - 1usize]
+            if d.kind == syntax.N_TP || d.kind == syntax.N_INTERFACE || d.kind == syntax.N_PBIND || d.kind == syntax.N_CAPREF { continue }
+            if d.second { best.consider(name, f.ast.second(d.at.node)) } else { best.consider(name, f.ast.spelling(d.at.node)) }
+        }
+        with m := self.modules.get(f.mid) {
+            for e in m.globals.entries.as_view() {
+                if self.decls.as_view()[e.id - 1usize].kind != syntax.N_CAP { best.consider(name, e.name.as_view()) }
+            }
+            for e in m.imports.entries.as_view() { best.consider(name, e.name.as_view()) }
+        }
+        if f.mid != 0usize {
+            for e in self.modules.get(0usize).globals.entries.as_view() {
+                if self.decls.as_view()[e.id - 1usize].kind == syntax.N_FUNC { best.consider(name, e.name.as_view()) }
+            }
+        }
+        errors.suggest(f.ast.start(n), f.ast.end(n), best.name.as_view())
+    }
+}
+
+impl Typing {
+    func method_fix(view self, f: view[Unit], n: usize, key: usize, name: view[]u8, errors: edit[Diagnostics]) {
+        best := Nearest.new(name)
+        for m in self.members.as_view() {
+            if m.owner == key && m.kind == syntax.N_FUNC { best.consider(name, m.name.as_view()) }
+        }
+        errors.suggest(f.ast.name_start(n), f.ast.name_end(n), best.name.as_view())
+    }
+}
+
+// Ordering variants are bare names. Before offering one, exclude module
+// names (including imports) and every local declaration in this file,
+// just as the reference checker does. Only run this scan on an error.
+impl Index {
+    func shadows_order(view self, f: view[Unit], file: usize, d: view[Diagnostic]) -> bool {
+        match d.fix {
+            None => return false
+            Some(s) => {
+                with name := s.text.as_view() {
+                    if self.global(f.mid, name) != 0usize || self.imported(f.mid, name) != 0usize { return true }
+                    for decl in self.decls.as_view() {
+                        if decl.at.file != file { continue }
+                        k := decl.kind
+                        if k == syntax.N_PARAM || k == syntax.N_VAR || k == syntax.N_SHORT || k == syntax.N_NAME || k == syntax.N_FOR {
+                            if decl.second {
+                                if str.equal(f.ast.second(decl.at.node), name) { return true }
+                            } else if str.equal(f.ast.spelling(decl.at.node), name) { return true }
+                        }
+                    }
+                }
+                return false
+            }
+        }
+    }
+}

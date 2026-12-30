@@ -1,0 +1,105 @@
+module ir
+
+// A record can be initialized one field at a time. Other outputs are atomic.
+func output_width(layouts: view[Vec[Layout]], ty: usize) -> usize {
+    if ty >= Aggregate {
+        with l := layouts.get(ty - Aggregate) {
+            if l.Kind == Record && l.Count > 0usize { return l.Count }
+        }
+    }
+    return 1usize
+}
+
+impl Function {
+    // Extend the ordinary definite-assignment state with a bit for each
+    // field of each output parameter. Intersection at joins still applies.
+    func field_start(view self, layouts: view[Vec[Layout]], slot: usize) -> usize {
+        start := self.Slots.len() + self.code.len()
+        for i in 0usize..slot {
+            s := self.Slots.as_view()[i]
+            if s.Output { start = start + output_width(layouts, s.ty) }
+        }
+        return start
+    }
+
+    func output_state(view self, p: view[Program], ready: edit[Vec[bool]], s: Step) {
+        dst := self.Slots.as_view()[s.x]
+        live := s.op == OutReady || s.op == InitOut
+        if dst.Output {
+            start := self.field_start(p.Layouts, s.x)
+            width := output_width(p.Layouts, dst.ty)
+            if s.op == DropField {
+                with bit := ready.at(start + s.z - 1usize) { bit = false }
+            } else if s.op == InitOut && s.z != 0usize {
+                with bit := ready.at(start + s.z - 1usize) { bit = true }
+                for i in start..(start + width) {
+                    if !ready.as_view()[i] { live = false }
+                }
+            } else {
+                for i in start..(start + width) {
+                    with bit := ready.at(i) { bit = live }
+                }
+            }
+        }
+        with bit := ready.at(s.x) { bit = live }
+    }
+
+    // After specialization a whole output can be overwritten or
+    // abandoned only after destroying all previously initialized owners.
+    func output_empty(view self, layouts: view[Vec[Layout]], ready: view[]bool, slot: usize) -> bool {
+        if !self.outputs_lowered || !self.owns_output(layouts, slot) { return true }
+        if ready[slot] { return false }
+        ty := self.Slots.as_view()[slot].ty
+        if layouts.get(ty - Aggregate).Kind == Record {
+            start := self.field_start(layouts, slot)
+            for j in 0usize..layouts.get(ty - Aggregate).Count {
+                field := layouts.get(ty - Aggregate).Fields.as_view()[j]
+                if ready[start + j] && Owns(layouts, field) { return false }
+            }
+        }
+        return true
+    }
+
+    func valid_output(view self, p: view[Program], s: Step, ready: view[]bool, pos: usize) -> bool {
+        if s.x >= self.Slots.len() { return false }
+        dst := self.Slots.as_view()[s.x]
+        if s.op == OutAddr {
+            return self.output_empty(p.Layouts, ready, s.x) && s.ty == dst.ty && (!dst.Borrowed || dst.Output) && (!ready[s.x] || !Owns(p.Layouts, dst.ty))
+        }
+        if s.ty != Void { return false }
+        if s.op == OutReady {
+            pending := self.field_start(p.Layouts, self.params)
+            if s.y >= pos || pending + s.y >= len(ready) || !ready[pending + s.y] || (ready[s.x] && Owns(p.Layouts, dst.ty)) { return false }
+            call := self.code.as_view()[s.y]
+            if !invocation(call.op) || s.z >= call.z || call.y > self.Args.len() || s.z >= self.Args.len() - call.y { return false }
+            arg := self.Args.as_view()[call.y + s.z]
+            if arg >= s.y || !ready[self.Slots.len() + arg] { return false }
+            a := self.code.as_view()[arg]
+            return a.op == OutAddr && a.x == s.x
+        }
+        if !dst.Output { return false }
+        if s.op == DropField {
+            if !self.outputs_lowered || s.z == 0usize || s.y != 0usize || dst.ty < Aggregate { return false }
+            with l := p.Layouts.get(dst.ty - Aggregate) {
+                if l.Kind != Record || s.z > l.Count { return false }
+            }
+            if ready[s.x] {
+                if pos + 1usize >= self.code.len() { return false }
+                next := self.code.as_view()[pos + 1usize]
+                if next.op != InitOut || next.x != s.x || next.z != s.z { return false }
+            }
+            field := p.Layouts.get(dst.ty - Aggregate).Fields.as_view()[s.z - 1usize]
+            return Owns(p.Layouts, field) && ready[self.field_start(p.Layouts, s.x) + s.z - 1usize]
+        }
+        ty := dst.ty
+        if s.z != 0usize {
+            if ty < Aggregate { return false }
+            with l := p.Layouts.get(ty - Aggregate) {
+                if l.Kind != Record || s.z > l.Count { return false }
+                ty = l.Fields.as_view()[s.z - 1usize]
+            }
+            if self.outputs_lowered && Owns(p.Layouts, ty) && ready[self.field_start(p.Layouts, s.x) + s.z - 1usize] { return false }
+        } else if !self.output_empty(p.Layouts, ready, s.x) { return false }
+        return self.operand(ready, s.y) == ty
+    }
+}

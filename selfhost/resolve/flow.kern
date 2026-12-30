@@ -1,0 +1,165 @@
+// Track only declarations visible on this path. Slots are keyed by
+// declaration ID, so shadowing never changes the outer variable's state.
+module resolve
+import "std/str"
+
+const UNINIT: usize = 0usize
+const LIVE: usize = 1usize
+const MOVED: usize = 2usize
+const PARTIAL: usize = 3usize
+
+// An out struct has a root followed by one slot per field. Field numbers
+// are member indices plus one, with zero reserved for the whole variable.
+struct Slot {
+    id: usize
+    field: usize
+    state: usize
+    borrowed: bool
+    output: bool
+}
+struct Flow nocopy {
+    active: Vec[Holding]
+    loans: Vec[ScopedLoan]
+    slots: Vec[Slot]
+    dead: bool
+    returns_access: bool
+}
+struct LoopExit nocopy { stop: bool; path: Flow }
+
+func new_flow(access: bool) -> Flow {
+    return Flow { loans: Vec[ScopedLoan].new(), active: Vec[Holding].new(), slots: Vec[Slot].new(), dead: false, returns_access: access }
+}
+
+impl Unit {
+    func variable_error(view self, site: usize, decl: usize, code: view[]u8, reason: view[]u8, errors: edit[Diagnostics]) {
+        message := str.String.from(self.ast.spelling(decl))
+        message.push_str(" ")
+        message.push_str(reason)
+        // The ownership error belongs to the whole use or control-flow
+        // join. A for loop's binding name is a different declaration.
+        errors.add(self.path.as_view(), self.ast.start(site), self.ast.end(site), code, message.as_view())
+    }
+}
+
+impl Flow {
+    func fork(view self) -> Flow {
+        child := new_flow(self.returns_access)
+        child.slots.extend(self.slots.as_view())
+        child.active.extend(self.active.as_view())
+        child.loans.extend(self.loans.as_view())
+        child.dead = self.dead
+        return child
+    }
+
+    func bind(edit self, id: usize, state: usize, borrowed: bool, output: bool) {
+        if id == 0usize { return }
+        self.slots.push(Slot { id: id, field: 0usize, state: state, borrowed: borrowed, output: output })
+    }
+
+    func find(view self, id: usize) -> usize {
+        i := self.slots.len()
+        while i > 0usize {
+            i = i - 1usize
+            s := self.slots.as_view()[i]
+            if s.id == id && s.field == 0usize { return i }
+        }
+        return self.slots.len()
+    }
+
+    func set_whole(edit self, at: usize, state: usize) {
+        i := at
+        while i < self.slots.len() {
+            if i != at && self.slots.as_view()[i].field == 0usize { break }
+            with s := self.slots.at(i) { s.state = state }
+            i = i + 1usize
+        }
+    }
+
+    func has_field(view self, at: usize, field: usize) -> bool {
+        i := at + 1usize
+        while i < self.slots.len() {
+            s := self.slots.as_view()[i]
+            if s.field == 0usize { break }
+            if s.field == field { return s.state == LIVE }
+            i = i + 1usize
+        }
+        return false
+    }
+
+    func set_field(edit self, at: usize, field: usize) {
+        i := at + 1usize
+        ready := true
+        while i < self.slots.len() {
+            with s := self.slots.at(i) {
+                if s.field == 0usize { break }
+                if s.field == field { s.state = LIVE }
+                if s.state != LIVE { ready = false }
+            }
+            i = i + 1usize
+        }
+        with root := self.slots.at(at) {
+            if ready { root.state = LIVE } else { root.state = PARTIAL }
+        }
+    }
+
+    // The caller retains just the common lexical prefix. A return or
+    // trap contributes no state to a join. For out parameters intersect
+    // the initialized fields and check completeness at successful exits.
+    func merge(edit self, f: view[Unit], symbols: view[]SymbolType, site: usize, other: view[Flow], errors: edit[Diagnostics]) {
+        if other.dead { return }
+        if self.dead { self.loans.clear() }
+        self.merge_loans(other)
+        i := 0usize
+        while i < self.slots.len() {
+            b := other.slots.as_view()[i].state
+            with s := self.slots.at(i) {
+                a := s.state
+                if self.dead {
+                    s.state = b
+                } else if a != b {
+                    if s.output {
+                        if a == UNINIT || b == UNINIT || a == MOVED || b == MOVED {
+                            s.state = UNINIT
+                        } else {
+                            s.state = PARTIAL
+                        }
+                    } else if a == LIVE || b == LIVE {
+                        if a == MOVED || b == MOVED {
+                            f.variable_error(site, symbols[s.id].node, "OWN_CONDITIONAL_MOVE", "is moved on only one path", errors)
+                            s.state = MOVED
+                        } else {
+                            f.variable_error(site, symbols[s.id].node, "INIT_CONDITIONAL", "is initialized on only one path", errors)
+                            s.state = UNINIT
+                        }
+                    } else {
+                        s.state = UNINIT
+                    }
+                }
+            }
+            i = i + 1usize
+        }
+        self.dead = false
+    }
+
+    func back_edge(view self, f: view[Unit], symbols: view[]SymbolType, site: usize, path: view[Flow], errors: edit[Diagnostics]) {
+        if path.dead { return }
+        i := 0usize
+        while i < self.slots.len() {
+            s := self.slots.as_view()[i]
+            if s.field == 0usize && path.slots.as_view()[i].state != s.state {
+                f.variable_error(site, symbols[s.id].node, "OWN_CONDITIONAL_MOVE", "must be restored before the next iteration", errors)
+                return
+            }
+            i = i + 1usize
+        }
+    }
+
+    func normal_exit(view self, f: view[Unit], symbols: view[]SymbolType, site: usize, errors: edit[Diagnostics]) {
+        for s in self.slots.as_view() {
+            if s.output && s.field == 0usize && s.state != LIVE {
+                f.variable_error(site, symbols[s.id].node, "INIT_OUT_NOT_SET", "is an out parameter and must be fully initialized on this path", errors)
+                return
+            }
+        }
+    }
+}

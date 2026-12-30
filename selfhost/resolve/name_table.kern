@@ -1,0 +1,62 @@
+// Module names are only inserted, never removed. One-based bucket chains
+// let the resolver distinguish a missing name from an ambiguous variant
+// (a present name whose declaration ID is zero) without tombstones.
+module resolve
+import "std/str"
+
+struct NameEntry nocopy { name: str.String; id: usize; next: usize; hash: usize }
+struct NameTable nocopy { heads: Vec[usize]; entries: Vec[NameEntry] }
+
+impl NameTable {
+    func new() -> NameTable {
+        return NameTable { heads: Vec[usize].new(), entries: Vec[NameEntry].new() }
+    }
+
+    func find(view self, name: view[]u8, hash: usize) -> usize {
+        if self.heads.len() == 0usize { return 0usize }
+        i := self.heads.as_view()[hash % self.heads.len()]
+        while i != 0usize {
+            with entry := self.entries.get(i - 1usize) {
+                if entry.hash == hash && entry.name.equals(name) { return i }
+                i = entry.next
+            }
+        }
+        return 0usize
+    }
+
+    func insert(edit self, name: view[]u8, id: usize) {
+        hash := usize(str.hash(name))
+        i := self.find(name, hash)
+        if i != 0usize {
+            with entry := self.entries.at(i - 1usize) { entry.id = id }
+            return
+        }
+        if self.heads.len() == self.entries.len() {
+            size := 8usize
+            if self.heads.len() != 0usize { size = self.heads.len() * 2usize }
+            self.heads.clear()
+            self.heads.resize(size, 0usize)
+            for j in 0usize..self.entries.len() {
+                with entry := self.entries.at(j) {
+                    with head := self.heads.at(entry.hash % size) {
+                        entry.next = head
+                        head = j + 1usize
+                    }
+                }
+            }
+        }
+        bucket := hash % self.heads.len()
+        self.entries.push(NameEntry { name: str.String.from(name), id: id, hash: hash, next: self.heads.as_view()[bucket] })
+        with head := self.heads.at(bucket) { head = self.entries.len() }
+    }
+}
+
+func lookup(table: view[NameTable], name: view[]u8) -> usize {
+    i := table.find(name, usize(str.hash(name)))
+    if i == 0usize { return 0usize }
+    return table.entries.get(i - 1usize).id
+}
+
+func map_has(table: view[NameTable], name: view[]u8) -> bool {
+    return table.find(name, usize(str.hash(name))) != 0usize
+}

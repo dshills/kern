@@ -1,0 +1,273 @@
+module resolve
+import "std/io"
+import "std/str"
+import "syntax"
+
+// File IDs are indices in discovery order. All files in a module share
+// the ID of its first file. The prelude is always file zero.
+struct Unit nocopy {
+    // The check-only fast path sets partial after verifying the previous
+    // snapshot and all declaration headers, never for code generation.
+    partial: bool; dirty: Vec[usize]
+    path: str.String; ast: syntax.File; mid: usize; standard: bool }
+struct Ref { file: usize; node: usize }
+struct Edge { origin: Ref; source: usize; target: usize }
+struct Graph nocopy {
+    // Edit requests retain exactly the user bytes that were parsed, even
+    // for incomplete files. Ordinary compilations only store the AST.
+    prior: Vec[Option[Unit]]; reused: usize
+    snapshot: bool; originals: Vec[Vec[u8]]
+    sources: Vec[str.String]; files: Vec[Unit]; edges: Vec[Edge]; release: bool; enforce_budgets: bool; supervised: bool; stack_bytes: u64; trim_prefix: str.String
+}
+
+func new_graph() -> Graph {
+    return Graph { sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
+        prior: Vec[Option[Unit]].new(), reused: 0usize, snapshot: false, originals: Vec[Vec[u8]].new(), release: false, supervised: false,
+        enforce_budgets: false, stack_bytes: 0u64, trim_prefix: str.String.new() }
+}
+
+func position(path: view[]u8, start: usize, end: usize, o: edit[str.String]) {
+    o.push_str(path)
+    o.push(58u8)
+    o.push_u64(u64(start))
+    o.push(58u8)
+    o.push_u64(u64(end))
+}
+
+impl Unit {
+    func error(view self, n: usize, code: view[]u8, name: view[]u8, o: edit[Diagnostics]) {
+        if self.ast.kind(n) == syntax.N_NAME || self.ast.kind(n) == syntax.N_FOR {
+            o.add(self.path.as_view(), self.ast.name_start(n), self.ast.name_end(n), code, name)
+        } else {
+            o.add(self.path.as_view(), self.ast.start(n), self.ast.end(n), code, name)
+        }
+    }
+}
+
+impl Graph {
+    func error(view self, at: Ref, code: view[]u8, name: view[]u8, o: edit[Diagnostics]) {
+        self.files.get(at.file).error(at.node, code, name, o)
+    }
+    func add(edit self, path: view[]u8, expected: view[]u8, standard: bool, errors: edit[Diagnostics]) -> bool {
+        for f in self.files.as_view() {
+            if f.standard == standard && f.path.equals(path) {
+                if len(expected) > 0usize && !str.equal(expected, f.ast.module_name()) {
+                    n := f.ast.root_node()
+                    errors.mismatch(path, f.ast.name_start(n), f.ast.name_end(n), expected)
+                }
+                return true
+            }
+        }
+        if !standard {
+            for name in self.sources.as_view() { if name.equals(path) { return true } }
+        }
+        if !regular(path) { return false }
+        match io.read_file(path) {
+            Err(e) => return false
+            Ok(src) => {
+                if self.snapshot && !standard { self.originals.push(copy(src)) }
+                self.include(path, expected, standard, src, errors)
+                return true
+            }
+        }
+    }
+
+    func include(edit self, path: view[]u8, expected: view[]u8, standard: bool, src: own Vec[u8], errors: edit[Diagnostics]) {
+        if standard && str.equal(expected, "core") {
+            with buf := src.as_edit() {
+                if self.release { select_prelude(buf, "//@debug") } else { select_prelude(buf, "//@release") }
+            }
+        }
+        if !standard { self.sources.push(str.String.from(path)) }
+        // Only reuse a tree at the same discovery position. Always rebuild
+        // module membership and import edges, including mismatch errors.
+        i := self.files.len()
+        if i < self.prior.len() {
+            hit := false
+            match self.prior.get(i) {
+                Some(prev) => hit = prev.standard == standard && prev.path.equals(path) && str.equal(prev.ast.source(), src.as_view())
+                None => {}
+            }
+            if hit {
+                match replace(self.prior.at(i), None) {
+                    Some(prev) => {
+                        self.reused = self.reused + 1usize
+                        self.attach(path, expected, standard, prev, errors)
+                        return
+                    }
+                    None => {}
+                }
+            }
+        }
+        ast := syntax.ParseFile(src, standard)
+        if !ast.valid() {
+            for i in 0usize..ast.error_count() {
+                issue := ast.issue(i)
+                errors.add(path, issue.Start, issue.End, "SYNTAX", issue.Message.as_view())
+            }
+            return
+        }
+        self.attach(path, expected, standard, Unit { partial: false, dirty: Vec[usize].new(),
+            path: str.String.from(path), ast: ast, mid: 0usize, standard: standard }, errors)
+    }
+
+    func attach(edit self, path: view[]u8, expected: view[]u8, standard: bool, unit: own Unit, errors: edit[Diagnostics]) {
+        mid := self.files.len()
+        lo := unit.ast.name_start(unit.ast.root_node())
+        hi := unit.ast.name_end(unit.ast.root_node())
+        start := unit.ast.start(unit.ast.root_node())
+        with name := unit.ast.module_name() {
+            if len(expected) > 0usize && !str.equal(expected, name) {
+                errors.mismatch(path, lo, hi, expected)
+                return
+            }
+            for f in self.files.as_view() {
+                if standard == f.standard {
+                    if str.equal(name, f.ast.module_name()) {
+                        mid = f.mid
+                    } else if !standard && same_dir(path, f.path.as_view()) {
+                        errors.mismatch(path, start, start + 6usize, f.ast.module_name())
+                        return
+                    }
+                }
+            }
+        }
+        unit.mid = mid
+        unit.partial = false
+        unit.dirty.clear()
+        self.files.push(unit)
+    }
+}
+
+func same_dir(a: view[]u8, b: view[]u8) -> bool {
+    return str.equal(a[0usize:base(a)], b[0usize:base(b)])
+}
+
+func library(dir: view[]u8, name: view[]u8) -> str.String {
+    path := io.join(dir, name)
+    s := str.String.from(path.as_view())
+    s.push_str(".kern")
+    return s
+}
+
+func directory(g: edit[Graph], dir: view[]u8, alias: view[]u8, tests: bool, errors: edit[Diagnostics]) -> bool {
+    found := false
+    match io.list_dir(dir) {
+        Err(e) => return false
+        Ok(names) => {
+            for item in names.as_view() {
+                with name := item.as_view() {
+                    if str.ends_with(name, ".kern") && str.ends_with(name, "_test.kern") == tests {
+                        path := io.join(dir, name)
+                        if regular(path.as_view()) {
+                            if !g.add(path.as_view(), alias, false, errors) { return false }
+                            found = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return found
+}
+
+func follow(g: edit[Graph], root: view[]u8, std: view[]u8, at: Ref, path: view[]u8, visited: edit[Vec[str.String]], frozen: bool, errors: edit[Diagnostics]) {
+    start := base(path)
+    standard := str.starts_with(path, "std/")
+    if !valid_path(path, false) || (standard && start != 4usize) {
+        g.error(at, "MODULE_NOT_FOUND", "invalid import path", errors)
+        return
+    }
+    tail := str.String.from(path[start:len(path)])
+    with alias := tail.as_view() {
+        seen := false
+        for s in visited.as_view() { if s.equals(path) { seen = true } }
+        if !seen {
+            if standard {
+                file := library(std, alias)
+                if !g.add(file.as_view(), alias, true, errors) {
+                    g.error(at, "NAME_UNRESOLVED", path, errors)
+                    return
+                }
+            } else if !frozen {
+                dir := io.join(root, path)
+                if !directory(g, dir.as_view(), alias, false, errors) {
+                    g.error(at, "MODULE_NOT_FOUND", path, errors)
+                    return
+                }
+            }
+            visited.push(str.String.from(path))
+        }
+        source := g.files.get(at.file).mid
+        for f in g.files.as_view() {
+            if f.standard == standard && str.equal(f.ast.module_name(), alias) {
+                g.edges.push(Edge { origin: at, source: source, target: f.mid })
+                return
+            }
+        }
+        if frozen { g.error(at, "NAME_UNRESOLVED", path, errors) }
+    }
+}
+
+func load(g: edit[Graph], root: view[]u8, std: view[]u8, entries: view[Vec[str.String]], tests: bool, errors: edit[Diagnostics]) {
+    core := library(std, "core")
+    if !g.add(core.as_view(), "core", true, errors) {
+        errors.add(core.as_view(), 0usize, 0usize, "API_FILE_NOT_FOUND", "missing prelude")
+        return
+    }
+    for file in entries.as_view() {
+        if !g.add(file.as_view(), "", false, errors) {
+            errors.add(file.as_view(), 0usize, 0usize, "API_FILE_NOT_FOUND", "cannot read source file")
+        }
+    }
+    connect_modules(g, root, std, tests, false, errors)
+}
+
+// Rechecking an edit uses the original project inventory. Only standard
+// library imports can introduce new files into that snapshot.
+func connect_modules(g: edit[Graph], root: view[]u8, std: view[]u8, tests: bool, frozen: bool, errors: edit[Diagnostics]) {
+    visited := Vec[str.String].new()
+    i := 0usize
+    while i < g.files.len() {
+        // Only the first file of a reachable project module scans for
+        // test siblings. Tests can import additional project modules.
+        if tests && !g.files.get(i).standard && g.files.get(i).mid == i {
+            file := str.String.from(g.files.get(i).path.as_view())
+            alias := str.String.from(g.files.get(i).ast.module_name())
+            end := base(file.as_view())
+            if end > 1usize { end = end - 1usize }
+            found := directory(g, file.as_view()[0usize:end], alias.as_view(), true, errors)
+        }
+        list := g.files.get(i).ast.imports()
+        j := 0usize
+        while j < g.files.get(i).ast.child_count(list) {
+            n := g.files.get(i).ast.child(list, j)
+            path := g.files.get(i).ast.import_path(n)
+            follow(g, root, std, Ref { file: i, node: n }, path.as_view(), visited, frozen, errors)
+            j = j + 1usize
+        }
+        i = i + 1usize
+    }
+}
+
+// The two layouts of prelude handles occupy different lines. Blanking
+// inactive lines preserves AST offsets in the original core.kern.
+func select_prelude(src: edit[]u8, tag: view[]u8) {
+    start := 0usize
+    i := 0usize
+    while i <= len(src) {
+        if i == len(src) || src[i] == 10u8 {
+            end := i
+            while end > start && src[end - 1usize] == 13u8 { end = end - 1usize }
+            if str.ends_with(src[start:end], tag) {
+                j := start
+                while j < end {
+                    src[j] = 32u8
+                    j = j + 1usize
+                }
+            }
+            start = i + 1usize
+        }
+        i = i + 1usize
+    }
+}

@@ -1,0 +1,21 @@
+//! phase: 6
+//! expect: output selfhost_ir
+module demo
+
+func main() -> i32 {
+    print_str("sum = ")
+    print_i64(i64(sum(10)))
+    println()
+    return 0i32
+}
+
+func sum(n: i32) -> i32 {
+    total := 0i32
+    i := 0i32
+    while i < n {
+        i = i + 1
+        if i == 5 { continue }
+        total = total + i
+    }
+    return total
+}
