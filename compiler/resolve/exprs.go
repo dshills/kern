@@ -418,7 +418,8 @@ func (c *fnCtx) variantCtor(sc *scope, pos ast.Pos, td *TypeDecl, vd *VariantDec
 			m[tp.Name] = wn.Args[i]
 		}
 	}
-	if len(args) != len(vd.Fields) {
+	wrongArity := len(args) != len(vd.Fields)
+	if wrongArity {
 		c.errorf("CALL_ARITY", pos, "variant %s takes %d arguments, got %d", vd.Name, len(vd.Fields), len(args))
 	}
 	for i, a := range args {
@@ -438,6 +439,11 @@ func (c *fnCtx) variantCtor(sc *scope, pos ast.Pos, td *TypeDecl, vd *VariantDec
 		if !Unify(ft, at, params, m) {
 			c.errorf("TYPE_MISMATCH", a.X.Span(), "expected %s, found %s", typeString(Subst(ft, m)), typeString(at))
 		}
+	}
+	// Check the supplied payloads above, but do not propagate a union
+	// value into an enclosing expression after construction failed.
+	if wrongArity {
+		return &Bad{}
 	}
 	n := &Named{Decl: td}
 	for _, tp := range td.TypeParams {

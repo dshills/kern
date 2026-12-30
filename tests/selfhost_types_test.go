@@ -989,6 +989,10 @@ func f(p: out P, flag: bool) {
 		for _, expr := range []string{"((Err(1u8)))", "(Result.Err(1u8))", "(Result[(), u8].Err(1u8))"} {
 			check(t, init+expr+" }", "")
 		}
+		// Grouping only the constructor leaves it without its payload.
+		for _, expr := range []string{"(Err)(1u8)", "(Result.Err)(1u8)", "(Result[(), u8].Err)(1u8)"} {
+			check(t, init+expr+" }", "CALL_ARITY")
+		}
 		// A name alone does not identify a Result constructor.
 		check(t, "func Err() -> Result[(), u8] { return Ok(()) }\n"+init+"Err() }", "INIT_OUT_NOT_SET")
 		check(t, "struct A {}\nimpl A { func Err(view self) -> Result[(), u8] { return Ok(()) } }\n"+init+"A {}.Err() }", "INIT_OUT_NOT_SET")

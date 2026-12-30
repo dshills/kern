@@ -244,3 +244,19 @@ func good() -> i64 {
 		t.Fatalf("expected clean resolve for renamed impl param, got:\n%s", codes(ok))
 	}
 }
+
+// A variant missing its payload has no usable value. Continuing to infer
+// the union or call that value used to bury the constructor error.
+func TestIncompleteVariantDiagnostics(t *testing.T) {
+	for _, expr := range []string{"(Err)(1u8)", "(Result.Err)(1u8)", "(Result[(), u8].Err)(1u8)", "Err()", "Err(1u8, 2u8)"} {
+		src := "module m\nfunc f() -> Result[(), u8] { return " + expr + " }"
+		if p := resolveSrc(t, src); len(p.Diags) != 1 || p.Diags[0].Code != "CALL_ARITY" {
+			t.Errorf("%s: expected a single CALL_ARITY, got %s", expr, codes(p))
+		}
+	}
+	// Still visit supplied payload fields even when another is missing.
+	p := resolveSrc(t, "module m\nunion Pair { Both(u8, u8) }\nfunc f() -> Pair { return Both(false) }")
+	if len(p.Diags) != 2 || !strings.Contains(codes(p), "CALL_ARITY") || !strings.Contains(codes(p), "TYPE_MISMATCH") {
+		t.Fatalf("missing payload diagnostics: %s", codes(p))
+	}
+}
