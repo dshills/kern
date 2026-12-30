@@ -1,0 +1,429 @@
+{
+  "revision": "0a354f3",
+  "scenario": "river-v1",
+  "seed": 42,
+  "runs": [
+    {
+      "quick": false,
+      "os": "darwin 27.2.0 arm64",
+      "cpu": "Apple M4 Pro",
+      "machine": "Mac16,11",
+      "power": "automatic",
+      "releaseBytes": 1300679,
+      "sha256": "955de2f06f7de6f85d377fa29ba68b163ae134be3cc23e9930641fb01750e728",
+      "testSHA256": "8ad7f5dfa9dba5c4de6d7629b4c35cb2ec4429493af7518ae9d1001e7988339c",
+      "browser": "chromium",
+      "version": "159.0.8154.113",
+      "section": "startup",
+      "mode": "webgpu",
+      "backend": "webgpu",
+      "samples": [
+        207.7,
+        201.8,
+        218.5,
+        197,
+        199.8
+      ],
+      "medianMs": 201.8,
+      "budgets": {
+        "firstFrame": true,
+        "size": true
+      }
+    },
+    {
+      "quick": false,
+      "os": "darwin 27.2.0 arm64",
+      "cpu": "Apple M4 Pro",
+      "machine": "Mac16,11",
+      "power": "automatic",
+      "releaseBytes": 1300679,
+      "sha256": "955de2f06f7de6f85d377fa29ba68b163ae134be3cc23e9930641fb01750e728",
+      "testSHA256": "8ad7f5dfa9dba5c4de6d7629b4c35cb2ec4429493af7518ae9d1001e7988339c",
+      "browser": "chromium",
+      "version": "159.0.8154.113",
+      "section": "timing",
+      "mode": "webgpu",
+      "backend": "webgpu",
+      "adapter": "apple metal-3",
+      "width": 1440,
+      "height": 900,
+      "dpr": 1,
+      "warmupMs": 10000,
+      "durationMs": 60014.3,
+      "frames": 3601,
+      "medianFPS": 59.88,
+      "averageFPS": 60.002,
+      "ms": {
+        "interval": {
+          "median": 16.7,
+          "p95": 16.7,
+          "max": 16.8
+        },
+        "input": {
+          "median": 0,
+          "p95": 0.1,
+          "max": 0.2
+        },
+        "step": {
+          "median": 0.2,
+          "p95": 0.5,
+          "max": 1.4
+        },
+        "validation": {
+          "median": 0.6,
+          "p95": 1.3,
+          "max": 2.7
+        },
+        "cpu": {
+          "median": 1.6,
+          "p95": 3.3,
+          "max": 5.5
+        },
+        "submit": {
+          "median": 1,
+          "p95": 1.3,
+          "max": 2.6
+        }
+      },
+      "budgets": {
+        "medianFPS": true,
+        "interval": true,
+        "step": true
+      },
+      "missed25ms": 0,
+      "clampedSeconds": 0,
+      "ticks": 600,
+      "frameBytes": {
+        "median": 393504,
+        "p95": 467292,
+        "max": 467520
+      },
+      "drawCallsPerFrame": 263.733,
+      "resources": {
+        "attributes": 163,
+        "attributesSize": 1795008,
+        "geometries": 32,
+        "indexAttributes": 31,
+        "indexAttributesSize": 54696,
+        "indirectStorageAttributes": 0,
+        "indirectStorageAttributesSize": 0,
+        "programs": 22,
+        "programsSize": 119243,
+        "readbackBuffers": 0,
+        "readbackBuffersSize": 0,
+        "renderTargets": 3,
+        "storageAttributes": 0,
+        "storageAttributesSize": 0,
+        "textures": 7,
+        "texturesSize": 36567764,
+        "uniformBuffers": 406,
+        "uniformBuffersSize": 55184,
+        "total": 38591895
+      },
+      "memoryBytes": 9437184,
+      "liveObjects": 214,
+      "intervention": [
+        [
+          {
+            "interval": 16.6,
+            "step": 0.1,
+            "validation": 0.6,
+            "submit": 1,
+            "closed": 0
+          },
+          {
+            "interval": 16.7,
+            "step": 0.3,
+            "validation": 0.5,
+            "submit": 1.1,
+            "closed": 166
+          },
+          {
+            "interval": 16.7,
+            "step": 0.2,
+            "validation": 0.5,
+            "submit": 0.8,
+            "closed": 166
+          }
+        ],
+        [
+          {
+            "interval": 16.7,
+            "step": 0.2,
+            "validation": 0.6,
+            "submit": 1,
+            "closed": 166
+          },
+          {
+            "interval": 16.6,
+            "step": 0.2,
+            "validation": 0.7,
+            "submit": 0.9,
+            "closed": 0
+          },
+          {
+            "interval": 16.7,
+            "step": 0.2,
+            "validation": 0.7,
+            "submit": 1,
+            "closed": 0
+          }
+        ]
+      ]
+    },
+    {
+      "quick": false,
+      "os": "darwin 27.2.0 arm64",
+      "cpu": "Apple M4 Pro",
+      "machine": "Mac16,11",
+      "power": "automatic",
+      "releaseBytes": 1300679,
+      "sha256": "955de2f06f7de6f85d377fa29ba68b163ae134be3cc23e9930641fb01750e728",
+      "testSHA256": "8ad7f5dfa9dba5c4de6d7629b4c35cb2ec4429493af7518ae9d1001e7988339c",
+      "browser": "chromium",
+      "version": "159.0.8154.113",
+      "section": "startup",
+      "mode": "webgl2",
+      "backend": "webgl2",
+      "samples": [
+        213.4,
+        237.2,
+        220.2,
+        229.1,
+        228.5
+      ],
+      "medianMs": 228.5,
+      "budgets": {
+        "firstFrame": true,
+        "size": true
+      }
+    },
+    {
+      "quick": false,
+      "os": "darwin 27.2.0 arm64",
+      "cpu": "Apple M4 Pro",
+      "machine": "Mac16,11",
+      "power": "automatic",
+      "releaseBytes": 1300679,
+      "sha256": "955de2f06f7de6f85d377fa29ba68b163ae134be3cc23e9930641fb01750e728",
+      "testSHA256": "8ad7f5dfa9dba5c4de6d7629b4c35cb2ec4429493af7518ae9d1001e7988339c",
+      "browser": "chromium",
+      "version": "159.0.8154.113",
+      "section": "timing",
+      "mode": "webgl2",
+      "backend": "webgl2",
+      "adapter": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Pro, Unspecified Version)",
+      "width": 1440,
+      "height": 900,
+      "dpr": 1,
+      "warmupMs": 10000,
+      "durationMs": 60014.2,
+      "frames": 3586,
+      "medianFPS": 59.88,
+      "averageFPS": 59.753,
+      "ms": {
+        "interval": {
+          "median": 16.7,
+          "p95": 16.8,
+          "max": 33.4
+        },
+        "input": {
+          "median": 0,
+          "p95": 0.1,
+          "max": 0.1
+        },
+        "step": {
+          "median": 0.2,
+          "p95": 0.6,
+          "max": 3.2
+        },
+        "validation": {
+          "median": 0.6,
+          "p95": 1.7,
+          "max": 4.3
+        },
+        "cpu": {
+          "median": 1.6,
+          "p95": 4.4,
+          "max": 6.7
+        },
+        "submit": {
+          "median": 0.9,
+          "p95": 2,
+          "max": 3
+        }
+      },
+      "budgets": {
+        "medianFPS": true,
+        "interval": true,
+        "step": true
+      },
+      "missed25ms": 15,
+      "clampedSeconds": 0,
+      "ticks": 600,
+      "frameBytes": {
+        "median": 393504,
+        "p95": 467292,
+        "max": 467520
+      },
+      "drawCallsPerFrame": 263.74,
+      "resources": {
+        "attributes": 163,
+        "attributesSize": 1795008,
+        "geometries": 32,
+        "indexAttributes": 31,
+        "indexAttributesSize": 54696,
+        "indirectStorageAttributes": 0,
+        "indirectStorageAttributesSize": 0,
+        "programs": 22,
+        "programsSize": 117902,
+        "readbackBuffers": 0,
+        "readbackBuffersSize": 0,
+        "renderTargets": 3,
+        "storageAttributes": 0,
+        "storageAttributesSize": 0,
+        "textures": 7,
+        "texturesSize": 36567764,
+        "uniformBuffers": 406,
+        "uniformBuffersSize": 64688,
+        "total": 38600058
+      },
+      "memoryBytes": 9437184,
+      "liveObjects": 214,
+      "intervention": [
+        [
+          {
+            "interval": 16.7,
+            "step": 0.2,
+            "validation": 0.6,
+            "submit": 0.9,
+            "closed": 0
+          },
+          {
+            "interval": 16.7,
+            "step": 0.3,
+            "validation": 0.8,
+            "submit": 1.2,
+            "closed": 166
+          },
+          {
+            "interval": 16.6,
+            "step": 0.2,
+            "validation": 0.5,
+            "submit": 0.9,
+            "closed": 166
+          }
+        ],
+        [
+          {
+            "interval": 16.7,
+            "step": 0.2,
+            "validation": 0.6,
+            "submit": 0.8,
+            "closed": 166
+          },
+          {
+            "interval": 16.7,
+            "step": 0.2,
+            "validation": 0.6,
+            "submit": 0.9,
+            "closed": 0
+          },
+          {
+            "interval": 16.7,
+            "step": 0.1,
+            "validation": 0.5,
+            "submit": 0.9,
+            "closed": 0
+          }
+        ]
+      ]
+    },
+    {
+      "quick": false,
+      "os": "darwin 27.2.0 arm64",
+      "cpu": "Apple M4 Pro",
+      "machine": "Mac16,11",
+      "power": "automatic",
+      "releaseBytes": 1300679,
+      "sha256": "955de2f06f7de6f85d377fa29ba68b163ae134be3cc23e9930641fb01750e728",
+      "testSHA256": "8ad7f5dfa9dba5c4de6d7629b4c35cb2ec4429493af7518ae9d1001e7988339c",
+      "browser": "chromium",
+      "version": "159.0.8154.113",
+      "section": "stability",
+      "mode": "webgpu",
+      "backend": "webgpu",
+      "width": 1440,
+      "height": 900,
+      "dpr": 1,
+      "ticks": 18000,
+      "cycles": 20,
+      "mounts": 25,
+      "frames": 4500,
+      "elapsedMs": 78359.30000001192,
+      "liveObjects": 214,
+      "memoryBytes": 9437184,
+      "maxBytes": 512912,
+      "cameraWrites": 0,
+      "meshWrites": 45120,
+      "instanceUpdates": 45120,
+      "streamBytes": {
+        "bodies": 589824000,
+        "trim": 589824000,
+        "lights": 589824000,
+        "signals": 331776000,
+        "overlay": 199872000,
+        "other": 35840
+      },
+      "disposedResources": 5200,
+      "remaining": {
+        "listeners": [],
+        "observers": 0,
+        "frames": 0
+      }
+    },
+    {
+      "quick": false,
+      "os": "darwin 27.2.0 arm64",
+      "cpu": "Apple M4 Pro",
+      "machine": "Mac16,11",
+      "power": "automatic",
+      "releaseBytes": 1300679,
+      "sha256": "955de2f06f7de6f85d377fa29ba68b163ae134be3cc23e9930641fb01750e728",
+      "testSHA256": "8ad7f5dfa9dba5c4de6d7629b4c35cb2ec4429493af7518ae9d1001e7988339c",
+      "browser": "chromium",
+      "version": "159.0.8154.113",
+      "section": "stability",
+      "mode": "webgl2",
+      "backend": "webgl2",
+      "width": 1440,
+      "height": 900,
+      "dpr": 1,
+      "ticks": 18000,
+      "cycles": 20,
+      "mounts": 25,
+      "frames": 4500,
+      "elapsedMs": 80686.69999998808,
+      "liveObjects": 214,
+      "memoryBytes": 9437184,
+      "maxBytes": 512912,
+      "cameraWrites": 0,
+      "meshWrites": 45120,
+      "instanceUpdates": 45120,
+      "streamBytes": {
+        "bodies": 589824000,
+        "trim": 589824000,
+        "lights": 589824000,
+        "signals": 331776000,
+        "overlay": 199872000,
+        "other": 35840
+      },
+      "disposedResources": 5200,
+      "remaining": {
+        "listeners": [],
+        "observers": 0,
+        "frames": 0
+      }
+    }
+  ]
+}

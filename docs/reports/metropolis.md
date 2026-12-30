@@ -61,7 +61,49 @@ automation was disabled. Safari wasm64 and the full Safari desktop
 matrix remain unverified. No physical iPhone was connected. Touch
 emulation does not qualify phone performance, orientation or recovery.
 
-## Reference desktop
+## Street and river detail
+
+![An amber cab passes the apartments and park on the east bank.](../images/metropolis-traffic.jpg)
+
+The scene in `0a354f3` retains 2,048 cars and six moving vehicle batches. The
+four body batches use 128 KiB of transforms in total. Trim and lamps
+each use 128 KiB. One 56-byte transform moves the river with Kern's
+interpolated clock. A half-resolution reflection pass mirrors the scene
+and a cached 2,048 × 2,048 shadow map covers the static city.
+
+[Detail measurements](metropolis-detail.json) use the same M4 Pro,
+Chrome version, resolution, 10-second warmup and 60-second closure
+experiment as P5. The wasm32 release page is 1,300,679 bytes.
+The 3,600-tick control and intervention replays matched the native
+fixture on both widths, including the river phase wrap at tick 2,560.
+The browser test compares two paused renders of the same reflection
+and verifies that a single tick changes it.
+
+| Metric | WebGPU | WebGL 2 |
+| --- | ---: | ---: |
+| Median of five cold starts | 201.8 ms | 228.5 ms |
+| Median frames/s | 59.88 | 59.88 |
+| p95 interval | 16.7 ms | 16.8 ms |
+| p95 Kern step | 0.5 ms | 0.6 ms |
+| Intervals over 25 ms | 0 | 15 |
+| Mean draw calls per frame | 263.73 | 263.74 |
+| Three.js resource estimate | 38,591,895 B | 38,600,058 B |
+
+The reflection pass draws the city a second time. Together with added
+geometry and shadows, this more than doubles the draw count and Three.js
+resource estimate relative to P5. Wasm memory stays at 9 MiB. The desktop
+result leaves mobile performance open.
+
+Both backends completed 18,000 ticks with 20 close/reopen cycles,
+device recovery and 25 mounts. Both recorded 214 objects, 45,120
+instance writes, zero camera-only uploads, 5,200 observed disposals,
+no tracked listeners, observers or callbacks left over, and a peak of
+512,912 bytes per frame. The parallel Node processes stayed idle after
+writing their results and closing Chrome. They were stopped manually.
+A shorter rerun of both recovery and disposal checks in one foreground
+process completed and exited normally.
+
+## Original P5 desktop measurements
 
 [Raw timing, diagnostic and resource measurements](metropolis-measurements.json)
 

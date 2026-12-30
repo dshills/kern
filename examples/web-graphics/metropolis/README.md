@@ -66,6 +66,21 @@ They isolate the effect of closing Central at tick 600 and reopening at
 1,800. North and South together carried **41 cars instead of 36** during
 the 900-tick comparison window.
 
+## Look closer
+
+![The clock tower and office windows reflected in the river below Central Bridge](../../../docs/images/metropolis-waterfront.jpg)
+
+Pause, select **Central** in the bridge list and zoom toward the center
+of the arch. Drag upward to lower the camera toward the roadway.
+Pick out the cab roof signs, estate cars, crossovers and fastbacks by
+their outlines. On the west bank, look for the clock tower, rooftop
+equipment and lit shop windows. Across the river, apartments have
+projecting balconies and the warehouses have high windows.
+
+**Step one tick** advances the river along with the cars. Orbit while
+paused to see the reflection change with your viewpoint while the wave
+pattern stays still.
+
 ## Where the work runs
 
 - [traffic](traffic/) owns integer movement, lane order, reservations,
@@ -79,6 +94,11 @@ the 900-tick comparison window.
   [shared host](../scene-host.mjs). The opt-in [MET1 envelope](../../../specs/web-graphics/PROTOCOL.md)
   leaves existing v1 examples unchanged. The [prototype](prototype/)
   retains the original two-bridge regression case.
+- [materials.mjs](materials.mjs) uses Three.js node materials for both
+  renderers. A half-resolution mirror follows the river plane. Ripples
+  use a wrapping offset from Kern's interpolated simulation clock.
+  The sun casts shadows from static geometry. Moving vehicles carry
+  their own contact patches so they leave no stale shadows.
 
 See the [report](../../../docs/reports/metropolis.md) for verification
 commands, performance and limitations. Physical iPhone qualification is open.

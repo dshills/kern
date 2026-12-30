@@ -32,6 +32,16 @@ await withBrowser(async browser=>{
     if (host.stats.summary.tick!==tick) throw Error('Missed boundary '+tick);
   },tick);
   await snap('dusk');
+  // Show the same seed and clock at road and river level before the
+  // intervention. The two shots are rendered with the live scene camera.
+  const hud = await page.addStyleTag({content:'main>*:not(#city){display:none!important}'});
+  await page.evaluate(()=>metro.host.focus([415,4,-225],[423,1.5,-214]));
+  await snap('traffic');
+  await page.evaluate(()=>metro.host.focus([25,33,79],[-20,15,-55]));
+  await snap('waterfront');
+  await runTo(88);
+  await hud.evaluate(node=>node.remove());
+  await page.click('#home');
   await page.click('[data-speed="4"]');
   await runTo(300);
   await page.click('[data-road="166"]');
