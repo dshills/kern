@@ -45,6 +45,20 @@ usage or an unhandled I/O failure.
 
 ## Hosted commands
 
+The native driver handles `new`, `guide` and `doctor` before loading a
+project. The kit includes the same three starter files as the Go CLI and
+five shared guide topics. `kern new DIR` reads the starter before creating
+the directory and opens each destination exclusively. An existing directory
+or symlink is an error. Guide searches fold ASCII case and match the topic
+name or body. The native driver accepts `COMMAND --help` for all three.
+
+`kern doctor --json` reports the host, tools and targets directly.
+The tool search considers executable files in absolute PATH directories.
+With both Clang and wasm-ld present, a three-second Clang probe checks for
+wasm32 and wasm64. A missing requested toolchain gives exit status 2 and
+the full report. These fields describe external tools. The native compiler
+itself only links hosted programs on its own platform.
+
 After bootstrap, `dist/bootstrap/kern-self` can format, preview edits, check, inspect,
 build, run and test a project directly. The [driver](resolve/driver.kern) runs the compiler
 passes in process and invokes Clang with an argument vector. It needs the
@@ -1462,7 +1476,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · hosted exit tests passing | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. See [limits of type checking](#limits-of-type-checking). | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 

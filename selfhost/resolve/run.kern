@@ -33,8 +33,12 @@ func Run(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
     if str.equal(args.get(1usize).as_view(), "version") || str.equal(args.get(1usize).as_view(), "--version") {
         return version_command(args)
     }
-    cwd := io.current_dir()?
     cfg := new_driver(args.get(1usize).as_view())
+    if str.equal(args.get(1usize).as_view(), "doctor") { return doctor_command(args, cfg) }
+    if str.equal(args.get(1usize).as_view(), "new") || str.equal(args.get(1usize).as_view(), "guide") {
+        return onboarding_command(args, cfg)
+    }
+    cwd := io.current_dir()?
     if !parse_flags(args, cwd.as_view(), cfg) {
         if cfg.emit == GATE { cfg.machine = true }
         if cfg.flag_error.len() != 0usize {

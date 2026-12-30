@@ -26,6 +26,9 @@ func help_flag(arg: view[]u8) -> bool {
 func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     if len(cmd) == 0usize {
         message.push_str("Kern native compiler\n\nUsage: kern COMMAND [OPTIONS] [FILE...]\n\n")
+        message.push_str("  new      Create a starter project in a new directory\n")
+        message.push_str("  guide    Read or search the offline guides\n")
+        message.push_str("  doctor   Check the tools available on PATH\n")
         message.push_str("  dev      Watch edits or serve an editor over stdin\n")
         message.push_str("  check    Check a project without linking\n")
         message.push_str("  test     Run native tests and properties\n")
@@ -41,7 +44,13 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     }
     message.push_str("Usage: kern ")
     message.push_str(cmd)
-    if str.equal(cmd, "dev") {
+    if str.equal(cmd, "new") {
+        message.push_str(" <new-directory>\nCreate a project with one test. The directory must not exist.\n")
+    } else if str.equal(cmd, "guide") {
+        message.push_str(" [topic | --search TERM]\nRun kern guide to list offline topics.\n")
+    } else if str.equal(cmd, "doctor") {
+        message.push_str(" [--json] [--target=native|wasm32|wasm64]\nCheck tools only. This compiler builds hosted native programs.\n")
+    } else if str.equal(cmd, "dev") {
         message.push_str(" [--once] [--check-only | --build -o PATH] [FILE...]\n")
         message.push_str("       kern dev --stdio [-o PATH] [FILE...]\n\n")
         message.push_str("Watch and test after edits. Use --once for one cycle or --json for structured output.\n")

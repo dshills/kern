@@ -54,22 +54,30 @@ func link_job(text: view[]u8, placeholder: view[]u8, binary: view[]u8) -> Vec[st
 }
 
 // Avoid probing an ambiguous PATH or a non-executable shadow file.
-func clang_path() -> str.String {
+func clang_path() -> str.String { return tool_path("clang", true) }
+
+// Doctor can skip a non-executable file. For link caching we require
+// an unambiguous match with the exact compiler that will be invoked.
+func tool_path(name: view[]u8, strict: bool) -> str.String {
     match process.env("PATH") {
         None => return str.String.new()
         Some(paths) => {
             start := 0usize
             for i in 0usize..(paths.len() + 1usize) {
                 if i != paths.len() && paths.as_view()[i] != 58u8 { continue }
-                if start == i || paths.as_view()[start] != 47u8 { return str.String.new() }
-                file := io.join(paths.as_view()[start:i], "clang")
+                dir := start
                 start = i + 1usize
+                if dir == i || paths.as_view()[dir] != 47u8 {
+                    if strict { return str.String.new() }
+                    continue
+                }
+                file := io.join(paths.as_view()[dir:i], name)
                 if !regular(file.as_view()) { continue }
                 match io.metadata(file.as_view()) {
-                    Err(e) => return str.String.new()
-                    Ok(info) => { if (info.mode & 73u32) == 0u32 { return str.String.new() } }
+                    Err(e) => {}
+                    Ok(info) => { if (info.mode & 73u32) != 0u32 { return str.String.from(file.as_view()) } }
                 }
-                return str.String.from(file.as_view())
+                if strict { return str.String.new() }
             }
         }
     }

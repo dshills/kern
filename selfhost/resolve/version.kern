@@ -16,26 +16,33 @@ func version_command(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
         }
         human = true
     }
-    triple := host_target()?
-    os := str.String.from("linux")
-    arch := str.String.from("amd64")
-    if str.ends_with(triple.as_view(), "-apple-macosx") { os = str.String.from("darwin") }
-    if str.starts_with(triple.as_view(), "aarch64-") { arch = str.String.from("arm64") }
+    host := host_identity()?
     if human {
         line := str.String.from("kern devel (self-hosted, ")
-        line.push_str(os.as_view())
+        line.push_str(host.os.as_view())
         line.push(47u8)
-        line.push_str(arch.as_view())
+        line.push_str(host.arch.as_view())
         line.push_str(")\n")
         io.write_stdout(line.as_view())?
         return Ok(0i32)
     }
     o := envelope(true)
     o.push_str("{\"version\":\"devel\",\"commit\":\"\",\"go\":\"\",\"os\":")
-    json.write_string(os.as_view(), o)
+    json.write_string(host.os.as_view(), o)
     o.push_str(",\"arch\":")
-    json.write_string(arch.as_view(), o)
+    json.write_string(host.arch.as_view(), o)
     o.push_str(",\"schema_versions\":[\"0.2\",\"0.3\",\"0.4\",\"0.5\",\"0.6\"]},\"diagnostics\":[]}\n")
     io.write_stdout(o.as_view())?
     return Ok(0i32)
+}
+
+struct HostIdentity { os: str.String; arch: str.String }
+
+func host_identity() -> Result[HostIdentity, io.IoErr] {
+    triple := host_target()?
+    os := str.String.from("linux")
+    arch := str.String.from("amd64")
+    if str.ends_with(triple.as_view(), "-apple-macosx") { os = str.String.from("darwin") }
+    if str.starts_with(triple.as_view(), "aarch64-") { arch = str.String.from("arm64") }
+    return Ok(HostIdentity { os: os, arch: arch })
 }

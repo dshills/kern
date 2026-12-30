@@ -1,0 +1,118 @@
+module resolve
+import "std/io"
+import "std/json"
+import "std/process"
+import "std/str"
+import "std/time"
+
+// Probe only Clang and only if a WebAssembly linker was found. A failed
+// or timed out probe leaves both WebAssembly toolchains unavailable.
+func clang_targets(path: view[]u8) -> Vec[u8] {
+    cmd := process.Command.new(path)
+    cmd.arg("--print-targets")
+    match cmd.output_timeout("", time.seconds(3u64)) {
+        Ok(output) => {
+            match output {
+                Some(result) => {
+                    if result.status.success() { return take(result.stdout) }
+                }
+                None => {}
+            }
+        }
+        Err(e) => {}
+    }
+    return Vec[u8].new()
+}
+
+func doctor_command(args: view[Vec[Vec[u8]]], cfg: view[Driver]) -> Result[i32, io.IoErr] {
+    machine := false
+    required := str.String.new()
+    for i in 2usize..args.len() {
+        with arg := args.get(i).as_view() {
+            if str.equal(arg, "--json") { machine = true } else if str.equal(arg, "--target=native") || str.equal(arg, "--target=wasm32") || str.equal(arg, "--target=wasm64") {
+                if required.len() != 0usize {
+                    return problem(cfg, "", "CLI_INVALID_FLAGS", "choose one target", 2i32)
+                }
+                required.push_str(arg[9usize:len(arg)])
+            } else {
+                return problem(cfg, "", "CLI_INVALID_FLAGS", "usage: kern doctor [--json] [--target=native|wasm32|wasm64]", 2i32)
+            }
+        }
+    }
+    host := host_identity()?
+    platform := str.String.from(host.os.as_view())
+    platform.push(47u8)
+    platform.push_str(host.arch.as_view())
+    o := str.String.new()
+    if machine {
+        o.push_str("{\"version\":\"devel\",\"host\":")
+        json.write_string(platform.as_view(), o)
+        o.push_str(",\"tools\":{")
+    } else {
+        o.push_str("Kern devel · ")
+        o.push_str(platform.as_view())
+        o.push_str("\nNative compiler. Tools on PATH\n")
+    }
+    tools := Vec[str.String].new()
+    tools.push(str.String.from("clang"))
+    tools.push(str.String.from("wasm-ld"))
+    tools.push(str.String.from("lldb"))
+    tools.push(str.String.from("go"))
+    tools.push(str.String.from("node"))
+    tools.push(str.String.from("npm"))
+    clang := str.String.new()
+    linker := false
+    comma := false
+    for tool in tools.as_view() {
+        path := tool_path(tool.as_view(), false)
+        if tool.equals("clang") { clang.push_str(path.as_view()) }
+        if tool.equals("wasm-ld") { linker = path.len() != 0usize }
+        if machine {
+            if path.len() == 0usize { continue }
+            if comma { o.push(44u8) }
+            comma = true
+            json.write_string(tool.as_view(), o)
+            o.push(58u8)
+            json.write_string(path.as_view(), o)
+        } else {
+            label_column(o, tool.as_view(), 10usize)
+            if path.len() == 0usize { o.push_str("missing") } else { o.push_str(path.as_view()) }
+            o.push(10u8)
+        }
+    }
+    if machine { o.push_str("},\"targets\":{") } else { o.push_str("Tool discovery only. This compiler builds native programs. Run kern build to verify linking.\n") }
+    supported := Vec[u8].new()
+    if clang.len() != 0usize && linker { supported = clang_targets(clang.as_view()) }
+    targets := Vec[str.String].new()
+    targets.push(str.String.from("native"))
+    targets.push(str.String.from("wasm32"))
+    targets.push(str.String.from("wasm64"))
+    status := 0i32
+    for target in targets.as_view() {
+        native := target.equals("native")
+        ready := clang.len() != 0usize
+        if !native {
+            match str.find(supported.as_view(), target.as_view()) {
+                Some(pos) => ready = true
+                None => ready = false
+            }
+        }
+        if !ready && required.equals(target.as_view()) { status = 2i32 }
+        if machine {
+            if !native { o.push(44u8) }
+            json.write_string(target.as_view(), o)
+            if ready { o.push_str(":true") } else { o.push_str(":false") }
+        } else {
+            label_column(o, target.as_view(), 10usize)
+            if ready { o.push_str("tools found") } else if native { o.push_str("install Clang") } else {
+                o.push_str("need Clang with ")
+                o.push_str(target.as_view())
+                o.push_str(" and wasm-ld")
+            }
+            o.push(10u8)
+        }
+    }
+    if machine { o.push_str("}}\n") }
+    io.write_stdout(o.as_view())?
+    return Ok(status)
+}

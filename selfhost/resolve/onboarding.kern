@@ -1,0 +1,143 @@
+module resolve
+import "std/io"
+import "std/json"
+import "std/str"
+
+func onboarding_command(args: view[Vec[Vec[u8]]], cfg: view[Driver]) -> Result[i32, io.IoErr] {
+    create := str.equal(args.get(1usize).as_view(), "new")
+    if create && (args.len() != 3usize || args.get(2usize).len() == 0usize || args.get(2usize).as_view()[0usize] == 45u8) {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "usage: kern new <new-directory>", 2i32)
+    }
+    home := compiler_home(args.get(0usize).as_view())
+    if home.len() == 0usize {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "set KERN_ROOT to the compiler kit", 2i32)
+    }
+    root := io.join(home.as_view(), "cmd/kern/guide")
+    if create { return new_project(root.as_view(), args.get(2usize).as_view(), cfg) }
+    return guide_command(root.as_view(), args, cfg)
+}
+
+func starter_file(dir: view[]u8, name: view[]u8, body: view[]u8) -> Result[(), io.IoErr] {
+    path := io.join(dir, name)
+    options := io.options()
+    options.write = true
+    options.create_new = true
+    file := io.open(path.as_view(), options)?
+    file.write_all(body)?
+    return file.close()
+}
+
+func new_project(root: view[]u8, dir: view[]u8, cfg: view[Driver]) -> Result[i32, io.IoErr] {
+    names := Vec[str.String].new()
+    names.push(str.String.from("kern.mod"))
+    names.push(str.String.from("app.kern"))
+    names.push(str.String.from("app_test.kern"))
+    // A damaged kit must fail before creating the user's directory.
+    starter := io.join(root, "starter")
+    files := Vec[Vec[u8]].new()
+    for name in names.as_view() {
+        path := io.join(starter.as_view(), name.as_view())
+        match io.read_file(path.as_view()) {
+            Err(e) => return problem(cfg, "", "CLI_INVALID_FLAGS", "missing starter files in compiler kit", 2i32)
+            Ok(body) => files.push(body)
+        }
+    }
+    match io.make_dir(dir) {
+        Err(e) => return problem(cfg, "", "CLI_INVALID_FLAGS", "cannot create project directory", 2i32)
+        Ok(u) => {}
+    }
+    for i in 0usize..names.len() {
+        match starter_file(dir, names.get(i).as_view(), files.get(i).as_view()) {
+            Err(e) => {
+                msg := str.String.from("incomplete project, failed to write ")
+                msg.push_str(names.get(i).as_view())
+                return problem(cfg, "", "CLI_INVALID_FLAGS", msg.as_view(), 2i32)
+            }
+            Ok(u) => {}
+        }
+    }
+    message := str.String.from("Created ")
+    json.write_string(dir, message)
+    message.push_str(". From that directory run kern dev --once and kern run.\n")
+    io.write_stdout(message.as_view())?
+    return Ok(0i32)
+}
+
+func label_column(o: edit[str.String], name: view[]u8, width: usize) {
+    o.push_str("  ")
+    o.push_str(name)
+    for i in len(name)..width { o.push(32u8) }
+}
+
+func folded_text(text: view[]u8) -> Vec[u8] {
+    result := Vec[u8].new()
+    for b in text {
+        if b >= 65u8 && b <= 90u8 { result.push(b + 32u8) } else { result.push(b) }
+    }
+    return result
+}
+
+func guide_title(name: view[]u8, body: view[]u8, term: view[]u8, o: edit[str.String]) {
+    if len(term) != 0usize {
+        text := str.String.from(name)
+        text.push(32u8)
+        text.push_str(body)
+        folded := folded_text(text.as_view())
+        match str.find(folded.as_view(), term) {
+            None => return
+            Some(pos) => {}
+        }
+    }
+    label_column(o, name, 12usize)
+    start := 0usize
+    if str.starts_with(body, "# ") { start = 2usize }
+    end := start
+    while end < len(body) && body[end] != 10u8 { end = end + 1usize }
+    o.push_str(body[start:end])
+    o.push(10u8)
+}
+
+func guide_command(root: view[]u8, args: view[Vec[Vec[u8]]], cfg: view[Driver]) -> Result[i32, io.IoErr] {
+    term := Vec[u8].new()
+    if args.len() == 4usize && str.equal(args.get(2usize).as_view(), "--search") {
+        bounds := str.trim(args.get(3usize).as_view())
+        if bounds.hi > bounds.lo { term = folded_text(args.get(3usize).as_view()) }
+    }
+    if args.len() > 3usize && term.len() == 0usize {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "usage: kern guide [topic | --search TERM]", 2i32)
+    }
+    // List only topics shipped with the native kit, even in a full checkout.
+    // The user's argument never becomes a file path.
+    topics := Vec[str.String].new()
+    topics.push(str.String.from("agents"))
+    topics.push(str.String.from("costs"))
+    topics.push(str.String.from("ownership"))
+    topics.push(str.String.from("start"))
+    topics.push(str.String.from("testing"))
+    rows := str.String.new()
+    for name in topics.as_view() {
+        if args.len() == 3usize && !name.equals(args.get(2usize).as_view()) { continue }
+        file := str.String.from(name.as_view())
+        file.push_str(".md")
+        path := io.join(root, file.as_view())
+        match io.read_file(path.as_view()) {
+            Err(e) => return problem(cfg, "", "CLI_INVALID_FLAGS", "missing guide in compiler kit", 2i32)
+            Ok(body) => {
+                if args.len() == 3usize {
+                    io.write_stdout(body.as_view())?
+                    if name.equals("start") {
+                        io.write_stdout("\nThis native kit requires Clang for run, test and build. It has no interpreter.\n")?
+                    }
+                    return Ok(0i32)
+                }
+                guide_title(name.as_view(), body.as_view(), term.as_view(), rows)
+            }
+        }
+    }
+    if rows.len() == 0usize {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "no matching guide. Run kern guide to list topics", 2i32)
+    }
+    io.write_stdout("Kern offline guide · kern guide start · kern guide --search TERM\n")?
+    io.write_stdout(rows.as_view())?
+    return Ok(0i32)
+}

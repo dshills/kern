@@ -102,6 +102,15 @@ Use the path below directly, or add `$PWD/dist/bootstrap` to the front of
 your shell's `PATH` and run `kern --help`. The relative link `kern` points
 to `kern-self`. The rebuild leaves any existing `kern` entry untouched.
 
+For a first project, try `kern doctor --target=native`, then
+`kern new hello` in a directory where `hello` does not exist. From
+`hello`, `kern dev --once` runs one test and `kern run` prints `42`.
+Use `kern guide` for offline topics and `kern guide costs` to inspect
+the example. Doctor checks for tools. Building the starter verifies that
+the compiler and system linker actually work together.
+
+Return to the checkout root to try the bundled examples.
+
 ```sh
 compiler="$PWD/dist/bootstrap/kern-self"
 "$compiler" run examples/selfhost_ir/main.kern

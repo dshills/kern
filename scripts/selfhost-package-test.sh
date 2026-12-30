@@ -48,6 +48,30 @@ grep -Fq 'Kern native compiler' "$tmp/help"
 bin/kern help dev > "$tmp/help"
 grep -Fq -- '--stdio' "$tmp/help"
 bin/kern dev --help | cmp - "$tmp/help"
+# Exercise first use from outside the relocated kit with Go blocked.
+(
+    export PATH="$PWD/bin:$PATH"
+    cd "$tmp"
+    kern guide --search BoUnDs > "$tmp/topics"
+    grep -Fq 'costs' "$tmp/topics"
+    kern doctor --json --target=native > "$tmp/tools"
+    grep -Fq '"native":true' "$tmp/tools"
+    kern new 'first project'
+    cd 'first project'
+    kern dev --once > "$tmp/first-test" 2>&1
+    grep -Fq '1 passed' "$tmp/first-test"
+    kern run | cmp - <(printf '42\n')
+    kern show-reach --opt=release --root=samples.total app.kern > "$tmp/cost"
+    grep -Fq '"allocations":0' "$tmp/cost"
+)
+starter=cmd/kern/guide/starter/app_test.kern
+mv "$starter" "$tmp/missing"
+if bin/kern new "$tmp/incomplete" > "$tmp/log"; then
+    echo 'Created a project from an incomplete starter' >&2; exit 1
+fi
+test ! -e "$tmp/incomplete"
+grep -Fq 'missing starter files' "$tmp/log"
+mv "$tmp/missing" "$starter"
 scripts/selfhost-build.sh -o "$tmp/app" examples/selfhost_ir/main.kern
 "$tmp/app" | cmp - <(printf 'sum = 50\n')
 for pass in cold warm; do

@@ -95,6 +95,27 @@ The relative link in `bin` lets you move it and add its new location to
 `PATH`. The compiler locates the standard library and runtime beside its
 own executable. Use `--root DIR` to choose a different support tree.
 
+## Start your own project
+
+With the kit’s `bin` directory on `PATH`, change to
+your usual projects directory. Choose a directory name that is still free.
+
+```sh
+kern doctor --target=native
+kern guide start
+kern new hello
+cd hello
+kern dev --once
+kern run
+kern guide --search bounds
+```
+
+The starter has one test and prints `42`. The test supplies its own input,
+so editing the readings in `main` changes the output independently.
+Use `kern guide costs` to inspect the zero-allocation budget on `total`.
+The native kit needs Clang for tests and runs. The interpreter mentioned
+in the shared guide ships with the Go CLI.
+
 ## Rebuild
 
 ```sh

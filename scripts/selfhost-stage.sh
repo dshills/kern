@@ -14,6 +14,9 @@ done
 for dir in selfhost examples/selfhost_ir examples/properties examples/property_lab examples/testing; do
     cp "$dir/kern.mod" "$tree/$dir/"
 done
+mkdir -p "$tree/cmd/kern/guide/starter"
+cp cmd/kern/guide/{agents,costs,ownership,start,testing}.md "$tree/cmd/kern/guide/"
+cp cmd/kern/guide/starter/{app.kern,app_test.kern,kern.mod} "$tree/cmd/kern/guide/starter/"
 cp selfhost/{test_runner.c,PACKAGE.md} "$tree/selfhost/"
 ln -s ../examples/selfhost_parser/syntax "$tree/selfhost/syntax"
 cp runtime/hosted/src/*.[ch] "$tree/runtime/hosted/src/"
