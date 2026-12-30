@@ -205,8 +205,8 @@ impl DevSession {
         had_valid := self.valid
         eligible := had_valid && c.errors.len() == 0usize && self.config.equals(c.manifest_data.as_view())
         same := eligible && c.graph.reused == c.graph.files.len() && c.graph.prior.len() == c.graph.files.len()
-        partial := !same && eligible && c.action.equals("check") && c.graph.can_recheck(c.names)
-        if !partial { c.names.clear() }
+        partial := !same && eligible && c.action.equals("check") && c.graph.can_recheck(c.names, c.initializers)
+        if !partial { c.names.clear(); c.initializers.clear() }
         if !same { self.current = false }
         self.valid = false
         if !had_valid { c.graph.prior.clear() }

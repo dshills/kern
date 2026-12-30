@@ -225,7 +225,8 @@ func test_dev_body_edits() {
     old := dev_unit("module app\nfunc f() { print_u64(1) }\nfunc g() {}\nfunc h() {}\n")
     next := dev_unit("module app\nfunc f() { x := 42u64; print_u64(x) }\nfunc g() {}\nfunc h() { println() }\n")
     names := Vec[str.String].new()
-    expect(next.changes(old, names))
+    initializers := Vec[str.String].new()
+    expect(next.changes(old, names, initializers))
     expect(names.len() == 2usize)
     expect(names.get(0usize).equals("app.f"))
     expect(names.get(1usize).equals("app.h"))
@@ -236,13 +237,27 @@ func test_dev_body_edits() {
     expect(next.check_body(next.ast.child(list, 2usize)))
 }
 
+func test_dev_value_edits() {
+    old := dev_unit("module app\nconst n: u64 = 1u64\nthread_local k: u64 = 0u64\nfunc f() -> u64 { return n }\n")
+    next := dev_unit("module app\nconst n: u64 = 1u64 + 2u64\nthread_local k: u64 = zero()\nfunc f() -> u64 { return n }\n")
+    names := Vec[str.String].new()
+    initializers := Vec[str.String].new()
+    expect(next.changes(old, names, initializers))
+    expect(names.len() == 0usize && initializers.len() == 2usize)
+    expect(initializers.get(0usize).equals("app.n"))
+    expect(initializers.get(1usize).equals("app.k"))
+    next.partial = true
+    expect(!next.check_body(next.ast.child(next.ast.declarations(), 2usize)))
+}
+
 func test_dev_invalidation() {
     old := dev_unit("module app\nfunc f() {}\nfunc g() {}\n")
     signature := dev_unit("module app\nfunc f() { println() }\nfunc g(x: u8) {}\n")
     directive := dev_unit("module app\nfunc f() {}\n//! prop: cases=10\nfunc g() {}\n")
     names := Vec[str.String].new()
-    expect(!signature.changes(old, names))
-    expect(!directive.changes(old, names))
+    initializers := Vec[str.String].new()
+    expect(!signature.changes(old, names, initializers))
+    expect(!directive.changes(old, names, initializers))
     // The AST was exchanged for a quiet poll. Restore the old snapshot
     // before a new edit can reuse any of its bodies.
     g := new_graph()

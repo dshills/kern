@@ -106,7 +106,10 @@ func Identity[T: Copy](x: T) -> T { return x }
 import "lib"
 thread_local count: u64 = 4u64
 struct Item nocopy { n: u64 }
-impl Item { destructor(edit self) { report() } }
+impl Item {
+    destructor(edit self) { report() }
+    func get(view self) -> u64 { return self.n }
+}
 func report(){ print_str("A") }
 func value() -> u64 { return lib.Twice }
 `
@@ -133,12 +136,18 @@ func test_drop(){ a := Item { n: 9u64 } }
 	}
 	app = strings.Replace(app, "{ report() }", "{ report(); report() }", 1)
 	write("app.kern", app)
+	if r := dev("check"); !r.OK || r.Result.Function != "app.Item.destructor" || r.Result.Hits != 1 {
+		t.Fatalf("destructor before method: %+v %v", r.Result, r.Diagnostics)
+	}
 	expectSelection(t, dev("test"), "affected", 1, 0, 6, "drop")
 	lib = strings.Replace(lib, "return x", "y := x; return y", 1)
 	write("lib/lib.kern", lib)
 	expectSelection(t, dev("test"), "affected", 2, 0, 5, "one", "two")
 	write("lib/lib.kern", strings.Replace(lib, "2u64", "3u64", 1))
 	write("app.kern", strings.Replace(app, "4u64", "5u64", 1))
+	if r := dev("check"); !r.OK || !slices.Equal(r.Result.Initializers, []string{"app.count", "lib.Step"}) || r.Result.Hits != 0 {
+		t.Fatalf("changed initializers: %+v %v", r.Result, r.Diagnostics)
+	}
 	r = dev("test")
 	expectSelection(t, r, "affected", 0, 2, 5, "tls", "value")
 	if !slices.Equal(r.Result.Initializers, []string{"app.count", "lib.Step"}) {

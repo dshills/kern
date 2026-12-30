@@ -10,7 +10,7 @@ impl Typing {
             if k == syntax.N_IMPL {
                 self.check_ownership(f, f.ast.child(n, 3usize), errors)
                 dtor := f.ast.child(n, 4usize)
-                if dtor != 0usize && !f.partial { self.ownership(f, dtor, f.ast.child(dtor, 0usize), UNIT, errors) }
+                if dtor != 0usize && f.check_body(dtor) { self.ownership(f, dtor, f.ast.child(dtor, 0usize), UNIT, errors) }
             } else if k == syntax.N_FUNC && f.check_body(n) {
                 self.ownership(f, n, f.ast.child(n, 5usize), self.shape(self.fact(n)).b, errors)
             }

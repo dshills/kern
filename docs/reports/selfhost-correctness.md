@@ -200,6 +200,15 @@ accepted it. Agreement alone would have missed the bug.
   85 scoped-worker edits on macOS arm64 and Linux x86-64, function-level
   checks increased from 29 to 80 in both debug and release. All 85
   responses matched a fresh check for success and diagnostics in each run.
+- The [value edit tests](../../tests/selfhost_dev_test.go) compare mixed
+  edits to constants, thread-local values, methods, functions and
+  destructors with clean checks. They also exercise invalid initializers,
+  moves inside destructors, changed declarations and budgets. A separate
+  two-file replay on the same hosts matched all 120 clean checks per mode,
+  including 72 rejections. The first check was full and the next 119
+  were selective. The [selection tests](../../tests/selfhost_affected_test.go)
+  verify that an intervening check preserves pending edits to a destructor
+  or to initializers in two different modules.
 - The [native selection tests](../../tests/selfhost_affected_test.go)
   exercise edits between checks, callbacks in release mode, closures,
   threads, two generic specializations, methods, hooks, destructors,

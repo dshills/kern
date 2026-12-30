@@ -59,9 +59,7 @@ impl TestBaseline {
                     data := str.String.from(f.ast.source()[body.start:body.end])
                     if i < self.bodies.len() && !self.bodies.get(i).equals(data.as_view()) {
                         c.graph.edits.push(Ref { file: file, node: body.node })
-                        if kind == syntax.N_CONST || kind == syntax.N_GLOBAL {
-                            c.initializers.push(f.dev_name(body))
-                        } else { c.names.push(f.dev_name(body)) }
+                        f.record_edit(body, c.names, c.initializers)
                     }
                     c.next.bodies.push(data)
                     pos = body.end
@@ -114,10 +112,6 @@ impl DevCycle {
             if cfg.machine { self.extra.push_str(",\"omitted\":") }
             self.extra.push_u64(u64(omitted))
             if !cfg.machine { self.extra.push_str(" omitted by --affected\n") }
-        }
-        if cfg.machine && self.initializers.len() != 0usize {
-            self.extra.push_str(",\"initializers\":")
-            dev_strings(self.initializers, self.extra)
         }
         if !cfg.explain { return }
         if cfg.machine {

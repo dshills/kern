@@ -1,5 +1,7 @@
 // A valid prior check is a certificate for unchanged bodies only while
-// every declaration, import, directive and initializer is unchanged.
+// declaration headers, imports and directives are unchanged. Constants
+// and thread-local values have explicit types. The checker always
+// validates their initializers, even when it skips unchanged bodies.
 // Never splice node indices or type IDs from one file arena into another.
 module resolve
 import "syntax"
@@ -18,15 +20,21 @@ impl Unit {
         for i in 0usize..self.ast.child_count(list) {
             n := self.ast.child(list, i)
             if self.ast.kind(n) == syntax.N_IMPL {
+                first := spans_list.len()
                 if !self.spans(self.ast.child(n, 3usize), n, selection, spans_list) { return false }
-                if selection {
-                    dtor := self.ast.child(n, 4usize)
-                    if dtor != 0usize {
-                        block := self.ast.child(dtor, 0usize)
-                        spans_list.push(DevBody { node: dtor, owner: n, start: self.ast.start(block), end: self.ast.end(block) })
+                dtor := self.ast.child(n, 4usize)
+                if dtor != 0usize {
+                    block := self.ast.child(dtor, 0usize)
+                    // The parser stores the destructor separately, but the
+                    // gaps between spans must follow source order.
+                    pos := spans_list.len()
+                    spans_list.push(DevBody { node: dtor, owner: n, start: self.ast.start(block), end: self.ast.end(block) })
+                    while pos > first && spans_list.get(pos - 1usize).start > self.ast.start(block) {
+                        swap_at(spans_list.as_edit(), pos - 1usize, pos)
+                        pos = pos - 1usize
                     }
                 }
-            } else if selection && (self.ast.kind(n) == syntax.N_CONST || self.ast.kind(n) == syntax.N_GLOBAL) {
+            } else if self.ast.kind(n) == syntax.N_CONST || self.ast.kind(n) == syntax.N_GLOBAL {
                 value := self.ast.child(n, 1usize)
                 if value != 0usize {
                     spans_list.push(DevBody { node: n, owner: owner, start: self.ast.start(value), end: self.ast.end(value) })
@@ -43,7 +51,14 @@ impl Unit {
         return true
     }
 
-    func changes(edit self, old: view[Unit], names: edit[Vec[str.String]]) -> bool {
+    func record_edit(view self, body: DevBody, names: edit[Vec[str.String]], initializers: edit[Vec[str.String]]) {
+        kind := self.ast.kind(body.node)
+        if kind == syntax.N_CONST || kind == syntax.N_GLOBAL {
+            initializers.push(self.dev_name(body))
+        } else { names.push(self.dev_name(body)) }
+    }
+
+    func changes(edit self, old: view[Unit], names: edit[Vec[str.String]], initializers: edit[Vec[str.String]]) -> bool {
         if self.standard || old.standard || !self.path.equals(old.path.as_view()) { return false }
         before := Vec[DevBody].new()
         after := Vec[DevBody].new()
@@ -54,9 +69,10 @@ impl Unit {
         for i in 0usize..before.len() {
             x := before.as_view()[i]
             y := after.as_view()[i]
+            if old.ast.kind(x.node) != self.ast.kind(y.node) { return false }
             if x.start < a || y.start < b || !str.equal(old.ast.source()[a:x.start], self.ast.source()[b:y.start]) { return false }
             if !str.equal(old.ast.source()[x.start:x.end], self.ast.source()[y.start:y.end]) {
-                names.push(self.dev_name(y))
+                self.record_edit(y, names, initializers)
                 self.dirty.push(y.node)
             }
             a = x.end
@@ -67,12 +83,12 @@ impl Unit {
 }
 
 impl Graph {
-    func can_recheck(edit self, names: edit[Vec[str.String]]) -> bool {
+    func can_recheck(edit self, names: edit[Vec[str.String]], initializers: edit[Vec[str.String]]) -> bool {
         if self.prior.len() != self.files.len() { return false }
         retained := 0usize
         for i in 0usize..self.files.len() {
             match self.prior.get(i) {
-                Some(old) => { if !self.files.at(i).changes(old, names) { return false } }
+                Some(old) => { if !self.files.at(i).changes(old, names, initializers) { return false } }
                 None => {
                     retained = retained + 1usize
                     with f := self.files.get(i) {

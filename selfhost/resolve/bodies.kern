@@ -12,7 +12,7 @@ impl Typing {
             if k == syntax.N_IMPL {
                 self.bodies(f, f.ast.child(n, 3usize), errors)
                 dtor := f.ast.child(n, 4usize)
-                if dtor != 0usize && !f.partial {
+                if dtor != 0usize && f.check_body(dtor) {
                     if f.standard { self.std_bodies = self.std_bodies + 1usize }
                     self.context = self.offset + dtor
                     self.has_unsafe = false

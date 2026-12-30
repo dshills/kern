@@ -38,6 +38,10 @@ impl DevCycle {
                 o.push_str(",\"functions\":")
                 dev_strings(self.names, o)
             }
+            if self.initializers.len() != 0usize {
+                o.push_str(",\"initializers\":")
+                dev_strings(self.initializers, o)
+            }
             o.push_str(",\"trees_reused\":")
             o.push_u64(u64(self.graph.reused))
             o.push_str(",\"elapsed_ms\":")
@@ -63,6 +67,7 @@ impl DevCycle {
             o.push(47u8)
             o.push_u64(u64(self.modules))
             o.push_str(" module checks reused")
+            for name in self.initializers.as_view() { o.push_str(" · checked "); o.push_str(name.as_view()) }
             for name in self.names.as_view() { o.push_str(" · checked "); o.push_str(name.as_view()) }
             o.push_str(" · ")
             o.push_u64(elapsed.as_millis())

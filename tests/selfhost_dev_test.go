@@ -46,6 +46,13 @@ type devReply struct {
 	}
 }
 
+func (r devReply) checkedFunctions() []string {
+	if r.Result.Function != "" {
+		return []string{r.Result.Function}
+	}
+	return r.Result.Functions
+}
+
 // Keep stdin open until the last response. Reading all input before
 // responding would deadlock a real editor even if a shell pipeline works.
 func nativeDev(t *testing.T, dir string, args ...string) func(string) devReply {
@@ -139,11 +146,7 @@ func TestSelfhostDevChecks(t *testing.T) {
 		if hits >= 0 && (x.Modules != 2 || x.Hits != hits) {
 			t.Fatalf("want %d hits got %+v", hits, x)
 		}
-		names := x.Functions
-		if x.Function != "" {
-			names = []string{x.Function}
-		}
-		if !reflect.DeepEqual(names, functions) {
+		if names := r.checkedFunctions(); !reflect.DeepEqual(names, functions) {
 			t.Fatalf("checked %v want %v", names, functions)
 		}
 	}
@@ -234,6 +237,58 @@ func TestSelfhostDevCheckRecovery(t *testing.T) {
 			check(2, 0, "")
 			write("main.kern", strings.Replace(main, "1u64", "2u64", 1))
 			check(0, 0, "app.f")
+		})
+	}
+}
+
+func TestSelfhostDevValueEdits(t *testing.T) {
+	const src = `module app
+const step: u64 = 1u64
+thread_local total: i32 = -2i32
+struct Item nocopy { n: u64 }
+impl Item {
+    func first(view self) -> u64 { return self.n }
+    destructor(edit self) { self.n = step }
+    func last(view self) -> u64 { return step }
+}
+func f() -> u64 { return step }
+`
+	for _, mode := range []string{"debug", "release"} {
+		t.Run(mode, func(t *testing.T) {
+			dir, write, clean := selfhostJSONProject(t)
+			opt := "--opt=" + mode
+			dev := nativeDev(t, dir, "--stdio", opt, "app.kern")
+			check := func(source string, code diag.Code, functions, values string) {
+				t.Helper()
+				write("app.kern", source)
+				status := 0
+				if code != "" {
+					status = 2
+				}
+				r := dev("check")
+				want := clean(status, &diag.CheckResult{}, "check", opt, "app.kern")
+				if r.OK != (status == 0) || !reflect.DeepEqual(r.Diagnostics, want) ||
+					(code != "" && (len(want) == 0 || want[0].Code != code)) {
+					t.Fatalf("want %s, session %+v, clean %+v", code, r.Diagnostics, want)
+				}
+				if x := r.Result; x == nil || strings.Join(r.checkedFunctions(), " ") != functions || strings.Join(x.Initializers, " ") != values {
+					t.Fatalf("want functions %q values %q, got %+v", functions, values, x)
+				}
+			}
+			check(src, "", "", "")
+			check(strings.Replace(src, "1u64", "false", 1), "TYPE_MISMATCH", "", "app.step")
+			check(strings.Replace(src, "-2i32", "true", 1), "TLS_INVALID_DECL", "", "app.total")
+			both := strings.NewReplacer("1u64", "1u64 + 3u64", "-2i32", "zero()", "return step", "return step + 1u64").Replace(src)
+			check(both, "", "app.Item.last app.f", "app.step app.total")
+			const dtor = "app.Item.destructor"
+			edit := func(body string) string { return strings.Replace(both, "self.n = step", body, 1) }
+			check(edit("self.n = false"), "TYPE_MISMATCH", dtor, "")
+			check(edit("v := Vec[u64].new(); moved := v; v.push(1u64)"), "OWN_USE_AFTER_MOVE", dtor, "")
+			check(edit("self.n = 0u64"), "", dtor, "")
+			check(strings.Replace(src, "i32 = -2i32", "u64 = 0u64", 1), "", "", "")
+			budget := "module app\nconst n: u64 = 1u64\nbudget { bounds_checks 0 }\nfunc f() -> u64 { return n }\n"
+			check(budget, "", "", "")
+			check(strings.Replace(budget, "1u64", "2u64", 1), "", "", "")
 		})
 	}
 }
