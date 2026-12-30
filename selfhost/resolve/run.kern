@@ -15,16 +15,17 @@ const EMIT_ASM: usize = 10usize
 const EMIT_IR_JSON: usize = 11usize
 const EXPLAIN_OWNERSHIP: usize = 12usize
 const SHOW_REACH: usize = 13usize
+const GATE: usize = 14usize
 
 impl Driver {
-    // Queries accept a machine request without running the linker.
+    // Project queries do not link. Gate takes its input only from flags and files.
     func query(view self) -> bool {
         return !self.dev && (self.check || inspection(self.emit) || self.emit == EMIT_IR || self.emit == EMIT_ASM)
     }
 }
 
 func inspection(emit: usize) -> bool {
-    return emit == SHOW_EFFECTS || emit == SHOW_ALLOCATIONS || emit == SHOW_CHECKS || emit == SHOW_COPIES || emit == SHOW_LAYOUT || emit == EXPLAIN_OWNERSHIP || emit == SHOW_REACH
+    return emit == SHOW_EFFECTS || emit == SHOW_ALLOCATIONS || emit == SHOW_CHECKS || emit == SHOW_COPIES || emit == SHOW_LAYOUT || emit == EXPLAIN_OWNERSHIP || emit == SHOW_REACH || emit == GATE
 }
 
 func Run(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
@@ -34,6 +35,7 @@ func Run(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
     cwd := io.current_dir()?
     cfg := new_driver(args.get(1usize).as_view())
     if !parse_flags(args, cwd.as_view(), cfg) {
+        if cfg.emit == GATE { cfg.machine = true }
         if cfg.flag_error.len() != 0usize {
             return problem(cfg, "", "CLI_INVALID_FLAGS", cfg.flag_error.as_view(), 2i32)
         }
@@ -54,7 +56,7 @@ func Run(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
 func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Result[i32, io.IoErr] {
     if str.equal(args.get(1usize).as_view(), "format") { return run_edit(cfg, cwd, "format") }
     if cfg.emit == SHOW_REACH { cfg.machine = true }
-    if (cfg.machine || cfg.emit == EXPLAIN_OWNERSHIP) && cfg.query() {
+    if cfg.emit != GATE && (cfg.machine || cfg.emit == EXPLAIN_OWNERSHIP) && cfg.query() {
         req := new_request()
         status := read_request(cfg, cwd, args.get(1usize).as_view(), req)?
         if status != 0i32 { return Ok(status) }
@@ -80,7 +82,16 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     m := io.join(root.as_view(), "kern.mod")
     entries := Vec[str.String].new()
     defaults := Defaults { stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
-    if regular(m.as_view()) {
+    manifest_found := regular(m.as_view())
+    if cfg.emit == GATE && cfg.baseline.len() == 0usize {
+        if !manifest_found {
+            cfg.machine = true
+            return problem(cfg, "", "CLI_INVALID_FLAGS", "gate needs --baseline=PATH, or a kern.mod to keep kern.gate.json beside", 2i32)
+        }
+        path := io.join(root.as_view(), "kern.gate.json")
+        cfg.baseline = gate_path(cfg.prefix.as_view(), path.as_view())
+    }
+    if manifest_found {
         data := io.read_file(m.as_view())?
         valid := parse_manifest(data.as_view(), root.as_view(), entries, defaults, cfg.native, cfg.query())
         if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
@@ -107,9 +118,11 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
             return problem(cfg, "", "CLI_INVALID_FLAGS", "emission requires a supported 64-bit Linux or macOS target", 2i32)
         }
     }
-    if cfg.check && (str.starts_with(cfg.target.as_view(), "wasm32") || str.starts_with(cfg.target.as_view(), "wasm64")) {
+    if (cfg.check || cfg.emit == GATE) && (str.starts_with(cfg.target.as_view(), "wasm32") || str.starts_with(cfg.target.as_view(), "wasm64")) {
+        if cfg.emit == GATE { return problem(cfg, "", "CLI_INVALID_FLAGS", "gate supports only hosted targets", 2i32) }
         return problem(cfg, "", "CLI_INVALID_FLAGS", "check supports only hosted targets", 2i32)
     }
+    if cfg.emit == GATE { return run_gate(cfg, cwd, root.as_view(), entries) }
     if cfg.stack == 0u64 { cfg.stack = defaults.stack }
     if cfg.opt == 0usize { cfg.opt = defaults.opt }
     if cfg.hooks && (cfg.opt == RELEASE_BUILD || (cfg.test && cfg.opt == 0usize)) {

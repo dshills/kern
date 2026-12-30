@@ -13,7 +13,7 @@ func binding_span(f: view[Unit], n: usize) -> ir.Span {
     return ir.Span { Start: f.ast.name_start(n), End: f.ast.name_end(n) }
 }
 
-func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]]) {
+func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline]) {
     if c.deferred != 0usize {
         errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types")
         return
@@ -139,8 +139,9 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
         libraries := Vec[bool].new()
         for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
         libraries.push(true) // The implicit prelude follows the explicit files.
-        if emit == SHOW_REACH {
-            reach_rows(g, idx, c, ctx, program, libraries.as_view(), scope, text, errors)
+        if emit == SHOW_REACH || emit == GATE {
+            if g.reach_roots.len() == 0usize { return }
+            reach_rows(g, idx, c, ctx, program, libraries.as_view(), scope, text, errors, emit == GATE, gate)
             return
         }
         if g.release && program.inline_calls(libraries.as_view(), executable) && !program.validate_module(executable) {

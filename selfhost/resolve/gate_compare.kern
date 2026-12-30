@@ -1,0 +1,183 @@
+module resolve
+import "std/str"
+import "std/io"
+import "std/json"
+
+func gate_noun(kind: usize, plural: bool) -> str.String {
+    if kind < UnsafeSites { return budget_noun(kind, plural) }
+    if kind == UnsafeSites {
+        if plural { return str.String.from("unsafe operations") }
+        return str.String.from("unsafe operation")
+    }
+    if kind == ForeignSites {
+        if plural { return str.String.from("foreign calls") }
+        return str.String.from("foreign call")
+    }
+    if plural { return str.String.from("calls through a function value") }
+    return str.String.from("call through a function value")
+}
+
+impl GateRoot {
+    // Merge the stable permutation with the already sorted baseline.
+    // Mark matches in the original order, including repeated expressions.
+    func matches(view self, prior: view[GateRoot]) -> Vec[bool] {
+        paired := Vec[bool].new()
+        paired.resize(self.entries.len(), false)
+        order := self.ordered()
+        i := 0usize
+        for id in order.as_view() {
+            with e := self.entries.get(id) {
+                while i < prior.entries.len() && gate_before(prior.entries.get(i), e) { i = i + 1usize }
+                if i == prior.entries.len() { break }
+                if !gate_before(e, prior.entries.get(i)) {
+                    with bit := paired.at(id) { bit = true }
+                    i = i + 1usize
+                }
+            }
+        }
+        return paired
+    }
+
+    func compare(view self, prior: view[GateRoot], g: view[Graph], errors: edit[Diagnostics]) {
+        paired := Vec[bool].new()
+        for kind in 1usize..self.counts.len() {
+            count := self.counts.as_view()[kind]
+            before := prior.counts.as_view()[kind]
+            if count <= before { continue }
+            if paired.len() == 0usize { paired = self.matches(prior) }
+            msg := str.String.from("root `")
+            msg.push_str(self.name.as_view())
+            msg.push_str("` has ")
+            msg.push_u64(u64(count))
+            msg.push(32u8)
+            noun := gate_noun(kind, count != 1usize)
+            msg.push_str(noun.as_view())
+            msg.push_str(", baseline ")
+            msg.push_u64(u64(before))
+            msg.push_str(": ")
+            first_file := 0usize
+            first := 0usize
+            fresh := 0usize
+            related := Vec[Related].new()
+            for j in 0usize..self.entries.len() {
+                if paired.as_view()[j] { continue }
+                with e := self.entries.get(j) {
+                    if e.kind != kind { continue }
+                    if fresh == 0usize { first = j; first_file = e.file } else if first_file == e.file {
+                        label := str.String.from("new ")
+                        singular := gate_noun(kind, false)
+                        label.push_str(singular.as_view())
+                        related.push(Related { label: label, start: e.at.Start, end: e.at.End })
+                    }
+                    if fresh < 10usize {
+                        if fresh != 0usize { msg.push_str(", ") }
+                        msg.push_str(e.function.as_view())
+                        msg.push(32u8)
+                        reason_position(g.files.get(e.file + 1usize), e.at.Start, msg)
+                        msg.push_str(" `")
+                        msg.push_str(e.text.as_view())
+                        msg.push(96u8)
+                    }
+                    fresh = fresh + 1usize
+                }
+            }
+            if fresh > 10usize {
+                msg.push_str(", and ")
+                msg.push_u64(u64(fresh - 10usize))
+                msg.push_str(" more")
+            }
+            if prior.label.equals("proven") && !self.label.equals("proven") {
+                msg.push_str("; its counts were proven and are now ")
+                msg.push_str(self.label.as_view())
+            }
+            with at := self.entries.get(first) {
+                errors.add(g.files.get(at.file + 1usize).path.as_view(), at.at.Start, at.at.End, "GATE_REGRESSION", msg.as_view())
+            }
+            with d := errors.items.at(errors.len() - 1usize) { d.related = related }
+        }
+    }
+}
+
+// Gate diagnostics are ordered by root and class, not by source offset.
+// Baseline errors already carry the exact command-line or resolved path.
+func gate_errors(cfg: view[Driver], errors: edit[Diagnostics]) -> Result[i32, io.IoErr] {
+    o := str.String.new()
+    if cfg.machine {
+        o = envelope(false)
+        o.push_str("null,\"diagnostics\":[")
+    }
+    for i in 0usize..errors.len() {
+        with d := errors.items.at(i) {
+            if !d.code.equals("GATE_BASELINE_INVALID") && !d.code.equals("GATE_BASELINE_UNWRITABLE") && !(d.code.equals("API_FILE_NOT_FOUND") && d.path.equals(cfg.baseline.as_view())) {
+                d.prepare(cfg)
+                if cfg.prefix.len() != 0usize && str.starts_with(d.path.as_view(), "/") {
+                    d.path = gate_path(cfg.prefix.as_view(), d.path.as_view())
+                }
+            }
+            if cfg.machine {
+                if i != 0usize { o.push(44u8) }
+                d.write_json(o)
+            } else {
+                o.push_str(d.path.as_view())
+                o.push(58u8)
+                o.push_u64(u64(d.start))
+                o.push(45u8)
+                o.push_u64(u64(d.end))
+                o.push_str(": error [")
+                o.push_str(d.code.as_view())
+                o.push_str(" rule ")
+                rule := rule_for(d.code.as_view())
+                o.push_str(rule.as_view())
+                o.push_str("]: ")
+                o.push_str(d.message.as_view())
+                o.push(10u8)
+            }
+        }
+    }
+    if cfg.machine { o.push_str("]}\n") }
+    io.write_stdout(o.as_view())?
+    return Ok(2i32)
+}
+
+func gate_pass(cfg: view[Driver], current: view[GateBaseline], prior: view[GateBaseline]) -> Result[i32, io.IoErr] {
+    o := str.String.new()
+    if cfg.machine {
+        o = envelope(true)
+        o.push_str("{\"baseline\":")
+        json.write_string(cfg.baseline.as_view(), o)
+        o.push_str(",\"opt\":")
+        gate_level(current.release, o)
+        o.push_str(",\"roots\":[")
+    }
+    for i in 0usize..current.roots.len() {
+        with r := current.roots.get(i) {
+            if !cfg.machine {
+                o.push_str("root `")
+                o.push_str(r.name.as_view())
+                o.push_str("`: ")
+                o.push_str(r.label.as_view())
+                o.push_str("; ")
+                gate_counts(r.counts.as_view(), false, true, o)
+                o.push(10u8)
+                continue
+            }
+            if i != 0usize { o.push(44u8) }
+            o.push_str("{\"name\":")
+            json.write_string(r.name.as_view(), o)
+            o.push_str(",\"label\":")
+            json.write_string(r.label.as_view(), o)
+            o.push_str(",\"counts\":")
+            gate_counts(r.counts.as_view(), false, false, o)
+            o.push_str(",\"baseline_counts\":")
+            if cfg.update {
+                gate_counts(r.counts.as_view(), false, false, o)
+            } else {
+                gate_counts(prior.roots.get(i).counts.as_view(), false, false, o)
+            }
+            o.push(125u8)
+        }
+    }
+    if cfg.machine { o.push_str("]},\"diagnostics\":[]}\n") }
+    io.write_stdout(o.as_view())?
+    return Ok(0i32)
+}

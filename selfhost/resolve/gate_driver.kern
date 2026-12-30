@@ -1,0 +1,156 @@
+// A gate has no stdin protocol. The command owns baseline I/O and
+// passes the selected roots through the same inspection as show-reach.
+module resolve
+import "std/io"
+import "std/str"
+
+// Match the spelling of the first source name, even when we started
+// below the directory containing kern.mod.
+func gate_path(prefix: view[]u8, path: view[]u8) -> str.String {
+    if len(prefix) == 0usize { return str.String.from(path) }
+    common := 0usize
+    for i in 0usize..len(prefix) {
+        if i == len(path) || prefix[i] != path[i] { break }
+        if prefix[i] == 47u8 { common = i + 1usize }
+    }
+    result := str.String.new()
+    for ch in prefix[common:] { if ch == 47u8 { result.push_str("../") } }
+    result.push_str(path[common:])
+    return result
+}
+
+func gate_io_error(path: view[]u8, e: io.IoErr, writing: bool, errors: edit[Diagnostics]) {
+    msg := str.String.new()
+    if writing { msg.push_str("cannot write the baseline ") } else { msg.push_str("cannot read the baseline ") }
+    msg.push_str(path)
+    msg.push_str(": ")
+    match io.kind(e) {
+        NotFound => msg.push_str("no such file or directory")
+        PermissionDenied => msg.push_str("permission denied")
+        AlreadyExists => msg.push_str("file exists")
+        IsADirectory => msg.push_str("is a directory")
+        NotADirectory => msg.push_str("not a directory")
+        InvalidInput => msg.push_str("invalid argument")
+        _ => {
+            msg.push_str("I/O error")
+            match e { Other(code) => { msg.push(32u8); msg.push_i64(i64(code)) }; _ => {} }
+        }
+    }
+    if writing { errors.add(path, 0usize, 0usize, "GATE_BASELINE_UNWRITABLE", msg.as_view()) } else {
+        errors.add(path, 0usize, 0usize, "API_FILE_NOT_FOUND", msg.as_view())
+    }
+}
+
+func gate_write(path: view[]u8, data: view[]u8) -> Result[(), io.IoErr] {
+    options := io.options()
+    options.write = true
+    options.create_new = true
+    for i in 0usize..32usize {
+        tmp := str.String.from(path[:base(path)])
+        tmp.push_str("kern.gate.json.")
+        tmp.push_hex(now_ns())
+        tmp.push_str(".tmp")
+        if tmp.equals(path) { continue }
+        match io.open(tmp.as_view(), options) {
+            Ok(file) => {
+                // Reuse the build driver's write, close, chmod and rename.
+                match finish_copy(file, data, 384u32, tmp.as_view(), path) {
+                    Ok(u) => return Ok(())
+                    Err(e) => { discard_file(tmp.as_view()); return Err(e) }
+                }
+            }
+            Err(e) => { match e { Exists => {}; _ => return Err(e) } }
+        }
+    }
+    return Err(io.IoErr.Exists)
+}
+
+func gate_read(cfg: view[Driver], prior: edit[GateBaseline], errors: edit[Diagnostics]) {
+    if cfg.update && cfg.reach_roots.len() != 0usize && cfg.opt != 0usize { return }
+    with path := cfg.baseline.as_view() {
+        match io.read_file(path) {
+            Err(e) => {
+                if cfg.update {
+                    match e {
+                        NotFound => {
+                            if cfg.reach_roots.len() == 0usize {
+                                msg := str.String.from("there is no baseline at ")
+                                msg.push_str(path)
+                                msg.push_str(" yet: name its roots with --root=NAME")
+                                errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", msg.as_view())
+                            }
+                            return
+                        }
+                        _ => {}
+                    }
+                }
+                gate_io_error(path, e, false, errors)
+            }
+            Ok(data) => {
+                fault := str.String.new()
+                if !parse_baseline(data.as_view(), prior, fault) {
+                    msg := str.String.from(path)
+                    msg.push_str(" is not a baseline: ")
+                    msg.push_str(fault.as_view())
+                    errors.add(path, 0usize, 0usize, "GATE_BASELINE_INVALID", msg.as_view())
+                }
+            }
+        }
+    }
+}
+
+func run_gate(cfg: edit[Driver], cwd: view[]u8, root: view[]u8, entries: view[Vec[str.String]]) -> Result[i32, io.IoErr] {
+    prior := new_gate_baseline()
+    pending := new_diagnostics()
+    gate_read(cfg, prior, pending)
+    // Defer any baseline error until the program has been checked. With
+    // no valid baseline, validate only the plain program and no roots.
+    current := new_gate_baseline()
+    g := new_graph()
+    if pending.len() == 0usize {
+        current.release = cfg.opt == RELEASE_BUILD || (cfg.opt == 0usize && prior.release)
+        if cfg.reach_roots.len() != 0usize { g.reach_roots = take(cfg.reach_roots) } else {
+            for r in prior.roots.as_view() { g.reach_roots.push(str.String.from(r.name.as_view())) }
+        }
+    }
+    g.release = current.release
+    g.trim_prefix = str.String.from(cfg.prefix.as_view())
+    errors := new_diagnostics()
+    load(g, root, cfg.std.as_view(), entries, false, errors)
+    if errors.len() == 0usize {
+        idx := resolve_graph(g, errors)
+        if errors.len() == 0usize {
+            report := str.String.new()
+            units := Vec[str.String].new()
+            tests := Vec[TestSpec].new()
+            check_program(g, idx, false, GATE, report, tests, cfg.filter, errors, false, units, current)
+        }
+    }
+    if errors.len() != 0usize { return gate_errors(cfg, errors) }
+    if pending.len() != 0usize {
+        if pending.items.get(0usize).code.equals("CLI_INVALID_FLAGS") { cfg.machine = true }
+        return gate_errors(cfg, pending)
+    }
+    if cfg.update {
+        // Like build -o, a mistaken destination must not replace a compiler input.
+        dst := absolute(cwd, cfg.baseline.as_view())
+        manifest_path := io.join(root, "kern.mod")
+        conflict := dst.equals(manifest_path.as_view())
+        for f in g.files.as_view() { if dst.equals(f.path.as_view()) { conflict = true } }
+        if conflict {
+            cfg.machine = true
+            return problem(cfg, "", "CLI_INVALID_FLAGS", "baseline would replace a source file or kern.mod", 2i32)
+        }
+        data := current.marshal()
+        match gate_write(cfg.baseline.as_view(), data.as_view()) {
+            Ok(u) => {}
+            Err(e) => gate_io_error(cfg.baseline.as_view(), e, true, errors)
+        }
+    } else {
+        for i in 0usize..current.roots.len() {
+            current.roots.get(i).compare(prior.roots.get(i), g, errors)
+        }
+    }
+    if errors.len() != 0usize { return gate_errors(cfg, errors) }
+    return gate_pass(cfg, current, prior)
+}

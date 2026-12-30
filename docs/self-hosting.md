@@ -8,10 +8,11 @@ compares the two binaries and runs the compiler's own tests before
 installing `dist/bootstrap/kern-self`.
 
 The Go implementation remains the reference. Use it for the interpreter,
-`gate`, LSP, deterministic scheduling, coverage-guided
+LSP, deterministic scheduling, coverage-guided
 search, freestanding images and Wasm. The Kern-built driver compiles
 hosted programs with Clang, even for `run`. Both drivers support
-[development sessions](dev.md), property tests, diagnostics and
+[development sessions](dev.md), property tests, diagnostics,
+[cost gates](cost-gate.md) and
 [inspection commands](../selfhost/PLAN.md#hosted-commands).
 Their release optimizers can [prove different checks](../selfhost/PLAN.md#verification).
 
@@ -128,12 +129,16 @@ small sum program can trigger.
 "$compiler" types --show-types selfhost/main.kern | grep 'main.kern:.* ParseFile :'
 "$compiler" show-effects examples/selfhost_ir/main.kern
 "$compiler" show-reach --opt=release --root=gate.checksum examples/gate/gate.kern
+"$compiler" gate --human examples/gate/gate.kern
 "$compiler" explain-ownership --line=13 examples/selfhost_ir/main.kern
 ```
 
 The [reach query](../selfhost/PLAN.md#inspecting-reachable-costs) follows
 `gate.checksum` into `gate.fold` and points to the exact expressions that
 allocate or still need a bounds check. Repeat `--root=NAME` to compare paths.
+The gate checks the same counts against the example's committed baseline.
+For your own project, use [separate baselines](../selfhost/PLAN.md#checking-a-cost-baseline)
+when comparing builds from different optimizers.
 
 The [ownership query](../selfhost/PLAN.md#inspecting-ownership) shows
 what a line declares, where each value is borrowed or consumed, and

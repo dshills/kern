@@ -1,0 +1,145 @@
+// Baselines retain the class, declaration and snippet of each site.
+// Locations are only used when reporting the current program.
+module resolve
+import "ir"
+import "std/str"
+import "std/json"
+
+struct GateBaseline nocopy { release: bool; roots: Vec[GateRoot] }
+struct GateRoot nocopy { name: str.String; label: str.String; counts: Vec[usize]; entries: Vec[GateEntry] }
+struct GateEntry nocopy { kind: usize; function: str.String; text: str.String; file: usize; at: ir.Span }
+
+func new_gate_baseline() -> GateBaseline {
+    return GateBaseline { release: false, roots: Vec[GateRoot].new() }
+}
+
+func gate_entry(kind: usize, name: view[]u8, text: view[]u8) -> GateEntry {
+    return GateEntry { kind: kind, function: str.String.from(name), text: str.String.from(text), file: 0usize, at: zero[ir.Span]() }
+}
+
+func gate_root(name: view[]u8) -> GateRoot {
+    counts := Vec[usize].new()
+    counts.resize(IndirectSites + 1usize, 0usize)
+    return GateRoot { name: str.String.from(name), label: str.String.new(), counts: counts, entries: Vec[GateEntry].new() }
+}
+
+func gate_class(kind: usize) -> str.String {
+    if kind == ir.AllocationSites { return str.String.from("allocations") }
+    if kind == ir.BoundsSites { return str.String.from("bounds_checks") }
+    if kind == ir.CopySites { return str.String.from("copies") }
+    if kind == UnsafeSites { return str.String.from("unsafe_ops") }
+    if kind == ForeignSites { return str.String.from("foreign_calls") }
+    return str.String.from("indirect_calls")
+}
+
+func gate_label(counts: view[]usize) -> str.String {
+    if counts[IndirectSites] != 0usize { return str.String.from("unknown") }
+    if counts[ForeignSites] != 0usize || counts[UnsafeSites] != 0usize { return str.String.from("assumed-unsafe") }
+    return str.String.from("proven")
+}
+
+func gate_before(a: view[GateEntry], b: view[GateEntry]) -> bool {
+    if a.kind != b.kind { return a.kind < b.kind }
+    if !a.function.equals(b.function.as_view()) { return bytes_before(a.function.as_view(), b.function.as_view()) }
+    return bytes_before(a.text.as_view(), b.text.as_view())
+}
+
+// Sort indices stably, so matching duplicates consumes the earliest
+// current sites first and leaves the report itself in source order.
+impl GateRoot {
+    func ordered(view self) -> Vec[usize] {
+        ids := Vec[usize].new()
+        buf := Vec[usize].new()
+        n := self.entries.len()
+        for i in 0usize..n { ids.push(i) }
+        buf.resize(n, 0usize)
+        width := 1usize
+        while width < n {
+            start := 0usize
+            while start < n {
+                mid := start + width
+                if mid > n { mid = n }
+                end := mid + width
+                if end > n { end = n }
+                a := start
+                b := mid
+                for j in start..end {
+                    take_right := b < end && (a == mid || gate_before(self.entries.get(ids.as_view()[b]), self.entries.get(ids.as_view()[a])))
+                    with dst := buf.at(j) {
+                        if take_right { dst = ids.as_view()[b]; b = b + 1usize } else { dst = ids.as_view()[a]; a = a + 1usize }
+                    }
+                }
+                start = end
+            }
+            buf = replace(ids, take(buf))
+            width = width * 2usize
+        }
+        return ids
+    }
+}
+
+func gate_counts(counts: view[]usize, pretty: bool, human: bool, o: edit[str.String]) {
+    if !human { o.push(123u8) }
+    for kind in 1usize..len(counts) {
+        if kind != 1usize {
+            o.push(44u8)
+            if pretty || human { o.push(32u8) }
+        }
+        name := gate_class(kind)
+        if human { o.push_str(name.as_view()) } else { json.write_string(name.as_view(), o); o.push(58u8) }
+        if pretty || human { o.push(32u8) }
+        o.push_u64(u64(counts[kind]))
+    }
+    if !human { o.push(125u8) }
+}
+
+func gate_level(release: bool, o: edit[str.String]) {
+    if release { o.push_str("\"release\"") } else { o.push_str("\"debug\"") }
+}
+
+impl GateBaseline {
+    func marshal(view self) -> str.String {
+        ids := Vec[usize].new()
+        for i in 0usize..self.roots.len() {
+            ids.push(i)
+            j := i
+            while j > 0usize && bytes_before(self.roots.get(i).name.as_view(), self.roots.get(ids.as_view()[j - 1usize]).name.as_view()) {
+                swap_at(ids.as_edit(), j, j - 1usize)
+                j = j - 1usize
+            }
+        }
+        o := str.String.from("{\n  \"gate_version\": 1,\n  \"opt\": ")
+        gate_level(self.release, o)
+        o.push_str(",\n  \"roots\": [")
+        for i in 0usize..ids.len() {
+            if i != 0usize { o.push(44u8) }
+            with r := self.roots.get(ids.as_view()[i]) {
+                o.push_str("\n    {\n      \"name\": ")
+                json.write_string(r.name.as_view(), o)
+                o.push_str(",\n      \"label\": ")
+                json.write_string(r.label.as_view(), o)
+                o.push_str(",\n      \"counts\": ")
+                gate_counts(r.counts.as_view(), true, false, o)
+                o.push_str(",\n      \"entries\": [")
+                order := r.ordered()
+                for j in 0usize..order.len() {
+                    if j != 0usize { o.push(44u8) }
+                    with e := r.entries.get(order.as_view()[j]) {
+                        o.push_str("\n        {\"class\": ")
+                        reach_class(e.kind, o)
+                        o.push_str(", \"function\": ")
+                        json.write_string(e.function.as_view(), o)
+                        o.push_str(", \"text\": ")
+                        json.write_string(e.text.as_view(), o)
+                        o.push(125u8)
+                    }
+                }
+                if order.len() != 0usize { o.push_str("\n      ") }
+                o.push_str("]\n    }")
+            }
+        }
+        if ids.len() != 0usize { o.push_str("\n  ") }
+        o.push_str("]\n}\n")
+        return o
+    }
+}

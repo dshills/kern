@@ -75,6 +75,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `show-layout [--target=TRIPLE] [FILE...]` | List concrete struct and union sizes, alignments, field offsets and sizes. |
 | `show-effects [--target=TRIPLE] [FILE...]` | Report allocation, traps, spawning, unsafe operations and confidence for each function. Works without a main function. |
 | `show-reach --root=NAME... [--opt=LEVEL] [FILE...]` | List the declarations and source costs reachable from each live root. Requires schema 0.6. |
+| `gate [--baseline=PATH] [--human] [--update] [FILE...]` | Check a cost baseline or record one using `--update`, `--root=NAME` and `--opt=LEVEL`. |
 | `show-allocations [FILE...]` | Locate constructors and calls that can allocate. Show the payload size when known. |
 | `show-copies [--target=TRIPLE] [FILE...]` | Report aggregate loads and explicit deep copies with type, byte size and heap flag. |
 | `show-bounds-checks [FILE...]` | Locate bounds, overflow, generation and disjointness checks. Explain proofs and remaining bounds checks. |
@@ -197,7 +198,36 @@ bounds checks from the same optimized inventories as the other inspection
 commands. The [tests](../tests/selfhost_reach_test.go) compare membership
 and source obligations with Go, then check those three inventories against
 Kern at each optimization level. Different proofs and inlining decisions
-can change the reported sites. Use the Go driver for `kern gate`.
+can change the reported sites.
+
+### Checking a cost baseline
+
+Run `dist/bootstrap/kern-self gate --human examples/gate/gate.kern` to check
+the example's `kern.gate.json`. The [native driver](resolve/gate_driver.kern)
+uses the manifest directory by default, accepts an explicit `--baseline=PATH`
+and takes its arguments from the command line. It skips project test discovery
+and source budgets. Use a separate baseline when changing compilers so a
+different inliner or bounds proof cannot mask a change in the source.
+
+```sh
+compiler="$PWD/dist/bootstrap/kern-self"
+"$compiler" gate --baseline=dist/bootstrap/demo.gate.json --update --opt=release --root=gate.checksum examples/gate/gate.kern
+"$compiler" gate --baseline=dist/bootstrap/demo.gate.json examples/gate/gate.kern
+```
+
+Compare with the recorded roots and optimization level. Exit 2 reports
+each increase in root and class order. The [comparison](resolve/gate_compare.kern)
+pairs repeated expressions one at a time. It points to the first unmatched
+site, lists up to ten new sites and preserves the other spans in that file.
+A renamed or unreachable root fails the check.
+
+An update inherits omitted roots and the optimization level. A new file
+requires a root and defaults to debug. Providing both the roots and level
+allows replacement of a damaged baseline. The [reader](resolve/gate_read.kern)
+checks duplicate keys, structure, order, counts and labels. The writer
+sorts the entries and renames a fully written sibling over the old file.
+[Regression tests](../tests/selfhost_gate_test.go) cover all six classes,
+including a cost in a helper whose caller is itself inlined away.
 
 ### Inspecting layouts
 
@@ -1298,7 +1328,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · in progress | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. Compare the remaining control-flow and ownership cases. | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 

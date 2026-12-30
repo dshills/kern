@@ -40,6 +40,14 @@ printf '%s\n' '{"schema_version":"0.6","command":"check","files":["examples/test
 kern show-reach --root=app.main examples/testing/app.kern
 ```
 
+To track costs across edits, start with a fresh baseline in the example.
+The first command records the current costs. The second checks for increases.
+
+```sh
+kern gate --update --opt=release --root=app.main examples/testing/app.kern
+kern gate --human examples/testing/app.kern
+```
+
 The kit reports version `devel`. Its JSON `commit` and `go` fields are
 empty because the kit embeds neither a revision nor a Go runtime.
 
@@ -71,7 +79,7 @@ the working compiler and sources, run `scripts/selfhost-package.sh`.
 
 The native driver supports hosted `dev`, `format`, `apply-structured-edit`,
 `check`, `explain-ownership`, `show-layout`, `show-effects`, `show-reach`, `show-allocations`, `show-copies`,
-`show-bounds-checks`, `build`, `run` and `test`.
+`show-bounds-checks`, `gate`, `build`, `run` and `test`.
 The Go toolchain still provides additional commands, guided
 fuzzing, deterministic scheduling, the interpreter and freestanding targets. This kit is a development
 snapshot and does not replace the official distribution.

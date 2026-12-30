@@ -1,0 +1,367 @@
+// Validate object structure before interpreting a baseline. R6 gives
+// each kind of fault priority over all later kinds, even across roots.
+module resolve
+import "std/json"
+import "std/str"
+
+const BaseFile: usize = 0usize
+const BaseRoot: usize = 1usize
+const BaseCounts: usize = 2usize
+const BaseEntry: usize = 3usize
+
+func baseline_keys() -> Vec[Vec[str.String]] {
+    fields := Vec[Vec[str.String]].new()
+    for i in 0usize..4usize { fields.push(Vec[str.String].new()) }
+    fields.at(BaseFile).push(str.String.from("gate_version"))
+    fields.at(BaseFile).push(str.String.from("opt"))
+    fields.at(BaseFile).push(str.String.from("roots"))
+    fields.at(BaseRoot).push(str.String.from("name"))
+    fields.at(BaseRoot).push(str.String.from("label"))
+    fields.at(BaseRoot).push(str.String.from("counts"))
+    fields.at(BaseRoot).push(str.String.from("entries"))
+    for kind in 1usize..(IndirectSites + 1usize) { fields.at(BaseCounts).push(gate_class(kind)) }
+    fields.at(BaseEntry).push(str.String.from("class"))
+    fields.at(BaseEntry).push(str.String.from("function"))
+    fields.at(BaseEntry).push(str.String.from("text"))
+    return fields
+}
+
+func baseline_key(keys: view[Vec[str.String]], name: view[]u8) -> usize {
+    for i in 0usize..keys.len() { if keys.get(i).equals(name) { return i + 1usize } }
+    return 0usize
+}
+
+func baseline_index(path: view[]u8, i: usize) -> str.String {
+    p := str.String.from(path)
+    p.push(91u8)
+    p.push_u64(u64(i))
+    p.push(93u8)
+    return p
+}
+
+// Check every object, even inside an unknown or mistyped field. std/json
+// retains members in source order, including decoded duplicate keys.
+func unique_baseline_keys(v: view[json.Value], path: view[]u8, fault: edit[str.String]) -> bool {
+    match v {
+        Object(fields) => {
+            seen := NameTable.new()
+            for field in fields.as_view() {
+                if map_has(seen, field.key.as_view()) {
+                    fault.push_str(path)
+                    fault.push_str(" holds the key ")
+                    json.write_string(field.key.as_view(), fault)
+                    fault.push_str(" twice")
+                    return false
+                }
+                seen.insert(field.key.as_view(), 1usize)
+            }
+            for field in fields.as_view() {
+                match field.value { Object(m) => {}; Array(a) => {}; _ => continue }
+                p := str.String.new()
+                if !str.equal(path, "the file") { p.push_str(path); p.push(46u8) }
+                p.push_str(field.key.as_view())
+                if !unique_baseline_keys(field.value, p.as_view(), fault) { return false }
+            }
+        }
+        Array(items) => {
+            for i in 0usize..items.len() {
+                p := baseline_index(path, i)
+                if !unique_baseline_keys(items.get(i), p.as_view(), fault) { return false }
+            }
+        }
+        _ => {}
+    }
+    return true
+}
+
+func baseline_type(v: view[json.Value], shape: usize, key: view[]u8, path: view[]u8, fault: edit[str.String]) -> bool {
+    want := str.String.new()
+    if shape == BaseCounts || str.equal(key, "gate_version") {
+        match v {
+            Number(t) => { if shape == BaseFile { return true } }
+            _ => want.push_str("a number")
+        }
+        if want.len() == 0usize {
+            match json.as_i64(v) { Some(n) => { if n >= 0i64 { return true } }; None => {} }
+            want.push_str("a count")
+        }
+    } else if str.equal(key, "counts") {
+        match v { Object(m) => return true; _ => want.push_str("an object") }
+    } else if str.equal(key, "roots") || str.equal(key, "entries") {
+        match v {
+            Array(items) => {
+                for i in 0usize..items.len() {
+                    match items.get(i) {
+                        Object(m) => {}
+                        _ => {
+                            if shape == BaseRoot { fault.push_str(path); fault.push(46u8) }
+                            p := baseline_index(key, i)
+                            fault.push_str(p.as_view())
+                            fault.push_str(" is not an object")
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+            _ => want.push_str("an array")
+        }
+    } else {
+        match v { Text(s) => return true; _ => want.push_str("a string") }
+    }
+    fault.push_str(path)
+    fault.push_str(": ")
+    json.write_string(key, fault)
+    fault.push_str(" is not ")
+    fault.push_str(want.as_view())
+    return false
+}
+
+const BaseRequired: usize = 0usize
+const BaseAllowed: usize = 1usize
+const BaseTypes: usize = 2usize
+
+func baseline_shape(v: view[json.Value], shape: usize, path: view[]u8, fields: view[Vec[Vec[str.String]]], pass: usize, fault: edit[str.String]) -> bool {
+    match v {
+        Object(members) => {
+            if pass == BaseAllowed {
+                for m in members.as_view() {
+                    if baseline_key(fields.get(shape), m.key.as_view()) == 0usize {
+                        fault.push_str(path)
+                        fault.push_str(" holds the key ")
+                        json.write_string(m.key.as_view(), fault)
+                        fault.push_str(", which a baseline does not have")
+                        return false
+                    }
+                }
+            } else {
+                for key in fields.get(shape).as_view() {
+                    found := false
+                    for m in members.as_view() {
+                        if !m.key.equals(key.as_view()) { continue }
+                        if pass == BaseTypes && !baseline_type(m.value, shape, key.as_view(), path, fault) { return false }
+                        found = true
+                        break
+                    }
+                    if !found {
+                        fault.push_str(path)
+                        fault.push_str(" lacks the key ")
+                        json.write_string(key.as_view(), fault)
+                        return false
+                    }
+                }
+            }
+            // Visit nested objects in file order, regardless of key order.
+            if shape == BaseCounts || shape == BaseEntry { return true }
+            for m in members.as_view() {
+                p := str.String.new()
+                if shape == BaseRoot { p.push_str(path); p.push(46u8) }
+                p.push_str(m.key.as_view())
+                if shape == BaseRoot && m.key.equals("counts") {
+                    if !baseline_shape(m.value, BaseCounts, p.as_view(), fields, pass, fault) { return false }
+                } else if (shape == BaseFile && m.key.equals("roots")) || (shape == BaseRoot && m.key.equals("entries")) {
+                    child := BaseRoot
+                    if shape == BaseRoot { child = BaseEntry }
+                    match m.value {
+                        Array(items) => {
+                            for i in 0usize..items.len() {
+                                name := baseline_index(p.as_view(), i)
+                                if !baseline_shape(items.get(i), child, name.as_view(), fields, pass, fault) { return false }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {} // Non-objects are diagnosed by their parent in BaseTypes.
+    }
+    return true
+}
+
+func decode_baseline_root(v: view[json.Value], i: usize, classes: view[Vec[str.String]], base: edit[GateBaseline], fault: edit[str.String]) -> bool {
+    name := record_text(v, "name")
+    root := gate_root(name.as_view())
+    root.label = record_text(v, "label")
+    match v {
+        Object(fields) => {
+            for field in fields.as_view() {
+                match field.value {
+                    Object(counts) => {
+                        for count in counts.as_view() {
+                            kind := baseline_key(classes, count.key.as_view())
+                            match json.as_i64(count.value) {
+                                Some(n) => { with slot := root.counts.at(kind) { slot = usize(n) } }
+                                None => return false
+                            }
+                        }
+                    }
+                    Array(entries) => {
+                        for j in 0usize..entries.len() {
+                            with row := entries.get(j) {
+                                class := record_text(row, "class")
+                                kind := baseline_key(classes, class.as_view())
+                                if kind == 0usize {
+                                    rp := baseline_index("roots", i)
+                                    ep := baseline_index(".entries", j)
+                                    fault.push_str(rp.as_view())
+                                    fault.push_str(ep.as_view())
+                                    fault.push_str(": ")
+                                    json.write_string(class.as_view(), fault)
+                                    fault.push_str(" is not a class")
+                                    return false
+                                }
+                                function := record_text(row, "function")
+                                text := record_text(row, "text")
+                                root.entries.push(gate_entry(kind, function.as_view(), text.as_view()))
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => return false
+    }
+    base.roots.push(root)
+    return true
+}
+
+func baseline_consistent(roots: view[Vec[GateRoot]], fault: edit[str.String]) -> bool {
+    for i in 1usize..roots.len() {
+        if roots.get(i).name.equals(roots.get(i - 1usize).name.as_view()) {
+            fault.push_str("roots holds ")
+            json.write_string(roots.get(i).name.as_view(), fault)
+            fault.push_str(" twice")
+            return false
+        }
+        if bytes_before(roots.get(i).name.as_view(), roots.get(i - 1usize).name.as_view()) {
+            fault.push_str("roots is not sorted by name: ")
+            json.write_string(roots.get(i).name.as_view(), fault)
+            fault.push_str(" comes after ")
+            json.write_string(roots.get(i - 1usize).name.as_view(), fault)
+            return false
+        }
+    }
+    for i in 0usize..roots.len() {
+        with entries := roots.get(i).entries.as_view() {
+            for j in 1usize..len(entries) {
+                if gate_before(entries[j], entries[j - 1usize]) {
+                    rp := baseline_index("roots", i)
+                    fault.push_str(rp.as_view())
+                    fault.push_str(".entries is not sorted by class, function and text: entry ")
+                    fault.push_u64(u64(j))
+                    fault.push_str(" comes after entry ")
+                    fault.push_u64(u64(j - 1usize))
+                    return false
+                }
+            }
+        }
+    }
+    for i in 0usize..roots.len() {
+        with root := roots.get(i) {
+            counts := zero[[7]usize]()
+            for entry in root.entries.as_view() { counts[entry.kind] = counts[entry.kind] + 1usize }
+            for kind in 1usize..len(counts) {
+                if root.counts.as_view()[kind] != counts[kind] {
+                    rp := baseline_index("roots", i)
+                    fault.push_str(rp.as_view())
+                    fault.push_str(": counts disagree with entries")
+                    return false
+                }
+            }
+            label := gate_label(counts)
+            if !root.label.equals(label.as_view()) {
+                rp := baseline_index("roots", i)
+                fault.push_str(rp.as_view())
+                fault.push_str(": label is ")
+                json.write_string(root.label.as_view(), fault)
+                fault.push_str(", and its entries make it ")
+                json.write_string(label.as_view(), fault)
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func decode_baseline(v: view[json.Value], base: edit[GateBaseline], fault: edit[str.String]) -> bool {
+    match v { Object(m) => {}; _ => { fault.push_str("it is not one JSON object"); return false } }
+    if !unique_baseline_keys(v, "the file", fault) { return false }
+    fields := baseline_keys()
+    for pass in BaseRequired..(BaseTypes + 1usize) {
+        if !baseline_shape(v, BaseFile, "the file", fields, pass, fault) { return false }
+    }
+    level := record_text(v, "opt")
+    match v {
+        Object(members) => {
+            for m in members.as_view() {
+                match m.value {
+                    Number(version) => {
+                        if !version.equals("1") {
+                            fault.push_str("gate_version is ")
+                            fault.push_str(version.as_view())
+                            fault.push_str(", and this compiler reads 1")
+                            return false
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !level.equals("debug") && !level.equals("release") {
+                fault.push_str("opt is ")
+                json.write_string(level.as_view(), fault)
+                fault.push_str(", not \"debug\" or \"release\"")
+                return false
+            }
+            base.release = level.equals("release")
+            for m in members.as_view() {
+                match m.value {
+                    Array(roots) => {
+                        for i in 0usize..roots.len() {
+                            if !decode_baseline_root(roots.get(i), i, fields.get(BaseCounts), base, fault) { return false }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => return false
+    }
+    return baseline_consistent(base.roots, fault)
+}
+
+func parse_baseline(data: view[]u8, base: edit[GateBaseline], fault: edit[str.String]) -> bool {
+    match json.parse(data) {
+        Ok(v) => {
+            candidate := new_gate_baseline()
+            if !decode_baseline(v, candidate, fault) { return false }
+            base = candidate
+            return true
+        }
+        Err(e) => {
+            fault.push_str("it is not one JSON object")
+            match e {
+                Syntax(at) => {
+                    if at == len(data) {
+                        b := str.trim(data)
+                        if b.lo == b.hi || data[b.hi - 1usize] == 58u8 {
+                            fault.push_str(": EOF")
+                        } else {
+                            fault.push_str(": unexpected end of JSON input")
+                        }
+                    } else if at != 0usize {
+                        match json.parse(data[:at]) {
+                            Ok(first) => {
+                                match first { Object(m) => fault.push_str(": something follows the object"); _ => {} }
+                            }
+                            Err(other) => {}
+                        }
+                    }
+                }
+                TooDeep(at) => fault.push_str(": nesting too deep")
+            }
+            return false
+        }
+    }
+}

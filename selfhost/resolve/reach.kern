@@ -155,12 +155,8 @@ const ForeignSites: usize = 5usize
 const IndirectSites: usize = 6usize
 
 func reach_class(kind: usize, o: edit[str.String]) {
-    if kind == ir.AllocationSites { o.push_str("\"allocations\"") }
-    if kind == ir.BoundsSites { o.push_str("\"bounds_checks\"") }
-    if kind == ir.CopySites { o.push_str("\"copies\"") }
-    if kind == UnsafeSites { o.push_str("\"unsafe_ops\"") }
-    if kind == ForeignSites { o.push_str("\"foreign_calls\"") }
-    if kind == IndirectSites { o.push_str("\"indirect_calls\"") }
+    name := gate_class(kind)
+    json.write_string(name.as_view(), o)
 }
 
 func reach_facts(g: view[Graph], idx: view[Index], c: view[Typing], graph: view[ir.ReachGraph], program: view[ir.Program], libraries: view[]bool, paths: view[Vec[str.String]]) -> Vec[Vec[ir.CostSite]] {
@@ -201,7 +197,7 @@ func reach_facts(g: view[Graph], idx: view[Index], c: view[Typing], graph: view[
     return groups
 }
 
-func reach_entry(g: view[Graph], paths: view[Vec[str.String]], kind: usize, site: ir.CostSite, name: view[]u8, o: edit[str.String]) {
+func reach_entry(paths: view[Vec[str.String]], kind: usize, site: ir.CostSite, name: view[]u8, snippet: view[]u8, o: edit[str.String]) {
     o.push_str("{\"class\":")
     reach_class(kind, o)
     o.push_str(",\"loc\":{")
@@ -209,11 +205,7 @@ func reach_entry(g: view[Graph], paths: view[Vec[str.String]], kind: usize, site
     o.push_str("},\"function\":")
     json.write_string(name, o)
     o.push_str(",\"text\":")
-    snippet := str.String.new()
-    with src := g.files.get(site.File + 1usize).ast.source() {
-        budget_snippet(src[site.At.Start:site.At.End], snippet)
-    }
-    json.write_string(snippet.as_view(), o)
+    json.write_string(snippet, o)
     o.push_str(",\"label\":\"")
     if kind == IndirectSites || (kind == ir.AllocationSites && !site.Proof.Proven) { o.push_str("unknown") } else if kind == ForeignSites || kind == UnsafeSites {
         o.push_str("assumed-unsafe")
@@ -222,7 +214,7 @@ func reach_entry(g: view[Graph], paths: view[Vec[str.String]], kind: usize, site
 }
 
 impl ReachIndex {
-    func write_root(view self, g: view[Graph], paths: view[Vec[str.String]], id: usize, members: view[]bool, facts: view[Vec[Vec[ir.CostSite]]], o: edit[str.String]) {
+    func write_root(view self, g: view[Graph], paths: view[Vec[str.String]], id: usize, members: view[]bool, facts: view[Vec[Vec[ir.CostSite]]], o: edit[str.String], gating: bool, gate: edit[GateBaseline]) {
         extents := Vec[Vec[ReachFrame]].new()
         for i in 0usize..paths.len() { extents.push(Vec[ReachFrame].new()) }
         names := Vec[usize].new()
@@ -233,7 +225,7 @@ impl ReachIndex {
             if !members[i] || frame.decl == 0usize { continue }
             decl := frame.decl - 1usize
             extents.at(self.decls.get(decl).file - 1usize).push(frame)
-            if seen.as_view()[decl] { continue }
+            if gating || seen.as_view()[decl] { continue }
             with bit := seen.at(decl) { bit = true }
             j := names.len()
             names.push(decl)
@@ -244,8 +236,7 @@ impl ReachIndex {
                 j = j - 1usize
             }
         }
-        counts := Vec[usize].new()
-        counts.resize(facts.len(), 0usize)
+        root := gate_root(self.decls.get(id).name.as_view())
         entries := str.String.new()
         for kind in 1usize..facts.len() {
             previous := zero[ir.CostSite]()
@@ -256,23 +247,33 @@ impl ReachIndex {
                 if count != 0usize && site.File == previous.File && site.At == previous.At { continue }
                 for frame in extents.get(site.File).as_view() {
                     if frame.at.Start <= site.At.Start && site.At.Start < frame.at.End {
-                        if entries.len() != 0usize { entries.push(44u8) }
-                        reach_entry(g, paths, kind, site, self.decls.get(frame.decl - 1usize).name.as_view(), entries)
+                        snippet := str.String.new()
+                        with src := g.files.get(site.File + 1usize).ast.source() {
+                            budget_snippet(src[site.At.Start:site.At.End], snippet)
+                        }
+                        with name := self.decls.get(frame.decl - 1usize).name.as_view() {
+                            if gating {
+                                root.entries.push(GateEntry { kind: kind, function: str.String.from(name), text: replace(snippet, str.String.new()), file: site.File, at: site.At })
+                            } else {
+                                if entries.len() != 0usize { entries.push(44u8) }
+                                reach_entry(paths, kind, site, name, snippet.as_view(), entries)
+                            }
+                        }
                         count = count + 1usize
                         previous = site
                         break
                     }
                 }
             }
-            with n := counts.at(kind) { n = count }
+            with n := root.counts.at(kind) { n = count }
         }
+        root.label = gate_label(root.counts.as_view())
+        if gating { gate.roots.push(root); return }
         o.push_str("{\"name\":")
-        json.write_string(self.decls.get(id).name.as_view(), o)
-        o.push_str(",\"label\":\"")
-        if counts.as_view()[IndirectSites] != 0usize { o.push_str("unknown") } else if counts.as_view()[ForeignSites] != 0usize || counts.as_view()[UnsafeSites] != 0usize {
-            o.push_str("assumed-unsafe")
-        } else { o.push_str("proven") }
-        o.push_str("\",\"functions\":[")
+        json.write_string(root.name.as_view(), o)
+        o.push_str(",\"label\":")
+        json.write_string(root.label.as_view(), o)
+        o.push_str(",\"functions\":[")
         first := true
         prev := 0usize
         for decl in names.as_view() {
@@ -282,20 +283,15 @@ impl ReachIndex {
             first = false
             prev = decl
         }
-        o.push_str("],\"counts\":{")
-        for kind in 1usize..counts.len() {
-            if kind != 1usize { o.push(44u8) }
-            reach_class(kind, o)
-            o.push(58u8)
-            o.push_u64(u64(counts.as_view()[kind]))
-        }
-        o.push_str("},\"entries\":[")
+        o.push_str("],\"counts\":")
+        gate_counts(root.counts.as_view(), false, false, o)
+        o.push_str(",\"entries\":[")
         o.push_str(entries.as_view())
         o.push_str("]}")
     }
 }
 
-func reach_rows(g: view[Graph], idx: view[Index], c: edit[Typing], ctx: view[Lowering], program: edit[ir.Program], libraries: view[]bool, main_scope: usize, text: edit[str.String], errors: edit[Diagnostics]) {
+func reach_rows(g: view[Graph], idx: view[Index], c: edit[Typing], ctx: view[Lowering], program: edit[ir.Program], libraries: view[]bool, main_scope: usize, text: edit[str.String], errors: edit[Diagnostics], gating: bool, gate: edit[GateBaseline]) {
     index := c.reach_index(g, ctx)
     signatures := c.reach_signatures(ctx, program.Layouts.len())
     graph := program.reach_graph(signatures.as_view(), libraries)
@@ -317,7 +313,7 @@ func reach_rows(g: view[Graph], idx: view[Index], c: edit[Typing], ctx: view[Low
     for i in 0usize..roots.len() {
         id := roots.as_view()[i]
         members := graph.members(index.decls.get(id).instances.as_view())
-        if i != 0usize { text.push(44u8) }
-        index.write_root(g, paths, id, members.as_view(), facts, text)
+        if !gating && i != 0usize { text.push(44u8) }
+        index.write_root(g, paths, id, members.as_view(), facts, text, gating, gate)
     }
 }
