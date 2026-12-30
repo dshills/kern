@@ -1,0 +1,223 @@
+---
+import Icon from "./Icon.astro";
+const lessons = [
+  {
+    title: "Read a value",
+    help: "The function borrows the numbers for reading. Try adding xs[0usize] = 1u64 before the loop, then check the code.",
+    code: `module samples
+
+func total(xs: view[]u64) -> u64 {
+    sum := 0u64
+    for x in xs { sum = sum + x }
+    return sum
+}
+
+func main() -> i32 {
+    data := [7u64, 11u64, 24u64]
+    print_u64(total(data))
+    return 0i32
+}`,
+  },
+  {
+    title: "Change a value",
+    help: "The edit parameter allows the function to change its argument. Replace edit with view and check again.",
+    code: `module counters
+
+func increment(n: edit[u64]) {
+    n = n + 1u64
+}
+
+func main() -> i32 {
+    count := 41u64
+    increment(count)
+    print_u64(count)
+    return 0i32
+}`,
+  },
+  {
+    title: "Fix a type error",
+    help: "This one starts with a mistake. Check the code, read the diagnostic, then change 42u64 to 42i32.",
+    code: `module answer
+
+func answer() -> i32 {
+    return 42u64
+}
+
+func main() -> i32 {
+    return answer()
+}`,
+  },
+];
+---
+
+<section class="wrap split block" id="playground">
+  <div>
+    <p class="eyebrow">Playground</p>
+    <h2>
+      Read the code.
+      <br />
+      Ask the compiler.
+    </h2>
+    <p>
+      Edit a single file and check it with Kern’s type and ownership checker.
+      Your code stays in this browser.
+    </p>
+    <div class="lessons" role="group" aria-label="Code examples">
+      {lessons.map((l, i) => (
+        <button data-source={l.code} aria-pressed={i === 0}>
+          <span class="lesson-line">
+            <small>0{i + 1}</small>
+            {l.title}
+            <Icon name="arrow" />
+          </span>
+          <span class="help">{l.help}</span>
+        </button>
+      ))}
+    </div>
+    <a href="/docs/ai-coding/" class="more">
+      Iterate with a coding agent <Icon name="arrow" />
+    </a>
+  </div>
+  <div class="editor">
+    <div class="toolbar">
+      <span class="filename">
+        <img src="/kern-mark-dark.svg" width="17" height="17" alt="" />
+        main.kern
+      </span>
+      <button id="reset" title="Reset example" aria-label="Reset example">
+        <Icon name="reset" />
+      </button>
+      <button id="check">
+        <Icon name="check" />
+        Check code
+      </button>
+    </div>
+    <div class="input" dir="ltr">
+      <pre id="syntax" aria-hidden="true"></pre>
+      <textarea
+        aria-label="Kern source"
+        id="source"
+        spellcheck="false"
+        wrap="off"
+        autocapitalize="off"
+        autocomplete="off"
+        maxlength="16000"
+      >{lessons[0].code}</textarea>
+    </div>
+    <div class="reply" role="status" aria-live="polite">
+      <Icon name="terminal" />
+      <span id="feedback">Ready to check</span>
+    </div>
+  </div>
+</section>
+<script>
+  const source = document.querySelector<HTMLTextAreaElement>("#source")!;
+  const syntax = document.querySelector<HTMLElement>("#syntax")!;
+  const status = document.querySelector<HTMLElement>("#feedback")!;
+  const check = document.querySelector<HTMLButtonElement>("#check")!;
+  const lessons = document.querySelectorAll<HTMLButtonElement>("[data-source]");
+  let current = lessons[0];
+  const initial = "Ready to check";
+  function feedback(message: string, state = "") {
+    status.textContent = message;
+    status.parentElement!.dataset.state = state;
+  }
+  function highlight() {
+    syntax.replaceChildren();
+    const pattern =
+      /(\/\/[^\n]*|"(?:[^"\\]|\\.)*"|\b(?:module|func|return|for|in|if|else|while|struct|view|edit)\b|\b(?:u64|i32|bool|usize)\b|\b\d+\w*|\b\w+(?=\())/g;
+    for (const token of source.value.split(pattern)) {
+      const span = document.createElement("span");
+      span.textContent = token;
+      if (pattern.test(token)) {
+        span.className = token.startsWith("//")
+          ? "comment"
+          : /^(u64|i32|bool|usize)$/.test(token)
+            ? "type"
+            : /^[0-9"]/.test(token)
+              ? "literal"
+              : /^(module|func|return|for|in|if|else|while|struct|view|edit)$/.test(
+                    token,
+                  )
+                ? "keyword"
+                : "fn";
+        pattern.lastIndex = 0;
+      }
+      syntax.append(span);
+    }
+    syntax.append("\n");
+    syncScroll();
+  }
+  function syncScroll() {
+    syntax.scrollTop = source.scrollTop;
+    syntax.scrollLeft = source.scrollLeft;
+  }
+  source.onscroll = syncScroll;
+  let worker: Worker | undefined;
+  let timer: number | undefined;
+  function stop() {
+    clearTimeout(timer);
+    worker?.terminate();
+    worker = undefined;
+    check.disabled = false;
+  }
+  function reset() {
+    stop();
+    source.value = current.dataset.source!;
+    source.scrollTop = source.scrollLeft = 0;
+    highlight();
+    feedback(initial);
+  }
+  for (const button of lessons)
+    button.onclick = () => {
+      if (button === current) return;
+      current.setAttribute("aria-pressed", "false");
+      current = button;
+      current.setAttribute("aria-pressed", "true");
+      reset();
+    };
+  document.querySelector<HTMLButtonElement>("#reset")!.onclick = reset;
+  source.oninput = () => {
+    if (check.disabled) stop();
+    highlight();
+    feedback("Edited · check again");
+  };
+  source.onkeydown = (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") check.click();
+  };
+  check.onclick = () => {
+    check.disabled = true;
+    feedback("Checking…");
+    worker ??= new Worker("/worker.js");
+    function fail(message: string) {
+      stop();
+      feedback(message, "error");
+    }
+    worker.onerror = () => fail("Check failed. Retry or use the local CLI.");
+    timer = window.setTimeout(
+      () => fail("Check timed out. Try a shorter example."),
+      20000,
+    );
+    worker.onmessage = ({ data }) => {
+      clearTimeout(timer);
+      check.disabled = false;
+      if (data.error) return fail(data.error);
+      const diagnostics = data.diagnostics;
+      if (!diagnostics.length) feedback("Check passed · no diagnostics", "ok");
+      else
+        feedback(
+          diagnostics
+            .slice(0, 6)
+            .map(
+              (d: { line: number; code: string; message: string }) =>
+                "Line " + d.line + " · " + d.code + "\n" + d.message,
+            )
+            .join("\n\n"),
+          "error",
+        );
+    };
+    worker.postMessage(source.value);
+  };
+  highlight();
+  source.classList.add("enhanced");
+</script>
