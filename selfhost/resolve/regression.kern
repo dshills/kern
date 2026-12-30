@@ -127,17 +127,21 @@ func select_saved(cfg: view[Driver], tests: edit[Vec[TestSpec]], seen: edit[Vec[
     return str.String.from("missing property, update or remove its saved case")
 }
 
-func read_saved(cfg: view[Driver], tests: edit[Vec[TestSpec]], seen: edit[Vec[SavedKey]], file: view[]u8, path: view[]u8) -> Result[str.String, io.IoErr] {
+func read_saved(cfg: view[Driver], tests: edit[Vec[TestSpec]], seen: edit[Vec[SavedKey]], corpus: edit[str.String], file: view[]u8, path: view[]u8) -> Result[str.String, io.IoErr] {
     info := io.symlink_metadata(file)?
     match info.kind { RegularFile => {}; _ => return Ok(str.String.from("saved case must be a regular file")) }
     data := io.read_file(file)?
+    if cfg.affected {
+        dev_part(corpus, path)
+        dev_part(corpus, data.as_view())
+    }
     match json.parse(data.as_view()) {
         Err(e) => return Ok(str.String.from("expected one JSON object for the saved case"))
         Ok(v) => return Ok(select_saved(cfg, tests, seen, path, v))
     }
 }
 
-func load_saved(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]], errors: edit[Diagnostics]) -> Result[(), io.IoErr] {
+func load_saved(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]], corpus: edit[str.String], errors: edit[Diagnostics]) -> Result[(), io.IoErr] {
     dir := io.join(root, "kern.regressions")
     match io.symlink_metadata(dir.as_view()) {
         Err(e) => {
@@ -159,7 +163,7 @@ func load_saved(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]], e
         if !str.ends_with(name.as_view(), ".json") { continue }
         path := io.join("kern.regressions", name.as_view())
         file := io.join(dir.as_view(), name.as_view())
-        match read_saved(cfg, tests, seen, file.as_view(), path.as_view()) {
+        match read_saved(cfg, tests, seen, corpus, file.as_view(), path.as_view()) {
             Err(e) => errors.add(path.as_view(), 0usize, 0usize, "TEST_REGRESSION", "cannot read saved case")
             Ok(msg) => {
                 if msg.len() != 0usize { errors.add(path.as_view(), 0usize, 0usize, "TEST_REGRESSION", msg.as_view()) }

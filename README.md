@@ -429,6 +429,12 @@ executable and runs all four tests again. Edit a function between checks
 and the [native session](selfhost/PLAN.md#native-development-sessions)
 reports which bodies it checked. Use `dev --check-only` to watch for saves.
 
+For isolated tests, try `kern-self dev --affected --explain`. Edit a
+function and the next run shows which tests reached it and how. The
+session keeps previous failures in the run. If even one edit has no
+known test caller, it runs the whole filtered suite. Source edits still
+require a native rebuild.
+
 **Try a fix without touching the file.** The native compiler flags
 `v.lenn`, suggests replacing just `lenn` with `len` and can recheck its
 own [suggested edit](selfhost/PLAN.md#suggested-edits) in memory.
@@ -457,7 +463,7 @@ Try the [byte-packing property](examples/properties/bytes_test.kern).
 A passing run writes nothing to the project. On failure, `--capture` uses
 `shasum` to name a JSON file in `kern.regressions/`. Commit that file with
 the fix. Both compilers run the saved input before generating fresh cases.
-The shipping Go CLI still supplies the interpreter, affected-test selection,
+The shipping Go CLI still supplies the interpreter,
 incremental object builds, coverage-guided search and deterministic scheduling.
 
 Try compiling [kawk](examples/kawk/), an AWK interpreter written in Kern.

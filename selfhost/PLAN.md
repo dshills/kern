@@ -64,7 +64,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | Command | Behavior |
 | --- | --- |
 | `check [FILE...]` | Check names, types, ownership, test declarations and declared budgets. Report project files and diagnostics. |
-| `dev [--stdio \| --once] [--check-only \| --build -o PATH] [FILE...]` | Watch a project, run one cycle or accept commands on stdin. |
+| `dev [--stdio \| --once] [--check-only \| --build -o PATH] [--affected [--explain]] [FILE...]` | Watch a project, run one cycle or accept commands on stdin. |
 | `format [--human] [FILE...]` | Return formatted entry files as JSON, or print source with `--human`. Leaves files untouched. |
 | `apply-structured-edit` | Read one JSON request on stdin, apply all operations in memory and check the resulting project. |
 | `show-effects [--target=TRIPLE] [FILE...]` | Report allocation, traps, spawning, unsafe operations and confidence for each function. Works without a main function. |
@@ -241,9 +241,24 @@ whose bodies were reused. `rechecked` lists the remaining modules.
 `binary_reused` reports reuse of an in-memory executable after validating
 the sources, manifest, runtime and, for tests, the native test helper.
 The session always executes the requested tests or application again.
-Source edits currently rebuild the entire affected executable. The
-[Go driver](../docs/dev.md) also offers affected-test selection,
-incremental LLVM objects, previous-input retries and guided search.
+
+For isolated tests, use `dev --affected` or `dev --stdio --affected`.
+The [session](resolve/dev_selection.kern) compares bodies and initializers
+with the last completed test run. Interleaved checks never consume edits.
+The [selector](resolve/affected.kern) traces calls before inlining and
+follows callbacks, closures, worker functions, hooks, implicit cleanup
+and resolved reads of folded constants and thread-local globals. It
+keeps previous failures and tests that reach foreign code. The test
+binary retains its original ordinals.
+
+Add `--explain` for dependency paths and full-suite reasons. An unchanged
+request, a changed declaration or regression corpus, or any edit without
+a known caller runs the entire filtered suite. `omitted` counts tests
+excluded by the selector. Use the default full suite when tests depend
+on shared state or external data.
+
+Source edits still rebuild the entire executable. The [Go driver](../docs/dev.md)
+also offers incremental LLVM objects, previous-input retries and guided search.
 See the [measured check times](../docs/reports/dev.md#self-hosted-compiler-checks)
 for the compiler and stack projects.
 
@@ -1270,8 +1285,8 @@ KERN_FRONT="$PWD/dist/bootstrap/kern-self" KERN_DIFF_SEED=593 KERN_DIFF_PROGRAMS
   go test -count=1 ./tests -run '^TestSelfhostDifferential$'
 ```
 
-The Linux x86-64 run checked 1,627 signatures and 16,002 calls in the
-compiler project, including 163 generic calls, with no deferred expressions
+The Linux x86-64 run checked 1,640 signatures and 16,288 calls in the
+compiler project, including 165 generic calls, with no deferred expressions
 in either prelude mode. All 183 runtime fixtures reached zero deferred
 expressions in both modes, including the 180 single files and three
 multi-file projects. The regression test uses the execution harness's
@@ -1280,10 +1295,10 @@ The checker also accepted ten example projects with manifests and five
 multi-file import fixtures. The Go reference harness passed all 700 fixtures
 on each host, including 183 runtime, 281 negative and 19 adversarial cases.
 
-The self-hosting suite compared 760,326 tokens on lexically valid inputs.
-Both parsers accepted 889 of 891 files, rejected the same two and matched
-every accepted tree and span. All 4,483 diagnostic comparisons passed,
-including 3,556 seeded mutations. All 65 compiler tests passed through the
+The self-hosting suite compared 764,504 tokens on lexically valid inputs.
+Both parsers accepted 891 of 893 files, rejected the same two and matched
+every accepted tree and span. All 4,493 diagnostic comparisons passed,
+including 3,564 seeded mutations. All 65 compiler tests passed through the
 reference test runner and the stage 3 native test driver on Linux and
 macOS. The native test programs finished with zero live allocations.
 The [JSON comparison](../tests/selfhost_json_test.go) matched the reference's
@@ -1294,7 +1309,7 @@ matched on all 668 programs in each mode. Debug accepted 505 and rejected
 
 The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
 ten example projects, 183 runtime fixtures and five C fixtures. On both
-hosts, all 11,106 debug summaries matched Go. In release, all 10,025 common
+hosts, all 11,133 debug summaries matched Go. In release, all 10,051 common
 functions matched, with identical inventories in 49 of 199 projects.
 
 On both hosts [clean recovery](../scripts/selfhost-recovery.sh) rebuilt
@@ -1304,7 +1319,7 @@ broken update the installed binary remained byte-identical and ran
 the effects report, capability example, C round trip and stack tests. In a separate Linux run, changing the emitter
 in a temporary copy produced different LLVM from the older seed. Stages 2
 and 3 still agreed and both binaries matched.
-On Linux, an AddressSanitizer build emitted its own LLVM with 474,299 allocations
+On Linux, an AddressSanitizer build emitted its own LLVM with 481,409 allocations
 and zero live bytes at exit, and passed the 65 native tests with both
 prelude modes. A separate sanitized run covered 20 runtime fixtures and
 six memory checks, including a 257-variant union. A further 29 sanitized

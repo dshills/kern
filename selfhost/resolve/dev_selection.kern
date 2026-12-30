@@ -1,0 +1,162 @@
+// A check can occur between any two test requests. Compare against the
+// last completed suite, independently of the parser and executable caches.
+module resolve
+import "syntax"
+import "std/json"
+import "std/str"
+
+struct TestBaseline nocopy {
+    context: str.String; bodies: Vec[str.String]; corpus: str.String; failed: Vec[str.String]
+}
+
+func new_baseline() -> TestBaseline {
+    return TestBaseline { context: str.String.new(), bodies: Vec[str.String].new(),
+        corpus: str.String.new(), failed: Vec[str.String].new() }
+}
+
+impl Unit {
+    func dev_name(view self, body: DevBody) -> str.String {
+        name := str.String.from(self.ast.module_name())
+        name.push(46u8)
+        if body.owner != 0usize {
+            name.push_str(self.ast.spelling(self.ast.child(body.owner, 2usize)))
+            name.push(46u8)
+        }
+        if self.ast.kind(body.node) == syntax.N_DESTRUCTOR { name.push_str("destructor") } else { name.push_str(self.ast.spelling(body.node)) }
+        return name
+    }
+}
+
+impl TestBaseline {
+    // Frame every gap, including trailing bytes and file boundaries. A
+    // declaration change invalidates the whole comparison, even if all
+    // body bytes match. Keep current AST references only for this cycle.
+    func compare(view self, c: edit[DevCycle], config: view[]u8, runtime: view[]u8) {
+        dev_part(c.next.context, c.root.as_view())
+        dev_part(c.next.context, config)
+        dev_part(c.next.context, runtime)
+        for file in 0usize..c.graph.files.len() {
+            with f := c.graph.files.get(file) {
+                dev_part(c.next.context, f.path.as_view())
+                spans := Vec[DevBody].new()
+                if !f.standard && !f.spans(f.ast.declarations(), 0usize, true, spans) {
+                    c.next.context.clear()
+                    break
+                }
+                c.next.context.push_u64(u64(spans.len()))
+                c.next.context.push(59u8)
+                pos := 0usize
+                for body in spans.as_view() {
+                    if body.start < pos || body.end < body.start || body.end > len(f.ast.source()) {
+                        c.next.context.clear()
+                        break
+                    }
+                    dev_part(c.next.context, f.ast.source()[pos:body.start])
+                    kind := f.ast.kind(body.node)
+                    c.next.context.push_u64(u64(kind))
+                    c.next.context.push(59u8)
+                    i := c.next.bodies.len()
+                    data := str.String.from(f.ast.source()[body.start:body.end])
+                    if i < self.bodies.len() && !self.bodies.get(i).equals(data.as_view()) {
+                        c.graph.edits.push(Ref { file: file, node: body.node })
+                        if kind == syntax.N_CONST || kind == syntax.N_GLOBAL {
+                            c.initializers.push(f.dev_name(body))
+                        } else { c.names.push(f.dev_name(body)) }
+                    }
+                    c.next.bodies.push(data)
+                    pos = body.end
+                }
+                if c.next.context.len() == 0usize { break }
+                dev_part(c.next.context, f.ast.source()[pos:])
+            }
+        }
+        if self.context.len() == 0usize || !self.context.equals(c.next.context.as_view()) || self.bodies.len() != c.next.bodies.len() {
+            c.graph.edits.clear()
+            c.names.clear()
+            c.initializers.clear()
+        } else if c.graph.edits.len() == 0usize {
+            c.mode = str.String.from("unchanged")
+        } else { c.mode = str.String.from("unknown_callers") }
+    }
+
+    func select_tests(view self, c: edit[DevCycle], cfg: view[Driver], tests: edit[Vec[TestSpec]]) {
+        total := tests.len()
+        if self.context.len() != 0usize && !self.corpus.equals(c.next.corpus.as_view()) {
+            c.mode = str.String.from("corpus_changed")
+        } else if c.graph.edits.len() != 0usize {
+            if total <= 1usize { c.mode = str.String.from("single_test") } else if tests.get(0usize).reason.ready {
+                c.mode = str.String.from("affected")
+                kept := 0usize
+                for i in 0usize..total {
+                    with test := tests.at(i) {
+                        if test.reason.kind.len() == 0usize {
+                            for name in self.failed.as_view() {
+                                if name.equals(test.name.as_view()) { test.reason.kind.push_str("previous_failure"); break }
+                            }
+                        }
+                    }
+                    if tests.get(i).reason.kind.len() == 0usize { continue }
+                    if i != kept { swap_at(tests.as_edit(), i, kept) }
+                    kept = kept + 1usize
+                }
+                while tests.len() > kept {
+                    match tests.pop() { Some(t) => drop(t); None => break }
+                }
+            }
+        }
+        c.selection_report(cfg, tests, total - tests.len())
+    }
+}
+
+impl DevCycle {
+    func selection_report(edit self, cfg: view[Driver], tests: view[Vec[TestSpec]], omitted: usize) {
+        if omitted != 0usize {
+            if cfg.machine { self.extra.push_str(",\"omitted\":") }
+            self.extra.push_u64(u64(omitted))
+            if !cfg.machine { self.extra.push_str(" omitted by --affected\n") }
+        }
+        if cfg.machine && self.initializers.len() != 0usize {
+            self.extra.push_str(",\"initializers\":")
+            dev_strings(self.initializers, self.extra)
+        }
+        if !cfg.explain { return }
+        if cfg.machine {
+            self.extra.push_str(",\"selection\":{\"mode\":")
+            json.write_string(self.mode.as_view(), self.extra)
+        } else {
+            self.extra.push_str("selection ")
+            self.extra.push_str(self.mode.as_view())
+            self.extra.push(10u8)
+        }
+        if self.mode.equals("affected") {
+            if cfg.machine { self.extra.push_str(",\"reasons\":{") }
+            for i in 0usize..tests.len() {
+                with t := tests.get(i) {
+                    if cfg.machine {
+                        if i != 0usize { self.extra.push(44u8) }
+                        json.write_string(t.name.as_view(), self.extra)
+                        self.extra.push_str(":{\"reason\":")
+                        json.write_string(t.reason.kind.as_view(), self.extra)
+                        if t.reason.path.len() != 0usize {
+                            self.extra.push_str(",\"path\":")
+                            dev_strings(t.reason.path, self.extra)
+                        }
+                        if t.reason.hook.len() != 0usize {
+                            self.extra.push_str(",\"hook\":")
+                            json.write_string(t.reason.hook.as_view(), self.extra)
+                        }
+                        self.extra.push(125u8)
+                    } else {
+                        self.extra.push_str(t.name.as_view())
+                        self.extra.push_str(" · ")
+                        self.extra.push_str(t.reason.kind.as_view())
+                        for step in t.reason.path.as_view() { self.extra.push_str(" -> "); self.extra.push_str(step.as_view()) }
+                        self.extra.push(10u8)
+                    }
+                }
+            }
+            if cfg.machine { self.extra.push(125u8) }
+        }
+        if cfg.machine { self.extra.push(125u8) }
+    }
+}

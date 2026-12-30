@@ -1,8 +1,12 @@
 # The Kern edit loop
 
 This guide describes the Go driver. The [Kern-built driver](../selfhost/PLAN.md#native-development-sessions)
-also supports watch mode, `--once` and `--stdio`. It runs native programs
-and tests with Clang and has different reuse and selection behavior.
+also supports watch mode, `--once` and `--stdio`. Both drivers accept
+`--affected --explain` in persistent test sessions. The native driver
+uses Clang and still rebuilds the executable after source edits. Its
+selector [can save time on test execution](reports/dev.md#native-test-selection).
+It measures changes since the last completed test run, so intermediate
+`check` commands preserve them.
 
 Build the driver from this checkout and start it in a project directory.
 

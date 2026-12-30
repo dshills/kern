@@ -83,9 +83,11 @@ impl DevCycle {
         regressions := 0usize
         for i in 0usize..tests.len() {
             with test := tests.get(i) {
+                passed := counts.passed
                 before := counts.failed + counts.timeout + counts.mismatch
                 row := str.String.new()
                 write_test(cfg, test, rows.get(i), counts, row)
+                if cfg.affected && passed == counts.passed { self.next.failed.push(str.String.from(test.name.as_view())) }
                 if counts.failed + counts.timeout + counts.mismatch != before {
                     self.status = 1i32
                     if cfg.machine && failures.len() != 0usize { failures.push(44u8) }

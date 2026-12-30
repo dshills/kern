@@ -12,12 +12,14 @@ struct DevSession nocopy {
     failed: Vec[TestSpec]; failure_root: str.String
     seq: u64; opt: usize; valid: bool; last: Vec[Option[Unit]]
     config: str.String; runtime: str.String; binary: Vec[u8]
+    baseline: TestBaseline
     watch: str.String; pending: str.String
 }
 
 struct DevCycle nocopy {
     action: str.String; started: time.Instant; root: str.String; manifest_data: str.String
     graph: Graph; errors: Diagnostics; names: Vec[str.String]; modules: usize; rechecked: Vec[str.String]
+    next: TestBaseline; mode: str.String; initializers: Vec[str.String]
     extra: str.String; status: i32; cached: bool
 }
 
@@ -25,7 +27,7 @@ func new_dev(opt: usize) -> DevSession {
     return DevSession { input: str.String.new(), args: Vec[str.String].new(),
         failed: Vec[TestSpec].new(), failure_root: str.String.new(), seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
         config: str.String.new(), runtime: str.String.new(), binary: Vec[u8].new(),
-        watch: str.String.new(), pending: str.String.new() }
+        baseline: new_baseline(), watch: str.String.new(), pending: str.String.new() }
 }
 
 func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
@@ -181,6 +183,7 @@ impl DevSession {
         g.snapshot = watch
         c := DevCycle { action: str.String.from(action), started: started, root: root_dir(cwd, first.as_view()),
             graph: g, manifest_data: str.String.new(), errors: new_diagnostics(), names: Vec[str.String].new(),
+            next: new_baseline(), mode: str.String.new(), initializers: Vec[str.String].new(),
             modules: 0usize, rechecked: Vec[str.String].new(), extra: str.String.new(), status: 0i32, cached: false }
         c.read_project(cfg, self.opt)
         if watch {

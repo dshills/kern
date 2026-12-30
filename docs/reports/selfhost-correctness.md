@@ -95,8 +95,8 @@ accepted it. Agreement alone would have missed the bug.
   500 generated cases across the two property examples per host.
 - The [effects tests](../../tests/selfhost_effects_test.go) compare the
   compiler, 183 runtime programs, five C fixtures and ten example projects
-  on both hosts. Debug matched all 11,106 summaries. In release, the
-  inliners kept 10,912 functions in Kern and 10,061 in Go. All 10,025
+  on both hosts. Debug matched all 11,133 summaries. In release, the
+  inliners kept 10,939 functions in Kern and 10,087 in Go. All 10,051
   shared names matched on every field. Only 49 projects had identical
   release inventories. Separate expectations cover recursive calls,
   indirect and foreign calls, output initialization and nested cleanup.
@@ -149,7 +149,7 @@ accepted it. Agreement alone would have missed the bug.
   fixture files stayed unchanged.
 - The [formatter and edit tests](../../tests/selfhost_edit_test.go) compare
   native results to Go on both hosts. In ordinary source mode the formatters
-  accepted 880 of 891 files and rejected the same 11. All 880 formatted
+  accepted 882 of 893 files and rejected the same 11. All 882 formatted
   outputs matched byte for byte and stayed unchanged on a second pass.
   The parser comparison separately allows bodyless library declarations.
   Edit tests include cross-module renames, shadowing, Unicode boundaries,
@@ -166,6 +166,17 @@ accepted it. Agreement alone would have missed the bug.
   Changing the test helper or runtime header forced a new link. Both
   unpacked kits passed a six-request session covering checks, tests,
   running and building. The resulting program printed `12`.
+- The [native selection tests](../../tests/selfhost_affected_test.go)
+  exercise edits between checks, callbacks in release mode, closures,
+  threads, two generic specializations, methods, hooks, destructors,
+  foreign calls, folded constants, globals and saved regressions.
+  On both hosts, eight successive requests against the stack example
+  matched the Go driver on selection mode, reasons, edited function,
+  omissions and verdict counts. Editing `Len` ran one of four tests.
+  Editing either `Push` or `Pop` ran three. An unchanged request ran all four.
+  The check watcher passed 25 repetitions on each host, including an
+  empty file followed by a repair. Each save uses an atomic rename so
+  the test controls exactly which snapshots the watcher can observe.
 - The compiler’s own 65 tests matched Go in order, name, location,
   expectation and verdict on Linux and macOS. With timings removed and
   only native configurations selected, the complete reports matched Go
@@ -198,7 +209,7 @@ accepted it. Agreement alone would have missed the bug.
 - On Linux, AddressSanitizer ran the parallel driver on 40 IR tests in
   debug and release with eight workers. An earlier ThreadSanitizer run
   covered 37 IR tests in debug. Both drivers reported zero live allocations.
-  The sanitized compiler reported its own effects with 353,859 allocations,
+  The sanitized compiler reported its own effects with 358,850 allocations,
   zero live bytes and byte-identical output to the ordinary build.
 - Linux sent concurrent trap core dumps to Apport. One of 13 supervised
   cases timed out after 10 seconds. With core dumps disabled in just the
@@ -371,6 +382,7 @@ accepted it. Agreement alone would have missed the bug.
   after the suggested edits work. Seeds 785 through 816 added 320 per
   host after native formatting and edit application. Seeds 817 through
   848 added 320 per host after adding native development sessions.
+  Seeds 849 through 880 added 320 per host after native test selection.
 - On both macOS arm64 and Linux x86-64, all three stages emitted identical
   LLVM on the same host. Stage 2 and stage 3 binaries matched on each
   host. The compiler ran 65 native tests with zero live allocations.

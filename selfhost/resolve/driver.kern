@@ -9,7 +9,7 @@ const DEBUG_BUILD: usize = 1usize
 const RELEASE_BUILD: usize = 2usize
 
 struct Driver nocopy {
-    dev: bool; stdio: bool; once: bool; destination: str.String
+    dev: bool; stdio: bool; once: bool; affected: bool; explain: bool; destination: str.String
     cases: usize; seed: Option[u64]; capture: bool; replay: bool; tape: Vec[u64]
     machine: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
     filter: TestFilter; flag_error: str.String; target: str.String
@@ -31,7 +31,7 @@ func new_driver(cmd: view[]u8) -> Driver {
     if str.equal(cmd, "emit-llvm") || str.equal(cmd, "build") || str.equal(cmd, "run") { emit = EMIT_LLVM }
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
     dev := str.equal(cmd, "dev")
-    return Driver { dev: dev, destination: str.String.new(), stdio: false, once: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
+    return Driver { dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
         machine: DriverCommand(cmd) && !dev, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
         run: str.equal(cmd, "run"), test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
@@ -49,6 +49,10 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
         with arg := value.as_view() {
             if cfg.dev && str.equal(arg, "--stdio") {
                 cfg.stdio = true
+            } else if cfg.dev && str.equal(arg, "--affected") {
+                cfg.affected = true
+            } else if cfg.dev && str.equal(arg, "--explain") {
+                cfg.explain = true
             } else if cfg.dev && str.equal(arg, "--once") {
                 cfg.once = true
             } else if cfg.dev && str.equal(arg, "--build") {
@@ -156,6 +160,14 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
     }
     if cfg.dev {
         if cfg.stdio { cfg.machine = true }
+        if cfg.explain && !cfg.affected {
+            cfg.flag_error = str.String.from("--explain requires --affected")
+            return false
+        }
+        if cfg.affected && (cfg.once || cfg.check || cfg.build) {
+            cfg.flag_error = str.String.from("--affected requires a persistent test session")
+            return false
+        }
         if cfg.stdio && (cfg.once || cfg.check || cfg.build) {
             cfg.flag_error = str.String.from("--stdio takes its action from stdin")
             return false

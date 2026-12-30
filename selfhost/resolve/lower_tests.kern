@@ -5,6 +5,7 @@ import "std/str"
 import "std/regex"
 
 struct TestSpec nocopy {
+    reason: SelectionReason
     property: Property
     decl: Ref; name: str.String; file: str.String; start: usize; end: usize; expected: usize; ordinal: usize
 }
@@ -187,7 +188,7 @@ func discover_tests(g: view[Graph], checking: bool, tests: edit[Vec[TestSpec]], 
             name.push_str(f.ast.spelling(n))
             if !filter.accepts(name.as_view(), scratch) { continue }
             ordinal := tests.len()
-            tests.push(TestSpec { property: property, decl: Ref { file: file, node: n }, ordinal: ordinal, name: name,
+            tests.push(TestSpec { reason: new_reason(), property: property, decl: Ref { file: file, node: n }, ordinal: ordinal, name: name,
                 file: str.String.from(f.path.as_view()), start: f.ast.start(n), end: f.ast.end(n), expected: outcome })
         }
     }

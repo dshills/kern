@@ -9,7 +9,7 @@ func ir_span(f: view[Unit], n: usize) -> ir.Span {
     return ir.Span { Start: f.ast.start(n), End: f.ast.end(n) }
 }
 
-func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: view[Vec[TestSpec]], errors: edit[Diagnostics]) {
+func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics]) {
     if c.deferred != 0usize {
         errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types")
         return
@@ -104,6 +104,10 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
     if !program.lower_outputs() {
         errors.add("", 0usize, 0usize, "IR_INVALID", "output cleanup failed validation")
         return
+    }
+    // Trace the original calls before release inlining removes them.
+    if emit == EMIT_TESTS && g.edits.len() != 0usize && tests.len() > 1usize {
+        affected_tests(g, idx, c, ctx, program, tests)
     }
     if g.release || (costs != NoCosts && ctx.budgets.len() != 0usize) {
         libraries := Vec[bool].new()
