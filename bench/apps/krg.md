@@ -87,3 +87,8 @@ count. The raw files include a fresh ripgrep run for every comparison.
 2. [ASCII case folding](krg-phases/2-ascii.json) reduced the case-insensitive
    median from 84.93 to 15.63 ms. Rust took 13.15 ms. The filter tests eight
    candidate positions together and verifies each possible match bytewise.
+3. [Parallel traversal](krg-phases/3-walk.json) reduced the listing median
+   from 25.28 to 12.26 ms. With eight workers the literal and regex searches
+   took 21.30 and 20.89 ms, versus 23.60 and 23.81 ms for Rust. The serial
+   searches remained slower than Rust. This phase shares directory jobs
+   and file jobs on the same bounded queue.

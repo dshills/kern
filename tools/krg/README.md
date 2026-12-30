@@ -67,12 +67,15 @@ file errors.
 - A NUL byte stops a recursive search of that file. With an explicit file or
   `--binary`, the normal line display reports a binary match. Previously
   streamed output can still appear. Use `-a` to treat all bytes as text.
-- Normal directory searches dispatch paths over a bounded queue to workers,
-  each with a 64 KiB read buffer and private regex scratch space. A partial
-  line can span any number of reads. A single case-sensitive literal can skip
-  whole groups of lines. Parallel output preserves complete lines, with no
-  guarantee of file order. Use `--sort path` for deterministic traversal.
-  Headings, context, quiet mode and JSON use serial scanning.
+- Workers share a bounded queue of directories and files. If the queue fills,
+  the worker handles the next item itself. Each branch inherits its parent's
+  ignore rules and symlink ancestry. Parallel output preserves complete lines.
+  For deterministic file order, including with `--files`, use `--sort path`.
+  Line searches with headings, context, quiet mode or JSON run serially.
+- Each worker has a 64 KiB read buffer and private regex scratch space. A
+  partial line can span any number of reads. For a single pattern with a
+  required literal prefix, the scanner can skip groups of lines. This works
+  with ASCII case folding too. The matcher verifies each candidate line.
 - `--json` emits begin, match, context, end and summary events. Line numbers
   and text-mode columns start at 1. JSON byte offsets start at 0 and submatch
   ends are exclusive. Invalid UTF-8 is carried as base64 in a `bytes` field

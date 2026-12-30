@@ -5,7 +5,8 @@ import "std/regex"
 
 // A basename rule tests only the last component. A path rule stores the
 // offset after its declaring directory in the canonical absolute path.
-// The walker pushes local rules on entry and removes them on return.
+// Each directory inherits immutable compiled rules from its parent.
+// Only the stack of references and symlink ancestry are branch-local.
 const vcs: u8 = 1u8
 const ignore_file: u8 = 2u8
 const rg_ignore: u8 = 3u8
@@ -21,8 +22,7 @@ struct Rule {
 }
 struct Filters {
     parents: Vec[str.String]
-    rules: Vec[Rule]
-    scratch: regex.Scratch
+    rules: Vec[Shared[Rule]]
     positive: bool
     typed: bool
 }
@@ -93,7 +93,7 @@ func add_rule(set: edit[Filters], src: view[]u8, source: u8, start: usize, inclu
     body := glob_regex(src[lo:hi])
     match regex.compile(body.as_view()) {
         Ok(re) => {
-            set.rules.push(Rule { re: re, source: source, start: start, basename: base, directory: dir, accept: accept })
+            set.rules.push(Shared[Rule].new(Rule { re: re, source: source, start: start, basename: base, directory: dir, accept: accept }))
             if source == command_glob && accept { set.positive = true }
             if source == file_type && accept { set.typed = true }
             return true
@@ -108,25 +108,27 @@ func applies(rule: view[Rule], sc: edit[regex.Scratch], full: view[]u8, name: vi
     return rule.re.is_match(sc, full[rule.start:len(full)])
 }
 
-func allowed(set: edit[Filters], full: view[]u8, name: view[]u8, dir: bool, hidden: bool) -> bool {
+func allowed(set: view[Filters], sc: edit[regex.Scratch], full: view[]u8, name: view[]u8, dir: bool, hidden: bool) -> bool {
     active := 0u8
     visible := hidden || name[0usize] != 46u8
     typed := !set.typed
     glob := !set.positive
-    for rule in set.rules.as_view() {
-        if rule.directory && !dir { continue }
-        if rule.source == file_type && dir { continue }
-        if rule.source < file_type && rule.source < active { continue }
-        if !applies(rule, set.scratch, full, name) { continue }
-        if rule.source == command_glob {
-            if !dir { glob = rule.accept }
-            active = command_glob
-            visible = rule.accept
-        } else if rule.source == file_type {
-            typed = rule.accept
-        } else {
-            active = rule.source
-            visible = rule.accept
+    for item in set.rules.as_view() {
+        with rule := item.get() {
+            if rule.directory && !dir { continue }
+            if rule.source == file_type && dir { continue }
+            if rule.source < file_type && rule.source < active { continue }
+            if !applies(rule, sc, full, name) { continue }
+            if rule.source == command_glob {
+                if !dir { glob = rule.accept }
+                active = command_glob
+                visible = rule.accept
+            } else if rule.source == file_type {
+                typed = rule.accept
+            } else {
+                active = rule.source
+                visible = rule.accept
+            }
         }
     }
     return visible && (dir || ((active == command_glob || typed) && glob))
@@ -192,7 +194,35 @@ func ancestors(set: edit[Filters], dir: view[]u8, f: Flags) {
     local_rules(set, dir[:i], f)
 }
 
-func descend(dir: view[]u8, full: view[]u8, level: usize, set: edit[Filters], f: Flags, report: view[Mutex[Report]], emit: closure(view[]u8)) {
+func branch(set: view[Filters]) -> Filters {
+    parents := Vec[str.String].new()
+    for p in set.parents.as_view() { parents.push(p.clone()) }
+    rules := Vec[Shared[Rule]].new()
+    for rule in set.rules.as_view() { rules.push(rule.clone()) }
+    return Filters { parents: parents, rules: rules, positive: set.positive, typed: set.typed }
+}
+
+// Stat each entry once. Ignore devices and pipes during traversal.
+func entry_kind(path: view[]u8, f: Flags, report: view[Mutex[Report]]) -> Option[io.FileKind] {
+    match io.symlink_metadata(path) {
+        Err(e) => { failure(report, f, path, "cannot stat "); return None }
+        Ok(m) => {
+            match m.kind {
+                Symlink => {
+                    if !f.follow { return None }
+                    match io.kind_of(path) {
+                        Ok(target) => return Some(target)
+                        Err(e) => { failure(report, f, path, "cannot follow "); return None }
+                    }
+                }
+                _ => return Some(m.kind)
+            }
+        }
+    }
+}
+
+func descend(dir: view[]u8, full: view[]u8, level: usize, set: edit[Filters], work: view[Work], local: edit[Local], q: view[Query], report: view[Mutex[Report]]) {
+    f := q.flags
     if level >= f.depth { return }
     if f.follow {
         // Track only ancestors, so distinct aliases to the same subtree
@@ -211,7 +241,6 @@ func descend(dir: view[]u8, full: view[]u8, level: usize, set: edit[Filters], f:
             }
         }
     }
-    saved := set.rules.len()
     local_rules(set, full, f)
     match io.list_dir(full) {
         Err(e) => failure(report, f, full, "cannot list ")
@@ -220,60 +249,55 @@ func descend(dir: view[]u8, full: view[]u8, level: usize, set: edit[Filters], f:
                 if stopped(report, f.quiet) { break }
                 with name := entry.as_view() {
                     absolute := io.join(full, name)
-                    match io.symlink_metadata(absolute.as_view()) {
-                        Err(e) => failure(report, f, absolute.as_view(), "cannot stat ")
-                        Ok(m) => {
-                            kind := m.kind
-                            match m.kind {
-                                Symlink => {
-                                    if !f.follow { continue }
-                                    match io.kind_of(absolute.as_view()) {
-                                        Ok(target) => kind = target
-                                        Err(e) => { failure(report, f, absolute.as_view(), "cannot follow "); continue }
-                                    }
-                                }
-                                _ => { }
-                            }
-                            sub := false
+                    sub := false
+                    match entry_kind(absolute.as_view(), f, report) {
+                        None => continue
+                        Some(kind) => {
                             match kind {
                                 Directory => sub = true
                                 RegularFile => { }
                                 _ => continue
                             }
-                            if !allowed(set, absolute.as_view(), name, sub, f.hidden) { continue }
-                            path := io.join(dir, name)
-                            if sub {
-                                descend(path.as_view(), absolute.as_view(), level + 1usize, set, f, report, emit)
-                            } else { emit(path.as_view()) }
                         }
+                    }
+                    if sub && level + 1usize >= f.depth { continue }
+                    if !allowed(set, local.filters, absolute.as_view(), name, sub, f.hidden) { continue }
+                    path := io.join(dir, name)
+                    if sub {
+                        dispatch(Walk(path, absolute, level + 1usize, branch(set)), work, local, q, report)
+                    } else {
+                        drop(absolute)
+                        if f.mode == files && !f.quiet {
+                            path_field(local.names, path.as_view(), f, 10u8)
+                            if local.names.len() >= 65536usize || f.line_buffered { flush_names(local, report) }
+                            drop(path)
+                        } else { dispatch(Search(path), work, local, q, report) }
                     }
                 }
             }
         }
     }
-    if f.follow { prior := set.parents.pop() }
-    while set.rules.len() > saved { removed := set.rules.pop() }
 }
 
-func traverse(path: view[]u8, opts: view[Args], report: view[Mutex[Report]], implicit: bool, emit: closure(view[]u8)) {
+func tree(path: view[]u8, opts: view[Args], q: view[Query], report: view[Mutex[Report]], implicit: bool) {
     f := opts.flags
-    set := Filters { parents: Vec[str.String].new(), rules: Vec[Rule].new(), scratch: regex.Scratch.new(), positive: false, typed: false }
+    set := Filters { parents: Vec[str.String].new(), rules: Vec[Shared[Rule]].new(), positive: false, typed: false }
     match io.canonicalize(path) {
-        Err(e) => failure(report, f, path, "cannot resolve ")
+        Err(e) => { failure(report, f, path, "cannot resolve "); return }
         Ok(full) => {
-            start := after_dir(full.as_view())
+            offset := after_dir(full.as_view())
             for pattern in opts.globs.as_view() {
-                if !add_rule(set, pattern.as_view(), command_glob, start, true) {
+                if !add_rule(set, pattern.as_view(), command_glob, offset, true) {
                     failure(report, f, pattern.as_view(), "invalid glob: ")
                     return
                 }
             }
-            for pattern in opts.types.as_view() { valid := add_rule(set, pattern.as_view(), file_type, start, true) }
-            for pattern in opts.excludes.as_view() { valid := add_rule(set, pattern.as_view(), file_type, start, false) }
+            for pattern in opts.types.as_view() { valid := add_rule(set, pattern.as_view(), file_type, offset, true) }
+            for pattern in opts.excludes.as_view() { valid := add_rule(set, pattern.as_view(), file_type, offset, false) }
             if f.parents && !f.no_ignore { ancestors(set, full.as_view(), f) }
-            if implicit {
-                descend("", full.as_view(), 0usize, set, f, report, emit)
-            } else { descend(path, full.as_view(), 0usize, set, f, report, emit) }
+            dir := Vec[u8].new()
+            if !implicit { dir.extend(path) }
+            start_walk(Walk(dir, full, 0usize, set), q, report)
         }
     }
 }

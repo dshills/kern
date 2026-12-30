@@ -57,10 +57,10 @@ def check(binary, root):
     expect("-o -c hit sample", b"4\n")
     expect("-v -c hit sample", b"6\n")
     expect("--files-without-match hit sample empty", b"empty\n")
-    expect("--files -t go", b"src/main.go\nsrc/sub/test1.go\n")
-    expect("--files -g 'src/**/test?.{c,go}'", b"src/sub/test1.go\nsrc/sub/test2.c\n")
-    expect("--files -g '*.tmp'", b"keep.tmp\nother/debug.tmp\n")
-    expect("--files -g '*.log' -0", b"other/x.log\0")
+    expect("--sort path --files -t go", b"src/main.go\nsrc/sub/test1.go\n")
+    expect("--sort path --files -g 'src/**/test?.{c,go}'", b"src/sub/test1.go\nsrc/sub/test2.c\n")
+    expect("--sort path --files -g '*.tmp'", b"keep.tmp\nother/debug.tmp\n")
+    expect("--sort path --files -g '*.log' -0", b"other/x.log\0")
     expect("-F -- '-x'", b"a-x\n", data=b"a-x\nz\n")
     expect("-n '^x' -", b"2:x\r\n", data=b"y\r\nx\r\n")
     expect("-in -o '([a-z]+)=(\\d+)' -r '$2:$1'", b"1:20:A\n1:40:B\n", data=b"A=20 B=40")
@@ -129,7 +129,49 @@ def check(binary, root):
         assert sorted(serial[1].splitlines()) == sorted(parallel[1].splitlines())
     finally:
         shutil.rmtree(many)
+    check_walk(binary, root)
     print("Passed native CLI, JSON, traversal and worker checks")
+
+
+def check_walk(binary, root):
+    # More sibling directories than queue slots. Each directory has distinct
+    # rules and an inherited anchored rule that must survive handoff.
+    tree = root / "branches"
+    tree.mkdir()
+    try:
+        (tree / ".ignore").write_text("*/sub/skip.txt\n")
+        expected = []
+        for i in range(96):
+            branch = tree / str(i)
+            sub = branch / "sub"
+            sub.mkdir(parents=True)
+            (branch / ".rgignore").write_text(f"/sub/{i % 2}.txt\n")
+            for name in ("skip", "0", "1"):
+                (sub / f"{name}.txt").write_text("match\n")
+            expected.append(f"branches/{i}/sub/{1 - i % 2}.txt".encode())
+        for n in (1, 2, 8):
+            code, out, err = run(binary, root, [f"-j{n}", "--files", "-0", "branches"])
+            assert code == 0 and not err and out.endswith(b"\0")
+            assert sorted(out[:-1].split(b"\0")) == sorted(expected)
+            code, out, err = run(binary, root, [f"-j{n}", "match", "branches"])
+            assert code == 0 and not err
+            assert sorted(out.splitlines()) == sorted(p + b":match" for p in expected)
+        ordered = run(binary, root, ["--sort", "path", "-j8", "--files", "branches"])
+        assert ordered == run(binary, root, ["-j1", "--files", "branches"])
+        assert run(binary, root, ["-j8", "--files", "-d2", "branches"]) == (1, b"", b"")
+
+        # Aliases are independent visits. Only a link back up the active
+        # ancestry is a loop, even after transferring work to another thread.
+        (tree / "alias").symlink_to("0", target_is_directory=True)
+        code, out, err = run(binary, root, ["-j8", "-L", "--files", "branches"])
+        assert code == 0 and not err
+        assert sorted(out.splitlines()) == sorted(expected + [b"branches/alias/sub/1.txt"])
+        (tree / "1/sub/loop").symlink_to("../..", target_is_directory=True)
+        code, out, err = run(binary, root, ["-j8", "-L", "--files", "branches"])
+        assert code == 2 and b"symlink loop" in err
+        assert sorted(out.splitlines()) == sorted(expected + [b"branches/alias/sub/1.txt"])
+    finally:
+        shutil.rmtree(tree)
 
 
 def compare(binary, root):

@@ -46,22 +46,22 @@ func test_smart_case_and_words() {
 }
 
 func test_anchored_globs() {
+    sc := regex.Scratch.new()
     rules := Filters {
         parents: Vec[str.String].new(),
-        rules: Vec[Rule].new(),
-        scratch: regex.Scratch.new(),
+        rules: Vec[Shared[Rule]].new(),
         positive: false,
         typed: false,
     }
     expect(add_rule(rules, "/out/", vcs, 6usize, false))
-    expect(!allowed(rules, "/root/out", "out", true, false))
-    expect(allowed(rules, "/root/out", "out", false, false))
-    expect(allowed(rules, "/root/sub/out", "out", true, false))
+    expect(!allowed(rules, sc, "/root/out", "out", true, false))
+    expect(allowed(rules, sc, "/root/out", "out", false, false))
+    expect(allowed(rules, sc, "/root/sub/out", "out", true, false))
     expect(add_rule(rules, "**/test?.{go,c}", ignore_file, 6usize, false))
-    expect(!allowed(rules, "/root/test1.go", "test1.go", false, false))
-    expect(!allowed(rules, "/root/sub/a/test2.c", "test2.c", false, false))
+    expect(!allowed(rules, sc, "/root/test1.go", "test1.go", false, false))
+    expect(!allowed(rules, sc, "/root/sub/a/test2.c", "test2.c", false, false))
     expect(add_rule(rules, "!test2.c", ignore_file, 6usize, false))
-    expect(allowed(rules, "/root/sub/a/test2.c", "test2.c", false, false))
+    expect(allowed(rules, sc, "/root/sub/a/test2.c", "test2.c", false, false))
 }
 
 func test_bytes_have_lossless_json() {

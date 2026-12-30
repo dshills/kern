@@ -44,49 +44,96 @@ func visit(path: view[]u8, q: view[Query], r: view[Mutex[Report]], sc: edit[rege
     }
 }
 
-func worker(queue: view[sync.Channel[Vec[u8]]], q: view[Query], r: view[Mutex[Report]]) -> u64 {
-    sc := regex.Scratch.new()
-    buf := buffer()
+// A single bounded queue shares both broad trees and flat directories.
+// Count work before publishing it. A worker must never block sending to
+// the pool it belongs to, so a full queue returns the job for local work.
+union Job { Walk(Vec[u8], Vec[u8], usize, Filters); Search(Vec[u8]) }
+struct Work {
+    queue: sync.Channel[Job]
+    pending: sync.WaitGroup
+}
+struct Local {
+    parallel: bool
+    filters: regex.Scratch
+    search: regex.Scratch
+    buf: Vec[u8]
+    names: str.String
+}
+
+func local_state(parallel: bool) -> Local {
+    return Local { parallel: parallel, filters: regex.Scratch.new(), search: regex.Scratch.new(), buf: buffer(), names: str.String.new() }
+}
+
+func submit(work: view[Work], job: own Job) -> Option[Job] {
+    work.pending.add(1u32)
+    match work.queue.try_send(job) {
+        Ok(u) => return None
+        Err(item) => { work.pending.done(); return Some(item) }
+    }
+}
+
+// Group names per worker to avoid taking the output lock for every entry.
+func flush_names(local: edit[Local], r: view[Mutex[Report]]) {
+    if local.names.len() == 0usize { return }
+    with status := r.lock() { status.found = true }
+    ok := send(r, local.names.as_view(), false, false)
+    local.names.clear()
+}
+
+func execute(item: own Job, work: view[Work], local: edit[Local], q: view[Query], r: view[Mutex[Report]]) {
+    match item {
+        Walk(path, full, level, set) => {
+            descend(path.as_view(), full.as_view(), level, set, work, local, q, r)
+        }
+        Search(path) => visit(path.as_view(), q, r, local.search, local.buf.as_edit(), false)
+    }
+}
+
+func dispatch(job: own Job, work: view[Work], local: edit[Local], q: view[Query], r: view[Mutex[Report]]) {
+    if local.parallel {
+        match submit(work, job) {
+            Some(item) => execute(item, work, local, q, r)
+            None => { }
+        }
+    } else { execute(job, work, local, q, r) }
+}
+
+func worker(work: view[Work], q: view[Query], r: view[Mutex[Report]]) -> u64 {
+    local := local_state(true)
     while true {
-        match queue.recv() {
-            Some(path) => {
-                if !stopped(r, q.flags.quiet) { visit(path.as_view(), q, r, sc, buf.as_edit(), false) }
+        match work.queue.recv() {
+            Some(item) => {
+                if !stopped(r, q.flags.quiet) { execute(item, work, local, q, r) } else { drop(item) }
+                work.pending.done()
             }
             None => break
         }
     }
+    flush_names(local, r)
     return 0u64
 }
 
-func enqueue(queue: view[sync.Channel[Vec[u8]]], path: view[]u8) {
-    name := Vec[u8].new()
-    name.extend(path)
-    match queue.send(name) {
-        Ok(u) => { }
-        Err(v) => { }
-    }
-}
-
-func tree(path: view[]u8, opts: view[Args], q: view[Query], r: view[Mutex[Report]], implicit: bool) {
-    queue := sync.Channel[Vec[u8]].new(64usize)
+func start_walk(job: own Job, q: view[Query], r: view[Mutex[Report]]) {
+    work := Work { queue: sync.Channel[Job].new(64usize), pending: sync.WaitGroup.new() }
     workers := Vec[Join[u64]].new()
+    f := q.flags
     with scope := thread.scope() {
-        if q.flags.jobs > 1usize && q.flags.mode != files && !q.flags.heading && q.flags.before == 0usize && q.flags.after == 0usize {
-            for j in 0usize..q.flags.jobs {
-                match scope.spawn(worker, queue, q, r) {
+        if f.jobs > 1usize && (f.mode == files || (!f.heading && f.before == 0usize && f.after == 0usize)) {
+            for j in 0usize..f.jobs {
+                match scope.spawn(worker, work, q, r) {
                     Ok(handle) => workers.push(handle)
                     Err(e) => break
                 }
             }
         }
-        if workers.len() > 0usize {
-            traverse(path, opts, r, implicit, |name| enqueue(queue, name))
-        } else {
-            sc := regex.Scratch.new()
-            buf := buffer()
-            traverse(path, opts, r, implicit, |name| visit(name, q, r, sc, buf.as_edit(), false))
-        }
-        queue.close()
+        // Without workers, descend synchronously. Otherwise the first
+        // send is to an empty queue. Tasks may add children only before
+        // calling done, so zero pending means the entire walk is over.
+        local := local_state(workers.len() > 0usize)
+        dispatch(job, work, local, q, r)
+        flush_names(local, r)
+        work.pending.wait()
+        work.queue.close()
         while true {
             match workers.pop() {
                 Some(handle) => { done := handle.get() }
