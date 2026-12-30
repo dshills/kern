@@ -192,7 +192,7 @@ func (e *emitter) emitHostedEntry(mod *ir.Module) {
 	if ret == "void" {
 		fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  call %s %s()%s\n  ret i32 0\n}\n", e.attrRef(), thunkMarker, retOrVoid(ret), fnSym(mod.Entry), thunkCall)
 	} else if len(entry.Rets) == 1 && resolve.IsInteger(entry.Rets[0]) {
-		_, signed := intBits(entry.Rets[0])
+		_, signed := e.intBits(entry.Rets[0])
 		op := widenOp(ret, signed)
 		if op == "" {
 			fmt.Fprintf(&e.sb, "define internal i32 @kern.entry()%s%s {\nentry:\n  %%r = call i32 %s()%s\n  ret i32 %%r\n}\n", e.attrRef(), thunkMarker, fnSym(mod.Entry), thunkCall)
@@ -214,6 +214,13 @@ func (e *emitter) emitHostedEntry(mod *ir.Module) {
 func (e *emitter) fnAttrs() string {
 	if e.opts.Wasm {
 		// A leaf must not use bytes below the pointer the prologue checks.
+		// A wasm32 frame near 4 GiB can wrap all the way back into the
+		// legal stack range. With at most 1 GiB of usable stack, capping
+		// the final machine frame below 2 GiB makes every wrap detectable.
+		// The Wasm driver promotes LLVM's frame-size warning to an error.
+		if e.layout().PtrSize() == 4 {
+			return ` noredzone "warn-stack-size"="2147483647"`
+		}
 		return " noredzone"
 	}
 	attrs := ""
@@ -449,14 +456,21 @@ func (fe *fnEmit) v(x *ir.Value) string {
 const largeThreshold = 128
 
 // isLarge reports whether values of t are kept in memory.
-func isLarge(t resolve.Type) bool {
+func (e *emitter) isLarge(t resolve.Type) bool {
 	switch x := t.(type) {
 	case *resolve.Array, *resolve.Tuple:
-		return layout.Of(t).Size > largeThreshold
+		return e.layout().Of(t).Size > largeThreshold
 	case *resolve.Named:
-		return !layout.Opaque(x) && layout.Of(t).Size > largeThreshold
+		return !layout.Opaque(x) && e.layout().Of(t).Size > largeThreshold
 	}
 	return false
+}
+
+// transfer declares the LLVM bulk-memory intrinsic with a target-width count.
+func (e *emitter) transfer(op string) string {
+	name := "llvm." + op + ".p0.p0." + e.word()
+	e.declare(name, "void (ptr, ptr, "+e.word()+", i1)")
+	return name
 }
 
 // copyTo copies size bytes between places.
@@ -464,8 +478,7 @@ func (fe *fnEmit) copyTo(dst, src string, size int) {
 	if size == 0 {
 		return
 	}
-	fe.e.declare("llvm.memcpy.p0.p0.i64", "void (ptr, ptr, i64, i1)")
-	fe.emit("call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %s, i64 %d, i1 false)", dst, src, size)
+	fe.emit("call void @%s(ptr %s, ptr %s, %s %d, i1 false)", fe.e.transfer("memcpy"), dst, src, fe.e.word(), size)
 }
 
 // zeroTo clears size bytes at a place.
@@ -473,14 +486,16 @@ func (fe *fnEmit) zeroTo(dst string, size int) {
 	if size == 0 {
 		return
 	}
-	fe.e.declare("llvm.memset.p0.i64", "void (ptr, i8, i64, i1)")
-	fe.emit("call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 %d, i1 false)", dst, size)
+	word := fe.e.word()
+	name := "llvm.memset.p0." + word
+	fe.e.declare(name, "void (ptr, i8, "+word+", i1)")
+	fe.emit("call void @%s(ptr %s, i8 0, %s %d, i1 false)", name, dst, word, size)
 }
 
 // loadLarge gives dst a private copy of the aggregate at ptr.
 func (fe *fnEmit) loadLarge(dst *ir.Value, ptr string) {
 	a := fe.alloca(fe.e.mty(dst.Type))
-	fe.copyTo(a, ptr, layout.Of(dst.Type).Size)
+	fe.copyTo(a, ptr, fe.e.layout().Of(dst.Type).Size)
 	fe.addrs[dst] = a
 }
 
@@ -488,11 +503,11 @@ func (fe *fnEmit) loadLarge(dst *ir.Value, ptr string) {
 // memory and by a register store otherwise.
 func (fe *fnEmit) storeValue(src *ir.Value, ptr string) {
 	if a, ok := fe.addrs[src]; ok {
-		fe.copyTo(ptr, a, layout.Of(src.Type).Size)
+		fe.copyTo(ptr, a, fe.e.layout().Of(src.Type).Size)
 		return
 	}
-	if isLarge(src.Type) && fe.vals[src] == "zeroinitializer" {
-		fe.zeroTo(ptr, layout.Of(src.Type).Size)
+	if fe.e.isLarge(src.Type) && fe.vals[src] == "zeroinitializer" {
+		fe.zeroTo(ptr, fe.e.layout().Of(src.Type).Size)
 		return
 	}
 	fe.storeTo(src.Type, fe.v(src), ptr)
@@ -555,7 +570,7 @@ func (e *emitter) paramType(p *ir.Local) string {
 // itself or the type accessed (parameters record the latter).
 func (e *emitter) accessLty(t resolve.Type) string {
 	if seq, _ := accessInfo(t); seq {
-		return "{ ptr, i64 }"
+		return e.seqTy()
 	}
 	return "ptr"
 }
@@ -645,9 +660,9 @@ func (e *emitter) symOf(f *ir.Func) string {
 // pointer parameter of type t, or "" when t is zero-sized or saturated.
 // Alignment is deliberately omitted because an unsafe caller may pass an
 // access to a field inside a packed struct (docs/reports/perf-review.md §4.6).
-func derefAttr(t resolve.Type) string {
-	sz := layout.Of(t).Size
-	if sz <= 0 || sz >= layout.MaxSize {
+func (e *emitter) derefAttr(t resolve.Type) string {
+	sz := e.layout().Of(t).Size
+	if sz <= 0 || sz >= e.layout().MaxSize() {
 		return ""
 	}
 	return fmt.Sprintf(" nonnull dereferenceable(%d)", sz)
@@ -672,22 +687,22 @@ func (e *emitter) paramDecls(f *ir.Func, p *ir.Local, i int) []string {
 			}
 		}
 		if seq {
-			return []string{fmt.Sprintf("ptr%s %%p%d.p", attrs, i), fmt.Sprintf("i64 %%p%d.n", i)}
+			return []string{fmt.Sprintf("ptr%s %%p%d.p", attrs, i), fmt.Sprintf("%s %%p%d.n", e.word(), i)}
 		}
 		if !cABI(f) {
-			attrs += derefAttr(elem)
+			attrs += e.derefAttr(elem)
 		}
 		return []string{fmt.Sprintf("ptr%s %%p%d", attrs, i)}
 	case ast.ConvOut:
 		attrs := " noalias"
 		if !cABI(f) {
-			attrs += derefAttr(p.Type)
+			attrs += e.derefAttr(p.Type)
 		}
 		return []string{fmt.Sprintf("ptr%s %%p%d", attrs, i)}
 	}
-	if !cABI(f) && isLarge(p.Type) {
+	if !cABI(f) && e.isLarge(p.Type) {
 		// the caller's copy, read once into this function's slot
-		return []string{fmt.Sprintf("ptr noalias readonly%s %%p%d", derefAttr(p.Type), i)}
+		return []string{fmt.Sprintf("ptr noalias readonly%s %%p%d", e.derefAttr(p.Type), i)}
 	}
 	t := e.lty(p.Type)
 	if t == "i1" && f.Extern != "" {
@@ -709,17 +724,17 @@ func (e *emitter) paramDecls(f *ir.Func, p *ir.Local, i int) []string {
 
 // retInMemory reports whether a function's results are returned through a
 // pointer the caller passes: one result, of a large type.
-func retInMemory(rets []resolve.Type) bool {
-	return len(rets) == 1 && isLarge(rets[0])
+func (e *emitter) retInMemory(rets []resolve.Type) bool {
+	return len(rets) == 1 && e.isLarge(rets[0])
 }
 
 // isAggRet reports whether a function returns a non-empty by-value LLVM
 // aggregate (struct, union, array, slice/sequence access, closure, or tuple).
-func isAggRet(f *ir.Func, rt string) bool {
+func (e *emitter) isAggRet(f *ir.Func, rt string) bool {
 	if rt == "void" || rt == "{}" {
 		return false
 	}
-	if len(f.Rets) == 1 && layout.Of(f.Rets[0]).Size == 0 {
+	if len(f.Rets) == 1 && e.layout().Of(f.Rets[0]).Size == 0 {
 		return false
 	}
 	return strings.HasPrefix(rt, "%") || strings.HasPrefix(rt, "{") || strings.HasPrefix(rt, "[")
@@ -745,7 +760,7 @@ const retSlot = "%ret.out"
 func cABI(f *ir.Func) bool { return f != nil && f.Extern != "" }
 
 func (e *emitter) retType(f *ir.Func) string {
-	if !cABI(f) && retInMemory(f.Rets) {
+	if !cABI(f) && e.retInMemory(f.Rets) {
 		return "void"
 	}
 	return e.retTypeOf(f.Rets)
@@ -778,7 +793,7 @@ func (e *emitter) function(f *ir.Func) {
 	for _, b := range f.Blocks {
 		fe.labels[b] = fmt.Sprintf("bb%d", b.ID)
 	}
-	if rt := e.retType(f); e.opts.Release && isAggRet(f, rt) && countRets(f) > 1 {
+	if rt := e.retType(f); e.opts.Release && e.isAggRet(f, rt) && countRets(f) > 1 {
 		// Merge multiple aggregate returns through one entry-block slot and a
 		// single exit block: LLVM's SROA splits the slot into scalar PHIs so
 		// inlining into callers never introduces an unsplit aggregate PHI
@@ -787,8 +802,8 @@ func (e *emitter) function(f *ir.Func) {
 		fmt.Fprintf(&fe.allocas, "  %%ret.slot = alloca %s\n", rt)
 	}
 	var ps []string
-	if !cABI(f) && retInMemory(f.Rets) {
-		ps = append(ps, fmt.Sprintf("ptr noalias%s %s", derefAttr(f.Rets[0]), retSlot)) // where the result is written
+	if !cABI(f) && e.retInMemory(f.Rets) {
+		ps = append(ps, fmt.Sprintf("ptr noalias%s %s", e.derefAttr(f.Rets[0]), retSlot)) // where the result is written
 	}
 	if f.Closure {
 		ps = append(ps, "ptr %env") // the captures, stored by MakeClosure
@@ -824,7 +839,7 @@ func (e *emitter) function(f *ir.Func) {
 			// a captured access arrives through the environment
 			fmt.Fprintf(&fe.pstores, "  %%p%d.env = getelementptr %s, ptr %%env, i32 0, i32 %d\n  %%p%d = load %s, ptr %%p%d.env\n", i, e.envType(f), i, i, pt, i)
 			if fe.ssa.paramAddr[p] == "" {
-				if isZeroSize(p.Type) {
+				if e.isZeroSize(p.Type) {
 					continue
 				}
 				fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
@@ -832,12 +847,12 @@ func (e *emitter) function(f *ir.Func) {
 			continue
 		}
 		if p.Conv == ast.ConvOut || p.Conv == ast.ConvView || p.Conv == ast.ConvEdit {
-			if pt == "{ ptr, i64 }" {
+			if pt == e.seqTy() {
 				// a sequence access arrives as two scalars
-				fmt.Fprintf(&fe.pstores, "  %%p%d.a = insertvalue { ptr, i64 } undef, ptr %%p%d.p, 0\n  %%p%d = insertvalue { ptr, i64 } %%p%d.a, i64 %%p%d.n, 1\n", i, i, i, i, i)
+				fmt.Fprintf(&fe.pstores, "  %%p%d.a = insertvalue %s undef, ptr %%p%d.p, 0\n  %%p%d = insertvalue %s %%p%d.a, %s %%p%d.n, 1\n", i, pt, i, i, pt, i, e.word(), i)
 			}
 			if fe.ssa.paramAddr[p] == "" {
-				if isZeroSize(p.Type) {
+				if e.isZeroSize(p.Type) {
 					continue
 				}
 				fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
@@ -851,13 +866,12 @@ func (e *emitter) function(f *ir.Func) {
 			fmt.Fprintf(&fe.pstores, "  %%pz%d = zext i1 %%p%d to i8\n  store i8 %%pz%d, ptr %s\n", i, i, i, fe.local(p))
 			continue
 		}
-		if !cABI(f) && isLarge(p.Type) {
+		if !cABI(f) && e.isLarge(p.Type) {
 			// passed in memory: copied from the caller's storage
-			e.declare("llvm.memcpy.p0.p0.i64", "void (ptr, ptr, i64, i1)")
-			fmt.Fprintf(&fe.pstores, "  call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %%p%d, i64 %d, i1 false)\n", fe.local(p), i, layout.Of(p.Type).Size)
+			fmt.Fprintf(&fe.pstores, "  call void @%s(ptr %s, ptr %%p%d, %s %d, i1 false)\n", e.transfer("memcpy"), fe.local(p), i, e.word(), e.layout().Of(p.Type).Size)
 			continue
 		}
-		if isZeroSize(p.Type) {
+		if e.isZeroSize(p.Type) {
 			continue
 		}
 		fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
@@ -1180,8 +1194,8 @@ func (e *emitter) libraryThunk(f *ir.Func) string {
 	}
 	e.glue[name] = true
 	var ps, args []string
-	if retInMemory(f.Rets) {
-		retDecl := fmt.Sprintf("ptr noalias%s %s", derefAttr(f.Rets[0]), retSlot)
+	if e.retInMemory(f.Rets) {
+		retDecl := fmt.Sprintf("ptr noalias%s %s", e.derefAttr(f.Rets[0]), retSlot)
 		ps = append(ps, retDecl)
 		args = append(args, retDecl)
 	}
@@ -1209,9 +1223,9 @@ func (e *emitter) libraryThunk(f *ir.Func) string {
 // and calls the function by C's, so that a call through the value is the
 // same whatever it holds.
 func (e *emitter) externThunk(f *ir.Func) string {
-	inMemory := retInMemory(f.Rets)
+	inMemory := e.retInMemory(f.Rets)
 	for _, p := range f.Params {
-		inMemory = inMemory || isLarge(p.Type)
+		inMemory = inMemory || e.isLarge(p.Type)
 	}
 	if !inMemory {
 		return "@" + bareName(f.Name)
@@ -1224,13 +1238,13 @@ func (e *emitter) externThunk(f *ir.Func) string {
 	e.glue[name] = true
 	var ps, args []string
 	var b strings.Builder
-	if retInMemory(f.Rets) {
-		ps = append(ps, fmt.Sprintf("ptr noalias%s %s", derefAttr(f.Rets[0]), retSlot))
+	if e.retInMemory(f.Rets) {
+		ps = append(ps, fmt.Sprintf("ptr noalias%s %s", e.derefAttr(f.Rets[0]), retSlot))
 	}
 	for i, p := range f.Params {
 		t := e.lty(p.Type)
-		if isLarge(p.Type) {
-			ps = append(ps, fmt.Sprintf("ptr noalias readonly%s %%p%d", derefAttr(p.Type), i))
+		if e.isLarge(p.Type) {
+			ps = append(ps, fmt.Sprintf("ptr noalias readonly%s %%p%d", e.derefAttr(p.Type), i))
 			fmt.Fprintf(&b, "  %%a%d = load %s, ptr %%p%d\n", i, t, i)
 			args = append(args, fmt.Sprintf("%s %%a%d", t, i))
 			continue
@@ -1243,9 +1257,9 @@ func (e *emitter) externThunk(f *ir.Func) string {
 		ps = append(ps, fmt.Sprintf("%s %%p%d", t, i))
 	}
 	callee, cret := "@"+bareName(f.Name), e.retTypeOf(f.Rets)
-	head := fmt.Sprintf("define internal %s %s(%s)%s {\n%s", e.retTypeOf(nonMemory(f.Rets)), sym, strings.Join(ps, ", "), e.attrRef(), e.glueEntry())
+	head := fmt.Sprintf("define internal %s %s(%s)%s {\n%s", e.retTypeOf(e.nonMemory(f.Rets)), sym, strings.Join(ps, ", "), e.attrRef(), e.glueEntry())
 	switch {
-	case retInMemory(f.Rets):
+	case e.retInMemory(f.Rets):
 		fmt.Fprintf(&b, "  %%r = call %s %s(%s)\n  store %s %%r, ptr %s\n  ret void\n}\n", cret, callee, strings.Join(args, ", "), cret, retSlot)
 	case cret == "void":
 		fmt.Fprintf(&b, "  call void %s(%s)\n  ret void\n}\n", callee, strings.Join(args, ", "))
@@ -1257,8 +1271,8 @@ func (e *emitter) externThunk(f *ir.Func) string {
 }
 
 // nonMemory is rets, or nothing when they are returned in memory.
-func nonMemory(rets []resolve.Type) []resolve.Type {
-	if retInMemory(rets) {
+func (e *emitter) nonMemory(rets []resolve.Type) []resolve.Type {
+	if e.retInMemory(rets) {
 		return nil
 	}
 	return rets

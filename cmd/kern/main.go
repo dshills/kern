@@ -55,7 +55,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  dev                   watch, check and run interpreter tests (dev --help)")
 	_, _ = fmt.Fprintln(w, "  format                canonical source formatting (-w/--write updates files in place)")
 	_, _ = fmt.Fprintln(w, "  run                   execute in the reference interpreter")
-	_, _ = fmt.Fprintln(w, "  build                 compile a native executable, board image or --target=wasm64 library")
+	_, _ = fmt.Fprintln(w, "  build                 compile a native executable, board image or --target=wasm32/wasm64 library")
 	_, _ = fmt.Fprintln(w, "    --cache=DIR         reuse unchanged hosted LLVM objects in a private directory")
 	_, _ = fmt.Fprintln(w, "  test                  run test_* functions across interpreter and native builds")
 	_, _ = fmt.Fprintln(w, "    --fuzz              use interpreter coverage to guide property inputs")

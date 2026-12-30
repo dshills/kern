@@ -12,7 +12,9 @@ import (
 
 // Append after stripping. The custom section's payload is the encoded name
 // followed by the single version byte.
-const abiSection = "\x00\x0a\x08kern.abi\x01"
+func (a abi) withABI(b []byte) []byte {
+	return append(append(b, "\x00\x0a\x08kern.abi"...), a.version)
+}
 
 // reader is confined to one section (or vector). A failed read is sticky.
 // All lengths, including those in a Memory64 module, are u32 except the
@@ -63,7 +65,14 @@ func (r *reader) name() string {
 
 func (r *reader) done() bool { return !r.bad && len(r.b) == 0 }
 
-func (r *reader) pages() uint64 {
+func (r *reader) pages(flags byte) uint64 {
+	if flags&4 == 0 {
+		n := r.uint32()
+		if n > 1<<16 {
+			r.bad = true
+		}
+		return uint64(n)
+	}
 	n, size := binary.Uvarint(r.b)
 	if size <= 0 || n > 1<<48 {
 		r.bad = true
@@ -84,7 +93,7 @@ func (s signature) matches(params, results []byte) bool {
 // inspect checks the contract between Kern and the linker, independently of
 // symbol names in LLVM text or in nonessential custom sections. Validation
 // of instruction streams belongs to the engine and the CI Wasm validator.
-func inspect(module []byte, exports []target.Export, stackTop uint64) error {
+func (a abi) inspect(module []byte, exports []target.Export, stackTop uint64) error {
 	r := reader{b: module}
 	if string(r.take(8)) != "\x00asm\x01\x00\x00\x00" {
 		return fmt.Errorf("invalid WebAssembly header")
@@ -92,7 +101,7 @@ func inspect(module []byte, exports []target.Export, stackTop uint64) error {
 	var types []signature
 	var funcs []int // type indices in function index order (imports first)
 	var imported, bodies int
-	var abi, memory, memoryExport bool
+	var marker, memory, memoryExport bool
 	want := make(map[string]target.Export)
 	for _, e := range exports {
 		want[e.Name] = e
@@ -115,10 +124,10 @@ func inspect(module []byte, exports []target.Export, stackTop uint64) error {
 				return fmt.Errorf("malformed custom section")
 			}
 			if name == "kern.abi" {
-				if abi || string(s.b) != "\x01" {
+				if marker || len(s.b) != 1 || s.b[0] != a.version {
 					return fmt.Errorf("duplicate or unsupported kern.abi")
 				}
-				abi = true
+				marker = true
 			}
 			continue
 		}
@@ -154,7 +163,7 @@ func inspect(module []byte, exports []target.Export, stackTop uint64) error {
 			if n == 1 {
 				mod, name, kind, idx := s.name(), s.name(), s.octet(), s.uint32()
 				if s.bad || mod != "env" || name != "kern_trap" || kind != 0 || idx >= len(types) ||
-					!types[idx].matches([]byte{0x7f, 0x7e, 0x7e, 0x7e}, nil) {
+					!types[idx].matches([]byte{0x7f, 0x7e, 0x7e, a.addressType}, nil) {
 					return fmt.Errorf("unexpected import or signature for %s.%s", mod, name)
 				}
 				funcs = append(funcs, idx)
@@ -169,12 +178,12 @@ func inspect(module []byte, exports []target.Export, stackTop uint64) error {
 			}
 		case 5:
 			flags := s.octet()
-			if n != 1 || flags != 4 && flags != 5 {
-				return fmt.Errorf("expected one unshared Memory64")
+			if n != 1 || flags&^1 != a.memoryFlags {
+				return fmt.Errorf("expected one unshared memory for %s", a.triple)
 			}
-			min := s.pages()
-			if min < (stackTop+65535)/65536 || flags == 5 && s.pages() < min {
-				return fmt.Errorf("invalid Memory64 limits")
+			min := s.pages(flags)
+			if min < (stackTop+65535)/65536 || flags&1 != 0 && s.pages(flags) < min {
+				return fmt.Errorf("invalid memory limits for %s", a.triple)
 			}
 			memory = true
 		case 7:
@@ -218,7 +227,7 @@ func inspect(module []byte, exports []target.Export, stackTop uint64) error {
 			return fmt.Errorf("malformed section %d", id)
 		}
 	}
-	if !abi || !memory || !memoryExport || len(want) != 0 || len(funcs) != imported+bodies {
+	if !marker || !memory || !memoryExport || len(want) != 0 || len(funcs) != imported+bodies {
 		return fmt.Errorf("incomplete Wasm module (ABI, memory, exports or function bodies)")
 	}
 	return nil

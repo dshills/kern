@@ -38,42 +38,50 @@ func write(t *testing.T, name, value string) {
 	}
 }
 
-func needToolchain(t *testing.T) {
+func needToolchain(t *testing.T, triple string) {
+	arch, _, _ := strings.Cut(triple, "-")
 	t.Helper()
 	clang, err := exec.Command("clang", "--print-targets").Output()
 	_, ld := exec.LookPath("wasm-ld")
-	if err != nil || !strings.Contains(string(clang), "wasm64") || ld != nil {
-		if os.Getenv("KERN_REQUIRE_WASM64") == "1" {
-			t.Fatal("require wasm64 Clang and wasm-ld")
+	if err != nil || !strings.Contains(string(clang), arch) || ld != nil {
+		if os.Getenv("KERN_REQUIRE_"+strings.ToUpper(arch)) == "1" {
+			t.Fatalf("require %s Clang and wasm-ld", arch)
 		}
-		t.Skip("requires wasm64 Clang and wasm-ld")
+		t.Skipf("requires %s Clang and wasm-ld", arch)
 	}
 }
 
 func TestLibrary(t *testing.T) {
-	needToolchain(t)
-	for _, opt := range []string{"debug", "release"} {
-		t.Run(opt, func(t *testing.T) {
-			dir := t.TempDir()
-			opts := Options{Opt: opt, StackBytes: 65552, Out: filepath.Join(dir, "example module"), EmitLLVM: filepath.Join(dir, "module.ll")}
-			ds, err := Build(twiceIR, twiceExports(), opts)
-			if err != nil || len(ds) != 0 {
-				t.Fatalf("build: %v %v", ds, err)
-			}
-			if read(t, opts.EmitLLVM) != twiceIR {
-				t.Fatal("published LLVM differs from input")
-			}
-			if err := inspect([]byte(read(t, opts.Out)), twiceExports(), 65568); err != nil {
-				t.Fatal(err)
-			}
-			asm, ds, err := Assembly(twiceIR, opts)
-			if err != nil || len(ds) != 0 || !strings.Contains(asm, ".functype") {
-				t.Fatalf("assembly: %v %v\n%s", ds, err, asm)
-			}
-			if _, err := clang([]byte(asm), "-c", "-x", "assembler", "-", "-o", filepath.Join(dir, "test.o")); err != nil {
-				t.Fatal(err)
-			}
-		})
+	for _, triple := range []string{target.Wasm32, target.Wasm64} {
+		a, err := abiFor(triple)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ir := strings.Replace(twiceIR, target.Wasm64, triple, 1)
+		for _, opt := range []string{"debug", "release"} {
+			t.Run(triple+"/"+opt, func(t *testing.T) {
+				needToolchain(t, triple)
+				dir := t.TempDir()
+				opts := Options{Triple: triple, Opt: opt, StackBytes: 65552, Out: filepath.Join(dir, "example module"), EmitLLVM: filepath.Join(dir, "module.ll")}
+				ds, err := Build(ir, twiceExports(), opts)
+				if err != nil || len(ds) != 0 {
+					t.Fatalf("build: %v %v", ds, err)
+				}
+				if read(t, opts.EmitLLVM) != ir {
+					t.Fatal("published LLVM differs from input")
+				}
+				if err := a.inspect([]byte(read(t, opts.Out)), twiceExports(), 65568); err != nil {
+					t.Fatal(err)
+				}
+				asm, ds, err := Assembly(ir, opts)
+				if err != nil || len(ds) != 0 || !strings.Contains(asm, ".functype") {
+					t.Fatalf("assembly: %v %v\n%s", ds, err, asm)
+				}
+				if _, err := a.clang([]byte(asm), "-c", "-x", "assembler", "-", "-o", filepath.Join(dir, "test.o")); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }
 
@@ -154,7 +162,7 @@ func TestMissingTools(t *testing.T) {
 }
 
 func TestRejectCompilerFailures(t *testing.T) {
-	needToolchain(t)
+	needToolchain(t, target.Wasm64)
 	dir := t.TempDir()
 	opts := Options{StackBytes: 65536, Out: filepath.Join(dir, "module.wasm"), EmitLLVM: filepath.Join(dir, "module.ll")}
 	write(t, opts.Out, "old")
@@ -195,4 +203,48 @@ exec "$REAL_WASM_LD" "$@"
 `)
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	assertFailure(twiceIR, twiceExports(), "header")
+}
+
+func TestRejectTargetMismatch(t *testing.T) {
+	needToolchain(t, target.Wasm32)
+	opts := Options{Triple: target.Wasm32, StackBytes: 65536, Out: filepath.Join(t.TempDir(), "module.wasm")}
+	write(t, opts.Out, "previous")
+	ds, err := Build(twiceIR, twiceExports(), opts)
+	if err != nil || len(ds) != 1 || ds[0].Code != "WASM_TOOLCHAIN" || !strings.Contains(ds[0].Message, target.Wasm32) {
+		t.Fatalf("accepted llvm target mismatch: %v %v", ds, err)
+	}
+	if read(t, opts.Out) != "previous" {
+		t.Fatal("overwrote existing output")
+	}
+	opts.Triple = "wasm32-wasi"
+	if _, err := Build(twiceIR, twiceExports(), opts); err == nil {
+		t.Fatal("accepted non-library target")
+	}
+}
+
+func TestRejectWrappingFrame(t *testing.T) {
+	needToolchain(t, target.Wasm32)
+	// A single representable array can round up to a full 4 GiB frame.
+	// Force the alloca to survive optimization, without executing the IR.
+	const huge = `target triple = "wasm32-unknown-unknown"
+define i32 @twice(i32 %idx) noredzone "warn-stack-size"="2147483647" {
+  %a = alloca [4294967295 x i8], align 16
+  %p = getelementptr i8, ptr %a, i32 %idx
+  store volatile i8 42, ptr %p
+  %x = load volatile i8, ptr %p
+  %z = zext i8 %x to i32
+  ret i32 %z
+}
+`
+	for _, level := range []string{"debug", "release"} {
+		opts := Options{Triple: target.Wasm32, Opt: level, StackBytes: 65536, Out: filepath.Join(t.TempDir(), "module.wasm")}
+		write(t, opts.Out, "previous")
+		ds, err := Build(huge, twiceExports(), opts)
+		if err != nil || len(ds) != 1 || ds[0].Code != "WASM_TOOLCHAIN" || !strings.Contains(ds[0].Message, "stack frame size") {
+			t.Fatalf("%s: expected a stack frame diagnostic: %v %v", level, ds, err)
+		}
+		if read(t, opts.Out) != "previous" {
+			t.Fatal("overwrote existing output")
+		}
+	}
 }

@@ -13,7 +13,7 @@ import (
 // shuffle. Expanding every copy into field stores first makes LLVM analyze
 // a long chain of stores, only to rediscover the repeated lanes.
 func (fe *fnEmit) repeatArray(i *ir.MakeArray, arr *resolve.Array, ty string) bool {
-	if !fe.e.opts.Release || fe.e.opts.Freestanding || fe.e.dbg != nil || fe.e.rec != nil {
+	if !fe.e.opts.Release || fe.e.opts.Freestanding || fe.e.opts.Wasm || fe.e.dbg != nil || fe.e.rec != nil {
 		return false
 	}
 	if arr.Len != len(i.Elems) || arr.Len < 4 || arr.Len > 32 {
@@ -40,7 +40,7 @@ func (fe *fnEmit) repeatArray(i *ir.MakeArray, arr *resolve.Array, ty string) bo
 	// A padding-free record of words has the same memory layout as its
 	// lanes. Compare emitted operands: distinct IR loads can resolve to
 	// one SSA register, but two reads of a mutable place need not agree.
-	if !resolve.IsCopy(n) || layout.Of(n).Size != fields*8 {
+	if !resolve.IsCopy(n) || fe.e.layout().Of(n).Size != fields*8 {
 		return false
 	}
 	val := fe.v(i.Elems[0])

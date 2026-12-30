@@ -9,15 +9,15 @@ import "fmt"
 // unsigned out-of-range comparison. This guard must precede parameter stores.
 func (e *emitter) wasmStackCheck(location, next string) string {
 	return fmt.Sprintf(`  %%wasm.sp = call ptr @llvm.stacksave.p0()
-  %%wasm.addr = ptrtoint ptr %%wasm.sp to i64
-  %%wasm.offset = sub i64 %%wasm.addr, 16
-  %%wasm.exhausted = icmp ugt i64 %%wasm.offset, %d
+  %%wasm.addr = ptrtoint ptr %%wasm.sp to %s
+  %%wasm.offset = sub %s %%wasm.addr, 16
+  %%wasm.exhausted = icmp ugt %s %%wasm.offset, %d
   br i1 %%wasm.exhausted, label %%wasm.trap, label %%%s
 wasm.trap:
   call void @kern_trap(i32 %d, %s)
   unreachable
 %s:
-`, e.opts.StackBytes, next, trapKind("stack"), location, next)
+`, e.word(), e.word(), e.word(), e.opts.StackBytes, next, trapKind("stack"), location, next)
 }
 
 // Generated glue has no declaration span. Keep the original entry label as

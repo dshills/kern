@@ -9,10 +9,10 @@ import sys
 import wasmtime as wt
 
 
-def engine():
+def engine(wide):
     # Restrict the independent validator and runtime to the ABI v1 profile.
     cfg = wt.Config()
-    cfg.wasm_memory64 = True
+    cfg.wasm_memory64 = wide
     cfg.wasm_reference_types = True
     cfg.wasm_bulk_memory = True
     cfg.wasm_multi_value = True
@@ -31,10 +31,11 @@ def engine():
     return wt.Engine(cfg)
 
 
-def compile_module(runtime, path, exports):
+def compile_module(runtime, path, exports, wide):
     data = path.read_bytes()
     wt.Module.validate(runtime, data)
     module = wt.Module(runtime, data)
+    assert next(e.type.is_64 for e in module.exports if e.name == "memory") == wide
     assert {e.name for e in module.exports} == set(exports.split()) | {"memory"}
     assert [(i.module, i.name) for i in module.imports] in ([], [("env", "kern_trap")])
     print(f"Wasmtime {path.name} {len(data)} bytes sha256={hashlib.sha256(data).hexdigest()}")
@@ -56,12 +57,14 @@ def trap(caller, kind, start, end, file):
 class Host:
     def __init__(self, runtime, module):
         self.store = wt.Store(runtime)
-        trap_type = wt.FuncType([wt.ValType.i32()] + [wt.ValType.i64()] * 3, [])
+        self.wide = next(e.type.is_64 for e in module.exports if e.name == "memory")
+        word = wt.ValType.i64 if self.wide else wt.ValType.i32
+        trap_type = wt.FuncType([wt.ValType.i32(), wt.ValType.i64(), wt.ValType.i64(), word()], [])
         imports = [wt.Func(self.store, trap_type, trap, access_caller=True)] if module.imports else []
         self.exports = wt.Instance(self.store, module, imports).exports(self.store)
         self.memory = self.exports["memory"]
         ty = self.memory.type(self.store)
-        assert ty.is_64 and not ty.is_shared and ty.page_size == 65536
+        assert not ty.is_shared and ty.page_size == 65536
         self.base = self.memory.grow(self.store, 3) * 65536
 
     def call(self, name, *args):
@@ -90,9 +93,9 @@ def packet(h):
 
 
 def slot(h):
-    assert h.call("reported") == 16
+    assert h.call("reported") == (16 if h.wide else 8)
     h.call("store_slot", h.base)
-    assert struct.unpack("<QI", h.memory.read(h.store, h.base, h.base + 12)) == (h.base, 42)
+    assert struct.unpack("<QI" if h.wide else "<II", h.memory.read(h.store, h.base, h.base + (12 if h.wide else 8))) == (h.base, 42)
 
 
 def suite(h):
@@ -101,14 +104,17 @@ def suite(h):
     assert h.call("run", p, 41) == 0
     assert h.memory.read(h.store, p, p + 4) == b"\x04\0\0\0"
     bits = 0xBCDEABCDEF012345
-    assert h.call("layout_record", p, bits - 2**64) == 48
-    assert struct.unpack("<QQQBQ", h.memory.read(h.store, p + 8, p + 41)) == (
+    assert h.call("layout_record", p, bits - 2**64) == (48 if h.wide else 40)
+    encoded = h.memory.read(h.store, p + 8, p + (41 if h.wide else 33))
+    assert struct.unpack("<QQQBQ" if h.wide else "<QIIBQ", encoded) == (
         bits, p, p + 1, 9, bits
     )
     assert h.call("choice", 0) == 42 and h.call("choice", 1) == 43
     assert h.call("unsigned32", -1) == -1
-    assert h.call("signed_size", -2**63) == -2**63
-    assert h.call("unsigned_size", bits - 2**64) == bits - 2**64
+    minimum = -2**63 if h.wide else -2**31
+    high = bits - 2**64 if h.wide else -12345
+    assert h.call("signed_size", minimum) == minimum
+    assert h.call("unsigned_size", high) == high
     assert h.call("half", 5.0) == 2.5 and h.call("twice", 21) == 42
     assert h.call("times", -2**63, 1) == -2**63
     assert h.call("times", -3, 14) == -42
@@ -163,14 +169,14 @@ def failures(runtime, module):
     assert Host(runtime, module).call("choice", 0) == 42
 
 
-def main(folder):
-    runtime = engine()
-    packet(Host(runtime, compile_module(runtime, folder / "packet.wasm", "packet_sum")))
-    slot(Host(runtime, compile_module(runtime, folder / "slot.wasm", "reported store_slot")))
+def main(folder, wide):
+    runtime = engine(wide)
+    packet(Host(runtime, compile_module(runtime, folder / "packet.wasm", "packet_sum", wide)))
+    slot(Host(runtime, compile_module(runtime, folder / "slot.wasm", "reported store_slot", wide)))
     module = compile_module(
         runtime, folder / "suite.wasm",
         "run layout_record frame times product modulo modulo32 choice shift_bytes recurse "
-        "unsigned32 signed_size unsigned_size half twice",
+        "unsigned32 signed_size unsigned_size half twice", wide,
     )
     suite(Host(runtime, module))
     failures(runtime, module)
@@ -180,4 +186,4 @@ def main(folder):
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Wasmtime qualification requires Python assertions")
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), "--wasm32" not in sys.argv)

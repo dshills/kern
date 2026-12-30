@@ -450,8 +450,8 @@ func (e *emitter) declareCrossFunc(f *ir.Func) {
 	e.unitFuncs[f] = true
 	ret := e.retType(f)
 	var ps []string
-	if !cABI(f) && retInMemory(f.Rets) {
-		ps = append(ps, fmt.Sprintf("ptr noalias%s", derefAttr(f.Rets[0])))
+	if !cABI(f) && e.retInMemory(f.Rets) {
+		ps = append(ps, fmt.Sprintf("ptr noalias%s", e.derefAttr(f.Rets[0])))
 	}
 	if f.Closure {
 		ps = append(ps, "ptr")

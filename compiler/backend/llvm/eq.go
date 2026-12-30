@@ -140,14 +140,14 @@ func (g *eqGen) array(x *resolve.Array) {
 	if x.Len == 0 {
 		return
 	}
-	et := g.e.mty(x.Elem)
-	fmt.Fprintf(g.b, "  br label %%loop\nloop:\n  %%i = phi i64 [ 0, %%entry ], [ %%next, %%cont ]\n  %%done = icmp eq i64 %%i, %d\n  br i1 %%done, label %%exit, label %%body\nbody:\n  %%ea = getelementptr %s, ptr %%a, i64 %%i\n  %%eb = getelementptr %s, ptr %%b, i64 %%i\n", x.Len, et, et)
+	et, word := g.e.mty(x.Elem), g.e.word()
+	fmt.Fprintf(g.b, "  br label %%loop\nloop:\n  %%i = phi %s [ 0, %%entry ], [ %%next, %%cont ]\n  %%done = icmp eq %s %%i, %d\n  br i1 %%done, label %%exit, label %%body\nbody:\n  %%ea = getelementptr %s, ptr %%a, %s %%i\n  %%eb = getelementptr %s, ptr %%b, %s %%i\n", word, word, x.Len, et, word, et, word)
 	r := g.scalar("%ea", "%eb", x.Elem)
-	fmt.Fprintf(g.b, "  br i1 %s, label %%cont, label %%fail\ncont:\n  %%next = add i64 %%i, 1\n  br label %%loop\nexit:\n", r)
+	fmt.Fprintf(g.b, "  br i1 %s, label %%cont, label %%fail\ncont:\n  %%next = add %s %%i, 1\n  br label %%loop\nexit:\n", r, word)
 }
 
 func (g *eqGen) union(n *resolve.Named) {
-	li := layout.Of(n)
+	li := g.e.layout().Of(n)
 	tagTy := "i8"
 	if li.TagSize == 2 {
 		tagTy = "i16"
@@ -166,13 +166,13 @@ func (g *eqGen) union(n *resolve.Named) {
 		cases = append(cases, fmt.Sprintf("%s %d, label %%%s", tagTy, k, l))
 		var vb strings.Builder
 		fmt.Fprintf(&vb, "%s:\n", l)
-		offs := layout.VariantLayout(n, v)
+		offs := g.e.layout().VariantLayout(n, v)
 		fts := resolve.VariantFieldTypes(n, v)
 		saved := g.b
 		g.b = &vb
 		for i, ft := range fts {
 			pa, pb := g.next(), g.next()
-			fmt.Fprintf(g.b, "  %s = getelementptr i8, ptr %%a, i64 %d\n  %s = getelementptr i8, ptr %%b, i64 %d\n", pa, offs[i], pb, offs[i])
+			fmt.Fprintf(g.b, "  %s = getelementptr i8, ptr %%a, %s %d\n  %s = getelementptr i8, ptr %%b, %s %d\n", pa, g.e.word(), offs[i], pb, g.e.word(), offs[i])
 			g.require(g.scalar(pa, pb, ft))
 		}
 		g.b.WriteString("  ret i1 true\n")

@@ -19,7 +19,7 @@ func (fe *fnEmit) typedArgs(args []*ir.Value) string { return fe.typedArgsFor(ar
 func (fe *fnEmit) typedArgsFor(args []*ir.Value, c bool) string {
 	var parts []string
 	for _, a := range args {
-		if !c && !fe.isAccess(a) && isLarge(a.Type) {
+		if !c && !fe.isAccess(a) && fe.e.isLarge(a.Type) {
 			// in memory: the value's own storage, which nothing writes
 			// while the callee copies from it
 			parts = append(parts, "ptr "+fe.spill(a))
@@ -35,12 +35,8 @@ func (fe *fnEmit) typedArgsFor(args []*ir.Value, c bool) string {
 func (fe *fnEmit) argParts(a *ir.Value) []string {
 	if fe.isAccess(a) {
 		if seq, _ := accessInfo(a.Type); seq {
-			v := fe.v(a)
-			p := fe.next("t")
-			n := fe.next("t")
-			fe.emit("%s = extractvalue { ptr, i64 } %s, 0", p, v)
-			fe.emit("%s = extractvalue { ptr, i64 } %s, 1", n, v)
-			return []string{"ptr " + p, "i64 " + n}
+			p, n := fe.seqParts(a)
+			return []string{"ptr " + p, fe.e.word() + " " + n}
 		}
 	}
 	return []string{fe.argType(a) + " " + fe.v(a)}
@@ -53,7 +49,7 @@ func (fe *fnEmit) directCall(dsts []*ir.Value, retTypes []resolve.Type, callee s
 
 // callWith emits a call by kern's convention, or by C's when c is set.
 func (fe *fnEmit) callWith(dsts []*ir.Value, retTypes []resolve.Type, callee string, args string, c bool) {
-	if !c && retInMemory(retTypes) {
+	if !c && fe.e.retInMemory(retTypes) {
 		// the result is written into storage of this function's, which is
 		// then the value's own
 		a := fe.alloca(fe.e.mty(retTypes[0]))
@@ -176,7 +172,7 @@ func (fe *fnEmit) toVec(v *ir.Value) string {
 	vt, arr := fe.vecType(v.Type)
 	r := fe.next("t")
 	// the storage is an array: only its element alignment is guaranteed
-	fe.emit("%s = load %s, ptr %s, align %d", r, vt, fe.spill(v), layout.Of(arr.Elem).Align)
+	fe.emit("%s = load %s, ptr %s, align %d", r, vt, fe.spill(v), fe.e.layout().Of(arr.Elem).Align)
 	return r
 }
 
@@ -184,8 +180,8 @@ func (fe *fnEmit) toVec(v *ir.Value) string {
 func (fe *fnEmit) fromVec(dst *ir.Value, vec string) {
 	vt, arr := fe.vecType(dst.Type)
 	a := fe.alloca(fe.e.mty(dst.Type))
-	fe.emit("store %s %s, ptr %s, align %d", vt, vec, a, layout.Of(arr.Elem).Align)
-	if isLarge(dst.Type) {
+	fe.emit("store %s %s, ptr %s, align %d", vt, vec, a, fe.e.layout().Of(arr.Elem).Align)
+	if fe.e.isLarge(dst.Type) {
 		fe.addrs[dst] = a
 		return
 	}
@@ -478,21 +474,21 @@ func (fe *fnEmit) elemType(c *ir.Call, i int) resolve.Type {
 // seqParts splits a sequence access value into its pointer and length.
 func (fe *fnEmit) seqParts(v *ir.Value) (string, string) {
 	p := fe.next("t")
-	fe.emit("%s = extractvalue { ptr, i64 } %s, 0", p, fe.v(v))
+	fe.emit("%s = extractvalue %s %s, 0", p, fe.e.seqTy(), fe.v(v))
 	l := fe.next("t")
-	fe.emit("%s = extractvalue { ptr, i64 } %s, 1", l, fe.v(v))
+	fe.emit("%s = extractvalue %s %s, 1", l, fe.e.seqTy(), fe.v(v))
 	return p, l
 }
 
 func (fe *fnEmit) unionOut(dst *ir.Value) (string, int) {
 	n := dst.Type.(*resolve.Named)
-	li := layout.Of(n)
+	li := fe.e.layout().Of(n)
 	a := fe.alloca(fe.e.namedType(n))
 	return a, li.Payload
 }
 
 func (fe *fnEmit) loadResult(dst *ir.Value, ptr string) {
-	if isLarge(dst.Type) {
+	if fe.e.isLarge(dst.Type) {
 		fe.addrs[dst] = ptr
 		return
 	}
@@ -635,8 +631,8 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 			fe.vals[d] = r
 		}
 	}
-	sz := func(t resolve.Type) string { return fmt.Sprintf("%d", layout.Of(t).Size) }
-	al := func(t resolve.Type) string { return fmt.Sprintf("%d", layout.Of(t).Align) }
+	sz := func(t resolve.Type) string { return fmt.Sprintf("%d", e.layout().Of(t).Size) }
+	al := func(t resolve.Type) string { return fmt.Sprintf("%d", e.layout().Of(t).Align) }
 	switch c.Intrinsic {
 	case "print_u64", "print_i64":
 		fe.rt(c.Intrinsic, "void (i64)", "i64 "+fe.v(a[0]))
@@ -645,10 +641,7 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		fe.emit("%s = zext i1 %s to i8", z, fe.v(a[0]))
 		fe.rt("print_bool", "void (i8)", "i8 "+z)
 	case "print_str", "eprint_str":
-		p := fe.next("t")
-		fe.emit("%s = extractvalue { ptr, i64 } %s, 0", p, fe.v(a[0]))
-		l := fe.next("t")
-		fe.emit("%s = extractvalue { ptr, i64 } %s, 1", l, fe.v(a[0]))
+		p, l := fe.seqParts(a[0])
 		fe.rt(c.Intrinsic, "void (ptr, i64)", "ptr "+p+", i64 "+l)
 	case "println":
 		fe.rt("println", "void ()", "")
@@ -949,12 +942,12 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		var at [2]string
 		for k := 0; k < 2; k++ {
 			over := fe.next("t")
-			fe.emit("%s = icmp uge i64 %s, %s", over, fe.v(a[1+k]), l)
+			fe.emit("%s = icmp uge %s %s, %s", over, e.word(), fe.v(a[1+k]), l)
 			fe.check(over, "bounds", c.Pos)
 			off := fe.next("t")
-			fe.emit("%s = mul i64 %s, %s", off, fe.v(a[1+k]), size)
+			fe.emit("%s = mul %s %s, %s", off, e.word(), fe.v(a[1+k]), size)
 			at[k] = fe.next("t")
-			fe.emit("%s = getelementptr i8, ptr %s, i64 %s", at[k], p, off)
+			fe.emit("%s = getelementptr i8, ptr %s, %s %s", at[k], p, e.word(), off)
 		}
 		// The size is a constant here, so the exchange is three copies of
 		// it through entry-block storage, which LLVM makes loads and stores
@@ -964,28 +957,27 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		// element or do not overlap, which is what memcpy needs.
 		if size != "0" {
 			tmp := fe.alloca(fe.e.mty(fe.elemType(c, 0)))
-			fe.e.declare("llvm.memcpy.p0.p0.i64", "void (ptr, ptr, i64, i1)")
 			for _, mv := range [3][2]string{{tmp, at[0]}, {at[0], at[1]}, {at[1], tmp}} {
-				fe.emit("call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %s, i64 %s, i1 false)", mv[0], mv[1], size)
+				fe.emit("call void @%s(ptr %s, ptr %s, %s %s, i1 false)", e.transfer("memcpy"), mv[0], mv[1], e.word(), size)
 			}
 		}
 	// raw pointers (spec §6)
 	case "ptr_null":
 		fe.vals[dst()] = "null"
 	case "ptr_from_addr":
-		fe.emit("%s = inttoptr i64 %s to ptr", fe.v(dst()), fe.v(a[0]))
+		fe.emit("%s = inttoptr %s %s to ptr", fe.v(dst()), e.word(), fe.v(a[0]))
 	case "ptr_addr":
-		fe.emit("%s = ptrtoint ptr %s to i64", fe.v(dst()), fe.v(a[0]))
+		fe.emit("%s = ptrtoint ptr %s to %s", fe.v(dst()), fe.v(a[0]), e.word())
 	case "ptr_cast":
 		fe.vals[dst()] = fe.v(a[0])
 	case "ptr_offset":
 		et := fe.elemType(c, 0)
 		m := fe.next("t")
-		fe.emit("%s = mul i64 %s, %s", m, fe.v(a[1]), sz(et))
-		fe.emit("%s = getelementptr i8, ptr %s, i64 %s", fe.v(dst()), fe.v(a[0]), m)
+		fe.emit("%s = mul %s %s, %s", m, e.word(), fe.v(a[1]), sz(et))
+		fe.emit("%s = getelementptr i8, ptr %s, %s %s", fe.v(dst()), fe.v(a[0]), e.word(), m)
 	case "ptr_load", "ptr_take":
 		d := dst()
-		if isLarge(d.Type) {
+		if e.isLarge(d.Type) {
 			fe.loadLarge(d, fe.v(a[0]))
 			return
 		}
@@ -994,11 +986,11 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		fe.storeValue(a[1], fe.v(a[0]))
 	case "ptr_load_volatile":
 		d := dst()
-		if isLarge(d.Type) {
+		if e.isLarge(d.Type) {
 			fe.loadLarge(d, fe.v(a[0])) // an aggregate device read is a byte copy
 			return
 		}
-		if isZeroSize(d.Type) {
+		if e.isZeroSize(d.Type) {
 			fe.vals[d] = "zeroinitializer"
 			return
 		}
@@ -1011,11 +1003,11 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		fe.emit("%s = load volatile %s, ptr %s", fe.v(d), e.lty(d.Type), fe.v(a[0]))
 	case "ptr_store_volatile":
 		t := a[1].Type
-		if isLarge(t) {
+		if e.isLarge(t) {
 			fe.storeValue(a[1], fe.v(a[0]))
 			return
 		}
-		if isZeroSize(t) {
+		if e.isZeroSize(t) {
 			return
 		}
 		if resolve.IsBool(t) {
@@ -1028,21 +1020,16 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 	case "ptr_copy":
 		et := fe.elemType(c, 0)
 		m := fe.next("t")
-		fe.emit("%s = mul i64 %s, %s", m, fe.v(a[2]), sz(et))
-		e.declare("llvm.memmove.p0.p0.i64", "void (ptr, ptr, i64, i1)")
-		fe.emit("call void @llvm.memmove.p0.p0.i64(ptr %s, ptr %s, i64 %s, i1 false)", fe.v(a[0]), fe.v(a[1]), m)
+		fe.emit("%s = mul %s %s, %s", m, e.word(), fe.v(a[2]), sz(et))
+		fe.emit("call void @%s(ptr %s, ptr %s, %s %s, i1 false)", e.transfer("memmove"), fe.v(a[0]), fe.v(a[1]), e.word(), m)
 	case "ptr_store_seq":
 		// the view's elements, len(src) * size_of[T] bytes, into the raw
 		// destination; the ranges are disjoint by the caller's obligation
 		et := fe.elemType(c, 0)
-		p := fe.next("t")
-		fe.emit("%s = extractvalue { ptr, i64 } %s, 0", p, fe.v(a[1]))
-		n := fe.next("t")
-		fe.emit("%s = extractvalue { ptr, i64 } %s, 1", n, fe.v(a[1]))
+		p, n := fe.seqParts(a[1])
 		m := fe.next("t")
-		fe.emit("%s = mul i64 %s, %s", m, n, sz(et))
-		e.declare("llvm.memcpy.p0.p0.i64", "void (ptr, ptr, i64, i1)")
-		fe.emit("call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %s, i64 %s, i1 false)", fe.v(a[0]), p, m)
+		fe.emit("%s = mul %s %s, %s", m, e.word(), n, sz(et))
+		fe.emit("call void @%s(ptr %s, ptr %s, %s %s, i1 false)", e.transfer("memcpy"), fe.v(a[0]), p, e.word(), m)
 	case "ptr_view", "ptr_edit":
 		// an access on raw memory is the pointer itself
 		fe.vals[dst()] = fe.v(a[0])
@@ -1065,7 +1052,7 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 	case "saturating_add", "saturating_sub":
 		t := fe.elemType(c, 0)
 		lt := e.mty(t)
-		_, sg := intBits(t)
+		_, sg := e.intBits(t)
 		pre, name := "u", "add"
 		if sg {
 			pre = "s"
@@ -1079,7 +1066,7 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 	case "saturating_mul":
 		t := fe.elemType(c, 0)
 		lt := e.mty(t)
-		bits, sg := intBits(t)
+		bits, sg := e.intBits(t)
 		res, ov := fe.withOverflow("mul", t, a[0], a[1])
 		if !sg {
 			fe.emit("%s = select i1 %s, %s -1, %s %s", fe.v(dst()), ov, lt, lt, res)
@@ -1099,7 +1086,7 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 	case "checked_div", "checked_rem":
 		t := fe.elemType(c, 0)
 		lt := e.mty(t)
-		bits, sg := intBits(t)
+		bits, sg := e.intBits(t)
 		ov := fe.next("t")
 		fe.emit("%s = icmp eq %s %s, 0", ov, lt, fe.v(a[1]))
 		if sg {
@@ -1121,7 +1108,7 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 	case "checked_shl", "checked_shr":
 		t := fe.elemType(c, 0)
 		lt := e.mty(t)
-		bits, sg := intBits(t)
+		bits, sg := e.intBits(t)
 		big := fe.next("t")
 		fe.emit("%s = icmp uge i32 %s, %d", big, fe.v(a[1]), bits)
 		cnt := fe.shiftCount(a[1], lt, bits, "wrapping") // masked: never poison
@@ -1147,10 +1134,10 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		t := fe.elemType(c, 0)
 		ty := e.mty(t)
 		p := fe.next("t")
-		fe.emit("%s = extractvalue { ptr, i64 } %s, 0", p, fe.v(a[0]))
+		fe.emit("%s = extractvalue %s %s, 0", p, e.seqTy(), fe.v(a[0]))
 		q := fe.next("t")
-		fe.emit("%s = getelementptr i8, ptr %s, i64 %s", q, p, fe.v(a[1]))
-		if c.Intrinsic == "load_le" || layout.Of(t).Size == 1 {
+		fe.emit("%s = getelementptr i8, ptr %s, %s %s", q, p, e.word(), fe.v(a[1]))
+		if c.Intrinsic == "load_le" || e.layout().Of(t).Size == 1 {
 			fe.emit("%s = load %s, ptr %s, align 1", fe.v(dst()), ty, q)
 		} else {
 			r := fe.next("t")
@@ -1164,11 +1151,11 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		t := fe.elemType(c, 0)
 		ty := e.mty(t)
 		p := fe.next("t")
-		fe.emit("%s = extractvalue { ptr, i64 } %s, 0", p, fe.v(a[0]))
+		fe.emit("%s = extractvalue %s %s, 0", p, e.seqTy(), fe.v(a[0]))
 		q := fe.next("t")
-		fe.emit("%s = getelementptr i8, ptr %s, i64 %s", q, p, fe.v(a[1]))
+		fe.emit("%s = getelementptr i8, ptr %s, %s %s", q, p, e.word(), fe.v(a[1]))
 		val := fe.memVal(a[2])
-		if c.Intrinsic == "store_be" && layout.Of(t).Size > 1 {
+		if c.Intrinsic == "store_be" && e.layout().Of(t).Size > 1 {
 			r := fe.next("t")
 			e.declare("llvm.bswap."+ty, ty+" ("+ty+")")
 			fe.emit("%s = call %s @llvm.bswap.%s(%s %s)", r, ty, ty, ty, val)
@@ -1177,8 +1164,8 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		fe.emit("store %s %s, ptr %s, align 1", ty, val, q)
 	case "ptr_view_seq", "ptr_edit_seq":
 		s1 := fe.next("t")
-		fe.emit("%s = insertvalue { ptr, i64 } undef, ptr %s, 0", s1, fe.v(a[0]))
-		fe.emit("%s = insertvalue { ptr, i64 } %s, i64 %s, 1", fe.v(dst()), s1, fe.v(a[1]))
+		fe.emit("%s = insertvalue %s undef, ptr %s, 0", s1, e.seqTy(), fe.v(a[0]))
+		fe.emit("%s = insertvalue %s %s, %s %s, 1", fe.v(dst()), e.seqTy(), s1, e.word(), fe.v(a[1]))
 	case "ptr_edit2", "ptr_view2", "ptr_view_edit":
 		fe.vals[c.Dsts[0]] = fe.v(a[0])
 		fe.vals[c.Dsts[1]] = fe.v(a[1])
@@ -1307,16 +1294,16 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 	case "Atomic.load":
 		et := fe.elemType(c, 0)
 		r := fe.next("t")
-		fe.emit("%s = load atomic %s, ptr %s %s, align %d", r, e.mty(et), fe.cell(a[0]), fe.ordering(a[1]), layout.Of(et).Size)
+		fe.emit("%s = load atomic %s, ptr %s %s, align %d", r, e.mty(et), fe.cell(a[0]), fe.ordering(a[1]), e.layout().Of(et).Size)
 		fe.fromMem(dst(), et, r)
 	case "Atomic.store":
 		et := fe.elemType(c, 0)
-		fe.emit("store atomic %s %s, ptr %s %s, align %d", e.mty(et), fe.memVal(a[1]), fe.cell(a[0]), fe.ordering(a[2]), layout.Of(et).Size)
+		fe.emit("store atomic %s %s, ptr %s %s, align %d", e.mty(et), fe.memVal(a[1]), fe.cell(a[0]), fe.ordering(a[2]), e.layout().Of(et).Size)
 	case "Atomic.swap", "Atomic.fetch_add", "Atomic.fetch_sub", "Atomic.fetch_and", "Atomic.fetch_or", "Atomic.fetch_xor":
 		et := fe.elemType(c, 0)
 		op := map[string]string{"Atomic.swap": "xchg", "Atomic.fetch_add": "add", "Atomic.fetch_sub": "sub", "Atomic.fetch_and": "and", "Atomic.fetch_or": "or", "Atomic.fetch_xor": "xor"}[c.Intrinsic]
 		r := fe.next("t")
-		fe.emit("%s = atomicrmw %s ptr %s, %s %s %s, align %d", r, op, fe.cell(a[0]), e.mty(et), fe.memVal(a[1]), fe.ordering(a[2]), layout.Of(et).Size)
+		fe.emit("%s = atomicrmw %s ptr %s, %s %s %s, align %d", r, op, fe.cell(a[0]), e.mty(et), fe.memVal(a[1]), fe.ordering(a[2]), e.layout().Of(et).Size)
 		fe.fromMem(dst(), et, r)
 	case "Atomic.compare_exchange", "Atomic.compare_exchange_weak":
 		// Result[T, T]: Ok(old) on success, Err(current) on failure; both
@@ -1328,7 +1315,7 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 			weak = "weak "
 		}
 		p := fe.next("t")
-		fe.emit("%s = cmpxchg %sptr %s, %s %s, %s %s %s %s, align %d", p, weak, fe.cell(a[0]), mt, fe.memVal(a[1]), mt, fe.memVal(a[2]), fe.ordering(a[3]), fe.ordering(a[4]), layout.Of(et).Size)
+		fe.emit("%s = cmpxchg %sptr %s, %s %s, %s %s %s %s, align %d", p, weak, fe.cell(a[0]), mt, fe.memVal(a[1]), mt, fe.memVal(a[2]), fe.ordering(a[3]), fe.ordering(a[4]), e.layout().Of(et).Size)
 		old := fe.next("t")
 		ok := fe.next("t")
 		fe.emit("%s = extractvalue { %s, i1 } %s, 0", old, mt, p)
@@ -1340,7 +1327,7 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		fe.emit("%s = select i1 %s, i8 0, i8 1", tag, ok)
 		fe.emit("store i8 %s, ptr %s", tag, out)
 		pp := fe.next("t")
-		fe.emit("%s = getelementptr i8, ptr %s, i64 %d", pp, out, off)
+		fe.emit("%s = getelementptr i8, ptr %s, %s %d", pp, out, e.word(), off)
 		fe.emit("store %s %s, ptr %s", mt, old, pp)
 		fe.loadResult(d, out)
 	// threads
@@ -1466,10 +1453,10 @@ func (fe *fnEmit) spawn(c *ir.Call) {
 		case seq && isAccessType(a.Type):
 			fmt.Fprintf(&tb, "  %%a%d = load { ptr, i64 }, ptr %%ap%d\n  %%a%dp = extractvalue { ptr, i64 } %%a%d, 0\n  %%a%dn = extractvalue { ptr, i64 } %%a%d, 1\n", k, k, k, k, k, k)
 			callArgs = append(callArgs, fmt.Sprintf("ptr %%a%dp, i64 %%a%dn", k, k))
-		case !isAccessType(a.Type) && isLarge(a.Type):
+		case !isAccessType(a.Type) && e.isLarge(a.Type):
 			// in memory: the thread's own copy in the block
 			callArgs = append(callArgs, fmt.Sprintf("ptr %%ap%d", k))
-		case !isAccessType(a.Type) && isZeroSize(a.Type):
+		case !isAccessType(a.Type) && e.isZeroSize(a.Type):
 			callArgs = append(callArgs, e.lty(a.Type)+" zeroinitializer")
 		default:
 			fmt.Fprintf(&tb, "  %%a%d = load %s, ptr %%ap%d\n", k, e.lty(a.Type), k)
@@ -1478,14 +1465,14 @@ func (fe *fnEmit) spawn(c *ir.Call) {
 	}
 	if retT == "{}" {
 		fmt.Fprintf(&tb, "  call void %%fn(%s)\n", strings.Join(callArgs, ", "))
-	} else if retInMemory(ft.Ret) {
+	} else if e.retInMemory(ft.Ret) {
 		// written straight into the block's result slot
 		fmt.Fprintf(&tb, "  %%rp = getelementptr %s, ptr %%pk, i32 0, i32 1\n  call void %%fn(%s)\n", sty, strings.Join(append([]string{"ptr %rp"}, callArgs...), ", "))
 	} else {
 		fmt.Fprintf(&tb, "  %%r = call %s %%fn(%s)\n  %%rp = getelementptr %s, ptr %%pk, i32 0, i32 1\n", e.lty(retType), strings.Join(callArgs, ", "), sty)
 		if resolve.IsBool(retType) {
 			fmt.Fprintf(&tb, "  %%rz = zext i1 %%r to i8\n  store i8 %%rz, ptr %%rp\n")
-		} else if !isZeroSize(retType) {
+		} else if !e.isZeroSize(retType) {
 			fmt.Fprintf(&tb, "  store %s %%r, ptr %%rp\n", e.lty(retType))
 		}
 	}
@@ -1500,7 +1487,7 @@ func (fe *fnEmit) spawn(c *ir.Call) {
 	for _, a := range args {
 		blockTypes = append(blockTypes, a.Type)
 	}
-	bl := layout.Of(&resolve.Tuple{Elems: blockTypes})
+	bl := e.layout().Of(&resolve.Tuple{Elems: blockTypes})
 	size := fmt.Sprintf("%d", bl.Size)
 	roff := fmt.Sprintf("%d", bl.Fields[1])
 	if c.Intrinsic == "scope.spawn" {
@@ -1515,7 +1502,7 @@ func (fe *fnEmit) spawn(c *ir.Call) {
 // in t's width and signedness, returning the result and overflow flag names.
 func (fe *fnEmit) withOverflow(name string, t resolve.Type, l, r *ir.Value) (res, ov string) {
 	lt := fe.e.mty(t)
-	_, sg := intBits(t)
+	_, sg := fe.e.intBits(t)
 	pre := "u"
 	if sg {
 		pre = "s"
@@ -1539,7 +1526,7 @@ func (fe *fnEmit) option(d *ir.Value, lt, ov, res string) {
 	fe.emit("%s = select i1 %s, i8 1, i8 0", tag, ov)
 	fe.emit("store i8 %s, ptr %s", tag, out)
 	pp := fe.next("t")
-	fe.emit("%s = getelementptr i8, ptr %s, i64 %d", pp, out, off)
+	fe.emit("%s = getelementptr i8, ptr %s, %s %d", pp, out, fe.e.word(), off)
 	fe.emit("store %s %s, ptr %s", lt, res, pp)
 	fe.loadResult(d, out)
 }

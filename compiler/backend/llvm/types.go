@@ -33,13 +33,31 @@ type emitter struct {
 	abiDeclared bool
 	errs        []error
 	thunks      int
-	loopIDs     int // distinct LLVM loop metadata nodes in this codegen unit
-	dbg          *debugInfo       // DWARF metadata, nil without debug info
-	rec          *recording       // runtime-entry requests, nil unless Options.Record
-	multiUnit   bool             // true in EmitUnits (parallel codegen units)
+	loopIDs     int               // distinct LLVM loop metadata nodes in this codegen unit
+	dbg         *debugInfo        // DWARF metadata, nil without debug info
+	rec         *recording        // runtime-entry requests, nil unless Options.Record
+	multiUnit   bool              // true in EmitUnits (parallel codegen units)
 	unitFuncs   map[*ir.Func]bool // functions defined or already declared in this unit
-	globalFnLoc map[string]int64 // pre-assigned global fnLoc indices in multiUnit mode
+	globalFnLoc map[string]int64  // pre-assigned global fnLoc indices in multiUnit mode
 }
+
+// word is the integer type for addresses, offsets and lengths. Keep fixed
+// i64 fields (in particular source spans) independent of the target width.
+func (e *emitter) word() string {
+	if e.layout().PtrSize() == 4 {
+		return "i32"
+	}
+	return "i64"
+}
+
+func (e *emitter) seqTy() string {
+	if e.layout().PtrSize() == 4 {
+		return "{ ptr, i32 }"
+	}
+	return "{ ptr, i64 }"
+}
+
+func (e *emitter) layout() layout.Context { return layout.ForTarget(e.opts.Triple) }
 
 // lty maps a type to its LLVM type in registers (bool is i1).
 func (e *emitter) lty(t resolve.Type) string {
@@ -56,6 +74,8 @@ func (e *emitter) lty(t resolve.Type) string {
 			return "i8"
 		case "i16", "u16":
 			return "i16"
+		case "isize", "usize":
+			return e.word()
 		case "i32", "u32":
 			return "i32"
 		}
@@ -71,11 +91,11 @@ func (e *emitter) lty(t resolve.Type) string {
 		return "ptr"
 	case *resolve.Access:
 		if seq, _ := accessInfo(x); seq {
-			return "{ ptr, i64 }"
+			return e.seqTy()
 		}
 		return "ptr"
 	case *resolve.Slice:
-		return "{ ptr, i64 }"
+		return e.seqTy()
 	case *resolve.Array:
 		e.sizeCheck(t)
 		return fmt.Sprintf("[%d x %s]", x.Len, e.mty(x.Elem))
@@ -94,9 +114,9 @@ func (e *emitter) lty(t resolve.Type) string {
 	return "{}"
 }
 
-// sizeCheck reports a type whose layout saturated at layout.MaxSize.
+// sizeCheck reports a type whose layout saturated at the target limit.
 func (e *emitter) sizeCheck(t resolve.Type) {
-	if layout.Of(t).Size >= layout.MaxSize {
+	if e.layout().Of(t).Size >= e.layout().MaxSize() {
 		e.errs = append(e.errs, fmt.Errorf("type %s is too large for the target", t))
 	}
 }
@@ -140,7 +160,7 @@ func (e *emitter) namedType(n *resolve.Named) string {
 		// shape only matters for the aggregate value passed and stored as a
 		// whole, which this keeps to one store per word (a tag field followed
 		// by a byte array of padding became a store per byte)
-		li := layout.Of(n)
+		li := e.layout().Of(n)
 		unit := li.Align * 8
 		if li.Align > 8 {
 			unit = 64
@@ -182,8 +202,8 @@ func isUnit(t resolve.Type) bool {
 // an LLVM load or store of a 0-byte type triggers an AddressSanitizer bug at
 // -O0 (checking address - 1), so zero-sized reads yield zeroinitializer and
 // writes are no-ops.
-func isZeroSize(t resolve.Type) bool {
-	return isUnit(t) || layout.Of(t).Size == 0
+func (e *emitter) isZeroSize(t resolve.Type) bool {
+	return isUnit(t) || e.layout().Of(t).Size == 0
 }
 
 // glueFor returns the symbol of the drop glue function `void(ptr)` for t,
@@ -205,7 +225,7 @@ func (e *emitter) glueFor(t resolve.Type) string {
 		eg := e.glueFor(x.Elem)
 		if eg != "null" {
 			// elements in reverse order
-			fmt.Fprintf(&b, "  br label %%loop\nloop:\n  %%i = phi i64 [ %d, %%entry ], [ %%next, %%body ]\n  %%done = icmp eq i64 %%i, 0\n  br i1 %%done, label %%exit, label %%body\nbody:\n  %%next = sub i64 %%i, 1\n  %%ep = getelementptr %s, ptr %%p, i64 %%next\n  call void %s(ptr %%ep)\n  br label %%loop\nexit:\n", x.Len, e.mty(x.Elem), eg)
+			fmt.Fprintf(&b, "  br label %%loop\nloop:\n  %%i = phi %s [ %d, %%entry ], [ %%next, %%body ]\n  %%done = icmp eq %[1]s %%i, 0\n  br i1 %%done, label %%exit, label %%body\nbody:\n  %%next = sub %[1]s %%i, 1\n  %%ep = getelementptr %[3]s, ptr %%p, %[1]s %%next\n  call void %[4]s(ptr %%ep)\n  br label %%loop\nexit:\n", e.word(), x.Len, e.mty(x.Elem), eg)
 		}
 	case *resolve.Named:
 		e.namedGlue(&b, x)
@@ -235,7 +255,6 @@ func (e *emitter) namedGlue(b *strings.Builder, n *resolve.Named) {
 		return &resolve.Unit{}
 	}
 	if layout.Opaque(n) {
-		li := layout.Of(elem(0))
 		eg := e.glueFor(elem(0))
 		switch n.Decl.Name {
 		case "Shared":
@@ -259,7 +278,6 @@ func (e *emitter) namedGlue(b *strings.Builder, n *resolve.Named) {
 			e.declare("kern_join_drop", "void (ptr, ptr)")
 			fmt.Fprintf(b, "  %%h = load ptr, ptr %%p\n  call void @kern_join_drop(ptr %%h, ptr %s)\n", eg)
 		}
-		_ = li
 		return
 	}
 	ty := e.namedType(n)
@@ -282,7 +300,7 @@ func (e *emitter) namedGlue(b *strings.Builder, n *resolve.Named) {
 			}
 		}
 	case resolve.KindUnion:
-		li := layout.Of(n)
+		li := e.layout().Of(n)
 		tagTy := "i8"
 		if li.TagSize == 2 {
 			tagTy = "i16"
@@ -294,11 +312,11 @@ func (e *emitter) namedGlue(b *strings.Builder, n *resolve.Named) {
 		b.WriteString(" ]\n")
 		for _, v := range n.Decl.Variants {
 			fmt.Fprintf(b, "v%d:\n", v.Index)
-			offs := layout.VariantLayout(n, v)
+			offs := e.layout().VariantLayout(n, v)
 			for i := len(v.Fields) - 1; i >= 0; i-- {
 				ft := resolve.Subst(v.Fields[i].Type, args)
 				if g := e.glueFor(ft); g != "null" {
-					fmt.Fprintf(b, "  %%v%d.f%d = getelementptr i8, ptr %%p, i64 %d\n  call void %s(ptr %%v%d.f%d)\n", v.Index, i, offs[i], g, v.Index, i)
+					fmt.Fprintf(b, "  %%v%d.f%d = getelementptr i8, ptr %%p, %s %d\n  call void %s(ptr %%v%d.f%d)\n", v.Index, i, e.word(), offs[i], g, v.Index, i)
 				}
 			}
 			b.WriteString("  br label %done\n")

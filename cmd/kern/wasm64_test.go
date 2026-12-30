@@ -255,43 +255,50 @@ func TestWasmCLIToolAndOutputErrors(t *testing.T) {
 }
 
 func TestWasmCLIBuildAndAssembly(t *testing.T) {
-	targets, err := exec.Command("clang", "--print-targets").Output()
-	_, linkErr := exec.LookPath("wasm-ld")
-	if err != nil || !bytes.Contains(targets, []byte("wasm64")) || linkErr != nil {
-		if os.Getenv("KERN_REQUIRE_WASM64") == "1" {
-			t.Fatal("required wasm64 Clang/LLD missing")
-		}
-		t.Skip("needs Clang with wasm64 and wasm-ld")
-	}
-	dir := inProject(t, map[string]string{"m.kern": wasmSource + "func unused() { println() }\n", "kern.mod": wasmManifest, "child/empty": ""})
-	t.Chdir(filepath.Join(dir, "child"))
-	t.Setenv("KERN_STACK_BYTES", "524288")
-	for _, opt := range []string{"--opt=debug", "--opt=release"} {
-		args := []string{"build", opt, "--emit-llvm=artifact.ll", "--stack-bytes=65537"}
-		output := "../module.wasm"
-		if opt == "--opt=release" {
-			output = "override"
-			args = append(args, "-o", output)
-		}
-		wasmOK(t, "", args...)
-		b, err := os.ReadFile(output)
-		if err != nil || !bytes.HasPrefix(b, []byte("\x00asm\x01\x00\x00\x00")) || !bytes.Contains(b, []byte("kern.abi\x01")) {
-			t.Fatalf("invalid artifact: %v", err)
-		}
-		ir, err := os.ReadFile("artifact.ll")
-		if err != nil || !bytes.Contains(ir, []byte(`target triple = "`+target.Wasm64+`"`)) || bytes.Contains(ir, []byte("kern_run_main")) {
-			t.Fatalf("wrong LLVM output: %v\n%s", err, ir)
-		}
-		out := wasmOK(t, "", "emit-asm", opt)
-		var result struct{ Result diag.EmitAsmResult }
-		if err := json.Unmarshal([]byte(out), &result); err != nil || result.Result.Target != target.Wasm64 || !strings.Contains(result.Result.Asm, "twice") {
-			t.Fatalf("assembly response: %v %s", err, out)
-		}
-		cmd := exec.Command("clang", "--target="+target.Wasm64, "-x", "assembler", "-c", "-", "-o", "assembled.o")
-		cmd.Stdin = strings.NewReader(result.Result.Asm)
-		if log, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("assembly: %v\n%s", err, log)
-		}
+	for _, tc := range []struct{ arch, triple, abi string }{
+		{"wasm64", target.Wasm64, "kern.abi\x01"}, {"wasm32", target.Wasm32, "kern.abi\x02"},
+	} {
+		t.Run(tc.arch, func(t *testing.T) {
+
+			targets, err := exec.Command("clang", "--print-targets").Output()
+			_, linkErr := exec.LookPath("wasm-ld")
+			if err != nil || !bytes.Contains(targets, []byte(tc.arch)) || linkErr != nil {
+				if os.Getenv("KERN_REQUIRE_"+strings.ToUpper(tc.arch)) == "1" {
+					t.Fatal("required Wasm Clang/LLD missing")
+				}
+				t.Skip("needs Clang with WebAssembly and wasm-ld")
+			}
+			dir := inProject(t, map[string]string{"m.kern": wasmSource + "func unused() { println() }\n", "kern.mod": strings.ReplaceAll(wasmManifest, "wasm64", tc.arch), "child/empty": ""})
+			t.Chdir(filepath.Join(dir, "child"))
+			t.Setenv("KERN_STACK_BYTES", "524288")
+			for _, opt := range []string{"--opt=debug", "--opt=release"} {
+				args := []string{"build", opt, "--emit-llvm=artifact.ll", "--stack-bytes=65537"}
+				output := "../module.wasm"
+				if opt == "--opt=release" {
+					output = "override"
+					args = append(args, "-o", output)
+				}
+				wasmOK(t, "", args...)
+				b, err := os.ReadFile(output)
+				if err != nil || !bytes.HasPrefix(b, []byte("\x00asm\x01\x00\x00\x00")) || !bytes.Contains(b, []byte(tc.abi)) {
+					t.Fatalf("invalid artifact: %v", err)
+				}
+				ir, err := os.ReadFile("artifact.ll")
+				if err != nil || !bytes.Contains(ir, []byte(`target triple = "`+tc.triple+`"`)) || bytes.Contains(ir, []byte("kern_run_main")) {
+					t.Fatalf("wrong LLVM output: %v\n%s", err, ir)
+				}
+				out := wasmOK(t, "", "emit-asm", opt)
+				var result struct{ Result diag.EmitAsmResult }
+				if err := json.Unmarshal([]byte(out), &result); err != nil || result.Result.Target != tc.triple || !strings.Contains(result.Result.Asm, "twice") {
+					t.Fatalf("assembly response: %v %s", err, out)
+				}
+				cmd := exec.Command("clang", "--target="+tc.triple, "-x", "assembler", "-c", "-", "-o", "assembled.o")
+				cmd.Stdin = strings.NewReader(result.Result.Asm)
+				if log, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("assembly: %v\n%s", err, log)
+				}
+			}
+		})
 	}
 }
 

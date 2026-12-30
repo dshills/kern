@@ -13,7 +13,7 @@ import (
 type ssaPlan struct {
 	refs map[*ir.Local]int // references including address-taking operations
 	// paramAddr maps view/edit/out parameters directly to their incoming LLVM
-	// pointer (or {ptr, i64} sequence) register, eliminating their stack slot
+	// pointer (or {ptr, usize} sequence) register, eliminating their stack slot
 	// and every reload in place().
 	paramAddr map[*ir.Local]string
 	// paramVal maps non-mutated, non-address-taken by-value parameters directly
@@ -151,7 +151,7 @@ func planSSA(e *emitter, f *ir.Func) ssaPlan {
 				if _, isAcc := l.Type.(*resolve.Access); isAcc {
 					continue
 				}
-				if !addrTaken[l] && stores[l] == 0 && !typeMismatch[l] && !isLarge(l.Type) && !isUnit(l.Type) {
+				if !addrTaken[l] && stores[l] == 0 && !typeMismatch[l] && !e.isLarge(l.Type) && !isUnit(l.Type) {
 					plan.paramVal[l] = fmt.Sprintf("%%p%d", idx)
 				}
 			}
@@ -161,7 +161,7 @@ func planSSA(e *emitter, f *ir.Func) ssaPlan {
 			plan.deadLocal[l] = true
 			continue
 		}
-		if addrTaken[l] || typeMismatch[l] || stores[l] == 0 || isLarge(l.Type) || isUnit(l.Type) {
+		if addrTaken[l] || typeMismatch[l] || stores[l] == 0 || e.isLarge(l.Type) || isUnit(l.Type) {
 			continue
 		}
 		if _, isAcc := l.Type.(*resolve.Access); isAcc {

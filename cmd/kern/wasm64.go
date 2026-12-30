@@ -101,9 +101,7 @@ func prepareWasm(pr project.Result, level, triple string) (mod *ir.Module, expor
 }
 
 func wasmCommand(req Request, wire string, pr project.Result, cfg target.Config, opts wasm.Options, stdout, stderr io.Writer) int {
-	if cfg.Triple == target.Wasm32 {
-		return failAt(stdout, wire, "CLI_INVALID_FLAGS", "wasm32 currently supports checking and inspection only")
-	}
+	opts.Triple = cfg.Triple
 	for _, file := range pr.Files {
 		if project.TestFile(file.Name) {
 			return failAt(stdout, wire, "CLI_INVALID_FLAGS", "test file %s is not a library input", file.Name)

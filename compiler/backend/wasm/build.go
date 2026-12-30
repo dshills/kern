@@ -1,4 +1,4 @@
-// Package wasm builds and checks the binary interface of Memory64 libraries.
+// Package wasm builds and checks the binary interface of core Wasm libraries.
 // It has no dependency on a board, system C library, SDK or JavaScript engine.
 package wasm
 
@@ -20,6 +20,7 @@ import (
 // usable size, excluding the reserved bytes at the bottom of the stack.
 // Inputs includes all the source files and the project manifest if present.
 type Options struct {
+	Triple     string // canonical Wasm triple, defaults to wasm64 for existing callers
 	Opt        string
 	StackBytes uint64
 	Out        string
@@ -27,17 +28,40 @@ type Options struct {
 	Inputs     []string
 }
 
-func toolFailure(tool, stage string, err error) []diag.Diagnostic {
-	return []diag.Diagnostic{diag.New("WASM_TOOLCHAIN", "", diag.Span{}, "%s %s for %s: %v", tool, stage, target.Wasm64, err)}
+// Select the complete binary contract once for Clang, LLD and inspection.
+// The ABI byte and the linked memory width are checked independently.
+type abi struct {
+	triple, linkerFlag                string
+	addressType, memoryFlags, version byte
+}
+
+func abiFor(triple string) (abi, error) {
+	switch target.Canonical(triple) {
+	case target.Wasm32:
+		return abi{target.Wasm32, "-mwasm32", 0x7f, 0, 2}, nil
+	case "", target.Wasm64:
+		return abi{target.Wasm64, "-mwasm64", 0x7e, 4, 1}, nil
+	}
+	return abi{}, fmt.Errorf("unsupported Wasm library target %q", triple)
+}
+
+func (a abi) toolFailure(tool, stage string, err error) []diag.Diagnostic {
+	return []diag.Diagnostic{diag.New("WASM_TOOLCHAIN", "", diag.Span{}, "%s %s for %s: %v", tool, stage, a.triple, err)}
 }
 
 // Clang's default CPU features change with the toolchain. Start at MVP
-// and opt in to the ABI v1 features on both IR and C compilation.
-func clang(input []byte, args ...string) ([]byte, error) {
+// and opt in to the selected features on both IR and C compilation.
+func (a abi) clang(input []byte, args ...string) ([]byte, error) {
 	options := []string{
-		"--target=" + target.Wasm64, "-mcpu=mvp", "-mbulk-memory",
+		"--target=" + a.triple, "-Werror=override-module", "-mcpu=mvp", "-mbulk-memory",
 		"-mmutable-globals", "-msign-ext", "-mnontrapping-fptoint",
 		"-mreference-types", "-mmultivalue",
+	}
+	if a.triple == target.Wasm32 {
+		// LLVM decides the final frame after inlining, spills and alignment.
+		// Make the emitter's warn-stack-size limit mandatory: a frame near
+		// 4 GiB can wrap a 32-bit subtraction back into the valid stack.
+		options = append(options, "-Werror=unknown-warning-option", "-Werror=frame-larger-than")
 	}
 	cmd := exec.Command("clang", append(options, args...)...)
 	cmd.Stdin = bytes.NewReader(input)
@@ -59,24 +83,29 @@ func level(opts Options) string {
 
 // Assembly emits only the library assembly, without invoking the linker.
 func Assembly(irText string, opts Options) (string, []diag.Diagnostic, error) {
-	b, err := clang([]byte(irText), level(opts), "-S", "-x", "ir", "-", "-o", "-")
+	a, err := abiFor(opts.Triple)
 	if err != nil {
-		return "", toolFailure("clang", "assembly", err), nil
+		return "", nil, err
+	}
+	b, err := a.clang([]byte(irText), level(opts), "-S", "-x", "ir", "-", "-o", "-")
+	if err != nil {
+		return "", a.toolFailure("clang", "assembly", err), nil
 	}
 	if len(b) == 0 {
-		return "", toolFailure("clang", "assembly", fmt.Errorf("no assembly emitted")), nil
+		return "", a.toolFailure("clang", "assembly", fmt.Errorf("no assembly emitted")), nil
 	}
 	return string(b), nil, nil
 }
 
 type linker struct {
+	abi
 	top     uint64
 	imports string
 }
 
 func (l linker) link(out string, exports []target.Export, objects ...string) error {
 	args := []string{
-		"-mwasm64", "--no-entry", "--stack-first", "-z", "stack-size=" + strconv.FormatUint(l.top, 10),
+		l.linkerFlag, "--no-entry", "--stack-first", "-z", "stack-size=" + strconv.FormatUint(l.top, 10),
 		"--export-memory", "--fatal-warnings", "--allow-undefined-file=" + l.imports,
 		"--strip-all", "-o", out,
 	}
@@ -93,7 +122,7 @@ func (l linker) link(out string, exports []target.Export, objects ...string) err
 // Exercise the actual tool pair and flags rather than guessing from version
 // numbers. The undefined trap is intentional and checks the import contract.
 func (l linker) probe(dir string) []diag.Diagnostic {
-	const probe = `target triple = "wasm64-unknown-unknown"
+	probe := `target triple = "` + l.triple + `"
 declare void @kern_trap(i32, i64, i64, ptr)
 define void @probe() {
   call void @kern_trap(i32 1, i64 0, i64 0, ptr null)
@@ -102,19 +131,19 @@ define void @probe() {
 `
 	obj := filepath.Join(dir, "probe.o")
 	out := filepath.Join(dir, "probe.wasm")
-	if _, err := clang([]byte(probe), "-c", "-x", "ir", "-", "-o", obj); err != nil {
-		return toolFailure("clang", "capability probe", err)
+	if _, err := l.clang([]byte(probe), "-c", "-x", "ir", "-", "-o", obj); err != nil {
+		return l.toolFailure("clang", "capability probe", err)
 	}
 	exports := []target.Export{{Name: "probe"}}
 	if err := l.link(out, exports, obj); err != nil {
-		return toolFailure("wasm-ld", "capability probe", err)
+		return l.toolFailure("wasm-ld", "capability probe", err)
 	}
 	b, err := os.ReadFile(out)
 	if err == nil {
-		err = inspect(append(b, abiSection...), exports, l.top)
+		err = l.inspect(l.withABI(b), exports, l.top)
 	}
 	if err != nil {
-		return toolFailure("wasm-ld", "capability probe", err)
+		return l.toolFailure("wasm-ld", "capability probe", err)
 	}
 	return nil
 }
@@ -122,8 +151,8 @@ define void @probe() {
 // The support routines are permitted no linear stack usage. Reject a
 // toolchain which spills to the linear stack or turns multiplication in
 // __multi3 back into a recursive call. Assemble exactly the checked text.
-func supportObject(obj string) error {
-	asm, err := clang(llvm.WasmSupportC, "-O2", "-ffreestanding", "-fno-builtin", "-nostdlib", "-S", "-x", "c", "-", "-o", "-")
+func (a abi) supportObject(obj string) error {
+	asm, err := a.clang(llvm.WasmSupportC, "-O2", "-ffreestanding", "-fno-builtin", "-nostdlib", "-S", "-x", "c", "-", "-o", "-")
 	if err != nil {
 		return err
 	}
@@ -136,13 +165,17 @@ func supportObject(obj string) error {
 			return fmt.Errorf("arithmetic helpers require recursive __multi3")
 		}
 	}
-	_, err = clang(asm, "-c", "-x", "assembler", "-", "-o", obj)
+	_, err = a.clang(asm, "-c", "-x", "assembler", "-", "-o", obj)
 	return err
 }
 
 // Build compiles the exact LLVM input supplied by the front end. Report
 // environmental failures as diagnostics and compiler invariants as errors.
 func Build(irText string, exports []target.Export, opts Options) ([]diag.Diagnostic, error) {
+	a, err := abiFor(opts.Triple)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkPaths(opts); err != nil {
 		return outputFailure(err), nil
 	}
@@ -152,7 +185,7 @@ func Build(irText string, exports []target.Export, opts Options) ([]diag.Diagnos
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	l := linker{top: opts.StackBytes + 16, imports: filepath.Join(dir, "imports")}
+	l := linker{abi: a, top: opts.StackBytes + 16, imports: filepath.Join(dir, "imports")}
 	if err := os.WriteFile(l.imports, []byte("kern_trap\n"), 0600); err != nil {
 		return outputFailure(err), nil
 	}
@@ -162,27 +195,27 @@ func Build(irText string, exports []target.Export, opts Options) ([]diag.Diagnos
 	obj := filepath.Join(dir, "library.o")
 	support := filepath.Join(dir, "support.o")
 	out := filepath.Join(dir, "library.wasm")
-	if _, err := clang([]byte(irText), level(opts), "-c", "-x", "ir", "-", "-o", obj); err != nil {
-		return toolFailure("clang", "compile", err), nil
+	if _, err := a.clang([]byte(irText), level(opts), "-c", "-x", "ir", "-", "-o", obj); err != nil {
+		return a.toolFailure("clang", "compile", err), nil
 	}
-	if err := supportObject(support); err != nil {
-		return toolFailure("clang", "compile support", err), nil
+	if err := a.supportObject(support); err != nil {
+		return a.toolFailure("clang", "compile support", err), nil
 	}
 	if err := l.link(out, exports, obj, support); err != nil {
 		// Missing symbols on a qualified toolchain are compiler bugs.
 		// Never relax undefined-symbol or signature checking to compensate.
 		if strings.Contains(err.Error(), "undefined symbol") || strings.Contains(err.Error(), "signature mismatch") {
-			return nil, fmt.Errorf("wasm-ld: broken %s dependency or signature: %w", target.Wasm64, err)
+			return nil, fmt.Errorf("wasm-ld: broken %s dependency or signature: %w", a.triple, err)
 		}
-		return toolFailure("wasm-ld", "link", err), nil
+		return a.toolFailure("wasm-ld", "link", err), nil
 	}
 	b, err := os.ReadFile(out)
 	if err != nil {
 		return nil, fmt.Errorf("wasm-ld did not produce a readable module: %w", err)
 	}
-	b = append(b, abiSection...)
-	if err := inspect(b, exports, l.top); err != nil {
-		return nil, fmt.Errorf("linked %s module: %w", target.Wasm64, err)
+	b = a.withABI(b)
+	if err := a.inspect(b, exports, l.top); err != nil {
+		return nil, fmt.Errorf("linked %s module: %w", a.triple, err)
 	}
 	if err := publish(opts, b, []byte(irText), os.Rename); err != nil {
 		return outputFailure(err), nil

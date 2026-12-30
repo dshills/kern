@@ -9,7 +9,6 @@ import (
 
 	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/ir"
-	"github.com/dshills/kern/compiler/layout"
 	"github.com/dshills/kern/compiler/resolve"
 )
 
@@ -18,7 +17,7 @@ import (
 // pl is a computed place: a pointer with the pointee's static type, or a
 // sequence {ptr, len} with its element type.
 type pl struct {
-	ptr    string // register holding ptr, or the {ptr,i64} aggregate when seq
+	ptr    string // register holding ptr, or the {ptr, usize} aggregate when seq
 	ty     resolve.Type
 	seq    bool
 	elem   resolve.Type
@@ -75,6 +74,16 @@ func (fe *fnEmit) step(cur pl, el ir.PathElem) pl {
 	return next
 }
 
+// LLVM's inbounds GEP treats its scaled offset as signed. A valid wasm32
+// sequence can cross the signed 2 GiB boundary, so retain the bounds
+// checks but do not promise LLVM that the scaled offset fits in an i32.
+func (e *emitter) indexedGEP() string {
+	if e.layout().PtrSize() == 4 {
+		return "getelementptr"
+	}
+	return "getelementptr inbounds"
+}
+
 func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 	switch el.Kind {
 	case ir.PathField:
@@ -98,18 +107,18 @@ func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 			return cur
 		}
 		vd := n.Decl.Variants[el.Tag]
-		offs := layout.VariantLayout(n, vd)
+		offs := fe.e.layout().VariantLayout(n, vd)
 		fts := resolve.VariantFieldTypes(n, vd)
 		r := fe.next("t")
-		fe.emit("%s = getelementptr inbounds i8, ptr %s, i64 %d", r, cur.ptr, offs[el.Field])
+		fe.emit("%s = %s i8, ptr %s, %s %d", r, fe.e.indexedGEP(), cur.ptr, fe.e.word(), offs[el.Field])
 		return pl{ptr: r, ty: fts[el.Field]}
 	case ir.PathIndex:
 		idx := fe.v(el.Index)
 		if cur.seq {
 			base := fe.next("t")
-			fe.emit("%s = extractvalue { ptr, i64 } %s, 0", base, cur.ptr)
+			fe.emit("%s = extractvalue %s %s, 0", base, fe.e.seqTy(), cur.ptr)
 			r := fe.next("t")
-			fe.emit("%s = getelementptr inbounds %s, ptr %s, i64 %s", r, fe.e.mty(cur.elem), base, idx)
+			fe.emit("%s = %s %s, ptr %s, %s %s", r, fe.e.indexedGEP(), fe.e.mty(cur.elem), base, fe.e.word(), idx)
 			return pl{ptr: r, ty: cur.elem}
 		}
 		arr, ok := cur.ty.(*resolve.Array)
@@ -118,7 +127,7 @@ func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 			return cur
 		}
 		r := fe.next("t")
-		fe.emit("%s = getelementptr inbounds %s, ptr %s, i64 0, i64 %s", r, fe.e.lty(arr), cur.ptr, idx)
+		fe.emit("%s = %s %s, ptr %s, %s 0, %s %s", r, fe.e.indexedGEP(), fe.e.lty(arr), cur.ptr, fe.e.word(), fe.e.word(), idx)
 		return pl{ptr: r, ty: arr.Elem}
 	case ir.PathSlice:
 		lo, hi := fe.v(el.Lo), fe.v(el.Hi)
@@ -126,7 +135,7 @@ func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 		var elem resolve.Type
 		if cur.seq {
 			b := fe.next("t")
-			fe.emit("%s = extractvalue { ptr, i64 } %s, 0", b, cur.ptr)
+			fe.emit("%s = extractvalue %s %s, 0", b, fe.e.seqTy(), cur.ptr)
 			base, elem = b, cur.elem
 		} else {
 			arr, ok := cur.ty.(*resolve.Array)
@@ -137,13 +146,13 @@ func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 			base, elem = cur.ptr, arr.Elem
 		}
 		p := fe.next("t")
-		fe.emit("%s = getelementptr inbounds %s, ptr %s, i64 %s", p, fe.e.mty(elem), base, lo)
+		fe.emit("%s = %s %s, ptr %s, %s %s", p, fe.e.indexedGEP(), fe.e.mty(elem), base, fe.e.word(), lo)
 		ln := fe.next("t")
-		fe.emit("%s = sub i64 %s, %s", ln, hi, lo)
+		fe.emit("%s = sub %s %s, %s", ln, fe.e.word(), hi, lo)
 		s1 := fe.next("t")
-		fe.emit("%s = insertvalue { ptr, i64 } undef, ptr %s, 0", s1, p)
+		fe.emit("%s = insertvalue %s undef, ptr %s, 0", s1, fe.e.seqTy(), p)
 		s2 := fe.next("t")
-		fe.emit("%s = insertvalue { ptr, i64 } %s, i64 %s, 1", s2, s1, ln)
+		fe.emit("%s = insertvalue %s %s, %s %s, 1", s2, fe.e.seqTy(), s1, fe.e.word(), ln)
 		return pl{ptr: s2, seq: true, elem: elem, ty: &resolve.Slice{Elem: elem}}
 	}
 	return cur
@@ -152,7 +161,7 @@ func (fe *fnEmit) step1(cur pl, el ir.PathElem) pl {
 // loadVal loads a value into dst from ptr, bypassing memory for zero-sized
 // types so LLVM never emits a 0-byte load.
 func (fe *fnEmit) loadVal(dst *ir.Value, ptr string) {
-	if isZeroSize(dst.Type) {
+	if fe.e.isZeroSize(dst.Type) {
 		fe.vals[dst] = "zeroinitializer"
 		return
 	}
@@ -186,7 +195,7 @@ func (fe *fnEmit) storeTo(t resolve.Type, val, ptr string) {
 		fe.emit("store i8 %s, ptr %s", r, ptr)
 		return
 	}
-	if isZeroSize(t) {
+	if fe.e.isZeroSize(t) {
 		return
 	}
 	fe.emit("store %s %s, ptr %s%s", fe.e.lty(t), val, ptr, fe.alignSuffix())
@@ -217,7 +226,7 @@ func trapKind(k string) int {
 	return len(trapKinds) - 1
 }
 
-func intBits(t resolve.Type) (int, bool) {
+func (e *emitter) intBits(t resolve.Type) (int, bool) {
 	p, ok := t.(*resolve.Prim)
 	if !ok {
 		return 0, false
@@ -229,7 +238,9 @@ func intBits(t resolve.Type) (int, bool) {
 		return 16, p.Name[0] == 'i'
 	case "i32", "u32":
 		return 32, p.Name[0] == 'i'
-	case "i64", "u64", "isize", "usize":
+	case "isize", "usize":
+		return 8 * e.layout().PtrSize(), p.Name[0] == 'i'
+	case "i64", "u64":
 		return 64, p.Name[0] == 'i'
 	}
 	return 0, false
@@ -263,7 +274,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 			fe.vals[i.Dst] = p.ptr
 			return
 		}
-		if isLarge(i.Dst.Type) {
+		if fe.e.isLarge(i.Dst.Type) {
 			fe.loadLarge(i.Dst, p.ptr)
 			return
 		}
@@ -309,7 +320,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 			}
 		}
 		p := fe.place(i.Src)
-		if isLarge(i.Dst.Type) {
+		if fe.e.isLarge(i.Dst.Type) {
 			fe.loadLarge(i.Dst, p.ptr)
 			return
 		}
@@ -335,8 +346,8 @@ func (fe *fnEmit) instr(in ir.Instr) {
 				return
 			}
 			s1 := fe.next("t")
-			fe.emit("%s = insertvalue { ptr, i64 } undef, ptr %s, 0", s1, p.ptr)
-			fe.emit("%s = insertvalue { ptr, i64 } %s, i64 %d, 1", fe.v(i.Dst), s1, arr.Len)
+			fe.emit("%s = insertvalue %s undef, ptr %s, 0", s1, fe.e.seqTy(), p.ptr)
+			fe.emit("%s = insertvalue %s %s, %s %d, 1", fe.v(i.Dst), fe.e.seqTy(), s1, fe.e.word(), arr.Len)
 			return
 		}
 		fe.vals[i.Dst] = p.ptr
@@ -354,7 +365,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 			fe.emit("%s = xor i1 %s, true", fe.v(i.Dst), fe.v(i.X))
 		} else if intr, ok := bitCountIntrinsics[i.Op]; ok {
 			// ctz/clz of zero is the width (is_zero_poison false); the result is u32
-			bits := layout.Of(i.X.Type).Size * 8
+			bits := fe.e.layout().Of(i.X.Type).Size * 8
 			r := fe.next("t")
 			if i.Op == "popcount" {
 				fe.e.declare(intr+"."+t, t+" ("+t+")")
@@ -395,7 +406,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 			return
 		}
 		if i.Index != nil {
-			// Fold only a successful comparison between literal i64
+			// Fold only a successful comparison between literal usize
 			// operands. Keep failing and dynamic checks on the usual
 			// trap path, including their source positions.
 			index, length := fe.v(i.Index), fe.v(i.Len)
@@ -403,14 +414,14 @@ func (fe *fnEmit) instr(in ir.Instr) {
 				return
 			}
 			c := fe.next("t")
-			fe.emit("%s = icmp uge i64 %s, %s", c, index, length)
+			fe.emit("%s = icmp uge %s %s, %s", c, fe.e.word(), index, length)
 			fe.check(c, "bounds", i.Pos)
 			return
 		}
 		c1 := fe.next("t")
-		fe.emit("%s = icmp ugt i64 %s, %s", c1, fe.v(i.Lo), fe.v(i.Hi))
+		fe.emit("%s = icmp ugt %s %s, %s", c1, fe.e.word(), fe.v(i.Lo), fe.v(i.Hi))
 		c2 := fe.next("t")
-		fe.emit("%s = icmp ugt i64 %s, %s", c2, fe.v(i.Hi), fe.v(i.Len))
+		fe.emit("%s = icmp ugt %s %s, %s", c2, fe.e.word(), fe.v(i.Hi), fe.v(i.Len))
 		c := fe.next("t")
 		fe.emit("%s = or i1 %s, %s", c, c1, c2)
 		fe.check(c, "bounds", i.Pos)
@@ -422,7 +433,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 	case *ir.Len:
 		p := fe.place(i.Place)
 		if p.seq {
-			fe.emit("%s = extractvalue { ptr, i64 } %s, 1", fe.v(i.Dst), p.ptr)
+			fe.emit("%s = extractvalue %s %s, 1", fe.v(i.Dst), fe.e.seqTy(), p.ptr)
 			return
 		}
 		if arr, ok := p.ty.(*resolve.Array); ok {
@@ -433,7 +444,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 	case *ir.MakeStruct:
 		n := i.Dst.Type.(*resolve.Named)
 		ty := e.namedType(n)
-		if isLarge(i.Dst.Type) {
+		if fe.e.isLarge(i.Dst.Type) {
 			tmp := fe.alloca(ty)
 			for k, f := range i.Fields {
 				p := fe.next("t")
@@ -470,11 +481,11 @@ func (fe *fnEmit) instr(in ir.Instr) {
 		if fe.repeatArray(i, arr, ty) {
 			return
 		}
-		if isLarge(i.Dst.Type) {
+		if fe.e.isLarge(i.Dst.Type) {
 			tmp := fe.alloca(ty)
 			for k, el := range i.Elems {
 				p := fe.next("t")
-				fe.emit("%s = getelementptr inbounds %s, ptr %s, i64 0, i64 %d", p, ty, tmp, k)
+				fe.emit("%s = %s %s, ptr %s, %s 0, %s %d", p, fe.e.indexedGEP(), ty, tmp, fe.e.word(), fe.e.word(), k)
 				fe.storeValue(el, p)
 			}
 			fe.addrs[i.Dst] = tmp
@@ -498,7 +509,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 			fe.vals[i.Dst] = "false"
 		} else if resolve.IsFloat(i.Dst.Type) {
 			fe.vals[i.Dst] = "0.0"
-		} else if b, ok := intBits(i.Dst.Type); ok && b > 0 {
+		} else if b, ok := fe.e.intBits(i.Dst.Type); ok && b > 0 {
 			fe.vals[i.Dst] = "0"
 		} else {
 			fe.vals[i.Dst] = "zeroinitializer"
@@ -506,7 +517,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 	case *ir.Tag:
 		p := fe.place(i.Place)
 		n := p.ty.(*resolve.Named)
-		li := layout.Of(n)
+		li := fe.e.layout().Of(n)
 		tagTy := "i8"
 		if li.TagSize == 2 {
 			tagTy = "i16"
@@ -588,8 +599,8 @@ func (fe *fnEmit) constant(c *ir.Const) {
 		}
 		e.strs = append(e.strs, fmt.Sprintf("%s = private unnamed_addr constant [%d x i8] c\"%s\"\n", name, len(c.Bytes), sb.String()))
 		s1 := fe.next("t")
-		fe.emit("%s = insertvalue { ptr, i64 } undef, ptr %s, 0", s1, name)
-		fe.emit("%s = insertvalue { ptr, i64 } %s, i64 %d, 1", fe.v(c.Dst), s1, len(c.Bytes))
+		fe.emit("%s = insertvalue %s undef, ptr %s, 0", s1, fe.e.seqTy(), name)
+		fe.emit("%s = insertvalue %s %s, %s %d, 1", fe.v(c.Dst), fe.e.seqTy(), s1, fe.e.word(), len(c.Bytes))
 		fe.strs[c.Dst] = c.Bytes
 	case resolve.IsBool(c.Dst.Type):
 		if c.Bool {
@@ -604,7 +615,7 @@ func (fe *fnEmit) constant(c *ir.Const) {
 		if c.Neg {
 			v = -v
 		}
-		bits, _ := intBits(c.Dst.Type)
+		bits, _ := fe.e.intBits(c.Dst.Type)
 		if bits > 0 && bits < 64 {
 			v &= 1<<uint(bits) - 1
 		}
@@ -622,9 +633,9 @@ func (fe *fnEmit) makeUnion(i *ir.MakeUnion) {
 		fe.tags[i.Dst] = i.Tag // a constant an atomic operation may take as its ordering
 	}
 	ty := fe.e.namedType(n)
-	li := layout.Of(n)
+	li := fe.e.layout().Of(n)
 	tmp := fe.alloca(ty)
-	if isLarge(i.Dst.Type) {
+	if fe.e.isLarge(i.Dst.Type) {
 		fe.zeroTo(tmp, li.Size)
 	} else {
 		fe.emit("store %s zeroinitializer, ptr %s", ty, tmp)
@@ -635,13 +646,13 @@ func (fe *fnEmit) makeUnion(i *ir.MakeUnion) {
 	}
 	fe.emit("store %s %d, ptr %s", tagTy, i.Tag, tmp)
 	vd := n.Decl.Variants[i.Tag]
-	offs := layout.VariantLayout(n, vd)
+	offs := fe.e.layout().VariantLayout(n, vd)
 	for k, f := range i.Fields {
 		p := fe.next("t")
-		fe.emit("%s = getelementptr i8, ptr %s, i64 %d", p, tmp, offs[k])
+		fe.emit("%s = getelementptr i8, ptr %s, %s %d", p, tmp, fe.e.word(), offs[k])
 		fe.storeValue(f, p)
 	}
-	if isLarge(i.Dst.Type) {
+	if fe.e.isLarge(i.Dst.Type) {
 		fe.addrs[i.Dst] = tmp
 		return
 	}
@@ -679,7 +690,13 @@ func (fe *fnEmit) binary(i *ir.Binary) {
 		fe.emit("%s = fcmp %s %s %s, %s", dst, fcmps[i.Op], lt, l, r)
 		return
 	}
-	bits, signed := intBits(t)
+	if _, raw := t.(*resolve.RawPtr); raw && (i.Op == "==" || i.Op == "!=") {
+		// A raw pointer has scalar identity. Aggregate equality glue would
+		// see no fields and incorrectly report every pair as equal.
+		fe.emit("%s = icmp %s ptr %s, %s", dst, cmpOps[i.Op], l, r)
+		return
+	}
+	bits, signed := fe.e.intBits(t)
 	if bits == 0 {
 		// aggregate equality: structural, through the type's equality glue
 		if i.Op == "==" || i.Op == "!=" {
@@ -763,7 +780,7 @@ func (fe *fnEmit) shiftCount(r *ir.Value, lt string, bits int, mode string) stri
 
 func (fe *fnEmit) checkOverflow(i *ir.CheckOverflow) {
 	t := i.L.Type
-	bits, signed := intBits(t)
+	bits, signed := fe.e.intBits(t)
 	if bits == 0 {
 		return
 	}
@@ -829,7 +846,7 @@ func (fe *fnEmit) checkConv(i *ir.CheckConv) {
 		nan := fe.next("t")
 		fe.emit("%s = fcmp uno %s %s, %s", nan, st, x, x)
 		fe.check(nan, "conversion", i.Pos)
-		tb, tsigned := intBits(to)
+		tb, tsigned := fe.e.intBits(to)
 		var lo, hi float64
 		if tsigned {
 			lo, hi = -ldexp(tb-1), ldexp(tb-1)
@@ -848,11 +865,11 @@ func (fe *fnEmit) checkConv(i *ir.CheckConv) {
 		fe.check(c, "conversion", i.Pos)
 		return
 	}
-	sb, ssigned := intBits(src)
+	sb, ssigned := fe.e.intBits(src)
 	if resolve.IsFloat(to) || sb == 0 {
 		return
 	}
-	tb, tsigned := intBits(to)
+	tb, tsigned := fe.e.intBits(to)
 	// widen the source to i64 (sign- or zero-extended) and compare against the target range
 	w := x
 	if sb < 64 {
@@ -949,7 +966,7 @@ func (fe *fnEmit) conv(i *ir.Conv) {
 			fe.emit("%s = fptrunc double %s to float", dst, x)
 		}
 	case resolve.IsFloat(src):
-		_, tsigned := intBits(to)
+		_, tsigned := fe.e.intBits(to)
 		if i.Saturate {
 			fe.e.declare(fmt.Sprintf("llvm.fpto%si.sat.%s.%s", map[bool]string{true: "s", false: "u"}[tsigned], tt, fltName(st)), tt+" ("+st+")")
 			fe.emit("%s = call %s @llvm.fpto%si.sat.%s.%s(%s %s)", dst, tt, map[bool]string{true: "s", false: "u"}[tsigned], tt, fltName(st), st, x)
@@ -961,15 +978,15 @@ func (fe *fnEmit) conv(i *ir.Conv) {
 			fe.emit("%s = fptoui %s %s to %s", dst, st, x, tt)
 		}
 	case resolve.IsFloat(to):
-		_, ssigned := intBits(src)
+		_, ssigned := fe.e.intBits(src)
 		if ssigned {
 			fe.emit("%s = sitofp %s %s to %s", dst, st, x, tt)
 		} else {
 			fe.emit("%s = uitofp %s %s to %s", dst, st, x, tt)
 		}
 	default:
-		sb, ssigned := intBits(src)
-		tb, _ := intBits(to)
+		sb, ssigned := fe.e.intBits(src)
+		tb, _ := fe.e.intBits(to)
 		switch {
 		case sb == tb:
 			fe.vals[i.Dst] = x
@@ -1007,7 +1024,7 @@ func (fe *fnEmit) term(t ir.Term) {
 		}
 		fe.emit("switch i32 %s, label %%%s [ %s ]", fe.v(x.Tag), fe.labels[x.Default], strings.Join(parts, " "))
 	case *ir.Ret:
-		if !cABI(fe.f) && retInMemory(fe.f.Rets) && len(x.Vals) == 1 {
+		if !cABI(fe.f) && fe.e.retInMemory(fe.f.Rets) && len(x.Vals) == 1 {
 			fe.storeValue(x.Vals[0], retSlot)
 			fe.emit("ret void")
 			return
