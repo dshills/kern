@@ -520,7 +520,7 @@ func (c *fnCtx) field(sc *scope, x *ast.FieldExpr) Type { return c.fieldWant(sc,
 // fieldWant types a field selection; a field of a packed struct is an
 // unaligned access and requires unsafe (rule 6.7), on every path.
 func (c *fnCtx) fieldWant(sc *scope, x *ast.FieldExpr, want Type) Type {
-	t := c.fieldWant1(sc, x, want)
+	t := c.fieldWant1(sc, x, want, nil)
 	if n, ok := valueOf(c.r.prog.Info.Types[x.X]).(*Named); ok && n.Decl.Packed {
 		c.unsafeUse(x.Pos, false)
 		if c.unsafe == 0 {
@@ -530,39 +530,77 @@ func (c *fnCtx) fieldWant(sc *scope, x *ast.FieldExpr, want Type) Type {
 	return t
 }
 
-func (c *fnCtx) fieldWant1(sc *scope, x *ast.FieldExpr, want Type) Type {
+// A callback must be fully specialized at the point it is taken. Bind
+// the implementation's parameter names, which can differ from the type's.
+func (c *fnCtx) memberValue(sc *scope, field *ast.FieldExpr, index *ast.IndexExpr, fd *FuncDecl, owner []Type, name string) Type {
+	pos := field.Pos
+	if index != nil {
+		pos = index.Pos
+	}
+	if len(fd.Params) > 0 && fd.Params[0].Self {
+		c.errorf("TYPE_MISMATCH", pos, "%s is a method; call it on a value", name)
+		return &Bad{}
+	}
+	if len(owner) != len(fd.OwnerParams) || index == nil && fd.ExplicitTypeParams != 0 {
+		c.errorf("TYPE_INFER_FAILED", pos, "%s as a value needs every type argument; call it, or wrap it in a function", name)
+		return &Bad{}
+	}
+	if isUnsafeOp(fd) {
+		c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", pos, "%s is an unsafe operation and cannot be used as a function value", name)
+		return &Bad{}
+	}
+	if !c.valueFunc(fd, pos, name) {
+		return &Bad{}
+	}
+	subst := make(map[string]Type, len(owner)+len(fd.TypeParams))
+	for i, tp := range fd.OwnerParams {
+		subst[tp.Name] = owner[i]
+	}
+	if index != nil {
+		if len(index.Args) != len(fd.TypeParams) {
+			c.errorf("TYPE_ARITY", pos, "%s expects %d type arguments, got %d", name, len(fd.TypeParams), len(index.Args))
+			return &Bad{}
+		}
+		before := len(c.r.prog.Diags)
+		args := c.typeArgsOf(sc, index.Args)
+		if len(c.r.prog.Diags) != before {
+			return &Bad{}
+		}
+		for i, tp := range fd.TypeParams {
+			subst[tp.Name] = args[i]
+		}
+		for i, tp := range fd.TypeParams {
+			c.r.checkConstraints(c.file, index.Args[i].Span(), args[i], tp, subst)
+		}
+	}
+	for _, w := range fd.Where {
+		c.r.checkConstraints(c.file, pos, subst[w.Name], w, subst)
+	}
+	c.r.prog.Info.StaticFuncs[field] = &StaticFunc{Func: fd, Subst: subst}
+	return Subst(fd.Type, subst)
+}
+
+func (c *fnCtx) fieldWant1(sc *scope, x *ast.FieldExpr, want Type, index *ast.IndexExpr) Type {
 	// Static member of a type or module: handled by call(); as a bare
 	// expression a type's variant without arguments, e.g. Option[u64].None.
+	before := len(c.r.prog.Diags)
 	if td, explicit, ok := c.typeExprOf(sc, x.X); ok {
+		// A malformed owner already has a diagnostic. It cannot provide
+		// meaningful arguments for inference or dependent method bounds.
+		if len(c.r.prog.Diags) != before {
+			return &Bad{}
+		}
 		for _, v := range td.Variants {
 			if v.Name == x.Name {
+				if index != nil {
+					c.errorf("TYPE_ARITY", index.Pos, "variant %s takes no type arguments", x.Name)
+					return &Bad{}
+				}
 				return c.variantCtor(sc, x.Pos, td, v, explicit, want, nil)
 			}
 		}
-		if m := td.Methods[x.Name]; m != nil && len(m.Params) > 0 && m.Params[0].Self {
-			c.errorf("TYPE_MISMATCH", x.Pos, "%s.%s is a method; call it on a value", td.Name, x.Name)
-			return &Bad{}
-		}
 		if m := td.Methods[x.Name]; m != nil {
-			// the value is one function: the type's parameters and the
-			// function's own must all be known here
-			if len(m.TypeParams) > 0 || len(explicit) != len(td.TypeParams) {
-				c.errorf("TYPE_INFER_FAILED", x.Pos, "%s.%s as a value needs every type argument; call it, or wrap it in a function", td.Name, x.Name)
-				return &Bad{}
-			}
-			subst := map[string]Type{}
-			for i, tp := range td.TypeParams {
-				subst[tp.Name] = explicit[i]
-			}
-			if isUnsafeOp(m) {
-				c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", x.Pos, "%s.%s is an unsafe operation and cannot be used as a function value", td.Name, x.Name)
-				return &Bad{}
-			}
-			if !c.valueFunc(m, x.Pos, td.Name+"."+x.Name) {
-				return &Bad{}
-			}
-			c.r.prog.Info.StaticFuncs[x] = &StaticFunc{Func: m, Subst: subst}
-			return Subst(m.Type, subst)
+			return c.memberValue(sc, x, index, m, explicit, td.Name+"."+x.Name)
 		}
 		c.errorf("NAME_UNRESOLVED", x.Pos, "%s has no member %s", td.Name, x.Name)
 		return &Bad{}
@@ -573,15 +611,13 @@ func (c *fnCtx) fieldWant1(sc *scope, x *ast.FieldExpr, want Type) Type {
 				c.r.prog.Info.Idents[id] = &Symbol{Kind: SymModule, Name: id.Name, Module: mod}
 				if !isExported(x.Name) && !mod.Std {
 					c.errorf("NAME_PRIVATE", x.Pos, "%s.%s is private to module %s", id.Name, x.Name, mod.Name)
-				}
-				if len(f.TypeParams) > 0 {
-					c.errorf("TYPE_INFER_FAILED", x.Pos, "generic function %s.%s used as a value needs explicit type arguments", id.Name, x.Name)
 					return &Bad{}
 				}
-				if !c.valueFunc(f, x.Pos, id.Name+"."+x.Name) {
-					return &Bad{}
-				}
-				return f.Type
+				return c.memberValue(sc, x, index, f, nil, id.Name+"."+x.Name)
+			}
+			if index != nil {
+				c.errorf("NAME_UNRESOLVED", x.Pos, "module %s has no function %s", id.Name, x.Name)
+				return &Bad{}
 			}
 			if k, ok := mod.Consts[x.Name]; ok {
 				// an imported constant: a value of its declared type
@@ -611,6 +647,10 @@ func (c *fnCtx) fieldWant1(sc *scope, x *ast.FieldExpr, want Type) Type {
 			c.errorf("NAME_UNRESOLVED", x.Pos, "module %s has no %s", id.Name, x.Name)
 			return &Bad{}
 		}
+	}
+	if index != nil {
+		c.errorf("TYPE_MISMATCH", index.Pos, "a method on a value cannot be used as a function value")
+		return &Bad{}
 	}
 	t := valueOf(c.expr(sc, x.X, nil))
 	if _, bad := t.(*Bad); bad {
@@ -749,6 +789,9 @@ func (c *fnCtx) index(sc *scope, x *ast.IndexExpr, want Type) Type {
 		_ = td
 		_ = args
 		return &Unit{} // a type used as an expression: only valid as a call receiver
+	}
+	if field, ok := x.X.(*ast.FieldExpr); ok && c.memberTypeArgs(sc, x.Args) {
+		return c.fieldWant1(sc, field, want, x)
 	}
 	t := c.expr(sc, x.X, nil)
 	// A failed qualified type lookup (e.g. lib.Unknown[T].new())

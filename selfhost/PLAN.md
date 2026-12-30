@@ -843,6 +843,17 @@ The checker infers the element type from the initializer. The same
 [call resolver](resolve/instantiate.kern) handles `b.read[Y](a)` through
 an interface bound and qualified functions such as `lib.Id[u8](1)`.
 It keeps value subscripts on callback fields for run-time evaluation.
+
+Taking a [function value](resolve/expressions.kern) requires every type
+argument up front. In `f := S[u8].make[u16]`, the compiler checks bounds
+using both arguments and records the owner and method arguments separately.
+The resulting callback can pass through another generic function. The
+[callback tests](../tests/selfhost_qualified_values_test.go) exercise
+this path with a renamed implementation parameter and a qualified import.
+For `Box[u64].new_with[u8]` and other constructors with dedicated IR,
+the [lowerer](resolve/lower_instances.kern) emits a callable function
+only when the program takes its address.
+
 Inspect these signatures with the following commands.
 
 ```sh
@@ -1927,8 +1938,8 @@ and `tls`.
 The [coverage script](../scripts/selfhost-coverage.sh) checks release
 emission and Clang compilation for every single-file runtime program.
 The script fails on unsupported features, unexpected diagnostics, partial
-output on error or malformed LLVM. Clang accepted all 181 single-file
-fixtures. The native test harness separately discovers the complete
+output on error or malformed LLVM. Clang accepted all 182 single-file
+fixtures on Linux x86-64. The native test harness separately discovers the complete
 `tests/run` inventory and executes it, including all four multi-file
 projects. The inventory is shared with the reference harness.
 

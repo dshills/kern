@@ -14,24 +14,27 @@ func TestSelfhostLSPExplicitMethods(t *testing.T) {
 	const src = `module app
 struct Table { pick: [1]func(u64) -> u64 }
 impl Table { func pick[T: Copy](view self, value: T) -> T { return value } }
+impl Table { func make[T: Copy](value: T) -> T { return value } }
 func twice(n: u64) -> u64 { return n + n }
 func main() {
     tab := Table { pick: [twice] }
     x := tab.pick[u32](70001u32)
     y := tab.pick[0usize](21u64)
-    print_u64(u64(x) + y)
+    f := Table.make[u16]
+    print_u64(u64(x) + y + u64(f(1u16)))
 }
 `
 	dir := t.TempDir()
 	uri := lsp.URIOf(filepath.Join(dir, "app.kern"))
 	c := openNavigation(t, dir, uri, src)
-	for _, tc := range []struct{ use, decl string }{
-		{"tab.pick[u32]", "func pick[T"},
-		{"tab.pick[0usize]", "struct Table { pick:"},
+	for _, tc := range []struct{ use, decl, token string }{
+		{"tab.pick[u32]", "func pick[T", "pick"},
+		{"tab.pick[0usize]", "struct Table { pick:", "pick"},
+		{"Table.make[u16]", "func make[T", "make"},
 	} {
 		var got lsp.Location
-		c.navigate("definition", navToken(t, uri, src, tc.use, "pick"), false, &got)
-		if want := navToken(t, uri, src, tc.decl, "pick"); got != want {
+		c.navigate("definition", navToken(t, uri, src, tc.use, tc.token), false, &got)
+		if want := navToken(t, uri, src, tc.decl, tc.token); got != want {
 			t.Fatalf("definition of %s = %+v, want %+v", tc.use, got, want)
 		}
 	}

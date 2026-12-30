@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/dshills/kern/compiler/ast"
+	"github.com/dshills/kern/compiler/source"
 )
 
 // A method and an array field can share a name. Only the method takes an
@@ -81,5 +82,41 @@ func run(item: view[Item]) { item.use[Missing]() }
 	}
 	if s := p.Diags[0].Span; src[s.Start:s.End] != "Missing" {
 		t.Fatalf("wrong argument span: %+v", s)
+	}
+}
+
+func TestQualifiedCallbacks(t *testing.T) {
+	const lib = `module lib
+struct Item[T] { N: T }
+impl Item[X] {
+    func Make(v: own X) -> Item[X] { return Item[X] { N: v } }
+    func Load[U: Copy](v: own X) -> Item[X] where X: Copy { return Item[X] { N: v } }
+}
+func Identity[T](x: own T) -> T { return x }
+func private[T]() {}
+`
+	const app = `module app
+import "lib"
+func run() -> u64 {
+    apply := lib.Identity[u64]
+    make := lib.Item[u64].Make
+    load := lib.Item[u64].Load[u8]
+    return apply(make(3u64).N) + load(7u64).N
+}
+`
+	resolveModules(t, "lib/lib.kern", lib, "app.kern", app)
+	for _, tc := range []struct{ expr, code string }{
+		{"lib.private[u8]", "NAME_PRIVATE"},
+		{"lib.Item[Vec[u8]].Load[u8]", "CONSTRAINT_UNSATISFIED"},
+		{"lib.Item[u32].Load[Vec[u8]]", "CONSTRAINT_UNSATISFIED"},
+	} {
+		src := "module app\nimport \"lib\"\nfunc run() { cb := " + tc.expr + " }\n"
+		p := Resolve([]*source.File{
+			{Name: "lib/lib.kern", Bytes: []byte(lib)},
+			{Name: "app.kern", Bytes: []byte(src)},
+		})
+		if len(p.Diags) != 1 || string(p.Diags[0].Code) != tc.code {
+			t.Errorf("%s: expected %s, got %s", tc.expr, tc.code, codes(p))
+		}
 	}
 }

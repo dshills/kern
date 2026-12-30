@@ -432,7 +432,7 @@ func (r *resolver) noClosure(file string, pos ast.Pos, t Type, msg string) Type 
 	return t
 }
 
-// StaticFunc is a type's static function named as a value.
+// StaticFunc is an imported function or static method named as a value.
 type StaticFunc struct {
 	Func  *FuncDecl
 	Subst map[string]Type

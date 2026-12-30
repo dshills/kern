@@ -81,7 +81,8 @@ impl Typing {
             // Calls store selection on the call, static function
             // values on the selection itself. Imports are in Index.
             site := n
-            if f.ast.kind(parent) == syntax.N_CALL { site = parent }
+            if f.ast.kind(parent) == syntax.N_CALL || (f.ast.kind(parent) == syntax.N_INDEX &&
+                self.call_modes.as_view()[self.offsets.as_view()[file] + parent].method != 0usize) { site = parent }
             target := self.lsp_selection(g, idx, file, f, n, site, scope)
             if target.node != 0usize && !g.files.get(target.file).standard {
                 names.push(LspName { file: file, start: f.ast.name_start(n), end: f.ast.name_end(n), target: target, second: false, decl: false })

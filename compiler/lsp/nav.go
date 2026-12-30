@@ -200,6 +200,9 @@ func buildNav(prog *resolve.Program, text map[string][]byte) *navIndex {
 						sp = ast.Pos{Start: x.End - len(x.Name), End: x.End}
 					}
 					span := posSpan(sp)
+					if sf := info.StaticFuncs[x]; sf != nil {
+						add(f.Name, span, fnKey(sf.Func), false)
+					}
 					if info.Fields[x] != nil {
 						if td := ownerOf(info.Types[x.X]); td != nil {
 							add(f.Name, span, "field|"+tyKey(td)+"|"+x.Name, false)

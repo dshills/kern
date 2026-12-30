@@ -240,9 +240,9 @@ type Info struct {
 	// explicit type arguments (`f[T]`), the argument bound to each of the
 	// function's type parameters.
 	FuncInsts map[*ast.IndexExpr]map[string]Type
-	// StaticFuncs records, for a type's static function used as a value
-	// (Type.f, Type[Args].f), the function and the type's arguments by
-	// parameter name.
+	// StaticFuncs links a qualified callback to its declaration and
+	// substitution. The key is the selector, including for lib.f[T]
+	// and Type[Args].f[T] where the brackets form a separate AST node.
 	StaticFuncs map[*ast.FieldExpr]*StaticFunc
 	// Consumed maps a `move x` or `drop(x)` expression to the identifier
 	// record the resolver made for its variable (an entry of Idents).

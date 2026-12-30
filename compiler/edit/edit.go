@@ -251,6 +251,13 @@ func renameSpans(prog *resolve.Program, srcs []*source.File, file string, span d
 								}
 							}
 						}
+						for field, sf := range info.StaticFuncs {
+							if sf.Func == fd && field.NamePos.End > field.NamePos.Start {
+								if file := fileOfNode(prog, field); file != "" {
+									spans = append(spans, located{file, diag.Span{Start: field.NamePos.Start, End: field.NamePos.End}})
+								}
+							}
+						}
 						return dedupe(spans), true
 					}
 				case *ast.StructDecl:

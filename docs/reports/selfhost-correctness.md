@@ -84,6 +84,36 @@ env -u KERN_FRONT go test -count=1 ./tests \
   -run '^TestSelfhost(Dev|LSP)?ExplicitMethod'
 ```
 
+## Qualified function values
+
+At `4fd3742`, both compilers could call `map.with_bits[u64, u32](3u32)`
+directly but rejected the same specialization saved in a variable.
+The [regressions](../../tests/selfhost_qualified_values_test.go) pass the
+factory through another function, insert a value and read back `70000`.
+They also check two static callbacks with identical signatures whose
+method type arguments produce different results.
+
+The native compiler lowered direct `Box` and `Vec` construction to
+special instructions. Taking the address of a constructor left no
+callable function. The compiler now emits a function with the prelude
+signature on demand. Its body uses the same operations as a direct call.
+The tests cover all six `Box` constructors plus `Vec.new` and
+`Vec.with_capacity`. An initializer writes a token before returning
+an error. Its destructor must run exactly once before the error handler.
+On Linux, the debug and release programs each reported seven allocations
+and zero live bytes at exit under AddressSanitizer.
+
+The checker validates dependent bounds when taking the callback. If
+the owner has a missing type or the wrong arity, it reports the error
+on that owner before trying to check the method. A development session
+changes one callback's type argument, restores it and edits the imported
+method body. Only the last edit must rerun both users.
+
+```sh
+env -u KERN_FRONT go test -count=1 ./tests \
+  -run '^TestSelfhost((Dev)?QualifiedValue|LSPExplicitMethod)'
+```
+
 ## Findings and regressions
 
 | Area | Failure | What the tests now require |

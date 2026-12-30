@@ -36,6 +36,11 @@ impl Lowering {
 }
 
 impl Typing {
+    func dedicated_constructor(view self, owner: usize, name: view[]u8) -> bool {
+        if self.is_box(owner) { return str.equal(name, "new") || box_build_kind(name) != 0usize }
+        return self.is_vec(owner) && (str.equal(name, "new") || str.equal(name, "with_capacity"))
+    }
+
     func concrete(edit self, n: usize, ctx: view[Lowering]) -> usize {
         return self.substitute(self.fact(n), ctx.bindings)
     }
@@ -61,6 +66,10 @@ impl Typing {
         }
         if scope == 0usize || ctx.templates.as_view()[scope].node == 0usize { return 0usize }
         def := ctx.templates.as_view()[scope]
+        // Direct construction stays inline. Only taking the address
+        // requests a callable instance of the corresponding operation.
+        if !ctx.source_effects && def.file == 0usize && def.owner != 0usize && f.ast.kind(n) == syntax.N_CALL &&
+            self.dedicated_constructor(def.owner, f.ast.spelling(applied_name(f, f.ast.child(n, 0usize)))) { return 0usize }
         // Keep the bulk fill for plain elements. An owned fill needs
         // the prelude loop, including its per-element copies and drops.
         if !ctx.source_effects && def.file == 0usize && self.is_vec(owner) && f.ast.kind(n) == syntax.N_CALL &&
@@ -157,10 +166,10 @@ impl Typing {
                     self.register(f, Template { file: file, source: source, node: d, owner: target, vars: 0usize }, ctx, errors)
                 }
             } else if kind == syntax.N_FUNC {
-                // Only clone uses the prelude body for Box. The other
-                // methods and destruction have dedicated IR.
-                if !ctx.source_effects && file == 0usize && self.is_box(owner) && !str.equal(f.ast.spelling(n), "clone") { continue }
-                if !ctx.source_effects && file == 0usize && self.is_vec(owner) && vector_intrinsic(f.ast.spelling(n)) { continue }
+                if !ctx.source_effects && file == 0usize && !self.dedicated_constructor(owner, f.ast.spelling(n)) {
+                    if self.is_box(owner) && !str.equal(f.ast.spelling(n), "clone") { continue }
+                    if self.is_vec(owner) && vector_intrinsic(f.ast.spelling(n)) { continue }
+                }
                 vars := self.parameters(f, f.ast.child(n, 1usize))
                 // Prefix the hidden type variables so the usual specialization
                 // key also distinguishes concrete provider types.
@@ -178,6 +187,30 @@ impl Typing {
             }
             if errors.len() != 0usize { return }
         }
+    }
+
+    // Box and Vec use dedicated storage layouts. A callback has the
+    // prelude signature but must construct the same layout as a direct call.
+    func constructor_value(view self, owner: usize, name: view[]u8, ctx: view[Lowering], fn: edit[ir.Function], at: ir.Span) -> usize {
+        ty := fn.Result
+        if self.is_vec(owner) {
+            value := fn.emit(ir.Op(ir.VecNew, ty, 0usize, 0usize, 0usize, at))
+            if str.equal(name, "new") { return value }
+            size := fn.slot_type(0usize)
+            cap := fn.emit(ir.Op(ir.Load, size, 0usize, 0usize, 0usize, at))
+            return reserve_new_vector(fn, ty, value, cap, at)
+        }
+        first := fn.slot_type(0usize)
+        op := ir.Load
+        if ir.Owns(ctx.layouts, first) { op = ir.Move; fn.live(0usize, false) }
+        arg := fn.emit(ir.Op(op, first, 0usize, 0usize, 0usize, at))
+        if str.equal(name, "new") { return fn.emit(ir.Op(ir.BoxNew, ty, arg, 0usize, 0usize, at)) }
+        context := 0usize
+        if fn.Slots.len() == 2usize {
+            storage := fn.slot_type(1usize)
+            context = fn.emit(ir.Op(ir.SlotAddr, storage, 1usize, 0usize, 0usize, at))
+        }
+        return fn.emit(ir.Op(ir.BoxBuild, ty, arg, context, box_build_kind(name), at))
     }
 
     func lower_instance(edit self, f: view[Unit], def: Template, item: Instance, ctx: edit[Lowering], program: edit[ir.Program], errors: edit[Diagnostics]) {
@@ -282,6 +315,12 @@ impl Typing {
         at := ir_span(f, body)
         first := fn.label()
         fn.start(first, at)
+        if !ctx.source_effects && def.file == 0usize && self.dedicated_constructor(item.owner, f.ast.spelling(n)) {
+            value := self.constructor_value(item.owner, f.ast.spelling(n), ctx, fn, at)
+            fn.effect(ir.Return, value, 0usize, 0usize, at)
+            program.Funcs.push(fn)
+            return
+        }
         outer := loop_targets(0usize, 0usize, 0usize)
         self.lower_stmt(f, body, ctx, fn, outer, errors)
         if errors.len() != 0usize { return }

@@ -167,6 +167,11 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 				return operand{val: v}
 			}
 		}
+		if field, ok := x.X.(*ast.FieldExpr); ok {
+			if sf := fl.l.info.StaticFuncs[field]; sf != nil {
+				return fl.memberValue(sf, t, x.Pos)
+			}
+		}
 		return fl.index(x)
 	case *ast.SliceExpr:
 		return fl.slice(x)
@@ -390,6 +395,16 @@ func (fl *fnLower) identSym(sym *resolve.Symbol, name string, pos ast.Pos, t res
 	return operand{}
 }
 
+func (fl *fnLower) memberValue(sf *resolve.StaticFunc, t resolve.Type, pos ast.Pos) operand {
+	sub := make(map[string]resolve.Type, len(sf.Subst))
+	for k, a := range sf.Subst {
+		sub[k] = fl.ty(a)
+	}
+	v := fl.newValue(t)
+	fl.emit(&ir.FuncRef{Dst: v, Name: fl.l.request(sf.Func, sub, fl.file), Pos: pos})
+	return operand{val: v}
+}
+
 func (fl *fnLower) field(x *ast.FieldExpr) operand {
 	t := fl.typeOf(x)
 	// payload-free variant through a type: Option[u64].None
@@ -405,26 +420,8 @@ func (fl *fnLower) field(x *ast.FieldExpr) operand {
 		}
 	}
 	if fl.l.info.Fields[x] == nil {
-		// an imported module's function as a value (module.f): a reference
-		// to it, as a bare identifier is for this module's functions
-		if id, ok := x.X.(*ast.Ident); ok {
-			if sym := fl.l.info.Idents[id]; sym != nil && sym.Kind == resolve.SymModule && sym.Module != nil {
-				if fd := sym.Module.Funcs[x.Name]; fd != nil {
-					v := fl.newValue(t)
-					fl.emit(&ir.FuncRef{Dst: v, Name: fl.l.request(fd, nil, fl.file), Pos: x.Pos})
-					return operand{val: v}
-				}
-			}
-		}
-		// a type's static function as a value (Type.f, Type[Args].f)
 		if sf := fl.l.info.StaticFuncs[x]; sf != nil {
-			sub := map[string]resolve.Type{}
-			for k, a := range sf.Subst {
-				sub[k] = fl.ty(a)
-			}
-			v := fl.newValue(t)
-			fl.emit(&ir.FuncRef{Dst: v, Name: fl.l.request(sf.Func, sub, fl.file), Pos: x.Pos})
-			return operand{val: v}
+			return fl.memberValue(sf, t, x.Pos)
 		}
 		fl.fail(x.Pos, "unsupported field expression %s", x.Name)
 	}

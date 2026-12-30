@@ -44,6 +44,35 @@ impl Typing {
         return got
     }
 
+    // A function pointer carries no receiver or hidden providers. Its
+    // specialization must be fully known before the first indirect call.
+    func specialize_callback(edit self, f: view[Unit], site: usize, selected: Selection, errors: edit[Diagnostics]) -> usize {
+        list := f.ast.child(site, 1usize)
+        if selected.needs_head != 0usize {
+            f.error(site, "TYPE_MISMATCH", "function requires capabilities, wrap its call in a closure", errors)
+            return 0usize
+        }
+        if selected.owner_params != 0usize && selected.owner_args == 0usize {
+            f.error(site, "TYPE_INFER_FAILED", "static function value needs all owner type arguments", errors)
+            return 0usize
+        }
+        before := errors.len()
+        subst := self.arguments(f, site, selected.params, list, errors)
+        if errors.len() != before { return 0usize }
+        // Only the function's arguments belong in the instance list.
+        // The owner participates in bounds and is already stored separately.
+        actuals := self.actual_arguments(subst)
+        count := subst.len()
+        if !self.bind_types(selected.owner_params, selected.owner_args, subst) { return 0usize }
+        for i in 0usize..count {
+            v := subst.as_view()[i]
+            self.check_constraints(f, f.ast.child(list, i), v.variable, v.actual, subst, errors)
+        }
+        if selected.inferred_scope != 0usize { self.check_where(f, site, selected.inferred_scope, subst, errors) }
+        with mode := self.call_modes.at(self.offset + site) { mode.arguments = actuals }
+        return self.substitute(selected.ty, subst)
+    }
+
     // A type can have both a field and a method with the same name.
     func selection(edit self, f: view[Unit], n: usize, site: usize, kind: u32, errors: edit[Diagnostics]) -> Selection {
         a := f.ast.child(n, 0usize)
@@ -60,6 +89,10 @@ impl Typing {
             recv = self.expr(f, a, 0usize, errors)
         }
         recv = self.value(recv)
+        if kind == syntax.N_FIELD && site != n && (!static_call || self.shape(recv).tag == PARAM) {
+            f.error(site, "TYPE_MISMATCH", "a static function value needs a concrete owner", errors)
+            return zero[Selection]()
+        }
         if kind == syntax.N_FUNC && self.shape(recv).tag == PARAM {
             // Dispatch after specialization, when the concrete owner is
             // known. A static call has no receiver operand to recover it from.
@@ -74,13 +107,21 @@ impl Typing {
         if key == 0usize { return zero[Selection]() }
         if static_call {
             variant := self.member_index(key, name, syntax.N_VARIANT)
-            if variant != self.members.len() { return self.select_member(f, site, recv, variant, errors) }
+            if variant != self.members.len() {
+                if kind == syntax.N_FIELD && site != n {
+                    f.error(site, "TYPE_ARITY", "a variant takes no type arguments", errors)
+                    return zero[Selection]()
+                }
+                return self.select_member(f, site, recv, variant, errors)
+            }
         }
         if kind == syntax.N_FUNC || static_call {
             method := self.member_index(key, name, syntax.N_FUNC)
             if method != self.members.len() {
                 if self.members.get(method).receiver == static_call {
-                    f.error(n, "TYPE_MISMATCH", "wrong receiver for method", errors)
+                    at := n
+                    if kind == syntax.N_FIELD { at = site }
+                    f.error(at, "TYPE_MISMATCH", "wrong receiver for method", errors)
                     return zero[Selection]()
                 }
                 result := self.select_member(f, site, recv, method, errors)
@@ -90,11 +131,11 @@ impl Typing {
                         call.owner = recv
                     }
                 }
-                if kind == syntax.N_FIELD && (result.params != 0usize || result.owner_params != 0usize || result.needs_head != 0usize) {
+                if kind == syntax.N_FIELD && site == n && (result.params != 0usize || result.owner_params != 0usize || result.needs_head != 0usize) {
                     f.error(n, "TYPE_INFER_FAILED", "static function value needs all type arguments", errors)
                     return zero[Selection]()
                 }
-                if kind == syntax.N_FIELD && !self.callback_value(f, n, self.members.get(method).intrinsic, result.releases, errors) {
+                if kind == syntax.N_FIELD && !self.callback_value(f, site, self.members.get(method).intrinsic, result.releases, errors) {
                     return zero[Selection]()
                 }
                 return result
@@ -252,8 +293,8 @@ impl Typing {
         }
         if k == syntax.N_INDEX {
             base_sym := self.symbol(a)
-            if f.ast.kind(a) == syntax.N_IDENT && base_sym.kind == syntax.N_FUNC {
-                if base_sym.needs_head != 0usize {
+            if base_sym.kind == syntax.N_FUNC {
+                if f.ast.kind(a) == syntax.N_IDENT && base_sym.needs_head != 0usize {
                     // Like the seed, count hidden parameters for an explicit
                     // function value, then reject even a fully bound value.
                     vars := self.count(base_sym.params)
@@ -269,19 +310,19 @@ impl Typing {
                     }
                     return 0usize
                 }
-                subst := self.arguments(f, n, base_sym.params, b, errors)
-                i := 0usize
-                for arg_index in 0usize..subst.len() {
-                    v := subst.as_view()[arg_index]
-                    self.check_constraints(f, f.ast.child(b, i), v.variable, v.actual, subst, errors)
-                    i = i + 1usize
-                }
                 if !self.callback_value(f, n, base_sym.intrinsic, base_sym.releases, errors) { return 0usize }
-                args := self.actual_arguments(subst)
-                with mode := self.call_modes.at(self.offset + n) { mode.arguments = args }
-                return self.substitute(base_sym.ty, subst)
+                function := zero[Selection]()
+                function.ty = base_sym.ty
+                function.params = base_sym.params
+                function.needs_head = base_sym.needs_head
+                return self.specialize_callback(f, n, function, errors)
             }
             if type_kind(base_sym.kind) { return self.read_type(f, n, errors) }
+            if f.ast.kind(a) == syntax.N_FIELDX && self.call_name(f, n) == a {
+                method := self.selection(f, a, n, syntax.N_FIELD, errors)
+                if method.ty == 0usize { return 0usize }
+                return self.specialize_callback(f, n, method, errors)
+            }
             raw := self.expr(f, a, 0usize, errors)
             container := self.shape(self.value(raw))
             if f.ast.child_count(b) != 1usize {

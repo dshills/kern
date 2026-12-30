@@ -3,6 +3,13 @@ import "ir"
 import "syntax"
 import "std/str"
 
+func box_build_kind(name: view[]u8) -> usize {
+    if str.equal(name, "try_new") { return ir.BoxTry }
+    if str.equal(name, "new_with") || str.equal(name, "new_with_ctx") { return ir.BoxInit }
+    if str.equal(name, "try_new_with") || str.equal(name, "try_new_with_ctx") { return ir.BoxTryInit }
+    return 0usize
+}
+
 impl Typing {
     func single_address(view self, ty: usize) -> bool {
         tag := self.shape(self.value(ty)).tag
@@ -313,11 +320,8 @@ impl Typing {
                 if count == 0usize && hook != 0usize { return fn.emit(ir.Op(ir.HostCall, ir.Void, hook, 0usize, 0usize, at)) }
             }
             if self.symbol(box_name).prelude && str.equal(f.ast.spelling(box_name), "Box") {
-                method := str.String.from(f.ast.spelling(a))
-                if method.equals("try_new") || method.equals("new_with") || method.equals("new_with_ctx") ||
-                    method.equals("try_new_with") || method.equals("try_new_with_ctx") {
-                    kind := ir.BoxInit
-                    if method.equals("try_new") { kind = ir.BoxTry } else if str.starts_with(method.as_view(), "try_") { kind = ir.BoxTryInit }
+                kind := box_build_kind(f.ast.spelling(a))
+                if kind != 0usize {
                     mark := fn.Slots.len()
                     ty := self.lower_type(f, n, actual, ctx, errors)
                     arg := self.lower_expr(f, f.ast.child(f.ast.child(b, 0usize), 0usize), ctx, fn, errors)

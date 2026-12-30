@@ -12,7 +12,7 @@ func intPtr(n int) *int { return &n }
 
 func TestRenameQualifiedGenericCall(t *testing.T) {
 	const lib = "module lib\nfunc Width[T]() -> usize { return size_of[T]() }\n"
-	const app = "module app\nimport \"lib\"\nfunc f() -> usize { return lib.Width[u32]() }\n"
+	const app = "module app\nimport \"lib\"\nfunc f() -> usize { cb := lib.Width[u8]; return lib.Width[u32]() + cb() }\n"
 	start := strings.Index(lib, "Width")
 	got, fail := Apply([]*source.File{
 		{Name: "lib/lib.kern", Bytes: []byte(lib)},
@@ -24,7 +24,7 @@ func TestRenameQualifiedGenericCall(t *testing.T) {
 	if fail != nil {
 		t.Fatal(fail)
 	}
-	if want := strings.Replace(app, "Width", "Size", 1); string(got["app.kern"]) != want {
+	if want := strings.ReplaceAll(app, "Width", "Size"); string(got["app.kern"]) != want {
 		t.Fatalf("got %q, want %q", got["app.kern"], want)
 	}
 }

@@ -14,6 +14,14 @@ func vector_intrinsic(name: view[]u8) -> bool {
         str.equal(name, "extend")
 }
 
+func reserve_new_vector(fn: edit[ir.Function], ty: usize, value: usize, cap: usize, at: ir.Span) -> usize {
+    slot := fn.slot(0usize, ty)
+    fn.effect(ir.Store, slot, value, 0usize, at)
+    ptr := fn.emit(ir.Op(ir.SlotAddr, ty, slot, 0usize, 0usize, at))
+    fn.effect(ir.VecReserve, ptr, cap, 0usize, at)
+    return fn.emit(ir.Op(ir.Move, ty, slot, 0usize, 0usize, at))
+}
+
 impl Typing {
     // A sequence argument can be an array place. The descriptor borrows
     // the element storage and does not copy its contents.
@@ -38,11 +46,7 @@ impl Typing {
             value := fn.emit(ir.Op(ir.VecNew, ty, 0usize, 0usize, 0usize, at))
             if name.equals("new") { return value }
             cap := self.lower_expr(f, f.ast.child(f.ast.child(args, 0usize), 0usize), ctx, fn, errors)
-            slot := fn.slot(0usize, ty)
-            fn.effect(ir.Store, slot, value, 0usize, at)
-            ptr := fn.emit(ir.Op(ir.SlotAddr, ty, slot, 0usize, 0usize, at))
-            fn.effect(ir.VecReserve, ptr, cap, 0usize, at)
-            return fn.emit(ir.Op(ir.Move, ty, slot, 0usize, 0usize, at))
+            return reserve_new_vector(fn, ty, value, cap, at)
         }
         mark := fn.Slots.len()
         addr := self.lower_place(f, base, ctx, fn, errors)
