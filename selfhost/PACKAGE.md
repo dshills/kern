@@ -33,6 +33,12 @@ that supports hard links. Both compilers read these saved inputs.
 The last command checks the stack project and runs its tests twice.
 Look for `"binary_reused":true` in the second test response.
 
+To reuse LLVM objects between separate builds, pass `--cache=DIR` to
+`kern build`. Choose a private directory you trust. The compiler uses
+`sha256sum` or `shasum` and recompiles on a miss. It always rechecks the
+source and links again. Entries remain until you clear the directory.
+Omit the option for whole-program LLVM optimization.
+
 For an editor or agent, `kern version` lists supported response schemas.
 With no filenames on the command line, `check`, `explain-ownership`, `show-layout`, `show-effects`, `show-reach`,
 `show-allocations`, `show-copies`, `show-bounds-checks`, `format` and

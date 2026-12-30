@@ -194,8 +194,8 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
         }
         break
     }
-    if split && !g.release {
-        program.dev_units(units, g.stack_bytes, g.trim_prefix.as_view(), extend_c)
+    if split {
+        program.object_units(units, g.stack_bytes, g.trim_prefix.as_view(), extend_c)
     } else { program.llvm(text, g.stack_bytes, g.trim_prefix.as_view(), extend_c) }
 }
 

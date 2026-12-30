@@ -54,11 +54,12 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("  --seed=N       Choose a property seed\n  --cases=N      Set trials per property\n  --replay=TAPE  Run one recorded case instead of generating trials\n  --capture      Save minimized failures in kern.regressions/\n")
     } else if str.equal(cmd, "build") || str.equal(cmd, "run") {
         build := str.equal(cmd, "build")
-        if build { message.push_str(" [-o PATH] [--emit-llvm=FILE] [--tests]") }
+        if build { message.push_str(" [-o PATH] [--cache=DIR] [--emit-llvm=FILE] [--tests]") }
         message.push_str(" [--opt=debug|release] [FILE...]")
         if !build { message.push_str(" [-- ARGS...]") }
         message.push_str("\nUse --c-source=FILE.c to link C code, --stack-bytes=N for stack size,\n")
         message.push_str("and --trim-paths to remove the project path from trap records.\n")
+        if build { message.push_str("Use --cache=DIR to reuse LLVM objects in a private directory across builds.\n") }
     } else if str.equal(cmd, "version") {
         message.push_str(" [--human]\n")
     } else if str.equal(cmd, "format") {

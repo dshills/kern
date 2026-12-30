@@ -53,36 +53,46 @@ func link_job(text: view[]u8, placeholder: view[]u8, binary: view[]u8) -> Vec[st
     return args
 }
 
-// Keep script wrappers in charge of every real link. Avoid probing an
-// ambiguous PATH or reading anything other than a regular executable.
-func direct_clang() -> bool {
+// Avoid probing an ambiguous PATH or a non-executable shadow file.
+func clang_path() -> str.String {
     match process.env("PATH") {
-        None => return false
+        None => return str.String.new()
         Some(paths) => {
             start := 0usize
             for i in 0usize..(paths.len() + 1usize) {
                 if i != paths.len() && paths.as_view()[i] != 58u8 { continue }
-                if start == i || paths.as_view()[start] != 47u8 { return false }
+                if start == i || paths.as_view()[start] != 47u8 { return str.String.new() }
                 file := io.join(paths.as_view()[start:i], "clang")
                 start = i + 1usize
                 if !regular(file.as_view()) { continue }
-                match io.open_read(file.as_view()) {
-                    Err(e) => return false
-                    Ok(f) => {
-                        var prefix: [2]u8 = zero()
-                        match f.read(prefix[:]) {
-                            Ok(n) => return n == 2usize && !(prefix[0usize] == 35u8 && prefix[1usize] == 33u8)
-                            Err(e) => return false
-                        }
-                    }
+                match io.metadata(file.as_view()) {
+                    Err(e) => return str.String.new()
+                    Ok(info) => { if (info.mode & 73u32) == 0u32 { return str.String.new() } }
                 }
+                return str.String.from(file.as_view())
             }
         }
     }
-    return false
+    return str.String.new()
 }
 
-func probe_link(cc: own process.Command) -> Vec[u8] {
+// Keep script wrappers in charge of every real link.
+func direct_clang() -> bool {
+    file := clang_path()
+    if file.len() == 0usize { return false }
+    match io.open_read(file.as_view()) {
+        Err(e) => return false
+        Ok(f) => {
+            var prefix: [2]u8 = zero()
+            match f.read(prefix[:]) {
+                Ok(n) => return n == 2usize && !(prefix[0usize] == 35u8 && prefix[1usize] == 33u8)
+                Err(e) => return false
+            }
+        }
+    }
+}
+
+func probe_clang(cc: own process.Command) -> Vec[u8] {
     match cc.output("") {
         Ok(job) => {
             if job.status.success() && job.stdout.len() == 0usize { return take(job.stderr) }
@@ -121,7 +131,7 @@ impl DevObjects {
                     cc.arg("-###")
                     cc.arg(marker.as_view())
                     link_flags(cfg, cc, binary)
-                    match thread.spawn(probe_link, cc) {
+                    match thread.spawn(probe_clang, cc) {
                         Ok(worker) => {
                             // Always join, even if an object failed to compile.
                             result := self.compile_objects(cfg, next, paths, input)

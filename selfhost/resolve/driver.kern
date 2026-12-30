@@ -19,7 +19,7 @@ struct Driver nocopy {
     native: bool; check: bool; build: bool; run: bool; test: bool
     types: bool; bindings: bool; show: bool; emit: usize
     opt: usize; hooks: bool; stack: u64
-    home: str.String; std: str.String; output: str.String; llvm: str.String
+    home: str.String; std: str.String; output: str.String; llvm: str.String; cache: str.String
     files: Vec[str.String]; companions: Vec[str.String]; arguments: Vec[str.String]
 }
 
@@ -52,7 +52,7 @@ func new_driver(cmd: view[]u8) -> Driver {
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
         run: str.equal(cmd, "run"), test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
         bindings: false, show: false, emit: emit, opt: 0usize, hooks: false, stack: 0u64,
-        home: str.String.new(), std: str.String.new(), output: str.String.new(), llvm: str.String.new(),
+        home: str.String.new(), std: str.String.new(), output: str.String.new(), llvm: str.String.new(), cache: str.String.new(),
         files: Vec[str.String].new(), companions: Vec[str.String].new(), arguments: Vec[str.String].new() }
 }
 
@@ -180,6 +180,12 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 // on whether the caller named the first file absolutely.
                 cfg.trim_prefix = str.String.from(cwd)
                 if len(cwd) > 1usize { cfg.trim_prefix.push(47u8) }
+            } else if !cfg.dev && cfg.build && str.starts_with(arg, "--cache=") {
+                if len(arg) == 8usize {
+                    cfg.flag_error = str.String.from("--cache requires a directory")
+                    return false
+                }
+                cfg.cache = absolute(cwd, arg[8usize:])
             } else if !cfg.dev && cfg.build && str.equal(arg, "--tests") {
                 cfg.emit = EMIT_TESTS
             } else if !cfg.dev && cfg.build && str.starts_with(arg, "--emit-llvm=") {
@@ -315,15 +321,13 @@ func invoke(cmd: view[process.Command]) -> Result[i32, io.IoErr] {
     return Ok(2i32)
 }
 
-func link_and_run(cfg: view[Driver], llvm: view[]u8, release: bool) -> Result[i32, io.IoErr] {
+func link_and_run(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool) -> Result[i32, io.IoErr] {
     scratch := io.make_temp_dir("kern-build-")?
     input := io.join(scratch.as_view(), "program.ll")
     binary := io.join(scratch.as_view(), "program")
     // Keep the result until after cleanup, including a failed spawn or link.
-    result := build_in(cfg, llvm, release, input.as_view(), binary.as_view())
-    discard_file(input.as_view())
-    discard_file(binary.as_view())
-    io.remove_dir(scratch.as_view())?
+    result := build_in(cfg, llvm, units, release, input.as_view(), binary.as_view())
+    io.remove_dir_all(scratch.as_view())?
     match result {
         Ok(code) => return Ok(code)
         Err(e) => {
@@ -338,9 +342,14 @@ func discard_file(path: view[]u8) {
     match io.remove_file(path) { Ok(u) => {}; Err(e) => {} }
 }
 
-func build_in(cfg: view[Driver], llvm: view[]u8, release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+func link_inputs(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+    if units.len() != 0usize { return link_cached(cfg, release, units, input, binary) }
     io.write_file(input, llvm)?
-    match link_native(cfg, release, input, binary) {
+    return link_native(cfg, release, input, binary)
+}
+
+func build_in(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+    match link_inputs(cfg, llvm, units, release, input, binary) {
         Err(e) => { return problem(cfg, "", "BUILD_LINK", "could not run clang", 2i32) }
         Ok(code) => { if code != 0i32 { return problem(cfg, "", "BUILD_LINK", "clang failed", 1i32) } }
     }
@@ -394,9 +403,13 @@ func native_command(cfg: view[Driver], release: bool) -> process.Command {
 }
 
 func link_native(cfg: view[Driver], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
-    runtime := io.join(cfg.home.as_view(), "runtime/hosted/src/kern_rt.c")
     cc := native_command(cfg, release)
     cc.arg(input)
+    return link_runtime(cfg, cc, binary)
+}
+
+func link_runtime(cfg: view[Driver], cc: edit[process.Command], binary: view[]u8) -> Result[i32, io.IoErr] {
+    runtime := io.join(cfg.home.as_view(), "runtime/hosted/src/kern_rt.c")
     cc.arg(runtime.as_view())
     if cfg.emit == EMIT_TESTS {
         helper := io.join(cfg.home.as_view(), "selfhost/test_runner.c")

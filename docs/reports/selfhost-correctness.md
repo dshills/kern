@@ -255,6 +255,20 @@ accepted it. Agreement alone would have missed the bug.
   fixtures forced split builds. Fresh and cached runs matched the expected
   output on both hosts. The reserved append fixture used its required
   `KERN_TEST_HOOKS` runtime.
+- The [split TLS regression](../../tests/selfhost_objects_test.go) puts
+  the only read of a thread-local in the entry unit. On Linux at `-O0`,
+  an unused hidden declaration in another unit emitted an undefined
+  non-TLS symbol. The ELF linker rejected the pair. Keeping visibility on
+  the definition and using `dso_local` on external TLS declarations fixed
+  the link. The original failure reproduced in a debug development session.
+- The [persistent object tests](../../tests/selfhost_cache_test.go) count
+  Clang jobs across separate builds. The two-unit project needed two LLVM
+  compilations initially, zero on a repeat and one after changing the
+  thread-local initializer. Both hosts also built the compiler's own test
+  runner with cold and warm caches at each optimization level. Each run
+  passed 76 tests with 77 zero-balance allocation reports. Compilers built
+  from eight cached units produced the same trimmed release LLVM for their
+  own sources as the ordinary whole-program compiler.
 - The compiler’s own 68 tests matched Go in order, name, location,
   expectation and verdict on Linux and macOS. With timings removed and
   only native configurations selected, the complete reports matched Go
@@ -594,6 +608,27 @@ we reran the affected suites on both hosts. We also compared the LLVM
 before and after these changes for all 182 runtime fixtures. We repeated
 the comparison when adding per-test process isolation. All 364 modules
 per host matched byte for byte across debug and release in both checks.
+
+## Rebuilding the native compiler with cached objects
+
+At the first native object-cache milestone, each trial ran
+`kern-self build --opt=LEVEL --cache=DIR -o OUTPUT selfhost/main.kern`
+twice with the same output and a fresh private directory per pair. Each
+cell gives the median wall time in milliseconds, followed by the three
+observations in run order. These measure an empty application cache and
+an unchanged repeat. The file system and system toolchain were warm.
+
+| Host | Mode | Empty cache (ms) | Repeat (ms) |
+| --- | --- | ---: | ---: |
+| Linux x86-64 | Debug | 1,935 (1993, 1932, 1935) | 407 (407, 407, 407) |
+| Linux x86-64 | Release | 9,447 (9436, 9449, 9447) | 888 (885, 889, 888) |
+| macOS arm64 | Debug | 1,794 (1656, 2128, 1794) | 796 (3474, 796, 693) |
+| macOS arm64 | Release | 9,049 (26817, 9049, 7994) | 917 (3810, 917, 843) |
+
+The Mac was a shared development machine. Its first repeated debug build
+took longer than the empty-cache build. Treat these as local observations.
+After each timed build the resulting compiler emitted trimmed release LLVM
+for its own source. All 24 outputs matched the whole-program reference.
 
 ## Reproducing the nested copy bug
 

@@ -1,5 +1,5 @@
-// Only persistent debug builds split the module. Normal builds and
-// release optimization keep the exact whole-program LLVM representation.
+// Debug dev sessions and explicit --cache builds split the validated
+// module after Kern optimization. Ordinary builds keep whole-program LLVM.
 module ir
 import "std/str"
 
@@ -18,7 +18,7 @@ impl Program {
         self.llvm_part(o, stack_bytes, trim_prefix, extend_c, Partition { index: 0usize, count: 1usize })
     }
 
-    func dev_units(view self, units: edit[Vec[str.String]], stack_bytes: u64, trim_prefix: view[]u8, extend_c: bool) {
+    func object_units(view self, units: edit[Vec[str.String]], stack_bytes: u64, trim_prefix: view[]u8, extend_c: bool) {
         // A separate object has a fixed clang startup cost. Bound both
         // the number of processes and duplicated declarations and glue.
         count := 1usize

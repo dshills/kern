@@ -115,6 +115,18 @@ Look for `sum = 50`, two passing stack tests and `12` from the
 [AWK interpreter](../examples/kawk/corpus/README.md). The sum loop skips
 five. The test filter includes the case that pushes past capacity.
 
+For repeated builds across separate compiler invocations, add
+[`--cache=DIR`](../selfhost/PLAN.md#reusing-objects-across-builds).
+Use a private directory you trust. For example, run this command twice.
+
+```sh
+"$compiler" build --cache=dist/bootstrap/objects -o dist/bootstrap/kawk examples/kawk/kawk.kern
+```
+
+Both builds check the source and link the executable. The second can skip
+compiling unchanged LLVM units. For continuous edits, `kern dev` also
+keeps the working executable in memory.
+
 **Watch a generic turn into concrete code.** The
 [buffer example](../examples/selfhost_slices/main.kern) borrows a mutable
 slice from two different types of buffer.

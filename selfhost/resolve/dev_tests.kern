@@ -76,7 +76,8 @@ impl DevSession {
             if c.errors.len() == 0usize {
                 emit := CHECK_ONLY
                 if testing || application { emit = cfg.emit }
-                check_with_units(c.graph, idx, false, emit, llvm, tests, cfg.filter, c.errors, incremental, units)
+                split := incremental && !c.graph.release
+                check_with_units(c.graph, idx, false, emit, llvm, tests, cfg.filter, c.errors, split, units)
             }
         }
         self.valid = c.errors.len() == 0usize
