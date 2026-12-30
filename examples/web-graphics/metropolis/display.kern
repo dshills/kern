@@ -20,7 +20,7 @@ func resources(s: edit[scene.Writer]) -> Result[(),scene.Error] {
     for i in 0usize..10usize {
         s.standard(scene.material(20u32+u32(i)),colors[i],0.38f32,0.12f32)?
     }
-    // Neutral tint for vertex-colored glass, tires and brightwork.
+    // Neutral tint for the wheels, door seams, number plates and brightwork.
     return s.standard(scene.material(30u32),scene.white(),0.30f32,0.22f32)
 }
 

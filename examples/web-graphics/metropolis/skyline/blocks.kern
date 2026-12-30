@@ -3,11 +3,24 @@ import "std/scene"
 
 impl District {
     func tree(edit self, x: f32, z: f32, ground: f32, height: f32, kind: u32) {
-        size := height*0.68f32
-        self.add(shade,scene.xyz(x+height*0.09f32,ground+0.06f32,z-height*0.07f32),
+        // Vary each tree independently without consuming the building stream.
+        rng := Seed { bits: u32((x+1070.0f32)*3167.0f32) ^ u32((z+780.0f32)*7681.0f32) ^ u32(height*128.0f32) }
+        species := kind-pine
+        if rng.next() < 0.19f32 { species = (species+1u32)%3u32 }
+        width := height*(0.82f32+0.33f32*rng.next())
+        h := height*(0.91f32+0.23f32*rng.next())
+        // The angle of a random horizontal vector is a half-angle for yaw.
+        dir := scene.normalized(scene.xyz(rng.next()*2.0f32-1.0f32,0.0f32,rng.next()*2.0f32-1.0f32))
+        spin := scene.quat(0.0f32,dir.x,0.0f32,dir.z)
+        scale := scene.xyz(width,h,width*(0.81f32+0.32f32*rng.next()))
+        base := scene.xyz(x,ground,z)
+        size := width*0.68f32
+        if species == 1u32 { size = size*0.76f32 }
+        self.add(shade,scene.xyz(x,ground+0.024f32,z),
             scene.quat(0.0f32,0.31f32,0.0f32,0.9507366f32),scene.xyz(size,1.0f32,size*0.68f32))
-        self.box(pier,x,height*0.26f32,z,0.64f32,height*0.55f32,0.64f32)
-        self.box(kind,x,height*0.64f32,z,size,height*0.8f32,size)
+        self.add(trunk+species,base,spin,scale)
+        self.add(crown+species,base,spin,scale)
+        self.add(pine+species,base,spin,scale)
     }
     func blocks(edit self, rng: edit[Seed], left: bool) {
         sign := 1.0f32
@@ -59,11 +72,11 @@ impl District {
                 // Pavement planting and lit bollards break up long sight lines.
                 for a in [-1.0f32,1.0f32] {
                     for row in 0usize..3usize {
-                        where := f32(row)*29.0f32-29.0f32+rng.next()*3.2f32
+                        where := f32(row)*29.0f32-32.0f32+rng.next()*6.0f32
                         k := pine
                         if rng.next() > 0.74f32 { k = lime }
-                        if j%3usize == 0usize && row == 1usize { k = amber }
-                        self.tree(x+48.8f32*a,z+where,0.25f32,6.1f32+4.9f32*rng.next(),k)
+                        if (i+3usize*j+row)%8usize == 0usize { k = amber }
+                        self.tree(x+49.9f32*a,z+where,0.25f32,6.1f32+4.9f32*rng.next(),k)
                     }
                     self.box(navy,x-16.0f32*a,2.9f32,z+50.7f32*a,0.36f32,5.6f32,0.36f32)
                     self.box(glow,x-16.0f32*a,5.7f32,z+50.7f32*a,0.82f32,0.66f32,2.4f32)
@@ -175,12 +188,14 @@ impl District {
         for sign in [-1.0f32,1.0f32] {
             for side in [-1.0f32,1.0f32] {
                 self.box(grass,x+sign*25.0f32,0.33f32,z+side*25.0f32,41.5f32,0.19f32,41.5f32)
+                self.lawn(x+sign*25.0f32,z+side*25.0f32)
                 for k in 0usize..6usize {
-                    a := f32(k%3usize)*12.8f32+9.0f32+rng.next()*4.4f32
-                    b := f32(k/3usize)*15.4f32+16.0f32+rng.next()*6.7f32
+                    a := f32(k%3usize)*11.0f32+9.3f32+rng.next()*8.9f32
+                    b := f32(k/3usize)*16.0f32+11.0f32+rng.next()*12.6f32
+                    if a < 14.0f32 && b < 14.0f32 { b = b+4.5f32 }
                     kind := lime
                     if k%2usize == 0usize { kind = pine }
-                    self.tree(x+sign*a,z+side*b,0.425f32,7.6f32+6.2f32*rng.next(),kind)
+                    self.tree(x+sign*a,z+side*b,0.425f32,8.9f32+7.2f32*rng.next(),kind)
                 }
             }
             self.box(paving,x+sign*29.0f32,0.33f32,z,38.0f32,0.11f32,5.41f32)

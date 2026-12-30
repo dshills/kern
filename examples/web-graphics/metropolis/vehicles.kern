@@ -9,7 +9,7 @@ func vehicles(s: edit[scene.Writer], city: view[traffic.City], alpha: f32, setup
         p := traffic.Pose(city,u32(i),alpha)
         poses[i] = scene.Matrix { values: [
             p.DX,0.0f32,p.DZ,0.0f32, 0.0f32,1.0f32,0.0f32,0.0f32,
-            -p.DZ,0.0f32,p.DX,0.0f32, p.X,0.075f32,p.Z,1.0f32
+            -p.DZ,0.0f32,p.DX,0.0f32, p.X,0.01f32,p.Z,1.0f32
         ] }
     }
     for i in 0usize..4usize {
@@ -19,179 +19,338 @@ func vehicles(s: edit[scene.Writer], city: view[traffic.City], alpha: f32, setup
     return batch(s,65u32,7u32,25u32,poses,setup)
 }
 
-// A stack of chamfered sections defines the body and the passenger cell.
-// Corners on the cabin are painted pillars. The other four faces fit the
-// shared window layer exactly, even when the roof profile changes.
+// Build the static meshes once. Each car carries its own glass so the rake,
+// belt line, roof crown and rear overhang can vary independently by model.
 struct Coachwork {
-    v: [512]scene.Vertex
-    indices: [768]u32
-    faces: usize
+    v: [640]scene.Vertex
+    indices: [960]u32
+    n: usize
+    k: usize
 }
 
 func delta(a: scene.Vec3, b: scene.Vec3) -> scene.Vec3 {
     return scene.xyz(a.x-b.x,a.y-b.y,a.z-b.z)
 }
 
-func section(y: f32, back: f32, front: f32, width: f32, cut: f32) -> [8]scene.Vec3 {
-    return [
-        scene.xyz(back+cut,y,width),scene.xyz(front-cut,y,width),
-        scene.xyz(front,y,width-cut),scene.xyz(front,y,cut-width),
-        scene.xyz(front-cut,y,-width),scene.xyz(back+cut,y,-width),
-        scene.xyz(back,y,cut-width),scene.xyz(back,y,width-cut)
-    ]
-}
-
 impl Coachwork {
-    func quad(edit self, a: scene.Vec3, b: scene.Vec3, c: scene.Vec3, d: scene.Vec3) {
-        n := scene.normalized(scene.cross(delta(b,a),delta(c,a)))
-        offset := self.faces*4usize
-        self.v[offset] = scene.vertex(a,n)
-        self.v[offset+1usize] = scene.vertex(b,n)
-        self.v[offset+2usize] = scene.vertex(c,n)
-        self.v[offset+3usize] = scene.vertex(d,n)
-        corners := [0u32,1u32,2u32,0u32,2u32,3u32]
-        for i in 0usize..6usize { self.indices[self.faces*6usize+i] = u32(offset)+corners[i] }
-        self.faces = self.faces+1usize
+    func point(edit self, p: scene.Vec3, n: scene.Vec3) {
+        self.v[self.n] = scene.vertex(p,n)
+        self.n = self.n+1usize
     }
-    func cap(edit self, rim: [8]scene.Vec3) {
-        self.quad(rim[0],rim[1],rim[4],rim[5])
-        self.quad(rim[1],rim[2],rim[3],rim[4])
-        self.quad(rim[5],rim[6],rim[7],rim[0])
+    func triangle(edit self, a: usize,b: usize,c: usize) {
+        self.indices[self.k] = u32(a)
+        self.indices[self.k+1usize] = u32(b)
+        self.indices[self.k+2usize] = u32(c)
+        self.k = self.k+3usize
     }
-    func skin(edit self, bottom: [8]scene.Vec3, top: [8]scene.Vec3) {
-        for i in 0usize..8usize {
-            j := (i+1usize)%8usize
-            self.quad(bottom[i],bottom[j],top[j],top[i])
-        }
-    }
-    func cabin(edit self, glass: bool) {
-        foot := section(0.89f32,-1.58f32,1.16f32,0.83f32,0.14f32)
-        roof := section(1.38f32,-1.12f32,0.48f32,0.70f32,0.10f32)
-        for i in 0usize..8usize {
-            if (i%2usize == 0usize) == glass {
-                j := (i+1usize)%8usize
-                self.quad(foot[i],foot[j],roof[j],roof[i])
-            }
-        }
-        if glass { return }
-        // B-pillars follow the slope of the side glass.
-        for sign in [-1.0f32,1.0f32] {
-            z := 0.838f32*sign
-            u := 0.708f32*sign
-            self.quad(scene.xyz(-0.28f32-0.053f32*sign,0.89f32,z),
-                      scene.xyz(-0.28f32+0.053f32*sign,0.89f32,z),
-                      scene.xyz(-0.33f32+0.053f32*sign,1.38f32,u),
-                      scene.xyz(-0.33f32-0.053f32*sign,1.38f32,u))
-        }
-    }
-    func raised(edit self, base: [8]scene.Vec3, top: [8]scene.Vec3) {
-        self.skin(base,top)
-        self.cap(top)
-    }
-    func body(edit self, model: usize) {
-        // Pearl crossover, vermilion fastback, blue estate and amber cab.
-        width := [0.97f32,0.94f32,0.96f32,0.93f32]
-        sill := [0.25f32,0.15f32,0.19f32,0.18f32]
-        corner := [0.17f32,0.25f32,0.13f32,0.19f32]
-        height := [1.56f32,1.43f32,1.52f32,1.48f32]
-        rear := [-1.18f32,-0.98f32,-1.31f32,-1.03f32]
-        lower := section(sill[model],-2.06f32,2.06f32,width[model]-0.07f32,corner[model])
-        belt := section(0.64f32,-2.16f32,2.16f32,width[model],corner[model])
-        deck := section(0.89f32,-2.01f32,1.97f32,width[model]-0.06f32,corner[model])
-        self.skin(lower,belt)
-        self.raised(belt,deck)
-        self.cabin(false)
-        self.raised(section(1.38f32,-1.12f32,0.48f32,0.70f32,0.10f32),
-                    section(height[model],rear[model],0.41f32,0.65f32,0.09f32))
-        if model == 0usize {
-            // Two pressed ridges on the high roof.
-            for sign in [-1.0f32,1.0f32] {
-                z := sign*0.49f32
-                self.quad(scene.xyz(-1.0f32,1.56f32,z+0.08f32),scene.xyz(0.24f32,1.56f32,z+0.08f32),
-                          scene.xyz(0.24f32,1.63f32,z),scene.xyz(-1.0f32,1.63f32,z))
-                self.quad(scene.xyz(-1.0f32,1.63f32,z),scene.xyz(0.24f32,1.63f32,z),
-                          scene.xyz(0.24f32,1.56f32,z-0.08f32),scene.xyz(-1.0f32,1.56f32,z-0.08f32))
-            }
-        } else if model == 1usize {
-            self.raised(section(0.89f32,-2.01f32,-1.81f32,0.74f32,0.05f32),
-                        section(1.01f32,-2.13f32,-1.92f32,0.79f32,0.05f32))
-        } else if model == 2usize {
-            // Broad rear quarters frame the sloping backlight.
-            for sign in [-1.0f32,1.0f32] {
-                k := 0.12f32*sign
-                self.quad(scene.xyz(-1.56f32-k,0.89f32,0.84f32*sign),scene.xyz(-1.56f32+k,0.89f32,0.84f32*sign),
-                          scene.xyz(-1.15f32+k,1.42f32,0.70f32*sign),scene.xyz(-1.15f32-k,1.42f32,0.70f32*sign))
-            }
+    // Faces are written in profile order. Flip the indices and normal together
+    // when building the opposite side, preserving vertex order for smooth seams.
+    func panel(edit self,a: scene.Vec3,b: scene.Vec3,c: scene.Vec3,d: scene.Vec3,outward: scene.Vec3) {
+        n := scene.normalized(scene.cross(delta(b,a),delta(d,a)))
+        i := self.n
+        if scene.dot(n,outward)<0.0f32 {
+            n = scene.xyz(-n.x,-n.y,-n.z)
+            self.triangle(i,i+3usize,i+1usize)
+            self.triangle(i+1usize,i+3usize,i+2usize)
         } else {
-            self.raised(section(1.48f32,-0.34f32,0.03f32,0.38f32,0.05f32),
-                        section(1.67f32,-0.27f32,-0.04f32,0.32f32,0.05f32))
+            self.triangle(i,i+1usize,i+3usize)
+            self.triangle(i+1usize,i+2usize,i+3usize)
         }
+        self.point(a,n)
+        self.point(b,n)
+        self.point(c,n)
+        self.point(d,n)
+    }
+    func patch(edit self,a: scene.Vec3,b: scene.Vec3,c: scene.Vec3) {
+        n := scene.normalized(scene.cross(delta(b,a),delta(c,a)))
+        if n.y<0.0f32 {
+            n = scene.xyz(-n.x,-n.y,-n.z)
+            self.triangle(self.n,self.n+2usize,self.n+1usize)
+        } else {
+            self.triangle(self.n,self.n+1usize,self.n+2usize)
+        }
+        self.point(a,n)
+        self.point(b,n)
+        self.point(c,n)
+    }
+    func blend(edit self, i: usize, j: usize) {
+        a := self.v[i].normal
+        b := self.v[j].normal
+        n := scene.normalized(scene.xyz(a.x+b.x,a.y+b.y,a.z+b.z))
+        self.v[i].normal = n
+        self.v[j].normal = n
+    }
+    // Join a row of panels, softening the shared edge.
+    func smooth(edit self) {
+        self.blend(self.n-7usize,self.n-4usize)
+        self.blend(self.n-6usize,self.n-1usize)
     }
     func publish(edit self, s: edit[scene.Writer], id: u32) -> Result[(),scene.Error] {
-        s.indexed(scene.geometry(id),self.v[:self.faces*4usize],self.indices[:self.faces*6usize])?
-        self.faces = 0usize
+        s.indexed(scene.geometry(id),self.v[:self.n],self.indices[:self.k])?
+        self.n = 0usize
+        self.k = 0usize
         return Ok(())
     }
 }
 
-// Tire and hub outlines are concentric octagons. Mirroring x as well as z
-// preserves outward face winding on the far side of the car.
-func wheel(x: f32, sign: f32, depth: f32, radius: f32) -> [8]scene.Vec3 {
-    edge := [0.924f32,0.383f32,-0.383f32,-0.924f32,-0.924f32,-0.383f32,0.383f32,0.924f32]
-    var rim: [8]scene.Vec3 = zero()
-    for i in 0usize..8usize {
-        rim[i] = scene.xyz(x+sign*edge[i]*radius,0.32f32+edge[(i+6usize)%8usize]*radius,sign*depth)
-    }
-    return rim
+func up() -> scene.Vec3 { return scene.xyz(0.0f32,1.0f32,0.0f32) }
+func side(sign: f32) -> scene.Vec3 { return scene.xyz(0.0f32,0.0f32,sign) }
+func end_axis(sign: f32) -> scene.Vec3 { return scene.xyz(sign,0.0f32,0.0f32) }
+
+// Cabin stations, front and back. A long bonnet and shallow rear screen on
+// the coupe contrast with the extended roof and upright tail of the estate.
+struct Profile { height:f32; front:f32; rear:f32; brow:f32; tail:f32; crown:f32 }
+func profile(model: usize) -> Profile {
+    heights := [1.31f32,1.19f32,1.39f32,1.34f32]
+    fronts := [0.89f32,0.77f32,0.95f32,1.01f32]
+    rears := [-1.75f32,-1.89f32,-1.98f32,-1.61f32]
+    brows := [0.13f32,-0.03f32,0.22f32,0.25f32]
+    tails := [-0.92f32,-0.80f32,-1.59f32,-1.16f32]
+    crowns := [0.085f32,0.095f32,0.11f32,0.10f32]
+    return Profile { height:heights[model],front:fronts[model],rear:rears[model],
+                     brow:brows[model],tail:tails[model],crown:crowns[model] }
 }
 
 impl Coachwork {
-    func trim(edit self) {
-        self.cabin(true)
-        // Above the road markings but below the tires. Only this footprint
-        // has negative model-space y, allowing a separate shadow tint.
-        self.cap(section(-0.014f32,-2.24f32,2.24f32,1.055f32,0.32f32))
-        for sign in [-1.0f32,1.0f32] {
-            for x in [-1.39f32,1.37f32] {
-                face := wheel(x,sign,1.00f32,0.345f32)
-                self.skin(wheel(x,sign,0.78f32,0.345f32),face)
-                self.cap(face)
-                self.cap(wheel(x,sign,1.028f32,0.192f32))
+    // Body vertices [0,40) are glass. Each curved screen has three panels.
+    // Keep the lower edge first so the shader can place the window seals.
+    func screen(edit self, foot: f32, top: f32, h: f32, sign: f32) {
+        offsets := [-1.0f32,-0.63f32,0.63f32,1.0f32]
+        for i in 0usize..3usize {
+            a := offsets[i]
+            b := offsets[i+1usize]
+            self.panel(scene.xyz(foot-0.11f32*a*a*sign,0.865f32,0.722f32*a),
+                       scene.xyz(foot-0.11f32*b*b*sign,0.865f32,0.722f32*b),
+                       scene.xyz(top-0.05f32*b*b*sign,h-0.032f32*b*b,0.619f32*b),
+                       scene.xyz(top-0.05f32*a*a*sign,h-0.032f32*a*a,0.619f32*a),up())
+            if i>0usize { self.smooth() }
+        }
+    }
+    func glass(edit self,p: Profile) {
+        self.screen(p.front,p.brow,p.height,1.0f32)
+        self.screen(p.rear,p.tail,p.height,-1.0f32)
+        for z in [-1.0f32,1.0f32] {
+            self.panel(scene.xyz(p.rear+0.31f32,0.865f32,z*0.828f32),scene.xyz(-0.35f32,0.865f32,z*0.828f32),
+                       scene.xyz(-0.39f32,p.height,z*0.665f32),scene.xyz(p.tail+0.145f32,p.height-0.04f32,z*0.665f32),side(z))
+            self.panel(scene.xyz(-0.27f32,0.865f32,z*0.828f32),scene.xyz(p.front-0.19f32,0.865f32,z*0.828f32),
+                       scene.xyz(p.brow-0.11f32,p.height-0.04f32,z*0.665f32),scene.xyz(-0.31f32,p.height,z*0.665f32),side(z))
+        }
+    }
+    func roof(edit self,p: Profile) {
+        for z in [-1.0f32,1.0f32] {
+            self.panel(scene.xyz(-0.35f32,0.865f32,z*0.828f32),scene.xyz(-0.27f32,0.865f32,z*0.828f32),
+                       scene.xyz(-0.31f32,p.height,z*0.665f32),scene.xyz(-0.39f32,p.height,z*0.665f32),side(z))
+            self.panel(scene.xyz(p.rear+0.31f32,0.865f32,z*0.828f32),scene.xyz(p.rear+0.11f32,0.865f32,z*0.722f32),
+                       scene.xyz(p.tail+0.05f32,p.height-0.032f32,z*0.619f32),scene.xyz(p.tail+0.145f32,p.height-0.04f32,z*0.665f32),side(z))
+            self.panel(scene.xyz(p.front-0.19f32,0.865f32,z*0.828f32),scene.xyz(p.front-0.11f32,0.865f32,z*0.722f32),
+                       scene.xyz(p.brow-0.05f32,p.height-0.032f32,z*0.619f32),scene.xyz(p.brow-0.11f32,p.height-0.04f32,z*0.665f32),side(z))
+            // Close the curved screen edges at the roof and at the belt.
+            for sign in [-1.0f32,1.0f32] {
+                top := p.brow
+                foot := p.front
+                pillar := 0.11f32
+                base := 0.19f32
+                if sign < 0.0f32 { top=p.tail; foot=p.rear; pillar=0.145f32; base=0.31f32 }
+                a := scene.xyz(top-pillar*sign,p.height-0.04f32,z*0.665f32)
+                b := scene.xyz(top-0.05f32*sign,p.height-0.032f32,z*0.619f32)
+                c := scene.xyz(top-0.019845f32*sign,p.height-0.0127008f32,z*0.38997f32)
+                d := scene.xyz(top-0.018f32*sign,p.height-0.011f32,0.0f32)
+                self.patch(a,b,c)
+                self.patch(a,c,d)
+                self.patch(scene.xyz(foot-base*sign,0.865f32,z*0.828f32),
+                           scene.xyz(foot-0.11f32*sign,0.865f32,z*0.722f32),
+                           scene.xyz(1.72f32*sign,0.865f32,z*0.828f32))
             }
-            // Bumper chrome, the air intake and the rear number-plate recess.
-            x := sign*2.24f32
-            z := sign*0.79f32
-            self.quad(scene.xyz(x,0.31f32,z),scene.xyz(x,0.31f32,-z),
-                      scene.xyz(x,0.43f32,-z),scene.xyz(x,0.43f32,z))
-            self.quad(scene.xyz(x,0.43f32,z),scene.xyz(x,0.43f32,-z),
-                      scene.xyz(sign*2.06f32,0.46f32,-z),scene.xyz(sign*2.06f32,0.46f32,z))
-            x = sign*2.17f32
-            z = sign*0.34f32
-            self.quad(scene.xyz(x,0.51f32,z),scene.xyz(x,0.51f32,-z),
-                      scene.xyz(x,0.72f32,-z),scene.xyz(x,0.72f32,z))
+            // Crown rolls down at the cantrails and both ends.
+            xs := [p.tail+0.145f32,-0.39f32,-0.31f32,p.brow-0.11f32]
+            ends := [p.tail+0.018f32,-0.39f32,-0.31f32,p.brow-0.018f32]
+            heights := [-0.04f32,0.0f32,0.0f32,-0.04f32]
+            rise := [-0.011f32,p.crown,p.crown,-0.011f32]
+            for i in 0usize..3usize {
+                j := i+1usize
+                self.panel(scene.xyz(xs[i],p.height+heights[i],z*0.665f32),scene.xyz(xs[j],p.height+heights[j],z*0.665f32),
+                           scene.xyz(ends[j],p.height+rise[j],0.0f32),scene.xyz(ends[i],p.height+rise[i],0.0f32),up())
+                if i>0usize { self.smooth() }
+            }
+        }
+    }
+
+    func flank(edit self, z: f32) {
+        // Cut real wheel openings into the sill around both axles.
+        outline := [-1.86f32,-1.73f32,-1.73f32,-1.67f32,-1.54f32,-1.39f32,-1.24f32,-1.11f32,-1.05f32,-1.05f32]
+        levels := [0.14f32,0.14f32,0.34f32,0.51f32,0.61f32,0.65f32,0.61f32,0.51f32,0.34f32,0.14f32]
+        for sign in [-1.0f32,1.0f32] {
+            for i in 0usize..9usize {
+                j := i+1usize
+                if i==1usize || i==8usize { continue }
+                a := outline[i]*sign
+                b := outline[j]*sign
+                self.panel(scene.xyz(a,levels[i],z*0.918f32),scene.xyz(b,levels[j],z*0.918f32),
+                           scene.xyz(b,0.69f32,z*0.937f32),scene.xyz(a,0.69f32,z*0.937f32),side(z))
+            }
+        }
+        self.panel(scene.xyz(-1.05f32,0.14f32,z*0.918f32),scene.xyz(1.05f32,0.14f32,z*0.918f32),
+                   scene.xyz(1.05f32,0.69f32,z*0.937f32),scene.xyz(-1.05f32,0.69f32,z*0.937f32),side(z))
+        self.panel(scene.xyz(-1.86f32,0.69f32,z*0.937f32),scene.xyz(1.86f32,0.69f32,z*0.937f32),
+                   scene.xyz(1.75f32,0.817f32,z*0.867f32),scene.xyz(-1.75f32,0.817f32,z*0.867f32),side(z))
+        self.panel(scene.xyz(-1.75f32,0.817f32,z*0.867f32),scene.xyz(1.75f32,0.817f32,z*0.867f32),
+                   scene.xyz(1.72f32,0.865f32,z*0.828f32),scene.xyz(-1.72f32,0.865f32,z*0.828f32),side(z))
+    }
+
+    func endcap(edit self, sign: f32, foot: f32) {
+        lower := [1.86f32,2.04f32,2.12f32,2.12f32,2.04f32,1.86f32]
+        x := [1.86f32,2.09f32,2.225f32,2.225f32,2.09f32,1.86f32]
+        z := [0.937f32,0.848f32,0.598f32,-0.598f32,-0.848f32,-0.937f32]
+        top := [1.75f32,2.01f32,2.12f32,2.12f32,2.01f32,1.75f32]
+        w := [0.867f32,0.77f32,0.56f32,-0.56f32,-0.77f32,-0.867f32]
+        y := [0.817f32,0.758f32,0.718f32,0.718f32,0.758f32,0.817f32]
+        for i in 0usize..5usize {
+            j := i+1usize
+            self.panel(scene.xyz(sign*lower[i],0.14f32,z[i]*0.98f32),scene.xyz(sign*lower[j],0.14f32,z[j]*0.98f32),
+                       scene.xyz(sign*x[j],0.69f32,z[j]),scene.xyz(sign*x[i],0.69f32,z[i]),end_axis(sign))
+            if i>0usize { self.smooth() }
+        }
+        for i in 0usize..5usize {
+            j := i+1usize
+            self.panel(scene.xyz(sign*x[i],0.69f32,z[i]),scene.xyz(sign*x[j],0.69f32,z[j]),
+                       scene.xyz(sign*top[j],y[j],w[j]),scene.xyz(sign*top[i],y[i],w[i]),up())
+            if i>0usize { self.smooth() }
+        }
+        // A shallow domed bonnet sweeps from the lamp line to the cowl.
+        for s in [-1.0f32,1.0f32] {
+            a := scene.xyz(sign*1.75f32,0.817f32,s*0.867f32)
+            b := scene.xyz(sign*2.01f32,0.758f32,s*0.77f32)
+            c := scene.xyz(foot-0.11f32*sign,0.865f32,s*0.722f32)
+            d := scene.xyz(sign*1.72f32,0.865f32,s*0.828f32)
+            self.patch(a,b,c)
+            self.patch(a,c,d)
+            self.panel(scene.xyz(sign*2.01f32,0.758f32,s*0.77f32),scene.xyz(sign*2.12f32,0.718f32,s*0.56f32),
+                       scene.xyz(foot-0.043659f32*sign,0.865f32,s*0.45486f32),scene.xyz(foot-0.11f32*sign,0.865f32,s*0.722f32),up())
+        }
+        self.panel(scene.xyz(sign*2.12f32,0.718f32,0.56f32),scene.xyz(sign*2.12f32,0.718f32,-0.56f32),
+                   scene.xyz(foot-0.043659f32*sign,0.865f32,-0.45486f32),scene.xyz(foot-0.043659f32*sign,0.865f32,0.45486f32),up())
+    }
+    func body(edit self, model: usize) {
+        p := profile(model)
+        self.glass(p)
+        self.roof(p)
+        for z in [-1.0f32,1.0f32] { self.flank(z) }
+        self.endcap(1.0f32,p.front)
+        self.endcap(-1.0f32,p.rear)
+        if model == 3usize {
+            // A short, tapered taxi roof lamp, bedded into the crown.
+            for s in [-1.0f32,1.0f32] {
+                a := -0.34f32+s*0.15f32
+                b := -0.34f32+s*0.089f32
+                self.panel(scene.xyz(a,1.355f32,-0.38f32),scene.xyz(a,1.355f32,0.38f32),
+                           scene.xyz(b,1.575f32,0.30f32),scene.xyz(b,1.575f32,-0.30f32),end_axis(s))
+                self.panel(scene.xyz(-0.49f32,1.355f32,s*0.38f32),scene.xyz(-0.19f32,1.355f32,s*0.38f32),
+                           scene.xyz(-0.251f32,1.575f32,s*0.30f32),scene.xyz(-0.429f32,1.575f32,s*0.30f32),side(s))
+            }
+            self.panel(scene.xyz(-0.429f32,1.575f32,0.30f32),scene.xyz(-0.251f32,1.575f32,0.30f32),
+                       scene.xyz(-0.251f32,1.575f32,-0.30f32),scene.xyz(-0.429f32,1.575f32,-0.30f32),up())
+        }
+    }
+}
+
+func tire(i: usize,x: f32,sign: f32,depth: f32) -> scene.Vec3 {
+    angle := [1.0f32,0.92388f32,0.707107f32,0.38268f32,0.0f32,-0.38268f32,-0.707107f32,-0.92388f32,
+              -1.0f32,-0.92388f32,-0.707107f32,-0.38268f32,0.0f32,0.38268f32,0.707107f32,0.92388f32]
+    return scene.xyz(x+sign*0.31f32*angle[i%16usize],0.305f32+0.31f32*angle[(i+12usize)%16usize],sign*depth)
+}
+
+impl Coachwork {
+    func fascia(edit self,sign:f32,x:f32,y:f32,w:f32,h:f32) {
+        self.panel(scene.xyz(sign*x,y,-w),scene.xyz(sign*x,y,w),
+                   scene.xyz(sign*x,y+h,w),scene.xyz(sign*x,y+h,-w),end_axis(sign))
+    }
+    func mirror(edit self,z: f32) {
+        a := scene.xyz(0.54f32,0.886f32,z*0.804f32)
+        b := scene.xyz(0.70f32,0.886f32,z*0.821f32)
+        c := scene.xyz(0.685f32,0.921f32,z*1.07f32)
+        d := scene.xyz(0.535f32,0.925f32,z*1.105f32)
+        e := scene.xyz(0.535f32,1.022f32,z*1.085f32)
+        f := scene.xyz(0.651f32,1.016f32,z*1.048f32)
+        g := scene.xyz(0.675f32,1.002f32,z*0.87f32)
+        h := scene.xyz(0.535f32,1.033f32,z*0.87f32)
+        self.panel(a,d,e,h,end_axis(-1.0f32))
+        self.panel(d,c,f,e,side(z))
+        self.panel(c,b,g,f,end_axis(1.0f32))
+        self.panel(e,f,g,h,up())
+        self.panel(a,b,c,d,scene.xyz(0.0f32,-1.0f32,0.0f32))
+    }
+    func trim(edit self) {
+        // The renderer shades the four tyre faces [0,64) radially. Each
+        // 16-gon shares its vertices and uses the axle center as the origin.
+        for z in [-1.0f32,1.0f32] {
+            for x in [-1.39f32,1.39f32] {
+                start := self.n
+                for i in 0usize..16usize { self.point(tire(i,x,z,0.923f32),side(z)) }
+                for i in 1usize..15usize { self.triangle(start,start+i,start+i+1usize) }
+            }
+        }
+        // Plates [64,72), brightwork [72,104), dark inserts from 104.
+        self.fascia(-1.0f32,2.224f32,0.468f32,0.225f32,0.102f32)
+        self.fascia(1.0f32,2.225f32,0.327f32,0.225f32,0.102f32)
+        for z in [-1.0f32,1.0f32] {
+            for x in [-0.91f32,-0.19f32] {
+                self.panel(scene.xyz(x,0.705f32,z*0.941f32),scene.xyz(x+0.165f32,0.705f32,z*0.941f32),
+                           scene.xyz(x+0.165f32,0.732f32,z*0.924f32),scene.xyz(x,0.732f32,z*0.924f32),side(z))
+            }
+            self.panel(scene.xyz(-1.32f32,0.846f32,z*0.858f32),scene.xyz(0.74f32,0.846f32,z*0.858f32),
+                       scene.xyz(0.74f32,0.865f32,z*0.839f32),scene.xyz(-1.32f32,0.865f32,z*0.839f32),side(z))
+            if z > 0.0f32 {
+                self.fascia(z,2.24f32,0.555f32,0.422f32,0.022f32)
+            } else {
+                self.fascia(z,2.24f32,0.608f32,0.434f32,0.018f32)
+            }
+        }
+        for z in [-1.0f32,1.0f32] {
+            for x in [-1.39f32,1.39f32] {
+                for i in 0usize..16usize {
+                    self.panel(tire(i,x,z,0.748f32),tire(i+1usize,x,z,0.748f32),
+                               tire(i+1usize,x,z,0.923f32),tire(i,x,z,0.923f32),
+                               delta(tire(i,x,z,0.0f32),scene.xyz(x,0.305f32,0.0f32)))
+                }
+            }
+            self.mirror(z)
+            self.panel(scene.xyz(-1.035f32,0.122f32,z*0.925f32),scene.xyz(1.035f32,0.122f32,z*0.925f32),
+                       scene.xyz(1.035f32,0.179f32,z*0.929f32),scene.xyz(-1.035f32,0.179f32,z*0.929f32),side(z))
+            for x in [-1.0f32,-0.31f32,0.78f32] {
+                self.panel(scene.xyz(x,0.19f32,z*0.93f32),scene.xyz(x+0.014f32,0.19f32,z*0.93f32),
+                           scene.xyz(x+0.014f32,0.69f32,z*0.948f32),scene.xyz(x,0.69f32,z*0.948f32),side(z))
+            }
+            if z > 0.0f32 {
+                self.fascia(z,2.223f32,0.263f32,0.434f32,0.205f32)
+            } else {
+                self.fascia(z,2.221f32,0.452f32,0.25f32,0.136f32)
+            }
+            for end in [-1.0f32,1.0f32] {
+                self.panel(scene.xyz(end*2.194f32,0.218f32,z*0.514f32),scene.xyz(end*2.126f32,0.229f32,z*0.683f32),
+                           scene.xyz(end*2.146f32,0.389f32,z*0.687f32),scene.xyz(end*2.211f32,0.353f32,z*0.55f32),end_axis(end))
+            }
+            if z > 0.0f32 {
+                self.fascia(z,2.231f32,0.514f32,0.424f32,0.114f32)
+            } else {
+                self.fascia(z,2.163f32,0.14f32,0.524f32,0.105f32)
+            }
+        }
+        // Contact shadow [464,476) remains just above the road markings.
+        // Contact patch [464,476), just above the lane markings.
+        self.panel(scene.xyz(-1.62f32,0.04f32,0.946f32),scene.xyz(1.62f32,0.04f32,0.946f32),
+                   scene.xyz(1.62f32,0.04f32,-0.946f32),scene.xyz(-1.62f32,0.04f32,-0.946f32),up())
+        for s in [-1.0f32,1.0f32] {
+            self.panel(scene.xyz(1.62f32*s,0.04f32,0.946f32),scene.xyz(2.07f32*s,0.04f32,0.655f32),
+                       scene.xyz(2.07f32*s,0.04f32,-0.655f32),scene.xyz(1.62f32*s,0.04f32,-0.946f32),up())
         }
     }
     func lamps(edit self) {
-        // A narrow wraparound lens is visible from the street and from
-        // overhead. The host colors the head and tail pairs by the sign of x.
-        for end in [-1.0f32,1.0f32] {
-            for side in [-1.0f32,1.0f32] {
-                outer := end == side
-                left := side*0.41f32
-                right := side*0.84f32
-                if !outer { left = side*0.84f32; right = side*0.41f32 }
-                x := end*2.20f32
-                u := end*1.97f32
-                self.quad(scene.xyz(x,0.55f32,right),scene.xyz(x,0.55f32,left),
-                          scene.xyz(x,0.76f32,left),scene.xyz(x,0.76f32,right))
-                self.quad(scene.xyz(x,0.76f32,right),scene.xyz(x,0.76f32,left),
-                          scene.xyz(u,0.91f32,left),scene.xyz(u,0.91f32,right))
-                z := 0.84f32*side
-                a := scene.xyz(u,0.55f32,z)
-                b := scene.xyz(x,0.55f32,z)
-                c := scene.xyz(x,0.76f32,z)
-                d := scene.xyz(u,0.91f32,z)
-                if outer { self.quad(a,b,c,d) } else { self.quad(d,c,b,a) }
+        for x in [-1.0f32,1.0f32] {
+            for z in [-1.0f32,1.0f32] {
+                self.panel(scene.xyz(2.235f32*x,0.555f32,0.445f32*z),scene.xyz(2.235f32*x,0.575f32,0.60f32*z),
+                           scene.xyz(2.235f32*x,0.659f32,0.60f32*z),scene.xyz(2.235f32*x,0.648f32,0.445f32*z),end_axis(x))
+                self.panel(scene.xyz(2.235f32*x,0.575f32,0.60f32*z),scene.xyz(2.083f32*x,0.638f32,0.879f32*z),
+                           scene.xyz(2.083f32*x,0.712f32,0.879f32*z),scene.xyz(2.235f32*x,0.659f32,0.60f32*z),end_axis(x))
             }
         }
     }

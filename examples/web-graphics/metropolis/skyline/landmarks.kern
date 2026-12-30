@@ -130,3 +130,34 @@ impl District {
         self.box(glow,x-47.0f32,16.5f32,z,1.03f32,1.03f32,1.03f32)
     }
 }
+
+// Grass blades are cut out of small upright strips. Jitter within cells
+// keeps coverage even. The same patch can be shared by every park without
+// advancing the district's building or tree generator.
+func turf(s: edit[scene.Writer], shape: edit[Shape]) -> Result[(),scene.Error] {
+    rng := Seed { bits: 1623935u32 }
+    for j in 0usize..12usize {
+        for i in 0usize..12usize {
+            x := (f32(i)+rng.next()-6.0f32)*0.81f32
+            z := (f32(j)+rng.next()-6.0f32)*0.81f32
+            end := ring(usize(rng.next()*8.0f32),0.0f32,0.24f32+0.29f32*rng.next())
+            height := 0.08f32+0.14f32*rng.next()
+            if (i+13usize*j)%7usize == 0usize { height = height*1.72f32 }
+            shape.quad(scene.xyz(x-end.x,0.0f32,z-end.z),scene.xyz(x+end.x,0.0f32,z+end.z),
+                scene.xyz(x+end.x+0.03f32,height,z+end.z),scene.xyz(x-end.x+0.03f32,height,z-end.z))
+        }
+    }
+    return shape.publish(s,tufts)
+}
+
+impl District {
+    func lawn(edit self, x: f32, z: f32) {
+        for i in 0usize..4usize {
+            for j in 0usize..4usize {
+                pos := scene.xyz(x+(f32(i)-1.5f32)*10.24f32,0.42f32,z+(f32(j)-1.5f32)*10.24f32)
+                q := ring((i+3usize*j)%4usize,0.0f32,1.0f32)
+                self.add(tufts,pos,scene.quat(0.0f32,q.x,0.0f32,q.z),scene.uniform(1.0f32))
+            }
+        }
+    }
+}

@@ -166,6 +166,126 @@ func ring(i: usize, y: f32, r: f32) -> scene.Vec3 {
     return scene.xyz(edge[i%8usize]*r,y,edge[(i+2usize)%8usize]*r)
 }
 
+func offset(p: scene.Vec3, v: scene.Vec3) -> scene.Vec3 {
+    return scene.xyz(p.x+v.x,p.y+v.y,p.z+v.z)
+}
+
+impl Shape {
+    // Taper successive sections through common joints. A flared foot turns
+    // into a leaning trunk, splitting into smaller scaffold limbs.
+    func limb(edit self, a: scene.Vec3, b: scene.Vec3, r: f32, tip: f32) {
+        for n in 0usize..4usize {
+            i := n*2usize
+            self.quad(offset(a,ring(i,0.0f32,r)),offset(a,ring(i+2usize,0.0f32,r)),
+                      offset(b,ring(i+2usize,0.0f32,tip)),offset(b,ring(i,0.0f32,tip)))
+            if r >= 0.02f32 {
+                // Blend the bark across the silhouette of the main trunk.
+                self.vertices[self.n-4usize].normal = ring(i,0.0f32,1.0f32)
+                self.vertices[self.n-3usize].normal = ring(i+2usize,0.0f32,1.0f32)
+                self.vertices[self.n-2usize].normal = ring(i+2usize,0.0f32,1.0f32)
+                self.vertices[self.n-1usize].normal = ring(i,0.0f32,1.0f32)
+            }
+        }
+    }
+
+    func wood(edit self, ends: view[]scene.Vec3) {
+        foot := scene.xyz(0.009f32,0.076f32,-0.006f32)
+        fork := scene.xyz(-0.018f32,0.275f32,0.02f32)
+        leader := scene.xyz(0.035f32,0.465f32,0.015f32)
+        self.limb(scene.xyz(0.0f32,-0.014f32,0.0f32),foot,0.042f32,0.028f32)
+        self.limb(foot,fork,0.028f32,0.022f32)
+        self.limb(fork,leader,0.022f32,0.016f32)
+        for i, p in ends {
+            base := fork
+            if i >= 3usize { base = leader }
+            elbow := scene.xyz(base.x*0.47f32+p.x*0.53f32,base.y*0.65f32+p.y*0.35f32,
+                               base.z*0.47f32+p.z*0.53f32)
+            self.limb(base,elbow,0.015f32,0.009f32)
+            self.limb(elbow,p,0.009f32,0.003f32)
+            if i < 3usize {
+                twig := scene.xyz(p.x*0.78f32+p.z*0.48f32,p.y-0.05f32,p.z*0.78f32-p.x*0.48f32)
+                self.limb(elbow,twig,0.007f32,0.002f32)
+            }
+        }
+    }
+
+    // Small shaded centers keep light from passing straight through the
+    // whole crown. Smooth normals and irregular sprigs soften the outline.
+    func cluster(edit self, p: scene.Vec3, r: f32) {
+        start := self.n
+        for i in 0usize..4usize {
+            a := offset(p,ring(2usize*i,0.0f32,r))
+            b := offset(p,ring(2usize*i+2usize,0.0f32,r))
+            self.triangle(a,b,scene.xyz(p.x,p.y+r,p.z))
+            self.triangle(b,a,scene.xyz(p.x,p.y-r,p.z))
+        }
+        for i in start..self.n {
+            self.vertices[i].normal = scene.normalized(difference(self.vertices[i].position,p))
+        }
+    }
+
+    // Four contiguous vertices, bottom edge first. Tip inclination varies
+    // from almost horizontal at the sides to upright inside the crown.
+    func sprigs(edit self, p: scene.Vec3, r: f32, rng: edit[Seed]) {
+        for n in 0usize..8usize {
+            ray := ring(n,0.0f32,1.0f32)
+            spread := r*(0.29f32+0.73f32*rng.next())
+            y := p.y+r*(1.29f32*rng.next()-0.91f32)
+            center := scene.xyz(p.x+ray.x*spread,y,p.z+ray.z*spread)
+            tilt := 0.045f32+0.91f32*rng.next()
+            up := sqrt(1.0f32-tilt*tilt)
+            span := r*(1.28f32+0.48f32*rng.next())
+            // A short twist around Y prevents adjacent leaf cards lining up.
+            twist := rng.next()-0.5f32
+            dx := ray.x+twist*ray.z
+            dz := ray.z-twist*ray.x
+            along := scene.xyz(span*dx*tilt,span*up,span*dz*tilt)
+            across := scene.xyz(span*dz,span*(rng.next()-0.5f32)*0.56f32,-span*dx)
+            a := difference(center,along)
+            b := offset(center,along)
+            self.quad(difference(a,across),offset(a,across),offset(b,across),difference(b,across))
+            // Light the whole spray as part of an ellipsoidal crown to
+            // avoid sharp changes in exposure where two sprigs cross.
+            for i in self.n-4usize..self.n {
+                v := self.vertices[i].position
+                self.vertices[i].normal = scene.normalized(scene.xyz(v.x,v.y-0.41f32,v.z))
+            }
+        }
+    }
+}
+
+func trees(s: edit[scene.Writer], shape: edit[Shape]) -> Result[(),scene.Error] {
+    s.standard(material(trunk),scene.rgb(0.146f32,0.089f32,0.053f32),0.96f32,0.0f32)?
+    understory := [scene.rgb(0.019f32,0.082f32,0.036f32),scene.rgb(0.061f32,0.137f32,0.025f32),scene.rgb(0.23f32,0.085f32,0.012f32)]
+    for species in 0u32..3u32 {
+        s.standard(material(crown+species),understory[usize(species)],0.91f32,0.0f32)?
+        // A spreading shade tree, an upright street tree and a small maple.
+        var tips: [6]scene.Vec3 = zero()
+        rng := Seed { bits: 164839u32+species*93865u32 }
+        radius := 0.125f32
+        reach := 0.207f32
+        if species == 1u32 { reach = 0.085f32; radius = 0.098f32 }
+        if species == 2u32 { reach = 0.144f32; radius = 0.116f32 }
+        for i in 0usize..5usize {
+            angle := (i*3usize+usize(species))%8usize
+            y := 0.52f32+f32(i)*0.043f32+0.085f32*rng.next()
+            if species == 0u32 { y = 0.63f32+(y-0.63f32)*0.71f32 }
+            if species == 1u32 { y = 0.63f32+(y-0.63f32)*1.29f32 }
+            tips[i] = ring(angle,y,reach*(0.8f32+0.36f32*rng.next()))
+        }
+        tips[5usize] = scene.xyz(-0.012f32,0.80f32,0.008f32)
+        if species == 1u32 { tips[5usize].y = 0.87f32 }
+        shape.wood(tips[:])
+        shape.publish(s,trunk+species)?
+        for p in tips { shape.cluster(p,radius*0.57f32) }
+        shape.publish(s,crown+species)?
+        for p in tips { shape.sprigs(p,radius,rng) }
+        shape.sprigs(scene.xyz(0.0f32,0.546f32,0.01f32),radius,rng)
+        shape.publish(s,pine+species)?
+    }
+    return Ok(())
+}
+
 func templates(s: edit[scene.Writer], shape: edit[Shape]) -> Result[(), scene.Error] {
     s.box(scene.geometry(cube),1.0f32,1.0f32,1.0f32)?
     shape.n = 0usize
@@ -180,10 +300,9 @@ func templates(s: edit[scene.Writer], shape: edit[Shape]) -> Result[(), scene.Er
     shape.publish(s,lines)?
     for j in 0usize..11usize { shape.strip(-43.0f32+f32(j)*8.6f32,0.0f32,4.8f32,0.27f32) }
     shape.publish(s,dashes)?
-    shape.taper(-0.5f32,-0.22f32,0.16f32,0.50f32)
-    shape.taper(-0.22f32,0.19f32,0.50f32,0.38f32)
-    shape.taper(0.19f32,0.51f32,0.38f32,0.004f32)
-    shape.publish(s,pine)?
+    trees(s,shape)?
+    s.standard(material(tufts),scene.rgb(0.148f32,0.286f32,0.076f32),0.94f32,0.0f32)?
+    turf(s,shape)?
     // The tallest template stays inside the 256-quad staging buffer.
     types := [townhouse,flats,office,tower]
     for i, rows in [3usize,6usize,11usize,19usize] {

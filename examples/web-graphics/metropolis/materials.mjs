@@ -1,7 +1,8 @@
 // Render the Kern scene with Three's common WebGPU / WebGL 2 node materials.
 // All time-dependent inputs come from committed scene transforms and colors.
 import * as T from 'three/webgpu';
-import {cameraPosition, dot, float, hash, instanceIndex, mix, modelPosition, positionWorld as world, positionWorldDirection,
+import {planting} from './planting.mjs';
+import {atan, normalWorld, cameraPosition, dot, float, hash, instanceIndex, mix, modelPosition, positionWorld as world, positionWorldDirection,
   positionGeometry, reflectVector, reflector, screenUV, smoothstep, texture, uniform, varying, vec2, vec3, vertexIndex} from 'three/tsl';
 
 function grainMap() {
@@ -72,29 +73,79 @@ function river(view, sky, sun, grain) {
   });
 }
 
-// The geometry is authored in vehicle coordinates, with +X at the nose.
-// Shade all 2,048 sets of trim and lamps without another matrix stream.
-function fleet(view, sky) {
+// Vehicles face +X. Each indexed surface has a single finish, assigned
+// at its vertices so all four body shapes can share this shading model.
+function fleet(view, sky, grain) {
   const {x,y,z} = positionGeometry;
-  const chrome = z.abs().greaterThan(1.02).or(x.abs().greaterThan(2.16).and(y.lessThan(.5)));
-  const glass = y.greaterThan(.8);
+  const glass = varying(float(vertexIndex.lessThan(40)));
+  const variant = varying(hash(instanceIndex.add(127)));
+  const eye = cameraPosition.sub(world).normalize();
+  const rim = dot(normalWorld,eye).clamp().oneMinus().pow(4);
+  // A cool sky and a thin, warmer horizon reflected in the clear coat.
+  const elevation = reflectVector.y;
+  const horizon = smoothstep(0,.17,elevation.sub(.12).abs()).oneMinus();
+  const streaks = texture(grain,reflectVector.xz.mul(.074).add(world.xz.div(680))).r;
+  const reflected = sky.mul(smoothstep(-.13,.58,elevation)).mul(.61)
+    .add(sky.b.mul(horizon).mul(vec3(.69,.51,.36)))
+    .mul(streaks.mul(.71).add(.60));
+  // A dark dashboard under the windscreen and the sky reflected above.
+  const windshield = smoothstep(.86,1.28,y);
+  // The first six quads form two curved screens, three panels each.
+  // Treat the joints as continuous glass, with a seal at the outer edges.
+  const corner = vertexIndex.mod(4);
+  const u = float(corner.equal(1).or(corner.equal(2)));
+  const paneX = vertexIndex.lessThan(24).select(float(vertexIndex.div(4).mod(3)).add(u).div(3),u);
+  const paneUV = varying(vec2(paneX,float(corner.greaterThanEqual(2))));
+  const edge = paneUV.min(paneUV.oneMinus());
+  const clear = smoothstep(.009,.028,edge.x).mul(smoothstep(.03,.075,edge.y));
+  const glazing = reflected.mul(windshield.mul(.51).add(.055)).add(rim.mul(.18)).mul(clear);
+  const clearcoat = reflected.mul(rim.mul(.58).add(.135));
+  for (let id=20;id<24;id++) {
+    const body = new T.MeshStandardNodeMaterial();
+    const color = uniform(view.get(id).color);
+    const factory = color.mul(variant.mul(.84).add(.22));
+    const neutral = mix(vec3(.029,.036,.046),vec3(.45,.49,.51),variant.mul(2.5).pow(2));
+    const paint = id===23 ? factory : variant.lessThan(.4).select(neutral,factory);
+    const shade = smoothstep(.13,.66,y).mul(.56).add(.44);
+    const pane = vec3(.012,.025,.035).mul(clear);
+    body.colorNode = mix(paint.mul(shade),pane,glass);
+    body.roughnessNode = mix(.27,.14,glass);
+    body.metalnessNode = mix(.28,.08,glass);
+    const reflection = mix(clearcoat,glazing,glass).mul(shade);
+    body.emissiveNode = id===23 ? y.greaterThan(1.45).select(vec3(.96,.72,.32),reflection) : reflection;
+    finish(view,id,body);
+  }
+
+  // See Coachwork.trim in vehicles.kern. The alloy pattern is evaluated
+  // on each tyre face around its own axle, with no extra moving batches.
+  const wheel = varying(float(vertexIndex.lessThan(64)));
+  const plate = varying(float(vertexIndex.greaterThanEqual(64).and(vertexIndex.lessThan(72))));
+  const bright = varying(float(vertexIndex.greaterThanEqual(72).and(vertexIndex.lessThan(104))));
+  const axle = vec2(x.abs().sub(1.39),y.sub(.305));
+  const radius = axle.length();
+  const spokes = atan(axle.y,axle.x).mul(6).cos().mul(radius);
+  const alloy = smoothstep(.012,.024,spokes.abs()).oneMinus()
+    .max(smoothstep(.166,.186,radius)).max(smoothstep(.045,.063,radius).oneMinus())
+    .mul(smoothstep(.196,.213,radius).oneMinus());
+  const chrome = bright.max(wheel.mul(alloy));
+  const rubber = vec3(.009,.011,.014);
   const trim = new T.MeshStandardNodeMaterial();
-  const rubber = vec3(.009,.012,.019);
-  trim.colorNode = y.lessThan(0).select(vec3(.004,.006,.01),
-    glass.select(vec3(.014,.037,.059),chrome.select(vec3(.53,.61,.71),rubber)));
-  trim.roughnessNode = glass.or(chrome).select(.21,.92);
-  trim.emissiveNode = glass.select(sky.mul(smoothstep(-.22,.85,reflectVector.y)).mul(.52),vec3(0));
+  const detail = mix(rubber,vec3(.44,.49,.57),chrome);
+  const plateY = x.greaterThan(0).select(.378,.519);
+  const ink = smoothstep(.022,.034,y.sub(plateY).abs()).oneMinus()
+    .mul(smoothstep(.14,.17,z.abs()).oneMinus()).mul(z.mul(137).cos().mul(.32).add(.42));
+  const enamel = vec3(.71,.70,.65).mul(ink.oneMinus());
+  trim.colorNode = varying(float(vertexIndex.greaterThanEqual(464))).greaterThan(.5)
+    .select(vec3(.004,.005,.008),mix(detail,enamel,plate));
+  trim.roughnessNode = mix(.88,.24,chrome);
+  trim.emissiveNode = chrome.mul(reflected.add(.08));
   finish(view,30,trim);
 
   const lenses = new T.MeshBasicNodeMaterial();
-  lenses.colorNode = x.greaterThan(0).select(vec3(1,.91,.63),vec3(1,.009,.002));
+  const projector = smoothstep(.015,.077,z.abs().sub(.565).abs()).oneMinus();
+  const front = mix(vec3(.65,.66,.58),vec3(1.4,1.25,1),projector);
+  lenses.colorNode = x.greaterThan(0).select(front,vec3(.68,.009,.004).mul(projector.mul(.49).add(.83)));
   finish(view,25,lenses);
-
-  for (let id=20;id<24;id++) {
-    const paint = view.get(id);
-    paint.metalness = .23;
-    paint.roughness = .25;
-  }
 }
 
 function facades(view, sky, grain) {
@@ -140,23 +191,44 @@ function daylight(view, sky, sun) {
   sun.castShadow = true;
   shadow.autoUpdate = false;
   shadow.mapSize.set(2048,2048);
-  Object.assign(shadow.camera,{left:-1180,right:1180,top:995,bottom:-995,near:-1300,far:1300});
-  shadow.camera.updateProjectionMatrix();
-  shadow.bias = -.00015;
-  shadow.normalBias = .38;
-  shadow.intensity = .78;
+  Object.assign(shadow.camera,{near:-1300,far:1300});
+  shadow.intensity = .88;
   shadow.radius = 1.4;
-  const direction = new T.Vector3();
+  const direction = new T.Vector3(), center = new T.Vector3();
+  const lawns = [view.get(2554),view.get(2654)];
+  const c = shadow.camera;
   let active;
-  view.scene.onBeforeRender = renderer=>{
+  view.scene.onBeforeRender = (renderer,scene,camera)=>{
+    if (camera!==view.camera) return;
     if (active!==renderer) {
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = T.PCFShadowMap;
       active = renderer;
       shadow.needsUpdate = true;
     }
+    const h = camera.position.y;
+    for (const turf of lawns) turf.visible = h<92;
+    // Focus the same map on the streets when zoomed in. Quantizing
+    // the center avoids a shadow pass for each tiny movement of the eye.
+    const radius = h<60 ? 152 : h<160 ? 460 : 1180;
     if (!direction.equals(sun.position)) {
       direction.copy(sun.position);
+      shadow.updateMatrices(sun);
+      shadow.needsUpdate = true;
+    }
+    let x = 0, y = 0;
+    if (radius<1180) {
+      camera.getWorldDirection(center);
+      center.multiplyScalar(Math.min(radius*.42,h/Math.max(.1,-center.y)))
+        .add(camera.position).applyMatrix4(c.matrixWorldInverse);
+      x = Math.round(center.x/16)*16;
+      y = Math.round(center.y/16)*16;
+    }
+    if (c.left!==x-radius || c.top!==y+radius) {
+      Object.assign(c,{left:x-radius,right:x+radius,bottom:y-radius,top:y+radius});
+      shadow.bias = -.00013*radius/1180;
+      shadow.normalBias = .41*radius/1180;
+      c.updateProjectionMatrix();
       shadow.needsUpdate = true;
     }
   };
@@ -165,7 +237,7 @@ function daylight(view, sky, sun) {
   for (let id=2000;id<2700;id++) {
     const mesh = view.get(id);
     if (!mesh) continue;
-    mesh.castShadow = id>=2100 && [0,4,5,12,13,14,15,16,17,18,19,20,23,24,25,26,27,32,33].includes(id%100);
+    mesh.castShadow = id>=2100 && [0,4,5,12,13,14,15,16,17,18,19,20,23,24,25,26,27,32,33,48,49,50,51,52,53].includes(id%100);
     mesh.receiveShadow = id!==2407;
   }
   for (let id=60;id<65;id++) view.get(id).receiveShadow = true;
@@ -180,7 +252,8 @@ export function paint(view) {
   const grain = grainMap();
   river(view,sky,sun,grain);
   facades(view,sky,grain);
-  fleet(view,sky);
+  planting(view,grain,finish);
+  fleet(view,sky,grain);
   for (const id of [24,26,27,28,29,1110,1111,1134]) {
     const m = view.get(id);
     m.emissive = m.color;

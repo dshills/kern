@@ -60,9 +60,22 @@ function checkModels(objects) {
       assert.ok(area>0,'degenerate or reversed triangle in geometry '+id);
     }
   }
+  for (const id of geometries.slice(0,4)) {
+    // The shader maps the first ten quads to curved screens and side glass.
+    const {vertices:v} = objects.get(id);
+    for (let i=0;i<40*6;i+=24) {
+      assert.ok(v[i+1]>.8 && v[i+1]<v[i+19] && v[i+7]<v[i+13],'invalid glass quad');
+    }
+  }
   const trim = objects.get(geometries[4]).vertices;
-  assert.ok(trim.some((v,i)=>i%6===1 && v<0),'missing contact shadow');
-  assert.ok(trim.some((v,i)=>i%6===1 && v>.8),'missing cabin glass');
+  for (let i=0;i<64*6;i+=6) {
+    const r = Math.hypot(Math.abs(trim[i])-1.39,trim[i+1]-.305);
+    assert.ok(Math.abs(r-.31)<.0001,'wheel shader and axle disagree');
+  }
+  assert.equal(trim.length,476*6);
+  for (let i=464*6;i<trim.length;i+=6) {
+    assert.ok(Math.abs(trim[i+1]-.04)<.0001,'contact patch above lane markings');
+  }
   const lamps = objects.get(geometries[5]).vertices;
   const ends = new Set();
   for (let i=0;i<lamps.length;i+=6) {
@@ -77,6 +90,29 @@ function checkModels(objects) {
     for (let i=0;i<vertices.length;i+=24) {
       assert.ok(vertices[i+1]===vertices[i+7] && vertices[i+1]<vertices[i+13] &&
         vertices[i+13]===vertices[i+19],'window must start with its lower edge');
+    }
+  }
+}
+
+// Trees share their transforms across the wood, core and leaf batches.
+// Strip textures rely on four consecutive vertices with a lower edge first.
+function checkPlanting(objects) {
+  for (const base of [2400,2500,2600]) {
+    for (let species=0;species<3;species++) {
+      const leaves = objects.get(base+25+species);
+      const wood = objects.get(base+48+species);
+      const core = objects.get(base+51+species);
+      assert.deepEqual(wood?.matrices,leaves?.matrices);
+      assert.deepEqual(core?.matrices,leaves?.matrices);
+    }
+    if (base!==2400) assert.equal(objects.get(base+54).geometry,1054);
+  }
+  for (const id of [1025,1026,1027,1054]) {
+    const {vertices:v,indices} = objects.get(id);
+    assert.equal(v.length%24,0);
+    assert.equal(indices.length,v.length/4);
+    for (let i=0;i<v.length;i+=24) {
+      assert.ok(v[i+1]<v[i+19] && v[i+7]<v[i+13],'inverted leaf or grass strip');
     }
   }
 }
@@ -102,6 +138,7 @@ function replay(binary, target, name) {
   const {objects,retainedBytes} = session.registry;
   const size = objects.size;
   checkModels(objects);
+  checkPlanting(objects);
   for (const id of fleet) {
     assert.equal(objects.get(id).matrices.length/16,id < 64 ? 512 : 2048);
   }

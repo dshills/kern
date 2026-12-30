@@ -39,21 +39,40 @@ async function test(browser, mode, suffix, touch, release) {
     if (touch) await click('#action');
     else await page.press('#action','Enter');
     await page.waitForFunction(()=>document.querySelector('#state').textContent==='Closed');
-    const river = ()=>page.screenshot({clip:{x:550,y:525,width:400,height:150}});
+    const river = async ()=>{
+      // frameCount tracks submission. Wait for the GPU and the browser
+      // compositor before comparing pixels after a camera jump or a step.
+      await page.evaluate(async ()=>{
+        const renderer = metro.host.renderer();
+        if (renderer.backend.device) await renderer.backend.device.queue.onSubmittedWorkDone();
+        else renderer.getContext().finish();
+        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      });
+      return page.screenshot({clip:{x:550,y:525,width:400,height:150}});
+    };
     let reflected;
     if (mode==='auto' && !release && !suffix) {
       const path = fileURLToPath(new URL(browser.browserType().name()+'-closure.png',dir));
       await page.screenshot({path});
-      // A crop below the bridge contains only the river. Its reflection
-      // should survive a paused repaint and move with the next Kern tick.
-      const focus = ()=>page.evaluate(async ()=>{
+      const focus = (eye=[10,18,70],target=[5,-6,-21])=>page.evaluate(async ([eye,target])=>{
         const host = metro.host, before = host.stats.frameCount;
-        host.focus([10,18,70],[5,-6,-21]);
+        host.focus(eye,target);
         while (host.stats.frameCount===before && !host.stats.stopped) {
           await new Promise(resolve=>requestAnimationFrame(resolve));
         }
+      },[eye,target]);
+      const detail = ()=>page.evaluate(()=>{
+        const {view,stats} = metro.host;
+        const camera = view.get(1201).shadow.camera;
+        return {grass:view.get(2654).visible,width:camera.right-camera.left,tick:stats.summary.tick};
       });
+      const overview = await detail();
+      assert.equal(overview.grass,false);
+      await focus([101,3,39],[84,2,10]);
+      const park = await detail();
+      assert.ok(park.grass && park.width<overview.width && park.tick===overview.tick);
       await focus();
+      // The river should stay still during a paused repaint and move on the next tick.
       reflected = await river();
       await focus();
       assert.ok(reflected.equals(await river()),'reflection changed while paused');
