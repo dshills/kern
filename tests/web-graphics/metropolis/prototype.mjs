@@ -18,6 +18,26 @@ for (const [suffix,target] of [['','wasm32'],['64','wasm64']]) {
     assert.equal(session.registry.objects.get(id+20).transform.translation[1],-5);
   }
   session.dispose();
+  const trace=readFileSync(resolve(dir,'trace.txt'),'utf8').trim().split(/\s+/).map(Number);
+  for(const close of [false,true]) {
+    const city=openScene(readFileSync(resolve(dir,'scene'+suffix+'.wasm')),{target});
+    const draw=(delta,pick)=>city.step({width:900,height:600,delta,pick}).commit();
+    draw(0);
+    if (close) draw(0,{id:11});
+    for (let i=0;i<60;i++) draw(.1);
+    assert.deepEqual(trace.splice(0,2),close?[0,24]:[22,2]);
+    const poses=city.registry.objects.get(40).matrices;
+    const ids=new Set();
+    for(let i=0;i<32;i++) {
+      const [id,x,z]=trace.splice(0,3);
+      ids.add(id);
+      assert.equal(poses[(id-1)*16+12],x);
+      assert.equal(poses[(id-1)*16+14],z);
+    }
+    assert.equal(ids.size,32);
+    city.dispose();
+  }
+  assert.equal(trace.length,0);
 }
 await withBrowser(async browser=>{
   for (const mode of ['auto','webgl2','webgpu']) {

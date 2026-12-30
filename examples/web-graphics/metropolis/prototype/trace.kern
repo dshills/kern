@@ -1,12 +1,26 @@
 module trace
 import "tiny"
 
-func main() {
-    for r in 1u32..4u32 {
-        p := tiny.Point(r,0u32)
-        print_u64(u64(r))
-        print_i64(i64(p.X))
-        print_i64(i64(p.Z))
-        println()
+func run(close: bool) {
+    var n: tiny.Network = zero()
+    tiny.Init(n)
+    if close { accepted := tiny.Toggle(n,1u32) }
+    for i in 0usize..60usize { tiny.Advance(n) }
+    print_u64(u64(n.Entries[0]))
+    println()
+    print_u64(u64(n.Entries[1]))
+    println()
+    for lane in 0usize..3usize {
+        for j in 0usize..40usize {
+            if n.Cells[lane][j] == 0u32 { continue }
+            p := tiny.Point(u32(lane+1usize),u32(j))
+            print_u64(u64(n.Cells[lane][j]))
+            println()
+            print_i64(i64(p.X))
+            println()
+            print_i64(i64(p.Z))
+            println()
+        }
     }
 }
+func main() { run(false); run(true) }

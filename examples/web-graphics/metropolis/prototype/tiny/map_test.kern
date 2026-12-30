@@ -1,0 +1,26 @@
+module tiny
+
+func test_grant_drains() {
+    var n: Network = zero()
+    n.Cells[2][38] = 1u32
+    Advance(n)
+    expect(n.Granted == 1u32)
+    expect(Toggle(n,1u32))
+    expect(!Toggle(n,2u32))
+    Advance(n)
+    expect(n.Cells[0][0] == 1u32)
+    for i in 0usize..20usize { Advance(n) }
+    expect(n.Cells[2][0] == 1u32)
+    expect(Toggle(n,1u32))
+}
+func test_merge() {
+    var n: Network = zero()
+    n.Cells[0][19] = 1u32
+    n.Cells[1][39] = 2u32
+    Advance(n)
+    expect(n.Cells[2][0] == 1u32 && n.Cells[1][39] == 2u32)
+    Advance(n)
+    expect(n.Cells[2][1] == 1u32 && n.Cells[1][39] == 2u32)
+    Advance(n)
+    expect(n.Cells[2][0] == 2u32 && n.Cells[2][2] == 1u32)
+}

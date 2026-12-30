@@ -37,20 +37,36 @@ func setup(s: edit[scene.Writer]) -> Result[(), scene.Error] {
     s.directional(scene.node(15u32),scene.white(),2.0f32,scene.xyz(0.0f32,-0.8f32,-0.6f32))?
     return s.camera(scene.node(16u32),scene.xyz(40.0f32,190.0f32,90.0f32),scene.uniform(0.0f32),0.95f32,1.0f32,2000.0f32)
 }
-struct App { closed: u32 }
+struct App { net: tiny.Network; remainder: f32 }
 func draw(s: edit[scene.Writer], f: view[scene.Frame], state: edit[App]) -> Result[(), scene.Error] {
     if f.setup {
         setup(s)?
-        p := tiny.Point(1u32,2u32)
-        return slab(s,40u32,5u32,p.X,1.0f32,p.Z,4.0f32,2.0f32,2.0f32)
+        tiny.Init(state.net)
     }
     for r in 1u32..3u32 {
         if f.picked(scene.node(10u32+r)) || f.picked(scene.node(30u32+r)) {
-            if state.closed == 0u32 { state.closed = r } else if state.closed == r { state.closed = 0u32 }
-            span(s,r,state.closed == r)?
+            if tiny.Toggle(state.net,r) { span(s,r,state.net.Closed == r)? }
         }
     }
-    return Ok(())
+    state.remainder = state.remainder + f.delta
+    if !f.setup && state.remainder < 0.1f32 { return Ok(()) }
+    if !f.setup {
+        state.remainder = state.remainder - 0.1f32
+        tiny.Advance(state.net)
+    }
+    var cars: [32]scene.Matrix = zero()
+    for i in 0usize..3usize {
+        for j in 0usize..40usize {
+            id := state.net.Cells[i][j]
+            if id == 0u32 { continue }
+            p := tiny.Point(u32(i+1usize),u32(j))
+            scale := scene.xyz(4.0f32,2.0f32,2.0f32)
+            if p.Vertical { scale = scene.xyz(2.0f32,2.0f32,4.0f32) }
+            cars[usize(id-1u32)] = scene.matrix(scene.trs(scene.xyz(p.X,1.0f32,p.Z),scene.identity_rotation(),scale))
+        }
+    }
+    if f.setup { return s.instances(scene.node(40u32),scene.root(),scene.geometry(1u32),scene.material(5u32),cars) }
+    return s.instance_transforms(scene.node(40u32),cars)
 }
 extern "C" func scene_version() -> u32 { return 1u32 }
 extern "C" func scene_state_bytes() -> u32 { return u32(size_of[App]()) }

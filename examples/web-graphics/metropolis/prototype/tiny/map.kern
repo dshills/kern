@@ -15,3 +15,63 @@ func Point(link: u32, slot: u32) -> Pose {
     if d < 180.0f32 { return Pose { X: (d-120.0f32)*sign, Z: -60.0f32*sign, Vertical: false } }
     return Pose { X: 60.0f32*sign, Z: (d-240.0f32)*sign, Vertical: true }
 }
+
+// A cell holds a single ID. The returning lane splits at the west
+// junction, then both crossings merge back into it at the east junction.
+struct Network {
+    Closed: u32; Tick: u32
+    Cells: [3][40]u32
+    Entries: [3]u32
+    Granted: u32
+}
+func Init(n: edit[Network]) {
+    for i in 0usize..16usize { n.Cells[2][2usize*i+1usize] = u32(i+1usize) }
+    for i in 0usize..8usize {
+        n.Cells[0][2usize*i] = u32(i+17usize)
+        n.Cells[1][4usize*i] = u32(i+25usize)
+    }
+}
+func Toggle(n: edit[Network], link: u32) -> bool {
+    if link < 1u32 || link > 2u32 { return false }
+    if n.Closed == link { n.Closed = 0u32; return true }
+    if n.Closed != 0u32 { return false }
+    n.Closed = link
+    return true
+}
+func Advance(n: edit[Network]) {
+    // A committed grant can finish after closure. Snapshot availability
+    // before moving any car. No car can occupy two cells or jump a queue.
+    var next: [3][40]u32 = zero()
+    priority := usize(n.Tick % 2u32)
+    if n.Cells[priority][usize(Length(u32(priority)+1u32))-1usize] == 0u32 {
+        priority = 1usize-priority
+    }
+    for i in 0usize..3usize {
+        size := usize(Length(u32(i)+1u32))
+        for j in 0usize..size {
+            car := n.Cells[i][j]
+            if car == 0u32 { continue }
+            if j+1usize < size && n.Cells[i][j+1usize] == 0u32 {
+                next[i][j+1usize] = car
+            } else if j+1usize == size && i == 2usize && n.Granted != 0u32 {
+                dest := usize(n.Granted-1u32)
+                next[dest][0] = car
+                n.Entries[dest] = n.Entries[dest] + 1u32
+            } else if j+1usize == size && i == priority && n.Cells[2][0] == 0u32 {
+                next[2][0] = car
+                n.Entries[2] = n.Entries[2] + 1u32
+            } else { next[i][j] = car }
+        }
+    }
+    n.Cells = next
+    n.Granted = 0u32
+    if n.Cells[2][39] != 0u32 {
+        // Both destinations share the merge, so the cheaper path wins.
+        for i in 0usize..2usize {
+            link := u32(i)+1u32
+            if n.Closed == link || n.Cells[i][0] != 0u32 { continue }
+            if n.Granted == 0u32 || Length(link) < Length(n.Granted) { n.Granted = link }
+        }
+    }
+    n.Tick = n.Tick+1u32
+}
