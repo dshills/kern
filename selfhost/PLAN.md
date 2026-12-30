@@ -45,6 +45,20 @@ usage or an unhandled I/O failure.
 
 ## Hosted commands
 
+`kern profile` follows the native `run` path. The [LLVM emitter](ir/profile.kern)
+uses one pair of counters per user function in the backtrace table.
+An entry increments calls before branching to the first block. Each
+Kern IR label increments visits, including when a loop returns to that
+block. Atomic increments include concurrent workers. The synthetic entry
+thunk, imported functions and standard library have no counters.
+
+The [profile helper](profile.c) maps a private temporary file shared with
+the driver. It records counters followed by names so the [driver](resolve/profile.kern)
+can report after a normal return, explicit exit or trap. Rows sort by
+descending visits with function name as the tie breaker. The driver
+removes the file with its temporary executable. Ordinary builds omit
+the helper and the counters.
+
 The native driver handles `new`, `guide` and `doctor` before loading a
 project. The kit includes the same three starter files as the Go CLI and
 five shared guide topics. `kern new DIR` reads the starter before creating

@@ -171,6 +171,7 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     g.enforce_budgets = cfg.check || cfg.build
     g.stack_bytes = cfg.stack
     g.backtrace = cfg.backtrace
+    g.profile = cfg.profile
     g.trim_prefix = str.String.from(cfg.trim_prefix.as_view())
     if inspection(emit) { g.trim_prefix = str.String.from(cfg.prefix.as_view()) }
     errors := new_diagnostics()

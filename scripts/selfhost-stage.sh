@@ -17,7 +17,7 @@ done
 mkdir -p "$tree/cmd/kern/guide/starter"
 cp cmd/kern/guide/{agents,costs,ownership,start,testing}.md "$tree/cmd/kern/guide/"
 cp cmd/kern/guide/starter/{app.kern,app_test.kern,kern.mod} "$tree/cmd/kern/guide/starter/"
-cp selfhost/{test_runner.c,PACKAGE.md} "$tree/selfhost/"
+cp selfhost/{test_runner.c,profile.c,PACKAGE.md} "$tree/selfhost/"
 ln -s ../examples/selfhost_parser/syntax "$tree/selfhost/syntax"
 cp runtime/hosted/src/*.[ch] "$tree/runtime/hosted/src/"
 cp scripts/selfhost-{build,rebuild,recovery,stage,package}.sh "$tree/scripts/"

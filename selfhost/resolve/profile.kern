@@ -1,0 +1,77 @@
+// Read counters after the profiled program stops, even on a trap.
+// Each record uses offsets into the private mapping's name table.
+module resolve
+import "std/str"
+import "std/json"
+
+struct ProfileRow { calls: u64; visits: u64; start: usize; end: usize }
+
+func profile_word(data: view[]u8, pos: usize) -> u64 {
+    n := 0u64
+    for i in 0usize..8usize {
+        n = n * 256u64 + u64(data[pos + 7usize - i])
+    }
+    return n
+}
+
+func profile_before(a: ProfileRow, b: ProfileRow, data: view[]u8) -> bool {
+    if a.visits != b.visits { return a.visits > b.visits }
+    return bytes_before(data[a.start:a.end], data[b.start:b.end])
+}
+
+func sort_profile(rows: edit[]ProfileRow, buf: edit[]ProfileRow, data: view[]u8) {
+    if len(rows) < 2usize { return }
+    mid := len(rows) / 2usize
+    sort_profile(rows[:mid], buf[:mid], data)
+    sort_profile(rows[mid:], buf[mid:], data)
+    if !profile_before(rows[mid], rows[mid - 1usize], data) { return }
+    left := 0usize
+    right := mid
+    for i in 0usize..len(rows) {
+        if left < mid && (right == len(rows) || !profile_before(rows[right], rows[left], data)) {
+            buf[i] = rows[left]
+            left = left + 1usize
+        } else {
+            buf[i] = rows[right]
+            right = right + 1usize
+        }
+    }
+    for i in 0usize..len(rows) { rows[i] = buf[i] }
+}
+
+func profile_report(data: view[]u8, outbuf: edit[str.String]) -> bool {
+    if len(data) < 8usize { return false }
+    count := profile_word(data, 0usize)
+    if count > u64((len(data) - 8usize) / 16usize) { return false }
+    pos := 8usize + usize(count) * 16usize
+    rows := Vec[ProfileRow].new()
+    for i in 0usize..usize(count) {
+        start := pos
+        while pos < len(data) && data[pos] != 0u8 { pos = pos + 1usize }
+        if pos == start || pos == len(data) { return false }
+        calls := profile_word(data, 8usize + i * 16usize)
+        visits := profile_word(data, 16usize + i * 16usize)
+        if calls != 0u64 {
+            rows.push(ProfileRow { calls: calls, visits: visits, start: start, end: pos })
+        }
+        pos = pos + 1usize
+    }
+    if pos != len(data) { return false }
+    buf := Vec[ProfileRow].new()
+    buf.resize(rows.len(), zero[ProfileRow]())
+    sort_profile(rows.as_edit(), buf.as_edit(), data)
+    outbuf.push(91u8)
+    for i in 0usize..rows.len() {
+        row := rows.as_view()[i]
+        if i != 0usize { outbuf.push(44u8) }
+        outbuf.push_str("{\"function\":")
+        json.write_string(data[row.start:row.end], outbuf)
+        outbuf.push_str(",\"calls\":")
+        outbuf.push_u64(row.calls)
+        outbuf.push_str(",\"block_visits\":")
+        outbuf.push_u64(row.visits)
+        outbuf.push(125u8)
+    }
+    outbuf.push_str("]\n")
+    return true
+}

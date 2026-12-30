@@ -1,0 +1,23 @@
+module resolve
+import "std/str"
+
+func test_profile_report() {
+    report := str.String.new()
+    expect(!profile_report("", report))
+    expect(!profile_report("\xff\xff\xff\xff\xff\xff\xff\xff", report))
+    raw := Vec[u8].new()
+    raw.resize(24usize, 0u8)
+    with buf := raw.as_edit() {
+        buf[0usize] = 1u8
+        buf[8usize] = 1u8
+        buf[23usize] = 128u8
+    }
+    expect(!profile_report(raw.as_view(), report))
+    raw.extend("demo.main")
+    expect(!profile_report(raw.as_view(), report))
+    raw.push(0u8)
+    expect(profile_report(raw.as_view(), report))
+    expect(report.equals("[{\"function\":\"demo.main\",\"calls\":1,\"block_visits\":9223372036854775808}]\n"))
+    raw.push(1u8)
+    expect(!profile_report(raw.as_view(), report))
+}

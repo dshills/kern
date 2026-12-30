@@ -1,0 +1,18 @@
+// Only user functions have location slots. Reuse them for profiles so
+// closures, methods and generic instances keep their backtrace names.
+module ir
+import "std/str"
+
+func profile_start(o: edit[str.String], count: usize) {
+    o.push_str("  %counters = call ptr @\"\\01kern.profile.open\"(ptr %argv, ptr @kern.locations, i64 ")
+    o.push_u64(u64(count))
+    o.push_str(")\n  %failed = icmp eq ptr %counters, null\n  br i1 %failed, label %error, label %start\n")
+    o.push_str("error:\n  ret i32 3\nstart:\n  store ptr %counters, ptr @kern.profile\n")
+}
+
+func profile_entry(o: edit[str.String], slot: usize) {
+    o.push_str("  %counts = load ptr, ptr @kern.profile\n")
+    ref(o, "  %calls = getelementptr i64, ptr %counts, i64 ", 2usize * (slot - 1usize))
+    o.push_str("\n  %visits = getelementptr i64, ptr %calls, i64 1\n")
+    o.push_str("  atomicrmw add ptr %calls, i64 1 monotonic, align 8\n")
+}

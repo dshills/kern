@@ -21,13 +21,20 @@ kern --help
 kern help dev
 kern check selfhost/main.kern
 kern run examples/selfhost_ir/main.kern
+kern profile examples/selfhost_ir/main.kern
 kern test --human examples/testing/app.kern
 (cd examples/properties && kern test --human --cases=8 --seed=0)
 (cd examples/testing && printf 'check\ntest\ntest\n' | kern dev --stdio --affected --explain)
 ```
 
 Expect `sum = 50`, four passing stack project tests and eight passing
-byte-packing trials. Add `--capture` to keep minimized failures under
+byte-packing trials. The profile repeats the sum and writes a JSON array
+to stderr. Look for `demo.sum` near the top. Each row counts calls and
+visits to Kern IR blocks across threads. Try `--opt=release` to see work
+move into the caller when the compiler inlines a function. These counts
+measure work and the instrumentation itself slows down the program.
+
+Add `--capture` to keep minimized failures under
 `kern.regressions/` in your project. Capture needs `shasum` and a filesystem
 that supports hard links. Both compilers read these saved inputs.
 The last command checks the stack project and runs its tests twice.

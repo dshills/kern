@@ -16,6 +16,12 @@ hosted programs with Clang, even for `run`. Both drivers support
 [inspection commands](../selfhost/PLAN.md#hosted-commands).
 Their release optimizers can [prove different checks](../selfhost/PLAN.md#verification).
 
+Both drivers support `kern profile app.kern -- ARGS`. The native driver
+counts entries into user functions and visits to their Kern IR blocks.
+It preserves stdout and the exit status. The last JSON array on stderr
+lists the busiest functions first. Compare counts within one driver and
+optimization level because lowering and inlining change the block graph.
+
 ## Choose a starting compiler
 
 Run from the checkout root on macOS or Linux with Clang, system headers,

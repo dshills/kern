@@ -419,12 +419,17 @@ impl Function {
         }
         edge := self.edge_base
         if edge != 0usize { hit_edge(o, edge - 1usize) }
+        profile := options.Profile && location != 0usize
+        if profile { profile_entry(o, location) }
         o.push_str("  br label %b0\n")
         i = 0usize
         proofs := self.bounds(layouts)
         while i < self.code.len() {
             if edge != 0usize { edge = trace_edges(o, self.code.as_view()[i], edge) }
             self.instruction(o, id, i, self.code.as_view()[i], layouts, unaligned, proofs.len() != 0usize && proofs.as_view()[i])
+            if profile && self.code.as_view()[i].op == Label {
+                o.push_str("  atomicrmw add ptr %visits, i64 1 monotonic, align 8\n")
+            }
             i = i + 1usize
         }
         o.push_str("}\n")
@@ -599,7 +604,17 @@ impl Program {
                 o.push_str(" %r to i32\n  ret i32 %status\n")
             }
         }
-        o.push_str("}\ndefine i32 @main(i32 %argc, ptr %argv) {\n")
+        o.push_str("}\n")
+        profiles := locations
+        if options.Profile {
+            // The synthetic entry thunk has a location but no user code.
+            if thunk != 0usize { profiles = profiles - 1usize }
+            ref(o, "@kern.initial = private global [", profiles * 2usize)
+            o.push_str(" x i64] zeroinitializer\n@kern.profile = private global ptr @kern.initial\n")
+            o.push_str("declare ptr @\"\\01kern.profile.open\"(ptr, ptr, i64)\n")
+        }
+        o.push_str("define i32 @main(i32 %argc, ptr %argv) {\n")
+        if options.Profile { profile_start(o, profiles) }
         ref(o, "  call void @kern_set_lines(ptr @kern.files, i64 ", self.Files.len())
         ref(o, ")\n  call void @kern_set_file(ptr @file.", self.Funcs.get(self.Entry).File)
         o.push_str(")\n  call void @kern_set_args(i32 %argc, ptr %argv)\n")

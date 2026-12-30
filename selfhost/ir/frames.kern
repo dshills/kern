@@ -9,6 +9,7 @@ struct HostedCode {
     ExtendC: bool
     Arm64: bool
     MachO: bool
+    Profile: bool
     Backtrace: bool
     KeepFrames: bool
 }

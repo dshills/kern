@@ -34,6 +34,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("  check    Check a project without linking\n")
         message.push_str("  test     Run native tests and properties\n")
         message.push_str("  run      Compile and run a program\n")
+        message.push_str("  profile  Run with per-function call and block counts on stderr\n")
         message.push_str("  build    Link a hosted executable with Clang\n")
         message.push_str("  format   Preview or write formatted source\n\n")
         message.push_str("Inspect   explain-ownership, show-layout, show-effects, show-reach,\n")
@@ -69,7 +70,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("  --fuzz         Guide property inputs with native edge coverage in one build mode\n")
         message.push_str("  --backtrace    Include native call frames for traps\n  --trim-paths   Remove the working directory from runtime paths\n")
         message.push_str("  --seed=N       Choose a property seed\n  --cases=N      Set trials per property\n  --replay=TAPE  Run one recorded case instead of generating trials\n  --capture      Save minimized failures in kern.regressions/\n")
-    } else if str.equal(cmd, "build") || str.equal(cmd, "run") {
+    } else if str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "profile") {
         build := str.equal(cmd, "build")
         if build { message.push_str(" [-o PATH] [--cache=DIR] [--emit-llvm=FILE] [--tests]") }
         message.push_str(" [--opt=debug|release] [--backtrace] [--target=TRIPLE] [--env=hosted] [FILE...]")
@@ -77,6 +78,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("\nUse --c-source=FILE.c to link C code, --stack-bytes=N for stack size,\n")
         message.push_str("and --trim-paths to remove the project path from trap records.\n")
         message.push_str("Use --backtrace to print call frames after a trap. KERN_BACKTRACE=0 or 1 overrides this at runtime.\n")
+        if str.equal(cmd, "profile") { message.push_str("Write user function calls and native IR block visits as JSON on stderr. Inlining changes attribution.\n") }
         if build { message.push_str("Use --cache=DIR to reuse LLVM and runtime objects in a private directory across builds.\n") }
     } else if str.equal(cmd, "version") {
         message.push_str(" [--human]\n")

@@ -17,7 +17,7 @@ struct Driver nocopy {
     cases: usize; seed: Option[u64]; capture: bool; replay: bool; guided: bool; tape: Vec[u64]
     machine: bool; wire: str.String; write_format: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
     filter: TestFilter; flag_error: str.String; target: str.String
-    native: bool; check: bool; build: bool; run: bool; test: bool
+    native: bool; check: bool; build: bool; run: bool; profile: bool; test: bool
     types: bool; bindings: bool; show: bool; emit: usize
     opt: usize; hooks: bool; stack: u64; backtrace: bool
     home: str.String; std: str.String; output: str.String; llvm: str.String; cache: str.String
@@ -38,7 +38,7 @@ func inspection_mode(cmd: view[]u8) -> usize {
 
 func DriverCommand(cmd: view[]u8) -> bool {
     if str.equal(cmd, "lsp") || str.equal(cmd, "new") || str.equal(cmd, "guide") || str.equal(cmd, "doctor") { return true }
-    if str.equal(cmd, "emit-ir") || str.equal(cmd, "emit-asm") { return true }
+    if str.equal(cmd, "profile") || str.equal(cmd, "emit-ir") || str.equal(cmd, "emit-asm") { return true }
     return str.equal(cmd, "version") || str.equal(cmd, "--version") || str.equal(cmd, "dev") || str.equal(cmd, "format") || str.equal(cmd, "apply-structured-edit") || str.equal(cmd, "check") || str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "test") || inspection_mode(cmd) != 0usize
 }
 
@@ -46,13 +46,14 @@ func new_driver(cmd: view[]u8) -> Driver {
     emit := inspection_mode(cmd)
     if str.equal(cmd, "emit-ir") { emit = EMIT_IR }
     if str.equal(cmd, "emit-asm") { emit = EMIT_ASM }
-    if str.equal(cmd, "emit-llvm") || str.equal(cmd, "build") || str.equal(cmd, "run") { emit = EMIT_LLVM }
+    profile := str.equal(cmd, "profile")
+    if profile || str.equal(cmd, "emit-llvm") || str.equal(cmd, "build") || str.equal(cmd, "run") { emit = EMIT_LLVM }
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
     dev := str.equal(cmd, "dev")
     return Driver { rules: NameTable.new(), baseline: str.String.new(), update: false, reach_roots: Vec[str.String].new(), ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
         guided: false, machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
-        run: str.equal(cmd, "run"), test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
+        run: profile || str.equal(cmd, "run"), profile: profile, test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
         bindings: false, show: false, emit: emit, opt: 0usize, hooks: false, stack: 0u64, backtrace: false,
         home: str.String.new(), std: str.String.new(), output: str.String.new(), llvm: str.String.new(), cache: str.String.new(),
         files: Vec[str.String].new(), companions: Vec[str.String].new(), arguments: Vec[str.String].new() }
@@ -378,7 +379,22 @@ func build_in(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], r
     }
     program := process.Command.new(binary)
     for arg in cfg.arguments.as_view() { program.arg(arg.as_view()) }
-    return invoke(program)
+    status := invoke(program)?
+    if cfg.profile {
+        path := str.String.from(binary)
+        path.push_str(".profile")
+        report := str.String.new()
+        match io.read_file(path.as_view()) {
+            Ok(data) => {
+                if !profile_report(data.as_view(), report) {
+                    return problem(cfg, "", "BUILD_IO", "incomplete native profile", 3i32)
+                }
+            }
+            Err(e) => return problem(cfg, "", "BUILD_IO", "native profile counters unavailable", 3i32)
+        }
+        io.write_stderr(report.as_view())?
+    }
+    return Ok(status)
 }
 
 // Rename only a completed output. If TMPDIR is on another filesystem,
@@ -432,12 +448,13 @@ func link_native(cfg: view[Driver], release: bool, input: view[]u8, binary: view
 
 impl Driver {
     func support_count(view self) -> usize {
-        if self.emit == EMIT_TESTS { return 2usize }
+        if self.profile || self.emit == EMIT_TESTS { return 2usize }
         return 1usize
     }
 
     func support_source(view self, i: usize) -> Vec[u8] {
         if i == 0usize { return io.join(self.home.as_view(), "runtime/hosted/src/kern_rt.c") }
+        if self.profile { return io.join(self.home.as_view(), "selfhost/profile.c") }
         return io.join(self.home.as_view(), "selfhost/test_runner.c")
     }
 }

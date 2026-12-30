@@ -19,7 +19,7 @@ struct Graph nocopy {
     allowed: Vec[usize]
     reach_roots: Vec[str.String]
     ownership: OwnershipSpan
-    codegen_target: str.String; backtrace: bool
+    codegen_target: str.String; backtrace: bool; profile: bool
     // Edit requests retain exactly the user bytes that were parsed, even
     // for incomplete files. Ordinary compilations only store the AST.
     edits: Vec[Ref]; prior: Vec[Option[Unit]]; reused: usize
@@ -30,7 +30,7 @@ struct Graph nocopy {
 func new_graph() -> Graph {
     return Graph { overlays: Vec[SourceOverlay].new(), guided: false, allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), codegen_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
         edits: Vec[Ref].new(), prior: Vec[Option[Unit]].new(), reused: 0usize, snapshot: false, originals: Vec[Vec[u8]].new(), release: false, supervised: false, legacy_effects: false, legacy_checks: false,
-        enforce_budgets: false, stack_bytes: 0u64, backtrace: false, trim_prefix: str.String.new() }
+        enforce_budgets: false, stack_bytes: 0u64, backtrace: false, profile: false, trim_prefix: str.String.new() }
 }
 
 func position(path: view[]u8, start: usize, end: usize, o: edit[str.String]) {

@@ -339,7 +339,7 @@ func TestSelfhostHelp(t *testing.T) {
 	if !strings.Contains(overview, "Kern native compiler") || overview != run(0, "-h") || overview != run(0, "help") {
 		t.Fatalf("inconsistent help: %s", overview)
 	}
-	for _, name := range strings.Fields("new guide doctor lsp check dev build run test version format apply-structured-edit explain-ownership gate show-reach show-layout show-effects show-allocations show-copies show-bounds-checks emit-ir emit-asm emit-llvm emit-tests lex parse index syntax resolve types") {
+	for _, name := range strings.Fields("new guide doctor lsp check dev build run profile test version format apply-structured-edit explain-ownership gate show-reach show-layout show-effects show-allocations show-copies show-bounds-checks emit-ir emit-asm emit-llvm emit-tests lex parse index syntax resolve types") {
 		text := run(0, "help", name)
 		if !strings.Contains(overview, name) || !strings.HasPrefix(text, "Usage: kern "+name) || text != run(0, name, "--help") {
 			t.Errorf("inconsistent help for %s: %s", name, text)

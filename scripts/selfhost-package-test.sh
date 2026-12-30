@@ -119,6 +119,9 @@ grep -Fq 'missing starter files' "$tmp/log"
 mv "$tmp/missing" "$starter"
 scripts/selfhost-build.sh -o "$tmp/app" examples/selfhost_ir/main.kern
 "$tmp/app" | cmp - <(printf 'sum = 50\n')
+bin/kern profile examples/selfhost_ir/main.kern > "$tmp/output" 2> "$tmp/profile"
+cmp "$tmp/output" <(printf 'sum = 50\n')
+grep -Fq '"function":"demo.sum","calls":1,"block_visits":' "$tmp/profile"
 # Sanitizer runtimes are optional. Where available, check the packaged
 # script on real LLVM with both ordinary helpers and backtrace prefixes.
 for san in address thread; do
