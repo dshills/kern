@@ -1,0 +1,104 @@
+// Quick fixes are tied to the diagnostics the editor actually saw. Store
+// the suggested replacement, not a second copy of the entire file.
+module resolve
+import "std/json"
+import "std/str"
+import "std/io"
+
+struct LspFix nocopy {
+    start: LspPosition; end: LspPosition
+    lo: usize; hi: usize; text: str.String
+    code: str.String; diagnostic: str.String
+}
+
+func lsp_literal_support(caps: edit[json.Value]) -> bool {
+    doc := lsp_field(caps, "textDocument")
+    action := lsp_field(doc, "codeAction")
+    match lsp_field(action, "codeActionLiteralSupport") {
+        Object(fields) => return true
+        _ => return false
+    }
+}
+
+func lsp_accepts_fixes(params: edit[json.Value]) -> bool {
+    context := lsp_field(params, "context")
+    match lsp_field(context, "only") {
+        Null => return true
+        Array(kinds) => {
+            for kind in kinds.as_view() {
+                match kind {
+                    Text(s) => { if s.len() == 0usize || s.equals("quickfix") { return true } }
+                    _ => {}
+                }
+            }
+            return false
+        }
+        _ => return false
+    }
+}
+
+func lsp_before(a: LspPosition, b: LspPosition) -> bool {
+    return a.line < b.line || (a.line == b.line && a.character < b.character)
+}
+
+func lsp_remember(d: view[Diagnostic], data: view[]u8, lines: view[LspLines], item: view[]u8, fixes: edit[Vec[LspFix]]) {
+    match d.fix {
+        None => {}
+        Some(fix) => {
+            if fix.start > fix.end || fix.end > len(data) { return }
+            if !byte_boundary(data, fix.start) || !byte_boundary(data, fix.end) { return }
+            if fix.text.equals(data[fix.start:fix.end]) { return }
+            fixes.push(LspFix { start: lines.position(data, d.start), end: lines.position(data, d.end),
+                lo: fix.start, hi: fix.end, text: str.String.from(fix.text.as_view()),
+                code: str.String.from(d.code.as_view()), diagnostic: str.String.from(item) })
+        }
+    }
+}
+
+impl LspFix {
+    func render(view self, doc: view[LspDoc], utf8: bool, o: edit[str.String]) {
+        changed := Vec[u8].new()
+        changed.extend(doc.text.as_view()[:self.lo])
+        changed.extend(self.text.as_view())
+        changed.extend(doc.text.as_view()[self.hi:])
+        o.push_str("{\"title\":")
+        title := str.String.from("Apply the compiler's fix for ")
+        title.push_str(self.code.as_view())
+        json.write_string(title.as_view(), o)
+        o.push_str(",\"kind\":\"quickfix\",\"diagnostics\":[")
+        o.push_str(self.diagnostic.as_view())
+        o.push_str("],\"edit\":{\"changes\":{")
+        json.write_string(doc.uri.as_view(), o)
+        o.push(58u8)
+        lsp_minimal_edit(doc.text.as_view(), changed.as_view(), utf8, o)
+        o.push_str("}}}")
+    }
+}
+
+impl LspSession {
+    func actions(view self, id: view[]u8, params: edit[json.Value], i: usize) -> Result[(), io.IoErr] {
+        if !self.literal || i == self.docs.len() || !lsp_accepts_fixes(params) { return lsp_result(id, "[]") }
+        span := lsp_field(params, "range")
+        start := zero[LspPosition]()
+        end := zero[LspPosition]()
+        match lsp_read_position(lsp_field(span, "start")) {
+            Some(pos) => start = pos
+            None => return lsp_error(id, -32602i64, "missing range start")
+        }
+        match lsp_read_position(lsp_field(span, "end")) {
+            Some(pos) => end = pos
+            None => return lsp_error(id, -32602i64, "missing range end")
+        }
+        result := str.String.from("[")
+        for update in self.published.as_view() {
+            if !update.uri.equals(self.docs.get(i).uri.as_view()) { continue }
+            for fix in update.fixes.as_view() {
+                if lsp_before(fix.end, start) || lsp_before(end, fix.start) { continue }
+                if result.len() > 1usize { result.push(44u8) }
+                fix.render(self.docs.get(i), self.utf8, result)
+            }
+        }
+        result.push(93u8)
+        return lsp_result(id, result.as_view())
+    }
+}

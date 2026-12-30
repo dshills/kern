@@ -29,6 +29,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("  new      Create a starter project in a new directory\n")
         message.push_str("  guide    Read or search the offline guides\n")
         message.push_str("  doctor   Check the tools available on PATH\n")
+        message.push_str("  lsp      Serve editor requests over standard input and output\n")
         message.push_str("  dev      Watch edits or serve an editor over stdin\n")
         message.push_str("  check    Check a project without linking\n")
         message.push_str("  test     Run native tests and properties\n")
@@ -50,6 +51,8 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str(" [topic | --search TERM]\nRun kern guide to list offline topics.\n")
     } else if str.equal(cmd, "doctor") {
         message.push_str(" [--json] [--target=native|wasm32|wasm64]\nCheck tools only. This compiler builds hosted native programs.\n")
+    } else if str.equal(cmd, "lsp") {
+        message.push_str("\nServe diagnostics, quick fixes, formatting and document symbols over stdio.\n")
     } else if str.equal(cmd, "dev") {
         message.push_str(" [--once] [--check-only | --build -o PATH] [FILE...]\n")
         message.push_str("       kern dev --stdio [-o PATH] [FILE...]\n\n")

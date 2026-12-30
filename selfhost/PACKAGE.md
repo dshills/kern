@@ -116,6 +116,18 @@ Use `kern guide costs` to inspect the zero-allocation budget on `total`.
 The native kit needs Clang for tests and runs. The interpreter mentioned
 in the shared guide ships with the Go CLI.
 
+## Check unsaved edits
+
+Configure your editor's language server command with the absolute path to
+this kit's `bin/kern` and the single argument `lsp`. Keep the rest of the
+kit beside the executable. The server provides live diagnostics, compiler
+quick fixes, formatting and document symbols. It never writes your edits.
+
+Try misspelling `readings` at the call to `total` in the starter project.
+The editor should flag the unresolved name before you save. Undo the
+change and the diagnostic should clear. Navigation, completion, hover,
+rename and signature help still require the Go server.
+
 ## Rebuild
 
 ```sh

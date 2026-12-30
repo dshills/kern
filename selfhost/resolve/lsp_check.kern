@@ -1,0 +1,219 @@
+module resolve
+import "std/io"
+import "std/str"
+import "std/json"
+import "syntax"
+
+func lsp_siblings(g: view[Graph], dir: view[]u8, path: view[]u8, entries: edit[Vec[str.String]]) {
+    entries.push(str.String.from(path))
+    module_name := str.String.new()
+    match g.read_source(path) {
+        Ok(data) => module_name = syntax.PrologueModule(data)
+        Err(e) => return
+    }
+    if module_name.len() == 0usize { return }
+    match io.list_dir(dir) {
+        Err(e) => return
+        Ok(names) => {
+            for name in names.as_view() {
+                if !str.ends_with(name.as_view(), ".kern") || str.ends_with(name.as_view(), "_test.kern") { continue }
+                file := io.join(dir, name.as_view())
+                if str.equal(path, file.as_view()) || !regular(file.as_view()) { continue }
+                match g.read_source(file.as_view()) {
+                    Err(e) => {}
+                    Ok(data) => {
+                        other := syntax.PrologueModule(data)
+                        if module_name.equals(other.as_view()) { entries.push(str.String.from(file.as_view())) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl LspSession {
+    func load_program(view self, path: view[]u8, cfg: view[Driver], g: edit[Graph], errors: edit[Diagnostics]) {
+        for i in 0usize..self.docs.len() {
+            name := str.String.from(self.docs.get(i).path.as_view())
+            if !str.ends_with(name.as_view(), ".kern") || self.holder(name.as_view()) != i { continue }
+            g.overlays.push(SourceOverlay { path: name, data: copy(self.docs.get(i).text) })
+        }
+        end := base(path)
+        if end > 1usize { end = end - 1usize }
+        root := root_dir(path[:end], path)
+        manifest_path := io.join(root.as_view(), "kern.mod")
+        defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+        if regular(manifest_path.as_view()) {
+            valid := false
+            match io.read_file(manifest_path.as_view()) {
+                Ok(data) => {
+                    ignored := Vec[str.String].new()
+                    valid = parse_manifest(data.as_view(), root.as_view(), ignored, defaults, true, true)
+                }
+                Err(e) => {}
+            }
+            if !valid {
+                errors.add(manifest_path.as_view(), 0usize, 0usize, "PROJECT_INVALID", "invalid project manifest")
+                return
+            }
+        }
+        entries := Vec[str.String].new()
+        lsp_siblings(g, path[:end], path, entries)
+        g.enforce_budgets = true
+        g.snapshot = true
+        load(g, root.as_view(), cfg.std.as_view(), entries, true, errors)
+        g.permissions(defaults.rules, entries)
+    }
+
+    func check_document(view self, path: view[]u8, cfg: view[Driver], updates: edit[Vec[LspUpdate]]) {
+        g := new_graph()
+        errors := new_diagnostics()
+        self.load_program(path, cfg, g, errors)
+        if errors.len() == 0usize {
+            idx := resolve_graph(g, errors)
+            if errors.len() == 0usize {
+                tests := Vec[TestSpec].new()
+                report := str.String.new()
+                check_types(g, idx, false, CHECK_ONLY, report, tests, cfg.filter, errors)
+            }
+        }
+        prepare_diagnostics(cfg, errors)
+        for i in 0usize..errors.len() {
+            with d := errors.items.at(i) {
+                if source_index(g.sources, d.path.as_view()) == g.sources.len() {
+                    if str.ends_with(d.path.as_view(), "/kern.mod") {
+                        g.sources.push(str.String.from(d.path.as_view()))
+                        g.originals.push(Vec[u8].new())
+                    } else {
+                        if d.path.len() != 0usize {
+                            msg := str.String.from(d.path.as_view())
+                            msg.push_str(": ")
+                            msg.push_str(d.message.as_view())
+                            d.message = msg
+                        }
+                        d.path = str.String.from(path)
+                        d.start = 0usize
+                        d.end = 0usize
+                        d.related.clear()
+                        d.fix = None
+                    }
+                }
+            }
+        }
+        if source_index(g.sources, path) == g.sources.len() {
+            g.sources.push(str.String.from(path))
+            g.originals.push(Vec[u8].new())
+        }
+        for i in 0usize..g.sources.len() {
+            self.collect_update(g.sources.get(i).as_view(), g.originals.get(i).as_view(), errors, updates)
+        }
+    }
+}
+
+struct LspUpdate nocopy { uri: str.String; diagnostics: str.String; fixes: Vec[LspFix] }
+
+func lsp_diagnostic(d: view[Diagnostic], uri: view[]u8, data: view[]u8, lines: view[LspLines], o: edit[str.String]) {
+    o.push_str("{\"range\":")
+    lines.range_json(data, d.start, d.end, o)
+    o.push_str(",\"severity\":1,\"source\":\"kern\",\"code\":")
+    json.write_string(d.code.as_view(), o)
+    o.push_str(",\"message\":")
+    message := str.String.from(d.message.as_view())
+    if message.len() == 0usize { message.push_str(d.code.as_view()) }
+    rule := rule_for(d.code.as_view())
+    if rule.len() != 0usize {
+        message.push_str(" (rule ")
+        message.push_str(rule.as_view())
+        message.push(41u8)
+    }
+    json.write_string(message.as_view(), o)
+    if d.related.len() != 0usize {
+        o.push_str(",\"relatedInformation\":[")
+        for i in 0usize..d.related.len() {
+            if i != 0usize { o.push(44u8) }
+            with r := d.related.get(i) {
+                o.push_str("{\"location\":{\"uri\":")
+                json.write_string(uri, o)
+                o.push_str(",\"range\":")
+                lines.range_json(data, r.start, r.end, o)
+                o.push_str("},\"message\":")
+                json.write_string(r.label.as_view(), o)
+                o.push(125u8)
+            }
+        }
+        o.push(93u8)
+    }
+    o.push(125u8)
+}
+
+impl LspSession {
+    func collect_update(view self, path: view[]u8, data: view[]u8, errors: view[Diagnostics], updates: edit[Vec[LspUpdate]]) {
+        i := self.holder(path)
+        uri := str.String.new()
+        if i == self.docs.len() { uri = lsp_uri(path) } else { uri.push_str(self.docs.get(i).uri.as_view()) }
+        values := str.String.new()
+        fixes := Vec[LspFix].new()
+        if errors.len() > 0usize {
+            lines := lsp_lines(data, self.utf8)
+            for d in errors.items.as_view() {
+                if !d.path.equals(path) { continue }
+                if values.len() > 0usize { values.push(44u8) }
+                start := values.len()
+                lsp_diagnostic(d, uri.as_view(), data, lines, values)
+                if self.literal && i != self.docs.len() { lsp_remember(d, data, lines, values.as_view()[start:], fixes) }
+            }
+        }
+        // Several roots can discover the same file. Send one publication
+        // per URI and never let an empty check erase another root's error.
+        at := 0usize
+        while at < updates.len() && bytes_before(updates.get(at).uri.as_view(), uri.as_view()) { at = at + 1usize }
+        if at < updates.len() && updates.get(at).uri.equals(uri.as_view()) {
+            if values.len() > 0usize {
+                updates.at(at).diagnostics = replace(values, str.String.new())
+                updates.at(at).fixes = take(fixes)
+            }
+            return
+        }
+        updates.push(LspUpdate { uri: uri, diagnostics: values, fixes: fixes })
+        j := updates.len() - 1usize
+        while j > at {
+            swap_at(updates.as_edit(), j - 1usize, j)
+            j = j - 1usize
+        }
+    }
+
+    func publish(view self, uri: view[]u8, diagnostics: view[]u8) -> Result[(), io.IoErr] {
+        o := str.String.from("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+        json.write_string(uri, o)
+        i := self.document(uri)
+        if i != self.docs.len() {
+            o.push_str(",\"version\":")
+            o.push_i64(self.docs.get(i).version)
+        }
+        o.push_str(",\"diagnostics\":[")
+        o.push_str(diagnostics)
+        o.push_str("]}}")
+        return lsp_send(o.as_view())
+    }
+
+    func refresh(edit self, cfg: view[Driver]) -> Result[(), io.IoErr] {
+        updates := Vec[LspUpdate].new()
+        for i in 0usize..self.docs.len() {
+            path := str.String.from(self.docs.get(i).path.as_view())
+            if str.ends_with(path.as_view(), ".kern") && self.holder(path.as_view()) == i {
+                self.check_document(path.as_view(), cfg, updates)
+            }
+        }
+        now := Vec[str.String].new()
+        for update in updates.as_view() {
+            self.publish(update.uri.as_view(), update.diagnostics.as_view())?
+            now.push(str.String.from(update.uri.as_view()))
+        }
+        prior := take(self.published)
+        for previous in prior.as_view() {
+            if source_index(now, previous.uri.as_view()) == now.len() { self.publish(previous.uri.as_view(), "")? }
+        }
+        self.published = updates
+        return Ok(())
+    }
+}

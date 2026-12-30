@@ -8,8 +8,9 @@ compares the two binaries and runs the compiler's own tests before
 installing `dist/bootstrap/kern-self`.
 
 The Go implementation remains the reference. Use it for the interpreter,
-LSP, deterministic scheduling, freestanding images and Wasm. The Kern-built driver compiles
+full editor support, deterministic scheduling, freestanding images and Wasm. The Kern-built driver compiles
 hosted programs with Clang, even for `run`. Both drivers support
+[editor diagnostics and formatting](editors.md#choose-a-server),
 [development sessions](dev.md), [guided property tests](../selfhost/PLAN.md#native-property-tests), diagnostics,
 [cost gates](cost-gate.md) and
 [inspection commands](../selfhost/PLAN.md#hosted-commands).

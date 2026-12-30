@@ -22,6 +22,23 @@ func ParseFile(src: own Vec[u8], bodyless: bool) -> File {
     return File { tree: tree, root: root, errors: errors }
 }
 
+// Sibling discovery uses only the module and import prologue. A syntax
+// error in a declaration must not hide the file from an editor check.
+func PrologueModule(src: own Vec[u8]) -> str.String {
+    toks := Vec[Tok].new()
+    errors := Vec[LexErr].new()
+    with s := src.as_view() { Lex(s, toks, errors) }
+    p := new_parser(src, toks, false)
+    p.skip_nl()
+    root := p.prologue()
+    if p.failed { return str.String.new() }
+    first := p.cur()
+    for e in errors.as_view() {
+        if e.s < first.s { return str.String.new() }
+    }
+    return str.String.from(p.src.as_view()[p.ns(root):p.ne(root)])
+}
+
 struct Issue nocopy { Start: usize; End: usize; Message: str.String }
 
 impl File {

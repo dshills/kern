@@ -1,0 +1,69 @@
+module resolve
+import "syntax"
+import "std/json"
+import "std/str"
+
+func sample_outline(src: view[]u8, utf8: bool) -> str.String {
+    data := Vec[u8].new()
+    data.extend(src)
+    f := syntax.ParseFile(data, false)
+    result := str.String.new()
+    lsp_outline(f, utf8, result)
+    return result
+}
+
+func outline_match(text: view[]u8, fragment: view[]u8) -> usize {
+    match str.find(text, fragment) {
+        Some(at) => return at
+        None => { expect(false); return 0usize }
+    }
+}
+
+func test_lsp_outline_members() {
+    src := str.String.from("module app\nconst Limit: u64 = 10u64\nthread_local Count: u64 = 0u64\n")
+    src.push_str("struct Point { x: u64; y: u64 }\nunion Shape { Dot; Box(w: u64, h: u64) }\n")
+    src.push_str("interface Area { func area(view self) -> u64 }\n")
+    src.push_str("impl Area for Point {\nfunc a() {}\ndestructor(edit self) {}\nfunc b() {}\n}\nfunc main() {}\n")
+    result := sample_outline(src.as_view(), false)
+    match json.parse(result.as_view()) {
+        Ok(value) => {
+            match value {
+                Array(items) => expect(items.len() == 7usize)
+                _ => expect(false)
+            }
+        }
+        Err(e) => expect(false)
+    }
+    with s := result.as_view() {
+        limit := outline_match(s, "\"name\":\"Limit\",\"kind\":14")
+        count := outline_match(s, "\"name\":\"Count\",\"kind\":13")
+        point := outline_match(s, "\"name\":\"Point\",\"kind\":23")
+        x := outline_match(s, "\"children\":[{\"name\":\"x\",\"kind\":8")
+        y := outline_match(s, "\"name\":\"y\",\"kind\":8")
+        shape := outline_match(s, "\"name\":\"Shape\",\"kind\":10")
+        dot := outline_match(s, "\"children\":[{\"name\":\"Dot\",\"kind\":22")
+        box := outline_match(s, "\"name\":\"Box\",\"kind\":22")
+        area := outline_match(s, "\"name\":\"Area\",\"kind\":11")
+        method := outline_match(s, "\"children\":[{\"name\":\"area\",\"kind\":6")
+        block := outline_match(s, "\"name\":\"impl Area for Point\",\"kind\":19")
+        first := outline_match(s, "\"children\":[{\"name\":\"a\",\"kind\":6")
+        dropper := outline_match(s, "\"name\":\"destructor\",\"kind\":6")
+        last := outline_match(s, "\"name\":\"b\",\"kind\":6")
+        entry := outline_match(s, "\"name\":\"main\",\"kind\":12")
+        expect(limit < count && count < point && point < x && x < y && y < shape)
+        expect(shape < dot && dot < box && box < area && area < method && method < block)
+        expect(block < first && first < dropper && dropper < last && last < entry)
+        target := outline_match(s, "\"selectionRange\":{\"start\":{\"line\":6,\"character\":14},\"end\":{\"line\":6,\"character\":19}}")
+        keyword := outline_match(s, "\"selectionRange\":{\"start\":{\"line\":8,\"character\":0},\"end\":{\"line\":8,\"character\":10}}")
+        expect(block < target && target < first && dropper < keyword && keyword < last)
+    }
+}
+
+func test_lsp_outline_positions() {
+    src := str.String.from("module app\r\nfunc λ() {}\r\n")
+    short := sample_outline(src.as_view(), false)
+    long := sample_outline(src.as_view(), true)
+    expect(short.equals("[{\"name\":\"λ\",\"kind\":12,\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":11}},\"selectionRange\":{\"start\":{\"line\":1,\"character\":5},\"end\":{\"line\":1,\"character\":6}}}]"))
+    expect(long.equals("[{\"name\":\"λ\",\"kind\":12,\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":12}},\"selectionRange\":{\"start\":{\"line\":1,\"character\":5},\"end\":{\"line\":1,\"character\":7}}}]"))
+    expect(sample_outline("module app\nfunc broken( {\n", false).equals("[]"))
+}

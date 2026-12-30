@@ -1,0 +1,196 @@
+// The editor protocol has its own framing and lifecycle. The compiler's
+// ordinary JSON responses and messages must never reach this stdout.
+module resolve
+import "std/io"
+import "std/json"
+import "std/str"
+
+// Consume each member once. Moving the subtree avoids cloning the
+// entire document for every level of a nested request.
+func lsp_field(value: edit[json.Value], key: view[]u8) -> json.Value {
+    match value {
+        Object(fields) => {
+            for i in 0usize..fields.len() {
+                if fields.get(i).key.equals(key) { return replace(fields.at(i).value, json.Value.Null) }
+            }
+        }
+        _ => {}
+    }
+    return json.Value.Null
+}
+
+struct LspDoc nocopy {
+    uri: str.String; path: str.String; text: Vec[u8]; version: i64; seq: usize
+}
+
+struct LspSession nocopy {
+    running: bool; shutdown: bool; literal: bool; utf8: bool; seq: usize
+    docs: Vec[LspDoc]; published: Vec[LspUpdate]
+}
+
+func lsp_command(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
+    if args.len() != 2usize {
+        io.write_stderr("usage: kern lsp (no arguments, LSP on standard input and output)\n")?
+        return Ok(2i32)
+    }
+    cfg := new_driver("check")
+    home := compiler_home(args.get(0usize).as_view())
+    if home.len() == 0usize {
+        io.write_stderr("kern lsp needs KERN_ROOT for this compiler location\n")?
+        return Ok(2i32)
+    }
+    library_dir := io.join(home.as_view(), "std")
+    cfg.std = str.String.from(library_dir.as_view())
+    server := LspSession { running: false, shutdown: false, literal: false, utf8: false, seq: 0usize,
+        docs: Vec[LspDoc].new(), published: Vec[LspUpdate].new() }
+    reader := lsp_reader()
+    while true {
+        match reader.frame() {
+            Err(e) => {
+                io.write_stderr("kern lsp: invalid or incomplete frame\n")?
+                break
+            }
+            Ok(frame) => {
+                match frame {
+                    None => break
+                    Some(body) => {
+                        match json.parse(body.as_view()) {
+                            Err(e) => lsp_error("null", -32700i64, "the message is not JSON")?
+                            Ok(message) => {
+                                if server.handle(message, cfg)? { break }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if server.shutdown { return Ok(0i32) }
+    return Ok(1i32)
+}
+
+func lsp_error(id: view[]u8, code: i64, message: view[]u8) -> Result[(), io.IoErr] {
+    o := str.String.from("{\"jsonrpc\":\"2.0\",\"id\":")
+    o.push_str(id)
+    o.push_str(",\"error\":{\"code\":")
+    o.push_i64(code)
+    o.push_str(",\"message\":")
+    json.write_string(message, o)
+    o.push_str("}}")
+    return lsp_send(o.as_view())
+}
+
+func lsp_result(id: view[]u8, result: view[]u8) -> Result[(), io.IoErr] {
+    o := str.String.from("{\"jsonrpc\":\"2.0\",\"id\":")
+    o.push_str(id)
+    o.push_str(",\"result\":")
+    o.push_str(result)
+    o.push(125u8)
+    return lsp_send(o.as_view())
+}
+
+func lsp_string(v: own json.Value) -> str.String {
+    match v {
+        Text(s) => return str.String.from(s.as_view())
+        _ => return str.String.new()
+    }
+}
+
+func lsp_options(v: view[json.Value]) -> bool {
+    match v {
+        Object(fields) => return true
+        Null => return true
+        _ => return false
+    }
+}
+
+func lsp_encoding(params: edit[json.Value], utf8: edit[bool], literal: edit[bool]) -> bool {
+    if !lsp_options(params) { return false }
+    caps := lsp_field(params, "capabilities")
+    if !lsp_options(caps) { return false }
+    literal = lsp_literal_support(caps)
+    general := lsp_field(caps, "general")
+    if !lsp_options(general) { return false }
+    encodings := lsp_field(general, "positionEncodings")
+    match encodings {
+        Null => {}
+        Array(items) => {
+            for item in items.as_view() {
+                match item {
+                    Text(s) => { if s.equals("utf-8") { utf8 = true } }
+                    _ => return false
+                }
+            }
+        }
+        _ => return false
+    }
+    return true
+}
+
+impl LspSession {
+    func handle(edit self, msg: own json.Value, cfg: view[Driver]) -> Result[bool, io.IoErr] {
+        request := false
+        match json.find(msg, "id") {
+            Some(pos) => request = true
+            None => {}
+        }
+        raw := lsp_field(msg, "id")
+        id := str.String.new()
+        valid := true
+        match raw {
+            Null => id.push_str("null")
+            Number(n) => id.push_str(n.as_view())
+            Text(s) => json.write_string(s.as_view(), id)
+            _ => valid = false
+        }
+        protocol := lsp_string(lsp_field(msg, "jsonrpc"))
+        if !valid || !protocol.equals("2.0") {
+            lsp_error("null", -32600i64, "expected a JSON-RPC 2.0 object and valid id")?
+            return Ok(false)
+        }
+        method := str.String.new()
+        match lsp_field(msg, "method") {
+            Text(s) => method.push_str(s.as_view())
+            _ => {
+                lsp_error(id.as_view(), -32600i64, "the message has no method")?
+                return Ok(false)
+            }
+        }
+        params := lsp_field(msg, "params")
+        if !request {
+            if method.equals("exit") { return Ok(true) }
+            if !self.running || self.shutdown { return Ok(false) }
+            if self.notify(method.as_view(), params)? { self.refresh(cfg)? }
+        } else {
+            self.request(id.as_view(), method.as_view(), params)?
+        }
+        return Ok(false)
+    }
+
+    func request(edit self, id: view[]u8, method: view[]u8, params: own json.Value) -> Result[(), io.IoErr] {
+        if self.shutdown { return lsp_error(id, -32600i64, "the server is shut down") }
+        if str.equal(method, "initialize") {
+            if self.running { return lsp_error(id, -32600i64, "the server is already initialized") }
+            utf8 := false
+            if !lsp_encoding(params, utf8, self.literal) { return lsp_error(id, -32602i64, "invalid client capabilities") }
+            self.utf8 = utf8
+            self.running = true
+            o := str.String.from("{\"capabilities\":{\"positionEncoding\":")
+            if utf8 { o.push_str("\"utf-8\"") } else { o.push_str("\"utf-16\"") }
+            o.push_str(",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"documentFormattingProvider\":true,\"documentSymbolProvider\":true")
+            if self.literal {
+                o.push_str(",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}")
+            } else { o.push_str(",\"codeActionProvider\":true") }
+            o.push_str("},\"serverInfo\":{\"name\":\"kern\",\"version\":")
+            json.write_string(CURRENT_SCHEMA, o)
+            o.push_str("}}")
+            return lsp_result(id, o.as_view())
+        }
+        if !self.running { return lsp_error(id, -32002i64, "the server is not initialized") }
+        if str.equal(method, "shutdown") {
+            self.shutdown = true
+            return lsp_result(id, "null")
+        }
+        return self.document_request(id, method, params)
+    }
+}

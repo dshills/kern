@@ -37,7 +37,7 @@ func inspection_mode(cmd: view[]u8) -> usize {
 }
 
 func DriverCommand(cmd: view[]u8) -> bool {
-    if str.equal(cmd, "new") || str.equal(cmd, "guide") || str.equal(cmd, "doctor") { return true }
+    if str.equal(cmd, "lsp") || str.equal(cmd, "new") || str.equal(cmd, "guide") || str.equal(cmd, "doctor") { return true }
     if str.equal(cmd, "emit-ir") || str.equal(cmd, "emit-asm") { return true }
     return str.equal(cmd, "version") || str.equal(cmd, "--version") || str.equal(cmd, "dev") || str.equal(cmd, "format") || str.equal(cmd, "apply-structured-edit") || str.equal(cmd, "check") || str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "test") || inspection_mode(cmd) != 0usize
 }

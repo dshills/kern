@@ -5,7 +5,19 @@
 use it. It takes no arguments and writes its log lines to standard
 error. The contract is `specs/language-server/SPEC.md`.
 
-## What it provides
+## Choose a server
+
+The Go CLI provides all the features below. For a Go-free editor setup,
+use the absolute path to `bin/kern` in the [native kit](../selfhost/PACKAGE.md)
+or `dist/bootstrap/kern-self` in a checkout. Pass `lsp` as its only argument.
+
+The native server checks unsaved files and imports, offers compiler quick
+fixes, formats documents and shows nested symbols. It accepts full and
+ranged edits and negotiates UTF-8 or UTF-16 positions. It rechecks open
+programs synchronously. Use the Go server for hover, navigation, rename,
+completion, signature help and incremental module checks.
+
+## What the Go server provides
 
 - **Diagnostics as you type.** Each open `.kern` file is checked as
   `kern check` would check it, with your unsaved edits: the file, the

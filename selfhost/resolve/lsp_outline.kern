@@ -1,0 +1,114 @@
+// Document symbols come from this document's syntax, independently of
+// whether the rest of the project resolves.
+module resolve
+import "syntax"
+import "std/str"
+import "std/json"
+
+// LSP 3.17 SymbolKind. Module declarations, imports, capabilities and
+// static assertions are not part of the document outline.
+func lsp_symbol_kind(k: u32, member: bool) -> u64 {
+    if k == syntax.N_DESTRUCTOR || (member && k == syntax.N_FUNC) { return 6u64 }
+    if k == syntax.N_FIELD { return 8u64 }
+    if k == syntax.N_UNION { return 10u64 }
+    if k == syntax.N_INTERFACE { return 11u64 }
+    if k == syntax.N_FUNC { return 12u64 }
+    if k == syntax.N_GLOBAL { return 13u64 }
+    if k == syntax.N_CONST { return 14u64 }
+    if k == syntax.N_IMPL { return 19u64 }
+    if k == syntax.N_VARIANT { return 22u64 }
+    if k == syntax.N_STRUCT { return 23u64 }
+    return 0u64
+}
+
+func lsp_type_source(f: view[syntax.File], n: usize, name: edit[str.String]) {
+    space := false
+    for c in f.source()[f.start(n):f.end(n)] {
+        if str.is_space(c) { space = true; continue }
+        if space { name.push(32u8); space = false }
+        name.push(c)
+    }
+}
+
+impl LspLines {
+    func symbol(view self, f: view[syntax.File], n: usize, kind: u64, o: edit[str.String]) {
+        start := f.name_start(n)
+        end := f.name_end(n)
+        o.push_str("{\"name\":")
+        if f.kind(n) == syntax.N_IMPL {
+            iface := f.child(n, 1usize)
+            target := f.child(n, 2usize)
+            name := str.String.from("impl ")
+            if iface != 0usize {
+                lsp_type_source(f, iface, name)
+                name.push_str(" for ")
+            }
+            lsp_type_source(f, target, name)
+            json.write_string(name.as_view(), o)
+            start = f.start(target)
+            end = f.end(target)
+        } else if f.kind(n) == syntax.N_DESTRUCTOR {
+            // The parser's primary spelling is self, not the keyword.
+            start = f.start(n)
+            end = start + len("destructor")
+            json.write_string("destructor", o)
+        } else { json.write_string(f.spelling(n), o) }
+        o.push_str(",\"kind\":")
+        o.push_u64(kind)
+        o.push_str(",\"range\":")
+        self.range_json(f.source(), f.start(n), f.end(n), o)
+        o.push_str(",\"selectionRange\":")
+        self.range_json(f.source(), start, end, o)
+    }
+
+    func members(view self, f: view[syntax.File], n: usize, o: edit[str.String]) {
+        k := f.kind(n)
+        list := 0usize
+        dtor := 0usize
+        if k == syntax.N_IMPL {
+            list = f.child(n, 3usize)
+            dtor = f.child(n, 4usize)
+        } else if k == syntax.N_STRUCT || k == syntax.N_UNION || k == syntax.N_INTERFACE {
+            list = f.child(n, 1usize)
+        } else { return }
+        count := f.child_count(list)
+        if count == 0usize && dtor == 0usize { return }
+        o.push_str(",\"children\":[")
+        // The parser stores a destructor separately. Merge it back into
+        // the method list by source position.
+        i := 0usize
+        while i < count || dtor != 0usize {
+            node := 0usize
+            if dtor != 0usize && (i == count || f.start(dtor) < f.start(f.child(list, i))) {
+                node = dtor
+                dtor = 0usize
+            } else {
+                node = f.child(list, i)
+                i = i + 1usize
+            }
+            self.symbol(f, node, lsp_symbol_kind(f.kind(node), true), o)
+            o.push(125u8)
+            if i < count || dtor != 0usize { o.push(44u8) }
+        }
+        o.push(93u8)
+    }
+}
+
+func lsp_outline(f: view[syntax.File], utf8: bool, o: edit[str.String]) {
+    if !f.valid() { o.push_str("[]"); return }
+    lines := lsp_lines(f.source(), utf8)
+    decls := f.declarations()
+    comma := false
+    o.push(91u8)
+    for i in 0usize..f.child_count(decls) {
+        n := f.child(decls, i)
+        kind := lsp_symbol_kind(f.kind(n), false)
+        if kind == 0u64 { continue }
+        if comma { o.push(44u8) }
+        comma = true
+        lines.symbol(f, n, kind, o)
+        lines.members(f, n, o)
+        o.push(125u8)
+    }
+    o.push(93u8)
+}

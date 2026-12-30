@@ -1,0 +1,66 @@
+module resolve
+import "std/str"
+
+func lsp_buffered(data: view[]u8) -> LspReader {
+    buf := Vec[u8].new()
+    buf.extend(data)
+    return LspReader { buf: buf, pos: 0usize, end: len(data) }
+}
+
+func lsp_expect_body(reader: edit[LspReader], expected: view[]u8) {
+    match reader.frame() {
+        Err(e) => expect(false)
+        Ok(msg) => {
+            match msg {
+                None => expect(false)
+                Some(body) => expect(str.equal(body.as_view(), expected))
+            }
+        }
+    }
+}
+
+func lsp_expect_invalid(data: view[]u8) {
+    reader := lsp_buffered(data)
+    match reader.frame() {
+        Err(e) => {}
+        Ok(msg) => expect(false)
+    }
+}
+
+func test_lsp_frames() {
+    frames := str.String.from("Content-Type: application/json\r\ncOnTent-LeNgTh : 2\r\n\r\nπContent-Length: 0\n\nContent-Length: 5\nContent-Length: 2\n\n{}")
+    reader := lsp_buffered(frames.as_view())
+    lsp_expect_body(reader, "π")
+    lsp_expect_body(reader, "")
+    lsp_expect_body(reader, "{}")
+    expect(reader.pos == reader.end)
+    lsp_expect_invalid("Content-Type: application/json\n\n")
+    lsp_expect_invalid("Content-Length 3\n\n")
+    lsp_expect_invalid("Content-Length: -1\n\n")
+    lsp_expect_invalid("Content-Length: \n\n")
+    lsp_expect_invalid("Content-Length: 1.0\n\n")
+    lsp_expect_invalid("Content-Length: 67108865\n\n")
+    lsp_expect_invalid("Content-Length: 18446744073709551616\n\n")
+    n := 0usize
+    expect(lsp_header("Content-Length: 67108864", n) && n == LSP_MAX_BODY)
+}
+
+func test_lsp_frame_header_limits() {
+    block := str.String.new()
+    for i in 0usize..63usize { block.push_str("Extra: 0\r\n") }
+    legal := str.String.from(block.as_view())
+    legal.push_str("Content-Length: 0\r\n\r\n")
+    reader := lsp_buffered(legal.as_view())
+    lsp_expect_body(reader, "")
+    block.push_str("Extra: 0\r\nContent-Length: 0\r\n\r\n")
+    lsp_expect_invalid(block.as_view())
+
+    long := str.String.from("X:")
+    while long.len() < 65536usize { long.push(97u8) }
+    boundary := str.String.from(long.as_view())
+    boundary.push_str("\r\nContent-Length: 0\r\n\r\n")
+    at_limit := lsp_buffered(boundary.as_view())
+    lsp_expect_body(at_limit, "")
+    long.push_str("a\nContent-Length: 0\r\n\r\n")
+    lsp_expect_invalid(long.as_view())
+}

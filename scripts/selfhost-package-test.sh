@@ -63,6 +63,18 @@ bin/kern dev --help | cmp - "$tmp/help"
     kern run | cmp - <(printf '42\n')
     kern show-reach --opt=release --root=samples.total app.kern > "$tmp/cost"
     grep -Fq '"allocations":0' "$tmp/cost"
+    # Check an unsaved buffer through the installed language server.
+    # All frames below contain only ASCII, so character and byte counts agree.
+    send_frame() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
+    (
+        send_frame '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+        send_frame '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///kern-unsaved-example/app.kern","version":1,"languageId":"kern","text":"module app\nfunc f() -> i32 { return missing }\n"}}}'
+        send_frame '{"jsonrpc":"2.0","id":2,"method":"shutdown"}'
+        send_frame '{"jsonrpc":"2.0","method":"exit"}'
+    ) | kern lsp > "$tmp/editor"
+    grep -Fq '"documentFormattingProvider":true' "$tmp/editor"
+    grep -Fq '"code":"NAME_UNRESOLVED"' "$tmp/editor"
+    grep -Fq '"id":2,"result":null' "$tmp/editor"
 )
 starter=cmd/kern/guide/starter/app_test.kern
 mv "$starter" "$tmp/missing"

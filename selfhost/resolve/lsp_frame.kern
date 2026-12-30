@@ -1,0 +1,109 @@
+// Keep unread bytes across messages. Header lines need a limit before
+// finding a newline, and the body can end anywhere in the same read.
+module resolve
+import "std/io"
+import "std/str"
+
+const LSP_MAX_BODY: usize = 67108864usize
+const LSP_MAX_LINE: usize = 65536usize
+const LSP_MAX_HEADERS: usize = 64usize
+
+struct LspReader nocopy { buf: Vec[u8]; pos: usize; end: usize }
+
+func lsp_reader() -> LspReader {
+    buf := Vec[u8].new()
+    buf.resize(8192usize, 0u8)
+    return LspReader { buf: buf, pos: 0usize, end: 0usize }
+}
+
+func lsp_bad_frame() -> io.IoErr { return io.error_of(io.ErrKind.InvalidInput) }
+
+// Unknown headers are ignored. Like the reference, use the last length
+// and reject an invalid length even when a later header could replace it.
+func lsp_header(line: view[]u8, length: edit[usize]) -> bool {
+    match str.find_byte(line, 58u8) {
+        None => return false
+        Some(colon) => {
+            key := str.trim(line[0usize:colon])
+            name := folded_text(line[key.lo:key.hi])
+            if !str.equal(name.as_view(), "content-length") { return true }
+            start := colon + 1usize
+            value := str.trim(line[start:len(line)])
+            lo := start + value.lo
+            hi := start + value.hi
+            if lo == hi { return false }
+            negative := line[lo] == 45u8
+            if negative || line[lo] == 43u8 { lo = lo + 1usize }
+            match str.parse_u64(line[lo:hi]) {
+                None => return false
+                Some(n) => {
+                    if n > u64(LSP_MAX_BODY) || (negative && n != 0u64) { return false }
+                    length = usize(n)
+                    return true
+                }
+            }
+        }
+    }
+}
+
+impl LspReader {
+    func frame(edit self) -> Result[Option[Vec[u8]], io.IoErr] {
+        input := io.stdin()
+        length := LSP_MAX_BODY + 1usize
+        line := Vec[u8].new()
+        count := 0usize
+        while true {
+            if self.pos == self.end {
+                self.pos = 0usize
+                self.end = input.read(self.buf.as_edit())?
+                if self.end == 0usize {
+                    if count == 0usize && line.len() == 0usize { return Ok(None) }
+                    return Err(lsp_bad_frame())
+                }
+            }
+            stop := self.end
+            with data := self.buf.as_view() {
+                match str.find_byte(data[self.pos:self.end], 10u8) {
+                    Some(i) => stop = self.pos + i
+                    None => {}
+                }
+                // Allow a trailing CR, including when the LF comes later.
+                if line.len() + (stop - self.pos) > LSP_MAX_LINE + 1usize { return Err(lsp_bad_frame()) }
+                line.extend(data[self.pos:stop])
+            }
+            self.pos = stop
+            if stop == self.end { continue }
+            self.pos = stop + 1usize
+            size := line.len()
+            while size > 0usize && line.as_view()[size - 1usize] == 13u8 { size = size - 1usize }
+            if size == 0usize { break }
+            count = count + 1usize
+            if count > LSP_MAX_HEADERS || size > LSP_MAX_LINE || !lsp_header(line.as_view()[0usize:size], length) {
+                return Err(lsp_bad_frame())
+            }
+            line.clear()
+        }
+        if length > LSP_MAX_BODY { return Err(lsp_bad_frame()) }
+        body := Vec[u8].new()
+        have := self.end - self.pos
+        if have > length { have = length }
+        body.extend(self.buf.as_view()[self.pos:self.pos + have])
+        self.pos = self.pos + have
+        body.resize(length, 0u8)
+        while have < length {
+            n := input.read(body.as_edit()[have:length])?
+            if n == 0usize { return Err(lsp_bad_frame()) }
+            have = have + n
+        }
+        return Ok(Some(body))
+    }
+}
+
+func lsp_send(body: view[]u8) -> Result[(), io.IoErr] {
+    message := str.String.from("Content-Length: ")
+    message.push_u64(u64(len(body)))
+    message.push_str("\r\n\r\n")
+    message.push_str(body)
+    io.write_stdout(message.as_view())?
+    return io.flush_stdout()
+}

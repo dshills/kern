@@ -12,7 +12,9 @@ struct Unit nocopy {
     path: str.String; ast: syntax.File; mid: usize; standard: bool }
 struct Ref { file: usize; node: usize }
 struct Edge { origin: Ref; source: usize; target: usize }
+struct SourceOverlay nocopy { path: str.String; data: Vec[u8] }
 struct Graph nocopy {
+    overlays: Vec[SourceOverlay]
     guided: bool
     allowed: Vec[usize]
     reach_roots: Vec[str.String]
@@ -26,7 +28,7 @@ struct Graph nocopy {
 }
 
 func new_graph() -> Graph {
-    return Graph { guided: false, allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), assembly_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
+    return Graph { overlays: Vec[SourceOverlay].new(), guided: false, allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), assembly_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
         edits: Vec[Ref].new(), prior: Vec[Option[Unit]].new(), reused: 0usize, snapshot: false, originals: Vec[Vec[u8]].new(), release: false, supervised: false, legacy_effects: false, legacy_checks: false,
         enforce_budgets: false, stack_bytes: 0u64, trim_prefix: str.String.new() }
 }
@@ -53,6 +55,16 @@ impl Graph {
     func error(view self, at: Ref, code: view[]u8, name: view[]u8, o: edit[Diagnostics]) {
         self.files.get(at.file).error(at.node, code, name, o)
     }
+    // Discovery still enumerates real directory entries. An explicitly
+    // opened entry can exist solely in the editor.
+    func read_source(view self, path: view[]u8) -> Result[Vec[u8], io.IoErr] {
+        for entry in self.overlays.as_view() {
+            if entry.path.equals(path) { return Ok(copy(entry.data)) }
+        }
+        if !regular(path) { return Err(io.err_of(2i32)) }
+        return io.read_file(path)
+    }
+
     func add(edit self, path: view[]u8, expected: view[]u8, standard: bool, errors: edit[Diagnostics]) -> bool {
         for f in self.files.as_view() {
             if f.standard == standard && f.path.equals(path) {
@@ -66,8 +78,7 @@ impl Graph {
         if !standard {
             for name in self.sources.as_view() { if name.equals(path) { return true } }
         }
-        if !regular(path) { return false }
-        match io.read_file(path) {
+        match self.read_source(path) {
             Err(e) => return false
             Ok(src) => {
                 if self.snapshot && !standard { self.originals.push(copy(src)) }

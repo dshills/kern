@@ -243,9 +243,7 @@ impl P {
 
     // ---- file and declarations ----
 
-    func parse_file(edit self) -> usize {
-        self.skip_nl()
-        start := self.cur()
+    func prologue(edit self) -> usize {
         t := self.expect(KW_MODULE)
         m := self.expect(IDENT)
         f := self.mk(N_FILE, m.s, m.e)
@@ -264,6 +262,14 @@ impl P {
             self.stmt_end()
             self.skip_nl()
         }
+        return f
+    }
+
+    func parse_file(edit self) -> usize {
+        self.skip_nl()
+        start := self.cur()
+        f := self.prologue()
+        decls := self.kid(f, 1usize)
         while self.more(EOF) {
             d := self.parse_decl()
             self.add(decls, d)

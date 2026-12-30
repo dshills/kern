@@ -1,0 +1,222 @@
+// LSP file identities and conversions between source byte offsets and
+// editor positions. The encoding defaults to UTF-16.
+module resolve
+import "std/str"
+import "std/json"
+
+struct LspPosition { line: usize; character: usize }
+
+func lsp_hex(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { return c - 48u8 }
+    if c >= 97u8 && c <= 102u8 { return c - 87u8 }
+    if c >= 65u8 && c <= 70u8 { return c - 55u8 }
+    return 16u8
+}
+
+func lsp_path(uri: view[]u8) -> str.String {
+    if len(uri) < 6usize { return str.String.new() }
+    scheme := folded_text(uri[:5usize])
+    if !str.equal(scheme.as_view(), "file:") { return str.String.new() }
+    i := 5usize
+    if str.starts_with(uri[i:], "//") {
+        i = i + 2usize
+        host := i
+        while i < len(uri) && uri[i] != 47u8 { i = i + 1usize }
+        if host != i && !str.equal(uri[host:i], "localhost") { return str.String.new() }
+    }
+    if i == len(uri) || uri[i] != 47u8 { return str.String.new() }
+    path := Vec[u8].new()
+    while i < len(uri) {
+        c := uri[i]
+        if c == 63u8 || c == 35u8 { break }
+        if c < 32u8 || c == 127u8 { return str.String.new() }
+        if c == 37u8 {
+            if len(uri) - i < 3usize { return str.String.new() }
+            hi := lsp_hex(uri[i + 1usize])
+            lo := lsp_hex(uri[i + 2usize])
+            if hi == 16u8 || lo == 16u8 { return str.String.new() }
+            c = hi * 16u8 + lo
+            if c == 0u8 { return str.String.new() }
+            i = i + 2usize
+        }
+        path.push(c)
+        i = i + 1usize
+    }
+    return clean(path.as_view())
+}
+
+func lsp_uri(path: view[]u8) -> str.String {
+    uri := str.String.from("file://")
+    digits := str.String.from("0123456789ABCDEF")
+    for c in path {
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) {
+            uri.push(c)
+            continue
+        }
+        match str.find_byte("$&+,-./:;=@_~", c) {
+            Some(index) => uri.push(c)
+            None => {
+                uri.push(37u8)
+                uri.push(digits.as_view()[usize(c >> 4u32)])
+                uri.push(digits.as_view()[usize(c & 15u8)])
+            }
+        }
+    }
+    return uri
+}
+
+// Each malformed byte is one character in both encodings. Only a
+// four-byte UTF-8 scalar needs a second UTF-16 code unit.
+func lsp_width(src: view[]u8, at: usize) -> usize {
+    if src[at] < 128u8 { return 1usize }
+    match str.utf8_decode(src, at) {
+        Some(r) => return r.len
+        None => return 1usize
+    }
+}
+
+func lsp_units(width: usize, utf8: bool) -> usize {
+    if utf8 { return width }
+    if width == 4usize { return 2usize }
+    return 1usize
+}
+
+func lsp_crlf_inside(src: view[]u8, at: usize) -> bool {
+    return at > 0usize && at < len(src) && src[at - 1usize] == 13u8 && src[at] == 10u8
+}
+
+func lsp_position(src: view[]u8, offset: usize, utf8: bool) -> LspPosition {
+    stop := offset
+    if stop > len(src) { stop = len(src) }
+    if lsp_crlf_inside(src, stop) { stop = stop - 1usize }
+    pos := LspPosition { line: 0usize, character: 0usize }
+    start := 0usize
+    for i in 0usize..stop {
+        if src[i] == 10u8 || (src[i] == 13u8 && !lsp_crlf_inside(src, i + 1usize)) {
+            pos.line = pos.line + 1usize
+            start = i + 1usize
+        }
+    }
+    pos.character = lsp_column(src, start, stop, utf8)
+    return pos
+}
+
+func lsp_column(src: view[]u8, start: usize, stop: usize, utf8: bool) -> usize {
+    col := 0usize
+    i := start
+    while i < stop {
+        width := lsp_width(src, i)
+        if i + width > stop { break }
+        col = col + lsp_units(width, utf8)
+        i = i + width
+    }
+    return col
+}
+
+func lsp_offset(src: view[]u8, pos: LspPosition, utf8: bool) -> usize {
+    i := 0usize
+    line := 0usize
+    while line < pos.line && i < len(src) {
+        if src[i] == 10u8 || (src[i] == 13u8 && !lsp_crlf_inside(src, i + 1usize)) {
+            line = line + 1usize
+        }
+        i = i + 1usize
+    }
+    units := 0usize
+    while i < len(src) && units < pos.character && src[i] != 10u8 && src[i] != 13u8 {
+        width := lsp_width(src, i)
+        units = units + lsp_units(width, utf8)
+        if units > pos.character { break }
+        i = i + width
+    }
+    return i
+}
+
+func lsp_write_position(pos: LspPosition, o: edit[str.String]) {
+    o.push_str("{\"line\":")
+    o.push_u64(u64(pos.line))
+    o.push_str(",\"character\":")
+    o.push_u64(u64(pos.character))
+    o.push(125u8)
+}
+
+func lsp_range(src: view[]u8, start: usize, end: usize, utf8: bool, o: edit[str.String]) {
+    lsp_write_range(lsp_position(src, start, utf8), lsp_position(src, end, utf8), o)
+}
+
+func lsp_write_range(a: LspPosition, b: LspPosition, o: edit[str.String]) {
+    o.push_str("{\"start\":")
+    lsp_write_position(a, o)
+    o.push_str(",\"end\":")
+    lsp_write_position(b, o)
+    o.push(125u8)
+}
+
+// Index a single immutable text when there are many ranges to write.
+// Locate the line by binary search and decode just its column.
+struct LspLines { starts: Vec[usize]; utf8: bool }
+
+func lsp_lines(src: view[]u8, utf8: bool) -> LspLines {
+    starts := Vec[usize].new()
+    starts.push(0usize)
+    for i in 0usize..len(src) {
+        if src[i] == 10u8 || (src[i] == 13u8 && !lsp_crlf_inside(src, i + 1usize)) {
+            starts.push(i + 1usize)
+        }
+    }
+    return LspLines { starts: starts, utf8: utf8 }
+}
+
+impl LspLines {
+    func position(view self, src: view[]u8, offset: usize) -> LspPosition {
+        stop := offset
+        if stop > len(src) { stop = len(src) }
+        if lsp_crlf_inside(src, stop) { stop = stop - 1usize }
+        lo := 0usize
+        hi := self.starts.len()
+        while hi - lo > 1usize {
+            mid := lo + (hi - lo) / 2usize
+            if self.starts.as_view()[mid] > stop { hi = mid } else { lo = mid }
+        }
+        col := lsp_column(src, self.starts.as_view()[lo], stop, self.utf8)
+        return LspPosition { line: lo, character: col }
+    }
+
+    func range_json(view self, src: view[]u8, start: usize, end: usize, o: edit[str.String]) {
+        lsp_write_range(self.position(src, start), self.position(src, end), o)
+    }
+}
+
+// A continuation byte may be invalid and stand on its own. Only a
+// well-formed scalar starting up to three bytes earlier can contain at.
+func lsp_boundary(src: view[]u8, at: usize) -> bool {
+    if byte_boundary(src, at) { return true }
+    i := at
+    while i > 0usize && at - i < 3usize {
+        i = i - 1usize
+        if i + lsp_width(src, i) > at { return false }
+    }
+    return true
+}
+
+func lsp_minimal_edit(old: view[]u8, fresh: view[]u8, utf8: bool, o: edit[str.String]) {
+    start := 0usize
+    while start < len(old) && start < len(fresh) && old[start] == fresh[start] { start = start + 1usize }
+    if start == len(old) && start == len(fresh) { o.push_str("[]"); return }
+    while !lsp_boundary(old, start) || !lsp_boundary(fresh, start) { start = start - 1usize }
+    suffix := 0usize
+    while suffix < len(old) - start && suffix < len(fresh) - start {
+        if old[len(old) - suffix - 1usize] != fresh[len(fresh) - suffix - 1usize] { break }
+        suffix = suffix + 1usize
+    }
+    while !lsp_boundary(old, len(old) - suffix) || !lsp_boundary(fresh, len(fresh) - suffix) {
+        suffix = suffix - 1usize
+    }
+    if lsp_crlf_inside(old, start) { start = start - 1usize }
+    if lsp_crlf_inside(old, len(old) - suffix) { suffix = suffix - 1usize }
+    o.push_str("[{\"range\":")
+    lsp_range(old, start, len(old) - suffix, utf8, o)
+    o.push_str(",\"newText\":")
+    json.write_string(fresh[start:len(fresh) - suffix], o)
+    o.push_str("}]")
+}

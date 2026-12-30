@@ -1,0 +1,83 @@
+module resolve
+import "std/str"
+
+func test_lsp_text_uri() {
+    expect(lsp_path("file:///tmp/a%20b/x.kern").equals("/tmp/a b/x.kern"))
+    expect(lsp_path("file://localhost/tmp/x.kern").equals("/tmp/x.kern"))
+    expect(lsp_path("FILE:/tmp/%2e%2e/tmp/./x.kern?query#anchor").equals("/tmp/x.kern"))
+    expect(lsp_path("untitled:Untitled-1").len() == 0usize)
+    expect(lsp_path("file://host/tmp/x.kern").len() == 0usize)
+    expect(lsp_path("file:relative.kern").len() == 0usize)
+    expect(lsp_path("file:///oops%2").len() == 0usize)
+    expect(lsp_path("file:///oops%2x").len() == 0usize)
+    expect(lsp_path("file:///oops%00").len() == 0usize)
+    uri := lsp_uri("/tmp/é #?+%.kern")
+    expect(uri.equals("file:///tmp/%C3%A9%20%23%3F+%25.kern"))
+    expect(lsp_path(uri.as_view()).equals("/tmp/é #?+%.kern"))
+}
+
+func test_lsp_text_positions() {
+    // Canonical byte offset, UTF-8 column and UTF-16 column at each byte.
+    src := str.String.from("aé€😀\r\nb\rc\nd")
+    offsets := [0usize, 1usize, 1usize, 3usize, 3usize, 3usize, 6usize, 6usize, 6usize,
+        6usize, 10usize, 10usize, 12usize, 13usize, 14usize, 15usize, 16usize, 17usize]
+    columns := [0usize, 1usize, 1usize, 2usize, 2usize, 2usize, 3usize, 3usize, 3usize,
+        3usize, 5usize, 5usize, 0usize, 1usize, 0usize, 1usize, 0usize, 1usize]
+    bytes := lsp_lines(src.as_view(), true)
+    pairs := lsp_lines(src.as_view(), false)
+    for i in 0usize..(src.len() + 1usize) {
+        a := lsp_position(src.as_view(), i, true)
+        b := lsp_position(src.as_view(), i, false)
+        aa := bytes.position(src.as_view(), i)
+        bb := pairs.position(src.as_view(), i)
+        expect(aa.line == a.line && aa.character == a.character)
+        expect(bb.line == b.line && bb.character == b.character)
+        expect(b.character == columns[i])
+        expect(a.line == b.line)
+        if i < 12usize {
+            expect(a.line == 0usize && a.character == offsets[i])
+        } else {
+            expect(a.line == (i - 10usize) / 2usize && a.character == columns[i])
+        }
+        expect(lsp_offset(src.as_view(), a, true) == offsets[i])
+        expect(lsp_offset(src.as_view(), b, false) == offsets[i])
+    }
+    expect(lsp_offset(src.as_view(), LspPosition { line: 0usize, character: 4usize }, false) == 6usize)
+    expect(lsp_offset(src.as_view(), LspPosition { line: 0usize, character: 2usize }, true) == 1usize)
+    expect(lsp_offset(src.as_view(), LspPosition { line: 0usize, character: 99usize }, true) == 10usize)
+    expect(lsp_offset(src.as_view(), LspPosition { line: 1usize, character: 99usize }, false) == 13usize)
+    expect(lsp_offset(src.as_view(), LspPosition { line: 4usize, character: 0usize }, false) == 17usize)
+    p := lsp_position(src.as_view(), 99usize, false)
+    expect(p.line == 3usize && p.character == 1usize)
+    last := lsp_position("\r\n\n", 3usize, false)
+    expect(last.line == 2usize && last.character == 0usize)
+}
+
+func test_lsp_text_invalid_bytes() {
+    src := [255u8, 120u8, 128u8, 226u8, 130u8, 121u8]
+    for i in 0usize..7usize {
+        pos := lsp_position(src, i, false)
+        expect(pos.line == 0usize && pos.character == i)
+        expect(lsp_offset(src, pos, true) == i)
+        expect(lsp_offset(src, pos, false) == i)
+        expect(lsp_boundary(src, i))
+    }
+}
+
+func test_lsp_text_minimal_edit() {
+    a := str.String.new()
+    lsp_minimal_edit("same", "same", false, a)
+    expect(a.equals("[]"))
+    b := str.String.new()
+    lsp_minimal_edit("😀é", "😀è", false, b)
+    expect(b.equals("[{\"range\":{\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":3}},\"newText\":\"è\"}]"))
+    c := str.String.new()
+    lsp_minimal_edit("a\r\nb", "a\nb", true, c)
+    expect(c.equals("[{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":1,\"character\":0}},\"newText\":\"\\n\"}]"))
+    d := str.String.new()
+    lsp_minimal_edit("a\r\nb", "a\r\r\nb", true, d)
+    expect(d.equals("[{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":1,\"character\":0}},\"newText\":\"\\r\\r\\n\"}]"))
+    e := str.String.new()
+    lsp_minimal_edit("😀a", "😀aa", true, e)
+    expect(e.equals("[{\"range\":{\"start\":{\"line\":0,\"character\":5},\"end\":{\"line\":0,\"character\":5}},\"newText\":\"a\"}]"))
+}

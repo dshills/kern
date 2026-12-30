@@ -113,6 +113,29 @@ and debug-only `--test-hooks`. A source or link error leaves an existing
 binary in place. The compiler renames a completed file into place and
 stages a sibling copy if the temporary directory is on a different mount.
 
+### Native editor support
+
+`kern lsp` runs a [stdio language server](resolve/lsp.kern) in process.
+It reads bounded Content-Length frames, negotiates UTF-16 or UTF-8
+positions and handles full and ranged changes. A sequence of ranges
+updates one private buffer. A reversed range rejects the entire change.
+The latest open or changed URI supplies the contents of each file path.
+
+Checks use the native project loader, resolver, type checker and ownership
+checker. An entry may exist only in the editor. Directory listings and
+manifests come from disk. Same-module siblings, test files and imported
+modules use the open contents when available. The server publishes each
+file once per refresh and clears diagnostics for files that leave all open
+programs. It records the compiler's own suggestions alongside the published
+diagnostics. Applying a quick fix or formatting remains the client's choice.
+Outlines use syntax and survive a resolution error elsewhere in the program.
+
+The native server currently processes one notification at a time and
+rechecks all open programs. It lacks the Go server's batching, incremental
+cache, panic recovery, inferred outline types, hover, navigation, rename,
+completion and signature help. The [editor guide](../docs/editors.md)
+describes how to choose a server.
+
 ### Checking module permissions
 
 `check`, `build`, `run`, `test` and `dev` enforce the
@@ -1476,7 +1499,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · hosted exit tests passing | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. See [limits of type checking](#limits-of-type-checking). | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `lsp`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 

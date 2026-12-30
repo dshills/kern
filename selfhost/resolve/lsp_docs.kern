@@ -1,0 +1,172 @@
+module resolve
+import "std/io"
+import "std/json"
+import "std/str"
+import "syntax"
+
+func lsp_bytes(text: own json.Value) -> Option[Vec[u8]] {
+    match text {
+        Text(s) => {
+            data := Vec[u8].new()
+            data.extend(s.as_view())
+            return Some(data)
+        }
+        _ => return None
+    }
+}
+
+func lsp_read_position(v: own json.Value) -> Option[LspPosition] {
+    line := lsp_field(v, "line")
+    character := lsp_field(v, "character")
+    match json.as_u64(line) {
+        Some(y) => {
+            match json.as_u64(character) {
+                Some(x) => return Some(LspPosition { line: usize(y), character: usize(x) })
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return None
+}
+
+func lsp_replace(text: edit[Vec[u8]], change: edit[json.Value], utf8: bool) -> bool {
+    span := lsp_field(change, "range")
+    match lsp_bytes(lsp_field(change, "text")) {
+        None => return false
+        Some(data) => {
+            match span {
+                Null => { text = data; return true }
+                _ => {}
+            }
+            match lsp_read_position(lsp_field(span, "start")) {
+                None => return false
+                Some(a) => {
+                    match lsp_read_position(lsp_field(span, "end")) {
+                        None => return false
+                        Some(b) => {
+                            if lsp_before(b, a) { return false }
+                            lo := lsp_offset(text.as_view(), a, utf8)
+                            hi := lsp_offset(text.as_view(), b, utf8)
+                            if hi < lo { return false }
+                            next := Vec[u8].new()
+                            next.extend(text.as_view()[:lo])
+                            next.extend(data.as_view())
+                            next.extend(text.as_view()[hi:])
+                            text = next
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Changes are relative to the preceding change, but the notification
+// commits as a unit. A bad final range must not expose a partial edit.
+func lsp_changes(old: view[Vec[u8]], changes: own json.Value, utf8: bool) -> Option[Vec[u8]] {
+    match changes {
+        Array(items) => {
+            text := copy(old)
+            for i in 0usize..items.len() {
+                if !lsp_replace(text, items.at(i), utf8) { return None }
+            }
+            return Some(text)
+        }
+        _ => return None
+    }
+}
+
+impl LspSession {
+    func document(view self, uri: view[]u8) -> usize {
+        for i in 0usize..self.docs.len() {
+            if self.docs.get(i).uri.equals(uri) { return i }
+        }
+        return self.docs.len()
+    }
+
+    func holder(view self, path: view[]u8) -> usize {
+        latest := self.docs.len()
+        seq := 0usize
+        for i in 0usize..self.docs.len() {
+            with doc := self.docs.get(i) {
+                if doc.path.equals(path) && doc.seq > seq { latest = i; seq = doc.seq }
+            }
+        }
+        return latest
+    }
+
+    func notify(edit self, method: view[]u8, params: own json.Value) -> Result[bool, io.IoErr] {
+        opened := str.equal(method, "textDocument/didOpen")
+        closed := str.equal(method, "textDocument/didClose")
+        if !opened && !closed && !str.equal(method, "textDocument/didChange") { return Ok(false) }
+        doc := lsp_field(params, "textDocument")
+        uri := lsp_string(lsp_field(doc, "uri"))
+        if uri.len() == 0usize { return Ok(false) }
+        i := self.document(uri.as_view())
+        if !opened && i == self.docs.len() { return Ok(false) }
+        if closed {
+            last := self.docs.len() - 1usize
+            if last != i { swap_at(self.docs.as_edit(), i, last) }
+            removed := self.docs.pop()
+            return Ok(true)
+        }
+        version := 0i64
+        value := lsp_field(doc, "version")
+        match json.as_i64(value) {
+            Some(n) => version = n
+            None => {}
+        }
+        text := Vec[u8].new()
+        if opened {
+            match lsp_bytes(lsp_field(doc, "text")) {
+                None => return Ok(false)
+                Some(data) => text = data
+            }
+        } else {
+            changes := lsp_field(params, "contentChanges")
+            match lsp_changes(self.docs.get(i).text, changes, self.utf8) {
+                Some(data) => text = data
+                None => {
+                    lsp_send("{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"type\":2,\"message\":\"Ignored invalid document changes. Check the range endpoints.\"}}")?
+                    return Ok(false)
+                }
+            }
+        }
+        self.seq = self.seq + 1usize
+        path := lsp_path(uri.as_view())
+        next := LspDoc { path: path, uri: uri, version: version, text: text, seq: self.seq }
+        if i == self.docs.len() { self.docs.push(next) } else { self.docs.at(i) = next }
+        return Ok(true)
+    }
+
+    func document_request(view self, id: view[]u8, method: view[]u8, params: own json.Value) -> Result[(), io.IoErr] {
+        format := str.equal(method, "textDocument/formatting")
+        symbols := str.equal(method, "textDocument/documentSymbol")
+        action := str.equal(method, "textDocument/codeAction")
+        if !format && !symbols && !action { return lsp_error(id, -32601i64, "method not found") }
+        if !lsp_options(params) { return lsp_error(id, -32602i64, "invalid document request") }
+        doc := lsp_field(params, "textDocument")
+        if !lsp_options(doc) { return lsp_error(id, -32602i64, "invalid textDocument") }
+        uri := lsp_string(lsp_field(doc, "uri"))
+        i := self.document(uri.as_view())
+        if action { return self.actions(id, params, i) }
+        if i == self.docs.len() {
+            if symbols { return lsp_result(id, "[]") }
+            return lsp_error(id, -32602i64, "not an open document")
+        }
+        if symbols {
+            if !str.ends_with(self.docs.get(i).path.as_view(), ".kern") { return lsp_result(id, "[]") }
+            i = self.holder(self.docs.get(i).path.as_view())
+        }
+        ast := syntax.ParseFile(copy(self.docs.get(i).text), false)
+        result := str.String.new()
+        if format {
+            if !ast.valid() { return lsp_result(id, "null") }
+            fresh := syntax.Format(ast)
+            lsp_minimal_edit(ast.source(), fresh.as_view(), self.utf8, result)
+        } else if ast.valid() { lsp_outline(ast, self.utf8, result) } else { result.push_str("[]") }
+        return lsp_result(id, result.as_view())
+    }
+}
