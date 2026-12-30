@@ -12,6 +12,11 @@ func pose(s: edit[scene.Writer], f: view[Flight], frame: view[scene.Frame]) -> R
         eye = plus(p,scene.xyz(0.0f32,0.0f32,0.07f32),1.0f32)
         aim = plus(eye,scene.xyz(0.0f32,0.0f32,-1.0f32),1.0f32)
         fov = 0.68f32
+    } else if f.camera == 2u32 && f.mission == 3u32 && f.pilot == 0u32 {
+        aim = point(0.0f32,0.0f32,110.0f32)
+        range := 232.0f32
+        if f32(frame.width) < 1.38f32*f32(frame.height) { range = 335.0f32 }
+        eye = plus(aim,point(1.0f32,0.05f32,0.12f32),range)
     } else if f.camera == 2u32 {
         aim = plus(scene.uniform(0.0f32),p,0.5f32)
         eye = plus(aim,scene.xyz(1.1f32,0.6f32,0.25f32),42.0f32+length(p)*0.7f32)

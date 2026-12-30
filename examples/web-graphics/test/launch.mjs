@@ -1,13 +1,14 @@
 // The standalone commands and the matrix run identical checks. Reuse the
 // browser process for the matrix, with a fresh browser context per page.
-import {chromium, firefox} from 'playwright';
+import {chromium, firefox, webkit} from 'playwright';
 
 export function openChrome(executablePath=process.env.CHROME_BIN) {
   const binary = executablePath ? {executablePath} : {channel:process.env.CHROME_CHANNEL || 'chrome'};
   return chromium.launch({...binary,chromiumSandbox:true});
 }
 
-export function openBrowser() {
+export function openBrowser({useWebKit=false}={}) {
+  if (useWebKit) return webkit.launch();
   const {FIREFOX,FIREFOX_HEADED} = process.env;
   return FIREFOX ? firefox.launch({executablePath:FIREFOX,headless:!FIREFOX_HEADED}) : openChrome();
 }

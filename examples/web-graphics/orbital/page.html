@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#040b16">
+<title>Orbital · Kern Flight Lab</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--teal:#7bf4e1;--amber:#ffc789;--ink:#06141c;--dim:#b5c6d3;--edge:#c6e0ff3b;--pad:clamp(18px,3vw,58px);--mono:"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace}
+body{margin:0;overflow:hidden;background:#030914;color:#f5faff;font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+main,#space,#space canvas,#plot,.shade{position:absolute;inset:0;width:100%;height:100%;display:block}
+main{height:100dvh;isolation:isolate}
+#plot,.shade{pointer-events:none}
+.shade{background:linear-gradient(#020711bd,transparent 17%,transparent 68%,#030c18e8 93%,#030a14),radial-gradient(ellipse at 53% 52%,transparent 53%,#00040c80)}
+header,footer,.flex,.group,.actions,button,.levels,#start{display:flex;align-items:center}
+header,footer,#instruments,#notice,#manual,#start{position:absolute;left:var(--pad)}
+header,footer{right:var(--pad);justify-content:space-between}
+header{top:22px}
+.flex{gap:14px}
+h1{letter-spacing:.245em;font-size:19px;font-weight:650;margin:0}
+#logo{width:39px;fill:none;stroke:var(--teal);stroke-width:1.7}
+button,select{font:inherit;color:inherit;background:#071221ad;cursor:pointer;border:1px solid var(--edge);border-radius:7px;height:40px;padding:0 15px;gap:9px;font-weight:530;justify-content:center;touch-action:none;user-select:none;-webkit-user-select:none;transition:background .18s}
+button:hover,select:hover,button.held{background:#244354}
+button:focus-visible,select:focus-visible{outline:2px solid white;outline-offset:3px}
+button[aria-pressed=true],button.held{color:var(--teal);background:#123539e8;border-color:#77e5d1a3}
+button:disabled{opacity:.45;cursor:default}
+button svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+#mission{margin-left:9px;font-size:13px;border:none;border-radius:0;border-left:1px solid var(--edge);height:25px;background:transparent;padding:0 12px}
+#mission option{background:#09101e}
+#help{border-radius:50%;width:32px;height:32px;padding:0;font:16px var(--mono)}
+.micro,#instruments dt,.line,#backend,#time,#state,summary{font:11px var(--mono);text-transform:uppercase;letter-spacing:.115em}
+#backend{font-size:10px;color:var(--dim)}
+#backend:before,#state:before{content:"";display:inline-block;vertical-align:2px;border-radius:50%;width:6px;height:6px;background:var(--teal);margin-right:8px}
+#time{font-size:13px;font-weight:600;letter-spacing:.04em}
+#instruments{top:clamp(86px,15vh,190px);text-shadow:0 1px 8px #030c19}
+#state{color:var(--teal);letter-spacing:.14em}
+#state.waiting{color:var(--amber)}
+#state.waiting:before{background:var(--amber)}
+dl,dd{margin:0}
+#instruments dt{margin-top:clamp(12px,2.6vh,35px);color:var(--dim)}
+#instruments dd{display:flex;align-items:baseline;gap:7px;font-size:clamp(24px,3.9vh,46px);font-weight:430;letter-spacing:-.03em;line-height:1.3}
+#instruments small{font:13px var(--mono);color:var(--dim);letter-spacing:0}
+#fuel{margin-top:18px;color:#e8f8fa;font-size:11px;letter-spacing:.02em}
+#tank{width:118px;height:4px;background:#c9eaff33;margin-top:7px;mask:repeating-linear-gradient(to right,black 0 8px,transparent 8px 10px)}
+#fill{background:var(--teal);height:100%}
+#start{bottom:100px;gap:11px;font-size:13px;font-weight:510;text-shadow:0 1px 4px #000,0 0 15px #000}
+#start strong{color:var(--teal);font:11px var(--mono);letter-spacing:.11em}
+footer{bottom:max(25px,env(safe-area-inset-bottom));gap:14px;border-top:1px solid var(--edge);padding-top:17px}
+.actions{gap:8px}
+#pilot{background:var(--teal);color:var(--ink);font-weight:630;border-color:transparent;min-width:134px}
+#pilot[aria-pressed=true]{background:var(--ink);color:var(--teal);border-color:var(--teal)}
+#pilot:hover{filter:brightness(1.15)}
+.group{gap:3px;border:1px solid var(--edge);padding:3px;border-radius:9px;background:#040f1ccc}
+.group button{background:transparent;border:0;height:33px;font-size:13px}
+.group button[aria-pressed=true]{background:#274053;color:#fff}
+.group button:hover{background:#203441}
+.square{padding:0;width:42px}
+#manual{left:auto;right:var(--pad);bottom:142px;display:grid;gap:8px;padding:15px;background:#060f1eee;border:1px solid var(--edge);border-radius:12px}
+#manual button{font:12px var(--mono);padding:0 9px}
+#manual .levels{gap:5px;justify-content:space-between}
+#manual .levels button{min-width:55px;flex:1}
+#manual .micro{color:var(--dim)}
+[hidden]{display:none!important}
+dialog,#notice{margin:auto;color:white;background:#071320f5;box-shadow:0 24px 80px #02061080;border-radius:15px;border:1px solid var(--edge);padding:26px;width:min(450px,92vw)}
+dialog::backdrop{background:#0007;backdrop-filter:blur(5px)}
+#notice{top:38%;left:50%;transform:translate(-50%,-50%);width:min(372px,92vw);text-align:center}
+#notice button,dialog button{margin:18px auto 0;color:var(--teal)}
+h2{margin:3px 0 14px;font-size:23px}
+p{line-height:1.5;color:#cddeec}
+b{color:var(--teal)}
+#failure{position:absolute;inset:12%;padding:22px;white-space:pre-wrap;background:#160e15}
+@media(max-width:1050px){footer button,.group button{padding:0 10px}.actions{gap:5px}#pilot{min-width:0}.flex{gap:10px}}
+@media(max-width:880px){
+  footer{flex-wrap:wrap;gap:9px;padding-top:10px;bottom:max(12px,env(safe-area-inset-bottom))}
+  .group{order:-1;flex:1 0 100%;justify-content:center}
+  .group button{flex:1}
+  #start{bottom:126px}
+  #manual{bottom:172px}
+  #backend{display:none}
+}
+@media(max-width:630px){
+  h1{font-size:14px}#logo{width:30px}header{top:14px}
+  #mission{position:absolute;top:43px;left:0;padding:0;margin:0;border:0;font-size:12px}
+  #instruments{top:101px;right:var(--pad)}
+  dl{display:flex;gap:18px}
+  #instruments dd{font-size:21px;gap:3px}
+  #instruments dt,#fuel,#state{font-size:9px}
+  #instruments small{font-size:10px}
+  #fuel{margin-top:6px}
+  #state{position:absolute;right:0;top:-36px}
+  #tank{margin-top:4px;height:3px}
+  #start{font-size:12px;line-height:1.35;gap:7px}
+  #start strong,#pilot svg,button#toggle svg{display:none}
+  footer .actions:first-child{flex:1 0 100%}
+  footer .actions:first-child button{flex:1}
+  footer button{height:36px;font-size:12px;padding:0 7px}
+  footer .actions:last-child{flex:1;justify-content:center}
+  #start{bottom:157px}
+  #manual{bottom:205px}
+  #plot{font-size:11px}
+  .shade{background:linear-gradient(#020711d9,transparent 30%,transparent 58%,#030a14f5 88%)}
+}
+@media(max-height:650px){
+  header{top:9px}
+  #instruments{top:58px}
+  #instruments dt{margin-top:6px}
+  #fuel{margin-top:5px}
+  #instruments dd{font-size:19px}
+  #start{display:none}
+  #manual{bottom:54px;padding:8px;gap:4px}
+  #manual button{height:32px}
+  footer{flex-wrap:nowrap;bottom:8px;gap:5px;padding-top:6px}
+  footer button,.group button{font-size:11px;height:31px;padding:0 7px}
+  .group{order:0;flex:initial}
+  .actions button svg{display:none}
+  .square svg{display:block!important}
+  .square{width:34px}
+}
+</style>
+</head>
+<body>
+<main>
+<div id="space"></div><div class="shade"></div>
+<canvas id="plot" aria-hidden="true"></canvas>
+<header>
+  <div class="flex">
+    <svg viewBox="0 0 40 40" id="logo" aria-hidden="true"><circle cx="20" cy="20" r="13.7" stroke="white"/><ellipse cx="20" cy="20" rx="21" ry="6" transform="rotate(-38 20 20)"/><circle cx="31" cy="8" r="3" fill="#7bf4e1"/></svg>
+    <h1>ORBITAL</h1>
+    <select id="mission" aria-label="Starting scenario"><option>01　Final approach</option><option>02　Cross drift</option><option>03　Rendezvous</option><option>04　Free drift</option></select>
+  </div>
+  <div class="flex">
+    <span id="backend">Initializing</span>
+    <span id="time">T+ 00:00</span>
+    <button id="help" title="Flight guide (?)" aria-label="Flight guide">?</button>
+  </div>
+</header>
+<aside id="instruments">
+ <div id="state" class="waiting">Standby</div>
+ <dl>
+  <div><dt>Range</dt><dd><span id="range">—</span><small>m</small></dd></div>
+  <div><dt>Closing</dt><dd><span id="closure">—</span><small>m/s</small></dd></div>
+  <div><dt>Offset</dt><dd><span id="offset">—</span><small>m</small></dd></div>
+ </dl>
+ <div id="fuel" class="micro">Δv　<span id="reserve">—</span> m/s</div>
+ <div id="tank"><div id="fill"></div></div>
+</aside>
+<div id="start"><strong>PORT 07</strong><span id="hint">Preparing flight…</span></div>
+<section id="manual" aria-label="Translation thrusters" hidden>
+  <div class="micro">Translation controls</div>
+  <div class="levels"><button data-jet="32">W · In</button><button data-jet="16">S · Out</button></div>
+  <div class="levels"><button data-jet="2">A · Left</button><button data-jet="1">D · Right</button></div>
+  <div class="levels"><button data-jet="4">E · Up</button><button data-jet="8">Q · Down</button></div>
+  <button id="fine" aria-pressed="false">Fine thrust · Shift</button>
+</section>
+<footer>
+  <div class="actions">
+    <button id="pilot" data-cmd="3" title="Automatic docking (G)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 2v6m0 8v6M2 12h6m8 0h6"/></svg><span id="pilotLabel">Auto dock</span></button>
+    <button id="toggle" aria-expanded="false" title="Show translation controls (M)"><svg viewBox="0 0 24 24"><path d="M12 2v20M2 12h20M8 6l4-4 4 4M8 18l4 4 4-4M6 8l-4 4 4 4M18 8l4 4-4 4"/></svg>Thrusters</button>
+    <button data-cmd="4" id="brake" title="Match station velocity (B)">Brake</button>
+  </div>
+  <div class="group" aria-label="View">
+    <button data-cmd="5" title="Chase (1)">Chase</button>
+    <button data-cmd="6" title="Docking scope (2)">Scope</button>
+    <button data-cmd="7" title="Trajectory overview (3)">Trajectory</button>
+  </div>
+  <div class="actions">
+    <button id="path" aria-pressed="true" title="Toggle coast prediction (P)">Path</button>
+    <button id="play" data-cmd="2" class="square" aria-label="Play" title="Play or pause (Space)"><svg viewBox="0 0 24 24"><path id="playIcon" d="M6 4v16l13-8Z" fill="currentColor"/></svg></button>
+    <button id="speed" data-cmd="8" class="square" title="Change time scale (T)">1×</button>
+    <button data-cmd="1" class="square" aria-label="Reset flight" title="Reset flight (R)"><svg viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></svg></button>
+  </div>
+</footer>
+<section id="notice" role="status" hidden><h2></h2><p></p><button data-cmd="1">Fly again</button></section>
+<pre id="failure" role="alert" hidden></pre>
+</main>
+<dialog id="guide">
+  <h2>Dock with Port 07</h2>
+  <p>Start with <b>Auto dock</b> (G) to watch a complete approach. Use Space to pause, T for 4× time and R to retry. Choose a longer rendezvous from the mission menu.</p>
+  <p><b>1</b> follows your ship. <b>2</b> looks through the nose. Center the port brackets on the scope cross. The diamond shows lateral velocity. Bring that to center too. <b>3</b> shows your projected coast. Each dot is 2.5 seconds apart in the short forecast. An amber end marker means a predicted miss or hard contact.</p>
+  <p><b>Free drift</b> starts in a 120× coast. In Trajectory view the dots span one orbit. Try a short radial burn (E) and watch the loop shift. Thrust returns you to 1×. Use T to cycle back to 120×.</p>
+  <p><b>W / S</b> move in or out, <b>A / D</b> left or right, <b>Q / E</b> down or up. Hold Shift for fine thrust. A burn takes over from automatic flight. Press B to brake and hold, then B again to coast. Watch your remaining Δv.</p>
+  <p>At contact keep offset ≤ 25 cm, closing ≤ 0.20 m/s and lateral speed ≤ 0.08 m/s. The ship maintains its own attitude.</p>
+  <button id="close">Back to flight</button>
+</dialog>
+<script>/*BUNDLE*/</script>
+</body></html>

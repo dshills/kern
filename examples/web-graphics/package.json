@@ -8,6 +8,8 @@
     "test:browser": "node test/browser.mjs",
     "scenes": "node build-scenes.mjs",
     "dev": "node build-scenes.mjs --serve",
+    "orbital": "node orbital/build.mjs",
+    "dev:orbital": "node orbital/build.mjs --serve",
     "metropolis": "node metropolis/build.mjs",
     "dev:metropolis": "node metropolis/build.mjs --serve",
     "test:scenes": "node test/scene-browser.mjs"

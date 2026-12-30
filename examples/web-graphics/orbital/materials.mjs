@@ -106,7 +106,7 @@ export function finishes(view) {
       const matrix=new T.Matrix4();node.getMatrixAt(i,matrix);
       const sprite=new T.Sprite(mat);sprite.position.setFromMatrixPosition(matrix);
       sprite.position.z+=.086;
-      sprite.scale.setScalar(node.parent===view.get(3)?1.15:.54);
+      sprite.scale.setScalar(node.parent===view.get(3)?.85:.44);
       node.add(sprite);
     }
   });

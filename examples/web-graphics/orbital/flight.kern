@@ -55,6 +55,13 @@ func start(f: edit[Flight], mission: u32) {
     f.pause = 1u32
     f.pilot = 0u32
     f.camera = 0u32
+    if mission == 3u32 {
+        // A free Hill ellipse. The along-track centre lies 120 m from
+        // the port, with semi-axes of 100 m along track and 50 m radial.
+        f.motion = Motion { p: scene.xyz(0.0f32,0.0f32,220.0f32), v: scene.xyz(0.0f32,50.0f32*rate,0.0f32) }
+        f.camera = 2u32
+        f.speed = 120u32
+    }
     f.jet = 0u32
     f.burn = scene.uniform(0.0f32)
 }
@@ -97,6 +104,12 @@ func guidance(f: view[Flight]) -> scene.Vec3 {
     return plus(plus(scene.uniform(0.0f32),residual,5.0f32),orbit(m),-1.0f32)
 }
 
+func capture(p: scene.Vec3, v: scene.Vec3) -> u32 {
+    if p.x*p.x+p.y*p.y > 0.0625f32 { return 2u32 }
+    if -v.z > 0.20f32 || v.x*v.x+v.y*v.y > 0.0064f32 { return 3u32 }
+    return 1u32
+}
+
 func tick(f: edit[Flight]) {
     a := guidance(f)
     power := length(a)
@@ -110,8 +123,7 @@ func tick(f: edit[Flight]) {
     p := f.motion.p
     v := f.motion.v
     if p.z <= 0.0f32 {
-        f.status = 1u32
-        if p.x*p.x+p.y*p.y > 0.0625f32 { f.status = 2u32 } else if -v.z > 0.20f32 || v.x*v.x+v.y*v.y > 0.0064f32 { f.status = 3u32 }
+        f.status = capture(p,v)
         f.motion.p.z = 0.0f32
     } else if length(p) > 500.0f32 { f.status = 4u32 }
     if f.status != 0u32 { f.pause = 1u32; f.burn = scene.uniform(0.0f32) }
@@ -128,15 +140,20 @@ func fly(f: edit[Flight], delta: f32, jet: u32, cmd: u32) {
         if f.pilot == cmd-2u32 { f.pilot = 0u32 } else { f.pilot = cmd-2u32 }
         f.pause = 0u32
     }
-    if cmd == 8u32 { f.speed = 5u32-f.speed }
+    if cmd == 8u32 {
+        if f.speed == 1u32 { f.speed = 4u32 } else if f.speed == 4u32 && f.mission == 3u32 && f.pilot == 0u32 {
+            f.speed = 120u32
+        } else { f.speed = 1u32 }
+    }
+    if f.speed > 4u32 && (f.pilot != 0u32 || (jet & 63u32) != 0u32) { f.speed = 1u32 }
     if (jet & 63u32) != 0u32 {
         f.pilot = 0u32
-        if f.ticks == 0u32 && cmd != 2u32 { f.pause = 0u32 }
+        if (f.jet & 63u32) == 0u32 && cmd != 2u32 { f.pause = 0u32 }
     }
     f.jet = jet
     if f.pause != 0u32 { return }
     f.fraction = f.fraction+delta*60.0f32*f32(f.speed)
-    for j in 0usize..24usize {
+    for j in 0usize..720usize {
         if f.fraction < 1.0f32 || f.status != 0u32 { break }
         tick(f)
         f.fraction = f.fraction-1.0f32

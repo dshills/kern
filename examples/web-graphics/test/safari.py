@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 
 DIST = Path(__file__).resolve().parents[3] / "dist/web-graphics"
 FILES = ("test.html", "box-test.html", "sculpture-test.html")
+ORBITAL = "orbital/index-test.html"
 METROPOLIS = "metropolis/index-test.html"
 
 
@@ -57,6 +58,23 @@ def origin(remote, files):
         finally:
             http.shutdown()
             thread.join()
+
+
+def orbital(evaluate, backend):
+    """Check the actual header, the controls and the first automatic burn."""
+    header = evaluate("return document.querySelector('#backend').textContent")
+    assert header == backend + " · wasm32", header
+    evaluate("document.querySelector('#pilot').click()")
+    for _ in range(100):
+        result = evaluate("""
+          const t = orb.host.stats.summary;
+          return {pilot:t.pilot, ticks:t.ticks, z:t.z, stopped:orb.host.stats.stopped};
+        """)
+        if result["ticks"] > 30:
+            break
+        time.sleep(0.1)
+    assert result["pilot"] == 1 and result["z"] < 38 and not result["stopped"], result
+    return result
 
 
 def metropolis(evaluate):
@@ -155,6 +173,8 @@ def run(port, base, phone, files):
                     raise RuntimeError(f"{name} {mode}: {status}")
                 if name == METROPOLIS:
                     result = metropolis(evaluate)
+                elif name == ORBITAL:
+                    result = orbital(evaluate, status)
                 elif name == "test.html":
                     result = evaluate("""
                       const a = preview.stats();
@@ -204,10 +224,13 @@ if __name__ == "__main__":
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--iphone", metavar="HTTPS_DIRECTORY")
     selection.add_argument("--metropolis", action="store_true", help="only the desktop Metropolis smoke")
+    selection.add_argument("--orbital", action="store_true", help="only the desktop Orbital smoke")
     args = parser.parse_args()
     # Keep the physical iPhone HTTPS artifact set separate from desktop coverage.
     files = FILES
-    if args.iphone is None:
+    if args.orbital:
+        files = (ORBITAL,)
+    elif args.iphone is None:
         files = (METROPOLIS,) if args.metropolis else (*FILES, METROPOLIS)
     with origin(args.iphone, files) as base:
         with socket.socket() as sock:

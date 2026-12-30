@@ -14,8 +14,8 @@ func draw(s: edit[scene.Writer], frame: view[scene.Frame], app: edit[App]) -> Re
     return pose(s,app.flight,frame)
 }
 
-// ORB1 publishes the same snapshot as the scene transform. Sample every
-// 2.5 s for one minute, integrating even after crossing the capture plane.
+// ORB1 publishes the same snapshot as the scene transform. The drift
+// overview spans one revolution. Other views show sixty seconds.
 contract { requires "exclusive 384 byte aligned telemetry buffer" }
 func publish(output: RawPtr[u8], f: view[Flight]) {
     header := [magic,f.ticks,f.mission,f.status,f.pilot,f.speed,f.camera,f.pause]
@@ -28,11 +28,29 @@ func publish(output: RawPtr[u8], f: view[Flight]) {
         q := ptr_cast[f32,u8](output)
         ptr_store_seq(ptr_offset(q,8isize),data)
         coast := f.motion
+        var impact: [6]f32 = zero()
+        steps := 1usize
+        interval := 2.5f32
+        if f.mission == 3u32 && f.camera == 2u32 && f.pilot == 0u32 {
+            steps = 96usize
+            interval = 6.2831853f32/(rate*24.0f32)
+        }
+        substep := interval/f32(steps)
         for i in 0usize..24usize {
-            coast = advance(coast,scene.uniform(0.0f32),2.5f32)
+            for j in 0usize..steps {
+                prior := coast
+                coast = advance(coast,scene.uniform(0.0f32),substep)
+                if prior.p.z > 0.0f32 && coast.p.z <= 0.0f32 && impact[0usize] == 0.0f32 {
+                    h := substep*prior.p.z/(prior.p.z-coast.p.z)
+                    hit := advance(prior,scene.uniform(0.0f32),h)
+                    impact = [interval*f32(i)+substep*f32(j)+h,hit.p.x,hit.p.y,-hit.v.z,f32(capture(hit.p,hit.v)),0.0f32]
+                }
+            }
             point := [coast.p.x,coast.p.y,coast.p.z]
             ptr_store_seq(ptr_offset(q,isize(18usize+i*3usize)),point)
         }
+        impact[5usize] = interval
+        ptr_store_seq(ptr_offset(q,90isize),impact)
     }
 }
 
@@ -53,7 +71,7 @@ func step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u3
         words := ptr_cast[u32,u8](input)
         jet := ptr_load(ptr_offset(words,1isize))
         cmd := ptr_load(ptr_offset(words,2isize))
-        if ptr_load(words) != magic || jet > 127u32 || cmd > 12u32 || cmd == 9u32 || ptr_load(ptr_offset(words,3isize)) != 0u32 { return -2i32 }
+        if ptr_load(words) != magic || jet > 127u32 || cmd > 13u32 || cmd == 9u32 || ptr_load(ptr_offset(words,3isize)) != 0u32 { return -2i32 }
         with app := ptr_edit(ptr_cast[App,u8](state)) {
             app.jet = jet
             app.cmd = cmd
