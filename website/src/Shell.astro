@@ -1,0 +1,121 @@
+---
+import "@fontsource-variable/manrope/index.css";
+import "@fontsource/ibm-plex-mono/latin-400.css";
+import "./site.css";
+import Icon from "./Icon.astro";
+const {
+  title = "Kern — A systems language built for fast AI iteration",
+  description = "Human-readable systems programming with explicit ownership, fast compiler feedback and structured diagnostics for AI coding agents.",
+} = Astro.props;
+const url = new URL(Astro.url.pathname, Astro.site);
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#080910" />
+    <link rel="canonical" href={url} />
+    <link rel="icon" href="/kern-mark-dark.svg" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={url} />
+    <meta property="og:image" content={new URL("/nightline.jpg", Astro.site)} />
+    <meta name="twitter:card" content="summary_large_image" />
+  </head>
+  <body>
+    <a class="skip" href="#main">
+      Skip to content
+    </a>
+    <header class="mast">
+      <div class="wrap mast-inner">
+        <a class="brand" href="/">
+          <img src="/kern-logo-dark.svg" alt="Kern" width="113" height="32" />
+        </a>
+        <nav id="navigation" aria-label="Main">
+          <a href="/#playground">Playground</a>
+          <a href="/#benchmarks">Benchmarks</a>
+          <a href="/#examples">Examples</a>
+          <a href="/docs/">Docs</a>
+        </nav>
+        <div class="head-actions">
+          <a class="github" href="https://github.com/dshills/kern">
+            <Icon name="github" />
+            GitHub
+            <Icon name="external" />
+          </a>
+          <a class="small-btn" href="/docs/getting-started/">
+            Get started <Icon name="arrow" />
+          </a>
+          <button
+            id="menu"
+            aria-controls="navigation"
+            aria-expanded="false"
+            aria-label="Toggle navigation"
+          >
+            <Icon name="menu" />
+          </button>
+        </div>
+      </div>
+    </header>
+    <main id="main">
+      <slot />
+    </main>
+    <footer>
+      <div class="wrap">
+        <a class="brand" href="/">
+          <img src="/kern-logo-dark.svg" width="94" height="27" alt="Kern" />
+        </a>
+        <a href="/docs/">Docs</a>
+        <a href="/docs/ai-coding/">AI coding</a>
+        <a href="https://github.com/dshills/kern">GitHub</a>
+        <a href="/kern-license.txt">MIT license</a>
+        <span>© 2026 Davin Hills</span>
+      </div>
+    </footer>
+    <script>
+      const button = document.querySelector("#menu")!;
+      const nav = document.querySelector("#navigation")!;
+      function toggle(open: boolean) {
+        button.setAttribute("aria-expanded", String(open));
+        nav.classList.toggle("open", open);
+      }
+      button.addEventListener("click", () =>
+        toggle(!nav.classList.contains("open")),
+      );
+      nav.addEventListener("click", () => toggle(false));
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && nav.classList.contains("open")) {
+          toggle(false);
+          (button as HTMLElement).focus();
+        }
+      });
+      for (const pre of document.querySelectorAll(
+        "article pre, .install pre",
+      )) {
+        const code = pre.querySelector("code");
+        if (!code) continue;
+        const copy = document.createElement("button");
+        copy.className = "copy";
+        copy.textContent = "Copy";
+        copy.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(code.innerText);
+            copy.textContent = "Copied";
+          } catch {
+            const range = document.createRange();
+            range.selectNodeContents(code);
+            window.getSelection()?.removeAllRanges();
+            window.getSelection()?.addRange(range);
+            copy.textContent = "Selected";
+          }
+          setTimeout(() => (copy.textContent = "Copy"), 1800);
+        });
+        pre.append(copy);
+      }
+    </script>
+  </body>
+</html>
