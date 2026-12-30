@@ -217,8 +217,10 @@ impl Typing {
             if tagged && self.symbols.as_view()[s.key].prelude && self.labels.get(s.key).equals("Result") {
                 layout.ResultType = true
             }
-            for i in 0usize..self.members.len() {
-                if self.members.get(i).owner == s.key && self.members.get(i).kind == syntax.N_VARIANT {
+            cursor := self.first_member(s.key)
+            while cursor != 0usize {
+                i := self.advance_member(cursor)
+                if self.members.get(i).kind == syntax.N_VARIANT {
                     layout.Starts.push(layout.Fields.len())
                     args := self.shape(self.members.get(i).ty).a
                     while args != 0usize {
@@ -228,7 +230,7 @@ impl Typing {
                         args = self.shape(args).b
                     }
                 }
-                if !tagged && self.members.get(i).owner == s.key && self.members.get(i).kind == syntax.N_FIELD {
+                if !tagged && self.members.get(i).kind == syntax.N_FIELD {
                     pattern := self.members.get(i).ty
                     actual := self.substitute(pattern, fields)
                     field := self.lower_type(f, n, actual, ctx, errors)
@@ -283,9 +285,11 @@ impl Typing {
     func ordinal(view self, t: usize, name: view[]u8) -> usize {
         key := self.owner_key(self.value(t))
         i := 0usize
-        for member in self.members.as_view() {
-            if member.owner == key && member.kind == syntax.N_FIELD {
-                if member.name.equals(name) { return i }
+        cursor := self.first_member(key)
+        while cursor != 0usize {
+            index := self.advance_member(cursor)
+            if self.members.get(index).kind == syntax.N_FIELD {
+                if self.members.get(index).name.equals(name) { return i }
                 i = i + 1usize
             }
         }

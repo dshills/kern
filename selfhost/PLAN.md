@@ -885,6 +885,13 @@ also checks literal ranges, primitive operators, conversions, conditions,
 assignments and return values. It uses member signatures for fields,
 receiver calls and variant payloads.
 
+The [member index](resolve/members.kern) links each owner's fields, methods
+and variants in declaration order. Separate `impl` blocks append to the
+same list. Layout and pattern matching depend on that order, while
+ownership tracking uses the original global member IDs for `out` fields.
+The [member test](resolve/members_test.kern) checks both properties with
+interleaved implementations and repeated names.
+
 When several unions declare the same variant, the expected type selects
 the constructor. In [this example](../tests/run/variant_by_expected_type.kern),
 `return NotFound` constructs `A` in one function and `B` in another. With

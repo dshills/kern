@@ -8,10 +8,12 @@ impl Typing {
     func variant_id(view self, t: usize, name: view[]u8) -> usize {
         key := self.owner_key(self.value(t))
         i := 0usize
-        for member in self.members.as_view() {
-            if member.owner == key && member.kind == syntax.N_VARIANT {
+        cursor := self.first_member(key)
+        while cursor != 0usize {
+            index := self.advance_member(cursor)
+            if self.members.get(index).kind == syntax.N_VARIANT {
                 i = i + 1usize
-                if member.name.equals(name) { return i }
+                if self.members.get(index).name.equals(name) { return i }
             }
         }
         return 0usize

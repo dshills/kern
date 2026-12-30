@@ -7,6 +7,35 @@ inside one function of the 20,304-line stress program in **11.66 ms**,
 down from **35.89 ms** for a fresh process. Rebuilding the native executable
 saved only about 6 ms. Both builds already had a warm LLVM object cache.
 
+## Member lookup in fresh compiler processes
+
+The native checker now looks up fields, methods and variants in
+[declaration order for each owner](../../selfhost/resolve/members.kern).
+It used to scan every member in the project. On 30 December 2026 this
+cut the median time to check Kern's own source by **20.3% on macOS**
+and **14.3% on Linux** in a repeat run of 30 paired rounds.
+
+| Host and raw samples | Compiler check (ms) | Release LLVM emission (ms) | Small example check (ms) |
+| --- | ---: | ---: | ---: |
+| [M4 Pro, macOS](dev/macos-member-index.csv) | 120.94 → 96.44 | 314.33 → 280.67 | 5.75 → 5.81 |
+| [Ryzen 7 9800X3D, Linux](dev/linux-member-index.csv) | 113.32 → 97.08 | 287.96 → 290.32 | 3.23 → 3.20 |
+
+The initial 15 pairs also showed faster compiler checks on both hosts.
+Linux release emission was slightly slower in both runs, by 1.7% and
+0.8% respectively. Emission ends at LLVM text and excludes Clang and
+linking. Debug and release LLVM for the compiler matched byte for byte
+before and after the change on each host.
+
+Both trials used the [same workloads and alternating order](#type-lookup-in-fresh-compiler-processes)
+as the type lookup comparison below. Keep a release build from `bb36331`
+as `BEFORE` and rebuild the new compiler in `dist/bootstrap`. The linked
+CSVs label the two runs `initial` and `repeat`.
+
+```sh
+python3 bench/dev/selfhost_frontend.py --before "$BEFORE" --rounds 15 > initial.csv
+python3 bench/dev/selfhost_frontend.py --before "$BEFORE" --rounds 30 > repeat.csv
+```
+
 ## Type lookup in fresh compiler processes
 
 The native profiler identified a linear search in `Typing.intern` when

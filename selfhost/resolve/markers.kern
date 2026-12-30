@@ -176,15 +176,14 @@ impl Typing {
             conditions = cond.b
         }
         if marker == SHARE_BOUND && sym.interior { return false }
-        i := 0usize
-        while i < self.members.len() {
+        cursor := self.first_member(t.key)
+        while cursor != 0usize {
+            i := self.advance_member(cursor)
             field := 0usize
             payload := 0usize
             with m := self.members.get(i) {
-                if m.owner == t.key {
-                    if m.kind == syntax.N_FIELD { field = m.ty }
-                    if m.kind == syntax.N_VARIANT { payload = m.ty }
-                }
+                if m.kind == syntax.N_FIELD { field = m.ty }
+                if m.kind == syntax.N_VARIANT { payload = m.ty }
             }
             if field != 0usize {
                 actual := self.substitute(field, subst)
@@ -199,7 +198,6 @@ impl Typing {
                 if !self.marker_of(actual, marker, path) { return false }
                 fields = link.b
             }
-            i = i + 1usize
         }
         return true
     }

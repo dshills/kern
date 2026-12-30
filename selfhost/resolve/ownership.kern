@@ -32,11 +32,11 @@ impl Typing {
                 st.bind(id, UNINIT, false, true)
                 owner := self.shape(sym.ty)
                 if owner.tag == NAMED && self.symbols.as_view()[owner.key].kind == syntax.N_STRUCT {
-                    j := 0usize
-                    for member in self.members.as_view() {
-                        j = j + 1usize
-                        if member.owner == owner.key && member.kind == syntax.N_FIELD {
-                            st.slots.push(Slot { id: id, field: j, state: UNINIT, borrowed: false, output: true, invalid: false })
+                    cursor := self.first_member(owner.key)
+                    while cursor != 0usize {
+                        j := self.advance_member(cursor)
+                        if self.members.get(j).kind == syntax.N_FIELD {
+                            st.slots.push(Slot { id: id, field: j + 1usize, state: UNINIT, borrowed: false, output: true, invalid: false })
                         }
                     }
                 }

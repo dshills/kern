@@ -81,15 +81,18 @@ impl Typing {
             subst.resize(fixed, zero[Argument]())
             i = i + 1usize
         }
-        for m in self.members.as_view() {
-            if m.owner != iface { continue }
-            found := false
-            j := 0usize
-            while j < f.ast.child_count(methods) {
-                if m.name.equals(f.ast.spelling(f.ast.child(methods, j))) { found = true; break }
-                j = j + 1usize
+        cursor := self.first_member(iface)
+        while cursor != 0usize {
+            index := self.advance_member(cursor)
+            with m := self.members.get(index) {
+                found := false
+                j := 0usize
+                while j < f.ast.child_count(methods) {
+                    if m.name.equals(f.ast.spelling(f.ast.child(methods, j))) { found = true; break }
+                    j = j + 1usize
+                }
+                if !found { f.error(n, "IMPL_INCOMPLETE", m.name.as_view(), errors) }
             }
-            if !found { f.error(n, "IMPL_INCOMPLETE", m.name.as_view(), errors) }
         }
     }
 

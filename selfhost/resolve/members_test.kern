@@ -1,0 +1,40 @@
+module resolve
+import "syntax"
+import "std/str"
+
+// Multiple impl blocks can append methods to the same owner long after
+// its fields were recorded. The order of other owners must not leak in.
+func test_member_lists() {
+    src := str.String.from("module app\nstruct A { x: u64; y: u64 }\n")
+    src.push_str("struct B { x: u8 }\n")
+    src.push_str("impl A { func read(view self) -> u64 { return self.x } }\n")
+    src.push_str("union Choice { Left(u8); Right(u64) }\n")
+    src.push_str("impl B { func read(view self) -> u8 { return self.x } }\n")
+    src.push_str("impl A { func last(view self) -> u64 { return self.y } }\n")
+    src.push_str("interface Read { func read(view self) -> u64 }\n")
+    src.push_str("impl Read for f64 { func read(view self) -> u64 { return 0u64 } }\n")
+    g := new_graph()
+    g.files.push(dev_unit(src.as_view()))
+    errors := new_diagnostics()
+    idx := resolve_graph(g, errors)
+    c := new_typing(g, idx, errors)
+    with f := g.files.get(0usize) { c.collect_types(f, f.ast.declarations(), errors) }
+    expect(errors.len() == 0usize)
+    a := idx.global(0usize, "A")
+    b := idx.global(0usize, "B")
+    choice := idx.global(0usize, "Choice")
+    expect(c.member_index(a, "x", syntax.N_FIELD) == 0usize)
+    expect(c.member_index(b, "x", syntax.N_FIELD) == 2usize)
+    expect(c.member_index(a, "read", syntax.N_FUNC) == 3usize)
+    expect(c.member_index(choice, "Right", syntax.N_VARIANT) == 5usize)
+    expect(c.member_index(b, "read", syntax.N_FUNC) == 6usize)
+    expect(c.member_index(b, "last", syntax.N_FUNC) == c.members.len())
+    expect(c.member_index(a, "x", syntax.N_FUNC) == c.members.len())
+    expect(c.member_index(c.owner_key(F64), "read", syntax.N_FUNC) == 9usize)
+    expect(c.first_member(0usize) == 0usize)
+    cursor := c.first_member(a)
+    for id in [0usize, 1usize, 3usize, 7usize] {
+        expect(c.advance_member(cursor) == id)
+    }
+    expect(cursor == 0usize)
+}

@@ -63,8 +63,9 @@ impl Typing {
             s := self.symbols.as_view()[owner]
             all_fields = s.standard || s.mid == mid
         }
-        for i in 0usize..self.members.len() {
-            if self.members.get(i).owner != owner { continue }
+        cursor := self.first_member(owner)
+        while cursor != 0usize {
+            i := self.advance_member(cursor)
             kind := self.members.get(i).kind
             if kind == syntax.N_FUNC && self.members.get(i).receiver != static_call {
                 method := 2usize

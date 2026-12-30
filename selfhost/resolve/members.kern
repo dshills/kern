@@ -7,8 +7,13 @@ import "std/str"
 // Keep a method's own parameters open after substituting the owner.
 struct Selection { owner_params: usize; owner_args: usize; releases: bool; receiver_mode: usize; needs_head: usize; spawn: usize; ty: usize; params: usize; inferred_scope: usize; variant: bool }
 
+// Keep global member indices stable for ownership slots and method calls.
+// Each owner links its members in declaration order, even when separate
+// impls interleave. Links are one-based so a zeroed list is empty.
+struct MemberList { first: usize; last: usize }
+
 struct MemberType {
-    owner: usize
+    next: usize
     name: str.String
     pattern: usize
     ty: usize
@@ -49,7 +54,26 @@ impl Typing {
             with sym := self.symbols.at(key) { sym.parts = sym.parts + 1usize }
         }
         intrinsic := f.ast.kind(n) == syntax.N_FUNC && f.ast.child(n, 5usize) == 0usize && f.ast.child(n, 6usize) == 0usize
-        self.members.push(MemberType { intrinsic: intrinsic, owner: key, name: str.String.from(f.ast.spelling(n)), pattern: s.a, ty: t, kind: f.ast.kind(n), releases: len(f.ast.second(n)) != 0usize, receiver: receiver, params: variables, scope: self.offset + n, needs_head: head })
+        self.members.push(MemberType { intrinsic: intrinsic, next: 0usize, name: str.String.from(f.ast.spelling(n)), pattern: s.a, ty: t, kind: f.ast.kind(n), releases: len(f.ast.second(n)) != 0usize, receiver: receiver, params: variables, scope: self.offset + n, needs_head: head })
+        id := self.members.len()
+        with list := self.member_lists.at(key) {
+            if list.last == 0usize { list.first = id } else {
+                with prev := self.members.at(list.last - 1usize) { prev.next = id }
+            }
+            list.last = id
+        }
+    }
+
+    func first_member(view self, key: usize) -> usize {
+        return self.member_lists.as_view()[key].first
+    }
+
+    // Return a zero-based index and advance before the caller can skip
+    // a member or recurse into another owner.
+    func advance_member(view self, link: edit[usize]) -> usize {
+        i := link - 1usize
+        link = self.members.get(i).next
+        return i
     }
 
     // Store a variant as a constructor signature. Substituting the
@@ -100,12 +124,14 @@ impl Typing {
     }
 
     func member_index(view self, key: usize, name: view[]u8, kind: u32) -> usize {
-        i := 0usize
-        for m in self.members.as_view() {
-            if m.owner == key && m.kind == kind && m.name.equals(name) { return i }
-            i = i + 1usize
+        link := self.first_member(key)
+        while link != 0usize {
+            i := self.advance_member(link)
+            with m := self.members.get(i) {
+                if m.kind == kind && m.name.equals(name) { return i }
+            }
         }
-        return i
+        return self.members.len()
     }
 
     func member(edit self, f: view[Unit], site: usize, owner: usize, name: view[]u8, kind: u32, errors: edit[Diagnostics]) -> usize {
