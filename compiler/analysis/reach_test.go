@@ -231,6 +231,28 @@ func TestReachDeclNames(t *testing.T) {
 	}
 }
 
+func TestReachDestructorInSeparateFile(t *testing.T) {
+	const cleanup = `module app
+
+impl V {
+    destructor(edit self) { print_u64(self.x) }
+}
+`
+	b := buildReach(t, map[string]string{
+		"app.kern":     "module app\nstruct V nocopy { x: u64 }\nfunc main() { v := V { x: 1u64 } }\n",
+		"cleanup.kern": cleanup,
+	}, "debug")
+	r, _ := b.entries(t, "app.main")
+	if got := strings.Join(r.Functions, " "); got != "V.destructor app.main" {
+		t.Errorf("functions %q, want V.destructor app.main", got)
+	}
+	start := strings.Index(cleanup, "print_u64")
+	loc := diag.Loc{File: "cleanup.kern", Span: diag.Span{Start: start, End: start + 1}}
+	if fn, ok := r.Function(loc); !ok || fn != "V.destructor" {
+		t.Errorf("destructor body maps to %q, %v", fn, ok)
+	}
+}
+
 // TestReachDeepDestructor drops a value whose destructor lies under 24
 // structs of different declarations: no bound on a type's depth hides it
 // (only an instantiation of one declaration that grows without end is

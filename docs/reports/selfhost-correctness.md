@@ -244,10 +244,20 @@ cover replacement, restoring the default, and a second trap inside a
 handler. Custom handlers own the output, including when backtraces are
 enabled.
 
-Frame names can still differ between compilers. For example, a generic
-call printed `app.inner[T=u32]` in the Go interpreter and `app.inner[u32]`
-in the native compiler. Method and closure names also differ. The examples
-agreed on source files, declaration lines and call order.
+At `c32d50e`, the native compiler printed `app.inner[u32]` for a generic
+call and used internal names for methods and closures. The compiler now
+uses the same source names as `show-effects`, including named type
+arguments such as `app.inner[T=u32]`. It numbers nested closures before
+inlining and visits unused imported bodies last. Incremental test selection
+keeps its module-qualified paths.
+
+The Go interpreter and Go native compiler also paired a destructor's
+implementation file with the type declaration's line. Lowering now takes
+both from the destructor. [TestSelfhostBacktraceSymbols](../../tests/selfhost_backtrace_test.go)
+checks all three engines against expected source frames, including a
+destructor in another file and an imported method whose type name also
+occurs in the main module. [TestReachDestructorInSeparateFile](../../compiler/analysis/reach_test.go)
+checks that the body still belongs to the destructor in reachability reports.
 
 ## Large stack frames and shared ownership
 

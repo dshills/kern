@@ -118,10 +118,27 @@ func report_analysis(cfg: view[Driver], rows: view[]u8) -> Result[i32, io.IoErr]
 // The prelude and the reference driver identify an instantiation by
 // named type arguments, with the hidden capability arguments last.
 impl Typing {
-    func effect_name(view self, f: view[Unit], def: Template, item: Instance, is_dtor: bool) -> str.String {
+    // Only change the executable's display names after affected-test
+    // paths have consumed the module-qualified development names.
+    func name_frames(edit self, g: view[Graph], idx: view[Index], ctx: view[Lowering], program: edit[ir.Program]) {
+        self.qualify_names(g, idx)
+        for i in 0usize..ctx.work.len() {
+            item := ctx.work.as_view()[i]
+            if item.owner == 0usize && item.args == 0usize { continue }
+            def := ctx.templates.as_view()[item.scope]
+            with f := g.files.get(def.file) {
+                kind := f.ast.kind(def.node)
+                if f.standard || (kind != syntax.N_FUNC && kind != syntax.N_DESTRUCTOR) { continue }
+                name := self.source_symbol(f, def, item, kind == syntax.N_DESTRUCTOR)
+                program.Funcs.at(i).set_symbol_name(name)
+            }
+        }
+    }
+
+    func source_symbol(view self, f: view[Unit], def: Template, item: Instance, is_dtor: bool) -> str.String {
         name := str.String.new()
         if is_dtor {
-            self.describe(item.owner, name)
+            self.describe_type(item.owner, name, true)
             name.push_str(".destructor")
             return name
         }
@@ -129,7 +146,7 @@ impl Typing {
             name.push_str(f.ast.module_name())
         } else if self.shape(item.owner).tag == NAMED {
             self.type_label(self.shape(item.owner).key, name)
-        } else { self.describe(item.owner, name) }
+        } else { self.describe_type(item.owner, name, true) }
         name.push(46u8)
         name.push_str(f.ast.spelling(def.node))
         params := self.shape(def.owner).a
@@ -148,7 +165,7 @@ impl Typing {
                 if cap != 0usize { name.push_str("$cap_"); id = cap }
                 name.push_str(self.labels.get(id).as_view())
                 name.push(61u8)
-                self.describe(ty, name)
+                self.describe_type(ty, name, true)
             }
         }
         if !first { name.push(93u8) }

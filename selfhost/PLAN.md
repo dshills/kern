@@ -116,6 +116,11 @@ stages a sibling copy if the temporary directory is on a different mount.
 Use `--backtrace` with `build`, `run`, `emit-llvm` or `emit-asm` to print a
 second JSON record after a trap. The trap identifies the failing operation.
 Each frame names a user function and its declaration line, innermost first.
+Methods and generic instances use the source names from `show-effects`,
+such as `Boxed.mark[T=u32,U=u8]`. Nested closures carry their enclosing
+function's name. A destructor points to its own declaration, even when
+the type is in another file. These display names leave the module-qualified
+paths in incremental test explanations unchanged.
 Use `--opt=debug --backtrace` with `build` or `run` to preserve calls that
 release optimization can remove. At runtime, `KERN_BACKTRACE=0` suppresses
 the trace and `KERN_BACKTRACE=1` enables it for the frames that remain.

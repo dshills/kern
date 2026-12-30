@@ -157,7 +157,19 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
     }
     // A copied closure still belongs to the declaration that wrote it.
     // Assign lexical names once before a caller also holds its creation.
-    if emit == SHOW_EFFECTS { program.name_closures() }
+    hosted := emit == EMIT_LLVM || emit == EMIT_ASM || emit == EMIT_TESTS
+    if hosted { c.name_frames(g, idx, ctx, program) }
+    if emit == SHOW_EFFECTS || hosted {
+        roots := Vec[usize].new()
+        for i in 0usize..ctx.work.len() {
+            item := ctx.work.as_view()[i]
+            if item.parent == 0usize && g.files.get(ctx.templates.as_view()[item.scope].file).mid == g.files.get(1usize).mid {
+                roots.push(i)
+            }
+        }
+        if emit == EMIT_TESTS { roots.push(program.Entry) }
+        program.name_closures(roots.as_view())
+    }
     sites := inspection(emit) && emit != SHOW_EFFECTS
     if sites || g.release || (costs != NoCosts && ctx.budgets.len() != 0usize) {
         libraries := Vec[bool].new()

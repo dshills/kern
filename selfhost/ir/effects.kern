@@ -280,28 +280,57 @@ impl Program {
 
 impl Function {
     func symbol_name(view self) -> view[]u8 { return self.name.as_view() }
+    func set_symbol_name(edit self, name: own str.String) { self.name = name }
 }
 
 // Give nested closures their lexical parent's name in depth-first order.
 // Function IDs themselves remain in the specialization queue's order.
 impl Program {
-    func name_closures(edit self) {
+    func name_closures(edit self, roots: view[]usize) {
+        any := false
+        for fn in self.Funcs.as_view() {
+            if fn.ClosureType != Void { any = true; break }
+        }
+        if !any { return }
+        // Imported bodies are registered eagerly here. Follow the reference
+        // compiler's request order so unused imports cannot consume numbers.
         serial := 0usize
-        for i in 0usize..self.Funcs.len() {
-            if self.Funcs.get(i).ClosureType == Void { self.name_children(i, serial) }
+        seen := Vec[bool].new()
+        seen.resize(self.Funcs.len(), false)
+        queue := Vec[usize].new()
+        for root in roots { keep_function(seen, queue, root) }
+        next := 0usize
+        for pass in 0usize..2usize {
+            // Give remaining bodies (including library exports) names last.
+            if pass == 1usize {
+                for i in 0usize..self.Funcs.len() {
+                    if self.Funcs.get(i).ClosureType == Void { keep_function(seen, queue, i) }
+                }
+            }
+            while next < queue.len() {
+                id := queue.as_view()[next]
+                next = next + 1usize
+                self.name_children(id, serial, seen, queue)
+            }
         }
     }
 
-    func name_children(edit self, parent: usize, serial: edit[usize]) {
+    func name_children(edit self, parent: usize, serial: edit[usize], seen: edit[Vec[bool]], queue: edit[Vec[usize]]) {
         for i in 0usize..self.Funcs.get(parent).code.len() {
             step := self.Funcs.get(parent).code.as_view()[i]
-            if step.op != MakeClosure { continue }
+            if step.op != MakeClosure {
+                if function_reference(step.op) { keep_function(seen, queue, step.x) }
+                continue
+            }
+            // Output cleanup may have copied this creation into several blocks.
+            if seen.as_view()[step.x] { continue }
+            with bit := seen.at(step.x) { bit = true }
             serial = serial + 1usize
             name := str.String.from(self.Funcs.get(parent).name.as_view())
             name.push_str("$closure")
             name.push_u64(u64(serial))
             with fn := self.Funcs.at(step.x) { fn.name = name }
-            self.name_children(step.x, serial)
+            self.name_children(step.x, serial, seen, queue)
         }
     }
 }

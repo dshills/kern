@@ -506,17 +506,25 @@ impl Typing {
         }
     }
     func describe_list(view self, list: usize, o: edit[str.String]) {
+        self.describe_items(list, o, false)
+    }
+    func describe_items(view self, list: usize, o: edit[str.String], symbol: bool) {
         p := list
         while p != 0usize {
             link := self.shape(p)
             if link.key == 3usize { o.push_str("own ") }
             if link.key == 4usize { o.push_str("out ") }
-            self.describe(link.a, o)
+            self.describe_type(link.a, o, symbol)
             p = link.b
             if p != 0usize { o.push_str(", ") }
         }
     }
     func describe(view self, id: usize, o: edit[str.String]) {
+        self.describe_type(id, o, false)
+    }
+    // Source symbols omit an empty result, even inside another type.
+    // The type inspector spells that same result explicitly as ().
+    func describe_type(view self, id: usize, o: edit[str.String], symbol: bool) {
         if id <= UNIT {
             primitive_text(id, o)
             return
@@ -526,7 +534,7 @@ impl Typing {
             self.type_label(t.key, o)
             if t.a != 0usize {
                 o.push_str("[")
-                self.describe_list(t.a, o)
+                self.describe_items(t.a, o, symbol)
                 o.push_str("]")
             }
         } else if t.tag == FUNCTION || t.tag == TUPLE {
@@ -534,26 +542,26 @@ impl Typing {
                 if t.key == 0usize { o.push_str("func") } else { o.push_str("closure") }
             }
             o.push_str("(")
-            self.describe_list(t.a, o)
+            self.describe_items(t.a, o, symbol)
             o.push_str(")")
-            if t.tag == FUNCTION {
+            if t.tag == FUNCTION && (!symbol || t.b != UNIT) {
                 o.push_str(" -> ")
-                self.describe(t.b, o)
+                self.describe_type(t.b, o, symbol)
             }
         } else if t.tag == ARRAY || t.tag == SLICE {
             o.push_str("[")
             if t.tag == ARRAY { o.push_u64(u64(t.key)) }
             o.push_str("]")
-            self.describe(t.a, o)
+            self.describe_type(t.a, o, symbol)
         } else {
             if t.tag == PTR { o.push_str("RawPtr") }
             if t.tag == VIEW { o.push_str("view") }
             if t.tag == EDIT { o.push_str("edit") }
             if t.tag != PTR && self.shape(t.a).tag == SLICE {
-                self.describe(t.a, o)
+                self.describe_type(t.a, o, symbol)
             } else {
                 o.push_str("[")
-                self.describe(t.a, o)
+                self.describe_type(t.a, o, symbol)
                 o.push_str("]")
             }
         }

@@ -222,25 +222,14 @@ func (cs *CallStructure) declAt(file string, at int) *reachDecl {
 	return nil
 }
 
-// attach gives every user function of the plain module its declaration:
-// by the file and position it was lowered from, and for a destructor by
-// the type it destroys (the lowering gives a destructor its type's
-// position, not its own).
+// attach finds the declaration containing each function's source position.
+// A destructor's position belongs to the impl that supplies its body.
 func (cs *CallStructure) attach() {
 	for _, f := range cs.mod.Funcs {
 		if f.Library || f.Intrinsic || len(f.Blocks) == 0 {
 			continue // no extent: the library's, the runtime's, an imported foreign function
 		}
-		var d *reachDecl
-		if isDestructorName(f.Name) {
-			if len(f.Params) == 1 {
-				if n, ok := f.Params[0].Type.(*resolve.Named); ok && n.Decl.Destructor != nil && !n.Decl.Std {
-					d = cs.declAt(n.Decl.DestructorFile, n.Decl.Destructor.Start)
-				}
-			}
-		} else {
-			d = cs.declAt(f.File, f.Pos.Start)
-		}
+		d := cs.declAt(f.File, f.Pos.Start)
 		if d == nil {
 			continue // made by the compiler: a destructor no source declares
 		}
@@ -250,8 +239,6 @@ func (cs *CallStructure) attach() {
 		}
 	}
 }
-
-func isDestructorName(name string) bool { return strings.HasSuffix(name, ".destructor") }
 
 // edgesOf reads the edges of one function with a body.
 // Pass a creation index for the cost gate's signature-based expansion.

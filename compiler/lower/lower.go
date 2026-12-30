@@ -300,8 +300,22 @@ func (l *lowerer) requestDestructor(n *resolve.Named, file string) string {
 	l.parent[name] = l.cur
 	l.dtorType[name] = n
 	l.mod.Add(f)
+	if !hasKernDestructor(n, l.prog.Main.Name) {
+		f.Intrinsic = true
+		return name
+	}
+	// The impl can live in a different file from the type. Keep the
+	// declaration span and source file together, including at the cutoff.
+	f.Pos = n.Decl.Destructor.Pos
 	switch {
-	case n.Decl.Destructor != nil && hasKernDestructor(n, l.prog.Main.Name) && l.expanding(n):
+	case n.Decl.Std:
+		file = "std/" + n.Decl.Module + ".kern"
+		f.Library = true
+	case n.Decl.DestructorFile != "":
+		file = n.Decl.DestructorFile
+	}
+	f.File = file
+	if l.expanding(n) {
 		// an expanding recursive instantiation (A[T] whose destructor
 		// reaches A[Option[T]], and so on): the chain is cut after
 		// maxExpansion growing steps, as marker derivation cuts it. The
@@ -310,22 +324,11 @@ func (l *lowerer) requestDestructor(n *resolve.Named, file string) string {
 		// This cutoff depends on the request chain. A different root
 		// may need a real body here, so this module cannot be replayed.
 		f.Instance = nil
-		f.Entry = &ir.Block{Name: "entry", Instrs: []ir.Instr{&ir.Trap{Kind: "unreachable", Pos: n.Decl.Pos}}, Term: &ir.Unreachable{}}
+		f.Entry = &ir.Block{Name: "entry", Instrs: []ir.Instr{&ir.Trap{Kind: "unreachable", Pos: f.Pos}}, Term: &ir.Unreachable{}}
 		f.Blocks = []*ir.Block{f.Entry}
 		f.Locals = []*ir.Local{f.Params[0]}
-	case n.Decl.Destructor != nil && hasKernDestructor(n, l.prog.Main.Name):
-		switch {
-		case n.Decl.Std:
-			file = "std/" + n.Decl.Module + ".kern"
-			f.File = file
-			f.Library = true
-		case n.Decl.DestructorFile != "":
-			file = n.Decl.DestructorFile
-			f.File = file
-		}
+	} else {
 		l.queue = append(l.queue, &pending{name: name, subst: subst, file: file, dtor: n})
-	default:
-		f.Intrinsic = true
 	}
 	return name
 }

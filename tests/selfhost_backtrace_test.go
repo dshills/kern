@@ -8,7 +8,114 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/dshills/kern/compiler/backend/native"
+	"github.com/dshills/kern/compiler/source"
 )
+
+// Compare the complete frames against independent source expectations.
+// A shared wrong line or symbol must fail even if all engines agree.
+func TestSelfhostBacktraceSymbols(t *testing.T) {
+	t.Setenv("KERN_BACKTRACE", "")
+	for _, tc := range []struct {
+		name, main, path, other string
+		want                    string
+	}{
+		{"generic callback", `module app
+func inner[T: Copy](k: T) -> u64 { trap(); return 4u64 }
+func via(f: func(u32) -> u64) -> u64 { return f(0u32) }
+func main() { print_u64(via(inner[u32])) }
+`, "", "", "app.inner[T=u32]@app.kern:2 app.via@app.kern:3 app.main@app.kern:4"},
+		{"function type argument", `module app
+func inner[T: Copy](v: T) { trap() }
+func noop() {}
+func main() { inner[func()](noop) }
+`, "", "", "app.inner[T=func()]@app.kern:2 app.main@app.kern:4"},
+		{"method", `module app
+struct V { x: u64 }
+impl V {
+    func touch(view self) { trap() }
+}
+func main() { v := V { x: 1u64 }; v.touch() }
+`, "", "", "V.touch@app.kern:4 app.main@app.kern:6"},
+		{"specialized method", `module app
+struct Boxed[T: Copy] { x: T }
+impl[T: Copy] Boxed[T] {
+    func mark[U: Copy](view self, y: U) { trap() }
+}
+func main() { v := Boxed[u32] { x: 1u32 }; v.mark(4u8) }
+`, "", "", "Boxed.mark[T=u32,U=u8]@app.kern:4 app.main@app.kern:6"},
+		{"nested closures", `module app
+func via(f: closure(u64) -> u64) -> u64 { return f(1u64) }
+func main() {
+    var a: [1]u64 = zero()
+    print_u64(via(|i| via(|j| a[usize(i+j)])))
+}
+`, "", "", "app.main$closure1$closure2@app.kern:5 app.via@app.kern:2 app.main$closure1@app.kern:5 app.via@app.kern:2 app.main@app.kern:3"},
+		{"destructor in another file", `module app
+struct V nocopy { x: u64 }
+func main() { v := V { x: 1u64 } }
+`, "cleanup.kern", `module app
+
+impl V {
+    destructor(edit self) { trap() }
+}
+`, "V.destructor@cleanup.kern:4 app.main@app.kern:3"},
+		{"generic destructor", `module app
+struct Pair[T: Copy] nocopy { x: T }
+impl[T: Copy] Pair[T] { destructor(edit self) { trap() } }
+func main() { v := Pair[u8] { x: 1u8 } }
+`, "", "", "Pair[u8].destructor@app.kern:3 app.main@app.kern:4"},
+		{"unused imported closure and duplicate type", `module app
+import "lib"
+struct Cell { x: u8 }
+func main() { lib.Fail() }
+`, "lib/other.kern", `module lib
+struct Cell { x: u8 }
+func via(f: closure(u64) -> u64) -> u64 { return f(1u64) }
+func unused() -> u64 { return via(|i| i) }
+impl Cell {
+    func stop(view self) {
+        var a: [1]u64 = zero()
+        print_u64(via(|i| a[usize(i)]))
+    }
+}
+func Fail() { v := Cell { x: 1u8 }; v.stop() }
+`, "lib.Cell.stop$closure1@lib/other.kern:8 lib.via@lib/other.kern:3 lib.Cell.stop@lib/other.kern:6 lib.Fail@lib/other.kern:11 app.main@app.kern:4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, write, _ := selfhostJSONProject(t)
+			files := []*source.File{{Name: "app.kern", Bytes: []byte(tc.main)}}
+			if tc.path != "" {
+				if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(tc.path)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				files = append(files, &source.File{Name: tc.path, Bytes: []byte(tc.other)})
+			}
+			args := []string{"run", "--opt=debug", "--trim-paths", "--backtrace"}
+			for _, f := range files {
+				write(f.Name, string(f.Bytes))
+				if filepath.Dir(f.Name) == "." {
+					args = append(args, f.Name)
+				}
+			}
+			check := func(engine, output string) {
+				t.Helper()
+				rec, _ := parseBacktrace(t, output)
+				var frames []string
+				for _, frame := range rec.Backtrace.Frames {
+					frames = append(frames, fmt.Sprintf("%s@%s:%d", frame.Function, frame.File, frame.Line))
+				}
+				if got := strings.Join(frames, " "); got != tc.want || rec.Backtrace.Truncated {
+					t.Errorf("%s frames %q, want %q", engine, got, tc.want)
+				}
+			}
+			check("interpreter", interpTrap(t, files, "debug", true))
+			check("Go native", nativeTrap(t, files, native.Options{Backtrace: true}))
+			check("Kern native", string(sourceCommand(t, dir, nil, 134, args...)))
+		})
+	}
+}
 
 // RE2: the executable must supply the hosted runtime with names and
 // declaration locations, including functions compiled in another object.
