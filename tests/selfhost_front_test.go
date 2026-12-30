@@ -22,12 +22,17 @@ import (
 // interface. KERN_FRONT lets the bootstrap verify the exact published binary.
 func frontBinary(t *testing.T) string {
 	t.Helper()
+	return frontBinaryAt(t, "release")
+}
+
+func frontBinaryAt(t *testing.T, level string) string {
+	t.Helper()
 	bin := os.Getenv("KERN_FRONT")
 	if bin == "" {
 		if !native.Available() {
 			t.Skip("clang not available")
 		}
-		bin = selfhostBin(t, filepath.Join("..", "selfhost"))
+		bin = selfhostBinAt(t, filepath.Join("..", "selfhost"), level)
 	}
 	path, err := filepath.Abs(bin)
 	if err != nil {

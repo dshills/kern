@@ -54,8 +54,10 @@ func nativeDev(t *testing.T, dir string, args ...string) func(string) devReply {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Only the debug runtime emits the allocation report checked at EOF.
+	bin := frontBinaryAt(t, "debug")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	cmd := exec.CommandContext(ctx, frontBinary(t), append([]string{"dev"}, args...)...)
+	cmd := exec.CommandContext(ctx, bin, append([]string{"dev"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "KERN_ROOT="+root, "TMPDIR="+dir, "KERN_ALLOC_REPORT=1")
 	input, err := cmd.StdinPipe()

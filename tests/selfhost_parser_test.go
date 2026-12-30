@@ -168,12 +168,17 @@ func TestSelfhostParser(t *testing.T) {
 // selfhostBin builds a Kern front-end project natively at release.
 func selfhostBin(t *testing.T, dir string) string {
 	t.Helper()
+	return selfhostBinAt(t, dir, "release")
+}
+
+func selfhostBinAt(t *testing.T, dir, level string) string {
+	t.Helper()
 	pr := project.Load(dir, []string{"main.kern"})
 	if len(pr.Diags) > 0 {
 		t.Fatalf("project: %s", pr.Diags[0].Message)
 	}
 	bin := filepath.Join(t.TempDir(), "selfhost_parser")
-	if ds, err := native.Build(pr.Files, bin, native.Options{Opt: "release"}); err != nil || len(ds) > 0 {
+	if ds, err := native.Build(pr.Files, bin, native.Options{Opt: level}); err != nil || len(ds) > 0 {
 		t.Fatalf("build: %v %v", err, ds)
 	}
 	return bin
