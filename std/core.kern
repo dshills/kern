@@ -1997,7 +1997,9 @@ impl Condvar {
 }
 unsafe assert Interior for Condvar
 
-struct Atomic[T] { inner: T }
+// A cell has one owner. Share access through views and keep its storage
+// private so ordinary field reads and writes cannot bypass the atomic API.
+struct Atomic[T] nocopy { inner: T }
 impl Atomic[T] {
     func new(v: T) -> Atomic[T]
     func load(view self, ord: Ordering) -> T

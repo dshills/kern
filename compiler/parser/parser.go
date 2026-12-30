@@ -556,6 +556,9 @@ func (p *parser) parseRet() []ast.TypeExpr {
 func (p *parser) parseExtern() ast.Decl {
 	t := p.expect(lexer.KwExtern)
 	abi := p.expect(lexer.String)
+	if abi.Text != "C" {
+		p.errorf(abi, `expected "C" as the extern ABI`)
+	}
 	p.expect(lexer.KwFunc)
 	d := &ast.FuncDecl{Pos: tokPos(t), Extern: abi.Text}
 	fn := p.expect(lexer.Ident)

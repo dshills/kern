@@ -1,7 +1,7 @@
 # Self-hosted compiler correctness review
 
-This is the implementation record. The [final compiler review](../../selfhost/PLAN.md#full-compiler-review-after-implementation)
-is still pending. Full coverage of `tests/run` leaves open questions about
+The [final compiler review](../../selfhost/PLAN.md#full-compiler-review-after-implementation)
+is in progress. Full coverage of `tests/run` leaves open questions about
 other targets, optimization, incremental builds and the shipping CLI.
 
 This review followed source programs through parsing, module loading, name
@@ -9,6 +9,29 @@ resolution, type and ownership checks, specialization, IR validation, LLVM
 emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
+
+## Front-end review of atomics and external declarations
+
+The review reproduced these failures on `590186f`.
+
+| Severity | Failure | Regression |
+| --- | --- | --- |
+| High | The Kern checker derived `Copy` for an atomic cell and allowed a read after transfer. The same error affected enclosing records, generic constraints and C parameters. | [Ownership tests](../../tests/selfhost_atomic_ownership_test.go) check implicit moves, borrowed cells, generic records imported from a second module and transfer by `own`. |
+| High | Both front ends accepted ordinary field access to `Atomic.inner`. The Kern emitter failed IR validation on the resulting program. | The shared prelude declares the cell `nocopy`, which also makes its storage private. Reads, writes and struct literals now report `NAME_PRIVATE` at the source expression. |
+| Medium | Unknown ABI strings silently selected the C convention. An empty string could lose the external declaration in Go. Only Kern rejected multiple C results. | [External declaration tests](../../tests/selfhost_ffi_test.go) check the quoted ABI span, an escaped spelling of C, and the full declaration span for multiple results. |
+
+On macOS arm64 and Linux x86-64, 5,081 parser inputs included 4,032
+mutations and covered all 20 diagnostic forms. A separate matrix covered
+11 atomic element types and 12 valid and invalid uses in each mode.
+All 264 checks on each host matched the expected acceptance or diagnostic
+code. The two compilers agreed on byte ranges. Rejected builds in the
+focused tests produced neither LLVM nor an executable.
+
+Each native `dev --stdio --affected` session processed eight revisions
+and 23 actions per mode. These included a move error, private storage
+access, invalid ABI names and a repaired program with changed output.
+Diagnostics matched fresh checks on both hosts, and the repaired
+program printed the new value.
 
 ## Review of literals, ownership and declarations
 

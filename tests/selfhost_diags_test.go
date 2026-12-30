@@ -34,6 +34,7 @@ var diagForms = []struct{ name, re string }{
 	{"module-qualified type name", `^expected a module-qualified type name before '\{'$`},
 	{"type name before brace", `^expected type name before '\{'$`},
 	{"expected type argument", `^expected type argument$`},
+	{"extern ABI", `^expected "C" as the extern ABI$`},
 	{"invalid float literal", `^invalid float literal$`},
 	{"truncate primitive", `^truncate requires a primitive integer type$`},
 	{"expected expression", `^expected expression, found `},
@@ -72,6 +73,9 @@ func goLines(name string, src []byte, bodyless bool) (string, []string) {
 
 // diagCases reach the message forms the mutants rarely do.
 var diagCases = map[string]string{
+	"empty extern ABI":        "module m\nextern \"\" func f()\n",
+	"unknown extern ABI":      "module m\nextern \"other\" func f() {}\n",
+	"escaped extern ABI":      "module m\nextern \"\\x43\" func f()\n",
 	"interface name expected": "module m\nimpl () for T { }\n",
 	"contract keyword":        "module m\ncontract { foo \"x\" }\nfunc f() { }\n",
 	"type argument int":       "module m\nfunc f() { x := A[1] { } }\n",

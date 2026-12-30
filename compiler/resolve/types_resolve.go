@@ -605,6 +605,10 @@ func (r *resolver) checkFFI(file string, fd *FuncDecl) {
 			r.errorf("FFI_UNSUPPORTED_TYPE", file, p.Pos, "parameter %s has a type not permitted in extern \"C\"", p.Name)
 		}
 	}
+	if len(fd.Ret) > 1 {
+		r.errorf("FFI_UNSUPPORTED_TYPE", file, fd.Pos, `extern "C" functions cannot return multiple values`)
+		return
+	}
 	for _, rt := range fd.Ret {
 		if !ffiType(rt) {
 			r.errorf("FFI_UNSUPPORTED_TYPE", file, fd.Pos, "return type %s is not permitted in extern \"C\"", rt)

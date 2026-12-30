@@ -30,6 +30,7 @@ impl_item     = func_decl | destructor_decl ;
 destructor_decl = "destructor" "(" "edit" "self" ")" block ;
 const_decl    = "const" ident ":" type "=" expr newline ;
 extern_decl   = "extern" string_lit "func" ident "(" [ params ] ")" [ "->" type ] ( newline | block ) ;
+                                                  (* the decoded ABI string must be "C" *)
                                                   (* with a block: an exported function under its C symbol *)
 tls_decl      = "thread_local" ident ":" type "=" expr newline ;   (* Copy type; literal or zero() *)
 

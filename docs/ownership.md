@@ -427,6 +427,11 @@ func f(cv: view[Condvar], c: edit[Cell]) {
 ```
 
 ### Rule 5.5.5 — Atomics
+`Atomic[T]` is move-only. Construct a cell with `Atomic[T].new(value)`
+and use its methods to access the private storage. Passing a cell through
+`view[Atomic[T]]` lets another function perform atomic operations without
+taking ownership. Records that contain a cell are also move-only.
+
 `Atomic[T]` for `T` in `u8 u16 u32 u64 usize i8 i16 i32 i64 isize bool` is an `Interior` type. Every ordering argument is a compile-time constant of `Ordering { relaxed, acquire, release, acq_rel, seq_cst }`: `load(view self, ord)` with `ord` in `relaxed | acquire | seq_cst`; `store(view self, v, ord)` with `ord` in `relaxed | release | seq_cst`; `swap`, `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, `fetch_xor` (integer `T` only, wrapping) accept every ordering; `compare_exchange` (strong) and `compare_exchange_weak` `(view self, expected, desired, success, failure) -> Result[T, T]` permit `failure` orderings of `relaxed` for `success = relaxed`; `relaxed, acquire` for `acquire`; `relaxed` for `release`; `relaxed, acquire` for `acq_rel`; `relaxed, acquire, seq_cst` for `seq_cst`; `fence(ord)` with `ord` in `acquire | release | acq_rel | seq_cst`. Any other ordering argument is an error. The memory model is the ISO C++ 2020 memory model. Volatile MMIO is a separate unsafe operation and is never conflated with atomics.
 Diagnostics: `ATOMIC_INVALID_ORDERING`
 Accepted:
@@ -596,6 +601,9 @@ compiler's trap notification. A trap ends the instance without unwinding.
 Diagnostics: `WASM_ENTRY`, `WASM_SYMBOL`, `WASM_ABI`, `WASM_UNAVAILABLE`
 
 ### Rule 7.2 — FFI: C ABI subset
+The ABI string must decode to `"C"`. An external function has at most
+one result. To return several fields together, use a C-compatible record.
+
 A function declared `extern "C"` (exported or imported) uses the target's C calling convention and an unmangled symbol equal to its name. Its parameter and return types must be integer types, `f32`, `f64`, `bool`, raw pointers, or `Copy` structs whose fields are recursively of these types (laid out per Rule 4.1.5); any other type, including `own`/`view`/`edit`/`out` parameters, slices, unions and generics, is an error. Variadic functions are not supported. Calling an imported `extern "C"` function is an unsafe operation (Rule 6.4), and so is using one as a function value (naming it anywhere but as the callee of a call, for example as an argument or as the function of a spawned thread): whoever holds the value calls it with no `unsafe` of its own, so the function that makes the value takes the obligation for every later call in its contract block. Exporting one is safe, and a trap inside it terminates per §6. The interpreter has no bridge to C: there a call that reaches an imported function, by name, through a function value or as the function of a spawned thread, traps with kind `explicit` at that call, as inline assembly does (Rule 6.7), and an exported function runs as any other.
 Diagnostics: `FFI_UNSUPPORTED_TYPE`
 Accepted:

@@ -194,3 +194,24 @@ int main(void) {
 	write("caller.c", c.String()+body.String()+"return 0;\n}\n")
 	runCRecordLibrary(t, dir, write, run)
 }
+
+func TestSelfhostExternDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name, decl, token string
+		code              diag.Code
+	}{
+		{"empty ABI", `extern "" func f()`, `""`, "SYNTAX"},
+		{"unknown ABI", `extern "Rust" func f() {}`, `"Rust"`, "SYNTAX"},
+		{"extra byte", `extern "C\0" func f()`, `"C\0"`, "SYNTAX"},
+		{"multiple results", `extern "C" func f() -> (u64, u32)`, `extern "C" func f() -> (u64, u32)`, "FFI_UNSUPPORTED_TYPE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "module demo\nimport \"lib\"\n" + tc.decl + "\nfunc main() {}\n"
+			start := strings.Index(src, tc.token)
+			checkPlaceRejection(t, "module lib\n", src, tc.code, diag.Span{Start: start, End: start + len(tc.token)})
+		})
+	}
+	checkFlowFindings(t, `module demo
+extern "\x43" func f() -> u64 { return 42u64 }
+`, nil)
+}

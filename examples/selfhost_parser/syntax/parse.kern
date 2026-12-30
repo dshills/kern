@@ -4,6 +4,7 @@
 // panic is the failed flag: once set, ck() reports EOF, every loop over a
 // list ends (more() is false) and every parse function returns.
 module syntax
+import "std/str"
 
 // es..ee and emsg are the first failure's token span and message, as the
 // Go parser's errorf reports it (specs/selfhost-diags).
@@ -714,6 +715,11 @@ impl P {
     func parse_extern(edit self) -> usize {
         t := self.expect(KW_EXTERN)
         abi := self.expect(STR)
+        if !self.failed {
+            name := str.String.new()
+            string_value(self.src.as_view(), abi.s, abi.e, name, false)
+            if !name.equals("C") { self.fail_text(abi, "expected \"C\" as the extern ABI") }
+        }
         f := self.expect(KW_FUNC)
         n := self.expect(IDENT)
         d := self.mk(N_FUNC, n.s, n.e)

@@ -34,7 +34,7 @@ Both properties are tested on every fixture under `tests/` and `examples/`.
 
 - `module` and each `import` occupy one line each, in source order.
 - Declarations appear in source order with their blank-line separation (at
-  most one) preserved. `view struct`, `nocopy`, `extern "abi" func`,
+  most one) preserved. `view struct`, `nocopy`, `extern "C" func`,
   `unsafe assert M for T`, `const`, `impl [TP] Iface for T` and
   `impl [TP] T` are printed exactly in the grammar's keyword order.
 - Type parameters print as `[T, U: Copy + Send]`: no space inside the
