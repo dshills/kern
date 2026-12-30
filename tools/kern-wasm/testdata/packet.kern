@@ -1,0 +1,23 @@
+module packet_parser
+
+contract { requires "p points to n initialized bytes in module memory, unchanged during the call" }
+func read_packet(p: RawPtr[u8], n: u32) -> i64 {
+    unsafe {
+        with packet := ptr_view_seq(p, usize(n)) {
+            match handle(packet) {
+                Ok(sum) => { return i64(sum) }
+                Err(e) => {
+                    match e {
+                        Short => { return -1i64 }
+                        BadLength => { return -2i64 }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The host must meet read_packet's contract.
+extern "C" func packet_sum(p: RawPtr[u8], n: u32) -> i64 {
+    return read_packet(p, n)
+}

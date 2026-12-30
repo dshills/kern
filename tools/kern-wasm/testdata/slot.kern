@@ -1,0 +1,10 @@
+module slot
+struct Slot { p: RawPtr[u8]; tag: u32 }
+extern "C" func reported() -> u64 { return u64(size_of[Slot]()) }
+contract { requires "p points at 16 writable bytes aligned to 8" }
+func save(p: RawPtr[u8]) {
+    unsafe {
+        ptr_store(ptr_cast[Slot, u8](p), Slot { p: p, tag: 42u32 })
+    }
+}
+extern "C" func store_slot(p: RawPtr[u8]) { save(p) }

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kern · WebAssembly packet parser</title>
+<style>
+  * { box-sizing:border-box }
+  body { margin:0; background:#f6f5ef; color:#182c31; font:16px/1.55 system-ui,sans-serif }
+  main { width:min(680px,90%); margin:8vh auto }
+  header,footer { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap }
+  header,footer,label { font:600 13px/1.5 ui-monospace,monospace; color:#306558 }
+  h1 { font-size:clamp(32px,6vw,52px); line-height:1.1; letter-spacing:-.05em; margin:30px 0 12px }
+  p { margin:0 0 28px; color:#46595c; max-width:62ch }
+  textarea { display:block; width:100%; font:18px/1.5 ui-monospace,monospace; padding:14px; margin:6px 0 12px; border:1px solid #a3b4ac; border-radius:6px; resize:vertical }
+  button { font:inherit; font-size:14px; padding:6px 12px; border-radius:20px; border:1px solid #a3b4ac; background:transparent; cursor:pointer; color:inherit; margin:0 4px 6px 0 }
+  button:hover,button:focus-visible { background:#daebdf }
+  section { background:#183a37; color:#e9f6ef; border-radius:8px; padding:20px 24px; margin:24px 0 14px }
+  output { display:block; font:600 clamp(24px,5vw,38px)/1.4 ui-monospace,monospace; color:#c0f49e; overflow-wrap:anywhere }
+  small { color:#c2d4cc }
+</style>
+<main>
+  <header><span>KERN / WEBASSEMBLY</span><span id="status">Loading module…</span></header>
+  <h1>Packet parser</h1>
+  <p>Change the hex bytes to send a packet to Kern. The first six bytes give the source, destination and payload length. Kern adds up the declared payload and ignores trailing bytes.</p>
+  <label for="hex">PACKET IN HEX</label>
+  <textarea id="hex" rows="2" spellcheck="false" maxlength="4096">00 01  00 02  00 03  0A 14 0C</textarea>
+  <button data-hex="00 01  00 02  00 03  0A 14 0C">Valid packet</button>
+  <button data-hex="00 01  00 02">Short header</button>
+  <button data-hex="00 01  00 02  00 04  0A 14 0C">Truncated payload</button>
+  <section aria-live="polite"><small>packet_sum(pointer, length)</small><output id="result">—</output><span id="detail"></span></section>
+  <footer><span>examples/packet_parser/parser.kern</span><span>wasm64</span></footer>
+</main>
+<script>
+const hex = document.getElementById('hex');
+const result = document.getElementById('result');
+const detail = document.getElementById('detail');
+const statusLine = document.getElementById('status');
+try {
+  const bytes = Uint8Array.from(atob('WASM_BASE64'), c => c.charCodeAt(0));
+  const mod = new WebAssembly.Module(bytes);
+  const {memory, packet_sum} = new WebAssembly.Instance(mod, {env: {
+    kern_trap(kind, start, end) { throw Error(`Kern trap ${kind} at bytes ${start}..${end}`); }
+  }}).exports;
+  const base = memory.buffer.byteLength;
+  memory.grow(1n);
+  const buf = new Uint8Array(memory.buffer, base);
+  statusLine.textContent = `Ready · ${bytes.length} bytes`;
+  function parse() {
+    const text = hex.value.replace(/\s/g, '');
+    if (!/^(?:[0-9a-f]{2})*$/i.test(text)) {
+      result.textContent = 'Incomplete hex input';
+      detail.textContent = 'Use two hex digits per byte.';
+      return;
+    }
+    const n = text.length / 2;
+    for (let i=0; i<n; i++) buf[i] = parseInt(text.slice(i*2, i*2+2), 16);
+    try {
+      const sum = packet_sum(BigInt(base), n);
+      result.textContent = sum === -1n ? 'Short header' : sum === -2n ? 'Truncated payload' : `Payload sum = ${sum}`;
+      detail.textContent = `${n} bytes received · returned ${sum}`;
+    } catch (err) {
+      result.textContent = 'Module trapped';
+      detail.textContent = err.message;
+    }
+  }
+  hex.oninput = parse;
+  for (const button of document.querySelectorAll('button')) {
+    button.onclick = () => { hex.value = button.dataset.hex; parse(); };
+  }
+  parse();
+} catch (err) {
+  statusLine.textContent = 'Could not start';
+  result.textContent = 'Requires WebAssembly Memory64';
+  detail.textContent = err.message;
+}
+</script>
+</html>
