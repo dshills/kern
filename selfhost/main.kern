@@ -59,7 +59,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         if !build { message.push_str(" [-- ARGS...]") }
         message.push_str("\nUse --c-source=FILE.c to link C code, --stack-bytes=N for stack size,\n")
         message.push_str("and --trim-paths to remove the project path from trap records.\n")
-        if build { message.push_str("Use --cache=DIR to reuse LLVM objects in a private directory across builds.\n") }
+        if build { message.push_str("Use --cache=DIR to reuse LLVM and runtime objects in a private directory across builds.\n") }
     } else if str.equal(cmd, "version") {
         message.push_str(" [--human]\n")
     } else if str.equal(cmd, "format") {

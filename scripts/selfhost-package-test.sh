@@ -50,6 +50,14 @@ grep -Fq -- '--stdio' "$tmp/help"
 bin/kern dev --help | cmp - "$tmp/help"
 scripts/selfhost-build.sh -o "$tmp/app" examples/selfhost_ir/main.kern
 "$tmp/app" | cmp - <(printf 'sum = 50\n')
+for pass in cold warm; do
+    KERN_NO_RUNTIME_CACHE='' bin/kern build --cache="$tmp/object cache" --tests \
+        -o "$tmp/$pass" examples/testing/app.kern
+    "$tmp/$pass" > "$tmp/$pass.out"
+    test "$(grep -c '^PASS ' "$tmp/$pass.out")" = 4
+done
+cmp "$tmp/cold.out" "$tmp/warm.out"
+test "$(find "$tmp/object cache/kern-runtime-v1" -name '*.obj' | wc -l)" -eq 2
 bin/kern check selfhost/main.kern > "$tmp/check"
 grep -Fq '"ok":true' "$tmp/check"
 bin/kern version > "$tmp/version"

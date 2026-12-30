@@ -408,12 +408,22 @@ func link_native(cfg: view[Driver], release: bool, input: view[]u8, binary: view
     return link_runtime(cfg, cc, binary)
 }
 
+impl Driver {
+    func support_count(view self) -> usize {
+        if self.emit == EMIT_TESTS { return 2usize }
+        return 1usize
+    }
+
+    func support_source(view self, i: usize) -> Vec[u8] {
+        if i == 0usize { return io.join(self.home.as_view(), "runtime/hosted/src/kern_rt.c") }
+        return io.join(self.home.as_view(), "selfhost/test_runner.c")
+    }
+}
+
 func link_runtime(cfg: view[Driver], cc: edit[process.Command], binary: view[]u8) -> Result[i32, io.IoErr] {
-    runtime := io.join(cfg.home.as_view(), "runtime/hosted/src/kern_rt.c")
-    cc.arg(runtime.as_view())
-    if cfg.emit == EMIT_TESTS {
-        helper := io.join(cfg.home.as_view(), "selfhost/test_runner.c")
-        cc.arg(helper.as_view())
+    for i in 0usize..cfg.support_count() {
+        src := cfg.support_source(i)
+        cc.arg(src.as_view())
     }
     return finish_link(cfg, cc, binary)
 }

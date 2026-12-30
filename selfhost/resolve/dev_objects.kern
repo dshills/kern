@@ -48,9 +48,7 @@ impl DevObjects {
                 cc := native_command(cfg, next.release)
                 cc.arg("-c")
                 if i < next.support {
-                    name := str.String.from("runtime/hosted/src/kern_rt.c")
-                    if i == 1usize { name = str.String.from("selfhost/test_runner.c") }
-                    src := io.join(cfg.home.as_view(), name.as_view())
+                    src := cfg.support_source(i)
                     cc.arg(src.as_view())
                 } else {
                     io.write_file(input, next.units.get(i - next.support).as_view())?
@@ -85,8 +83,7 @@ impl DevSession {
         next := empty_objects()
         next.runtime = str.String.from(self.runtime.as_view())
         next.release = c.graph.release
-        next.support = 1usize
-        if cfg.emit == EMIT_TESTS { next.support = 2usize }
+        next.support = cfg.support_count()
         next.units = take(units)
         paths := Vec[str.String].new()
         for i in 0usize..(next.support + next.units.len()) {

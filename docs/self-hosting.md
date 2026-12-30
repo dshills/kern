@@ -124,8 +124,10 @@ Use a private directory you trust. For example, run this command twice.
 ```
 
 Both builds check the source and link the executable. The second can skip
-compiling unchanged LLVM units. For continuous edits, `kern dev` also
-keeps the working executable in memory.
+compiling unchanged LLVM units and the C runtime. Kern preprocesses the
+runtime on every build so edits to included headers take effect. Set
+`KERN_NO_RUNTIME_CACHE=1` to disable only the C cache. For continuous
+edits, `kern dev` also keeps the working executable in memory.
 
 **Watch a generic turn into concrete code.** The
 [buffer example](../examples/selfhost_slices/main.kern) borrows a mutable

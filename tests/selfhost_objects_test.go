@@ -205,8 +205,8 @@ func test_bounds(){ print_u64(values[usize(answer())]) }
 	dev("build", true, 1, 0, 1)
 }
 
-func TestSelfhostDevObjectsRuntime(t *testing.T) {
-	dir, write, _ := selfhostJSONProject(t)
+func privateRuntime(t *testing.T, dir string, write func(string, string)) (string, string, string) {
+	t.Helper()
 	root := filepath.Join(dir, "private")
 	runtime := filepath.Join(root, "runtime", "hosted", "src")
 	if err := os.MkdirAll(runtime, 0700); err != nil {
@@ -227,10 +227,16 @@ func TestSelfhostDevObjectsRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return root, std, string(helper)
+}
+
+func TestSelfhostDevObjectsRuntime(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	root, std, helper := privateRuntime(t, dir, write)
 	write("a_test.kern", "module app\nfunc test_a() {}\nfunc test_b() {}\nfunc test_c() {}\n")
 	dev := objectSession(t, dir, "--root", root, "--std", std, "a_test.kern")
 	dev("test", true, 1, 0, 0)
-	write("private/selfhost/test_runner.c", string(helper)+"\n")
+	write("private/selfhost/test_runner.c", helper+"\n")
 	dev("test", true, 1, 1, 0)
 	// An edit during the final clang invocation must invalidate the
 	// candidate and leave the previous generation intact.

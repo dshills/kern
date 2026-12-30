@@ -82,7 +82,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `show-bounds-checks [FILE...]` | Locate bounds, overflow, generation and disjointness checks. Explain proofs and remaining bounds checks. |
 | `emit-ir --json [FILE...]` | Return validated semantic IR in `result.ir`. Plain `emit-ir` retains the bootstrap text format and requires a main function. |
 | `emit-asm [--target=TRIPLE] [--human] [FILE...]` | Return `result.target` and `result.asm`. Use `--human` for assembly text suitable for Clang. |
-| `build [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM objects, save the LLVM passed to Clang or build a test runner. |
+| `build [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
 | `run [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
 | `test [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
 
@@ -113,13 +113,23 @@ emitted bytes, optimization and hook flags, Clang's reported compilation
 job and metadata for the driver, frontend and reported configuration
 files. It checks the object and its entry name together with SHA-256.
 Unrecognized jobs, unavailable cache storage and damaged entries cause
-recompilation. The linker reads a private copy of each object and compiles
-the current runtime on every build. No executable is cached.
+recompilation. The linker reads a private copy of each object and builds
+a fresh executable.
+
+A scoped worker prepares the runtime and, for `--tests`, the C test
+runner while the main thread builds the LLVM objects. Each build runs
+Clang's preprocessor again to pick up header changes, including files
+that were absent on the previous build. A miss compiles the exact
+preprocessed bytes used to select the entry. This keeps an edit made
+after preprocessing from changing the object stored under the old key.
+Set `KERN_NO_RUNTIME_CACHE=1` to compile the C sources directly while
+retaining LLVM object reuse.
 
 Use a trusted private directory. The checksum detects accidental damage.
 Anyone who can write to the cache can supply objects. Entries in
-`DIR/kern-llvm-v1` are separate from the Go driver's cache and remain
-until you clear them. The compiler uses `sha256sum` or `shasum -a 256`.
+`DIR/kern-llvm-v1` and `DIR/kern-runtime-v1` are separate from the Go
+driver's cache and remain until you clear them. The compiler uses
+`sha256sum` or `shasum -a 256`.
 
 Use `--trim-paths` with `build`, `run`, `test`, `emit-asm`, `emit-llvm` or `emit-tests`
 to record source files beneath the working directory as relative paths

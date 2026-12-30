@@ -1,5 +1,5 @@
-// On-disk build cache. Only LLVM compilation is reusable. Always check the
-// whole project and link from private files against the current C runtime.
+// On-disk build cache. Always check the whole project and link from
+// private copies. Cache LLVM and preprocessed C in separate directories.
 module resolve
 import "std/io"
 import "std/process"
@@ -81,7 +81,7 @@ func stamp_job(job: view[]u8, key: edit[str.String]) -> bool {
 
 // Probe once with stable placeholders so temporary names do not spoil hits.
 // Unknown driver formats, unavailable tools and cache I/O errors are misses.
-func object_job(cfg: view[Driver], release: bool, dir: view[]u8) -> str.String {
+func object_job(cfg: view[Driver], release: bool, dir: view[]u8, language: view[]u8) -> str.String {
     key := str.String.new()
     // The driver and cc1 binary can differ on machines with toolchain shims.
     driver := clang_path()
@@ -91,7 +91,7 @@ func object_job(cfg: view[Driver], release: bool, dir: view[]u8) -> str.String {
     cc := native_command(cfg, release)
     cc.arg("-###")
     cc.arg("-x")
-    cc.arg("ir")
+    cc.arg(language)
     cc.arg("-c")
     cc.arg("-")
     cc.arg("-o")
@@ -114,9 +114,9 @@ func object_job(cfg: view[Driver], release: bool, dir: view[]u8) -> str.String {
     return key
 }
 
-func object_entry(dir: view[]u8, job: view[]u8, llvm: view[]u8) -> str.String {
+func object_entry(dir: view[]u8, job: view[]u8, source: view[]u8) -> str.String {
     if len(job) == 0usize { return str.String.new() }
-    match object_digest(job, llvm) {
+    match object_digest(job, source) {
         Err(e) => return str.String.new()
         Ok(name) => {
             name.push_str(".obj")
@@ -152,37 +152,117 @@ func save_object(entry: view[]u8, path: view[]u8, temp: view[]u8) -> Result[(), 
     return publish(temp, entry)
 }
 
-func link_cached(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+// Compile exactly the bytes used to select the entry. The scratch input
+// can be reused to publish the object after Clang has finished reading it.
+func compile_object(cfg: view[Driver], release: bool, language: view[]u8, dir: view[]u8, job: view[]u8,
+                    source: view[]u8, input: view[]u8, path: view[]u8) -> Result[i32, io.IoErr] {
+    entry := object_entry(dir, job, source)
+    if entry.len() != 0usize {
+        match restore_object(entry.as_view(), path) {
+            Ok(hit) => { if hit { return Ok(0i32) } }
+            Err(e) => {}
+        }
+    }
+    io.write_file(input, source)?
+    cc := native_command(cfg, release)
+    cc.arg("-x")
+    cc.arg(language)
+    cc.arg("-c")
+    cc.arg(input)
+    cc.arg("-o")
+    cc.arg(path)
+    code := invoke(cc)?
+    if code == 0i32 && entry.len() != 0usize {
+        match save_object(entry.as_view(), path, input) { Ok(u) => {}; Err(e) => {} }
+    }
+    return Ok(code)
+}
+
+// Preprocess on every build so the compiler observes changed system
+// headers, include search order, predefined macros and __has_include.
+// Preserve diagnostics by using the ordinary C path on warnings or errors.
+func preprocess(cfg: view[Driver], release: bool, src: view[]u8) -> Vec[u8] {
+    cc := native_command(cfg, release)
+    cc.arg("-E")
+    cc.arg(src)
+    match cc.output("") {
+        Ok(result) => {
+            if result.status.success() && result.stderr.len() == 0usize { return take(result.stdout) }
+        }
+        Err(e) => {}
+    }
+    return Vec[u8].new()
+}
+
+func runtime_objects(cfg: view[Driver], release: bool, input: view[]u8,
+                     paths: edit[Vec[str.String]]) -> Result[i32, io.IoErr] {
+    dir := io.join(cfg.cache.as_view(), "kern-runtime-v1")
+    job := object_job(cfg, release, dir.as_view(), "cpp-output")
+    if job.len() == 0usize { return Ok(0i32) }
+    for i in 0usize..cfg.support_count() {
+        src := cfg.support_source(i)
+        source := preprocess(cfg, release, src.as_view())
+        if source.len() == 0usize {
+            paths.push(str.String.from(src.as_view()))
+            continue
+        }
+        path := str.String.from(input)
+        path.push_u64(u64(i))
+        path.push_str(".o")
+        code := compile_object(cfg, release, "cpp-output", dir.as_view(), job.as_view(), source.as_view(), input, path.as_view())?
+        if code != 0i32 { return Ok(code) }
+        paths.push(path)
+    }
+    return Ok(0i32)
+}
+
+func program_objects(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8,
+                     linker: edit[process.Command]) -> Result[i32, io.IoErr] {
     dir := io.join(cfg.cache.as_view(), "kern-llvm-v1")
-    job := object_job(cfg, release, dir.as_view())
-    linker := native_command(cfg, release)
+    job := object_job(cfg, release, dir.as_view(), "ir")
     for i in 0usize..units.len() {
         path := str.String.from(input)
         path.push_u64(u64(i))
         path.push_str(".o")
+        code := compile_object(cfg, release, "ir", dir.as_view(), job.as_view(), units.get(i).as_view(), input, path.as_view())?
+        if code != 0i32 { return Ok(code) }
         linker.arg(path.as_view())
-        with llvm := units.get(i).as_view() {
-            entry := object_entry(dir.as_view(), job.as_view(), llvm)
-            if entry.len() != 0usize {
-                match restore_object(entry.as_view(), path.as_view()) {
-                    Ok(hit) => { if hit { continue } }
-                    Err(e) => {}
-                }
-            }
-            io.write_file(input, llvm)?
-            cc := native_command(cfg, release)
-            cc.arg("-x")
-            cc.arg("ir")
-            cc.arg("-c")
-            cc.arg(input)
-            cc.arg("-o")
-            cc.arg(path.as_view())
-            code := invoke(cc)?
+    }
+    return Ok(0i32)
+}
+
+func runtime_cache_enabled() -> bool {
+    match process.env("KERN_NO_RUNTIME_CACHE") {
+        Some(value) => return value.len() == 0usize
+        None => return true
+    }
+}
+
+func link_cached(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+    linker := native_command(cfg, release)
+    support := Vec[str.String].new()
+    if runtime_cache_enabled() {
+        // Preprocessing and LLVM work use separate scratch files. The scope
+        // joins the worker before cleanup even if an LLVM job fails.
+        c_input := str.String.from(binary)
+        c_input.push_str(".i")
+        with scope := thread.scope() {
+            worker := scope.spawn(runtime_objects, cfg, release, c_input.as_view(), support)
+            code := program_objects(cfg, release, units, input, linker)?
             if code != 0i32 { return Ok(code) }
-            if entry.len() != 0usize {
-                match save_object(entry.as_view(), path.as_view(), input) { Ok(u) => {}; Err(e) => {} }
+            match move worker {
+                Ok(handle) => {
+                    status := handle.get()?
+                    if status != 0i32 { return Ok(status) }
+                }
+                Err(e) => {}
             }
         }
+    } else {
+        code := program_objects(cfg, release, units, input, linker)?
+        if code != 0i32 { return Ok(code) }
     }
-    return link_runtime(cfg, linker, binary)
+    if support.len() == 0usize { return link_runtime(cfg, linker, binary) }
+    for path in support.as_view() { linker.arg(path.as_view()) }
+    return finish_link(cfg, linker, binary)
 }

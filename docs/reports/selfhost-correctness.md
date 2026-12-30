@@ -630,6 +630,41 @@ took longer than the empty-cache build. Treat these as local observations.
 After each timed build the resulting compiler emitted trimmed release LLVM
 for its own source. All 24 outputs matched the whole-program reference.
 
+### Reusing the C runtime
+
+The [runtime cache regression](../../tests/selfhost_cache_test.go) changes
+an included header, adds a header tested by `__has_include` and checks
+the executable's output. One edit lands after preprocessing. Returning
+to that earlier input must restore the earlier behavior without compiling
+it again. Changing the C test runner recompiles just that object. The test
+also covers a truncated object, test hooks, a failed preprocessor probe,
+and a failed LLVM job while a worker prepares the runtime.
+
+For this milestone, both hosts repeated the 76 compiler tests with empty
+and warm caches in debug and release. Every run produced 77 zero-balance
+allocation reports. Four compiler processes built the sum example against
+one empty cache, then repeated with the same cache. On each host the eight
+executables printed `sum = 50`. Two entries remained, one for LLVM and
+one for the runtime. We also rebuilt the compiler itself twice at each
+level. Each cache held eight LLVM objects and one runtime object.
+All eight compilers emitted the same trimmed release LLVM as the
+whole-program build.
+
+The following measurements isolate runtime reuse on that **small example**.
+Each timed command was `kern-self build --cache=DIR --opt=LEVEL -o OUT examples/selfhost_ir/main.kern`.
+LLVM objects were warm in both configurations. One configuration set
+`KERN_NO_RUNTIME_CACHE=1`. The other set it to an empty string. After warming up
+each configuration once, we alternated the order of five measured pairs.
+Each cell shows the median wall time in milliseconds followed by the
+individual runs. We ran and checked each executable outside the timer.
+
+| Host | Mode | Recompile C (ms) | Reuse C (ms) |
+| --- | --- | ---: | ---: |
+| Linux x86-64 | Debug | 91 (100, 91, 92, 90, 91) | 41 (42, 40, 41, 41, 42) |
+| Linux x86-64 | Release | 544 (544, 541, 543, 544, 544) | 41 (43, 41, 42, 40, 41) |
+| macOS arm64 | Debug | 204 (209, 204, 204, 212, 202) | 172 (174, 170, 172, 169, 172) |
+| macOS arm64 | Release | 425 (426, 423, 424, 426, 425) | 172 (170, 172, 171, 172, 173) |
+
 ## Reproducing the nested copy bug
 
 The small [container regression](../../tests/run/containers.kern) checks
