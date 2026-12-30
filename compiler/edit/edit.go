@@ -244,7 +244,7 @@ func renameSpans(prog *resolve.Program, srcs []*source.File, file string, span d
 						}
 						for call, ci := range info.Calls {
 							if ci != nil && ci.Fn == fd {
-								if fe, ok := call.Fn.(*ast.FieldExpr); ok && fe.Name == name && fe.NamePos.End > fe.NamePos.Start {
+								if fe := call.Selector(); fe != nil && fe.Name == name && fe.NamePos.End > fe.NamePos.Start {
 									if fpath := fileOfNode(prog, fe); fpath != "" {
 										spans = append(spans, located{fpath, diag.Span{Start: fe.NamePos.Start, End: fe.NamePos.End}})
 									}

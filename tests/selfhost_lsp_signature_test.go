@@ -10,6 +10,50 @@ import (
 	"github.com/dshills/kern/compiler/lsp"
 )
 
+func TestSelfhostLSPExplicitMethods(t *testing.T) {
+	const src = `module app
+struct Table { pick: [1]func(u64) -> u64 }
+impl Table { func pick[T: Copy](view self, value: T) -> T { return value } }
+func twice(n: u64) -> u64 { return n + n }
+func main() {
+    tab := Table { pick: [twice] }
+    x := tab.pick[u32](70001u32)
+    y := tab.pick[0usize](21u64)
+    print_u64(u64(x) + y)
+}
+`
+	dir := t.TempDir()
+	uri := lsp.URIOf(filepath.Join(dir, "app.kern"))
+	c := openNavigation(t, dir, uri, src)
+	for _, tc := range []struct{ use, decl string }{
+		{"tab.pick[u32]", "func pick[T"},
+		{"tab.pick[0usize]", "struct Table { pick:"},
+	} {
+		var got lsp.Location
+		c.navigate("definition", navToken(t, uri, src, tc.use, "pick"), false, &got)
+		if want := navToken(t, uri, src, tc.decl, "pick"); got != want {
+			t.Fatalf("definition of %s = %+v, want %+v", tc.use, got, want)
+		}
+	}
+	check := func(text, context, token string) {
+		t.Helper()
+		var got lsp.SignatureHelp
+		c.navigate("signatureHelp", navToken(t, uri, text, context, token), false, &got)
+		if len(got.Signatures) != 1 || got.Signatures[0].Label != "pick(value: u32) -> u32" {
+			t.Fatalf("signature at %q = %+v", context, got)
+		}
+	}
+	check(src, "pick[u32](70001u32)", "70001u32")
+	// The incomplete enclosing call skips its arguments during checking.
+	// Recover the explicit specialization from the unsaved text.
+	edited := strings.Replace(src, "tab.pick[u32](70001u32)", "twice(tab.pick[u32](", 1)
+	if ds := c.changeNavigation(uri, edited); len(ds) == 0 {
+		t.Fatal("expected incomplete call diagnostic")
+	}
+	check(edited, "pick[u32](\n", "\n")
+	c.stopNavigation()
+}
+
 func TestSelfhostLSPSignature(t *testing.T) {
 	const program = `module app
 struct Point { x: u64 }

@@ -271,7 +271,7 @@ impl Typing {
         if recv != 0u8 {
             use := READ
             if recv == 3u8 { use = VALUE }
-            base := f.ast.child(callee, 0usize)
+            base := f.ast.child(applied_name(f, callee), 0usize)
             self.flow_expr(f, base, use, st, errors)
             if recv == 1u8 || recv == 2u8 { self.hold(f, st, base, base, usize(recv), mark, errors) }
         } else {

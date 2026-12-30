@@ -86,7 +86,7 @@ impl Typing {
     func call_borrows(edit self, f: view[Unit], site: usize, args: usize, params: usize, receiver_mode: usize, first_cap: usize, errors: edit[Diagnostics]) {
         live := Vec[Borrow].new()
         if receiver_mode == 1usize || receiver_mode == 2usize {
-            base := f.ast.child(f.ast.child(site, 0usize), 0usize)
+            base := f.ast.child(applied_name(f, f.ast.child(site, 0usize)), 0usize)
             root := self.storage_root(f, base)
             if root != 0usize {
                 live.push(Borrow { id: root, site: base, expr: base, mutable: receiver_mode == 2usize, captured: false })

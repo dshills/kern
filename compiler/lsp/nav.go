@@ -185,7 +185,7 @@ func buildNav(prog *resolve.Program, text map[string][]byte) *navIndex {
 						add(f.Name, diag.Span{Start: x.Start, End: x.End}, symKey(sym), false)
 					}
 				case *ast.CallExpr:
-					if fe, ok := x.Fn.(*ast.FieldExpr); ok {
+					if fe := x.Selector(); fe != nil {
 						if ci := info.Calls[x]; ci != nil && ci.Fn != nil {
 							sp := fe.NamePos
 							if sp.End <= sp.Start {

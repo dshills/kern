@@ -18,7 +18,10 @@ impl Typing {
     }
 
     func emit_call(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
-        a := f.ast.child(n, 0usize)
+        callee := f.ast.child(n, 0usize)
+        mode_info := self.call_modes.as_view()[self.offset + n]
+        a := callee
+        if mode_info.owner != 0usize { a = applied_name(f, callee) }
         b := f.ast.child(n, 1usize)
         at := ir_span(f, n)
         actual := self.concrete(n, ctx)
@@ -45,7 +48,6 @@ impl Typing {
         target := self.target(f, n, ctx, errors)
         count := f.ast.child_count(b)
         host := ctx.hosts.as_view()[self.id(a)]
-        mode_info := self.call_modes.as_view()[self.offset + n]
         owner := self.substitute(mode_info.owner, ctx.bindings)
         if owner != 0usize {
             base := self.shape(self.value(owner))
@@ -71,7 +73,7 @@ impl Typing {
         if target != 0usize || host != 0usize || dynamic || mode_info.spawn {
             // Nested calls append their own argument lists first.
             mark := fn.Slots.len()
-            signature := self.concrete(a, ctx)
+            signature := self.concrete(callee, ctx)
             callback := 0usize
             if mode_info.scoped {
                 callback = self.lower_place(f, f.ast.child(a, 0usize), ctx, fn, errors)

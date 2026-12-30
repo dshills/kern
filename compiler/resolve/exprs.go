@@ -1191,9 +1191,8 @@ func (c *fnCtx) captures(body *ast.Block, outer map[*Symbol]bool) []*Capture {
 				}
 			}
 			if info.Method {
-				if fe, ok := x.Fn.(*ast.FieldExpr); ok {
-					args = append([]*ast.Arg{{Pos: fe.X.Span(), X: fe.X}}, args...)
-				}
+				recv := x.Selector().X
+				args = append([]*ast.Arg{{Pos: recv.Span(), X: recv}}, args...)
 			}
 			for i, a := range args {
 				if i < len(params) && (params[i].Conv == ast.ConvEdit || params[i].Conv == ast.ConvOut) {

@@ -488,7 +488,7 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 	}
 	params := info.Params
 	if info.Method {
-		recv := x.Fn.(*ast.FieldExpr).X
+		recv := x.Selector().X
 		args = append([]*ast.Arg{{Pos: recv.Span(), X: recv}}, args...)
 	}
 	for i, a := range args {

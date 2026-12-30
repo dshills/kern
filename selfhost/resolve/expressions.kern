@@ -90,7 +90,7 @@ impl Typing {
                         call.owner = recv
                     }
                 }
-                if kind == syntax.N_FIELD && (result.params != 0usize || result.needs_head != 0usize) {
+                if kind == syntax.N_FIELD && (result.params != 0usize || result.owner_params != 0usize || result.needs_head != 0usize) {
                     f.error(n, "TYPE_INFER_FAILED", "static function value needs all type arguments", errors)
                     return zero[Selection]()
                 }

@@ -774,7 +774,8 @@ func (fl *fnLower) call(x *ast.CallExpr, want resolve.Type) operand {
 	var callTemps []*ir.Local // temporaries this call viewed that have destructors
 	var argExprs []*ast.Arg
 	if info.Method {
-		argExprs = append(argExprs, &ast.Arg{Pos: x.Fn.(*ast.FieldExpr).X.Span(), X: x.Fn.(*ast.FieldExpr).X})
+		recv := x.Selector().X
+		argExprs = append(argExprs, &ast.Arg{Pos: recv.Span(), X: recv})
 	}
 	argExprs = append(argExprs, x.Args...)
 	argExprs = append(argExprs, info.ExtraArgs...)

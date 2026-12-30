@@ -87,6 +87,7 @@ impl Typing {
             i = i + 1usize
             p = param.b
         }
+        if self.call_modes.as_view()[self.offset + n].receiver != 0u8 { callee = applied_name(f, callee) }
         if f.ast.kind(callee) == syntax.N_FIELDX && self.id(callee) == 0usize {
             return f.ast.child(callee, 0usize)
         }

@@ -522,6 +522,18 @@ type CallExpr struct {
 	Args []*Arg
 }
 
+// Selector returns the field in x.f(...) or x.f[T](...). Resolution
+// determines whether this names a method, a module function, or a field
+// containing a callback. Fn retains the full span including any brackets.
+func (c *CallExpr) Selector() *FieldExpr {
+	fn := c.Fn
+	if index, ok := fn.(*IndexExpr); ok {
+		fn = index.X
+	}
+	field, _ := fn.(*FieldExpr)
+	return field
+}
+
 // Binary is a binary operation.
 type Binary struct {
 	Pos

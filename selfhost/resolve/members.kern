@@ -125,8 +125,10 @@ impl Typing {
         // The owner's where clauses must wait until those arguments are known.
         if args == 0usize && pattern != 0usize && (kind == syntax.N_FUNC || kind == syntax.N_VARIANT) {
             result := self.specialize(i, subst)
-            result.params = self.append_parameters(result.params, pattern)
-            if kind == syntax.N_FUNC { result.inferred_scope = self.members.get(i).scope }
+            if kind == syntax.N_FUNC {
+                result.owner_params = pattern
+                result.inferred_scope = self.members.get(i).scope
+            } else { result.params = pattern }
             return result
         }
         if !self.bind_types(pattern, args, subst) { return zero[Selection]() }
@@ -142,13 +144,6 @@ impl Typing {
             } else { self.check_where(f, site, scope, subst, errors) }
         }
         return result
-    }
-
-    func append_parameters(edit self, list: usize, tail: usize) -> usize {
-        if list == 0usize { return tail }
-        link := self.shape(list)
-        next := self.append_parameters(link.b, tail)
-        return self.intern(LINK, 0usize, link.a, next)
     }
 
     func specialize(edit self, i: usize, subst: view[Vec[Argument]]) -> Selection {

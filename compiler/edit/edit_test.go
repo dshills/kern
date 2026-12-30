@@ -10,6 +10,25 @@ import (
 
 func intPtr(n int) *int { return &n }
 
+func TestRenameQualifiedGenericCall(t *testing.T) {
+	const lib = "module lib\nfunc Width[T]() -> usize { return size_of[T]() }\n"
+	const app = "module app\nimport \"lib\"\nfunc f() -> usize { return lib.Width[u32]() }\n"
+	start := strings.Index(lib, "Width")
+	got, fail := Apply([]*source.File{
+		{Name: "lib/lib.kern", Bytes: []byte(lib)},
+		{Name: "app.kern", Bytes: []byte(app)},
+	}, []diag.StructuredEditOp{{
+		Op: diag.OpRenameSymbol, File: "lib/lib.kern",
+		Span: &diag.Span{Start: start, End: start + len("Width")}, NewName: "Size",
+	}})
+	if fail != nil {
+		t.Fatal(fail)
+	}
+	if want := strings.Replace(app, "Width", "Size", 1); string(got["app.kern"]) != want {
+		t.Fatalf("got %q, want %q", got["app.kern"], want)
+	}
+}
+
 func TestApplyOrderAndBoundaries(t *testing.T) {
 	src := &source.File{Name: "a.kern", Bytes: []byte("abcdef")}
 	// Multiple inserts at offset 0 keep request order; insert at a replacement's

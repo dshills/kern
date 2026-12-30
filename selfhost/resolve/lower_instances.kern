@@ -45,7 +45,7 @@ impl Typing {
         scope := call.method
         owner := self.substitute(call.owner, ctx.bindings)
         if self.shape(call.owner).tag == PARAM {
-            method := f.ast.child(n, 0usize)
+            method := applied_name(f, f.ast.child(n, 0usize))
             selected := self.member_index(self.owner_key(owner), f.ast.spelling(method), syntax.N_FUNC)
             if selected == self.members.len() {
                 f.error(n, "IR_UNSUPPORTED", "missing specialized method implementation", errors)

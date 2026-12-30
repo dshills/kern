@@ -34,7 +34,7 @@ impl Typing {
     func lower_sync(edit self, f: view[Unit], n: usize, op: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
         mark := fn.Slots.len()
         at := ir_span(f, n)
-        a := f.ast.child(n, 0usize)
+        a := applied_name(f, f.ast.child(n, 0usize))
         args := f.ast.child(n, 1usize)
         actual := self.concrete(n, ctx)
         ty := ir.Void

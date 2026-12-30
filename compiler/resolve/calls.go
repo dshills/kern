@@ -1,9 +1,10 @@
 package resolve
 
 import (
+	"strings"
+
 	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/diag"
-	"strings"
 )
 
 // call types a call expression: plain, generic, method, static, variant
@@ -47,10 +48,54 @@ var floatIntrinsics = map[string]bool{"sqrt": true}
 // loadIntrinsics are the prelude's byte-order reads and writes, integer-only too.
 var loadIntrinsics = map[string]bool{"load_be": true, "load_le": true, "store_be": true, "store_le": true}
 
+// A single subscript can select a callback from an array field, even
+// when the receiver also has a method with the same name. Look up the
+// argument without evaluating the receiver or the subscript twice.
+func (c *fnCtx) memberTypeArgs(sc *scope, args []ast.Expr) bool {
+	if len(args) != 1 {
+		return true
+	}
+	arg := args[0]
+	if index, ok := arg.(*ast.IndexExpr); ok {
+		arg = index.X
+	}
+	switch a := arg.(type) {
+	case *ast.Ident:
+		if sym := sc.lookup(a.Name); sym != nil {
+			return sym.Kind == SymTypeParam
+		}
+		// An unknown name should be diagnosed at the argument itself,
+		// without treating a method as a field in the surrounding call.
+		return c.m.Consts[a.Name] == nil && c.m.Globals[a.Name] == nil &&
+			c.m.Funcs[a.Name] == nil && sc.lookupCapName(a.Name) == nil
+	case *ast.FieldExpr:
+		if id, ok := a.X.(*ast.Ident); ok && sc.lookup(id.Name) == nil {
+			if mod := c.m.Imports[id.Name]; mod != nil {
+				return mod.Consts[a.Name] == nil && mod.Funcs[a.Name] == nil && mod.Caps[a.Name] == nil
+			}
+		}
+	case *ast.UnitLit, *ast.TypeArgExpr:
+		return true
+	}
+	return false
+}
+
 func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 	info := &CallInfo{}
 	c.r.prog.Info.Calls[x] = info
-	switch fn := x.Fn.(type) {
+	callee := x.Fn
+	var memberArgs []Type
+	if index, ok := callee.(*ast.IndexExpr); ok {
+		if field, ok := index.X.(*ast.FieldExpr); ok && c.memberTypeArgs(sc, index.Args) {
+			callee = field
+			before := len(c.r.prog.Diags)
+			memberArgs = c.typeArgsOf(sc, index.Args)
+			if len(c.r.prog.Diags) != before {
+				return &Bad{}
+			}
+		}
+	}
+	switch fn := callee.(type) {
 	case *ast.Ident:
 		if fn.Name == "len" && sc.lookup("len") == nil && c.m.Funcs["len"] == nil {
 			return c.lenBuiltin(sc, x, info)
@@ -105,7 +150,7 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 						return &Bad{}
 					}
 					c.r.prog.Info.Idents[id] = sym
-					return c.callFunc(sc, x, info, im, cs.methodArgs(sym.TParam), nil, want)
+					return c.callFunc(sc, x, info, im, cs.methodArgs(sym.TParam), memberArgs, want)
 				}
 				c.errorf("CONSTRAINT_REQUIRED", fn.Pos, "type parameter %s has no interface constraint providing %s", id.Name, fn.Name)
 				return &Bad{}
@@ -114,6 +159,10 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 		if td, explicit, ok := c.typeExprOf(sc, fn.X); ok {
 			for _, v := range td.Variants {
 				if v.Name == fn.Name {
+					if memberArgs != nil {
+						c.errorf("TYPE_ARITY", x.Pos, "variant %s takes no type arguments", fn.Name)
+						return &Bad{}
+					}
 					return c.variantCtor(sc, x.Pos, td, v, explicit, want, x.Args)
 				}
 			}
@@ -142,7 +191,7 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 					}
 				}
 			}
-			return c.callFunc(sc, x, info, m, recvArgs, nil, want)
+			return c.callFunc(sc, x, info, m, recvArgs, memberArgs, want)
 		}
 		if id, ok := fn.X.(*ast.Ident); ok && sc.lookup(id.Name) == nil {
 			if mod, ok := c.m.Imports[id.Name]; ok {
@@ -155,7 +204,7 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 				if !isExported(fn.Name) && !mod.Std {
 					c.errorf("NAME_PRIVATE", fn.Pos, "%s.%s is private to module %s", id.Name, fn.Name, mod.Name)
 				}
-				return c.callFunc(sc, x, info, f, nil, nil, want)
+				return c.callFunc(sc, x, info, f, nil, memberArgs, want)
 			}
 		}
 		// Method call on a value.
@@ -184,7 +233,7 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 						}
 						info.Method = true
 						c.checkReceiver(sc, fn, im.Params[0].Conv, recvT)
-						return c.callFunc(sc, x, info, im, cs.methodArgs(t), nil, want)
+						return c.callFunc(sc, x, info, im, cs.methodArgs(t), memberArgs, want)
 					}
 				}
 			}
@@ -198,6 +247,10 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 		m := td.Methods[fn.Name]
 		if m == nil {
 			if fd, _ := FieldType(&Named{Decl: td}, fn.Name); fd != nil {
+				if memberArgs != nil {
+					c.errorf("TYPE_ARITY", x.Pos, "field %s takes no type arguments", fn.Name)
+					return &Bad{}
+				}
 				// calling a function-pointer field
 				ft := c.field(sc, fn)
 				c.r.prog.Info.Types[fn] = ft
@@ -226,7 +279,7 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 			}
 		}
 		c.checkReceiver(sc, fn, m.Params[0].Conv, recvT)
-		return c.callFunc(sc, x, info, m, recvArgs, nil, want)
+		return c.callFunc(sc, x, info, m, recvArgs, memberArgs, want)
 	}
 	// Call through a function value.
 	ft := c.expr(sc, x.Fn, nil)
@@ -575,6 +628,10 @@ func (c *fnCtx) unifyArg(e ast.Expr, pattern, actual Type, params map[string]boo
 // spawn types thread.spawn(f, args...) and s.spawn(f, args...) (spec §5.5).
 func (c *fnCtx) spawn(sc *scope, x *ast.CallExpr, info *CallInfo, kind string, want Type) Type {
 	info.Intrinsic = kind
+	if _, explicit := x.Fn.(*ast.IndexExpr); explicit {
+		c.errorf("TYPE_ARITY", x.Pos, "%s takes no type arguments", kind)
+		return &Bad{}
+	}
 	if len(x.Args) == 0 {
 		c.errorf("CALL_ARITY", x.Pos, "spawn requires a function argument")
 		return &Bad{}

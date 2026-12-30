@@ -838,6 +838,11 @@ dist/bootstrap/kern-front types --show-types tests/run/simd_reduce_add.kern | gr
 arguments first. In `Box[Page].new_with_ctx(init, s)`, the owner fixes
 `T = Page`, then the callback and context determine the method's `C` and
 `E`. With `Box.new(x)`, the caller leaves the owner type open too.
+Writing `Box.new_with[E](init)` fixes only the method's error type.
+The checker infers the element type from the initializer. The same
+[call resolver](resolve/instantiate.kern) handles `b.read[Y](a)` through
+an interface bound and qualified functions such as `lib.Id[u8](1)`.
+It keeps value subscripts on callback fields for run-time evaluation.
 Inspect these signatures with the following commands.
 
 ```sh

@@ -160,7 +160,7 @@ impl Typing {
         call := self.call_modes.as_view()[self.offset + n]
         if f.ast.kind(callee) == syntax.N_IDENT && self.symbol(callee).kind == 0u32 && str.equal(f.ast.spelling(callee), "len") { return }
         if call.receiver == 1u8 || call.receiver == 2u8 {
-            base := f.ast.child(callee, 0usize)
+            base := f.ast.child(applied_name(f, callee), 0usize)
             if late == (call.receiver == 2u8 && field_path(f, base)) {
                 self.explain_borrow(f, base, base, usize(call.receiver), report)
             }

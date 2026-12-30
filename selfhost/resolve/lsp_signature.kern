@@ -43,20 +43,28 @@ impl Typing {
     // On a failed, disposable check, try a method on a known receiver
     // without checking the incomplete arguments or inventing their types.
     func lsp_recover_method(edit self, f: view[Unit], file: usize, callee: usize, call: usize, scope: usize) {
-        if f.ast.kind(callee) != syntax.N_FIELDX { return }
         self.offset = self.offsets.as_view()[file]
-        if self.id(callee) != 0usize || self.fact(callee) != 0usize { return }
-        base := f.ast.child(callee, 0usize)
+        name := self.call_name(f, callee)
+        if f.ast.kind(name) != syntax.N_FIELDX || self.id(name) != 0usize || self.fact(callee) != 0usize { return }
+        base := f.ast.child(name, 0usize)
         if f.ast.kind(base) != syntax.N_IDENT || self.symbol(base).ty == 0usize { return }
         self.context = scope
         errors := new_diagnostics()
-        method := self.selection(f, callee, call, syntax.N_FUNC, errors)
-        if errors.len() == 0usize && method.params == 0usize { self.remember(callee, method.ty) }
+        method := self.selection(f, name, call, syntax.N_FUNC, errors)
+        if errors.len() != 0usize || (method.owner_params != 0usize && method.owner_args == 0usize) { return }
+        if name == callee {
+            if method.params == 0usize { self.remember(callee, method.ty) }
+            return
+        }
+        subst := self.arguments(f, call, method.params, f.ast.child(callee, 1usize), errors)
+        if errors.len() == 0usize {
+            ty := self.substitute(method.ty, subst)
+            self.remember(callee, ty)
+        }
     }
 
     func lsp_callee(view self, g: view[Graph], idx: view[Index], file: usize, f: view[Unit], callee: usize, call: usize, scope: usize) -> Ref {
-        name := callee
-        if f.ast.kind(name) == syntax.N_INDEX { name = f.ast.child(name, 0usize) }
+        name := applied_name(f, callee)
         id := self.ids.as_view()[self.offsets.as_view()[file] + name]
         if id != 0usize { return idx.decls.as_view()[id - 1usize].at }
         if f.ast.kind(name) != syntax.N_FIELDX { return zero[Ref]() }

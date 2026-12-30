@@ -41,6 +41,35 @@ func main() -> i32 {
 // delta bytes.
 func pos(text, sub string, n, delta int) Position { return at(text, sub, n, delta) }
 
+func TestExplicitMethodNavigation(t *testing.T) {
+	const src = `module app
+struct Table { pick: [1]func(u64) -> u64 }
+impl Table { func pick[T: Copy](view self, value: T) -> T { return value } }
+func use(tab: view[Table]) {
+    x := tab.pick[u32](70001u32)
+    y := tab.pick[0usize](21u64)
+}
+`
+	dir := writeTree(t, map[string]string{"main.kern": src})
+	uri := URIOf(filepath.Join(dir, "main.kern"))
+	c := start(t, Options{})
+	c.initialize(nil, true)
+	c.open(uri, src)
+	for _, tc := range []struct{ use, decl string }{
+		{"pick[u32]", "pick[T:"},
+		{"pick[0usize]", "pick:"},
+	} {
+		got, err := c.definition(uri, pos(src, tc.use, 0, 0))
+		if err != nil || got == nil || got.URI != uri || got.Range.Start != pos(src, tc.decl, 0, 0) {
+			t.Errorf("definition for %s: %+v, error %v", tc.use, got, err)
+		}
+	}
+	h := c.signature(uri, pos(src, "70001u32", 0, 0))
+	if h == nil || len(h.Signatures) != 1 || h.Signatures[0].Label != "pick(value: u32) -> u32" {
+		t.Fatalf("signature: %+v", h)
+	}
+}
+
 func (c *client) definition(uri string, p Position) (*Location, *rpcError) {
 	c.t.Helper()
 	var l *Location

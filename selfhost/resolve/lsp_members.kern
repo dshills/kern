@@ -81,14 +81,21 @@ impl Typing {
             // Calls store selection on the call, static function
             // values on the selection itself. Imports are in Index.
             site := n
-            if f.ast.kind(parent) == syntax.N_CALL && f.ast.child(parent, 0usize) == n { site = parent }
+            if f.ast.kind(parent) == syntax.N_CALL { site = parent }
             target := self.lsp_selection(g, idx, file, f, n, site, scope)
             if target.node != 0usize && !g.files.get(target.file).standard {
                 names.push(LspName { file: file, start: f.ast.name_start(n), end: f.ast.name_end(n), target: target, second: false, decl: false })
             }
         }
         for i in 0usize..f.ast.child_count(n) {
-            self.lsp_members_in(g, idx, file, f, f.ast.child(n, i), n, scope, names)
+            // An explicit method's selection is recorded on the call
+            // across the intervening index. Keep type arguments separate.
+            enclosing := n
+            if k == syntax.N_INDEX && i == 0usize && f.ast.kind(parent) == syntax.N_CALL &&
+                f.ast.child(parent, 0usize) == n && self.call_modes.as_view()[self.offsets.as_view()[file] + parent].owner != 0usize {
+                enclosing = parent
+            }
+            self.lsp_members_in(g, idx, file, f, f.ast.child(n, i), enclosing, scope, names)
         }
     }
 }

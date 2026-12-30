@@ -35,6 +35,14 @@ impl Typing {
         if k == syntax.N_INDEX {
             name = a
             args = f.ast.child(n, 1usize)
+            if self.id(name) == 0usize && raw_pointer_argument(f, n) {
+                if f.ast.child_count(args) != 1usize {
+                    f.error(n, "TYPE_ARITY", "RawPtr expects one type argument", errors)
+                    return 0usize
+                }
+                elem := self.read_type(f, f.ast.child(args, 0usize), errors)
+                return self.intern(PTR, 0usize, elem, 0usize)
+            }
         }
         sym := self.symbol(name)
         if !type_kind(sym.kind) {

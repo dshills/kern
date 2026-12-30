@@ -410,6 +410,8 @@ func f() {
 		}
 	})
 	t.Run("instantiation", func(t *testing.T) {
+		check(t, "func f() { lib.Id[u8](1); value := lib.Id[u16](1) }", "",
+			"func(u8) -> u8\n", "value : u16\n", "generic_calls=2 ")
 		check(t, "func f() -> u8 { a := id(42u32); b := id[bool](true); c := lib.Id(3.0f32); return id(1) }\nfunc id[T: Copy](v: T) -> T { return v }", "",
 			"id : func(T) -> T\n", "a : u32\n", "b : bool\n", "c : f32\n", "id : func(u8) -> u8\n", "generic_calls=4 ")
 	})
@@ -1302,7 +1304,9 @@ func bad() {
 }`},
 		{"intrinsic value", "TYPE_MISMATCH", "func f() { x := print_u64 }"},
 		{"arity", "CALL_ARITY", id + "func f() { id[u8]() }"},
-		{"qualified index", "TYPE_INFER_FAILED", "func f() { lib.Id[u8](1) }"},
+		{"qualified generic value", "TYPE_INFER_FAILED", "func f() { fn := lib.Id }"},
+		{"qualified explicit arity", "TYPE_ARITY", "func f() { lib.Id[u8, u16](1) }"},
+		{"qualified explicit constraint", "CONSTRAINT_UNSATISFIED", "struct Token nocopy { x: i32 }\nfunc f(x: own Token) { lib.Id[Token](x) }"},
 		{"too many", "CALL_ARITY", "func g(x: u8) {}\nfunc f() { g(1, 2) }"},
 		{"explicit arity", "TYPE_ARITY", id + "func f() { id[u8, i32](1) }"},
 		{"nongeneric", "TYPE_ARITY", "func g() {}\nfunc f() { g[i32]() }"},

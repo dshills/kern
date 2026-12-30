@@ -8,6 +8,14 @@ func type_kind(k: u32) -> bool {
     return k == syntax.N_STRUCT || k == syntax.N_UNION || k == syntax.N_INTERFACE || k == syntax.N_TP
 }
 
+// RawPtr[T] in an expression's type argument list is still an index
+// node. In a declaration the parser already turned it into N_RAWPTR.
+func raw_pointer_argument(f: view[Unit], n: usize) -> bool {
+    if f.ast.kind(n) != syntax.N_INDEX { return false }
+    base := f.ast.child(n, 0usize)
+    return f.ast.kind(base) == syntax.N_IDENT && str.equal(f.ast.spelling(base), "RawPtr")
+}
+
 func builtin(name: view[]u8, kind: u32) -> bool {
     if kind == syntax.N_TNAME {
         return str.equal(name, "Copy") || str.equal(name, "Send") || str.equal(name, "Share")
@@ -138,6 +146,16 @@ impl Index {
         }
     }
 
+    func walk_indices(edit self, f: view[Unit], list: usize, scope: usize, errors: edit[Diagnostics]) {
+        for i in 0usize..f.ast.child_count(list) {
+            arg := f.ast.child(list, i)
+            if f.ast.kind(arg) == syntax.N_IDENT && f.ast.primitive_name(arg) { continue }
+            if raw_pointer_argument(f, arg) && self.local(f, "RawPtr", false) == 0usize && self.global(f.mid, "RawPtr") == 0usize {
+                self.walk_indices(f, f.ast.child(arg, 1usize), scope, errors)
+            } else { self.walk(f, arg, scope, errors) }
+        }
+    }
+
     // Where clauses reuse type parameter syntax, but name an existing
     // parameter of this function or its owner.
     func where_names(edit self, f: view[Unit], list: usize, errors: edit[Diagnostics]) {
@@ -215,14 +233,7 @@ impl Index {
             return
         } else if k == syntax.N_INDEX {
             self.walk(f, a, scope, errors)
-            j := 0usize
-            while j < f.ast.child_count(b) {
-                arg := f.ast.child(b, j)
-                if f.ast.kind(arg) != syntax.N_IDENT || !f.ast.primitive_name(arg) {
-                    self.walk(f, arg, scope, errors)
-                }
-                j = j + 1usize
-            }
+            self.walk_indices(f, b, scope, errors)
             return
         } else if k == syntax.N_DESTRUCTOR {
             self.declare(f, n, false, mark, errors)

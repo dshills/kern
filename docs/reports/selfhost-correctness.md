@@ -62,6 +62,28 @@ KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./tests \
 env -u KERN_FRONT go test -count=1 ./tests -run '^TestSelfhostDevInterfaceArgs$'
 ```
 
+## Explicit method calls and indexed callbacks
+
+At `2838deb`, both compilers interpreted `b.read[Y](a)` as an array
+subscript and rejected a valid interface call. The checker now resolves
+the bracketed argument before choosing a method or an indexed call.
+The [execution tests](../../tests/selfhost_explicit_methods_test.go)
+use a field and method with the same name. They verify that a callback
+index with a side effect runs once, an editable receiver still refers
+to the original storage, and a moved receiver cannot be read again.
+
+In a development session, changing just `width[u16]()` to `width[u32]()`
+must select the one affected test even though the signature stays the
+same. A change to the method body must select both specializations.
+The [editor tests](../../tests/selfhost_lsp_signature_test.go) check the
+two definitions and recover the specialized signature inside an
+unfinished call.
+
+```sh
+env -u KERN_FRONT go test -count=1 ./tests \
+  -run '^TestSelfhost(Dev|LSP)?ExplicitMethod'
+```
+
 ## Findings and regressions
 
 | Area | Failure | What the tests now require |
