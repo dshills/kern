@@ -242,7 +242,7 @@ func TestSelfhostDifferential(t *testing.T) {
 					}
 					var out, diag bytes.Buffer
 					status := interp.New(mod, path, &out, &diag).Run()
-					if status != 0 && !(status == 134 && group.canTrap) {
+					if status != 0 && (status != 134 || !group.canTrap) {
 						t.Fatalf("unexpected interpreter exit %d: %s", status, diag.String())
 					}
 					args := []string{"emit-llvm", "--std", std}

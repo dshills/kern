@@ -22,7 +22,8 @@ func (c *fnCtx) functionBody(sc *scope, body *ast.Block) {
 	}
 	end := c.exits(body, false)
 	ret := c.fd.Ret
-	if end&nextStmt != 0 && len(ret) > 0 && !(len(ret) == 1 && isUnitType(ret[0])) && len(c.r.prog.Diags) == before {
+	returnsValue := len(ret) > 1 || (len(ret) == 1 && !isUnitType(ret[0]))
+	if end&nextStmt != 0 && returnsValue && len(c.r.prog.Diags) == before {
 		c.errorf("TYPE_MISMATCH", body.Pos, "value function can reach its end without returning a value")
 	}
 }

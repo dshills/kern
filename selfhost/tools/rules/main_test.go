@@ -12,7 +12,9 @@ func TestRuleTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	generate(&buf)
+	if err := generate(&buf); err != nil {
+		t.Fatal(err)
+	}
 	if !bytes.Equal(buf.Bytes(), checked) {
 		t.Fatal("regenerate selfhost/resolve/rules.kern with go run ./selfhost/tools/rules")
 	}
