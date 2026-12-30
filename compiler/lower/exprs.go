@@ -27,8 +27,24 @@ func (o operand) isPlace() bool { return o.pl.Local != nil || o.pl.Access != nil
 // value lowers e in value position: Copy places are loaded, move-only
 // places are moved, projections are read (Copy) and ended.
 func (fl *fnLower) value(e ast.Expr, want resolve.Type) *ir.Value {
+	mark := len(fl.top().temps)
 	r := fl.expr(e, want)
-	return fl.toValue(r, e)
+	v := fl.toValue(r, e)
+	fl.dropExprTemps(mark)
+	return v
+}
+
+// Materialized owners backing a field, index or len are needed through
+// the read, including any early exit from a later operand. Once we have
+// a value there is no outstanding borrow. Keeping them until block exit
+// would overwrite a live owner on each trip through a loop condition.
+func (fl *fnLower) dropExprTemps(mark int) {
+	fr := fl.top()
+	for i := len(fr.temps) - 1; i >= mark; i-- {
+		tmp := fr.temps[i]
+		fl.emitDrop(ir.Place{Local: tmp}, tmp.Type, ast.Pos{})
+	}
+	fr.temps = fr.temps[:mark]
 }
 
 func (fl *fnLower) toValue(r operand, e ast.Expr) *ir.Value {

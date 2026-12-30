@@ -155,6 +155,39 @@ func test_drop(){ a := Item { n: 9u64 } }
 	}
 }
 
+func TestSelfhostDevAffectedOwner(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	app := `module app
+thread_local drops: u64 = 0u64
+struct Item { value: u64; data: Box[u64] }
+impl Item { destructor(edit self) { drops = drops + 1u64 } }
+func seed() -> u64 { return 3u64 }
+const ITEM: Item = Item { value: seed(), data: Box[u64].new(0u64) }
+const VALUE: u64 = ITEM.value
+`
+	write("app.kern", app)
+	write("app_test.kern", `module app
+func test_unrelated() {}
+func test_read() {
+    expect(VALUE == 3u64)
+    expect(VALUE == 3u64)
+    expect(drops == 2u64)
+}
+`)
+	dev := nativeDev(t, dir, "--stdio", "--affected", "--explain", "app.kern")
+	expectSelection(t, dev("test"), "full_compile", 2, 0, 0)
+	for _, edit := range [][2]string{
+		{"return 3u64", "return 4u64"},
+		{"value: seed()", "value: 5u64"},
+		{"drops + 1u64", "drops + 2u64"},
+	} {
+		write("app.kern", strings.Replace(app, edit[0], edit[1], 1))
+		expectSelection(t, dev("test"), "affected", 0, 1, 1, "read")
+		write("app.kern", app)
+		expectSelection(t, dev("test"), "affected", 1, 0, 1, "read")
+	}
+}
+
 func TestSelfhostDevAffectedCorpus(t *testing.T) {
 	dir, write, _ := selfhostJSONProject(t)
 	src := `module app

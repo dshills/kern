@@ -1,6 +1,8 @@
 package tests
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -60,6 +62,44 @@ func demo(o: edit[Option[u64]], pair: edit[Pair], mixed: edit[Mixed], point: edi
 				for engine, ds := range map[string][]diag.Diagnostic{"Go": ref, "Kern": native} {
 					if len(ds) != 1 || ds[0].Code != "ACC_CONFLICT" || ds[0].Span != span || !reflect.DeepEqual(ds[0].Related, want) {
 						t.Fatalf("%s %s: expected conflict at %+v with related %+v, got %+v", engine, mode, span, want, ds)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSelfhostMatchEditConstant(t *testing.T) {
+	const lib = `module lib
+const SINGLE: Result[Box[u64], u8] = Ok(Box[u64].new(3u64))
+struct Choice { Value: Result[Box[u64], u8] }
+const SAMPLE: Choice = Choice { Value: SINGLE }
+func Make() -> Choice { return SAMPLE }
+`
+	for _, subject := range []string{"local", "lib.SINGLE", "lib.SAMPLE.Value", "lib.Make().Value"} {
+		t.Run(subject, func(t *testing.T) {
+			src := `module app
+import "lib"
+const local: Result[Box[u64], u8] = lib.SINGLE
+func main() {
+    match ` + subject + ` { Ok(n) => { n = Box[u64].new(4u64) }; Err(e) => print_u64(u64(e)) }
+}
+`
+			dir, write, run := selfhostJSONProject(t)
+			if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			write("lib/lib.kern", lib)
+			write("main.kern", src)
+			files := []*source.File{{Name: "main.kern", Bytes: []byte(src)}, {Name: "lib/lib.kern", Bytes: []byte(lib)}}
+			at := strings.Index(src, "n =")
+			span := diag.Span{Start: at, End: at + 1}
+			for _, mode := range []string{"debug", "release"} {
+				ref := checkFilesAt(files, "hosted", mode)
+				native := run(2, &diag.CheckResult{}, "check", "--opt="+mode, "main.kern")
+				for engine, ds := range map[string][]diag.Diagnostic{"Go": ref, "Kern": native} {
+					if len(ds) != 1 || ds[0].Code != "ASSIGN_IMMUTABLE" || ds[0].Span != span {
+						t.Fatalf("%s %s: expected immutable binding at %+v, got %+v", engine, mode, span, ds)
 					}
 				}
 			}

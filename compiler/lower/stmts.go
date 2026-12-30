@@ -98,12 +98,14 @@ func (fl *fnLower) stmt(s ast.Stmt) {
 	case *ast.ExprStmt:
 		// Expression lowering owns the trap location, including inside
 		// parentheses. Only the enclosing statement ends the block.
+		mark := len(fl.top().temps)
 		r := fl.expr(s.X, nil)
 		if fl.l.info.Terminates(s.X) {
 			fl.terminate(&ir.Unreachable{})
 			return
 		}
 		fl.discard(r)
+		fl.dropExprTemps(mark)
 	}
 }
 
@@ -165,8 +167,9 @@ func (fl *fnLower) assign(s *ast.Assign) {
 }
 
 func (fl *fnLower) with(s *ast.With) {
-	r := fl.expr(s.Subject, nil)
+	// Materialized projections belong to the scope of their borrow.
 	fr := fl.pushFrame()
+	r := fl.expr(s.Subject, nil)
 	var bindVals []*ir.Value
 	switch {
 	case r.tuple != nil:
@@ -216,6 +219,7 @@ func (fl *fnLower) with(s *ast.With) {
 }
 
 func (fl *fnLower) match(s *ast.Match) {
+	mf := fl.pushFrame()
 	r := fl.expr(s.Subject, nil)
 	subjT := fl.typeOf(s.Subject)
 	if a, ok := subjT.(*resolve.Access); ok {
@@ -245,13 +249,13 @@ func (fl *fnLower) match(s *ast.Match) {
 			subj = r.pl
 		}
 	default:
+		// Materialization does not change the checker's ownership
+		// decision. A constant can back a borrowed arm binding.
 		tmp = fl.newTemp(r.val.Type)
 		fl.emit(&ir.Store{Place: ir.Place{Local: tmp}, Src: r.val})
 		fl.emit(&ir.Init{Place: ir.Place{Local: tmp}})
 		subj = ir.Place{Local: tmp}
-		owned = true
 	}
-	mf := fl.pushFrame()
 	// An access the subject made (an accessor's result) is open for an arm
 	// only while the arm has a binding that is an access into it: an arm
 	// whose bindings are all copies, or that has none, leaves the matched
@@ -430,6 +434,7 @@ func (fl *fnLower) forStmt(s *ast.For) {
 	}
 	// iteration over an array place or a sequence access; an array value
 	// (a const, or a literal) is given a place first
+	of := fl.pushFrame() // holds the sequence and its access for the loop
 	r := fl.materialize(fl.expr(s.Iter, nil))
 	var seq ir.Place
 	var seqAccess *ir.Value
@@ -451,7 +456,6 @@ func (fl *fnLower) forStmt(s *ast.For) {
 	default:
 		fl.fail(s.Iter.Span(), "cannot iterate over a value")
 	}
-	of := fl.pushFrame() // holds the sequence access for the loop's duration
 	if r.ownsAccess && seqAccess != nil {
 		of.accs = append(of.accs, seqAccess)
 	}

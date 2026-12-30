@@ -49,7 +49,7 @@ impl Typing {
             return
         }
         mark := fn.Slots.len()
-        owned := f.ast.flagged(n, syntax.F_VIEW) || !self.is_place(f, subject)
+        owned := self.owns_match(f, n)
         addr := 0usize
         source := 0usize
         v := 0usize

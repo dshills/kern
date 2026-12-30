@@ -183,6 +183,18 @@ impl Typing {
         return sym.kind == syntax.N_NAME && sym.source != 0usize && self.shape(self.facts.as_view()[self.offset + sym.source]).tag == TUPLE
     }
 
+    // A constant or a projection of a temporary can back a borrowed
+    // match arm. Keep the complete owner alive until the match ends.
+    func owns_match(view self, f: view[Unit], stmt: usize) -> bool {
+        if f.ast.flagged(stmt, syntax.F_VIEW) { return true }
+        n := f.ast.child(stmt, 0usize)
+        while f.ast.kind(n) == syntax.N_PAREN { n = f.ast.child(n, 0usize) }
+        k := f.ast.kind(n)
+        if (k == syntax.N_IDENT || k == syntax.N_FIELDX) && self.symbol(n).kind == syntax.N_CONST { return false }
+        if (k == syntax.N_FIELDX || k == syntax.N_INDEX) && !self.call_modes.as_view()[self.offset + n].variant { return false }
+        return !self.is_place(f, n)
+    }
+
     func is_place(view self, f: view[Unit], expr: usize) -> bool {
         n := expr
         while n != 0usize {

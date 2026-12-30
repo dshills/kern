@@ -88,10 +88,6 @@ impl Typing {
         init := f.ast.child(n, 1usize)
         result := zero[Constant]()
         tls := f.ast.kind(n) == syntax.N_GLOBAL
-        if ir.Owns(ctx.layouts, ty) {
-            f.error(n, "IR_UNSUPPORTED", "global storage requires a Copy type", errors)
-            return
-        }
         result.root = self.fold(f, init, ty, ctx, errors)
         if errors.len() != 0usize { return }
         if bytes {
@@ -103,7 +99,7 @@ impl Typing {
             }
         } else if result.root == 0usize {
             if tls { f.error(init, "IR_UNSUPPORTED", "expected a static thread-local initializer", errors); return }
-            // A call or operator is evaluated at every use. Queue a normal
+            // A call, operator or owner is evaluated at every use. Queue a normal
             // function in the defining module so diagnostics, private names
             // and source locations still refer to the initializer.
             result.initializer = self.offset + n
@@ -120,7 +116,10 @@ impl Typing {
     }
 
     func fold(edit self, f: view[Unit], n: usize, ty: usize, ctx: edit[Lowering], errors: edit[Diagnostics]) -> usize {
-        if errors.len() != 0usize { return 0usize }
+        // An owning constant constructs a fresh value at each use. Apply
+        // this recursively so folding a Copy field never skips the owner's
+        // initializer or destructor.
+        if errors.len() != 0usize || ir.Owns(ctx.layouts, ty) { return 0usize }
         k := f.ast.kind(n)
         at := ir_span(f, n)
         a := f.ast.child(n, 0usize)

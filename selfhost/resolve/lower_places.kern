@@ -32,6 +32,7 @@ impl Typing {
             if seq { return value }
             local := fn.slot(0usize, ty)
             fn.effect(ir.Store, local, value, 0usize, at)
+            fn.live(local, true)
             return fn.emit(ir.Op(ir.SlotAddr, ty, local, 0usize, 0usize, at))
         }
         if k == syntax.N_STRING {

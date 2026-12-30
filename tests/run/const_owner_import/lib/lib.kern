@@ -1,0 +1,9 @@
+module lib
+struct Part[T] { Id: u64; Data: T }
+impl[T] Part[T] {
+    destructor(edit self) { print_str("drop "); print_u64(self.Id); println() }
+}
+func make(id: u64) -> Part[Box[u64]] {
+    return Part[Box[u64]] { Id: id, Data: Box[u64].new(id) }
+}
+const PAIR: [2]Part[Box[u64]] = [make(3u64), make(5u64)]

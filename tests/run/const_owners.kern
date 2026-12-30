@@ -1,0 +1,66 @@
+//! phase: 3
+//! expect: output const_owners
+// Each use of a non-Copy const constructs an independent value. A field
+// read in a loop condition must drop its owner before the next evaluation.
+module run
+
+thread_local drops: u64 = 0u64
+struct Token { limit: u64; data: Box[u64] }
+impl Token {
+    destructor(edit self) { drops = drops + 1u64 }
+    func value(view self) -> u64 { return self.data.get() }
+    func me(view self) -> view[Token] { return self }
+}
+const DATA: Box[u64] = Box[u64].new(7u64)
+const ITEM: Token = Token { limit: 4u64, data: DATA }
+const PAIR: [2]Token = [ITEM, ITEM]
+struct Choice { result: Result[Token, u8] }
+const SINGLE: Result[Token, u8] = Ok(ITEM)
+const SAMPLE: Choice = Choice { result: SINGLE }
+
+struct Stamp { id: u64 }
+impl Stamp {
+    destructor(edit self) { print_str("drop "); print_u64(self.id); println() }
+}
+const STAMP: Stamp = Stamp { id: 19u64 }
+const ID: u64 = Stamp { id: 21u64 }.id
+
+func observe(n: u64) {
+    print_u64(n)
+    print_str(" drops ")
+    print_u64(drops)
+    println()
+}
+func main() {
+    a := ITEM
+    b := ITEM
+    observe(a.value() + b.value())
+    drop(a)
+    observe(b.value())
+    drop(b)
+    i := 0u64
+    while i < ITEM.limit { i = i + 1u64 }
+    observe(i)
+    observe(PAIR[1usize].limit)
+    observe(u64(len(PAIR)))
+    observe(ITEM.value())
+
+    // An ignored call ends the borrow immediately. A projected receiver
+    // used in a with, for or match must survive until that scope exits.
+    PAIR[0usize].value()
+    observe(0u64)
+    with v := PAIR[1usize].me() { observe(v.value()) }
+    observe(0u64)
+    for t in PAIR { observe(t.value()); break }
+    observe(0u64)
+    match SINGLE { Ok(n) => observe(n.value()); Err(e) => observe(u64(e)) }
+    observe(0u64)
+    match SAMPLE.result { Ok(n) => observe(n.value()); Err(e) => observe(u64(e)) }
+    observe(0u64)
+
+    s := STAMP
+    print_u64(s.id)
+    println()
+    print_u64(ID)
+    println()
+}

@@ -65,6 +65,7 @@ accepted it. Agreement alone would have missed the bug.
 | String copies | Copying a heap-backed string inside an array duplicated its backing pointer in the Go native build. | Both compilers call the standard library’s `String.clone`. The [string fixture](../../tests/run/string_sso.kern) checks that clearing and reusing the copy preserves the original bytes. |
 | Shared copies | The Go lowerer omitted the type argument to the clone intrinsic. Native code loaded the handle without retaining it. The interpreter retained it. | Check for exactly one `kern_shared_clone` call on a nested shared field in both modes and check the payload after dropping the original. |
 | Constant storage | A swap could modify a projected element of a read-only table even though an ordinary write was rejected. | Validate the same operations on immutable and thread-local arrays. Reject cycles, missing roots and roots of the wrong type. |
+| Move-only constants | Kern rejected owning constants. Go kept projected temporaries alive too long and lost owners on repeated evaluation. | [Trace destruction](../../tests/run/const_owners.kern) at expression and borrow boundaries. [Check an imported array](../../tests/run/const_owner_import/app.kern) on both exits from a fallible index. |
 | Provider captures | A closure can depend on a provider solely through a nested call. | Keep the implicit argument through two nested closures. Two providers with identical layouts must still dispatch to distinct implementations. |
 | Capture state | A callback that wrote first could capture an uninitialized or moved local. A destructor could lend a field and simultaneously capture `self`. | Check the whole binding at argument evaluation, including partial outputs and nested callbacks. Report an independent invalid `out` call inside the callback. |
 | Replacing a capture | The Go checker scheduled a drop of the borrowed callback parameter, which failed IR validation. | Destroy the prior owner through the borrow. Verify the exact destructor order after a move, restoration, replacement and scope exit. |
@@ -471,6 +472,20 @@ accepted it. Agreement alone would have missed the bug.
   Generated LLVM functions carried the sanitizer attributes. Inspection of
   the instrumented counter confirmed both memory checks and atomic callbacks
   in the respective builds. These executions sample thread schedules.
+- A loop that read a field of an owning constant five times left four
+  boxes live in the original Go build. Matching a constant directly also
+  leaked its payload. The extended fixture checks the destructor count
+  inside and after a borrow, a loop with `break` and two matches. The
+  imported array fixture expects reverse destruction on both success and
+  early return through `?`. On both macOS and Linux the self-hosted
+  compiler's output allocated 20 boxes in the first fixture and 4 in
+  the imported fixture. Both finished with zero live allocations and
+  passed AddressSanitizer at `-O2`. Both checkers [reject a write through
+  a borrowed arm](../../tests/selfhost_match_edit_test.go) at the same
+  byte in debug and release, including for an imported constant.
+  [Incremental tests](../../tests/selfhost_affected_test.go) edit and
+  restore an initializer, its helper and the destructor independently.
+  Only the test that reads the derived constant reruns.
 - A regression combines a packed constant table, a captured capability,
   recursive calls and 128 workers. Worker `k` must return
   `10 + 64*k + 16*(1+2+3+4)`. The sum was 541,952, and the parent retained

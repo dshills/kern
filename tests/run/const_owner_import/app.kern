@@ -1,0 +1,21 @@
+//! phase: 3
+//! expect: output const_owner_import
+// The array exists before the index is evaluated. Both exits must drop
+// its elements in reverse order, even when the index returns an error.
+module app
+import "lib"
+func pick(ok: bool) -> Result[usize, u8] {
+    if ok { return Ok(1usize) }
+    return Err(7u8)
+}
+func read(ok: bool) -> Result[u64, u8] {
+    x := lib.PAIR[pick(ok)?].Id
+    print_str("read\n")
+    return Ok(x)
+}
+func main() {
+    match read(false) { Ok(n) => print_u64(n); Err(e) => print_u64(u64(e)) }
+    println()
+    match read(true) { Ok(n) => print_u64(n); Err(e) => print_u64(u64(e)) }
+    println()
+}

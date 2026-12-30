@@ -231,14 +231,16 @@ impl Typing {
                 f.error(a, "TYPE_MISMATCH", "match requires a union", errors)
                 return
             }
-            owned := f.ast.flagged(n, syntax.F_VIEW) || !self.is_place(f, a)
+            owned := self.owns_match(f, n)
             if owned && self.symbols.as_view()[owner.key].destructor_declared {
                 f.error(a, "OWN_DESTRUCTURE_DESTRUCTOR", "cannot dismantle a value with a destructor", errors)
                 return
             }
             covered := 0usize
             wildcard := false
-            editable := owned || self.place_mutable(f, a)
+            // A projected temporary may back an arm, but only an
+            // editable place can lend write access to a borrowed arm.
+            editable := owned || (self.is_place(f, a) && self.place_mutable(f, a))
             origin := self.local_root(f, a)
             i := 0usize
             while i < f.ast.child_count(b) {

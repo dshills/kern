@@ -1276,7 +1276,7 @@ to the hosted runtime for traps.
 | Supported today | Boundary |
 | --- | --- |
 | Free functions, direct calls, recursion and imports | An executable needs a non-generic `main` with a body, no parameters or capability requirements, and an integer or unit result. Parameters may use value, `own`, `view`, `edit` or `out` conventions. |
-| [Constants](resolve/lower_constants.kern) and thread-local storage | Fold scalar and aggregate literals, references and projections. Share immutable aggregate storage. Evaluate non-foldable constants at each use. Each thread starts with its own static initializer. |
+| [Constants](resolve/lower_constants.kern) and thread-local storage | Fold Copy literals, references and projections when they require no run-time initialization or destruction. Share immutable Copy tables. Construct move-only values at each use and retain them through the last borrow. Thread-local storage still requires a static Copy initializer. |
 | Immutable byte views | A `view[]u8` constant can name a string literal or another such constant, including an imported one. Dynamic slice initializers are unsupported. |
 | [C interop](ir/ffi.kern) | Import and export `extern "C"` functions with scalar or `RawPtr[T]` arguments and results. Passing a record by value still requires target-specific ABI lowering. |
 | [Capabilities](#capability-injection) | Specialize functions and methods for concrete providers. Forward implicit borrows through calls, nested blocks and closures. |
@@ -1486,8 +1486,8 @@ The 28 control-flow cases cover legal and illegal exits, definite
 initialization, moves and live worker borrows.
 Both prelude modes also matched all 164 front-end rejections in the negative
 and adversarial suites, including 77 ownership and initialization cases.
-All 515 hosted acceptance fixtures passed with zero deferred expressions in both
-modes. This includes 183 runtime fixtures and 332 other programs.
+All 517 hosted acceptance fixtures passed with zero deferred expressions in both
+modes. This includes 185 runtime fixtures and 332 other programs.
 
 `types` validates budget syntax. For projects with declared budgets,
 `check` and `build` count `bounds_checks`, `copies` and `allocations` on
@@ -1763,9 +1763,9 @@ and `tls`.
 The [coverage script](../scripts/selfhost-coverage.sh) checks release
 emission and Clang compilation for every single-file runtime program.
 The script fails on unsupported features, unexpected diagnostics, partial
-output on error or malformed LLVM. Clang accepted all 180 single-file
+output on error or malformed LLVM. Clang accepted all 181 single-file
 fixtures. The native test harness separately discovers the complete
-`tests/run` inventory and executes it, including all three multi-file
+`tests/run` inventory and executes it, including all four multi-file
 projects. The inventory is shared with the reference harness.
 
 The harness also discovers and runs all ten example projects with a

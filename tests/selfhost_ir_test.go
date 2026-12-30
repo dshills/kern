@@ -549,6 +549,14 @@ litmus/message_passing litmus/store_buffering
 						// Keep the failure-hook and heap-use assertions independent
 						// of leak checking. A missing allocation can be a bug too.
 						switch name {
+						case "const_owners", "const_owner_import":
+							want := uint64(20)
+							if name == "const_owner_import" {
+								want = 4
+							}
+							if report.Total != want {
+								t.Fatalf("expected %d fresh boxes, got %+v", want, report)
+							}
 						case "box_try_new_oom", "pool_alloc_with_oom", "pool_alloc_with_ctx_oom":
 							if report.Total != 0 {
 								t.Fatalf("allocation succeeded despite hook: %+v", report)
