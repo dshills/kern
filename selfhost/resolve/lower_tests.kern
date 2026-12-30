@@ -24,6 +24,11 @@ func test_driver(g: view[Graph], c: view[Typing], ctx: edit[Lowering], program: 
         with f := g.files.get(test.decl.file) {
             target := ctx.request(f, test.decl.node, scope, 0usize, 0usize, errors)
             if target >= program.Funcs.len() { f.error(test.decl.node, "IR_TEST", "missing test body", errors); return }
+            // Keep the property's own entry observable even when a release
+            // build could inline its whole body into a generated wrapper.
+            if g.guided && test.property.cases != 0usize {
+                with fn := program.Funcs.at(target) { fn.Root = true }
+            }
             target = with_hooks(f, def, target, offset, ctx, program, errors)
             if errors.len() != 0usize { return }
             // The report reserves zero for return. IR numbers traps from zero.

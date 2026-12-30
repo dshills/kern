@@ -203,6 +203,16 @@ impl PropertyInput {
     }
 }
 
+func write_coverage(stats: GuideStats, o: edit[str.String]) {
+    o.push_str("{\"edges\":")
+    num_count(o, stats.edges)
+    o.push_str(",\"corpus\":")
+    num_count(o, stats.corpus)
+    o.push_str(",\"mutations\":")
+    num_count(o, stats.mutations)
+    o.push(125u8)
+}
+
 impl Property {
     func replay(view self) -> str.String {
         if self.tape.len() == 0usize { return str.String.from("-") }
@@ -216,6 +226,10 @@ impl Property {
         num_count(o, self.passed)
         o.push_str(",\"seed\":")
         o.push_u64(self.seed)
+        match self.coverage {
+            Some(stats) => { o.push_str(",\"coverage\":"); write_coverage(stats, o) }
+            None => {}
+        }
         if self.previous.len() != 0usize {
             o.push_str(",\"previous\":")
             json.write_string(self.previous.as_view(), o)
@@ -270,6 +284,18 @@ impl Property {
     }
 
     func explain(view self, cfg: view[Driver], name: view[]u8, o: edit[str.String]) {
+        match self.coverage {
+            Some(stats) => {
+                o.push_str(" [")
+                num_count(o, stats.edges)
+                o.push_str(" edges, ")
+                num_count(o, stats.corpus)
+                o.push_str(" retained, ")
+                num_count(o, stats.mutations)
+                o.push_str(" mutations]")
+            }
+            None => {}
+        }
         if !self.failed {
             o.push_str(" [")
             num_count(o, self.passed)

@@ -103,6 +103,21 @@ cmp "$tmp/canonical" "$tmp/format me.kern"
 (cd examples/properties && ../../bin/kern test --human --cases=8 --seed=0) > "$tmp/prop"
 grep -Fxq 'PASS bytes.test_round_trip [8 property cases, seed 0]' "$tmp/prop"
 
+# Exercise the packaged helper and emitted edge IDs with Go unavailable.
+# Keep the original lab intact for the byte-for-byte repack below.
+cp -R examples/property_lab "$tmp/lab"
+sed 's/return d == 4u8/return false/' examples/property_lab/lab.kern > "$tmp/lab/lab.kern"
+compiler="$PWD/bin/kern"
+(
+    cd "$tmp/lab"
+    status=0
+    "$compiler" test --run=marker --fuzz --capture > "$tmp/marker" || status=$?
+    test "$status" = 1
+    grep -Fq '"replay":"1,2,3,4"' "$tmp/marker"
+    grep -Fq '"mutations":65' "$tmp/marker"
+    test -f kern.regressions/test_marker-7b1f5d59e05abc66f78fd966.json
+)
+
 # A second archive must be independent of the build path, input compiler
 # location, timestamps and umask. Reuse the packaged scripts and sources.
 (umask 077; scripts/selfhost-package.sh "$tmp/second build")

@@ -82,6 +82,7 @@ impl DevCycle {
 impl DevCycle {
     func test_report(edit self, cfg: view[Driver], tests: view[Vec[TestSpec]], rows: view[Vec[Vec[Observation]]]) {
         failures := str.String.new()
+        coverage := str.String.new()
         captured := Vec[str.String].new()
         counts := zero[Counts]()
         trials := 0usize
@@ -100,6 +101,15 @@ impl DevCycle {
                     failures.push_str(row.as_view())
                 }
                 trials = trials + test.property.passed
+                match test.property.coverage {
+                    Some(stats) => {
+                        if coverage.len() != 0usize { coverage.push(44u8) }
+                        json.write_string(test.name.as_view(), coverage)
+                        coverage.push(58u8)
+                        write_coverage(stats, coverage)
+                    }
+                    None => {}
+                }
                 regressions = regressions + test.property.regressions
                 if test.property.previous.len() != 0usize { retries = retries + 1usize }
                 if test.property.failed && test.property.regression.len() == 0usize && !test.property.previous.equals("fail") {
@@ -119,6 +129,11 @@ impl DevCycle {
                 self.extra.push(93u8)
             }
             if trials != 0usize { self.extra.push_str(",\"property_cases\":"); self.extra.push_u64(u64(trials)) }
+            if coverage.len() != 0usize {
+                self.extra.push_str(",\"coverage\":{")
+                self.extra.push_str(coverage.as_view())
+                self.extra.push(125u8)
+            }
             if retries != 0usize { self.extra.push_str(",\"property_retries\":"); self.extra.push_u64(u64(retries)) }
             if regressions != 0usize { self.extra.push_str(",\"regression_cases\":"); self.extra.push_u64(u64(regressions)) }
             if captured.len() != 0usize { self.extra.push_str(",\"captured\":"); dev_strings(captured, self.extra) }

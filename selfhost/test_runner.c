@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -27,6 +29,35 @@ extern int32_t kern_run_main(int32_t (*)(void));
 static char *executable;
 static void (*selected)(void);
 enum { report_fd = 3 };
+
+// Only instrumented binaries supply a dense edge count. An observed
+// property owns its bitmap until process exit, including worker threads.
+__attribute__((weak)) const uint64_t kern_test_edge_count = 0;
+static unsigned char *coverage;
+
+static size_t coverage_bytes(void) {
+    if (kern_test_edge_count > 8ULL * 1024 * 1024 * 8) return 0;
+    return (size_t)((kern_test_edge_count + 7) / 8);
+}
+
+void kern_test_edge(uint64_t id) {
+    if (coverage && id < kern_test_edge_count)
+        __atomic_fetch_or(coverage + id / 8, (unsigned char)(1u << (id % 8)), __ATOMIC_RELAXED);
+}
+
+static int attach_coverage(void) {
+    size_t bytes = coverage_bytes();
+    struct stat st;
+    if (!bytes || fstat(report_fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_nlink || st.st_size != (off_t)(bytes + 1)) return -1;
+    void *map = mmap(NULL, bytes + 1, PROT_READ | PROT_WRITE, MAP_SHARED, report_fd, 0);
+    if (map == MAP_FAILED || close(report_fd)) return -1;
+    coverage = map;
+    // This byte is private to the protocol. A failed mapping must never
+    // be reported as a property that ran and covered no edges.
+    coverage[bytes] = 1;
+    return 0;
+}
 
 static void report_trap(void *info) {
     // TrapInfo.kind is the first byte. The handler may run on a signal stack.
@@ -92,7 +123,7 @@ static int capture_bytes(struct capture *c, int stream, unsigned char *buf, size
     // Only overflow from a two-configuration run needs disk space.
     // Keep it in the compiler's private scratch directory for an exact
     // comparison even when the first 64 KiB agree.
-    if (c->mode == 'n' || c->different) return 0;
+    if (c->mode == 'n' || c->mode == 'g' || c->different) return 0;
     if (!c->spill) {
         c->spill = fopen(c->path, c->mode == 'w' ? "wbx" : "rb");
         if (!c->spill) {
@@ -119,9 +150,12 @@ static int observe(char **argv) {
     char *end;
     long seconds = strtol(argv[2], &end, 10);
     if (*end || seconds < 1 || seconds > 3600 || strlen(argv[3]) != 1 ||
-        !strchr("nwr", argv[3][0])) return 2;
+        !strchr("nwrg", argv[3][0])) return 2;
     struct capture c = {.mode = argv[3][0], .path = argv[4]};
     char *args[] = {executable, "--kern-observed", argv[5], NULL};
+    FILE *backing = NULL;
+    unsigned char *bitmap = MAP_FAILED;
+    size_t bytes = 0;
     int fd[2][2] = {{-1, -1}, {-1, -1}};
     int result = 1, status = 0, timeout = 0, pending[2] = {-1, -1};
     pid_t child = -1;
@@ -141,6 +175,19 @@ static int observe(char **argv) {
             posix_spawn_file_actions_adddup2(&actions, fd[i][1], i + 1) ||
             posix_spawn_file_actions_addclose(&actions, fd[i][1])) goto done;
         p[i] = (struct pollfd){.fd = fd[i][0], .events = POLLIN};
+    }
+    if (c.mode == 'g') {
+        // A fresh, unlinked backing file keeps concurrent trials separate.
+        // Duplicate it after the pipe actions, which may use report_fd.
+        bytes = coverage_bytes();
+        if (!bytes || !(backing = tmpfile())) goto done;
+        int src = fileno(backing);
+        if (ftruncate(src, (off_t)(bytes + 1)) ||
+            posix_spawn_file_actions_adddup2(&actions, src, report_fd) ||
+            posix_spawn_file_actions_addclose(&actions, src)) goto done;
+        bitmap = mmap(NULL, bytes + 1, PROT_READ, MAP_SHARED, src, 0);
+        if (bitmap == MAP_FAILED) goto done;
+        args[1] = "--kern-guided";
     }
     int64_t start = monotonic_ms();
     if (start < 0 || posix_spawnp(&child, executable, &actions, &attr, args, environ)) {
@@ -197,13 +244,21 @@ static int observe(char **argv) {
         if (fgetc(c.spill) != EOF) c.different = 1;
         if (ferror(c.spill)) goto done;
     }
-    // Five bytes precede the stdout head. Stderr carries its own tail.
+    // Guided trials insert an eight-byte little-endian bitmap length and
+    // the bitmap between the ordinary status header and the stdout head.
     // Keep the status and signal distinct, including a deliberate exit(134).
     unsigned char header[] = {WIFEXITED(status) ? WEXITSTATUS(status) : 0,
         WIFSIGNALED(status) ? WTERMSIG(status) : 0, timeout, c.truncated, c.different};
     size_t endpos = c.err % capture_limit;
-    if (fwrite(header, 1, sizeof header, stdout) != sizeof header ||
-        fwrite(c.head, 1, c.out, stdout) != c.out || fflush(stdout)) goto done;
+    if (bytes && !timeout && !bitmap[bytes]) goto done;
+    if (fwrite(header, 1, sizeof header, stdout) != sizeof header) goto done;
+    if (bytes) {
+        unsigned char length[8];
+        for (size_t i = 0; i < sizeof length; i++) length[i] = (unsigned char)(bytes >> (8 * i));
+        if (fwrite(length, 1, sizeof length, stdout) != sizeof length ||
+            fwrite(bitmap, 1, bytes, stdout) != bytes) goto done;
+    }
+    if (fwrite(c.head, 1, c.out, stdout) != c.out || fflush(stdout)) goto done;
     if (c.err >= capture_limit &&
         fwrite(c.tail + endpos, 1, capture_limit - endpos, stderr) != capture_limit - endpos) goto done;
     if (fwrite(c.tail, 1, endpos, stderr) != endpos || fflush(stderr)) goto done;
@@ -215,6 +270,8 @@ done:
     }
     for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++)
         if (fd[i][j] >= 0) close(fd[i][j]);
+    if (bitmap != MAP_FAILED && munmap(bitmap, bytes + 1)) result = 1;
+    if (backing && fclose(backing)) result = 1;
     if (c.spill && fclose(c.spill)) result = 1;
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attr);
@@ -235,7 +292,8 @@ int32_t kern_test_main(int32_t argc, char **argv, int32_t (*driver)(void),
     // Internal runner calls address the validated instruction directly.
     int trap = argc == 3 && strcmp(argv[1], "--kern-trap-test") == 0;
     int ordinary = argc == 3 && strcmp(argv[1], "--kern-test") == 0;
-    int observed = argc == 3 && strcmp(argv[1], "--kern-observed") == 0;
+    int guided = argc == 3 && strcmp(argv[1], "--kern-guided") == 0;
+    int observed = guided || (argc == 3 && strcmp(argv[1], "--kern-observed") == 0);
     if (!trap && !ordinary && !observed && argc != 2) return 2;
     const char *number = argv[argc - 1];
     if (!*number || number[strspn(number, "0123456789")]) return 2;
@@ -249,6 +307,7 @@ int32_t kern_test_main(int32_t argc, char **argv, int32_t (*driver)(void),
         }
     }
     if (i >= count || !cases[i]) return 2;
+    if (guided && attach_coverage()) return 1;
     selected = cases[i];
 #ifdef __linux__
     // Piped core handlers can serialize simultaneous expected traps, even

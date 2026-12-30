@@ -237,6 +237,7 @@ func Internal(s: Step) -> Step {
 }
 
 struct Function nocopy {
+    edge_base: usize
     name: str.String
     CName: str.String
     // Source operations that need no explicit instruction after lowering.
@@ -259,10 +260,10 @@ struct Function nocopy {
 }
 
 struct File nocopy { path: str.String; lines: Vec[usize]; size: usize }
-struct Program nocopy { Data: StaticData; Tables: Vec[Table]; Layouts: Vec[Layout]; Files: Vec[File]; Funcs: Vec[Function]; Entry: usize }
+struct Program nocopy { Data: StaticData; Tables: Vec[Table]; Layouts: Vec[Layout]; Files: Vec[File]; Funcs: Vec[Function]; Entry: usize; edge_count: usize }
 
 func New() -> Program {
-    return Program { Data: NewData(), Tables: Vec[Table].new(), Layouts: Vec[Layout].new(), Files: Vec[File].new(), Funcs: Vec[Function].new(), Entry: 0usize }
+    return Program { Data: NewData(), Tables: Vec[Table].new(), Layouts: Vec[Layout].new(), Files: Vec[File].new(), Funcs: Vec[Function].new(), Entry: 0usize, edge_count: 0usize }
 }
 
 func Source(path: view[]u8, src: view[]u8) -> File {
@@ -278,7 +279,7 @@ func Source(path: view[]u8, src: view[]u8) -> File {
 
 func NewFunction(name: own str.String, file: usize, result: usize, params: usize) -> Function {
     return Function { name: name, CName: str.String.new(), SourceEffects: 0usize, outputs_lowered: false, Imported: false, Omitted: false, Root: false, File: file, Result: result, ReturnsAddress: false, ClosureType: Void, params: params,
-        Live: Vec[bool].new(), Slots: Vec[Slot].new(), code: Vec[Step].new(), labels: Vec[usize].new(),
+        edge_base: 0usize, Live: Vec[bool].new(), Slots: Vec[Slot].new(), code: Vec[Step].new(), labels: Vec[usize].new(),
         Args: Vec[usize].new(), Strings: Vec[str.String].new() }
 }
 

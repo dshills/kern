@@ -46,11 +46,13 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("       kern dev --stdio [-o PATH] [FILE...]\n\n")
         message.push_str("Watch and test after edits. Use --once for one cycle or --json for structured output.\n")
         message.push_str("In a persistent test session, --affected selects tests after edits. Add --explain to see why.\n")
+        message.push_str("Use --fuzz to guide property trials with native coverage. Add --capture to save failures.\n")
         message.push_str("With --stdio send one command per line (check, test, capture, run, build).\n")
         message.push_str("Each reply is JSON. Set -o PATH for build. Close stdin to finish.\n")
     } else if str.equal(cmd, "test") {
         message.push_str(" [--human | --json] [--opt=debug|release] [FILE...]\n")
         message.push_str("  --run=REGEXP   Filter test names\n  --jobs=N       Limit parallel tests\n  --timeout=N    Set the per-test timeout in seconds\n")
+        message.push_str("  --fuzz         Guide property inputs with native edge coverage in one build mode\n")
         message.push_str("  --seed=N       Choose a property seed\n  --cases=N      Set trials per property\n  --replay=TAPE  Run one recorded case instead of generating trials\n  --capture      Save minimized failures in kern.regressions/\n")
     } else if str.equal(cmd, "build") || str.equal(cmd, "run") {
         build := str.equal(cmd, "build")

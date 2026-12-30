@@ -117,6 +117,7 @@ impl DevCycle {
         if cfg.opt == 0usize { cfg.opt = DEBUG_BUILD }
         self.graph.release = cfg.opt == RELEASE_BUILD
         self.graph.supervised = self.action.equals("test")
+        self.graph.guided = cfg.guided && self.graph.supervised
         self.graph.enforce_budgets = true
         self.graph.stack_bytes = defaults.stack
         include_tests := self.action.equals("check") || self.action.equals("test")

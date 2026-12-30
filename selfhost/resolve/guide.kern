@@ -1,0 +1,113 @@
+// Each property starts with a fresh guide. A bit identifies a single
+// instrumented edge in this build, including function entry.
+module resolve
+
+struct GuideStats { edges: usize; corpus: usize; mutations: usize }
+
+struct Guide nocopy {
+    choices: Choices; seen: Vec[u8]; corpus: Vec[Vec[u64]]
+    probe: usize; stats: GuideStats
+}
+
+func new_guide(seed: u64) -> Guide {
+    return Guide { choices: Choices { state: seed }, seen: Vec[u8].new(),
+        corpus: Vec[Vec[u64]].new(), probe: 0usize, stats: zero[GuideStats]() }
+}
+
+impl Guide {
+    func observe(edit self, tape: view[]u64, coverage: view[]u8) {
+        if self.seen.len() < len(coverage) { self.seen.resize(len(coverage), 0u8) }
+        fresh := 0usize
+        with seen := self.seen.as_edit() {
+            for i in 0usize..len(coverage) {
+                bits := coverage[i]
+                if bits == 0u8 { continue }
+                merged := seen[i] | bits
+                fresh = fresh + usize(count_ones(merged ^ seen[i]))
+                seen[i] = merged
+            }
+        }
+        self.stats.edges = self.stats.edges + fresh
+        // Count every new edge, but retain at most 128 KiB of choices,
+        // even when a long saved regression is the first input to run.
+        if fresh == 0usize || len(tape) > 256usize { return }
+        if self.corpus.len() == 64usize { self.corpus.remove_prefix(1usize) }
+        seed := Vec[u64].new()
+        seed.extend(tape)
+        self.corpus.push(seed)
+        self.stats.corpus = self.corpus.len()
+        self.probe = 0usize
+    }
+
+    func pick(edit self, n: usize) -> usize {
+        return usize(self.choices.draw() % u64(n))
+    }
+
+    // Mutate one word. Preserve the reference runner's draw order so
+    // equivalent coverage decisions produce the same sequence of tapes.
+    func mutate(edit self, p: view[Property], tape: edit[Vec[u64]]) -> usize {
+        n := tape.len()
+        if p.inputs.len() == 0usize && self.pick(4usize) != 0usize {
+            n = 4usize << u32(self.pick(3usize))
+        }
+        i := self.pick(n)
+        mask := 18446744073709551615u64
+        if p.inputs.len() != 0usize { mask = p.inputs.get(i).mask }
+        old := tape.as_view()[i]
+        value := old
+        op := self.pick(8usize)
+        if op < 2usize {
+            value = wrapping_add(old, 1u64)
+        } else if op < 4usize {
+            value = wrapping_sub(old, 1u64)
+        } else if op < 6usize {
+            bit := self.pick(usize(64u32 - count_leading_zeros(mask)))
+            value = old ^ (1u64 << u32(bit))
+        } else if op == 6usize {
+            value = u64(self.pick(16usize))
+        } else {
+            source := self.pick(tape.len())
+            value = tape.as_view()[source]
+        }
+        value = value & mask
+        if value == old { value = value ^ 1u64 }
+        with word := tape.at(i) { word = value }
+        return i
+    }
+
+    func next(edit self, p: view[Property], k: usize) -> Vec[u64] {
+        // Keep the boundary suite and one fresh input in every four.
+        if k < 7usize || k % 4usize == 0usize || self.corpus.len() == 0usize { return p.trial(k) }
+        self.stats.mutations = self.stats.mutations + 1usize
+        width := 8usize
+        if p.inputs.len() != 0usize && p.inputs.len() < width { width = p.inputs.len() }
+        sweep := self.stats.mutations % 2usize == 1usize && self.probe < width * 8usize
+        count := self.corpus.len()
+        index := count - 1usize
+        if !sweep && self.pick(2usize) == 0usize { index = self.pick(count) }
+        tape := Vec[u64].new()
+        with parent := self.corpus.get(index).as_view() {
+            if p.inputs.len() == 0usize {
+                // Shrinking may have omitted a suffix of zero words.
+                tape.extend(parent)
+                if tape.len() < 128usize { tape.resize(128usize, 0u64) }
+            } else {
+                for j in 0usize..p.inputs.len() { tape.push(argument(parent, j, p.inputs.get(j).mask)) }
+            }
+        }
+        i := 0usize
+        if sweep {
+            // Try +1, -1, +2, -2, ... across the newest seed's prefix.
+            i = self.probe % width
+            step := self.probe / width
+            delta := u64(step / 2usize + 1usize)
+            if step % 2usize != 0usize { delta = wrapping_sub(0u64, delta) }
+            self.probe = self.probe + 1usize
+            with word := tape.at(i) { word = wrapping_add(word, delta) }
+        } else { i = self.mutate(p, tape) }
+        if p.inputs.len() != 0usize {
+            with word := tape.at(i) { word = p.inputs.get(i).constrain(word, false) }
+        }
+        return tape
+    }
+}

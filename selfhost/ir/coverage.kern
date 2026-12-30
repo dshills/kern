@@ -1,0 +1,52 @@
+// Allocate dense edge IDs once, after Kern's transformations and before
+// splitting the module. Every object must agree on the bitmap numbering.
+module ir
+import "std/str"
+
+func edge_width(s: Step) -> usize {
+    if s.op == Jump { return 1usize }
+    if s.op != Branch { return 0usize }
+    if s.y == s.z { return 1usize }
+    return 2usize
+}
+
+impl Program {
+    func cover_tests(edit self, functions: usize, libraries: view[]bool) -> bool {
+        count := 0usize
+        for i in 0usize..functions {
+            with fn := self.Funcs.at(i) {
+                if fn.Imported || fn.Omitted || libraries[fn.File] { continue }
+                // Zero disables instrumentation. The first ID in the
+                // function belongs to its entry from the caller.
+                fn.edge_base = count + 1usize
+                count = count + 1usize
+                for s in fn.code.as_view() { count = count + edge_width(s) }
+            }
+        }
+        // Keep the per-trial map within the supervisor's 8 MiB limit.
+        if count > 67108864usize { return false }
+        self.edge_count = count
+        return true
+    }
+}
+
+func hit_edge(o: edit[str.String], id: usize) {
+    ref(o, "  call void @kern_test_edge(i64 ", id)
+    o.push_str(")\n")
+}
+
+// Select the outgoing edge with the original branch predicate. Avoid
+// splitting blocks or inserting additional control flow into tested code.
+func trace_edges(o: edit[str.String], s: Step, id: usize) -> usize {
+    width := edge_width(s)
+    if width == 1usize { hit_edge(o, id) }
+    if width == 2usize {
+        ref(o, "  %edge.", id)
+        ref(o, " = select i1 %v", s.x)
+        ref(o, ", i64 ", id)
+        ref(o, ", i64 ", id + 1usize)
+        ref(o, "\n  call void @kern_test_edge(i64 %edge.", id)
+        o.push_str(")\n")
+    }
+    return id + width
+}

@@ -7,11 +7,11 @@ fi
 tree=$1
 cd "$(dirname "$0")/.."
 mkdir "$tree"
-mkdir -p "$tree"/{scripts,examples/selfhost_ir,examples/properties,examples/selfhost_parser/syntax,examples/testing/stack,selfhost/ir,selfhost/resolve,runtime/hosted/src,std,tests/run,tests/ffi}
-for dir in selfhost selfhost/ir selfhost/resolve examples/selfhost_parser/syntax examples/selfhost_ir examples/properties examples/testing examples/testing/stack std; do
+mkdir -p "$tree"/{scripts,examples/selfhost_ir,examples/properties,examples/property_lab,examples/selfhost_parser/syntax,examples/testing/stack,selfhost/ir,selfhost/resolve,runtime/hosted/src,std,tests/run,tests/ffi}
+for dir in selfhost selfhost/ir selfhost/resolve examples/selfhost_parser/syntax examples/selfhost_ir examples/properties examples/property_lab examples/testing examples/testing/stack std; do
     cp "$dir"/*.kern "$tree/$dir/"
 done
-for dir in selfhost examples/selfhost_ir examples/properties examples/testing; do
+for dir in selfhost examples/selfhost_ir examples/properties examples/property_lab examples/testing; do
     cp "$dir/kern.mod" "$tree/$dir/"
 done
 cp selfhost/{test_runner.c,PACKAGE.md} "$tree/selfhost/"

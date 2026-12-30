@@ -10,6 +10,7 @@ struct PropertyInput nocopy {
 }
 
 struct Property nocopy {
+    coverage: Option[GuideStats]
     cases: usize; seed: u64; invalid_range: bool; inputs: Vec[PropertyInput]
     saved: Vec[SavedCase]; regressions: usize; regression: str.String; captured: str.String
     retry: Vec[u64]; previous: str.String
@@ -19,7 +20,7 @@ struct Property nocopy {
 func new_property() -> Property {
     return Property { invalid_range: false, cases: 0usize, seed: 1u64, inputs: Vec[PropertyInput].new(),
         saved: Vec[SavedCase].new(), regressions: 0usize, regression: str.String.new(), captured: str.String.new(),
-        retry: Vec[u64].new(), previous: str.String.new(),
+        coverage: None, retry: Vec[u64].new(), previous: str.String.new(),
         passed: 0usize, steps: 0usize, failed: false, tape: Vec[u64].new() }
 }
 

@@ -380,10 +380,13 @@ impl Function {
                 o.push_str(" = alloca { i8, ptr }\n")
             }
         }
+        edge := self.edge_base
+        if edge != 0usize { hit_edge(o, edge - 1usize) }
         o.push_str("  br label %b0\n")
         i = 0usize
         proofs := self.bounds(layouts)
         while i < self.code.len() {
+            if edge != 0usize { edge = trace_edges(o, self.code.as_view()[i], edge) }
             self.instruction(o, id, i, self.code.as_view()[i], layouts, unaligned, proofs.len() != 0usize && proofs.as_view()[i])
             i = i + 1usize
         }
@@ -444,6 +447,13 @@ impl Program {
     }
 
     func llvm_part(view self, o: edit[str.String], stack_bytes: u64, trim_prefix: view[]u8, extend_c: bool, part: Partition) {
+        if self.edge_count != 0usize {
+            o.push_str("declare void @kern_test_edge(i64)\n")
+            if part.index == 0usize {
+                ref(o, "@kern_test_edge_count = constant i64 ", self.edge_count)
+                o.push(10u8)
+            }
+        }
         o.push_str("@kern_rt_abi_3 = external constant i32\ndeclare void @kern_start(ptr)\ndeclare i32 @kern_run_main(ptr)\n")
         o.push_str("declare void @kern_set_args(i32, ptr)\ndeclare void @kern_set_file(ptr)\ndeclare void @kern_set_lines(ptr, i64)\n")
         o.push_str("declare void @kern_trap(i32, i64, i64, ptr) noreturn cold\ndeclare void @print_i64(i64)\ndeclare void @print_u64(i64)\n")

@@ -10,7 +10,7 @@ import "std/time"
 struct Observation nocopy {
     release: bool; outcome: str.String; status: i32; millis: u64
     kind: str.String; file: str.String; start: usize; end: usize; line: u64; col: u64; message: str.String
-    output: Vec[u8]; truncated: bool; different: bool
+    output: Vec[u8]; truncated: bool; different: bool; coverage: Vec[u8]
 }
 
 func run_suite(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]]) -> Result[i32, io.IoErr] {
@@ -93,11 +93,12 @@ func prepare_suite(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]]
             j = j - 1usize
         }
     }
-    if cfg.replay {
+    if cfg.replay || cfg.guided {
         selected := false
         for test in tests.as_view() {
             if test.property.cases == 0usize || (cfg.opt == RELEASE_BUILD && test.expected == 8usize) { continue }
             selected = true
+            if cfg.guided { break }
             bad := test.property.outside(cfg.tape.as_view())
             if bad != test.property.inputs.len() {
                 msg := str.String.from("--replay input for ")
@@ -107,7 +108,13 @@ func prepare_suite(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]]
                 errors.add(test.file.as_view(), test.start, test.end, "CLI_INVALID_FLAGS", msg.as_view()); return
             }
         }
-        if !selected { errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", "--replay selected no runnable properties, check --run and the test files"); return }
+        if !selected {
+            flag := str.String.from("--replay")
+            if cfg.guided { flag = str.String.from("--fuzz") }
+            flag.push_str(" selected no runnable properties, check --run and the test files")
+            errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", flag.as_view())
+            return
+        }
     }
     if !cfg.replay || cfg.capture {
         match load_saved(cfg, root, tests, corpus, errors) {
@@ -200,7 +207,7 @@ func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, release: 
         }
         if tests.get(i).property.cases != 0usize || (release && tests.get(i).expected == 8usize) { continue }
         path := overflow_path(debug, i)
-        match run_observed(cfg, binary, path.as_view(), tests.get(i).ordinal, timeout.as_view(), release, false, "") {
+        match run_observed(cfg, binary, path.as_view(), tests.get(i).ordinal, timeout.as_view(), release, false, "", false) {
             Ok(run) => { with q := pool.lock() { q.rows.at(i).push(run) } }
             Err(err) => { stop_suite(pool, err); return }
         }
@@ -210,13 +217,13 @@ func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, release: 
 // The child observes only the tape for its own trial. The compiler and
 // other workers never mutate their process-wide environment.
 func run_observed(cfg: view[Driver], binary: view[]u8, path: view[]u8, ordinal: usize,
-                  timeout: view[]u8, release: bool, property: bool, tape: view[]u8) -> Result[Observation, io.IoErr] {
+                  timeout: view[]u8, release: bool, property: bool, tape: view[]u8, guided: bool) -> Result[Observation, io.IoErr] {
     index := str.String.new()
     index.push_u64(u64(ordinal))
     cmd := process.Command.new(binary)
     cmd.arg("--kern-observe")
     cmd.arg(timeout)
-    if cfg.opt != 0usize { cmd.arg("n") } else if release { cmd.arg("r") } else { cmd.arg("w") }
+    if guided { cmd.arg("g") } else if cfg.opt != 0usize { cmd.arg("n") } else if release { cmd.arg("r") } else { cmd.arg("w") }
     cmd.arg(path)
     cmd.arg(index.as_view())
     if property { cmd.env_set("KERN_PROP_TAPE", tape) }
@@ -224,7 +231,14 @@ func run_observed(cfg: view[Driver], binary: view[]u8, path: view[]u8, ordinal: 
     raw := cmd.output("")?
     elapsed := started.elapsed()
     if !raw.status.success() || raw.stdout.len() < 5usize { return Err(io.err_of(5i32)) }
-    return Ok(observe(cfg, raw.stdout.as_view(), raw.stderr.as_view(), release, elapsed.as_millis()))
+    bytes := 0usize
+    if guided {
+        if raw.stdout.len() < 13usize { return Err(io.err_of(5i32)) }
+        size := load_le[u64](raw.stdout.as_view(), 5usize)
+        if size == 0u64 || size > 8388608u64 || usize(size) > raw.stdout.len() - 13usize { return Err(io.err_of(5i32)) }
+        bytes = usize(size)
+    }
+    return Ok(observe(cfg, raw.stdout.as_view(), raw.stderr.as_view(), release, elapsed.as_millis(), bytes))
 }
 
 func stop_suite(pool: view[Mutex[SuiteQueue]], err: io.IoErr) {
@@ -235,13 +249,18 @@ func stop_suite(pool: view[Mutex[SuiteQueue]], err: io.IoErr) {
 }
 
 // The supervisor supplies exit, signal, timeout, truncation and overflow
-// comparison flags as five bytes. Only the remaining bytes are user output.
-func observe(cfg: view[Driver], data: view[]u8, stderr: view[]u8, release: bool, ms: u64) -> Observation {
+// comparison flags as five bytes. Guided trials add a length and bitmap
+// before the captured stdout. Never interpret user output as coverage.
+func observe(cfg: view[Driver], data: view[]u8, stderr: view[]u8, release: bool, ms: u64, bytes: usize) -> Observation {
     captured := Vec[u8].new()
-    captured.extend(data[5usize:])
+    coverage := Vec[u8].new()
+    if bytes != 0usize {
+        coverage.extend(data[13usize:13usize + bytes])
+        captured.extend(data[13usize + bytes:])
+    } else { captured.extend(data[5usize:]) }
     run := Observation { release: release, outcome: str.String.from("return"), status: i32(data[0usize]), millis: ms,
         kind: str.String.new(), file: str.String.new(), start: 0usize, end: 0usize, line: 0u64, col: 0u64, message: str.String.new(),
-        output: captured, truncated: data[3usize] != 0u8, different: data[4usize] != 0u8 }
+        coverage: coverage, output: captured, truncated: data[3usize] != 0u8, different: data[4usize] != 0u8 }
     if data[2usize] != 0u8 {
         run.status = -1i32
         run.outcome = str.String.from("timeout")

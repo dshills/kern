@@ -1,0 +1,99 @@
+module resolve
+import "std/str"
+
+func guide_input(mask: u64, sign: u64) -> PropertyInput {
+    return PropertyInput { name: str.String.new(), spelling: str.String.new(),
+        mask: mask, sign: sign, bounded: false, lo: 0u64, hi: mask }
+}
+
+// Model the three nested branches from TestGuideReachesNestedBranches.
+// Each newly reached prefix contributes one new edge. The final word
+// triggers the failing expectation on trial 93 with the reference seed.
+func test_guide_search() {
+    p := new_property()
+    p.seed = 42u64
+    for i in 0usize..4usize { p.inputs.push(guide_input(255u64, 0u64)) }
+    guide := new_guide(p.seed)
+    for k in 0usize..94usize {
+        tape := guide.next(p, k)
+        expect(tape.len() == 4usize)
+        with words := tape.as_view() {
+            bits := 1u8
+            if words[0usize] == 1u64 {
+                bits = 3u8
+                if words[1usize] == 2u64 {
+                    bits = 7u8
+                    if words[2usize] == 3u64 { bits = 15u8 }
+                }
+            }
+            expect((bits == 15u8 && words[3usize] == 4u64) == (k == 93usize))
+            edges := [bits]
+            guide.observe(words, edges[0usize:1usize])
+        }
+    }
+    expect(guide.stats.mutations == 65usize)
+    expect(guide.stats.corpus == 4usize && guide.stats.edges == 4usize)
+}
+
+func test_guide_retention() {
+    guide := new_guide(1u64)
+    long := Vec[u64].new()
+    long.resize(257usize, 0u64)
+    a := [3u8, 128u8]
+    guide.observe(long.as_view(), a[0usize:2usize])
+    expect(guide.stats.corpus == 0usize && guide.stats.edges == 3usize)
+    edges := Vec[u8].new()
+    for i in 1usize..66usize {
+        edges.push(128u8)
+        seed := [u64(i)]
+        guide.observe(seed[0usize:1usize], edges.as_view())
+        seed[0usize] = 0u64
+        guide.observe(seed[0usize:1usize], edges.as_view())
+    }
+    // The high bit of byte 1 was already covered by the long input.
+    expect(guide.stats.edges == 67usize && guide.stats.corpus == 64usize)
+    expect(guide.corpus.get(0usize).as_view()[0usize] == 1u64)
+    edges.push(128u8)
+    guide.observe(long.as_view()[0usize:256usize], edges.as_view())
+    expect(guide.stats.edges == 68usize && guide.stats.corpus == 64usize)
+    expect(guide.corpus.get(0usize).as_view()[0usize] == 3u64)
+    expect(guide.corpus.get(63usize).len() == 256usize)
+}
+
+func test_guide_mutation_domains() {
+    p := new_property()
+    p.seed = 9u64
+    p.inputs.push(guide_input(255u64, 128u64))
+    p.inputs.push(guide_input(18446744073709551615u64, 0u64))
+    p.inputs.push(guide_input(1u64, 0u64))
+    expect(p.inputs.at(0usize).limit("-17..=-9"))
+    expect(p.inputs.at(1usize).limit("10..=10"))
+    guide := new_guide(p.seed)
+    seed := [247u64, 10u64]
+    edges := [1u8]
+    guide.observe(seed[0usize:2usize], edges[0usize:1usize])
+    for k in 0usize..500usize {
+        tape := guide.next(p, k)
+        expect(tape.len() == 3usize)
+        with words := tape.as_view() {
+            expect(words[0usize] >= 239u64 && words[0usize] <= 247u64)
+            expect(words[1usize] == 10u64 && words[2usize] <= 1u64)
+            if k < 7usize || k % 4usize == 0usize {
+                fresh := p.trial(k)
+                for i in 0usize..3usize { expect(words[i] == fresh.as_view()[i]) }
+            }
+        }
+    }
+    manual := new_property()
+    other := new_guide(manual.seed)
+    other.observe(seed[0usize:0usize], edges[0usize:1usize])
+    for k in 7usize..200usize {
+        tape := other.next(manual, k)
+        expect(tape.len() == 128usize)
+        if k % 4usize != 0usize {
+            changed := 0usize
+            for word in tape.as_view() { if word != 0u64 { changed = changed + 1usize } }
+            expect(changed == 1usize)
+        }
+    }
+}

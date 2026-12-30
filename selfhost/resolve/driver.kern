@@ -14,7 +14,7 @@ struct Driver nocopy {
     reach_roots: Vec[str.String]
     ownership: OwnershipRequest
     dev: bool; stdio: bool; once: bool; affected: bool; explain: bool; destination: str.String
-    cases: usize; seed: Option[u64]; capture: bool; replay: bool; tape: Vec[u64]
+    cases: usize; seed: Option[u64]; capture: bool; replay: bool; guided: bool; tape: Vec[u64]
     machine: bool; wire: str.String; write_format: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
     filter: TestFilter; flag_error: str.String; target: str.String
     native: bool; check: bool; build: bool; run: bool; test: bool
@@ -49,7 +49,7 @@ func new_driver(cmd: view[]u8) -> Driver {
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
     dev := str.equal(cmd, "dev")
     return Driver { rules: NameTable.new(), baseline: str.String.new(), update: false, reach_roots: Vec[str.String].new(), ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
-        machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
+        guided: false, machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
         run: str.equal(cmd, "run"), test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
         bindings: false, show: false, emit: emit, opt: 0usize, hooks: false, stack: 0u64,
@@ -117,6 +117,8 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 cfg.target = str.String.from(arg[9usize:])
             } else if (cfg.test && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.query()) && str.equal(arg, "--env=hosted")) {
                 // The bootstrap compiler has only the hosted native engine.
+            } else if cfg.test && str.equal(arg, "--fuzz") {
+                cfg.guided = true
             } else if cfg.test && str.equal(arg, "--capture") {
                 cfg.capture = true
             } else if cfg.test && str.starts_with(arg, "--cases=") {
@@ -248,10 +250,14 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
         selected := false
         match cfg.seed { Some(seed) => selected = true; None => {} }
         match cfg.filter.pattern { Some(pat) => selected = true; None => {} }
-        if (cfg.check || cfg.build) && (cfg.capture || cfg.replay || cfg.cases != 0usize || selected) {
+        if (cfg.check || cfg.build) && (cfg.capture || cfg.replay || cfg.guided || cfg.cases != 0usize || selected) {
             cfg.flag_error = str.String.from("test options require test mode")
             return false
         }
+    }
+    if cfg.replay && cfg.guided {
+        cfg.flag_error = str.String.from("--fuzz cannot be combined with --replay")
+        return false
     }
     if cfg.replay && cfg.cases != 0usize {
         cfg.flag_error = str.String.from("--replay runs one case and cannot be combined with --cases")

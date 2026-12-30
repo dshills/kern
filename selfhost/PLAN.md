@@ -411,6 +411,8 @@ precedence over a failed expectation. An empty suite succeeds.
 compiler="$PWD/dist/bootstrap/kern-self"
 (cd examples/properties && "$compiler" test --human --seed=42 --cases=100 --capture)
 (cd examples/properties && "$compiler" test --human --run=round_trip --replay=ff,1,1)
+(cd examples/property_lab && "$compiler" test --human --fuzz)
+(cd examples/property_lab && "$compiler" dev --once --json --fuzz --run=marker)
 ```
 
 Use `//! prop:` on an integer or boolean parameter list, or draw choices
@@ -421,6 +423,25 @@ Properties run in order after the ordinary parallel workers finish.
 The [shrinker](resolve/trials.kern) tries up to 256 probes, retaining the
 observed failure and its output. `--replay` runs one hexadecimal choice
 tape exactly. Use `-` for the empty tape.
+
+`test --fuzz` and `dev --fuzz` run one native configuration. The default
+is debug unless the manifest or `--opt` selects release. Select at least
+one runnable property. Use `--replay` separately to run a known input.
+The [guide](resolve/guide.kern) keeps the first seven generated trials
+and makes every fourth trial fresh thereafter. Other trials mutate a
+choice from an input that reached a new edge. Each search retains up to
+64 tapes of up to 256 words each. Saved cases and session retries can seed
+the search. Shrink probes do not contribute to the coverage numbers.
+
+[Instrumentation](ir/coverage.kern) assigns distinct IDs to user function
+entries and control-flow edges after Kern optimization and before object
+splitting. The [test runner](test_runner.c) collects hits from all threads
+in a fresh shared bitmap per trial, including trials that trap. The limit
+is 8 MiB per bitmap. Ordinary builds emit no instrumentation. The JSON
+report includes `edges`, `corpus` and `mutations` in `tests[].prop.coverage`
+or in `result.coverage` keyed by property name for `dev`. The native and
+interpreter graphs can differ. Use the saved tape to reproduce an input
+across compilers or optimization levels.
 
 [Saved inputs](resolve/regression.kern) run in filename order before new
 cases. A changed argument name, type or range can invalidate a case.
@@ -546,7 +567,7 @@ with the expected input marker and output path and executes it directly
 without a shell. A successful direct link sets `objects.planned_link`.
 Script wrappers, unfamiliar commands and failed attempts use the ordinary
 Clang driver. See the [paired timings](../docs/reports/dev.md#self-hosted-debug-linking).
-The [Go driver](../docs/dev.md) also offers on-disk caching and guided search.
+The [Go driver](../docs/dev.md) runs guided searches in the interpreter.
 See the [measured check times](../docs/reports/dev.md#self-hosted-compiler-checks)
 for the compiler and stack projects.
 
@@ -605,8 +626,7 @@ can leave earlier files updated. With `--human`, successful writes are
 silent. JSON still includes the formatted text of every requested entry.
 
 The Go CLI still provides the full request API, the
-interpreter, coverage-guided search, schedule exploration, other targets
-and persistent on-disk object caching. The Kern driver
+interpreter, schedule exploration and other targets. The Kern driver
 reports related locations for budget violations. Diagnostic wording can
 differ from Go.
 
@@ -1135,8 +1155,8 @@ The tested hosts are macOS arm64 and Linux x86-64. Building requires the
 host Clang toolchain and system headers. The scripts use Bash, `shasum`,
 tar and gzip. Reproducibility here means two builds on the same host
 with the same sources and toolchain. The kit supports the hosted commands
-above. The Go CLI still provides on-disk object caching, the interpreter,
-guided fuzzing, deterministic scheduling and freestanding targets.
+above. The Go CLI still provides the interpreter, deterministic scheduling
+and freestanding targets.
 
 ## First native programs
 

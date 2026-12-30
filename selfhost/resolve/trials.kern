@@ -27,7 +27,7 @@ func same_failure(a: view[Observation], b: view[Observation]) -> bool {
 }
 
 impl Trials {
-    func observe_case(view self, cfg: view[Driver], tape: view[]u64, slot: usize, exact: bool) -> Result[Vec[Observation], io.IoErr] {
+    func observe_case(view self, cfg: view[Driver], tape: view[]u64, slot: usize, exact: bool, guided: bool) -> Result[Vec[Observation], io.IoErr] {
         // Overflow belongs to exactly this pair of runs, never to a
         // previous trial. The supervisor creates its spill exclusively.
         discard_file(self.paths.get(slot).as_view())
@@ -35,7 +35,7 @@ impl Trials {
         rows := Vec[Observation].new()
         if cfg.opt != RELEASE_BUILD {
             r := run_observed(cfg, self.debug.as_view(), self.paths.get(slot).as_view(), self.ordinal,
-                self.timeout.as_view(), false, true, text.as_view())?
+                self.timeout.as_view(), false, true, text.as_view(), guided)?
             rows.push(r)
             // A driver failure only needs the other mode once, after
             // shrinking. Keep the original observation even if a rerun
@@ -47,7 +47,7 @@ impl Trials {
         }
         if cfg.opt != DEBUG_BUILD && !self.skip_release {
             r := run_observed(cfg, self.release.as_view(), self.paths.get(slot).as_view(), self.ordinal,
-                self.timeout.as_view(), true, true, text.as_view())?
+                self.timeout.as_view(), true, true, text.as_view(), guided)?
             rows.push(r)
         }
         return Ok(rows)
@@ -68,7 +68,7 @@ impl Trials {
         self.remaining = self.remaining - 1usize
         // A rejected probe must not overwrite the accepted stdout spill.
         slot := 1usize - self.active
-        rows := self.observe_case(cfg, candidate.as_view(), slot, false)?
+        rows := self.observe_case(cfg, candidate.as_view(), slot, false, false)?
         if !self.preserves(rows) { return Ok(false) }
         self.active = slot
         self.runs = rows
@@ -193,10 +193,16 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
     if cfg.cases != 0usize { test.property.cases = cfg.cases }
     if cfg.replay { test.property.cases = 1usize }
     match cfg.seed { Some(seed) => test.property.seed = seed; None => {} }
+    guide := new_guide(test.property.seed)
     for i in 0usize..test.property.saved.len() {
         if cfg.replay { break }
         test.property.regressions = test.property.regressions + 1usize
-        rows := trials.observe_case(cfg, test.property.saved.get(i).tape.as_view(), 0usize, true)?
+        rows := trials.observe_case(cfg, test.property.saved.get(i).tape.as_view(), 0usize, true, cfg.guided)?
+        if cfg.guided {
+            hits := take(rows.at(0usize).coverage)
+            guide.observe(test.property.saved.get(i).tape.as_view(), hits.as_view())
+            test.property.coverage = Some(guide.stats)
+        }
         result := verdict(trials.expected.as_view(), rows)
         if result.equals("pass") { continue }
         test.property.failed = true
@@ -213,8 +219,15 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
         retry := k < extra
         if retry { tape = take(test.property.retry) } else if cfg.replay {
             tape.extend(cfg.tape.as_view())
+        } else if cfg.guided {
+            tape = guide.next(test.property, k - extra)
         } else { tape = test.property.trial(k - extra) }
-        rows := trials.observe_case(cfg, tape.as_view(), 0usize, cfg.replay)?
+        rows := trials.observe_case(cfg, tape.as_view(), 0usize, cfg.replay, cfg.guided)?
+        if cfg.guided {
+            hits := take(rows.at(0usize).coverage)
+            guide.observe(tape.as_view(), hits.as_view())
+            test.property.coverage = Some(guide.stats)
+        }
         result := verdict(trials.expected.as_view(), rows)
         trials.runs = rows
         if result.equals("pass") {
@@ -236,7 +249,7 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
     if cfg.opt == 0usize && !trials.skip_release && trials.runs.len() == 1usize {
         text := format_tape(test.property.tape.as_view())
         r := run_observed(cfg, release, trials.paths.get(trials.active).as_view(), test.ordinal,
-            trials.timeout.as_view(), true, true, text.as_view())?
+            trials.timeout.as_view(), true, true, text.as_view(), false)?
         trials.runs.push(r)
     }
     return Ok(take(trials.runs))

@@ -97,7 +97,7 @@ impl DevSession {
                 if truncated { stderr.extend(raw.stderr.as_view()[:65536usize]) } else { stderr.extend(raw.stderr.as_view()) }
             }
         }
-        run := observe(cfg, data.as_view(), stderr.as_view(), c.graph.release, elapsed.as_millis())
+        run := observe(cfg, data.as_view(), stderr.as_view(), c.graph.release, elapsed.as_millis(), 0usize)
         if !run.outcome.equals("return") { c.status = 1i32 }
         c.extra.push_str(",\"run\":")
         run.write_streams(c.extra)

@@ -127,6 +127,7 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     if cfg.check || cfg.build || cfg.run || cfg.test { cfg.rules = replace(defaults.rules, NameTable.new()) }
     if cfg.stack == 0u64 { cfg.stack = defaults.stack }
     if cfg.opt == 0usize { cfg.opt = defaults.opt }
+    if cfg.guided && cfg.opt == 0usize { cfg.opt = DEBUG_BUILD }
     if cfg.hooks && (cfg.opt == RELEASE_BUILD || (cfg.test && cfg.opt == 0usize)) {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "--test-hooks requires --opt=debug", 2i32)
     }
@@ -149,6 +150,7 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     // Ownership queries describe the original declarations before inlining.
     g.release = release && emit != EXPLAIN_OWNERSHIP
     g.supervised = cfg.test
+    g.guided = cfg.guided
     g.legacy_effects = cfg.wire.equals("0.2") || cfg.wire.equals("0.3")
     g.legacy_checks = g.legacy_effects || cfg.wire.equals("0.4")
     g.enforce_budgets = cfg.check || cfg.build

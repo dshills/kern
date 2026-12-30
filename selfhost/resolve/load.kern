@@ -13,6 +13,7 @@ struct Unit nocopy {
 struct Ref { file: usize; node: usize }
 struct Edge { origin: Ref; source: usize; target: usize }
 struct Graph nocopy {
+    guided: bool
     allowed: Vec[usize]
     reach_roots: Vec[str.String]
     ownership: OwnershipSpan
@@ -25,7 +26,7 @@ struct Graph nocopy {
 }
 
 func new_graph() -> Graph {
-    return Graph { allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), assembly_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
+    return Graph { guided: false, allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), assembly_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
         edits: Vec[Ref].new(), prior: Vec[Option[Unit]].new(), reused: 0usize, snapshot: false, originals: Vec[Vec[u8]].new(), release: false, supervised: false, legacy_effects: false, legacy_checks: false,
         enforce_budgets: false, stack_bytes: 0u64, trim_prefix: str.String.new() }
 }

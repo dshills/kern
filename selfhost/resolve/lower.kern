@@ -177,6 +177,16 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
         program.dump(text)
         return
     }
+    if emit == EMIT_TESTS && g.guided {
+        // The work list ends before generated wrappers and test dispatch.
+        libraries := Vec[bool].new()
+        for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
+        libraries.push(true)
+        if !program.cover_tests(ctx.work.len(), libraries.as_view()) {
+            errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", "program exceeds the --fuzz coverage limit")
+            return
+        }
+    }
     // Only external C bridges need the target calling convention. On Linux
     // AArch64 the upper bits of narrow arguments and results are unspecified.
     extend_c := false

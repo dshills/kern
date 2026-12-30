@@ -15,6 +15,9 @@ while compiling changed objects.
 Its selector [can save time on test execution](reports/dev.md#native-test-selection).
 It measures changes since the last completed test run, so intermediate
 `check` commands preserve them.
+The Kern-built driver also supports [guided property testing](../selfhost/PLAN.md#native-property-tests)
+with `--fuzz`. It measures native control flow. The two drivers share
+replay tapes and saved cases, though their coverage counts can differ.
 
 Build the driver from this checkout and start it in a project directory.
 

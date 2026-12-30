@@ -42,6 +42,7 @@ type devReply struct {
 		Retries     int `json:"property_retries"`
 		Regressions int `json:"regression_cases"`
 		Captured    []string
+		Coverage    map[string]*testrun.GuideStats
 		Output      string
 		Run         *struct {
 			Engine, Outcome, Stdout, Stderr string

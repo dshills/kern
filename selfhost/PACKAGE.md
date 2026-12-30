@@ -38,6 +38,14 @@ it retries the last compatible failing input before generating new ones.
 A passing retry leaves the full set of scheduled cases intact. The session
 reports retries separately in `property_retries`.
 
+For guided trials, try `(cd examples/property_lab && kern test --fuzz --human)`.
+The compiler instruments user functions and follows new paths by changing
+one input at a time. To try a failing case, make a copy of that directory
+and change `return d == 4u8` to `return false` in its `lab.kern`. Run
+`kern test --run=marker --fuzz --capture` in the copy. With seed 42 it
+finds `1,2,3,4`. Restore the line and run `kern test` to exercise the saved
+input in both build modes. `kern dev --fuzz` restarts the search on edits.
+
 Use `caps` in `kern.mod` to restrict production modules. For example,
 `"caps": {"app": ["io"], "dependencies": []}` permits printing in
 `app` and denies restricted operations in imported project modules.
@@ -109,6 +117,6 @@ It defaults to the working compiler. For example, run
 The native driver supports hosted `dev`, `format`, `apply-structured-edit`,
 `check`, `explain-ownership`, `show-layout`, `show-effects`, `show-reach`, `show-allocations`, `show-copies`,
 `show-bounds-checks`, `gate`, `build`, `run` and `test`.
-The Go toolchain still provides additional commands, guided
-fuzzing, deterministic scheduling, the interpreter and freestanding targets. This kit is a development
+The Go toolchain still provides additional commands, deterministic
+scheduling, the interpreter and freestanding targets. This kit is a development
 snapshot and does not replace the official distribution.

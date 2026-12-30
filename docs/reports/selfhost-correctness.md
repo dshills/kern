@@ -606,6 +606,15 @@ accepted it. Agreement alone would have missed the bug.
   without Go sources or the build wrapper. After a failed update, the recovered compiler still
   built and ran the clock and filesystem example, the C round trip and
   all four tests in the stack project.
+- In a scratch copy of the [property lab](../../examples/property_lab/),
+  the Go interpreter and native driver both found the broken marker on
+  trial 94 with seed 42 and 65 mutations. Both minimized it to `1,2,3,4`
+  and the incorrect stack pop to `1,3,2`. On macOS arm64 and Linux x86-64
+  each compiler replayed the other compiler's saved cases, then passed
+  both repaired properties in release. The failing marker covered ten
+  native edges and eight interpreter edges. The [integration tests](../../tests/selfhost_guided_test.go)
+  check saved-case priority, deterministic search, worker-thread hits,
+  split objects, library exclusion and unmodified test output.
 - The [package test](../../scripts/selfhost-package-test.sh) ran on Apple
   Silicon and Linux x86-64. On each host an unpacked kit built the same
   executable and a byte-identical archive in a different directory with
