@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dshills/kern/compiler/diag"
+	"github.com/dshills/kern/compiler/testrun"
 )
 
 type devReply struct {
@@ -28,6 +29,9 @@ type devReply struct {
 		Rechecked               []string
 		Function                string
 		Functions               []string
+		Initializers            []string
+		Selection               *testrun.Selection
+		Omitted                 int
 		Tests                   *struct{ Pass, Fail, Skipped int }
 		Reused                  bool `json:"binary_reused"`
 		Failures                []struct{ Name, Status string }
@@ -73,7 +77,9 @@ func nativeDev(t *testing.T, dir string, args ...string) func(string) devReply {
 	stdio := strings.Contains(strings.Join(args, " "), "--stdio")
 	t.Cleanup(func() {
 		defer cancel()
-		input.Close()
+		if err := input.Close(); err != nil {
+			t.Errorf("close dev input: %v", err)
+		}
 		if !stdio {
 			_ = cmd.Process.Signal(os.Interrupt)
 		}
@@ -219,8 +225,22 @@ func TestSelfhostDevTests(t *testing.T) {
 	}
 }
 
+// A truncate followed by a delayed write is two observable saves.
+// Publish each snapshot atomically so the test can assert exact sequence numbers.
+func watchSave(t *testing.T, dir, name, src string) {
+	t.Helper()
+	tmp := filepath.Join(dir, ".pending")
+	if err := os.WriteFile(tmp, []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSelfhostDevWatch(t *testing.T) {
-	dir, write, _ := selfhostJSONProject(t)
+	dir, _, _ := selfhostJSONProject(t)
+	write := func(name, src string) { watchSave(t, dir, name, src) }
 	const init = "module app\nfunc f() -> u64 { return 1u64 }\n"
 	write("a.kern", init)
 	read := nativeDev(t, dir, "--json", "--check-only", "a.kern")
@@ -229,6 +249,10 @@ func TestSelfhostDevWatch(t *testing.T) {
 	}
 	write("a.kern", strings.Replace(init, "1u64", "false", 1))
 	if r := read("check"); r.OK || r.Result.Function != "app.f" || len(r.Diagnostics) == 0 {
+		t.Fatal(r)
+	}
+	write("a.kern", "")
+	if r := read("check"); r.OK || len(r.Diagnostics) == 0 || r.Diagnostics[0].Code != "SYNTAX" {
 		t.Fatal(r)
 	}
 	write("a.kern", init)
@@ -342,7 +366,7 @@ func TestSelfhostDevOnce(t *testing.T) {
 			t.Fatal(string(data))
 		}
 	}
-	for _, args := range [][]string{{"--stdio", "--once"}, {"--stdio", "--check-only"}, {"--build"}, {"--once", "--build", "-o", "app.kern"}, {"--once", "--check-only", "--run=f"}} {
+	for _, args := range [][]string{{"--once", "--affected"}, {"--stdio", "--explain"}, {"--affected", "--check-only"}, {"--stdio", "--once"}, {"--stdio", "--check-only"}, {"--build"}, {"--once", "--build", "-o", "app.kern"}, {"--once", "--check-only", "--run=f"}} {
 		data := sourceCommand(t, dir, nil, 2, append(append([]string{"dev", "--json"}, args...), "app.kern")...)
 		var r devReply
 		if json.Unmarshal(data, &r) != nil || r.OK || len(r.Diagnostics) == 0 || r.Diagnostics[0].Code != "CLI_INVALID_FLAGS" {

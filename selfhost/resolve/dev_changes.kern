@@ -14,14 +14,26 @@ impl Unit {
         return false
     }
 
-    func spans(view self, list: usize, owner: usize, spans_list: edit[Vec[DevBody]]) -> bool {
+    func spans(view self, list: usize, owner: usize, selection: bool, spans_list: edit[Vec[DevBody]]) -> bool {
         for i in 0usize..self.ast.child_count(list) {
             n := self.ast.child(list, i)
             if self.ast.kind(n) == syntax.N_IMPL {
-                if !self.spans(self.ast.child(n, 3usize), n, spans_list) { return false }
+                if !self.spans(self.ast.child(n, 3usize), n, selection, spans_list) { return false }
+                if selection {
+                    dtor := self.ast.child(n, 4usize)
+                    if dtor != 0usize {
+                        block := self.ast.child(dtor, 0usize)
+                        spans_list.push(DevBody { node: dtor, owner: n, start: self.ast.start(block), end: self.ast.end(block) })
+                    }
+                }
+            } else if selection && (self.ast.kind(n) == syntax.N_CONST || self.ast.kind(n) == syntax.N_GLOBAL) {
+                value := self.ast.child(n, 1usize)
+                if value != 0usize {
+                    spans_list.push(DevBody { node: n, owner: owner, start: self.ast.start(value), end: self.ast.end(value) })
+                }
             } else if self.ast.kind(n) == syntax.N_FUNC {
                 // Budget validation needs facts for every reachable body.
-                if self.ast.child(n, 7usize) != 0usize { return false }
+                if !selection && self.ast.child(n, 7usize) != 0usize { return false }
                 body := self.ast.child(n, 5usize)
                 if body != 0usize {
                     spans_list.push(DevBody { node: n, owner: owner, start: self.ast.start(body), end: self.ast.end(body) })
@@ -35,8 +47,8 @@ impl Unit {
         if self.standard || old.standard || !self.path.equals(old.path.as_view()) { return false }
         before := Vec[DevBody].new()
         after := Vec[DevBody].new()
-        if !old.spans(old.ast.declarations(), 0usize, before) ||
-            !self.spans(self.ast.declarations(), 0usize, after) || before.len() != after.len() { return false }
+        if !old.spans(old.ast.declarations(), 0usize, false, before) ||
+            !self.spans(self.ast.declarations(), 0usize, false, after) || before.len() != after.len() { return false }
         a := 0usize
         b := 0usize
         for i in 0usize..before.len() {
@@ -44,14 +56,7 @@ impl Unit {
             y := after.as_view()[i]
             if x.start < a || y.start < b || !str.equal(old.ast.source()[a:x.start], self.ast.source()[b:y.start]) { return false }
             if !str.equal(old.ast.source()[x.start:x.end], self.ast.source()[y.start:y.end]) {
-                name := str.String.from(self.ast.module_name())
-                name.push(46u8)
-                if y.owner != 0usize {
-                    name.push_str(self.ast.spelling(self.ast.child(y.owner, 2usize)))
-                    name.push(46u8)
-                }
-                name.push_str(self.ast.spelling(y.node))
-                names.push(name)
+                names.push(self.dev_name(y))
                 self.dirty.push(y.node)
             }
             a = x.end
@@ -73,7 +78,7 @@ impl Graph {
                     with f := self.files.get(i) {
                         if !f.standard {
                             list := Vec[DevBody].new()
-                            if !f.spans(f.ast.declarations(), 0usize, list) { return false }
+                            if !f.spans(f.ast.declarations(), 0usize, false, list) { return false }
                         }
                     }
                 }

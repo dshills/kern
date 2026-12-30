@@ -120,7 +120,7 @@ impl EffectGraph {
 
 impl Program {
     // Validated IR only. Keep the same indices as Funcs, including imports.
-    func effect_summaries(view self, reached: edit[Vec[bool]]) -> Vec[usize] {
+    func effect_graph(view self) -> EffectGraph {
         n := self.Funcs.len()
         count := n + self.Layouts.len()
         graph := EffectGraph { callers: Vec[Vec[usize]].new(), bits: Vec[usize].new(), queued: Vec[bool].new(),
@@ -178,6 +178,26 @@ impl Program {
                 graph.add(i, bits)
             }
         }
+        return graph
+    }
+
+    // A callback depends on the site that supplies it. Adding every
+    // target to a shared dispatcher would link otherwise unrelated tests.
+    func test_callers(view self, roots: edit[Vec[usize]]) -> Vec[Vec[usize]] {
+        graph := self.effect_graph()
+        for i in 0usize..self.Funcs.len() {
+            for s in self.Funcs.get(i).code.as_view() {
+                if s.op == FunctionRef || s.op == MakeClosure { graph.edge(i, s.x) }
+                if i == self.Entry && s.op == RunTest { roots.push(s.x) }
+            }
+        }
+        return take(graph.callers)
+    }
+
+    func effect_summaries(view self, reached: edit[Vec[bool]]) -> Vec[usize] {
+        n := self.Funcs.len()
+        count := n + self.Layouts.len()
+        graph := self.effect_graph()
         if reached.len() != 0usize {
             // Layouts can be interned for types never actually destroyed.
             // Walk the dependency graph forward to list only used bodies.

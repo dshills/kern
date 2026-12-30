@@ -55,6 +55,10 @@ impl DevSession {
             if testing { cfg.emit = EMIT_TESTS } else { cfg.emit = EMIT_LLVM }
             key := str.String.new()
             cacheable := dev_runtime(cfg, testing, key)
+            if testing && cfg.affected {
+                c.mode = str.String.from("full_compile")
+                if cacheable { self.baseline.compare(c, self.config.as_view(), key.as_view()) }
+            }
             c.cached = same && cacheable && self.binary.len() != 0usize && self.runtime.equals(key.as_view())
             if !c.cached {
                 self.binary.clear()
@@ -74,8 +78,9 @@ impl DevSession {
         }
         self.valid = c.errors.len() == 0usize
         if !self.valid || (!testing && !application) { return Ok(()) }
-        if testing { prepare_suite(cfg, c.root.as_view(), tests, c.errors) }
+        if testing { prepare_suite(cfg, c.root.as_view(), tests, c.next.corpus, c.errors) }
         if c.errors.len() != 0usize { return Ok(()) }
+        if testing && cfg.affected { self.baseline.select_tests(c, cfg, tests) }
         dir := io.make_temp_dir("kern-dev-")?
         binary := io.join(dir.as_view(), "suite")
         input := io.join(dir.as_view(), "suite.ll")
@@ -128,6 +133,9 @@ impl DevSession {
         if !testing { return self.application(cfg, c, binary) }
         rows := observe_suite(cfg, c.root.as_view(), binary, binary, tests, c.errors)?
         c.test_report(cfg, tests, rows)
+        if cfg.affected && c.errors.len() == 0usize {
+            self.baseline = replace(c.next, new_baseline())
+        }
         return Ok(())
     }
 }

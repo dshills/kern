@@ -37,6 +37,38 @@ stage 3 compiler after the other Kern verification jobs finished.
 python3 bench/dev/selfhost.py --rounds 16
 ```
 
+## Native test selection
+
+When only one of four properties depended on an edit, the Kern-built
+compiler ran 25 of 100 generated cases. That reduced median time from
+**159 to 121 ms on Linux** and **727 to 394 ms on macOS**. The savings
+were smaller for trivial tests. Both sessions rebuilt and linked the
+entire test executable on every edit.
+
+| Host | Suite | Full run (ms) | `--affected` (ms) |
+| --- | --- | ---: | ---: |
+| Linux | 4 tiny tests | 107.42 | 107.36 |
+| Linux | 64 tiny tests | 115.67 | 111.11 |
+| Linux | 4 properties, 25 cases each | 158.61 | 121.13 |
+| macOS | 4 tiny tests | 289.61 | 279.70 |
+| macOS | 64 tiny tests | 319.84 | 301.51 |
+| macOS | 4 properties, 25 cases each | 727.00 | 394.04 |
+
+The [Linux samples](dev/linux-selfhost-selection.csv) are from a Ryzen 7
+9800X3D and the [macOS samples](dev/m4pro-selfhost-selection.csv) are
+from an M4 Pro. The [benchmark](../../bench/dev/selfhost_tests.py) runs two
+persistent sessions against the same disposable project. After a warmup
+it alternates which session goes first across ten body edits. The table
+shows median request-to-reply time, including compilation, linking and
+test execution. Each run checks the pass, omission and case counts and
+verifies that the session rebuilt the executable. These are synthetic
+tests with one caller of the edited helper. Shared helpers can select
+more tests and save less time.
+
+```sh
+python3 bench/dev/selfhost_tests.py --rounds 10
+```
+
 ## Native debug linking
 
 Preparing the linker command during code generation saved **5–6 ms**

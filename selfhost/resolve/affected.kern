@@ -1,0 +1,163 @@
+// Selection runs on validated, pre-inline IR. Keep one node per concrete
+// specialization. A source edit seeds all of its instances together.
+module resolve
+import "ir"
+import "syntax"
+import "std/str"
+
+struct SelectionReason nocopy {
+    ready: bool; kind: str.String; path: Vec[str.String]; hook: str.String
+}
+
+func new_reason() -> SelectionReason {
+    return SelectionReason { ready: false, kind: str.String.new(), path: Vec[str.String].new(), hook: str.String.new() }
+}
+
+// The IR no longer contains reads replaced by folded literals. Recover
+// value edges from resolved references, including initializer chains.
+func value_edges(f: view[Unit], n: usize, ids: view[]usize, values: view[]usize,
+                 caller: usize, callers: edit[Vec[Vec[usize]]]) {
+    if n == 0usize { return }
+    k := f.ast.kind(n)
+    if k == syntax.N_IDENT || k == syntax.N_FIELDX {
+        target := values[ids[n]]
+        if target != 0usize { callers.at(target - 1usize).push(caller) }
+    }
+    for i in 0usize..f.ast.child_count(n) {
+        value_edges(f, f.ast.child(n, i), ids, values, caller, callers)
+    }
+}
+
+func edit_number(g: view[Graph], site: Ref) -> usize {
+    for i in 0usize..g.edits.len() {
+        change := g.edits.as_view()[i]
+        if site.file == change.file && site.node == change.node { return i + 1usize }
+    }
+    return 0usize
+}
+
+// A changed declaration with no known test caller invalidates narrowing
+// for the entire batch. Only roots in the filtered suite count.
+func covered_edits(roots: view[]usize, callers: view[Vec[Vec[usize]]], tags: view[]usize, count: usize) -> bool {
+    edges := Vec[Vec[usize]].new()
+    for i in 0usize..callers.len() { edges.push(Vec[usize].new()) }
+    for i in 0usize..callers.len() {
+        for caller in callers.get(i).as_view() { edges.at(caller).push(i) }
+    }
+    seen := Vec[bool].new()
+    seen.resize(callers.len(), false)
+    found := Vec[bool].new()
+    found.resize(count + 1usize, false)
+    left := count
+    work := Vec[usize].new()
+    for root in roots { work.push(root) }
+    while work.len() > 0usize {
+        match work.pop() {
+            None => break
+            Some(i) => {
+                if seen.as_view()[i] { continue }
+                with flag := seen.at(i) { flag = true }
+                tag := tags[i]
+                if tag != 0usize && !found.as_view()[tag] {
+                    with flag := found.at(tag) { flag = true }
+                    left = left - 1usize
+                    if left == 0usize { return true }
+                }
+                for target in edges.get(i).as_view() { work.push(target) }
+            }
+        }
+    }
+    return false
+}
+
+// Return a shortest witness for each caller. A self edge terminates
+// the path, and zero is reserved for an unaffected node.
+func witnesses(program: view[ir.Program], callers: view[Vec[Vec[usize]]], tags: view[]usize) -> Vec[usize] {
+    next := Vec[usize].new()
+    queue := Vec[usize].new()
+    for i in 0usize..callers.len() {
+        if tags[i] != 0usize || (i < program.Funcs.len() && program.Funcs.get(i).CName.len() != 0usize) {
+            next.push(i + 1usize)
+            queue.push(i)
+        } else { next.push(0usize) }
+    }
+    head := 0usize
+    while head < queue.len() {
+        id := queue.as_view()[head]
+        head = head + 1usize
+        for caller in callers.get(id).as_view() {
+            if next.as_view()[caller] != 0usize { continue }
+            with step := next.at(caller) { step = id + 1usize }
+            queue.push(caller)
+        }
+    }
+    return next
+}
+
+func affected_tests(g: view[Graph], idx: view[Index], c: view[Typing], ctx: view[Lowering],
+                    program: view[ir.Program], tests: edit[Vec[TestSpec]]) {
+    roots := Vec[usize].new()
+    callers := program.test_callers(roots)
+    if roots.len() != tests.len() { return }
+    values := Vec[usize].new()
+    values.resize(c.symbols.len(), 0usize)
+    sites := Vec[Ref].new()
+    for item in ctx.work.as_view() {
+        def := ctx.templates.as_view()[item.scope]
+        sites.push(Ref { file: def.file, node: def.node })
+    }
+    // Synthetic wrappers and layout cleanup carry dependencies but
+    // aren't source-level steps in the explanation.
+    sites.resize(callers.len(), zero[Ref]())
+    for id in 1usize..c.symbols.len() {
+        k := c.symbols.as_view()[id].kind
+        if k != syntax.N_CONST && k != syntax.N_GLOBAL { continue }
+        sites.push(idx.decls.as_view()[id - 1usize].at)
+        callers.push(Vec[usize].new())
+        with target := values.at(id) { target = callers.len() }
+    }
+    tags := Vec[usize].new()
+    for i in 0usize..sites.len() {
+        site := sites.as_view()[i]
+        tags.push(edit_number(g, site))
+        if site.node == 0usize || g.files.get(site.file).standard { continue }
+        offset := c.offsets.as_view()[site.file]
+        value_edges(g.files.get(site.file), site.node, c.ids.as_view()[offset:], values.as_view(), i, callers)
+    }
+    if !covered_edits(roots.as_view(), callers, tags.as_view(), g.edits.len()) { return }
+    next := witnesses(program, callers, tags.as_view())
+    for i in 0usize..tests.len() {
+        id := roots.as_view()[i]
+        with test := tests.at(i) {
+            test.reason.ready = true
+            if next.as_view()[id] == 0usize { continue }
+            while true {
+                site := sites.as_view()[id]
+                if site.node != 0usize {
+                    with f := g.files.get(site.file) {
+                        if test.reason.path.len() == 0usize && site.node != test.decl.node {
+                            test.reason.hook = str.String.from(f.ast.spelling(site.node))
+                        }
+                        if id < ctx.work.len() {
+                            name := str.String.new()
+                            depth := 0usize
+                            for ch in program.Funcs.get(id).symbol_name() {
+                                if ch == 91u8 { depth = depth + 1usize }
+                                if depth == 0usize { name.push(ch) }
+                                if ch == 93u8 && depth != 0usize { depth = depth - 1usize }
+                            }
+                            test.reason.path.push(name)
+                        } else {
+                            test.reason.path.push(f.dev_name(DevBody { node: site.node, owner: 0usize, start: 0usize, end: 0usize }))
+                        }
+                    }
+                }
+                if next.as_view()[id] == id + 1usize { break }
+                id = next.as_view()[id] - 1usize
+            }
+            if id < program.Funcs.len() && program.Funcs.get(id).CName.len() != 0usize {
+                test.reason.kind.push_str("foreign")
+            } else { test.reason.kind.push_str("changed") }
+        }
+    }
+}

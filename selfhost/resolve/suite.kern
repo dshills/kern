@@ -66,7 +66,8 @@ func suite_in(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]],
         }
     }
     errors := new_diagnostics()
-    prepare_suite(cfg, root, tests, errors)
+    corpus := str.String.new()
+    prepare_suite(cfg, root, tests, corpus, errors)
     if errors.len() != 0usize {
         if !cfg.machine {
             text := str.String.new()
@@ -81,7 +82,7 @@ func suite_in(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]],
     return report_suite(cfg, tests, rows, errors)
 }
 
-func prepare_suite(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]], errors: edit[Diagnostics]) {
+func prepare_suite(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]], corpus: edit[str.String], errors: edit[Diagnostics]) {
     // File discovery is breadth first. Execution uses the display path
     // and declaration position, preserving the binary's original ordinal.
     for i in 0usize..tests.len() {
@@ -109,7 +110,7 @@ func prepare_suite(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]]
         if !selected { errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", "--replay selected no runnable properties, check --run and the test files"); return }
     }
     if !cfg.replay || cfg.capture {
-        match load_saved(cfg, root, tests, errors) {
+        match load_saved(cfg, root, tests, corpus, errors) {
             Err(e) => errors.add("kern.regressions", 0usize, 0usize, "TEST_REGRESSION", "cannot read saved cases")
             Ok(done) => {}
         }
