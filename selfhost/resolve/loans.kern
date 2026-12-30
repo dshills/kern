@@ -9,6 +9,16 @@ const FREEZE: usize = 0usize
 const CURSOR_VIEW: usize = 5usize
 struct Holding { root: usize; path: usize; write: bool; reserved: bool; cursor_view: bool }
 
+// A two-phase edit reserves a local or a path through its fields until
+// argument evaluation ends. Ownership inspection uses the same rule.
+func field_path(f: view[Unit], path: usize) -> bool {
+    base := path
+    while f.ast.kind(base) == syntax.N_FIELDX || f.ast.kind(base) == syntax.N_PAREN {
+        base = f.ast.child(base, 0usize)
+    }
+    return f.ast.kind(base) == syntax.N_IDENT
+}
+
 impl Typing {
     // A binding has its own identity inside the scope which froze the
     // original place. Follow returned projections but stop at a binding.
@@ -56,11 +66,7 @@ impl Typing {
             f.error(site, "ACC_CONFLICT", "overlapping borrows of the same place", errors)
             return
         }
-        base := path
-        while f.ast.kind(base) == syntax.N_FIELDX || f.ast.kind(base) == syntax.N_PAREN {
-            base = f.ast.child(base, 0usize)
-        }
-        reserved := mode == 2usize && f.ast.kind(base) == syntax.N_IDENT
+        reserved := mode == 2usize && field_path(f, path)
         st.active.push(Holding { root: root, path: path, write: write, reserved: reserved, cursor_view: mode == CURSOR_VIEW })
     }
 

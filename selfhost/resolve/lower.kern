@@ -21,6 +21,7 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
     production := emit == CHECK_ONLY && costs == ProgramCosts
     program := ir.New()
     ctx := lowering(g, c)
+    if emit == EXPLAIN_OWNERSHIP { ctx.report.select(g.files.get(g.ownership.file), g.ownership, idx, c) }
     ctx.source_effects = inspection(emit)
     if ctx.source_effects { c.qualify_names(g, idx) }
     entry := idx.global(g.files.get(1usize).mid, "main")
@@ -89,6 +90,10 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
             with core := g.files.get(0usize) { program.Files.push(ir.Source(core.path.as_view(), core.ast.source())) }
         }
         c.offset = c.offsets.as_view()[def.file]
+        if emit == EXPLAIN_OWNERSHIP {
+            ctx.report.active = def.file == g.ownership.file
+            if ctx.report.active { ctx.report.frame = ir_span(g.files.get(def.file), def.node) }
+        }
         c.lower_instance(g.files.get(def.file), def, item, ctx, program, errors)
         if errors.len() != 0usize { return }
         // Checking has no executable entry or synthetic test driver.
@@ -118,6 +123,11 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
     if !program.validate_module(executable) { errors.add("", 0usize, 0usize, "IR_INVALID", "generated module failed validation"); return }
     if !program.lower_outputs() {
         errors.add("", 0usize, 0usize, "IR_INVALID", "output cleanup failed validation")
+        return
+    }
+    if emit == EXPLAIN_OWNERSHIP {
+        report := replace(ctx.report, new_ownership_report())
+        ownership_rows(g, ctx, program, c, report, text)
         return
     }
     // Trace the original calls before release inlining removes them.
@@ -302,6 +312,11 @@ impl Typing {
             aliases := ctx.aliases.len()
             count := f.ast.child_count(a)
             if count == 1usize {
+                if ctx.report.active {
+                    mode := 1usize
+                    if self.place_mutable(f, b) { mode = 2usize }
+                    self.explain_borrow(f, b, b, mode, ctx.report)
+                }
                 addr := self.lower_place(f, b, ctx, fn, errors)
                 ctx.aliases.push(Alias { decl: self.id(f.ast.child(a, 0usize)), addr: addr })
             } else {

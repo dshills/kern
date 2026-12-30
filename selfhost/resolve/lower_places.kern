@@ -40,6 +40,11 @@ impl Typing {
             return fn.emit(ir.Op(ir.Bytes, ty, slot, 0usize, 0usize, at))
         }
         if k == syntax.N_SLICEX {
+            if ctx.report.active {
+                mode := 1usize
+                if self.place_mutable(f, a) { mode = 2usize }
+                self.explain_borrow(f, a, n, mode, ctx.report)
+            }
             base := self.lower_place(f, a, ctx, fn, errors)
             lo := f.ast.child(n, 1usize)
             hi := f.ast.child(n, 2usize)

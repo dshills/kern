@@ -148,7 +148,7 @@ func decode_request(v: view[json.Value], req: edit[MachineRequest], cfg: edit[Dr
                         _ => return false
                     }
                 } else if field.key.equals("span") {
-                    if !valid_request_span(field.value) { return false }
+                    if !read_request_span(field.value, cfg.ownership) { return false }
                 } else if field.key.equals("edit") {
                     if !read_ops(field.value, req) { return false }
                 }
@@ -167,17 +167,22 @@ func known_version(v: view[]u8) -> bool {
 
 // A shared request may contain fields used only by other commands.
 // Validate their types before choosing a response version.
-func valid_request_span(v: view[json.Value]) -> bool {
+func read_request_span(v: view[json.Value], request: edit[OwnershipRequest]) -> bool {
     match v {
-        Null => return true
+        Null => { request.present = false; request.file.clear(); request.start = 0usize; request.end = 0usize; return true }
         Object(fields) => {
+            request.present = true
             for field in fields.as_view() {
                 if field.key.equals("file") {
-                    match field.value { Text(s) => {}; Null => {}; _ => return false }
+                    match field.value { Text(s) => request.file = str.String.from(s.as_view()); Null => {}; _ => return false }
                 } else if field.key.equals("start") || field.key.equals("end") {
                     match field.value {
                         Null => {}
-                        _ => { match json.as_i64(field.value) { Some(n) => {}; None => return false } }
+                        _ => {
+                            if field.key.equals("start") {
+                                if !read_coordinate(field.value, request.start) { return false }
+                            } else if !read_coordinate(field.value, request.end) { return false }
+                        }
                     }
                 }
             }

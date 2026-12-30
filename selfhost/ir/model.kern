@@ -334,3 +334,23 @@ impl Function {
         return self.emit(Number(ty, value, negative, at))
     }
 }
+
+// Source ownership inspection needs the first static cleanup of each
+// slot, including cleanups on return edges and output failure paths.
+struct OwnershipSlot { Decl: usize; Dropped: bool; FirstDrop: Span }
+impl Function {
+    func ownership_slots(view self) -> Vec[OwnershipSlot] {
+        slots := Vec[OwnershipSlot].new()
+        for slot in self.Slots.as_view() {
+            slots.push(OwnershipSlot { Decl: slot.decl, Dropped: false, FirstDrop: zero[Span]() })
+        }
+        for s in self.code.as_view() {
+            if s.op == Drop {
+                with slot := slots.at(s.x) {
+                    if !slot.Dropped { slot.Dropped = true; slot.FirstDrop = s.at }
+                }
+            }
+        }
+        return slots
+    }
+}

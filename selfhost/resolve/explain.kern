@@ -1,0 +1,283 @@
+// Ownership queries use byte offsets in the displayed project sources.
+module resolve
+import "syntax"
+import "ir"
+import "std/json"
+import "std/str"
+
+struct OwnershipRequest nocopy {
+    file: str.String; present: bool; line: u64; start: usize; end: usize
+}
+struct OwnershipSpan { file: usize; start: usize; end: usize }
+
+func new_ownership_request() -> OwnershipRequest {
+    return OwnershipRequest { file: str.String.new(), present: false, line: 0u64, start: 0usize, end: 0usize }
+}
+
+func select_ownership(cfg: view[Driver], g: edit[Graph]) -> bool {
+    for i in 1usize..g.files.len() {
+        start := cfg.ownership.start
+        end := cfg.ownership.end
+        with f := g.files.get(i) {
+            if f.standard { continue }
+            with src := f.ast.source() {
+                if cfg.ownership.line != 0u64 {
+                    start = 0usize
+                    line := 1u64
+                    while line < cfg.ownership.line && start < len(src) {
+                        if src[start] == 10u8 { line = line + 1u64 }
+                        start = start + 1usize
+                    }
+                    end = start
+                    while end < len(src) && src[end] != 10u8 { end = end + 1usize }
+                } else {
+                    name := display_name(cfg, f.path.as_view())
+                    if !name.equals(cfg.ownership.file.as_view()) { continue }
+                    if start > end || !byte_boundary(src, start) || !byte_boundary(src, end) { return false }
+                }
+            }
+        }
+        g.ownership = OwnershipSpan { file: i, start: start, end: end }
+        return true
+    }
+    return false
+}
+
+// The native IR uses addresses for both ordinary reads and borrows, and
+// erases moves of Copy values. Preserve those distinctions at lowering
+// sites, indexed by declaration ID so shadowed variables stay separate.
+struct PlaceEvent { mode: usize; at: ir.Span }
+struct PlaceRow nocopy {
+    at: ir.Span; access: bool; events: Vec[PlaceEvent]
+    explicit_drop: ir.Span; cleanup: ir.Span; contract_node: usize
+}
+struct OwnershipReport nocopy {
+    active: bool; frame: ir.Span; index: Vec[usize]; rows: Vec[PlaceRow]
+}
+func new_ownership_report() -> OwnershipReport {
+    return OwnershipReport { active: false, frame: zero[ir.Span](), index: Vec[usize].new(), rows: Vec[PlaceRow].new() }
+}
+
+impl OwnershipReport {
+    func select(edit self, f: view[Unit], q: OwnershipSpan, idx: view[Index], c: view[Typing]) {
+        // An interface signature introduces no storage.
+        interfaces := Vec[ir.Span].new()
+        list := f.ast.declarations()
+        for i in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            if f.ast.kind(n) == syntax.N_INTERFACE { interfaces.push(ir_span(f, n)) }
+        }
+        self.index.resize(idx.decls.len() + 1usize, 0usize)
+        for id in 1usize..self.index.len() {
+            d := idx.decls.as_view()[id - 1usize]
+            if d.at.file != q.file { continue }
+            k := d.kind
+            if k != syntax.N_PARAM && k != syntax.N_CAPREF && k != syntax.N_PBIND && k != syntax.N_VAR && k != syntax.N_SHORT && k != syntax.N_NAME && k != syntax.N_FOR && k != syntax.N_DESTRUCTOR { continue }
+            at := ir_span(f, d.at.node)
+            if k == syntax.N_NAME || k == syntax.N_FOR { at = loop_span(f, d.at.node, d.second) }
+            sym := c.symbols.as_view()[id]
+            if k == syntax.N_PARAM {
+                signature := false
+                for span in interfaces.as_view() {
+                    if span.Start <= at.Start && at.End <= span.End { signature = true; break }
+                }
+                if signature { continue }
+            }
+            if k == syntax.N_PBIND {
+                // Providing an existing place introduces no second owner.
+                if sym.origin != 0usize { continue }
+                at.End = f.ast.end(sym.source)
+            }
+            if at.Start >= q.end || q.start >= at.End { continue }
+            access := k == syntax.N_CAPREF || k == syntax.N_DESTRUCTOR || (k == syntax.N_PARAM && (sym.convention == 1usize || sym.convention == 2usize)) ||
+                (k == syntax.N_NAME && sym.source != 0usize) || c.borrowed_element(id)
+            self.rows.push(PlaceRow { at: at, access: access, events: Vec[PlaceEvent].new(),
+                explicit_drop: zero[ir.Span](), cleanup: zero[ir.Span](), contract_node: 0usize })
+            with pos := self.index.at(id) { pos = self.rows.len() }
+        }
+    }
+
+    // A capture is a borrowed slot in a separate function. Only the
+    // enclosing frame opens an access on the original owner.
+    func lookup(view self, id: usize) -> usize {
+        if !self.active || id >= self.index.len() { return 0usize }
+        pos := self.index.as_view()[id]
+        if pos == 0usize { return 0usize }
+        with row := self.rows.get(pos - 1usize) {
+            if row.at.Start < self.frame.Start || row.at.End > self.frame.End { return 0usize }
+        }
+        return pos
+    }
+
+    func record(edit self, id: usize, mode: usize, site: ir.Span) {
+        pos := self.lookup(id)
+        if pos == 0usize { return }
+        with row := self.rows.at(pos - 1usize) {
+            if row.access { return }
+            if mode == 0usize {
+                if row.explicit_drop.End == 0usize { row.explicit_drop = site }
+            } else if mode == 3usize {
+                row.events.push(PlaceEvent { mode: mode, at: row.at })
+            } else {
+                row.events.push(PlaceEvent { mode: mode, at: site })
+            }
+        }
+    }
+
+    func finish_frame(edit self, f: view[Unit], node: usize, fn: view[ir.Function], c: view[Typing]) {
+        contract_id := 0usize
+        if f.ast.kind(node) == syntax.N_FUNC { contract_id = f.ast.child(node, 0usize) }
+        slots := fn.ownership_slots()
+        for slot in slots.as_view() {
+            pos := self.lookup(slot.Decl)
+            if pos == 0usize { continue }
+            sym := c.symbols.as_view()[slot.Decl]
+            with row := self.rows.at(pos - 1usize) {
+                row.contract_node = contract_id
+                if row.access && (sym.kind == syntax.N_PARAM || sym.kind == syntax.N_CAPREF) {
+                    row.events.push(PlaceEvent { mode: sym.convention, at: row.at })
+                }
+                if row.cleanup.End == 0usize {
+                    if slot.Dropped {
+                        row.cleanup = row.at
+                        if (sym.convention == 4usize && slot.FirstDrop.End != 0usize) ||
+                            (row.explicit_drop.End != 0usize && slot.FirstDrop.Start == row.explicit_drop.Start && slot.FirstDrop.End == row.explicit_drop.End) {
+                            row.cleanup = slot.FirstDrop
+                        }
+                    } else if row.explicit_drop.End != 0usize { row.cleanup = row.explicit_drop }
+                }
+            }
+        }
+    }
+}
+
+impl Typing {
+    // Intrinsics (including synchronization and raw operations) may
+    // lower directly to an instruction instead of an ordinary call.
+    func explain_call(view self, f: view[Unit], n: usize, late: bool, report: edit[OwnershipReport]) {
+        callee := f.ast.child(n, 0usize)
+        args := f.ast.child(n, 1usize)
+        call := self.call_modes.as_view()[self.offset + n]
+        if f.ast.kind(callee) == syntax.N_IDENT && self.symbol(callee).kind == 0u32 && str.equal(f.ast.spelling(callee), "len") { return }
+        if call.receiver == 1u8 || call.receiver == 2u8 {
+            base := f.ast.child(callee, 0usize)
+            if late == (call.receiver == 2u8 && field_path(f, base)) {
+                self.explain_borrow(f, base, base, usize(call.receiver), report)
+            }
+        }
+        p := self.shape(self.fact(callee)).a
+        for i in 0usize..f.ast.child_count(args) {
+            param := self.shape(p)
+            arg := f.ast.child(args, i)
+            if param.key == 1usize || param.key == 2usize || param.key == 4usize {
+                value := f.ast.child(arg, 0usize)
+                if late == (param.key == 2usize && field_path(f, value)) {
+                    self.explain_borrow(f, value, arg, param.key, report)
+                }
+            }
+            p = param.b
+        }
+        if !late { return }
+        for i in 0usize..call.provider_count {
+            use := self.cap_uses.as_view()[call.provider_start + i]
+            sym := self.symbols.as_view()[use.binding]
+            id := use.binding
+            if sym.origin != 0usize { id = sym.origin }
+            report.record(id, use.mode, ir_span(f, n))
+        }
+    }
+
+    func explain_borrow(view self, f: view[Unit], value: usize, site: usize, mode: usize, report: edit[OwnershipReport]) {
+        // A call returning a projection already recorded its receiver.
+        n := ungroup(f, value)
+        while f.ast.kind(n) == syntax.N_FIELDX || f.ast.kind(n) == syntax.N_INDEX {
+            n = ungroup(f, f.ast.child(n, 0usize))
+        }
+        if self.local_binding(f.ast.kind(n), n) {
+            id := self.id(n)
+            sym := self.symbols.as_view()[id]
+            if sym.kind == syntax.N_PBIND && sym.origin != 0usize { id = sym.origin }
+            report.record(id, mode, ir_span(f, site))
+        }
+    }
+}
+
+func contract_list(f: view[Unit], list: usize, o: edit[str.String]) {
+    if f.ast.child_count(list) == 0usize { o.push_str("null"); return }
+    o.push(91u8)
+    for i in 0usize..f.ast.child_count(list) {
+        if i != 0usize { o.push(44u8) }
+        value := f.ast.string_literal(f.ast.child(list, i))
+        json.write_string(value.as_view(), o)
+    }
+    o.push(93u8)
+}
+
+func place_location(path: view[]u8, at: ir.Span, o: edit[str.String]) {
+    o.push(123u8)
+    json_location(path, at.Start, at.End, o)
+    o.push(125u8)
+}
+
+impl PlaceRow {
+    func write(view self, f: view[Unit], path: view[]u8, o: edit[str.String]) {
+        o.push_str("{\"loc\":")
+        place_location(path, self.at, o)
+        o.push_str(",\"owner\":")
+        place_location(path, self.at, o)
+        if self.access { o.push_str(",\"state\":\"access\"") } else { o.push_str(",\"state\":\"owned\"") }
+        o.push_str(",\"accesses\":[")
+        for i in 0usize..self.events.len() {
+            if i != 0usize { o.push(44u8) }
+            e := self.events.as_view()[i]
+            o.push_str("{\"kind\":\"")
+            if e.mode == 1usize { o.push_str("view") } else if e.mode == 3usize { o.push_str("consume") } else { o.push_str("edit") }
+            o.push_str("\",\"span\":{\"start\":")
+            o.push_u64(u64(e.at.Start))
+            o.push_str(",\"end\":")
+            o.push_u64(u64(e.at.End))
+            o.push_str("},\"root\":")
+            place_location(path, self.at, o)
+            o.push(125u8)
+        }
+        o.push_str("],\"drop_at\":")
+        if self.cleanup.End == 0usize { o.push_str("null") } else { place_location(path, self.cleanup, o) }
+        o.push_str(",\"contract\":")
+        if self.contract_node == 0usize { o.push_str("null") } else {
+            o.push_str("{\"invariant\":")
+            contract_list(f, f.ast.child(self.contract_node, 0usize), o)
+            o.push_str(",\"requires\":")
+            contract_list(f, f.ast.child(self.contract_node, 1usize), o)
+            o.push_str(",\"ensures\":")
+            contract_list(f, f.ast.child(self.contract_node, 2usize), o)
+            o.push(125u8)
+        }
+        o.push_str(",\"label\":\"proven\"}")
+    }
+}
+
+func ownership_rows(g: view[Graph], ctx: view[Lowering], program: view[ir.Program], c: view[Typing], report: edit[OwnershipReport], o: edit[str.String]) {
+    with f := g.files.get(g.ownership.file) {
+        for i in 0usize..ctx.work.len() {
+            def := ctx.templates.as_view()[ctx.work.as_view()[i].scope]
+            if def.file != g.ownership.file { continue }
+            report.active = true
+            report.frame = ir_span(f, def.node)
+            report.finish_frame(f, def.node, program.Funcs.get(i), c)
+        }
+        // Resolution can visit a closure initializer before its binding.
+        for i in 1usize..report.rows.len() {
+            j := i
+            while j > 0usize && report.rows.get(j).at.Start < report.rows.get(j - 1usize).at.Start {
+                swap_at(report.rows.as_edit(), j, j - 1usize)
+                j = j - 1usize
+            }
+        }
+        start := 0usize
+        if str.starts_with(f.path.as_view(), g.trim_prefix.as_view()) { start = g.trim_prefix.len() }
+        for i in 0usize..report.rows.len() {
+            if i != 0usize { o.push(44u8) }
+            report.rows.get(i).write(f, f.path.as_view()[start:], o)
+        }
+    }
+}

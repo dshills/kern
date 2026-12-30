@@ -39,6 +39,15 @@ impl Typing {
         if errors.len() != 0usize { return 0usize }
         sites := Vec[usize].new()
         self.capture_sites(f, n, ctx, fn, sites)
+        if ctx.report.active {
+            live := Vec[Borrow].new()
+            self.captures(f, n, n, 0usize, live, errors)
+            for captured in live.as_view() {
+                mode := 1usize
+                if captured.mutable { mode = 2usize }
+                ctx.report.record(captured.id, mode, ir_span(f, captured.expr))
+            }
+        }
         first := fn.Args.len()
         start := ctx.captures.len()
         for site in sites.as_view() {

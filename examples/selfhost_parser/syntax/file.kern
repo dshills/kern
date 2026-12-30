@@ -65,7 +65,7 @@ impl File {
     }
     func string_literal(view self, n: usize) -> str.String {
         path := str.String.new()
-        if self.kind(n) == N_IMPORT || self.kind(n) == N_STRING {
+        if self.kind(n) == N_IMPORT || self.kind(n) == N_STRING || self.kind(n) == N_STRV {
             string_value(self.tree.src.as_view(), self.name_start(n), self.name_end(n), path, false)
         }
         return path

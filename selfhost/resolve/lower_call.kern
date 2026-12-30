@@ -10,6 +10,14 @@ impl Typing {
     }
 
     func lower_call(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        if !ctx.report.active { return self.emit_call(f, n, ctx, fn, errors) }
+        self.explain_call(f, n, false, ctx.report)
+        result := self.emit_call(f, n, ctx, fn, errors)
+        self.explain_call(f, n, true, ctx.report)
+        return result
+    }
+
+    func emit_call(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
         a := f.ast.child(n, 0usize)
         b := f.ast.child(n, 1usize)
         at := ir_span(f, n)

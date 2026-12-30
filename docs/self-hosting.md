@@ -127,7 +127,12 @@ small sum program can trigger.
 "$compiler" resolve --bindings selfhost/main.kern | grep 'main.kern:.* ParseFile ->'
 "$compiler" types --show-types selfhost/main.kern | grep 'main.kern:.* ParseFile :'
 "$compiler" show-effects examples/selfhost_ir/main.kern
+"$compiler" explain-ownership --line=13 examples/selfhost_ir/main.kern
 ```
+
+The [ownership query](../selfhost/PLAN.md#inspecting-ownership) shows
+what a line declares, where each value is borrowed or consumed, and
+where the compiler schedules cleanup.
 
 For a longer experiment, try the [native edit loop](../selfhost/PLAN.md#native-development-sessions),
 [release inliner tests](../tests/selfhost_inline_test.go) or

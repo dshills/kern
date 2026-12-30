@@ -55,6 +55,7 @@ impl Typing {
             aggregate := ty >= ir.Aggregate && self.shape(self.value(actual)).tag != SLICE
             if ir.Owns(ctx.layouts, ty) || (aggregate && self.is_place(f, a)) {
                 mark := fn.Slots.len()
+                if ctx.report.active && ir.Owns(ctx.layouts, ty) { self.explain_borrow(f, a, n, 1usize, ctx.report) }
                 src := self.lower_place(f, a, ctx, fn, errors)
                 duplicate := self.copy_place(f, n, self.value(actual), ty, src, ctx, fn, errors)
                 fn.cleanup(ctx.layouts, mark, at)
@@ -63,6 +64,7 @@ impl Typing {
             return self.lower_expr(f, a, ctx, fn, errors)
         }
         if k == syntax.N_DROP {
+            if ctx.report.active { ctx.report.record(self.id(n), 0usize, at) }
             slot := fn.find(self.id(n))
             if slot == fn.Slots.len() {
                 f.error(n, "IR_UNSUPPORTED", "expected a local owner", errors)
@@ -145,6 +147,7 @@ impl Typing {
             }
             mark := fn.Slots.len()
             ptr := self.lower_place(f, a, ctx, fn, errors)
+            if ctx.report.active && f.ast.kind(ungroup(f, a)) == syntax.N_IDENT { ctx.report.record(self.local_root(f, a), 3usize, at) }
             prior := fn.emit(ir.Op(ir.Exchange, ty, ptr, replacement, 0usize, at))
             fn.cleanup(ctx.layouts, mark, at)
             return prior
@@ -152,6 +155,7 @@ impl Typing {
         if k == syntax.N_IDENT || k == syntax.N_MOVE {
             slot := fn.find(self.id(n))
             if slot < fn.Slots.len() {
+                if ctx.report.active && (k == syntax.N_MOVE || ir.Owns(ctx.layouts, ty)) { ctx.report.record(self.id(n), 3usize, at) }
                 if ir.Owns(ctx.layouts, ty) {
                     fn.live(slot, false)
                     return fn.emit(ir.Op(ir.Move, ty, slot, 0usize, 0usize, at))

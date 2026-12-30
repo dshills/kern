@@ -38,6 +38,7 @@ impl Typing {
             if str.equal(name, "cursor_get_mut") || str.equal(name, "cursor_entry_mut") { mode = 2usize }
             if args && selected.params == 0usize && selected.receiver_mode == mode &&
                 ctx.templates.as_view()[scope].node != 0usize && (getter || sig.b == USIZE) {
+                if ctx.report.active { self.explain_borrow(f, iter, iter, mode, ctx.report) }
                 id := ctx.request(f, iter, scope, owner, 0usize, errors)
                 return CursorMethod { target: id, result: sig.b }
             }
@@ -130,6 +131,11 @@ impl Typing {
         } else {
             actual := self.concrete(iter, ctx)
             shape := self.shape(self.value(actual))
+            if ctx.report.active && shape.tag != NAMED {
+                mode := 1usize
+                if self.place_mutable(f, iter) { mode = 2usize }
+                self.explain_borrow(f, iter, iter, mode, ctx.report)
+            }
             seq = self.lower_place(f, iter, ctx, fn, errors)
             if shape.tag == NAMED {
                 cursor = self.value(actual)

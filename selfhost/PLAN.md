@@ -70,6 +70,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `dev [--stdio \| --once] [--check-only \| --build -o PATH] [--affected [--explain]] [FILE...]` | Watch a project, run one cycle or accept commands on stdin. |
 | `format [-w \| --write] [--human] [FILE...]` | Preview formatted entry files as JSON or print source with `--human`. Add `-w` to write changes. |
 | `apply-structured-edit` | Read one JSON request on stdin, apply all operations in memory and check the resulting project. |
+| `explain-ownership [--line=N] [FILE...]` | Inspect declarations on a line or in a requested byte span. Report ownership, accesses, cleanup and contracts. |
 | `show-layout [--target=TRIPLE] [FILE...]` | List concrete struct and union sizes, alignments, field offsets and sizes. |
 | `show-effects [--target=TRIPLE] [FILE...]` | Report allocation, traps, spawning, unsafe operations and confidence for each function. Works without a main function. |
 | `show-allocations [FILE...]` | Locate constructors and calls that can allocate. Show the payload size when known. |
@@ -123,6 +124,34 @@ architecture of the Linux object files. A C program links the optimized
 library and checks positive and negative 16-bit results. A failing Clang
 process that produces partial assembly must yield a single diagnostic and
 a null result.
+
+### Inspecting ownership
+
+Run `kern-self explain-ownership --line=13 examples/selfhost_ir/main.kern`
+to inspect the declaration of `total`. Lines start at one in the first entry
+file. To inspect an imported project file, pass its displayed path and
+UTF-8 byte offsets on stdin. The end offset is exclusive.
+
+```sh
+printf '%s\n' '{"schema_version":"0.6","command":"explain-ownership","files":["examples/selfhost_ir/main.kern"],"span":{"file":"examples/selfhost_ir/main.kern","start":193,"end":198}}' |
+  dist/bootstrap/kern-self explain-ownership
+```
+
+The query selects declarations that intersect the range. A line that
+only uses a variable can return an empty `places` array. Each row lists
+the declaration's state, borrows and moves across concrete instances,
+the first static drop point and any function contract. A consume entry
+points to the declaration. An explicit drop points to the drop expression.
+An implicit scope cleanup points to the declaration.
+
+The [report](resolve/explain.kern) records access modes during lowering
+and reads cleanup from validated IR before inlining, even in release mode.
+Declaration IDs keep shadowed locals distinct. The native report omits
+synthetic cursor temporaries and reports a destructor receiver once.
+The [tests](../tests/selfhost_explain_test.go) compare source declarations
+and states across the run corpus and complete responses on focused cases.
+Full response parity remains open, including access ordering across
+branches and cleanup locations on paths with early returns.
 
 ### Inspecting effects
 
@@ -188,13 +217,13 @@ Run `kern-self version` to read `result.schema_versions`. A native
 development build reports `devel` and leaves `go` and `commit` empty.
 It does not embed a Go runtime or the revision of the bootstrap compiler.
 
-In JSON mode, `check`, the five inspection commands, `emit-ir`, `emit-asm`,
+In JSON mode, `check`, `explain-ownership`, the five `show-*` commands, `emit-ir`, `emit-asm`,
 `format` and `apply-structured-edit`
 share a [request reader](resolve/edit_request.kern). With no filenames on
 the command line, pipe one JSON document and close the input stream.
 Named files take precedence over stdin. At a terminal or with empty input,
 the compiler uses the manifest entry. A request can also omit `files` to
-select that entry. With `--human`, checking and inspection take files
+select that entry. With `--human`, `check` and the `show-*` commands take files
 from the command line or manifest.
 
 ```sh
@@ -1243,7 +1272,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · in progress | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. Compare the remaining control-flow and ownership cases. | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, five `show-*` commands, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, five `show-*` commands, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 
