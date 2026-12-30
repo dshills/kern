@@ -22,6 +22,8 @@ kern help dev
 kern check selfhost/main.kern
 kern run examples/selfhost_ir/main.kern
 kern profile examples/selfhost_ir/main.kern
+kern build --opt=release -o demo examples/selfhost_ir/main.kern
+kern bench --runs=5 -- ./demo
 kern test --human examples/testing/app.kern
 (cd examples/properties && kern test --human --cases=8 --seed=0)
 (cd examples/testing && printf 'check\ntest\ntest\n' | kern dev --stdio --affected --explain)
@@ -33,6 +35,10 @@ to stderr. Look for `demo.sum` near the top. Each row counts calls and
 visits to Kern IR blocks across threads. Try `--opt=release` to see work
 move into the caller when the compiler inlines a function. These counts
 measure work and the instrumentation itself slows down the program.
+
+The benchmark runs the release executable once to warm up and then
+reports five timings and their median in nanoseconds. Use
+`kern guide performance` to compare two commands with matching stdout.
 
 Add `--capture` to keep minimized failures under
 `kern.regressions/` in your project. Capture needs `shasum` and a filesystem

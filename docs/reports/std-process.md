@@ -24,6 +24,18 @@ four phases), c61aace and a3f95a8 (two language fixes found on the way).
 - **`scripts/linux-check.sh`**: the std/process tests in an
   `ubuntu:24.04` container (glibc 2.39, arm64) before each commit.
 
+## File-backed stdin
+
+`command.spawn_with_stdin(file)` overrides stdin for a single spawn.
+The child starts at the file's current offset and shares that offset
+with the caller. The caller still owns the file and may close it after
+the spawn. Open it again to give each run the same input from byte zero.
+This is how `kern bench --input=FILE` supports programs that seek on stdin.
+
+The [process test](../../tests/process_test.go) checks both engines.
+It seeks past a prefix, attempts a failed spawn, gives the file to
+`cat`, reads its piped output and checks the final offset in the parent.
+
 ## The design and why
 
 - **One implementation where possible.** Recording a command, computing

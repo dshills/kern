@@ -156,6 +156,7 @@ The two freestanding targets give the same list.
 | `Command.output_timeout` | `kern_join_drop`, `kern_join_get`, `kern_proc_close`, `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_flush_inherited`, `kern_proc_read`, `kern_proc_signal`, `kern_proc_spawn`, `kern_proc_wait`, `kern_proc_write`, `kern_scope_drop`, `kern_scope_new`, `kern_scope_spawn` |
 | `Command.spawn` | `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_spawn` |
 | `Command.spawn_modes` | `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_spawn` |
+| `Command.start_child` | `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_spawn` |
 | `Command.status` | `kern_proc_close`, `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_flush_inherited`, `kern_proc_spawn`, `kern_proc_wait` |
 | `Descriptor.adopt` | `kern_net_fd_adopt` |
 | `Descriptor.destructor` | `kern_net_close` |

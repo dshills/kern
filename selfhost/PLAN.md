@@ -59,9 +59,25 @@ descending visits with function name as the tie breaker. The driver
 removes the file with its temporary executable. Ordinary builds omit
 the helper and the counters.
 
+[`kern bench`](resolve/bench.kern) runs external commands directly. Use
+`kern bench [--runs=N] [--input=FILE] -- PROGRAM [ARGS] [--vs PROGRAM [ARGS]]`.
+Each command gets one warmup and 1 to 1000 measured runs, default 10.
+For a pair, the second command runs first in the first timed round.
+Each following round reverses the order. A failed command or any change
+in stdout, including during warmup, invalidates the comparison.
+
+The driver reopens the input file before each timer starts. Without a
+file it supplies null stdin. It discards stderr and [hashes stdout](resolve/bench_digest.kern)
+as it arrives. The monotonic timer covers launch through EOF and exit.
+Each command has a 60-second deadline. After exit, a descendant holding
+the pipe open has one second to finish. JSON reports the shared
+`stdout_sha256` and a row per command with `samples_ns` in execution
+order and `median_ns`. The [CLI tests](../tests/selfhost_bench_test.go)
+check the order, binary input, digests, medians and failure paths.
+
 The native driver handles `new`, `guide` and `doctor` before loading a
 project. The kit includes the same three starter files as the Go CLI and
-five shared guide topics. `kern new DIR` reads the starter before creating
+six shared guide topics. `kern new DIR` reads the starter before creating
 the directory and opens each destination exclusively. An existing directory
 or symlink is an error. Guide searches fold ASCII case and match the topic
 name or body. The native driver accepts `COMMAND --help` for all three.
@@ -1672,7 +1688,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · hosted exit tests passing | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. See [limits of type checking](#limits-of-type-checking). | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `lsp`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `lsp`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run`, `profile`, `bench` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 

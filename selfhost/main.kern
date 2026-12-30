@@ -35,6 +35,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("  test     Run native tests and properties\n")
         message.push_str("  run      Compile and run a program\n")
         message.push_str("  profile  Run with per-function call and block counts on stderr\n")
+        message.push_str("  bench    Time a command and compare matching output\n")
         message.push_str("  build    Link a hosted executable with Clang\n")
         message.push_str("  format   Preview or write formatted source\n\n")
         message.push_str("Inspect   explain-ownership, show-layout, show-effects, show-reach,\n")
@@ -80,6 +81,10 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("Use --backtrace to print call frames after a trap. KERN_BACKTRACE=0 or 1 overrides this at runtime.\n")
         if str.equal(cmd, "profile") { message.push_str("Write user function calls and native IR block visits as JSON on stderr. Inlining changes attribution.\n") }
         if build { message.push_str("Use --cache=DIR to reuse LLVM and runtime objects in a private directory across builds.\n") }
+    } else if str.equal(cmd, "bench") {
+        message.push_str(" [--runs=N] [--input=FILE] -- PROGRAM [ARGS] [--vs PROGRAM [ARGS]]\n")
+        message.push_str("Warm up once, then time 1 to 1000 runs (default 10). Each run gets fresh stdin.\n")
+        message.push_str("Alternate two commands with --vs. Report JSON only if all runs succeed with identical stdout.\n")
     } else if str.equal(cmd, "version") {
         message.push_str(" [--human]\n")
     } else if str.equal(cmd, "format") {

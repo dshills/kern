@@ -249,6 +249,42 @@ func expectEngines(t *testing.T, src string, dir string, env []string, files []u
 	}
 }
 
+func TestProcessFileStdin(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "input"), []byte("prefix:data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	src := processPrelude + `func scenario() -> Result[(), io.IoErr] {
+    f := io.open_read("input")?
+    start := f.seek(io.SeekFrom.Start(7u64))?
+    missing := process.Command.new("./missing")
+    match missing.spawn_with_stdin(f) {
+        Ok(unexpected) => say("unexpected child")
+        Err(e) => {}
+    }
+    cmd := process.Command.new("cat")
+    cmd.stdin(process.Stdio.Piped)
+    cmd.stdout(process.Stdio.Piped)
+    child := cmd.spawn_with_stdin(f)?
+    pipe := child.take_stdout()?
+    bytes := pipe.read_all()?
+    status := child.wait()?
+    if status.success() { say(bytes.as_view()) }
+    pos := f.seek(io.SeekFrom.Current(0i64))?
+    print_u64(pos)
+    println()
+    return Ok(())
+}
+func main() -> i32 {
+    match scenario() {
+        Ok(u) => return 0i32
+        Err(e) => return 1i32
+    }
+}
+`
+	expectEngines(t, src, dir, nil, nil, func(string) string { return "data\n11\n" })
+}
+
 // TestProcessSpawnOrder: R4's error order when several failures apply. A
 // dir that is a file beats a missing program (ENOTDIR, step (a) before
 // (b)); a missing program is ENOENT even when a non-executable file of

@@ -1,0 +1,92 @@
+// Streaming stdout for kern bench. The SHA-256 compression function is
+// from examples/ksum. Keep just the partial block between pipe reads.
+module resolve
+import "std/str"
+
+const hex_digits: view[]u8 = "0123456789abcdef"
+
+func rotr32(x: u32, n: u32) -> u32 { return (x >> n) | wrapping_shl(x, 32u32 - n) }
+
+const sha256_iv: [8]u32 = [1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32, 1359893119u32, 2600822924u32, 528734635u32, 1541459225u32]
+const sha256_k: [64]u32 = [
+    1116352408u32, 1899447441u32, 3049323471u32, 3921009573u32, 961987163u32, 1508970993u32, 2453635748u32, 2870763221u32,
+    3624381080u32, 310598401u32, 607225278u32, 1426881987u32, 1925078388u32, 2162078206u32, 2614888103u32, 3248222580u32,
+    3835390401u32, 4022224774u32, 264347078u32, 604807628u32, 770255983u32, 1249150122u32, 1555081692u32, 1996064986u32,
+    2554220882u32, 2821834349u32, 2952996808u32, 3210313671u32, 3336571891u32, 3584528711u32, 113926993u32, 338241895u32,
+    666307205u32, 773529912u32, 1294757372u32, 1396182291u32, 1695183700u32, 1986661051u32, 2177026350u32, 2456956037u32,
+    2730485921u32, 2820302411u32, 3259730800u32, 3345764771u32, 3516065817u32, 3600352804u32, 4094571909u32, 275423344u32,
+    430227734u32, 506948616u32, 659060556u32, 883997877u32, 958139571u32, 1322822218u32, 1537002063u32, 1747873779u32,
+    1955562222u32, 2024104815u32, 2227730452u32, 2361852424u32, 2428436474u32, 2756734187u32, 3204031479u32, 3329325298u32]
+
+struct Sha256 { h: [8]u32; pending: [64]u8; size: u64 }
+
+impl Sha256 {
+    func new() -> Sha256 { return Sha256 { h: sha256_iv, pending: zero(), size: 0u64 } }
+
+    func compress(edit self, block: view[]u8) {
+        var w: [16]u32 = zero()
+        for i in 0usize..16usize { w[i] = load_be[u32](block, i * 4usize) }
+        var s: [8]u32 = self.h
+        for t in 0usize..64usize {
+            if t >= 16usize {
+                x := w[(t + 1usize) & 15usize]
+                y := w[(t + 14usize) & 15usize]
+                s0 := rotr32(x, 7u32) ^ rotr32(x, 18u32) ^ (x >> 3u32)
+                s1 := rotr32(y, 17u32) ^ rotr32(y, 19u32) ^ (y >> 10u32)
+                w[t & 15usize] = wrapping_add(wrapping_add(w[t & 15usize], s0), wrapping_add(w[(t + 9usize) & 15usize], s1))
+            }
+            a := s[0]
+            e := s[4]
+            big1 := rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            ch := (e & s[5]) ^ ((e ^ 4294967295u32) & s[6])
+            t1 := wrapping_add(wrapping_add(wrapping_add(s[7], big1), wrapping_add(ch, sha256_k[t])), w[t & 15usize])
+            big0 := rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            maj := (a & s[1]) ^ (a & s[2]) ^ (s[1] & s[2])
+            s[7] = s[6]; s[6] = s[5]; s[5] = e; s[4] = wrapping_add(s[3], t1)
+            s[3] = s[2]; s[2] = s[1]; s[1] = a; s[0] = wrapping_add(t1, wrapping_add(big0, maj))
+        }
+        for i in 0usize..8usize { self.h[i] = wrapping_add(self.h[i], s[i]) }
+    }
+
+    func update(edit self, data: view[]u8) {
+        used := usize(self.size & 63u64)
+        self.size = self.size + u64(len(data))
+        i := 0usize
+        if used != 0usize {
+            while used < 64usize && i < len(data) {
+                self.pending[used] = data[i]
+                used = used + 1usize
+                i = i + 1usize
+            }
+            if used < 64usize { return }
+            block := self.pending
+            self.compress(block)
+        }
+        while len(data) - i >= 64usize {
+            self.compress(data[i:i+64usize])
+            i = i + 64usize
+        }
+        for j in i..len(data) { self.pending[j - i] = data[j] }
+    }
+
+    func finish(edit self) -> str.String {
+        used := usize(self.size & 63u64)
+        var last: [64]u8 = zero()
+        for i in 0usize..used { last[i] = self.pending[i] }
+        last[used] = 128u8
+        if used >= 56usize {
+            self.compress(last)
+            last = zero()
+        }
+        store_be[u64](last, 56usize, wrapping_shl(self.size, 3u32))
+        self.compress(last)
+        result := str.String.new()
+        for word in self.h {
+            for i in 0usize..8usize {
+                nibble := (word >> u32(28usize - 4usize * i)) & 15u32
+                result.push(hex_digits[usize(nibble)])
+            }
+        }
+        return result
+    }
+}

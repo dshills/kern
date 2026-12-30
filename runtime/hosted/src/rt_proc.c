@@ -170,7 +170,9 @@ int64_t kern_proc_spawn(const char *prog, int64_t progn, const char *argvb, int6
                         const char *envb, int64_t envn, int64_t envc, const char *dirp, int64_t dirn, uint8_t has_dir,
                         const char *search, int64_t searchn, const uint8_t *modes, int64_t modesn, int32_t *fds, int64_t fdsn) {
     if (progn <= 0 || progn >= 4096 || dirn < 0 || dirn >= 4096 || searchn < 0 || modesn != 3 || fdsn < 3 || argc < 1) return -EINVAL;
-    for (int i = 0; i < 3; i++) if (modes[i] > 2) return -EINVAL;
+    for (int i = 0; i < 3; i++) {
+        if (modes[i] > 2 && !(i == 0 && modes[i] == 3 && fdsn >= 4)) return -EINVAL;
+    }
     int bad = 0;
     char **argv = kern_unpack(argvb, argvn, argc, &bad);
     if (argv == NULL) return bad ? -EINVAL : -ENOMEM;
@@ -189,7 +191,12 @@ int64_t kern_proc_spawn(const char *prog, int64_t progn, const char *argvb, int6
     // own /dev/null, opened above 2 at start; Piped a new pipe, the child's
     // end its stdin's read end or its output's write end
     for (int i = 0; i < 3; i++) {
-        if (modes[i] == 1) {
+        if (modes[i] == 3) {
+            // Borrow stdin from the open File, including its offset. Only
+            // the duplicate belongs to this spawn's cleanup path.
+            child[i] = fcntl(fds[3], F_DUPFD_CLOEXEC, 3);
+            if (child[i] < 0) { result = -errno; goto out; }
+        } else if (modes[i] == 1) {
             if (kern_null < 0) { result = -EMFILE; goto out; } // it could not be opened at start
             child[i] = kern_null;
         } else if (modes[i] == 2) {

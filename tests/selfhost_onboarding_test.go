@@ -44,7 +44,7 @@ func TestSelfhostOnboarding(t *testing.T) {
 	}
 	assets := filepath.Join("..", "cmd", "kern", "guide")
 	index := run(0, "guide")
-	for _, name := range []string{"agents", "costs", "ownership", "start", "testing"} {
+	for _, name := range []string{"agents", "costs", "ownership", "performance", "start", "testing"} {
 		body := read(filepath.Join(assets, name+".md"))
 		if !strings.Contains(index, "  "+name+" ") || !strings.HasPrefix(run(0, "guide", name), string(body)) {
 			t.Errorf("missing or stale topic %q", name)

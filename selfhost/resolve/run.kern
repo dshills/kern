@@ -39,6 +39,7 @@ func Run(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
     }
     if str.equal(args.get(1usize).as_view(), "lsp") { return lsp_command(args) }
     cfg := new_driver(args.get(1usize).as_view())
+    if str.equal(args.get(1usize).as_view(), "bench") { return bench_command(args, cfg) }
     if str.equal(args.get(1usize).as_view(), "doctor") { return doctor_command(args, cfg) }
     if str.equal(args.get(1usize).as_view(), "new") || str.equal(args.get(1usize).as_view(), "guide") {
         return onboarding_command(args, cfg)

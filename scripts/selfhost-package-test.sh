@@ -122,6 +122,9 @@ scripts/selfhost-build.sh -o "$tmp/app" examples/selfhost_ir/main.kern
 bin/kern profile examples/selfhost_ir/main.kern > "$tmp/output" 2> "$tmp/profile"
 cmp "$tmp/output" <(printf 'sum = 50\n')
 grep -Fq '"function":"demo.sum","calls":1,"block_visits":' "$tmp/profile"
+bin/kern guide performance | grep -F 'kern bench' > "$tmp/topic"
+bin/kern bench --runs=2 --input="$tmp/output" -- "$tmp/app" --vs cat > "$tmp/bench"
+grep -Fq '"stdout_sha256":"a16c772b3676c23e06ea71e04770b8a8d85676d15a10dd6fdb38625148ad17a9"' "$tmp/bench"
 # Sanitizer runtimes are optional. Where available, check the packaged
 # script on real LLVM with both ordinary helpers and backtrace prefixes.
 for san in address thread; do

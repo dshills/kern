@@ -313,8 +313,18 @@ impl Command {
     // spawn starts the child, or returns why it could not.
     func spawn(view self) -> Result[Child, io.IoErr] { return self.spawn_modes(self.modes) }
 
+    // Override stdin for this spawn only. The child shares the file's
+    // current offset. The caller can close the file once spawn returns.
+    func spawn_with_stdin(view self, input: view[io.File]) -> Result[Child, io.IoErr] {
+        return self.start_child([3u8, self.modes[1usize], self.modes[2usize]], input.raw_fd())
+    }
+
     // spawn_modes is spawn with the three stream settings given.
     func spawn_modes(view self, modes: [3]u8) -> Result[Child, io.IoErr] {
+        return self.start_child(modes, -1i32)
+    }
+
+    func start_child(view self, modes: [3]u8, input: i32) -> Result[Child, io.IoErr] {
         match self.check() {
             Some(e) => return Err(e)
             None => { }
@@ -345,7 +355,9 @@ impl Command {
             }
             None => { }
         }
-        var fds: [3]i32 = [-1i32, -1i32, -1i32]
+        // The first three slots receive parent pipe ends. Mode 3 borrows
+        // the fourth slot as the input file, never a pipe owned by Child.
+        var fds: [4]i32 = [-1i32, -1i32, -1i32, input]
         var h: i64 = 0i64
         with pv := self.program.as_view() {
             with av := argv.as_view() {
@@ -359,7 +371,7 @@ impl Command {
             }
         }
         if h < 0i64 { return Err(neg_err(h)) }
-        return Ok(Child { h: h, fds: fds, reaped: false, st: [0i32, 0i32] })
+        return Ok(Child { h: h, fds: [fds[0usize], fds[1usize], fds[2usize]], reaped: false, st: [0i32, 0i32] })
     }
 
     // output runs the child with all three streams piped, whatever the

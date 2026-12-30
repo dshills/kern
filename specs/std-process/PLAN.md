@@ -66,7 +66,7 @@ non-negative result or `-errno`, as `std/io`'s do.
 |---|---|---|
 | `proc_env_count() -> usize` | entries | size of the start-time environment snapshot |
 | `proc_env_at(i: usize, buf: edit[]u8) -> usize` | entry length | copies entry `i` (`name=value`) as `io_arg` copies an argument |
-| `proc_spawn(prog: view[]u8, argv: view[]u8, argc: usize, envp: view[]u8, envc: usize, dir: view[]u8, has_dir: bool, search: view[]u8, modes: view[]u8, fds: edit[]i32) -> i64` | handle | R4: argv and envp are NUL-terminated strings packed back to back; `search` is the `:`-separated directory list; `modes` is 3 bytes (0 Inherit, 1 Null, 2 Piped); `fds` receives the three parent pipe ends or -1 |
+| `proc_spawn(prog: view[]u8, argv: view[]u8, argc: usize, envp: view[]u8, envc: usize, dir: view[]u8, has_dir: bool, search: view[]u8, modes: view[]u8, fds: edit[]i32) -> i64` | handle | R4: argv and envp are NUL-terminated strings packed back to back; `search` is the `:`-separated directory list; `modes` is 3 bytes (0 Inherit, 1 Null, 2 Piped, 3 file on stdin only); `fds` receives the three parent pipe ends or -1 |
 | `proc_pid(h: i64) -> u32` | pid | R5 `id` |
 | `proc_wait(h: i64, block: bool, st: edit[]i32) -> i32` | 1 ended, 0 running | `st[0]` 0 Exited / 1 Signaled, `st[1]` code or signal; EINTR retried |
 | `proc_signal(h: i64, sig: i32) -> i32` | 0 | `kill(2)`; EINTR retried |
@@ -85,8 +85,11 @@ engines, returning EINVAL for malformed input without starting
 anything:
 - `argv` must hold exactly `argc` NUL bytes and end with one; `envp`
   likewise with `envc` (zero counts need an empty view);
-- `modes` must be exactly 3 bytes, each 0, 1 or 2; `fds` at least 3
-  elements, and only the first 3 are written; `st` at least 2;
+- `modes` has exactly 3 bytes. Each accepts 0, 1 or 2. For
+  `spawn_with_stdin` only the first byte also accepts 3, which borrows
+  the open file in `fds[3]`. This requires at least 4 elements in `fds`.
+  Other calls require at least 3. Only the first 3 are written.
+  `st` needs at least 2 elements.
 - `prog`, `dir` and `search` are bounded by their view lengths, never
   by a NUL;
 - `proc_env_at` copies at most `len(buf)` bytes and returns the full
@@ -101,7 +104,8 @@ from `proc_wait` and `proc_signal`, 0 from `proc_pid`, and is ignored by
 `proc_release` and `proc_flush_inherited`; `proc_release` of a released
 handle is a no-op in both engines. `tests/run/std_process_raw.kern`
 calls `proc_spawn` with each malformed shape (a count that disagrees with
-the NULs, a missing final NUL, a 2-byte `modes`, a mode of 3, a 2-element
+the NULs, a missing final NUL, a 2-byte `modes`, mode 3 on stdout,
+mode 3 on stdin without a fourth slot, a 2-element
 `fds`) and requires `other` (EINVAL) for each in all four
 configurations.
 

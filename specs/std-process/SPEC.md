@@ -152,6 +152,7 @@ func stdin(edit self, s: Stdio)
 func stdout(edit self, s: Stdio)
 func stderr(edit self, s: Stdio)
 func spawn(view self) -> Result[Child, io.IoErr]
+func spawn_with_stdin(view self, input: view[io.File]) -> Result[Child, io.IoErr]
 func status(view self) -> Result[ExitStatus, io.IoErr]
 func output(view self, input: view[]u8) -> Result[Output, io.IoErr]
 
@@ -193,6 +194,12 @@ methods record, in call order:
 None of these methods fails or touches the system; every validation
 happens in `spawn` (R4). A `Command` is not consumed by `spawn`, `status`
 or `output` and may be used again.
+
+`spawn_with_stdin(input)` follows the same rules as `spawn` with a
+one-call override of stdin. The child receives the open file on
+descriptor zero and shares its offset. The caller retains ownership
+even on error and may close the file after the call. The child has
+no parent-side stdin pipe. The configured stdout and stderr still apply.
 
 **R2 — Finding the program.**
 - A `program` holding a `/` is used as given. A relative one is resolved

@@ -5,7 +5,8 @@
 // call proc_spawn itself, and each malformed shape is refused with EINVAL
 // (printed as "einval") before anything starts: an argument count that
 // disagrees with the NULs, a packed vector whose last byte is not a NUL,
-// a 2-byte modes, a mode of 3, and a 2-element fds. A well-formed call
+// a 2-byte modes, mode 3 on stdout, file stdin without a fourth slot,
+// and a 2-element fds. A well-formed call
 // starts the child.
 module t
 import "std/io"
@@ -41,6 +42,7 @@ func main() -> i32 {
     var m3: [3]u8 = [0u8, 0u8, 0u8]
     var m2: [2]u8 = [0u8, 0u8]
     var bad: [3]u8 = [0u8, 3u8, 0u8]
+    var missing: [3]u8 = [3u8, 0u8, 0u8]
     ok := packed(1u8)
     tail := packed(2u8)
     with a := ok.as_view() {
@@ -52,6 +54,7 @@ func main() -> i32 {
     with a := ok.as_view() {
         spawn(a, 1usize, m2, fds)
         spawn(a, 1usize, bad, fds)
+        spawn(a, 1usize, missing, fds)
         spawn(a, 1usize, m3, two)
         spawn(a, 1usize, m3, fds)
     }

@@ -1,0 +1,235 @@
+// Bench measures existing executables without loading a Kern project.
+module resolve
+import "std/io"
+import "std/json"
+import "std/process"
+import "std/str"
+import "std/time"
+
+const bench_usage: view[]u8 = "usage: kern bench [--runs=N] [--input=FILE] -- PROGRAM [ARGS] [--vs PROGRAM [ARGS]]"
+
+struct BenchRow { first: usize; end: usize; samples: Vec[u64] }
+struct BenchSample { ns: u64; digest: str.String; failure: str.String }
+
+// Read until EOF, even if the direct child has already exited. A descendant
+// may retain the pipe. Bound that drain separately from the command timeout.
+func bench_drain(child: edit[process.Child], end: time.Deadline, hash: edit[Sha256], failure: edit[str.String]) -> Result[(), io.IoErr] {
+    pipe := child.take_stdout()?
+    var buf: [32768]u8 = zero()
+    draining := false
+    limit := end
+    while !limit.expired() {
+        pause := limit.remaining()
+        if !draining && pause.ns > 50000000u64 { pause = time.millis(50u64) }
+        match pipe.read_timeout(buf, pause)? {
+            Some(n) => {
+                if n == 0usize { return Ok(()) }
+                hash.update(buf[0usize:n])
+            }
+            None => {}
+        }
+        if !draining {
+            match child.try_wait()? {
+                Some(st) => {
+                    draining = true
+                    limit = time.after(time.seconds(1u64))
+                }
+                None => {}
+            }
+        }
+    }
+    if draining { failure.push_str("stdout still open after command exited") } else { failure.push_str("command timed out") }
+    return Ok(())
+}
+
+func bench_collect(child: edit[process.Child], end: time.Deadline, hash: edit[Sha256], failure: edit[str.String]) -> Result[(), io.IoErr] {
+    bench_drain(child, end, hash, failure)?
+    if failure.len() != 0usize { return Ok(()) }
+    // EOF often precedes exit by a few microseconds. Avoid charging the
+    // normal 1 ms wait_timeout backoff to every short-lived command.
+    spin := time.after(time.micros(100u64))
+    while !spin.expired() {
+        match child.try_wait()? {
+            Some(st) => break
+            None => {}
+        }
+    }
+    match child.wait_timeout(end.remaining())? {
+        None => failure.push_str("command timed out")
+        Some(st) => {
+            match st {
+                Exited(code) => {
+                    if code != 0i32 {
+                        failure.push_str("exit status ")
+                        failure.push_i64(i64(code))
+                    }
+                }
+                Signaled(sig) => {
+                    failure.push_str("signal ")
+                    failure.push_i64(i64(sig))
+                }
+            }
+        }
+    }
+    return Ok(())
+}
+
+func bench_measure(cmd: view[process.Command], input: view[Option[io.File]], sample: edit[BenchSample]) -> Result[(), io.IoErr] {
+    hash := Sha256.new()
+    start := time.now()
+    end := time.after(time.seconds(60u64))
+    var child: process.Child
+    match input {
+        Some(f) => child = cmd.spawn_with_stdin(f)?
+        None => child = cmd.spawn()?
+    }
+    match bench_collect(child, end, hash, sample.failure) {
+        Err(e) => {
+            stopped := process.stop(child)
+            return Err(e)
+        }
+        Ok(u) => {}
+    }
+    sample.ns = start.elapsed().as_nanos()
+    if sample.failure.len() != 0usize {
+        stopped := process.stop(child)
+    } else { sample.digest = hash.finish() }
+    return Ok(())
+}
+
+func bench_once(cmd: view[process.Command], path: view[]u8) -> BenchSample {
+    sample := BenchSample { ns: 0u64, digest: str.String.new(), failure: str.String.new() }
+    var input: Option[io.File] = None
+    if len(path) != 0usize {
+        match io.open_read(path) {
+            Ok(f) => input = Some(f)
+            Err(e) => {
+                sample.failure.push_str("cannot open input ")
+                sample.failure.push_str(path)
+                return sample
+            }
+        }
+    }
+    match bench_measure(cmd, input, sample) {
+        Ok(u) => {}
+        Err(e) => {
+            match e {
+                NotFound => sample.failure.push_str("executable not found")
+                Permission => sample.failure.push_str("permission denied")
+                Exists => sample.failure.push_str("file exists")
+                Other(code) => {
+                    sample.failure.push_str("I/O error ")
+                    sample.failure.push_i64(i64(code))
+                }
+            }
+        }
+    }
+    return sample
+}
+
+// At most 1000 samples. Sort a copy after timing to keep the JSON in run order.
+func bench_median(samples: view[]u64) -> u64 {
+    sorted := Vec[u64].new()
+    sorted.extend(samples)
+    with data := sorted.as_edit() {
+        for i in 1usize..len(data) {
+            x := data[i]
+            j := i
+            while j > 0usize && data[j - 1usize] > x {
+                data[j] = data[j - 1usize]
+                j = j - 1usize
+            }
+            data[j] = x
+        }
+        a := data[(len(data) - 1usize) / 2usize]
+        b := data[len(data) / 2usize]
+        return a + (b - a) / 2u64
+    }
+}
+
+func bench_report(args: view[Vec[Vec[u8]]], rows: view[Vec[BenchRow]], digest: view[]u8) -> Result[i32, io.IoErr] {
+    o := str.String.from("{\"rows\":[")
+    for i in 0usize..rows.len() {
+        if i != 0usize { o.push(44u8) }
+        o.push_str("{\"command\":[")
+        with row := rows.get(i) {
+            for k in row.first..row.end {
+                if k != row.first { o.push(44u8) }
+                json.write_string(args.get(k).as_view(), o)
+            }
+            o.push_str("],\"samples_ns\":[")
+            for k in 0usize..row.samples.len() {
+                if k != 0usize { o.push(44u8) }
+                o.push_u64(row.samples.as_view()[k])
+            }
+            o.push_str("],\"median_ns\":")
+            o.push_u64(bench_median(row.samples.as_view()))
+        }
+        o.push(125u8)
+    }
+    o.push_str("],\"stdout_sha256\":")
+    json.write_string(digest, o)
+    o.push_str("}\n")
+    io.write_stdout(o.as_view())?
+    return Ok(0i32)
+}
+
+func bench_command(args: view[Vec[Vec[u8]]], cfg: view[Driver]) -> Result[i32, io.IoErr] {
+    runs := 10usize
+    input := str.String.new()
+    sep := 2usize
+    while sep < args.len() {
+        with arg := args.get(sep).as_view() {
+            if str.equal(arg, "--") { break }
+            if str.starts_with(arg, "--runs=") && len(arg) > 7usize {
+                runs = positive_count(arg[7usize:], 1000u64)
+                if runs == 0usize {
+                    return problem(cfg, "", "CLI_INVALID_FLAGS", "--runs must be 1 to 1000", 2i32)
+                }
+            } else if str.starts_with(arg, "--input=") && len(arg) > 8usize {
+                input = str.String.from(arg[8usize:])
+            } else { return problem(cfg, "", "CLI_INVALID_FLAGS", bench_usage, 2i32) }
+        }
+        sep = sep + 1usize
+    }
+    rows := Vec[BenchRow].new()
+    first := sep + 1usize
+    while true {
+        end := first
+        if rows.len() == 0usize {
+            while end < args.len() && !str.equal(args.get(end).as_view(), "--vs") { end = end + 1usize }
+        } else { end = args.len() }
+        if first >= end || args.get(first).len() == 0usize {
+            return problem(cfg, "", "CLI_INVALID_FLAGS", bench_usage, 2i32)
+        }
+        rows.push(BenchRow { first: first, end: end, samples: Vec[u64].new() })
+        if end == args.len() { break }
+        first = end + 1usize
+    }
+    digest := str.String.new()
+    // Round zero warms up in argument order. Reverse the first measured pair.
+    for round in 0usize..(runs + 1usize) {
+        for j in 0usize..rows.len() {
+            index := (j + round) % rows.len()
+            start := rows.get(index).first
+            cmd := process.Command.new(args.get(start).as_view())
+            cmd.stdin(process.Stdio.Null)
+            cmd.stdout(process.Stdio.Piped)
+            cmd.stderr(process.Stdio.Null)
+            for k in (start + 1usize)..rows.get(index).end { cmd.arg(args.get(k).as_view()) }
+            sample := bench_once(cmd, input.as_view())
+            if sample.failure.len() != 0usize {
+                msg := str.String.from("benchmark failed for ")
+                json.write_string(args.get(start).as_view(), msg)
+                msg.push_str(": ")
+                msg.push_str(sample.failure.as_view())
+                return problem(cfg, "", "CLI_INVALID_FLAGS", msg.as_view(), 2i32)
+            }
+            if digest.len() == 0usize { digest = str.String.from(sample.digest.as_view()) } else if !digest.equals(sample.digest.as_view()) {
+                return problem(cfg, "", "CLI_INVALID_FLAGS", "stdout differs across programs or runs, refusing to compare", 2i32)
+            }
+            if round != 0usize { with row := rows.at(index) { row.samples.push(sample.ns) } }
+        }
+    }
+    return bench_report(args, rows, digest.as_view())
+}

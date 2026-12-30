@@ -1,0 +1,23 @@
+module resolve
+
+func test_bench_statistics() {
+    var times: [4]u64 = [31u64, 10u64, 70u64, 20u64]
+    expect(bench_median(times) == 25u64)
+    expect(times[0usize] == 31u64 && times[1usize] == 10u64)
+    expect(bench_median(times[0usize:3usize]) == 31u64)
+}
+
+func test_bench_stream() {
+    hash := Sha256.new()
+    hash.update("a")
+    hash.update("")
+    hash.update("bc")
+    expect(hash.finish().equals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    split := Sha256.new()
+    for i in 0usize..1000usize { split.update("a") }
+    whole := Sha256.new()
+    var data: [1000]u8 = zero()
+    for i in 0usize..1000usize { data[i] = 97u8 }
+    whole.update(data)
+    expect(split.finish().equals(whole.finish().as_view()))
+}

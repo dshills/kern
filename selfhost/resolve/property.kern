@@ -24,11 +24,11 @@ func new_property() -> Property {
         passed: 0usize, steps: 0usize, failed: false, tape: Vec[u64].new() }
 }
 
-func property_count(text: view[]u8) -> usize {
+func positive_count(text: view[]u8, limit: u64) -> usize {
     start := 0usize
     if len(text) != 0usize && text[0usize] == 43u8 { start = 1usize }
     match str.parse_u64(text[start:]) {
-        Some(n) => { if n > 0u64 && n <= 100000u64 { return usize(n) } }
+        Some(n) => { if n > 0u64 && n <= limit { return usize(n) } }
         None => {}
     }
     return 0usize
@@ -110,7 +110,7 @@ impl Property {
             return true
         }
         if str.starts_with(word, "cases=") {
-            self.cases = property_count(word[6usize:])
+            self.cases = positive_count(word[6usize:], 100000u64)
             return self.cases != 0usize
         }
         if !str.starts_with(word, "range.") { return false }

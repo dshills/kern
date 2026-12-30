@@ -179,8 +179,8 @@ func procSpawn(it *Interp, a []Value, _ callCtx) []Value {
 	if len(prog) == 0 || len(prog) >= 4096 || len(dir) >= 4096 || len(modes) != 3 || fds.length() < 3 || argc < 1 {
 		return einval
 	}
-	for _, m := range modes {
-		if m > 2 {
+	for i, m := range modes {
+		if m > 2 && (i != 0 || m != 3 || fds.length() < 4) {
 			return einval
 		}
 	}
@@ -218,6 +218,14 @@ func procSpawn(it *Interp, a []Value, _ callCtx) []Value {
 	var piped [3]*os.File // the parent's pipe ends, handed to the Child
 	for i, m := range modes {
 		switch {
+		case m == 3:
+			// File descriptors in Kern code are indices into the interpreter's
+			// file table. ForkExec duplicates the open file onto child stdin.
+			f := it.openFile(signedOf(fds.at(3).get().(Int)))
+			if f == nil {
+				return fail(syscall.EBADF)
+			}
+			files[i] = f.Fd()
 		case m == 2:
 			r, w, err := os.Pipe()
 			if err != nil {

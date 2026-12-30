@@ -38,7 +38,7 @@ func inspection_mode(cmd: view[]u8) -> usize {
 
 func DriverCommand(cmd: view[]u8) -> bool {
     if str.equal(cmd, "lsp") || str.equal(cmd, "new") || str.equal(cmd, "guide") || str.equal(cmd, "doctor") { return true }
-    if str.equal(cmd, "profile") || str.equal(cmd, "emit-ir") || str.equal(cmd, "emit-asm") { return true }
+    if str.equal(cmd, "bench") || str.equal(cmd, "profile") || str.equal(cmd, "emit-ir") || str.equal(cmd, "emit-asm") { return true }
     return str.equal(cmd, "version") || str.equal(cmd, "--version") || str.equal(cmd, "dev") || str.equal(cmd, "format") || str.equal(cmd, "apply-structured-edit") || str.equal(cmd, "check") || str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "test") || inspection_mode(cmd) != 0usize
 }
 
@@ -128,7 +128,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
             } else if cfg.test && str.equal(arg, "--capture") {
                 cfg.capture = true
             } else if cfg.test && str.starts_with(arg, "--cases=") {
-                cfg.cases = property_count(arg[8usize:])
+                cfg.cases = positive_count(arg[8usize:], 100000u64)
                 if cfg.cases == 0usize {
                     cfg.flag_error = str.String.from("--cases must be a whole number from 1 to 100000")
                     return false

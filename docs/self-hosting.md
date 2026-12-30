@@ -22,6 +22,12 @@ It preserves stdout and the exit status. The last JSON array on stderr
 lists the busiest functions first. Compare counts within one driver and
 optimization level because lowering and inlining change the block graph.
 
+Both drivers also time existing programs with
+`kern bench --runs=10 -- ./demo --vs ./baseline`. They warm up each
+command once, alternate the order and refuse a comparison if stdout
+changes. Add `--input=FILE` before `--` to reopen a file for each run.
+See [how the measurements work](../selfhost/PLAN.md#hosted-commands).
+
 ## Choose a starting compiler
 
 Run from the checkout root on macOS or Linux with Clang, system headers,
