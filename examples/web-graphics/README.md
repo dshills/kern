@@ -13,6 +13,11 @@ Close Central Bridge and watch the other two crossings absorb traffic.
 Run `npm --prefix examples/web-graphics run dev:metropolis` after installing
 the dependencies below.
 
+**[Orbital](orbital/README.md)** lets you fly a spacecraft to a docking
+port, predict the result of a burn and trace an unpowered relative orbit.
+Run `npm --prefix examples/web-graphics run dev:orbital` after installing
+the dependencies below.
+
 ## Run the examples
 
 Use a recent Node with npm, Go, Clang with a WebAssembly backend and
