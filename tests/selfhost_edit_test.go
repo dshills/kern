@@ -155,6 +155,91 @@ func TestSelfhostFormatRequest(t *testing.T) {
 	}
 }
 
+func TestSelfhostFormatWrite(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	const input = "module app\nimport \"missing\"\nfunc main( ) {  }\n"
+	const bad = "module app\nfunc (\n"
+	want, ds := format.Format(&source.File{Name: "main.kern", Bytes: []byte(input)})
+	if len(ds) != 0 || string(want) == input {
+		t.Fatal("expected formattable input", ds)
+	}
+	checkFile := func(name, expected string) {
+		t.Helper()
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(got) != expected {
+			t.Fatalf("%s: got %q, want %q, err %v", name, got, expected, err)
+		}
+	}
+	write("main.kern", input)
+	write("bad.kern", bad)
+	for _, tc := range []struct{ file, code string }{{"bad.kern", "SYNTAX"}, {"missing.kern", "API_FILE_NOT_FOUND"}} {
+		if d := run(2, nil, "format", "--write", "main.kern", tc.file); string(d[0].Code) != tc.code || d[0].File != tc.file {
+			t.Fatal(d)
+		}
+		checkFile("main.kern", input)
+		checkFile("bad.kern", bad)
+	}
+	for _, cmd := range []string{"check", "apply-structured-edit"} {
+		if d := run(2, nil, cmd, "-w", "main.kern"); d[0].Code != "CLI_INVALID_FLAGS" {
+			t.Fatal(d)
+		}
+	}
+	path := filepath.Join(dir, "main.kern")
+	if err := os.Chmod(path, 0640); err != nil {
+		t.Fatal(err)
+	}
+	write("kern.mod", `{"entry":"main.kern"}`)
+	if got := sourceCommand(t, dir, nil, 0, "format", "--human", "-w"); len(got) != 0 {
+		t.Fatalf("expected quiet write, got %q", got)
+	}
+	checkFile("main.kern", string(want))
+	checkFile("bad.kern", bad)
+	// A second pass should report both entries but only touch the changed one.
+	old := time.Unix(1000000000, 0)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	write("other.kern", input)
+	req := []byte(`{"command":"format","schema_version":"0.2","files":["main.kern","other.kern"]}`)
+	data := sourceCommand(t, dir, req, 0, "format", "--write")
+	var result diag.FormatResult
+	r := diag.Response{Result: &result}
+	if json.Unmarshal(data, &r) != nil || !r.OK || r.SchemaVersion != "0.2" || len(result.Files) != 2 {
+		t.Fatalf("bad response: %.480s", data)
+	}
+	for i, name := range []string{"main.kern", "other.kern"} {
+		if f := result.Files[i]; f.File != name || f.Formatted != string(want) {
+			t.Fatal(f)
+		}
+		checkFile(name, string(want))
+	}
+	if st, err := os.Stat(path); err != nil || !st.ModTime().Equal(old) || st.Mode().Perm() != 0640 {
+		t.Fatalf("expected unchanged time and preserved permissions, got %v, %v", st, err)
+	}
+}
+
+func TestSelfhostFormatWriteError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write read-only files")
+	}
+	dir, write, run := selfhostJSONProject(t)
+	const src = "module app\nfunc main( ) {  }\n"
+	write("locked.kern", src)
+	write("next.kern", src)
+	if err := os.Chmod(filepath.Join(dir, "locked.kern"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	d := run(2, nil, "format", "-w", "locked.kern", "next.kern")
+	if len(d) != 1 || d[0].Code != "API_FILE_NOT_FOUND" || d[0].File != "locked.kern" {
+		t.Fatal(d)
+	}
+	for _, name := range []string{"locked.kern", "next.kern"} {
+		if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != src {
+			t.Fatalf("%s changed after failed write: %q, %v", name, got, err)
+		}
+	}
+}
+
 func TestSelfhostStructuredEdit(t *testing.T) {
 	const file = "main.kern"
 	const src = "module app\n// 東京\nstruct Cell { v: u64 }\nfunc twice(c: Cell) -> u64 { return c.v + c.v }\nfunc main() -> i32 {\n    total := 1u64\n    total = twice(Cell { v: total })\n    return i32(total)\n}\n"

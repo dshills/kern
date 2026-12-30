@@ -98,8 +98,8 @@ accepted it. Agreement alone would have missed the bug.
   500 generated cases across the two property examples per host.
 - The [effects tests](../../tests/selfhost_effects_test.go) compare the
   compiler, 183 runtime programs, five C fixtures and ten example projects
-  on both hosts. Debug matched all 11,157 summaries. In release, the
-  inliners kept 10,963 functions in Kern and 10,099 in Go. All 10,063
+  on both hosts. Debug matched all 11,168 summaries. In release, the
+  inliners kept 10,974 functions in Kern and 10,110 in Go. All 10,074
   shared names matched on every field. Only 49 projects had identical
   release inventories. Separate expectations cover recursive calls,
   indirect and foreign calls, output initialization and nested cleanup.
@@ -169,6 +169,11 @@ accepted it. Agreement alone would have missed the bug.
   native results to Go on both hosts. In ordinary source mode the formatters
   accepted 902 of 913 files and rejected the same 11. All 902 formatted
   outputs matched byte for byte and stayed unchanged on a second pass.
+  In a separate batch test on copies of all 913 files, `format -w`
+  rejected the batch without changing any file. With just the 902 valid
+  files, it changed 393 and matched every preview. A second write pass
+  preserved all 902 modification times. Both hosts also reported a write
+  failure on a read-only file and left the next entry unchanged.
   The parser comparison separately allows bodyless library declarations.
   Edit tests include cross-module renames, shadowing, Unicode boundaries,
   insertion order, overlap priority, syntax repairs and successful edits
@@ -245,7 +250,7 @@ accepted it. Agreement alone would have missed the bug.
 - On Linux, AddressSanitizer ran the parallel driver on 40 IR tests in
   debug and release with eight workers. An earlier ThreadSanitizer run
   covered 37 IR tests in debug. Both drivers reported zero live allocations.
-  The sanitized compiler reported its own effects with 363,646 allocations,
+  The sanitized compiler reported its own effects with 364,240 allocations,
   zero live bytes and byte-identical output to the ordinary build.
 - Linux sent concurrent trap core dumps to Apport. One of 13 supervised
   cases timed out after 10 seconds. With core dumps disabled in just the

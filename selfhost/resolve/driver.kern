@@ -11,7 +11,7 @@ const RELEASE_BUILD: usize = 2usize
 struct Driver nocopy {
     dev: bool; stdio: bool; once: bool; affected: bool; explain: bool; destination: str.String
     cases: usize; seed: Option[u64]; capture: bool; replay: bool; tape: Vec[u64]
-    machine: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
+    machine: bool; write_format: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
     filter: TestFilter; flag_error: str.String; target: str.String
     native: bool; check: bool; build: bool; run: bool; test: bool
     types: bool; bindings: bool; show: bool; emit: usize
@@ -32,7 +32,7 @@ func new_driver(cmd: view[]u8) -> Driver {
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
     dev := str.equal(cmd, "dev")
     return Driver { dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
-        machine: DriverCommand(cmd) && !dev, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
+        machine: DriverCommand(cmd) && !dev, write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
         run: str.equal(cmd, "run"), test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
         bindings: false, show: false, emit: emit, opt: 0usize, hooks: false, stack: 0u64,
@@ -68,6 +68,9 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 cfg.machine = false
             } else if cfg.native && str.equal(arg, "--json") {
                 cfg.machine = true
+            } else if str.equal(arg, "-w") || str.equal(arg, "--write") {
+                if !str.equal(args.get(1usize).as_view(), "format") { return false }
+                cfg.write_format = true
             } else if str.equal(arg, "--std") || (cfg.native && str.equal(arg, "--root")) || ((cfg.build || cfg.dev) && str.equal(arg, "-o")) {
                 i = i + 1usize
                 if i >= args.len() || args.get(i).len() == 0usize { return false }

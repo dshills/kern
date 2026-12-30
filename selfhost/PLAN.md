@@ -65,7 +65,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | --- | --- |
 | `check [FILE...]` | Check names, types, ownership, test declarations and declared budgets. Report project files and diagnostics. |
 | `dev [--stdio \| --once] [--check-only \| --build -o PATH] [--affected [--explain]] [FILE...]` | Watch a project, run one cycle or accept commands on stdin. |
-| `format [--human] [FILE...]` | Return formatted entry files as JSON, or print source with `--human`. Leaves files untouched. |
+| `format [-w \| --write] [--human] [FILE...]` | Preview formatted entry files as JSON or print source with `--human`. Add `-w` to write changes. |
 | `apply-structured-edit` | Read one JSON request on stdin, apply all operations in memory and check the resulting project. |
 | `show-effects [--target=TRIPLE] [FILE...]` | Report allocation, traps, spawning, unsafe operations and confidence for each function. Works without a main function. |
 | `build [-o FILE] [--emit-llvm=FILE] [--tests] [FILE...]` | Enforce budgets and link a hosted executable. Optionally save the LLVM passed to Clang or build a test runner. |
@@ -337,9 +337,15 @@ The diagnostic's `op_index` identifies the first failing operation, counting
 from zero. On success, `result.applied` counts requested operations and
 `result.files` includes each edited file's source and a `formatted` flag.
 Inspect `diagnostics` even on success. The in-memory recheck can report
-errors in the edited program. Neither command writes to the project.
+errors in the edited program. Structured edits always stay in memory.
 
-The Go CLI still provides `format -w`, the full request API, the
+Only `format -w` (or `format --write`) changes source files. It reads and
+parses every entry before writing, skips unchanged files and leaves imports
+alone. A missing file or syntax error prevents all writes. A disk error
+can leave earlier files updated. With `--human`, successful writes are
+silent. JSON still includes the formatted text of every requested entry.
+
+The Go CLI still provides the full request API, the
 interpreter, coverage-guided search, schedule exploration, other targets
 and persistent on-disk object caching. The Kern driver
 reports related locations for budget violations. Diagnostic wording can
@@ -1329,7 +1335,7 @@ KERN_FRONT="$PWD/dist/bootstrap/kern-self" KERN_DIFF_SEED=593 KERN_DIFF_PROGRAMS
   go test -count=1 ./tests -run '^TestSelfhostDifferential$'
 ```
 
-The Linux x86-64 run checked 1,662 signatures and 16,561 calls in the
+The Linux x86-64 run checked 1,662 signatures and 16,579 calls in the
 compiler project, including 178 generic calls, with no deferred expressions
 in either prelude mode. All 183 runtime fixtures reached zero deferred
 expressions in both modes, including the 180 single files and three
@@ -1339,7 +1345,7 @@ The checker also accepted ten example projects with manifests and five
 multi-file import fixtures. The Go reference harness passed all 712 fixtures
 on each host, including 183 runtime, 293 negative and 19 adversarial cases.
 
-The self-hosting suite compared 770,804 tokens on lexically valid inputs.
+The self-hosting suite compared 771,035 tokens on lexically valid inputs.
 Both parsers accepted 911 of 913 files, rejected the same two and matched
 every accepted tree and span. All 4,593 diagnostic comparisons passed,
 including 3,644 seeded mutations. All 67 compiler tests passed through the
@@ -1353,7 +1359,7 @@ matched on all 680 programs in each mode. Debug accepted 515 and rejected
 
 The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
 ten example projects, 183 runtime fixtures and five C fixtures. On both
-hosts, all 11,157 debug summaries matched Go. In release, all 10,063 common
+hosts, all 11,168 debug summaries matched Go. In release, all 10,074 common
 functions matched, with identical inventories in 49 of 199 projects.
 
 On both hosts [clean recovery](../scripts/selfhost-recovery.sh) rebuilt
@@ -1363,7 +1369,7 @@ broken update the installed binary remained byte-identical and ran
 the effects report, capability example, C round trip and stack tests. In a separate Linux run, changing the emitter
 in a temporary copy produced different LLVM from the older seed. Stages 2
 and 3 still agreed and both binaries matched.
-On Linux, an AddressSanitizer build emitted its own LLVM with 488,224 allocations
+On Linux, an AddressSanitizer build emitted its own LLVM with 488,582 allocations
 and zero live bytes at exit, and passed the 67 native tests with both
 prelude modes. A separate sanitized run covered 20 runtime fixtures and
 six memory checks, including a 257-variant union. A further 29 sanitized

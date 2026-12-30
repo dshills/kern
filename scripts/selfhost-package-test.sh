@@ -45,6 +45,15 @@ test ! -L "$boot/kern-self"
 cmp "$boot/kern-seed" "$boot/kern-self"
 bin/kern check selfhost/main.kern > "$tmp/check"
 grep -Fq '"ok":true' "$tmp/check"
+printf 'module app\nfunc main( ) {  }\n' > "$tmp/format me.kern"
+bin/kern format --human "$tmp/format me.kern" > "$tmp/canonical"
+test -s "$tmp/canonical"
+if cmp -s "$tmp/canonical" "$tmp/format me.kern"; then
+    echo 'Expected a formatting change' >&2; exit 1
+fi
+bin/kern format --human -w "$tmp/format me.kern" > "$tmp/quiet"
+test ! -s "$tmp/quiet"
+cmp "$tmp/canonical" "$tmp/format me.kern"
 (cd examples/properties && ../../bin/kern test --human --cases=8 --seed=0) > "$tmp/prop"
 grep -Fxq 'PASS bytes.test_round_trip [8 property cases, seed 0]' "$tmp/prop"
 

@@ -160,15 +160,17 @@ func run_edit(cfg: edit[Driver], cwd: view[]u8, command: view[]u8) -> Result[i32
 }
 
 
-// Format only the named entries. Formatting works on a file with missing
-// dependencies and never writes to disk.
+struct FormatChange nocopy { entry: usize; data: Vec[u8] }
+
+// Format only the named entries. Defer writes until every input has
+// parsed, and leave canonical files alone so their timestamps stay put.
 func format_entries(cfg: view[Driver], wire: view[]u8, entries: view[Vec[str.String]]) -> Result[i32, io.IoErr] {
     errors := new_diagnostics()
     result := str.String.new()
-    wrote := false
+    changes := Vec[FormatChange].new()
     if cfg.machine { result.push_str("{\"files\":[") }
-    for entry in entries.as_view() {
-        with path := entry.as_view() {
+    for index in 0usize..entries.len() {
+        with path := entries.get(index).as_view() {
             match io.read_file(path) {
                 Err(e) => errors.add(path, 0usize, 0usize, "API_FILE_NOT_FOUND", "cannot read source file")
                 Ok(src) => {
@@ -181,15 +183,30 @@ func format_entries(cfg: view[Driver], wire: view[]u8, entries: view[Vec[str.Str
                     } else {
                         formatted := syntax.Format(ast)
                         if cfg.machine {
-                            if wrote { result.push(44u8) }
-                            wrote = true
+                            if index != 0usize { result.push(44u8) }
                             file := display_name(cfg, path)
                             result.push_str("{\"file\":")
                             json.write_string(file.as_view(), result)
                             result.push_str(",\"formatted\":")
                             json.write_string(formatted.as_view(), result)
                             result.push(125u8)
-                        } else { result.push_str(formatted.as_view()) }
+                        } else if !cfg.write_format { result.push_str(formatted.as_view()) }
+                        if cfg.write_format && !str.equal(ast.source(), formatted.as_view()) {
+                            changes.push(FormatChange { entry: index, data: formatted })
+                        } else { drop(formatted) }
+                    }
+                }
+            }
+        }
+    }
+    if errors.len() == 0usize {
+        for change in changes.as_view() {
+            with path := entries.get(change.entry).as_view() {
+                match io.write_file(path, change.data.as_view()) {
+                    Ok(u) => {}
+                    Err(e) => {
+                        errors.add(path, 0usize, 0usize, "API_FILE_NOT_FOUND", "cannot write source file")
+                        break
                     }
                 }
             }

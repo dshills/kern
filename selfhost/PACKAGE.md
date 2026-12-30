@@ -27,6 +27,12 @@ byte-packing trials. Add `--capture` to keep minimized failures under
 `kern.regressions/` in your project. Capture needs `shasum` and a filesystem
 that supports hard links. Both compilers read these saved inputs.
 
+Preview a file with `kern format --human app.kern`. Use
+`kern format --human -w app.kern` to rewrite it quietly. The formatter
+reads and parses every entry before writing any changes. A read or syntax
+error leaves all files untouched. A write error can leave earlier entries
+updated.
+
 Keep the directory together.
 The relative link in `bin` lets you move it and add its new location to
 `PATH`. The compiler locates the standard library and runtime beside its
@@ -47,7 +53,8 @@ compiler tests before replacing `dist/bootstrap/kern-self`. The original
 working directory out of compiler trap locations. To make a new kit from
 the working compiler and sources, run `scripts/selfhost-package.sh`.
 
-The native driver supports hosted `check`, `show-effects`, `build`, `run`
-and `test`. The Go toolchain still provides additional commands, guided
+The native driver supports hosted `dev`, `format`, `apply-structured-edit`,
+`check`, `show-effects`, `build`, `run` and `test`.
+The Go toolchain still provides additional commands, guided
 fuzzing, deterministic scheduling, the interpreter and freestanding targets. This kit is a development
 snapshot and does not replace the official distribution.
