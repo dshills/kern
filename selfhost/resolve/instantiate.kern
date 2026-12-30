@@ -118,7 +118,9 @@ impl Typing {
                 receiver_mode = method.receiver_mode
                 sym.releases = method.releases
                 base := f.ast.child(callee, 0usize)
-                if receiver_mode == 2usize && !self.demand_edit(f, base) {
+                if receiver_mode == 2usize && !self.is_place(f, base) {
+                    f.error(base, "PLACE_REQUIRED", "edit receiver requires a place", errors)
+                } else if receiver_mode == 2usize && !self.demand_edit(f, base) {
                     f.error(base, "ACC_PERMISSION_ESCALATION", "method edits a read-only binding", errors)
                 }
                 spawn = method.spawn

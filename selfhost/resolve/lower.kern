@@ -261,7 +261,17 @@ impl Typing {
             for i in 0usize..f.ast.child_count(a) {
                 binding := f.ast.child(a, i)
                 ref := f.ast.child(binding, 0usize)
-                addr := self.lower_place(f, f.ast.child(binding, 1usize), ctx, fn, errors)
+                value := f.ast.child(binding, 1usize)
+                addr := 0usize
+                if self.is_place(f, value) {
+                    addr = self.lower_place(f, value, ctx, fn, errors)
+                } else {
+                    // A folded constant may use a shared read-only table.
+                    // The provider owns a private value even in that case.
+                    actual := self.concrete(value, ctx)
+                    ty := self.lower_type(f, value, actual, ctx, errors)
+                    addr = self.temporary_place(f, value, ty, ctx, fn, errors)
+                }
                 if errors.len() != 0usize { return }
                 ctx.aliases.push(Alias { decl: self.id(ref), addr: addr })
             }
@@ -322,7 +332,7 @@ impl Typing {
             if count == 1usize {
                 if ctx.report.active {
                     mode := 1usize
-                    if self.place_mutable(f, b) { mode = 2usize }
+                    if self.symbol(f.ast.child(a, 0usize)).convention == 2usize { mode = 2usize }
                     self.explain_borrow(f, b, b, mode, ctx.report)
                 }
                 addr := self.lower_place(f, b, ctx, fn, errors)

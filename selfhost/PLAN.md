@@ -845,9 +845,11 @@ The final call to `elapsed_since` uses `SystemClock`.
 The [Kern specializer](resolve/lower_instances.kern) includes the concrete
 provider types in the key for each instance. Both clocks can implement the
 same interface and still select different methods. Calls pass provider
-addresses after the explicit arguments. A place keeps its original storage.
-A temporary is evaluated once and dropped when the block exits, including
-on early return. The [closure pass](resolve/lower_closure.kern) follows
+addresses after the explicit arguments. A place keeps its original storage
+and permissions. A value expression initializes a private local once per
+block, even when it names a constant backed by a shared table. An edit
+provider can change that local without changing the constant. Cleanup runs
+when the block exits, including on early return. The [closure pass](resolve/lower_closure.kern) follows
 implicit arguments even if the closure never names the provider itself.
 
 ## Multi-value `with` bindings

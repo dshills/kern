@@ -22,6 +22,13 @@ impl Counter for BoxCounter {
     func add(edit self, n: u64) { self.total = self.total + n }
 }
 
+struct Count { total: u64 }
+impl Counter for Count {
+    func get(view self) -> u64 { return self.total }
+    func add(edit self, n: u64) { self.total = self.total + n }
+}
+const START: Count = Count { total: 3u64 }
+
 struct Mul { k: u64 }
 impl Scale for Mul {
     func factor(view self) -> u64 { return self.k }
@@ -86,5 +93,16 @@ func main() -> i32 {
         print_u64(scale.factor()); println()
         print_u64(tagged[u32](0u32)); println()
     }
+
+    // A constant provider gets one private value for this block. A new
+    // provide must start from the original read-only table again.
+    provide { counter = START, scale = m2 } {
+        print_u64(run_steps()); println()
+        print_u64(run_steps()); println()
+    }
+    provide { counter = START, scale = m2 } {
+        print_u64(run_steps()); println()
+    }
+    print_u64(START.total); println()
     return 0i32
 }

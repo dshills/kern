@@ -65,6 +65,7 @@ accepted it. Agreement alone would have missed the bug.
 | String copies | Copying a heap-backed string inside an array duplicated its backing pointer in the Go native build. | Both compilers call the standard library’s `String.clone`. The [string fixture](../../tests/run/string_sso.kern) checks that clearing and reusing the copy preserves the original bytes. |
 | Shared copies | The Go lowerer omitted the type argument to the clone intrinsic. Native code loaded the handle without retaining it. The interpreter retained it. | Check for exactly one `kern_shared_clone` call on a nested shared field in both modes and check the payload after dropping the original. |
 | Constant storage | A swap could modify a projected element of a read-only table even though an ordinary write was rejected. | Validate the same operations on immutable and thread-local arrays. Reject cycles, missing roots and roots of the wrong type. |
+| Write permissions | A module qualifier or a temporary array could make a loop element or slice writable. Some edit methods accepted a receiver without storage. | [Check the code and byte span](../../tests/selfhost_place_test.go) for each rejected write, then verify that neither LLVM nor an executable was produced. A [constant provider](../../tests/run/capability_basic.kern) must get its own editable copy. |
 | Move-only constants | Kern rejected owning constants. Go kept projected temporaries alive too long and lost owners on repeated evaluation. | [Trace destruction](../../tests/run/const_owners.kern) at expression and borrow boundaries. [Check an imported array](../../tests/run/const_owner_import/app.kern) on both exits from a fallible index. |
 | Provider captures | A closure can depend on a provider solely through a nested call. | Keep the implicit argument through two nested closures. Two providers with identical layouts must still dispatch to distinct implementations. |
 | Capture state | A callback that wrote first could capture an uninitialized or moved local. A destructor could lend a field and simultaneously capture `self`. | Check the whole binding at argument evaluation, including partial outputs and nested callbacks. Report an independent invalid `out` call inside the callback. |
@@ -472,6 +473,15 @@ accepted it. Agreement alone would have missed the bug.
   Generated LLVM functions carried the sanitizer attributes. Inspection of
   the instrumented counter confirmed both memory checks and atomic callbacks
   in the respective builds. These executions sample thread schedules.
+- On macOS and Linux the two checkers agreed on the diagnostic code
+  and span for nine invalid loop, slice and method calls in debug and
+  release. In a live session, replacing `working` with `lib.TAB` kept
+  the byte offsets unchanged and correctly invalidated a successful run.
+  The write succeeded again after restoring the local or borrowing it
+  through an edit result. A returned view rejected the same write.
+  The capability fixture starts with a count of 3. Two calls within one
+  block produce 13 and 23. A second block produces 13 and the original
+  constant remains 3.
 - A loop that read a field of an owning constant five times left four
   boxes live in the original Go build. Matching a constant directly also
   leaked its payload. The extended fixture checks the destructor count

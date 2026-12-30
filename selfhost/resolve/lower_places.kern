@@ -93,7 +93,13 @@ impl Typing {
             f.error(n, "IR_UNSUPPORTED", "unsupported access projection", errors)
             return 0usize
         }
+        return self.temporary_place(f, n, ty, ctx, fn, errors)
+    }
+
+    func temporary_place(edit self, f: view[Unit], n: usize, ty: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        at := ir_span(f, n)
         value := self.lower_expr(f, n, ctx, fn, errors)
+        if errors.len() != 0usize { return 0usize }
         slot := fn.slot(0usize, ty)
         fn.effect(ir.Store, slot, value, 0usize, at)
         fn.live(slot, true)

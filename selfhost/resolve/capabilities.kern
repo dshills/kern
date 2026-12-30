@@ -148,7 +148,9 @@ impl Typing {
                 j = j + 1usize
             }
             self.require_bound(f, value, actual, Bound { variable: 0usize, iface: cap.cap_iface, marker: 0usize, scope: 0usize }, errors)
-            mutable := self.place_mutable(f, value)
+            // A provider expression without storage initializes a fresh
+            // local for the block. A borrowed place keeps its permission.
+            mutable := self.place_mode(f, value) != VIEW
             if cap.convention == 2usize && !mutable {
                 f.error(value, "ACC_PERMISSION_ESCALATION", "capability requires an editable provider", errors)
             }

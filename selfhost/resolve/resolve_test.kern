@@ -43,15 +43,20 @@ func expect_types(src: own Vec[u8], summary: view[]u8) {
     expect(ast.valid())
     g := new_graph()
     g.files.push(Unit { partial: false, dirty: Vec[usize].new(), path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize })
+    text := str.String.new()
+    errors := fixture_types(g, text)
+    expect(errors.len() == 0usize)
+    expect(text.equals(summary))
+}
+
+func fixture_types(g: view[Graph], text: edit[str.String]) -> Diagnostics {
     errors := new_diagnostics()
     idx := resolve_graph(g, errors)
     expect(errors.len() == 0usize)
-    text := str.String.new()
     tests := Vec[TestSpec].new()
     filter := TestFilter { pattern: None }
     check_types(g, idx, false, 0usize, text, tests, filter, errors)
-    expect(errors.len() == 0usize)
-    expect(text.equals(summary))
+    return errors
 }
 
 func test_closure_types() {
@@ -219,6 +224,33 @@ func dev_unit(text: view[]u8) -> Unit {
     ast := syntax.ParseFile(src, false)
     expect(ast.valid())
     return Unit { partial: false, dirty: Vec[usize].new(), path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize }
+}
+
+// Keep the imported-constant regression in the Go-free compiler kit.
+// Both programs read the same table. Only the local copy may be edited.
+func test_imported_slice_permissions() {
+    for i in 0usize..2usize {
+        src := str.String.from("module app\nimport \"lib\"\nfunc main() { working := lib.TAB; for x in ")
+        if i == 0usize { src.push_str("working") } else { src.push_str("lib.TAB") }
+        src.push_str("[0usize:2usize] { x = 7u64 } }\n")
+        app := dev_unit(src.as_view())
+        lib := dev_unit("module lib\nconst TAB: [2]u64 = [1u64, 2u64]\n")
+        lib.mid = 1usize
+        lib.path = str.String.from("lib/lib.kern")
+        g := new_graph()
+        at := Ref { file: 0usize, node: app.ast.child(app.ast.imports(), 0usize) }
+        g.edges.push(Edge { origin: at, source: 0usize, target: 1usize })
+        g.files.push(app)
+        g.files.push(lib)
+        text := str.String.new()
+        errors := fixture_types(g, text)
+        if i == 0usize {
+            expect(errors.len() == 0usize)
+        } else {
+            expect(errors.len() == 1usize)
+            expect(errors.items.get(0usize).code.equals("ASSIGN_IMMUTABLE"))
+        }
+    }
 }
 
 func test_dev_body_edits() {

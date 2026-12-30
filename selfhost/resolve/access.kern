@@ -196,18 +196,11 @@ impl Typing {
     }
 
     func is_place(view self, f: view[Unit], expr: usize) -> bool {
-        n := expr
-        while n != 0usize {
-            k := f.ast.kind(n)
-            if self.access_result(self.fact(n)) { return true }
-            if k == syntax.N_IDENT || k == syntax.N_FIELDX {
-                kind := self.symbol(n).kind
-                if kind == syntax.N_PARAM || kind == syntax.N_NAME || kind == syntax.N_FOR || kind == syntax.N_GLOBAL || kind == syntax.N_VAR || kind == syntax.N_SHORT || kind == syntax.N_DESTRUCTOR || kind == syntax.N_CAPREF || kind == syntax.N_PBIND { return true }
-            }
-            if k != syntax.N_FIELDX && k != syntax.N_INDEX && k != syntax.N_PAREN { break }
-            n = f.ast.child(n, 0usize)
-        }
-        return false
+        return self.place_mode(f, expr) != 0usize
+    }
+
+    func place_mutable(view self, f: view[Unit], expr: usize) -> bool {
+        return self.place_mode(f, expr) == EDIT
     }
 
     // A Copy binding can be read as a snapshot. An actual edit makes
@@ -239,36 +232,40 @@ impl Typing {
         }
     }
 
-    // Check a projection or binding before following its storage. A slot
-    // or capability can be read-only even when the owner is mutable.
-    func place_mutable(view self, f: view[Unit], value: usize) -> bool {
+    // Resolve the nearest access or storage root once. A computed value
+    // has no place (0), even if lowering later gives it a temporary slot.
+    // A module-qualified constant is a field node, not a field of a place.
+    func place_mode(view self, f: view[Unit], value: usize) -> usize {
         n := value
         while n != 0usize {
-            raw := self.shape(self.facts.as_view()[self.offset + n])
-            if raw.tag == VIEW { return false }
-            if raw.tag == EDIT { return true }
-            binding := self.cap_binding(n)
-            if binding != 0usize { return self.symbols.as_view()[binding].convention == 2usize }
+            raw := self.shape(self.fact(n))
+            if raw.tag == VIEW || raw.tag == EDIT { return raw.tag }
+            if raw.tag == TUPLE && self.access_result(self.fact(n)) { return VIEW }
             k := f.ast.kind(n)
-            if k == syntax.N_IDENT {
+            if k == syntax.N_IDENT || k == syntax.N_FIELDX || k == syntax.N_CAPREF {
                 sym := self.symbol(n)
-                if sym.kind == syntax.N_CONST { return false }
+                if sym.kind == syntax.N_CONST { return 0usize }
+                binding := self.cap_binding(n)
+                if binding != 0usize {
+                    if self.symbols.as_view()[binding].convention == 2usize { return EDIT }
+                    return VIEW
+                }
+                if sym.kind == syntax.N_GLOBAL || sym.kind == syntax.N_VAR || sym.kind == syntax.N_SHORT || sym.kind == syntax.N_DESTRUCTOR { return EDIT }
                 if sym.kind == syntax.N_PARAM || sym.kind == syntax.N_NAME || sym.kind == syntax.N_FOR {
                     if sym.convention == 1usize && self.inside_unsafe {
                         ty := self.shape(sym.ty)
                         if ty.tag == NAMED {
                             owner := self.symbols.as_view()[ty.key]
-                            if owner.mid == f.mid && owner.interior { return true }
+                            if owner.mid == f.mid && owner.interior { return EDIT }
                         }
                     }
-                    if sym.kind == syntax.N_PARAM { return sym.convention >= 2usize }
-                    return sym.convention != 1usize
+                    if sym.convention == 1usize || (sym.kind == syntax.N_PARAM && sym.convention == 0usize) { return VIEW }
+                    return EDIT
                 }
-                return true
             }
-            if k != syntax.N_FIELDX && k != syntax.N_INDEX && k != syntax.N_PAREN { return true }
+            if k != syntax.N_FIELDX && k != syntax.N_INDEX && k != syntax.N_PAREN { break }
             n = f.ast.child(n, 0usize)
         }
-        return true
+        return 0usize
     }
 }

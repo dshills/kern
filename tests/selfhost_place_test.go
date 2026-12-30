@@ -2,6 +2,9 @@ package tests
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -103,6 +106,122 @@ func main() {
 		start := strings.Index(bad, subscript)
 		if json.Unmarshal(data, &rec) != nil || rec.Trap.Kind != "bounds" || rec.Trap.Span.Start != start || rec.Trap.Span.End != start+len(subscript) {
 			t.Fatalf("%s: wanted bounds trap at first subscript, got %s", mode, data)
+		}
+	}
+}
+
+func checkPlaceRejection(t *testing.T, lib, src string, code diag.Code, span diag.Span) {
+	t.Helper()
+	dir, write, run := selfhostJSONProject(t)
+	if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write("lib/lib.kern", lib)
+	write("main.kern", src)
+	files := []*source.File{{Name: "main.kern", Bytes: []byte(src)}, {Name: "lib/lib.kern", Bytes: []byte(lib)}}
+	for _, mode := range []string{"debug", "release"} {
+		ref := checkFilesAt(files, "hosted", mode)
+		native := run(2, &diag.CheckResult{}, "check", "--opt="+mode, "main.kern")
+		build := run(2, nil, "build", "--opt="+mode, "--emit-llvm=app.ll", "-o", "app", "main.kern")
+		for engine, ds := range map[string][]diag.Diagnostic{"Go": ref, "Kern": native, "Kern build": build} {
+			if len(ds) != 1 || ds[0].Code != code || ds[0].File != "main.kern" || ds[0].Span != span {
+				t.Fatalf("%s %s: expected %s at %+v, got %+v", engine, mode, code, span, ds)
+			}
+		}
+		for _, out := range []string{"app.ll", "app"} {
+			if _, err := os.Stat(filepath.Join(dir, out)); !os.IsNotExist(err) {
+				t.Fatalf("%s: expected no %s after rejection, stat returned %v", mode, out, err)
+			}
+		}
+	}
+}
+
+// The same storage rules apply before and after a projection. In particular
+// a module qualifier cannot grant permission to write into a constant table.
+func TestSelfhostPlacePermissions(t *testing.T) {
+	const lib = `module lib
+struct Row { Data: [2]u64 }
+impl Row { func Update(edit self) { self.Data[0usize] = 9u64 } }
+const TAB: [2]u64 = [1u64, 2u64]
+const VAL: Row = Row { Data: TAB }
+func Values() -> [2]u64 { return TAB }
+func New() -> Row { return VAL }
+`
+	const header = `module app
+import "lib"
+const VAL: lib.Row = lib.VAL
+func editAll(a: edit[]u64) { a[0usize] = 3u64 }
+func editOne(a: edit[u64]) { a = 3u64 }
+func main() {
+    `
+	for _, tc := range []struct {
+		name, stmt string
+		code       diag.Code
+	}{
+		{"imported loop", "for t in lib.TAB { |t| = 2u64 }", "ASSIGN_IMMUTABLE"},
+		{"indexed loop", "for i, t in (lib.VAL.Data) { |t| = 2u64 }", "ASSIGN_IMMUTABLE"},
+		{"temporary loop", "for t in lib.Values() { editOne(|t|) }", "ACC_PERMISSION_ESCALATION"},
+		{"temporary slice", "for t in lib.Values()[0usize:2usize] { |t| = 2u64 }", "ASSIGN_IMMUTABLE"},
+		{"slice binding", "with a := lib.TAB[0usize:2usize] { |a[0usize]| = 9u64 }", "ASSIGN_IMMUTABLE"},
+		{"nested slice", "editAll(|lib.VAL.Data[0usize:2usize]|)", "ACC_PERMISSION_ESCALATION"},
+		{"local receiver", "|VAL|.Update()", "PLACE_REQUIRED"},
+		{"imported receiver", "|lib.VAL|.Update()", "PLACE_REQUIRED"},
+		{"temporary receiver", "|lib.New()|.Update()", "PLACE_REQUIRED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, rest, _ := strings.Cut(tc.stmt, "|")
+			target, after, _ := strings.Cut(rest, "|")
+			at := len(header) + len(before)
+			span := diag.Span{Start: at, End: at + len(target)}
+			src := header + before + target + after + "\n}\n"
+			checkPlaceRejection(t, lib, src, tc.code, span)
+		})
+	}
+}
+
+// A same-width edit changes a loop from writable local storage to a
+// constant at the same byte range. A cached successful run must not
+// conceal the error, and restoring the local must restore the write.
+func TestSelfhostDevPlacePermissions(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write("lib/lib.kern", "module lib\nconst TAB: [2]u64 = [3u64, 5u64]\n")
+	const app = `module app
+import "lib"
+func borrow(data: edit[]u64) -> edit[]u64 { return data }
+func read(data: view[]u64) -> view[]u64 { return data }
+func main() {
+    working := lib.TAB
+    for item in working[0usize:2usize] { item = item + 1u64 }
+    print_u64(working[0usize])
+    print_u64(lib.TAB[0usize])
+}
+`
+	write("main.kern", app)
+	dev := nativeDev(t, dir, "--stdio", "main.kern")
+	for _, tc := range []struct {
+		source   string
+		writable bool
+	}{
+		{"working", true},
+		{"lib.TAB", false},
+		{"working", true},
+		{"borrow(working)", true},
+		{"read(working)", false},
+	} {
+		write("main.kern", strings.Replace(app, "in working", "in "+tc.source, 1))
+		r := dev("run")
+		if tc.writable {
+			if !r.OK || r.Result == nil || r.Result.Run == nil || r.Result.Run.Stdout != "43" {
+				t.Fatalf("%s: expected an edited local and unchanged table, got %+v %v", tc.source, r.Result, r.Diagnostics)
+			}
+			continue
+		}
+		want := clean(2, &diag.CheckResult{}, "check", "main.kern")
+		if r.OK || len(want) != 1 || want[0].Code != "ASSIGN_IMMUTABLE" || !reflect.DeepEqual(r.Diagnostics, want) {
+			t.Fatalf("%s: expected immutable loop element, got %+v, clean %+v", tc.source, r, want)
 		}
 	}
 }

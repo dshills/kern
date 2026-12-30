@@ -238,9 +238,7 @@ impl Typing {
             }
             covered := 0usize
             wildcard := false
-            // A projected temporary may back an arm, but only an
-            // editable place can lend write access to a borrowed arm.
-            editable := owned || (self.is_place(f, a) && self.place_mutable(f, a))
+            editable := owned || self.place_mutable(f, a)
             origin := self.local_root(f, a)
             i := 0usize
             while i < f.ast.child_count(b) {
