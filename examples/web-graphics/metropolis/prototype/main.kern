@@ -1,0 +1,60 @@
+// A minimal protocol-v1 experiment. The full city uses the same scene host.
+module diversion
+import "std/scene"
+import "tiny"
+
+func slab(s: edit[scene.Writer], id: u32, material: u32, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) -> Result[(), scene.Error] {
+    s.mesh(scene.node(id), scene.root(), scene.geometry(1u32), scene.material(material))?
+    return s.transform(scene.node(id), scene.trs(scene.xyz(x,y,z), scene.identity_rotation(), scene.xyz(w,h,d)))
+}
+func span(s: edit[scene.Writer], road: u32, closed: bool) -> Result[(), scene.Error] {
+    tint := scene.rgb(0.05f32,0.5f32,0.4f32)
+    y := -5.0f32
+    z := 0.0f32
+    if road == 2u32 { z = -60.0f32 }
+    if closed { tint = scene.rgb(0.9f32,0.17f32,0.08f32); y = 2.0f32 }
+    s.standard(scene.material(20u32+road), tint, 0.7f32,0.0f32)?
+    return s.transform(scene.node(30u32+road),scene.trs(scene.xyz(-52.0f32,y,z),scene.identity_rotation(),scene.xyz(2.0f32,2.0f32,10.0f32)))
+}
+func setup(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    s.box(scene.geometry(1u32),1.0f32,1.0f32,1.0f32)?
+    s.standard(scene.material(2u32),scene.rgb(0.02f32,0.17f32,0.27f32),0.6f32,0.1f32)?
+    s.standard(scene.material(3u32),scene.rgb(0.45f32,0.33f32,0.22f32),0.8f32,0.0f32)?
+    s.standard(scene.material(4u32),scene.rgb(0.05f32,0.07f32,0.1f32),0.8f32,0.0f32)?
+    s.standard(scene.material(5u32),scene.rgb(1.0f32,0.68f32,0.14f32),0.4f32,0.0f32)?
+    slab(s,6u32,2u32,0.0f32,-3.5f32,0.0f32,190.0f32,2.0f32,160.0f32)?
+    for i in 0u32..2u32 {
+        side := 2.0f32*f32(i)-1.0f32
+        slab(s,7u32+i,3u32,66.0f32*side,-2.0f32,0.0f32,58.0f32,2.0f32,160.0f32)?
+        slab(s,9u32+i,4u32,60.0f32*side,-0.6f32,0.0f32,10.0f32,1.0f32,130.0f32)?
+        s.standard(scene.material(21u32+i),scene.white(),0.7f32,0.0f32)?
+        slab(s,11u32+i,21u32+i,0.0f32,-0.5f32,-60.0f32*f32(i),120.0f32,1.0f32,10.0f32)?
+        slab(s,31u32+i,5u32,0.0f32,0.0f32,0.0f32,1.0f32,1.0f32,1.0f32)?
+        span(s,1u32+i,false)?
+    }
+    slab(s,13u32,4u32,0.0f32,-0.5f32,60.0f32,120.0f32,1.0f32,10.0f32)?
+    s.ambient(scene.node(14u32),scene.white(),1.2f32)?
+    s.directional(scene.node(15u32),scene.white(),2.0f32,scene.xyz(0.0f32,-0.8f32,-0.6f32))?
+    return s.camera(scene.node(16u32),scene.xyz(40.0f32,190.0f32,90.0f32),scene.uniform(0.0f32),0.95f32,1.0f32,2000.0f32)
+}
+struct App { closed: u32 }
+func draw(s: edit[scene.Writer], f: view[scene.Frame], state: edit[App]) -> Result[(), scene.Error] {
+    if f.setup {
+        setup(s)?
+        p := tiny.Point(1u32,2u32)
+        return slab(s,40u32,5u32,p.X,1.0f32,p.Z,4.0f32,2.0f32,2.0f32)
+    }
+    for r in 1u32..3u32 {
+        if f.picked(scene.node(10u32+r)) || f.picked(scene.node(30u32+r)) {
+            if state.closed == 0u32 { state.closed = r } else if state.closed == r { state.closed = 0u32 }
+            span(s,r,state.closed == r)?
+        }
+    }
+    return Ok(())
+}
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[App]()) }
+extern "C" func scene_output_bytes() -> u32 { return 8192u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state,input,output,capacity,draw)
+}

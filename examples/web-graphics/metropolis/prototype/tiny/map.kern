@@ -1,0 +1,17 @@
+// Slot centers are six metres apart. Links 1 and 2 go east, 3 goes west.
+module tiny
+
+struct Pose { X: f32; Z: f32; Vertical: bool }
+func Length(link: u32) -> u32 {
+    if link == 1u32 { return 20u32 }
+    return 40u32
+}
+func Point(link: u32, slot: u32) -> Pose {
+    d := f32(slot)*6.0f32 + 3.0f32
+    if link == 1u32 { return Pose { X: d-60.0f32, Z: 0.0f32, Vertical: false } }
+    sign := 1.0f32
+    if link == 3u32 { sign = -1.0f32 }
+    if d < 60.0f32 { return Pose { X: -60.0f32*sign, Z: -d*sign, Vertical: true } }
+    if d < 180.0f32 { return Pose { X: (d-120.0f32)*sign, Z: -60.0f32*sign, Vertical: false } }
+    return Pose { X: 60.0f32*sign, Z: (d-240.0f32)*sign, Vertical: true }
+}

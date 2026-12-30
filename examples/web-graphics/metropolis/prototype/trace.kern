@@ -1,0 +1,12 @@
+module trace
+import "tiny"
+
+func main() {
+    for r in 1u32..4u32 {
+        p := tiny.Point(r,0u32)
+        print_u64(u64(r))
+        print_i64(i64(p.X))
+        print_i64(i64(p.Z))
+        println()
+    }
+}
