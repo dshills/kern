@@ -72,14 +72,20 @@ the 900-tick comparison window.
 
 Pause, select **Central** in the bridge list and zoom toward the center
 of the arch. Drag upward to lower the camera toward the roadway.
-Pick out the cab roof signs, estate cars, crossovers and fastbacks by
-their outlines. On the west bank, look for the clock tower, rooftop
+Look for the illuminated cab signs, sloping coupé roofs, swept
+windscreens and taller estate cars. On the west bank, look for the clock tower, rooftop
 equipment and lit shop windows. Across the river, apartments have
 projecting balconies and the warehouses have high windows.
 
 **Step one tick** advances the river along with the cars. Orbit while
 paused to see the reflection change with your viewpoint while the wave
 pattern stays still.
+
+![The park on the east bank with the arch visible through the trees](../../../docs/images/metropolis-park.jpg)
+
+From Central, pan toward the park on the east bank with the right mouse
+button. The trees have three branching patterns with different crowns.
+Zoom closer to see blades of grass and shadows from individual branches.
 
 ## Where the work runs
 
@@ -99,6 +105,8 @@ pattern stays still.
   use a wrapping offset from Kern's interpolated simulation clock.
   The sun casts shadows from static geometry. Moving vehicles carry
   their own contact patches so they leave no stale shadows.
+  [planting.mjs](planting.mjs) draws leaf and grass textures once at
+  setup. Kern places each branch, leaf cluster and patch of grass.
 
 See the [report](../../../docs/reports/metropolis.md) for verification
 commands, performance and limitations. Physical iPhone qualification is open.

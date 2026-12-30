@@ -40,7 +40,7 @@ cumulative counts to reconstruct the 90-second result above.
 | P4 · 5803dc0 | Integrated skyline and dashboard. Offline keyboard and touch paths, camera picks, reset, recovery, invalid inputs, memory and replay |
 | P5 · measured below | Art, diagnostic loads, closed-loop replay, silent capture and resource lifetime checks |
 
-## Browser matrix
+## Original desktop browser matrix
 
 Chrome 159.0.8154.113 and Firefox 148.0.2 each passed auto (WebGPU),
 forced WebGPU and forced WebGL 2 for **both widths**. Each combination
@@ -61,9 +61,43 @@ automation was disabled. Safari wasm64 and the full Safari desktop
 matrix remain unverified. No physical iPhone was connected. Touch
 emulation does not qualify phone performance, orientation or recovery.
 
-## Street and river detail
+## Cars and park planting
 
 ![An amber cab passes the apartments and park on the east bank.](../images/metropolis-traffic.jpg)
+
+In `d71ee27`, each car carries its own curved glass, wheel openings and
+roof profile. The four bodies share one trim batch and one lamp batch.
+Each tree has matching instances of a trunk, inner crown and 56 leaf
+clusters. Ground textures stay visible at all heights. Grass blades fade
+out at 90 m and the renderer skips their batches above the park. The
+shadow map follows the camera at street level and covers the entire
+city from the overview.
+
+The wasm32 release file was 1,327,195 bytes, SHA-256
+`22e839493aa8b6d057b36709c297484e7aa06b05547817f0ea5cd7077b553643`.
+Chrome 159.0.8154.113 on the M4 Pro ran the same 1440 × 900, DPR 1,
+10-second warmup and 60-second experiment as the previous pass.
+
+| Metric | WebGPU | WebGL 2 |
+| --- | ---: | ---: |
+| Median of five cold starts | 275.5 ms | 351.8 ms |
+| Median frames/s | 59.88 | 59.88 |
+| p95 interval | 16.7 ms | 16.8 ms |
+| p95 Kern step | 0.5 ms | 0.5 ms |
+| Intervals over 25 ms | 0 | 0 |
+| Mean draw calls per frame | 293.98 | 293.98 |
+| Three.js resource estimate | 39,315,473 B | 39,329,578 B |
+
+This benchmark uses the opening camera. The closer park and road views
+were checked visually. Both Wasm widths produced identical setup records
+across 128 seeds and matched the 3,600-tick control and intervention
+fixtures with all 2,048 cars. Chrome passed both widths in all three
+renderer modes. The short recovery checks passed on both backends.
+Firefox 148.0.2 passed the wasm32 auto checks after the pixel test
+waited for GPU work and compositing before comparing paused frames.
+Safari 27.2 passed the wasm32 smoke checks in all three modes.
+
+## Earlier street and river detail
 
 The scene in `0a354f3` retains 2,048 cars and six moving vehicle batches. The
 four body batches use 128 KiB of transforms in total. Trim and lamps
