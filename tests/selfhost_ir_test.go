@@ -389,7 +389,7 @@ __attribute__((constructor)) static void arm(void) { kern_test_fail_next_alloc()
 				t.Fatalf("runtime hooks: %v: %s", err, log)
 			}
 			concurrent := strings.Fields(`
-atomic_counter condvar_handoff mutex_counter mutex_parked owners_across_threads
+atomic_counter atomic_snapshot condvar_handoff mutex_counter mutex_parked owners_across_threads
 regex_shared scoped_handles scoped_handles_moved shared_handoff sync_channel_pool
 sync_timeouts sync_types thread_detach_stress thread_detached_result
 litmus/message_passing litmus/store_buffering

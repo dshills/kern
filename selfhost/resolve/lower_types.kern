@@ -187,7 +187,9 @@ impl Typing {
                 f.error(n, "TYPE_MISMATCH", "atomic cell requires an integer or bool", errors)
                 return ir.Void
             }
-            layout = ir.NewLayout(ir.AtomicCell, "Atomic", 1usize, false)
+            // A cell needs no destructor, but its unique ownership keeps
+            // aggregate copies on the element-wise clone path.
+            layout = ir.NewLayout(ir.AtomicCell, "Atomic", 1usize, true)
             inner := self.lower_type(f, n, elem, ctx, errors)
             layout.Fields.push(inner)
         } else if !ctx.source_effects && self.is_vec(t) && s.tag == NAMED {

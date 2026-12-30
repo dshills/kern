@@ -791,6 +791,9 @@ func test_ir_atomic_cells() {
     p.Files.push(Source("test.kern", ""))
     cell := NewLayout(AtomicCell, "Atomic", 1usize, false)
     cell.Fields.push(U32)
+    expect(!cell.valid(Aggregate, p))
+    cell.Owned = true
+    expect(cell.valid(Aggregate, p))
     p.Layouts.push(cell)
     fn := NewFunction(str.String.from("demo.cell"), 0usize, Void, 1usize)
     fn.borrow_slot(1usize, Aggregate)
@@ -804,6 +807,11 @@ func test_ir_atomic_cells() {
     fn.effect(WakeAll, addr, 0usize, 0usize, at)
     fn.effect(Return, 0usize, 0usize, 0usize, at)
     expect(fn.validate(p))
+    // An ordinary load from the same address could race with a store.
+    saved := fn.code.as_view()[get]
+    with s := fn.code.at(get) { s = Op(Read, Aggregate, addr, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(get) { s = saved }
     with s := fn.code.at(put) { s.magnitude = Orders(ACQUIRE, 0usize) }
     expect(!fn.validate(p))
     with s := fn.code.at(put) { s.magnitude = Orders(SEQ_CST, 0usize) }
@@ -1014,10 +1022,10 @@ func test_ir_static_data() {
 
 func test_ir_packed_layout() {
     p := New()
-    cell := NewLayout(AtomicCell, "Atomic", 1usize, false)
+    cell := NewLayout(AtomicCell, "Atomic", 1usize, true)
     cell.Fields.push(U32)
     p.Layouts.push(cell)
-    inner := NewLayout(Record, "Inner", 1usize, false)
+    inner := NewLayout(Record, "Inner", 1usize, true)
     inner.Fields.push(Aggregate)
     p.Layouts.push(inner)
     l := NewLayout(Record, "Packet", 3usize, false)
@@ -1029,9 +1037,12 @@ func test_ir_packed_layout() {
     expect(layout.Size == 7usize && layout.Alignment == 1usize)
     expect(l.valid(Aggregate + 2usize, p))
     with field := l.Fields.at(1usize) { field = Aggregate + 1usize }
+    l.Owned = true
     expect(!l.valid(Aggregate + 2usize, p))
     l.Packed = false
     expect(l.valid(Aggregate + 2usize, p))
+    l.Owned = false
+    expect(!l.valid(Aggregate + 2usize, p))
     // A box can hold the same atomic because the allocation is aligned.
     box := NewLayout(Heap, "Box", 1usize, true)
     box.Fields.push(Aggregate)

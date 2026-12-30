@@ -10,6 +10,29 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Copying shared atomic cells
+
+At `fc4cf4d`, both native backends emitted ordinary loads for an explicit
+`copy` of a borrowed atomic cell. This was a high-severity error because
+another thread could store to the cell through a shared view. Sequential
+output alone hid the problem.
+
+The prelude now initializes each copy with a `seq_cst` load. The Kern IR
+validator rejects ordinary reads of atomic cells and checks ownership
+through enclosing layouts. The checker also lets a library method such as
+`clone()` supply its own ordering. During development, calling it directly
+made the checker look for the last argument of an empty list and trap.
+
+The [snapshot regression](../../tests/selfhost_atomic_snapshot_test.go)
+checks independent values in the interpreter and both native compilers.
+It also inspects debug and release LLVM for atomic loads at four widths,
+including cells nested in an array of records inside a union.
+The [concurrency fixture](../../tests/concurrency/atomic_snapshot.kern)
+checks monotonic observations and writes to the copy while a second thread
+increments the original. A longer run with 50,000 increments and 50,000
+copies passed ThreadSanitizer and AddressSanitizer in both modes on macOS
+arm64 and Linux x86-64 with zero live allocations at exit.
+
 ## Front-end review of atomics and external declarations
 
 The review reproduced these failures on `590186f`.
@@ -32,6 +55,12 @@ and 23 actions per mode. These included a move error, private storage
 access, invalid ABI names and a repaired program with changed output.
 Diagnostics matched fresh checks on both hosts, and the repaired
 program printed the new value.
+
+On Linux, three Go property tests timed out while running alongside the
+native IR suite. All three passed separately with their original deadlines.
+All 26 Go compiler and CLI packages passed with `go test -p 1 -count=1
+-timeout=15m ./compiler/... ./cmd/kern/...`. The cause of the parallel
+timeouts remains unconfirmed.
 
 ## Review of literals, ownership and declarations
 

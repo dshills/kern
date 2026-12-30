@@ -2001,6 +2001,8 @@ unsafe assert Interior for Condvar
 // private so ordinary field reads and writes cannot bypass the atomic API.
 struct Atomic[T] nocopy { inner: T }
 impl Atomic[T] {
+    // An explicit copy snapshots one cell into independent storage.
+    func clone(view self) -> Atomic[T] { return Atomic[T].new(self.load(Ordering.seq_cst)) }
     func new(v: T) -> Atomic[T]
     func load(view self, ord: Ordering) -> T
     func store(view self, v: T, ord: Ordering)

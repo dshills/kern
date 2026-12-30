@@ -30,7 +30,7 @@ impl Typing {
             return self.copy_union(f, n, actual, ty, src, ctx, fn, errors)
         }
         key := self.owner_key(actual)
-        if kind == ir.Heap || kind == ir.Vector || (kind == ir.Record && key != 0usize && self.symbols.as_view()[key].standard) {
+        if kind == ir.AtomicCell || kind == ir.Heap || kind == ir.Vector || (kind == ir.Record && key != 0usize && self.symbols.as_view()[key].standard) {
             member := self.member_index(key, "clone", syntax.N_FUNC)
             if member != self.members.len() {
                 scope := self.members.get(member).scope

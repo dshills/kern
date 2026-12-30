@@ -68,7 +68,7 @@ impl Layout {
             return child != Void && child < Aggregate + p.Layouts.len() && !sequence(p.Layouts, child) && !access_group(p.Layouts, child) && !closure_type(p.Layouts, child)
         }
         if self.Kind == AtomicCell {
-            return !self.Owned && self.Destructor == 0usize && self.Fields.len() == 1usize && self.Count == 1usize &&
+            return self.Owned && self.Destructor == 0usize && self.Fields.len() == 1usize && self.Count == 1usize &&
                 self.Fields.as_view()[0usize] >= Bool && self.Fields.as_view()[0usize] < Float
         }
         if self.Kind == System {

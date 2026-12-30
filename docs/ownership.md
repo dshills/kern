@@ -432,6 +432,11 @@ and use its methods to access the private storage. Passing a cell through
 `view[Atomic[T]]` lets another function perform atomic operations without
 taking ownership. Records that contain a cell are also move-only.
 
+`copy(cell)` and `cell.clone()` each use one `seq_cst` load to initialize an
+independent cell. Copying a record, array or active union variant reads
+each contained cell separately. If another thread is writing, the values
+can come from different points in time.
+
 `Atomic[T]` for `T` in `u8 u16 u32 u64 usize i8 i16 i32 i64 isize bool` is an `Interior` type. Every ordering argument is a compile-time constant of `Ordering { relaxed, acquire, release, acq_rel, seq_cst }`: `load(view self, ord)` with `ord` in `relaxed | acquire | seq_cst`; `store(view self, v, ord)` with `ord` in `relaxed | release | seq_cst`; `swap`, `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, `fetch_xor` (integer `T` only, wrapping) accept every ordering; `compare_exchange` (strong) and `compare_exchange_weak` `(view self, expected, desired, success, failure) -> Result[T, T]` permit `failure` orderings of `relaxed` for `success = relaxed`; `relaxed, acquire` for `acquire`; `relaxed` for `release`; `relaxed, acquire` for `acq_rel`; `relaxed, acquire, seq_cst` for `seq_cst`; `fence(ord)` with `ord` in `acquire | release | acq_rel | seq_cst`. Any other ordering argument is an error. The memory model is the ISO C++ 2020 memory model. Volatile MMIO is a separate unsafe operation and is never conflated with atomics.
 Diagnostics: `ATOMIC_INVALID_ORDERING`
 Accepted:

@@ -1,0 +1,38 @@
+//! phase: 3
+//! expect: output atomic_snapshot
+//! tsan: clean
+// A reader can copy a shared cell while another thread updates it.
+// Writing to the copy must never change the original.
+module cc
+func add(a: view[Atomic[u64]], n: u64) -> u64 {
+    for i in 0u64..n { old := a.fetch_add(1u64, relaxed) }
+    return n
+}
+func observe(a: view[Atomic[u64]], n: u64) -> u64 {
+    prior := 0u64
+    for i in 0u64..n {
+        b := copy(a)
+        x := b.load(relaxed)
+        if x < prior || x > n { trap() }
+        b.store(n + 1u64, relaxed)
+        prior = x
+    }
+    return n
+}
+func run(a: view[Atomic[u64]]) -> Result[u64, SpawnErr] {
+    with s := thread.scope() {
+        writer := s.spawn(add, a, 5000u64)?
+        reader := s.spawn(observe, a, 5000u64)?
+        return Ok(writer.get() + reader.get())
+    }
+}
+func main() {
+    a := Atomic[u64].new(0u64)
+    match run(a) {
+        Ok(n) => { print_u64(n); println() }
+        Err(e) => { trap() }
+    }
+    c := a.clone()
+    print_u64(c.load(relaxed))
+    println()
+}

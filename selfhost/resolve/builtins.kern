@@ -54,7 +54,8 @@ impl Typing {
                 return
             }
         }
-        if op == ir.AtomicNew { return }
+        // Library methods such as clone supply their own ordering.
+        if op == 0usize || op == ir.AtomicNew { return }
         if !ir.ValidOrder(op, self.orders(f, args, op)) {
             last := f.ast.child_count(args) - 1usize
             arg := f.ast.child(args, last)
