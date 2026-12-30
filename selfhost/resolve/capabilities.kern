@@ -150,11 +150,15 @@ impl Typing {
             self.require_bound(f, value, actual, Bound { variable: 0usize, iface: cap.cap_iface, marker: 0usize, scope: 0usize }, errors)
             // A provider expression without storage initializes a fresh
             // local for the block. A borrowed place keeps its permission.
-            mutable := self.place_mode(f, value) != VIEW
+            mode := self.place_mode(f, value)
+            mutable := mode != VIEW
             if cap.convention == 2usize && !mutable {
                 f.error(value, "ACC_PERMISSION_ESCALATION", "capability requires an editable provider", errors)
             }
-            origin := self.storage_root(f, value)
+            // A named constant has a declaration but no storage to alias.
+            // Keep accesses on the private value created by this binding.
+            origin := 0usize
+            if mode != 0usize { origin = self.storage_root(f, value) }
             with local := self.symbols.at(id) {
                 local.ty = actual
                 local.origin = origin

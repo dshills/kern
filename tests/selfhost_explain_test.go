@@ -37,6 +37,12 @@ func see(x: view[u64], y: edit[u64]) { y = x }
 func visit(fn: closure(u8)) { fn(1u8) }
 func init(x: out u64) { x = 2 }
 func read[T: Copy](x: view[T]) -> T { return x }
+interface Counter { func tick(edit self) }
+struct Count { n: u64 }
+impl Counter for Count { func tick(edit self) { self.n = self.n + 1u64 } }
+const START: Count = Count { n: 1u64 }
+capability counter: edit Counter
+func bump() needs { counter } { counter.tick() }
 func main() {
     v := Vec[u64].new()
     v.push(u64(v.len()))
@@ -54,6 +60,9 @@ func main() {
     for item in xs { saved := item }
     q := Some(Vec[u8].new())
     match q { Some(b) => { b.push(3u8) }; None => {} }
+    provide { counter = START } { bump() }
+    c := START
+    provide { counter = c } { bump() }
 }
 `
 	if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {

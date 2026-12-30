@@ -481,7 +481,11 @@ accepted it. Agreement alone would have missed the bug.
   through an edit result. A returned view rejected the same write.
   The capability fixture starts with a count of 3. Two calls within one
   block produce 13 and 23. A second block produces 13 and the original
-  constant remains 3.
+  constant remains 3. The ownership report originally omitted both
+  private copies because the resolver treated the constant's declaration
+  as borrowed storage. The [report test](../../tests/selfhost_explain_test.go)
+  compares the owner and edit locations with Go for a constant provider
+  and an existing local.
 - A loop that read a field of an owning constant five times left four
   boxes live in the original Go build. Matching a constant directly also
   leaked its payload. The extended fixture checks the destructor count
