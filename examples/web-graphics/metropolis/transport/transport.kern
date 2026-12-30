@@ -1,0 +1,73 @@
+// MET1 wraps scene v1. Wire fields are little-endian u32 words, independent
+// of the target pointer width and of the private application's layout.
+module transport
+import "std/scene"
+
+const magic: u32 = 827606349u32 // MET1
+struct Command { Op: u32; Arg: u32 }
+struct Summary {
+    Result: u32; Seed: u32; Tick: u32; Selected: u32; Closed: u32
+    Cars: u32; Queued: u32; Trips: u32; Reroutes: u32
+    SelectedQueue: u32; SelectedFlow: u32
+    North: u32; Central: u32; South: u32
+    Speed: u32; Overlay: u32; DigestLo: u32; DigestHi: u32
+}
+struct State[T] {
+    seq: u32
+    Command: Command
+    Summary: Summary
+    App: T
+}
+
+// Validate transport structure here. Leave road eligibility, parameter
+// ranges and domain result codes to the application.
+func valid(last: u32, seq: u32, op: u32, arg: u32, flags: u32, delta: f32) -> bool {
+    if (flags & 1u32) != 0u32 { return last == 0u32 && seq == 1u32 && op == 1u32 }
+    if last == 0u32 { return false }
+    if op == 0u32 { return seq == 0u32 && arg == 0u32 }
+    if (flags & 4u32) != 0u32 || last == 4294967295u32 || seq != last + 1u32 { return false }
+    if op == 7u32 { return arg == 0u32 && delta == 0.0f32 }
+    return op >= 2u32 && op <= 6u32
+}
+
+contract { requires "output points to the exclusive aligned 96-byte MET1 summary" }
+func publish(output: RawPtr[u8], seq: u32, v: view[Summary]) {
+    words := [magic, seq, v.Result, v.Seed, v.Tick, v.Selected, v.Closed, v.Cars, v.Queued, v.Trips, v.Reroutes,
+              v.SelectedQueue, v.SelectedFlow, v.North, v.Central, v.South, v.Speed, v.Overlay, v.DigestLo, v.DigestHi,
+              0u32, 0u32, 0u32, 0u32]
+    unsafe { ptr_store_seq(ptr_cast[u32, u8](output), words) }
+}
+
+contract { requires "aligned MET1 state, 96 initialized input bytes and capacity exclusive output bytes in live memory; T is pointer-free Copy with valid zero representation" }
+func Step[T: Copy](state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32,
+    draw: func(edit[scene.Writer], view[scene.Frame], edit[State[T]]) -> Result[(), scene.Error]) -> i32 {
+    if capacity < 112u32 { return -1i32 }
+    n := size_of[State[T]]()
+    if capacity > 16777216u32 || n > 16777216usize { return -2i32 }
+    unsafe {
+        a := ptr_addr(state)
+        b := ptr_addr(input)
+        c := ptr_addr(output)
+        if !scene.valid_region(a, n) || !scene.valid_region(b, 96usize) || !scene.valid_region(c, usize(capacity)) { return -2i32 }
+        if !scene.disjoint(a, n, b, 96usize) || !scene.disjoint(a, n, c, usize(capacity)) || !scene.disjoint(b, 96usize, c, usize(capacity)) { return -2i32 }
+
+        p := ptr_cast[u32, u8](input)
+        if ptr_load(p) != magic { return -2i32 }
+        seq := ptr_load(ptr_offset(p, 1isize))
+        op := ptr_load(ptr_offset(p, 2isize))
+        arg := ptr_load(ptr_offset(p, 3isize))
+        flags := ptr_load(ptr_offset(p, 6isize))
+        delta := ptr_load(ptr_offset(ptr_cast[f32, u8](input), 7isize))
+        with v := ptr_edit(ptr_cast[State[T], u8](state)) {
+            if !valid(v.seq, seq, op, arg, flags, delta) { return -2i32 }
+            v.Command = Command { Op: op, Arg: arg }
+            if op != 0u32 { v.seq = seq; v.Summary.Result = 0u32 }
+        }
+        written := scene.step(state, ptr_offset(input, 16isize), ptr_offset(output, 96isize), capacity - 96u32, draw)
+        if written < 0i32 { return written }
+        with v := ptr_view(ptr_cast[State[T], u8](state)) {
+            publish(output, v.seq, v.Summary)
+        }
+        return written + 96i32
+    }
+}

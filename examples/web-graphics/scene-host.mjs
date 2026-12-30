@@ -2,6 +2,7 @@ import {LoadingManager,WebGPURenderer} from 'three/webgpu';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {openScene} from './scene-session.mjs';
+import {validCommand} from './scene-met1.mjs';
 import {createSceneView, disposeAssets} from './scene-view.mjs';
 import {selectRenderer} from './renderer.mjs';
 
@@ -12,6 +13,7 @@ export const decode = data => Uint8Array.from(atob(data), c => c.charCodeAt(0));
 export function mountScene(element, bytes, {
   models = [], target = 'wasm32', mode = 'auto', paused = false,
   onStatus = () => {}, onPick = () => {}, onError = console.error,
+  profile, seed = 42, onSummary = () => {}, onView = () => {}, orbit = {},
   measure = null,
 } = {}) {
   const assets = new Map(), view = createSceneView(assets);
@@ -19,6 +21,8 @@ export function mountScene(element, bytes, {
   let session, limit, renderer, controls, events, backend, epoch = 0;
   let disposed = false, stopped = false, recovering = false, pending, last, size, resized = true;
   let pointer, pick, start, changed = true, frameCount = 0, lastBytes = 0;
+  const commands = [];
+  let summary, homeEye, stepMs = 0, memoryBytes = 0, clampedSeconds = 0;
   const observer = new ResizeObserver(invalidate);
   const lifetime = new AbortController();
 
@@ -29,6 +33,19 @@ export function mountScene(element, bytes, {
     pending = id;
   }
   function invalidate() { changed = true; request(); }
+  function command(op, arg = 0) {
+    if (stopped || profile !== 'MET1' || commands.length >= 16 || !validCommand(op,arg,paused)) return false;
+    commands.push({op,arg});
+    request();
+    return true;
+  }
+  function focus(eye, target) {
+    if (!controls || !eye || !target) return;
+    camera.position.fromArray(eye);
+    controls.target.fromArray(target);
+    controls.update();
+    invalidate();
+  }
   function suspend() {
     if (pending !== undefined) cancelAnimationFrame(pending);
     pending = undefined;
@@ -58,6 +75,7 @@ export function mountScene(element, bytes, {
     epoch++;
     lifetime.abort();
     observer.disconnect();
+    commands.length = 0;
     disconnect();
     session?.dispose();
     session = undefined;
@@ -95,8 +113,10 @@ export function mountScene(element, bytes, {
   }
   function render(now, restore = false) {
     if (!resize()) return;
-    let delta = paused || last === undefined ? 0 : Math.min(.1,(now-last)/1000);
-    last = now;
+    const elapsed = paused || last === undefined || restore ? 0 : (now-last)/1000;
+    let delta = Math.min(.1,elapsed);
+    clampedSeconds += elapsed - delta;
+    last = restore ? undefined : now;
     let timing, begin, submit;
     if (typeof TESTING !== 'undefined' && TESTING && measure) {
       if (!paused && measure.fixedDelta) delta = measure.fixedDelta;
@@ -104,21 +124,30 @@ export function mountScene(element, bytes, {
       begin = performance.now();
     }
     if (!restore) {
+      // Setup carries only the seed. Preserve a pending pick until a
+      // command-free frame, including when the simulation is paused.
+      const next = summary && commands[0];
+      if (next?.op === 7) delta = 0;
       const staged = session.step({
         width:size.width,height:size.height,delta,
-        pointer,pick,resize:resized,
+        pointer,pick:next ? undefined : pick,command:next,resize:resized,
         eye:camera.position.toArray(),target:controls.target.toArray(),
       }, timing);
       const cameraChanged = view.apply(staged.records);
       staged.commit();
       if (cameraChanged) {
+        homeEye = camera.position.toArray();
         controls.target.copy(view.target);
         controls.update();
         controls.saveState();
       }
+      if (!frameCount) onView(view);
       if (staged.records.length) changed = true;
       lastBytes = staged.bytes;
-      pick = undefined;
+      summary = session.summary;
+      stepMs = session.stepMs;
+      if (next) commands.shift();
+      else pick = undefined;
       resized = false;
     }
     if (typeof TESTING !== 'undefined' && TESTING && timing) submit = performance.now();
@@ -128,7 +157,8 @@ export function mountScene(element, bytes, {
       changed = false;
     }
     if (typeof TESTING !== 'undefined' && TESTING && timing) measure({...timing,cpu:submit-begin,submit:performance.now()-submit,now,bytes:lastBytes});
-    if (!paused) request();
+    if (summary && !restore) onSummary(summary);
+    if (!paused || commands.length || pick) request();
   }
   function frame(now) {
     pending = undefined;
@@ -161,7 +191,7 @@ export function mountScene(element, bytes, {
     canvas.addEventListener('pointercancel', () => { start = pointer = undefined; },{signal});
     canvas.addEventListener('pointerleave', () => { pointer=undefined; },{signal});
   }
-  async function connect(selection, restore) {
+  async function connect(selection, restore, orbitTarget = view.target) {
     const current = ++epoch;
     const active = () => !stopped && current === epoch;
     // Three may report device loss while init() is still pending. Track it
@@ -196,8 +226,11 @@ export function mountScene(element, bytes, {
     events = new AbortController();
     size = undefined;
     controls = new OrbitControls(camera,canvas);
-    controls.enablePan = false;
-    controls.target.copy(view.target);
+    controls.enablePan = orbit.enablePan ?? false;
+    for (const name of ['minDistance','maxDistance','maxPolarAngle']) {
+      if (orbit[name] !== undefined) controls[name] = orbit[name];
+    }
+    controls.target.copy(orbitTarget);
     controls.update();
     controls.saveState();
     controls.addEventListener('change',invalidate);
@@ -212,15 +245,16 @@ export function mountScene(element, bytes, {
     if (stopped || recovering) return;
     recovering = true;
     const previous = backend;
+    const targetBeforeLoss = controls?.target.clone();
     epoch++;
     detach();
     try {
-      await connect(previous,true);
+      await connect(previous,true,targetBeforeLoss);
     } catch (e) {
       if (stopped) return;
       if (mode !== 'auto' || previous !== 'webgpu') return fail(e,'DEVICE_LOST');
       detach();
-      try { await connect('webgl2',true); }
+      try { await connect('webgl2',true,targetBeforeLoss); }
       catch (other) { fail(other,'DEVICE_LOST'); }
     } finally { recovering = false; }
   }
@@ -241,7 +275,8 @@ export function mountScene(element, bytes, {
         throw Object.assign(Error('Model '+model.id+': '+e.message),{code:'ASSET',id:model.id});
       }
     }
-    session = openScene(bytes,{target,assets:assets.keys()});
+    session = openScene(bytes,{target,assets:assets.keys(),profile,seed});
+    memoryBytes = session.memoryBytes;
     observer.observe(element);
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) suspend();
@@ -253,9 +288,13 @@ export function mountScene(element, bytes, {
   init().catch(e=>fail(e,'RENDERER'));
   return {
     dispose,
+    command,
+    focus,
+    home() { focus(homeEye,view.target.toArray()); },
     reset() { controls?.reset(); invalidate(); },
     pause(value) { paused = value; last = undefined; invalidate(); },
-    get stats() { return {...view.stats,frameCount,lastBytes,backend,stopped}; },
+    get stats() { return {...view.stats,frameCount,lastBytes,backend,stopped,
+      summary,stepMs,memoryBytes,clampedSeconds,pendingCommands:commands.length}; },
     ...(typeof TESTING !== 'undefined' && TESTING ? {view, renderer: () => renderer, recover} : {}),
   };
 }

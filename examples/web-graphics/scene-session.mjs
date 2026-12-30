@@ -1,5 +1,6 @@
 import {openLibrary} from '../wasm64/host.mjs';
 import {encodeInput, MAX_BYTES, SceneRegistry} from './scene-protocol.mjs';
+import {commandBytes, summaryBytes, encodeCommand, decodeSummary} from './scene-met1.mjs';
 
 const args = {scene_version: [], scene_state_bytes: [], scene_output_bytes: [],
   scene_step: ['usize', 'usize', 'usize', 'u32']};
@@ -21,33 +22,37 @@ function checkPick(pick, registry) {
 
 // One allocation, then one call per step. Keep the last committed CPU scene
 // available on failure. A rejected step may already have advanced Wasm state.
-export function openScene(bytes, {target = 'wasm32', assets = []} = {}) {
+export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed = 42} = {}) {
+  const met = profile === 'MET1';
+  const inputSize = 80 + (met ? commandBytes : 0);
+  const prefix = met ? summaryBytes : 0;
   let code = 'MODULE', library, registry, state, input, output, capacity, buffer;
   try {
+    if (profile !== undefined && !met) throw Error('Unknown scene profile');
     const module = bytes instanceof WebAssembly.Module ? bytes : new WebAssembly.Module(bytes);
     const exports = WebAssembly.Module.exports(module);
     if (exports.length !== 5 || exports.some(({name, kind}) =>
         name === 'memory' ? kind !== 'memory' : kind !== 'function' || !Object.hasOwn(args, name))) {
-      throw Error('Expected scene protocol v1 exports');
+      throw Error('Expected scene protocol v' + (met ? 2 : 1) + ' exports');
     }
     library = openLibrary(module, args, target, results);
     code = 'TRAP';
     const version = library.call('scene_version');
-    if (version !== 1) {
+    if (version !== (met ? 2 : 1)) {
       code = 'MODULE';
       throw Error('Unsupported scene version ' + version);
     }
     const size = library.call('scene_state_bytes');
     capacity = library.call('scene_output_bytes');
     code = 'MEMORY';
-    if (size > MAX_BYTES || capacity < 16 || capacity > MAX_BYTES) {
+    if (size > MAX_BYTES || capacity < 16 + prefix || capacity > MAX_BYTES) {
       throw Error('Invalid scene storage requirements');
     }
     const aligned = Math.max(16, Math.ceil(size / 16) * 16);
     const offset = n => target === 'wasm64' ? BigInt(n) : n;
-    state = library.reserve(aligned + 80 + capacity);
+    state = library.reserve(aligned + inputSize + capacity);
     input = state + offset(aligned);
-    output = state + offset(aligned + 80);
+    output = state + offset(aligned + inputSize);
     // Freshly grown pages are zero-initialized, including application state.
     buffer = library.view(output, capacity, 16).buffer;
     code = 'ASSET';
@@ -56,7 +61,8 @@ export function openScene(bytes, {target = 'wasm32', assets = []} = {}) {
     throw diagnose(error, code, target);
   }
 
-  let tick = 0, setup = true, pending = false, failure;
+  const memoryBytes = buffer.byteLength;
+  let tick = 0, setup = true, pending = false, failure, summary, stepMs = 0;
   function range(ptr, size) {
     const view = library.view(ptr, size, 16);
     if (view.buffer !== buffer) throw Error('Scene memory changed after reservation');
@@ -68,16 +74,19 @@ export function openScene(bytes, {target = 'wasm32', assets = []} = {}) {
     pending = true;
     try {
       code = 'MEMORY';
-      const bytes = range(input, 80);
+      const bytes = range(input, inputSize);
       code = 'FRAME';
       const values = {...frame, tick, setup};
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.input = performance.now();
-      encodeInput(bytes, values);
+      const command = met && encodeCommand(bytes, seed, summary, values);
+      encodeInput(met ? bytes.subarray(commandBytes) : bytes, values);
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.input = performance.now()-timing.input;
       checkPick(values.pick, registry);
       code = 'TRAP';
+      const start = met ? performance.now() : 0;
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.generation = performance.now();
       const length = library.call('scene_step', state, input, output, capacity);
+      const elapsed = met ? performance.now() - start : 0;
       if (typeof TESTING !== 'undefined' && TESTING && timing) {
         timing.validation = performance.now();
         timing.generation = timing.validation-timing.generation;
@@ -85,15 +94,18 @@ export function openScene(bytes, {target = 'wasm32', assets = []} = {}) {
       code = 'MEMORY';
       const data = range(output, capacity);
       code = 'FRAME';
-      if (length < 16 || length > capacity) {
+      if (length < prefix + 16 || length > capacity) {
         const reason = ['insufficient capacity', 'invalid input', 'application error'][-length - 1];
         throw Error('scene_step returned ' + length + (reason ? ' (' + reason + ')' : ''));
       }
-      const staged = registry.stage(data.subarray(0, length));
+      const nextSummary = met ? decodeSummary(data, command, summary) : undefined;
+      const staged = registry.stage(data.subarray(prefix, length));
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.validation = performance.now()-timing.validation;
-      return {...staged, commit() {
+      return {...staged, bytes:length, commit() {
         if (failure) throw failure;
         staged.commit();
+        summary = nextSummary;
+        stepMs = elapsed;
         pending = false;
         setup = false;
         tick = (tick + 1) >>> 0;
@@ -103,7 +115,7 @@ export function openScene(bytes, {target = 'wasm32', assets = []} = {}) {
       throw failure;
     }
   }
-  return {registry, step, dispose() {
+  return {registry, step, memoryBytes, get summary() { return summary; }, get stepMs() { return stepMs; }, dispose() {
     failure ??= diagnose(Error('Disposed scene session'), 'FRAME', target);
     library = buffer = null;
   }};

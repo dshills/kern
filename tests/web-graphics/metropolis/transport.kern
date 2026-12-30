@@ -1,0 +1,45 @@
+// An independent profile fixture. No simulation or city assets required.
+module demo
+import "std/scene"
+import "examples/web-graphics/metropolis/transport"
+
+extern "C" func scene_version() -> u32 { return 2u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[transport.State[u32]]()) }
+extern "C" func scene_output_bytes() -> u32 { return 2048u32 }
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[transport.State[u32]]) -> Result[(), scene.Error] {
+    op := state.Command.Op
+    arg := state.Command.Arg
+    if frame.setup {
+        state.Summary.Seed = arg
+        state.Summary.Cars = 2048u32
+        state.Summary.Speed = 1u32
+        state.Summary.Selected = 166u32
+        state.Summary.DigestHi = 4294967295u32
+        s.box(scene.geometry(1u32), 1.0f32, 1.0f32, 1.0f32)?
+        s.standard(scene.material(2u32), scene.white(), 0.6f32, 0.0f32)?
+        s.mesh(scene.node(3u32), scene.root(), scene.geometry(1u32), scene.material(2u32))?
+        s.ambient(scene.node(4u32), scene.white(), 1.0f32)?
+        s.orbit_camera(scene.node(5u32), scene.xyz(0.0f32, 0.0f32, 4.0f32))?
+    }
+    if frame.picked(scene.node(3u32)) { state.Summary.Selected = 75u32 }
+    // Fault injection for the session retirement and atomicity checks.
+    if op == 2u32 && arg == 901u32 { return Err(scene.Error.Application) }
+    if op == 2u32 && arg == 902u32 { trap() }
+    if op == 2u32 && arg == 903u32 { state.Summary.Queued = 2049u32 }
+    if op == 2u32 && arg == 904u32 { s.group(scene.node(3u32), scene.root())? }
+    if op == 2u32 {
+        if arg > 347u32 { state.Summary.Result = 1u32 } else { state.Summary.Selected = arg }
+    }
+    if op == 3u32 { state.Summary.Closed = arg }
+    if op == 4u32 { state.Summary.Closed = 0u32 }
+    if op == 5u32 { state.Summary.Speed = arg }
+    if op == 6u32 { state.Summary.Overlay = arg }
+    if op == 7u32 || frame.delta > 0.0f32 { state.App = state.App + 1u32 }
+    state.Summary.Tick = state.App
+    return Ok(())
+}
+
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return transport.Step(state, input, output, capacity, draw)
+}

@@ -144,3 +144,53 @@ use. On validation failure keep the previous scene untouched and stop.
 On failure during GPU submission, stop presentation and report the failure.
 There is no promise of rollback of device commands. Renderer recovery
 uses the last fully committed CPU scene.
+
+## Scene v2 · MET1 application profile
+
+[Metropolis](../metropolis/SPEC.md#r6--browser-integration) opts in with
+`profile: 'MET1'` on `openScene` or `mountScene`. Require version 2 for
+this profile and version 1 when the option is absent. Reject unknown
+profiles. Both versions use the four functions and memory defined above.
+The same ownership, alignment, failure and lifetime rules apply. Validate
+the complete outer ranges before accessing either nested frame.
+
+| Region | Layout in wire order |
+|---|---|
+| Input, 96 bytes | Literal `MET1`, sequence, opcode, argument, then a complete 80-byte v1 input |
+| Output, 112 bytes to 16 MiB | 96-byte summary, then a complete v1 `KSCN` frame |
+| Summary, 24 words | Literal `MET1`, acknowledged sequence, result, seed, tick, selected road, closed road, cars, queued cars, recent trips, reroutes, selected queue, selected flow, North flow, Central flow, South flow, speed, overlay, digest low word, digest high word, four reserved zeros |
+
+All prefix and summary numbers are little-endian u32. Output capacity
+and the successful return value include the summary. The inner length
+counts only the v1 header and its records. A summary-only change still
+requires the empty 16-byte v1 header. The summary tick counts completed
+simulation ticks, independently of the v1 frame counter. The digest
+describes the last tick boundary before interventions at that tick.
+
+| Opcode | Argument |
+|---|---|
+| 0 · idle | 0, with sequence 0 |
+| 1 · initialize | Seed (default 42), only on setup with sequence 1 |
+| 2 · select | Road ID 1–347 or 0 to clear |
+| 3 · close | Road ID 1–347 |
+| 4 · reopen | Road ID 1–347 |
+| 5 · speed | 1, 2 or 4 |
+| 6 · overlay | 0 or 1 |
+| 7 · step | 0, only while paused with zero frame delta |
+
+Keep a FIFO of at most 16 explicit commands. Send one per frame and
+increment the sequence by one for each. Send the most recent pending
+pick on an idle frame. Reject malformed frames, unknown opcodes, skips,
+repeats and wraparound. A domain rejection still consumes a sequence.
+Results 0–3 mean applied, invalid argument, already closed and disconnected.
+Retain the acknowledgment and result on idle frames. Restart before any
+counter overflows.
+
+Validate and stage both the copied summary and the nested scene before
+committing either. Retire the session on failure. During renderer
+recovery discard pending picks, preserve queued commands and redraw the
+last committed scene without stepping. Resume with zero delta.
+
+Run `node --test tests/web-graphics/metropolis/transport.test.mjs` for
+wire tests and `node tests/web-graphics/metropolis/transport-browser.mjs`
+for the mounted host with the Kern fixture.
