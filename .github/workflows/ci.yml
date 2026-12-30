@@ -100,13 +100,20 @@ jobs:
           curl -fsSL --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip" -o chrome.zip
           echo "$CHROME_SHA256  chrome.zip" | sha256sum -c -
           unzip -q chrome.zip
-          ./chrome-linux64/chrome --version
-          echo "CHROME_BIN=$RUNNER_TEMP/chrome-linux64/chrome" >> "$GITHUB_ENV"
-          # Ubuntu restricts user namespaces outside the system Chrome path.
-          # Use the installed Chrome sandbox helper when available.
-          if test -x /opt/google/chrome/chrome-sandbox; then
-            echo "CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox" >> "$GITHUB_ENV"
+          # Give only the pinned, root-owned browser access to the namespace
+          # sandbox. The runner's system Chrome helper may lack its setuid bit.
+          sudo cp -R chrome-linux64 /opt/kern-chrome
+          if grep -qs '^1$' /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile kern-chrome /opt/kern-chrome/chrome flags=(unconfined) {
+            userns,
+          }
+          PROFILE
           fi
+          /opt/kern-chrome/chrome --version
+          echo "CHROME_BIN=/opt/kern-chrome/chrome" >> "$GITHUB_ENV"
 
       - name: Qualify debug and release libraries on three hosts
         run: scripts/test-wasm64.sh
