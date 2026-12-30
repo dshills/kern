@@ -75,6 +75,7 @@ The scene tests cover both forced modes, picking, buffer writes, group
 replacement, device loss, resize and disposal. Use `WASM64=1` after a
 wide build. Set `FIREFOX` to a matching Playwright Firefox executable
 to exercise that browser. Use `TOUCH=1` to drive every pick by touch.
+See the [desktop measurements and qualification gaps](../../docs/reports/web-graphics.md).
 Physical iOS Safari and performance qualification remain open.
 
 ## Embed Kern geometry in an existing Three.js app
