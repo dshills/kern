@@ -622,8 +622,21 @@ to `clone`. IR validation rejects a handle value in place of the borrow.
   stopped a continuously printing test at its one-second deadline.
 - The C round trip checks signed and unsigned narrow integers, boolean
   returns, an indirect function call and pointers passed in both directions.
-  The native emitter still rejects records passed by value. Stack checks
-  cover invalid manifests and flags, both limits and startup precedence.
+  Stack checks cover invalid manifests and flags, both limits and startup
+  precedence.
+- The [C record tests](../../tests/selfhost_ffi_test.go) link Clang callers
+  and callees with self-hosted assembly in debug and release. They exercise
+  a three-byte result, nested records, pointer fields, indirect returns and
+  the last available argument register. On x86-64 a two-word record that
+  cannot fit goes entirely on the stack. The next integer can still use the
+  free register. AArch64 uses a separate register for the result address.
+  The emitter rejects empty and packed records and records containing
+  floating-point fields, including through nesting.
+- A separate run generated records with 1 through 25 byte fields, preceded
+  by 0, 4, 5, 6, 7 or 8 integer arguments and followed by another integer.
+  All 150 combinations passed in each mode on macOS arm64 and Linux x86-64
+  with AddressSanitizer and UndefinedBehaviorSanitizer on the C caller and
+  runtime. A GCC-compiled caller also passed both modes on Linux.
 - Eight allocation-budget cases check direct, nested, library, fallible
   and closure calls, two specializations of one allocation site, attribution
   to the user-defined callee and an empty vector. The first excess source

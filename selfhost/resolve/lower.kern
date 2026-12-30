@@ -242,7 +242,7 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
         }
     }
     options := ir.HostedCode { StackBytes: g.stack_bytes, ExtendC: !actual.equals("aarch64-unknown-linux-gnu"),
-        MachO: str.ends_with(actual.as_view(), "-apple-macosx"), Backtrace: g.backtrace, KeepFrames: g.backtrace && !g.release }
+        Arm64: str.starts_with(actual.as_view(), "aarch64-"), MachO: str.ends_with(actual.as_view(), "-apple-macosx"), Backtrace: g.backtrace, KeepFrames: g.backtrace && !g.release }
     if split {
         program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view())
     } else { program.llvm(text, options, g.trim_prefix.as_view(), g.codegen_target.as_view()) }

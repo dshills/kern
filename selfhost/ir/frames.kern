@@ -7,6 +7,7 @@ import "std/str"
 struct HostedCode {
     StackBytes: u64
     ExtendC: bool
+    Arm64: bool
     MachO: bool
     Backtrace: bool
     KeepFrames: bool

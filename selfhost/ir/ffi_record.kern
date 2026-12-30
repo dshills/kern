@@ -1,0 +1,85 @@
+// The hosted targets are little-endian. An integer-class C record is
+// passed in up to two words, or in memory. The Kern type never changes.
+module ir
+import "std/str"
+
+struct CValue { ty: usize; bytes: usize; indirect: bool }
+
+func c_shape(layouts: view[Vec[Layout]], ty: usize) -> CValue {
+    size := 0usize
+    if ty >= Aggregate && layouts.get(ty - Aggregate).Kind == Record {
+        size = representation(layouts, ty).Size
+    }
+    return CValue { ty: ty, bytes: size, indirect: size > 16usize }
+}
+
+struct CRegisters { used: usize; arm: bool }
+
+impl CRegisters {
+    func argument(edit self, layouts: view[Vec[Layout]], ty: usize) -> CValue {
+        arg := c_shape(layouts, ty)
+        // AAPCS64 leaves register assignment to LLVM. SysV requires
+        // rolling back the entire record if either word won't fit.
+        if self.arm || ty == Float || ty == Single || arg.indirect { return arg }
+        words := 1usize
+        if arg.bytes > 8usize { words = 2usize }
+        if self.used + words <= 6usize {
+            self.used = self.used + words
+        } else if arg.bytes != 0usize { arg.indirect = true }
+        return arg
+    }
+}
+
+impl CValue {
+    func registers(view self, options: HostedCode) -> CRegisters {
+        // A hidden result pointer consumes the first SysV integer register.
+        used := 0usize
+        if self.indirect { used = 1usize }
+        return CRegisters { used: used, arm: options.Arm64 }
+    }
+
+    func external_type(view self, o: edit[str.String], result: bool, options: HostedCode) {
+        if self.bytes == 0usize { c_type(o, self.ty, result, options.ExtendC); return }
+        if self.indirect {
+            if result { o.push_str("void"); return }
+            o.push_str("ptr")
+            if !options.Arm64 { ref(o, " byval(%t", self.ty); o.push_str(") align 8") }
+        } else if self.bytes <= 8usize {
+            if options.Arm64 && !result { o.push_str("i64") } else { ref(o, "i", self.bytes * 8usize) }
+        } else if options.Arm64 {
+            o.push_str("[2 x i64]")
+        } else {
+            ref(o, "{ i64, i", (self.bytes - 8usize) * 8usize)
+            o.push_str(" }")
+        }
+    }
+
+    // Use storage wide enough for either representation, including an
+    // AArch64 argument rounded up to a full register. Keep padding out
+    // of the source value and never read beyond the caller's object.
+    func convert(view self, o: edit[str.String], i: usize, to_c: bool, result: bool, options: HostedCode) {
+        if !self.indirect {
+            ref(o, "  %buf", i)
+            o.push_str(" = alloca [2 x i64], align 8\n")
+            ref(o, "  store [2 x i64] zeroinitializer, ptr %buf", i)
+            o.push(10u8)
+        } else if to_c && !result {
+            ref(o, "  %arg", i)
+            ref(o, " = alloca %t", self.ty)
+            o.push_str(", align 8\n")
+        }
+        if to_c || !self.indirect {
+            o.push_str("  store ")
+            if to_c { type_name(o, self.ty, true) } else { self.external_type(o, result, options) }
+            if result { o.push_str(" %result") } else { ref(o, " %p", i) }
+            if !self.indirect { ref(o, ", ptr %buf", i) } else if result { o.push_str(", ptr %out") } else { ref(o, ", ptr %arg", i) }
+            o.push(10u8)
+        }
+        if to_c && self.indirect { return }
+        ref(o, "  %arg", i)
+        o.push_str(" = load ")
+        if to_c { self.external_type(o, result, options) } else { type_name(o, self.ty, true) }
+        if !self.indirect { ref(o, ", ptr %buf", i) } else if result { o.push_str(", ptr %out") } else { ref(o, ", ptr %p", i) }
+        o.push(10u8)
+    }
+}

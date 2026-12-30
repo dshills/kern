@@ -352,7 +352,7 @@ impl Function {
 
     func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool, split: bool, options: HostedCode, location: usize) {
         if self.CName.len() != 0usize {
-            self.c_bridge(id, o, split, options.ExtendC)
+            self.c_bridge(id, o, split, layouts, options)
             if self.Imported { return }
         }
         i := 0usize
@@ -559,7 +559,7 @@ impl Program {
             }
             if self.declare_import(i) {
                 o.push_str("declare ")
-                self.Funcs.get(i).bridge_signature(i, o, true, false, options.ExtendC)
+                self.Funcs.get(i).bridge_signature(i, o, true, false, self.Layouts, options)
                 o.push(10u8)
             }
             self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize || self.Entry == self.Funcs.len(), options, location)

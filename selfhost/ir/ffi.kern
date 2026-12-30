@@ -1,12 +1,23 @@
 // Keep the Kern calling convention for all internal calls, including
-// function values. Adapt raw pointer wrappers and narrow C scalars once
+// function values. Adapt pointers, scalars and by-value records once
 // at the external symbol.
 module ir
 import "std/str"
 
 func c_value(layouts: view[Vec[Layout]], ty: usize) -> bool {
     if ty < Aggregate { return true }
-    return ty - Aggregate < layouts.len() && layouts.get(ty - Aggregate).Kind == Raw
+    if ty - Aggregate >= layouts.len() { return false }
+    with l := layouts.get(ty - Aggregate) {
+        if l.Kind == Raw { return true }
+        if l.Kind != Record || l.Packed || l.Owned || l.Destructor != 0usize || l.Fields.len() == 0usize { return false }
+    }
+    for i in 0usize..layouts.get(ty - Aggregate).Fields.len() {
+        field := layouts.get(ty - Aggregate).Fields.as_view()[i]
+        // Inline children precede parents. Floating-point records need
+        // separate SIMD register classification on both architectures.
+        if field >= ty || field == Void || field == Float || field == Single || !c_value(layouts, field) { return false }
+    }
+    return true
 }
 
 func c_type(o: edit[str.String], ty: usize, result: bool, extend_c: bool) {
@@ -90,9 +101,11 @@ impl Function {
     }
 
     // The same signature is used by the declaration, wrapper and call.
-    func bridge_signature(view self, id: usize, o: edit[str.String], external: bool, call: bool, extend_c: bool) {
+    func bridge_signature(view self, id: usize, o: edit[str.String], external: bool, call: bool, layouts: view[Vec[Layout]], options: HostedCode) {
+        ret := c_shape(layouts, self.Result)
+        regs := ret.registers(options)
         if external {
-            c_type(o, self.Result, true, extend_c)
+            ret.external_type(o, true, options)
             o.push_str(" @\"")
             escaped(o, self.CName.as_view())
             o.push(34u8)
@@ -101,24 +114,43 @@ impl Function {
             ref(o, " @f.", id)
         }
         o.push(40u8)
+        if external && ret.indirect {
+            ref(o, "ptr sret(%t", self.Result)
+            o.push_str(") %out")
+            if self.params != 0usize { o.push_str(", ") }
+        }
         for i in 0usize..self.params {
             if i != 0usize { o.push_str(", ") }
             ty := self.Slots.as_view()[i].ty
-            if external { c_type(o, ty, false, extend_c) } else { type_name(o, ty, true) }
+            if external {
+                arg := regs.argument(layouts, ty)
+                arg.external_type(o, false, options)
+            } else { type_name(o, ty, true) }
             if call && ty >= Aggregate { ref(o, " %arg", i) } else { ref(o, " %p", i) }
         }
         o.push(41u8)
     }
 
-    func c_bridge(view self, id: usize, o: edit[str.String], split: bool, extend_c: bool) {
+    func c_bridge(view self, id: usize, o: edit[str.String], split: bool, layouts: view[Vec[Layout]], options: HostedCode) {
         if self.Imported {
             if split { o.push_str("define hidden ") } else { o.push_str("define internal ") }
         } else { o.push_str("define ") }
-        self.bridge_signature(id, o, !self.Imported, false, extend_c)
+        self.bridge_signature(id, o, !self.Imported, false, layouts, options)
         o.push_str(" {\nentry:\n")
+        ret := c_shape(layouts, self.Result)
+        regs := ret.registers(options)
+        if self.Imported && ret.indirect {
+            ref(o, "  %out = alloca %t", self.Result)
+            o.push(10u8)
+        }
         for i in 0usize..self.params {
             ty := self.Slots.as_view()[i].ty
+            arg := regs.argument(layouts, ty)
             if ty < Aggregate { continue }
+            if arg.bytes != 0usize {
+                arg.convert(o, i, self.Imported, false, options)
+                continue
+            }
             ref(o, "  %arg", i)
             if self.Imported {
                 ref(o, " = extractvalue %t", ty)
@@ -130,11 +162,17 @@ impl Function {
             o.push_str(", 0\n")
         }
         o.push_str("  ")
-        if self.Result != Void { o.push_str("%result = ") }
+        if self.Result != Void && !(self.Imported && ret.indirect) { o.push_str("%result = ") }
         o.push_str("call ")
-        self.bridge_signature(id, o, self.Imported, true, extend_c)
+        self.bridge_signature(id, o, self.Imported, true, layouts, options)
         o.push(10u8)
-        if self.Result >= Aggregate {
+        if ret.bytes != 0usize {
+            ret.convert(o, self.params, !self.Imported, true, options)
+            o.push_str("  ret ")
+            if self.Imported { type_name(o, self.Result, true) } else { ret.external_type(o, true, options) }
+            if self.Imported || !ret.indirect { ref(o, " %arg", self.params) }
+            o.push(10u8)
+        } else if self.Result >= Aggregate {
             if self.Imported {
                 ref(o, "  %wrapped = insertvalue %t", self.Result)
                 ref(o, " poison, ptr %result, 0\n  ret %t", self.Result)
