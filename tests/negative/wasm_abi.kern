@@ -1,0 +1,5 @@
+//! expect: reject WASM_ABI rule=6.11
+//! env: wasm
+//! twin: wasm_abi_ok
+module m
+extern "C" func count(x: u8) {}

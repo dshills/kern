@@ -1,0 +1,5 @@
+//! expect: reject WASM_UNAVAILABLE rule=6.11
+//! env: wasm
+//! twin: wasm_unavailable_ok
+module m
+extern "C" func log() { println() }

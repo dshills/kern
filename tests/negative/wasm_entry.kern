@@ -1,0 +1,5 @@
+//! expect: reject WASM_ENTRY rule=6.11
+//! env: wasm
+//! twin: wasm_entry_ok
+module m
+func main() {}

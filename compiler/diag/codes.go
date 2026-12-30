@@ -31,6 +31,11 @@ type Info struct {
 // be emitted; tests enforce that every spec code is present and that every
 // registered code has its required test from its introduction phase.
 var Registry = map[Code]Info{
+	// §6.11 Wasm libraries
+	"WASM_ENTRY":       {"6.11", CatLang, 5, "a Wasm library declares main or lacks a C export"},
+	"WASM_SYMBOL":      {"6.11", CatLang, 5, "a live C symbol is invalid, reserved or duplicated on wasm64"},
+	"WASM_ABI":         {"6.11", CatLang, 5, "an export uses a type outside the wasm64 ABI"},
+	"WASM_UNAVAILABLE": {"6.11", CatLang, 5, "an export reaches an operation unavailable on wasm64"},
 	// §5.1 unique ownership and moves
 	"OWN_USE_AFTER_MOVE":          {"5.1.4", CatLang, 0, "value used after it was moved"},
 	"OWN_CONDITIONAL_MOVE":        {"5.1.5", CatLang, 0, "variable moved on one path but not another"},
@@ -121,6 +126,8 @@ var Registry = map[Code]Info{
 	"PROJECT_INVALID":   {"P.2", CatCLI, 0, "kern.mod cannot be read as a manifest, or lacks the entry the command needs"},
 	"TEST_SIGNATURE":    {"P.3", CatCLI, 0, "a test function takes parameters or type parameters, has results or no body, or is extern"},
 	"TEST_DIRECTIVE":    {"P.4", CatCLI, 0, "an expect directive is malformed, repeated, or not on a test function"},
+	"WASM_TOOLCHAIN":    {"P.6", CatCLI, 0, "a required Wasm tool is missing, incompatible or failed"},
+	"WASM_OUTPUT":       {"P.6", CatCLI, 0, "a Wasm output destination is invalid or cannot be written"},
 	// internal
 	"INTERNAL": {"7.failure", CatInternal, 0, "internal compiler error"},
 }

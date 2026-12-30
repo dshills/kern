@@ -1,0 +1,6 @@
+//! phase: 5
+//! expect: accept
+//! env: wasm
+module m
+extern "C" func log() {}
+func unused() { println() }

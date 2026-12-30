@@ -9,6 +9,7 @@ import (
 	"github.com/dshills/kern/compiler/ir"
 	"github.com/dshills/kern/compiler/layout"
 	"github.com/dshills/kern/compiler/resolve"
+	"github.com/dshills/kern/compiler/target"
 )
 
 // emitter holds module-level state.
@@ -305,7 +306,9 @@ func (e *emitter) namedGlue(b *strings.Builder, n *resolve.Named) {
 
 // declare records an external runtime function declaration.
 func (e *emitter) declare(name, sig string) {
-	if e.rec != nil && strings.HasPrefix(name, "kern_") {
+	// Bare-metal checks inventory just the kern_ runtime API. Wasm
+	// has no console, so include unprefixed output calls as well.
+	if e.rec != nil && (strings.HasPrefix(name, "kern_") || e.opts.Triple == target.Wasm64 && isRuntimeEntry(name)) {
 		r := e.rec
 		e.rec.refs = append(e.rec.refs, RuntimeRef{Symbol: name, Func: r.f, Block: r.b, Instr: r.in})
 	}
@@ -322,6 +325,9 @@ func (e *emitter) declare(name, sig string) {
 	ret, params := sig[:i], sig[i+2:len(sig)-1]
 	fmt.Fprintf(&e.decls, "declare %s @%s(%s)\n", ret, name, params)
 }
+
+// IsRuntimeSymbol identifies names reserved for compiler-provided runtime calls.
+func IsRuntimeSymbol(name string) bool { return isRuntimeEntry(name) }
 
 // isRuntimeEntry reports whether name is an entry of the kern runtimes
 // (runtime/hosted/src/kern_rt.h), as opposed to an LLVM intrinsic or a C

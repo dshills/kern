@@ -1,0 +1,5 @@
+//! expect: reject WASM_SYMBOL rule=6.11
+//! env: wasm
+//! twin: wasm_symbol_ok
+module m
+extern "C" func memory() {}

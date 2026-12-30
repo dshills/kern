@@ -560,6 +560,24 @@ func main() -> u64 {
 }
 ```
 
+### Rule 6.11 — WebAssembly libraries
+
+A `wasm64-unknown-unknown` library has no `main`. Its roots are the entry
+module's non-test `extern "C"` definitions. Each exports its source name.
+Live C symbols must be distinct ASCII identifiers and must avoid runtime,
+compiler and linker names reserved by [the Wasm specification](../specs/wasm64/SPEC.md).
+After Rule 7.2, a public parameter or result must be a 32- or 64-bit
+integer, a pointer-sized integer, a float or a raw pointer. A function
+returning unit exports no result. The host must uphold each raw pointer
+contract, including lifetime, alignment and exclusivity.
+
+Target checks follow calls, function references, matching indirect calls,
+closures, drops and releases before optimization. Reachable foreign
+imports, system services, threading, atomics, thread-local storage, inline
+assembly and explicit SIMD are errors. Host imports are limited to the
+compiler's trap notification. A trap ends the instance without unwinding.
+Diagnostics: `WASM_ENTRY`, `WASM_SYMBOL`, `WASM_ABI`, `WASM_UNAVAILABLE`
+
 ### Rule 7.2 — FFI: C ABI subset
 A function declared `extern "C"` (exported or imported) uses the target's C calling convention and an unmangled symbol equal to its name. Its parameter and return types must be integer types, `f32`, `f64`, `bool`, raw pointers, or `Copy` structs whose fields are recursively of these types (laid out per Rule 4.1.5); any other type, including `own`/`view`/`edit`/`out` parameters, slices, unions and generics, is an error. Variadic functions are not supported. Calling an imported `extern "C"` function is an unsafe operation (Rule 6.4), and so is using one as a function value (naming it anywhere but as the callee of a call, for example as an argument or as the function of a spawned thread): whoever holds the value calls it with no `unsafe` of its own, so the function that makes the value takes the obligation for every later call in its contract block. Exporting one is safe, and a trap inside it terminates per §6. The interpreter has no bridge to C: there a call that reaches an imported function, by name, through a function value or as the function of a spawned thread, traps with kind `explicit` at that call, as inline assembly does (Rule 6.7), and an exported function runs as any other.
 Diagnostics: `FFI_UNSUPPORTED_TYPE`

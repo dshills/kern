@@ -175,8 +175,13 @@ func checkFilesIn(fs []*source.File, env string) []diag.Diagnostic {
 			}
 		}
 	}
-	if !analysis.HasBudgets(own) && env != "freestanding" {
+	if !analysis.HasBudgets(own) && env != "freestanding" && env != "wasm" {
 		return nil
+	}
+	if env == "wasm" {
+		if err := analysis.SelectWasmEntry(prog); err != nil {
+			panic(err)
+		}
 	}
 	mod, ds := lower.Lower(prog)
 	if len(ds) > 0 {
@@ -189,6 +194,13 @@ func checkFilesIn(fs []*source.File, env string) []diag.Diagnostic {
 		if ds := analysis.Budgets(prog, fs, mod, "", analysis.ClassifyBounds); len(ds) > 0 {
 			return ds
 		}
+	}
+	if env == "wasm" {
+		_, _, ds, err := analysis.WasmLibrary(prog, mod)
+		if err != nil {
+			panic(err)
+		}
+		return ds
 	}
 	if env != "freestanding" {
 		return nil
