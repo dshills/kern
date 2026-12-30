@@ -668,10 +668,18 @@ has no path around its body, so a variable initialized on every reachable
 `break` is ready to use after the loop. A worker spawned on an earlier
 iteration can still hold a borrow on a later `break`.
 
-The checker tracks which fields of an `out` struct are initialized on every
-path. A successful return requires all fields. For a fallible call with an
-`out` argument, the caller can use the result on the continuing path of
-`?` or in the successful arm of a `match`.
+The checker intersects the initialized fields of an `out` struct at each
+join. If the branches write disjoint fields, no field is guaranteed.
+Each path back to the head of a loop must preserve every field guaranteed
+at entry. A failed call forwarding the same storage clears it, so writing
+a different field before `continue` cannot restore the entry state.
+Cleanup follows the actual writes on each path.
+
+A successful return requires all fields. Parentheses around a core
+`Result.Err` constructor preserve the failure path. A function or method
+named `Err` can return success and must satisfy the normal output checks.
+For a fallible call with an `out` argument, the caller can use the result
+on the continuing path of `?` or in the successful arm of a `match`.
 
 [Borrow checks](resolve/loans.kern) distinguish disjoint fields, keep
 arguments borrowed through a call and protect a `with` subject for the
@@ -1183,10 +1191,10 @@ The [type tests](../tests/selfhost_types_test.go) compare the first
 diagnostic code, file and byte range against Go for invalid programs.
 The 28 control-flow cases cover legal and illegal exits, definite
 initialization, moves and live worker borrows.
-Both prelude modes also matched all 162 front-end rejections in the negative
-and adversarial suites, including 75 ownership and initialization cases.
-All 513 hosted acceptance fixtures passed with zero deferred expressions in both
-modes. This includes 183 runtime fixtures and 330 other programs.
+Both prelude modes also matched all 164 front-end rejections in the negative
+and adversarial suites, including 77 ownership and initialization cases.
+All 515 hosted acceptance fixtures passed with zero deferred expressions in both
+modes. This includes 183 runtime fixtures and 332 other programs.
 
 `types` validates budget syntax. For projects with declared budgets,
 `check` and `build` count `bounds_checks`, `copies` and `allocations` on
@@ -1284,7 +1292,7 @@ at `-O0` and `-O2` with the Go interpreter, including trap kinds, files and
 byte ranges. All 183 programs in the runtime corpus run against their
 expected output at both optimization levels, including all three multi-file
 projects. Both emitters must leave stdout empty on 38 inline rejection cases
-and all 162 front-end rejection fixtures. The additional budget violation
+and all 164 front-end rejection fixtures. The additional budget violation
 is enforced by `check` and `build` in debug. Release drops that library's
 unreferenced function. The budget tests also take function addresses
 to keep all 225 generated access sites present in both modes.
@@ -1321,31 +1329,31 @@ KERN_FRONT="$PWD/dist/bootstrap/kern-self" KERN_DIFF_SEED=593 KERN_DIFF_PROGRAMS
   go test -count=1 ./tests -run '^TestSelfhostDifferential$'
 ```
 
-The Linux x86-64 run checked 1,661 signatures and 16,550 calls in the
+The Linux x86-64 run checked 1,662 signatures and 16,561 calls in the
 compiler project, including 178 generic calls, with no deferred expressions
 in either prelude mode. All 183 runtime fixtures reached zero deferred
 expressions in both modes, including the 180 single files and three
 multi-file projects. The regression test uses the execution harness's
 `tests/run` inventory and reports source ranges for any deferred expressions.
 The checker also accepted ten example projects with manifests and five
-multi-file import fixtures. The Go reference harness passed all 708 fixtures
-on each host, including 183 runtime, 289 negative and 19 adversarial cases.
+multi-file import fixtures. The Go reference harness passed all 712 fixtures
+on each host, including 183 runtime, 293 negative and 19 adversarial cases.
 
-The self-hosting suite compared 770,246 tokens on lexically valid inputs.
-Both parsers accepted 907 of 909 files, rejected the same two and matched
-every accepted tree and span. All 4,573 diagnostic comparisons passed,
-including 3,628 seeded mutations. All 67 compiler tests passed through the
+The self-hosting suite compared 770,804 tokens on lexically valid inputs.
+Both parsers accepted 911 of 913 files, rejected the same two and matched
+every accepted tree and span. All 4,593 diagnostic comparisons passed,
+including 3,644 seeded mutations. All 67 compiler tests passed through the
 reference test runner and the stage 3 native test driver on Linux and
 macOS. The native test programs finished with zero live allocations.
 The [JSON comparison](../tests/selfhost_json_test.go) matched the reference's
 ordered file lists for accepted programs and its first diagnostic code,
 rule, severity, file, byte span and suggested edit for rejected programs. Both hosts
-matched on all 676 programs in each mode. Debug accepted 513 and rejected
-163. Release accepted 514 and rejected 162.
+matched on all 680 programs in each mode. Debug accepted 515 and rejected
+165. Release accepted 516 and rejected 164.
 
 The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
 ten example projects, 183 runtime fixtures and five C fixtures. On both
-hosts, all 11,156 debug summaries matched Go. In release, all 10,062 common
+hosts, all 11,157 debug summaries matched Go. In release, all 10,063 common
 functions matched, with identical inventories in 49 of 199 projects.
 
 On both hosts [clean recovery](../scripts/selfhost-recovery.sh) rebuilt
@@ -1355,7 +1363,7 @@ broken update the installed binary remained byte-identical and ran
 the effects report, capability example, C round trip and stack tests. In a separate Linux run, changing the emitter
 in a temporary copy produced different LLVM from the older seed. Stages 2
 and 3 still agreed and both binaries matched.
-On Linux, an AddressSanitizer build emitted its own LLVM with 487,912 allocations
+On Linux, an AddressSanitizer build emitted its own LLVM with 488,224 allocations
 and zero live bytes at exit, and passed the 67 native tests with both
 prelude modes. A separate sanitized run covered 20 runtime fixtures and
 six memory checks, including a 257-variant union. A further 29 sanitized

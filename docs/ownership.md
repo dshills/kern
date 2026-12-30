@@ -74,6 +74,9 @@ func f(b: own Box[u64]) { sink(move b); sink(move b) }    // OWN_USE_AFTER_MOVE:
 
 ### Rule 5.1.5 — Moved-ness is static
 At every program point the checker knows whether each variable is owned or moved. A control-flow join where one predecessor moved a variable and another did not is an error unless the variable is never used again on any path, scope exit included (scope exit destroys an owned variable, so it counts as a use). The machine-applicable fix inserts `drop(x)` on the non-moving path. Consequence: every destructor call site is static in the IR.
+
+Every path that reaches the next loop iteration must preserve the ownership state at loop entry. For a partially initialized `out` parameter, this includes every field known to be initialized at entry. If a [failed call](../tests/negative/out_loop_fields.kern) clears the parameter, [restore those fields](../tests/negative/out_loop_fields_ok.kern) before continuing. A `break` goes to the loop exit instead.
+
 Diagnostics: `OWN_CONDITIONAL_MOVE`
 Accepted:
 ```kern
@@ -149,6 +152,8 @@ A convention is written on the parameter and chosen by the callee. A parameter w
 | `edit[T]` | exclusive mutable, non-escaping | a mutable owned place, or an existing edit | is permitted to read and write in place, pass it down as `view` or `edit`, and return a projection of it (Rule 5.3.4) |
 | `own T` | ownership transfer | an owned value (moved) or `copy(x)` | must destroy or move the value on every path |
 | `out T` | initialize uninitialized storage in place | an uninitialized local, or a fresh slot provided by a container | must initialize the whole value on every normal-return path; failure paths per Rule 5.2.3 |
+
+Only the `Err` constructor of the core `Result` type guarantees an error return. Parentheses and qualification preserve that meaning. A [method named `Err`](../tests/negative/out_err_method.kern) might return `Ok`, so the caller must finish initializing its own output before returning the method's result.
 
 Diagnostics: `INIT_OUT_NOT_SET`, `PARAM_OWN_REQUIRED`
 Accepted:
