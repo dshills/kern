@@ -12,6 +12,7 @@
 <p align="center">
   <a href="#try-kern">Quick start</a> ·
   <a href="docs/ai-coding.md">Coding with AI</a> ·
+  <a href="https://kernlang.org/metropolis.html">Metropolis demo</a> ·
   <a href="examples/README.md">Examples</a> ·
   <a href="#iterating-with-an-ai-coding-agent">Edit speed</a> ·
   <a href="#compile-times">Compile times</a> ·
@@ -141,6 +142,29 @@ the repair.
 - [Set an absolute budget](docs/cost-gate.md#how-it-differs-from-a-budget) on a function, as the [gzip codec](examples/kzip/kzip.kern) does with `budget { allocations 0 }`.
 
 ## Build something you can see
+
+### Metropolis
+
+[![Central Bridge arches over the river beside the clock tower in Metropolis. Launch the traffic simulation.](docs/images/metropolis-waterfront.jpg)](https://kernlang.org/metropolis.html)
+
+**[Launch Metropolis](https://kernlang.org/metropolis.html)** ·
+[Watch the 24-second walkthrough](https://kernlang.org/metropolis.mp4) ·
+[Run it locally](examples/web-graphics/metropolis/README.md) ·
+[Read the Kern source](examples/web-graphics/metropolis/main.kern)
+
+Three bridges, 2,048 cars. What happens when you close the middle crossing?
+Choose **Close road** with Central Bridge selected, then turn on **Congestion**.
+The orange bars show where cars are waiting. Watch the counts on North and
+South as drivers find other routes.
+
+The [traffic simulation](examples/web-graphics/metropolis/traffic/) runs
+in WebAssembly in your browser. You can replay the same trips natively.
+In the [seed 42 experiment](docs/reports/metropolis.md#one-intervention-two-runs),
+closing Central sent five extra cars across the other two bridges over
+90 simulated seconds. The native, wasm32 and wasm64 runs agreed at every
+recorded checkpoint.
+
+### Ray tracing with kray
 
 [**kray**](examples/kray/kray.kern) traces reflections with SIMD vector math.
 Worker threads claim rows from an atomic counter. With Clang installed,
