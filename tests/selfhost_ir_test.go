@@ -256,7 +256,7 @@ func main() { unsafe { asm(("nop\nnop")) } }
 			}
 			src, _ := loadFixture(t, path)
 			h := parseHeader(t, src)
-			if h.expect != "reject" {
+			if !h.rejectsHosted() {
 				continue
 			}
 			t.Run(path, func(t *testing.T) {

@@ -300,7 +300,7 @@ func f() {
 			}
 			src, _ := loadFixture(t, path)
 			h := parseHeader(t, src)
-			if h.expect != "reject" || h.code == "BUDGET_EXCEEDED" || ownershipDiagnostic(h.code) != ownership {
+			if !h.rejectsHosted() || h.code == "BUDGET_EXCEEDED" || ownershipDiagnostic(h.code) != ownership {
 				continue
 			}
 			name := path
@@ -505,7 +505,7 @@ func call(x: view[Holder[u8]]) -> u64 { return f(x) }`, "", "get : func() -> u64
 					continue
 				}
 				src, _ := loadFixture(t, path)
-				if parseHeader(t, src).expect == "reject" {
+				if parseHeader(t, src).rejectsHosted() {
 					continue
 				}
 				name = path

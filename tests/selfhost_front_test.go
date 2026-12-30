@@ -169,3 +169,13 @@ func unicodeBoundaries() ([]byte, []byte) {
 	}
 	return words.Bytes(), invalid.Bytes()
 }
+
+// Rule 6.11 applies only to Wasm libraries. Run those fixtures through
+// hosted type and JSON acceptance checks, while TestFixtures checks the
+// requested target's diagnostic. Native IR requires its own main.
+func (h header) rejectsHosted() bool {
+	if h.env == "wasm" && strings.HasPrefix(h.code, "WASM_") {
+		return false
+	}
+	return h.expect == "reject"
+}

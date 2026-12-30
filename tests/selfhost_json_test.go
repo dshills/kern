@@ -479,7 +479,7 @@ func TestSelfhostJSONCorpus(t *testing.T) {
 					ds = checkFilesAt(pr.Files, "hosted", mode)
 				}
 				reject := len(ds) > 0
-				if mode == "debug" && reject != (h.expect == "reject") {
+				if mode == "debug" && reject != h.rejectsHosted() {
 					t.Fatalf("reference disagrees with fixture: %v", ds)
 				}
 				status := 0
