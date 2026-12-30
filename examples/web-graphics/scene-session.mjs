@@ -1,6 +1,7 @@
 import {openLibrary} from '../wasm64/host.mjs';
 import {encodeInput, MAX_BYTES, SceneRegistry} from './scene-protocol.mjs';
 import {commandBytes, summaryBytes, encodeCommand, decodeSummary} from './scene-met1.mjs';
+import {encodeControls, telemetry, telemetryBytes} from './scene-orb1.mjs';
 
 const args = {scene_version: [], scene_state_bytes: [], scene_output_bytes: [],
   scene_step: ['usize', 'usize', 'usize', 'u32']};
@@ -24,21 +25,23 @@ function checkPick(pick, registry) {
 // available on failure. A rejected step may already have advanced Wasm state.
 export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed = 42} = {}) {
   const met = profile === 'MET1';
-  const inputSize = 80 + (met ? commandBytes : 0);
-  const prefix = met ? summaryBytes : 0;
+  const orb = profile === 'ORB1';
+  const versionExpected = orb ? 3 : met ? 2 : 1;
+  const inputSize = 80 + (orb ? 16 : met ? commandBytes : 0);
+  const prefix = orb ? telemetryBytes : met ? summaryBytes : 0;
   let code = 'MODULE', library, registry, state, input, output, capacity, buffer;
   try {
-    if (profile !== undefined && !met) throw Error('Unknown scene profile');
+    if (profile !== undefined && !met && !orb) throw Error('Unknown scene profile');
     const module = bytes instanceof WebAssembly.Module ? bytes : new WebAssembly.Module(bytes);
     const exports = WebAssembly.Module.exports(module);
     if (exports.length !== 5 || exports.some(({name, kind}) =>
         name === 'memory' ? kind !== 'memory' : kind !== 'function' || !Object.hasOwn(args, name))) {
-      throw Error('Expected scene protocol v' + (met ? 2 : 1) + ' exports');
+      throw Error('Expected scene protocol v' + versionExpected + ' exports');
     }
     library = openLibrary(module, args, target, results);
     code = 'TRAP';
     const version = library.call('scene_version');
-    if (version !== (met ? 2 : 1)) {
+    if (version !== versionExpected) {
       code = 'MODULE';
       throw Error('Unsupported scene version ' + version);
     }
@@ -79,7 +82,8 @@ export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed 
       const values = {...frame, tick, setup};
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.input = performance.now();
       const command = met && encodeCommand(bytes, seed, summary, values);
-      encodeInput(met ? bytes.subarray(commandBytes) : bytes, values);
+      if (orb) encodeControls(bytes,values.controls);
+      encodeInput(bytes.subarray(inputSize-80), values);
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.input = performance.now()-timing.input;
       checkPick(values.pick, registry);
       code = 'TRAP';
@@ -98,7 +102,7 @@ export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed 
         const reason = ['insufficient capacity', 'invalid input', 'application error'][-length - 1];
         throw Error('scene_step returned ' + length + (reason ? ' (' + reason + ')' : ''));
       }
-      const nextSummary = met ? decodeSummary(data, command, summary) : undefined;
+      const nextSummary = orb ? telemetry(data) : met ? decodeSummary(data, command, summary) : undefined;
       const staged = registry.stage(data.subarray(prefix, length));
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.validation = performance.now()-timing.validation;
       return {...staged, bytes:length, commit() {

@@ -1,0 +1,144 @@
+module orbital
+import "std/scene"
+
+// Hill frame, metres and seconds. The port is the origin. X is orbit
+// normal, Y radial, Z along track. The chaser faces -Z throughout.
+const rate: f32 = 0.001133f32
+const dt: f32 = 0.016666667f32
+struct Motion { p: scene.Vec3; v: scene.Vec3 }
+struct Flight {
+    motion: Motion
+    burn: scene.Vec3
+    reserve: f32
+    fraction: f32
+    ticks: u32
+    jet: u32
+    mission: u32
+    status: u32
+    pilot: u32
+    speed: u32
+    camera: u32
+    pause: u32
+}
+
+func plus(a: scene.Vec3, b: scene.Vec3, t: f32) -> scene.Vec3 {
+    return scene.xyz(a.x+b.x*t,a.y+b.y*t,a.z+b.z*t)
+}
+
+func length(a: scene.Vec3) -> f32 { return sqrt(scene.dot(a,a)) }
+
+func orbit(m: Motion) -> scene.Vec3 {
+    return scene.xyz(-rate*rate*m.p.x,3.0f32*rate*rate*m.p.y+2.0f32*rate*m.v.z,-2.0f32*rate*m.v.y)
+}
+
+// Midpoint integration. Flight and the unpowered prediction share this step.
+func advance(m: Motion, thrust: scene.Vec3, h: f32) -> Motion {
+    half := h*0.5f32
+    a := plus(orbit(m),thrust,1.0f32)
+    mid := Motion { p: plus(m.p,m.v,half), v: plus(m.v,a,half) }
+    return Motion { p: plus(m.p,mid.v,h), v: plus(m.v,plus(orbit(mid),thrust,1.0f32),h) }
+}
+
+func start(f: edit[Flight], mission: u32) {
+    f.mission = mission
+    f.motion = Motion { p: scene.xyz(-4.5f32,-1.8f32,38.0f32), v: scene.xyz(0.18f32,0.06f32,-0.48f32) }
+    if mission == 1u32 {
+        f.motion = Motion { p: scene.xyz(18.0f32,16.0f32,95.0f32), v: scene.xyz(0.52f32,-0.6f32,-1.2f32) }
+    } else if mission == 2u32 {
+        f.motion = Motion { p: scene.xyz(-53.0f32,35.0f32,250.0f32), v: scene.xyz(-0.4f32,1.1f32,0.35f32) }
+    }
+    f.reserve = 12.0f32+6.0f32*f32(mission)
+    f.fraction = 0.0f32
+    f.ticks = 0u32
+    f.status = 0u32
+    f.speed = 1u32
+    f.pause = 1u32
+    f.pilot = 0u32
+    f.camera = 0u32
+    f.jet = 0u32
+    f.burn = scene.uniform(0.0f32)
+}
+
+func axis(bits: u32, mask: u32) -> f32 {
+    a := 0.0f32
+    if (bits & mask) != 0u32 { a = a+1.0f32 }
+    if (bits & (mask*2u32)) != 0u32 { a = a-1.0f32 }
+    return a
+}
+
+func limit(x: f32, cap: f32) -> f32 {
+    if x > cap { return cap }
+    if x < -cap { return -cap }
+    return x
+}
+
+func guidance(f: view[Flight]) -> scene.Vec3 {
+    m := f.motion
+    if f.pilot == 0u32 {
+        scale := 0.48f32
+        if (f.jet & 64u32) != 0u32 { scale = 0.08f32 }
+        return scene.xyz(axis(f.jet,1u32)*scale,axis(f.jet,4u32)*scale,axis(f.jet,16u32)*scale)
+    }
+    wanted := scene.uniform(0.0f32)
+    if f.pilot == 1u32 {
+        // Arrest lateral drift before committing to final approach. A braking
+        // curve limits closure, then a slow creep seats the two capture rings.
+        drift := sqrt(m.p.x*m.p.x+m.p.y*m.p.y)
+        range := m.p.z-1.4f32*drift
+        closure := 0.0f32
+        if range > 0.0f32 {
+            closure = limit(sqrt(0.54f32*range),0.115f32+0.23f32*range)
+            closure = limit(closure,2.25f32+f32(f.mission))
+            if closure < 0.11f32 { closure = 0.11f32 }
+        }
+        wanted = scene.xyz(limit(-0.34f32*m.p.x,2.0f32),limit(-0.34f32*m.p.y,2.0f32),-closure)
+    }
+    residual := plus(wanted,m.v,-1.0f32)
+    return plus(plus(scene.uniform(0.0f32),residual,5.0f32),orbit(m),-1.0f32)
+}
+
+func tick(f: edit[Flight]) {
+    a := guidance(f)
+    power := length(a)
+    if power > 0.48f32 { a = plus(scene.uniform(0.0f32),a,0.48f32/power); power = 0.48f32 }
+    cost := power*dt
+    if cost > f.reserve { a = plus(scene.uniform(0.0f32),a,f.reserve/cost); cost = f.reserve }
+    f.reserve = f.reserve-cost
+    f.burn = a
+    f.motion = advance(f.motion,a,dt)
+    f.ticks = f.ticks+1u32
+    p := f.motion.p
+    v := f.motion.v
+    if p.z <= 0.0f32 {
+        f.status = 1u32
+        if p.x*p.x+p.y*p.y > 0.0625f32 { f.status = 2u32 } else if -v.z > 0.20f32 || v.x*v.x+v.y*v.y > 0.0064f32 { f.status = 3u32 }
+        f.motion.p.z = 0.0f32
+    } else if length(p) > 500.0f32 { f.status = 4u32 }
+    if f.status != 0u32 { f.pause = 1u32; f.burn = scene.uniform(0.0f32) }
+}
+
+// Held thrusters override the computer. Commands are edges, one per frame.
+func fly(f: edit[Flight], delta: f32, jet: u32, cmd: u32) {
+    if cmd >= 10u32 { start(f,cmd-10u32); return }
+    if cmd == 1u32 { start(f,f.mission); return }
+    if cmd >= 5u32 && cmd <= 7u32 { f.camera = cmd-5u32 }
+    if f.status != 0u32 { return }
+    if cmd == 2u32 { f.pause = 1u32-f.pause }
+    if cmd == 3u32 || cmd == 4u32 {
+        if f.pilot == cmd-2u32 { f.pilot = 0u32 } else { f.pilot = cmd-2u32 }
+        f.pause = 0u32
+    }
+    if cmd == 8u32 { f.speed = 5u32-f.speed }
+    if (jet & 63u32) != 0u32 {
+        f.pilot = 0u32
+        if f.ticks == 0u32 && cmd != 2u32 { f.pause = 0u32 }
+    }
+    f.jet = jet
+    if f.pause != 0u32 { return }
+    f.fraction = f.fraction+delta*60.0f32*f32(f.speed)
+    for j in 0usize..24usize {
+        if f.fraction < 1.0f32 || f.status != 0u32 { break }
+        tick(f)
+        f.fraction = f.fraction-1.0f32
+    }
+}

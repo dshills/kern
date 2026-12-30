@@ -1,0 +1,70 @@
+module orbital
+import "std/scene"
+
+const magic: u32 = 826430031u32 // ORB1
+struct App { flight: Flight; jet: u32; cmd: u32 }
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], app: edit[App]) -> Result[(),scene.Error] {
+    if frame.setup {
+        start(app.flight,0u32)
+        hardware(s)?
+    } else {
+        fly(app.flight,frame.delta,app.jet,app.cmd)
+    }
+    return pose(s,app.flight,frame)
+}
+
+// ORB1 publishes the same snapshot as the scene transform. Sample every
+// 2.5 s for one minute, integrating even after crossing the capture plane.
+contract { requires "exclusive 384 byte aligned telemetry buffer" }
+func publish(output: RawPtr[u8], f: view[Flight]) {
+    header := [magic,f.ticks,f.mission,f.status,f.pilot,f.speed,f.camera,f.pause]
+    p := f.motion.p
+    v := f.motion.v
+    a := f.burn
+    data := [p.x,p.y,p.z,v.x,v.y,v.z,a.x,a.y,a.z,f.reserve]
+    unsafe {
+        ptr_store_seq(ptr_cast[u32,u8](output),header)
+        q := ptr_cast[f32,u8](output)
+        ptr_store_seq(ptr_offset(q,8isize),data)
+        coast := f.motion
+        for i in 0usize..24usize {
+            coast = advance(coast,scene.uniform(0.0f32),2.5f32)
+            point := [coast.p.x,coast.p.y,coast.p.z]
+            ptr_store_seq(ptr_offset(q,isize(18usize+i*3usize)),point)
+        }
+    }
+}
+
+extern "C" func scene_version() -> u32 { return 3u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[App]()) }
+extern "C" func scene_output_bytes() -> u32 { return 4194304u32 }
+contract { requires "aligned disjoint live scene storage, 96 initialized input bytes and capacity writable output bytes" }
+func step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    if capacity < 400u32 { return -1i32 }
+    if capacity > 16777216u32 { return -2i32 }
+    unsafe {
+        a := ptr_addr(state)
+        b := ptr_addr(input)
+        c := ptr_addr(output)
+        n := size_of[App]()
+        if !scene.valid_region(a,n) || !scene.valid_region(b,96usize) || !scene.valid_region(c,usize(capacity)) { return -2i32 }
+        if !scene.disjoint(a,n,b,96usize) || !scene.disjoint(a,n,c,usize(capacity)) || !scene.disjoint(b,96usize,c,usize(capacity)) { return -2i32 }
+        words := ptr_cast[u32,u8](input)
+        jet := ptr_load(ptr_offset(words,1isize))
+        cmd := ptr_load(ptr_offset(words,2isize))
+        if ptr_load(words) != magic || jet > 127u32 || cmd > 12u32 || cmd == 9u32 || ptr_load(ptr_offset(words,3isize)) != 0u32 { return -2i32 }
+        with app := ptr_edit(ptr_cast[App,u8](state)) {
+            app.jet = jet
+            app.cmd = cmd
+        }
+        written := scene.step(state,ptr_offset(input,16isize),ptr_offset(output,384isize),capacity-384u32,draw)
+        if written < 0i32 { return written }
+        with app := ptr_view(ptr_cast[App,u8](state)) { publish(output,app.flight) }
+        return written+384i32
+    }
+}
+
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return step(state,input,output,capacity)
+}

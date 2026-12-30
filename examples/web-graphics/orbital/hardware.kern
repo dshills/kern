@@ -1,0 +1,28 @@
+module orbital
+import "std/scene"
+
+func hardware(s: edit[scene.Writer]) -> Result[(),scene.Error] {
+    return s.group(scene.node(1u32),scene.root())
+}
+func pose(s: edit[scene.Writer], f: view[Flight], frame: view[scene.Frame]) -> Result[(),scene.Error] {
+    p := f.motion.p
+    s.transform(scene.node(1u32),scene.translation(p))?
+    eye := plus(p,scene.xyz(8.0f32,6.4f32,14.0f32),1.0f32)
+    aim := plus(eye,scene.xyz(-0.37f32,-0.33f32,-1.0f32),1.0f32)
+    fov := 0.78f32
+    if f.camera == 1u32 {
+        eye = plus(p,scene.xyz(0.0f32,0.0f32,0.07f32),1.0f32)
+        aim = plus(eye,scene.xyz(0.0f32,0.0f32,-1.0f32),1.0f32)
+        fov = 0.68f32
+    } else if f.camera == 2u32 {
+        aim = plus(scene.uniform(0.0f32),p,0.5f32)
+        eye = plus(aim,scene.xyz(1.1f32,0.6f32,0.25f32),42.0f32+length(p)*0.7f32)
+    } else {
+        // Keep both vehicles framed on close approach.
+        toPort := plus(scene.uniform(0.0f32),eye,-1.0f32/eye.z)
+        aim = plus(aim,plus(toPort,scene.xyz(0.37f32,0.33f32,1.0f32),1.0f32),0.58f32)
+        aim.x = aim.x-0.12f32
+        aim.y = aim.y-0.08f32
+    }
+    return s.camera(scene.node(2u32),eye,aim,fov,0.025f32,2000.0f32)
+}

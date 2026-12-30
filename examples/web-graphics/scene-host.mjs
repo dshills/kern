@@ -14,7 +14,7 @@ export function mountScene(element, bytes, {
   models = [], target = 'wasm32', mode = 'auto', paused = false,
   onStatus = () => {}, onPick = () => {}, onError = console.error,
   profile, seed = 42, onSummary = () => {}, onView = () => {}, orbit = {},
-  measure = null,
+  measure = null, readControls,
 } = {}) {
   const assets = new Map(), view = createSceneView(assets);
   const {scene, camera} = view;
@@ -130,6 +130,7 @@ export function mountScene(element, bytes, {
       if (next?.op === 7) delta = 0;
       const staged = session.step({
         width:size.width,height:size.height,delta,
+        controls:profile === 'ORB1' && summary ? readControls?.() : undefined,
         pointer,pick:next ? undefined : pick,command:next,resize:resized,
         eye:camera.position.toArray(),target:controls.target.toArray(),
       }, timing);
@@ -226,6 +227,7 @@ export function mountScene(element, bytes, {
     events = new AbortController();
     size = undefined;
     controls = new OrbitControls(camera,canvas);
+    controls.enabled = orbit.enabled ?? true;
     controls.enablePan = orbit.enablePan ?? false;
     for (const name of ['minDistance','maxDistance','maxPolarAngle']) {
       if (orbit[name] !== undefined) controls[name] = orbit[name];
