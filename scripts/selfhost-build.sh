@@ -49,10 +49,12 @@ trap 'rm -rf "$tmp"' EXIT
 if [[ -n $sanitizer ]]; then
     # Clang adds sanitizer attributes to C functions. LLVM input already
     # passed the frontend, so mark every Kern function before optimization.
-    # Fail if the emitter changes its function header format.
+    # Function attributes precede the section and prefix used by backtraces.
+    # Helpers have no section. Reject incomplete or multiline headers.
     awk -v attr="sanitize_$sanitizer" '
         /^define / {
-            if (!sub(/ *[{]$/, " " attr " {")) exit 1
+            if (!/[{]$/) exit 1
+            if (!sub(/ section "/, " " attr "&")) sub(/ *[{]$/, " " attr " {")
             seen++
         }
         { print }

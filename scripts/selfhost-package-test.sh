@@ -119,6 +119,18 @@ grep -Fq 'missing starter files' "$tmp/log"
 mv "$tmp/missing" "$starter"
 scripts/selfhost-build.sh -o "$tmp/app" examples/selfhost_ir/main.kern
 "$tmp/app" | cmp - <(printf 'sum = 50\n')
+# Sanitizer runtimes are optional. Where available, check the packaged
+# script on real LLVM with both ordinary helpers and backtrace prefixes.
+for san in address thread; do
+    if clang -fsanitize="$san" -x c -o "$tmp/probe" - <<< 'int main(void) { return 0; }' 2>/dev/null &&
+        "$tmp/probe" 2>/dev/null; then
+        scripts/selfhost-build.sh -o "$tmp/app-$san" --sanitize="$san" examples/selfhost_ir/main.kern
+        "$tmp/app-$san" | cmp - <(printf 'sum = 50\n')
+        echo "Passed $san sanitizer build and run"
+    else
+        echo "Skipping unavailable $san sanitizer"
+    fi
+done
 for pass in cold warm; do
     KERN_NO_RUNTIME_CACHE='' bin/kern build --cache="$tmp/object cache" --tests \
         -o "$tmp/$pass" examples/testing/app.kern
