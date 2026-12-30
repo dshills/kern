@@ -44,10 +44,13 @@ union Flaw { NotGzip; Truncated; Corrupt; Checksum }
 
 // Code is a Huffman code as RFC 1951 orders one: how many codes there
 // are of each length, and the symbols in the order of their codes.
-struct Code { count: [16]u16; symbol: [288]u16 }
+// Short codes are also indexed by the next nine bits in stream order.
+// An entry holds the symbol above its four-bit length. Zero needs the
+// canonical decoder (a longer code or an unused prefix).
+struct Code { count: [16]u16; symbol: [288]u16; quick: [512]u16 }
 
 struct Tables {
-    crc: [256]u32
+    crc: [2048]u32
     len_base: [29]u16
     len_extra: [29]u8
     dist_base: [30]u16
@@ -65,8 +68,8 @@ func new_tables() -> Tables {
         dist_base: [1u16, 2u16, 3u16, 4u16, 5u16, 7u16, 9u16, 13u16, 17u16, 25u16, 33u16, 49u16, 65u16, 97u16, 129u16, 193u16, 257u16, 385u16, 513u16, 769u16, 1025u16, 1537u16, 2049u16, 3073u16, 4097u16, 6145u16, 8193u16, 12289u16, 16385u16, 24577u16],
         dist_extra: [0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 6u8, 7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8, 11u8, 11u8, 12u8, 12u8, 13u8, 13u8],
         order: [16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8, 10u8, 5u8, 11u8, 4u8, 12u8, 3u8, 13u8, 2u8, 14u8, 1u8, 15u8],
-        fixed_lit: Code { count: zero(), symbol: zero() },
-        fixed_dist: Code { count: zero(), symbol: zero() }
+        fixed_lit: zero(),
+        fixed_dist: zero(),
     }
     for n in 0usize..256usize {
         var v: u32 = u32(n)
@@ -74,6 +77,13 @@ func new_tables() -> Tables {
             if (v & 1u32) == 1u32 { v = 3988292384u32 ^ (v >> 1u32) } else { v = v >> 1u32 }
         }
         t.crc[n] = v
+    }
+    // Slice k is the contribution of a byte followed by k zero bytes.
+    for slice in 1usize..8usize {
+        for n in 0usize..256usize {
+            prior := t.crc[(slice - 1usize) * 256usize + n]
+            t.crc[slice * 256usize + n] = t.crc[usize(prior & 255u32)] ^ (prior >> 8u32)
+        }
     }
     // the fixed codes: lengths 8, 9, 7, 8 for the literals and lengths,
     // and 5 for every distance
@@ -93,8 +103,31 @@ func new_tables() -> Tables {
 budget { allocations 0 }
 func crc_of(t: view[Tables], data: view[]u8) -> u32 {
     var v: u32 = 4294967295u32
-    for b in data { v = t.crc[usize((v ^ u32(b)) & 255u32)] ^ (v >> 8u32) }
+    // Slicing by eight removes seven serial dependencies per word.
+    i := 0usize
+    while i + 8usize <= len(data) {
+        a := v ^ load_le[u32](data, i)
+        b := load_le[u32](data, i + 4usize)
+        lo := t.crc[1792usize + usize(a & 255u32)] ^ t.crc[1536usize + usize((a >> 8u32) & 255u32)]
+        mid := t.crc[1280usize + usize((a >> 16u32) & 255u32)] ^ t.crc[1024usize + usize(a >> 24u32)]
+        hi := t.crc[768usize + usize(b & 255u32)] ^ t.crc[512usize + usize((b >> 8u32) & 255u32)]
+        tail := t.crc[256usize + usize((b >> 16u32) & 255u32)] ^ t.crc[usize(b >> 24u32)]
+        v = lo ^ mid ^ hi ^ tail
+        i = i + 8usize
+    }
+    for b in data[i:len(data)] { v = t.crc[usize((v ^ u32(b)) & 255u32)] ^ (v >> 8u32) }
     return v ^ 4294967295u32
+}
+
+// Reverse the canonical code once, when constructing a table.
+func stream_code(code: u16, bits: usize) -> u16 {
+    x := code
+    y := 0u16
+    for k in 0usize..bits {
+        y = (y << 1u32) | (x & 1u16)
+        x = x >> 1u32
+    }
+    return y
 }
 
 // build makes the code that has the given length for each symbol (0 for
@@ -102,6 +135,7 @@ func crc_of(t: view[Tables], data: view[]u8) -> u32 {
 // positive number for one with codes to spare, and a negative one for
 // lengths that no code can have.
 func build(c: edit[Code], lens: view[]u8) -> i32 {
+    c.quick = zero()
     for i in 0usize..16usize { c.count[i] = 0u16 }
     for l in lens { c.count[usize(l)] = c.count[usize(l)] + 1u16 }
     if usize(c.count[0usize]) == len(lens) { return 0i32 }
@@ -119,6 +153,21 @@ func build(c: edit[Code], lens: view[]u8) -> i32 {
             offs[l] = offs[l] + 1u16
         }
     }
+    first := 0u16
+    at := 0usize
+    for bits in 1usize..10usize {
+        step := 1usize << u32(bits)
+        for j in 0u16..c.count[bits] {
+            idx := usize(stream_code(first + j, bits))
+            entry := (c.symbol[at] << 4u32) | u16(bits)
+            while idx < 512usize {
+                c.quick[idx] = entry
+                idx = idx + step
+            }
+            at = at + 1usize
+        }
+        first = (first + c.count[bits]) * 2u16
+    }
     return left
 }
 
@@ -128,10 +177,22 @@ func build(c: edit[Code], lens: view[]u8) -> i32 {
 struct Bits { at: usize; acc: u64; n: u32 }
 
 impl Bits {
-    // take is the next count bits (16 at most) as a number, the first
+    // Called only with fewer than 16 buffered bits. The trailer may be
+    // prefetched here. gunzip subtracts unread whole bytes at member end.
+    budget { allocations 0 }
+    func refill(edit self, data: view[]u8) {
+        if self.at + 4usize <= len(data) {
+            self.acc = self.acc | (u64(load_le[u32](data, self.at)) << self.n)
+            self.n = self.n + 32u32
+            self.at = self.at + 4usize
+        }
+    }
+
+    // take_bits returns the next count bits (16 at most) as a number, the first
     // bit read its lowest.
     budget { allocations 0 }
     func take_bits(edit self, data: view[]u8, count: u32) -> Result[u32, Flaw] {
+        if self.n < count { self.refill(data) }
         while self.n < count {
             if self.at >= len(data) { return Err(Truncated) }
             self.acc = self.acc | (u64(data[self.at]) << self.n)
@@ -144,9 +205,19 @@ impl Bits {
         return Ok(v)
     }
 
-    // decode reads one symbol of a code, a bit at a time.
+    // Decode a short code in one lookup. At EOF even one bit may suffice.
     budget { allocations 0 }
     func decode(edit self, data: view[]u8, c: view[Code]) -> Result[u32, Flaw] {
+        if self.n < 9u32 { self.refill(data) }
+        if self.n >= 9u32 {
+            entry := c.quick[usize(self.acc & 511u64)]
+            if entry != 0u16 {
+                bits := u32(entry & 15u16)
+                self.acc = self.acc >> bits
+                self.n = self.n - bits
+                return Ok(u32(entry >> 4u32))
+            }
+        }
         var code: i32 = 0i32
         var first: i32 = 0i32
         var index: i32 = 0i32
@@ -172,14 +243,47 @@ impl Bits {
 
 // ---- restoring ----
 
-// coded restores one block of literals and repeats with the two codes.
-func coded(r: edit[Bits], data: view[]u8, t: view[Tables], lit: view[Code], dist: view[Code], restored: edit[Vec[u8]]) -> Result[(), Flaw] {
+// Copy forward, so the source can include bytes of the repeat itself.
+// For a short distance, first produce enough bytes to read a full word
+// at a multiple of that distance. The pattern is periodic at either stride.
+budget { allocations 0 }
+func repeat_bytes(buf: edit[]u8, start: usize, distance: usize, n: usize) {
+    pos := start
+    end := pos + n
+    stride := distance
+    while stride < 8usize && pos < end {
+        buf[pos] = buf[pos - distance]
+        pos = pos + 1usize
+        if pos - start == stride { stride = stride + distance }
+    }
+    while pos + 8usize <= end {
+        word := load_le[u64](buf, pos - stride)
+        store_le[u64](buf, pos, word)
+        pos = pos + 8usize
+    }
+    while pos < end {
+        buf[pos] = buf[pos - distance]
+        pos = pos + 1usize
+    }
+}
+
+// Grow in batches rather than reserving and zeroing each repeat. Only
+// bytes below pos are valid history, and only within the current member.
+func coded(r: edit[Bits], data: view[]u8, t: view[Tables], lit: view[Code], dist: view[Code], restored: edit[Vec[u8]], member: usize, start: usize) -> Result[usize, Flaw] {
+    pos := start
     while true {
         sym := r.decode(data, lit)?
+        if sym == 256u32 { break }
+        // A single DEFLATE token produces at most 258 bytes.
+        if restored.len() - pos < 258usize {
+            need := pos + 32768usize
+            if pos == member { need = pos + 512usize }
+            if need > restored.capacity() { restored.grow_to(need) }
+            restored.resize(need, 0u8)
+        }
         if sym < 256u32 {
-            restored.push(truncate[u8](sym))
-        } else if sym == 256u32 {
-            return Ok(())
+            with dst := restored.at(pos) { dst = truncate[u8](sym) }
+            pos = pos + 1usize
         } else {
             li := usize(sym - 257u32)
             if li >= 29usize { return Err(Corrupt) }
@@ -187,17 +291,12 @@ func coded(r: edit[Bits], data: view[]u8, t: view[Tables], lit: view[Code], dist
             di := usize(r.decode(data, dist)?)
             if di >= 30usize { return Err(Corrupt) }
             d := usize(t.dist_base[di]) + usize(r.take_bits(data, u32(t.dist_extra[di]))?)
-            // a repeat reaches back into what is restored, and may run
-            // into the bytes it is itself adding
-            if d > restored.len() { return Err(Corrupt) }
-            from := restored.len() - d
-            for k in 0usize..n {
-                b := restored.get(from + k)
-                restored.push(b)
-            }
+            if d > pos - member { return Err(Corrupt) }
+            repeat_bytes(restored.as_edit(), pos, d, n)
+            pos = pos + n
         }
     }
-    return Ok(())
+    return Ok(pos)
 }
 
 // carried reads the two codes a block carries in front of its data.
@@ -208,8 +307,8 @@ func carried(r: edit[Bits], data: view[]u8, t: view[Tables], lit: edit[Code], di
     if nlit > 286usize || ndist > 30usize { return Err(Corrupt) }
     var lens: [320]u8 = zero()
     for i in 0usize..ncode { lens[usize(t.order[i])] = truncate[u8](r.take_bits(data, 3u32)?) }
-    var meta: Code = Code { count: zero(), symbol: zero() }
-    if build(meta, lens[0usize : 19usize]) != 0i32 { return Err(Corrupt) }
+    var meta: Code = zero()
+    if build(meta, lens[0usize:19usize]) != 0i32 { return Err(Corrupt) }
     for i in 0usize..19usize { lens[i] = 0u8 }
     var i: usize = 0usize
     while i < nlit + ndist {
@@ -236,9 +335,9 @@ func carried(r: edit[Bits], data: view[]u8, t: view[Tables], lit: edit[Code], di
     }
     if lens[256usize] == 0u8 { return Err(Corrupt) }
     // a code may have codes to spare only when it is a single code
-    left := build(lit, lens[0usize : nlit])
+    left := build(lit, lens[0usize:nlit])
     if left < 0i32 || (left > 0i32 && nlit - usize(lit.count[0usize]) != 1usize) { return Err(Corrupt) }
-    left2 := build(dist, lens[nlit : nlit + ndist])
+    left2 := build(dist, lens[nlit:nlit + ndist])
     if left2 < 0i32 || (left2 > 0i32 && ndist - usize(dist.count[0usize]) != 1usize) { return Err(Corrupt) }
     return Ok(())
 }
@@ -246,6 +345,8 @@ func carried(r: edit[Bits], data: view[]u8, t: view[Tables], lit: edit[Code], di
 // inflate restores a DEFLATE stream that begins at r, appending to
 // restored, and leaves r after the stream's last byte.
 func inflate(r: edit[Bits], data: view[]u8, t: view[Tables], restored: edit[Vec[u8]]) -> Result[(), Flaw] {
+    member := restored.len()
+    pos := member
     var last: bool = false
     while !last {
         last = r.take_bits(data, 1u32)? == 1u32
@@ -255,19 +356,28 @@ func inflate(r: edit[Bits], data: view[]u8, t: view[Tables], restored: edit[Vec[
             n := usize(r.take_bits(data, 16u32)?)
             check := usize(r.take_bits(data, 16u32)?)
             if n != (check ^ 65535usize) { return Err(Corrupt) }
-            for k in 0usize..n { restored.push(truncate[u8](r.take_bits(data, 8u32)?)) }
+            // A stored block is byte aligned, including any read-ahead.
+            start := r.at - usize(r.n / 8u32)
+            if n > len(data) - start { return Err(Truncated) }
+            restored.resize(pos, 0u8)
+            restored.extend(data[start:start + n])
+            pos = pos + n
+            r.at = start + n
+            r.acc = 0u64
+            r.n = 0u32
         } else if kind == 1u32 {
-            coded(r, data, t, t.fixed_lit, t.fixed_dist, restored)?
+            pos = coded(r, data, t, t.fixed_lit, t.fixed_dist, restored, member, pos)?
         } else if kind == 2u32 {
-            var lit: Code = Code { count: zero(), symbol: zero() }
-            var dist: Code = Code { count: zero(), symbol: zero() }
+            var lit: Code = zero()
+            var dist: Code = zero()
             carried(r, data, t, lit, dist)?
-            coded(r, data, t, lit, dist, restored)?
+            pos = coded(r, data, t, lit, dist, restored, member, pos)?
         } else {
             return Err(Corrupt)
         }
     }
     r.skip_to_byte()
+    restored.resize(pos, 0u8)
     return Ok(())
 }
 
@@ -303,7 +413,7 @@ func gunzip(data: view[]u8, t: view[Tables], restored: edit[Vec[u8]]) -> Result[
         // the header's own checksum: the low half of its CRC
         if (flags & 2u8) != 0u8 {
             if at + 2usize > len(data) { return Err(Truncated) }
-            if (crc_of(t, data[member : at]) & 65535u32) != u32(load_le[u16](data, at)) { return Err(Checksum) }
+            if (crc_of(t, data[member:at]) & 65535u32) != u32(load_le[u16](data, at)) { return Err(Checksum) }
             at = at + 2usize
         }
         if at > len(data) { return Err(Truncated) }
@@ -314,7 +424,7 @@ func gunzip(data: view[]u8, t: view[Tables], restored: edit[Vec[u8]]) -> Result[
         at = r.at - usize(r.n / 8u32)
         if at + 8usize > len(data) { return Err(Truncated) }
         with made := restored.as_view() {
-            if crc_of(t, made[start : len(made)]) != le32(data, at) { return Err(Checksum) }
+            if crc_of(t, made[start:len(made)]) != le32(data, at) { return Err(Checksum) }
             if truncate[u32](len(made) - start) != le32(data, at + 4usize) { return Err(Checksum) }
         }
         at = at + 8usize
@@ -337,15 +447,9 @@ impl Packer {
             self.n = self.n - 8u32
         }
     }
-    // put_code writes a Huffman code, whose first bit is its highest.
+    // codes_for already placed the bits in stream order.
     func put_code(edit self, code: u16, bits: u8) {
-        var rev: u32 = 0u32
-        var c: u32 = u32(code)
-        for k in 0u8..bits {
-            rev = (rev * 2u32) | (c & 1u32)
-            c = c >> 1u32
-        }
-        self.put(rev, u32(bits))
+        self.put(u32(code), u32(bits))
     }
     func finish_byte(edit self) {
         if self.n > 0u32 {
@@ -461,7 +565,7 @@ func codes_for(lens: view[]u8, codes: edit[]u16) {
     for s in 0usize..len(lens) {
         l := usize(lens[s])
         if l != 0usize {
-            codes[s] = next[l]
+            codes[s] = stream_code(next[l], l)
             next[l] = next[l] + 1u16
         }
     }
@@ -484,6 +588,11 @@ func hash3(data: view[]u8, i: usize) -> usize {
 budget { allocations 0 }
 func same_run(data: view[]u8, a: usize, b: usize, most: usize) -> usize {
     var n: usize = 0usize
+    while n + 8usize <= most {
+        different := load_le[u64](data, a + n) ^ load_le[u64](data, b + n)
+        if different != 0u64 { return n + usize(count_trailing_zeros(different) >> 3u32) }
+        n = n + 8usize
+    }
     while n < most && data[a + n] == data[b + n] { n = n + 1usize }
     return n
 }
@@ -516,11 +625,15 @@ impl Finder {
         while cand != 0u32 && tries < 24u32 {
             p := usize(cand - 1u32)
             if i - p > 32768usize { break }
-            n := same_run(data, p, i, most)
-            if n > best {
-                best = n
-                best_dist = i - p
-                if n == most { break }
+            // A mismatch just past the best length cannot improve it.
+            // Keep the earlier (nearer) candidate when lengths tie.
+            if data[p + best] == data[i + best] {
+                n := same_run(data, p, i, most)
+                if n > best {
+                    best = n
+                    best_dist = i - p
+                    if n == most { break }
+                }
             }
             cand = self.prev.get(p % 32768usize)
             tries = tries + 1u32
@@ -536,15 +649,22 @@ struct Block { tok_from: usize; tok_to: usize; in_from: usize; in_to: usize }
 // Shape counts what a compression wrote.
 struct Shape { stored: u64; coded: u64 }
 
-func len_symbol(t: view[Tables], n: usize) -> usize {
-    var s: usize = 28usize
-    while usize(t.len_base[s]) > n { s = s - 1usize }
-    return s
+// In each doubling interval DEFLATE uses four length symbols and
+// two distance symbols. The high bits pick the symbol. The low bits
+// are its extra payload. Length 258 has a dedicated final symbol.
+func len_symbol(n: usize) -> usize {
+    if n == 258usize { return 28usize }
+    v := n - 3usize
+    if v < 8usize { return v }
+    shift := 29u32 - count_leading_zeros(u32(v))
+    return 4usize * usize(shift) + (v >> shift)
 }
-func dist_symbol(t: view[Tables], d: usize) -> usize {
-    var s: usize = 29usize
-    while usize(t.dist_base[s]) > d { s = s - 1usize }
-    return s
+
+func dist_symbol(d: usize) -> usize {
+    v := d - 1usize
+    if v < 4usize { return v }
+    shift := 30u32 - count_leading_zeros(u32(v))
+    return 2usize * usize(shift) + (v >> shift)
 }
 
 // write_block writes one block: with codes made for it, or stored when
@@ -559,8 +679,8 @@ func write_block(w: edit[Packer], data: view[]u8, toks: view[]u32, b: Block, las
         if (tok & repeat_bit) == 0u32 {
             lit_n[usize(tok)] = lit_n[usize(tok)] + 1u32
         } else {
-            ls := len_symbol(t, usize((tok >> 15u32) & 255u32) + 3usize)
-            ds := dist_symbol(t, usize(tok & 32767u32) + 1usize)
+            ls := len_symbol(usize((tok >> 15u32) & 255u32) + 3usize)
+            ds := dist_symbol(usize(tok & 32767u32) + 1usize)
             lit_n[257usize + ls] = lit_n[257usize + ls] + 1u32
             dist_n[ds] = dist_n[ds] + 1u32
             extra = extra + u64(t.len_extra[ls]) + u64(t.dist_extra[ds])
@@ -597,7 +717,7 @@ func write_block(w: edit[Packer], data: view[]u8, toks: view[]u32, b: Block, las
         w.finish_byte()
         w.put(u32(raw), 16u32)
         w.put(u32(raw) ^ 65535u32, 16u32)
-        w.bytes.extend(data[b.in_from : b.in_to])
+        w.bytes.extend(data[b.in_from:b.in_to])
         shape.stored = shape.stored + 1u64
         return
     }
@@ -622,8 +742,8 @@ func write_block(w: edit[Packer], data: view[]u8, toks: view[]u32, b: Block, las
         } else {
             n := usize((tok >> 15u32) & 255u32) + 3usize
             d := usize(tok & 32767u32) + 1usize
-            ls := len_symbol(t, n)
-            ds := dist_symbol(t, d)
+            ls := len_symbol(n)
+            ds := dist_symbol(d)
             w.put_code(lit_code[257usize + ls], lit_len[257usize + ls])
             w.put(u32(n - usize(t.len_base[ls])), u32(t.len_extra[ls]))
             w.put_code(dist_code[ds], dist_len[ds])
@@ -675,7 +795,7 @@ func deflate(data: view[]u8, t: view[Tables], w: edit[Packer], shape: edit[Shape
 // gzip writes data as a gzip file: no name, no time.
 func gzip(data: view[]u8, t: view[Tables], shape: edit[Shape]) -> Vec[u8] {
     var w: Packer = Packer { bytes: Vec[u8].new(), acc: 0u64, n: 0u32 }
-    w.bytes.extend("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff")
+    w.bytes.extend("\x1f\x8b\x08\0\0\0\0\0\0\xff")
     deflate(data, t, w, shape)
     w.put_le32(crc_of(t, data))
     w.put_le32(truncate[u32](len(data)))
@@ -730,7 +850,7 @@ func refused(label: view[]u8, data: view[]u8, t: view[Tables]) {
 
 // What `printf 'hello, hello, hello, hello, kern\n' | gzip -9n` writes:
 // one block, coded with the format's fixed codes.
-const theirs: view[]u8 = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\xcb\x48\xcd\xc9\xc9\xd7\x51\xc8\xc0\x46\x65\xa7\x16\xe5\x71\x01\x00\x43\x05\xb2\xef\x21\x00\x00\x00"
+const theirs: view[]u8 = "\x1f\x8b\x08\0\0\0\0\0\x02\x03\xcbH\xcd\xc9\xc9\xd7Q\xc8\xc0Fe\xa7\x16\xe5q\x01\0C\x05\xb2\xef!\0\0\0"
 
 const verse: view[]u8 = "A value has one owner, and the owner is a name.\nA name goes out of scope, and the value is destroyed.\nA value may be moved, and the name it left is dead.\nA value may be viewed by any number at once,\nor edited by one, and never both.\nAn access does not escape the call it was made for.\n"
 
@@ -782,8 +902,8 @@ func demo() -> i32 {
     refused("an empty file", "", t)
     refused("a file of text", verse, t)
     with g := good.as_view() {
-        refused("the first half of a file", g[0usize : len(g) / 2usize], t)
-        refused("a file without its last byte", g[0usize : len(g) - 1usize], t)
+        refused("the first half of a file", g[0usize:len(g) / 2usize], t)
+        refused("a file without its last byte", g[0usize:len(g) - 1usize], t)
     }
     damaged := good.clone()
     with d := damaged.at(damaged.len() / 2usize) { d = d ^ 255u8 }
@@ -890,7 +1010,7 @@ func main() -> i32 {
                                     if !str.ends_with(path, ".gz") {
                                         status = fail("the name does not end in .gz: ", path)
                                     } else {
-                                        match io.write_file(path[0usize : len(path) - 3usize], restored.as_view()) {
+                                        match io.write_file(path[0usize:len(path) - 3usize], restored.as_view()) {
                                             Ok(w) => { }
                                             Err(e) => { status = fail("cannot write the file restored from ", path) }
                                         }

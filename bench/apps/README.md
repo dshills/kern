@@ -48,6 +48,29 @@ line offsets in place. Numeric sorts and deeply nested partitions retain
 heap sort. Run `python3 bench/apps/compare.py ksort` to reproduce or
 `python3 bench/apps/check_sort.py dist/ksort` to check a built executable.
 
+## Gzip study
+
+[kzip measurements](kzip-m4-pro.json) use the same three-way timing
+procedure as the sorting study. The driver verifies each decompression
+against system gzip. For compression it inflates every result after timing
+and checks that both Kern builds produced byte-identical archives.
+
+| Input and operation | Previous kzip | Updated kzip | gzip |
+| --- | ---: | ---: | ---: |
+| Log, decompress | 14.75 | 8.70 | 4.13 |
+| Log, compress | 36.91 | 16.82 | 17.26 |
+| Random bytes, decompress | 8.53 | 4.55 | 3.09 |
+| Random bytes, compress | 23.31 | 20.84 | 17.95 |
+| Repeated text, decompress | 13.69 | 7.15 | 4.41 |
+| Repeated text, compress | 17.02 | 12.45 | 11.98 |
+
+Archive sizes vary by encoder. The 3,188,805-byte log compressed to 389,712
+bytes with kzip and 392,955 with gzip. Three million bytes of repeated
+`abc` compressed to 7,035 bytes with kzip and 2,944 with gzip.
+Run `python3 bench/apps/compare.py kzip` to reproduce. Use
+`python3 bench/apps/check_zip.py dist/kzip` to check a built executable
+against zlib streams, overlapping copies, concatenated members and bad data.
+
 ## Reproduce
 
 From the repository root with Python 3, Go, Clang and the listed tools on
