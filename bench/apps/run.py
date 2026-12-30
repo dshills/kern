@@ -33,8 +33,9 @@ def measure(work):
     (work / "records").write_text(json.dumps(rows, separators=(",", ":")))
     query = ".[] | select(.ok == false) | .id"
     awk = "{ total += $2 } END { print total }"
+    search = ["-j1", "-n", "-H", "timeout", "log"]
     suites = [
-        ("ksearch", "log", ["-j", "1", "timeout", "log"], ["rg", "-j1", "-n", "-H", "timeout", "log"]),
+        ("krg", "log", search, ["rg", *search]),
         ("kawk", "log", [awk, "log"], ["awk", awk, "log"]),
         ("kq", "records", ["-c", query, "records"], ["jq", "-c", query, "records"]),
         ("ksort", "log", ["log"], ["sort", "log"]),
@@ -46,8 +47,11 @@ def measure(work):
         result["cpu"] = run("sysctl", "-n", "machdep.cpu.brand_string")
     result["tools"]["clang"] = run("clang", "--version").splitlines()[0]
     for name, corpus, args, rival in suites:
-        run(kern, "build", "--opt=release", "-o", work / name,
-            f"examples/{name}/{name}.kern")
+        build = [kern, "build", "--opt=release", "-o", work / name]
+        if name == "krg":
+            run(*build, cwd=ROOT / "tools/krg")
+        else:
+            run(*build, f"examples/{name}/{name}.kern")
         tool = shutil.which(rival[0])
         if not tool:
             raise RuntimeError(f"Install {rival[0]} first")

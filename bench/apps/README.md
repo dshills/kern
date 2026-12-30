@@ -7,11 +7,11 @@ agree on an incorrect answer. This checks the selected tasks only.
 
 | Task | Kern median | Other program | Median |
 | --- | ---: | --- | ---: |
-| Sum column two across 100,000 rows | [kawk](../../examples/kawk/) 10.42 ms | awk | 53.84 ms |
-| Select IDs from 50,000 JSON records | [kq](../../examples/kq/) 8.31 ms | jq | 34.08 ms |
-| Find timeout lines, one worker | [ksearch](../../examples/ksearch/) 12.11 ms | ripgrep | 4.32 ms |
-| Sort 100,000 lines bytewise | [ksort](../../examples/ksort/) 36.05 ms | sort | 17.03 ms |
-| Inflate a 392,955-byte gzip stream | [kzip](../../examples/kzip/) 15.16 ms | gzip | 3.79 ms |
+| Sum column two across 100,000 rows | [kawk](../../examples/kawk/) 10.87 ms | awk | 55.39 ms |
+| Select IDs from 50,000 JSON records | [kq](../../examples/kq/) 9.03 ms | jq | 35.34 ms |
+| Print 885 numbered timeout lines, one worker | [krg](../../tools/krg/) 4.05 ms | ripgrep | 4.80 ms |
+| Sort 100,000 lines bytewise | [ksort](../../examples/ksort/) 38.11 ms | sort | 18.36 ms |
+| Inflate a 392,955-byte gzip stream | [kzip](../../examples/kzip/) 15.13 ms | gzip | 3.67 ms |
 
 [All commands, samples, input sizes and stdout digests](m4-pro.json).
 Local Apple M4 Pro, macOS arm64, Darwin 27.2.0, Clang 23.1.8, ripgrep
@@ -20,6 +20,11 @@ Local Apple M4 Pro, macOS arm64, Darwin 27.2.0, Clang 23.1.8, ripgrep
 benchmark driver was under development in the same working tree.
 These exploratory samples were taken on a working machine without load
 isolation. They do not establish a general language ranking.
+
+Both search tools ran with `-j1 -n -H timeout log` on 100,000 rows.
+The [12-workload search study](krg.md) also covers missing matches,
+case folding, regular expressions and recursive searches. Its 21-round
+timings come from a separate run with three executables.
 
 ## Reproduce
 

@@ -12,6 +12,7 @@
 <p align="center">
   <a href="#try-kern">Quick start</a> ·
   <a href="docs/ai-coding.md">Coding with AI</a> ·
+  <a href="#built-with-kern">Built with Kern</a> ·
   <a href="https://kernlang.org/orbital.html">Orbital demo</a> ·
   <a href="https://kernlang.org/metropolis.html">Metropolis demo</a> ·
   <a href="examples/README.md">Examples</a> ·
@@ -158,6 +159,62 @@ the repair.
 - [Generate and shrink failing inputs](docs/dev.md#property-tests), then save the smallest case Kern found for future runs.
 - [Set an absolute budget](docs/cost-gate.md#how-it-differs-from-a-budget) on a function, as the [gzip codec](examples/kzip/kzip.kern) does with `budget { allocations 0 }`.
 
+## Built with Kern
+
+**[Insert the ninth key](https://kernlang.org/#kdb)** into a B+ tree. Eight
+records fit on a 4,096-byte page. The ninth needs 494 bytes and only 124
+remain. Step through the split, then select a leaf to see how its keys
+are laid out on disk. Page 4 comes before page 3 in key order.
+
+[![kdb at eight, nine and twenty records. Page 2 becomes the root of two leaves, then four.](docs/images/kdb-split.svg)](https://kernlang.org/#kdb)
+
+The website builds six native executables and checks their results.
+Each interactive replay pairs a small experiment with the Kern source
+and the compiler’s report on allocation sites and bounds checks.
+
+| Interactive demo | Try this | Kern source |
+| --- | --- | --- |
+| [kdb · Storage](https://kernlang.org/#kdb) | Follow 20 writes and inspect page space after each split. | [B+ tree](examples/kdb/kdb.kern) |
+| [krg · Search](https://kernlang.org/#krg) | Compare 12 workloads with Rust’s ripgrep. Switch patterns, worker counts and individual rounds. | [Scanner](tools/krg/literal.kern) · [Search study](bench/apps/krg.md) |
+| [klisp · Garbage collection](https://kernlang.org/#klisp) | Close a list into a ring. Drop its last external reference and count the surviving cells. | [Mark and sweep](examples/klisp/lisp/heap.kern) |
+| [kawk · Interpreter](https://kernlang.org/#kawk) | Filter or sum records and compare stdout with the system `awk` after each row. | [Record reader](examples/kawk/lang/io.kern) · [556 reference cases](examples/kawk/corpus/README.md) |
+| [kzip · Compression](https://kernlang.org/#kzip) | Swap repeated text for random bytes. Flip a checksum bit and see how both `kzip` and `gzip` respond. | [DEFLATE and gzip](examples/kzip/kzip.kern) |
+| [kvm · Bytecode](https://kernlang.org/#kvm) | Step through `6 + 4 * 3`. Add parentheses to get 30 instead of 18 and see which instruction moves. | [Compiler and stack VM](examples/kvm/kvm.kern) |
+
+**How fast are the native tools?** In a [separate M4 Pro study](#real-applications),
+`krg` printed 885 numbered matches in **4.05 ms** against **4.80 ms** for
+ripgrep. `kawk` summed 100,000 rows in **10.87 ms** against **55.39 ms** for macOS
+`awk`. On a 392,955-byte gzip stream, `gzip` decompressed in **3.67 ms**
+against **15.13 ms** for `kzip`. Each pair produced identical output.
+These medians cover ten runs including process startup and output hashing.
+
+<details>
+<summary>Run the six native programs locally</summary>
+
+From the repository root with Kern and Clang on your path, build the
+examples in a temporary directory. Search the Kern implementation with
+`krg`, then run the other five tools without arguments for their built-in demos.
+
+```sh
+work=$(mktemp -d)
+(cd tools/krg && kern build --opt=release -o "$work/krg")
+"$work/krg" -n -t kern '^func (scan|visit)' tools/krg
+for app in kdb klisp kawk kzip kvm; do
+  kern build --opt=release -o "$work/$app" "examples/$app/$app.kern" &&
+    (cd "$work" && "./$app")
+done
+```
+
+Compare the instructions with the result on your own machine.
+
+```sh
+printf 'print((6 + 4) * 3)\n' > "$work/math"
+"$work/kvm" dis "$work/math"
+"$work/kvm" run "$work/math"
+```
+
+</details>
+
 ## Build something you can see
 
 ### Orbital
@@ -218,7 +275,6 @@ a small render in the terminal.
 | --- | --- |
 | [Kinetic knot](examples/web-graphics/README.md) | Orbit a sculpture and lift one of 1,024 pins. Kern handles interaction in wasm32. Three.js renders through WebGPU or WebGL 2. |
 | [Packet parser](examples/wasm64/README.md) | Pass nine bytes from JavaScript into the same Kern parser on wasm32 and wasm64. |
-| [AWK in Kern](examples/kawk/corpus/README.md) | Compare an interpreter against 556 recorded AWK cases. |
 | [Kern compiling Kern](docs/self-hosting.md) | Rebuild a hosted compiler, compare two generations and use it to inspect its own code. |
 | [Bare metal](docs/freestanding-porting.md) | Bring up a freestanding image on QEMU's AArch64 `virt` or x86-64 `q35` board. |
 
@@ -333,8 +389,8 @@ missed. Hash table and arena AST were inconclusive.
 ### Real applications
 
 How long does it take to filter 50,000 JSON records or sort 100,000 lines?
-On an M4 Pro, the Kern implementations led on the AWK and JSON tasks.
-The comparison tools led on search, sorting and decompression. Every run
+On an M4 Pro, the Kern implementations led on log search, AWK and JSON.
+The comparison tools led on sorting and decompression. Every run
 produced identical stdout within its pair.
 
 <details>
@@ -342,11 +398,11 @@ produced identical stdout within its pair.
 
 | Task | Kern | Comparison |
 | --- | ---: | ---: |
-| Sum a column | kawk 10.42 ms | awk 53.84 ms |
-| Filter JSON | kq 8.31 ms | jq 34.08 ms |
-| Search a log | ksearch 12.11 ms | ripgrep 4.32 ms |
-| Sort lines | ksort 36.05 ms | sort 17.03 ms |
-| Decompress gzip | kzip 15.16 ms | gzip 3.79 ms |
+| Sum a column | kawk 10.87 ms | awk 55.39 ms |
+| Filter JSON | kq 9.03 ms | jq 35.34 ms |
+| Print timeout lines | krg 4.05 ms | ripgrep 4.80 ms |
+| Sort lines | ksort 38.11 ms | sort 18.36 ms |
+| Decompress gzip | kzip 15.13 ms | gzip 3.67 ms |
 
 </details>
 
@@ -354,6 +410,43 @@ produced identical stdout within its pair.
 [Raw samples](bench/apps/m4-pro.json) ·
 [Explore a finite model](docs/stateful-testing.md#explore-every-reachable-state) ·
 [Test with a virtual clock](docs/stdlib.md#deterministic-time-in-tests)
+
+### krg and ripgrep
+
+[**Explore all 12 searches**](https://kernlang.org/#krg) ·
+[Reproduce the study](bench/apps/krg.md) ·
+[Raw samples](bench/apps/krg-phases/5-three-way.json)
+
+The pattern changes the result. In a separate 21-round M4 Pro study,
+`krg` matched a full-line regex on all 100,000 rows in **7.39 ms**,
+down from **24.09 ms** before Kern’s [anchored regex optimization](std/regex.kern).
+Rust’s `rg` took **10.09 ms**. For a sparse regex on 1.6 million rows,
+`rg` led at **9.89 ms** against **12.01 ms** for `krg`.
+
+<details>
+<summary>Search medians in milliseconds · 21 rounds, lower is better</summary>
+
+| Workload | Previous krg | krg | rg 16.0.0 |
+| --- | ---: | ---: | ---: |
+| Print numbered matches | 4.11 | 4.08 | 4.71 |
+| Rare literal | 10.07 | 10.17 | 9.28 |
+| Missing literal | 9.55 | 9.74 | 9.12 |
+| Common literal | 36.54 | 36.71 | 35.96 |
+| Ignore ASCII case | 11.11 | 11.05 | 13.34 |
+| Sparse regex | 11.91 | 12.01 | 9.89 |
+| Full-line regex | 24.09 | 7.39 | 10.09 |
+| List files | 14.22 | 14.23 | 14.23 |
+| Source literal, 1 worker | 49.29 | 47.14 | 38.06 |
+| Source literal, 8 workers | 27.57 | 25.52 | 28.18 |
+| Source regex, 1 worker | 48.58 | 47.73 | 38.80 |
+| Source regex, 8 workers | 25.48 | 27.32 | 28.81 |
+
+The harness rotated launch order after two warmups. Times include startup
+and stdout capture. It checked output and exit status after timing, sorting
+recursive output by line. Count queries compare counts only. Small gaps
+can reflect host load.
+
+</details>
 
 ### Kern and Rattle on Linux
 
