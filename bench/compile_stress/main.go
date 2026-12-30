@@ -1,6 +1,6 @@
 // Command compile_stress generates an equivalent, intentionally
-// compile-heavy program in C, C++, Rust, Go, and Kern, compiles each in
-// debug and release modes (cold cache), verifies every binary produces the
+// compile-heavy program in C, C++, Rust, Go, Kern, Blood and Rattle,
+// compiles each in debug and release modes, verifies the last binary of each row produces the
 // exact same runtime checksum, and reports compile time, peak compiler RSS,
 // binary size, and compilation throughput.
 //
@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dshills/kern/bench/internal/rattle"
 	"github.com/dshills/kern/compiler/backend/llvm"
 	"github.com/dshills/kern/compiler/backend/native"
 	"github.com/dshills/kern/compiler/check"
@@ -73,7 +74,7 @@ type measurement struct {
 
 func main() {
 	scale := flag.Int("scale", 1, "program complexity multiplier (1=default ~9k LOC + 256 generic pairs, 2=heavy, 3=extreme)")
-	runs := flag.Int("runs", 3, "cold-cache compile runs per language/mode")
+	runs := flag.Int("runs", 3, "application builds per language/mode")
 	langsFlag := flag.String("langs", "c,cpp,rust,go,kern,blood,rattle", "comma-separated languages to benchmark")
 	outPath := flag.String("out", "", "optional path to write markdown report")
 	keepDir := flag.String("keep", "", "optional directory to keep generated source files")
@@ -155,7 +156,7 @@ func main() {
 	}
 
 	bloodBin := findBloodBin()
-	rattleBin, rattleArgs, rattleSkip := findRattleToolchain()
+	rattleBin, rattleArgs, rattleSkip := rattle.Find()
 
 	// Build kern compiler driver once (outside timed compilation).
 	kernBin := ""
@@ -348,12 +349,12 @@ func main() {
 			fmt.Printf("  %-5s skipped (%s)\n", "rattle", rattleSkip)
 		} else {
 			src := sources["rattle"]
-			benchOne("rattle", "release", func(_ int, outBin string) (*exec.Cmd, string) {
-				args := []string{"build", "--unproved", "--crate-name", "stress", "--output", outBin}
-				args = append(args, rattleArgs...)
-				args = append(args, "stress="+src+",core,std")
-				return exec.Command(rattleBin, args...), ""
-			})
+			for _, mode := range []string{"debug", "release"} {
+				benchOne("rattle", mode, func(_ int, outBin string) (*exec.Cmd, string) {
+					args := rattle.BuildArgs("stress", src, outBin, rattleArgs, mode == "release")
+					return exec.Command(rattleBin, args...), ""
+				})
+			}
 		}
 	}
 
@@ -367,22 +368,8 @@ func main() {
 		}
 	}
 
-	// Verify every executed binary produced the exact same checksum!
-	expectedChecksum := ""
-	mismatch := false
-	for _, r := range results {
-		if r.err != "" || r.checksum == "" {
-			continue
-		}
-		if expectedChecksum == "" {
-			expectedChecksum = r.checksum
-		} else if r.checksum != expectedChecksum {
-			fmt.Fprintf(os.Stderr, "CHECKSUM MISMATCH: %s/%s got %q, want %q\n", r.lang, r.mode, r.checksum, expectedChecksum)
-			mismatch = true
-		}
-	}
-
-	report := renderReport(spec, *scale, *runs, versions, results, kernPhases, expectedChecksum, mismatch)
+	checksum, err := verifyResults(results)
+	report := renderReport(spec, *scale, *runs, versions, results, kernPhases, checksum)
 	fmt.Println()
 	fmt.Print(report)
 
@@ -397,9 +384,34 @@ func main() {
 		}
 		fmt.Printf("\nWrote report to %s\n", fullOut)
 	}
-	if mismatch {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// A failed build must not turn a partial comparison into a verified one.
+func verifyResults(results []measurement) (string, error) {
+	var expected string
+	for _, r := range results {
+		if r.err != "" {
+			return "", fmt.Errorf("%s/%s failed: %s", r.lang, r.mode, r.err)
+		}
+		if r.mode == "check" {
+			continue
+		}
+		if r.checksum == "" {
+			return "", fmt.Errorf("%s/%s produced no checksum", r.lang, r.mode)
+		}
+		if expected != "" && r.checksum != expected {
+			return "", fmt.Errorf("CHECKSUM MISMATCH: %s/%s got %q, want %q", r.lang, r.mode, r.checksum, expected)
+		}
+		expected = r.checksum
+	}
+	if expected == "" {
+		return "", fmt.Errorf("no binaries were measured")
+	}
+	return expected, nil
 }
 
 type kernPhaseProfile struct {
@@ -446,15 +458,17 @@ func profileKernPhases(name string, srcBytes []byte, optLevel, outBin string) ke
 	return p
 }
 
-func renderReport(spec cfgSpec, scale, runs int, versions map[string]string, results []measurement, kernPhases []kernPhaseProfile, checksum string, mismatch bool) string {
+func renderReport(spec cfgSpec, scale, runs int, versions map[string]string, results []measurement, kernPhases []kernPhaseProfile, checksum string) string {
 	var b strings.Builder
 	b.WriteString("# Compile-Speed Stress Benchmark\n\n")
 	fmt.Fprintf(&b, "- **Host**: `%s/%s` (%d CPUs)\n", runtime.GOOS, runtime.GOARCH, runtime.NumCPU())
 	fmt.Fprintf(&b, "- **Workload (`scale=%d`)**: %d generic/specialized type pairs (`%d×%d`), %d 16-register 32-branch CFG blocks, %d 24-variant tagged-union evaluators, %d dense call-DAG functions\n",
 		scale, spec.nRec*spec.nRec, spec.nRec, spec.nRec, spec.nVM, spec.nEv, spec.nDag)
-	fmt.Fprintf(&b, "- **Runs**: %d cold-cache compiles per row (median reported)\n", runs)
-	if checksum != "" && !mismatch {
-		fmt.Fprintf(&b, "- **Verified Checksum**: `%s` (identical across all languages & build modes)\n", checksum)
+	fmt.Fprintf(&b, "- Each row reports the median of %d application builds. Toolchains may reuse runtime or standard library artifacts.\n", runs)
+	if checksum != "" {
+		fmt.Fprintf(&b, "- The last executable from each measured build mode returned `%s`.\n", checksum)
+	} else {
+		b.WriteString("- **Incomplete comparison.** Check the build and checksum diagnostics.\n")
 	}
 	b.WriteString("- **Toolchains**: ")
 	var tv []string
@@ -578,43 +592,6 @@ func findBloodBin() string {
 	return ""
 }
 
-// findRattleToolchain resolves the Rattle compiler binary and standard library
-// `.rti` flags. Upstream anthropics/rattle targets x86_64 Linux only.
-func findRattleToolchain() (bin string, libArgs []string, skipReason string) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		if os.Getenv("RATTLE_BIN") == "" {
-			return "", nil, fmt.Sprintf("upstream anthropics/rattle targets linux/amd64 only (host is %s/%s; set RATTLE_BIN + RATTLE_ROOT to override)", runtime.GOOS, runtime.GOARCH)
-		}
-	}
-	if p := os.Getenv("RATTLE_BIN"); p != "" {
-		if _, err := os.Stat(p); err == nil {
-			bin = p
-		}
-	}
-	if bin == "" {
-		if p, err := exec.LookPath("rattle"); err == nil {
-			bin = p
-		}
-	}
-	if bin == "" {
-		return "", nil, "rattle compiler not found in PATH or RATTLE_BIN"
-	}
-	rattleRoot := os.Getenv("RATTLE_ROOT")
-	if rattleRoot == "" {
-		rattleRoot = filepath.Dir(filepath.Dir(bin))
-	}
-	crates := []string{"core", "os", "access", "heap", "global", "alloc", "std"}
-	libArgs = append(libArgs, "--library-crates", strings.Join(crates, ","))
-	for _, c := range crates {
-		rti := filepath.Join(rattleRoot, "bazel-bin", "library", c, c+".rti")
-		if _, err := os.Stat(rti); err != nil {
-			return "", nil, fmt.Sprintf("missing %s (set RATTLE_ROOT to built anthropics/rattle checkout)", rti)
-		}
-		libArgs = append(libArgs, c+"="+rti)
-	}
-	return bin, libArgs, ""
-}
-
 func gatherVersions(root, kernBin, bloodBin, rattleBin string) map[string]string {
 	out := map[string]string{}
 	firstLine := func(name string, args ...string) string {
@@ -640,11 +617,7 @@ func gatherVersions(root, kernBin, bloodBin, rattleBin string) map[string]string
 		out["blood"] = firstLine(bloodBin, "--version")
 	}
 	if rattleBin != "" {
-		v := firstLine(rattleBin, "--version")
-		if v == "" {
-			v = "rattle"
-		}
-		out["rattle"] = v
+		out["rattle"] = rattle.Version(rattleBin) + " (--unproved, debug = dev, release = -O3)"
 	}
 	return out
 }

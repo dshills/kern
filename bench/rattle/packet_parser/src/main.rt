@@ -168,7 +168,7 @@ fn parse(pkt: &[u8]) -> Option<Header> {
     Some(h)
 }
 
-fn gen(buf: &mut Vec<u8>, lcg: &mut Lcg) {
+fn generate_packet(buf: &mut Vec<u8>, lcg: &mut Lcg) {
     let (x1, x2, x3) = (lcg.next(), lcg.next(), lcg.next());
     let plen = (16 + (x3 >> 57)) as u16;
     let seq = x2 as u32;
@@ -198,7 +198,7 @@ fn main() {
     let mut lcg = Lcg::new();
     for off in offsets.iter_mut() {
         *off = buf.len();
-        gen(&mut buf, &mut lcg);
+        generate_packet(&mut buf, &mut lcg);
     }
     let mut s = Sampler::new(N);
     let mut checksum: u64 = 0;
