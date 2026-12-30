@@ -9,10 +9,10 @@ func c_value(layouts: view[Vec[Layout]], ty: usize) -> bool {
     return ty - Aggregate < layouts.len() && layouts.get(ty - Aggregate).Kind == Raw
 }
 
-func c_type(o: edit[str.String], ty: usize, result: bool) {
+func c_type(o: edit[str.String], ty: usize, result: bool, extend_c: bool) {
     if ty >= Aggregate { o.push_str("ptr"); return }
     signed := ty == S8 || ty == S16
-    narrow := signed || ty == Bool || ty == Byte || ty == U16
+    narrow := extend_c && (signed || ty == Bool || ty == Byte || ty == U16)
     if narrow && result {
         if signed { o.push_str("signext ") } else { o.push_str("zeroext ") }
     }
@@ -90,9 +90,9 @@ impl Function {
     }
 
     // The same signature is used by the declaration, wrapper and call.
-    func bridge_signature(view self, id: usize, o: edit[str.String], external: bool, call: bool) {
+    func bridge_signature(view self, id: usize, o: edit[str.String], external: bool, call: bool, extend_c: bool) {
         if external {
-            c_type(o, self.Result, true)
+            c_type(o, self.Result, true, extend_c)
             o.push_str(" @\"")
             escaped(o, self.CName.as_view())
             o.push(34u8)
@@ -104,17 +104,17 @@ impl Function {
         for i in 0usize..self.params {
             if i != 0usize { o.push_str(", ") }
             ty := self.Slots.as_view()[i].ty
-            if external { c_type(o, ty, false) } else { type_name(o, ty, true) }
+            if external { c_type(o, ty, false, extend_c) } else { type_name(o, ty, true) }
             if call && ty >= Aggregate { ref(o, " %arg", i) } else { ref(o, " %p", i) }
         }
         o.push(41u8)
     }
 
-    func c_bridge(view self, id: usize, o: edit[str.String], split: bool) {
+    func c_bridge(view self, id: usize, o: edit[str.String], split: bool, extend_c: bool) {
         if self.Imported {
             if split { o.push_str("define hidden ") } else { o.push_str("define internal ") }
         } else { o.push_str("define ") }
-        self.bridge_signature(id, o, !self.Imported, false)
+        self.bridge_signature(id, o, !self.Imported, false, extend_c)
         o.push_str(" {\nentry:\n")
         for i in 0usize..self.params {
             ty := self.Slots.as_view()[i].ty
@@ -132,7 +132,7 @@ impl Function {
         o.push_str("  ")
         if self.Result != Void { o.push_str("%result = ") }
         o.push_str("call ")
-        self.bridge_signature(id, o, self.Imported, true)
+        self.bridge_signature(id, o, self.Imported, true, extend_c)
         o.push(10u8)
         if self.Result >= Aggregate {
             if self.Imported {
