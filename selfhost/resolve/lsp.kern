@@ -188,6 +188,7 @@ impl LspSession {
             o.push_str(",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"documentFormattingProvider\":true,\"documentSymbolProvider\":true")
             o.push_str(",\"definitionProvider\":true,\"referencesProvider\":true,\"hoverProvider\":true")
             o.push_str(",\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]}")
+            o.push_str(",\"completionProvider\":{\"triggerCharacters\":[\".\"]}")
             if self.literal {
                 o.push_str(",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}")
             } else { o.push_str(",\"codeActionProvider\":true") }

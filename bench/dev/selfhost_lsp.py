@@ -88,7 +88,38 @@ def hover_sample(proc, request, text, site, signature):
     return elapsed, result
 
 
-def measure(proc, rounds, hover=False):
+def completion_sample(proc, request, text, prefix="", change=None):
+    site = "n := args.len()"
+    if text.count(site) != 1:
+        raise RuntimeError("update the completion site for selfhost/main.kern")
+    before = text[:text.index(site)] + "n := args." + prefix
+    column = len(before.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2
+    pos = {"line": before.count("\n"), "character": column}
+    start = time.perf_counter_ns()
+    if change is not None:
+        doc = {"uri": URI, "version": request}
+        send(proc, "textDocument/didChange", {"textDocument": doc, "contentChanges": [{"text": change}]})
+    send(proc, "textDocument/completion", {"textDocument": {"uri": URI}, "position": pos}, request)
+    reply = receive(proc)
+    published = False
+    while reply.get("method") == "textDocument/publishDiagnostics":
+        params = reply["params"]
+        if params["uri"] == URI:
+            if params["version"] != request or (change == text and params["diagnostics"]):
+                raise RuntimeError("stale diagnostics or unsuccessful repair")
+            published = True
+        reply = receive(proc)
+    elapsed = time.perf_counter_ns() - start
+    result = reply.get("result") or {}
+    labels = [item["label"] for item in result.get("items", [])]
+    if (reply.get("id") != request or published != (change is not None)
+            or result.get("isIncomplete") is not False or "len" not in labels
+            or ("push" not in labels and not prefix) or not all(s.startswith(prefix) for s in labels)):
+        raise RuntimeError(f"incorrect completion at args.{prefix}: {reply}")
+    return elapsed, result
+
+
+def measure(proc, rounds, hover=False, completion=False):
     text = ENTRY.read_text()
     broken = text.replace("args := io.args()", "args := noSuchInput()", 1)
     changed = text.replace("return 2i32", "return 3i32", 1)
@@ -104,6 +135,12 @@ def measure(proc, rounds, hover=False):
     samples = []
     writer = csv.writer(sys.stdout, lineterminator="\n")
     metrics = ["repeat", "other_local"] if hover else ["error", "repair", "body", "restore"]
+    if completion:
+        metrics = ["repeat", "prefix", "unfinished_edit", "restore_edit"]
+        unfinished = text.replace("n := args.len()", "n := args.", 1)
+        version += 1
+        first, initial = completion_sample(proc, version, text)
+        print(f"first completion: {first / 1e6:.2f} ms", file=sys.stderr)
     writer.writerow(["round", *(m + "_ns" for m in metrics)])
     if hover:
         sites = [("args := io.args()", "local args: Vec[Vec[u8]]"), ("n := args.len()", "local n: usize")]
@@ -118,6 +155,13 @@ def measure(proc, rounds, hover=False):
                 elapsed, result = hover_sample(proc, version, text, *site)
                 if index == 0 and result != initial:
                     raise RuntimeError("ownership changed without an edit")
+                row.append(elapsed)
+        elif completion:
+            for prefix, change in (("", None), ("le", None), ("", unfinished), ("", text)):
+                version += 1
+                elapsed, result = completion_sample(proc, version, text, prefix, change)
+                if not prefix and result != initial:
+                    raise RuntimeError("inconsistent members after editing the selector")
                 row.append(elapsed)
         else:
             for source in (broken, text, changed, text):
@@ -145,7 +189,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "dist/bootstrap/kern-self")
     parser.add_argument("--rounds", type=int, default=7)
-    parser.add_argument("--hover", action="store_true", help="measure repeated ownership queries on two locals")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--completion", action="store_true", help="verify member lists with and without edits")
+    mode.add_argument("--hover", action="store_true", help="measure repeated ownership queries on two locals")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -155,7 +201,7 @@ def main():
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         signal.alarm(60 + 20 * args.rounds)
         try:
-            measure(proc, args.rounds, args.hover)
+            measure(proc, args.rounds, args.hover, args.completion)
         finally:
             signal.alarm(0)
             if proc.poll() is None:

@@ -1,0 +1,46 @@
+// Keep editor spelling and token boundaries in step with the lexer.
+module syntax
+import "std/str"
+
+func Keywords() -> Vec[str.String] {
+    words := Vec[str.String].new()
+    words.push(str.String.from("_"))
+    text := Vec[u8].new()
+    kind := KW_MODULE
+    while kind <= KW_THREAD_LOCAL {
+        text.clear()
+        keyword_text(kind, text)
+        words.push(str.String.from(text.as_view()))
+        kind = kind + 1u32
+    }
+    return words
+}
+
+func WordStart(src: view[]u8, off: usize) -> usize {
+    i := off
+    while i != 0usize && is_word(src[i - 1usize]) { i = i - 1usize }
+    return i
+}
+
+// The lexer suppresses a newline after a dot. Inspect the gap to the
+// next token so two unfinished lines do not turn into one selector.
+// Offsets are in source order, and never inside a string, comment or '..'.
+func CompletionDots(src: view[]u8, cursor: usize) -> Vec[usize] {
+    tokens := Vec[Tok].new()
+    errors := Vec[LexErr].new()
+    Lex(src, tokens, errors)
+    dots := Vec[usize].new()
+    for i in 1usize..tokens.len() {
+        prev := tokens.as_view()[i - 1usize]
+        if prev.k != DOT { continue }
+        next := tokens.as_view()[i]
+        if (prev.e == cursor && !(next.s == cursor && next.k == IDENT)) || next.k == EOF || next.k == NL {
+            dots.push(prev.e)
+        } else {
+            for b in src[prev.e:next.s] {
+                if b == 10u8 { dots.push(prev.e); break }
+            }
+        }
+    }
+    return dots
+}

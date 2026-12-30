@@ -1,0 +1,118 @@
+module resolve
+import "std/json"
+import "std/str"
+import "syntax"
+
+struct LspCandidate nocopy { label: str.String; kind: usize; detail: str.String }
+struct LspItems nocopy { prefix: str.String; values: Vec[LspCandidate] }
+
+impl LspItems {
+    func matches(view self, label: view[]u8) -> bool {
+        return len(label) != 0usize && label[0usize] != 35u8 &&
+            str.starts_with(label, self.prefix.as_view()) && !str.equal(label, "kern_complete_")
+    }
+
+    // Keep the nearest binding or first matching interface constraint.
+    // Prefix filtering happens before formatting a potentially large type.
+    func typed(edit self, label: view[]u8, kind: usize, c: view[Typing], ty: usize) {
+        if !self.matches(label) { return }
+        detail := str.String.new()
+        if ty != 0usize { c.lsp_signature_type(ty, true, detail) }
+        self.put(label, kind, detail)
+    }
+
+    func add(edit self, label: view[]u8, kind: usize, detail: view[]u8) {
+        if self.matches(label) { self.put(label, kind, str.String.from(detail)) }
+    }
+
+    func put(edit self, label: view[]u8, kind: usize, detail: own str.String) {
+        lo := 0usize
+        hi := self.values.len()
+        while lo < hi {
+            mid := lo + (hi - lo) / 2usize
+            with item := self.values.get(mid) {
+                if item.label.equals(label) {
+                    if item.kind == kind { return }
+                    if item.kind < kind { lo = mid + 1usize } else { hi = mid }
+                } else if bytes_before(item.label.as_view(), label) {
+                    lo = mid + 1usize
+                } else { hi = mid }
+            }
+        }
+        i := self.values.len()
+        self.values.push(LspCandidate { label: str.String.from(label), kind: kind, detail: detail })
+        while i > lo {
+            swap_at(self.values.as_edit(), i - 1usize, i)
+            i = i - 1usize
+        }
+    }
+
+    func write(view self, o: edit[str.String]) {
+        o.push_str("{\"isIncomplete\":false,\"items\":[")
+        for i in 0usize..self.values.len() {
+            if i != 0usize { o.push(44u8) }
+            with item := self.values.get(i) {
+                o.push_str("{\"label\":")
+                json.write_string(item.label.as_view(), o)
+                o.push_str(",\"kind\":")
+                o.push_u64(u64(item.kind))
+                if item.detail.len() != 0usize {
+                    o.push_str(",\"detail\":")
+                    json.write_string(item.detail.as_view(), o)
+                }
+                o.push(125u8)
+            }
+        }
+        o.push_str("]}")
+    }
+}
+
+struct LspProbe nocopy { start: usize; member: bool; items: LspItems }
+
+func lsp_probe(src: view[]u8, off: usize, path: view[]u8, g: edit[Graph]) -> LspProbe {
+    start := syntax.WordStart(src, off)
+    member := start != 0usize && src[start - 1usize] == 46u8
+    items := LspItems { prefix: str.String.from(src[start:off]), values: Vec[LspCandidate].new() }
+    moved := start
+    cursor := 0usize
+    if member && start == off { cursor = off }
+    dots := syntax.CompletionDots(src, cursor)
+    if dots.len() != 0usize {
+        repaired := Vec[u8].new()
+        prev := 0usize
+        for dot in dots.as_view() {
+            repaired.extend(src[prev:dot])
+            repaired.extend("kern_complete_")
+            if dot < start { moved = start + (repaired.len() - dot) }
+            prev = dot
+        }
+        repaired.extend(src[prev:])
+        g.overlays.push(SourceOverlay { path: str.String.from(path), data: repaired })
+    }
+    return LspProbe { start: moved, member: member, items: items }
+}
+
+// Resolution can lack a declaration for a partial identifier or an
+// unfinished module selection. Expression checking knows how to recover
+// these sites. Keep unrelated resolution errors isolated as usual.
+func lsp_incomplete_name(f: view[Unit], d: view[Diagnostic]) -> bool {
+    for n in 1usize..f.ast.node_count() {
+        if f.ast.start(n) != d.start || f.ast.end(n) != d.end { continue }
+        if f.ast.kind(n) == syntax.N_IDENT || f.ast.kind(n) == syntax.N_FIELDX { return true }
+    }
+    return false
+}
+
+func lsp_complete(g: view[Graph], a: view[LspAnalysis], file: usize, probe: edit[Option[LspProbe]], o: edit[str.String]) {
+    match probe {
+        None => {}
+        Some(p) => {
+            if p.member {
+                lsp_complete_members(g, a, file, p.start, p.items)
+            } else {
+                lsp_complete_scope(g, a, file, p.start, p.items)
+            }
+            p.items.write(o)
+        }
+    }
+}

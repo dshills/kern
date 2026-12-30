@@ -18,7 +18,7 @@ func lsp_empty_navigation() -> LspNavigation {
 }
 
 func lsp_navigation(method: view[]u8) -> bool {
-    return str.equal(method, "textDocument/definition") || str.equal(method, "textDocument/references") || str.equal(method, "textDocument/hover") || str.equal(method, "textDocument/signatureHelp")
+    return str.equal(method, "textDocument/definition") || str.equal(method, "textDocument/references") || str.equal(method, "textDocument/hover") || str.equal(method, "textDocument/signatureHelp") || str.equal(method, "textDocument/completion")
 }
 
 func lsp_record_name(g: view[Graph], site: Ref, d: Decl, decl: bool, names: edit[Vec[LspName]]) {
@@ -33,9 +33,9 @@ func lsp_record_name(g: view[Graph], site: Ref, d: Decl, decl: bool, names: edit
     }
 }
 
-// If all unresolved names are inside function bodies, exclude exactly
-// those bodies. Never run lowering on this incomplete set of facts.
-func lsp_isolate_errors(g: edit[Graph], errors: view[Diagnostics]) -> bool {
+// Skip bodies with unresolved names, except recoverable expressions in
+// the document requesting completion. Never lower incomplete facts.
+func lsp_isolate_errors(g: edit[Graph], errors: view[Diagnostics], completing: view[]u8) -> bool {
     isolated := 0usize
     for i in 0usize..g.files.len() {
         with f := g.files.at(i) {
@@ -49,7 +49,7 @@ func lsp_isolate_errors(g: edit[Graph], errors: view[Diagnostics]) -> bool {
                 for d in errors.items.as_view() {
                     if d.code.equals("NAME_UNRESOLVED") && d.path.equals(f.path.as_view()) && b.start <= d.start && d.end <= b.end {
                         isolated = isolated + 1usize
-                        skip = true
+                        if !f.path.equals(completing) || !lsp_incomplete_name(f, d) { skip = true }
                     }
                 }
                 if skip { f.partial = true } else { f.dirty.push(b.node) }
@@ -59,11 +59,11 @@ func lsp_isolate_errors(g: edit[Graph], errors: view[Diagnostics]) -> bool {
     return isolated == errors.len()
 }
 
-func lsp_analyze(g: edit[Graph], cfg: view[Driver]) -> Option[LspAnalysis] {
+func lsp_analyze(g: edit[Graph], cfg: view[Driver], completing: view[]u8) -> Option[LspAnalysis] {
     errors := new_diagnostics()
     idx := resolve_graph(g, errors)
     complete := errors.len() == 0usize
-    if !complete && !lsp_isolate_errors(g, errors) { return None }
+    if !complete && !lsp_isolate_errors(g, errors, completing) { return None }
     findings := new_diagnostics()
     c := new_typing(g, idx, findings)
     report := str.String.new()
@@ -187,7 +187,7 @@ impl LspSession {
         errors := new_diagnostics()
         self.load_program(path, cfg, g, config, errors)
         if errors.len() != 0usize || g.files.len() == 0usize { return }
-        match lsp_analyze(g, cfg) {
+        match lsp_analyze(g, cfg, "") {
             None => {}
             Some(a) => {
                 for file in 0usize..g.files.len() {
@@ -206,11 +206,35 @@ impl LspSession {
         signature := str.equal(method, "textDocument/signatureHelp")
         found := false
         g := new_graph()
-        g.prior = take(cache.last.trees)
+        completing := str.String.new()
+        probe := Option[LspProbe].None
+        if str.equal(method, "textDocument/completion") {
+            completing.push_str(path)
+            doc := self.holder(path)
+            with src := self.docs.get(doc).text.as_view() {
+                probe = Some(lsp_probe(src, lsp_offset(src, pos, self.utf8), path, g))
+            }
+        }
+        synthetic := g.overlays.len() != 0usize
+        if !synthetic { g.prior = take(cache.last.trees) }
         errors := new_diagnostics()
         config := str.String.new()
         self.load_program(path, cfg, g, config, errors)
-        if errors.len() != 0usize || g.files.len() == 0usize { cache.analysis = None; return false }
+        if errors.len() != 0usize || g.files.len() == 0usize {
+            if !synthetic { cache.analysis = None }
+            return false
+        }
+        if synthetic {
+            match lsp_analyze(g, cfg, completing.as_view()) {
+                None => return false
+                Some(a) => {
+                    for i in 0usize..g.files.len() {
+                        if g.files.get(i).path.equals(path) { lsp_complete(g, a, i, probe, o); return true }
+                    }
+                    return false
+                }
+            }
+        }
         // Revalidate imports and overlays even when the requesting buffer
         // did not change. All offsets and type IDs belong to this graph.
         if g.reused != g.files.len() || g.prior.len() != g.files.len() || !cache.last.config.equals(config.as_view()) {
@@ -218,7 +242,7 @@ impl LspSession {
         }
         fresh := false
         match cache.analysis { None => fresh = true; Some(previous) => {} }
-        if fresh { cache.analysis = lsp_analyze(g, cfg) }
+        if fresh { cache.analysis = lsp_analyze(g, cfg, completing.as_view()) }
         match replace(cache.analysis, None) {
             None => return false
             Some(a) => {
@@ -226,7 +250,10 @@ impl LspSession {
                 for i in 0usize..g.files.len() {
                     if g.files.get(i).path.equals(path) {
                         off := lsp_offset(g.files.get(i).ast.source(), pos, self.utf8)
-                        if signature {
+                        if completing.len() != 0usize {
+                            lsp_complete(g, a, i, probe, o)
+                            found = true
+                        } else if signature {
                             found = lsp_signature_help(g, a, i, off, o)
                         } else {
                             hit = lsp_hit(g, a.names.as_view(), i, off, hover)
@@ -278,6 +305,9 @@ impl LspSession {
             }
         }
         if result.len() != 0usize { return lsp_result(id, result.as_view()) }
+        if str.equal(method, "textDocument/completion") {
+            return lsp_result(id, "{\"isIncomplete\":false,\"items\":[]}")
+        }
         if refs { return lsp_result(id, "[]") }
         return lsp_result(id, "null")
     }

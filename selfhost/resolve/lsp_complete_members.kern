@@ -1,0 +1,80 @@
+// The resolver binds a qualified type at the selection node itself.
+// For a value selection the type checker records the receiver's type.
+module resolve
+import "syntax"
+
+func lsp_complete_members(g: view[Graph], a: view[LspAnalysis], file: usize, at: usize, items: edit[LspItems]) {
+    offset := a.types.offsets.as_view()[file]
+    scope := 0usize
+    base := 0usize
+    mid := g.files.get(file).mid
+    with f := g.files.get(file) {
+        for n in 1usize..f.ast.node_count() {
+            k := f.ast.kind(n)
+            if k == syntax.N_FIELDX && f.ast.name_start(n) == at {
+                base = f.ast.child(n, 0usize)
+            } else if (k == syntax.N_FUNC || k == syntax.N_DESTRUCTOR) && f.ast.start(n) <= at && at <= f.ast.end(n) {
+                scope = offset + n
+            }
+        }
+    }
+    if base == 0usize { return }
+    id := a.types.ids.as_view()[offset + base]
+    if id == 0usize && g.files.get(file).ast.kind(base) == syntax.N_IDENT {
+        // A local with the same name as an import has a declaration ID.
+        imported := a.idx.imported(mid, g.files.get(file).ast.spelling(base))
+        if imported != 0usize { lsp_module_items(g, a, imported - 1usize, false, items) }
+        return
+    }
+    // Vec[u64]. selects a static function, while xs[0usize]. selects
+    // a member on the indexed value. Only a type binding is static.
+    owner := id
+    if g.files.get(file).ast.kind(base) == syntax.N_INDEX {
+        owner = a.types.ids.as_view()[offset + g.files.get(file).ast.child(base, 0usize)]
+    }
+    kind := a.types.symbols.as_view()[owner].kind
+    if kind == syntax.N_STRUCT || kind == syntax.N_UNION {
+        a.types.lsp_owner_items(owner, mid, true, items)
+        return
+    }
+    ty := a.types.facts.as_view()[offset + base]
+    if ty == 0usize { ty = a.types.symbols.as_view()[id].ty }
+    while a.types.value(ty) != ty { ty = a.types.value(ty) }
+    if a.types.shape(ty).tag == PARAM {
+        // Match bound_method's declaration order and method scope. The
+        // first constraint wins when two interfaces supply the same name.
+        for i in 0usize..a.types.bounds.len() {
+            b := a.types.bounds.as_view()[i]
+            if b.variable == ty && b.iface != 0usize && (b.scope == 0usize || b.scope == scope) {
+                a.types.lsp_owner_items(b.iface, mid, false, items)
+            }
+        }
+        return
+    }
+    a.types.lsp_owner_items(a.types.owner_key(ty), mid, false, items)
+}
+
+impl Typing {
+    func lsp_owner_items(view self, owner: usize, mid: usize, static_call: bool, items: edit[LspItems]) {
+        if owner == 0usize { return }
+        // Primitive methods use synthetic owner keys above the symbol table.
+        all_fields := false
+        if owner < self.symbols.len() {
+            s := self.symbols.as_view()[owner]
+            all_fields = s.standard || s.mid == mid
+        }
+        for i in 0usize..self.members.len() {
+            if self.members.get(i).owner != owner { continue }
+            kind := self.members.get(i).kind
+            if kind == syntax.N_FUNC && self.members.get(i).receiver != static_call {
+                method := 2usize
+                if static_call { method = 3usize }
+                items.typed(self.members.get(i).name.as_view(), method, self, self.members.get(i).ty)
+            } else if static_call && kind == syntax.N_VARIANT {
+                items.add(self.members.get(i).name.as_view(), 20usize, self.labels.get(owner).as_view())
+            } else if !static_call && kind == syntax.N_FIELD && (all_fields || lsp_exported(self.members.get(i).name.as_view())) {
+                items.typed(self.members.get(i).name.as_view(), 5usize, self, self.members.get(i).ty)
+            }
+        }
+    }
+}

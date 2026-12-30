@@ -698,6 +698,33 @@ on a sequence view. Both hosts produced those values. On Linux x86-64
 the array, sequence and cursor regressions also passed AddressSanitizer
 in debug and release.
 
+## Native completion
+
+The [protocol test](../../tests/selfhost_lsp_completion_test.go) checks
+lexical scope, exported names, constrained methods, prefix filtering
+and multiple unfinished selectors after multibyte text. A separate
+stress run changed a field name on every edit and alternated between
+a complete selector and a trailing dot. On each host, 250 edits per
+position encoding (UTF-8 and UTF-16) produced 1,000 correct replies
+and zero live allocations at shutdown.
+
+Run `python3 bench/dev/selfhost_lsp.py --completion --rounds 7` with a
+release build. The benchmark opens the compiler's own entry point
+(171 files in this run) and requests members at the dot in `args.len()`.
+It then filters by `le`, deletes `len()` and restores the original line.
+Both edits include the time to publish diagnostics. The first column of
+times is a single observation. The rest are median round trips in
+milliseconds with other tests running.
+
+| Host | First lookup | Repeat | Prefix | Edit to `args.` | Restore call |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| macOS arm64 | 219.28 | 5.02 | 3.69 | 214.22 | 10.30 |
+| Linux x86-64 | 212.85 | 1.22 | 1.16 | 215.33 | 3.75 |
+
+An unfinished selector triggers fresh analysis of a private copy. The
+server discards that copy after responding. Repeated requests on an
+unchanged, valid program can reuse the checked types.
+
 ## Native ownership hover and signature help
 
 The [editor checks](../../tests/selfhost_lsp_nav_test.go) ask for two

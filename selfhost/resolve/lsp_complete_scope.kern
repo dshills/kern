@@ -1,0 +1,118 @@
+// Scope completion uses the same declaration IDs as name resolution.
+// Emit the innermost binding first so it supplies a shadowed name's type.
+module resolve
+import "syntax"
+
+func lsp_exported(name: view[]u8) -> bool {
+    return len(name) != 0usize && name[0usize] >= 65u8 && name[0usize] <= 90u8
+}
+
+func lsp_module_items(g: view[Graph], a: view[LspAnalysis], mid: usize, all: bool, items: edit[LspItems]) {
+    for f in g.files.as_view() {
+        if f.mid != mid { continue }
+        list := f.ast.declarations()
+        for i in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            k := f.ast.kind(n)
+            with name := f.ast.spelling(n) {
+                if !all && !f.standard && !lsp_exported(name) { continue }
+                if k == syntax.N_STRUCT {
+                    items.add(name, 22usize, "type")
+                } else if k == syntax.N_UNION {
+                    items.add(name, 13usize, "type")
+                } else if k == syntax.N_INTERFACE {
+                    items.add(name, 8usize, "interface")
+                } else if k == syntax.N_FUNC || k == syntax.N_CONST || k == syntax.N_GLOBAL {
+                    id := a.idx.global(mid, name)
+                    kind := 3usize
+                    if k == syntax.N_CONST { kind = 21usize }
+                    if k == syntax.N_GLOBAL { kind = 6usize }
+                    items.typed(name, kind, a.types, a.types.symbols.as_view()[id].ty)
+                }
+            }
+        }
+    }
+}
+
+func lsp_inside(f: view[syntax.File], n: usize, at: usize) -> bool {
+    return n != 0usize && f.start(n) <= at && at < f.end(n)
+}
+
+impl Typing {
+    func lsp_local(view self, f: view[syntax.File], offset: usize, n: usize, items: edit[LspItems]) {
+        id := self.ids.as_view()[offset + n]
+        if id != 0usize { items.typed(f.spelling(n), 6usize, self, self.symbols.as_view()[id].ty) }
+    }
+
+    func lsp_bindings(view self, f: view[syntax.File], offset: usize, list: usize, items: edit[LspItems]) {
+        for i in 0usize..f.child_count(list) {
+            self.lsp_local(f, offset, f.child(list, i), items)
+        }
+    }
+
+    // Only descend through the statements enclosing the cursor. Lists have
+    // no source span. On the way back out, add earlier declarations of
+    // each enclosing block, then the bindings introduced by its header.
+    func lsp_locals(view self, f: view[syntax.File], offset: usize, n: usize, at: usize, items: edit[LspItems], fallback: edit[Vec[usize]]) {
+        if n == 0usize { return }
+        k := f.kind(n)
+        if k != syntax.N_LIST && !lsp_inside(f, n, at) { return }
+        for i in 0usize..f.child_count(n) {
+            self.lsp_locals(f, offset, f.child(n, i), at, items, fallback)
+        }
+        if k == syntax.N_BLOCK {
+            list := f.child(n, 0usize)
+            for i in 0usize..f.child_count(list) {
+                stmt := f.child(list, i)
+                if f.start(stmt) >= at { break }
+                // A declaration is not in scope in its own initializer.
+                if f.end(stmt) <= at && (f.kind(stmt) == syntax.N_SHORT || f.kind(stmt) == syntax.N_VAR) {
+                    self.lsp_local(f, offset, stmt, items)
+                }
+            }
+        } else if k == syntax.N_FUNC && lsp_inside(f, f.child(n, 5usize), at) {
+            self.lsp_bindings(f, offset, f.child(n, 2usize), items)
+            self.lsp_bindings(f, offset, f.child(n, 8usize), items)
+        } else if k == syntax.N_DESTRUCTOR && lsp_inside(f, f.child(n, 0usize), at) {
+            self.lsp_local(f, offset, n, items)
+        } else if k == syntax.N_CLOSURE && (lsp_inside(f, f.child(n, 1usize), at) || lsp_inside(f, f.child(n, 2usize), at)) {
+            self.lsp_bindings(f, offset, f.child(n, 0usize), items)
+        } else if k == syntax.N_FOR && lsp_inside(f, f.child(n, 1usize), at) {
+            self.lsp_local(f, offset, n, items)
+            if f.second_end(n) != 0usize {
+                id := 0usize
+                for binding in self.second.as_view() {
+                    if binding.slot == offset + n { id = binding.id; break }
+                }
+                if id != 0usize { items.typed(f.second(n), 6usize, self, self.symbols.as_view()[id].ty) }
+            }
+        } else if (k == syntax.N_ARM || k == syntax.N_WITH) && lsp_inside(f, f.child(n, 2usize), at) {
+            list := f.child(n, 0usize)
+            if k == syntax.N_ARM { list = f.child(n, 1usize) }
+            self.lsp_bindings(f, offset, list, items)
+        } else if k == syntax.N_PROVIDE && lsp_inside(f, f.child(n, 1usize), at) {
+            // As in Index.local, ordinary lexical names precede providers.
+            list := f.child(n, 0usize)
+            for i in 0usize..f.child_count(list) {
+                fallback.push(f.child(f.child(list, i), 0usize))
+            }
+        }
+    }
+}
+
+func lsp_complete_scope(g: view[Graph], a: view[LspAnalysis], file: usize, at: usize, items: edit[LspItems]) {
+    mid := g.files.get(file).mid
+    offset := a.types.offsets.as_view()[file]
+    fallback := Vec[usize].new()
+    with f := g.files.get(file) {
+        a.types.lsp_locals(f.ast, offset, f.ast.declarations(), at, items, fallback)
+        for n in fallback.as_view() { a.types.lsp_local(f.ast, offset, n, items) }
+    }
+    lsp_module_items(g, a, mid, true, items)
+    for edge in g.edges.as_view() {
+        if edge.source == mid { items.add(g.files.get(edge.target).ast.module_name(), 9usize, "module") }
+    }
+    lsp_module_items(g, a, 0usize, true, items)
+    words := syntax.Keywords()
+    for word in words.as_view() { items.add(word.as_view(), 14usize, "") }
+}

@@ -30,7 +30,14 @@ the method receiver. For example, after `xs.push(` on a `Vec[u64]` it
 shows `push(v: own u64)`. An unfinished call can be checked with temporary
 closing delimiters. This leaves your buffer and diagnostics unchanged.
 
-Use the Go server for rename, completion and its per-module cache.
+Type `.` after a value to complete fields and methods, after a type to
+see static functions and variants, or after a module to see its exports.
+For a generic parameter, the server suggests methods from its constraints.
+Elsewhere it suggests names in scope and keywords, filtered by the prefix
+you typed. Multiple unfinished lines such as `point.` and `lib.` can stay
+in the same buffer.
+
+Use the Go server for rename and its per-module cache.
 
 ## What the Go server provides
 

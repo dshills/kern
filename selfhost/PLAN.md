@@ -161,9 +161,17 @@ with [closing delimiters](resolve/lsp_call.kern) in a private overlay.
 Synthetic input never enters the document or either cache. A call through
 a function value has no target declaration and returns `null`.
 
+[Completion](resolve/lsp_complete.kern) uses the same checked snapshot
+for ordinary prefixes. For unfinished selections the lexer locates each
+trailing dot and the server inserts temporary names into a private copy.
+It adjusts the cursor for earlier insertions and discards that analysis
+after the request. Suggestions follow lexical scope, module visibility
+and the receiver's type or interface constraints. Unrecoverable parse
+errors can still leave the list empty.
+
 The native server lacks the Go server's batching, per-module cache,
-panic recovery, inferred outline types, rename and completion. The [editor guide](../docs/editors.md)
-describes how to choose a server.
+panic recovery, inferred outline types and rename. The
+[editor guide](../docs/editors.md) describes how to choose a server.
 
 Run `python3 bench/dev/selfhost_lsp.py --rounds 7` from the checkout
 root after rebuilding. The benchmark opens the compiler, introduces
@@ -174,7 +182,10 @@ codes and versions. Pass `--compiler PATH` to test an earlier native
 server against the same sources. Add `--hover` to measure the first
 ownership query and then alternate between two locals in the same file.
 The benchmark verifies both types, ownership states and source positions
-and checks that repeated responses agree.
+and checks that repeated responses agree. Use `--completion` to measure
+member lookup in an unchanged buffer, after deleting the method name
+and call, and after restoring them. The edit rounds include diagnostics
+and verify that the member list stays the same.
 
 ### Checking module permissions
 
