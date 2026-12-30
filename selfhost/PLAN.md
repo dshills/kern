@@ -666,12 +666,15 @@ worker in a captured scope. The checker keeps those borrows on fallthrough,
 `return` and `?` paths and checks whether the callback can safely run
 again. A scope created inside the callback joins its workers on each exit.
 
-The [lifetime tests](../tests/selfhost_types_test.go) include cases the
-Go seed accepts where an edit overlaps a previous worker, through either
-an alias, a loop or a repeated callback. The native checker also requires
-a lexical scope for worker borrows and rejects `out` arguments that would
-require synchronous initialization. The [developer session tests](../tests/selfhost_dev_test.go)
-compare incremental diagnostics with clean checks after edits and repairs.
+The [lifetime tests](../tests/selfhost_types_test.go) check the same
+programs against both compilers in debug and release. The
+[Go checker](../compiler/check/workers.go) records the accesses in a loop
+and checks them against workers that can reach the next iteration. Both
+checkers require a lexical scope for worker borrows, reject temporaries
+that would expire before the join and reject `out` arguments that would
+require synchronous initialization. The
+[developer session tests](../tests/selfhost_dev_test.go) compare incremental
+diagnostics with clean checks after edits and repairs.
 
 ## Capability injection
 

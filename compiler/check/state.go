@@ -27,16 +27,19 @@ type varState struct {
 	movedAt ast.Pos
 }
 
-// flow is the abstract state at a program point: owned variables by symbol.
+// flow tracks both owned variables and workers that may still be running
+// on a path to this program point.
 type flow struct {
-	vars map[*resolve.Symbol]*varState
-	dead bool // unreachable (after return/break/continue)
+	vars    map[*resolve.Symbol]*varState
+	workers []workerLoan
+	dead    bool // unreachable (after return/break/continue)
 }
 
 func newFlow() *flow { return &flow{vars: map[*resolve.Symbol]*varState{}} }
 
 func (f *flow) clone() *flow {
 	n := &flow{vars: make(map[*resolve.Symbol]*varState, len(f.vars)), dead: f.dead}
+	n.workers = append(n.workers, f.workers...)
 	for k, v := range f.vars {
 		vs := &varState{st: v.st, movedAt: v.movedAt}
 		if v.fields != nil {
@@ -120,14 +123,9 @@ type access struct {
 	end     int
 	pos     ast.Pos
 	release bool // carries a pending release function
-	label   string
 	// note, on the freeze of a match arm, is the related span the conflict
 	// it causes is reported with (specs/match-bindings M7)
 	note *diag.Related
-	// twin, on an enclosing access a scoped spawn added (it lives until the
-	// scope's join), is the same argument's access in the spawning
-	// statement: the two are one access, so they never conflict
-	twin *access
 	// cursor marks an access made by a desugared cursor-protocol call, and
 	// cursorView the freeze of a cursor loop's view binding: a view cursor
 	// access does not conflict with a view freeze, so loops over one place

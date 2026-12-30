@@ -2,11 +2,12 @@ package check
 
 import (
 	"fmt"
+	"reflect"
+	"slices"
 
 	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/resolve"
-	"reflect"
 )
 
 // block checks a block, returning the state at its end. Owned locals
@@ -168,16 +169,8 @@ func (f *fn) checkOutCallUse(e ast.Expr) {
 }
 
 func unwrapCall(e ast.Expr) *ast.CallExpr {
-	for {
-		switch x := e.(type) {
-		case *ast.Paren:
-			e = x.X
-		case *ast.CallExpr:
-			return x
-		default:
-			return nil
-		}
-	}
+	call, _ := unparen(e).(*ast.CallExpr)
+	return call
 }
 
 func (f *fn) hasOutArg(call *ast.CallExpr) bool {
@@ -194,15 +187,18 @@ func (f *fn) finish(st *flow, s ast.Node) {
 	if len(f.accs) == 0 {
 		return
 	}
-	enclCount := len(f.encl)
-	for _, sc := range f.scopes {
-		enclCount += len(sc.spawns)
+	if f.watchLoop {
+		f.loopUses = append(f.loopUses, f.accs...)
 	}
-	all := make([]*access, 0, enclCount+len(f.accs))
+	all := make([]*access, 0, len(f.encl)+len(st.workers)+len(f.accs))
 	all = append(all, f.encl...)
-	for _, sc := range f.scopes {
-		all = append(all, sc.spawns...)
+	for _, w := range st.workers {
+		// A new worker's argument is already in evaluation order below.
+		if !slices.Contains(f.accs, w.acc) {
+			all = append(all, w.acc)
+		}
 	}
+	enclCount := len(all)
 	all = append(all, f.accs...)
 	var reported map[[2]*access]bool
 	var reportedRoot map[*resolve.Symbol]bool
@@ -219,7 +215,7 @@ func (f *fn) finish(st *flow, s ast.Node) {
 			if cursorRead(a, b) || cursorRead(b, a) {
 				continue
 			}
-			if !conflicts(a, b) || a.twin == b || b.twin == a {
+			if !conflicts(a, b) {
 				continue
 			}
 			if r := twoPhaseExcused(a, b); r != nil {
@@ -436,7 +432,7 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 		if single != nil {
 			f.bindAccess(single, r)
 			sc.bindings = append(sc.bindings, single)
-			if n, ok := single.Type.(*resolve.Named); ok && n.Decl.Name == "Scope" && n.Decl.Module == "core" {
+			if n, ok := single.Type.(*resolve.Named); ok && r.owned && n.Decl.Name == "Scope" && n.Decl.Module == "core" {
 				sc.scopeSym = single
 			}
 			if call, ok := s.Subject.(*ast.CallExpr); ok && isCoreMethod(f.c.info.Calls[call], "Mutex", "lock") {
@@ -456,7 +452,12 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 	if r != nil && r.owned {
 		f.c.info.OwnedSubject[s] = true
 	}
+	firstJump := len(f.loopExits)
 	out := f.block(st, s.Body)
+	out.endWith(sc, r)
+	for _, jump := range f.loopExits[firstJump:] {
+		jump.st.endWith(sc, r)
+	}
 	if !out.dead {
 		f.c.info.Drops[s] = f.exitSyms(out, len(f.scopes)-1)
 	}
@@ -659,11 +660,12 @@ func (f *fn) loopBody(entry *flow, body func(*flow) *flow, pos ast.Pos) *flow {
 // loopBodyWith is loopBody with a transfer function applied to every back
 // edge (the while condition's re-evaluation) before the comparison.
 func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*flow), pos ast.Pos, unconditional bool) *flow {
-	f.loopDepth++
+	watching, firstUse := f.watchLoop, len(f.loopUses)
+	before := len(f.c.diags)
+	f.watchLoop = f.hasWorkerScope()
 	saved := f.loopExits
 	f.loopExits = nil
 	end := body(entry.clone())
-	f.loopDepth--
 	backEdges := []*flow{end}
 	var breaks []*flow
 	for _, e := range f.loopExits {
@@ -705,6 +707,25 @@ func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*fl
 		}
 	}
 	out := entry.clone()
+	for _, be := range backEdges {
+		if !be.dead {
+			out.workers = mergeWorkers(out.workers, be.workers)
+		}
+	}
+	carried := out.workers[len(entry.workers):]
+	// A failing back edge (including a conflict while evaluating the
+	// condition) cannot proceed to another iteration.
+	if len(f.c.diags) == before {
+		f.checkCarried(carried, f.loopUses[firstUse:])
+	}
+	f.watchLoop = watching
+	if !watching {
+		f.loopUses = f.loopUses[:firstUse]
+	}
+	// Even a literal-true loop can break on a later iteration.
+	for _, exit := range breaks {
+		exit.workers = mergeWorkers(exit.workers, carried)
+	}
 	// There is no zero-iteration edge for a literal true condition.
 	if unconditional {
 		out.dead = true
@@ -771,6 +792,7 @@ func (f *fn) join(states []*flow, pos ast.Pos) *flow {
 	}
 	out := live[0].clone()
 	for _, s := range live[1:] {
+		out.workers = mergeWorkers(out.workers, s.workers)
 		for sym, v := range out.vars {
 			w, ok := s.vars[sym]
 			if !ok {
@@ -825,6 +847,7 @@ func (f *fn) ret(st *flow, s *ast.Return) *flow {
 	out := st.clone()
 	out.dead = true
 	defer func() {
+		f.callbackExit(st)
 		f.c.info.Drops[s] = f.exitSyms(st, 0)
 	}()
 	if s.Value == nil {

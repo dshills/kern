@@ -672,6 +672,7 @@ func write(x: edit[u8]) { x = 1 }
 func read(x: view[u8]) {}
 func project(x: edit[u8]) -> edit[u8] { return x }
 func alias(s: edit[Scope]) -> edit[Scope] { return s }
+func scan(bytes: view[]u8) {}
 func twice(fn: closure()) { fn(); fn() }
 func attempt(fn: closure() -> Result[(), SpawnErr]) { r := fn() }
 func step() -> Result[(), SpawnErr] { return Ok(()) }
@@ -681,18 +682,34 @@ func f(c: bool, p: edit[Pool[u8]], i: PoolId[u8], k: PoolId[u8]) {
     with s := thread.scope() {
         `
 		const suffix = "\n    }\n    x = 2\n}\n"
+		// Check both implementations against the expected rule. Using
+		// either as the oracle alone used to miss the alias and loop cases.
+		reference := func(t *testing.T, body, want string) {
+			t.Helper()
+			for _, opt := range []string{"debug", "release"} {
+				ds := checkFilesAt([]*source.File{{Name: "main.kern", Bytes: []byte(prefix + body + suffix)}}, "hosted", opt)
+				if want == "" && len(ds) == 0 || len(ds) == 1 && string(ds[0].Code) == want {
+					continue
+				}
+				t.Fatalf("Go checker (%s) on %s: want %q, got %s", opt, body, want, render(ds))
+			}
+		}
 		for _, body := range []string{
 			"var y: u8; j := s.spawn(fill, out y)",
 			"t := thread.scope(); j := t.spawn(write, x)",
 			"y := 1u8; with t := alias(s) { j := t.spawn(write, y) }",
 			"t := thread.scope(); with u := alias(t) { j := u.spawn(read, x) }",
+			"j := s.spawn(read, Box[u8].new(42u8).get())",
 		} {
+			reference(t, body, "ACC_LIVE_ACROSS_SPAWN")
 			dir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(dir, "main.kern"), []byte(prefix+body+suffix), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if out := run(t, dir, 1, "main.kern"); !strings.Contains(out, " ACC_LIVE_ACROSS_SPAWN ") {
-				t.Fatalf("unexpected result for %s: %s", body, out)
+			for _, mode := range [][]string{nil, {"--release"}} {
+				if out := run(t, dir, 1, append(mode, "main.kern")...); !strings.Contains(out, " ACC_LIVE_ACROSS_SPAWN ") {
+					t.Fatalf("unexpected result for %s: %s", body, out)
+				}
 			}
 		}
 		for _, tc := range []struct{ name, bad, good string }{
@@ -709,10 +726,20 @@ func f(c: bool, p: edit[Pool[u8]], i: PoolId[u8], k: PoolId[u8]) {
 			{"continue", "while c { j := s.spawn(write, x); continue }", "while c { with t := thread.scope() { j := t.spawn(write, x); continue } }"},
 			{"next iteration writes", "while c { x = 1; j := s.spawn(read, x) }", "while c { n := x; j := s.spawn(read, x) }"},
 			{"branch", "if c { j := s.spawn(write, x) }; x = 1", "if c { j := s.spawn(write, x); return }; x = 1"},
+			{"exclusive arms", "if c { j := s.spawn(write, x) } else { x = 1 }; x = 2", "if c { j := s.spawn(write, x) } else { x = 1 }"},
+			{"alias break", "while c { with v := project(x) { j := s.spawn(write, v); break } }; x = 1", "while c { with v := project(x) { j := s.spawn(write, v); break } }"},
+			{"carried break", "while true { if c { break }; j := s.spawn(read, x) }; x = 1", "while true { if c { break }; j := s.spawn(read, x) }; n := x"},
+			{"condition", "while x == 1u8 { j := s.spawn(write, x) }", "while x == 1u8 { j := s.spawn(write, x); break }"},
+			{"grouped receiver", "j := (s).spawn(write, x); x = 2", "j := (s).spawn(read, x); n := x"},
+			{"frozen receiver", "with t := alias(s) { j := s.spawn(read, x) }", "with t := alias(s) { j := t.spawn(read, x) }"},
+			{"edit projection", "j := s.spawn(write, project(x))", "with v := project(x) { j := s.spawn(write, v) }"},
+			{"static storage", "j := s.spawn(read, project(x))", `j := s.spawn(scan, (("static")))`},
 			{"break", "while c { j := s.spawn(write, x); break }; x = 1", "while c { with t := thread.scope() { j := t.spawn(write, x); break } }; x = 1"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				dir := t.TempDir()
+				reference(t, tc.good, "")
+				reference(t, tc.bad, "ACC_CONFLICT")
 				for status, body := range []string{tc.good, tc.bad} {
 					if err := os.WriteFile(filepath.Join(dir, "main.kern"), []byte(prefix+body+suffix), 0600); err != nil {
 						t.Fatal(err)

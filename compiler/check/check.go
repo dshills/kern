@@ -254,13 +254,16 @@ type fn struct {
 	fd           *resolve.FuncDecl
 	now          int
 	accs         []*access // accesses of the current statement
-	encl         []*access // live accesses of enclosing bindings and scoped spawns
+	encl         []*access // live accesses of enclosing bindings
 	scopes       []*bindScope
 	unsafe       int
 	hasUnsafe    bool
 	accessParams []*resolve.Symbol // view/edit parameters (elision candidates)
 	params       map[string]*resolve.Symbol
-	loopDepth    int
+	watchLoop    bool
+	loopUses     []*access
+	parent       *fn          // enclosing function for a closure body
+	returned     []workerLoan // borrows surviving a callback invocation
 	outParams    []*resolve.Symbol
 	isDestructor bool
 	bindRoots    map[*resolve.Symbol]*result
@@ -279,7 +282,6 @@ type bindScope struct {
 	node     ast.Node
 	bindings []*resolve.Symbol
 	owned    []*resolve.Symbol // owned locals declared in this scope
-	spawns   []*access         // live accesses of scoped spawns belonging to this scope
 	encl     int               // length of f.encl at scope entry
 	scopeSym *resolve.Symbol   // the Scope binding for `with s := thread.scope()`
 	isLoop   bool              // the scope of a loop (break/continue exit up to it)

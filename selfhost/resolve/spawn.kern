@@ -140,7 +140,7 @@ impl Typing {
         if errors.len() != 0usize { return }
         x := f.ast.child(arg, 0usize)
         root := self.storage_root(f, x)
-        if root == 0usize && f.ast.kind(x) == syntax.N_STRING { return }
+        if root == 0usize && f.ast.kind(ungroup(f, x)) == syntax.N_STRING { return }
         owner := self.symbols.as_view()[scope]
         if scope == 0usize || owner.kind != syntax.N_NAME || owner.source == 0usize ||
             self.access_result(self.fact(owner.source)) || self.shape(owner.ty).key != self.core.scope {

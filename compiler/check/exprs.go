@@ -315,6 +315,7 @@ func (f *fn) expr(st *flow, e ast.Expr) *result {
 			f.consumeValue(branch, x.R)
 			merged := f.join([]*flow{st, branch}, x.Pos)
 			st.vars = merged.vars
+			st.workers = merged.workers
 			return &result{t: t}
 		}
 		f.consumeValue(st, x.R)
@@ -327,6 +328,7 @@ func (f *fn) expr(st *flow, e ast.Expr) *result {
 		// the error path exits every scope (spec §4.1 error propagation),
 		// after the operand's own moves have taken effect
 		f.c.info.Drops[x] = f.exitSyms(st, 0)
+		f.callbackExit(st)
 		for _, sym := range f.c.info.OutputArgs(x.X) {
 			st.vars[sym] = &varState{st: stInit}
 		}
@@ -568,15 +570,23 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 	if len(x.Args) == 0 {
 		return &result{t: t}
 	}
-	f.consumeValue(st, x.Args[0].X)
 	var scopeSym *resolve.Symbol
 	if info.Intrinsic == "scope.spawn" {
 		if fe, ok := x.Fn.(*ast.FieldExpr); ok {
-			if id, ok := fe.X.(*ast.Ident); ok {
-				scopeSym = f.c.info.Idents[id]
+			if receiver := f.expr(st, fe.X); receiver != nil {
+				scopeSym = f.workerScope(receiver.pl.root)
+				if receiver.isAccess {
+					f.closeAccess(receiver)
+				} else if receiver.pl.root != nil {
+					// The receiver must still be available, even when
+					// another binding has frozen its original name.
+					t := f.tick()
+					f.accs = append(f.accs, &access{pl: receiver.pl, kind: accView, start: t, end: t, pos: fe.X.Span()})
+				}
 			}
 		}
 	}
+	f.consumeValue(st, x.Args[0].X)
 	for i, a := range x.Args[1:] {
 		if i+1 >= len(info.Params) {
 			f.consumeValue(st, a.X)
@@ -586,7 +596,15 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 		switch p.Conv {
 		case ast.ConvView, ast.ConvEdit:
 			r := f.expr(st, a.X)
-			if r == nil || (r.pl.root == nil) {
+			if r == nil {
+				continue
+			}
+			if r.pl.root == nil {
+				// A literal has static storage. A temporary owner could
+				// be destroyed at the end of the spawning statement.
+				if _, literal := unparen(a.X).(*ast.StringLit); !literal {
+					f.errorf("ACC_LIVE_ACROSS_SPAWN", a.Pos, "worker argument needs storage that outlives the scope")
+				}
 				continue
 			}
 			kind := accView
@@ -601,17 +619,28 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 				continue
 			}
 			// scoped: the access lives until the end of the enclosing with-block
-			if scopeSym != nil && f.declaredInsideScope(r.pl.root, scopeSym) {
+			if scopeSym == nil {
+				f.errorf("ACC_LIVE_ACROSS_SPAWN", a.Pos, "borrowed worker arguments require a scope owned by a with block")
+				continue
+			}
+			if r.release {
+				f.errorf("ACC_LIVE_ACROSS_SPAWN", a.Pos, "worker argument would be released before the join")
+				continue
+			}
+			if f.declaredInsideScope(r.pl.root, scopeSym) {
 				f.errorf("ACC_LIVE_ACROSS_SPAWN", a.Pos, "%s is declared inside the scope block and would be released before the join", r.pl.root.Name)
+				continue
 			}
 			if r.isAccess {
 				f.closeAccess(r)
+				if r.acc.kind == accEdit {
+					f.errorf("ACC_CONFLICT", a.Pos, "bind the edit projection before spawning a worker")
+					continue
+				}
 			}
-			acc := &access{pl: r.pl, kind: kind, start: f.tick(), end: forever, pos: a.Pos, label: "spawn"}
+			acc := &access{pl: r.pl, kind: kind, start: f.tick(), end: forever, pos: a.Pos}
 			f.accs = append(f.accs, acc)
-			if sc := f.scopeFor(scopeSym); sc != nil {
-				sc.spawns = append(sc.spawns, &access{pl: r.pl, kind: kind, start: 0, end: forever, pos: a.Pos, label: "spawn", twin: acc})
-			}
+			st.workers = append(st.workers, workerLoan{scope: scopeSym, acc: acc})
 		default:
 			f.consumeValue(st, a.X)
 		}
@@ -753,17 +782,19 @@ func (f *fn) checkAtomicOrdering(x *ast.CallExpr, info *resolve.CallInfo) {
 	}
 }
 
-func unwrapClosure(e ast.Expr) *ast.ClosureExpr {
+func unparen(e ast.Expr) ast.Expr {
 	for {
-		switch x := e.(type) {
-		case *ast.Paren:
-			e = x.X
-		case *ast.ClosureExpr:
-			return x
-		default:
-			return nil
+		p, ok := e.(*ast.Paren)
+		if !ok {
+			return e
 		}
+		e = p.X
 	}
+}
+
+func unwrapClosure(e ast.Expr) *ast.ClosureExpr {
+	cl, _ := unparen(e).(*ast.ClosureExpr)
+	return cl
 }
 
 // declaredInsideScope reports whether sym's underlying storage, or any
@@ -777,11 +808,11 @@ func (f *fn) declaredInsideScope(sym, scopeSym *resolve.Symbol) bool {
 		if cur.Kind != resolve.SymAccess {
 			return cur.ID > scopeSym.ID
 		}
-		br := f.bindRoots[cur]
+		br := f.binding(cur)
 		if br == nil {
 			return cur.ID > scopeSym.ID
 		}
-		if cur.ID > scopeSym.ID && (br.release || br.owned) {
+		if cur.ID > scopeSym.ID && (br.release || !br.isAccess) {
 			return true
 		}
 		if br.pl.root == nil || br.pl.root == cur {
@@ -833,7 +864,15 @@ func (f *fn) closureArg(st *flow, cl *ast.ClosureExpr) []*access {
 		f.accs = append(f.accs, acc)
 		accs = append(accs, acc)
 	}
-	f.checkClosureBody(cl, info)
+	// A callee may invoke the closure repeatedly. Borrowing its captures
+	// again must be legal while the previous invocation's workers run.
+	for _, w := range f.checkClosureBody(cl, info) {
+		a := *w.acc
+		a.start = f.tick()
+		w.acc = &a
+		st.workers = append(st.workers, w)
+		f.accs = append(f.accs, &a)
+	}
 	return accs
 }
 
@@ -842,9 +881,9 @@ func (f *fn) closureArg(st *flow, cl *ast.ClosureExpr) []*access {
 // roots (read-only when captured by view), and its returns are typed by the
 // closure's result. Unsafe inside the body counts for the enclosing
 // function's contract obligation.
-func (f *fn) checkClosureBody(cl *ast.ClosureExpr, info *resolve.ClosureInfo) {
+func (f *fn) checkClosureBody(cl *ast.ClosureExpr, info *resolve.ClosureInfo) []workerLoan {
 	fd := &resolve.FuncDecl{Name: "closure", Ret: info.Type.Ret, Pos: cl.Pos, Type: info.Type}
-	nf := &fn{c: f.c, file: f.file, fd: fd, params: map[string]*resolve.Symbol{}, unsafe: f.unsafe, captureConv: map[*resolve.Symbol]ast.Conv{}}
+	nf := &fn{c: f.c, file: f.file, fd: fd, params: map[string]*resolve.Symbol{}, unsafe: f.unsafe, captureConv: map[*resolve.Symbol]ast.Conv{}, parent: f}
 	st := newFlow()
 	for _, sym := range info.Params {
 		nf.params[sym.Name] = sym
@@ -878,6 +917,7 @@ func (f *fn) checkClosureBody(cl *ast.ClosureExpr, info *resolve.ClosureInfo) {
 	}
 	end := nf.block(st, cl.Body)
 	if !end.dead {
+		nf.callbackExit(end)
 		nf.normalReturn(end, cl.Body.Pos)
 		f.c.info.Drops[cl] = nf.exitSyms(end, 0)
 	}
@@ -885,4 +925,5 @@ func (f *fn) checkClosureBody(cl *ast.ClosureExpr, info *resolve.ClosureInfo) {
 	if nf.hasUnsafe {
 		f.hasUnsafe = true
 	}
+	return nf.returned
 }

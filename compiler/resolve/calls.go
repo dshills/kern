@@ -582,6 +582,13 @@ func (c *fnCtx) spawn(sc *scope, x *ast.CallExpr, info *CallInfo, kind string, w
 				c.errorf("ACC_LIVE_ACROSS_SPAWN", x.Args[0].Pos, "thread.spawn requires a function whose parameters are all own")
 			}
 		}
+	} else {
+		for _, p := range ft.Params {
+			if p.Conv == ast.ConvOut {
+				c.errorf("ACC_LIVE_ACROSS_SPAWN", x.Args[0].Pos, "a scoped worker cannot initialize an out argument at spawn time")
+				break
+			}
+		}
 	}
 	info.Params = append([]FuncParam{{Conv: ast.ConvValue, Type: ft}}, ft.Params...)
 	c.checkArgs(sc, x, info, ft.Params, x.Args[1:], nil, nil)
