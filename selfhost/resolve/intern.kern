@@ -1,0 +1,47 @@
+// Type IDs stay in insertion order. The index only contains composite
+// types, so zero is an empty slot and the primitive IDs never move.
+module resolve
+
+func type_hash(t: Ty) -> usize {
+    h := wrapping_mul(t.tag, 16777619usize) ^ t.key
+    h = wrapping_mul(h, 16777619usize) ^ t.a
+    h = wrapping_mul(h, 16777619usize) ^ t.b
+    return h ^ (h >> 16u32)
+}
+
+impl Typing {
+    func type_slot(view self, ty: Ty) -> usize {
+        mask := self.type_slots.len() - 1usize
+        slot := type_hash(ty) & mask
+        while true {
+            id := self.type_slots.as_view()[slot]
+            if id == 0usize || self.arena.as_view()[id] == ty { return slot }
+            slot = (slot + 1usize) & mask
+        }
+        return slot
+    }
+
+    func grow_types(edit self) {
+        size := self.type_slots.len() * 2usize
+        if size == 0usize { size = 16usize }
+        self.type_slots.clear()
+        self.type_slots.resize(size, 0usize)
+        for id in (UNIT + 1usize)..self.arena.len() {
+            slot := self.type_slot(self.arena.as_view()[id])
+            with cell := self.type_slots.at(slot) { cell = id }
+        }
+    }
+
+    func intern(edit self, tag: usize, key: usize, a: usize, b: usize) -> usize {
+        ty := Ty { tag: tag, key: key, a: a, b: b }
+        id := self.arena.len()
+        // No deletion or tombstones. Keep at least half the slots free.
+        if id - (UNIT + 1usize) >= self.type_slots.len() / 2usize { self.grow_types() }
+        slot := self.type_slot(ty)
+        found := self.type_slots.as_view()[slot]
+        if found != 0usize { return found }
+        self.arena.push(ty)
+        with cell := self.type_slots.at(slot) { cell = id }
+        return id
+    }
+}

@@ -872,7 +872,12 @@ imported calls such as `lib.Id(1)` but treats `lib.Id[u8]` as indexing.
 The Kern checker follows that behavior.
 
 The [type arena](resolve/types.kern) gives each structural type a numeric
-ID. Named types and type parameters retain their declaration IDs. The
+ID. Its [lookup index](resolve/intern.kern) stores IDs in a power-of-two
+table with linear probing. A hit must match all four fields of the type.
+Only the arena assigns new IDs, so rebuilding the index preserves the
+order of specialization and emission. The [growth test](resolve/intern_test.kern)
+forces a collision at the last slot and checks IDs after repeated expansion.
+Named types and type parameters retain their declaration IDs. The
 [call checker](resolve/instantiate.kern) substitutes type arguments in
 a fresh environment for each call. It checks arity, argument types and
 selected `Copy` requirements. The [expression pass](resolve/expressions.kern)

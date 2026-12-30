@@ -128,6 +128,7 @@ struct Typing nocopy {
     context: usize
     return_type: usize
     arena: Vec[Ty]
+    type_slots: Vec[usize]
     members: Vec[MemberType]
     receiver: usize
     labels: Vec[str.String]
@@ -156,7 +157,7 @@ func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> 
         cap_uses: Vec[CapUse].new(), releases: Vec[ReleaseTarget].new(), providers: Vec[usize].new(), core: zero[SpawnTypes](), has_packed: false, collecting: true, has_unsafe: false, inside_unsafe: false, obligations: Vec[MarkerCheck].new(),
         bounds: Vec[Bound].new(), impls: Vec[Implementation].new(), context: 0usize, return_type: UNIT,
         second: Vec[SecondBinding].new(), members: Vec[MemberType].new(), receiver: 0usize,
-        arena: Vec[Ty].new(), labels: Vec[str.String].new(), prefixes: Vec[str.String].new(), symbols: Vec[SymbolType].new(), offsets: Vec[usize].new(),
+        arena: Vec[Ty].new(), type_slots: Vec[usize].new(), labels: Vec[str.String].new(), prefixes: Vec[str.String].new(), symbols: Vec[SymbolType].new(), offsets: Vec[usize].new(),
         ids: Vec[usize].new(), call_modes: Vec[CallMode].new(), facts: Vec[usize].new(), offset: 0usize,
         has_budgets: false, test_budgets: false, std_files: 0usize, std_calls: 0usize, std_instances: 0usize, std_bodies: 0usize, signatures: 0usize, calls: 0usize, instances: 0usize, pending: Vec[usize].new(), deferred: 0usize
     }
@@ -298,16 +299,6 @@ impl Typing {
         return lo
     }
 
-    func intern(edit self, tag: usize, key: usize, a: usize, b: usize) -> usize {
-        i := UNIT + 1usize
-        while i < self.arena.len() {
-            t := self.arena.as_view()[i]
-            if t.tag == tag && t.key == key && t.a == a && t.b == b { return i }
-            i = i + 1usize
-        }
-        self.arena.push(Ty { tag: tag, key: key, a: a, b: b })
-        return i
-    }
     func shape(view self, t: usize) -> Ty { return self.arena.as_view()[t] }
     func id(view self, n: usize) -> usize { return self.ids.as_view()[self.offset + n] }
     func symbol(view self, n: usize) -> SymbolType { return self.symbols.as_view()[self.id(n)] }

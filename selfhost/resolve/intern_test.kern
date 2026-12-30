@@ -1,0 +1,39 @@
+module resolve
+
+func test_intern_index() {
+    g := new_graph()
+    errors := new_diagnostics()
+    idx := resolve_graph(g, errors)
+    c := new_typing(g, idx, errors)
+    expect(errors.len() == 0usize)
+    for id in 0usize..(UNIT + 1usize) { expect(c.shape(id).tag == id) }
+
+    // Force a collision in the last slot, including wraparound to slot zero.
+    keys := Vec[usize].new()
+    for i in 1usize..512usize {
+        if (type_hash(Ty { tag: ARRAY, key: i, a: U8, b: 0usize }) & 15usize) == 15usize {
+            keys.push(i)
+            if keys.len() == 2usize { break }
+        }
+    }
+    expect(keys.len() == 2usize)
+    for i in 0usize..2usize {
+        expect(c.intern(ARRAY, keys.as_view()[i], U8, 0usize) == UNIT + 1usize + i)
+    }
+    // Repeated growth must preserve insertion order and all four key fields.
+    base := c.arena.len()
+    for i in 0usize..2048usize {
+        expect(c.intern(LINK, 0usize, U8, i) == base + i)
+    }
+    expect(c.intern(LINK, 1usize, U8, 0usize) == base + 2048usize)
+    expect(c.intern(LINK, 0usize, I8, 0usize) == base + 2049usize)
+    expect(c.intern(FUNCTION, 0usize, U8, 0usize) == base + 2050usize)
+    for i in 0usize..2048usize {
+        j := 2047usize - i
+        expect(c.intern(LINK, 0usize, U8, j) == base + j)
+    }
+    for i in 0usize..2usize {
+        expect(c.intern(ARRAY, keys.as_view()[i], U8, 0usize) == UNIT + 1usize + i)
+    }
+    expect(c.arena.len() == base + 2051usize)
+}

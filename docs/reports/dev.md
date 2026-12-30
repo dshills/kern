@@ -7,6 +7,39 @@ inside one function of the 20,304-line stress program in **11.66 ms**,
 down from **35.89 ms** for a fresh process. Rebuilding the native executable
 saved only about 6 ms. Both builds already had a warm LLVM object cache.
 
+## Type lookup in fresh compiler processes
+
+The native profiler identified a linear search in `Typing.intern` when
+Kern checked its own source. A [lookup table](../../selfhost/resolve/intern.kern)
+now indexes composite types by tag, declaration or length, and both child
+IDs. The original arena still assigns IDs in insertion order.
+
+Measured on 30 December 2026, each cell gives the median before and after
+indexing in milliseconds. Both compilers processed the same source tree.
+
+| Host and raw samples | Compiler check | Release LLVM emission | Small example check |
+| --- | ---: | ---: | ---: |
+| [M4 Pro, macOS](dev/macos-type-index.csv) | 229.46 → 112.33 | 426.43 → 309.77 | 7.41 → 5.64 |
+| [Ryzen 7 9800X3D, Linux](dev/linux-type-index.csv) | 187.24 → 110.21 | 365.70 → 288.56 | 4.52 → 3.23 |
+
+The [comparison](../../bench/dev/selfhost_frontend.py) starts a new process
+for each measurement. One warmup per compiler precedes 15 paired rounds
+with alternating order. The check and LLVM workloads use `selfhost/main.kern`.
+The small example uses `examples/selfhost_ir/main.kern`. LLVM emission
+includes Kern's release passes and writing the IR to the null device.
+Clang optimization, machine code generation and linking are excluded.
+Both hosts produced identical LLVM before and after indexing on the compiler
+in debug and release. A separate comparison of 12 generated cases per host
+checked type reports, emitted LLVM and diagnostics after a broken return.
+
+To reproduce, keep a release build of `kern-self` from `2037890` as
+`BEFORE` and rebuild the indexed compiler in `dist/bootstrap`. Run from
+the checkout root on each host.
+
+```sh
+python3 bench/dev/selfhost_frontend.py --before "$BEFORE" --rounds 15 > samples.csv
+```
+
 ## Self-hosted compiler checks
 
 On 30 December 2026, the Kern-built driver checked an edit to its own
