@@ -34,11 +34,22 @@ impl Typing {
         return ret.tag == NAMED && ret.key == t.key && self.shape(ret.a).b == self.shape(t.a).b
     }
 
+    // Stripping an access for inference does not grant ownership of the
+    // underlying value. Only Copy projections can satisfy a value context.
+    func borrowed_owner(edit self, raw: usize) -> bool {
+        value := self.value(raw)
+        return raw != value && self.shape(value).tag != SLICE && self.move_only(value)
+    }
+
     func expect_expr(edit self, f: view[Unit], n: usize, want: usize, errors: edit[Diagnostics]) -> usize {
         got := self.expr(f, n, want, errors)
         if got != want {
             before := errors.len()
-            self.require_type(f, n, self.value(want), self.value(got), errors)
+            if want != 0usize && want == self.value(got) && self.borrowed_owner(got) {
+                self.require_type(f, n, want, got, errors)
+            } else {
+                self.require_type(f, n, self.value(want), self.value(got), errors)
+            }
             if errors.len() != before { literal_fix(f, n, want, errors) }
         }
         return got

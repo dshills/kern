@@ -89,18 +89,52 @@ func TestValidatorIndexOverlap(t *testing.T) {
 	left := []PathElem{{Kind: PathIndex, Index: a}}
 	right := []PathElem{{Kind: PathIndex, Index: b}}
 	for _, tc := range []struct {
-		name string
-		def  Instr
-		want bool
+		name                 string
+		def                  Instr
+		want, separateFields bool
 	}{
-		{"different literals", &Const{Dst: b, Int: 1}, false},
-		{"same literal", &Const{Dst: b, Int: 0}, true},
-		{"unknown", &Call{Dsts: []*Value{b}}, true},
+		{"different literals", &Const{Dst: b, Int: 1}, false, false},
+		{"same literal", &Const{Dst: b, Int: 0}, true, false},
+		{"unknown", &Call{Dsts: []*Value{b}}, true, true},
 	} {
 		f := &Func{Blocks: []*Block{{Instrs: []Instr{&Const{Dst: a}}}, {Instrs: []Instr{tc.def}}}}
 		v := validator{f: f}
 		if got := v.overlap(left, right); got != tc.want {
 			t.Errorf("%s: overlap=%v", tc.name, got)
+		}
+		x := append(left, PathElem{Kind: PathField, Field: 0})
+		y := append(right, PathElem{Kind: PathField, Field: 1})
+		if got := v.overlap(x, y); got != tc.separateFields {
+			t.Errorf("%s, different fields: overlap=%v", tc.name, got)
+		}
+	}
+}
+
+func TestValidatorSliceOverlap(t *testing.T) {
+	zero, one, two, max, unknown := &Value{}, &Value{}, &Value{}, &Value{}, &Value{}
+	v := validator{consts: map[*Value]*Const{
+		zero: {}, one: {Int: 1}, two: {Int: 2}, max: {Int: ^uint64(0)},
+	}}
+	first := PathElem{Kind: PathSlice, Lo: zero, Hi: one}
+	for _, tc := range []struct {
+		name    string
+		path    PathElem
+		overlap bool
+	}{
+		{"same", first, true},
+		{"adjacent", PathElem{Kind: PathSlice, Lo: one, Hi: two}, false},
+		{"larger", PathElem{Kind: PathSlice, Lo: zero, Hi: two}, true},
+		{"dynamic", PathElem{Kind: PathSlice, Lo: one, Hi: unknown}, true},
+		{"open", PathElem{Kind: PathSlice, Lo: one}, true},
+		{"reversed", PathElem{Kind: PathSlice, Lo: two, Hi: one}, true},
+		{"inside", PathElem{Kind: PathIndex, Index: zero}, true},
+		{"end", PathElem{Kind: PathIndex, Index: one}, false},
+		{"unknown index", PathElem{Kind: PathIndex, Index: unknown}, true},
+		{"overflow", PathElem{Kind: PathIndex, Index: max}, true},
+	} {
+		a, b := []PathElem{first}, []PathElem{tc.path}
+		if v.overlap(a, b) != tc.overlap || v.overlap(b, a) != tc.overlap {
+			t.Errorf("%s: expected overlap=%v in both directions", tc.name, tc.overlap)
 		}
 	}
 }

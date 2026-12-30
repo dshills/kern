@@ -1244,6 +1244,10 @@ condition that can succeed, stop the loop or propagate an error.
 arguments borrowed through a call and protect a `with` subject for the
 duration of its block. Returning a reference through a helper still fails
 if it depends on a mutex guard that will release at block exit.
+The [projection tests](../tests/selfhost_projection_ownership_test.go)
+check that a returned access stays live while a subscript evaluates its
+index or bounds. They also cover moves through borrowed fields and
+elements, including inferred array initializers.
 
 ```sh
 # Reports OWN_CONDITIONAL_MOVE for b, then accepts the matching drop.

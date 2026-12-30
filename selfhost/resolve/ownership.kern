@@ -78,7 +78,8 @@ impl Typing {
             // does not look like a second access to the entire global.
             root := self.constant_root(id)
             if root != 0usize && self.symbols.as_view()[root].kind == syntax.N_GLOBAL {
-                if first != 0usize { self.flow_indices(f, n, base, at, 0usize, st, errors) }
+                if first != 0usize { self.flow_projection(f, n, base, mode, st, errors) }
+                if errors.len() != 0usize { return }
                 overlap := self.overlaps_live(f, st, root, n, mode == STORE || mode == CONSUME, st.active.len())
                 if overlap.found { self.conflict(f, n, overlap, "thread-local place is already borrowed", errors) }
                 return
@@ -88,7 +89,7 @@ impl Typing {
                 f.error(n, "ACC_CONFLICT", "place is borrowed by a scoped worker", errors)
             }
             if base != n { self.flow_expr(f, base, READ, st, errors) }
-            if first != 0usize { self.flow_indices(f, n, base, at, 0usize, st, errors) }
+            if first != 0usize { self.flow_projection(f, n, base, mode, st, errors) }
         } else {
             if st.slots.as_view()[at].borrowed && (f.ast.kind(n) == syntax.N_DROP ||
                 (f.ast.kind(n) == syntax.N_MOVE && (self.symbols.as_view()[id].projection != 0usize || self.symbols.as_view()[id].kind == syntax.N_NAME))) {
@@ -144,6 +145,25 @@ impl Typing {
                     st.set_whole(at, MOVED)
                 }
             }
+        }
+    }
+
+    // A call such as v.as_view() or a constant alias of thread-local
+    // storage has produced an access before the index or slice bounds run.
+    // Keep its source live up to the reborrow, including on a store.
+    func flow_projection(edit self, f: view[Unit], n: usize, base: usize, mode: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        mark := st.active.len()
+        tag := self.shape(self.fact(base)).tag
+        if tag == VIEW || tag == EDIT {
+            permission := 1usize
+            if tag == EDIT { permission = FREEZE }
+            self.hold(f, st, base, base, permission, mark, errors)
+        }
+        self.flow_indices(f, n, base, st.slots.len(), 0usize, st, errors)
+        st.active.resize(mark, zero[Holding]())
+        if errors.len() == 0usize && (tag == VIEW || tag == EDIT) &&
+            (mode == VALUE || mode == TRY_CALL) && self.move_only(self.fact(n)) {
+            f.error(n, "OWN_PARTIAL_MOVE", "cannot move a field or element through a projection, use take or replace", errors)
         }
     }
 
@@ -347,6 +367,11 @@ impl Typing {
             self.flow_expr(f, a, mode, st, errors)
         } else if k == syntax.N_CALL {
             self.flow_call(f, n, mode, st, errors)
+            // Inferred values (e.g. the first element of an array) may
+            // have no expected type to enforce the Copy requirement.
+            if errors.len() == 0usize && (mode == VALUE || mode == TRY_CALL) && self.borrowed_owner(self.fact(n)) {
+                f.error(n, "OWN_PARTIAL_MOVE", "cannot move a borrowed value through a projection", errors)
+            }
         } else if k == syntax.N_TRY {
             self.flow_expr(f, a, TRY_CALL, st, errors)
             if st.callback { self.callback_exits.extend(st.loans.as_view()) }

@@ -310,6 +310,12 @@ Accesses are checked for conflict only while simultaneously live, and liveness f
 Likewise `v.push(v.get(0usize))` and `self.setp(n, self.pstart(x))` are accepted: each read of the edited place ends, leaving a `Copy` value, before the call starts. A `view` argument of the same place (`both(v, v)` with `edit` then `view` parameters), an `edit` or `take` of it in a later argument, a live binding of it, and a receiver that is a projection or an indexed place (`v.at(0usize).set(v.len())`, `xs[i].set(xs[0usize].n)`) are still rejected under Rule 5.4.4. (ADR-016, specs/two-phase-edit.)
 
 ### Rule 5.4.4 — Conflict
+In `v.as_view()[index(v)]`, the view is live while `index(v)` runs.
+The function can read the vector, but it cannot append to it or move it.
+The same rule applies while evaluating either bound of a slice. If the
+index calculation needs to edit the vector, compute the index in a
+separate statement before creating the view.
+
 Two simultaneously live accesses with the same root conflict iff their paths overlap and at least one is `edit`, `consume` or `init`. Paths overlap iff one is a prefix of the other; or they index the same array or sequence with indices that are not both compile-time constants with different values; or either is a sub-slice `a[i:j]` of the same array or sequence, unless both the slice bounds and the other index or bounds are compile-time constants and the ranges are disjoint. Accesses with different roots never conflict. A conflict involving a `consume` of a variable is reported under Rule 5.1.4; every other conflict is reported here. Any access to a root place that is already moved is reported under Rule 5.1.4. The check is syntactic path disjointness plus lexical scope: there is no non-lexical lifetime inference, the constant cases above are the only static disjointness facts, and every other pair of indices or slices into one array or sequence is treated as overlapping, so disjointness is otherwise established only at runtime by a multi-access function (Rule 5.3.4), whose check `show-bounds-checks` reports. (B-tree split, evaluation §8.1; the rejected form is its deliberate negative case.)
 Diagnostics: `ACC_CONFLICT`
 Accepted:

@@ -695,15 +695,40 @@ func (v *validator) overlap(a, b []PathElem) bool {
 				return false
 			}
 		case x.Kind == PathIndex && y.Kind == PathIndex:
-			if a, b := v.constant(x.Index), v.constant(y.Index); a != nil && b != nil && a.Int != b.Int {
+			a, b := v.constant(x.Index), v.constant(y.Index)
+			if a == nil || b == nil || a.Neg || b.Neg {
+				return true
+			}
+			if a.Int != b.Int {
 				return false
 			}
-			return true
+			// Equal literal indices may still select distinct fields.
+		case x.Kind == PathSlice || y.Kind == PathSlice:
+			lo, hi, left := v.literalRange(x)
+			start, end, right := v.literalRange(y)
+			return !left || !right || (hi > start && end > lo)
 		default:
 			return true
 		}
 	}
 	return true
+}
+
+// Rule 5.4.4 uses half-open ranges. Never infer disjointness from
+// dynamic bounds or an index whose exclusive end would wrap.
+func (v *validator) literalRange(p PathElem) (uint64, uint64, bool) {
+	switch p.Kind {
+	case PathIndex:
+		if i := v.constant(p.Index); i != nil && !i.Neg && i.Int != ^uint64(0) {
+			return i.Int, i.Int + 1, true
+		}
+	case PathSlice:
+		lo, hi := v.constant(p.Lo), v.constant(p.Hi)
+		if lo != nil && hi != nil && !lo.Neg && !hi.Neg && lo.Int <= hi.Int {
+			return lo.Int, hi.Int, true
+		}
+	}
+	return 0, 0, false
 }
 
 // isAncestor reports whether anc is from or an ancestor of from in the

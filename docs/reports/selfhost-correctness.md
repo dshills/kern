@@ -10,6 +10,37 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Borrowed elements and subscript evaluation
+
+At `989f71f`, the Kern checker accepted `v.as_view()[bump(v)]` even
+when `bump` appended to the vector and could relocate its storage.
+The view already exists when the index runs. Both compilers also
+accepted moving a `Box` out of `boxes.as_view()[0usize]`, leaving the
+vector responsible for the same box. These are high-severity ownership
+errors. The review checked the invalid programs without running them.
+
+The Kern checker now keeps the source borrowed through the index or
+both slice bounds, including stores and constant aliases of thread-local
+storage. Both checkers require a copyable value for an implicit read
+through a borrowed field or element. The [projection tests](../../tests/selfhost_projection_ownership_test.go)
+check diagnostic codes and source ranges, verify that rejected builds
+leave no LLVM or executable, and compare incremental checks with clean ones.
+
+A valid case also exposed a disagreement between the Go checker and
+its IR validator. The validator rejected simultaneous edits to adjacent
+literal slices. It now compares half-open ranges and distinguishes
+fields at the same literal index. The [IR tests](../../compiler/ir/validate_state_test.go)
+cover dynamic bounds, reversed ranges and overflow. In debug and release,
+both compilers print `55033434667` for the positive case covering disjoint
+edits, explicit copying and replacement.
+
+On macOS arm64 and Linux x86-64, all 200 self-hosting test groups
+passed, including 647 IR cases. Each host also passed 17 related
+runtime fixtures under AddressSanitizer and UndefinedBehaviorSanitizer.
+The native seed and the updated Go bootstrap produced identical final
+compilers on each host. The relocated kits rebuilt and recovered from
+a failed update without invoking Go.
+
 ## Copying shared atomic cells
 
 At `fc4cf4d`, both native backends emitted ordinary loads for an explicit

@@ -216,7 +216,7 @@ impl Typing {
         } else if k == syntax.N_ASSIGN {
             lhs := self.expr(f, a, 0usize, errors)
             if !self.is_place(f, a) || !self.demand_edit(f, a) { f.error(a, "ASSIGN_IMMUTABLE", "assignment through a read-only binding", errors) }
-            rhs := self.expect_expr(f, b, lhs, errors)
+            rhs := self.expect_expr(f, b, self.value(lhs), errors)
         } else if k == syntax.N_IF || k == syntax.N_WHILE {
             condition := self.expect_expr(f, a, BOOL, errors)
             self.statement(f, b, ret, has_result, errors)

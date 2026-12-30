@@ -185,7 +185,15 @@ func (f *fn) consumeResult(st *flow, e ast.Expr, r *result) *result {
 		return nil
 	}
 	if r.isAccess {
-		// reading through a projection consumes it: its interval ends here
+		// Selecting a field or element through a projection can yield a
+		// plain value type. It still belongs to the borrowed storage.
+		t := r.t
+		if a, ok := t.(*resolve.Access); ok && !a.Seq {
+			t = a.Elem
+		}
+		if _, seq := t.(*resolve.Access); !seq && t != nil && !resolve.IsCopy(t) {
+			f.errorf("OWN_PARTIAL_MOVE", unparen(e).Span(), "cannot move a borrowed value through a projection; use take or replace")
+		}
 		f.closeAccess(r)
 		return r
 	}

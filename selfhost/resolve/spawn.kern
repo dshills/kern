@@ -207,13 +207,14 @@ struct Interval { known: bool; lo: u64; hi: u64 }
 func interval(f: view[Unit], n: usize) -> Interval {
     a := f.ast.child(n, 1usize)
     if f.ast.kind(n) == syntax.N_INDEX {
-        index := f.ast.child(a, 0usize)
+        index := ungroup(f, f.ast.child(a, 0usize))
         if f.ast.kind(index) == syntax.N_INT {
             v := f.ast.number(index)
             if v < 18446744073709551615u64 { return Interval { known: true, lo: v, hi: v + 1u64 } }
         }
     } else if f.ast.kind(n) == syntax.N_SLICEX {
-        b := f.ast.child(n, 2usize)
+        a = ungroup(f, a)
+        b := ungroup(f, f.ast.child(n, 2usize))
         if f.ast.kind(a) == syntax.N_INT && f.ast.kind(b) == syntax.N_INT {
             return Interval { known: true, lo: f.ast.number(a), hi: f.ast.number(b) }
         }
