@@ -8,12 +8,13 @@ const COPY_BOUND: usize = 1usize
 const SEND_BOUND: usize = 2usize
 const SHARE_BOUND: usize = 3usize
 
-struct Bound { variable: usize; iface: usize; marker: usize; scope: usize }
+struct Bound { variable: usize; args: usize; iface: usize; marker: usize; scope: usize }
+struct BoundSite { index: usize; offset: usize; name: usize }
 struct MarkerCheck { offset: usize; context: usize; site: usize; actual: usize; bound: Bound }
-struct Implementation { owner: usize; iface: usize }
+struct Implementation { owner: usize; iface: usize; pattern: usize; args: usize }
 
 impl Typing {
-    func record_bounds(edit self, f: view[Unit], n: usize, scope: usize, errors: edit[Diagnostics]) {
+    func record_bounds(edit self, f: view[Unit], n: usize, scope: usize, sites: edit[Vec[BoundSite]], errors: edit[Diagnostics]) {
         variable := self.symbol(n).ty
         list := f.ast.child(n, 0usize)
         i := 0usize
@@ -29,13 +30,20 @@ impl Typing {
                 f.error(b, "NAME_UNRESOLVED", f.ast.spelling(b), errors)
                 continue
             }
-            self.bounds.push(Bound { variable: variable, iface: iface, marker: marker, scope: scope })
+            args := f.ast.child(b, 0usize)
+            if self.symbol(b).arity != f.ast.child_count(args) {
+                f.error(b, "TYPE_ARITY", f.ast.spelling(b), errors)
+                continue
+            }
+            actuals := self.type_list(f, args, false, errors)
+            if actuals != 0usize { sites.push(BoundSite { index: self.bounds.len(), offset: self.offset, name: b }) }
+            self.bounds.push(Bound { args: actuals, variable: variable, iface: iface, marker: marker, scope: scope })
         }
     }
 
     // Register the whole graph before reading signatures. A type argument
     // in an earlier declaration may rely on an impl in a later file.
-    func index_impls(edit self, f: view[Unit], list: usize, errors: edit[Diagnostics]) {
+    func index_impls(edit self, f: view[Unit], list: usize, sites: edit[Vec[BoundSite]], errors: edit[Diagnostics]) {
         i := 0usize
         while i < f.ast.child_count(list) {
             n := f.ast.child(list, i)
@@ -59,10 +67,12 @@ impl Typing {
                                 break
                             }
                         }
-                        self.impls.push(Implementation { owner: owner, iface: iface })
+                        pattern := self.parameters(f, f.ast.child(target, 0usize))
+                        actuals := self.type_list(f, f.ast.child(name, 0usize), false, errors)
+                        self.impls.push(Implementation { owner: owner, iface: iface, pattern: pattern, args: actuals })
                     }
                 }
-                self.index_impls(f, f.ast.child(n, 3usize), errors)
+                self.index_impls(f, f.ast.child(n, 3usize), sites, errors)
             } else if k == syntax.N_FUNC {
                 clauses := f.ast.child(n, 4usize)
                 j := 0usize
@@ -75,23 +85,30 @@ impl Typing {
                         if self.id(f.ast.child(own_params, p)) == self.id(clause) { scope = 0usize }
                         p = p + 1usize
                     }
-                    self.record_bounds(f, clause, scope, errors)
+                    self.record_bounds(f, clause, scope, sites, errors)
                     j = j + 1usize
                 }
             }
         }
     }
 
-    func satisfies(view self, actual: usize, required: Bound) -> bool {
+    func satisfies(edit self, actual: usize, required: Bound) -> bool {
         if self.shape(actual).tag == PARAM {
             for b in self.bounds.as_view() {
-                if b.variable == actual && (b.scope == 0usize || b.scope == self.context) && b.iface == required.iface && b.marker == required.marker { return true }
+                if b.variable == actual && (b.scope == 0usize || b.scope == self.context) && b.iface == required.iface && b.args == required.args && b.marker == required.marker { return true }
             }
             return false
         }
         key := self.owner_key(actual)
-        for pair in self.impls.as_view() {
-            if pair.owner == key && pair.iface == required.iface { return true }
+        for i in 0usize..self.impls.len() {
+            pair := self.impls.as_view()[i]
+            if pair.owner != key || pair.iface != required.iface { continue }
+            if pair.args == 0usize { return required.args == 0usize }
+            // Impl parameters can be renamed and appear nested in interface
+            // arguments. Substitute the actual owner's type arguments first.
+            subst := Vec[Argument].new()
+            if !self.bind_types(pair.pattern, self.shape(actual).a, subst) { return false }
+            return self.substitute(pair.args, subst) == required.args
         }
         return false
     }
@@ -103,7 +120,7 @@ impl Typing {
         i := 0usize
         while i < self.obligations.len() {
             check := self.obligations.as_view()[i]
-            while self.offsets.as_view()[file] != check.offset { file = file + 1usize }
+            if self.offsets.as_view()[file] != check.offset { file = self.file_for_offset(check.offset) }
             self.context = check.context
             self.require_bound(g.files.get(file), check.site, check.actual, check.bound, errors)
             i = i + 1usize
@@ -114,11 +131,11 @@ impl Typing {
 
     func require_bound(edit self, f: view[Unit], site: usize, actual: usize, b: Bound, errors: edit[Diagnostics]) {
         if actual == 0usize { return }
+        if self.collecting {
+            self.obligations.push(MarkerCheck { offset: self.offset, context: self.context, site: site, actual: actual, bound: b })
+            return
+        }
         if b.marker != 0usize {
-            if self.collecting {
-                self.obligations.push(MarkerCheck { offset: self.offset, context: self.context, site: site, actual: actual, bound: b })
-                return
-            }
             if self.has_marker(actual, b.marker) { return }
             if b.marker == FFI_VALUE {
                 f.error(site, "FFI_UNSUPPORTED_TYPE", "type cannot cross the C ABI", errors)
@@ -135,16 +152,31 @@ impl Typing {
         if b.marker == COPY_BOUND { msg.push_str("Copy") }
         if b.marker == SEND_BOUND { msg.push_str("Send") }
         if b.marker == SHARE_BOUND { msg.push_str("Share") }
-        if b.iface != 0usize { msg.push_str(self.labels.get(b.iface).as_view()) }
+        if b.iface != 0usize {
+            msg.push_str(self.labels.get(b.iface).as_view())
+            if b.args != 0usize {
+                msg.push(91u8)
+                arg := b.args
+                while arg != 0usize {
+                    self.describe(self.shape(arg).a, msg)
+                    arg = self.shape(arg).b
+                    if arg != 0usize { msg.push_str(", ") }
+                }
+                msg.push(93u8)
+            }
+        }
         f.error(site, "CONSTRAINT_UNSATISFIED", msg.as_view(), errors)
     }
 
-    func check_constraints(edit self, f: view[Unit], site: usize, variable: usize, actual: usize, errors: edit[Diagnostics]) {
+    func check_constraints(edit self, f: view[Unit], site: usize, variable: usize, actual: usize, subst: view[Vec[Argument]], errors: edit[Diagnostics]) {
         j := 0usize
         while j < self.bounds.len() {
             b := self.bounds.as_view()[j]
             j = j + 1usize
-            if b.scope == 0usize && b.variable == variable { self.require_bound(f, site, actual, b, errors) }
+            if b.scope == 0usize && b.variable == variable {
+                b.args = self.substitute(b.args, subst)
+                self.require_bound(f, site, actual, b, errors)
+            }
         }
     }
 
@@ -155,6 +187,7 @@ impl Typing {
             i = i + 1usize
             if b.scope == scope {
                 actual := self.substitute(b.variable, subst)
+                b.args = self.substitute(b.args, subst)
                 self.require_bound(f, site, actual, b, errors)
             }
         }
@@ -173,8 +206,14 @@ impl Typing {
                 return zero[Selection]()
             }
             subst := Vec[Argument].new()
+            if !self.bind_types(self.symbols.as_view()[b.iface].params, b.args, subst) { return zero[Selection]() }
             subst.push(Argument { variable: self.symbols.as_view()[b.iface].self_type, actual: recv })
-            return self.specialize(method, subst)
+            result := self.specialize(method, subst)
+            if result.params != 0usize {
+                result.owner_params = self.symbols.as_view()[b.iface].params
+                result.owner_args = b.args
+            }
+            return result
         }
         f.error(n, "CONSTRAINT_REQUIRED", f.ast.spelling(n), errors)
         return zero[Selection]()

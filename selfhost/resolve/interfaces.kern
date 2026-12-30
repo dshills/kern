@@ -15,13 +15,13 @@ impl Typing {
         return i
     }
 
-    func same_bounds(view self, a: usize, b: usize) -> bool {
+    func same_bounds(edit self, a: usize, b: usize, subst: view[Vec[Argument]]) -> bool {
         i := self.next_bound(a, 0usize)
         j := self.next_bound(b, 0usize)
         while i < self.bounds.len() && j < self.bounds.len() {
             x := self.bounds.as_view()[i]
             y := self.bounds.as_view()[j]
-            if x.iface != y.iface || x.marker != y.marker { return false }
+            if x.iface != y.iface || x.marker != y.marker || self.substitute(x.args, subst) != y.args { return false }
             i = self.next_bound(a, i + 1usize)
             j = self.next_bound(b, j + 1usize)
         }
@@ -35,14 +35,18 @@ impl Typing {
         expected := self.members.get(method).params
         actual := f.ast.child(n, 1usize)
         if self.count(expected) != f.ast.child_count(actual) { return false }
+        first := subst.len()
         i := 0usize
         while expected != 0usize {
             link := self.shape(expected)
             variable := self.symbol(f.ast.child(actual, i)).ty
-            if !self.same_bounds(link.a, variable) { return false }
             subst.push(Argument { variable: link.a, actual: variable })
             expected = link.b
             i = i + 1usize
+        }
+        for j in first..subst.len() {
+            bind := subst.as_view()[j]
+            if !self.same_bounds(bind.variable, bind.actual, subst) { return false }
         }
         sig := self.members.get(method).ty
         want := self.substitute(sig, subst)
@@ -59,8 +63,9 @@ impl Typing {
         }
         subst := self.arguments(f, name, sym.params, args, errors)
         i := 0usize
-        for v in subst.as_view() {
-            self.check_constraints(f, f.ast.child(args, i), v.variable, v.actual, errors)
+        for arg_index in 0usize..subst.len() {
+            v := subst.as_view()[arg_index]
+            self.check_constraints(f, f.ast.child(args, i), v.variable, v.actual, subst, errors)
             i = i + 1usize
         }
         subst.push(Argument { variable: sym.self_type, actual: target })
@@ -89,12 +94,14 @@ impl Typing {
     }
 
     // A single owner key is sound only for unconditional, fully generic impls.
-    func valid_target(view self, target: usize) -> bool {
+    func valid_target(edit self, target: usize) -> bool {
         if self.owner_key(target) == 0usize { return false }
         t := self.shape(target)
         if t.tag != NAMED { return true }
         args := t.a
         params := self.symbols.as_view()[t.key].params
+        subst := Vec[Argument].new()
+        if !self.bind_types(args, params, subst) { return false }
         while args != 0usize {
             arg := self.shape(args)
             if self.shape(arg.a).tag != PARAM { return false }
@@ -108,7 +115,10 @@ impl Typing {
             while j < self.bounds.len() {
                 b := self.bounds.as_view()[j]
                 j = j + 1usize
-                if b.scope == 0usize && b.variable == arg.a && !self.satisfies(p.a, b) { return false }
+                if b.scope == 0usize && b.variable == arg.a {
+                    b.args = self.substitute(b.args, subst)
+                    if !self.satisfies(p.a, b) { return false }
+                }
             }
             args = arg.b
             params = p.b

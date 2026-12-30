@@ -28,12 +28,7 @@ func lsp_owner_member(g: view[Graph], idx: view[Index], key: usize, name: view[]
 impl Typing {
     // Method scopes are absolute slots in the concatenated file trees.
     func lsp_method_ref(view self, scope: usize) -> Ref {
-        lo := 0usize
-        hi := self.offsets.len()
-        while lo + 1usize < hi {
-            mid := lo + (hi - lo) / 2usize
-            if self.offsets.as_view()[mid] <= scope { lo = mid } else { hi = mid }
-        }
+        lo := self.file_for_offset(scope)
         return Ref { file: lo, node: scope - self.offsets.as_view()[lo] }
     }
 

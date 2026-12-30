@@ -51,20 +51,7 @@ impl Typing {
             return 0usize
         }
         children := self.type_list(f, args, false, errors)
-        vars := sym.params
-        actuals := children
-        i := 0usize
-        while vars != 0usize && actuals != 0usize {
-            v := self.shape(vars)
-            t := self.shape(actuals)
-            if self.holds_closure(t.a) {
-                f.error(f.ast.child(args, i), "ACC_ESCAPE_STORE", "closure used as a type argument", errors)
-            }
-            self.check_constraints(f, f.ast.child(args, i), v.a, t.a, errors)
-            vars = v.b
-            actuals = t.b
-            i = i + 1usize
-        }
+        self.check_type_arguments(f, args, sym.params, children, errors)
         id := self.id(name)
         if k != syntax.N_INDEX && sym.prelude && self.labels.get(id).equals("Atomic") && children != 0usize {
             elem := self.shape(children).a
@@ -74,9 +61,29 @@ impl Typing {
         }
         ty := self.intern(NAMED, id, children, 0usize)
         if self.has_packed && children != 0usize {
-            self.require_bound(f, n, ty, Bound { variable: 0usize, iface: 0usize, marker: VALID_PACKED_LAYOUT, scope: 0usize }, errors)
+            self.require_bound(f, n, ty, Bound { args: 0usize, variable: 0usize, iface: 0usize, marker: VALID_PACKED_LAYOUT, scope: 0usize }, errors)
         }
         return ty
+    }
+
+    func check_type_arguments(edit self, f: view[Unit], args: usize, params: usize, children: usize, errors: edit[Diagnostics]) {
+        if params == 0usize { return }
+        vars := params
+        actuals := children
+        subst := Vec[Argument].new()
+        if !self.bind_types(vars, actuals, subst) { return }
+        i := 0usize
+        while vars != 0usize && actuals != 0usize {
+            v := self.shape(vars)
+            t := self.shape(actuals)
+            if self.holds_closure(t.a) {
+                f.error(f.ast.child(args, i), "ACC_ESCAPE_STORE", "closure used as a type argument", errors)
+            }
+            self.check_constraints(f, f.ast.child(args, i), v.a, t.a, subst, errors)
+            vars = v.b
+            actuals = t.b
+            i = i + 1usize
+        }
     }
 
     func type_list(edit self, f: view[Unit], list: usize, params: bool, errors: edit[Diagnostics]) -> usize {
@@ -146,7 +153,7 @@ impl Typing {
         t := self.function_type(f, params, ret, false, errors)
         inputs := self.shape(t).a
         external := f.ast.child(n, 6usize) != 0usize
-        ffi := Bound { variable: 0usize, iface: 0usize, marker: FFI_VALUE, scope: 0usize }
+        ffi := Bound { args: 0usize, variable: 0usize, iface: 0usize, marker: FFI_VALUE, scope: 0usize }
         pos := 0usize
         while inputs != 0usize {
             param := self.shape(inputs)
@@ -244,7 +251,7 @@ impl Typing {
                 self.define(n, t)
                 if self.holds_closure(t) { f.error(n, "ACC_ESCAPE_STORE", "closure cannot be stored", errors) }
                 if k == syntax.N_FIELD && self.symbols.as_view()[self.shape(self.receiver).key].packed_record {
-                    self.require_bound(f, n, t, Bound { variable: 0usize, iface: 0usize, marker: NO_INLINE_ATOMIC, scope: 0usize }, errors)
+                    self.require_bound(f, n, t, Bound { args: 0usize, variable: 0usize, iface: 0usize, marker: NO_INLINE_ATOMIC, scope: 0usize }, errors)
                 }
                 if k == syntax.N_FIELD && self.access_result(t) {
                     f.error(n, "ACC_ESCAPE_STORE", "an access cannot be stored in a field", errors)

@@ -855,6 +855,14 @@ applies only to that method and its calls. The
 interface arguments, pairs method type parameters by position and compares
 their bounds, receiver conventions, parameter types and results.
 
+For `U: Read[T]`, the checker retains the argument list with the bound.
+It binds the receiver's parameters and the method's inferred arguments
+before checking a condition such as `where C: Read[V]`. A generic
+implementation may use different names for its parameters. The checker
+substitutes the concrete owner's arguments into the implementation before
+comparing it with the required interface. The [dispatch tests](../tests/selfhost_interface_args_test.go)
+exercise two different result widths in the same program.
+
 ## Closures and threads
 
 A [closure](resolve/closures.kern) gets its parameter and result types

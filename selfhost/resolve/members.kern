@@ -5,7 +5,7 @@ import "syntax"
 import "std/str"
 
 // Keep a method's own parameters open after substituting the owner.
-struct Selection { releases: bool; receiver_mode: usize; needs_head: usize; spawn: usize; ty: usize; params: usize; inferred_scope: usize; variant: bool }
+struct Selection { owner_params: usize; owner_args: usize; releases: bool; receiver_mode: usize; needs_head: usize; spawn: usize; ty: usize; params: usize; inferred_scope: usize; variant: bool }
 
 struct MemberType {
     owner: usize
@@ -129,19 +129,19 @@ impl Typing {
             if kind == syntax.N_FUNC { result.inferred_scope = self.members.get(i).scope }
             return result
         }
-        while pattern != 0usize && args != 0usize {
-            v := self.shape(pattern)
-            a := self.shape(args)
-            subst.push(Argument { variable: v.a, actual: a.a })
-            pattern = v.b
-            args = a.b
-        }
-        if args != 0usize || pattern != 0usize { return zero[Selection]() }
+        if !self.bind_types(pattern, args, subst) { return zero[Selection]() }
+        result := self.specialize(i, subst)
         if kind == syntax.N_FUNC {
             scope := self.members.get(i).scope
-            self.check_where(f, site, scope, subst, errors)
+            if result.params != 0usize {
+                // A method's own arguments and its receiver's arguments can
+                // appear in the same bound. Wait for argument inference.
+                result.owner_params = pattern
+                result.owner_args = args
+                result.inferred_scope = scope
+            } else { self.check_where(f, site, scope, subst, errors) }
         }
-        return self.specialize(i, subst)
+        return result
     }
 
     func append_parameters(edit self, list: usize, tail: usize) -> usize {
@@ -161,6 +161,6 @@ impl Typing {
             t = self.intern(FUNCTION, 0usize, rest, sig.b)
         }
         ty := self.substitute(t, subst)
-        return Selection { releases: self.members.get(i).releases, receiver_mode: mode, needs_head: self.members.get(i).needs_head, spawn: 0usize, ty: ty, params: self.members.get(i).params, inferred_scope: 0usize, variant: self.members.get(i).kind == syntax.N_VARIANT }
+        return Selection { owner_params: 0usize, owner_args: 0usize, releases: self.members.get(i).releases, receiver_mode: mode, needs_head: self.members.get(i).needs_head, spawn: 0usize, ty: ty, params: self.members.get(i).params, inferred_scope: 0usize, variant: self.members.get(i).kind == syntax.N_VARIANT }
     }
 }

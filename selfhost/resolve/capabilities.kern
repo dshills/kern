@@ -44,8 +44,16 @@ impl Typing {
             f.error(name, "NAME_UNRESOLVED", f.ast.spelling(name), errors)
             return
         }
+        args := f.ast.child(name, 0usize)
+        if self.symbol(name).arity != f.ast.child_count(args) {
+            f.error(name, "TYPE_ARITY", f.ast.spelling(name), errors)
+            return
+        }
+        actuals := self.type_list(f, args, false, errors)
+        self.check_type_arguments(f, args, self.symbol(name).params, actuals, errors)
         id := self.id(n)
         with cap := self.symbols.at(id) {
+            cap.cap_args = actuals
             cap.cap_iface = iface
             cap.convention = 1usize
             if f.ast.flagged(n, syntax.F_EDIT) { cap.convention = 2usize }
@@ -70,7 +78,7 @@ impl Typing {
             id := self.id(ref)
             cap := self.symbols.as_view()[self.symbol(ref).capability]
             variable := self.intern(PARAM, id, 0usize, 0usize)
-            self.bounds.push(Bound { variable: variable, iface: cap.cap_iface, marker: 0usize, scope: 0usize })
+            self.bounds.push(Bound { args: cap.cap_args, variable: variable, iface: cap.cap_iface, marker: 0usize, scope: 0usize })
             with param := self.symbols.at(id) {
                 param.ty = variable
                 param.convention = cap.convention
@@ -147,7 +155,7 @@ impl Typing {
                 }
                 j = j + 1usize
             }
-            self.require_bound(f, value, actual, Bound { variable: 0usize, iface: cap.cap_iface, marker: 0usize, scope: 0usize }, errors)
+            self.require_bound(f, value, actual, Bound { args: cap.cap_args, variable: 0usize, iface: cap.cap_iface, marker: 0usize, scope: 0usize }, errors)
             // A provider expression without storage initializes a fresh
             // local for the block. A borrowed place keeps its permission.
             mode := self.place_mode(f, value)

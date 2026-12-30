@@ -38,8 +38,8 @@ func (c *fnCtx) provideStmt(sc *scope, s *ast.Provide) {
 		if _, bad := elemT.(*Bad); !bad && cd.Iface != nil {
 			c.r.checkConstraints(c.file, b.Value.Span(), elemT, &TypeParamType{
 				Name:        cd.Name,
-				Constraints: []*Constraint{{Iface: cd.Iface}},
-			})
+				Constraints: []*Constraint{{Iface: cd.Iface, Args: cd.Args}},
+			}, nil)
 		}
 		// Simple identifier bound to a local/param/access/global: reference
 		// the symbol directly without moving it.

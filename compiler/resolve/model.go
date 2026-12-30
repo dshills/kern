@@ -44,9 +44,10 @@ type TypeDecl struct {
 	Packed                                  bool
 	View                                    bool
 	Destructor                              *ast.Destructor
-	DestructorFile                          string                  // the source file of the impl that declares the destructor
-	Methods                                 map[string]*FuncDecl    // inherent and interface methods by name
-	Impls                                   map[*InterfaceDecl]bool // interfaces implemented
+	DestructorFile                          string                    // the source file of the impl that declares the destructor
+	Methods                                 map[string]*FuncDecl      // inherent and interface methods by name
+	Impls                                   map[*InterfaceDecl]bool   // interfaces implemented
+	implArgs                                map[*InterfaceDecl][]Type // arguments expressed in the declaring type's parameters
 	AssertSend, AssertShare, AssertInterior bool
 	// Qualified marks a declaration whose name another module of the
 	// program declares too: it prints with its module (QualName), so that
@@ -71,6 +72,7 @@ type AssertCond struct {
 
 // InterfaceDecl is a resolved interface.
 type InterfaceDecl struct {
+	AST        *ast.InterfaceDecl
 	Name       string
 	Module     string
 	Pos        ast.Pos
@@ -85,6 +87,7 @@ type CapDecl struct {
 	Module string
 	Edit   bool
 	Iface  *InterfaceDecl
+	Args   []Type
 	Pos    ast.Pos
 	File   string
 	AST    *ast.CapDecl

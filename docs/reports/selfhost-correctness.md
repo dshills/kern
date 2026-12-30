@@ -32,6 +32,28 @@ KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./tests \
   -run '^TestSelfhost(IntegerFloatLiterals|FloatSuffix|ProjectionCleanup|DropTarget|ImplScope|DuplicateImpl)$'
 ```
 
+## Review of parameterized interfaces
+
+**High severity.** Both checkers could accept an implementation of
+`A[u32]` where a caller required `A[u8]`. The check lost the interface
+arguments. A valid call through `U: A[T]` could also leave the interface
+parameter unresolved. These errors affect ordinary calls, static
+functions, method conditions and capability providers.
+
+The [resolver tests](../../compiler/resolve/interface_args_test.go) cover
+nested arguments, forward declarations and method signatures. The
+[cross-compiler tests](../../tests/selfhost_interface_args_test.go) require
+the correct diagnostic and byte range even if the constrained function
+has an empty body. Positive cases run through the interpreter and both
+compilers. One program uses both `u8` and `u32` results and must preserve
+the wide values `65537`, `70000` and `65539`.
+
+```sh
+go test -count=1 ./compiler/resolve -run '^TestParameterizedBounds$'
+KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./tests \
+  -run '^TestSelfhostInterfaceArg(s|Errors)$'
+```
+
 ## Findings and regressions
 
 | Area | Failure | What the tests now require |

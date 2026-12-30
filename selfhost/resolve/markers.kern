@@ -100,7 +100,7 @@ impl Typing {
         if t.tag == PTR { return marker == COPY_BOUND || marker == NO_FUNCTION }
         if t.tag == PARAM {
             if marker == NO_FUNCTION { return true }
-            return self.satisfies(id, Bound { variable: id, marker: marker, iface: 0usize, scope: 0usize })
+            return self.satisfies(id, Bound { args: 0usize, variable: id, marker: marker, iface: 0usize, scope: 0usize })
         }
         if t.tag != NAMED { return marker == NO_FUNCTION }
         // Cache for this query only. Two fields of the same nested type

@@ -271,8 +271,9 @@ impl Typing {
                 }
                 subst := self.arguments(f, n, base_sym.params, b, errors)
                 i := 0usize
-                for v in subst.as_view() {
-                    self.check_constraints(f, f.ast.child(b, i), v.variable, v.actual, errors)
+                for arg_index in 0usize..subst.len() {
+                    v := subst.as_view()[arg_index]
+                    self.check_constraints(f, f.ast.child(b, i), v.variable, v.actual, subst, errors)
                     i = i + 1usize
                 }
                 if !self.callback_value(f, n, base_sym.intrinsic, base_sym.releases, errors) { return 0usize }

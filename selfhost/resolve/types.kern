@@ -57,7 +57,7 @@ struct Ty { tag: usize; key: usize; a: usize; b: usize }
 struct SymbolType {
     node: usize
     capability: usize
-    cap_iface: usize
+    cap_iface: usize; cap_args: usize
     needs_head: usize
     next_need: usize
     mid: usize
@@ -247,24 +247,55 @@ func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> 
             owner := c.owner_pattern(g.files.get(d.at.file), d.at.node)
             s := c.shape(owner)
             with x := c.symbols.at(s.key) { x.params = s.a }
-        } else if d.kind == syntax.N_CAP {
+        }
+    }
+    // A constraint can refer to an interface declared later in the graph.
+    sites := Vec[BoundSite].new()
+    for d in idx.decls.as_view() {
+        if d.kind == syntax.N_TP {
             c.offset = c.offsets.as_view()[d.at.file]
-            c.capability_decl(g.files.get(d.at.file), d.at.node, errors)
-        } else if d.kind == syntax.N_TP {
-            c.offset = c.offsets.as_view()[d.at.file]
-            c.record_bounds(g.files.get(d.at.file), d.at.node, 0usize, errors)
+            c.record_bounds(g.files.get(d.at.file), d.at.node, 0usize, sites, errors)
         }
     }
     i = 0usize
     for f in g.files.as_view() {
         c.offset = c.offsets.as_view()[i]
-        c.index_impls(f, f.ast.declarations(), errors)
+        c.index_impls(f, f.ast.declarations(), sites, errors)
         i = i + 1usize
     }
+    for d in idx.decls.as_view() {
+        if d.kind == syntax.N_CAP {
+            c.offset = c.offsets.as_view()[d.at.file]
+            c.capability_decl(g.files.get(d.at.file), d.at.node, errors)
+        }
+    }
+    // Check arguments against the interface's own bounds after all type
+    // parameters and method-local where clauses are in scope.
+    for site in sites.as_view() {
+        b := c.bounds.as_view()[site.index]
+        c.offset = site.offset
+        c.context = b.scope
+        with f := g.files.get(c.file_for_offset(site.offset)) {
+            args := f.ast.child(site.name, 0usize)
+            c.check_type_arguments(f, args, c.symbols.as_view()[b.iface].params, b.args, errors)
+        }
+    }
+    c.context = 0usize
     return c
 }
 
 impl Typing {
+    // Map a global node or file offset back to its source unit.
+    func file_for_offset(view self, offset: usize) -> usize {
+        lo := 0usize
+        hi := self.offsets.len()
+        while lo + 1usize < hi {
+            mid := lo + (hi - lo) / 2usize
+            if self.offsets.as_view()[mid] <= offset { lo = mid } else { hi = mid }
+        }
+        return lo
+    }
+
     func intern(edit self, tag: usize, key: usize, a: usize, b: usize) -> usize {
         i := UNIT + 1usize
         while i < self.arena.len() {

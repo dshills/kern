@@ -163,11 +163,11 @@ func (r *resolver) instantiate(m *Module, file string, sc *scope, td *TypeDecl, 
 		return &Unit{}
 	}
 	n := &Named{Decl: td}
-	for i, a := range t.Args {
+	for _, a := range t.Args {
 		at := r.noClosure(file, a.Span(), r.resolveType(m, file, sc, a), "a closure type cannot be a type argument")
 		n.Args = append(n.Args, at)
-		r.checkConstraints(file, a.Span(), at, td.TypeParams[i])
 	}
+	r.checkTypeArgs(file, t.Args, td.TypeParams, n.Args)
 	if td.Module == "core" && td.Name == "Atomic" && len(n.Args) == 1 {
 		arg := n.Args[0]
 		if _, isTP := arg.(*TypeParamType); !isTP {
@@ -329,27 +329,53 @@ func containsAtomic(t Type, visiting map[string]bool) bool {
 	return false
 }
 
+func (r *resolver) checkTypeArgs(file string, sites []ast.TypeExpr, params []*TypeParamType, args []Type) {
+	bindings := bindTypeArgs(params, args)
+	for i, at := range args {
+		r.checkConstraints(file, sites[i].Span(), at, params[i], bindings)
+	}
+}
+
 // checkConstraints reports CONSTRAINT_UNSATISFIED when at does not satisfy tp.
-func (r *resolver) checkConstraints(file string, pos ast.Pos, at Type, tp *TypeParamType) {
+func (r *resolver) checkConstraints(file string, pos ast.Pos, at Type, tp *TypeParamType, bindings map[string]Type) {
 	if r.deferConstraints {
-		r.pending = append(r.pending, pendingConstraint{file, pos, at, tp})
+		r.pending = append(r.pending, pendingConstraint{file, pos, at, tp, bindings})
 		return
 	}
 	for _, c := range tp.Constraints {
-		if !r.satisfies(at, c) {
+		if !r.satisfies(at, c, bindings) {
 			what := c.Marker
 			if c.Iface != nil {
 				what = c.Iface.Name
+				if len(c.Args) > 0 {
+					var parts []string
+					for _, arg := range c.Args {
+						parts = append(parts, typeString(Subst(arg, bindings)))
+					}
+					what += "[" + strings.Join(parts, ", ") + "]"
+				}
 			}
 			r.errorf("CONSTRAINT_UNSATISFIED", file, pos, "%s does not satisfy %s", at, what)
 		}
 	}
 }
 
-func (r *resolver) satisfies(t Type, c *Constraint) bool {
+func sameArgs(a []Type, left map[string]Type, b []Type, right map[string]Type) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, t := range a {
+		if !Identical(Subst(t, left), Subst(b[i], right)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *resolver) satisfies(t Type, c *Constraint, bindings map[string]Type) bool {
 	if tp, ok := t.(*TypeParamType); ok {
 		for _, cc := range tp.Constraints {
-			if cc.Marker == c.Marker && cc.Iface == c.Iface {
+			if cc.Marker == c.Marker && cc.Iface == c.Iface && sameArgs(cc.Args, nil, c.Args, bindings) {
 				return true
 			}
 		}
@@ -363,19 +389,21 @@ func (r *resolver) satisfies(t Type, c *Constraint) bool {
 	case "Share":
 		return IsShare(t)
 	}
-	n, ok := t.(*Named)
-	if !ok {
-		if p, ok := t.(*Prim); ok {
-			return r.primImpls(p.Name, c.Iface)
+	var td *TypeDecl
+	var actual map[string]Type
+	switch x := t.(type) {
+	case *Named:
+		td = x.Decl
+		if len(c.Args) > 0 {
+			actual = typeArgs(x)
 		}
+	case *Prim:
+		td = r.core.Types["prim_"+x.Name]
+	}
+	if td == nil {
 		return false
 	}
-	return n.Decl.Impls[c.Iface]
-}
-
-func (r *resolver) primImpls(prim string, iface *InterfaceDecl) bool {
-	td, ok := r.core.Types["prim_"+prim]
-	return ok && td.Impls[iface]
+	return td.Impls[c.Iface] && sameArgs(td.implArgs[c.Iface], actual, c.Args, bindings)
 }
 
 // funcSig resolves a function signature. recv is the receiver type for
@@ -383,7 +411,7 @@ func (r *resolver) primImpls(prim string, iface *InterfaceDecl) bool {
 func (r *resolver) funcSig(m *Module, file string, outer *scope, d *ast.FuncDecl, recv Type, selfT *TypeParamType, ownerParams []*TypeParamType) *FuncDecl {
 	fd := &FuncDecl{Name: d.Name, Module: m.Name, Pos: d.Pos, Release: d.Release, Contract: d.Contract, Extern: d.Extern, AST: d, OwnerParams: ownerParams, File: file}
 	r.checkBudget(file, d)
-	fd.TypeParams = r.typeParams(m, file, d.TypeParams, d.Name)
+	fd.TypeParams = newTypeParams(d.TypeParams, d.Name)
 	fd.ExplicitTypeParams = len(fd.TypeParams)
 	sc := outer.child()
 	for i, tp := range fd.TypeParams {
@@ -409,31 +437,38 @@ func (r *resolver) funcSig(m *Module, file string, outer *scope, d *ast.FuncDecl
 		r.errorf("TYPE_MISMATCH", file, d.Where[0].Pos, "where clause on interface method %s: an interface's methods are unconditional", d.Name)
 		d.Where = nil
 	}
+	// All constraints must resolve against the same strengthened owner
+	// parameters, including those mentioned in another parameter's bound.
 	strengthened := map[string]Type{}
-	for i, b := range r.typeParams(m, file, d.Where, d.Name) {
-		var own, owner *TypeParamType
-		for _, tp := range fd.TypeParams {
-			if tp.Name == b.Name {
-				own = tp
-			}
+	for _, clause := range d.Where {
+		if sc.vars[clause.Name] != nil {
+			continue
 		}
-		for _, tp := range ownerParams {
-			if tp.Name == b.Name {
-				owner = tp
+		for _, owner := range ownerParams {
+			if owner.Name != clause.Name {
+				continue
 			}
+			seen := *owner
+			seen.Constraints = append([]*Constraint(nil), owner.Constraints...)
+			sc.vars[owner.Name] = &Symbol{Kind: SymTypeParam, Name: owner.Name, TParam: &seen}
+			strengthened[owner.Name] = &seen
+			fd.bodyParams = append(fd.bodyParams, &seen)
+			break
 		}
-		switch {
-		case own != nil:
-			own.Constraints = append(own.Constraints, b.Constraints...)
-		case owner != nil:
-			bound := &TypeParamType{Name: owner.Name, Owner: owner.Owner, Constraints: b.Constraints}
-			fd.Where = append(fd.Where, bound)
-			seen := &TypeParamType{Name: owner.Name, Owner: owner.Owner, Constraints: append(append([]*Constraint{}, owner.Constraints...), b.Constraints...)}
-			sc.vars[b.Name] = &Symbol{Kind: SymTypeParam, Name: b.Name, TParam: seen}
-			strengthened[b.Name] = seen
-			fd.bodyParams = append(fd.bodyParams, seen)
-		default:
+	}
+	r.bindConstraints(m, file, sc, d.TypeParams, fd.TypeParams)
+	where := newTypeParams(d.Where, d.Name)
+	r.bindConstraints(m, file, sc, d.Where, where)
+	for i, b := range where {
+		sym := sc.vars[b.Name]
+		if sym == nil {
 			r.errorf("NAME_UNRESOLVED", file, d.Where[i].Pos, "where clause names %s, which is not a type parameter of %s or its owner", b.Name, d.Name)
+			continue
+		}
+		sym.TParam.Constraints = append(sym.TParam.Constraints, b.Constraints...)
+		if strengthened[b.Name] != nil {
+			b.Owner = sym.TParam.Owner
+			fd.Where = append(fd.Where, b)
 		}
 	}
 	if len(strengthened) > 0 && recv != nil {
@@ -500,7 +535,7 @@ func (r *resolver) funcSig(m *Module, file string, outer *scope, d *ast.FuncDecl
 				tp := &TypeParamType{
 					Name:        "$cap_" + cd.Name,
 					Owner:       d.Name,
-					Constraints: []*Constraint{{Iface: cd.Iface}},
+					Constraints: []*Constraint{{Iface: cd.Iface, Args: cd.Args}},
 				}
 				fd.TypeParams = append(fd.TypeParams, tp)
 				conv := ast.ConvView
@@ -597,13 +632,17 @@ func ffiType(t Type) bool {
 
 // typeArgs maps a Named's declaration parameters to its arguments.
 func typeArgs(n *Named) map[string]Type {
-	if len(n.Decl.TypeParams) == 0 || len(n.Args) == 0 {
+	return bindTypeArgs(n.Decl.TypeParams, n.Args)
+}
+
+func bindTypeArgs(params []*TypeParamType, args []Type) map[string]Type {
+	if len(params) == 0 || len(args) == 0 {
 		return nil
 	}
-	m := make(map[string]Type, len(n.Decl.TypeParams))
-	for i, tp := range n.Decl.TypeParams {
-		if i < len(n.Args) {
-			m[tp.Name] = n.Args[i]
+	m := make(map[string]Type, len(params))
+	for i, tp := range params {
+		if i < len(args) {
+			m[tp.Name] = args[i]
 		}
 	}
 	return m
@@ -630,7 +669,7 @@ func VariantFieldTypes(n *Named, v *VariantDecl) []Type {
 
 // constraintsSubset reports whether every constraint in sub is already
 // required by sup.
-func constraintsSubset(sub, sup []*Constraint) bool {
+func constraintsSubset(sub, sup []*Constraint, bindings map[string]Type) bool {
 	for _, c := range sub {
 		found := false
 		for _, s := range sup {
@@ -638,7 +677,7 @@ func constraintsSubset(sub, sup []*Constraint) bool {
 				found = true
 				break
 			}
-			if c.Iface != nil && c.Iface == s.Iface {
+			if c.Iface != nil && c.Iface == s.Iface && sameArgs(c.Args, nil, s.Args, bindings) {
 				found = true
 				break
 			}
@@ -651,7 +690,7 @@ func constraintsSubset(sub, sup []*Constraint) bool {
 }
 
 func (r *resolver) collectImpl(m *Module, file string, d *ast.ImplDecl) {
-	tps := r.typeParams(m, file, d.TypeParams, "impl")
+	tps := newTypeParams(d.TypeParams, "impl")
 	sc := r.typeScope(m, tps)
 	// Allow `impl Box[T] { }` to introduce T implicitly when it is not declared.
 	if tn, ok := d.Target.(*ast.TypeName); ok {
@@ -667,11 +706,13 @@ func (r *resolver) collectImpl(m *Module, file string, d *ast.ImplDecl) {
 			}
 		}
 	}
+	r.bindConstraints(m, file, sc, d.TypeParams, tps)
 	target := r.resolveType(m, file, sc, d.Target)
 	var td *TypeDecl
 	switch tt := target.(type) {
 	case *Named:
 		td = tt.Decl
+		ownerArgs := typeArgs(tt)
 		seenParam := map[string]bool{}
 		ordered := make([]*TypeParamType, 0, len(tt.Args))
 		for i, arg := range tt.Args {
@@ -681,7 +722,7 @@ func (r *resolver) collectImpl(m *Module, file string, d *ast.ImplDecl) {
 				return
 			}
 			seenParam[tp.Name] = true
-			if i < len(td.TypeParams) && !constraintsSubset(tp.Constraints, td.TypeParams[i].Constraints) {
+			if i < len(td.TypeParams) && !constraintsSubset(tp.Constraints, td.TypeParams[i].Constraints, ownerArgs) {
 				r.errorf("TYPE_MISMATCH", file, d.Target.Span(), "conditional implementations are not supported: %s has constraints beyond those of %s's declaration", tp.Name, td.Name)
 				return
 			}
@@ -715,14 +756,28 @@ func (r *resolver) collectImpl(m *Module, file string, d *ast.ImplDecl) {
 			r.errorf("NAME_DUPLICATE", file, d.Iface.Pos, "%s already implements %s", td.Name, iface.Name)
 			return
 		}
+		args := r.interfaceArgs(m, file, sc, d.Iface, iface)
 		if len(d.Iface.Args) != len(iface.TypeParams) {
-			r.errorf("TYPE_ARITY", file, d.Iface.Pos, "%s expects %d type arguments, got %d", iface.Name, len(iface.TypeParams), len(d.Iface.Args))
 			return
 		}
-		for i, a := range d.Iface.Args {
-			at := r.resolveType(m, file, sc, a)
-			r.checkConstraints(file, a.Span(), at, iface.TypeParams[i])
-			ifaceArgs[iface.TypeParams[i].Name] = at
+		ifaceArgs = bindTypeArgs(iface.TypeParams, args)
+		// Express implementation arguments in the declaration's parameters.
+		// impl I[X] for Box[X] may use a different name than struct Box[T].
+		if len(args) > 0 && len(td.TypeParams) > 0 {
+			owners := make(map[string]Type, len(td.TypeParams))
+			for i, tp := range td.TypeParams {
+				owners[tps[i].Name] = tp
+			}
+			for i, arg := range args {
+				args[i] = Subst(arg, owners)
+			}
+		}
+		td.Impls[iface] = true
+		if len(args) > 0 {
+			if td.implArgs == nil {
+				td.implArgs = make(map[*InterfaceDecl][]Type)
+			}
+			td.implArgs[iface] = args
 		}
 	}
 	if d.Destructor != nil {
@@ -766,7 +821,6 @@ func (r *resolver) collectImpl(m *Module, file string, d *ast.ImplDecl) {
 				r.errorf("IMPL_INCOMPLETE", file, d.Pos, "impl %s for %s lacks method %s", iface.Name, td.Name, name)
 			}
 		}
-		td.Impls[iface] = true
 	}
 }
 
@@ -781,17 +835,19 @@ func sigMatches(im, fd *FuncDecl, target Type, ifaceArgs map[string]Type) bool {
 		m[k] = v
 	}
 	for i, tp := range im.TypeParams {
+		m[tp.Name] = fd.TypeParams[i]
+	}
+	for i, tp := range im.TypeParams {
 		// method type parameters are matched positionally
 		if len(tp.Constraints) != len(fd.TypeParams[i].Constraints) {
 			return false
 		}
 		for j, c := range tp.Constraints {
 			d := fd.TypeParams[i].Constraints[j]
-			if c.Marker != d.Marker || c.Iface != d.Iface {
+			if c.Marker != d.Marker || c.Iface != d.Iface || !sameArgs(c.Args, m, d.Args, nil) {
 				return false
 			}
 		}
-		m[tp.Name] = fd.TypeParams[i]
 	}
 	for i := range im.Params {
 		a, b := im.Params[i], fd.Params[i]

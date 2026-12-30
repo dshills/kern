@@ -105,7 +105,7 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 						return &Bad{}
 					}
 					c.r.prog.Info.Idents[id] = sym
-					return c.callFunc(sc, x, info, im, map[string]Type{"Self": sym.TParam}, nil, want)
+					return c.callFunc(sc, x, info, im, cs.methodArgs(sym.TParam), nil, want)
 				}
 				c.errorf("CONSTRAINT_REQUIRED", fn.Pos, "type parameter %s has no interface constraint providing %s", id.Name, fn.Name)
 				return &Bad{}
@@ -184,7 +184,7 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 						}
 						info.Method = true
 						c.checkReceiver(sc, fn, im.Params[0].Conv, recvT)
-						return c.callFunc(sc, x, info, im, map[string]Type{"Self": t}, nil, want)
+						return c.callFunc(sc, x, info, im, cs.methodArgs(t), nil, want)
 					}
 				}
 			}
@@ -258,6 +258,16 @@ func retType(ret []Type) Type {
 	return &Tuple{Elems: ret}
 }
 
+// Bind interface arguments from the declared constraint. They cannot be
+// inferred independently from the expected type of each method call.
+func (c *Constraint) methodArgs(self Type) map[string]Type {
+	m := map[string]Type{"Self": self}
+	for i, arg := range c.Args {
+		m[c.Iface.TypeParams[i].Name] = arg
+	}
+	return m
+}
+
 // callFunc types a call to a declared function or method. recvArgs binds the
 // receiver type's parameters (and Self); explicit are explicit function type
 // arguments.
@@ -290,7 +300,6 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 			tp := f.TypeParams[i]
 			if i < len(explicit) {
 				m[tp.Name] = explicit[i]
-				c.r.checkConstraints(c.file, x.Fn.Span(), explicit[i], tp)
 			}
 		}
 	}
@@ -346,8 +355,8 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 			c.errorf("TYPE_MISMATCH", x.Pos, "%s requires a floating-point type, found %s", f.Name, typeString(t))
 		}
 	}
-	// constraints on inferred parameters (the function's own, and the owner's
-	// when they were not bound by the receiver or explicit arguments)
+	// Check explicit and inferred arguments together so that a bound can
+	// depend on any parameter of the function or its owner.
 	for i, tp := range f.TypeParams {
 		t, ok := m[tp.Name]
 		if !ok {
@@ -355,10 +364,12 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 			m[tp.Name] = &Bad{}
 			continue
 		}
-		if explicit == nil || i >= explicitCount {
-			if _, isBad := t.(*Bad); !isBad {
-				c.r.checkConstraints(c.file, x.Pos, t, tp)
+		if _, isBad := t.(*Bad); !isBad {
+			pos := x.Pos
+			if explicit != nil && i < explicitCount {
+				pos = x.Fn.Span()
 			}
+			c.r.checkConstraints(c.file, pos, t, tp, m)
 		}
 	}
 	if f.Name == "zero" && f.Module == "core" {
@@ -394,12 +405,12 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 			m[tp.Name] = &Bad{}
 			continue
 		}
-		c.r.checkConstraints(c.file, x.Pos, t, tp)
+		c.r.checkConstraints(c.file, x.Pos, t, tp, m)
 	}
 	// where-clause bounds on the owner's type parameters
 	for _, w := range f.Where {
 		if t, ok := m[w.Name]; ok {
-			c.r.checkConstraints(c.file, x.Pos, t, w)
+			c.r.checkConstraints(c.file, x.Pos, t, w, m)
 		}
 	}
 	info.TypeArgs = m

@@ -471,10 +471,11 @@ type pendingFFI struct {
 }
 
 type pendingConstraint struct {
-	file string
-	pos  ast.Pos
-	t    Type
-	tp   *TypeParamType
+	file     string
+	pos      ast.Pos
+	t        Type
+	tp       *TypeParamType
+	bindings map[string]Type
 }
 
 func (r *resolver) errorf(code diag.Code, file string, pos ast.Pos, format string, args ...any) {
@@ -567,7 +568,7 @@ func (r *resolver) collect(m *Module) {
 				if r.dup(m, f.Name, d.Name, d.Pos) {
 					continue
 				}
-				m.Ifaces[d.Name] = &InterfaceDecl{Name: d.Name, Module: m.Name, Pos: d.Pos, Methods: map[string]*FuncDecl{}}
+				m.Ifaces[d.Name] = &InterfaceDecl{AST: d, Name: d.Name, Module: m.Name, Pos: d.Pos, Methods: map[string]*FuncDecl{}}
 			case *ast.CapDecl:
 				caps = append(caps, pending{f.Name, d})
 			case *ast.ImplDecl:
@@ -605,15 +606,15 @@ func (r *resolver) collect(m *Module) {
 			switch d := d.(type) {
 			case *ast.StructDecl:
 				if td := m.Types[d.Name]; td != nil && td.AST == d {
-					td.TypeParams = r.typeParams(m, f.Name, d.TypeParams, d.Name)
+					td.TypeParams = newTypeParams(d.TypeParams, d.Name)
 				}
 			case *ast.UnionDecl:
 				if td := m.Types[d.Name]; td != nil && td.AST == d {
-					td.TypeParams = r.typeParams(m, f.Name, d.TypeParams, d.Name)
+					td.TypeParams = newTypeParams(d.TypeParams, d.Name)
 				}
 			case *ast.InterfaceDecl:
-				if id := m.Ifaces[d.Name]; id != nil {
-					id.TypeParams = r.typeParams(m, f.Name, d.TypeParams, d.Name)
+				if id := m.Ifaces[d.Name]; id != nil && id.AST == d {
+					id.TypeParams = newTypeParams(d.TypeParams, d.Name)
 				}
 			}
 		}
@@ -631,6 +632,7 @@ func (r *resolver) collect(m *Module) {
 					continue
 				}
 				sc := r.typeScope(m, td.TypeParams)
+				r.bindConstraints(m, f.Name, sc, d.TypeParams, td.TypeParams)
 				for _, fl := range d.Fields {
 					td.Fields = append(td.Fields, &FieldDecl{Name: fl.Name, Type: r.noClosure(f.Name, fl.Pos, r.resolveType(m, f.Name, sc, fl.Type), "field "+fl.Name+" stores a closure"), Pos: fl.Pos})
 				}
@@ -640,6 +642,7 @@ func (r *resolver) collect(m *Module) {
 					continue
 				}
 				sc := r.typeScope(m, td.TypeParams)
+				r.bindConstraints(m, f.Name, sc, d.TypeParams, td.TypeParams)
 				if len(d.Variants) > 65536 {
 					r.errorf("TYPE_TOO_MANY_VARIANTS", f.Name, d.Pos, "union %s has %d variants", d.Name, len(d.Variants))
 				}
@@ -652,10 +655,11 @@ func (r *resolver) collect(m *Module) {
 				}
 			case *ast.InterfaceDecl:
 				id := m.Ifaces[d.Name]
-				if id == nil {
+				if id == nil || id.AST != d {
 					continue
 				}
 				sc := r.typeScope(m, id.TypeParams)
+				r.bindConstraints(m, f.Name, sc, d.TypeParams, id.TypeParams)
 				selfT := &TypeParamType{Name: "Self", Owner: d.Name}
 				sc.vars["Self"] = &Symbol{Kind: SymTypeParam, Name: "Self", TParam: selfT}
 				for _, fn := range d.Methods {
@@ -680,7 +684,8 @@ func (r *resolver) collect(m *Module) {
 		if id == nil {
 			continue
 		}
-		m.Caps[d.Name] = &CapDecl{Name: d.Name, Module: m.Name, Edit: d.Edit, Iface: id, Pos: d.Pos, File: p.file, AST: d}
+		args := r.interfaceArgs(m, p.file, r.typeScope(m, nil), d.Iface, id)
+		m.Caps[d.Name] = &CapDecl{Name: d.Name, Module: m.Name, Edit: d.Edit, Iface: id, Args: args, Pos: d.Pos, File: p.file, AST: d}
 	}
 	for _, p := range funcs {
 		d := p.decl.(*ast.FuncDecl)
@@ -744,7 +749,7 @@ func (r *resolver) collect(m *Module) {
 	}
 	r.deferConstraints = false
 	for _, pc := range r.pending {
-		r.checkConstraints(pc.file, pc.pos, pc.t, pc.tp)
+		r.checkConstraints(pc.file, pc.pos, pc.t, pc.tp, pc.bindings)
 	}
 	r.pending = nil
 	// a packed struct lays its fields out without padding, so an Atomic held
@@ -904,22 +909,46 @@ func (r *resolver) lookupCap(m *Module, file string, ref *ast.CapRef) *CapDecl {
 	return cd
 }
 
-func (r *resolver) typeParams(m *Module, file string, tps []*ast.TypeParam, owner string) []*TypeParamType {
+// Declare the parameters before binding their constraints: a bound can
+// mention a later parameter of the same declaration or an owner parameter.
+func newTypeParams(tps []*ast.TypeParam, owner string) []*TypeParamType {
 	var out []*TypeParamType
 	for _, tp := range tps {
-		t := &TypeParamType{Name: tp.Name, Owner: owner}
+		out = append(out, &TypeParamType{Name: tp.Name, Owner: owner})
+	}
+	return out
+}
+
+func (r *resolver) bindConstraints(m *Module, file string, sc *scope, tps []*ast.TypeParam, params []*TypeParamType) {
+	for i, tp := range tps {
+		t := params[i]
 		for _, c := range tp.Constraints {
-			switch {
-			case c.Pkg == "" && (c.Name == "Copy" || c.Name == "Send" || c.Name == "Share"):
+			if c.Pkg == "" && (c.Name == "Copy" || c.Name == "Send" || c.Name == "Share") {
+				if len(c.Args) != 0 {
+					r.errorf("TYPE_ARITY", file, c.Pos, "%s takes no type arguments", c.Name)
+				}
 				t.Constraints = append(t.Constraints, &Constraint{Marker: c.Name})
-			default:
-				// an interface of this module or, qualified, of an imported one
-				if id := r.lookupIface(m, file, c); id != nil {
-					t.Constraints = append(t.Constraints, &Constraint{Iface: id})
+			} else if id := r.lookupIface(m, file, c); id != nil {
+				args := r.interfaceArgs(m, file, sc, c, id)
+				if len(c.Args) == len(id.TypeParams) {
+					t.Constraints = append(t.Constraints, &Constraint{Iface: id, Args: args})
 				}
 			}
 		}
-		out = append(out, t)
 	}
-	return out
+}
+
+// Interface names are not value types. Resolve the arguments in the
+// caller's scope and check each one with all sibling arguments available.
+func (r *resolver) interfaceArgs(m *Module, file string, sc *scope, name *ast.TypeName, id *InterfaceDecl) []Type {
+	if len(name.Args) != len(id.TypeParams) {
+		r.errorf("TYPE_ARITY", file, name.Pos, "%s expects %d type arguments, got %d", id.Name, len(id.TypeParams), len(name.Args))
+		return nil
+	}
+	var args []Type
+	for _, a := range name.Args {
+		args = append(args, r.noClosure(file, a.Span(), r.resolveType(m, file, sc, a), "a closure type cannot be a type argument"))
+	}
+	r.checkTypeArgs(file, name.Args, id.TypeParams, args)
+	return args
 }

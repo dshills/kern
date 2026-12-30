@@ -81,6 +81,7 @@ type Tuple struct{ Elems []Type }
 type Constraint struct {
 	Marker string         // "Copy", "Send", "Share" or ""
 	Iface  *InterfaceDecl // when Marker == ""
+	Args   []Type         // interface arguments in the declaring scope
 }
 
 func (p *Prim) String() string   { return p.Name }

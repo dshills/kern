@@ -474,7 +474,7 @@ func (c *fnCtx) variantCtor(sc *scope, pos ast.Pos, td *TypeDecl, vd *VariantDec
 			c.errorf("TYPE_INFER_FAILED", pos, "cannot infer type parameter %s of %s; write %s[...]", tp.Name, td.Name, td.Name)
 			t = &Bad{}
 		} else if explicit == nil {
-			c.r.checkConstraints(c.file, pos, t, tp)
+			c.r.checkConstraints(c.file, pos, t, tp, m)
 		}
 		n.Args = append(n.Args, t)
 	}
@@ -715,8 +715,9 @@ func (c *fnCtx) typeExprOf(sc *scope, e ast.Expr) (*TypeDecl, []Type, bool) {
 			c.errorf("TYPE_ARITY", x.Pos, "%s expects %d type arguments, got %d", td.Name, len(td.TypeParams), len(args))
 			return td, args, true
 		}
+		bindings := bindTypeArgs(td.TypeParams, args)
 		for i, at := range args {
-			c.r.checkConstraints(c.file, x.Args[i].Span(), at, td.TypeParams[i])
+			c.r.checkConstraints(c.file, x.Args[i].Span(), at, td.TypeParams[i], bindings)
 		}
 		return td, args, true
 	}
@@ -733,10 +734,9 @@ func (c *fnCtx) index(sc *scope, x *ast.IndexExpr, want Type) Type {
 				c.errorf("TYPE_ARITY", x.Pos, "%s expects %d type arguments, got %d", f.Name, len(f.TypeParams), len(args))
 				return &Bad{}
 			}
-			m := map[string]Type{}
+			m := bindTypeArgs(f.TypeParams, args)
 			for i, tp := range f.TypeParams {
-				m[tp.Name] = args[i]
-				c.r.checkConstraints(c.file, x.Args[i].Span(), args[i], tp)
+				c.r.checkConstraints(c.file, x.Args[i].Span(), args[i], tp, m)
 			}
 			if !c.valueFunc(f, x.Pos, f.Name) {
 				return &Bad{}

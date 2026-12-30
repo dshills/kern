@@ -7,6 +7,17 @@ import "syntax"
 struct Argument { variable: usize; actual: usize }
 
 impl Typing {
+    func bind_types(view self, vars: usize, actuals: usize, bindings: edit[Vec[Argument]]) -> bool {
+        v := vars
+        a := actuals
+        while v != 0usize && a != 0usize {
+            bindings.push(Argument { variable: self.shape(v).a, actual: self.shape(a).a })
+            v = self.shape(v).b
+            a = self.shape(a).b
+        }
+        return v == a
+    }
+
     func unify(view self, pattern: usize, actual: usize, subst: edit[Vec[Argument]]) -> bool {
         if pattern == 0usize || actual == 0usize { return pattern == actual }
         p := self.shape(pattern)
@@ -108,6 +119,8 @@ impl Typing {
         variant := sym.kind == syntax.N_VARIANT
         fn := sym.ty
         inferred_scope := 0usize
+        owner_params := 0usize
+        owner_args := 0usize
         spawn := 0usize
         receiver_mode := 0usize
         if sym.kind != syntax.N_FUNC && sym.kind != syntax.N_VARIANT {
@@ -131,6 +144,8 @@ impl Typing {
                 sym.params = method.params
                 sym.needs_head = method.needs_head
                 inferred_scope = method.inferred_scope
+                owner_params = method.owner_params
+                owner_args = method.owner_args
             } else {
                 fn = self.expr(f, callee, 0usize, errors)
             }
@@ -219,14 +234,17 @@ impl Typing {
         }
         if spawn != 0usize { self.check_spawn(f, n, args, sig.a, errors) }
         intrinsic := sym.intrinsic && subst.len() == 1usize
-        for v in subst.as_view() {
+        method_count := subst.len()
+        if owner_params != 0usize && !self.bind_types(owner_params, owner_args, subst) { return 0usize }
+        for arg_index in 0usize..method_count {
+            v := subst.as_view()[arg_index]
             if v.actual == 0usize {
                 if !pending { f.error(n, "TYPE_INFER_FAILED", "cannot infer type argument", errors) }
                 return 0usize
             }
             site := n
             if explicit != 0usize { site = callee }
-            self.check_constraints(f, site, v.variable, v.actual, errors)
+            self.check_constraints(f, site, v.variable, v.actual, subst, errors)
             if intrinsic {
                 check_numeric_intrinsic(f, n, f.ast.spelling(name), v.actual, errors)
                 if str.equal(f.ast.spelling(name), "zero") {
@@ -240,6 +258,8 @@ impl Typing {
             self.check_simd(f, n, f.ast.spelling(name), subst, errors)
         }
         if inferred_scope != 0usize { self.check_where(f, n, inferred_scope, subst, errors) }
+        // Lowering already receives the concrete owner separately.
+        if owner_params != 0usize { subst.resize(method_count, zero[Argument]()) }
         if !pending { self.calls = self.calls + 1usize }
         if subst.len() != 0usize {
             self.instances = self.instances + 1usize

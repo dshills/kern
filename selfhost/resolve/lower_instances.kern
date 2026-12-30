@@ -36,17 +36,6 @@ impl Lowering {
 }
 
 impl Typing {
-    func bind_types(view self, vars: usize, actuals: usize, bindings: edit[Vec[Argument]]) -> bool {
-        v := vars
-        a := actuals
-        while v != 0usize && a != 0usize {
-            bindings.push(Argument { variable: self.shape(v).a, actual: self.shape(a).a })
-            v = self.shape(v).b
-            a = self.shape(a).b
-        }
-        return v == a
-    }
-
     func concrete(edit self, n: usize, ctx: view[Lowering]) -> usize {
         return self.substitute(self.fact(n), ctx.bindings)
     }
