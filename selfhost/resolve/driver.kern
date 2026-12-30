@@ -346,10 +346,14 @@ func link_native(cfg: view[Driver], release: bool, input: view[]u8, binary: view
 }
 
 func finish_link(cfg: view[Driver], cc: edit[process.Command], binary: view[]u8) -> Result[i32, io.IoErr] {
+    link_flags(cfg, cc, binary)
+    return invoke(cc)
+}
+
+func link_flags(cfg: view[Driver], cc: edit[process.Command], binary: view[]u8) {
     for src in cfg.companions.as_view() { cc.arg(src.as_view()) }
     cc.arg("-lpthread")
     cc.arg("-lm")
     cc.arg("-o")
     cc.arg(binary)
-    return invoke(cc)
 }

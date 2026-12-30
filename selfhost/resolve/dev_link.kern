@@ -1,0 +1,158 @@
+// Ask Clang for the system linker command while the object files compile.
+// Accept just one fully quoted job with two exact substitution points.
+// This is a diagnostic format, so anything unfamiliar goes back to Clang.
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+
+func link_header(line: view[]u8) -> bool {
+    if len(line) == 0usize || str.starts_with(line, "Target: ") || str.starts_with(line, "Thread model: ") ||
+        str.starts_with(line, "InstalledDir: ") || str.starts_with(line, "Configuration file: ") { return true }
+    return str.starts_with(line, "clang version ") || str.starts_with(line, "Apple clang version ") ||
+        str.starts_with(line, "Homebrew clang version ") ||
+        str.starts_with(line, "Ubuntu clang version ") || str.starts_with(line, "Debian clang version ")
+}
+
+func link_job(text: view[]u8, placeholder: view[]u8, binary: view[]u8) -> Vec[str.String] {
+    args := Vec[str.String].new()
+    if str.equal(placeholder, binary) { return args }
+    start := 0usize
+    for end in 0usize..(len(text) + 1usize) {
+        if end < len(text) && text[end] != 10u8 { continue }
+        with line := text[start:end] {
+            start = end + 1usize
+            if link_header(line) { continue }
+            if args.len() != 0usize || !str.starts_with(line, " \"/usr/bin/ld\" ") { return Vec[str.String].new() }
+            i := 0usize
+            while i < len(line) {
+                if line[i] != 32u8 || i + 1usize >= len(line) || line[i + 1usize] != 34u8 { return Vec[str.String].new() }
+                i = i + 2usize
+                first := i
+                while i < len(line) && line[i] != 34u8 {
+                    if line[i] < 32u8 || line[i] == 92u8 { return Vec[str.String].new() }
+                    i = i + 1usize
+                }
+                if i == first || i == len(line) || line[first] == 64u8 { return Vec[str.String].new() }
+                args.push(str.String.from(line[first:i]))
+                i = i + 1usize
+            }
+        }
+    }
+    inputs := 0usize
+    outputs := 0usize
+    for i in 0usize..args.len() {
+        if args.get(i).equals(placeholder) { inputs = inputs + 1usize }
+        if args.get(i).equals(binary) && (i == 0usize || !args.get(i - 1usize).equals("-o")) { return Vec[str.String].new() }
+        if args.get(i).equals("-o") {
+            if i + 1usize == args.len() || !args.get(i + 1usize).equals(binary) { return Vec[str.String].new() }
+            outputs = outputs + 1usize
+        }
+    }
+    if inputs != 1usize || outputs != 1usize { return Vec[str.String].new() }
+    return args
+}
+
+// Keep script wrappers in charge of every real link. Avoid probing an
+// ambiguous PATH or reading anything other than a regular executable.
+func direct_clang() -> bool {
+    match process.env("PATH") {
+        None => return false
+        Some(paths) => {
+            start := 0usize
+            for i in 0usize..(paths.len() + 1usize) {
+                if i != paths.len() && paths.as_view()[i] != 58u8 { continue }
+                if start == i || paths.as_view()[start] != 47u8 { return false }
+                file := io.join(paths.as_view()[start:i], "clang")
+                start = i + 1usize
+                if !regular(file.as_view()) { continue }
+                match io.open_read(file.as_view()) {
+                    Err(e) => return false
+                    Ok(f) => {
+                        var prefix: [2]u8 = zero()
+                        match f.read(prefix[:]) {
+                            Ok(n) => return n == 2usize && !(prefix[0usize] == 35u8 && prefix[1usize] == 33u8)
+                            Err(e) => return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+func probe_link(cc: own process.Command) -> Vec[u8] {
+    match cc.output("") {
+        Ok(job) => {
+            if job.status.success() && job.stdout.len() == 0usize { return take(job.stderr) }
+        }
+        Err(e) => {}
+    }
+    return Vec[u8].new()
+}
+
+func direct_link(job: view[]u8, placeholder: view[]u8, binary: view[]u8, paths: view[Vec[str.String]]) -> bool {
+    args := link_job(job, placeholder, binary)
+    if args.len() == 0usize { return false }
+    ld := process.Command.new("/usr/bin/ld")
+    for i in 1usize..args.len() {
+        with arg := args.get(i) {
+            if arg.equals(placeholder) {
+                for path in paths.as_view() { ld.arg(path.as_view()) }
+            } else { ld.arg(arg.as_view()) }
+        }
+    }
+    match ld.output("") {
+        Ok(result) => return result.status.success() && regular(binary)
+        Err(e) => return false
+    }
+    return false
+}
+
+impl DevObjects {
+    func build(view self, cfg: view[Driver], next: edit[DevObjects], paths: view[Vec[str.String]],
+               input: view[]u8, binary: view[]u8, dir: view[]u8) -> Result[i32, io.IoErr] {
+        if !next.release && cfg.companions.len() == 0usize && direct_clang() {
+            marker := io.join(dir, "inputs.o")
+            match io.write_file(marker.as_view(), "") {
+                Ok(u) => {
+                    cc := native_command(cfg, false)
+                    cc.arg("-###")
+                    cc.arg(marker.as_view())
+                    link_flags(cfg, cc, binary)
+                    match thread.spawn(probe_link, cc) {
+                        Ok(worker) => {
+                            // Always join, even if an object failed to compile.
+                            result := self.compile_objects(cfg, next, paths, input)
+                            job := worker.join()
+                            discard_file(marker.as_view())
+                            match result {
+                                Err(e) => return Err(e)
+                                Ok(code) => { if code != 0i32 { return Ok(code) } }
+                            }
+                            if direct_link(job.as_view(), marker.as_view(), binary, paths) {
+                                next.planned = true
+                                return Ok(0i32)
+                            }
+                            discard_file(binary)
+                            return link_objects(cfg, next.release, paths, binary)
+                        }
+                        Err(e) => {}
+                    }
+                }
+                Err(e) => {}
+            }
+            discard_file(marker.as_view())
+        }
+        code := self.compile_objects(cfg, next, paths, input)?
+        if code != 0i32 { return Ok(code) }
+        return link_objects(cfg, next.release, paths, binary)
+    }
+}
+
+func link_objects(cfg: view[Driver], release: bool, paths: view[Vec[str.String]], binary: view[]u8) -> Result[i32, io.IoErr] {
+    cc := native_command(cfg, release)
+    for path in paths.as_view() { cc.arg(path.as_view()) }
+    return finish_link(cfg, cc, binary)
+}

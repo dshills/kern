@@ -69,7 +69,8 @@ def measure(compiler, rounds, count, cases, writer, before):
                 if before:
                     assert objects and objects["support_hits"] == objects["support_units"] == 2, objects
                     assert objects["hits"] == objects["units"] - 1, objects
-                    row.extend([objects["units"], objects["hits"], objects["support_hits"]])
+                    row.extend([objects["units"], objects["hits"], objects["support_hits"],
+                                int(objects.get("planned_link", False))])
                 writer.writerow(row)
                 samples.append((left_ns, right_ns))
             for proc in (left, right):
@@ -90,7 +91,7 @@ def main():
         parser.error("--rounds must be positive")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     before = args.before.resolve() if args.before else None
-    columns = ["before_ns", "after_ns", "units", "hits", "support_hits"] if before else ["full_ns", "affected_ns"]
+    columns = ["before_ns", "after_ns", "units", "hits", "support_hits", "planned_link"] if before else ["full_ns", "affected_ns"]
     writer.writerow(["tests", "cases_each", "round", *columns])
     for count, cases in [(4, 0), (64, 0), (4, 25)]:
         measure(args.compiler.resolve(), args.rounds, count, cases, writer, before)

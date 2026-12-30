@@ -90,8 +90,9 @@ exec "$REAL_CLANG" "$@"
 					Support     int `json:"support_units"`
 					SupportHits int `json:"support_hits"`
 				}
-				Tests struct{ Pass int }
-				Run   struct{ Stdout string }
+				Reused bool `json:"binary_reused"`
+				Tests  struct{ Pass int }
+				Run    struct{ Stdout string }
 			}
 		}
 		if err != nil || json.Unmarshal(line, &r) != nil || r.OK != ok {
@@ -109,7 +110,7 @@ exec "$REAL_CLANG" "$@"
 			support = 2
 		}
 		if units == 0 {
-			if len(jobs) != 0 || r.Result.Objects != nil {
+			if len(jobs) != 0 || r.Result.Objects != nil || !r.Result.Reused {
 				t.Fatalf("expected no compiler jobs, got %q %.320s", jobs, line)
 			}
 		} else {
@@ -169,6 +170,11 @@ func test_bounds(){ print_u64(values[usize(answer())]) }
 	if b, err := exec.Command(product).Output(); err != nil || string(b) != "42" {
 		t.Fatal(string(b), err)
 	}
+	// A failed edit must leave the last successful binary available.
+	// Keep the failing linker in place while restoring the original inputs.
+	write("app.kern", src)
+	dev("run", true, 0, 0, 0)
+	write("app.kern", edited)
 	if err := os.Remove(filepath.Join(dir, "fail-link")); err != nil {
 		t.Fatal(err)
 	}
@@ -190,9 +196,9 @@ func test_bounds(){ print_u64(values[usize(answer())]) }
 	// The test runner is separately cached and a source edit that
 	// emits byte-identical LLVM should not run any compilation job.
 	write("app.kern", strings.Replace(src, "func spare0()", "func spareX()", 1))
-	dev("test", true, 2, 2, 2)
+	dev("test", true, 0, 0, 0)
 	write("app.kern", src)
-	dev("test", true, 2, 2, 2)
+	dev("test", true, 0, 0, 0)
 	write("kern.mod", `{"entry":"app.kern","opt":"release"}`)
 	dev("run", true, 1, 0, 0)
 	write("app.kern", strings.Replace(src, "39u64", "38u64", 1))
@@ -236,4 +242,36 @@ func TestSelfhostDevObjectsRuntime(t *testing.T) {
 	}
 	dev("test", true, 1, 0, 0)
 	dev("test", true, 0, 0, 0)
+}
+
+// A binary hit can follow a source edit. Observe a different verdict via
+// an external file so a cached test result cannot masquerade as a rerun.
+func TestSelfhostDevRevertedInputs(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	const src = `module app
+import "std/io"
+func test_ready() { expect(io.exists("ready")) }
+`
+	write("a_test.kern", src+"// original\n")
+	session := nativeDev(t, dir, "--stdio", "a_test.kern")
+	if r := session("test"); r.OK || r.Result == nil || r.Result.Tests == nil || r.Result.Tests.Fail != 1 || r.Result.Reused {
+		t.Fatalf("expected initial failure, got %+v", r.Result)
+	}
+	write("a_test.kern", src+"func broken() -> bool { return 1u64 }\n")
+	if r := session("test"); r.OK || len(r.Diagnostics) != 1 || r.Diagnostics[0].Code != "TYPE_MISMATCH" {
+		t.Fatalf("invalid edit ran old tests: %+v", r)
+	}
+	write("a_test.kern", src+"// repaired\n")
+	write("ready", "")
+	if r := session("check"); !r.OK {
+		t.Fatal(r.Diagnostics)
+	}
+	if r := session("test"); !r.OK || r.Result == nil || r.Result.Tests == nil || r.Result.Tests.Pass != 1 || !r.Result.Reused {
+		t.Fatalf("expected a fresh pass from the previous executable, got %+v", r.Result)
+	}
+	// Even a comment can change the line table embedded in the LLVM.
+	write("a_test.kern", src+"// repaired\n\n")
+	if r := session("test"); !r.OK || r.Result == nil || r.Result.Reused {
+		t.Fatalf("unexpected reuse after changing line offsets: %+v", r.Result)
+	}
 }

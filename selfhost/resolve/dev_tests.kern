@@ -62,9 +62,9 @@ impl DevSession {
                 c.mode = str.String.from("full_compile")
                 if cacheable { self.baseline.compare(c, self.config.as_view(), key.as_view()) }
             }
-            c.cached = same && cacheable && self.binary.len() != 0usize && self.runtime.equals(key.as_view())
+            c.cached = same && cacheable && self.current && self.runtime.equals(key.as_view())
             if !c.cached {
-                self.binary.clear()
+                self.current = false
                 self.runtime = replace(key, str.String.new())
                 if same { c.modules = 0usize; c.inventory(false, false) }
             }
@@ -112,8 +112,11 @@ impl DevSession {
                    units: edit[Vec[str.String]], incremental: bool, dir: view[]u8, binary: view[]u8) -> Result[(), io.IoErr] {
         testing := c.action.equals("test")
         if !testing || tests.len() != 0usize {
+            if !c.cached && incremental {
+                c.cached = self.objects.matches_build(units, self.runtime.as_view(), c.graph.release)
+            }
             if c.cached {
-                io.write_file(binary, self.binary.as_view())?
+                io.write_file(binary, self.objects.binary.as_view())?
                 io.set_mode(binary, 448u32)?
             } else {
                 linked := false
@@ -125,8 +128,8 @@ impl DevSession {
                     c.errors.add("", 0usize, 0usize, "BUILD_LINK", "could not link native program")
                     return Ok(())
                 }
-                if incremental { self.binary = io.read_file(binary)? }
             }
+            self.current = incremental
         }
         if !testing { return self.application(cfg, c, binary) }
         rows := observe_suite(cfg, c.root.as_view(), binary, binary, tests, c.errors)?

@@ -1,0 +1,39 @@
+module resolve
+
+func test_link_job() {
+    check_link_job("/tmp/dev project/all.o", "/tmp/dev project/app")
+}
+
+func check_link_job(input: view[]u8, output: view[]u8) {
+    linux := link_job("Ubuntu clang version 18\nTarget: x86_64-pc-linux-gnu\nThread model: posix\nInstalledDir: /usr/bin\n \"/usr/bin/ld\" \"-o\" \"/tmp/dev project/app\" \"crt1.o\" \"/tmp/dev project/all.o\" \"-lm\"\n", input, output)
+    expect(linux.len() == 6usize)
+    expect(linux.get(3usize).equals("crt1.o"))
+    expect(linux.get(4usize).equals(input))
+    apple := link_job("Apple clang version 17\nConfiguration file: /usr/bin/clang.cfg\n \"/usr/bin/ld\" \"/tmp/dev project/all.o\" \"-o\" \"/tmp/dev project/app\"\n", input, output)
+    expect(apple.len() == 4usize)
+    expect(apple.get(1usize).equals(input))
+    brew := link_job("Homebrew clang version 23\n \"/usr/bin/ld\" \"/tmp/dev project/all.o\" \"-o\" \"/tmp/dev project/app\"\n", input, output)
+    expect(brew.len() == 4usize)
+}
+
+func reject_link(line: view[]u8) {
+    job := link_job(line, "/in.o", "/out")
+    expect(job.len() == 0usize)
+}
+
+func test_unrecognized_link() {
+    reject_link("")
+    reject_link("clang: warning: clang version unknown\n \"/usr/bin/ld\" \"-o\" \"/out\" \"/in.o\"")
+    reject_link(" \"/usr/bin/ld\" \"-o\" \"/out\" \"/in.o\" \"/out\"")
+    reject_link(" \"/usr/bin/ld\" \"-o\" \"/out\" \"/in.o\"\n \"/usr/bin/ld\" \"/in.o\"")
+    reject_link(" \"/usr/bin/ld\" \"-o\" \"/out\" \"/in.o\"\nclang: error: bad option")
+    reject_link(" \"/usr/bin/ld\" \"-o\" \"/out\" \"/in.o\" \"@response\"")
+    reject_link(" \"/usr/bin/ld\" \"-o\" \"/out\" \"/in.o\" \"a\\b\"")
+    reject_link(" \"/usr/bin/ld\" \"-o\" \"/out\" \"/in.o\" \"-o\" \"/out\"")
+    reject_link(" \"/usr/bin/ld\" \"-o\" \"/out\" \"/in.o\" \"/in.o\"")
+    reject_link(" \"/usr/bin/ld\" \"-o\" \"/wrong\" \"/in.o\"")
+    reject_link(" \"/usr/bin/ld\" \"-o\" \"/out\" \"/wrong.o\"")
+    reject_link(" \"/usr/bin/ld\" -o \"/out\" \"/in.o\"")
+    reject_link(" \"/usr/bin/ld\" \"/in.o\" \"-o\"")
+    reject_link(" \"/other/ld\" \"-o\" \"/out\" \"/in.o\"")
+}

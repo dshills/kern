@@ -5,12 +5,12 @@ import "std/io"
 import "std/str"
 
 struct DevObjects nocopy {
-    runtime: str.String; release: bool; support: usize
+    runtime: str.String; release: bool; support: usize; planned: bool; binary: Vec[u8]
     units: Vec[str.String]; data: Vec[Vec[u8]]
 }
 
 func empty_objects() -> DevObjects {
-    return DevObjects { runtime: str.String.new(), release: false, support: 0usize,
+    return DevObjects { runtime: str.String.new(), release: false, support: 0usize, planned: false, binary: Vec[u8].new(),
         units: Vec[str.String].new(), data: Vec[Vec[u8]].new() }
 }
 
@@ -24,12 +24,21 @@ impl DevObjects {
         return self.units.get(j).equals(next.units.get(j).as_view())
     }
 
-    func build(view self, cfg: view[Driver], next: edit[DevObjects], paths: view[Vec[str.String]],
-               input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
-        link := native_command(cfg, next.release)
+    // Even when the source changed, an identical link input set yields
+    // the previous executable. Compare after a complete successful check.
+    func matches_build(view self, units: view[Vec[str.String]], runtime: view[]u8, release: bool) -> bool {
+        if self.binary.len() == 0usize || self.release != release || self.units.len() != units.len() { return false }
+        if !self.runtime.equals(runtime) { return false }
+        for i in 0usize..units.len() {
+            if !self.units.get(i).equals(units.get(i).as_view()) { return false }
+        }
+        return true
+    }
+
+    func compile_objects(view self, cfg: view[Driver], next: edit[DevObjects], paths: view[Vec[str.String]],
+                         input: view[]u8) -> Result[i32, io.IoErr] {
         for i in 0usize..paths.len() {
             with path := paths.get(i) {
-                link.arg(path.as_view())
                 if self.hit(next, i) {
                     io.write_file(path.as_view(), self.data.get(i).as_view())?
                     // Transfer these bytes only after the link succeeds.
@@ -56,7 +65,7 @@ impl DevObjects {
                 next.data.push(bytes)
             }
         }
-        return finish_link(cfg, link, binary)
+        return Ok(0i32)
     }
 }
 
@@ -87,7 +96,7 @@ impl DevSession {
             path := io.join(dir, name.as_view())
             paths.push(str.String.from(path.as_view()))
         }
-        result := self.objects.build(cfg, next, paths, input.as_view(), binary)
+        result := self.objects.build(cfg, next, paths, input.as_view(), binary, dir)
         discard_file(input.as_view())
         for path in paths.as_view() { discard_file(path.as_view()) }
         match result {
@@ -100,6 +109,7 @@ impl DevSession {
         if !dev_runtime(cfg, cfg.emit == EMIT_TESTS, current) || !current.equals(next.runtime.as_view()) {
             return Ok(1i32)
         }
+        next.binary = io.read_file(binary)?
         hits := 0usize
         support_hits := 0usize
         for i in 0usize..next.data.len() {
@@ -117,6 +127,7 @@ impl DevSession {
             c.extra.push_u64(u64(next.support))
             c.extra.push_str(",\"support_hits\":")
             c.extra.push_u64(u64(support_hits))
+            if next.planned { c.extra.push_str(",\"planned_link\":true") }
             c.extra.push(125u8)
         }
         self.objects = next
