@@ -167,7 +167,7 @@ impl Program {
         if heap || vectors { allocator(o) }
         if vectors { vector_helpers(o, unaligned) }
         for i in 0usize..self.Layouts.len() {
-            if self.Layouts.get(i).Kind == Tagged { self.Layouts.get(i).variant_helpers(o, i + Aggregate) }
+            if self.Layouts.get(i).Kind == Tagged { self.Layouts.get(i).variant_helpers(o, i + Aggregate, self.Layouts) }
             if self.Layouts.get(i).Kind == Vector {
                 elem := self.Layouts.get(i).Fields.as_view()[0usize]
                 clear_vector(o, i + Aggregate, elem, Owns(self.Layouts, elem), unaligned)

@@ -114,6 +114,39 @@ env -u KERN_FRONT go test -count=1 ./tests \
   -run '^TestSelfhost((Dev)?QualifiedValue|LSPExplicitMethod)'
 ```
 
+## Empty values in generated LLVM
+
+**Medium severity.** At `2d2a9a0`, Linux AddressSanitizer reported a
+zero-byte access in debug builds of `vec_remove_prefix`, `vec_try_size`
+and `map_order_kept`. Clang instrumented loads and stores of empty
+aggregate types. The same problem reproduced with `Box[Token].new`
+when `Token` had a destructor and no fields.
+
+The emitter now skips the empty payload transfers in these paths.
+It still evaluates arguments, reserves capacity, tracks the element
+count and calls destructors. The [regression](../../tests/selfhost_empty_values_test.go)
+checks the LLVM before optimization and the order of moves, drops
+and error handling during execution. The test also covers a unit error
+payload returned by a failed initializer.
+
+On Linux x86-64, the regression reported eight allocations and zero
+live bytes at exit under AddressSanitizer in both debug and release.
+All 16 additional vector, box, map and callback fixtures matched their
+expected output at both levels. The 30 runs with normal shutdown
+reported zero live bytes. Both `vec_try_size` runs intentionally exit
+before cleanup and were checked for output and address errors only.
+
+As a separate cross-host check, Linux x86-64 and macOS arm64 produced
+identical path-trimmed LLVM for each of 182 single-file runtime programs
+at each optimization level. Compared with `2d2a9a0`, 81 programs changed
+at each level. The other 101 were byte-identical.
+
+```sh
+go test -count=1 ./tests -run '^TestSelfhostEmptyValues$'
+scripts/selfhost-build.sh -o dist/bootstrap/empty-vector --sanitize=address tests/run/vec_remove_prefix.kern
+KERN_ALLOC_REPORT=1 dist/bootstrap/empty-vector
+```
+
 ## Findings and regressions
 
 | Area | Failure | What the tests now require |

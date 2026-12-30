@@ -93,10 +93,13 @@ impl Function {
             ref(o, ", i64 ", s.at.Start)
             ref(o, ", i64 ", s.at.End)
             ref(o, ", ptr @file.", source_file(self.File, s))
-            o.push_str(")\n  store ")
-            value(o, ty, s.x)
-            ref(o, ", ptr %box", i)
-            o.push(10u8)
+            o.push_str(")\n")
+            if representation(layouts, ty).Size != 0usize {
+                o.push_str("  store ")
+                value(o, ty, s.x)
+                ref(o, ", ptr %box", i)
+                o.push(10u8)
+            }
             result_name(o, i)
             ref(o, "insertvalue %t", s.ty)
             ref(o, " poison, ptr %box", i)
@@ -107,9 +110,14 @@ impl Function {
             value(o, self.code.as_view()[s.x].ty, s.x)
             o.push_str(", 0\n")
             result_name(o, i)
-            o.push_str("load ")
-            type_name(o, s.ty, true)
-            ref(o, ", ptr %box", i)
+            if representation(layouts, s.ty).Size == 0usize {
+                ref(o, "freeze %t", s.ty)
+                o.push_str(" zeroinitializer")
+            } else {
+                o.push_str("load ")
+                type_name(o, s.ty, true)
+                ref(o, ", ptr %box", i)
+            }
             ref(o, "\n  call void @box.free(ptr %box", i)
             o.push_str(", ")
             size_align(o, s.ty)

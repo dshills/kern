@@ -90,8 +90,11 @@ impl Function {
         } else {
             if s.z == BoxTry && Owns(layouts, elem) {
                 ref(o, "  %tmp = alloca %t", elem)
-                ref(o, "\n  store %t", elem)
-                ref(o, " %arg, ptr %tmp\n  call void @drop.", elem)
+                if representation(layouts, elem).Size != 0usize {
+                    ref(o, "\n  store %t", elem)
+                    o.push_str(" %arg, ptr %tmp")
+                }
+                ref(o, "\n  call void @drop.", elem)
                 o.push_str("(ptr %tmp)\n")
             }
             // OutOfMemory and Alloc(OutOfMemory) are the zero variants.
@@ -101,9 +104,12 @@ impl Function {
         }
         o.push_str("allocated:\n")
         if s.z == BoxTry {
-            o.push_str("  store ")
-            type_name(o, arg, true)
-            o.push_str(" %arg, ptr %p\n  br label %success\n")
+            if representation(layouts, arg).Size != 0usize {
+                o.push_str("  store ")
+                type_name(o, arg, true)
+                o.push_str(" %arg, ptr %p\n")
+            }
+            o.push_str("  br label %success\n")
         } else {
             result := layouts.get(arg - Aggregate).Result
             cause := layouts.get(result - Aggregate).Fields.as_view()[1usize]
@@ -115,12 +121,17 @@ impl Function {
             o.push_str(" %r, 0\n  %ok = icmp eq i8 %tag, 0\n  br i1 %ok, label %success, label %failure\nfailure:\n")
             o.push_str("  call void @box.free(ptr %p, ")
             size_align(o, elem)
-            ref(o, ")\n  %slot = alloca %t", result)
-            ref(o, "\n  store %t", result)
-            ref(o, " %r, ptr %slot\n  %addr = getelementptr i8, ptr %slot, i64 ", layouts.get(result - Aggregate).Offsets.as_view()[1usize])
-            o.push_str("\n  %cause = load ")
-            type_name(o, cause, true)
-            o.push_str(", ptr %addr\n")
+            if representation(layouts, cause).Size == 0usize {
+                ref(o, ")\n  %cause = freeze %t", cause)
+                o.push_str(" zeroinitializer\n")
+            } else {
+                ref(o, ")\n  %slot = alloca %t", result)
+                ref(o, "\n  store %t", result)
+                ref(o, " %r, ptr %slot\n  %addr = getelementptr i8, ptr %slot, i64 ", layouts.get(result - Aggregate).Offsets.as_view()[1usize])
+                o.push_str("\n  %cause = load ")
+                type_name(o, cause, true)
+                o.push_str(", ptr %addr\n")
+            }
             if s.z == BoxTryInit {
                 o.push_str("  %wrapped = ")
                 variant_call(o, err, 1usize)

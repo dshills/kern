@@ -15,7 +15,7 @@ impl Layout {
         if self.Count > 256usize { o.push_str("i16") } else { o.push_str("i8") }
     }
 
-    func variant_helpers(view self, o: edit[str.String], ty: usize) {
+    func variant_helpers(view self, o: edit[str.String], ty: usize, layouts: view[Vec[Layout]]) {
         for which in 0usize..self.Count {
             first := self.Starts.as_view()[which]
             end := self.Starts.as_view()[which + 1usize]
@@ -35,6 +35,7 @@ impl Layout {
             ref(o, " ", which)
             o.push_str(", ptr %storage\n")
             for j in first..end {
+                if representation(layouts, self.Fields.as_view()[j]).Size == 0usize { continue }
                 ref(o, "  %field", j)
                 ref(o, " = getelementptr i8, ptr %storage, i64 ", self.Offsets.as_view()[j])
                 o.push_str("\n  store ")
@@ -111,27 +112,27 @@ impl Function {
     func tagged_op(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
         if s.op == Unpack {
             ty := self.Slots.as_view()[s.x].ty
-            with layout := layouts.get(ty - Aggregate) {
-                start := layout.Starts.as_view()[s.z]
-                for j in start..layout.Starts.as_view()[s.z + 1usize] {
-                    field := layout.Fields.as_view()[j]
-                    ref(o, "  %src", i)
-                    ref(o, ".", j)
-                    ref(o, " = getelementptr i8, ptr %s", s.x)
-                    ref(o, ", i64 ", layout.Offsets.as_view()[j])
-                    ref(o, "\n  %part", i)
-                    ref(o, ".", j)
-                    o.push_str(" = load ")
-                    type_name(o, field, true)
-                    ref(o, ", ptr %src", i)
-                    ref(o, ".", j)
-                    o.push_str("\n  store ")
-                    type_name(o, field, true)
-                    ref(o, " %part", i)
-                    ref(o, ".", j)
-                    ref(o, ", ptr %s", s.y + j - start)
-                    o.push(10u8)
-                }
+            idx := ty - Aggregate
+            start := layouts.get(idx).Starts.as_view()[s.z]
+            for j in start..layouts.get(idx).Starts.as_view()[s.z + 1usize] {
+                field := layouts.get(idx).Fields.as_view()[j]
+                if representation(layouts, field).Size == 0usize { continue }
+                ref(o, "  %src", i)
+                ref(o, ".", j)
+                ref(o, " = getelementptr i8, ptr %s", s.x)
+                ref(o, ", i64 ", layouts.get(idx).Offsets.as_view()[j])
+                ref(o, "\n  %part", i)
+                ref(o, ".", j)
+                o.push_str(" = load ")
+                type_name(o, field, true)
+                ref(o, ", ptr %src", i)
+                ref(o, ".", j)
+                o.push_str("\n  store ")
+                type_name(o, field, true)
+                ref(o, " %part", i)
+                ref(o, ".", j)
+                ref(o, ", ptr %s", s.y + j - start)
+                o.push(10u8)
             }
             return
         }

@@ -63,6 +63,28 @@ func checked(o: edit[str.String], file: usize, i: usize, s: Step) {
 impl Function {
     func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool) {
         op := s.op
+        // Empty records and unit have a value but no bytes to transfer.
+        // A zero-width LLVM access can still trigger instrumentation at
+        // the end of an allocation. Keep evaluation and ownership in IR.
+        if op == Load || op == Read || op == Move || op == Exchange || op == PtrLoad || op == PtrTake {
+            if representation(layouts, s.ty).Size == 0usize {
+                result_name(o, i)
+                ref(o, "freeze %t", s.ty)
+                o.push_str(" zeroinitializer\n")
+                return
+            }
+        }
+        if op == Store || op == Write || op == PtrStore || op == InitOut {
+            ty := self.code.as_view()[s.y].ty
+            if representation(layouts, ty).Size == 0usize {
+                if op == Write && Owns(layouts, ty) {
+                    ref(o, "  call void @drop.", ty)
+                    ref(o, "(ptr %v", s.x)
+                    o.push_str(")\n")
+                }
+                return
+            }
+        }
         if op >= HandleNew && op <= NotifyAll { self.handle_op(o, id, i, s, layouts, unaligned); return }
         if op >= AtomicNew && op <= WakeAll { self.atomic(o, i, s, layouts); return }
         if op >= NewScope && op <= WorkerJoin { self.worker(o, id, i, s, layouts, unaligned); return }
@@ -346,7 +368,7 @@ impl Function {
             o.push_str(" = alloca ")
             type_name(o, slot.ty, true)
             o.push(10u8)
-            if i < self.params {
+            if i < self.params && representation(layouts, slot.ty).Size != 0usize {
                 o.push_str("  store ")
                 type_name(o, slot.ty, true)
                 ref(o, " %p", i)

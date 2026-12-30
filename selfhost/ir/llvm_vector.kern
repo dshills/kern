@@ -183,18 +183,25 @@ impl Function {
             ref(o, ", 1\n  store i64 %last", i)
             ref(o, ", ptr %sizeptr", i)
             access_alignment(o, unaligned)
-            ref(o, "\n  %data", i)
-            ref(o, " = load ptr, ptr %v", s.x)
-            access_alignment(o, unaligned)
-            ref(o, "\n  %item", i)
-            o.push_str(" = getelementptr ")
-            type_name(o, elem, true)
-            ref(o, ", ptr %data", i)
-            ref(o, ", i64 %last", i)
-            ref(o, "\n  %taken", i)
-            o.push_str(" = load ")
-            type_name(o, elem, true)
-            ref(o, ", ptr %item", i)
+            if representation(layouts, elem).Size == 0usize {
+                ref(o, "\n  %taken", i)
+                o.push_str(" = freeze ")
+                type_name(o, elem, true)
+                o.push_str(" zeroinitializer")
+            } else {
+                ref(o, "\n  %data", i)
+                ref(o, " = load ptr, ptr %v", s.x)
+                access_alignment(o, unaligned)
+                ref(o, "\n  %item", i)
+                o.push_str(" = getelementptr ")
+                type_name(o, elem, true)
+                ref(o, ", ptr %data", i)
+                ref(o, ", i64 %last", i)
+                ref(o, "\n  %taken", i)
+                o.push_str(" = load ")
+                type_name(o, elem, true)
+                ref(o, ", ptr %item", i)
+            }
             ref(o, "\n  %found", i)
             o.push_str(" = ")
             variant_call(o, s.ty, 0usize)
@@ -247,10 +254,10 @@ impl Function {
         ref(o, ", ptr @file.", source_file(self.File, s))
         o.push_str(")\n")
         if op == VecReserve { return }
-        // A zero-sized Copy element has no bytes to initialize. Preserve
-        // the allocation and logical capacity even at usize::MAX.
-        if op == VecResize && representation(layouts, elem).Size == 0usize {
-            ref(o, "  store i64 %v", s.y)
+        // Zero-sized elements have no payload. Preserve reservation,
+        // overflow checks and the length used by pop and destruction.
+        if representation(layouts, elem).Size == 0usize {
+            if grow { ref(o, "  store i64 %total", i) } else { ref(o, "  store i64 %v", s.y) }
             ref(o, ", ptr %sizeptr", i)
             access_alignment(o, unaligned)
             o.push(10u8)
