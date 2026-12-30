@@ -2,7 +2,7 @@
 
 A recursive search tool written in Kern, inspired by [ripgrep](https://github.com/BurntSushi/ripgrep).
 It runs as a native executable using Kern's standard library. The separate
-[ksearch benchmark](../../examples/ksearch/) exercises memory-mapped files.
+[ksearch example](../../examples/ksearch/) exercises memory-mapped files.
 
 ## Build and try it
 
