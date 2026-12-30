@@ -1,0 +1,138 @@
+module orbital
+import "std/scene"
+
+// Profiles run around local Z. Each pair of stations gets its own normals,
+// including at lips, shoulders and the inside of an open engine bell.
+struct Section { r: f32; z: f32 }
+func at(r: f32, z: f32) -> Section { return Section { r: r, z: z } }
+
+func lathe(s: edit[scene.Writer], id: u32, profile: view[]Section) -> Result[(),scene.Error] {
+    var verts: [2048]scene.Vertex = zero()
+    var indices: [3072]u32 = zero()
+    k := 0usize
+    for j in 1usize..len(profile) {
+        a := profile[j-1usize]
+        b := profile[j]
+        x := 1.0f32
+        y := 0.0f32
+        for i in 0usize..48usize {
+            u := x*0.99144486f32-y*0.13052619f32
+            v := y*0.99144486f32+x*0.13052619f32
+            n := scene.normalized(scene.xyz(x*(b.z-a.z),y*(b.z-a.z),a.r-b.r))
+            m := scene.normalized(scene.xyz(u*(b.z-a.z),v*(b.z-a.z),a.r-b.r))
+            h := k*4usize
+            verts[h] = scene.vertex(scene.xyz(x*a.r,y*a.r,a.z),n)
+            verts[h+1usize] = scene.vertex(scene.xyz(u*a.r,v*a.r,a.z),m)
+            verts[h+2usize] = scene.vertex(scene.xyz(u*b.r,v*b.r,b.z),m)
+            verts[h+3usize] = scene.vertex(scene.xyz(x*b.r,y*b.r,b.z),n)
+            for t in 0usize..6usize {
+                corners := [0u32,1u32,2u32,0u32,2u32,3u32]
+                indices[k*6usize+t] = u32(h)+corners[t]
+            }
+            k = k+1usize
+            x = u
+            y = v
+        }
+    }
+    return s.indexed(scene.geometry(id),verts[:k*4usize],indices[:k*6usize])
+}
+
+const block: u32 = 10u32
+const barrel: u32 = 11u32
+const rim: u32 = 12u32
+const bell: u32 = 13u32
+const shell: u32 = 14u32
+const dish: u32 = 15u32
+const white: u32 = 20u32
+const dark: u32 = 21u32
+const steel: u32 = 22u32
+const foil: u32 = 23u32
+const solar: u32 = 24u32
+const amber: u32 = 25u32
+const glass: u32 = 26u32
+const green: u32 = 27u32
+const red: u32 = 28u32
+const ice: u32 = 29u32
+const label: u32 = 30u32
+const fabric: u32 = 31u32
+
+func library(s: edit[scene.Writer]) -> Result[(),scene.Error] {
+    s.box(scene.geometry(block),1.0f32,1.0f32,1.0f32)?
+    barrelProfile := [at(0.0f32,-0.5f32),at(0.91f32,-0.5f32),at(1.0f32,-0.46f32),at(1.0f32,0.46f32),at(0.91f32,0.5f32),at(0.0f32,0.5f32)]
+    lathe(s,barrel,barrelProfile)?
+    rimProfile := [at(0.81f32,-0.5f32),at(0.97f32,-0.5f32),at(1.0f32,-0.39f32),at(1.0f32,0.39f32),at(0.97f32,0.5f32),at(0.81f32,0.5f32),at(0.79f32,0.4f32),at(0.79f32,-0.4f32),at(0.81f32,-0.5f32)]
+    lathe(s,rim,rimProfile)?
+    bellProfile := [at(0.34f32,-0.5f32),at(0.42f32,-0.32f32),at(0.86f32,0.20f32),at(1.0f32,0.47f32),at(0.99f32,0.5f32),at(0.92f32,0.5f32),at(0.79f32,0.23f32),at(0.35f32,-0.31f32),at(0.27f32,-0.5f32)]
+    lathe(s,bell,bellProfile)?
+    shellProfile := [at(0.0f32,-0.5f32),at(0.44f32,-0.5f32),at(0.56f32,-0.41f32),at(0.99f32,0.30f32),at(1.0f32,0.45f32),at(0.93f32,0.5f32),at(0.0f32,0.5f32)]
+    lathe(s,shell,shellProfile)?
+    dishProfile := [at(0.0f32,-0.5f32),at(0.30f32,-0.44f32),at(0.67f32,-0.18f32),at(1.0f32,0.36f32),at(1.0f32,0.50f32),at(0.65f32,-0.04f32),at(0.28f32,-0.30f32),at(0.0f32,-0.35f32)]
+    lathe(s,dish,dishProfile)?
+    s.standard(scene.material(white),scene.rgb(0.80f32,0.81f32,0.80f32),0.46f32,0.16f32)?
+    s.standard(scene.material(dark),scene.rgb(0.036f32,0.045f32,0.067f32),0.48f32,0.44f32)?
+    s.standard(scene.material(steel),scene.rgb(0.48f32,0.51f32,0.55f32),0.29f32,0.69f32)?
+    s.standard(scene.material(foil),scene.rgb(0.9f32,0.44f32,0.083f32),0.41f32,0.61f32)?
+    s.standard(scene.material(solar),scene.rgb(0.12f32,0.24f32,0.56f32),0.32f32,0.42f32)?
+    s.standard(scene.material(amber),scene.rgb(0.97f32,0.20f32,0.025f32),0.36f32,0.24f32)?
+    s.standard(scene.material(glass),scene.rgb(0.018f32,0.065f32,0.13f32),0.11f32,0.64f32)?
+    s.standard(scene.material(green),scene.rgb(0.18f32,1.0f32,0.78f32),0.2f32,0.1f32)?
+    s.standard(scene.material(red),scene.rgb(1.0f32,0.02f32,0.01f32),0.2f32,0.1f32)?
+    s.standard(scene.material(ice),scene.rgb(0.47f32,0.87f32,1.0f32),0.2f32,0.0f32)?
+    s.standard(scene.material(label),scene.white(),0.45f32,0.1f32)?
+    return s.standard(scene.material(fabric),scene.uniform(0.69f32),0.65f32,0.12f32)
+}
+
+struct Part { model: u32; finish: u32; matrix: scene.Matrix }
+struct Yard { parts: [4096]Part; count: usize }
+func point(x: f32, y: f32, z: f32) -> scene.Vec3 { return scene.xyz(x,y,z) }
+func turn(half: f32) -> scene.Quaternion { return scene.quat(0.0f32,0.0f32,half,sqrt(1.0f32-half*half)) }
+func across() -> scene.Quaternion { return scene.quat(0.70710678f32,0.0f32,0.0f32,0.70710678f32) }
+
+impl Yard {
+    func add(edit self, model: u32, finish: u32, p: scene.Vec3, size: scene.Vec3, q: scene.Quaternion) {
+        self.parts[self.count] = Part { model:model, finish:finish, matrix:scene.matrix(scene.trs(p,q,size)) }
+        self.count = self.count+1usize
+    }
+    func box(edit self, finish: u32, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) {
+        self.add(block,finish,point(x,y,z),point(w,h,d),scene.identity_rotation())
+    }
+    func cyl(edit self, model: u32, finish: u32, x: f32, y: f32, z: f32, r: f32, d: f32) {
+        self.add(model,finish,point(x,y,z),point(r,r,d),scene.identity_rotation())
+    }
+    // Align a rod with two endpoints using a stable perpendicular basis.
+    func rod(edit self, finish: u32, a: scene.Vec3, b: scene.Vec3, r: f32) {
+        d := plus(b,a,-1.0f32)
+        w := scene.normalized(d)
+        ref := point(0.0f32,1.0f32,0.0f32)
+        if w.y*w.y > 0.95f32 { ref = point(1.0f32,0.0f32,0.0f32) }
+        u := scene.normalized(scene.cross(ref,w))
+        v := scene.cross(w,u)
+        p := plus(a,d,0.5f32)
+        m := scene.Matrix { values: [
+            r*u.x,r*u.y,r*u.z,0.0f32, r*v.x,r*v.y,r*v.z,0.0f32,
+            d.x,d.y,d.z,0.0f32, p.x,p.y,p.z,1.0f32
+        ] }
+        self.parts[self.count] = Part { model:block, finish:finish, matrix:m }
+        self.count = self.count+1usize
+    }
+    func flush(edit self, s: edit[scene.Writer], parent: u32, base: u32) -> Result[(),scene.Error] {
+        var matrices: [4096]scene.Matrix = zero()
+        for model in 10u32..16u32 {
+            for mat in 20u32..32u32 {
+                n := 0usize
+                for j in 0usize..self.count {
+                    if self.parts[j].model == model && self.parts[j].finish == mat {
+                        matrices[n] = self.parts[j].matrix
+                        n = n+1usize
+                    }
+                }
+                if n > 0usize {
+                    id := base+(model-10u32)*12u32+mat-20u32
+                    s.instances(scene.node(id),scene.node(parent),scene.geometry(model),scene.material(mat),matrices[:n])?
+                }
+            }
+        }
+        self.count = 0usize
+        return Ok(())
+    }
+}

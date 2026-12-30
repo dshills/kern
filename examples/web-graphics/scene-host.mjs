@@ -14,7 +14,7 @@ export function mountScene(element, bytes, {
   models = [], target = 'wasm32', mode = 'auto', paused = false,
   onStatus = () => {}, onPick = () => {}, onError = console.error,
   profile, seed = 42, onSummary = () => {}, onView = () => {}, orbit = {},
-  measure = null, readControls,
+  measure = null, readControls, configureRenderer,
 } = {}) {
   const assets = new Map(), view = createSceneView(assets);
   const {scene, camera} = view;
@@ -222,6 +222,7 @@ export function mountScene(element, bytes, {
     }
     limit = renderer.backend.device?.limits?.maxTextureDimension2D ??
       renderer.getContext().getParameter(renderer.getContext().MAX_RENDERBUFFER_SIZE);
+    configureRenderer?.(renderer);
     const canvas = renderer.domElement;
     element.replaceChildren(canvas);
     events = new AbortController();
