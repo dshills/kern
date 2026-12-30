@@ -46,15 +46,14 @@ animation and a complete translation of Three.js are outside v1.
 
 ### R1. Build and run
 
-The following are proposed commands from the repository root. The ordinary
+Run these commands from the repository root. The ordinary
 Go-based Kern CLI builds libraries. The example package supplies the pinned
 browser dependencies, static host, bundler and development server.
 
 ```sh
-kern check --target=wasm32 examples/web-graphics/knot
-kern build --target=wasm32 --opt=release -o knot.wasm examples/web-graphics/knot
+(cd examples/web-graphics/box && kern check && kern build --opt=release -o box.wasm)
 npm --prefix examples/web-graphics ci
-npm --prefix examples/web-graphics run dev -- --module "$PWD/knot.wasm"
+npm --prefix examples/web-graphics run dev -- --module "$PWD/examples/web-graphics/box/box.wasm"
 ```
 
 The dev command serves only the selected module, bundled host and declared

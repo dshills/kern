@@ -5,7 +5,10 @@
   "scripts": {
     "build": "node build.mjs",
     "test": "node --test test/*.test.mjs",
-    "test:browser": "node test/browser.mjs"
+    "test:browser": "node test/browser.mjs",
+    "scenes": "node build-scenes.mjs",
+    "dev": "node build-scenes.mjs --serve",
+    "test:scenes": "node test/scene-browser.mjs"
   },
   "dependencies": {
     "three": "0.188.0"

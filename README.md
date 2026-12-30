@@ -131,6 +131,16 @@ See [clean builds and rebuilds on Linux and M1 Pro](docs/reports/llvm-codegen.md
 AArch64 `virt` and x86-64 `q35` machines. Use `qemu-system-aarch64` or
 `qemu-system-x86_64` to run the images. See the [porting guide](docs/freestanding-porting.md).
 
+### Interactive browser graphics
+
+Build the [Three.js examples](examples/web-graphics/README.md) with
+`npm --prefix examples/web-graphics ci` and
+`npm --prefix examples/web-graphics run scenes`. Open
+`dist/web-graphics/sculpture.html` to orbit the knot, change its finish
+and lift individual pins. The experimental [scene library](std/scene.kern)
+runs on wasm32 by default in these examples, including desktop Safari.
+The browser selects WebGPU or WebGL 2 independently of the Wasm target.
+
 ### WebAssembly libraries
 
 With the Go compiler built from this checkout, compile the

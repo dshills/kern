@@ -1,4 +1,83 @@
-# Kern geometry in Three.js
+# Build interactive 3D scenes in Kern
+
+The experimental [scene library](../../std/scene.kern) runs a Kern scene
+inside a bundled Three.js host. Try the sculpture first. Use the small
+[box project](box/main.kern) as a starting point for your own scene.
+
+## Run the examples
+
+Use a recent Node with npm, Go, Clang with a WebAssembly backend and
+`wasm-ld`. Run from the repository root. Set `KERN` to the absolute
+path of a compatible installed compiler to skip the Go build.
+
+```sh
+npm --prefix examples/web-graphics ci
+npm --prefix examples/web-graphics run scenes
+npm --prefix examples/web-graphics run dev
+```
+
+The last command prints a loopback URL for the sculpture. Stop it with
+Ctrl-C. Drag to orbit and scroll or pinch to zoom. Tap the knot to change
+the finish shared with the dial, tap one of 1,024 pins to lift it, and tap
+the textured base to rebuild the pin assembly. The controls respect reduced
+motion. The [Kern program](sculpture/main.kern) owns the interaction and
+animation. The host handles input, picking, loading and rendering.
+
+The build also writes standalone `dist/web-graphics/sculpture.html` and
+`box.html`. Open them directly for offline use or serve either file over
+HTTPS. Browser policies may limit WebGPU on file URLs. Prefer loopback or
+HTTPS for testing. Use `?renderer=webgl2` or `?renderer=webgpu` to force
+one backend. Auto mode can fall back to WebGL 2. The header reports the
+actual backend. The default wasm32 build works in desktop Safari. For
+Memory64 engines run `npm --prefix examples/web-graphics run scenes -- --target wasm64`
+to generate separate files with a 64 suffix.
+
+## Start a project
+
+```sh
+project=$(mktemp -d)
+cp examples/web-graphics/box/{kern.mod,main.kern} "$project/"
+# Edit setup and update in main.kern. Keep the four scene exports.
+npm --prefix examples/web-graphics run dev -- --project "$project"
+npm --prefix examples/web-graphics run scenes -- --project "$project" --out "$project/site"
+```
+
+The packaged result is `site/scene.html`. Rebuild after editing. Use
+`--module /absolute/path/to/scene.wasm` to supply a prebuilt scene and
+`--project` to locate its assets. Pass absolute paths to npm since it runs
+inside the example directory. Packaging calls setup to verify the
+[scene protocol](../../specs/web-graphics/PROTOCOL.md), so build only
+trusted projects. A geometry-only module uses the separate adapter below.
+
+Add an optional [assets.json](sculpture/assets.json) next to `kern.mod`.
+Use positive, unique IDs and project-relative GLB paths. The loader accepts
+a static opaque triangle subset, with embedded PNG or JPEG textures and a
+default scene. The [generator](sculpture/make-base.mjs) recreates the
+original MIT-licensed base. See the adjacent output JSON for Wasm and
+model hashes, sizes, texture budgets and license metadata. Publish only
+the production HTML. The `-test.html` variants expose debugging controls.
+
+## Verify scene authoring
+
+After building the scenes, run these from the repository root. The browser
+tests use installed Chrome by default. The hosting check uses OpenSSL and
+an ephemeral local certificate. Safari smoke tests use the installed macOS
+browser and a temporary loopback server.
+
+```sh
+node --test tests/web-graphics/*.test.mjs
+npm --prefix examples/web-graphics run test:scenes
+node examples/web-graphics/test/hosting.mjs
+node examples/web-graphics/test/local-smoke.mjs --scene
+```
+
+The scene tests cover both forced modes, picking, buffer writes, group
+replacement, device loss, resize and disposal. Use `WASM64=1` after a
+wide build. Set `FIREFOX` to a matching Playwright Firefox executable
+to exercise that browser. Use `TOUCH=1` to drive every pick by touch.
+Physical iOS Safari and performance qualification remain open.
+
+## Embed Kern geometry in an existing Three.js app
 
 Run from the repository root with Go, Clang, LLD, Node and Chrome installed.
 
@@ -17,7 +96,7 @@ surface to switch finishes. Use `?renderer=webgl2` or `?renderer=webgpu`
 to require a backend. Auto mode reports which backend initialized. The
 raw WebGL comparison lives in `dist/wasm/webgl/index.html`.
 
-## Use your own scene
+### Supply your own scene
 
 ```js
 import * as THREE from 'three';

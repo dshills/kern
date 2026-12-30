@@ -1,0 +1,35 @@
+module starter
+import "std/scene"
+
+// Called once by the starter. IDs are chosen by the application.
+func setup(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    shape := scene.geometry(1u32)
+    finish := scene.material(2u32)
+    s.box(shape, 1.0f32, 1.0f32, 1.0f32)?
+    s.standard(finish, scene.rgb(0.04f32, 0.6f32, 0.4f32), 0.3f32, 0.1f32)?
+    s.mesh(scene.node(3u32), scene.root(), shape, finish)?
+    s.ambient(scene.node(4u32), scene.white(), 0.85f32)?
+    s.directional(scene.node(6u32), scene.white(), 2.0f32, scene.xyz(-0.48f32, -0.64f32, -0.6f32))?
+    s.orbit_camera(scene.node(5u32), scene.xyz(2.0f32, 2.0f32, 4.0f32))?
+    return Ok(())
+}
+
+// A pick updates the shared finish. The vertex buffer stays resident.
+func update(s: edit[scene.Writer], frame: view[scene.Frame]) -> Result[(), scene.Error] {
+    if frame.picked(scene.node(3u32)) {
+        s.standard(scene.material(2u32), scene.rgb(1.0f32, 0.4f32, 0.1f32), 0.3f32, 0.1f32)?
+    }
+    return Ok(())
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[u32]) -> Result[(), scene.Error] {
+    if frame.setup { return setup(s) }
+    return update(s, frame)
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return 4u32 }
+extern "C" func scene_output_bytes() -> u32 { return 1024u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}

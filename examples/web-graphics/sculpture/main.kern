@@ -1,0 +1,186 @@
+// Kinetic sculpture. Pick the knot to change its finish, a gold pin to
+// lift it or the pedestal to replace the rotating pin assembly.
+module sculpture
+import "std/scene"
+
+struct Circle { c: f32; s: f32 }
+struct Motion {
+    spin: Circle; turn: Circle
+    batch: u32; selected: u32; warm: bool
+}
+const no_pin: u32 = 4294967295u32
+
+func rotate(v: Circle, step: Circle) -> Circle {
+    return Circle { c: v.c*step.c - v.s*step.s, s: v.s*step.c + v.c*step.s }
+}
+
+// Normalize after every small time step to prevent drift during long runs.
+func advance(v: Circle, delta: f32) -> Circle {
+    q := rotate(v, Circle { c: 1.0f32, s: delta })
+    norm := sqrt(q.c*q.c + q.s*q.s)
+    return Circle { c: q.c/norm, s: q.s/norm }
+}
+
+// Sweep 32 vertices around each of 384 cross sections, adapted from the
+// geometry-only knot demo. Emit both seams here so the host stays generic.
+func knot(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var vertices: [12288]scene.Vertex = zero()
+    var indices: [73728]u32 = zero()
+    around := Circle { c: 0.9994645875f32, s: 0.0327190828f32 }
+    twist := Circle { c: 0.9987954562f32, s: 0.0490676743f32 }
+    section := Circle { c: 0.9807852804f32, s: 0.1950903220f32 }
+    a := Circle { c: 1.0f32, s: 0.0f32 }
+    b := a
+    for i in 0usize..384usize {
+        r := 1.0f32 + 0.5f32*b.c
+        u := 2.0f32*r
+        scale := 1.0f32/sqrt(u*u + 2.25f32)
+        h := Circle { c: 1.0f32, s: 0.0f32 }
+        for j in 0usize..32usize {
+            radial := h.c*b.c - h.s*scale*u*b.s
+            azimuth := -h.s*scale*1.5f32
+            normal := scene.xyz(radial*a.c - azimuth*a.s, radial*a.s + azimuth*a.c, h.c*b.s + h.s*scale*u*b.c)
+            p := scene.xyz(r*a.c + 0.18f32*normal.x, r*a.s + 0.18f32*normal.y, 0.5f32*b.s + 0.18f32*normal.z)
+            at := i*32usize + j
+            vertices[at] = scene.vertex(p, normal)
+            h = rotate(h, section)
+            next := ((i+1usize)%384usize)*32usize
+            k := (j+1usize)%32usize
+            indices[6usize*at] = u32(at)
+            indices[6usize*at+1usize] = u32(next+j)
+            indices[6usize*at+2usize] = u32(next+k)
+            indices[6usize*at+3usize] = u32(at)
+            indices[6usize*at+4usize] = u32(next+k)
+            indices[6usize*at+5usize] = u32(i*32usize+k)
+        }
+        a = rotate(a, around)
+        b = rotate(b, twist)
+    }
+    return s.indexed(scene.geometry(2u32), vertices, indices)
+}
+
+func finish(s: edit[scene.Writer], warm: bool) -> Result[(), scene.Error] {
+    tint := scene.rgb(0.018f32, 0.54f32, 0.42f32)
+    if warm { tint = scene.rgb(0.95f32, 0.15f32, 0.045f32) }
+    return s.standard(scene.material(3u32), tint, 0.23f32, 0.42f32)
+}
+
+// The dial and knot share a finish. Their geometry never changes.
+func dial(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var marks: [64]scene.Matrix = zero()
+    h := Circle { c: 1.0f32, s: 0.0f32 }
+    for i in 0usize..64usize {
+        a := rotate(h,h)
+        p := scene.xyz(1.87f32*a.c, 0.135f32, -1.87f32*a.s)
+        q := scene.quat(0.0f32,h.s,0.0f32,h.c)
+        length := 0.075f32
+        if i%4usize == 0usize { length = 0.145f32 }
+        marks[i] = scene.matrix(scene.trs(p,q,scene.xyz(length,0.05f32,0.035f32)))
+        h = rotate(h, Circle { c: 0.9987954562f32, s: 0.0490676743f32 })
+    }
+    return s.instances(scene.node(14u32), scene.root(), scene.geometry(6u32), scene.material(3u32), marks)
+}
+
+// Eight rings of 128 pins. Ordinary animation updates the parent transform
+// alone. Only a pick or a new assembly needs a fresh set of matrices.
+func pins(s: edit[scene.Writer], motion: view[Motion], create: bool) -> Result[(), scene.Error] {
+    var matrices: [1024]scene.Matrix = zero()
+    phase := Circle { c: 1.0f32, s: 0.0f32 }
+    // Rebuilding alternates the relief by a quarter wave, even on the
+    // first replacement when the ID jumps over the fixed scene resources.
+    if motion.batch == 9u32 || motion.batch%4u32 == 3u32 {
+        phase = Circle { c: 0.0f32, s: 1.0f32 }
+    }
+    for i in 0usize..8usize {
+        r := 0.66f32 + 0.15f32*f32(i)
+        h := Circle { c: 1.0f32, s: 0.0f32 }
+        wave := phase
+        for j in 0usize..128usize {
+            at := 128usize*i + j
+            a := rotate(h,h)
+            height := 0.14f32 + 0.09f32*wave.s
+            width := r*0.031f32
+            if u32(at) == motion.selected {
+                height = height + 0.3f32
+                width = width*1.5f32
+            }
+            p := scene.xyz(r*a.c, 0.11f32 + height*0.5f32, -r*a.s)
+            q := scene.quat(0.0f32, h.s, 0.0f32, h.c)
+            matrices[at] = scene.matrix(scene.trs(p, q, scene.xyz(0.075f32, height, width)))
+            h = rotate(h, Circle { c: 0.9996988187f32, s: 0.0245412285f32 })
+            wave = rotate(wave, Circle { c: 0.9569403357f32, s: 0.2902846773f32 })
+        }
+        phase = rotate(phase, Circle { c: 0.7071067812f32, s: 0.7071067812f32 })
+    }
+    id := scene.node(motion.batch)
+    if create {
+        group := scene.node(motion.batch - 1u32)
+        s.group(group, scene.root())?
+        return s.instances(id, group, scene.geometry(6u32), scene.material(7u32), matrices)
+    }
+    return s.instance_transforms(id, matrices)
+}
+
+func setup(s: edit[scene.Writer], motion: edit[Motion]) -> Result[(), scene.Error] {
+    motion.spin = Circle { c: 0.9659258263f32, s: -0.2588190451f32 }
+    motion.turn = Circle { c: 1.0f32, s: 0.0f32 }
+    motion.batch = 9u32
+    motion.selected = no_pin
+    motion.warm = false
+    s.model(scene.node(1u32), scene.root(), scene.asset(1u32))?
+    knot(s)?
+    finish(s, false)?
+    s.group(scene.node(5u32), scene.root())?
+    s.mesh(scene.node(4u32), scene.node(5u32), scene.geometry(2u32), scene.material(3u32))?
+    s.box(scene.geometry(6u32), 1.0f32, 1.0f32, 1.0f32)?
+    s.standard(scene.material(7u32), scene.rgb(0.94f32, 0.53f32, 0.115f32), 0.32f32, 0.55f32)?
+    pins(s, motion, true)?
+    dial(s)?
+    s.ambient(scene.node(10u32), scene.white(), 0.9f32)?
+    s.directional(scene.node(11u32), scene.rgb(1.0f32,0.95f32,0.86f32), 3.2f32, scene.xyz(0.48f32,-0.64f32,-0.6f32))?
+    s.directional(scene.node(12u32), scene.rgb(0.7f32,0.9f32,1.0f32), 3.8f32, scene.xyz(-0.8f32,-0.36f32,0.48f32))?
+    return s.camera(scene.node(13u32), scene.xyz(3.2f32,3.8f32,7.2f32), scene.xyz(0.0f32,1.82f32,0.0f32), 0.76f32, 0.1f32, 80.0f32)
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], motion: edit[Motion]) -> Result[(), scene.Error] {
+    refresh := frame.setup
+    if frame.setup {
+        setup(s, motion)?
+    } else if frame.picked(scene.node(4u32)) || frame.picked(scene.node(14u32)) {
+        motion.warm = !motion.warm
+        finish(s, motion.warm)?
+    } else if frame.picked(scene.node(motion.batch)) && frame.pick_instance < 1024u32 {
+        if frame.pick_instance == motion.selected { motion.selected = no_pin } else { motion.selected = frame.pick_instance }
+        pins(s, motion, false)?
+    } else if frame.picked(scene.node(1u32)) && motion.batch < 65533u32 {
+        s.remove(scene.node(motion.batch))?
+        s.remove(scene.node(motion.batch - 1u32))?
+        motion.selected = no_pin
+        if motion.batch == 9u32 { motion.batch = 21u32 } else { motion.batch = motion.batch + 2u32 }
+        pins(s, motion, true)?
+        refresh = true
+    }
+    if frame.delta > 0.0f32 {
+        motion.spin = advance(motion.spin, 0.17f32*frame.delta)
+        motion.turn = advance(motion.turn, -0.23f32*frame.delta)
+        refresh = true
+    }
+    if refresh {
+        // Compose a small yaw oscillation with a roll around the knot's axis.
+        z := motion.spin
+        y := 0.19f32 + 0.25f32*motion.turn.s
+        w := sqrt(1.0f32-y*y)
+        q := scene.quat(y*z.s, y*z.c, w*z.s, w*z.c)
+        s.transform(scene.node(5u32), scene.trs(scene.xyz(0.0f32,2.12f32,0.0f32),q,scene.uniform(1.0f32)))?
+        pin_rotation := scene.quat(0.0f32, motion.turn.s, 0.0f32, motion.turn.c)
+        s.transform(scene.node(motion.batch - 1u32), scene.trs(scene.uniform(0.0f32),pin_rotation,scene.uniform(1.0f32)))?
+    }
+    return Ok(())
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[Motion]()) }
+extern "C" func scene_output_bytes() -> u32 { return 700000u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kern / SCENE_TITLE</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#ebece6;background:#0c1116;font:16px/1.5 system-ui,sans-serif}
+main{position:relative;max-width:1800px;margin:auto;min-height:100svh;display:flex;flex-direction:column}
+header,footer,nav{display:flex;justify-content:space-between;align-items:center;gap:12px}
+header,footer{padding:22px 4vw;font:500 12px/1.6 ui-monospace,monospace;color:#a4b3b9}
+strong{font:800 25px/1 system-ui;letter-spacing:-.055em;color:white}
+#status,small{color:#8be8cc}
+section{flex:1;position:relative;display:flex;align-items:center;background:radial-gradient(ellipse 47% 70% at 65% 45%,#20323b,transparent)}
+article{width:29%;margin-left:4vw;z-index:1;pointer-events:none}
+small{font:500 12px ui-monospace,monospace;letter-spacing:.09em}
+h1{font-size:clamp(48px,5.8vw,96px);line-height:1.02;letter-spacing:-.065em;margin:20px 0}
+p{max-width:29ch;margin:0 0 30px;color:#adbdc5}
+nav{justify-content:start;pointer-events:auto}
+button{font:550 14px system-ui;padding:11px 23px;color:#f2f5ef;background:#142029;border-radius:6px;border:1px solid #394855;cursor:pointer}
+button:first-child{background:#98efd1;color:#112723;border-color:transparent}
+button:hover{filter:brightness(1.2)}
+#stage{position:absolute;inset:0 0 0 29%;min-height:350px}
+canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none}
+canvas:active{cursor:grabbing}
+#error{color:#ffb79e;margin:0 4vw;overflow-wrap:anywhere}
+@media(max-width:760px){
+section{flex-direction:column-reverse;background:radial-gradient(ellipse 70% 38% at 50% 30%,#20323b,transparent)}
+#stage{position:relative;inset:auto;height:min(95vw,54svh);min-height:240px;width:100%}
+article{width:100%;margin:auto;padding:0 6vw 16px}
+h1{font-size:40px;margin:9px 0} p{max-width:100%;margin-bottom:17px}
+header,footer{padding:16px 6vw;font-size:11px;flex-wrap:wrap}}
+</style>
+<main>
+<header><strong>Kern</strong><span id="status" role="status">Loading scene…</span></header>
+<div id="error" role="alert"></div>
+<section>
+<article>
+<small>STD/SCENE &nbsp; / &nbsp; 3D STUDY</small>
+<h1>SCENE_TITLE</h1>
+<p>SCENE_GUIDE</p>
+<nav><button id="play">Pause</button><button id="reset">Reset view</button></nav>
+</article>
+<div id="stage" aria-label="Interactive 3D scene"></div>
+</section>
+<footer><span>Drag to orbit &nbsp; / &nbsp; Scroll to zoom</span><span id="selection">No selection</span></footer>
+</main>
+<script>/*BUNDLE*/</script>
+</html>

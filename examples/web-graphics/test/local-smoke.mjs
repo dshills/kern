@@ -7,41 +7,72 @@ import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 
 const path = '/' + randomUUID();
-const page = readFileSync(new URL('../../../dist/web-graphics/test.html',import.meta.url),'utf8');
-async function check() {
+const scene = process.argv.includes('--scene');
+const file = scene ? 'sculpture-test.html' : 'test.html';
+const page = readFileSync(new URL('../../../dist/web-graphics/'+file,import.meta.url),'utf8');
+async function check(scene) {
   const mode = new URLSearchParams(location.search).get('renderer');
   const status = document.querySelector('#status');
   const info = {mode, userAgent:navigator.userAgent};
   try {
     const deadline = performance.now()+15000;
-    while (!window.preview) {
+    while (scene ? !window.host?.stats.frameCount : !window.preview) {
       const failure = document.querySelector('#error').textContent;
       if (failure || performance.now()>deadline) throw Error(failure || 'Initialization timed out');
       await new Promise(resolve=>setTimeout(resolve,50));
     }
-    info.backend = preview.backend;
-    const canvas = document.querySelector('canvas');
-    const c = document.createElement('canvas');
-    c.width = c.height = 256;
-    const ctx = c.getContext('2d');
-    for (const q of [3,5,7]) {
-      document.querySelector('[data-q="'+q+'"]').click();
-      await new Promise(resolve=>requestAnimationFrame(()=>resolve()));
-      preview.draw();
-      ctx.drawImage(canvas,0,0,256,256);
-      const pixels = ctx.getImageData(0,0,256,256).data;
-      let visible=0, hit=false;
-      for (let i=0;i<pixels.length;i+=4) {
-        if (pixels[i+3] < 128 || pixels[i+1] < 60) continue;
-        visible++;
-        if (!hit && visible>50) hit=preview.pick((i/4%256)/128-1,1-Math.floor(i/1024)/128);
+    if (scene) {
+      info.backend = host.stats.backend;
+      info.before = host.stats;
+      host.pause(false);
+      while (host.stats.frameCount<info.before.frameCount+120) {
+        if (host.stats.stopped || performance.now()>deadline) throw Error('Animation stopped');
+        await new Promise(resolve=>requestAnimationFrame(resolve));
       }
-      if (visible<500 || !hit || preview.pick(-.99,-.99)) throw Error('Pixel or pick failure, visible='+visible);
-      info[q]=visible;
+      host.pause(true);
+      info.after = host.stats;
+      if (host.view.get(9).count!==1024 || !host.view.get(1).children.length) throw Error('Incomplete scene');
+      const c = document.createElement('canvas');
+      c.width=c.height=256;
+      const ctx = c.getContext('2d');
+      host.renderer().render(host.view.scene,host.view.camera);
+      ctx.drawImage(host.renderer().domElement,0,0,256,256);
+      const pixels=ctx.getImageData(0,0,256,256).data;
+      let visible=0,hit=false;
+      for (let i=0;i<pixels.length;i+=4) {
+        if (pixels[i+3]<128 || pixels[i+1]<60) continue;
+        visible++;
+        if (!hit && visible>50) hit=host.view.pick((i/4%256)/128-1,1-Math.floor(i/1024)/128).id;
+      }
+      if (visible<500 || !hit) throw Error('Scene pixel or picking failure');
+      info.visible=visible;
+      info.hit=hit;
+      host.dispose();
+    } else {
+      info.backend = preview.backend;
+      const canvas = document.querySelector('canvas');
+      const c = document.createElement('canvas');
+      c.width = c.height = 256;
+      const ctx = c.getContext('2d');
+      for (const q of [3,5,7]) {
+        document.querySelector('[data-q="'+q+'"]').click();
+        await new Promise(resolve=>requestAnimationFrame(()=>resolve()));
+        preview.draw();
+        ctx.drawImage(canvas,0,0,256,256);
+        const pixels = ctx.getImageData(0,0,256,256).data;
+        let visible=0, hit=false;
+        for (let i=0;i<pixels.length;i+=4) {
+          if (pixels[i+3] < 128 || pixels[i+1] < 60) continue;
+          visible++;
+          if (!hit && visible>50) hit=preview.pick((i/4%256)/128-1,1-Math.floor(i/1024)/128);
+        }
+        if (visible<500 || !hit || preview.pick(-.99,-.99)) throw Error('Pixel or pick failure, visible='+visible);
+        info[q]=visible;
+      }
+      info.before=preview.stats();
+      preview.orbit();
+      info.after=preview.stats();
     }
-    info.before=preview.stats();
-    preview.orbit();
-    info.after=preview.stats();
   } catch(e) { info.error=e.message; }
   const res=await fetch(location.pathname,{method:'POST',body:JSON.stringify(info)});
   const next=await res.text();
@@ -49,13 +80,13 @@ async function check() {
   else status.textContent=info.error || 'Smoke test complete · You can close this tab';
 }
 
-const modes=['webgpu','webgl2'];
+const modes=scene ? ['auto','webgpu','webgl2'] : ['webgpu','webgl2'];
 const results=[];
 const server=createServer(async(req,res)=>{
   if (req.url.split('?')[0]!==path) return res.writeHead(404).end();
   if (req.method==='GET') {
     res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});
-    return res.end(page+'<script>('+check.toString()+')()</script>');
+    return res.end(page+'<script>('+check.toString()+')('+scene+')</script>');
   }
   let body='';
   for await (const chunk of req) {
@@ -78,7 +109,14 @@ clearTimeout(timer);
 assert.equal(results.length,modes.length);
 for (const [i,r] of results.entries()) {
   assert.equal(r.error,undefined);
-  assert.equal(r.backend,modes[i]);
+  if (modes[i]==='auto') assert.ok(['webgpu','webgl2'].includes(r.backend));
+  else assert.equal(r.backend,modes[i]);
+  if (scene) {
+    assert.equal(r.after.instanceUpdates,r.before.instanceUpdates);
+    assert.equal(r.after.geometryUpdates,r.before.geometryUpdates);
+    assert.ok(r.after.frameCount>=r.before.frameCount+120);
+    continue;
+  }
   assert.equal(r.before.meshCalls,3);
   assert.deepEqual(r.after,{...r.before,frames:r.before.frames+120});
 }

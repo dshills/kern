@@ -1,0 +1,232 @@
+import {LoadingManager,WebGPURenderer} from 'three/webgpu';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+import {openScene} from './scene-session.mjs';
+import {createSceneView, disposeAssets} from './scene-view.mjs';
+import {selectRenderer} from './renderer.mjs';
+
+export const decode = data => Uint8Array.from(atob(data), c => c.charCodeAt(0));
+
+// The CPU scene and Kern instance outlive a rendering device. Controls and
+// pointer listeners, on the other hand, are scoped to a particular canvas.
+export function mountScene(element, bytes, {
+  models = [], target = 'wasm32', mode = 'auto', paused = false,
+  onStatus = () => {}, onPick = () => {}, onError = console.error,
+  measure = null,
+} = {}) {
+  const assets = new Map(), view = createSceneView(assets);
+  const {scene, camera} = view;
+  let session, limit, renderer, controls, events, backend, epoch = 0;
+  let disposed = false, stopped = false, recovering = false, pending = 0, last, size, resized = true;
+  let pointer, pick, start, changed = true, frameCount = 0, lastBytes = 0;
+  const observer = new ResizeObserver(invalidate);
+  const lifetime = new AbortController();
+
+  function request() {
+    if (!stopped && renderer && !pending && !document.hidden) pending = requestAnimationFrame(frame);
+  }
+  function invalidate() { changed = true; request(); }
+  function suspend() {
+    if (pending) cancelAnimationFrame(pending);
+    pending = 0;
+    last = undefined;
+  }
+  function detach() {
+    suspend();
+    events?.abort();
+    controls?.dispose();
+    controls = undefined;
+    pointer = start = pick = undefined;
+    const old = renderer;
+    renderer = undefined;
+    if (old) {
+      old.domElement.remove();
+      old.dispose();
+    }
+  }
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    epoch++;
+    lifetime.abort();
+    observer.disconnect();
+    suspend();
+    events?.abort();
+    controls?.dispose();
+    controls = undefined;
+    session?.dispose();
+  }
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    stop();
+    detach();
+    view.dispose();
+    disposeAssets(assets);
+  }
+  function fail(error, code) {
+    if (stopped) return;
+    // A bad tick retires the module but leaves the last good scene intact.
+    if (frameCount && ['FRAME','TRAP','MEMORY'].includes(error.code ?? code)) stop();
+    else dispose();
+    onError(Object.assign(Error(error.message,{cause:error}), {code:error.code || code, backend, target, id:error.id, offset:error.offset}));
+  }
+  function resize() {
+    const w = element.clientWidth, h = element.clientHeight;
+    if (!w || !h) { last = undefined; return false; }
+    const ratio = Math.min(2,devicePixelRatio,limit/w,limit/h);
+    if (!size || size.w !== w || size.h !== h || size.ratio !== ratio) {
+      renderer.setPixelRatio(ratio);
+      renderer.setSize(w,h,false);
+      const {width,height} = renderer.domElement;
+      camera.aspect = width/height;
+      camera.zoom = Math.min(1,camera.aspect);
+      camera.updateProjectionMatrix();
+      size = {w,h,ratio,width,height};
+      resized = changed = true;
+    }
+    return true;
+  }
+  function render(now, restore = false) {
+    if (!resize()) return;
+    const delta = paused || last === undefined ? 0 : Math.min(.1,(now-last)/1000);
+    last = now;
+    const begin = measure && performance.now();
+    if (!restore) {
+      const staged = session.step({
+        width:size.width,height:size.height,delta,pointer,pick,resize:resized,
+        eye:camera.position.toArray(),target:controls.target.toArray(),
+      });
+      const cameraChanged = view.apply(staged.records);
+      staged.commit();
+      if (cameraChanged) {
+        controls.target.copy(view.target);
+        controls.update();
+        controls.saveState();
+      }
+      if (staged.records.length) changed = true;
+      lastBytes = staged.bytes;
+      pick = undefined;
+      resized = false;
+    }
+    const submit = measure && performance.now();
+    if (changed || restore) {
+      renderer.render(scene,camera);
+      frameCount++;
+      changed = false;
+    }
+    if (measure) measure({cpu:submit-begin,submit:performance.now()-submit,now,bytes:lastBytes});
+    if (!paused) request();
+  }
+  function frame(now) {
+    pending = 0;
+    if (document.hidden || stopped || !renderer) return;
+    try { render(now); } catch (error) { fail(error,'FRAME'); }
+  }
+  function listen(canvas) {
+    const {signal} = events;
+    function locate(e) {
+      const b = canvas.getBoundingClientRect();
+      pointer = [(e.clientX-b.left)*2/b.width-1, 1-(e.clientY-b.top)*2/b.height];
+    }
+    canvas.addEventListener('pointerdown', e => {
+      locate(e);
+      start = e.isPrimary && e.button===0 ? e : undefined;
+    },{signal});
+    canvas.addEventListener('pointermove', e => {
+      locate(e);
+      if (start && Math.hypot(e.clientX-start.clientX, e.clientY-start.clientY)>4) start=undefined;
+    },{signal});
+    canvas.addEventListener('pointerup', e => {
+      locate(e);
+      if (start?.pointerId===e.pointerId && Math.hypot(e.clientX-start.clientX,e.clientY-start.clientY)<=4) {
+        pick = view.pick(...pointer);
+        onPick(pick);
+        request();
+      }
+      start = undefined;
+    },{signal});
+    canvas.addEventListener('pointercancel', () => { start = pointer = undefined; },{signal});
+    canvas.addEventListener('pointerleave', () => { pointer=undefined; },{signal});
+  }
+  async function connect(selection, restore) {
+    const current = ++epoch;
+    const active = () => !stopped && current === epoch;
+    const result = await selectRenderer(selection, forceWebGL =>
+      new WebGPURenderer({forceWebGL,antialias:true,alpha:true}));
+    if (!active()) { result.renderer.dispose(); return; }
+    ({renderer,backend} = result);
+    limit = renderer.backend.device?.limits?.maxTextureDimension2D ??
+      renderer.getContext().getParameter(renderer.getContext().MAX_RENDERBUFFER_SIZE);
+    const canvas = renderer.domElement;
+    element.replaceChildren(canvas);
+    events = new AbortController();
+    size = undefined;
+    controls = new OrbitControls(camera,canvas);
+    controls.enablePan = false;
+    controls.target.copy(view.target);
+    controls.update();
+    controls.saveState();
+    controls.addEventListener('change',invalidate);
+    listen(canvas);
+    const lost = () => queueMicrotask(() => { if (active()) recover(); });
+    renderer.onDeviceLost = lost;
+    // Three filters intentional destruction. Also watch the device itself.
+    renderer.backend.device?.lost.then(lost);
+    renderer.onError = e => { if (active()) fail(e,'RENDERER'); };
+    canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); lost(); }, {signal:events.signal});
+    if (restore) render(performance.now(), true);
+    onStatus({backend,target,reason:result.reason});
+    invalidate();
+  }
+  async function recover() {
+    if (stopped || recovering) return;
+    recovering = true;
+    const previous = backend;
+    epoch++;
+    detach();
+    try {
+      await connect(previous,true);
+    } catch (e) {
+      if (stopped) return;
+      if (mode !== 'auto' || previous !== 'webgpu') return fail(e,'DEVICE_LOST');
+      detach();
+      try { await connect('webgl2',true); }
+      catch (other) { fail(other,'DEVICE_LOST'); }
+    } finally { recovering = false; }
+  }
+  async function init() {
+    for (const model of models) {
+      try {
+        const manager = new LoadingManager();
+        let failed = false;
+        manager.onError = url => {
+          failed = true;
+          if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+        };
+        const asset = await new GLTFLoader(manager).parseAsync(decode(model.data).buffer,'');
+        assets.set(model.id,asset.scene);
+        if (stopped) { disposeAssets(assets); return; }
+        if (failed) throw Error('Embedded texture failed to decode');
+      } catch (e) {
+        throw Object.assign(Error('Model '+model.id+': '+e.message),{code:'ASSET',id:model.id});
+      }
+    }
+    session = openScene(bytes,{target,assets:assets.keys()});
+    observer.observe(element);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) suspend();
+      else invalidate();
+    }, {signal:lifetime.signal});
+    window.addEventListener('resize',invalidate,{signal:lifetime.signal});
+    await connect(mode,false);
+  }
+  init().catch(e=>fail(e,'RENDERER'));
+  return {
+    dispose,
+    reset() { controls?.reset(); invalidate(); },
+    pause(value) { paused = value; last = undefined; invalidate(); },
+    get stats() { return {...view.stats,frameCount,lastBytes,backend,stopped}; },
+    ...(typeof TESTING !== 'undefined' && TESTING ? {view, renderer: () => renderer, recover} : {}),
+  };
+}
