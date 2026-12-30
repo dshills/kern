@@ -132,7 +132,14 @@ impl Program {
             table := self.Tables.as_view()[i]
             ref(o, "@table.", i)
             if part.count > 1usize {
-                if part.index == 0usize { o.push_str(" = hidden ") } else { o.push_str(" = external hidden ") }
+                // The definition controls visibility for the whole link.
+                // An unused hidden TLS declaration alone can emit a non-TLS
+                // undefined symbol on ELF. Keep local binding without it.
+                if part.index == 0usize {
+                    o.push_str(" = hidden ")
+                } else if table.ThreadLocal {
+                    o.push_str(" = external dso_local ")
+                } else { o.push_str(" = external hidden ") }
                 if table.ThreadLocal { o.push_str("thread_local global ") } else { o.push_str("constant ") }
             } else if table.ThreadLocal {
                 if llvm { o.push_str(" = internal thread_local global ") } else { o.push_str(" = thread_local ") }

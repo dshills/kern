@@ -275,3 +275,19 @@ func test_ready() { expect(io.exists("ready")) }
 		t.Fatalf("unexpected reuse after changing line offsets: %+v", r.Result)
 	}
 }
+
+// Only the entry unit reads the TLS table. On ELF, a hidden declaration in
+// the other unit used to create an undefined non-TLS symbol at -O0.
+func TestSelfhostDevObjectsUnusedTLS(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	var src strings.Builder
+	src.WriteString("module app\nthread_local value: u64 = 42u64\nfunc main(){ print_u64(value) }\n")
+	for i := 0; i < 36; i++ {
+		fmt.Fprintf(&src, "func spare%d() {}\n", i)
+	}
+	write("app.kern", src.String())
+	dev := objectSession(t, dir)
+	dev("run", true, 2, 0, 0)
+	dev("run", true, 0, 0, 0)
+}
