@@ -504,9 +504,10 @@ impl Program {
                 self.Funcs.get(i).bridge_signature(i, o, true, false, extend_c)
                 o.push(10u8)
             }
-            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize, extend_c)
+            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize || self.Entry == self.Funcs.len(), extend_c)
             i = i + 1usize
         }
+        if self.Entry == self.Funcs.len() { return }
         isolated := self.Funcs.get(self.Entry).has_tests()
         if part.index != 0usize {
             if isolated { o.push_str("declare i64 @kern_test_input(i64)\n") }

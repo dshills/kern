@@ -30,17 +30,19 @@ func inspection_mode(cmd: view[]u8) -> usize {
 }
 
 func DriverCommand(cmd: view[]u8) -> bool {
+    if str.equal(cmd, "emit-ir") || str.equal(cmd, "emit-asm") { return true }
     return str.equal(cmd, "version") || str.equal(cmd, "--version") || str.equal(cmd, "dev") || str.equal(cmd, "format") || str.equal(cmd, "apply-structured-edit") || str.equal(cmd, "check") || str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "test") || inspection_mode(cmd) != 0usize
 }
 
 func new_driver(cmd: view[]u8) -> Driver {
     emit := inspection_mode(cmd)
     if str.equal(cmd, "emit-ir") { emit = EMIT_IR }
+    if str.equal(cmd, "emit-asm") { emit = EMIT_ASM }
     if str.equal(cmd, "emit-llvm") || str.equal(cmd, "build") || str.equal(cmd, "run") { emit = EMIT_LLVM }
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
     dev := str.equal(cmd, "dev")
     return Driver { dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
-        machine: DriverCommand(cmd) && !dev, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
+        machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
         run: str.equal(cmd, "run"), test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
         bindings: false, show: false, emit: emit, opt: 0usize, hooks: false, stack: 0u64,
@@ -83,9 +85,9 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 i = i + 1usize
                 if i >= args.len() || args.get(i).len() == 0usize { return false }
                 if str.equal(arg, "--std") { cfg.std = str.String.from(args.get(i).as_view()) } else if str.equal(arg, "--root") { cfg.home = absolute(cwd, args.get(i).as_view()) } else { cfg.output = absolute(cwd, args.get(i).as_view()) }
-            } else if (inspection(cfg.emit) || (cfg.check && !cfg.dev)) && str.starts_with(arg, "--target=") {
+            } else if cfg.query() && str.starts_with(arg, "--target=") {
                 cfg.target = str.String.from(arg[9usize:])
-            } else if (cfg.test && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.check || inspection(cfg.emit)) && str.equal(arg, "--env=hosted")) {
+            } else if (cfg.test && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.query()) && str.equal(arg, "--env=hosted")) {
                 // The bootstrap compiler has only the hosted native engine.
             } else if cfg.test && str.equal(arg, "--capture") {
                 cfg.capture = true
@@ -146,7 +148,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     Some(bytes) => { if !valid_stack(bytes) { return false }; cfg.stack = bytes }
                     None => return false
                 }
-            } else if !cfg.dev && (cfg.emit == EMIT_LLVM || cfg.emit == EMIT_TESTS) && str.equal(arg, "--trim-paths") {
+            } else if !cfg.dev && (cfg.emit == EMIT_LLVM || cfg.emit == EMIT_TESTS || cfg.emit == EMIT_ASM) && str.equal(arg, "--trim-paths") {
                 // Keep this separate from diagnostic paths, which depend
                 // on whether the caller named the first file absolutely.
                 cfg.trim_prefix = str.String.from(cwd)
@@ -156,9 +158,9 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
             } else if !cfg.dev && cfg.build && str.starts_with(arg, "--emit-llvm=") {
                 if len(arg) == 12usize { return false }
                 cfg.llvm = absolute(cwd, arg[12usize:])
-            } else if !cfg.dev && cfg.native && !cfg.check && !inspection(cfg.emit) && str.equal(arg, "--test-hooks") {
+            } else if !cfg.dev && (cfg.run || cfg.build || cfg.test) && str.equal(arg, "--test-hooks") {
                 cfg.hooks = true
-            } else if !cfg.dev && cfg.native && !cfg.check && !inspection(cfg.emit) && str.starts_with(arg, "--c-source=") {
+            } else if !cfg.dev && (cfg.run || cfg.build || cfg.test) && str.starts_with(arg, "--c-source=") {
                 if !str.ends_with(arg, ".c") { return false }
                 cfg.companions.push(absolute(cwd, arg[11usize:]))
             } else if str.starts_with(arg, "-") || len(arg) == 0usize { return false } else {

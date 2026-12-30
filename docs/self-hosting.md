@@ -105,6 +105,20 @@ slice from two different types of buffer.
 One source function becomes two specializations, for bytes and signed
 integers. The program prints `KERN = 42`.
 
+**Run the assembly yourself.** Ask Kern for the optimized assembly,
+then let Clang assemble it and link the hosted runtime.
+
+```sh
+"$compiler" emit-asm --opt=release --human examples/selfhost_ir/main.kern > dist/bootstrap/sum.s
+clang -O2 dist/bootstrap/sum.s runtime/hosted/src/kern_rt.c -lpthread -lm -o dist/bootstrap/sum-from-asm
+dist/bootstrap/sum-from-asm
+```
+
+The executable prints `sum = 50`. For tools, omit `--human` to get the
+target and assembly in JSON. Use `emit-ir --json` for the semantic IR.
+Both support [library inspection](../selfhost/PLAN.md#inspecting-generated-code)
+without a main function.
+
 **Look inside the compiler.** Follow the driver's call to `ParseFile`
 through name resolution and type checking, then ask which traps the
 small sum program can trigger.

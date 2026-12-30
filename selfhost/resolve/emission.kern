@@ -1,0 +1,54 @@
+module resolve
+import "std/io"
+import "std/json"
+import "std/str"
+
+func hosted_triple(triple: view[]u8) -> bool {
+    return str.equal(triple, "x86_64-unknown-linux-gnu") || str.equal(triple, "aarch64-unknown-linux-gnu") ||
+        str.equal(triple, "x86_64-apple-macosx") || str.equal(triple, "aarch64-apple-macosx")
+}
+
+// Use the build's optimization flags. Keep both pipes separate so Clang
+// diagnostics can never precede the JSON or contaminate assembly text.
+func assembly(cfg: view[Driver], llvm: view[]u8, release: bool) -> Result[i32, io.IoErr] {
+    cc := native_command(cfg, release)
+    cc.arg("-target")
+    cc.arg(cfg.target.as_view())
+    cc.arg("-S")
+    cc.arg("-x")
+    cc.arg("ir")
+    cc.arg("-")
+    cc.arg("-o")
+    cc.arg("-")
+    match cc.output(llvm) {
+        Err(e) => return problem(cfg, "", "INTERNAL", "could not run clang to emit assembly", 3i32)
+        Ok(output) => {
+            if !output.status.success() || output.stdout.len() == 0usize || !str.utf8_valid(output.stdout.as_view()) {
+                msg := str.String.from("clang failed to emit assembly")
+                if output.stderr.len() > 0usize && str.utf8_valid(output.stderr.as_view()) {
+                    msg.push(10u8)
+                    msg.push_str(output.stderr.as_view())
+                }
+                return problem(cfg, "", "INTERNAL", msg.as_view(), 3i32)
+            }
+            return report_emission(cfg, output.stdout.as_view())
+        }
+    }
+}
+
+func report_emission(cfg: view[Driver], text: view[]u8) -> Result[i32, io.IoErr] {
+    if !cfg.machine {
+        io.write_stdout(text)?
+        return Ok(0i32)
+    }
+    result := envelope_at(cfg.wire.as_view(), true)
+    if cfg.emit == EMIT_ASM {
+        result.push_str("{\"target\":")
+        json.write_string(cfg.target.as_view(), result)
+        result.push_str(",\"asm\":")
+    } else { result.push_str("{\"ir\":") }
+    json.write_string(text, result)
+    result.push_str("},\"diagnostics\":[]}\n")
+    io.write_stdout(result.as_view())?
+    return Ok(0i32)
+}

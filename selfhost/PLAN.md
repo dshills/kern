@@ -75,6 +75,8 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `show-allocations [FILE...]` | Locate constructors and calls that can allocate. Show the payload size when known. |
 | `show-copies [--target=TRIPLE] [FILE...]` | Report aggregate loads and explicit deep copies with type, byte size and heap flag. |
 | `show-bounds-checks [FILE...]` | Locate bounds, overflow, generation and disjointness checks. Explain proofs and remaining bounds checks. |
+| `emit-ir --json [FILE...]` | Return validated semantic IR in `result.ir`. Plain `emit-ir` retains the bootstrap text format and requires a main function. |
+| `emit-asm [--target=TRIPLE] [--human] [FILE...]` | Return `result.target` and `result.asm`. Use `--human` for assembly text suitable for Clang. |
 | `build [-o FILE] [--emit-llvm=FILE] [--tests] [FILE...]` | Enforce budgets and link a hosted executable. Optionally save the LLVM passed to Clang or build a test runner. |
 | `run [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
 | `test [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
@@ -92,11 +94,35 @@ and debug-only `--test-hooks`. A source or link error leaves an existing
 binary in place. The compiler renames a completed file into place and
 stages a sibling copy if the temporary directory is on a different mount.
 
-Use `--trim-paths` with `build`, `run`, `test`, `emit-llvm` or `emit-tests`
+Use `--trim-paths` with `build`, `run`, `test`, `emit-asm`, `emit-llvm` or `emit-tests`
 to record source files beneath the working directory as relative paths
 in the runtime file table. Files outside the directory keep their paths.
 The option preserves line numbers, byte spans, compiler diagnostics and
 string literals. The default behavior is unchanged.
+
+### Inspecting generated code
+
+`emit-ir --json` and `emit-asm` work on programs and libraries. For a
+library without `main`, the compiler keeps concrete definitions in release
+and omits the startup wrapper. A project can exceed its declared budgets
+and still use both commands to investigate the cost.
+
+`emit-asm` sends the validated program's LLVM to Clang on stdin and captures
+assembly separately from diagnostics. It uses the build's optimization
+level. The host is the default. Pass `--target=TRIPLE`, set `target` in the
+request or use a manifest default to select `aarch64-apple-macosx`,
+`x86_64-apple-macosx`, `aarch64-unknown-linux-gnu` or
+`x86_64-unknown-linux-gnu`. Clang needs the corresponding backend.
+The target also selects the calling convention for narrow C arguments
+and results. Cross-target assembly does not require a linker or target
+runtime. Native execution remains host-only.
+
+The [emission tests](../tests/selfhost_emission_test.go) compare text with
+the decoded JSON, assemble and run the returned program, and check the
+architecture of the Linux object files. A C program links the optimized
+library and checks positive and negative 16-bit results. A failing Clang
+process that produces partial assembly must yield a single diagnostic and
+a null result.
 
 ### Inspecting effects
 
@@ -162,7 +188,8 @@ Run `kern-self version` to read `result.schema_versions`. A native
 development build reports `devel` and leaves `go` and `commit` empty.
 It does not embed a Go runtime or the revision of the bootstrap compiler.
 
-In JSON mode, `check`, the five inspection commands, `format` and `apply-structured-edit`
+In JSON mode, `check`, the five inspection commands, `emit-ir`, `emit-asm`,
+`format` and `apply-structured-edit`
 share a [request reader](resolve/edit_request.kern). With no filenames on
 the command line, pipe one JSON document and close the input stream.
 Named files take precedence over stdin. At a terminal or with empty input,
@@ -1193,7 +1220,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · in progress | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. Compare the remaining control-flow and ownership cases. | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, five `show-*` commands, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, five `show-*` commands, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 

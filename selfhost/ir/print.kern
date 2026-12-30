@@ -57,9 +57,11 @@ func escaped(o: edit[str.String], bytes: view[]u8) {
 
 impl Program {
     func dump(view self, o: edit[str.String]) {
-        o.push_str("entry @")
-        o.push_str(self.Funcs.get(self.Entry).name.as_view())
-        o.push(10u8)
+        if self.Entry < self.Funcs.len() {
+            o.push_str("entry @")
+            o.push_str(self.Funcs.get(self.Entry).name.as_view())
+            o.push(10u8)
+        }
         for j in 0usize..self.Layouts.len() {
             with layout := self.Layouts.get(j) {
                 ref(o, "type %t", Aggregate + j)

@@ -11,6 +11,15 @@ const SHOW_ALLOCATIONS: usize = 6usize
 const SHOW_CHECKS: usize = 7usize
 const SHOW_COPIES: usize = 8usize
 const SHOW_LAYOUT: usize = 9usize
+const EMIT_ASM: usize = 10usize
+const EMIT_IR_JSON: usize = 11usize
+
+impl Driver {
+    // Queries accept a machine request without running the linker.
+    func query(view self) -> bool {
+        return !self.dev && (self.check || inspection(self.emit) || self.emit == EMIT_IR || self.emit == EMIT_ASM)
+    }
+}
 
 func inspection(emit: usize) -> bool {
     return emit == SHOW_EFFECTS || emit == SHOW_ALLOCATIONS || emit == SHOW_CHECKS || emit == SHOW_COPIES || emit == SHOW_LAYOUT
@@ -42,14 +51,17 @@ func Run(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
 
 func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Result[i32, io.IoErr] {
     if str.equal(args.get(1usize).as_view(), "format") { return run_edit(cfg, cwd, "format") }
-    if cfg.machine && !cfg.dev && (cfg.check || inspection(cfg.emit)) {
+    if cfg.machine && cfg.query() {
         req := new_request()
         status := read_request(cfg, cwd, args.get(1usize).as_view(), req)?
         if status != 0i32 { return Ok(status) }
     }
     if cfg.native {
         if cfg.home.len() == 0usize { cfg.home = compiler_home(args.get(0usize).as_view()) }
-        if cfg.home.len() == 0usize && ((!cfg.check && !inspection(cfg.emit)) || cfg.std.len() == 0usize) {
+        if cfg.home.len() == 0usize && !cfg.machine && cfg.emit == EMIT_IR && cfg.std.len() == 0usize {
+            cfg.std = str.String.from("std")
+        }
+        if cfg.home.len() == 0usize && (!cfg.query() || cfg.std.len() == 0usize) {
             return problem(cfg, "", "CLI_INVALID_FLAGS", "set KERN_ROOT or pass --root DIR for this compiler location", 2i32)
         }
         if cfg.std.len() == 0usize {
@@ -67,12 +79,12 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     defaults := Defaults { stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
     if regular(m.as_view()) {
         data := io.read_file(m.as_view())?
-        valid := parse_manifest(data.as_view(), root.as_view(), entries, defaults, cfg.native, cfg.check || inspection(cfg.emit))
+        valid := parse_manifest(data.as_view(), root.as_view(), entries, defaults, cfg.native, cfg.query())
         if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
             return problem(cfg, "kern.mod", "PROJECT_INVALID", "invalid or unsupported manifest or missing entry", 1i32)
         }
     } else if cfg.files.len() == 0usize {
-        if cfg.machine && (cfg.check || inspection(cfg.emit)) {
+        if cfg.machine && cfg.query() {
             return problem(cfg, "", "API_NO_FILES", "no project or request files", 2i32)
         }
         return problem(cfg, "", "PROJECT_NOT_FOUND", "no kern.mod or named files", 1i32)
@@ -86,6 +98,12 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
         return problem(cfg, "", "CLI_INVALID_FLAGS", "output paths must be distinct from each other and kern.mod", 2i32)
     }
     if cfg.target.len() == 0usize { cfg.target = replace(defaults.target, str.String.new()) }
+    if cfg.emit == EMIT_ASM || cfg.emit == EMIT_IR {
+        if cfg.emit == EMIT_ASM && cfg.target.len() == 0usize { cfg.target = host_target()? }
+        if cfg.target.len() != 0usize && !hosted_triple(cfg.target.as_view()) {
+            return problem(cfg, "", "CLI_INVALID_FLAGS", "emission requires a supported 64-bit Linux or macOS target", 2i32)
+        }
+    }
     if cfg.check && (str.starts_with(cfg.target.as_view(), "wasm32") || str.starts_with(cfg.target.as_view(), "wasm64")) {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "check supports only hosted targets", 2i32)
     }
@@ -107,6 +125,8 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
 func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], release: bool, tests: edit[Vec[TestSpec]]) -> Result[i32, io.IoErr] {
     emit := cfg.emit
     g := new_graph()
+    if emit == EMIT_IR && cfg.machine { emit = EMIT_IR_JSON }
+    if emit == EMIT_ASM { g.assembly_target = str.String.from(cfg.target.as_view()) }
     g.release = release
     g.supervised = cfg.test
     g.legacy_effects = cfg.wire.equals("0.2") || cfg.wire.equals("0.3")
@@ -171,6 +191,8 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     }
     if cfg.check { return Ok(0i32) }
     if inspection(emit) { return report_analysis(cfg, report.as_view()) }
+    if emit == EMIT_ASM { return assembly(cfg, report.as_view(), release) }
+    if emit == EMIT_IR || emit == EMIT_IR_JSON { return report_emission(cfg, report.as_view()) }
     if cfg.native { return link_and_run(cfg, report.as_view(), release) }
     io.write_stdout(report.as_view())?
     return Ok(0i32)

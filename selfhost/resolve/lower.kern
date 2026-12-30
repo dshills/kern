@@ -103,6 +103,17 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
     }
     program.Data = replace(ctx.data, ir.NewData())
     program.Layouts = replace(ctx.layouts, Vec[ir.Layout].new())
+    // A library has no process entry. Retain its concrete definitions
+    // across release inlining and omit the executable startup wrapper.
+    library := missing && (emit == EMIT_ASM || emit == EMIT_IR_JSON)
+    if library {
+        program.Entry = program.Funcs.len()
+        for id in 0usize..program.Funcs.len() {
+            with fn := program.Funcs.at(id) {
+                if fn.File + 1usize < g.files.len() && !g.files.get(fn.File + 1usize).standard { fn.Root = true }
+            }
+        }
+    }
     executable := !inspect && !missing
     if !program.validate_module(executable) { errors.add("", 0usize, 0usize, "IR_INVALID", "generated module failed validation"); return }
     if !program.lower_outputs() {
@@ -133,7 +144,7 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
     }
     if emit == CHECK_ONLY { return }
     if emit == SHOW_EFFECTS { effect_rows(g, ctx, program, text); return }
-    if missing {
+    if missing && !library {
         errors.add("", 0usize, 0usize, "IR_ENTRY", "program has no main function")
         return
     }
@@ -143,15 +154,19 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
         errors.add("", 0usize, 0usize, "IR_INVALID", "loop guard failed validation")
         return
     }
-    if emit == EMIT_IR {
+    if emit == EMIT_IR || emit == EMIT_IR_JSON {
         program.dump(text)
         return
     }
-    // Only external C bridges need the host calling convention. On Linux
+    // Only external C bridges need the target calling convention. On Linux
     // AArch64 the upper bits of narrow arguments and results are unspecified.
     extend_c := false
     for fn in program.Funcs.as_view() {
         if fn.CName.len() == 0usize { continue }
+        if g.assembly_target.len() != 0usize {
+            extend_c = !g.assembly_target.equals("aarch64-unknown-linux-gnu")
+            break
+        }
         match host_target() {
             Ok(triple) => extend_c = !triple.equals("aarch64-unknown-linux-gnu")
             Err(e) => {
