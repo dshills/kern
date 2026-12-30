@@ -8,7 +8,7 @@ func test_host_capabilities() {
             expect(len(name) != 0usize)
             if host_cap(name) != 0usize { continue }
             expect(listed(name, "io_err_kind io_err_code str_parse_f64 str_f64_digits next_identity test_fail_next_alloc test_require_hooks") ||
-                listed(name, "proc_errno proc_fault_arm proc_fault_take test_fail_next_spawn test_fail_random") ||
+                listed(name, "proc_errno proc_fault_arm proc_fault_take test_fail_next_spawn test_fail_random set_handler") ||
                 listed(name, "thread_set_stack_bytes thread_stack_bytes thread_available_parallelism thread_current_id"))
         }
     }

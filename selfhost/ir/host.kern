@@ -8,6 +8,7 @@ const WordSpan: usize = 101usize
 const IntSpan: usize = 102usize
 const UintSpan: usize = 103usize
 const BytePointer: usize = 104usize
+const HandlerPointer: usize = 105usize
 const FailNextAlloc: usize = 18usize
 const NextIdentity: usize = 19usize
 const RequireHooks: usize = 40usize
@@ -16,7 +17,8 @@ const SetStack: usize = 56usize
 const FailRandom: usize = 61usize
 const MemMap: usize = 63usize
 const MemMapFile: usize = 65usize
-const Hosts: usize = 107usize
+const SetHandler: usize = 107usize
+const Hosts: usize = 108usize
 
 func ThreadQuery(name: view[]u8) -> usize {
     if str.equal(name, "set_stack_bytes") { return SetStack }
@@ -181,6 +183,7 @@ func signature(id: usize) -> Signature {
     }
     if id == 105usize { return host("net_close", S32, S32, Void, Void) }
     if id == 106usize { return host("net_resolve", S64, ByteSpan, U16, ByteSpan) }
+    if id == SetHandler { return host("set_handler", HandlerPointer, HandlerPointer, Void, Void) }
     return host("", Void, Void, Void, Void)
 }
 
@@ -210,8 +213,38 @@ func span_element(ty: usize) -> usize {
     return Void
 }
 
+// RawPtr and a plain function value each wrap a single ABI pointer.
+func host_pointer(ty: usize) -> bool { return ty == BytePointer || ty == HandlerPointer }
+
 func host_result(o: edit[str.String], ty: usize) {
-    if ty == BytePointer { o.push_str("ptr") } else if ty == Bool { o.push_str("i32") } else { type_name(o, ty, true) }
+    if host_pointer(ty) { o.push_str("ptr") } else if ty == Bool { o.push_str("i32") } else { type_name(o, ty, true) }
+}
+
+// kern_set_handler exchanges a func(view[TrapInfo]) with the same type.
+// The runtime calls it with a pointer to its own fixed-layout record.
+func trap_handler(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    if ty < Aggregate { return false }
+    record := Void
+    with sig := layouts.get(ty - Aggregate) {
+        if sig.Kind != Callback || sig.Result != Void || sig.ReturnsAddress || sig.Params.len() != 1usize { return false }
+        arg := sig.Params.as_view()[0usize]
+        if !arg.Borrowed || arg.Output || arg.ty < Aggregate { return false }
+        record = arg.ty
+    }
+    tag := Void
+    file := Void
+    with info := layouts.get(record - Aggregate) {
+        if info.Kind != Record || info.Packed || !info.Name.equals("TrapInfo") || info.Fields.len() != 5usize { return false }
+        with fields := info.Fields.as_view() {
+            tag = fields[0usize]
+            file = fields[1usize]
+            if fields[2usize] != U64 || fields[3usize] != U64 || fields[4usize] != U64 { return false }
+        }
+    }
+    if tag < Aggregate || raw_element(layouts, file) != Byte { return false }
+    with kind := layouts.get(tag - Aggregate) {
+        return kind.Kind == Tagged && kind.Count == 13usize && kind.Fields.len() == 0usize && kind.Name.equals("TrapKind")
+    }
 }
 
 impl Function {
@@ -221,6 +254,8 @@ impl Function {
         if s.z > len(h.args) { return false }
         if h.result == BytePointer {
             if raw_element(p.Layouts, s.ty) != Byte { return false }
+        } else if h.result == HandlerPointer {
+            if !trap_handler(p.Layouts, s.ty) { return false }
         } else if s.ty != h.result { return false }
         for j in 0usize..len(h.args) {
             want := h.args[j]
@@ -233,6 +268,8 @@ impl Function {
                 if elem != span_element(want) { return false }
             } else if want == BytePointer {
                 if raw_element(p.Layouts, ty) != Byte { return false }
+            } else if want == HandlerPointer {
+                if ty != s.ty { return false }
             } else if ty != want { return false }
         }
         return true
@@ -242,7 +279,7 @@ impl Function {
         h := signature(s.x)
         for j in 0usize..s.z {
             arg := self.Args.as_view()[s.y + j]
-            if h.args[j] == BytePointer {
+            if host_pointer(h.args[j]) {
                 ref(o, "  %raw", i)
                 ref(o, ".", j)
                 o.push_str(" = extractvalue ")
@@ -266,7 +303,7 @@ impl Function {
                 o.push(10u8)
             }
         }
-        if h.result == BytePointer {
+        if host_pointer(h.result) {
             ref(o, "  %ptr", i)
             o.push_str(" = ")
         } else if h.result == Bool {
@@ -286,7 +323,7 @@ impl Function {
                 ref(o, ".0, i64 %arg", i)
                 ref(o, ".", j)
                 o.push_str(".1")
-            } else if h.args[j] == BytePointer {
+            } else if host_pointer(h.args[j]) {
                 ref(o, "ptr %raw", i)
                 ref(o, ".", j)
             } else if h.args[j] == U16 {
@@ -304,7 +341,7 @@ impl Function {
             ref(o, ".", i)
         }
         o.push_str(")\n")
-        if h.result == BytePointer { wrap_pointer(o, i, s.ty) }
+        if host_pointer(h.result) { wrap_pointer(o, i, s.ty) }
         if h.result == Bool {
             result_name(o, i)
             ref(o, "icmp ne i32 %flag", i)
@@ -330,7 +367,7 @@ impl Program {
                     o.push_str("i8 zeroext")
                 } else if ty == U16 {
                     o.push_str("i16 zeroext")
-                } else if ty == BytePointer {
+                } else if host_pointer(ty) {
                     o.push_str("ptr")
                 } else { type_name(o, ty, true) }
             }

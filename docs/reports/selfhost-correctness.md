@@ -237,6 +237,18 @@ frames. The runtime counted the entry wrapper before hiding it. The
 interpreter and both native compilers at 63, 64 and 65 frames. Only the
 last case should report truncation.
 
+At `9f2487d`, the native compiler accepted the type of `trap.set_handler`
+but failed to lower the call. The hosted ABI now exchanges the callback
+pointer and checks the borrowed `TrapInfo` layout. The [handler tests](../../tests/selfhost_handler_test.go)
+cover replacement, restoring the default, and a second trap inside a
+handler. Custom handlers own the output, including when backtraces are
+enabled.
+
+Frame names can still differ between compilers. For example, a generic
+call printed `app.inner[T=u32]` in the Go interpreter and `app.inner[u32]`
+in the native compiler. Method and closure names also differ. The examples
+agreed on source files, declaration lines and call order.
+
 ## Findings and regressions
 
 | Area | Failure | What the tests now require |

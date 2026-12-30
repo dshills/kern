@@ -404,6 +404,32 @@ func test_ir_callback_abi() {
     expect(!fn.validate(p))
 }
 
+func test_ir_trap_handler() {
+    p := New()
+    p.Layouts.push(NewLayout(Tagged, "TrapKind", 13usize, false))
+    raw := NewLayout(Raw, "RawPtr", 1usize, false)
+    raw.Fields.push(Byte)
+    p.Layouts.push(raw)
+    info := NewLayout(Record, "TrapInfo", 5usize, false)
+    info.Fields.push(Aggregate)
+    info.Fields.push(Aggregate + 1usize)
+    for j in 0usize..3usize { info.Fields.push(U64) }
+    p.Layouts.push(info)
+    sig := NewLayout(Callback, "handler", 0usize, false)
+    sig.callback_param(Aggregate + 2usize, true, false)
+    p.Layouts.push(sig)
+    handler := Aggregate + 3usize
+    expect(trap_handler(p.Layouts, handler))
+    expect(!trap_handler(p.Layouts, Aggregate + 1usize))
+    with record := p.Layouts.at(2usize) { record.Packed = true }
+    expect(!trap_handler(p.Layouts, handler))
+    with record := p.Layouts.at(2usize) { record.Packed = false }
+    with callback := p.Layouts.at(3usize) {
+        with param := callback.Params.at(0usize) { param.Output = true }
+    }
+    expect(!trap_handler(p.Layouts, handler))
+}
+
 func test_ir_raw_transfers() {
     p := New()
     p.Files.push(Source("test.kern", ""))
