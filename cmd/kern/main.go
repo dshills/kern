@@ -63,8 +63,11 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "    --target=wasm64     build a Memory64 library with 64-bit pointers")
 	_, _ = fmt.Fprintln(w, "    --cache=DIR         reuse unchanged hosted LLVM objects in a private directory")
 	_, _ = fmt.Fprintln(w, "  test                  run test_* functions across interpreter and native builds")
+	_, _ = fmt.Fprintln(w, "    --clock-ns=N        start each interpreter test with virtual time N")
 	_, _ = fmt.Fprintln(w, "    --fuzz              use interpreter coverage to guide property inputs")
 	_, _ = fmt.Fprintln(w, "    --capture           save failing inputs for future test and dev runs")
+	_, _ = fmt.Fprintln(w, "  bench                 time a command and compare equivalent stdout (-- APP [--vs BASELINE])")
+	_, _ = fmt.Fprintln(w, "  profile               run with interpreter function counts on stderr")
 	_, _ = fmt.Fprintln(w, "  gate                  compare reach costs against kern.gate.json (--update writes it)")
 	_, _ = fmt.Fprintln(w, "  debug                 build with DWARF info and launch lldb with kern-own")
 	_, _ = fmt.Fprintln(w, "  lsp                   run the language server on stdin/stdout")
@@ -92,6 +95,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 	switch cmd {
+	case "bench":
+		return benchCommand(args[1:], stdout)
 	case "new":
 		return newProject(args[1:], stdout)
 	case "guide":
@@ -105,7 +110,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if cmd == "--version" {
 		return dashVersion(args[1:], stdout)
 	}
-	if cmd == "run" || cmd == "test" || cmd == "debug" || cmd == "dev" {
+	if cmd == "profile" || cmd == "run" || cmd == "test" || cmd == "debug" || cmd == "dev" {
 		for _, arg := range args[1:] {
 			if arg == "--" {
 				break
@@ -115,8 +120,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 		}
 	}
-	if cmd == "run" {
-		return runProgram(args[1:], stdout, stderr)
+	if cmd == "profile" || cmd == "run" {
+		return runProgram(args[1:], stdout, stderr, cmd == "profile")
 	}
 	if cmd == "build" {
 		return buildCommand(args[1:], stdout, stderr)

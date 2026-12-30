@@ -49,3 +49,18 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/mem` | Hosted only | Page size, `PageAllocator` (OS-mapped allocations), and `map_file` ([`docs/reports/runtime-memory.md`](reports/runtime-memory.md)) |
 | `std/net` | Hosted only | IPv4/IPv6 parsing, formatting, scoped link-local addresses and system resolver; `TcpListener`, `TcpStream`, `UdpSocket`, `UnixListener`, `UnixStream`, `UnixDatagram` with timed waits, socket options, fd passing, and peer credentials; `Poller` multiplexing sockets and caught signals; streams implement `io.Reader` and `io.Writer` ([`docs/reports/runtime-net.md`](reports/runtime-net.md), [`docs/reports/std-streams.md`](reports/std-streams.md)) |
 | `std/signal` | Hosted only | Signals caught, ignored, reset, and raised; caught signals are queued and delivered synchronously via `wait` or `net.Poller` ([`docs/reports/runtime-signal-rand.md`](reports/runtime-signal-rand.md)) |
+
+### Deterministic time in tests
+
+For a component that accepts a clock, use `time.FakeClock` to control its
+readings. For existing code that calls the clock directly, run
+`kern test --clock-ns=17 --human` with the reference driver. Each interpreter
+test, property attempt and replay starts again at 17 nanoseconds. Both
+`now_ns()` and `time.wall_nanos()` read the same clock. A call to
+`time.sleep(time.seconds(2u64))` advances it to 2000000017 immediately.
+Overflow traps. Native execution cannot use this flag.
+
+Only explicit sleeps advance time. Polling a clock in a loop can time out.
+Threads share the clock and concurrent sleeps add their durations. I/O,
+host scheduling and the test runner's real deadline remain independent.
+For schedule-sensitive code see also `kern test --det-seed=42`.

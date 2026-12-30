@@ -1,0 +1,28 @@
+module lab
+import "std/stateful"
+
+// Two trains request a single track. State 0 is empty, 1 is eastbound,
+// 2 is westbound and 3 is a collision. Action 2 clears the track.
+func enter(state: usize, action: usize) -> usize {
+    if action == 2usize { return 0usize }
+    if state != 0usize { return state }
+    return action + 1usize
+}
+
+func broken_enter(state: usize, action: usize) -> usize {
+    if state == 1usize && action == 1usize { return 3usize }
+    return enter(state, action)
+}
+
+func clear_track(state: usize) -> bool { return state != 3usize }
+
+func test_interlock() {
+    bad := stateful.explore(0usize, 4usize, 3usize, broken_enter, clear_track)
+    expect(!bad.ok && bad.state == 3usize)
+    expect(bad.actions.len() == 2usize)
+    expect(bad.actions.get(0usize) == 0usize && bad.actions.get(1usize) == 1usize)
+    good := stateful.explore(0usize, 4usize, 3usize, enter, clear_track)
+    expect(good.ok && good.visited == 3usize && good.actions.len() == 0usize)
+    start := stateful.explore(3usize, 4usize, 0usize, enter, clear_track)
+    expect(!start.ok && start.actions.len() == 0usize)
+}

@@ -34,7 +34,7 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 	var prop propertyFlags
 	detSched := false
 	detRuns := 0
-	var detSeed *uint64
+	var detSeed, clock *uint64
 	var filter *regexp.Regexp
 	var named []string
 	for _, a := range args {
@@ -42,6 +42,12 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 		switch {
 		case a == "--human":
 			human = true
+		case k == "--clock-ns" && hasValue:
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil || clock != nil {
+				return fail(stdout, "CLI_INVALID_FLAGS", "supply one unsigned --clock-ns value")
+			}
+			clock = &n
 		case a == "--det-sched":
 			detSched = true
 		case k == "--det-runs" && hasValue:
@@ -101,6 +107,12 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 		default:
 			named = append(named, a)
 		}
+	}
+	if clock != nil {
+		if engine == "native" {
+			return fail(stdout, "CLI_INVALID_FLAGS", "--clock-ns needs the interpreter")
+		}
+		engine = "interp"
 	}
 	if prop.fuzz {
 		if engine == "native" || detSched {
@@ -172,6 +184,7 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 		DetSched:    detSched,
 		DetRuns:     detRuns,
 		DetSeed:     detSeed,
+		VirtualTime: clock,
 	})
 	if err != nil {
 		var ie *testrun.InternalError

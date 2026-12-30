@@ -105,7 +105,8 @@ func (r *Result) OK() bool { return r.Summary.Fail+r.Summary.Mismatch+r.Summary.
 
 // Options select what Execute runs.
 type Options struct {
-	Fuzz        bool // one interpreter configuration, coverage-guided property trials
+	VirtualTime *uint64 // optional initial nanoseconds, reset per interpreter run
+	Fuzz        bool    // one interpreter configuration, coverage-guided property trials
 	Regressions []Regression
 	Partial     bool // selected source files or affected tests can omit other properties
 	previous    map[string]regression
@@ -378,7 +379,7 @@ func runLevels(srcs []*source.File, o Options, levels map[string]*level, tests [
 				c := o.Configs[jobs[k].cfg]
 				lv, i := levels[c.Opt], jobs[k].test
 				if c.Engine == "interp" {
-					done[k], errs[k] = runInterp(lv.mod, lv.tests[i], i, c.Opt, o.Timeout)
+					done[k], _, errs[k] = runInterpWith(lv.mod, lv.tests[i], i, c.Opt, o.Timeout, nil, nil, nil, o.VirtualTime)
 				} else {
 					done[k], errs[k] = runNative(exes[c.Opt], i, o.Timeout)
 				}
@@ -424,7 +425,7 @@ func runLevels(srcs []*source.File, o Options, levels map[string]*level, tests [
 				if search != nil {
 					coverage = &interp.Coverage{}
 				}
-				r, dl, err = runInterpWith(lv.mod, lv.tests[i], i, c.Opt, o.Timeout, env, detSeed, coverage, args...)
+				r, dl, err = runInterpWith(lv.mod, lv.tests[i], i, c.Opt, o.Timeout, env, detSeed, coverage, o.VirtualTime, args...)
 				if search != nil && err == nil {
 					search.observe(tape, coverage)
 				}
@@ -809,14 +810,9 @@ func outputOf(b []byte) output {
 // next basic block before the runner leaves it.
 const stopGrace = time.Second
 
-// runInterp runs test index i of mod: its setup, the test and its
+// runInterpWith runs test index i of mod: its setup, the test and its
 // teardown as one program (specs/test-runs R2).
-func runInterp(mod *ir.Module, t Test, i int, optLevel string, timeout time.Duration) (Run, error) {
-	r, _, err := runInterpWith(mod, t, i, optLevel, timeout, nil, nil, nil)
-	return r, err
-}
-
-func runInterpWith(mod *ir.Module, t Test, i int, optLevel string, timeout time.Duration, env map[string]string, detSeed *uint64, coverage *interp.Coverage, args ...uint64) (Run, bool, error) {
+func runInterpWith(mod *ir.Module, t Test, i int, optLevel string, timeout time.Duration, env map[string]string, detSeed *uint64, coverage *interp.Coverage, clock *uint64, args ...uint64) (Run, bool, error) {
 	names := []string{t.Name}
 	if i < len(mod.TestSetup) && mod.TestSetup[i] != "" {
 		names = append([]string{mod.TestSetup[i]}, names...)
@@ -828,6 +824,9 @@ func runInterpWith(mod *ir.Module, t Test, i int, optLevel string, timeout time.
 	it := interp.New(mod, t.File, out, errb)
 	it.SetIdentityTags(optLevel != "release")
 	it.SetCoverage(coverage)
+	if clock != nil {
+		it.SetVirtualTime(*clock)
+	}
 	for k, v := range env {
 		it.SetEnv(k, v)
 	}

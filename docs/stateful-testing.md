@@ -108,3 +108,31 @@ the tape stops the sequence. For a nonzero word `w` and `n` operations,
 the index is `(w - 1) % n` and the argument is `(w - 1) / n`. Thus the
 shrinker can delete a whole command without changing how the remaining
 words decode. Keep the operation order stable when reusing saved cases.
+
+## Explore every reachable state
+
+When the model is small and finite, enumerate it. The [single-track
+railway](../examples/property_lab/model_test.kern) gives two trains permission
+to use one section of track. The faulty controller accepts a westbound train
+while the eastbound one is still there.
+
+```sh
+(cd examples/property_lab && kern test --run='^lab\.test_interlock$' --human)
+```
+
+`stateful.explore(initial, states, kinds, next, valid)` checks the initial
+state, then visits reachable states in breadth-first order. Use consecutive
+state IDs from zero up to but excluding `states`. Action IDs run from zero
+up to but excluding `kinds`. Pass pure functions. Return the current state
+for disabled actions. Out-of-range states fail the test.
+
+- `ok` means the invariant held for every reachable state in this model.
+- `visited` counts states checked, including the failing state.
+- On failure, `state` is the first invalid state. `actions` is a shortest
+  path to it, empty for an invalid starting state. Ties follow action order.
+- On success, `state` is the initial state and the path is empty.
+
+Memory scales with the declared state count. The checker tries every action
+at each valid state it visits. Unmodeled inputs and scheduling remain outside
+this result. The railway example checks the failing path [0, 1] and all three
+reachable states of the repaired controller.

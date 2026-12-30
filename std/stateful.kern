@@ -60,3 +60,57 @@ func run_with[S](g: edit[prop.Gen], state: edit[S], max_steps: usize, names: vie
         if !valid(state) { failed(history, names, ranges) }
     }
 }
+
+// Exploration describes the reachable part of a finite transition system.
+// On failure, actions is a shortest path to the first invalid state.
+// The empty path can mean an invalid initial state. Always check ok.
+struct Exploration {
+    ok: bool
+    visited: usize
+    state: usize
+    actions: Vec[usize]
+}
+
+// explore enumerates all reachable states by breadth-first search. State IDs
+// are in 0..states and action IDs in 0..kinds. Model a disabled action with
+// a self-loop. The callbacks must be pure and total on the reachable graph.
+func explore(initial: usize, states: usize, kinds: usize, next: func(usize, usize) -> usize, valid: func(usize) -> bool) -> Exploration {
+    expect_msg(initial < states, "stateful.explore initial state outside model")
+    parents := Vec[usize].new()
+    parents.resize(states, states)
+    with slot := parents.at(initial) { slot = initial }
+    via := Vec[usize].new()
+    via.resize(states, 0usize)
+    queue := Vec[usize].new()
+    queue.push(initial)
+    actions := Vec[usize].new()
+    head := 0usize
+    while head < queue.len() {
+        state := queue.get(head)
+        head = head + 1usize
+        if !valid(state) {
+            reverse := Vec[usize].new()
+            cursor := state
+            while cursor != initial {
+                reverse.push(via.get(cursor))
+                cursor = parents.get(cursor)
+            }
+            i := reverse.len()
+            while i > 0usize {
+                i = i - 1usize
+                actions.push(reverse.get(i))
+            }
+            return Exploration { ok: false, visited: head, state: state, actions: actions }
+        }
+        for action in 0usize..kinds {
+            dest := next(state, action)
+            expect_msg(dest < states, "stateful.explore transition outside model")
+            if parents.get(dest) == states {
+                with slot := parents.at(dest) { slot = state }
+                with slot := via.at(dest) { slot = action }
+                queue.push(dest)
+            }
+        }
+    }
+    return Exploration { ok: true, visited: head, state: initial, actions: actions }
+}

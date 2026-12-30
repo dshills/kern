@@ -1,0 +1,58 @@
+# Five applications, one output check
+
+These tests time complete command-line programs. Each pair reads the same
+input and produces byte-identical stdout on every run. A mismatch, timeout
+or nonzero exit stops the comparison. The two implementations can still
+agree on an incorrect answer. This checks the selected tasks only.
+
+| Task | Kern median | Other program | Median |
+| --- | ---: | --- | ---: |
+| Sum column two across 100,000 rows | [kawk](../../examples/kawk/) 10.42 ms | awk | 53.84 ms |
+| Select IDs from 50,000 JSON records | [kq](../../examples/kq/) 8.31 ms | jq | 34.08 ms |
+| Find timeout lines, one worker | [ksearch](../../examples/ksearch/) 12.11 ms | ripgrep | 4.32 ms |
+| Sort 100,000 lines bytewise | [ksort](../../examples/ksort/) 36.05 ms | sort | 17.03 ms |
+| Inflate a 392,955-byte gzip stream | [kzip](../../examples/kzip/) 15.16 ms | gzip | 3.79 ms |
+
+[All commands, samples, input sizes and stdout digests](m4-pro.json).
+Local Apple M4 Pro, macOS arm64, Darwin 27.2.0, Clang 23.1.8, ripgrep
+16.0.0, jq 1.7.1-apple, awk 20200816, Apple gzip 487.40.2 and Apple sort
+2.3 (201). The base revision identifies the application sources. The
+benchmark driver was under development in the same working tree.
+These exploratory samples were taken on a working machine without load
+isolation. They do not establish a general language ranking.
+
+## Reproduce
+
+From the repository root with Python 3, Go, Clang and the listed tools on
+PATH, run the following. The script creates fixtures in a temporary
+directory, sets the C locale and compiles the Kern programs in release mode.
+
+```sh
+python3 bench/apps/run.py > results.json
+```
+
+## Measure your own edit
+
+Use trusted commands that are safe to repeat. Both programs run with the
+current directory and environment. No shell is involved. Set --input=FILE
+before -- to reopen a fixture on stdin for each invocation. Without it the
+program receives EOF. Program arguments appear in the JSON report.
+
+```sh
+kern build --opt=release -o myawk examples/kawk/kawk.kern
+printf 'oak 7\nelm 5\n' > sample.txt
+kern bench --runs=10 --input=sample.txt -- ./myawk '{s += $2} END {print s}' --vs awk '{s += $2} END {print s}'
+kern profile examples/gate/gate.kern
+```
+
+Each command gets an untimed warmup. Measured rounds alternate launch order.
+The median includes process startup, execution and hashing stdout. Stderr is
+discarded. Each invocation has a one-minute timeout. Omit --vs and its
+command to measure one program across repeated runs.
+
+Profile uses the same interpreter as kern run. It leaves the program's
+stdout intact and appends a JSON array to stderr ranked by basic block
+visits. These are dynamic counts of user code. Intrinsics and separate
+library bodies are excluded. Debug keeps call boundaries. Release inlining
+can charge work to the caller. A hot block is a place to investigate, not
+a measurement of CPU time or allocated bytes.

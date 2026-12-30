@@ -4,6 +4,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -190,4 +191,11 @@ func canonicalNumber(p []byte) string {
 		text += "." + string(dig[1:])
 	}
 	return sign + text + "e" + strconv.FormatInt(e+int64(len(dig))-1, 10)
+}
+
+// SetVirtualTime overrides clock reads and advances time on explicit sleeps.
+// Call before starting a test. The host timeout remains on the real clock.
+func (it *Interp) SetVirtualTime(start uint64) {
+	it.sh.virtualTime = new(atomic.Uint64)
+	it.sh.virtualTime.Store(start)
 }

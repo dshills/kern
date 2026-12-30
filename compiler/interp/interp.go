@@ -110,6 +110,7 @@ func startHostPoller() {
 // sharedState is the process-wide interpreter state shared by every thread
 // (spawned threads are goroutines with their own Interp copy).
 type sharedState struct {
+	virtualTime   *atomic.Uint64
 	stdin         *string            // optional private input, consumed under mu
 	args          []string           // the program's arguments (std/io args)
 	files         map[int64]*os.File // open files by descriptor (std/io)

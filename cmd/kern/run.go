@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -215,7 +216,7 @@ var runHosted = hostedDefaults()
 // runProgram implements `kern run`: check failures write the JSON response
 // to stdout and exit 2; otherwise stdout belongs to the program, a trap
 // writes its record to stderr and exits 134.
-func runProgram(args []string, stdout, stderr io.Writer) int {
+func runProgram(args []string, stdout, stderr io.Writer, profile bool) int {
 	opts, named, progArgs, err := parseRunArgs(args)
 	if err != nil {
 		return fail(stdout, "CLI_INVALID_FLAGS", "%v", err)
@@ -293,6 +294,11 @@ func runProgram(args []string, stdout, stderr io.Writer) int {
 		bt = false
 	}
 	it.SetBacktrace(bt)
+	if profile {
+		counts := interp.NewProfile()
+		it.SetCoverage(counts)
+		defer func() { _ = json.NewEncoder(stderr).Encode(counts.Functions(mod)) }()
+	}
 	it.SetOwnsProcess(ownsProcess)
 	return it.Run()
 }

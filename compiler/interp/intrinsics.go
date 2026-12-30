@@ -375,9 +375,24 @@ func init() {
 		// now_ns is monotonic: the wall clock at the first reading plus the
 		// monotonic time since (specs/std-time R5)
 		"now_ns": func(it *Interp, a []Value, _ callCtx) []Value {
+			if v := it.sh.virtualTime; v != nil {
+				return []Value{mkInt(tyU64, v.Load())}
+			}
 			return []Value{mkInt(tyU64, monotonicNow())}
 		},
-		"time_sleep_ns": func(it *Interp, a []Value, _ callCtx) []Value {
+		"time_sleep_ns": func(it *Interp, a []Value, c callCtx) []Value {
+			if v := it.sh.virtualTime; v != nil {
+				delta := u64(a[0])
+				for {
+					old := v.Load()
+					if old+delta < old {
+						it.trap("overflow", c.pos)
+					}
+					if v.CompareAndSwap(old, old+delta) {
+						return nil
+					}
+				}
+			}
 			for _, d := range sleepChunks(u64(a[0])) {
 				time.Sleep(d)
 			}
@@ -418,6 +433,9 @@ func init() {
 			return nil
 		},
 		"time_wall_ns": func(it *Interp, a []Value, _ callCtx) []Value {
+			if v := it.sh.virtualTime; v != nil {
+				return []Value{mkInt(tyU64, v.Load())}
+			}
 			return []Value{mkInt(tyU64, uint64(time.Now().UnixNano()))}
 		},
 		"zero": func(it *Interp, a []Value, _ callCtx) []Value { return []Value{Unit{}} },

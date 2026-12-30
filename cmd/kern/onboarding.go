@@ -41,7 +41,7 @@ func newProject(args []string, out io.Writer) int {
 			return fail(out, "CLI_INVALID_FLAGS", "incomplete project in %q: %v", dir, err)
 		}
 	}
-	fmt.Fprintf(out, "Created %q. From that directory run kern dev --once and kern run.\n", dir)
+	_, _ = fmt.Fprintf(out, "Created %q. From that directory run kern dev --once and kern run.\n", dir)
 	return 0
 }
 
@@ -61,7 +61,7 @@ func guideCommand(args []string, out io.Writer) int {
 		body := string(data)
 		if len(args) == 1 {
 			if args[0] == name {
-				fmt.Fprint(out, body)
+				_, _ = fmt.Fprint(out, body)
 				return 0
 			}
 			continue
@@ -75,8 +75,8 @@ func guideCommand(args []string, out io.Writer) int {
 	if len(matches) == 0 {
 		return fail(out, "CLI_INVALID_FLAGS", "no matching guide. Run kern guide to list topics")
 	}
-	fmt.Fprintln(out, "Kern offline guide · kern guide start · kern guide --search TERM")
-	fmt.Fprintln(out, strings.Join(matches, "\n"))
+	_, _ = fmt.Fprintln(out, "Kern offline guide · kern guide start · kern guide --search TERM")
+	_, _ = fmt.Fprintln(out, strings.Join(matches, "\n"))
 	return 0
 }
 
@@ -128,15 +128,15 @@ func doctorCommand(args []string, out io.Writer) int {
 	if jsonMode {
 		_ = json.NewEncoder(out).Encode(d)
 	} else {
-		fmt.Fprintf(out, "Kern %s · %s\nInterpreter ready. Optional tools on PATH\n", d.Version, d.Host)
+		_, _ = fmt.Fprintf(out, "Kern %s · %s\nInterpreter ready. Optional tools on PATH\n", d.Version, d.Host)
 		for _, tool := range tools {
 			path := d.Tools[tool]
 			if path == "" {
 				path = "missing"
 			}
-			fmt.Fprintf(out, "  %-10s%s\n", tool, path)
+			_, _ = fmt.Fprintf(out, "  %-10s%s\n", tool, path)
 		}
-		fmt.Fprintln(out, "Tool discovery only. Run kern build to verify linking.")
+		_, _ = fmt.Fprintln(out, "Tool discovery only. Run kern build to verify linking.")
 		for _, arch := range targets {
 			note := "tools found"
 			if !d.Targets[arch] {
@@ -145,7 +145,7 @@ func doctorCommand(args []string, out io.Writer) int {
 					note = "need Clang with " + arch + " and wasm-ld"
 				}
 			}
-			fmt.Fprintf(out, "  %-10s%s\n", arch, note)
+			_, _ = fmt.Fprintf(out, "  %-10s%s\n", arch, note)
 		}
 	}
 	if required != "" && !d.Targets[required] {

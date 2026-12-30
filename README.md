@@ -312,6 +312,31 @@ workloads. The target is 90% of the faster C or Rust implementation,
 accounting for uncertainty across rounds. Vector and lock-free queue
 missed. Hash table and arena AST were inconclusive.
 
+### Real applications
+
+How long does it take to filter 50,000 JSON records or sort 100,000 lines?
+On an M4 Pro, the Kern implementations led on the AWK and JSON tasks.
+The comparison tools led on search, sorting and decompression. Every run
+produced identical stdout within its pair.
+
+<details>
+<summary>Five application comparisons · median of ten runs, lower is better</summary>
+
+| Task | Kern | Comparison |
+| --- | ---: | ---: |
+| Sum a column | kawk 10.42 ms | awk 53.84 ms |
+| Filter JSON | kq 8.31 ms | jq 34.08 ms |
+| Search a log | ksearch 12.11 ms | ripgrep 4.32 ms |
+| Sort lines | ksort 36.05 ms | sort 17.03 ms |
+| Decompress gzip | kzip 15.16 ms | gzip 3.79 ms |
+
+</details>
+
+[Reproduce with `kern bench`](bench/apps/README.md) ·
+[Raw samples](bench/apps/m4-pro.json) ·
+[Explore a finite model](docs/stateful-testing.md#explore-every-reachable-state) ·
+[Test with a virtual clock](docs/stdlib.md#deterministic-time-in-tests)
+
 ### Kern and Rattle on Linux
 
 [Rattle](bench/rattle/README.md) targets x86-64 Linux. On a Ryzen 7
