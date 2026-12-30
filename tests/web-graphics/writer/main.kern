@@ -1,0 +1,50 @@
+// Exactly representable scene records for byte-for-byte cross-target tests.
+module demo
+import "std/scene"
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return 4u32 }
+extern "C" func scene_output_bytes() -> u32 { return 131072u32 }
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[u32]) -> Result[(), scene.Error] {
+    state = wrapping_add(state, 1u32)
+    group := scene.node(1u32)
+    geometry := scene.geometry(2u32)
+    material := scene.material(3u32)
+    mesh := scene.node(4u32)
+    batch := scene.node(5u32)
+    model := scene.node(9u32)
+    if frame.setup || frame.tick == 2u32 {
+        var matrices: [1024]scene.Matrix = zero()
+        for i in 0usize..1024usize {
+            matrices[i] = scene.matrix(scene.translation(scene.xyz(f32(i), f32(frame.tick), 0.0f32)))
+        }
+        if frame.setup {
+            s.group(group, scene.root())?
+            n := scene.xyz(0.0f32, 0.0f32, 1.0f32)
+            verts := [scene.vertex(scene.xyz(0.0f32, 0.0f32, 0.0f32), n), scene.vertex(scene.xyz(1.0f32, 0.0f32, 0.0f32), n), scene.vertex(scene.xyz(0.0f32, 1.0f32, 0.0f32), n)]
+            indices := [0u32, 1u32, 2u32]
+            s.indexed(geometry, verts, indices)?
+            s.standard(material, scene.rgb(1.0f32, 0.5f32, 0.0f32), 0.25f32, 0.0f32)?
+            s.mesh(mesh, group, geometry, material)?
+            s.instances(batch, group, geometry, material, matrices)?
+            s.ambient(scene.node(6u32), scene.white(), 0.5f32)?
+            s.directional(scene.node(7u32), scene.white(), 2.0f32, scene.xyz(0.0f32, -1.0f32, 0.0f32))?
+            s.camera(scene.node(8u32), scene.xyz(0.0f32, 0.0f32, 5.0f32), scene.uniform(0.0f32), 1.0f32, 0.125f32, 256.0f32)?
+            s.model(model, group, scene.asset(1u32))?
+        } else {
+            s.instance_transforms(batch, matrices)?
+        }
+    } else if frame.tick == 1u32 {
+        s.transform(group, scene.translation(scene.xyz(1.0f32, 2.0f32, 3.0f32)))?
+    } else if frame.tick == 3u32 {
+        s.remove(model)?
+    } else if frame.picked(mesh) {
+        s.standard(material, scene.rgb(0.0f32, 0.5f32, 1.0f32), 0.25f32, 0.0f32)?
+    }
+    return Ok(())
+}
+
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}

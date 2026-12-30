@@ -1,0 +1,74 @@
+module demo
+import "std/scene"
+
+func test_transforms() {
+    pose := scene.trs(scene.xyz(1.0f32, 2.0f32, 3.0f32), scene.quat(0.0f32, 1.0f32, 0.0f32, 0.0f32), scene.xyz(3.0f32, 2.0f32, 1.0f32))
+    m := scene.matrix(pose)
+    expect(scene.valid_matrix(m))
+    expect(m.values[0usize] == -3.0f32 && m.values[5usize] == 2.0f32 && m.values[10usize] == -1.0f32)
+    expect(m.values[12usize] == 1.0f32 && m.values[13usize] == 2.0f32 && m.values[14usize] == 3.0f32)
+    m.values[1usize] = 2.0f32
+    expect(!scene.valid_matrix(m))
+    m.values[1usize] = 0.0f32
+    m.values[0usize] = 3.0f32
+    expect(!scene.valid_matrix(m))
+    m.values[0usize] = 0.0f32
+    expect(!scene.valid_matrix(m))
+    m.values[0usize] = -3.0f32
+    m.values[12usize] = sqrt(-1.0f32)
+    expect(!scene.valid_matrix(m))
+}
+
+func check_records(s: edit[scene.Writer], f: view[scene.Frame], count: edit[u32]) -> Result[(), scene.Error] {
+    if !f.pointer || !f.picked(scene.node(4u32)) || f.pick_instance != 5u32 { return Err(scene.Error.Application) }
+    count = count + 1u32
+    match s.standard(scene.material(1u32), scene.white(), 0.1f32, 2.0f32) {
+        Ok(v) => { expect(false) }
+        Err(e) => { }
+    }
+    match s.transform(scene.node(2u32), scene.trs(scene.white(), scene.identity_rotation(), scene.uniform(0.0f32))) {
+        Ok(v) => { expect(false) }
+        Err(e) => { }
+    }
+    return s.box(scene.geometry(1u32), 1.0f32, 2.0f32, 3.0f32)
+}
+
+// Invalid parameters do not publish a record. A capacity failure leaves
+// even the last unreserved record and the canary following it untouched.
+contract { requires "the host allocator provides aligned storage" }
+func test_writer_bounds() {
+    storage := heap_alloc_zeroed(1024usize, 16usize)
+    unsafe {
+        input := ptr_offset(storage, 16isize)
+        output := ptr_offset(storage, 96isize)
+        frame := ptr_cast[u32, u8](input)
+        words := ptr_cast[u32, u8](output)
+        ptr_store(frame, 1u32)
+        ptr_store(ptr_offset(frame, 1isize), 1u32)
+        ptr_store(ptr_offset(frame, 2isize), 6u32)
+        ptr_store(ptr_offset(frame, 4isize), 320u32)
+        ptr_store(ptr_offset(frame, 5isize), 240u32)
+        ptr_store(ptr_offset(frame, 8isize), 4u32)
+        ptr_store(ptr_offset(frame, 9isize), 5u32)
+        ptr_store(ptr_offset(frame, 12isize), 1084227584u32)
+        ptr_store(ptr_offset(words, 190isize), 42u32)
+        expect(scene.step(storage, input, output, 759u32, check_records) == -1i32)
+        expect(ptr_load(words) == 0u32 && ptr_load(ptr_offset(words, 4isize)) == 0u32)
+        expect(scene.step(storage, input, output, 760u32, check_records) == 760i32)
+        expect(ptr_load(words) == 1313035083u32)
+        expect(ptr_load(ptr_offset(words, 2isize)) == 760u32)
+        expect(ptr_load(ptr_offset(words, 3isize)) == 1u32)
+        expect(ptr_load(ptr_offset(words, 4isize)) == 2u32)
+        expect(ptr_load(ptr_offset(words, 8isize)) == 24u32 && ptr_load(ptr_offset(words, 9isize)) == 36u32)
+        expect(ptr_load(ptr_offset(words, 190isize)) == 42u32)
+        ptr_store(ptr_offset(frame, 2isize), 0u32)
+        expect(scene.step(storage, input, output, 760u32, check_records) == -2i32)
+        ptr_store(ptr_offset(frame, 8isize), 0u32)
+        ptr_store(ptr_offset(frame, 9isize), 4294967295u32)
+        expect(scene.step(storage, input, output, 760u32, check_records) == -3i32)
+        expect(scene.step(storage, input, input, 760u32, check_records) == -2i32)
+        expect(scene.step(storage, input, ptr_offset(output, 1isize), 760u32, check_records) == -2i32)
+        expect(ptr_load(ptr_cast[u32, u8](storage)) == 2u32)
+        heap_free(storage, 1024usize, 16usize)
+    }
+}

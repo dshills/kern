@@ -1,0 +1,360 @@
+// Allocation-free scene protocol v1. Each invocation writes its own complete
+// frame into caller-owned storage. See specs/web-graphics/PROTOCOL.md.
+module scene
+
+union Error { Capacity; Invalid; Application }
+struct Node { id: u32 }
+struct Geometry { id: u32 }
+struct Material { id: u32 }
+struct Asset { id: u32 }
+func node(id: u32) -> Node { return Node { id: id } }
+func root() -> Node { return node(0u32) }
+func geometry(id: u32) -> Geometry { return Geometry { id: id } }
+func material(id: u32) -> Material { return Material { id: id } }
+func asset(id: u32) -> Asset { return Asset { id: id } }
+
+struct Vec3 { x: f32; y: f32; z: f32 }
+struct Quaternion { x: f32; y: f32; z: f32; w: f32 }
+struct Transform { position: Vec3; rotation: Quaternion; scale: Vec3 }
+struct Vertex { position: Vec3; normal: Vec3 }
+struct Matrix { values: [16]f32 }
+func xyz(x: f32, y: f32, z: f32) -> Vec3 { return Vec3 { x: x, y: y, z: z } }
+func rgb(r: f32, g: f32, b: f32) -> Vec3 { return xyz(r, g, b) }
+func uniform(x: f32) -> Vec3 { return xyz(x, x, x) }
+func white() -> Vec3 { return uniform(1.0f32) }
+func quat(x: f32, y: f32, z: f32, w: f32) -> Quaternion { return Quaternion { x: x, y: y, z: z, w: w } }
+func identity_rotation() -> Quaternion { return quat(0.0f32, 0.0f32, 0.0f32, 1.0f32) }
+func trs(p: Vec3, q: Quaternion, s: Vec3) -> Transform {
+    return Transform { position: p, rotation: q, scale: s }
+}
+func translation(p: Vec3) -> Transform { return trs(p, identity_rotation(), uniform(1.0f32)) }
+func vertex(p: Vec3, n: Vec3) -> Vertex { return Vertex { position: p, normal: n } }
+
+// Column-major T * R * S, with the translation in elements 12..14.
+func matrix(t: Transform) -> Matrix {
+    q := t.rotation
+    a := 2.0f32 * q.x
+    b := 2.0f32 * q.y
+    c := 2.0f32 * q.z
+    p := t.position
+    s := t.scale
+    return Matrix { values: [
+        (1.0f32 - b*q.y - c*q.z)*s.x, (a*q.y + c*q.w)*s.x, (a*q.z - b*q.w)*s.x, 0.0f32,
+        (a*q.y - c*q.w)*s.y, (1.0f32 - a*q.x - c*q.z)*s.y, (b*q.z + a*q.w)*s.y, 0.0f32,
+        (a*q.z + b*q.w)*s.z, (b*q.z - a*q.w)*s.z, (1.0f32 - a*q.x - b*q.y)*s.z, 0.0f32,
+        p.x, p.y, p.z, 1.0f32
+    ] }
+}
+
+func finite(x: f32) -> bool { return x - x == 0.0f32 }
+func finite3(v: Vec3) -> bool { return finite(v.x) && finite(v.y) && finite(v.z) }
+func positive(v: Vec3) -> bool { return finite3(v) && v.x > 0.0f32 && v.y > 0.0f32 && v.z > 0.0f32 }
+func fraction(x: f32) -> bool { return x >= 0.0f32 && x <= 1.0f32 }
+func color(v: Vec3) -> bool { return fraction(v.x) && fraction(v.y) && fraction(v.z) }
+func dot(a: Vec3, b: Vec3) -> f32 { return a.x*b.x + a.y*b.y + a.z*b.z }
+func unit_length(square: f32) -> bool { return square >= 0.998001f32 && square <= 1.002001f32 }
+func unit(v: Vec3) -> bool { return unit_length(dot(v, v)) }
+func perpendicular(a: Vec3, b: Vec3) -> bool {
+    d := dot(a, b)
+    return d >= -0.001f32 && d <= 0.001f32
+}
+func cross(a: Vec3, b: Vec3) -> Vec3 {
+    return xyz(a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x)
+}
+
+// Widen before computing squared lengths to avoid overflow or underflow
+// of a finite f32 column. A zero column fails the perpendicular tests.
+func normalized(v: Vec3) -> Vec3 {
+    x := f64(v.x)
+    y := f64(v.y)
+    z := f64(v.z)
+    r := sqrt(x*x + y*y + z*z)
+    return xyz(f32(x/r), f32(y/r), f32(z/r))
+}
+func valid_matrix(m: view[Matrix]) -> bool {
+    for x in m.values { if !finite(x) { return false } }
+    if m.values[3usize] != 0.0f32 || m.values[7usize] != 0.0f32 || m.values[11usize] != 0.0f32 || m.values[15usize] != 1.0f32 { return false }
+    a := normalized(xyz(m.values[0usize], m.values[1usize], m.values[2usize]))
+    b := normalized(xyz(m.values[4usize], m.values[5usize], m.values[6usize]))
+    c := normalized(xyz(m.values[8usize], m.values[9usize], m.values[10usize]))
+    return perpendicular(a,b) && perpendicular(a,c) && perpendicular(b,c) && dot(cross(a,b),c) > 0.0f32
+}
+
+struct Frame {
+    tick: u32; setup: bool; pointer: bool; pick: bool; resize: bool
+    delta: f32; width: u32; height: u32; x: f32; y: f32
+    pick_node: u32; pick_instance: u32; eye: Vec3; target: Vec3
+}
+impl Frame {
+    func picked(view self, id: Node) -> bool { return self.pick && id.id != 0u32 && self.pick_node == id.id }
+}
+
+// The wire and all supported Kern targets use little-endian u32 and
+// IEEE-754 f32. Read individual aligned words, never a host-sized struct.
+contract { requires "input points to the 80 initialized bytes of an aligned input frame" }
+func read_frame(input: RawPtr[u8]) -> Result[Frame, Error] {
+    var f: Frame = zero()
+    unsafe {
+        p := ptr_cast[u32, u8](input)
+        v := ptr_cast[f32, u8](input)
+        flags := ptr_load(ptr_offset(p, 2isize))
+        if ptr_load(p) != 1u32 || flags > 15u32 { return Err(Invalid) }
+        for i in 16usize..20usize {
+            if ptr_load(ptr_offset(p, isize(i))) != 0u32 { return Err(Invalid) }
+        }
+        f.tick = ptr_load(ptr_offset(p, 1isize))
+        f.setup = (flags & 1u32) != 0u32
+        f.pointer = (flags & 2u32) != 0u32
+        f.pick = (flags & 4u32) != 0u32
+        f.resize = (flags & 8u32) != 0u32
+        f.delta = ptr_load(ptr_offset(v, 3isize))
+        f.width = ptr_load(ptr_offset(p, 4isize))
+        f.height = ptr_load(ptr_offset(p, 5isize))
+        f.x = ptr_load(ptr_offset(v, 6isize))
+        f.y = ptr_load(ptr_offset(v, 7isize))
+        f.pick_node = ptr_load(ptr_offset(p, 8isize))
+        f.pick_instance = ptr_load(ptr_offset(p, 9isize))
+        f.eye = xyz(ptr_load(ptr_offset(v, 10isize)), ptr_load(ptr_offset(v, 11isize)), ptr_load(ptr_offset(v, 12isize)))
+        f.target = xyz(ptr_load(ptr_offset(v, 13isize)), ptr_load(ptr_offset(v, 14isize)), ptr_load(ptr_offset(v, 15isize)))
+    }
+    if !(f.delta >= 0.0f32 && f.delta <= 0.1f32) || f.width == 0u32 || f.height == 0u32 { return Err(Invalid) }
+    if !finite3(f.eye) || !finite3(f.target) || !finite(f.x) || !finite(f.y) { return Err(Invalid) }
+    if !f.pointer && (f.x != 0.0f32 || f.y != 0.0f32) { return Err(Invalid) }
+    if !f.pick && f.pick_node != 0u32 { return Err(Invalid) }
+    if f.pick_instance != 4294967295u32 && (f.pick_node == 0u32 || f.pick_instance >= 65535u32) { return Err(Invalid) }
+    if f.setup && (f.tick != 0u32 || f.delta != 0.0f32 || f.pick || f.eye != xyz(0.0f32, 0.0f32, 5.0f32) || f.target != uniform(0.0f32)) { return Err(Invalid) }
+    return Ok(f)
+}
+
+// The adapter owns this move-only cursor. Each command validates all
+// values and reserves its entire record before writing the first byte.
+struct Writer nocopy { base: RawPtr[u8]; capacity: u32; used: u32; count: u32 }
+impl Writer {
+    contract { requires "base addresses capacity writable bytes aligned to 4" }
+    func word(edit self, x: u32) {
+        if self.capacity - self.used < 4u32 { trap_kind(bounds) }
+        unsafe { ptr_store(ptr_offset(ptr_cast[u32, u8](self.base), isize(self.used / 4u32)), x) }
+        self.used = self.used + 4u32
+    }
+    contract { requires "base addresses capacity writable bytes aligned to 4" }
+    func number(edit self, x: f32) {
+        if self.capacity - self.used < 4u32 { trap_kind(bounds) }
+        unsafe { ptr_store(ptr_offset(ptr_cast[f32, u8](self.base), isize(self.used / 4u32)), x) }
+        self.used = self.used + 4u32
+    }
+    func vector(edit self, v: Vec3) {
+        self.number(v.x)
+        self.number(v.y)
+        self.number(v.z)
+    }
+    func record(edit self, op: u32, id: u32, bytes: u32) -> Result[(), Error] {
+        if id == 0u32 || bytes < 16u32 || bytes % 4u32 != 0u32 { return Err(Invalid) }
+        if self.count == 65535u32 || bytes > self.capacity - self.used { return Err(Capacity) }
+        self.word(op)
+        self.word(bytes)
+        self.word(id)
+        self.word(0u32)
+        self.count = self.count + 1u32
+        return Ok(())
+    }
+    func group(edit self, id: Node, parent: Node) -> Result[(), Error] {
+        self.record(1u32, id.id, 20u32)?
+        self.word(parent.id)
+        return Ok(())
+    }
+    func indexed(edit self, id: Geometry, vertices: view[]Vertex, indices: view[]u32) -> Result[(), Error] {
+        if len(vertices) < 3usize || len(indices) == 0usize || len(indices) % 3usize != 0usize { return Err(Invalid) }
+        if len(vertices) > 16777216usize / 24usize || len(indices) > 16777216usize / 4usize { return Err(Capacity) }
+        for v in vertices { if !finite3(v.position) || !unit(v.normal) { return Err(Invalid) } }
+        for i in indices { if usize(i) >= len(vertices) { return Err(Invalid) } }
+        nv := u32(len(vertices))
+        ni := u32(len(indices))
+        self.record(2u32, id.id, 24u32 + 24u32*nv + 4u32*ni)?
+        self.word(nv)
+        self.word(ni)
+        for v in vertices {
+            self.vector(v.position)
+            self.vector(v.normal)
+        }
+        for i in indices { self.word(i) }
+        return Ok(())
+    }
+    func standard(edit self, id: Material, tint: Vec3, roughness: f32, metalness: f32) -> Result[(), Error] {
+        if !color(tint) || !fraction(roughness) || !fraction(metalness) { return Err(Invalid) }
+        self.record(3u32, id.id, 36u32)?
+        self.vector(tint)
+        self.number(roughness)
+        self.number(metalness)
+        return Ok(())
+    }
+    func mesh(edit self, id: Node, parent: Node, shape: Geometry, finish: Material) -> Result[(), Error] {
+        if shape.id == 0u32 || finish.id == 0u32 { return Err(Invalid) }
+        self.record(4u32, id.id, 28u32)?
+        self.word(parent.id)
+        self.word(shape.id)
+        self.word(finish.id)
+        return Ok(())
+    }
+    func instances(edit self, id: Node, parent: Node, shape: Geometry, finish: Material, matrices: view[]Matrix) -> Result[(), Error] {
+        if shape.id == 0u32 || finish.id == 0u32 || !valid_batch(matrices) { return Err(Invalid) }
+        self.record(5u32, id.id, 32u32 + 64u32*u32(len(matrices)))?
+        self.word(parent.id)
+        self.word(shape.id)
+        self.word(finish.id)
+        self.write_batch(matrices)
+        return Ok(())
+    }
+    func transform(edit self, id: Node, t: Transform) -> Result[(), Error] {
+        q := t.rotation
+        if !finite3(t.position) || !positive(t.scale) || !unit_length(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w) { return Err(Invalid) }
+        self.record(6u32, id.id, 56u32)?
+        self.vector(t.position)
+        self.vector(xyz(q.x,q.y,q.z))
+        self.number(q.w)
+        self.vector(t.scale)
+        return Ok(())
+    }
+    func ambient(edit self, id: Node, tint: Vec3, intensity: f32) -> Result[(), Error] {
+        if !color(tint) || !finite(intensity) || intensity < 0.0f32 { return Err(Invalid) }
+        self.record(7u32, id.id, 32u32)?
+        self.vector(tint)
+        self.number(intensity)
+        return Ok(())
+    }
+    func directional(edit self, id: Node, tint: Vec3, intensity: f32, direction: Vec3) -> Result[(), Error] {
+        if !color(tint) || !finite(intensity) || intensity < 0.0f32 || !unit(direction) { return Err(Invalid) }
+        self.record(8u32, id.id, 44u32)?
+        self.vector(tint)
+        self.number(intensity)
+        self.vector(direction)
+        return Ok(())
+    }
+    func camera(edit self, id: Node, eye: Vec3, target: Vec3, fov: f32, near: f32, far: f32) -> Result[(), Error] {
+        if !finite3(eye) || !finite3(target) || (eye.x == target.x && eye.z == target.z) { return Err(Invalid) }
+        if !(fov > 0.0f32 && fov < 3.1415927f32 && near > 0.0f32 && near < far && finite(far)) { return Err(Invalid) }
+        self.record(9u32, id.id, 52u32)?
+        self.vector(eye)
+        self.vector(target)
+        self.number(fov)
+        self.number(near)
+        self.number(far)
+        return Ok(())
+    }
+    func orbit_camera(edit self, id: Node, eye: Vec3) -> Result[(), Error] {
+        return self.camera(id, eye, uniform(0.0f32), 0.7853982f32, 0.01f32, 1000.0f32)
+    }
+    func model(edit self, id: Node, parent: Node, source: Asset) -> Result[(), Error] {
+        if source.id == 0u32 { return Err(Invalid) }
+        self.record(10u32, id.id, 24u32)?
+        self.word(parent.id)
+        self.word(source.id)
+        return Ok(())
+    }
+    func remove(edit self, id: Node) -> Result[(), Error] { return self.record(11u32, id.id, 16u32) }
+    func remove_geometry(edit self, id: Geometry) -> Result[(), Error] { return self.record(11u32, id.id, 16u32) }
+    func remove_material(edit self, id: Material) -> Result[(), Error] { return self.record(11u32, id.id, 16u32) }
+    func instance_transforms(edit self, id: Node, matrices: view[]Matrix) -> Result[(), Error] {
+        if !valid_batch(matrices) { return Err(Invalid) }
+        self.record(12u32, id.id, 20u32 + 64u32*u32(len(matrices)))?
+        self.write_batch(matrices)
+        return Ok(())
+    }
+    func write_batch(edit self, matrices: view[]Matrix) {
+        self.word(u32(len(matrices)))
+        for m in matrices { for x in m.values { self.number(x) } }
+    }
+}
+func valid_batch(matrices: view[]Matrix) -> bool {
+    if len(matrices) == 0usize || len(matrices) > 65535usize { return false }
+    for m in matrices { if !valid_matrix(m) { return false } }
+    return true
+}
+
+// Six faces, each with its own four vertices so shared edges stay sharp.
+// The tangent basis on each face satisfies cross(u,v) == n.
+func face(vertices: edit[]Vertex, indices: edit[]u32, i: usize, n: Vec3, u: Vec3, v: Vec3, half: Vec3) {
+    for j in 0usize..4usize {
+        a := -1.0f32
+        b := -1.0f32
+        if j == 1usize || j == 2usize { a = 1.0f32 }
+        if j >= 2usize { b = 1.0f32 }
+        p := xyz((n.x + a*u.x + b*v.x)*half.x, (n.y + a*u.y + b*v.y)*half.y, (n.z + a*u.z + b*v.z)*half.z)
+        vertices[i*4usize+j] = vertex(p, n)
+    }
+    corners := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    for j in 0usize..6usize { indices[i*6usize+j] = 4u32*u32(i) + corners[j] }
+}
+
+impl Writer {
+    func box(edit self, id: Geometry, width: f32, height: f32, depth: f32) -> Result[(), Error] {
+        half := xyz(width*0.5f32, height*0.5f32, depth*0.5f32)
+        if !positive(half) { return Err(Invalid) }
+        x := xyz(1.0f32, 0.0f32, 0.0f32)
+        y := xyz(0.0f32, 1.0f32, 0.0f32)
+        z := xyz(0.0f32, 0.0f32, 1.0f32)
+        var verts: [24]Vertex = zero()
+        var inds: [36]u32 = zero()
+        face(verts, inds, 0usize, x, y, z, half)
+        face(verts, inds, 1usize, y, z, x, half)
+        face(verts, inds, 2usize, z, x, y, half)
+        face(verts, inds, 3usize, xyz(-1.0f32, 0.0f32, 0.0f32), z, y, half)
+        face(verts, inds, 4usize, xyz(0.0f32, -1.0f32, 0.0f32), x, z, half)
+        face(verts, inds, 5usize, xyz(0.0f32, 0.0f32, -1.0f32), y, x, half)
+        return self.indexed(id, verts, inds)
+    }
+}
+
+// Compare by subtraction so that a region ending exactly at 2^32
+// never needs its exclusive end represented by a wasm32 pointer.
+func disjoint(a: usize, na: usize, b: usize, nb: usize) -> bool {
+    if a <= b { return b - a >= na }
+    return a - b >= nb
+}
+func valid_region(a: usize, n: usize) -> bool {
+    if a == 0usize || a % 16usize != 0usize { return false }
+    return n <= wrapping_sub(0usize, a)
+}
+
+// The adapter is the only caller that handles raw pointers. It never retains
+// host ranges or exposes the writer's pointer to the application callback.
+contract { requires "the host provides aligned, initialized 80-byte input, exclusive state and output buffers as in scene protocol v1; T is a pointer-free Copy state with valid zero initial representation" }
+func step[T: Copy](state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32, draw: func(edit[Writer], view[Frame], edit[T]) -> Result[(), Error]) -> i32 {
+    if capacity < 16u32 { return -1i32 }
+    if capacity > 16777216u32 || size_of[T]() > 16777216usize { return -2i32 }
+    unsafe {
+        a := ptr_addr(state)
+        b := ptr_addr(input)
+        c := ptr_addr(output)
+        n := size_of[T]()
+        if n < 16usize { n = 16usize }
+        if !valid_region(a, n) || !valid_region(b, 80usize) || !valid_region(c, usize(capacity)) { return -2i32 }
+        if !disjoint(a, n, b, 80usize) || !disjoint(a, n, c, usize(capacity)) || !disjoint(b, 80usize, c, usize(capacity)) { return -2i32 }
+    }
+    var frame: Frame = zero()
+    match read_frame(input) {
+        Ok(f) => frame = f
+        Err(e) => return -2i32
+    }
+    s := Writer { base: output, capacity: capacity, used: 16u32, count: 0u32 }
+    unsafe {
+        with application := ptr_edit(ptr_cast[T, u8](state)) {
+            match draw(s, frame, application) {
+                Ok(v) => { }
+                Err(e) => {
+                    match e {
+                        Capacity => return -1i32
+                        Invalid => return -3i32
+                        Application => return -3i32
+                    }
+                }
+            }
+        }
+        // Publish the header only after every record has succeeded.
+        header := ptr_cast[u32, u8](output)
+        ptr_store(header, 1313035083u32)
+        ptr_store(ptr_offset(header, 1isize), 1u32)
+        ptr_store(ptr_offset(header, 2isize), s.used)
+        ptr_store(ptr_offset(header, 3isize), s.count)
+    }
+    return i32(s.used)
+}

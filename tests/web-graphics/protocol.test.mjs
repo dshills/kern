@@ -1,0 +1,239 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {encodeInput, SceneRegistry} from '../../examples/web-graphics/scene-protocol.mjs';
+import {openScene} from '../../examples/web-graphics/scene-session.mjs';
+import {camera, triangle, material, transform, record, frame, words, floats,
+  matrices, vectors, writerFrame} from './protocol-fixtures.mjs';
+
+function setup(bytes = writerFrame(0)) {
+  const r = new SceneRegistry({assets: [1]});
+  r.stage(bytes).commit();
+  return r;
+}
+
+function changed(bytes, offset, value, float = false) {
+  const copy = Buffer.from(bytes);
+  if (float) copy.writeFloatLE(value, offset);
+  else copy.writeUInt32LE(value, offset);
+  return copy;
+}
+
+function reject(r, bytes, description) {
+  const {objects, camera, retainedBytes} = r;
+  assert.throws(() => r.stage(bytes), {code:'FRAME'}, description);
+  assert.equal(r.objects, objects);
+  assert.equal(r.camera, camera);
+  assert.equal(r.retainedBytes, retainedBytes);
+}
+
+test('independent checked-in byte vectors', () => {
+  const saved = JSON.parse(readFileSync(new URL('protocol-vectors.json', import.meta.url)));
+  const fixture = vectors();
+  const r = new SceneRegistry();
+  for (const group of ['valid', 'rejected']) {
+    assert.deepEqual(Object.keys(fixture[group]), Object.keys(saved[group]));
+    for (const [name, hex] of Object.entries(saved[group])) {
+      const bytes = Buffer.from(hex, 'hex');
+      assert.deepEqual(bytes, fixture[group][name]);
+      if (group === 'valid') r.stage(bytes).commit();
+      else reject(r, bytes, name);
+    }
+  }
+});
+
+test('80-byte input, flags, defaults, unsigned sentinels and f32 limits', () => {
+  const b = Buffer.alloc(80, 0xff);
+  const size = {width: 1024, height: 512};
+  encodeInput(b, {...size, setup: true, delta: 1, resize: true, eye: [2,3,4]});
+  assert.deepEqual(b, Buffer.concat([words(1,0,9,0,1024,512,0,0,0,0xffffffff),
+    floats(0,0,5,0,0,0), words(0,0,0,0)]));
+  encodeInput(b, {...size, tick: 0xffffffff, pick:{id:42,instance:7}, pointer:[-1,1],
+    delta: 0.5, eye:[1,2,3], target:[4,5,6]});
+  assert.deepEqual(b, Buffer.concat([words(1,0xffffffff,6), floats(0.1), words(1024,512),
+    floats(-1,1), words(42,7), floats(1,2,3,4,5,6), words(0,0,0,0)]));
+  encodeInput(b, {...size, pick:{id:0}, delta:-1});
+  assert.equal(b.readUInt32LE(8), 4);
+  assert.equal(b.readFloatLE(12), 0);
+  assert.equal(b.readUInt32LE(36), 0xffffffff);
+  for (const bad of [{width:0}, {height:2**32}, {tick:-1}, {tick:0.5}, {pointer:[0,1e100]},
+      {delta:NaN}, {target:[0,0,Infinity]}, {setup:true, pick:{id:1}},
+      {pick:{id:0, instance:0}}, {pick:{id:1, instance:65535}}]) {
+    assert.throws(() => encodeInput(b, {...size,...bad}), {code:'FRAME'});
+  }
+});
+
+test('range, header, lengths and reserved fields', () => {
+  const r = setup();
+  const b = frame(transform, material);
+  for (let i = 0; i < b.length; i++) reject(r, b.subarray(0, i));
+  for (const [offset, value] of [[0,0], [4,2], [8,0xffffffff], [12,65536], [12,1],
+      [16,0], [16,13], [20,0], [20,4], [20,55], [20,0xfffffffc], [24,0], [28,1]]) {
+    reject(r, changed(b, offset, value));
+  }
+  reject(r, Buffer.concat([Buffer.alloc(1), b]).subarray(1));
+  reject(r, Buffer.concat([changed(b, 8, b.length + 4), words(0)]));
+  reject(r, new Uint8Array(16*1024*1024 + 4));
+  reject(new SceneRegistry(), frame());
+  for (let op = 1; op <= 12; op++) reject(r, frame(record(op, 1, words(42,42))));
+});
+
+test('owned data, staged resource replacement, reference counts, ID lifetime and atomicity', () => {
+  const source = writerFrame(0);
+  const r = setup(source);
+  source.fill(0);
+  assert.equal(r.objects.get(2).vertices[6], 1);
+  assert.equal(r.objects.get(5).matrices[1023*16+12], 1023);
+  for (const id of [1,2,3,8,99]) reject(r, frame(record(11,id)));
+  for (const bad of [
+    record(1, 1, words(0)), record(1, 40, words(4)), record(4, 40, words(1,3,2)),
+    record(4, 40, words(1,2,0)), record(10, 40, words(1,0)),
+    changed(camera,8,40), changed(camera,8,1), changed(transform,8,2),
+    record(12, 5, words(1), matrices(1,0)),
+  ]) reject(r, frame(bad));
+
+  const original = structuredClone(r.objects);
+  const next = changed(material,16,0.25,true);
+  reject(r, frame(next, transform, record(11,4), record(11,2)));
+  assert.deepEqual(r.objects, original);
+  const stale = r.stage(frame(next));
+  const tx = r.stage(frame(next, triangle, transform, camera,
+    record(7,6,floats(0,1,1,1)), record(8,7,floats(0,1,1,2, 1,0,0))));
+  assert.deepEqual(r.objects, original);
+  tx.commit();
+  assert.throws(stale.commit, /Stale/);
+  assert.throws(tx.commit, /Stale/);
+  assert.equal(r.objects.get(3).color[0], .25);
+  assert.equal(r.retainedBytes, 65620);
+  r.stage(frame(...[9,5,4,2,3,1].map(id => record(11,id)))).commit();
+  assert.equal(r.retainedBytes, 0);
+  reject(r, frame(material));
+  reject(r, frame(record(1,20,words(0)),record(11,20),record(1,20,words(0))));
+  r.stage(frame(record(1,20,words(0)))).commit();
+});
+
+test('geometry, lighting, camera and instance data', () => {
+  const r = setup();
+  const mesh = record(5,42, words(1,2,3,1), matrices(1,0));
+  for (const bad of [
+    changed(triangle,16,0xffffffff), changed(triangle,20,0xffffffff),
+    changed(triangle,104,3), changed(triangle,16,2), changed(triangle,20,1),
+    changed(triangle,44,0,true), changed(triangle,24,Infinity,true),
+    changed(material,16,1.5,true), changed(material,28,-1,true), changed(material,32,NaN,true),
+    record(7,6,floats(0,0,0,-0.1)), record(8,7,floats(0,0,0,1, 0,0,0)),
+    changed(camera,24,0,true), changed(camera,36,5,true), changed(camera,40,Math.PI,true),
+    changed(camera,44,0,true), changed(camera,48,0.01,true),
+    changed(transform,40,2,true), changed(transform,44,0,true),
+    changed(mesh,28,0), changed(mesh,28,65536), changed(mesh,28,0xffffffff),
+    changed(mesh,32,-1,true), changed(mesh,32,0,true), changed(mesh,44,1,true),
+    changed(mesh,48,0.02,true), changed(mesh,92,0,true), changed(mesh,80,Infinity,true),
+    record(12, 5, words(0xffffffff)),
+  ]) reject(r, frame(bad));
+  // Finite f32 local data can overflow after composition, including inside a batch.
+  const huge = changed(transform,44,3e38,true);
+  reject(r, frame(huge));
+  const child = record(1, 40, words(1));
+  reject(setup(frame(record(1,1,words(0)), child, camera)), frame(huge, changed(huge,8,40)));
+  const rotated = changed(changed(transform,36,Math.SQRT1_2,true),40,Math.SQRT1_2,true);
+  r.stage(frame(rotated, mesh)).commit();
+});
+
+test('seeded random scalar mutations and truncated records remain atomic', () => {
+  let seed = 0x7cd18e32;
+  const r = setup();
+  const bytes = frame(transform, triangle, material, camera);
+  const fields = [32,36,40,44,48,52,56,60,64,68,96,100,104,108,112,116,196,200,204,208,212,232,236,240,244,248,252,256,260,264];
+  for (let i = 0; i < 512; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const invalid = changed(bytes, fields[seed % fields.length], seed % 2 ? NaN : Infinity, true);
+    reject(r, invalid, 'seed ' + seed);
+    const end = 16 + 4 * (seed % ((bytes.length - 16) / 4));
+    reject(r, changed(bytes.subarray(0, end),8,end), 'seed ' + seed);
+  }
+});
+
+test('depth, issued IDs and record count limits', () => {
+  const chain = Array.from({length: 64}, (_, i) => record(1, i+100, words(i ? i+99 : 0)));
+  const r = setup(frame(camera, ...chain));
+  reject(r, frame(record(1,164,words(163))));
+  const ids = new SceneRegistry();
+  const group = record(1, 1, words(0));
+  const b = Buffer.alloc(16 + camera.length + 65534*group.length);
+  frame(camera).copy(b);
+  b.writeUInt32LE(b.length,8);
+  b.writeUInt32LE(65535,12);
+  for (let i = 0; i < 65534; i++) {
+    group.writeUInt32LE(i+100,8);
+    group.copy(b,16+camera.length+i*group.length);
+  }
+  ids.stage(b).commit();
+  ids.stage(frame(record(11,100))).commit();
+  reject(ids,frame(record(1,1,words(0))));
+});
+
+test('64 MiB aggregate limit across frames, and reclamation on removal', () => {
+  const r = setup(frame(camera));
+  const count = 1048557;
+  const b = frame(record(2,1, words(3,count), triangle.subarray(24,96), Buffer.alloc(4*count)));
+  for (let i = 0; i < 16; i++) {
+    b.writeUInt32LE(i + 100,24);
+    r.stage(b).commit();
+  }
+  assert.equal(r.retainedBytes, 64 * 1024 * 1024 - 64);
+  reject(r, frame(triangle));
+  r.stage(frame(record(11,100), triangle)).commit();
+});
+
+// Small wasm32 protocol probes for paths a well-formed Kern adapter won't
+// exercise. All section sizes and literal operands fit a single LEB byte.
+function probe({version = 1, size = 0, capacity = 32, maxPages = 2,
+    name = 'scene_step', ptrType = 127, code = [0x41, 16]} = {}) {
+  const block = data => [data.length, ...data];
+  const text = name => block([...Buffer.from(name)]);
+  const section = (id, ...data) => [id, ...block(data)];
+  const fn = bytes => block([0, ...bytes, 0x0b]);
+  const names = ['scene_version','scene_state_bytes','scene_output_bytes',name];
+  return Uint8Array.of(
+    0,97,115,109,1,0,0,0,
+    ...section(0, ...text('kern.abi'), 2),
+    ...section(1, 2, 96,0,1,127, 96,4,ptrType,ptrType,ptrType,127,1,127),
+    ...section(3, 4,0,0,0,1),
+    ...section(5, 1,1,1,maxPages),
+    ...section(7, 5, ...text('memory'),2,0, ...names.flatMap((name,i) => [...text(name),0,i])),
+    ...section(10, 4, ...[version,size,capacity].flatMap(n => fn([0x41,n])), ...fn(code)));
+}
+
+test('session checks exact interface, version, storage and growth before stepping', () => {
+  for (const args of [{name:'other'}, {ptrType:126}, {version:2}]) {
+    assert.throws(() => openScene(probe(args)), {code:'MODULE',target:'wasm32'});
+  }
+  for (const args of [{size:127}, {capacity:15}, {capacity:127}, {maxPages:1}]) {
+    assert.throws(() => openScene(probe(args)), {code:'MEMORY',target:'wasm32'});
+  }
+});
+
+test('session retires on trap, changed buffer, malformed frame or failed return', () => {
+  for (const [code, stage, message] of [
+    [[0x00], 'TRAP', /unreachable/],
+    [[0x41,0,0x40,0,0x1a,0x41,16], 'MEMORY', /memory changed/],
+    [[0x41,16], 'FRAME', /KSCN/],
+    [[0x41,127], 'FRAME', /insufficient capacity/],
+    [[0x41,126], 'FRAME', /invalid input/],
+    [[0x41,125], 'FRAME', /application error/],
+    [[0x41,124], 'FRAME', /returned -4/],
+    [[0x41,0], 'FRAME', /returned 0/],
+    [[0x41,15], 'FRAME', /returned 15/],
+    [[0x41,33], 'FRAME', /returned 33/],
+  ]) {
+    const s = openScene(probe({code}));
+    let original;
+    assert.throws(() => s.step({width:1,height:1}), error => {
+      original = error;
+      assert.equal(error.code, stage);
+      assert.match(error.message, message);
+      return true;
+    });
+    assert.throws(() => s.step({width:1,height:1}), error => error === original);
+    assert.equal(s.registry.objects.size, 0);
+  }
+});

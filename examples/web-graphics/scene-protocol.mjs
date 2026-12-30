@@ -1,0 +1,334 @@
+// Scene protocol v1. All offsets, counts and byte products stay exact in
+// Number even at the largest u32 counts. Never narrow a range with bit ops.
+export const MAX_BYTES = 16 * 1024 * 1024;
+const MAX_COUNT = 65535, NONE = 0xffffffff;
+const u32 = x => Number.isInteger(x) && x >= 0 && x <= NONE;
+const finite = x => Number.isFinite(x) && Number.isFinite(Math.fround(x));
+const unit = v => Math.abs(Math.hypot(...v) - 1) <= 0.001;
+const fraction = x => x >= 0 && x <= 1;
+
+function fail(reason, offset, id) {
+  throw Object.assign(Error(reason + ' at byte ' + offset + (id ? ' (ID ' + id + ')' : '')),
+    {code: 'FRAME', offset, id});
+}
+
+export function encodeInput(bytes, {
+  setup = false, tick = 0, resize = false, width, height, delta = 0,
+  pointer, pick, eye = [0, 0, 5], target = [0, 0, 0],
+}) {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== 80) fail('Expected 80 input bytes', 0);
+  if (!u32(tick) || setup && tick !== 0) fail('Invalid tick', 4);
+  if (!Number.isFinite(delta)) fail('Invalid delta', 12);
+  if (!u32(width) || !width || !u32(height) || !height) fail('Invalid dimensions', 16);
+  if (pointer != null && (pointer.length !== 2 || !finite(pointer[0]) || !finite(pointer[1]))) {
+    fail('Invalid pointer', 24);
+  }
+  const id = pick == null ? 0 : pick.id;
+  const instance = pick?.instance ?? NONE;
+  if (!u32(id) || !u32(instance) || (instance !== NONE && (!id || instance >= MAX_COUNT))
+      || (setup && pick != null)) fail('Invalid pick', 32);
+  if (setup) {
+    eye = [0, 0, 5];
+    target = [0, 0, 0];
+  }
+  const f = new DataView(bytes.buffer, bytes.byteOffset, 80);
+  const flags = (setup ? 1 : 0) | (pointer != null ? 2 : 0) | (pick != null ? 4 : 0) | (resize ? 8 : 0);
+  f.setUint32(0, 1, true);
+  f.setUint32(4, tick, true);
+  f.setUint32(8, flags, true);
+  f.setFloat32(12, setup ? 0 : Math.min(0.1, Math.max(0, delta)), true);
+  f.setUint32(16, width, true);
+  f.setUint32(20, height, true);
+  f.setFloat32(24, pointer?.[0] ?? 0, true);
+  f.setFloat32(28, pointer?.[1] ?? 0, true);
+  f.setUint32(32, id, true);
+  f.setUint32(36, instance, true);
+  for (const [start, v] of [[40, eye], [52, target]]) {
+    if (v?.length !== 3) fail('Invalid orbit vector', start);
+    for (let i = 0; i < 3; i++) {
+      if (!finite(v[i])) fail('Invalid orbit vector', start + i * 4);
+      f.setFloat32(start + i * 4, v[i], true);
+    }
+  }
+  bytes.fill(0, 64);
+}
+
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+function validMatrix(m, i) {
+  if (m[i + 3] || m[i + 7] || m[i + 11] || m[i + 15] !== 1) return false;
+  function axis(k) {
+    const x = m[k], y = m[k + 1], z = m[k + 2];
+    const length = Math.hypot(x, y, z);
+    return [x / length, y / length, z / length];
+  }
+  const a = axis(i), b = axis(i + 4), c = axis(i + 8);
+  const cross = [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+  return Math.abs(dot(a,b)) <= 0.001 && Math.abs(dot(a,c)) <= 0.001 &&
+    Math.abs(dot(b,c)) <= 0.001 && dot(cross,c) > 0;
+}
+
+const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+function localMatrix({translation, rotation, scale}) {
+  const length = Math.hypot(...rotation);
+  const [x,y,z,w] = rotation.map(value => value / length);
+  const [a,b,c] = scale;
+  return [
+    a*(1-2*(y*y+z*z)), a*2*(x*y+z*w), a*2*(x*z-y*w), 0,
+    b*2*(x*y-z*w), b*(1-2*(x*x+z*z)), b*2*(y*z+x*w), 0,
+    c*2*(x*z+y*w), c*2*(y*z-x*w), c*(1-2*(x*x+y*y)), 0,
+    ...translation, 1,
+  ];
+}
+
+// Parents must be defined before children. Map insertion order therefore
+// gives a topological walk, even when an existing object's TRS is replaced.
+function validateWorld(objects, offset) {
+  const worlds = new Map([[0, identity]]);
+  function multiply(a, b, start, id, out) {
+    for (let k = 0; k < 16; k += 4) {
+      const i = start + k;
+      for (let j = 0; j < 3; j++) {
+        const v = a[j]*b[i] + a[j+4]*b[i+1] + a[j+8]*b[i+2] + a[j+12]*b[i+3];
+        if (!finite(v)) fail('World transform overflow', offset, id);
+        if (out) out[k+j] = v;
+      }
+    }
+    return out;
+  }
+  for (const r of objects.values()) {
+    if (r.parent === undefined) continue;
+    const parent = worlds.get(r.parent);
+    const world = r.transform ? multiply(parent, localMatrix(r.transform), 0, r.id, [...identity]) : parent;
+    if (r.op === 1) worlds.set(r.id, world);
+    if (r.op === 5 && world !== identity) {
+      for (let i = 0; i < r.matrices.length; i += 16) multiply(world, r.matrices, i, r.id);
+    }
+  }
+}
+
+function decodeRecord(view, start, end, op, id) {
+  let cursor = start + 16;
+  function require(ok, message) {
+    if (!ok) fail(message, start, id);
+  }
+  function size(bytes) {
+    require(end - start === bytes, 'Invalid record size');
+  }
+  function word() {
+    const n = view.getUint32(cursor, true);
+    cursor += 4;
+    return n;
+  }
+  function number() {
+    const n = view.getFloat32(cursor, true);
+    if (!Number.isFinite(n)) fail('Nonfinite value', cursor, id);
+    cursor += 4;
+    return n;
+  }
+  const vector = () => [number(), number(), number()];
+  function color() {
+    const rgb = vector();
+    require(rgb.every(fraction), 'Invalid color');
+    return rgb;
+  }
+  function instances() {
+    const count = word();
+    require(count > 0 && count <= MAX_COUNT && end - cursor === count * 64, 'Invalid matrix count');
+    const matrices = new Float32Array(count * 16);
+    for (let i = 0; i < matrices.length; i += 16) {
+      for (let j = 0; j < 16; j++) matrices[i+j] = number();
+      if (!validMatrix(matrices, i)) fail('Invalid instance matrix', cursor - 64, id);
+    }
+    return matrices;
+  }
+
+  switch (op) {
+    case 1:
+      size(20);
+      return {op, id, parent: word()};
+    case 2: {
+      require(end - start >= 24, 'Missing geometry header');
+      const v = word(), n = word();
+      require(v >= 3 && n > 0 && n % 3 === 0, 'Invalid triangle counts');
+      size(24 + 24*v + 4*n);
+      const vertices = new Float32Array(6*v), indices = new Uint32Array(n);
+      for (let i = 0; i < vertices.length; i += 6) {
+        for (let j = 0; j < 6; j++) vertices[i+j] = number();
+        if (!unit([vertices[i+3], vertices[i+4], vertices[i+5]])) fail('Invalid normal', cursor-12, id);
+      }
+      for (let i = 0; i < n; i++) {
+        indices[i] = word();
+        if (indices[i] >= v) fail('Invalid index', cursor-4, id);
+      }
+      return {op, id, vertices, indices};
+    }
+    case 3: {
+      size(36);
+      const r = {op, id, color: color(), roughness: number(), metalness: number()};
+      require(fraction(r.roughness) && fraction(r.metalness), 'Invalid material');
+      return r;
+    }
+    case 4:
+    case 5: {
+      if (op === 4) size(28);
+      else require(end - start >= 32, 'Missing batch header');
+      const r = {op, id, parent: word(), geometry: word(), material: word()};
+      if (op === 5) r.matrices = instances();
+      return r;
+    }
+    case 6: {
+      size(56);
+      const translation = vector(), rotation = [...vector(), number()], scale = vector();
+      require(unit(rotation) && scale.every(x => x > 0), 'Invalid local transform');
+      return {op, id, translation, rotation, scale};
+    }
+    case 7:
+    case 8: {
+      size(op === 7 ? 32 : 44);
+      const r = {op, id, color: color(), intensity: number()};
+      require(r.intensity >= 0, 'Negative intensity');
+      if (op === 8) {
+        r.direction = vector();
+        require(unit(r.direction), 'Invalid direction');
+      }
+      return r;
+    }
+    case 9: {
+      size(52);
+      const eye = vector(), target = vector(), fov = number(), near = number(), far = number();
+      require(eye[0] !== target[0] || eye[2] !== target[2], 'Invalid camera direction');
+      require(fov > 0 && fov < Math.PI && near > 0 && near < far, 'Invalid camera projection');
+      return {op, id, eye, target, fov, near, far};
+    }
+    case 10:
+      size(24);
+      return {op, id, parent: word(), asset: word()};
+    case 11:
+      size(16);
+      return {op, id};
+    case 12:
+      require(end - start >= 20, 'Missing instance count');
+      return {op, id, matrices: instances()};
+    default:
+      fail('Unknown scene opcode', start, id);
+  }
+}
+
+function payload(r) {
+  if (r?.op === 2) return r.vertices.byteLength + r.indices.byteLength;
+  return r?.matrices?.byteLength ?? 0;
+}
+
+// Treat returned records and registry contents as read-only. A staged frame
+// owns all its arrays and shares only unchanged objects with the live scene.
+export class SceneRegistry {
+  #assets = new Set();
+  #issued = new Set();
+  #references = new Map();
+  #revision = 0;
+  objects = new Map();
+  camera = null;
+  retainedBytes = 0;
+
+  constructor({assets = []} = {}) {
+    for (const id of assets) {
+      if (!u32(id) || !id || this.#assets.has(id)) throw Error('Invalid asset ID ' + id);
+      this.#assets.add(id);
+    }
+  }
+
+  stage(bytes) {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 16 || bytes.length > MAX_BYTES ||
+        bytes.length % 4 || bytes.byteOffset % 4) fail('Invalid frame range', 0);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+    if (view.getUint32(0, true) !== 0x4e43534b) fail('Expected KSCN frame', 0);
+    if (view.getUint32(4, true) !== 1) fail('Unsupported scene version', 4);
+    if (view.getUint32(8, true) !== bytes.length) fail('Incorrect frame length', 8);
+    const count = view.getUint32(12, true);
+    if (count > MAX_COUNT || 16 + count*16 > bytes.length) fail('Invalid record count', 12);
+
+    const revision = this.#revision, records = [];
+    let {objects, camera, retainedBytes} = this;
+    let issued = this.#issued, references = this.#references;
+    if (count) {
+      objects = new Map(objects);
+      issued = new Set(issued);
+      references = new Map(references);
+    }
+    function ref(r, delta) {
+      for (const id of [r.parent, r.geometry, r.material]) {
+        if (id) references.set(id, (references.get(id) ?? 0) + delta);
+      }
+    }
+
+    let offset = 16, worldChanged = false;
+    for (let i = 0; i < count; i++) {
+      if (offset + 16 > bytes.length) fail('Truncated record', offset);
+      const op = view.getUint32(offset, true), length = view.getUint32(offset + 4, true);
+      const id = view.getUint32(offset + 8, true), end = offset + length;
+      if (!id || view.getUint32(offset + 12, true) || length < 16 || length % 4 || end > bytes.length) {
+        fail('Invalid record header', offset, id);
+      }
+      const r = decodeRecord(view, offset, end, op, id);
+      const prior = objects.get(id);
+      if (op === 6) {
+        if (prior?.parent === undefined) fail('Transform requires a node', offset, id);
+        objects.set(id, {...prior, transform: r});
+        worldChanged = true;
+      } else if (op === 12) {
+        if (prior?.op !== 5 || prior.matrices.length !== r.matrices.length) {
+          fail('Batch or instance count mismatch', offset, id);
+        }
+        objects.set(id, {...prior, matrices: r.matrices});
+        worldChanged = true;
+      } else if (op === 11) {
+        if (!prior || references.get(id) || prior.op === 9) fail('Invalid removal', offset, id);
+        ref(prior, -1);
+        retainedBytes -= payload(prior);
+        objects.delete(id);
+        references.delete(id);
+      } else {
+        if (issued.has(id)) {
+          if (prior?.op !== op || ![2, 3, 7, 8, 9].includes(op)) fail('Duplicate ID', offset, id);
+        } else {
+          if (issued.size >= MAX_COUNT) fail('Too many scene IDs', offset, id);
+          issued.add(id);
+        }
+        let depth = 1;
+        for (let parent = r.parent; parent; parent = objects.get(parent).parent) {
+          if (objects.get(parent)?.op !== 1) fail('Invalid parent', offset, id);
+          if (++depth > 64) fail('Scene too deep', offset, id);
+        }
+        if ((op === 4 || op === 5) &&
+            (objects.get(r.geometry)?.op !== 2 || objects.get(r.material)?.op !== 3)) {
+          fail('Invalid mesh resources', offset, id);
+        }
+        if (op === 9) {
+          if (camera && camera.id !== id) fail('Camera ID changed', offset, id);
+          camera = r;
+        }
+        if (op === 10 && !this.#assets.has(r.asset)) fail('Unknown model asset', offset, id);
+        if (op === 5) worldChanged = true;
+        retainedBytes += payload(r) - payload(prior);
+        if (retainedBytes > 64 * 1024 * 1024) fail('Retained payload limit exceeded', offset, id);
+        ref(r, 1);
+        objects.set(id, r);
+      }
+      records.push(r);
+      offset = end;
+    }
+    if (offset !== bytes.length) fail('Trailing scene bytes', offset);
+    if (!camera) fail('Missing active camera', offset);
+    if (worldChanged) validateWorld(objects, offset);
+
+    return {records, bytes: bytes.length, commit: () => {
+      if (revision !== this.#revision) fail('Stale scene transaction', 0);
+      this.#revision++;
+      this.#issued = issued;
+      this.#references = references;
+      this.objects = objects;
+      this.camera = camera;
+      this.retainedBytes = retainedBytes;
+    }};
+  }
+}
