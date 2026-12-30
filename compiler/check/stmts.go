@@ -686,8 +686,21 @@ func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*fl
 			continue
 		}
 		for sym, v := range entry.vars {
-			if bv, ok := be.vars[sym]; ok && bv.st != v.st {
+			bv, ok := be.vars[sym]
+			if !ok {
+				continue
+			}
+			if bv.st != v.st {
 				f.errorf("OWN_CONDITIONAL_MOVE", pos, "%s is %s at the end of the loop body but %s at loop entry", sym.Name, stateName(bv.st), stateName(v.st))
+			} else if v.st == stPartial {
+				// Forwarding out storage can discard the fields the next
+				// iteration assumes are live, even if both states are partial.
+				for field := range v.fields {
+					if !bv.fields[field] {
+						f.errorf("OWN_CONDITIONAL_MOVE", pos, "%s must retain its initialized fields before the next iteration", sym.Name)
+						break
+					}
+				}
 			}
 		}
 	}

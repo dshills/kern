@@ -102,6 +102,24 @@ impl Flow {
         }
     }
 
+    // Intersect the fields and derive the root from that intersection.
+    // Two partial writes can leave no field initialized on both paths.
+    func merge_output(edit self, at: usize, other: view[Flow]) -> usize {
+        state := UNINIT
+        if self.slots.as_view()[at].state == LIVE && other.slots.as_view()[at].state == LIVE { state = LIVE }
+        i := at + 1usize
+        while i < self.slots.len() && self.slots.as_view()[i].field != 0usize {
+            with s := self.slots.at(i) {
+                if s.state != LIVE || other.slots.as_view()[i].state != LIVE {
+                    s.state = UNINIT
+                } else if state != LIVE { state = PARTIAL }
+            }
+            i = i + 1usize
+        }
+        with root := self.slots.at(at) { root.state = state }
+        return i
+    }
+
     // The caller retains just the common lexical prefix. A return or
     // trap contributes no state to a join. For out parameters intersect
     // the initialized fields and check completeness at successful exits.
@@ -111,19 +129,17 @@ impl Flow {
         self.merge_loans(other)
         i := 0usize
         while i < self.slots.len() {
+            if !self.dead && self.slots.as_view()[i].output {
+                i = self.merge_output(i, other)
+                continue
+            }
             b := other.slots.as_view()[i].state
             with s := self.slots.at(i) {
                 a := s.state
                 if self.dead {
                     s.state = b
                 } else if a != b {
-                    if s.output {
-                        if a == UNINIT || b == UNINIT || a == MOVED || b == MOVED {
-                            s.state = UNINIT
-                        } else {
-                            s.state = PARTIAL
-                        }
-                    } else if a == LIVE || b == LIVE {
+                    if a == LIVE || b == LIVE {
                         if a == MOVED || b == MOVED {
                             f.variable_error(site, symbols[s.id].node, "OWN_CONDITIONAL_MOVE", "is moved on only one path", errors)
                             s.state = MOVED
@@ -146,7 +162,9 @@ impl Flow {
         i := 0usize
         while i < self.slots.len() {
             s := self.slots.as_view()[i]
-            if s.field == 0usize && path.slots.as_view()[i].state != s.state {
+            // A failed forwarded out call can replace one partial set
+            // with another. Every field assumed live at entry must survive.
+            if (s.field == 0usize || s.state == LIVE) && path.slots.as_view()[i].state != s.state {
                 f.variable_error(site, symbols[s.id].node, "OWN_CONDITIONAL_MOVE", "must be restored before the next iteration", errors)
                 return
             }

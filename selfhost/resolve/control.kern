@@ -74,8 +74,11 @@ impl Typing {
                 mode = READ
             }
             self.flow_expr(f, a, mode, st, errors)
-            callee := f.ast.child(a, 0usize)
-            failure := f.ast.kind(a) == syntax.N_CALL && self.result_call(a) && str.equal(f.ast.spelling(callee), "Err")
+            // Only the core Result constructor guarantees failure. A
+            // function or method named Err could return a successful value.
+            call := ungroup(f, a)
+            failure := f.ast.kind(call) == syntax.N_CALL && self.call_modes.as_view()[self.offset + call].variant &&
+                self.result_call(call) && str.equal(f.ast.spelling(f.ast.child(call, 0usize)), "Err")
             if !failure { st.normal_exit(f, self.symbols.as_view(), n, errors) }
             st.dead = true
         } else if k == syntax.N_IF {

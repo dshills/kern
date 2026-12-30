@@ -1,0 +1,17 @@
+//! phase: 1
+//! expect: accept
+//! twin: out_loop_fields
+module sample
+struct Pair { a: u64; b: u64 }
+func reset(p: out Pair) -> Result[(), u8] { return Err(1u8) }
+func fill(p: out Pair, n: usize) {
+    p.a = 1u64
+    for i in 0usize..n {
+        print_u64(p.a)
+        match reset(out p) {
+            Ok(u) => return
+            Err(e) => { p.a = 2u64; continue }
+        }
+    }
+    p.b = 3u64
+}

@@ -1,0 +1,8 @@
+//! expect: reject INIT_OUT_NOT_SET rule=5.2.1
+//! twin: out_err_method_ok
+module sample
+struct Factory {}
+impl Factory { func Err() -> Result[(), u8] { return Ok(()) } }
+func init_value(p: out u64) -> Result[(), u8] {
+    return Factory.Err()
+}

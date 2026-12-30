@@ -1,0 +1,9 @@
+//! phase: 1
+//! expect: accept
+//! twin: out_err_method
+module sample
+struct Factory {}
+impl Factory { func Err() -> Result[(), u8] { return Ok(()) } }
+func init_value(p: out u64) -> Result[(), u8] {
+    return (Result[(), u8].Err(1u8))
+}
