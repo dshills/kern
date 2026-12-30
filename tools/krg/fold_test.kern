@@ -1,0 +1,53 @@
+module krg
+
+// Reference matcher treats the ASCII letter pairs as the only aliases.
+func check_folded(s: view[]u8, needle: view[]u8) {
+    expected := 0usize
+    while expected + len(needle) <= len(s) {
+        i := 0usize
+        while i < len(needle) {
+            a := s[expected + i]
+            b := needle[i]
+            if a != b {
+                lo := a | 32u8
+                if lo < 97u8 || lo > 122u8 || lo != (b | 32u8) { break }
+            }
+            i = i + 1usize
+        }
+        if i == len(needle) { break }
+        expected = expected + 1usize
+    }
+    match find_folded(s, needle) {
+        Some(at) => expect(expected + len(needle) <= len(s) && at == expected)
+        None => expect(expected + len(needle) > len(s))
+    }
+}
+
+func test_folded_offsets() {
+    check_folded("", "")
+    check_folded("a", "Ab")
+    check_folded("aAaAaAaABaAAaAa", "AaAb")
+    check_folded("ttttttttttttttttimeouT", "TiMeOut")
+    // Walk the candidate through each lane and the final short tail.
+    with s := "01234567890123456tImEoUt0TIMEOUT" {
+        for i in 0usize..len(s) {
+            check_folded(s[i:len(s)], "TiMeOut")
+            check_folded(s[:i], "timeout")
+        }
+    }
+}
+
+func test_folded_byte_aliases() {
+    // Pairs differing only by 0x20 include punctuation and non-ASCII.
+    // A failed first candidate must leave later candidates in the word.
+    var s: [10]u8 = zero()
+    for i in 0usize..256usize {
+        b := u8(i)
+        s[0usize] = b ^ 32u8
+        s[1usize] = b
+        needle := [b]
+        check_folded(s, needle)
+    }
+    check_folded("{@}(X)[@]12345678", "[@]")
+    check_folded("a{Baxxa[b01234567", "A[B")
+}

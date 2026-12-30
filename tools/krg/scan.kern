@@ -371,11 +371,16 @@ func line_feeds(s: view[]u8) -> usize {
     return n
 }
 
+func candidate(q: view[Query], s: view[]u8) -> Option[usize] {
+    if q.folded { return find_folded(s, q.prefilter.as_view()) }
+    return str.find(s, q.prefilter.as_view())
+}
+
 // For a sparse literal, find the next candidate in the whole block.
 // Never skip the last partial line: its match can straddle two reads.
 func skip_lines(pg: edit[Page], q: view[Query], s: view[]u8) -> usize {
     end := len(s)
-    match str.find(s, q.prefilter.as_view()) {
+    match candidate(q, s) {
         Some(k) => end = k
         None => { }
     }

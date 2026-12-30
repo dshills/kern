@@ -84,3 +84,6 @@ count. The raw files include a fresh ripgrep run for every comparison.
 1. [Required regex prefixes](krg-phases/1-prefix.json) reduced the sparse
    regex median from 82.00 to 26.75 ms. Rust took 10.18 ms. The full-line
    expression starts with a character class, so it has no literal prefix.
+2. [ASCII case folding](krg-phases/2-ascii.json) reduced the case-insensitive
+   median from 84.93 to 15.63 ms. Rust took 13.15 ms. The filter tests eight
+   candidate positions together and verifies each possible match bytewise.

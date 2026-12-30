@@ -89,7 +89,7 @@ func test_line_feeds() {
 func check_prefix(src: view[]u8, wanted: view[]u8) {
     match regex.compile(src) {
         Ok(re) => {
-            prefix := re.literal_prefix()
+            prefix := re.literal_prefix(false)
             expect(str.equal(prefix.as_view(), wanted))
         }
         Err(e) => expect(false)
@@ -105,4 +105,17 @@ func test_required_prefix() {
     check_prefix("foo|bar", "")
     check_prefix("x{0,4}y", "")
     check_prefix("", "")
+}
+
+func test_folded_prefix() {
+    var f: Flags = zero()
+    f.smart = true
+    match compile_pattern("abc[de]f", f) {
+        Ok(p) => {
+            expect(p.fold)
+            prefix := p.re.literal_prefix(true)
+            expect(str.equal(prefix.as_view(), "ABC"))
+        }
+        Err(e) => expect(false)
+    }
 }

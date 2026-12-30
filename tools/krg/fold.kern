@@ -1,0 +1,53 @@
+module krg
+
+func ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b | 32u8 }
+    return b
+}
+
+func folded_at(s: view[]u8, needle: view[]u8, at: usize) -> bool {
+    for i in 0usize..len(needle) {
+        if ascii_lower(s[at + i]) != ascii_lower(needle[i]) { return false }
+    }
+    return true
+}
+
+// Check eight possible starts per word. XOR with the two selected needle
+// bytes, then ignore the ASCII case bit. This may admit punctuation or
+// high-byte lookalikes, so verify every candidate against the original.
+func find_folded(s: view[]u8, needle: view[]u8) -> Option[usize] {
+    m := len(needle)
+    if m == 0usize { return Some(0usize) }
+    if m > len(s) { return None }
+    last := len(s) - m
+    i := 0usize
+    if last >= 7usize {
+        // Prefer a different second byte when both ends are the same.
+        p := m - 1usize
+        while p > 1usize && ascii_lower(needle[p]) == ascii_lower(needle[0usize]) { p = p - 1usize }
+        ones := 72340172838076673u64
+        high := 9259542123273814144u64
+        mask := 223u64 * ones
+        a := u64(needle[0usize]) * ones
+        b := u64(needle[p]) * ones
+        while i + 7usize <= last {
+            x := load_le[u64](s, i) ^ a
+            y := load_le[u64](s, i + p) ^ b
+            d := (x | y) & mask
+            // A zero byte sets its high bit here. A borrow may also flag
+            // the following byte, which is harmless after verification.
+            hits := wrapping_sub(d, ones) & (d ^ high) & high
+            while hits != 0u64 {
+                at := i + usize(count_trailing_zeros(hits) >> 3u32)
+                if folded_at(s, needle, at) { return Some(at) }
+                hits = hits & (hits - 1u64)
+            }
+            i = i + 8usize
+        }
+    }
+    while i <= last {
+        if folded_at(s, needle, i) { return Some(i) }
+        i = i + 1usize
+    }
+    return None
+}

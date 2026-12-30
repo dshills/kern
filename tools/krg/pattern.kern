@@ -6,6 +6,7 @@ import "std/regex"
 // engine recognizes literal programs and uses str.find for those.
 struct Pattern {
     re: regex.Regex
+    fold: bool
     left: bool
     right: bool
 }
@@ -13,6 +14,7 @@ struct Query {
     flags: Flags
     replacement: str.String
     prefilter: Vec[u8]
+    folded: bool
     patterns: Vec[Pattern]
 }
 
@@ -82,7 +84,7 @@ func compile_pattern(src: view[]u8, f: Flags) -> Result[Pattern, i32] {
     expand(body, src[lo:hi], f.fixed)
     if f.exact { body.push_str(")$") }
     match regex.compile_with(body.as_view(), opt) {
-        Ok(re) => return Ok(Pattern { re: re, left: left, right: right })
+        Ok(re) => return Ok(Pattern { re: re, fold: opt.ignore_case, left: left, right: right })
         Err(e) => {
             msg := str.String.from("invalid regex at byte ")
             msg.push_u64(u64(e.at))
@@ -99,10 +101,12 @@ func compile_query(opts: view[Args], f: Flags) -> Result[Query, i32] {
         programs.push(compile_pattern(s.as_view(), f)?)
     }
     prefix := Vec[u8].new()
+    folded := false
     if !f.invert && !f.events && f.before == 0usize && f.after == 0usize && programs.len() == 1usize {
-        prefix = programs.get(0usize).re.literal_prefix()
+        folded = programs.get(0usize).fold
+        prefix = programs.get(0usize).re.literal_prefix(folded)
     }
-    return Ok(Query { flags: f, prefilter: prefix, patterns: programs, replacement: opts.replacement.clone() })
+    return Ok(Query { flags: f, prefilter: prefix, folded: folded, patterns: programs, replacement: opts.replacement.clone() })
 }
 
 func boundary(s: view[]u8, at: usize) -> bool {

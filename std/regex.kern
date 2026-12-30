@@ -70,6 +70,16 @@ impl ByteSet {
     func union_with(edit self, o: ByteSet) {
         for i in 0usize..4usize { self.w[i] = self.w[i] | o.w[i] }
     }
+    // An ASCII case pair occupies exactly two bits in the second word.
+    func case_pair(view self) -> Option[u8] {
+        if self.w[0usize] != 0u64 || self.w[2usize] != 0u64 || self.w[3usize] != 0u64 { return None }
+        word := self.w[1usize]
+        if count_ones(word) != 2u32 { return None }
+        upper := 64u8 + u8(count_trailing_zeros(word))
+        if upper < 65u8 || upper > 90u8 || !self.has(upper + 32u8) { return None }
+        return Some(upper)
+    }
+
     // fold_case adds the other case of every ASCII letter in the set.
     func fold_case(edit self) {
         var c: u8 = 97u8
@@ -1597,11 +1607,20 @@ impl Regex {
     // result can be shorter than the longest such prefix, including empty.
     // Anchors and captures consume nothing. Stop before any branch, jump
     // or variable byte, including optional groups and zero-minimum repeats.
-    func literal_prefix(view self) -> Vec[u8] {
+    // With fold_ascii the caller must compare the returned bytes ignoring
+    // ASCII case. Then a set containing exactly one case pair is usable too.
+    func literal_prefix(view self, fold_ascii: bool) -> Vec[u8] {
         prefix := Vec[u8].new()
         for ins in self.prog.as_view() {
             match ins {
                 Byte(b) => prefix.push(b)
+                Set(k) => {
+                    if !fold_ascii { break }
+                    match self.sets.get(usize(k)).case_pair() {
+                        Some(letter) => prefix.push(letter)
+                        None => break
+                    }
+                }
                 Save(slot) => { }
                 Bol(line) => { }
                 _ => break
