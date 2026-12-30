@@ -24,6 +24,11 @@ impl Typing {
         if k == syntax.N_PAREN { return self.lower_place(f, a, ctx, fn, errors) }
         ty := self.lower_type(f, n, self.value(actual), ctx, errors)
         if ty == ir.Void { return 0usize }
+        // Option[T].None constructs a value even though its syntax looks
+        // like a field access. Give the entire variant a temporary slot.
+        if self.call_modes.as_view()[self.offset + n].variant {
+            return self.temporary_place(f, n, ty, ctx, fn, errors)
+        }
         seq := self.shape(self.value(actual)).tag == SLICE
         if (k == syntax.N_IDENT || k == syntax.N_FIELDX) && (self.symbol(n).kind == syntax.N_CONST || self.symbol(n).kind == syntax.N_GLOBAL) {
             v := ctx.constants.as_view()[self.id(n)]

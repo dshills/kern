@@ -103,6 +103,9 @@ func main() {
 		{"read after move", "x := (move a).N; print_u64(|a.N|)", "OWN_USE_AFTER_MOVE"},
 		{"moved before index", "x := (move b)[index(|b|)].id", "OWN_USE_AFTER_MOVE"},
 		{"discard", "(move a).Item; |drop(a)|", "OWN_USE_AFTER_MOVE"},
+		{"with field", "with x := |lib.New().Item| {}", "TYPE_MISMATCH"},
+		{"with index", "with x := |(pair()[0usize])| {}", "TYPE_MISMATCH"},
+		{"with moved field", "with x := |(move a).Item| {}", "TYPE_MISMATCH"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := prefix + tc.body + "\n}\n"
@@ -110,6 +113,86 @@ func main() {
 			checkPlaceRejection(t, lib, strings.ReplaceAll(src, "|", ""), tc.code, span)
 		})
 	}
+}
+
+func TestSelfhostOwnedSubjects(t *testing.T) {
+	const prefix = `module app
+union Slot { Full(Box[u64]); Empty }
+impl Slot { destructor(edit self) {} }
+func slot() -> Slot { return Full(Box.new(3u64)) }
+func main() {
+    s := slot()
+    match `
+	for _, expr := range []string{"((slot()))", "(move s)", "copy(s)"} {
+		src := prefix + expr + " { Full(b) => {}; Empty => {} }\n}\n"
+		span := diag.Span{Start: len(prefix), End: len(prefix) + len(expr)}
+		checkPlaceRejection(t, "module lib\n", src, "OWN_DESTRUCTURE_DESTRUCTOR", span)
+	}
+
+	// Whole temporaries transfer the payload. Matching a field only
+	// borrows it, even if the enclosing record is itself temporary.
+	const src = `module app
+struct Token nocopy { id: u64 }
+impl Token { destructor(edit self) { print_u64(self.id) } }
+struct Row { item: Option[Token] }
+func one(n: u64) -> Option[Token] { return Some(Token { id: n }) }
+func row() -> Row { return Row { item: one(4u64) } }
+func sink(t: own Token) { print_str("s") }
+func main() {
+    match ((one(1u64))) { Some(v) => sink(v); None => {} }
+    a := one(2u64)
+    match copy(a) { Some(v) => sink(v); None => {} }
+    match (move a) { Some(v) => sink(v); None => {} }
+    with t := (Token { id: 3u64 }) { print_u64(t.id) }
+    match (row().item) { Some(v) => print_u64(v.id); None => {} }
+}
+`
+	checkOutputTrace(t, src, []byte("s1s2s23344"))
+	bad := strings.Replace(src, "Some(v) => print_u64(v.id)", "Some(v) => sink(v)", 1)
+	start := strings.LastIndex(bad, "sink(v)") + len("sink(")
+	checkPlaceRejection(t, "module lib\n", bad, "OWN_PARTIAL_MOVE", diag.Span{Start: start, End: start + 1})
+
+	// Only the subject changes. Reusing the old arm's ownership would
+	// either allow the partial move or keep rejecting the repaired body.
+	t.Run("edits", func(t *testing.T) {
+		dir, write, clean := selfhostJSONProject(t)
+		dev := nativeDev(t, dir, "--stdio", "main.kern")
+		for _, subject := range []string{"one(4u64)", "row().item", "copy(row().item)", "row().item", "one(4u64)"} {
+			write("main.kern", strings.Replace(bad, "(row().item)", "("+subject+")", 1))
+			status := 0
+			if subject == "row().item" {
+				status = 2
+			}
+			r := dev("check")
+			ds := clean(status, &diag.CheckResult{}, "check", "main.kern")
+			if r.OK != (status == 0) || !reflect.DeepEqual(ds, r.Diagnostics) {
+				t.Fatalf("%s: dev %+v, clean %+v", subject, r.Diagnostics, ds)
+			}
+		}
+	})
+}
+
+func TestSelfhostWholeWithOwners(t *testing.T) {
+	// A value constant constructs a fresh owner. A variant name has
+	// field syntax, but no record or array owns the constructed value.
+	const src = `module app
+struct Token nocopy { id: u64 }
+impl Token { destructor(edit self) { print_u64(self.id) } }
+const ITEM: Token = Token { id: 2u64 }
+func early() {
+    with t := ((ITEM)) { t.id = 1u64; return }
+}
+func main() {
+    early()
+    with t := ITEM { print_u64(t.id) }
+    with slot := Option[Token].None {
+        slot = Some(Token { id: 3u64 })
+        print_str("s")
+    }
+    print_str("e")
+}
+`
+	checkOutputTrace(t, src, []byte("122s3e"))
 }
 
 func TestSelfhostProjectionReborrow(t *testing.T) {

@@ -37,9 +37,14 @@ impl Typing {
 
         origin := self.storage_root(f, subject)
         if raw.tag != VIEW && raw.tag != EDIT {
-            x := subject
-            while f.ast.kind(x) == syntax.N_PAREN { x = f.ast.child(x, 0usize) }
-            if self.has_marker(t, COPY_BOUND) || (origin != 0usize && f.ast.kind(x) != syntax.N_MOVE) {
+            x := ungroup(f, subject)
+            // A value constant is constructed at each use. A variant
+            // name can also construct an owner without a call.
+            if self.symbol(x).kind == syntax.N_CONST || self.call_modes.as_view()[self.offset + x].variant {
+                origin = 0usize
+            }
+            if self.has_marker(t, COPY_BOUND) || self.member_projection(f, x) ||
+                (origin != 0usize && f.ast.kind(x) != syntax.N_MOVE) {
                 f.error(subject, "TYPE_MISMATCH", "with requires a projection or a move-only temporary", errors)
                 return
             }

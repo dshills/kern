@@ -10,6 +10,25 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Ownership at binding boundaries
+
+At `c8a0bd2`, adding parentheses to `match one()` could make Go reject
+an arm that consumed the returned union's payload. It also treated
+`match copy(x)` as a borrow. Resolution now recognizes these owned
+subjects before assigning arm bindings or checking for a destructor.
+An arm still borrows a field of a temporary record.
+
+Both checkers also accepted `with x := make().item {}` for a move-only
+field. This left the Go compiler with an internal error during the
+build. Both now report `TYPE_MISMATCH` at the subject. A whole value
+constant or payload-free variant can supply a fresh owner to the block.
+
+The [binding regressions](../../tests/selfhost_projection_ownership_test.go)
+verify the diagnostics and trace cleanup on early return, mutation and
+normal exit. A separate 80-edit session on each host varied the subject
+and added up to four pairs of parentheses. Incremental diagnostics matched
+clean Kern checks, and the Go checker agreed on the diagnostic codes.
+
 ## Fields and elements of temporary owners
 
 At `054cfb9`, both checkers accepted `x := make().item` for a move-only

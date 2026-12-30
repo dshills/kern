@@ -357,6 +357,11 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 		// place to freeze. Its binding still ends on every exit from with.
 		if _, ok := r.t.(*resolve.Access); ok {
 			r.isAccess = true
+		} else if f.c.info.Decls[s] != nil {
+			// Resolution permits a single non-access binding only for a
+			// whole move-only value. This includes constants constructed
+			// at use and variants with no payload and no constructor call.
+			r.owned = true
 		}
 		f.closeAccess(r)
 	}

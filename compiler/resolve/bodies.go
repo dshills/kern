@@ -373,7 +373,7 @@ func (c *fnCtx) with(sc *scope, s *ast.With) {
 			c.r.prog.Info.Decls[&s.NamePos[i]] = sym
 		}
 	default:
-		if IsCopy(t) || c.isPlace(sc, s.Subject) && !isTemporary(s.Subject) {
+		if IsCopy(t) || c.r.prog.Info.MemberProjection(s.Subject) || c.isPlace(sc, s.Subject) && !isTemporary(s.Subject) {
 			c.errorf("TYPE_MISMATCH", s.Subject.Span(), "with subject must be a projection or an owned move-only value")
 		}
 		if len(s.Names) != 1 {
@@ -391,12 +391,28 @@ func accessElem(a *Access) Type {
 	return a.Elem
 }
 
+// MemberProjection distinguishes an actual field or element from a
+// qualified name, variant constructor or generic instantiation. A
+// projection of a temporary can lack a named root and still be a part.
+func (info *Info) MemberProjection(e ast.Expr) bool {
+	switch x := unwrapParen(e).(type) {
+	case *ast.FieldExpr:
+		return info.Fields[x] != nil
+	case *ast.IndexExpr:
+		switch info.Types[x.X].(type) {
+		case *Array, *Slice, *Access:
+			return true
+		}
+	}
+	return false
+}
+
 // isTemporary reports an expression whose value nothing else names: a
-// call's result, a literal, a moved variable, what take and replace move
+// call's result, a literal, a copy, a moved variable, what take and replace move
 // out of a place, and the Ok value that `?` unwraps from one of these.
 func isTemporary(e ast.Expr) bool {
-	switch e.(type) {
-	case *ast.CallExpr, *ast.StructLit, *ast.Move, *ast.Take, *ast.Replace:
+	switch unwrapParen(e).(type) {
+	case *ast.CallExpr, *ast.StructLit, *ast.Copy, *ast.Move, *ast.Take, *ast.Replace:
 		return true
 	case *ast.Try:
 		// what ? unwraps is a value of its own whatever it was applied to:
