@@ -135,6 +135,18 @@ out-of-bounds access on line 9. The second names `t.main` and points to
 its declaration on line 6. For an existing binary, set `KERN_BACKTRACE=1`
 to show the frames that survived optimization.
 
+For the same information inside an edit loop, start a session with
+`--backtrace`. Try this from the checkout root.
+
+```sh
+printf 'run\nrun\n' | "$compiler" dev --stdio --backtrace --trim-paths tests/trap/bounds.kern
+```
+
+Both replies include `result.run.backtrace.frames`. The second run reuses
+the binary. For tests, use `test --human --backtrace` to print the call
+stack under each failure, or read `runs[].backtrace` on a failing test
+in the JSON report.
+
 For repeated builds across separate compiler invocations, add
 [`--cache=DIR`](../selfhost/PLAN.md#reusing-objects-across-builds).
 Use a private directory you trust. For example, run this command twice.

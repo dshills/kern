@@ -140,6 +140,8 @@ impl DevCycle {
         self.graph.guided = cfg.guided && self.graph.supervised
         self.graph.enforce_budgets = true
         self.graph.stack_bytes = defaults.stack
+        self.graph.backtrace = cfg.backtrace
+        self.graph.trim_prefix = str.String.from(cfg.trim_prefix.as_view())
         include_tests := self.action.equals("check") || self.action.equals("test")
         if cfg.files.len() != 0usize {
             load(self.graph, self.root.as_view(), cfg.std.as_view(), cfg.files, include_tests, self.errors)

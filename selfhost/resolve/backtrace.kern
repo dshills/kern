@@ -1,0 +1,111 @@
+// The runtime writes a separate record immediately after the trap. Decode
+// its fields before including them in a development or test response.
+module resolve
+import "std/json"
+import "std/str"
+
+struct ObservedFrame nocopy { name: str.String; file: str.String; line: u64 }
+struct ObservedTrace nocopy { thread: u64; frames: Vec[ObservedFrame]; truncated: bool }
+
+func record_number(v: view[json.Value], key: view[]u8) -> Option[u64] {
+    match v {
+        Object(fields) => {
+            for field in fields.as_view() {
+                if field.key.equals(key) { return json.as_u64(field.value) }
+            }
+        }
+        _ => {}
+    }
+    return None
+}
+
+func read_trace(cfg: view[Driver], line: view[]u8, thread: Option[u64]) -> Option[ObservedTrace] {
+    id := 0u64
+    match thread { Some(n) => id = n; None => return None }
+    match json.parse(line) {
+        Err(e) => return None
+        Ok(v) => {
+            match v {
+                Object(fields) => {
+                    for field in fields.as_view() {
+                        if field.key.equals("backtrace") { return decode_trace(cfg, field.value, id) }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return None
+}
+
+func decode_trace(cfg: view[Driver], v: view[json.Value], id: u64) -> Option[ObservedTrace] {
+    match record_number(v, "thread") { Some(n) => { if n != id { return None } }; None => return None }
+    trace := ObservedTrace { thread: id, frames: Vec[ObservedFrame].new(), truncated: false }
+    seen := false
+    match v {
+        Object(fields) => {
+            for field in fields.as_view() {
+                if field.key.equals("truncated") {
+                    match field.value { Bool(b) => trace.truncated = b; _ => return None }
+                }
+                if !field.key.equals("frames") { continue }
+                if seen { return None }
+                seen = true
+                match field.value {
+                    Array(frames) => {
+                        if frames.len() > 64usize { return None }
+                        for frame in frames.as_view() {
+                            name := record_text(frame, "function")
+                            file := record_text(frame, "file")
+                            if name.len() == 0usize || file.len() == 0usize { return None }
+                            match record_number(frame, "line") {
+                                Some(n) => trace.frames.push(ObservedFrame { name: name, file: display_name(cfg, file.as_view()), line: n })
+                                None => return None
+                            }
+                        }
+                    }
+                    _ => return None
+                }
+            }
+        }
+        _ => return None
+    }
+    if !seen { return None }
+    return Some(trace)
+}
+
+impl ObservedTrace {
+    func write_frames(view self, o: edit[str.String]) {
+        o.push_str(",\"backtrace\":{\"thread\":")
+        o.push_u64(self.thread)
+        o.push_str(",\"frames\":[")
+        for i in 0usize..self.frames.len() {
+            if i != 0usize { o.push(44u8) }
+            with frame := self.frames.get(i) {
+                o.push_str("{\"function\":")
+                json.write_string(frame.name.as_view(), o)
+                o.push_str(",\"file\":")
+                json.write_string(frame.file.as_view(), o)
+                o.push_str(",\"line\":")
+                o.push_u64(frame.line)
+                o.push(125u8)
+            }
+        }
+        o.push(93u8)
+        if self.truncated { o.push_str(",\"truncated\":true") }
+        o.push(125u8)
+    }
+
+    func human_frames(view self, o: edit[str.String]) {
+        for frame in self.frames.as_view() {
+            o.push_str("\n  at ")
+            o.push_str(frame.name.as_view())
+            o.push_str(" (")
+            o.push_str(frame.file.as_view())
+            o.push(58u8)
+            o.push_u64(frame.line)
+            o.push(41u8)
+        }
+        if self.truncated { o.push_str("\n  ...") }
+    }
+}

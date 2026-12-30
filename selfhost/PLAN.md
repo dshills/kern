@@ -83,7 +83,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `help [COMMAND]` | Print native commands or command options without loading the project. Also accepts `-h` and `--help` alone or after a command. |
 | `version [--human]` | List the host and supported schema versions. `--version` prints the same single line as `version --human`. |
 | `check [FILE...]` | Check names, types, ownership, test declarations and declared budgets. Report project files and diagnostics. |
-| `dev [--stdio \| --once] [--check-only \| --build -o PATH] [--affected [--explain]] [FILE...]` | Watch a project, run one cycle or accept commands on stdin. |
+| `dev [--stdio \| --once] [--check-only \| --build -o PATH] [--affected [--explain]] [--backtrace] [--trim-paths] [FILE...]` | Watch a project, run one cycle or accept commands on stdin. |
 | `format [-w \| --write] [--human] [FILE...]` | Preview formatted entry files as JSON or print source with `--human`. Add `-w` to write changes. |
 | `apply-structured-edit` | Read one JSON request on stdin, apply all operations in memory and check the resulting project. |
 | `explain-ownership [--line=N] [FILE...]` | Inspect declarations on a line or in a requested byte span. Report ownership, accesses, cleanup and contracts. |
@@ -98,7 +98,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `emit-asm [--target=TRIPLE] [--backtrace] [--human] [FILE...]` | Return `result.target` and `result.asm`. Use `--human` for assembly text suitable for Clang. |
 | `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [--backtrace] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
 | `run [--target=TRIPLE] [--backtrace] [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
-| `test [--target=TRIPLE] [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
+| `test [--target=TRIPLE] [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
 
 The hosted commands read `entry`, `output`, `opt`, `stack_bytes`, `target`, `caps` and
 `env` (hosted only) from `kern.mod`. An empty manifest marks the project
@@ -126,6 +126,14 @@ release optimization can remove. At runtime, `KERN_BACKTRACE=0` suppresses
 the trace and `KERN_BACKTRACE=1` enables it for the frames that remain.
 `--trim-paths` applies to both records. The runtime prints up to 64 frames
 and marks the trace as truncated if it omits further frames.
+
+For `test` and `dev`, use `--backtrace` to include the runtime's optional
+`backtrace` object alongside `trap` in each recorded run. A trace must
+immediately follow its trap and match the trapping thread. Human test
+failures list the frames beneath the failing test. Frames can differ
+between optimization levels and do not affect the verdict. A `dev`
+session applies both flags to its builds, tests and application runs.
+The `--check-only` mode rejects these code generation flags.
 
 ### Hosted build targets
 
@@ -639,8 +647,12 @@ discovered test files. `test` and `check` share a separate snapshot. The
 default optimization mode is debug unless the manifest or `--opt` selects
 release. Native execution and building need Clang. Use trusted code. A
 program has the normal access of a local process. The run request returns
-up to 64 KiB per stream after capture. The timeout applies to the direct
-child. A descendant holding an output pipe can delay completion.
+the first 64 KiB per stream after capture. It reads trap information
+from the last 64 KiB of stderr, so a long log can have `stderr_truncated`
+set while still identifying the failing call. An ordinary application
+exit with code 134 reports `exit` even if the program printed JSON.
+The timeout applies to the direct child. A descendant holding an output
+pipe can delay completion.
 
 The [incremental checker](resolve/dev_changes.kern) compares source bytes,
 including standard library files, even when timestamps match. It reuses

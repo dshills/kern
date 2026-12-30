@@ -37,6 +37,7 @@ type devReply struct {
 		Failures                []struct {
 			Name, Status string
 			Prop         *testrun.PropResult
+			Runs         []backtraceRecord
 		}
 		Cases       int `json:"property_cases"`
 		Retries     int `json:"property_retries"`
@@ -45,8 +46,11 @@ type devReply struct {
 		Coverage    map[string]*testrun.GuideStats
 		Output      string
 		Run         *struct {
+			backtraceRecord
+			trapLine
 			Engine, Outcome, Stdout, Stderr string
 			Status                          int
+			StderrTruncated                 bool `json:"stderr_truncated"`
 		}
 	}
 }

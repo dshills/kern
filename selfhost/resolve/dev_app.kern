@@ -81,7 +81,8 @@ impl DevSession {
         data := Vec[u8].new()
         data.resize(5usize, 0u8)
         stderr := Vec[u8].new()
-        truncated := false
+        tail := 0usize
+        end := 0usize
         match output {
             None => { with header := data.as_edit() { header[2usize] = 1u8 } }
             Some(raw) => {
@@ -93,18 +94,21 @@ impl DevSession {
                     if raw.stdout.len() > 65536usize { header[3usize] = 1u8 }
                 }
                 if raw.stdout.len() > 65536usize { data.extend(raw.stdout.as_view()[:65536usize]) } else { data.extend(raw.stdout.as_view()) }
-                truncated = raw.stderr.len() > 65536usize
-                if truncated { stderr.extend(raw.stderr.as_view()[:65536usize]) } else { stderr.extend(raw.stderr.as_view()) }
+                // Show the start of the log but classify from its end, where
+                // the runtime writes the final trap and backtrace records.
+                stderr = take(raw.stderr)
+                end = stderr.len()
+                if end > 65536usize { tail = end - 65536usize; end = 65536usize }
             }
         }
-        run := observe(cfg, data.as_view(), stderr.as_view(), c.graph.release, elapsed.as_millis(), 0usize)
+        run := observe(cfg, data.as_view(), stderr.as_view()[tail:], c.graph.release, elapsed.as_millis(), 0usize)
         if !run.outcome.equals("return") { c.status = 1i32 }
         c.extra.push_str(",\"run\":")
         run.write_streams(c.extra)
         c.extra.push_str(",\"stderr\":")
-        json.write_string(stderr.as_view(), c.extra)
+        json.write_string(stderr.as_view()[:end], c.extra)
         c.extra.push_str(",\"stderr_truncated\":")
-        if truncated { c.extra.push_str("true}") } else { c.extra.push_str("false}") }
+        if tail != 0usize { c.extra.push_str("true}") } else { c.extra.push_str("false}") }
         return Ok(())
     }
 

@@ -1,0 +1,46 @@
+module resolve
+import "std/str"
+const partial_trap: view[]u8 = "prefix{\"trap\":{\"kind\":\"explicit\",\"thread\":0}}\n"
+const observed_frames: view[]u8 = "{\"backtrace\":{\"thread\":7,\"frames\":[{\"function\":\"app.fail\",\"file\":\"/project/a.kern\",\"line\":5}],\"truncated\":true}}\n"
+const observed_trap: view[]u8 = "{\"trap\":{\"kind\":\"explicit\",\"file\":\"/project/a.kern\",\"thread\":7}}\n"
+
+func test_observed_trace() {
+    cfg := new_driver("test")
+    cfg.prefix.push_str("/project/")
+    data := [0u8, 6u8, 0u8, 0u8, 0u8]
+    log := str.String.from(observed_trap)
+    log.push_str(observed_frames)
+    run := observe(cfg, data[0usize:], log.as_view(), false, 0u64, 0usize)
+    expect(run.outcome.equals("trap"))
+    match run.trace {
+        Some(trace) => {
+            expect(trace.thread == 7u64 && trace.truncated && trace.frames.len() == 1usize)
+            expect(trace.frames.get(0usize).file.equals("a.kern"))
+        }
+        None => expect(false)
+    }
+    // A later trap replaces both the location and the optional frames.
+    log.push_str(observed_trap)
+    log.push_str("{\"backtrace\":{\"thread\":3,\"frames\":[]}}\n")
+    latest := observe(cfg, data[0usize:], log.as_view(), false, 0u64, 0usize)
+    match latest.trace { Some(trace) => expect(false); None => {} }
+    log = str.String.from(observed_trap)
+    log.push_str("{\"backtrace\":{\"thread\":7,\"frames\":[false]}}\n")
+    broken := observe(cfg, data[0usize:], log.as_view(), false, 0u64, 0usize)
+    match broken.trace { Some(trace) => expect(false); None => {} }
+    expect(broken.outcome.equals("trap"))
+}
+
+func test_observed_status() {
+    cfg := new_driver("dev")
+    cfg.emit = EMIT_LLVM
+    exited := [134u8, 0u8, 0u8, 0u8, 0u8]
+    aborted := [0u8, 6u8, 0u8, 0u8, 0u8]
+    normal := observe(cfg, exited[0usize:], partial_trap, false, 0u64, 0usize)
+    expect(normal.outcome.equals("exit") && normal.kind.len() == 0usize)
+    app := observe(cfg, aborted[0usize:], partial_trap, false, 0u64, 0usize)
+    expect(app.outcome.equals("trap"))
+    cfg.emit = EMIT_TESTS
+    test := observe(cfg, aborted[0usize:], partial_trap, false, 0u64, 0usize)
+    expect(test.outcome.equals("crash"))
+}

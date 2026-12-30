@@ -48,6 +48,7 @@ impl Observation {
             o.push(44u8)
             json_location(self.file.as_view(), self.start, self.end, o)
             o.push(125u8)
+            match self.trace { Some(trace) => trace.write_frames(o); None => {} }
             if self.message.len() > 0usize {
                 o.push_str(",\"message\":")
                 json.write_string(self.message.as_view(), o)
@@ -185,6 +186,7 @@ func human_test(name: view[]u8, status: view[]u8, expected: view[]u8, runs: view
         o.push_str(", expected trap ")
         o.push_str(expected)
     }
+    match runs.get(pick).trace { Some(trace) => trace.human_frames(o); None => {} }
 }
 
 impl PropertyInput {

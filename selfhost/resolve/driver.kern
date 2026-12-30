@@ -183,9 +183,9 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     Some(bytes) => { if !valid_stack(bytes) { return false }; cfg.stack = bytes }
                     None => return false
                 }
-            } else if !cfg.dev && (cfg.build || cfg.emit == EMIT_LLVM || cfg.emit == EMIT_ASM) && str.equal(arg, "--backtrace") {
+            } else if (cfg.dev || cfg.codegen()) && str.equal(arg, "--backtrace") {
                 cfg.backtrace = true
-            } else if !cfg.dev && cfg.codegen() && str.equal(arg, "--trim-paths") {
+            } else if (cfg.dev || cfg.codegen()) && str.equal(arg, "--trim-paths") {
                 // Keep this separate from diagnostic paths, which depend
                 // on whether the caller named the first file absolutely.
                 cfg.trim_prefix = str.String.from(cwd)
@@ -236,6 +236,10 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
     }
     if cfg.dev {
         if cfg.stdio { cfg.machine = true }
+        if cfg.check && (cfg.backtrace || cfg.trim_prefix.len() != 0usize) {
+            cfg.flag_error = str.String.from("--backtrace and --trim-paths require code generation")
+            return false
+        }
         if cfg.explain && !cfg.affected {
             cfg.flag_error = str.String.from("--explain requires --affected")
             return false

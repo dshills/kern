@@ -259,6 +259,17 @@ destructor in another file and an imported method whose type name also
 occurs in the main module. [TestReachDestructorInSeparateFile](../../compiler/analysis/reach_test.go)
 checks that the body still belongs to the destructor in reachability reports.
 
+At `f7959a9`, the development driver could report a crash for an ordinary
+exit with status 134, an abort after a partial line on stderr, or a trap
+after 64 KiB of logs. It now checks the child's exit reason and reads
+runtime records from the end of stderr while returning the start of the
+log. The [application and test regressions](../../tests/selfhost_observation_test.go)
+compare cold and cached traces, repair an invalid edit, rename a function
+and check the frames reported by an affected test. Supervised tests
+retain the [test command's complete-line rule](../../specs/test-command/SPEC.md).
+The [record tests](../../selfhost/resolve/backtrace_test.kern) cover
+malformed frames, truncation and a trace from a different thread.
+
 ## Large stack frames and shared ownership
 
 The [bounded recursion example](../../tests/trap/stack_big_frame_ok.kern)

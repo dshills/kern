@@ -10,6 +10,7 @@ import "std/time"
 struct Observation nocopy {
     release: bool; outcome: str.String; status: i32; millis: u64
     kind: str.String; file: str.String; start: usize; end: usize; line: u64; col: u64; message: str.String
+    thread: Option[u64]; trace: Option[ObservedTrace]
     output: Vec[u8]; truncated: bool; different: bool; coverage: Vec[u8]
 }
 
@@ -260,40 +261,64 @@ func observe(cfg: view[Driver], data: view[]u8, stderr: view[]u8, release: bool,
     } else { captured.extend(data[5usize:]) }
     run := Observation { release: release, outcome: str.String.from("return"), status: i32(data[0usize]), millis: ms,
         kind: str.String.new(), file: str.String.new(), start: 0usize, end: 0usize, line: 0u64, col: 0u64, message: str.String.new(),
-        coverage: coverage, output: captured, truncated: data[3usize] != 0u8, different: data[4usize] != 0u8 }
+        thread: None, trace: None, coverage: coverage, output: captured, truncated: data[3usize] != 0u8, different: data[4usize] != 0u8 }
     if data[2usize] != 0u8 {
         run.status = -1i32
         run.outcome = str.String.from("timeout")
         return run
     }
     if data[1usize] != 0u8 { run.status = 128i32 + i32(data[1usize]) }
-    if run.status == 134i32 { read_records(cfg, stderr, run) }
+    // Application runs know whether the OS reported a signal. A normal
+    // return of 134 is an exit, even when the program logged trap-like text.
+    // Test verdicts still follow the test command's status-134 rule.
+    application := cfg.dev && cfg.emit == EMIT_LLVM
+    if application && data[1usize] == 0u8 {
+        if run.status != 0i32 { run.outcome = str.String.from("exit") }
+        return run
+    }
+    if run.status == 134i32 { read_records(cfg, stderr, application, run) }
     if run.kind.len() > 0usize { run.outcome = str.String.from("trap") } else if data[1usize] != 0u8 || run.status == 134i32 {
         run.outcome = str.String.from("crash")
     } else if run.status != 0i32 { run.outcome = str.String.from("exit") }
     return run
 }
 
-func read_records(cfg: view[Driver], stderr: view[]u8, run: edit[Observation]) {
+func read_records(cfg: view[Driver], stderr: view[]u8, application: bool, run: edit[Observation]) {
     first := 0usize
+    after_trap := false
     for i in 0usize..(len(stderr) + 1usize) {
         if i < len(stderr) && stderr[i] != 10u8 { continue }
         b := str.trim(stderr[first:i])
         with line := stderr[first + b.lo:first + b.hi] {
-            if str.starts_with(line, "{\"trap\"") {
-                read_record(cfg, line, run)
+            if after_trap && str.starts_with(line, "{\"backtrace\":") {
+                run.trace = read_trace(cfg, line, run.thread)
+                after_trap = false
             } else {
-                match str.find(line, "{\"expect\":") {
-                    Some(pos) => { read_record(cfg, line[pos:], run) }
-                    None => {}
+                // An application may have written a partial line before
+                // aborting. Tests require a complete trap line (R8).
+                pos := record_start(line, "{\"trap\"")
+                if pos == len(line) || (!application && pos != 0usize) {
+                    pos = record_start(line, "{\"expect\":")
                 }
+                after_trap = pos < len(line) && read_record(cfg, line[pos:], run)
             }
         }
         first = i + 1usize
     }
 }
 
-func read_record(cfg: view[Driver], line: view[]u8, run: edit[Observation]) {
+// A previous log message can contain the same marker. Only the final
+// occurrence can start the runtime's JSON suffix.
+func record_start(line: view[]u8, marker: view[]u8) -> usize {
+    i := len(line)
+    while i != 0usize {
+        i = i - 1usize
+        if line[i] == 123u8 && str.starts_with(line[i:], marker) { return i }
+    }
+    return len(line)
+}
+
+func read_record(cfg: view[Driver], line: view[]u8, run: edit[Observation]) -> bool {
     match json.parse(line) {
         Err(e) => {}
         Ok(v) => {
@@ -307,13 +332,17 @@ func read_record(cfg: view[Driver], line: view[]u8, run: edit[Observation]) {
                         run.kind = kind
                         file := record_text(f.value, "file")
                         run.file = display_name(cfg, file.as_view())
+                        run.thread = record_number(f.value, "thread")
+                        run.trace = None
                         read_span(f.value, run)
+                        return true
                     }
                 }
                 _ => {}
             }
         }
     }
+    return false
 }
 
 func record_text(v: view[json.Value], key: view[]u8) -> str.String {
@@ -333,6 +362,8 @@ func record_text(v: view[json.Value], key: view[]u8) -> str.String {
 func read_span(v: view[json.Value], run: edit[Observation]) {
     run.start = 0usize
     run.end = 0usize
+    run.line = 0u64
+    run.col = 0u64
     match v {
         Object(fields) => {
             for f in fields.as_view() {
