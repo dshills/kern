@@ -16,7 +16,12 @@ agree on an incorrect answer. This checks the selected tasks only.
 [All commands, samples, input sizes and stdout digests](m4-pro.json).
 Local Apple M4 Pro, macOS arm64, Darwin 27.2.0, Clang 23.1.8, ripgrep
 16.0.0, jq 1.7.1-apple, awk 20200816, Apple gzip 487.40.2 and Apple sort
-2.3 (201). The base revision identifies the application sources and driver.
+2.3 (201). The reports retain the local revision IDs from measurement.
+The five-application run used the same examples and driver shipped here.
+For both three-way studies, the default comparison revision
+[`902e03d`](https://github.com/dshills/kern/tree/902e03db486d246e80e741a8599500ad66fc61ef)
+contains the same previous ksort and kzip sources as the recorded
+`9f2487d`. Each run builds both versions with the compiler in your checkout.
 These exploratory samples were taken on a working machine without load
 isolation. They do not establish a general language ranking.
 

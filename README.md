@@ -184,8 +184,10 @@ and the compiler’s report on allocation sites and bounds checks.
 **How fast are the native tools?** In a [separate M4 Pro study](#real-applications),
 `krg` printed 885 numbered matches in **3.21 ms** against **4.10 ms** for
 ripgrep. `kawk` summed 100,000 rows in **10.56 ms** against **54.09 ms** for macOS
-`awk`. On a 392,955-byte gzip stream, `gzip` decompressed in **3.29 ms**
-against **7.94 ms** for `kzip`. Each pair produced identical output.
+`awk`. [`ksort`](examples/ksort/ksort.kern) sorted 100,000 log lines in
+**12.48 ms** against **17.87 ms** for macOS `sort`. Decompressing the same
+log took **7.94 ms** with `kzip` and **3.29 ms** with `gzip`. Each pair
+produced identical output.
 These medians cover ten runs including process startup and output hashing.
 
 <details>
@@ -410,6 +412,47 @@ stdout within its pair.
 [Raw samples](bench/apps/m4-pro.json) ·
 [Explore a finite model](docs/stateful-testing.md#explore-every-reachable-state) ·
 [Test with a virtual clock](docs/stdlib.md#deterministic-time-in-tests)
+
+### Sorting and gzip
+
+[**Compare 11 workloads**](https://kernlang.org/#sort-gzip) ·
+[Sorting study](bench/apps/README.md#sorting-study) ·
+[Gzip study](bench/apps/README.md#gzip-study)
+
+How much did the optimizations save? In separate 12-round M4 Pro studies,
+`ksort` cut the median time to sort the log from **38.78 to 13.68 ms**.
+It beat macOS `sort` on four of five inputs. Only `ksort` had a 256 KiB
+budget in the fifth test, where writing temporary files put it behind.
+
+`kzip` cut log compression from **36.91 to 16.83 ms** and decompression
+from **14.75 to 8.70 ms**. Both Kern versions produced identical archives.
+System `gzip` decompressed all three inputs faster.
+
+<details>
+<summary>Compare the previous and optimized builds with macOS tools · median milliseconds</summary>
+
+| Workload | Previous Kern | Updated Kern | macOS |
+| --- | ---: | ---: | ---: |
+| Sort 100,000 log lines | 38.78 | 13.68 | 19.24 |
+| Sort random keys | 27.73 | 12.32 | 17.97 |
+| Sort ordered keys | 17.61 | 6.70 | 12.49 |
+| Sort keys with a shared 96-byte prefix | 29.11 | 7.28 | 12.85 |
+| Sort log with a 256 KiB limit on ksort | 49.02 | 33.37 | 19.40 |
+| Compress log | 36.91 | 16.83 | 17.26 |
+| Decompress log | 14.75 | 8.70 | 4.13 |
+| Compress random bytes | 23.31 | 20.84 | 17.95 |
+| Decompress random bytes | 8.53 | 4.55 | 3.09 |
+| Compress repeated text | 17.03 | 12.45 | 11.98 |
+| Decompress repeated text | 13.69 | 7.15 | 4.41 |
+
+The [driver](bench/apps/compare.py) rotates launch order after two warmups.
+Times include startup and stdout capture. It checks output after timing.
+The log compressed to 389,712 bytes with `kzip` and 392,955 with `gzip`.
+Repeated text compressed to 7,035 and 2,944 bytes respectively.
+
+[Sort samples](bench/apps/ksort-m4-pro.json) · [Gzip samples](bench/apps/kzip-m4-pro.json)
+
+</details>
 
 ### krg and ripgrep
 
