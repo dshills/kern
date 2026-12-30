@@ -13,8 +13,93 @@ const INDEX: u32 = 4u32
 struct Options { mode: u32; spans: bool; bodyless: bool }
 
 func usage() -> i32 {
-    match io.write_stderr("usage: kern-front version [--human] | --version | dev [--stdio | --once] [--check-only] [--affected [--explain]] | format [-w | --write] | apply-structured-edit | check | explain-ownership [--line=N] | show-reach --root=NAME... | gate [--baseline=PATH] [--update [--root=NAME...]] | show-layout | show-effects | show-allocations | show-copies | show-bounds-checks [--target=TRIPLE] | build [-o FILE] | run | test [--human|--json] [--opt=debug|release] [--timeout=SECONDS] [--jobs=N] [--run=REGEXP] [--capture] [--seed=N] [--cases=N|--replay=TAPE] [--root DIR] [--trim-paths] [FILE...] [-- ARGS...]\n       kern-front lex FILE | parse [--spans] [--bodyless] FILE | index [--bodyless] FILE | syntax [--bodyless] FILE... | resolve [--release] [--bindings] [--std DIR] [FILE...] | types [--release] [--show-types] [--std DIR] [FILE...] | emit-ir [--json] | emit-asm [--human] [--target=TRIPLE] | emit-llvm | emit-tests [--trim-paths] [--release] [--stack-bytes=N] [--std DIR] [FILE...]\n") {
+    match io.write_stderr("usage: kern COMMAND [OPTIONS] [FILE...]\nRun 'kern help' for commands or 'kern help COMMAND' for options.\n") {
         Ok(u) => return 2i32
+        Err(e) => return 2i32
+    }
+}
+
+func help_flag(arg: view[]u8) -> bool {
+    return str.equal(arg, "-h") || str.equal(arg, "--help")
+}
+
+func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
+    if len(cmd) == 0usize {
+        message.push_str("Kern native compiler\n\nUsage: kern COMMAND [OPTIONS] [FILE...]\n\n")
+        message.push_str("  dev      Watch edits or serve an editor over stdin\n")
+        message.push_str("  check    Check a project without linking\n")
+        message.push_str("  test     Run native tests and properties\n")
+        message.push_str("  run      Compile and run a program\n")
+        message.push_str("  build    Link a hosted executable with Clang\n")
+        message.push_str("  format   Preview or write formatted source\n\n")
+        message.push_str("Inspect   explain-ownership, show-layout, show-effects, show-reach,\n")
+        message.push_str("          show-allocations, show-copies, show-bounds-checks, gate\n")
+        message.push_str("Source    lex, parse, index, syntax, resolve, types, apply-structured-edit\n")
+        message.push_str("Emit      emit-ir, emit-asm, emit-llvm, emit-tests\n")
+        message.push_str("Info      version, help\n\nRun 'kern help COMMAND' for options.\n")
+        return true
+    }
+    message.push_str("Usage: kern ")
+    message.push_str(cmd)
+    if str.equal(cmd, "dev") {
+        message.push_str(" [--once] [--check-only | --build -o PATH] [FILE...]\n")
+        message.push_str("       kern dev --stdio [-o PATH] [FILE...]\n\n")
+        message.push_str("Watch and test after edits. Use --once for one cycle or --json for structured output.\n")
+        message.push_str("In a persistent test session, --affected selects tests after edits. Add --explain to see why.\n")
+        message.push_str("With --stdio send one command per line (check, test, capture, run, build).\n")
+        message.push_str("Each reply is JSON. Set -o PATH for build. Close stdin to finish.\n")
+    } else if str.equal(cmd, "test") {
+        message.push_str(" [--human | --json] [--opt=debug|release] [FILE...]\n")
+        message.push_str("  --run=REGEXP   Filter test names\n  --jobs=N       Limit parallel tests\n  --timeout=N    Set the per-test timeout in seconds\n")
+        message.push_str("  --seed=N       Choose a property seed\n  --cases=N      Set trials per property\n  --replay=TAPE  Run one recorded case instead of generating trials\n  --capture      Save minimized failures in kern.regressions/\n")
+    } else if str.equal(cmd, "build") || str.equal(cmd, "run") {
+        build := str.equal(cmd, "build")
+        if build { message.push_str(" [-o PATH] [--emit-llvm=FILE] [--tests]") }
+        message.push_str(" [--opt=debug|release] [FILE...]")
+        if !build { message.push_str(" [-- ARGS...]") }
+        message.push_str("\nUse --c-source=FILE.c to link C code, --stack-bytes=N for stack size,\n")
+        message.push_str("and --trim-paths to remove the project path from trap records.\n")
+    } else if str.equal(cmd, "version") {
+        message.push_str(" [--human]\n")
+    } else if str.equal(cmd, "format") {
+        message.push_str(" [-w | --write] [--human] [FILE...]\nPreview by default. Use -w to update files.\n")
+    } else if str.equal(cmd, "apply-structured-edit") {
+        message.push_str("\nRead one JSON request on stdin and check the edited project in memory.\n")
+    } else if str.equal(cmd, "explain-ownership") {
+        message.push_str(" [--line=N] [FILE...]\n")
+    } else if str.equal(cmd, "show-reach") {
+        message.push_str(" --root=NAME... [--opt=debug|release] [FILE...]\n")
+    } else if str.equal(cmd, "gate") {
+        message.push_str(" [--baseline=PATH] [--update [--root=NAME...] [--opt=debug|release]] [FILE...]\n")
+    } else if str.equal(cmd, "emit-ir") {
+        message.push_str(" [--json] [FILE...]\n")
+    } else if str.equal(cmd, "emit-llvm") || str.equal(cmd, "emit-tests") {
+        message.push_str(" [--release] [--trim-paths] [--stack-bytes=N] [--std DIR] [FILE...]\n")
+    } else if str.equal(cmd, "lex") {
+        message.push_str(" FILE\n")
+    } else if str.equal(cmd, "parse") {
+        message.push_str(" [--spans] [--bodyless] FILE\n")
+    } else if str.equal(cmd, "index") {
+        message.push_str(" [--bodyless] FILE\n")
+    } else if str.equal(cmd, "syntax") {
+        message.push_str(" [--bodyless] FILE...\n")
+    } else if str.equal(cmd, "resolve") {
+        message.push_str(" [--bindings] [--release] [--std DIR] [FILE...]\n")
+    } else if str.equal(cmd, "types") {
+        message.push_str(" [--show-types] [--release] [--std DIR] [FILE...]\n")
+    } else if str.equal(cmd, "help") {
+        message.push_str(" [COMMAND]\n")
+    } else if str.equal(cmd, "check") || str.equal(cmd, "emit-asm") || (str.starts_with(cmd, "show-") && resolve.DriverCommand(cmd)) {
+        message.push_str(" [--human | --json] [--target=TRIPLE] [FILE...]\n")
+    } else { return false }
+    return true
+}
+
+func show_help(cmd: view[]u8) -> i32 {
+    message := str.String.new()
+    if !help_text(cmd, message) { return usage() }
+    match io.write_stdout(message.as_view()) {
+        Ok(u) => return 0i32
         Err(e) => return 2i32
     }
 }
@@ -97,8 +182,19 @@ func main() -> i32 {
     args := io.args()
     n := args.len()
     if n >= 2usize {
+        // Only the command slot and its sole argument can request help.
+        // Leave everything after run -- untouched.
+        if n == 3usize {
+            if str.equal(args.get(1usize).as_view(), "help") && args.get(2usize).len() != 0usize {
+                return show_help(args.get(2usize).as_view())
+            }
+            if help_flag(args.get(2usize).as_view()) && args.get(1usize).len() != 0usize {
+                return show_help(args.get(1usize).as_view())
+            }
+        }
         project := false
         with cmd := args.get(1usize).as_view() {
+            if n == 2usize && (help_flag(cmd) || str.equal(cmd, "help")) { return show_help("") }
             project = resolve.DriverCommand(cmd) || str.equal(cmd, "resolve") || str.equal(cmd, "types") || str.equal(cmd, "emit-llvm") || str.equal(cmd, "emit-tests")
         }
         if project {

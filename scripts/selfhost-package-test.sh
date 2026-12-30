@@ -43,6 +43,13 @@ mv "$tmp/original" "$boot/kern-seed"
 scripts/selfhost-rebuild.sh
 test ! -L "$boot/kern-self"
 cmp "$boot/kern-seed" "$boot/kern-self"
+bin/kern --help > "$tmp/help"
+grep -Fq 'Kern native compiler' "$tmp/help"
+bin/kern help dev > "$tmp/help"
+grep -Fq -- '--stdio' "$tmp/help"
+bin/kern dev --help | cmp - "$tmp/help"
+scripts/selfhost-build.sh -o "$tmp/app" examples/selfhost_ir/main.kern
+"$tmp/app" | cmp - <(printf 'sum = 50\n')
 bin/kern check selfhost/main.kern > "$tmp/check"
 grep -Fq '"ok":true' "$tmp/check"
 bin/kern version > "$tmp/version"

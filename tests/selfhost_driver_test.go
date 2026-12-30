@@ -103,6 +103,7 @@ func main() -> i32 {
 		t.Fatalf("manifest executable: %v, %q", err, output)
 	}
 	run(27, "2097152\n--a b; $HOME\nfrom stdin", "diagnostic", "run", "app.kern", "--stack-bytes=2097152", "--opt=debug", "--", "--a b; $HOME")
+	run(27, "2097152\n--help\nfrom stdin", "diagnostic", "run", "app.kern", "--stack-bytes=2097152", "--", "--help")
 	const pass = "PASS app.test_ok\nPASS app.test_bounds\n2 passed, 0 failed, 0 mismatched, 0 timed out, 0 skipped\n"
 	run(0, pass, "", "test", "--root", root)
 	write("kern.mod", `{"entry":"app.kern"}`)
@@ -294,4 +295,59 @@ func TestSelfhostTrimPaths(t *testing.T) {
 	if !bytes.Contains(bad, []byte(path)) {
 		t.Fatalf("changed diagnostic path: %s", bad)
 	}
+}
+
+// Help must work before project discovery, JSON input or a dev session.
+func TestSelfhostHelp(t *testing.T) {
+	bin := frontBinary(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "kern.mod"), []byte("broken manifest"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Keep stdin open without writing anything. Reading a request would hang.
+	input, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []*os.File{input, writer} {
+		t.Cleanup(func() {
+			if err := file.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	run := func(status int, args ...string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "KERN_ROOT="+filepath.Join(dir, "absent"), "KERN_ALLOC_REPORT=0")
+		cmd.Stdin = input
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != status ||
+			(status == 0 && stderr.Len() != 0) ||
+			(status != 0 && (stdout.Len() != 0 || !strings.Contains(stderr.String(), "usage:"))) {
+			t.Fatalf("%v: %v stdout %.240q stderr %.240q", args, err, stdout.String(), stderr.String())
+		}
+		return stdout.String()
+	}
+	overview := run(0, "--help")
+	if !strings.Contains(overview, "Kern native compiler") || overview != run(0, "-h") || overview != run(0, "help") {
+		t.Fatalf("inconsistent help: %s", overview)
+	}
+	for _, name := range strings.Fields("check dev build run test version format apply-structured-edit explain-ownership gate show-reach show-layout show-effects show-allocations show-copies show-bounds-checks emit-ir emit-asm emit-llvm emit-tests lex parse index syntax resolve types") {
+		text := run(0, "help", name)
+		if !strings.Contains(overview, name) || !strings.HasPrefix(text, "Usage: kern "+name) || text != run(0, name, "--help") {
+			t.Errorf("inconsistent help for %s: %s", name, text)
+		}
+	}
+	if !strings.Contains(run(0, "dev", "-h"), "--stdio") || !strings.Contains(run(0, "test", "-h"), "--capture") {
+		t.Error("missing dev session or property capture options")
+	}
+	run(2, "help", "unknown")
+	run(2, "unknown", "--help")
+	run(2, "help", "dev", "extra")
 }

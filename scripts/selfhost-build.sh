@@ -2,7 +2,9 @@
 # Link a supported Kern program after bootstrap. No seed or Go invocation.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-front=${KERN_FRONT:-"$root/dist/bootstrap/kern-front"}
+front="$root/dist/bootstrap/kern-self"
+if [[ ! -x $front ]]; then front="$root/dist/bootstrap/kern-front"; fi
+front=${KERN_FRONT:-"$front"}
 if [[ $# -lt 2 || $1 != -o || -z $2 ]]; then
     echo 'usage: scripts/selfhost-build.sh -o OUTPUT [--tests] [--test-hooks] [--release] [--stack-bytes=N] [--c-source=FILE.c] [--sanitize=address|thread] [FILE...]' >&2
     exit 2

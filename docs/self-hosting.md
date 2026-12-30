@@ -23,12 +23,29 @@ a linker and `shasum`. These commands update `dist/bootstrap`. The normal
 `kern` executable stays in place.
 
 **With a trusted native seed** for your host, use its previously recorded
-digest. This route needs no Go toolchain.
+digest. This route needs no Go toolchain. On a fresh checkout, keep a
+verified copy so future rebuilds can run after you disconnect the original
+drive or move the project.
 
 ```sh
 KERN_FRONT=/path/to/trusted/kern-self KERN_FRONT_SHA256="${TRUSTED_SHA256:?Set the trusted digest}" \
-  scripts/selfhost-rebuild.sh
+  scripts/selfhost-rebuild.sh --keep-seed
+export PATH="$PWD/dist/bootstrap:$PATH"
+kern help dev
+(cd examples/testing && printf 'check\ntest\ntest\n' | kern dev --stdio --affected --explain)
 ```
+
+The first run tests the new compiler before saving the input compiler
+as `dist/bootstrap/kern-seed` alongside `seed.sha256`. For later builds,
+run `scripts/selfhost-rebuild.sh` with both environment variables unset.
+It checks the saved copy every time and updates only the working compiler.
+Keep your trusted digest separately. A local checksum alone cannot prove
+the origin of the seed.
+
+The optional `--keep-seed` flag requires hard links and a seed that supports
+`--trim-paths`. It refuses to overwrite a seed or its checksum. Omit the
+flag for a one-time build or an older seed. For an extracted native kit,
+the seed is already installed.
 
 **With Go 1.25 or newer**, compare the reference sources with the
 [stage 0 pin](../selfhost/stage0.sha256) first.
@@ -81,6 +98,10 @@ metadata can vary. Both stages produced byte-identical executables
 on each of the [tested Linux x86-64 and macOS arm64 hosts](../selfhost/PLAN.md#verification).
 
 ## Use the compiler you just built
+
+Use the path below directly, or add `$PWD/dist/bootstrap` to the front of
+your shell's `PATH` and run `kern --help`. The relative link `kern` points
+to `kern-self`. The rebuild leaves any existing `kern` entry untouched.
 
 ```sh
 compiler="$PWD/dist/bootstrap/kern-self"

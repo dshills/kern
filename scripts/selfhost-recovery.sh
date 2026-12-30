@@ -22,11 +22,49 @@ cp "$tree"/tests/run/capability_stdlib.{kern,out} "$tree/"
 cp "$tree"/tests/ffi/roundtrip.{kern,c,out} "$tree/"
 
 cd "$tree"
-if KERN_FRONT_SHA256=invalid scripts/selfhost-rebuild.sh > "$tmp/log" 2>&1; then
+unset KERN_ROOT
+boot=dist/bootstrap
+if KERN_FRONT_SHA256='' scripts/selfhost-rebuild.sh --keep-seed > "$tmp/log" 2>&1; then
+    echo 'Kept an unpinned seed' >&2
+    exit 1
+fi
+grep -q 'requires KERN_FRONT and KERN_FRONT_SHA256' "$tmp/log"
+if KERN_FRONT_SHA256=invalid scripts/selfhost-rebuild.sh --keep-seed > "$tmp/log" 2>&1; then
     echo 'Accepted an incorrect input compiler digest' >&2
     exit 1
 fi
 grep -q 'does not match KERN_FRONT_SHA256' "$tmp/log"
+cp selfhost/main.kern "$tmp/main.kern"
+printf '\nfunc broken(\n' >> selfhost/main.kern
+if scripts/selfhost-rebuild.sh --keep-seed > "$tmp/log" 2>&1; then
+    echo 'Accepted an incomplete first build' >&2; exit 1
+fi
+grep -q 'main.kern:' "$tmp/log"
+test ! -e "$boot/kern-seed"
+test ! -e "$boot/seed.sha256"
+test ! -e "$boot/kern-self"
+mv "$tmp/main.kern" selfhost/main.kern
+scripts/selfhost-rebuild.sh --keep-seed
+cmp "$tmp/seed" "$boot/kern-seed"
+test "$(cat "$boot/seed.sha256")" = "$KERN_FRONT_SHA256"
+if scripts/selfhost-rebuild.sh --keep-seed > "$tmp/log" 2>&1; then
+    echo 'Overwrote the existing seed' >&2; exit 1
+fi
+grep -q 'Refusing to overwrite' "$tmp/log"
+
+# Start over without the external compiler or its original paths.
+unset KERN_FRONT KERN_FRONT_SHA256
+unlink "$tmp/seed"
+cd "$tmp"
+mv "$tree" "$tmp/moved project"
+tree="$tmp/moved project"
+cd "$tree"
+mv "$boot/kern-seed" "$boot/kern-front"
+if scripts/selfhost-rebuild.sh > "$tmp/log" 2>&1; then
+    echo 'Fell back to kern-front with a missing seed' >&2; exit 1
+fi
+grep -q 'Incomplete seed installation' "$tmp/log"
+mv "$boot/kern-front" "$boot/kern-seed"
 scripts/selfhost-rebuild.sh
 cp dist/bootstrap/kern-self "$tmp/working"
 
@@ -38,9 +76,7 @@ if scripts/selfhost-rebuild.sh > "$tmp/log" 2>&1; then
 fi
 grep -q 'main.kern:' "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
 cmp "$tmp/working" dist/bootstrap/kern-self
-# The recovered compiler must build, run and test on its own. No Go
-# sources, build wrapper or support files from the original tree.
-unset KERN_ROOT
+# The moved checkout must work without any files from the original tree.
 mkdir "$tmp/bin"
 cat > "$tmp/bin/go" <<'EOF'
 #!/bin/sh
@@ -48,8 +84,17 @@ touch "$KERN_GO_INVOKED"
 exit 1
 EOF
 chmod +x "$tmp/bin/go"
-export KERN_GO_INVOKED="$tmp/go-invoked" PATH="$tmp/bin:$PATH"
-compiler="$tree/dist/bootstrap/kern-self"
+export KERN_GO_INVOKED="$tmp/go-invoked" PATH="$tmp/bin:$tree/$boot:$PATH"
+compiler=$(command -v kern)
+test "$compiler" = "$tree/$boot/kern"
+scripts/selfhost-build.sh -o "$tmp/example" examples/selfhost_ir/main.kern
+"$tmp/example" | cmp - <(printf 'sum = 50\n')
+(cd examples/testing && printf 'check\ntest\ntest\nrun\nbuild\n' |
+    kern dev --stdio --affected --explain -o "$tmp/dev-app") > "$tmp/dev"
+test "$(grep -c '"ok":true' "$tmp/dev")" = 5
+grep -q '"sequence":3,"action":"test".*"pass":4.*"binary_reused":true' "$tmp/dev"
+grep -q '"sequence":5,"action":"build".*"binary_reused":true' "$tmp/dev"
+"$tmp/dev-app" | cmp - <(printf '12\n')
 "$compiler" check capability_stdlib.kern > "$tmp/response"
 grep -Fq '"ok":true,"result":{"files":["capability_stdlib.kern"]}' "$tmp/response"
 "$compiler" show-effects examples/selfhost_ir/main.kern > "$tmp/response"

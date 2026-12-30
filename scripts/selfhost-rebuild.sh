@@ -2,23 +2,37 @@
 # Rebuild the compiler from a trusted kern-front, without the Go toolchain.
 set -euo pipefail
 export LC_ALL=C
-if [[ $# != 0 && ( $# != 1 || ${1:-} != --trim-paths ) ]]; then
-    echo 'usage: scripts/selfhost-rebuild.sh [--trim-paths]' >&2; exit 2
-fi
+trim=false
+keep=false
+for arg in "$@"; do
+    case $arg in
+        --trim-paths) trim=true ;;
+        --keep-seed) keep=true; trim=true ;;
+        *) echo 'usage: scripts/selfhost-rebuild.sh [--trim-paths] [--keep-seed]' >&2; exit 2 ;;
+    esac
+done
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 out="$root/dist/bootstrap"
 seed=${KERN_FRONT:-"$out/kern-front"}
 emit_flags=(--release)
 build_flags=(--opt=release)
 pin=
-# A packaged seed is kept separate from the replaceable working compiler.
-# Check its digest on every use, even after a successful local rebuild.
-if [[ -z ${KERN_FRONT:-} && -e $out/kern-seed ]]; then
-    seed="$out/kern-seed"
-    pin=$(cat "$out/seed.sha256")
-    if [[ ! $pin =~ ^[0-9a-f]{64}$ ]]; then echo 'Invalid packaged seed digest.' >&2; exit 1; fi
+# Keep the verified input separate from the replaceable working compiler.
+# A partial installation must never silently select a different compiler.
+if [[ -e $out/kern-seed || -L $out/kern-seed || -e $out/seed.sha256 || -L $out/seed.sha256 ]]; then
+    if $keep; then echo 'Refusing to overwrite an existing seed or digest.' >&2; exit 1; fi
+    if [[ -z ${KERN_FRONT:-} ]]; then
+        if [[ ! -f $out/kern-seed || ! -f $out/seed.sha256 ]]; then
+            echo 'Incomplete seed installation.' >&2; exit 1
+        fi
+        seed="$out/kern-seed"
+        pin=$(cat "$out/seed.sha256")
+        if [[ ! $pin =~ ^[0-9a-f]{64}$ ]]; then echo 'Invalid seed digest.' >&2; exit 1; fi
+    fi
+elif $keep && [[ -z ${KERN_FRONT:-} || -z ${KERN_FRONT_SHA256:-} ]]; then
+    echo '--keep-seed requires KERN_FRONT and KERN_FRONT_SHA256.' >&2; exit 2
 fi
-if [[ ${1:-} == --trim-paths || -n $pin ]]; then
+if $trim || [[ -n $pin ]]; then
     emit_flags+=(--trim-paths)
     build_flags+=(--trim-paths)
 fi
@@ -34,7 +48,7 @@ cd "$root"
 digest() { shasum -a 256 < "$1" | cut -d' ' -f1; }
 actual=$(digest "$tmp/stage1")
 if [[ -n $pin && $actual != "$pin" ]]; then
-    echo 'Packaged compiler does not match seed.sha256.' >&2
+    echo 'Input compiler does not match seed.sha256.' >&2
     exit 1
 fi
 if [[ -n ${KERN_FRONT_SHA256:-} && $actual != "$KERN_FRONT_SHA256" ]]; then
@@ -109,5 +123,16 @@ if [[ $passed != "$expected" ]]; then
 fi
 echo "Compiler tests  $passed passed with zero live allocations"
 if [[ -e $KERN_GO_INVOKED ]]; then echo 'Unexpected Go invocation' >&2; exit 1; fi
+if $keep; then
+    # Publish the exact copy we checked. Link without replacing a seed
+    # installed by another rebuild while this one was running.
+    printf '%s\n' "$actual" > "$tmp/seed.sha256"
+    ln "$tmp/stage1" "$out/kern-seed"
+    if ! ln "$tmp/seed.sha256" "$out/seed.sha256"; then
+        unlink "$out/kern-seed"
+        exit 1
+    fi
+fi
 mv "$tmp/stage3" "$out/kern-self"
+if [[ ! -e $out/kern && ! -L $out/kern ]]; then ln -s kern-self "$out/kern"; fi
 echo "Ready  $out/kern-self"

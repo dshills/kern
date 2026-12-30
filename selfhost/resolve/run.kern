@@ -41,7 +41,7 @@ func Run(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
         }
         msg := str.String.from("invalid options for ")
         msg.push_str(args.get(1usize).as_view())
-        if !cfg.machine { msg.push_str("\nusage: kern-front COMMAND [OPTIONS] [FILE...]") }
+        if !cfg.machine { msg.push_str("\nusage: kern COMMAND [OPTIONS] [FILE...]") }
         return problem(cfg, "", "CLI_INVALID_FLAGS", msg.as_view(), 2i32)
     }
     match project(args, cwd.as_view(), cfg) {

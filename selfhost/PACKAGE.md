@@ -17,16 +17,21 @@ From the extracted directory, run these commands in a fresh shell.
 unset KERN_ROOT KERN_FRONT KERN_FRONT_SHA256
 export PATH="$PWD/bin:$PATH"
 kern --version
+kern --help
+kern help dev
 kern check selfhost/main.kern
 kern run examples/selfhost_ir/main.kern
 kern test --human examples/testing/app.kern
 (cd examples/properties && kern test --human --cases=8 --seed=0)
+(cd examples/testing && printf 'check\ntest\ntest\n' | kern dev --stdio --affected --explain)
 ```
 
 Expect `sum = 50`, four passing stack project tests and eight passing
 byte-packing trials. Add `--capture` to keep minimized failures under
 `kern.regressions/` in your project. Capture needs `shasum` and a filesystem
 that supports hard links. Both compilers read these saved inputs.
+The last command checks the stack project and runs its tests twice.
+Look for `"binary_reused":true` in the second test response.
 
 For an editor or agent, `kern version` lists supported response schemas.
 With no filenames on the command line, `check`, `explain-ownership`, `show-layout`, `show-effects`, `show-reach`,
@@ -76,6 +81,10 @@ compiler tests before replacing `dist/bootstrap/kern-self`. The original
 `kern-seed` stays in place. Rebuilds use `--trim-paths` to keep the
 working directory out of compiler trap locations. To make a new kit from
 the working compiler and sources, run `scripts/selfhost-package.sh`.
+
+For sanitizer builds the kit includes `scripts/selfhost-build.sh`.
+It defaults to the working compiler. For example, run
+`scripts/selfhost-build.sh -o /tmp/kern-sum --sanitize=address examples/selfhost_ir/main.kern`.
 
 The native driver supports hosted `dev`, `format`, `apply-structured-edit`,
 `check`, `explain-ownership`, `show-layout`, `show-effects`, `show-reach`, `show-allocations`, `show-copies`,

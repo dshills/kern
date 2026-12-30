@@ -66,6 +66,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 
 | Command | Behavior |
 | --- | --- |
+| `help [COMMAND]` | Print native commands or command options without loading the project. Also accepts `-h` and `--help` alone or after a command. |
 | `version [--human]` | List the host and supported schema versions. `--version` prints the same single line as `version --human`. |
 | `check [FILE...]` | Check names, types, ownership, test declarations and declared budgets. Report project files and diagnostics. |
 | `dev [--stdio \| --once] [--check-only \| --build -o PATH] [--affected [--explain]] [FILE...]` | Watch a project, run one cycle or accept commands on stdin. |
@@ -960,10 +961,15 @@ the next step. Record its SHA-256 separately. A future checkout can start
 from that compiler on the same host platform.
 
 ```sh
-KERN_FRONT=/path/to/trusted/kern-self KERN_FRONT_SHA256="$TRUSTED_SHA256" scripts/selfhost-rebuild.sh
-export KERN_FRONT="$PWD/dist/bootstrap/kern-self"
-"$KERN_FRONT" test --opt=release selfhost/main.kern
+KERN_FRONT=/path/to/trusted/kern-self KERN_FRONT_SHA256="${TRUSTED_SHA256:?}" scripts/selfhost-rebuild.sh --keep-seed
+export PATH="$PWD/dist/bootstrap:$PATH"
+kern test --opt=release selfhost/main.kern
 ```
+
+Use `--keep-seed` once on a fresh checkout with a seed that supports
+`--trim-paths` and a filesystem supporting hard links. It saves the
+verified input and digest only after the build and tests pass. It refuses
+to replace an existing seed or digest. Omit the flag for a one-time build.
 
 Run [the recovery check](../scripts/selfhost-recovery.sh) to rehearse a
 clean rebuild in a temporary tree. It defaults to the current `kern-self`.
@@ -973,17 +979,21 @@ For an archived seed, provide the separately recorded digest.
 KERN_FRONT=/path/to/trusted/kern-self KERN_FRONT_SHA256="$TRUSTED_SHA256" scripts/selfhost-recovery.sh
 ```
 
-The check rejects a wrong digest, rebuilds and runs the compiler tests,
-then deliberately breaks the temporary source. The installed compiler in
-that tree must stay byte-identical and run the clock and filesystem
-example, the C round trip and the stack tests.
+The check rejects a missing or incorrect digest and an invalid initial
+build. It saves the verified seed, moves the checkout, removes the external
+copy and rebuilds again. A broken update must leave the installed compiler
+byte-identical. The moved checkout must run the build helper, the clock and
+filesystem example, the C round trip and the stack tests. A `dev --stdio`
+session also verifies test and application binary reuse.
 The default digest checks the copy only. It cannot establish trust in an
 unknown binary.
 
 The [rebuild script](../scripts/selfhost-rebuild.sh) copies the input
 compiler into a temporary directory and checks the supplied digest before
-executing it. With no environment overrides it starts from the local
-`kern-front`. It blocks `go` on `PATH` and records attempted invocations.
+executing it. With no environment overrides it uses the retained or
+packaged seed, checking `seed.sha256` on each rebuild. An incomplete
+pair stops the build. If both are absent, it uses the local `kern-front`.
+It blocks `go` on `PATH` and records attempted invocations.
 The seed emits LLVM and the script links stage 2 so older seeds still work.
 Stage 2 uses its own `build --emit-llvm=FILE` command to create stage 3.
 Stage 3 emits the same module once more. The LLVM from stages 2 and 3 must

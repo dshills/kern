@@ -17,7 +17,7 @@ done
 cp selfhost/{test_runner.c,PACKAGE.md} "$tree/selfhost/"
 ln -s ../examples/selfhost_parser/syntax "$tree/selfhost/syntax"
 cp runtime/hosted/src/*.[ch] "$tree/runtime/hosted/src/"
-cp scripts/selfhost-{rebuild,recovery,stage,package}.sh "$tree/scripts/"
+cp scripts/selfhost-{build,rebuild,recovery,stage,package}.sh "$tree/scripts/"
 cp tests/run/capability_stdlib.{kern,out} "$tree/tests/run/"
 cp tests/ffi/roundtrip.{kern,c,out} "$tree/tests/ffi/"
 cp LICENSE "$tree/"
