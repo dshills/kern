@@ -110,9 +110,9 @@ impl Function {
         o.push(41u8)
     }
 
-    func c_bridge(view self, id: usize, o: edit[str.String]) {
+    func c_bridge(view self, id: usize, o: edit[str.String], split: bool) {
         if self.Imported {
-            o.push_str("define internal ")
+            if split { o.push_str("define hidden ") } else { o.push_str("define internal ") }
         } else { o.push_str("define ") }
         self.bridge_signature(id, o, !self.Imported, false)
         o.push_str(" {\nentry:\n")

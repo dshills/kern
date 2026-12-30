@@ -1,0 +1,34 @@
+// Only persistent debug builds split the module. Normal builds and
+// release optimization keep the exact whole-program LLVM representation.
+module ir
+import "std/str"
+
+struct Partition { index: usize; count: usize }
+
+impl Partition {
+    func contains(view self, id: usize, entry: usize, foreign: bool) -> bool {
+        // Keep test dispatch and all duplicate C imports/exports together.
+        if id == entry || foreign { return self.index == 0usize }
+        return id % self.count == self.index
+    }
+}
+
+impl Program {
+    func llvm(view self, o: edit[str.String], stack_bytes: u64, trim_prefix: view[]u8) {
+        self.llvm_part(o, stack_bytes, trim_prefix, Partition { index: 0usize, count: 1usize })
+    }
+
+    func dev_units(view self, units: edit[Vec[str.String]], stack_bytes: u64, trim_prefix: view[]u8) {
+        // A separate object has a fixed clang startup cost. Bound both
+        // the number of processes and duplicated declarations and glue.
+        count := 1usize
+        if self.Funcs.len() >= 32usize { count = 2usize }
+        if self.Funcs.len() >= 128usize { count = 4usize }
+        if self.Funcs.len() >= 512usize { count = 8usize }
+        for i in 0usize..count {
+            text := str.String.new()
+            self.llvm_part(text, stack_bytes, trim_prefix, Partition { index: i, count: count })
+            units.push(text)
+        }
+    }
+}

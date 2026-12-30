@@ -80,7 +80,7 @@ impl Program {
                 o.push(10u8)
             }
         }
-        self.constant_tables(o, false)
+        self.constant_tables(o, false, Partition { index: 0usize, count: 1usize })
         id := 0usize
         while id < self.Funcs.len() {
             if !self.Funcs.get(id).Omitted { self.dump_function(self.Funcs.get(id), o) }

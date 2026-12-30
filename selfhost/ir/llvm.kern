@@ -287,9 +287,37 @@ impl Function {
         o.push(10u8)
     }
 
-    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool) {
+    func argument_count(view self, layouts: view[Vec[Layout]]) -> usize {
+        if self.ClosureType != Void { return layouts.get(self.ClosureType - Aggregate).Params.len() }
+        return self.params
+    }
+
+    // Definitions and declarations must agree even for borrowed returns
+    // and closures with a hidden environment parameter.
+    func function_header(view self, id: usize, o: edit[str.String], count: usize) {
+        if self.ReturnsAddress { o.push_str("ptr") } else { type_name(o, self.Result, true) }
+        ref(o, " @f.", id)
+        o.push(40u8)
+        if self.ClosureType != Void {
+            o.push_str("ptr %env")
+            if count != 0usize { o.push_str(", ") }
+        }
+        i := 0usize
+        while i < count {
+            if i != 0usize { o.push_str(", ") }
+            if self.Slots.as_view()[i].Borrowed {
+                ref(o, "ptr %s", i)
+            } else {
+                type_name(o, self.Slots.as_view()[i].ty, true)
+                ref(o, " %p", i)
+            }
+            i = i + 1usize
+        }
+    }
+
+    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool, split: bool) {
         if self.CName.len() != 0usize {
-            self.c_bridge(id, o)
+            self.c_bridge(id, o, split)
             if self.Imported { return }
         }
         i := 0usize
@@ -306,29 +334,9 @@ impl Function {
             o.push_str("\"\n")
             i = i + 1usize
         }
-        count := self.params
-        if self.ClosureType != Void {
-            count = layouts.get(self.ClosureType - Aggregate).Params.len()
-        }
-        o.push_str("define internal ")
-        if self.ReturnsAddress { o.push_str("ptr") } else { type_name(o, self.Result, true) }
-        ref(o, " @f.", id)
-        o.push(40u8)
-        if self.ClosureType != Void {
-            o.push_str("ptr %env")
-            if count != 0usize { o.push_str(", ") }
-        }
-        i = 0usize
-        while i < count {
-            if i != 0usize { o.push_str(", ") }
-            if self.Slots.as_view()[i].Borrowed {
-                ref(o, "ptr %s", i)
-            } else {
-                type_name(o, self.Slots.as_view()[i].ty, true)
-                ref(o, " %p", i)
-            }
-            i = i + 1usize
-        }
+        count := self.argument_count(layouts)
+        if split { o.push_str("define hidden ") } else { o.push_str("define internal ") }
+        self.function_header(id, o, count)
         o.push_str(") {\nentry:\n")
         if self.ClosureType != Void { self.unpack_environment(o, id, count) }
         i = 0usize
@@ -386,7 +394,7 @@ impl Function {
 impl Program {
     // The hosted runtime uses pointer identity for file names. Keep the
     // same constant in the line table and every trap in the file.
-    func tables(view self, o: edit[str.String], trim_prefix: view[]u8) {
+    func tables(view self, o: edit[str.String], trim_prefix: view[]u8, part: Partition) {
         i := 0usize
         for file in self.Files.as_view() {
             ref(o, "@file.", i)
@@ -396,7 +404,14 @@ impl Program {
             if len(trim_prefix) != 0usize && str.starts_with(file.path.as_view(), trim_prefix) {
                 start = len(trim_prefix)
             }
-            ref(o, " = private constant [", file.path.len() - start + 1usize)
+            if part.index != 0usize {
+                ref(o, " = external hidden constant [", file.path.len() - start + 1usize)
+                o.push_str(" x i8]\n")
+                i = i + 1usize
+                continue
+            }
+            if part.count > 1usize { o.push_str(" = hidden constant [") } else { o.push_str(" = private constant [") }
+            o.push_u64(u64(file.path.len() - start + 1usize))
             o.push_str(" x i8] c\"")
             escaped(o, file.path.as_view()[start:])
             o.push_str("\\00\"\n")
@@ -412,6 +427,7 @@ impl Program {
             o.push_str("]\n")
             i = i + 1usize
         }
+        if part.index != 0usize { return }
         ref(o, "@kern.files = private constant [", self.Files.len())
         o.push_str(" x { ptr, ptr, i64, i64 }] [")
         i = 0usize
@@ -427,7 +443,7 @@ impl Program {
         o.push_str("]\n")
     }
 
-    func llvm(view self, o: edit[str.String], stack_bytes: u64, trim_prefix: view[]u8) {
+    func llvm_part(view self, o: edit[str.String], stack_bytes: u64, trim_prefix: view[]u8, part: Partition) {
         o.push_str("@kern_rt_abi_3 = external constant i32\ndeclare void @kern_start(ptr)\ndeclare i32 @kern_run_main(ptr)\n")
         o.push_str("declare void @kern_set_args(i32, ptr)\ndeclare void @kern_set_file(ptr)\ndeclare void @kern_set_lines(ptr, i64)\n")
         o.push_str("declare void @kern_trap(i32, i64, i64, ptr) noreturn cold\ndeclare void @print_i64(i64)\ndeclare void @print_u64(i64)\n")
@@ -449,8 +465,8 @@ impl Program {
         o.push_str("declare float @llvm.sqrt.f32(float)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.trunc.f64(double)\n")
         bit_declarations(o)
         self.reduction_declarations(o)
-        self.tables(o, trim_prefix)
-        self.host_declarations(o)
+        self.tables(o, trim_prefix, part)
+        self.host_declarations(o, part)
         if stack_bytes != 0u64 { o.push_str("declare void @kern_set_stack_bytes(i64)\n") }
         // Borrows may cross calls and slice boundaries. When the program
         // has packed records, their fields can reach any borrowed slot.
@@ -470,19 +486,32 @@ impl Program {
         self.workers(o)
         sync_declarations(o)
         self.emit_equality(o)
-        self.constant_tables(o, true)
+        self.constant_tables(o, true, part)
         i := 0usize
         while i < self.Funcs.len() {
             if self.Funcs.get(i).Omitted { i = i + 1usize; continue }
+            if !part.contains(i, self.Entry, self.Funcs.get(i).CName.len() != 0usize) {
+                with fn := self.Funcs.get(i) {
+                    o.push_str("declare hidden ")
+                    fn.function_header(i, o, fn.argument_count(self.Layouts))
+                    o.push_str(")\n")
+                }
+                i = i + 1usize
+                continue
+            }
             if self.declare_import(i) {
                 o.push_str("declare ")
                 self.Funcs.get(i).bridge_signature(i, o, true, false)
                 o.push(10u8)
             }
-            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned)
+            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize)
             i = i + 1usize
         }
         isolated := self.Funcs.get(self.Entry).has_tests()
+        if part.index != 0usize {
+            if isolated { o.push_str("declare i64 @kern_test_input(i64)\n") }
+            return
+        }
         if isolated { self.Funcs.get(self.Entry).test_table(o) }
         o.push_str("define internal i32 @kern.entry() {\n")
         result := self.Funcs.get(self.Entry).Result

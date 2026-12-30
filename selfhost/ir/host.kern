@@ -314,7 +314,7 @@ impl Function {
 }
 
 impl Program {
-    func host_declarations(view self, o: edit[str.String]) {
+    func host_declarations(view self, o: edit[str.String], part: Partition) {
         for id in 1usize..Hosts {
             h := signature(id)
             o.push_str("declare ")
@@ -341,6 +341,7 @@ impl Program {
             o.push_str(")\n")
         }
         for id in 0usize..self.Funcs.len() {
+            if !part.contains(id, self.Entry, self.Funcs.get(id).CName.len() != 0usize) { continue }
             with fn := self.Funcs.get(id) {
                 for i in 0usize..fn.code.len() {
                     s := fn.code.as_view()[i]
