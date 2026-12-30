@@ -19,6 +19,7 @@ import (
 	"github.com/dshills/kern/compiler/backend/llvm"
 	"github.com/dshills/kern/compiler/check"
 	"github.com/dshills/kern/compiler/diag"
+	"github.com/dshills/kern/compiler/frontend"
 	"github.com/dshills/kern/compiler/ir"
 	"github.com/dshills/kern/compiler/lower"
 	"github.com/dshills/kern/compiler/opt"
@@ -150,13 +151,7 @@ func Available() bool {
 // errors; the error is a toolchain or backend failure.
 func Build(srcs []*source.File, out string, opts Options) ([]diag.Diagnostic, error) {
 	prog := resolve.ResolveFor(srcs, opts.Opt == "release")
-	if len(prog.Diags) > 0 {
-		return prog.Diags, nil
-	}
-	if ds := check.Check(prog); len(ds) > 0 {
-		return ds, nil
-	}
-	mod, ds := lower.Lower(prog)
+	mod, ds := frontend.Lower(prog, nil, lower.Options{})
 	if len(ds) > 0 {
 		return ds, nil
 	}

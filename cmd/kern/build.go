@@ -34,13 +34,20 @@ func buildCommand(args []string, stdout, stderr io.Writer) int {
 			rest = append(rest, a)
 		}
 	}
-	bo, named, _, err := parseRunArgs(rest)
+	bo, named, argsToProgram, err := parseRunArgs(rest)
 	if err != nil {
 		return fail(stdout, "CLI_INVALID_FLAGS", "%v", err)
 	}
 	pr, ok := load(named, stdout)
 	if !ok {
 		return 2
+	}
+	cfg, err := bo.buildTarget(opts.Triple, pr.Manifest, argsToProgram)
+	if err != nil {
+		return fail(stdout, "CLI_INVALID_FLAGS", "%v", err)
+	}
+	if cfg.Library() {
+		return fail(stdout, "CLI_INVALID_FLAGS", "wasm64 requires the library backend")
 	}
 	bo.applyManifest(pr.Manifest)
 	if bo.TestHooks && bo.Opt == "release" {

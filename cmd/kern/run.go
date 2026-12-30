@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dshills/kern/compiler/check"
 	"github.com/dshills/kern/compiler/diag"
+	"github.com/dshills/kern/compiler/frontend"
 	"github.com/dshills/kern/compiler/interp"
 	"github.com/dshills/kern/compiler/ir"
 	"github.com/dshills/kern/compiler/lower"
@@ -123,15 +123,9 @@ func buildWith(srcs []*source.File, optLevel string, o opt.Options) (*ir.Module,
 // unproven-reasons classification).
 func buildProg(srcs []*source.File, optLevel string, o opt.Options) (*resolve.Program, *ir.Module, []diag.Diagnostic, error) {
 	prog := resolve.ResolveFor(srcs, optLevel == "release")
-	if len(prog.Diags) > 0 {
-		return nil, nil, prog.Diags, nil
-	}
-	if ds := check.Check(prog); len(ds) > 0 {
-		return nil, nil, ds, nil
-	}
-	mod, ds := lower.Lower(prog)
+	mod, ds := frontend.Lower(prog, nil, lower.Options{})
 	if len(ds) > 0 {
-		return nil, nil, nil, &InternalError{Err: fmt.Errorf("%s", ds[0].Message)}
+		return nil, nil, ds, nil
 	}
 	if err := opt.Run(mod, o); err != nil {
 		return nil, nil, nil, &InternalError{Err: fmt.Errorf("IR validation after %v", err)}

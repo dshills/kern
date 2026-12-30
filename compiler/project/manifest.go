@@ -187,8 +187,8 @@ func ParseManifest(path string, b []byte) (*Manifest, []diag.Diagnostic) {
 	if m.Env, ds = str("env"); ds != nil {
 		return nil, ds
 	}
-	if m.Env != nil && *m.Env != "hosted" && *m.Env != "freestanding" {
-		return nil, invalid("%s: field %q must be \"hosted\" or \"freestanding\"", ManifestName, "env")
+	if m.Env != nil && *m.Env != "hosted" && *m.Env != "freestanding" && *m.Env != "wasm" {
+		return nil, invalid("%s: field %q must be \"hosted\", \"freestanding\" or \"wasm\"", ManifestName, "env")
 	}
 	if m.Target, ds = str("target"); ds != nil {
 		return nil, ds
