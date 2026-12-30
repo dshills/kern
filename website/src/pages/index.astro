@@ -3,7 +3,21 @@ import Shell from "../Shell.astro";
 import Icon from "../Icon.astro";
 import Playground from "../Playground.astro";
 const repo = "https://github.com/dshills/kern";
+const highlights = [
+  { chart: "edit", label: "Edit check", value: "11.66", detail: "20,304 lines · Ryzen 7" },
+  { chart: "compile", label: "Debug build", value: "241.1", detail: "1st of 6 · M1 Pro" },
+  { chart: "compile", label: "Release build", value: "778", detail: "2nd of 6 · M1 Pro" },
+  { chart: "runtime", label: "Runtime leads", value: "5", detail: "Workloads · M1 Pro" },
+];
 const data = [
+  {
+    id: "compile",
+    label: "Compile times",
+    title: "20,304 lines in 241.1 ms.",
+    body: "On an M1 Pro, Kern led debug builds and placed second to Go for release builds. All six implementations produced the same checksum. Each chart uses its own scale and shows the median of three clean builds.",
+    source: "m1-pro-2026-12-29/COMPILE_SPEED.md",
+    alt: "Kern built in 241.1 ms for debug and 778 ms for release. Go led release at 630.2 ms.",
+  },
   {
     id: "edit",
     label: "Edit speed",
@@ -11,14 +25,6 @@ const data = [
     body: "Kern kept the compiler open between changes to one function in a 20,304-line program. A fresh process took 35.89 ms. These are medians of 16 paired edits on a Ryzen 7 9800X3D running Linux.",
     source: "dev.md#original-agent-requests",
     alt: "Fresh CLI 35.89 ms, persistent session 11.66 ms.",
-  },
-  {
-    id: "compile",
-    label: "Compile times",
-    title: "A debug build in 241 ms.",
-    body: "On an M1 Pro, Kern led debug builds and Go led release builds across six implementations of one generated program. The two charts use different scales. Each shows the median of three builds.",
-    source: "m1-pro-2026-12-29/COMPILE_SPEED.md",
-    alt: "Kern built in 241.1 ms for debug and 778 ms for release. Go led release at 630.2 ms.",
   },
   {
     id: "runtime",
@@ -76,9 +82,8 @@ const examples = [
           <span>Agent-ready.</span>
         </h1>
         <p class="lead">
-          Kern is a systems language designed for fast iteration with AI coding
-          agents. Explicit ownership, predictable cleanup, and no garbage
-          collector.
+          Kern is built for fast iteration with AI coding agents.
+          Explicit ownership. No garbage collector.
         </p>
         <div class="actions">
           <a class="btn primary" href="/docs/getting-started/">
@@ -100,13 +105,27 @@ const examples = [
         </a>
       </div>
     </div>
+    <div class="highlights">
+      <div class="wrap scores">
+        <a class="compare" href="#benchmarks" data-chart="compile">
+          <strong>Benchmarks <Icon name="arrow" /></strong>
+          <span>Kern vs C, C++, Rust, Go and Blood</span>
+        </a>
+        {highlights.map(({ chart, label, value, detail }) => (
+          <a class="score" href="#benchmarks" data-chart={chart}>
+            <span>{label}</span>
+            <strong>{value} <small>{chart === "runtime" ? "of 13" : "ms"}</small></strong>
+            <span>{detail}</span>
+          </a>
+        ))}
+      </div>
+    </div>
   </section>
-  <Playground />
   <section id="benchmarks" class="band">
     <div class="wrap split">
       <div>
         <p class="eyebrow">Benchmarks</p>
-        <h2>Measure the loop.</h2>
+        <h2>How Kern compares.</h2>
         <div class="switches" aria-label="Benchmark" role="group">
           {data.map((item, i) => (
             <button data-bench={item.id} aria-pressed={i === 0}>
@@ -145,6 +164,7 @@ const examples = [
       </div>
     </div>
   </section>
+  <Playground />
   <section class="wrap block" id="examples">
     <p class="eyebrow">Examples</p>
     <h2>Built with Kern.</h2>
@@ -213,11 +233,14 @@ const examples = [
   if (!reduced.matches && !savingData) play();
   const buttons = document.querySelectorAll<HTMLButtonElement>("[data-bench]");
   const results = document.querySelectorAll<HTMLElement>("[data-result]");
+  function showChart(id: string) {
+    for (const button of buttons)
+      button.setAttribute("aria-pressed", String(button.dataset.bench === id));
+    for (const result of results)
+      result.hidden = result.dataset.result !== id;
+  }
   for (const button of buttons)
-    button.onclick = () => {
-      for (const el of buttons)
-        el.setAttribute("aria-pressed", String(el === button));
-      for (const result of results)
-        result.hidden = result.dataset.result !== button.dataset.bench;
-    };
+    button.onclick = () => showChart(button.dataset.bench!);
+  for (const link of document.querySelectorAll<HTMLAnchorElement>("[data-chart]"))
+    link.onclick = () => showChart(link.dataset.chart!);
 </script>
