@@ -114,8 +114,9 @@ impl Typing {
                 f.error(n, "NAME_PRIVATE", name, errors)
                 return zero[Selection]()
             }
-            if self.symbols.as_view()[key].packed_record && !self.inside_unsafe {
-                f.error(n, "UNSAFE_OP_OUTSIDE_UNSAFE", "packed field access requires unsafe", errors)
+            if self.symbols.as_view()[key].packed_record {
+                self.record_unsafe(n, false)
+                if !self.inside_unsafe { f.error(n, "UNSAFE_OP_OUTSIDE_UNSAFE", "packed field access requires unsafe", errors) }
             }
         }
         if static_call || field == self.members.len() {
@@ -208,6 +209,7 @@ impl Typing {
                 f.error(n, "TYPE_INFER_FAILED", "generic function value needs type arguments and cannot require capabilities", errors)
                 return 0usize
             }
+            if sym.foreign { self.record_unsafe(n, false) }
             if sym.unsafe_op || (sym.foreign && !self.inside_unsafe) {
                 f.error(n, "UNSAFE_OP_OUTSIDE_UNSAFE", "unsafe operation cannot be a function value", errors)
                 return 0usize

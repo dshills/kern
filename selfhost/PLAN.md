@@ -57,6 +57,7 @@ An explicit `--std DIR` overrides the library directory.
 compiler="$PWD/dist/bootstrap/kern-self"
 "$compiler" check selfhost/main.kern
 "$compiler" show-effects examples/selfhost_ir/main.kern
+"$compiler" show-reach --opt=release --root=gate.checksum examples/gate/gate.kern
 "$compiler" show-bounds-checks examples/selfhost_slices/main.kern
 "$compiler" build --opt=release -o dist/bootstrap/kawk examples/kawk/kawk.kern
 printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2 }'
@@ -73,6 +74,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `explain-ownership [--line=N] [FILE...]` | Inspect declarations on a line or in a requested byte span. Report ownership, accesses, cleanup and contracts. |
 | `show-layout [--target=TRIPLE] [FILE...]` | List concrete struct and union sizes, alignments, field offsets and sizes. |
 | `show-effects [--target=TRIPLE] [FILE...]` | Report allocation, traps, spawning, unsafe operations and confidence for each function. Works without a main function. |
+| `show-reach --root=NAME... [--opt=LEVEL] [FILE...]` | List the declarations and source costs reachable from each live root. Requires schema 0.6. |
 | `show-allocations [FILE...]` | Locate constructors and calls that can allocate. Show the payload size when known. |
 | `show-copies [--target=TRIPLE] [FILE...]` | Report aggregate loads and explicit deep copies with type, byte size and heap flag. |
 | `show-bounds-checks [FILE...]` | Locate bounds, overflow, generation and disjointness checks. Explain proofs and remaining bounds checks. |
@@ -155,7 +157,7 @@ branches and cleanup locations on paths with early returns.
 
 ### Inspecting effects
 
-All five `show-*` commands write schema 0.6 JSON by default. A command-line or
+All six `show-*` commands write schema 0.6 JSON by default. A command-line or
 request target overrides the manifest's `target` field, which defaults
 to the host. An explicit `--target=TRIPLE` and request target must agree.
 Setting a label does not enable cross-compilation. Inspection excludes test files
@@ -172,6 +174,30 @@ For inspection, the compiler lowers the prelude implementations of `Vec`
 and `Box` and preserves source checks before execution-only loop changes.
 Use debug mode to compare full function lists. The release inliners can
 remove different functions.
+
+### Inspecting reachable costs
+
+Run `kern-self show-reach --opt=release --root=gate.checksum examples/gate/gate.kern`.
+The report follows `gate.checksum` into `gate.fold`, locating the allocation at
+`sums.push(s)` and the runtime bounds check at `xs[idx[i]]`. Each class counts
+a source location once, including when multiple specializations reach it.
+
+Repeat `--root=NAME` for more roots. The separate `--root DIR` option locates
+the compiler installation. A schema 0.6 request can supply a `roots` array.
+Request roots come first, followed by command-line roots, including duplicates.
+A root must have a body outside the standard library and test files, and be
+reachable from `main` or a C export. Any invalid roots produce diagnostics
+in request order and no partial result.
+
+The [call graph](ir/reach.kern) follows direct calls, implicit cleanup,
+function references and compatible callbacks before inlining. The
+[report](resolve/reach.kern) retains unsafe operations and foreign and
+indirect calls from that program. It counts allocations, copies and remaining
+bounds checks from the same optimized inventories as the other inspection
+commands. The [tests](../tests/selfhost_reach_test.go) compare membership
+and source obligations with Go, then check those three inventories against
+Kern at each optimization level. Different proofs and inlining decisions
+can change the reported sites. Use the Go driver for `kern gate`.
 
 ### Inspecting layouts
 
@@ -217,14 +243,14 @@ Run `kern-self version` to read `result.schema_versions`. A native
 development build reports `devel` and leaves `go` and `commit` empty.
 It does not embed a Go runtime or the revision of the bootstrap compiler.
 
-In JSON mode, `check`, `explain-ownership`, the five `show-*` commands, `emit-ir`, `emit-asm`,
+In JSON mode, `check`, `explain-ownership`, the six `show-*` commands, `emit-ir`, `emit-asm`,
 `format` and `apply-structured-edit`
 share a [request reader](resolve/edit_request.kern). With no filenames on
 the command line, pipe one JSON document and close the input stream.
 Named files take precedence over stdin. At a terminal or with empty input,
 the compiler uses the manifest entry. A request can also omit `files` to
-select that entry. With `--human`, `check` and the `show-*` commands take files
-from the command line or manifest.
+select that entry. With `--human`, `check` and the other inspection commands take
+files from the command line or manifest. `show-reach` always uses JSON.
 
 ```sh
 dist/bootstrap/kern-self version
@@ -1272,7 +1298,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · in progress | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. Compare the remaining control-flow and ownership cases. | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, five `show-*` commands, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 

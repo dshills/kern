@@ -6,6 +6,7 @@ import "std/io"
 import "std/str"
 
 struct MachineRequest nocopy {
+    roots: Vec[str.String]
     version: str.String; command: str.String; target: str.String
     present: bool; ops: Vec[EditOp]
 }
@@ -138,11 +139,15 @@ func decode_request(v: view[json.Value], req: edit[MachineRequest], cfg: edit[Dr
                         _ => return false
                     }
                 } else if field.key.equals("roots") {
+                    req.roots.clear()
                     match field.value {
                         Null => {}
                         Array(items) => {
                             for item in items.as_view() {
-                                match item { Text(s) => {}; _ => return false }
+                                match item {
+                                    Text(s) => { if cfg.emit == SHOW_REACH { req.roots.push(str.String.from(s.as_view())) } }
+                                    _ => return false
+                                }
                             }
                         }
                         _ => return false
@@ -193,17 +198,17 @@ func read_request_span(v: view[json.Value], request: edit[OwnershipRequest]) -> 
 }
 
 func new_request() -> MachineRequest {
-    return MachineRequest { version: str.String.new(), command: str.String.new(), target: str.String.new(),
+    return MachineRequest { roots: Vec[str.String].new(), version: str.String.new(), command: str.String.new(), target: str.String.new(),
         present: false, ops: Vec[EditOp].new() }
 }
 
 // A named entry always wins. Never block a terminal waiting for a JSON
 // document when a project can be loaded from its manifest instead.
 func read_request(cfg: edit[Driver], cwd: view[]u8, command: view[]u8, req: edit[MachineRequest]) -> Result[i32, io.IoErr] {
-    if cfg.files.len() != 0usize || io.is_terminal(io.Stream.Stdin) { return Ok(0i32) }
+    if cfg.files.len() != 0usize || io.is_terminal(io.Stream.Stdin) { return finish_request(cfg, req) }
     input := io.read_stdin()?
     bounds := str.trim(input.as_view())
-    if bounds.lo == bounds.hi { return Ok(0i32) }
+    if bounds.lo == bounds.hi { return finish_request(cfg, req) }
     valid := false
     match json.parse(input.as_view()) {
         Ok(v) => valid = decode_request(v, req, cfg, cwd)
@@ -218,6 +223,21 @@ func read_request(cfg: edit[Driver], cwd: view[]u8, command: view[]u8, req: edit
         return problem(cfg, "", "API_UNKNOWN_COMMAND", "request command does not match command line", 2i32)
     }
     if !supported { return problem(cfg, "", "API_UNSUPPORTED_SCHEMA", "unsupported schema version", 2i32) }
+    return finish_request(cfg, req)
+}
+
+func finish_request(cfg: edit[Driver], req: edit[MachineRequest]) -> Result[i32, io.IoErr] {
+    if cfg.emit == SHOW_REACH {
+        if !cfg.wire.equals("0.6") { return problem(cfg, "", "API_UNKNOWN_COMMAND", "show-reach is a command of schema_version 0.6", 2i32) }
+        // Keep request order, then append repeated command-line roots.
+        if req.roots.len() != 0usize {
+            for name in cfg.reach_roots.as_view() { req.roots.push(str.String.from(name.as_view())) }
+            cfg.reach_roots = take(req.roots)
+        }
+        if cfg.reach_roots.len() == 0usize {
+            return problem(cfg, "", "API_MALFORMED_REQUEST", "show-reach needs at least one root (`roots` in the request, or --root=NAME)", 2i32)
+        }
+    }
     if cfg.target.len() == 0usize {
         cfg.target = replace(req.target, str.String.new())
     } else if req.target.len() != 0usize && !cfg.target.equals(req.target.as_view()) {

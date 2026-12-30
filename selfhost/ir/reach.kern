@@ -1,0 +1,87 @@
+// A reach includes references and possible indirect callees. Neither is
+// an unconditional effect of creating a function value, so these edges
+// belong only to this graph. Snapshot it before inlining removes bodies.
+module ir
+
+struct ReachGraph nocopy {
+    Edges: Vec[Vec[usize]]
+    Calls: Vec[CostSite]
+}
+
+impl ReachGraph {
+    func members(view self, seeds: view[]usize) -> Vec[bool] {
+        seen := Vec[bool].new()
+        seen.resize(self.Edges.len(), false)
+        queue := Vec[usize].new()
+        for seed in seeds {
+            with bit := seen.at(seed) { bit = true }
+            queue.push(seed)
+        }
+        i := 0usize
+        while i < queue.len() {
+            caller := queue.as_view()[i]
+            for target in self.Edges.get(caller).as_view() {
+                with bit := seen.at(target) {
+                    if !bit { bit = true; queue.push(target) }
+                }
+            }
+            i = i + 1usize
+        }
+        return seen
+    }
+}
+
+// Use a separate node for each source signature. All creations are
+// candidates, including ones outside the root's own call tree.
+impl Program {
+    func reach_graph(view self, signatures: view[]usize, libraries: view[]bool) -> ReachGraph {
+        effects := self.effect_graph()
+        effects.propagate()
+        graph := ReachGraph { Edges: Vec[Vec[usize]].new(), Calls: Vec[CostSite].new() }
+        offset := effects.callers.len()
+        for i in 0usize..(offset + len(signatures)) { graph.Edges.push(Vec[usize].new()) }
+        for target in 0usize..offset {
+            for caller in effects.callers.get(target).as_view() { graph.Edges.at(caller).push(target) }
+        }
+        library := Vec[bool].new()
+        for fn in self.Funcs.as_view() { library.push(libraries[fn.File]) }
+        for i in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.get(i) {
+                for j in 0usize..fn.code.len() {
+                    s := fn.code.as_view()[j]
+                    if s.op == FunctionRef || s.op == MakeClosure {
+                        graph.Edges.at(i).push(s.x)
+                        graph.Edges.at(offset + signatures[s.ty - Aggregate]).push(s.x)
+                        continue
+                    }
+                    callback := 0usize
+                    reason := 0usize
+                    if indirect_call(s.op) || (s.op == BoxBuild && s.z != BoxTry) {
+                        callback = s.x
+                        reason = UnknownCall
+                    } else if s.op == PtrInit {
+                        callback = s.y
+                        reason = UnknownCall
+                    } else if s.op == Spawn {
+                        callback = fn.Args.as_view()[s.y]
+                    } else if (s.op == Call || s.op == CallAddr) && library.as_view()[s.x] {
+                        reason = effects.bits.as_view()[s.x] & (Foreign | UnknownCall)
+                    }
+                    if callback != 0usize {
+                        key := signatures[fn.step_type(callback) - Aggregate]
+                        graph.Edges.at(i).push(offset + key)
+                    }
+                    if reason != 0usize && !libraries[fn.File] {
+                        site := zero[CostSite]()
+                        site.File = fn.File
+                        site.At = s.at
+                        site.Kind = Foreign
+                        if (reason & UnknownCall) != 0usize { site.Kind = UnknownCall }
+                        graph.Calls.push(site)
+                    }
+                }
+            }
+        }
+        return graph
+    }
+}

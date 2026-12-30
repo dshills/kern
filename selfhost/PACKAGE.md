@@ -29,13 +29,15 @@ byte-packing trials. Add `--capture` to keep minimized failures under
 that supports hard links. Both compilers read these saved inputs.
 
 For an editor or agent, `kern version` lists supported response schemas.
-With no filenames on the command line, `check`, `explain-ownership`, `show-layout`, `show-effects`,
+With no filenames on the command line, `check`, `explain-ownership`, `show-layout`, `show-effects`, `show-reach`,
 `show-allocations`, `show-copies`, `show-bounds-checks`, `format` and
 `apply-structured-edit` accept one JSON request on standard input.
-For example, run this in the extracted directory.
+For `show-reach`, use schema 0.6 and supply `roots` or repeat `--root=NAME`.
+For example, run these commands in the extracted directory.
 
 ```sh
 printf '%s\n' '{"schema_version":"0.6","command":"check","files":["examples/testing/app.kern"]}' | kern check
+kern show-reach --root=app.main examples/testing/app.kern
 ```
 
 The kit reports version `devel`. Its JSON `commit` and `go` fields are
@@ -68,7 +70,7 @@ working directory out of compiler trap locations. To make a new kit from
 the working compiler and sources, run `scripts/selfhost-package.sh`.
 
 The native driver supports hosted `dev`, `format`, `apply-structured-edit`,
-`check`, `explain-ownership`, `show-layout`, `show-effects`, `show-allocations`, `show-copies`,
+`check`, `explain-ownership`, `show-layout`, `show-effects`, `show-reach`, `show-allocations`, `show-copies`,
 `show-bounds-checks`, `build`, `run` and `test`.
 The Go toolchain still provides additional commands, guided
 fuzzing, deterministic scheduling, the interpreter and freestanding targets. This kit is a development

@@ -8,7 +8,7 @@ compares the two binaries and runs the compiler's own tests before
 installing `dist/bootstrap/kern-self`.
 
 The Go implementation remains the reference. Use it for the interpreter,
-`gate`, `show-reach`, LSP, deterministic scheduling, coverage-guided
+`gate`, LSP, deterministic scheduling, coverage-guided
 search, freestanding images and Wasm. The Kern-built driver compiles
 hosted programs with Clang, even for `run`. Both drivers support
 [development sessions](dev.md), property tests, diagnostics and
@@ -127,8 +127,13 @@ small sum program can trigger.
 "$compiler" resolve --bindings selfhost/main.kern | grep 'main.kern:.* ParseFile ->'
 "$compiler" types --show-types selfhost/main.kern | grep 'main.kern:.* ParseFile :'
 "$compiler" show-effects examples/selfhost_ir/main.kern
+"$compiler" show-reach --opt=release --root=gate.checksum examples/gate/gate.kern
 "$compiler" explain-ownership --line=13 examples/selfhost_ir/main.kern
 ```
+
+The [reach query](../selfhost/PLAN.md#inspecting-reachable-costs) follows
+`gate.checksum` into `gate.fold` and points to the exact expressions that
+allocate or still need a bounds check. Repeat `--root=NAME` to compare paths.
 
 The [ownership query](../selfhost/PLAN.md#inspecting-ownership) shows
 what a line declares, where each value is borrowed or consumed, and

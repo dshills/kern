@@ -104,6 +104,7 @@ func report_analysis(cfg: view[Driver], rows: view[]u8) -> Result[i32, io.IoErr]
         o.push(44u8)
     }
     if cfg.emit == SHOW_LAYOUT { o.push_str("\"types\":[") }
+    if cfg.emit == SHOW_REACH { o.push_str("\"roots\":[") }
     if cfg.emit == EXPLAIN_OWNERSHIP { o.push_str("\"places\":[") }
     if cfg.emit == SHOW_EFFECTS { o.push_str("\"functions\":[") }
     if cfg.emit == SHOW_COPIES { o.push_str("\"copies\":[") }

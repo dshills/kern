@@ -133,10 +133,11 @@ impl Typing {
                 fn = self.expr(f, callee, 0usize, errors)
             }
         }
-        if !self.inside_unsafe {
+        if !self.inside_unsafe || self.reach_file != 0usize {
             owner := self.call_modes.as_view()[self.offset + n].owner
             if sym.foreign || sym.unsafe_op || self.unsafe_method(owner, f.ast.spelling(name)) {
-                f.error(n, "UNSAFE_OP_OUTSIDE_UNSAFE", "operation requires an unsafe block", errors)
+                self.record_unsafe(n, sym.foreign)
+                if !self.inside_unsafe { f.error(n, "UNSAFE_OP_OUTSIDE_UNSAFE", "operation requires an unsafe block", errors) }
             }
         }
         sig := self.shape(fn)

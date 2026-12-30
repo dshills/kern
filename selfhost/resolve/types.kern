@@ -113,6 +113,7 @@ struct Typing nocopy {
     releases: Vec[ReleaseTarget]
     providers: Vec[usize]
     cap_uses: Vec[CapUse]
+    reach_file: usize; unsafe_uses: Vec[UnsafeUse]
     inside_unsafe: bool
     has_unsafe: bool
     has_packed: bool
@@ -145,7 +146,7 @@ struct Typing nocopy {
 }
 
 func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> Typing {
-    c := Typing {
+    c := Typing { reach_file: 0usize, unsafe_uses: Vec[UnsafeUse].new(),
         callback_exits: Vec[ScopedLoan].new(),
         cap_uses: Vec[CapUse].new(), releases: Vec[ReleaseTarget].new(), providers: Vec[usize].new(), core: zero[SpawnTypes](), has_packed: false, collecting: true, has_unsafe: false, inside_unsafe: false, obligations: Vec[MarkerCheck].new(),
         bounds: Vec[Bound].new(), impls: Vec[Implementation].new(), context: 0usize, return_type: UNIT,
@@ -335,7 +336,9 @@ func check_with_units(g: view[Graph], idx: view[Index], show: bool, emit: usize,
         calls := c.calls
         instances := c.instances
         first_error := errors.len()
+        if emit == SHOW_REACH && !f.standard { c.reach_file = i }
         c.bodies(f, f.ast.declarations(), errors)
+        c.reach_file = 0usize
         for j in first_error..errors.len() {
             with d := errors.items.at(j) {
                 if d.code.equals("ATOMIC_INVALID_ORDERING") && idx.shadows_order(f, i, d) { d.fix = None }

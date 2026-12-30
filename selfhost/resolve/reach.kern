@@ -1,0 +1,323 @@
+// Reachability belongs to the original program. Index source declarations
+// separately from lowered instances so a root survives release inlining
+// and an uninstantiated generic can be diagnosed as dead.
+module resolve
+import "syntax"
+import "ir"
+import "std/str"
+import "std/json"
+
+struct UnsafeUse { file: usize; node: usize; foreign: bool }
+struct ReachDecl nocopy {
+    name: str.String; file: usize; body: bool; instances: Vec[usize]
+}
+struct ReachFrame { decl: usize; at: ir.Span }
+struct ReachIndex nocopy {
+    decls: Vec[ReachDecl]; scopes: Vec[usize]; frames: Vec[ReachFrame]
+}
+
+impl Typing {
+    func record_unsafe(edit self, node: usize, foreign: bool) {
+        if self.reach_file != 0usize {
+            self.unsafe_uses.push(UnsafeUse { file: self.reach_file, node: node, foreign: foreign })
+        }
+    }
+
+    // Compare interned parameter lists (including conventions) and result
+    // types. Ignore only the outer distinction between func and closure.
+    func reach_signatures(view self, ctx: view[Lowering], count: usize) -> Vec[usize] {
+        signatures := Vec[usize].new()
+        signatures.resize(count, 0usize)
+        known := Vec[usize].new()
+        for id in 0usize..ctx.types.len() {
+            layout := ctx.types.as_view()[id]
+            if layout < ir.Aggregate { continue }
+            t := self.shape(id)
+            if t.tag != FUNCTION { continue }
+            key := known.len()
+            for i in 0usize..known.len() {
+                other := self.shape(known.as_view()[i])
+                if t.a == other.a && t.b == other.b { key = i; break }
+            }
+            if key == known.len() { known.push(id) }
+            with slot := signatures.at(layout - ir.Aggregate) { slot = key }
+        }
+        return signatures
+    }
+
+    func reach_declaration(view self, f: view[Unit], file: usize, n: usize, owner: usize, index: edit[ReachIndex]) {
+        name := str.String.new()
+        if owner == 0usize { name.push_str(f.ast.module_name()) } else if self.shape(owner).tag == NAMED { self.type_label(self.shape(owner).key, name) } else { self.describe(owner, name) }
+        name.push(46u8)
+        dtor := f.ast.kind(n) == syntax.N_DESTRUCTOR
+        if dtor { name.push_str("destructor") } else { name.push_str(f.ast.spelling(n)) }
+        with slot := index.scopes.at(self.offset + n) { slot = index.decls.len() + 1usize }
+        index.decls.push(ReachDecl { name: name, file: file, body: dtor || f.ast.child(n, 5usize) != 0usize, instances: Vec[usize].new() })
+    }
+
+    func reach_index(edit self, g: view[Graph], ctx: view[Lowering]) -> ReachIndex {
+        index := ReachIndex { decls: Vec[ReachDecl].new(), scopes: Vec[usize].new(), frames: Vec[ReachFrame].new() }
+        index.scopes.resize(ctx.templates.len(), 0usize)
+        for file in 0usize..g.files.len() {
+            self.offset = self.offsets.as_view()[file]
+            with f := g.files.get(file) {
+                list := f.ast.declarations()
+                for i in 0usize..f.ast.child_count(list) {
+                    n := f.ast.child(list, i)
+                    if f.ast.kind(n) == syntax.N_FUNC {
+                        self.reach_declaration(f, file, n, 0usize, index)
+                    } else if f.ast.kind(n) == syntax.N_IMPL {
+                        ty := self.fact(n)
+                        methods := f.ast.child(n, 3usize)
+                        for j in 0usize..f.ast.child_count(methods) {
+                            self.reach_declaration(f, file, f.ast.child(methods, j), ty, index)
+                        }
+                        dtor := f.ast.child(n, 4usize)
+                        if dtor != 0usize { self.reach_declaration(f, file, dtor, ty, index) }
+                    }
+                }
+            }
+        }
+        for i in 0usize..ctx.work.len() {
+            item := ctx.work.as_view()[i]
+            def := ctx.templates.as_view()[item.scope]
+            frame := zero[ReachFrame]()
+            with f := g.files.get(def.file) {
+                if !f.standard {
+                    frame.at = ir_span(f, def.node)
+                    frame.decl = index.scopes.as_view()[item.scope]
+                    if f.ast.kind(def.node) == syntax.N_CLOSURE {
+                        // The literal belongs to its enclosing declaration,
+                        // but reaching it alone only covers the literal.
+                        frame.decl = index.frames.as_view()[item.parent - 1usize].decl
+                    } else if frame.decl != 0usize {
+                        with d := index.decls.at(frame.decl - 1usize) {
+                            if d.body { d.instances.push(i) } else { frame.decl = 0usize }
+                        }
+                    }
+                }
+            }
+            index.frames.push(frame)
+        }
+        return index
+    }
+}
+
+impl ReachIndex {
+    func root(view self, g: view[Graph], name: view[]u8, live: view[]bool, reason: edit[str.String]) -> usize {
+        found := 0usize
+        library := false
+        for i in 0usize..self.decls.len() {
+            with d := self.decls.get(i) {
+                if !d.name.equals(name) { continue }
+                if g.files.get(d.file).standard { library = true; continue }
+                if found != 0usize { reason.push_str("more than one declaration has that name"); return 0usize }
+                found = i + 1usize
+            }
+        }
+        if found == 0usize {
+            if library { reason.push_str("it is a function of the standard library") } else { reason.push_str("no function has that name") }
+            return 0usize
+        }
+        with d := self.decls.get(found - 1usize) {
+            if !d.body { reason.push_str("its declaration has no body"); return 0usize }
+            if str.ends_with(g.files.get(d.file).path.as_view(), "_test.kern") {
+                reason.push_str("it is declared in a test file")
+                return 0usize
+            }
+            for id in d.instances.as_view() { if live[id] { return found } }
+        }
+        reason.push_str("it is not live: nothing the program runs reaches it")
+        return 0usize
+    }
+
+    func roots(view self, g: view[Graph], live: view[]bool, errors: edit[Diagnostics]) -> Vec[usize] {
+        roots := Vec[usize].new()
+        for i in 0usize..g.reach_roots.len() {
+            reason := str.String.new()
+            id := self.root(g, g.reach_roots.get(i).as_view(), live, reason)
+            if id == 0usize {
+                msg := str.String.from("`")
+                msg.push_str(g.reach_roots.get(i).as_view())
+                msg.push_str("` is not a root: ")
+                msg.push_str(reason.as_view())
+                errors.add(g.files.get(1usize).path.as_view(), 0usize, 0usize, "GATE_ROOT_INVALID", msg.as_view())
+            } else { roots.push(id - 1usize) }
+        }
+        return roots
+    }
+}
+
+// The first three classes are the optimized inspection inventories. The
+// other three are source obligations, even if their call was inlined.
+const UnsafeSites: usize = 4usize
+const ForeignSites: usize = 5usize
+const IndirectSites: usize = 6usize
+
+func reach_class(kind: usize, o: edit[str.String]) {
+    if kind == ir.AllocationSites { o.push_str("\"allocations\"") }
+    if kind == ir.BoundsSites { o.push_str("\"bounds_checks\"") }
+    if kind == ir.CopySites { o.push_str("\"copies\"") }
+    if kind == UnsafeSites { o.push_str("\"unsafe_ops\"") }
+    if kind == ForeignSites { o.push_str("\"foreign_calls\"") }
+    if kind == IndirectSites { o.push_str("\"indirect_calls\"") }
+}
+
+func reach_facts(g: view[Graph], idx: view[Index], c: view[Typing], graph: view[ir.ReachGraph], program: view[ir.Program], libraries: view[]bool, paths: view[Vec[str.String]]) -> Vec[Vec[ir.CostSite]] {
+    groups := Vec[Vec[ir.CostSite]].new()
+    groups.push(Vec[ir.CostSite].new())
+    for kind in ir.AllocationSites..(ir.CopySites + 1usize) {
+        rows := inspection_sites(g, idx, program, libraries, kind, paths)
+        if kind == ir.BoundsSites {
+            keep := 0usize
+            for i in 0usize..rows.len() {
+                r := rows.as_view()[i]
+                if r.Kind == ir.BoundsCheck && !r.Proof.Proven {
+                    with dst := rows.at(keep) { dst = r }
+                    keep = keep + 1usize
+                }
+            }
+            rows.resize(keep, zero[ir.CostSite]())
+        }
+        groups.push(rows)
+    }
+    for kind in UnsafeSites..(IndirectSites + 1usize) { groups.push(Vec[ir.CostSite].new()) }
+    for use in c.unsafe_uses.as_view() {
+        r := zero[ir.CostSite]()
+        r.File = use.file - 1usize
+        r.At = ir_span(g.files.get(use.file), use.node)
+        if use.foreign { groups.at(ForeignSites).push(r) } else { groups.at(UnsafeSites).push(r) }
+    }
+    for call in graph.Calls.as_view() {
+        if call.Kind == ir.Foreign { groups.at(ForeignSites).push(call) } else { groups.at(IndirectSites).push(call) }
+    }
+    buf := Vec[ir.CostSite].new()
+    for kind in UnsafeSites..groups.len() {
+        with rows := groups.at(kind) {
+            buf.resize(rows.len(), zero[ir.CostSite]())
+            sort_sites(rows.as_edit(), buf.as_edit(), paths)
+        }
+    }
+    return groups
+}
+
+func reach_entry(g: view[Graph], paths: view[Vec[str.String]], kind: usize, site: ir.CostSite, name: view[]u8, o: edit[str.String]) {
+    o.push_str("{\"class\":")
+    reach_class(kind, o)
+    o.push_str(",\"loc\":{")
+    json_location(paths.get(site.File).as_view(), site.At.Start, site.At.End, o)
+    o.push_str("},\"function\":")
+    json.write_string(name, o)
+    o.push_str(",\"text\":")
+    snippet := str.String.new()
+    with src := g.files.get(site.File + 1usize).ast.source() {
+        budget_snippet(src[site.At.Start:site.At.End], snippet)
+    }
+    json.write_string(snippet.as_view(), o)
+    o.push_str(",\"label\":\"")
+    if kind == IndirectSites || (kind == ir.AllocationSites && !site.Proof.Proven) { o.push_str("unknown") } else if kind == ForeignSites || kind == UnsafeSites {
+        o.push_str("assumed-unsafe")
+    } else if kind == ir.BoundsSites { o.push_str("runtime-checked") } else { o.push_str("proven") }
+    o.push_str("\"}")
+}
+
+impl ReachIndex {
+    func write_root(view self, g: view[Graph], paths: view[Vec[str.String]], id: usize, members: view[]bool, facts: view[Vec[Vec[ir.CostSite]]], o: edit[str.String]) {
+        extents := Vec[Vec[ReachFrame]].new()
+        for i in 0usize..paths.len() { extents.push(Vec[ReachFrame].new()) }
+        names := Vec[usize].new()
+        seen := Vec[bool].new()
+        seen.resize(self.decls.len(), false)
+        for i in 0usize..self.frames.len() {
+            frame := self.frames.as_view()[i]
+            if !members[i] || frame.decl == 0usize { continue }
+            decl := frame.decl - 1usize
+            extents.at(self.decls.get(decl).file - 1usize).push(frame)
+            if seen.as_view()[decl] { continue }
+            with bit := seen.at(decl) { bit = true }
+            j := names.len()
+            names.push(decl)
+            while j > 0usize {
+                prev := names.as_view()[j - 1usize]
+                if !bytes_before(self.decls.get(decl).name.as_view(), self.decls.get(prev).name.as_view()) { break }
+                swap_at(names.as_edit(), j, j - 1usize)
+                j = j - 1usize
+            }
+        }
+        counts := Vec[usize].new()
+        counts.resize(facts.len(), 0usize)
+        entries := str.String.new()
+        for kind in 1usize..facts.len() {
+            previous := zero[ir.CostSite]()
+            count := 0usize
+            for site in facts.get(kind).as_view() {
+                // Source queries can distinguish two copy types at one
+                // location. The cost gate counts a location once per class.
+                if count != 0usize && site.File == previous.File && site.At == previous.At { continue }
+                for frame in extents.get(site.File).as_view() {
+                    if frame.at.Start <= site.At.Start && site.At.Start < frame.at.End {
+                        if entries.len() != 0usize { entries.push(44u8) }
+                        reach_entry(g, paths, kind, site, self.decls.get(frame.decl - 1usize).name.as_view(), entries)
+                        count = count + 1usize
+                        previous = site
+                        break
+                    }
+                }
+            }
+            with n := counts.at(kind) { n = count }
+        }
+        o.push_str("{\"name\":")
+        json.write_string(self.decls.get(id).name.as_view(), o)
+        o.push_str(",\"label\":\"")
+        if counts.as_view()[IndirectSites] != 0usize { o.push_str("unknown") } else if counts.as_view()[ForeignSites] != 0usize || counts.as_view()[UnsafeSites] != 0usize {
+            o.push_str("assumed-unsafe")
+        } else { o.push_str("proven") }
+        o.push_str("\",\"functions\":[")
+        first := true
+        prev := 0usize
+        for decl in names.as_view() {
+            if !first && self.decls.get(decl).name.equals(self.decls.get(prev).name.as_view()) { continue }
+            if !first { o.push(44u8) }
+            json.write_string(self.decls.get(decl).name.as_view(), o)
+            first = false
+            prev = decl
+        }
+        o.push_str("],\"counts\":{")
+        for kind in 1usize..counts.len() {
+            if kind != 1usize { o.push(44u8) }
+            reach_class(kind, o)
+            o.push(58u8)
+            o.push_u64(u64(counts.as_view()[kind]))
+        }
+        o.push_str("},\"entries\":[")
+        o.push_str(entries.as_view())
+        o.push_str("]}")
+    }
+}
+
+func reach_rows(g: view[Graph], idx: view[Index], c: edit[Typing], ctx: view[Lowering], program: edit[ir.Program], libraries: view[]bool, main_scope: usize, text: edit[str.String], errors: edit[Diagnostics]) {
+    index := c.reach_index(g, ctx)
+    signatures := c.reach_signatures(ctx, program.Layouts.len())
+    graph := program.reach_graph(signatures.as_view(), libraries)
+    seeds := Vec[usize].new()
+    for i in 0usize..ctx.work.len() {
+        with fn := program.Funcs.get(i) {
+            if ctx.work.as_view()[i].scope == main_scope || (!fn.Imported && fn.CName.len() != 0usize) { seeds.push(i) }
+        }
+    }
+    live := graph.members(seeds.as_view())
+    roots := index.roots(g, live.as_view(), errors)
+    if errors.len() != 0usize { return }
+    if g.release && program.inline_calls(libraries, false) && !program.validate_module(false) {
+        errors.add("", 0usize, 0usize, "IR_INVALID", "inlined module failed validation")
+        return
+    }
+    paths := inspection_paths(g)
+    facts := reach_facts(g, idx, c, graph, program, libraries, paths)
+    for i in 0usize..roots.len() {
+        id := roots.as_view()[i]
+        members := graph.members(index.decls.get(id).instances.as_view())
+        if i != 0usize { text.push(44u8) }
+        index.write_root(g, paths, id, members.as_view(), facts, text)
+    }
+}

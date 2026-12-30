@@ -92,6 +92,38 @@ func check_json(f: view[Unit], c: view[Typing], r: ir.CostSite, legacy: bool, o:
     } else { o.push_str(",\"reason\":null,\"hint\":null") }
 }
 
+func inspection_paths(g: view[Graph]) -> Vec[str.String] {
+    paths := Vec[str.String].new()
+    for fid in 1usize..g.files.len() {
+        with path := g.files.get(fid).path.as_view() {
+            start := 0usize
+            if str.starts_with(path, g.trim_prefix.as_view()) { start = g.trim_prefix.len() }
+            paths.push(str.String.from(path[start:]))
+        }
+    }
+    return paths
+}
+
+// Share the exact ordering, binding spans and specialization merge with show-reach.
+func inspection_sites(g: view[Graph], idx: view[Index], program: view[ir.Program], libraries: view[]bool, query: usize, paths: view[Vec[str.String]]) -> Vec[ir.CostSite] {
+    rows := program.cost_sites(query, libraries)
+    if query == ir.CopySites {
+        for i in 0usize..rows.len() {
+            with row := rows.at(i) {
+                if row.Binding == 0usize { continue }
+                ref := idx.decls.as_view()[row.Binding - 1usize].at
+                row.At = binding_span(g.files.get(ref.file), ref.node)
+            }
+        }
+    }
+    buf := Vec[ir.CostSite].new()
+    buf.resize(rows.len(), zero[ir.CostSite]())
+    sort_sites(rows.as_edit(), buf.as_edit(), paths)
+    count := merge_sites(rows.as_edit())
+    rows.resize(count, zero[ir.CostSite]())
+    return rows
+}
+
 func site_rows(g: view[Graph], idx: view[Index], c: edit[Typing], ctx: view[Lowering], program: view[ir.Program], libraries: view[]bool, emit: usize, o: edit[str.String]) {
     query := ir.BoundsSites
     if emit == SHOW_ALLOCATIONS { query = ir.AllocationSites }
@@ -106,30 +138,10 @@ func site_rows(g: view[Graph], idx: view[Index], c: edit[Typing], ctx: view[Lowe
             }
         }
     }
-    paths := Vec[str.String].new()
-    for fid in 1usize..g.files.len() {
-        with path := g.files.get(fid).path.as_view() {
-            start := 0usize
-            if str.starts_with(path, g.trim_prefix.as_view()) { start = g.trim_prefix.len() }
-            paths.push(str.String.from(path[start:]))
-        }
-    }
-    rows := program.cost_sites(query, libraries)
-    if emit == SHOW_COPIES {
-        for i in 0usize..rows.len() {
-            with row := rows.at(i) {
-                if row.Binding == 0usize { continue }
-                ref := idx.decls.as_view()[row.Binding - 1usize].at
-                row.At = binding_span(g.files.get(ref.file), ref.node)
-            }
-        }
-    }
-    buf := Vec[ir.CostSite].new()
-    buf.resize(rows.len(), zero[ir.CostSite]())
-    sort_sites(rows.as_edit(), buf.as_edit(), paths)
-    count := merge_sites(rows.as_edit())
+    paths := inspection_paths(g)
+    rows := inspection_sites(g, idx, program, libraries, query, paths)
     first := true
-    for i in 0usize..count {
+    for i in 0usize..rows.len() {
         r := rows.as_view()[i]
         fid := r.File + 1usize
         if !first { o.push(44u8) }

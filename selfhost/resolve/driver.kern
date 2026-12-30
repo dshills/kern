@@ -9,6 +9,7 @@ const DEBUG_BUILD: usize = 1usize
 const RELEASE_BUILD: usize = 2usize
 
 struct Driver nocopy {
+    reach_roots: Vec[str.String]
     ownership: OwnershipRequest
     dev: bool; stdio: bool; once: bool; affected: bool; explain: bool; destination: str.String
     cases: usize; seed: Option[u64]; capture: bool; replay: bool; tape: Vec[u64]
@@ -23,6 +24,7 @@ struct Driver nocopy {
 
 func inspection_mode(cmd: view[]u8) -> usize {
     if str.equal(cmd, "explain-ownership") { return EXPLAIN_OWNERSHIP }
+    if str.equal(cmd, "show-reach") { return SHOW_REACH }
     if str.equal(cmd, "show-layout") { return SHOW_LAYOUT }
     if str.equal(cmd, "show-effects") { return SHOW_EFFECTS }
     if str.equal(cmd, "show-allocations") { return SHOW_ALLOCATIONS }
@@ -43,7 +45,7 @@ func new_driver(cmd: view[]u8) -> Driver {
     if str.equal(cmd, "emit-llvm") || str.equal(cmd, "build") || str.equal(cmd, "run") { emit = EMIT_LLVM }
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
     dev := str.equal(cmd, "dev")
-    return Driver { ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
+    return Driver { reach_roots: Vec[str.String].new(), ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
         machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
         run: str.equal(cmd, "run"), test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
@@ -87,6 +89,8 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 i = i + 1usize
                 if i >= args.len() || args.get(i).len() == 0usize { return false }
                 if str.equal(arg, "--std") { cfg.std = str.String.from(args.get(i).as_view()) } else if str.equal(arg, "--root") { cfg.home = absolute(cwd, args.get(i).as_view()) } else { cfg.output = absolute(cwd, args.get(i).as_view()) }
+            } else if cfg.emit == SHOW_REACH && str.starts_with(arg, "--root=") {
+                cfg.reach_roots.push(str.String.from(arg[7usize:]))
             } else if cfg.emit == EXPLAIN_OWNERSHIP && str.starts_with(arg, "--line=") {
                 offset := 7usize
                 if len(arg) > offset && arg[offset] == 43u8 { offset = offset + 1usize }
