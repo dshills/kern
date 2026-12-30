@@ -26,6 +26,28 @@ The [12-workload search study](krg.md) also covers missing matches,
 case folding, regular expressions and recursive searches. Its 21-round
 timings come from a separate run with three executables.
 
+## Sorting study
+
+[ksort measurements](ksort-m4-pro.json) compare the previous example at
+`9f2487d`, the optimized one and macOS sort. Both Kern versions use the
+same release compiler. Times are median milliseconds from 12 rounds
+after two warmups, rotating launch order. The driver checks output
+after timing each command, including process startup and stdout capture.
+The five-application table above is the earlier run with the original code.
+
+| Input | Previous ksort | Updated ksort | sort |
+| --- | ---: | ---: | ---: |
+| 100,000 log lines | 38.78 | 13.68 | 19.24 |
+| Random keys | 27.73 | 12.32 | 17.97 |
+| Ordered keys | 17.61 | 6.70 | 12.49 |
+| Shared 96-byte prefix | 29.11 | 7.28 | 12.85 |
+| Log with a 256 KiB ksort budget | 49.02 | 33.37 | 19.40 |
+
+Only ksort is memory-limited in the last row. Byte sorting now partitions
+line offsets in place. Numeric sorts and deeply nested partitions retain
+heap sort. Run `python3 bench/apps/compare.py ksort` to reproduce or
+`python3 bench/apps/check_sort.py dist/ksort` to check a built executable.
+
 ## Reproduce
 
 From the repository root with Python 3, Go, Clang and the listed tools on
