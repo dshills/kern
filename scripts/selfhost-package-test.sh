@@ -59,6 +59,20 @@ grep -Fq '"functions":[{' "$tmp/effects"
 if grep -Fq '"trap_kinds"' "$tmp/effects"; then
     echo 'Unexpected trap_kinds in a schema 0.3 response' >&2; exit 1
 fi
+cat > "$tmp/sites.kern" <<'KERN'
+module app
+struct Point { x: u64; y: u64 }
+func inspect(p: Point, xs: view[]u8, i: usize) -> u8 {
+    b := Box.new(p)
+    return xs[i]
+}
+KERN
+bin/kern show-allocations "$tmp/sites.kern" > "$tmp/allocations"
+grep -Fq '"size":16,"label":"proven"' "$tmp/allocations"
+bin/kern show-copies "$tmp/sites.kern" > "$tmp/copies"
+grep -Fq '"type":"Point","bytes":16,"kind":"bitwise"' "$tmp/copies"
+bin/kern show-bounds-checks "$tmp/sites.kern" > "$tmp/checks"
+grep -Fq '"reason":"no_guard"' "$tmp/checks"
 printf 'module app\nfunc main( ) {  }\n' > "$tmp/format me.kern"
 bin/kern format --human "$tmp/format me.kern" > "$tmp/canonical"
 test -s "$tmp/canonical"

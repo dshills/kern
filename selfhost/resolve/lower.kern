@@ -9,6 +9,10 @@ func ir_span(f: view[Unit], n: usize) -> ir.Span {
     return ir.Span { Start: f.ast.start(n), End: f.ast.end(n) }
 }
 
+func binding_span(f: view[Unit], n: usize) -> ir.Span {
+    return ir.Span { Start: f.ast.name_start(n), End: f.ast.name_end(n) }
+}
+
 func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]]) {
     if c.deferred != 0usize {
         errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types")
@@ -17,7 +21,7 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
     production := emit == CHECK_ONLY && costs == ProgramCosts
     program := ir.New()
     ctx := lowering(g, c)
-    ctx.source_effects = emit == SHOW_EFFECTS
+    ctx.source_effects = inspection(emit)
     if ctx.source_effects { c.qualify_names(g, idx) }
     entry := idx.global(g.files.get(1usize).mid, "main")
     fid := 0usize
@@ -61,7 +65,7 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
         if errors.len() != 0usize { return }
     }
     scope := ctx.targets.as_view()[entry]
-    inspect := emit == CHECK_ONLY || emit == SHOW_EFFECTS
+    inspect := emit == CHECK_ONLY || inspection(emit)
     missing := !inspect && emit != EMIT_TESTS && scope == 0usize
     if !inspect && emit != EMIT_TESTS && !missing {
         main := ctx.templates.as_view()[scope]
@@ -109,12 +113,17 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
     if emit == EMIT_TESTS && g.edits.len() != 0usize && tests.len() > 1usize {
         affected_tests(g, idx, c, ctx, program, tests)
     }
-    if g.release || (costs != NoCosts && ctx.budgets.len() != 0usize) {
+    sites := inspection(emit) && emit != SHOW_EFFECTS
+    if sites || g.release || (costs != NoCosts && ctx.budgets.len() != 0usize) {
         libraries := Vec[bool].new()
         for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
         libraries.push(true) // The implicit prelude follows the explicit files.
         if g.release && program.inline_calls(libraries.as_view(), executable) && !program.validate_module(executable) {
             errors.add("", 0usize, 0usize, "IR_INVALID", "inlined module failed validation")
+            return
+        }
+        if sites {
+            site_rows(g, idx, c, ctx, program, libraries.as_view(), emit, text)
             return
         }
         if costs != NoCosts && ctx.budgets.len() != 0usize {

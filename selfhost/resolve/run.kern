@@ -7,6 +7,13 @@ const EMIT_LLVM: usize = 2usize
 const EMIT_TESTS: usize = 3usize
 const CHECK_ONLY: usize = 4usize
 const SHOW_EFFECTS: usize = 5usize
+const SHOW_ALLOCATIONS: usize = 6usize
+const SHOW_CHECKS: usize = 7usize
+const SHOW_COPIES: usize = 8usize
+
+func inspection(emit: usize) -> bool {
+    return emit == SHOW_EFFECTS || emit == SHOW_ALLOCATIONS || emit == SHOW_CHECKS || emit == SHOW_COPIES
+}
 
 func Run(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
     if str.equal(args.get(1usize).as_view(), "version") || str.equal(args.get(1usize).as_view(), "--version") {
@@ -34,14 +41,14 @@ func Run(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
 
 func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Result[i32, io.IoErr] {
     if str.equal(args.get(1usize).as_view(), "format") { return run_edit(cfg, cwd, "format") }
-    if cfg.machine && !cfg.dev && (cfg.check || cfg.emit == SHOW_EFFECTS) {
+    if cfg.machine && !cfg.dev && (cfg.check || inspection(cfg.emit)) {
         req := new_request()
         status := read_request(cfg, cwd, args.get(1usize).as_view(), req)?
         if status != 0i32 { return Ok(status) }
     }
     if cfg.native {
         if cfg.home.len() == 0usize { cfg.home = compiler_home(args.get(0usize).as_view()) }
-        if cfg.home.len() == 0usize && ((!cfg.check && cfg.emit != SHOW_EFFECTS) || cfg.std.len() == 0usize) {
+        if cfg.home.len() == 0usize && ((!cfg.check && !inspection(cfg.emit)) || cfg.std.len() == 0usize) {
             return problem(cfg, "", "CLI_INVALID_FLAGS", "set KERN_ROOT or pass --root DIR for this compiler location", 2i32)
         }
         if cfg.std.len() == 0usize {
@@ -59,12 +66,12 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     defaults := Defaults { stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
     if regular(m.as_view()) {
         data := io.read_file(m.as_view())?
-        valid := parse_manifest(data.as_view(), root.as_view(), entries, defaults, cfg.native, cfg.check || cfg.emit == SHOW_EFFECTS)
+        valid := parse_manifest(data.as_view(), root.as_view(), entries, defaults, cfg.native, cfg.check || inspection(cfg.emit))
         if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
             return problem(cfg, "kern.mod", "PROJECT_INVALID", "invalid or unsupported manifest or missing entry", 1i32)
         }
     } else if cfg.files.len() == 0usize {
-        if cfg.machine && (cfg.check || cfg.emit == SHOW_EFFECTS) {
+        if cfg.machine && (cfg.check || inspection(cfg.emit)) {
             return problem(cfg, "", "API_NO_FILES", "no project or request files", 2i32)
         }
         return problem(cfg, "", "PROJECT_NOT_FOUND", "no kern.mod or named files", 1i32)
@@ -102,9 +109,11 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     g.release = release
     g.supervised = cfg.test
     g.legacy_effects = cfg.wire.equals("0.2") || cfg.wire.equals("0.3")
+    g.legacy_checks = g.legacy_effects || cfg.wire.equals("0.4")
     g.enforce_budgets = cfg.check || cfg.build
     g.stack_bytes = cfg.stack
     g.trim_prefix = str.String.from(cfg.trim_prefix.as_view())
+    if inspection(emit) { g.trim_prefix = str.String.from(cfg.prefix.as_view()) }
     errors := new_diagnostics()
     load(g, root, cfg.std.as_view(), entries, emit == EMIT_TESTS || cfg.check, errors)
     if cfg.build {
@@ -160,7 +169,7 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
         return Ok(1i32)
     }
     if cfg.check { return Ok(0i32) }
-    if emit == SHOW_EFFECTS { return report_effects(cfg, report.as_view()) }
+    if inspection(emit) { return report_analysis(cfg, report.as_view()) }
     if cfg.native { return link_and_run(cfg, report.as_view(), release) }
     io.write_stdout(report.as_view())?
     return Ok(0i32)

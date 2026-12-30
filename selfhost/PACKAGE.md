@@ -29,8 +29,9 @@ byte-packing trials. Add `--capture` to keep minimized failures under
 that supports hard links. Both compilers read these saved inputs.
 
 For an editor or agent, `kern version` lists supported response schemas.
-With no filenames on the command line, `check`, `show-effects`, `format`
-and `apply-structured-edit` accept one JSON request on standard input.
+With no filenames on the command line, `check`, `show-effects`,
+`show-allocations`, `show-copies`, `show-bounds-checks`, `format` and
+`apply-structured-edit` accept one JSON request on standard input.
 For example, run this in the extracted directory.
 
 ```sh
@@ -67,7 +68,8 @@ working directory out of compiler trap locations. To make a new kit from
 the working compiler and sources, run `scripts/selfhost-package.sh`.
 
 The native driver supports hosted `dev`, `format`, `apply-structured-edit`,
-`check`, `show-effects`, `build`, `run` and `test`.
+`check`, `show-effects`, `show-allocations`, `show-copies`,
+`show-bounds-checks`, `build`, `run` and `test`.
 The Go toolchain still provides additional commands, guided
 fuzzing, deterministic scheduling, the interpreter and freestanding targets. This kit is a development
 snapshot and does not replace the official distribution.

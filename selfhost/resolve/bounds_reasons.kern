@@ -1,0 +1,376 @@
+// Explain runtime bounds checks from the original source. The proof
+// engine decides which sites survive. This pass only describes them.
+module resolve
+import "syntax"
+import "ir"
+import "std/str"
+import "std/json"
+
+struct ReasonAccess { node: usize; scope: usize }
+struct ReasonVariable { node: usize; offset: i64 }
+struct ReasonGuard { priority: usize; start: usize; place: usize }
+
+func reason_decl(f: view[Unit], list: usize, start: usize) -> usize {
+    for i in 0usize..f.ast.child_count(list) {
+        n := f.ast.child(list, i)
+        if start < f.ast.start(n) || start >= f.ast.end(n) { continue }
+        if f.ast.kind(n) == syntax.N_FUNC { return n }
+        if f.ast.kind(n) == syntax.N_IMPL { return reason_decl(f, f.ast.child(n, 3usize), start) }
+    }
+    return 0usize
+}
+
+// The source scope of an index is its innermost closure, even if a
+// specialized copy of this operation now lives in a different function.
+func reason_access(f: view[Unit], n: usize, scope: usize, at: ir.Span) -> ReasonAccess {
+    k := f.ast.kind(n)
+    if k != syntax.N_LIST && f.ast.end(n) != 0usize && (f.ast.start(n) > at.Start || f.ast.end(n) < at.End) {
+        return zero[ReasonAccess]()
+    }
+    if (k == syntax.N_INDEX || k == syntax.N_SLICEX || k == syntax.N_CALL) && ir_span(f, n) == at {
+        return ReasonAccess { node: n, scope: scope }
+    }
+    enclosing := scope
+    if k == syntax.N_CLOSURE { enclosing = n }
+    for i in 0usize..f.ast.child_count(n) {
+        sub := f.ast.child(n, i)
+        if sub == 0usize { continue }
+        found := reason_access(f, sub, enclosing, at)
+        if found.node != 0usize { return found }
+    }
+    return zero[ReasonAccess]()
+}
+
+func reason_variable(f: view[Unit], expr: usize) -> ReasonVariable {
+    n := ungroup(f, expr)
+    off := 0i64
+    if f.ast.kind(n) == syntax.N_BINARY {
+        minus := str.equal(f.ast.spelling(n), "-")
+        if !minus && !str.equal(f.ast.spelling(n), "+") { return zero[ReasonVariable]() }
+        lit := ungroup(f, f.ast.child(n, 1usize))
+        if f.ast.kind(lit) != syntax.N_INT || f.ast.number(lit) > (1u64 << 62u32) { return zero[ReasonVariable]() }
+        off = i64(f.ast.number(lit))
+        if minus != f.ast.flagged(lit, syntax.F_VIEW) { off = -off }
+        n = ungroup(f, f.ast.child(n, 0usize))
+    }
+    base := n
+    while f.ast.kind(base) == syntax.N_FIELDX { base = f.ast.child(base, 0usize) }
+    if f.ast.kind(base) != syntax.N_IDENT { return zero[ReasonVariable]() }
+    return ReasonVariable { node: n, offset: off }
+}
+
+func reason_same_variable(f: view[Unit], a: usize, b: usize) -> bool {
+    x := a
+    y := b
+    while f.ast.kind(x) == syntax.N_FIELDX && f.ast.kind(y) == syntax.N_FIELDX {
+        if !str.equal(f.ast.spelling(x), f.ast.spelling(y)) { return false }
+        x = f.ast.child(x, 0usize)
+        y = f.ast.child(y, 0usize)
+    }
+    return f.ast.kind(x) == syntax.N_IDENT && f.ast.kind(y) == syntax.N_IDENT && str.equal(f.ast.spelling(x), f.ast.spelling(y))
+}
+
+func reason_argument(f: view[Unit], list: usize, i: usize) -> usize {
+    return ungroup(f, f.ast.child(f.ast.child(list, i), 0usize))
+}
+
+func reason_len(f: view[Unit], expr: usize) -> usize {
+    n := ungroup(f, expr)
+    if f.ast.kind(n) != syntax.N_CALL { return 0usize }
+    callee := f.ast.child(n, 0usize)
+    args := f.ast.child(n, 1usize)
+    if f.ast.kind(callee) != syntax.N_IDENT || !str.equal(f.ast.spelling(callee), "len") || f.ast.child_count(args) != 1usize { return 0usize }
+    return reason_argument(f, args, 0usize)
+}
+
+struct ReasonSearch { scope: usize; start: usize; place: usize; index: ReasonVariable; best: ReasonGuard }
+
+impl ReasonSearch {
+    // Prefer a covering comparison, then a weak comparison, then one
+    // involving another length. For ties cite the last preceding guard
+    // or the first following one when there is no preceding guard.
+    func consider(edit self, f: view[Unit], n: usize, place: usize, limit: i64) {
+        priority := 1usize
+        if f.ast.same_tokens(place, self.place) {
+            priority = 2usize
+            if limit >= self.index.offset { priority = 3usize }
+        }
+        start := f.ast.start(n)
+        if priority < self.best.priority { return }
+        if priority == self.best.priority {
+            if self.best.start < self.start {
+                if start >= self.start || start <= self.best.start { return }
+            } else if start >= self.best.start { return }
+        }
+        self.best = ReasonGuard { priority: priority, start: start, place: place }
+    }
+
+    func condition(edit self, f: view[Unit], expr: usize) {
+        n := ungroup(f, expr)
+        if f.ast.kind(n) == syntax.N_UNARY && str.equal(f.ast.spelling(n), "!") {
+            self.condition(f, f.ast.child(n, 0usize))
+            return
+        }
+        if f.ast.kind(n) != syntax.N_BINARY { return }
+        a := f.ast.child(n, 0usize)
+        b := f.ast.child(n, 1usize)
+        if str.equal(f.ast.spelling(n), "&&") || str.equal(f.ast.spelling(n), "||") {
+            self.condition(f, a)
+            self.condition(f, b)
+            return
+        }
+        strict := str.equal(f.ast.spelling(n), "<") || str.equal(f.ast.spelling(n), ">=")
+        if !strict && !str.equal(f.ast.spelling(n), ">") && !str.equal(f.ast.spelling(n), "<=") { return }
+        place := reason_len(f, a)
+        other := b
+        if place == 0usize {
+            place = reason_len(f, b)
+            if place == 0usize { return }
+            other = a
+        } else { strict = !strict }
+        v := reason_variable(f, other)
+        if v.node == 0usize || !reason_same_variable(f, v.node, self.index.node) { return }
+        limit := v.offset
+        if !strict { limit = limit - 1i64 }
+        self.consider(f, n, place, limit)
+    }
+
+    func guards(edit self, f: view[Unit], n: usize) {
+        k := f.ast.kind(n)
+        if k == syntax.N_CLOSURE && n != self.scope { return }
+        if k == syntax.N_IF || k == syntax.N_WHILE {
+            self.condition(f, f.ast.child(n, 0usize))
+        } else if k == syntax.N_FOR && len(f.ast.second(n)) == 0usize && f.ast.kind(self.index.node) == syntax.N_IDENT && str.equal(f.ast.spelling(n), f.ast.spelling(self.index.node)) {
+            iter := ungroup(f, f.ast.child(n, 0usize))
+            if f.ast.kind(iter) == syntax.N_RANGE {
+                place := reason_len(f, f.ast.child(iter, 1usize))
+                if place != 0usize { self.consider(f, n, place, 0i64) }
+            }
+        }
+        for i in 0usize..f.ast.child_count(n) {
+            sub := f.ast.child(n, i)
+            if sub != 0usize { self.guards(f, sub) }
+        }
+    }
+}
+
+func reason_text(f: view[Unit], n: usize, extra: usize) -> str.String {
+    text := str.String.new()
+    with src := f.ast.source()[f.ast.start(n):f.ast.end(n)] {
+        if extra == 0usize { budget_snippet(src, text) } else {
+            // Clip the entire synthetic index, including the byte offset.
+            raw := str.String.from(src)
+            raw.push_str(" + ")
+            raw.push_u64(u64(extra))
+            raw.push_str("usize")
+            budget_snippet(raw.as_view(), text)
+        }
+    }
+    return text
+}
+
+func reason_position(f: view[Unit], start: usize, o: edit[str.String]) {
+    line := 1usize
+    col := 1usize
+    for ch in f.ast.source()[0usize:start] {
+        if ch == 10u8 { line = line + 1usize; col = 1usize } else if (ch & 192u8) != 128u8 { col = col + 1usize }
+    }
+    o.push_u64(u64(line))
+    o.push(58u8)
+    o.push_u64(u64(col))
+}
+
+func reason_write(code: view[]u8, hint: view[]u8, o: edit[str.String]) {
+    o.push_str(",\"reason\":")
+    json.write_string(code, o)
+    o.push_str(",\"hint\":")
+    json.write_string(hint, o)
+}
+
+func reason_simple(f: view[Unit], n: usize) -> bool {
+    if f.ast.kind(n) == syntax.N_INT { return !f.ast.flagged(n, syntax.F_VIEW) }
+    return reason_variable(f, n).node != 0usize
+}
+
+func reason_slice(f: view[Unit], n: usize, x: view[]u8, high_failed: bool, high_negative: bool, o: edit[str.String]) {
+    lo := ungroup(f, f.ast.child(n, 1usize))
+    hi := ungroup(f, f.ast.child(n, 2usize))
+    l := str.String.from("0usize")
+    if lo != 0usize { l = reason_text(f, lo, 0usize) }
+    h := str.String.new()
+    if hi != 0usize { h = reason_text(f, hi, 0usize) } else {
+        h.push_str("len("); h.push_str(x); h.push_str(")")
+    }
+    hint := str.String.new()
+    if !high_failed {
+        if reason_simple(f, lo) && reason_simple(f, hi) {
+            hint.push_str("test `"); hint.push_str(l.as_view()); hint.push_str(" <= "); hint.push_str(h.as_view())
+            hint.push_str("` just before it")
+        } else {
+            hint.push_str("put `"); hint.push_str(l.as_view()); hint.push_str("` and `"); hint.push_str(h.as_view())
+            hint.push_str("` in locals, test the first `<=` the second just before the access, and slice with them")
+        }
+        reason_write("slice_low_bound", hint.as_view(), o)
+        return
+    }
+    test_low := lo != 0usize && (f.ast.kind(lo) != syntax.N_INT || f.ast.number(lo) != 0u64 || f.ast.flagged(lo, syntax.F_VIEW))
+    if high_negative {
+        hint.push_str("the rules do not prove a high bound they read as a value minus a literal: slice to `len(")
+        hint.push_str(x); hint.push_str(")` instead, ")
+        if !test_low {
+            hint.push_str("`"); hint.push_str(x); hint.push_str("[0usize:len("); hint.push_str(x); hint.push_str(")]`")
+        } else if reason_simple(f, lo) {
+            hint.push_str("`"); hint.push_str(x); hint.push_str("["); hint.push_str(l.as_view()); hint.push_str(":len(")
+            hint.push_str(x); hint.push_str(")]`, after testing `"); hint.push_str(l.as_view())
+            hint.push_str(" < len("); hint.push_str(x); hint.push_str(")`")
+        } else {
+            hint.push_str("from `"); hint.push_str(l.as_view()); hint.push_str("` put in a local and tested below `len(")
+            hint.push_str(x); hint.push_str(")` first")
+        }
+        hint.push_str(", and test each index below the slice's length")
+    } else if reason_simple(f, hi) && (!test_low || reason_simple(f, lo)) {
+        hint.push_str("test `")
+        if test_low {
+            hint.push_str(l.as_view()); hint.push_str(" <= "); hint.push_str(h.as_view()); hint.push_str(" && ")
+        }
+        hint.push_str(h.as_view()); hint.push_str(" <= len("); hint.push_str(x); hint.push_str(")` just before it")
+    } else {
+        hint.push_str("put the bounds in locals, test the low one `<=` the high one when the low one is not `0usize` and the high one `<= len(")
+        hint.push_str(x); hint.push_str(")` just before the access, and slice with them")
+    }
+    reason_write("slice_high_bound", hint.as_view(), o)
+}
+
+func reason_bytes(t: usize) -> usize {
+    if t == I8 || t == U8 { return 1usize }
+    if t == I16 || t == U16 { return 2usize }
+    if t == I32 || t == U32 { return 4usize }
+    if t == I64 || t == U64 || t == USIZE || t == ISIZE { return 8usize }
+    return 0usize
+}
+
+func reason_param(c: view[Typing], t: usize) -> bool {
+    if t <= UNIT { return false }
+    s := c.shape(t)
+    if s.tag == PARAM { return true }
+    if s.tag == LINK { return reason_param(c, s.a) || reason_param(c, s.b) }
+    if s.tag == ARRAY || s.tag == NAMED || s.tag == TUPLE || s.tag == VIEW || s.tag == EDIT || s.tag == SLICE || s.tag == PTR {
+        return reason_param(c, s.a)
+    }
+    return false
+}
+
+func reason_type_range(f: view[Unit], c: view[Typing], place: usize, idx: usize, e: view[]u8, hint: edit[str.String]) -> bool {
+    if f.ast.kind(idx) != syntax.N_CONV || f.ast.flagged(idx, syntax.F_VIEW) { return false }
+    t := c.fact(f.ast.child(idx, 0usize))
+    u := c.fact(idx)
+    if t < U8 || t > USIZE || u < U8 || u > USIZE || reason_bytes(t) >= reason_bytes(u) { return false }
+    if u != primitive(f.ast.spelling(idx)) { return false }
+    arr := c.value(c.fact(place))
+    a := c.shape(arr)
+    limit := 1u64 << u32(8usize * reason_bytes(t))
+    if a.tag != ARRAY || u64(a.key) < limit || reason_param(c, arr) { return false }
+    hint.push_str("the range of `"); primitive_text(t, hint)
+    hint.push_str("` is not a bound the rules use: mask the index, `"); hint.push_str(e)
+    hint.push_str(" & "); hint.push_u64(limit - 1u64); primitive_text(u, hint); hint.push_str("`")
+    return true
+}
+
+func reason_test(hint: edit[str.String], e: view[]u8, x: view[]u8) {
+    hint.push_str("`"); hint.push_str(e); hint.push_str(" < len("); hint.push_str(x); hint.push_str(")`")
+}
+
+func reason_guard(f: view[Unit], guard: ReasonGuard, variable: usize, e: view[]u8, x: view[]u8, o: edit[str.String]) {
+    hint := str.String.from("the guard at ")
+    reason_position(f, guard.start, hint)
+    v := reason_text(f, variable, 0usize)
+    if guard.priority == 3usize {
+        hint.push_str(" does not establish "); reason_test(hint, e, x)
+        hint.push_str(" on every path to it (a path may bypass it or take its other branch, or a store to `")
+        hint.push_str(v.as_view())
+        hint.push_str("`, a call that edits it or a write that may reach it may come after it): test ")
+        reason_test(hint, e, x); hint.push_str(" just before it")
+        reason_write("guard_not_on_every_path", hint.as_view(), o)
+    } else if guard.priority == 2usize {
+        hint.push_str(" does not bound `"); hint.push_str(e); hint.push_str("` below `len(")
+        hint.push_str(x); hint.push_str(")` as the rules read it: test "); reason_test(hint, e, x)
+        reason_write("guard_too_weak", hint.as_view(), o)
+    } else {
+        q := reason_text(f, guard.place, 0usize)
+        hint.push_str(" bounds `"); hint.push_str(v.as_view()); hint.push_str("` by `len(")
+        hint.push_str(q.as_view()); hint.push_str(")`, not `len("); hint.push_str(x)
+        hint.push_str(")`: test "); reason_test(hint, e, x); hint.push_str(" just before it")
+        reason_write("other_length", hint.as_view(), o)
+    }
+}
+
+func bounds_reason(f: view[Unit], c: view[Typing], at: ir.Span, high_failed: bool, high_negative: bool, o: edit[str.String]) {
+    decl := reason_decl(f, f.ast.declarations(), at.Start)
+    acc := reason_access(f, decl, decl, at)
+    n := acc.node
+    k := f.ast.kind(n)
+    place := ungroup(f, f.ast.child(n, 0usize))
+    args := f.ast.child(n, 1usize)
+    idx := 0usize
+    width := 0usize
+    if k == syntax.N_SLICEX {
+        x := reason_text(f, place, 0usize)
+        reason_slice(f, n, x.as_view(), high_failed, high_negative, o)
+        return
+    }
+    if k == syntax.N_INDEX && f.ast.child_count(args) == 1usize {
+        idx = ungroup(f, f.ast.child(args, 0usize))
+    } else if k == syntax.N_CALL && f.ast.child_count(args) >= 2usize {
+        callee := f.ast.child(n, 0usize)
+        if f.ast.kind(callee) == syntax.N_INDEX { callee = f.ast.child(callee, 0usize) }
+        if f.ast.kind(callee) == syntax.N_IDENT {
+            load := str.equal(f.ast.spelling(callee), "load_be") || str.equal(f.ast.spelling(callee), "load_le")
+            store := str.equal(f.ast.spelling(callee), "store_be") || str.equal(f.ast.spelling(callee), "store_le")
+            if load || store {
+                place = reason_argument(f, args, 0usize)
+                idx = reason_argument(f, args, 1usize)
+                if load { width = reason_bytes(c.fact(n)) } else if f.ast.child_count(args) >= 3usize {
+                    width = reason_bytes(c.fact(f.ast.child(f.ast.child(args, 2usize), 0usize)))
+                }
+            }
+        }
+    }
+    if idx == 0usize {
+        reason_write("no_guard", "test that the index is below the length on every path to it", o)
+        return
+    }
+    // A byte-order check tests the last byte of its argument.
+    v := reason_variable(f, idx)
+    extra := 0usize
+    if k == syntax.N_CALL && width == 0usize { v.node = 0usize }
+    if width > 1usize { extra = width - 1usize; v.offset = v.offset + i64(extra) }
+    x := reason_text(f, place, 0usize)
+    e := reason_text(f, idx, extra)
+    hint := str.String.new()
+    if v.node != 0usize {
+        search := ReasonSearch { scope: acc.scope, start: at.Start, place: place, index: v, best: zero[ReasonGuard]() }
+        search.guards(f, acc.scope)
+        if search.best.priority != 0usize {
+            reason_guard(f, search.best, v.node, e.as_view(), x.as_view(), o)
+            return
+        }
+    } else if k != syntax.N_CALL && reason_type_range(f, c, place, idx, e.as_view(), hint) {
+        reason_write("type_range", hint.as_view(), o)
+        return
+    } else if f.ast.kind(idx) != syntax.N_INT {
+        rem := k != syntax.N_CALL && f.ast.kind(idx) == syntax.N_BINARY && str.equal(f.ast.spelling(idx), "%") && f.ast.kind(ungroup(f, f.ast.child(idx, 1usize))) != syntax.N_INT
+        if rem {
+            hint.push_str("a remainder by a value is not a bound the rules use: put `")
+        } else {
+            hint.push_str("no guard establishes "); reason_test(hint, e.as_view(), x.as_view())
+            hint.push_str(" on every path to it, and the rules do not derive it from guards on the parts of `")
+            hint.push_str(e.as_view()); hint.push_str("`: put `")
+        }
+        hint.push_str(e.as_view()); hint.push_str("` in a local and test it below `len(")
+        hint.push_str(x.as_view()); hint.push_str(")` just before the access")
+        if rem { reason_write("remainder_by_value", hint.as_view(), o) } else { reason_write("computed_index", hint.as_view(), o) }
+        return
+    }
+    hint.push_str("test "); reason_test(hint, e.as_view(), x.as_view()); hint.push_str(" on every path to it")
+    reason_write("no_guard", hint.as_view(), o)
+}

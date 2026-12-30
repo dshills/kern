@@ -126,3 +126,40 @@ func lex_message(s: view[]u8, e: LexErr) -> str.String {
     }
     return str.String.from(m.as_view())
 }
+
+// Compare two expression spans by the tokens already held by the file.
+// Different spacing is immaterial. A string token denotes its decoded bytes.
+impl File {
+    func token_start(view self, offset: usize) -> usize {
+        lo := 0usize
+        hi := self.tree.toks.len()
+        while lo < hi {
+            mid := lo + (hi - lo) / 2usize
+            if self.tree.toks.as_view()[mid].s < offset { lo = mid + 1usize } else { hi = mid }
+        }
+        return lo
+    }
+
+    func same_tokens(view self, a: usize, b: usize) -> bool {
+        i := self.token_start(self.start(a))
+        j := self.token_start(self.start(b))
+        while true {
+            x := self.tree.toks.as_view()[i]
+            y := self.tree.toks.as_view()[j]
+            if x.s >= self.end(a) || y.s >= self.end(b) {
+                return x.s >= self.end(a) && y.s >= self.end(b)
+            }
+            if x.k != y.k { return false }
+            if x.k != NL && !str.equal(self.source()[x.s:x.e], self.source()[y.s:y.e]) {
+                if x.k != STR { return false }
+                left := str.String.new()
+                right := str.String.new()
+                string_value(self.source(), x.s, x.e, left, false)
+                string_value(self.source(), y.s, y.e, right, false)
+                if !left.equals(right.as_view()) { return false }
+            }
+            i = i + 1usize
+            j = j + 1usize
+        }
+    }
+}

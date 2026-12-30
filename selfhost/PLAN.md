@@ -56,6 +56,7 @@ An explicit `--std DIR` overrides the library directory.
 compiler="$PWD/dist/bootstrap/kern-self"
 "$compiler" check selfhost/main.kern
 "$compiler" show-effects examples/selfhost_ir/main.kern
+"$compiler" show-bounds-checks examples/selfhost_slices/main.kern
 "$compiler" build --opt=release -o dist/bootstrap/kawk examples/kawk/kawk.kern
 printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2 }'
 (cd examples/testing && "$compiler" test)
@@ -69,6 +70,9 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `format [-w \| --write] [--human] [FILE...]` | Preview formatted entry files as JSON or print source with `--human`. Add `-w` to write changes. |
 | `apply-structured-edit` | Read one JSON request on stdin, apply all operations in memory and check the resulting project. |
 | `show-effects [--target=TRIPLE] [FILE...]` | Report allocation, traps, spawning, unsafe operations and confidence for each function. Works without a main function. |
+| `show-allocations [FILE...]` | Locate constructors and calls that can allocate. Show the payload size when known. |
+| `show-copies [--target=TRIPLE] [FILE...]` | Report aggregate loads and explicit deep copies with type, byte size and heap flag. |
+| `show-bounds-checks [FILE...]` | Locate bounds, overflow, generation and disjointness checks. Explain proofs and remaining bounds checks. |
 | `build [-o FILE] [--emit-llvm=FILE] [--tests] [FILE...]` | Enforce budgets and link a hosted executable. Optionally save the LLVM passed to Clang or build a test runner. |
 | `run [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
 | `test [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
@@ -94,11 +98,11 @@ string literals. The default behavior is unchanged.
 
 ### Inspecting effects
 
-`show-effects` writes schema 0.6 JSON by default. A command-line or
+All four `show-*` commands write schema 0.6 JSON by default. A command-line or
 request target overrides the manifest's `target` field, which defaults
 to the host. An explicit `--target=TRIPLE` and request target must agree.
-Setting a label does not enable cross-compilation. The command excludes
-test files and can inspect a program that exceeds a declared budget.
+Setting a label does not enable cross-compilation. Inspection excludes test files
+and works on libraries and programs that exceed a declared budget.
 
 The [analysis](ir/effects.kern) follows direct calls, release hooks and
 destructors through nested owned values. An indirect call gets the
@@ -112,6 +116,28 @@ and `Box` and preserves source checks before execution-only loop changes.
 Use debug mode to compare full function lists. The release inliners can
 remove different functions.
 
+### Inspecting source sites
+
+The [site collector](ir/sites.kern) reads validated IR after any release
+inlining. Each row includes a source file and a half-open byte span.
+`show-allocations` attributes library allocations to their call site.
+An `unknown` label means the operation may allocate, as when a vector
+grows. A known size describes one payload. `show-copies` reports the
+layout size of the value itself, excluding any additional heap storage.
+
+`show-bounds-checks` groups checks by location and kind across generic
+specializations and inlined calls. A single unproven occurrence keeps
+the site `runtime-checked`. A proven site records the first proof.
+Schemas 0.5 and 0.6 include a [reason and hint](resolve/bounds_reasons.kern)
+for each remaining bounds check. A multibyte operation can have separate
+overflow and bounds checks at the same span.
+
+The native [proof engine](ir/bounds.kern) also drives code generation.
+Its rules differ from Go's. For example, on a path where `n <= len(xs)`,
+checked subtraction lets Kern bound the high end of `xs[:n - 1usize]`.
+The subtraction can still trap when `n` is zero. Proofs describe this
+inspection pass, before execution-only loop transformations.
+
 ### Structured output
 
 `check` and `test` return a single schema 0.6 JSON object on stdout by default.
@@ -124,13 +150,13 @@ Run `kern-self version` to read `result.schema_versions`. A native
 development build reports `devel` and leaves `go` and `commit` empty.
 It does not embed a Go runtime or the revision of the bootstrap compiler.
 
-In JSON mode, `check`, `show-effects`, `format` and `apply-structured-edit`
+In JSON mode, `check`, the four inspection commands, `format` and `apply-structured-edit`
 share a [request reader](resolve/edit_request.kern). With no filenames on
 the command line, pipe one JSON document and close the input stream.
 Named files take precedence over stdin. At a terminal or with empty input,
 the compiler uses the manifest entry. A request can also omit `files` to
-select that entry. `check --human` and `show-effects --human` take their
-files from the command line or manifest.
+select that entry. With `--human`, checking and inspection take files
+from the command line or manifest.
 
 ```sh
 dist/bootstrap/kern-self version
@@ -1155,7 +1181,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · in progress | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. Compare the remaining control-flow and ownership cases. | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, `show-effects`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, four `show-*` commands, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 

@@ -1,0 +1,100 @@
+// Report only the checks the bounds solver actually discharged. Arithmetic
+// overflow checks have no elimination pass and keep their zero entries.
+module ir
+import "std/str"
+
+struct CheckProof { Proven: bool; By: usize; HighFailed: bool; HighNegative: bool }
+
+const ConstantProof: usize = 1usize
+const GuardProof: usize = 2usize
+const LoopProof: usize = 3usize
+
+func proof_name(by: usize) -> str.String {
+    if by == ConstantProof { return str.String.from("constant") }
+    if by == GuardProof { return str.String.from("dominated_by_check") }
+    if by == LoopProof { return str.String.from("loop_bound") }
+    return str.String.new()
+}
+
+struct ProofValue { literal: bool; upper: i64; negative: bool }
+
+impl Function {
+    func check_proofs(view self, layouts: view[Vec[Layout]]) -> Vec[CheckProof] {
+        details := Vec[CheckProof].new()
+        details.resize(self.code.len(), zero[CheckProof]())
+        self.solve_bounds(layouts, details)
+        return details
+    }
+
+    // Resolve single-assignment locals for source descriptions. This walk
+    // never supplies facts to the optimizer. Unknown upper bounds are -1.
+    func proof_value(view self, id: usize, stores: view[]usize, limits: view[]u64) -> ProofValue {
+        pos := id
+        offset := 0i64
+        for depth in 0usize..12usize {
+            if pos == 0usize { return ProofValue { literal: true, upper: offset, negative: false } }
+            s := self.code.as_view()[pos]
+            if s.op == Load && stores[s.x] > 0usize && stores[s.x] < pos { pos = stores[s.x]; continue }
+            if s.op == Widen { pos = s.x; continue }
+            if s.op == Add || s.op == Sub {
+                rhs := self.code.as_view()[s.y]
+                if rhs.op != Literal || rhs.magnitude >= UnknownLimit { break }
+                if s.op == Sub { offset = offset - i64(rhs.magnitude) } else { offset = offset + i64(rhs.magnitude) }
+                pos = s.x
+                continue
+            }
+            limit := self.value_limit(s)
+            if s.op == Load { limit = limits[s.x] }
+            if limit > 0u64 && limit < UnknownLimit {
+                return ProofValue { literal: s.op == Literal, upper: i64(limit) - 1i64 + offset, negative: s.op != Literal && offset < 0i64 }
+            }
+            break
+        }
+        return ProofValue { literal: false, upper: -1i64, negative: offset < 0i64 }
+    }
+
+    // Iteration's implicit load shares a source span with the induction
+    // variable and its loop condition. Explicit indices inside a range
+    // loop have their own span and use the ordinary guard classification.
+    func iteration_check(view self, s: Step) -> bool {
+        index := self.code.as_view()[s.y]
+        if index.op != Load || index.at != s.at { return false }
+        cond := self.code.as_view()[s.y + 1usize]
+        return cond.op == Lt && cond.x == s.y && cond.at == s.at
+    }
+
+    func describe_checks(view self, layouts: view[Vec[Layout]], exposed: view[]bool, limits: view[]u64, proven: view[]bool, details: edit[Vec[CheckProof]]) {
+        stores := Vec[usize].new()
+        stores.resize(self.Slots.len(), 0usize)
+        multiple := self.code.len()
+        for s in self.code.as_view() {
+            if s.op == Store && s.x >= self.params && !exposed[s.x] {
+                with value := stores.at(s.x) {
+                    if value == 0usize { value = s.y } else { value = multiple }
+                }
+            }
+        }
+        for pos in 0usize..self.code.len() {
+            s := self.code.as_view()[pos]
+            if !bounds_check(s.op) { continue }
+            high := zero[ProofValue]()
+            if s.op == Slice { high = self.proof_value(s.z, stores.as_view(), limits) }
+            with d := details.at(pos) {
+                if s.op == Slice { d.HighNegative = high.negative }
+                if !proven[pos] { continue }
+                d.Proven = true
+                d.By = GuardProof
+                if s.op == IndexPtr && self.iteration_check(s) { d.By = LoopProof; continue }
+                low := self.proof_value(s.y, stores.as_view(), limits)
+                length := self.proof_length(layouts, s.x)
+                if s.op == Slice {
+                    if s.z != 0usize && low.literal && high.literal && (length >= 0i64 || high.upper == 0i64) {
+                        d.By = ConstantProof
+                    }
+                } else if low.upper >= 0i64 && low.upper + self.access_size(s) <= length {
+                    d.By = ConstantProof
+                }
+            }
+        }
+    }
+}

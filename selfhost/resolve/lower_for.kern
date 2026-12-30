@@ -5,6 +5,11 @@ import "std/str"
 
 struct CursorMethod { target: usize; result: usize }
 
+func loop_span(f: view[Unit], n: usize, second: bool) -> ir.Span {
+    if !second { return binding_span(f, n) }
+    return ir.Span { Start: f.ast.second_start(n), End: f.ast.second_end(n) }
+}
+
 impl CursorMethod {
     func call(view self, fn: edit[ir.Function], receiver: usize, index: usize, op: usize, ty: usize, at: ir.Span) -> usize {
         first := fn.Args.len()
@@ -51,7 +56,7 @@ impl Typing {
         }
     }
 
-    func cursor_binding(edit self, f: view[Unit], iter: usize, owner: usize, receiver: usize, index: usize, first: usize, second: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) {
+    func cursor_binding(edit self, f: view[Unit], n: usize, iter: usize, owner: usize, receiver: usize, index: usize, first: usize, second: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) {
         at := ir_span(f, iter)
         mut := self.cursor_edit(first) || self.cursor_edit(second)
         getter := str.String.from("cursor_get")
@@ -75,6 +80,7 @@ impl Typing {
         if errors.len() != 0usize { return }
         if second == 0usize {
             addr := method.call(fn, receiver, index, ir.CallAddr, ty, at)
+            if ctx.source_effects { at = binding_span(f, n) }
             self.loop_binding(first, ty, addr, ctx, fn, at)
         } else {
             value := method.call(fn, receiver, index, ir.Call, ty, at)
@@ -84,7 +90,9 @@ impl Typing {
                 addr := ctx.access_field(fn, ty, value, i, at)
                 field := ctx.layouts.get(ty - ir.Aggregate).Fields.as_view()[i]
                 elem := ctx.layouts.get(field - ir.Aggregate).Fields.as_view()[0usize]
-                self.loop_binding(decl, elem, addr, ctx, fn, at)
+                binding := at
+                if ctx.source_effects { binding = loop_span(f, n, i == 1usize) }
+                self.loop_binding(decl, elem, addr, ctx, fn, binding)
             }
         }
     }
@@ -103,6 +111,7 @@ impl Typing {
     func lower_for(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) {
         iter := f.ast.child(n, 0usize)
         at := ir_span(f, iter)
+        if ctx.source_effects { at = ir_span(f, n) }
         mark := fn.Slots.len()
         index_type := ir.U64
         elem := ir.Void
@@ -177,7 +186,7 @@ impl Typing {
             }
         }
         if cursor != 0usize {
-            self.cursor_binding(f, iter, cursor, seq, index, decl, second, ctx, fn, errors)
+            self.cursor_binding(f, n, iter, cursor, seq, index, decl, second, ctx, fn, errors)
         } else {
             if range || second != 0usize {
                 visible := fn.slot(decl, index_type)
@@ -186,7 +195,9 @@ impl Typing {
             }
             if !range {
                 addr := fn.emit(ir.Op(ir.IndexPtr, elem, seq, index, 0usize, at))
-                self.loop_binding(decl, elem, addr, ctx, fn, at)
+                binding := at
+                if ctx.source_effects { binding = loop_span(f, n, second != 0usize) }
+                self.loop_binding(decl, elem, addr, ctx, fn, binding)
             }
         }
         lp := loop_targets(head, done, fn.Slots.len())

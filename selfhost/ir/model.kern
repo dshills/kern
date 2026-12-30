@@ -212,6 +212,7 @@ struct Step {
     z: usize
     magnitude: u64
     negative: bool
+    internal: bool
     at: Span
     // Zero inherits the containing function's file. Inlined steps keep
     // their defining file plus one, even through another expansion.
@@ -224,7 +225,15 @@ func source_file(file: usize, s: Step) -> usize {
 }
 
 func Op(op: usize, ty: usize, x: usize, y: usize, z: usize, at: Span) -> Step {
-    return Step { op: op, ty: ty, x: x, y: y, z: z, magnitude: 0u64, negative: false, at: at, origin: 0usize }
+    return Step { op: op, ty: ty, x: x, y: y, z: z, magnitude: 0u64, negative: false, internal: false, at: at, origin: 0usize }
+}
+
+// Preserve the trap span and execution semantics for steps introduced
+// by lowering that do not correspond to a public inspection site.
+func Internal(s: Step) -> Step {
+    step := s
+    step.internal = true
+    return step
 }
 
 struct Function nocopy {

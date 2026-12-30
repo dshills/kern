@@ -93,13 +93,20 @@ func effect_rows(g: view[Graph], ctx: view[Lowering], program: edit[ir.Program],
     }
 }
 
-func report_effects(cfg: view[Driver], rows: view[]u8) -> Result[i32, io.IoErr] {
-    target := str.String.from(cfg.target.as_view())
-    if target.len() == 0usize { target = host_target()? }
+func report_analysis(cfg: view[Driver], rows: view[]u8) -> Result[i32, io.IoErr] {
     o := envelope_at(cfg.wire.as_view(), true)
-    o.push_str("{\"target\":")
-    json.write_string(target.as_view(), o)
-    o.push_str(",\"functions\":[")
+    o.push(123u8)
+    if cfg.emit == SHOW_EFFECTS || cfg.emit == SHOW_COPIES {
+        target := str.String.from(cfg.target.as_view())
+        if target.len() == 0usize { target = host_target()? }
+        o.push_str("\"target\":")
+        json.write_string(target.as_view(), o)
+        o.push(44u8)
+    }
+    if cfg.emit == SHOW_EFFECTS { o.push_str("\"functions\":[") }
+    if cfg.emit == SHOW_COPIES { o.push_str("\"copies\":[") }
+    if cfg.emit == SHOW_ALLOCATIONS { o.push_str("\"sites\":[") }
+    if cfg.emit == SHOW_CHECKS { o.push_str("\"checks\":[") }
     o.push_str(rows)
     o.push_str("]},\"diagnostics\":[]}\n")
     io.write_stdout(o.as_view())?

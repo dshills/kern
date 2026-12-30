@@ -1,0 +1,188 @@
+module ir
+import "std/str"
+
+func test_bounds_details() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    array := NewLayout(Fixed, "array", 8usize, false)
+    array.Fields.push(Byte)
+    p.Layouts.push(array)
+    seq := NewLayout(Sequence, "slice", 0usize, false)
+    seq.Fields.push(Byte)
+    p.Layouts.push(seq)
+    slice := Aggregate + 1usize
+    fn := NewFunction(str.String.from("demo.tail"), 0usize, Void, 2usize)
+    fn.borrow_slot(1usize, Aggregate)
+    fn.slot(2usize, U64)
+    at := zero[Span]()
+    first := fn.label()
+    fn.start(first, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate, 0usize, 0usize, 0usize, at))
+    lo := fn.literal(U64, 0u64, false, at)
+    one := fn.literal(U64, 1u64, false, at)
+    i := fn.emit(Op(Load, U64, 1usize, 0usize, 0usize, at))
+    hi := fn.emit(Op(Sub, U64, i, one, 0usize, at))
+    full := fn.emit(Op(Slice, slice, addr, 0usize, 0usize, at))
+    short := fn.emit(Op(Slice, slice, addr, lo, one, at))
+    // At the first slice only the low bound is known. At the next
+    // one the omitted high bound is in range, but i may be too large.
+    negative := fn.emit(Op(Slice, slice, addr, lo, hi, at))
+    unknown := fn.emit(Op(Slice, slice, addr, i, 0usize, at))
+    // Eight bytes fit at zero. A store at hi requires a check whose
+    // success also covers the subsequent load at the same offset.
+    load := fn.emit(Op(LoadBE, U64, full, lo, 0usize, at))
+    store := fn.emit(Op(StoreLE, Void, full, hi, load, at))
+    again := fn.emit(Op(LoadLE, U64, full, hi, 0usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    checks := fn.check_proofs(p.Layouts)
+    proof := fn.bounds(p.Layouts)
+    expect(checks.len() == fn.code.len())
+    for pos in 0usize..fn.code.len() {
+        expect(proof.as_view()[pos] == checks.as_view()[pos].Proven)
+    }
+    expect(!checks.as_view()[hi].Proven)
+    expect(checks.as_view()[full].By == GuardProof)
+    expect(checks.as_view()[short].By == ConstantProof)
+    expect(!checks.as_view()[negative].Proven)
+    expect(checks.as_view()[negative].HighNegative && checks.as_view()[negative].HighFailed)
+    expect(!checks.as_view()[unknown].HighFailed && !checks.as_view()[unknown].Proven)
+    expect(checks.as_view()[load].By == ConstantProof)
+    expect(!checks.as_view()[store].Proven)
+    expect(checks.as_view()[again].By == GuardProof)
+}
+
+func test_bounds_guarded_sum() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    seq := NewLayout(Sequence, "slice", 0usize, false)
+    seq.Fields.push(Byte)
+    p.Layouts.push(seq)
+    fn := NewFunction(str.String.from("demo.sum"), 0usize, Void, 3usize)
+    fn.slot(1usize, Aggregate)
+    i := fn.slot(2usize, U64)
+    w := fn.slot(3usize, U64)
+    at := zero[Span]()
+    entry := fn.label()
+    yes := fn.label()
+    done := fn.label()
+    fn.start(entry, at)
+    x := fn.emit(Op(Load, U64, i, 0usize, 0usize, at))
+    y := fn.emit(Op(Load, U64, w, 0usize, 0usize, at))
+    sum := fn.emit(Op(Add, U64, x, y, 0usize, at))
+    base := fn.emit(Op(Load, Aggregate, 0usize, 0usize, 0usize, at))
+    n := fn.emit(Op(Length, U64, base, 0usize, 0usize, at))
+    ok := fn.emit(Op(Le, Bool, sum, n, 0usize, at))
+    fn.effect(Branch, ok, yes, done, at)
+    fn.start(yes, at)
+    change := fn.literal(U64, 0u64, false, at)
+    a := fn.emit(Op(Load, U64, i, 0usize, 0usize, at))
+    b := fn.emit(Op(Load, U64, w, 0usize, 0usize, at))
+    hi := fn.emit(Op(Add, U64, a, b, 0usize, at))
+    part := fn.emit(Op(Slice, Aggregate, base, a, hi, at))
+    fn.effect(Jump, done, 0usize, 0usize, at)
+    fn.start(done, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    // The repeated sum is covered, but there is no separate low guard.
+    checks := fn.check_proofs(p.Layouts)
+    expect(!checks.as_view()[part].HighFailed && !checks.as_view()[part].Proven)
+    with s := fn.code.at(part) { s.y = 0usize }
+    expect(fn.validate(p))
+    expect(fn.bounds(p.Layouts).as_view()[part])
+    // A write, possible alias, or changed operand invalidates the proof.
+    with s := fn.code.at(change) { s = Op(Store, Void, w, x, 0usize, at) }
+    expect(fn.validate(p))
+    expect(!fn.bounds(p.Layouts).as_view()[part])
+    with s := fn.code.at(change) { s = Op(SlotAddr, U64, i, 0usize, 0usize, at) }
+    expect(fn.validate(p))
+    expect(!fn.bounds(p.Layouts).as_view()[part])
+    with s := fn.code.at(change) { s = Op(Literal, U64, 0usize, 0usize, 0usize, at) }
+    with s := fn.code.at(hi) { s.y = a }
+    expect(fn.validate(p))
+    expect(!fn.bounds(p.Layouts).as_view()[part])
+}
+
+// Keep direct checks independent of how much unrelated code precedes
+// them, including when there is no room for new facts.
+func test_bounds_fixed_storage() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    array := NewLayout(Fixed, "array", 8usize, false)
+    array.Fields.push(Byte)
+    p.Layouts.push(array)
+    seq := NewLayout(Sequence, "slice", 0usize, false)
+    seq.Fields.push(Byte)
+    p.Layouts.push(seq)
+    slice := Aggregate + 1usize
+    fn := NewFunction(str.String.from("demo.fixed"), 0usize, Void, 1usize)
+    fn.borrow_slot(1usize, Aggregate)
+    at := zero[Span]()
+    entry := fn.label()
+    fn.start(entry, at)
+    for i in 0usize..140usize { fn.literal(U64, u64(i), false, at) }
+    addr := fn.emit(Op(SlotAddr, Aggregate, 0usize, 0usize, 0usize, at))
+    lo := fn.literal(U64, 0u64, false, at)
+    one := fn.literal(U64, 1u64, false, at)
+    end := fn.literal(U64, 8u64, false, at)
+    big := fn.literal(U64, 18446744073709551615u64, false, at)
+    full := fn.emit(Op(Slice, slice, addr, 0usize, 0usize, at))
+    valid := fn.emit(Op(LoadBE, U64, full, lo, 0usize, at))
+    empty := fn.emit(Op(Slice, slice, addr, end, end, at))
+    wide := fn.emit(Op(LoadLE, U64, full, one, 0usize, at))
+    wrap := fn.emit(Op(LoadLE, U64, full, big, 0usize, at))
+    past := fn.emit(Op(IndexPtr, Byte, addr, end, 0usize, at))
+    reversed := fn.emit(Op(Slice, slice, addr, end, one, at))
+    partial := fn.emit(Op(Slice, slice, addr, one, end, at))
+    short := fn.emit(Op(LoadBE, U64, partial, lo, 0usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    checks := fn.check_proofs(p.Layouts)
+    expect(checks.as_view()[valid].By == ConstantProof)
+    expect(checks.as_view()[empty].By == ConstantProof)
+    expect(!checks.as_view()[wide].Proven)
+    expect(!checks.as_view()[wrap].Proven)
+    expect(!checks.as_view()[past].Proven)
+    expect(!checks.as_view()[reversed].Proven)
+    expect(!checks.as_view()[short].Proven)
+}
+
+func test_bounds_direct_index_guard() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    seq := NewLayout(Sequence, "slice", 0usize, false)
+    seq.Fields.push(Byte)
+    p.Layouts.push(seq)
+    fn := NewFunction(str.String.from("demo.guarded"), 0usize, Void, 2usize)
+    fn.slot(1usize, Aggregate)
+    fn.slot(2usize, U64)
+    at := zero[Span]()
+    entry := fn.label()
+    yes := fn.label()
+    no := fn.label()
+    done := fn.label()
+    fn.start(entry, at)
+    for n in 0usize..140usize { fn.literal(U64, u64(n), false, at) }
+    base := fn.emit(Op(Load, Aggregate, 0usize, 0usize, 0usize, at))
+    length := fn.emit(Op(Length, U64, base, 0usize, 0usize, at))
+    index := fn.emit(Op(Load, U64, 1usize, 0usize, 0usize, at))
+    cond := fn.emit(Op(Lt, Bool, index, length, 0usize, at))
+    fn.effect(Branch, cond, yes, no, at)
+    fn.start(yes, at)
+    access := fn.emit(Op(IndexPtr, Byte, base, index, 0usize, at))
+    fn.effect(Jump, done, 0usize, 0usize, at)
+    fn.start(no, at)
+    other := fn.code.len()
+    fn.effect(Jump, done, 0usize, 0usize, at)
+    fn.start(done, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    expect(fn.bounds(p.Layouts).as_view()[access])
+    with edge := fn.code.at(other) { edge.x = yes }
+    expect(fn.validate(p))
+    expect(!fn.bounds(p.Layouts).as_view()[access])
+    with edge := fn.code.at(other) { edge.x = done }
+    with test := fn.code.at(cond) { test.op = Le }
+    expect(fn.validate(p))
+    expect(!fn.bounds(p.Layouts).as_view()[access])
+}

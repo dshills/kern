@@ -90,7 +90,11 @@ impl Typing {
                 }
             }
         }
-        result := fn.emit(ir.SyncOp(op, ty, x, y, z, orders, at))
+        step := ir.SyncOp(op, ty, x, y, z, orders, at)
+        // An explicit Shared.clone retains a handle. Only copy(h) is a
+        // source-level deep copy in the inspection schema.
+        if op == ir.SharedClone { step = ir.Internal(step) }
+        result := fn.emit(step)
         if !self.access_result(actual) { fn.cleanup(ctx.layouts, mark, at) }
         return result
     }

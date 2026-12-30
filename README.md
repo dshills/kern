@@ -436,6 +436,12 @@ host requirements and the commands that still require the reference CLI.
 operations and the kinds of traps that can reach each caller. It follows
 destructors, too. You can inspect a library without writing a `main`.
 
+**Where does the work happen?** Use `kern-self show-allocations` and
+`kern-self show-copies` to find the source expressions and see known
+sizes in bytes. `kern-self show-bounds-checks` explains which checks
+Kern proved and suggests guards for the ones that remain. The native
+and Go compilers can [prove different checks](selfhost/PLAN.md#inspecting-source-sites).
+
 **The compiler can report its own test results to an editor or agent.**
 `kern-self check` and `kern-self test` write schema 0.6 JSON by default.
 Use `--human` for a readable summary. An agent can query supported

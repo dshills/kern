@@ -180,8 +180,8 @@ impl Typing {
                 // Evaluate both arguments before either bounds check.
                 i := self.lower_expr(f, f.ast.child(f.ast.child(b, 1usize), 0usize), ctx, fn, errors)
                 j := self.lower_expr(f, f.ast.child(f.ast.child(b, 2usize), 0usize), ctx, fn, errors)
-                left := fn.emit(ir.Op(ir.IndexPtr, ty, base, i, 0usize, at))
-                right := fn.emit(ir.Op(ir.IndexPtr, ty, base, j, 0usize, at))
+                left := fn.emit(ir.Internal(ir.Op(ir.IndexPtr, ty, base, i, 0usize, at)))
+                right := fn.emit(ir.Internal(ir.Op(ir.IndexPtr, ty, base, j, 0usize, at)))
                 fn.effect(ir.Swap, left, right, 0usize, at)
                 fn.cleanup(ctx.layouts, mark, at)
                 return 0usize
@@ -360,7 +360,7 @@ impl Typing {
                     if self.shape(self.value(raw)).tag == ARRAY {
                         bytes := self.intern(SLICE, 0usize, U8, 0usize)
                         slice := self.lower_type(f, x, bytes, ctx, errors)
-                        data = fn.emit(ir.Op(ir.Slice, slice, data, 0usize, 0usize, ir_span(f, x)))
+                        data = fn.emit(ir.Internal(ir.Op(ir.Slice, slice, data, 0usize, 0usize, ir_span(f, x))))
                     }
                     stream := 0usize
                     if str.equal(f.ast.spelling(a), "eprint_str") { stream = 1usize }

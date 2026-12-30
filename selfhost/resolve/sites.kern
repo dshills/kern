@@ -1,0 +1,150 @@
+// Preserve encounter order at equal spans (e.g. overflow before bounds
+// for a multi-byte read). Paths are ordered as displayed to the client.
+module resolve
+import "ir"
+import "std/json"
+import "std/str"
+
+func site_before(a: ir.CostSite, b: ir.CostSite, paths: view[Vec[str.String]]) -> bool {
+    if a.File != b.File { return bytes_before(paths.get(a.File).as_view(), paths.get(b.File).as_view()) }
+    if a.At.Start != b.At.Start { return a.At.Start < b.At.Start }
+    return a.At.End < b.At.End
+}
+
+func sort_sites(rows: edit[]ir.CostSite, buf: edit[]ir.CostSite, paths: view[Vec[str.String]]) {
+    if len(rows) < 2usize { return }
+    mid := len(rows) / 2usize
+    sort_sites(rows[:mid], buf[:mid], paths)
+    sort_sites(rows[mid:], buf[mid:], paths)
+    if !site_before(rows[mid], rows[mid - 1usize], paths) { return }
+    left := 0usize
+    right := mid
+    for i in 0usize..len(rows) {
+        if left < mid && (right == len(rows) || !site_before(rows[right], rows[left], paths)) {
+            buf[i] = rows[left]
+            left = left + 1usize
+        } else {
+            buf[i] = rows[right]
+            right = right + 1usize
+        }
+    }
+    for i in 0usize..len(rows) { rows[i] = buf[i] }
+}
+
+// One unproven specialization keeps a runtime check at the source site.
+// Allocation sizes and successful proofs retain the first occurrence.
+func merge_sites(rows: edit[]ir.CostSite) -> usize {
+    start := 0usize
+    count := 0usize
+    for i in 0usize..len(rows) {
+        r := rows[i]
+        if count == 0usize || r.File != rows[start].File || r.At != rows[start].At { start = count }
+        j := start
+        while j < count && (rows[j].Kind != r.Kind || rows[j].Ty != r.Ty) { j = j + 1usize }
+        if j == count {
+            rows[count] = r
+            count = count + 1usize
+        } else if r.Kind == ir.BoundsCheck {
+            prev := rows[j].Proof
+            if !r.Proof.Proven { prev.Proven = false; prev.By = 0usize }
+            prev.HighFailed = prev.HighFailed || r.Proof.HighFailed
+            prev.HighNegative = prev.HighNegative || r.Proof.HighNegative
+            rows[j].Proof = prev
+        }
+    }
+    return count
+}
+
+func allocation_json(r: ir.CostSite, o: edit[str.String]) {
+    o.push_str(",\"allocator\":\"system\",\"size\":")
+    if r.Sized { o.push_u64(u64(r.Size)) } else { o.push_str("null") }
+    if r.Proof.Proven { o.push_str(",\"label\":\"proven\"") } else { o.push_str(",\"label\":\"unknown\"") }
+}
+
+func copy_json(c: view[Typing], ty: usize, r: ir.CostSite, o: edit[str.String]) {
+    name := str.String.new()
+    c.describe(ty, name)
+    o.push_str(",\"type\":")
+    json.write_string(name.as_view(), o)
+    o.push_str(",\"bytes\":")
+    o.push_u64(u64(r.Size))
+    o.push_str(",\"kind\":")
+    if r.Kind == ir.DeepCopy { o.push_str("\"explicit-deep\"") } else { o.push_str("\"bitwise\"") }
+    o.push_str(",\"heap\":")
+    if r.Heap { o.push_str("true") } else { o.push_str("false") }
+    o.push_str(",\"label\":\"proven\"")
+}
+
+func check_json(f: view[Unit], c: view[Typing], r: ir.CostSite, legacy: bool, o: edit[str.String]) {
+    o.push_str(",\"kind\":\"")
+    if r.Kind == ir.BoundsCheck { o.push_str("bounds") }
+    if r.Kind == ir.OverflowCheck { o.push_str("overflow") }
+    if r.Kind == ir.GenerationCheck { o.push_str("generation") }
+    if r.Kind == ir.DisjointCheck { o.push_str("disjoint") }
+    if r.Proof.Proven {
+        o.push_str("\",\"label\":\"proven\",\"proven_by\":")
+        by := r.provenance()
+        json.write_string(by.as_view(), o)
+    } else { o.push_str("\",\"label\":\"runtime-checked\",\"proven_by\":null") }
+    if legacy { return }
+    if r.Kind == ir.BoundsCheck && !r.Proof.Proven {
+        bounds_reason(f, c, r.At, r.Proof.HighFailed, r.Proof.HighNegative, o)
+    } else { o.push_str(",\"reason\":null,\"hint\":null") }
+}
+
+func site_rows(g: view[Graph], idx: view[Index], c: edit[Typing], ctx: view[Lowering], program: view[ir.Program], libraries: view[]bool, emit: usize, o: edit[str.String]) {
+    query := ir.BoundsSites
+    if emit == SHOW_ALLOCATIONS { query = ir.AllocationSites }
+    ids := Vec[usize].new()
+    if emit == SHOW_COPIES {
+        query = ir.CopySites
+        ids.resize(program.Layouts.len(), 0usize)
+        for i in 0usize..ctx.types.len() {
+            ty := ctx.types.as_view()[i]
+            if ty >= ir.Aggregate {
+                with id := ids.at(ty - ir.Aggregate) { id = i }
+            }
+        }
+    }
+    paths := Vec[str.String].new()
+    for fid in 1usize..g.files.len() {
+        with path := g.files.get(fid).path.as_view() {
+            start := 0usize
+            if str.starts_with(path, g.trim_prefix.as_view()) { start = g.trim_prefix.len() }
+            paths.push(str.String.from(path[start:]))
+        }
+    }
+    rows := program.cost_sites(query, libraries)
+    if emit == SHOW_COPIES {
+        for i in 0usize..rows.len() {
+            with row := rows.at(i) {
+                if row.Binding == 0usize { continue }
+                ref := idx.decls.as_view()[row.Binding - 1usize].at
+                row.At = binding_span(g.files.get(ref.file), ref.node)
+            }
+        }
+    }
+    buf := Vec[ir.CostSite].new()
+    buf.resize(rows.len(), zero[ir.CostSite]())
+    sort_sites(rows.as_edit(), buf.as_edit(), paths)
+    count := merge_sites(rows.as_edit())
+    first := true
+    for i in 0usize..count {
+        r := rows.as_view()[i]
+        fid := r.File + 1usize
+        if !first { o.push(44u8) }
+        first = false
+        o.push_str("{\"loc\":{")
+        json_location(paths.get(r.File).as_view(), r.At.Start, r.At.End, o)
+        o.push(125u8)
+        if emit == SHOW_ALLOCATIONS {
+            allocation_json(r, o)
+        } else if emit == SHOW_COPIES {
+            copy_json(c, ids.as_view()[r.Ty - ir.Aggregate], r, o)
+        } else {
+            c.offset = c.offsets.as_view()[fid]
+            check_json(g.files.get(fid), c, r, g.legacy_checks, o)
+        }
+        o.push(125u8)
+    }
+}

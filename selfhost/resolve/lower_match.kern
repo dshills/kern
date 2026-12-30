@@ -121,7 +121,9 @@ impl Typing {
                             ctx.aliases.push(Alias { decl: decl, addr: ptr })
                         } else {
                             // A read-only Copy binding survives reassignment of the subject.
-                            v := fn.emit(ir.Op(ir.Read, field, ptr, 0usize, 0usize, at))
+                            binding := at
+                            if ctx.source_effects { binding = binding_span(f, f.ast.child(names, j - start)) }
+                            v := fn.emit(ir.Op(ir.Read, field, ptr, 0usize, 0usize, binding))
                             slot := fn.slot(decl, field)
                             fn.effect(ir.Store, slot, v, 0usize, at)
                             fn.live(slot, true)
@@ -197,7 +199,7 @@ impl Typing {
         fn.effect(ir.Unpack, source, failure, 1usize, at)
         op := ir.Load
         if ir.Owns(ctx.layouts, err) { op = ir.Move }
-        e := fn.emit(ir.Op(op, err, failure, 0usize, 0usize, at))
+        e := fn.emit(ir.Internal(ir.Op(op, err, failure, 0usize, 0usize, at)))
         first := fn.Args.len()
         fn.Args.push(e)
         propagated := fn.emit(ir.Op(ir.Variant, fn.Result, first, 1usize, 1usize, at))
@@ -210,6 +212,6 @@ impl Typing {
         fn.effect(ir.Unpack, source, success, 0usize, at)
         op = ir.Load
         if ir.Owns(ctx.layouts, ok) { op = ir.Move }
-        return fn.emit(ir.Op(op, ok, success, 0usize, 0usize, at))
+        return fn.emit(ir.Internal(ir.Op(op, ok, success, 0usize, 0usize, at)))
     }
 }

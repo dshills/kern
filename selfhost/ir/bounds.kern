@@ -166,7 +166,102 @@ impl Function {
         facts.forget(start, start + self.Slots.len())
     }
 
-    func prove_access(view self, layouts: view[Vec[Layout]], facts: edit[Bounds], pos: usize, s: Step) -> bool {
+    // Byte operations receive a sequence even for a fixed array. A full
+    // array-to-slice conversion preserves the array's constant length.
+    func proof_length(view self, layouts: view[Vec[Layout]], seq: usize) -> i64 {
+        source := self.code.as_view()[seq]
+        base := seq
+        if source.op == Slice && source.y == 0usize && source.z == 0usize { base = source.x }
+        with layout := layouts.get(self.step_type(base) - Aggregate) {
+            if layout.Kind == Fixed && u64(layout.Count) < UnknownLimit { return i64(layout.Count) }
+        }
+        return -1i64
+    }
+
+    // A long basic block may exhaust the constraint graph. Literal
+    // checks against fixed storage need no space in that graph. Use
+    // subtraction so an index near usize.max cannot wrap into range.
+    func constant_access(view self, layouts: view[Vec[Layout]], s: Step) -> bool {
+        length := self.proof_length(layouts, s.x)
+        if length < 0i64 { return false }
+        low := 0u64
+        if s.y != 0usize {
+            index := self.code.as_view()[s.y]
+            if index.op != Literal || index.negative { return false }
+            low = index.magnitude
+        }
+        if low > u64(length) { return false }
+        if s.op != Slice { return u64(self.access_size(s)) <= u64(length) - low }
+        if s.z == 0usize { return true }
+        high := self.code.as_view()[s.z]
+        return high.op == Literal && !high.negative && low <= high.magnitude && high.magnitude <= u64(length)
+    }
+
+    // A large function may have no fact slots left for a loop branch.
+    // Check the actual control edge, independently of source spans.
+    func direct_index_guard(view self, layouts: view[Vec[Layout]], pos: usize, s: Step) -> bool {
+        if s.op != IndexPtr || s.y + 3usize >= pos { return false }
+        cond := self.code.as_view()[s.y + 1usize]
+        branch := self.code.as_view()[s.y + 2usize]
+        if cond.op != Lt || cond.x != s.y || branch.op != Branch || branch.x != s.y + 1usize { return false }
+        if self.labels.as_view()[branch.y] != s.y + 3usize || branch.y == branch.z { return false }
+        for i in s.y + 4usize..pos {
+            if self.code.as_view()[i].op == Label { return false }
+        }
+        limit := self.code.as_view()[cond.y]
+        if limit.op == Literal {
+            length := self.proof_length(layouts, s.x)
+            if length < 0i64 || limit.magnitude > u64(length) { return false }
+        } else {
+            // An immediately following length operation always sees
+            // the very same descriptor, even across a loop back edge.
+            if limit.op != Length || limit.x != s.x || cond.y != s.x + 1usize { return false }
+        }
+        // No other edge may enter the guarded block.
+        for i in 0usize..self.code.len() {
+            if i == s.y + 2usize { continue }
+            edge := self.code.as_view()[i]
+            if edge.op == Jump && edge.x == branch.y { return false }
+            if edge.op == Branch && (edge.y == branch.y || edge.z == branch.y) { return false }
+        }
+        return true
+    }
+
+    func access_size(view self, s: Step) -> i64 {
+        if s.op == IndexPtr { return 1i64 }
+        word := s.ty
+        if s.op >= StoreLE { word = self.step_type(s.z) }
+        return i64(width(word) / 8usize)
+    }
+
+    // A guard and a slice may each compute i + width. Share the guard
+    // only for checked sums of unchanged, unaliased value parameters.
+    // Comparing operand IDs alone is unsafe across a loop back edge.
+    func guarded_sum(view self, facts: view[Bounds], exposed: view[]bool, hi: usize, length: usize) -> bool {
+        sum := self.code.as_view()[hi]
+        if sum.op != Add { return false }
+        a := self.code.as_view()[sum.x]
+        b := self.code.as_view()[sum.y]
+        if a.op != Load || b.op != Load || a.x >= self.params || b.x >= self.params || exposed[a.x] || exposed[b.x] { return false }
+        for i in 0usize..facts.edges.len() {
+            edge := facts.edges.as_view()[i]
+            if edge.left >= self.code.len() || edge.left == hi || edge.gap > 0i64 { continue }
+            prev := self.code.as_view()[edge.left]
+            if prev.op != Add || prev.ty != sum.ty { continue }
+            x := self.code.as_view()[prev.x]
+            y := self.code.as_view()[prev.y]
+            if x.op != Load || y.op != Load || a.x != x.x || b.x != y.x { continue }
+            if !facts.proves(edge.right, length, 0i64) { continue }
+            // exposed_slots already accounts for Unpack and indirect writes.
+            for s in self.code.as_view() {
+                if s.op == Store && (s.x == a.x || s.x == b.x) { return false }
+            }
+            return true
+        }
+        return false
+    }
+
+    func prove_access(view self, layouts: view[Vec[Layout]], facts: edit[Bounds], exposed: view[]bool, pos: usize, s: Step, details: edit[Vec[CheckProof]]) -> bool {
         length := s.x
         with base := layouts.get(self.step_type(s.x) - Aggregate) {
             if base.Kind == Fixed && base.Count < 281474976710656usize { facts.same(length, 0usize, i64(base.Count)) }
@@ -174,19 +269,25 @@ impl Function {
         if s.op == Slice {
             hi := s.z
             if hi == 0usize { hi = length }
-            ok := facts.proves(s.y, hi, 0i64) && facts.proves(hi, length, 0i64)
+            low_ok := facts.proves(s.y, hi, 0i64)
+            high_ok := (low_ok || details.len() != 0usize) &&
+                (facts.proves(hi, length, 0i64) || self.guarded_sum(facts, exposed, hi, length))
+            if (!low_ok || !high_ok) && self.constant_access(layouts, s) {
+                low_ok = true
+                high_ok = true
+            }
+            // Record this before learning from the access itself. Overwrite
+            // on each visit since a back edge can weaken incoming facts.
+            if details.len() != 0usize {
+                with d := details.at(pos) { d.HighFailed = !high_ok }
+            }
             facts.add(s.y, hi, 0i64)
             facts.add(hi, length, 0i64)
             if s.y == 0usize { facts.same(pos, hi, 0i64) }
-            return ok
+            return low_ok && high_ok
         }
-        size := 1i64
-        if s.op != IndexPtr {
-            word := s.ty
-            if s.op >= StoreLE { word = self.step_type(s.z) }
-            size = i64(width(word) / 8usize)
-        }
-        ok := facts.proves(s.y, length, -size)
+        size := self.access_size(s)
+        ok := facts.proves(s.y, length, -size) || self.constant_access(layouts, s) || self.direct_index_guard(layouts, pos, s)
         // Execution reaching the next instruction passed this check.
         facts.add(s.y, length, -size)
         return ok
@@ -244,6 +345,11 @@ impl Function {
     }
 
     func bounds(view self, layouts: view[Vec[Layout]]) -> Vec[bool] {
+        details := Vec[CheckProof].new()
+        return self.solve_bounds(layouts, details)
+    }
+
+    func solve_bounds(view self, layouts: view[Vec[Layout]], details: edit[Vec[CheckProof]]) -> Vec[bool] {
         proven := Vec[bool].new()
         needed := false
         vectors := false
@@ -285,7 +391,7 @@ impl Function {
                 facts.forget(pos, pos)
                 if vectors { self.vector_facts(facts, pos, s) }
                 if bounds_check(s.op) {
-                    ok := self.prove_access(layouts, facts, pos, s)
+                    ok := self.prove_access(layouts, facts, exposed.as_view(), pos, s, details)
                     with bit := proven.at(pos) { bit = ok }
                 } else {
                     self.learn(facts, pos, s, exposed.as_view())
@@ -298,6 +404,9 @@ impl Function {
             }
         }
         self.guarded_proofs(layouts, exposed.as_view(), proven)
+        if details.len() != 0usize {
+            self.describe_checks(layouts, exposed.as_view(), limits.as_view(), proven.as_view(), details)
+        }
         return proven
     }
 }

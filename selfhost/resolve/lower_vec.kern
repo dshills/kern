@@ -22,7 +22,7 @@ impl Typing {
         raw := self.concrete(x, ctx)
         if self.shape(expected).tag == SLICE && self.shape(self.value(raw)).tag == ARRAY {
             slice := self.lower_type(f, x, expected, ctx, errors)
-            return fn.emit(ir.Op(ir.Slice, slice, addr, 0usize, 0usize, ir_span(f, x)))
+            return fn.emit(ir.Internal(ir.Op(ir.Slice, slice, addr, 0usize, 0usize, ir_span(f, x))))
         }
         return addr
     }
@@ -55,7 +55,7 @@ impl Typing {
             index := self.lower_expr(f, first, ctx, fn, errors)
             descriptor := fn.emit(ir.Op(ir.VecView, ty, addr, 0usize, 0usize, at))
             inner := self.lower_type(f, n, elem, ctx, errors)
-            return fn.emit(ir.Op(ir.IndexPtr, inner, descriptor, index, ir.PreludeIndex, at))
+            return fn.emit(ir.Internal(ir.Op(ir.IndexPtr, inner, descriptor, index, ir.PreludeIndex, at)))
         }
         op := 0usize
         ty := ir.Void

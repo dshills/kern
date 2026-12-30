@@ -1,0 +1,139 @@
+// Gather occurrences from validated IR before loop guards move checks.
+// The source reporter merges inlined and specialized occurrences later.
+module ir
+import "std/str"
+
+const BitwiseCopy: usize = 1usize
+const DeepCopy: usize = 2usize
+const BoundsCheck: usize = 3usize
+const OverflowCheck: usize = 4usize
+const GenerationCheck: usize = 5usize
+const DisjointCheck: usize = 6usize
+const Allocation: usize = 7usize
+const UserCall: usize = 8usize
+
+struct CostSite {
+    File: usize; At: Span; Kind: usize; Ty: usize
+    Size: usize; Sized: bool; Heap: bool; Binding: usize
+    Proof: CheckProof
+}
+
+impl CostSite {
+    func provenance(view self) -> str.String { return proof_name(self.Proof.By) }
+}
+
+func library_site(name: view[]u8) -> usize {
+    if str.ends_with(name, ".clone") { return DeepCopy }
+    if str.equal(name, "Box.new") { return Allocation }
+    if str.equal(name, "Pool.get") || str.equal(name, "Pool.at") || str.equal(name, "Pool.free") { return GenerationCheck }
+    if str.equal(name, "Pool.get2") || str.equal(name, "Pool.at2") { return DisjointCheck }
+    return 0usize
+}
+
+func specialized_site(name: view[]u8) -> usize {
+    match str.find_byte(name, 91u8) {
+        Some(i) => return library_site(name[:i])
+        None => return library_site(name)
+    }
+}
+
+func bitwise_site(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    if ty < Aggregate || Owns(layouts, ty) || unit_type(layouts, ty) { return false }
+    kind := layouts.get(ty - Aggregate).Kind
+    return kind == Fixed || kind == Record || kind == Tagged || kind == AtomicCell
+}
+
+impl Program {
+    func cost_sites(view self, query: usize, libraries: view[]bool) -> Vec[CostSite] {
+        rows := Vec[CostSite].new()
+        effects := Vec[bool].new()
+        if query == AllocationSites { effects = self.allocation_effects() }
+        callees := Vec[usize].new()
+        for target in self.Funcs.as_view() {
+            if libraries[target.File] { callees.push(specialized_site(target.symbol_name())) } else { callees.push(UserCall) }
+        }
+        for fn in self.Funcs.as_view() {
+            if fn.Imported || fn.Omitted || libraries[fn.File] { continue }
+            proofs := Vec[CheckProof].new()
+            for i in 0usize..fn.code.len() {
+                s := fn.code.as_view()[i]
+                file := source_file(fn.File, s)
+                if s.internal || libraries[file] { continue }
+                row := zero[CostSite]()
+                row.File = file
+                row.At = s.at
+                call := s.op == Call || s.op == CallAddr
+                if call {
+                    row.Kind = callees.as_view()[s.x]
+                    if row.Kind == UserCall { continue }
+                }
+                if s.op == SharedClone { row.Kind = DeepCopy }
+                if query == AllocationSites {
+                    if row.Kind == DeepCopy {
+                        if !Owns(self.Layouts, s.ty) { continue }
+                    } else if call {
+                        if !effects.as_view()[s.x] { continue }
+                    } else if !allocation(s) { continue }
+                    row.Proof.Proven = row.Kind == Allocation || s.op == HandleNew || s.op == HandleTry || s.op == NewScope || s.op == BoxNew
+                    if row.Proof.Proven {
+                        arg := s.x
+                        if call {
+                            arg = 0usize
+                            if s.z == 1usize { arg = fn.Args.as_view()[s.y] }
+                        }
+                        if arg != 0usize {
+                            row.Size = representation(self.Layouts, fn.step_type(arg)).Size
+                            row.Sized = true
+                        }
+                    }
+                    row.Kind = Allocation
+                } else if query == CopySites {
+                    if s.op == Unpack {
+                        // An owned match unpacks all fields at once. Each
+                        // named Copy binding has its own source position.
+                        ty := fn.Slots.as_view()[s.x].ty
+                        count := self.Layouts.get(ty - Aggregate).Starts.as_view()[s.z + 1usize] -
+                            self.Layouts.get(ty - Aggregate).Starts.as_view()[s.z]
+                        for j in 0usize..count {
+                            slot := fn.Slots.as_view()[s.y + j]
+                            if slot.decl == 0usize || !bitwise_site(self.Layouts, slot.ty) { continue }
+                            row.Binding = slot.decl
+                            row.Kind = BitwiseCopy
+                            row.Ty = slot.ty
+                            row.Size = representation(self.Layouts, slot.ty).Size
+                            rows.push(row)
+                        }
+                        continue
+                    }
+                    if row.Kind == DeepCopy {
+                        if s.ty < Aggregate { continue }
+                        row.Heap = Owns(self.Layouts, s.ty)
+                    } else {
+                        if (s.op != Load && s.op != Read) || !bitwise_site(self.Layouts, s.ty) { continue }
+                        row.Kind = BitwiseCopy
+                    }
+                    row.Ty = s.ty
+                    row.Size = representation(self.Layouts, s.ty).Size
+                } else if bounds_check(s.op) {
+                    if s.op == IndexPtr && s.z == PreludeIndex { continue }
+                    if s.op >= LoadLE && fn.access_size(s) > 1i64 {
+                        row.Kind = OverflowCheck
+                        rows.push(row)
+                    }
+                    row.Kind = BoundsCheck
+                    if proofs.len() == 0usize { proofs = fn.check_proofs(self.Layouts) }
+                    row.Proof = proofs.as_view()[i]
+                } else if s.op == ArrayClone {
+                    // The synthesized element loop uses the array's own length.
+                    row.Kind = BoundsCheck
+                    row.Proof.Proven = true
+                    row.Proof.By = LoopProof
+                } else if ((s.op >= Add && s.op <= Mul) || (s.op >= ShiftRight && s.op <= Rem)) && !Floating(s.ty) {
+                    row.Kind = OverflowCheck
+                } else if row.Kind != GenerationCheck && row.Kind != DisjointCheck { continue }
+                rows.push(row)
+            }
+        }
+        return rows
+    }
+}

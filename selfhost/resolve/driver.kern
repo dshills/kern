@@ -20,13 +20,20 @@ struct Driver nocopy {
     files: Vec[str.String]; companions: Vec[str.String]; arguments: Vec[str.String]
 }
 
+func inspection_mode(cmd: view[]u8) -> usize {
+    if str.equal(cmd, "show-effects") { return SHOW_EFFECTS }
+    if str.equal(cmd, "show-allocations") { return SHOW_ALLOCATIONS }
+    if str.equal(cmd, "show-bounds-checks") { return SHOW_CHECKS }
+    if str.equal(cmd, "show-copies") { return SHOW_COPIES }
+    return 0usize
+}
+
 func DriverCommand(cmd: view[]u8) -> bool {
-    return str.equal(cmd, "version") || str.equal(cmd, "--version") || str.equal(cmd, "dev") || str.equal(cmd, "format") || str.equal(cmd, "apply-structured-edit") || str.equal(cmd, "check") || str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "test") || str.equal(cmd, "show-effects")
+    return str.equal(cmd, "version") || str.equal(cmd, "--version") || str.equal(cmd, "dev") || str.equal(cmd, "format") || str.equal(cmd, "apply-structured-edit") || str.equal(cmd, "check") || str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "test") || inspection_mode(cmd) != 0usize
 }
 
 func new_driver(cmd: view[]u8) -> Driver {
-    emit := 0usize
-    if str.equal(cmd, "show-effects") { emit = SHOW_EFFECTS }
+    emit := inspection_mode(cmd)
     if str.equal(cmd, "emit-ir") { emit = EMIT_IR }
     if str.equal(cmd, "emit-llvm") || str.equal(cmd, "build") || str.equal(cmd, "run") { emit = EMIT_LLVM }
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
@@ -75,9 +82,9 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 i = i + 1usize
                 if i >= args.len() || args.get(i).len() == 0usize { return false }
                 if str.equal(arg, "--std") { cfg.std = str.String.from(args.get(i).as_view()) } else if str.equal(arg, "--root") { cfg.home = absolute(cwd, args.get(i).as_view()) } else { cfg.output = absolute(cwd, args.get(i).as_view()) }
-            } else if (cfg.emit == SHOW_EFFECTS || (cfg.check && !cfg.dev)) && str.starts_with(arg, "--target=") {
+            } else if (inspection(cfg.emit) || (cfg.check && !cfg.dev)) && str.starts_with(arg, "--target=") {
                 cfg.target = str.String.from(arg[9usize:])
-            } else if (cfg.test && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.check || cfg.emit == SHOW_EFFECTS) && str.equal(arg, "--env=hosted")) {
+            } else if (cfg.test && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.check || inspection(cfg.emit)) && str.equal(arg, "--env=hosted")) {
                 // The bootstrap compiler has only the hosted native engine.
             } else if cfg.test && str.equal(arg, "--capture") {
                 cfg.capture = true
@@ -133,7 +140,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 cfg.opt = RELEASE_BUILD
             } else if cfg.native && str.equal(arg, "--opt=debug") {
                 cfg.opt = DEBUG_BUILD
-            } else if !cfg.dev && cfg.emit != SHOW_EFFECTS && cfg.emit != 0usize && str.starts_with(arg, "--stack-bytes=") {
+            } else if !cfg.dev && !inspection(cfg.emit) && cfg.emit != 0usize && str.starts_with(arg, "--stack-bytes=") {
                 match str.parse_u64(arg[14usize:]) {
                     Some(bytes) => { if !valid_stack(bytes) { return false }; cfg.stack = bytes }
                     None => return false
@@ -148,9 +155,9 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
             } else if !cfg.dev && cfg.build && str.starts_with(arg, "--emit-llvm=") {
                 if len(arg) == 12usize { return false }
                 cfg.llvm = absolute(cwd, arg[12usize:])
-            } else if !cfg.dev && cfg.native && !cfg.check && cfg.emit != SHOW_EFFECTS && str.equal(arg, "--test-hooks") {
+            } else if !cfg.dev && cfg.native && !cfg.check && !inspection(cfg.emit) && str.equal(arg, "--test-hooks") {
                 cfg.hooks = true
-            } else if !cfg.dev && cfg.native && !cfg.check && cfg.emit != SHOW_EFFECTS && str.starts_with(arg, "--c-source=") {
+            } else if !cfg.dev && cfg.native && !cfg.check && !inspection(cfg.emit) && str.starts_with(arg, "--c-source=") {
                 if !str.ends_with(arg, ".c") { return false }
                 cfg.companions.push(absolute(cwd, arg[11usize:]))
             } else if str.starts_with(arg, "-") || len(arg) == 0usize { return false } else {
