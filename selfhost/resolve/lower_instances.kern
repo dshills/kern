@@ -302,7 +302,7 @@ impl Typing {
                 return
             }
             if !fn.c_signature(ctx.layouts) {
-                f.error(n, "IR_UNSUPPORTED", "expected C scalars, raw pointers or nonempty naturally aligned integer and pointer records", errors)
+                f.error(n, "IR_UNSUPPORTED", "expected C scalars, raw pointers or Copy records of C-compatible fields", errors)
                 return
             }
             for prior in program.Funcs.as_view() {

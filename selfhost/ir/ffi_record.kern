@@ -1,33 +1,113 @@
-// The hosted targets are little-endian. An integer-class C record is
-// passed in up to two words, or in memory. The Kern type never changes.
+// Hosted C record classification. Both targets are little-endian. Only the
+// external bridge uses these shapes. Internal calls keep the Kern type.
 module ir
 import "std/str"
 
-struct CValue { ty: usize; bytes: usize; indirect: bool }
+// A SysV eightbyte uses an integer register, a scalar FP register, or
+// two adjacent f32 values in one vector register. Void means unclassified.
+const CInteger: usize = U64
+const CFloatPair: usize = Aggregate
 
-func c_shape(layouts: view[Vec[Layout]], ty: usize) -> CValue {
-    size := 0usize
-    if ty >= Aggregate && layouts.get(ty - Aggregate).Kind == Record {
-        size = representation(layouts, ty).Size
-    }
-    return CValue { ty: ty, bytes: size, indirect: size > 16usize }
+struct CValue {
+    ty: usize
+    bytes: usize
+    empty: bool
+    indirect: bool
+    low: usize
+    high: usize
+    homogeneous: usize
 }
 
-struct CRegisters { used: usize; arm: bool }
+func c_merge(current: usize, field: usize) -> usize {
+    if field != Float && field != Single { return CInteger }
+    if current == Void { return field }
+    if current == Single && field == Single { return CFloatPair }
+    return CInteger
+}
+
+impl CValue {
+    // Use offsets relative to each parent for layout, but absolute offsets
+    // for register assignment. A packed parent can misalign a nested leaf.
+    func classify(edit self, layouts: view[Vec[Layout]], ty: usize, base: usize, arm: bool) {
+        if ty >= Aggregate && layouts.get(ty - Aggregate).Kind == Record {
+            pos := ty - Aggregate
+            offset := 0usize
+            for i in 0usize..layouts.get(pos).Fields.len() {
+                field := layouts.get(pos).Fields.as_view()[i]
+                child := representation(layouts, field)
+                if !layouts.get(pos).Packed { offset = rounded(offset, child.Alignment) }
+                self.classify(layouts, field, base + offset, arm)
+                if self.indirect { return }
+                offset = offset + child.Size
+            }
+            return
+        }
+        if arm {
+            if ty != Single && ty != Float {
+                self.homogeneous = CInteger
+            } else if self.homogeneous == Void {
+                self.homogeneous = ty
+            } else if self.homogeneous != ty {
+                self.homogeneous = CInteger
+            }
+        } else if base % representation(layouts, ty).Alignment != 0usize {
+            self.indirect = true
+        } else if base < 8usize {
+            self.low = c_merge(self.low, ty)
+        } else {
+            self.high = c_merge(self.high, ty)
+        }
+    }
+}
+
+func c_shape(layouts: view[Vec[Layout]], ty: usize, arm: bool) -> CValue {
+    shape := zero[CValue]()
+    shape.ty = ty
+    if ty < Aggregate || layouts.get(ty - Aggregate).Kind != Record { return shape }
+    shape.bytes = representation(layouts, ty).Size
+    shape.empty = shape.bytes == 0usize
+    if shape.bytes > 32usize || (!arm && shape.bytes > 16usize) {
+        shape.indirect = true
+        return shape
+    }
+    shape.classify(layouts, ty, 0usize, arm)
+    if arm {
+        // AAPCS64 homogeneous floating-point aggregates use one FP
+        // register per member, including three or four doubles.
+        if shape.homogeneous == CInteger { shape.homogeneous = Void }
+        if shape.homogeneous == Single && shape.bytes > 16usize { shape.homogeneous = Void }
+        shape.indirect = shape.homogeneous == Void && shape.bytes > 16usize
+    }
+    return shape
+}
+
+struct CRegisters { used: usize; fp: usize; arm: bool }
 
 impl CRegisters {
     func argument(edit self, layouts: view[Vec[Layout]], ty: usize) -> CValue {
-        arg := c_shape(layouts, ty)
-        // AAPCS64 leaves register assignment to LLVM. SysV requires
-        // rolling back the entire record if either word won't fit.
-        if self.arm || ty == Float || ty == Single || arg.indirect { return arg }
+        arg := c_shape(layouts, ty, self.arm)
+        // LLVM handles AAPCS64 allocation. SysV rolls back both register
+        // banks if either one lacks room for the entire argument.
+        if self.arm || arg.indirect || arg.empty { return arg }
         words := 1usize
-        if arg.bytes > 8usize { words = 2usize }
-        if self.used + words <= 6usize {
-            self.used = self.used + words
+        fp := 0usize
+        if ty == Float || ty == Single || (arg.bytes != 0usize && arg.low != CInteger) { fp = 1usize }
+        if arg.bytes > 8usize {
+            words = 2usize
+            if arg.high != CInteger { fp = fp + 1usize }
+        }
+        if self.used + (words - fp) <= 6usize && self.fp + fp <= 8usize {
+            self.used = self.used + (words - fp)
+            self.fp = self.fp + fp
         } else if arg.bytes != 0usize { arg.indirect = true }
         return arg
     }
+}
+
+func c_word(o: edit[str.String], kind: usize, bytes: usize) {
+    if kind == CFloatPair { o.push_str("<2 x float>"); return }
+    if kind == Float || kind == Single { type_name(o, kind, true); return }
+    ref(o, "i", bytes * 8usize)
 }
 
 impl CValue {
@@ -35,21 +115,32 @@ impl CValue {
         // A hidden result pointer consumes the first SysV integer register.
         used := 0usize
         if self.indirect { used = 1usize }
-        return CRegisters { used: used, arm: options.Arm64 }
+        return CRegisters { used: used, fp: 0usize, arm: options.Arm64 }
     }
 
     func external_type(view self, o: edit[str.String], result: bool, options: HostedCode) {
+        if self.empty { o.push_str("void"); return }
         if self.bytes == 0usize { c_type(o, self.ty, result, options.ExtendC); return }
         if self.indirect {
             if result { o.push_str("void"); return }
             o.push_str("ptr")
             if !options.Arm64 { ref(o, " byval(%t", self.ty); o.push_str(") align 8") }
-        } else if self.bytes <= 8usize {
-            if options.Arm64 && !result { o.push_str("i64") } else { ref(o, "i", self.bytes * 8usize) }
+        } else if self.homogeneous != Void {
+            width := 8usize
+            if self.homogeneous == Single { width = 4usize }
+            ref(o, "[", self.bytes / width)
+            o.push_str(" x ")
+            type_name(o, self.homogeneous, true)
+            o.push_str("]")
         } else if options.Arm64 {
-            o.push_str("[2 x i64]")
+            if self.bytes > 8usize { o.push_str("[2 x i64]") } else if result { ref(o, "i", self.bytes * 8usize) } else { o.push_str("i64") }
+        } else if self.bytes <= 8usize {
+            c_word(o, self.low, self.bytes)
         } else {
-            ref(o, "{ i64, i", (self.bytes - 8usize) * 8usize)
+            o.push_str("{ ")
+            c_word(o, self.low, 8usize)
+            o.push_str(", ")
+            c_word(o, self.high, self.bytes - 8usize)
             o.push_str(" }")
         }
     }
@@ -60,8 +151,12 @@ impl CValue {
     func convert(view self, o: edit[str.String], i: usize, to_c: bool, result: bool, options: HostedCode) {
         if !self.indirect {
             ref(o, "  %buf", i)
-            o.push_str(" = alloca [2 x i64], align 8\n")
-            ref(o, "  store [2 x i64] zeroinitializer, ptr %buf", i)
+            words := 2usize
+            if self.bytes > 16usize { words = 4usize }
+            ref(o, " = alloca [", words)
+            o.push_str(" x i64], align 8\n")
+            ref(o, "  store [", words)
+            ref(o, " x i64] zeroinitializer, ptr %buf", i)
             o.push(10u8)
         } else if to_c && !result {
             ref(o, "  %arg", i)

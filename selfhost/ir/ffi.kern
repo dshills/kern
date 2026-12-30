@@ -9,13 +9,12 @@ func c_value(layouts: view[Vec[Layout]], ty: usize) -> bool {
     if ty - Aggregate >= layouts.len() { return false }
     with l := layouts.get(ty - Aggregate) {
         if l.Kind == Raw { return true }
-        if l.Kind != Record || l.Packed || l.Owned || l.Destructor != 0usize || l.Fields.len() == 0usize { return false }
+        if l.Kind != Record || l.Owned || l.Destructor != 0usize { return false }
     }
     for i in 0usize..layouts.get(ty - Aggregate).Fields.len() {
         field := layouts.get(ty - Aggregate).Fields.as_view()[i]
-        // Inline children precede parents. Floating-point records need
-        // separate SIMD register classification on both architectures.
-        if field >= ty || field == Void || field == Float || field == Single || !c_value(layouts, field) { return false }
+        // Inline record children must precede their parents.
+        if field >= ty || field == Void || !c_value(layouts, field) { return false }
     }
     return true
 }
@@ -102,7 +101,7 @@ impl Function {
 
     // The same signature is used by the declaration, wrapper and call.
     func bridge_signature(view self, id: usize, o: edit[str.String], external: bool, call: bool, layouts: view[Vec[Layout]], options: HostedCode) {
-        ret := c_shape(layouts, self.Result)
+        ret := c_shape(layouts, self.Result, options.Arm64)
         regs := ret.registers(options)
         if external {
             ret.external_type(o, true, options)
@@ -114,18 +113,23 @@ impl Function {
             ref(o, " @f.", id)
         }
         o.push(40u8)
-        if external && ret.indirect {
+        comma := external && ret.indirect
+        if comma {
             ref(o, "ptr sret(%t", self.Result)
             o.push_str(") %out")
-            if self.params != 0usize { o.push_str(", ") }
         }
         for i in 0usize..self.params {
-            if i != 0usize { o.push_str(", ") }
             ty := self.Slots.as_view()[i].ty
+            arg := regs.argument(layouts, ty)
+            // Clang's C extension omits zero-sized arguments entirely.
+            if external && arg.empty { continue }
+            if comma { o.push_str(", ") }
+            comma = true
             if external {
-                arg := regs.argument(layouts, ty)
                 arg.external_type(o, false, options)
+                if arg.homogeneous != Void && !options.MachO { o.push_str(" alignstack(8)") }
             } else { type_name(o, ty, true) }
+            if call && arg.empty { o.push_str(" zeroinitializer"); continue }
             if call && ty >= Aggregate { ref(o, " %arg", i) } else { ref(o, " %p", i) }
         }
         o.push(41u8)
@@ -137,7 +141,7 @@ impl Function {
         } else { o.push_str("define ") }
         self.bridge_signature(id, o, !self.Imported, false, layouts, options)
         o.push_str(" {\nentry:\n")
-        ret := c_shape(layouts, self.Result)
+        ret := c_shape(layouts, self.Result, options.Arm64)
         regs := ret.registers(options)
         if self.Imported && ret.indirect {
             ref(o, "  %out = alloca %t", self.Result)
@@ -146,7 +150,7 @@ impl Function {
         for i in 0usize..self.params {
             ty := self.Slots.as_view()[i].ty
             arg := regs.argument(layouts, ty)
-            if ty < Aggregate { continue }
+            if ty < Aggregate || arg.empty { continue }
             if arg.bytes != 0usize {
                 arg.convert(o, i, self.Imported, false, options)
                 continue
@@ -162,11 +166,16 @@ impl Function {
             o.push_str(", 0\n")
         }
         o.push_str("  ")
-        if self.Result != Void && !(self.Imported && ret.indirect) { o.push_str("%result = ") }
+        if self.Result != Void && !(self.Imported && (ret.indirect || ret.empty)) { o.push_str("%result = ") }
         o.push_str("call ")
         self.bridge_signature(id, o, self.Imported, true, layouts, options)
         o.push(10u8)
-        if ret.bytes != 0usize {
+        if ret.empty {
+            if self.Imported {
+                ref(o, "  ret %t", self.Result)
+                o.push_str(" zeroinitializer\n")
+            } else { o.push_str("  ret void\n") }
+        } else if ret.bytes != 0usize {
             ret.convert(o, self.params, !self.Imported, true, options)
             o.push_str("  ret ")
             if self.Imported { type_name(o, self.Result, true) } else { ret.external_type(o, true, options) }

@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -77,6 +78,11 @@ int main(void) {
     return 0;
 }
 `)
+	runCRecordLibrary(t, dir, write, run)
+}
+
+func runCRecordLibrary(t *testing.T, dir string, write func(string, string), run func(int, any, ...string) []diag.Diagnostic) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	for _, mode := range []string{"debug", "release"} {
@@ -92,15 +98,99 @@ int main(void) {
 			t.Fatalf("%s execute: %v %.500s", mode, err, out)
 		}
 	}
-	for _, record := range []string{
-		"struct S {}",
-		"struct S packed { x: u8; y: u32 }",
-		"struct F { n: f32 }\nstruct S { inner: F }",
+}
+
+// The C function checks the incoming values and changes the result. An
+// identity round trip could pass with two mutually cancelling mistakes.
+func TestSelfhostCRecordsFloatAndPacked(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	var k, c, body strings.Builder
+	k.WriteString(`module demo
+struct Duo { a: f64; b: f64 }
+struct Floats { a: f32; b: f32; c: f32 }
+struct Quad { lo: Duo; hi: Duo }
+struct Large { lo: Quad; extra: f64 }
+struct Mixed { x: f64; y: i32 }
+struct Both { x: f32; y: f64 }
+struct SameWord { x: u32; y: f32 }
+struct Wire packed { tag: u8; value: f64 }
+struct PackedPair packed { x: f32; y: f32 }
+struct Offset packed { tag: u8; pair: PackedPair }
+struct Empty {}
+`)
+	c.WriteString(`#include <stdint.h>
+#include <stdlib.h>
+typedef struct { double a,b; } Duo;
+typedef struct { float a,b,c; } Floats;
+typedef struct { Duo lo,hi; } Quad;
+typedef struct { Quad lo; double extra; } Large;
+typedef struct { double x; int32_t y; } Mixed;
+typedef struct { float x; double y; } Both;
+typedef struct { uint32_t x; float y; } SameWord;
+typedef struct __attribute__((packed)) { uint8_t tag; double value; } Wire;
+typedef struct __attribute__((packed)) { float x,y; } PackedPair;
+typedef struct __attribute__((packed)) { uint8_t tag; PackedPair pair; } Offset;
+typedef struct {} Empty;
+`)
+	for i, tc := range []struct {
+		ty, init, check, field string
+		fp, ints               int
+	}{
+		{"Floats", "1.5f,-2.25f,7.5f", "s.a == 1.5 && s.b == -2.25 && s.c == 7.5", "b", 0, 0},
+		{"Floats", "1.5f,-2.25f,7.5f", "s.a == 1.5 && s.b == -2.25 && s.c == 7.5", "c", 7, 0},
+		{"Quad", "{1,2},{3,4}", "s.lo.a == 1 && s.lo.b == 2 && s.hi.a == 3 && s.hi.b == 4", "hi.b", 0, 0},
+		{"Quad", "{1,2},{3,4}", "s.lo.a == 1 && s.lo.b == 2 && s.hi.a == 3 && s.hi.b == 4", "lo.a", 5, 0},
+		{"Large", "{{1,2},{3,4}},5", "s.lo.hi.b == 4 && s.extra == 5", "extra", 0, 0},
+		{"Mixed", "-1.25,-44", "s.x == -1.25 && s.y == -44", "y", 0, 0},
+		{"Mixed", "-1.25,-44", "s.x == -1.25 && s.y == -44", "x", 8, 0},
+		{"Mixed", "-1.25,-44", "s.x == -1.25 && s.y == -44", "y", 0, 6},
+		{"Both", "1.25f,-9.5", "s.x == 1.25 && s.y == -9.5", "x", 0, 0},
+		{"SameWord", "15,6.25f", "s.x == 15 && s.y == 6.25", "y", 0, 0},
+		{"Wire", "223,77.25", "s.tag == 223 && s.value == 77.25", "value", 0, 0},
+		{"PackedPair", "5.25f,-9.5f", "s.x == 5.25 && s.y == -9.5", "x", 0, 0},
+		{"Offset", "175,{6.5f,4.5f}", "s.tag == 175 && s.pair.x == 6.5 && s.pair.y == 4.5", "pair.y", 0, 0},
 	} {
-		write("api.kern", "module demo\n"+record+"\nextern \"C\" func unsupported(v: S) -> S\n")
-		ds := run(3, nil, "emit-asm", "api.kern")
-		if len(ds) != 1 || ds[0].Code != "INTERNAL" || !strings.Contains(ds[0].Message, "IR_UNSUPPORTED") {
-			t.Fatalf("%s: unexpected diagnostics %+v", record, ds)
+		var kp, cp, args, values strings.Builder
+		for n := 0; n < tc.fp+tc.ints; n++ {
+			kt, ct := "f64", "double"
+			if n >= tc.fp {
+				kt, ct = "u64", "uint64_t"
+			}
+			fmt.Fprintf(&kp, "p%d: %s, ", n, kt)
+			fmt.Fprintf(&cp, "%s p%d, ", ct, n)
+			fmt.Fprintf(&args, "p%d, ", n)
+			fmt.Fprintf(&values, "%d, ", n+1)
 		}
+		fmt.Fprintf(&kp, "s: %s, tag: u64, scale: f64", tc.ty)
+		fmt.Fprintf(&cp, "%s s, uint64_t tag, double scale", tc.ty)
+		args.WriteString("s, tag, scale")
+		fmt.Fprintf(&k, `extern "C" func from_c_%[1]d(%[2]s) -> %[3]s
+contract { requires "caller.c linked" }
+func call_%[1]d(%[2]s) -> %[3]s { unsafe { return from_c_%[1]d(%[4]s) } }
+extern "C" func from_kern_%[1]d(%[2]s) -> %[3]s { return call_%[1]d(%[4]s) }
+`, i, kp.String(), tc.ty, args.String())
+		fmt.Fprintf(&c, `extern %[1]s from_kern_%[2]d(%[3]s);
+%[1]s from_c_%[2]d(%[3]s) {
+    if (!(%[4]s) || tag != 93 || scale != 8.25) exit(%[2]d+101);
+    s.%[5]s = 42;
+    return s;
+}
+`, tc.ty, i, cp.String(), tc.check, tc.field)
+		fmt.Fprintf(&body, "if (from_kern_%d(%s(%s){%s},93,8.25).%s != 42) return %d;\n", i, values.String(), tc.ty, tc.init, tc.field, i+1)
 	}
+	k.WriteString(`extern "C" func noop(a: Empty, n: u64, b: Empty) -> Empty
+contract { requires "noop is linked" }
+func call_noop(a: Empty, n: u64, b: Empty) -> Empty { unsafe { return noop(a,n,b) } }
+extern "C" func empty(a: Empty, n: u64, b: Empty) -> Empty { return call_noop(a,n,b) }
+`)
+	c.WriteString(`extern Empty empty(Empty, uint64_t, Empty);
+static int called;
+Empty noop(Empty a, uint64_t n, Empty b) { called = n == 58; return a; }
+int main(void) {
+    empty((Empty){},58,(Empty){});
+    if (!called) return 90;
+`)
+	write("api.kern", k.String())
+	write("caller.c", c.String()+body.String()+"return 0;\n}\n")
+	runCRecordLibrary(t, dir, write, run)
 }

@@ -630,8 +630,25 @@ to `clone`. IR validation rejects a handle value in place of the borrow.
   the last available argument register. On x86-64 a two-word record that
   cannot fit goes entirely on the stack. The next integer can still use the
   free register. AArch64 uses a separate register for the result address.
-  The emitter rejects empty and packed records and records containing
-  floating-point fields, including through nesting.
+- The same tests exercise packed and floating-point records, including
+  nested fields, arguments following a spilled record, and zero-size
+  parameters and results under Clang's empty-struct extension. The x86-64
+  bridge checks each field's absolute offset for misalignment and reserves
+  integer and floating-point registers together. The AArch64 bridge passes
+  up to four homogeneous floating-point members in separate registers.
+  Direct IR tests reject ownership, void fields, cycles and missing layouts.
+- A generated C caller checked all fields after Kern changed them for
+  564 combinations of packing, scalar types and register pressure. Debug
+  and release passed on macOS arm64 and Linux x86-64, with the C caller
+  and runtime under AddressSanitizer and UndefinedBehaviorSanitizer. GCC
+  callers passed on Linux too. The same cases ran on macOS x86-64 under
+  Rosetta and Linux arm64 under QEMU.
+- Each emulated compiler also regenerated its own target's trimmed release
+  LLVM byte for byte. Linking each pair in separate directories with the
+  same input and output names (`program.ll` and `kern-self`) gave identical
+  binaries. Different names changed the Mach-O UUID on macOS and the ELF
+  file symbol and build ID on Linux. The emulation checks do not qualify
+  a complete native distribution.
 - A separate run generated records with 1 through 25 byte fields, preceded
   by 0, 4, 5, 6, 7 or 8 integer arguments and followed by another integer.
   All 150 combinations passed in each mode on macOS arm64 and Linux x86-64

@@ -1162,6 +1162,40 @@ func test_ir_external_signatures() {
     expect(!fn.validate(p))
 }
 
+func test_ir_external_record_fields() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    inner := NewLayout(Record, "Inner", 1usize, false)
+    inner.Fields.push(Single)
+    inner.ABI = inner.measure(p.Layouts)
+    p.Layouts.push(inner)
+    outer := NewLayout(Record, "Outer", 2usize, false)
+    outer.Packed = true
+    outer.Fields.push(Byte)
+    outer.Fields.push(Aggregate)
+    outer.ABI = outer.measure(p.Layouts)
+    p.Layouts.push(outer)
+    ty := Aggregate + 1usize
+    fn := NewFunction(str.String.from("demo.f0"), 0usize, ty, 0usize)
+    fn.CName = str.String.from("f0")
+    fn.Imported = true
+    expect(fn.validate(p))
+    // The same five bytes use memory on SysV and one word on AArch64.
+    expect(c_shape(p.Layouts, ty, false).indirect)
+    expect(!c_shape(p.Layouts, ty, true).indirect)
+    with child := p.Layouts.at(0usize) { child.Owned = true }
+    expect(!fn.validate(p))
+    with child := p.Layouts.at(0usize) {
+        child.Owned = false
+        with t := child.Fields.at(0usize) { t = Void }
+    }
+    expect(!fn.validate(p))
+    with child := p.Layouts.at(0usize) { with t := child.Fields.at(0usize) { t = ty } }
+    expect(!fn.validate(p))
+    with child := p.Layouts.at(0usize) { with t := child.Fields.at(0usize) { t = ty + 1usize } }
+    expect(!fn.validate(p))
+}
+
 func test_ir_static_bytes() {
     p := New()
     p.Files.push(Source("test.kern", ""))
