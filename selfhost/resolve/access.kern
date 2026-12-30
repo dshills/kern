@@ -240,6 +240,9 @@ impl Typing {
         n := value
         while n != 0usize {
             raw := self.shape(self.fact(n))
+            // Passing the access preserves its permission. Indexing a
+            // constant directly does not make it an assignable place.
+            if n != value && self.symbol(n).kind == syntax.N_CONST { return 0usize }
             if raw.tag == VIEW || raw.tag == EDIT { return raw.tag }
             if raw.tag == TUPLE && self.access_result(self.fact(n)) { return VIEW }
             k := f.ast.kind(n)

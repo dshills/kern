@@ -72,6 +72,12 @@ impl Unit {
             if old.ast.kind(x.node) != self.ast.kind(y.node) { return false }
             if x.start < a || y.start < b || !str.equal(old.ast.source()[a:x.start], self.ast.source()[b:y.start]) { return false }
             if !str.equal(old.ast.source()[x.start:x.end], self.ast.source()[y.start:y.end]) {
+                // An access constant can change the storage borrowed in
+                // an unchanged caller, even in a different module.
+                if self.ast.kind(y.node) == syntax.N_CONST && self.ast.kind(self.ast.child(y.node, 0usize)) == syntax.N_ACCESS {
+                    if old.ast.kind(old.ast.child(x.node, 1usize)) != syntax.N_STRING ||
+                        self.ast.kind(self.ast.child(y.node, 1usize)) != syntax.N_STRING { return false }
+                }
                 self.record_edit(y, names, initializers)
                 self.dirty.push(y.node)
             }

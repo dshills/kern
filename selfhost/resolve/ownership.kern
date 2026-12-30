@@ -62,6 +62,7 @@ impl Typing {
         first := 0usize
         while true {
             k := f.ast.kind(base)
+            if self.qualified_place(f, base) { break }
             if k == syntax.N_PAREN {
                 base = f.ast.child(base, 0usize)
             } else if k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX {
@@ -75,9 +76,10 @@ impl Typing {
             // A thread-local has no local slot, but a match, with or call
             // can borrow it. Compare the complete path so a disjoint field
             // does not look like a second access to the entire global.
-            if id != 0usize && self.symbols.as_view()[id].kind == syntax.N_GLOBAL {
+            root := self.constant_root(id)
+            if root != 0usize && self.symbols.as_view()[root].kind == syntax.N_GLOBAL {
                 if first != 0usize { self.flow_indices(f, n, base, at, 0usize, st, errors) }
-                overlap := self.overlaps_live(f, st, id, n, mode == STORE || mode == CONSUME, st.active.len())
+                overlap := self.overlaps_live(f, st, root, n, mode == STORE || mode == CONSUME, st.active.len())
                 if overlap.found { self.conflict(f, n, overlap, "thread-local place is already borrowed", errors) }
                 return
             }

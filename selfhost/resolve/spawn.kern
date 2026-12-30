@@ -1,7 +1,6 @@
 // Only the two prelude declarations have compiler-defined spawn signatures.
 // A user type with a method called spawn follows ordinary member lookup.
 module resolve
-import "std/str"
 import "syntax"
 
 struct SpawnTypes {
@@ -90,11 +89,11 @@ impl Typing {
         n := expr
         while n != 0usize {
             k := f.ast.kind(n)
-            if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP || (k == syntax.N_FIELDX && self.symbol(n).capability != 0usize) {
+            if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP || self.qualified_place(f, n) {
                 id := self.id(n)
                 origin := self.symbols.as_view()[id].origin
-                if origin != 0usize { return origin }
-                return id
+                if origin != 0usize { return self.constant_root(origin) }
+                return self.constant_root(id)
             }
             if k == syntax.N_CALL {
                 sig := self.shape(self.facts.as_view()[self.offset + n])
@@ -116,10 +115,11 @@ impl Typing {
         n := expr
         while n != 0usize {
             k := f.ast.kind(n)
-            if k == syntax.N_IDENT || (k == syntax.N_FIELDX && self.symbol(n).capability != 0usize) {
+            if k == syntax.N_IDENT || self.qualified_place(f, n) {
                 id := self.id(n)
                 sym := self.symbols.as_view()[id]
                 if id == 0usize { return false }
+                if sym.constant_loan != 0usize { return self.constant_root(id) != 0usize }
                 if id <= scope || sym.kind == syntax.N_GLOBAL { return true }
                 if sym.source == 0usize || !self.access_result(self.fact(sym.source)) { return false }
                 n = sym.source
@@ -200,6 +200,8 @@ impl Typing {
 // The scope owns these borrows until its with-block exits, even when a
 // join handle goes out of scope earlier. Record the path as a source node.
 struct ScopedLoan { scope: usize; root: usize; expr: usize; mutable: bool }
+struct ConstantLoan nocopy { base: usize; parts: Vec[LoanPart] }
+struct LoanPart { kind: u32; field: usize; span: Interval }
 struct Interval { known: bool; lo: u64; hi: u64 }
 
 func interval(f: view[Unit], n: usize) -> Interval {
@@ -220,25 +222,84 @@ func interval(f: view[Unit], n: usize) -> Interval {
 }
 
 impl Typing {
-    func loan_path(view self, f: view[Unit], expr: usize) -> Vec[usize] {
-        parts := Vec[usize].new()
+    func qualified_place(view self, f: view[Unit], n: usize) -> bool {
+        if f.ast.kind(n) != syntax.N_FIELDX { return false }
+        sym := self.symbol(n)
+        return sym.capability != 0usize || sym.kind == syntax.N_CONST || sym.kind == syntax.N_GLOBAL
+    }
+
+    // Store one link per initializer. All links are available by the
+    // ownership pass, including forward references and imported aliases.
+    func record_constant_loan(edit self, f: view[Unit], decl: usize, init: usize) {
+        parts := Vec[LoanPart].new()
+        base := self.path_parts(f, init, parts, true)
+        // A value constant produces a fresh copy on each evaluation.
+        sym := self.symbols.as_view()[base]
+        if sym.kind != syntax.N_GLOBAL && !(sym.kind == syntax.N_CONST && self.access_result(sym.ty)) { base = 0usize }
+        self.constant_loans.push(ConstantLoan { base: base, parts: parts })
+        with entry := self.symbols.at(decl) { entry.constant_loan = self.constant_loans.len() }
+    }
+
+    func constant_root(view self, id: usize) -> usize {
+        root := id
+        remaining := self.constant_loans.len()
+        while self.symbols.as_view()[root].constant_loan != 0usize {
+            // Cycles have no backing place. Lowering diagnoses them.
+            if remaining == 0usize { return 0usize }
+            remaining = remaining - 1usize
+            root = self.constant_loans.get(self.symbols.as_view()[root].constant_loan - 1usize).base
+        }
+        return root
+    }
+
+    // Record fields and literal intervals in declaration-independent form.
+    // A node number in an imported initializer belongs to another AST.
+    func path_parts(view self, f: view[Unit], expr: usize, parts: edit[Vec[LoanPart]], initializer: bool) -> usize {
         n := expr
         while n != 0usize {
             k := f.ast.kind(n)
-            if k == syntax.N_IDENT || (k == syntax.N_FIELDX && self.symbol(n).capability != 0usize) {
+            if k == syntax.N_IDENT || self.qualified_place(f, n) {
+                if self.symbol(n).source == 0usize { return self.id(n) }
                 n = self.symbol(n).source
                 continue
             }
             if k == syntax.N_CALL {
-                tag := self.shape(self.facts.as_view()[self.offset + n]).tag
+                tag := self.shape(self.fact(n)).tag
                 if tag != VIEW && tag != EDIT && tag != TUPLE { break }
+                // A constant may project an unknown offset into its source.
+                // Local bindings still have distinct fields of their own.
+                if initializer {
+                    parts.clear()
+                    parts.push(LoanPart { kind: k, field: 0usize, span: zero[Interval]() })
+                }
                 n = self.projection_source(f, n)
                 continue
             }
-            if k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX {
-                parts.push(n)
+            base := f.ast.child(n, 0usize)
+            if k == syntax.N_FIELDX {
+                key := self.owner_key(self.value(self.fact(base)))
+                field := self.member_index(key, f.ast.spelling(n), syntax.N_FIELD)
+                parts.push(LoanPart { kind: k, field: field, span: zero[Interval]() })
+            } else if k == syntax.N_INDEX || k == syntax.N_SLICEX {
+                parts.push(LoanPart { kind: k, field: 0usize, span: interval(f, n) })
             } else if k != syntax.N_PAREN { break }
-            n = f.ast.child(n, 0usize)
+            n = base
+        }
+        return 0usize
+    }
+
+    func loan_path(view self, f: view[Unit], expr: usize) -> Vec[LoanPart] {
+        parts := Vec[LoanPart].new()
+        root := self.path_parts(f, expr, parts, false)
+        remaining := self.constant_loans.len()
+        while remaining != 0usize {
+            link := self.symbols.as_view()[root].constant_loan
+            if link == 0usize { break }
+            with loan := self.constant_loans.get(link - 1usize) {
+                parts.extend(loan.parts.as_view())
+                root = loan.base
+            }
+            remaining = remaining - 1usize
         }
         return parts
     }
@@ -251,14 +312,15 @@ impl Typing {
             i = i + 1usize
             a := left.as_view()[left.len() - i]
             b := right.as_view()[right.len() - i]
-            if f.ast.kind(a) == syntax.N_FIELDX && f.ast.kind(b) == syntax.N_FIELDX {
-                if !str.equal(f.ast.spelling(a), f.ast.spelling(b)) { return false }
+            if a.kind == syntax.N_FIELDX && b.kind == syntax.N_FIELDX {
+                if a.field == self.members.len() || b.field == self.members.len() { return true }
+                if a.field != b.field { return false }
             } else {
-                l := interval(f, a)
-                r := interval(f, b)
+                l := a.span
+                r := b.span
                 if !l.known || !r.known { return true }
                 if l.hi <= r.lo || r.hi <= l.lo { return false }
-                if f.ast.kind(a) != syntax.N_INDEX || f.ast.kind(b) != syntax.N_INDEX { return true }
+                if a.kind != syntax.N_INDEX || b.kind != syntax.N_INDEX { return true }
             }
         }
         return true

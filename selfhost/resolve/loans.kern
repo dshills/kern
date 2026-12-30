@@ -12,22 +12,23 @@ struct Overlap { found: bool; binding: usize }
 
 // A two-phase edit reserves a local or a path through its fields until
 // argument evaluation ends. Ownership inspection uses the same rule.
-func field_path(f: view[Unit], path: usize) -> bool {
-    base := path
-    while f.ast.kind(base) == syntax.N_FIELDX || f.ast.kind(base) == syntax.N_PAREN {
-        base = f.ast.child(base, 0usize)
-    }
-    return f.ast.kind(base) == syntax.N_IDENT
-}
-
 impl Typing {
+    func field_path(view self, f: view[Unit], path: usize) -> bool {
+        base := path
+        while f.ast.kind(base) == syntax.N_FIELDX || f.ast.kind(base) == syntax.N_PAREN {
+            if self.symbol(base).kind == syntax.N_CONST { return false }
+            base = f.ast.child(base, 0usize)
+        }
+        return f.ast.kind(base) == syntax.N_IDENT && self.symbol(base).kind != syntax.N_CONST
+    }
+
     // A binding has its own identity inside the scope which froze the
     // original place. Follow returned projections but stop at a binding.
     func local_root(view self, f: view[Unit], expr: usize) -> usize {
         n := expr
         while n != 0usize {
             k := f.ast.kind(n)
-            if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP { return self.id(n) }
+            if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP || self.qualified_place(f, n) { return self.constant_root(self.id(n)) }
             if k == syntax.N_CALL && self.access_result(self.fact(n)) {
                 n = self.projection_source(f, n)
             } else if k == syntax.N_PAREN || k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX {
@@ -84,7 +85,7 @@ impl Typing {
             self.conflict(f, site, overlap, "overlapping borrows of the same place", errors)
             return
         }
-        reserved := mode == 2usize && field_path(f, path)
+        reserved := mode == 2usize && self.field_path(f, path)
         st.active.push(Holding { root: root, path: path, write: write, reserved: reserved, loop_view: mode == LOOP_VIEW, binding: 0usize })
     }
 

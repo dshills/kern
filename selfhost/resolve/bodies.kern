@@ -54,6 +54,7 @@ impl Typing {
                     // Constant accesses retain their declared permission at every use.
                     if k == syntax.N_CONST && self.access_result(expected) && self.value(t) == self.value(expected) {
                         self.require_type(f, init, expected, t, errors)
+                        if errors.len() == 0usize { self.record_constant_loan(f, self.id(n), init) }
                     }
                 }
             }

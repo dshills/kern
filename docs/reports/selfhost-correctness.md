@@ -182,6 +182,45 @@ go test -count=1 ./compiler/lower -run '^TestWithConstantSliceExits$'
 go test -count=1 ./tests -run '^TestSelfhostConstSlice'
 ```
 
+## Borrowing through a named slice
+
+At `c338435`, both compilers rejected a conflicting edit to a thread-local
+buffer when the first argument was an inline slice. Naming that slice
+allowed the same edit. This example must fail at the call under Rule 5.4.4.
+
+```kern
+module app
+thread_local data: [8]u8 = zero()
+const Head: edit[]u8 = data[0usize:4usize]
+const Alias: edit[]u8 = Head
+func update(a: edit[]u8, b: edit[]u8) { a[0usize] = b[0usize] }
+func main() { update(Alias, data[3usize:8usize]) }
+```
+
+Changing the second range to `[4usize:8usize]` makes the call valid.
+Both [Go](../../compiler/check/const_access.go) and
+[Kern](../../selfhost/resolve/spawn.kern) follow the declaration through
+imports and aliases. A projected access can borrow anywhere within its
+source. A fresh vector or copied array gives each evaluation separate
+storage. The [regressions](../../tests/selfhost_const_loans_test.go)
+exercise these distinctions and compare a running `kern dev` session
+with a clean check after an imported initializer changes and reverts.
+
+On Linux x86-64 each checker passed 500 generated cases. Pairing the ten
+nonempty ranges in a four-byte array in five call, read and write forms
+gave 330 expected conflicts and 170 valid programs. The expected result
+was computed from the ranges independently of both checkers.
+
+A separate execution check split an imported eight-byte buffer at each
+of the seven internal boundaries. Both compilers wrote to the expected
+bytes in debug and release builds across all 28 runs. Moving the second
+slice back one byte produced `ACC_CONFLICT` in all 28 corresponding builds.
+
+```sh
+go test -count=1 ./compiler/check -run '^Test(ConstantAccessRoots|ImportedConstantAccessEdits)$'
+go test -count=1 ./tests -run '^TestSelfhostConstLoans'
+```
+
 ## Findings and regressions
 
 | Area | Failure | What the tests now require |

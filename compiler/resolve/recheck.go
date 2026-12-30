@@ -5,6 +5,21 @@ import (
 	"github.com/dshills/kern/compiler/source"
 )
 
+// A partial resolution omits the initializer facts the ownership checker
+// needs to trace an access constant to its source. Fall back to the full
+// resolver for those references, including qualified imports.
+func (i *Info) usesAccessConstant() bool {
+	for e := range i.Consts {
+		switch e.(type) {
+		case *ast.Ident, *ast.FieldExpr:
+			if _, ok := i.Types[e].(*Access); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Body is a fresh, unmodified parse of a function or method whose
 // declaration is known to match the checked program.
 type Body struct {
@@ -52,6 +67,16 @@ func RecheckBodies(base *Program, srcs []*source.File, bodies []Body, values []I
 	for i := range values {
 		v := &values[i]
 		if k := v.Const; k != nil {
+			// A different source or range can change conflicts in
+			// unchanged functions, including callers in other modules.
+			if _, ok := k.Type.(*Access); ok {
+				// A string-to-string edit never borrows a named place.
+				_, before := k.Value.(*ast.StringLit)
+				_, after := v.Value.(*ast.StringLit)
+				if !before || !after {
+					return nil
+				}
+			}
 			m := base.Modules[k.Module]
 			c := &fnCtx{r: &r, m: m, file: v.File}
 			c.exprExpect(r.typeScope(m, nil), v.Value, k.Type)
@@ -98,6 +123,9 @@ func RecheckBodies(base *Program, srcs []*source.File, bodies []Body, values []I
 		if len(prog.Diags) != 0 {
 			return nil
 		}
+	}
+	if prog.Info.usesAccessConstant() {
+		return nil
 	}
 	return prog
 }

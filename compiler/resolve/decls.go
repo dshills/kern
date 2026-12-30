@@ -299,8 +299,10 @@ func resolveFiles(files []*source.File, release bool, tokens parser.TokenCache, 
 				for _, d := range f.Decls {
 					fn, ok := d.(*ast.FuncDecl)
 					if ok && fn.Body != nil && fn.Body.Pos == focus.span && prog.Info.Funcs[fn] != nil {
-						focus.fn = fn
 						r.checkFunc(m, f.Name, prog.Info.Funcs[fn], nil)
+						if !prog.Info.usesAccessConstant() {
+							focus.fn = fn
+						}
 						diag.Sort(prog.Diags)
 						return prog
 					}

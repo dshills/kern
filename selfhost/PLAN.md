@@ -634,8 +634,11 @@ syntax trees at matching discovery positions and rebuilds import edges.
 On an unchanged successful snapshot, `check` skips semantic work. After
 edits confined to bodies or initializers, it reruns resolution, checks
 declarations and validates all constant and thread-local initializers
-against their explicit types. It limits body typing and ownership checks
-to changed functions, methods and destructors.
+against their explicit types. It normally limits body typing and ownership
+checks to changed functions, methods and destructors. Changing an access
+constant can make two borrows in an unchanged caller overlap, even across
+modules. That edit requires a full check. Replacing one string literal
+with another keeps the selective path.
 
 A failed check preserves the last successful snapshot. The next
 check compares every file against that snapshot, so a second edit cannot
@@ -1481,7 +1484,7 @@ to the hosted runtime for traps.
 | --- | --- |
 | Free functions, direct calls, recursion and imports | An executable needs a non-generic `main` with a body, no parameters or capability requirements, and an integer or unit result. Parameters may use value, `own`, `view`, `edit` or `out` conventions. |
 | [Constants](resolve/lower_constants.kern) and thread-local storage | Fold Copy literals, references and projections when they require no run-time initialization or destruction. Share immutable Copy tables. Construct move-only values at each use and retain them through the last borrow. Thread-local storage still requires a static Copy initializer. |
-| [Slice constants](resolve/lower_constants.kern) | String literals and their aliases use static storage. Other slice initializers evaluate at each use, including dynamic bounds, accessor calls and projections of temporary arrays or vectors. The declared `view` or `edit` permission must match the initializer. |
+| [Slice constants](resolve/lower_constants.kern) | String literals and their aliases use static storage. Other slice initializers evaluate at each use, including dynamic bounds, accessor calls and projections of temporary arrays or vectors. The declared `view` or `edit` permission must match the initializer. [Borrow checks](resolve/spawn.kern) follow aliases to their backing storage and distinguish disjoint literal ranges from overlapping ones. |
 | [C interop](ir/ffi.kern) | Import and export `extern "C"` functions with scalar or `RawPtr[T]` arguments and results. Passing a record by value still requires target-specific ABI lowering. |
 | [Capabilities](#capability-injection) | Specialize functions and methods for concrete providers. Forward implicit borrows through calls, nested blocks and closures. |
 | [Packed records](ir/abi.kern) | Use byte alignment and omit field padding. Owned fields support copying, replacement and destruction. Inline atomic cells require natural alignment and are rejected. |

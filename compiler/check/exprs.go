@@ -85,12 +85,8 @@ func (f *fn) placeOf(st *flow, e ast.Expr, read bool) *place {
 		if read && len(f.c.diags) == before {
 			f.checkReadable(st, p.root, x.Pos, p.path)
 		}
-		el := pathElem{kind: peIndex}
-		if v, ok := f.constInt(x.Args[0]); ok {
-			el.isConst, el.idx = true, v
-		}
 		np := *p
-		np.path = append(append([]pathElem{}, p.path...), el)
+		np.path = append(append([]pathElem{}, p.path...), f.indexStep(x.Args[0]))
 		return &np
 	case *ast.SliceExpr:
 		before := len(f.c.diags)
@@ -98,35 +94,32 @@ func (f *fn) placeOf(st *flow, e ast.Expr, read bool) *place {
 		if p == nil {
 			return nil
 		}
-		el := pathElem{kind: peSlice, isConst: true}
 		if x.Lo != nil {
 			f.consumeValue(st, x.Lo)
-			if v, ok := f.constInt(x.Lo); ok {
-				el.lo = v
-			} else {
-				el.isConst = false
-			}
-		} else {
-			el.loOpen = true
 		}
 		if x.Hi != nil {
 			f.consumeValue(st, x.Hi)
-			if v, ok := f.constInt(x.Hi); ok {
-				el.hi = v
-			} else {
-				el.isConst = false
-			}
-		} else {
-			el.hiOpen = true
 		}
 		if read && len(f.c.diags) == before {
 			f.checkReadable(st, p.root, x.Pos, p.path)
 		}
 		np := *p
-		np.path = append(append([]pathElem{}, p.path...), el)
+		np.path = append(append([]pathElem{}, p.path...), f.sliceStep(x))
 		return &np
 	}
 	return nil
+}
+
+func (f *fn) indexStep(e ast.Expr) pathElem {
+	i, ok := f.constInt(e)
+	return pathElem{kind: peIndex, idx: i, isConst: ok}
+}
+
+func (f *fn) sliceStep(x *ast.SliceExpr) pathElem {
+	lo, lok := f.constInt(x.Lo)
+	hi, hok := f.constInt(x.Hi)
+	return pathElem{kind: peSlice, lo: lo, hi: hi, loOpen: x.Lo == nil, hiOpen: x.Hi == nil,
+		isConst: (lok || x.Lo == nil) && (hok || x.Hi == nil)}
 }
 
 func (f *fn) constInt(e ast.Expr) (int64, bool) {
@@ -276,11 +269,18 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 	case *ast.Paren:
 		return f.exprUse(st, x.X, use)
 	case *ast.Ident, *ast.FieldExpr, *ast.IndexExpr, *ast.SliceExpr:
-		if p := f.placeOf(st, e, true); p != nil {
-			r := &result{pl: *p, t: t}
-			if _, isSlice := e.(*ast.SliceExpr); isSlice {
+		p := f.placeOf(st, e, true)
+		_, projection := e.(*ast.SliceExpr)
+		var release bool
+		if a, ok := t.(*resolve.Access); ok && f.c.info.Consts[e] {
+			p, release = f.constantPlace(e, a)
+			projection = true
+		}
+		if p != nil {
+			r := &result{pl: *p, t: t, release: release}
+			if projection {
 				r.isAccess = true
-				r.acc = &access{pl: *p, kind: accView, start: f.tick(), end: forever, pos: e.Span()}
+				r.acc = &access{pl: *p, kind: accView, start: f.tick(), end: forever, pos: e.Span(), release: release}
 				if p.perm == ast.ConvEdit {
 					r.acc.kind = accEdit
 				}
@@ -316,12 +316,8 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 				f.consumeValue(st, a)
 			}
 			if base != nil && base.isAccess && len(ix.Args) == 1 {
-				el := pathElem{kind: peIndex}
-				if v, ok := f.constInt(ix.Args[0]); ok {
-					el.isConst, el.idx = true, v
-				}
 				np := base.pl
-				np.path = append(append([]pathElem{}, base.pl.path...), el)
+				np.path = append(append([]pathElem{}, base.pl.path...), f.indexStep(ix.Args[0]))
 				return &result{pl: np, isAccess: true, acc: base.acc, release: base.release, t: t}
 			}
 		}

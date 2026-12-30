@@ -161,7 +161,7 @@ impl Typing {
         if f.ast.kind(callee) == syntax.N_IDENT && self.symbol(callee).kind == 0u32 && str.equal(f.ast.spelling(callee), "len") { return }
         if call.receiver == 1u8 || call.receiver == 2u8 {
             base := f.ast.child(applied_name(f, callee), 0usize)
-            if late == (call.receiver == 2u8 && field_path(f, base)) {
+            if late == (call.receiver == 2u8 && self.field_path(f, base)) {
                 self.explain_borrow(f, base, base, usize(call.receiver), report)
             }
         }
@@ -171,7 +171,7 @@ impl Typing {
             arg := f.ast.child(args, i)
             if param.key == 1usize || param.key == 2usize || param.key == 4usize {
                 value := f.ast.child(arg, 0usize)
-                if late == (param.key == 2usize && field_path(f, value)) {
+                if late == (param.key == 2usize && self.field_path(f, value)) {
                     self.explain_borrow(f, value, arg, param.key, report)
                 }
             }
