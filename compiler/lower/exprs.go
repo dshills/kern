@@ -1103,7 +1103,7 @@ func (fl *fnLower) wideAccess(x *ast.CallExpr, name string, t resolve.Type, edit
 	fl.pendingAccs = append(fl.pendingAccs, opened...)
 	idx := fl.value(x.Args[1].X, usize)
 	last := idx
-	if size := layout.Of(t).Size; size > 1 {
+	if size := layout.ForTarget(fl.l.prog.Target).Of(t).Size; size > 1 {
 		k := fl.constInt(usize, uint64(size-1))
 		fl.emit(&ir.CheckOverflow{Op: "+", L: idx, R: k, Type: "usize", Prov: ir.RuntimeChecked, Pos: x.Pos})
 		last = fl.newValue(usize)

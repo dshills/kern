@@ -110,7 +110,7 @@ func respond(stdout io.Writer, wire string, result any, ds []diag.Diagnostic) in
 }
 
 func showLayout(req Request, wire, optLevel string, srcs []*source.File, stdout, stderr io.Writer) int {
-	prog, ds, err := resolveChecked(srcs, optLevel)
+	prog, ds, err := resolveChecked(srcs, optLevel, req.Target)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}
@@ -121,13 +121,13 @@ func showLayout(req Request, wire, optLevel string, srcs []*source.File, stdout,
 }
 
 // resolveChecked resolves and checks, converting panics to InternalError.
-func resolveChecked(srcs []*source.File, optLevel string) (prog *resolve.Program, ds []diag.Diagnostic, err error) {
+func resolveChecked(srcs []*source.File, optLevel, triple string) (prog *resolve.Program, ds []diag.Diagnostic, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = &InternalError{Err: errorf("%v", r)}
 		}
 	}()
-	prog = resolve.ResolveFor(srcs, optLevel == "release")
+	prog = resolve.ResolveForTarget(srcs, optLevel == "release", triple)
 	if len(prog.Diags) > 0 {
 		return prog, prog.Diags, nil
 	}

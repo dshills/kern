@@ -1106,7 +1106,7 @@ impl Scratch {
             self.mark.resize(n, 0u32)
         }
         // a count past what a usize holds is one no allocation can meet
-        var need: usize = 18446744073709551615usize
+        var need: usize = wrapping_sub(0usize, 1usize)
         match checked_mul(2usize * n + 1usize, 2usize * re.ngroups) {
             Some(v) => { need = v }
             None => { }
@@ -1300,7 +1300,7 @@ func search(re: view[Regex], sc: edit[Scratch], text: view[]u8, from: usize, any
 }
 
 // unset is the offset of a group mark no thread has passed.
-const unset: usize = 18446744073709551615usize
+const unset: usize = wrapping_sub(0usize, 1usize)
 // restore marks, on replay's stack, an entry that puts a group's offset
 // back; no instruction has this number (index_limit).
 const restore: u32 = 4294967295u32

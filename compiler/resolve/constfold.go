@@ -1,11 +1,15 @@
 package resolve
 
-import "github.com/dshills/kern/compiler/ast"
+import (
+	"github.com/dshills/kern/compiler/ast"
+	"github.com/dshills/kern/compiler/target"
+)
 
 // ConstFolder evaluates constants' initializers at compile time and
 // remembers every result, so that a constant built from other constants
 // is folded once however many times it is named.
 type ConstFolder struct {
+	triple string
 	// Dev sessions can override an initializer without mutating the
 	// original program. Record edges even on memoized subexpressions.
 	Overrides  map[string]Initializer
@@ -22,7 +26,12 @@ type foldResult struct {
 
 // NewConstFolder returns an empty folder.
 func NewConstFolder() *ConstFolder {
-	return &ConstFolder{active: map[*ConstDecl]bool{}, done: map[*ConstDecl]foldResult{}}
+	return NewConstFolderForTarget("")
+}
+
+// NewConstFolderForTarget keeps cached constants local to one target.
+func NewConstFolderForTarget(triple string) *ConstFolder {
+	return &ConstFolder{triple: target.Canonical(triple), active: map[*ConstDecl]bool{}, done: map[*ConstDecl]foldResult{}}
 }
 
 // Fold evaluates a constant's initializer when it is built from literals,
@@ -61,7 +70,7 @@ func (f *ConstFolder) Fold(m *Module, k *ConstDecl) (any, bool) {
 }
 
 func (f *ConstFolder) foldExpr(m *Module, t Type, e ast.Expr) (any, bool) {
-	if v, ok := globalInit(t, e); ok {
+	if v, ok := globalInit(t, e, f.triple); ok {
 		return v, true
 	}
 	switch x := e.(type) {

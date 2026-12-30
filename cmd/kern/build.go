@@ -115,7 +115,7 @@ func buildCommand(args []string, stdout, stderr io.Writer) int {
 	req := Request{SchemaVersion: diag.SchemaVersion, Command: "build", Files: pr.Names()}
 	if cfg.Library() {
 		if opts.ObjectCache != "" {
-			return fail(stdout, "CLI_INVALID_FLAGS", "--cache is unavailable for wasm64 builds")
+			return fail(stdout, "CLI_INVALID_FLAGS", "--cache is unavailable for WebAssembly builds")
 		}
 		req.Target = cfg.Triple
 		return wasmCommand(req, diag.SchemaVersion, pr, cfg, wasm.Options{Opt: opts.Opt, Out: out, EmitLLVM: opts.EmitLLVM}, stdout, stderr)

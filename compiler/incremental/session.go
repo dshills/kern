@@ -52,7 +52,7 @@ func (s *Session) CheckWithTokens(srcs []*source.File, cfg Config, tokens parser
 		return ds, st, nil
 	}
 
-	prog := resolve.ResolveWithTokens(srcs, false, tokens)
+	prog := resolve.ResolveWithTokensForTarget(srcs, false, tokens, cfg.Target)
 	if ds := prog.Diags; len(ds) > 0 {
 		// A broken intermediate edit must neither replace good entries
 		// nor expose a previous program for testing.
@@ -70,7 +70,7 @@ func (s *Session) CheckWithTokens(srcs []*source.File, cfg Config, tokens parser
 	mods, _ := group(srcs, parsed)
 	order, ok := depOrder(mods)
 	if !ok {
-		return full(srcs), Stats{Modules: len(mods), Rechecked: names(mods)}, nil
+		return fullForTarget(srcs, cfg.Target), Stats{Modules: len(mods), Rechecked: names(mods)}, nil
 	}
 
 	// Unlike persistent entries these cannot outlive their compiler, so

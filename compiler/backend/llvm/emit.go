@@ -23,8 +23,8 @@ type Options struct {
 	// Freestanding emits `kern_main` for the freestanding startup code
 	// instead of `main`.
 	Freestanding bool
-	// Wasm emits a Memory64 library. StackBytes is the usable, rounded
-	// stack size, excluding the 16-byte null guard.
+	// Wasm emits a Wasm library for the selected triple. StackBytes is the
+	// usable, rounded stack size, excluding the 16-byte null guard.
 	Wasm bool
 	// StackCheck inserts the freestanding stack-limit check in every
 	// prologue (spec §6); off only through the unsafe build option.
@@ -102,7 +102,7 @@ func emitWith(mod *ir.Module, opts Options) (*emitter, string, []error) {
 		e.rec = &recording{}
 	}
 	if opts.Wasm {
-		if opts.Triple != target.Wasm64 || mod.Entry != "" || len(mod.Tests) != 0 ||
+		if !target.IsWasm(opts.Triple) || opts.Sources != nil || mod.Entry != "" || len(mod.Tests) != 0 ||
 			opts.ElideChecks || opts.Freestanding || opts.StackCheck || opts.ASan || opts.TSan {
 			return e, "", []error{fmt.Errorf("incompatible entry or options for a Wasm library")}
 		}

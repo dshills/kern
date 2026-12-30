@@ -23,7 +23,7 @@ func (o BuildOptions) buildTarget(triple string, m *project.Manifest, args []str
 		return c, err
 	}
 	if o.boardFlag || o.scriptFlag || o.startupFlag || o.heapFlag || o.NoStackCheck || o.ElideChecks || o.Debug || o.Backtrace || o.TestHooks || len(args) > 0 {
-		return c, fmt.Errorf("wasm64 libraries reject board settings, unsafe switches, debug information, backtraces, test hooks and program arguments")
+		return c, fmt.Errorf("WebAssembly libraries reject board settings, unsafe switches, debug information, backtraces, test hooks and program arguments")
 	}
 	return c, nil
 }

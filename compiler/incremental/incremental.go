@@ -80,14 +80,14 @@ func Check(dir string, srcs []*source.File, cfg Config) ([]diag.Diagnostic, Stat
 	mods, parseDiags := group(srcs, nil)
 	if len(parseDiags) > 0 {
 		// parse errors are reported by the full path; they are not cached
-		return full(srcs), Stats{Modules: len(mods), Rechecked: names(mods)}, nil
+		return fullForTarget(srcs, cfg.Target), Stats{Modules: len(mods), Rechecked: names(mods)}, nil
 	}
 	st := Stats{Modules: len(mods)}
 	order, ok := depOrder(mods)
 	if !ok {
 		// No usable dependency order: rely on the full check.
 		st.Rechecked = names(mods)
-		return full(srcs), st, nil
+		return fullForTarget(srcs, cfg.Target), st, nil
 	}
 	// the keys from the stored interface hashes: when every module hits,
 	// the stored diagnostics are the answer
@@ -113,7 +113,7 @@ func Check(dir string, srcs []*source.File, cfg Config) ([]diag.Diagnostic, Stat
 		}
 		return out, st, nil
 	}
-	prog := resolve.Resolve(srcs)
+	prog := resolve.ResolveForTarget(srcs, false, cfg.Target)
 	if ds := prog.Diags; len(ds) > 0 {
 		// a request with resolution errors is not cached: the check phase
 		// did not run, so no per-module result would be complete
@@ -165,7 +165,7 @@ func checkResolved(prog *resolve.Program, order []*module, cfg Config, compiler 
 			return nil, st, fmt.Errorf("incremental: module %s did not resolve", m.name)
 		}
 		h := sha256.New()
-		h.Write(iface.CheckInterface(rm, srcBytes))
+		h.Write(iface.CheckInterfaceForTarget(rm, srcBytes, cfg.Target))
 		_, _ = fmt.Fprintf(h, "\nerrors=%v\n", len(mds) > 0)
 		// An importer can infer a type returned by this module from one
 		// of its own imports. Its printed name may stay constant while
@@ -323,8 +323,10 @@ func depOrder(mods []*module) ([]*module, bool) {
 }
 
 // full is the uncached path.
-func full(srcs []*source.File) []diag.Diagnostic {
-	prog := resolve.Resolve(srcs)
+func full(srcs []*source.File) []diag.Diagnostic { return fullForTarget(srcs, "") }
+
+func fullForTarget(srcs []*source.File, triple string) []diag.Diagnostic {
+	prog := resolve.ResolveForTarget(srcs, false, triple)
 	if len(prog.Diags) > 0 {
 		diag.Sort(prog.Diags)
 		return prog.Diags

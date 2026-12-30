@@ -105,7 +105,7 @@ func evaluateBudgets(files []*source.File, optLevel, target string, deps budgetD
 	case mod == nil:
 		return nil, &InternalError{Err: errors.New("budget evaluation: lowering returned no module")}
 	}
-	prog := resolve.ResolveFor(files, optLevel == "release")
+	prog := resolve.ResolveForTarget(files, optLevel == "release", target)
 	if len(prog.Diags) > 0 {
 		return prog.Diags, nil
 	}

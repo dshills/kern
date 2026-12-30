@@ -66,7 +66,7 @@ func ReplaceBodies(old *ir.Module, originalInfo *resolve.Info, prog *resolve.Pro
 	}()
 	l := &lowerer{
 		incremental: true, versions: versions, original: originalInfo,
-		prog: prog, info: originalInfo, mod: &ir.Module{},
+		prog: prog, info: originalInfo, mod: &ir.Module{Target: prog.Target},
 		done:     make(map[string]*ir.Func, len(old.Funcs)),
 		retained: make(map[string]*ir.Global, len(old.Globals)),
 		parent:   map[string]string{}, dtorType: map[string]*resolve.Named{},
@@ -149,7 +149,7 @@ func ReplaceBodies(old *ir.Module, originalInfo *resolve.Info, prog *resolve.Pro
 
 	// Preserve native unit order for retained names. Only reachable new
 	// functions join the snapshot. Never mutate a prior module's index.
-	m := &ir.Module{Name: old.Name, Entry: old.Entry, Tests: old.Tests, TestSetup: old.TestSetup, TestTeardown: old.TestTeardown, Files: sourceFiles(prog), Funcs: make([]*ir.Func, 0, len(live))}
+	m := &ir.Module{Target: old.Target, Name: old.Name, Entry: old.Entry, Tests: old.Tests, TestSetup: old.TestSetup, TestTeardown: old.TestTeardown, Files: sourceFiles(prog), Funcs: make([]*ir.Func, 0, len(live))}
 	for _, f := range old.Funcs {
 		if live[f.Name] {
 			next := l.done[f.Name]

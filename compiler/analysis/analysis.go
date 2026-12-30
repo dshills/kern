@@ -50,20 +50,20 @@ func Layout(prog *resolve.Program, target string) diag.ShowLayoutResult {
 			if layout.Opaque(n) {
 				continue
 			}
-			li := layout.Of(n)
+			li := layout.ForTarget(target).Of(n)
 			tl := diag.TypeLayout{Name: td.QualName(), Size: li.Size, Align: li.Align, Fields: []diag.FieldLayout{}}
 			switch td.Kind {
 			case resolve.KindStruct:
 				for i, f := range td.Fields {
-					tl.Fields = append(tl.Fields, diag.FieldLayout{Name: f.Name, Offset: li.Fields[i], Size: layout.Of(f.Type).Size})
+					tl.Fields = append(tl.Fields, diag.FieldLayout{Name: f.Name, Offset: li.Fields[i], Size: layout.ForTarget(target).Of(f.Type).Size})
 				}
 			case resolve.KindUnion:
 				tl.Fields = append(tl.Fields, diag.FieldLayout{Name: "tag", Offset: 0, Size: li.TagSize})
 				for _, v := range td.Variants {
-					offs := layout.VariantLayout(n, v)
+					offs := layout.ForTarget(target).VariantLayout(n, v)
 					fts := resolve.VariantFieldTypes(n, v)
 					for i, f := range v.Fields {
-						tl.Fields = append(tl.Fields, diag.FieldLayout{Name: v.Name + "." + f.Name, Offset: offs[i], Size: layout.Of(fts[i]).Size})
+						tl.Fields = append(tl.Fields, diag.FieldLayout{Name: v.Name + "." + f.Name, Offset: offs[i], Size: layout.ForTarget(target).Of(fts[i]).Size})
 					}
 				}
 			}
@@ -94,12 +94,12 @@ func Copies(mod *ir.Module, target string) diag.ShowCopiesResult {
 				switch i := in.(type) {
 				case *ir.Load:
 					if isAggregateCopy(i.Dst.Type) {
-						res.Copies = append(res.Copies, diag.Copy{Loc: loc(f, b, i.Pos), Type: i.Dst.Type.String(), Bytes: layout.Of(i.Dst.Type).Size, Kind: diag.CopyBitwise, Heap: false, Label: diag.LabelProven})
+						res.Copies = append(res.Copies, diag.Copy{Loc: loc(f, b, i.Pos), Type: i.Dst.Type.String(), Bytes: layout.ForTarget(target).Of(i.Dst.Type).Size, Kind: diag.CopyBitwise, Heap: false, Label: diag.LabelProven})
 					}
 				case *ir.Call:
 					if (i.Intrinsic == "clone" || isCloneCall(mod, i)) && len(i.Dsts) == 1 {
 						t := i.Dsts[0].Type
-						res.Copies = append(res.Copies, diag.Copy{Loc: loc(f, b, i.Pos), Type: t.String(), Bytes: layout.Of(t).Size, Kind: diag.CopyExplicitDeep, Heap: !resolve.IsCopy(t), Label: diag.LabelProven})
+						res.Copies = append(res.Copies, diag.Copy{Loc: loc(f, b, i.Pos), Type: t.String(), Bytes: layout.ForTarget(target).Of(t).Size, Kind: diag.CopyExplicitDeep, Heap: !resolve.IsCopy(t), Label: diag.LabelProven})
 					}
 				}
 			}
@@ -170,6 +170,7 @@ var allocating = map[string]bool{
 // since the callee may or may not allocate on a given call. The library's
 // own allocations are attributed to the user-level call.
 func Allocations(mod *ir.Module) diag.ShowAllocationsResult {
+	target := mod.Target
 	res := diag.ShowAllocationsResult{Sites: []diag.AllocationSite{}}
 	summaries, _ := effectSummaries(mod)
 	for _, f := range mod.Funcs {
@@ -215,10 +216,10 @@ func Allocations(mod *ir.Module) diag.ShowAllocationsResult {
 				if always {
 					site.Label = diag.LabelProven
 					if len(c.TypeArgs) > 0 && c.TypeArgs[0] != nil {
-						n := layout.Of(c.TypeArgs[0]).Size
+						n := layout.ForTarget(target).Of(c.TypeArgs[0]).Size
 						site.Size = &n
 					} else if len(c.Args) == 1 {
-						n := layout.Of(c.Args[0].Type).Size
+						n := layout.ForTarget(target).Of(c.Args[0].Type).Size
 						site.Size = &n
 					}
 				}

@@ -1,10 +1,12 @@
 package resolve
 
 import (
+	"math"
 	"strconv"
 	"strings"
 
 	"github.com/dshills/kern/compiler/ast"
+	"github.com/dshills/kern/compiler/target"
 )
 
 // scope is a lexical scope for names.
@@ -87,7 +89,12 @@ func (r *resolver) resolveType(m *Module, file string, sc *scope, t ast.TypeExpr
 	case *ast.UnitType:
 		return &Unit{}
 	case *ast.ArrayType:
-		return &Array{Len: t.Len, Elem: r.resolveType(m, file, sc, t.Elem)}
+		elem := r.resolveType(m, file, sc, t.Elem)
+		if r.prog.Target == target.Wasm32 && t.Len > math.MaxUint32 {
+			r.errorf("WASM_ABI", file, t.Pos, "array length %d for [%d]%s does not fit usize on %s", t.Len, t.Len, typeString(elem), r.prog.Target)
+			return &Bad{}
+		}
+		return &Array{Len: t.Len, Elem: elem}
 	case *ast.SliceType:
 		return &Slice{Elem: r.resolveType(m, file, sc, t.Elem)}
 	case *ast.AccessType:

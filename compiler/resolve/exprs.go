@@ -1,12 +1,13 @@
 package resolve
 
 import (
-	"github.com/dshills/kern/compiler/diag"
 	"math"
 	"strings"
 
 	"github.com/dshills/kern/compiler/ast"
+	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/parser"
+	"github.com/dshills/kern/compiler/target"
 )
 
 // exprExpect types e and requires it to be assignable to want.
@@ -36,7 +37,7 @@ func (c *fnCtx) literalFix(e ast.Expr, want Type) {
 	}
 	switch x := e.(type) {
 	case *ast.IntLit:
-		if x.Suffix == "" || x.Text == "" || !IsInteger(want) || !fits(x, p.Name) {
+		if x.Suffix == "" || x.Text == "" || !IsInteger(want) || !fits(x, p.Name, c.r.prog.Target) {
 			return
 		}
 		text := strings.TrimSuffix(x.Text, x.Suffix) + p.Name
@@ -268,7 +269,7 @@ func (c *fnCtx) intLit(x *ast.IntLit, want Type) Type {
 			name = "i64"
 		}
 	}
-	if !fits(x, name) {
+	if !fits(x, name, c.r.prog.Target) {
 		c.errorf("TYPE_MISMATCH", x.Pos, "literal does not fit in %s", name)
 	}
 	return &Prim{Name: name}
@@ -277,7 +278,15 @@ func (c *fnCtx) intLit(x *ast.IntLit, want Type) Type {
 // fits reports whether the literal's value is representable in the integer
 // type name: within its positive limit, or within its negative limit when
 // negated (a negative literal of an unsigned type fits only as zero).
-func fits(x *ast.IntLit, name string) bool {
+func fits(x *ast.IntLit, name, triple string) bool {
+	if triple == target.Wasm32 {
+		switch name {
+		case "isize":
+			name = "i32"
+		case "usize":
+			name = "u32"
+		}
+	}
 	lim := intLimits[name]
 	if !x.Neg {
 		return x.Value <= lim[0]

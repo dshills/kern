@@ -1,5 +1,5 @@
 // Package layout computes type sizes, alignments and field offsets per spec
-// §4.1 for a 64-bit target: struct fields in declaration order with C ABI
+// §4.1 for the selected target: struct fields in declaration order with C ABI
 // alignment and padding; unions as a u8/u16 discriminant at offset 0 followed
 // by the largest payload at the payloads' maximum alignment; arrays as N
 // contiguous elements; scalar accesses as one pointer and sequence accesses
@@ -13,39 +13,66 @@ import (
 	"sync"
 
 	"github.com/dshills/kern/compiler/resolve"
+	"github.com/dshills/kern/compiler/target"
 )
 
-// PtrSize is the pointer size of every supported target (x86-64, AArch64).
+// PtrSize is the native pointer size (x86-64, AArch64).
 const PtrSize = 8
 
-// MaxSize bounds every layout: a size that would exceed it saturates to
-// MaxSize and the type is reported too large by the backend.
+// MaxSize is the exclusive compiler limit. Smaller address spaces impose
+// a tighter limit. Arithmetic saturates at that limit for diagnostics.
 const MaxSize = 1 << 40
 
-// memo caches named-type layouts by declaration identity and instantiation;
+// Context selects the data layout. Its zero value is the native layout.
+// Pass it through every recursive query, even for generic type arguments.
+type Context struct{ wasm32 bool }
+
+// ForTarget returns the layout for a selected target.
+func ForTarget(triple string) Context {
+	return Context{wasm32: target.Canonical(triple) == target.Wasm32}
+}
+
+// PtrSize is the size and alignment of a pointer, usize or isize.
+func (c Context) PtrSize() int {
+	if c.wasm32 {
+		return 4
+	}
+	return PtrSize
+}
+
+// MaxSize is an exclusive limit. A byte count must fit a target usize.
+func (c Context) MaxSize() int {
+	if c.wasm32 {
+		return 1 << 32
+	}
+	return MaxSize
+}
+
+// memo caches layouts by data layout, declaration identity and instantiation;
 // resolved types are immutable, so the cache is global.
 var memo sync.Map
 
 type memoKey struct {
-	decl *resolve.TypeDecl
-	args string
+	context Context
+	decl    *resolve.TypeDecl
+	args    string
 }
 
 // mulSat multiplies with saturation at MaxSize.
-func mulSat(a, b int) int {
+func (c Context) mulSat(a, b int) int {
 	if a == 0 || b == 0 {
 		return 0
 	}
-	if a > MaxSize/b {
-		return MaxSize
+	if a > c.MaxSize()/b {
+		return c.MaxSize()
 	}
 	return a * b
 }
 
 // addSat adds with saturation at MaxSize.
-func addSat(a, b int) int {
-	if a > MaxSize-b {
-		return MaxSize
+func (c Context) addSat(a, b int) int {
+	if a > c.MaxSize()-b {
+		return c.MaxSize()
 	}
 	return a + b
 }
@@ -62,8 +89,11 @@ type Info struct {
 	TagSize int
 }
 
-// Of computes the layout of t.
-func Of(t resolve.Type) Info {
+// Of computes the native layout of t.
+func Of(t resolve.Type) Info { return Context{}.Of(t) }
+
+// Of computes the layout of t for this target.
+func (c Context) Of(t resolve.Type) Info {
 	switch x := t.(type) {
 	case *resolve.Prim:
 		switch x.Name {
@@ -71,6 +101,8 @@ func Of(t resolve.Type) Info {
 			return Info{Size: 1, Align: 1}
 		case "i16", "u16":
 			return Info{Size: 2, Align: 2}
+		case "isize", "usize":
+			return Info{Size: c.PtrSize(), Align: c.PtrSize()}
 		case "i32", "u32", "f32":
 			return Info{Size: 4, Align: 4}
 		}
@@ -79,34 +111,34 @@ func Of(t resolve.Type) Info {
 		return Info{Size: 0, Align: 1}
 	case *resolve.Func:
 		if x.Closure {
-			return Info{Size: 2 * PtrSize, Align: PtrSize} // function and environment
+			return Info{Size: 2 * c.PtrSize(), Align: c.PtrSize()} // function and environment
 		}
-		return Info{Size: PtrSize, Align: PtrSize}
+		return Info{Size: c.PtrSize(), Align: c.PtrSize()}
 	case *resolve.RawPtr:
-		return Info{Size: PtrSize, Align: PtrSize}
+		return Info{Size: c.PtrSize(), Align: c.PtrSize()}
 	case *resolve.Access:
 		if x.Seq {
-			return Info{Size: 2 * PtrSize, Align: PtrSize}
+			return Info{Size: 2 * c.PtrSize(), Align: c.PtrSize()}
 		}
-		return Info{Size: PtrSize, Align: PtrSize}
+		return Info{Size: c.PtrSize(), Align: c.PtrSize()}
 	case *resolve.Slice:
-		return Info{Size: 2 * PtrSize, Align: PtrSize}
+		return Info{Size: 2 * c.PtrSize(), Align: c.PtrSize()}
 	case *resolve.Array:
-		e := Of(x.Elem)
-		return Info{Size: mulSat(e.Size, x.Len), Align: e.Align}
+		e := c.Of(x.Elem)
+		return Info{Size: c.mulSat(e.Size, x.Len), Align: e.Align}
 	case *resolve.Named:
-		key := memoKey{decl: x.Decl, args: x.String()}
+		key := memoKey{context: c, decl: x.Decl, args: x.String()}
 		if v, ok := memo.Load(key); ok {
 			return v.(Info)
 		}
-		li := named(x)
+		li := c.named(x)
 		memo.Store(key, li)
 		return li
 	case *resolve.Tuple:
 		// a tuple of accesses is returned in registers; its in-memory form is a struct of its elements
 		var fields []resolve.Type
 		fields = append(fields, x.Elems...)
-		return structOf(fields)
+		return c.structOf(fields)
 	}
 	return Info{Size: 0, Align: 1}
 }
@@ -126,9 +158,9 @@ func Opaque(n *resolve.Named) bool {
 	return false
 }
 
-func named(n *resolve.Named) Info {
+func (c Context) named(n *resolve.Named) Info {
 	if Opaque(n) {
-		return Info{Size: PtrSize, Align: PtrSize}
+		return Info{Size: c.PtrSize(), Align: c.PtrSize()}
 	}
 	args := typeArgs(n)
 	switch n.Decl.Kind {
@@ -138,9 +170,9 @@ func named(n *resolve.Named) Info {
 			fields = append(fields, resolve.Subst(f.Type, args))
 		}
 		if n.Decl.Packed {
-			return packedOf(fields)
+			return c.packedOf(fields)
 		}
-		return structOf(fields)
+		return c.structOf(fields)
 	case resolve.KindUnion:
 		tagSize := 1
 		if len(n.Decl.Variants) > 256 {
@@ -152,7 +184,7 @@ func named(n *resolve.Named) Info {
 			for _, f := range v.Fields {
 				fields = append(fields, resolve.Subst(f.Type, args))
 			}
-			vi := structOf(fields)
+			vi := c.structOf(fields)
 			if vi.Align > payAlign {
 				payAlign = vi.Align
 			}
@@ -165,19 +197,19 @@ func named(n *resolve.Named) Info {
 		if payAlign > align {
 			align = payAlign
 		}
-		return Info{Size: alignUp(addSat(payload, paySize), align), Align: align, Payload: payload, TagSize: tagSize}
+		return Info{Size: alignUp(c.addSat(payload, paySize), align), Align: align, Payload: payload, TagSize: tagSize}
 	}
 	return Info{Size: 0, Align: 1}
 }
 
-func structOf(fields []resolve.Type) Info {
+func (c Context) structOf(fields []resolve.Type) Info {
 	off, align := 0, 1
 	var offs []int
 	for _, f := range fields {
-		fi := Of(f)
+		fi := c.Of(f)
 		off = alignUp(off, fi.Align)
 		offs = append(offs, off)
-		off = addSat(off, fi.Size)
+		off = c.addSat(off, fi.Size)
 		if fi.Align > align {
 			align = fi.Align
 		}
@@ -186,20 +218,25 @@ func structOf(fields []resolve.Type) Info {
 }
 
 // packedOf lays fields out without padding (a `packed` struct): alignment 1.
-func packedOf(fields []resolve.Type) Info {
+func (c Context) packedOf(fields []resolve.Type) Info {
 	off := 0
 	var offs []int
 	for _, f := range fields {
 		offs = append(offs, off)
-		off = addSat(off, Of(f).Size)
+		off = c.addSat(off, c.Of(f).Size)
 	}
 	return Info{Size: off, Align: 1, Fields: offs}
 }
 
+// VariantLayout returns the native offsets for a union variant.
+func VariantLayout(n *resolve.Named, v *resolve.VariantDecl) []int {
+	return Context{}.VariantLayout(n, v)
+}
+
 // VariantLayout returns the field offsets of a union variant's payload,
 // relative to the union's start. The slice is shared: callers only read it.
-func VariantLayout(n *resolve.Named, v *resolve.VariantDecl) []int {
-	key := variantKey{memoKey{decl: n.Decl, args: n.String()}, v}
+func (c Context) VariantLayout(n *resolve.Named, v *resolve.VariantDecl) []int {
+	key := variantKey{memoKey{context: c, decl: n.Decl, args: n.String()}, v}
 	if offs, ok := variantMemo.Load(key); ok {
 		return offs.([]int)
 	}
@@ -208,11 +245,11 @@ func VariantLayout(n *resolve.Named, v *resolve.VariantDecl) []int {
 	for _, f := range v.Fields {
 		fields = append(fields, resolve.Subst(f.Type, args))
 	}
-	vi := structOf(fields)
-	base := Of(n).Payload
+	vi := c.structOf(fields)
+	base := c.Of(n).Payload
 	out := make([]int, len(vi.Fields))
 	for i, o := range vi.Fields {
-		out[i] = base + o
+		out[i] = c.addSat(base, o)
 	}
 	variantMemo.Store(key, out)
 	return out
@@ -228,6 +265,8 @@ type variantKey struct {
 	v *resolve.VariantDecl
 }
 
+// Alignment divides both size limits, so rounding a saturated offset
+// cannot exceed the limit. The host int holds the intermediate sum.
 func alignUp(n, a int) int {
 	if a <= 1 {
 		return n

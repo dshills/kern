@@ -42,7 +42,7 @@ type Options struct {
 
 // LowerWith is Lower with extra roots.
 func LowerWith(prog *resolve.Program, o Options) (mod *ir.Module, diags []diag.Diagnostic) {
-	l := &lowerer{incremental: o.Incremental, prog: prog, info: prog.Info, mod: &ir.Module{Name: prog.Main.Name, Files: sourceFiles(prog)}, done: map[string]*ir.Func{}, parent: map[string]string{}, dtorType: map[string]*resolve.Named{}}
+	l := &lowerer{incremental: o.Incremental, prog: prog, info: prog.Info, mod: &ir.Module{Target: prog.Target, Name: prog.Main.Name, Files: sourceFiles(prog)}, done: map[string]*ir.Func{}, parent: map[string]string{}, dtorType: map[string]*resolve.Named{}}
 	defer func() {
 		if r := recover(); r != nil {
 			if le, ok := r.(lowerError); ok {
@@ -205,7 +205,7 @@ func (l *lowerer) global(g *resolve.GlobalDecl) *ir.Global {
 func (l *lowerer) constGlobal(k *resolve.ConstDecl) *ir.Global {
 	if l.consts == nil {
 		l.consts = map[*resolve.ConstDecl]*ir.Global{}
-		l.folder = resolve.NewConstFolder()
+		l.folder = resolve.NewConstFolderForTarget(l.prog.Target)
 		if l.incremental {
 			l.folder.Overrides = l.versions.values
 			l.folder.References = make(map[*resolve.ConstDecl][]*resolve.ConstDecl)

@@ -20,6 +20,11 @@ import (
 // before any inline or dead-code simplifications.
 func wasmProgram(t *testing.T, src string, lib ...string) (*ir.Module, []target.Export, []diag.Diagnostic) {
 	t.Helper()
+	return wasmProgramForTarget(t, target.Wasm64, src, lib...)
+}
+
+func wasmProgramForTarget(t *testing.T, triple, src string, lib ...string) (*ir.Module, []target.Export, []diag.Diagnostic) {
+	t.Helper()
 	files := []*source.File{{Name: "m.kern", Bytes: []byte("module m\n" + src + "\n")}}
 	if len(lib) > 0 {
 		files = append(files, &source.File{Name: "lib/lib.kern", Bytes: []byte("module lib\n" + lib[0] + "\n")})
@@ -28,7 +33,7 @@ func wasmProgram(t *testing.T, src string, lib ...string) (*ir.Module, []target.
 	var prevExports []target.Export
 	var mod *ir.Module
 	for _, release := range []bool{false, true} {
-		p := resolve.ResolveFor(files, release)
+		p := resolve.ResolveForTarget(files, release, triple)
 		if len(p.Diags) > 0 {
 			t.Fatalf("resolve: %v", p.Diags)
 		}
@@ -177,5 +182,47 @@ func spare() -> u64 { return use(stamp) }
 extern "C" func run() -> u64 { return use(clean) }`)
 	if len(ds) != 1 || ds[0].Code != "WASM_UNAVAILABLE" || !strings.Contains(ds[0].Message, "kern_now_ns") {
 		t.Fatalf("signature closure missed dependency: %+v", ds)
+	}
+}
+
+func TestWasmWidth(t *testing.T) {
+	const src = `extern "C" func mix(p: RawPtr[u8], n: usize, i: isize, a: i64, b: u64) -> usize { return n }
+extern "C" func ptr(p: RawPtr[u8]) -> RawPtr[u8] { return p }
+extern "C" func signed(i: isize) -> isize { return i }`
+	for _, tc := range []struct {
+		triple string
+		word   byte
+	}{{target.Wasm32, 0x7f}, {target.Wasm64, 0x7e}} {
+		t.Run(tc.triple, func(t *testing.T) {
+			mod, ex, ds := wasmProgramForTarget(t, tc.triple, src)
+			if mod == nil || mod.Target != tc.triple {
+				t.Fatalf("lost target %s after reachability filter: %v", tc.triple, ds)
+			}
+			if len(ds) > 0 || len(ex) != 3 || !bytes.Equal(ex[0].Params, []byte{tc.word, tc.word, tc.word, 0x7e, 0x7e}) {
+				t.Fatalf("unexpected signature: %+v %v", ex, ds)
+			}
+			for _, e := range ex {
+				if !bytes.Equal(e.Results, []byte{tc.word}) {
+					t.Fatalf("unexpected result: %+v", e)
+				}
+			}
+			_, _, ds = wasmProgramForTarget(t, tc.triple, `extern "C" func f() { println() }`)
+			if len(ds) != 1 || ds[0].Code != "WASM_UNAVAILABLE" || !strings.Contains(ds[0].Message, tc.triple) {
+				t.Fatalf("wrong target diagnostic: %v", ds)
+			}
+		})
+	}
+}
+
+func TestWasmLayoutLimit(t *testing.T) {
+	const src = `struct Block[T] { contents: [1073741824]T }
+extern "C" func bytes() -> usize { return size_of[Block[u32]]() }`
+	_, _, ds := wasmProgramForTarget(t, target.Wasm32, src)
+	if len(ds) != 1 || ds[0].Code != "WASM_ABI" || !strings.Contains(ds[0].Message, "4294967296") || !strings.Contains(ds[0].Message, "Block[u32]") ||
+		("module m\n" + src + "\n")[ds[0].Span.Start:ds[0].Span.End] != "size_of[Block[u32]]()" {
+		t.Fatalf("wrong oversized layout diagnostic: %+v", ds)
+	}
+	if _, _, ds := wasmProgramForTarget(t, target.Wasm64, src); len(ds) != 0 {
+		t.Fatalf("wasm64 layout should fit: %+v", ds)
 	}
 }

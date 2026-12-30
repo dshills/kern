@@ -12,6 +12,7 @@ import (
 
 // Module is a lowered program.
 type Module struct {
+	Target  string // canonical target used for layout and word-sized operations
 	Name    string
 	Globals []*Global // live initializers in increasing slot order
 	Funcs   []*Func

@@ -87,7 +87,7 @@ func TestWasmCLISelection(t *testing.T) {
 		t.Fatalf("old request changed wire versions: %+v", conflict)
 	}
 	wasmOK(t, req, "check", "--target="+target.Wasm64)
-	for _, flag := range []string{"--env=hosted", "--env=freestanding", "--target=wasm32", "--target=wasm32-unknown-unknown", "--target=wasm64-wasi"} {
+	for _, flag := range []string{"--env=hosted", "--env=freestanding", "--target=wasm32-wasi", "--target=wasm32-unsupported", "--target=wasm64-wasi"} {
 		wasmReject(t, "CLI_INVALID_FLAGS", "", "check", flag)
 		wasmReject(t, "CLI_INVALID_FLAGS", "", "build", flag)
 	}

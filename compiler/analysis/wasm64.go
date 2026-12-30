@@ -11,6 +11,7 @@ import (
 	"github.com/dshills/kern/compiler/backend/llvm"
 	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/ir"
+	"github.com/dshills/kern/compiler/layout"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/target"
 )
@@ -32,14 +33,21 @@ func SelectWasmEntry(prog *resolve.Program) error {
 			}
 		}
 	}
-	return errors.New("wasm64: missing entry module")
+	return errors.New("missing entry module for Wasm library")
 }
 
 // WasmLibrary checks Rule 6.11 on the validated, unoptimized program
 // without test files. The returned module has a fresh index and shares
 // the live bodies with plain, which the caller can now optimize in place.
 func WasmLibrary(prog *resolve.Program, plain *ir.Module) (*ir.Module, []target.Export, []diag.Diagnostic, error) {
-	const entry = `a wasm64 library needs an extern "C" definition and no main function`
+	triple := target.Canonical(prog.Target)
+	if triple == "" {
+		triple = target.Wasm64
+	}
+	if !target.IsWasm(triple) || plain.Target != "" && target.Canonical(plain.Target) != triple {
+		return nil, nil, nil, fmt.Errorf("inconsistent Wasm library targets: program %q, IR %q", triple, plain.Target)
+	}
+	const entry = `a %s library needs an extern "C" definition and no main function`
 	var roots []*ir.Func
 	for _, file := range prog.Main.Files {
 		for _, decl := range file.Decls {
@@ -48,7 +56,7 @@ func WasmLibrary(prog *resolve.Program, plain *ir.Module) (*ir.Module, []target.
 				continue
 			}
 			if fn.Name == "main" {
-				return nil, nil, []diag.Diagnostic{diag.New("WASM_ENTRY", file.Name, diag.Span(fn.Pos), entry)}, nil
+				return nil, nil, []diag.Diagnostic{diag.New("WASM_ENTRY", file.Name, diag.Span(fn.Pos), entry, triple)}, nil
 			}
 			if fn.Extern != "" && fn.Body != nil {
 				f := plain.Func(prog.Main.Name + "." + fn.Name)
@@ -60,14 +68,14 @@ func WasmLibrary(prog *resolve.Program, plain *ir.Module) (*ir.Module, []target.
 		}
 	}
 	if len(roots) == 0 {
-		return nil, nil, []diag.Diagnostic{diag.New("WASM_ENTRY", prog.Main.Files[0].Name, diag.Span{}, entry)}, nil
+		return nil, nil, []diag.Diagnostic{diag.New("WASM_ENTRY", prog.Main.Files[0].Name, diag.Span{}, entry, triple)}, nil
 	}
 
 	// The cost gate treats every C definition as live. Reuse its edges,
 	// but compute the closure from just the entry module's definitions.
 	cs := NewCallStructure(prog, plain)
 	live := cs.closure(roots)
-	mod := &ir.Module{Name: plain.Name, Files: plain.Files}
+	mod := &ir.Module{Name: plain.Name, Files: plain.Files, Target: triple}
 	var foreign []*resolve.FuncDecl
 	globals := make(map[*ir.Global]bool)
 	for _, f := range plain.Funcs {
@@ -92,14 +100,14 @@ func WasmLibrary(prog *resolve.Program, plain *ir.Module) (*ir.Module, []target.
 			mod.Globals = append(mod.Globals, g)
 		}
 	}
-	if ds := wasmSymbols(foreign); len(ds) != 0 {
+	if ds := wasmSymbols(foreign, triple); len(ds) != 0 {
 		return nil, nil, ds, nil
 	}
 	var exports []target.Export
 	var ds []diag.Diagnostic
 	for _, fd := range foreign {
 		if fd.Module == prog.Main.Name && fd.AST.Body != nil {
-			ex, d := wasmExport(fd)
+			ex, d := wasmExport(fd, triple)
 			if d != nil {
 				ds = append(ds, *d)
 			} else {
@@ -111,9 +119,12 @@ func WasmLibrary(prog *resolve.Program, plain *ir.Module) (*ir.Module, []target.
 		return nil, nil, ds, nil
 	}
 	if errs := ir.Validate(mod); len(errs) != 0 {
-		return nil, nil, nil, fmt.Errorf("wasm64 reachability: %w", errors.Join(errs...))
+		return nil, nil, nil, fmt.Errorf("%s reachability: %w", triple, errors.Join(errs...))
 	}
-	if ds, err := wasmUnavailable(cs, mod); err != nil || len(ds) > 0 {
+	if ds := wasmLayouts(mod, triple); len(ds) != 0 {
+		return nil, nil, ds, nil
+	}
+	if ds, err := wasmUnavailable(cs, mod, triple); err != nil || len(ds) > 0 {
 		return nil, nil, ds, err
 	}
 	return mod, exports, nil, nil
@@ -131,7 +142,7 @@ func wasmReserved(name string) bool {
 }
 
 // Process declarations in source order, independent of IR traversal order.
-func wasmSymbols(decls []*resolve.FuncDecl) []diag.Diagnostic {
+func wasmSymbols(decls []*resolve.FuncDecl, triple string) []diag.Diagnostic {
 	sort.Slice(decls, func(i, j int) bool {
 		a, b := decls[i], decls[j]
 		if a.File != b.File {
@@ -145,12 +156,12 @@ func wasmSymbols(decls []*resolve.FuncDecl) []diag.Diagnostic {
 		name, span := fd.Name, diag.Span(fd.AST.NamePos)
 		switch prev := seen[name]; {
 		case !wasmIdentifier.MatchString(name):
-			ds = append(ds, diag.New("WASM_SYMBOL", fd.File, span, "wasm64 symbol %q must be an ASCII C identifier", name))
+			ds = append(ds, diag.New("WASM_SYMBOL", fd.File, span, "%s symbol %q must be an ASCII C identifier", triple, name))
 		case wasmReserved(name):
-			ds = append(ds, diag.New("WASM_SYMBOL", fd.File, span, "wasm64 reserves symbol %q for the compiler or linker", name))
+			ds = append(ds, diag.New("WASM_SYMBOL", fd.File, span, "%s reserves symbol %q for the compiler or linker", triple, name))
 		case prev != nil:
 			p := prev.AST.NamePos
-			ds = append(ds, diag.New("WASM_SYMBOL", fd.File, span, "wasm64 symbol %q already declared at %s:%d-%d", name, prev.File, p.Start, p.End))
+			ds = append(ds, diag.New("WASM_SYMBOL", fd.File, span, "%s symbol %q already declared at %s:%d-%d", triple, name, prev.File, p.Start, p.End))
 		default:
 			seen[name] = fd
 		}
@@ -160,15 +171,21 @@ func wasmSymbols(decls []*resolve.FuncDecl) []diag.Diagnostic {
 
 // wasmValueType returns the core Wasm binary value type, or zero for
 // types that need a user-written boundary adapter.
-func wasmValueType(t resolve.Type) byte {
+func wasmValueType(t resolve.Type, triple string) byte {
+	word := byte(0x7e)
+	if triple == target.Wasm32 {
+		word = 0x7f
+	}
 	switch t := t.(type) {
 	case *resolve.RawPtr:
-		return 0x7e
+		return word
 	case *resolve.Prim:
 		switch t.Name {
 		case "i32", "u32":
 			return 0x7f
-		case "i64", "u64", "isize", "usize":
+		case "isize", "usize":
+			return word
+		case "i64", "u64":
 			return 0x7e
 		case "f32":
 			return 0x7d
@@ -179,15 +196,15 @@ func wasmValueType(t resolve.Type) byte {
 	return 0
 }
 
-func wasmExport(fd *resolve.FuncDecl) (target.Export, *diag.Diagnostic) {
+func wasmExport(fd *resolve.FuncDecl, triple string) (target.Export, *diag.Diagnostic) {
 	ex := target.Export{Name: fd.Name, File: fd.File, Span: diag.Span(fd.AST.NamePos), Function: fd.Module + "." + fd.Name}
 	bad := func(pos ast.Pos, where string, t resolve.Type) *diag.Diagnostic {
 		d := diag.New("WASM_ABI", fd.File, diag.Span(pos),
-			"wasm64 export %q %s has type %s, use i32, u32, i64, u64, isize, usize, f32, f64 or RawPtr[T]", fd.Name, where, t)
+			"%s export %q %s has type %s, use i32, u32, i64, u64, isize, usize, f32, f64 or RawPtr[T]", triple, fd.Name, where, t)
 		return &d
 	}
 	for i, p := range fd.Params {
-		b := wasmValueType(p.Type)
+		b := wasmValueType(p.Type, triple)
 		if b == 0 {
 			return ex, bad(fd.AST.Params[i].Type.Span(), fmt.Sprintf("parameter %d", i+1), p.Type)
 		}
@@ -197,13 +214,69 @@ func wasmExport(fd *resolve.FuncDecl) (target.Export, *diag.Diagnostic) {
 		if _, unit := t.(*resolve.Unit); unit {
 			continue
 		}
-		b := wasmValueType(t)
+		b := wasmValueType(t, triple)
 		if i != 0 || b == 0 {
 			return ex, bad(fd.AST.Ret[i].Span(), "result", t)
 		}
 		ex.Results = append(ex.Results, b)
 	}
 	return ex, nil
+}
+
+// Check concrete layouts after specialization. An intrinsic such as
+// size_of[T] can use a type without ever creating storage for its value.
+func wasmLayouts(mod *ir.Module, triple string) []diag.Diagnostic {
+	ctx := layout.ForTarget(triple)
+	var ds []diag.Diagnostic
+	seen := map[diag.Loc]bool{}
+	check := func(t resolve.Type, at diag.Loc) {
+		for {
+			switch x := t.(type) {
+			case *resolve.Access:
+				t = x.Elem
+			case *resolve.Slice:
+				t = x.Elem
+			case *resolve.RawPtr:
+				t = x.Elem
+			case *resolve.Named, *resolve.Array, *resolve.Tuple:
+				if !seen[at] && ctx.Of(t).Size >= ctx.MaxSize() {
+					ds = append(ds, diag.New("WASM_ABI", at.File, at.Span,
+						"layout of %s is at least %d bytes, too large for %s", t, ctx.MaxSize(), triple))
+					seen[at] = true
+				}
+				return
+			default:
+				return
+			}
+		}
+	}
+	for _, f := range mod.Funcs {
+		at := diag.Loc{File: f.File, Span: diag.Span(f.Pos)}
+		for _, local := range f.Locals {
+			check(local.Type, at)
+		}
+		for _, t := range f.Rets {
+			check(t, at)
+		}
+		for _, b := range f.Blocks {
+			for _, in := range b.Instrs {
+				site := wasmSite{f, b, in}
+				if call, ok := in.(*ir.Call); ok {
+					for _, t := range call.TypeArgs {
+						check(t, site.loc())
+					}
+				}
+				if g := wasmGlobal(in); g != nil {
+					check(g.Type, site.loc())
+				}
+				for _, val := range ir.Defs(in) {
+					check(val.Type, site.loc())
+				}
+			}
+		}
+	}
+	diag.Sort(ds)
+	return ds
 }
 
 // wasmGlobal finds places backed by a module variable or aggregate constant.
@@ -254,10 +327,10 @@ func (s wasmSite) loc() diag.Loc {
 // wasmUnavailable combines the emitter's actual runtime requests with
 // operations that don't go through a runtime call (e.g. atomic loads).
 // Propagate a library cause backwards to each first user site only.
-func wasmUnavailable(cs *CallStructure, mod *ir.Module) ([]diag.Diagnostic, error) {
-	refs, errs := llvm.EmitRecorded(mod, llvm.Options{Triple: target.Wasm64, Wasm: true})
+func wasmUnavailable(cs *CallStructure, mod *ir.Module, triple string) ([]diag.Diagnostic, error) {
+	refs, errs := llvm.EmitRecorded(mod, llvm.Options{Triple: triple, Wasm: true})
 	if len(errs) != 0 {
-		return nil, fmt.Errorf("wasm64 requirements: %w", errors.Join(errs...))
+		return nil, fmt.Errorf("%s requirements: %w", triple, errors.Join(errs...))
 	}
 	callers := map[*ir.Func][]wasmSite{}
 	type cause struct {
@@ -326,7 +399,7 @@ func wasmUnavailable(cs *CallStructure, mod *ir.Module) ([]diag.Diagnostic, erro
 		if len(names) > 1 {
 			name += fmt.Sprintf(" and %d more", len(names)-1)
 		}
-		ds = append(ds, diag.New("WASM_UNAVAILABLE", l.File, l.Span, "operation requires %s, unavailable on %s", name, target.Wasm64))
+		ds = append(ds, diag.New("WASM_UNAVAILABLE", l.File, l.Span, "operation requires %s, unavailable on %s", name, triple))
 	}
 	// diag.Sort is stable. Break ties before sorting by file/start/code.
 	sort.Slice(ds, func(i, j int) bool { return ds[i].Span.End < ds[j].Span.End })

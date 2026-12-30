@@ -231,7 +231,7 @@ func (s *Session) CheckEdits(srcs []*source.File, cfg Config, tokens parser.Toke
 			// also keeps diagnostic locations and suggested fixes exact.
 			if len(bodies) == 1 && len(edits.values) == 0 {
 				body := bodies[0]
-				if prog, fn := resolve.ResolveBody(srcs, tokens, body.Original.File, body.Decl.Body.Pos); fn != nil {
+				if prog, fn := resolve.ResolveBodyForTarget(srcs, tokens, body.Original.File, body.Decl.Body.Pos, cfg.Target); fn != nil {
 					ds := prog.Diags
 					if len(ds) == 0 {
 						ds = check.CheckFunction(prog, body.Original.File, fn)

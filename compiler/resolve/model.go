@@ -192,6 +192,7 @@ func newModule(name string) *Module {
 
 // Program is the result of resolving a set of files plus the prelude.
 type Program struct {
+	Target  string // canonical triple, empty for the default native target
 	Core    *Module
 	Main    *Module
 	Modules map[string]*Module

@@ -311,7 +311,7 @@ func (e *emitter) namedGlue(b *strings.Builder, n *resolve.Named) {
 func (e *emitter) declare(name, sig string) {
 	// Bare-metal checks inventory just the kern_ runtime API. Wasm
 	// has no console, so include unprefixed output calls as well.
-	if e.rec != nil && (strings.HasPrefix(name, "kern_") || e.opts.Triple == target.Wasm64 && isRuntimeEntry(name)) {
+	if e.rec != nil && (strings.HasPrefix(name, "kern_") || target.IsWasm(e.opts.Triple) && isRuntimeEntry(name)) {
 		r := e.rec
 		e.rec.refs = append(e.rec.refs, RuntimeRef{Symbol: name, Func: r.f, Block: r.b, Instr: r.in})
 	}

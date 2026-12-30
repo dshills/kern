@@ -47,7 +47,7 @@ func (fd *FuncDecl) SourceName() string {
 // Only the requested functions and initializers get fresh expression facts.
 // Never publish this partial program as a complete resolution.
 func RecheckBodies(base *Program, srcs []*source.File, bodies []Body, values []Initializer) *Program {
-	prog := &Program{Core: base.Core, Main: base.Main, Modules: base.Modules, Info: newInfo(nil), Sources: srcs}
+	prog := &Program{Target: base.Target, Core: base.Core, Main: base.Main, Modules: base.Modules, Info: newInfo(nil), Sources: srcs}
 	r := resolver{prog: prog, core: prog.Core}
 	for i := range values {
 		v := &values[i]
@@ -60,7 +60,7 @@ func RecheckBodies(base *Program, srcs []*source.File, bodies []Body, values []I
 			}
 			v.Info = prog.Info
 		} else {
-			init, ok := globalInit(v.Global.Type, v.Value)
+			init, ok := globalInit(v.Global.Type, v.Value, base.Target)
 			if !ok {
 				return nil
 			}

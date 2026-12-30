@@ -97,7 +97,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			if arg == "--" {
 				break
 			}
-			if arg == "--env=wasm" || arg == "--target=wasm64" || arg == "--target="+target.Wasm64 {
+			if arg == "--env=wasm" || strings.HasPrefix(arg, "--target=") && target.IsWasm(strings.TrimPrefix(arg, "--target=")) {
 				return fail(stdout, "CLI_INVALID_FLAGS", wasmHostHint)
 			}
 		}
@@ -332,6 +332,8 @@ func runCheck(req Request, wire string, srcs []*source.File, human bool, cacheDi
 		if err != nil {
 			err = &InternalError{Err: err}
 		}
+	} else if target.IsWasm(cfg.Target) {
+		ds, err = checkFilesForTarget(srcs, cfg.Target)
 	} else {
 		ds, err = checkHook(srcs)
 	}
@@ -363,8 +365,8 @@ func checkExtras(srcs []*source.File, ds []diag.Diagnostic, cfg incremental.Conf
 		ds = append(ds, tds...)
 		diag.Sort(ds)
 	}
-	if len(ds) == 0 && cfg.Target == target.Wasm64 {
-		_, _, ds, err := prepareWasm(project.Result{Files: srcs, Manifest: deps.manifest, Entry: deps.entryCount}, cfg.Opt)
+	if len(ds) == 0 && target.IsWasm(cfg.Target) {
+		_, _, ds, err := prepareWasm(project.Result{Files: srcs, Manifest: deps.manifest, Entry: deps.entryCount}, cfg.Opt, cfg.Target)
 		return ds, err
 	}
 	if len(ds) == 0 {
@@ -552,13 +554,17 @@ func (e *InternalError) Error() string { return "internal: " + e.Err.Error() }
 func (e *InternalError) Unwrap() error { return e.Err }
 
 // CheckFiles resolves and checks files, converting panics to InternalError.
-func CheckFiles(srcs []*source.File) (ds []diag.Diagnostic, err error) {
+func CheckFiles(srcs []*source.File) ([]diag.Diagnostic, error) {
+	return checkFilesForTarget(srcs, "")
+}
+
+func checkFilesForTarget(srcs []*source.File, triple string) (ds []diag.Diagnostic, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = &InternalError{Err: fmt.Errorf("%v", r)}
 		}
 	}()
-	prog := resolve.Resolve(srcs)
+	prog := resolve.ResolveForTarget(srcs, false, triple)
 	if len(prog.Diags) > 0 {
 		return prog.Diags, nil
 	}

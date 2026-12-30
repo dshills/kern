@@ -335,7 +335,7 @@ func heap_free(p: RawPtr[u8], size: usize, align: usize) {
 func elems_bytes[T](n: usize) -> Option[usize] {
     esize := size_of[T]()
     if esize == 0usize { return Some(0usize) }
-    if n > 18446744073709551615usize / esize { return None }
+    if n > wrapping_sub(0usize, 1usize) / esize { return None }
     return Some(n * esize)
 }
 
@@ -516,7 +516,7 @@ impl Vec[T] {
     }
     // grow doubles the capacity (first_cap elements at first).
     func grow(edit self) {
-        if self.cap > 9223372036854775807usize { trap_kind(oom) }
+        if self.cap > wrapping_sub(0usize, 1usize) / 2usize { trap_kind(oom) }
         n := first_cap[T]()
         if self.cap > 0usize { n = self.cap * 2usize }
         self.reserve(n)
@@ -540,7 +540,7 @@ impl Vec[T] {
     // when that is more, so a run of small extends stays amortized like a
     // run of pushes.
     func grow_to(edit self, n: usize) {
-        if self.cap > 9223372036854775807usize { trap_kind(oom) }
+        if self.cap > wrapping_sub(0usize, 1usize) / 2usize { trap_kind(oom) }
         want := first_cap[T]()
         if self.cap > 0usize { want = self.cap * 2usize }
         if want < n { want = n }
@@ -653,13 +653,13 @@ impl Vec[T] {
     }
     // try_grow and try_grow_to are grow and grow_to.
     func try_grow(edit self) -> Result[(), AllocErr] {
-        if self.cap > 9223372036854775807usize { return Err(OutOfMemory) }
+        if self.cap > wrapping_sub(0usize, 1usize) / 2usize { return Err(OutOfMemory) }
         n := first_cap[T]()
         if self.cap > 0usize { n = self.cap * 2usize }
         return self.try_reserve(n)
     }
     func try_grow_to(edit self, n: usize) -> Result[(), AllocErr] {
-        if self.cap > 9223372036854775807usize { return Err(OutOfMemory) }
+        if self.cap > wrapping_sub(0usize, 1usize) / 2usize { return Err(OutOfMemory) }
         want := first_cap[T]()
         if self.cap > 0usize { want = self.cap * 2usize }
         if want < n { want = n }
@@ -937,13 +937,13 @@ impl[T, A: Allocator] VecIn[T, A] {
     }
     // try_grow and try_grow_to are Vec's growth steps, with its guard.
     func try_grow(edit self) -> Result[(), AllocErr] {
-        if self.cap > 9223372036854775807usize { return Err(OutOfMemory) }
+        if self.cap > wrapping_sub(0usize, 1usize) / 2usize { return Err(OutOfMemory) }
         n := first_cap[T]()
         if self.cap > 0usize { n = self.cap * 2usize }
         return self.try_reserve(n)
     }
     func try_grow_to(edit self, n: usize) -> Result[(), AllocErr] {
-        if self.cap > 9223372036854775807usize { return Err(OutOfMemory) }
+        if self.cap > wrapping_sub(0usize, 1usize) / 2usize { return Err(OutOfMemory) }
         want := first_cap[T]()
         if self.cap > 0usize { want = self.cap * 2usize }
         if want < n { want = n }
@@ -1076,7 +1076,7 @@ impl Pool[T] {
     // buffer_bytes is n slots' bytes, or None when unrepresentable.
     func buffer_bytes(view self, n: usize) -> Option[usize] {
         st := self.stride()
-        if n > 18446744073709551615usize / st { return None }
+        if n > wrapping_sub(0usize, 1usize) / st { return None }
         return Some(n * st)
     }
     // meta_at and elem_at address slot i's metadata and element.
@@ -1101,7 +1101,7 @@ impl Pool[T] {
     func grow(edit self) -> bool {
         n := 8usize
         if self.cap > 0usize {
-            if self.cap > 2147483648usize { return false }
+            if self.cap > 2147483648usize || self.cap > wrapping_sub(0usize, 1usize) / 2usize { return false }
             n = self.cap * 2usize
         }
         var bytes: usize = 0usize
@@ -1367,7 +1367,7 @@ impl Arena[T] {
     func grow(edit self) -> bool {
         n := 8usize
         if self.cap > 0usize {
-            if self.cap > 2147483648usize { return false }
+            if self.cap > 2147483648usize || self.cap > wrapping_sub(0usize, 1usize) / 2usize { return false }
             n = self.cap * 2usize
         }
         var bytes: usize = 0usize
@@ -1503,7 +1503,7 @@ impl[T, A: Allocator] ArenaIn[T, A] {
     func try_grow(edit self) -> Result[(), AllocErr] {
         n := 8usize
         if self.cap > 0usize {
-            if self.cap > 2147483648usize { return Err(OutOfMemory) }
+            if self.cap > 2147483648usize || self.cap > wrapping_sub(0usize, 1usize) / 2usize { return Err(OutOfMemory) }
             n = self.cap * 2usize
         }
         var bytes: usize = 0usize
@@ -1662,7 +1662,7 @@ impl[T, A: Allocator] PoolIn[T, A] {
     }
     func buffer_bytes(view self, n: usize) -> Option[usize] {
         st := self.stride()
-        if n > 18446744073709551615usize / st { return None }
+        if n > wrapping_sub(0usize, 1usize) / st { return None }
         return Some(n * st)
     }
     contract { requires "i < cap" }
@@ -1680,7 +1680,7 @@ impl[T, A: Allocator] PoolIn[T, A] {
     func try_grow(edit self) -> Result[(), AllocErr] {
         n := 8usize
         if self.cap > 0usize {
-            if self.cap > 2147483648usize { return Err(OutOfMemory) }
+            if self.cap > 2147483648usize || self.cap > wrapping_sub(0usize, 1usize) / 2usize { return Err(OutOfMemory) }
             n = self.cap * 2usize
         }
         var bytes: usize = 0usize

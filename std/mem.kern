@@ -32,7 +32,7 @@ func page_size() -> usize { return mem_page_size() }
 func pages_for(size: usize) -> Option[usize] {
     page := mem_page_size()
     if size == 0usize { return Some(page) }
-    if size > 18446744073709551615usize - (page - 1usize) { return None }
+    if size > wrapping_sub(0usize, 1usize) - (page - 1usize) { return None }
     return Some((size + (page - 1usize)) / page * page)
 }
 
@@ -93,7 +93,7 @@ contract { ensures "p addresses n mapped bytes until release, or n is 0" }
 func map_file(f: view[io.File], writable: bool) -> Result[Mapping, io.IoErr] {
     m := f.metadata()?
     if m.size == 0u64 { return Ok(Mapping { p: zero(), n: 0usize, writable: writable }) }
-    if m.size > 9223372036854775807u64 { return Err(io.error_of(io.ErrKind.InvalidInput)) }
+    if m.size > u64(wrapping_sub(0usize, 1usize) / 2usize) { return Err(io.error_of(io.ErrKind.InvalidInput)) }
     unsafe {
         r := mem_map_file(f.raw_fd(), usize(m.size), writable)
         if r < 0i64 { return Err(io.neg(r)) }

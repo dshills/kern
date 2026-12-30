@@ -24,7 +24,7 @@ const Version = "1"
 // exported function's effect summary. src maps file names to their bytes
 // (generic bodies and constant values are carried as source text).
 func Interface(m *resolve.Module, src map[string][]byte) []byte {
-	return serialize(m, src, false)
+	return serialize(m, src, false, "")
 }
 
 // CheckInterface also includes private type declarations. An importer
@@ -32,10 +32,15 @@ func Interface(m *resolve.Module, src map[string][]byte) []byte {
 // result, and its Copy and other ownership properties apply there too.
 // Keep that extra information internal to the checker cache.
 func CheckInterface(m *resolve.Module, src map[string][]byte) []byte {
-	return serialize(m, src, true)
+	return CheckInterfaceForTarget(m, src, "")
 }
 
-func serialize(m *resolve.Module, src map[string][]byte, private bool) []byte {
+// CheckInterfaceForTarget includes the layout used by this particular check.
+func CheckInterfaceForTarget(m *resolve.Module, src map[string][]byte, triple string) []byte {
+	return serialize(m, src, true, triple)
+}
+
+func serialize(m *resolve.Module, src map[string][]byte, private bool, triple string) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "iface %s module %s\n", Version, m.Name)
 	text := func(file string, p ast.Pos) string {
@@ -85,7 +90,7 @@ func serialize(m *resolve.Module, src map[string][]byte, private bool) []byte {
 		}
 		if len(td.TypeParams) == 0 && (td.Kind == resolve.KindStruct || td.Kind == resolve.KindUnion) {
 			nt := &resolve.Named{Decl: td}
-			li := layout.Of(nt)
+			li := layout.ForTarget(triple).Of(nt)
 			fmt.Fprintf(&b, "  layout size=%d align=%d copy=%v send=%v share=%v interior=%v zeroable=%v\n", li.Size, li.Align, resolve.IsCopy(nt), resolve.IsSend(nt), resolve.IsShare(nt), resolve.IsInterior(nt), resolve.IsZeroable(nt))
 		} else if len(td.TypeParams) > 0 {
 			// a generic type is specialized at the use site: its whole text matters

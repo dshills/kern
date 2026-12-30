@@ -12,6 +12,7 @@ import (
 	"github.com/dshills/kern/compiler/lexer"
 	"github.com/dshills/kern/compiler/parser"
 	"github.com/dshills/kern/compiler/source"
+	"github.com/dshills/kern/compiler/target"
 	"github.com/dshills/kern/std"
 )
 
@@ -139,13 +140,24 @@ func Resolve(files []*source.File) *Program { return ResolveFor(files, false) }
 // ResolveFor is Resolve for a debug or a release build: the two differ only
 // in the prelude's mode lines (Prelude).
 func ResolveFor(files []*source.File, release bool) *Program {
-	return ResolveWithTokens(files, release, nil)
+	return ResolveForTarget(files, release, "")
+}
+
+// ResolveForTarget applies the selected target's integer and layout rules
+// before resolving any declaration, including the implicit prelude.
+func ResolveForTarget(files []*source.File, release bool, triple string) *Program {
+	return ResolveWithTokensForTarget(files, release, nil, triple)
 }
 
 // ResolveWithTokens reuses discovery's lexical work while keeping the
 // AST and resolution state local to this invocation.
 func ResolveWithTokens(files []*source.File, release bool, tokens parser.TokenCache) *Program {
-	return resolveFiles(files, release, tokens, nil)
+	return ResolveWithTokensForTarget(files, release, tokens, "")
+}
+
+// ResolveWithTokensForTarget shares only target-independent lexing work.
+func ResolveWithTokensForTarget(files []*source.File, release bool, tokens parser.TokenCache, triple string) *Program {
+	return resolveFiles(files, release, tokens, nil, triple)
 }
 
 // ResolveBody refreshes declarations and resolves only the top-level function
@@ -153,8 +165,13 @@ func ResolveWithTokens(files []*source.File, release bool, tokens parser.TokenCa
 // outside those braces is unchanged from a clean check. A nil function means
 // the caller must fall back. This partial program cannot be lowered.
 func ResolveBody(files []*source.File, tokens parser.TokenCache, file string, span ast.Pos) (*Program, *ast.FuncDecl) {
+	return ResolveBodyForTarget(files, tokens, file, span, "")
+}
+
+// ResolveBodyForTarget performs the same focused check under the given target.
+func ResolveBodyForTarget(files []*source.File, tokens parser.TokenCache, file string, span ast.Pos, triple string) (*Program, *ast.FuncDecl) {
 	focus := &bodyRequest{file: file, span: span}
-	prog := resolveFiles(files, false, tokens, focus)
+	prog := resolveFiles(files, false, tokens, focus, triple)
 	return prog, focus.fn
 }
 
@@ -164,12 +181,12 @@ type bodyRequest struct {
 	fn   *ast.FuncDecl
 }
 
-func resolveFiles(files []*source.File, release bool, tokens parser.TokenCache, focus *bodyRequest) *Program {
+func resolveFiles(files []*source.File, release bool, tokens parser.TokenCache, focus *bodyRequest, triple string) *Program {
 	sizes := files
 	if focus != nil {
 		sizes = nil // do not reserve expression tables for the whole project
 	}
-	prog := &Program{Modules: map[string]*Module{}, Info: newInfo(sizes), Sources: files}
+	prog := &Program{Target: target.Canonical(triple), Modules: map[string]*Module{}, Info: newInfo(sizes), Sources: files}
 	r := &resolver{prog: prog}
 	core := r.loadPrelude(release)
 	prog.Core = core
@@ -681,7 +698,7 @@ func (r *resolver) collect(m *Module) {
 			continue
 		}
 		g := &GlobalDecl{Name: d.Name, Module: m.Name, Type: r.resolveType(m, p.file, r.typeScope(m, nil), d.Type), Pos: d.Pos}
-		init, ok := globalInit(g.Type, d.Value)
+		init, ok := globalInit(g.Type, d.Value, r.prog.Target)
 		if !IsCopy(g.Type) || !ok {
 			r.errorf("TLS_INVALID_DECL", p.file, d.Pos, "thread_local %s requires a Copy type and a literal or zero() initializer", d.Name)
 			continue
@@ -761,12 +778,11 @@ func (r *resolver) collect(m *Module) {
 
 // globalInit validates a thread_local initializer: an integer, float or bool
 // literal of the declared type, or zero().
-func globalInit(t Type, e ast.Expr) (any, bool) {
+func globalInit(t Type, e ast.Expr, triple string) (any, bool) {
 	switch x := e.(type) {
 	case *ast.IntLit:
 		if p, ok := t.(*Prim); ok && IsInteger(t) && (x.Suffix == "" || x.Suffix == p.Name) {
-			lim := intLimits[p.Name]
-			if (!x.Neg && x.Value > lim[0]) || (x.Neg && x.Value > lim[1]) {
+			if !fits(x, p.Name, triple) {
 				return nil, false // out of the declared type's range
 			}
 			if x.Neg {

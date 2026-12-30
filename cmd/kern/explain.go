@@ -30,7 +30,7 @@ func explainOwnership(req Request, wire string, srcs []*source.File, stdout, std
 	if target == nil || req.Span.Start < 0 || req.Span.Start > req.Span.End || req.Span.End > len(target.Bytes) || !target.OnBoundary(req.Span.Start) || !target.OnBoundary(req.Span.End) {
 		return failAt(stdout, wire, "API_INVALID_SPAN", "span does not name a request file or violates the span rules")
 	}
-	prog := resolve.Resolve(srcs)
+	prog := resolve.ResolveForTarget(srcs, false, req.Target)
 	ds := prog.Diags
 	if len(ds) == 0 {
 		ds = check.Check(prog)
