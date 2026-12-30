@@ -109,6 +109,7 @@ struct CallMode {
 struct SecondBinding { slot: usize; id: usize }
 struct Typing nocopy {
     core: SpawnTypes
+    ownership_issues: Diagnostics
     callback_exits: Vec[ScopedLoan]
     releases: Vec[ReleaseTarget]
     providers: Vec[usize]
@@ -147,6 +148,7 @@ struct Typing nocopy {
 
 func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> Typing {
     c := Typing { reach_file: 0usize, unsafe_uses: Vec[UnsafeUse].new(),
+        ownership_issues: new_diagnostics(),
         callback_exits: Vec[ScopedLoan].new(),
         cap_uses: Vec[CapUse].new(), releases: Vec[ReleaseTarget].new(), providers: Vec[usize].new(), core: zero[SpawnTypes](), has_packed: false, collecting: true, has_unsafe: false, inside_unsafe: false, obligations: Vec[MarkerCheck].new(),
         bounds: Vec[Bound].new(), impls: Vec[Implementation].new(), context: 0usize, return_type: UNIT,

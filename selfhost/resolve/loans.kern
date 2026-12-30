@@ -70,7 +70,7 @@ impl Typing {
         st.active.push(Holding { root: root, path: path, write: write, reserved: reserved, cursor_view: mode == CURSOR_VIEW })
     }
 
-    func out_argument(view self, f: view[Unit], arg: usize, st: view[Flow], errors: edit[Diagnostics]) {
+    func out_argument(edit self, f: view[Unit], arg: usize, st: edit[Flow], errors: edit[Diagnostics]) -> bool {
         x := f.ast.child(arg, 0usize)
         sym := self.symbol(x)
         at := st.find(self.id(x))
@@ -79,8 +79,15 @@ impl Typing {
         captured := st.callback && (sym.kind == syntax.N_VAR || sym.kind == syntax.N_SHORT || sym.kind == syntax.N_PARAM)
         if at == st.slots.len() || (st.slots.as_view()[at].borrowed && !captured) {
             f.error(arg, "PLACE_REQUIRED", "out requires an uninitialized local or out parameter", errors)
-        } else if st.slots.as_view()[at].state == LIVE {
-            f.error(arg, "ACC_CONFLICT", "out requires uninitialized storage", errors)
+            return false
         }
+        if st.slots.as_view()[at].state == LIVE {
+            if st.slots.as_view()[at].invalid { return false }
+            f.error(arg, "ACC_CONFLICT", "out requires uninitialized storage", self.ownership_issues)
+            st.invalidate(at)
+            return false
+        }
+        with fresh := st.slots.at(at) { fresh.invalid = false }
+        return true
     }
 }

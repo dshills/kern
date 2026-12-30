@@ -854,8 +854,20 @@ live through the join. Returning a slot derived from a local pool also fails.
 The checker finishes typing the entire project before starting ownership.
 A type error in the caller takes precedence over an ownership error in
 a generic method, even across files. Once types are valid, each function,
-method and destructor gets independent flow state. An invalid move stops
-that body's flow analysis while other bodies still get checked.
+method and destructor gets independent flow state.
+
+A read of moved or uninitialized storage, an invalid capture or an
+`out` argument that is already live marks the affected binding on that
+path. The checker can still diagnose the other arm and unrelated locals.
+It avoids deriving another move or initialization error from that binding
+at the join. A whole assignment or fresh `out` initialization starts a
+new lifetime. Other errors can still stop the current body.
+
+The [flow tests](../tests/selfhost_flow_test.go) specify the ordered codes
+and byte spans for 768 combinations of starting state, actions and control
+flow. They cover `if`, `match`, two loop exits and a loop with a
+`continue`. The tests also compare a five-step edit sequence with fresh
+checks as individual errors are repaired.
 
 During typing, record literals, match subjects and synchronization calls
 check for errors produced by that operation. A diagnostic in a previous

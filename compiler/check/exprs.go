@@ -146,13 +146,15 @@ func (f *fn) constInt(e ast.Expr) (int64, bool) {
 // checkReadable reports use of a moved or uninitialized variable.
 func (f *fn) checkReadable(st *flow, sym *resolve.Symbol, pos ast.Pos, path []pathElem) {
 	vs, ok := st.vars[sym]
-	if !ok {
+	if !ok || vs.invalid {
 		return
 	}
 	switch vs.st {
 	case stMoved:
+		vs.invalid = true
 		f.errorf("OWN_USE_AFTER_MOVE", pos, "%s is used after being moved", sym.Name)
 	case stUninit:
+		vs.invalid = true
 		f.errorf("INIT_UNINITIALIZED_READ", pos, "%s is read before initialization", sym.Name)
 	case stPartial:
 		if len(path) >= 1 && path[0].kind == peField && vs.fields[path[0].name] {
@@ -164,12 +166,13 @@ func (f *fn) checkReadable(st *flow, sym *resolve.Symbol, pos ast.Pos, path []pa
 
 func (f *fn) markMoved(st *flow, sym *resolve.Symbol, pos ast.Pos) {
 	vs := st.get(sym)
-	if vs.st == stMoved {
-		// already reported by checkReadable at the read of the place
+	// checkReadable already diagnosed a failed read. Moving the same
+	// place must not turn one bad drop into two diagnostics.
+	if vs.invalid || vs.st == stMoved {
 		return
 	}
 	if vs.st == stUninit {
-		f.errorf("INIT_UNINITIALIZED_READ", pos, "%s is moved before initialization", sym.Name)
+		f.checkReadable(st, sym, pos, nil)
 		return
 	}
 	vs.st = stMoved
@@ -350,7 +353,8 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 		f.c.info.Drops[x] = f.exitSyms(st, 0)
 		f.callbackExit(st)
 		for _, sym := range f.c.info.OutputArgs(x.X) {
-			st.vars[sym] = &varState{st: stInit}
+			v := st.get(sym)
+			v.st, v.fields = stInit, nil
 		}
 		return &result{t: t, owned: true}
 	case *ast.Move:
@@ -533,7 +537,11 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 				continue
 			}
 			vs := st.get(sym)
-			if vs.st == stInit {
+			if vs.st != stInit {
+				// Fresh out storage can recover from an earlier bad read.
+				vs.invalid = false
+			} else if !vs.invalid {
+				vs.invalid = true
 				f.errorf("ACC_CONFLICT", a.Pos, "%s is already initialized; out requires uninitialized storage", sym.Name)
 			}
 			acc := &access{pl: place{root: sym, perm: ast.ConvEdit}, kind: accInit, start: f.tick(), end: forever, pos: a.Pos}

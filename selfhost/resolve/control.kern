@@ -19,7 +19,8 @@ impl Typing {
 
     func ownership(edit self, f: view[Unit], n: usize, body: usize, result: usize, findings: edit[Diagnostics]) {
         if body == 0usize { return }
-        // Stop on invalid flow in this body, but check independent functions.
+        // A failed read or out argument invalidates only its binding.
+        // Keep those diagnostics separate from errors that stop the walk.
         errors := new_diagnostics()
         self.context = self.offset + n
         self.return_type = result
@@ -34,6 +35,7 @@ impl Typing {
         if !st.dead && errors.len() == 0usize { st.normal_exit(f, self.symbols.as_view(), body, errors) }
         self.context = 0usize
         self.return_type = UNIT
+        findings.append_all(self.ownership_issues)
         if errors.len() != 0usize { findings.append_all(errors) }
     }
 
@@ -148,6 +150,7 @@ impl Typing {
     }
 
     func flow_loop(edit self, f: view[Unit], n: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        prior_issues := self.ownership_issues.len()
         iter := f.ast.child(n, 0usize)
         cond := 0usize
         if f.ast.kind(n) == syntax.N_WHILE { cond = iter }
@@ -183,7 +186,7 @@ impl Typing {
         }
         // A worker from an earlier iteration can still be running. One
         // replay suffices: the first walk already visited every spawn site.
-        if st.loans.len() > before && errors.len() == 0usize {
+        if st.loans.len() > before && errors.len() == 0usize && self.ownership_issues.len() == prior_issues {
             replay := Vec[LoopExit].new()
             self.loop_paths(f, n, st, first, second, nested, sharing, replay, errors)
             // Breaks on later iterations inherit earlier workers too.

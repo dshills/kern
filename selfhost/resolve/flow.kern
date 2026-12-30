@@ -16,6 +16,7 @@ struct Slot {
     state: usize
     borrowed: bool
     output: bool
+    invalid: bool
 }
 struct Flow nocopy {
     active: Vec[Holding]
@@ -55,7 +56,26 @@ impl Flow {
 
     func bind(edit self, id: usize, state: usize, borrowed: bool, output: bool) {
         if id == 0usize { return }
-        self.slots.push(Slot { id: id, field: 0usize, state: state, borrowed: borrowed, output: output })
+        self.slots.push(Slot { id: id, field: 0usize, state: state, borrowed: borrowed, output: output, invalid: false })
+    }
+
+    func invalidate(edit self, at: usize) {
+        with s := self.slots.at(at) { s.invalid = true }
+    }
+
+    // Keep an invalid read local to this binding and this path. A whole
+    // assignment or fresh out argument can establish a new state.
+    func readable(edit self, f: view[Unit], site: usize, base: usize, at: usize, field: usize, issues: edit[Diagnostics]) -> bool {
+        slot := self.slots.as_view()[at]
+        if slot.invalid { return false }
+        if slot.state == LIVE || (field != 0usize && self.has_field(at, field)) { return true }
+        if slot.state == MOVED {
+            f.variable_error(site, base, "OWN_USE_AFTER_MOVE", "is used after being moved", issues)
+        } else {
+            f.variable_error(site, base, "INIT_UNINITIALIZED_READ", "is read before initialization", issues)
+        }
+        self.invalidate(at)
+        return false
     }
 
     func find(view self, id: usize) -> usize {
@@ -118,7 +138,10 @@ impl Flow {
             }
             i = i + 1usize
         }
-        with root := self.slots.at(at) { root.state = state }
+        with root := self.slots.at(at) {
+            root.state = state
+            root.invalid = root.invalid || other.slots.as_view()[at].invalid
+        }
         return i
     }
 
@@ -137,11 +160,15 @@ impl Flow {
                 i = self.merge_output(i, other)
                 continue
             }
-            b := other.slots.as_view()[i].state
+            prior := other.slots.as_view()[i]
+            b := prior.state
             with s := self.slots.at(i) {
                 a := s.state
                 if self.dead {
                     s.state = b
+                    s.invalid = prior.invalid
+                } else if s.invalid || prior.invalid {
+                    s.invalid = true
                 } else if a != b {
                     if a == LIVE || b == LIVE {
                         if a == MOVED || b == MOVED {
@@ -168,7 +195,8 @@ impl Flow {
             s := self.slots.as_view()[i]
             // A failed forwarded out call can replace one partial set
             // with another. Every field assumed live at entry must survive.
-            if (s.field == 0usize || s.state == LIVE) && path.slots.as_view()[i].state != s.state {
+            target := path.slots.as_view()[i]
+            if !s.invalid && !target.invalid && (s.field == 0usize || s.state == LIVE) && target.state != s.state {
                 f.variable_error(site, symbols[s.id].node, "OWN_CONDITIONAL_MOVE", "must be restored before the next iteration", errors)
                 return
             }

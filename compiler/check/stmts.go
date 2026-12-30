@@ -260,6 +260,9 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 	vs := st.vars[root]
 	if len(target.path) == 0 {
 		// whole-variable assignment: initializes or replaces
+		if vs != nil {
+			vs.invalid = false
+		}
 		if vs != nil && (vs.st == stUninit || vs.st == stMoved || vs.st == stPartial) {
 			if vs.st == stPartial {
 				t := f.tick()
@@ -441,10 +444,11 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 			seenOk = seenOk || arm.Variant == "Ok"
 			seenErr = seenErr || arm.Variant == "Err"
 			for _, sym := range outputs {
+				v := armSt.get(sym)
+				v.fields = nil
+				v.st = stUninit
 				if success {
-					armSt.vars[sym] = &varState{st: stInit}
-				} else {
-					armSt.vars[sym] = &varState{st: stUninit}
+					v.st = stInit
 				}
 			}
 		}
@@ -611,16 +615,20 @@ func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*fl
 			}
 		}
 	}
+	out := entry.clone()
 	for _, be := range backEdges {
 		if be.dead {
 			continue
 		}
 		for sym, v := range entry.vars {
 			bv, ok := be.vars[sym]
-			if !ok {
+			if !ok || bv.invalid || out.vars[sym].invalid {
 				continue
 			}
 			if bv.st != v.st {
+				// The loop has no consistent entry state for this binding.
+				// Do not diagnose it again when joining the break paths.
+				out.vars[sym].invalid = true
 				f.errorf("OWN_CONDITIONAL_MOVE", pos, "%s is %s at the end of the loop body but %s at loop entry", sym.Name, stateName(bv.st), stateName(v.st))
 			} else if v.st == stPartial {
 				// Forwarding out storage can discard the fields the next
@@ -634,7 +642,6 @@ func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*fl
 			}
 		}
 	}
-	out := entry.clone()
 	for _, be := range backEdges {
 		if !be.dead {
 			out.workers = mergeWorkers(out.workers, be.workers)
@@ -724,6 +731,10 @@ func (f *fn) join(states []*flow, pos ast.Pos) *flow {
 		for sym, v := range out.vars {
 			w, ok := s.vars[sym]
 			if !ok {
+				continue
+			}
+			if v.invalid || w.invalid {
+				v.invalid = true
 				continue
 			}
 			if sym.Conv == ast.ConvOut {

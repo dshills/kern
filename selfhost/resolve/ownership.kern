@@ -36,7 +36,7 @@ impl Typing {
                     for member in self.members.as_view() {
                         j = j + 1usize
                         if member.owner == owner.key && member.kind == syntax.N_FIELD {
-                            st.slots.push(Slot { id: id, field: j, state: UNINIT, borrowed: false, output: true })
+                            st.slots.push(Slot { id: id, field: j, state: UNINIT, borrowed: false, output: true, invalid: false })
                         }
                     }
                 }
@@ -98,6 +98,7 @@ impl Typing {
                 if errors.len() != 0usize { return }
             }
             slot := st.slots.as_view()[at]
+            if slot.invalid && (mode != STORE || first != 0usize) { return }
             consuming := mode == CONSUME || ((mode == VALUE || mode == TRY_CALL) && self.move_only(self.fact(n)))
             if self.overlaps_live(f, st, id, n, consuming || mode == STORE, st.active.len()) {
                 if consuming && first == 0usize {
@@ -109,6 +110,7 @@ impl Typing {
             }
             if mode == STORE {
                 if first == 0usize {
+                    with restored := st.slots.at(at) { restored.invalid = false }
                     st.set_whole(at, LIVE)
                 } else if slot.state == MOVED {
                     f.error(n, "OWN_USE_AFTER_MOVE", "cannot assign a field of a moved variable", errors)
@@ -119,11 +121,8 @@ impl Typing {
                         f.error(n, "INIT_FIELD_OF_UNINITIALIZED", "initialize the whole variable before assigning a field", errors)
                     }
                 }
-            } else if slot.state == MOVED {
-                f.variable_error(n, base, "OWN_USE_AFTER_MOVE", "is used after being moved", errors)
-            } else if slot.state != LIVE && (field == 0usize || !st.has_field(at, field)) {
-                f.variable_error(n, base, "INIT_UNINITIALIZED_READ", "is read before initialization", errors)
-            } else if consuming {
+            } else {
+                if !st.readable(f, n, base, at, field, self.ownership_issues) || !consuming { return }
                 if first != 0usize || slot.borrowed {
                     f.error(n, "OWN_PARTIAL_MOVE", "cannot move a field or borrowed value, use take or replace", errors)
                 } else {
@@ -142,12 +141,7 @@ impl Typing {
             // Reads also need a live subject before each index or slice.
             // An assignment takes its edit access only at store time.
             if read_at < st.slots.len() && errors.len() == 0usize {
-                slot := st.slots.as_view()[read_at]
-                if slot.state == MOVED {
-                    f.variable_error(ungroup(f, subject), base, "OWN_USE_AFTER_MOVE", "is used after being moved", errors)
-                } else if slot.state != LIVE && (field == 0usize || !st.has_field(read_at, field)) {
-                    f.variable_error(ungroup(f, subject), base, "INIT_UNINITIALIZED_READ", "is read before initialization", errors)
-                }
+                st.readable(f, ungroup(f, subject), base, read_at, field, self.ownership_issues)
             }
             self.flow_expr(f, f.ast.child(n, 1usize), VALUE, st, errors)
             self.flow_expr(f, f.ast.child(n, 2usize), VALUE, st, errors)
@@ -176,17 +170,18 @@ impl Typing {
     // Capturing borrows a whole binding before the callee runs. A write
     // in the callback cannot initialize the caller's storage, even when
     // it precedes every read in the body.
-    func check_captures(view self, f: view[Unit], inner: edit[Flow], live: view[]Borrow, errors: edit[Diagnostics]) {
+    func check_captures(edit self, f: view[Unit], outer: edit[Flow], inner: edit[Flow], live: view[]Borrow) {
         for capture in live {
             at := inner.find(capture.id)
             if at == inner.slots.len() { continue }
             state := inner.slots.as_view()[at].state
-            if state == LIVE { continue }
+            if state == LIVE || inner.slots.as_view()[at].invalid { continue }
+            outer.invalidate(at)
             sym := self.symbols.as_view()[capture.id]
             if state == MOVED {
-                f.variable_error(capture.expr, sym.node, "OWN_USE_AFTER_MOVE", "is captured after being moved", errors)
+                f.variable_error(capture.expr, sym.node, "OWN_USE_AFTER_MOVE", "is captured after being moved", self.ownership_issues)
             } else {
-                f.variable_error(capture.expr, sym.node, "INIT_UNINITIALIZED_READ", "must be fully initialized before capture", errors)
+                f.variable_error(capture.expr, sym.node, "INIT_UNINITIALIZED_READ", "must be fully initialized before capture", self.ownership_issues)
             }
             // Check the callback independently with initialized borrows.
             // Only this fork changes. The caller still owns its prior state.
@@ -213,7 +208,7 @@ impl Typing {
                 break
             }
         }
-        self.check_captures(f, inner, live.as_view(), errors)
+        self.check_captures(f, st, inner, live.as_view())
         if argument {
             // Later arguments execute while the closure holds its captures.
             for capture in live.as_view() {
@@ -276,8 +271,7 @@ impl Typing {
             arg := f.ast.child(args, i)
             x := f.ast.child(arg, 0usize)
             if param.key == 4usize {
-                self.out_argument(f, arg, st, errors)
-                self.hold(f, st, x, arg, param.key, mark, errors)
+                if self.out_argument(f, arg, st, errors) { self.hold(f, st, x, arg, param.key, mark, errors) }
                 outputs = true
             } else if param.key == 1usize || param.key == 2usize {
                 self.flow_expr(f, x, READ, st, errors)
