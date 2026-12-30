@@ -12,6 +12,7 @@
 <p align="center">
   <a href="#try-kern">Quick start</a> ·
   <a href="docs/ai-coding.md">Coding with AI</a> ·
+  <a href="https://kernlang.org/orbital.html">Orbital demo</a> ·
   <a href="https://kernlang.org/metropolis.html">Metropolis demo</a> ·
   <a href="examples/README.md">Examples</a> ·
   <a href="#iterating-with-an-ai-coding-agent">Edit speed</a> ·
@@ -158,6 +159,23 @@ the repair.
 - [Set an absolute budget](docs/cost-gate.md#how-it-differs-from-a-budget) on a function, as the [gzip codec](examples/kzip/kzip.kern) does with `budget { allocations 0 }`.
 
 ## Build something you can see
+
+### Orbital
+
+[![KRN 07 closing in on the station above the clouds. Launch Orbital.](docs/images/orbital.jpg)](https://kernlang.org/orbital.html)
+
+**[Launch Orbital](https://kernlang.org/orbital.html)** ·
+[Flight guide](examples/web-graphics/orbital/README.md) ·
+[Read the flight model](examples/web-graphics/orbital/flight.kern)
+
+Fly the final 38 meters to the docking port. Press **G** for automatic
+guidance, then **2** for the docking scope. A manual burn hands control
+back to you. Can you reach the port within 25 centimeters of center
+at a closing speed of 0.20 m/s or less?
+
+For a longer flight, choose **Free drift** and press **Space**. Watch a
+full orbit at 120×, then tap **E** and see how a short burn changes the
+predicted path.
 
 ### Metropolis
 
