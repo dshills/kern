@@ -58,10 +58,11 @@ func test_bounds_guarded_sum() {
     seq := NewLayout(Sequence, "slice", 0usize, false)
     seq.Fields.push(Byte)
     p.Layouts.push(seq)
-    fn := NewFunction(str.String.from("demo.sum"), 0usize, Void, 3usize)
+    fn := NewFunction(str.String.from("demo.sum"), 0usize, Void, 4usize)
     fn.slot(1usize, Aggregate)
     i := fn.slot(2usize, U64)
     w := fn.slot(3usize, U64)
+    other := fn.slot(4usize, U64)
     at := zero[Span]()
     entry := fn.label()
     yes := fn.label()
@@ -79,14 +80,25 @@ func test_bounds_guarded_sum() {
     a := fn.emit(Op(Load, U64, i, 0usize, 0usize, at))
     b := fn.emit(Op(Load, U64, w, 0usize, 0usize, at))
     hi := fn.emit(Op(Add, U64, a, b, 0usize, at))
-    part := fn.emit(Op(Slice, Aggregate, base, a, hi, at))
+    low := fn.emit(Op(Load, U64, other, 0usize, 0usize, at))
+    part := fn.emit(Op(Slice, Aggregate, base, low, hi, at))
     fn.effect(Jump, done, 0usize, 0usize, at)
     fn.start(done, at)
     fn.effect(Return, 0usize, 0usize, 0usize, at)
     expect(fn.validate(p))
-    // The repeated sum is covered, but there is no separate low guard.
+    // An unrelated low bound still needs its own guard.
     checks := fn.check_proofs(p.Layouts)
     expect(!checks.as_view()[part].HighFailed && !checks.as_view()[part].Proven)
+    // Checked i + w cannot be smaller than i. A wrapping sum can.
+    with s := fn.code.at(part) { s.y = a }
+    expect(fn.validate(p))
+    expect(fn.bounds(p.Layouts).as_view()[part])
+    with s := fn.code.at(sum) { s.op = Wrapping; s.z = Add }
+    with s := fn.code.at(hi) { s.op = Wrapping; s.z = Add }
+    expect(fn.validate(p))
+    expect(!fn.bounds(p.Layouts).as_view()[part])
+    with s := fn.code.at(sum) { s.op = Add; s.z = 0usize }
+    with s := fn.code.at(hi) { s.op = Add; s.z = 0usize }
     with s := fn.code.at(part) { s.y = 0usize }
     expect(fn.validate(p))
     expect(fn.bounds(p.Layouts).as_view()[part])

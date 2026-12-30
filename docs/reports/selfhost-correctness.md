@@ -296,6 +296,33 @@ accepted it. Agreement alone would have missed the bug.
   the new compiler reduced the number of bounds-check blocks in release
   LLVM from 1,568 to 1,281. The IR marked 287 accesses as proven. These
   are static counts before Clang optimization. Runtime impact is unmeasured.
+- The [recomputed index tests](../../tests/selfhost_bounds_terms_test.go)
+  compare source reports, IR proof flags and LLVM trap spans for 24 cases
+  in both modes. Cases include a guard after 160 literals, changes on just
+  one branch, different operations and different truncation widths.
+  A loop changes its index after the first access. The second iteration
+  must trap at the original subscript in both modes. A separate
+  [IR test](../../selfhost/ir/bounds_terms_test.kern) compares the same loop
+  with and without the store. An access already known to fail cannot
+  supply a successful check as evidence for later accesses.
+- Against the Kern compiler at `a15c2cb`, the new solver proved 80 more
+  source sites in debug and 93 more in release across the 180 single-file
+  runtime fixtures. It retained every previous proof. The string search
+  fixture accounted for 68 new sites in each mode. On both macOS arm64 and
+  Linux x86-64, counting `^bounds[0-9]+:` in each fixture's `emit-llvm`
+  output gave 1,539 → 1,398 blocks in debug and 1,552 → 1,391 in release.
+  The number fell in 25 and 26 fixtures respectively and rose in none.
+  Inlined copies can generate several blocks for one source location.
+  These counts precede Clang optimization. Runtime impact is unmeasured.
+- A separate cross-check paired 13 guard expressions with 13 subscripts.
+  We tried `1 <= b <= i <= 11` with the length set to the subscript
+  value. In 98 pairs at least one input passed the guard with an
+  out-of-range index. Both hosts retained all 98 traps in debug and release
+  and removed the check for all 13 identical pairs.
+  Release inlining also exposed safe arguments in `prove_forms_not.kern`.
+  Substituting `mask_len(mr, 8)`, `mask_past(mr, 3)`, `mask_var(mr, 11, 8)`
+  and `join_wide(mr, 8, false)` in separate programs trapped at the correct
+  subscript in both modes on each host.
 - The [release inlining tests](../../tests/selfhost_inline_test.go) put
   two calls between a loop and a budgeted array access in an imported
   file. With `i`, release removes the check and computes 10. With
@@ -452,7 +479,9 @@ accepted it. Agreement alone would have missed the bug.
   Seeds 881 through 912 added 320 per host after native object reuse.
   Seeds 913 through 976 added 640 per host during work on link planning
   and diagnostic recovery. Seeds 977 through 1008 added another 320
-  per host after the output field checks.
+  per host after the output field checks. The bounds solver changes ran
+  seeds 625 through 656 again and added seeds 1009 through 1040, for
+  640 comparisons per host.
 - On both macOS arm64 and Linux x86-64, all three stages emitted identical
   LLVM on the same host. Stage 2 and stage 3 binaries matched on each
   host. The compiler ran 68 native tests with zero live allocations.

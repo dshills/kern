@@ -1,0 +1,77 @@
+// Recomputed indices may share a guard. A term records that a particular
+// pure result and its operands still denote the same executions. Equality
+// of two operands must also hold in the current difference constraints.
+module ir
+
+func pure_term(s: Step) -> bool {
+    if !unsigned(s.ty) { return false }
+    return (s.op >= Add && s.op <= Mul) || (s.op >= BitAnd && s.op <= Truncate) ||
+        s.op == Widen || s.op == Wrapping || s.op == Saturating
+}
+
+impl Bounds {
+    // A back edge can revisit an operand without revisiting its user.
+    // The old result still exists, but no longer names an expression
+    // over the current values. Never compare using that stale recipe.
+    func forget_terms(edit self, code: view[]Step, pos: usize) {
+        i := 0usize
+        while i < self.terms.len() {
+            id := self.terms.as_view()[i]
+            s := code[id]
+            if id == pos || s.x == pos || s.y == pos {
+                last := self.terms.len() - 1usize
+                swap_at(self.terms.as_edit(), i, last)
+                self.terms.pop()
+            } else { i = i + 1usize }
+        }
+    }
+
+    func intersect_terms(edit self, incoming: view[]usize) -> bool {
+        before := self.terms.len()
+        i := 0usize
+        while i < self.terms.len() {
+            id := self.terms.as_view()[i]
+            found := false
+            for other in incoming { if id == other { found = true; break } }
+            if found { i = i + 1usize; continue }
+            last := self.terms.len() - 1usize
+            swap_at(self.terms.as_edit(), i, last)
+            self.terms.pop()
+        }
+        return before != self.terms.len()
+    }
+}
+
+impl Function {
+    func equal_input(view self, facts: view[Bounds], a: usize, b: usize) -> bool {
+        if a == b { return true }
+        x := self.code.as_view()[a]
+        y := self.code.as_view()[b]
+        if x.ty != y.ty || !unsigned(x.ty) { return false }
+        if x.op == Literal && y.op == Literal { return x.magnitude == y.magnitude }
+        return facts.proves(a, b, 0i64) && facts.proves(b, a, 0i64)
+    }
+
+    func learn_term(view self, facts: edit[Bounds], pos: usize, s: Step) {
+        // Literal offsets and unsigned widening already have exact edges.
+        if s.op == Widen && unsigned(self.step_type(s.x)) { return }
+        if s.op == Add || s.op == Sub {
+            rhs := self.code.as_view()[s.y]
+            if rhs.op == Literal && rhs.magnitude < UnknownLimit { return }
+        }
+        unary := s.op == Widen || s.op == Narrow || s.op == Truncate
+        i := facts.terms.len()
+        while i > 0usize {
+            i = i - 1usize
+            id := facts.terms.as_view()[i]
+            prev := self.code.as_view()[id]
+            if s.op != prev.op || s.ty != prev.ty || s.z != prev.z { continue }
+            if (unary || self.equal_input(facts, s.y, prev.y)) && self.equal_input(facts, s.x, prev.x) {
+                facts.same(pos, id, 0i64)
+                break
+            }
+        }
+        if facts.terms.len() == 24usize { facts.terms.remove_prefix(8usize) }
+        facts.terms.push(pos)
+    }
+}

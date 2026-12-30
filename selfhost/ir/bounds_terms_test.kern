@@ -1,0 +1,43 @@
+module ir
+import "std/str"
+
+// The guard and the access perform the multiplication independently.
+// Only a stable value of the loop variable makes them interchangeable.
+func test_bounds_repeated_product() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    array := NewLayout(Fixed, "array", 8usize, false)
+    array.Fields.push(U64)
+    p.Layouts.push(array)
+    fn := NewFunction(str.String.from("demo.product"), 0usize, Void, 2usize)
+    at := zero[Span]()
+    entry := fn.label()
+    loop := fn.label()
+    done := fn.label()
+    fn.start(entry, at)
+    xs := fn.slot(1usize, Aggregate)
+    i := fn.slot(2usize, U64)
+    addr := fn.emit(Op(SlotAddr, Aggregate, xs, 0usize, 0usize, at))
+    scale := fn.literal(U64, 3u64, false, at)
+    limit := fn.literal(U64, 8u64, false, at)
+    original := fn.emit(Op(Load, U64, i, 0usize, 0usize, at))
+    index := fn.emit(Op(Mul, U64, original, scale, 0usize, at))
+    cond := fn.emit(Op(Lt, Bool, index, limit, 0usize, at))
+    fn.effect(Branch, cond, loop, done, at)
+    fn.start(loop, at)
+    current := fn.emit(Op(Load, U64, i, 0usize, 0usize, at))
+    again := fn.emit(Op(Mul, U64, current, scale, 0usize, at))
+    access := fn.emit(Op(IndexPtr, U64, addr, again, 0usize, at))
+    update := fn.code.len()
+    fn.effect(Newline, 0usize, 0usize, 0usize, at)
+    fn.effect(Jump, loop, 0usize, 0usize, at)
+    fn.start(done, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    stable := fn.bounds(p.Layouts)
+    expect(stable.as_view()[access])
+    with write := fn.code.at(update) { write = Op(Store, Void, i, scale, 0usize, at) }
+    expect(fn.validate(p))
+    changed := fn.bounds(p.Layouts)
+    expect(!changed.as_view()[access])
+}

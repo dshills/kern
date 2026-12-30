@@ -1282,10 +1282,19 @@ fixed array lengths, masks, remainders and checked offsets. At a join it
 keeps facts shared by incoming paths and revisits blocks when a loop back
 edge weakens a proof. Stores invalidate old slot facts. Borrowed slots
 and slots whose addresses escape the load/store operations get no such
-facts. The search keeps at most 128 constraints and explores paths of up
-to 12 edges with a budget of 128 expansions per query. Inconclusive
+facts. The search keeps at most 256 constraints, dropping 32 at a time
+to make room for later guards. It explores paths of up to 12 edges
+with a budget of 128 expansions per query. Inconclusive
 queries leave the check in place. The same analysis drives budget counts,
 the `proven.` prefix in `emit-ir` and branch removal in LLVM.
+
+The [expression tracker](ir/bounds_terms.kern) remembers up to 24 pure
+integer computations. A repeated index such as `i * stride + 5usize`
+can use an earlier guard when both operands still have the same values.
+Joins keep only shared expressions. Repeating an instruction invalidates
+expressions that used its previous result. The arithmetic still runs with
+its original overflow behavior. Checked unsigned addition also proves
+`i <= i + width` on success. Wrapping addition gives no such guarantee.
 
 The [budget analysis](ir/budget.kern) counts a potentially allocating library
 call at the caller's location. User functions have their own budgets.
@@ -1429,19 +1438,19 @@ The checker also accepted ten example projects with manifests and five
 multi-file import fixtures. The Go reference harness passed all 712 fixtures
 on each host, including 183 runtime, 293 negative and 19 adversarial cases.
 
-After the inliner changes, both hosts rebuilt from a verified native
-seed using the source tree at `2caae33` plus the changes under test.
+For the bounds analysis changes, both hosts rebuilt from a verified native
+seed using the compiler at `a15c2cb` plus the changes under test.
 Stages 2 and 3 produced identical LLVM and byte-identical executables
-on each host. The compiler checked 1,729 signatures and 17,499 calls,
-including 199 generic calls, with zero deferred expressions.
-On macOS we also rebuilt the new front end against the pinned Go
+on each host. The compiler checked 1,733 signatures and 17,537 calls,
+including 202 generic calls, with zero deferred expressions.
+During the earlier inliner work on macOS we rebuilt the front end against the pinned Go
 inputs from `93435f2`. Its trimmed release LLVM for the compiler
 matched the build made with the newer Go sources.
 
-The self-hosting suite compared 795,850 tokens on lexically valid inputs.
-Both parsers accepted 922 of 924 files, rejected the same two and matched
-every accepted tree and span. All 4,648 diagnostic comparisons passed,
-including 3,688 seeded mutations. All 73 compiler tests passed through the
+The self-hosting suite compared 797,222 tokens on lexically valid inputs.
+Both parsers accepted 924 of 926 files, rejected the same two and matched
+every accepted tree and span. All 4,658 diagnostic comparisons passed,
+including 3,696 seeded mutations. All 74 compiler tests passed through the
 reference test runner and the stage 3 native test driver on Linux and
 macOS. The native test programs finished with zero live allocations.
 The [JSON comparison](../tests/selfhost_json_test.go) matched the reference's
@@ -1452,7 +1461,7 @@ matched on all 680 programs in each mode. Debug accepted 515 and rejected
 
 The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
 ten example projects, 183 runtime fixtures and five C fixtures. On both
-hosts, all 11,298 debug summaries matched Go. In release, all 10,103 common
+hosts, all 11,304 debug summaries matched Go. In release, all 10,108 common
 functions matched, with identical inventories in 83 of 199 projects.
 
 The [site tests](../tests/selfhost_sites_test.go) cover every accepted schema.
@@ -1470,7 +1479,12 @@ the Go reference. Layout comparisons ignore ordering ties between files.
 | Layout | 180 | 180 |
 | Allocations | 180 | 177 |
 | Copies | 180 | 162 |
-| Bounds checks | 169 | 163 |
+| Bounds checks | 170 | 164 |
+
+Compared with `a15c2cb`, Kern proved 80 additional bounds checks in debug
+and 93 in release across those fixtures. All previously proven sites stayed
+proven. The [correctness report](../docs/reports/selfhost-correctness.md)
+breaks down the changes in the emitted LLVM.
 
 Release copy reports previously matched on 110 fixtures. The new pass
 matches 52 more. The remaining 18 differences include different choices
@@ -1488,7 +1502,7 @@ the effects report, capability example, C round trip and stack tests. In a separ
 in a temporary copy produced different LLVM from the older seed. Stages 2
 and 3 still agreed and both binaries matched.
 On Linux, an AddressSanitizer build emitted its own LLVM with zero live
-bytes at exit and passed the 73 native tests in both prelude modes.
+bytes at exit and passed the 74 native tests in both prelude modes.
 A separate sanitized run covered 20 runtime fixtures and six memory checks, including a 257-variant union. A further 29 sanitized
 fixtures exercised cursor loops, multi-access bindings, swaps, fallible
 containers, file operations and clocks. A separate set of 22 process,
