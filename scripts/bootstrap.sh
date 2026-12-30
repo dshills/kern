@@ -9,6 +9,8 @@ inputs() {
     local files=() names file
     names=$({
         printf '%s\n' go.mod go.sum cmd/kern/kern_lldb.py compiler/backend/llvm/wasm/support.c
+        # Keep the embedded offline guides and starter in the seed pin.
+        printf '%s\n' cmd/kern/guide/*.md cmd/kern/guide/starter/*
         find cmd/kern compiler runtime std -type f -name '*.go' ! -name '*_test.go' ! -name '.*'
         printf '%s\n' std/*.kern runtime/freestanding/src/*.{c,h,S,ld} runtime/hosted/src/*.[ch]
     } | sort)
