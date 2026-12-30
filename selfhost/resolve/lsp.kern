@@ -32,6 +32,7 @@ struct LspDoc nocopy {
 
 struct LspSession nocopy {
     running: bool; shutdown: bool; literal: bool; utf8: bool; seq: usize
+    root: str.String
     nav: LspNavigation
     docs: Vec[LspDoc]; published: Vec[LspUpdate]
 }
@@ -50,7 +51,7 @@ func lsp_command(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
     library_dir := io.join(home.as_view(), "std")
     cfg.std = str.String.from(library_dir.as_view())
     server := LspSession { running: false, shutdown: false, literal: false, utf8: false, seq: 0usize,
-        nav: lsp_empty_navigation(), docs: Vec[LspDoc].new(), published: Vec[LspUpdate].new() }
+        root: str.String.new(), nav: lsp_empty_navigation(), docs: Vec[LspDoc].new(), published: Vec[LspUpdate].new() }
     reader := lsp_reader()
     while true {
         match reader.frame() {
@@ -181,6 +182,8 @@ impl LspSession {
             if self.running { return lsp_error(id, -32600i64, "the server is already initialized") }
             utf8 := false
             if !lsp_encoding(params, utf8, self.literal) { return lsp_error(id, -32602i64, "invalid client capabilities") }
+            if !lsp_workspace_options(params) { return lsp_error(id, -32602i64, "invalid workspace options") }
+            self.root = lsp_workspace_root(params)
             self.utf8 = utf8
             self.running = true
             o := str.String.from("{\"capabilities\":{\"positionEncoding\":")
@@ -189,6 +192,7 @@ impl LspSession {
             o.push_str(",\"definitionProvider\":true,\"referencesProvider\":true,\"hoverProvider\":true")
             o.push_str(",\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]}")
             o.push_str(",\"completionProvider\":{\"triggerCharacters\":[\".\"]}")
+            o.push_str(",\"renameProvider\":{\"prepareProvider\":true}")
             if self.literal {
                 o.push_str(",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}")
             } else { o.push_str(",\"codeActionProvider\":true") }

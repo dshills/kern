@@ -698,6 +698,37 @@ on a sequence view. Both hosts produced those values. On Linux x86-64
 the array, sequence and cursor regressions also passed AddressSanitizer
 in debug and release.
 
+## Native rename
+
+The [rename tests](../../tests/selfhost_lsp_rename_test.go) use live
+protocol frames and compare each edit with the original UTF-16 span.
+Two proposals still type-check but change which declaration a use
+refers to. One redirects a renamed reference to an inner local. The
+other captures a previously unrelated reference to a global. Both must
+fail with a request error and no edits.
+
+The workspace test opens an importer, changes a second call without
+saving and asks for edits in a shared library, two applications and a
+manifest entry with no `main`. Renaming the exported function to a
+private name works in the library alone. With the workspace open, a
+caller would lose the function, so the entire request fails. Another
+test supplies 201 candidate programs and checks the warning and the
+boundary between the last included path and the first excluded one.
+Discovery skips programs that cannot load. Renaming across those
+programs, across multiple roots or beyond the first 200 candidates
+requires a separate check.
+
+To reproduce the protocol tests after rebuilding, run
+`KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./tests -run '^TestSelfhostLSPRename'`.
+They also run against the Go server with `KERN_FRONT="$PWD/dist/bootstrap/kern0"`.
+
+A separate check opened the compiler itself (174 files) and requested
+two renames of `show_help`, first to `display_command_help` and then
+to `h`, restoring the original buffer between trials. Each proposal
+covered the declaration and all three calls. Applying the edits in
+memory produced clean diagnostics on macOS arm64 and Linux x86-64.
+Both debug servers reported zero live allocations at shutdown.
+
 ## Native completion
 
 The [protocol test](../../tests/selfhost_lsp_completion_test.go) checks

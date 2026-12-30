@@ -1,0 +1,123 @@
+// Check a proposed rename against a second, private program. Byte offsets
+// in the navigation index always describe the original document.
+module resolve
+import "std/str"
+import "syntax"
+
+const RENAME_MISSING: usize = 1usize
+const RENAME_ERRORS: usize = 2usize
+const RENAME_CAPTURE: usize = 3usize
+
+struct RenameFile nocopy { edits: Vec[Piece] }
+struct RenamePlan nocopy { files: Vec[RenameFile]; old_len: usize; new_len: usize }
+
+func lsp_sorted_names(names: view[]LspName) -> Vec[Piece] {
+    sites := Vec[Piece].new()
+    for i in 0usize..len(names) {
+        n := names[i]
+        sites.push(Piece { file: n.file, start: n.start, end: n.end, op: i })
+    }
+    scratch := Vec[Piece].new()
+    scratch.resize(sites.len(), zero[Piece]())
+    sort_pieces(sites.as_edit(), scratch.as_edit())
+    return sites
+}
+
+func lsp_decl_start(g: view[Graph], n: LspName) -> usize {
+    with f := g.files.get(n.target.file) {
+        if n.second { return f.ast.second_start(n.target.node) }
+        return f.ast.name_start(n.target.node)
+    }
+}
+
+impl RenamePlan {
+    // Only replacements strictly before this token move its start.
+    func shifted(view self, file: usize, start: usize) -> usize {
+        with edits := self.files.get(file).edits.as_view() {
+            lo := 0usize
+            hi := len(edits)
+            while lo < hi {
+                mid := lo + (hi - lo) / 2usize
+                if edits[mid].start < start { lo = mid + 1usize } else { hi = mid }
+            }
+            return start - lo * self.old_len + lo * self.new_len
+        }
+    }
+
+    // Check unedited names too. A renamed local can silently capture
+    // an unrelated use while leaving the entire program well typed.
+    func preserves(view self, before: view[Graph], old: view[]LspName, sites: view[]Piece, after: view[Graph], fresh: view[]LspName) -> bool {
+        if len(old) != len(fresh) { return false }
+        sorted := lsp_sorted_names(fresh)
+        for i in 0usize..len(sites) {
+            a := old[sites[i].op]
+            b := fresh[sorted.as_view()[i].op]
+            if a.file != b.file || a.decl != b.decl || a.second != b.second || a.target.file != b.target.file { return false }
+            if self.shifted(a.file, a.start) != b.start { return false }
+            if self.shifted(a.target.file, lsp_decl_start(before, a)) != lsp_decl_start(after, b) { return false }
+        }
+        return true
+    }
+
+    func collect(edit self, g: view[Graph], names: view[]LspName, sites: view[]Piece, hit: LspName, old: view[]u8) -> bool {
+        for i in 0usize..g.files.len() { self.files.push(RenameFile { edits: Vec[Piece].new() }) }
+        found := false
+        for site in sites {
+            if !lsp_matches(names[site.op], hit) { continue }
+            with f := g.files.get(site.file) {
+                if f.standard || !str.equal(f.ast.source()[site.start:site.end], old) { return false }
+            }
+            with file := self.files.at(site.file) {
+                if file.edits.len() != 0usize {
+                    prior := file.edits.as_view()[file.edits.len() - 1usize]
+                    if prior.start == site.start { continue }
+                    if prior.end > site.start { return false }
+                }
+                file.edits.push(site)
+            }
+            if names[site.op].decl { found = true }
+        }
+        return found
+    }
+
+    // An identifier replacement cannot edit a module header or import.
+    // Preserve the original file IDs, graph edges, permissions and library
+    // sources. Do not reopen any files between the two analyses.
+    func preview(view self, g: view[Graph], name: view[]u8, after: edit[Graph]) -> bool {
+        after.enforce_budgets = g.enforce_budgets
+        after.allowed.extend(g.allowed.as_view())
+        after.edges.extend(g.edges.as_view())
+        for source in g.sources.as_view() { after.sources.push(str.String.from(source.as_view())) }
+        for i in 0usize..g.files.len() {
+            with f := g.files.get(i) {
+                data := Vec[u8].new()
+                cursor := 0usize
+                for p in self.files.get(i).edits.as_view() {
+                    data.extend(f.ast.source()[cursor:p.start])
+                    data.extend(name)
+                    cursor = p.end
+                }
+                data.extend(f.ast.source()[cursor:])
+                ast := syntax.ParseFile(data, f.standard)
+                if !ast.valid() { return false }
+                after.files.push(Unit { path: str.String.from(f.path.as_view()), ast: ast, mid: f.mid, standard: f.standard, partial: false, dirty: Vec[usize].new() })
+            }
+        }
+        return true
+    }
+
+    func validate(edit self, g: view[Graph], a: view[LspAnalysis], hit: LspName, old: view[]u8, name: view[]u8, cfg: view[Driver]) -> usize {
+        sites := lsp_sorted_names(a.names.as_view())
+        if !self.collect(g, a.names.as_view(), sites.as_view(), hit, old) { return RENAME_MISSING }
+        after := new_graph()
+        if !self.preview(g, name, after) { return RENAME_ERRORS }
+        match lsp_analyze(after, cfg, "") {
+            None => return RENAME_ERRORS
+            Some(b) => {
+                if b.error_count > a.error_count || (a.valid && !b.valid) { return RENAME_ERRORS }
+                if !self.preserves(g, a.names.as_view(), sites.as_view(), after, b.names.as_view()) { return RENAME_CAPTURE }
+            }
+        }
+        return 0usize
+    }
+}

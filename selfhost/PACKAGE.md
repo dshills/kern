@@ -122,7 +122,7 @@ Configure your editor's language server command with the absolute path to
 this kit's `bin/kern` and the single argument `lsp`. Keep the rest of the
 kit beside the executable. The server provides live diagnostics, compiler
 quick fixes, formatting, document symbols, go-to-definition, references,
-hover, signature help and completion. It never writes your edits.
+rename, hover, signature help and completion. It never writes your edits.
 
 Try misspelling `readings` at the call to `total` in the starter project.
 The editor should flag the unresolved name before you save. Undo the
@@ -130,7 +130,11 @@ change and the diagnostic should clear. Jump from the call to the
 definition of `total`, then hover over `readings` to inspect its type and
 ownership. Place the cursor just inside the call to see the signature.
 Type the first few letters of `readings` and request completion to see
-the local binding. Rename still requires the Go server.
+the local binding. Try renaming it to `samples`. Review the proposed
+edits in your editor before applying them. With a workspace folder open,
+the server also checks other programs that import a renamed declaration.
+It considers up to 200 sorted entry paths and skips programs that fail
+to load. Check the editor log for discovery warnings.
 
 ## Rebuild
 

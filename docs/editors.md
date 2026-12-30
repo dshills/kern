@@ -37,7 +37,29 @@ Elsewhere it suggests names in scope and keywords, filtered by the prefix
 you typed. Multiple unfinished lines such as `point.` and `lib.` can stay
 in the same buffer.
 
-Use the Go server for rename and its per-module cache.
+Use the Go server for its per-module cache.
+
+### Rename across programs
+
+Both servers support **Rename Symbol**. Try renaming a function at a
+call site and preview the declaration and references together. The server
+checks the proposal in memory and returns edits to your editor. It refuses
+a rename that adds errors or changes which declaration a name refers to.
+For example, a local cannot take the name of a global used in its scope
+if that would redirect an existing reference. Prelude and standard library
+declarations cannot be renamed.
+
+Without a workspace root, rename covers the open file's program. With a
+root, the server also looks for manifest entries and non-test files with
+a top-level `main`. It uses open buffers when available. Programs that
+load the declaring file must all accept the change before you get edits.
+
+The server uses the first local workspace folder or the editor's root URI.
+It skips `.git`, `.claude`, `testdata` and the root's `std/`. Only the
+first 200 candidate paths in sorted order are checked. Watch the editor
+log for warnings about this limit or unreadable directories. Programs
+that fail to load are skipped. Check affected projects outside that
+search before applying an exported rename.
 
 ## What the Go server provides
 
@@ -71,13 +93,7 @@ Use the Go server for rename and its per-module cache.
   arguments, constraints, impls) and a struct literal's field names
   (`Point { X: 1u64 }`) count as references. Interface methods are
   declarations, so a call through a constraint goes to the interface.
-- **Rename.** Every name of the target across the program is replaced.
-  The server first renames the program in memory and refuses the rename,
-  with a message, if it would add errors (a duplicate name, an exported
-  name made private) or make any name refer to a different declaration
-  (a local renamed to a name it would then shadow). Prelude and `std/`
-  names cannot be renamed. A rename covers the open file's program, so
-  another program importing a renamed exported name is not updated.
+- **[Rename](#rename-across-programs).** Preview changes across the workspace.
 - **Checks only what changed.** Each open file's program is checked
   through the same per-module cache as `kern check --cache`. An edit
   re-checks the edited module, and the modules importing it only when

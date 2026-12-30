@@ -20,6 +20,11 @@ these changes. The programs below use the current checkout.
 - Property tests support [coverage-guided input selection](docs/dev.md#coverage-guided-testing),
   [saved failures](docs/dev.md#keeping-a-regression), [composable generators](docs/generators.md)
   and [stateful models](docs/stateful-testing.md).
+- The self-hosted language server now offers completion and
+  [workspace rename](docs/editors.md#rename-across-programs). Rename
+  checks unsaved edits and refuses changes that redirect a reference.
+  It considers up to 200 sorted workspace entry paths, warns when more
+  exist and skips programs that fail to load.
 
 ### Compilers and targets
 

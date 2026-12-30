@@ -147,13 +147,16 @@ impl LspSession {
         format := str.equal(method, "textDocument/formatting")
         symbols := str.equal(method, "textDocument/documentSymbol")
         action := str.equal(method, "textDocument/codeAction")
+        prepare := str.equal(method, "textDocument/prepareRename")
+        rename := prepare || str.equal(method, "textDocument/rename")
         nav := lsp_navigation(method)
-        if !format && !symbols && !action && !nav { return lsp_error(id, -32601i64, "method not found") }
+        if !format && !symbols && !action && !nav && !rename { return lsp_error(id, -32601i64, "method not found") }
         if !lsp_options(params) { return lsp_error(id, -32602i64, "invalid document request") }
         doc := lsp_field(params, "textDocument")
         if !lsp_options(doc) { return lsp_error(id, -32602i64, "invalid textDocument") }
         uri := lsp_string(lsp_field(doc, "uri"))
         i := self.document(uri.as_view())
+        if rename { return self.rename_request(id, params, i, prepare, cfg) }
         if nav { return self.navigate(id, method, params, i, cfg) }
         if action { return self.actions(id, params, i) }
         if i == self.docs.len() {

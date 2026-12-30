@@ -1,0 +1,201 @@
+module resolve
+import "syntax"
+import "std/io"
+import "std/json"
+import "std/str"
+
+// A declaration's source location survives loading its module from another
+// entry point, where both file and declaration IDs can be different.
+struct RenameTarget nocopy { path: str.String; start: usize; old: str.String; name: str.String }
+struct RenameOutput nocopy { path: str.String; json_text: str.String }
+struct RenameBatch nocopy { done: NameTable; outputs: Vec[RenameOutput] }
+
+func lsp_rename_fail(id: view[]u8, target: view[RenameTarget], reason: usize, entry: view[]u8) -> Result[(), io.IoErr] {
+    message := str.String.new()
+    if reason == RENAME_MISSING {
+        message.push_str("cannot locate every occurrence of ")
+        message.push_str(target.old.as_view())
+    } else {
+        message.push_str("renaming ")
+        message.push_str(target.old.as_view())
+        message.push_str(" to ")
+        message.push_str(target.name.as_view())
+        if reason == RENAME_ERRORS { message.push_str(" introduces errors") } else { message.push_str(" changes what a name refers to") }
+    }
+    if len(entry) != 0usize {
+        message.push_str(" (in the program of ")
+        message.push_str(entry)
+        message.push(41u8)
+    }
+    return lsp_error(id, -32803i64, message.as_view())
+}
+
+func lsp_rename_decl(g: view[Graph], names: view[]LspName, hit: LspName) -> LspName {
+    if hit.end != 0usize && !g.files.get(hit.target.file).standard && g.files.get(hit.target.file).ast.kind(hit.target.node) != syntax.N_TP {
+        for n in names { if n.decl && lsp_matches(n, hit) { return n } }
+    }
+    return zero[LspName]()
+}
+
+impl RenameBatch {
+    func visited(edit self, g: view[Graph]) -> bool {
+        ordered := lsp_file_order(g)
+        key := str.String.new()
+        for i in ordered.as_view() { dev_part(key, g.files.get(i).path.as_view()) }
+        if map_has(self.done, key.as_view()) { return true }
+        self.done.insert(key.as_view(), 1usize)
+        return false
+    }
+
+    // Keep one ordered edit list per file, even for a library loaded
+    // through several entry points. Never issue competing replacements.
+    func add(edit self, path: view[]u8, data: own str.String) -> bool {
+        i := 0usize
+        while i < self.outputs.len() && bytes_before(self.outputs.get(i).path.as_view(), path) { i = i + 1usize }
+        if i < self.outputs.len() && self.outputs.get(i).path.equals(path) {
+            return self.outputs.get(i).json_text.equals(data.as_view())
+        }
+        j := self.outputs.len()
+        self.outputs.push(RenameOutput { path: str.String.from(path), json_text: data })
+        while j > i { swap_at(self.outputs.as_edit(), j - 1usize, j); j = j - 1usize }
+        return true
+    }
+
+    func result(view self) -> str.String {
+        o := str.String.from("{\"changes\":{")
+        for i in 0usize..self.outputs.len() {
+            if i != 0usize { o.push(44u8) }
+            o.push_str(self.outputs.get(i).json_text.as_view())
+        }
+        o.push_str("}}")
+        return o
+    }
+}
+
+impl LspSession {
+    func rename_program(view self, g: view[Graph], a: view[LspAnalysis], target: view[RenameTarget], cfg: view[Driver], batch: edit[RenameBatch]) -> usize {
+        hit := zero[LspName]()
+        for n in a.names.as_view() {
+            if n.decl && n.start == target.start && g.files.get(n.file).path.equals(target.path.as_view()) {
+                hit = n
+                break
+            }
+        }
+        if hit.end == 0usize { return RENAME_MISSING }
+        plan := RenamePlan { files: Vec[RenameFile].new(), old_len: target.old.len(), new_len: target.name.len() }
+        why := plan.validate(g, a, hit, target.old.as_view(), target.name.as_view(), cfg)
+        if why != 0usize { return why }
+        for i in 0usize..plan.files.len() {
+            with edits := plan.files.get(i).edits.as_view() {
+                if len(edits) == 0usize { continue }
+                with f := g.files.get(i) {
+                    doc := self.holder(f.path.as_view())
+                    o := str.String.new()
+                    if doc == self.docs.len() {
+                        uri := lsp_uri(f.path.as_view())
+                        json.write_string(uri.as_view(), o)
+                    } else { json.write_string(self.docs.get(doc).uri.as_view(), o) }
+                    o.push_str(":[")
+                    lines := lsp_lines(f.ast.source(), self.utf8)
+                    for j in 0usize..len(edits) {
+                        if j != 0usize { o.push(44u8) }
+                        o.push_str("{\"range\":")
+                        lines.range_json(f.ast.source(), edits[j].start, edits[j].end, o)
+                        o.push_str(",\"newText\":")
+                        json.write_string(target.name.as_view(), o)
+                        o.push(125u8)
+                    }
+                    o.push(93u8)
+                    if !batch.add(f.path.as_view(), o) { return RENAME_CAPTURE }
+                }
+            }
+        }
+        return 0usize
+    }
+
+    func rename_entry(view self, entry: view[]u8, target: view[RenameTarget], cfg: view[Driver], batch: edit[RenameBatch]) -> usize {
+        other := new_graph()
+        errors := new_diagnostics()
+        config := str.String.new()
+        self.load_program(entry, cfg, other, config, errors)
+        if errors.len() != 0usize || source_index(other.sources, target.path.as_view()) == other.sources.len() { return 0usize }
+        if batch.visited(other) { return 0usize }
+        match lsp_analyze(other, cfg, "") {
+            None => return RENAME_MISSING
+            Some(a) => return self.rename_program(other, a, target, cfg, batch)
+        }
+    }
+
+    func rename_workspace(view self, id: view[]u8, g: view[Graph], a: view[LspAnalysis], target: view[RenameTarget], cfg: view[Driver]) -> Result[(), io.IoErr] {
+        batch := RenameBatch { done: NameTable.new(), outputs: Vec[RenameOutput].new() }
+        already_seen := batch.visited(g)
+        why := self.rename_program(g, a, target, cfg, batch)
+        if why != 0usize { return lsp_rename_fail(id, target, why, "") }
+        entries := self.workspace_entries()?
+        for entry in entries.as_view() {
+            problem := self.rename_entry(entry.as_view(), target, cfg, batch)
+            if problem != 0usize { return lsp_rename_fail(id, target, problem, entry.as_view()) }
+        }
+        result := batch.result()
+        return lsp_result(id, result.as_view())
+    }
+
+    func rename_loaded(view self, id: view[]u8, g: view[Graph], a: view[LspAnalysis], path: view[]u8, pos: LspPosition, name: own str.String, prepare: bool, cfg: view[Driver]) -> Result[(), io.IoErr] {
+        hit := zero[LspName]()
+        for i in 0usize..g.files.len() {
+            if !g.files.get(i).path.equals(path) { continue }
+            off := lsp_offset(g.files.get(i).ast.source(), pos, self.utf8)
+            hit = lsp_hit(g, a.names.as_view(), i, off, false)
+            break
+        }
+        decl := lsp_rename_decl(g, a.names.as_view(), hit)
+        if decl.end == 0usize { return lsp_no_target(id, prepare) }
+        old := str.String.from(g.files.get(decl.file).ast.source()[decl.start:decl.end])
+        if prepare {
+            o := str.String.from("{\"range\":")
+            lsp_range(g.files.get(hit.file).ast.source(), hit.start, hit.end, self.utf8, o)
+            o.push_str(",\"placeholder\":")
+            json.write_string(old.as_view(), o)
+            o.push(125u8)
+            return lsp_result(id, o.as_view())
+        }
+        if !syntax.ValidIdentifier(name.as_view()) { return lsp_error(id, -32803i64, "new name is not an identifier, or is a keyword") }
+        if old.equals(name.as_view()) { return lsp_result(id, "{\"changes\":{}}") }
+        target := RenameTarget { path: str.String.from(g.files.get(decl.file).path.as_view()), start: decl.start, old: old, name: name }
+        return self.rename_workspace(id, g, a, target, cfg)
+    }
+
+    func rename_request(view self, id: view[]u8, params: own json.Value, doc: usize, prepare: bool, cfg: view[Driver]) -> Result[(), io.IoErr] {
+        pos := zero[LspPosition]()
+        match lsp_read_position(lsp_field(params, "position")) {
+            None => return lsp_error(id, -32602i64, "invalid position")
+            Some(p) => pos = p
+        }
+        name := str.String.new()
+        if !prepare {
+            match lsp_field(params, "newName") {
+                Text(s) => name = str.String.from(s.as_view())
+                Null => {}
+                _ => return lsp_error(id, -32602i64, "invalid newName")
+            }
+        }
+        if doc == self.docs.len() || !str.ends_with(self.docs.get(doc).path.as_view(), ".kern") {
+            return lsp_no_target(id, prepare)
+        }
+        path := str.String.from(self.docs.get(doc).path.as_view())
+        g := new_graph()
+        config := str.String.new()
+        errors := new_diagnostics()
+        self.load_program(path.as_view(), cfg, g, config, errors)
+        if errors.len() != 0usize { return lsp_no_target(id, prepare) }
+        match lsp_analyze(g, cfg, "") {
+            None => return lsp_no_target(id, prepare)
+            Some(a) => return self.rename_loaded(id, g, a, path.as_view(), pos, name, prepare, cfg)
+        }
+    }
+}
+
+func lsp_no_target(id: view[]u8, prepare: bool) -> Result[(), io.IoErr] {
+    if prepare { return lsp_result(id, "null") }
+    return lsp_error(id, -32803i64, "there is no name declared in this program at the position")
+}

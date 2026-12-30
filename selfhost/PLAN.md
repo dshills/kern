@@ -169,8 +169,18 @@ after the request. Suggestions follow lexical scope, module visibility
 and the receiver's type or interface constraints. Unrecoverable parse
 errors can still leave the list empty.
 
+[Rename](resolve/lsp_rename.kern) finds a declaration by file and original
+byte offset, including the second binding of a loop. The
+[preview](resolve/lsp_rename_check.kern) reparses the in-memory sources
+and compares both edited and untouched references with their shifted
+declaration positions. A conflict in any affected program cancels the
+whole request. The server merges repeated edits to shared files and
+returns a workspace edit. [Discovery](resolve/lsp_workspace.kern) walks
+the first local workspace folder or root URI on demand, with the same
+200-entry limit as the Go server. No watcher is required.
+
 The native server lacks the Go server's batching, per-module cache,
-panic recovery, inferred outline types and rename. The
+panic recovery and inferred outline types. The
 [editor guide](../docs/editors.md) describes how to choose a server.
 
 Run `python3 bench/dev/selfhost_lsp.py --rounds 7` from the checkout

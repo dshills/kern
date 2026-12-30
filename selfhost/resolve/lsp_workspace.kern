@@ -1,0 +1,191 @@
+// A workspace broadens a rename to other programs importing the declaration.
+// A document without a workspace root still has its own program.
+module resolve
+import "std/io"
+import "std/json"
+import "std/str"
+import "syntax"
+
+func lsp_nullable_string(v: view[json.Value]) -> bool {
+    match v {
+        Text(s) => return true
+        Null => return true
+        _ => return false
+    }
+}
+
+func lsp_workspace_options(params: view[json.Value]) -> bool {
+    match params {
+        Object(fields) => {
+            for field in fields.as_view() {
+                if field.key.equals("rootUri") && !lsp_nullable_string(field.value) { return false }
+                if !field.key.equals("workspaceFolders") { continue }
+                match field.value {
+                    Null => {}
+                    Array(items) => {
+                        for folder in items.as_view() {
+                            match folder {
+                                Null => {}
+                                Object(attrs) => {
+                                    for attr in attrs.as_view() {
+                                        if attr.key.equals("uri") && !lsp_nullable_string(attr.value) { return false }
+                                    }
+                                }
+                                _ => return false
+                            }
+                        }
+                    }
+                    _ => return false
+                }
+            }
+        }
+        Null => {}
+        _ => return false
+    }
+    return true
+}
+
+func lsp_workspace_root(params: edit[json.Value]) -> str.String {
+    folders := lsp_field(params, "workspaceFolders")
+    match folders {
+        Array(items) => {
+            for i in 0usize..items.len() {
+                uri := lsp_string(lsp_field(items.at(i), "uri"))
+                path := lsp_path(uri.as_view())
+                if path.len() != 0usize { return path }
+            }
+        }
+        _ => {}
+    }
+    uri := lsp_string(lsp_field(params, "rootUri"))
+    return lsp_path(uri.as_view())
+}
+
+func lsp_workspace_warning(message: view[]u8) -> Result[(), io.IoErr] {
+    o := str.String.from("{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"type\":2,\"message\":")
+    json.write_string(message, o)
+    o.push_str("}}")
+    return lsp_send(o.as_view())
+}
+
+func lsp_unreadable(path: view[]u8) -> Result[(), io.IoErr] {
+    msg := str.String.from("rename: cannot read ")
+    msg.push_str(path)
+    return lsp_workspace_warning(msg.as_view())
+}
+
+func lsp_declares_main(data: own Vec[u8]) -> bool {
+    match str.find(data.as_view(), "main") {
+        None => return false
+        Some(at) => {}
+    }
+    f := syntax.ParseFile(data, false)
+    if !f.valid() { return false }
+    list := f.declarations()
+    for i in 0usize..f.child_count(list) {
+        n := f.child(list, i)
+        if f.kind(n) == syntax.N_FUNC && str.equal(f.spelling(n), "main") { return true }
+    }
+    return false
+}
+
+func lsp_manifest_entries(dir: view[]u8, path: view[]u8, candidates: edit[NameTable]) -> Result[(), io.IoErr] {
+    match io.read_file(path) {
+        Err(e) => return lsp_unreadable(path)
+        Ok(data) => {
+            entries := Vec[str.String].new()
+            defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+            if parse_manifest(data.as_view(), dir, entries, defaults, true, true) {
+                for entry in entries.as_view() { candidates.insert(entry.as_view(), 1usize) }
+            }
+        }
+    }
+    return Ok(())
+}
+
+const LSP_MAX_ENTRIES: usize = 200usize
+
+// Manifest entries and mains can coincide. Deduplicate before applying
+// the cap and retain the first paths globally, independent of walk order.
+func lsp_first_entries(candidates: view[NameTable]) -> Result[Vec[str.String], io.IoErr] {
+    entries := Vec[str.String].new()
+    for item in candidates.entries.as_view() {
+        i := entries.len()
+        if i == LSP_MAX_ENTRIES && !bytes_before(item.name.as_view(), entries.get(i - 1usize).as_view()) { continue }
+        entries.push(str.String.from(item.name.as_view()))
+        while i != 0usize && bytes_before(item.name.as_view(), entries.get(i - 1usize).as_view()) {
+            swap_at(entries.as_edit(), i, i - 1usize)
+            i = i - 1usize
+        }
+        if entries.len() > LSP_MAX_ENTRIES { removed := entries.pop() }
+    }
+    if candidates.entries.len() > LSP_MAX_ENTRIES {
+        msg := str.String.from("rename: the workspace has ")
+        msg.push_u64(u64(candidates.entries.len()))
+        msg.push_str(" programs; only the first ")
+        msg.push_u64(u64(LSP_MAX_ENTRIES))
+        msg.push_str(" are renamed")
+        lsp_workspace_warning(msg.as_view())?
+    }
+    return Ok(entries)
+}
+
+impl LspSession {
+    func workspace_main(view self, path: view[]u8) -> bool {
+        doc := self.holder(path)
+        if doc < self.docs.len() { return lsp_declares_main(copy(self.docs.get(doc).text)) }
+        match io.read_file(path) {
+            Err(e) => return false
+            Ok(data) => return lsp_declares_main(data)
+        }
+    }
+
+    func workspace_entries(view self) -> Result[Vec[str.String], io.IoErr] {
+        if self.root.len() == 0usize { return Ok(Vec[str.String].new()) }
+        candidates := NameTable.new()
+        pending := Vec[str.String].new()
+        pending.push(str.String.from(self.root.as_view()))
+        while pending.len() != 0usize {
+            match pending.pop() {
+                None => break
+                Some(dir) => self.workspace_directory(dir.as_view(), pending, candidates)?
+            }
+        }
+        return lsp_first_entries(candidates)
+    }
+
+    func workspace_directory(view self, dir: view[]u8, pending: edit[Vec[str.String]], candidates: edit[NameTable]) -> Result[(), io.IoErr] {
+        match io.read_dir(dir) {
+            Err(e) => return lsp_unreadable(dir)
+            Ok(files) => {
+                for file in files.as_view() {
+                    with name := file.name.as_view() {
+                        path := io.join(dir, name)
+                        match file.kind {
+                            Directory => {
+                                if str.equal(name, ".git") || str.equal(name, "testdata") || str.equal(name, ".claude") { continue }
+                                if self.root.equals(dir) && str.equal(name, "std") { continue }
+                                pending.push(str.String.from(path.as_view()))
+                                continue
+                            }
+                            RegularFile => {}
+                            _ => {
+                                // Walk files linked into the project, never linked directories.
+                                if !regular(path.as_view()) {
+                                    if str.equal(name, "kern.mod") { lsp_unreadable(path.as_view())? }
+                                    continue
+                                }
+                            }
+                        }
+                        if str.equal(name, "kern.mod") {
+                            lsp_manifest_entries(dir, path.as_view(), candidates)?
+                        } else if str.ends_with(name, ".kern") && !str.ends_with(name, "_test.kern") && self.workspace_main(path.as_view()) {
+                            candidates.insert(path.as_view(), 1usize)
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(())
+    }
+}

@@ -8,7 +8,7 @@ import "syntax"
 
 struct LspName { file: usize; start: usize; end: usize; target: Ref; second: bool; decl: bool }
 struct LspAnalysis nocopy {
-    idx: Index; types: Typing; names: Vec[LspName]; valid: bool
+    idx: Index; types: Typing; names: Vec[LspName]; valid: bool; error_count: usize
     places: OwnershipReport; place_file: usize
 }
 struct LspNavigation nocopy { last: LspBaseline; analysis: Option[LspAnalysis] }
@@ -82,7 +82,7 @@ func lsp_analyze(g: edit[Graph], cfg: view[Driver], completing: view[]u8) -> Opt
     }
     valid := complete && findings.len() == 0usize && c.deferred == 0usize
     if valid { lsp_member_names(g, idx, c, names) }
-    return Some(LspAnalysis { idx: idx, types: c, names: names, valid: valid, places: new_ownership_report(), place_file: g.files.len() })
+    return Some(LspAnalysis { idx: idx, types: c, names: names, valid: valid, error_count: errors.len() + findings.len(), places: new_ownership_report(), place_file: g.files.len() })
 }
 
 func lsp_hit(g: view[Graph], names: view[]LspName, file: usize, offset: usize, hover: bool) -> LspName {
@@ -113,6 +113,20 @@ func lsp_matches(n: LspName, hit: LspName) -> bool {
     return n.target.file == hit.target.file && n.target.node == hit.target.node && n.second == hit.second
 }
 
+func lsp_file_order(g: view[Graph]) -> Vec[usize] {
+    files := Vec[usize].new()
+    for i in 0usize..g.files.len() {
+        if g.files.get(i).standard { continue }
+        j := files.len()
+        files.push(i)
+        while j > 0usize && bytes_before(g.files.get(i).path.as_view(), g.files.get(files.as_view()[j - 1usize]).path.as_view()) {
+            swap_at(files.as_edit(), j, j - 1usize)
+            j = j - 1usize
+        }
+    }
+    return files
+}
+
 impl LspSession {
     func locations(view self, g: view[Graph], names: view[]LspName, hit: LspName, refs: bool, include: bool, o: edit[str.String]) {
         // Standard library names still have useful hover signatures.
@@ -121,16 +135,7 @@ impl LspSession {
         }
         // Assign a rank by path, then reuse the editor's stable byte-span
         // sort. Load order depends on the file that initiated the request.
-        files := Vec[usize].new()
-        for i in 0usize..g.files.len() {
-            if g.files.get(i).standard { continue }
-            j := files.len()
-            files.push(i)
-            while j > 0usize && bytes_before(g.files.get(i).path.as_view(), g.files.get(files.as_view()[j - 1usize]).path.as_view()) {
-                swap_at(files.as_edit(), j, j - 1usize)
-                j = j - 1usize
-            }
-        }
+        files := lsp_file_order(g)
         rank := Vec[usize].new()
         rank.resize(g.files.len(), 0usize)
         for i in 0usize..files.len() { with r := rank.at(files.as_view()[i]) { r = i } }

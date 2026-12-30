@@ -52,7 +52,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     } else if str.equal(cmd, "doctor") {
         message.push_str(" [--json] [--target=native|wasm32|wasm64]\nCheck tools only. This compiler builds hosted native programs.\n")
     } else if str.equal(cmd, "lsp") {
-        message.push_str("\nServe diagnostics, quick fixes, formatting, symbols, definitions, references, hover, completion and signature help over stdio.\n")
+        message.push_str("\nServe diagnostics, quick fixes, formatting, symbols, definitions, references, rename, hover, completion and signature help over stdio.\n")
     } else if str.equal(cmd, "dev") {
         message.push_str(" [--once] [--check-only | --build -o PATH] [FILE...]\n")
         message.push_str("       kern dev --stdio [-o PATH] [FILE...]\n\n")

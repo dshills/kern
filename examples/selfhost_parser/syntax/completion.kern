@@ -16,6 +16,12 @@ func Keywords() -> Vec[str.String] {
     return words
 }
 
+func ValidIdentifier(name: view[]u8) -> bool {
+    if len(name) == 0usize || is_digit(name[0usize]) || str.equal(name, "_") { return false }
+    for b in name { if !is_word(b) { return false } }
+    return keyword(name, 0usize, len(name)) == IDENT
+}
+
 func WordStart(src: view[]u8, off: usize) -> usize {
     i := off
     while i != 0usize && is_word(src[i - 1usize]) { i = i - 1usize }
