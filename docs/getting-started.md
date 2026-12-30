@@ -22,6 +22,27 @@ Expect `hello, kern`. The executable embeds the standard library and
 runtime sources. If a command seems to be missing, check `command -v kern`
 and `kern help`. A tagged binary or a native kit can expose a different CLI.
 
+## Start from a working example
+
+With the current reference driver on your PATH, choose a new directory.
+The parent must exist. Kern refuses to overwrite an existing directory.
+
+```sh
+kern doctor
+kern new hello
+cd hello
+kern check
+kern dev --once
+kern run
+kern guide --search allocation
+```
+
+The test passes and the program prints 42. Run `kern guide` to list offline
+topics. For automation, `kern doctor --json --target=wasm32` checks for
+Clang with that backend and wasm-ld. A missing requested target exits 2.
+Other choices are native and wasm64. Without a target, missing optional
+tools are informational. Discovery does not test linking.
+
 ## Write a program and a test
 
 Make a temporary project. The manifest sets the entry file so the driver

@@ -1,0 +1,6 @@
+module samples
+
+func test_total() {
+    readings := [7u64, 11u64, 24u64]
+    expect(total(readings) == 42u64)
+}

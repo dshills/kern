@@ -1,0 +1,15 @@
+module samples
+
+budget { allocations 0 }
+func total(xs: view[]u64) -> u64 {
+    sum := 0u64
+    for x in xs { sum = sum + x }
+    return sum
+}
+
+func main() -> i32 {
+    readings := [7u64, 11u64, 24u64]
+    print_u64(total(readings))
+    println()
+    return 0i32
+}

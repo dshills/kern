@@ -51,6 +51,9 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "usage: kern <command> [flags] [files...]")
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Commands:")
+	_, _ = fmt.Fprintln(w, "  new <directory>       create a program and test in a new directory")
+	_, _ = fmt.Fprintln(w, "  guide [topic]         read the offline guide or use guide --search TERM")
+	_, _ = fmt.Fprintln(w, "  doctor                inspect host tools and available WebAssembly targets")
 	_, _ = fmt.Fprintln(w, "  check                 parse, resolve, type-check and ownership-check")
 	_, _ = fmt.Fprintln(w, "  dev                   watch, check and run interpreter tests (dev --help)")
 	_, _ = fmt.Fprintln(w, "  format                canonical source formatting (-w/--write updates files in place)")
@@ -87,6 +90,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		printUsage(stdout)
 		return 0
+	}
+	switch cmd {
+	case "new":
+		return newProject(args[1:], stdout)
+	case "guide":
+		return guideCommand(args[1:], stdout)
+	case "doctor":
+		return doctorCommand(args[1:], stdout)
 	}
 	if cmd == "version" {
 		return versionCommand(args[1:], currentIdentity(), stdout)

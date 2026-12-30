@@ -54,6 +54,15 @@ The compiler runs locally. No AI model is required.
 
 ## Try Kern
 
+**With an agent** · [Read the Kern skill](skills/kern/SKILL.md) or paste this request.
+
+> Build the reference compiler from https://github.com/dshills/kern.
+> Read skills/kern/SKILL.md. Create a fresh starter project, test and run
+> it, then show me the compiler evidence for its allocation budget.
+
+**In a terminal** · After the build below, try `kern doctor`, `kern guide start`
+and `kern new hello` to create a [tested starter](cmd/kern/guide/starter/).
+
 On macOS or Linux, install Go 1.25 or newer and run these commands from
 the [repository](https://github.com/dshills/kern) root. Build from source
 for the latest development sessions and Wasm examples. See also
