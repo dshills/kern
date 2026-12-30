@@ -16,6 +16,12 @@
   ab 2000 times, then c42: false none none, captures false, next 0, next_captures 0, replace_all 0, split 1
   "y<0>zxx" true 0-3 none, captures true none, next 1, next_captures 1, replace_all 1, split 2
   the failure was still armed: true
+/^(ab)+c/ after reserve
+  "abababc 12ab99 xxxx abc xxx" true 0-7 none, captures true 4-6, next 1, next_captures 1, replace_all 1, split 2
+  "" false none none, captures false, next 0, next_captures 0, replace_all 0, split 0
+  ab 2000 times, then c42: true 0-4001 none, captures true 3998-4000, next 1, next_captures 1, replace_all 1, split 2
+  "y<0>zxx" false none none, captures false, next 0, next_captures 0, replace_all 0, split 1
+  the failure was still armed: true
 /(a|ab)*c/ after a first search
   "abababc 12ab99 xxxx abc xxx" true 0-7 4-7, captures true 4-6, next 2, next_captures 2, replace_all 2, split 3
   "" false none none, captures false, next 0, next_captures 0, replace_all 0, split 0
@@ -33,4 +39,10 @@
   "" false none none, captures false, next 0, next_captures 0, replace_all 0, split 0
   ab 2000 times, then c42: false none none, captures false, next 0, next_captures 0, replace_all 0, split 1
   "y<0>zxx" true 0-3 none, captures true none, next 1, next_captures 1, replace_all 1, split 2
+  the failure was still armed: true
+/^(ab)+c/ after a first search
+  "abababc 12ab99 xxxx abc xxx" true 0-7 none, captures true 4-6, next 1, next_captures 1, replace_all 1, split 2
+  "" false none none, captures false, next 0, next_captures 0, replace_all 0, split 0
+  ab 2000 times, then c42: true 0-4001 none, captures true 3998-4000, next 1, next_captures 1, replace_all 1, split 2
+  "y<0>zxx" false none none, captures false, next 0, next_captures 0, replace_all 0, split 1
   the failure was still armed: true

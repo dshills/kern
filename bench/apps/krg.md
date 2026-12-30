@@ -2,17 +2,62 @@
 
 [krg 0.1](../../tools/krg/) and [ripgrep 16.0.0](https://github.com/BurntSushi/ripgrep)
 searched the same generated logs and the same Kern source snapshot.
-The final build had a lower median on five of twelve tasks, including both
-eight-worker repository searches. The full-line regex remains the largest
-gap at 2.39 times the Rust median.
+The full-line regex matched all 100,000 records. The optimized engine took
+**7.39 ms** at the median, down from **24.09 ms** for the previous Kern build.
+Ripgrep took **10.09 ms**. Kern used 27% less time than ripgrep on this
+workload and finished ahead in all 21 measured rounds.
 
-## Results after each change
+## Dense regex comparison
+
+The [three-way run](krg-phases/5-three-way.json) interleaved both release
+builds and ripgrep on an Apple M4 Pro. Two warmups preceded 21 measured
+rounds, rotating the first program to give each seven starts in each
+position. All 828 invocations agreed on stdout and exit status under
+the same checks as the original benchmark. Times are medians in milliseconds.
+
+| Workload | Previous Kern | Updated Kern | Rust |
+| --- | ---: | ---: | ---: |
+| Small log, numbered lines | 4.11 | 4.08 | 4.71 |
+| Rare literal | 10.07 | 10.17 | 9.28 |
+| Missing literal | 9.55 | 9.74 | 9.12 |
+| Common literal | 36.54 | 36.71 | 35.96 |
+| Ignore ASCII case | 11.11 | 11.05 | 13.34 |
+| Sparse regex | 11.91 | 12.01 | 9.89 |
+| Full-line regex | 24.09 | 7.39 | 10.09 |
+| List files | 14.22 | 14.23 | 14.23 |
+| Literal, 1 worker | 49.29 | 47.14 | 38.06 |
+| Literal, 8 workers | 27.57 | 25.52 | 28.18 |
+| Regex, 1 worker | 48.58 | 47.73 | 38.80 |
+| Regex, 8 workers | 25.48 | 27.32 | 28.81 |
+
+The pattern was `^[a-z]+ [0-9]+ (timeout|complete) record-[0-9]+$`.
+The [regex compiler](../../std/regex.kern) can build a deterministic
+transition table when matches must begin at offset zero. Each byte
+advances the state with one lookup. Compiled programs longer than 64
+instructions or requiring more than 64 states use the existing matcher.
+The table costs up to 16 KiB of transition data per eligible pattern.
+Captures still use the original program to replay the winning span.
+
+The recursive regex has no start anchor. Its eight-worker median rose from
+25.48 to 27.32 ms. The middle halves of the samples overlapped substantially
+(23.69–28.94 and 23.84–28.69 ms). A [separate 20-round run](krg-phases/5-dense.json)
+measured the full-line regex at 9.14 ms versus 12.89 ms for Rust. Host load
+varied between runs, so use comparisons within the same run.
+
+To reproduce the three-way run from the optimized checkout, use the previous
+build revision and the original search corpus.
+
+```sh
+python3 bench/apps/krg.py --local --rev dc3579a --baseline 17c6f0a --runs 21 > dense-results.json
+```
+
+## First four optimizations
 
 Median wall times in milliseconds. Each Kern column includes the preceding
 changes. The last column is the paired Rust measurement from phase 4.
 [All four comparisons](#optimization-runs) include their own Rust samples.
 
-| Task | Original | 1 Prefix | 2 ASCII | 3 Walk | 4 Final | Rust |
+| Task | Original | 1 Prefix | 2 ASCII | 3 Walk | 4 Literal | Rust |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Small log, numbered lines | 4.96 | 5.23 | 5.12 | 4.93 | 4.20 | 4.74 |
 | Rare literal | 23.99 | 24.17 | 23.89 | 23.49 | 9.94 | 9.01 |
@@ -32,7 +77,7 @@ ASCII case folding was 7.8× faster than in the original build.
 The sparse regex was 7.0× faster. Both benefit from reducing how
 often a whole line reaches the regex engine. The full-line expression
 requires matching every row, so these filters offer little help there.
-The next place to profile is the regex engine on dense matches.
+The subsequent engine change is measured above.
 
 ## Original baseline at `dc3579a`
 
@@ -107,7 +152,7 @@ results describe these builds and inputs only.
 To compare a local build against the same search corpus, check out the
 desired build revision and run `python3 bench/apps/krg.py --local --rev dc3579a`.
 Each report includes the hashes of the working tree's Kern project inputs
-and stage 0 pin. All phases use the baseline workloads, warmups and sample
+and stage 0 pin. The first four phases use the baseline workloads, warmups and sample
 count. The raw files include a fresh ripgrep run for every comparison.
 
 1. [Required regex prefixes](krg-phases/1-prefix.json) reduced the sparse

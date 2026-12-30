@@ -2,7 +2,7 @@
 //! expect: output regex_noalloc
 //! test-hooks: true
 // std/regex, no allocation in a search (specs/std-regex/SPEC.md, T5 and
-// R17). For three patterns, one of them with a group, and one Scratch
+// R17). For four patterns, including an anchored capture, and one Scratch
 // reserved for each in turn: testing.fail_next_alloc() is armed, which
 // makes the program's next allocation call fail; is_match, find,
 // captures, a cursor run to its end with next and another with
@@ -161,9 +161,11 @@ func main() -> i32 {
     check("(a|ab)*c", one, room, true, long.as_view())
     check("[a-z]+[0-9]{2,4}$", one, room, true, long.as_view())
     check("x{3,}|^y.z", one, room, true, long.as_view())
+    check("^(ab)+c", one, room, true, long.as_view())
     other := regex.Scratch.new()
     check("(a|ab)*c", other, room, false, long.as_view())
     check("[a-z]+[0-9]{2,4}$", other, room, false, long.as_view())
     check("x{3,}|^y.z", other, room, false, long.as_view())
+    check("^(ab)+c", other, room, false, long.as_view())
     return 0i32
 }

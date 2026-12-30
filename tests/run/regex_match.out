@@ -200,6 +200,19 @@
 /$/ in "a<10>" from 0 => 2-2
 /^b/ in "a<10>b" from 0 => none
 /a$/ in "a<10>b" from 0 => none
+-- anchored state sets, terminal acceptance and fallback
+/^([a-z]+) [0-9]+ (ok|error)$/ ignore_case in "Job 42 ERROR" from 0 => 0-12
+/^([a-z]+) [0-9]+ (ok|error)$/ ignore_case in "Job 42 ERROR!" from 0 => none
+/^a|^abc$/ in "abc" from 0 => 0-3
+/^a|^abc$/ in "abcd" from 0 => 0-1
+/^a|^abc$/ in "abc" from 1 => none
+/^(a?)*$/ in "" from 0 => 0-0
+/^(a?)*$/ in "aaaa" from 0 => 0-4
+/^(a^|b$)*$/ in "a" from 0 => none
+/^a{62}/ in "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" from 0 => 0-62
+/^a{63}/ in "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" from 0 => 0-63
+/^[ab]*a[ab]{7}$/ in "babbbbbbb" from 0 => 0-9
+/^[ab]*a[ab]{7}$/ in "abbbbbbbb" from 0 => none
 -- anchors with newline
 /^a/ newline in "b<10>a" from 0 => 2-3
 /^a/ newline in "b<10>a" from 2 => 2-3
@@ -279,4 +292,4 @@
 -- the pattern is not kept
 1-4
 -- every row again with one Scratch for them all, and is_match beside find
-rows 246, differences 0
+rows 258, differences 0

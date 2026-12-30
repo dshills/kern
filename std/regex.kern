@@ -268,6 +268,7 @@ union Inst {
 // one byte or more can begin with, of use when the pattern cannot match
 // the empty string (nullable).
 struct Regex nocopy {
+    table: AnchoredTable
     prog: Vec[Inst]
     sets: Vec[ByteSet]
     lit: Vec[u8]
@@ -278,6 +279,105 @@ struct Regex nocopy {
     first_byte: u8
     first: ByteSet
     ngroups: usize
+}
+
+// An anchored program has only one possible start. A state therefore
+// needs just the set of live instructions, without a start per thread.
+// Row zero is dead and row one starts the search. Each row has a next
+// state for every input byte. Separate acceptance bits distinguish a
+// match at any offset from one requiring the end of the input.
+struct AnchoredTable nocopy {
+    rows: Vec[u8]
+    accept: u64
+    final: u64
+}
+
+func no_table() -> AnchoredTable {
+    return AnchoredTable { rows: Vec[u8].new(), accept: 0u64, final: 0u64 }
+}
+
+// Follow the instructions taking no byte, visiting each at most once.
+// Captures are replayed on the winning span by the ordinary machine.
+// This is only used with newline off, so anchors test the text edges.
+func closure_bits(prog: view[]Inst, seeds: u64, start: bool, end: bool) -> u64 {
+    seen := 0u64
+    todo := seeds
+    while todo != 0u64 {
+        pc := count_trailing_zeros(todo)
+        bit := 1u64 << pc
+        seen = seen | bit
+        todo = todo ^ bit
+        match prog[usize(pc)] {
+            Jmp(x) => todo = todo | (1u64 << x)
+            Split(x, y) => todo = todo | (1u64 << x) | (1u64 << y)
+            Save(slot) => todo = todo | (bit << 1u32)
+            Bol(line) => { if start { todo = todo | (bit << 1u32) } }
+            Eol(line) => { if end { todo = todo | (bit << 1u32) } }
+            _ => { }
+        }
+        todo = todo & (seen ^ 18446744073709551615u64)
+    }
+    return seen
+}
+
+// Both program length and state count are capped at 64. If the subset
+// construction would exceed 16 KiB of transitions, discard the partial
+// table and let run handle the pattern as usual.
+func anchored_table(prog: view[]Inst, sets: view[]ByteSet) -> AnchoredTable {
+    if len(prog) > 64usize { return no_table() }
+    // For each byte, mark exactly the instructions that consume it.
+    var takes: [256]u64 = zero()
+    wild := 0u64
+    for pc in 0usize..len(prog) {
+        bit := 1u64 << u32(pc)
+        match prog[pc] {
+            Byte(b) => takes[usize(b)] = takes[usize(b)] | bit
+            Any => wild = wild | bit
+            Set(k) => {
+                for wi in 0usize..4usize {
+                    word := sets[usize(k)].w[wi]
+                    while word != 0u64 {
+                        b := wi * 64usize + usize(count_trailing_zeros(word))
+                        takes[b] = takes[b] | bit
+                        word = word & (word - 1u64)
+                    }
+                }
+            }
+            _ => { }
+        }
+    }
+    // Intern sets of seeds before closing them. Only the initial set
+    // contains instruction zero. All other seeds follow a consumed byte.
+    var seeds: [64]u64 = zero()
+    seeds[1usize] = 1u64
+    size := 2usize
+    state := 1usize
+    terminal := 1u64 << u32(len(prog) - 1usize)
+    table := no_table()
+    while state < size {
+        active := closure_bits(prog, seeds[state], state == 1usize, false)
+        if (active & terminal) != 0u64 { table.accept = table.accept | (1u64 << u32(state)) }
+        if (closure_bits(prog, seeds[state], state == 1usize, true) & terminal) != 0u64 {
+            table.final = table.final | (1u64 << u32(state))
+        }
+        table.rows.resize((state + 1usize) * 256usize, 0u8)
+        with rows := table.rows.as_edit() {
+            for b in 0usize..256usize {
+                target := (active & (takes[b] | wild)) << 1u32
+                if target == 0u64 { continue }
+                next := 2usize
+                while next < size && seeds[next] != target { next = next + 1usize }
+                if next == size {
+                    if size == 64usize { return no_table() }
+                    seeds[next] = target
+                    size = size + 1usize
+                }
+                rows[state * 256usize + b] = u8(next)
+            }
+        }
+        state = state + 1usize
+    }
+    return table
 }
 
 // Compiler reads a pattern into a tree and turns the tree into a program.
@@ -1043,7 +1143,10 @@ func compile_with(pattern: view[]u8, o: Options) -> Result[Regex, CompileErr] {
         }
     }
     has_first_byte := !nullable && first_count == 1u32
+    table := no_table()
+    if anchored { table = anchored_table(c.prog.as_view(), c.sets.as_view()) }
     return Ok(Regex {
+        table: table,
         prog: replace(c.prog, Vec[Inst].new()),
         sets: replace(c.sets, Vec[ByteSet].new()),
         lit: lit,
@@ -1128,6 +1231,35 @@ impl Scratch {
 // Best is the best match a search has met so far: the least start, and
 // for that start the greatest end.
 struct Best { found: bool; start: usize; end: usize }
+
+// An anchored match always starts at zero. Remember the latest accepting
+// position for leftmost-longest selection. A fully end-anchored program
+// only needs to check acceptance once after the last byte.
+func run_table(rows: view[]u8, accept: u64, final: u64, text: view[]u8, any: bool) -> Best {
+    best := Best { found: false, start: 0usize, end: 0usize }
+    state := 1usize
+    if accept == 0u64 {
+        for c in text {
+            state = usize(rows[state * 256usize + usize(c)])
+            if state == 0usize { return best }
+        }
+    } else {
+        for i in 0usize..len(text) {
+            if (accept & (1u64 << u32(state))) != 0u64 {
+                best.found = true
+                best.end = i
+                if any { return best }
+            }
+            state = usize(rows[state * 256usize + usize(text[i])])
+            if state == 0usize { return best }
+        }
+    }
+    if (final & (1u64 << u32(state))) != 0u64 {
+        best.found = true
+        best.end = len(text)
+    }
+    return best
+}
 
 // run is the search proper, on the vectors of a Scratch sized for the
 // program. It reads the text once from `from`, keeping every state the
@@ -1289,11 +1421,10 @@ func run(prog: view[]Inst, sets: view[]ByteSet, first: view[ByteSet], has_first_
 }
 
 // search finds the match from `from`: among the matches that begin at or
-// after it, the one that begins first, and of those the longest. Three
-// shorter ways are taken where the pattern allows: a pattern of ordinary
-// bytes is searched for as a string; one that can only begin at offset 0
-// has no match from a later offset; and run passes over the bytes no
-// match can begin with.
+// after it, the one that begins first, and of those the longest. Search
+// ordinary bytes as a string. An anchored program can only match from
+// offset zero and may have a transition table. Otherwise run skips bytes
+// that cannot start a match.
 func search(re: view[Regex], sc: edit[Scratch], text: view[]u8, from: usize, any: bool) -> Best {
     // first, so that any search at all leaves the Scratch sized for re
     sc.reserve(re)
@@ -1306,6 +1437,9 @@ func search(re: view[Regex], sc: edit[Scratch], text: view[]u8, from: usize, any
         }
     }
     if re.anchored && from > 0usize { return Best { found: false, start: 0usize, end: 0usize } }
+    if re.table.rows.len() != 0usize {
+        return run_table(re.table.rows.as_view(), re.table.accept, re.table.final, text, any)
+    }
     return run(re.prog.as_view(), re.sets.as_view(), re.first, re.has_first_byte, re.first_byte, re.nullable, re.anchored, text, from, any, sc.list.as_edit(), sc.starts.as_edit(), sc.mark.as_edit(), sc.stack.as_edit(), sc.gen)
 }
 

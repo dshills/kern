@@ -32,18 +32,25 @@ def run(*args, cwd=ROOT):
     return subprocess.check_output(args, cwd=cwd, text=True).strip()
 
 
-def prepare(work, rev, local):
-    # Keep the search corpus fixed even when building a new version locally.
-    tree = work / "tree"
+def archive_tree(tree, rev):
     tree.mkdir()
     with tempfile.TemporaryFile() as archive:
         subprocess.run(["git", "archive", rev], cwd=ROOT, stdout=archive, check=True)
         archive.seek(0)
         subprocess.run(["tar", "-xf", "-"], cwd=tree, stdin=archive, check=True)
-    source = ROOT if local else tree
-    kern = work / "kern"
+
+
+def build(source, work, name):
+    kern = work / (name + "-compiler")
     run("go", "build", "-buildvcs=false", "-o", kern, "./cmd/kern", cwd=source)
-    run(kern, "build", "--opt=release", "-o", work / "krg", cwd=source / "tools/krg")
+    run(kern, "build", "--opt=release", "-o", work / name, cwd=source / "tools/krg")
+
+
+def prepare(work, rev, local):
+    # Keep the search corpus fixed even when building a new version locally.
+    tree = work / "tree"
+    archive_tree(tree, rev)
+    build(ROOT if local else tree, work, "krg")
     (tree / ".git").mkdir()  # repository boundary for ignore-file discovery
     # Same first 100,000 rows as bench/apps/run.py.
     with (work / "large").open("wb") as large, (work / "log").open("wb") as log:
@@ -70,7 +77,7 @@ def sample(tool, args, cwd, env):
     return elapsed, (proc.returncode, output)
 
 
-def measure(work, runs, rev, local):
+def measure(work, runs, rev, local, baseline=None):
     rg = shutil.which("rg")
     if not rg:
         raise SystemExit("Install ripgrep on PATH first")
@@ -79,6 +86,11 @@ def measure(work, runs, rev, local):
     env = dict(os.environ, LC_ALL="C", HOME=str(work), XDG_CONFIG_HOME=str(work))
     env.pop("RIPGREP_CONFIG_PATH", None)
     tools = {"krg": work / "krg", "rg": Path(rg).resolve()}
+    if baseline:
+        baseline = run("git", "rev-parse", "--verify", "--end-of-options", baseline + "^{commit}")
+        archive_tree(work / "source", baseline)
+        build(work / "source", work, "previous")
+        tools["previous"] = work / "previous"
     report = {
         "base": rev,
         "host": [platform.system(), platform.release(), platform.machine()],
@@ -88,6 +100,8 @@ def measure(work, runs, rev, local):
         "input_bytes": {name: (work / name).stat().st_size for name in ("log", "large")},
         "runs": runs, "warmups": 2, "cases": {},
     }
+    if baseline:
+        report["baseline"] = baseline
     if local:
         app = ROOT / "tools/krg"
         inputs = [app / "kern.mod", *sorted(app.glob("*.kern")), ROOT / "selfhost/stage0.sha256"]
@@ -96,13 +110,14 @@ def measure(work, runs, rev, local):
     if platform.system() == "Darwin":
         report["cpu"] = run("sysctl", "-n", "machdep.cpu.brand_string")
     expected = {}
-    # Alternate order within each pair. Interleave workloads across rounds.
+    # Rotate the starting tool and interleave workloads across rounds.
+    keys = list(tools)
     for r in range(-report["warmups"], runs):
         for i, (name, args) in enumerate(CASES):
             cwd = tree if args[-1] == "." else work
-            case = report["cases"].setdefault(name, {"args": args, "ns": {"krg": [], "rg": []}})
-            order = ("rg", "krg") if (r + i) % 2 else ("krg", "rg")
-            for key in order:
+            case = report["cases"].setdefault(name, {"args": args, "ns": {k: [] for k in keys}})
+            first = (r + i) % len(keys)
+            for key in keys[first:] + keys[:first]:
                 elapsed, result = sample(tools[key], args, cwd, env)
                 if result != expected.setdefault(name, result):
                     raise RuntimeError(f"{key} output or status mismatch for {name} in round {r}")
@@ -127,8 +142,9 @@ if __name__ == "__main__":
     parser.add_argument("--rev", default="HEAD", help="trusted Kern commit to build and search")
     parser.add_argument("--local", action="store_true",
                         help="build from the working tree, search the archive selected by --rev")
+    parser.add_argument("--baseline", help="also build and time this trusted Kern commit")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
     with tempfile.TemporaryDirectory() as tmp:
-        print(json.dumps(measure(Path(tmp), args.runs, args.rev, args.local), indent=2))
+        print(json.dumps(measure(Path(tmp), args.runs, args.rev, args.local, args.baseline), indent=2))
