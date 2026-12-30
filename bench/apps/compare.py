@@ -103,7 +103,8 @@ def measure(work, tools, cases, runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", choices=["ksort", "kzip"])
-    parser.add_argument("--previous", default="9f2487d", help="trusted revision for the original example")
+    parser.add_argument("--previous", default="902e03db486d246e80e741a8599500ad66fc61ef",
+                        help="trusted revision for the original example")
     parser.add_argument("--runs", type=int, default=12)
     args = parser.parse_args()
     if args.runs < 1:
