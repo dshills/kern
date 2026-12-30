@@ -74,11 +74,17 @@ func (f *fn) placeOf(st *flow, e ast.Expr, read bool) *place {
 		}
 		return &np
 	case *ast.IndexExpr:
+		before := len(f.c.diags)
 		p := f.placeOf(st, x.X, read)
 		if p == nil || len(x.Args) != 1 {
 			return nil
 		}
 		f.consumeValue(st, x.Args[0])
+		// Computing the subscript can move the array. The element is
+		// accessed only afterwards. Stores check the final state in assign.
+		if read && len(f.c.diags) == before {
+			f.checkReadable(st, p.root, x.Pos, p.path)
+		}
 		el := pathElem{kind: peIndex}
 		if v, ok := f.constInt(x.Args[0]); ok {
 			el.isConst, el.idx = true, v
@@ -87,6 +93,7 @@ func (f *fn) placeOf(st *flow, e ast.Expr, read bool) *place {
 		np.path = append(append([]pathElem{}, p.path...), el)
 		return &np
 	case *ast.SliceExpr:
+		before := len(f.c.diags)
 		p := f.placeOf(st, x.X, read)
 		if p == nil {
 			return nil
@@ -111,6 +118,9 @@ func (f *fn) placeOf(st *flow, e ast.Expr, read bool) *place {
 			}
 		} else {
 			el.hiOpen = true
+		}
+		if read && len(f.c.diags) == before {
+			f.checkReadable(st, p.root, x.Pos, p.path)
 		}
 		np := *p
 		np.path = append(append([]pathElem{}, p.path...), el)

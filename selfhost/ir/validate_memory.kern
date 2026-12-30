@@ -1,5 +1,11 @@
 module ir
 
+func inline_storage(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    if ty < Aggregate || ty - Aggregate >= layouts.len() { return false }
+    kind := layouts.get(ty - Aggregate).Kind
+    return kind == Record || kind == Fixed
+}
+
 // Only inline storage inherits the alignment of a packed record.
 // Box, vector and handle headers may be unaligned. Their payloads
 // live elsewhere, so their alignment (including atomics) is independent.
@@ -119,14 +125,22 @@ impl Layout {
 
 impl Function {
     func pointee(view self, layouts: view[Vec[Layout]], ready: view[]bool, id: usize) -> usize {
+        return self.address_type(layouts, ready, id, false)
+    }
+
+    // Fixed-array subscripts and record offsets only compute addresses.
+    // For a[0][init(out a)] the first bounds trap must precede the call.
+    // A read, write, slice or borrow still requires initialized storage.
+    func address_type(view self, layouts: view[Vec[Layout]], ready: view[]bool, id: usize, project: bool) -> usize {
         if id >= self.code.len() || !ready[self.Slots.len() + id] { return Void }
         s := self.code.as_view()[id]
         if !address(s.op) { return Void }
-        // A projection is valid only while its root slot is initialized.
+        offsets_only := project && inline_storage(layouts, s.ty)
         base := s
         field := 0usize
         while base.op != SlotAddr {
             if base.op == OutAddr { return Void }
+            if base.op != FieldPtr && base.op != IndexPtr { offsets_only = false }
             field = 0usize
             if base.op == FieldPtr { field = base.y + 1usize }
             if base.op == PtrBorrow || base.op == CallAddr || base.op == IndirectAddr || base.op == TableAddr { return s.ty }
@@ -135,7 +149,7 @@ impl Function {
             if base.op == PtrSpan || base.op == AccessPart || base.op == Load || base.op == Bytes || base.op == Call || base.op == Indirect { return s.ty }
             if !address(base.op) && base.op != Slice && base.op != VecView { return Void }
         }
-        if !ready[base.x] {
+        if !ready[base.x] && !offsets_only {
             if field == 0usize || !self.Slots.as_view()[base.x].Output || !ready[self.field_start(layouts, base.x) + field - 1usize] { return Void }
         }
         return s.ty
@@ -230,7 +244,7 @@ impl Function {
             return s.ty == Void && s.y <= 1usize && s.z == 0usize && p.Layouts.get(seq - Aggregate).Fields.as_view()[0usize] == Byte
         }
         if op == Slice || op == IndexPtr {
-            base := self.pointee(p.Layouts, ready, s.x)
+            base := self.address_type(p.Layouts, ready, s.x, op == IndexPtr)
             if base == Void {
                 base = self.operand(ready, s.x)
                 if !sequence(p.Layouts, base) { return false }
@@ -248,7 +262,7 @@ impl Function {
         if op == SlotAddr || op == Move || op == Drop || op == Load {
             if s.x >= self.Slots.len() { return false }
             slot := self.Slots.as_view()[s.x]
-            if !ready[s.x] && (op != SlotAddr || !slot.Output) { return false }
+            if !ready[s.x] && (op != SlotAddr || (!slot.Output && !inline_storage(p.Layouts, slot.ty))) { return false }
             if op != Load && sequence(p.Layouts, slot.ty) { return false }
             if op == Move || op == Drop {
                 if (slot.Borrowed && !slot.Output) || !Owns(p.Layouts, slot.ty) { return false }
@@ -291,7 +305,7 @@ impl Function {
                 return layout.Kind == Heap && layout.Fields.as_view()[0usize] == inner
             }
         }
-        base := self.pointee(p.Layouts, ready, s.x)
+        base := self.address_type(p.Layouts, ready, s.x, op == FieldPtr)
         if base == Void && op == FieldPtr && s.x < self.code.len() && ready[self.Slots.len() + s.x] {
             root := self.code.as_view()[s.x]
             if root.op == SlotAddr && self.Slots.as_view()[root.x].Output && s.y < output_width(p.Layouts, root.ty) && ready[self.field_start(p.Layouts, root.x) + s.y] {

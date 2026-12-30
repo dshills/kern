@@ -76,18 +76,27 @@ impl Typing {
                 f.error(n, "ACC_CONFLICT", "place is borrowed by a scoped worker", errors)
             }
             if base != n { self.flow_expr(f, base, READ, st, errors) }
+            if first != 0usize { self.flow_indices(f, n, base, at, 0usize, st, errors) }
         } else {
-            slot := st.slots.as_view()[at]
-            if slot.borrowed && (f.ast.kind(n) == syntax.N_DROP ||
+            if st.slots.as_view()[at].borrowed && (f.ast.kind(n) == syntax.N_DROP ||
                 (f.ast.kind(n) == syntax.N_MOVE && (self.symbols.as_view()[id].projection != 0usize || self.symbols.as_view()[id].kind == syntax.N_NAME))) {
                 f.error(n, "NAME_UNRESOLVED", "move and drop require an owned local", errors)
                 return
             }
             field := 0usize
-            if slot.output && first != 0usize && f.ast.kind(first) == syntax.N_FIELDX {
+            if st.slots.as_view()[at].output && first != 0usize && f.ast.kind(first) == syntax.N_FIELDX {
                 owner := self.shape(self.symbol(base).ty).key
                 field = self.member_index(owner, f.ast.spelling(first), syntax.N_FIELD) + 1usize
             }
+            // A subscript can consume the root or initialize it via out.
+            // Take the slot snapshot only once the target is fully evaluated.
+            if first != 0usize {
+                read_at := at
+                if mode == STORE { read_at = st.slots.len() }
+                self.flow_indices(f, n, base, read_at, field, st, errors)
+                if errors.len() != 0usize { return }
+            }
+            slot := st.slots.as_view()[at]
             consuming := mode == CONSUME || ((mode == VALUE || mode == TRY_CALL) && self.move_only(self.fact(n)))
             if self.overlaps_live(f, st, id, n, consuming || mode == STORE, st.active.len()) {
                 if consuming && first == 0usize {
@@ -121,14 +130,24 @@ impl Typing {
                 }
             }
         }
-        if first != 0usize { self.flow_indices(f, n, st, errors) }
     }
 
-    func flow_indices(edit self, f: view[Unit], n: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+    func flow_indices(edit self, f: view[Unit], n: usize, base: usize, read_at: usize, field: usize, st: edit[Flow], errors: edit[Diagnostics]) {
         k := f.ast.kind(n)
         if k != syntax.N_INDEX && k != syntax.N_SLICEX && k != syntax.N_FIELDX && k != syntax.N_PAREN { return }
-        self.flow_indices(f, f.ast.child(n, 0usize), st, errors)
+        subject := f.ast.child(n, 0usize)
+        self.flow_indices(f, subject, base, read_at, field, st, errors)
         if k == syntax.N_INDEX || k == syntax.N_SLICEX {
+            // Reads also need a live subject before each index or slice.
+            // An assignment takes its edit access only at store time.
+            if read_at < st.slots.len() && errors.len() == 0usize {
+                slot := st.slots.as_view()[read_at]
+                if slot.state == MOVED {
+                    f.variable_error(ungroup(f, subject), base, "OWN_USE_AFTER_MOVE", "is used after being moved", errors)
+                } else if slot.state != LIVE && (field == 0usize || !st.has_field(read_at, field)) {
+                    f.variable_error(ungroup(f, subject), base, "INIT_UNINITIALIZED_READ", "is read before initialization", errors)
+                }
+            }
             self.flow_expr(f, f.ast.child(n, 1usize), VALUE, st, errors)
             self.flow_expr(f, f.ast.child(n, 2usize), VALUE, st, errors)
         }

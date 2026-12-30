@@ -124,7 +124,9 @@ impl Flow {
     // trap contributes no state to a join. For out parameters intersect
     // the initialized fields and check completeness at successful exits.
     func merge(edit self, f: view[Unit], symbols: view[]SymbolType, site: usize, other: view[Flow], errors: edit[Diagnostics]) {
-        if other.dead { return }
+        // An error stops the walk before later statements (including
+        // returns) run. That incomplete path cannot contribute to a join.
+        if other.dead || errors.len() != 0usize { return }
         if self.dead { self.loans.clear() }
         self.merge_loans(other)
         i := 0usize
@@ -158,7 +160,7 @@ impl Flow {
     }
 
     func back_edge(view self, f: view[Unit], symbols: view[]SymbolType, site: usize, path: view[Flow], errors: edit[Diagnostics]) {
-        if path.dead { return }
+        if path.dead || errors.len() != 0usize { return }
         i := 0usize
         while i < self.slots.len() {
             s := self.slots.as_view()[i]

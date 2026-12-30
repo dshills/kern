@@ -144,6 +144,39 @@ func test_ir_layout_and_projection() {
     expect(!p.valid())
 }
 
+func test_ir_index_before_initialization() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    array := NewLayout(Fixed, "array", 2usize, false)
+    array.Fields.push(U64)
+    p.Layouts.push(array)
+    seq := NewLayout(Sequence, "slice", 0usize, false)
+    seq.Fields.push(U64)
+    p.Layouts.push(seq)
+    fn := NewFunction(str.String.from("demo.store"), 0usize, Void, 0usize)
+    at := zero[Span]()
+    entry := fn.label()
+    fn.start(entry, at)
+    slot := fn.slot(1usize, Aggregate)
+    i := fn.literal(U64, 0u64, false, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate, slot, 0usize, 0usize, at))
+    element := fn.emit(Op(IndexPtr, U64, addr, i, 0usize, at))
+    before := fn.code.len()
+    fn.effect(Newline, 0usize, 0usize, 0usize, at)
+    init := fn.emit(Op(Zero, Aggregate, 0usize, 0usize, 0usize, at))
+    fn.effect(Store, slot, init, 0usize, at)
+    fn.effect(Write, element, i, 0usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    // Forming an address grants no access to the old contents.
+    with s := fn.code.at(before) { s = Op(Read, U64, element, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(before) { s = Op(Write, Void, element, i, 0usize, at) }
+    expect(!fn.validate(p))
+    with s := fn.code.at(before) { s = Op(Slice, Aggregate + 1usize, addr, 0usize, 0usize, at) }
+    expect(!fn.validate(p))
+}
+
 func test_ir_slice_sources() {
     p := New()
     p.Files.push(Source("test.kern", ""))
