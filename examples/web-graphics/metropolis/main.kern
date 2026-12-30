@@ -97,7 +97,10 @@ func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[transport.State[
     }
     snapshot(st.App.city,st.Summary)
     if before.Tick/10u32 != st.Summary.Tick/10u32 { skyline.Lighting(s,st.Summary.Tick)? }
-    if f.setup || f.delta > 0.0f32 || step { vehicles(s,st.App.city,st.App.alpha,f.setup,st.App.poses)? }
+    if f.setup || f.delta > 0.0f32 || step {
+        skyline.Current(s,st.App.city.Tick,st.App.alpha)?
+        vehicles(s,st.App.city,st.App.alpha,f.setup,st.App.poses)?
+    }
     if f.setup || before.Tick != st.Summary.Tick { signals(s,st.App.city,f.setup)? }
     if f.setup || before.Overlay != st.Summary.Overlay || (st.Summary.Overlay != 0u32 && before.Tick != st.Summary.Tick) {
         queues(s,st.App.city,st.Summary.Overlay != 0u32,f.setup)?

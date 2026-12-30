@@ -1,4 +1,4 @@
-import {Fog} from 'three/webgpu';
+import {paint} from './materials.mjs';
 import {mountScene,decode} from '../scene-host.mjs';
 
 const $ = id => document.getElementById(id);
@@ -15,18 +15,6 @@ const timings = [];
 const measure = TESTING ? item=>timings.push(item) : null;
 if (TESTING && params.has('stability')) measure.fixedDelta = 0.1;
 for (let id=0;id<=347;id++) $('road').add(new Option(name(id),String(id)));
-
-function paint(view) {
-  view.scene.fog = new Fog(0,630,1910);
-  view.scene.fog.color = view.get(1199).color;
-  view.scene.background = view.scene.fog.color;
-  // Reuse Kern's changing window tints for emission, without extra lights.
-  for (const id of [24,25,26,27,28,29,1110,1111,1129,1131,1134]) {
-    const m = view.get(id);
-    m.emissive = m.color;
-    m.emissiveIntensity = id<30 ? 1.65 : 0.66;
-  }
-}
 
 function tell(note) { $('note').textContent = note; }
 function send(op,arg,message) {
@@ -123,7 +111,7 @@ function reset() {
   paused = matchMedia('(prefers-reduced-motion: reduce)').matches || params.get('paused')==='1';
   host = mountScene($('city'),wasm,{
     target:SCENE_TARGET,profile:'MET1',mode:params.get('renderer')||'auto',seed,paused,measure,
-    orbit:{minDistance:38,maxDistance:1650,maxPolarAngle:1.47,enablePan:true},
+    orbit:{minDistance:13,maxDistance:1650,maxPolarAngle:1.47,enablePan:true},
     onView:paint,onSummary:update,
     onStatus({backend,target,reason}) {
       $('backend').textContent = (backend==='webgpu'?'WebGPU':'WebGL 2')+' · '+target;
@@ -153,7 +141,7 @@ for (const b of speeds) b.onclick = ()=>send(5,+b.dataset.speed,'Speed '+b.textC
 for (const b of shortcuts) b.onclick = ()=>{
   const road = +b.dataset.road, z = ({75:-420,166:-60,287:420})[road];
   send(2,road,name(road)+' selected');
-  host.focus([68,148,z+192],[0,4,z+16]);
+  host.focus([68,99,z+145],[0,1.5,z]);
 };
 document.querySelector('form').onsubmit = e=>{
   e.preventDefault();

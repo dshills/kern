@@ -39,12 +39,31 @@ async function test(browser, mode, suffix, touch, release) {
     if (touch) await click('#action');
     else await page.press('#action','Enter');
     await page.waitForFunction(()=>document.querySelector('#state').textContent==='Closed');
+    const river = ()=>page.screenshot({clip:{x:550,y:525,width:400,height:150}});
+    let reflected;
     if (mode==='auto' && !release && !suffix) {
       const path = fileURLToPath(new URL(browser.browserType().name()+'-closure.png',dir));
       await page.screenshot({path});
+      // A crop below the bridge contains only the river. Its reflection
+      // should survive a paused repaint and move with the next Kern tick.
+      const focus = ()=>page.evaluate(async ()=>{
+        const host = metro.host, before = host.stats.frameCount;
+        host.focus([10,18,70],[5,-6,-21]);
+        while (host.stats.frameCount===before && !host.stats.stopped) {
+          await new Promise(resolve=>requestAnimationFrame(resolve));
+        }
+      });
+      await focus();
+      reflected = await river();
+      await focus();
+      assert.ok(reflected.equals(await river()),'reflection changed while paused');
     }
     assert.ok(Number(await page.textContent('#reroutes'))>0,'Paused closure must refresh the counters');
     await click('#step');
+    if (reflected) {
+      await wait('tick',1);
+      assert.ok(!reflected.equals(await river()),'river did not move with simulation');
+    }
     await click('[data-road="75"]');
     await page.waitForFunction(()=>document.querySelector('#road').value==='75');
     assert.equal(await page.textContent('#action'),'Reopen current road');

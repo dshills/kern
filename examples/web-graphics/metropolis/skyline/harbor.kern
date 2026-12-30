@@ -3,30 +3,16 @@ import "std/scene"
 
 impl District {
     func harbor(edit self, rng: edit[Seed]) {
-        // Blue channel, green shelves, shadow beneath each crossing.
+        // The waterline is 7.75 m below the road. Its reflection plane is
+        // derived from the top of this box by the renderer.
         self.box(water,0.0f32,-8.75f32,0.0f32,8500.0f32,2.0f32,8500.0f32)
-        for z in [-420.0f32,-60.0f32,420.0f32] {
-            self.box(navy,3.0f32,-7.73f32,z-4.0f32,93.0f32,0.18f32,22.0f32)
-            for n in 0usize..28usize {
-                x := 66.0f32*rng.next()-33.0f32
-                reach := rng.next()
-                k := honey
-                if z < -300.0f32 { k = jade } else if z > 300.0f32 { k = coral }
-                if n%4usize == 0usize { k = glow }
-                self.box(k,x,-7.54f32+0.003f32*f32(n),z+12.0f32+reach*19.0f32,1.2f32+rng.next()*5.0f32,0.07f32,0.21f32+0.47f32*rng.next())
-            }
-        }
         for sign in [-1.0f32,1.0f32] {
             self.box(wall,sign*510.0f32,-5.19f32,0.0f32,936.0f32,10.0f32,1456.0f32)
-            self.box(lagoon,sign*38.0f32,-7.75f32,0.0f32,10.0f32,0.08f32,1475.0f32)
-            self.box(foam,sign*41.25f32,-7.66f32,0.0f32,1.85f32,0.14f32,1456.0f32)
             self.box(chalk,sign*41.9f32,-2.4f32,0.0f32,0.35f32,0.54f32,1456.0f32)
             for n in 0usize..120usize {
                 z := f32(n)*12.0f32-714.0f32
                 self.box(steel,sign*41.92f32,-4.05f32,z,1.12f32,7.7f32,1.08f32)
                 self.box(wall,sign*41.43f32,-6.55f32,z,0.48f32,2.64f32,1.52f32)
-                self.box(lagoon,sign*(30.0f32+rng.next()*4.0f32),-7.72f32,z,9.5f32,0.04f32,2.0f32+8.8f32*rng.next())
-                self.box(foam,sign*(28.0f32+10.0f32*rng.next()),-7.65f32,z,1.25f32+rng.next()*4.3f32,0.09f32,0.67f32)
                 // Leave the deck and all three approaches clear.
                 if (z > -432.0f32 && z < -408.0f32) || (z > -72.0f32 && z < -48.0f32) || (z > 408.0f32 && z < 432.0f32) { continue }
                 self.box(paving,sign*46.5f32,0.0f32,z,9.0f32,0.44f32,11.92f32)
@@ -36,15 +22,7 @@ impl District {
                 } else {
                     self.box(navy,sign*43.31f32,2.77f32,z,0.36f32,5.30f32,0.36f32)
                     self.box(glow,sign*43.31f32,5.3f32,z,0.76f32,1.12f32,0.76f32)
-                    self.box(honey,sign*39.44f32,-7.48f32,z,1.65f32,0.08f32,0.9f32)
                 }
-            }
-            for n in 0usize..420usize {
-                x := sign*28.0f32*rng.next()
-                z := 1550.0f32*rng.next()-775.0f32
-                k := lagoon
-                if n%5usize == 0usize { k = foam }
-                self.box(k,x,-7.62f32+0.036f32*rng.next(),z,1.1f32+5.3f32*rng.next(),0.13f32,0.12f32+0.39f32*rng.next())
             }
         }
         self.tug(-14.0f32,-215.0f32,coral)
@@ -70,7 +48,14 @@ impl District {
         self.box(chalk,x,-3.39f32,z-6.0f32,5.1f32,1.14f32,5.9f32)
         for sign in [-1.0f32,1.0f32] {
             self.box(glow,x+sign*1.31f32,-1.57f32,z+6.79f32,2.19f32,0.65f32,0.18f32)
-            self.box(foam,x+sign*4.4f32,-7.36f32,z,0.67f32,0.17f32,14.5f32)
         }
     }
+}
+
+// Translate the surface with the interpolated simulation clock. The
+// renderer samples tileable normal layers with a common 256 m period.
+// At 1 m/s the wrap is invisible and coordinates stay small on long runs.
+func Current(s: edit[scene.Writer], tick: u32, alpha: f32) -> Result[(),scene.Error] {
+    meters := (f32(tick%2560u32)+alpha-1.0f32)*0.1f32
+    return s.transform(scene.node(shore+water),scene.translation(scene.xyz(0.0f32,0.0f32,meters)))
 }

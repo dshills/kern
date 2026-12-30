@@ -52,7 +52,7 @@ impl District {
                             }
                             px := x+u*(24.0f32+3.0f32*rng.next())
                             pz := z+v*(24.0f32+3.0f32*rng.next())
-                            self.building(px,pz,w,h,d,tall,finish,rng)
+                            self.building(px,pz,w,h,d,tall,finish,v,rng)
                         }
                     }
                 }
@@ -72,29 +72,60 @@ impl District {
         }
     }
 
-    func building(edit self, x: f32, z: f32, w: f32, h: f32, d: f32, tall: bool, finish: u32, rng: edit[Seed]) {
+    func building(edit self, x: f32, z: f32, w: f32, h: f32, d: f32, tall: bool, finish: u32, street: f32, rng: edit[Seed]) {
         self.box(shadow,x+1.6f32,0.30f32,z-1.45f32,w+5.2f32,0.16f32,d+4.5f32)
-        self.box(navy,x,1.24f32,z,w+1.2f32,2.25f32,d+1.2f32)
-        self.box(finish,x,h*0.5f32+1.0f32,z,w,h,d)
-        band := townhouse
-        if tall && h >= 30.0f32 { band = office }
-        self.box(band,x,h*0.5f32+1.0f32,z,w,h,d)
-        // Rotate the four-sided lighting template to alternate occupied rooms.
+        self.box(navy,x,1.9f32,z,w+0.6f32,3.6f32,d+0.6f32)
+        self.box(finish,x,h*0.5f32+2.35f32,z,w,h-2.7f32,d)
         lighting := rng.next()
-        if lighting > 0.15f32 {
+        front := scene.identity_rotation()
+        if street < 0.0f32 { front = scene.quat(0.0f32,1.0f32,0.0f32,0.0f32) }
+        // A shop faces the nearest east-west street, never the inner court.
+        if lighting > 0.43f32 || tall {
+            self.add(shop,scene.xyz(x,1.9f32,z),front,scene.xyz(w,3.6f32,d+0.6f32))
+            cloth := oxide
+            if finish == steel || lighting > 0.82f32 { cloth = terra }
+            if tall { cloth = roof }
+            self.box(cloth,x,3.48f32,z+street*(d*0.5f32+1.04f32),w*0.96f32,0.46f32,2.3f32)
+        } else {
+            self.box(steel,x,1.85f32,z+street*(d*0.5f32+0.54f32),4.7f32,3.3f32,0.6f32)
+            self.box(cornice,x,3.55f32,z+street*(d*0.5f32+0.96f32),6.9f32,0.4f32,2.12f32)
+            self.box(glow,x,2.97f32,z+street*(d*0.5f32+0.91f32),3.86f32,0.41f32,0.19f32)
+        }
+        band := townhouse
+        trim := stone_sills
+        if h > 20.0f32 { band = flats; trim = apartment_sills }
+        if tall && h >= 37.0f32 { band = office; trim = metal_fins }
+        if h >= 75.0f32 { band = tower; trim = tower_fins }
+        center := scene.xyz(x,h*0.5f32+2.35f32,z)
+        size := scene.xyz(w,h-2.7f32,d)
+        self.add(band,center,scene.identity_rotation(),size)
+        self.add(trim,center,scene.identity_rotation(),size)
+        if band == flats && w > 34.0f32 && !tall { self.add(balcony,center,front,size) }
+        // Rotate the four-sided lighting template to alternate occupied rooms.
+        if lighting > 0.08f32 {
             q := scene.identity_rotation()
             if lighting > 0.54f32 { q = scene.quat(0.0f32,1.0f32,0.0f32,0.0f32) }
-            self.add(band+1u32,scene.xyz(x,h*0.5f32+1.0f32,z),q,scene.xyz(w,h,d))
+            if d > w {
+                turn := 0.7071068f32
+                if lighting > 0.54f32 { turn = -turn }
+                q = scene.quat(0.0f32,turn,0.0f32,0.7071068f32)
+                self.add(band+1u32,center,q,scene.xyz(d,h-2.7f32,w))
+            } else {
+                self.add(band+1u32,center,q,size)
+            }
         }
         self.box(roof,x,h+1.35f32,z,w+0.98f32,0.85f32,d+0.98f32)
         if !tall && rng.next() < 0.29f32 {
             self.box(gable,x,h+4.8f32,z,w+1.94f32,6.6f32,d+1.94f32)
             self.box(terra,x+0.21f32*w,h+7.1f32,z+0.135f32*d,1.71f32,5.5f32,2.67f32)
+            self.box(wall,x+0.21f32*w,h+9.99f32,z+0.135f32*d,2.25f32,0.49f32,3.12f32)
+            self.box(copper,x,h+8.08f32,z,w+2.1f32,0.47f32,0.69f32)
             return
         }
-        self.box(steel,x,h+1.56f32,z,w-1.9f32,0.8f32,d-1.9f32)
+        self.box(wall,x,h+1.56f32,z,w-1.9f32,0.8f32,d-1.9f32)
         if tall {
-            if h > 104.0f32 {
+            spire := h > 104.0f32 && (w > d || h > 123.0f32)
+            if spire {
                 // Lit setbacks and a copper spire pick out the tallest towers.
                 for level in 0usize..3usize {
                     y := h+4.3f32+f32(level)*5.0f32
@@ -115,7 +146,7 @@ impl District {
                 self.box(roof,x-w*0.13f32,h+11.1f32,z,w*0.60f32,1.7f32,d*0.85f32)
                 self.box(wall,x+w*0.24f32,h+3.14f32,z,w*0.25f32,2.38f32,d*0.48f32)
             }
-            if rng.next() > 0.42f32 && h <= 104.0f32 {
+            if rng.next() > 0.42f32 && !spire {
                 self.box(steel,x,h+16.0f32,z,0.75f32,10.8f32,0.75f32)
                 self.box(coral,x,h+21.82f32,z,1.07f32,1.07f32,1.07f32)
             }
@@ -127,10 +158,11 @@ impl District {
             } else {
                 sign := 1.0f32
                 if w > d { sign = -1.0f32 }
-                self.box(wall,x+sign*0.16f32*w,h+2.4f32,z-0.23f32*d,0.46f32*w,1.6f32,0.29f32*d)
+                self.box(steel,x+sign*0.16f32*w,h+2.4f32,z-0.23f32*d,0.46f32*w,1.6f32,0.29f32*d)
                 for i in 0usize..2usize {
                     self.box(chalk,x-sign*0.31f32*w,h+2.54f32,z-0.22f32*d+f32(i)*6.0f32,4.0f32,1.92f32,4.0f32)
                 }
+                self.box(fan,x-sign*0.31f32*w,h+3.61f32,z-0.22f32*d+3.0f32,1.0f32,1.0f32,1.0f32)
                 if h > 21.0f32 {
                     self.box(roof,x+sign*0.23f32*w,h+3.1f32,z+0.18f32*d,0.22f32*w,2.75f32,0.27f32*d)
                 }

@@ -13,14 +13,15 @@ func resources(s: edit[scene.Writer]) -> Result[(),scene.Error] {
     colors := [
         scene.xyz(0.86f32,0.79f32,0.68f32), scene.xyz(0.96f32,0.19f32,0.05f32),
         scene.xyz(0.06f32,0.42f32,0.50f32), scene.xyz(0.99f32,0.55f32,0.09f32),
-        scene.xyz(1.0f32,0.91f32,0.61f32), scene.xyz(1.0f32,0.016f32,0.002f32),
+        scene.xyz(1.0f32,0.91f32,0.61f32), scene.white(),
         scene.xyz(0.01f32,0.86f32,0.38f32), scene.xyz(1.0f32,0.42f32,0.01f32),
         scene.xyz(1.0f32,0.043f32,0.022f32), scene.xyz(1.0f32,0.14f32,0.01f32)
     ]
     for i in 0usize..10usize {
         s.standard(scene.material(20u32+u32(i)),colors[i],0.38f32,0.12f32)?
     }
-    return Ok(())
+    // Neutral tint for vertex-colored glass, tires and brightwork.
+    return s.standard(scene.material(30u32),scene.white(),0.30f32,0.22f32)
 }
 
 func block(x: f32,y: f32,z: f32,w: f32,h: f32,d: f32) -> scene.Matrix {
@@ -82,7 +83,7 @@ func highlight(s: edit[scene.Writer], city: view[traffic.City], selected: u32, s
     var stripes: [10]scene.Matrix = zero()
     for i in 0usize..2usize {
         sign := 1.0f32-2.0f32*f32(i)
-        rails[i] = strip(road,0.0f32,sign*6.5f32,0.56f32,102.0f32,1.0f32,1.1f32)
+        rails[i] = strip(road,0.0f32,sign*6.4f32,0.07f32,102.0f32,1.0f32,0.12f32)
         gates[i] = strip(closed,sign*49.5f32,0.0f32,1.6f32,1.2f32,14.0f32,3.2f32)
         for j in 0usize..5usize {
             stripes[5usize*i+j] = strip(closed,sign*49.5f32,2.8f32*f32(j)-5.6f32,1.6f32,1.32f32,1.4f32,3.32f32)

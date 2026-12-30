@@ -18,6 +18,7 @@ function checkUpdates(tx, before, after, frame) {
   assert.ok(tx.bytes <= 512*1024, 'ordinary frame exceeds 512 KiB');
   const moved = after.tick !== before.tick;
   const expected = new Set();
+  let current = moved || frame.delta > 0;
   if (moved || frame.delta > 0) for (const id of fleet) expected.add(id);
   if (moved) for (const id of signals) expected.add(id);
   if (before.overlay !== after.overlay || (moved && after.overlay)) expected.add(90);
@@ -27,14 +28,57 @@ function checkUpdates(tx, before, after, frame) {
   const lighting = Math.floor(after.tick/10) !== Math.floor(before.tick/10);
   for (const record of tx.records) {
     const {op,id} = record;
-    if (op === 12) {
+    if (op === 6) {
+      assert.ok(current && id===2407,'unexpected surface transform');
+      const phase = (after.tick%2560)*.1;
+      const offset = phase-record.translation[2];
+      assert.ok(offset>=-.00002 && offset<=.10002, 'river out of step at tick '+after.tick);
+      current = false;
+    } else if (op === 12) {
       assert.ok(expected.delete(id), 'unexpected or duplicate transform upload '+id);
     } else {
       // Light sources and window materials may change on a whole second.
       assert.ok(lighting && (op === 7 || op === 8 || op === 3), 'unexpected scene record '+op);
     }
   }
+  assert.ok(!current,'missing current transform');
   assert.equal(expected.size,0,'missing dynamic transforms '+[...expected]);
+}
+
+// Guard the model-space conventions used by the node materials. Mirrored
+// bodywork is easy to wind backwards and disappears with face culling.
+function checkModels(objects) {
+  const geometries = fleet.map(id=>objects.get(id).geometry);
+  assert.equal(new Set(geometries).size,6);
+  for (const id of geometries) {
+    const {vertices:v,indices} = objects.get(id);
+    for (let i=0;i<indices.length;i+=3) {
+      const a = indices[i]*6, b = indices[i+1]*6, c = indices[i+2]*6;
+      const x = v[b]-v[a], y = v[b+1]-v[a+1], z = v[b+2]-v[a+2];
+      const u = v[c]-v[a], w = v[c+1]-v[a+1], t = v[c+2]-v[a+2];
+      const area = (y*t-z*w)*v[a+3]+(z*u-x*t)*v[a+4]+(x*w-y*u)*v[a+5];
+      assert.ok(area>0,'degenerate or reversed triangle in geometry '+id);
+    }
+  }
+  const trim = objects.get(geometries[4]).vertices;
+  assert.ok(trim.some((v,i)=>i%6===1 && v<0),'missing contact shadow');
+  assert.ok(trim.some((v,i)=>i%6===1 && v>.8),'missing cabin glass');
+  const lamps = objects.get(geometries[5]).vertices;
+  const ends = new Set();
+  for (let i=0;i<lamps.length;i+=6) {
+    assert.ok(Math.abs(lamps[i])>1.9);
+    ends.add(Math.sign(lamps[i]));
+  }
+  assert.equal(ends.size,2,'head and tail lamps must face opposite ends');
+  for (const {material,geometry} of objects.values()) {
+    if (![1128,1129,1130,1131].includes(material)) continue;
+    const {vertices} = objects.get(geometry);
+    assert.equal(vertices.length%24,0);
+    for (let i=0;i<vertices.length;i+=24) {
+      assert.ok(vertices[i+1]===vertices[i+7] && vertices[i+1]<vertices[i+13] &&
+        vertices[i+13]===vertices[i+19],'window must start with its lower edge');
+    }
+  }
 }
 
 function compareStats(rows, row, s) {
@@ -57,6 +101,7 @@ function replay(binary, target, name) {
   setup.commit();
   const {objects,retainedBytes} = session.registry;
   const size = objects.size;
+  checkModels(objects);
   for (const id of fleet) {
     assert.equal(objects.get(id).matrices.length/16,id < 64 ? 512 : 2048);
   }
@@ -102,8 +147,8 @@ function replay(binary, target, name) {
       for (const instance of [0,511]) {
         const road = update({pick:{id,instance}}).selected;
         assert.ok(road>0);
-        for (const lamp of [64,65]) {
-          assert.equal(update({pick:{id:lamp,instance:(id-60)*512+instance}}).selected,road);
+        for (const detail of [64,65]) {
+          assert.equal(update({pick:{id:detail,instance:(id-60)*512+instance}}).selected,road);
         }
       }
     }

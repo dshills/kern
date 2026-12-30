@@ -46,7 +46,8 @@ func palette(s: edit[scene.Writer]) -> Result[(), scene.Error] {
     ]
     for i, c in colors {
         rough := 0.83f32
-        if u32(i) == water || u32(i) == office { rough = 0.39f32 }
+        if u32(i) == water { rough = 0.39f32 }
+        if u32(i) == office || u32(i) == townhouse { rough = 0.27f32 }
         s.standard(scene.material(paint+u32(i)), c, rough, 0.02f32)?
     }
     return Ok(())

@@ -1,5 +1,5 @@
 // Metropolis scenery. One road batch in graph order, three individually
-// addressable spans, then the two banks. Every shape is static after setup.
+// addressable spans, then the two banks. Only the river moves after setup.
 module skyline
 import "std/scene"
 
@@ -52,7 +52,16 @@ const needle: u32 = 33u32
 const disk: u32 = 34u32
 const shade: u32 = 35u32
 const cornice: u32 = 36u32
-const bins: usize = 37usize
+const flats: u32 = 37u32
+const tower: u32 = 39u32
+const stone_sills: u32 = 41u32
+const apartment_sills: u32 = 42u32
+const metal_fins: u32 = 43u32
+const tower_fins: u32 = 44u32
+const shop: u32 = 45u32
+const fan: u32 = 46u32
+const balcony: u32 = 47u32
+const bins: usize = 48usize
 
 struct Seed { bits: u32 }
 impl Seed {
@@ -71,6 +80,18 @@ struct District {
     shape: Shape
     used: usize
     full: bool
+}
+
+// Floor counts and mullion patterns vary, but the glass still follows
+// the same two shared materials through the day and night cycle.
+func material(kind: u32) -> scene.Material {
+    if kind >= flats && kind < stone_sills { return scene.material(paint+townhouse+(kind-flats)) }
+    if kind == stone_sills || kind == apartment_sills { return scene.material(paint+cornice) }
+    if kind == metal_fins || kind == tower_fins { return scene.material(paint+roof) }
+    if kind == shop { return scene.material(paint+townhouse_lit) }
+    if kind == fan { return scene.material(paint+shadow) }
+    if kind == balcony { return scene.material(paint+oxide) }
+    return scene.material(paint+kind)
 }
 
 func geometry(kind: u32) -> scene.Geometry {
@@ -112,7 +133,7 @@ impl District {
                 n = n+1usize
             }
             if n > 0usize {
-                s.instances(scene.node(base+u32(k)), scene.root(), geometry(u32(k)), scene.material(paint+u32(k)), self.outbox[:n])?
+                s.instances(scene.node(base+u32(k)), scene.root(), geometry(u32(k)), material(u32(k)), self.outbox[:n])?
             }
         }
         self.used = 0usize
@@ -145,8 +166,12 @@ func Setup(s: edit[scene.Writer], seed: u32, district: edit[District]) -> Result
     rng := Seed { bits: seed ^ 2747636419u32 }
     district.harbor(rng)
     district.flush(s, shore)?
+    // Independent decor streams keep changes to the harbor or either
+    // bank from reshuffling the buildings in another district.
+    rng.bits = seed ^ 133736893u32
     district.blocks(rng, true)
     district.flush(s, west)?
+    rng.bits = seed ^ 362436069u32
     district.blocks(rng, false)
     return district.flush(s, east)
 }

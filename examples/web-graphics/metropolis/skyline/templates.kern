@@ -47,35 +47,101 @@ impl Shape {
         v := z+d*0.5f32
         self.quad(scene.xyz(a,0.04f32,v),scene.xyz(b,0.04f32,v),scene.xyz(b,0.04f32,u),scene.xyz(a,0.04f32,u))
     }
-    // Four facades around a unit block. Lit rooms are inset from their
-    // dark reveals, with the blind lowered to three different heights.
-    func windows(edit self, high: bool, lit: bool) {
-        rows := 4usize
-        columns := 5usize
-        if high { rows = 11usize; columns = 3usize }
+    func pane(edit self, face: usize, a: f32, b: f32, bottom: f32, top: f32, z: f32) {
+        self.quad(side(face,a,bottom,z),side(face,b,bottom,z),side(face,b,top,z),side(face,a,top,z))
+    }
+    // Sash windows for the flats and long glazing bays in the commercial
+    // quarter. A second set of panes covers only the occupied part of a room.
+    func windows(edit self, rows: usize, glass: bool, lit: bool) {
+        columns := 6usize
+        if glass { columns = 3usize }
+        w := 0.92f32/f32(columns)
+        h := 0.94f32/f32(rows)
         for face in 0usize..4usize {
             for j in 0usize..rows {
                 for i in 0usize..columns {
-                    pattern := i*7usize+j*11usize+i*j+face*3usize
-                    if lit && pattern%7usize > 2usize { continue }
-                    w := 0.90f32/f32(columns)
-                    h := 0.88f32/f32(rows)
-                    x := -0.45f32+w*(f32(i)+0.5f32)
-                    y := -0.43f32+h*(f32(j)+0.5f32)
-                    half := w*0.32f32
-                    if high { half = w*0.47f32 }
-                    base := y-h*0.34f32
-                    top := y+h*0.34f32
-                    z := 0.505f32
+                    pattern := (17usize*i+11usize*j+3usize*i*j+13usize*face+j*j+7usize*face*i)%31usize
+                    if lit && pattern >= 11usize { continue }
+                    x := -0.46f32+w*(f32(i)+0.5f32)
+                    y := -0.47f32+h*(f32(j)+0.5f32)
+                    half := w*0.286f32
+                    if glass { half = w*0.489f32 }
+                    base := y-h*0.35f32
+                    top := y+h*0.35f32
+                    z := 0.5035f32
                     if lit {
-                        half = half-w*0.06f32
-                        base = base+h*0.07f32
-                        top = top-h*(0.07f32+0.11f32*f32(pattern%3usize))
-                        z = 0.511f32
+                        half = half-w*0.034f32
+                        base = base+h*0.067f32
+                        top = top-h*(0.053f32+0.085f32*f32(pattern%4usize))
+                        z = 0.5075f32
                     }
-                    self.quad(side(face,x-half,base,z),side(face,x+half,base,z),
-                              side(face,x+half,top,z),side(face,x-half,top,z))
+                    self.pane(face,x-half,x+half,base,top,z)
                 }
+            }
+        }
+    }
+    // One indexed assembly per building. Projected courses catch the sun
+    // on their upper surface. Fins cast a narrow dark edge along the panes.
+    func trim(edit self, rows: usize, glass: bool) {
+        h := 0.94f32/f32(rows)
+        piers := 3usize
+        width := 0.014f32
+        depth := 0.519f32
+        if glass { piers = 6usize; width = 0.0055f32; depth = 0.514f32 }
+        for face in 0usize..4usize {
+            for j in 0usize..rows {
+                y := -0.47f32+h*(f32(j)+0.15f32)
+                front := 0.52f32
+                if glass { front = 0.511f32 }
+                self.pane(face,-0.485f32,0.485f32,y-0.062f32*h,y,front)
+                self.quad(side(face,-0.485f32,y,front),side(face,0.485f32,y,front),
+                          side(face,0.485f32,y,0.5f32),side(face,-0.485f32,y,0.5f32))
+            }
+            for i in 0usize..piers+1usize {
+                x := -0.46f32+0.92f32*f32(i)/f32(piers)
+                self.pane(face,x-width,x+width,-0.5f32,0.5f32,depth)
+                for sign in [-1.0f32,1.0f32] {
+                    u := x+width*sign
+                    self.quad(side(face,u,-sign*0.5f32,depth),side(face,u,-sign*0.5f32,0.5f32),
+                              side(face,u,sign*0.5f32,0.5f32),side(face,u,sign*0.5f32,depth))
+                }
+            }
+        }
+    }
+    func storefront(edit self) {
+        for sign in [-1.0f32,1.0f32] {
+            for i in 0usize..3usize {
+                x := sign*(0.131f32+0.133f32*f32(i))
+                self.pane(0usize,x-0.059f32,x+0.059f32,-0.35f32,0.14f32,0.504f32)
+                self.pane(0usize,x-0.059f32,x+0.059f32,0.19f32,0.32f32,0.504f32)
+            }
+            self.pane(0usize,sign*0.028f32-0.023f32,sign*0.028f32+0.023f32,-0.43f32,0.26f32,0.504f32)
+        }
+    }
+    // Recess the balustrade between two cheeks, with the floor and
+    // front rail standing proud of the apartments' continuous sill.
+    func balconies(edit self) {
+        h := 0.94f32/6.0f32
+        for j in 0usize..6usize {
+            x := 0.15333f32
+            if j%2usize == 0usize { x = -x }
+            y := -0.47f32+h*(f32(j)+0.15f32)
+            a := x-0.14f32
+            b := x+0.14f32
+            self.pane(0usize,a,b,y-0.011f32,y,0.551f32)
+            self.pane(0usize,a,b,y+0.029f32,y+0.04f32,0.552f32)
+            self.quad(scene.xyz(a,y,0.551f32),scene.xyz(b,y,0.551f32),
+                scene.xyz(b,y,0.5f32),scene.xyz(a,y,0.5f32))
+            for i in 0usize..4usize {
+                u := a+0.004f32+0.0906f32*f32(i)
+                self.pane(0usize,u-0.003f32,u+0.003f32,y,y+0.04f32,0.55f32)
+            }
+            for sign in [-1.0f32,1.0f32] {
+                u := x+sign*0.14f32
+                low := y+0.02f32-sign*0.02f32
+                high := y+0.02f32+sign*0.02f32
+                self.quad(scene.xyz(u,low,0.55f32),scene.xyz(u,low,0.5f32),
+                    scene.xyz(u,high,0.5f32),scene.xyz(u,high,0.55f32))
             }
         }
     }
@@ -118,10 +184,30 @@ func templates(s: edit[scene.Writer], shape: edit[Shape]) -> Result[(), scene.Er
     shape.taper(-0.22f32,0.19f32,0.50f32,0.38f32)
     shape.taper(0.19f32,0.51f32,0.38f32,0.004f32)
     shape.publish(s,pine)?
-    for i in 0u32..4u32 {
-        shape.windows(i >= 2u32, i%2u32 == 1u32)
-        shape.publish(s,townhouse+i)?
+    // The tallest template stays inside the 256-quad staging buffer.
+    types := [townhouse,flats,office,tower]
+    for i, rows in [3usize,6usize,11usize,19usize] {
+        shape.windows(rows,i >= 2usize,false)
+        shape.publish(s,types[i])?
+        shape.windows(rows,i >= 2usize,true)
+        shape.publish(s,types[i]+1u32)?
+        shape.trim(rows,i >= 2usize)
+        shape.publish(s,stone_sills+u32(i))?
     }
+    shape.storefront()
+    shape.publish(s,shop)?
+    shape.balconies()
+    shape.publish(s,balcony)?
+    // The paired ventilation fans sit on top of two adjacent roof units.
+    for sign in [-1.0f32,1.0f32] {
+        for i in 0usize..8usize {
+            a := ring(i,0.0f32,1.52f32)
+            b := ring(i+1usize,0.0f32,1.52f32)
+            z := 3.0f32*sign
+            shape.triangle(scene.xyz(0.0f32,0.0f32,z),scene.xyz(a.x,a.y,a.z+z),scene.xyz(b.x,b.y,b.z+z))
+        }
+    }
+    shape.publish(s,fan)?
     for sign in [1.0f32,-1.0f32] {
         u := scene.xyz(-0.5f32*sign,-0.5f32,0.5f32*sign)
         v := scene.xyz(0.5f32*sign,-0.5f32,0.5f32*sign)

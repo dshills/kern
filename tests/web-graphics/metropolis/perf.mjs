@@ -210,13 +210,13 @@ async function soak(quick) {
   // Static geometry must never be replaced. Observe the actual IDs as equal
   // before/after object counts alone cannot detect removal and replacement.
   const apply = host.view.apply;
-  const streamBytes = {bodies:0,lights:0,signals:0,overlay:0,other:0};
+  const streamBytes = {bodies:0,trim:0,lights:0,signals:0,overlay:0,other:0};
   let measuring = false;
   host.view.apply = records=>{
     for (const {op,id,matrices} of records) {
       check(host.view.get(id) && ![1,2,4,5,10,11].includes(op),'Unexpected scene churn on '+id);
       if (measuring && op===12) {
-        const stream = id>=60 && id<=63 ? 'bodies' : id===64 || id===65 ? 'lights'
+        const stream = id>=60 && id<=63 ? 'bodies' : id===64 ? 'trim' : id===65 ? 'lights'
           : id>=70 && id<=72 ? 'signals' : id===90 ? 'overlay' : 'other';
         streamBytes[stream] += matrices.byteLength;
       }
