@@ -34,7 +34,7 @@ printf 'module demo\nfunc f() {}\n' | dist/bootstrap/kern-front parse --spans -
 | `resolve [--release] [--bindings] [--std DIR] [FILE...]` | Load a project and print each file and module ID, followed by declaration and binding counts. |
 | `types [--release] [--show-types] [--std DIR] [FILE...]` | Resolve the project and run the experimental type and ownership checks. Optional output includes source ranges, inferred types and deferred expressions. |
 | `emit-ir [--release] [--stack-bytes=N] [--std DIR] [FILE...]` | Print the validated typed IR with source byte ranges. |
-| `emit-llvm [--target=TRIPLE] [--release] [--stack-bytes=N] [--std DIR] [FILE...]` | Render that IR as LLVM text for the hosted runtime. |
+| `emit-llvm [--target=TRIPLE] [--release] [--backtrace] [--stack-bytes=N] [--std DIR] [FILE...]` | Render that IR as LLVM text for the hosted runtime. |
 | `emit-tests [--target=TRIPLE] [--release] [--stack-bytes=N] [--std DIR] [FILE...]` | Discover test files in reachable project modules and emit a native test driver as LLVM text. |
 
 The single-file commands and `syntax` accept `-` for stdin. Use `--bodyless`

@@ -157,6 +157,7 @@ impl Program {
     func emit_layouts(view self, o: edit[str.String], unaligned: bool) {
         o.push_str("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n")
         o.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n")
+        o.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n")
         heap := false
         vectors := false
         for i in 0usize..self.Layouts.len() {

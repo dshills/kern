@@ -9,6 +9,7 @@ const IntSpan: usize = 102usize
 const UintSpan: usize = 103usize
 const BytePointer: usize = 104usize
 const HandlerPointer: usize = 105usize
+const SharedBorrow: usize = 106usize
 const FailNextAlloc: usize = 18usize
 const NextIdentity: usize = 19usize
 const RequireHooks: usize = 40usize
@@ -18,7 +19,8 @@ const FailRandom: usize = 61usize
 const MemMap: usize = 63usize
 const MemMapFile: usize = 65usize
 const SetHandler: usize = 107usize
-const Hosts: usize = 108usize
+const SeedSharedCount: usize = 108usize
+const Hosts: usize = 109usize
 
 func ThreadQuery(name: view[]u8) -> usize {
     if str.equal(name, "set_stack_bytes") { return SetStack }
@@ -184,6 +186,7 @@ func signature(id: usize) -> Signature {
     if id == 105usize { return host("net_close", S32, S32, Void, Void) }
     if id == 106usize { return host("net_resolve", S64, ByteSpan, U16, ByteSpan) }
     if id == SetHandler { return host("set_handler", HandlerPointer, HandlerPointer, Void, Void) }
+    if id == SeedSharedCount { return host("test_shared_seed_count", Void, SharedBorrow, U64, Void) }
     return host("", Void, Void, Void, Void)
 }
 
@@ -261,6 +264,11 @@ impl Function {
             want := h.args[j]
             if j >= s.z { return want == Void }
             if want == Void { return false }
+            if want == SharedBorrow {
+                base := self.pointee(p.Layouts, ready, self.Args.as_view()[s.y + j])
+                if base < Aggregate || p.Layouts.get(base - Aggregate).Kind != SharedHandle { return false }
+                continue
+            }
             ty := self.operand(ready, self.Args.as_view()[s.y + j])
             if span_element(want) != Void {
                 if !sequence(p.Layouts, ty) { return false }
@@ -279,6 +287,13 @@ impl Function {
         h := signature(s.x)
         for j in 0usize..s.z {
             arg := self.Args.as_view()[s.y + j]
+            if h.args[j] == SharedBorrow {
+                // The view points to the slot containing the shared handle.
+                ref(o, "  %raw", i)
+                ref(o, ".", j)
+                ref(o, " = load ptr, ptr %v", arg)
+                o.push_str(", align 1\n")
+            }
             if host_pointer(h.args[j]) {
                 ref(o, "  %raw", i)
                 ref(o, ".", j)
@@ -323,7 +338,7 @@ impl Function {
                 ref(o, ".0, i64 %arg", i)
                 ref(o, ".", j)
                 o.push_str(".1")
-            } else if host_pointer(h.args[j]) {
+            } else if host_pointer(h.args[j]) || h.args[j] == SharedBorrow {
                 ref(o, "ptr %raw", i)
                 ref(o, ".", j)
             } else if h.args[j] == U16 {
@@ -367,7 +382,7 @@ impl Program {
                     o.push_str("i8 zeroext")
                 } else if ty == U16 {
                     o.push_str("i16 zeroext")
-                } else if host_pointer(ty) {
+                } else if host_pointer(ty) || ty == SharedBorrow {
                     o.push_str("ptr")
                 } else { type_name(o, ty, true) }
             }

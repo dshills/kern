@@ -249,6 +249,24 @@ call printed `app.inner[T=u32]` in the Go interpreter and `app.inner[u32]`
 in the native compiler. Method and closure names also differ. The examples
 agreed on source files, declaration lines and call order.
 
+## Large stack frames and shared ownership
+
+The [bounded recursion example](../../tests/trap/stack_big_frame_ok.kern)
+needs two 1 MiB arrays. Storing each array as a single LLVM value led to
+a stack trap on macOS in debug and a Clang failure on Linux. Release
+compilation exceeded the 18-second probe timeout. Kern now emits
+`llvm.memset` for direct zero initialization of fixed arrays. Bounded
+recursion prints `2` and unbounded recursion still triggers a stack trap.
+The [regressions](../../tests/selfhost_trap_fixtures_test.go) also check
+the bytes adjacent to an unaligned array and a whole `out` parameter.
+Both the packed record and bounded recursion passed AddressSanitizer
+in debug and release on macOS arm64 and Linux x86-64.
+
+The same fixture sweep exposed a missing debug hook. The compiler now
+passes a borrowed `Shared` handle to `testing.seed_shared_count`. With
+the count at its maximum, the overflow record must point to the call
+to `clone`. IR validation rejects a handle value in place of the borrow.
+
 ## Findings and regressions
 
 | Area | Failure | What the tests now require |

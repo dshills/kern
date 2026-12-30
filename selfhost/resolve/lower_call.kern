@@ -55,9 +55,9 @@ impl Typing {
         target := self.target(f, n, ctx, errors)
         count := f.ast.child_count(b)
         host := ctx.hosts.as_view()[self.id(a)]
-        if f.ast.kind(a) == syntax.N_FIELDX && str.equal(f.ast.spelling(a), "set_handler") {
-            receiver := f.ast.child(a, 0usize)
-            if self.symbol(receiver).prelude && str.equal(f.ast.spelling(receiver), "trap") { host = ir.SetHandler }
+        if f.ast.kind(a) == syntax.N_FIELDX {
+            if self.core_owner(n, "trap") && str.equal(f.ast.spelling(a), "set_handler") { host = ir.SetHandler }
+            if self.core_owner(n, "testing") && str.equal(f.ast.spelling(a), "seed_shared_count") { host = ir.SeedSharedCount }
         }
         owner := self.substitute(mode_info.owner, ctx.bindings)
         if owner != 0usize {

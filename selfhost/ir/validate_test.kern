@@ -876,9 +876,17 @@ func test_ir_shared_clone() {
     owner := fn.emit(Op(HandleNew, Aggregate + 1usize, payload, 0usize, 0usize, at))
     fn.effect(Store, local, owner, 0usize, at)
     addr := fn.emit(Op(SlotAddr, Aggregate + 1usize, local, 0usize, 0usize, at))
+    fn.Args.push(addr)
+    fn.Args.push(v)
+    fn.effect(HostCall, SeedSharedCount, 0usize, 2usize, at)
     clone := fn.emit(Op(SharedClone, Aggregate + 1usize, addr, 0usize, 0usize, at))
     fn.effect(Drop, local, 0usize, 0usize, at)
     fn.effect(Return, clone, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    // A handle value cannot stand in for the borrow expected by the hook.
+    with arg := fn.Args.at(0usize) { arg = owner }
+    expect(!fn.validate(p))
+    with arg := fn.Args.at(0usize) { arg = addr }
     expect(fn.validate(p))
     with s := fn.code.at(clone) { s = Op(HandleNew, Aggregate + 1usize, payload, 0usize, 0usize, at) }
     expect(!fn.validate(p))

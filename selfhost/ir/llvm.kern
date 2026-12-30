@@ -76,12 +76,24 @@ impl Function {
         }
         if op == Store || op == Write || op == PtrStore || op == InitOut {
             ty := self.code.as_view()[s.y].ty
-            if representation(layouts, ty).Size == 0usize {
+            size := representation(layouts, ty).Size
+            if size == 0usize {
                 if op == Write && Owns(layouts, ty) {
                     ref(o, "  call void @drop.", ty)
                     ref(o, "(ptr %v", s.x)
                     o.push_str(")\n")
                 }
+                return
+            }
+            // Storing a large array as an SSA value can make LLVM
+            // materialize a temporary for each element at -O0. Fill
+            // the destination directly and leave other uses of Zero intact.
+            if ty >= Aggregate && self.code.as_view()[s.y].op == Zero && layouts.get(ty - Aggregate).Kind == Fixed &&
+                (op == Store || op == Write || (op == InitOut && s.z == 0usize)) {
+                o.push_str("  call void @llvm.memset.p0.i64(ptr ")
+                if op == Write { ref(o, "%v", s.x) } else { ref(o, "%s", s.x) }
+                ref(o, ", i8 0, i64 ", size)
+                o.push_str(", i1 false)\n")
                 return
             }
         }
