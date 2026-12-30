@@ -188,6 +188,8 @@ impl Typing {
             }
         }
         inner.returns_access = false
+        inner.callback = true
+        exits := self.callback_exits.len()
         i := 0usize
         while i < inner.slots.len() {
             with s := inner.slots.at(i) { s.borrowed = true; s.output = false }
@@ -200,7 +202,20 @@ impl Typing {
         self.flow_expr(f, f.ast.child(n, 1usize), VALUE, inner, errors)
         self.flow_statement(f, f.ast.child(n, 2usize), inner, jumps, errors)
         self.return_type = previous
-        st.merge_loans(inner)
+        // A callback may return from one arm and fall through another.
+        // Only workers in a scope already live at the call can survive it.
+        if !inner.dead { self.callback_exits.extend(inner.loans.as_view()) }
+        before := st.loans.len()
+        for j in exits..self.callback_exits.len() {
+            loan := self.callback_exits.as_view()[j]
+            if st.find(loan.scope) < st.slots.len() { st.add_loan(loan) }
+        }
+        self.callback_exits.resize(exits, zero[ScopedLoan]())
+        // The callee may invoke the callback again. Its captures must
+        // remain legal while a previous invocation's workers are active.
+        if errors.len() == 0usize && st.loans.len() > before {
+            self.worker_captures(f, st, n, live.as_view(), errors)
+        }
     }
 
     func flow_call(edit self, f: view[Unit], n: usize, mode: usize, st: edit[Flow], errors: edit[Diagnostics]) {
@@ -232,7 +247,8 @@ impl Typing {
             } else if param.key == 1usize || param.key == 2usize {
                 self.flow_expr(f, x, READ, st, errors)
                 if call.scoped {
-                    scope := self.local_root(f, f.ast.child(callee, 0usize))
+                    // An alias can end before the Scope that joins the worker.
+                    scope := self.storage_root(f, f.ast.child(callee, 0usize))
                     self.scoped_access(f, st, scope, arg, param.key == 2usize, mark, errors)
                 } else {
                     self.hold(f, st, x, arg, param.key, mark, errors)
@@ -287,6 +303,7 @@ impl Typing {
             self.flow_call(f, n, mode, st, errors)
         } else if k == syntax.N_TRY {
             self.flow_expr(f, a, TRY_CALL, st, errors)
+            if st.callback { self.callback_exits.extend(st.loans.as_view()) }
         } else if k == syntax.N_COPY || k == syntax.N_TAKE || k == syntax.N_REPLACE {
             if k == syntax.N_REPLACE { self.flow_expr(f, b, VALUE, st, errors) }
             if k != syntax.N_COPY && self.overlaps_live(f, st, self.local_root(f, a), a, true, st.active.len()) {

@@ -1544,6 +1544,29 @@ func main() {
     r := wait()
     match r { Ok(n) => print_u64(n); Err(e) => print_str("failed") }
 }`, "scope.spawn"},
+			{"worker callback scopes", `func alias(s: edit[Scope]) -> edit[Scope] { return s }
+func twice(fn: closure()) { fn(); fn() }
+func add(x: edit[u64]) { x = x + 1 }
+func inspect(x: view[u64]) { if x != 42u64 { trap() } }
+func main() {
+    x := 40u64
+    twice(|| {
+        with s := thread.scope() {
+            with t := alias(s) {
+                match t.spawn(add, x) { Ok(j) => return; Err(e) => trap() }
+            }
+        }
+    })
+    with s := thread.scope() {
+        twice(|| {
+            with t := alias(s) {
+                match t.spawn(inspect, x) { Ok(j) => return; Err(e) => trap() }
+            }
+        })
+    }
+    print_u64(x)
+    println()
+}`, "scope.spawn"},
 			{"worker callback", `func increment(v: u64) -> u64 { return v + 1 }
 func run(job: func(u64) -> u64) -> Result[u64, SpawnErr] {
     t := thread.spawn(job, 41u64)?
@@ -2261,6 +2284,7 @@ func Read() -> u64 needs { Timer } { return Timer.Now() }
 					"packed constant":              "1721false",
 					"take defaults":                "9N001",
 					"worker early return":          "3!",
+					"worker callback scopes":       "42\n",
 					"atomic byte and fence":        "truetruefalse",
 					"shared clone drops once":      "before77after",
 					"mutex exits":                  "134",
@@ -2420,7 +2444,7 @@ func Read() -> u64 needs { Timer } { return Timer.Now() }
 						}
 					}
 					if tc.name == "packed handles" || tc.name == "callback pair" || tc.name == "literal loop exits" || tc.name == "copy vectors" || tc.name == "copy shared" || tc.name == "take defaults" || tc.name == "release pair" || strings.HasPrefix(tc.name, "mutex ") || tc.name == "shared clone drops once" || tc.name == "capability worker isolation" || tc.name == "worker callback" || tc.name == "worker move result" || tc.name == "worker unit value" || tc.name == "raw reallocate" || tc.name == "raw copy overlap" || tc.name == "raw union storage" ||
-						tc.name == "recursive vector" || tc.name == "string promotion" || tc.name == "copy string array" || tc.name == "vector growth" || tc.name == "vector capacity" || strings.Contains(tc.src, "Box[") || strings.Contains(tc.src, "Box.new(") {
+						tc.name == "worker callback scopes" || tc.name == "recursive vector" || tc.name == "string promotion" || tc.name == "copy string array" || tc.name == "vector growth" || tc.name == "vector capacity" || strings.Contains(tc.src, "Box[") || strings.Contains(tc.src, "Box.new(") {
 						stderr, code := runReport(t, exe, "KERN_ALLOC_REPORT=1")
 						r := parseReport(t, stderr).Alloc
 						if code != 0 || r.Total == 0 || r.Live != 0 || r.LiveBytes != 0 {

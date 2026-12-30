@@ -191,6 +191,39 @@ func TestSelfhostDevChecks(t *testing.T) {
 	check(0, 2)
 }
 
+func TestSelfhostDevWorkerEdits(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	dev := nativeDev(t, dir, "--stdio", "main.kern")
+	const prefix = `module app
+func read(x: view[u8]) {}
+func alias(s: edit[Scope]) -> edit[Scope] { return s }
+func twice(fn: closure()) { fn(); fn() }
+func work(c: bool) {
+    x := 0u8
+    with s := thread.scope() {
+        twice(|| { if c { with t := alias(s) { j := t.spawn(read, x); return } } })
+`
+	const suffix = "\n    }\n}\n"
+	for _, edit := range []struct {
+		body   string
+		status int
+	}{{"n := x", 0}, {"x = 1", 2}, {"y := x", 0}, {"x = 2", 2}, {"n := x", 0}} {
+		body, status := edit.body, edit.status
+		write("main.kern", prefix+body+suffix)
+		r := dev("check")
+		want := clean(status, &diag.CheckResult{}, "check", "main.kern")
+		if status == 2 && (len(want) != 1 || want[0].Code != "ACC_CONFLICT") {
+			t.Fatalf("%s: expected a worker conflict, got %v", body, want)
+		}
+		if r.OK != (status == 0) || r.Result == nil || !reflect.DeepEqual(r.Diagnostics, want) {
+			t.Fatalf("%s: session %+v, clean %+v", body, r.Diagnostics, want)
+		}
+		if status == 2 && r.Result.Function != "app.work" {
+			t.Fatalf("expected incremental check of app.work, got %+v", r.Result)
+		}
+	}
+}
+
 func TestSelfhostDevTests(t *testing.T) {
 	dir, write, _ := selfhostJSONProject(t)
 	write("app.kern", "module app\nfunc value() -> u64 { return 42u64 }\n")

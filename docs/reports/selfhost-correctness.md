@@ -41,6 +41,7 @@ accepted it. Agreement alone would have missed the bug.
 | Comparisons | Both checkers accepted ordering on booleans and arrays, leaving the failure to the interpreter or backend. | Reject nonnumeric ordering with `TYPE_MISMATCH`. Retain equality on booleans and arrays. |
 | Numeric IR | A decimal without a point or with a misplaced minus sign could pass validation. | Reject malformed literals before LLVM emission. Validate float widths, reduction result types, shuffle masks and lane counts. |
 | Spawn failure | A failed spawn destroyed multiple owned arguments in reverse order. A single-argument test had missed the difference. | Check the exact destructor trace for scoped and independent workers. Also test early return during argument evaluation. |
+| Scope aliases and callbacks | Ending an alias ended a worker borrow too soon. A callback could also leave a worker active on an early return or repeat an exclusive edit. | Follow the owning scope and check captures against workers from previous invocations. Compare five incremental edits with clean checks and run both shared and exclusive workers. |
 | Worker results | Storing a `join()` result of type `()` failed IR validation because a void call has no LLVM result. | Materialize a zero-sized value when the caller uses the result. Check a retained handle after its scope ends and reject repeated consumption. |
 | Atomic element types | Checking memory orders alone allowed boolean arithmetic, floating-point loads and constructors with aggregate payloads. | Match the reference diagnostic and source span for explicit and inferred types. Verify LLVM orders and byte-wide boolean operations. |
 | Temporary locks | Assignment and `replace` through `m.lock().n` held the mutex until block exit. | Immediately reacquire the mutex and read the new value. Verify unlock on `?`, return, break and continue. |
@@ -440,6 +441,12 @@ accepted it. Agreement alone would have missed the bug.
   After all scopes ended it retrieved half the retained results and let the
   vector destroy the rest. On both hosts, debug and release runs matched
   the exact order of all 256 destructors and finished with zero live bytes.
+- A stress variant of the [worker callback test](../../tests/selfhost_ir_test.go)
+  started 128 writers through scope aliases, joining each before the next
+  callback. Another 128 readers shared the outer scope. Each observed 128.
+  On macOS arm64 and Linux x86-64 the release program passed AddressSanitizer
+  and ThreadSanitizer separately, with 641 allocations and zero live bytes
+  in each run.
 - Six explicit copy programs ran through both native compilers in debug
   and release on both hosts. All 48 executions matched independently
   specified output. The two destructor traces were `132321` and `121`.

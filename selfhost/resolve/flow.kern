@@ -22,12 +22,13 @@ struct Flow nocopy {
     loans: Vec[ScopedLoan]
     slots: Vec[Slot]
     dead: bool
+    callback: bool
     returns_access: bool
 }
 struct LoopExit nocopy { stop: bool; path: Flow }
 
 func new_flow(access: bool) -> Flow {
-    return Flow { loans: Vec[ScopedLoan].new(), active: Vec[Holding].new(), slots: Vec[Slot].new(), dead: false, returns_access: access }
+    return Flow { loans: Vec[ScopedLoan].new(), active: Vec[Holding].new(), slots: Vec[Slot].new(), dead: false, callback: false, returns_access: access }
 }
 
 impl Unit {
@@ -48,6 +49,7 @@ impl Flow {
         child.active.extend(self.active.as_view())
         child.loans.extend(self.loans.as_view())
         child.dead = self.dead
+        child.callback = self.callback
         return child
     }
 

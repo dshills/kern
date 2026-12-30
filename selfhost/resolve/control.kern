@@ -80,6 +80,7 @@ impl Typing {
             failure := f.ast.kind(call) == syntax.N_CALL && self.call_modes.as_view()[self.offset + call].variant &&
                 self.result_call(call) && str.equal(f.ast.spelling(f.ast.child(call, 0usize)), "Err")
             if !failure { st.normal_exit(f, self.symbols.as_view(), n, errors) }
+            if st.callback { self.callback_exits.extend(st.loans.as_view()) }
             st.dead = true
         } else if k == syntax.N_IF {
             self.flow_expr(f, a, VALUE, st, errors)

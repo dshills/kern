@@ -660,13 +660,18 @@ live. A scope inside the loop releases its borrows even on `continue`.
 The checker follows projected storage through local aliases and keeps
 separate slots from a multi-access binding distinct.
 
-The experimental checker rejects two cases the current Go seed accepts.
-Reusing the original storage after an inner alias ends can overlap a worker
-still editing through that alias. Spawning another edit of the same place
-on the next iteration can overlap the previous worker. Both have dedicated
-regression tests. The checker also requires a lexical scope for worker
-borrows and rejects `out` arguments that would require synchronous
-initialization.
+An alias of a scope can start a worker. Ending the alias leaves the worker
+running until the original scope joins it. A callback can also start a
+worker in a captured scope. The checker keeps those borrows on fallthrough,
+`return` and `?` paths and checks whether the callback can safely run
+again. A scope created inside the callback joins its workers on each exit.
+
+The [lifetime tests](../tests/selfhost_types_test.go) include cases the
+Go seed accepts where an edit overlaps a previous worker, through either
+an alias, a loop or a repeated callback. The native checker also requires
+a lexical scope for worker borrows and rejects `out` arguments that would
+require synchronous initialization. The [developer session tests](../tests/selfhost_dev_test.go)
+compare incremental diagnostics with clean checks after edits and repairs.
 
 ## Capability injection
 

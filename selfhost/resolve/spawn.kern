@@ -141,7 +141,9 @@ impl Typing {
         x := f.ast.child(arg, 0usize)
         root := self.storage_root(f, x)
         if root == 0usize && f.ast.kind(x) == syntax.N_STRING { return }
-        if scope == 0usize || self.symbols.as_view()[scope].kind != syntax.N_NAME {
+        owner := self.symbols.as_view()[scope]
+        if scope == 0usize || owner.kind != syntax.N_NAME || owner.source == 0usize ||
+            self.access_result(self.fact(owner.source)) || self.shape(owner.ty).key != self.core.scope {
             f.error(arg, "ACC_LIVE_ACROSS_SPAWN", "borrowed worker arguments need a scope bound by with", errors)
             return
         }

@@ -671,13 +671,22 @@ func f(c: bool, i: usize, m: view[Mutex[u8]], opt: Option[u8]) -> Result[(), Spa
 func write(x: edit[u8]) { x = 1 }
 func read(x: view[u8]) {}
 func project(x: edit[u8]) -> edit[u8] { return x }
+func alias(s: edit[Scope]) -> edit[Scope] { return s }
+func twice(fn: closure()) { fn(); fn() }
+func attempt(fn: closure() -> Result[(), SpawnErr]) { r := fn() }
+func step() -> Result[(), SpawnErr] { return Ok(()) }
 func fill(x: out u8) { x = 1 }
 func f(c: bool, p: edit[Pool[u8]], i: PoolId[u8], k: PoolId[u8]) {
     x := 0u8
     with s := thread.scope() {
         `
 		const suffix = "\n    }\n    x = 2\n}\n"
-		for _, body := range []string{"var y: u8; j := s.spawn(fill, out y)", "t := thread.scope(); j := t.spawn(write, x)"} {
+		for _, body := range []string{
+			"var y: u8; j := s.spawn(fill, out y)",
+			"t := thread.scope(); j := t.spawn(write, x)",
+			"y := 1u8; with t := alias(s) { j := t.spawn(write, y) }",
+			"t := thread.scope(); with u := alias(t) { j := u.spawn(read, x) }",
+		} {
 			dir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(dir, "main.kern"), []byte(prefix+body+suffix), 0600); err != nil {
 				t.Fatal(err)
@@ -689,6 +698,13 @@ func f(c: bool, p: edit[Pool[u8]], i: PoolId[u8], k: PoolId[u8]) {
 		for _, tc := range []struct{ name, bad, good string }{
 			{"split storage", "with a, b := p.get2(i, k) { j := s.spawn(write, a) }; p.free(i)", "with a, b := p.get2(i, k) { j := s.spawn(write, a); b = 2 }"},
 			{"alias", "with v := project(x) { j := s.spawn(write, v) }; x = 2", "with v := project(x) { j := s.spawn(write, v) }"},
+			{"scope alias", "with t := alias(s) { j := t.spawn(write, x) }; x = 2", "with t := alias(s) { j := t.spawn(read, x) }; n := x"},
+			{"nested aliases", "with t := alias(s) { with u := alias(t) { j := u.spawn(read, x) } }; x = 1", "with t := thread.scope() { with u := alias(t) { j := u.spawn(write, x) } }; x = 1"},
+			{"callback restart", "twice(|| { j := s.spawn(write, x) })", "twice(|| { j := s.spawn(read, x) }); n := x"},
+			{"callback read", "twice(|| { x = 1; j := s.spawn(read, x) })", "twice(|| { x = 1; with t := thread.scope() { j := t.spawn(read, x) } })"},
+			{"callback return", "twice(|| { if c { j := s.spawn(read, x); return } }); x = 2", "twice(|| { if c { with t := thread.scope() { j := t.spawn(write, x); return } } }); x = 2"},
+			{"callback propagate", "attempt(|| { if c { j := s.spawn(read, x); step()?; trap() }; return Ok(()) }); x = 2", "attempt(|| { if c { with t := thread.scope() { j := t.spawn(read, x); step()? } }; return Ok(()) }); x = 2"},
+			{"nested callbacks", "twice(|| { twice(|| { if c { j := s.spawn(read, x); return } }) }); x = 2", "twice(|| { with t := thread.scope() { twice(|| { j := t.spawn(read, x) }) } }); x = 2"},
 			{"repeat edit", "while c { j := s.spawn(write, x) }", "while c { j := s.spawn(write, x); break }"},
 			{"continue", "while c { j := s.spawn(write, x); continue }", "while c { with t := thread.scope() { j := t.spawn(write, x); continue } }"},
 			{"next iteration writes", "while c { x = 1; j := s.spawn(read, x) }", "while c { n := x; j := s.spawn(read, x) }"},
