@@ -20,6 +20,10 @@ on it. [Run the same experiment yourself](../docs/ai-coding.md#run-an-edit-a-fai
 
 ## Build something visual
 
+**[Nightline](web-graphics/nightline/README.md)** puts a chase camera behind
+a neon coupe. Tap the car to change its paint, then follow the control
+points in [`coupe`](web-graphics/nightline/main.kern) from the nose to the tail.
+
 [![Kinetic knot, a teal sculpture suspended above a dial of gold pins in the WebGPU demo](../docs/images/kinetic-knot.png)](web-graphics/README.md)
 
 **[Kinetic knot](web-graphics/README.md)** runs Kern in a browser. Lift a

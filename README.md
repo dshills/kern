@@ -17,6 +17,22 @@
   <a href="docs/INDEX.md">Documentation</a>
 </p>
 
+<p align="center">
+  <a href="docs/images/nightline.mp4">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/nightline.jpg">
+      <img src="docs/images/nightline.webp" width="100%" alt="Nightline. A silver coupe with neon wheels races down a rain-slick expressway toward a striped sunset.">
+    </picture>
+  </a>
+  <br>
+  <strong>Nightline</strong> · Kern on WebAssembly · Three.js<br>
+  <a href="docs/images/nightline.mp4">Watch the 8-second film</a> ·
+  <a href="examples/web-graphics/nightline/README.md">Run the scene</a> ·
+  <a href="examples/web-graphics/nightline/main.kern">Read the Kern source</a>
+</p>
+
+## What changed when the tests stayed green?
+
 Ask an AI coding agent to change a checksum routine without adding
 allocation sites. The tests still pass. The answers are identical.
 **How do you check the allocation claim?**

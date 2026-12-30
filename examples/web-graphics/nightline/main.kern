@@ -1,0 +1,741 @@
+// Nightline. The car is the origin. A 128 m stretch of expressway repeats
+// every eight seconds. Each moving layer has its own parent transform.
+module nightline
+import "std/scene"
+
+const car: u32 = 50u32
+const road: u32 = 51u32
+const city: u32 = 52u32
+const flight: u32 = 53u32
+const stream: u32 = 54u32
+const black: u32 = 10u32
+const alloy: u32 = 11u32
+const glass: u32 = 12u32
+const paint: u32 = 13u32
+const blue: u32 = 14u32
+const pink: u32 = 15u32
+const ember: u32 = 16u32
+const stop: u32 = 17u32
+const white: u32 = 18u32
+const violet: u32 = 19u32
+const office: u32 = 20u32
+const warm: u32 = 21u32
+const brand: u32 = 22u32
+const ad: u32 = 23u32
+const ink: u32 = 24u32
+const beacon: u32 = 25u32
+
+struct Motion { seconds: f32; alternate: bool }
+struct Seed { bits: u32 }
+impl Seed {
+    func next(edit self) -> f32 {
+        self.bits = wrapping_add(wrapping_mul(self.bits, 1664525u32), 1013904223u32)
+        return f32(self.bits >> 8u32) / 16777216.0f32
+    }
+}
+
+// Sine of a fractional turn. Fold to a quarter wave before approximation.
+func wave(t: f32) -> f32 {
+    p := t - f32(u32(t))
+    if p > 0.75f32 { p = p - 1.0f32 }
+    if p > 0.25f32 { p = 0.5f32 - p }
+    x := p * 6.283185307f32
+    q := x*x
+    return x*(1.0f32 - q*(0.16666667f32 - q*(0.008333333f32 - q*(0.000198413f32 - q*0.00000275573f32))))
+}
+
+func tilt(x: f32, y: f32, z: f32) -> scene.Quaternion {
+    return scene.quat(x, y, z, sqrt(1.0f32-x*x-y*y-z*z))
+}
+
+func place(s: edit[scene.Writer], id: u32, p: scene.Vec3, q: scene.Quaternion) -> Result[(), scene.Error] {
+    return s.transform(scene.node(id), scene.trs(p, q, scene.uniform(1.0f32)))
+}
+
+// Bin details by material. Only the matrices for a populated bin cross
+// the Wasm boundary, and only on the first frame.
+struct Batch {
+    slots: [16][3000]scene.Matrix
+    count: [16]usize
+    id: u32
+}
+impl Batch {
+    func part(edit self, m: u32, p: scene.Vec3, q: scene.Quaternion, size: scene.Vec3) {
+        k := usize(m-10u32)
+        j := self.count[k]
+        self.slots[k][j] = scene.matrix(scene.trs(p, q, size))
+        self.count[k] = j+1usize
+    }
+    func box(edit self, m: u32, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) {
+        self.part(m, scene.xyz(x, y, z), scene.identity_rotation(), scene.xyz(w, h, d))
+    }
+    func send(edit self, s: edit[scene.Writer], parent: u32) -> Result[(), scene.Error] {
+        for k in 0usize..16usize {
+            n := self.count[k]
+            if n > 0usize {
+                self.id = self.id + 1u32
+                s.instances(scene.node(self.id), scene.node(parent), scene.geometry(1u32), scene.material(u32(k)+10u32), self.slots[k][:n])?
+                self.count[k] = 0usize
+            }
+        }
+        return Ok(())
+    }
+}
+
+func colors(s: edit[scene.Writer], alt: bool) -> Result[(), scene.Error] {
+    tint := scene.rgb(0.164f32, 0.29f32, 0.526f32)
+    if alt { tint = scene.rgb(0.65f32, 0.072f32, 0.016f32) }
+    return s.standard(scene.material(paint), tint, 0.22f32, 0.54f32)
+}
+
+func setup(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    s.box(scene.geometry(1u32), 1.0f32, 1.0f32, 1.0f32)?
+    for id in [car, road, city, flight, stream] { s.group(scene.node(id), scene.root())? }
+    tints := [
+        scene.rgb(0.006f32, 0.008f32, 0.019f32), scene.rgb(0.038f32, 0.05f32, 0.107f32),
+        scene.rgb(0.009f32, 0.026f32, 0.062f32), scene.rgb(0.164f32, 0.29f32, 0.526f32),
+        scene.rgb(0.003f32, 0.55f32, 1.0f32), scene.rgb(1.0f32, 0.005f32, 0.27f32),
+        scene.rgb(1.0f32, 0.19f32, 0.018f32), scene.rgb(1.0f32, 0.003f32, 0.012f32),
+        scene.rgb(0.56f32, 0.91f32, 1.0f32), scene.rgb(0.19f32, 0.04f32, 1.0f32),
+        scene.rgb(0.06f32, 0.34f32, 0.63f32), scene.rgb(0.98f32, 0.36f32, 0.14f32),
+        scene.white(), scene.rgb(0.02f32, 0.85f32, 1.0f32), scene.rgb(0.014f32, 0.019f32, 0.057f32),
+        scene.rgb(1.0f32, 0.02f32, 0.015f32)
+    ]
+    for i, c in tints { s.standard(scene.material(10u32+u32(i)), c, 0.38f32, 0.28f32)? }
+    colors(s, false)?
+    // Two large surfaces get special finishes in the film renderer.
+    s.standard(scene.material(30u32), scene.rgb(0.014f32, 0.018f32, 0.04f32), 0.2f32, 0.55f32)?
+    s.standard(scene.material(31u32), scene.rgb(0.11f32, 0.04f32, 0.31f32), 1.0f32, 0.0f32)?
+    s.mesh(scene.node(32u32), scene.root(), scene.geometry(1u32), scene.material(30u32))?
+    s.transform(scene.node(32u32), scene.trs(scene.xyz(0.0f32, -0.1f32, -108.0f32), scene.identity_rotation(), scene.xyz(15.0f32, 0.2f32, 250.0f32)))?
+    s.mesh(scene.node(33u32), scene.root(), scene.geometry(1u32), scene.material(31u32))?
+    s.transform(scene.node(33u32), scene.trs(scene.xyz(0.0f32, 0.0f32, -410.0f32), scene.identity_rotation(), scene.xyz(1100.0f32, 520.0f32, 1.0f32)))?
+    s.ambient(scene.node(40u32), scene.rgb(0.58f32, 0.52f32, 1.0f32), 1.26f32)?
+    s.directional(scene.node(41u32), scene.rgb(0.08f32, 0.59f32, 1.0f32), 3.7f32, scene.xyz(0.8f32, -0.6f32, 0.0f32))?
+    s.directional(scene.node(42u32), scene.rgb(1.0f32, 0.055f32, 0.32f32), 4.4f32, scene.xyz(-0.8f32, -0.6f32, 0.0f32))?
+    s.directional(scene.node(43u32), scene.rgb(1.0f32, 0.38f32, 0.15f32), 2.8f32, scene.xyz(0.0f32, -0.6f32, 0.8f32))?
+    var b: Batch = zero()
+    b.id = 100u32
+    coupe(s, b)?
+    expressway(s, b)?
+    district(s, b)?
+    return Ok(())
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[Motion]) -> Result[(), scene.Error] {
+    if frame.setup { setup(s)? }
+    // Shell.emit assigns each lead mesh the geometry ID plus one.
+    // The two box batches on the car hold its diffuser and plate.
+    hit := frame.pick_node
+    shell := hit >= 1001u32 && hit <= 1021u32 && hit%4u32 == 1u32
+    if frame.pick && (shell || hit == 101u32 || hit == 102u32) {
+        state.alternate = !state.alternate
+        colors(s, state.alternate)?
+    }
+    state.seconds = state.seconds + frame.delta
+    if state.seconds >= 8.0f32 { state.seconds = state.seconds - 8.0f32 }
+    t := state.seconds/8.0f32
+    a := wave(t)
+    c := wave(t+0.25f32)
+    idle := wave(8.0f32*t)*0.0021f32
+    place(s, road, scene.xyz(0.0f32, 0.0f32, 128.0f32*t), scene.identity_rotation())?
+    place(s, city, scene.xyz(0.0f32, 0.0f32, 128.0f32*t), scene.identity_rotation())?
+    place(s, car, scene.xyz(0.46f32*a, idle, 0.0f32), tilt(0.0f32, 0.012f32*c, 0.0025f32*a))?
+    place(s, flight, scene.xyz(220.0f32*t-110.0f32, 0.0f32, 0.0f32), scene.identity_rotation())?
+    place(s, stream, scene.xyz(0.0f32, 0.0f32, 64.0f32*t), scene.identity_rotation())?
+    eye := scene.xyz(3.58f32*c, 1.518f32+0.29f32*a, 8.01f32+0.69f32*a-0.84f32*c*c)
+    rain(s, t, frame.setup)?
+    return s.camera(scene.node(44u32), eye, scene.xyz(-0.425f32*c, 1.987f32+0.15f32*a, -3.0f32), 0.68f32, 0.05f32, 600.0f32)
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[Motion]()) }
+extern "C" func scene_output_bytes() -> u32 { return 6000000u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}
+
+// Every surface is a sequence of rings. The same mesh describes the lead
+// car and the smaller interceptors passing through the other lanes.
+struct Shell {
+    v: [6400]scene.Vertex
+    ix: [38400]u32
+    n: usize
+    k: usize
+}
+
+func sub(a: scene.Vec3, b: scene.Vec3) -> scene.Vec3 { return scene.xyz(a.x-b.x, a.y-b.y, a.z-b.z) }
+func point(r: [5]f32, side: f32, c: f32, h: f32) -> scene.Vec3 {
+    return scene.xyz(r[1usize]*side+c*r[3usize], r[2usize]+h*r[4usize], r[0usize])
+}
+
+impl Shell {
+    func stitch(edit self, count: usize) {
+        base := u32(self.n-count*2usize)
+        for j in 0usize..count {
+            a := base+u32(j)
+            b := base+u32((j+1usize)%count)
+            for index in [a, b, a+u32(count), b, b+u32(count), a+u32(count)] {
+                self.ix[self.k] = index
+                self.k = self.k+1usize
+            }
+        }
+    }
+    // Sections are [depth, lateral offset, height, horizontal and vertical radii].
+    // Rotate the local Z axis onto the axle for the wheels.
+    func loft(edit self, side: f32, axle: f32, ribs: view[][5]f32) {
+        for i in 0usize..len(ribs) {
+            r := ribs[i]
+            lo := i
+            hi := i
+            if i > 0usize { lo = i-1usize }
+            if i+1usize < len(ribs) { hi = i+1usize }
+            for j in 0usize..32usize {
+                u := f32(j)/32.0f32
+                c := wave(u+0.25f32)
+                h := wave(u)
+                p := point(r, side, c, h)
+                along := sub(point(ribs[hi], side, c, h), point(ribs[lo], side, c, h))
+                tangent := scene.xyz(-h*r[3usize], c*r[4usize], 0.0f32)
+                n := scene.normalized(scene.cross(tangent, along))
+                if axle != 0.0f32 {
+                    p = scene.xyz((p.z+0.038f32)*side, p.y, axle-p.x*side)
+                    n = scene.xyz(n.z*side, n.y, -n.x*side)
+                }
+                self.v[self.n] = scene.vertex(p, n)
+                self.n = self.n+1usize
+            }
+            if i > 0usize { self.stitch(32usize) }
+        }
+    }
+    // Sweep a tapered light strip through [x, y, z, radius] control points.
+    func strip(edit self, side: f32, path: view[][4]f32) {
+        for i in 0usize..len(path) {
+            r := path[i]
+            lo := i
+            hi := i
+            if i > 0usize { lo = i-1usize }
+            if i+1usize < len(path) { hi = i+1usize }
+            a := path[lo]
+            b := path[hi]
+            dir := scene.normalized(scene.xyz(side*(b[0usize]-a[0usize]), b[1usize]-a[1usize], b[2usize]-a[2usize]))
+            across := scene.normalized(scene.cross(dir, scene.xyz(0.0f32, 1.0f32, 0.0f32)))
+            up := scene.cross(dir, across)
+            for j in 0usize..8usize {
+                u := f32(j)/8.0f32
+                c := wave(u+0.25f32)
+                h := wave(u)
+                n := scene.xyz(c*across.x+h*up.x, c*across.y+h*up.y, c*across.z+h*up.z)
+                p := scene.xyz(r[0usize]*side+r[3usize]*n.x, r[1usize]+r[3usize]*n.y, r[2usize]+r[3usize]*n.z)
+                self.v[self.n] = scene.vertex(p, n)
+                self.n = self.n+1usize
+            }
+            if i > 0usize { self.stitch(8usize) }
+        }
+    }
+    func emit(edit self, s: edit[scene.Writer], id: u32, m: u32, other: u32) -> Result[(), scene.Error] {
+        s.indexed(scene.geometry(id), self.v[:self.n], self.ix[:self.k])?
+        s.mesh(scene.node(id+1u32), scene.node(car), scene.geometry(id), scene.material(m))?
+        var traffic: [8]scene.Matrix = zero()
+        for i in 0usize..8usize {
+            p := scene.xyz(4.57f32, 0.0f32, -12.0f32-32.0f32*f32(i))
+            size := scene.xyz(0.84f32, 1.09f32, 0.87f32)
+            if i%2usize == 1usize {
+                p.x = -p.x
+                size = scene.xyz(0.93f32, 0.92f32, 1.03f32)
+            }
+            traffic[i] = scene.matrix(scene.trs(p, scene.identity_rotation(), size))
+        }
+        self.n = 0usize
+        self.k = 0usize
+        return s.instances(scene.node(id+2u32), scene.node(stream), scene.geometry(id), scene.material(other), traffic)
+    }
+}
+
+func coupe(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    var hull: Shell = zero()
+    // Wraparound glass, with the highest point just ahead of the driver.
+    canopy := [
+        [-1.96f32, 0.0f32, 0.56f32, 0.2f32, 0.02f32],
+        [-1.68f32, 0.0f32, 0.62f32, 0.62f32, 0.13f32],
+        [-1.1f32, 0.0f32, 0.67f32, 0.762f32, 0.37f32],
+        [-0.72f32, 0.0f32, 0.708f32, 0.788f32, 0.48f32],
+        [-0.43f32, 0.0f32, 0.72f32, 0.79f32, 0.52f32],
+        [-0.14f32, 0.0f32, 0.721f32, 0.79f32, 0.525f32],
+        [0.18f32, 0.0f32, 0.719f32, 0.774f32, 0.504f32],
+        [0.58f32, 0.0f32, 0.702f32, 0.72f32, 0.44f32],
+        [1.13f32, 0.0f32, 0.694f32, 0.602f32, 0.305f32],
+        [1.57f32, 0.0f32, 0.69f32, 0.443f32, 0.156f32],
+        [1.78f32, 0.0f32, 0.68f32, 0.27f32, 0.042f32],
+        [1.81f32, 0.0f32, 0.68f32, 0.05f32, 0.01f32]
+    ]
+    hull.loft(1.0f32, 0.0f32, canopy)
+    hull.emit(s, 1000u32, glass, glass)?
+
+    // Nose, pinched waist, sweeping wheel arches and twin rear fins.
+    body := [
+        [-2.65f32, 0.0f32, 0.34f32, 0.07f32, 0.02f32],
+        [-2.54f32, 0.0f32, 0.35f32, 0.69f32, 0.136f32],
+        [-2.32f32, 0.0f32, 0.39f32, 0.98f32, 0.21f32],
+        [-1.7f32, 0.0f32, 0.441f32, 1.08f32, 0.267f32],
+        [-0.7f32, 0.0f32, 0.455f32, 0.925f32, 0.316f32],
+        [0.29f32, 0.0f32, 0.465f32, 0.89f32, 0.321f32],
+        [1.29f32, 0.0f32, 0.48f32, 1.07f32, 0.345f32],
+        [1.89f32, 0.0f32, 0.51f32, 1.138f32, 0.286f32],
+        [2.116f32, 0.0f32, 0.554f32, 1.01f32, 0.226f32],
+        [2.21f32, 0.0f32, 0.563f32, 0.685f32, 0.182f32],
+        [2.225f32, 0.0f32, 0.56f32, 0.075f32, 0.028f32]
+    ]
+    hull.loft(1.0f32, 0.0f32, body)
+    for side in [-1.0f32, 1.0f32] {
+        haunch := [
+            [-2.53f32, 0.814f32, 0.39f32, 0.061f32, 0.018f32],
+            [-2.21f32, 0.873f32, 0.49f32, 0.227f32, 0.17f32],
+            [-1.84f32, 0.894f32, 0.522f32, 0.315f32, 0.27f32],
+            [-1.51f32, 0.892f32, 0.562f32, 0.34f32, 0.29f32],
+            [-1.22f32, 0.879f32, 0.55f32, 0.325f32, 0.274f32],
+            [-0.78f32, 0.834f32, 0.483f32, 0.224f32, 0.224f32],
+            [-0.24f32, 0.802f32, 0.42f32, 0.182f32, 0.178f32],
+            [0.28f32, 0.833f32, 0.408f32, 0.157f32, 0.181f32],
+            [0.79f32, 0.881f32, 0.478f32, 0.255f32, 0.25f32],
+            [1.08f32, 0.892f32, 0.554f32, 0.343f32, 0.305f32],
+            [1.43f32, 0.887f32, 0.615f32, 0.388f32, 0.306f32],
+            [1.68f32, 0.883f32, 0.637f32, 0.376f32, 0.29f32],
+            [1.91f32, 0.867f32, 0.647f32, 0.344f32, 0.261f32],
+            [2.055f32, 0.831f32, 0.651f32, 0.29f32, 0.19f32],
+            [2.16f32, 0.79f32, 0.656f32, 0.163f32, 0.081f32],
+            [2.18f32, 0.77f32, 0.655f32, 0.01f32, 0.01f32]
+        ]
+        hull.loft(side, 0.0f32, haunch)
+        spine := [
+            [-1.66f32, 0.609f32, 0.68f32, 0.014f32, 0.01f32],
+            [-1.1f32, 0.637f32, 0.811f32, 0.062f32, 0.061f32],
+            [-0.46f32, 0.606f32, 0.964f32, 0.07f32, 0.074f32],
+            [-0.04f32, 0.6f32, 0.988f32, 0.086f32, 0.096f32],
+            [0.55f32, 0.625f32, 0.929f32, 0.114f32, 0.104f32],
+            [1.24f32, 0.714f32, 0.817f32, 0.131f32, 0.102f32],
+            [1.75f32, 0.836f32, 0.824f32, 0.127f32, 0.099f32],
+            [1.99f32, 0.988f32, 0.881f32, 0.12f32, 0.079f32],
+            [2.144f32, 1.138f32, 0.972f32, 0.081f32, 0.051f32],
+            [2.252f32, 1.267f32, 1.069f32, 0.005f32, 0.004f32]
+        ]
+        hull.loft(side, 0.0f32, spine)
+        sill := [
+            [-1.53f32, 0.91f32, 0.202f32, 0.04f32, 0.02f32],
+            [-0.95f32, 1.02f32, 0.19f32, 0.17f32, 0.065f32],
+            [0.01f32, 1.009f32, 0.17f32, 0.16f32, 0.061f32],
+            [0.97f32, 1.086f32, 0.242f32, 0.19f32, 0.105f32],
+            [1.53f32, 1.036f32, 0.307f32, 0.065f32, 0.037f32]
+        ]
+        hull.loft(side, 0.0f32, sill)
+    }
+    hull.emit(s, 1004u32, paint, alloy)?
+
+    // Carbon tail, venturi tunnels and tyres.
+    floor := [
+        [-2.635f32, 0.0f32, 0.244f32, 0.32f32, 0.019f32],
+        [-2.36f32, 0.0f32, 0.238f32, 1.031f32, 0.097f32],
+        [-1.74f32, 0.0f32, 0.218f32, 1.125f32, 0.118f32],
+        [1.56f32, 0.0f32, 0.222f32, 1.144f32, 0.137f32],
+        [2.02f32, 0.0f32, 0.266f32, 1.082f32, 0.137f32],
+        [2.29f32, 0.0f32, 0.309f32, 0.654f32, 0.153f32],
+        [2.355f32, 0.0f32, 0.296f32, 0.011f32, 0.009f32]
+    ]
+    hull.loft(1.0f32, 0.0f32, floor)
+    fascia := [
+        [1.86f32, 0.0f32, 0.588f32, 1.164f32, 0.161f32],
+        [2.056f32, 0.0f32, 0.579f32, 1.133f32, 0.187f32],
+        [2.183f32, 0.0f32, 0.542f32, 1.023f32, 0.209f32],
+        [2.267f32, 0.0f32, 0.525f32, 0.749f32, 0.185f32],
+        [2.306f32, 0.0f32, 0.493f32, 0.4f32, 0.144f32],
+        [2.31f32, 0.0f32, 0.488f32, 0.01f32, 0.016f32]
+    ]
+    hull.loft(1.0f32, 0.0f32, fascia)
+    for side in [-1.0f32, 1.0f32] {
+        for axle in [-1.568f32, 1.55f32] {
+            tyre := [
+                [0.814f32, 0.0f32, 0.385f32, 0.006f32, 0.006f32],
+                [0.827f32, 0.0f32, 0.385f32, 0.334f32, 0.334f32],
+                [0.867f32, 0.0f32, 0.385f32, 0.382f32, 0.382f32],
+                [1.19f32, 0.0f32, 0.385f32, 0.382f32, 0.382f32],
+                [1.233f32, 0.0f32, 0.385f32, 0.363f32, 0.363f32],
+                [1.25f32, 0.0f32, 0.385f32, 0.31f32, 0.31f32],
+                [1.246f32, 0.0f32, 0.385f32, 0.258f32, 0.258f32],
+                [1.217f32, 0.0f32, 0.385f32, 0.201f32, 0.201f32],
+                [1.222f32, 0.0f32, 0.385f32, 0.004f32, 0.004f32]
+            ]
+            hull.loft(side, axle, tyre)
+        }
+        port := [
+            [1.977f32, 0.738f32, 0.404f32, 0.152f32, 0.132f32],
+            [2.213f32, 0.738f32, 0.411f32, 0.211f32, 0.188f32],
+            [2.324f32, 0.738f32, 0.419f32, 0.185f32, 0.166f32],
+            [2.36f32, 0.738f32, 0.419f32, 0.166f32, 0.146f32],
+            [2.312f32, 0.738f32, 0.419f32, 0.14f32, 0.122f32],
+            [2.3f32, 0.738f32, 0.419f32, 0.003f32, 0.003f32]
+        ]
+        hull.loft(side, 0.0f32, port)
+        socket := [
+            [0.36f32, 0.692f32, 2.24f32, 0.04f32],
+            [0.734f32, 0.709f32, 2.184f32, 0.086f32],
+            [0.947f32, 0.765f32, 2.132f32, 0.09f32],
+            [1.125f32, 0.828f32, 2.067f32, 0.055f32],
+            [1.228f32, 0.85f32, 1.892f32, 0.013f32]
+        ]
+        hull.strip(side, socket)
+        wing := [
+            [0.521f32, 0.853f32, 1.447f32, 0.013f32],
+            [0.693f32, 0.885f32, 1.895f32, 0.027f32],
+            [1.22f32, 1.01f32, 2.212f32, 0.021f32],
+            [1.303f32, 1.124f32, 2.304f32, 0.002f32]
+        ]
+        hull.strip(side, wing)
+    }
+    // Recessed side intakes and a louvered spine over the rear glass.
+    for side in [-1.0f32, 1.0f32] {
+        duct := [
+            [-1.18f32, 1.042f32, 0.494f32, 0.02f32, 0.015f32],
+            [-0.39f32, 0.973f32, 0.392f32, 0.088f32, 0.059f32],
+            [0.112f32, 1.006f32, 0.358f32, 0.104f32, 0.094f32],
+            [0.666f32, 1.062f32, 0.41f32, 0.11f32, 0.152f32],
+            [0.946f32, 1.101f32, 0.502f32, 0.119f32, 0.196f32],
+            [1.235f32, 1.139f32, 0.612f32, 0.05f32, 0.052f32]
+        ]
+        hull.loft(side, 0.0f32, duct)
+        for i in 0usize..7usize {
+            t := f32(i)/6.0f32
+            y := 1.198f32-0.221f32*t-0.163f32*t*t
+            z := 0.489f32+1.24f32*t
+            w := 0.59f32-0.123f32*t
+            vent := [
+                [0.0f32, y, z, 0.022f32],
+                [w*0.64f32, y-0.046f32, z-0.046f32, 0.024f32],
+                [w, y-0.127f32, z-0.128f32, 0.009f32]
+            ]
+            hull.strip(side, vent)
+        }
+    }
+    hull.emit(s, 1008u32, black, black)?
+
+    for side in [-1.0f32, 1.0f32] {
+        for axle in [-1.568f32, 1.55f32] {
+            wheel := [
+                [1.244f32, 0.0f32, 0.385f32, 0.285f32, 0.285f32],
+                [1.26f32, 0.0f32, 0.385f32, 0.256f32, 0.256f32],
+                [1.234f32, 0.0f32, 0.385f32, 0.221f32, 0.221f32],
+                [1.228f32, 0.0f32, 0.385f32, 0.152f32, 0.152f32],
+                [1.267f32, 0.0f32, 0.385f32, 0.089f32, 0.089f32],
+                [1.258f32, 0.0f32, 0.385f32, 0.007f32, 0.007f32]
+            ]
+            hull.loft(side, axle, wheel)
+        }
+        bezel := [
+            [2.342f32, 0.738f32, 0.419f32, 0.18f32, 0.16f32],
+            [2.378f32, 0.738f32, 0.419f32, 0.168f32, 0.148f32],
+            [2.381f32, 0.738f32, 0.419f32, 0.15f32, 0.13f32],
+            [2.326f32, 0.738f32, 0.419f32, 0.126f32, 0.106f32]
+        ]
+        hull.loft(side, 0.0f32, bezel)
+        splitter := [
+            [0.034f32, 0.175f32, 2.39f32, 0.015f32],
+            [0.42f32, 0.194f32, 2.34f32, 0.038f32],
+            [0.827f32, 0.217f32, 2.236f32, 0.035f32],
+            [1.074f32, 0.275f32, 2.101f32, 0.041f32],
+            [1.155f32, 0.332f32, 1.81f32, 0.009f32]
+        ]
+        hull.strip(side, splitter)
+    }
+    hull.emit(s, 1012u32, alloy, ink)?
+
+    // Split light blades curl up and around the shoulders.
+    for side in [-1.0f32, 1.0f32] {
+        upper := [
+            [0.0f32, 0.666f32, 2.299f32, 0.009f32],
+            [0.36f32, 0.675f32, 2.291f32, 0.013f32],
+            [0.63f32, 0.692f32, 2.285f32, 0.022f32],
+            [0.923f32, 0.748f32, 2.239f32, 0.031f32],
+            [1.098f32, 0.813f32, 2.14f32, 0.029f32],
+            [1.191f32, 0.847f32, 2.029f32, 0.015f32],
+            [1.256f32, 0.826f32, 1.762f32, 0.002f32]
+        ]
+        hull.strip(side, upper)
+        lower := [
+            [0.46f32, 0.622f32, 2.299f32, 0.003f32],
+            [0.757f32, 0.627f32, 2.273f32, 0.015f32],
+            [0.958f32, 0.681f32, 2.202f32, 0.021f32],
+            [1.084f32, 0.792f32, 2.14f32, 0.014f32],
+            [1.154f32, 0.835f32, 2.065f32, 0.003f32]
+        ]
+        hull.strip(side, lower)
+        lip := [
+            [0.622f32, 0.875f32, 1.663f32, 0.002f32],
+            [0.772f32, 0.903f32, 1.944f32, 0.009f32],
+            [1.038f32, 0.954f32, 2.126f32, 0.012f32],
+            [1.267f32, 1.066f32, 2.256f32, 0.003f32]
+        ]
+        hull.strip(side, lip)
+        brake := [
+            [0.0f32, 1.214f32, 0.494f32, 0.009f32],
+            [0.299f32, 1.187f32, 0.451f32, 0.004f32]
+        ]
+        hull.strip(side, brake)
+    }
+    hull.emit(s, 1016u32, stop, ember)?
+
+    for side in [-1.0f32, 1.0f32] {
+        for axle in [-1.568f32, 1.55f32] {
+            rim := [
+                [1.261f32, 0.0f32, 0.385f32, 0.273f32, 0.273f32],
+                [1.263f32, 0.0f32, 0.385f32, 0.253f32, 0.253f32]
+            ]
+            hull.loft(side, axle, rim)
+            hub := [
+                [1.27f32, 0.0f32, 0.385f32, 0.088f32, 0.088f32],
+                [1.27f32, 0.0f32, 0.385f32, 0.076f32, 0.076f32]
+            ]
+            hull.loft(side, axle, hub)
+        }
+        for r in [0.122f32, 0.07f32] {
+            emitter := [
+                [2.355f32, 0.738f32, 0.419f32, r, r-0.013f32],
+                [2.357f32, 0.738f32, 0.419f32, r-0.014f32, r-0.027f32]
+            ]
+            hull.loft(side, 0.0f32, emitter)
+        }
+        skirt := [
+            [1.179f32, 0.218f32, -1.26f32, 0.003f32],
+            [1.181f32, 0.168f32, -0.819f32, 0.013f32],
+            [1.188f32, 0.154f32, 0.064f32, 0.012f32],
+            [1.236f32, 0.211f32, 0.856f32, 0.011f32],
+            [1.282f32, 0.305f32, 1.13f32, 0.001f32]
+        ]
+        hull.strip(side, skirt)
+        tracing := [
+            [0.714f32, 0.667f32, -1.93f32, 0.002f32],
+            [0.689f32, 0.792f32, -1.23f32, 0.009f32],
+            [0.645f32, 1.001f32, -0.569f32, 0.012f32],
+            [0.633f32, 1.085f32, -0.05f32, 0.011f32],
+            [0.66f32, 1.026f32, 0.55f32, 0.01f32],
+            [0.75f32, 0.925f32, 1.223f32, 0.012f32],
+            [0.87f32, 0.928f32, 1.742f32, 0.01f32],
+            [1.008f32, 0.961f32, 2.005f32, 0.002f32]
+        ]
+        hull.strip(side, tracing)
+        headlamp := [
+            [0.435f32, 0.495f32, -2.549f32, 0.003f32],
+            [0.782f32, 0.562f32, -2.418f32, 0.026f32],
+            [1.036f32, 0.602f32, -2.24f32, 0.021f32],
+            [1.123f32, 0.65f32, -2.061f32, 0.003f32]
+        ]
+        hull.strip(side, headlamp)
+    }
+    hull.emit(s, 1020u32, blue, violet)?
+    b.box(black, 0.0f32, 0.482f32, 2.311f32, 0.59f32, 0.205f32, 0.044f32)
+    b.box(brand, 0.0f32, 0.482f32, 2.34f32, 0.534f32, 0.164f32, 0.018f32)
+    for side in [-1.0f32, 1.0f32] {
+        for x in [0.17f32, 0.324f32, 0.47f32] {
+            b.part(black, scene.xyz(x*side, 0.214f32, 2.281f32), tilt(-0.19f32, 0.0f32, -side*0.114f32), scene.xyz(0.03f32, 0.214f32, 0.335f32))
+        }
+    }
+    return b.send(s, car)
+}
+
+func expressway(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    for side in [-1.0f32, 1.0f32] {
+        neon := blue
+        if side > 0.0f32 { neon = pink }
+        b.box(black, 7.1f32*side, 0.34f32, -106.0f32, 0.65f32, 0.69f32, 260.0f32)
+        b.box(alloy, 7.2f32*side, 1.06f32, -106.0f32, 0.19f32, 0.115f32, 260.0f32)
+        b.box(neon, 6.74f32*side, 0.46f32, -106.0f32, 0.062f32, 0.035f32, 260.0f32)
+    }
+    b.send(s, 0u32)?
+    for i in 0usize..48usize {
+        z := 14.0f32-f32(i)*8.0f32
+        for side in [-1.0f32, 1.0f32] {
+            neon := blue
+            if side > 0.0f32 { neon = pink }
+            b.box(alloy, side*6.96f32, 0.83f32, z, 0.24f32, 0.52f32, 0.38f32)
+            b.box(neon, side*7.01f32, 1.016f32, z, 0.1f32, 0.064f32, 7.64f32)
+            b.box(ink, side*6.764f32, 0.24f32, z, 0.19f32, 0.38f32, 7.95f32)
+            b.box(white, side*6.652f32, 0.26f32, z, 0.05f32, 0.132f32, 0.135f32)
+            b.box(office, side*2.28f32, 0.008f32, z, 0.11f32, 0.011f32, 3.5f32)
+            b.box(warm, side*6.29f32, 0.01f32, z, 0.061f32, 0.01f32, 7.88f32)
+            if i%4usize == 0usize {
+                // Roadside rumble strips and a service pylon.
+                for k in 0usize..8usize {
+                    b.part(warm, scene.xyz(side*5.92f32, 0.011f32, z-f32(k)), tilt(0.0f32, side*0.3826834f32, 0.0f32), scene.xyz(0.84f32, 0.009f32, 0.104f32))
+                }
+                b.box(black, side*7.24f32, 3.25f32, z, 0.23f32, 6.5f32, 0.23f32)
+                b.box(neon, side*7.114f32, 4.97f32, z, 0.054f32, 2.85f32, 0.135f32)
+                b.part(alloy, scene.xyz(side*6.23f32, 6.8f32, z), tilt(0.0f32, 0.0f32, -side*0.179f32), scene.xyz(2.39f32, 0.18f32, 0.266f32))
+                b.box(white, side*5.48f32, 6.98f32, z, 0.64f32, 0.088f32, 0.252f32)
+            }
+        }
+    }
+    // Suspension runs repeat between the street lighting pylons.
+    for side in [-1.0f32, 1.0f32] {
+        for i in 0usize..12usize {
+            z := 14.0f32-f32(i)*32.0f32
+            for wire in 0usize..3usize {
+                for k in 0usize..16usize {
+                    u := f32(k)-7.5f32
+                    sag := 0.035f32+0.005f32*f32(wire)
+                    rise := sag*u
+                    b.part(black, scene.xyz(side*7.28f32, 3.27f32+0.28f32*f32(wire)+sag*u*u, z-16.0f32-2.0f32*u), tilt(0.5f32*rise, 0.0f32, 0.0f32), scene.xyz(0.032f32, 0.032f32, 2.046f32+rise*rise))
+                }
+            }
+        }
+    }
+    b.send(s, road)?
+    return Ok(())
+}
+
+func tower(b: edit[Batch], rng: edit[Seed], x: f32, y: f32, z: f32, w: f32, d: f32, m: u32) {
+    side := 1.0f32
+    if x < 0.0f32 { side = -1.0f32 }
+    edge := x-side*w*0.5f32
+    front := z+d*0.5f32
+    b.box(ink, x, y*0.5f32-4.0f32, z, w, y+8.0f32, d)
+    b.box(black, x, y+0.39f32, z, w*0.77f32, 0.86f32, d*0.83f32)
+    b.box(alloy, x-w*0.176f32, y+1.53f32, z, w*0.34f32, 2.3f32, d*0.4f32)
+    b.box(black, x, y+3.0f32, z, 0.14f32, 6.0f32, 0.14f32)
+    b.box(beacon, x, y+6.0f32, z, 0.21f32, 0.21f32, 0.21f32)
+    b.box(black, edge, y*0.5f32, front, 0.42f32, y, 0.52f32)
+    b.box(m, edge-side*0.24f32, y*0.68f32, front, 0.08f32, 0.62f32*y, 0.128f32)
+    b.box(m, x, y-0.2f32, front, 0.88f32*w, 0.125f32, 0.14f32)
+    b.box(m, edge, y-0.2f32, z, 0.14f32, 0.125f32, d)
+    // Service spines, balcony aprons and vertical exhaust stacks.
+    for k in 0usize..7usize {
+        u := (f32(k)-3.0f32)*0.145f32
+        b.box(black, x+u*w, y*0.5f32, front, 0.067f32, y, 0.25f32)
+        b.box(black, edge, y*0.5f32, z+u*d, 0.25f32, y, 0.084f32)
+    }
+    b.box(black, edge, 0.36f32*y, z+2.32f32, 0.81f32, 0.72f32*y, 1.71f32)
+    for k in 0usize..3usize {
+        b.box(alloy, edge-side*0.48f32, 0.36f32*y, z+1.7f32+0.44f32*f32(k), 0.18f32, 0.718f32*y, 0.24f32)
+    }
+    rows := usize(y/1.19f32)
+    for j in 0usize..rows {
+        h := 1.0f32+f32(j)*1.19f32
+        shade := office
+        if rng.next() < 0.28f32 { shade = warm }
+        if j%6usize == 0usize {
+            b.box(black, x, h, z, w+0.49f32, 0.32f32, d+0.49f32)
+            b.box(alloy, x, h+0.26f32, z, w+0.31f32, 0.07f32, d+0.31f32)
+        } else {
+            for k in 0usize..6usize {
+                u := (f32(k)-2.5f32)*0.145f32
+                if rng.next() < 0.47f32 { b.box(shade, x+u*w, h, front, 0.115f32*w, 0.29f32, 0.062f32) }
+                if rng.next() < 0.43f32 { b.box(shade, edge, h, z+u*d, 0.055f32, 0.246f32, 0.11f32*d) }
+            }
+        }
+    }
+}
+
+func district(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    var rng: Seed = Seed { bits: 133u32 }
+    palette := [pink, blue, violet, ember, blue, pink, blue, violet]
+    // Distant silhouettes behind the viaduct.
+    for i in 0usize..82usize {
+        x := f32(i)*3.1f32-126.0f32
+        h := 1.0f32+13.0f32*rng.next()+0.59f32*sqrt(x*x)*rng.next()
+        z := -170.0f32-85.0f32*rng.next()
+        b.box(black, x, h*0.5f32-1.0f32, z, 2.8f32+6.0f32*rng.next(), h+2.0f32, 10.0f32)
+        b.box(black, x, h, z, 2.7f32, 6.0f32, 4.0f32)
+        b.box(black, x, h+3.0f32, z, 0.31f32, 9.0f32, 0.4f32)
+        b.box(beacon, x, h+7.51f32, z, 0.39f32, 0.39f32, 0.4f32)
+    }
+    b.send(s, 0u32)?
+    for layer in 0usize..3usize {
+        for block in 0usize..3usize {
+            rng.bits = 8731u32+u32(layer)*256u32
+            for i in 0usize..8usize {
+                for side in [-1.0f32, 1.0f32] {
+                    w := 6.0f32+6.0f32*rng.next()
+                    x := (14.0f32+f32(layer)*17.0f32+5.0f32*rng.next())*side
+                    z := 12.0f32-f32(i)*16.0f32-f32(block)*128.0f32-4.0f32*side
+                    h := (6.5f32+16.0f32*rng.next())*(1.0f32+f32(layer)*1.25f32)
+                    m := palette[usize(7.99f32*rng.next())]
+                    tower(b, rng, x, h, z, w, 12.8f32, m)
+                    if layer == 0usize {
+                        edge := x-side*w*0.5f32
+                        if (i%4usize == 0usize && side < 0.0f32) || (i%4usize == 2usize && side > 0.0f32) {
+                            b.box(black, edge, 6.3f32, z+6.63f32, 2.26f32, 8.14f32, 0.29f32)
+                            b.box(ad, edge, 6.3f32, z+6.82f32, 2.05f32, 8.0f32, 0.14f32)
+                        } else if i%4usize == 1usize {
+                            b.box(black, side*8.1f32, 5.5f32, z+6.61f32, 6.77f32, 2.25f32, 0.32f32)
+                            b.box(m, side*8.1f32, 4.33f32, z+6.81f32, 6.74f32, 0.04f32, 0.071f32)
+                            b.box(black, side*10.1f32, 5.82f32, z+6.17f32, 10.6f32, 0.15f32, 0.3f32)
+                            b.box(brand, side*8.1f32, 5.5f32, z+6.8f32, 6.52f32, 2.0f32, 0.13f32)
+                        } else {
+                            b.box(black, edge, 5.2f32, z+6.78f32, 1.29f32, 5.62f32, 0.48f32)
+                            for k in 0usize..7usize {
+                                b.part(m, scene.xyz(edge, 3.21f32+0.62f32*f32(k), z+7.055f32), tilt(0.0f32, 0.0f32, side*0.24f32), scene.xyz(0.99f32, 0.235f32, 0.08f32))
+                            }
+                        }
+                        for k in 0usize..3usize {
+                            b.box(m, edge, 2.0f32+f32(k)*0.31f32, z, 0.13f32, 0.091f32, 11.8f32)
+                        }
+                    }
+                }
+                if i%2usize == 1usize { b.send(s, city)? }
+            }
+        }
+    }
+    var shell: Shell = zero()
+    fuselage := [
+        [-2.38f32, 0.0f32, 0.0f32, 0.09f32, 0.05f32],
+        [-1.96f32, 0.0f32, 0.0f32, 0.619f32, 0.322f32],
+        [-0.54f32, 0.0f32, 0.03f32, 0.818f32, 0.452f32],
+        [0.78f32, 0.0f32, 0.17f32, 0.65f32, 0.536f32],
+        [1.64f32, 0.0f32, 0.09f32, 0.513f32, 0.28f32],
+        [2.34f32, 0.0f32, 0.0f32, 0.063f32, 0.032f32]
+    ]
+    shell.loft(1.0f32, 0.0f32, fuselage)
+    for side in [-1.0f32, 1.0f32] {
+        fin := [
+            [-2.52f32, 1.6f32, 0.56f32, 0.02f32, 0.01f32],
+            [-1.63f32, 0.979f32, 0.18f32, 0.44f32, 0.077f32],
+            [-0.71f32, 0.56f32, 0.01f32, 0.612f32, 0.12f32],
+            [0.76f32, 0.3f32, 0.0f32, 0.36f32, 0.07f32]
+        ]
+        shell.loft(side, 0.0f32, fin)
+    }
+    s.indexed(scene.geometry(72u32), shell.v[:shell.n], shell.ix[:shell.k])?
+    var fleet: [14]scene.Matrix = zero()
+    // Commuter shuttles glide across the sky on three levels.
+    for i in 0usize..7usize {
+        z := -27.0f32-rng.next()*68.0f32
+        y := 7.0f32+rng.next()*15.0f32
+        x := rng.next()*220.0f32
+        for j in 0usize..2usize {
+            p := x-f32(j)*220.0f32
+            fleet[i*2usize+j] = scene.matrix(scene.trs(scene.xyz(p, y, z), tilt(0.0f32, 0.70710678f32, 0.0f32), scene.uniform(1.0f32)))
+            b.box(blue, p-0.57f32, y-0.143f32, z+0.764f32, 2.6f32, 0.073f32, 0.071f32)
+            b.box(white, p+1.69f32, y+0.068f32, z+0.491f32, 0.45f32, 0.105f32, 0.14f32)
+            b.box(ember, p-2.87f32, y, z, 1.78f32, 0.066f32, 0.46f32)
+        }
+    }
+    s.instances(scene.node(73u32), scene.node(flight), scene.geometry(72u32), scene.material(black), fleet)?
+    return b.send(s, flight)
+}
+
+// Streaks follow a shutter-length segment of each drop's trajectory.
+// Their vertical and longitudinal periods both divide the shot exactly.
+func rain(s: edit[scene.Writer], t: f32, setup: bool) -> Result[(), scene.Error] {
+    var drops: [1250]scene.Matrix = zero()
+    var rng: Seed = Seed { bits: 7123u32 }
+    for i in 0usize..1250usize {
+        x := rng.next()*28.0f32-14.0f32
+        v := rng.next()+4.0f32*t
+        u := rng.next()+4.0f32*t
+        y := (1.0f32-(v-f32(u32(v))))*11.0f32
+        z := (u-f32(u32(u)))*32.0f32-23.0f32
+        drops[i] = scene.matrix(scene.trs(scene.xyz(x, y, z), tilt(0.1647f32, 0.0f32, 0.0f32), scene.xyz(0.007f32, 0.007f32, 0.17f32+0.23f32*rng.next())))
+    }
+    if setup {
+        s.standard(scene.material(70u32), scene.rgb(0.36f32, 0.56f32, 0.84f32), 0.4f32, 0.0f32)?
+        return s.instances(scene.node(71u32), scene.root(), scene.geometry(1u32), scene.material(70u32), drops)
+    }
+    return s.instance_transforms(scene.node(71u32), drops)
+}

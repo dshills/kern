@@ -3,6 +3,8 @@
 The experimental [scene library](../../std/scene.kern) runs a Kern scene
 inside a bundled Three.js host. Try the sculpture first. Use the small
 [box project](box/main.kern) as a starting point for your own scene.
+For a moving camera, procedural car bodies and a wet road that mirrors
+the skyline, [build Nightline](nightline/README.md), the README film.
 
 [![Teal knot above the sculpture’s gold pins in the wasm32 WebGPU example](../../docs/images/kinetic-knot.png)](sculpture/main.kern)
 
