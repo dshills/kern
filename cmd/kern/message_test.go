@@ -139,3 +139,10 @@ func TestHumanRenderingUnchanged(t *testing.T) {
 		t.Errorf("human rendering: exit %d\n%s", code, out)
 	}
 }
+
+func TestHumanCheckSuccess(t *testing.T) {
+	code, out, stderr := invoke(t, "", "check", "--human", filepath.Join(testsRoot, "run", "hello.kern"))
+	if code != 0 || out != "" || stderr != "" {
+		t.Fatalf("valid input: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+}

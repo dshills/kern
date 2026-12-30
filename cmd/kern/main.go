@@ -349,6 +349,9 @@ func runCheck(req Request, wire string, srcs []*source.File, human bool, cacheDi
 		return internal(req, wire, err, stdout, stderr)
 	}
 	if human {
+		if len(ds) == 0 {
+			return 0
+		}
 		return endWith(true, wire, ds, stdout)
 	}
 	resp := diag.Response{OK: len(ds) == 0, Result: diag.CheckResult{Files: req.Files}, Diagnostics: ds}
