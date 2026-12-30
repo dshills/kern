@@ -9,7 +9,7 @@ func ir_span(f: view[Unit], n: usize) -> ir.Span {
     return ir.Span { Start: f.ast.start(n), End: f.ast.end(n) }
 }
 
-func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics]) {
+func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]]) {
     if c.deferred != 0usize {
         errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types")
         return
@@ -134,7 +134,11 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
         errors.add("", 0usize, 0usize, "IR_INVALID", "loop guard failed validation")
         return
     }
-    if emit == EMIT_IR { program.dump(text) } else { program.llvm(text, g.stack_bytes, g.trim_prefix.as_view()) }
+    if emit == EMIT_IR {
+        program.dump(text)
+    } else if split && !g.release {
+        program.dev_units(units, g.stack_bytes, g.trim_prefix.as_view())
+    } else { program.llvm(text, g.stack_bytes, g.trim_prefix.as_view()) }
 }
 
 // Only a reachable break can leave an unconditional loop. Allocate

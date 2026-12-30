@@ -257,8 +257,27 @@ a known caller runs the entire filtered suite. `omitted` counts tests
 excluded by the selector. Use the default full suite when tests depend
 on shared state or external data.
 
-Source edits still rebuild the entire executable. The [Go driver](../docs/dev.md)
-also offers incremental LLVM objects, previous-input retries and guided search.
+Persistent native sessions keep the last successfully linked
+[objects](resolve/dev_objects.kern) in memory. After a source edit,
+the compiler rechecks the program and emits LLVM again. For debug builds
+it uses [one to eight LLVM modules](ir/units.kern) depending on program
+size. Module zero owns the entry point, source file table, constant
+storage, thread-local globals and C bridges. All modules agree on the
+function signatures. Release builds use one module so Clang can still
+optimize across the whole program.
+
+Each unchanged LLVM module skips object compilation. Runtime and
+test-helper objects use a separate comparison of the support sources.
+Switching optimization levels invalidates both. A failed link cannot
+replace the prior objects or the published executable. Start a new
+session after changing the toolchain or system headers.
+
+For a fresh link, `result.objects` reports `units` and `hits` for LLVM
+modules and `support_units` and `support_hits` for C inputs. An exact
+executable hit skips linking and omits these counters. See the
+[paired timings](../docs/reports/dev.md#native-object-reuse). The
+[Go driver](../docs/dev.md) also offers on-disk caching, previous-input
+retries and guided search.
 See the [measured check times](../docs/reports/dev.md#self-hosted-compiler-checks)
 for the compiler and stack projects.
 
@@ -312,7 +331,7 @@ errors in the edited program. Neither command writes to the project.
 
 The Go CLI still provides `format -w`, the full request API, the
 interpreter, coverage-guided search, schedule exploration, other targets
-and incremental object builds. The Kern driver
+and persistent on-disk object caching. The Kern driver
 reports related locations for budget violations. Diagnostic wording can
 differ from Go.
 
@@ -772,7 +791,7 @@ The tested hosts are macOS arm64 and Linux x86-64. Building requires the
 host Clang toolchain and system headers. The scripts use Bash, `shasum`,
 tar and gzip. Reproducibility here means two builds on the same host
 with the same sources and toolchain. The kit supports the hosted commands
-above. The Go CLI still provides incremental object builds, the interpreter,
+above. The Go CLI still provides on-disk object caching, the interpreter,
 guided fuzzing, deterministic scheduling and freestanding targets.
 
 ## First native programs
@@ -1285,8 +1304,8 @@ KERN_FRONT="$PWD/dist/bootstrap/kern-self" KERN_DIFF_SEED=593 KERN_DIFF_PROGRAMS
   go test -count=1 ./tests -run '^TestSelfhostDifferential$'
 ```
 
-The Linux x86-64 run checked 1,640 signatures and 16,288 calls in the
-compiler project, including 165 generic calls, with no deferred expressions
+The Linux x86-64 run checked 1,652 signatures and 16,423 calls in the
+compiler project, including 172 generic calls, with no deferred expressions
 in either prelude mode. All 183 runtime fixtures reached zero deferred
 expressions in both modes, including the 180 single files and three
 multi-file projects. The regression test uses the execution harness's
@@ -1295,10 +1314,10 @@ The checker also accepted ten example projects with manifests and five
 multi-file import fixtures. The Go reference harness passed all 700 fixtures
 on each host, including 183 runtime, 281 negative and 19 adversarial cases.
 
-The self-hosting suite compared 764,504 tokens on lexically valid inputs.
-Both parsers accepted 891 of 893 files, rejected the same two and matched
-every accepted tree and span. All 4,493 diagnostic comparisons passed,
-including 3,564 seeded mutations. All 65 compiler tests passed through the
+The self-hosting suite compared 766,732 tokens on lexically valid inputs.
+Both parsers accepted 893 of 895 files, rejected the same two and matched
+every accepted tree and span. All 4,503 diagnostic comparisons passed,
+including 3,572 seeded mutations. All 65 compiler tests passed through the
 reference test runner and the stage 3 native test driver on Linux and
 macOS. The native test programs finished with zero live allocations.
 The [JSON comparison](../tests/selfhost_json_test.go) matched the reference's
@@ -1309,7 +1328,7 @@ matched on all 668 programs in each mode. Debug accepted 505 and rejected
 
 The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
 ten example projects, 183 runtime fixtures and five C fixtures. On both
-hosts, all 11,133 debug summaries matched Go. In release, all 10,051 common
+hosts, all 11,145 debug summaries matched Go. In release, all 10,055 common
 functions matched, with identical inventories in 49 of 199 projects.
 
 On both hosts [clean recovery](../scripts/selfhost-recovery.sh) rebuilt
@@ -1319,7 +1338,7 @@ broken update the installed binary remained byte-identical and ran
 the effects report, capability example, C round trip and stack tests. In a separate Linux run, changing the emitter
 in a temporary copy produced different LLVM from the older seed. Stages 2
 and 3 still agreed and both binaries matched.
-On Linux, an AddressSanitizer build emitted its own LLVM with 481,409 allocations
+On Linux, an AddressSanitizer build emitted its own LLVM with 484,534 allocations
 and zero live bytes at exit, and passed the 65 native tests with both
 prelude modes. A separate sanitized run covered 20 runtime fixtures and
 six memory checks, including a 257-variant union. A further 29 sanitized

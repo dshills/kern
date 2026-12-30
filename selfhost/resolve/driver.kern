@@ -324,19 +324,28 @@ func finish_copy(file: own io.File, data: view[]u8, mode: u32, temp: view[]u8, d
     return io.rename(temp, dst)
 }
 
-func link_native(cfg: view[Driver], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
-    runtime := io.join(cfg.home.as_view(), "runtime/hosted/src/kern_rt.c")
+func native_command(cfg: view[Driver], release: bool) -> process.Command {
     cc := process.Command.new("clang")
     cc.arg("-Wno-override-module")
     cc.arg("-fno-omit-frame-pointer")
     if release { cc.arg("-O2") } else { cc.arg("-O0") }
     if cfg.hooks { cc.arg("-DKERN_TEST_HOOKS") }
+    return cc
+}
+
+func link_native(cfg: view[Driver], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+    runtime := io.join(cfg.home.as_view(), "runtime/hosted/src/kern_rt.c")
+    cc := native_command(cfg, release)
     cc.arg(input)
     cc.arg(runtime.as_view())
     if cfg.emit == EMIT_TESTS {
         helper := io.join(cfg.home.as_view(), "selfhost/test_runner.c")
         cc.arg(helper.as_view())
     }
+    return finish_link(cfg, cc, binary)
+}
+
+func finish_link(cfg: view[Driver], cc: edit[process.Command], binary: view[]u8) -> Result[i32, io.IoErr] {
     for src in cfg.companions.as_view() { cc.arg(src.as_view()) }
     cc.arg("-lpthread")
     cc.arg("-lm")

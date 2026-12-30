@@ -127,14 +127,18 @@ impl Program {
         if llvm && self.Layouts.get(s.ty - Aggregate).Packed { o.push(62u8) }
     }
 
-    func constant_tables(view self, o: edit[str.String], llvm: bool) {
+    func constant_tables(view self, o: edit[str.String], llvm: bool, part: Partition) {
         for i in 0usize..self.Tables.len() {
             table := self.Tables.as_view()[i]
             ref(o, "@table.", i)
-            if table.ThreadLocal {
+            if part.count > 1usize {
+                if part.index == 0usize { o.push_str(" = hidden ") } else { o.push_str(" = external hidden ") }
+                if table.ThreadLocal { o.push_str("thread_local global ") } else { o.push_str("constant ") }
+            } else if table.ThreadLocal {
                 if llvm { o.push_str(" = internal thread_local global ") } else { o.push_str(" = thread_local ") }
             } else if llvm { o.push_str(" = private constant ") } else { o.push_str(" = const ") }
             type_name(o, table.Ty, llvm)
+            if part.index != 0usize { o.push(10u8); continue }
             o.push(32u8)
             self.initializer(o, table.Root, llvm)
             o.push(10u8)

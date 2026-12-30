@@ -12,7 +12,7 @@ struct DevSession nocopy {
     failed: Vec[TestSpec]; failure_root: str.String
     seq: u64; opt: usize; valid: bool; last: Vec[Option[Unit]]
     config: str.String; runtime: str.String; binary: Vec[u8]
-    baseline: TestBaseline
+    baseline: TestBaseline; objects: DevObjects
     watch: str.String; pending: str.String
 }
 
@@ -27,7 +27,7 @@ func new_dev(opt: usize) -> DevSession {
     return DevSession { input: str.String.new(), args: Vec[str.String].new(),
         failed: Vec[TestSpec].new(), failure_root: str.String.new(), seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
         config: str.String.new(), runtime: str.String.new(), binary: Vec[u8].new(),
-        baseline: new_baseline(), watch: str.String.new(), pending: str.String.new() }
+        baseline: new_baseline(), objects: empty_objects(), watch: str.String.new(), pending: str.String.new() }
 }
 
 func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {

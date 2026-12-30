@@ -1,0 +1,125 @@
+// Keep just the last successful build in memory. A fresh private directory
+// holds link inputs for one request only. Never reuse a project output path.
+module resolve
+import "std/io"
+import "std/str"
+
+struct DevObjects nocopy {
+    runtime: str.String; release: bool; support: usize
+    units: Vec[str.String]; data: Vec[Vec[u8]]
+}
+
+func empty_objects() -> DevObjects {
+    return DevObjects { runtime: str.String.new(), release: false, support: 0usize,
+        units: Vec[str.String].new(), data: Vec[Vec[u8]].new() }
+}
+
+impl DevObjects {
+    // A unit includes all the LLVM declarations, types and constants
+    // used by this object. Compare the exact bytes passed to clang.
+    func hit(view self, next: view[DevObjects], i: usize) -> bool {
+        if self.release != next.release || self.support != next.support || i >= self.data.len() { return false }
+        if i < next.support { return self.runtime.equals(next.runtime.as_view()) }
+        j := i - next.support
+        return self.units.get(j).equals(next.units.get(j).as_view())
+    }
+
+    func build(view self, cfg: view[Driver], next: edit[DevObjects], paths: view[Vec[str.String]],
+               input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+        link := native_command(cfg, next.release)
+        for i in 0usize..paths.len() {
+            with path := paths.get(i) {
+                link.arg(path.as_view())
+                if self.hit(next, i) {
+                    io.write_file(path.as_view(), self.data.get(i).as_view())?
+                    // Transfer these bytes only after the link succeeds.
+                    next.data.push(Vec[u8].new())
+                    continue
+                }
+                cc := native_command(cfg, next.release)
+                cc.arg("-c")
+                if i < next.support {
+                    name := str.String.from("runtime/hosted/src/kern_rt.c")
+                    if i == 1usize { name = str.String.from("selfhost/test_runner.c") }
+                    src := io.join(cfg.home.as_view(), name.as_view())
+                    cc.arg(src.as_view())
+                } else {
+                    io.write_file(input, next.units.get(i - next.support).as_view())?
+                    cc.arg(input)
+                }
+                cc.arg("-o")
+                cc.arg(path.as_view())
+                code := invoke(cc)?
+                if code != 0i32 { return Ok(code) }
+                bytes := io.read_file(path.as_view())?
+                if bytes.len() == 0usize { return Ok(1i32) }
+                next.data.push(bytes)
+            }
+        }
+        return finish_link(cfg, link, binary)
+    }
+}
+
+impl DevSession {
+    func dev_link(edit self, cfg: view[Driver], c: edit[DevCycle], units: edit[Vec[str.String]],
+                  incremental: bool, dir: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+        input := io.join(dir, "suite.ll")
+        if !incremental {
+            match io.write_file(input.as_view(), units.get(0usize).as_view()) {
+                Err(e) => { discard_file(input.as_view()); return Err(e) }
+                Ok(u) => {}
+            }
+            result := link_native(cfg, c.graph.release, input.as_view(), binary)
+            discard_file(input.as_view())
+            return result
+        }
+        next := empty_objects()
+        next.runtime = str.String.from(self.runtime.as_view())
+        next.release = c.graph.release
+        next.support = 1usize
+        if cfg.emit == EMIT_TESTS { next.support = 2usize }
+        next.units = take(units)
+        paths := Vec[str.String].new()
+        for i in 0usize..(next.support + next.units.len()) {
+            name := str.String.from("unit")
+            name.push_u64(u64(i))
+            name.push_str(".o")
+            path := io.join(dir, name.as_view())
+            paths.push(str.String.from(path.as_view()))
+        }
+        result := self.objects.build(cfg, next, paths, input.as_view(), binary)
+        discard_file(input.as_view())
+        for path in paths.as_view() { discard_file(path.as_view()) }
+        match result {
+            Err(e) => return Err(e)
+            Ok(code) => { if code != 0i32 { return Ok(code) } }
+        }
+        // A changed runtime during compilation cannot certify either
+        // the new executable or the objects prepared for this request.
+        current := str.String.new()
+        if !dev_runtime(cfg, cfg.emit == EMIT_TESTS, current) || !current.equals(next.runtime.as_view()) {
+            return Ok(1i32)
+        }
+        hits := 0usize
+        support_hits := 0usize
+        for i in 0usize..next.data.len() {
+            if next.data.get(i).len() == 0usize {
+                with dest := next.data.at(i) { dest = take(self.objects.data.at(i)) }
+                if i < next.support { support_hits = support_hits + 1usize } else { hits = hits + 1usize }
+            }
+        }
+        if cfg.machine {
+            c.extra.push_str(",\"objects\":{\"units\":")
+            c.extra.push_u64(u64(next.units.len()))
+            c.extra.push_str(",\"hits\":")
+            c.extra.push_u64(u64(hits))
+            c.extra.push_str(",\"support_units\":")
+            c.extra.push_u64(u64(next.support))
+            c.extra.push_str(",\"support_hits\":")
+            c.extra.push_u64(u64(support_hits))
+            c.extra.push(125u8)
+        }
+        self.objects = next
+        return Ok(0i32)
+    }
+}

@@ -37,9 +37,46 @@ stage 3 compiler after the other Kern verification jobs finished.
 python3 bench/dev/selfhost.py --rounds 16
 ```
 
+## Native object reuse
+
+An edit to one helper used to send the runtime and the test runner through
+Clang on every test request. The native session now keeps their object
+bytes in memory. For larger debug programs, it also compiles separate
+LLVM modules and reuses the objects for any unchanged modules. The four-test
+benchmark used one LLVM module. In the 64-test project the driver compiled
+one of two modules after each edit.
+
+| Host | Suite | Before (ms) | After (ms) | Reduction |
+| --- | --- | ---: | ---: | ---: |
+| Linux | 4 tiny tests | 107.00 | 26.37 | 75.4% |
+| Linux | 64 tiny tests | 111.23 | 27.94 | 74.9% |
+| Linux | 4 properties, 25 cases each | 121.45 | 37.81 | 68.9% |
+| macOS | 4 tiny tests | 292.15 | 155.99 | 46.6% |
+| macOS | 64 tiny tests | 293.83 | 155.22 | 47.2% |
+| macOS | 4 properties, 25 cases each | 385.09 | 253.27 | 34.2% |
+
+The [Linux samples](dev/linux-selfhost-objects.csv) and
+[macOS samples](dev/m4pro-selfhost-objects.csv) compare the compiler from
+`c3502e9` with the first native object cache on a Ryzen 7 9800X3D and an
+M4 Pro. Both drivers used `dev --stdio --affected`, the same support tree
+and the same edit to a helper used by one test. The
+[benchmark](../../bench/dev/selfhost_tests.py) alternates request order
+over ten edits after warming each session. The numbers are medians from
+request to reply. Every edit linked a new binary and ran the selected
+test. Both support objects were reused on all measured edits.
+
+These measurements exclude the first build. Splitting a program can add
+startup work. Changes to signatures, source locations or shared layouts
+can invalidate several objects. Release mode keeps all Kern code in one
+LLVM module for optimization.
+
+```sh
+python3 bench/dev/selfhost_tests.py --before /path/to/previous/kern-self --rounds 10
+```
+
 ## Native test selection
 
-When only one of four properties depended on an edit, the Kern-built
+Before object reuse, when only one of four properties depended on an edit, the Kern-built
 compiler ran 25 of 100 generated cases. That reduced median time from
 **159 to 121 ms on Linux** and **727 to 394 ms on macOS**. The savings
 were smaller for trivial tests. Both sessions rebuilt and linked the

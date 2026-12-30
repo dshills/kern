@@ -45,6 +45,8 @@ impl DevSession {
     func execute(edit self, cfg: edit[Driver], c: edit[DevCycle], same: bool) -> Result[(), io.IoErr] {
         tests := Vec[TestSpec].new()
         llvm := str.String.new()
+        units := Vec[str.String].new()
+        incremental := false
         testing := c.action.equals("test")
         application := c.action.equals("build") || c.action.equals("run")
         if c.action.equals("build") && !valid_dev_output(cfg, c.graph) {
@@ -55,6 +57,7 @@ impl DevSession {
             if testing { cfg.emit = EMIT_TESTS } else { cfg.emit = EMIT_LLVM }
             key := str.String.new()
             cacheable := dev_runtime(cfg, testing, key)
+            incremental = cacheable && !cfg.once
             if testing && cfg.affected {
                 c.mode = str.String.from("full_compile")
                 if cacheable { self.baseline.compare(c, self.config.as_view(), key.as_view()) }
@@ -73,7 +76,7 @@ impl DevSession {
             if c.errors.len() == 0usize {
                 emit := CHECK_ONLY
                 if testing || application { emit = cfg.emit }
-                check_types(c.graph, idx, false, emit, llvm, tests, cfg.filter, c.errors)
+                check_with_units(c.graph, idx, false, emit, llvm, tests, cfg.filter, c.errors, incremental, units)
             }
         }
         self.valid = c.errors.len() == 0usize
@@ -83,10 +86,9 @@ impl DevSession {
         if testing && cfg.affected { self.baseline.select_tests(c, cfg, tests) }
         dir := io.make_temp_dir("kern-dev-")?
         binary := io.join(dir.as_view(), "suite")
-        input := io.join(dir.as_view(), "suite.ll")
+        if units.len() == 0usize && !c.cached { units.push(replace(llvm, str.String.new())) }
         cfg.output = str.String.from(binary.as_view())
-        result := self.execute_binary(cfg, c, tests, llvm.as_view(), input.as_view(), binary.as_view())
-        discard_file(input.as_view())
+        result := self.execute_binary(cfg, c, tests, units, incremental, dir.as_view(), binary.as_view())
         discard_file(binary.as_view())
         discard_probes(binary.as_view(), tests)
         io.remove_dir(dir.as_view())?
@@ -107,16 +109,15 @@ impl DevSession {
     }
 
     func execute_binary(edit self, cfg: view[Driver], c: edit[DevCycle], tests: edit[Vec[TestSpec]],
-                   llvm: view[]u8, input: view[]u8, binary: view[]u8) -> Result[(), io.IoErr] {
+                   units: edit[Vec[str.String]], incremental: bool, dir: view[]u8, binary: view[]u8) -> Result[(), io.IoErr] {
         testing := c.action.equals("test")
         if !testing || tests.len() != 0usize {
             if c.cached {
                 io.write_file(binary, self.binary.as_view())?
                 io.set_mode(binary, 448u32)?
             } else {
-                io.write_file(input, llvm)?
                 linked := false
-                match link_native(cfg, c.graph.release, input, binary) {
+                match self.dev_link(cfg, c, units, incremental, dir, binary) {
                     Ok(code) => linked = code == 0i32
                     Err(e) => {}
                 }
@@ -124,10 +125,7 @@ impl DevSession {
                     c.errors.add("", 0usize, 0usize, "BUILD_LINK", "could not link native program")
                     return Ok(())
                 }
-                key := str.String.new()
-                if dev_runtime(cfg, testing, key) && self.runtime.equals(key.as_view()) {
-                    self.binary = io.read_file(binary)?
-                }
+                if incremental { self.binary = io.read_file(binary)? }
             }
         }
         if !testing { return self.application(cfg, c, binary) }

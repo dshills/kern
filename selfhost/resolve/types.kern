@@ -297,6 +297,11 @@ impl Typing {
 }
 
 func check_types(g: view[Graph], idx: view[Index], show: bool, emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics]) {
+    units := Vec[str.String].new()
+    check_with_units(g, idx, show, emit, report, tests, filter, errors, false, units)
+}
+
+func check_with_units(g: view[Graph], idx: view[Index], show: bool, emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]]) {
     c := new_typing(g, idx, errors)
     i := 0usize
     for f in g.files.as_view() {
@@ -358,10 +363,10 @@ func check_types(g: view[Graph], idx: view[Index], show: bool, emit: usize, repo
     if errors.len() == 0usize && (emit == CHECK_ONLY || (emit == EMIT_TESTS && g.enforce_budgets)) {
         // A test-only instantiation or caller cannot change the budget
         // of a production declaration. Lower each inventory only on demand.
-        if c.has_budgets { generate(g, idx, c, CHECK_ONLY, ProgramCosts, report, tests, errors) }
+        if c.has_budgets { generate(g, idx, c, CHECK_ONLY, ProgramCosts, report, tests, errors, false, units) }
         if c.test_budgets && (errors.len() == 0usize || errors.items.get(0usize).code.equals("BUDGET_EXCEEDED")) {
             findings := new_diagnostics()
-            generate(g, idx, c, CHECK_ONLY, TestCosts, report, tests, findings)
+            generate(g, idx, c, CHECK_ONLY, TestCosts, report, tests, findings, false, units)
             if findings.len() != 0usize && !findings.items.get(0usize).code.equals("BUDGET_EXCEEDED") {
                 errors = findings
                 return
@@ -378,7 +383,7 @@ func check_types(g: view[Graph], idx: view[Index], show: bool, emit: usize, repo
         if errors.len() == 0usize {
             costs := NoCosts
             if g.enforce_budgets && emit != EMIT_TESTS && c.has_budgets { costs = ProgramCosts }
-            generate(g, idx, c, emit, costs, report, tests, errors)
+            generate(g, idx, c, emit, costs, report, tests, errors, split, units)
         }
         return
     }
