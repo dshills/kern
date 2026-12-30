@@ -89,3 +89,8 @@ python3 tools/krg/check.py dist/krg --compare
 The Python harness runs the native binary against a temporary tree. Only
 `--compare` needs a separate `rg` executable on PATH. It compares stdout and
 exit status using deterministic traversal.
+
+## Performance
+
+See the [comparison with Rust ripgrep](../../bench/apps/krg.md) for the
+benchmark commands, per-workload timings and raw samples.

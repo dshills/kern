@@ -1,0 +1,74 @@
+# Kern krg and Rust ripgrep
+
+[krg 0.1](../../tools/krg/) and [ripgrep 16.0.0](https://github.com/BurntSushi/ripgrep)
+searched the same generated logs and the same Kern source snapshot.
+The closest result was a count of a very common literal. The biggest gap
+was a regex selecting fewer than 1% of log lines.
+
+## Median wall time
+
+Each ratio divides Kern time by Rust time. A ratio of 2 means `krg` took
+twice as long. Results count selected lines, or paths for `--files`.
+
+| Task | Results | Kern ms | Rust ms | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Print numbered timeout lines, small log | 885 | 4.963 | 4.695 | 1.06× |
+| Count `timeout`, large log | 14,160 | 23.993 | 9.288 | 2.58× |
+| Count `unknown`, large log | 0 | 10.330 | 9.090 | 1.14× |
+| Count `complete`, large log | 1,585,840 | 36.071 | 36.005 | 1.00× |
+| Count `TIMEOUT` ignoring case, large log | 14,160 | 84.991 | 13.341 | 6.37× |
+| Count `timeout record-[0-9]{6}`, large log | 14,160 | 82.001 | 9.638 | 8.51× |
+| Count full-line event regex, small log | 100,000 | 24.451 | 10.046 | 2.43× |
+| List repository files, 8 workers requested | 4,054 | 25.766 | 12.901 | 2.00× |
+| Find literal `io.` in Kern, 1 worker | 1,382 | 43.151 | 34.859 | 1.24× |
+| Find literal `io.` in Kern, 8 workers | 1,382 | 34.963 | 23.957 | 1.46× |
+| Find function names by regex in Kern, 1 worker | 107 | 45.854 | 34.683 | 1.32× |
+| Find function names by regex in Kern, 8 workers | 107 | 35.415 | 23.582 | 1.50× |
+
+[Raw timings, arguments, output digests and tool versions](krg-m4-pro.json)
+
+## What to investigate
+
+Three searches select the same 14,160 rows in the large log. Switching
+from `timeout` to the case-insensitive version or the regex more than
+triples Kern's elapsed time. Both disable the [literal prefilter](../../tools/krg/pattern.kern)
+that lets the [scanner](../../tools/krg/scan.kern) skip groups of lines.
+A useful next experiment would extract a guaranteed literal prefix from
+simple regexes, then run the existing matcher on candidate lines. Profiling
+would help separate the cost of finding candidates from matching them.
+
+With eight workers, the recursive regex took 23% less time in Kern and
+32% less in ripgrep than with one worker. Kern parallelizes file searches
+but walks directories serially, including for `--files`. File listing alone
+costs nearly 26 ms here. Listing and searching do different work, so their
+times cannot be subtracted to isolate matching cost.
+
+## Reproduce
+
+From the repository root with Git, tar, Python 3, Go, Clang and ripgrep
+on PATH, run the [driver](krg.py) against a trusted commit.
+
+```sh
+python3 bench/apps/krg.py --rev dc3579a --runs 20 > krg-results.json
+```
+
+Omitting `--rev` builds and searches HEAD. The driver extracts a temporary
+Git archive, builds the reference compiler and compiles `krg` in release
+mode. It creates an empty Git marker for ignore discovery. Local edits,
+untracked files and build products stay outside the measured tree.
+The small log uses the [existing application fixture](run.py) of 100,000
+rows (3,188,805 bytes). The large log extends it to 1,600,000 rows
+(51,620,890 bytes). Every 113th row contains `timeout`.
+
+The recorded run used an Apple M4 Pro on macOS arm64, Clang 23.1.8 and
+Homebrew ripgrep. Each program got two warmups and 20 measured runs per
+case. Rounds interleaved workloads and alternated which program ran first
+within each pair. Timings include process startup and capture of stdout
+through a pipe. The driver compares stdout and exit status after timing
+every run, sorting recursive results by whole line to allow for worker
+order. It accepts status 1 for the absent literal. All 528 invocations
+passed. Count cases check counts only.
+
+These are warm-cache CLI measurements on a working machine. Startup
+can dominate short runs. Small differences may reflect host load. The
+results describe these builds and inputs only.
