@@ -32,6 +32,7 @@ struct LspDoc nocopy {
 
 struct LspSession nocopy {
     running: bool; shutdown: bool; literal: bool; utf8: bool; seq: usize
+    nav: LspNavigation
     docs: Vec[LspDoc]; published: Vec[LspUpdate]
 }
 
@@ -49,7 +50,7 @@ func lsp_command(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
     library_dir := io.join(home.as_view(), "std")
     cfg.std = str.String.from(library_dir.as_view())
     server := LspSession { running: false, shutdown: false, literal: false, utf8: false, seq: 0usize,
-        docs: Vec[LspDoc].new(), published: Vec[LspUpdate].new() }
+        nav: lsp_empty_navigation(), docs: Vec[LspDoc].new(), published: Vec[LspUpdate].new() }
     reader := lsp_reader()
     while true {
         match reader.frame() {
@@ -169,12 +170,12 @@ impl LspSession {
             if !self.running || self.shutdown { return Ok(false) }
             if self.notify(method.as_view(), params)? { self.refresh(cfg)? }
         } else {
-            self.request(id.as_view(), method.as_view(), params)?
+            self.request(id.as_view(), method.as_view(), params, cfg)?
         }
         return Ok(false)
     }
 
-    func request(edit self, id: view[]u8, method: view[]u8, params: own json.Value) -> Result[(), io.IoErr] {
+    func request(edit self, id: view[]u8, method: view[]u8, params: own json.Value, cfg: view[Driver]) -> Result[(), io.IoErr] {
         if self.shutdown { return lsp_error(id, -32600i64, "the server is shut down") }
         if str.equal(method, "initialize") {
             if self.running { return lsp_error(id, -32600i64, "the server is already initialized") }
@@ -185,6 +186,7 @@ impl LspSession {
             o := str.String.from("{\"capabilities\":{\"positionEncoding\":")
             if utf8 { o.push_str("\"utf-8\"") } else { o.push_str("\"utf-16\"") }
             o.push_str(",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"documentFormattingProvider\":true,\"documentSymbolProvider\":true")
+            o.push_str(",\"definitionProvider\":true,\"referencesProvider\":true,\"hoverProvider\":true")
             if self.literal {
                 o.push_str(",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}")
             } else { o.push_str(",\"codeActionProvider\":true") }
@@ -198,6 +200,6 @@ impl LspSession {
             self.shutdown = true
             return lsp_result(id, "null")
         }
-        return self.document_request(id, method, params)
+        return self.document_request(id, method, params, cfg)
     }
 }

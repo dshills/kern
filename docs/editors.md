@@ -16,8 +16,16 @@ fixes, formats documents and shows nested symbols. It accepts full and
 ranged edits and negotiates UTF-8 or UTF-16 positions. It revisits open
 programs synchronously and keeps the last successful checks of up to four
 recent entries. Ordinary body edits can reuse unchanged function checks.
-Use the Go server for hover, navigation, rename, completion, signature help
-and its per-module cache.
+
+Go to definition and find references follow declarations across the
+loaded program, including imports, fields and methods. They skip embedded
+library targets. Hover over a local to see its type and, after a clean
+check, where it is borrowed, consumed or dropped. While a function has an
+unresolved name, hover can still show types in other functions. Member
+navigation and ownership details require a clean check.
+
+Use the Go server for rename, completion, signature help and its
+per-module cache.
 
 ## What the Go server provides
 

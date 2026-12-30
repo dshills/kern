@@ -138,6 +138,7 @@ struct Typing nocopy {
     offset: usize
     has_budgets: bool
     test_budgets: bool
+    std_files: usize; std_calls: usize; std_instances: usize
     std_bodies: usize
     signatures: usize
     calls: usize
@@ -155,7 +156,7 @@ func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> 
         second: Vec[SecondBinding].new(), members: Vec[MemberType].new(), receiver: 0usize,
         arena: Vec[Ty].new(), labels: Vec[str.String].new(), prefixes: Vec[str.String].new(), symbols: Vec[SymbolType].new(), offsets: Vec[usize].new(),
         ids: Vec[usize].new(), call_modes: Vec[CallMode].new(), facts: Vec[usize].new(), offset: 0usize,
-        has_budgets: false, test_budgets: false, std_bodies: 0usize, signatures: 0usize, calls: 0usize, instances: 0usize, pending: Vec[usize].new(), deferred: 0usize
+        has_budgets: false, test_budgets: false, std_files: 0usize, std_calls: 0usize, std_instances: 0usize, std_bodies: 0usize, signatures: 0usize, calls: 0usize, instances: 0usize, pending: Vec[usize].new(), deferred: 0usize
     }
     if g.files.len() != 0usize && g.files.get(0usize).standard {
         c.core = spawn_types(idx)
@@ -311,8 +312,9 @@ func check_with_units(g: view[Graph], idx: view[Index], show: bool, emit: usize,
     check_program(g, idx, show, emit, report, tests, filter, errors, split, units, gate)
 }
 
-func check_program(g: view[Graph], idx: view[Index], show: bool, emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline]) {
-    c := new_typing(g, idx, errors)
+// Editor queries need the same type and ownership facts without
+// emitting code, checking budgets or building a test inventory.
+func check_semantics(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, emit: usize, report: edit[str.String], errors: edit[Diagnostics]) {
     i := 0usize
     for f in g.files.as_view() {
         c.offset = c.offsets.as_view()[i]
@@ -332,9 +334,6 @@ func check_program(g: view[Graph], idx: view[Index], show: bool, emit: usize, re
     if errors.len() != 0usize { return }
     // Preserve the project call counts and keep library work visible.
     // Standard files can be interleaved with project files in load order.
-    std_files := 0usize
-    std_calls := 0usize
-    std_instances := 0usize
     i = 0usize
     for f in g.files.as_view() {
         c.offset = c.offsets.as_view()[i]
@@ -352,9 +351,9 @@ func check_program(g: view[Graph], idx: view[Index], show: bool, emit: usize, re
             }
         }
         if f.standard {
-            std_files = std_files + 1usize
-            std_calls = std_calls + (c.calls - calls)
-            std_instances = std_instances + (c.instances - instances)
+            c.std_files = c.std_files + 1usize
+            c.std_calls = c.std_calls + (c.calls - calls)
+            c.std_instances = c.std_instances + (c.instances - instances)
         }
         if show { c.dump_types(f, first_cap, report) }
         i = i + 1usize
@@ -368,6 +367,15 @@ func check_program(g: view[Graph], idx: view[Index], show: bool, emit: usize, re
         c.check_ownership(f, f.ast.declarations(), errors)
         i = i + 1usize
     }
+}
+
+func check_program(g: view[Graph], idx: view[Index], show: bool, emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline]) {
+    c := new_typing(g, idx, errors)
+    check_typed_program(g, idx, c, show, emit, report, tests, filter, errors, split, units, gate)
+}
+
+func check_typed_program(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline]) {
+    check_semantics(g, idx, c, show, emit, report, errors)
     if errors.len() != 0usize { return }
     if emit == CHECK_ONLY || emit == EMIT_TESTS {
         discover_tests(g, emit == CHECK_ONLY, tests, filter, errors)
@@ -415,23 +423,23 @@ func check_program(g: view[Graph], idx: view[Index], show: bool, emit: usize, re
         }
         return
     }
-    if std_files != 0usize {
+    if c.std_files != 0usize {
         report.push_str("std_files=")
-        report.push_u64(u64(std_files))
+        report.push_u64(u64(c.std_files))
         report.push_str(" std_bodies=")
         report.push_u64(u64(c.std_bodies))
         report.push_str(" std_calls=")
-        report.push_u64(u64(std_calls))
+        report.push_u64(u64(c.std_calls))
         report.push_str(" std_generic_calls=")
-        report.push_u64(u64(std_instances))
+        report.push_u64(u64(c.std_instances))
         report.push(10u8)
     }
     report.push_str("signatures=")
     report.push_u64(u64(c.signatures))
     report.push_str(" calls=")
-    report.push_u64(u64(c.calls - std_calls))
+    report.push_u64(u64(c.calls - c.std_calls))
     report.push_str(" generic_calls=")
-    report.push_u64(u64(c.instances - std_instances))
+    report.push_u64(u64(c.instances - c.std_instances))
     report.push_str(" deferred=")
     report.push_u64(u64(c.deferred))
     report.push(10u8)

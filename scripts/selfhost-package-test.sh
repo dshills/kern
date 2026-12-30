@@ -69,11 +69,14 @@ bin/kern dev --help | cmp - "$tmp/help"
     (
         send_frame '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
         send_frame '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///kern-unsaved-example/app.kern","version":1,"languageId":"kern","text":"module app\nfunc f() -> i32 { return missing }\n"}}}'
+        send_frame '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///kern-unsaved-example/app.kern","version":2},"contentChanges":[{"text":"module app\nfunc f() -> i32 { x := 1i32; return x }\n"}]}}'
+        send_frame '{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///kern-unsaved-example/app.kern"},"position":{"line":1,"character":36}}}'
         send_frame '{"jsonrpc":"2.0","id":2,"method":"shutdown"}'
         send_frame '{"jsonrpc":"2.0","method":"exit"}'
     ) | kern lsp > "$tmp/editor"
     grep -Fq '"documentFormattingProvider":true' "$tmp/editor"
     grep -Fq '"code":"NAME_UNRESOLVED"' "$tmp/editor"
+    grep -Fq '"id":3,"result":{"uri":"file:///kern-unsaved-example/app.kern","range":{"start":{"line":1,"character":18},"end":{"line":1,"character":19}}}' "$tmp/editor"
     grep -Fq '"id":2,"result":null' "$tmp/editor"
 )
 starter=cmd/kern/guide/starter/app_test.kern

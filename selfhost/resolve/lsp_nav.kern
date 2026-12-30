@@ -1,0 +1,239 @@
+// Index source tokens by declaration identity. The two loop variables
+// share a syntax node, so the node alone is not a sufficient key.
+module resolve
+import "std/io"
+import "std/json"
+import "std/str"
+import "syntax"
+
+struct LspName { file: usize; start: usize; end: usize; target: Ref; second: bool; decl: bool }
+struct LspAnalysis nocopy { idx: Index; types: Typing; names: Vec[LspName]; valid: bool }
+struct LspNavigation nocopy { last: LspBaseline; analysis: Option[LspAnalysis] }
+
+func lsp_empty_navigation() -> LspNavigation {
+    return LspNavigation { last: lsp_cold(), analysis: None }
+}
+
+func lsp_navigation(method: view[]u8) -> bool {
+    return str.equal(method, "textDocument/definition") || str.equal(method, "textDocument/references") || str.equal(method, "textDocument/hover")
+}
+
+func lsp_record_name(g: view[Graph], site: Ref, d: Decl, decl: bool, names: edit[Vec[LspName]]) {
+    if g.files.get(site.file).standard { return }
+    if d.kind == syntax.N_VARIANT || d.kind == syntax.N_CAP { return }
+    with f := g.files.get(site.file) {
+        start := f.ast.name_start(site.node)
+        end := f.ast.name_end(site.node)
+        if decl && d.second { start = f.ast.second_start(site.node); end = f.ast.second_end(site.node) }
+        if end <= start || (end == start + 1usize && f.ast.source()[start] == 95u8) { return }
+        names.push(LspName { file: site.file, start: start, end: end, target: d.at, second: d.second, decl: decl })
+    }
+}
+
+// If all unresolved names are inside function bodies, exclude exactly
+// those bodies. Never run lowering on this incomplete set of facts.
+func lsp_isolate_errors(g: edit[Graph], errors: view[Diagnostics]) -> bool {
+    isolated := 0usize
+    for i in 0usize..g.files.len() {
+        with f := g.files.at(i) {
+            if f.standard { continue }
+            spans := Vec[DevBody].new()
+            if !f.spans(f.ast.declarations(), 0usize, true, spans) { return false }
+            for b in spans.as_view() {
+                kind := f.ast.kind(b.node)
+                if kind != syntax.N_FUNC && kind != syntax.N_DESTRUCTOR { continue }
+                skip := false
+                for d in errors.items.as_view() {
+                    if d.code.equals("NAME_UNRESOLVED") && d.path.equals(f.path.as_view()) && b.start <= d.start && d.end <= b.end {
+                        isolated = isolated + 1usize
+                        skip = true
+                    }
+                }
+                if skip { f.partial = true } else { f.dirty.push(b.node) }
+            }
+        }
+    }
+    return isolated == errors.len()
+}
+
+func lsp_analyze(g: edit[Graph], cfg: view[Driver]) -> Option[LspAnalysis] {
+    errors := new_diagnostics()
+    idx := resolve_graph(g, errors)
+    complete := errors.len() == 0usize
+    if !complete && !lsp_isolate_errors(g, errors) { return None }
+    findings := new_diagnostics()
+    c := new_typing(g, idx, findings)
+    report := str.String.new()
+    if complete {
+        tests := Vec[TestSpec].new()
+        units := Vec[str.String].new()
+        gate := new_gate_baseline()
+        check_typed_program(g, idx, c, false, CHECK_ONLY, report, tests, cfg.filter, findings, false, units, gate)
+    } else {
+        check_semantics(g, idx, c, false, 0usize, report, findings)
+    }
+    names := Vec[LspName].new()
+    for d in idx.decls.as_view() { lsp_record_name(g, d.at, d, true, names) }
+    for b in idx.bindings.as_view() {
+        lsp_record_name(g, b.use_site, idx.decls.as_view()[b.id - 1usize], false, names)
+    }
+    valid := complete && findings.len() == 0usize && c.deferred == 0usize
+    if valid { lsp_member_names(g, idx, c, names) }
+    return Some(LspAnalysis { idx: idx, types: c, names: names, valid: valid })
+}
+
+func lsp_hit(g: view[Graph], names: view[]LspName, file: usize, offset: usize, hover: bool) -> LspName {
+    best := zero[LspName]()
+    for n in names {
+        if file != n.file { continue }
+        site := n
+        if hover && n.decl {
+            // Ownership uses the complete declaration span. Prefer a
+            // narrower use in its initializer over the declaration.
+            with f := g.files.get(file) {
+                k := f.ast.kind(n.target.node)
+                if k == syntax.N_PARAM || k == syntax.N_VAR || k == syntax.N_SHORT || k == syntax.N_CAPREF {
+                    site.start = f.ast.start(n.target.node)
+                    site.end = f.ast.end(n.target.node)
+                }
+            }
+        }
+        if offset < site.start || offset > site.end || site.end <= site.start { continue }
+        size := site.end - site.start
+        width := best.end - best.start
+        if best.end == 0usize || size < width || (size == width && !site.decl && best.decl) { best = site }
+    }
+    return best
+}
+
+func lsp_matches(n: LspName, hit: LspName) -> bool {
+    return n.target.file == hit.target.file && n.target.node == hit.target.node && n.second == hit.second
+}
+
+impl LspSession {
+    func locations(view self, g: view[Graph], names: view[]LspName, hit: LspName, refs: bool, include: bool, o: edit[str.String]) {
+        // Standard library names still have useful hover signatures.
+        with f := g.files.get(hit.target.file) {
+            if f.standard || f.ast.kind(hit.target.node) == syntax.N_TP { return }
+        }
+        // Assign a rank by path, then reuse the editor's stable byte-span
+        // sort. Load order depends on the file that initiated the request.
+        files := Vec[usize].new()
+        for i in 0usize..g.files.len() {
+            if g.files.get(i).standard { continue }
+            j := files.len()
+            files.push(i)
+            while j > 0usize && bytes_before(g.files.get(i).path.as_view(), g.files.get(files.as_view()[j - 1usize]).path.as_view()) {
+                swap_at(files.as_edit(), j, j - 1usize)
+                j = j - 1usize
+            }
+        }
+        rank := Vec[usize].new()
+        rank.resize(g.files.len(), 0usize)
+        for i in 0usize..files.len() { with r := rank.at(files.as_view()[i]) { r = i } }
+        spans := Vec[Piece].new()
+        for n in names {
+            if !lsp_matches(n, hit) || (!refs && !n.decl) || (refs && n.decl && !include) { continue }
+            spans.push(Piece { file: rank.as_view()[n.file], start: n.start, end: n.end, op: 0usize })
+            if !refs { break }
+        }
+        if !refs && spans.len() == 0usize { return }
+        scratch := Vec[Piece].new()
+        scratch.resize(spans.len(), zero[Piece]())
+        sort_pieces(spans.as_edit(), scratch.as_edit())
+        if refs { o.push(91u8) }
+        i := 0usize
+        while i < spans.len() {
+            group := spans.as_view()[i].file
+            with f := g.files.get(files.as_view()[group]) {
+                uri := str.String.new()
+                doc := self.holder(f.path.as_view())
+                if doc == self.docs.len() { uri = lsp_uri(f.path.as_view()) } else { uri.push_str(self.docs.get(doc).uri.as_view()) }
+                lines := lsp_lines(f.ast.source(), self.utf8)
+                while i < spans.len() && spans.as_view()[i].file == group {
+                    span := spans.as_view()[i]
+                    if i != 0usize { o.push(44u8) }
+                    o.push_str("{\"uri\":")
+                    json.write_string(uri.as_view(), o)
+                    o.push_str(",\"range\":")
+                    lines.range_json(f.ast.source(), span.start, span.end, o)
+                    o.push(125u8)
+                    i = i + 1usize
+                    while i < spans.len() && spans.as_view()[i].file == group && spans.as_view()[i].start == span.start { i = i + 1usize }
+                }
+            }
+        }
+        if refs { o.push(93u8) }
+    }
+
+    func lookup_name(view self, path: view[]u8, cfg: view[Driver], pos: LspPosition, hover: bool, refs: bool, include: bool, cache: edit[LspNavigation], o: edit[str.String]) {
+        g := new_graph()
+        g.prior = take(cache.last.trees)
+        errors := new_diagnostics()
+        config := str.String.new()
+        self.load_program(path, cfg, g, config, errors)
+        if errors.len() != 0usize || g.files.len() == 0usize { cache.analysis = None; return }
+        // Revalidate imports and overlays even when the requesting buffer
+        // did not change. All offsets and type IDs belong to this graph.
+        if g.reused != g.files.len() || g.prior.len() != g.files.len() || !cache.last.config.equals(config.as_view()) {
+            cache.analysis = None
+        }
+        fresh := false
+        match cache.analysis { None => fresh = true; Some(previous) => {} }
+        if fresh { cache.analysis = lsp_analyze(g, cfg) }
+        match replace(cache.analysis, None) {
+            None => return
+            Some(a) => {
+                hit := zero[LspName]()
+                for i in 0usize..g.files.len() {
+                    if g.files.get(i).path.equals(path) {
+                        hit = lsp_hit(g, a.names.as_view(), i, lsp_offset(g.files.get(i).ast.source(), pos, self.utf8), hover)
+                        break
+                    }
+                }
+                lowered := false
+                if hit.end != 0usize {
+                    if hover {
+                        lowered = lsp_hover(g, a.idx, a.types, hit, a.valid, self.utf8, o)
+                    } else {
+                        self.locations(g, a.names.as_view(), hit, refs, include, o)
+                    }
+                }
+                // Ownership lowering can mutate the type arena.
+                if !lowered && a.valid { cache.analysis = Some(a) } else { drop(a) }
+            }
+        }
+        cache.last.trees = checked_units(g)
+        cache.last.config = config
+    }
+
+    func navigate(edit self, id: view[]u8, method: view[]u8, params: own json.Value, i: usize, cfg: view[Driver]) -> Result[(), io.IoErr] {
+        refs := str.equal(method, "textDocument/references")
+        hover := str.equal(method, "textDocument/hover")
+        include := false
+        if refs {
+            context := lsp_field(params, "context")
+            if !lsp_options(context) { return lsp_error(id, -32602i64, "invalid reference context") }
+            match lsp_field(context, "includeDeclaration") {
+                Null => {}
+                Bool(b) => include = b
+                _ => return lsp_error(id, -32602i64, "invalid includeDeclaration")
+            }
+        }
+        result := str.String.new()
+        match lsp_read_position(lsp_field(params, "position")) {
+            None => return lsp_error(id, -32602i64, "invalid position")
+            Some(pos) => {
+                if i < self.docs.len() && str.ends_with(self.docs.get(i).path.as_view(), ".kern") {
+                    path := str.String.from(self.docs.get(i).path.as_view())
+                    cache := replace(self.nav, lsp_empty_navigation())
+                    self.lookup_name(path.as_view(), cfg, pos, hover, refs, include, cache, result)
+                    self.nav = cache
+                }
+            }
+        }
+        if result.len() != 0usize { return lsp_result(id, result.as_view()) }
+        if refs { return lsp_result(id, "[]") }
+        return lsp_result(id, "null")
+    }
+}

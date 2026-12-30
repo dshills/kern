@@ -1,0 +1,99 @@
+// Lexical resolution leaves value selections to the type checker. Keep
+// method and field identities separate even when their spellings coincide.
+module resolve
+import "syntax"
+import "std/str"
+
+func lsp_member_names(g: view[Graph], idx: view[Index], c: view[Typing], names: edit[Vec[LspName]]) {
+    for file in 0usize..g.files.len() {
+        if g.files.get(file).standard { continue }
+        c.lsp_members_in(g, idx, file, g.files.get(file), g.files.get(file).ast.declarations(), 0usize, 0usize, names)
+    }
+}
+
+// Struct fields and interface methods live directly on the declaration.
+// Search only that owner's list, even for a specialized generic receiver.
+func lsp_owner_member(g: view[Graph], idx: view[Index], key: usize, name: view[]u8) -> Ref {
+    owner := idx.decls.as_view()[key - 1usize].at
+    with f := g.files.get(owner.file) {
+        list := f.ast.child(owner.node, 1usize)
+        for i in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            if str.equal(f.ast.spelling(n), name) { return Ref { file: owner.file, node: n } }
+        }
+    }
+    return zero[Ref]()
+}
+
+impl Typing {
+    // Method scopes are absolute slots in the concatenated file trees.
+    func lsp_method_ref(view self, scope: usize) -> Ref {
+        lo := 0usize
+        hi := self.offsets.len()
+        while lo + 1usize < hi {
+            mid := lo + (hi - lo) / 2usize
+            if self.offsets.as_view()[mid] <= scope { lo = mid } else { hi = mid }
+        }
+        return Ref { file: lo, node: scope - self.offsets.as_view()[lo] }
+    }
+
+    func lsp_selection(view self, g: view[Graph], idx: view[Index], file: usize, f: view[Unit], n: usize, site: usize, context: usize) -> Ref {
+        offset := self.offsets.as_view()[file]
+        call := self.call_modes.as_view()[offset + site]
+        if call.method != 0usize { return self.lsp_method_ref(call.method) }
+        if call.variant || call.spawn { return zero[Ref]() }
+        if self.shape(call.owner).tag == PARAM {
+            // As in bound_method, use the first applicable bound in
+            // this method's scope. Specializations share that interface.
+            for b in self.bounds.as_view() {
+                if b.variable != call.owner || b.iface == 0usize || (b.scope != 0usize && b.scope != context) { continue }
+                target := lsp_owner_member(g, idx, b.iface, f.ast.spelling(n))
+                if target.node != 0usize { return target }
+            }
+        } else {
+            // A call can also invoke a function stored in a field.
+            base := f.ast.child(n, 0usize)
+            owner := self.shape(self.value(self.facts.as_view()[offset + base]))
+            if owner.tag == NAMED && self.symbols.as_view()[owner.key].kind == syntax.N_STRUCT {
+                return lsp_owner_member(g, idx, owner.key, f.ast.spelling(n))
+            }
+        }
+        return zero[Ref]()
+    }
+
+    func lsp_members_in(view self, g: view[Graph], idx: view[Index], file: usize, f: view[Unit], n: usize, parent: usize, context: usize, names: edit[Vec[LspName]]) {
+        if n == 0usize { return }
+        slot := self.offsets.as_view()[file] + n
+        k := f.ast.kind(n)
+        scope := context
+        if k == syntax.N_FUNC || k == syntax.N_DESTRUCTOR { scope = slot }
+        if k == syntax.N_STRUCT || k == syntax.N_IMPL || k == syntax.N_INTERFACE || k == syntax.N_STRUCTLIT {
+            list := f.ast.child(n, 1usize)
+            if k == syntax.N_IMPL { list = f.ast.child(n, 3usize) }
+            decl := k != syntax.N_STRUCTLIT
+            for i in 0usize..f.ast.child_count(list) {
+                part := f.ast.child(list, i)
+                target := Ref { file: file, node: part }
+                if !decl {
+                    owner := self.shape(self.value(self.facts.as_view()[slot]))
+                    if owner.tag != NAMED { continue }
+                    target = lsp_owner_member(g, idx, owner.key, f.ast.spelling(part))
+                    if target.node == 0usize || g.files.get(target.file).standard { continue }
+                }
+                names.push(LspName { file: file, start: f.ast.name_start(part), end: f.ast.name_end(part), target: target, second: false, decl: decl })
+            }
+        } else if k == syntax.N_FIELDX && self.ids.as_view()[slot] == 0usize {
+            // Calls store selection on the call, static function
+            // values on the selection itself. Imports are in Index.
+            site := n
+            if f.ast.kind(parent) == syntax.N_CALL && f.ast.child(parent, 0usize) == n { site = parent }
+            target := self.lsp_selection(g, idx, file, f, n, site, scope)
+            if target.node != 0usize && !g.files.get(target.file).standard {
+                names.push(LspName { file: file, start: f.ast.name_start(n), end: f.ast.name_end(n), target: target, second: false, decl: false })
+            }
+        }
+        for i in 0usize..f.ast.child_count(n) {
+            self.lsp_members_in(g, idx, file, f, f.ast.child(n, i), n, scope, names)
+        }
+    }
+}

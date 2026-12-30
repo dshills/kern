@@ -143,16 +143,18 @@ impl LspSession {
         return Ok(true)
     }
 
-    func document_request(view self, id: view[]u8, method: view[]u8, params: own json.Value) -> Result[(), io.IoErr] {
+    func document_request(edit self, id: view[]u8, method: view[]u8, params: own json.Value, cfg: view[Driver]) -> Result[(), io.IoErr] {
         format := str.equal(method, "textDocument/formatting")
         symbols := str.equal(method, "textDocument/documentSymbol")
         action := str.equal(method, "textDocument/codeAction")
-        if !format && !symbols && !action { return lsp_error(id, -32601i64, "method not found") }
+        nav := lsp_navigation(method)
+        if !format && !symbols && !action && !nav { return lsp_error(id, -32601i64, "method not found") }
         if !lsp_options(params) { return lsp_error(id, -32602i64, "invalid document request") }
         doc := lsp_field(params, "textDocument")
         if !lsp_options(doc) { return lsp_error(id, -32602i64, "invalid textDocument") }
         uri := lsp_string(lsp_field(doc, "uri"))
         i := self.document(uri.as_view())
+        if nav { return self.navigate(id, method, params, i, cfg) }
         if action { return self.actions(id, params, i) }
         if i == self.docs.len() {
             if symbols { return lsp_result(id, "[]") }

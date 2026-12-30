@@ -121,12 +121,14 @@ in the shared guide ships with the Go CLI.
 Configure your editor's language server command with the absolute path to
 this kit's `bin/kern` and the single argument `lsp`. Keep the rest of the
 kit beside the executable. The server provides live diagnostics, compiler
-quick fixes, formatting and document symbols. It never writes your edits.
+quick fixes, formatting, document symbols, go-to-definition, references
+and hover. It never writes your edits.
 
 Try misspelling `readings` at the call to `total` in the starter project.
 The editor should flag the unresolved name before you save. Undo the
-change and the diagnostic should clear. Navigation, completion, hover,
-rename and signature help still require the Go server.
+change and the diagnostic should clear. Jump from the call to the
+definition of `total`, then hover over `readings` to inspect its type and
+ownership. Completion, rename and signature help still require the Go server.
 
 ## Rebuild
 

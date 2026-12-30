@@ -138,8 +138,20 @@ rules as `kern dev`. Changes to imports or signatures, budgets and module
 permissions can require a full check. A failed edit preserves the last
 successful baseline so a repair cannot hide errors in other changed bodies.
 
-The native server lacks the Go server's batching, per-module cache,
-panic recovery, inferred outline types, hover, navigation, rename,
+[Definitions and references](resolve/lsp_nav.kern) use declaration nodes,
+including a separate identity for each binding of a loop. The checker
+supplies [field and method targets](resolve/lsp_members.kern). Navigation
+keeps a single additional program, revalidating source contents, load
+order and manifest before reusing a typed index. It never takes types
+from a partially checked diagnostics baseline. After a name error confined
+to function bodies, unaffected bodies can still supply hover types.
+
+[Hover](resolve/lsp_hover.kern) uses the type printer and the compiler's
+ownership report. A local hover can lower the program and discards the
+mutable type arena afterward. Ownership details and member navigation
+require a clean check. Embedded library declarations have no editor
+locations. The native server lacks the Go server's batching, per-module
+cache, panic recovery, inferred outline types, rename,
 completion and signature help. The [editor guide](../docs/editors.md)
 describes how to choose a server.
 
