@@ -130,11 +130,26 @@ programs. It records the compiler's own suggestions alongside the published
 diagnostics. Applying a quick fix or formatting remains the client's choice.
 Outlines use syntax and survive a resolution error elsewhere in the program.
 
-The native server currently processes one notification at a time and
-rechecks all open programs. It lacks the Go server's batching, incremental
-cache, panic recovery, inferred outline types, hover, navigation, rename,
+The server handles one notification at a time and rediscovers all open
+programs. The four most recently edited roots can retain their last
+successful syntax trees. A matching manifest, root and complete graph
+allow a clean check to be reused. Body edits use the same eligibility
+rules as `kern dev`. Changes to imports or signatures, budgets and module
+permissions can require a full check. A failed edit preserves the last
+successful baseline so a repair cannot hide errors in other changed bodies.
+
+The native server lacks the Go server's batching, per-module cache,
+panic recovery, inferred outline types, hover, navigation, rename,
 completion and signature help. The [editor guide](../docs/editors.md)
 describes how to choose a server.
+
+Run `python3 bench/dev/selfhost_lsp.py --rounds 7` from the checkout
+root after rebuilding. The benchmark opens the compiler, introduces
+and repairs an unresolved name, then changes and restores a valid
+function body. Each sample includes publishing diagnostics and answering
+a document symbol request. It checks the file inventory, diagnostic
+codes and versions. Pass `--compiler PATH` to test an earlier native
+server against the same sources.
 
 ### Checking module permissions
 

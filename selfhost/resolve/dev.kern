@@ -234,13 +234,20 @@ impl DevSession {
             return c.reply(cfg, self.seq)
         }
         self.config = replace(c.manifest_data, str.String.new())
-        while c.graph.files.len() != 0usize { self.last.push(c.graph.files.pop()) }
-        for i in 0usize..(self.last.len() / 2usize) {
-            j := self.last.len() - i - 1usize
-            swap_at(self.last.as_edit(), i, j)
-        }
+        self.last = checked_units(c.graph)
         return c.reply(cfg, self.seq)
     }
+}
+
+// Preserve discovery order. Unit owners are moved, never cloned.
+func checked_units(g: edit[Graph]) -> Vec[Option[Unit]] {
+    trees := Vec[Option[Unit]].new()
+    while g.files.len() != 0usize { trees.push(g.files.pop()) }
+    for i in 0usize..(trees.len() / 2usize) {
+        j := trees.len() - i - 1usize
+        swap_at(trees.as_edit(), i, j)
+    }
+    return trees
 }
 
 func restore_prior(g: edit[Graph]) {

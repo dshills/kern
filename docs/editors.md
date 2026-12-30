@@ -13,9 +13,11 @@ or `dist/bootstrap/kern-self` in a checkout. Pass `lsp` as its only argument.
 
 The native server checks unsaved files and imports, offers compiler quick
 fixes, formats documents and shows nested symbols. It accepts full and
-ranged edits and negotiates UTF-8 or UTF-16 positions. It rechecks open
-programs synchronously. Use the Go server for hover, navigation, rename,
-completion, signature help and incremental module checks.
+ranged edits and negotiates UTF-8 or UTF-16 positions. It revisits open
+programs synchronously and keeps the last successful checks of up to four
+recent entries. Ordinary body edits can reuse unchanged function checks.
+Use the Go server for hover, navigation, rename, completion, signature help
+and its per-module cache.
 
 ## What the Go server provides
 

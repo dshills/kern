@@ -136,7 +136,9 @@ impl LspSession {
         }
         self.seq = self.seq + 1usize
         path := lsp_path(uri.as_view())
-        next := LspDoc { path: path, uri: uri, version: version, text: text, seq: self.seq }
+        last := lsp_cold()
+        if i < self.docs.len() { last = replace(self.docs.at(i).last, lsp_cold()) }
+        next := LspDoc { last: last, path: path, uri: uri, version: version, text: text, seq: self.seq }
         if i == self.docs.len() { self.docs.push(next) } else { self.docs.at(i) = next }
         return Ok(true)
     }

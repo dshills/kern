@@ -19,7 +19,14 @@ func lsp_field(value: edit[json.Value], key: view[]u8) -> json.Value {
     return json.Value.Null
 }
 
+struct LspBaseline nocopy { config: str.String; trees: Vec[Option[Unit]] }
+
+func lsp_cold() -> LspBaseline {
+    return LspBaseline { config: str.String.new(), trees: Vec[Option[Unit]].new() }
+}
+
 struct LspDoc nocopy {
+    last: LspBaseline
     uri: str.String; path: str.String; text: Vec[u8]; version: i64; seq: usize
 }
 

@@ -32,7 +32,7 @@ func lsp_siblings(g: view[Graph], dir: view[]u8, path: view[]u8, entries: edit[V
 }
 
 impl LspSession {
-    func load_program(view self, path: view[]u8, cfg: view[Driver], g: edit[Graph], errors: edit[Diagnostics]) {
+    func load_program(view self, path: view[]u8, cfg: view[Driver], g: edit[Graph], config: edit[str.String], errors: edit[Diagnostics]) {
         for i in 0usize..self.docs.len() {
             name := str.String.from(self.docs.get(i).path.as_view())
             if !str.ends_with(name.as_view(), ".kern") || self.holder(name.as_view()) != i { continue }
@@ -41,12 +41,14 @@ impl LspSession {
         end := base(path)
         if end > 1usize { end = end - 1usize }
         root := root_dir(path[:end], path)
+        dev_part(config, root.as_view())
         manifest_path := io.join(root.as_view(), "kern.mod")
         defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
         if regular(manifest_path.as_view()) {
             valid := false
             match io.read_file(manifest_path.as_view()) {
                 Ok(data) => {
+                    dev_part(config, data.as_view())
                     ignored := Vec[str.String].new()
                     valid = parse_manifest(data.as_view(), root.as_view(), ignored, defaults, true, true)
                 }
@@ -65,16 +67,35 @@ impl LspSession {
         g.permissions(defaults.rules, entries)
     }
 
-    func check_document(view self, path: view[]u8, cfg: view[Driver], updates: edit[Vec[LspUpdate]]) {
+    func check_document(view self, path: view[]u8, cfg: view[Driver], last: edit[LspBaseline], keep: bool, updates: edit[Vec[LspUpdate]]) {
         g := new_graph()
         errors := new_diagnostics()
-        self.load_program(path, cfg, g, errors)
-        if errors.len() == 0usize {
+        g.prior = take(last.trees)
+        config := str.String.new()
+        self.load_program(path, cfg, g, config, errors)
+        eligible := errors.len() == 0usize && g.prior.len() > 0usize && last.config.equals(config.as_view())
+        same := eligible && g.reused == g.files.len() && g.files.len() == g.prior.len()
+        if eligible && !same && g.allowed.len() == 0usize {
+            names := Vec[str.String].new()
+            initializers := Vec[str.String].new()
+            partial := g.can_recheck(names, initializers)
+        }
+        if !same && errors.len() == 0usize {
             idx := resolve_graph(g, errors)
             if errors.len() == 0usize {
                 tests := Vec[TestSpec].new()
                 report := str.String.new()
                 check_types(g, idx, false, CHECK_ONLY, report, tests, cfg.filter, errors)
+            }
+        }
+        if keep {
+            if errors.len() == 0usize {
+                last.trees = checked_units(g)
+                last.config = replace(config, str.String.new())
+            } else {
+                // A repair compares against the most recent successful check.
+                restore_prior(g)
+                last.trees = take(g.prior)
             }
         }
         prepare_diagnostics(cfg, errors)
@@ -201,7 +222,18 @@ impl LspSession {
         for i in 0usize..self.docs.len() {
             path := str.String.from(self.docs.get(i).path.as_view())
             if str.ends_with(path.as_view(), ".kern") && self.holder(path.as_view()) == i {
-                self.check_document(path.as_view(), cfg, updates)
+                // Keep at most four recent roots. Inactive projects still
+                // receive a full check and publish refreshed diagnostics.
+                seq := self.docs.get(i).seq
+                newer := 0usize
+                for other in self.docs.as_view() {
+                    if other.seq > seq && str.ends_with(other.path.as_view(), ".kern") { newer = newer + 1usize }
+                }
+                last := replace(self.docs.at(i).last, lsp_cold())
+                self.check_document(path.as_view(), cfg, last, newer < 4usize, updates)
+                self.docs.at(i).last = last
+            } else {
+                self.docs.at(i).last = lsp_cold()
             }
         }
         now := Vec[str.String].new()
