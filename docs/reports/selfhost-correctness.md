@@ -16,6 +16,8 @@ accepted it. Agreement alone would have missed the bug.
 | --- | --- | --- |
 | Machine requests | A valid manifest could hide a type error. Kern ignored a piped request and checked the default entry instead. | Use the requested files and schema for checks and effect reports. Check the file list, diagnostic location and repair preview with a different manifest entry. |
 | Diagnostic recovery | A previous type error caused a false place error for a valid borrow and suppressed later checks. | [Verify four independent diagnostics](../../tests/selfhost_recovery_test.go) and their exact spans across a return, match arm, field initializer and fence. |
+| Array literals | An untyped `[]` surfaced as an internal error. Kern inferred later elements from a rejected sequence. Go reported some length and element errors twice. | [Check typed and inferred arrays](../../tests/selfhost_recovery_test.go), including nested lengths, unusable elements and an independent call error. |
+| Match bindings | Kern omitted the write that made a Copy binding borrow its subject and could miss an overwrite of a borrowed thread-local. Go rejected a valid edit, then lost the global root of the payload during lowering. | [Check the first write and run both native compilers and the interpreter](../../tests/selfhost_match_edit_test.go). Require `42\|43` after editing one field and writing its sibling. [Reject malformed IR](../../compiler/ir/validate_state_test.go) before emitting LLVM. |
 | Ownership recovery | Go reported a failed `drop` twice and could report an extra conflict at the join. Kern stopped before checking the sibling arm. | [Compare both drivers with explicit expectations](../../tests/selfhost_flow_test.go) in debug and release. Keep separate failures in sibling arms and other bindings visible. Check that a fresh initialization allows a later move error to be reported. |
 | Control-flow joins | Kern stopped at the first inconsistent loop binding. Go could repeat a conditional move on a later read. After a failed read of an output, swapping the branches could change whether Go reported a missing field. | Check each inconsistent binding once, retain independent diagnostics in stable order and track output writes through recovery. [Test both branch orders](../../tests/selfhost_flow_test.go) and [repair a partial output in a live session](../../tests/selfhost_output_test.go). |
 | Place permissions | `take` and `replace` skipped checks on projections returned by calls. | A view from `get` stays read-only, including a field reached through it. A writable `at` projection works. A literal cannot be a target. |
@@ -89,8 +91,8 @@ accepted it. Agreement alone would have missed the bug.
 - In the original 160 single-file rejection cases, the Kern type pass
   accepted 21. After the fixes, 159 report the expected code. The remaining
   program requires an IR bounds-check count and is rejected by debug `check`.
-- Including multi-file projects, both prelude modes match Go's first
-  diagnostic and range on all 164 front-end rejection fixtures. Both
+- Including multi-file projects, both prelude modes match Go's ordered
+  diagnostic codes and ranges on all 164 front-end rejection fixtures. Both
   emitters leave stdout empty on those 164 fixtures.
   All 515 hosted acceptance fixtures type-check with no deferred
   expressions. The hosted comparison checks Wasm-only rejections as
@@ -170,8 +172,8 @@ accepted it. Agreement alone would have missed the bug.
   using the Go reference types. They cover paths with quotes and newlines,
   sorted diagnostics, empty suites, invalid flags and signatures, all 13
   trap kinds, release skips, failing assertions and tests after a failure.
-  In each mode the first diagnostic's suggested edit matched Go on
-  every rejection, including nine with edits. A separate set of 29 cases
+  In each mode the full list of suggested edits matched Go on every
+  rejection, including nine with edits. A separate set of 29 cases
   covers file names containing quotes and newlines, UTF-8 identifiers,
   numeric limits, scope, atomic orderings and error propagation. The
   [tests](../../tests/selfhost_json_test.go) apply suggested edits to
@@ -262,8 +264,10 @@ accepted it. Agreement alone would have missed the bug.
   lists matched for 515 accepted fixtures in debug and 516 in release.
 - Each host also sent 1,360 JSON requests to each command-line compiler,
   covering 680 fixtures in debug and release and rotating through schemas
-  0.2 to 0.6. Both agreed on status, accepted file lists and the first
-  rejection's code, severity, rule, file, byte span and suggested edit.
+  0.2 to 0.6. Both agreed on status, accepted file lists and every
+  diagnostic except for message wording. The corpus has one finding per
+  rejection. A separate two-error request checks that the second finding
+  retains its related write location with a UTF-8 binding in every schema.
   The [request tests](../../tests/selfhost_request_test.go) check versioned
   diagnostic and effect fields, then pass a fix from `check` through
   `apply-structured-edit` and check the saved repair. A terminal with no

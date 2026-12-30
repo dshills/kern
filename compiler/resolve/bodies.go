@@ -437,7 +437,7 @@ func (c *fnCtx) match(sc *scope, s *ast.Match) {
 			edit = sym.Conv == ast.ConvEdit
 		} else if sym != nil && sym.Kind == SymParam && sym.Conv == ast.ConvEdit {
 			edit = true
-		} else if sym != nil && (sym.Kind == SymLocal || sym.Conv == ast.ConvOwn || sym.Conv == ast.ConvOut) {
+		} else if sym != nil && (sym.Kind == SymLocal || sym.Kind == SymGlobal || sym.Conv == ast.ConvOwn || sym.Conv == ast.ConvOut) {
 			edit = true
 		} else if acc := c.projectionBase(s.Subject); sym == nil && acc != nil {
 			// a part of what an accessor returned (at(i).field): as

@@ -355,11 +355,26 @@ impl Typing {
         if k == syntax.N_ARRAYLIT {
             elem := 0usize
             if self.shape(want).tag == ARRAY { elem = self.shape(want).a }
+            count := f.ast.child_count(a)
+            if count == 0usize && elem == 0usize {
+                f.error(n, "TYPE_INFER_FAILED", "empty array literal needs an expected type", errors)
+                return 0usize
+            }
             i := 0usize
-            while i < f.ast.child_count(a) {
+            while i < count {
                 item := self.expect_expr(f, f.ast.child(a, i), elem, errors)
                 if self.shape(self.value(item)).tag == SLICE {
                     f.error(f.ast.child(a, i), "ACC_ESCAPE_STORE", "an array cannot store a sequence access", errors)
+                    // The element type is unusable. Check the rest without
+                    // it so unrelated errors still surface.
+                    for j in (i + 1usize)..count {
+                        rest := self.expr(f, f.ast.child(a, j), 0usize, errors)
+                    }
+                    // Keep a declared element type for the outer check.
+                    // A wrong length remains an independent mismatch.
+                    recovery := 0usize
+                    if self.shape(want).tag == ARRAY { recovery = self.shape(want).a }
+                    return self.intern(ARRAY, count, recovery, 0usize)
                 }
                 if elem == 0usize { elem = self.value(item) }
                 i = i + 1usize

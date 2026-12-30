@@ -154,7 +154,12 @@ impl Typing {
         }
         if f.ast.child_count(args) != self.count(sig.a) {
             f.error(n, "CALL_ARITY", "wrong number of arguments", errors)
-            return 0usize
+            // A known result still constrains its siblings, for example
+            // the other elements of an inferred array literal.
+            for v in subst.as_view() {
+                if v.actual == 0usize { return 0usize }
+            }
+            return self.substitute(sig.b, subst)
         }
         pending := false
         check_borrows := false

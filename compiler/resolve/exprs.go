@@ -873,10 +873,14 @@ func (c *fnCtx) binary(sc *scope, x *ast.Binary, want Type) Type {
 // the wanted element type); an empty literal needs a wanted array type.
 func (c *fnCtx) arrayLit(sc *scope, x *ast.ArrayLit, want Type) Type {
 	var elem Type
+	size := len(x.Elems)
 	if wa, ok := valueOf(want).(*Array); ok && want != nil {
 		elem = wa.Elem
-		if wa.Len != len(x.Elems) {
-			c.errorf("TYPE_MISMATCH", x.Pos, "array literal has %d elements, expected %d", len(x.Elems), wa.Len)
+		if wa.Len != size {
+			c.errorf("TYPE_MISMATCH", x.Pos, "array literal has %d elements, expected %d", size, wa.Len)
+			// Keep checking the elements, but avoid reporting the length
+			// again when the caller checks the literal's type.
+			size = wa.Len
 		}
 	}
 	if len(x.Elems) == 0 {
@@ -884,7 +888,7 @@ func (c *fnCtx) arrayLit(sc *scope, x *ast.ArrayLit, want Type) Type {
 			c.errorf("TYPE_INFER_FAILED", x.Pos, "empty array literal needs an expected type")
 			return &Bad{}
 		}
-		return &Array{Elem: elem, Len: 0}
+		return &Array{Elem: elem, Len: size}
 	}
 	for i, e := range x.Elems {
 		t := valueOf(c.exprExpect(sc, e, elem))
@@ -895,15 +899,13 @@ func (c *fnCtx) arrayLit(sc *scope, x *ast.ArrayLit, want Type) Type {
 			for _, rest := range x.Elems[i+1:] {
 				c.expr(sc, rest, nil)
 			}
-			return &Array{Elem: &Bad{}, Len: len(x.Elems)}
+			return &Array{Elem: &Bad{}, Len: size}
 		}
 		if elem == nil {
 			elem = t
-		} else if i > 0 && !Identical(t, elem) {
-			c.errorf("TYPE_MISMATCH", e.Span(), "array element %d has type %s, expected %s", i, typeString(t), typeString(elem))
 		}
 	}
-	return &Array{Elem: elem, Len: len(x.Elems)}
+	return &Array{Elem: elem, Len: size}
 }
 
 func (c *fnCtx) structLit(sc *scope, x *ast.StructLit) Type {

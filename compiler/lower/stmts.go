@@ -309,8 +309,8 @@ func (fl *fnLower) match(s *ast.Match) {
 		if vd != nil {
 			fts := resolve.VariantFieldTypes(n, vd)
 			for i := range vd.Fields {
-				path := append(append([]ir.PathElem{}, subj.Path...), ir.PathElem{Kind: ir.PathVariant, Tag: vd.Index, Field: i, Name: vd.Name})
-				fieldPlace := ir.Place{Local: subj.Local, Access: subj.Access, Path: path}
+				fieldPlace := subj
+				fieldPlace.Path = append(append([]ir.PathElem{}, subj.Path...), ir.PathElem{Kind: ir.PathVariant, Tag: vd.Index, Field: i, Name: vd.Name})
 				var sym *resolve.Symbol
 				if i < len(arm.BindPos) {
 					sym = fl.l.info.Decls[&arm.BindPos[i]]

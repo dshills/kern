@@ -75,7 +75,7 @@ struct SymbolType {
     derived: usize
     projection: usize
     noncopy_binding: bool
-    edited: bool
+    edit_site: usize
     convention: usize
     kind: u32
     self_type: usize

@@ -447,7 +447,8 @@ func test_later() {}
 }
 
 // Track wire-level parity independently of the inspection command's text.
-// Compare the first finding, as the two checkers can recover differently.
+// Compare the complete list, including recovery after the first finding.
+// The wording of messages is compiler-specific.
 func TestSelfhostJSONCorpus(t *testing.T) {
 	bin := frontBinary(t)
 	root, err := filepath.Abs("..")
@@ -483,12 +484,10 @@ func TestSelfhostJSONCorpus(t *testing.T) {
 					t.Fatalf("reference disagrees with fixture: %v", ds)
 				}
 				status := 0
-				var want diag.Diagnostic
 				if reject {
 					rejected[mode]++
 					status = 2
 					diag.Sort(ds)
-					want = ds[0]
 				} else {
 					accepted[mode]++
 				}
@@ -508,20 +507,22 @@ func TestSelfhostJSONCorpus(t *testing.T) {
 					}
 					continue
 				}
-				if len(r.Diagnostics) == 0 {
-					t.Fatalf("%s: no diagnostic", mode)
+				if len(r.Diagnostics) != len(ds) {
+					t.Errorf("%s: want %d findings %+v, got %d %+v", mode, len(ds), ds, len(r.Diagnostics), r.Diagnostics)
+					continue
 				}
-				got := r.Diagnostics[0]
-				if got.Code != want.Code || got.File != want.File || got.Span != want.Span || got.Rule != want.Rule || got.Severity != want.Severity {
-					t.Fatalf("%s: want %+v, got %+v", mode, want, got)
-				}
-				if !reflect.DeepEqual(got.Fix, want.Fix) {
-					t.Fatalf("%s: fix mismatch: got %s want %s", mode, fixText(got.Fix), fixText(want.Fix))
-				}
-				if got.Fix != nil {
-					fixes[mode]++
-					if h.fix != "partial" {
-						applyFix(t, pr.Files, got.Fix)
+				for i, want := range ds {
+					got := r.Diagnostics[i]
+					want.Message, got.Message = "", ""
+					if !reflect.DeepEqual(got, want) {
+						t.Errorf("%s diagnostic %d: want %+v, got %+v", mode, i, want, got)
+						continue
+					}
+					if got.Fix != nil {
+						fixes[mode]++
+						if h.fix != "partial" {
+							applyFix(t, pr.Files, got.Fix)
+						}
 					}
 				}
 			}

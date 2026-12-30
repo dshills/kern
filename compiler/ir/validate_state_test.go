@@ -6,6 +6,37 @@ import (
 	"github.com/dshills/kern/compiler/resolve"
 )
 
+func TestValidatePlaceRoots(t *testing.T) {
+	local := &Local{Type: u64Type()}
+	global := &Global{Type: u64Type()}
+	access := &Value{Type: &resolve.Access{Elem: u64Type()}}
+	for _, p := range []Place{
+		{Path: []PathElem{{Kind: PathField}, {Kind: PathVariant}}},
+		{Local: local, Access: access},
+		{Local: local, Global: global},
+		{Global: global, Access: access},
+		{Global: global, Access: access, Local: local},
+	} {
+		for _, in := range []Instr{
+			&Load{Place: p}, &Store{Place: p}, &Move{Src: p}, &Drop{Place: p},
+			&AccessBegin{Place: p}, &Len{Place: p}, &Tag{Place: p}, &Init{Place: p},
+		} {
+			m, _, b := makeFunc("m.bad")
+			b.Instrs, b.Term = []Instr{in}, &Ret{}
+			assertHasErr(t, Validate(m), "exactly one place root")
+		}
+	}
+	m, f, b := makeFunc("m.projection")
+	b.Term = &Ret{}
+	b.Instrs = []Instr{&Load{Place: Place{Global: global}, Dst: &Value{Type: global.Type}}}
+	m.Globals = []*Global{global}
+	if errs := Validate(m); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	f.Blocks = append(f.Blocks, &Block{ID: 1, Instrs: []Instr{&Load{}}, Term: &Ret{}})
+	assertHasErr(t, Validate(m), "exactly one place root")
+}
+
 func TestAccessStateAcrossBranches(t *testing.T) {
 	m, f, entry := makeFunc("m.fork")
 	x := &Local{Type: u64Type()}

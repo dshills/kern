@@ -200,11 +200,11 @@ type Provenance struct {
 // RuntimeChecked is the provenance of every check emitted by the lowering.
 var RuntimeChecked = Provenance{Label: "runtime-checked"}
 
-// Place denotes a sub-place of a local or of an access value.
+// Place projects a path from exactly one local, access value or global.
 type Place struct {
 	Local  *Local  // root local, or nil when Access or Global is set
 	Access *Value  // root access value (a projection), or nil
-	Global *Global // root thread_local global, or nil
+	Global *Global // root thread_local or aggregate constant, or nil
 	Path   []PathElem
 }
 

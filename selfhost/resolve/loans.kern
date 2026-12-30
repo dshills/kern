@@ -7,7 +7,8 @@ import "std/str"
 // later arguments run. Only reads ending before that call may overlap it.
 const FREEZE: usize = 0usize
 const CURSOR_VIEW: usize = 5usize
-struct Holding { root: usize; path: usize; write: bool; reserved: bool; cursor_view: bool }
+struct Holding { root: usize; path: usize; write: bool; reserved: bool; cursor_view: bool; binding: usize }
+struct Overlap { found: bool; binding: usize }
 
 // A two-phase edit reserves a local or a path through its fields until
 // argument evaluation ends. Ownership inspection uses the same rule.
@@ -36,25 +37,41 @@ impl Typing {
         return 0usize
     }
 
-    func overlaps_live(view self, f: view[Unit], st: view[Flow], root: usize, path: usize, write: bool, mark: usize) -> bool {
+    // Only a freeze caused entirely by edits to Copy payloads carries
+    // a binding. The diagnostic points to the edit that made it a borrow.
+    func conflict(view self, f: view[Unit], site: usize, overlap: Overlap, message: view[]u8, errors: edit[Diagnostics]) {
+        f.error(site, "ACC_CONFLICT", message, errors)
+        if overlap.binding == 0usize { return }
+        sym := self.symbols.as_view()[overlap.binding]
+        label := str.String.from("the arm writes ")
+        label.push_str(f.ast.spelling(sym.node))
+        label.push_str(" here, which makes ")
+        label.push_str(f.ast.spelling(sym.node))
+        label.push_str(" an edit of the matched place")
+        with d := errors.items.at(errors.len() - 1usize) {
+            d.related.push(Related { label: label, start: f.ast.start(sym.edit_site), end: f.ast.end(sym.edit_site) })
+        }
+    }
+
+    func overlaps_live(view self, f: view[Unit], st: view[Flow], root: usize, path: usize, write: bool, mark: usize) -> Overlap {
         if st.loans.len() != 0usize {
             // A worker can still be using storage after its local alias
             // has gone out of scope. Compare the original paths as well.
-            if self.worker_conflict(f, st, self.storage_root(f, path), path, write) { return true }
+            if self.worker_conflict(f, st, self.storage_root(f, path), path, write) { return Overlap { found: true, binding: 0usize } }
         }
         return self.overlaps_active(f, st, root, path, write, mark)
     }
 
-    func overlaps_active(view self, f: view[Unit], st: view[Flow], root: usize, path: usize, write: bool, mark: usize) -> bool {
+    func overlaps_active(view self, f: view[Unit], st: view[Flow], root: usize, path: usize, write: bool, mark: usize) -> Overlap {
         i := 0usize
         while i < st.active.len() {
             held := st.active.as_view()[i]
             if root == held.root && (write || (held.write && (!held.reserved || i >= mark))) {
-                if self.paths_overlap(f, held.path, path) { return true }
+                if self.paths_overlap(f, held.path, path) { return Overlap { found: true, binding: held.binding } }
             }
             i = i + 1usize
         }
-        return false
+        return zero[Overlap]()
     }
 
     func hold(edit self, f: view[Unit], st: edit[Flow], path: usize, site: usize, mode: usize, mark: usize, errors: edit[Diagnostics]) {
@@ -62,12 +79,13 @@ impl Typing {
         root := self.local_root(f, path)
         if root == 0usize && !self.raw_projection(f, path) { return }
         write := mode != 1usize
-        if self.overlaps_live(f, st, root, path, write, mark) {
-            f.error(site, "ACC_CONFLICT", "overlapping borrows of the same place", errors)
+        overlap := self.overlaps_live(f, st, root, path, write, mark)
+        if overlap.found {
+            self.conflict(f, site, overlap, "overlapping borrows of the same place", errors)
             return
         }
         reserved := mode == 2usize && field_path(f, path)
-        st.active.push(Holding { root: root, path: path, write: write, reserved: reserved, cursor_view: mode == CURSOR_VIEW })
+        st.active.push(Holding { root: root, path: path, write: write, reserved: reserved, cursor_view: mode == CURSOR_VIEW, binding: 0usize })
     }
 
     func out_argument(edit self, f: view[Unit], arg: usize, st: edit[Flow], errors: edit[Diagnostics]) -> bool {

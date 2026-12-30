@@ -257,14 +257,30 @@ impl Typing {
             names := f.ast.child(arm, 1usize)
             j := 0usize
             freeze := false
+            noncopy := false
+            first_edit := 0usize
             while j < f.ast.child_count(names) {
                 id := self.id(f.ast.child(names, j))
                 borrowed := self.borrowed_element(id)
-                if borrowed { freeze = true }
+                if borrowed {
+                    freeze = true
+                    sym := self.symbols.as_view()[id]
+                    if sym.noncopy_binding {
+                        noncopy = true
+                    } else if first_edit == 0usize || f.ast.start(sym.edit_site) < f.ast.start(self.symbols.as_view()[first_edit].edit_site) {
+                        first_edit = id
+                    }
+                }
                 branch.bind(id, LIVE, borrowed, false)
                 j = j + 1usize
             }
-            if freeze { self.hold(f, branch, subject, subject, FREEZE, st.active.len(), errors) }
+            if freeze {
+                mark := branch.active.len()
+                self.hold(f, branch, subject, subject, FREEZE, mark, errors)
+                if !noncopy && branch.active.len() > mark {
+                    with held := branch.active.at(mark) { held.binding = first_edit }
+                }
+            }
             self.flow_statement(f, f.ast.child(arm, 2usize), branch, jumps, errors)
             joined.merge(f, self.symbols.as_view(), n, branch, errors, self.ownership_issues)
             i = i + 1usize

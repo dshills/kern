@@ -68,3 +68,38 @@ func bad_record() { r := Row { xs: false }; fence(relaxed) }
 		}
 	}
 }
+
+// An empty literal needs a contextual type. Once an element is known to
+// be unstorable, its type cannot constrain the rest of that literal.
+func TestSelfhostArrayRecovery(t *testing.T) {
+	const prefix = "module demo\nfunc number() -> u64 { return 1u64 }\nfunc demo() { "
+	type finding struct {
+		code diag.Code
+		text string
+	}
+	for _, tc := range []struct {
+		name, stmt string
+		want       []finding
+	}{
+		{"typed empty", "var x: [0]u64 = []", nil},
+		{"untyped empty", "x := []", []finding{{"TYPE_INFER_FAILED", "[]"}}},
+		{"empty length", "var x: [2]u64 = []", []finding{{"TYPE_MISMATCH", "[]"}}},
+		{"nested length", "var x: [1][2]u64 = [[1u64]]", []finding{{"TYPE_MISMATCH", "[1u64]"}}},
+		{"typed element", "var x: [2]u64 = [1u64, false]", []finding{{"TYPE_MISMATCH", "false"}}},
+		{"numeric repair", "x := [1u64, 2u32]", []finding{{"TYPE_MISMATCH", "2u32"}}},
+		{"later call", `x := ["a", "b", false, number(true)]`, []finding{{"ACC_ESCAPE_STORE", `"a"`}, {"CALL_ARITY", "number(true)"}}},
+		{"known result", "x := [number(true), false]", []finding{{"CALL_ARITY", "number(true)"}, {"TYPE_MISMATCH", "false"}}},
+		{"typed sequences", `var x: [2]u64 = ["a", "b"]`, []finding{{"ACC_ESCAPE_STORE", `"a"`}, {"TYPE_MISMATCH", `"a"`}}},
+		{"independent length", `var x: [2]u64 = ["a"]`, []finding{{"TYPE_MISMATCH", `["a"]`}, {"ACC_ESCAPE_STORE", `"a"`}, {"TYPE_MISMATCH", `"a"`}}},
+		{"later use", `x := ["a", "b"]; print_u64(x[0usize])`, []finding{{"ACC_ESCAPE_STORE", `"a"`}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var want []flowFinding
+			for _, w := range tc.want {
+				start := len(prefix) + strings.Index(tc.stmt, w.text)
+				want = append(want, flowFinding{w.code, diag.Span{Start: start, End: start + len(w.text)}})
+			}
+			checkFlowFindings(t, prefix+tc.stmt+" }\n", want)
+		})
+	}
+}

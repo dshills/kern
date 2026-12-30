@@ -193,11 +193,51 @@ func (v *validator) constant(x *Value) *Const {
 	return v.consts[x]
 }
 
+// An instruction has at most one place operand. A missing root used to
+// reach code generation as a nil access when projecting a match payload.
+func placeOperand(in Instr) *Place {
+	switch i := in.(type) {
+	case *Load:
+		return &i.Place
+	case *Store:
+		return &i.Place
+	case *Move:
+		return &i.Src
+	case *Drop:
+		return &i.Place
+	case *AccessBegin:
+		return &i.Place
+	case *Len:
+		return &i.Place
+	case *Tag:
+		return &i.Place
+	case *Init:
+		return &i.Place
+	}
+	return nil
+}
+
+func (p *Place) validRoot() bool {
+	if p.Local != nil {
+		return p.Access == nil && p.Global == nil
+	}
+	return (p.Access != nil) != (p.Global != nil)
+}
+
 func (v *validator) run() []error {
 	for _, b := range v.f.Blocks {
 		if b.Term == nil {
 			v.errorf("%s has no terminator", blockName(b))
 		}
+		// Check structure once, including blocks unreachable by dataflow.
+		for j, in := range b.Instrs {
+			if p := placeOperand(in); p != nil && !p.validRoot() {
+				v.errorf("%s: instruction %d (%T) requires exactly one place root", blockName(b), j, in)
+			}
+		}
+	}
+	if len(v.errs) != 0 {
+		return v.errs
 	}
 	v.idx = make(map[*Local]int, len(v.f.Locals))
 	entry := &vstate{own: make([]ownState, 0, len(v.f.Locals))}

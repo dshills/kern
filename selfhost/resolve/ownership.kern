@@ -72,7 +72,16 @@ impl Typing {
         id := self.id(base)
         at := st.find(id)
         if at == st.slots.len() {
-            // Globals and implicit capability bindings have no local slot.
+            // A thread-local has no local slot, but a match, with or call
+            // can borrow it. Compare the complete path so a disjoint field
+            // does not look like a second access to the entire global.
+            if id != 0usize && self.symbols.as_view()[id].kind == syntax.N_GLOBAL {
+                if first != 0usize { self.flow_indices(f, n, base, at, 0usize, st, errors) }
+                overlap := self.overlaps_live(f, st, id, n, mode == STORE || mode == CONSUME, st.active.len())
+                if overlap.found { self.conflict(f, n, overlap, "thread-local place is already borrowed", errors) }
+                return
+            }
+            // Implicit capability bindings also have no local slot.
             if st.loans.len() != 0usize && id != 0usize && self.worker_conflict(f, st, self.storage_root(f, n), n, mode == STORE || mode == CONSUME) {
                 f.error(n, "ACC_CONFLICT", "place is borrowed by a scoped worker", errors)
             }
@@ -103,11 +112,12 @@ impl Typing {
             field_store := field != 0usize && first == n && field <= self.members.len()
             if slot.invalid && (mode != STORE || (first != 0usize && !field_store)) { return }
             consuming := mode == CONSUME || ((mode == VALUE || mode == TRY_CALL) && self.move_only(self.fact(n)))
-            if self.overlaps_live(f, st, id, n, consuming || mode == STORE, st.active.len()) {
+            overlap := self.overlaps_live(f, st, id, n, consuming || mode == STORE, st.active.len())
+            if overlap.found {
                 if consuming && first == 0usize {
                     f.error(n, "OWN_USE_AFTER_MOVE", "cannot move a borrowed value", errors)
                 } else {
-                    f.error(n, "ACC_CONFLICT", "place is already borrowed", errors)
+                    self.conflict(f, n, overlap, "place is already borrowed", errors)
                 }
                 return
             }
@@ -203,8 +213,9 @@ impl Typing {
         inner := st.fork()
         inner.active.resize(mark, zero[Holding]())
         for capture in live.as_view() {
-            if self.overlaps_active(f, st, capture.id, self.symbols.as_view()[capture.id].source, capture.mutable, mark) {
-                f.error(n, "ACC_CONFLICT", "closure captures a borrowed place", errors)
+            overlap := self.overlaps_active(f, st, capture.id, self.symbols.as_view()[capture.id].source, capture.mutable, mark)
+            if overlap.found {
+                self.conflict(f, n, overlap, "closure captures a borrowed place", errors)
                 // The call is invalid. Check the callback in isolation so
                 // its first use does not repeat the caller's conflict.
                 inner.active.clear()
@@ -215,7 +226,7 @@ impl Typing {
         if argument {
             // Later arguments execute while the closure holds its captures.
             for capture in live.as_view() {
-                st.active.push(Holding { root: capture.id, path: capture.expr, write: capture.mutable, reserved: false, cursor_view: false })
+                st.active.push(Holding { root: capture.id, path: capture.expr, write: capture.mutable, reserved: false, cursor_view: false, binding: 0usize })
             }
         }
         inner.returns_access = false
@@ -339,8 +350,9 @@ impl Typing {
             if st.callback { self.callback_exits.extend(st.loans.as_view()) }
         } else if k == syntax.N_COPY || k == syntax.N_TAKE || k == syntax.N_REPLACE {
             if k == syntax.N_REPLACE { self.flow_expr(f, b, VALUE, st, errors) }
-            if k != syntax.N_COPY && self.overlaps_live(f, st, self.local_root(f, a), a, true, st.active.len()) {
-                f.error(n, "ACC_CONFLICT", "cannot write a borrowed place", errors)
+            if k != syntax.N_COPY {
+                overlap := self.overlaps_live(f, st, self.local_root(f, a), a, true, st.active.len())
+                if overlap.found { self.conflict(f, n, overlap, "cannot write a borrowed place", errors) }
             }
             self.flow_expr(f, a, READ, st, errors)
         } else if k == syntax.N_BINARY && (str.equal(f.ast.spelling(n), "&&") || str.equal(f.ast.spelling(n), "||")) {

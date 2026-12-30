@@ -97,7 +97,7 @@ impl Typing {
     // type later must not turn a borrowed element into a local snapshot.
     func borrowed_element(view self, id: usize) -> bool {
         sym := self.symbols.as_view()[id]
-        return sym.projection != 0usize && (sym.edited || sym.noncopy_binding)
+        return sym.projection != 0usize && (sym.edit_site != 0usize || sym.noncopy_binding)
     }
 
     // Split slots are independent for conflicts, but share a lifetime.
@@ -204,7 +204,11 @@ impl Typing {
         id := self.local_root(f, expr)
         while id != 0usize {
             with sym := self.symbols.at(id) {
-                sym.edited = true
+                // Keep the first edit in source order, including edits
+                // made through nested pattern or loop bindings.
+                if sym.projection != 0usize && (sym.edit_site == 0usize || f.ast.start(expr) < f.ast.start(sym.edit_site)) {
+                    sym.edit_site = expr
+                }
                 id = sym.derived
             }
         }

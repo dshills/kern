@@ -23,6 +23,13 @@ func TestSelfhostMachineRequest(t *testing.T) {
 	write("more.kern", "module app\nfunc idle() {}\n")
 	const broken = "module app\nfunc f() -> i32 { return false }\n"
 	write("bad.kern", broken)
+	const multiple = `module app
+func empty() { var x: u64; drop(x) }
+func change(o: edit[Option[u64]]) {
+    match o { Some(π) => { π = 1u64; o = None }; None => {} }
+}
+`
+	write("multiple.kern", multiple)
 	for _, version := range diag.Accepted {
 		t.Run(version, func(t *testing.T) {
 			verify := func(command string, files []string, result any, ds ...diag.Diagnostic) {
@@ -76,6 +83,18 @@ func TestSelfhostMachineRequest(t *testing.T) {
 			d := diag.New("TYPE_MISMATCH", "bad.kern", diag.Span{Start: start, End: start + 5}, "mismatch")
 			verify("check", []string{"bad.kern"}, diag.CheckResult{Files: []string{"bad.kern"}}, d)
 			verify("show-effects", []string{"bad.kern"}, nil, d)
+			// The second finding carries a related span. All offsets count
+			// bytes, including the non-ASCII name in both occurrences.
+			span := func(token string) diag.Span {
+				i := bytes.Index([]byte(multiple), []byte(token))
+				return diag.Span{Start: i, End: i + len(token)}
+			}
+			first := diag.New("INIT_UNINITIALIZED_READ", "multiple.kern", span("drop(x)"), "empty")
+			at := span("o = None").Start
+			second := diag.New("ACC_CONFLICT", "multiple.kern", diag.Span{Start: at, End: at + 1}, "conflict")
+			editAt := span("π =").Start
+			second.Related = []diag.Related{{Label: "the arm writes π here, which makes π an edit of the matched place", Start: editAt, End: editAt + len("π")}}
+			verify("check", []string{"multiple.kern"}, diag.CheckResult{Files: []string{"multiple.kern"}}, first, second)
 			verify("check", []string{"missing.kern"}, nil, diag.New("API_FILE_NOT_FOUND", "missing.kern", diag.Span{}, "missing"))
 		})
 	}

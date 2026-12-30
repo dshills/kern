@@ -881,6 +881,13 @@ During typing, record literals, match subjects and synchronization calls
 check for errors produced by that operation. A diagnostic in a previous
 statement cannot disable those checks or invalidate a later borrow.
 
+When a write to a Copy payload makes a `match` arm borrow its subject,
+an access conflict includes the earliest such write as a related byte
+range. The [match tests](../tests/selfhost_match_edit_test.go) cover
+nested arms, closures, projections, thread-local storage and moving that
+write during a `dev` session. If a non-Copy payload already requires the
+borrow, the diagnostic omits the related write.
+
 Each call records the range of implicit capability arguments selected
 during typing. The ownership pass, closure capture analysis and lowering
 all use that range. Two files can assign the same syntax node number to
@@ -1361,7 +1368,7 @@ the seed and digest together when archiving a working bootstrap.
 | --- | --- | --- |
 | **0. Seed and syntax** · implemented | Pin the reference inputs, build the Kern front end, expose the owned tree and handle Unicode identifiers. | Compare tokens, trees, spans and diagnostics with Go. Rebuild from a verified native seed with Go unavailable. |
 | **1. Modules and names** · implemented | Load the entry file and imports, group files by module, assign file and declaration IDs, then resolve names. Start with duplicate declarations, missing imports, private names and unknown identifiers. | Resolve the compiler's own modules and library imports. Match Go diagnostic codes and byte ranges on positive and negative multi-file fixtures. |
-| **2. Types and ownership** · in progress | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. Compare the remaining control-flow and ownership cases. | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
+| **2. Types and ownership** · hosted exit tests passing | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. See [limits of type checking](#limits-of-type-checking). | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
 | **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
@@ -1638,11 +1645,16 @@ every accepted tree and span. All 4,713 diagnostic comparisons passed,
 including 3,740 seeded mutations. All 76 compiler tests passed through the
 reference test runner and the stage 3 native test driver on Linux and
 macOS. The native test programs finished with zero live allocations.
-The [JSON comparison](../tests/selfhost_json_test.go) matched the reference's
-ordered file lists for accepted programs and its first diagnostic code,
-rule, severity, file, byte span and suggested edit for rejected programs. Both hosts
-matched on all 680 programs in each mode. Debug accepted 515 and rejected
-165. Release accepted 516 and rejected 164.
+The [hosted type tests](../tests/selfhost_types_test.go) checked the
+compiler, standard library and 515 accepted programs with zero deferred
+expressions in both prelude modes. The front end rejected 77 ownership
+fixtures and 87 other invalid programs. A separate debug rejection depends
+on an IR budget. The [JSON comparison](../tests/selfhost_json_test.go)
+matched ordered file lists for accepted programs and the full ordered
+diagnostic lists for rejections, including related locations and fixes.
+Message wording may differ. Both hosts matched on all 680 programs in
+each mode. Debug accepted 515 and rejected 165. Release accepted 516 and
+rejected 164.
 
 The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
 ten example projects, 183 runtime fixtures and five C fixtures. On both

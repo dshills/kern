@@ -157,8 +157,9 @@ impl Typing {
             f.error(x, "ACC_CONFLICT", "bind the edit projection before spawning a worker", errors)
             return
         }
-        if self.overlaps_live(f, st, self.local_root(f, x), x, mutable, mark) {
-            f.error(arg, "ACC_CONFLICT", "scoped worker conflicts with a live borrow", errors)
+        overlap := self.overlaps_live(f, st, self.local_root(f, x), x, mutable, mark)
+        if overlap.found {
+            self.conflict(f, arg, overlap, "scoped worker conflicts with a live borrow", errors)
             return
         }
         st.add_loan(ScopedLoan { scope: scope, root: root, expr: x, mutable: mutable })
