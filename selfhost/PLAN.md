@@ -63,6 +63,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 
 | Command | Behavior |
 | --- | --- |
+| `version [--human]` | List the host and supported schema versions. `--version` prints the same single line as `version --human`. |
 | `check [FILE...]` | Check names, types, ownership, test declarations and declared budgets. Report project files and diagnostics. |
 | `dev [--stdio \| --once] [--check-only \| --build -o PATH] [--affected [--explain]] [FILE...]` | Watch a project, run one cycle or accept commands on stdin. |
 | `format [-w \| --write] [--human] [FILE...]` | Preview formatted entry files as JSON or print source with `--human`. Add `-w` to write changes. |
@@ -73,8 +74,11 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `test [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
 
 The hosted commands read `entry`, `output`, `opt`, `stack_bytes` and
-`env` (hosted only) from `kern.mod`. They reject unsupported manifest
-fields. A manifest output is relative to the project root and cannot
+`env` (hosted only) from `kern.mod`. An empty manifest marks the project
+root. If a field occurs more than once, only its last value counts.
+An optional `schema_version` must be supported and does not set the
+response version. Unsupported manifest fields are rejected.
+A manifest output is relative to the project root and cannot
 contain `..`. A command-line `-o` is relative to the working directory.
 Use `--opt=debug` or `--opt=release` to override the manifest. The three
 commands that link accept `--stack-bytes=N`, repeated `--c-source=FILE.c`
@@ -90,8 +94,9 @@ string literals. The default behavior is unchanged.
 
 ### Inspecting effects
 
-`show-effects` writes schema 0.6 JSON. The target label comes from
-`--target=TRIPLE`, the manifest's `target` field or the host, in that order.
+`show-effects` writes schema 0.6 JSON by default. A command-line or
+request target overrides the manifest's `target` field, which defaults
+to the host. An explicit `--target=TRIPLE` and request target must agree.
 Setting a label does not enable cross-compilation. The command excludes
 test files and can inspect a program that exceeds a declared budget.
 
@@ -109,11 +114,35 @@ remove different functions.
 
 ### Structured output
 
-`check` and `test` return a single schema 0.6 JSON object on stdout.
+`check` and `test` return a single schema 0.6 JSON object on stdout by default.
 `build` and `run` also use JSON for compiler errors. A successful build
 stays silent and a launched program owns its standard streams. Use
 `--human` for text or `--json` for the default format. Inspection commands
 such as `types` and `emit-llvm` retain their own formats.
+
+Run `kern-self version` to read `result.schema_versions`. A native
+development build reports `devel` and leaves `go` and `commit` empty.
+It does not embed a Go runtime or the revision of the bootstrap compiler.
+
+In JSON mode, `check`, `show-effects`, `format` and `apply-structured-edit`
+share a [request reader](resolve/edit_request.kern). With no filenames on
+the command line, pipe one JSON document and close the input stream.
+Named files take precedence over stdin. At a terminal or with empty input,
+the compiler uses the manifest entry. A request can also omit `files` to
+select that entry. `check --human` and `show-effects --human` take their
+files from the command line or manifest.
+
+```sh
+dist/bootstrap/kern-self version
+printf '%s\n' '{"schema_version":"0.6","command":"check","files":["examples/testing/app.kern"]}' |
+  dist/bootstrap/kern-self check
+```
+
+Responses to supported requests use the requested schema, including
+diagnostics. Schema 0.2 omits diagnostic messages. Schemas 0.2 and 0.3
+omit `trap_kinds` from effect summaries. Malformed input and unknown
+schema versions receive a 0.6 error. A mismatched command is rejected
+before the compiler opens the project.
 
 The [diagnostic writer](resolve/diagnostic.kern) preserves the source path
 and half-open byte range separately, escapes arbitrary text and sorts
@@ -1335,8 +1364,8 @@ KERN_FRONT="$PWD/dist/bootstrap/kern-self" KERN_DIFF_SEED=593 KERN_DIFF_PROGRAMS
   go test -count=1 ./tests -run '^TestSelfhostDifferential$'
 ```
 
-The Linux x86-64 run checked 1,662 signatures and 16,579 calls in the
-compiler project, including 178 generic calls, with no deferred expressions
+The Linux x86-64 run checked 1,668 signatures and 16,672 calls in the
+compiler project, including 185 generic calls, with no deferred expressions
 in either prelude mode. All 183 runtime fixtures reached zero deferred
 expressions in both modes, including the 180 single files and three
 multi-file projects. The regression test uses the execution harness's
@@ -1345,10 +1374,10 @@ The checker also accepted ten example projects with manifests and five
 multi-file import fixtures. The Go reference harness passed all 712 fixtures
 on each host, including 183 runtime, 293 negative and 19 adversarial cases.
 
-The self-hosting suite compared 771,035 tokens on lexically valid inputs.
-Both parsers accepted 911 of 913 files, rejected the same two and matched
-every accepted tree and span. All 4,593 diagnostic comparisons passed,
-including 3,644 seeded mutations. All 67 compiler tests passed through the
+The self-hosting suite compared 772,425 tokens on lexically valid inputs.
+Both parsers accepted 912 of 914 files, rejected the same two and matched
+every accepted tree and span. All 4,598 diagnostic comparisons passed,
+including 3,648 seeded mutations. All 68 compiler tests passed through the
 reference test runner and the stage 3 native test driver on Linux and
 macOS. The native test programs finished with zero live allocations.
 The [JSON comparison](../tests/selfhost_json_test.go) matched the reference's
@@ -1359,7 +1388,7 @@ matched on all 680 programs in each mode. Debug accepted 515 and rejected
 
 The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
 ten example projects, 183 runtime fixtures and five C fixtures. On both
-hosts, all 11,168 debug summaries matched Go. In release, all 10,074 common
+hosts, all 11,177 debug summaries matched Go. In release, all 10,088 common
 functions matched, with identical inventories in 49 of 199 projects.
 
 On both hosts [clean recovery](../scripts/selfhost-recovery.sh) rebuilt
@@ -1369,8 +1398,8 @@ broken update the installed binary remained byte-identical and ran
 the effects report, capability example, C round trip and stack tests. In a separate Linux run, changing the emitter
 in a temporary copy produced different LLVM from the older seed. Stages 2
 and 3 still agreed and both binaries matched.
-On Linux, an AddressSanitizer build emitted its own LLVM with 488,582 allocations
-and zero live bytes at exit, and passed the 67 native tests with both
+On Linux, an AddressSanitizer build emitted its own LLVM with 491,131 allocations
+and zero live bytes at exit, and passed the 68 native tests with both
 prelude modes. A separate sanitized run covered 20 runtime fixtures and
 six memory checks, including a 257-variant union. A further 29 sanitized
 fixtures exercised cursor loops, multi-access bindings, swaps, fallible

@@ -438,10 +438,14 @@ destructors, too. You can inspect a library without writing a `main`.
 
 **The compiler can report its own test results to an editor or agent.**
 `kern-self check` and `kern-self test` write schema 0.6 JSON by default.
-Use `--human` for a readable summary. Try both modes on the stack example.
+Use `--human` for a readable summary. An agent can query supported
+versions and send a [JSON request](selfhost/PLAN.md#structured-output)
+to select the files to check.
 
 ```sh
-dist/bootstrap/kern-self check examples/testing/app.kern
+dist/bootstrap/kern-self version
+printf '%s\n' '{"schema_version":"0.6","command":"check","files":["examples/testing/app.kern"]}' |
+  dist/bootstrap/kern-self check
 dist/bootstrap/kern-self test --human examples/testing/app.kern
 dist/bootstrap/kern-self test --human --jobs=2 --run='^stack\.test_push_' examples/testing/app.kern
 ```
