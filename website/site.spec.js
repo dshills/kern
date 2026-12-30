@@ -1,19 +1,31 @@
 import { test, expect } from "@playwright/test";
 
-for (const width of [1440, 1024, 768, 390]) {
+for (const [width, height] of [
+  [1440, 900],
+  [1280, 720],
+  [1024, 768],
+  [768, 850],
+  [390, 844],
+  [360, 640],
+]) {
   test("Home at " + width, async ({ page }, info) => {
-    await page.setViewportSize({ width, height: width > 1050 ? 940 : 850 });
+    await page.setViewportSize({ width, height });
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.goto("/");
     await page.evaluate(() => document.fonts.ready);
     await expect(page.locator("#film")).not.toHaveAttribute("src", /.+/);
     await page.screenshot({ path: info.outputPath("home.png") });
+    const scores = page.locator(".score");
+    await expect(scores).toHaveCount(4);
+    for (const score of await scores.all())
+      await expect(score).toBeInViewport({ ratio: 1 });
     expect(
       await page.evaluate(() => document.body.scrollWidth),
     ).toBeLessThanOrEqual(width);
     if (width < 891) await page.getByLabel("Toggle navigation").click();
     await page.getByRole("link", { name: "Benchmarks", exact: true }).click();
+    await expect(page.locator('.charts [data-result="compile"]')).toBeVisible();
     for (const name of ["Compile times", "Throughput", "Edit speed"]) {
       await page.getByRole("button", { name, exact: true }).click();
       const chart = page.locator(".charts a:visible img");
@@ -31,6 +43,24 @@ for (const width of [1440, 1024, 768, 390]) {
     expect(errors).toEqual([]);
   });
 }
+test("Each headline result links to its supporting chart", async ({ page }) => {
+  await page.goto("/");
+  for (const [label, chart] of [
+    ["Edit check", "edit"],
+    ["Debug build", "compile"],
+    ["Runtime leads", "runtime"],
+    ["Release build", "compile"],
+  ]) {
+    await page.locator(".score").filter({ hasText: label }).click();
+    await expect(
+      page.locator(`.charts [data-result="${chart}"]`),
+    ).toBeInViewport();
+    await expect(page.locator(`[data-bench="${chart}"]`)).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  }
+});
 test("Compiler diagnoses real edits and recovers", async ({ page }, info) => {
   page.on("pageerror", console.error);
   page.on("console", (m) => {
