@@ -48,10 +48,18 @@ has an empty body. Positive cases run through the interpreter and both
 compilers. One program uses both `u8` and `u32` results and must preserve
 the wide values `65537`, `70000` and `65539`.
 
+The incremental test starts with a passing application and test, changes
+only the implementation from `A[u16]` to `A[u32]`, then repairs the caller
+and test separately. The application must print `70123` as soon as the
+caller is fixed. Fixing the test must rerun it while preserving the
+application binary. The development session uses a debug compiler to
+check for live allocations at shutdown and exercises both build modes.
+
 ```sh
 go test -count=1 ./compiler/resolve -run '^TestParameterizedBounds$'
 KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./tests \
   -run '^TestSelfhostInterfaceArg(s|Errors)$'
+env -u KERN_FRONT go test -count=1 ./tests -run '^TestSelfhostDevInterfaceArgs$'
 ```
 
 ## Findings and regressions

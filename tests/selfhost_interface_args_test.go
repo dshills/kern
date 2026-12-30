@@ -156,3 +156,64 @@ func use[X: B[Vec[u8]]](x: view[X]) {}`, "Vec[u8]", "CONSTRAINT_UNSATISFIED"},
 		})
 	}
 }
+
+// A changed impl can invalidate the application and its tests independently.
+// Keep both snapshots warm and repair the project one file at a time.
+func TestSelfhostDevInterfaceArgs(t *testing.T) {
+	const impl = `module demo
+interface A[T] { func get(view self) -> T }
+impl A[u16] for u64 { func get(view self) -> u16 { return 42u16 } }
+`
+	const caller = `func read[U: A[u16]](x: view[U]) -> u16 { return x.get() }
+func main() { x := 8u64; print_u64(u64(read(x))) }
+`
+	const test = "module demo\nfunc test_value() { x := 2u64; expect(read(x) == 42u16) }\n"
+	for _, mode := range []string{"debug", "release"} {
+		t.Run(mode, func(t *testing.T) {
+			dir, write, _ := selfhostJSONProject(t)
+			write("main.kern", impl+caller)
+			write("main_test.kern", test)
+			dev := nativeDev(t, dir, "--stdio", "--affected", "--opt="+mode, "main.kern")
+			run := func(want string, reused bool) {
+				t.Helper()
+				r := dev("run")
+				if !r.OK || r.Result == nil || r.Result.Run == nil || r.Result.Run.Stdout != want || r.Result.Reused != reused {
+					t.Fatalf("want output %q, reused %t, got %+v %v", want, reused, r.Result, r.Diagnostics)
+				}
+			}
+			pass := func() {
+				t.Helper()
+				r := dev("test")
+				if !r.OK || r.Result == nil || r.Result.Tests == nil || r.Result.Tests.Pass != 1 {
+					t.Fatalf("expected one passing test, got %+v %v", r.Result, r.Diagnostics)
+				}
+			}
+			reject := func(action string, code diag.Code, files ...string) {
+				t.Helper()
+				r := dev(action)
+				if r.OK || len(r.Diagnostics) != len(files) {
+					t.Fatalf("%s: expected %s in %v, got %v", action, code, files, r.Diagnostics)
+				}
+				for i, file := range files {
+					if d := r.Diagnostics[i]; d.Code != code || d.File != file {
+						t.Fatalf("%s: expected %s in %s, got %+v", action, code, file, d)
+					}
+				}
+			}
+			pass()
+			run("42", false)
+			run("42", true)
+			widen := strings.NewReplacer("42u16", "70123u32", "u16", "u32")
+			write("main.kern", widen.Replace(impl)+caller)
+			reject("check", "CONSTRAINT_UNSATISFIED", "main.kern", "main_test.kern")
+			reject("test", "CONSTRAINT_UNSATISFIED", "main.kern", "main_test.kern")
+			reject("run", "CONSTRAINT_UNSATISFIED", "main.kern")
+			write("main.kern", widen.Replace(impl+caller))
+			reject("check", "TYPE_MISMATCH", "main_test.kern")
+			run("70123", false)
+			write("main_test.kern", widen.Replace(test))
+			pass()
+			run("70123", true)
+		})
+	}
+}
