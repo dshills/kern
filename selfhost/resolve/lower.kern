@@ -145,9 +145,25 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
     }
     if emit == EMIT_IR {
         program.dump(text)
-    } else if split && !g.release {
-        program.dev_units(units, g.stack_bytes, g.trim_prefix.as_view())
-    } else { program.llvm(text, g.stack_bytes, g.trim_prefix.as_view()) }
+        return
+    }
+    // Only external C bridges need the host calling convention. On Linux
+    // AArch64 the upper bits of narrow arguments and results are unspecified.
+    extend_c := false
+    for fn in program.Funcs.as_view() {
+        if fn.CName.len() == 0usize { continue }
+        match host_target() {
+            Ok(triple) => extend_c = !triple.equals("aarch64-unknown-linux-gnu")
+            Err(e) => {
+                errors.add("", 0usize, 0usize, "BUILD_IO", "cannot determine host C calling convention")
+                return
+            }
+        }
+        break
+    }
+    if split && !g.release {
+        program.dev_units(units, g.stack_bytes, g.trim_prefix.as_view(), extend_c)
+    } else { program.llvm(text, g.stack_bytes, g.trim_prefix.as_view(), extend_c) }
 }
 
 // Only a reachable break can leave an unconditional loop. Allocate

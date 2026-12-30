@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -283,6 +284,24 @@ func main() { unsafe { asm(("nop\nnop")) } }
 		if log, err := exec.Command("clang", "-c", "-fno-omit-frame-pointer", "../runtime/hosted/src/kern_rt.c", "-o", obj).CombinedOutput(); err != nil {
 			t.Fatalf("hosted runtime: %v: %s", err, log)
 		}
+		t.Run("C scalar ABI", func(t *testing.T) {
+			// Check the IR too. The optimizer may happen to ignore upper
+			// register bits even with incorrect extension attributes.
+			ll := emit(t, ".", "emit-llvm", "", "ffi/roundtrip.kern")
+			for _, sig := range []string{
+				`declare signext i8 @"c_increment"(i8 signext %p0)`,
+				`call signext i8 @"c_increment"(i8 signext %p0)`,
+				`define signext i16 @"adjust"(i16 signext %p0, i16 zeroext %p1)`,
+				`define zeroext i1 @"answer"(i1 zeroext %p0)`,
+			} {
+				if runtime.GOOS == "linux" && runtime.GOARCH == "arm64" {
+					sig = strings.NewReplacer(" signext", "", " zeroext", "").Replace(sig)
+				}
+				if !strings.Contains(ll, sig) {
+					t.Errorf("missing C signature %q", sig)
+				}
+			}
+		})
 		t.Run("stack size", func(t *testing.T) {
 			dir := t.TempDir()
 			write(t, filepath.Join(dir, "main.kern"), "module demo\nfunc main() { print_u64(u64(thread.stack_bytes())) }\n")
