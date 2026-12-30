@@ -12,7 +12,7 @@ const mode = modes.get('renderer') || 'auto';
 
 async function main() {
   const geometry = new T.BufferGeometry();
-  const knot = attachKnot(T, openLibrary(bytes, knotSignatures), geometry);
+  const knot = attachKnot(T, openLibrary(bytes, knotSignatures, KNOT_TARGET, {mesh_bytes:'usize',knot_mesh:'i32'}), geometry);
   let q = 3;
   function update() {
     const result = knot.update(q, Number($('radius').value) / 100);
@@ -126,7 +126,7 @@ async function main() {
   }
   addEventListener('pagehide', e => { if (!e.persisted) dispose(); });
   draw();
-  $('status').textContent = '● ' + backend.toUpperCase() + '  /  wasm64';
+  $('status').textContent = '● ' + backend.toUpperCase() + '  /  ' + KNOT_TARGET;
   if (!TESTING) raf = requestAnimationFrame(tick);
   if (TESTING) window.preview = {
     backend, pick, dispose, draw,

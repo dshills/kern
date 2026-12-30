@@ -7,6 +7,11 @@
     "test": "node --test test/*.test.mjs",
     "test:browser": "node test/browser.mjs"
   },
-  "dependencies": { "three": "0.188.0" },
-  "devDependencies": { "esbuild": "0.28.2", "playwright": "1.66.1" }
+  "dependencies": {
+    "three": "0.188.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "playwright": "1.59.1"
+  }
 }

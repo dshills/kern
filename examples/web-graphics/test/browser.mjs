@@ -31,7 +31,7 @@ try {
         };
       }
     }, mode === 'fallback');
-    const url = new URL('test.html',dir);
+    const url = new URL(process.env.WASM64 ? 'test64.html' : 'test.html',dir);
     url.searchParams.set('renderer',mode === 'fallback' ? 'auto' : mode);
     await page.goto(url.href);
     await page.waitForFunction(() => window.preview || document.querySelector('#error').textContent);
@@ -57,7 +57,9 @@ try {
         if (pixels[i+1] < 80 || pixels[i+1] - pixels[i] < 35) continue;
         visible++;
         const x = (i/4)%c.width, y = Math.floor(i/4/c.width);
-        if (!hit && visible>1000 && preview.pick(2*x/b.width-1,1-2*y/b.height)) hit = [b.x+x,b.y+y];
+        // Click in the interior. Browser input rounds fractional CSS coordinates differently.
+        if (!hit && x%8===0 && y%8===0 && [[0,0],[-5,0],[5,0],[0,-5],[0,5]].every(
+          ([dx,dy])=>preview.pick(2*(x+dx)/b.width-1,1-2*(y+dy)/b.height))) hit = [b.x+x,b.y+y];
       }
       return {visible,hit,miss:!preview.pick(-.99,.99)};
     }, png.toString('base64'));
