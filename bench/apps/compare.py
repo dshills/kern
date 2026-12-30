@@ -1,5 +1,6 @@
 """Compare a local Kern example, its previous source and the system tool."""
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -47,6 +48,14 @@ def sort_cases(log):
     yield "spills", log, ["-m", "262144", "input"], ["input"]
 
 
+def zip_cases(log):
+    random_data = random.Random(413).randbytes(1 << 20)
+    repeats = b"abc" * 1_000_000
+    for name, data in [("log", log), ("random", random_data), ("repeats", repeats)]:
+        yield name + "-inflate", gzip.compress(data, mtime=0), ["-d"], ["-dc"]
+        yield name + "-compress", data, ["-c"], ["-c"]
+
+
 def measure(work, tools, cases, runs):
     results = {}
     for name, data, args, system_args in cases:
@@ -54,7 +63,9 @@ def measure(work, tools, cases, runs):
         path.write_bytes(data)
         samples = {key: [] for key in tools}
         lengths = {}
-        expected = None
+        compress = args == ["-c"]
+        expected = data if compress else None
+        packed = None
         keys = list(tools)
         for i in range(-2, runs):
             first = i % len(keys)
@@ -67,9 +78,15 @@ def measure(work, tools, cases, runs):
                     elapsed = time.perf_counter_ns() - start
                 if p.stderr:
                     raise RuntimeError((key, name, p.stderr[:500]))
+                output = gzip.decompress(p.stdout) if compress else p.stdout
+                if compress and key != "system":
+                    if packed is None:
+                        packed = p.stdout
+                    if p.stdout != packed:
+                        raise RuntimeError(f"Kern archive changed on {name}")
                 if expected is None:
-                    expected = p.stdout
-                if p.stdout != expected:
+                    expected = output
+                if output != expected:
                     raise RuntimeError(f"{key} disagrees on {name}")
                 lengths[key] = len(p.stdout)
                 if i >= 0:
@@ -85,7 +102,7 @@ def measure(work, tools, cases, runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("app", choices=["ksort"])
+    parser.add_argument("app", choices=["ksort", "kzip"])
     parser.add_argument("--previous", default="9f2487d", help="trusted revision for the original example")
     parser.add_argument("--runs", type=int, default=12)
     args = parser.parse_args()
@@ -96,11 +113,11 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         digest = build(work, args.app, revision)
-        system = shutil.which("sort")
+        system = shutil.which("sort" if args.app == "ksort" else "gzip")
         if not system:
             raise SystemExit("Missing comparison tool")
         tools = {"previous": work / "previous", "current": work / "current", "system": system}
-        cases = sort_cases(log_data())
+        cases = sort_cases(log_data()) if args.app == "ksort" else zip_cases(log_data())
         report = {
             "app": args.app, "previous": revision, "current_sha256": digest,
             "host": platform.platform(), "compiler": command("git", "rev-parse", "HEAD"),
