@@ -1,0 +1,38 @@
+//! phase: 3
+//! expect: output
+// A discarded projection evaluates the subscript and drops its whole
+// temporary owner. An explicit copy survives that cleanup.
+module app
+
+struct Token nocopy { id: u64 }
+impl Token {
+    func observe(view self) { print_str("v"); print_u64(self.id) }
+    destructor(edit self) { print_u64(self.id) }
+}
+struct Row { item: Token; n: u64 }
+func row() -> Row { return Row { item: Token { id: 3u64 }, n: 4u64 } }
+func pair() -> [2]Token { return [Token { id: 1u64 }, Token { id: 2u64 }] }
+func index() -> usize { print_str("i"); return 0usize }
+
+func main() {
+    row().item
+    pair()[index()]
+    println()
+    row().item.observe()
+    pair()[index()].observe()
+    println()
+    r := row()
+    n := (move r).n
+    print_u64(n)
+    println()
+    snapshot := copy(pair()[index()])
+    print_str("c")
+    drop(snapshot)
+    println()
+    owner := row()
+    prior := replace(owner.item, Token { id: 5u64 })
+    drop(prior)
+    drop(owner)
+    println()
+    none := Option[Token].None
+}

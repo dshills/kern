@@ -184,6 +184,17 @@ impl Typing {
         return sym.kind == syntax.N_NAME && sym.source != 0usize && self.shape(self.facts.as_view()[self.offset + sym.source]).tag == TUPLE
     }
 
+    // A selection can refer to part of an unnamed owner. Exclude qualified
+    // names, variant constructors and type arguments with the same syntax.
+    func member_projection(view self, f: view[Unit], n: usize) -> bool {
+        k := f.ast.kind(n)
+        if k != syntax.N_FIELDX && k != syntax.N_INDEX { return false }
+        if self.call_modes.as_view()[self.offset + n].variant || self.qualified_place(f, n) { return false }
+        base := self.shape(self.value(self.fact(f.ast.child(n, 0usize))))
+        if k == syntax.N_INDEX { return base.tag == ARRAY || base.tag == SLICE }
+        return base.tag == NAMED
+    }
+
     // A constant or a projection of a temporary can back a borrowed
     // match arm. Keep the complete owner alive until the match ends.
     func owns_match(view self, f: view[Unit], stmt: usize) -> bool {

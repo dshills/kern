@@ -14,6 +14,7 @@ type result struct {
 	isAccess  bool    // a projection returned by a call (or a slice), live until consumed
 	acc       *access // the live access record for a projection
 	owned     bool    // an owned move-only temporary or `move x`
+	tempPart  bool    // a field or element whose temporary owner is still intact
 	ownedRoot *resolve.Symbol
 	release   bool
 	rawAccess bool // an access opened on raw memory (ptr_view and its kin): returnable from unsafe code
@@ -184,15 +185,15 @@ func (f *fn) consumeResult(st *flow, e ast.Expr, r *result) *result {
 	if r == nil {
 		return nil
 	}
-	if r.isAccess {
-		// Selecting a field or element through a projection can yield a
-		// plain value type. It still belongs to the borrowed storage.
+	if r.isAccess || r.tempPart {
+		// A field or element may have a plain value type. Its owner
+		// still drops it, even when the owner is a temporary.
 		t := r.t
 		if a, ok := t.(*resolve.Access); ok && !a.Seq {
 			t = a.Elem
 		}
 		if _, seq := t.(*resolve.Access); !seq && t != nil && !resolve.IsCopy(t) {
-			f.errorf("OWN_PARTIAL_MOVE", unparen(e).Span(), "cannot move a borrowed value through a projection; use take or replace")
+			f.errorf("OWN_PARTIAL_MOVE", unparen(e).Span(), "cannot move a field or element through a projection; bind the owner and use take or replace")
 		}
 		f.closeAccess(r)
 		return r
@@ -303,6 +304,8 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 				np.path = append(append([]pathElem{}, base.pl.path...), pathElem{kind: peField, name: fx.Name})
 				return &result{pl: np, isAccess: true, acc: base.acc, release: base.release, t: t}
 			}
+			// A qualified name or a payload-free variant also has field syntax.
+			return &result{t: t, tempPart: f.c.info.Fields[fx] != nil}
 		}
 		if sx, ok := e.(*ast.SliceExpr); ok {
 			base := f.expr(st, sx.X)
@@ -327,6 +330,10 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 				np := base.pl
 				np.path = append(append([]pathElem{}, base.pl.path...), f.indexStep(ix.Args[0]))
 				return &result{pl: np, isAccess: true, acc: base.acc, release: base.release, t: t}
+			}
+			switch f.c.info.Types[ix.X].(type) {
+			case *resolve.Array, *resolve.Slice, *resolve.Access:
+				return &result{t: t, tempPart: true}
 			}
 		}
 		return &result{t: t}

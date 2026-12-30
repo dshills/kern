@@ -92,6 +92,12 @@ func f(b: own Box[u64], c: bool) { if c { sink(move b) } }    // OWN_CONDITIONAL
 ```
 
 ### Rule 5.1.6 — No partial moves
+The rule also applies to temporary owners. If `make()` returns a record
+with a move-only field, `x := make().item` would give two owners
+responsibility for the same value. Bind the record first and use
+`replace` to leave it with a new value, or use `copy(make().item)`
+when the field supports explicit copying.
+
 Moving out of a field or element is an error; move tracking is per variable. Use `take(place)` (moves the value out and leaves the type's declared default, which the type must define) or `replace(place, v)`. The same code is reported for a `consume` through a bound access name (Rule 5.4.2) and for moving `self` or a field of `self` out inside a destructor (Rule 5.7.3).
 Diagnostics: `OWN_PARTIAL_MOVE`
 Accepted:

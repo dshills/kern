@@ -407,7 +407,7 @@ impl Typing {
             a = ungroup(f, a)
             if f.ast.kind(a) == syntax.N_TRAP {
                 fn.effect(ir.Trap, 11usize, 0usize, 0usize, ir_span(f, a))
-            } else if self.is_place(f, a) {
+            } else if self.is_place(f, a) || self.member_projection(f, a) {
                 // A discarded place is evaluated for its side effects.
                 // Only a temporary receiver transfers ownership here.
                 mark := fn.Slots.len()

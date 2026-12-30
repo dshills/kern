@@ -70,6 +70,13 @@ impl Typing {
                 base = f.ast.child(base, 0usize)
             } else { break }
         }
+        // A move names a local but produces a new owner. Consume that
+        // local before evaluating any subscript on the temporary.
+        if first != 0usize && f.ast.kind(base) == syntax.N_MOVE {
+            self.flow_expr(f, base, READ, st, errors)
+            if errors.len() == 0usize { self.flow_projection(f, n, base, mode, st, errors) }
+            return
+        }
         id := self.id(base)
         at := st.find(id)
         if at == st.slots.len() {
@@ -161,9 +168,9 @@ impl Typing {
         }
         self.flow_indices(f, n, base, st.slots.len(), 0usize, st, errors)
         st.active.resize(mark, zero[Holding]())
-        if errors.len() == 0usize && (tag == VIEW || tag == EDIT) &&
-            (mode == VALUE || mode == TRY_CALL) && self.move_only(self.fact(n)) {
-            f.error(n, "OWN_PARTIAL_MOVE", "cannot move a field or element through a projection, use take or replace", errors)
+        if errors.len() == 0usize && (mode == VALUE || mode == TRY_CALL) &&
+            self.member_projection(f, n) && self.move_only(self.fact(n)) {
+            f.error(n, "OWN_PARTIAL_MOVE", "cannot move a field or element through a projection, bind the owner and use take or replace", errors)
         }
     }
 

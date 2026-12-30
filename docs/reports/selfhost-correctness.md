@@ -10,6 +10,25 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Fields and elements of temporary owners
+
+At `054cfb9`, both checkers accepted `x := make().item` for a move-only
+field. The Go compiler produced an executable and the Kern compiler
+reported an internal error. This was a high-severity ownership error.
+The temporary still owns the field and will destroy it. The review
+compiled the invalid cases without running them.
+
+Both checkers now diagnose `OWN_PARTIAL_MOVE` before lowering. The
+Kern checker also consumes the source of `(move rows)[i].n` before
+checking `i`, even when `n` is copyable. The [diagnostic tests](../../tests/selfhost_projection_ownership_test.go)
+exercise imported records, subslices, moved sources and owned receivers.
+
+Discarding a field or element still evaluates the expression. The
+[destructor trace](../../tests/run/temp_member_drop.kern) checks the
+index runs once, the array drops in reverse order and an explicit copy
+outlives the original. The interpreter and both compilers produced
+the expected trace on macOS arm64 and Linux x86-64.
+
 ## Borrowed elements and subscript evaluation
 
 At `989f71f`, the Kern checker accepted `v.as_view()[bump(v)]` even

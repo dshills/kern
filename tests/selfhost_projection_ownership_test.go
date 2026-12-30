@@ -71,6 +71,47 @@ func main() {
 	}
 }
 
+func TestSelfhostTemporaryMembers(t *testing.T) {
+	const lib = `module lib
+struct Row { Item: Box[u64]; N: u64 }
+func New() -> Row { return Row { Item: Box.new(3u64), N: 4u64 } }
+`
+	const prefix = `module app
+import "lib"
+struct Token nocopy { id: u64 }
+impl Token { func finish(own self) {} }
+func pair() -> [2]Token { return [Token { id: 1u64 }, Token { id: 2u64 }] }
+func sink(t: own Token) {}
+func index(x: view[[2]Token]) -> usize { return 0usize }
+func main() {
+    a := lib.New()
+    b := pair()
+    `
+	for _, tc := range []struct {
+		name, body string
+		code       diag.Code
+	}{
+		{"imported result", "x := |lib.New().Item|", "OWN_PARTIAL_MOVE"},
+		{"literal", "x := |[Box.new(1u64)][0usize]|", "OWN_PARTIAL_MOVE"},
+		{"nested", "x := (|[lib.New()][0usize].Item|)", "OWN_PARTIAL_MOVE"},
+		{"subslice", "sink(|pair()[0usize:2usize][0usize]|)", "OWN_PARTIAL_MOVE"},
+		{"owned receiver", "|pair()[1usize]|.finish()", "OWN_PARTIAL_MOVE"},
+		{"array initializer", "x := [|pair()[0usize]|]", "OWN_PARTIAL_MOVE"},
+		{"explicit move", "x := |(move a).Item|", "OWN_PARTIAL_MOVE"},
+		{"copy owner", "x := |copy(a).Item|", "OWN_PARTIAL_MOVE"},
+		{"replace owner", "x := |replace(a, lib.New()).Item|", "OWN_PARTIAL_MOVE"},
+		{"read after move", "x := (move a).N; print_u64(|a.N|)", "OWN_USE_AFTER_MOVE"},
+		{"moved before index", "x := (move b)[index(|b|)].id", "OWN_USE_AFTER_MOVE"},
+		{"discard", "(move a).Item; |drop(a)|", "OWN_USE_AFTER_MOVE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := prefix + tc.body + "\n}\n"
+			span := diag.Span{Start: strings.IndexByte(src, '|'), End: strings.LastIndexByte(src, '|') - 1}
+			checkPlaceRejection(t, lib, strings.ReplaceAll(src, "|", ""), tc.code, span)
+		})
+	}
+}
+
 func TestSelfhostProjectionReborrow(t *testing.T) {
 	const src = `module app
 struct Pair { left: Vec[u64]; right: Vec[u64] }
