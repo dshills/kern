@@ -36,6 +36,13 @@
 
 ## What changed when the tests stayed green?
 
+[**Review a patch in the compiler lab**](https://kernlang.org/#lab) ·
+[Inspect your own code](https://kernlang.org/#playground)
+
+The lab replays real compiler responses. The playground checks your
+edits locally. Choose **Inspect a vector** and switch from **Ownership**
+to **Costs** to see what the compiler can prove about an index.
+
 Ask an AI coding agent to change a checksum routine without adding
 allocation sites. The tests still pass. The answers are identical.
 **How do you check the allocation claim?**
