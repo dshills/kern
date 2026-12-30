@@ -17,26 +17,34 @@ export function mountScene(element, bytes, {
   const assets = new Map(), view = createSceneView(assets);
   const {scene, camera} = view;
   let session, limit, renderer, controls, events, backend, epoch = 0;
-  let disposed = false, stopped = false, recovering = false, pending = 0, last, size, resized = true;
+  let disposed = false, stopped = false, recovering = false, pending, last, size, resized = true;
   let pointer, pick, start, changed = true, frameCount = 0, lastBytes = 0;
   const observer = new ResizeObserver(invalidate);
   const lifetime = new AbortController();
 
   function request() {
-    if (!stopped && renderer && !pending && !document.hidden) pending = requestAnimationFrame(frame);
+    if (stopped || !renderer || pending !== undefined || document.hidden) return;
+    // A canceled callback may have been dequeued before a device switch.
+    const id = requestAnimationFrame(now => { if (pending === id) frame(now); });
+    pending = id;
   }
   function invalidate() { changed = true; request(); }
   function suspend() {
-    if (pending) cancelAnimationFrame(pending);
-    pending = 0;
+    if (pending !== undefined) cancelAnimationFrame(pending);
+    pending = undefined;
     last = undefined;
   }
-  function detach() {
+  function disconnect() {
     suspend();
     events?.abort();
+    events = undefined;
+    controls?.removeEventListener('change',invalidate);
     controls?.dispose();
     controls = undefined;
     pointer = start = pick = undefined;
+  }
+  function detach() {
+    disconnect();
     const old = renderer;
     renderer = undefined;
     if (old) {
@@ -50,11 +58,9 @@ export function mountScene(element, bytes, {
     epoch++;
     lifetime.abort();
     observer.disconnect();
-    suspend();
-    events?.abort();
-    controls?.dispose();
-    controls = undefined;
+    disconnect();
     session?.dispose();
+    session = undefined;
   }
   function dispose() {
     if (disposed) return;
@@ -89,14 +95,20 @@ export function mountScene(element, bytes, {
   }
   function render(now, restore = false) {
     if (!resize()) return;
-    const delta = paused || last === undefined ? 0 : Math.min(.1,(now-last)/1000);
+    let delta = paused || last === undefined ? 0 : Math.min(.1,(now-last)/1000);
     last = now;
-    const begin = measure && performance.now();
+    let timing, begin, submit;
+    if (typeof TESTING !== 'undefined' && TESTING && measure) {
+      if (!paused && measure.fixedDelta) delta = measure.fixedDelta;
+      timing = {};
+      begin = performance.now();
+    }
     if (!restore) {
       const staged = session.step({
-        width:size.width,height:size.height,delta,pointer,pick,resize:resized,
+        width:size.width,height:size.height,delta,
+        pointer,pick,resize:resized,
         eye:camera.position.toArray(),target:controls.target.toArray(),
-      });
+      }, timing);
       const cameraChanged = view.apply(staged.records);
       staged.commit();
       if (cameraChanged) {
@@ -109,17 +121,17 @@ export function mountScene(element, bytes, {
       pick = undefined;
       resized = false;
     }
-    const submit = measure && performance.now();
+    if (typeof TESTING !== 'undefined' && TESTING && timing) submit = performance.now();
     if (changed || restore) {
       renderer.render(scene,camera);
       frameCount++;
       changed = false;
     }
-    if (measure) measure({cpu:submit-begin,submit:performance.now()-submit,now,bytes:lastBytes});
+    if (typeof TESTING !== 'undefined' && TESTING && timing) measure({...timing,cpu:submit-begin,submit:performance.now()-submit,now,bytes:lastBytes});
     if (!paused) request();
   }
   function frame(now) {
-    pending = 0;
+    pending = undefined;
     if (document.hidden || stopped || !renderer) return;
     try { render(now); } catch (error) { fail(error,'FRAME'); }
   }
@@ -152,10 +164,31 @@ export function mountScene(element, bytes, {
   async function connect(selection, restore) {
     const current = ++epoch;
     const active = () => !stopped && current === epoch;
-    const result = await selectRenderer(selection, forceWebGL =>
-      new WebGPURenderer({forceWebGL,antialias:true,alpha:true}));
-    if (!active()) { result.renderer.dispose(); return; }
+    // Three may report device loss while init() is still pending. Track it
+    // per candidate so a discarded renderer cannot retire its replacement.
+    const lost = new WeakSet();
+    const result = await selectRenderer(selection, forceWebGL => {
+      const candidate = new WebGPURenderer({forceWebGL,antialias:true,alpha:true});
+      candidate.onDeviceLost = () => {
+        if (!active()) return;
+        if (candidate !== renderer) { lost.add(candidate); return; }
+        queueMicrotask(() => { if (active()) recover(); });
+      };
+      return candidate;
+    });
+    const candidate = result.renderer;
+    // Three filters intentional destruction. Also watch the device itself,
+    // including a lost promise that already settled during initialization.
+    if (candidate.backend.device) {
+      candidate.backend.device.lost.then(candidate.onDeviceLost);
+      await Promise.resolve();
+    }
+    if (!active()) { await candidate.dispose(); return; }
     ({renderer,backend} = result);
+    if (lost.has(renderer) || (backend === 'webgl2' && renderer.getContext().isContextLost())) {
+      if (restore) throw Error('Device lost while restoring ' + backend);
+      return recover();
+    }
     limit = renderer.backend.device?.limits?.maxTextureDimension2D ??
       renderer.getContext().getParameter(renderer.getContext().MAX_RENDERBUFFER_SIZE);
     const canvas = renderer.domElement;
@@ -169,15 +202,11 @@ export function mountScene(element, bytes, {
     controls.saveState();
     controls.addEventListener('change',invalidate);
     listen(canvas);
-    const lost = () => queueMicrotask(() => { if (active()) recover(); });
-    renderer.onDeviceLost = lost;
-    // Three filters intentional destruction. Also watch the device itself.
-    renderer.backend.device?.lost.then(lost);
     renderer.onError = e => { if (active()) fail(e,'RENDERER'); };
-    canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); lost(); }, {signal:events.signal});
-    if (restore) render(performance.now(), true);
+    // Three's WebGL backend forwards webglcontextlost to onDeviceLost.
+    if (restore && frameCount && !document.hidden) render(performance.now(), true);
+    else invalidate();
     onStatus({backend,target,reason:result.reason});
-    invalidate();
   }
   async function recover() {
     if (stopped || recovering) return;

@@ -21,9 +21,37 @@ focus the canvas and use the arrow keys to rotate it.
 [build.mjs](build.mjs) compiles [knot.kern](knot.kern), checks the module
 imports, verifies positions and normals against direct trigonometry for all
 three knots at both radius limits, and checks guard bytes and invalid inputs.
-It then embeds the tested module into [index.html.in](index.html.in).
+It then embeds the tested wasm64 module and [raw renderer](raw-renderer.mjs)
+into [index.html.in](index.html.in). It also writes the checked wasm32
+artifact to `dist/wasm/webgl/knot32.wasm`.
 This comparison now builds with the Go reference CLI. Use trusted code only.
 See the [Three.js example](../../../examples/web-graphics/README.md) for the checked host.
+
+## Compare knot rendering paths
+
+After the build above, install the Three.js example dependencies and run
+the benchmark with Chrome.
+
+```sh
+npm ci --prefix examples/web-graphics
+node examples/web-graphics/test/knot-bench.mjs > knot.jsonl
+```
+
+Select paths with `raw`, `webgl2` or `webgpu` arguments. Set `CHROME_BIN` to
+override the Chrome executable. Use `--quick` for a short smoke test. Each
+path uses the same wasm32 bytes, orthographic framing, orbit and edit
+sequence at 1200 × 780 and DPR 1. The raw path uses this demo's shader.
+Three uses a standard material, lighting and its own output pass.
+
+Each JSON line reports 600 frames following 120 warmup frames. The
+`ms` percentiles cover animation callback intervals and host CPU times.
+Generation includes the checked Wasm call, copy covers the host-owned
+vertex array, and validation includes bounds recomputation. Submission
+includes issuing upload and draw commands. GPU completion and presentation
+are outside these measurements. A separate replay observes vertex and
+index uploads at the graphics API, excluding uniforms. Resource counts
+come from the raw renderer's buffer and program allocations or Three's
+`renderer.info.memory`, which includes internal resources.
 
 ## What crosses the boundary
 

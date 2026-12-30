@@ -62,7 +62,7 @@ export function openScene(bytes, {target = 'wasm32', assets = []} = {}) {
     if (view.buffer !== buffer) throw Error('Scene memory changed after reservation');
     return view;
   }
-  function step(frame) {
+  function step(frame, timing) {
     if (failure) throw failure;
     if (pending) throw diagnose(Error('Previous scene step is pending'), 'FRAME', target);
     pending = true;
@@ -71,10 +71,17 @@ export function openScene(bytes, {target = 'wasm32', assets = []} = {}) {
       const bytes = range(input, 80);
       code = 'FRAME';
       const values = {...frame, tick, setup};
+      if (typeof TESTING !== 'undefined' && TESTING && timing) timing.input = performance.now();
       encodeInput(bytes, values);
+      if (typeof TESTING !== 'undefined' && TESTING && timing) timing.input = performance.now()-timing.input;
       checkPick(values.pick, registry);
       code = 'TRAP';
+      if (typeof TESTING !== 'undefined' && TESTING && timing) timing.generation = performance.now();
       const length = library.call('scene_step', state, input, output, capacity);
+      if (typeof TESTING !== 'undefined' && TESTING && timing) {
+        timing.validation = performance.now();
+        timing.generation = timing.validation-timing.generation;
+      }
       code = 'MEMORY';
       const data = range(output, capacity);
       code = 'FRAME';
@@ -83,6 +90,7 @@ export function openScene(bytes, {target = 'wasm32', assets = []} = {}) {
         throw Error('scene_step returned ' + length + (reason ? ' (' + reason + ')' : ''));
       }
       const staged = registry.stage(data.subarray(0, length));
+      if (typeof TESTING !== 'undefined' && TESTING && timing) timing.validation = performance.now()-timing.validation;
       return {...staged, commit() {
         if (failure) throw failure;
         staged.commit();

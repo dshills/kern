@@ -29,7 +29,8 @@ export function attachKnot(THREE, library, geometry) {
   if (Number(bytes) !== size) throw Error('Unexpected knot layout');
   const ptr = library.reserve(size);
   const data = new THREE.InterleavedBuffer(new Float32Array(count * 6), 6);
-  data.setUsage(THREE.DynamicDrawUsage);
+  // Three's common renderer uploads DynamicDrawUsage attributes on every
+  // frame. Use versioned needsUpdate below so an orbit leaves vertices alone.
   let previous;
   const stats = {calls: 1, meshCalls: 0, copiedBytes: 0, vertexUpdates: 0, indexUpdates: 0};
 

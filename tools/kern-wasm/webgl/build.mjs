@@ -60,7 +60,9 @@ function verify(target, bytes) {
   }
   console.log(bytes.length + ' bytes of ' + target + '. Mesh and buffer checks passed.');
   if (target !== 'wasm64') return;
-  const page = readFileSync(src + '/index.html.in', 'utf8');
+  // Inline the same shader and draw path exercised by the knot benchmark.
+  const renderer = readFileSync(src + '/raw-renderer.mjs', 'utf8').replace(/^export /gm, '');
+  const page = readFileSync(src + '/index.html.in', 'utf8').replace('/*RAW_RENDERER*/', () => renderer);
   writeFileSync(dest + '/index.html', page.replace('WASM_BASE64', bytes.toString('base64')));
   console.log(dest + '/index.html');
 }
