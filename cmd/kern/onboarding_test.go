@@ -26,8 +26,8 @@ func TestOnboarding(t *testing.T) {
 	if !strings.Contains(invoke(0, "guide", "--search", "BoUnDs"), "costs") {
 		t.Fatal("missing result")
 	}
-	for _, name := range []string{"start", "ownership", "costs", "testing", "agents"} {
-		if !strings.Contains(invoke(0, "guide"), name) || !strings.HasPrefix(invoke(0, "guide", name), "# ") {
+	for _, name := range []string{"start", "ownership", "costs", "testing", "agents", "verification", "performance"} {
+		if !strings.Contains(invoke(0, "guide"), name+" ") || !strings.HasPrefix(invoke(0, "guide", name), "# ") {
 			t.Fatal(name)
 		}
 	}

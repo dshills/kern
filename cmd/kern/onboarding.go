@@ -70,7 +70,7 @@ func guideCommand(args []string, out io.Writer) int {
 			continue
 		}
 		title, _, _ := strings.Cut(body, "\n")
-		matches = append(matches, fmt.Sprintf("  %-12s%s", name, strings.TrimPrefix(title, "# ")))
+		matches = append(matches, fmt.Sprintf("  %-12s  %s", name, strings.TrimPrefix(title, "# ")))
 	}
 	if len(matches) == 0 {
 		return fail(out, "CLI_INVALID_FLAGS", "no matching guide. Run kern guide to list topics")
