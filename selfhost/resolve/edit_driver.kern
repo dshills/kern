@@ -42,7 +42,7 @@ func reject_edit(cfg: view[Driver], req: view[MachineRequest], path: view[]u8, f
 
 // Parse the edited bytes in memory. Do not load the unedited contents from
 // disk a second time or save anything to the project, even on success.
-func recheck_edits(cfg: view[Driver], root: view[]u8, original: view[Graph], req: view[MachineRequest], pieces: view[]Piece) -> Result[i32, io.IoErr] {
+func recheck_edits(cfg: view[Driver], root: view[]u8, original: view[Graph], req: view[MachineRequest], pieces: view[]Piece, rules: view[NameTable], entries: view[Vec[str.String]]) -> Result[i32, io.IoErr] {
     errors := new_diagnostics()
     updated := new_graph()
     updated.enforce_budgets = true
@@ -80,6 +80,7 @@ func recheck_edits(cfg: view[Driver], root: view[]u8, original: view[Graph], req
     result.push(125u8)
     if errors.len() == 0usize { connect_modules(updated, root, cfg.std.as_view(), false, true, errors) }
     if errors.len() == 0usize {
+        updated.permissions(rules, entries)
         idx := resolve_graph(updated, errors)
         if errors.len() == 0usize {
             tests := Vec[TestSpec].new()
@@ -96,9 +97,9 @@ func edit_project(cfg: edit[Driver], req: view[MachineRequest], cwd: view[]u8, f
     root := root_dir(cwd, first.as_view())
     m := io.join(root.as_view(), "kern.mod")
     entries := Vec[str.String].new()
+    defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
     if regular(m.as_view()) {
         data := io.read_file(m.as_view())?
-        defaults := Defaults { stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
         valid := parse_manifest(data.as_view(), root.as_view(), entries, defaults, true, true)
         if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
             return edit_error(cfg, "PROJECT_INVALID", "invalid manifest or missing entry")
@@ -126,7 +127,7 @@ func edit_project(cfg: edit[Driver], req: view[MachineRequest], cwd: view[]u8, f
     if failure.reason != 0usize {
         return reject_edit(cfg, req, original.sources.get(0usize).as_view(), failure)
     }
-    return recheck_edits(cfg, root.as_view(), original, req, pieces.as_view())
+    return recheck_edits(cfg, root.as_view(), original, req, pieces.as_view(), defaults.rules, entries)
 }
 
 func run_edit(cfg: edit[Driver], cwd: view[]u8, command: view[]u8) -> Result[i32, io.IoErr] {

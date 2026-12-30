@@ -75,6 +75,7 @@ accepted it. Agreement alone would have missed the bug.
 | Output cleanup | Effects included a destructor on a first write and a whole-record destructor on partial failure. | Track initialized fields across branches, replacements, forwarding and error returns. Check actual destructor order on both paths. |
 | Test integration | Three bootstrap examples lacked fixture expectations. | The ordinary execution harness checks their output, including the order in which queued jobs are destroyed. |
 | Native test discovery | The driver tried to call bodyless C declarations named `test_*`. It stopped at the first expected trap in the stack example. | Reject external test declarations. Check all 13 trap kinds in child processes. Reject mismatches, ordinary returns, explicit exits and malformed directives. |
+| Module policy | The native driver rejected valid `caps` manifests. Its first implementation pointed implicit socket cleanup at an entire match. | [Compare denials](../../tests/selfhost_caps_test.go) against Go for all twelve categories in debug and release, including the socket binding span. Check transitive calls, callbacks, cleanup, edits and a policy change between cached builds. |
 | Test capabilities | Both checkers accepted a test with `needs { meter }`. Go then reported an internal lowering error and Kern reported a missing body. | Reject capabilities on tests and hooks with `TEST_SIGNATURE` at the declaration, even when filtered out. Exercise a working `provide` block that calls a helper with `needs`. |
 | Test isolation | Two tests incremented the same thread-local counter and the second observed 2. An early `exit(0)` also skipped the remaining tests. | Start a fresh child for each test. Check the counter, output order after an early exit, single-test selection and invalid indices. |
 | Test selection | A passing suite hid a different execution order. The entry module came before an imported file with an earlier name. | Sort by displayed file and byte position. Keep the binary ordinal with each declaration. Verify the actual output from each selected function and check that hooks run only for their own file. |
@@ -481,6 +482,16 @@ accepted it. Agreement alone would have missed the bug.
   Generated LLVM functions carried the sanitizer attributes. Inspection of
   the instrumented counter confirmed both memory checks and atomic callbacks
   in the respective builds. These executions sample thread schedules.
+- On macOS arm64 and Linux x86-64, denying every capability to the
+  compiler's own modules produced the same 581 diagnostics in both
+  checkers, including their order, messages and byte ranges. Both
+  accepted the same source with the required permissions granted.
+  Checking each of the 181 standalone `tests/run/*.kern` programs as
+  the sole entry under `"caps": {"*": []}` produced identical sets of
+  denied capabilities for every program. Of those, 157 matched exactly.
+  The other 24 differed in individual sites, chiefly the attribution of
+  implicit cleanup. The native compiler also reports some closure and
+  constant references separately.
 - On macOS and Linux the two checkers agreed on the diagnostic code
   and span for nine invalid loop, slice and method calls in debug and
   release. In a live session, replacing `working` with `lib.TAB` kept

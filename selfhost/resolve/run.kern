@@ -16,6 +16,7 @@ const EMIT_IR_JSON: usize = 11usize
 const EXPLAIN_OWNERSHIP: usize = 12usize
 const SHOW_REACH: usize = 13usize
 const GATE: usize = 14usize
+const CHECK_POLICY: usize = 15usize
 
 impl Driver {
     // Project queries do not link. Gate takes its input only from flags and files.
@@ -81,7 +82,7 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     root := root_dir(cwd, first.as_view())
     m := io.join(root.as_view(), "kern.mod")
     entries := Vec[str.String].new()
-    defaults := Defaults { stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+    defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
     manifest_found := regular(m.as_view())
     if cfg.emit == GATE && cfg.baseline.len() == 0usize {
         if !manifest_found {
@@ -123,6 +124,7 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
         return problem(cfg, "", "CLI_INVALID_FLAGS", "check supports only hosted targets", 2i32)
     }
     if cfg.emit == GATE { return run_gate(cfg, cwd, root.as_view(), entries) }
+    if cfg.check || cfg.build || cfg.run || cfg.test { cfg.rules = replace(defaults.rules, NameTable.new()) }
     if cfg.stack == 0u64 { cfg.stack = defaults.stack }
     if cfg.opt == 0usize { cfg.opt = defaults.opt }
     if cfg.hooks && (cfg.opt == RELEASE_BUILD || (cfg.test && cfg.opt == 0usize)) {
@@ -155,6 +157,7 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     if inspection(emit) { g.trim_prefix = str.String.from(cfg.prefix.as_view()) }
     errors := new_diagnostics()
     load(g, root, cfg.std.as_view(), entries, emit == EMIT_TESTS || cfg.check, errors)
+    g.permissions(cfg.rules, entries)
     if emit == EXPLAIN_OWNERSHIP && errors.len() == 0usize {
         if cfg.ownership.line == 0u64 && !cfg.ownership.present {
             return problem(cfg, "", "API_MISSING_SPAN", "explain-ownership requires a span", 2i32)

@@ -131,9 +131,15 @@ impl Function {
     }
 
     func destroy(edit self, layouts: view[Vec[Layout]], id: usize, at: Span) {
+        self.destroy_slot(layouts, id, at, false)
+    }
+
+    func destroy_slot(edit self, layouts: view[Vec[Layout]], id: usize, at: Span, automatic: bool) {
         slot := self.Slots.as_view()[id]
         if self.Live.as_view()[id] && !slot.Borrowed && Owns(layouts, slot.ty) {
-            self.effect(Drop, id, 0usize, 0usize, at)
+            step := Op(Drop, Void, id, 0usize, 0usize, at)
+            step.internal = automatic
+            self.code.push(step)
             self.live(id, false)
         }
     }
@@ -142,7 +148,7 @@ impl Function {
         i := self.Slots.len()
         while i > mark {
             i = i - 1usize
-            self.destroy(layouts, i, at)
+            self.destroy_slot(layouts, i, at, true)
         }
     }
 }

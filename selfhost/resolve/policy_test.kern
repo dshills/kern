@@ -1,0 +1,15 @@
+module resolve
+import "ir"
+import "std/json"
+
+func test_manifest_permissions() {
+    rules := NameTable.new()
+    match json.parse("{\"*\":[\"io\"],\"dependencies\":[],\"lib\":[\"all\"],\"app\":[\"fs\",\"clock\"]}") {
+        Ok(v) => expect(parse_policy(v, rules))
+        Err(e) => expect(false)
+    }
+    expect(allowed_caps(rules, "app", true) == (ir.CapFS | ir.CapClock))
+    expect(allowed_caps(rules, "other", true) == ir.CapIO)
+    expect(allowed_caps(rules, "lib", false) == ir.CapAll)
+    expect(allowed_caps(rules, "other", false) == 0usize)
+}

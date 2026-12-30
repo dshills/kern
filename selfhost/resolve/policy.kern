@@ -1,0 +1,259 @@
+// Module permissions in kern.mod are separate from provider injection.
+// An absent rule grants everything. An empty list grants nothing.
+module resolve
+import "ir"
+import "syntax"
+import "std/json"
+import "std/str"
+
+func cap_label(bit: usize) -> str.String {
+    if bit == ir.CapClock { return str.String.from("clock") }
+    if bit == ir.CapEnv { return str.String.from("env") }
+    if bit == ir.CapFFI { return str.String.from("ffi") }
+    if bit == ir.CapFS { return str.String.from("fs") }
+    if bit == ir.CapIO { return str.String.from("io") }
+    if bit == ir.CapMem { return str.String.from("mem") }
+    if bit == ir.CapNet { return str.String.from("net") }
+    if bit == ir.CapProcess { return str.String.from("process") }
+    if bit == ir.CapRand { return str.String.from("rand") }
+    if bit == ir.CapSignal { return str.String.from("signal") }
+    if bit == ir.CapThreads { return str.String.from("threads") }
+    return str.String.from("unsafe")
+}
+
+func cap_bit(name: view[]u8) -> usize {
+    if str.equal(name, "all") { return ir.CapAll }
+    bit := 1usize
+    while bit <= ir.CapUnsafe {
+        label := cap_label(bit)
+        if label.equals(name) { return bit }
+        bit = bit * 2usize
+    }
+    return 0usize
+}
+
+func parse_policy(value: view[json.Value], rules: edit[NameTable]) -> bool {
+    match value {
+        Object(fields) => {
+            last := NameTable.new()
+            for i in 0usize..fields.len() { last.insert(fields.get(i).key.as_view(), i + 1usize) }
+            for i in 0usize..fields.len() {
+                with field := fields.get(i) {
+                    if field.key.len() == 0usize { return false }
+                    if lookup(last, field.key.as_view()) != i + 1usize { continue }
+                    mask := 0usize
+                    match field.value {
+                        Array(items) => {
+                            for item in items.as_view() {
+                                match item {
+                                    Text(name) => {
+                                        bit := cap_bit(name.as_view())
+                                        if bit == 0usize { return false }
+                                        mask = mask | bit
+                                    }
+                                    _ => return false
+                                }
+                            }
+                        }
+                        _ => return false
+                    }
+                    rules.insert(field.key.as_view(), mask + 1usize)
+                }
+            }
+            return true
+        }
+        _ => return false
+    }
+}
+
+func allowed_caps(rules: view[NameTable], name: view[]u8, entry: bool) -> usize {
+    id := lookup(rules, name)
+    if id == 0usize && !entry { id = lookup(rules, "dependencies") }
+    if id == 0usize { id = lookup(rules, "*") }
+    if id == 0usize { return ir.CapAll }
+    return id - 1usize
+}
+
+impl Graph {
+    func permissions(edit self, rules: view[NameTable], entries: view[Vec[str.String]]) {
+        if rules.entries.len() == 0usize { return }
+        roots := NameTable.new()
+        for path in entries.as_view() {
+            if !str.ends_with(path.as_view(), "_test.kern") { roots.insert(path.as_view(), 1usize) }
+        }
+        modules := NameTable.new()
+        for f in self.files.as_view() {
+            if !f.standard && map_has(roots, f.path.as_view()) { modules.insert(f.ast.module_name(), 1usize) }
+        }
+        restricted := false
+        for f in self.files.as_view() {
+            mask := ir.CapAll
+            if !f.standard && !str.ends_with(f.path.as_view(), "_test.kern") {
+                with name := f.ast.module_name() { mask = allowed_caps(rules, name, map_has(modules, name)) }
+                if mask != ir.CapAll { restricted = true }
+            }
+            self.allowed.push(mask)
+        }
+        if !restricted { self.allowed.clear() }
+    }
+}
+
+// Test siblings must never supply declarations to production code or
+// instantiate generic functions solely for a test. Keep the exact checked
+// source bytes and import edges, including dependencies imported by tests.
+func check_production(g: view[Graph], filter: view[TestFilter], errors: edit[Diagnostics]) {
+    prod := new_graph()
+    files := Vec[usize].new()
+    modules := Vec[usize].new()
+    modules.resize(g.files.len(), 0usize)
+    for f in g.files.as_view() {
+        if !f.standard && str.ends_with(f.path.as_view(), "_test.kern") { files.push(0usize); continue }
+        prod.allowed.push(g.allowed.as_view()[files.len()])
+        files.push(prod.files.len())
+        bytes := Vec[u8].new()
+        bytes.extend(f.ast.source())
+        prod.include(f.path.as_view(), "", f.standard, bytes, errors)
+        if errors.len() != 0usize { return }
+        with mid := modules.at(f.mid) { mid = prod.files.get(prod.files.len() - 1usize).mid }
+    }
+    for edge in g.edges.as_view() {
+        file := files.as_view()[edge.origin.file]
+        if file == 0usize && edge.origin.file != 0usize { continue }
+        prod.edges.push(Edge { origin: Ref { file: file, node: edge.origin.node },
+            source: modules.as_view()[edge.source], target: modules.as_view()[edge.target] })
+    }
+    idx := resolve_graph(prod, errors)
+    if errors.len() != 0usize { return }
+    report := str.String.new()
+    tests := Vec[TestSpec].new()
+    check_types(prod, idx, false, CHECK_POLICY, report, tests, filter, errors)
+}
+
+func deny_cap(seen: edit[NameTable], f: view[Unit], at: ir.Span, bit: usize, detail: view[]u8, errors: edit[Diagnostics]) {
+    // Multiple specializations and cleanup exits can name the same site.
+    key := str.String.new()
+    position(f.path.as_view(), at.Start, at.End, key)
+    key.push(58u8)
+    key.push_u64(u64(bit))
+    if map_has(seen, key.as_view()) { return }
+    seen.insert(key.as_view(), 1usize)
+    msg := str.String.from("module \"")
+    msg.push_str(f.ast.module_name())
+    msg.push_str("\" uses capability \"")
+    name := cap_label(bit)
+    msg.push_str(name.as_view())
+    msg.push_str("\"")
+    msg.push_str(detail)
+    msg.push_str(", which kern.mod does not permit")
+    errors.add(f.path.as_view(), at.Start, at.End, "CAP_DENIED", msg.as_view())
+}
+
+// Only typed unsafe calls get an operation diagnostic. The enclosing
+// block is checked separately, and callers of a safe wrapper are exempt.
+func deny_unsafe_call(seen: edit[NameTable], ctx: view[Lowering], f: view[Unit], use: UnsafeUse, errors: edit[Diagnostics]) {
+    node := use.node
+    if f.ast.kind(node) != syntax.N_CALL { return }
+    // An unused generic still requires permission for its block, but has
+    // no emitted operation. Only look for instances on a denied call.
+    at := ir_span(f, node)
+    emitted := false
+    for item in ctx.work.as_view() {
+        def := ctx.templates.as_view()[item.scope]
+        if def.file != use.file { continue }
+        body := ir_span(f, def.node)
+        if body.Start <= at.Start && at.End <= body.End { emitted = true; break }
+    }
+    if !emitted { return }
+    callee := f.ast.child(node, 0usize)
+    if f.ast.kind(callee) == syntax.N_INDEX { callee = f.ast.child(callee, 0usize) }
+    detail := str.String.from(" (via `")
+    with name := f.ast.spelling(callee) {
+        if str.equal(name, "held") || str.equal(name, "try_acquire") {
+            detail.push_str("Mutex.")
+        } else if str.equal(name, "alloc") || str.equal(name, "alloc_zeroed") || str.equal(name, "realloc") || str.equal(name, "free") {
+            detail.push_str("SystemAllocator.")
+        } else if !str.starts_with(name, "ptr_") && !str.equal(name, "asm") { return }
+        detail.push_str(name)
+        detail.push_str("`)")
+    }
+    deny_cap(seen, f, at, ir.CapUnsafe, detail.as_view(), errors)
+}
+
+func policy_errors(g: view[Graph], idx: view[Index], c: view[Typing], ctx: view[Lowering], program: view[ir.Program], errors: edit[Diagnostics]) {
+    seen := NameTable.new()
+    libraries := Vec[bool].new()
+    for i in 1usize..g.files.len() {
+        with f := g.files.get(i) {
+            libraries.push(f.standard)
+            mask := g.allowed.as_view()[i]
+            if (mask & (ir.CapUnsafe | ir.CapFFI)) == (ir.CapUnsafe | ir.CapFFI) { continue }
+            for n in 1usize..f.ast.node_count() {
+                kind := f.ast.kind(n)
+                if kind == syntax.N_UNSAFE && (mask & ir.CapUnsafe) == 0usize {
+                    deny_cap(seen, f, ir_span(f, n), ir.CapUnsafe, " (unsafe block)", errors)
+                }
+                if kind == syntax.N_FUNC && f.ast.child(n, 6usize) != 0usize && (mask & ir.CapFFI) == 0usize {
+                    detail := str.String.from(" (extern \"C\" ")
+                    detail.push_str(f.ast.spelling(n))
+                    detail.push(41u8)
+                    deny_cap(seen, f, ir_span(f, n), ir.CapFFI, detail.as_view(), errors)
+                }
+            }
+        }
+    }
+    libraries.push(true)
+    for use in c.unsafe_uses.as_view() {
+        if use.foreign && (g.allowed.as_view()[use.file] & ir.CapFFI) == 0usize {
+            with f := g.files.get(use.file) { deny_cap(seen, f, ir_span(f, use.node), ir.CapFFI, " (foreign call)", errors) }
+        } else if !use.foreign && (g.allowed.as_view()[use.file] & ir.CapUnsafe) == 0usize {
+            deny_unsafe_call(seen, ctx, g.files.get(use.file), use, errors)
+        }
+    }
+    sites := program.capability_sites(libraries.as_view())
+    for site in sites.as_view() {
+        needed := site.Required
+        if needed == 0usize { continue }
+        mask := g.allowed.as_view()[site.File + 1usize]
+        if (needed & ir.CapDescriptor) != 0usize && ((mask | needed) & (ir.CapIO | ir.CapFS)) == 0usize { needed = needed | ir.CapIO }
+        missing := needed & (ir.CapAll ^ mask)
+        if missing == 0usize { continue }
+        at := site.At
+        if at.End == 0usize {
+            // Anonymous owners have no declaration. As in the reference
+            // IR, charge their implicit cleanup to the enclosing function.
+            def := ctx.templates.as_view()[ctx.work.as_view()[site.Caller].scope]
+            at = ir_span(g.files.get(def.file), def.node)
+        } else if site.Binding != 0usize {
+            // Automatic cleanup uses the declaration location even when
+            // several exits from the same scope emit a drop.
+            ref := idx.decls.as_view()[site.Binding - 1usize].at
+            if ref.file == site.File + 1usize {
+                with f := g.files.get(ref.file) {
+                    at = ir_span(f, ref.node)
+                    if f.ast.kind(ref.node) == syntax.N_NAME { at = binding_span(f, ref.node) }
+                }
+            }
+        }
+        detail := str.String.new()
+        if site.Target != 0usize && site.Target <= program.Funcs.len() {
+            detail.push_str(" (via `")
+            with name := program.Funcs.get(site.Target - 1usize).symbol_name() {
+                for ch in name {
+                    if ch == 91u8 { break }
+                    detail.push(ch)
+                }
+            }
+            detail.push_str("`)")
+        } else {
+            name := program.Funcs.get(site.Caller).operation_name(site.StepIndex)
+            detail.push_str(" (via `")
+            detail.push_str(name.as_view())
+            detail.push_str("`)")
+        }
+        bit := 1usize
+        while bit <= missing {
+            if (missing & bit) != 0usize { deny_cap(seen, g.files.get(site.File + 1usize), at, bit, detail.as_view(), errors) }
+            bit = bit * 2usize
+        }
+    }
+}

@@ -343,7 +343,7 @@ func check_program(g: view[Graph], idx: view[Index], show: bool, emit: usize, re
         calls := c.calls
         instances := c.instances
         first_error := errors.len()
-        if (emit == SHOW_REACH || emit == GATE) && !f.standard { c.reach_file = i }
+        if (emit == SHOW_REACH || emit == GATE || g.allowed.len() != 0usize) && !f.standard { c.reach_file = i }
         c.bodies(f, f.ast.declarations(), errors)
         c.reach_file = 0usize
         for j in first_error..errors.len() {
@@ -385,6 +385,18 @@ func check_program(g: view[Graph], idx: view[Index], show: bool, emit: usize, re
             }
             errors.append_all(findings)
         }
+    }
+    if g.allowed.len() != 0usize && errors.len() == 0usize {
+        separate := false
+        for f in g.files.as_view() {
+            if !f.standard && str.ends_with(f.path.as_view(), "_test.kern") { separate = true; break }
+        }
+        if separate {
+            check_production(g, filter, errors)
+        } else {
+            generate(g, idx, c, CHECK_POLICY, NoCosts, report, tests, errors, false, units, gate)
+        }
+        if emit == CHECK_POLICY || errors.len() != 0usize { return }
     }
     if emit == CHECK_ONLY || (emit == EMIT_TESTS && g.supervised && g.enforce_budgets) {
         if errors.len() == 0usize && c.deferred != 0usize { errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types") }

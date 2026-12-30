@@ -1,0 +1,151 @@
+// Rule 6.9. Capability requirements travel back from operations to their
+// callers. Unsafe blocks are local to a source module and checked there.
+module ir
+import "std/str"
+
+const CapClock: usize = 1usize
+const CapEnv: usize = 2usize
+const CapFFI: usize = 4usize
+const CapFS: usize = 8usize
+const CapIO: usize = 16usize
+const CapMem: usize = 32usize
+const CapNet: usize = 64usize
+const CapProcess: usize = 128usize
+const CapRand: usize = 256usize
+const CapSignal: usize = 512usize
+const CapThreads: usize = 1024usize
+const CapUnsafe: usize = 2048usize
+const CapAll: usize = 4095usize
+// Internal requirement satisfied by either fs or io.
+const CapDescriptor: usize = 4096usize
+
+func host_cap(name: view[]u8) -> usize {
+    if listed(name, "io_flush_stdout io_is_terminal") { return CapIO }
+    if listed(name, "io_read io_read_timeout io_write io_close io_seek io_fstat") { return CapDescriptor }
+    if listed(name, "io_argc io_arg proc_env_count proc_env_at") { return CapEnv }
+    if listed(name, "io_open io_remove io_mkdir io_rmdir io_kind io_list io_temp io_stat io_rename io_link io_symlink io_chmod io_readlink io_realpath io_getcwd io_sync io_set_len io_flock io_lock_range") { return CapFS }
+    if listed(name, "proc_spawn proc_pid proc_wait proc_signal proc_release proc_flush_inherited proc_close proc_read proc_write exit") { return CapProcess }
+    if listed(name, "now_ns time_sleep_ns time_wall_ns") { return CapClock }
+    if str.starts_with(name, "signal_") { return CapSignal }
+    if str.starts_with(name, "net_") { return CapNet }
+    if str.starts_with(name, "mem_") { return CapMem }
+    if str.equal(name, "rand_fill") { return CapRand }
+    if str.equal(name, "yield") { return CapThreads }
+    return 0usize
+}
+
+func direct_cap(s: Step) -> usize {
+    if s.op == HostCall {
+        sig := signature(s.x)
+        return host_cap(sig.name.as_view())
+    }
+    if s.op == Print || s.op == PrintBytes || s.op == Text || s.op == Newline { return CapIO }
+    if s.op == Spawn || s.op == NewScope || (s.op >= Park && s.op <= WakeAll) { return CapThreads }
+    return 0usize
+}
+
+struct CapSite { File: usize; At: Span; Required: usize; Target: usize; Binding: usize; Caller: usize; StepIndex: usize }
+
+impl Function {
+    // A one-based node identifies either the referenced function or the
+    // cleanup for a layout. The latter includes release hooks and nested drops.
+    func cap_target(view self, layouts: view[Vec[Layout]], count: usize, s: Step) -> usize {
+        if s.op == Call || s.op == CallAddr || s.op == ArrayClone || s.op == FunctionRef || s.op == MakeClosure { return s.x + 1usize }
+        ty := Void
+        if s.op == Drop { ty = self.Slots.as_view()[s.x].ty }
+        if s.op == DropField {
+            owner := self.Slots.as_view()[s.x].ty
+            ty = layouts.get(owner - Aggregate).Fields.as_view()[s.z - 1usize]
+        }
+        if s.op == Write { ty = self.code.as_view()[s.y].ty }
+        if s.op == VecClear || s.op == VecResize || s.op == VecRemovePrefix { ty = self.code.as_view()[s.x].ty }
+        if ty < Aggregate { return 0usize }
+        // A release guard only invokes its hook. Keep the function as the
+        // target so a denial can identify the method that will run.
+        with layout := layouts.get(ty - Aggregate) {
+            if layout.Kind == ReleaseGuard { return layout.Destructor }
+        }
+        return count + (ty - Aggregate) + 1usize
+    }
+
+    func operation_name(view self, index: usize) -> str.String {
+        s := self.code.as_view()[index]
+        if s.op == HostCall {
+            sig := signature(s.x)
+            if sig.name.equals("yield") { return str.String.from("yield_now") }
+            return replace(sig.name, str.String.new())
+        }
+        if s.op == Newline { return str.String.from("println") }
+        if s.op == PrintBytes && s.y == 1usize { return str.String.from("eprint_str") }
+        if s.op == Text || s.op == PrintBytes { return str.String.from("print_str") }
+        if s.op == Print {
+            ty := self.step_type(s.x)
+            if ty == Bool { return str.String.from("print_bool") }
+            if ty == S64 { return str.String.from("print_i64") }
+            return str.String.from("print_u64")
+        }
+        if s.op == Spawn && s.x != 0usize { return str.String.from("scope.spawn") }
+        if s.op == Spawn { return str.String.from("thread.spawn") }
+        if s.op == NewScope { return str.String.from("thread.scope") }
+        if s.op == Park { return str.String.from("park") }
+        if s.op == ParkNs { return str.String.from("park_ns") }
+        if s.op == WakeOne { return str.String.from("unpark_one") }
+        if s.op == WakeAll { return str.String.from("unpark_all") }
+        return str.String.from("an operation")
+    }
+}
+
+impl Program {
+    func capability_sites(view self, libraries: view[]bool) -> Vec[CapSite] {
+        graph := self.cleanup_graph()
+        count := self.Funcs.len()
+        masks := Vec[usize].new()
+        sites := Vec[CapSite].new()
+        for i in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.get(i) {
+                library := libraries[fn.File]
+                mask := CapAll | CapDescriptor
+                bits := 0usize
+                if fn.CName.len() != 0usize { bits = CapFFI }
+                if library {
+                    with name := fn.symbol_name() {
+                        if listed(name, "io.read_stdin io.write_stdout io.write_stderr") { bits = bits | CapIO }
+                        // Process plumbing uses workers and inherits the
+                        // environment internally. Only require process here.
+                        if listed(name, "process.gather process.gather_timed") {
+                            bits = bits | CapProcess
+                            mask = mask ^ CapThreads
+                        }
+                        if str.starts_with(name, "Command.") { mask = mask ^ CapEnv }
+                    }
+                }
+                masks.push(mask)
+                for j in 0usize..fn.code.len() {
+                    s := fn.code.as_view()[j]
+                    target := fn.cap_target(self.Layouts, count, s)
+                    direct := direct_cap(s)
+                    if target != 0usize { graph.edge(i, target - 1usize) }
+                    bits = bits | direct
+                    if !library && (target != 0usize || direct != 0usize) {
+                        binding := 0usize
+                        at := s.at
+                        if s.op == Drop && s.internal {
+                            binding = fn.Slots.as_view()[s.x].decl
+                            if binding == 0usize { at = zero[Span]() }
+                        }
+                        sites.push(CapSite { File: fn.File, At: at, Required: direct, Target: target,
+                            Binding: binding, Caller: i, StepIndex: j })
+                    }
+                }
+                graph.add(i, bits & mask)
+            }
+        }
+        graph.propagate_masked(masks.as_view())
+        for i in 0usize..sites.len() {
+            with site := sites.at(i) {
+                if site.Target != 0usize { site.Required = site.Required | graph.bits.as_view()[site.Target - 1usize] }
+            }
+        }
+        return sites
+    }
+}

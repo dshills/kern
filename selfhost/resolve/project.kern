@@ -101,7 +101,7 @@ func valid_stack(bytes: u64) -> bool {
     return bytes >= 65536u64 && bytes <= 1073741824u64
 }
 
-struct Defaults nocopy { stack: u64; opt: usize; output: str.String; target: str.String }
+struct Defaults nocopy { rules: NameTable; stack: u64; opt: usize; output: str.String; target: str.String }
 
 // An empty kern.mod marks the root. Only commands without explicit
 // files require an entry, which the caller checks after parsing.
@@ -164,6 +164,8 @@ func manifest(v: view[json.Value], root: view[]u8, entries: edit[Vec[str.String]
                         Text(env) => { if !env.equals("hosted") { return false } }
                         _ => return false
                     }
+                } else if hosted && field.key.equals("caps") {
+                    if !parse_policy(field.value, defaults.rules) { return false }
                 } else if field.key.equals("entry") {
                     match field.value {
                         Array(items) => {

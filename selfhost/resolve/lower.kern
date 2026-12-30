@@ -22,7 +22,7 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
     program := ir.New()
     ctx := lowering(g, c)
     if emit == EXPLAIN_OWNERSHIP { ctx.report.select(g.files.get(g.ownership.file), g.ownership, idx, c) }
-    ctx.source_effects = inspection(emit)
+    ctx.source_effects = inspection(emit) || emit == CHECK_POLICY
     if ctx.source_effects { c.qualify_names(g, idx) }
     entry := idx.global(g.files.get(1usize).mid, "main")
     fid := 0usize
@@ -66,7 +66,7 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
         if errors.len() != 0usize { return }
     }
     scope := ctx.targets.as_view()[entry]
-    inspect := emit == CHECK_ONLY || inspection(emit)
+    inspect := emit == CHECK_ONLY || emit == CHECK_POLICY || inspection(emit)
     missing := !inspect && emit != EMIT_TESTS && scope == 0usize
     if !inspect && emit != EMIT_TESTS && !missing {
         main := ctx.templates.as_view()[scope]
@@ -125,6 +125,7 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
         errors.add("", 0usize, 0usize, "IR_INVALID", "output cleanup failed validation")
         return
     }
+    if emit == CHECK_POLICY { policy_errors(g, idx, c, ctx, program, errors); return }
     if emit == EXPLAIN_OWNERSHIP {
         report := replace(ctx.report, new_ownership_report())
         ownership_rows(g, ctx, program, c, report, text)

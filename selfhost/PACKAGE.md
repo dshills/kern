@@ -38,6 +38,13 @@ it retries the last compatible failing input before generating new ones.
 A passing retry leaves the full set of scheduled cases intact. The session
 reports retries separately in `property_retries`.
 
+Use `caps` in `kern.mod` to restrict production modules. For example,
+`"caps": {"app": ["io"], "dependencies": []}` permits printing in
+`app` and denies restricted operations in imported project modules.
+`kern check` reports violations as `CAP_DENIED`. The same checks run
+before building, running or testing, including in `kern dev`.
+Test files are exempt. These compile-time checks do not isolate a process.
+
 To reuse LLVM and C runtime objects between builds, pass `--cache=DIR` to
 `kern build`. Choose a private directory you trust. The compiler uses
 `sha256sum` or `shasum` and recompiles on a miss. It always rechecks the

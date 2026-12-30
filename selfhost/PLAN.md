@@ -86,7 +86,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `run [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
 | `test [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
 
-The hosted commands read `entry`, `output`, `opt`, `stack_bytes` and
+The hosted commands read `entry`, `output`, `opt`, `stack_bytes`, `caps` and
 `env` (hosted only) from `kern.mod`. An empty manifest marks the project
 root. If a field occurs more than once, only its last value counts.
 An optional `schema_version` must be supported and does not set the
@@ -98,6 +98,24 @@ commands that link accept `--stack-bytes=N`, repeated `--c-source=FILE.c`
 and debug-only `--test-hooks`. A source or link error leaves an existing
 binary in place. The compiler renames a completed file into place and
 stages a sibling copy if the temporary directory is on a different mount.
+
+### Checking module permissions
+
+`check`, `build`, `run`, `test` and `dev` enforce the
+[module policy](../docs/capabilities.md) in `kern.mod`. For example,
+`"caps": {"app": ["io"], "dependencies": []}` allows the entry module
+`app` to print and denies all listed capabilities to project dependencies.
+An explicit module rule wins over `dependencies`, then `*` supplies the
+fallback. An unmatched module or one granted `all` is unrestricted.
+
+The [checker](resolve/policy.kern) checks production files separately
+from test siblings. It examines unsafe blocks and foreign declarations
+even in unused generic functions. The [IR analysis](ir/policy.kern)
+follows calls, function values, closures and cleanup before inlining.
+Violations report `CAP_DENIED` before linking or executing the program.
+Structured edit previews report violations in the proposed source.
+Restricted projects recheck all bodies on a changed snapshot in `dev`.
+The session can still reuse unchanged objects and select affected tests.
 
 ### Reusing objects across builds
 

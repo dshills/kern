@@ -102,6 +102,11 @@ impl EffectGraph {
     }
 
     func propagate(edit self) {
+        masks := Vec[usize].new()
+        self.propagate_masked(masks.as_view())
+    }
+
+    func propagate_masked(edit self, masks: view[]usize) {
         while self.work.len() > 0usize {
             match self.work.pop() {
                 None => break
@@ -110,7 +115,9 @@ impl EffectGraph {
                     effects := self.bits.as_view()[id]
                     for i in 0usize..self.callers.get(id).len() {
                         caller := self.callers.get(id).as_view()[i]
-                        self.add(caller, effects)
+                        next := effects
+                        if caller < len(masks) { next = effects & masks[caller] }
+                        self.add(caller, next)
                     }
                 }
             }
@@ -120,7 +127,7 @@ impl EffectGraph {
 
 impl Program {
     // Validated IR only. Keep the same indices as Funcs, including imports.
-    func effect_graph(view self) -> EffectGraph {
+    func cleanup_graph(view self) -> EffectGraph {
         n := self.Funcs.len()
         count := n + self.Layouts.len()
         graph := EffectGraph { callers: Vec[Vec[usize]].new(), bits: Vec[usize].new(), queued: Vec[bool].new(),
@@ -139,6 +146,12 @@ impl Program {
                 for ty in layout.Fields.as_view() { graph.cleanup_edge(n + i, ty) }
             }
         }
+        return graph
+    }
+
+    func effect_graph(view self) -> EffectGraph {
+        graph := self.cleanup_graph()
+        n := self.Funcs.len()
         for i in 0usize..n {
             with fn := self.Funcs.get(i) {
                 if fn.Omitted { continue }

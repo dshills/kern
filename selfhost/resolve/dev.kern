@@ -93,7 +93,7 @@ func dev_part(key: edit[str.String], bytes: view[]u8) {
 impl DevCycle {
     func read_project(edit self, cfg: edit[Driver], opt: usize) {
         entries := Vec[str.String].new()
-        defaults := Defaults { stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+        defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
         m := io.join(self.root.as_view(), "kern.mod")
         if regular(m.as_view()) {
             valid := false
@@ -122,8 +122,10 @@ impl DevCycle {
         include_tests := self.action.equals("check") || self.action.equals("test")
         if cfg.files.len() != 0usize {
             load(self.graph, self.root.as_view(), cfg.std.as_view(), cfg.files, include_tests, self.errors)
+            self.graph.permissions(defaults.rules, cfg.files)
         } else {
             load(self.graph, self.root.as_view(), cfg.std.as_view(), entries, include_tests, self.errors)
+            self.graph.permissions(defaults.rules, entries)
         }
     }
 
@@ -206,7 +208,7 @@ impl DevSession {
         had_valid := self.valid
         eligible := had_valid && c.errors.len() == 0usize && self.config.equals(c.manifest_data.as_view())
         same := eligible && c.graph.reused == c.graph.files.len() && c.graph.prior.len() == c.graph.files.len()
-        partial := !same && eligible && c.action.equals("check") && c.graph.can_recheck(c.names, c.initializers)
+        partial := !same && eligible && c.action.equals("check") && c.graph.allowed.len() == 0usize && c.graph.can_recheck(c.names, c.initializers)
         if !partial { c.names.clear(); c.initializers.clear() }
         if !same { self.current = false }
         self.valid = false
