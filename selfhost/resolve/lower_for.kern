@@ -59,7 +59,7 @@ impl Typing {
 
     func cursor_binding(edit self, f: view[Unit], n: usize, iter: usize, owner: usize, receiver: usize, index: usize, first: usize, second: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) {
         at := ir_span(f, iter)
-        mut := self.cursor_edit(first) || self.cursor_edit(second)
+        mut := self.loop_edit(first) || self.loop_edit(second)
         getter := str.String.from("cursor_get")
         if second != 0usize { getter = str.String.from("cursor_entry") }
         if mut { getter.push_str("_mut") }
@@ -101,7 +101,7 @@ impl Typing {
     func cursor_part(edit self, decl: usize, part: usize, ctx: view[Lowering]) -> bool {
         if decl == 0usize { return part == 0usize }
         tag := self.shape(part).tag
-        if tag != EDIT && (tag != VIEW || self.cursor_edit(decl)) { return false }
+        if tag != EDIT && (tag != VIEW || self.loop_edit(decl)) { return false }
         expected := self.substitute(self.symbols.as_view()[decl].ty, ctx.bindings)
         return self.single_address(part) && self.value(part) == expected
     }
@@ -110,6 +110,8 @@ impl Typing {
     // the loop exits. The private cursor advances before the body, so
     // continue and assignments to the visible index cannot skip an update.
     func lower_for(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) {
+        decl := self.id(n)
+        second := self.loop_second(f, n)
         iter := f.ast.child(n, 0usize)
         at := ir_span(f, iter)
         if ctx.source_effects { at = ir_span(f, n) }
@@ -133,7 +135,7 @@ impl Typing {
             shape := self.shape(self.value(actual))
             if ctx.report.active && shape.tag != NAMED {
                 mode := 1usize
-                if self.place_mutable(f, iter) { mode = 2usize }
+                if self.loop_edit(decl) || self.loop_edit(second) { mode = 2usize }
                 self.explain_borrow(f, iter, iter, mode, ctx.report)
             }
             seq = self.lower_place(f, iter, ctx, fn, errors)
@@ -184,13 +186,6 @@ impl Typing {
         }
         fn.effect(ir.Store, counter, next, 0usize, at)
         aliases := ctx.aliases.len()
-        decl := self.id(n)
-        second := 0usize
-        if len(f.ast.second(n)) != 0usize {
-            for binding in self.second.as_view() {
-                if binding.slot == self.offset + n { second = binding.id }
-            }
-        }
         if cursor != 0usize {
             self.cursor_binding(f, n, iter, cursor, seq, index, decl, second, ctx, fn, errors)
         } else {

@@ -677,6 +677,27 @@ before and after these changes for all 182 runtime fixtures. We repeated
 the comparison when adding per-test process isolation. All 364 modules
 per host matched byte for byte across debug and release in both checks.
 
+## Nested sequence traversal
+
+An editor test put a loop inside another loop over the same array.
+The native checker
+reported a conflict. The Go checker accepted it, but the Go lowerer
+requested exclusive access to the mutable array even though both loops
+copied their elements. IR validation then rejected the second access.
+
+Both checkers now allow the implicit read-only traversal of the same
+local or field path. An [ordinary read, direct write or edit through
+either loop binding](../../tests/selfhost_nested_loops_test.go) still
+conflicts. The Go lowerer and native ownership report use the element
+binding to decide whether the loop needs an edit. The IR validator is
+unchanged.
+
+The [runtime regression](../../tests/run/for_nested_sequence.kern)
+computes 36 for the full product sum and 11 for the pairs with `i < j`
+on a sequence view. Both hosts produced those values. On Linux x86-64
+the array, sequence and cursor regressions also passed AddressSanitizer
+in debug and release.
+
 ## Native ownership hover and signature help
 
 The [editor checks](../../tests/selfhost_lsp_nav_test.go) ask for two

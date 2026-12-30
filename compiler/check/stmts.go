@@ -139,6 +139,9 @@ func (f *fn) finish(st *flow, s ast.Node) {
 			if a.kind == accFreeze && b.kind == accFreeze {
 				continue
 			}
+			if a.sequenceView && b.sequenceView && slices.Equal(a.pl.path, b.pl.path) {
+				continue
+			}
 			if cursorRead(a, b) || cursorRead(b, a) {
 				continue
 			}
@@ -529,16 +532,28 @@ func (f *fn) forStmt(st *flow, s *ast.For) *flow {
 	} else {
 		r = f.expr(st, s.Iter)
 	}
+	sym := f.c.info.Decls[s]
+	view := false
 	if r != nil && r.isAccess {
 		f.closeAccess(r)
+	} else if r != nil && r.pl.root != nil {
+		// A plain place has no access until the loop traverses it. Check
+		// this use against enclosing bindings and live workers. Only
+		// identical field paths can share a read-only loop's freeze.
+		kind := accView
+		if sym != nil && sym.Conv == ast.ConvEdit {
+			kind = accEdit
+		}
+		view = kind == accView && !slices.ContainsFunc(r.pl.path, func(e pathElem) bool { return e.kind != peField })
+		t := f.tick()
+		f.accs = append(f.accs, &access{pl: r.pl, kind: kind, start: t, end: t, pos: s.Iter.Span(), sequenceView: view})
 	}
 	f.finish(st, s)
 	sc := f.pushScope(s)
 	sc.isLoop = true
 	if r != nil && r.pl.root != nil {
-		f.encl = append(f.encl, &access{pl: r.pl, kind: accFreeze, start: 0, end: forever, pos: s.Iter.Span()})
+		f.encl = append(f.encl, &access{pl: r.pl, kind: accFreeze, start: 0, end: forever, pos: s.Iter.Span(), sequenceView: view})
 	}
-	sym := f.c.info.Decls[s]
 	isym := f.c.info.Decls[s.IndexKey()] // the index of `for i, x in xs`
 	out := f.loopBody(st, func(in *flow) *flow {
 		b := in.clone()

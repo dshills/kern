@@ -130,21 +130,37 @@ impl Typing {
         }
     }
 
-    func cursor_edit(view self, id: usize) -> bool {
+    func loop_second(view self, f: view[Unit], n: usize) -> usize {
+        if len(f.ast.second(n)) != 0usize {
+            for binding in self.second.as_view() {
+                if binding.slot == self.offset + n { return binding.id }
+            }
+        }
+        return 0usize
+    }
+
+    func loop_edit(view self, id: usize) -> bool {
         binding := self.symbols.as_view()[id]
         return binding.convention == 2usize && self.borrowed_element(id)
     }
 
-    // A cursor loop can share an enclosing read-only cursor's borrow.
-    // Only the implicit traversal gets this exception, never body reads.
-    func nested_cursor(view self, f: view[Unit], iter: usize, st: view[Flow]) -> bool {
-        base := iter
-        while f.ast.kind(base) == syntax.N_FIELDX || f.ast.kind(base) == syntax.N_PAREN {
-            base = f.ast.child(base, 0usize)
-        }
-        if f.ast.kind(base) != syntax.N_IDENT { return false }
+    // Only the implicit traversal can share an enclosing read-only loop's
+    // freeze. Require the same field path, not merely overlapping storage.
+    // Index expressions and calls must still run their normal access checks.
+    func nested_traversal(view self, f: view[Unit], iter: usize, st: view[Flow]) -> bool {
         for held in st.active.as_view() {
-            if held.cursor_view && held.root == self.id(base) && self.paths_overlap(f, iter, held.path) { return true }
+            if !held.loop_view { continue }
+            a := iter
+            b := held.path
+            while true {
+                a = ungroup(f, a)
+                b = ungroup(f, b)
+                if f.ast.kind(a) != f.ast.kind(b) { break }
+                if f.ast.kind(a) == syntax.N_IDENT && self.id(a) == self.id(b) { return true }
+                if f.ast.kind(a) != syntax.N_FIELDX || !str.equal(f.ast.spelling(a), f.ast.spelling(b)) { break }
+                a = f.ast.child(a, 0usize)
+                b = f.ast.child(b, 0usize)
+            }
         }
         return false
     }
@@ -155,15 +171,11 @@ impl Typing {
         cond := 0usize
         if f.ast.kind(n) == syntax.N_WHILE { cond = iter }
         first := self.id(n)
-        second := 0usize
-        if cond == 0usize && len(f.ast.second(n)) != 0usize {
-            for binding in self.second.as_view() {
-                if binding.slot == self.offset + n { second = binding.id }
-            }
-        }
-        cursor := cond == 0usize && self.shape(self.value(self.fact(iter))).tag == NAMED
-        sharing := cursor && !self.cursor_edit(first) && !self.cursor_edit(second)
-        nested := sharing && self.nested_cursor(f, iter, st)
+        second := self.loop_second(f, n)
+        tag := self.shape(self.value(self.fact(iter))).tag
+        iterable := cond == 0usize && (tag == NAMED || tag == ARRAY || tag == SLICE)
+        sharing := iterable && !self.loop_edit(first) && !self.loop_edit(second)
+        nested := sharing && self.nested_traversal(f, iter, st)
         if !nested { self.flow_expr(f, iter, READ, st, errors) }
         jumps := Vec[LoopExit].new()
         self.loop_paths(f, n, st, first, second, nested, sharing, jumps, errors)
@@ -206,7 +218,7 @@ impl Typing {
             body.bind(second, LIVE, self.borrowed_element(second), false)
             if !nested && f.ast.kind(iter) != syntax.N_RANGE {
                 hold := FREEZE
-                if sharing { hold = CURSOR_VIEW }
+                if sharing { hold = LOOP_VIEW }
                 self.hold(f, body, iter, iter, hold, st.active.len(), errors)
             }
         }

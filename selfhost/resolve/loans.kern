@@ -6,8 +6,8 @@ import "std/str"
 // frozen until the end of its body. A field-path edit is reserved while
 // later arguments run. Only reads ending before that call may overlap it.
 const FREEZE: usize = 0usize
-const CURSOR_VIEW: usize = 5usize
-struct Holding { root: usize; path: usize; write: bool; reserved: bool; cursor_view: bool; binding: usize }
+const LOOP_VIEW: usize = 5usize
+struct Holding { root: usize; path: usize; write: bool; reserved: bool; loop_view: bool; binding: usize }
 struct Overlap { found: bool; binding: usize }
 
 // A two-phase edit reserves a local or a path through its fields until
@@ -85,7 +85,7 @@ impl Typing {
             return
         }
         reserved := mode == 2usize && field_path(f, path)
-        st.active.push(Holding { root: root, path: path, write: write, reserved: reserved, cursor_view: mode == CURSOR_VIEW, binding: 0usize })
+        st.active.push(Holding { root: root, path: path, write: write, reserved: reserved, loop_view: mode == LOOP_VIEW, binding: 0usize })
     }
 
     func out_argument(edit self, f: view[Unit], arg: usize, st: edit[Flow], errors: edit[Diagnostics]) -> bool {

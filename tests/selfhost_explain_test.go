@@ -58,6 +58,7 @@ func main() {
     xs := [1u8, 2u8]
     with s := xs[0usize:1usize] { first := s[0usize] }
     for item in xs { saved := item }
+    for i, item in xs { item = u8(i) }
     q := Some(Vec[u8].new())
     match q { Some(b) => { b.push(3u8) }; None => {} }
     provide { counter = START } { bump() }

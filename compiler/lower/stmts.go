@@ -447,11 +447,13 @@ func (fl *fnLower) forStmt(s *ast.For) {
 			edit = a.Edit
 		}
 	case r.isPlace():
-		v := fl.newValue(&resolve.Access{Edit: r.perm == ast.ConvEdit, Seq: true, Elem: elemTypeOf(fl.typeOf(s.Iter))})
-		fl.emit(&ir.AccessBegin{Dst: v, Edit: r.perm == ast.ConvEdit, Place: r.pl, Pos: s.Iter.Span()})
+		// A mutable array still needs only a view when the loop reads
+		// copies. An exclusive access here would reject an inner view.
+		edit = r.perm == ast.ConvEdit && sym != nil && sym.Conv == ast.ConvEdit
+		v := fl.newValue(&resolve.Access{Edit: edit, Seq: true, Elem: elemTypeOf(fl.typeOf(s.Iter))})
+		fl.emit(&ir.AccessBegin{Dst: v, Edit: edit, Place: r.pl, Pos: s.Iter.Span()})
 		seqAccess = v
 		seq = ir.Place{Access: v}
-		edit = r.perm == ast.ConvEdit
 		r.ownsAccess = true
 	default:
 		fl.fail(s.Iter.Span(), "cannot iterate over a value")

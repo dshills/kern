@@ -1,0 +1,24 @@
+//! phase: 6
+//! expect: output
+module t
+func pairs(xs: view[]u64) -> u64 {
+    sum := 0u64
+    for i, x in xs {
+        for j, y in xs {
+            if i < j { sum = sum + x * y }
+        }
+    }
+    return sum
+}
+func main() -> i32 {
+    xs := [1u64, 2u64, 3u64]
+    sum := 0u64
+    for x in xs {
+        for y in xs { sum = sum + x * y }
+    }
+    print_u64(sum)
+    println()
+    print_u64(pairs(xs))
+    println()
+    return 0i32
+}

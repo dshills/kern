@@ -132,6 +132,9 @@ type access struct {
 	// access does not conflict with a view freeze, so loops over one place
 	// nest as loops over one sequence do (specs/nested-cursor-loops)
 	cursor, cursorView bool
+	// sequenceView marks a read-only loop's implicit traversal and freeze.
+	// Explicit reads in its body still conflict with the freeze.
+	sequenceView bool
 	// reserved marks a two-phase edit argument (Rule 5.4.3,
 	// specs/two-phase-edit): its access is active only from tick active,
 	// when every argument of call has been evaluated; arg is its index

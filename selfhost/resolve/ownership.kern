@@ -226,7 +226,7 @@ impl Typing {
         if argument {
             // Later arguments execute while the closure holds its captures.
             for capture in live.as_view() {
-                st.active.push(Holding { root: capture.id, path: capture.expr, write: capture.mutable, reserved: false, cursor_view: false, binding: 0usize })
+                st.active.push(Holding { root: capture.id, path: capture.expr, write: capture.mutable, reserved: false, loop_view: false, binding: 0usize })
             }
         }
         inner.returns_access = false
