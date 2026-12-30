@@ -172,3 +172,84 @@ func main() -> i32 {
 	}
 	c.stopNavigation()
 }
+
+func TestSelfhostLSPCompletionRechecksImports(t *testing.T) {
+	const lib = `module lib
+struct Pair { Left: u64 }
+struct Item { Code: u64 }
+func Make() -> Pair { return Pair { Left: 1u64 } }
+func Next() -> Item { return Item { Code: 2u64 } }
+`
+	const app = `module app
+import "lib"
+func main() -> i32 {
+    p := lib.Make()
+    print_u64(p.Left)
+    return 0i32
+}
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lib", "lib.kern")
+	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeLib := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLib(lib)
+	uri, imported := lsp.URIOf(filepath.Join(dir, "app.kern")), lsp.URIOf(path)
+	c := openNavigation(t, dir, uri, app)
+	c.publication(imported, 0)
+
+	// First request after opening the document, before any navigation.
+	src := strings.Replace(app, "p.Left", "p.", 1)
+	if ds := c.changeNavigation(uri, src); len(ds) == 0 {
+		t.Fatal("unfinished selector should have a diagnostic")
+	}
+	c.publication(imported, 0)
+	check := func(want ...string) {
+		t.Helper()
+		cursor := navToken(t, uri, src, "p.)", ")")
+		var list lsp.CompletionList
+		c.navigate("completion", cursor, false, &list)
+		var got []string
+		for _, item := range list.Items {
+			got = append(got, item.Label)
+		}
+		if list.Items == nil || !slices.Equal(got, want) {
+			t.Fatalf("completion got %+v, want %q", list, want)
+		}
+	}
+	check("Left")
+	// Same request and offsets. Only the on-disk dependency changes.
+	writeLib(strings.ReplaceAll(lib, "Left", "Size"))
+	check("Size")
+	writeLib("module lib\nstruct Pair {\n")
+	check()
+	writeLib(lib)
+	check("Left")
+
+	change := func(version int, text string) []lsp.Diagnostic {
+		t.Helper()
+		c.write(lspFrame(fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":%q,"version":%d},"contentChanges":[{"text":%q}]}}`, uri, version, text)))
+		return c.publication(uri, version)
+	}
+	src = strings.Replace(src, "lib.Make()", "lib.Next()", 1)
+	if ds := change(3, src); len(ds) == 0 {
+		t.Fatal("lost diagnostic after receiver change")
+	}
+	check("Code")
+	if ds := change(4, app); len(ds) != 0 {
+		t.Fatalf("diagnostics after repair %+v", ds)
+	}
+	c.publication(imported, 0)
+	var got lsp.Location
+	c.navigate("definition", navToken(t, uri, app, "lib.Make", "Make"), false, &got)
+	if want := navToken(t, imported, lib, "func Make", "Make"); got != want {
+		t.Errorf("definition after repair %+v, want %+v", got, want)
+	}
+	c.stopNavigation()
+}

@@ -739,22 +739,28 @@ a complete selector and a trailing dot. On each host, 250 edits per
 position encoding (UTF-8 and UTF-16) produced 1,000 correct replies
 and zero live allocations at shutdown.
 
-Run `python3 bench/dev/selfhost_lsp.py --completion --rounds 7` with a
-release build. The benchmark opens the compiler's own entry point
-(171 files in this run) and requests members at the dot in `args.len()`.
-It then filters by `le`, deletes `len()` and restores the original line.
-Both edits include the time to publish diagnostics. The first column of
-times is a single observation. The rest are median round trips in
-milliseconds with other tests running.
+The import regression changes an exported field on disk without touching
+the open buffer, breaks the import, then repairs it. It also changes the
+receiver at the same cursor offset and verifies definition lookup after
+restoring the original call.
 
-| Host | First lookup | Repeat | Prefix | Edit to `args.` | Restore call |
+Run `python3 bench/dev/selfhost_lsp.py --completion --rounds 7` with
+`--compiler PATH` for each release-mode binary on the same checkout.
+The benchmark opens the compiler itself (174 files), requests members
+at the dot in `args.len()`, filters by `le`, deletes `len()` and restores
+the call. Both edits include publishing diagnostics. Each cell is a
+median round trip in milliseconds with other tests running.
+
+| Host | Edit to `args.` at `fe37041` | Same edit with body selection | Repeat on valid text | Prefix | Restore call |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| macOS arm64 | 219.28 | 5.02 | 3.69 | 214.22 | 10.30 |
-| Linux x86-64 | 212.85 | 1.22 | 1.16 | 215.33 | 3.75 |
+| macOS arm64 | 223.64 | 32.68 | 4.47 | 4.15 | 9.95 |
+| Linux x86-64 | 202.53 | 26.02 | 1.28 | 1.28 | 3.44 |
 
-An unfinished selector triggers fresh analysis of a private copy. The
-server discards that copy after responding. Repeated requests on an
-unchanged, valid program can reuse the checked types.
+Only the first two columns compare builds. These measurements cover a
+warm editor session. The first valid lookup still builds a complete
+navigation index. Unfinished selectors reuse unchanged syntax, resolve
+current names and check the enclosing function against fresh signatures.
+The server discards the partial analysis after answering.
 
 ## Native ownership hover and signature help
 

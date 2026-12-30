@@ -60,14 +60,26 @@ func lsp_isolate_errors(g: edit[Graph], errors: view[Diagnostics], completing: v
 }
 
 func lsp_analyze(g: edit[Graph], cfg: view[Driver], completing: view[]u8) -> Option[LspAnalysis] {
+    return lsp_analyze_at(g, cfg, completing, None)
+}
+
+func lsp_analyze_at(g: edit[Graph], cfg: view[Driver], completing: view[]u8, cursor: Option[usize]) -> Option[LspAnalysis] {
     errors := new_diagnostics()
     idx := resolve_graph(g, errors)
     complete := errors.len() == 0usize
     if !complete && !lsp_isolate_errors(g, errors, completing) { return None }
+    partial := false
+    match cursor {
+        None => {}
+        Some(at) => {
+            if !lsp_select_body(g, completing, at) { return None }
+            partial = true
+        }
+    }
     findings := new_diagnostics()
     c := new_typing(g, idx, findings)
     report := str.String.new()
-    if complete {
+    if complete && !partial {
         tests := Vec[TestSpec].new()
         units := Vec[str.String].new()
         gate := new_gate_baseline()
@@ -76,11 +88,13 @@ func lsp_analyze(g: edit[Graph], cfg: view[Driver], completing: view[]u8) -> Opt
         check_semantics(g, idx, c, false, 0usize, report, findings)
     }
     names := Vec[LspName].new()
-    for d in idx.decls.as_view() { lsp_record_name(g, d.at, d, true, names) }
-    for b in idx.bindings.as_view() {
-        lsp_record_name(g, b.use_site, idx.decls.as_view()[b.id - 1usize], false, names)
+    if !partial {
+        for d in idx.decls.as_view() { lsp_record_name(g, d.at, d, true, names) }
+        for b in idx.bindings.as_view() {
+            lsp_record_name(g, b.use_site, idx.decls.as_view()[b.id - 1usize], false, names)
+        }
     }
-    valid := complete && findings.len() == 0usize && c.deferred == 0usize
+    valid := complete && !partial && findings.len() == 0usize && c.deferred == 0usize
     if valid { lsp_member_names(g, idx, c, names) }
     return Some(LspAnalysis { idx: idx, types: c, names: names, valid: valid, error_count: errors.len() + findings.len(), places: new_ownership_report(), place_file: g.files.len() })
 }
@@ -205,7 +219,7 @@ impl LspSession {
         }
     }
 
-    func lookup_name(view self, path: view[]u8, cfg: view[Driver], pos: LspPosition, method: view[]u8, include: bool, cache: edit[LspNavigation], o: edit[str.String]) -> bool {
+    func lookup_name(edit self, path: view[]u8, cfg: view[Driver], pos: LspPosition, method: view[]u8, include: bool, cache: edit[LspNavigation], o: edit[str.String]) -> bool {
         hover := str.equal(method, "textDocument/hover")
         refs := str.equal(method, "textDocument/references")
         signature := str.equal(method, "textDocument/signatureHelp")
@@ -220,25 +234,27 @@ impl LspSession {
                 probe = Some(lsp_probe(src, lsp_offset(src, pos, self.utf8), path, g))
             }
         }
-        synthetic := g.overlays.len() != 0usize
-        if !synthetic { g.prior = take(cache.last.trees) }
         errors := new_diagnostics()
         config := str.String.new()
+        if g.overlays.len() != 0usize {
+            // Borrow the last good syntax even on the first completion.
+            // The repaired overlay and its partial facts must never replace
+            // either the diagnostics baseline or the navigation index.
+            doc := self.holder(path)
+            g.prior = take(self.docs.at(doc).last.trees)
+            self.load_program(path, cfg, g, config, errors)
+            if errors.len() == 0usize {
+                found = lsp_complete_repaired(g, cfg, path, probe, o)
+            }
+            restore_prior(g)
+            self.docs.at(doc).last.trees = take(g.prior)
+            return found
+        }
+        g.prior = take(cache.last.trees)
         self.load_program(path, cfg, g, config, errors)
         if errors.len() != 0usize || g.files.len() == 0usize {
-            if !synthetic { cache.analysis = None }
+            cache.analysis = None
             return false
-        }
-        if synthetic {
-            match lsp_analyze(g, cfg, completing.as_view()) {
-                None => return false
-                Some(a) => {
-                    for i in 0usize..g.files.len() {
-                        if g.files.get(i).path.equals(path) { lsp_complete(g, a, i, probe, o); return true }
-                    }
-                    return false
-                }
-            }
         }
         // Revalidate imports and overlays even when the requesting buffer
         // did not change. All offsets and type IDs belong to this graph.

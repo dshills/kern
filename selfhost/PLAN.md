@@ -164,10 +164,14 @@ a function value has no target declaration and returns `null`.
 [Completion](resolve/lsp_complete.kern) uses the same checked snapshot
 for ordinary prefixes. For unfinished selections the lexer locates each
 trailing dot and the server inserts temporary names into a private copy.
-It adjusts the cursor for earlier insertions and discards that analysis
-after the request. Suggestions follow lexical scope, module visibility
-and the receiver's type or interface constraints. Unrecoverable parse
-errors can still leave the list empty.
+It adjusts the cursor for earlier insertions, reloads imports and reuses
+byte-identical syntax trees from the last successful check. It resolves
+the whole graph and checks declaration headers and initializers, but only
+checks the body containing the cursor. The server restores the borrowed
+trees even if loading fails. The private copy and its partial type facts
+never enter the navigation cache. Suggestions follow lexical scope,
+module visibility and the receiver's type or interface constraints.
+Unrecoverable parse errors can still leave the list empty.
 
 [Rename](resolve/lsp_rename.kern) finds a declaration by file and original
 byte offset, including the second binding of a loop. The

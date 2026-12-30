@@ -116,3 +116,43 @@ func lsp_complete(g: view[Graph], a: view[LspAnalysis], file: usize, probe: edit
         }
     }
 }
+
+// A synthetic selector needs current signatures across the whole graph,
+// but only the enclosing body can supply locals and receiver types. Keep
+// the enclosing method intact so its constraints and closures are in scope.
+func lsp_select_body(g: edit[Graph], path: view[]u8, at: usize) -> bool {
+    for i in 0usize..g.files.len() {
+        with f := g.files.at(i) {
+            selected := 0usize
+            if f.path.equals(path) {
+                spans := Vec[DevBody].new()
+                if !f.spans(f.ast.declarations(), 0usize, true, spans) { return false }
+                for b in spans.as_view() {
+                    // Preserve exclusions from lsp_isolate_errors.
+                    if b.start <= at && at <= b.end && f.check_body(b.node) { selected = b.node; break }
+                }
+            }
+            f.partial = true
+            f.dirty.clear()
+            if selected != 0usize { f.dirty.push(selected) }
+        }
+    }
+    return true
+}
+
+func lsp_complete_repaired(g: edit[Graph], cfg: view[Driver], path: view[]u8, probe: edit[Option[LspProbe]], o: edit[str.String]) -> bool {
+    at := 0usize
+    match probe {
+        None => return false
+        Some(p) => at = p.start
+    }
+    match lsp_analyze_at(g, cfg, path, Some(at)) {
+        None => return false
+        Some(a) => {
+            for i in 0usize..g.files.len() {
+                if g.files.get(i).path.equals(path) { lsp_complete(g, a, i, probe, o); return true }
+            }
+            return false
+        }
+    }
+}
