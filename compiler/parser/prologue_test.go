@@ -72,3 +72,27 @@ func TestParsePrologueMatchesParse(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenCache(t *testing.T) {
+	f := &source.File{Name: "example.kern", Bytes: []byte("module demo\nfunc old() {}\n")}
+	c := make(TokenCache)
+	if _, ds := c.Prologue(f); len(ds) != 0 {
+		t.Fatal(ds)
+	}
+	first, ds := c.Parse(f)
+	if len(ds) != 0 || first == nil {
+		t.Fatal(ds)
+	}
+	first.Module = "changed"
+	if next, ds := c.Parse(f); len(ds) != 0 || next.Module != "demo" {
+		t.Fatalf("cached AST mutated: %v %v", next, ds)
+	}
+	copy(f.Bytes, []byte("module next"))
+	if next, ds := c.Parse(f); len(ds) != 0 || next.Module != "next" {
+		t.Fatalf("stale tokens: %v %v", next, ds)
+	}
+	f.Bytes[0] = 0
+	if _, ds := c.Parse(f); len(ds) == 0 {
+		t.Fatal("stale tokens hid lexical error")
+	}
+}

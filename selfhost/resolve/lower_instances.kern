@@ -1,0 +1,309 @@
+module resolve
+import "syntax"
+import "ir"
+import "std/str"
+
+// Scopes are file offsets plus node indices. The owner and argument list
+// are interned source types, so even ABI-identical types stay distinct.
+struct Template { file: usize; source: usize; node: usize; owner: usize; vars: usize }
+struct Instance { scope: usize; owner: usize; args: usize; parent: usize; first: usize; captures: usize }
+
+impl Lowering {
+    func request(edit self, f: view[Unit], n: usize, scope: usize, owner: usize, args: usize, errors: edit[Diagnostics]) -> usize {
+        for i in 0usize..self.work.len() {
+            item := self.work.as_view()[i]
+            if item.scope == scope && item.owner == owner && item.args == args { return i }
+        }
+        // Ordinary recursion already hit the cache. Bound expanding
+        // recursion (e.g. f[T] calling f[[1]T]) along this path only.
+        ancestor := self.active
+        expansions := 0usize
+        while ancestor != 0usize {
+            parent := self.work.as_view()[ancestor - 1usize]
+            if parent.scope == scope {
+                expansions = expansions + 1usize
+                if expansions >= 32usize {
+                    f.error(n, "IR_UNSUPPORTED", "generic specialization expands recursively", errors)
+                    return 0usize
+                }
+            }
+            ancestor = parent.parent
+        }
+        id := self.work.len()
+        self.work.push(Instance { scope: scope, owner: owner, args: args, parent: self.active, first: 0usize, captures: 0usize })
+        return id
+    }
+}
+
+impl Typing {
+    func bind_types(view self, vars: usize, actuals: usize, bindings: edit[Vec[Argument]]) -> bool {
+        v := vars
+        a := actuals
+        while v != 0usize && a != 0usize {
+            bindings.push(Argument { variable: self.shape(v).a, actual: self.shape(a).a })
+            v = self.shape(v).b
+            a = self.shape(a).b
+        }
+        return v == a
+    }
+
+    func concrete(edit self, n: usize, ctx: view[Lowering]) -> usize {
+        return self.substitute(self.fact(n), ctx.bindings)
+    }
+
+    func target(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], errors: edit[Diagnostics]) -> usize {
+        call := self.call_modes.as_view()[self.offset + n]
+        scope := call.method
+        owner := self.substitute(call.owner, ctx.bindings)
+        if self.shape(call.owner).tag == PARAM {
+            method := f.ast.child(n, 0usize)
+            selected := self.member_index(self.owner_key(owner), f.ast.spelling(method), syntax.N_FUNC)
+            if selected == self.members.len() {
+                f.error(n, "IR_UNSUPPORTED", "missing specialized method implementation", errors)
+                return 0usize
+            }
+            scope = self.members.get(selected).scope
+        }
+        if scope == 0usize {
+            name := n
+            if f.ast.kind(n) == syntax.N_CALL { name = f.ast.child(n, 0usize) }
+            if f.ast.kind(name) == syntax.N_INDEX { name = f.ast.child(name, 0usize) }
+            scope = ctx.targets.as_view()[self.id(name)]
+        }
+        if scope == 0usize || ctx.templates.as_view()[scope].node == 0usize { return 0usize }
+        def := ctx.templates.as_view()[scope]
+        // Keep the bulk fill for plain elements. An owned fill needs
+        // the prelude loop, including its per-element copies and drops.
+        if !ctx.source_effects && def.file == 0usize && self.is_vec(owner) && f.ast.kind(n) == syntax.N_CALL &&
+            str.equal(f.ast.spelling(f.ast.child(n, 0usize)), "resize") {
+            elem := self.shape(self.shape(owner).a).a
+            inner := self.lower_type(f, n, elem, ctx, errors)
+            if !ir.Owns(ctx.layouts, inner) { return 0usize }
+        }
+        args := self.substitute(call.arguments, ctx.bindings)
+        if self.shape(def.owner).a != 0usize && self.shape(owner).a == 0usize {
+            // Static constructor with inferred owner. Inference appends
+            // owner parameters after the method's own parameters.
+            tail := args
+            vars := def.vars
+            for i in 0usize..call.provider_count { vars = self.shape(vars).b }
+            while vars != 0usize {
+                tail = self.shape(tail).b
+                vars = self.shape(vars).b
+            }
+            owner = self.intern(NAMED, self.shape(def.owner).key, tail, 0usize)
+            args = self.prefix_types(args, tail)
+        }
+        remaining := call.provider_count
+        while remaining > 0usize {
+            remaining = remaining - 1usize
+            ref := self.provider_node(call, remaining)
+            concrete := self.concrete(ref, ctx)
+            args = self.intern(LINK, 0usize, concrete, args)
+        }
+        return ctx.request(f, n, scope, owner, args, errors) + 1usize
+    }
+
+    func prefix_types(edit self, list: usize, tail: usize) -> usize {
+        if list == tail { return 0usize }
+        link := self.shape(list)
+        next := self.prefix_types(link.b, tail)
+        return self.intern(LINK, 0usize, link.a, next)
+    }
+
+    func register(edit self, f: view[Unit], def: Template, ctx: edit[Lowering], errors: edit[Diagnostics]) {
+        n := def.node
+        scope := self.offset + n
+        if f.ast.kind(n) == syntax.N_DESTRUCTOR {
+            key := self.shape(def.owner).key
+            if ctx.destructors.as_view()[key] != 0usize {
+                f.error(n, "IR_UNSUPPORTED", "duplicate destructor", errors)
+                return
+            }
+            with x := ctx.destructors.at(key) { x = scope }
+        } else {
+            if f.standard && def.owner == 0usize && f.ast.child(n, 5usize) == 0usize {
+                with id := ctx.hosts.at(self.id(n)) { id = ir.HostID(f.ast.module_name(), f.ast.spelling(n)) }
+                return
+            }
+            abi := f.ast.child(n, 6usize)
+            if abi != 0usize && !str.equal(f.ast.spelling(abi), "\"C\"") {
+                f.error(abi, "IR_UNSUPPORTED", "only the C calling convention is supported", errors)
+                return
+            }
+            if f.ast.child(n, 5usize) == 0usize && abi == 0usize {
+                if f.standard { return }
+                f.error(n, "IR_UNSUPPORTED", "expected an ordinary function with a concrete body", errors)
+                return
+            }
+            if !f.standard && f.ast.child(n, 7usize) != 0usize { register_budget(f, def, ctx) }
+            if def.owner == 0usize {
+                with x := ctx.targets.at(self.id(n)) { x = scope }
+            }
+        }
+        with t := ctx.templates.at(scope) { t = def }
+        if !f.standard && def.vars == 0usize && self.shape(def.owner).a == 0usize {
+            id := ctx.request(f, n, scope, def.owner, 0usize, errors)
+        }
+    }
+
+    func collect_functions(edit self, f: view[Unit], file: usize, source: usize, list: usize, owner: usize, ctx: edit[Lowering], errors: edit[Diagnostics]) {
+        for i in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            kind := f.ast.kind(n)
+            if kind == syntax.N_CAP || kind == syntax.N_INTERFACE || kind == syntax.N_CONST || kind == syntax.N_GLOBAL || ((kind == syntax.N_STRUCT || kind == syntax.N_UNION) && ctx.records.as_view()[self.id(n)]) {
+                continue
+            }
+            if kind == syntax.N_IMPL {
+                target := self.fact(n)
+                s := self.shape(target)
+                if self.owner_key(target) == 0usize || (s.tag == NAMED && !ctx.records.as_view()[s.key]) {
+                    if f.standard { continue }
+                    f.error(n, "IR_UNSUPPORTED", "unsupported implementation target", errors)
+                    return
+                }
+                self.collect_functions(f, file, source, f.ast.child(n, 3usize), target, ctx, errors)
+                d := f.ast.child(n, 4usize)
+                if d != 0usize && (ctx.source_effects || (!self.is_vec(target) && !self.is_box(target))) {
+                    self.register(f, Template { file: file, source: source, node: d, owner: target, vars: 0usize }, ctx, errors)
+                }
+            } else if kind == syntax.N_FUNC {
+                // Only clone uses the prelude body for Box. The other
+                // methods and destruction have dedicated IR.
+                if !ctx.source_effects && file == 0usize && self.is_box(owner) && !str.equal(f.ast.spelling(n), "clone") { continue }
+                if !ctx.source_effects && file == 0usize && self.is_vec(owner) && vector_intrinsic(f.ast.spelling(n)) { continue }
+                vars := self.parameters(f, f.ast.child(n, 1usize))
+                // Prefix the hidden type variables so the usual specialization
+                // key also distinguishes concrete provider types.
+                needs := f.ast.child(n, 8usize)
+                j := f.ast.child_count(needs)
+                while j > 0usize {
+                    j = j - 1usize
+                    variable := self.fact(f.ast.child(needs, j))
+                    vars = self.intern(LINK, 0usize, variable, vars)
+                }
+                self.register(f, Template { file: file, source: source, node: n, owner: owner, vars: vars }, ctx, errors)
+            } else if !f.standard {
+                f.error(n, "IR_UNSUPPORTED", "unsupported declaration", errors)
+                return
+            }
+            if errors.len() != 0usize { return }
+        }
+    }
+
+    func lower_instance(edit self, f: view[Unit], def: Template, item: Instance, ctx: edit[Lowering], program: edit[ir.Program], errors: edit[Diagnostics]) {
+        n := def.node
+        ctx.bindings.clear()
+        if f.ast.kind(n) == syntax.N_COPY {
+            self.copy_element(f, def, item.owner, ctx, program, errors)
+            return
+        }
+        if !self.bind_types(self.shape(def.owner).a, self.shape(item.owner).a, ctx.bindings) || !self.bind_types(def.vars, item.args, ctx.bindings) {
+            f.error(n, "IR_UNSUPPORTED", "incomplete specialization", errors)
+            return
+        }
+        if f.ast.kind(n) == syntax.N_CONST {
+            self.lower_initializer(f, def, ctx, program, errors)
+            return
+        }
+        if f.ast.kind(n) == syntax.N_CLOSURE {
+            self.lower_closure(f, def, item, ctx, program, errors)
+            return
+        }
+        name := str.String.from(f.ast.module_name())
+        name.push_str(".")
+        if item.owner != 0usize {
+            self.describe(item.owner, name)
+            name.push_str(".")
+        }
+        dtor := f.ast.kind(n) == syntax.N_DESTRUCTOR
+        result := ir.Void
+        borrowed := false
+        body := f.ast.child(n, 5usize)
+        ps := f.ast.child(n, 2usize)
+        count := f.ast.child_count(ps)
+        if dtor {
+            name.push_str("destructor")
+            body = f.ast.child(n, 0usize)
+            count = 1usize
+        } else {
+            name.push_str(f.ast.spelling(n))
+            if item.args != 0usize {
+                name.push_str("[")
+                self.describe_list(item.args, name)
+                name.push_str("]")
+            }
+            signature := self.concrete(n, ctx)
+            ty := self.shape(signature).b
+            if self.access_result(ty) {
+                ty = self.value(ty)
+                borrowed = self.single_address(ty)
+            }
+            if ty != UNIT { result = self.lower_type(f, n, ty, ctx, errors) }
+        }
+        needs := f.ast.child(n, 8usize)
+        if ctx.source_effects { name = self.effect_name(f, def, item, dtor) }
+        fn := ir.NewFunction(name, def.source, result, count + f.ast.child_count(needs))
+        fn.ReturnsAddress = borrowed
+        if dtor {
+            storage := self.lower_type(f, n, item.owner, ctx, errors)
+            fn.borrow_slot(self.id(n), storage)
+        } else {
+            for j in 0usize..count {
+                p := f.ast.child(ps, j)
+                mode := f.ast.number(p)
+                actual := self.concrete(p, ctx)
+                storage := self.lower_type(f, p, actual, ctx, errors)
+                // Sequence borrows already carry their pointer and length.
+                if mode == 4u64 {
+                    fn.output_slot(self.id(p), storage)
+                } else if (mode == 1u64 || mode == 2u64) && self.shape(actual).tag != SLICE {
+                    fn.borrow_slot(self.id(p), storage)
+                } else {
+                    slot := fn.slot(self.id(p), storage)
+                }
+            }
+        }
+        for j in 0usize..f.ast.child_count(needs) {
+            ref := f.ast.child(needs, j)
+            concrete := self.concrete(ref, ctx)
+            storage := self.lower_type(f, ref, concrete, ctx, errors)
+            fn.borrow_slot(self.id(ref), storage)
+        }
+        if errors.len() != 0usize { return }
+        if !dtor && f.ast.child(n, 6usize) != 0usize {
+            fn.CName = str.String.from(f.ast.spelling(n))
+            fn.Imported = body == 0usize
+            if ir.ReservedSymbol(fn.CName.as_view()) {
+                f.error(n, "IR_UNSUPPORTED", "external symbol is reserved by the runtime", errors)
+                return
+            }
+            if !fn.c_signature(ctx.layouts) {
+                f.error(n, "IR_UNSUPPORTED", "expected a C signature with scalar or pointer values", errors)
+                return
+            }
+            for prior in program.Funcs.as_view() {
+                if !fn.compatible_symbol(prior) {
+                    f.error(n, "IR_UNSUPPORTED", "conflicting declarations for C symbol", errors)
+                    return
+                }
+            }
+            if fn.Imported { program.Funcs.push(fn); return }
+        }
+        at := ir_span(f, body)
+        first := fn.label()
+        fn.start(first, at)
+        outer := loop_targets(0usize, 0usize, 0usize)
+        self.lower_stmt(f, body, ctx, fn, outer, errors)
+        if errors.len() != 0usize { return }
+        if !fn.closed() {
+            if fn.Result != ir.Void {
+                f.error(body, "IR_MISSING_RETURN", "value function can reach its end", errors)
+                return
+            }
+            fn.cleanup(ctx.layouts, 0usize, at)
+            fn.effect(ir.Return, 0usize, 0usize, 0usize, at)
+        }
+        program.Funcs.push(fn)
+    }
+}

@@ -9,12 +9,18 @@ import (
 // PropResult records property-testing statistics and any minimized failing
 // counterexample tape for replay via --replay=<hex>.
 type PropResult struct {
-	Cases          int      `json:"cases"`
-	Passed         int      `json:"passed"`
-	Seed           uint64   `json:"seed"`
-	ShrinkSteps    int      `json:"shrink_steps,omitempty"`
-	Counterexample []uint64 `json:"counterexample,omitempty"`
-	Replay         string   `json:"replay,omitempty"`
+	Coverage       *GuideStats `json:"coverage,omitempty"`
+	Regressions    int         `json:"regressions,omitempty"` // saved inputs attempted
+	Regression     string      `json:"regression,omitempty"`  // failing saved input
+	Captured       string      `json:"captured,omitempty"`    // newly saved input
+	Previous       string      `json:"previous,omitempty"`    // dev only: pass or fail on the prior counterexample
+	Arguments      []Argument  `json:"arguments,omitempty"`
+	Cases          int         `json:"cases"`
+	Passed         int         `json:"passed"`
+	Seed           uint64      `json:"seed"`
+	ShrinkSteps    int         `json:"shrink_steps,omitempty"`
+	Counterexample []uint64    `json:"counterexample,omitempty"`
+	Replay         string      `json:"replay,omitempty"`
 }
 
 // DetSchedResult records deterministic concurrency scheduling statistics and

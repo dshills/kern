@@ -66,6 +66,13 @@ var MaxCallerSize = 2048
 // handles it within each codegen unit.
 var MaxPureCalleeExpansion = 4096
 
+// A loop shared by many specializations is expensive to optimize in
+// every caller, even when each copy fits easily within MaxGrowth.
+// Count distinct callers so repeated uses in one function still get
+// the usual per-caller budget. Straight-line helpers remain eligible
+// inside the shared loop (docs/reports/compile-time.md).
+const sharedLoopCallers = 16
+
 // Inline rewrites every eligible direct call site of the module (PLAN.md
 // 6.2, 6.3), callees before callers, and marks the functions nothing
 // references afterwards as Inlined. The result is a function of the module
@@ -74,7 +81,7 @@ var MaxPureCalleeExpansion = 4096
 func Inline(mod *ir.Module) {
 	funcs := append([]*ir.Func(nil), mod.Funcs...)
 	sort.Slice(funcs, func(i, j int) bool { return funcs[i].Name < funcs[j].Name })
-	sites := callSites(mod, funcs)
+	sites, callers := callSites(mod, funcs)
 	cold := coldGrowthFuncs(mod, funcs, sites)
 	for g := range cold {
 		g.Cold = true
@@ -86,13 +93,13 @@ func Inline(mod *ir.Module) {
 		sites:     sites,
 		cold:      cold,
 		loops:     make(map[*ir.Func]bool, len(funcs)),
-		pureSkip:  make(map[*ir.Func]bool),
+		shared:    make(map[*ir.Func]bool),
 	}
 	for _, f := range funcs {
 		sz := size(f)
 		in.sizes[f] = sz
 		if sites[f] > 1 && sites[f]*sz > MaxPureCalleeExpansion && isPureNoCheck(f) {
-			in.pureSkip[f] = true
+			in.shared[f] = true
 		}
 	}
 	for _, f := range callOrderSkip(mod, funcs, cold) {
@@ -100,6 +107,11 @@ func Inline(mod *ir.Module) {
 			continue
 		}
 		in.inlineInto(f)
+		// Check after rewriting so a loop absorbed from a single-site
+		// helper also counts. Callees precede callers.
+		if callers[f] >= sharedLoopCallers && in.hasLoopCached(f) {
+			in.shared[f] = true
+		}
 	}
 	markInlined(mod, funcs)
 }
@@ -116,7 +128,7 @@ type inliner struct {
 	cold      map[*ir.Func]bool
 	loops     map[*ir.Func]bool
 	rawWr     map[*ir.Func]bool
-	pureSkip  map[*ir.Func]bool
+	shared    map[*ir.Func]bool
 }
 
 // isPureNoCheck reports whether g contains no bounds checks and takes/returns
@@ -150,13 +162,15 @@ func (in *inliner) hasLoopCached(g *ir.Func) bool {
 	return v
 }
 
-// callSites counts each function's direct call sites over the module as
+// callSites counts each function's direct call sites and distinct callers as
 // lowered. A function the module also references another way, by
 // func_ref, as a release function, as the entry, a destructor or an
 // exported symbol, keeps its body whatever the pass does at its calls, so
 // it counts as referenced (-1) rather than called.
-func callSites(mod *ir.Module, funcs []*ir.Func) map[*ir.Func]int {
-	sites := map[*ir.Func]int{}
+func callSites(mod *ir.Module, funcs []*ir.Func) (sites, callers map[*ir.Func]int) {
+	sites = map[*ir.Func]int{}
+	callers = map[*ir.Func]int{}
+	last := map[*ir.Func]*ir.Func{}
 	referenced := roots(mod)
 	for _, f := range funcs {
 		if f.Release != "" {
@@ -169,6 +183,10 @@ func callSites(mod *ir.Module, funcs []*ir.Func) map[*ir.Func]int {
 					if i.Fn == nil && i.Intrinsic == "" {
 						if g := mod.Func(i.Callee); g != nil {
 							sites[g]++
+							if last[g] != f {
+								callers[g]++
+								last[g] = f
+							}
 						}
 					}
 					if i.Release != "" {
@@ -191,7 +209,7 @@ func callSites(mod *ir.Module, funcs []*ir.Func) map[*ir.Func]int {
 			sites[f] = -1
 		}
 	}
-	return sites
+	return sites, callers
 }
 
 // roots are the functions the module is entered at: the entry and the
@@ -223,8 +241,8 @@ func (in *inliner) eligible(f, g *ir.Func) bool {
 		return false // a cold growth slow path stays out of its hot caller
 	case recursive[g]:
 		return false // a recursive function, or one in a recursive component, is never copied
-	case in.pureSkip[g]:
-		return false // high-fan-in pure leaf: avoid module-wide IR bloat before LLVM
+	case in.shared[g]:
+		return false // avoid duplicating widely shared bodies before LLVM
 	}
 	for _, p := range g.Params {
 		if p.Conv == ast.ConvOut {
@@ -616,141 +634,10 @@ func retDepths(g *ir.Func) map[*ir.Block]int {
 	return out
 }
 
-// copier maps the callee's values, locals and blocks to the caller's copies.
-type copier struct {
-	f      *ir.Func
-	vals   map[*ir.Value]*ir.Value
-	locs   map[*ir.Local]*ir.Local
-	blocks map[*ir.Block]*ir.Block
-}
-
-func (m *copier) v(x *ir.Value) *ir.Value {
-	if x == nil {
-		return nil
-	}
-	if y, ok := m.vals[x]; ok {
-		return y
-	}
-	y := &ir.Value{ID: m.f.NumValues, Type: x.Type}
-	m.f.NumValues++
-	m.vals[x] = y
-	return y
-}
-
-func (m *copier) vs(xs []*ir.Value) []*ir.Value {
-	if xs == nil {
-		return nil
-	}
-	out := make([]*ir.Value, len(xs))
-	for i, x := range xs {
-		out[i] = m.v(x)
-	}
-	return out
-}
-
-func (m *copier) place(p ir.Place) ir.Place {
-	q := ir.Place{Global: p.Global}
-	if p.Local != nil {
-		q.Local = m.locs[p.Local]
-	}
-	if p.Access != nil {
-		q.Access = m.v(p.Access)
-	}
-	for _, e := range p.Path {
-		q.Path = append(q.Path, ir.PathElem{Kind: e.Kind, Field: e.Field, Name: e.Name, Tag: e.Tag, Index: m.v(e.Index), Lo: m.v(e.Lo), Hi: m.v(e.Hi)})
-	}
-	return q
-}
-
-// instr copies one instruction with every reference remapped; positions
-// are kept verbatim (offsets in the callee's file, which the copied block
-// names when it is not the caller's).
-func (m *copier) instr(in ir.Instr) ir.Instr {
-	switch i := in.(type) {
-	case *ir.Const:
-		return &ir.Const{Dst: m.v(i.Dst), Int: i.Int, Neg: i.Neg, Float: i.Float, Bool: i.Bool, Bytes: i.Bytes, Unit: i.Unit}
-	case *ir.Load:
-		return &ir.Load{Dst: m.v(i.Dst), Place: m.place(i.Place), Pos: i.Pos}
-	case *ir.Store:
-		return &ir.Store{Place: m.place(i.Place), Src: m.v(i.Src)}
-	case *ir.Move:
-		return &ir.Move{Dst: m.v(i.Dst), Src: m.place(i.Src)}
-	case *ir.Drop:
-		return &ir.Drop{Place: m.place(i.Place), Type: i.Type, Pos: i.Pos}
-	case *ir.AccessBegin:
-		return &ir.AccessBegin{Dst: m.v(i.Dst), Edit: i.Edit, Place: m.place(i.Place), Pos: i.Pos}
-	case *ir.AccessEnd:
-		return &ir.AccessEnd{Access: m.v(i.Access), Release: i.Release, Recv: m.v(i.Recv)}
-	case *ir.Call:
-		return &ir.Call{Dsts: m.vs(i.Dsts), Callee: i.Callee, Fn: m.v(i.Fn), Args: m.vs(i.Args), Intrinsic: i.Intrinsic, Pos: i.Pos, Release: i.Release, TypeArgs: i.TypeArgs}
-	case *ir.Binary:
-		return &ir.Binary{Dst: m.v(i.Dst), Op: i.Op, L: m.v(i.L), R: m.v(i.R), Mode: i.Mode}
-	case *ir.Unary:
-		return &ir.Unary{Dst: m.v(i.Dst), Op: i.Op, X: m.v(i.X)}
-	case *ir.Conv:
-		return &ir.Conv{Dst: m.v(i.Dst), To: i.To, X: m.v(i.X), Truncate: i.Truncate, Saturate: i.Saturate}
-	case *ir.CheckOverflow:
-		return &ir.CheckOverflow{Op: i.Op, L: m.v(i.L), R: m.v(i.R), Type: i.Type, Prov: i.Prov, Pos: i.Pos}
-	case *ir.CheckBounds:
-		return &ir.CheckBounds{Index: m.v(i.Index), Lo: m.v(i.Lo), Hi: m.v(i.Hi), Len: m.v(i.Len), Prov: i.Prov, Pos: i.Pos, HighProven: i.HighProven, HighNegative: i.HighNegative}
-	case *ir.CheckConv:
-		return &ir.CheckConv{X: m.v(i.X), To: i.To, Prov: i.Prov, Pos: i.Pos}
-	case *ir.Len:
-		return &ir.Len{Dst: m.v(i.Dst), Place: m.place(i.Place)}
-	case *ir.MakeStruct:
-		return &ir.MakeStruct{Dst: m.v(i.Dst), Fields: m.vs(i.Fields)}
-	case *ir.MakeUnion:
-		return &ir.MakeUnion{Dst: m.v(i.Dst), Tag: i.Tag, Fields: m.vs(i.Fields)}
-	case *ir.MakeArray:
-		return &ir.MakeArray{Dst: m.v(i.Dst), Elems: m.vs(i.Elems)}
-	case *ir.Zero:
-		return &ir.Zero{Dst: m.v(i.Dst)}
-	case *ir.Tag:
-		return &ir.Tag{Dst: m.v(i.Dst), Place: m.place(i.Place)}
-	case *ir.FuncRef:
-		return &ir.FuncRef{Dst: m.v(i.Dst), Name: i.Name, Pos: i.Pos}
-	case *ir.MakeClosure:
-		return &ir.MakeClosure{Dst: m.v(i.Dst), Name: i.Name, Captures: m.vs(i.Captures), Pos: i.Pos}
-	case *ir.Trap:
-		return &ir.Trap{Kind: i.Kind, Pos: i.Pos}
-	case *ir.UnsafeBegin:
-		return &ir.UnsafeBegin{}
-	case *ir.UnsafeEnd:
-		return &ir.UnsafeEnd{}
-	case *ir.Copy:
-		return &ir.Copy{Dst: m.v(i.Dst), Src: m.v(i.Src)}
-	case *ir.Init:
-		return &ir.Init{Place: m.place(i.Place)}
-	}
-	panic(fmt.Sprintf("opt: inline: unknown instruction %T", in))
-}
-
-func (m *copier) term(t ir.Term) ir.Term {
-	switch x := t.(type) {
-	case *ir.Br:
-		return &ir.Br{Target: m.blocks[x.Target]}
-	case *ir.CondBr:
-		return &ir.CondBr{Cond: m.v(x.Cond), Then: m.blocks[x.Then], Else: m.blocks[x.Else]}
-	case *ir.Switch:
-		cases := map[int]*ir.Block{}
-		for k, b := range x.Cases {
-			cases[k] = m.blocks[b]
-		}
-		var def *ir.Block
-		if x.Default != nil {
-			def = m.blocks[x.Default]
-		}
-		return &ir.Switch{Tag: m.v(x.Tag), Cases: cases, Default: def}
-	case *ir.Unreachable:
-		return &ir.Unreachable{}
-	}
-	panic(fmt.Sprintf("opt: inline: unexpected terminator %T", t))
-}
-
 // rewrite inlines the call c, the k-th instruction of block b of f, to g
 // (PLAN.md 6.3).
 func rewrite(f *ir.Func, b *ir.Block, k int, c *ir.Call, g *ir.Func) []*ir.Block {
-	m := &copier{f: f, vals: map[*ir.Value]*ir.Value{}, locs: map[*ir.Local]*ir.Local{}, blocks: map[*ir.Block]*ir.Block{}}
+	m := &ir.Copier{Func: f, Values: map[*ir.Value]*ir.Value{}, Locals: map[*ir.Local]*ir.Local{}, Blocks: map[*ir.Block]*ir.Block{}}
 	nextBlock := 0
 	for _, x := range f.Blocks {
 		if x.ID >= nextBlock {
@@ -766,7 +653,7 @@ func rewrite(f *ir.Func, b *ir.Block, k int, c *ir.Call, g *ir.Func) []*ir.Block
 		}
 		nl := &ir.Local{ID: len(f.Locals), Name: name, Type: l.Type, Conv: l.Conv, Temp: l.Temp}
 		f.Locals = append(f.Locals, nl)
-		m.locs[l] = nl
+		m.Locals[l] = nl
 	}
 	// access parameters alias the caller's argument accesses: their
 	// AccessBegin in the entry block and the AccessEnds of that value go
@@ -779,13 +666,13 @@ func rewrite(f *ir.Func, b *ir.Block, k int, c *ir.Call, g *ir.Func) []*ir.Block
 		case ast.ConvView, ast.ConvEdit:
 			for _, in := range g.Entry.Instrs {
 				if ab, ok := in.(*ir.AccessBegin); ok && aliased[ab.Dst] && ab.Place.Local == p {
-					m.vals[ab.Dst] = arg
+					m.Values[ab.Dst] = arg
 					drop[in] = true
 					break
 				}
 			}
 		default:
-			nl := m.locs[p]
+			nl := m.Locals[p]
 			prologue = append(prologue, &ir.Store{Place: ir.Place{Local: nl}, Src: arg}, &ir.Init{Place: ir.Place{Local: nl}})
 		}
 	}
@@ -802,7 +689,7 @@ func rewrite(f *ir.Func, b *ir.Block, k int, c *ir.Call, g *ir.Func) []*ir.Block
 	depths := retDepths(g)
 	if direct {
 		for i, v := range rets[0].Term.(*ir.Ret).Vals {
-			m.vals[v] = c.Dsts[i]
+			m.Values[v] = c.Dsts[i]
 		}
 	}
 	var results []*ir.Local
@@ -824,12 +711,12 @@ func rewrite(f *ir.Func, b *ir.Block, k int, c *ir.Call, g *ir.Func) []*ir.Block
 		if file := blk.FileIn(g); file != f.File {
 			nb.File = file
 		}
-		m.blocks[blk] = nb
+		m.Blocks[blk] = nb
 		nextBlock++
 	}
 	cont := &ir.Block{ID: nextBlock, Name: "inline.join", File: b.File}
 	for _, blk := range g.Blocks {
-		nb := m.blocks[blk]
+		nb := m.Blocks[blk]
 		if blk == g.Entry {
 			nb.Instrs = append(nb.Instrs, prologue...)
 		}
@@ -837,12 +724,12 @@ func rewrite(f *ir.Func, b *ir.Block, k int, c *ir.Call, g *ir.Func) []*ir.Block
 			if drop[in] {
 				continue
 			}
-			nb.Instrs = append(nb.Instrs, m.instr(in))
+			nb.Instrs = append(nb.Instrs, m.Instr(in))
 		}
 		if r, ok := blk.Term.(*ir.Ret); ok {
 			if !direct {
 				for i, v := range r.Vals {
-					nb.Instrs = append(nb.Instrs, &ir.Store{Place: ir.Place{Local: results[i]}, Src: m.v(v)}, &ir.Init{Place: ir.Place{Local: results[i]}})
+					nb.Instrs = append(nb.Instrs, &ir.Store{Place: ir.Place{Local: results[i]}, Src: m.Value(v)}, &ir.Init{Place: ir.Place{Local: results[i]}})
 				}
 			}
 			for d := depths[blk]; d > 0; d-- {
@@ -851,7 +738,7 @@ func rewrite(f *ir.Func, b *ir.Block, k int, c *ir.Call, g *ir.Func) []*ir.Block
 			nb.Term = &ir.Br{Target: cont}
 			continue
 		}
-		nb.Term = m.term(blk.Term)
+		nb.Term = m.Term(blk.Term)
 	}
 	// the continuation: the call's destinations, then the rest of b
 	for i, d := range c.Dsts {
@@ -867,14 +754,14 @@ func rewrite(f *ir.Func, b *ir.Block, k int, c *ir.Call, g *ir.Func) []*ir.Block
 	cont.Instrs = append(cont.Instrs, b.Instrs[k+1:]...)
 	cont.Term = b.Term
 	b.Instrs = append([]ir.Instr(nil), b.Instrs[:k]...)
-	b.Term = &ir.Br{Target: m.blocks[g.Entry]}
+	b.Term = &ir.Br{Target: m.Blocks[g.Entry]}
 	// the splice goes right after b, so blocks stay in an order where a
 	// definition precedes the blocks after it: the backend records a
 	// constant's literal when it reaches the definition, and the rest of b
 	// (now cont) may define constants the blocks after b use
 	spliced := make([]*ir.Block, 0, len(g.Blocks)+1)
 	for _, blk := range g.Blocks {
-		spliced = append(spliced, m.blocks[blk])
+		spliced = append(spliced, m.Blocks[blk])
 	}
 	spliced = append(spliced, cont)
 	at := len(f.Blocks)
@@ -902,45 +789,7 @@ func definedIn(f *ir.Func, v *ir.Value) bool {
 	return false
 }
 
-func defs(in ir.Instr) []*ir.Value {
-	switch i := in.(type) {
-	case *ir.Const:
-		return []*ir.Value{i.Dst}
-	case *ir.Load:
-		return []*ir.Value{i.Dst}
-	case *ir.Move:
-		return []*ir.Value{i.Dst}
-	case *ir.AccessBegin:
-		return []*ir.Value{i.Dst}
-	case *ir.Call:
-		return i.Dsts
-	case *ir.Binary:
-		return []*ir.Value{i.Dst}
-	case *ir.Unary:
-		return []*ir.Value{i.Dst}
-	case *ir.Conv:
-		return []*ir.Value{i.Dst}
-	case *ir.Len:
-		return []*ir.Value{i.Dst}
-	case *ir.MakeStruct:
-		return []*ir.Value{i.Dst}
-	case *ir.MakeUnion:
-		return []*ir.Value{i.Dst}
-	case *ir.MakeArray:
-		return []*ir.Value{i.Dst}
-	case *ir.Zero:
-		return []*ir.Value{i.Dst}
-	case *ir.Tag:
-		return []*ir.Value{i.Dst}
-	case *ir.FuncRef:
-		return []*ir.Value{i.Dst}
-	case *ir.MakeClosure:
-		return []*ir.Value{i.Dst}
-	case *ir.Copy:
-		return []*ir.Value{i.Dst}
-	}
-	return nil
-}
+func defs(in ir.Instr) []*ir.Value { return ir.Defs(in) }
 
 // markInlined marks the functions nothing references after inlining: not
 // the entry, not called directly, not taken by func_ref, not named as a

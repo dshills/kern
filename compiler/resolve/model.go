@@ -101,18 +101,18 @@ type FuncDecl struct {
 	Params             []*ParamDecl
 	Needs              []*CapDecl // declared capabilities needed by this function (matched by trailing Params)
 	Ret                []Type
-	Release     string
-	Where       []*TypeParamType // where-clause bounds on the owner's type parameters, checked at each call
-	bodyParams  []*TypeParamType // the owner's parameters as the body sees them: with the where-clause bounds
-	Contract    *ast.Contract
-	Extern      string
-	Receiver    *TypeDecl // non-nil for methods
-	RecvIface   *InterfaceDecl
-	Iface       *InterfaceDecl // the interface this declaration is a method signature of: a call through a constraint dispatches to the implementing method
-	Intrinsic   bool           // declared without body in the prelude
-	AST         *ast.FuncDecl
-	Type        *Func  // function type with receiver as first param when a method
-	File        string // the source file of the declaration (its body is lowered against it)
+	Release            string
+	Where              []*TypeParamType // where-clause bounds on the owner's type parameters, checked at each call
+	bodyParams         []*TypeParamType // the owner's parameters as the body sees them: with the where-clause bounds
+	Contract           *ast.Contract
+	Extern             string
+	Receiver           *TypeDecl // non-nil for methods
+	RecvIface          *InterfaceDecl
+	Iface              *InterfaceDecl // the interface this declaration is a method signature of: a call through a constraint dispatches to the implementing method
+	Intrinsic          bool           // declared without body in the prelude
+	AST                *ast.FuncDecl
+	Type               *Func  // function type with receiver as first param when a method
+	File               string // the source file of the declaration (its body is lowered against it)
 }
 
 // QualName is the name a type prints with: its own, or with its module
@@ -252,9 +252,6 @@ type Info struct {
 	// fallthrough end), *ast.Assign (the previous value of a reassigned
 	// whole variable).
 	Drops map[any][]*Symbol
-	// OutFieldDrops records, per error-path exit (*ast.Return, *ast.Try),
-	// the initialized fields of partially initialized out storage to destroy.
-	OutFieldDrops map[any]map[*Symbol][]string
 	// AssignDrop marks an assignment whose target is not a whole owned
 	// variable (a field, an element, a place behind an edit access or a
 	// returned projection) and holds an initialized value: the previous
@@ -291,12 +288,23 @@ type TwoPhaseArg struct {
 	Arg  int
 }
 
-func newInfo() *Info {
+func newInfo(files []*source.File) *Info {
+	// Growing the expression tables repeatedly rehashes most of the AST.
+	// Estimate one expression per ten bytes, capping the reservation so
+	// long comments and string literals cannot force unbounded slack.
+	n := 0
+	for _, f := range files {
+		n = min(n+len(f.Bytes)/10, 1<<17)
+	}
 	return &Info{
-		Types: map[ast.Expr]Type{}, FuncInsts: map[*ast.IndexExpr]map[string]Type{}, StaticFuncs: map[*ast.FieldExpr]*StaticFunc{}, Idents: map[*ast.Ident]*Symbol{}, Calls: map[*ast.CallExpr]*CallInfo{},
-		Funcs: map[*ast.FuncDecl]*FuncDecl{}, Decls: map[any]*Symbol{}, Consts: map[ast.Expr]bool{}, ImportedConsts: map[*ast.FieldExpr]*ConstDecl{},
+		Types:     make(map[ast.Expr]Type, n),
+		Idents:    make(map[*ast.Ident]*Symbol, n/3),
+		Calls:     make(map[*ast.CallExpr]*CallInfo, n/5),
+		Consts:    make(map[ast.Expr]bool, n/4),
+		FuncInsts: map[*ast.IndexExpr]map[string]Type{}, StaticFuncs: map[*ast.FieldExpr]*StaticFunc{},
+		Funcs: map[*ast.FuncDecl]*FuncDecl{}, Decls: map[any]*Symbol{}, ImportedConsts: map[*ast.FieldExpr]*ConstDecl{},
 		Fields: map[*ast.FieldExpr]*FieldDecl{}, Variants: map[*ast.Arm]*VariantDecl{}, Closures: map[*ast.ClosureExpr]*ClosureInfo{}, Consumed: map[ast.Expr]*ast.Ident{},
-		Drops: map[any][]*Symbol{}, OutFieldDrops: map[any]map[*Symbol][]string{}, AssignDrop: map[*ast.Assign]bool{}, OwnedSubject: map[any]bool{},
+		Drops: map[any][]*Symbol{}, AssignDrop: map[*ast.Assign]bool{}, OwnedSubject: map[any]bool{},
 		TypeNames: map[*ast.TypeName]*TypeDecl{}, IfaceNames: map[*ast.TypeName]*InterfaceDecl{},
 		CursorCalls: map[*ast.CallExpr]bool{}, CursorViews: map[*ast.With]bool{}, TwoPhase: map[TwoPhaseArg]bool{},
 		CapFields: map[*ast.FieldExpr]*Symbol{},

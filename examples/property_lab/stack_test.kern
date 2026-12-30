@@ -1,0 +1,50 @@
+module lab
+import "std/stateful"
+
+struct Stack {
+    slots: [2]u64
+    depth: usize
+}
+
+impl Stack {
+    func push(edit self, x: u64) {
+        self.slots[self.depth] = x
+        self.depth = self.depth + 1usize
+    }
+
+    func pop(edit self) -> u64 {
+        self.depth = self.depth - 1usize
+        return self.slots[self.depth]
+    }
+}
+
+struct State {
+    actual: Stack
+    model: Vec[u64]
+    matched: bool
+}
+
+func step(s: edit[State], op: usize, arg: u64) {
+    if op == 0usize {
+        if s.model.len() < 2usize {
+            s.actual.push(arg)
+            s.model.push(arg)
+        }
+    } else {
+        match s.model.pop() {
+            Some(x) => { s.matched = s.actual.pop() == x }
+            None => { }
+        }
+    }
+}
+
+func valid(s: view[State]) -> bool {
+    return s.matched && s.actual.depth == s.model.len()
+}
+
+//! prop: cases=20 seed=42
+func test_stack() {
+    empty := Stack { slots: [0u64, 0u64], depth: 0usize }
+    s := State { actual: empty, model: Vec[u64].new(), matched: true }
+    stateful.run(s, 16usize, "push pop", step, valid)
+}

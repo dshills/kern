@@ -1,0 +1,55 @@
+module ir
+import "std/str"
+
+// The environment lives in the creating frame. A slice already is a
+// borrow, so copy its descriptor. Other captures use the original address.
+impl Function {
+    func environment_type(view self, o: edit[str.String], id: usize, count: usize) {
+        if count == self.params { return }
+        ref(o, "%env.", id)
+        o.push_str(" = type { ")
+        for j in count..self.params {
+            if j != count { o.push_str(", ") }
+            worker_param(o, self.Slots.as_view()[j])
+        }
+        o.push_str(" }\n")
+    }
+
+    func unpack_environment(view self, o: edit[str.String], id: usize, count: usize) {
+        for j in count..self.params {
+            slot := self.Slots.as_view()[j]
+            ref(o, "  %capture", j)
+            ref(o, " = getelementptr %env.", id)
+            ref(o, ", ptr %env, i32 0, i32 ", j - count)
+            if slot.Borrowed { ref(o, "\n  %s", j) } else { ref(o, "\n  %p", j) }
+            o.push_str(" = load ")
+            worker_param(o, slot)
+            ref(o, ", ptr %capture", j)
+            o.push(10u8)
+        }
+    }
+
+    func bind_closure(view self, o: edit[str.String], i: usize, s: Step) {
+        for j in 0usize..s.z {
+            arg := self.Args.as_view()[s.y + j]
+            capture := self.code.as_view()[arg]
+            indexed_name(o, "  %capture.", i, j)
+            ref(o, " = getelementptr %env.", s.x)
+            ref(o, ", ptr %env", i)
+            ref(o, ", i32 0, i32 ", j)
+            o.push_str("\n  store ")
+            if address(capture.op) { ref(o, "ptr %v", arg) } else { value(o, capture.ty, arg) }
+            indexed_name(o, ", ptr %capture.", i, j)
+            o.push(10u8)
+        }
+        ref(o, "  %code", i)
+        ref(o, " = insertvalue %t", s.ty)
+        ref(o, " poison, ptr @f.", s.x)
+        o.push_str(", 0\n")
+        result_name(o, i)
+        ref(o, "insertvalue %t", s.ty)
+        ref(o, " %code", i)
+        if s.z == 0usize { o.push_str(", ptr null") } else { ref(o, ", ptr %env", i) }
+        o.push_str(", 1\n")
+    }
+}

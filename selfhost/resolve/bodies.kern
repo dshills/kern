@@ -1,0 +1,308 @@
+module resolve
+import "syntax"
+import "std/str"
+
+// All modules have signatures before the first body is visited.
+impl Typing {
+    func bodies(edit self, f: view[Unit], list: usize, errors: edit[Diagnostics]) {
+        i := 0usize
+        while i < f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            k := f.ast.kind(n)
+            if k == syntax.N_IMPL {
+                self.bodies(f, f.ast.child(n, 3usize), errors)
+                dtor := f.ast.child(n, 4usize)
+                if dtor != 0usize && !f.partial {
+                    if f.standard { self.std_bodies = self.std_bodies + 1usize }
+                    self.context = self.offset + dtor
+                    self.has_unsafe = false
+                    body := f.ast.child(dtor, 0usize)
+                    self.function_body(f, body, UNIT, false, errors)
+                    if self.has_unsafe { f.error(dtor, "UNSAFE_MISSING_CONTRACT", "use a contracted function for unsafe destructor work", errors) }
+                    self.context = 0usize
+                }
+            } else if k == syntax.N_FUNC && f.ast.child(n, 5usize) != 0usize && f.check_body(n) {
+                if f.standard { self.std_bodies = self.std_bodies + 1usize }
+                self.context = self.offset + n
+                head := self.first_need(f, n)
+                while head != 0usize {
+                    self.providers.push(head)
+                    head = self.symbols.as_view()[head].next_need
+                }
+                fun := self.facts.as_view()[self.offset + n]
+                ret := self.shape(fun).b
+                self.has_unsafe = false
+                self.return_type = ret
+                self.function_body(f, f.ast.child(n, 5usize), ret, f.ast.child_count(f.ast.child(n, 3usize)) != 0usize, errors)
+                self.return_type = UNIT
+                if self.has_unsafe && f.ast.child(n, 0usize) == 0usize {
+                    f.error(n, "UNSAFE_MISSING_CONTRACT", "a function containing unsafe requires a contract", errors)
+                    errors.suggest(f.ast.start(n), f.ast.start(n), "contract { requires \"TODO: state what the unsafe code relies on\" }\n")
+                }
+                if self.shape(ret).tag == TUPLE && !self.has_unsafe {
+                    f.error(n, "ACC_MULTI_ACCESS_SAFE", "returning multiple accesses requires unsafe", errors)
+                }
+                self.providers.clear()
+                self.context = 0usize
+            } else if k == syntax.N_CONST || k == syntax.N_GLOBAL {
+                expected := self.symbol(n).ty
+                init := f.ast.child(n, 1usize)
+                if k == syntax.N_GLOBAL && !self.valid_global(f, init, expected) {
+                    f.error(n, "TLS_INVALID_DECL", "thread_local requires a Copy type and a literal or zero() initializer", errors)
+                } else {
+                    t := self.expect_expr(f, init, expected, errors)
+                }
+            }
+            i = i + 1usize
+        }
+    }
+
+    func valid_global(edit self, f: view[Unit], init: usize, ty: usize) -> bool {
+        if !self.has_marker(ty, COPY_BOUND) { return false }
+        kind := f.ast.kind(init)
+        if kind == syntax.N_BOOL { return ty == BOOL }
+        if kind == syntax.N_INT {
+            suffix := primitive(f.ast.suffix(init))
+            return integer(ty) && (suffix == 0usize || suffix == ty) && fits_integer(ty, f.ast.number(init), f.ast.flagged(init, syntax.F_VIEW))
+        }
+        a := f.ast.child(init, 0usize)
+        if kind == syntax.N_CALL {
+            return f.ast.kind(a) == syntax.N_IDENT && str.equal(f.ast.spelling(a), "zero") &&
+                f.ast.child_count(f.ast.child(init, 1usize)) == 0usize && self.has_marker(ty, NO_FUNCTION)
+        }
+        literal := init
+        if kind == syntax.N_UNARY && str.equal(f.ast.spelling(init), "-") { literal = a }
+        if f.ast.kind(literal) != syntax.N_FLOAT || (ty != F32 && ty != F64) { return false }
+        suffix := primitive(f.ast.suffix(literal))
+        return suffix == 0usize || suffix == ty
+    }
+
+    func loop_types(edit self, f: view[Unit], n: usize, iter: usize, errors: edit[Diagnostics]) {
+        two := len(f.ast.second(n)) != 0usize
+        if f.ast.kind(iter) == syntax.N_RANGE {
+            lo := self.expr(f, f.ast.child(iter, 0usize), 0usize, errors)
+            if lo != 0usize && !integer(lo) {
+                f.error(f.ast.child(iter, 0usize), "TYPE_MISMATCH", "range requires integer bounds", errors)
+                return
+            }
+            hi := self.expect_expr(f, f.ast.child(iter, 1usize), lo, errors)
+            self.define(n, lo)
+            if two {
+                errors.add(f.path.as_view(), f.ast.second_start(n), f.ast.second_end(n), "TYPE_MISMATCH", "range accepts one variable")
+            }
+            return
+        }
+        raw := self.expr(f, iter, 0usize, errors)
+        seq := self.shape(self.value(raw))
+        first := 0usize
+        second := 0usize
+        editable := self.place_mutable(f, iter)
+        first_edit := editable
+        second_edit := editable
+        if seq.tag == SLICE || seq.tag == ARRAY {
+            first = seq.a
+            if two { first = USIZE; second = seq.a; first_edit = true }
+        } else if seq.tag == NAMED {
+            start := self.member(f, iter, raw, "cursor_first", syntax.N_FUNC, errors)
+            next := self.member(f, iter, raw, "cursor_next", syntax.N_FUNC, errors)
+            end := self.member(f, iter, raw, "cursor_end", syntax.N_FUNC, errors)
+            if start == 0usize || next == 0usize || end == 0usize {
+                if two {
+                    errors.add(f.path.as_view(), f.ast.second_start(n), f.ast.second_end(n), "TYPE_MISMATCH", "expected index and element or cursor entry")
+                } else {
+                    f.error(iter, "TYPE_MISMATCH", "cannot iterate over this type", errors)
+                }
+                return
+            }
+            getter := 0usize
+            if two {
+                getter = self.member(f, iter, raw, "cursor_entry", syntax.N_FUNC, errors)
+            } else {
+                getter = self.member(f, iter, raw, "cursor_get", syntax.N_FUNC, errors)
+            }
+            if getter == 0usize {
+                f.error(iter, "TYPE_MISMATCH", "missing cursor getter", errors)
+                return
+            }
+            // The mutable cursor can grant edit to just one slot (a
+            // map value), to both, or to neither.
+            mut := 0usize
+            if editable {
+                if two {
+                    mut = self.member(f, iter, raw, "cursor_entry_mut", syntax.N_FUNC, errors)
+                } else {
+                    mut = self.member(f, iter, raw, "cursor_get_mut", syntax.N_FUNC, errors)
+                }
+            }
+            result := self.shape(getter).b
+            writable := self.shape(self.shape(mut).b)
+            first_edit = writable.tag == EDIT
+            second_edit = false
+            if writable.tag == TUPLE {
+                parts := self.shape(writable.a)
+                first_edit = self.shape(parts.a).tag == EDIT
+                second_edit = self.shape(self.shape(parts.b).a).tag == EDIT
+            }
+            if two {
+                items := self.shape(self.shape(result).a)
+                first = self.value(items.a)
+                second = self.value(self.shape(items.b).a)
+            } else {
+                first = self.value(result)
+            }
+        } else if numeric(raw) || raw == BOOL {
+            f.error(iter, "TYPE_MISMATCH", "cannot iterate over a scalar", errors)
+        }
+        self.define(n, first)
+        origin := self.local_root(f, iter)
+        id := self.id(n)
+        projection := iter
+        if two && seq.tag != NAMED { projection = 0usize }
+        self.binding_mode(id, origin, first_edit, projection)
+        if two {
+            other := 0usize
+            for binding in self.second.as_view() {
+                if binding.slot == self.offset + n { other = binding.id }
+            }
+            if other != 0usize {
+                with sym := self.symbols.at(other) { sym.ty = second }
+                self.binding_mode(other, origin, second_edit, iter)
+            }
+        }
+    }
+
+    func statement(edit self, f: view[Unit], n: usize, ret: usize, has_result: bool, errors: edit[Diagnostics]) {
+        if n == 0usize { return }
+        k := f.ast.kind(n)
+        a := f.ast.child(n, 0usize)
+        b := f.ast.child(n, 1usize)
+        if k == syntax.N_RETURN {
+            if a == 0usize {
+                if has_result { f.error(n, "TYPE_MISMATCH", "missing return value", errors) }
+            } else if !has_result && f.ast.kind(a) != syntax.N_UNITLIT {
+                f.error(a, "TYPE_MISMATCH", "function returns nothing", errors)
+            } else {
+                actual := self.expect_expr(f, a, ret, errors)
+                tag := self.shape(ret).tag
+                if tag == EDIT && !self.demand_edit(f, a) {
+                    f.error(a, "ACC_PERMISSION_ESCALATION", "cannot return an edit of a read-only binding", errors)
+                }
+            }
+        } else if k == syntax.N_EXPR {
+            actual := self.expr(f, a, 0usize, errors)
+        } else if k == syntax.N_VAR {
+            declared := self.read_type(f, a, errors)
+            if self.shape(declared).tag == VIEW || self.shape(declared).tag == EDIT {
+                f.error(n, "ACC_UNBOUND_PROJECTION", "a local cannot have an access type", errors)
+            }
+            if self.holds_closure(declared) { f.error(n, "ACC_UNBOUND_PROJECTION", "closure bound to a local", errors) }
+            actual := self.expect_expr(f, b, declared, errors)
+            self.define(n, declared)
+        } else if k == syntax.N_SHORT {
+            actual := self.expr(f, a, 0usize, errors)
+            val := self.value(actual)
+            tag := self.shape(actual).tag
+            if tag == TUPLE || ((tag == VIEW || tag == EDIT) && (self.shape(val).tag == SLICE || !self.has_marker(val, COPY_BOUND))) {
+                f.error(n, "ACC_UNBOUND_PROJECTION", "use a with, match or for binding for this projection", errors)
+            }
+            if self.holds_closure(val) { f.error(n, "ACC_UNBOUND_PROJECTION", "closure bound to a local", errors) }
+            self.define(n, val)
+        } else if k == syntax.N_ASSIGN {
+            lhs := self.expr(f, a, 0usize, errors)
+            if !self.is_place(f, a) || !self.demand_edit(f, a) { f.error(a, "ASSIGN_IMMUTABLE", "assignment through a read-only binding", errors) }
+            rhs := self.expect_expr(f, b, lhs, errors)
+        } else if k == syntax.N_IF || k == syntax.N_WHILE {
+            condition := self.expect_expr(f, a, BOOL, errors)
+            self.statement(f, b, ret, has_result, errors)
+            self.statement(f, f.ast.child(n, 2usize), ret, has_result, errors)
+        } else if k == syntax.N_FOR {
+            self.loop_types(f, n, a, errors)
+            self.statement(f, b, ret, has_result, errors)
+        } else if k == syntax.N_WITH {
+            self.with_bindings(f, n, errors)
+            body := f.ast.child(n, 2usize)
+            self.statement(f, body, ret, has_result, errors)
+        } else if k == syntax.N_MATCH {
+            subject := self.expr(f, a, 0usize, errors)
+            if errors.len() != 0usize { return }
+            owner := self.shape(self.value(subject))
+            if owner.tag != NAMED || self.symbols.as_view()[owner.key].kind != syntax.N_UNION {
+                f.error(a, "TYPE_MISMATCH", "match requires a union", errors)
+                return
+            }
+            owned := f.ast.flagged(n, syntax.F_VIEW) || !self.is_place(f, a)
+            if owned && self.symbols.as_view()[owner.key].destructor_declared {
+                f.error(a, "OWN_DESTRUCTURE_DESTRUCTOR", "cannot dismantle a value with a destructor", errors)
+                return
+            }
+            covered := 0usize
+            wildcard := false
+            editable := owned || self.place_mutable(f, a)
+            origin := self.local_root(f, a)
+            i := 0usize
+            while i < f.ast.child_count(b) {
+                arm := f.ast.child(b, i)
+                if f.ast.flagged(arm, syntax.F_VIEW) {
+                    wildcard = true
+                    self.statement(f, arm, ret, has_result, errors)
+                    i = i + 1usize
+                    continue
+                }
+                qual := f.ast.child(arm, 0usize)
+                if qual != 0usize && !self.labels.get(owner.key).equals(f.ast.spelling(qual)) {
+                    f.error(arm, "TYPE_MISMATCH", "pattern names a different union", errors)
+                    return
+                }
+                names := f.ast.child(arm, 1usize)
+                ctor := self.member(f, arm, subject, f.ast.spelling(arm), syntax.N_VARIANT, errors)
+                if ctor == 0usize {
+                    f.error(arm, "NAME_UNRESOLVED", "unknown variant", errors)
+                    return
+                }
+                fields := self.shape(ctor).a
+                if self.count(fields) != f.ast.child_count(names) {
+                    f.error(arm, "CALL_ARITY", "wrong number of pattern bindings", errors)
+                    return
+                }
+                unique := true
+                for prior in 0usize..i {
+                    if str.equal(f.ast.spelling(arm), f.ast.spelling(f.ast.child(b, prior))) { unique = false; break }
+                }
+                if unique { covered = covered + 1usize }
+                j := 0usize
+                while fields != 0usize && j < f.ast.child_count(names) {
+                    part := self.shape(fields)
+                    binding := f.ast.child(names, j)
+                    self.define(binding, part.a)
+                    id := self.id(binding)
+                    projection := a
+                    if owned { projection = 0usize }
+                    self.binding_mode(id, origin, editable, projection)
+                    fields = part.b
+                    j = j + 1usize
+                }
+                self.statement(f, arm, ret, has_result, errors)
+                i = i + 1usize
+            }
+            if !wildcard && covered != self.symbols.as_view()[owner.key].parts {
+                f.error(n, "MATCH_NOT_EXHAUSTIVE", "missing match arm", errors)
+            }
+        } else if k == syntax.N_ARM {
+            self.statement(f, f.ast.child(n, 2usize), ret, has_result, errors)
+        } else if k == syntax.N_PROVIDE {
+            mark := self.providers.len()
+            self.provide(f, a, errors)
+            self.statement(f, b, ret, has_result, errors)
+            self.providers.resize(mark, 0usize)
+        } else if k == syntax.N_LIST || k == syntax.N_BLOCK || k == syntax.N_UNSAFE {
+            previous := self.inside_unsafe
+            if k == syntax.N_UNSAFE { self.has_unsafe = true; self.inside_unsafe = true }
+            i := 0usize
+            while i < f.ast.child_count(n) {
+                self.statement(f, f.ast.child(n, i), ret, has_result, errors)
+                i = i + 1usize
+            }
+            self.inside_unsafe = previous
+        }
+    }
+}

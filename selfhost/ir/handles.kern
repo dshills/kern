@@ -1,0 +1,87 @@
+module ir
+import "std/str"
+
+func handle_location(op: usize) -> bool {
+    return op == HandleNew || op == HandleTry || op == SharedClone || op == MutexLock || op == CondWait || op == CondWaitNs
+}
+
+func handle_type(layouts: view[Vec[Layout]], s: Step) -> usize {
+    if s.op == HandleNew { return s.ty }
+    if !pair_union(layouts, s.ty, true) { return Void }
+    err := layouts.get(s.ty - Aggregate).Fields.as_view()[1usize]
+    if !allocation_error(layouts, err) { return Void }
+    return layouts.get(s.ty - Aggregate).Fields.as_view()[0usize]
+}
+
+impl Function {
+    func valid_handle(view self, layouts: view[Vec[Layout]], ready: view[]bool, s: Step) -> bool {
+        if s.op == CondWait || s.op == CondWaitNs {
+            if self.pointee(layouts, ready, s.y) == Void || self.code.as_view()[s.y].op != GuardPtr { return false }
+            if s.op == CondWaitNs {
+                if s.ty != Bool || self.operand(ready, s.z) != U64 { return false }
+            } else if s.ty != Void || s.z != 0usize { return false }
+        } else if s.y != 0usize || s.z != 0usize { return false }
+        if s.op == HandleNew || s.op == HandleTry {
+            ty := handle_type(layouts, s)
+            if ty < Aggregate { return false }
+            with h := layouts.get(ty - Aggregate) {
+                if h.Kind == Condition { return s.x == 0usize }
+                return (h.Kind == SharedHandle || h.Kind == MutexHandle) && self.operand(ready, s.x) == h.Fields.as_view()[0usize]
+            }
+        }
+        base := self.pointee(layouts, ready, s.x)
+        if base < Aggregate { return false }
+        kind := layouts.get(base - Aggregate).Kind
+        if s.op == MutexLock {
+            return kind == MutexHandle && s.ty >= Aggregate && layouts.get(s.ty - Aggregate).Kind == Guard &&
+                layouts.get(s.ty - Aggregate).Fields.as_view()[0usize] == base
+        }
+        if s.op == GuardPtr {
+            if kind != Guard { return false }
+            mutex := layouts.get(base - Aggregate).Fields.as_view()[0usize]
+            return layouts.get(mutex - Aggregate).Fields.as_view()[0usize] == s.ty
+        }
+        with h := layouts.get(base - Aggregate) {
+            if s.op == SharedPtr { return h.Kind == SharedHandle && h.Fields.as_view()[0usize] == s.ty }
+            if s.op == SharedClone { return h.Kind == SharedHandle && base == s.ty }
+            if s.op == MutexTry { return h.Kind == MutexHandle && s.ty == Bool }
+            if s.op == MutexData { return h.Kind == MutexHandle && h.Fields.as_view()[0usize] == s.ty }
+            if s.op == MutexUnlock { return h.Kind == MutexHandle && s.ty == Void }
+            return h.Kind == Condition && (s.op == CondWait || s.op == CondWaitNs || s.ty == Void)
+        }
+    }
+}
+
+// A guard owns one unlock, never the mutex. Storing it in an ordinary
+// live slot gives return, ?, break and continue the same cleanup as fallthrough.
+func GuardType(layouts: edit[Vec[Layout]], mutex: usize) -> usize {
+    for i in 0usize..layouts.len() {
+        with l := layouts.get(i) {
+            if l.Kind == Guard && l.Fields.as_view()[0usize] == mutex { return Aggregate + i }
+        }
+    }
+    guard := NewLayout(Guard, "MutexGuard", 1usize, true)
+    guard.Fields.push(mutex)
+    guard.ABI = guard.measure(layouts)
+    layouts.push(guard)
+    return Aggregate + layouts.len() - 1usize
+}
+
+func dump_handle(o: edit[str.String], s: Step) {
+    if s.op == HandleNew { o.push_str("handle.new") }
+    if s.op == HandleTry { o.push_str("handle.try_new") }
+    if s.op == SharedClone { o.push_str("shared.clone") }
+    if s.op == SharedPtr { o.push_str("shared.get") }
+    if s.op == MutexLock { o.push_str("mutex.lock") }
+    if s.op == GuardPtr { o.push_str("guard.ptr") }
+    if s.op == MutexTry { o.push_str("mutex.try_acquire") }
+    if s.op == MutexData { o.push_str("mutex.held") }
+    if s.op == MutexUnlock { o.push_str("mutex.unlock") }
+    if s.op == CondWait { o.push_str("condvar.wait") }
+    if s.op == CondWaitNs { o.push_str("condvar.wait_ns") }
+    if s.op == NotifyOne { o.push_str("condvar.notify_one") }
+    if s.op == NotifyAll { o.push_str("condvar.notify_all") }
+    if s.x != 0usize { ref(o, " %v", s.x) }
+    if s.y != 0usize { ref(o, ", %v", s.y) }
+    if s.z != 0usize { ref(o, ", %v", s.z) }
+}

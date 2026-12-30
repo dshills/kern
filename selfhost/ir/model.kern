@@ -1,0 +1,327 @@
+// Typed semantic IR. Instruction indices name immutable results. Mutable
+// source variables live in typed Slots. Labels are local to each function.
+module ir
+import "std/str"
+
+const Void: usize = 0usize
+const Bool: usize = 1usize
+const S32: usize = 2usize
+const S64: usize = 3usize
+const U64: usize = 4usize
+
+const Label: usize = 1usize
+const Literal: usize = 2usize
+const Load: usize = 3usize
+const Store: usize = 4usize
+const Call: usize = 5usize
+const Print: usize = 6usize
+const Text: usize = 7usize
+const Newline: usize = 8usize
+const Widen: usize = 9usize
+const Add: usize = 10usize
+const Sub: usize = 11usize
+const Mul: usize = 12usize
+const Eq: usize = 13usize
+const Ne: usize = 14usize
+const Lt: usize = 15usize
+const Le: usize = 16usize
+const Gt: usize = 17usize
+const Ge: usize = 18usize
+// Aggregate types are indexed by ty - Aggregate in Program.Layouts.
+// Address results carry the pointee type and cannot be used as values.
+const Byte: usize = 5usize
+const U32: usize = 6usize
+const S8: usize = 7usize
+const S16: usize = 8usize
+const U16: usize = 9usize
+const Float: usize = 10usize
+const Single: usize = 11usize
+const Aggregate: usize = 12usize
+
+func Floating(ty: usize) -> bool { return ty == Float || ty == Single }
+
+const Construct: usize = 19usize
+const Zero: usize = 20usize
+const SlotAddr: usize = 21usize
+const FieldPtr: usize = 22usize
+const IndexPtr: usize = 23usize
+// IndexPtr.z records whether the check belongs to a prelude accessor.
+// This affects source budgets only. Both forms require a bounds proof.
+const PreludeIndex: usize = 1usize
+const BoxPtr: usize = 24usize
+const Read: usize = 25usize
+const Write: usize = 26usize
+const Move: usize = 27usize
+const Drop: usize = 28usize
+const BoxNew: usize = 29usize
+const Unbox: usize = 30usize
+const Exchange: usize = 31usize
+// Slice borrows an array address or another descriptor. Zero y/z mean
+// the omitted lower/upper endpoints (instruction zero is always Label).
+const Slice: usize = 32usize
+const Length: usize = 33usize
+const Bytes: usize = 34usize
+// PrintBytes.y selects stdout (0) or stderr (1).
+const PrintBytes: usize = 35usize
+const CallAddr: usize = 36usize
+const TableAddr: usize = 37usize
+const BitAnd: usize = 38usize
+const BitOr: usize = 39usize
+const BitXor: usize = 40usize
+const ShiftRight: usize = 41usize
+const ShiftLeft: usize = 42usize
+const Divide: usize = 43usize
+const Rem: usize = 44usize
+const Narrow: usize = 45usize
+const Truncate: usize = 46usize
+const VecNew: usize = 47usize
+const VecLen: usize = 48usize
+const VecCap: usize = 49usize
+const VecView: usize = 50usize
+const VecPush: usize = 51usize
+const VecExtend: usize = 52usize
+const VecClear: usize = 53usize
+const VecReserve: usize = 54usize
+const VecResize: usize = 55usize
+const Variant: usize = 56usize
+const Tag: usize = 57usize
+const PayloadPtr: usize = 58usize
+// Unpack consumes slot x, moving variant z into contiguous slots at y.
+const Unpack: usize = 59usize
+const Wrapping: usize = 60usize
+const Optional: usize = 61usize
+const CountBits: usize = 62usize
+const VecPop: usize = 63usize
+const LoadLE: usize = 64usize
+const LoadBE: usize = 65usize
+const StoreLE: usize = 66usize
+const StoreBE: usize = 67usize
+const HostCall: usize = 68usize
+const Saturating: usize = 69usize
+const VecRemovePrefix: usize = 70usize
+const Decimal: usize = 71usize
+const FloatNeg: usize = 72usize
+const ToFloat: usize = 73usize
+// OutAddr is write-only and can only be passed to an output formal.
+// InitOut writes the whole destination (z=0) or a one-based field.
+// OutReady makes the destination live on the successful call edge.
+const OutAddr: usize = 74usize
+const InitOut: usize = 75usize
+const OutReady: usize = 76usize
+const FunctionRef: usize = 77usize
+const Indirect: usize = 78usize
+const BoxBuild: usize = 79usize
+const SizeOf: usize = 80usize
+const AlignOf: usize = 81usize
+const PtrNull: usize = 82usize
+const PtrFromAddr: usize = 83usize
+const PtrAddr: usize = 84usize
+const PtrCast: usize = 85usize
+const PtrOffset: usize = 86usize
+const PtrLoad: usize = 87usize
+const PtrTake: usize = 88usize
+const PtrStore: usize = 89usize
+const PtrLoadVolatile: usize = 90usize
+const PtrStoreVolatile: usize = 91usize
+const PtrCopy: usize = 92usize
+const PtrBorrow: usize = 93usize
+const PtrSpan: usize = 94usize
+const PtrStoreSeq: usize = 95usize
+const PtrInit: usize = 96usize
+// Allocator operations use x for the receiver address, y..y+z in Args.
+const SysNew: usize = 97usize
+const SysAlloc: usize = 98usize
+const SysZeroed: usize = 99usize
+const SysRealloc: usize = 100usize
+const SysFree: usize = 101usize
+const Swap: usize = 102usize
+const Sqrt: usize = 103usize
+const FromFloat: usize = 104usize
+const SimdAdd: usize = 105usize
+const SimdSub: usize = 106usize
+const SimdMul: usize = 107usize
+const SimdAnd: usize = 108usize
+const SimdOr: usize = 109usize
+const SimdXor: usize = 110usize
+const SimdShuffle: usize = 111usize
+const SimdReduce: usize = 112usize
+const NewScope: usize = 113usize
+// Spawn.x is the scope address, or zero for an independent worker.
+// The first operand in Args is the callback, followed by its arguments.
+const Spawn: usize = 114usize
+const WorkerJoin: usize = 115usize
+const AtomicNew: usize = 116usize
+const AtomicLoad: usize = 117usize
+const AtomicStore: usize = 118usize
+const AtomicSwap: usize = 119usize
+const AtomicAdd: usize = 120usize
+const AtomicSub: usize = 121usize
+const AtomicAnd: usize = 122usize
+const AtomicOr: usize = 123usize
+const AtomicXor: usize = 124usize
+const AtomicCas: usize = 125usize
+const AtomicWeak: usize = 126usize
+const Fence: usize = 127usize
+const Park: usize = 128usize
+const ParkNs: usize = 129usize
+const WakeOne: usize = 130usize
+const WakeAll: usize = 131usize
+const HandleNew: usize = 132usize
+const HandleTry: usize = 133usize
+const SharedPtr: usize = 134usize
+const SharedClone: usize = 135usize
+const MutexLock: usize = 136usize
+const GuardPtr: usize = 137usize
+const MutexTry: usize = 138usize
+const MutexData: usize = 139usize
+const MutexUnlock: usize = 140usize
+const CondWait: usize = 141usize
+const CondWaitNs: usize = 142usize
+const NotifyOne: usize = 143usize
+const NotifyAll: usize = 144usize
+const MakeClosure: usize = 145usize
+const DeferAccess: usize = 146usize
+const InlineAsm: usize = 147usize
+// Test driver only. x is the child function, y the expected trap kind
+// or NormalReturn, and z the name for diagnostics.
+const RunTest: usize = 148usize
+const IndirectAddr: usize = 149usize
+// ArrayClone.x names a function (view[T]) -> T, y borrows the fixed array.
+const ArrayClone: usize = 150usize
+// DropField destroys the initialized, one-based output field z of slot x.
+const DropField: usize = 151usize
+// TestInput.x selects one scalar word from the supervised property trial.
+const TestInput: usize = 152usize
+// AccessPart.x names a multi-access result and y selects its field.
+const AccessPart: usize = 153usize
+const NormalReturn: usize = 13usize
+const Jump: usize = 256usize
+const Branch: usize = 257usize
+const Return: usize = 258usize
+const Trap: usize = 259usize
+
+struct Span { Start: usize; End: usize }
+struct Slot { decl: usize; ty: usize; Borrowed: bool; Output: bool }
+// Call uses x for the function index and y..y+z for its operand list.
+// Branch uses x for the condition and y/z for the true/false labels.
+struct Step {
+    op: usize
+    ty: usize
+    x: usize
+    y: usize
+    z: usize
+    magnitude: u64
+    negative: bool
+    at: Span
+    // Zero inherits the containing function's file. Inlined steps keep
+    // their defining file plus one, even through another expansion.
+    origin: usize
+}
+
+func source_file(file: usize, s: Step) -> usize {
+    if s.origin == 0usize { return file }
+    return s.origin - 1usize
+}
+
+func Op(op: usize, ty: usize, x: usize, y: usize, z: usize, at: Span) -> Step {
+    return Step { op: op, ty: ty, x: x, y: y, z: z, magnitude: 0u64, negative: false, at: at, origin: 0usize }
+}
+
+struct Function nocopy {
+    name: str.String
+    CName: str.String
+    // Source operations that need no explicit instruction after lowering.
+    SourceEffects: usize
+    outputs_lowered: bool
+    Imported: bool
+    Omitted: bool
+    Root: bool
+    File: usize
+    Result: usize
+    ReturnsAddress: bool
+    ClosureType: usize
+    params: usize
+    Live: Vec[bool]
+    Slots: Vec[Slot]
+    code: Vec[Step]
+    labels: Vec[usize]
+    Args: Vec[usize]
+    Strings: Vec[str.String]
+}
+
+struct File nocopy { path: str.String; lines: Vec[usize]; size: usize }
+struct Program nocopy { Data: StaticData; Tables: Vec[Table]; Layouts: Vec[Layout]; Files: Vec[File]; Funcs: Vec[Function]; Entry: usize }
+
+func New() -> Program {
+    return Program { Data: NewData(), Tables: Vec[Table].new(), Layouts: Vec[Layout].new(), Files: Vec[File].new(), Funcs: Vec[Function].new(), Entry: 0usize }
+}
+
+func Source(path: view[]u8, src: view[]u8) -> File {
+    lines := Vec[usize].new()
+    lines.push(0usize)
+    i := 0usize
+    while i < len(src) {
+        if src[i] == 10u8 { lines.push(i + 1usize) }
+        i = i + 1usize
+    }
+    return File { path: str.String.from(path), size: len(src), lines: lines }
+}
+
+func NewFunction(name: own str.String, file: usize, result: usize, params: usize) -> Function {
+    return Function { name: name, CName: str.String.new(), SourceEffects: 0usize, outputs_lowered: false, Imported: false, Omitted: false, Root: false, File: file, Result: result, ReturnsAddress: false, ClosureType: Void, params: params,
+        Live: Vec[bool].new(), Slots: Vec[Slot].new(), code: Vec[Step].new(), labels: Vec[usize].new(),
+        Args: Vec[usize].new(), Strings: Vec[str.String].new() }
+}
+
+impl Function {
+    func emit(edit self, step: Step) -> usize {
+        id := self.code.len()
+        self.code.push(step)
+        return id
+    }
+    func effect(edit self, op: usize, x: usize, y: usize, z: usize, at: Span) {
+        self.code.push(Op(op, Void, x, y, z, at))
+    }
+    func label(edit self) -> usize {
+        id := self.labels.len()
+        self.labels.push(0usize)
+        return id
+    }
+    func start(edit self, id: usize, at: Span) {
+        with pos := self.labels.at(id) { pos = self.code.len() }
+        self.effect(Label, id, 0usize, 0usize, at)
+    }
+    func closed(view self) -> bool {
+        return self.code.len() > 0usize && self.code.as_view()[self.code.len() - 1usize].op >= Jump
+    }
+    func slot_type(view self, id: usize) -> usize { return self.Slots.as_view()[id].ty }
+    func step_type(view self, id: usize) -> usize { return self.code.as_view()[id].ty }
+
+    func slot(edit self, decl: usize, ty: usize) -> usize {
+        id := self.Slots.len()
+        self.Live.push(id < self.params)
+        self.Slots.push(Slot { decl: decl, ty: ty, Borrowed: false, Output: false })
+        return id
+    }
+    func find(view self, decl: usize) -> usize {
+        i := self.Slots.len()
+        while i > 0usize {
+            i = i - 1usize
+            if decl != 0usize && self.Slots.as_view()[i].decl == decl { return i }
+        }
+        return self.Slots.len()
+    }
+}
+
+func Number(ty: usize, value: u64, negative: bool, at: Span) -> Step {
+    step := Op(Literal, ty, 0usize, 0usize, 0usize, at)
+    step.magnitude = value
+    step.negative = negative && value != 0u64
+    return step
+}
+
+impl Function {
+    func literal(edit self, ty: usize, value: u64, negative: bool, at: Span) -> usize {
+        return self.emit(Number(ty, value, negative, at))
+    }
+}

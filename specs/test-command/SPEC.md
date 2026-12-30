@@ -44,7 +44,7 @@ as the IR names the function. Trap record: the JSON line
 `{"trap": {"kind", "file", "span", "thread"}}` of spec §6. Entry files:
 the files named on the command line, or the manifest's entry when none
 is named (`specs/module-discovery/SPEC.md`). Directive: a comment line
-of the form `//! expect: ...` (§2.3). Prelude: the core library every
+starting with `//! expect:`, `//! prop:` or `//! det_sched:` (§2.3). Prelude: the core library every
 program sees unqualified (`std/core.kern`).
 
 ## 0. Goals
@@ -55,7 +55,9 @@ harness, runs every test in both engines and both opt levels, reports
 each test's outcome as JSON a tool can act on, and reports any
 disagreement between configurations as a distinct status, since the
 language's pitch is that the interpreter and the native build execute
-one semantics. Non-goals: benchmarks, fuzzing, coverage, freestanding targets. (Setup
+one semantics. Property testing includes bounded, coverage-guided trials
+(§2.3.3). Benchmarks, whole-program coverage reports and freestanding
+targets remain outside this command. (Setup
 and teardown, parallel execution and messages on `expect` were added by
 `specs/test-runs/SPEC.md`.)
 
@@ -87,8 +89,10 @@ discovered like any file's.
 
 ### 2.2 Test functions
 
-A test function takes no parameters, has no type parameters and no
-results, has a body, and is not `extern`. The tests of a program are the
+A test function has a body, no type parameters or results and no `extern` ABI.
+The runner supplies no capabilities to tests, `setup` or `teardown`. Use
+`provide` inside the body to call a helper with a `needs` clause.
+Only properties (§2.3.1) can take parameters. The tests of a program are the
 test functions of the test files `kern test` loaded, ordered by file
 name and then by position in the file, where a file's name is its
 display name as the loader recorded it (the path as named, or as
@@ -106,6 +110,91 @@ the colon, trimmed, is `return` or `trap <kind>` with `<kind>` one of
 the trap kinds of spec §6 (`bounds`, `overflow`, `div_zero`, `shift`,
 `conversion`, `generation`, `vacant`, `identity`, `disjoint`, `oom`,
 `stack`, `explicit`, `unreachable`).
+
+#### 2.3.1 Properties
+
+A single `//! prop:` directive accepts optional space-separated
+`cases=N` (1 through 100000, default 100) and `seed=S` (unsigned 64-bit
+decimal, default 1), and `range.NAME=LO..=HI`. Malformed options
+and combining `//! prop:` with `//! det_sched:` produce `TEST_DIRECTIVE`.
+A property may take by-value primitive integers or booleans. A property
+without parameters can draw choices from `std/prop.Gen`. Setup and
+teardown remain parameterless and run under the usual per-test rules
+for each trial. Each selected configuration receives the same inputs.
+
+Each range names one integer parameter and may appear once for that
+parameter. Bounds are inclusive decimal integers in the parameter's type
+and the lower bound cannot exceed the upper bound. Generation clamps
+edge cases to the interval. Mutations and shrink probes stay inside it.
+An explicit replay outside the interval produces `CLI_INVALID_FLAGS`.
+A saved case outside it produces `TEST_REGRESSION`. The session drops
+incompatible temporary retries.
+
+With parameters, the first seven trials use zeros, maxima, minima, ones,
+all bits set, and two alternating patterns of zeros and maxima. The
+remaining trials mix seeded values with small numbers and boundaries.
+On failure the runner tries to reduce argument magnitudes toward zero
+within a bounded search. A reduced example need not be globally minimal.
+
+`--cases=N` and `--seed=S` override the directive. `--replay=TAPE` runs
+one case per selected property and conflicts with `--cases`. A typed
+tape contains one comma-separated hexadecimal word per parameter, in
+declaration order. Use the low bits at the declared width, two's
+complement for signed integers and the low bit for booleans. Missing
+words are zero. A dash denotes an empty tape. Failing properties report
+`prop.replay` and typed failures include ordered `prop.arguments` objects
+with `name`, `type` and string `value` fields.
+
+#### 2.3.2 Regression capture
+
+`kern test --capture` and `kern dev --capture` persist the observed
+counterexample of each failing or mismatched property. The response
+retains its failing status. Timeout, skipped and passing results do not
+create cases. A `capture` request in `kern dev --stdio` can save the
+preceding test request's failures without re-execution.
+
+Each case is one JSON file under `kern.regressions/` at the project
+root. The required fields are the qualified `test` name and canonical
+`replay` string. Typed properties include `arguments` as in §2.3.1.
+Cases are published without replacing existing files. An identical
+failure needs only one file.
+
+Run the selected property's saved cases in filename order across the
+selected configurations before generation. Stop at the first failing
+case and report its exact input in `prop.replay` and path in
+`prop.regression`. Passing cases never reduce the trial budget.
+`prop.regressions` counts saved inputs attempted. `prop.captured`
+reports the path saved by `--capture`. Explicit `--replay` selects
+only that tape for each property.
+
+Report `TEST_REGRESSION` (P.5) for invalid case files, duplicate tapes
+for a property, incompatible argument lists, unavailable properties
+in a full suite or persistence errors. If writing fails after execution,
+return exit 2 and retain the test results alongside the diagnostics.
+
+#### 2.3.3 Guided property search
+
+`kern test --fuzz` runs the selected tests on the interpreter at one
+optimization level (default debug). `kern dev --fuzz` uses the debug
+interpreter. `--cases` remains a per-property limit. The default seed
+and directive options still apply. Combining `--fuzz` with native-only
+execution, schedule flags or explicit replay produces `CLI_INVALID_FLAGS`.
+Explicit fuzzing and replay must select at least one runnable property
+before `--affected` narrows a particular edit.
+
+Each property starts a new search per request. The runner observes
+user-code control-flow edges and function entries, including on saved
+inputs and retries. Inputs that visit a new edge can seed later trials.
+The search keeps at most 64 tapes of at most 256 words each. It keeps
+the first seven generated trials unchanged and interleaves fresh
+trials with mutations after that. Shrink probes run outside the search.
+The resulting tape follows the same replay and capture rules as other
+properties.
+
+`prop.coverage` contains observed `edges`, retained input count
+`corpus` and attempted `mutations`. Dev reports the same counters
+by qualified property name in `result.coverage`. These counts depend on
+the lowered program. Standard-library blocks are excluded.
 
 ### 2.4 Assertion
 
@@ -177,13 +266,15 @@ imports a module nothing else imports (that module is loaded).
 
 **R3. Test functions and their signature.** A top-level function of a
 test file whose name begins with `test_` is a test function. If it has
-a parameter, a type parameter, a result, no body or an `extern` ABI,
+a parameter outside §2.3.1, a type parameter, a required capability,
+a result, no body or an `extern` ABI,
 `kern test` reports `TEST_SIGNATURE` (rule P.3, category cli) at the
-function's span, one diagnostic per such function. Functions of a test
-file not named `test_*`, and methods, are ordinary helpers. *Verified
-by:* a CLI test with one test function of each invalid shape (five
-diagnostics, `ok` false, exit 2, no test run) and one with only valid
-ones.
+function's span, one diagnostic per such function. Only top-level
+`test_*`, `setup` and `teardown` functions serve as runner entry points.
+Methods and other functions are ordinary helpers. CLI tests cover valid
+signatures and verify that invalid signatures, including required
+capabilities on tests, properties and hooks, produce `ok` false and
+exit 2 before any test runs.
 
 **R4. Directive.** The expectation of a test function is read from its
 directive lines (§2.3). `kern test` reports `TEST_DIRECTIVE` (rule P.4,
@@ -191,8 +282,7 @@ category cli) at the directive line's span when a directive's text is
 neither `return` nor `trap <kind>` with a §6 kind, when a function has
 more than one `//! expect:` line among its directive lines, or when a
 test file has an `//! expect:` line among the directive lines of a
-function that is not a test function. A `//!` line that does not begin
-with `//! expect:` is not a directive. *Verified by:* a CLI test with
+function that is not a test function. The runner also recognizes `//! prop:` (§2.3.1) and `//! det_sched:`. *Verified by:* a CLI test with
 each malformed case (unknown kind, unknown word, two directives, a
 directive on a helper), and one with `return`, `trap bounds` and no
 directive accepted.
@@ -284,7 +374,7 @@ test expecting `trap bounds` that traps `bounds` passes, one expecting
 `expect(false)` traps fails.
 
 **R11. Response.** `kern test` writes one JSON response in the §16
-envelope at `schema_version` 0.3 to standard output. On diagnostics
+envelope at the driver's current `schema_version` to standard output. On diagnostics
 (any resolve, check or test diagnostic, or a flag error) `ok` is false,
 `result` is null, nothing runs, and the exit status is 2; an internal
 error exits 3 as for every command. Otherwise `result` is
@@ -302,16 +392,21 @@ its file),
 captured output with each byte sequence that is not valid UTF-8 replaced
 by U+FFFD (agreement, R9, compares the whole captured bytes) and
 `stdout_truncated` says whether bytes were left out; `runs` follow
-the configuration order and include every run made. `ok` is true and the exit status 0 when every test passes or is
+the configuration order. For properties, `runs` contains the last
+successful trial or the failing example after shrinking. Kern retains
+the observed failure even if running the same input again could pass.
+The optional `prop` object contains `cases`, `passed`, `seed` and, on
+failure, replay information (§2.3.1). `ok` is true and the exit status 0 when every test passes or is
 skipped, including when there is none; otherwise `ok` is false and the
 exit status 1. A failure to build the native executable (clang reports
 an error) or to start its process is an internal error (exit 3, one
 `INTERNAL` diagnostic naming the step), and no further run is made. `--human` writes instead
 one line per test (`PASS`, `FAIL`, `MISMATCH`, `TIMEOUT` or `SKIP`, the
-name, nothing more for `PASS` and `SKIP`,
+name, case count and seed for passing properties,
 and for a test that did not pass the first run that disagrees or misses
 the expectation, with its trap as `file:line:col kind`) and a summary
-line, with the same exit status. *Verified by:* a CLI test decoding the
+line, with the same exit status. Failing properties also show the
+replay command on a separate line. *Verified by:* a CLI test decoding the
 response of a mixed program and checking every field; a `--human` test.
 
 **R12. Filter.** `--run=<regexp>` (Go `regexp` syntax) keeps the tests

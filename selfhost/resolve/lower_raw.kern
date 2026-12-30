@@ -1,0 +1,87 @@
+module resolve
+import "ir"
+import "std/str"
+import "syntax"
+
+func raw_op(name: view[]u8) -> usize {
+    if str.equal(name, "ptr_null") { return ir.PtrNull }
+    if str.equal(name, "ptr_from_addr") { return ir.PtrFromAddr }
+    if str.equal(name, "ptr_addr") { return ir.PtrAddr }
+    if str.equal(name, "ptr_cast") { return ir.PtrCast }
+    if str.equal(name, "ptr_offset") { return ir.PtrOffset }
+    if str.equal(name, "ptr_load") { return ir.PtrLoad }
+    if str.equal(name, "ptr_take") { return ir.PtrTake }
+    if str.equal(name, "ptr_store") { return ir.PtrStore }
+    if str.equal(name, "ptr_load_volatile") { return ir.PtrLoadVolatile }
+    if str.equal(name, "ptr_store_volatile") { return ir.PtrStoreVolatile }
+    if str.equal(name, "ptr_copy") { return ir.PtrCopy }
+    if str.equal(name, "ptr_view") || str.equal(name, "ptr_edit") { return ir.PtrBorrow }
+    if str.equal(name, "ptr_view_seq") || str.equal(name, "ptr_edit_seq") { return ir.PtrSpan }
+    if str.equal(name, "ptr_store_seq") { return ir.PtrStoreSeq }
+    if str.equal(name, "ptr_init") || str.equal(name, "ptr_init_ctx") { return ir.PtrInit }
+    return 0usize
+}
+
+impl Typing {
+    func lower_raw(edit self, f: view[Unit], n: usize, op: usize, actual: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        at := ir_span(f, n)
+        args := f.ast.child(n, 1usize)
+        ty := ir.Void
+        if actual != UNIT || op == ir.PtrLoad || op == ir.PtrTake || op == ir.PtrLoadVolatile { ty = self.lower_type(f, n, self.value(actual), ctx, errors) }
+        mark := fn.Slots.len()
+        x := 0usize
+        y := 0usize
+        z := 0usize
+        if f.ast.child_count(args) > 0usize {
+            first := f.ast.child(f.ast.child(args, 0usize), 0usize)
+            x = self.lower_expr(f, first, ctx, fn, errors)
+        }
+        if f.ast.child_count(args) > 1usize {
+            second := f.ast.child(f.ast.child(args, 1usize), 0usize)
+            if op == ir.PtrStoreSeq {
+                signature := self.concrete(f.ast.child(n, 0usize), ctx)
+                param := self.shape(self.shape(self.shape(signature).a).b)
+                y = self.sequence_arg(f, second, self.value(param.a), ctx, fn, errors)
+            } else {
+                y = self.lower_expr(f, second, ctx, fn, errors)
+            }
+        }
+        if f.ast.child_count(args) == 3usize {
+            third := f.ast.child(f.ast.child(args, 2usize), 0usize)
+            if op == ir.PtrInit { z = self.lower_place(f, third, ctx, fn, errors) } else {
+                z = self.lower_expr(f, third, ctx, fn, errors)
+            }
+        }
+        result := fn.emit(ir.Op(op, ty, x, y, z, at))
+        if !self.access_result(actual) { fn.cleanup(ctx.layouts, mark, at) }
+        return result
+    }
+
+    func lower_system(edit self, f: view[Unit], n: usize, actual: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        method := f.ast.child(n, 0usize)
+        args := f.ast.child(n, 1usize)
+        name := str.String.from(f.ast.spelling(method))
+        at := ir_span(f, n)
+        ty := ir.Void
+        if actual != UNIT { ty = self.lower_type(f, n, actual, ctx, errors) }
+        if name.equals("new") { return fn.emit(ir.Op(ir.SysNew, ty, 0usize, 0usize, 0usize, at)) }
+        op := 0usize
+        if name.equals("alloc") { op = ir.SysAlloc }
+        if name.equals("alloc_zeroed") { op = ir.SysZeroed }
+        if name.equals("realloc") { op = ir.SysRealloc }
+        if name.equals("free") { op = ir.SysFree }
+        if op == 0usize { f.error(n, "IR_UNSUPPORTED", "unsupported system allocator operation", errors); return 0usize }
+        mark := fn.Slots.len()
+        addr := self.lower_place(f, f.ast.child(method, 0usize), ctx, fn, errors)
+        values := Vec[usize].new()
+        for j in 0usize..f.ast.child_count(args) {
+            arg := self.lower_expr(f, f.ast.child(f.ast.child(args, j), 0usize), ctx, fn, errors)
+            values.push(arg)
+        }
+        first := fn.Args.len()
+        fn.Args.extend(values.as_view())
+        result := fn.emit(ir.Op(op, ty, addr, first, values.len(), at))
+        fn.cleanup(ctx.layouts, mark, at)
+        return result
+    }
+}

@@ -108,9 +108,9 @@ func sameReturn(mod *ir.Module, f *ir.Func, a, b *ir.Block) ([]int, bool) {
 	if len(a.Instrs) != len(b.Instrs) || len(a.Instrs) == 0 {
 		return nil, false
 	}
-	m := &copier{f: &ir.Func{}, vals: map[*ir.Value]*ir.Value{}, locs: map[*ir.Local]*ir.Local{}}
+	m := &ir.Copier{Func: &ir.Func{}, Values: map[*ir.Value]*ir.Value{}, Locals: map[*ir.Local]*ir.Local{}}
 	for _, l := range f.Locals {
-		m.locs[l] = l
+		m.Locals[l] = l
 	}
 	// a value b reads but does not define is defined before both blocks
 	// and stands for itself
@@ -118,7 +118,7 @@ func sameReturn(mod *ir.Module, f *ir.Func, a, b *ir.Block) ([]int, bool) {
 	for _, in := range b.Instrs {
 		for _, u := range uses(in) {
 			if !local[u] {
-				m.vals[u] = u
+				m.Values[u] = u
 			}
 		}
 		for _, d := range defs(in) {
@@ -127,7 +127,7 @@ func sameReturn(mod *ir.Module, f *ir.Func, a, b *ir.Block) ([]int, bool) {
 	}
 	for _, u := range b.Term.(*ir.Ret).Vals {
 		if !local[u] {
-			m.vals[u] = u
+			m.Values[u] = u
 		}
 	}
 	var diff []int
@@ -140,9 +140,9 @@ func sameReturn(mod *ir.Module, f *ir.Func, a, b *ir.Block) ([]int, bool) {
 			if !resolve.Identical(da[j].Type, db[j].Type) {
 				return nil, false
 			}
-			m.vals[db[j]] = da[j]
+			m.Values[db[j]] = da[j]
 		}
-		x, y := a.Instrs[k], m.instr(b.Instrs[k])
+		x, y := a.Instrs[k], m.Instr(b.Instrs[k])
 		clearDebugPos(mod, x, y)
 		if reflect.DeepEqual(x, y) {
 			continue
@@ -153,7 +153,7 @@ func sameReturn(mod *ir.Module, f *ir.Func, a, b *ir.Block) ([]int, bool) {
 		diff = append(diff, k)
 	}
 	ra, rb := a.Term.(*ir.Ret), b.Term.(*ir.Ret)
-	if !reflect.DeepEqual(ra.Vals, m.vs(rb.Vals)) {
+	if !reflect.DeepEqual(ra.Vals, m.ValueList(rb.Vals)) {
 		return nil, false
 	}
 	return diff, true
@@ -469,67 +469,4 @@ func remapMovable(in ir.Instr, remap map[*ir.Value]*ir.Value) ir.Instr {
 	return in
 }
 
-// uses lists the values in reads, place operands included.
-func uses(in ir.Instr) []*ir.Value {
-	var out []*ir.Value
-	add := func(xs ...*ir.Value) {
-		for _, x := range xs {
-			if x != nil {
-				out = append(out, x)
-			}
-		}
-	}
-	place := func(p ir.Place) {
-		add(p.Access)
-		for _, e := range p.Path {
-			add(e.Index, e.Lo, e.Hi)
-		}
-	}
-	switch i := in.(type) {
-	case *ir.Load:
-		place(i.Place)
-	case *ir.Store:
-		place(i.Place)
-		add(i.Src)
-	case *ir.Move:
-		place(i.Src)
-	case *ir.Drop:
-		place(i.Place)
-	case *ir.AccessBegin:
-		place(i.Place)
-	case *ir.AccessEnd:
-		add(i.Access, i.Recv)
-	case *ir.Call:
-		add(i.Fn)
-		add(i.Args...)
-	case *ir.Binary:
-		add(i.L, i.R)
-	case *ir.Unary:
-		add(i.X)
-	case *ir.Conv:
-		add(i.X)
-	case *ir.CheckOverflow:
-		add(i.L, i.R)
-	case *ir.CheckBounds:
-		add(i.Index, i.Lo, i.Hi, i.Len)
-	case *ir.CheckConv:
-		add(i.X)
-	case *ir.Len:
-		place(i.Place)
-	case *ir.MakeStruct:
-		add(i.Fields...)
-	case *ir.MakeUnion:
-		add(i.Fields...)
-	case *ir.MakeArray:
-		add(i.Elems...)
-	case *ir.Tag:
-		place(i.Place)
-	case *ir.MakeClosure:
-		add(i.Captures...)
-	case *ir.Copy:
-		add(i.Src)
-	case *ir.Init:
-		place(i.Place)
-	}
-	return out
-}
+func uses(in ir.Instr) []*ir.Value { return ir.Uses(in) }

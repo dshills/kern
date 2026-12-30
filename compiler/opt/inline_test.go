@@ -138,6 +138,47 @@ func main() -> i32 {
 }
 `
 
+func TestInlineSharedLoop(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		callers, calls int
+		loop, keep     bool
+	}{
+		{"shared loop", sharedLoopCallers, 1, true, true},
+		{"few callers", sharedLoopCallers - 1, 1, true, false},
+		{"one caller", 1, sharedLoopCallers, true, false},
+		{"straight line", sharedLoopCallers, 1, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The wrapper only acquires a loop through its sole callee.
+			var src strings.Builder
+			src.WriteString("module t\nfunc body(x: u64) -> u64 {\n")
+			if tc.loop {
+				src.WriteString("n := x\nwhile n > 0u64 { n = n - 1u64 }\nreturn n\n")
+			} else {
+				src.WriteString("return x + 1u64 + 2u64 + 3u64 + 4u64 + 5u64 + 6u64\n")
+			}
+			src.WriteString("}\n")
+			src.WriteString("func wrapper(x: u64) -> u64 { return body(x) }\n")
+			for i := 0; i < tc.callers; i++ {
+				fmt.Fprintf(&src, "func f%d() {\n%s}\n", i, strings.Repeat("print_u64(wrapper(1u64))\n", tc.calls))
+			}
+			src.WriteString("func main() -> i32 {\n")
+			for i := 0; i < tc.callers; i++ {
+				fmt.Fprintf(&src, "f%d()\n", i)
+			}
+			src.WriteString("return 0i32\n}\n")
+			_, mod := same(t, src.String())
+			if !mod.Func("t.body").Inlined {
+				t.Fatal("single-site body was not inlined")
+			}
+			if kept := !mod.Func("t.wrapper").Inlined; kept != tc.keep {
+				t.Fatalf("wrapper retained = %v, want %v", kept, tc.keep)
+			}
+		})
+	}
+}
+
 func TestInlineHelper(t *testing.T) {
 	plain, inl := same(t, helperSrc)
 	main := inl.Func("t.main")

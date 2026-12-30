@@ -156,7 +156,13 @@ func checkFiles(fs []*source.File) []diag.Diagnostic { return checkFilesIn(fs, "
 // as `kern check --env freestanding` does (Rule 6.8), on the default
 // bare-metal target.
 func checkFilesIn(fs []*source.File, env string) []diag.Diagnostic {
-	prog := resolve.Resolve(fs)
+	return checkFilesAt(fs, env, "debug")
+}
+
+// The reference must select the same prelude and optimization level
+// as the CLI being tested. Inlining can change the budget verdict.
+func checkFilesAt(fs []*source.File, env, mode string) []diag.Diagnostic {
+	prog := resolve.ResolveFor(fs, mode == "release")
 	if len(prog.Diags) > 0 {
 		return prog.Diags
 	}
@@ -187,7 +193,7 @@ func checkFilesIn(fs []*source.File, env string) []diag.Diagnostic {
 	if len(ds) > 0 {
 		return ds
 	}
-	if err := opt.Run(mod, opt.OptionsFor("debug")); err != nil {
+	if err := opt.Run(mod, opt.OptionsFor(mode)); err != nil {
 		panic(err)
 	}
 	if analysis.HasBudgets(own) {

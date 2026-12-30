@@ -1,0 +1,253 @@
+// Bits 0..12 use the runtime's trap numbers. The stack check in every
+// prologue is implicit. Even an explicit stack trap is excluded from
+// the report, where traps is defined by the nonempty list of kinds.
+module ir
+
+const MayBounds: usize = 1usize
+const MayOverflow: usize = 2usize
+const MayDivideZero: usize = 4usize
+const MayShift: usize = 8usize
+const MayConvert: usize = 16usize
+const MayOOM: usize = 512usize
+const MayExplicit: usize = 2048usize
+const MayUnreachable: usize = 4096usize
+const TrapMask: usize = 8191usize
+const MayAllocate: usize = 8192usize
+const MaySpawn: usize = 16384usize
+const UsesUnsafe: usize = 32768usize
+const Foreign: usize = 65536usize
+const UnknownCall: usize = 131072usize
+
+func ListedTraps() -> usize { return TrapMask - 1024usize }
+
+func opaque_effects(reason: usize) -> usize {
+    return ListedTraps() | MayAllocate | MaySpawn | UsesUnsafe | reason
+}
+
+func host_effects(id: usize) -> usize {
+    if id == RequireHooks || id == FailNextAlloc || id == FailNextSpawn || id == FailRandom { return MayExplicit }
+    sig := signature(id)
+    if sig.name.equals("str_parse_f64") { return MayOOM }
+    if sig.name.equals("time_sleep_ns") || sig.name.equals("time_wall_ns") { return MayExplicit }
+    if id == MemMap || id == MemMapFile || sig.name.equals("mem_unmap") || sig.name.equals("mem_sync") { return UsesUnsafe }
+    return 0usize
+}
+
+func local_effects(s: Step, code: view[]Step) -> usize {
+    op := s.op
+    if indirect_call(op) || op == PtrInit || (op == BoxBuild && s.z != BoxTry) { return opaque_effects(UnknownCall) }
+    if op == Trap { return 1usize << u32(s.x) }
+    if op == InlineAsm { return UsesUnsafe | ListedTraps() }
+    if op == Slice && (s.y != 0usize || s.z != 0usize) { return MayBounds }
+    if op == IndexPtr || op == Swap || op == SimdShuffle || op == VecRemovePrefix { return MayBounds }
+    if op >= LoadLE && op <= StoreBE {
+        // Only multibyte accesses add width - 1 to the index.
+        ty := s.ty
+        if op >= StoreLE { ty = code[s.z].ty }
+        if ty == Byte || ty == S8 { return MayBounds }
+        return MayBounds | MayOverflow
+    }
+    if (op == Add || op == Sub || op == Mul) && !Floating(s.ty) { return MayOverflow }
+    if (op == Divide || op == Rem) && !Floating(s.ty) {
+        if unsigned(s.ty) { return MayDivideZero }
+        return MayDivideZero | MayOverflow
+    }
+    if op == ShiftLeft { return MayShift | MayOverflow }
+    if op == ShiftRight { return MayShift }
+    if op == Narrow || op == FromFloat { return MayConvert }
+    if op == Spawn { return MaySpawn }
+    if op == BoxNew || op == HandleNew || op == NewScope || op == VecReserve || op == VecResize { return MayOOM }
+    if op == VecPush || op == VecExtend { return MayOOM | MayOverflow }
+    if op == SharedClone { return MayOverflow }
+    if op == MutexLock || op == CondWait || op == CondWaitNs { return MayExplicit }
+    if op == MutexTry || op == MutexData { return UsesUnsafe }
+    if op >= PtrNull && op <= PtrOffset { return UsesUnsafe }
+    if (op >= PtrLoad && op <= PtrStoreSeq) || (op >= SysAlloc && op <= SysFree) { return UsesUnsafe | MayExplicit }
+    if op == HostCall { return host_effects(s.x) }
+    return 0usize
+}
+
+// A graph node is either a function or the implicit drop glue for a
+// layout. Reverse edges let us revisit only callers whose callee grew.
+// Layouts can be recursive through boxes and vectors.
+struct EffectGraph nocopy {
+    callers: Vec[Vec[usize]]
+    bits: Vec[usize]
+    queued: Vec[bool]
+    work: Vec[usize]
+    functions: usize
+}
+
+impl EffectGraph {
+    func edge(edit self, caller: usize, callee: usize) {
+        self.callers.at(callee).push(caller)
+    }
+
+    func cleanup_edge(edit self, caller: usize, ty: usize) {
+        if ty >= Aggregate {
+            node := self.functions + (ty - Aggregate)
+            self.edge(caller, node)
+        }
+    }
+
+    func add(edit self, id: usize, effects: usize) {
+        with old := self.bits.at(id) {
+            if (old | effects) == old { return }
+            old = old | effects
+        }
+        if !self.queued.as_view()[id] {
+            with flag := self.queued.at(id) { flag = true }
+            self.work.push(id)
+        }
+    }
+
+    func propagate(edit self) {
+        while self.work.len() > 0usize {
+            match self.work.pop() {
+                None => break
+                Some(id) => {
+                    with flag := self.queued.at(id) { flag = false }
+                    effects := self.bits.as_view()[id]
+                    for i in 0usize..self.callers.get(id).len() {
+                        caller := self.callers.get(id).as_view()[i]
+                        self.add(caller, effects)
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Program {
+    // Validated IR only. Keep the same indices as Funcs, including imports.
+    func effect_summaries(view self, reached: edit[Vec[bool]]) -> Vec[usize] {
+        n := self.Funcs.len()
+        count := n + self.Layouts.len()
+        graph := EffectGraph { callers: Vec[Vec[usize]].new(), bits: Vec[usize].new(), queued: Vec[bool].new(),
+            work: Vec[usize].new(), functions: n }
+        graph.bits.resize(count, 0usize)
+        graph.queued.resize(count, false)
+        for i in 0usize..count { graph.callers.push(Vec[usize].new()) }
+        for i in 0usize..self.Layouts.len() {
+            with layout := self.Layouts.get(i) {
+                if !layout.Owned { continue }
+                if layout.Destructor != 0usize { graph.edge(n + i, layout.Destructor - 1usize) }
+                // Release guards and mutex guards only borrow their receiver.
+                kind := layout.Kind
+                if kind == ReleaseGuard || kind == Guard || (kind == Fixed && layout.Count == 0usize) { continue }
+                if kind == ThreadHandle || kind == JoinHandle { graph.cleanup_edge(n + i, layout.Result) }
+                for ty in layout.Fields.as_view() { graph.cleanup_edge(n + i, ty) }
+            }
+        }
+        for i in 0usize..n {
+            with fn := self.Funcs.get(i) {
+                if fn.Omitted { continue }
+                if fn.Imported { graph.add(i, opaque_effects(Foreign)); continue }
+                bits := fn.SourceEffects
+                for j in 0usize..fn.code.len() {
+                    s := fn.code.as_view()[j]
+                    bits = bits | local_effects(s, fn.code.as_view())
+                    if allocation(s) { bits = bits | MayAllocate }
+                    if s.op == Call || s.op == CallAddr || s.op == ArrayClone || s.op == RunTest {
+                        graph.edge(i, s.x)
+                    } else if s.op == Spawn {
+                        // A failed spawn destroys the owned arguments locally.
+                        // The worker body itself executes on a different thread.
+                        for k in 1usize..s.z {
+                            id := fn.Args.as_view()[s.y + k]
+                            arg := fn.code.as_view()[id]
+                            if !address(arg.op) { graph.cleanup_edge(i, arg.ty) }
+                        }
+                    } else if s.op == BoxBuild && s.z == BoxTry {
+                        graph.cleanup_edge(i, fn.code.as_view()[s.x].ty)
+                    } else if s.op == DropField {
+                        ty := fn.Slots.as_view()[s.x].ty
+                        graph.cleanup_edge(i, self.Layouts.get(ty - Aggregate).Fields.as_view()[s.z - 1usize])
+                    } else if s.op == Return && fn.fallible_output(self.Layouts) && fn.code.as_view()[s.x].op != Variant {
+                        for k in 0usize..fn.params {
+                            if fn.owns_output(self.Layouts, k) { graph.cleanup_edge(i, fn.Slots.as_view()[k].ty) }
+                        }
+                    } else if s.op == Drop {
+                        graph.cleanup_edge(i, fn.Slots.as_view()[s.x].ty)
+                    } else if s.op == Write {
+                        graph.cleanup_edge(i, fn.code.as_view()[s.y].ty)
+                    } else if s.op == VecClear || s.op == VecResize || s.op == VecRemovePrefix {
+                        graph.cleanup_edge(i, fn.code.as_view()[s.x].ty)
+                    }
+                }
+                graph.add(i, bits)
+            }
+        }
+        if reached.len() != 0usize {
+            // Layouts can be interned for types never actually destroyed.
+            // Walk the dependency graph forward to list only used bodies.
+            reached.resize(count, false)
+            changed := true
+            while changed {
+                changed = false
+                for id in 0usize..count {
+                    if reached.as_view()[id] { continue }
+                    for caller in graph.callers.get(id).as_view() {
+                        if reached.as_view()[caller] {
+                            with bit := reached.at(id) { bit = true }
+                            changed = true
+                            break
+                        }
+                    }
+                }
+                // Taking a function's address makes its body visible but
+                // does not propagate its effects to the enclosing function.
+                for i in 0usize..n {
+                    if !reached.as_view()[i] { continue }
+                    for s in self.Funcs.get(i).code.as_view() {
+                        if s.op == FunctionRef || s.op == MakeClosure {
+                            with bit := reached.at(s.x) {
+                                if !bit { bit = true; changed = true }
+                            }
+                        }
+                    }
+                }
+            }
+            reached.resize(n, false)
+        }
+        graph.propagate()
+        graph.bits.resize(n, 0usize)
+        return take(graph.bits)
+    }
+
+    func allocation_effects(view self) -> Vec[bool] {
+        reached := Vec[bool].new()
+        bits := self.effect_summaries(reached)
+        results := Vec[bool].new()
+        for flags in bits.as_view() { results.push((flags & MayAllocate) != 0usize) }
+        return results
+    }
+}
+
+impl Function {
+    func symbol_name(view self) -> view[]u8 { return self.name.as_view() }
+}
+
+// Give nested closures their lexical parent's name in depth-first order.
+// Function IDs themselves remain in the specialization queue's order.
+impl Program {
+    func name_closures(edit self) {
+        serial := 0usize
+        for i in 0usize..self.Funcs.len() {
+            if self.Funcs.get(i).ClosureType == Void { self.name_children(i, serial) }
+        }
+    }
+
+    func name_children(edit self, parent: usize, serial: edit[usize]) {
+        for i in 0usize..self.Funcs.get(parent).code.len() {
+            step := self.Funcs.get(parent).code.as_view()[i]
+            if step.op != MakeClosure { continue }
+            serial = serial + 1usize
+            name := str.String.from(self.Funcs.get(parent).name.as_view())
+            name.push_str("$closure")
+            name.push_u64(u64(serial))
+            with fn := self.Funcs.at(step.x) { fn.name = name }
+            self.name_children(step.x, serial)
+        }
+    }
+}

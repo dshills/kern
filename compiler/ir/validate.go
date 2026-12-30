@@ -2,6 +2,7 @@ package ir
 
 import (
 	"fmt"
+	"maps"
 	"runtime"
 	"sort"
 	"sync"
@@ -35,7 +36,7 @@ func Validate(m *Module) []error {
 				ferrs = append(ferrs, fmt.Errorf("%s: block %s: file %q is not declared by any function of the module", f.Name, blockName(b), b.File))
 			}
 		}
-		v := &validator{f: f, consts: map[*Value]bool{}, defs: map[*Value]Instr{}}
+		v := &validator{f: f}
 		return append(ferrs, v.run()...)
 	}
 	if len(todo) < 16 || runtime.NumCPU() < 2 {
@@ -99,6 +100,7 @@ const (
 type vstate struct {
 	own    []ownState            // by the validator's index of the local
 	open   map[*Value]openAccess // open accesses by value
+	shared bool                  // open is shared with another block until the first write
 	unsafe int
 }
 
@@ -115,19 +117,30 @@ type openAccess struct {
 }
 
 func (s *vstate) clone() *vstate {
-	n := &vstate{own: make([]ownState, len(s.own)), open: make(map[*Value]openAccess, len(s.open)), unsafe: s.unsafe}
-	copy(n.own, s.own)
-	for k, v := range s.open {
-		n.open[k] = v
+	// Open accesses often survive many blocks unchanged. Their path
+	// slices are immutable; copy the table only before a mutation.
+	n := &vstate{own: append([]ownState(nil), s.own...), unsafe: s.unsafe}
+	if len(s.open) != 0 {
+		s.shared, n.shared = true, true
+		n.open = s.open
 	}
 	return n
+}
+
+func (s *vstate) writableOpen() map[*Value]openAccess {
+	if s.open == nil {
+		s.open = make(map[*Value]openAccess)
+	} else if s.shared {
+		s.open = maps.Clone(s.open)
+		s.shared = false
+	}
+	return s.open
 }
 
 type validator struct {
 	f      *Func
 	errs   []error
-	consts map[*Value]bool
-	defs   map[*Value]Instr
+	consts map[*Value]*Const
 	idx    map[*Local]int // a local's index in every state's own
 	locals []*Local       // by index
 }
@@ -163,28 +176,31 @@ func (v *validator) errorf(format string, args ...any) {
 	v.errs = append(v.errs, fmt.Errorf("%s: %s", v.f.Name, fmt.Sprintf(format, args...)))
 }
 
-func (v *validator) run() []error {
-	// record constant values and definitions
-	for _, b := range v.f.Blocks {
-		for _, in := range b.Instrs {
-			switch i := in.(type) {
-			case *Const:
-				v.consts[i.Dst] = true
-				v.defs[i.Dst] = i
-			case *AccessBegin:
-				v.defs[i.Dst] = i
-			case *Call:
-				for _, d := range i.Dsts {
-					v.defs[d] = i
+// Only literal reborrows and comparisons between index projections
+// need a constant table. Build it on first use, including definitions
+// in blocks the worklist has not visited yet.
+func (v *validator) constant(x *Value) *Const {
+	if v.consts == nil {
+		v.consts = make(map[*Value]*Const)
+		for _, b := range v.f.Blocks {
+			for _, in := range b.Instrs {
+				if c, ok := in.(*Const); ok {
+					v.consts[c.Dst] = c
 				}
 			}
 		}
+	}
+	return v.consts[x]
+}
+
+func (v *validator) run() []error {
+	for _, b := range v.f.Blocks {
 		if b.Term == nil {
 			v.errorf("%s has no terminator", blockName(b))
 		}
 	}
 	v.idx = make(map[*Local]int, len(v.f.Locals))
-	entry := &vstate{own: make([]ownState, 0, len(v.f.Locals)), open: map[*Value]openAccess{}}
+	entry := &vstate{own: make([]ownState, 0, len(v.f.Locals))}
 	for _, l := range v.f.Locals {
 		v.setOwn(entry, l, owUninit)
 	}
@@ -223,6 +239,11 @@ func (v *validator) run() []error {
 	work[0] = v.f.Entry
 	inQueue := make([]bool, nb)
 	inQueue[v.f.Entry.ID] = true
+	// A block on a single-predecessor path from entry cannot be
+	// revisited. Transfer its incoming state in place. Joins and
+	// loops still need a snapshot for the next incoming edge.
+	once := make([]bool, nb)
+	once[v.f.Entry.ID] = preds[v.f.Entry.ID] == 0
 	visited := make([]int, nb)
 	limitBase := 8 + len(v.f.Locals) + len(v.f.Params)
 	for head := 0; head < len(work); head++ {
@@ -233,10 +254,15 @@ func (v *validator) run() []error {
 			v.errorf("%s: ownership state does not converge", blockName(b))
 			continue
 		}
-		out := v.transfer(b, inState[b.ID].clone())
+		out := inState[b.ID]
+		if !once[b.ID] {
+			out = out.clone()
+		}
+		out = v.transfer(b, out)
 		succs := successors(b)
 		for si, succ := range succs {
 			if cur := inState[succ.ID]; cur == nil {
+				once[succ.ID] = once[b.ID] && preds[succ.ID] == 1
 				if si == len(succs)-1 {
 					inState[succ.ID] = out
 				} else {
@@ -303,14 +329,14 @@ func (v *validator) join(b *Block, cur, in *vstate) bool {
 	for val, oa := range in.open {
 		if _, ok := cur.open[val]; !ok {
 			v.errorf("%s: access %s is open on one path and closed on another", blockName(b), v.vname(val))
-			cur.open[val] = oa
+			cur.writableOpen()[val] = oa
 			changed = true
 		}
 	}
 	for val := range cur.open {
 		if _, ok := in.open[val]; !ok {
 			v.errorf("%s: access %s is closed on one path and open on another", blockName(b), v.vname(val))
-			delete(cur.open, val)
+			delete(cur.writableOpen(), val)
 			changed = true
 		}
 	}
@@ -407,7 +433,7 @@ func (v *validator) transfer(b *Block, st *vstate) *vstate {
 			if i.Place.Access != nil {
 				parent, ok := st.open[i.Place.Access]
 				switch {
-				case v.consts[i.Place.Access]:
+				case !ok && v.constant(i.Place.Access) != nil:
 					// a literal sequence (a string constant) is a read-only
 					// access that is always open and never ends
 					if i.Edit {
@@ -423,7 +449,7 @@ func (v *validator) transfer(b *Block, st *vstate) *vstate {
 			if !isParam {
 				v.checkNoConflict(b, st, i.Place, i.Edit, nil)
 			}
-			st.open[i.Dst] = oa
+			st.writableOpen()[i.Dst] = oa
 		case *AccessEnd:
 			ended, ok := st.open[i.Access]
 			if !ok {
@@ -435,10 +461,10 @@ func (v *validator) transfer(b *Block, st *vstate) *vstate {
 			for val, oa := range st.open {
 				if oa.parent == i.Access {
 					oa.parent = ended.parent
-					st.open[val] = oa
+					st.writableOpen()[val] = oa
 				}
 			}
-			delete(st.open, i.Access)
+			delete(st.writableOpen(), i.Access)
 		case *Call:
 			multi := 0
 			for _, d := range i.Dsts {
@@ -467,7 +493,7 @@ func (v *validator) transfer(b *Block, st *vstate) *vstate {
 					if multi > 1 {
 						oa.group = i // disjoint from its siblings only
 					}
-					st.open[d] = oa
+					st.writableOpen()[d] = oa
 				}
 			}
 			if fn := v.calleeExtern(i); fn && st.unsafe == 0 {
@@ -629,7 +655,7 @@ func (v *validator) overlap(a, b []PathElem) bool {
 				return false
 			}
 		case x.Kind == PathIndex && y.Kind == PathIndex:
-			if v.consts[x.Index] && v.consts[y.Index] && v.constOf(x.Index) != v.constOf(y.Index) {
+			if a, b := v.constant(x.Index), v.constant(y.Index); a != nil && b != nil && a.Int != b.Int {
 				return false
 			}
 			return true
@@ -638,13 +664,6 @@ func (v *validator) overlap(a, b []PathElem) bool {
 		}
 	}
 	return true
-}
-
-func (v *validator) constOf(x *Value) uint64 {
-	if c, ok := v.defs[x].(*Const); ok {
-		return c.Int
-	}
-	return 0
 }
 
 // isAncestor reports whether anc is from or an ancestor of from in the

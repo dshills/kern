@@ -1,0 +1,31 @@
+//! phase: 6
+//! expect: output selfhost_slices
+module demo
+
+struct Buffer[T: Copy] { data: [4]T }
+
+impl[T: Copy] Buffer[T] {
+    func window(edit self, start: usize, end: usize) -> edit[]T {
+        return self.data[start:end]
+    }
+
+    func all(view self) -> view[]T { return self.data[:] }
+}
+
+func fill[T: Copy](items: edit[]T, value: T) {
+    for item in items { item = value }
+}
+
+func main() {
+    text := Buffer[u8] { data: [75u8, 69u8, 82u8, 63u8] }
+    fill(text.window(3usize, 4usize), 78u8)
+    print_str(text.all())
+    print_str(" = ")
+
+    numbers := Buffer[i32] { data: [1i32, 2i32, 3i32, 1i32] }
+    fill(numbers.window(1usize, 3usize), 20i32)
+    total := 0i32
+    for n in numbers.all() { total = total + n }
+    print_i64(i64(total))
+    println()
+}

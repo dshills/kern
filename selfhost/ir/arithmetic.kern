@@ -1,0 +1,169 @@
+module ir
+import "std/str"
+
+func bit_name(o: edit[str.String], kind: usize) {
+    if kind == 0usize { o.push_str("ctpop") }
+    if kind == 1usize { o.push_str("ctlz") }
+    if kind == 2usize { o.push_str("cttz") }
+}
+
+func bit_declarations(o: edit[str.String]) {
+    for kind in 0usize..3usize {
+        for ty in S32..Float {
+            if !unsigned(ty) { continue }
+            o.push_str("declare ")
+            type_name(o, ty, true)
+            o.push_str(" @llvm.")
+            bit_name(o, kind)
+            ref(o, ".i", width(ty))
+            o.push(40u8)
+            type_name(o, ty, true)
+            if kind != 0usize { o.push_str(", i1 immarg") }
+            o.push_str(")\n")
+        }
+    }
+}
+
+func bit_count(o: edit[str.String], i: usize, s: Step, ty: usize) {
+    if width(ty) == 32usize { result_name(o, i) } else {
+        ref(o, "  %bits", i)
+        o.push_str(" = ")
+    }
+    o.push_str("call ")
+    type_name(o, ty, true)
+    o.push_str(" @llvm.")
+    bit_name(o, s.y)
+    ref(o, ".i", width(ty))
+    o.push(40u8)
+    value(o, ty, s.x)
+    // ctlz and cttz return the width for zero.
+    if s.y != 0usize { o.push_str(", i1 false") }
+    o.push_str(")\n")
+    if width(ty) != 32usize {
+        result_name(o, i)
+        if width(ty) < 32usize { o.push_str("zext ") } else { o.push_str("trunc ") }
+        type_name(o, ty, true)
+        ref(o, " %bits", i)
+        o.push_str(" to i32\n")
+    }
+}
+
+func saturate(o: edit[str.String], i: usize, s: Step, ty: usize) {
+    if !unsigned(ty) {
+        // For overflowing add/sub the left operand determines the
+        // direction. For multiply use the sign of the exact product.
+        if s.z == Mul {
+            ref(o, "  %sign", i)
+            o.push_str(" = xor ")
+            value(o, ty, s.x)
+            ref(o, ", %v", s.y)
+            o.push(10u8)
+        }
+        ref(o, "  %negative", i)
+        o.push_str(" = icmp slt ")
+        type_name(o, ty, true)
+        if s.z == Mul { ref(o, " %sign", i) } else { ref(o, " %v", s.x) }
+        ref(o, ", 0\n  %limit", i)
+        ref(o, " = select i1 %negative", i)
+        o.push_str(", ")
+        type_name(o, ty, true)
+        o.push_str(" -")
+        o.push_u64(sign_bit(ty))
+        o.push_str(", ")
+        type_name(o, ty, true)
+        o.push(32u8)
+        o.push_u64(sign_bit(ty) - 1u64)
+        o.push(10u8)
+    }
+    result_name(o, i)
+    ref(o, "select i1 %ov", i)
+    o.push_str(", ")
+    type_name(o, ty, true)
+    if unsigned(ty) {
+        if s.z == Sub { o.push_str(" 0") } else { o.push_str(" -1") }
+    } else { ref(o, " %limit", i) }
+    o.push_str(", ")
+    type_name(o, ty, true)
+    ref(o, " %num", i)
+    o.push(10u8)
+}
+
+func division_form(o: edit[str.String], i: usize, s: Step, ty: usize) {
+    if unsigned(ty) { ref(o, "  %ov", i) } else { ref(o, "  %zero", i) }
+    o.push_str(" = icmp eq ")
+    value(o, ty, s.y)
+    o.push_str(", 0\n")
+    if !unsigned(ty) {
+        ref(o, "  %min", i)
+        o.push_str(" = icmp eq ")
+        value(o, ty, s.x)
+        o.push_str(", -")
+        o.push_u64(sign_bit(ty))
+        ref(o, "\n  %minus", i)
+        o.push_str(" = icmp eq ")
+        value(o, ty, s.y)
+        ref(o, ", -1\n  %bad", i)
+        ref(o, " = and i1 %min", i)
+        ref(o, ", %minus", i)
+        ref(o, "\n  %ov", i)
+        ref(o, " = or i1 %zero", i)
+        ref(o, ", %bad", i)
+        o.push(10u8)
+    }
+    // Keep the division defined even when its payload will be ignored.
+    ref(o, "  %safe", i)
+    ref(o, " = select i1 %ov", i)
+    o.push_str(", ")
+    type_name(o, ty, true)
+    o.push_str(" 1, ")
+    value(o, ty, s.y)
+    ref(o, "\n  %num", i)
+    o.push_str(" = ")
+    integer_name(o, s.z, ty)
+    o.push(32u8)
+    value(o, ty, s.x)
+    ref(o, ", %safe", i)
+    o.push(10u8)
+}
+
+func shift_form(o: edit[str.String], i: usize, s: Step, ty: usize) {
+    bits := width(ty)
+    ref(o, "  %masked", i)
+    ref(o, " = and i32 %v", s.y)
+    ref(o, ", ", bits - 1usize)
+    o.push(10u8)
+    if bits != 32usize {
+        ref(o, "  %amount", i)
+        if bits < 32usize { o.push_str(" = trunc") } else { o.push_str(" = zext") }
+        ref(o, " i32 %masked", i)
+        o.push_str(" to ")
+        type_name(o, ty, true)
+        o.push(10u8)
+    }
+    if s.op == Wrapping { result_name(o, i) } else { ref(o, "  %num", i); o.push_str(" = ") }
+    integer_name(o, s.z, ty)
+    o.push(32u8)
+    value(o, ty, s.x)
+    if bits == 32usize { ref(o, ", %masked", i) } else { ref(o, ", %amount", i) }
+    o.push(10u8)
+    if s.op == Wrapping { return }
+    if s.z == ShiftRight { ref(o, "  %ov", i) } else { ref(o, "  %range", i) }
+    ref(o, " = icmp uge i32 %v", s.y)
+    ref(o, ", ", bits)
+    o.push(10u8)
+    if s.z == ShiftLeft {
+        ref(o, "  %back", i)
+        o.push_str(" = lshr ")
+        type_name(o, ty, true)
+        ref(o, " %num", i)
+        if bits == 32usize { ref(o, ", %masked", i) } else { ref(o, ", %amount", i) }
+        ref(o, "\n  %lost", i)
+        o.push_str(" = icmp ne ")
+        value(o, ty, s.x)
+        ref(o, ", %back", i)
+        ref(o, "\n  %ov", i)
+        ref(o, " = or i1 %lost", i)
+        ref(o, ", %range", i)
+        o.push(10u8)
+    }
+}

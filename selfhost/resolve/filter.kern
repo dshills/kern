@@ -1,0 +1,134 @@
+// Test names are UTF-8 identifiers joined by a dot. Adapt the common
+// Go regexp operations on those names to the byte-oriented Kern matcher.
+module resolve
+import "std/regex"
+import "std/str"
+
+struct TestFilter nocopy { pattern: Option[regex.Regex] }
+
+// A qualified name is already valid UTF-8. Match whole runes, so a dot
+// or a repeated non-ASCII literal never consumes part of a name.
+func nonascii(o: edit[str.String]) {
+    o.push_str("[\\xc2-\\xdf][\\x80-\\xbf]|[\\xe0-\\xef][\\x80-\\xbf]{2}|[\\xf0-\\xf4][\\x80-\\xbf]{3}")
+}
+
+func filter_escape(s: view[]u8, at: usize, bracket: bool, o: edit[str.String]) -> usize {
+    if at + 1usize >= len(s) { return 0usize }
+    c := s[at + 1usize]
+    if !bracket && (c == 65u8 || c == 122u8) {
+        if c == 65u8 { o.push(94u8) } else { o.push(36u8) }
+    } else if c == 100u8 || c == 119u8 || c == 115u8 || c == 68u8 || c == 87u8 || c == 83u8 {
+        negative := c < 97u8
+        if negative && bracket { return 0usize }
+        if negative { o.push_str("([^\\x80-\\xff") } else if !bracket { o.push(91u8) }
+        if c == 100u8 || c == 68u8 { o.push_str("0-9") }
+        if c == 119u8 || c == 87u8 { o.push_str("a-zA-Z0-9_") }
+        if c == 115u8 || c == 83u8 { o.push_str("\\t\\n\\f\\r ") }
+        if !bracket { o.push(93u8) }
+        if negative { o.push(124u8); nonascii(o); o.push(41u8) }
+    } else if c == 120u8 {
+        // Byte escapes outside ASCII could select a continuation byte.
+        if at + 3usize >= len(s) || regex.hex_value(s[at + 2usize]) >= 8u32 ||
+            regex.hex_value(s[at + 3usize]) >= 16u32 { return 0usize }
+        o.push_str(s[at:at + 4usize])
+        return at + 4usize
+    } else {
+        o.push_str(s[at:at + 2usize])
+    }
+    return at + 2usize
+}
+
+func filter_class(s: view[]u8, start: usize, o: edit[str.String]) -> usize {
+    i := start + 1usize
+    negative := i < len(s) && s[i] == 94u8
+    if negative { o.push_str("([^\\x80-\\xff"); i = i + 1usize } else { o.push(91u8) }
+    first := i
+    while i < len(s) {
+        c := s[i]
+        if c == 93u8 && i != first {
+            o.push(93u8)
+            if negative { o.push(124u8); nonascii(o); o.push(41u8) }
+            return i + 1usize
+        }
+        if c == 92u8 {
+            i = filter_escape(s, i, true, o)
+            if i == 0usize { return 0usize }
+        } else if c == 91u8 && i + 1usize < len(s) && s[i + 1usize] == 58u8 {
+            end := i + 2usize
+            while end + 1usize < len(s) && !(s[end] == 58u8 && s[end + 1usize] == 93u8) { end = end + 1usize }
+            if end + 1usize >= len(s) { return 0usize }
+            o.push_str(s[i:end + 2usize])
+            i = end + 2usize
+        } else {
+            if c >= 128u8 { return 0usize }
+            if i == first && negative && (c == 93u8 || c == 45u8) { o.push(92u8) }
+            o.push(c)
+            i = i + 1usize
+        }
+    }
+    return 0usize
+}
+
+impl TestFilter {
+    func compile(edit self, s: view[]u8) -> bool {
+        opts := regex.options()
+        i := 0usize
+        if str.starts_with(s, "(?i)") { opts.ignore_case = true; i = 4usize }
+        translated := str.String.new()
+        repeated := false
+        while i < len(s) {
+            c := s[i]
+            if c == 42u8 || c == 43u8 || c == 63u8 || (c == 123u8 && regex.interval_at(s, i).found) {
+                if repeated { return false }
+                repeated = true
+                end := i + 1usize
+                if c == 123u8 { end = regex.interval_at(s, i).end }
+                translated.push_str(s[i:end])
+                i = end
+                // Greediness cannot affect a boolean match.
+                if i < len(s) && s[i] == 63u8 { i = i + 1usize }
+                continue
+            }
+            repeated = false
+            if c == 92u8 {
+                i = filter_escape(s, i, false, translated)
+                if i == 0usize { return false }
+            } else if c == 91u8 {
+                i = filter_class(s, i, translated)
+                if i == 0usize { return false }
+            } else if c == 46u8 {
+                translated.push_str("([\\x00-\\x7f]|")
+                nonascii(translated)
+                translated.push(41u8)
+                i = i + 1usize
+            } else if c == 40u8 && str.starts_with(s[i:], "(?:") {
+                translated.push(40u8)
+                i = i + 3usize
+            } else if c >= 128u8 {
+                match str.utf8_decode(s, i) {
+                    Some(r) => {
+                        translated.push(40u8)
+                        translated.push_str(s[i:i + r.len])
+                        translated.push(41u8)
+                        i = i + r.len
+                    }
+                    None => return false
+                }
+            } else {
+                translated.push(c)
+                i = i + 1usize
+            }
+        }
+        match regex.compile_with(translated.as_view(), opts) {
+            Ok(re) => { self.pattern = Some(re); return true }
+            Err(e) => return false
+        }
+    }
+
+    func accepts(view self, name: view[]u8, scratch: edit[regex.Scratch]) -> bool {
+        match self.pattern {
+            Some(re) => return re.is_match(scratch, name)
+            None => return true
+        }
+    }
+}

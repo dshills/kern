@@ -188,6 +188,41 @@ impl Gen {
         return res
     }
 
+    // Map one choice onto Unicode scalar values without drawing again for
+    // surrogates. This keeps the next field at the same tape position.
+    func rune(edit self) -> u32 {
+        code := u32(self.u64_range(0u64, 1112063u64))
+        if code >= 55296u32 { return code + 2048u32 }
+        return code
+    }
+
+    // Length is an inclusive count of Unicode scalar values, not bytes.
+    func utf8(edit self, min_runes: usize, max_runes: usize) -> str.String {
+        if min_runes > max_runes { trap() }
+        n := self.usize_range(min_runes, max_runes)
+        res := str.String.new()
+        for i in 0usize..n {
+            if !res.push_rune(self.rune()) { trap() }
+        }
+        return res
+    }
+
+    // Use the same generator for every element, including nested records.
+    // Shrinking the length choice to zero leaves min_len elements.
+    func vec[T](edit self, min_len: usize, max_len: usize, draw: func(edit[Gen]) -> T) -> Vec[T] {
+        if min_len > max_len { trap() }
+        n := self.usize_range(min_len, max_len)
+        res := Vec[T].new()
+        for i in 0usize..n { res.push(draw(self)) }
+        return res
+    }
+
+    // An even choice yields None without consuming the payload's choices.
+    func optional[T](edit self, draw: func(edit[Gen]) -> T) -> Option[T] {
+        if self.bool() { return Some(draw(self)) }
+        return None
+    }
+
     // vec_u64 returns a Vec[u64] of length in [0, max_len] with elements in
     // [0, max_val].
     func vec_u64(edit self, max_len: usize, max_val: u64) -> Vec[u64] {

@@ -1,0 +1,73 @@
+module resolve
+import "syntax"
+import "std/str"
+
+// Arguments remain borrowed until their call, and a with subject stays
+// frozen until the end of its body. A field-path edit is reserved while
+// later arguments run. Only reads ending before that call may overlap it.
+const FREEZE: usize = 0usize
+const CURSOR_VIEW: usize = 5usize
+struct Holding { root: usize; path: usize; write: bool; reserved: bool; cursor_view: bool }
+
+impl Typing {
+    // A binding has its own identity inside the scope which froze the
+    // original place. Follow returned projections but stop at a binding.
+    func local_root(view self, f: view[Unit], expr: usize) -> usize {
+        n := expr
+        while n != 0usize {
+            k := f.ast.kind(n)
+            if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP { return self.id(n) }
+            if k == syntax.N_CALL && self.access_result(self.fact(n)) {
+                n = self.projection_source(f, n)
+            } else if k == syntax.N_PAREN || k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX {
+                n = f.ast.child(n, 0usize)
+            } else { break }
+        }
+        return 0usize
+    }
+
+    func overlaps_live(view self, f: view[Unit], st: view[Flow], root: usize, path: usize, write: bool, mark: usize) -> bool {
+        if st.loans.len() != 0usize {
+            // A worker can still be using storage after its local alias
+            // has gone out of scope. Compare the original paths as well.
+            if self.worker_conflict(f, st, self.storage_root(f, path), path, write) { return true }
+        }
+        i := 0usize
+        while i < st.active.len() {
+            held := st.active.as_view()[i]
+            if root == held.root && (write || (held.write && (!held.reserved || i >= mark))) {
+                if self.paths_overlap(f, held.path, path) { return true }
+            }
+            i = i + 1usize
+        }
+        return false
+    }
+
+    func hold(edit self, f: view[Unit], st: edit[Flow], path: usize, site: usize, mode: usize, mark: usize, errors: edit[Diagnostics]) {
+        if errors.len() != 0usize { return }
+        root := self.local_root(f, path)
+        if root == 0usize && !self.raw_projection(f, path) { return }
+        write := mode != 1usize
+        if self.overlaps_live(f, st, root, path, write, mark) {
+            f.error(site, "ACC_CONFLICT", "overlapping borrows of the same place", errors)
+            return
+        }
+        base := path
+        while f.ast.kind(base) == syntax.N_FIELDX || f.ast.kind(base) == syntax.N_PAREN {
+            base = f.ast.child(base, 0usize)
+        }
+        reserved := mode == 2usize && f.ast.kind(base) == syntax.N_IDENT
+        st.active.push(Holding { root: root, path: path, write: write, reserved: reserved, cursor_view: mode == CURSOR_VIEW })
+    }
+
+    func out_argument(view self, f: view[Unit], arg: usize, st: view[Flow], errors: edit[Diagnostics]) {
+        x := f.ast.child(arg, 0usize)
+        sym := self.symbol(x)
+        at := st.find(self.id(x))
+        if f.ast.kind(x) != syntax.N_IDENT || at == st.slots.len() || st.slots.as_view()[at].borrowed || (sym.kind == syntax.N_PARAM && sym.convention != 4usize) {
+            f.error(arg, "PLACE_REQUIRED", "out requires an uninitialized local or out parameter", errors)
+        } else if st.slots.as_view()[at].state == LIVE {
+            f.error(arg, "ACC_CONFLICT", "out requires uninitialized storage", errors)
+        }
+    }
+}

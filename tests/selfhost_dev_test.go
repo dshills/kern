@@ -1,0 +1,442 @@
+package tests
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dshills/kern/compiler/diag"
+)
+
+type devReply struct {
+	OK          bool
+	Schema      string `json:"schema_version"`
+	Diagnostics []diag.Diagnostic
+	Result      *struct {
+		Action                  string
+		Sequence, Modules, Hits int
+		Trees                   int `json:"trees_reused"`
+		Rechecked               []string
+		Function                string
+		Functions               []string
+		Tests                   *struct{ Pass, Fail, Skipped int }
+		Reused                  bool `json:"binary_reused"`
+		Failures                []struct{ Name, Status string }
+		Cases                   int `json:"property_cases"`
+		Regressions             int `json:"regression_cases"`
+		Captured                []string
+		Output                  string
+		Run                     *struct {
+			Engine, Outcome, Stdout, Stderr string
+			Status                          int
+		}
+	}
+}
+
+// Keep stdin open until the last response. Reading all input before
+// responding would deadlock a real editor even if a shell pipeline works.
+func nativeDev(t *testing.T, dir string, args ...string) func(string) devReply {
+	t.Helper()
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	cmd := exec.CommandContext(ctx, frontBinary(t), append([]string{"dev"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "KERN_ROOT="+root, "TMPDIR="+dir, "KERN_ALLOC_REPORT=1")
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	stdio := strings.Contains(strings.Join(args, " "), "--stdio")
+	t.Cleanup(func() {
+		defer cancel()
+		input.Close()
+		if !stdio {
+			_ = cmd.Process.Signal(os.Interrupt)
+		}
+		err := cmd.Wait()
+		if err != nil || !strings.Contains(stderr.String(), `"live":0,"live_bytes":0`) {
+			t.Errorf("dev at EOF: %v %.480s", err, stderr.String())
+		}
+		if paths, _ := filepath.Glob(filepath.Join(dir, "kern-dev-*")); len(paths) > 0 {
+			t.Errorf("leaked scratch %v", paths)
+		}
+	})
+	lines := bufio.NewReader(output)
+	seq := 0
+	return func(action string) devReply {
+		t.Helper()
+		if stdio {
+			if _, err := fmt.Fprintln(input, action); err != nil {
+				t.Fatal(err)
+			}
+		}
+		line, err := lines.ReadBytes('\n')
+		var r devReply
+		if err != nil || json.Unmarshal(line, &r) != nil || r.Schema != "0.6" || r.Diagnostics == nil {
+			t.Fatalf("%q response %v %.500s", action, err, line)
+		}
+		if r.Result != nil {
+			seq++
+			if r.Result.Sequence != seq || r.Result.Action != strings.Fields(action)[0] || r.Result.Rechecked == nil {
+				t.Fatalf("bad result: %.500s", line)
+			}
+		}
+		return r
+	}
+}
+
+func TestSelfhostDevChecks(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const lib = "module lib\nstruct Cell { n: u64 }\nimpl Cell { func Score(view self) -> u64 { return self.n } }\nfunc Identity[T: Copy](x: T) -> T { return x }\n"
+	const app = "module app\nimport \"lib\"\nfunc read(c: view[lib.Cell]) -> u64 { return lib.Identity(c.Score()) }\nfunc other() -> u64 { return 1u64 }\n"
+	write("kern.mod", `{"entry":"app.kern"}`)
+	write("app.kern", app)
+	write("lib/lib.kern", lib)
+	dev := nativeDev(t, dir, "--stdio")
+	check := func(status int, hits int, functions ...string) {
+		t.Helper()
+		r := dev("check")
+		ref := run(status, &diag.CheckResult{}, "check")
+		if r.OK != (status == 0) || r.Result == nil || !reflect.DeepEqual(r.Diagnostics, ref) {
+			t.Fatalf("session %+v, clean %+v", r.Diagnostics, ref)
+		}
+		x := r.Result
+		if hits >= 0 && (x.Modules != 2 || x.Hits != hits) {
+			t.Fatalf("want %d hits got %+v", hits, x)
+		}
+		names := x.Functions
+		if x.Function != "" {
+			names = []string{x.Function}
+		}
+		if !reflect.DeepEqual(names, functions) {
+			t.Fatalf("checked %v want %v", names, functions)
+		}
+	}
+	check(0, 0)
+	check(0, 2)
+	info, _ := os.Stat(filepath.Join(dir, "app.kern"))
+	write("app.kern", strings.Replace(app, "1u64", "2u64", 1))
+	if err := os.Chtimes(filepath.Join(dir, "app.kern"), info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 1, "app.other")
+	edit := strings.Replace(lib, "return self.n", "return self.n + 5u64", 1)
+	edit = strings.Replace(edit, "return x", "y := x; return y", 1)
+	write("lib/lib.kern", edit)
+	check(0, 1, "lib.Cell.Score", "lib.Identity")
+	write("lib/lib.kern", strings.Replace(edit, "self.n + 5u64", "false", 1))
+	check(2, 1, "lib.Cell.Score")
+	check(2, 0)
+	write("lib/lib.kern", lib)
+	check(0, 0)
+	write("lib/lib.kern", strings.Replace(lib, "Score", "renamed", 1))
+	check(2, 0)
+	write("lib/lib.kern", lib)
+	check(0, 0)
+	write("extra_test.kern", "module app\nfunc test_oops(){ expect(false) }\n")
+	check(0, 0)
+	write("extra_test.kern", "module app\nfunc test_oops(){ invalid() }\n")
+	check(2, 1, "app.test_oops")
+	write("extra_test.kern", "module app\nfunc broken(\n")
+	check(2, -1)
+	if err := os.Remove(filepath.Join(dir, "extra_test.kern")); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 0)
+	write("kern.mod", "{")
+	r := dev("check")
+	if r.OK || len(r.Diagnostics) != 1 || r.Diagnostics[0].Code != "PROJECT_INVALID" {
+		t.Fatal(r)
+	}
+	write("kern.mod", `{"entry":"app.kern","opt":"release"}`)
+	check(0, 0)
+	if bad := dev("nonsense"); bad.OK || bad.Result != nil || bad.Diagnostics[0].Code != "API_UNKNOWN_COMMAND" {
+		t.Fatal(bad)
+	}
+	check(0, 2)
+}
+
+func TestSelfhostDevTests(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("app.kern", "module app\nfunc value() -> u64 { return 42u64 }\n")
+	write("app_test.kern", "module app\nfunc test_answer(){expect(value()==42u64)}\nfunc test_other(){}\n")
+	session := nativeDev(t, dir, "--stdio", "--run=answer", "app.kern")
+	test := func(ok, cached bool) {
+		t.Helper()
+		r := session("test")
+		if r.OK != ok || r.Result == nil || r.Result.Tests == nil || r.Result.Reused != cached || r.Result.Tests.Pass+r.Result.Tests.Fail != 1 {
+			t.Fatalf("want ok=%v cached=%v, got %+v diagnostics=%+v", ok, cached, r.Result, r.Diagnostics)
+		}
+		if !ok && (len(r.Result.Failures) != 1 || r.Result.Failures[0].Name != "app.test_answer") {
+			t.Fatal(r.Result.Failures)
+		}
+	}
+	test(true, false)
+	test(true, true)
+	write("app.kern", "module app\nfunc value() -> u64 { return 41u64 }\n")
+	if r := session("check"); !r.OK || r.Result.Function != "app.value" {
+		t.Fatal(r)
+	}
+	test(false, false)
+	test(false, true)
+	write("app.kern", "module app\nfunc value() -> u64 { return 42u64 }\n")
+	test(true, false)
+	write("app_test.kern", "module app\nfunc test_answer(){expect(true)}\n")
+	test(true, false)
+	if err := os.Remove(filepath.Join(dir, "app_test.kern")); err != nil {
+		t.Fatal(err)
+	}
+	r := session("test")
+	if !r.OK || r.Result.Tests == nil || r.Result.Tests.Pass != 0 || r.Result.Reused {
+		t.Fatal(r)
+	}
+}
+
+func TestSelfhostDevWatch(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	const init = "module app\nfunc f() -> u64 { return 1u64 }\n"
+	write("a.kern", init)
+	read := nativeDev(t, dir, "--json", "--check-only", "a.kern")
+	if r := read("check"); !r.OK {
+		t.Fatal(r)
+	}
+	write("a.kern", strings.Replace(init, "1u64", "false", 1))
+	if r := read("check"); r.OK || r.Result.Function != "app.f" || len(r.Diagnostics) == 0 {
+		t.Fatal(r)
+	}
+	write("a.kern", init)
+	if r := read("check"); !r.OK {
+		t.Fatal(r)
+	}
+}
+
+func TestSelfhostDevApplication(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	const app = `module app
+import "std/io"
+func main() -> i32 {
+    args := io.args()
+    if args.len() > 1usize { print_str(args.get(1usize).as_view()) }
+    match io.read_stdin() {
+        Ok(text) => print_str(text.as_view())
+        Err(e) => return 2i32
+    }
+    return 0i32
+}
+`
+	write("app.kern", app)
+	write("bad_test.kern", "module app\nfunc broken(\n")
+	session := nativeDev(t, dir, "--stdio", "-o", "demo", "app.kern")
+	if r := session("check"); r.OK || len(r.Diagnostics) == 0 {
+		t.Fatal("check missed invalid test")
+	}
+	if r := session(`run {"args":["hello "],"stdin":"there\n"}`); !r.OK || r.Result.Run == nil || r.Result.Run.Stdout != "hello there\n" || r.Result.Run.Engine != "native" || r.Result.Reused {
+		t.Fatalf("run %+v, diagnostics %+v", r.Result, r.Diagnostics)
+	}
+	if r := session("run"); !r.OK || r.Result.Run.Stdout != "" || !r.Result.Reused {
+		t.Fatalf("stale arguments: %+v", r.Result)
+	}
+	for _, cmd := range []string{`run {"other":true}`, `run {"args":[3]}`, `run {"stdin":2}`, `run {"args":["\u0000"]}`} {
+		if r := session(cmd); r.OK || r.Result != nil || r.Diagnostics[0].Code != "API_MALFORMED_REQUEST" {
+			t.Fatal(r)
+		}
+	}
+	if r := session("build"); !r.OK || r.Result.Output != "demo" || !r.Result.Reused {
+		t.Fatalf("build %+v", r)
+	}
+	exe := filepath.Join(dir, "demo")
+	if got, err := exec.Command(exe, "yes").Output(); err != nil || string(got) != "yes" {
+		t.Fatalf("binary %q %v", got, err)
+	}
+	old, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("app.kern", strings.Replace(app, "return 0i32", "return false", 1))
+	if r := session("build"); r.OK || r.Diagnostics[0].Code != "TYPE_MISMATCH" {
+		t.Fatal(r)
+	}
+	after, err := os.ReadFile(exe)
+	if err != nil || !bytes.Equal(old, after) {
+		t.Fatal("failed rebuild overwrote output")
+	}
+	write("app.kern", strings.Replace(app, "return 0i32", "return 7i32", 1))
+	if r := session("run"); r.OK || r.Result.Run.Status != 7 || r.Result.Reused {
+		t.Fatalf("exit %+v", r)
+	}
+}
+
+func TestSelfhostDevCapture(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	const bad = "module app\n//! prop: cases=4\nfunc test_small(x: u16) { expect(x < 19u16) }\n"
+	write("p_test.kern", bad)
+	dev := nativeDev(t, dir, "--stdio", "--run=small", "--replay=13", "p_test.kern")
+	r := dev("test")
+	if r.OK || r.Result == nil || r.Result.Cases != 1 || r.Result.Tests.Fail != 1 {
+		t.Fatalf("%+v", r)
+	}
+	write("p_test.kern", strings.Replace(bad, "x < 19u16", "true", 1))
+	r = dev("capture")
+	if !r.OK || len(r.Result.Captured) != 1 {
+		t.Fatalf("capture %+v", r)
+	}
+	path := filepath.Join(dir, r.Result.Captured[0])
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.Contains(data, []byte("13")) {
+		t.Fatal(string(data), err)
+	}
+	if r := dev("capture"); r.OK || r.Result != nil {
+		t.Fatal(r)
+	}
+	session := nativeDev(t, dir, "--stdio", "p_test.kern")
+	if r := session("test"); !r.OK || r.Result.Cases != 4 || r.Result.Regressions != 1 {
+		t.Fatalf("saved %+v", r)
+	}
+	write(r.Result.Captured[0], "{")
+	if r := session("test"); r.OK || r.Diagnostics[0].Code != "TEST_REGRESSION" {
+		t.Fatal(r)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if r := session("test"); !r.OK || r.Result.Regressions != 0 || !r.Result.Reused {
+		t.Fatal(r)
+	}
+}
+
+func TestSelfhostDevOnce(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	const src = "module app\nfunc main() -> i32 { return 0i32 }\n"
+	write("app.kern", src)
+	for _, args := range [][]string{{"--once", "--check-only"}, {"--once", "--build", "-o", "result"}, {"--once"}} {
+		data := sourceCommand(t, dir, nil, 0, append(append([]string{"dev", "--json"}, args...), "app.kern")...)
+		var r devReply
+		if json.Unmarshal(data, &r) != nil || !r.OK || r.Result.Sequence != 1 {
+			t.Fatal(string(data))
+		}
+	}
+	for _, args := range [][]string{{"--stdio", "--once"}, {"--stdio", "--check-only"}, {"--build"}, {"--once", "--build", "-o", "app.kern"}, {"--once", "--check-only", "--run=f"}} {
+		data := sourceCommand(t, dir, nil, 2, append(append([]string{"dev", "--json"}, args...), "app.kern")...)
+		var r devReply
+		if json.Unmarshal(data, &r) != nil || r.OK || len(r.Diagnostics) == 0 || r.Diagnostics[0].Code != "CLI_INVALID_FLAGS" {
+			t.Fatal(string(data))
+		}
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "app.kern"))
+	if err != nil || string(after) != src {
+		t.Fatal("modified input")
+	}
+}
+
+func TestSelfhostDevDependencies(t *testing.T) {
+	dir, write, check := selfhostJSONProject(t)
+	const original = "module app\nfunc sink(b: own Box[u64]) {}\nfunc f() -> u64 { b := Box.new(1u64); sink(b); return 0u64 }\n"
+	write("app.kern", original)
+	dev := nativeDev(t, dir, "--stdio", "app.kern")
+	expect := func(code diag.Code, partial string) {
+		t.Helper()
+		status := 0
+		if code != "" {
+			status = 2
+		}
+		r := dev("check")
+		ref := check(status, &diag.CheckResult{}, "check", "app.kern")
+		if r.OK != (code == "") || r.Result == nil || r.Result.Function != partial || !reflect.DeepEqual(r.Diagnostics, ref) ||
+			(code != "" && (len(ref) == 0 || ref[0].Code != code)) {
+			t.Fatalf("want %s on %q, result %+v session %+v clean %+v", code, partial, r.Result, r.Diagnostics, ref)
+		}
+	}
+	expect("", "")
+	write("app.kern", strings.Replace(original, "return 0u64", "return b.get()", 1))
+	expect("OWN_USE_AFTER_MOVE", "app.f")
+	const budget = "module app\nbudget { bounds_checks 0 }\nfunc pick(xs: view[]u64, i: usize) -> u64 { if i < len(xs) { return xs[i] }; return 0 }\n"
+	write("app.kern", budget)
+	expect("", "")
+	write("app.kern", strings.Replace(budget, "if i < len(xs) { return xs[i] }; return 0", "return xs[i]", 1))
+	expect("BUDGET_EXCEEDED", "")
+	const constant = "module app\nconst value: u64 = 1u64\nfunc f() -> u64 { return value }\n"
+	write("app.kern", constant)
+	expect("", "")
+	write("app.kern", strings.Replace(constant, "1u64", "false", 1))
+	expect("TYPE_MISMATCH", "")
+}
+
+func TestSelfhostDevRuntimeInputs(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	root := t.TempDir()
+	runtime := filepath.Join(root, "runtime/hosted/src")
+	if err := os.MkdirAll(runtime, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CopyFS(runtime, os.DirFS("../runtime/hosted/src")); err != nil {
+		t.Fatal(err)
+	}
+	helper, err := os.ReadFile("../selfhost/test_runner.c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "selfhost"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	runner := filepath.Join(root, "selfhost/test_runner.c")
+	if err := os.WriteFile(runner, helper, 0600); err != nil {
+		t.Fatal(err)
+	}
+	std, err := filepath.Abs("../std")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("a_test.kern", "module app\nimport \"std/io\"\nfunc test_marker() { expect(io.exists(\"marker\")) }\n")
+	session := nativeDev(t, dir, "--stdio", "--root", root, "--std", std, "a_test.kern")
+	test := func(ok, cached bool) {
+		t.Helper()
+		r := session("test")
+		if r.OK != ok || r.Result == nil || r.Result.Reused != cached || r.Result.Tests == nil || r.Result.Tests.Pass+r.Result.Tests.Fail != 1 {
+			t.Fatalf("expected ok=%t reused=%t, result %+v diagnostics %+v", ok, cached, r.Result, r.Diagnostics)
+		}
+	}
+	test(false, false)
+	write("marker", "exists")
+	test(true, true)
+	if err := os.WriteFile(runner, append(helper, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	test(true, false)
+	path := filepath.Join(runtime, "kern_rt.h")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	test(true, false)
+	test(true, true)
+}

@@ -1,0 +1,163 @@
+// Paths are relative to the project root, even for transitive imports.
+module resolve
+import "std/io"
+import "std/str"
+import "std/json"
+
+func valid_path(p: view[]u8, entry: bool) -> bool {
+    if len(p) == 0usize || p[0usize] == 47u8 { return false }
+    start := 0usize
+    i := 0usize
+    while i <= len(p) {
+        if i == len(p) || p[i] == 47u8 {
+            if str.equal(p[start:i], "..") { return false }
+            if !entry && (i == start || str.equal(p[start:i], ".")) { return false }
+            start = i + 1usize
+        } else {
+            c := p[i]
+            if c == 0u8 || (!entry && (c == 92u8 || c == 58u8 || c < 32u8 || c == 127u8)) { return false }
+        }
+        i = i + 1usize
+    }
+    return true
+}
+
+func base(p: view[]u8) -> usize {
+    i := len(p)
+    while i > 0usize && p[i - 1usize] != 47u8 { i = i - 1usize }
+    return i
+}
+
+func regular(p: view[]u8) -> bool {
+    match io.kind_of(p) {
+        Ok(k) => {
+            match k {
+                RegularFile => return true
+                _ => return false
+            }
+        }
+        Err(e) => return false
+    }
+}
+
+// File identity is the cleaned absolute path. Following symlinks here
+// would move the shared syntax module outside the compiler project.
+func clean(p: view[]u8) -> str.String {
+    buf := Vec[u8].new()
+    start := 0usize
+    i := 0usize
+    while i <= len(p) {
+        if i == len(p) || p[i] == 47u8 {
+            if str.equal(p[start:i], "..") {
+                cut := base(buf.as_view())
+                if cut > 0usize { cut = cut - 1usize }
+                while buf.len() > cut { removed := buf.pop() }
+            } else if start != i && !str.equal(p[start:i], ".") {
+                buf.push(47u8)
+                buf.extend(p[start:i])
+            }
+            start = i + 1usize
+        }
+        i = i + 1usize
+    }
+    if buf.len() == 0usize { buf.push(47u8) }
+    return str.String.from(buf.as_view())
+}
+
+func absolute(cwd: view[]u8, arg: view[]u8) -> str.String {
+    if str.starts_with(arg, "/") { return clean(arg) }
+    path := io.join(cwd, arg)
+    return clean(path.as_view())
+}
+
+func root_dir(cwd: view[]u8, first: view[]u8) -> str.String {
+    path := absolute(cwd, first)
+    with s := path.as_view() {
+        end := base(s)
+        if len(first) == 0usize { end = len(s) + 1usize }
+        while end > 0usize {
+            if end > 1usize { end = end - 1usize }
+            m := io.join(s[0usize:end], "kern.mod")
+            if regular(m.as_view()) { return str.String.from(s[0usize:end]) }
+            if end == 1usize { break }
+            end = base(s[0usize:end])
+        }
+    }
+    return str.String.from(cwd)
+}
+
+func add_entry(v: view[json.Value], root: view[]u8, entries: edit[Vec[str.String]]) -> bool {
+    match v {
+        Text(s) => {
+            if !valid_path(s.as_view(), true) { return false }
+            entries.push(absolute(root, s.as_view()))
+            return true
+        }
+        _ => return false
+    }
+}
+
+func valid_stack(bytes: u64) -> bool {
+    return bytes >= 65536u64 && bytes <= 1073741824u64
+}
+
+struct Defaults nocopy { stack: u64; opt: usize; output: str.String; target: str.String }
+
+func manifest(v: view[json.Value], root: view[]u8, entries: edit[Vec[str.String]], defaults: edit[Defaults], hosted: bool, effects: bool) -> bool {
+    match v {
+        Object(fields) => {
+            for field in fields.as_view() {
+                if field.key.equals("stack_bytes") {
+                    if defaults.stack != 0u64 { return false }
+                    match json.as_u64(field.value) {
+                        Some(bytes) => {
+                            if !valid_stack(bytes) { return false }
+                            defaults.stack = bytes
+                        }
+                        None => return false
+                    }
+                } else if hosted && field.key.equals("opt") {
+                    if defaults.opt != 0usize { return false }
+                    match field.value {
+                        Text(opt) => {
+                            if opt.equals("debug") { defaults.opt = DEBUG_BUILD } else if opt.equals("release") { defaults.opt = RELEASE_BUILD } else { return false }
+                        }
+                        _ => return false
+                    }
+                } else if effects && field.key.equals("target") {
+                    match field.value {
+                        Text(triple) => { defaults.target = str.String.from(triple.as_view()) }
+                        _ => return false
+                    }
+                } else if hosted && field.key.equals("output") {
+                    if defaults.output.len() != 0usize { return false }
+                    match field.value {
+                        Text(path) => {
+                            if !valid_path(path.as_view(), true) { return false }
+                            defaults.output = absolute(root, path.as_view())
+                        }
+                        _ => return false
+                    }
+                } else if hosted && field.key.equals("env") {
+                    match field.value {
+                        Text(env) => { if !env.equals("hosted") { return false } }
+                        _ => return false
+                    }
+                } else if field.key.equals("entry") {
+                    if entries.len() > 0usize { return false }
+                    match field.value {
+                        Array(items) => {
+                            if items.len() == 0usize { return false }
+                            for item in items.as_view() {
+                                if !add_entry(item, root, entries) { return false }
+                            }
+                        }
+                        _ => { if !add_entry(field.value, root, entries) { return false } }
+                    }
+                } else if hosted { return false }
+            }
+            return true
+        }
+        _ => return false
+    }
+}

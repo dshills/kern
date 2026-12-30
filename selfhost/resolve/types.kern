@@ -1,0 +1,513 @@
+// Types are interned in one arena per project. Zero means no type is
+// known yet. Unit is a real type, including for calls returning nothing.
+module resolve
+import "std/str"
+import "syntax"
+
+const BOOL: usize = 1usize
+const I8: usize = 2usize
+const I16: usize = 3usize
+const I32: usize = 4usize
+const I64: usize = 5usize
+const ISIZE: usize = 6usize
+const U8: usize = 7usize
+const U16: usize = 8usize
+const U32: usize = 9usize
+const U64: usize = 10usize
+const USIZE: usize = 11usize
+const F32: usize = 12usize
+const F64: usize = 13usize
+const UNIT: usize = 14usize
+
+const PARAM: usize = 15usize
+const NAMED: usize = 16usize
+const ARRAY: usize = 17usize
+const SLICE: usize = 18usize
+const PTR: usize = 19usize
+const VIEW: usize = 20usize
+const EDIT: usize = 21usize
+const FUNCTION: usize = 22usize
+const TUPLE: usize = 23usize
+const LINK: usize = 24usize
+
+func primitive(s: view[]u8) -> usize {
+    if str.equal(s, "bool") { return BOOL }
+    if str.equal(s, "i8") { return I8 }
+    if str.equal(s, "i16") { return I16 }
+    if str.equal(s, "i32") { return I32 }
+    if str.equal(s, "i64") { return I64 }
+    if str.equal(s, "isize") { return ISIZE }
+    if str.equal(s, "u8") { return U8 }
+    if str.equal(s, "u16") { return U16 }
+    if str.equal(s, "u32") { return U32 }
+    if str.equal(s, "u64") { return U64 }
+    if str.equal(s, "usize") { return USIZE }
+    if str.equal(s, "f32") { return F32 }
+    if str.equal(s, "f64") { return F64 }
+    return 0usize
+}
+
+func integer(t: usize) -> bool { return t >= I8 && t <= USIZE }
+func numeric(t: usize) -> bool { return t >= I8 && t <= F64 }
+
+// key is a declaration ID for nominal types and type variables, an
+// array length, or a parameter convention on a list link. Children are
+// type IDs. Function children are the parameter list and result type.
+struct Ty { tag: usize; key: usize; a: usize; b: usize }
+struct SymbolType {
+    node: usize
+    capability: usize
+    cap_iface: usize
+    needs_head: usize
+    next_need: usize
+    mid: usize
+    prelude: bool
+    standard: bool
+    parts: usize
+    packed_record: bool
+    foreign: bool
+    map_in: bool
+    send_if: usize
+    share_if: usize
+    interior: bool
+    origin: usize
+    source: usize
+    derived: usize
+    projection: usize
+    noncopy_binding: bool
+    edited: bool
+    convention: usize
+    kind: u32
+    self_type: usize
+    ty: usize
+    params: usize
+    arity: usize
+    releases: bool
+    destructor_declared: bool
+    nocopy_type: bool
+    intrinsic: bool
+    unsafe_op: bool
+}
+
+// A bound method's signature omits self. Preserve its convention and
+// any pending release hook for the ownership pass.
+// Preserve the selected declaration and type arguments for lowering.
+// The resulting signature alone can lose unused type parameters.
+struct CallMode {
+    provider_start: usize
+    provider_count: usize
+    variant: bool
+    receiver: u8
+    releases: bool
+    spawn: bool
+    scoped: bool
+    method: usize
+    owner: usize
+    arguments: usize
+}
+
+struct SecondBinding { slot: usize; id: usize }
+struct Typing nocopy {
+    core: SpawnTypes
+    releases: Vec[ReleaseTarget]
+    providers: Vec[usize]
+    cap_uses: Vec[CapUse]
+    inside_unsafe: bool
+    has_unsafe: bool
+    has_packed: bool
+    collecting: bool
+    obligations: Vec[MarkerCheck]
+    second: Vec[SecondBinding]
+    bounds: Vec[Bound]
+    impls: Vec[Implementation]
+    context: usize
+    return_type: usize
+    arena: Vec[Ty]
+    members: Vec[MemberType]
+    receiver: usize
+    labels: Vec[str.String]
+    prefixes: Vec[str.String]
+    symbols: Vec[SymbolType]
+    offsets: Vec[usize]
+    ids: Vec[usize]
+    call_modes: Vec[CallMode]
+    facts: Vec[usize]
+    offset: usize
+    has_budgets: bool
+    test_budgets: bool
+    std_bodies: usize
+    signatures: usize
+    calls: usize
+    instances: usize
+    pending: Vec[usize]
+    deferred: usize
+}
+
+func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> Typing {
+    c := Typing {
+        cap_uses: Vec[CapUse].new(), releases: Vec[ReleaseTarget].new(), providers: Vec[usize].new(), core: zero[SpawnTypes](), has_packed: false, collecting: true, has_unsafe: false, inside_unsafe: false, obligations: Vec[MarkerCheck].new(),
+        bounds: Vec[Bound].new(), impls: Vec[Implementation].new(), context: 0usize, return_type: UNIT,
+        second: Vec[SecondBinding].new(), members: Vec[MemberType].new(), receiver: 0usize,
+        arena: Vec[Ty].new(), labels: Vec[str.String].new(), prefixes: Vec[str.String].new(), symbols: Vec[SymbolType].new(), offsets: Vec[usize].new(),
+        ids: Vec[usize].new(), call_modes: Vec[CallMode].new(), facts: Vec[usize].new(), offset: 0usize,
+        has_budgets: false, test_budgets: false, std_bodies: 0usize, signatures: 0usize, calls: 0usize, instances: 0usize, pending: Vec[usize].new(), deferred: 0usize
+    }
+    if g.files.len() != 0usize && g.files.get(0usize).standard {
+        c.core = spawn_types(idx)
+    }
+    i := 0usize
+    while i <= UNIT {
+        c.arena.push(Ty { tag: i, key: 0usize, a: 0usize, b: 0usize })
+        i = i + 1usize
+    }
+    size := 0usize
+    for f in g.files.as_view() {
+        c.offsets.push(size)
+        size = size + f.ast.node_count()
+    }
+    c.ids.resize(size, 0usize)
+    c.facts.resize(size, 0usize)
+    c.call_modes.resize(size, zero[CallMode]())
+    c.symbols.push(zero[SymbolType]())
+    c.labels.push(str.String.new())
+    for d in idx.decls.as_view() {
+        id := c.symbols.len()
+        n := d.at.node
+        slot := c.offsets.as_view()[d.at.file] + n
+        implicit_self := d.kind == syntax.N_INTERFACE && c.ids.as_view()[slot] != 0usize
+        if d.second {
+            c.second.push(SecondBinding { slot: slot, id: id })
+        } else if !implicit_self {
+            with x := c.ids.at(slot) { x = id }
+        }
+        info := zero[SymbolType]()
+        info.kind = d.kind
+        info.node = n
+        with f := g.files.get(d.at.file) {
+            info.mid = f.mid
+            info.standard = f.standard
+            info.packed_record = d.kind == syntax.N_STRUCT && f.ast.flagged(n, syntax.F_PACKED)
+            if info.packed_record { c.has_packed = true }
+            info.foreign = d.kind == syntax.N_FUNC && f.ast.child(n, 6usize) != 0usize && f.ast.child(n, 5usize) == 0usize
+            info.prelude = f.standard && f.mid == 0usize
+            if d.kind == syntax.N_PARAM { info.convention = usize(f.ast.number(n)) }
+            info.map_in = f.standard && d.kind == syntax.N_STRUCT && str.equal(f.ast.module_name(), "map") && str.equal(f.ast.spelling(n), "MapIn")
+            if implicit_self {
+                c.labels.push(str.String.from("Self"))
+            } else if type_kind(d.kind) || d.kind == syntax.N_CAP || d.kind == syntax.N_CAPREF {
+                c.labels.push(str.String.from(f.ast.spelling(n)))
+            } else {
+                c.labels.push(str.String.new())
+            }
+            if d.kind == syntax.N_FUNC && f.standard {
+                memory := str.equal(f.ast.module_name(), "mem")
+                with name := f.ast.spelling(n) {
+                    info.unsafe_op = (info.prelude && (str.starts_with(name, "ptr_") || str.equal(name, "asm"))) ||
+                        (memory && (str.equal(name, "mem_map") || str.equal(name, "mem_unmap") ||
+                         str.equal(name, "mem_map_file") || str.equal(name, "mem_sync")))
+                }
+            }
+            info.intrinsic = d.kind == syntax.N_FUNC && !info.foreign && f.ast.child(n, 5usize) == 0usize
+            if d.kind == syntax.N_TP || implicit_self {
+                info.ty = c.intern(PARAM, id, 0usize, 0usize)
+                if implicit_self {
+                    owner := c.ids.as_view()[slot]
+                    with iface := c.symbols.at(owner) { iface.self_type = info.ty }
+                }
+            } else if type_kind(d.kind) {
+                info.arity = f.ast.child_count(f.ast.child(n, 0usize))
+                info.nocopy_type = f.ast.flagged(n, syntax.F_NOCOPY)
+            }
+        }
+        c.symbols.push(info)
+    }
+    for b in idx.bindings.as_view() {
+        slot := c.offsets.as_view()[b.use_site.file] + b.use_site.node
+        // A needs/provide reference both names a global capability and
+        // introduces a local binding. Preserve both declaration IDs.
+        local := c.ids.as_view()[slot]
+        kind := c.symbols.as_view()[local].kind
+        if kind == syntax.N_CAPREF || kind == syntax.N_PBIND {
+            with x := c.symbols.at(local) { x.capability = b.id }
+        } else {
+            with x := c.ids.at(slot) { x = b.id }
+        }
+    }
+    // Make nominal type parameters available before checking any
+    // signatures, including references to types in later files.
+    for d in idx.decls.as_view() {
+        if d.kind == syntax.N_STRUCT || d.kind == syntax.N_UNION || d.kind == syntax.N_INTERFACE {
+            c.offset = c.offsets.as_view()[d.at.file]
+            owner := c.owner_pattern(g.files.get(d.at.file), d.at.node)
+            s := c.shape(owner)
+            with x := c.symbols.at(s.key) { x.params = s.a }
+        } else if d.kind == syntax.N_CAP {
+            c.offset = c.offsets.as_view()[d.at.file]
+            c.capability_decl(g.files.get(d.at.file), d.at.node, errors)
+        } else if d.kind == syntax.N_TP {
+            c.offset = c.offsets.as_view()[d.at.file]
+            c.record_bounds(g.files.get(d.at.file), d.at.node, 0usize, errors)
+        }
+    }
+    i = 0usize
+    for f in g.files.as_view() {
+        c.offset = c.offsets.as_view()[i]
+        c.index_impls(f, f.ast.declarations(), errors)
+        i = i + 1usize
+    }
+    return c
+}
+
+impl Typing {
+    func intern(edit self, tag: usize, key: usize, a: usize, b: usize) -> usize {
+        i := UNIT + 1usize
+        while i < self.arena.len() {
+            t := self.arena.as_view()[i]
+            if t.tag == tag && t.key == key && t.a == a && t.b == b { return i }
+            i = i + 1usize
+        }
+        self.arena.push(Ty { tag: tag, key: key, a: a, b: b })
+        return i
+    }
+    func shape(view self, t: usize) -> Ty { return self.arena.as_view()[t] }
+    func id(view self, n: usize) -> usize { return self.ids.as_view()[self.offset + n] }
+    func symbol(view self, n: usize) -> SymbolType { return self.symbols.as_view()[self.id(n)] }
+    func remember(edit self, n: usize, t: usize) {
+        with x := self.facts.at(self.offset + n) { x = t }
+    }
+    func define(edit self, n: usize, t: usize) {
+        id := self.id(n)
+        if id != 0usize { with x := self.symbols.at(id) { x.ty = t } }
+        self.remember(n, t)
+    }
+    func value(view self, t: usize) -> usize {
+        s := self.shape(t)
+        if s.tag == VIEW || s.tag == EDIT { return s.a }
+        return t
+    }
+    func count(view self, list: usize) -> usize {
+        n := 0usize
+        p := list
+        while p != 0usize {
+            n = n + 1usize
+            p = self.shape(p).b
+        }
+        return n
+    }
+}
+
+func check_types(g: view[Graph], idx: view[Index], show: bool, emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics]) {
+    c := new_typing(g, idx, errors)
+    i := 0usize
+    for f in g.files.as_view() {
+        c.offset = c.offsets.as_view()[i]
+        c.collect_types(f, f.ast.declarations(), errors)
+        i = i + 1usize
+    }
+    if errors.len() != 0usize { return }
+    c.collecting = false
+    c.finish_markers(g, errors)
+    i = 0usize
+    for f in g.files.as_view() {
+        c.offset = c.offsets.as_view()[i]
+        c.validate_impls(f, errors)
+        c.resolve_releases(f, idx, f.ast.declarations(), 0usize, errors)
+        i = i + 1usize
+    }
+    if errors.len() != 0usize { return }
+    // Preserve the project call counts and keep library work visible.
+    // Standard files can be interleaved with project files in load order.
+    std_files := 0usize
+    std_calls := 0usize
+    std_instances := 0usize
+    i = 0usize
+    for f in g.files.as_view() {
+        c.offset = c.offsets.as_view()[i]
+        c.pending.clear()
+        first_cap := c.cap_uses.len()
+        calls := c.calls
+        instances := c.instances
+        first_error := errors.len()
+        c.bodies(f, f.ast.declarations(), errors)
+        for j in first_error..errors.len() {
+            with d := errors.items.at(j) {
+                if d.code.equals("ATOMIC_INVALID_ORDERING") && idx.shadows_order(f, i, d) { d.fix = None }
+            }
+        }
+        if f.standard {
+            std_files = std_files + 1usize
+            std_calls = std_calls + (c.calls - calls)
+            std_instances = std_instances + (c.instances - instances)
+        }
+        if show { c.dump_types(f, first_cap, report) }
+        i = i + 1usize
+    }
+    // Ownership consumes the typed graph. An error in a later file must
+    // not be masked by a move diagnostic in an earlier declaration.
+    if errors.len() != 0usize { return }
+    i = 0usize
+    for f in g.files.as_view() {
+        c.offset = c.offsets.as_view()[i]
+        c.check_ownership(f, f.ast.declarations(), errors)
+        i = i + 1usize
+    }
+    if errors.len() != 0usize { return }
+    if emit == CHECK_ONLY || emit == EMIT_TESTS {
+        discover_tests(g, emit == CHECK_ONLY, tests, filter, errors)
+    }
+    if errors.len() == 0usize && (emit == CHECK_ONLY || (emit == EMIT_TESTS && g.enforce_budgets)) {
+        // A test-only instantiation or caller cannot change the budget
+        // of a production declaration. Lower each inventory only on demand.
+        if c.has_budgets { generate(g, idx, c, CHECK_ONLY, ProgramCosts, report, tests, errors) }
+        if c.test_budgets && (errors.len() == 0usize || errors.items.get(0usize).code.equals("BUDGET_EXCEEDED")) {
+            findings := new_diagnostics()
+            generate(g, idx, c, CHECK_ONLY, TestCosts, report, tests, findings)
+            if findings.len() != 0usize && !findings.items.get(0usize).code.equals("BUDGET_EXCEEDED") {
+                errors = findings
+                return
+            }
+            errors.append_all(findings)
+        }
+    }
+    if emit == CHECK_ONLY || (emit == EMIT_TESTS && g.supervised && g.enforce_budgets) {
+        if errors.len() == 0usize && c.deferred != 0usize { errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types") }
+        if emit == CHECK_ONLY { return }
+    }
+    if emit == EMIT_TESTS && tests.len() == 0usize { return }
+    if emit != 0usize {
+        if errors.len() == 0usize {
+            costs := NoCosts
+            if g.enforce_budgets && emit != EMIT_TESTS && c.has_budgets { costs = ProgramCosts }
+            generate(g, idx, c, emit, costs, report, tests, errors)
+        }
+        return
+    }
+    if std_files != 0usize {
+        report.push_str("std_files=")
+        report.push_u64(u64(std_files))
+        report.push_str(" std_bodies=")
+        report.push_u64(u64(c.std_bodies))
+        report.push_str(" std_calls=")
+        report.push_u64(u64(std_calls))
+        report.push_str(" std_generic_calls=")
+        report.push_u64(u64(std_instances))
+        report.push(10u8)
+    }
+    report.push_str("signatures=")
+    report.push_u64(u64(c.signatures))
+    report.push_str(" calls=")
+    report.push_u64(u64(c.calls - std_calls))
+    report.push_str(" generic_calls=")
+    report.push_u64(u64(c.instances - std_instances))
+    report.push_str(" deferred=")
+    report.push_u64(u64(c.deferred))
+    report.push(10u8)
+}
+
+impl Typing {
+    func dump_types(view self, f: view[Unit], first_cap: usize, report: edit[str.String]) {
+        for n in self.pending.as_view() {
+            position(f.path.as_view(), f.ast.start(n), f.ast.end(n), report)
+            report.push_str(" deferred\n")
+        }
+        // Keep traces focused on user code, but always locate deferred nodes.
+        if f.standard { return }
+        self.dump_caps(f, first_cap, report)
+        i := 1usize
+        while i < f.ast.node_count() {
+            t := self.facts.as_view()[self.offset + i]
+            if t != 0usize {
+                if f.ast.kind(i) == syntax.N_NAME {
+                    position(f.path.as_view(), f.ast.name_start(i), f.ast.name_end(i), report)
+                } else {
+                    position(f.path.as_view(), f.ast.start(i), f.ast.end(i), report)
+                }
+                report.push(32u8)
+                report.push_str(f.ast.spelling(i))
+                report.push_str(" : ")
+                self.describe(t, report)
+                report.push(10u8)
+            }
+            i = i + 1usize
+        }
+    }
+    func describe_list(view self, list: usize, o: edit[str.String]) {
+        p := list
+        while p != 0usize {
+            link := self.shape(p)
+            if link.key == 3usize { o.push_str("own ") }
+            if link.key == 4usize { o.push_str("out ") }
+            self.describe(link.a, o)
+            p = link.b
+            if p != 0usize { o.push_str(", ") }
+        }
+    }
+    func describe(view self, id: usize, o: edit[str.String]) {
+        if id <= UNIT {
+            primitive_text(id, o)
+            return
+        }
+        t := self.shape(id)
+        if t.tag == NAMED || t.tag == PARAM {
+            self.type_label(t.key, o)
+            if t.a != 0usize {
+                o.push_str("[")
+                self.describe_list(t.a, o)
+                o.push_str("]")
+            }
+        } else if t.tag == FUNCTION || t.tag == TUPLE {
+            if t.tag == FUNCTION {
+                if t.key == 0usize { o.push_str("func") } else { o.push_str("closure") }
+            }
+            o.push_str("(")
+            self.describe_list(t.a, o)
+            o.push_str(")")
+            if t.tag == FUNCTION {
+                o.push_str(" -> ")
+                self.describe(t.b, o)
+            }
+        } else if t.tag == ARRAY || t.tag == SLICE {
+            o.push_str("[")
+            if t.tag == ARRAY { o.push_u64(u64(t.key)) }
+            o.push_str("]")
+            self.describe(t.a, o)
+        } else {
+            if t.tag == PTR { o.push_str("RawPtr") }
+            if t.tag == VIEW { o.push_str("view") }
+            if t.tag == EDIT { o.push_str("edit") }
+            if t.tag != PTR && self.shape(t.a).tag == SLICE {
+                self.describe(t.a, o)
+            } else {
+                o.push_str("[")
+                self.describe(t.a, o)
+                o.push_str("]")
+            }
+        }
+    }
+    func require_type(view self, f: view[Unit], n: usize, want: usize, got: usize, errors: edit[Diagnostics]) {
+        if want == 0usize || got == 0usize || want == got { return }
+        msg := str.String.from("expected ")
+        self.describe(want, msg)
+        msg.push_str(", found ")
+        self.describe(got, msg)
+        f.error(n, "TYPE_MISMATCH", msg.as_view(), errors)
+    }
+}
+
+func primitive_text(id: usize, o: edit[str.String]) {
+    if id == BOOL { o.push_str("bool"); return }
+    if id == I8 { o.push_str("i8"); return }
+    if id == I16 { o.push_str("i16"); return }
+    if id == I32 { o.push_str("i32"); return }
+    if id == I64 { o.push_str("i64"); return }
+    if id == ISIZE { o.push_str("isize"); return }
+    if id == U8 { o.push_str("u8"); return }
+    if id == U16 { o.push_str("u16"); return }
+    if id == U32 { o.push_str("u32"); return }
+    if id == U64 { o.push_str("u64"); return }
+    if id == USIZE { o.push_str("usize"); return }
+    if id == F32 { o.push_str("f32"); return }
+    if id == F64 { o.push_str("f64"); return }
+    if id == UNIT { o.push_str("()"); return }
+    o.push_str("?")
+}

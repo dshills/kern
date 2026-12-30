@@ -1,0 +1,82 @@
+// Semantic restrictions on core calls go beyond their parameter types.
+// Always check the resolved owner so user methods with these names work.
+module resolve
+import "syntax"
+import "ir"
+import "std/str"
+
+impl Typing {
+    func core_owner(view self, call: usize, name: view[]u8) -> bool {
+        owner := self.shape(self.call_modes.as_view()[self.offset + call].owner)
+        return owner.tag == NAMED && self.symbols.as_view()[owner.key].prelude && self.labels.get(owner.key).equals(name)
+    }
+
+    func lock_guard(view self, f: view[Unit], arg: usize) -> bool {
+        x := f.ast.child(arg, 0usize)
+        if f.ast.kind(x) != syntax.N_IDENT { return false }
+        binding := self.symbol(x)
+        if binding.kind != syntax.N_NAME || binding.source == 0usize { return false }
+        call := binding.source
+        return f.ast.kind(call) == syntax.N_CALL && self.core_owner(call, "Mutex") &&
+            str.equal(f.ast.spelling(f.ast.child(call, 0usize)), "lock")
+    }
+
+    // A variable of type Ordering is not a constant ordering, even if
+    // its name happens to be "acquire" or "release".
+    func ordering(view self, f: view[Unit], arg: usize) -> usize {
+        x := f.ast.child(arg, 0usize)
+        while f.ast.kind(x) == syntax.N_PAREN { x = f.ast.child(x, 0usize) }
+        if !self.call_modes.as_view()[self.offset + x].variant { return 0usize }
+        with name := f.ast.spelling(x) {
+            if str.equal(name, "relaxed") { return ir.RELAXED }
+            if str.equal(name, "acquire") { return ir.ACQUIRE }
+            if str.equal(name, "release") { return ir.RELEASE }
+            if str.equal(name, "acq_rel") { return ir.ACQ_REL }
+            if str.equal(name, "seq_cst") { return ir.SEQ_CST }
+        }
+        return 0usize
+    }
+
+    func check_sync_call(view self, f: view[Unit], n: usize, args: usize, name: view[]u8, is_fence: bool, errors: edit[Diagnostics]) {
+        if self.core_owner(n, "Condvar") && (str.equal(name, "wait") || str.equal(name, "wait_ns")) {
+            arg := f.ast.child(args, 0usize)
+            if !self.lock_guard(f, arg) { f.error(arg, "CONDVAR_NOT_GUARD", "wait requires the binding from Mutex.lock", errors) }
+            return
+        }
+        if !is_fence && !self.core_owner(n, "Atomic") { return }
+        op := ir.Fence
+        if !is_fence {
+            op = ir.AtomicMethod(name)
+            owner := self.shape(self.call_modes.as_view()[self.offset + n].owner)
+            elem := self.shape(owner.a).a
+            if elem != 0usize && self.shape(elem).tag != PARAM && !integer(elem) && (elem != BOOL || ir.IntegerFetch(op)) {
+                f.error(n, "TYPE_MISMATCH", "invalid element type for this atomic operation", errors)
+                return
+            }
+        }
+        if op == ir.AtomicNew { return }
+        if !ir.ValidOrder(op, self.orders(f, args, op)) {
+            last := f.ast.child_count(args) - 1usize
+            arg := f.ast.child(args, last)
+            f.error(arg, "ATOMIC_INVALID_ORDERING", "invalid memory ordering for this operation", errors)
+            if f.ast.kind(f.ast.child(arg, 0usize)) != syntax.N_IDENT || self.ordering(f, arg) == 0usize { return }
+            start := f.ast.start(arg)
+            end := f.ast.end(arg)
+            if op == ir.AtomicLoad { errors.suggest(start, end, "acquire") }
+            if op == ir.AtomicStore { errors.suggest(start, end, "release") }
+            if op == ir.Fence { errors.suggest(start, end, "seq_cst") }
+            if (op == ir.AtomicCas || op == ir.AtomicWeak) && self.ordering(f, f.ast.child(args, last - 1usize)) != 0usize {
+                errors.suggest(start, end, "relaxed")
+            }
+        }
+    }
+
+    func orders(view self, f: view[Unit], args: usize, op: usize) -> u64 {
+        last := f.ast.child_count(args) - 1usize
+        ord := self.ordering(f, f.ast.child(args, last))
+        if op == ir.AtomicCas || op == ir.AtomicWeak {
+            return ir.Orders(self.ordering(f, f.ast.child(args, last - 1usize)), ord)
+        }
+        return ir.Orders(ord, 0usize)
+    }
+}

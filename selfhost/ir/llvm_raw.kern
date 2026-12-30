@@ -1,0 +1,184 @@
+module ir
+import "std/str"
+
+// RawPtr[T] is a single pointer in a named wrapper. Only these operations
+// expose the address. The type of T controls the stride, including padding.
+func layout_amount(o: edit[str.String], ty: usize, alignment: bool) {
+    if alignment {
+        o.push_str("ptrtoint (ptr getelementptr ({ i8, ")
+        type_name(o, ty, true)
+        o.push_str(" }, ptr null, i32 0, i32 1) to i64)")
+    } else {
+        o.push_str("ptrtoint (ptr getelementptr (")
+        type_name(o, ty, true)
+        o.push_str(", ptr null, i64 1) to i64)")
+    }
+}
+
+func wrap_pointer(o: edit[str.String], i: usize, ty: usize) {
+    result_name(o, i)
+    ref(o, "insertvalue %t", ty)
+    ref(o, " poison, ptr %ptr", i)
+    o.push_str(", 0\n")
+}
+
+impl Function {
+    func extract_pointer(view self, o: edit[str.String], name: view[]u8, i: usize, arg: usize) {
+        ref(o, name, i)
+        ref(o, " = extractvalue %t", self.code.as_view()[arg].ty)
+        ref(o, " %v", arg)
+        o.push_str(", 0\n")
+    }
+
+    func raw_op(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]]) {
+        op := s.op
+        if op == SizeOf || op == AlignOf {
+            result_name(o, i)
+            o.push_str("add i64 0, ")
+            abi := representation(layouts, s.x)
+            if op == AlignOf { num(o, abi.Alignment) } else { num(o, abi.Size) }
+            o.push(10u8)
+            return
+        }
+        if op == PtrNull {
+            result_name(o, i)
+            ref(o, "freeze %t", s.ty)
+            o.push_str(" zeroinitializer\n")
+            return
+        }
+        if op == PtrFromAddr {
+            ref(o, "  %ptr", i)
+            ref(o, " = inttoptr i64 %v", s.x)
+            o.push_str(" to ptr\n")
+            wrap_pointer(o, i, s.ty)
+            return
+        }
+        if op == PtrBorrow { self.extract_pointer(o, "  %v", i, s.x); return }
+        if op == PtrCast {
+            self.extract_pointer(o, "  %ptr", i, s.x)
+            wrap_pointer(o, i, s.ty)
+            return
+        }
+        elem := raw_element(layouts, self.code.as_view()[s.x].ty)
+        self.extract_pointer(o, "  %raw", i, s.x)
+        if op == PtrAddr {
+            result_name(o, i)
+            ref(o, "ptrtoint ptr %raw", i)
+            o.push_str(" to i64\n")
+        } else if op == PtrOffset {
+            ref(o, "  %stride", i)
+            ref(o, " = mul i64 %v", s.y)
+            ref(o, ", ", representation(layouts, elem).Size)
+            ref(o, "\n  %ptr", i)
+            ref(o, " = getelementptr i8, ptr %raw", i)
+            ref(o, ", i64 %stride", i)
+            o.push(10u8)
+            wrap_pointer(o, i, s.ty)
+        } else if op == PtrLoad || op == PtrLoadVolatile || op == PtrTake {
+            result_name(o, i)
+            o.push_str("load ")
+            if op == PtrLoadVolatile { o.push_str("volatile ") }
+            type_name(o, elem, true)
+            ref(o, ", ptr %raw", i)
+            o.push(10u8)
+        } else if op == PtrStore || op == PtrStoreVolatile {
+            o.push_str("  store ")
+            if op == PtrStoreVolatile { o.push_str("volatile ") }
+            value(o, elem, s.y)
+            ref(o, ", ptr %raw", i)
+            o.push(10u8)
+        } else if op == PtrCopy || op == PtrStoreSeq {
+            self.extract_pointer(o, "  %from", i, s.y)
+            if op == PtrStoreSeq {
+                ref(o, "  %count", i)
+                ref(o, " = extractvalue %t", self.code.as_view()[s.y].ty)
+                ref(o, " %v", s.y)
+                o.push_str(", 1\n")
+            }
+            ref(o, "  %bytes", i)
+            o.push_str(" = mul i64 ")
+            if op == PtrStoreSeq { ref(o, "%count", i) } else { ref(o, "%v", s.z) }
+            o.push_str(", ")
+            num(o, representation(layouts, elem).Size)
+            if op == PtrStoreSeq { o.push_str("\n  call void @llvm.memcpy") } else { o.push_str("\n  call void @llvm.memmove") }
+            ref(o, ".p0.p0.i64(ptr %raw", i)
+            ref(o, ", ptr %from", i)
+            ref(o, ", i64 %bytes", i)
+            o.push_str(", i1 false)\n")
+        } else if op == PtrSpan {
+            ref(o, "  %span", i)
+            ref(o, " = insertvalue %t", s.ty)
+            ref(o, " poison, ptr %raw", i)
+            o.push_str(", 0\n")
+            result_name(o, i)
+            ref(o, "insertvalue %t", s.ty)
+            ref(o, " %span", i)
+            ref(o, ", i64 %v", s.y)
+            o.push_str(", 1\n")
+        } else if op == PtrInit {
+            self.extract_pointer(o, "  %initfn", i, s.y)
+            result_name(o, i)
+            ref(o, "call %t", s.ty)
+            ref(o, " %initfn", i)
+            ref(o, "(ptr %raw", i)
+            if s.z != 0usize { ref(o, ", ptr %v", s.z) }
+            o.push_str(")\n")
+        }
+    }
+
+    // The hosted allocator writes an i8 status and a pointer at offset
+    // eight. Clear the scratch slot first: failure writes only the status.
+    func system_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, unaligned: bool) {
+        if s.op == SysNew {
+            ref(o, "  %ptr", i)
+            o.push_str(" = call ptr @kern_sysalloc_new()\n")
+            wrap_pointer(o, i, s.ty)
+            return
+        }
+        ref(o, "  %sys", i)
+        ref(o, " = load ptr, ptr %v", s.x)
+        access_alignment(o, unaligned)
+        o.push(10u8)
+        if s.z > 2usize { self.extract_pointer(o, "  %mem", i, self.Args.as_view()[s.y]) }
+        if s.op != SysFree {
+            ref(o, "  store { i8, ptr } zeroinitializer, ptr %scratch", i)
+            o.push(10u8)
+        }
+        o.push_str("  call void @kern_sysalloc_")
+        if s.op == SysAlloc { o.push_str("alloc") }
+        if s.op == SysZeroed { o.push_str("alloc_zeroed") }
+        if s.op == SysRealloc { o.push_str("realloc") }
+        if s.op == SysFree { o.push_str("free") }
+        ref(o, "(ptr %sys", i)
+        for j in 0usize..s.z {
+            if j == 0usize && s.z > 2usize { ref(o, ", ptr %mem", i) } else {
+                ref(o, ", i64 %v", self.Args.as_view()[s.y + j])
+            }
+        }
+        if s.op != SysFree {
+            ref(o, ", ptr %scratch", i)
+            o.push_str(", i64 8")
+        }
+        ref(o, ", ptr @loc.", id)
+        ref(o, ".", i)
+        o.push_str(")\n")
+        if s.op == SysFree { return }
+        ref(o, "  %pair", i)
+        ref(o, " = load { i8, ptr }, ptr %scratch", i)
+        ref(o, "\n  %byte", i)
+        ref(o, " = extractvalue { i8, ptr } %pair", i)
+        ref(o, ", 0\n  %memret", i)
+        ref(o, " = extractvalue { i8, ptr } %pair", i)
+        ref(o, ", 1\n  %word", i)
+        ref(o, " = ptrtoint ptr %memret", i)
+        ref(o, " to i64\n  %tagged", i)
+        ref(o, " = insertvalue %t", s.ty)
+        ref(o, " zeroinitializer, i8 %byte", i)
+        o.push_str(", 0\n")
+        result_name(o, i)
+        ref(o, "insertvalue %t", s.ty)
+        ref(o, " %tagged", i)
+        ref(o, ", i64 %word", i)
+        o.push_str(", 1, 0\n")
+    }
+}

@@ -121,7 +121,7 @@ func (r *resolver) resolveTypeName(m *Module, file string, sc *scope, t *ast.Typ
 			return &Unit{}
 		}
 		td, ok := mod.Types[t.Name]
-		if !ok {
+		if !ok || td.Module != mod.Name {
 			r.errorf("NAME_UNRESOLVED", file, t.Pos, "unknown type %s.%s", t.Pkg, t.Name)
 			return &Unit{}
 		}

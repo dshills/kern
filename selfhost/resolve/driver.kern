@@ -1,0 +1,334 @@
+// Hosted commands share the front end with emit-llvm. Only a successful
+// validated module reaches Clang. No shell expansion or recursive compiler.
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+
+const DEBUG_BUILD: usize = 1usize
+const RELEASE_BUILD: usize = 2usize
+
+struct Driver nocopy {
+    dev: bool; stdio: bool; once: bool; destination: str.String
+    cases: usize; seed: Option[u64]; capture: bool; replay: bool; tape: Vec[u64]
+    machine: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
+    filter: TestFilter; flag_error: str.String; target: str.String
+    native: bool; check: bool; build: bool; run: bool; test: bool
+    types: bool; bindings: bool; show: bool; emit: usize
+    opt: usize; hooks: bool; stack: u64
+    home: str.String; std: str.String; output: str.String; llvm: str.String
+    files: Vec[str.String]; companions: Vec[str.String]; arguments: Vec[str.String]
+}
+
+func DriverCommand(cmd: view[]u8) -> bool {
+    return str.equal(cmd, "dev") || str.equal(cmd, "format") || str.equal(cmd, "apply-structured-edit") || str.equal(cmd, "check") || str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "test") || str.equal(cmd, "show-effects")
+}
+
+func new_driver(cmd: view[]u8) -> Driver {
+    emit := 0usize
+    if str.equal(cmd, "show-effects") { emit = SHOW_EFFECTS }
+    if str.equal(cmd, "emit-ir") { emit = EMIT_IR }
+    if str.equal(cmd, "emit-llvm") || str.equal(cmd, "build") || str.equal(cmd, "run") { emit = EMIT_LLVM }
+    if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
+    dev := str.equal(cmd, "dev")
+    return Driver { dev: dev, destination: str.String.new(), stdio: false, once: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
+        machine: DriverCommand(cmd) && !dev, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
+        filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
+        run: str.equal(cmd, "run"), test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
+        bindings: false, show: false, emit: emit, opt: 0usize, hooks: false, stack: 0u64,
+        home: str.String.new(), std: str.String.new(), output: str.String.new(), llvm: str.String.new(),
+        files: Vec[str.String].new(), companions: Vec[str.String].new(), arguments: Vec[str.String].new() }
+}
+
+func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> bool {
+    cfg.prefix.push_str(cwd)
+    if len(cwd) > 1usize { cfg.prefix.push(47u8) }
+    i := 2usize
+    while i < args.len() {
+        value := str.String.from(args.get(i).as_view())
+        with arg := value.as_view() {
+            if cfg.dev && str.equal(arg, "--stdio") {
+                cfg.stdio = true
+            } else if cfg.dev && str.equal(arg, "--once") {
+                cfg.once = true
+            } else if cfg.dev && str.equal(arg, "--build") {
+                if cfg.check || cfg.build { return false }
+                cfg.build = true
+            } else if cfg.dev && str.equal(arg, "--check-only") {
+                if cfg.check || cfg.build { return false }
+                cfg.check = true
+            } else if cfg.run && str.equal(arg, "--") {
+                for j in (i + 1usize)..args.len() { cfg.arguments.push(str.String.from(args.get(j).as_view())) }
+                break
+            } else if cfg.native && str.equal(arg, "--human") {
+                cfg.machine = false
+            } else if cfg.native && str.equal(arg, "--json") {
+                cfg.machine = true
+            } else if str.equal(arg, "--std") || (cfg.native && str.equal(arg, "--root")) || ((cfg.build || cfg.dev) && str.equal(arg, "-o")) {
+                i = i + 1usize
+                if i >= args.len() || args.get(i).len() == 0usize { return false }
+                if str.equal(arg, "--std") { cfg.std = str.String.from(args.get(i).as_view()) } else if str.equal(arg, "--root") { cfg.home = absolute(cwd, args.get(i).as_view()) } else { cfg.output = absolute(cwd, args.get(i).as_view()) }
+            } else if cfg.emit == SHOW_EFFECTS && str.starts_with(arg, "--target=") {
+                cfg.target = str.String.from(arg[9usize:])
+            } else if cfg.test && (str.equal(arg, "--engine=native") || str.equal(arg, "--env=hosted")) {
+                // The bootstrap compiler has only the hosted native engine.
+            } else if cfg.test && str.equal(arg, "--capture") {
+                cfg.capture = true
+            } else if cfg.test && str.starts_with(arg, "--cases=") {
+                cfg.cases = property_count(arg[8usize:])
+                if cfg.cases == 0usize {
+                    cfg.flag_error = str.String.from("--cases must be a whole number from 1 to 100000")
+                    return false
+                }
+            } else if cfg.test && str.starts_with(arg, "--seed=") {
+                cfg.seed = str.parse_u64(arg[7usize:])
+                match cfg.seed {
+                    None => {
+                        cfg.flag_error = str.String.from("--seed must be an unsigned 64-bit integer")
+                        return false
+                    }
+                    Some(n) => {}
+                }
+            } else if cfg.test && str.starts_with(arg, "--replay=") {
+                cfg.replay = true
+                if !parse_replay(arg[9usize:], cfg.tape) {
+                    cfg.flag_error = str.String.from("--replay requires a comma-separated hex tape or - for the empty tape")
+                    return false
+                }
+            } else if cfg.test && str.starts_with(arg, "--run=") {
+                if !cfg.filter.compile(arg[6usize:]) {
+                    cfg.flag_error = str.String.from("--run: invalid or unsupported test name expression")
+                    return false
+                }
+            } else if cfg.test && str.starts_with(arg, "--jobs=") {
+                offset := 7usize
+                if len(arg) > offset && arg[offset] == 43u8 { offset = offset + 1usize }
+                jobs := 0u64
+                match str.parse_u64(arg[offset:]) { Some(n) => jobs = n; None => {} }
+                if jobs < 1u64 || jobs > 256u64 {
+                    cfg.flag_error = str.String.from("--jobs must be a whole number from 1 to 256")
+                    return false
+                }
+                cfg.jobs = usize(jobs)
+            } else if cfg.test && str.starts_with(arg, "--timeout=") {
+                match str.parse_u64(arg[10usize:]) {
+                    Some(seconds) => {
+                        if seconds < 1u64 || seconds > 3600u64 { return false }
+                        cfg.timeout = seconds
+                    }
+                    None => return false
+                }
+            } else if cfg.types && str.equal(arg, "--show-types") {
+                cfg.show = true
+            } else if !cfg.native && !cfg.types && cfg.emit == 0usize && str.equal(arg, "--bindings") {
+                cfg.bindings = true
+            } else if str.equal(arg, "--release") || (cfg.native && str.equal(arg, "--opt=release")) {
+                cfg.opt = RELEASE_BUILD
+            } else if cfg.native && str.equal(arg, "--opt=debug") {
+                cfg.opt = DEBUG_BUILD
+            } else if !cfg.dev && cfg.emit != SHOW_EFFECTS && cfg.emit != 0usize && str.starts_with(arg, "--stack-bytes=") {
+                match str.parse_u64(arg[14usize:]) {
+                    Some(bytes) => { if !valid_stack(bytes) { return false }; cfg.stack = bytes }
+                    None => return false
+                }
+            } else if !cfg.dev && (cfg.emit == EMIT_LLVM || cfg.emit == EMIT_TESTS) && str.equal(arg, "--trim-paths") {
+                // Keep this separate from diagnostic paths, which depend
+                // on whether the caller named the first file absolutely.
+                cfg.trim_prefix = str.String.from(cwd)
+                if len(cwd) > 1usize { cfg.trim_prefix.push(47u8) }
+            } else if !cfg.dev && cfg.build && str.equal(arg, "--tests") {
+                cfg.emit = EMIT_TESTS
+            } else if !cfg.dev && cfg.build && str.starts_with(arg, "--emit-llvm=") {
+                if len(arg) == 12usize { return false }
+                cfg.llvm = absolute(cwd, arg[12usize:])
+            } else if !cfg.dev && cfg.native && !cfg.check && cfg.emit != SHOW_EFFECTS && str.equal(arg, "--test-hooks") {
+                cfg.hooks = true
+            } else if !cfg.dev && cfg.native && !cfg.check && cfg.emit != SHOW_EFFECTS && str.starts_with(arg, "--c-source=") {
+                if !str.ends_with(arg, ".c") { return false }
+                cfg.companions.push(absolute(cwd, arg[11usize:]))
+            } else if str.starts_with(arg, "-") || len(arg) == 0usize { return false } else {
+                if cfg.files.len() == 0usize && str.starts_with(arg, "/") { cfg.prefix = str.String.new() }
+                if cfg.test { cfg.arguments.push(str.String.from(arg)) }
+                cfg.files.push(absolute(cwd, arg))
+            }
+        }
+        i = i + 1usize
+    }
+    if cfg.dev {
+        if cfg.stdio { cfg.machine = true }
+        if cfg.stdio && (cfg.once || cfg.check || cfg.build) {
+            cfg.flag_error = str.String.from("--stdio takes its action from stdin")
+            return false
+        }
+        if cfg.build && cfg.output.len() == 0usize {
+            cfg.flag_error = str.String.from("--build requires -o PATH")
+            return false
+        }
+        if cfg.output.len() != 0usize && !cfg.stdio && !cfg.build { return false }
+        cfg.destination = replace(cfg.output, str.String.new())
+        selected := false
+        match cfg.seed { Some(seed) => selected = true; None => {} }
+        match cfg.filter.pattern { Some(pat) => selected = true; None => {} }
+        if (cfg.check || cfg.build) && (cfg.capture || cfg.replay || cfg.cases != 0usize || selected) {
+            cfg.flag_error = str.String.from("test options require test mode")
+            return false
+        }
+    }
+    if cfg.replay && cfg.cases != 0usize {
+        cfg.flag_error = str.String.from("--replay runs one case and cannot be combined with --cases")
+        return false
+    }
+    return true
+}
+
+// A checkout compiler lives in dist/bootstrap. A copied seed can name
+// its trusted support tree explicitly with --root or KERN_ROOT.
+func compiler_home(program: view[]u8) -> str.String {
+    match process.env("KERN_ROOT") {
+        Some(dir) => {
+            match io.canonicalize(dir.as_view()) {
+                Ok(path) => return str.String.from(path.as_view())
+                Err(e) => return str.String.new()
+            }
+        }
+        None => {}
+    }
+    // A shell can pass only the executable name when searching PATH.
+    if base(program) == 0usize {
+        match process.env("PATH") {
+            Some(paths) => return home_on_path(program, paths.as_view())
+            None => return str.String.new()
+        }
+    }
+    return checkout_home(program)
+}
+
+func home_on_path(program: view[]u8, paths: view[]u8) -> str.String {
+    start := 0usize
+    for i in 0usize..(len(paths) + 1usize) {
+        if i == len(paths) || paths[i] == 58u8 {
+            candidate := io.join(paths[start:i], program)
+            if regular(candidate.as_view()) { return checkout_home(candidate.as_view()) }
+            start = i + 1usize
+        }
+    }
+    return str.String.new()
+}
+
+func checkout_home(program: view[]u8) -> str.String {
+    match io.canonicalize(program) {
+        Ok(path) => {
+            with p := path.as_view() {
+                n := base(p)
+                if str.ends_with(p[0usize:n], "/dist/bootstrap/") {
+                    return str.String.from(p[0usize:n - 15usize])
+                }
+            }
+        }
+        Err(e) => {}
+    }
+    return str.String.new()
+}
+
+func output_conflict(cfg: view[Driver], path: view[]u8) -> bool {
+    return cfg.output.equals(path) || (cfg.llvm.len() > 0usize && cfg.llvm.equals(path))
+}
+
+func invoke(cmd: view[process.Command]) -> Result[i32, io.IoErr] {
+    status := cmd.status()?
+    match status {
+        Exited(code) => return Ok(code)
+        Signaled(signal) => return Ok(128i32 + signal)
+    }
+    return Ok(2i32)
+}
+
+func link_and_run(cfg: view[Driver], llvm: view[]u8, release: bool) -> Result[i32, io.IoErr] {
+    scratch := io.make_temp_dir("kern-build-")?
+    input := io.join(scratch.as_view(), "program.ll")
+    binary := io.join(scratch.as_view(), "program")
+    // Keep the result until after cleanup, including a failed spawn or link.
+    result := build_in(cfg, llvm, release, input.as_view(), binary.as_view())
+    discard_file(input.as_view())
+    discard_file(binary.as_view())
+    io.remove_dir(scratch.as_view())?
+    match result {
+        Ok(code) => return Ok(code)
+        Err(e) => {
+            msg := str.String.from("failed to write or run output ")
+            msg.push_str(cfg.output.as_view())
+            return problem(cfg, "", "BUILD_IO", msg.as_view(), 2i32)
+        }
+    }
+}
+
+func discard_file(path: view[]u8) {
+    match io.remove_file(path) { Ok(u) => {}; Err(e) => {} }
+}
+
+func build_in(cfg: view[Driver], llvm: view[]u8, release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+    io.write_file(input, llvm)?
+    match link_native(cfg, release, input, binary) {
+        Err(e) => { return problem(cfg, "", "BUILD_LINK", "could not run clang", 2i32) }
+        Ok(code) => { if code != 0i32 { return problem(cfg, "", "BUILD_LINK", "clang failed", 1i32) } }
+    }
+    if cfg.build || cfg.test {
+        if cfg.llvm.len() != 0usize { publish(input, cfg.llvm.as_view())? }
+        publish(binary, cfg.output.as_view())?
+        return Ok(0i32)
+    }
+    program := process.Command.new(binary)
+    for arg in cfg.arguments.as_view() { program.arg(arg.as_view()) }
+    return invoke(program)
+}
+
+// Rename only a completed output. If TMPDIR is on another filesystem,
+// copy into an exclusively created sibling before the final rename.
+func publish(src: view[]u8, dst: view[]u8) -> Result[(), io.IoErr] {
+    match io.rename(src, dst) {
+        Ok(u) => return Ok(())
+        Err(e) => {}
+    }
+    meta := io.metadata(src)?
+    data := io.read_file(src)?
+    sibling := str.String.from(dst[0usize:base(dst)])
+    end := base(src) - 1usize
+    sibling.push_str(src[base(src[0usize:end]):end])
+    options := io.options()
+    options.write = true
+    options.create_new = true
+    file := io.open(sibling.as_view(), options)?
+    result := finish_copy(file, data.as_view(), meta.mode, sibling.as_view(), dst)
+    match result {
+        Ok(u) => return Ok(())
+        Err(e) => { discard_file(sibling.as_view()); return Err(e) }
+    }
+}
+
+func finish_copy(file: own io.File, data: view[]u8, mode: u32, temp: view[]u8, dst: view[]u8) -> Result[(), io.IoErr] {
+    file.write_all(data)?
+    file.close()?
+    io.set_mode(temp, mode)?
+    return io.rename(temp, dst)
+}
+
+func link_native(cfg: view[Driver], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+    runtime := io.join(cfg.home.as_view(), "runtime/hosted/src/kern_rt.c")
+    cc := process.Command.new("clang")
+    cc.arg("-Wno-override-module")
+    cc.arg("-fno-omit-frame-pointer")
+    if release { cc.arg("-O2") } else { cc.arg("-O0") }
+    if cfg.hooks { cc.arg("-DKERN_TEST_HOOKS") }
+    cc.arg(input)
+    cc.arg(runtime.as_view())
+    if cfg.emit == EMIT_TESTS {
+        helper := io.join(cfg.home.as_view(), "selfhost/test_runner.c")
+        cc.arg(helper.as_view())
+    }
+    for src in cfg.companions.as_view() { cc.arg(src.as_view()) }
+    cc.arg("-lpthread")
+    cc.arg("-lm")
+    cc.arg("-o")
+    cc.arg(binary)
+    return invoke(cc)
+}

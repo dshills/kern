@@ -1,0 +1,254 @@
+// The native and reference runners share one choice-tape format. Each
+// typed argument occupies one word, even when a replay omits trailing zeros.
+module resolve
+import "std/str"
+import "syntax"
+
+struct PropertyInput nocopy {
+    name: str.String; spelling: str.String
+    mask: u64; sign: u64; bounded: bool; lo: u64; hi: u64
+}
+
+struct Property nocopy {
+    cases: usize; seed: u64; invalid_range: bool; inputs: Vec[PropertyInput]
+    saved: Vec[SavedCase]; regressions: usize; regression: str.String; captured: str.String
+    passed: usize; steps: usize; failed: bool; tape: Vec[u64]
+}
+
+func new_property() -> Property {
+    return Property { invalid_range: false, cases: 0usize, seed: 1u64, inputs: Vec[PropertyInput].new(),
+        saved: Vec[SavedCase].new(), regressions: 0usize, regression: str.String.new(), captured: str.String.new(),
+        passed: 0usize, steps: 0usize, failed: false, tape: Vec[u64].new() }
+}
+
+func property_count(text: view[]u8) -> usize {
+    start := 0usize
+    if len(text) != 0usize && text[0usize] == 43u8 { start = 1usize }
+    match str.parse_u64(text[start:]) {
+        Some(n) => { if n > 0u64 && n <= 100000u64 { return usize(n) } }
+        None => {}
+    }
+    return 0usize
+}
+
+impl PropertyInput {
+    // A sign-bit flip maps signed values to unsigned ranks. This keeps
+    // inclusive ranges representable even at the minimum signed integer.
+    func rank(view self, text: view[]u8) -> Option[u64] {
+        if len(text) == 0usize { return None }
+        negative := text[0usize] == 45u8
+        start := 0usize
+        if self.sign != 0u64 && (negative || text[0usize] == 43u8) { start = 1usize }
+        match str.parse_u64(text[start:]) {
+            None => return None
+            Some(n) => {
+                if negative {
+                    if n > self.sign { return None }
+                    return Some(self.sign - n)
+                }
+                if n > (self.mask ^ self.sign) { return None }
+                return Some(self.sign + n)
+            }
+        }
+    }
+
+    func limit(edit self, text: view[]u8) -> bool {
+        if self.bounded || self.mask == 1u64 { return false }
+        match str.find(text, "..=") {
+            None => return false
+            Some(pos) => {
+                match self.rank(text[0usize:pos]) { Some(v) => self.lo = v; None => return false }
+                match self.rank(text[pos + 3usize:]) { Some(v) => self.hi = v; None => return false }
+            }
+        }
+        self.bounded = true
+        return self.lo <= self.hi
+    }
+
+    func constrain(view self, raw: u64, edge: bool) -> u64 {
+        v := raw & self.mask
+        if !self.bounded { return v }
+        rank := v ^ self.sign
+        if rank >= self.lo && rank <= self.hi { return v }
+        if edge {
+            if rank < self.lo { return self.lo ^ self.sign }
+            return self.hi ^ self.sign
+        }
+        return (self.lo + v % (self.hi - self.lo + 1u64)) ^ self.sign
+    }
+}
+
+impl Property {
+    func parameters(edit self, f: view[Unit], node: usize) -> bool {
+        params := f.ast.child(node, 2usize)
+        for i in 0usize..f.ast.child_count(params) {
+            param := f.ast.child(params, i)
+            n := f.ast.child(param, 0usize)
+            if f.ast.number(param) != 0u64 || f.ast.kind(n) != syntax.N_PRIM { return false }
+            ty := primitive(f.ast.spelling(n))
+            if !integer(ty) && ty != BOOL { return false }
+            mask := 18446744073709551615u64
+            if ty == BOOL { mask = 1u64 }
+            if ty == U8 || ty == I8 { mask = 255u64 }
+            if ty == U16 || ty == I16 { mask = 65535u64 }
+            if ty == U32 || ty == I32 { mask = 4294967295u64 }
+            sign := 0u64
+            if ty >= I8 && ty <= ISIZE { sign = mask / 2u64 + 1u64 }
+            self.inputs.push(PropertyInput { name: str.String.from(f.ast.spelling(param)),
+                spelling: str.String.from(f.ast.spelling(n)), mask: mask, sign: sign,
+                bounded: false, lo: 0u64, hi: mask })
+        }
+        return true
+    }
+
+    func setting(edit self, word: view[]u8) -> bool {
+        if str.starts_with(word, "seed=") {
+            match str.parse_u64(word[5usize:]) { Some(n) => self.seed = n; None => return false }
+            return true
+        }
+        if str.starts_with(word, "cases=") {
+            self.cases = property_count(word[6usize:])
+            return self.cases != 0usize
+        }
+        if !str.starts_with(word, "range.") { return false }
+        match str.find_byte(word, 61u8) {
+            None => return false
+            Some(pos) => {
+                for i in 0usize..self.inputs.len() {
+                    if self.inputs.get(i).name.equals(word[6usize:pos]) {
+                        return self.inputs.at(i).limit(word[pos + 1usize:])
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    func options(edit self, text: view[]u8) -> bool {
+        self.cases = 100usize
+        start := 0usize
+        for i in 0usize..(len(text) + 1usize) {
+            if i < len(text) && !str.is_space(text[i]) { continue }
+            if i > start && !self.setting(text[start:i]) {
+                self.invalid_range = str.starts_with(text[start:i], "range.")
+                return false
+            }
+            start = i + 1usize
+        }
+        return true
+    }
+}
+
+func parse_replay(raw: view[]u8, words: edit[Vec[u64]]) -> bool {
+    words.clear()
+    b := str.trim(raw)
+    if str.equal(raw[b.lo:b.hi], "-") { return true }
+    start := b.lo
+    for i in b.lo..(b.hi + 1usize) {
+        if i < b.hi && raw[i] != 44u8 { continue }
+        part := str.trim(raw[start:i])
+        if part.lo == part.hi { return false }
+        value := 0u64
+        for j in (start + part.lo)..(start + part.hi) {
+            c := raw[j]
+            digit := 0u64
+            if c >= 48u8 && c <= 57u8 { digit = u64(c - 48u8) } else if c >= 65u8 && c <= 70u8 {
+                digit = u64(c - 55u8)
+            } else if c >= 97u8 && c <= 102u8 { digit = u64(c - 87u8) } else { return false }
+            if value > 1152921504606846975u64 { return false }
+            value = (value << 4u32) | digit
+        }
+        words.push(value)
+        start = i + 1usize
+    }
+    return true
+}
+
+func format_tape(words: view[]u64) -> str.String {
+    text := str.String.new()
+    for i in 0usize..len(words) {
+        if i != 0usize { text.push(44u8) }
+        text.push_hex(words[i])
+    }
+    return text
+}
+
+// Match the reference generator's word order, including the additional
+// draws for small numbers. A trial is independent of all prior trials.
+struct Choices { state: u64 }
+
+impl Choices {
+    func draw(edit self) -> u64 {
+        self.state = wrapping_add(self.state, 11400714819323198485u64)
+        z := self.state
+        z = wrapping_mul(z ^ (z >> 30u32), 13787848793156543929u64)
+        z = wrapping_mul(z ^ (z >> 27u32), 10723151780598845931u64)
+        return z ^ (z >> 31u32)
+    }
+
+    func scalar(edit self, spec: view[PropertyInput], index: usize, k: usize) -> u64 {
+        high := spec.mask ^ spec.sign
+        if k == 0usize { return 0u64 }
+        if k == 1usize { return high }
+        if k == 2usize { return spec.sign }
+        if k == 3usize { return 1u64 }
+        if k == 4usize { return spec.mask }
+        if k < 7usize {
+            if (index + k) % 2usize == 0usize { return high }
+            return 0u64
+        }
+        choice := self.draw() % 10u64
+        if choice == 0u64 { return 0u64 }
+        if choice == 1u64 { return 1u64 }
+        if choice == 2u64 { return spec.sign }
+        if choice == 3u64 { return high }
+        if choice == 4u64 { return spec.mask }
+        if choice == 5u64 { return self.draw() & 31u64 }
+        if choice == 6u64 { return wrapping_sub(0u64, self.draw() & 31u64) }
+        return self.draw()
+    }
+
+    func manual(edit self) -> u64 {
+        choice := self.draw() % 10u64
+        if choice < 2u64 { return choice }
+        if choice < 5u64 { return self.draw() & 31u64 }
+        if choice < 8u64 { return self.draw() & 255u64 }
+        if choice == 8u64 { return self.draw() & 65535u64 }
+        return self.draw()
+    }
+}
+
+impl Property {
+    func trial(view self, k: usize) -> Vec[u64] {
+        choices := Choices { state: self.seed ^ wrapping_mul(u64(k) + 1u64, 11400714819323198485u64) }
+        words := Vec[u64].new()
+        if self.inputs.len() == 0usize {
+            if k == 0usize { words.resize(128usize, 0u64) } else {
+                for i in 0usize..128usize { words.push(choices.manual()) }
+            }
+        } else {
+            for i in 0usize..self.inputs.len() {
+                with spec := self.inputs.get(i) {
+                    v := choices.scalar(spec, i, k)
+                    words.push(spec.constrain(v, k < 7usize))
+                }
+            }
+        }
+        return words
+    }
+}
+
+impl Property {
+    func same_spec(view self, other: view[Property]) -> bool {
+        if self.cases != other.cases || self.seed != other.seed || self.inputs.len() != other.inputs.len() { return false }
+        for i in 0usize..self.inputs.len() {
+            with a := self.inputs.get(i) {
+                with b := other.inputs.get(i) {
+                    if !a.name.equals(b.name.as_view()) || !a.spelling.equals(b.spelling.as_view()) ||
+                        a.bounded != b.bounded || a.lo != b.lo || a.hi != b.hi { return false }
+                }
+            }
+        }
+        return true
+    }
+}

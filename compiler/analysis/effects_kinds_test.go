@@ -59,6 +59,7 @@ func TestTrapKindsPerSource(t *testing.T) {
 		{"shl", "func f(a: u64, n: u32) -> u64 { return a << n }", []string{"overflow", "shift"}},
 		{"shr", "func f(a: u64, n: u32) -> u64 { return a >> n }", []string{"shift"}},
 		{"conversion", "func f(a: u64) -> u32 { return u32(a) }", []string{"conversion"}},
+		{"stack excluded", "func f() { trap_kind(stack) }", []string{}},
 		{"trap", "func f() { trap() }", []string{"explicit"}},
 		{"Mutex.lock", "func f(m: view[Mutex[u64]]) { with g := m.lock() { g = 1u64 } }", []string{"explicit"}},
 		{"Shared.clone", "func f(s: view[Shared[u64]]) -> Shared[u64] { return s.clone() }", []string{"overflow"}},

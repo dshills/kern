@@ -1,0 +1,200 @@
+// A SIMD operation consumes ordinary fixed arrays. Keep vector types local
+// to the LLVM instruction sequence, independent of the target's vector ABI.
+module ir
+import "std/str"
+
+impl Function {
+    func valid_simd(view self, layouts: view[Vec[Layout]], ready: view[]bool, s: Step) -> bool {
+        ty := self.operand(ready, s.x)
+        if ty < Aggregate || ty - Aggregate >= layouts.len() { return false }
+        n := layouts.get(ty - Aggregate).Count
+        lane := 0usize
+        with array := layouts.get(ty - Aggregate) {
+            if array.Kind != Fixed || array.Owned || array.Fields.len() != 1usize { return false }
+            lane = array.Fields.as_view()[0usize]
+        }
+        if n != 2usize && n != 4usize && n != 8usize && n != 16usize { return false }
+        if lane < S32 || lane >= Aggregate { return false }
+        if s.op == SimdReduce { return s.ty == lane && s.y == 0usize && s.z == 0usize }
+        if s.ty != ty || self.operand(ready, s.y) != ty { return false }
+        if s.op == SimdShuffle {
+            mask := self.operand(ready, s.z)
+            if mask < Aggregate || mask - Aggregate >= layouts.len() { return false }
+            with indices := layouts.get(mask - Aggregate) {
+                return indices.Kind == Fixed && !indices.Owned && indices.Count == n &&
+                    indices.Fields.len() == 1usize && indices.Fields.as_view()[0usize] == U32
+            }
+        }
+        return s.z == 0usize && (s.op < SimdAnd || !Floating(lane))
+    }
+}
+
+func simd_name(o: edit[str.String], op: usize) {
+    if op == SimdAdd { o.push_str("add") }
+    if op == SimdSub { o.push_str("sub") }
+    if op == SimdMul { o.push_str("mul") }
+    if op == SimdAnd { o.push_str("and") }
+    if op == SimdOr { o.push_str("or") }
+    if op == SimdXor { o.push_str("xor") }
+    if op == SimdShuffle { o.push_str("shuffle") }
+    if op == SimdReduce { o.push_str("reduce.add") }
+}
+
+func lanes(o: edit[str.String], n: usize, lane: usize) {
+    ref(o, "<", n)
+    o.push_str(" x ")
+    type_name(o, lane, true)
+    o.push(62u8)
+}
+
+func reduction_name(o: edit[str.String], n: usize, lane: usize) {
+    type_name(o, lane, true)
+    o.push_str(" @llvm.vector.reduce.")
+    if Floating(lane) { o.push(102u8) }
+    ref(o, "add.v", n)
+    type_name(o, lane, false)
+}
+
+// Signed and unsigned arrays share an LLVM integer vector type.
+func lane_type(ty: usize) -> usize {
+    if ty == Byte { return S8 }
+    if ty == U16 { return S16 }
+    if ty == U32 { return S32 }
+    if ty == U64 { return S64 }
+    return ty
+}
+
+impl Program {
+    func reduction_declarations(view self, o: edit[str.String]) {
+        seen := zero[[17]u64]()
+        for fn in self.Funcs.as_view() {
+            for i in 0usize..fn.code.len() {
+                s := fn.code.as_view()[i]
+                if s.op != SimdReduce { continue }
+                n := self.Layouts.get(fn.code.as_view()[s.x].ty - Aggregate).Count
+                lane := lane_type(s.ty)
+                bit := 1u64 << u32(lane)
+                if (seen[n] & bit) != 0u64 { continue }
+                seen[n] = seen[n] | bit
+                o.push_str("declare ")
+                reduction_name(o, n, lane)
+                o.push(40u8)
+                if Floating(lane) { type_name(o, lane, true); o.push_str(", ") }
+                lanes(o, n, lane)
+                o.push_str(")\n")
+            }
+        }
+    }
+}
+
+// All conversions reuse a single entry-block scratch slot. The array has
+// scalar alignment, which can be smaller than the native vector alignment.
+func load_lanes(o: edit[str.String], i: usize, ty: usize, n: usize, lane: usize, arg: usize, name: view[]u8) {
+    o.push_str("  store ")
+    value(o, ty, arg)
+    ref(o, ", ptr %scratch", i)
+    o.push_str("\n  ")
+    ref(o, name, i)
+    o.push_str(" = load ")
+    lanes(o, n, lane)
+    ref(o, ", ptr %scratch", i)
+    o.push_str(", align 1\n")
+}
+
+impl Function {
+    func simd(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]]) {
+        ty := self.code.as_view()[s.x].ty
+        n := layouts.get(ty - Aggregate).Count
+        lane := lane_type(layouts.get(ty - Aggregate).Fields.as_view()[0usize])
+        load_lanes(o, i, ty, n, lane, s.x, "%lhs")
+        if s.op == SimdReduce {
+            result_name(o, i)
+            o.push_str("call ")
+            reduction_name(o, n, lane)
+            o.push(40u8)
+            // No fast-math flags. Negative zero preserves the sign of an
+            // all-negative-zero reduction and LLVM preserves lane order.
+            if Floating(lane) { type_name(o, lane, true); o.push_str(" -0.0, ") }
+            lanes(o, n, lane)
+            ref(o, " %lhs", i)
+            o.push_str(")\n")
+            return
+        }
+        load_lanes(o, i, ty, n, lane, s.y, "%rhs")
+        if s.op == SimdShuffle {
+            self.shuffle(o, i, s, n, lane)
+        } else {
+            ref(o, "  %lanes", i)
+            o.push_str(" = ")
+            // Plain integer vector operations wrap at the lane width.
+            if Floating(lane) { o.push(102u8) }
+            simd_name(o, s.op)
+            o.push(32u8)
+            lanes(o, n, lane)
+            ref(o, " %lhs", i)
+            ref(o, ", %rhs", i)
+            o.push(10u8)
+        }
+        o.push_str("  store ")
+        lanes(o, n, lane)
+        ref(o, " %lanes", i)
+        ref(o, ", ptr %scratch", i)
+        o.push_str(", align 1\n")
+        result_name(o, i)
+        ref(o, "load %t", ty)
+        ref(o, ", ptr %scratch", i)
+        o.push(10u8)
+    }
+
+    func shuffle(view self, o: edit[str.String], i: usize, s: Step, n: usize, lane: usize) {
+        // A dynamic shuffle needs an explicit bounds trap. Check all
+        // indices before any extractelement so an invalid index never
+        // produces a poison value.
+        for j in 0usize..n {
+            indexed_name(o, "  %index.", i, j)
+            o.push_str(" = extractvalue ")
+            value(o, self.code.as_view()[s.z].ty, s.z)
+            ref(o, ", 0, ", j)
+            indexed_name(o, "\n  %outside.", i, j)
+            indexed_name(o, " = icmp uge i32 %index.", i, j)
+            ref(o, ", ", n * 2usize)
+            if j == 0usize { o.push(10u8); continue }
+            if j + 1usize == n { ref(o, "\n  %bad0.", i) } else { indexed_name(o, "\n  %any.", i, j) }
+            indexed_name(o, " = or i1 %outside.", i, j)
+            if j == 1usize { indexed_name(o, ", %outside.", i, 0usize) } else { indexed_name(o, ", %any.", i, j - 1usize) }
+            o.push(10u8)
+        }
+        guard(o, source_file(self.File, s), i, s, 0usize)
+        ref(o, "  %joined", i)
+        o.push_str(" = shufflevector ")
+        lanes(o, n, lane)
+        ref(o, " %lhs", i)
+        o.push_str(", ")
+        lanes(o, n, lane)
+        ref(o, " %rhs", i)
+        o.push_str(", ")
+        lanes(o, n * 2usize, U32)
+        o.push_str(" <")
+        for j in 0usize..(n * 2usize) {
+            if j != 0usize { o.push_str(", ") }
+            ref(o, "i32 ", j)
+        }
+        o.push_str(">\n")
+        for j in 0usize..n {
+            indexed_name(o, "  %elem.", i, j)
+            o.push_str(" = extractelement ")
+            lanes(o, n * 2usize, lane)
+            ref(o, " %joined", i)
+            indexed_name(o, ", i32 %index.", i, j)
+            if j + 1usize == n { ref(o, "\n  %lanes", i) } else { indexed_name(o, "\n  %partial.", i, j) }
+            o.push_str(" = insertelement ")
+            lanes(o, n, lane)
+            if j == 0usize { o.push_str(" poison") } else { indexed_name(o, " %partial.", i, j - 1usize) }
+            o.push_str(", ")
+            type_name(o, lane, true)
+            indexed_name(o, " %elem.", i, j)
+            ref(o, ", i32 ", j)
+            o.push(10u8)
+        }
+    }
+}

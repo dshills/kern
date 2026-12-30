@@ -1,6 +1,6 @@
 # Examples
 
-Twenty-six kern programs demonstrating the language, standard library, runtime,
+Twenty-eight kern programs demonstrating the language, standard library, runtime,
 tooling, and self-hosting components. Every tool in the application groups runs
 a self-contained demonstration when invoked with no arguments.
 
@@ -27,6 +27,8 @@ Run tests inside a project example:
 | [`arena_ast`](arena_ast/) | Expression AST allocated in an `Arena` |
 | [`packet_parser`](packet_parser/) | Bounds-checked binary packet decoder (also used in machine-API examples) |
 | [`thread_handoff`](thread_handoff/) | Ownership transfer across threads with `Send` and `Mutex` |
+| [`properties`](properties/) | Generate byte pairs and byte orders, check a round trip and [replay failures](../docs/dev.md#property-tests) |
+| [`property_lab`](property_lab/) | [Guide a search](../docs/dev.md#coverage-guided-testing), bound integers, draw Unicode records and compare a two-slot stack to a reference model |
 | [`testing`](testing/) | Multi-file module with `*_test.kern` unit tests, trap assertions, and `setup`/`teardown` |
 | [`gate`](gate/) | Cost-budget workflow with `kern.gate.json` and two rewrites illustrating `kern gate` failures |
 
@@ -36,6 +38,7 @@ Run tests inside a project example:
 |---|---|
 | [`selfhost`](selfhost/) | A kern lexer written in kern |
 | [`selfhost_parser`](selfhost_parser/) | A kern parser written in kern, verified against the compiler's test corpus |
+| [`selfhost_ir`](selfhost_ir/) | A loop and function call compiled by the [Kern-written backend](../selfhost/PLAN.md#first-native-programs) |
 
 ## Runtime applications
 

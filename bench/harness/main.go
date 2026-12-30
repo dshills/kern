@@ -38,6 +38,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/dshills/kern/bench/internal/rattle"
 )
 
 var allWorkloads = []string{"vector", "hash_table", "btree", "arena_ast", "ring_buffer", "wal", "packet_parser",
@@ -167,7 +169,7 @@ func main() {
 	}
 
 	bloodBin := findBloodBin()
-	rattleBin, rattleLibArgs, rattleSkip := findRattleToolchain()
+	rattleBin, rattleLibArgs, rattleSkip := rattle.Find()
 	rows := planRows(root, workloads, wantLang, bloodBin, rattleBin, rattleSkip)
 	kernBin := ""
 	if needsKern(rows) {
@@ -401,9 +403,7 @@ func build(root, buildDir, kernBin, bloodBin, rattleBin string, rattleLibArgs []
 		msg, err = runCmdEnv(r.dir, []string{"BLOOD_OBJ_CACHE=0"}, bloodBin, "--db", dbDir, "build", "--release", "--opt", "2", "-o", r.bin)
 	case "rattle":
 		main := filepath.Join(r.dir, "src", "main.rt")
-		args := []string{"build", "--unproved", "--crate-name", "bench_" + r.workload, "--output", r.bin}
-		args = append(args, rattleLibArgs...)
-		args = append(args, "bench_"+r.workload+"="+main+",core,std")
+		args := rattle.BuildArgs("bench_"+r.workload, main, r.bin, rattleLibArgs, true)
 		msg, err = runCmd(r.dir, rattleBin, args...)
 	}
 	r.compile = time.Since(start)
@@ -773,14 +773,14 @@ func readToolchain(root string) toolchain {
 		return firstLine(string(out))
 	}
 	bloodBin := findBloodBin()
-	rattleBin, _, _ := findRattleToolchain()
+	rattleBin, _, _ := rattle.Find()
 	bloodVer := "not found"
 	if bloodBin != "" {
 		bloodVer = ver(`blood (\d+\.\d+\.\d+)`, bloodBin, "--version")
 	}
 	rattleVer := "not found (x86_64 Linux only)"
 	if rattleBin != "" {
-		rattleVer = ver(`rattle (\S+)`, rattleBin, "--version")
+		rattleVer = rattle.Version(rattleBin) + " (build --unproved -O3)"
 	}
 	tc := toolchain{
 		clang:   ver(`clang version (\d+\.\d+\.\d+)`, "clang", "--version"),
@@ -925,39 +925,6 @@ func findBloodBin() string {
 		}
 	}
 	return ""
-}
-
-// findRattleToolchain resolves the Rattle compiler binary and standard library
-// `.rti` flags. Upstream anthropics/rattle targets x86_64 Linux only.
-func findRattleToolchain() (bin string, libArgs []string, skipReason string) {
-	if (runtime.GOOS != "linux" || runtime.GOARCH != "amd64") && os.Getenv("RATTLE_BIN") == "" {
-		return "", nil, fmt.Sprintf("upstream anthropics/rattle targets linux/amd64 only (host is %s/%s; set RATTLE_BIN + RATTLE_ROOT to override)", runtime.GOOS, runtime.GOARCH)
-	}
-	if p := os.Getenv("RATTLE_BIN"); p != "" && exists(p) {
-		bin = p
-	}
-	if bin == "" {
-		if p, err := exec.LookPath("rattle"); err == nil {
-			bin = p
-		}
-	}
-	if bin == "" {
-		return "", nil, "rattle compiler not found in PATH or RATTLE_BIN"
-	}
-	rattleRoot := os.Getenv("RATTLE_ROOT")
-	if rattleRoot == "" {
-		rattleRoot = filepath.Dir(filepath.Dir(bin))
-	}
-	crates := []string{"core", "os", "access", "heap", "global", "alloc", "std"}
-	libArgs = append(libArgs, "--library-crates", strings.Join(crates, ","))
-	for _, c := range crates {
-		rti := filepath.Join(rattleRoot, "bazel-bin", "library", c, c+".rti")
-		if !exists(rti) {
-			return "", nil, fmt.Sprintf("missing %s (set RATTLE_ROOT to built anthropics/rattle checkout)", rti)
-		}
-		libArgs = append(libArgs, c+"="+rti)
-	}
-	return bin, libArgs, ""
 }
 
 func firstLine(s string) string {

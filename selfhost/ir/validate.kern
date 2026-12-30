@@ -1,0 +1,405 @@
+// A block can use only the slots and results defined on every incoming
+// path. The first predecessor seeds its state. Later edges can only remove
+// definitions, so revisiting changed blocks converges even with back edges.
+// Owners must agree exactly. Intersecting them would hide leaked values.
+module ir
+import "std/str"
+
+func valid_decimal(text: view[]u8) -> bool {
+    start := 0usize
+    if len(text) > 0usize && text[0usize] == 45u8 { start = 1usize }
+    // LLVM decimal literals require a point. Kern allows
+    // leading zeroes, so skip only redundant integer digits.
+    point := start
+    while point < len(text) && text[point] >= 48u8 && text[point] <= 57u8 { point = point + 1usize }
+    if point == start || point == len(text) || text[point] != 46u8 { return false }
+    while start + 1usize < point && text[start] == 48u8 { start = start + 1usize }
+    return str.json_number(text[start:len(text)])
+}
+
+func valid_number(s: Step) -> bool {
+    if s.op != Literal { return false }
+    if s.ty == U32 { return !s.negative && s.magnitude <= 4294967295u64 }
+    if s.ty == Byte { return !s.negative && s.magnitude <= 255u64 }
+    if s.ty == Bool { return !s.negative && s.magnitude <= 1u64 }
+    if s.ty == U64 { return !s.negative || s.magnitude == 0u64 }
+    if s.ty == U16 { return !s.negative && s.magnitude <= 65535u64 }
+    if s.ty < S32 || s.ty >= Float { return false }
+    limit := sign_bit(s.ty)
+    return s.magnitude < limit || (s.negative && s.magnitude == limit)
+}
+
+struct Incoming nocopy { ready: Vec[bool] }
+
+func propagate(states: edit[Vec[Incoming]], target: usize, ready: view[]bool, queue: edit[Vec[usize]], owners: view[]bool) -> bool {
+    if target == 0usize || target >= states.len() { return false }
+    changed := false
+    with state := states.at(target) {
+        if state.ready.len() == 0usize {
+            state.ready.extend(ready)
+            changed = true
+        } else {
+            i := 0usize
+            while i < len(ready) {
+                if owners[i] && state.ready.as_view()[i] != ready[i] { return false }
+                if !ready[i] {
+                    with bit := state.ready.at(i) {
+                        if bit { bit = false; changed = true }
+                    }
+                }
+                i = i + 1usize
+            }
+        }
+    }
+    if changed { queue.push(target) }
+    return true
+}
+
+impl Function {
+    func operand(view self, ready: view[]bool, id: usize) -> usize {
+        if id >= self.code.len() || !ready[self.Slots.len() + id] { return Void }
+        if address(self.code.as_view()[id].op) { return Void }
+        return self.code.as_view()[id].ty
+    }
+
+    func valid_argument(view self, layouts: view[Vec[Layout]], ready: view[]bool, call: Step, i: usize, param: Slot) -> bool {
+        arg := self.Args.as_view()[call.y + i]
+        if param.ty == Void || param.ty >= Aggregate + layouts.len() { return false }
+        if closure_type(layouts, param.ty) && !self.live_closure(layouts, ready, arg) { return false }
+        if param.Output {
+            if arg >= self.code.len() || !ready[self.Slots.len() + arg] { return false }
+            dest := self.code.as_view()[arg]
+            if dest.op != OutAddr || (ready[dest.x] && Owns(layouts, dest.ty)) { return false }
+            for j in 0usize..i {
+                earlier := self.code.as_view()[self.Args.as_view()[call.y + j]]
+                if earlier.op == OutAddr && earlier.x == dest.x { return false }
+            }
+            return dest.ty == param.ty
+        }
+        if param.Borrowed { return self.pointee(layouts, ready, arg) == param.ty }
+        return self.operand(ready, arg) == param.ty
+    }
+
+    func valid_step(view self, program: view[Program], s: Step, ready: view[]bool, pos: usize) -> bool {
+        op := s.op
+        if s.ty >= Aggregate + program.Layouts.len() { return false }
+        if op == Literal { return valid_number(s) }
+        if op == AccessPart {
+            base := self.operand(ready, s.x)
+            if !access_group(program.Layouts, base) || s.z != 0usize { return false }
+            with l := program.Layouts.get(base - Aggregate) {
+                return s.y < l.Fields.len() && s.ty == l.Fields.as_view()[s.y]
+            }
+        }
+        if op == TestInput {
+            return s.ty >= Bool && s.ty < Float && s.y == 0usize && s.z == 0usize &&
+                program.Entry < program.Funcs.len() && program.Funcs.get(program.Entry).has_tests()
+        }
+        if op >= HandleNew && op <= NotifyAll { return self.valid_handle(program.Layouts, ready, s) }
+        if op >= AtomicNew && op <= WakeAll { return self.valid_atomic(program.Layouts, ready, s) }
+        if op >= NewScope && op <= WorkerJoin { return self.valid_worker(program, ready, s) }
+        if op >= SimdAdd && op <= SimdReduce { return self.valid_simd(program.Layouts, ready, s) }
+        if op == DropField || (op >= OutAddr && op <= OutReady) { return self.valid_output(program, s, ready, pos) }
+        if op == Swap {
+            left := self.pointee(program.Layouts, ready, s.x)
+            right := self.pointee(program.Layouts, ready, s.y)
+            if s.ty != Void || left == Void || left != right { return false }
+            a := self.code.as_view()[s.x]
+            b := self.code.as_view()[s.y]
+            return a.op == IndexPtr && b.op == IndexPtr && a.x == b.x && !self.immutable_table(program, s.x)
+        }
+        if op == HostCall { return self.valid_host(program, s, ready) }
+        if op == TableAddr { return s.x < program.Tables.len() && s.ty == program.Tables.get(s.x).Ty }
+        if op == VecRemovePrefix || op == VecPop || (op >= VecNew && op <= VecResize) { return self.valid_vector(program, s, ready) }
+        if (op >= Variant && op <= PayloadPtr) || op == Load || (op >= Construct && op <= PrintBytes) {
+            return self.valid_memory(program, s, ready)
+        }
+        if op >= SizeOf && op <= SysFree { return self.valid_raw(program, s, ready) }
+        if op == BoxBuild { return self.valid_box_build(program, s, ready) }
+        if op == ArrayClone {
+            if !Owns(program.Layouts, s.ty) || s.z != 0usize || self.pointee(program.Layouts, ready, s.y) != s.ty { return false }
+            if program.Layouts.get(s.ty - Aggregate).Kind != Fixed || program.Layouts.get(s.ty - Aggregate).Fields.len() != 1usize { return false }
+            elem := program.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize]
+            if !Owns(program.Layouts, elem) { return false }
+            with copier := program.Funcs.get(s.x) {
+                if copier.ClosureType != Void || copier.ReturnsAddress || copier.Result != elem ||
+                    copier.params != 1usize || copier.Slots.len() == 0usize { return false }
+                input := copier.Slots.as_view()[0usize]
+                return input.ty == elem && input.Borrowed && !input.Output
+            }
+        }
+        if op == DeferAccess {
+            if s.ty < Aggregate || program.Layouts.get(s.ty - Aggregate).Kind != ReleaseGuard || s.y != 0usize || s.z != 0usize { return false }
+            return self.pointee(program.Layouts, ready, s.x) == program.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize]
+        }
+        if op == MakeClosure { return self.valid_closure(program, ready, s) }
+        if op == FunctionRef {
+            if s.ty < Aggregate || s.x >= program.Funcs.len() { return false }
+            return program.Layouts.get(s.ty - Aggregate).matches(program.Funcs.get(s.x))
+        }
+        if invocation(op) {
+            if s.y > self.Args.len() || s.z > self.Args.len() - s.y { return false }
+            if indirect_call(op) {
+                ty := self.operand(ready, s.x)
+                if ty < Aggregate { return false }
+                with sig := program.Layouts.get(ty - Aggregate) {
+                    if (sig.Kind != Callback && sig.Kind != Closure) || sig.ReturnsAddress != (op == IndirectAddr) || sig.Params.len() != s.z || sig.Result != s.ty { return false }
+                }
+                if closure_type(program.Layouts, ty) && !self.live_closure(program.Layouts, ready, s.x) { return false }
+                for i in 0usize..s.z {
+                    param := program.Layouts.get(ty - Aggregate).Params.as_view()[i]
+                    if !self.valid_argument(program.Layouts, ready, s, i, param) { return false }
+                }
+                return true
+            }
+            if s.x >= program.Funcs.len() { return false }
+            with callee := program.Funcs.get(s.x) {
+                if callee.ClosureType != Void || callee.ReturnsAddress != (op == CallAddr) || callee.params != s.z || callee.Result != s.ty || callee.params > callee.Slots.len() { return false }
+                for i in 0usize..s.z {
+                    param := callee.Slots.as_view()[i]
+                    if !self.valid_argument(program.Layouts, ready, s, i, param) { return false }
+                }
+            }
+            return true
+        }
+        x := self.operand(ready, s.x)
+        if op == Decimal {
+            if !Floating(s.ty) || s.x >= self.Strings.len() { return false }
+            return valid_decimal(self.Strings.get(s.x).as_view())
+        }
+        if op == ToFloat { return Floating(s.ty) && x >= S32 && x < Aggregate && x != s.ty }
+        if op == FromFloat { return Floating(x) && s.ty >= S32 && s.ty < Float }
+        if op == FloatNeg || op == Sqrt { return Floating(x) && s.ty == x }
+        if (op == Divide || op == Rem) && Floating(x) { return s.ty == x && self.operand(ready, s.y) == x }
+        if op == CountBits { return x >= S32 && x < Float && s.ty == U32 && s.y < 3usize }
+        if op == Wrapping || op == Optional || op == Saturating {
+            if x < S32 || x >= Float { return false }
+            y := self.operand(ready, s.y)
+            if s.z == ShiftLeft || s.z == ShiftRight {
+                if op == Saturating || y != U32 { return false }
+            } else {
+                if x != y { return false }
+                if (s.z < Add || s.z > Mul) && !(op == Optional && (s.z == Divide || s.z == Rem)) { return false }
+            }
+            if op != Optional { return s.ty == x }
+            if s.ty < Aggregate { return false }
+            with layout := program.Layouts.get(s.ty - Aggregate) {
+                return layout.Kind == Tagged && layout.Count == 2usize && layout.Fields.len() == 1usize &&
+                    layout.Starts.as_view()[1usize] == 1usize && layout.Fields.as_view()[0usize] == x
+            }
+        }
+        if op == Widen || op == Narrow || op == Truncate {
+            return x >= S32 && x < Float && s.ty >= S32 && s.ty < Float && Conversion(x, s.ty, op == Truncate) == op
+        }
+        if op >= LoadLE && op <= StoreBE {
+            if !sequence(program.Layouts, x) || program.Layouts.get(x - Aggregate).Fields.as_view()[0usize] != Byte || self.operand(ready, s.y) != U64 { return false }
+            if op < StoreLE { return s.ty >= S32 && s.ty < Float }
+            v := self.operand(ready, s.z)
+            return s.ty == Void && v >= S32 && v < Float
+        }
+        if op >= BitAnd && op <= Rem {
+            if x < S32 || x >= Float || s.ty != x { return false }
+            if op == ShiftRight || op == ShiftLeft { return self.operand(ready, s.y) == U32 }
+            return self.operand(ready, s.y) == x
+        }
+        if op >= Add && op <= Ge {
+            if x == Void || self.operand(ready, s.y) != x { return false }
+            if x >= Aggregate {
+                return (op == Eq || op == Ne) && s.ty == Bool && !Owns(program.Layouts, x) && !sequence(program.Layouts, x) && !access_group(program.Layouts, x)
+            }
+            if op <= Mul { return x != Bool && s.ty == x }
+            return s.ty == Bool && (x != Bool || op == Eq || op == Ne)
+        }
+        if s.ty != Void { return false }
+        if op == Store {
+            if s.x >= self.Slots.len() { return false }
+            slot := self.Slots.as_view()[s.x]
+            return !slot.Borrowed && !closure_type(program.Layouts, slot.ty) && !sequence(program.Layouts, slot.ty) && (!ready[s.x] || !Owns(program.Layouts, slot.ty)) && self.operand(ready, s.y) == slot.ty
+        }
+        if op == RunTest {
+            if s.x >= program.Funcs.len() || s.x == program.Entry || s.y > NormalReturn || s.z >= self.Strings.len() { return false }
+            with target := program.Funcs.get(s.x) {
+                return !target.Imported && target.params == 0usize && target.Result == Void && target.ClosureType == Void
+            }
+        }
+        if op == Text || op == InlineAsm { return s.x < self.Strings.len() && s.y == 0usize && s.z == 0usize }
+        if op == Print { return x == S64 || x == U64 || x == Bool }
+        if op == Branch { return x == Bool }
+        if op == Return {
+            // Only an explicit Err variant can leave outputs incomplete.
+            // Propagation also constructs that variant before returning.
+            if self.Result < Aggregate || !program.Layouts.get(self.Result - Aggregate).ResultType ||
+                s.x >= self.code.len() || self.code.as_view()[s.x].op != Variant || self.code.as_view()[s.x].z != 1usize {
+                for i in 0usize..self.params {
+                    if self.Slots.as_view()[i].Output && !ready[i] { return false }
+                }
+            } else if self.outputs_lowered {
+                for i in 0usize..self.params {
+                    if !self.output_empty(program.Layouts, ready, i) { return false }
+                }
+            }
+            if self.Result == Void { return s.x == 0usize }
+            if self.ReturnsAddress {
+                return self.pointee(program.Layouts, ready, s.x) == self.Result && self.returnable(program, s.x)
+            }
+            if x != self.Result { return false }
+            return (!sequence(program.Layouts, x) && !access_group(program.Layouts, x)) || self.returnable(program, s.x)
+        }
+        return op == Newline || op == Jump || (op == Trap && s.x <= 12usize)
+    }
+
+    func validate(view self, program: view[Program]) -> bool {
+        if self.params > self.Slots.len() || self.Result >= Aggregate + program.Layouts.len() || self.File >= program.Files.len() { return false }
+        if self.Omitted && (self.Root || self.Imported || self.CName.len() != 0usize || self.ClosureType != Void) { return false }
+        if self.Imported || self.CName.len() != 0usize {
+            if !self.c_signature(program.Layouts) { return false }
+            if self.Imported {
+                return self.Slots.len() == self.params && self.labels.len() == 0usize && self.code.len() == 0usize && self.Args.len() == 0usize
+            }
+        }
+        if self.labels.len() == 0usize { return false }
+        if closure_type(program.Layouts, self.Result) || self.ClosureType >= Aggregate + program.Layouts.len() { return false }
+        if self.ClosureType != Void && !self.closure_signature(program.Layouts) { return false }
+        if self.ReturnsAddress && (self.Result == Void || sequence(program.Layouts, self.Result) || access_group(program.Layouts, self.Result)) { return false }
+        owners := Vec[bool].new()
+        for slot in self.Slots.as_view() {
+            if slot.ty == Void || slot.ty >= Aggregate + program.Layouts.len() { return false }
+            if access_group(program.Layouts, slot.ty) { return false }
+            if sequence(program.Layouts, slot.ty) && (slot.Borrowed || owners.len() >= self.params) { return false }
+            if closure_type(program.Layouts, slot.ty) && (slot.Output || owners.len() >= self.params) { return false }
+            if slot.Output && !slot.Borrowed { return false }
+            if slot.Borrowed && owners.len() >= self.params { return false }
+            owners.push(!slot.Borrowed && Owns(program.Layouts, slot.ty))
+        }
+        // Require exactly one terminator per block and a bijection between
+        // label IDs and block starts before following any edge.
+        closed := true
+        count := 0usize
+        i := 0usize
+        has_destinations := false
+        for s in self.code.as_view() {
+            if s.ty >= Aggregate + program.Layouts.len() { return false }
+            if function_reference(s.op) {
+                if s.x >= program.Funcs.len() || (!self.Omitted && program.Funcs.get(s.x).Omitted) { return false }
+            }
+            if s.op == OutAddr { has_destinations = true }
+            owners.push(!address(s.op) && Owns(program.Layouts, s.ty))
+            file := source_file(self.File, s)
+            if file >= program.Files.len() { return false }
+            if s.at.Start > s.at.End || s.at.End > program.Files.get(file).size || closed != (s.op == Label) { return false }
+            if s.op == Label {
+                if s.ty != Void || s.x >= self.labels.len() || self.labels.as_view()[s.x] != i { return false }
+                count = count + 1usize
+            }
+            closed = s.op >= Jump
+            i = i + 1usize
+        }
+        if !closed || count != self.labels.len() || self.labels.as_view()[0usize] != 0usize { return false }
+        pending := self.field_start(program.Layouts, self.params)
+        owners.resize(pending, false)
+        // Pending calls need their own dominance bits. The returned Result
+        // may already have been consumed, or the function may return void.
+        if has_destinations { owners.resize(pending + self.code.len(), false) }
+        states := Vec[Incoming].new()
+        while states.len() < count { states.push(Incoming { ready: Vec[bool].new() }) }
+        with entry := states.at(0usize) {
+            entry.ready.resize(self.params, true)
+            entry.ready.resize(owners.len(), false)
+            for j in 0usize..self.params {
+                if self.Slots.as_view()[j].Output { with bit := entry.ready.at(j) { bit = false } }
+            }
+        }
+        queue := Vec[usize].new()
+        queue.push(0usize)
+        next := 0usize
+        while next < queue.len() {
+            block := queue.as_view()[next]
+            next = next + 1usize
+            ready := Vec[bool].new()
+            ready.extend(states.get(block).ready.as_view())
+            pos := self.labels.as_view()[block] + 1usize
+            while pos < self.code.len() {
+                s := self.code.as_view()[pos]
+                if s.op == Unpack {
+                    if !self.unpack(program, s, ready) { return false }
+                    pos = pos + 1usize
+                    continue
+                }
+                if !self.valid_step(program, s, ready.as_view(), pos) { return false }
+                if !self.transfer(owners.as_view(), ready, s) { return false }
+                if invocation(s.op) {
+                    for j in 0usize..s.z {
+                        arg := self.code.as_view()[self.Args.as_view()[s.y + j]]
+                        if arg.op == OutAddr {
+                            self.output_state(program, ready, arg)
+                            with bit := ready.at(pending + pos) { bit = true }
+                        }
+                    }
+                }
+                if s.op == OutReady {
+                    call := self.code.as_view()[s.y]
+                    addr := self.Args.as_view()[call.y + s.z]
+                    with bit := ready.at(self.Slots.len() + addr) { bit = false }
+                }
+                if s.op == DropField || s.op == Drop || s.op == Move || s.op == InitOut || s.op == OutReady { self.output_state(program, ready, s) }
+                if s.op == Store { with bit := ready.at(s.x) { bit = true } }
+                if s.ty != Void { with bit := ready.at(self.Slots.len() + pos) { bit = true } }
+                if s.op == Jump && !propagate(states, s.x, ready.as_view(), queue, owners.as_view()) { return false }
+                if s.op == Branch {
+                    if !propagate(states, s.y, ready.as_view(), queue, owners.as_view()) || !propagate(states, s.z, ready.as_view(), queue, owners.as_view()) { return false }
+                }
+                if s.op >= Jump { break }
+                pos = pos + 1usize
+            }
+        }
+        for state in states.as_view() {
+            if state.ready.len() == 0usize { return false }
+        }
+        return true
+    }
+}
+
+impl Program {
+    func valid(view self) -> bool { return self.validate_module(true) }
+
+    // Checking a library still validates every body, layout and global.
+    // Only executable emission requires a callable entry point.
+    func validate_module(view self, executable: bool) -> bool {
+        offsets := Vec[usize].new()
+        for j in 0usize..self.Layouts.len() {
+            if !self.Layouts.get(j).valid(Aggregate + j, self) { return false }
+            computed := self.Layouts.get(j).compute(self.Layouts, offsets)
+            with l := self.Layouts.get(j) {
+                if l.Destructor != 0usize && (l.Destructor > self.Funcs.len() || self.Funcs.get(l.Destructor - 1usize).Omitted) { return false }
+                if computed != l.ABI || computed.Size >= MaxSize || offsets.len() != l.Offsets.len() { return false }
+                for i in 0usize..offsets.len() {
+                    if offsets.as_view()[i] != l.Offsets.as_view()[i] { return false }
+                }
+            }
+        }
+        if !self.Data.valid(self.Layouts) { return false }
+        for table in self.Tables.as_view() {
+            if table.Root == 0usize || table.Root > self.Data.Values.len() { return false }
+            if self.Data.Values.as_view()[table.Root - 1usize].ty != table.Ty { return false }
+            if sequence(self.Layouts, table.Ty) || access_group(self.Layouts, table.Ty) || (!table.ThreadLocal && table.Ty < Aggregate) { return false }
+        }
+        if executable {
+            if self.Entry >= self.Funcs.len() { return false }
+            with entry := self.Funcs.get(self.Entry) {
+                if entry.Omitted || entry.ClosureType != Void || entry.ReturnsAddress || entry.params != 0usize || (entry.Result != Void && (entry.Result < S32 || entry.Result >= Float)) { return false }
+            }
+        }
+        i := 0usize
+        while i < self.Funcs.len() {
+            if (!executable || i != self.Entry) && self.Funcs.get(i).has_tests() { return false }
+            if !self.Funcs.get(i).validate(self) { return false }
+            if self.Funcs.get(i).CName.len() != 0usize {
+                for j in 0usize..i {
+                    if !self.Funcs.get(j).compatible_symbol(self.Funcs.get(i)) { return false }
+                }
+            }
+            i = i + 1usize
+        }
+        return true
+    }
+}

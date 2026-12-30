@@ -568,6 +568,9 @@ func (it *Interp) run(fr *frame, code []*cblock, entry *ir.Block) []Value {
 		if it.sh.stop.Load() {
 			panic(exitCode(StoppedStatus))
 		}
+		if it.coverage != nil && !fr.f.Library {
+			it.coverage.hit(fr.block, cb.b)
+		}
 		fr.block = cb.b
 		for _, o := range cb.ops {
 			o(it, fr)

@@ -232,6 +232,24 @@ func TestKernTestManifestFreestanding(t *testing.T) {
 	}
 }
 
+func TestRunnerCannotSupplyCapabilities(t *testing.T) {
+	const app = "module app\ninterface Meter { func get(view self) -> u64 }\ncapability meter: Meter\n"
+	for _, decl := range []string{"func test_read()", "func setup()", "func teardown()", "//! prop: cases=2\nfunc test_prop(n: u64)"} {
+		t.Run(decl, func(t *testing.T) {
+			src := "module app\n" + decl + " needs { meter } { expect(meter.get() == 1u64) }"
+			inProject(t, map[string]string{"app.kern": app, "app_test.kern": src + "\nfunc test_ok() {}\n"})
+			for _, args := range [][]string{{"check"}, {"test"}, {"test", "--run=test_ok"}} {
+				code, out, _ := invoke(t, "", append(args, "app.kern")...)
+				ds := response(t, out).Diagnostics
+				if code != 2 || len(ds) != 1 || ds[0].Code != "TEST_SIGNATURE" || ds[0].File != "app_test.kern" ||
+					ds[0].Span.Start != strings.Index(src, "func ") || ds[0].Span.End != len(src) {
+					t.Fatalf("%v: exit %d %s", args, code, out)
+				}
+			}
+		})
+	}
+}
+
 // R3, R4: test diagnostics end the command before any run.
 func TestKernTestDiagnostics(t *testing.T) {
 	inProject(t, map[string]string{

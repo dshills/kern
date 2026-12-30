@@ -1,0 +1,237 @@
+module ir
+import "std/str"
+
+func unsigned(ty: usize) -> bool { return ty == U64 || ty == U32 || ty == U16 || ty == Byte }
+
+func width(ty: usize) -> usize {
+    if ty == Byte || ty == S8 { return 8usize }
+    if ty == S16 || ty == U16 { return 16usize }
+    if ty == U32 || ty == S32 { return 32usize }
+    return 64usize
+}
+
+func integer_name(o: edit[str.String], op: usize, ty: usize) {
+    if op == BitAnd { o.push_str("and") }
+    if op == BitOr { o.push_str("or") }
+    if op == BitXor { o.push_str("xor") }
+    if op == ShiftRight {
+        if unsigned(ty) { o.push_str("lshr") } else { o.push_str("ashr") }
+    }
+    if op == ShiftLeft { o.push_str("shl") }
+    if op == Divide || op == Rem {
+        if unsigned(ty) { o.push_str("u") } else { o.push_str("s") }
+        if op == Divide { o.push_str("div") } else { o.push_str("rem") }
+    }
+    if op == Narrow || op == Truncate { o.push_str("trunc") }
+}
+
+// A step can trap for more than one reason. Include the trap kind in
+// local names so both checks can refer to the same source span.
+func indexed_name(o: edit[str.String], prefix: view[]u8, kind: usize, i: usize) {
+    ref(o, prefix, kind)
+    ref(o, ".", i)
+}
+
+func guard(o: edit[str.String], file: usize, i: usize, s: Step, kind: usize) {
+    indexed_name(o, "\n  br i1 %bad", kind, i)
+    indexed_name(o, ", label %fail", kind, i)
+    indexed_name(o, ", label %pass", kind, i)
+    indexed_name(o, "\nfail", kind, i)
+    o.push_str(":\n")
+    trap_call(o, file, s.at, kind)
+    indexed_name(o, "pass", kind, i)
+    o.push_str(":\n")
+}
+
+func shift_amount(o: edit[str.String], i: usize, s: Step) {
+    if width(s.ty) == 32usize { ref(o, "%v", s.y) } else { ref(o, "%amount", i) }
+}
+
+impl Function {
+    func integer(view self, o: edit[str.String], i: usize, s: Step) {
+        op := s.op
+        src := self.code.as_view()[s.x].ty
+        if op == Divide || op == Rem {
+            ref(o, "  %bad2.", i)
+            o.push_str(" = icmp eq ")
+            value(o, src, s.y)
+            o.push_str(", 0")
+            guard(o, source_file(self.File, s), i, s, 2usize)
+            if !unsigned(src) {
+                ref(o, "  %min", i)
+                o.push_str(" = icmp eq ")
+                value(o, src, s.x)
+                o.push_str(", -")
+                o.push_u64(sign_bit(src))
+                ref(o, "\n  %minusone", i)
+                o.push_str(" = icmp eq ")
+                value(o, src, s.y)
+                ref(o, ", -1\n  %bad1.", i)
+                ref(o, " = and i1 %min", i)
+                ref(o, ", %minusone", i)
+                guard(o, source_file(self.File, s), i, s, 1usize)
+            }
+        }
+        if op == Narrow || op == Truncate {
+            conversion(o, source_file(self.File, s), i, s, src)
+            return
+        }
+        shift := op == ShiftLeft || op == ShiftRight
+        if shift {
+            ref(o, "  %bad3.", i)
+            ref(o, " = icmp uge i32 %v", s.y)
+            ref(o, ", ", width(src))
+            guard(o, source_file(self.File, s), i, s, 3usize)
+            if width(src) != 32usize {
+                ref(o, "  %amount", i)
+                if width(src) < 32usize { o.push_str(" = trunc ") } else { o.push_str(" = zext ") }
+                value(o, U32, s.y)
+                o.push_str(" to ")
+                type_name(o, src, true)
+                o.push(10u8)
+            }
+        }
+        result_name(o, i)
+        integer_name(o, op, src)
+        o.push(32u8)
+        value(o, src, s.x)
+        if shift {
+            o.push_str(", ")
+            shift_amount(o, i, s)
+        } else { ref(o, ", %v", s.y) }
+        if op == ShiftLeft {
+            // Kern traps if any set bit is lost, including the sign bit.
+            ref(o, "\n  %back", i)
+            o.push_str(" = lshr ")
+            value(o, src, i)
+            o.push_str(", ")
+            shift_amount(o, i, s)
+            ref(o, "\n  %bad1.", i)
+            o.push_str(" = icmp ne ")
+            value(o, src, s.x)
+            ref(o, ", %back", i)
+            guard(o, source_file(self.File, s), i, s, 1usize)
+        }
+        o.push(10u8)
+    }
+}
+
+impl Function {
+    func arithmetic_form(view self, o: edit[str.String], i: usize, s: Step) {
+        ty := self.code.as_view()[s.x].ty
+        if s.z == ShiftLeft || s.z == ShiftRight {
+            shift_form(o, i, s, ty)
+            if s.op == Optional { optional_value(o, i, s, ty) }
+            return
+        }
+        if s.z == Divide || s.z == Rem {
+            division_form(o, i, s, ty)
+            optional_value(o, i, s, ty)
+            return
+        }
+        if s.op == Wrapping {
+            result_name(o, i)
+            if s.z == Add { o.push_str("add ") }
+            if s.z == Sub { o.push_str("sub ") }
+            if s.z == Mul { o.push_str("mul ") }
+            value(o, ty, s.x)
+            ref(o, ", %v", s.y)
+            o.push(10u8)
+            return
+        }
+        ref(o, "  %pair", i)
+        o.push_str(" = call ")
+        pair(o, ty)
+        o.push(32u8)
+        overflow_name(o, s.z, ty)
+        o.push(40u8)
+        value(o, ty, s.x)
+        o.push_str(", ")
+        value(o, ty, s.y)
+        ref(o, ")\n  %num", i)
+        o.push_str(" = extractvalue ")
+        pair(o, ty)
+        ref(o, " %pair", i)
+        ref(o, ", 0\n  %ov", i)
+        o.push_str(" = extractvalue ")
+        pair(o, ty)
+        ref(o, " %pair", i)
+        o.push_str(", 1\n")
+        if s.op == Saturating { saturate(o, i, s, ty) } else { optional_value(o, i, s, ty) }
+    }
+}
+
+// Option.Some is tag zero. The overflow bit is exactly the discriminant.
+func optional_value(o: edit[str.String], i: usize, s: Step, ty: usize) {
+    ref(o, "  %tag", i)
+    ref(o, " = zext i1 %ov", i)
+    ref(o, " to i8\n  %opt", i)
+    o.push_str(" = ")
+    variant_call(o, s.ty, 0usize)
+    type_name(o, ty, true)
+    ref(o, " %num", i)
+    o.push_str(")\n")
+    result_name(o, i)
+    ref(o, "insertvalue %t", s.ty)
+    ref(o, " %opt", i)
+    ref(o, ", i8 %tag", i)
+    o.push_str(", 0\n")
+}
+
+func sign_bit(ty: usize) -> u64 { return 1u64 << u32(width(ty) - 1usize) }
+
+func Conversion(src: usize, dst: usize, truncate_bits: bool) -> usize {
+    if width(src) < width(dst) && (unsigned(src) || !unsigned(dst)) { return Widen }
+    if truncate_bits { return Truncate }
+    return Narrow
+}
+
+func conversion(o: edit[str.String], file: usize, i: usize, s: Step, src: usize) {
+    from := width(src)
+    to := width(s.ty)
+    if s.op == Narrow {
+        if !unsigned(src) && !unsigned(s.ty) && to < from {
+            ref(o, "  %low", i)
+            o.push_str(" = icmp slt ")
+            value(o, src, s.x)
+            o.push_str(", -")
+            o.push_u64(sign_bit(s.ty))
+            ref(o, "\n  %high", i)
+            o.push_str(" = icmp sgt ")
+            value(o, src, s.x)
+            o.push_str(", ")
+            o.push_u64(sign_bit(s.ty) - 1u64)
+            ref(o, "\n  %bad4.", i)
+            ref(o, " = or i1 %low", i)
+            ref(o, ", %high", i)
+        } else if !unsigned(src) && unsigned(s.ty) && to >= from {
+            ref(o, "  %bad4.", i)
+            o.push_str(" = icmp slt ")
+            value(o, src, s.x)
+            o.push_str(", 0")
+        } else {
+            // Unsigned comparison also catches negative inputs when
+            // narrowing a signed number into an unsigned destination.
+            limit := sign_bit(s.ty) - 1u64
+            if unsigned(s.ty) { limit = limit + sign_bit(s.ty) }
+            ref(o, "  %bad4.", i)
+            o.push_str(" = icmp ugt ")
+            value(o, src, s.x)
+            o.push_str(", ")
+            o.push_u64(limit)
+        }
+        guard(o, file, i, s, 4usize)
+    }
+    result_name(o, i)
+    if from == to {
+        o.push_str("add ")
+        value(o, src, s.x)
+        o.push_str(", 0\n")
+    } else {
+        if from > to { o.push_str("trunc ") } else { o.push_str("sext ") }
+        value(o, src, s.x)
+        o.push_str(" to ")
+        type_name(o, s.ty, true)
+        o.push(10u8)
+    }
+}

@@ -30,7 +30,7 @@ Where code disagrees with them, the code is wrong.
 | [ADR-010](decisions/ADR-010-function-pointers-and-closures.md) | Function pointers and non-escaping closures; no escaping closures |
 | [ADR-011](decisions/ADR-011-freestanding-runtime-facilities.md) | Mandatory freestanding runtime facilities |
 | [ADR-012](decisions/ADR-012-trap-handler-obligation.md) | Trap handler as a documented trusted-boundary obligation |
-| [ADR-013](decisions/ADR-013-self-hosting.md) | Self-hosting deferred; compiler stays in Go through v1.0 |
+| [ADR-013](decisions/ADR-013-self-hosting.md) | [Self-hosting bootstrap](../selfhost/PLAN.md) underway, Go remains the reference compiler |
 | [ADR-014](decisions/ADR-014-release-handle-width.md) | Release handles keep their generation (`PoolId` is 8 bytes) |
 | [ADR-015](decisions/ADR-015-freestanding-trap-containment.md) | Containing a trap to one task in freestanding mode |
 | [ADR-016](decisions/ADR-016-two-phase-edit-arguments.md) | Two-phase `edit` arguments |
@@ -46,11 +46,15 @@ Where code disagrees with them, the code is wrong.
 - [`bounds-checks.md`](bounds-checks.md) — bounds-check proof rules and how to write provably check-free indexing
 - [`cost-gate.md`](cost-gate.md) — `show-reach` and `kern gate` cost budgets
 - [`editors.md`](editors.md) — LSP setup for Neovim, Helix, and Emacs
+- [`generators.md`](generators.md) — constrained vectors, optional values and Unicode records
+- [`stateful-testing.md`](stateful-testing.md) — operation sequences and reference models
+- [Coverage-guided testing](dev.md#coverage-guided-testing) — fuzzing, regression capture and replay
+- [`dev.md`](dev.md) — incremental checks, testing on save, [property tests](dev.md#property-tests), native rebuilds and the agent protocol
 - [`unsafe-audit.md`](unsafe-audit.md) — inventory and invariants of every `unsafe` block in the standard library
 - [`security-review.md`](security-review.md) — compiler and runtime security review
 - [`releasing.md`](releasing.md) — release checklist and packaging process
 - [`tools/agent-api/schema.md`](../tools/agent-api/schema.md) — machine API JSON request/response contract
-- [`examples/README.md`](../examples/README.md) — catalog of all 26 example programs
+- [`examples/README.md`](../examples/README.md) — catalog of all 28 example programs
 
 ## Research, workloads, and benchmarks
 
@@ -59,6 +63,7 @@ Where code disagrees with them, the code is wrong.
 - [`workloads/`](workloads/) — specifications for the thirteen benchmark workloads
 - [`bench/PROTOCOL.md`](../bench/PROTOCOL.md) & [`bench/REPORT.md`](../bench/REPORT.md) — execution benchmark methodology and latest 7-language run (C, C++20, Rust, Go, kern, Blood, Rattle)
 - [`bench/COMPILE_SPEED.md`](../bench/COMPILE_SPEED.md) — synthetic compile-speed stress benchmark (`bench/compile_stress`) across check, debug, and release builds
+- [`reports/dev.md`](reports/dev.md) — incremental checks, interpreter tests and native rebuilds after real edits
 - [`bench/rattle/README.md`](../bench/rattle/README.md) — running the Rattle benchmark rows on `linux/amd64`
 
 ## Historical engineering records

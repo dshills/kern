@@ -1,0 +1,40 @@
+module front
+import "syntax"
+import "std/str"
+
+func test_tree_ownership() {
+    src := Vec[u8].new()
+    src.extend("module app\nimport \"std/str\"\nconst π: u64 = 3u64\nfunc f() {}\n")
+    f := syntax.ParseFile(src, false)
+    expect(f.valid())
+    expect(str.equal(f.module_name(), "app"))
+    expect(f.child_count(f.imports()) == 1usize)
+    expect(f.child_count(f.declarations()) == 2usize)
+    decl := f.child(f.declarations(), 0usize)
+    expect(f.kind(decl) == syntax.N_CONST)
+    expect(str.equal(f.spelling(decl), "π"))
+    expect(f.start(decl) == 28usize)
+    expect(f.end(decl) == 48usize)
+}
+
+func test_bad_lexeme() {
+    input := Vec[u8].new()
+    input.extend("module a\n$\n")
+    f := syntax.ParseFile(input, false)
+    expect(!f.valid())
+    text := str.String.new()
+    f.diagnostics(text)
+    expect(str.equal(text.as_view(), "9:10 unexpected character \"$\"\n"))
+}
+
+func test_error_then_good() {
+    a := Vec[u8].new()
+    a.extend("module a\nfunc f()\n")
+    bad := syntax.ParseFile(a, false)
+    expect(!bad.valid())
+    b := Vec[u8].new()
+    b.extend("module b\nfunc f()\n")
+    good := syntax.ParseFile(b, true)
+    expect(good.valid())
+    expect(str.equal(good.module_name(), "b"))
+}

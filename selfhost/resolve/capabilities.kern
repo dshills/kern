@@ -1,0 +1,175 @@
+// A capability declaration identifies a requirement across module boundaries.
+// Its local binding is either a hidden parameter or a scoped provider.
+module resolve
+import "std/str"
+import "syntax"
+
+struct CapUse { site: usize; binding: usize; mode: usize }
+
+impl Typing {
+    func remap_cap(edit self, n: usize, binding: usize) {
+        if binding != 0usize { with id := self.ids.at(self.offset + n) { id = binding } }
+    }
+
+    func provider_node(view self, call: CallMode, i: usize) -> usize {
+        return self.symbols.as_view()[self.cap_uses.as_view()[call.provider_start + i].binding].node
+    }
+
+    func dump_caps(view self, f: view[Unit], first: usize, report: edit[str.String]) {
+        i := first
+        while i < self.cap_uses.len() {
+            use := self.cap_uses.as_view()[i]
+            local := self.symbols.as_view()[use.binding]
+            position(f.path.as_view(), f.ast.start(use.site), f.ast.end(use.site), report)
+            report.push_str(" needs ")
+            if use.mode == 2usize { report.push_str("edit ") }
+            if len(f.ast.second(local.node)) != 0usize {
+                report.push_str(f.ast.second(local.node))
+                report.push(46u8)
+            }
+            report.push_str(self.labels.get(local.capability).as_view())
+            report.push_str(" -> ")
+            position(f.path.as_view(), f.ast.start(local.node), f.ast.end(local.node), report)
+            report.push_str(" : ")
+            self.describe(local.ty, report)
+            report.push(10u8)
+            i = i + 1usize
+        }
+    }
+
+    func capability_decl(edit self, f: view[Unit], n: usize, errors: edit[Diagnostics]) {
+        name := f.ast.child(n, 0usize)
+        iface := self.id(name)
+        if self.symbol(name).kind != syntax.N_INTERFACE {
+            f.error(name, "NAME_UNRESOLVED", f.ast.spelling(name), errors)
+            return
+        }
+        id := self.id(n)
+        with cap := self.symbols.at(id) {
+            cap.cap_iface = iface
+            cap.convention = 1usize
+            if f.ast.flagged(n, syntax.F_EDIT) { cap.convention = 2usize }
+        }
+    }
+
+    func first_need(view self, f: view[Unit], n: usize) -> usize {
+        list := f.ast.child(n, 8usize)
+        if f.ast.child_count(list) == 0usize { return 0usize }
+        return self.id(f.ast.child(list, 0usize))
+    }
+
+    // Keep implicit parameters separate from the user-visible type and
+    // argument lists. Each gets a fresh interface-constrained type variable.
+    func record_needs(edit self, f: view[Unit], n: usize) -> usize {
+        list := f.ast.child(n, 8usize)
+        i := f.ast.child_count(list)
+        head := 0usize
+        while i > 0usize {
+            i = i - 1usize
+            ref := f.ast.child(list, i)
+            id := self.id(ref)
+            cap := self.symbols.as_view()[self.symbol(ref).capability]
+            variable := self.intern(PARAM, id, 0usize, 0usize)
+            self.bounds.push(Bound { variable: variable, iface: cap.cap_iface, marker: 0usize, scope: 0usize })
+            with param := self.symbols.at(id) {
+                param.ty = variable
+                param.convention = cap.convention
+                param.next_need = head
+            }
+            self.remember(ref, variable)
+            head = id
+        }
+        return head
+    }
+
+    func provider(view self, capability: usize) -> usize {
+        i := self.providers.len()
+        while i > 0usize {
+            i = i - 1usize
+            id := self.providers.as_view()[i]
+            if self.symbols.as_view()[id].capability == capability { return id }
+        }
+        return 0usize
+    }
+
+    func cap_binding(view self, n: usize) -> usize {
+        sym := self.symbol(n)
+        if sym.kind == syntax.N_CAP { return self.provider(self.id(n)) }
+        if sym.kind == syntax.N_CAPREF || sym.kind == syntax.N_PBIND { return self.id(n) }
+        return 0usize
+    }
+
+    // Calls that require capabilities consume no explicit argument slots.
+    // Search by declaration, never by spelling or by interface alone.
+    func require_caps(edit self, f: view[Unit], site: usize, head: usize, errors: edit[Diagnostics]) {
+        // Keep each call's contiguous range for ownership and lowering.
+        // Node numbers are local to a file, binding IDs are project-wide.
+        start := self.cap_uses.len()
+        p := head
+        while p != 0usize {
+            need := self.symbols.as_view()[p]
+            binding := self.provider(need.capability)
+            if binding == 0usize {
+                msg := str.String.from("missing capability ")
+                msg.push_str(self.labels.get(need.capability).as_view())
+                msg.push_str(". Add it to needs or supply a provider with provide")
+                f.error(site, "CAP_MISSING", msg.as_view(), errors)
+            } else if need.convention == 2usize && self.symbols.as_view()[binding].convention != 2usize {
+                f.error(site, "ACC_PERMISSION_ESCALATION", self.labels.get(need.capability).as_view(), errors)
+            } else {
+                self.cap_uses.push(CapUse { site: site, binding: binding, mode: need.convention })
+            }
+            p = need.next_need
+        }
+        with call := self.call_modes.at(self.offset + site) {
+            call.provider_start = start
+            call.provider_count = self.cap_uses.len() - start
+        }
+    }
+
+    func provide(edit self, f: view[Unit], list: usize, errors: edit[Diagnostics]) {
+        i := 0usize
+        while i < f.ast.child_count(list) {
+            entry := f.ast.child(list, i)
+            ref := f.ast.child(entry, 0usize)
+            value := f.ast.child(entry, 1usize)
+            id := self.id(ref)
+            key := self.symbol(ref).capability
+            cap := self.symbols.as_view()[key]
+            raw := self.expr(f, value, 0usize, errors)
+            actual := self.value(raw)
+            j := 0usize
+            while j < i {
+                prev := f.ast.child(f.ast.child(list, j), 0usize)
+                if self.symbol(prev).capability == key {
+                    f.error(ref, "NAME_DUPLICATE", f.ast.spelling(ref), errors)
+                    break
+                }
+                j = j + 1usize
+            }
+            self.require_bound(f, value, actual, Bound { variable: 0usize, iface: cap.cap_iface, marker: 0usize, scope: 0usize }, errors)
+            mutable := self.place_mutable(f, value)
+            if cap.convention == 2usize && !mutable {
+                f.error(value, "ACC_PERMISSION_ESCALATION", "capability requires an editable provider", errors)
+            }
+            origin := self.storage_root(f, value)
+            with local := self.symbols.at(id) {
+                local.ty = actual
+                local.origin = origin
+                local.source = value
+                local.convention = 1usize
+                if mutable { local.convention = 2usize }
+            }
+            self.remember(ref, actual)
+            i = i + 1usize
+        }
+        // Every initializer sees the outer scope, including qualified names.
+        i = 0usize
+        while i < f.ast.child_count(list) {
+            ref := f.ast.child(f.ast.child(list, i), 0usize)
+            id := self.id(ref)
+            self.providers.push(id)
+            i = i + 1usize
+        }
+    }
+}

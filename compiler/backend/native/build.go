@@ -23,17 +23,35 @@ import (
 	"github.com/dshills/kern/compiler/ir"
 	"github.com/dshills/kern/compiler/lower"
 	"github.com/dshills/kern/compiler/opt"
+	"github.com/dshills/kern/compiler/parser"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/source"
 	"github.com/dshills/kern/runtime/freestanding"
 	"github.com/dshills/kern/runtime/hosted"
 )
 
+// ObjectStats counts application code generation units for one cached build.
+// A restored object still participates in the final link.
+type ObjectStats struct {
+	Units       int  `json:"units"`
+	LLVMHits    int  `json:"llvm_hits,omitempty"`
+	Hits        int  `json:"hits"`
+	PlannedLink bool `json:"planned_link,omitempty"`
+}
+
 // Options selects the build configuration (PLAN.md §0).
 type Options struct {
 	Opt      string // debug | release
 	Triple   string // LLVM target triple; "" is the host
 	EmitLLVM string // when set, the LLVM IR text is also written here
+	// ObjectCache opts into hosted object reuse under a trusted directory.
+	ObjectCache string
+	// DevUnits enables stable partitioning and LLVM reuse for debug edits.
+	DevUnits *llvm.DevUnits
+	// ObjectStats, when supplied, receives reuse counts for this build.
+	ObjectStats *ObjectStats
+	// Tokens optionally reuses lexical work from project discovery.
+	Tokens parser.TokenCache
 	// ExtraSources are C files compiled and linked with the program (FFI
 	// fixtures' counterparts).
 	ExtraSources []string
@@ -150,15 +168,30 @@ func Available() bool {
 // Build compiles srcs to the executable at out. Diagnostics are the user's
 // errors; the error is a toolchain or backend failure.
 func Build(srcs []*source.File, out string, opts Options) ([]diag.Diagnostic, error) {
-	prog := resolve.ResolveFor(srcs, opts.Opt == "release")
-	mod, ds := frontend.Lower(prog, nil, lower.Options{})
-	if len(ds) > 0 {
-		return ds, nil
-	}
-	if err := opt.Run(mod, opt.ExecOptionsFor(opts.Opt)); err != nil {
-		return nil, fmt.Errorf("ir: %v", err)
+	_, mod, ds, err := prepare(srcs, opts, false)
+	if err != nil || len(ds) > 0 {
+		return ds, err
 	}
 	return nil, BuildModule(mod, srcs, out, opts)
+}
+
+// Prepare runs the front end and execution passes used by Build. A debug
+// session can retain the checked declarations and reuse validated bodies
+// on the next edit before calling BuildModule.
+func Prepare(srcs []*source.File, opts Options) (*resolve.Program, *ir.Module, []diag.Diagnostic, error) {
+	return prepare(srcs, opts, opts.Opt == "debug")
+}
+
+func prepare(srcs []*source.File, opts Options, incremental bool) (*resolve.Program, *ir.Module, []diag.Diagnostic, error) {
+	prog := resolve.ResolveWithTokens(srcs, opts.Opt == "release", opts.Tokens)
+	mod, ds := frontend.Lower(prog, check.Entry, lower.Options{Incremental: incremental})
+	if len(ds) > 0 {
+		return nil, nil, ds, nil
+	}
+	if err := opt.Run(mod, opt.ExecOptionsFor(opts.Opt)); err != nil {
+		return nil, nil, nil, fmt.Errorf("ir: %v", err)
+	}
+	return prog, mod, nil, nil
 }
 
 // BuildModule compiles and links an already lowered and optimized module
@@ -167,6 +200,9 @@ func Build(srcs []*source.File, out string, opts Options) ([]diag.Diagnostic, er
 // debug-info sources. A module with test functions builds their selecting
 // entry in place of main's, hosted only.
 func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) error {
+	if opts.ObjectStats != nil {
+		*opts.ObjectStats = ObjectStats{}
+	}
 	if mod.Entry == "" && len(mod.Tests) == 0 {
 		return errors.New("no main function")
 	}
@@ -268,8 +304,24 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 	if opts.EmitLLVM == "" {
 		nCGU = llvm.RecommendedCGUs(mod, opts.Opt == "release")
 	}
-	if nCGU > 1 {
+	if opts.DevUnits != nil && opts.Opt == "debug" && opts.cacheObjects() {
+		nCGU = llvm.DevCGUs(mod)
+	} else {
+		opts.DevUnits = nil
+	}
+	linkArgs := func(inputs []string) []string {
+		return hostedLinkArgs(progLevel, triple, out, inputs, strip, apple, opts)
+	}
+	var plan *linkPlan
+	if nCGU > 1 || opts.cacheObjects() {
+		var prep sync.WaitGroup
+		if opts.DevUnits != nil && triple == HostTriple() && os.Getenv("KERN_NO_RUNTIME_CACHE") == "" {
+			prep.Go(func() {
+				plan = planDevLink(clang, hostedLinker(triple, opts, nCGU), dir, out, linkArgs)
+			})
+		}
 		objs, err := emitAndCompileUnitsParallel(clang, dir, mod, lo, nCGU, progLevel, triple, strip, apple, opts)
+		prep.Wait()
 		if err != nil {
 			<-rtCh
 			return err
@@ -297,14 +349,43 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 
 	rt := <-rtCh
 	if rt == "" {
+		plan = nil // Clang must compile the runtime source as part of the link.
 		rt = filepath.Join(dir, "kern_rt.c")
 		if err := os.WriteFile(rt, []byte(hosted.Source), 0o644); err != nil {
 			return err
 		}
 	}
+	inputs := append(linkInputs, rt)
+	if plan != nil && plan.run(inputs) {
+		if opts.ObjectStats != nil {
+			opts.ObjectStats.PlannedLink = true
+		}
+		return nil
+	}
+	args := linkArgs(inputs)
+	// Try a fast linker for multi-object links and dev debug builds,
+	// falling back to Clang's default if it cannot handle the job.
+	if linker := hostedLinker(triple, opts, len(linkInputs)); linker != "" {
+		if exec.Command(clang, append(args, "--ld-path="+linker)...).Run() == nil {
+			return nil
+		}
+	}
+	cmd := exec.Command(clang, args...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := stderr.String()
+		if len(msg) > 4096 {
+			msg = msg[:4096]
+		}
+		return fmt.Errorf("clang failed: %v: %s", err, msg)
+	}
+	return nil
+}
+
+func hostedLinkArgs(progLevel, triple, out string, inputs []string, strip, apple bool, opts Options) []string {
 	args := []string{progLevel, "-Wno-override-module", "-ffp-model=strict", "-fno-omit-frame-pointer", "-o", out}
-	args = append(args, linkInputs...)
-	args = append(args, rt)
+	args = append(args, inputs...)
 	switch {
 	case strip && apple:
 		args = append(args, "-Wl,-dead_strip")
@@ -331,17 +412,22 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 	if triple != HostTriple() {
 		args = append(args, "-target", triple)
 	}
-	cmd := exec.Command(clang, args...)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := stderr.String()
-		if len(msg) > 4096 {
-			msg = msg[:4096]
-		}
-		return fmt.Errorf("clang failed: %v: %s", err, msg)
+	return args
+}
+
+// Outside debug sessions keep single-unit layout unchanged. Switching
+// linkers slowed the lock-free queue benchmark on x86-64 Linux.
+func hostedLinker(triple string, opts Options, units int) string {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || (units < 2 && opts.DevUnits == nil) || triple != HostTriple() ||
+		opts.TSan || opts.Sanitize || opts.Debug || len(opts.ExtraSources) != 0 {
+		return ""
 	}
-	return nil
+	for _, name := range []string{"ld.lld", "ld.gold"} {
+		if path, err := exec.LookPath(name); err == nil {
+			return path
+		}
+	}
+	return ""
 }
 
 // emitAndCompileUnitsParallel emits each CGU's LLVM IR in parallel and
@@ -365,11 +451,44 @@ func emitAndCompileUnitsParallel(clang, dir string, mod *ir.Module, lo llvm.Opti
 		baseArgs = append(baseArgs, "-target", triple)
 	}
 
+	// Ask the driver about its effective flags while the units emit.
+	var cache unitCache
+	var ready sync.WaitGroup
+	if opts.cacheObjects() {
+		ready.Add(1)
+		go func() {
+			defer ready.Done()
+			cache = newUnitCache(opts.ObjectCache, clang, baseArgs)
+		}()
+	}
 	var mu sync.Mutex
 	var objs []string
-	errs := llvm.EmitUnitsEach(mod, lo, nCGU, func(idx, total int, text string) error {
+	emit := llvm.EmitUnitsEach
+	if opts.DevUnits != nil {
+		emit = opts.DevUnits.EmitEach
+	}
+	errs := emit(mod, lo, nCGU, func(idx, total int, text string) error {
 		ll := filepath.Join(dir, fmt.Sprintf("cgu_%d.ll", idx))
 		obj := filepath.Join(dir, fmt.Sprintf("cgu_%d.o", idx))
+		mu.Lock()
+		if objs == nil {
+			objs = make([]string, total)
+			if opts.ObjectStats != nil {
+				opts.ObjectStats.Units = total
+			}
+		}
+		objs[idx] = obj
+		mu.Unlock()
+		ready.Wait()
+		entry := cache.entry(text)
+		if entry.restore(obj) {
+			if opts.ObjectStats != nil {
+				mu.Lock()
+				opts.ObjectStats.Hits++
+				mu.Unlock()
+			}
+			return nil
+		}
 		if err := os.WriteFile(ll, []byte(text), 0o644); err != nil {
 			return err
 		}
@@ -386,16 +505,15 @@ func emitAndCompileUnitsParallel(clang, dir string, mod *ir.Module, lo llvm.Opti
 			}
 			return fmt.Errorf("clang failed on unit %d: %v: %s", idx, err, msg)
 		}
-		mu.Lock()
-		if objs == nil {
-			objs = make([]string, total)
-		}
-		objs[idx] = obj
-		mu.Unlock()
+		entry.save(obj)
 		return nil
 	})
+	ready.Wait()
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("backend: %v", errs[0])
+	}
+	if opts.DevUnits != nil && opts.ObjectStats != nil {
+		opts.ObjectStats.LLVMHits = opts.DevUnits.Hits()
 	}
 	return objs, nil
 }

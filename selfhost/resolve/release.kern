@@ -1,0 +1,58 @@
+module resolve
+import "ir"
+import "syntax"
+import "std/str"
+
+// Resolve once in the accessor's defining module, including forward
+// references and private helpers. A method wins over a free function.
+struct ReleaseTarget { accessor: usize; scope: usize; method: bool }
+
+impl Typing {
+    func resolve_releases(edit self, f: view[Unit], idx: view[Index], list: usize, owner: usize, errors: edit[Diagnostics]) {
+        for i in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            if f.ast.kind(n) == syntax.N_IMPL {
+                recv := self.fact(n)
+                self.resolve_releases(f, idx, f.ast.child(n, 3usize), recv, errors)
+                continue
+            }
+            if f.ast.kind(n) != syntax.N_FUNC || len(f.ast.second(n)) == 0usize { continue }
+            target := ReleaseTarget { accessor: self.offset + n, scope: 0usize, method: false }
+            if owner != 0usize {
+                member := self.member_index(self.owner_key(owner), f.ast.second(n), syntax.N_FUNC)
+                if member != self.members.len() {
+                    target.scope = self.members.get(member).scope
+                    target.method = true
+                }
+            }
+            if target.scope == 0usize {
+                id := idx.global(f.mid, f.ast.second(n))
+                if id == 0usize || idx.decls.as_view()[id - 1usize].kind != syntax.N_FUNC {
+                    f.error(n, "NAME_UNRESOLVED", "unknown release function", errors)
+                    return
+                }
+                site := idx.decls.as_view()[id - 1usize].at
+                target.scope = self.offsets.as_view()[site.file] + site.node
+            }
+            self.releases.push(target)
+        }
+    }
+
+    func defer_release(view self, f: view[Unit], n: usize, callee: Instance, first: usize, count: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) {
+        for j in 0usize..self.releases.len() {
+            target := self.releases.as_view()[j]
+            if target.accessor != callee.scope { continue }
+            def := ctx.templates.as_view()[target.scope]
+            if count == 0usize || def.node == 0usize || def.vars != 0usize {
+                f.error(n, "IR_UNSUPPORTED", "release requires a borrowed input and a concrete cleanup function", errors)
+                return
+            }
+            receiver := fn.Args.as_view()[first]
+            owner := 0usize
+            if target.method { owner = callee.owner }
+            cleanup := ctx.request(f, n, target.scope, owner, 0usize, errors)
+            fn.defer_access(ctx.layouts, receiver, cleanup, ir_span(f, n))
+            return
+        }
+    }
+}

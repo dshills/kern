@@ -19,6 +19,14 @@ func Check(prog *resolve.Program) []diag.Diagnostic {
 	return CheckModules(prog, nil)
 }
 
+// CheckFunction checks ownership for a single body resolved by ResolveBody.
+func CheckFunction(prog *resolve.Program, file string, fn *ast.FuncDecl) []diag.Diagnostic {
+	c := &checker{prog: prog, info: prog.Info}
+	c.checkFunc(file, prog.Info.Funcs[fn], fn.Body, false)
+	diag.Sort(c.diags)
+	return dedupe(c.diags)
+}
+
 // CheckModules checks the declarations of the modules keep selects (every
 // module when keep is nil) of a resolved program: their diagnostics are
 // exactly those Check reports in their files, since a module's checking
@@ -114,12 +122,11 @@ func CheckModules(prog *resolve.Program, keep func(module string) bool) []diag.D
 			workers = len(jobs)
 		}
 		type workerRes struct {
-			diags         []diag.Diagnostic
-			drops         map[any][]*resolve.Symbol
-			assignDrop    map[*ast.Assign]bool
-			twoPhase      map[resolve.TwoPhaseArg]bool
-			outFieldDrops map[any]map[*resolve.Symbol][]string
-			ownedSubject  map[any]bool
+			diags        []diag.Diagnostic
+			drops        map[any][]*resolve.Symbol
+			assignDrop   map[*ast.Assign]bool
+			twoPhase     map[resolve.TwoPhaseArg]bool
+			ownedSubject map[any]bool
 		}
 		results := make([]workerRes, workers)
 		var nextIdx atomic.Int64
@@ -134,7 +141,6 @@ func CheckModules(prog *resolve.Program, keep func(module string) bool) []diag.D
 				localInfo.Drops = map[any][]*resolve.Symbol{}
 				localInfo.AssignDrop = map[*ast.Assign]bool{}
 				localInfo.TwoPhase = map[resolve.TwoPhaseArg]bool{}
-				localInfo.OutFieldDrops = map[any]map[*resolve.Symbol][]string{}
 				localInfo.OwnedSubject = map[any]bool{}
 				wc := &checker{prog: prog, info: &localInfo}
 				for {
@@ -150,12 +156,11 @@ func CheckModules(prog *resolve.Program, keep func(module string) bool) []diag.D
 					}
 				}
 				results[w] = workerRes{
-					diags:         wc.diags,
-					drops:         localInfo.Drops,
-					assignDrop:    localInfo.AssignDrop,
-					twoPhase:      localInfo.TwoPhase,
-					outFieldDrops: localInfo.OutFieldDrops,
-					ownedSubject:  localInfo.OwnedSubject,
+					diags:        wc.diags,
+					drops:        localInfo.Drops,
+					assignDrop:   localInfo.AssignDrop,
+					twoPhase:     localInfo.TwoPhase,
+					ownedSubject: localInfo.OwnedSubject,
 				}
 			}(w)
 		}
@@ -170,9 +175,6 @@ func CheckModules(prog *resolve.Program, keep func(module string) bool) []diag.D
 			}
 			for k, v := range r.twoPhase {
 				prog.Info.TwoPhase[k] = v
-			}
-			for k, v := range r.outFieldDrops {
-				prog.Info.OutFieldDrops[k] = v
 			}
 			for k, v := range r.ownedSubject {
 				prog.Info.OwnedSubject[k] = v
@@ -298,40 +300,6 @@ func (f *fn) exitSyms(st *flow, stop int) []*resolve.Symbol {
 			sym := s.owned[j]
 			if vs, ok := st.vars[sym]; ok && vs.st == stInit {
 				out = append(out, sym)
-			}
-		}
-	}
-	return out
-}
-
-// outFieldDrops lists the initialized fields of partially initialized out
-// storage, for an error-path exit.
-func (f *fn) outFieldDrops(st *flow) map[*resolve.Symbol][]string {
-	var out map[*resolve.Symbol][]string
-	for _, o := range f.outParams {
-		vs, ok := st.vars[o]
-		if !ok {
-			continue
-		}
-		if vs.st == stInit {
-			if out == nil {
-				out = map[*resolve.Symbol][]string{}
-			}
-			out[o] = []string{"*"} // the whole value, by the ordinary rule
-			continue
-		}
-		if vs.st != stPartial {
-			continue
-		}
-		if out == nil {
-			out = map[*resolve.Symbol][]string{}
-		}
-		// reverse initialization order is approximated by reverse declaration order
-		if n, ok := o.Type.(*resolve.Named); ok {
-			for i := len(n.Decl.Fields) - 1; i >= 0; i-- {
-				if vs.fields[n.Decl.Fields[i].Name] {
-					out[o] = append(out[o], n.Decl.Fields[i].Name)
-				}
 			}
 		}
 	}

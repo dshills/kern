@@ -1,0 +1,228 @@
+module resolve
+import "ir"
+import "syntax"
+import "std/str"
+
+func binary_op(op: view[]u8) -> usize {
+    if str.equal(op, "&") { return ir.BitAnd }
+    if str.equal(op, "|") { return ir.BitOr }
+    if str.equal(op, "^") { return ir.BitXor }
+    if str.equal(op, ">>") { return ir.ShiftRight }
+    if str.equal(op, "<<") { return ir.ShiftLeft }
+    if str.equal(op, "/") { return ir.Divide }
+    if str.equal(op, "%") { return ir.Rem }
+    if str.equal(op, "+") { return ir.Add }
+    if str.equal(op, "-") { return ir.Sub }
+    if str.equal(op, "*") { return ir.Mul }
+    if str.equal(op, "==") { return ir.Eq }
+    if str.equal(op, "!=") { return ir.Ne }
+    if str.equal(op, "<") { return ir.Lt }
+    if str.equal(op, "<=") { return ir.Le }
+    if str.equal(op, ">") { return ir.Gt }
+    if str.equal(op, ">=") { return ir.Ge }
+    return 0usize
+}
+
+impl Typing {
+    func lower_expr(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        if errors.len() != 0usize { return 0usize }
+        k := f.ast.kind(n)
+        a := f.ast.child(n, 0usize)
+        b := f.ast.child(n, 1usize)
+        at := ir_span(f, n)
+        actual := self.concrete(n, ctx)
+        if k == syntax.N_CLOSURE { return self.make_closure(f, n, actual, ctx, fn, errors) }
+        if k == syntax.N_TRY { return self.lower_try(f, n, ctx, fn, errors) }
+        if k == syntax.N_UNITLIT {
+            unit := self.lower_type(f, n, UNIT, ctx, errors)
+            return fn.emit(ir.Op(ir.Zero, unit, 0usize, 0usize, 0usize, at))
+        }
+        if self.call_modes.as_view()[self.offset + n].variant {
+            return self.lower_variant(f, n, actual, ctx, fn, errors)
+        }
+        if k == syntax.N_PAREN { return self.lower_expr(f, a, ctx, fn, errors) }
+        if self.shape(actual).tag == FUNCTION && (k == syntax.N_IDENT || k == syntax.N_FIELDX || k == syntax.N_INDEX) {
+            target := self.target(f, n, ctx, errors)
+            if target != 0usize {
+                ty := self.lower_type(f, n, actual, ctx, errors)
+                return fn.emit(ir.Op(ir.FunctionRef, ty, target - 1usize, 0usize, 0usize, at))
+            }
+        }
+        if k == syntax.N_COPY {
+            ty := self.lower_type(f, n, self.value(actual), ctx, errors)
+            // Attribute an aggregate load to the explicit copy, keeping
+            // checks on any projected operand at their own source spans.
+            aggregate := ty >= ir.Aggregate && self.shape(self.value(actual)).tag != SLICE
+            if ir.Owns(ctx.layouts, ty) || (aggregate && self.is_place(f, a)) {
+                mark := fn.Slots.len()
+                src := self.lower_place(f, a, ctx, fn, errors)
+                duplicate := self.copy_place(f, n, self.value(actual), ty, src, ctx, fn, errors)
+                fn.cleanup(ctx.layouts, mark, at)
+                return duplicate
+            }
+            return self.lower_expr(f, a, ctx, fn, errors)
+        }
+        if k == syntax.N_DROP {
+            slot := fn.find(self.id(n))
+            if slot == fn.Slots.len() {
+                f.error(n, "IR_UNSUPPORTED", "expected a local owner", errors)
+                return 0usize
+            }
+            if fn.Slots.as_view()[slot].Output {
+                fn.drop_output(ctx.layouts, slot, at)
+            } else { fn.destroy(ctx.layouts, slot, at) }
+            return 0usize
+        }
+        if self.shape(self.value(actual)).tag == SLICE { return self.lower_place(f, n, ctx, fn, errors) }
+        if k == syntax.N_CALL && self.shape(actual).tag == TUPLE { return self.lower_call(f, n, ctx, fn, errors) }
+        if k == syntax.N_CALL && self.access_result(actual) {
+            ty := self.lower_type(f, n, self.value(actual), ctx, errors)
+            if ir.Owns(ctx.layouts, ty) {
+                f.error(n, "IR_UNSUPPORTED", "cannot copy a borrowed owner", errors)
+                return 0usize
+            }
+            mark := fn.Slots.len()
+            ptr := self.lower_place(f, n, ctx, fn, errors)
+            value := fn.emit(ir.Op(ir.Read, ty, ptr, 0usize, 0usize, at))
+            fn.cleanup(ctx.layouts, mark, at)
+            return value
+        }
+        if k == syntax.N_CALL {
+            result := self.lower_call(f, n, ctx, fn, errors)
+            // Calls returning () have no ABI result. A binding or an
+            // aggregate initializer still needs the zero-sized Kern value.
+            if actual == UNIT && errors.len() == 0usize && !fn.closed() {
+                unit := self.lower_type(f, n, UNIT, ctx, errors)
+                return fn.emit(ir.Op(ir.Zero, unit, 0usize, 0usize, 0usize, at))
+            }
+            return result
+        }
+        ty := self.lower_type(f, n, self.value(actual), ctx, errors)
+        if ty == ir.Void { return 0usize }
+        if (k == syntax.N_IDENT || k == syntax.N_FIELDX) && (self.symbol(n).kind == syntax.N_CONST || self.symbol(n).kind == syntax.N_GLOBAL) {
+            v := ctx.constants.as_view()[self.id(n)]
+            if v.table == 0usize { return ctx.constant_value(f, n, fn, ty, v, errors) }
+            ptr := fn.emit(ir.Op(ir.TableAddr, ty, v.table - 1usize, 0usize, 0usize, at))
+            return fn.emit(ir.Op(ir.Read, ty, ptr, 0usize, 0usize, at))
+        }
+        if ir.Floating(ty) && (k == syntax.N_FLOAT || k == syntax.N_INT) {
+            text := decimal_text(f, n)
+            slot := fn.Strings.len()
+            fn.Strings.push(text)
+            return fn.emit(ir.Op(ir.Decimal, ty, slot, 0usize, 0usize, at))
+        }
+        if k == syntax.N_INT { return fn.literal(ty, f.ast.number(n), f.ast.flagged(n, syntax.F_VIEW), at) }
+        if k == syntax.N_BOOL {
+            bits := 0u64
+            if f.ast.flagged(n, syntax.F_VIEW) { bits = 1u64 }
+            return fn.literal(ty, bits, false, at)
+        }
+        if k == syntax.N_STRUCTLIT || k == syntax.N_ARRAYLIT { return self.construct(f, n, ty, ctx, fn, errors) }
+        if k == syntax.N_REPLACE || k == syntax.N_TAKE {
+            replacement := 0usize
+            if k == syntax.N_TAKE {
+                // The default of a zeroable Option is tag zero (Some).
+                // An owning or function-bearing Option instead needs None.
+                elem := self.value(actual)
+                base := self.shape(elem)
+                if !ir.Owns(ctx.layouts, ty) && self.has_marker(elem, NO_FUNCTION) {
+                    replacement = fn.emit(ir.Op(ir.Zero, ty, 0usize, 0usize, 0usize, at))
+                } else if self.is_vec(elem) {
+                    if ctx.source_effects {
+                        member := self.member_index(base.key, "new", syntax.N_FUNC)
+                        if member == self.members.len() { f.error(n, "IR_UNSUPPORTED", "missing Vec.new", errors); return 0usize }
+                        target := ctx.request(f, n, self.members.get(member).scope, elem, 0usize, errors)
+                        replacement = fn.emit(ir.Op(ir.Call, ty, target, fn.Args.len(), 0usize, at))
+                    } else { replacement = fn.emit(ir.Op(ir.VecNew, ty, 0usize, 0usize, 0usize, at)) }
+                } else if base.tag == NAMED && self.symbols.as_view()[base.key].prelude && self.labels.get(base.key).equals("Option") {
+                    replacement = fn.emit(ir.Op(ir.Variant, ty, fn.Args.len(), 0usize, 1usize, at))
+                } else {
+                    f.error(n, "IR_UNSUPPORTED", "take requires a declared default", errors)
+                    return 0usize
+                }
+            } else {
+                replacement = self.lower_expr(f, b, ctx, fn, errors)
+            }
+            mark := fn.Slots.len()
+            ptr := self.lower_place(f, a, ctx, fn, errors)
+            prior := fn.emit(ir.Op(ir.Exchange, ty, ptr, replacement, 0usize, at))
+            fn.cleanup(ctx.layouts, mark, at)
+            return prior
+        }
+        if k == syntax.N_IDENT || k == syntax.N_MOVE {
+            slot := fn.find(self.id(n))
+            if slot < fn.Slots.len() {
+                if ir.Owns(ctx.layouts, ty) {
+                    fn.live(slot, false)
+                    return fn.emit(ir.Op(ir.Move, ty, slot, 0usize, 0usize, at))
+                }
+                return fn.emit(ir.Op(ir.Load, ty, slot, 0usize, 0usize, at))
+            }
+        }
+        if (k == syntax.N_IDENT || k == syntax.N_FIELDX || k == syntax.N_INDEX) && !ir.Owns(ctx.layouts, ty) {
+            mark := fn.Slots.len()
+            ptr := self.lower_place(f, n, ctx, fn, errors)
+            v := fn.emit(ir.Op(ir.Read, ty, ptr, 0usize, 0usize, at))
+            fn.cleanup(ctx.layouts, mark, at)
+            return v
+        }
+        if k == syntax.N_CONV {
+            if !f.ast.flagged(n, syntax.F_VIEW) { fn.SourceEffects = fn.SourceEffects | ir.MayConvert }
+            raw := self.concrete(a, ctx)
+            source := self.value(raw)
+            if integer(self.value(actual)) && (source == F32 || source == F64) {
+                v := self.lower_expr(f, a, ctx, fn, errors)
+                return fn.emit(ir.Op(ir.FromFloat, ty, v, 0usize, 0usize, at))
+            }
+            if ir.Floating(ty) && numeric(source) {
+                v := self.lower_expr(f, a, ctx, fn, errors)
+                if source == self.value(actual) { return v }
+                return fn.emit(ir.Op(ir.ToFloat, ty, v, 0usize, 0usize, at))
+            }
+            if integer(source) && integer(self.value(actual)) {
+                src := self.lower_type(f, a, source, ctx, errors)
+                v := self.lower_expr(f, a, ctx, fn, errors)
+                if src == ty { return v }
+                op := ir.Conversion(src, ty, f.ast.flagged(n, syntax.F_VIEW))
+                return fn.emit(ir.Op(op, ty, v, 0usize, 0usize, at))
+            }
+        }
+        if k == syntax.N_UNARY && ir.Floating(ty) {
+            v := self.lower_expr(f, a, ctx, fn, errors)
+            return fn.emit(ir.Op(ir.FloatNeg, ty, v, 0usize, 0usize, at))
+        }
+        if k == syntax.N_UNARY {
+            zero_id := fn.literal(ty, 0u64, false, at)
+            x := self.lower_expr(f, a, ctx, fn, errors)
+            op := ir.Sub
+            if ty == ir.Bool { op = ir.Eq }
+            return fn.emit(ir.Op(op, ty, zero_id, x, 0usize, at))
+        }
+        if k == syntax.N_BINARY {
+            lhs := self.lower_expr(f, a, ctx, fn, errors)
+            and_op := str.equal(f.ast.spelling(n), "&&")
+            if and_op || str.equal(f.ast.spelling(n), "||") {
+                // The skipped edge retains the left value. Only evaluate
+                // the right operand on the other edge, including its traps.
+                slot := fn.slot(0usize, ir.Bool)
+                fn.effect(ir.Store, slot, lhs, 0usize, at)
+                rhs := fn.label()
+                done := fn.label()
+                if and_op { fn.effect(ir.Branch, lhs, rhs, done, at) } else { fn.effect(ir.Branch, lhs, done, rhs, at) }
+                fn.start(rhs, at)
+                value := self.lower_expr(f, b, ctx, fn, errors)
+                fn.effect(ir.Store, slot, value, 0usize, at)
+                fn.effect(ir.Jump, done, 0usize, 0usize, at)
+                fn.start(done, at)
+                return fn.emit(ir.Op(ir.Load, ir.Bool, slot, 0usize, 0usize, at))
+            }
+            op := binary_op(f.ast.spelling(n))
+            if op != 0usize && !(self.concrete(a, ctx) == BOOL && op > ir.Ne) {
+                rhs := self.lower_expr(f, b, ctx, fn, errors)
+                return fn.emit(ir.Op(op, ty, lhs, rhs, 0usize, at))
+            }
+        }
+        f.error(n, "IR_UNSUPPORTED", "unsupported expression or operator", errors)
+        return 0usize
+    }
+}

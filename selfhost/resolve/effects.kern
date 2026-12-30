@@ -1,0 +1,188 @@
+// Report the validated module before execution-only loop transformations.
+// Keep the inspection command usable on a library without an entry point.
+module resolve
+import "ir"
+import "syntax"
+import "std/io"
+import "std/json"
+import "std/process"
+import "std/str"
+
+func host_target() -> Result[str.String, io.IoErr] {
+    cmd := process.Command.new("/usr/bin/uname")
+    cmd.arg("-sm")
+    result := cmd.output("")?
+    if !result.status.success() { return Err(io.err_of(5i32)) }
+    target := str.String.new()
+    bounds := str.trim(result.stdout.as_view())
+    with host := result.stdout.as_view()[bounds.lo:bounds.hi] {
+        if str.ends_with(host, " arm64") || str.ends_with(host, " aarch64") {
+            target.push_str("aarch64")
+        } else if str.ends_with(host, " x86_64") {
+            target.push_str("x86_64")
+        } else { return Err(io.err_of(22i32)) }
+        if str.starts_with(host, "Darwin ") {
+            target.push_str("-apple-macosx")
+        } else if str.starts_with(host, "Linux ") {
+            target.push_str("-unknown-linux-gnu")
+        } else { return Err(io.err_of(22i32)) }
+    }
+    return Ok(target)
+}
+
+func effect_flag(o: edit[str.String], bits: usize, mask: usize) {
+    if (bits & mask) == 0usize { o.push_str("false") } else { o.push_str("true") }
+}
+
+func effect_rows(g: view[Graph], ctx: view[Lowering], program: edit[ir.Program], o: edit[str.String]) {
+    roots := Vec[bool].new()
+    hidden := Vec[bool].new()
+    for item in ctx.work.as_view() {
+        def := ctx.templates.as_view()[item.scope]
+        kind := g.files.get(def.file).ast.kind(def.node)
+        // Copy loops and constant initializers are compiler-generated.
+        // Their effects reach callers, but they have no declaration.
+        synthetic := kind == syntax.N_COPY || kind == syntax.N_CONST
+        hidden.push(synthetic)
+        roots.push(!synthetic && item.parent == 0usize && g.files.get(def.file).mid == g.files.get(1usize).mid)
+    }
+    program.name_closures()
+    summaries := program.effect_summaries(roots)
+    ids := Vec[usize].new()
+    for i in 0usize..program.Funcs.len() {
+        with fn := program.Funcs.get(i) {
+            if fn.Omitted || fn.Imported || hidden.as_view()[i] || !roots.as_view()[i] { continue }
+        }
+        ids.push(i)
+        j := ids.len() - 1usize
+        while j > 0usize {
+            prev := ids.as_view()[j - 1usize]
+            if !bytes_before(program.Funcs.get(i).symbol_name(), program.Funcs.get(prev).symbol_name()) { break }
+            swap_at(ids.as_edit(), j - 1usize, j)
+            j = j - 1usize
+        }
+    }
+    kinds := trap_kinds()
+    for i in 0usize..ids.len() {
+        id := ids.as_view()[i]
+        bits := summaries.as_view()[id]
+        if i != 0usize { o.push(44u8) }
+        o.push_str("{\"name\":")
+        json.write_string(program.Funcs.get(id).symbol_name(), o)
+        o.push_str(",\"allocates\":")
+        effect_flag(o, bits, ir.MayAllocate)
+        o.push_str(",\"traps\":")
+        effect_flag(o, bits, ir.ListedTraps())
+        o.push_str(",\"spawns\":")
+        effect_flag(o, bits, ir.MaySpawn)
+        o.push_str(",\"unsafe\":")
+        effect_flag(o, bits, ir.UsesUnsafe)
+        o.push_str(",\"label\":\"")
+        if (bits & ir.UnknownCall) != 0usize { o.push_str("unknown") } else if (bits & ir.Foreign) != 0usize { o.push_str("assumed-unsafe") } else { o.push_str("proven") }
+        o.push_str("\",\"trap_kinds\":[")
+        first := true
+        for kind in 0usize..13usize {
+            if (bits & ir.ListedTraps() & (1usize << u32(kind))) == 0usize { continue }
+            if !first { o.push(44u8) }
+            first = false
+            name := trap_name(kind + 1usize, kinds.as_view())
+            json.write_string(name.as_view(), o)
+        }
+        o.push_str("]}")
+    }
+}
+
+func report_effects(cfg: view[Driver], rows: view[]u8) -> Result[i32, io.IoErr] {
+    target := str.String.from(cfg.target.as_view())
+    if target.len() == 0usize { target = host_target()? }
+    o := envelope(true)
+    o.push_str("{\"target\":")
+    json.write_string(target.as_view(), o)
+    o.push_str(",\"functions\":[")
+    o.push_str(rows)
+    o.push_str("]},\"diagnostics\":[]}\n")
+    io.write_stdout(o.as_view())?
+    return Ok(0i32)
+}
+
+// The prelude and the reference driver identify an instantiation by
+// named type arguments, with the hidden capability arguments last.
+impl Typing {
+    func effect_name(view self, f: view[Unit], def: Template, item: Instance, is_dtor: bool) -> str.String {
+        name := str.String.new()
+        if is_dtor {
+            self.describe(item.owner, name)
+            name.push_str(".destructor")
+            return name
+        }
+        if item.owner == 0usize {
+            name.push_str(f.ast.module_name())
+        } else if self.shape(item.owner).tag == NAMED {
+            self.type_label(self.shape(item.owner).key, name)
+        } else { self.describe(item.owner, name) }
+        name.push(46u8)
+        name.push_str(f.ast.spelling(def.node))
+        params := self.shape(def.owner).a
+        args := self.shape(item.owner).a
+        first := true
+        for part in 0usize..3usize {
+            if part != 0usize { params = def.vars; args = item.args }
+            while params != 0usize && args != 0usize {
+                id := self.shape(self.shape(params).a).key
+                ty := self.shape(args).a
+                params = self.shape(params).b
+                args = self.shape(args).b
+                cap := self.symbols.as_view()[id].capability
+                if (cap != 0usize) != (part == 2usize) { continue }
+                if first { name.push(91u8); first = false } else { name.push(44u8) }
+                if cap != 0usize { name.push_str("$cap_"); id = cap }
+                name.push_str(self.labels.get(id).as_view())
+                name.push(61u8)
+                self.describe(ty, name)
+            }
+        }
+        if !first { name.push(93u8) }
+        return name
+    }
+}
+
+// Match the reference naming rules without changing lookup. Core names
+// stay short. Library names are independent of user declarations.
+impl Typing {
+    func qualify_names(edit self, g: view[Graph], idx: view[Index]) {
+        library := NameTable.new()
+        all := NameTable.new()
+        for id in 1usize..self.symbols.len() {
+            sym := self.symbols.as_view()[id]
+            if sym.kind != syntax.N_STRUCT && sym.kind != syntax.N_UNION { continue }
+            with name := self.labels.get(id).as_view() {
+                count := lookup(all, name)
+                all.insert(name, count + 1usize)
+                if sym.standard {
+                    copies := lookup(library, name)
+                    library.insert(name, copies + 1usize)
+                }
+            }
+        }
+        self.prefixes.push(str.String.new())
+        for id in 1usize..self.symbols.len() {
+            sym := self.symbols.as_view()[id]
+            prefix := str.String.new()
+            if !sym.prelude && (sym.kind == syntax.N_STRUCT || sym.kind == syntax.N_UNION) {
+                count := lookup(all, self.labels.get(id).as_view())
+                if sym.standard { count = lookup(library, self.labels.get(id).as_view()) }
+                if count > 1usize {
+                    fid := idx.decls.as_view()[id - 1usize].at.file
+                    prefix.push_str(g.files.get(fid).ast.module_name())
+                    prefix.push(46u8)
+                }
+            }
+            self.prefixes.push(prefix)
+        }
+    }
+
+    func type_label(view self, id: usize, o: edit[str.String]) {
+        if self.prefixes.len() != 0usize { o.push_str(self.prefixes.get(id).as_view()) }
+        o.push_str(self.labels.get(id).as_view())
+    }
+}

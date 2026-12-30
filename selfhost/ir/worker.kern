@@ -1,0 +1,239 @@
+// The runtime owns the packet only after a successful spawn. Its block
+// contains the callback, space for the result, and the evaluated arguments.
+module ir
+import "std/str"
+
+impl Function {
+    func valid_worker(view self, p: view[Program], ready: view[]bool, s: Step) -> bool {
+        if s.op == NewScope {
+            return s.ty >= Aggregate && p.Layouts.get(s.ty - Aggregate).Kind == ScopeHandle && s.x == 0usize && s.y == 0usize && s.z == 0usize
+        }
+        if s.op == WorkerJoin {
+            handle := self.operand(ready, s.x)
+            if handle < Aggregate || s.y != 0usize || s.z != 0usize { return false }
+            with h := p.Layouts.get(handle - Aggregate) {
+                return (h.Kind == JoinHandle || h.Kind == ThreadHandle) && h.Result == s.ty
+            }
+        }
+        if s.z == 0usize || s.y >= self.Args.len() || s.z > self.Args.len() - s.y || s.ty < Aggregate { return false }
+        kind := ThreadHandle
+        if s.x != 0usize {
+            scope := self.pointee(p.Layouts, ready, s.x)
+            if scope < Aggregate || p.Layouts.get(scope - Aggregate).Kind != ScopeHandle { return false }
+            kind = JoinHandle
+        }
+        cb := self.operand(ready, self.Args.as_view()[s.y])
+        if cb < Aggregate { return false }
+        if p.Layouts.get(cb - Aggregate).Kind != Callback || p.Layouts.get(cb - Aggregate).ReturnsAddress || p.Layouts.get(cb - Aggregate).Params.len() != s.z - 1usize { return false }
+        ret := p.Layouts.get(cb - Aggregate).Result
+        if sequence(p.Layouts, ret) { return false }
+        h := 0usize
+        err := 0usize
+        with result := p.Layouts.get(s.ty - Aggregate) {
+            if result.Kind != Tagged || !result.ResultType || result.Fields.len() != 2usize { return false }
+            h = result.Fields.as_view()[0usize]
+            err = result.Fields.as_view()[1usize]
+        }
+        if h < Aggregate || err < Aggregate { return false }
+        with failure := p.Layouts.get(err - Aggregate) {
+            if failure.Kind != Tagged || failure.Count != 1usize || failure.Fields.len() != 0usize || failure.Owned { return false }
+        }
+        if p.Layouts.get(h - Aggregate).Kind != kind || p.Layouts.get(h - Aggregate).Result != ret { return false }
+        for i in 1usize..s.z {
+            arg := p.Layouts.get(cb - Aggregate).Params.as_view()[i - 1usize]
+            if arg.Output || closure_type(p.Layouts, arg.ty) || (s.x == 0usize && (arg.Borrowed || sequence(p.Layouts, arg.ty))) { return false }
+            if !self.valid_argument(p.Layouts, ready, s, i, arg) { return false }
+        }
+        return true
+    }
+}
+
+func worker_param(o: edit[str.String], arg: Slot) {
+    if arg.Borrowed { o.push_str("ptr") } else { type_name(o, arg.ty, true) }
+}
+
+impl Layout {
+    // A single thunk per worker signature handles direct and indirect calls.
+    // Kern functions take single borrows as pointers and slices by value.
+    func worker_thunk(view self, o: edit[str.String], ty: usize) {
+        ref(o, "%pack", ty)
+        o.push_str(" = type { ptr, ")
+        if self.Result == Void { o.push_str("{}") } else { type_name(o, self.Result, true) }
+        for arg in self.Params.as_view() {
+            o.push_str(", ")
+            worker_param(o, arg)
+        }
+        ref(o, " }\ndefine internal void @worker.", ty)
+        o.push_str("(ptr %p) {\nentry:\n  %fn = load ptr, ptr %p\n")
+        for j in 0usize..self.Params.len() {
+            ref(o, "  %field", j)
+            ref(o, " = getelementptr %pack", ty)
+            ref(o, ", ptr %p, i32 0, i32 ", j + 2usize)
+            ref(o, "\n  %arg", j)
+            o.push_str(" = load ")
+            worker_param(o, self.Params.as_view()[j])
+            ref(o, ", ptr %field", j)
+            o.push(10u8)
+        }
+        o.push_str("  ")
+        if self.Result != Void { o.push_str("%output = ") }
+        o.push_str("call ")
+        type_name(o, self.Result, true)
+        o.push_str(" %fn(")
+        for j in 0usize..self.Params.len() {
+            if j != 0usize { o.push_str(", ") }
+            worker_param(o, self.Params.as_view()[j])
+            ref(o, " %arg", j)
+        }
+        o.push_str(")\n")
+        if self.Result != Void {
+            ref(o, "  %dst = getelementptr %pack", ty)
+            o.push_str(", ptr %p, i32 0, i32 1\n  store ")
+            type_name(o, self.Result, true)
+            o.push_str(" %output, ptr %dst\n")
+        }
+        o.push_str("  ret void\n}\n")
+    }
+}
+
+impl Program {
+    func workers(view self, o: edit[str.String]) {
+        o.push_str("declare ptr @kern_scope_new(ptr)\ndeclare void @kern_scope_drop(ptr)\n")
+        o.push_str("declare void @kern_scope_spawn(ptr, ptr, ptr, i64, i64, ptr, i64, ptr)\n")
+        o.push_str("declare void @kern_thread_spawn(ptr, ptr, i64, i64, ptr, i64, ptr)\n")
+        o.push_str("declare void @kern_thread_drop(ptr, ptr)\ndeclare void @kern_join_drop(ptr, ptr)\n")
+        o.push_str("declare void @kern_thread_join(ptr, ptr, i64)\ndeclare void @kern_join_get(ptr, ptr, i64)\n")
+        used := Vec[bool].new()
+        used.resize(self.Layouts.len(), false)
+        for fn in self.Funcs.as_view() {
+            for i in 0usize..fn.code.len() {
+                step := fn.code.as_view()[i]
+                if step.op == Spawn {
+                    cb := fn.code.as_view()[fn.Args.as_view()[step.y]].ty
+                    with bit := used.at(cb - Aggregate) { bit = true }
+                }
+            }
+        }
+        for j in 0usize..used.len() {
+            if used.as_view()[j] { self.Layouts.get(j).worker_thunk(o, Aggregate + j) }
+        }
+    }
+}
+
+impl Function {
+    func worker_storage(view self, o: edit[str.String], i: usize, s: Step) {
+        if s.op == Spawn {
+            ref(o, "  %packet", i)
+            ref(o, " = alloca %pack", self.code.as_view()[self.Args.as_view()[s.y]].ty)
+            o.push(10u8)
+        }
+        ref(o, "  %worker.result", i)
+        o.push_str(" = alloca ")
+        if s.ty == Void { o.push_str("i8") } else { type_name(o, s.ty, true) }
+        o.push(10u8)
+    }
+
+    func worker(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
+        if s.op == NewScope {
+            ref(o, "  %scope", i)
+            indexed_name(o, " = call ptr @kern_scope_new(ptr @loc.", id, i)
+            o.push_str(")\n")
+            result_name(o, i)
+            ref(o, "insertvalue %t", s.ty)
+            ref(o, " poison, ptr %scope", i)
+            o.push_str(", 0\n")
+            return
+        }
+        if s.op == WorkerJoin {
+            ty := self.code.as_view()[s.x].ty
+            ref(o, "  %handle", i)
+            ref(o, " = extractvalue %t", ty)
+            ref(o, " %v", s.x)
+            o.push_str(", 0\n  call void ")
+            if layouts.get(ty - Aggregate).Kind == JoinHandle { o.push_str("@kern_join_get") } else { o.push_str("@kern_thread_join") }
+            ref(o, "(ptr %handle", i)
+            ref(o, ", ptr %worker.result", i)
+            if s.ty == Void { o.push_str(", i64 0)\n"); return }
+            ref(o, ", i64 ", representation(layouts, s.ty).Size)
+            o.push_str(")\n")
+        } else {
+            self.start_worker(o, id, i, s, layouts, unaligned)
+        }
+        result_name(o, i)
+        o.push_str("load ")
+        type_name(o, s.ty, true)
+        ref(o, ", ptr %worker.result", i)
+        o.push(10u8)
+    }
+
+    func start_worker(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
+        fn := self.Args.as_view()[s.y]
+        cb := self.code.as_view()[fn].ty
+        ref(o, "  %worker.fn", i)
+        ref(o, " = extractvalue %t", cb)
+        ref(o, " %v", fn)
+        ref(o, ", 0\n  store ptr %worker.fn", i)
+        ref(o, ", ptr %packet", i)
+        o.push(10u8)
+        drops := false
+        for j in 1usize..s.z {
+            arg := self.Args.as_view()[s.y + j]
+            step := self.code.as_view()[arg]
+            indexed_name(o, "  %packed.", i, j)
+            ref(o, " = getelementptr %pack", cb)
+            ref(o, ", ptr %packet", i)
+            ref(o, ", i32 0, i32 ", j + 1usize)
+            o.push_str("\n  store ")
+            if address(step.op) { ref(o, "ptr %v", arg) } else {
+                value(o, step.ty, arg)
+                if Owns(layouts, step.ty) { drops = true }
+            }
+            indexed_name(o, ", ptr %packed.", i, j)
+            o.push(10u8)
+        }
+        // Failure writes just the Err tag. Initialize its empty SpawnErr
+        // payload and the padding before handing storage to the runtime.
+        ref(o, "  store %t", s.ty)
+        ref(o, " zeroinitializer, ptr %worker.result", i)
+        o.push(10u8)
+        if s.x != 0usize {
+            ref(o, "  %scope", i)
+            ref(o, " = load ptr, ptr %v", s.x)
+            access_alignment(o, unaligned)
+            ref(o, "\n  call void @kern_scope_spawn(ptr %scope", i)
+            o.push_str(", ")
+        } else { o.push_str("  call void @kern_thread_spawn(") }
+        ref(o, "ptr @worker.", cb)
+        ref(o, ", ptr %packet", i)
+        ref(o, ", i64 ptrtoint (ptr getelementptr (%pack", cb)
+        o.push_str(", ptr null, i32 1) to i64)")
+        ref(o, ", i64 ptrtoint (ptr getelementptr (%pack", cb)
+        o.push_str(", ptr null, i32 0, i32 1) to i64)")
+        ref(o, ", ptr %worker.result", i)
+        ref(o, ", i64 ", layouts.get(s.ty - Aggregate).Offsets.as_view()[0usize])
+        indexed_name(o, ", ptr @loc.", id, i)
+        o.push_str(")\n")
+        if !drops { return }
+        ref(o, "  %tag.spawn", i)
+        ref(o, " = load i8, ptr %worker.result", i)
+        ref(o, "\n  %failed.spawn", i)
+        ref(o, " = icmp ne i8 %tag.spawn", i)
+        ref(o, ", 0\n  br i1 %failed.spawn", i)
+        ref(o, ", label %discard", i)
+        ref(o, ", label %started", i)
+        ref(o, "\ndiscard", i)
+        o.push_str(":\n")
+        // Match the seed's failure path: destroy arguments in source order.
+        for j in 1usize..s.z {
+            arg := self.code.as_view()[self.Args.as_view()[s.y + j]]
+            if !address(arg.op) && Owns(layouts, arg.ty) {
+                ref(o, "  call void @drop.", arg.ty)
+                indexed_name(o, "(ptr %packed.", i, j)
+                o.push_str(")\n")
+            }
+        }
+        ref(o, "  br label %started", i)
+        ref(o, "\nstarted", i)
+        o.push_str(":\n")
+    }
+}

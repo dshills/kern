@@ -249,6 +249,12 @@ func TestKawkCorpus(t *testing.T) {
 		t.Fatalf("building kawk: %v %v", err, ds)
 	}
 
+	runKawkCorpus(t, corpus, kawk, cases)
+}
+
+// Both compiler implementations must satisfy the same independent records.
+func runKawkCorpus(t *testing.T, corpus, kawk string, cases []kawkCase) {
+	t.Helper()
 	scratch := t.TempDir()
 	type result struct {
 		name, what string

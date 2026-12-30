@@ -1,0 +1,90 @@
+module ir
+import "std/str"
+
+const RELAXED: usize = 1usize
+const ACQUIRE: usize = 2usize
+const RELEASE: usize = 3usize
+const ACQ_REL: usize = 4usize
+const SEQ_CST: usize = 5usize
+
+func AtomicMethod(name: view[]u8) -> usize {
+    if str.equal(name, "new") { return AtomicNew }
+    if str.equal(name, "load") { return AtomicLoad }
+    if str.equal(name, "store") { return AtomicStore }
+    if str.equal(name, "swap") { return AtomicSwap }
+    if str.equal(name, "fetch_add") { return AtomicAdd }
+    if str.equal(name, "fetch_sub") { return AtomicSub }
+    if str.equal(name, "fetch_and") { return AtomicAnd }
+    if str.equal(name, "fetch_or") { return AtomicOr }
+    if str.equal(name, "fetch_xor") { return AtomicXor }
+    if str.equal(name, "compare_exchange") { return AtomicCas }
+    if str.equal(name, "compare_exchange_weak") { return AtomicWeak }
+    return 0usize
+}
+
+func IntegerFetch(op: usize) -> bool { return op >= AtomicAdd && op <= AtomicXor }
+
+// Orders are constants, never runtime operands. Reserve one byte apiece
+// in Step.magnitude for success and failure.
+func SyncOp(op: usize, ty: usize, x: usize, y: usize, z: usize, orders: u64, at: Span) -> Step {
+    s := Op(op, ty, x, y, z, at)
+    s.magnitude = orders
+    return s
+}
+
+func Orders(success: usize, failure: usize) -> u64 { return u64(success) | (u64(failure) << 8u32) }
+func success_order(bits: u64) -> usize { return usize(bits & 255u64) }
+func failure_order(bits: u64) -> usize { return usize(bits >> 8u32) }
+
+func ValidOrder(op: usize, bits: u64) -> bool {
+    ord := success_order(bits)
+    fail := failure_order(bits)
+    if ord < RELAXED || ord > SEQ_CST { return false }
+    if op == AtomicCas || op == AtomicWeak {
+        return fail == RELAXED || (fail == ACQUIRE && (ord == ACQUIRE || ord == ACQ_REL || ord == SEQ_CST)) ||
+            (fail == SEQ_CST && ord == SEQ_CST)
+    }
+    if fail != 0usize { return false }
+    if op == Fence { return ord != RELAXED }
+    if op == AtomicLoad { return ord == RELAXED || ord == ACQUIRE || ord == SEQ_CST }
+    if op == AtomicStore { return ord == RELAXED || ord == RELEASE || ord == SEQ_CST }
+    return op == AtomicSwap || IntegerFetch(op)
+}
+
+func cell_type(elem: usize) -> usize {
+    if elem == Bool { return Byte }
+    return elem
+}
+
+impl Function {
+    func valid_atomic(view self, layouts: view[Vec[Layout]], ready: view[]bool, s: Step) -> bool {
+        if s.negative { return false }
+        if s.op == AtomicNew || s.op >= Park {
+            if s.magnitude != 0u64 { return false }
+        } else if !ValidOrder(s.op, s.magnitude) { return false }
+        if s.op == Fence { return s.ty == Void && s.x == 0usize && s.y == 0usize && s.z == 0usize }
+        cell := s.ty
+        if s.op != AtomicNew { cell = self.pointee(layouts, ready, s.x) }
+        if cell < Aggregate || layouts.get(cell - Aggregate).Kind != AtomicCell { return false }
+        elem := layouts.get(cell - Aggregate).Fields.as_view()[0usize]
+        if s.op == AtomicNew { return self.operand(ready, s.x) == elem && s.y == 0usize && s.z == 0usize }
+        if s.op >= Park {
+            if elem != U32 { return false }
+            if s.op == WakeOne || s.op == WakeAll { return s.ty == Void && s.y == 0usize && s.z == 0usize }
+            if self.operand(ready, s.y) != U32 { return false }
+            if s.op == ParkNs { return s.ty == Bool && self.operand(ready, s.z) == U64 }
+            return s.ty == Void && s.z == 0usize
+        }
+        if s.op == AtomicLoad { return s.ty == elem && s.y == 0usize && s.z == 0usize }
+        if self.operand(ready, s.y) != elem { return false }
+        if s.op == AtomicCas || s.op == AtomicWeak {
+            if self.operand(ready, s.z) != elem || !pair_union(layouts, s.ty, true) { return false }
+            with result := layouts.get(s.ty - Aggregate) {
+                return result.Fields.as_view()[0usize] == elem && result.Fields.as_view()[1usize] == elem && !result.Owned
+            }
+        }
+        if s.z != 0usize { return false }
+        if s.op == AtomicStore { return s.ty == Void }
+        return s.ty == elem && (elem != Bool || !IntegerFetch(s.op))
+    }
+}

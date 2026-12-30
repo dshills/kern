@@ -1,0 +1,489 @@
+// Canonical source rendering follows spec/format.md. The parser retains
+// original byte ranges, so comments can be recovered between tokens without
+// treating // inside a string as a comment.
+module syntax
+import "std/str"
+
+struct Comment { start: usize; end: usize; separate: bool }
+struct Printer nocopy {
+    buf: Vec[u8]; notes: Vec[Comment]; pending: Vec[Comment]
+    cursor: usize; depth: usize; last: usize; allow_blank: bool
+}
+
+func comments(f: view[File]) -> Vec[Comment] {
+    notes := Vec[Comment].new()
+    i := 0usize
+    separate := true
+    for t in f.tree.toks.as_view() {
+        if t.k == NL { continue }
+        with s := f.tree.src.as_view() {
+            while i < t.s {
+                if s[i] == 47u8 {
+                    start := i
+                    while i < t.s && s[i] != 10u8 { i = i + 1usize }
+                    notes.push(Comment { start: start, end: i, separate: separate })
+                } else {
+                    if s[i] == 10u8 { separate = true }
+                    i = i + 1usize
+                }
+            }
+        }
+        separate = false
+        i = t.e
+    }
+    return notes
+}
+
+func newlines(f: view[File], start: usize, end: usize) -> usize {
+    count := 0usize
+    for i in start..end {
+        if f.source()[i] == 10u8 { count = count + 1usize; if count == 2usize { break } }
+    }
+    return count
+}
+
+func Format(f: view[File]) -> Vec[u8] {
+    p := Printer { buf: Vec[u8].new(), notes: comments(f), pending: Vec[Comment].new(),
+        cursor: 0usize, depth: 0usize, last: 0usize, allow_blank: false }
+    n := f.root_node()
+    p.before(f, f.start(n), f.start(n))
+    p.w("module ")
+    p.w(f.module_name())
+    p.after(f, f.name_end(n))
+    for j in 0usize..2usize {
+        list := f.child(n, j)
+        for i in 0usize..f.child_count(list) { p.line(f, f.child(list, i)) }
+    }
+    p.flush(f, len(f.source()) + 1usize)
+    return replace(p.buf, Vec[u8].new())
+}
+
+func Canonical(f: view[File]) -> bool {
+    formatted := Format(f)
+    return str.equal(f.source(), formatted.as_view())
+}
+
+impl Printer {
+    func w(edit self, s: view[]u8) { self.buf.extend(s) }
+    func indent(edit self) { for i in 0usize..self.depth { self.w("    ") } }
+    func note(edit self, end: usize) { if end > self.last { self.last = end } }
+    func comment(edit self, f: view[File], c: Comment) {
+        end := c.end
+        with s := f.source() {
+            while end > c.start && (s[end - 1usize] == 32u8 || s[end - 1usize] == 9u8 || s[end - 1usize] == 13u8) { end = end - 1usize }
+            self.w(s[c.start:end])
+        }
+    }
+    func previous(edit self, f: view[File], c: Comment) {
+        if self.buf.len() > 0usize && self.buf.as_view()[self.buf.len() - 1usize] == 10u8 {
+            removed := self.buf.pop()
+            self.w("  ")
+            self.comment(f, c)
+            self.buf.push(10u8)
+        } else { self.pending.push(c) }
+    }
+    func newline(edit self, f: view[File]) {
+        for i in 0usize..self.pending.len() {
+            c := self.pending.as_view()[i]
+            self.w("  ")
+            self.comment(f, c)
+        }
+        self.pending.clear()
+        self.buf.push(10u8)
+    }
+    func blank(edit self, f: view[File], start: usize) {
+        if self.allow_blank && start > self.last && newlines(f, self.last, start) > 1usize { self.buf.push(10u8) }
+    }
+    func leading(edit self, f: view[File], start: usize, end: usize) {
+        while self.cursor < self.notes.len() {
+            c := self.notes.as_view()[self.cursor]
+            if c.start >= end { break }
+            self.cursor = self.cursor + 1usize
+            if c.separate {
+                if self.pending.len() != 0usize {
+                    pending := replace(self.pending, Vec[Comment].new())
+                    for old in pending.as_view() { self.previous(f, old) }
+                }
+                self.blank(f, c.start)
+                self.indent()
+                self.comment(f, c)
+                self.newline(f)
+                self.allow_blank = true
+            } else if c.start < start { self.previous(f, c) } else { self.pending.push(c) }
+            self.note(c.end)
+        }
+    }
+    func before(edit self, f: view[File], start: usize, end: usize) {
+        self.leading(f, start, end)
+        self.blank(f, start)
+        self.indent()
+    }
+    func flush(edit self, f: view[File], end: usize) { self.leading(f, end, end) }
+    func after(edit self, f: view[File], end: usize) {
+        while self.cursor < self.notes.len() {
+            c := self.notes.as_view()[self.cursor]
+            if c.start >= end && (c.separate || newlines(f, end, c.start) != 0usize) { break }
+            self.cursor = self.cursor + 1usize
+            self.pending.push(c)
+            self.note(c.end)
+        }
+        self.note(end)
+        self.newline(f)
+        self.allow_blank = true
+    }
+    func has_comment(view self, start: usize, end: usize) -> bool {
+        lo := 0usize
+        hi := self.notes.len()
+        while lo < hi {
+            mid := (lo + hi) / 2usize
+            if self.notes.as_view()[mid].start < start { lo = mid + 1usize } else { hi = mid }
+        }
+        return lo < self.notes.len() && self.notes.as_view()[lo].start < end
+    }
+    func quote(edit self, f: view[File], n: usize) {
+        value := str.String.new()
+        string_value(f.source(), f.name_start(n), f.name_end(n), value, false)
+        literal := str.String.from("\"")
+        with s := value.as_view() {
+            i := 0usize
+            while i < len(s) {
+                c := s[i]
+                if c == 10u8 { literal.push_str("\\n") } else if c == 9u8 { literal.push_str("\\t") } else if c == 13u8 { literal.push_str("\\r") } else if c == 0u8 { literal.push_str("\\0") } else if c == 34u8 || c == 92u8 { literal.push(92u8); literal.push(c) } else if c < 32u8 || c == 127u8 { literal.push_str("\\x"); hex_byte(c, literal) } else if c < 128u8 { literal.push(c) } else {
+                    match str.utf8_decode(s, i) {
+                        Some(r) => { literal.push_str(s[i:i + r.len]); i = i + r.len; continue }
+                        None => { literal.push_str("\\x"); hex_byte(c, literal) }
+                    }
+                }
+                i = i + 1usize
+            }
+        }
+        literal.push(34u8)
+        self.w(literal.as_view())
+    }
+}
+
+impl Printer {
+    func list(edit self, f: view[File], n: usize, sep: view[]u8) {
+        for i in 0usize..f.child_count(n) {
+            if i != 0usize { self.w(sep) }
+            self.item(f, f.child(n, i))
+        }
+    }
+    func bracket(edit self, f: view[File], n: usize) {
+        if f.child_count(n) != 0usize { self.w("["); self.list(f, n, ", "); self.w("]") }
+    }
+    func returns(edit self, f: view[File], n: usize) {
+        count := f.child_count(n)
+        if count == 0usize { return }
+        self.w(" -> ")
+        if count > 1usize { self.w("(") }
+        self.list(f, n, ", ")
+        if count > 1usize { self.w(")") }
+    }
+    func constraints(edit self, f: view[File], n: usize) {
+        if f.child_count(n) > 0usize { self.w(" where "); self.list(f, n, ", ") }
+    }
+    func expr(edit self, f: view[File], n: usize, k: u32, a: usize, b: usize) {
+        if k == N_INT || k == N_FLOAT || k == N_IDENT {
+            if k == N_INT && f.flagged(n, F_VIEW) { self.w("-") }
+            self.w(f.spelling(n))
+        } else if k == N_STRING { self.quote(f, n) } else if k == N_BOOL {
+            if f.flagged(n, F_VIEW) { self.w("true") } else { self.w("false") }
+        } else if k == N_FIELDX {
+            self.item(f, a); self.w("."); self.w(f.spelling(n))
+        } else if k == N_INDEX || k == N_CALL {
+            self.item(f, a)
+            if k == N_CALL { self.w("(") } else { self.w("[") }
+            self.list(f, b, ", ")
+            if k == N_CALL { self.w(")") } else { self.w("]") }
+        } else if k == N_SLICEX {
+            self.item(f, a); self.w("["); self.item(f, b); self.w(":"); self.item(f, f.child(n, 2usize)); self.w("]")
+        } else if k == N_TYPEARG || k == N_ARG {
+            if k == N_ARG && f.flagged(n, F_VIEW) { self.w("out ") }
+            self.item(f, a)
+        } else if k == N_BINARY {
+            self.item(f, a); self.w(" "); self.w(f.spelling(n)); self.w(" "); self.item(f, b)
+        } else if k == N_UNARY {
+            self.w(f.spelling(n))
+            if (f.kind(a) == N_INT && f.flagged(a, F_VIEW) && str.equal(f.spelling(n), "-")) ||
+                (f.kind(a) == N_UNARY && str.equal(f.spelling(a), f.spelling(n))) { self.w(" ") }
+            self.item(f, a)
+        } else if k == N_TRY { self.item(f, a); self.w("?") } else if k == N_MOVE { self.w("move "); self.w(f.spelling(n)) } else if k == N_CLOSURE {
+            self.w("|"); self.list(f, a, ", "); self.w("| ")
+            if b != 0usize { self.item(f, b) } else { self.item(f, f.child(n, 2usize)) }
+        } else if k == N_COPY || k == N_TAKE || k == N_REPLACE {
+            if k == N_COPY { self.w("copy(") } else if k == N_TAKE { self.w("take(") } else { self.w("replace(") }
+            self.item(f, a)
+            if k == N_REPLACE { self.w(", "); self.item(f, b) }
+            self.w(")")
+        } else if k == N_DROP { self.w("drop("); self.w(f.spelling(n)); self.w(")") } else if k == N_TRAP { self.w("trap()") } else if k == N_CONV {
+            if f.flagged(n, F_VIEW) { self.w("truncate["); self.w(f.spelling(n)); self.w("]") } else { self.w(f.spelling(n)) }
+            self.w("("); self.item(f, a); self.w(")")
+        } else if k == N_FINIT { self.w(f.spelling(n)); self.w(": "); self.item(f, a) } else if k == N_STRUCTLIT {
+            self.item(f, a); self.w(" ")
+            if f.child_count(b) == 0usize { self.w("{ }") } else if newlines(f, f.start(n), f.end(n)) != 0usize {
+                self.open_body(f)
+                for i in 0usize..f.child_count(b) {
+                    field := f.child(b, i)
+                    self.before(f, f.start(field), f.end(field))
+                    self.item(f, field); self.w(",")
+                    self.after(f, f.end(field))
+                }
+                self.close_body(f, f.end(n))
+            } else { self.w("{ "); self.list(f, b, ", "); self.w(" }") }
+        } else if k == N_ARRAYLIT { self.w("["); self.list(f, a, ", "); self.w("]") } else if k == N_RANGE { self.item(f, a); self.w(".."); self.item(f, b) } else if k == N_UNITLIT { self.w("()") } else if k == N_PAREN { self.w("("); self.item(f, a); self.w(")") }
+    }
+
+    func statement(edit self, f: view[File], n: usize, k: u32, a: usize, b: usize) {
+        c := f.child(n, 2usize)
+        if k == N_BLOCK { self.body(f, n, a, 0usize) } else if k == N_VAR {
+            self.w("var "); self.w(f.spelling(n)); self.w(": "); self.item(f, a)
+            if b != 0usize { self.w(" = "); self.item(f, b) }
+        } else if k == N_SHORT { self.w(f.spelling(n)); self.w(" := "); self.item(f, a) } else if k == N_ASSIGN || k == N_PBIND { self.item(f, a); self.w(" = "); self.item(f, b) } else if k == N_WITH { self.w("with "); self.list(f, a, ", "); self.w(" := "); self.item(f, b); self.w(" "); self.item(f, c) } else if k == N_ARM {
+            if f.flagged(n, F_VIEW) { self.w("_") } else {
+                if a != 0usize {
+                    if len(f.second(a)) != 0usize { self.w(f.second(a)); self.w(".") }
+                    self.w(f.spelling(a)); self.w(".")
+                }
+                self.w(f.spelling(n))
+                if f.child_count(b) > 0usize { self.w("("); self.list(f, b, ", "); self.w(")") }
+            }
+            self.w(" => ")
+            if f.source()[f.start(c)] == 123u8 { self.item(f, c) } else { self.item(f, f.child(f.child(c, 0usize), 0usize)) }
+        } else if k == N_MATCH {
+            self.w("match ")
+            if f.flagged(n, F_VIEW) { self.w("move ") }
+            self.item(f, a); self.w(" "); self.body(f, n, b, 0usize)
+        } else if k == N_FOR || k == N_WHILE || k == N_IF {
+            if k == N_FOR {
+                self.w("for "); self.w(f.spelling(n))
+                if len(f.second(n)) != 0usize { self.w(", "); self.w(f.second(n)) }
+                self.w(" in ")
+            } else if k == N_IF { self.w("if ") } else { self.w("while ") }
+            self.item(f, a); self.w(" "); self.item(f, b)
+            if k == N_IF && c != 0usize { self.w(" else "); self.item(f, c) }
+        } else if k == N_RETURN {
+            self.w("return")
+            if a != 0usize { self.w(" "); self.item(f, a) }
+        } else if k == N_BREAK { self.w("break") } else if k == N_CONTINUE { self.w("continue") } else if k == N_UNSAFE { self.w("unsafe "); self.item(f, a) } else if k == N_PROVIDE { self.w("provide { "); self.list(f, a, ", "); self.w(" } "); self.item(f, b) } else if k == N_EXPR { self.item(f, a) }
+    }
+}
+
+impl Printer {
+    func item(edit self, f: view[File], n: usize) {
+        if n == 0usize { return }
+        k := f.kind(n)
+        a := f.child(n, 0usize)
+        b := f.child(n, 1usize)
+        if k >= N_INT { self.expr(f, n, k, a, b); return }
+        if k >= N_BLOCK { self.statement(f, n, k, a, b); return }
+        if k == N_NAME || k == N_PRIM { self.w(f.spelling(n)) } else if k == N_IMPORT { self.w("import "); self.quote(f, n) } else if k == N_TP {
+            self.w(f.spelling(n))
+            if f.child_count(a) > 0usize { self.w(": "); self.list(f, a, " + ") }
+        } else if k == N_FIELD || k == N_PARAM {
+            if k == N_PARAM && f.flagged(n, F_VIEW) {
+                if f.number(n) == 1u64 { self.w("view self") } else if f.number(n) == 2u64 { self.w("edit self") } else { self.w("own self") }
+                return
+            }
+            if len(f.spelling(n)) != 0usize {
+                self.w(f.spelling(n))
+                if a != 0usize { self.w(": ") }
+            }
+            if f.number(n) == 3u64 { self.w("own ") }
+            if f.number(n) == 4u64 { self.w("out ") }
+            self.item(f, a)
+        } else if k == N_STRUCT || k == N_UNION || k == N_INTERFACE {
+            if k == N_STRUCT {
+                if f.flagged(n, F_VIEW) { self.w("view ") }
+                self.w("struct ")
+            } else if k == N_UNION { self.w("union ") } else { self.w("interface ") }
+            self.w(f.spelling(n))
+            self.bracket(f, a)
+            if f.flagged(n, F_NOCOPY) { self.w(" nocopy") }
+            if f.flagged(n, F_PACKED) { self.w(" packed") }
+            self.w(" ")
+            self.body(f, n, b, 0usize)
+        } else if k == N_VARIANT {
+            self.w(f.spelling(n))
+            if f.child_count(a) > 0usize { self.w("("); self.list(f, a, ", "); self.w(")") }
+        } else if k == N_IMPL {
+            self.w("impl ")
+            if f.child_count(a) > 0usize { self.bracket(f, a); self.w(" ") }
+            if b != 0usize { self.item(f, b); self.w(" for ") }
+            self.item(f, f.child(n, 2usize)); self.w(" ")
+            self.body(f, n, f.child(n, 3usize), f.child(n, 4usize))
+        } else if k == N_DESTRUCTOR { self.w("destructor(edit self) "); self.item(f, a) } else if k == N_FUNC {
+            if a != 0usize { self.item(f, a); self.w(" ") }
+            self.function(f, n)
+        } else if k == N_CONTRACT { self.w("contract "); self.body(f, n, a, 0usize) } else if k == N_STRV { self.w(f.second(n)); self.w(" "); self.quote(f, n) } else if k == N_BUDGET { self.w("budget "); self.body(f, n, a, 0usize) } else if k == N_BITEM { self.w(f.spelling(n)); self.w(" "); self.w(f.second(n)) } else if k == N_ASSERT {
+            self.w("unsafe assert "); self.w(f.spelling(n)); self.w(" for "); self.item(f, a); self.constraints(f, b)
+        } else if k == N_CONST || k == N_GLOBAL {
+            if k == N_CONST { self.w("const ") } else { self.w("thread_local ") }
+            self.w(f.spelling(n)); self.w(": "); self.item(f, a); self.w(" = "); self.item(f, b)
+        } else if k == N_CAP {
+            self.w("capability "); self.w(f.spelling(n)); self.w(": ")
+            if f.flagged(n, F_EDIT) { self.w("edit ") }
+            self.item(f, a)
+        } else if k == N_TNAME || k == N_CAPREF {
+            if len(f.second(n)) != 0usize { self.w(f.second(n)); self.w(".") }
+            self.w(f.spelling(n)); self.bracket(f, a)
+        } else if k == N_ARRAY || k == N_SLICE {
+            self.w("[")
+            if k == N_ARRAY {
+                size := str.String.new()
+                size.push_u64(f.number(n))
+                self.w(size.as_view())
+            }
+            self.w("]"); self.item(f, a)
+        } else if k == N_ACCESS {
+            if f.flagged(n, F_EDIT) { self.w("edit[") } else { self.w("view[") }
+            if f.flagged(n, F_SEQ) { self.w("]"); self.item(f, a) } else { self.item(f, a); self.w("]") }
+        } else if k == N_RAWPTR { self.w("RawPtr["); self.item(f, a); self.w("]") } else if k == N_FUNCTYPE {
+            if f.flagged(n, F_VIEW) { self.w("closure(") } else { self.w("func(") }
+            self.list(f, a, ", "); self.w(")"); self.returns(f, b)
+        } else if k == N_UNIT { self.w("()") }
+    }
+    func function(edit self, f: view[File], n: usize) {
+        ext := f.child(n, 6usize)
+        if ext != 0usize { self.w("extern "); self.quote(f, ext); self.w(" ") }
+        self.w("func "); self.w(f.spelling(n)); self.bracket(f, f.child(n, 1usize))
+        self.w("("); self.list(f, f.child(n, 2usize), ", "); self.w(")")
+        self.returns(f, f.child(n, 3usize))
+        caps := f.child(n, 8usize)
+        if f.child_count(caps) > 0usize { self.w(" needs { "); self.list(f, caps, ", "); self.w(" }") }
+        self.constraints(f, f.child(n, 4usize))
+        if len(f.second(n)) > 0usize { self.w(" release "); self.w(f.second(n)) }
+        block := f.child(n, 5usize)
+        if block != 0usize { self.w(" "); self.item(f, block) }
+    }
+}
+
+// Most lists are already in source order. The parser separates the
+// destructor from the methods and groups contract clauses by keyword.
+func body_nodes(f: view[File], n: usize, list: usize, extra: usize) -> Vec[usize] {
+    items := Vec[usize].new()
+    for i in 0usize..f.child_count(list) { items.push(f.child(list, i)) }
+    if extra != 0usize { items.push(extra) }
+    if f.kind(n) == N_CONTRACT {
+        for j in 1usize..3usize {
+            others := f.child(n, j)
+            for i in 0usize..f.child_count(others) { items.push(f.child(others, i)) }
+        }
+    } else if extra == 0usize { return items }
+    for i in 1usize..items.len() {
+        j := i
+        while j > 0usize && f.start(items.as_view()[j]) < f.start(items.as_view()[j - 1usize]) {
+            swap_at(items.as_edit(), j, j - 1usize)
+            j = j - 1usize
+        }
+    }
+    return items
+}
+
+func needs_lines(f: view[File], n: usize) -> bool {
+    k := f.kind(n)
+    if k == N_MATCH { return true }
+    if k == N_FUNC {
+        return f.child(n, 7usize) != 0usize || f.child(n, 5usize) == 0usize || needs_lines(f, f.child(n, 5usize))
+    }
+    if k == N_LIST || k == N_DESTRUCTOR || k == N_BLOCK || k == N_IF || k == N_FOR ||
+        k == N_WHILE || k == N_WITH || k == N_UNSAFE || k == N_PROVIDE {
+        for i in 0usize..f.child_count(n) {
+            if needs_lines(f, f.child(n, i)) { return true }
+        }
+    }
+    return false
+}
+
+func header_end(f: view[File], n: usize) -> usize {
+    k := f.kind(n)
+    if k == N_BLOCK || k == N_STRUCT || k == N_UNION || k == N_INTERFACE || k == N_IMPL ||
+        k == N_IMPORT || k == N_FIELD || k == N_VARIANT || k == N_STRV || k == N_DESTRUCTOR || k == N_BITEM { return f.start(n) }
+    if k == N_UNSAFE { return f.start(f.child(n, 0usize)) }
+    if k == N_WITH || k == N_ARM { return f.start(f.child(n, 2usize)) }
+    if k == N_IF || k == N_FOR || k == N_WHILE || k == N_PROVIDE { return f.start(f.child(n, 1usize)) }
+    if k == N_MATCH { return f.end(f.child(n, 0usize)) }
+    if k == N_FUNC && f.child(n, 5usize) != 0usize { return f.start(f.child(n, 5usize)) }
+    if k == N_VAR || k == N_SHORT || k == N_ASSIGN || k == N_EXPR || k == N_RETURN {
+        return nested_header(f, n, f.end(n))
+    }
+    return f.end(n)
+}
+
+func nested_header(f: view[File], n: usize, limit: usize) -> usize {
+    if n == 0usize { return limit }
+    if f.kind(n) == N_CLOSURE && f.child(n, 2usize) != 0usize { return f.start(f.child(n, 2usize)) }
+    if f.kind(n) == N_STRUCTLIT && newlines(f, f.start(n), f.end(n)) > 0usize {
+        for i in f.end(f.child(n, 0usize))..f.end(n) {
+            if f.source()[i] == 123u8 { return i }
+        }
+    }
+    for i in 0usize..f.child_count(n) {
+        end := nested_header(f, f.child(n, i), limit)
+        if end < limit { return end }
+    }
+    return limit
+}
+
+impl Printer {
+    func open_body(edit self, f: view[File]) {
+        self.w("{"); self.newline(f)
+        self.depth = self.depth + 1usize
+        self.allow_blank = false
+    }
+    func close_body(edit self, f: view[File], end: usize) {
+        self.flush(f, end)
+        self.depth = self.depth - 1usize
+        self.indent(); self.w("}")
+    }
+    func body(edit self, f: view[File], n: usize, list: usize, extra: usize) {
+        items := body_nodes(f, n, list, extra)
+        notes := self.has_comment(f.start(n), f.end(n))
+        if items.len() == 0usize && !notes { self.w("{ }"); return }
+        k := f.kind(n)
+        inline := !notes && k != N_MATCH && (k == N_BUDGET || newlines(f, f.start(n), f.end(n)) == 0usize)
+        if inline && (k == N_BLOCK || k == N_IMPL) {
+            for child in items.as_view() {
+                if needs_lines(f, child) { inline = false; break }
+            }
+        }
+        if inline {
+            self.w("{ ")
+            for i in 0usize..items.len() {
+                if i != 0usize { self.w("; ") }
+                self.item(f, items.as_view()[i])
+            }
+            self.w(" }")
+        } else {
+            self.open_body(f)
+            for child in items.as_view() { self.line(f, child) }
+            self.close_body(f, f.end(n) - 1usize)
+        }
+    }
+    func line(edit self, f: view[File], n: usize) {
+        start := f.start(n)
+        if f.kind(n) == N_FUNC {
+            contract_node := f.child(n, 0usize)
+            if contract_node != 0usize {
+                self.before(f, start, start)
+                self.item(f, contract_node); self.after(f, f.end(contract_node))
+                self.allow_blank = false
+                start = f.end(contract_node)
+            }
+            budget := f.child(n, 7usize)
+            if budget != 0usize {
+                self.before(f, start, f.start(budget))
+                self.item(f, budget); self.after(f, f.end(budget))
+                self.allow_blank = false
+                start = f.end(budget)
+            }
+            self.before(f, start, header_end(f, n))
+            self.function(f, n)
+        } else {
+            self.before(f, start, header_end(f, n))
+            self.item(f, n)
+        }
+        self.after(f, f.end(n))
+    }
+}
+

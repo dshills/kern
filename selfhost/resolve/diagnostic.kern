@@ -1,0 +1,236 @@
+module resolve
+import "std/io"
+import "std/json"
+import "std/str"
+
+// Keep source bytes and names separate until the output format is known.
+// A path or token spelling may itself contain a colon or newline.
+struct Related nocopy { label: str.String; start: usize; end: usize }
+// Current quick fixes are one edit in the diagnostic's own file. An
+// empty range inserts before that byte, a nonempty range replaces it.
+struct Suggestion nocopy { start: usize; end: usize; text: str.String }
+struct Diagnostic nocopy {
+    fix: Option[Suggestion]
+    related: Vec[Related]
+    path: str.String; start: usize; end: usize
+    code: str.String; message: str.String
+}
+struct Diagnostics nocopy { items: Vec[Diagnostic] }
+
+func new_diagnostics() -> Diagnostics {
+    return Diagnostics { items: Vec[Diagnostic].new() }
+}
+
+impl Diagnostics {
+    func len(view self) -> usize { return self.items.len() }
+    func add(edit self, path: view[]u8, start: usize, end: usize, code: view[]u8, message: view[]u8) {
+        self.items.push(Diagnostic { fix: None, related: Vec[Related].new(), path: str.String.from(path), start: start, end: end,
+            code: str.String.from(code), message: str.String.from(message) })
+    }
+    func suggest(edit self, start: usize, end: usize, text: view[]u8) {
+        if len(text) == 0usize { return }
+        with d := self.items.at(self.len() - 1usize) {
+            d.fix = Some(Suggestion { start: start, end: end, text: str.String.from(text) })
+        }
+    }
+    // Transfer diagnostics in discovery order, including related spans.
+    func append_all(edit self, other: edit[Diagnostics]) {
+        if other.len() == 0usize { return }
+        for i in 0usize..other.len() / 2usize {
+            last := other.len() - 1usize - i
+            swap_at(other.items.as_edit(), i, last)
+        }
+        while other.len() != 0usize {
+            match other.items.pop() {
+                Some(d) => self.items.push(d)
+                None => break
+            }
+        }
+    }
+    func mismatch(edit self, path: view[]u8, start: usize, end: usize, expected: view[]u8) {
+        msg := str.String.from("expected ")
+        msg.push_str(expected)
+        self.add(path, start, end, "MODULE_MISMATCH", msg.as_view())
+    }
+    func text(view self, o: edit[str.String]) {
+        for d in self.items.as_view() {
+            if d.path.len() != 0usize {
+                position(d.path.as_view(), d.start, d.end, o)
+                o.push(32u8)
+            }
+            o.push_str(d.code.as_view())
+            o.push(32u8)
+            o.push_str(d.message.as_view())
+            o.push(10u8)
+        }
+    }
+}
+
+func display_name(cfg: view[Driver], path: view[]u8) -> str.String {
+    n := cfg.prefix.len()
+    if n != 0usize && str.starts_with(path, cfg.prefix.as_view()) {
+        return str.String.from(path[n:])
+    }
+    return str.String.from(path)
+}
+
+func json_location(path: view[]u8, start: usize, end: usize, o: edit[str.String]) {
+    o.push_str("\"file\":")
+    json.write_string(path, o)
+    o.push_str(",\"span\":{\"start\":")
+    o.push_u64(u64(start))
+    o.push_str(",\"end\":")
+    o.push_u64(u64(end))
+    o.push(125u8)
+}
+
+func bytes_before(a: view[]u8, b: view[]u8) -> bool {
+    for i in 0usize..len(a) {
+        if i >= len(b) { return false }
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    return len(a) < len(b)
+}
+
+impl Diagnostic {
+    func before(view self, b: view[Diagnostic]) -> bool {
+        if !self.path.equals(b.path.as_view()) { return bytes_before(self.path.as_view(), b.path.as_view()) }
+        if self.start != b.start { return self.start < b.start }
+        return bytes_before(self.code.as_view(), b.code.as_view())
+    }
+    func prepare(edit self, cfg: view[Driver]) {
+        self.path = display_name(cfg, self.path.as_view())
+        if self.code.equals("IR_TEST") { self.code = str.String.from("TEST_SIGNATURE") }
+        if self.code.equals("IR_ENTRY") && self.path.len() == 0usize { self.code = str.String.from("CLI_INVALID_FLAGS") }
+        if self.code.equals("IR_MISSING_RETURN") || self.code.equals("IR_ENTRY") {
+            self.code = str.String.from("TYPE_MISMATCH")
+        }
+        rule := rule_for(self.code.as_view())
+        if rule.len() == 0usize {
+            msg := str.String.from(self.code.as_view())
+            msg.push(32u8)
+            msg.push_str(self.message.as_view())
+            self.message = msg
+            self.code = str.String.from("INTERNAL")
+        }
+    }
+    func write_json(view self, o: edit[str.String]) {
+        self.write_version(o, true, None)
+    }
+    func write_version(view self, o: edit[str.String], message: bool, op: Option[usize]) {
+        o.push_str("{\"code\":")
+        json.write_string(self.code.as_view(), o)
+        o.push_str(",\"severity\":\"error\",\"rule\":")
+        rule := rule_for(self.code.as_view())
+        json.write_string(rule.as_view(), o)
+        o.push(44u8)
+        json_location(self.path.as_view(), self.start, self.end, o)
+        o.push_str(",\"related\":[")
+        for i in 0usize..self.related.len() {
+            if i != 0usize { o.push(44u8) }
+            with r := self.related.get(i) {
+                o.push_str("{\"label\":")
+                json.write_string(r.label.as_view(), o)
+                o.push_str(",\"start\":")
+                o.push_u64(u64(r.start))
+                o.push_str(",\"end\":")
+                o.push_u64(u64(r.end))
+                o.push(125u8)
+            }
+        }
+        o.push_str("],\"fix\":")
+        match self.fix {
+            None => o.push_str("null")
+            Some(s) => {
+                o.push_str("{\"ops\":[{")
+                if s.start == s.end {
+                    o.push_str("\"op\":\"insert\",\"file\":")
+                    json.write_string(self.path.as_view(), o)
+                    o.push_str(",\"at\":")
+                    o.push_u64(u64(s.start))
+                } else {
+                    o.push_str("\"op\":\"replace_span\",")
+                    json_location(self.path.as_view(), s.start, s.end, o)
+                }
+                o.push_str(",\"text\":")
+                json.write_string(s.text.as_view(), o)
+                o.push_str("}]}")
+            }
+        }
+        o.push_str(",\"op_index\":")
+        match op { Some(i) => o.push_u64(u64(i)); None => o.push_str("null") }
+        if message {
+            o.push_str(",\"message\":")
+            json.write_string(self.message.as_view(), o)
+        }
+        o.push(125u8)
+    }
+}
+
+func envelope(ok: bool) -> str.String {
+    o := str.String.from("{\"schema_version\":\"0.6\",\"ok\":")
+    if ok { o.push_str("true") } else { o.push_str("false") }
+    o.push_str(",\"result\":")
+    return o
+}
+
+// Keep inspection commands in discovery order. Machine responses use
+// the reference driver's stable ordering by file, byte start and code.
+func prepare_diagnostics(cfg: view[Driver], errors: edit[Diagnostics]) {
+    for i in 0usize..errors.len() {
+        with d := errors.items.at(i) {
+            d.prepare(cfg)
+        }
+        j := i
+        while j > 0usize && errors.items.get(j).before(errors.items.get(j - 1usize)) {
+            swap_at(errors.items.as_edit(), j, j - 1usize)
+            j = j - 1usize
+        }
+    }
+}
+
+func respond(cfg: view[Driver], errors: edit[Diagnostics], sources: view[Vec[str.String]]) -> Result[i32, io.IoErr] {
+    prepare_diagnostics(cfg, errors)
+    status := 0i32
+    files := cfg.check && sources.len() > 0usize
+    for d in errors.items.as_view() {
+        if d.code.equals("API_FILE_NOT_FOUND") { files = false }
+        if d.code.equals("INTERNAL") { status = 3i32; files = false }
+        if status == 0i32 { status = 2i32 }
+    }
+    o := envelope(status == 0i32)
+    if files {
+        o.push_str("{\"files\":[")
+        for i in 0usize..sources.len() {
+            if i != 0usize { o.push(44u8) }
+            file := display_name(cfg, sources.get(i).as_view())
+            json.write_string(file.as_view(), o)
+        }
+        o.push_str("]}")
+    } else { o.push_str("null") }
+    o.push_str(",\"diagnostics\":[")
+    for i in 0usize..errors.len() {
+        if i != 0usize { o.push(44u8) }
+        errors.items.get(i).write_json(o)
+    }
+    o.push_str("]}\n")
+    io.write_stdout(o.as_view())?
+    return Ok(status)
+}
+
+func problem(cfg: view[Driver], file: view[]u8, code: view[]u8, message: view[]u8, status: i32) -> Result[i32, io.IoErr] {
+    return problem_at(cfg, file, 0usize, 0usize, code, message, status)
+}
+
+func problem_at(cfg: view[Driver], file: view[]u8, start: usize, end: usize, code: view[]u8, message: view[]u8, status: i32) -> Result[i32, io.IoErr] {
+    errors := new_diagnostics()
+    errors.add(file, start, end, code, message)
+    if cfg.machine {
+        sources := Vec[str.String].new()
+        return respond(cfg, errors, sources)
+    }
+    text := str.String.new()
+    errors.text(text)
+    io.write_stderr(text.as_view())?
+    return Ok(status)
+}

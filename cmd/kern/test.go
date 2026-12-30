@@ -31,8 +31,7 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 	human := false
 	timeout := 10 * time.Second
 	jobs := runtime.NumCPU()
-	var seed *uint64
-	replay := ""
+	var prop propertyFlags
 	detSched := false
 	detRuns := 0
 	var detSeed *uint64
@@ -59,17 +58,10 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 			}
 			detSeed = &n
 			detSched = true
-		case k == "--seed" && hasValue:
-			n, err := strconv.ParseUint(v, 10, 64)
-			if err != nil {
-				return fail(stdout, "CLI_INVALID_FLAGS", "--seed must be an unsigned 64-bit integer")
+		case prop.matches(a):
+			if err := prop.parse(a); err != nil {
+				return fail(stdout, "CLI_INVALID_FLAGS", "%v", err)
 			}
-			seed = &n
-		case k == "--replay" && hasValue:
-			if _, err := testrun.ParseTape(v); err != nil {
-				return fail(stdout, "CLI_INVALID_FLAGS", "--replay: %v", err)
-			}
-			replay = v
 		case k == "--opt" && hasValue:
 			if v != "debug" && v != "release" {
 				return fail(stdout, "CLI_INVALID_FLAGS", "--opt must be debug or release")
@@ -110,6 +102,15 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 			named = append(named, a)
 		}
 	}
+	if prop.fuzz {
+		if engine == "native" || detSched {
+			return fail(stdout, "CLI_INVALID_FLAGS", "--fuzz uses the interpreter without deterministic scheduling")
+		}
+		engine = "interp"
+		if optLevel == "" {
+			optLevel = "debug"
+		}
+	}
 	cwd, _ := os.Getwd()
 	pr := project.LoadTests(cwd, named)
 	if len(pr.Diags) > 0 {
@@ -146,17 +147,28 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 	if engine == "" && clangErr != nil {
 		skipped = append(skipped, testrun.Skip{Engine: "native", Reason: "clang not found on PATH"})
 	}
+	var saved corpus
+	if prop.replay == "" || prop.capture {
+		saved = readCorpus(cwd, pr.Root)
+		if ds := saved.diagnostics(); len(ds) != 0 {
+			return endWith(human, diag.SchemaVersion, ds, stdout)
+		}
+	}
 	res, ds, err := testHook(pr.Files, testrun.Options{
-		Configs:  configs,
-		Skipped:  skipped,
-		Timeout:  timeout,
-		Filter:   filter,
-		Jobs:     jobs,
-		Seed:     seed,
-		Replay:   replay,
-		DetSched: detSched,
-		DetRuns:  detRuns,
-		DetSeed:  detSeed,
+		Fuzz:        prop.fuzz,
+		Regressions: saved.cases,
+		Partial:     len(named) > 0,
+		Configs:     configs,
+		Skipped:     skipped,
+		Timeout:     timeout,
+		Filter:      filter,
+		Jobs:        jobs,
+		Seed:        prop.seed,
+		Cases:       prop.cases,
+		Replay:      prop.replay,
+		DetSched:    detSched,
+		DetRuns:     detRuns,
+		DetSeed:     detSeed,
 	})
 	if err != nil {
 		var ie *testrun.InternalError
@@ -173,11 +185,22 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 	if !res.OK() {
 		code = 1
 	}
+	if prop.capture {
+		if _, ds = saved.capture(res.Tests); len(ds) > 0 {
+			code = 2
+		}
+	}
 	if human {
-		writeHumanTests(stdout, res, pr.Files)
+		for _, d := range ds {
+			_, _ = fmt.Fprintln(stdout, diag.Render(d))
+		}
+		writeHumanTests(stdout, res, pr.Files, named)
 		return code
 	}
-	if err := diag.Write(stdout, diag.Response{SchemaVersion: diag.SchemaVersion, OK: res.OK(), Result: res, Diagnostics: []diag.Diagnostic{}}); err != nil {
+	if ds == nil {
+		ds = []diag.Diagnostic{}
+	}
+	if err := diag.Write(stdout, diag.Response{SchemaVersion: diag.SchemaVersion, OK: code == 0, Result: res, Diagnostics: ds}); err != nil {
 		return 3
 	}
 	return code
@@ -187,12 +210,21 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 var testHook = testrun.Execute
 
 // writeHumanTests writes one line per test and a summary (R11).
-func writeHumanTests(w io.Writer, res *testrun.Result, srcs []*source.File) {
+func writeHumanTests(w io.Writer, res *testrun.Result, srcs []*source.File, named []string) {
 	label := map[string]string{"pass": "PASS", "fail": "FAIL", "mismatch": "MISMATCH", "timeout": "TIMEOUT", "skipped": "SKIP"}
 	for _, t := range res.Tests {
 		line := label[t.Status] + " " + t.Name
+		if t.Status == "pass" && t.Prop != nil {
+			line += fmt.Sprintf(" [%s, seed %d]", counted(t.Prop.Passed, "property case"), t.Prop.Seed)
+			if t.Prop.Regressions > 0 {
+				line += " [" + counted(t.Prop.Regressions, "saved case") + "]"
+			}
+		}
 		if t.Status != "pass" && t.Status != "skipped" {
-			line += ": " + humanDetail(t, srcs)
+			line += ": " + humanDetail(t, srcs, named)
+		}
+		if t.Prop != nil && t.Prop.Coverage != nil {
+			line += "\n  " + coverageSummary(t.Prop.Coverage)
 		}
 		_, _ = fmt.Fprintln(w, line)
 	}
@@ -202,7 +234,7 @@ func writeHumanTests(w io.Writer, res *testrun.Result, srcs []*source.File) {
 
 // humanDetail names the first run that disagrees with the first one or
 // misses the expectation.
-func humanDetail(t testrun.TestResult, srcs []*source.File) string {
+func humanDetail(t testrun.TestResult, srcs []*source.File, named []string) string {
 	pick := t.Runs[0]
 	for _, r := range t.Runs {
 		if r.Outcome == "timeout" || !testrun.Agree(t.Runs[0], r) {
@@ -217,17 +249,35 @@ func humanDetail(t testrun.TestResult, srcs []*source.File) string {
 	case "exit", "crash":
 		s += " " + strconv.Itoa(pick.Status)
 	}
+	if pick.Message != "" {
+		s += " " + strconv.Quote(pick.Message)
+	}
 	if t.Status == "mismatch" {
 		s += " (" + t.Runs[0].Engine + "/" + t.Runs[0].Opt + " " + t.Runs[0].Outcome + ")"
 	} else if t.Expect.Outcome == "trap" {
 		s += ", expected trap " + t.Expect.Kind
 	}
-	if t.Prop != nil && t.Prop.Counterexample != nil {
-		rep := t.Prop.Replay
-		if rep == "" {
-			rep = "-"
+	if t.Prop != nil && t.Prop.Replay != "" {
+		for _, a := range t.Prop.Arguments {
+			s += " " + a.Name + "=" + a.Value
 		}
-		s += fmt.Sprintf(" [prop %d/%d passed, shrunk in %d steps, --replay=%s]", t.Prop.Passed, t.Prop.Cases, t.Prop.ShrinkSteps, rep)
+		if t.Prop.Regression != "" {
+			s += " [saved case " + t.Prop.Regression + "]"
+		} else if t.Prop.Previous == "fail" {
+			s += " [previous input still fails]"
+		} else {
+			s += fmt.Sprintf(" [prop %d/%d passed, seed %d, %d shrinks]", t.Prop.Passed, t.Prop.Cases, t.Prop.Seed, t.Prop.ShrinkSteps)
+		}
+		s += fmt.Sprintf("\n  kern test --run='^%s$' --replay=%s", regexp.QuoteMeta(t.Name), t.Prop.Replay)
+		// Keep the original entry files when running without a manifest.
+		for _, file := range named {
+			s += " '" + strings.ReplaceAll(file, "'", `'"'"'`) + "'"
+		}
+		if t.Prop.Captured != "" {
+			s += "\n  Saved " + t.Prop.Captured
+		} else if t.Prop.Regression == "" && t.Status != "timeout" {
+			s += "\n  Add --capture to save the failing input."
+		}
 	}
 	if t.DetSched != nil && t.DetSched.FailingSeed != nil {
 		kind := "schedule"

@@ -1,0 +1,75 @@
+// Allocation budgets count distinct source locations, including a library
+// call when its implementation may allocate. Run only on validated IR.
+module ir
+import "std/str"
+
+const AllocationSites: usize = 1usize
+const BoundsSites: usize = 2usize
+const CopySites: usize = 3usize
+
+func allocation(s: Step) -> bool {
+    op := s.op
+    return op == BoxNew || op == BoxBuild || op == HandleNew || op == HandleTry ||
+        op == NewScope || op == Spawn || (op >= SysAlloc && op <= SysRealloc) ||
+        op == VecPush || op == VecExtend || op == VecResize || op == VecReserve ||
+        (op == HostCall && (s.x == MemMap || s.x == MemMapFile))
+}
+
+impl Program {
+    func copy_site(view self, s: Step, libraries: view[]bool) -> bool {
+        if s.op == SharedClone { return true }
+        if s.op == Call {
+            with target := self.Funcs.get(s.x) {
+                return libraries[target.File] && str.ends_with(target.name.as_view(), ".clone")
+            }
+        }
+        if (s.op != Read && s.op != Load) || s.ty < Aggregate { return false }
+        kind := self.Layouts.get(s.ty - Aggregate).Kind
+        return kind == Fixed || kind == Record || kind == Tagged
+    }
+
+    func budget_sites(view self, kind: usize, libraries: view[]bool, effects: view[]bool, file: usize, body: Span) -> Vec[Span] {
+        sites := Vec[Span].new()
+        types := Vec[usize].new()
+        // A closure or a second specialization can carry spans from the
+        // same declaration. Attribute each span to the source exactly once.
+        for i in 0usize..self.Funcs.len() {
+            if self.Funcs.get(i).Omitted { continue }
+            proofs := Vec[bool].new()
+            for j in 0usize..self.Funcs.get(i).code.len() {
+                s := self.Funcs.get(i).code.as_view()[j]
+                if source_file(self.Funcs.get(i).File, s) != file { continue }
+                if s.at.Start < body.Start || s.at.Start >= body.End { continue }
+                key := 0usize
+                if kind == BoundsSites {
+                    if !bounds_check(s.op) || (s.op == IndexPtr && s.z == PreludeIndex) { continue }
+                    if proofs.len() == 0usize { proofs = self.Funcs.get(i).bounds(self.Layouts) }
+                    if proofs.as_view()[j] { continue }
+                } else if kind == CopySites {
+                    if !self.copy_site(s, libraries) { continue }
+                    key = s.ty
+                } else if !allocation(s) {
+                    if s.op != Call && s.op != CallAddr { continue }
+                    if !libraries[self.Funcs.get(s.x).File] || !effects[s.x] { continue }
+                }
+                pos := sites.len()
+                while pos > 0usize {
+                    prev := sites.as_view()[pos - 1usize]
+                    if prev.Start < s.at.Start || (prev.Start == s.at.Start && prev.End < s.at.End) { break }
+                    if prev == s.at && types.as_view()[pos - 1usize] <= key { break }
+                    pos = pos - 1usize
+                }
+                if pos > 0usize && sites.as_view()[pos - 1usize] == s.at && types.as_view()[pos - 1usize] == key { continue }
+                sites.push(s.at)
+                types.push(key)
+                cursor := sites.len() - 1usize
+                while cursor > pos {
+                    swap_at(types.as_edit(), cursor, cursor - 1usize)
+                    swap_at(sites.as_edit(), cursor, cursor - 1usize)
+                    cursor = cursor - 1usize
+                }
+            }
+        }
+        return sites
+    }
+}

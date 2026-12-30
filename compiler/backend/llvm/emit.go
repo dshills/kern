@@ -7,6 +7,7 @@ import (
 	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/ir"
 	"github.com/dshills/kern/compiler/layout"
+	"github.com/dshills/kern/compiler/opt"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/target"
 )
@@ -260,11 +261,15 @@ func (e *emitter) testMain(mod *ir.Module) {
 	start := e.startCall()
 	var b strings.Builder
 	b.WriteString("define i32 @main(i32 %argc, ptr %argv)" + e.attrRef() + " {\nentry:\n")
+	// Keep strtol's end pointer in the fixed frame. An alloca in pick
+	// makes Apple Clang 21 probe an 8-byte dynamic allocation with a
+	// misaligned stack pointer on ARM64, faulting before any test runs.
+	b.WriteString("  %endp = alloca ptr\n")
 	b.WriteString(e.fnLocTable())
 	b.WriteString(e.lineTables())
 	b.WriteString("  %few = icmp slt i32 %argc, 2\n  br i1 %few, label %usage, label %pick\n")
 	b.WriteString("usage:\n  ret i32 2\n")
-	b.WriteString("pick:\n  %endp = alloca ptr\n  %a1p = getelementptr ptr, ptr %argv, i64 1\n  %a1 = load ptr, ptr %a1p\n")
+	b.WriteString("pick:\n  %a1p = getelementptr ptr, ptr %argv, i64 1\n  %a1 = load ptr, ptr %a1p\n")
 	b.WriteString("  %c0 = load i8, ptr %a1\n  %digit0 = sub i8 %c0, 48\n  %isdigit = icmp ult i8 %digit0, 10\n  br i1 %isdigit, label %parse, label %usage\n")
 	b.WriteString("parse:\n  %n = call i64 @strtol(ptr %a1, ptr %endp, i32 10)\n  %end = load ptr, ptr %endp\n  %c = load i8, ptr %end\n  %whole = icmp eq i8 %c, 0\n  br i1 %whole, label %dispatch, label %usage\n")
 	b.WriteString("dispatch:\n")
@@ -273,9 +278,20 @@ func (e *emitter) testMain(mod *ir.Module) {
 		cases = append(cases, fmt.Sprintf("i64 %d, label %%t%d", i, i))
 	}
 	fmt.Fprintf(&b, "  switch i64 %%n, label %%usage [ %s ]\n", strings.Join(cases, " "))
+	hasInputs := false
 	for i, name := range mod.Tests {
 		f := mod.Func(name)
 		fmt.Fprintf(&b, "t%d:\n", i)
+		// The runner supplies one hexadecimal word per scalar argument.
+		// Preserve the program's ordinary argv (executable name only).
+		if f != nil && len(f.Params) > 0 {
+			if !hasInputs {
+				hasInputs = true
+				e.declare("strtoull", "i64 (ptr, ptr, i32)")
+				e.tail.WriteString("@kern.prop.argv = internal global ptr null\n")
+			}
+			fmt.Fprintf(&b, "  %%arity%d = icmp eq i32 %%argc, %d\n  br i1 %%arity%d, label %%args%d, label %%usage\nargs%d:\n  store ptr %%argv, ptr @kern.prop.argv\n", i, 2+len(f.Params), i, i, i)
+		}
 		if f != nil && f.File != "" {
 			fmt.Fprintf(&b, "  call void @kern_set_file(ptr %s)\n", e.fileSym(f.File))
 		}
@@ -292,7 +308,22 @@ func (e *emitter) testMain(mod *ir.Module) {
 		if i < len(mod.TestSetup) && mod.TestSetup[i] != "" {
 			fmt.Fprintf(&e.tail, "  call void %s() noinline\n", fnSym(mod.TestSetup[i]))
 		}
-		fmt.Fprintf(&e.tail, "  call void %s() noinline\n", fnSym(name))
+		var args []string
+		if f != nil && len(f.Params) > 0 {
+			e.tail.WriteString("  %argv = load ptr, ptr @kern.prop.argv\n")
+			for j, param := range f.Params {
+				fmt.Fprintf(&e.tail, "  %%slot%d = getelementptr ptr, ptr %%argv, i64 %d\n  %%text%d = load ptr, ptr %%slot%d\n", j, j+2, j, j)
+				fmt.Fprintf(&e.tail, "  %%word%d = call i64 @strtoull(ptr %%text%d, ptr null, i32 16)\n", j, j)
+				ty := e.paramType(param)
+				arg := fmt.Sprintf("%%word%d", j)
+				if ty != "i64" {
+					fmt.Fprintf(&e.tail, "  %%arg%d = trunc i64 %s to %s\n", j, arg, ty)
+					arg = fmt.Sprintf("%%arg%d", j)
+				}
+				args = append(args, ty+" "+arg)
+			}
+		}
+		fmt.Fprintf(&e.tail, "  call void %s(%s) noinline\n", fnSym(name), strings.Join(args, ", "))
 		if i < len(mod.TestTeardown) && mod.TestTeardown[i] != "" {
 			fmt.Fprintf(&e.tail, "  call void %s() noinline\n", fnSym(mod.TestTeardown[i]))
 		}
@@ -381,6 +412,8 @@ type fnEmit struct {
 	ssaVal   map[*ir.Local]string // current SSA register/constant for each promoted local
 	ssaStr   map[*ir.Local][]byte // propagated string literal bytes for promoted locals
 	ssaTag   map[*ir.Local]int    // propagated payload-free union tags for promoted locals
+
+	wideLatch *ir.Block // back edge of the long-input reduction loop
 }
 
 // trapEdge is one check's branch into the function's shared trap block:
@@ -737,7 +770,11 @@ func (e *emitter) function(f *ir.Func) {
 		e.rec.f, e.rec.b, e.rec.in = f, nil, nil
 		defer func() { e.rec.f, e.rec.b, e.rec.in = nil, nil, nil }()
 	}
-	fe := &fnEmit{e: e, f: f, vals: map[*ir.Value]string{}, accs: map[*ir.Value]bool{}, addrs: map[*ir.Value]string{}, strs: map[*ir.Value][]byte{}, tags: map[*ir.Value]int{}, packed: map[*ir.Value]bool{}, labels: map[*ir.Block]string{}, ssa: planSSA(e, f), ssaVal: map[*ir.Local]string{}, ssaStr: map[*ir.Local][]byte{}, ssaTag: map[*ir.Local]int{}}
+	var wideLatch *ir.Block
+	if e.opts.Release && strings.HasPrefix(e.opts.Triple, "x86_64-") && !e.opts.Freestanding && e.dbg == nil && e.rec == nil {
+		f, wideLatch = opt.VersionWordSum(f)
+	}
+	fe := &fnEmit{e: e, f: f, wideLatch: wideLatch, vals: map[*ir.Value]string{}, accs: map[*ir.Value]bool{}, addrs: map[*ir.Value]string{}, strs: map[*ir.Value][]byte{}, tags: map[*ir.Value]int{}, packed: map[*ir.Value]bool{}, labels: map[*ir.Block]string{}, ssa: planSSA(e, f), ssaVal: map[*ir.Local]string{}, ssaStr: map[*ir.Local][]byte{}, ssaTag: map[*ir.Local]int{}}
 	for _, b := range f.Blocks {
 		fe.labels[b] = fmt.Sprintf("bb%d", b.ID)
 	}
@@ -788,9 +825,9 @@ func (e *emitter) function(f *ir.Func) {
 			fmt.Fprintf(&fe.pstores, "  %%p%d.env = getelementptr %s, ptr %%env, i32 0, i32 %d\n  %%p%d = load %s, ptr %%p%d.env\n", i, e.envType(f), i, i, pt, i)
 			if fe.ssa.paramAddr[p] == "" {
 				if isZeroSize(p.Type) {
-			continue
-		}
-		fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
+					continue
+				}
+				fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
 			}
 			continue
 		}
@@ -801,9 +838,9 @@ func (e *emitter) function(f *ir.Func) {
 			}
 			if fe.ssa.paramAddr[p] == "" {
 				if isZeroSize(p.Type) {
-			continue
-		}
-		fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
+					continue
+				}
+				fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
 			}
 			continue
 		}
@@ -846,7 +883,11 @@ func (e *emitter) function(f *ir.Func) {
 			fmt.Fprintf(&fe.pstores, "  call void @llvm.dbg.declare(metadata ptr %s, metadata !%d, metadata !DIExpression()), !dbg %s\n", fe.local(l), varID, loc)
 		}
 	}
+	skip, choices := fe.shareArms()
 	for _, b := range f.Blocks {
+		if skip[b] {
+			continue
+		}
 		fe.cur = b
 		fmt.Fprintf(&fe.body, "%s:\n", fe.labels[b])
 		fe.curLabel = fe.labels[b]
@@ -858,6 +899,11 @@ func (e *emitter) function(f *ir.Func) {
 				e.rec.f, e.rec.b, e.rec.in = f, b, in
 			}
 			fe.instr(in)
+			if x, ok := in.(*ir.Const); ok {
+				if c, shared := choices[x]; shared {
+					fe.selectArmConstant(x, c)
+				}
+			}
 		}
 		if e.rec != nil {
 			e.rec.b, e.rec.in = b, nil

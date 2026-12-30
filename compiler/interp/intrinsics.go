@@ -98,7 +98,7 @@ func init() {
 			tty := false
 			switch int32(a[0].(Int).Bits) {
 			case 0:
-				tty = isTerminal(os.Stdin)
+				tty = it.sh.stdin == nil && isTerminal(os.Stdin)
 			case 1:
 				tty = isTerminal(it.out)
 			case 2:
@@ -143,7 +143,9 @@ func init() {
 			buf := make([]byte, seq.length())
 			var n int
 			var err error
-			if fd == 0 {
+			if fd == 0 && it.sh.stdin != nil {
+				n = it.readInput(buf)
+			} else if fd == 0 {
 				if p := it.pumpIfStarted(); p != nil {
 					r := p.read(buf, 0, false)
 					if r > 0 {
@@ -181,7 +183,9 @@ func init() {
 			timeout := time.Duration(min(a[2].(Int).Bits, uint64(1<<63-1)))
 			buf := make([]byte, seq.length())
 			var r int64
-			if fd == 0 {
+			if fd == 0 && it.sh.stdin != nil {
+				r = int64(it.readInput(buf))
+			} else if fd == 0 {
 				r = it.stdinPump().read(buf, timeout, true)
 			} else {
 				f := it.openFile(fd)
@@ -646,7 +650,11 @@ func init() {
 			sc := acc(a[1]).Ref.get().(*Scope)
 			j := &Join{done: make(chan struct{})}
 			sc.Joins = append(sc.Joins, j)
-			it.spawned(a[0].(FuncVal).Name, a[2:], func(child *Interp, v Value, tr *Trap) { j.Result, j.trap, j.Done = v, tr, true; close(j.done); child.schedWake(j.done) })
+			it.spawned(a[0].(FuncVal).Name, a[2:], func(child *Interp, v Value, tr *Trap) {
+				j.Result, j.trap, j.Done = v, tr, true
+				close(j.done)
+				child.schedWake(j.done)
+			})
 			it.schedYield()
 			return []Value{&Union{Tag: 0, Fields: []Value{j}}}
 		},
@@ -871,7 +879,7 @@ func init() {
 			}
 			return []Value{acc}
 		},
-		"exit":      func(it *Interp, a []Value, _ callCtx) []Value { panic(exitCode(signedOf(a[0].(Int)))) },
+		"exit": func(it *Interp, a []Value, _ callCtx) []Value { panic(exitCode(signedOf(a[0].(Int)))) },
 		"yield_now": func(it *Interp, a []Value, _ callCtx) []Value {
 			if it.sh.sched != nil {
 				it.schedYield()

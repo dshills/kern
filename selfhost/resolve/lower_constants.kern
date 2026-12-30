@@ -1,0 +1,237 @@
+module resolve
+import "syntax"
+import "ir"
+import "std/str"
+
+// Keyed by declaration so imported names share the same initializer.
+struct Constant { root: usize; table: usize; initializer: usize; active: bool }
+
+func decimal_text(f: view[Unit], n: usize) -> str.String {
+    text := str.String.new()
+    if f.ast.kind(n) == syntax.N_INT {
+        if f.ast.flagged(n, syntax.F_VIEW) { text.push(45u8) }
+        text.push_u64(f.ast.number(n))
+        text.push_str(".0")
+    } else {
+        // Leave the decimal-to-binary rounding to LLVM. Its
+        // floating literal syntax requires a decimal point.
+        end := len(f.ast.spelling(n)) - len(f.ast.suffix(n))
+        point := false
+        for i in 0usize..end {
+            ch := f.ast.spelling(n)[i]
+            if ch == 95u8 { continue }
+            if ch == 46u8 { point = true }
+            if !point && (ch == 69u8 || ch == 101u8) { text.push_str(".0"); point = true }
+            text.push(ch)
+        }
+        if !point { text.push_str(".0") }
+    }
+    return text
+}
+
+impl Lowering {
+    func constant_value(edit self, f: view[Unit], n: usize, fn: edit[ir.Function], ty: usize, v: Constant, errors: edit[Diagnostics]) -> usize {
+        at := ir_span(f, n)
+        if v.root != 0usize { return self.data.scalar(fn, v.root, at) }
+        if v.initializer == 0usize {
+            f.error(n, "IR_UNSUPPORTED", "missing constant initializer", errors)
+            return 0usize
+        }
+        target := self.request(f, n, v.initializer, 0usize, 0usize, errors)
+        return fn.emit(ir.Op(ir.Call, ty, target, 0usize, 0usize, at))
+    }
+}
+
+impl Typing {
+    // Resolve references before attempting a fold, even inside expressions
+    // that will require code. The saved offset is the referring file's.
+    func prepare_constant(edit self, g: view[Graph], idx: view[Index], id: usize, ctx: edit[Lowering], program: edit[ir.Program], errors: edit[Diagnostics]) {
+        cached := ctx.constants.as_view()[id]
+        if cached.root != 0usize || cached.initializer != 0usize { return }
+        site := idx.decls.as_view()[id - 1usize].at
+        if cached.active {
+            g.files.get(site.file).error(site.node, "IR_UNSUPPORTED", "cyclic constant initializer", errors)
+            return
+        }
+        with entry := ctx.constants.at(id) { entry.active = true }
+        saved := self.offset
+        self.offset = self.offsets.as_view()[site.file]
+        init := g.files.get(site.file).ast.child(site.node, 1usize)
+        self.constant_inputs(g, idx, site.file, init, ctx, program, errors)
+        if errors.len() == 0usize {
+            self.lower_constant(g.files.get(site.file), site, ctx, program, errors)
+        }
+        self.offset = saved
+    }
+
+    func constant_inputs(edit self, g: view[Graph], idx: view[Index], fid: usize, n: usize, ctx: edit[Lowering], program: edit[ir.Program], errors: edit[Diagnostics]) {
+        if n == 0usize || errors.len() != 0usize { return }
+        k := g.files.get(fid).ast.kind(n)
+        if (k == syntax.N_IDENT || k == syntax.N_FIELDX) && self.symbol(n).kind == syntax.N_CONST {
+            id := self.id(n)
+            self.prepare_constant(g, idx, id, ctx, program, errors)
+            return
+        }
+        for j in 0usize..g.files.get(fid).ast.child_count(n) {
+            child := g.files.get(fid).ast.child(n, j)
+            self.constant_inputs(g, idx, fid, child, ctx, program, errors)
+        }
+    }
+
+    func lower_constant(edit self, f: view[Unit], site: Ref, ctx: edit[Lowering], program: edit[ir.Program], errors: edit[Diagnostics]) {
+        n := site.node
+        declared := self.fact(n)
+        bytes := self.shape(declared).tag == VIEW && self.shape(self.value(declared)).tag == SLICE && self.shape(self.value(declared)).a == U8
+        if bytes { declared = self.value(declared) }
+        ty := self.lower_type(f, n, declared, ctx, errors)
+        if errors.len() != 0usize { return }
+        init := f.ast.child(n, 1usize)
+        result := zero[Constant]()
+        tls := f.ast.kind(n) == syntax.N_GLOBAL
+        if ir.Owns(ctx.layouts, ty) {
+            f.error(n, "IR_UNSUPPORTED", "global storage requires a Copy type", errors)
+            return
+        }
+        result.root = self.fold(f, init, ty, ctx, errors)
+        if errors.len() != 0usize { return }
+        if bytes {
+            // A literal view already has static storage. Never put a
+            // borrowed descriptor or a pointer to a temporary in a table.
+            if tls || result.root == 0usize {
+                f.error(init, "IR_UNSUPPORTED", "expected a string literal or constant byte view", errors)
+                return
+            }
+        } else if result.root == 0usize {
+            if tls { f.error(init, "IR_UNSUPPORTED", "expected a static thread-local initializer", errors); return }
+            // A call or operator is evaluated at every use. Queue a normal
+            // function in the defining module so diagnostics, private names
+            // and source locations still refer to the initializer.
+            result.initializer = self.offset + n
+            source := program.Files.len()
+            if site.file != 0usize { source = site.file - 1usize }
+            with def := ctx.templates.at(result.initializer) {
+                def = Template { file: site.file, source: source, node: n, owner: 0usize, vars: 0usize }
+            }
+        } else if tls || ty >= ir.Aggregate {
+            program.Tables.push(ir.Table { Ty: ty, Root: result.root, ThreadLocal: tls })
+            result.table = program.Tables.len()
+        }
+        with entry := ctx.constants.at(self.id(n)) { entry = result }
+    }
+
+    func fold(edit self, f: view[Unit], n: usize, ty: usize, ctx: edit[Lowering], errors: edit[Diagnostics]) -> usize {
+        if errors.len() != 0usize { return 0usize }
+        k := f.ast.kind(n)
+        at := ir_span(f, n)
+        a := f.ast.child(n, 0usize)
+        if k == syntax.N_PAREN { return self.fold(f, a, ty, ctx, errors) }
+        if k == syntax.N_STRING {
+            index := ctx.data.Strings.len()
+            ctx.data.Strings.push(f.ast.string_literal(n))
+            return ctx.data.add(ir.Op(ir.Bytes, ty, index, 0usize, 0usize, at))
+        }
+        if k == syntax.N_BOOL {
+            bit := 0u64
+            if f.ast.flagged(n, syntax.F_VIEW) { bit = 1u64 }
+            return ctx.data.add(ir.Number(ty, bit, false, at))
+        }
+        if ir.Floating(ty) && (k == syntax.N_FLOAT || k == syntax.N_INT || k == syntax.N_UNARY) {
+            literal := n
+            negate := false
+            while f.ast.kind(literal) == syntax.N_PAREN || f.ast.kind(literal) == syntax.N_UNARY {
+                if f.ast.kind(literal) == syntax.N_UNARY {
+                    if !str.equal(f.ast.spelling(literal), "-") { return 0usize }
+                    negate = !negate
+                }
+                literal = f.ast.child(literal, 0usize)
+            }
+            if f.ast.kind(literal) != syntax.N_FLOAT && f.ast.kind(literal) != syntax.N_INT { return 0usize }
+            text := decimal_text(f, literal)
+            if negate {
+                signed := str.String.new()
+                if str.starts_with(text.as_view(), "-") { signed.push_str(text.as_view()[1usize:]) } else {
+                    signed.push(45u8)
+                    signed.push_str(text.as_view())
+                }
+                text = signed
+            }
+            index := ctx.data.Strings.len()
+            ctx.data.Strings.push(text)
+            return ctx.data.add(ir.Op(ir.Decimal, ty, index, 0usize, 0usize, at))
+        }
+        if k == syntax.N_INT { return ctx.data.add(ir.Number(ty, f.ast.number(n), f.ast.flagged(n, syntax.F_VIEW), at)) }
+        if k == syntax.N_CALL {
+            name := a
+            if f.ast.kind(name) == syntax.N_INDEX { name = f.ast.child(name, 0usize) }
+            if self.symbol(name).prelude && self.symbol(name).intrinsic && str.equal(f.ast.spelling(name), "zero") {
+                return ctx.data.add(ir.Op(ir.Zero, ty, 0usize, 0usize, 0usize, at))
+            }
+            return 0usize
+        }
+        if (k == syntax.N_IDENT || k == syntax.N_FIELDX) && self.symbol(n).kind == syntax.N_CONST {
+            return ctx.constants.as_view()[self.id(n)].root
+        }
+        if k == syntax.N_FIELDX || k == syntax.N_INDEX {
+            base := self.value(self.fact(a))
+            parent := self.lower_type(f, a, base, ctx, errors)
+            if parent < ir.Aggregate || errors.len() != 0usize { return 0usize }
+            pos := 0usize
+            if k == syntax.N_FIELDX {
+                if ctx.layouts.get(parent - ir.Aggregate).Kind != ir.Record { return 0usize }
+                pos = self.ordinal(base, f.ast.spelling(n))
+            } else {
+                if ctx.layouts.get(parent - ir.Aggregate).Kind != ir.Fixed { return 0usize }
+                index := f.ast.child(f.ast.child(n, 1usize), 0usize)
+                if f.ast.kind(index) != syntax.N_INT || f.ast.flagged(index, syntax.F_VIEW) { return 0usize }
+                pos = usize(f.ast.number(index))
+            }
+            if pos >= ctx.layouts.get(parent - ir.Aggregate).Count { return 0usize }
+            root := self.fold(f, a, parent, ctx, errors)
+            if root == 0usize { return 0usize }
+            return ctx.data.part(root, pos, ty, at)
+        }
+        if ty < ir.Aggregate || (k != syntax.N_ARRAYLIT && k != syntax.N_STRUCTLIT) { return 0usize }
+        list := a
+        if k == syntax.N_STRUCTLIT { list = f.ast.child(n, 1usize) }
+        count := f.ast.child_count(list)
+        if count != ctx.layouts.get(ty - ir.Aggregate).Count { return 0usize }
+        children := Vec[usize].new()
+        children.resize(count, 0usize)
+        for j in 0usize..count {
+            item := f.ast.child(list, j)
+            index := j
+            field := 0usize
+            if k == syntax.N_STRUCTLIT {
+                index = self.ordinal(self.fact(n), f.ast.spelling(item))
+                item = f.ast.child(item, 0usize)
+                field = index
+            }
+            if index >= count || children.as_view()[index] != 0usize { return 0usize }
+            inner := ctx.layouts.get(ty - ir.Aggregate).Fields.as_view()[field]
+            child := self.fold(f, item, inner, ctx, errors)
+            if child == 0usize { return 0usize }
+            with slot := children.at(index) { slot = child }
+        }
+        return ctx.data.group(ty, children.as_view(), at)
+    }
+
+    func lower_initializer(edit self, f: view[Unit], def: Template, ctx: edit[Lowering], program: edit[ir.Program], errors: edit[Diagnostics]) {
+        n := def.node
+        init := f.ast.child(n, 1usize)
+        at := ir_span(f, init)
+        name := str.String.from(f.ast.module_name())
+        name.push_str(".const.")
+        name.push_str(f.ast.spelling(n))
+        ty := self.lower_type(f, n, self.fact(n), ctx, errors)
+        fn := ir.NewFunction(name, def.source, ty, 0usize)
+        start := fn.label()
+        fn.start(start, at)
+        value := self.lower_expr(f, init, ctx, fn, errors)
+        if errors.len() != 0usize { return }
+        if !fn.closed() {
+            fn.cleanup(ctx.layouts, 0usize, at)
+            fn.effect(ir.Return, value, 0usize, 0usize, at)
+        }
+        program.Funcs.push(fn)
+    }
+}

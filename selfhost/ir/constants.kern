@@ -1,0 +1,143 @@
+module ir
+import "std/str"
+
+// Values form a postorder DAG. IDs are one-based so a failed fold is
+// distinct from the zero initializer, even for a zero-sized record.
+struct StaticData nocopy {
+    Values: Vec[Step]
+    Children: Vec[usize]
+    Strings: Vec[str.String]
+}
+
+func NewData() -> StaticData {
+    return StaticData { Values: Vec[Step].new(), Children: Vec[usize].new(), Strings: Vec[str.String].new() }
+}
+
+struct Table { Ty: usize; Root: usize; ThreadLocal: bool }
+
+impl StaticData {
+    func add(edit self, s: Step) -> usize {
+        self.Values.push(s)
+        return self.Values.len()
+    }
+
+    func group(edit self, ty: usize, children: view[]usize, at: Span) -> usize {
+        start := self.Children.len()
+        self.Children.extend(children)
+        return self.add(Op(Construct, ty, start, len(children), 0usize, at))
+    }
+
+    func part(edit self, id: usize, index: usize, ty: usize, at: Span) -> usize {
+        s := self.Values.as_view()[id - 1usize]
+        if s.op == Zero { return self.add(Op(Zero, ty, 0usize, 0usize, 0usize, at)) }
+        if s.op != Construct || index >= s.y { return 0usize }
+        return self.Children.as_view()[s.x + index]
+    }
+
+    func scalar(view self, fn: edit[Function], id: usize, at: Span) -> usize {
+        s := self.Values.as_view()[id - 1usize]
+        s.at = at
+        if s.op == Decimal || s.op == Bytes {
+            text := str.String.from(self.Strings.get(s.x).as_view())
+            s.x = fn.Strings.len()
+            fn.Strings.push(text)
+        }
+        return fn.emit(s)
+    }
+
+    func valid(view self, layouts: view[Vec[Layout]]) -> bool {
+        for i in 0usize..self.Values.len() {
+            s := self.Values.as_view()[i]
+            if s.ty == Void || s.ty >= Aggregate + layouts.len() || Owns(layouts, s.ty) { return false }
+            if s.op == Literal {
+                if !valid_number(s) { return false }
+            } else if s.op == Bytes {
+                if !sequence(layouts, s.ty) || layouts.get(s.ty - Aggregate).Fields.as_view()[0usize] != Byte || s.x >= self.Strings.len() { return false }
+            } else if s.op == Decimal {
+                if !Floating(s.ty) || s.x >= self.Strings.len() || !valid_decimal(self.Strings.get(s.x).as_view()) { return false }
+            } else if s.op == Zero {
+                if !zero_type(layouts, s.ty) { return false }
+            } else if s.op == Construct && s.ty >= Aggregate {
+                if s.x > self.Children.len() || s.y > self.Children.len() - s.x { return false }
+                with l := layouts.get(s.ty - Aggregate) {
+                    if (l.Kind != Record && l.Kind != Fixed) || s.y != l.Count { return false }
+                    for j in 0usize..s.y {
+                        child := self.Children.as_view()[s.x + j]
+                        field := j
+                        if l.Kind == Fixed { field = 0usize }
+                        if child == 0usize || child > i || self.Values.as_view()[child - 1usize].ty != l.Fields.as_view()[field] { return false }
+                    }
+                }
+            } else { return false }
+        }
+        return true
+    }
+}
+
+func zero_type(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    return ty != Void && (ty < Aggregate || layouts.get(ty - Aggregate).Kind != Callback && !closure_type(layouts, ty)) && !sequence(layouts, ty) && !access_group(layouts, ty) && !Owns(layouts, ty)
+}
+
+// LLVM wants an exactly representable float constant. A normal Kern
+// expression truncates a double at runtime. For a global, round it here
+// and print the widened value with enough digits to recover every bit.
+func single_literal(o: edit[str.String], text: view[]u8) {
+    v := f64(f32(str.str_parse_f64(text)))
+    if v - v != 0.0f64 {
+        if v < 0.0f64 { o.push_str("0xFFF0000000000000") } else { o.push_str("0x7FF0000000000000") }
+        return
+    }
+    var buf: [40]u8 = zero()
+    end := str.str_f64_digits(v, buf)
+    for j in 0usize..end {
+        if (buf[j] == 101u8 || buf[j] == 69u8) && j <= 2usize { o.push_str(".0") }
+        o.push(buf[j])
+    }
+}
+
+impl Program {
+    func initializer(view self, o: edit[str.String], id: usize, llvm: bool) {
+        s := self.Data.Values.as_view()[id - 1usize]
+        if s.op == Zero { o.push_str("zeroinitializer"); return }
+        if s.op == Literal { literal_value(o, s); return }
+        if s.op == Decimal {
+            with text := self.Data.Strings.get(s.x).as_view() {
+                if llvm && s.ty == Single { single_literal(o, text) } else { o.push_str(text) }
+            }
+            return
+        }
+        kind := self.Layouts.get(s.ty - Aggregate).Kind
+        if kind == Fixed {
+            if llvm {
+                ref(o, "{ [", s.y)
+                o.push_str(" x ")
+                type_name(o, self.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize], true)
+                o.push_str("] ")
+            }
+            o.push(91u8)
+        } else if llvm && self.Layouts.get(s.ty - Aggregate).Packed { o.push_str("<{ ") } else { o.push_str("{ ") }
+        for j in 0usize..s.y {
+            if j != 0usize { o.push_str(", ") }
+            child := self.Data.Children.as_view()[s.x + j]
+            if llvm { type_name(o, self.Data.Values.as_view()[child - 1usize].ty, true); o.push(32u8) }
+            self.initializer(o, child, llvm)
+        }
+        if kind == Fixed { o.push(93u8) }
+        if kind == Record || llvm { o.push_str(" }") }
+        if llvm && self.Layouts.get(s.ty - Aggregate).Packed { o.push(62u8) }
+    }
+
+    func constant_tables(view self, o: edit[str.String], llvm: bool) {
+        for i in 0usize..self.Tables.len() {
+            table := self.Tables.as_view()[i]
+            ref(o, "@table.", i)
+            if table.ThreadLocal {
+                if llvm { o.push_str(" = internal thread_local global ") } else { o.push_str(" = thread_local ") }
+            } else if llvm { o.push_str(" = private constant ") } else { o.push_str(" = const ") }
+            type_name(o, table.Ty, llvm)
+            o.push(32u8)
+            self.initializer(o, table.Root, llvm)
+            o.push(10u8)
+        }
+    }
+}

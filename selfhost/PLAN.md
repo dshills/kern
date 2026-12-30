@@ -1,0 +1,1354 @@
+# Compiling Kern with Kern
+
+The compiler in this directory rebuilds itself. On Linux x86-64 and
+macOS arm64, a Kern-built compiler produced the same LLVM as its parent
+and child, and stages 2 and 3 produced identical binaries on each host.
+The hosted compiler still relies on Clang, the C runtime and a subset of
+the language. The Go implementation remains the reference and shipping CLI.
+
+## Try it
+
+Run from the repository root on Linux or macOS with Clang available.
+The first command also needs Go unless you supply a verified seed.
+
+```sh
+scripts/bootstrap.sh
+scripts/selfhost-rebuild.sh
+dist/bootstrap/kern-self index selfhost/main.kern
+dist/bootstrap/kern-front resolve selfhost/main.kern
+dist/bootstrap/kern-front types selfhost/main.kern
+(cd selfhost && ../dist/bootstrap/kern-front types --release --std ../std)
+dist/bootstrap/kern-front syntax selfhost/main.kern selfhost/syntax/*.kern
+dist/bootstrap/kern-front syntax --bodyless std/*.kern
+printf 'module demo\nconst π: u64 = 3u64\n' | dist/bootstrap/kern-front lex -
+printf 'module demo\nfunc f() {}\n' | dist/bootstrap/kern-front parse --spans -
+```
+
+| Command | Result |
+| --- | --- |
+| `lex FILE` | Token byte ranges and kinds followed by a tab and hex-encoded text. Strings are decoded. Includes implicit newlines and EOF. |
+| `parse [--spans] [--bodyless] FILE` | The Go parser's tree dump, optionally with byte spans. |
+| `index [--bodyless] FILE` | Module, import and declaration counts, then top-level entries and their byte ranges in source order. |
+| `syntax [--bodyless] FILE...` | Parse each input independently. Silent on success. |
+| `resolve [--release] [--bindings] [--std DIR] [FILE...]` | Load a project and print each file and module ID, followed by declaration and binding counts. |
+| `types [--release] [--show-types] [--std DIR] [FILE...]` | Resolve the project and run the experimental type and ownership checks. Optional output includes source ranges, inferred types and deferred expressions. |
+| `emit-ir [--release] [--stack-bytes=N] [--std DIR] [FILE...]` | Print the validated typed IR with source byte ranges. |
+| `emit-llvm [--release] [--stack-bytes=N] [--std DIR] [FILE...]` | Render that IR as LLVM text for the hosted runtime. |
+| `emit-tests [--release] [--stack-bytes=N] [--std DIR] [FILE...]` | Discover test files in reachable project modules and emit a native test driver as LLVM text. |
+
+The single-file commands and `syntax` accept `-` for stdin. Use `--bodyless`
+for standalone standard library sources. Offsets count bytes from zero and
+exclude the end. Diagnostics go to stderr. Exit status 1 means invalid
+input or a project loading or resolution error. Status 2 means incorrect
+usage or an unhandled I/O failure.
+
+## Hosted commands
+
+After bootstrap, `dist/bootstrap/kern-self` can format, preview edits, check, inspect,
+build, run and test a project directly. The [driver](resolve/driver.kern) runs the compiler
+passes in process and invokes Clang with an argument vector. It needs the
+standard library, hosted C runtime and, for tests, the C test helper.
+It locates them relative to the executable in `dist/bootstrap`. For a
+copied compiler, point `--root DIR` or `KERN_ROOT` at the checkout.
+An explicit `--std DIR` overrides the library directory.
+
+```sh
+compiler="$PWD/dist/bootstrap/kern-self"
+"$compiler" check selfhost/main.kern
+"$compiler" show-effects examples/selfhost_ir/main.kern
+"$compiler" build --opt=release -o dist/bootstrap/kawk examples/kawk/kawk.kern
+printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2 }'
+(cd examples/testing && "$compiler" test)
+```
+
+| Command | Behavior |
+| --- | --- |
+| `check [FILE...]` | Check names, types, ownership, test declarations and declared budgets. Report project files and diagnostics. |
+| `dev [--stdio \| --once] [--check-only \| --build -o PATH] [FILE...]` | Watch a project, run one cycle or accept commands on stdin. |
+| `format [--human] [FILE...]` | Return formatted entry files as JSON, or print source with `--human`. Leaves files untouched. |
+| `apply-structured-edit` | Read one JSON request on stdin, apply all operations in memory and check the resulting project. |
+| `show-effects [--target=TRIPLE] [FILE...]` | Report allocation, traps, spawning, unsafe operations and confidence for each function. Works without a main function. |
+| `build [-o FILE] [--emit-llvm=FILE] [--tests] [FILE...]` | Enforce budgets and link a hosted executable. Optionally save the LLVM passed to Clang or build a test runner. |
+| `run [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
+| `test [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
+
+The hosted commands read `entry`, `output`, `opt`, `stack_bytes` and
+`env` (hosted only) from `kern.mod`. They reject unsupported manifest
+fields. A manifest output is relative to the project root and cannot
+contain `..`. A command-line `-o` is relative to the working directory.
+Use `--opt=debug` or `--opt=release` to override the manifest. The three
+commands that link accept `--stack-bytes=N`, repeated `--c-source=FILE.c`
+and debug-only `--test-hooks`. A source or link error leaves an existing
+binary in place. The compiler renames a completed file into place and
+stages a sibling copy if the temporary directory is on a different mount.
+
+Use `--trim-paths` with `build`, `run`, `test`, `emit-llvm` or `emit-tests`
+to record source files beneath the working directory as relative paths
+in the runtime file table. Files outside the directory keep their paths.
+The option preserves line numbers, byte spans, compiler diagnostics and
+string literals. The default behavior is unchanged.
+
+### Inspecting effects
+
+`show-effects` writes schema 0.6 JSON. The target label comes from
+`--target=TRIPLE`, the manifest's `target` field or the host, in that order.
+Setting a label does not enable cross-compilation. The command excludes
+test files and can inspect a program that exceeds a declared budget.
+
+The [analysis](ir/effects.kern) follows direct calls, release hooks and
+destructors through nested owned values. An indirect call gets the
+conservative `unknown` label. A foreign call is `assumed-unsafe`. A
+`proven` summary can still include traps. As specified by the
+[trap kinds schema](../specs/effect-trap-kinds/SPEC.md), `stack` is excluded
+and `traps` is true exactly when `trap_kinds` is nonempty.
+
+For inspection, the compiler lowers the prelude implementations of `Vec`
+and `Box` and preserves source checks before execution-only loop changes.
+Use debug mode to compare full function lists. The release inliners can
+remove different functions.
+
+### Structured output
+
+`check` and `test` return a single schema 0.6 JSON object on stdout.
+`build` and `run` also use JSON for compiler errors. A successful build
+stays silent and a launched program owns its standard streams. Use
+`--human` for text or `--json` for the default format. Inspection commands
+such as `types` and `emit-llvm` retain their own formats.
+
+The [diagnostic writer](resolve/diagnostic.kern) preserves the source path
+and half-open byte range separately, escapes arbitrary text and sorts
+findings by file, start and code. A failed check can still report which
+files it read. Project and flag errors have a null result. JSON exits are
+0 for success, 1 for failing tests, 2 for input diagnostics and 3 for an
+internal failure. The rules in [rules.kern](resolve/rules.kern) ship with
+the seed. After updating the Go registry, regenerate and verify them with
+
+```sh
+go run ./selfhost/tools/rules > selfhost/resolve/rules.kern
+go test ./selfhost/tools/rules
+```
+
+### Running selected tests
+
+```sh
+dist/bootstrap/kern-self test --human --jobs=2 --run='^stack\.test_push_' examples/testing/app.kern
+```
+
+The [filter](resolve/filter.kern) matches qualified names such as
+`stack.test_push_pop`. It supports anchors, groups, alternation, repetition,
+ASCII classes, UTF-8 literals, a dot per Unicode code point, `\d`, `\w`,
+`\s` and a leading `(?i)` for ASCII case folding. Use Go for the full
+regexp syntax, including Unicode classes, word boundaries and scoped flags.
+Invalid or unsupported expressions report `CLI_INVALID_FLAGS`. All test
+signatures and directives are checked before selection. If nothing matches,
+the hosted runner returns an empty suite without generating a test binary.
+
+The [native suite](resolve/suite.kern) builds both configurations before
+starting workers. `--jobs` accepts 1 through 256 and defaults to the
+available CPU count. Debug finishes before release starts. Reports keep
+file and declaration order regardless of completion order.
+Each test has a fresh process. On Linux, supervised test children disable
+core dumps to avoid delays from crash reporters. Run the test binary by
+ordinal to debug with the system's normal core dump settings.
+
+File-local `setup` and `teardown` share the test's thread-local state.
+Tests and hooks can use `provide` to call helpers that need capabilities.
+The runner cannot supply a `needs` clause on the test or hook itself. A trap or
+exit ends that run immediately. Expected identity traps run only in debug.
+The default deadline is 10 seconds per run. `--timeout` accepts 1 to 3600
+seconds and expiry stops the test's process group.
+
+The [report](resolve/report.kern) includes the first 65,536 stdout bytes
+per run. The [supervisor](test_runner.c) keeps the last 65,536 stderr bytes
+for trap and assertion records. For two configurations it stores overflow
+from debug in a private temporary file and compares release byte for byte
+before cleanup. A timeout takes precedence over a mismatch, which takes
+precedence over a failed expectation. An empty suite succeeds.
+
+### Native property tests
+
+```sh
+compiler="$PWD/dist/bootstrap/kern-self"
+(cd examples/properties && "$compiler" test --human --seed=42 --cases=100 --capture)
+(cd examples/properties && "$compiler" test --human --run=round_trip --replay=ff,1,1)
+```
+
+Use `//! prop:` on an integer or boolean parameter list, or draw choices
+inside a zero-argument test with `std/prop`. The [generator](resolve/property.kern)
+accepts `cases=N`, `seed=N` and inclusive `range.NAME=LOW..=HIGH`.
+Each trial starts a fresh process per selected mode with the same inputs.
+Properties run in order after the ordinary parallel workers finish.
+The [shrinker](resolve/trials.kern) tries up to 256 probes, retaining the
+observed failure and its output. `--replay` runs one hexadecimal choice
+tape exactly. Use `-` for the empty tape.
+
+[Saved inputs](resolve/regression.kern) run in filename order before new
+cases. A changed argument name, type or range can invalidate a case.
+The runner reports `TEST_REGRESSION` before starting tests when that happens.
+[Capture](resolve/capture.kern) uses `shasum -a 256` for the same filenames
+as Go and publishes with a hard link on the project filesystem. A failed
+write returns exit 2 and retains the test report. Passing cases and timeouts
+create no files. An explicit replay skips the corpus unless `--capture`
+also needs to check for an existing file.
+
+### Native development sessions
+
+Use the [native driver](resolve/dev.kern) in a hosted project. It runs
+the tests immediately and watches for saves. Use `--check-only` to check
+without executing code, or `--build -o PATH` to update an application.
+`--once` runs one cycle. `--json` switches watch or single-cycle output
+to one JSON object per cycle. Interrupt or terminate a watcher to stop it.
+
+```sh
+compiler="$PWD/dist/bootstrap/kern-self"
+(cd examples/testing && "$compiler" dev --once --check-only)
+(cd examples/testing && printf 'check\ncheck\ntest\ntest\nrun\n' | "$compiler" dev --stdio)
+```
+
+For an editor, keep `dev --stdio` open and send one command per line.
+The driver flushes a schema 0.6 response before waiting for more input.
+Close stdin to end the session. A bad command does not consume a sequence
+number. Check `ok` and `diagnostics` on every response.
+
+| Request | Work |
+| --- | --- |
+| `check` | Rediscover imports and test siblings. Check the current snapshot including tests. |
+| `test` | Run native tests in fresh processes. Use startup flags such as `--run=REGEXP`, `--jobs=N`, `--cases=N`, `--seed=N`, `--replay=TAPE` and `--capture`. Read saved cases again on each request. |
+| `capture` | Save the last failing property's minimized input without rerunning it. Send this before the next cycle. |
+| `run` | Run the application in a new process. Optionally send `run {"args":["one"],"stdin":"two\n"}`. |
+| `build` | Publish the application to the output set by `dev --stdio -o PATH`. A failed compile leaves the prior executable in place. |
+
+`run` and `build` share an application snapshot that excludes automatically
+discovered test files. `test` and `check` share a separate snapshot. The
+default optimization mode is debug unless the manifest or `--opt` selects
+release. Native execution and building need Clang. Use trusted code. A
+program has the normal access of a local process. The run request returns
+up to 64 KiB per stream after capture. The timeout applies to the direct
+child. A descendant holding an output pipe can delay completion.
+
+The [incremental checker](resolve/dev_changes.kern) compares source bytes,
+including standard library files, even when timestamps match. It reuses
+syntax trees at matching discovery positions and rebuilds import edges.
+On an unchanged successful snapshot, `check` skips semantic work. After
+body-only edits, it reruns resolution and declaration checks and limits
+function body typing and ownership checks to the changed functions and
+methods. A previous error, edited header, changed inventory, initializer
+edit or declared budget can require a full check.
+
+`result.trees_reused` includes library trees. `hits` counts project modules
+whose bodies were reused. `rechecked` lists the remaining modules.
+`function` or `functions` names the edited bodies on the selective path.
+`binary_reused` reports reuse of an in-memory executable after validating
+the sources, manifest, runtime and, for tests, the native test helper.
+The session always executes the requested tests or application again.
+Source edits currently rebuild the entire affected executable. The
+[Go driver](../docs/dev.md) also offers affected-test selection,
+incremental LLVM objects, previous-input retries and guided search.
+See the [measured check times](../docs/reports/dev.md#self-hosted-compiler-checks)
+for the compiler and stack projects.
+
+### Suggested edits
+
+`kern-self check` includes a schema 0.6 `fix` on diagnostics where the
+compiler can suggest a local edit. It never modifies source files.
+Each suggestion has one `insert` or `replace_span` operation. Coordinates
+are UTF-8 byte offsets in the original file, with an exclusive end.
+Use the reported `file` and the operation's own coordinates. For example,
+a misspelled method can highlight `v.lenn` but replace only `lenn`.
+
+The [resolver](resolve/suggest.kern) considers visible names and methods,
+counts Unicode code point edits and breaks ties in lexical order. A numeric
+suffix change preserves digit separators and must fit the destination type.
+The checker can insert `own`, suggest `?` for compatible error types,
+replace a bare atomic ordering or add a contract template. Fill in the
+contract's assumptions before accepting it. The checker suppresses an
+ordering suggestion when the replacement name is shadowed.
+
+A null `fix` means no suggestion. To preview a suggestion, pass the
+diagnostic's `fix` as `edit` along with the file list from the same check.
+This example uses `jq`. The check exits with status 2 for the intentional typo.
+
+```sh
+compiler=dist/bootstrap/kern-self
+"$compiler" check tests/negative/fix_method_typo.kern |
+  jq '{schema_version, command:"apply-structured-edit", files:.result.files, edit:.diagnostics[0].fix}' |
+  "$compiler" apply-structured-edit
+"$compiler" format --human tests/negative/fix_method_typo.kern
+```
+
+`format` and `apply-structured-edit` accept a JSON request on stdin when
+no paths are given. The example prints the original file in canonical form
+after previewing the edit, so the original typo is still visible.
+The [edit driver](resolve/edit_driver.kern) supports schemas 0.2 through
+0.6 and falls back to the project manifest for omitted file lists.
+Use the same paths and source revision throughout the request.
+`insert`, `delete_span` and `replace_span` use the original byte offsets.
+`rename_symbol` requires the name span of a declaration. It expands
+resolved uses of local bindings, parameters, functions, structs and unions
+across the original project. Inserts at one offset keep request order and
+precede any replacement starting there.
+
+Invalid ranges, overlaps and unresolved renames reject the whole request.
+The diagnostic's `op_index` identifies the first failing operation, counting
+from zero. On success, `result.applied` counts requested operations and
+`result.files` includes each edited file's source and a `formatted` flag.
+Inspect `diagnostics` even on success. The in-memory recheck can report
+errors in the edited program. Neither command writes to the project.
+
+The Go CLI still provides `format -w`, the full request API, the
+interpreter, coverage-guided search, schedule exploration, other targets
+and incremental object builds. The Kern driver
+reports related locations for budget violations. Diagnostic wording can
+differ from Go.
+
+## Reading the resolver output
+
+Run `resolve` without files to use the nearest enclosing `kern.mod` and
+its string or array of entry paths. Explicit files replace those entries.
+The loader looks for a manifest above the first file and otherwise roots
+imports at the working directory. The loader reads `entry` and `stack_bytes`.
+User imports name directories relative to that root.
+The loader visits them breadth first in source order, reads each directory
+in byte order and excludes `*_test.kern` unless explicitly named or using `check`, `test`,
+`build --tests` or `emit-tests`.
+
+`--std` selects a directory of library sources, defaulting to `std` in the
+working directory. File zero is the implicit prelude. `--release` selects
+the release prelude layout. Both layouts preserve the original byte offsets.
+Files in the same module share the ID of the first file discovered for it.
+IDs are local to one run.
+
+Use `--bindings` to see `file:start:end name -> file:start:end` for each
+resolved reference. The left range covers the use, including a qualifier
+when present. The right range identifies the declaration's name. For example,
+this shows where the driver gets its parser.
+
+```sh
+dist/bootstrap/kern-front resolve --bindings selfhost/main.kern | grep 'main.kern:.* ParseFile ->'
+```
+
+The [resolver](resolve/) collects module declarations before walking bodies.
+It checks imports, top-level visibility, lexical scopes, type parameters
+and named references. A successful run still leaves receiver fields and
+methods, type-dependent variants, generic constraints, marker assertions,
+ownership and type correctness for later passes. Intrinsics such as `len`
+have no source declaration.
+
+The prelude is available unqualified in every module. A module qualifier
+selects that module's own declarations. For example, importing `std/time`
+makes `time.nanos` available while the prelude clock remains `now_ns()`.
+Interfaces and their implementations cannot impose extra `where` or
+`needs` clauses on a method. The resolver diagnoses a forbidden clause
+before looking up names inside it.
+
+## Inspecting inferred types
+
+`types` loads the project exactly as `resolve` does. It collects signatures
+from **all** modules before checking bodies, so forward calls and
+cross-module calls use the same rules. Every loaded standard library
+function, method and destructor with a body goes through the same type and
+ownership passes as user code. Runtime and interface declarations without
+bodies contribute signatures only.
+
+The `std_files` line counts loaded library files, checked bodies, calls and
+generic calls. The final line counts signatures across the graph, calls in
+project code and deferred expressions across the graph. `--show-types`
+prints inferred types for project code and deferred ranges for every file.
+
+```sh
+dist/bootstrap/kern-front types --show-types selfhost/main.kern | grep 'main.kern:.* ParseFile :'
+```
+
+The caller sees `func(own Vec[u8], bool) -> File`. A generic declaration
+can have many signatures at its use sites. For example, given
+`func id[T: Copy](x: T) -> T { return x }`, the call `id(1)` in a
+function returning that expression as `u8` infers `T = u8`. A call
+`id(true)` in a different expression can infer `T = bool` independently.
+Use `id[u8](1)` for explicit local instantiation. The seed accepts inferred
+imported calls such as `lib.Id(1)` but treats `lib.Id[u8]` as indexing.
+The Kern checker follows that behavior.
+
+The [type arena](resolve/types.kern) gives each structural type a numeric
+ID. Named types and type parameters retain their declaration IDs. The
+[call checker](resolve/instantiate.kern) substitutes type arguments in
+a fresh environment for each call. It checks arity, argument types and
+selected `Copy` requirements. The [expression pass](resolve/expressions.kern)
+also checks literal ranges, primitive operators, conversions, conditions,
+assignments and return values. It uses member signatures for fields,
+receiver calls and variant payloads.
+
+When several unions declare the same variant, the expected type selects
+the constructor. In [this example](../tests/run/variant_by_expected_type.kern),
+`return NotFound` constructs `A` in one function and `B` in another. With
+no matching expected union, the checker reports `NAME_UNRESOLVED` and
+asks for a qualified name. A constructor can also share a struct's name.
+In [field_slots](../tests/run/field_slots.kern), `Box(2u64, 3u64)` builds
+a `Shape` while the prelude's `Box[T]` remains available as a type.
+
+The [SIMD checker](resolve/simd.kern) accepts numeric arrays of 2, 4, 8
+or 16 lanes. Bitwise operations require integer lanes. A shuffle needs
+one `u32` index per lane. A reduction returns the input's element type,
+so summing two `i8` lanes yields an `i8`.
+
+The [SIMD emitter](ir/simd.kern) preserves the normal array layout at
+function boundaries. It uses LLVM vectors inside each operation and checks
+every shuffle index before extracting any lane. Integer operations wrap
+at the lane width. Floating reductions preserve lane order and the sign of
+an all-negative-zero input. A generated test combines all 48 lane type
+and width combinations in one module to check the results and exercise
+shared LLVM reduction declarations.
+
+```sh
+dist/bootstrap/kern-front types --show-types tests/run/variant_by_expected_type.kern | grep ' NotFound : '
+dist/bootstrap/kern-front types --show-types tests/run/simd_reduce_add.kern | grep ' simd_reduce_add : '
+```
+
+[Method selection](resolve/members.kern) binds the receiver's type
+arguments first. In `Box[Page].new_with_ctx(init, s)`, the owner fixes
+`T = Page`, then the callback and context determine the method's `C` and
+`E`. With `Box.new(x)`, the caller leaves the owner type open too.
+Inspect these signatures with the following commands.
+
+```sh
+dist/bootstrap/kern-front types --show-types tests/run/box_new_with_ctx.kern | grep ' new_with_ctx : '
+dist/bootstrap/kern-front types --show-types tests/run/iface_static_call.kern | grep ' both : '
+```
+
+The [constraint checker](resolve/constraints.kern) indexes declared
+implementations across modules before reading signatures. A type needs
+an explicit `impl` to satisfy an interface, even if its methods already
+match. Inside a generic body, an interface bound supplies both receiver
+methods and static functions. An owner bound such as `where K: Hashable`
+applies only to that method and its calls. The
+[implementation checker](resolve/interfaces.kern) substitutes `Self` and
+interface arguments, pairs method type parameters by position and compares
+their bounds, receiver conventions, parameter types and results.
+
+## Closures and threads
+
+A [closure](resolve/closures.kern) gets its parameter and result types
+from the call that accepts it. The checker follows nested captures by
+declaration ID. A closure can borrow a local for the duration of a call.
+The capture stays live while the caller evaluates later arguments. Those
+arguments can read a shared capture, but cannot move it or edit it. A
+mutable capture also excludes reads. An edit to an aliased match payload
+counts as an edit to the captured subject. A read-only slice inside the
+closure can coexist with a shared argument.
+
+A plain function pointer can return one or more borrows tied to a single
+borrowed input. A single address uses `IndirectAddr`. A slice travels as
+a descriptor. For multiple results, `with` evaluates the callback once
+and projects each address or descriptor from the returned `AccessGroup`
+with `AccessPart`. The [validator](ir/validate_memory.kern) checks the
+signature, field indices and types. It follows each projection back to
+the original argument so a returned borrow cannot outlive a local.
+
+Intrinsics and accessors with `release` cannot become plain function
+pointers. An intrinsic has no address and a plain pointer has no place
+to carry the cleanup hook. Call these functions directly. Closures
+cannot return a borrow.
+
+[Spawn checking](resolve/spawn.kern) uses the callback signature to type
+the remaining arguments. A callback returning `bool` makes
+`thread.spawn` return `Result[Thread[bool], SpawnErr]`. A scoped spawn
+returns a `Join[bool]` inside that result. Scoped workers can borrow data
+that lives through the join. Two workers can edit different fields of a
+struct, but two simultaneous edits to the same field conflict.
+
+[Native workers](ir/worker.kern) share one LLVM entry function per callback
+signature. A spawn passes a copy of the callback and its arguments to
+the runtime, with space reserved for the result. A scoped worker can
+receive an address or slice. Independent workers require owned or copied
+values. On failed spawn the caller destroys the owned arguments in source
+order. On success the worker owns those arguments. The result moves to
+the caller on `join` or `get`. Dropping an unused handle supplies the runtime
+with the result destructor, and dropping the scope joins its workers.
+A retained `Join` can still retrieve its result after the scope ends.
+
+[Atomic operations](ir/llvm_atomic.kern) work on inline cells at their natural
+alignment, including elements of arrays, boxes and vectors. Boolean cells
+occupy a byte. The checker and [IR validator](ir/atomic.kern) share the
+ordering rules. Compare-exchange returns the old value in both variants
+of `Result[T,T]`. The success bit selects the tag. Parking uses the same
+`Atomic[u32]` address as loads and stores.
+
+[Shared owners and mutexes](ir/handles.kern) transfer their payload to the
+hosted runtime. A clone increments the shared reference count. The final
+drop supplies the payload destructor, as does a failed `try_new`. Taking a
+lock creates an owning guard slot. Dropping that slot unlocks the mutex on
+fallthrough, return, error propagation or loop exit. A wait requires a live
+guard and resumes with the lock held. A temporary guard used as an assignment
+or exchange target ends immediately after the write.
+
+The [process ABI](ir/host.kern) maps ten arguments of `proc_spawn` to
+seventeen C arguments. Each of the seven slices contributes a pointer and
+a length. The validator distinguishes signed 32-bit descriptor and status
+buffers from byte and 64-bit word slices. The ordinary
+[`std/process` implementation](../std/process.kern) handles pipe ownership,
+timeouts and concurrent reads. [Failure injection](../tests/run/std_process_output_faults.kern)
+checks how it reports a failed reader, writer or worker startup.
+
+```sh
+dist/bootstrap/kern-front types --show-types tests/run/closure_basic.kern | grep ' : closure('
+dist/bootstrap/kern-front types --show-types tests/run/thread_queries.kern | grep ' spawn : '
+dist/bootstrap/kern-front types --show-types tests/run/scoped_sum.kern | grep ' spawn : '
+```
+
+The [marker checks](resolve/markers.kern) follow instantiated fields and
+union payloads, apply the prelude's container rules and evaluate conditions
+on explicit marker assertions. Spawn arguments transferred to a worker
+and results sent back require `Send`. A scoped view requires `Share`.
+Signature checks that depend on markers wait until all declarations are
+available, including later destructors and assertions.
+
+### Scoped worker lifetimes
+
+A worker's borrow lasts until the enclosing `with s := thread.scope()`
+exits. Getting a result or dropping a join handle leaves the borrow in
+place. A parent may read alongside a worker's `view`. An `edit` excludes
+overlapping reads and writes. Distinct fields and provably disjoint
+constant indices remain available.
+
+Each control path carries its own set of active worker borrows. A join
+keeps the union from paths that reach it. If a new borrow can reach the
+next loop iteration, the checker walks the body once more with that borrow
+live. A scope inside the loop releases its borrows even on `continue`.
+The checker follows projected storage through local aliases and keeps
+separate slots from a multi-access binding distinct.
+
+The experimental checker rejects two cases the current Go seed accepts.
+Reusing the original storage after an inner alias ends can overlap a worker
+still editing through that alias. Spawning another edit of the same place
+on the next iteration can overlap the previous worker. Both have dedicated
+regression tests. The checker also requires a lexical scope for worker
+borrows and rejects `out` arguments that would require synchronous
+initialization.
+
+## Capability injection
+
+The [capability checker](resolve/capabilities.kern) treats each entry in a
+function's `needs` clause as an implicit parameter constrained by the
+capability's interface. Explicit type arguments and ordinary call arguments
+keep their original positions. A method or function can forward a requirement
+through another call. A closure can capture it.
+
+`provide` checks every initializer in the enclosing scope, then makes the
+new providers available together. Nested blocks can replace one provider
+while leaving the others in place. The checker matches requirements by
+declaration ID, checks the provider's interface and access permissions,
+and checks for conflicting borrows at the call.
+
+```sh
+dist/bootstrap/kern-front types --show-types tests/run/capability_stdlib.kern | grep ' needs '
+```
+
+Each trace gives the call's byte range, the capability and the range of
+the binding that supplies it. For example, the call to `save_stamp` uses
+`time.clock` backed by `FakeClock` and `edit io.fs` backed by `MemFs`.
+The final call to `elapsed_since` uses `SystemClock`.
+
+The [Kern specializer](resolve/lower_instances.kern) includes the concrete
+provider types in the key for each instance. Both clocks can implement the
+same interface and still select different methods. Calls pass provider
+addresses after the explicit arguments. A place keeps its original storage.
+A temporary is evaluated once and dropped when the block exits, including
+on early return. The [closure pass](resolve/lower_closure.kern) follows
+implicit arguments even if the closure never names the provider itself.
+
+## Multi-value `with` bindings
+
+The [access checker](resolve/access.kern) types the subject once in the
+outer scope. Each name takes the type and permission of the corresponding
+result. For example, the [pool swap](../tests/run/poolin_get2.kern) edits
+two cells without copying either cell.
+
+```kern
+with x, y := p.get2(ids[1], ids[10]) {
+    t := x.v
+    x.v = y.v
+    y.v = t
+}
+```
+
+```sh
+dist/bootstrap/kern-front types --show-types tests/run/poolin_get2.kern | grep -E ' (get2|x|y) : '
+```
+
+The declaration ranges show `x : edit[C]` and `y : edit[C]`. Uses inside
+the block have type `C`. A function can also return a mix of `view` and
+`edit` results. A write through a view fails even if another result permits
+edits. Each result needs its own name, and a plain `:=` cannot store the
+tuple.
+
+A multi-access producer must contain an `unsafe` block and carry a contract.
+The producer is responsible for disjointness. The checker keeps separate
+borrow identities for the results and checks direct uses of the original
+place while the block is active. Both results still depend on the pool's
+lifetime. Two scoped workers can edit different results, but the pool must
+live through the join. Returning a slot derived from a local pool also fails.
+
+## Ownership and initialization
+
+The checker finishes typing the entire project before starting ownership.
+A type error in the caller takes precedence over an ownership error in
+a generic method, even across files. Once types are valid, each function,
+method and destructor gets independent flow state. An invalid move stops
+that body's flow analysis while other bodies still get checked.
+
+Each call records the range of implicit capability arguments selected
+during typing. The ownership pass, closure capture analysis and lowering
+all use that range. Two files can assign the same syntax node number to
+different calls without sharing a provider.
+
+The checker walks each body in evaluation order. It uses instantiated
+signatures to distinguish borrowing
+from consuming a value. For example, `len(v)` leaves a vector live even
+when its elements are move-only. Passing the vector to an `own` parameter
+moves it. Assigning a new vector to the same variable makes it live again.
+
+[Flow state](resolve/flow.kern) follows declaration IDs, so a shadowing
+declaration cannot restore an outer variable. At a [control-flow
+join](resolve/control.kern), only paths that reach the join count. A loop
+checks its condition again on paths that reach the next iteration, including
+`continue`. A short-circuit expression checks both the path that evaluates
+the right operand and the one that skips it.
+
+The [exit analysis](resolve/exits.kern) checks each function and closure
+independently. A closure inside a loop cannot break out of its caller.
+Value functions must return or stop on every path. A literal `while true`
+has no path around its body, so a variable initialized on every reachable
+`break` is ready to use after the loop. A worker spawned on an earlier
+iteration can still hold a borrow on a later `break`.
+
+The checker tracks which fields of an `out` struct are initialized on every
+path. A successful return requires all fields. For a fallible call with an
+`out` argument, the caller can use the result on the continuing path of
+`?` or in the successful arm of a `match`.
+
+[Borrow checks](resolve/loans.kern) distinguish disjoint fields, keep
+arguments borrowed through a call and protect a `with` subject for the
+duration of its block. Returning a reference through a helper still fails
+if it depends on a mutex guard that will release at block exit.
+
+```sh
+# Reports OWN_CONDITIONAL_MOVE for b, then accepts the matching drop.
+dist/bootstrap/kern-front types tests/negative/conditional_move.kern
+dist/bootstrap/kern-front types tests/negative/conditional_move_ok.kern
+```
+
+## Limits of type checking
+
+**This is a partial check.** Status 0 means the implemented checks found
+no errors. `deferred` counts visited expression nodes without a known type.
+One missing type can affect several surrounding expressions. Use
+`--show-types` to locate the corresponding ranges. A zero count still
+leaves work for effects, control flow, layout and full ownership parity.
+The Go implementation remains the reference for broader language coverage.
+
+## Rebuilding without Go
+
+`scripts/bootstrap.sh` builds stage 1 (`kern-front`) with the pinned
+reference seed. Keep a trusted copy of the resulting `kern-self` after
+the next step. Record its SHA-256 separately. A future checkout can start
+from that compiler on the same host platform.
+
+```sh
+KERN_FRONT=/path/to/trusted/kern-self KERN_FRONT_SHA256="$TRUSTED_SHA256" scripts/selfhost-rebuild.sh
+export KERN_FRONT="$PWD/dist/bootstrap/kern-self"
+"$KERN_FRONT" test --opt=release selfhost/main.kern
+```
+
+Run [the recovery check](../scripts/selfhost-recovery.sh) to rehearse a
+clean rebuild in a temporary tree. It defaults to the current `kern-self`.
+For an archived seed, provide the separately recorded digest.
+
+```sh
+KERN_FRONT=/path/to/trusted/kern-self KERN_FRONT_SHA256="$TRUSTED_SHA256" scripts/selfhost-recovery.sh
+```
+
+The check rejects a wrong digest, rebuilds and runs the compiler tests,
+then deliberately breaks the temporary source. The installed compiler in
+that tree must stay byte-identical and run the clock and filesystem
+example, the C round trip and the stack tests.
+The default digest checks the copy only. It cannot establish trust in an
+unknown binary.
+
+The [rebuild script](../scripts/selfhost-rebuild.sh) copies the input
+compiler into a temporary directory and checks the supplied digest before
+executing it. With no environment overrides it starts from the local
+`kern-front`. It blocks `go` on `PATH` and records attempted invocations.
+The seed emits LLVM and the script links stage 2 so older seeds still work.
+Stage 2 uses its own `build --emit-llvm=FILE` command to create stage 3.
+Stage 3 emits the same module once more. The LLVM from stages 2 and 3 must
+match exactly. The script reports
+any difference from the input compiler, which may be an older release
+with a different emitter. Each build
+uses the same checkout path since file names are embedded in trap records.
+The script also compares the two linked binaries and reports a match.
+Both links use the same output basename, which the macOS linker embeds
+in the ad hoc signature. Metadata can still differ across toolchains.
+
+Before publishing `kern-self`, the script checks the project manifest,
+executes the sum example and compiles and runs the compiler tests. The
+[test driver](resolve/lower_tests.kern) runs zero-argument, unit-returning
+`test_*` functions from `*_test.kern` in reachable project modules. It
+prints one line per passing function. Each test runs in its own process,
+so thread-local values start fresh and `exit(0)` ends only the current test.
+`expect(false)` traps at the assertion's source span. A contiguous comment
+block above a test may specify `//! expect: return` or `//! expect: trap KIND`.
+For an expected trap, the [test helper](test_runner.c) checks the kind
+reported by the child's runtime handler over a separate pipe. A different
+trap, normal return or plain exit fails the test. The standalone binary
+stops on the first failure. The hosted `test` command collects every
+verdict and uses the runtime trap record on stderr, as the Go runner does.
+Use `kern-self test` for filtering and [properties](#native-property-tests).
+The standalone `build --tests` and `emit-tests` drivers reject properties.
+Deterministic scheduling requires the reference interpreter.
+
+```sh
+dist/bootstrap/kern-self build -o dist/bootstrap/stack-tests --tests examples/testing/app.kern
+dist/bootstrap/stack-tests    # four passes including bounds and overflow
+dist/bootstrap/stack-tests 1  # run just the second test
+```
+
+Invoking a test binary without arguments runs the suite. A single decimal
+argument selects the zero-based test in discovery order and exposes the
+raw outcome, including a trap if the test expects one. An invalid selector
+returns status 2. The bootstrap checks the runner's allocation report and
+one additional report per compiler test.
+
+### Native compiler kits
+
+[Package a development kit](../scripts/selfhost-package.sh) from the
+current working sources. A local `kern-self` that supports `--trim-paths`
+is the default input. To use an archived seed, set `KERN_FRONT` and
+`KERN_FRONT_SHA256` as above. Run the normal rebuild first for older
+seeds that predate the flag.
+
+```sh
+scripts/selfhost-package.sh
+scripts/selfhost-package-test.sh
+```
+
+The first command writes a host archive and its SHA-256 file to
+`dist/seeds/`. Pass a different output directory as the sole argument
+to archive them outside `dist`, which the Go release script cleans.
+Keep a trusted copy of the digest separately. Verify it before extracting
+into an empty directory. Read the [kit instructions](PACKAGE.md) for the
+first build and recovery commands.
+
+The [staging script](../scripts/selfhost-stage.sh) copies only the source
+groups needed for the hosted compiler, runtime, examples and recovery.
+Packaging builds a fresh compiler in that tree. It checks consecutive
+LLVM outputs and all compiler tests, normalizes archive metadata and
+runs a program and the four stack tests from an extracted copy.
+The package test also replaces the seed with a marker program to verify
+that digest failure prevents execution. It rebuilds and repackages from
+a different directory, compares both archives and tests a failed update.
+
+In a kit, `bin/kern` resolves to `dist/bootstrap/kern-self`, initially
+a link to `kern-seed`. The rebuild script verifies the seed against
+`seed.sha256`, uses `--trim-paths` and replaces only the working compiler.
+The seed remains available for recovery. The bundled checksum detects a
+changed file after extraction. Trust in the archive comes from the
+independently recorded digest.
+
+The tested hosts are macOS arm64 and Linux x86-64. Building requires the
+host Clang toolchain and system headers. The scripts use Bash, `shasum`,
+tar and gzip. Reproducibility here means two builds on the same host
+with the same sources and toolchain. The kit supports the hosted commands
+above. The Go CLI still provides incremental object builds, the interpreter,
+guided fuzzing, deterministic scheduling and freestanding targets.
+
+## First native programs
+
+After bootstrap, these commands use the selected compiler, Clang and
+the existing C runtime. Run them from the repository root.
+
+```sh
+dist/bootstrap/kern-front emit-ir examples/selfhost_ir/main.kern
+dist/bootstrap/kern-front emit-llvm examples/selfhost_ir/main.kern > dist/bootstrap/sum.ll
+dist/bootstrap/kern-self build -o dist/bootstrap/sum --opt=release examples/selfhost_ir/main.kern
+dist/bootstrap/sum
+```
+
+The [example](../examples/selfhost_ir/main.kern) prints `sum = 50`. The
+[build script](../scripts/selfhost-build.sh) can also use a project's
+`kern.mod` when run from the project directory with no named files.
+It uses Clang at `-O0` by default. `--release` selects the release prelude
+and `-O2`. Both modes keep arithmetic overflow checks and remove a bounds
+check only when the compiler proves the access is in range.
+
+For a configured stack, `--stack-bytes=N` overrides the manifest's
+`stack_bytes`. Both accept integers from 65536 through 1073741824.
+The hosted runtime reads `KERN_STACK_BYTES` at startup and gives it
+precedence over the build setting.
+
+Pass `--c-source=FILE.c` once per C companion, before the Kern files.
+This [round trip](../tests/ffi/roundtrip.kern) prints `-41` and `60000`.
+
+```sh
+dist/bootstrap/kern-self build -o dist/bootstrap/roundtrip --opt=release \
+  --c-source=tests/ffi/roundtrip.c tests/ffi/roundtrip.kern
+dist/bootstrap/roundtrip
+```
+
+For a Clang installation with the corresponding runtime, pass
+`--sanitize=address` or `--sanitize=thread` to the build script. The helper marks generated
+LLVM functions for instrumentation and passes the same sanitizer flag
+when compiling the C runtime and linking the executable.
+
+```sh
+scripts/selfhost-build.sh -o dist/bootstrap/counter --release --sanitize=thread tests/concurrency/atomic_counter.kern
+dist/bootstrap/counter | diff -u tests/concurrency/atomic_counter.out -
+```
+
+The test runtime has a one-shot allocation failure hook. Enable it with
+`--test-hooks` to check that the [fallible Box constructors](../tests/run/box_try_new_oom.kern)
+return an allocation error without calling the initializer. The ordinary
+runtime omits the hook, so this fixture fails to link without the flag.
+
+```sh
+KERN_FRONT="$PWD/dist/bootstrap/kern-self" scripts/selfhost-build.sh -o dist/bootstrap/oom --release --test-hooks tests/run/box_try_new_oom.kern
+dist/bootstrap/oom | diff -u tests/run/box_try_new_oom.out -
+```
+
+The [job queue](../examples/selfhost_memory/main.kern) shows ownership transfer
+in a boxed array. Job 1 leaves the array via `replace` and is destroyed at
+the end of the `with` block. Dropping the queue destroys jobs 2 and 3 in
+reverse index order and frees the allocation.
+
+```sh
+scripts/selfhost-build.sh -o dist/bootstrap/jobs examples/selfhost_memory/main.kern
+KERN_ALLOC_REPORT=1 dist/bootstrap/jobs
+```
+
+The [generic buffer example](../examples/selfhost_slices/main.kern)
+prints `KERN = 42`. The same `fill` loop edits two different element types.
+Inspect the dump for exactly one definition each of `fill[u8]` and `fill[i32]`.
+
+```sh
+dist/bootstrap/kern-front emit-ir examples/selfhost_slices/main.kern | grep 'func @demo.fill'
+scripts/selfhost-build.sh -o dist/bootstrap/buffers --release examples/selfhost_slices/main.kern
+KERN_ALLOC_REPORT=1 dist/bootstrap/buffers
+```
+
+The [lowerer](resolve/lower.kern) registers declarations across the project
+before walking bodies. The checker saves the selected method, receiver type
+and inferred type arguments at each call. [Specialization](resolve/lower_instances.kern)
+uses a work list keyed by declaration, concrete receiver type and interned
+type argument list. Each function gets an index before its body is lowered,
+so ordinary recursive calls reuse the same instance. Explicit and inferred
+calls share code when their concrete arguments agree. A path that requests
+a 33rd distinct instance of the same declaration fails with `IR_UNSUPPORTED`.
+
+[Slice operations](ir/llvm_slice.kern) use a pointer and an element count.
+Slicing checks `lo <= hi <= len` before computing the new pointer. Missing
+endpoints default to zero and the source length. Array arguments can borrow
+their full range without copying elements. [Iteration](resolve/lower_for.kern)
+evaluates the source once and keeps a private cursor. Editing an element
+binding writes through to the sequence. `swap_at` evaluates both indices,
+checks both bounds, then exchanges the element bytes without dropping either
+owner. Safe returned borrows must trace back to borrowed input storage or
+a static byte literal.
+
+Cursor loops specialize the receiver's methods through the same queue as
+explicit calls. The loop tests `cursor_end` on each pass and advances the
+private position before running the body so `continue` cannot repeat an
+element. The getter runs once per iteration. A two-name getter returns a
+record of typed pointers, the same representation used by multi-binding
+`with`. Each binding keeps its own permissions. See
+[editing a map and a custom collection](../tests/run/for_cursor.kern) and
+[nested read-only loops](../tests/run/for_cursor_nested.kern).
+
+The [IR](ir/model.kern) records typed mutable slots,
+immutable instruction results, explicit block terminators and source
+spans. Operands of a call are evaluated from left to right. Short-circuit
+operators branch around the right operand when it must be skipped.
+
+[Layout lowering](resolve/lower_types.kern) interns each concrete aggregate
+by source type. Struct initializers evaluate in source order before their
+values are arranged in declaration order. [Places](resolve/lower_places.kern)
+represent addresses separately from values. Assignment evaluates the new
+value, computes the destination once, destroys its previous owner if present
+and stores the new value. `replace` returns the old value to the caller.
+
+An explicit copy borrows the source once. For an owned array, the
+lowerer specializes an element copier at the copy site. The validator
+checks that it borrows one element and returns an owned element of the
+same type. LLVM reserves the destination in the entry block, fills it in
+index order and returns it after the loop. The 8,192-box regression checks
+that the compiler emits a single clone call site. Union copies dispatch on
+the borrowed tag and initialize one shared destination on each path.
+
+The lowerer tracks live local owners through branches and loops. It emits
+cleanup on fallthrough, return, break and continue. A move transfers that
+responsibility. [Generated cleanup functions](ir/llvm_layout.kern) run a
+record's destructor before its fields, visit fields and elements in reverse
+order, and free boxes through the hosted allocator. `Box.into` transfers
+the payload before freeing the storage. LLVM computes the target allocation
+size and alignment from the payload type.
+
+[Output parameters](ir/validate_output.kern) pass the caller's destination
+directly. A successful call makes it live immediately, on the continuing
+edge of `?`, or in the success arm of a `Result` match. This applies to
+every destination in the call.
+
+[Output lowering](ir/output.kern) records which fields each path initialized
+and in what order. A worklist gives a block a separate version for each
+distinct cleanup state and set of live input values. Paths share code again
+when both agree. The compiler groups writes by destination because outputs
+unwind in reverse parameter order. It preserves the order of field writes
+within each destination. Independent conditional writes can still produce
+many versions. The [Go lowerer](../compiler/lower/output.go) uses the same
+strategy. Neither compiler keeps runtime flags for field initialization.
+
+A replacement destroys the old owner after evaluating the new value.
+Forwarding an output waits until every argument has succeeded. A failed
+return unwinds local scopes first, then destroys partial fields in reverse
+initialization order. A complete record runs its destructor followed by
+its fields in reverse declaration order. The [LLVM emitter](ir/llvm_output.kern)
+inspects the result tag when the outcome is only known at runtime.
+The validator checks the rewritten body before optimization.
+
+[Box initializers](ir/box_build.kern) use this same convention to construct
+the payload directly in its final allocation.
+
+The [validator](ir/validate.kern) checks call signatures, operands, block
+targets and terminators. At each join it intersects the available values
+and initialized slots from incoming paths. A back edge that removes a
+definition causes the affected block to be checked again. [Owner state](ir/validate_memory.kern)
+must match on all incoming edges. The validator rejects reused owners,
+live owners left behind on return and mismatched projection types. Both renderers
+run only after validation. The [LLVM emitter](ir/llvm.kern) uses checked
+arithmetic intrinsics and passes the original file, span and line tables
+to the hosted runtime for traps.
+
+| Supported today | Boundary |
+| --- | --- |
+| Free functions, direct calls, recursion and imports | An executable needs a non-generic `main` with a body, no parameters or capability requirements, and an integer or unit result. Parameters may use value, `own`, `view`, `edit` or `out` conventions. |
+| [Constants](resolve/lower_constants.kern) and thread-local storage | Fold scalar and aggregate literals, references and projections. Share immutable aggregate storage. Evaluate non-foldable constants at each use. Each thread starts with its own static initializer. |
+| Immutable byte views | A `view[]u8` constant can name a string literal or another such constant, including an imported one. Dynamic slice initializers are unsupported. |
+| [C interop](ir/ffi.kern) | Import and export `extern "C"` functions with scalar or `RawPtr[T]` arguments and results. Passing a record by value still requires target-specific ABI lowering. |
+| [Capabilities](#capability-injection) | Specialize functions and methods for concrete providers. Forward implicit borrows through calls, nested blocks and closures. |
+| [Packed records](ir/abi.kern) | Use byte alignment and omit field padding. Owned fields support copying, replacement and destruction. Inline atomic cells require natural alignment and are rejected. |
+| Inline assembly | Accept operand-free literal templates in `unsafe` blocks. Preserve side effects and the memory clobber. The assembler checks target-specific instructions. |
+| Threads | Spawn a function with owned arguments or scoped borrows. Join a worker, retrieve a scoped result, yield, query the thread ID and parallelism, or change the stack size. |
+| Atomics and parking | Integer and boolean cells, load, store, swap, integer fetch operations, strong and weak compare-exchange, fences, timed waits and wakes. |
+| Shared ownership and synchronization | `Shared`, `Mutex` and `Condvar` constructors, including fallible forms. Clone, borrow, lock, try-acquire, unlock, wait and notify through the hosted ABI. Closure-based helpers include `Once` and `RwLock`. |
+| Hosted services | Socket and poller operations, descriptor passing, signal handling, mapped memory and OS random fills through the [hosted ABI](ir/host.kern). |
+| Child processes | Environment, working directory, spawning, pipes, signals, exit status and timeout handling through `std/process`. |
+| Function values and indirect calls | Pass free functions, explicit generic specializations and static methods as callbacks. [Closures](resolve/lower_closure.kern) borrow captures for the call. Plain callbacks can return multiple borrows tied to one input. |
+| Generic functions, structs and inherent methods | Specialization supports concrete type arguments, inferred method arguments, static constructors, `view`, `edit` and `own` receivers and generic destructors. |
+| Interface bounds | Resolve static functions and receiver methods to the implementation on the concrete type, including primitives and generic records. |
+| Raw memory and `SystemAllocator` | Typed offsets, pointer conversions, loads, stores, volatile operations, move-out, overlapping copies, single and paired accesses, sequence accesses and initializer callbacks. Allocation, zeroed allocation, reallocation and free use the hosted runtime. |
+| `view[]T` and `edit[]T` | Borrow array storage, take subslices, return a single borrow, read `len`, and iterate with one or two bindings. |
+| Structs and fixed arrays | Literals, copies, moves, nested fields, checked indexing, `len`, `replace`, `zero` on zeroable types, and `take` with zero, empty vector or `None` defaults. |
+| `with` | Bind a single projection or unpack multiple addresses or slice descriptors. A [release accessor](resolve/release.kern) schedules one cleanup per call, including for a pair. Kern has no literal for constructing a pair of slices. |
+| Destructors, `drop` and `Box[T]` | Supports `get`, `at`, `into`, `new`, `new_with`, `new_with_ctx` and all three `try_new` forms. Recursive types may pass through a box or vector. Inline cycles are rejected. |
+| `bool` and 8-, 16-, 32- and 64-bit integers | Scalar and array constants, bit counts, checked and wrapping arithmetic, saturating add/subtract/multiply, shifts, division, remainder, bitwise operators and integer conversions. |
+| `f32` and `f64` | Decimal literals, scalar constants, arithmetic including remainder, comparisons, square root, conversion between widths and integer conversions. [Checked casts](ir/floating.kern) trap on NaN or a truncated result outside the target range. Text conversion through `std/str` supports `f64`. |
+| SIMD | Add, subtract, multiply, bitwise AND, OR and XOR, shuffle and reduce-add on supported fixed arrays. |
+| `load_be`, `load_le`, `store_be`, `store_le` | Unaligned integer access to byte slices. Overflow in the final byte index traps before bounds checking. |
+| Unions, `Option`, `Result`, `match` and `?` | Borrow, edit or move payloads. Propagate errors of the same type and clean up earlier operands on the error path. |
+| `Vec[T]` | Construct, reserve, push, pop, clear, remove a prefix, borrow and index. Fallible methods specialize their prelude bodies. Resize specializes the prelude loop for owned elements. Extend requires copyable elements. |
+| [Explicit copies](resolve/lower_copy.kern) | Call the library clone methods for vectors, boxes and strings. Retain shared handles. Copy user records field by field, fixed arrays in a loop and only the active union payload. Other owning library records and opaque handles without clone support remain unsupported. |
+| Structural equality | Compare copyable fields, array elements and active variant payloads. |
+| `if`, `else`, `for` over ranges, arrays, slices and cursors, `while`, `break`, `continue`, `return`, `trap()` | Both checkers reject illegal loop jumps and reachable fallthrough in value functions before lowering. |
+| `print_i64`, `print_u64`, `print_bool`, `println`, `print_str` on byte sequences | The [hosted ABI table](ir/host.kern) also covers process arguments, `exit`, file I/O, clock and sleep calls and float parsing. |
+
+The checker visits all bodies. The emitter lowers concrete project
+declarations eagerly and specializes generic and library bodies on demand.
+A unit entry returns status zero. The hosted startup code converts an
+integer result to `i32` by sign-extending signed narrow values, zero-extending
+unsigned narrow values or retaining the low 32 bits of a wider value.
+For example, [vector](../examples/vector/vector.kern) returns `21u64`.
+Library checks and test discovery do not require a runnable `main`.
+
+The prelude's ordinary Kern bodies enter the same specialization queue.
+This includes allocation helpers, pools, arenas and fallible vector methods.
+Common `Vec` operations and `Box` retain dedicated lowering. The resolver still uses an [insert-only name table](resolve/name_table.kern).
+
+[Layout computation](ir/abi.kern) follows section 4.1 on little-endian
+64-bit hosted platforms. [Unions](ir/tagged.kern) use a one-byte tag for
+up to 256 variants and a two-byte tag beyond that. All alternatives share
+one payload aligned for the most demanding variant. The validator checks
+the layout and field offsets before LLVM emission. Only the active fields
+participate in equality and destruction.
+
+[Raw pointer operations](ir/llvm_raw.kern) use the same element sizes as
+`size_of`. `ptr_copy` supports overlapping ranges. `ptr_take` transfers an
+owner from raw storage, and `ptr_store` consumes it. The programmer must
+uphold the contract on pointer validity, lifetime and alignment. When a
+program contains a packed layout, accesses through potentially unaligned
+borrows and cleanup of packed fields use byte alignment. A separately
+allocated payload retains its own alignment. Layout nesting is limited
+to 64 aggregate levels.
+
+A [closure](ir/llvm_closure.kern) carries a code pointer and an environment
+pointer. The compiler specializes its body with the enclosing function's
+type arguments. Each literal reserves its environment once at function
+entry, even when it appears in a loop. Captures use the original address
+except for slices, which already carry a pointer and length. The validator
+checks the captured places again at the call. Closures cannot escape.
+
+A release target resolves in the accessor's module, preferring a method
+over a free function. The target takes one borrowed receiver, returns unit
+and has no type parameters of its own. A [guard](ir/release.kern) saves
+the receiver address and uses normal slot cleanup so an early return
+releases the borrow before dropping a temporary receiver.
+
+Unsupported constructs fail before any IR is written. There is no automatic fallback
+to the Go compiler. The textual dump is experimental and has its own
+format.
+
+## The bootstrap boundary
+
+[The script](../scripts/bootstrap.sh) checks the local compiler sources,
+embedded runtimes, standard library, Go module files and debugger helper
+against [the stage 0 input digest](stage0.sha256). It builds `kern0` with
+CGO and VCS stamping off and paths trimmed. That compiler builds the
+[Kern driver](main.kern) and the [shared syntax module](../examples/selfhost_parser/syntax/)
+in release mode. The script tests the candidate in a temporary directory
+and runs `types` on the compiler project in both prelude modes. Each run
+must report zero deferred expressions. Before replacing the local binaries
+in `dist/bootstrap`, the candidate must reject a generic result mismatch,
+a call that requires an undeclared interface implementation and an attempt
+to spawn a closure. It must accept a worker receiving a value computed by
+a closure. A clock probe must resolve `time.clock` to `FakeClock` inside
+a `provide` block and report `CAP_MISSING` outside it. A multi-access probe
+checks the inferred permissions of both bindings and requires
+`ASSIGN_IMMUTABLE` for a write through the view. Another type probe
+checks constructor selection and SIMD reduction, then removes the type
+context from a repeated variant name and requires `NAME_UNRESOLVED`.
+Ownership probes require a restored vector to pass, a conditional move to
+fail with `OWN_CONDITIONAL_MOVE` and an incomplete `out` parameter to fail
+with `INIT_OUT_NOT_SET`. Both errors must name the affected variable.
+The worker probe drops a join handle and requires `ACC_CONFLICT` for
+the parent's subsequent write. A generated import list brings every
+standard library module into a separate check in both prelude modes.
+The bootstrap also checks the demo's IR, builds and runs it, compares its
+output and verifies that an ownership failure produces no LLVM text.
+It runs the job queue and checks both the destructor trace and the runtime
+report of one allocation with zero live bytes. It also checks the two
+`fill` specializations and runs the generic buffer example in release mode.
+The normal `kern` executable stays untouched.
+
+The digest covers the working sources, including changes outside the last
+commit. It does not pin the Go toolchain, Clang, linker or SDK. When the
+reference compiler or runtime changes, review the diff and run the reference
+tests before deliberately renewing the pin.
+
+```sh
+scripts/bootstrap.sh --input-hash > selfhost/stage0.sha256
+```
+
+For a rebuild without running Go, use an existing executable seed for the
+same host. Supply its previously trusted SHA-256 from the initial build.
+For example, with `SEED_SHA256` set to that value, run
+
+```sh
+KERN_STAGE0="$PWD/dist/bootstrap/kern0" KERN_STAGE0_SHA256="$SEED_SHA256" scripts/bootstrap.sh
+```
+
+That path checks the copied binary before executing it. The seed is still
+a Go-built compiler with its runtime and standard library embedded. Keep
+the seed and digest together when archiving a working bootstrap.
+
+## Implementation plan
+
+| Milestone | Work | Exit test |
+| --- | --- | --- |
+| **0. Seed and syntax** · implemented | Pin the reference inputs, build the Kern front end, expose the owned tree and handle Unicode identifiers. | Compare tokens, trees, spans and diagnostics with Go. Rebuild from a verified native seed with Go unavailable. |
+| **1. Modules and names** · implemented | Load the entry file and imports, group files by module, assign file and declaration IDs, then resolve names. Start with duplicate declarations, missing imports, private names and unknown identifiers. | Resolve the compiler's own modules and library imports. Match Go diagnostic codes and byte ranges on positive and negative multi-file fixtures. |
+| **2. Types and ownership** · in progress | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. Compare the remaining control-flow and ownership cases. | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
+| **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
+| **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
+| **5. Replace the build chain** · in progress | Hosted `dev`, `format`, `apply-structured-edit`, `check`, `show-effects`, `build`, `run` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+
+## Full compiler review after implementation
+
+Once the remaining implementation work is complete, review the compiler
+end to end. Keep the Go reference available through that review.
+
+1. Trace valid programs and malformed inputs through lexing, parsing, imports,
+   resolution, type inference, specialization, capabilities and ownership.
+   Check rejected inputs for accurate spans and empty compiler output.
+2. Review lowering and IR validation together. Exercise early exits, temporary
+   borrows, partial initialization, destructor order, aliasing and loop joins.
+   Feed malformed IR directly to the validator.
+3. Compare native behavior with the interpreter and independent expected
+   results on macOS arm64 and Linux x86-64. Cover debug and release builds,
+   the runtime ABI, forced failures, concurrent workloads and sanitizer runs.
+4. Compare clean builds with cached builds and incremental tests after edits.
+   Verify the shipped CLI, seed recovery and a clean rebuild without Go.
+5. Record reproducible findings by severity, fix confirmed defects, retain
+   minimized regressions and list any unverified configurations in the
+   [correctness report](../docs/reports/selfhost-correctness.md).
+
+## Implementation notes
+
+Keep the syntax tree in memory between passes. `syntax.ParseFile` returns
+a file that owns the bytes, token stream and node arena. Test `valid()`
+before walking its imports and declarations. Node indices are local to that
+file. The `index` command demonstrates traversal, including source spellings
+and spans. The resolver keys uses by file and node ID and assigns
+one-based declaration IDs. This keeps the dumps available for comparison without making them a compiler
+interface.
+
+`selfhost/syntax` is a relative symlink to the existing parser module. Keep
+it intact when copying the checkout. Both drivers exercise the same code.
+The checked-in Unicode 17 table uses the reference toolchain's letter,
+decimal digit and printable classes. Regenerate only when intentionally
+updating the language's Unicode data. To check it with a matching Go
+toolchain, run `go run ./selfhost/tools | cmp - selfhost/syntax/unicode.kern`.
+
+Keep LLVM, Clang and the C runtime through the first self-build. Add a runtime
+facility when a real compiler use case needs it, with matching interpreter
+behavior and tests. This milestone needed no runtime changes.
+
+## Verification
+
+The [compiler correctness review](../docs/reports/selfhost-correctness.md)
+records the bugs behind these checks and the remaining coverage gaps.
+
+```sh
+(cd selfhost && ../dist/bootstrap/kern0 test)
+KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 -v ./tests -run '^TestSelfhost'
+scripts/selfhost-coverage.sh
+```
+
+The [command comparison](../tests/selfhost_front_test.go) runs the exact
+front-end binary when `KERN_FRONT` is set. The existing [tree and span](../tests/selfhost_parser_test.go)
+and [diagnostic](../tests/selfhost_diags_test.go) suites independently
+build the example driver. The corpus covers tests, standard library,
+examples, Kern benchmarks and the new compiler sources.
+
+The [resolution tests](../tests/selfhost_resolve_test.go) compare the
+primary diagnostic code, file and byte range with Go on 25 negative cases.
+They also verify exact binding targets, shadowing, manifest and explicit
+entry equivalence, escaped imports, shared dependencies and both prelude modes.
+The [type tests](../tests/selfhost_types_test.go) compare the first
+diagnostic code, file and byte range against Go for invalid programs.
+The 28 control-flow cases cover legal and illegal exits, definite
+initialization, moves and live worker borrows.
+Both prelude modes also matched all 162 front-end rejections in the negative
+and adversarial suites, including 75 ownership and initialization cases.
+All 505 valid test fixtures passed with zero deferred expressions in both
+modes. This includes 183 runtime fixtures and 322 other programs.
+
+`types` validates budget syntax. For projects with declared budgets,
+`check` and `build` count `bounds_checks`, `copies` and `allocations` on
+validated IR. The analysis works on libraries without a `main` function.
+An excess points to the first site beyond the limit and includes related
+source ranges. Following [the command rules](../specs/declared-budgets/SPEC.md),
+`run`, `test`, `emit-ir` and `emit-llvm` remain available to investigate a
+budget failure.
+
+The [bounds analysis](ir/bounds.kern) tracks inequalities between unsigned
+values and lengths. It uses branch conditions, prior successful accesses,
+fixed array lengths, masks, remainders and checked offsets. At a join it
+keeps facts shared by incoming paths and revisits blocks when a loop back
+edge weakens a proof. Stores invalidate old slot facts. Borrowed slots
+and slots whose addresses escape the load/store operations get no such
+facts. The search keeps at most 128 constraints and explores paths of up
+to 12 edges with a budget of 128 expansions per query. Inconclusive
+queries leave the check in place. The same analysis drives budget counts,
+the `proven.` prefix in `emit-ir` and branch removal in LLVM.
+
+The [budget analysis](ir/budget.kern) counts a potentially allocating library
+call at the caller's location. User functions have their own budgets.
+When `check` loads test files, it counts production costs without test
+callers. If tests declare budgets it runs a separate pass with those
+files included. A test can instantiate a generic without changing what
+`check` reports for the application.
+Repeated specializations share counts by source range, with distinct
+copy types counted separately. The [map removal fixture](../tests/run/std_map_remove_borrow.kern)
+requires zero allocation sites in `drop_by_bytes`.
+
+In release builds the [inliner](ir/inline.kern) expands small direct
+calls before budget analysis. It copies the callee’s original file and
+byte range with each instruction. This lets the bounds pass use a
+caller’s loop guard while still reporting any surviving check against
+the helper’s declaration. The compiler validates the module before and
+after rewriting. It walks the remaining call graph from the entry,
+ABI symbols, library functions, closures and destructors. A native test
+driver supplies references to its tests. The IR keeps indices stable,
+and the validator rejects any live reference to an omitted body.
+
+The pass works from leaves toward callers for up to eight rounds.
+It considers bodies of at most 64 instructions and charges twice the
+body size against a 512-instruction growth limit per caller. It skips
+a helper if its size times its original call count exceeds 4,096.
+Frequently used vector accessors stay with LLVM.
+Branching helpers can have multiple returns. Loops, recursion, output
+parameters, ownership transfers and aggregate or address returns stay
+at their original call boundaries.
+
+The [loop pass](ir/hoist.kern) runs after budget accounting in release.
+For a single-entry loop, it copies the pure header and a straight-line
+prefix into two entry blocks. A false condition skips the copied checks.
+The original back edge bypasses both blocks. A fresh proof compares
+the copied instructions, branches and source locations with the expected
+guard. Changing the guard or adding an unsafe update invalidates that
+proof. The compiler revalidates each rewritten function.
+
+This covers invariant indices, checked descending indices and bounded
+updates such as an array cursor masked by a constant. Checked arithmetic
+still executes in the loop. The pass stops at effects and branches,
+skips unrecognized control flow and considers at most 48 instructions
+per prefix and eight guards per function. In both modes a separate proof
+can bound an unaliased local across joins when all assignments are
+bounded or preserve an existing bound by checked subtraction.
+
+Direct `Vec.get` and `Vec.at` checks belong to the prelude. An explicit
+`xs.as_view()[i]` still counts in the caller, as does a copy of a record
+returned by `get`. The IR validator checks the accessor marker against
+its vector descriptor. A current length guard on the same vector slot
+can prove an access safe. Calls and possible mutations invalidate that
+length fact.
+
+Release counts can still differ. Go can inline larger helpers. Kern can
+omit a chain of unreachable helpers even when the Go pass keeps a
+reference from one unused body to another.
+The Kern diagnostics also lack Go's detailed reasons for unproven checks.
+The hosted checker has no freestanding target mode for `ENV_HOSTED_ONLY`.
+
+Positive tests inspect inferred types
+for forward calls, generic function values, imported types, method and
+receiver inference, interface dispatch, variant payloads, integer limits,
+nested closures, thread handles, capability providers and the exact byte
+ranges and permissions of access bindings.
+
+On Linux x86-64 the suite checked all 795 concrete bodies across 15 library
+files in both prelude modes. The Go parser independently counted the
+bodies. The debug library contained 3,403 calls and the release library
+3,399, including 1,193 generic calls in each. Tests inject type and move
+errors into temporary library copies to verify that failures reach the CLI.
+The scoped worker tests include 35 parent-access cases compared with Go
+and seven pairs of accepted and rejected lifetime examples.
+
+The [IR tests](../tests/selfhost_ir_test.go) compare 189 native programs
+at `-O0` and `-O2` with the Go interpreter, including trap kinds, files and
+byte ranges. All 183 programs in the runtime corpus run against their
+expected output at both optimization levels, including all three multi-file
+projects. Both emitters must leave stdout empty on 38 inline rejection cases
+and all 162 front-end rejection fixtures. The additional budget violation
+is enforced by `check` and `build` in debug. Release drops that library's
+unreferenced function. The budget tests also take function addresses
+to keep all 225 generated access sites present in both modes.
+A separate runtime hook forces `Box.new` to fail and checks the `oom` trap
+against the call span. The harness checks allocation balance for all 179 runtime
+fixtures that return normally. Four call `exit`, bypassing destruction.
+Another 16 concurrency fixtures check expected output and heap balance in the
+same bounded run. Six trap fixtures verify the exact file and call span for
+allocation failures, recursive locking and waits with a different mutex.
+The wildcard output test also checks the exact destructor trace. After an
+explicit `Err` arm, the wildcard handles success. Only that path owns the
+initialized output and runs its destructor. Two more tests compare both
+native compilers with independently calculated destructor traces. They
+cover 64 paths through conditional writes and 81 paths through a loop
+that replaces fields in different orders.
+On Linux, a 50,000-iteration run of the nested box test under AddressSanitizer
+reported 200,000 allocations, 48 peak live payload bytes and zero live bytes
+at exit. The regression suite runs 100 iterations of this case.
+On Linux, the example also built and ran in both modes with a failing
+`go` shim first on `PATH`. Neither build invoked it.
+
+The [differential tests](../tests/selfhost_diff_test.go) generate arithmetic,
+bounds-checking, loop, cursor and helper-call programs. Each runs through
+the Go interpreter and the Kern compiler at both optimization levels.
+For loops, the generator computes eight expected results independently.
+For helper calls it checks each return value and how often arguments run.
+The cursor cases check digit order across masked and remainder updates,
+reverse scans and zero trips with an invalid initial index. This catches errors
+shared by both compilers. Choose a starting seed and a count per generator
+to reproduce a run. A failure logs the generated source.
+
+```sh
+KERN_FRONT="$PWD/dist/bootstrap/kern-self" KERN_DIFF_SEED=593 KERN_DIFF_PROGRAMS=32 \
+  go test -count=1 ./tests -run '^TestSelfhostDifferential$'
+```
+
+The Linux x86-64 run checked 1,627 signatures and 16,002 calls in the
+compiler project, including 163 generic calls, with no deferred expressions
+in either prelude mode. All 183 runtime fixtures reached zero deferred
+expressions in both modes, including the 180 single files and three
+multi-file projects. The regression test uses the execution harness's
+`tests/run` inventory and reports source ranges for any deferred expressions.
+The checker also accepted ten example projects with manifests and five
+multi-file import fixtures. The Go reference harness passed all 700 fixtures
+on each host, including 183 runtime, 281 negative and 19 adversarial cases.
+
+The self-hosting suite compared 760,326 tokens on lexically valid inputs.
+Both parsers accepted 889 of 891 files, rejected the same two and matched
+every accepted tree and span. All 4,483 diagnostic comparisons passed,
+including 3,556 seeded mutations. All 65 compiler tests passed through the
+reference test runner and the stage 3 native test driver on Linux and
+macOS. The native test programs finished with zero live allocations.
+The [JSON comparison](../tests/selfhost_json_test.go) matched the reference's
+ordered file lists for accepted programs and its first diagnostic code,
+rule, severity, file, byte span and suggested edit for rejected programs. Both hosts
+matched on all 668 programs in each mode. Debug accepted 505 and rejected
+163. Release accepted 506 and rejected 162.
+
+The [effects comparison](../tests/selfhost_effects_test.go) covers the compiler,
+ten example projects, 183 runtime fixtures and five C fixtures. On both
+hosts, all 11,106 debug summaries matched Go. In release, all 10,025 common
+functions matched, with identical inventories in 49 of 199 projects.
+
+On both hosts [clean recovery](../scripts/selfhost-recovery.sh) rebuilt
+from a local copy of `kern-self` without Go source, `kern0` or `kern-front`.
+A wrong digest was rejected before the seed ran. After a deliberately
+broken update the installed binary remained byte-identical and ran
+the effects report, capability example, C round trip and stack tests. In a separate Linux run, changing the emitter
+in a temporary copy produced different LLVM from the older seed. Stages 2
+and 3 still agreed and both binaries matched.
+On Linux, an AddressSanitizer build emitted its own LLVM with 474,299 allocations
+and zero live bytes at exit, and passed the 65 native tests with both
+prelude modes. A separate sanitized run covered 20 runtime fixtures and
+six memory checks, including a 257-variant union. A further 29 sanitized
+fixtures exercised cursor loops, multi-access bindings, swaps, fallible
+containers, file operations and clocks. A separate set of 22 process,
+thread and map programs matched expected output under AddressSanitizer.
+Each finished with zero live bytes.
+For the synchronization milestone, 21 programs passed under AddressSanitizer
+and eight passed under ThreadSanitizer on Linux. These runs instrumented
+the generated LLVM and the runtime. The next runs added ten closure and
+cleanup programs and 15 hosted-service programs under AddressSanitizer.
+Both `sync_types` and `sync_basics` passed ThreadSanitizer. On both hosts,
+a million loop iterations constructing a closure under a 1 MiB stack limit
+returned 499,999,500,000 with zero heap allocations at both optimization levels.
+A later AddressSanitizer run included `containers` and `vec_resize` alongside
+six closure, synchronization and hosted-service programs. Nine more checks
+covered constants, thread-local storage, packed records, inline assembly,
+capabilities and map removal. ThreadSanitizer also passed `const_globals`
+and `tls`.
+
+The [coverage script](../scripts/selfhost-coverage.sh) checks release
+emission and Clang compilation for every single-file runtime program.
+The script fails on unsupported features, unexpected diagnostics, partial
+output on error or malformed LLVM. Clang accepted all 180 single-file
+fixtures. The native test harness separately discovers the complete
+`tests/run` inventory and executes it, including all three multi-file
+projects. The inventory is shared with the reference harness.
+
+The harness also discovers and runs all ten example projects with a
+`kern.mod` and five [C fixtures](../tests/ffi/) at both optimization levels.
+It checks the error exits of [kawk](../examples/kawk/kawk.kern) and
+[klisp](../examples/klisp/lisp/interp.kern). Release kawk matched all
+556 [recorded cases](../examples/kawk/corpus/) on macOS. Linux matched
+all 529 portable cases and skipped 27 tied to macOS command output.
+The native test driver passed all 13 Lisp tests and four stack project
+tests on both hosts in debug and release.
+
+In the earlier syntax milestone, rebuilding with Go blocked and the verified
+seed produced a byte-identical front end on Linux. A wrong seed digest,
+a change to pinned inputs and a broken Kern source file were rejected in separate checks. The previous executable
+remained intact.
+
+The same host produced a byte-identical 3,310,325-byte tree with spans
+for the [20,304-line stress program](../docs/reports/dev.md#reproduce).
+On a Unicode 17 Go toolchain the command comparison also samples both
+ends of each non-ASCII character range, including digits in both leading
+and continuation positions.

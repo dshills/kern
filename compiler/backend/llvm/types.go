@@ -33,9 +33,11 @@ type emitter struct {
 	abiDeclared bool
 	errs        []error
 	thunks      int
+	loopIDs     int // distinct LLVM loop metadata nodes in this codegen unit
 	dbg          *debugInfo       // DWARF metadata, nil without debug info
 	rec          *recording       // runtime-entry requests, nil unless Options.Record
 	multiUnit   bool             // true in EmitUnits (parallel codegen units)
+	unitFuncs   map[*ir.Func]bool // functions defined or already declared in this unit
 	globalFnLoc map[string]int64 // pre-assigned global fnLoc indices in multiUnit mode
 }
 
@@ -262,6 +264,7 @@ func (e *emitter) namedGlue(b *strings.Builder, n *resolve.Named) {
 	}
 	ty := e.namedType(n)
 	if df := e.mod.Func(n.String() + ".destructor"); df != nil && !df.Intrinsic {
+		e.declareCrossFunc(df)
 		// a kern destructor: the type's own, or a prelude container's (a
 		// library function, with no call site to report: an empty span)
 		span := ""

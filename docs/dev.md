@@ -1,0 +1,379 @@
+# The Kern edit loop
+
+This guide describes the Go driver. The [Kern-built driver](../selfhost/PLAN.md#native-development-sessions)
+also supports watch mode, `--once` and `--stdio`. It runs native programs
+and tests with Clang and has different reuse and selection behavior.
+
+Build the driver from this checkout and start it in a project directory.
+
+```sh
+go build -o ./kern ./cmd/kern
+(cd examples/testing && ../../kern dev)
+```
+
+Kern runs all four tests immediately. In [app_test.kern](../examples/testing/app_test.kern),
+change the expected product from 12 to 13 and save. The next result names the
+failing test. Undo the edit and save to see the suite recover. Ctrl-C ends
+the session.
+
+| Command | Work after each save |
+| --- | --- |
+| `kern dev` | Check the project including tests and run the selected tests under the debug interpreter. |
+| `kern dev --affected` | Start with all tests. After eligible edits, rerun tests that reach a changed function or initializer, plus previous failures. |
+| `kern dev --affected --explain` | Show why each test ran, or why Kern selected the full suite. |
+| `kern dev --run=product` | Filter tests by name using a regular expression. |
+| `kern dev --cases=250 --seed=42` | Run up to 250 trials per selected property with a fixed seed. |
+| `kern dev --fuzz` | Use interpreter coverage to guide property inputs. Combine with `--cases=N`, `--seed=N` and `--capture`. |
+| `kern dev --capture` | Save new failing property inputs in the project's `kern.regressions/` directory. |
+| `kern dev --check-only` | Diagnose edits without executing tests. Works with freestanding projects too. |
+| `kern dev --build -o ./app` | Build the hosted application, excluding automatically discovered tests. Requires Clang. |
+
+Use `--once` to run one cycle and exit. Add `--json` for one compact response
+per cycle. Pass source files after the options or use the project's
+`kern.mod` entry. A successful check with zero selected tests is possible.
+Read the test counts when a specific test must run.
+
+### Choosing which tests run
+
+By default, each request reruns every test matching `--run`, even when
+all compiled code is reusable. Use this for tests that depend on files,
+the clock, services or other inputs outside the source tree.
+
+For a large suite of isolated tests, try `--affected` in watch or stdin
+mode. The selector follows calls, function references, closures, setup,
+teardown, release functions and destructors. If two tests pass different
+callbacks to the same helper, editing one callback reruns its callers.
+Editing the shared helper reruns both tests. Kern considers references
+on every branch, even those the previous run missed. It also tracks
+reads of thread-local globals and constants, including constants folded
+into another value. The explanation path can end at the changed
+initializer, for example `app.test_first → app.first → lib.Base`.
+
+Kern keeps tests that reach foreign code and reruns previous failures
+until they pass. An unchanged request, a broader edit or an edit with no
+known test callers runs the whole filtered suite. This also applies when
+just one edit in a batch has no known test callers. Selection uses source
+dependencies and cannot detect a changed fixture or shared external state.
+
+Add `--explain` to inspect the decision. In JSON, `result.selection.mode`
+is `affected` when the dependency analysis selected tests. Each entry in
+`selection.reasons` names a test. A `changed` or `foreign` reason gives
+one possible dependency path. A path starting in a file hook also has
+`hook` set to `setup` or `teardown`. A test kept solely because it failed
+last time has reason `previous_failure`. For example, a method change
+could yield this entry.
+
+```json
+{"app.test_total":{"reason":"changed","path":["app.test_total","app.total","app.Cell.score"]}}
+```
+
+When Kern keeps the full filtered suite, the mode explains the decision.
+`full_compile` includes the first test run and broader edits.
+`unknown_callers` means some edit could not be linked to a test.
+`unchanged`, `single_test` and `corpus_changed` cover repeat requests,
+a single available test and changed saved regression cases.
+
+In the example, `kern dev --affected` runs four tests at startup. Editing
+the product assertion reruns one test and reports three omitted. Omitted
+tests never count as passes.
+
+To try this with callbacks, run
+`(cd examples/property_lab && ../../kern dev --affected --fuzz)`.
+Change `99u64` to `98u64` in the [record generator](../examples/property_lab/lab_test.kern).
+Only `test_records` reruns. The stack property uses its own callbacks
+and can sit this one out. See [timings on Linux and Apple silicon](reports/dev.md#callback-selection).
+
+The watcher polls every 25 ms when idle, comparing file contents even if
+timestamps and sizes match. It waits for a quiet follow-up poll after 5 ms
+to group nearby saves. It checks again as soon as each cycle finishes.
+Watch mode's `elapsed_ms` starts at the poll that detected the last edit,
+so it excludes the wait for that poll. See [measured save latency](reports/dev.md).
+
+## Property tests
+
+Start `(cd examples/properties && ../../kern dev)` from the repository root.
+The [round-trip test](../examples/properties/bytes_test.kern) asks Kern
+for two bytes and a choice of byte order. It packs the bytes, unpacks
+them and checks that both came back in the right order.
+
+In [bytes.kern](../examples/properties/bytes.kern), change
+`u16(second) << 8u32` to `u16(second) << 7u32` and save. Kern reduces
+the failure to **`first=0 second=1 little=true`**. A single bit landed
+in the wrong byte. From the example directory, replay that case across
+the available engines and optimization levels with
+
+```sh
+../../kern test --run='^bytes\.test_round_trip$' --replay=0,1,1 --human
+```
+
+Restore the shift to 8 and save. The running session checks the previous
+failure first. If it passes, all 100 scheduled cases still run. A repeat
+failure stops the batch early. Kern remembers one failing input per typed
+property in memory. Changing the parameter names, order or types discards
+that input. Use the replay command to reproduce it after restarting.
+
+Write `//! prop:` immediately above a `test_` function in a `*_test.kern`
+file. Kern generates by-value integers and booleans. For custom domains
+such as strings and vectors, use a parameterless property and `std/prop.Gen`.
+The defaults are 100 cases and seed 1. Both `kern test` and `kern dev`
+accept `--cases=1` through `--cases=100000` and `--seed=N` to override
+the directive. The first seven trials use fixed boundary patterns, so
+changing the seed affects later trials. Use `--replay` with `--run` to
+isolate a failure. A replay replaces generation and cannot take `--cases`.
+
+### Choosing valid inputs
+
+An inclusive range on a named integer parameter keeps the generator,
+guided mutations and shrinking inside the domain. Kern checks that both
+bounds fit the parameter. For example, the divisor below can never be zero.
+
+```kern
+//! prop: range.dividend=-100..=100 range.divisor=1..=12
+func test_division(dividend: i32, divisor: i32) {
+    q := dividend / divisor
+    r := dividend % divisor
+    expect(q * divisor + r == dividend)
+}
+```
+
+Use decimal bounds. Invalid ranges are diagnosed during checking. An
+explicit replay or saved regression outside the new bounds produces a
+diagnostic. An out-of-range session retry is dropped.
+
+For structured values, pass one `prop.Gen` through a
+[record generator](generators.md). For a collection or other mutable
+object, define operations and check a [reference model](stateful-testing.md)
+after each step. Both use the same replay and capture commands.
+
+### Coverage-guided testing
+
+From the repository root, run the [property lab](../examples/property_lab/).
+
+```sh
+(cd examples/property_lab && ../../kern dev --fuzz --capture)
+```
+
+Try these two edits individually, restoring each after the failure.
+
+1. In [lab.kern](../examples/property_lab/lab.kern), replace
+   `return d == 4u8` with `return false`. With seed 42, the guided
+   search finds `a=1 b=2 c=3 d=4`. The reference property compares
+   those bytes to the packed integer 16909060 (hex 01020304).
+2. In [stack_test.kern](../examples/property_lab/stack_test.kern), replace
+   `return self.slots[self.depth]` with `return self.slots[0usize]`.
+   The shrunk trace is `push(0), push(1), pop(0)`. The stack returned
+   the oldest value. The model expected the most recent one.
+
+Each edit produces a portable regression file. From the example directory,
+run `../../kern test --human` after the repairs to check the cases on
+both engines in debug and release. See the [measured run](reports/dev.md#property-lab).
+
+`--fuzz` uses the debug interpreter by default. Each property gets a
+bounded search per request. After the first seven generated trials, Kern
+mutates inputs that reached new edges, mixing in fresh trials every fourth
+index. The search starts over on each edit, using saved inputs where
+available. The seed reproduces the search for deterministic code with
+the same program, configuration and saved cases. Use the exact replay
+tape to isolate a failure after an edit. Replay and fuzzing are separate
+modes. Fuzzing does not require Clang.
+
+### Keeping a regression
+
+While the shift is still wrong, run the following from `examples/properties`.
+
+```sh
+../../kern test --capture --human
+../../kern test --cases=1 --seed=111 --human
+```
+
+Both commands should fail. The first saves the reduced input in a JSON
+file under `kern.regressions/` at the project root. The second starts
+fresh and catches the same bug even though its single generated trial
+would pass. Restore the shift and repeat the second command. It now
+checks the saved input **and** one generated case.
+
+- For automatic capture on each save, start `kern dev --capture`.
+  Ordinary runs read saved cases without writing any files.
+- To keep one specific failure, add `--capture` to its printed
+  `kern test --run=... --replay=...` command. This saves the exact
+  input if it fails again. Explicit replay bypasses the saved cases.
+- To keep a failure you already observed in `kern dev --stdio`, send
+  `capture` directly after `test`. It saves the last failing inputs
+  without rerunning the tests. A new check, test, run or build replaces that opportunity.
+- Review and commit the files you want the project to keep. Each records
+  the property name, replay tape and any named arguments. A saved input
+  uses the current property code, including setup and teardown. For
+  `std/prop.Gen`, keep the generator's choice order stable.
+
+Passing cases stay in the directory. Remove a JSON file to retire its
+case. A malformed file, missing property in a full suite or changed
+parameter signature raises `TEST_REGRESSION` so coverage cannot silently
+disappear. A change to the saved cases runs the full filtered suite even
+with `--affected`. Capture applies to property failures and engine
+disagreements. It skips timeouts and ordinary tests.
+
+## Editor and agent requests
+
+Keep one process open per project. Save all changed files, write one command
+and a newline to stdin, flush and read one line of JSON from stdout. No
+background polling occurs in this mode.
+
+```sh
+(cd examples/testing && printf 'check\ntest\nrun\nbuild\n' | ../../kern dev --stdio -o ./app)
+```
+
+Each request reads the current files. The optional startup argument `-o PATH`
+enables `build`. Close stdin to end the session.
+
+### Running the application
+
+Send `run` for a hosted program with no extra arguments and empty stdin.
+To supply arguments and text input, send one line like this.
+
+```text
+run {"args":["--format","short"],"stdin":"a line of input\n"}
+```
+
+Each request executes `main` in a fresh interpreter. The application sees
+its filename as argument zero, followed by the supplied strings. Reads
+reach EOF at the end of the input. The driver keeps its own stdin for the
+next request. Keep the whole request line below 64 KiB.
+
+`result.run` contains `status`, `outcome`, `stdout`, `stderr` and any
+`trap` with a file and byte span. Each stream reports its first 65,536
+bytes as text, with invalid UTF-8 replaced and a separate truncation flag.
+A nonzero exit, trap or 10-second execution timeout sets `ok` to false.
+The session stays open. This executes the program with normal host side
+effects. Use trusted projects.
+
+`run` and `build` share the application's checked debug code. They exclude
+automatically discovered tests and enforce the project's budgets and
+capability policy on each request. Only `build` writes an executable.
+A program can run without Clang. The `--run=REGEX` flag still filters
+tests only.
+
+### Reading replies
+
+A `check` after changing a single function can return the following
+response. The timing here is illustrative.
+
+```json
+{"schema_version":"0.6","ok":true,"result":{"sequence":2,"function":"lib.Value","action":"check","elapsed_ms":2.3,"modules":2,"hits":1,"rechecked":["lib"]},"diagnostics":[]}
+```
+
+- Inspect `ok` and `diagnostics` on **every** line. Invalid requests can
+  return a diagnostic without a cycle result.
+- `sequence` counts cycles. `hits` counts reused module checks. A
+  single body edit has a `function` name. For a batch, `functions` lists
+  the edited names in sorted order, for example
+  `["app.total","lib.Value"]`. Methods include the receiver, as in
+  `app.Cell.score`. A generic function appears once under its source name,
+  even when several concrete types need recompiling. `initializers` lists
+  edited constants and thread-local globals separately in sorted order,
+  for example `["app.total","lib.Base"]`. These fields are absent after
+  a full rebuild or when the source is unchanged.
+- `test` includes `tests` counts and details in `failures` when tests fail.
+  A diagnostic can prevent test execution. `ir.hits` counts reused functions
+  out of `ir.functions`, including library functions and intrinsics.
+  `omitted`, when present, counts tests excluded by `--affected` after
+  applying the name filter.
+- `property_cases` counts generated or explicitly replayed cases attempted.
+  `property_retries` counts automatic retries separately. Both omit zero
+  and exclude shrink probes. For a failing typed property, read
+  `failures[].prop.arguments` for named values as strings and `prop.replay`
+  for the exact tape. When present, `prop.previous` reports `pass` or
+  `fail` for the automatic retry.
+- `regression_cases` counts saved cases attempted separately from generated
+  cases and session retries. `captured` lists the saved paths. A failure's
+  `prop.regression` identifies the saved case that failed. `prop.captured`
+  identifies a case written during the test request.
+- With `--fuzz`, `coverage` maps each executed property name to its
+  distinct user-code edge count (`edges`), retained inputs (`corpus`)
+  and mutation attempts (`mutations`). For `kern test`, these counters
+  live at `tests[].prop.coverage`. They include function entries and
+  exclude library code and shrink probes. They describe the observed
+  paths of this run. They do not measure the percentage of code tested.
+- Successful `build` responses include `output` and `objects` with `hits`
+  and `units`. Optional `objects.llvm_hits` counts units whose LLVM text
+  Kern reused. An absent count means zero. An object hit can also occur
+  after fresh emission produces identical bytes. `objects.planned_link`
+  is true when Kern used the linker command prepared during code generation.
+  Only run the output after a successful response. A failed
+  build leaves the previous executable in place.
+
+Watch and stdin sessions continue through ordinary diagnostics and failing
+tests. A normal session shutdown exits 0 even after a failed cycle. With
+`--once`, exit 0 means success, 1 means a test failed, 2 means a diagnostic
+or usage error, and 3 means an internal or tool error.
+
+## What gets reused
+
+Save all the files for one change, then send one `check`, `test`, `run` or
+`build` request. Kern can update several function and method bodies
+in one file or across modules, including generic definitions. You can
+edit `const` and `thread_local` initializers in the same request.
+In watch mode, writes that land in separate polling windows can still
+trigger separate requests.
+
+The compiler parses the edited files and compares every byte outside
+the bodies and initializer expressions against a clean snapshot. When
+declarations match, it reuses their resolved types and rechecks just
+the edits. Debug sessions
+register all replacements before compiling their bodies, so a caller
+and its callee see the same update regardless of file order. A failed
+batch never installs a subset of those changes.
+
+An inline closure is rebuilt with its enclosing function. If a function
+grows, Kern can also rebuild later functions to refresh trap locations.
+Those extra bodies count toward compilation work but do not select extra
+tests. With `--affected`, a test reached from several edited functions
+runs once. An unchanged request reruns the full filtered suite with
+fresh interpreters.
+
+Suppose `Cell[u32]` and `Cell[u64]` both use `score`. Editing the body of
+`Cell.score` updates both versions. Tests calling either version can run
+under `--affected`. An unrelated type with its own `score` method does
+not pull in extra tests. Change a caller to use `Cell[u16]` later and
+Kern compiles that version from the latest checked body. It drops any
+specialization once the last caller stops using it.
+
+For example, if `lib.Table` contains `lib.Base`, changing `Base` rebuilds
+functions that read `Table`, even when the compiler already folded the
+array. Each new interpreter run and native process starts with the updated
+thread-local initial values. Each thread gets its own copy.
+
+Changing a declared name or type, signature, type parameter, directive or
+destructor takes the general module path. Moving a type declaration or
+destructor can also require a fresh lowering.
+Module checks account for imported interfaces and inferred types.
+Policies, budgets and test directives still apply.
+See the [multi-function](reports/dev.md#multi-function-edits),
+[generic method](reports/dev.md#methods-and-generic-specializations) and
+[initializer](reports/dev.md#constants-and-thread-locals) benchmarks.
+
+Use `kern test` to compare debug and release across the interpreter and
+native code. `--opt=release` on `dev` applies to budgets and application
+runs and builds. Dev tests always use the debug interpreter.
+
+Native debug builds can reuse checked bodies as specializations appear
+and disappear. In larger applications, Kern groups functions by name
+so editing a function usually leaves unrelated LLVM units intact.
+The entry unit owns the line tables. Changes to source locations can
+rebuild it too.
+
+On Linux and macOS, hosted debug sessions can ask Clang for the
+[linker command](reports/dev.md#native-debug-linking) while compiling
+the objects and validating the cached C runtime. Kern requests a fresh
+command for every build. Once all objects are ready, it runs the linker
+directly. If Clang returns an unfamiliar command, the runtime needs
+compiling from source at link time, or the direct link fails, Kern
+uses the ordinary Clang driver. On Linux x86-64, Kern prefers LLD or
+gold when available and retries with Clang's default linker on failure.
+
+Release builds repeat the front end and optimization passes because
+inlining can change callers. Both modes link on each build request.
+The `ir` counters describe debug function reuse, while `objects`
+counts LLVM compilation units that can contain many functions. Kern reuses
+unchanged LLVM objects in a private temporary directory for the lifetime
+of the session and removes it on orderly exit. It links beside the chosen
+output and replaces the executable only on success.

@@ -1,0 +1,125 @@
+module resolve
+import "std/io"
+import "std/str"
+import "std/json"
+
+func dev_strings(items: view[Vec[str.String]], o: edit[str.String]) {
+    o.push(91u8)
+    for i in 0usize..items.len() {
+        if i != 0usize { o.push(44u8) }
+        json.write_string(items.get(i).as_view(), o)
+    }
+    o.push(93u8)
+}
+
+impl DevCycle {
+    func reply(edit self, cfg: view[Driver], seq: u64) -> Result[i32, io.IoErr] {
+        prepare_diagnostics(cfg, self.errors)
+        if self.errors.len() != 0usize && self.status != 3i32 { self.status = 2i32 }
+        elapsed := self.started.elapsed()
+        hits := self.modules - self.rechecked.len()
+        o := str.String.new()
+        if cfg.machine {
+            o = envelope(self.status == 0i32)
+            o.push_str("{\"sequence\":")
+            o.push_u64(seq)
+            o.push_str(",\"action\":")
+            json.write_string(self.action.as_view(), o)
+            o.push_str(",\"modules\":")
+            o.push_u64(u64(self.modules))
+            o.push_str(",\"hits\":")
+            o.push_u64(u64(hits))
+            o.push_str(",\"rechecked\":")
+            dev_strings(self.rechecked, o)
+            if self.names.len() == 1usize {
+                o.push_str(",\"function\":")
+                json.write_string(self.names.get(0usize).as_view(), o)
+            } else if self.names.len() != 0usize {
+                o.push_str(",\"functions\":")
+                dev_strings(self.names, o)
+            }
+            o.push_str(",\"trees_reused\":")
+            o.push_u64(u64(self.graph.reused))
+            o.push_str(",\"elapsed_ms\":")
+            o.push_u64(elapsed.as_millis())
+            o.push(46u8)
+            o.push_padded((elapsed.as_nanos() / 1000u64) % 1000u64, 3usize, 48u8)
+            o.push_str(self.extra.as_view())
+            o.push_str("},\"diagnostics\":[")
+            for i in 0usize..self.errors.len() {
+                if i > 0usize { o.push(44u8) }
+                self.errors.items.get(i).write_json(o)
+            }
+            o.push_str("]}\n")
+        } else {
+            self.errors.text(o)
+            o.push_str(self.extra.as_view())
+            o.push(91u8)
+            o.push_u64(seq)
+            o.push_str("] ")
+            o.push_str(self.action.as_view())
+            if self.status == 0i32 { o.push_str(" OK ") } else { o.push_str(" FAILED ") }
+            o.push_u64(u64(hits))
+            o.push(47u8)
+            o.push_u64(u64(self.modules))
+            o.push_str(" module checks reused")
+            for name in self.names.as_view() { o.push_str(" · checked "); o.push_str(name.as_view()) }
+            o.push_str(" · ")
+            o.push_u64(elapsed.as_millis())
+            o.push_str(" ms\n")
+        }
+        io.write_stdout(o.as_view())?
+        io.flush_stdout()?
+        return Ok(self.status)
+    }
+}
+
+impl DevCycle {
+    func test_report(edit self, cfg: view[Driver], tests: view[Vec[TestSpec]], rows: view[Vec[Vec[Observation]]]) {
+        failures := str.String.new()
+        captured := Vec[str.String].new()
+        counts := zero[Counts]()
+        trials := 0usize
+        regressions := 0usize
+        for i in 0usize..tests.len() {
+            with test := tests.get(i) {
+                before := counts.failed + counts.timeout + counts.mismatch
+                row := str.String.new()
+                write_test(cfg, test, rows.get(i), counts, row)
+                if counts.failed + counts.timeout + counts.mismatch != before {
+                    self.status = 1i32
+                    if cfg.machine && failures.len() != 0usize { failures.push(44u8) }
+                    failures.push_str(row.as_view())
+                }
+                trials = trials + test.property.passed
+                regressions = regressions + test.property.regressions
+                if test.property.failed && test.property.regression.len() == 0usize { trials = trials + 1usize }
+                if test.property.captured.len() != 0usize { captured.push(str.String.from(test.property.captured.as_view())) }
+            }
+        }
+        if cfg.machine {
+            self.extra.push_str(",\"tests\":")
+            write_counts(counts, self.extra)
+            self.extra.push_str(",\"binary_reused\":")
+            if self.cached { self.extra.push_str("true") } else { self.extra.push_str("false") }
+            if failures.len() != 0usize {
+                self.extra.push_str(",\"failures\":[")
+                self.extra.push_str(failures.as_view())
+                self.extra.push(93u8)
+            }
+            if trials != 0usize { self.extra.push_str(",\"property_cases\":"); self.extra.push_u64(u64(trials)) }
+            if regressions != 0usize { self.extra.push_str(",\"regression_cases\":"); self.extra.push_u64(u64(regressions)) }
+            if captured.len() != 0usize { self.extra.push_str(",\"captured\":"); dev_strings(captured, self.extra) }
+        } else {
+            self.extra.push_str(failures.as_view())
+            self.extra.push_u64(counts.passed)
+            self.extra.push_str(" passed, ")
+            self.extra.push_u64(counts.failed + counts.timeout + counts.mismatch)
+            self.extra.push_str(" failed, ")
+            self.extra.push_u64(counts.skipped)
+            self.extra.push_str(" skipped")
+            if self.cached { self.extra.push_str(" · native binary reused") }
+            self.extra.push(10u8)
+        }
+    }
+}

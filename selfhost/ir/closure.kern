@@ -1,0 +1,62 @@
+module ir
+
+func closure_type(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    return ty >= Aggregate && layouts.get(ty - Aggregate).Kind == Closure
+}
+
+impl Function {
+    func parameter(edit self, decl: usize, param: Slot) {
+        if param.Output { self.output_slot(decl, param.ty) } else if param.Borrowed {
+            self.borrow_slot(decl, param.ty)
+        } else {
+            slot := self.slot(decl, param.ty)
+        }
+    }
+
+    // The first slots match the callable signature. The remaining implicit
+    // parameters are borrows supplied by the caller's environment.
+    func closure_signature(view self, layouts: view[Vec[Layout]]) -> bool {
+        if !closure_type(layouts, self.ClosureType) || self.ReturnsAddress || self.Slots.len() < self.params { return false }
+        count := layouts.get(self.ClosureType - Aggregate).Params.len()
+        if self.params < count || layouts.get(self.ClosureType - Aggregate).Result != self.Result { return false }
+        for j in 0usize..self.params {
+            slot := self.Slots.as_view()[j]
+            if slot.ty == Void || slot.ty >= Aggregate + layouts.len() { return false }
+            if j < count {
+                expected := layouts.get(self.ClosureType - Aggregate).Params.as_view()[j]
+                if slot.ty != expected.ty || slot.Borrowed != expected.Borrowed || slot.Output != expected.Output { return false }
+            } else if slot.Output || slot.Borrowed == sequence(layouts, slot.ty) { return false }
+        }
+        return true
+    }
+
+    func valid_closure(view self, p: view[Program], ready: view[]bool, s: Step) -> bool {
+        if s.x >= p.Funcs.len() || !closure_type(p.Layouts, s.ty) || s.y > self.Args.len() || s.z > self.Args.len() - s.y { return false }
+        count := p.Layouts.get(s.ty - Aggregate).Params.len()
+        with target := p.Funcs.get(s.x) {
+            if target.ClosureType != s.ty || !target.closure_signature(p.Layouts) || target.params - count != s.z { return false }
+            for i in 0usize..s.z {
+                slot := target.Slots.as_view()[count + i]
+                arg := self.Args.as_view()[s.y + i]
+                if slot.Borrowed {
+                    if self.pointee(p.Layouts, ready, arg) != slot.ty { return false }
+                } else if self.operand(ready, arg) != slot.ty { return false }
+            }
+        }
+        return true
+    }
+
+    // An earlier argument may capture a place before a later argument
+    // moves its owner. Recheck the captured addresses at the use site.
+    func live_closure(view self, layouts: view[Vec[Layout]], ready: view[]bool, id: usize) -> bool {
+        if self.operand(ready, id) == Void { return false }
+        s := self.code.as_view()[id]
+        if s.op == Load || s.op == Read { return true }
+        if s.op != MakeClosure { return false }
+        for i in 0usize..s.z {
+            arg := self.Args.as_view()[s.y + i]
+            if address(self.code.as_view()[arg].op) && self.pointee(layouts, ready, arg) == Void { return false }
+        }
+        return true
+    }
+}

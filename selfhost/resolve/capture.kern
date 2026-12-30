@@ -1,0 +1,134 @@
+// Preserve a failing input without saving test code or the expected result.
+// Use the reference driver's JSON layout so concurrent runs on either
+// compiler converge on the same file.
+module resolve
+import "std/io"
+import "std/json"
+import "std/process"
+import "std/str"
+
+func case_json(test: view[TestSpec]) -> str.String {
+    text := str.String.from("{\n  \"test\": ")
+    json.write_string(test.name.as_view(), text)
+    text.push_str(",\n  \"replay\": ")
+    tape := test.property.replay()
+    json.write_string(tape.as_view(), text)
+    if test.property.inputs.len() != 0usize {
+        text.push_str(",\n  \"arguments\": [")
+        for i in 0usize..test.property.inputs.len() {
+            if i != 0usize { text.push(44u8) }
+            with spec := test.property.inputs.get(i) {
+                text.push_str("\n    {\n      \"name\": ")
+                json.write_string(spec.name.as_view(), text)
+                text.push_str(",\n      \"type\": ")
+                json.write_string(spec.spelling.as_view(), text)
+                text.push_str(",\n      \"value\": ")
+                value := spec.decimal(argument(test.property.tape.as_view(), i, spec.mask))
+                json.write_string(value.as_view(), text)
+                text.push_str("\n    }")
+            }
+        }
+        text.push_str("\n  ]")
+    }
+    text.push_str("\n}\n")
+    return text
+}
+
+func case_name(name: view[]u8, data: view[]u8) -> Result[str.String, io.IoErr] {
+    // shasum is also used by the bootstrap scripts. Feed the complete
+    // record through stdin, without interpreting any project text as flags.
+    cmd := process.Command.new("shasum")
+    cmd.arg("-a")
+    cmd.arg("256")
+    result := cmd.output(data)?
+    if !result.status.success() || result.stdout.len() < 64usize { return Err(io.err_of(5i32)) }
+    start := 0usize
+    for i in 0usize..len(name) { if name[i] == 46u8 { start = i + 1usize } }
+    file := str.String.new()
+    chars := 0usize
+    for c in name[start:] {
+        if (c & 192u8) != 128u8 { chars = chars + 1usize }
+        if chars > 40usize { break }
+        file.push(c)
+    }
+    file.push(45u8)
+    for c in result.stdout.as_view()[0usize:24usize] {
+        if !(c >= 48u8 && c <= 57u8) && !(c >= 97u8 && c <= 102u8) { return Err(io.err_of(5i32)) }
+        file.push(c)
+    }
+    file.push_str(".json")
+    return Ok(file)
+}
+
+func publish_case(file: own io.File, data: view[]u8, temp: view[]u8, dst: view[]u8) -> Result[(), io.IoErr] {
+    file.write_all(data)?
+    file.close()?
+    match io.hard_link(temp, dst) {
+        Ok(u) => return Ok(())
+        Err(e) => { match e { Exists => {}; _ => return Err(e) } }
+    }
+    info := io.symlink_metadata(dst)?
+    match info.kind { RegularFile => {}; _ => return Err(io.err_of(5i32)) }
+    prior := io.read_file(dst)?
+    if !str.equal(data, prior.as_view()) { return Err(io.err_of(5i32)) }
+    return Ok(())
+}
+
+func capture_case(root: view[]u8, binary: view[]u8, test: view[TestSpec]) -> Result[str.String, io.IoErr] {
+    // --replay --capture can select a tape that already has a custom name.
+    for saved in test.property.saved.as_view() {
+        if saved.tape.len() != test.property.tape.len() { continue }
+        same := true
+        for i in 0usize..saved.tape.len() {
+            if saved.tape.as_view()[i] != test.property.tape.as_view()[i] { same = false; break }
+        }
+        if same { return Ok(str.String.from(saved.file.as_view())) }
+    }
+    data := case_json(test)
+    name := case_name(test.name.as_view(), data.as_view())?
+    dir := io.join(root, "kern.regressions")
+    match io.make_dir(dir.as_view()) {
+        Ok(u) => {}
+        Err(e) => { match e { Exists => {}; _ => return Err(e) } }
+    }
+    info := io.symlink_metadata(dir.as_view())?
+    match info.kind { Directory => {}; _ => return Err(io.err_of(5i32)) }
+    dst := io.join(dir.as_view(), name.as_view())
+    // Reuse the suite's unique temporary directory name. Stage on the
+    // destination filesystem so publication is one no-replace link.
+    end := base(binary) - 1usize
+    temp := str.String.from(dir.as_view())
+    temp.push_str("/.capture-")
+    temp.push_str(binary[base(binary[0usize:end]):end])
+    options := io.options()
+    options.write = true
+    options.create_new = true
+    file := io.open(temp.as_view(), options)?
+    result := publish_case(file, data.as_view(), temp.as_view(), dst.as_view())
+    io.remove_file(temp.as_view())?
+    result?
+    path := io.join("kern.regressions", name.as_view())
+    return Ok(str.String.from(path.as_view()))
+}
+
+func capture_cases(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]], rows: view[Vec[Vec[Observation]]], errors: edit[Diagnostics]) {
+    kinds := trap_kinds()
+    for i in 0usize..tests.len() {
+        with test := tests.at(i) {
+            if !test.property.failed || test.property.regression.len() != 0usize { continue }
+            expected := trap_name(test.expected, kinds.as_view())
+            status := verdict(expected.as_view(), rows.get(i))
+            if !status.equals("fail") && !status.equals("mismatch") { continue }
+            match capture_case(root, cfg.output.as_view(), test) {
+                Ok(path) => test.property.captured = path
+                Err(e) => {
+                    msg := str.String.from("cannot capture ")
+                    msg.push_str(test.name.as_view())
+                    msg.push_str(", check shasum and the regression directory")
+                    errors.add("kern.regressions", 0usize, 0usize, "TEST_REGRESSION", msg.as_view())
+                    return
+                }
+            }
+        }
+    }
+}

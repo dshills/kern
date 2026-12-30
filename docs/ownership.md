@@ -283,6 +283,13 @@ func pair(p: edit[Pool[Cell]], a: PoolId[Cell], b: PoolId[Cell]) -> (edit[Cell],
 ### Rule 5.3.5 — Accessor release
 A function returning an access is permitted to declare a release function: `func lock(view self) -> edit[T] release unlock`. The release function receives the same receiver and runs exactly once when the returned access ends: when the operation that consumes it within its statement completes (the call it is an argument of has returned, the read or the store is done, as Rule 5.4.3 has the access end), at the closing brace of the binding `with`/`match`/`for` block, or on early exit from that block by `return`, `?`, `break` or `continue`. An access that a call derives from it (`first(m.lock())`, where `first` returns a projection of its parameter) keeps it: the release function runs when that access ends. A trap (§6) runs no release functions. Release functions run in reverse order of access creation. *(Until 2026-11-10 an access passed as an argument ended without its release function, so `bump(m.lock())` left the `Mutex` locked; `tests/run/release_accessor.kern`.)*
 
+Call an accessor that declares `release` directly. Converting it to a
+plain function value is a `TYPE_MISMATCH`. A function pointer carries
+only the address of the function, so a caller invoking it indirectly
+would have no way to run the required cleanup. To use such an accessor
+inside a callback, bind its result with `with` and finish using the
+access before the callback returns.
+
 ### Rule 5.3.6 — Runtime-exclusive escalation
 `Mutex[T].lock(view self) -> edit[T] release unlock` returns an access stronger than its `view` receiver. This escalation is an enumerated unsafe operation (Rule 6.4): it is permitted only inside `unsafe`, and the implementation's documented contract must state the runtime mechanism (here, the lock) that guarantees exclusivity for as long as the access is live. The checker treats the returned `edit` as rooted at the `Mutex` value, so the mutex itself is frozen for the block; this is why a `Shared[Mutex[T]]` is viewable from many threads while each lock holder has an exclusive `edit`. Buffer-pool `pin(view self, id) -> edit[Page] release unpin` follows the same pattern. **Accepted decision (spec §13, item 4):** recursive acquisition of a `Mutex` already held by the calling thread traps with kind `explicit`.
 

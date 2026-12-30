@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Rebuild the compiler from a trusted kern-front, without the Go toolchain.
+set -euo pipefail
+export LC_ALL=C
+if [[ $# != 0 && ( $# != 1 || ${1:-} != --trim-paths ) ]]; then
+    echo 'usage: scripts/selfhost-rebuild.sh [--trim-paths]' >&2; exit 2
+fi
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+out="$root/dist/bootstrap"
+seed=${KERN_FRONT:-"$out/kern-front"}
+emit_flags=(--release)
+build_flags=(--opt=release)
+pin=
+# A packaged seed is kept separate from the replaceable working compiler.
+# Check its digest on every use, even after a successful local rebuild.
+if [[ -z ${KERN_FRONT:-} && -e $out/kern-seed ]]; then
+    seed="$out/kern-seed"
+    pin=$(cat "$out/seed.sha256")
+    if [[ ! $pin =~ ^[0-9a-f]{64}$ ]]; then echo 'Invalid packaged seed digest.' >&2; exit 1; fi
+fi
+if [[ ${1:-} == --trim-paths || -n $pin ]]; then
+    emit_flags+=(--trim-paths)
+    build_flags+=(--trim-paths)
+fi
+if [[ ! -x $seed ]]; then
+    echo 'Run scripts/bootstrap.sh or set KERN_FRONT to a trusted compiler.' >&2
+    exit 1
+fi
+mkdir -p "$out"
+tmp=$(mktemp -d "$out/.rebuild.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+cp "$seed" "$tmp/stage1"
+cd "$root"
+digest() { shasum -a 256 < "$1" | cut -d' ' -f1; }
+actual=$(digest "$tmp/stage1")
+if [[ -n $pin && $actual != "$pin" ]]; then
+    echo 'Packaged compiler does not match seed.sha256.' >&2
+    exit 1
+fi
+if [[ -n ${KERN_FRONT_SHA256:-} && $actual != "$KERN_FRONT_SHA256" ]]; then
+    echo 'KERN_FRONT does not match KERN_FRONT_SHA256.' >&2
+    exit 1
+fi
+echo "Input compiler  $actual"
+
+# Any accidental Go invocation fails the check even if a child ignores it.
+mkdir "$tmp/bin"
+cat > "$tmp/bin/go" <<'EOF'
+#!/bin/sh
+touch "$KERN_GO_INVOKED"
+exit 1
+EOF
+chmod +x "$tmp/bin/go"
+export KERN_GO_INVOKED="$tmp/go-invoked" PATH="$tmp/bin:$PATH"
+emit() {
+    "$1" emit-llvm "${emit_flags[@]}" --std "$root/std" selfhost/main.kern > "$2"
+    test -s "$2"
+}
+# Match the driver basename. On macOS the linker uses it as the
+# identifier in the ad hoc signature, so it affects the final bytes.
+link_compiler() {
+    clang -Wno-override-module -fno-omit-frame-pointer -O2 "$tmp/program.ll" \
+        "$root/runtime/hosted/src/kern_rt.c" -lpthread -lm -o "$tmp/program"
+    mv "$tmp/program" "$1"
+}
+emit "$tmp/stage1" "$tmp/program.ll"
+link_compiler "$tmp/stage2"
+echo "Stage 2  $(digest "$tmp/stage2")"
+mv "$tmp/program.ll" "$tmp/initial.ll"
+# Only stage 1 may be an older seed that cannot link. Stage 2 must
+# build stage 3 itself, preserving the exact LLVM it passed to Clang.
+"$tmp/stage2" build --root "$root" "${build_flags[@]}" --emit-llvm="$tmp/program.ll" \
+    -o "$tmp/stage3" selfhost/main.kern
+test -s "$tmp/program.ll"
+echo "Stage 3  $(digest "$tmp/stage3")"
+# LLVM text is the portable comparison. Linkers may add IDs to executables.
+emit "$tmp/stage3" "$tmp/check.ll"
+cmp "$tmp/program.ll" "$tmp/check.ll"
+if cmp -s "$tmp/initial.ll" "$tmp/program.ll"; then
+    echo "Identical LLVM from all three compilers  $(digest "$tmp/check.ll")"
+else
+    # A previous verified compiler can have an older emitter. Only
+    # stages 2 and 3 were necessarily built from the current sources.
+    echo "Input compiler emitted different LLVM. Stages 2 and 3 agree  $(digest "$tmp/check.ll")"
+fi
+if cmp -s "$tmp/stage2" "$tmp/stage3"; then echo 'Stage 2 and 3 binaries match'; fi
+
+# Also check the manifest path and a native program outside the compiler.
+(cd selfhost && "$tmp/stage3" types --std ../std > "$tmp/types")
+grep ' deferred=0$' "$tmp/types"
+"$tmp/stage3" run --root "$root" --opt=release examples/selfhost_ir/main.kern > "$tmp/output"
+printf 'sum = 50\n' | cmp - "$tmp/output"
+# Require all compiler tests, including those in imported modules.
+"$tmp/stage3" build --root "$root" -o "$tmp/tests" --tests --opt=release selfhost/main.kern
+KERN_ALLOC_REPORT=1 "$tmp/tests" > "$tmp/results" 2> "$tmp/report" || { cat "$tmp/report" >&2; exit 1; }
+expected=$(awk '/^func test_/ { n++ } END { print n+0 }' selfhost/*_test.kern selfhost/*/*_test.kern)
+if [[ $expected == 0 ]]; then echo 'Missing compiler tests.' >&2; exit 1; fi
+# The suite process and each isolated child must report their own balance.
+reports=$(grep -c '"live":0,"live_bytes":0' "$tmp/report" || true)
+if [[ $reports != $((expected+1)) ]] || grep -v '"live":0,"live_bytes":0' "$tmp/report" >/dev/null; then
+    cat "$tmp/report" >&2
+    echo "Expected zero live allocations for the runner and $expected tests" >&2
+    exit 1
+fi
+passed=$(grep -c '^PASS ' "$tmp/results" || true)
+if [[ $passed != "$expected" ]]; then
+    echo "Expected $expected compiler tests, got $passed" >&2
+    exit 1
+fi
+echo "Compiler tests  $passed passed with zero live allocations"
+if [[ -e $KERN_GO_INVOKED ]]; then echo 'Unexpected Go invocation' >&2; exit 1; fi
+mv "$tmp/stage3" "$out/kern-self"
+echo "Ready  $out/kern-self"

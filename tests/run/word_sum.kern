@@ -1,0 +1,25 @@
+//! phase: 3
+//! expect: output
+// Odd and even lengths, unaligned views, and a wrapping accumulator.
+// Weight each prefix so swapping results also changes the output.
+module reductions
+func sum(p: view[]u8) -> u32 {
+    s := 4294967290u32
+    i := 0usize
+    while i + 1usize < len(p) {
+        s = wrapping_add(s, u32(load_be[u16](p, i)))
+        i = i + 2usize
+    }
+    return s
+}
+func main() -> i32 {
+    var b: [260]u8 = zero()
+    for i in 0usize..260usize { b[i] = truncate[u8](i * 7usize) }
+    total := 0u64
+    for n in 0usize..259usize {
+        total = total + u64(sum(b[1usize : n + 1usize])) * u64(n + 1usize)
+    }
+    print_u64(total)
+    println()
+    return 0i32
+}

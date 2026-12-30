@@ -1,0 +1,258 @@
+module resolve
+import "std/str"
+import "syntax"
+
+impl Typing {
+    // Evaluate the subject once, outside the new bindings. A tuple is a
+    // list of accesses, each with its own element type and permission.
+    func with_bindings(edit self, f: view[Unit], n: usize, errors: edit[Diagnostics]) {
+        names := f.ast.child(n, 0usize)
+        subject := f.ast.child(n, 1usize)
+        t := self.expr(f, subject, 0usize, errors)
+        if t == 0usize { return }
+        raw := self.shape(t)
+        count := f.ast.child_count(names)
+        if raw.tag == TUPLE {
+            if count != self.count(raw.a) {
+                f.error(n, "TYPE_MISMATCH", "with needs one binding per access", errors)
+                return
+            }
+            p := raw.a
+            i := 0usize
+            while p != 0usize {
+                part := self.shape(p)
+                tag := self.shape(part.a).tag
+                if tag != VIEW && tag != EDIT {
+                    f.error(subject, "TYPE_MISMATCH", "each result of with must be an access", errors)
+                    return
+                }
+                // The producer guarantees disjoint slots. Keep their own
+                // symbol IDs as borrow roots even for a common receiver.
+                self.bind_access(f.ast.child(names, i), subject, part.a, 0usize)
+                p = part.b
+                i = i + 1usize
+            }
+            return
+        }
+
+        origin := self.storage_root(f, subject)
+        if raw.tag != VIEW && raw.tag != EDIT {
+            x := subject
+            while f.ast.kind(x) == syntax.N_PAREN { x = f.ast.child(x, 0usize) }
+            if self.has_marker(t, COPY_BOUND) || (origin != 0usize && f.ast.kind(x) != syntax.N_MOVE) {
+                f.error(subject, "TYPE_MISMATCH", "with requires a projection or a move-only temporary", errors)
+                return
+            }
+            origin = 0usize
+        }
+        if count != 1usize {
+            f.error(n, "TYPE_MISMATCH", "with requires one binding for this subject", errors)
+            return
+        }
+        binding := f.ast.child(names, 0usize)
+        self.bind_access(binding, subject, t, origin)
+    }
+
+    func bind_access(edit self, binding: usize, subject: usize, t: usize, origin: usize) {
+        id := self.id(binding)
+        if id == 0usize { return }
+        mode := 2usize
+        if self.shape(t).tag == VIEW { mode = 1usize }
+        value := self.value(t)
+        with sym := self.symbols.at(id) {
+            sym.ty = value
+            sym.convention = mode
+            sym.derived = origin
+            sym.origin = origin
+            sym.source = subject
+        }
+        self.remember(binding, t)
+    }
+
+    // The typed signature identifies the access parameter of a free
+    // function. An instance method can instead borrow its receiver.
+    func projection_source(view self, f: view[Unit], expr: usize) -> usize {
+        n := expr
+        while f.ast.kind(n) == syntax.N_PAREN { n = f.ast.child(n, 0usize) }
+        if f.ast.kind(n) != syntax.N_CALL { return 0usize }
+        callee := f.ast.child(n, 0usize)
+        args := f.ast.child(n, 1usize)
+        p := self.shape(self.facts.as_view()[self.offset + callee]).a
+        i := 0usize
+        while p != 0usize {
+            param := self.shape(p)
+            if param.key == 1usize || param.key == 2usize {
+                return f.ast.child(f.ast.child(args, i), 0usize)
+            }
+            i = i + 1usize
+            p = param.b
+        }
+        if f.ast.kind(callee) == syntax.N_FIELDX && self.id(callee) == 0usize {
+            return f.ast.child(callee, 0usize)
+        }
+        return 0usize
+    }
+
+    // A generic body sees the bounds on T. Specializing T to a Copy
+    // type later must not turn a borrowed element into a local snapshot.
+    func borrowed_element(view self, id: usize) -> bool {
+        sym := self.symbols.as_view()[id]
+        return sym.projection != 0usize && (sym.edited || sym.noncopy_binding)
+    }
+
+    // Split slots are independent for conflicts, but share a lifetime.
+    // Each source is resolved outside its bindings, so this walks strictly
+    // outward, even if a nested with reuses the same variable names.
+    func lifetime_root(view self, f: view[Unit], id: usize) -> SymbolType {
+        current := id
+        root := self.symbols.as_view()[id]
+        while self.multi_binding(root) || self.borrowed_element(current) {
+            subject := root.source
+            if root.projection != 0usize { subject = root.projection }
+            backing := self.storage_root(f, subject)
+            if backing == 0usize { break }
+            current = backing
+            root = self.symbols.as_view()[backing]
+        }
+        return root
+    }
+
+    // A derived projection inherits the release of its source. A with
+    // binding cannot make a guarded reference survive the unlock.
+    func pending_release(view self, f: view[Unit], expr: usize) -> bool {
+        n := expr
+        while n != 0usize {
+            k := f.ast.kind(n)
+            if k == syntax.N_CALL && self.access_result(self.fact(n)) {
+                if self.call_modes.as_view()[self.offset + n].releases { return true }
+                n = self.projection_source(f, n)
+            } else if k == syntax.N_IDENT {
+                sym := self.symbol(n)
+                n = sym.source
+                if sym.projection != 0usize { n = sym.projection }
+            } else if k == syntax.N_PAREN || k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX {
+                n = f.ast.child(n, 0usize)
+            } else { break }
+        }
+        return false
+    }
+
+    func check_access_return(view self, f: view[Unit], expr: usize, errors: edit[Diagnostics]) {
+        if self.pending_release(f, expr) {
+            f.error(expr, "ACC_RELEASE_ESCAPE", "returned access would outlive its release", errors)
+            return
+        }
+        id := self.storage_root(f, expr)
+        if id == 0usize {
+            // Only raw operations can create an access without an input.
+            // Their unsafe context and contract have already been checked.
+            if self.raw_projection(f, expr) { return }
+            f.error(expr, "ACC_ESCAPE_RETURN", "returned access has no borrowed source", errors)
+            return
+        }
+        root := self.lifetime_root(f, id)
+        p := self.shape(self.facts.as_view()[self.context]).a
+        count := 0usize
+        while p != 0usize {
+            param := self.shape(p)
+            if param.key == 1usize || param.key == 2usize { count = count + 1usize }
+            p = param.b
+        }
+        if count > 1usize {
+            f.error(expr, "ACC_AMBIGUOUS_SOURCE", "returned access needs exactly one source parameter", errors)
+        } else if root.kind != syntax.N_PARAM || (root.convention != 1usize && root.convention != 2usize) {
+            f.error(expr, "ACC_ESCAPE_RETURN", "returned access must borrow from a view or edit parameter", errors)
+        }
+    }
+
+    // Raw pointer intrinsics can return one projection or a tuple of
+    // projections. Without named storage we cannot prove disjointness.
+    func raw_projection(view self, f: view[Unit], expr: usize) -> bool {
+        n := expr
+        while f.ast.kind(n) == syntax.N_PAREN { n = f.ast.child(n, 0usize) }
+        if f.ast.kind(n) != syntax.N_CALL { return false }
+        tag := self.shape(self.facts.as_view()[self.offset + n]).tag
+        if tag != VIEW && tag != EDIT && tag != TUPLE { return false }
+        callee := f.ast.child(n, 0usize)
+        if f.ast.kind(callee) == syntax.N_INDEX { callee = f.ast.child(callee, 0usize) }
+        sym := self.symbol(callee)
+        return sym.prelude && sym.intrinsic
+    }
+
+    func multi_binding(view self, sym: SymbolType) -> bool {
+        return sym.kind == syntax.N_NAME && sym.source != 0usize && self.shape(self.facts.as_view()[self.offset + sym.source]).tag == TUPLE
+    }
+
+    func is_place(view self, f: view[Unit], expr: usize) -> bool {
+        n := expr
+        while n != 0usize {
+            k := f.ast.kind(n)
+            if self.access_result(self.fact(n)) { return true }
+            if k == syntax.N_IDENT || k == syntax.N_FIELDX {
+                kind := self.symbol(n).kind
+                if kind == syntax.N_PARAM || kind == syntax.N_NAME || kind == syntax.N_FOR || kind == syntax.N_GLOBAL || kind == syntax.N_VAR || kind == syntax.N_SHORT || kind == syntax.N_DESTRUCTOR || kind == syntax.N_CAPREF || kind == syntax.N_PBIND { return true }
+            }
+            if k != syntax.N_FIELDX && k != syntax.N_INDEX && k != syntax.N_PAREN { break }
+            n = f.ast.child(n, 0usize)
+        }
+        return false
+    }
+
+    // A Copy binding can be read as a snapshot. An actual edit makes
+    // the binding (and any enclosing binding it came from) a borrow.
+    func demand_edit(edit self, f: view[Unit], expr: usize) -> bool {
+        id := self.local_root(f, expr)
+        while id != 0usize {
+            with sym := self.symbols.at(id) {
+                sym.edited = true
+                id = sym.derived
+            }
+        }
+        return self.place_mutable(f, expr)
+    }
+
+    func binding_mode(edit self, id: usize, derived: usize, mutable: bool, projection: usize) {
+        if id == 0usize { return }
+        noncopy := projection != 0usize && self.move_only(self.symbols.as_view()[id].ty)
+        with sym := self.symbols.at(id) {
+            sym.noncopy_binding = noncopy
+            sym.projection = projection
+            if projection != 0usize { sym.derived = derived }
+            sym.convention = 1usize
+            if mutable { sym.convention = 2usize }
+        }
+    }
+
+    // Check a projection or binding before following its storage. A slot
+    // or capability can be read-only even when the owner is mutable.
+    func place_mutable(view self, f: view[Unit], value: usize) -> bool {
+        n := value
+        while n != 0usize {
+            raw := self.shape(self.facts.as_view()[self.offset + n])
+            if raw.tag == VIEW { return false }
+            if raw.tag == EDIT { return true }
+            binding := self.cap_binding(n)
+            if binding != 0usize { return self.symbols.as_view()[binding].convention == 2usize }
+            k := f.ast.kind(n)
+            if k == syntax.N_IDENT {
+                sym := self.symbol(n)
+                if sym.kind == syntax.N_CONST { return false }
+                if sym.kind == syntax.N_PARAM || sym.kind == syntax.N_NAME || sym.kind == syntax.N_FOR {
+                    if sym.convention == 1usize && self.inside_unsafe {
+                        ty := self.shape(sym.ty)
+                        if ty.tag == NAMED {
+                            owner := self.symbols.as_view()[ty.key]
+                            if owner.mid == f.mid && owner.interior { return true }
+                        }
+                    }
+                    if sym.kind == syntax.N_PARAM { return sym.convention >= 2usize }
+                    return sym.convention != 1usize
+                }
+                return true
+            }
+            if k != syntax.N_FIELDX && k != syntax.N_INDEX && k != syntax.N_PAREN { return true }
+            n = f.ast.child(n, 0usize)
+        }
+        return true
+    }
+}

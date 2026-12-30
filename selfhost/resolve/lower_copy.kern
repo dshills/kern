@@ -1,0 +1,130 @@
+module resolve
+import "ir"
+import "syntax"
+import "std/str"
+
+impl Typing {
+    // Copy borrows the source exactly once. Queue container clones just
+    // like direct calls, so recursive types reuse their specialization.
+    func copy_place(edit self, f: view[Unit], n: usize, actual: usize, ty: usize, src: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        if errors.len() != 0usize { return 0usize }
+        at := ir_span(f, n)
+        if !ir.Owns(ctx.layouts, ty) { return fn.emit(ir.Op(ir.Read, ty, src, 0usize, 0usize, at)) }
+        kind := ctx.layouts.get(ty - ir.Aggregate).Kind
+        if kind == ir.SharedHandle {
+            return fn.emit(ir.Op(ir.SharedClone, ty, src, 0usize, 0usize, at))
+        }
+        if kind == ir.Fixed {
+            // Queue a typed element copier at this expression's source
+            // location. Nested arrays specialize the same site on a smaller
+            // element type. Array length never increases the size of the IR.
+            scope := self.offset + n
+            parent := ctx.templates.as_view()[ctx.work.as_view()[ctx.active - 1usize].scope]
+            with def := ctx.templates.at(scope) {
+                def = Template { file: parent.file, source: parent.source, node: n, owner: 0usize, vars: 0usize }
+            }
+            target := ctx.request(f, n, scope, self.shape(actual).a, 0usize, errors)
+            return fn.emit(ir.Op(ir.ArrayClone, ty, target, src, 0usize, at))
+        }
+        if kind == ir.Tagged {
+            return self.copy_union(f, n, actual, ty, src, ctx, fn, errors)
+        }
+        key := self.owner_key(actual)
+        if kind == ir.Heap || kind == ir.Vector || (kind == ir.Record && key != 0usize && self.symbols.as_view()[key].standard) {
+            member := self.member_index(key, "clone", syntax.N_FUNC)
+            if member != self.members.len() {
+                scope := self.members.get(member).scope
+                if ctx.templates.as_view()[scope].node != 0usize {
+                    target := ctx.request(f, n, scope, actual, 0usize, errors)
+                    first := fn.Args.len()
+                    fn.Args.push(src)
+                    return fn.emit(ir.Op(ir.Call, ty, target, first, 1usize, at))
+                }
+            }
+        }
+        // A destructor alone does not make a bitwise copy correct.
+        // Rebuild each field, recursively cloning any nested owners.
+        if kind == ir.Record && key != 0usize && !self.symbols.as_view()[key].standard {
+            args := Vec[ir.Operand].new()
+            for i in 0usize..self.members.len() {
+                if self.members.get(i).owner != key || self.members.get(i).kind != syntax.N_FIELD { continue }
+                field := self.select_member(f, n, actual, i, errors)
+                index := args.len()
+                inner := ctx.layouts.get(ty - ir.Aggregate).Fields.as_view()[index]
+                addr := fn.emit(ir.Op(ir.FieldPtr, inner, src, index, 0usize, at))
+                value := self.copy_place(f, n, field.ty, inner, addr, ctx, fn, errors)
+                if errors.len() != 0usize { return 0usize }
+                args.push(fn.stage(ctx.layouts, value, false))
+            }
+            first := fn.operands(args.as_view())
+            return fn.emit(ir.Op(ir.Construct, ty, first, args.len(), 0usize, at))
+        }
+        f.error(n, "IR_UNSUPPORTED", "this owner has no supported deep copy", errors)
+        return 0usize
+    }
+
+    func copy_element(edit self, f: view[Unit], def: Template, elem: usize, ctx: edit[Lowering], program: edit[ir.Program], errors: edit[Diagnostics]) {
+        n := def.node
+        at := ir_span(f, n)
+        ty := self.lower_type(f, n, elem, ctx, errors)
+        name := str.String.from("copy.element.")
+        name.push_u64(u64(self.offset + n))
+        name.push_str("[")
+        self.describe(elem, name)
+        name.push_str("]")
+        fn := ir.NewFunction(name, def.source, ty, 1usize)
+        fn.borrow_slot(0usize, ty)
+        first := fn.label()
+        fn.start(first, at)
+        addr := fn.emit(ir.Op(ir.SlotAddr, ty, 0usize, 0usize, 0usize, at))
+        value := self.copy_place(f, n, elem, ty, addr, ctx, fn, errors)
+        fn.effect(ir.Return, value, 0usize, 0usize, at)
+        program.Funcs.push(fn)
+    }
+
+    // The source stays borrowed. Each arm reads only its own payload and
+    // initializes the same slot, which the join consumes exactly once.
+    func copy_union(edit self, f: view[Unit], n: usize, actual: usize, ty: usize, src: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        at := ir_span(f, n)
+        key := self.owner_key(actual)
+        count := ctx.layouts.get(ty - ir.Aggregate).Count
+        tag := fn.emit(ir.Op(ir.Tag, ir.U32, src, 0usize, 0usize, at))
+        dst := fn.slot(0usize, ty)
+        join := fn.label()
+        which := 0usize
+        for i in 0usize..self.members.len() {
+            if self.members.get(i).owner != key || self.members.get(i).kind != syntax.N_VARIANT { continue }
+            next := 0usize
+            if which + 1usize < count {
+                arm := fn.label()
+                next = fn.label()
+                expected := fn.literal(ir.U32, u64(which), false, at)
+                test := fn.emit(ir.Op(ir.Eq, ir.Bool, tag, expected, 0usize, at))
+                fn.effect(ir.Branch, test, arm, next, at)
+                fn.start(arm, at)
+            }
+            variant := self.select_member(f, n, actual, i, errors)
+            fields := self.shape(variant.ty).a
+            start := ctx.layouts.get(ty - ir.Aggregate).Starts.as_view()[which]
+            end := ctx.layouts.get(ty - ir.Aggregate).Starts.as_view()[which + 1usize]
+            args := Vec[ir.Operand].new()
+            for j in start..end {
+                field := self.shape(fields)
+                inner := ctx.layouts.get(ty - ir.Aggregate).Fields.as_view()[j]
+                addr := fn.emit(ir.Op(ir.PayloadPtr, inner, src, j, which, at))
+                value := self.copy_place(f, n, field.a, inner, addr, ctx, fn, errors)
+                if errors.len() != 0usize { return 0usize }
+                args.push(fn.stage(ctx.layouts, value, false))
+                fields = field.b
+            }
+            first := fn.operands(args.as_view())
+            result := fn.emit(ir.Op(ir.Variant, ty, first, args.len(), which, at))
+            fn.effect(ir.Store, dst, result, 0usize, at)
+            fn.effect(ir.Jump, join, 0usize, 0usize, at)
+            if next != 0usize { fn.start(next, at) }
+            which = which + 1usize
+        }
+        fn.start(join, at)
+        return fn.emit(ir.Op(ir.Move, ty, dst, 0usize, 0usize, at))
+    }
+}

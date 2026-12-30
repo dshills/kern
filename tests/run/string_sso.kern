@@ -94,5 +94,17 @@ func main() -> i32 {
         Err(e) => { print_str("clone_sentinel: oom as expected"); println() }
     }
 
+    // An explicit aggregate copy must dispatch to String.clone for both
+    // representations. Clearing the second copy reuses its own buffer.
+    original := [str.String.from("short"), str.String.from("abcdefghijklmnopqrstuvwxyz")]
+    duplicate := copy(original)
+    duplicate[0usize].push_str("!")
+    duplicate[1usize].clear()
+    duplicate[1usize].push_str("new")
+    print_str(original[0usize].as_view()); println()
+    print_str(duplicate[0usize].as_view()); println()
+    print_str(original[1usize].as_view()); println()
+    print_str(duplicate[1usize].as_view()); println()
+
     return 0i32
 }

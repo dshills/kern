@@ -26,6 +26,9 @@ type Options struct {
 	// where the program runs so user-level show-bounds-checks counts stay
 	// exact.
 	HoistChecks bool
+	// AlignLoopBounds rounds byte-loop limits down to a whole stride after
+	// bounds proofs have used the original source comparison.
+	AlignLoopBounds bool
 	// SkipProve omits the bounds-check proof pass for fast debug builds
 	// (where all runtime checks remain active and clang compiles at -O0).
 	SkipProve bool
@@ -40,11 +43,12 @@ func OptionsFor(optLevel string) Options { return Options{Inline: optLevel == "r
 // for fast compile turnaround while keeping every runtime check intact.
 func ExecOptionsFor(optLevel string) Options {
 	release := optLevel == "release"
-	return Options{Inline: release, InlineLibrary: release, MergeReturns: release, HoistChecks: release, SkipProve: !release}
+	return Options{Inline: release, InlineLibrary: release, MergeReturns: release, HoistChecks: release, AlignLoopBounds: release, SkipProve: !release}
 }
 
 // Run applies the passes to a lowered module in the fixed order
-// validate, merge-returns, validate, inline, validate, prove, validate,
+// validate, merge-returns, validate, inline, validate, hoist checks,
+// validate, prove and align loop bounds, validate,
 // inline-library, validate (PLAN.md 6.1, specs/merge-returns,
 // specs/inline-library). An error
 // names the pass after which the IR failed validation; nothing later runs.
@@ -71,7 +75,7 @@ func Run(mod *ir.Module, o Options) error {
 		}
 	}
 	if !o.SkipProve {
-		Prove(mod)
+		proveModule(mod, o.AlignLoopBounds)
 		if errs := ir.Validate(mod); len(errs) > 0 {
 			return fmt.Errorf("prove: %w", errs[0])
 		}

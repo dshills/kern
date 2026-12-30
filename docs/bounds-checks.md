@@ -1,10 +1,18 @@
 # Which bounds checks the compiler proves
 
-Every index `xs[i]` and every slice `xs[a..b]` has a bounds check. The
+Every index `xs[i]` and every slice `xs[a:b]` has a bounds check. The
 compiler removes a check it can prove always passes and keeps the rest,
 which run when the program runs and trap if they fail. `kern
 show-bounds-checks` lists every check as `proven`, with the reason, or
 `runtime-checked`.
+
+This guide describes the shipping Go compiler. In the
+[Kern-built compiler](../selfhost/PLAN.md#verification), use `emit-ir` to
+look for `proven.checked.index` and other operations marked `proven.`.
+Release builds expand small direct calls before proving bounds and
+checking budgets. A loop guard can prove an access inside an inlined
+helper. Any remaining check still counts against the helper’s budget.
+Larger helpers and loop hoisting can give different results in Go.
 
 The proof is local to one function (after release inlining of small
 helpers) and follows the function's control flow. It proves only what

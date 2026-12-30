@@ -31,6 +31,13 @@ owner, parking, the sequence) are normative, not guidance: the ratio of
 R14 was measured with them and depends on them, and the fixtures of R11
 and R13 exercise their failure paths.
 
+**29 December 2026 amendment to §3 and R4.** The original design went
+straight to parking after the failed fast path. The [contention
+measurements](../../docs/reports/mutex-contention.md) support one
+bounded retry for a fresh arrival. The original review and implementation
+plan cover version 0.1. The lock layout, ordering and wake protocol remain
+unchanged.
+
 **Glossary.** R*n*: requirement *n* of §4. ADR: an architecture
 decision record under `docs/adr/`. C11: the 2011 ISO C standard, whose
 `<stdatomic.h>` the runtime uses. Fast path: the single compare-and-swap
@@ -139,7 +146,7 @@ of scope here.
   releasing thread is permitted to reacquire the Mutex before a parked
   thread wakes, and the order in which parked threads acquire is
   unspecified.
-- No spinning before parking.
+- No polling loop on the lock word and no repeated backoff after parking.
 - No deadlock detection beyond the single-thread recursive case the spec
   already requires.
 - No change to btree's memory (ADR-014) or to any other workload's
@@ -169,8 +176,16 @@ of scope here.
   thread therefore never finds its own identifier in the owner of a Mutex
   it does not hold, and R2 never traps a thread that is merely contending
   with another.
-- **R4.** A thread that fails the fast path and is not the holder
-  parks until the Mutex is released, then acquires it: it exchanges the
+- **R4.** After the recursive check, a fresh contender whose failed
+  runtime compare-and-swap observed 1 may make one more acquire
+  compare-and-swap from 0 to 1. Before this retry it executes a bounded
+  batch of processor hints without reading the lock word. Linux x86-64
+  uses 160 PAUSE instructions and macOS arm64 uses 2,048 YIELD
+  instructions. Other targets and callers that observed 2 skip this
+  retry. Success follows R3. On failure or when the retry is skipped,
+  the thread goes directly to the parking protocol.
+
+  A thread entering the parking protocol exchanges the
   state to 2 (acquiring at once if the previous state was 0) and parks
   while the state is 2, repeating the exchange after every return from
   the park, so that it acquires as 2 and a release that observes 2
@@ -204,8 +219,9 @@ of scope here.
   pointer is `data`, or if `cv` has been waited on with a different Mutex
   (`tests/trap/condvar_mismatch.kern`), as today. Otherwise it reads the
   sequence, releases the Mutex as `kern_mutex_unlock` does, parks while
-  the sequence is unchanged, reacquires the Mutex as a contending thread
-  does (R4) and returns with the calling thread the holder (owner set).
+  the sequence is unchanged, reacquires the Mutex directly through the
+  parking protocol in R4 and returns with the calling thread the holder
+  (owner set). Timed waits use the same reacquisition path.
   A notify that happens after the sequence was read and before the park
   is not lost (the park returns at once because the sequence changed),
   and a return without a notify, including a park that returns with an
@@ -281,8 +297,8 @@ of scope here.
   `pthread_self()` is its own).
 - The output lock the runtime's own printing uses (`kern_outlock`) is
   unrelated and stays a pthread mutex.
-- The Linux path cannot be run on the development host; it is compiled
-  only by review, and the report says so.
+- The original development host could not run the Linux path. The
+  December follow-up exercises it on a separate x86-64 Linux host.
 
 ## 6. Acceptance criteria
 

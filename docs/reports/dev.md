@@ -1,0 +1,463 @@
+# Time from an edit to a result
+
+29 December 2026
+
+On a Ryzen 7 9800X3D running Linux, [`kern dev`](../dev.md) checked a change
+inside one function of the 20,304-line stress program in **11.66 ms**,
+down from **35.89 ms** for a fresh process. Rebuilding the native executable
+saved only about 6 ms. Both builds already had a warm LLVM object cache.
+
+## Self-hosted compiler checks
+
+On 30 December 2026, the Kern-built driver checked an edit to its own
+`resolve.run_dev` function about seven times faster in a persistent
+session than in a new process on both hosts. Each edited check reused
+123 syntax trees. This measures checking only. An edit still requires a
+full native rebuild for `test`, `run` or `build`.
+
+| Host and raw samples | Project | Fresh check (ms) | Body edit (ms) | Unchanged (ms) |
+| --- | --- | ---: | ---: | ---: |
+| [M4 Pro, macOS](dev/m4pro-selfhost.csv) | `selfhost` | 154.062 | 21.134 | 2.741 |
+| [M4 Pro, macOS](dev/m4pro-selfhost.csv) | `examples/testing` | 8.315 | 1.061 | 0.210 |
+| [Ryzen 7 9800X3D, Linux](dev/linux-selfhost.csv) | `selfhost` | 138.720 | 19.406 | 0.764 |
+| [Ryzen 7 9800X3D, Linux](dev/linux-selfhost.csv) | `examples/testing` | 6.183 | 1.229 | 0.099 |
+
+The [benchmark](../../bench/dev/selfhost.py) makes disposable copies of
+the compiler and stack projects. It changes the watch delay in the
+compiler and the expected product in the stack test. It checks the code
+without running the changed assertion. After one warmup per mode, it
+alternates the order of the fresh process and persistent session across
+16 edits. Each persistent edit is followed by a repeat with no change.
+The table gives medians from request to reply including process startup
+for fresh checks. The source write, initial session startup and JSON
+decoding are outside the timed intervals. Both runs used the local
+stage 3 compiler after the other Kern verification jobs finished.
+
+```sh
+python3 bench/dev/selfhost.py --rounds 16
+```
+
+## Native debug linking
+
+Preparing the linker command during code generation saved **5–6 ms**
+per `kern dev` rebuild on the Ryzen 7 9800X3D. On a 100-helper project
+that cut the median from **25.67 to 20.31 ms**. Even when every object
+was reused, Kern linked a new executable and the benchmark ran it to
+check the result.
+
+| Workload | Linux before → after | Saved | M4 Pro before → after | Saved | Objects reused |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 helpers, unchanged | 25.45 → 20.26 ms | 20.4% | 139.83 → 105.63 ms | 24.5% | 4/4 |
+| 1 helper, edited | 24.95 → 20.09 ms | 19.5% | 155.55 → 121.76 ms | 21.7% | 0/1 |
+| 100 helpers, edited | 25.67 → 20.31 ms | 20.9% | 184.63 → 143.14 ms | 22.5% | 3/4 |
+| 1,000 helpers, edited | 31.44 → 26.18 ms | 16.7% | 160.33 → 127.55 ms | 20.4% | 7/8 |
+| kzip demo banner | 56.78 → 50.80 ms | 10.5% | 176.30 → 145.54 ms | 17.4% | 3/4 |
+| 20,304-line stress program | 68.91 → 63.18 ms | 8.3% | 179.96 → 148.42 ms | 17.5% | 7/8 |
+
+The [Linux run](dev/linux-link.csv) used Clang 18 and gold.
+The [M4 Pro run](dev/m4pro-link.csv) used Homebrew Clang 23 and the
+system linker on the development Mac. The new driver finished first
+in 120 of 120 Linux pairs and 112 of 120 Mac pairs. The Mac timings
+varied more, particularly for the 100-helper edit.
+
+Both runs compare the driver with incremental initializer support
+to the same code with parallel link preparation. The [benchmark](../../bench/dev/native.py)
+alternates driver order, drops two warmups and reports medians of 20
+pairs per row. Timing covers the stdio request through the JSON reply.
+Each round checks both executables and the interpreter result separately.
+All measured builds of the new driver used the planned command.
+In a separate Linux check, the two drivers produced byte-identical
+executables for kzip, the stress program and a parent/child thread-local
+example.
+
+Clang still chooses the startup files, flags and libraries for every
+build. Kern overlaps that decision with compiling the application and
+checking the runtime object. If the command is ambiguous or fails, Kern
+retries through Clang. Release builds and ordinary `kern build` keep
+their existing link path.
+
+To reproduce with the previous and current drivers, generate the stress
+input under [Reproduce](#reproduce) and use a warm runtime cache.
+
+```sh
+python3 bench/dev/native.py "$BEFORE" "$AFTER" > edits.csv
+python3 bench/dev/native.py "$BEFORE" "$AFTER" "$work/kern/stress.kern" > stress.csv
+```
+
+## Constants and thread-locals
+
+Changing an imported constant and a thread-local initializer together
+took **0.146 ms** to check and **0.230 ms** to run affected tests on
+Linux. The native rebuild still took **25.7 ms**, including linking.
+
+| Edit on Ryzen 7 9800X3D | Before | After | Functions reused | Objects reused |
+| --- | ---: | ---: | ---: | ---: |
+| Two initializers, check | 5.342 ms | 0.146 ms | — | — |
+| Two initializers, test | 5.900 ms | 0.230 ms | 117/119 | — |
+| Two initializers, interpreted run | 2.750 ms | 0.169 ms | 102/104 | — |
+| Two initializers, native build | 29.278 ms | 25.727 ms | 102/104 | 3/4 |
+| kzip demo banner, native build | 62.577 ms | 54.683 ms | 232/233 | 3/4 |
+
+The first four rows use a synthetic project with 100 helpers. The
+[benchmark](../../bench/dev/values.py) changes `lib.Base`, folded into
+`lib.Table`, and `app.total`, a mutable thread-local. Each edit keeps
+source offsets fixed. Both drivers use `--affected`. The earlier driver
+ran all 14 tests. The new one ran the two that read the changed values.
+The last row edits a function in [kzip](../../examples/kzip/kzip.kern)
+that reads module constants, leaving their initializers unchanged.
+
+These are [medians of 20 paired requests](dev/linux-values.csv) per row
+after two warmups, alternating driver order. Timing starts at the stdio
+request and ends at the JSON reply. The benchmark checks interpreted
+output and runs both native executables outside the build timer on every
+round. Both drivers include the same Linux fix for thread-local declarations
+in LLVM units, since the earlier driver otherwise failed to link this case.
+
+```sh
+python3 bench/dev/values.py "$BEFORE" "$AFTER" > values.csv
+```
+
+## Native edits and interpreted runs
+
+On Linux, the new `kern dev` cut a warm debug rebuild of
+[the kzip example](../../examples/kzip/kzip.kern) from **95.0 to 64.0 ms**.
+In this earlier comparison, changing the demo banner still required
+a fresh lowering because the function uses a module constant.
+Splitting the application into stable units
+let Kern keep three of four native objects even in that case.
+
+| Edit on Ryzen 7 9800X3D | Previous build | New build | LLVM units reused | Objects reused | New `run` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 helper | 30.34 ms | 25.27 ms | 0/1 | 0/1 | 0.15 ms |
+| 100 helpers | 32.51 ms | 25.71 ms | 3/4 | 3/4 | 0.27 ms |
+| 1,000 helpers | 73.47 ms | 31.66 ms | 7/8 | 7/8 | 1.16 ms |
+| kzip | 94.97 ms | 63.97 ms | 0/4 | 3/4 | 191.51 ms |
+| 20,304-line stress program | 75.04 ms | 69.08 ms | 7/8 | 7/8 | 33.72 ms |
+
+The two build columns measure edit to executable. The last column
+measures edit through completed execution in a separate interpreter
+session, including output capture. Use `run` for quick feedback on small
+inputs. The kzip demo compresses and restores several datasets and
+spends more time executing in the interpreter than a native build takes.
+
+Each value is a [median of 20 paired edits](dev/linux-native.csv) after
+two warmups per workload. Both drivers already supported generic edits.
+The [benchmark](../../bench/dev/native.py) alternates which driver builds
+first, timing from the stdio request through the JSON reply. It runs both
+executables outside that timer and checks their outputs and the interpreter
+result every round. The synthetic cases edit one expression at fixed
+offsets and leave all but one helper uncalled. The stress edit changes a
+DAG function argument and checks that the checksum changes every round.
+The Linux host had Clang 18 and gold available. The small single-unit
+build uses the faster linker path without any LLVM or object reuse.
+
+To reproduce, use the driver immediately before these changes as
+`BEFORE` and the current one as `AFTER`. The stress input is generated
+by the scale-1 command under [Reproduce](#reproduce).
+
+```sh
+python3 bench/dev/native.py "$BEFORE" "$AFTER" > native.csv
+python3 bench/dev/native.py "$BEFORE" "$AFTER" "$work/kern/stress.kern" > stress.csv
+```
+
+## Methods and generic specializations
+
+The [specialization driver](../../bench/dev/specialization.py) edits
+`Cell.score` and the generic `width` function it calls. Both have
+`u32` and `u64` callers. Kern recompiles four functions and keeps the
+100 unrelated helpers. With `--affected`, it runs the two tests that
+use those methods. The previous driver ran all 14.
+
+| Warm request | [Linux Ryzen 7 9800X3D](dev/linux-specialization.csv) | [M1 Pro](dev/m1-specialization.csv) |
+| --- | ---: | ---: |
+| Check both edits | 3.845 → 0.152 ms | 5.604 → 0.396 ms |
+| Test with `--affected` | 4.530 → 0.236 ms | 6.598 → 0.530 ms |
+| Build debug executable | 36.824 → 33.028 ms | 95.626 → 90.259 ms |
+| Build after switching one caller’s type | 30.778 → 30.972 ms | 87.766 → 87.665 ms |
+
+The last row measures a different edit. One caller alternates between
+`u32` and `u64` while the other keeps using `u64`. Each time, Kern
+reuses 105 functions. Adding the second type grows the program from
+106 to 109 functions, and dropping it returns the count to 106.
+Native build time barely changed. Both drivers still emit LLVM code
+and link the executable.
+
+Each arrow compares the multi-function driver before generic support
+with the new driver. Values are medians of 20 paired edits after two
+warmups, alternating which driver goes first. Timing starts at the
+`kern dev --stdio` request and ends at the JSON response. It excludes
+startup, edits and execution of the resulting binaries. The driver
+checks the exit status of all 88 native runs per machine.
+
+```sh
+python3 bench/dev/specialization.py "$BEFORE" "$AFTER" > specialization.csv
+```
+
+## Multi-function edits
+
+The [batch driver](../../bench/dev/batch.py) changes three functions in
+two libraries before each request. One edited function calls another.
+The project contains 13 modules. In both test modes Kern reused 36 of 39
+compiled functions and rechecked the two libraries. With `--affected`,
+three tests ran, including one that depends on both libraries.
+
+| Warm request | [Linux Ryzen 7 9800X3D](dev/linux-batch.csv) | [M1 Pro](dev/m1-batch.csv) |
+| --- | ---: | ---: |
+| Check | 5.328 → 0.152 ms | 7.901 → 0.767 ms |
+| Run all 13 tests | 5.737 → 0.251 ms | 8.641 → 1.007 ms |
+| Test with `--affected` | 5.694 → 0.245 ms | 8.553 → 0.998 ms |
+| Build debug executable | 34.315 → 30.575 ms | 92.665 → 87.328 ms |
+
+Each arrow compares the previous single-body implementation with batch
+compilation. The old driver fell back to the full test suite on every
+multi-function edit. The new driver saved almost as much time when
+running all 13 tests. These assertions are cheap, so skipping ten of
+them made little difference.
+
+Each cell gives medians for 20 paired edits after two warmups. The driver
+alternates which binary runs first. Timing starts with a command sent
+to a persistent `kern dev --stdio` process and ends at the JSON reply.
+It includes rereading files and excludes file writes, startup and polling.
+The edits keep source offsets fixed. Both test modes alternate between
+a passing suite and a failure in the shared test.
+
+For the native measurement the driver changes the application entry
+point once before warmup to return a value derived from both libraries.
+Each measured edit rebuilds three of five IR functions. Both versions
+still generate LLVM code and link an executable. All 44 executables
+per host returned the expected status when run outside the timer.
+
+To reproduce with the two binaries and a working Clang installation, run
+
+```sh
+python3 bench/dev/batch.py "$BEFORE" "$AFTER" > batch.csv
+```
+
+## Callback selection
+
+In the [property lab](../../examples/property_lab/), changing `marker`
+used to rerun the record generator and stack model because both use
+callbacks. With `kern dev --affected --fuzz`, only the marker property
+now runs. The 250 marker trials are unchanged. Skipping 50 more expensive
+trials accounts for most of the difference.
+
+| Edited function | Properties run before → after | [Linux Ryzen 7 9800X3D](dev/linux-callbacks.csv) | [M1 Pro](dev/m1-callbacks.csv) |
+| --- | ---: | ---: | ---: |
+| `marker` | 3 → 1 | 27.787 → 2.153 ms | 52.070 → 3.455 ms |
+| `record` generator | 2 → 1 | 25.313 → 14.570 ms | 49.303 → 29.368 ms |
+| `valid` stack invariant | 2 → 1 | 25.679 → 10.980 ms | 49.293 → 20.650 ms |
+
+The [driver](../../bench/dev/callbacks.py) alternates which binary goes
+first on identical passing edits in a disposable project. Each cell shows
+the median of 20 paired edits after two warmups. The timer covers a
+`test` request through the JSON reply in a warm `--stdio` session,
+excluding the file write, startup and polling. The driver checks the
+selected property names, case counts, omitted tests and IR reuse on
+each edit. An unchanged final request must run all four properties again.
+Suites with cheaper callbacks will save less time.
+
+To reproduce, set `BEFORE` and `AFTER` to drivers built with the old
+and new selectors and run
+
+```sh
+python3 bench/dev/callbacks.py "$BEFORE" "$AFTER" > callbacks.csv
+```
+
+## Property lab
+
+The [lab driver](../../bench/dev/lab.py) plants two bugs in a disposable
+[example](../../examples/property_lab/). With seed 42 and a 500-trial
+limit, ordinary generation missed a four-byte marker on both hosts.
+The guided search found `1,2,3,4` on trial **94**. It had observed eight
+edges, retained four inputs and tried 65 mutations. This is one example
+with nested branches. Other properties and seeds can favor fresh inputs.
+
+The second bug returned the oldest item from a stack. Kern reduced the
+failure to `push(0), push(1), pop(0)`. Fresh processes running with a
+different seed and one scheduled trial reproduced both saved failures.
+After repair, all four configurations passed 400 generated cases and
+the two regressions.
+
+| Host and raw samples | Report saved marker failure | Pass saved input and 250 guided trials |
+| --- | ---: | ---: |
+| [Linux, Ryzen 7 9800X3D](dev/linux-lab.csv) | 0.183 ms | 1.812 ms |
+| [Apple M1 Pro](dev/m1-lab.csv) | 0.443 ms | 3.408 ms |
+
+The timing loop filters to the marker property and alternates one
+function between a wrong and correct final byte. Each cell is the median
+of 20 edits after a warmup pair. The timer covers sending `test` to a
+warm `kern dev --stdio --fuzz` process through receiving its JSON reply.
+It includes reading the project, updating one IR function and running
+the property. File writes, polling, startup, initial discovery of the bug
+and native verification are outside the timer.
+
+## Automatic regression capture
+
+On the [byte-packing example](../../examples/properties/bytes_test.kern),
+`kern dev --capture` saved the first minimized failure. Both hosts
+produced byte-identical JSON for `first=0 second=1 little=true`.
+After restarting with `--cases=1 --seed=111`, Kern caught the bug
+on the saved input before generation. A repaired build passed the saved case and 100 generated
+trials across all four engine and optimization configurations.
+
+| Host and raw samples | Report saved failure | Pass saved case and 100 generated trials |
+| --- | ---: | ---: |
+| [Linux, Ryzen 7 9800X3D](dev/linux-regressions.csv) | 0.133 ms | 0.913 ms |
+| [Apple M1 Pro](dev/m1-regressions.csv) | 0.316 ms | 1.549 ms |
+
+The [benchmark](../../bench/dev/properties.py) alternates the same
+shift edit and repair described below. Medians cover 20 pairs in one
+`kern dev --stdio --capture` process. Each request includes reading
+the saved file and updating one function. The warmup pair includes
+the initial shrink and file write and is excluded. File edits, polling,
+process startup and the separate native checks are outside the timer.
+These measurements cover one saved case and one small property.
+
+## Automated property testing
+
+The [byte-packing property](../../examples/properties/bytes_test.kern)
+checks that two bytes survive a round trip in either byte order. The
+[driver](../../bench/dev/properties.py) alternates between shifting the
+second byte by seven bits and restoring the correct shift of eight.
+Every broken edit failed on trial two and shrank to
+`first=0 second=1 little=true`. On each repair, `kern dev` retried
+that input first and then ran all 100 scheduled cases.
+
+| Host and raw samples | Retry and run 100 cases | Find and shrink failure |
+| --- | ---: | ---: |
+| [Linux, Ryzen 7 9800X3D](dev/linux-properties.csv) | 0.820 ms | 0.148 ms |
+| [Apple M1 Pro](dev/m1-properties.csv) | 1.600 ms | 0.369 ms |
+
+Each cell is the median of 20 edits after one warmup pair. Timing starts
+when the driver sends `test` to a persistent `kern dev --stdio` process
+and ends when it receives the complete JSON reply. This includes rereading
+the project and updating one function. It excludes writes, watch polling,
+startup and native builds. These are tiny interpreter tests. More expensive
+properties pay for every trial and shrink attempt.
+
+Outside the timer, both hosts reproduced the failure with
+`--replay=0,1,1`, passed that input after repair and passed 100 trials
+in debug and release on the interpreter and native engines. The M1 Pro
+scratch checkout omitted an unrelated x86-64-only loop optimization.
+
+## Incremental test execution
+
+On Linux a one-function edit in a library followed by all 12 tests took
+**0.21 ms** at the median. Both drivers used persistent `kern dev --stdio`
+sessions. The earlier driver reused diagnostics and rebuilt the test
+program. The new driver reused validated functions. **Every selected test
+ran on every request.** The optional `--affected` flag was off.
+
+| Host | Edited file | Pairs | Before (ms) | After (ms) | Reused functions |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Linux](dev/linux-tests.csv) | Library in 13-module project | 24 | 4.57 | 0.21 | 25/26 |
+| Linux | Large application | 12 | 68.25 | 9.02 | 615/616 |
+| Linux | Test beside large application | 12 | 64.50 | 0.70 | 615/616 |
+| [M1 Pro](dev/m1-tests.csv) | Library in 13-module project | 24 | 6.87 | 0.94 | 25/26 |
+| M1 Pro | Large application | 12 | 101.65 | 12.52 | 615/616 |
+| M1 Pro | Test beside large application | 12 | 98.07 | 1.29 | 615/616 |
+
+The [benchmark](../../bench/dev/tests.py) alternates driver order and
+excludes one warmup pair per workload. It measures from writing the
+request to reading the complete response, including reading the project
+from disk. File writes and watch polling are outside the timer. Each
+edit changes a number and alternates the expected result between pass
+and fail. The driver checks the failure name, counts and reuse. The
+M1 Pro had routine background activity during the run.
+
+The small workload changes one of 12 libraries. The large workload
+appends a small function to the 20,304-line stress program and tests it.
+The final workload edits the assertion in a separate small test file
+beside that same application. Each large workload runs one short test.
+These examples measure compilation and dispatch overhead. Long-running
+tests still pay their full execution cost. Signature changes, new generic
+specializations and edits that shift later declarations can rebuild the
+whole test program.
+
+## Original agent requests
+
+Median wall time in milliseconds after a source edit. The fresh CLI and
+persistent session used the same Kern binary on each host. Each pair
+saw the same edited file, alternating which ran first. The timer includes
+process startup for the CLI and the pipe round trip for the session.
+It excludes the file write and the first warmup pair. Both paths read
+the project from disk.
+
+| Host | Work after each edit | Pairs | Fresh CLI | `dev --stdio` | Reuse in dev |
+| --- | --- | ---: | ---: | ---: | --- |
+| [Linux](dev/linux.csv) | Check 13 modules | 24 | 5.12 | 2.30 | 12/13 module checks |
+| Linux | Run 12 interpreter tests | 24 | 5.35 | 4.39 | 12/13 module checks |
+| Linux | Check 20,304 lines | 16 | 35.89 | 11.66 | Single body in one module |
+| Linux | Rebuild 20,304 lines | 12 | 120.20 | 114.31 | 6/7 LLVM objects |
+| [M1 Pro](dev/m1-pro.csv) | Check 13 modules | 24 | 11.83 | 3.95 | 12/13 module checks |
+| M1 Pro | Run 12 interpreter tests | 24 | 12.28 | 6.91 | 12/13 module checks |
+| M1 Pro | Check 20,304 lines | 16 | 53.31 | 16.47 | Single body in one module |
+| M1 Pro | Rebuild 20,304 lines | 12 | 210.52 | 205.01 | 6/7 LLVM objects |
+
+The Linux host used Go 1.27.3 and Clang 18. The M1 Pro used Go 1.27.5
+and Apple Clang 21 with routine desktop activity. Both sets measure the
+request protocol, which bypasses watcher timers.
+
+The small project imports 12 libraries of 21 functions each. Each edit
+changes the value returned by one library. Both test commands ran all
+12 tests in the debug interpreter. Module hits count reused diagnostics.
+These earlier measurements predate reuse of lowered test code.
+
+The large project changes a call argument in one function of the scale-1
+compile stress program. Checks refresh declarations and check one body.
+Debug builds use `kern build --cache=objects` and `kern dev --stdio -o dev-app`.
+Both executables ran outside the timer. Their checksums matched in every
+pair and changed with every edit. The session still pays for lowering,
+code generation and linking.
+
+The separate M1 Pro regression run exposed an existing ARM64 crash in
+the native release test dispatcher. All six failing cases also failed
+on the pre-dev baseline. Apple Clang 21 generated a stack probe with a
+misaligned stack pointer for the dispatcher's eight-byte temporary.
+Allocating it in the entry block keeps it in the fixed frame. The timed
+tests used the interpreter, and the native rebuilds used the application
+entry point. Neither invokes the native test dispatcher.
+
+## Testing on save
+
+With incremental test execution, the Linux median was
+[19.62 ms for 30 saves](dev/linux-watch-tests.csv), including polling,
+running all four example tests and reading the JSON response. Timing
+depends on when each save lands relative to the polling interval.
+
+In a separate Linux run before incremental test execution, the watcher
+took **24.45 ms** from atomic file
+replacement to a complete JSON reply, including time waiting for the
+filesystem poll. The benchmark alternated failure and recovery on 30
+saves of [the product test](../../examples/testing/app_test.kern). It
+verified the outcome and sequence of every reply. The median fell from
+[43.32 ms with two regular polls](dev/linux-watch-before.csv) to
+[24.45 ms with a 5 ms confirmation poll](dev/linux-watch.csv). Both used
+the same 25 ms idle interval.
+
+## Reproduce
+
+Use Python 3, Go and Clang. From the repository root run
+
+```sh
+work=$(mktemp -d)
+go run ./bench/compile_stress -langs=kern -scale=1 -runs=1 -keep="$work"
+python3 bench/dev/measure.py "$work/kern-cli" "$work/kern/stress.kern" > "$work/pairs.csv"
+python3 bench/dev/watch.py "$work/kern-cli" > "$work/watch.csv"
+python3 bench/dev/properties.py "$work/kern-cli" > "$work/properties.csv"
+python3 bench/dev/properties.py "$work/kern-cli" --capture > "$work/regressions.csv"
+python3 bench/dev/lab.py "$work/kern-cli" > "$work/lab.log"
+```
+
+To measure incremental test execution, set `BEFORE` to a driver built
+with the original `dev --stdio` command before the test program cache.
+
+```sh
+python3 bench/dev/tests.py "$BEFORE" "$work/kern-cli" "$work/kern/stress.kern" > "$work/tests.csv"
+```
+
+The [paired driver](../../bench/dev/measure.py) writes nanosecond timings
+with module or object counts. The [watch driver](../../bench/dev/watch.py)
+edits a disposable copy of the example. Run each on an idle machine.
+These workloads measure edits to function bodies. Signature changes and
+project-wide edits can invalidate more work.

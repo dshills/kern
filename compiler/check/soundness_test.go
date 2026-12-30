@@ -351,3 +351,26 @@ func ok(v: own Option[Vec[i64]]) -> u64 {
 		})
 	}
 }
+
+func TestReturnedPlacePermissions(t *testing.T) {
+	for _, stmt := range []string{
+		"old := take(v.get(0usize))",
+		"old := replace(v.get(0usize), 1u64)",
+	} {
+		t.Run(stmt, func(t *testing.T) {
+			ds := checkProgram(t, "module t\nfunc f(v: edit[Vec[u64]]) { "+stmt+" }")
+			if !hasCode(ds, "ACC_PERMISSION_ESCALATION") {
+				t.Fatalf("expected a read-only projection diagnostic, got %s", diagSummary(ds))
+			}
+		})
+	}
+	ds := checkProgram(t, `module t
+func f(v: edit[Vec[u64]]) {
+    a := replace(v.at(0usize), 1u64)
+    b := take(v.at(0usize))
+    v.at(0usize) = a + b
+}`)
+	if len(ds) != 0 {
+		t.Fatal(diagSummary(ds))
+	}
+}

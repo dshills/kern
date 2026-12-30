@@ -1,0 +1,73 @@
+module ir
+import "std/str"
+
+impl Function {
+    func drop_field(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]]) {
+        ty := self.Slots.as_view()[s.x].ty
+        field := layouts.get(ty - Aggregate).Fields.as_view()[s.z - 1usize]
+        ref(o, "  %old.field", i)
+        ref(o, " = getelementptr %t", ty)
+        ref(o, ", ptr %s", s.x)
+        ref(o, ", i32 0, i32 ", s.z - 1usize)
+        ref(o, "\n  call void @drop.", field)
+        ref(o, "(ptr %old.field", i)
+        o.push_str(")\n")
+    }
+
+    func init_output(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
+        ty := self.Slots.as_view()[s.x].ty
+        if s.z == 0usize {
+            o.push_str("  store ")
+            value(o, ty, s.y)
+            ref(o, ", ptr %s", s.x)
+            access_alignment(o, unaligned)
+            o.push(10u8)
+            return
+        }
+        field := self.code.as_view()[s.y].ty
+        ref(o, "  %dst", i)
+        ref(o, " = getelementptr %t", ty)
+        ref(o, ", ptr %s", s.x)
+        ref(o, ", i32 0, i32 ", s.z - 1usize)
+        o.push(10u8)
+        o.push_str("  store ")
+        value(o, field, s.y)
+        ref(o, ", ptr %dst", i)
+        access_alignment(o, unaligned)
+        o.push(10u8)
+    }
+
+    // A returned Result expression can itself fail. In this case all
+    // outputs must already be complete. Explicit Err exits have static drops.
+    func failed_outputs(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]]) {
+        if !self.fallible_output(layouts) || self.code.as_view()[s.x].op == Variant { return }
+        j := self.params
+        started := false
+        while j > 0usize {
+            j = j - 1usize
+            slot := self.Slots.as_view()[j]
+            if !slot.Output || !Owns(layouts, slot.ty) { continue }
+            if !started {
+                ref(o, "  %out.tag", i)
+                ref(o, " = extractvalue %t", self.Result)
+                ref(o, " %v", s.x)
+                ref(o, ", 0\n  %failed", i)
+                ref(o, " = icmp ne i8 %out.tag", i)
+                ref(o, ", 0\n  br i1 %failed", i)
+                ref(o, ", label %out.err", i)
+                ref(o, ", label %out.ret", i)
+                ref(o, "\nout.err", i)
+                o.push_str(":\n")
+                started = true
+            }
+            ref(o, "  call void @drop.", slot.ty)
+            ref(o, "(ptr %s", j)
+            o.push_str(")\n")
+        }
+        if started {
+            ref(o, "  br label %out.ret", i)
+            ref(o, "\nout.ret", i)
+            o.push_str(":\n")
+        }
+    }
+}

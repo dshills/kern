@@ -17,3 +17,7 @@ promote_str: [hello world, this crosses 23 bytes!] len 35 cap 48
 heap_reused: [short again] len 11 cap 48
 heap_cloned_inline: [short again] len 11 cap 23
 clone_sentinel: oom as expected
+short
+short!
+abcdefghijklmnopqrstuvwxyz
+new

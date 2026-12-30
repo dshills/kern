@@ -1,0 +1,14 @@
+//! phase: 3
+//! expect: output properties
+module bytes
+
+func pack(first: u8, second: u8, little: bool) -> u16 {
+    if little { return u16(first) | (u16(second) << 8u32) }
+    return (u16(first) << 8u32) | u16(second)
+}
+
+func main() -> i32 {
+    print_u64(u64(pack(1u8, 2u8, false)))
+    println()
+    return 0i32
+}

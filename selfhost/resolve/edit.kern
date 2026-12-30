@@ -1,0 +1,183 @@
+// Structured edits use the original byte offsets throughout. Only a fully
+// validated batch can produce source text, and the original files stay put.
+module resolve
+import "syntax"
+import "std/str"
+
+const INSERT_TEXT: usize = 1usize
+const REPLACE_TEXT: usize = 2usize
+const DELETE_TEXT: usize = 3usize
+const RENAME_SYMBOL: usize = 4usize
+const BAD_COORD: usize = 18446744073709551615usize
+
+struct EditOp nocopy {
+    file: str.String; kind: usize; start: usize; end: usize; text: str.String
+}
+struct Piece { file: usize; start: usize; end: usize; op: usize }
+struct EditFailure { index: usize; reason: usize }
+const INVALID_COORD: usize = 1usize
+const UNKNOWN_DECL: usize = 2usize
+const OVERLAP: usize = 3usize
+
+impl EditFailure {
+    func report(edit self, i: usize, reason: usize) {
+        if i < self.index || (i == self.index && reason < self.reason) {
+            self.index = i
+            self.reason = reason
+        }
+    }
+}
+
+func byte_boundary(src: view[]u8, at: usize) -> bool {
+    return at == len(src) || (at < len(src) && (src[at] & 192u8) != 128u8)
+}
+
+impl Piece {
+    func before(view self, b: Piece) -> bool {
+        if self.file != b.file { return self.file < b.file }
+        if self.start != b.start { return self.start < b.start }
+        // Inserts precede a replacement starting at the same offset.
+        if self.end != b.end { return self.end < b.end }
+        return self.op < b.op
+    }
+}
+
+func sort_pieces(pieces: edit[]Piece, scratch: edit[]Piece) {
+    if len(pieces) < 2usize { return }
+    mid := len(pieces) / 2usize
+    sort_pieces(pieces[:mid], scratch[:mid])
+    sort_pieces(pieces[mid:], scratch[mid:])
+    if !pieces[mid].before(pieces[mid - 1usize]) { return }
+    left := 0usize
+    right := mid
+    for i in 0usize..len(pieces) {
+        if left < mid && (right == len(pieces) || !pieces[right].before(pieces[left])) {
+            scratch[i] = pieces[left]
+            left = left + 1usize
+        } else {
+            scratch[i] = pieces[right]
+            right = right + 1usize
+        }
+    }
+    for i in 0usize..len(pieces) { pieces[i] = scratch[i] }
+}
+
+func check_pieces(pieces: edit[Vec[Piece]], failure: edit[EditFailure]) {
+    if pieces.len() == 0usize { return }
+    scratch := Vec[Piece].new()
+    scratch.resize(pieces.len(), zero[Piece]())
+    sort_pieces(pieces.as_edit(), scratch.as_edit())
+    // The farthest end covers every active span. Any shorter live span
+    // overlapping the next piece has already overlapped the farthest one.
+    active := pieces.as_view()[0usize]
+    for i in 1usize..pieces.len() {
+        p := pieces.as_view()[i]
+        if active.file == p.file && p.start < active.end {
+            failure.report(active.op, OVERLAP)
+            failure.report(p.op, OVERLAP)
+        }
+        if active.file != p.file || active.end < p.end { active = p }
+    }
+}
+
+func apply_pieces(src: view[]u8, pieces: view[]Piece, ops: view[Vec[EditOp]]) -> Vec[u8] {
+    result := Vec[u8].new()
+    cursor := 0usize
+    for p in pieces {
+        result.extend(src[cursor:p.start])
+        with op := ops.get(p.op) {
+            if op.kind != DELETE_TEXT { result.extend(op.text.as_view()) }
+        }
+        cursor = p.end
+    }
+    result.extend(src[cursor:])
+    return result
+}
+
+func source_index(sources: view[Vec[str.String]], path: view[]u8) -> usize {
+    for i in 0usize..sources.len() {
+        if sources.get(i).equals(path) { return i }
+    }
+    return sources.len()
+}
+
+// Resolve against the original graph, so a shadowing declaration and an
+// imported namesake cannot be renamed by a textual match.
+func rename_target(g: view[Graph], idx: view[Index], p: Piece) -> usize {
+    for i in 0usize..idx.decls.len() {
+        d := idx.decls.as_view()[i]
+        k := d.kind
+        if k != syntax.N_PARAM && k != syntax.N_VAR && k != syntax.N_SHORT && k != syntax.N_NAME &&
+            k != syntax.N_FOR && k != syntax.N_FUNC && k != syntax.N_STRUCT && k != syntax.N_UNION { continue }
+        with f := g.files.get(d.at.file) {
+            if f.standard || !g.sources.get(p.file).equals(f.path.as_view()) { continue }
+            n := d.at.node
+            if d.second {
+                if p.start == f.ast.second_start(n) && p.end == f.ast.second_end(n) { return i + 1usize }
+            } else if p.start == f.ast.name_start(n) && p.end == f.ast.name_end(n) { return i + 1usize }
+        }
+    }
+    return 0usize
+}
+
+func expand_rename(g: view[Graph], idx: view[Index], target: usize, p: Piece, pieces: edit[Vec[Piece]]) {
+    pieces.push(p)
+    for b in idx.bindings.as_view() {
+        if b.id != target { continue }
+        with f := g.files.get(b.use_site.file) {
+            if f.standard { continue }
+            n := b.use_site.node
+            file := source_index(g.sources, f.path.as_view())
+            // A qualified name's expression also spans the module prefix.
+            pieces.push(Piece { file: file, start: f.ast.name_start(n), end: f.ast.name_end(n), op: p.op })
+        }
+    }
+}
+
+func plan_edits(g: view[Graph], cfg: view[Driver], ops: view[Vec[EditOp]], pieces: edit[Vec[Piece]]) -> EditFailure {
+    failure := EditFailure { index: ops.len(), reason: 0usize }
+    names := Vec[str.String].new()
+    for path in g.sources.as_view() { names.push(display_name(cfg, path.as_view())) }
+    var index: Option[Index] = None
+    for i in 0usize..ops.len() {
+        with op := ops.get(i) {
+            file := 0usize
+            while file < names.len() && !names.get(file).equals(op.file.as_view()) { file = file + 1usize }
+            valid := file < names.len() && op.kind != 0usize
+            if valid {
+                with src := g.originals.get(file).as_view() {
+                    valid = byte_boundary(src, op.start) && byte_boundary(src, op.end) &&
+                        (op.kind == INSERT_TEXT || op.start < op.end)
+                }
+            }
+            p := Piece { file: file, start: op.start, end: op.end, op: i }
+            if op.kind == RENAME_SYMBOL {
+                target := 0usize
+                if valid {
+                    match index {
+                        None => {
+                            findings := new_diagnostics()
+                            index = Some(resolve_graph(g, findings))
+                        }
+                        Some(prev) => {}
+                    }
+                    match index {
+                        Some(idx) => {
+                            target = rename_target(g, idx, p)
+                            if target != 0usize { expand_rename(g, idx, target, p, pieces) }
+                        }
+                        None => {}
+                    }
+                }
+                if target == 0usize { failure.report(i, UNKNOWN_DECL) }
+            } else if !valid {
+                failure.report(i, INVALID_COORD)
+            } else {
+                pieces.push(p)
+            }
+        }
+    }
+    check_pieces(pieces, failure)
+    return failure
+}
+

@@ -59,13 +59,22 @@ func (fl *fnLower) stmt(s ast.Stmt) {
 	case *ast.Return:
 		fl.ret(s)
 	case *ast.Break:
+		if len(fl.loops) == 0 {
+			fl.fail(s.Pos, "break outside a loop")
+		}
 		lp := fl.loops[len(fl.loops)-1]
+		if lp.breakBlk == nil {
+			lp.breakBlk = fl.newBlock("while.exit")
+		}
 		fl.exit(fl.l.info.Drops[s], fl.loopFrame())
 		for d := fl.unsafeDepth; d > lp.unsafeDepth; d-- {
 			fl.emit(&ir.UnsafeEnd{})
 		}
 		fl.terminate(&ir.Br{Target: lp.breakBlk})
 	case *ast.Continue:
+		if len(fl.loops) == 0 {
+			fl.fail(s.Pos, "continue outside a loop")
+		}
 		lp := fl.loops[len(fl.loops)-1]
 		fl.exit(fl.l.info.Drops[s], fl.loopFrame())
 		for d := fl.unsafeDepth; d > lp.unsafeDepth; d-- {
@@ -87,17 +96,13 @@ func (fl *fnLower) stmt(s ast.Stmt) {
 	case *ast.Block:
 		fl.block(s)
 	case *ast.ExprStmt:
-		if _, ok := s.X.(*ast.TrapExpr); ok {
-			fl.emit(&ir.Trap{Kind: "explicit", Pos: s.Pos})
-			fl.terminate(&ir.Unreachable{})
-			return
-		}
-		if fl.isTrapKindCall(s.X) {
-			fl.emit(&ir.Trap{Kind: fl.trapKindArg(s.X.(*ast.CallExpr)), Pos: s.Pos})
-			fl.terminate(&ir.Unreachable{})
-			return
-		}
+		// Expression lowering owns the trap location, including inside
+		// parentheses. Only the enclosing statement ends the block.
 		r := fl.expr(s.X, nil)
+		if fl.l.info.Terminates(s.X) {
+			fl.terminate(&ir.Unreachable{})
+			return
+		}
 		fl.discard(r)
 	}
 }
@@ -127,14 +132,19 @@ func (fl *fnLower) assign(s *ast.Assign) {
 	fl.hold(v)
 	target := fl.place(s.Target)
 	fl.release(mark)
-	for _, sym := range fl.l.info.Drops[s] {
-		fl.dropSym(sym)
-	}
-	fl.outFieldDrops(s)
 	if !target.isPlace() {
 		fl.fail(s.Pos, "assignment target is not a place")
 	}
-	if fl.l.info.AssignDrop[s] {
+	// An output field may have a different previous owner on each path.
+	output := ownedOutput(target.pl.Local) && (len(target.pl.Path) == 0 || len(target.pl.Path) == 1 && target.pl.Path[0].Kind == ir.PathField)
+	if output {
+		fl.outputPoint(outputWrite, target.pl, s.Pos)
+	} else {
+		for _, sym := range fl.l.info.Drops[s] {
+			fl.dropSym(sym)
+		}
+	}
+	if !output && fl.l.info.AssignDrop[s] {
 		// Rule 5.1.9: the value is evaluated, then the previous value of
 		// the place is destroyed, then the new value is stored
 		tt := fl.typeOf(s.Target)
@@ -265,7 +275,8 @@ func (fl *fnLower) match(s *ast.Match) {
 	sw := &ir.Switch{Tag: tag, Cases: map[int]*ir.Block{}}
 	head := fl.cur
 	fl.terminate(sw)
-	outVar := fl.outArgOf(s.Subject)
+	outputs := fl.l.info.OutputArgs(s.Subject)
+	seenErr := false
 	joinHasPred := false
 	for _, arm := range s.Arms {
 		blk := fl.newBlock("arm")
@@ -276,9 +287,16 @@ func (fl *fnLower) match(s *ast.Match) {
 		} else {
 			sw.Cases[vd.Index] = blk
 		}
-		if outVar != nil {
-			if arm.Variant == "Ok" {
-				fl.emit(&ir.Init{Place: ir.Place{Local: fl.local(outVar)}})
+		if len(outputs) != 0 {
+			// After an explicit Err, the wildcard is the success edge.
+			// The checker rejects a wildcard covering both outcomes.
+			if arm.Variant == "Ok" || (arm.Wild && seenErr) {
+				for _, sym := range outputs {
+					fl.emit(&ir.Init{Place: ir.Place{Local: fl.local(sym)}})
+				}
+			}
+			if arm.Variant == "Err" {
+				seenErr = true
 			}
 		}
 		af := fl.pushFrame()
@@ -353,21 +371,6 @@ func (fl *fnLower) match(s *ast.Match) {
 	}
 	fl.exit(nil, len(fl.frames)-1)
 	fl.popFrame()
-}
-
-func (fl *fnLower) outArgOf(e ast.Expr) *resolve.Symbol {
-	call, ok := e.(*ast.CallExpr)
-	if !ok {
-		return nil
-	}
-	for _, a := range call.Args {
-		if a.Out {
-			if id, ok := a.X.(*ast.Ident); ok {
-				return fl.l.info.Idents[id]
-			}
-		}
-	}
-	return nil
 }
 
 func (fl *fnLower) forStmt(s *ast.For) {
@@ -578,21 +581,28 @@ func (fl *fnLower) condBr(e ast.Expr, then, els *ir.Block) {
 func (fl *fnLower) whileStmt(s *ast.While) {
 	head := fl.newBlock("while.head")
 	body := fl.newBlock("while.body")
-	exit := fl.newBlock("while.exit")
+	lp := &loopCtx{continueBlk: head, unsafeDepth: fl.unsafeDepth}
 	fl.terminate(&ir.Br{Target: head})
 	fl.cur = head
-	fl.condBr(s.Cond, body, exit)
+	// A literal true loop has no zero-trip path. Its first break
+	// creates the exit block if there is one.
+	if resolve.AlwaysTrue(s.Cond) {
+		fl.terminate(&ir.Br{Target: body})
+	} else {
+		lp.breakBlk = fl.newBlock("while.exit")
+		fl.condBr(s.Cond, body, lp.breakBlk)
+	}
 	fl.cur = body
 	lf := fl.pushFrame()
 	lf.isLoop = true
-	fl.loops = append(fl.loops, &loopCtx{breakBlk: exit, continueBlk: head, unsafeDepth: fl.unsafeDepth})
+	fl.loops = append(fl.loops, lp)
 	fl.block(s.Body)
 	fl.loops = fl.loops[:len(fl.loops)-1]
 	if fl.cur != nil {
 		fl.terminate(&ir.Br{Target: head})
 	}
 	fl.popFrame()
-	fl.cur = exit
+	fl.cur = lp.breakBlk
 }
 
 func (fl *fnLower) ifStmt(s *ast.If) {
@@ -657,8 +667,7 @@ func (fl *fnLower) ret(s *ast.Return) {
 		}
 	}
 	v := fl.value(s.Value, fl.f.Rets[0])
-	fl.outFieldDrops(s)
-	fl.exit(fl.l.info.Drops[s], 0)
+	v = fl.exitWithValue(s, v)
 	fl.terminate(&ir.Ret{Vals: []*ir.Value{v}})
 }
 

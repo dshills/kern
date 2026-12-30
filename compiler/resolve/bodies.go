@@ -92,7 +92,7 @@ func (r *resolver) checkDestructor(m *Module, file string, d *ast.ImplDecl) {
 	c := &fnCtx{r: r, m: m, file: file, fd: fd, inDestructor: true, dtor: d.Destructor}
 	bodyScope := sc.child()
 	c.declareParams(bodyScope)
-	c.block(bodyScope, d.Destructor.Body)
+	c.functionBody(bodyScope, d.Destructor.Body)
 }
 
 func (r *resolver) checkFunc(m *Module, file string, fd *FuncDecl, _ *scope) {
@@ -118,7 +118,7 @@ func (r *resolver) checkFunc(m *Module, file string, fd *FuncDecl, _ *scope) {
 	c := &fnCtx{r: r, m: m, file: file, fd: fd}
 	bodyScope := sc.child()
 	c.declareParams(bodyScope)
-	c.block(bodyScope, fd.AST.Body)
+	c.functionBody(bodyScope, fd.AST.Body)
 }
 
 func (c *fnCtx) declareParams(sc *scope) {

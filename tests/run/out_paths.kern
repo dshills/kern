@@ -1,0 +1,69 @@
+//! phase: 3
+//! expect: output out_paths
+// A join can hide a previously initialized output. Preserve the actual
+// field order on each path until the next replacement or failed return.
+module demo
+struct Item nocopy { id: u64 }
+impl Item { destructor(edit self) { print_u64(self.id) } }
+struct Pair nocopy { a: Item; b: Item; tag: u8 }
+impl Pair { destructor(edit self) { print_str("P") } }
+union E { Bad }
+
+func announce() -> u64 { print_str("R"); return 3u64 }
+func outcome(b: bool) -> Result[(), E] {
+    if b { return Err(Bad) }
+    return Ok(())
+}
+func fill(p: out Pair, id: u64) {
+    p = Pair { a: Item { id: id }, b: Item { id: 4u64 }, tag: 0u8 }
+}
+func make(p: out Pair, test: usize, b: bool) -> Result[(), E] {
+    if test == 0usize {
+        if b { fill(out p, 1u64) }
+        p = Pair { a: Item { id: announce() }, b: Item { id: 2u64 }, tag: 0u8 }
+        return Ok(())
+    }
+    if test == 1usize {
+        if b {
+            p.a = Item { id: 1u64 }
+            p.b = Item { id: 2u64 }
+        } else {
+            p.b = Item { id: 2u64 }
+            p.a = Item { id: 1u64 }
+        }
+        return Err(Bad)
+    }
+    if test == 2usize {
+        if b { p.b = Item { id: 1u64 } }
+        p.a = Item { id: 2u64 }
+        p.b = Item { id: announce() }
+        return Err(Bad)
+    }
+    if test == 3usize {
+        if b { p.a = Item { id: 1u64 } }
+        fill(out p, announce())
+        return Ok(())
+    }
+    if test == 4usize {
+        p.b = Item { id: 2u64 }
+        if b { p.tag = 1u8; p.a = Item { id: 3u64 } }
+        return Err(Bad)
+    }
+    if test == 5usize {
+        if b { p.a = Item { id: 1u64 } }
+        for i in 0usize..2usize { print_u64(u64(i)) }
+        outcome(true)?
+    }
+    fill(out p, 7u64)
+    return outcome(b)
+}
+func run(test: usize, b: bool) {
+    var p: Pair
+    match make(out p, test, b) {
+        Ok(u) => drop(p)
+        Err(e) => print_str("E")
+    }
+}
+func main() {
+    for test in 0usize..7usize { run(test, true); print_str(" "); run(test, false); println() }
+}

@@ -1,0 +1,86 @@
+// Track exits independently of liveness. Even unreachable statements
+// must have a legal loop target, and every closure starts a new region.
+module resolve
+import "syntax"
+import "std/str"
+
+struct Paths { next: bool; breaks: bool }
+
+func ungroup(f: view[Unit], n: usize) -> usize {
+    x := n
+    while f.ast.kind(x) == syntax.N_PAREN { x = f.ast.child(x, 0usize) }
+    return x
+}
+
+func always_true(f: view[Unit], cond: usize) -> bool {
+    x := ungroup(f, cond)
+    return f.ast.kind(x) == syntax.N_BOOL && f.ast.flagged(x, syntax.F_VIEW)
+}
+
+impl Typing {
+    func terminates(view self, f: view[Unit], n: usize) -> bool {
+        x := ungroup(f, n)
+        if f.ast.kind(x) == syntax.N_TRAP { return true }
+        if f.ast.kind(x) != syntax.N_CALL { return false }
+        callee := f.ast.child(x, 0usize)
+        if !self.symbol(callee).prelude { return false }
+        return str.equal(f.ast.spelling(callee), "exit") || str.equal(f.ast.spelling(callee), "trap_kind")
+    }
+
+    func function_body(edit self, f: view[Unit], block: usize, ret: usize, result: bool, errors: edit[Diagnostics]) {
+        before := errors.len()
+        self.statement(f, block, ret, result, errors)
+        if errors.len() != before { return }
+        paths := self.exits(f, block, false, errors)
+        if paths.next && result && ret != UNIT && errors.len() == before {
+            f.error(block, "TYPE_MISMATCH", "value function can reach its end without returning a value", errors)
+        }
+    }
+
+    func exits(view self, f: view[Unit], n: usize, loop: bool, errors: edit[Diagnostics]) -> Paths {
+        k := f.ast.kind(n)
+        a := f.ast.child(n, 0usize)
+        b := f.ast.child(n, 1usize)
+        paths := Paths { next: true, breaks: false }
+        if k == syntax.N_BLOCK || k == syntax.N_LIST || k == syntax.N_UNSAFE {
+            for i in 0usize..f.ast.child_count(n) {
+                step := self.exits(f, f.ast.child(n, i), loop, errors)
+                if paths.next {
+                    paths.next = step.next
+                    paths.breaks = paths.breaks || step.breaks
+                }
+            }
+        } else if k == syntax.N_BREAK || k == syntax.N_CONTINUE {
+            paths.next = false
+            paths.breaks = k == syntax.N_BREAK
+            if !loop {
+                if paths.breaks { f.error(n, "TYPE_MISMATCH", "break outside a loop", errors) } else {
+                    f.error(n, "TYPE_MISMATCH", "continue outside a loop", errors)
+                }
+            }
+        } else if k == syntax.N_RETURN || (k == syntax.N_EXPR && self.terminates(f, a)) {
+            paths.next = false
+        } else if k == syntax.N_IF {
+            yes := self.exits(f, b, loop, errors)
+            no := self.exits(f, f.ast.child(n, 2usize), loop, errors)
+            paths.next = yes.next || no.next
+            paths.breaks = yes.breaks || no.breaks
+        } else if k == syntax.N_MATCH {
+            paths.next = false
+            for i in 0usize..f.ast.child_count(b) {
+                arm := f.ast.child(b, i)
+                branch := self.exits(f, f.ast.child(arm, 2usize), loop, errors)
+                paths.next = paths.next || branch.next
+                paths.breaks = paths.breaks || branch.breaks
+            }
+        } else if k == syntax.N_WHILE || k == syntax.N_FOR {
+            body := self.exits(f, b, true, errors)
+            paths.next = k == syntax.N_FOR || !always_true(f, a) || body.breaks
+        } else if k == syntax.N_PROVIDE {
+            return self.exits(f, b, loop, errors)
+        } else if k == syntax.N_WITH {
+            return self.exits(f, f.ast.child(n, 2usize), loop, errors)
+        }
+        return paths
+    }
+}

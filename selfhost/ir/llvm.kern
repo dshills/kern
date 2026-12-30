@@ -1,0 +1,548 @@
+// Emit LLVM only after semantic validation. Local slots are allocated
+// once in the prologue so LLVM can promote them even through loops.
+module ir
+import "std/str"
+
+func value(o: edit[str.String], ty: usize, id: usize) {
+    type_name(o, ty, true)
+    ref(o, " %v", id)
+}
+
+func overflow_name(o: edit[str.String], op: usize, ty: usize) {
+    o.push_str("@llvm.")
+    binary_name(o, op, unsigned(ty))
+    o.push_str(".with.overflow.")
+    type_name(o, ty, true)
+}
+
+func pair(o: edit[str.String], ty: usize) {
+    o.push_str("{ ")
+    type_name(o, ty, true)
+    o.push_str(", i1 }")
+}
+
+func trap_call(o: edit[str.String], file: usize, at: Span, kind: usize) {
+    ref(o, "  call void @kern_trap(i32 ", kind)
+    ref(o, ", i64 ", at.Start)
+    ref(o, ", i64 ", at.End)
+    ref(o, ", ptr @file.", file)
+    o.push_str(")\n  unreachable\n")
+}
+
+func checked(o: edit[str.String], file: usize, i: usize, s: Step) {
+    ref(o, "  %pair", i)
+    o.push_str(" = call ")
+    pair(o, s.ty)
+    o.push(32u8)
+    overflow_name(o, s.op, s.ty)
+    o.push(40u8)
+    value(o, s.ty, s.x)
+    o.push_str(", ")
+    value(o, s.ty, s.y)
+    o.push_str(")\n")
+    ref(o, "  %v", i)
+    o.push_str(" = extractvalue ")
+    pair(o, s.ty)
+    ref(o, " %pair", i)
+    o.push_str(", 0\n")
+    ref(o, "  %ov", i)
+    o.push_str(" = extractvalue ")
+    pair(o, s.ty)
+    ref(o, " %pair", i)
+    o.push_str(", 1\n")
+    ref(o, "  br i1 %ov", i)
+    ref(o, ", label %overflow", i)
+    ref(o, ", label %ok", i)
+    ref(o, "\noverflow", i)
+    o.push_str(":\n")
+    trap_call(o, file, s.at, 1usize)
+    ref(o, "ok", i)
+    o.push_str(":\n")
+}
+
+impl Function {
+    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool) {
+        op := s.op
+        if op >= HandleNew && op <= NotifyAll { self.handle_op(o, id, i, s, layouts, unaligned); return }
+        if op >= AtomicNew && op <= WakeAll { self.atomic(o, i, s, layouts); return }
+        if op >= NewScope && op <= WorkerJoin { self.worker(o, id, i, s, layouts, unaligned); return }
+        if op >= SimdAdd && op <= SimdReduce { self.simd(o, i, s, layouts); return }
+        if op == Swap {
+            // Both checked indices are in the same sequence. The addresses
+            // are identical or disjoint, including for non-Copy elements.
+            size := representation(layouts, self.code.as_view()[s.x].ty).Size
+            if size == 0usize { return }
+            for j in 0usize..3usize {
+                o.push_str("  call void @llvm.memcpy.p0.p0.i64(ptr ")
+                if j == 0usize { ref(o, "%scratch", i) } else if j == 1usize { ref(o, "%v", s.x) } else { ref(o, "%v", s.y) }
+                if j == 0usize { ref(o, ", ptr %v", s.x) } else if j == 1usize { ref(o, ", ptr %v", s.y) } else { ref(o, ", ptr %scratch", i) }
+                ref(o, ", i64 ", size)
+                o.push_str(", i1 false)\n")
+            }
+            return
+        }
+        if (op >= Slice && op <= PrintBytes) || op == IndexPtr || (op >= LoadLE && op <= StoreBE) {
+            self.sequence_op(o, id, i, s, layouts, proven)
+            return
+        }
+        if op == Decimal || op == FloatNeg || op == ToFloat || op == FromFloat || op == Sqrt || ((op == Divide || op == Rem) && Floating(s.ty)) {
+            self.float_op(o, i, s)
+            return
+        }
+        if op >= SizeOf && op <= PtrInit { self.raw_op(o, i, s, layouts); return }
+        if op >= SysNew && op <= SysFree { self.system_op(o, id, i, s, unaligned); return }
+        if op == BoxBuild { self.box_build_call(o, id, i, s); return }
+        if op == ArrayClone { array_clone(o, i, s, layouts.get(s.ty - Aggregate)); return }
+        if op == OutAddr { self.memory(o, i, s, layouts, unaligned); return }
+        if op == InitOut { self.init_output(o, i, s, layouts, unaligned); return }
+        if op == OutReady { return }
+        if op == AccessPart {
+            result_name(o, i)
+            o.push_str("extractvalue ")
+            value(o, self.code.as_view()[s.x].ty, s.x)
+            ref(o, ", ", s.y)
+            o.push(10u8)
+            return
+        }
+        if op == TestInput {
+            wide := s.ty == U64 || s.ty == S64
+            if wide { ref(o, "  %v", i) } else { ref(o, "  %word", i) }
+            ref(o, " = call i64 @kern_test_input(i64 ", s.x)
+            o.push_str(")\n")
+            if !wide {
+                ref(o, "  %v", i)
+                ref(o, " = trunc i64 %word", i)
+                o.push_str(" to ")
+                type_name(o, s.ty, true)
+                o.push(10u8)
+            }
+            return
+        }
+        if op == DropField { self.drop_field(o, i, s, layouts); return }
+        if op == MakeClosure { self.bind_closure(o, i, s); return }
+        if indirect_call(op) {
+            if closure_type(layouts, self.code.as_view()[s.x].ty) {
+                ref(o, "  %context", i)
+                ref(o, " = extractvalue %t", self.code.as_view()[s.x].ty)
+                ref(o, " %v", s.x)
+                o.push_str(", 1\n")
+            }
+            ref(o, "  %callee", i)
+            ref(o, " = extractvalue %t", self.code.as_view()[s.x].ty)
+            ref(o, " %v", s.x)
+            o.push_str(", 0\n")
+        }
+        if op == Return { self.failed_outputs(o, i, s, layouts) }
+        if op == HostCall { self.host_call(o, id, i, s); return }
+        if op == CountBits { bit_count(o, i, s, self.code.as_view()[s.x].ty); return }
+        if op == Optional || op == Wrapping || op == Saturating { self.arithmetic_form(o, i, s); return }
+        if op == VecRemovePrefix || op == VecPop || (op >= VecNew && op <= VecResize) { self.vector_op(o, i, s, layouts, unaligned); return }
+        if op >= BitAnd && op <= Truncate { self.integer(o, i, s); return }
+        if op >= Variant && op <= Unpack { self.tagged_op(o, i, s, layouts, unaligned); return }
+        if op >= Construct && op <= Exchange { self.memory(o, i, s, layouts, unaligned); return }
+        if op == Label { ref(o, "b", s.x); o.push_str(":\n"); return }
+        if (op == Eq || op == Ne) && self.code.as_view()[s.x].ty >= Aggregate {
+            ty := self.code.as_view()[s.x].ty
+            ref(o, "  %same", i)
+            ref(o, " = call i1 @equal.", ty)
+            o.push(40u8)
+            value(o, ty, s.x)
+            o.push_str(", ")
+            value(o, ty, s.y)
+            o.push_str(")\n")
+            result_name(o, i)
+            ref(o, "xor i1 %same", i)
+            if op == Ne { o.push_str(", true\n") } else { o.push_str(", false\n") }
+            return
+        }
+        if op >= Add && op <= Ge && Floating(self.code.as_view()[s.x].ty) {
+            result_name(o, i)
+            if op == Add { o.push_str("fadd") }
+            if op == Sub { o.push_str("fsub") }
+            if op == Mul { o.push_str("fmul") }
+            if op == Eq { o.push_str("fcmp oeq") }
+            if op == Ne { o.push_str("fcmp une") }
+            if op == Lt { o.push_str("fcmp olt") }
+            if op == Le { o.push_str("fcmp ole") }
+            if op == Gt { o.push_str("fcmp ogt") }
+            if op == Ge { o.push_str("fcmp oge") }
+            o.push(32u8)
+            value(o, self.code.as_view()[s.x].ty, s.x)
+            ref(o, ", %v", s.y)
+            o.push(10u8)
+            return
+        }
+        if op >= Add && op <= Mul { checked(o, source_file(self.File, s), i, s); return }
+        if op == Trap { trap_call(o, source_file(self.File, s), s.at, s.x); return }
+        o.push_str("  ")
+        if s.ty != Void { ref(o, "%v", i); o.push_str(" = ") }
+        if op == Literal {
+            o.push_str("add ")
+            type_name(o, s.ty, true)
+            o.push_str(" 0, ")
+            literal_value(o, s)
+        } else if op == DeferAccess {
+            ref(o, "insertvalue %t", s.ty)
+            ref(o, " poison, ptr %v", s.x)
+            o.push_str(", 0")
+        } else if op == FunctionRef {
+            ref(o, "insertvalue %t", s.ty)
+            ref(o, " poison, ptr @f.", s.x)
+            o.push_str(", 0")
+        } else if op == TableAddr {
+            o.push_str("getelementptr ")
+            type_name(o, s.ty, true)
+            ref(o, ", ptr @table.", s.x)
+            o.push_str(", i32 0")
+        } else if op == Load {
+            o.push_str("load ")
+            type_name(o, s.ty, true)
+            ref(o, ", ptr %s", s.x)
+            access_alignment(o, unaligned && self.Slots.as_view()[s.x].Borrowed)
+        } else if op == Store {
+            o.push_str("store ")
+            value(o, self.Slots.as_view()[s.x].ty, s.y)
+            ref(o, ", ptr %s", s.x)
+            access_alignment(o, unaligned && self.Slots.as_view()[s.x].Borrowed)
+        } else if invocation(op) {
+            o.push_str("call ")
+            if op == CallAddr || op == IndirectAddr { o.push_str("ptr") } else { type_name(o, s.ty, true) }
+            if indirect_call(op) { ref(o, " %callee", i) } else { ref(o, " @f.", s.x) }
+            o.push(40u8)
+            if indirect_call(op) && closure_type(layouts, self.code.as_view()[s.x].ty) {
+                ref(o, "ptr %context", i)
+                if s.z != 0usize { o.push_str(", ") }
+            }
+            j := 0usize
+            while j < s.z {
+                if j != 0usize { o.push_str(", ") }
+                arg := self.Args.as_view()[s.y + j]
+                if address(self.code.as_view()[arg].op) { ref(o, "ptr %v", arg) } else { value(o, self.code.as_view()[arg].ty, arg) }
+                j = j + 1usize
+            }
+            o.push(41u8)
+        } else if op == Print {
+            ty := self.code.as_view()[s.x].ty
+            if ty == Bool {
+                ref(o, "%byte", i)
+                ref(o, " = zext i1 %v", s.x)
+                ref(o, " to i8\n  call void @print_bool(i8 %byte", i)
+            } else {
+                if ty == U64 { o.push_str("call void @print_u64(") } else { o.push_str("call void @print_i64(") }
+                value(o, ty, s.x)
+            }
+            o.push(41u8)
+        } else if op == RunTest {
+            ref(o, "call void @kern_test_expect(i64 ", i)
+            ref(o, ", i32 ", s.y)
+            ref(o, ", ptr @str.", id)
+            ref(o, ".", s.z)
+            ref(o, ", i64 ", self.Strings.get(s.z).len())
+            o.push(41u8)
+        } else if op == Text {
+            ref(o, "call void @print_str(ptr @str.", id)
+            ref(o, ".", s.x)
+            ref(o, ", i64 ", self.Strings.get(s.x).len())
+            o.push(41u8)
+        } else if op == InlineAsm {
+            // This intrinsic has no operands. Escape literal '$' for LLVM's
+            // template parser as well as quoting the string for LLVM IR.
+            o.push_str("call void asm sideeffect \"")
+            with body := self.Strings.get(s.x).as_view() {
+                start := 0usize
+                for j in 0usize..len(body) {
+                    if body[j] == 36u8 {
+                        escaped(o, body[start:j])
+                        o.push_str("$$")
+                        start = j + 1usize
+                    }
+                }
+                escaped(o, body[start:len(body)])
+            }
+            o.push_str("\", \"~{memory}\"()")
+        } else if op == Newline {
+            o.push_str("call void @println()")
+        } else if op == Widen {
+            src := self.code.as_view()[s.x].ty
+            if unsigned(src) { o.push_str("zext ") } else { o.push_str("sext ") }
+            value(o, src, s.x)
+            o.push_str(" to ")
+            type_name(o, s.ty, true)
+        } else if op >= Eq && op <= Ge {
+            ty := self.code.as_view()[s.x].ty
+            o.push_str("icmp ")
+            binary_name(o, op, unsigned(ty))
+            o.push(32u8)
+            value(o, ty, s.x)
+            ref(o, ", %v", s.y)
+        } else if op == Jump {
+            ref(o, "br label %b", s.x)
+        } else if op == Branch {
+            ref(o, "br i1 %v", s.x)
+            ref(o, ", label %b", s.y)
+            ref(o, ", label %b", s.z)
+        } else if op == Return {
+            if self.ReturnsAddress { ref(o, "ret ptr %v", s.x) } else if self.Result == Void { o.push_str("ret void") } else { o.push_str("ret "); value(o, self.Result, s.x) }
+        }
+        o.push(10u8)
+    }
+
+    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool) {
+        if self.CName.len() != 0usize {
+            self.c_bridge(id, o)
+            if self.Imported { return }
+        }
+        i := 0usize
+        for j in 0usize..self.code.len() {
+            step := self.code.as_view()[j]
+            if step.op == BoxBuild { self.box_builder(o, id, j, step, layouts) }
+        }
+        for text in self.Strings.as_view() {
+            ref(o, "@str.", id)
+            ref(o, ".", i)
+            ref(o, " = private constant [", text.len())
+            o.push_str(" x i8] c\"")
+            escaped(o, text.as_view())
+            o.push_str("\"\n")
+            i = i + 1usize
+        }
+        count := self.params
+        if self.ClosureType != Void {
+            count = layouts.get(self.ClosureType - Aggregate).Params.len()
+        }
+        o.push_str("define internal ")
+        if self.ReturnsAddress { o.push_str("ptr") } else { type_name(o, self.Result, true) }
+        ref(o, " @f.", id)
+        o.push(40u8)
+        if self.ClosureType != Void {
+            o.push_str("ptr %env")
+            if count != 0usize { o.push_str(", ") }
+        }
+        i = 0usize
+        while i < count {
+            if i != 0usize { o.push_str(", ") }
+            if self.Slots.as_view()[i].Borrowed {
+                ref(o, "ptr %s", i)
+            } else {
+                type_name(o, self.Slots.as_view()[i].ty, true)
+                ref(o, " %p", i)
+            }
+            i = i + 1usize
+        }
+        o.push_str(") {\nentry:\n")
+        if self.ClosureType != Void { self.unpack_environment(o, id, count) }
+        i = 0usize
+        for slot in self.Slots.as_view() {
+            if slot.Borrowed { i = i + 1usize; continue }
+            ref(o, "  %s", i)
+            o.push_str(" = alloca ")
+            type_name(o, slot.ty, true)
+            o.push(10u8)
+            if i < self.params {
+                o.push_str("  store ")
+                type_name(o, slot.ty, true)
+                ref(o, " %p", i)
+                ref(o, ", ptr %s", i)
+                o.push(10u8)
+            }
+            i = i + 1usize
+        }
+        for j in 0usize..self.code.len() {
+            op := self.code.as_view()[j].op
+            if op == ArrayClone {
+                ref(o, "  %scratch", j)
+                ref(o, " = alloca %t", self.code.as_view()[j].ty)
+                o.push(10u8)
+            }
+            if op == MakeClosure && self.code.as_view()[j].z != 0usize {
+                ref(o, "  %env", j)
+                ref(o, " = alloca %env.", self.code.as_view()[j].x)
+                o.push(10u8)
+            }
+            if op == HandleNew || op == HandleTry { self.handle_storage(o, j, self.code.as_view()[j]) }
+            if op == Spawn || op == WorkerJoin { self.worker_storage(o, j, self.code.as_view()[j]) }
+            if op == Swap || (op >= SimdAdd && op <= SimdReduce) {
+                ref(o, "  %scratch", j)
+                o.push_str(" = alloca ")
+                type_name(o, self.code.as_view()[self.code.as_view()[j].x].ty, true)
+                o.push(10u8)
+            }
+            if op >= SysAlloc && op <= SysRealloc {
+                ref(o, "  %scratch", j)
+                o.push_str(" = alloca { i8, ptr }\n")
+            }
+        }
+        o.push_str("  br label %b0\n")
+        i = 0usize
+        proofs := self.bounds(layouts)
+        while i < self.code.len() {
+            self.instruction(o, id, i, self.code.as_view()[i], layouts, unaligned, proofs.len() != 0usize && proofs.as_view()[i])
+            i = i + 1usize
+        }
+        o.push_str("}\n")
+    }
+}
+
+impl Program {
+    // The hosted runtime uses pointer identity for file names. Keep the
+    // same constant in the line table and every trap in the file.
+    func tables(view self, o: edit[str.String], trim_prefix: view[]u8) {
+        i := 0usize
+        for file in self.Files.as_view() {
+            ref(o, "@file.", i)
+            // Only rewrite the runtime file table. Import lookup,
+            // compiler diagnostics and user literals keep their paths.
+            start := 0usize
+            if len(trim_prefix) != 0usize && str.starts_with(file.path.as_view(), trim_prefix) {
+                start = len(trim_prefix)
+            }
+            ref(o, " = private constant [", file.path.len() - start + 1usize)
+            o.push_str(" x i8] c\"")
+            escaped(o, file.path.as_view()[start:])
+            o.push_str("\\00\"\n")
+            ref(o, "@lines.", i)
+            ref(o, " = private constant [", file.lines.len())
+            o.push_str(" x i32] [")
+            j := 0usize
+            for pos in file.lines.as_view() {
+                if j > 0usize { o.push_str(", ") }
+                ref(o, "i32 ", pos)
+                j = j + 1usize
+            }
+            o.push_str("]\n")
+            i = i + 1usize
+        }
+        ref(o, "@kern.files = private constant [", self.Files.len())
+        o.push_str(" x { ptr, ptr, i64, i64 }] [")
+        i = 0usize
+        for file in self.Files.as_view() {
+            if i > 0usize { o.push_str(", ") }
+            ref(o, "{ ptr, ptr, i64, i64 } { ptr @file.", i)
+            ref(o, ", ptr @lines.", i)
+            ref(o, ", i64 ", file.lines.len())
+            ref(o, ", i64 ", file.size)
+            o.push_str(" }")
+            i = i + 1usize
+        }
+        o.push_str("]\n")
+    }
+
+    func llvm(view self, o: edit[str.String], stack_bytes: u64, trim_prefix: view[]u8) {
+        o.push_str("@kern_rt_abi_3 = external constant i32\ndeclare void @kern_start(ptr)\ndeclare i32 @kern_run_main(ptr)\n")
+        o.push_str("declare void @kern_set_args(i32, ptr)\ndeclare void @kern_set_file(ptr)\ndeclare void @kern_set_lines(ptr, i64)\n")
+        o.push_str("declare void @kern_trap(i32, i64, i64, ptr) noreturn cold\ndeclare void @print_i64(i64)\ndeclare void @print_u64(i64)\n")
+        o.push_str("declare void @print_bool(i8)\ndeclare void @print_str(ptr, i64)\ndeclare void @eprint_str(ptr, i64)\ndeclare void @println()\n")
+        for op in Add..(Mul + 1usize) {
+            for ty in S32..Float {
+                o.push_str("declare ")
+                pair(o, ty)
+                o.push(32u8)
+                overflow_name(o, op, ty)
+                o.push(40u8)
+                type_name(o, ty, true)
+                o.push_str(", ")
+                type_name(o, ty, true)
+                o.push_str(")\n")
+            }
+        }
+        o.push_str("declare i16 @llvm.bswap.i16(i16)\ndeclare i32 @llvm.bswap.i32(i32)\ndeclare i64 @llvm.bswap.i64(i64)\n")
+        o.push_str("declare float @llvm.sqrt.f32(float)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.trunc.f64(double)\n")
+        bit_declarations(o)
+        self.reduction_declarations(o)
+        self.tables(o, trim_prefix)
+        self.host_declarations(o)
+        if stack_bytes != 0u64 { o.push_str("declare void @kern_set_stack_bytes(i64)\n") }
+        // Borrows may cross calls and slice boundaries. When the program
+        // has packed records, their fields can reach any borrowed slot.
+        unaligned := false
+        for layout in self.Layouts.as_view() {
+            if layout.Packed { unaligned = true; break }
+        }
+        self.emit_layouts(o, unaligned)
+        // LLVM requires a complete type at the caller's alloca.
+        for id in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.get(id) {
+                if fn.ClosureType != Void {
+                    fn.environment_type(o, id, self.Layouts.get(fn.ClosureType - Aggregate).Params.len())
+                }
+            }
+        }
+        self.workers(o)
+        sync_declarations(o)
+        self.emit_equality(o)
+        self.constant_tables(o, true)
+        i := 0usize
+        while i < self.Funcs.len() {
+            if self.Funcs.get(i).Omitted { i = i + 1usize; continue }
+            if self.declare_import(i) {
+                o.push_str("declare ")
+                self.Funcs.get(i).bridge_signature(i, o, true, false)
+                o.push(10u8)
+            }
+            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned)
+            i = i + 1usize
+        }
+        isolated := self.Funcs.get(self.Entry).has_tests()
+        if isolated { self.Funcs.get(self.Entry).test_table(o) }
+        o.push_str("define internal i32 @kern.entry() {\n")
+        result := self.Funcs.get(self.Entry).Result
+        if result == Void {
+            ref(o, "  call void @f.", self.Entry)
+            o.push_str("()\n  ret i32 0\n")
+        } else {
+            // The runtime always takes an i32 status. Preserve the sign
+            // when widening narrow results and the low bits of wide ones.
+            o.push_str("  %r = call ")
+            type_name(o, result, true)
+            ref(o, " @f.", self.Entry)
+            o.push_str("()\n")
+            if width(result) == 32usize {
+                o.push_str("  ret i32 %r\n")
+            } else {
+                o.push_str("  %status = ")
+                if width(result) > 32usize { o.push_str("trunc ") } else if unsigned(result) { o.push_str("zext ") } else { o.push_str("sext ") }
+                type_name(o, result, true)
+                o.push_str(" %r to i32\n  ret i32 %status\n")
+            }
+        }
+        o.push_str("}\ndefine i32 @main(i32 %argc, ptr %argv) {\n")
+        ref(o, "  call void @kern_set_lines(ptr @kern.files, i64 ", self.Files.len())
+        ref(o, ")\n  call void @kern_set_file(ptr @file.", self.Funcs.get(self.Entry).File)
+        o.push_str(")\n  call void @kern_set_args(i32 %argc, ptr %argv)\n")
+        // Install the build default before the runtime reads KERN_STACK_BYTES.
+        if stack_bytes != 0u64 {
+            o.push_str("  call void @kern_set_stack_bytes(i64 ")
+            o.push_u64(stack_bytes)
+            o.push_str(")\n")
+        }
+        o.push_str("  call void @kern_start(ptr @kern_rt_abi_3)\n")
+        if isolated {
+            ref(o, "  %status = call i32 @kern_test_main(i32 %argc, ptr %argv, ptr @kern.entry, ptr @kern.tests, i64 ", self.Funcs.get(self.Entry).code.len())
+            o.push_str(")\n")
+        } else {
+            o.push_str("  %status = call i32 @kern_run_main(ptr @kern.entry)\n")
+        }
+        o.push_str("  ret i32 %status\n}\n")
+    }
+}
+
+impl Function {
+    func has_tests(view self) -> bool {
+        for s in self.code.as_view() { if s.op == RunTest { return true } }
+        return false
+    }
+
+    // Only the driver’s test functions can run in the child. Use the
+    // instruction index so unrelated functions are never dispatchable.
+    func test_table(view self, o: edit[str.String]) {
+        o.push_str("declare i64 @kern_test_input(i64)\ndeclare i32 @kern_test_main(i32, ptr, ptr, ptr, i64)\ndeclare void @kern_test_expect(i64, i32, ptr, i64)\n")
+        ref(o, "@kern.tests = private constant [", self.code.len())
+        o.push_str(" x ptr] [")
+        for i in 0usize..self.code.len() {
+            if i != 0usize { o.push_str(", ") }
+            s := self.code.as_view()[i]
+            if s.op == RunTest { ref(o, "ptr @f.", s.x) } else { o.push_str("ptr null") }
+        }
+        o.push_str("]\n")
+    }
+}

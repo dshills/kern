@@ -120,10 +120,8 @@ func (fe *fnEmit) call(c *ir.Call) {
 		fe.fail("unknown callee %s", c.Callee)
 		return
 	}
-	sym := fnSym(c.Callee)
-	if callee.Extern != "" {
-		sym = "@" + bareName(c.Callee)
-	}
+	fe.e.declareCrossFunc(callee)
+	sym := fe.e.symOf(callee)
 	args := fe.typedArgsFor(c.Args, cABI(callee))
 	if callee.Library {
 		args = fe.withSpan(args, c.Pos)
@@ -139,7 +137,9 @@ func (fe *fnEmit) release(i *ir.AccessEnd) {
 		return
 	}
 	args := fe.typedArgs([]*ir.Value{i.Recv})
-	if rel := fe.e.mod.Func(i.Release); rel != nil && rel.Library {
+	rel := fe.e.mod.Func(i.Release)
+	fe.e.declareCrossFunc(rel)
+	if rel != nil && rel.Library {
 		args = fe.withSpan(args, ast.Pos{})
 	}
 	fe.directCall(nil, nil, fnSym(i.Release), args)

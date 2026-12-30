@@ -13,7 +13,7 @@ import (
 // Module is a lowered program.
 type Module struct {
 	Name    string
-	Globals []*Global
+	Globals []*Global // live initializers in increasing slot order
 	Funcs   []*Func
 	Entry   string // name of the entry function ("main") or ""
 	// Tests are the test functions `kern test` runs, each as an entry of
@@ -102,8 +102,21 @@ func (m *Module) Add(f *Func) {
 	}
 }
 
+// Instance records how a debug session obtained a function. Dependencies
+// include implicit requests (drops, releases and closures). A root was
+// requested directly by the driver and survives even without a caller.
+type Instance struct {
+	Values       map[string]bool   // declarations read, including inputs to folded constants
+	Globals      []*Global         // storage referenced by this instance and its closures
+	Decl         *resolve.FuncDecl // identity in the original checked program, nil for generated functions
+	Subst        map[string]resolve.Type
+	Dependencies []string
+	Root         bool
+}
+
 // Func is one lowered (specialized) function.
 type Func struct {
+	Instance  *Instance `json:"-"` // only in incremental debug modules
 	Name      string
 	Params    []*Local // in order; access parameters have Conv view/edit
 	Rets      []resolve.Type
@@ -201,7 +214,7 @@ type Place struct {
 // an integer, a float, a bool, nil for zero, or for an aggregate a []any
 // of its elements or fields in declaration order (resolve.FoldConst).
 type Global struct {
-	ID       int
+	ID       int // interpreter slot, possibly sparse after incremental edits
 	Name     string
 	Type     resolve.Type
 	Init     any

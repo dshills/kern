@@ -1,0 +1,168 @@
+// Native compiler front end. Syntax commands do no resolution or checking.
+module front
+import "std/io"
+import "std/str"
+import "syntax"
+import "resolve"
+
+const LEX: u32 = 1u32
+const PARSE: u32 = 2u32
+const SYNTAX: u32 = 3u32
+const INDEX: u32 = 4u32
+
+struct Options { mode: u32; spans: bool; bodyless: bool }
+
+func usage() -> i32 {
+    match io.write_stderr("usage: kern-front dev [--stdio | --once] [--check-only] | format | apply-structured-edit | check | show-effects [--target=TRIPLE] | build [-o FILE] | run | test [--human|--json] [--opt=debug|release] [--timeout=SECONDS] [--jobs=N] [--run=REGEXP] [--capture] [--seed=N] [--cases=N|--replay=TAPE] [--root DIR] [--trim-paths] [FILE...] [-- ARGS...]\n       kern-front lex FILE | parse [--spans] [--bodyless] FILE | index [--bodyless] FILE | syntax [--bodyless] FILE... | resolve [--release] [--bindings] [--std DIR] [FILE...] | types [--release] [--show-types] [--std DIR] [FILE...] | emit-ir | emit-llvm | emit-tests [--trim-paths] [--release] [--stack-bytes=N] [--std DIR] [FILE...]\n") {
+        Ok(u) => return 2i32
+        Err(e) => return 2i32
+    }
+}
+
+func read(path: view[]u8) -> Result[Vec[u8], io.IoErr] {
+    if str.equal(path, "-") { return io.read_stdin() }
+    return io.read_file(path)
+}
+
+func index_list(f: view[syntax.File], list: usize, o: edit[str.String]) {
+    i := 0usize
+    while i < f.child_count(list) {
+        n := f.child(list, i)
+        k := f.kind(n)
+        o.push_u64(u64(f.start(n)))
+        o.push(58u8)
+        o.push_u64(u64(f.end(n)))
+        if k == syntax.N_IMPORT { o.push_str(" import") }
+        if k == syntax.N_STRUCT { o.push_str(" struct") }
+        if k == syntax.N_UNION { o.push_str(" union") }
+        if k == syntax.N_INTERFACE { o.push_str(" interface") }
+        if k == syntax.N_IMPL { o.push_str(" impl") }
+        if k == syntax.N_FUNC { o.push_str(" func") }
+        if k == syntax.N_CONST { o.push_str(" const") }
+        if k == syntax.N_GLOBAL { o.push_str(" thread_local") }
+        if k == syntax.N_CAP { o.push_str(" cap") }
+        if k == syntax.N_ASSERT { o.push_str(" assert") }
+        with text := f.spelling(n) {
+            if len(text) != 0usize {
+                o.push(32u8)
+                o.push_str(text)
+            }
+        }
+        o.push(10u8)
+        i = i + 1usize
+    }
+}
+
+// A first consumer of the AST. No dump or second token pass required.
+func index_file(f: view[syntax.File], o: edit[str.String]) {
+    o.push_str(f.module_name())
+    o.push_str(" imports=")
+    o.push_u64(u64(f.child_count(f.imports())))
+    o.push_str(" declarations=")
+    o.push_u64(u64(f.child_count(f.declarations())))
+    o.push(10u8)
+    index_list(f, f.imports(), o)
+    index_list(f, f.declarations(), o)
+}
+
+func process(path: view[]u8, opts: Options) -> Result[i32, io.IoErr] {
+    src := read(path)?
+    outbuf := str.String.new()
+    valid := true
+    if opts.mode == LEX {
+        valid = syntax.Tokens(src.as_view(), outbuf)
+        drop(src)
+    } else {
+        f := syntax.ParseFile(src, opts.bodyless)
+        valid = f.valid()
+        if !valid {
+            f.diagnostics(outbuf)
+        } else if opts.mode == PARSE {
+            f.dump(opts.spans, outbuf)
+        } else if opts.mode == INDEX {
+            index_file(f, outbuf)
+        }
+    }
+    if !valid {
+        io.write_stderr(path)?
+        io.write_stderr(":")?
+        io.write_stderr(outbuf.as_view())?
+        return Ok(1i32)
+    }
+    if outbuf.len() > 0usize { io.write_stdout(outbuf.as_view())? }
+    return Ok(0i32)
+}
+
+func main() -> i32 {
+    args := io.args()
+    n := args.len()
+    if n >= 2usize {
+        project := false
+        with cmd := args.get(1usize).as_view() {
+            project = resolve.DriverCommand(cmd) || str.equal(cmd, "resolve") || str.equal(cmd, "types") || str.equal(cmd, "emit-ir") || str.equal(cmd, "emit-llvm") || str.equal(cmd, "emit-tests")
+        }
+        if project {
+            match resolve.Run(args) {
+                Ok(code) => return code
+                Err(e) => {
+                    match io.write_stderr("project: I/O failure\n") {
+                        Ok(u) => return 2i32
+                        Err(f) => return 2i32
+                    }
+                }
+            }
+        }
+    }
+    if n < 3usize { return usage() }
+    opts := Options { mode: 0u32, spans: false, bodyless: false }
+    with a := args.get(1usize) {
+        with cmd := a.as_view() {
+            if str.equal(cmd, "lex") { opts.mode = LEX }
+            if str.equal(cmd, "parse") { opts.mode = PARSE }
+            if str.equal(cmd, "syntax") { opts.mode = SYNTAX }
+            if str.equal(cmd, "index") { opts.mode = INDEX }
+        }
+    }
+    if opts.mode == 0u32 { return usage() }
+    i := 2usize
+    while i < n {
+        flag := false
+        with a := args.get(i) {
+            with arg := a.as_view() {
+                if str.equal(arg, "--spans") && opts.mode == PARSE && !opts.spans {
+                    opts.spans = true
+                    flag = true
+                } else if str.equal(arg, "--bodyless") && opts.mode != LEX && !opts.bodyless {
+                    opts.bodyless = true
+                    flag = true
+                } else if len(arg) > 1usize && arg[0usize] == 45u8 {
+                    return usage()
+                }
+            }
+        }
+        if !flag { break }
+        i = i + 1usize
+    }
+    if i == n || (opts.mode != SYNTAX && i + 1usize != n) { return usage() }
+    status := 0i32
+    while i < n {
+        with a := args.get(i) {
+            match process(a.as_view(), opts) {
+                Ok(code) => { if code > status { status = code } }
+                Err(e) => {
+                    status = 2i32
+                    match io.write_stderr(a.as_view()) {
+                        Ok(u) => {}
+                        Err(f) => return 2i32
+                    }
+                    match io.write_stderr(": I/O error\n") {
+                        Ok(u) => {}
+                        Err(f) => return 2i32
+                    }
+                }
+            }
+        }
+        i = i + 1usize
+    }
+    return status
+}

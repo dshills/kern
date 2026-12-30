@@ -73,7 +73,9 @@ func hasBoundsCheck(f *ir.Func) bool {
 	return false
 }
 
-func Prove(mod *ir.Module) {
+func Prove(mod *ir.Module) { proveModule(mod, false) }
+
+func proveModule(mod *ir.Module, alignLoops bool) {
 	var todo []*ir.Func
 	for _, f := range mod.Funcs {
 		if !f.Inlined && f.Entry != nil && hasBoundsCheck(f) {
@@ -82,7 +84,7 @@ func Prove(mod *ir.Module) {
 	}
 	if len(todo) < 8 || runtime.NumCPU() < 2 {
 		for _, f := range todo {
-			prove(f)
+			prove(f, alignLoops)
 		}
 		return
 	}
@@ -105,14 +107,14 @@ func Prove(mod *ir.Module) {
 		go func() {
 			defer wg.Done()
 			for f := range jobs {
-				prove(f)
+				prove(f, alignLoops)
 			}
 		}()
 	}
 	wg.Wait()
 }
 
-func prove(f *ir.Func) {
+func prove(f *ir.Func, alignLoops bool) {
 	if f.Entry == nil {
 		return
 	}
@@ -211,6 +213,14 @@ func prove(f *ir.Func) {
 			}
 		}
 	}
+	// If every reachable check has a path-independent proof, there
+	// are no loop facts to solve. Keep the usual post-proof rewrite.
+	if p.staticIndices(rpo) {
+		if alignLoops && nheaders != 0 {
+			p.alignLoopBounds(rpo, headers)
+		}
+		return
+	}
 	// entry computes a block's state from its predecessors: those already
 	// visited in the round through out, a back edge through prev (nil to
 	// leave it out), or no facts for a header when pessimistic
@@ -226,7 +236,13 @@ func prove(f *ir.Func) {
 				} else {
 					continue
 				}
-				e := po.child()
+				// Only a forward, unconditional edge can take the
+				// state outright. Forks need it for their siblings
+				// and back edges read the previous round.
+				e := po
+				if _, single := pr.Term.(*ir.Br); !single || order[pr.ID] >= order[b.ID] {
+					e = po.child()
+				}
 				p.edgeFacts(e, pr, b)
 				if st == nil {
 					st = e
@@ -296,6 +312,59 @@ func prove(f *ir.Func) {
 		p.block(st, b, true)
 		out[b.ID] = st
 	}
+	if alignLoops {
+		p.alignLoopBounds(rpo, headers)
+	}
+}
+
+// staticIndices handles only the constant case of indexCheck. Check
+// the entire function before committing any labels: a slice, a dynamic
+// index or a possible length-class merge needs the ordinary solver.
+func (p *prover) staticIndices(blocks []*ir.Block) bool {
+	var checks []*ir.CheckBounds
+	for _, b := range blocks {
+		var lastLoad *ir.Load
+		for _, in := range b.Instrs {
+			switch i := in.(type) {
+			case *ir.Binary:
+				// An equality edge can unify two array lengths. The
+				// solver uses the minimum even on an impossible path.
+				if (i.Op == "==" || i.Op == "!=") && unsigned(i.L.Type) {
+					_, left := p.constant(i.L)
+					_, right := p.constant(i.R)
+					if !left && !right {
+						return false
+					}
+				}
+			case *ir.Load:
+				lastLoad = i
+			case *ir.CheckBounds:
+				n, fixed := p.clen[i.Len]
+				if !fixed || i.Index == nil {
+					return false
+				}
+				idx := i.Index
+				// A recent whole-local load in this block has the
+				// equivalence set by instr, even in a loop. single
+				// excludes aliases, parameters and multiple stores.
+				if lastLoad != nil && idx == lastLoad.Dst && len(lastLoad.Place.Path) == 0 {
+					idx = p.single[lastLoad.Place.Local]
+				}
+				// Use the same unsigned bound rules as indexCheck
+				// without assuming any facts from control flow.
+				if limit, ok := p.upper(&facts{}, idx); !ok || limit >= n {
+					return false
+				}
+				checks = append(checks, i)
+			}
+		}
+	}
+	for _, i := range checks {
+		if i.Prov.Label != "proven" {
+			i.Prov = ir.Provenance{Label: "proven", ProvenBy: "constant"}
+		}
+	}
+	return true
 }
 
 type prover struct {

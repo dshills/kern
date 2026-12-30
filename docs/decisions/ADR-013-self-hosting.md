@@ -1,11 +1,23 @@
-# ADR-013: Self-hosting is deferred; the compiler stays in Go through v1.0
+# ADR-013: Self-hosting and the reference compiler
 
-**Status:** Decided
+**Status:** Amended 2026-12-29
 **Date:** 2026-10-26
 **Spec:** §11 Phase 5 (self-hosting decision), §12 (repository layout), §7 (machine API).
 **Depends on:** ADR-001 (second-class access), ADR-009 (monomorphized generics).
 
-## Problem
+## Amendment (2026-12-29)
+
+Start the [self-hosting plan](../../selfhost/PLAN.md) now. The library
+prerequisites below exist and the Kern parser already supports differential
+testing against the Go compiler. This supersedes the deferral of development.
+Keep Go as the reference and shipping compiler until the Kern implementation
+can rebuild itself, demonstrate parity and recover from a verified seed.
+The [self-build check](../../scripts/selfhost-rebuild.sh) now rebuilds
+the Kern compiler twice, compares generated LLVM and runs the compiler's
+tests. LLVM, Clang and the C runtime stay in the build chain. Native
+language coverage and tooling parity remain open.
+
+## Original problem
 
 Spec §11 asks Phase 5 to decide whether the compiler should be rewritten in kern, with
 the decision backed by a measured feasibility of a compiler written in kern.
@@ -41,7 +53,7 @@ left for a later phase.
   pipeline forfeits the maintenance benefit of self-hosting and keeps the I/O gap.
 - **Stay in Go through v1.0, revisit after the library exists (chosen).**
 
-## Decision
+## Original decision
 
 The compiler remains in Go through the v1.0 candidate. Self-hosting is revisited once
 `std/` provides strings, maps, file and process I/O and JSON, and once ADR-010's

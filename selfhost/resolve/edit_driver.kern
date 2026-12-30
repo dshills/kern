@@ -1,0 +1,213 @@
+module resolve
+import "std/io"
+import "std/str"
+import "std/json"
+import "syntax"
+
+func edit_response(cfg: view[Driver], wire: view[]u8, result: view[]u8, errors: edit[Diagnostics], index: Option[usize]) -> Result[i32, io.IoErr] {
+    prepare_diagnostics(cfg, errors)
+    o := str.String.from("{\"schema_version\":")
+    json.write_string(wire, o)
+    code := 0i32
+    if len(result) == 0usize {
+        o.push_str(",\"ok\":false,\"result\":null")
+        code = 2i32
+    } else {
+        o.push_str(",\"ok\":true,\"result\":")
+        o.push_str(result)
+    }
+    o.push_str(",\"diagnostics\":[")
+    for i in 0usize..errors.len() {
+        if i != 0usize { o.push(44u8) }
+        errors.items.get(i).write_version(o, !str.equal(wire, "0.2"), index)
+    }
+    o.push_str("]}\n")
+    io.write_stdout(o.as_view())?
+    return Ok(code)
+}
+
+func edit_error(cfg: view[Driver], version: view[]u8, code: view[]u8, msg: view[]u8) -> Result[i32, io.IoErr] {
+    errors := new_diagnostics()
+    errors.add("", 0usize, 0usize, code, msg)
+    return edit_response(cfg, version, "", errors, None)
+}
+
+func reject_edit(cfg: view[Driver], req: view[EditRequest], path: view[]u8, failure: EditFailure) -> Result[i32, io.IoErr] {
+    errors := new_diagnostics()
+    if failure.reason == UNKNOWN_DECL {
+        errors.add(path, 0usize, 0usize, "EDIT_UNRESOLVED_SYMBOL", "rename_symbol span is not a resolvable declaration")
+    } else if failure.reason == OVERLAP {
+        errors.add(path, 0usize, 0usize, "EDIT_OVERLAP", "structured-edit ops overlap")
+    } else {
+        errors.add(path, 0usize, 0usize, "EDIT_INVALID_SPAN", "invalid edit operation, file or byte range")
+    }
+    return edit_response(cfg, req.version.as_view(), "", errors, Some(failure.index))
+}
+
+// Parse the edited bytes in memory. Do not load the unedited contents from
+// disk a second time or save anything to the project, even on success.
+func recheck_edits(cfg: view[Driver], root: view[]u8, original: view[Graph], req: view[EditRequest], pieces: view[]Piece) -> Result[i32, io.IoErr] {
+    errors := new_diagnostics()
+    updated := new_graph()
+    updated.enforce_budgets = true
+    core := library(cfg.std.as_view(), "core")
+    if !updated.add(core.as_view(), "core", true, errors) {
+        return edit_error(cfg, req.version.as_view(), "API_FILE_NOT_FOUND", "missing prelude")
+    }
+    result := str.String.from("{\"files\":[")
+    cursor := 0usize
+    for i in 0usize..original.sources.len() {
+        first := cursor
+        while cursor < len(pieces) && pieces[cursor].file == i { cursor = cursor + 1usize }
+        with path := original.sources.get(i).as_view() {
+            source := apply_pieces(original.originals.get(i).as_view(), pieces[first:cursor], req.ops)
+            if cursor > first {
+                if first != 0usize { result.push(44u8) }
+                name := display_name(cfg, path)
+                result.push_str("{\"file\":")
+                json.write_string(name.as_view(), result)
+                result.push_str(",\"source\":")
+                json.write_string(source.as_view(), result)
+                result.push_str(",\"formatted\":")
+            }
+            old := updated.files.len()
+            updated.include(path, "", false, source, errors)
+            if cursor > first {
+                if updated.files.len() > old && syntax.Canonical(updated.files.get(old).ast) {
+                    result.push_str("true}")
+                } else { result.push_str("false}") }
+            }
+        }
+    }
+    result.push_str("],\"applied\":")
+    result.push_u64(u64(req.ops.len()))
+    result.push(125u8)
+    if errors.len() == 0usize { connect_modules(updated, root, cfg.std.as_view(), false, true, errors) }
+    if errors.len() == 0usize {
+        idx := resolve_graph(updated, errors)
+        if errors.len() == 0usize {
+            tests := Vec[TestSpec].new()
+            report := str.String.new()
+            check_types(updated, idx, false, CHECK_ONLY, report, tests, cfg.filter, errors)
+        }
+    }
+    return edit_response(cfg, req.version.as_view(), result.as_view(), errors, None)
+}
+
+func edit_project(cfg: edit[Driver], req: view[EditRequest], cwd: view[]u8, formatting: bool) -> Result[i32, io.IoErr] {
+    first := str.String.new()
+    if cfg.files.len() != 0usize { first.push_str(cfg.files.get(0usize).as_view()) }
+    root := root_dir(cwd, first.as_view())
+    m := io.join(root.as_view(), "kern.mod")
+    entries := Vec[str.String].new()
+    if regular(m.as_view()) {
+        data := io.read_file(m.as_view())?
+        defaults := Defaults { stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+        valid := false
+        match json.parse(data.as_view()) {
+            Ok(v) => valid = manifest(v, root.as_view(), entries, defaults, true, true)
+            Err(e) => {}
+        }
+        if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
+            return edit_error(cfg, req.version.as_view(), "PROJECT_INVALID", "invalid manifest or missing entry")
+        }
+    } else if cfg.files.len() == 0usize {
+        return edit_error(cfg, req.version.as_view(), "API_NO_FILES", "no project or request files")
+    }
+    if cfg.files.len() != 0usize { entries = replace(cfg.files, Vec[str.String].new()) }
+    if formatting { return format_entries(cfg, req.version.as_view(), entries) }
+    original := new_graph()
+    original.snapshot = true
+    errors := new_diagnostics()
+    load(original, root.as_view(), cfg.std.as_view(), entries, false, errors)
+    // A text edit may be repairing an existing parse error.
+    blocked := false
+    for d in errors.items.as_view() {
+        if !d.code.equals("SYNTAX") { blocked = true }
+    }
+    if blocked { return edit_response(cfg, req.version.as_view(), "", errors, None) }
+    if !req.present {
+        return edit_error(cfg, req.version.as_view(), "API_MALFORMED_REQUEST", "apply-structured-edit requires an edit")
+    }
+    pieces := Vec[Piece].new()
+    failure := plan_edits(original, cfg, req.ops, pieces)
+    if failure.reason != 0usize {
+        return reject_edit(cfg, req, original.sources.get(0usize).as_view(), failure)
+    }
+    return recheck_edits(cfg, root.as_view(), original, req, pieces.as_view())
+}
+
+func run_edit(cfg: edit[Driver], cwd: view[]u8, command: view[]u8) -> Result[i32, io.IoErr] {
+    req := EditRequest { version: str.String.new(), command: str.String.new(), present: false, ops: Vec[EditOp].new() }
+    if cfg.files.len() == 0usize {
+        input := io.read_stdin()?
+        valid := false
+        if input.len() == 0usize { valid = true; req.version = str.String.from("0.6") } else {
+            match json.parse(input.as_view()) {
+                Ok(v) => valid = decode_edit(v, req, cfg, cwd)
+                Err(e) => {}
+            }
+        }
+        if !valid { return edit_error(cfg, "0.6", "API_MALFORMED_REQUEST", "expected one structured edit request") }
+    } else { req.version = str.String.from("0.6") }
+    supported := known_version(req.version.as_view())
+    if req.command.len() != 0usize && !req.command.equals(command) {
+        if !supported { req.version = str.String.from("0.6") }
+        return edit_error(cfg, req.version.as_view(), "API_UNKNOWN_COMMAND", "request command does not match command line")
+    }
+    if !supported { return edit_error(cfg, "0.6", "API_UNSUPPORTED_SCHEMA", "unsupported schema version") }
+    return edit_project(cfg, req, cwd, str.equal(command, "format"))
+}
+
+
+// Format only the named entries. Formatting works on a file with missing
+// dependencies and never writes to disk.
+func format_entries(cfg: view[Driver], wire: view[]u8, entries: view[Vec[str.String]]) -> Result[i32, io.IoErr] {
+    errors := new_diagnostics()
+    result := str.String.new()
+    wrote := false
+    if cfg.machine { result.push_str("{\"files\":[") }
+    for entry in entries.as_view() {
+        with path := entry.as_view() {
+            match io.read_file(path) {
+                Err(e) => errors.add(path, 0usize, 0usize, "API_FILE_NOT_FOUND", "cannot read source file")
+                Ok(src) => {
+                    ast := syntax.ParseFile(src, false)
+                    if !ast.valid() {
+                        for i in 0usize..ast.error_count() {
+                            issue := ast.issue(i)
+                            errors.add(path, issue.Start, issue.End, "SYNTAX", issue.Message.as_view())
+                        }
+                    } else {
+                        formatted := syntax.Format(ast)
+                        if cfg.machine {
+                            if wrote { result.push(44u8) }
+                            wrote = true
+                            file := display_name(cfg, path)
+                            result.push_str("{\"file\":")
+                            json.write_string(file.as_view(), result)
+                            result.push_str(",\"formatted\":")
+                            json.write_string(formatted.as_view(), result)
+                            result.push(125u8)
+                        } else { result.push_str(formatted.as_view()) }
+                    }
+                }
+            }
+        }
+    }
+    if cfg.machine {
+        result.push_str("]}")
+        if errors.len() != 0usize { result.clear() }
+        return edit_response(cfg, wire, result.as_view(), errors, None)
+    }
+    if errors.len() != 0usize {
+        prepare_diagnostics(cfg, errors)
+        result.clear()
+        errors.text(result)
+        io.write_stderr(result.as_view())?
+        return Ok(2i32)
+    }
+    io.write_stdout(result.as_view())?
+    return Ok(0i32)
+}
+

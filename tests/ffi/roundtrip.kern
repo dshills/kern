@@ -1,0 +1,25 @@
+//! phase: 2
+//! expect: output roundtrip
+//! c: roundtrip.c
+module ffi
+
+extern "C" func c_increment(x: i8) -> i8
+extern "C" func c_roundtrip(v: u16) -> RawPtr[u16]
+extern "C" func c_verify(p: RawPtr[u16])
+extern "C" func return_pointer(p: RawPtr[u16]) -> RawPtr[u16] { return p }
+extern "C" func adjust(a: i16, b: u16) -> i16 { return a + i16(b) }
+extern "C" func answer(flag: bool) -> bool { return !flag }
+
+func apply(f: func(i8) -> i8, n: i8) -> i8 { return f(n) }
+
+contract { requires "roundtrip.c returns the address of a live, initialized u16" }
+func main() {
+    unsafe {
+        print_i64(i64(apply(c_increment, -42i8)))
+        println()
+        p := c_roundtrip(60000u16)
+        c_verify(p)
+        print_u64(u64(ptr_load(p)))
+        println()
+    }
+}

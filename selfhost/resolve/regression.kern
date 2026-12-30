@@ -1,0 +1,170 @@
+// Saved inputs are part of the test suite. Validate the whole selection
+// before any hooks run, then try the files in bytewise filename order.
+module resolve
+import "std/io"
+import "std/json"
+import "std/regex"
+import "std/str"
+
+struct SavedCase nocopy { file: str.String; tape: Vec[u64] }
+struct SavedKey nocopy { name: str.String; replay: str.String }
+
+impl Property {
+    func outside(view self, tape: view[]u64) -> usize {
+        for i in 0usize..self.inputs.len() {
+            with spec := self.inputs.get(i) {
+                value := argument(tape, i, spec.mask)
+                if value != spec.constrain(value, true) { return i }
+            }
+        }
+        return self.inputs.len()
+    }
+
+    func saved_arguments(view self, v: view[json.Value], tape: view[]u64) -> bool {
+        match v {
+            Null => return self.inputs.len() == 0usize
+            Array(items) => {
+                if items.len() != self.inputs.len() { return false }
+                for i in 0usize..items.len() {
+                    with item := items.get(i) {
+                        with spec := self.inputs.get(i) {
+                            name := record_text(item, "name")
+                            ty := record_text(item, "type")
+                            text := record_text(item, "value")
+                            value := spec.decimal(argument(tape, i, spec.mask))
+                            if !name.equals(spec.name.as_view()) || !ty.equals(spec.spelling.as_view()) || !text.equals(value.as_view()) { return false }
+                        }
+                    }
+                }
+                return true
+            }
+            _ => return false
+        }
+    }
+
+    func attach(edit self, path: view[]u8, replay: view[]u8, v: view[json.Value]) -> str.String {
+        tape := Vec[u64].new()
+        if !parse_replay(replay, tape) || (tape.len() == 0usize && !str.equal(replay, "-")) ||
+            (tape.len() != 0usize && !format_tape(tape.as_view()).equals(replay)) {
+            return str.String.from("invalid or noncanonical saved replay")
+        }
+        if self.outside(tape.as_view()) != self.inputs.len() { return str.String.from("saved input is outside the declared range") }
+        valid := self.inputs.len() == 0usize
+        match v {
+            Object(fields) => {
+                for field in fields.as_view() {
+                    if field.key.equals("arguments") { valid = self.saved_arguments(field.value, tape.as_view()) }
+                }
+            }
+            _ => {}
+        }
+        if !valid { return str.String.from("saved arguments do not match the property and its replay tape") }
+        self.saved.push(SavedCase { file: str.String.from(path), tape: tape })
+        return str.String.new()
+    }
+}
+
+// Check the file format even when --run excludes this property. Matching
+// the signature and range only makes sense for the selected declarations.
+func valid_saved_fields(v: view[json.Value], argument_row: bool) -> bool {
+    match v {
+        Object(fields) => {
+            bits := 0usize
+            for field in fields.as_view() {
+                bit := 0usize
+                if argument_row {
+                    if field.key.equals("name") { bit = 1usize }
+                    if field.key.equals("type") { bit = 2usize }
+                    if field.key.equals("value") { bit = 4usize }
+                } else {
+                    if field.key.equals("test") { bit = 1usize }
+                    if field.key.equals("replay") { bit = 2usize }
+                    if field.key.equals("arguments") { bit = 4usize }
+                }
+                if bit == 0usize || (bits & bit) != 0usize { return false }
+                bits = bits | bit
+                if !argument_row && bit == 4usize {
+                    match field.value {
+                        Null => {}
+                        Array(rows) => { for row in rows.as_view() { if !valid_saved_fields(row, true) { return false } } }
+                        _ => return false
+                    }
+                } else {
+                    match field.value { Text(s) => {}; _ => return false }
+                }
+            }
+            if argument_row { return bits == 7usize }
+            return (bits & 3usize) == 3usize
+        }
+        _ => return false
+    }
+}
+
+func select_saved(cfg: view[Driver], tests: edit[Vec[TestSpec]], seen: edit[Vec[SavedKey]], path: view[]u8, v: view[json.Value]) -> str.String {
+    name := record_text(v, "test")
+    replay := record_text(v, "replay")
+    if name.len() == 0usize || replay.len() == 0usize || !valid_saved_fields(v, false) {
+        return str.String.from("expected one regression with test, replay and optional arguments")
+    }
+    for key in seen.as_view() {
+        if key.name.equals(name.as_view()) && key.replay.equals(replay.as_view()) { return str.String.from("duplicate saved replay") }
+    }
+    seen.push(SavedKey { name: str.String.from(name.as_view()), replay: str.String.from(replay.as_view()) })
+    scratch := regex.Scratch.new()
+    if !cfg.filter.accepts(name.as_view(), scratch) { return str.String.new() }
+    if cfg.replay {
+        exact := format_tape(cfg.tape.as_view())
+        if exact.len() == 0usize { exact.push(45u8) }
+        if !replay.equals(exact.as_view()) { return str.String.new() }
+    }
+    for i in 0usize..tests.len() {
+        if !tests.get(i).name.equals(name.as_view()) { continue }
+        if cfg.replay && tests.get(i).property.cases == 0usize { return str.String.new() }
+        if tests.get(i).property.cases == 0usize { return str.String.from("saved test is no longer a property") }
+        return tests.at(i).property.attach(path, replay.as_view(), v)
+    }
+    if cfg.replay || cfg.arguments.len() != 0usize { return str.String.new() }
+    return str.String.from("missing property, update or remove its saved case")
+}
+
+func read_saved(cfg: view[Driver], tests: edit[Vec[TestSpec]], seen: edit[Vec[SavedKey]], file: view[]u8, path: view[]u8) -> Result[str.String, io.IoErr] {
+    info := io.symlink_metadata(file)?
+    match info.kind { RegularFile => {}; _ => return Ok(str.String.from("saved case must be a regular file")) }
+    data := io.read_file(file)?
+    match json.parse(data.as_view()) {
+        Err(e) => return Ok(str.String.from("expected one JSON object for the saved case"))
+        Ok(v) => return Ok(select_saved(cfg, tests, seen, path, v))
+    }
+}
+
+func load_saved(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]], errors: edit[Diagnostics]) -> Result[(), io.IoErr] {
+    dir := io.join(root, "kern.regressions")
+    match io.symlink_metadata(dir.as_view()) {
+        Err(e) => {
+            match e { NotFound => return Ok(()); _ => return Err(e) }
+        }
+        Ok(info) => {
+            match info.kind {
+                Directory => {}
+                _ => {
+                    errors.add("kern.regressions", 0usize, 0usize, "TEST_REGRESSION", "expected a directory, not a file or symlink")
+                    return Ok(())
+                }
+            }
+        }
+    }
+    entries := io.list_dir(dir.as_view())?
+    seen := Vec[SavedKey].new()
+    for name in entries.as_view() {
+        if !str.ends_with(name.as_view(), ".json") { continue }
+        path := io.join("kern.regressions", name.as_view())
+        file := io.join(dir.as_view(), name.as_view())
+        match read_saved(cfg, tests, seen, file.as_view(), path.as_view()) {
+            Err(e) => errors.add(path.as_view(), 0usize, 0usize, "TEST_REGRESSION", "cannot read saved case")
+            Ok(msg) => {
+                if msg.len() != 0usize { errors.add(path.as_view(), 0usize, 0usize, "TEST_REGRESSION", msg.as_view()) }
+            }
+        }
+    }
+    return Ok(())
+}

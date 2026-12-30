@@ -1,0 +1,178 @@
+module ir
+import "std/str"
+
+// Ask LLVM for the target's allocation size and ABI alignment. The offset
+// of the second field in { i8, T } is alignof(T), including for arrays.
+func size_align(o: edit[str.String], ty: usize) {
+    o.push_str("i64 ")
+    layout_amount(o, ty, false)
+    o.push_str(", i64 ")
+    layout_amount(o, ty, true)
+}
+
+func allocator(o: edit[str.String]) {
+    o.push_str("declare void @kern_sysalloc_alloc_zeroed(ptr, i64, i64, ptr, i64, ptr)\n")
+    o.push_str("declare void @kern_sysalloc_realloc(ptr, ptr, i64, i64, i64, ptr, i64, ptr)\n")
+    o.push_str("declare ptr @kern_sysalloc_new()\n")
+    o.push_str("declare void @kern_sysalloc_alloc(ptr, i64, i64, ptr, i64, ptr)\n")
+    o.push_str("declare void @kern_sysalloc_free(ptr, ptr, i64, i64, ptr)\n")
+    // Keep the Result scratch space out of the caller's loop.
+    o.push_str("define internal ptr @box.try(i64 %size, i64 %align) {\n")
+    o.push_str("  %out = alloca { i8, ptr }\n  %a = call ptr @kern_sysalloc_new()\n")
+    o.push_str("  call void @kern_sysalloc_alloc(ptr %a, i64 %size, i64 %align, ptr %out, i64 8, ptr null)\n")
+    o.push_str("  %tag = load i8, ptr %out\n  %ok = icmp eq i8 %tag, 0\n  br i1 %ok, label %success, label %oom\n")
+    o.push_str("oom:\n  ret ptr null\n")
+    o.push_str("success:\n  %addr = getelementptr { i8, ptr }, ptr %out, i32 0, i32 1\n  %p = load ptr, ptr %addr\n  ret ptr %p\n}\n")
+    o.push_str("define internal ptr @box.alloc(i64 %size, i64 %align, i64 %start, i64 %end, ptr %file) {\n")
+    o.push_str("  %p = call ptr @box.try(i64 %size, i64 %align)\n  %ok = icmp ne ptr %p, null\n  br i1 %ok, label %success, label %oom\n")
+    o.push_str("oom:\n  call void @kern_trap(i32 9, i64 %start, i64 %end, ptr %file)\n  unreachable\nsuccess:\n  ret ptr %p\n}\n")
+    o.push_str("define internal void @box.free(ptr %p, i64 %size, i64 %align) {\n  %a = call ptr @kern_sysalloc_new()\n")
+    o.push_str("  call void @kern_sysalloc_free(ptr %a, ptr %p, i64 %size, i64 %align, ptr null)\n  ret void\n}\n")
+}
+
+impl Layout {
+    func definition(view self, o: edit[str.String], ty: usize) {
+        ref(o, "%t", ty)
+        if self.Packed { o.push_str(" = type <{ ") } else { o.push_str(" = type { ") }
+        if self.Kind == Vector {
+            o.push_str("ptr, i64, i64")
+        } else if self.Kind == Closure {
+            o.push_str("ptr, ptr")
+        } else if self.Kind == Sequence {
+            o.push_str("ptr, i64")
+        } else if self.Kind == ReleaseGuard || sync_handle(self.Kind) || worker_handle(self.Kind) || self.Kind == Heap || self.Kind == Callback || self.Kind == Raw || self.Kind == System {
+            o.push_str("ptr")
+        } else if self.Kind == AtomicCell {
+            type_name(o, cell_type(self.Fields.as_view()[0usize]), true)
+        } else if self.Kind == Fixed {
+            ref(o, "[", self.Count)
+            o.push_str(" x ")
+            type_name(o, self.Fields.as_view()[0usize], true)
+            o.push_str("]")
+        } else if self.Kind == Tagged {
+            // The array element controls alignment, including when empty.
+            self.tag_type(o)
+            words := self.ABI.Size / self.ABI.Alignment - 1usize
+            ref(o, ", [", words)
+            ref(o, " x i", self.ABI.Alignment * 8usize)
+            o.push_str("]")
+        } else {
+            for j in 0usize..self.Fields.len() {
+                if j > 0usize { o.push_str(", ") }
+                type_name(o, self.Fields.as_view()[j], true)
+            }
+        }
+        if self.Packed { o.push_str(" }>\n") } else { o.push_str(" }\n") }
+    }
+
+    // The destructor observes the intact object. Recursively destroy
+    // children in reverse order, including the last array element first.
+    func drop_glue(view self, o: edit[str.String], ty: usize, layouts: view[Vec[Layout]], unaligned: bool) {
+        ref(o, "define internal void @drop.", ty)
+        o.push_str("(ptr %p) {\nentry:\n")
+        if self.Kind == ReleaseGuard {
+            o.push_str("  %receiver = load ptr, ptr %p\n")
+            ref(o, "  call void @f.", self.Destructor - 1usize)
+            o.push_str("(ptr %receiver)\n  ret void\n}\n")
+            return
+        }
+        if self.Destructor != 0usize {
+            ref(o, "  call void @f.", self.Destructor - 1usize)
+            o.push_str("(ptr %p)\n")
+        }
+        if self.Kind == Tagged {
+            self.drop_tagged(o, ty, layouts, unaligned)
+        } else if self.Kind == Record {
+            i := self.Fields.len()
+            while i > 0usize {
+                i = i - 1usize
+                field := self.Fields.as_view()[i]
+                if Owns(layouts, field) {
+                    ref(o, "  %field", i)
+                    ref(o, " = getelementptr %t", ty)
+                    ref(o, ", ptr %p, i32 0, i32 ", i)
+                    ref(o, "\n  call void @drop.", field)
+                    ref(o, "(ptr %field", i)
+                    o.push_str(")\n")
+                }
+            }
+        } else if sync_handle(self.Kind) {
+            o.push_str("  %handle = load ptr, ptr %p")
+            access_alignment(o, unaligned)
+            o.push_str("\n  call void ")
+            if self.Kind == Guard {
+                o.push_str("@kern_mutex_unlock(ptr %handle)\n")
+            } else if self.Kind == Condition {
+                o.push_str("@kern_condvar_drop(ptr %handle)\n")
+            } else {
+                handle_symbol(o, self.Kind)
+                o.push_str("_drop(ptr %handle, ptr ")
+                drop_pointer(o, layouts, self.Fields.as_view()[0usize])
+                o.push_str(")\n")
+            }
+        } else if worker_handle(self.Kind) {
+            o.push_str("  %handle = load ptr, ptr %p")
+            access_alignment(o, unaligned)
+            o.push(10u8)
+            if self.Kind == ScopeHandle {
+                o.push_str("  call void @kern_scope_drop(ptr %handle)\n")
+            } else {
+                if self.Kind == ThreadHandle { o.push_str("  call void @kern_thread_drop(") } else { o.push_str("  call void @kern_join_drop(") }
+                o.push_str("ptr %handle, ptr ")
+                if Owns(layouts, self.Result) { ref(o, "@drop.", self.Result) } else { o.push_str("null") }
+                o.push_str(")\n")
+            }
+        } else if self.Kind != System {
+            inner := self.Fields.as_view()[0usize]
+            if self.Kind == Vector {
+                ref(o, "  call void @vec.clear", ty)
+                o.push_str("(ptr %p)\n  call void @vec.release(ptr %p, ")
+                size_align(o, inner)
+                o.push_str(")\n")
+            } else if self.Kind == Heap {
+                o.push_str("  %payload = load ptr, ptr %p")
+                access_alignment(o, unaligned)
+                o.push(10u8)
+                if Owns(layouts, inner) {
+                    ref(o, "  call void @drop.", inner)
+                    o.push_str("(ptr %payload)\n")
+                }
+                o.push_str("  call void @box.free(ptr %payload, ")
+                size_align(o, inner)
+                o.push_str(")\n")
+            } else if self.Count != 0usize && Owns(layouts, inner) {
+                ref(o, "  br label %loop\nloop:\n  %n = phi i64 [ ", self.Count)
+                o.push_str(", %entry ], [ %i, %loop ]\n  %i = sub i64 %n, 1\n")
+                ref(o, "  %item = getelementptr %t", ty)
+                o.push_str(", ptr %p, i32 0, i32 0, i64 %i\n")
+                ref(o, "  call void @drop.", inner)
+                o.push_str("(ptr %item)\n  %done = icmp eq i64 %i, 0\n  br i1 %done, label %exit, label %loop\nexit:\n")
+            }
+        }
+        o.push_str("  ret void\n}\n")
+    }
+}
+
+impl Program {
+    func emit_layouts(view self, o: edit[str.String], unaligned: bool) {
+        o.push_str("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n")
+        o.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n")
+        heap := false
+        vectors := false
+        for i in 0usize..self.Layouts.len() {
+            self.Layouts.get(i).definition(o, i + Aggregate)
+            if self.Layouts.get(i).Kind == Vector { vectors = true }
+            if self.Layouts.get(i).Kind == Heap || self.Layouts.get(i).Kind == System { heap = true }
+        }
+        if heap || vectors { allocator(o) }
+        if vectors { vector_helpers(o, unaligned) }
+        for i in 0usize..self.Layouts.len() {
+            if self.Layouts.get(i).Kind == Tagged { self.Layouts.get(i).variant_helpers(o, i + Aggregate) }
+            if self.Layouts.get(i).Kind == Vector {
+                elem := self.Layouts.get(i).Fields.as_view()[0usize]
+                clear_vector(o, i + Aggregate, elem, Owns(self.Layouts, elem), unaligned)
+            }
+            if self.Layouts.get(i).Owned { self.Layouts.get(i).drop_glue(o, i + Aggregate, self.Layouts, unaligned) }
+        }
+    }
+}

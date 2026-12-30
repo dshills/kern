@@ -1,0 +1,303 @@
+// Difference constraints over unsigned values. A result ID denotes its
+// value (for a sequence, its length). Zero is the entry label and denotes
+// constant zero. Slot IDs follow the instruction IDs. Run after validation.
+module ir
+
+const UnknownLimit: u64 = 281474976710656u64
+struct Limit { left: usize; right: usize; gap: i64 } // left <= right + gap
+struct Bounds nocopy { edges: Vec[Limit] }
+struct JoinBounds nocopy { seen: bool; facts: Bounds }
+
+func bounds_check(op: usize) -> bool {
+    return op == IndexPtr || op == Slice || (op >= LoadLE && op <= StoreBE)
+}
+
+impl Bounds {
+    func fork(view self) -> Bounds {
+        edges := Vec[Limit].new()
+        edges.extend(self.edges.as_view())
+        return Bounds { edges: edges }
+    }
+
+    func contains(view self, e: Limit) -> bool {
+        for known in self.edges.as_view() { if known == e { return true } }
+        return false
+    }
+
+    func forget(edit self, id: usize, range_end: usize) {
+        i := 0usize
+        while i < self.edges.len() {
+            e := self.edges.as_view()[i]
+            if (e.left >= id && e.left <= range_end) || (e.right >= id && e.right <= range_end) {
+                last := self.edges.len() - 1usize
+                swap_at(self.edges.as_edit(), i, last)
+                self.edges.pop()
+            } else { i = i + 1usize }
+        }
+    }
+
+    // These caps only discard information. Keeping offsets small also
+    // bounds the sum along any search path well inside the i64 range.
+    func add(edit self, a: usize, b: usize, gap: i64) {
+        if a == b || self.edges.len() >= 128usize { return }
+        e := Limit { left: a, right: b, gap: gap }
+        if !self.contains(e) { self.edges.push(e) }
+    }
+
+    func same(edit self, a: usize, b: usize, gap: i64) {
+        self.add(a, b, gap)
+        self.add(b, a, -gap)
+    }
+
+    func proves(view self, a: usize, b: usize, gap: i64) -> bool {
+        fuel := 128usize
+        return self.path(a, b, gap, 0usize, 0usize, fuel)
+    }
+
+    func path(view self, a: usize, b: usize, gap: i64, prev: usize, depth: usize, fuel: edit[usize]) -> bool {
+        if gap >= 0i64 && (a == b || a == 0usize) { return true }
+        if depth == 12usize || fuel == 0usize { return false }
+        fuel = fuel - 1usize
+        for i in 0usize..self.edges.len() {
+            e := self.edges.as_view()[i]
+            if e.left == a && (depth == 0usize || e.right != prev) {
+                if self.path(e.right, b, gap - e.gap, a, depth + 1usize, fuel) { return true }
+            }
+        }
+        return false
+    }
+}
+
+impl JoinBounds {
+    // The first incoming edge seeds a block. Every subsequent edge can
+    // only remove facts. Recompute the block when a back edge weakens it.
+    func merge(edit self, incoming: view[Bounds]) -> bool {
+        if !self.seen {
+            self.seen = true
+            self.facts = incoming.fork()
+            return true
+        }
+        before := self.facts.edges.len()
+        i := 0usize
+        while i < self.facts.edges.len() {
+            if incoming.contains(self.facts.edges.as_view()[i]) { i = i + 1usize; continue }
+            last := self.facts.edges.len() - 1usize
+            swap_at(self.facts.edges.as_edit(), i, last)
+            self.facts.edges.pop()
+        }
+        return self.facts.edges.len() != before
+    }
+}
+
+func send_bounds(states: edit[Vec[JoinBounds]], queue: edit[Vec[usize]], target: usize, facts: view[Bounds]) {
+    with state := states.at(target) {
+        if state.merge(facts) { queue.push(target) }
+    }
+}
+
+impl Function {
+    func assume(view self, facts: edit[Bounds], start: usize, cond: usize, yes: bool) {
+        id := cond
+        truth := yes
+        while id >= start {
+            s := self.code.as_view()[id]
+            if s.op < Eq || s.op > Ge { return }
+            lhs := self.code.as_view()[s.x]
+            if s.op == Eq && lhs.ty == Bool && lhs.op == Literal && lhs.magnitude == 0u64 && s.y < id {
+                truth = !truth
+                id = s.y
+                continue
+            }
+            if !unsigned(lhs.ty) { return }
+            if (s.op == Eq && truth) || (s.op == Ne && !truth) { facts.same(s.x, s.y, 0i64) }
+            if (s.op == Lt && truth) || (s.op == Ge && !truth) { facts.add(s.x, s.y, -1i64) }
+            if (s.op == Le && truth) || (s.op == Gt && !truth) { facts.add(s.x, s.y, 0i64) }
+            if (s.op == Gt && truth) || (s.op == Le && !truth) { facts.add(s.y, s.x, -1i64) }
+            if (s.op == Ge && truth) || (s.op == Lt && !truth) { facts.add(s.y, s.x, 0i64) }
+            return
+        }
+    }
+
+    // Never equate loads through potentially mutable addresses. A result
+    // from such a load still has its own immutable instruction identity.
+    func learn(view self, facts: edit[Bounds], pos: usize, s: Step, exposed: view[]bool) {
+        if s.op == Store {
+            id := self.code.len() + s.x
+            facts.forget(id, id)
+            if !exposed[s.x] && unsigned(self.step_type(s.y)) { facts.same(id, s.y, 0i64) }
+        } else if s.op == Load && !exposed[s.x] {
+            facts.same(pos, self.code.len() + s.x, 0i64)
+        } else if s.op == Length {
+            facts.same(pos, s.x, 0i64)
+        } else if s.op == Literal && unsigned(s.ty) && s.magnitude < UnknownLimit {
+            facts.same(pos, 0usize, i64(s.magnitude))
+        } else if s.op == Widen && unsigned(s.ty) && unsigned(self.step_type(s.x)) {
+            facts.same(pos, s.x, 0i64)
+        } else if unsigned(s.ty) && (s.op == Add || s.op == Sub || s.op == BitAnd || s.op == Rem) {
+            rhs := self.code.as_view()[s.y]
+            if s.op == BitAnd { facts.add(pos, s.y, 0i64); facts.add(pos, s.x, 0i64) }
+            if rhs.op != Literal || rhs.magnitude >= UnknownLimit { return }
+            offset := i64(rhs.magnitude)
+            if s.op == Add { facts.same(pos, s.x, offset) }
+            if s.op == Sub { facts.same(pos, s.x, -offset) }
+            if s.op == Rem && offset > 0i64 { facts.add(pos, 0usize, offset - 1i64) }
+        }
+    }
+
+    // Vector lengths follow the slot IDs. Even borrowed headers may be
+    // compared across pure operations. A call or an unknown write could
+    // shrink a vector through an alias, so invalidate the entire range.
+    func vector_facts(view self, facts: edit[Bounds], pos: usize, s: Step) {
+        start := self.code.len() + self.Slots.len()
+        if s.op == VecLen || s.op == VecView {
+            addr := self.code.as_view()[s.x]
+            if addr.op != SlotAddr { return }
+            id := start + addr.x
+            if s.op == VecLen { facts.add(pos, id, 0i64); return }
+            // Only relate the temporary descriptor of get/at. An explicit
+            // as_view() is a separate source operation with its own budget.
+            next := self.code.as_view()[pos + 1usize]
+            if next.op == IndexPtr && next.z == PreludeIndex && next.x == pos { facts.add(id, pos, 0i64) }
+            return
+        }
+        if s.op == Literal || s.op == Load || s.op == SlotAddr || s.op == FieldPtr ||
+            s.op == Read || s.op == IndexPtr || s.op == Length || s.op == Slice ||
+            (s.op >= Widen && s.op <= Ge) || (s.op >= BitAnd && s.op <= Truncate) { return }
+        facts.forget(start, start + self.Slots.len())
+    }
+
+    func prove_access(view self, layouts: view[Vec[Layout]], facts: edit[Bounds], pos: usize, s: Step) -> bool {
+        length := s.x
+        with base := layouts.get(self.step_type(s.x) - Aggregate) {
+            if base.Kind == Fixed && base.Count < 281474976710656usize { facts.same(length, 0usize, i64(base.Count)) }
+        }
+        if s.op == Slice {
+            hi := s.z
+            if hi == 0usize { hi = length }
+            ok := facts.proves(s.y, hi, 0i64) && facts.proves(hi, length, 0i64)
+            facts.add(s.y, hi, 0i64)
+            facts.add(hi, length, 0i64)
+            if s.y == 0usize { facts.same(pos, hi, 0i64) }
+            return ok
+        }
+        size := 1i64
+        if s.op != IndexPtr {
+            word := s.ty
+            if s.op >= StoreLE { word = self.step_type(s.z) }
+            size = i64(width(word) / 8usize)
+        }
+        ok := facts.proves(s.y, length, -size)
+        // Execution reaching the next instruction passed this check.
+        facts.add(s.y, length, -size)
+        return ok
+    }
+
+    func exposed_slots(view self, layouts: view[Vec[Layout]]) -> Vec[bool] {
+        exposed := Vec[bool].new()
+        for slot in self.Slots.as_view() { exposed.push(slot.Borrowed) }
+        for s in self.code.as_view() {
+            if s.op == SlotAddr || s.op == OutAddr { with bit := exposed.at(s.x) { bit = true } }
+            // Unpack writes a range of slots without an explicit Store.
+            if s.op == Unpack {
+                ty := self.Slots.as_view()[s.x].ty
+                with layout := layouts.get(ty - Aggregate) {
+                    count := layout.Starts.as_view()[s.z + 1usize] - layout.Starts.as_view()[s.z]
+                    for j in 0usize..count { with bit := exposed.at(s.y + j) { bit = true } }
+                }
+            }
+        }
+        return exposed
+    }
+
+    // An exclusive upper bound. Zero is reserved for uninitialized slots.
+    func value_limit(view self, value: Step) -> u64 {
+        if value.op == Literal && value.magnitude < UnknownLimit { return value.magnitude + 1u64 }
+        if value.op == BitAnd || value.op == Rem {
+            rhs := self.code.as_view()[value.y]
+            if rhs.op == Literal && rhs.magnitude < UnknownLimit {
+                if value.op == BitAnd { return rhs.magnitude + 1u64 }
+                if rhs.magnitude > 0u64 { return rhs.magnitude }
+            }
+        }
+        return UnknownLimit
+    }
+
+    // A join can discard the separate bounds of a literal initializer
+    // and a masked back edge. Compute one invariant over every assignment
+    // to an unaliased local. A checked decrement preserves that invariant
+    // even when its input was loaded on an earlier iteration.
+    func cursor_limits(view self, exposed: view[]bool) -> Vec[u64] {
+        limits := Vec[u64].new()
+        limits.resize(self.Slots.len(), 0u64)
+        for i in 0usize..self.code.len() {
+            s := self.code.as_view()[i]
+            if s.op != Store || s.x < self.params || exposed[s.x] || self.Slots.as_view()[s.x].ty != U64 { continue }
+            value := self.code.as_view()[s.y]
+            if value.op == Sub {
+                src := self.code.as_view()[value.x]
+                if src.op == Load && src.x == s.x { continue }
+            }
+            bound := self.value_limit(value)
+            with high := limits.at(s.x) { if bound > high { high = bound } }
+        }
+        return limits
+    }
+
+    func bounds(view self, layouts: view[Vec[Layout]]) -> Vec[bool] {
+        proven := Vec[bool].new()
+        needed := false
+        vectors := false
+        for s in self.code.as_view() {
+            if bounds_check(s.op) { needed = true }
+            if s.op == VecLen { vectors = true }
+        }
+        if !needed { return proven }
+        proven.resize(self.code.len(), false)
+        exposed := self.exposed_slots(layouts)
+        limits := self.cursor_limits(exposed.as_view())
+        states := Vec[JoinBounds].new()
+        for i in 0usize..self.labels.len() {
+            states.push(JoinBounds { seen: i == 0usize, facts: Bounds { edges: Vec[Limit].new() } })
+        }
+        queue := Vec[usize].new()
+        queue.push(0usize)
+        next := 0usize
+        while next < queue.len() {
+            block := queue.as_view()[next]
+            next = next + 1usize
+            facts := states.get(block).facts.fork()
+            start := self.labels.as_view()[block] + 1usize
+            pos := start
+            while pos < self.code.len() {
+                s := self.code.as_view()[pos]
+                if s.op >= Jump {
+                    if s.op == Jump { send_bounds(states, queue, s.x, facts) }
+                    if s.op == Branch {
+                        yes := facts.fork()
+                        self.assume(yes, start, s.x, true)
+                        self.assume(facts, start, s.x, false)
+                        send_bounds(states, queue, s.y, yes)
+                        send_bounds(states, queue, s.z, facts)
+                    }
+                    break
+                }
+                // The same instruction can execute again on another iteration.
+                facts.forget(pos, pos)
+                if vectors { self.vector_facts(facts, pos, s) }
+                if bounds_check(s.op) {
+                    ok := self.prove_access(layouts, facts, pos, s)
+                    with bit := proven.at(pos) { bit = ok }
+                } else {
+                    self.learn(facts, pos, s, exposed.as_view())
+                    if s.op == Load && s.ty == U64 && s.x >= self.params && !exposed.as_view()[s.x] {
+                        high := limits.as_view()[s.x]
+                        if high > 0u64 && high < UnknownLimit { facts.add(pos, 0usize, i64(high) - 1i64) }
+                    }
+                }
+                pos = pos + 1usize
+            }
+        }
+        self.guarded_proofs(layouts, exposed.as_view(), proven)
+        return proven
+    }
+}

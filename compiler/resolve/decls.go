@@ -21,11 +21,11 @@ type cachedStdLex struct {
 }
 
 var (
-	preludeDebugOnce   sync.Once
-	preludeDebugCache  cachedStdLex
-	preludeRelOnce     sync.Once
-	preludeRelCache    cachedStdLex
-	stdLexCache        sync.Map // string -> *cachedStdLex
+	preludeDebugOnce  sync.Once
+	preludeDebugCache cachedStdLex
+	preludeRelOnce    sync.Once
+	preludeRelCache   cachedStdLex
+	stdLexCache       sync.Map // string -> *cachedStdLex
 )
 
 func cachedPrelude(release bool) *cachedStdLex {
@@ -86,7 +86,7 @@ func cachedStd(name string) (*cachedStdLex, bool) {
 
 // StdModules are the embedded standard-library modules beyond the prelude,
 // loaded when a file imports "std/<name>" (spec/types.md §1).
-var StdModules = []string{"str", "map", "io", "json", "process", "time", "sync", "mem", "net", "signal", "rand", "regex", "prop"}
+var StdModules = []string{"str", "map", "io", "json", "process", "time", "sync", "mem", "net", "signal", "rand", "regex", "prop", "stateful"}
 
 // StdSource returns the text of an embedded std module (std/<name>.kern).
 func StdSource(name string) ([]byte, bool) {
@@ -139,7 +139,37 @@ func Resolve(files []*source.File) *Program { return ResolveFor(files, false) }
 // ResolveFor is Resolve for a debug or a release build: the two differ only
 // in the prelude's mode lines (Prelude).
 func ResolveFor(files []*source.File, release bool) *Program {
-	prog := &Program{Modules: map[string]*Module{}, Info: newInfo(), Sources: files}
+	return ResolveWithTokens(files, release, nil)
+}
+
+// ResolveWithTokens reuses discovery's lexical work while keeping the
+// AST and resolution state local to this invocation.
+func ResolveWithTokens(files []*source.File, release bool, tokens parser.TokenCache) *Program {
+	return resolveFiles(files, release, tokens, nil)
+}
+
+// ResolveBody refreshes declarations and resolves only the top-level function
+// whose braces still match span. The caller must establish that everything
+// outside those braces is unchanged from a clean check. A nil function means
+// the caller must fall back. This partial program cannot be lowered.
+func ResolveBody(files []*source.File, tokens parser.TokenCache, file string, span ast.Pos) (*Program, *ast.FuncDecl) {
+	focus := &bodyRequest{file: file, span: span}
+	prog := resolveFiles(files, false, tokens, focus)
+	return prog, focus.fn
+}
+
+type bodyRequest struct {
+	file string
+	span ast.Pos
+	fn   *ast.FuncDecl
+}
+
+func resolveFiles(files []*source.File, release bool, tokens parser.TokenCache, focus *bodyRequest) *Program {
+	sizes := files
+	if focus != nil {
+		sizes = nil // do not reserve expression tables for the whole project
+	}
+	prog := &Program{Modules: map[string]*Module{}, Info: newInfo(sizes), Sources: files}
 	r := &resolver{prog: prog}
 	core := r.loadPrelude(release)
 	prog.Core = core
@@ -152,7 +182,7 @@ func ResolveFor(files []*source.File, release bool) *Program {
 	var order []string
 	byDir := map[string]string{}
 	for _, f := range files {
-		af, ds := parser.Parse(f)
+		af, ds := tokens.Parse(f)
 		prog.Diags = append(prog.Diags, ds...)
 		if af == nil {
 			continue
@@ -241,10 +271,30 @@ func ResolveFor(files []*source.File, release bool) *Program {
 			return prog
 		}
 	}
+	prog.Main = byName[mainName].mod
+	if focus != nil {
+		for _, name := range sorted {
+			m := byName[name].mod
+			for _, f := range m.Files {
+				if f.Name != focus.file {
+					continue
+				}
+				for _, d := range f.Decls {
+					fn, ok := d.(*ast.FuncDecl)
+					if ok && fn.Body != nil && fn.Body.Pos == focus.span && prog.Info.Funcs[fn] != nil {
+						focus.fn = fn
+						r.checkFunc(m, f.Name, prog.Info.Funcs[fn], nil)
+						diag.Sort(prog.Diags)
+						return prog
+					}
+				}
+			}
+		}
+		return prog
+	}
 	for _, name := range sorted {
 		r.checkBodies(byName[name].mod)
 	}
-	prog.Main = byName[mainName].mod
 	diag.Sort(prog.Diags)
 	return prog
 }
@@ -460,6 +510,9 @@ func (r *resolver) loadPrelude(release bool) *Module {
 // collect gathers declarations of a module in two passes: names, then
 // signatures and fields (which may refer to any name).
 func (r *resolver) collect(m *Module) {
+	// These entries participate in unqualified lookup only. A qualified
+	// lookup must also check the declaring module to avoid re-exporting
+	// the prelude through every import.
 	if m != r.core {
 		for name, t := range r.core.Types {
 			m.Types[name] = t
@@ -788,7 +841,7 @@ func (r *resolver) lookupIface(m *Module, file string, t *ast.TypeName) *Interfa
 		mod = im
 	}
 	id, ok := mod.Ifaces[t.Name]
-	if !ok {
+	if !ok || (t.Pkg != "" && id.Module != mod.Name) {
 		if t.Pkg != "" {
 			r.errorf("NAME_UNRESOLVED", file, t.Pos, "unknown interface %s.%s", t.Pkg, t.Name)
 		} else {
@@ -817,7 +870,7 @@ func (r *resolver) lookupCap(m *Module, file string, ref *ast.CapRef) *CapDecl {
 		mod = im
 	}
 	cd, ok := mod.Caps[ref.Name]
-	if !ok {
+	if !ok || (ref.Pkg != "" && cd.Module != mod.Name) {
 		if ref.Pkg != "" {
 			r.errorf("NAME_UNRESOLVED", file, ref.Pos, "unknown capability %s.%s", ref.Pkg, ref.Name)
 		} else {

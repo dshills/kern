@@ -147,7 +147,7 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 		if id, ok := fn.X.(*ast.Ident); ok && sc.lookup(id.Name) == nil {
 			if mod, ok := c.m.Imports[id.Name]; ok {
 				f, ok := mod.Funcs[fn.Name]
-				if !ok {
+				if !ok || f.Module != mod.Name {
 					c.errorf("NAME_UNRESOLVED", fn.Pos, "module %s has no function %s", id.Name, fn.Name)
 					return &Bad{}
 				}
@@ -164,6 +164,8 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 		var td *TypeDecl
 		var recvTypeArgs []Type
 		switch t := vt.(type) {
+		case *Bad:
+			return t
 		case *Named:
 			td = t.Decl
 			recvTypeArgs = t.Args
@@ -736,4 +738,22 @@ func receiverName(f *FuncDecl) string {
 		return f.Receiver.Name
 	}
 	return f.Name
+}
+
+// OutputArgs lists all destinations of a call consumed by ? or match.
+// The success edge initializes every one, including forwarded parameters.
+func (info *Info) OutputArgs(e ast.Expr) []*Symbol {
+	call, ok := unwrapParen(e).(*ast.CallExpr)
+	if !ok {
+		return nil
+	}
+	var outputs []*Symbol
+	for _, arg := range call.Args {
+		if id, ok := arg.X.(*ast.Ident); ok && arg.Out {
+			if sym := info.Idents[id]; sym != nil {
+				outputs = append(outputs, sym)
+			}
+		}
+	}
+	return outputs
 }

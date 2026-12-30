@@ -28,8 +28,9 @@ type Expect struct {
 
 // PropSpec configures a property test declared with `//! prop: ...`.
 type PropSpec struct {
-	Cases int    `json:"cases"`
-	Seed  uint64 `json:"seed"`
+	ranges []string
+	Cases  int    `json:"cases"`
+	Seed   uint64 `json:"seed"`
 }
 
 // DetSchedSpec configures deterministic concurrency scheduling declared with
@@ -46,6 +47,7 @@ type Test struct {
 	File     string    // the test file's display name
 	Span     diag.Span // the declaration's span in File
 	Expect   Expect
+	inputs   []scalar
 	Prop     *PropSpec
 	DetSched *DetSchedSpec
 	// Setup and Teardown are the functions named setup and teardown that
@@ -139,11 +141,26 @@ func FindFiles(files []*ast.File, srcs []*source.File) ([]Test, []diag.Diagnosti
 				continue
 			}
 			ds = append(ds, dds...)
-			if why := badSignature(fd); why != "" {
-				ds = append(ds, diag.New("TEST_SIGNATURE", f.Name, span, "test function %s %s; a test function takes no parameters, has no type parameters and no results, and has a body", fd.Name, why))
+			var inputs []scalar
+			if propSpec != nil && len(fd.Params) > 0 {
+				var reason string
+				inputs, reason = propertyInputs(fd)
+				if reason != "" {
+					ds = append(ds, diag.New("TEST_SIGNATURE", f.Name, span, "%s", reason))
+					continue
+				}
+			}
+			if propSpec != nil {
+				if err := applyRanges(inputs, propSpec.ranges); err != nil {
+					ds = append(ds, diag.New("TEST_DIRECTIVE", f.Name, span, "%s", err))
+					continue
+				}
+			}
+			if why := testSignature(fd, propSpec != nil); why != "" {
+				ds = append(ds, diag.New("TEST_SIGNATURE", f.Name, span, "test function %s %s; only //! prop: tests accept parameters, and tests require a body, no type parameters and no results", fd.Name, why))
 				continue
 			}
-			tests = append(tests, Test{Name: f.Module + "." + fd.Name, Decl: fd, File: f.Name, Span: span, Expect: exp, Prop: propSpec, DetSched: detSpec})
+			tests = append(tests, Test{inputs: inputs, Name: f.Module + "." + fd.Name, Decl: fd, File: f.Name, Span: span, Expect: exp, Prop: propSpec, DetSched: detSpec})
 		}
 		for i := first; i < len(tests); i++ {
 			tests[i].Setup, tests[i].Teardown = hooks[0], hooks[1]
@@ -153,7 +170,8 @@ func FindFiles(files []*ast.File, srcs []*source.File) ([]Test, []diag.Diagnosti
 	return tests, ds
 }
 
-func badSignature(fd *ast.FuncDecl) string {
+func badSignature(fd *ast.FuncDecl) string { return testSignature(fd, false) }
+func testSignature(fd *ast.FuncDecl, property bool) string {
 	switch {
 	case fd.Extern != "":
 		return "is extern"
@@ -161,7 +179,9 @@ func badSignature(fd *ast.FuncDecl) string {
 		return "has no body"
 	case len(fd.TypeParams) > 0:
 		return "has type parameters"
-	case len(fd.Params) > 0:
+	case len(fd.Needs) > 0:
+		return "requires capabilities the runner cannot supply"
+	case !property && len(fd.Params) > 0:
 		return "has parameters"
 	case len(fd.Ret) > 0:
 		return "has results"
@@ -255,6 +275,9 @@ func directive(file string, src []byte, at int) (Expect, *PropSpec, *DetSchedSpe
 			detSpec = d
 		}
 	}
+	if propSpec != nil && detSpec != nil {
+		ds = append(ds, diag.New("TEST_DIRECTIVE", file, detSpans[0], "a test cannot combine prop and det_sched directives"))
+	}
 	return exp, propSpec, detSpec, allSpans, ds
 }
 
@@ -279,7 +302,11 @@ func parseProp(text string) (*PropSpec, string) {
 			}
 			spec.Seed = n
 		default:
-			return nil, "unknown option " + k + " (expected cases or seed)"
+			if strings.HasPrefix(k, "range.") {
+				spec.ranges = append(spec.ranges, strings.TrimPrefix(f, "range."))
+				continue
+			}
+			return nil, "unknown option " + k + " (expected cases, seed or range.NAME)"
 		}
 	}
 	return spec, ""
