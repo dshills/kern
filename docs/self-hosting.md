@@ -138,6 +138,20 @@ runtime on every build so edits to included headers take effect. Set
 `KERN_NO_RUNTIME_CACHE=1` to disable only the C cache. For continuous
 edits, `kern dev` also keeps the working executable in memory.
 
+**Build for another machine.** Use `--target` to override the `target` in
+`kern.mod`. For example, with a Clang toolchain set up for Linux ARM64,
+build a program to copy to that machine.
+
+```sh
+"$compiler" build --target=aarch64-unknown-linux-gnu -o dist/bootstrap/sum-linux-arm64 examples/selfhost_ir/main.kern
+```
+
+Clang needs the destination's headers, libraries and linker. To generate
+LLVM without linking, use `emit-llvm --target=aarch64-unknown-linux-gnu`.
+The [hosted targets](../selfhost/PLAN.md#hosted-build-targets) cover
+x86-64 and ARM64 on Linux and macOS. Use the host target for `run`,
+`test` and `dev`.
+
 **Watch a generic turn into concrete code.** The
 [buffer example](../examples/selfhost_slices/main.kern) borrows a mutable
 slice from two different types of buffer.

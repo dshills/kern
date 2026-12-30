@@ -86,6 +86,10 @@ func object_job(cfg: view[Driver], release: bool, dir: view[]u8, language: view[
     // The driver and cc1 binary can differ on machines with toolchain shims.
     driver := clang_path()
     if !stamp_tool(driver.as_view(), key) { return str.String.new() }
+    if cfg.target.len() != 0usize {
+        key.push_str(cfg.target.as_view())
+        key.push(0u8)
+    }
     if release { key.push(1u8) } else { key.push(0u8) }
     if cfg.hooks { key.push(1u8) } else { key.push(0u8) }
     cc := native_command(cfg, release)

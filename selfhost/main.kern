@@ -62,14 +62,14 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("With --stdio send one command per line (check, test, capture, run, build).\n")
         message.push_str("Each reply is JSON. Set -o PATH for build. Close stdin to finish.\n")
     } else if str.equal(cmd, "test") {
-        message.push_str(" [--human | --json] [--opt=debug|release] [FILE...]\n")
+        message.push_str(" [--human | --json] [--opt=debug|release] [--target=TRIPLE] [--env=hosted] [FILE...]\n")
         message.push_str("  --run=REGEXP   Filter test names\n  --jobs=N       Limit parallel tests\n  --timeout=N    Set the per-test timeout in seconds\n")
         message.push_str("  --fuzz         Guide property inputs with native edge coverage in one build mode\n")
         message.push_str("  --seed=N       Choose a property seed\n  --cases=N      Set trials per property\n  --replay=TAPE  Run one recorded case instead of generating trials\n  --capture      Save minimized failures in kern.regressions/\n")
     } else if str.equal(cmd, "build") || str.equal(cmd, "run") {
         build := str.equal(cmd, "build")
         if build { message.push_str(" [-o PATH] [--cache=DIR] [--emit-llvm=FILE] [--tests]") }
-        message.push_str(" [--opt=debug|release] [FILE...]")
+        message.push_str(" [--opt=debug|release] [--target=TRIPLE] [--env=hosted] [FILE...]")
         if !build { message.push_str(" [-- ARGS...]") }
         message.push_str("\nUse --c-source=FILE.c to link C code, --stack-bytes=N for stack size,\n")
         message.push_str("and --trim-paths to remove the project path from trap records.\n")
@@ -83,13 +83,13 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     } else if str.equal(cmd, "explain-ownership") {
         message.push_str(" [--line=N] [FILE...]\n")
     } else if str.equal(cmd, "show-reach") {
-        message.push_str(" --root=NAME... [--opt=debug|release] [FILE...]\n")
+        message.push_str(" --root=NAME... [--opt=debug|release] [--target=TRIPLE] [--env=hosted] [FILE...]\n")
     } else if str.equal(cmd, "gate") {
         message.push_str(" [--baseline=PATH] [--update [--root=NAME...] [--opt=debug|release]] [FILE...]\n")
     } else if str.equal(cmd, "emit-ir") {
         message.push_str(" [--json] [FILE...]\n")
     } else if str.equal(cmd, "emit-llvm") || str.equal(cmd, "emit-tests") {
-        message.push_str(" [--release] [--trim-paths] [--stack-bytes=N] [--std DIR] [FILE...]\n")
+        message.push_str(" [--target=TRIPLE] [--release] [--trim-paths] [--stack-bytes=N] [--std DIR] [FILE...]\n")
     } else if str.equal(cmd, "lex") {
         message.push_str(" FILE\n")
     } else if str.equal(cmd, "parse") {

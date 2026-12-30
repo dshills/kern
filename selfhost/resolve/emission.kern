@@ -12,8 +12,6 @@ func hosted_triple(triple: view[]u8) -> bool {
 // diagnostics can never precede the JSON or contaminate assembly text.
 func assembly(cfg: view[Driver], llvm: view[]u8, release: bool) -> Result[i32, io.IoErr] {
     cc := native_command(cfg, release)
-    cc.arg("-target")
-    cc.arg(cfg.target.as_view())
     cc.arg("-S")
     cc.arg("-x")
     cc.arg("ir")

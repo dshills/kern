@@ -468,7 +468,12 @@ impl Program {
         o.push_str("]\n")
     }
 
-    func llvm_part(view self, o: edit[str.String], stack_bytes: u64, trim_prefix: view[]u8, extend_c: bool, part: Partition) {
+    func llvm_part(view self, o: edit[str.String], stack_bytes: u64, trim_prefix: view[]u8, extend_c: bool, target: view[]u8, part: Partition) {
+        if len(target) != 0usize {
+            o.push_str("target triple = \"")
+            o.push_str(target)
+            o.push_str("\"\n")
+        }
         if self.edge_count != 0usize {
             o.push_str("declare void @kern_test_edge(i64)\n")
             if part.index == 0usize {

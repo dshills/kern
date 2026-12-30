@@ -19,6 +19,10 @@ const GATE: usize = 14usize
 const CHECK_POLICY: usize = 15usize
 
 impl Driver {
+    func codegen(view self) -> bool {
+        return self.emit == EMIT_LLVM || self.emit == EMIT_TESTS || self.emit == EMIT_ASM
+    }
+
     // Project queries do not link. Gate takes its input only from flags and files.
     func query(view self) -> bool {
         return !self.dev && (self.check || inspection(self.emit) || self.emit == EMIT_IR || self.emit == EMIT_ASM)
@@ -99,7 +103,7 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     }
     if manifest_found {
         data := io.read_file(m.as_view())?
-        valid := parse_manifest(data.as_view(), root.as_view(), entries, defaults, cfg.native, cfg.query())
+        valid := parse_manifest(data.as_view(), root.as_view(), entries, defaults, cfg.native, cfg.query() || cfg.codegen())
         if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
             return problem(cfg, "kern.mod", "PROJECT_INVALID", "invalid or unsupported manifest or missing entry", 1i32)
         }
@@ -118,10 +122,16 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
         return problem(cfg, "", "CLI_INVALID_FLAGS", "output paths must be distinct from each other and kern.mod", 2i32)
     }
     if cfg.target.len() == 0usize { cfg.target = replace(defaults.target, str.String.new()) }
-    if cfg.emit == EMIT_ASM || cfg.emit == EMIT_IR {
+    if cfg.codegen() || cfg.emit == EMIT_IR {
         if cfg.emit == EMIT_ASM && cfg.target.len() == 0usize { cfg.target = host_target()? }
         if cfg.target.len() != 0usize && !hosted_triple(cfg.target.as_view()) {
             return problem(cfg, "", "CLI_INVALID_FLAGS", "emission requires a supported 64-bit Linux or macOS target", 2i32)
+        }
+    }
+    if (cfg.run || cfg.test) && cfg.target.len() != 0usize {
+        host := host_target()?
+        if !cfg.target.equals(host.as_view()) {
+            return problem(cfg, "", "CLI_INVALID_FLAGS", "run and test require the host target", 2i32)
         }
     }
     if (cfg.check || cfg.emit == GATE) && (str.starts_with(cfg.target.as_view(), "wasm32") || str.starts_with(cfg.target.as_view(), "wasm64")) {
@@ -151,7 +161,7 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     g := new_graph()
     for name in cfg.reach_roots.as_view() { g.reach_roots.push(str.String.from(name.as_view())) }
     if emit == EMIT_IR && cfg.machine { emit = EMIT_IR_JSON }
-    if emit == EMIT_ASM { g.assembly_target = str.String.from(cfg.target.as_view()) }
+    if cfg.codegen() { g.codegen_target = str.String.from(cfg.target.as_view()) }
     // Ownership queries describe the original declarations before inlining.
     g.release = release && emit != EXPLAIN_OWNERSHIP
     g.supervised = cfg.test

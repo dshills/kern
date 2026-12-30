@@ -34,8 +34,8 @@ printf 'module demo\nfunc f() {}\n' | dist/bootstrap/kern-front parse --spans -
 | `resolve [--release] [--bindings] [--std DIR] [FILE...]` | Load a project and print each file and module ID, followed by declaration and binding counts. |
 | `types [--release] [--show-types] [--std DIR] [FILE...]` | Resolve the project and run the experimental type and ownership checks. Optional output includes source ranges, inferred types and deferred expressions. |
 | `emit-ir [--release] [--stack-bytes=N] [--std DIR] [FILE...]` | Print the validated typed IR with source byte ranges. |
-| `emit-llvm [--release] [--stack-bytes=N] [--std DIR] [FILE...]` | Render that IR as LLVM text for the hosted runtime. |
-| `emit-tests [--release] [--stack-bytes=N] [--std DIR] [FILE...]` | Discover test files in reachable project modules and emit a native test driver as LLVM text. |
+| `emit-llvm [--target=TRIPLE] [--release] [--stack-bytes=N] [--std DIR] [FILE...]` | Render that IR as LLVM text for the hosted runtime. |
+| `emit-tests [--target=TRIPLE] [--release] [--stack-bytes=N] [--std DIR] [FILE...]` | Discover test files in reachable project modules and emit a native test driver as LLVM text. |
 
 The single-file commands and `syntax` accept `-` for stdin. Use `--bodyless`
 for standalone standard library sources. Offsets count bytes from zero and
@@ -57,7 +57,7 @@ The tool search considers executable files in absolute PATH directories.
 With both Clang and wasm-ld present, a three-second Clang probe checks for
 wasm32 and wasm64. A missing requested toolchain gives exit status 2 and
 the full report. These fields describe external tools. The native compiler
-itself only links hosted programs on its own platform.
+itself builds hosted Linux and macOS programs with Clang.
 
 After bootstrap, `dist/bootstrap/kern-self` can format, preview edits, check, inspect,
 build, run and test a project directly. The [driver](resolve/driver.kern) runs the compiler
@@ -96,11 +96,11 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `show-bounds-checks [FILE...]` | Locate bounds, overflow, generation and disjointness checks. Explain proofs and remaining bounds checks. |
 | `emit-ir --json [FILE...]` | Return validated semantic IR in `result.ir`. Plain `emit-ir` retains the bootstrap text format and requires a main function. |
 | `emit-asm [--target=TRIPLE] [--human] [FILE...]` | Return `result.target` and `result.asm`. Use `--human` for assembly text suitable for Clang. |
-| `build [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
-| `run [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
-| `test [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
+| `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
+| `run [--target=TRIPLE] [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
+| `test [--target=TRIPLE] [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
 
-The hosted commands read `entry`, `output`, `opt`, `stack_bytes`, `caps` and
+The hosted commands read `entry`, `output`, `opt`, `stack_bytes`, `target`, `caps` and
 `env` (hosted only) from `kern.mod`. An empty manifest marks the project
 root. If a field occurs more than once, only its last value counts.
 An optional `schema_version` must be supported and does not set the
@@ -112,6 +112,35 @@ commands that link accept `--stack-bytes=N`, repeated `--c-source=FILE.c`
 and debug-only `--test-hooks`. A source or link error leaves an existing
 binary in place. The compiler renames a completed file into place and
 stages a sibling copy if the temporary directory is on a different mount.
+
+### Hosted build targets
+
+`build`, `emit-llvm` and `emit-tests` accept the same four
+[hosted triples as assembly](#inspecting-generated-code). A command-line
+`--target=TRIPLE` overrides the manifest. With neither setting, the driver
+keeps the host defaults. The only supported environment is `hosted`.
+
+An explicit target selects the C calling convention and appears in each
+LLVM module, including cached units. The driver also passes it to Clang
+when probing the compiler, preprocessing the runtime, compiling objects
+and linking. A cross-build needs headers, libraries and a linker for the
+destination. Use `build --tests` to create a runner without executing it.
+`run` and `test` require the host target. A `dev` session reads the target
+from the manifest and rejects a foreign target until the manifest changes.
+
+To compare compiler output across hosts, run the following from the same
+source revision on both machines and compare the resulting files.
+
+```sh
+dist/bootstrap/kern-self emit-llvm --release --trim-paths --std "$PWD/std" \
+    --target=x86_64-unknown-linux-gnu selfhost/main.kern > dist/bootstrap/program.ll
+```
+
+Repeat with `aarch64-apple-macosx` for Apple Silicon. Each destination can
+link the other host's LLVM with its local runtime and rebuild the compiler.
+For a binary comparison, use the same names as the rebuild script. Linux
+records `program.ll` in the symbol table and macOS uses the output name
+`program` in the linker signature.
 
 ### Native editor support
 

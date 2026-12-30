@@ -114,9 +114,13 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     cfg.flag_error = str.String.from("--line must be a positive integer")
                     return false
                 }
-            } else if cfg.query() && str.starts_with(arg, "--target=") {
+            } else if (cfg.query() || cfg.codegen()) && str.starts_with(arg, "--target=") {
+                if len(arg) == 9usize {
+                    cfg.flag_error = str.String.from("--target requires a value")
+                    return false
+                }
                 cfg.target = str.String.from(arg[9usize:])
-            } else if (cfg.test && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.query()) && str.equal(arg, "--env=hosted")) {
+            } else if (cfg.test && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.query() || cfg.codegen()) && str.equal(arg, "--env=hosted")) {
                 // The bootstrap compiler has only the hosted native engine.
             } else if cfg.test && str.equal(arg, "--fuzz") {
                 cfg.guided = true
@@ -179,7 +183,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     Some(bytes) => { if !valid_stack(bytes) { return false }; cfg.stack = bytes }
                     None => return false
                 }
-            } else if !cfg.dev && (cfg.emit == EMIT_LLVM || cfg.emit == EMIT_TESTS || cfg.emit == EMIT_ASM) && str.equal(arg, "--trim-paths") {
+            } else if !cfg.dev && cfg.codegen() && str.equal(arg, "--trim-paths") {
                 // Keep this separate from diagnostic paths, which depend
                 // on whether the caller named the first file absolutely.
                 cfg.trim_prefix = str.String.from(cwd)
@@ -403,6 +407,10 @@ func finish_copy(file: own io.File, data: view[]u8, mode: u32, temp: view[]u8, d
 
 func native_command(cfg: view[Driver], release: bool) -> process.Command {
     cc := process.Command.new("clang")
+    if cfg.target.len() != 0usize {
+        cc.arg("-target")
+        cc.arg(cfg.target.as_view())
+    }
     cc.arg("-Wno-override-module")
     cc.arg("-fno-omit-frame-pointer")
     if release { cc.arg("-O2") } else { cc.arg("-O0") }

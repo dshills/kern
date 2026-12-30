@@ -14,11 +14,11 @@ impl Partition {
 }
 
 impl Program {
-    func llvm(view self, o: edit[str.String], stack_bytes: u64, trim_prefix: view[]u8, extend_c: bool) {
-        self.llvm_part(o, stack_bytes, trim_prefix, extend_c, Partition { index: 0usize, count: 1usize })
+    func llvm(view self, o: edit[str.String], stack_bytes: u64, trim_prefix: view[]u8, extend_c: bool, target: view[]u8) {
+        self.llvm_part(o, stack_bytes, trim_prefix, extend_c, target, Partition { index: 0usize, count: 1usize })
     }
 
-    func object_units(view self, units: edit[Vec[str.String]], stack_bytes: u64, trim_prefix: view[]u8, extend_c: bool) {
+    func object_units(view self, units: edit[Vec[str.String]], stack_bytes: u64, trim_prefix: view[]u8, extend_c: bool, target: view[]u8) {
         // A separate object has a fixed clang startup cost. Bound both
         // the number of processes and duplicated declarations and glue.
         count := 1usize
@@ -27,7 +27,7 @@ impl Program {
         if self.Funcs.len() >= 512usize { count = 8usize }
         for i in 0usize..count {
             text := str.String.new()
-            self.llvm_part(text, stack_bytes, trim_prefix, extend_c, Partition { index: i, count: count })
+            self.llvm_part(text, stack_bytes, trim_prefix, extend_c, target, Partition { index: i, count: count })
             units.push(text)
         }
     }

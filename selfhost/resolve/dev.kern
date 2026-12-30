@@ -31,6 +31,8 @@ func new_dev(opt: usize) -> DevSession {
 }
 
 func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
+    // One lazy host lookup shared by the application and test snapshots.
+    host := str.String.new()
     session := new_dev(cfg.opt)
     if cfg.stdio {
         app := new_dev(cfg.opt)
@@ -43,7 +45,7 @@ func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
             code := 0i32
             if command.equals("check") || command.equals("test") {
                 session.failed.clear()
-                code = session.cycle(cfg, cwd, command.as_view(), false)?
+                code = session.cycle(cfg, host, cwd, command.as_view(), false)?
             } else if command.equals("capture") {
                 code = session.save_failures(cfg)?
             } else if command.equals("run") || command.equals("build") || str.starts_with(command.as_view(), "run ") {
@@ -56,7 +58,7 @@ func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
                 } else {
                     session.failed.clear()
                     app.seq = session.seq
-                    if command.equals("build") { code = app.cycle(cfg, cwd, "build", false)? } else { code = app.cycle(cfg, cwd, "run", false)? }
+                    if command.equals("build") { code = app.cycle(cfg, host, cwd, "build", false)? } else { code = app.cycle(cfg, host, cwd, "run", false)? }
                     session.seq = app.seq
                 }
             } else {
@@ -70,11 +72,11 @@ func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
     cmd := str.String.from("test")
     if cfg.check { cmd = str.String.from("check") }
     if cfg.build { cmd = str.String.from("build") }
-    if cfg.once { return session.cycle(cfg, cwd, cmd.as_view(), false) }
+    if cfg.once { return session.cycle(cfg, host, cwd, cmd.as_view(), false) }
     with signals := signal.catch(signal.Signal.Interrupt) {
         signals.add(signal.Signal.Terminate)
         while true {
-            code := session.cycle(cfg, cwd, cmd.as_view(), true)?
+            code := session.cycle(cfg, host, cwd, cmd.as_view(), true)?
             if code == 3i32 { return Ok(code) }
             delay := 0u64
             if code == -1i32 { delay = 25u64 }
@@ -91,7 +93,8 @@ func dev_part(key: edit[str.String], bytes: view[]u8) {
 }
 
 impl DevCycle {
-    func read_project(edit self, cfg: edit[Driver], opt: usize) {
+    func read_project(edit self, cfg: edit[Driver], host: edit[str.String], opt: usize) {
+        cfg.target.clear()
         entries := Vec[str.String].new()
         defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
         m := io.join(self.root.as_view(), "kern.mod")
@@ -100,13 +103,30 @@ impl DevCycle {
             match io.read_file(m.as_view()) {
                 Ok(data) => {
                     self.manifest_data = str.String.from(data.as_view())
-                    valid = parse_manifest(data.as_view(), self.root.as_view(), entries, defaults, true, false)
+                    valid = parse_manifest(data.as_view(), self.root.as_view(), entries, defaults, true, true)
                 }
                 Err(e) => {}
             }
             if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
                 self.errors.add("kern.mod", 0usize, 0usize, "PROJECT_INVALID", "invalid manifest or missing entry")
                 return
+            }
+            if defaults.target.len() != 0usize {
+                if host.len() == 0usize {
+                    match host_target() {
+                        Ok(triple) => host.push_str(triple.as_view())
+                        Err(e) => {
+                            self.errors.add("kern.mod", 0usize, 0usize, "BUILD_IO", "cannot determine host target")
+                            return
+                        }
+                    }
+                }
+                if !host.equals(defaults.target.as_view()) {
+                    self.errors.add("kern.mod", 0usize, 0usize, "PROJECT_INVALID", "dev requires the target to match the host")
+                    return
+                }
+                cfg.target.push_str(host.as_view())
+                self.graph.codegen_target = replace(defaults.target, str.String.new())
             }
         } else if cfg.files.len() == 0usize {
             self.errors.add("", 0usize, 0usize, "PROJECT_NOT_FOUND", "no kern.mod or named files")
@@ -174,7 +194,7 @@ impl DevCycle {
 }
 
 impl DevSession {
-    func cycle(edit self, cfg: edit[Driver], cwd: view[]u8, action: view[]u8, watch: bool) -> Result[i32, io.IoErr] {
+    func cycle(edit self, cfg: edit[Driver], host: edit[str.String], cwd: view[]u8, action: view[]u8, watch: bool) -> Result[i32, io.IoErr] {
         started := time.now()
         first := str.String.new()
         if cfg.files.len() != 0usize { first.push_str(cfg.files.get(0usize).as_view()) }
@@ -185,7 +205,7 @@ impl DevSession {
             graph: g, manifest_data: str.String.new(), errors: new_diagnostics(), names: Vec[str.String].new(),
             next: new_baseline(), mode: str.String.new(), initializers: Vec[str.String].new(),
             modules: 0usize, rechecked: Vec[str.String].new(), extra: str.String.new(), status: 0i32, cached: false }
-        c.read_project(cfg, self.opt)
+        c.read_project(cfg, host, self.opt)
         if watch {
             key := c.key()
             if !c.action.equals("check") {

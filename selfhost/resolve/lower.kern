@@ -211,8 +211,8 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
     extend_c := false
     for fn in program.Funcs.as_view() {
         if fn.CName.len() == 0usize { continue }
-        if g.assembly_target.len() != 0usize {
-            extend_c = !g.assembly_target.equals("aarch64-unknown-linux-gnu")
+        if g.codegen_target.len() != 0usize {
+            extend_c = !g.codegen_target.equals("aarch64-unknown-linux-gnu")
             break
         }
         match host_target() {
@@ -225,8 +225,8 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
         break
     }
     if split {
-        program.object_units(units, g.stack_bytes, g.trim_prefix.as_view(), extend_c)
-    } else { program.llvm(text, g.stack_bytes, g.trim_prefix.as_view(), extend_c) }
+        program.object_units(units, g.stack_bytes, g.trim_prefix.as_view(), extend_c, g.codegen_target.as_view())
+    } else { program.llvm(text, g.stack_bytes, g.trim_prefix.as_view(), extend_c, g.codegen_target.as_view()) }
 }
 
 // Only a reachable break can leave an unconditional loop. Allocate
