@@ -1,21 +1,78 @@
-# Documentation Index
+# Kern documentation
 
-Specification documents, [`ownership.md`](ownership.md), and the architecture
-decision records (`decisions/ADR-*.md`) are the normative authority for kern.
-Where code disagrees with them, the code is wrong.
+Kern is a human-readable systems language designed for fast iteration
+with AI coding agents. Start with a running program, then ask the
+compiler for the evidence you need to review a change.
+
+| I want to… | Start here | Next step |
+| --- | --- | --- |
+| Write my first program | [Build the CLI, write a test and follow a destructor](getting-started.md) | [Example catalog](../examples/README.md) |
+| Give an agent useful feedback | [Run a failing edit and repair it](ai-coding.md) | [Request schema](../tools/agent-api/schema.md) and [JSON Schema](../tools/agent-api/schema.json) |
+| Iterate on a project | [Test on save or over stdin](dev.md) | [Editor setup](editors.md) |
+| Review a performance change | [Catch a new allocation site](../examples/gate/README.md) | [Cost gates](cost-gate.md) and [bounds proofs](bounds-checks.md) |
+| Put Kern in a browser | [Build an interactive sculpture](../examples/web-graphics/README.md) | [Call a Wasm library from JavaScript](../examples/wasm64/README.md) |
+| Work on the compiler | [Build Kern with Kern](self-hosting.md) | [Implementation status and verification](../selfhost/PLAN.md) |
+
+## Writing and testing Kern
+
+- **Values and access.** [Ownership](ownership.md) covers moves, temporary access,
+  destruction and initialization. [Capabilities](capabilities.md) covers
+  `needs`, `provide` and per-module restrictions in `kern.mod`.
+- **Libraries.** Browse the [prelude and modules](stdlib.md), the
+  [regular expression reference](regex.md) or the [library source](../std/).
+- **Testing.** Start with [unit and trap tests](../examples/testing/stack/stack_test.kern).
+  Add [properties](dev.md#property-tests), [custom generators](generators.md)
+  or [stateful models](stateful-testing.md). Try [coverage guidance](dev.md#coverage-guided-testing)
+  and [replay a saved failure](dev.md#keeping-a-regression).
+- **Automation.** Read the [agent guide](ai-coding.md), the
+  [development session protocol](dev.md#editor-and-agent-requests) and
+  the [one-shot API](../tools/agent-api/schema.md). Use `kern version` for schema discovery.
+
+## Targets and tools
+
+| Environment | Implementation and contract | Evidence |
+| --- | --- | --- |
+| Interpreter | [Go interpreter](../compiler/interp/) and [development driver](dev.md) | [Edit and test latency](reports/dev.md) |
+| Linux and macOS | [Runtime and ABI](runtime.md), [LLVM backend](../compiler/backend/llvm/) | [Code generation and linking](reports/llvm-codegen.md) |
+| Bare metal | [Board porting guide](freestanding-porting.md) | [Available library calls](reports/freestanding-availability.md) |
+| WebAssembly | [Library ABI](../specs/wasm64/SPEC.md) and [browser targets](../specs/web-graphics/SPEC.md#2-webassembly-library-targets) | [Memory64 qualification](reports/wasm64.md) |
+| Interactive graphics | [Scene writer](../std/scene.kern) and [wire protocol](../specs/web-graphics/PROTOCOL.md) | [Desktop tests and open device checks](reports/web-graphics.md) |
+
+For work at a trusted boundary, read the [unsafe audit](unsafe-audit.md)
+and [security review](security-review.md). For distribution, see the
+[release checklist](releasing.md), [native development kit](../selfhost/PACKAGE.md)
+and [changelog](../CHANGELOG.md).
+
+## Experiments and measurements
+
+- [What helped coding agents?](reports/agent-four-arms.md) compares semantic
+  queries, text diagnostics and written proof rules. The [original task results](../bench/agent/REPORT.md)
+  use the [revised scoring rule](reports/agent-metric-revision.md).
+- [How quickly does an edit get a result?](reports/dev.md) separates checks,
+  interpreter tests, native object reuse and linking.
+- [How fast are the compiled programs?](reports/m1-pro-2026-12-29/README.md)
+  covers the M1 Pro comparison and follow-ups. See also the
+  [M4 Pro study](reports/quiet-host-2026-10-31.md), [execution report](../bench/REPORT.md)
+  and [compile stress report](../bench/COMPILE_SPEED.md).
+- To reproduce a benchmark, start with the [workloads](workloads/),
+  [protocol](../bench/PROTOCOL.md) and [toolchain versions](../bench/toolchain.lock).
+  [Rattle](../bench/rattle/README.md) has additional platform requirements.
+- Browse the [design research](research-report.md), [references](references.md),
+  [engineering reports](reports/) and [feature plans](../specs/).
+  Reports record the revisions and machines tested. Plans include work in progress.
 
 ## Authoritative specification and language reference
 
-- [`specs/initial/AI_Native_Systems_Language_SPEC.md`](../specs/initial/AI_Native_Systems_Language_SPEC.md) — v1.0 candidate language specification
-- [`spec/grammar.ebnf`](../spec/grammar.ebnf) — formal grammar
-- [`spec/types.md`](../spec/types.md) — type system and layouts
-- [`spec/memory-model.md`](../spec/memory-model.md) — concurrency and atomic memory model
-- [`spec/format.md`](../spec/format.md) — canonical formatter specification
-- [`spec/rules.md`](../spec/rules.md) & [`spec/rules.lock`](../spec/rules.lock) — rule catalog and frozen diagnostic-code lockfile
-- [`ownership.md`](ownership.md) — normative restatement of ownership and access rules, one rule per diagnostic code
-- [WebAssembly Memory64 libraries](../specs/wasm64/SPEC.md) — target selection, eligibility, ABI v1, stack checks, host obligations and diagnostics
+The specifications, [ownership reference](ownership.md) and architecture
+decisions define Kern's rules. An implementation disagreement is a bug.
+The language specification takes precedence over the ownership restatement.
 
-### Architecture Decision Records
+- [Language design and semantics](../specs/initial/AI_Native_Systems_Language_SPEC.md)
+- [Grammar](../spec/grammar.ebnf), [types and layout](../spec/types.md),
+  [memory model](../spec/memory-model.md) and [canonical formatting](../spec/format.md)
+- [Diagnostic catalog](../spec/rules.md) and [frozen code-to-rule mapping](../spec/rules.lock)
+
+## Architecture decision records
 
 | ADR | Decision |
 |---|---|
@@ -31,47 +88,9 @@ Where code disagrees with them, the code is wrong.
 | [ADR-010](decisions/ADR-010-function-pointers-and-closures.md) | Function pointers and non-escaping closures; no escaping closures |
 | [ADR-011](decisions/ADR-011-freestanding-runtime-facilities.md) | Mandatory freestanding runtime facilities |
 | [ADR-012](decisions/ADR-012-trap-handler-obligation.md) | Trap handler as a documented trusted-boundary obligation |
-| [ADR-013](decisions/ADR-013-self-hosting.md) | [Self-hosting bootstrap](../selfhost/PLAN.md) underway, Go remains the reference compiler |
+| [ADR-013](decisions/ADR-013-self-hosting.md) | [Self-hosting](self-hosting.md) and the role of the Go reference compiler |
 | [ADR-014](decisions/ADR-014-release-handle-width.md) | Release handles keep their generation (`PoolId` is 8 bytes) |
 | [ADR-015](decisions/ADR-015-freestanding-trap-containment.md) | Containing a trap to one task in freestanding mode |
 | [ADR-016](decisions/ADR-016-two-phase-edit-arguments.md) | Two-phase `edit` arguments |
 | [ADR-017](decisions/ADR-017-runtime-architecture.md) | Runtime architecture |
-| [ADR-018](decisions/ADR-018-wasm64.md) | WebAssembly Memory64 libraries and trap termination |
-
-## Guides and technical references
-
-- [`stdlib.md`](stdlib.md) — standard library overview (prelude and all 13 modules)
-- [`capabilities.md`](capabilities.md) — compile-time capability injection (`needs`/`provide`) and `kern.mod` per-module capability restrictions (`caps`)
-- [`regex.md`](regex.md) — `std/regex` syntax, semantics, and guarantees
-- [`runtime.md`](runtime.md) — hosted and freestanding runtime reference, ABI entry tables and the [Wasm64 host contract](runtime.md#14-wasm64-libraries)
-- [Wasm64 packet parser](../examples/wasm64/README.md) — build a library and call it from a JavaScript host
-- [`freestanding-porting.md`](freestanding-porting.md) — porting the freestanding runtime to a target board
-- [`bounds-checks.md`](bounds-checks.md) — bounds-check proof rules and how to write provably check-free indexing
-- [`cost-gate.md`](cost-gate.md) — `show-reach` and `kern gate` cost budgets
-- [`editors.md`](editors.md) — LSP setup for Neovim, Helix, and Emacs
-- [`generators.md`](generators.md) — constrained vectors, optional values and Unicode records
-- [`stateful-testing.md`](stateful-testing.md) — operation sequences and reference models
-- [Coverage-guided testing](dev.md#coverage-guided-testing) — fuzzing, regression capture and replay
-- [`dev.md`](dev.md) — incremental checks, testing on save, [property tests](dev.md#property-tests), native rebuilds and the agent protocol
-- [`unsafe-audit.md`](unsafe-audit.md) — inventory and invariants of every `unsafe` block in the standard library
-- [`security-review.md`](security-review.md) — compiler and runtime security review
-- [`releasing.md`](releasing.md) — release checklist and packaging process
-- [`tools/agent-api/schema.md`](../tools/agent-api/schema.md) — machine API JSON request/response contract
-- [`examples/README.md`](../examples/README.md) — catalog of example programs
-
-## Research, workloads, and benchmarks
-
-- [`research-report.md`](research-report.md) — design research report
-- [`references.md`](references.md) — bibliography checked by `tests/citations_test.go`
-- [`workloads/`](workloads/) — specifications for the thirteen benchmark workloads
-- [`bench/PROTOCOL.md`](../bench/PROTOCOL.md) & [`bench/REPORT.md`](../bench/REPORT.md) — execution benchmark methodology and latest 7-language run (C, C++20, Rust, Go, kern, Blood, Rattle)
-- [`bench/COMPILE_SPEED.md`](../bench/COMPILE_SPEED.md) — synthetic compile-speed stress benchmark (`bench/compile_stress`) across check, debug, and release builds
-- [`reports/dev.md`](reports/dev.md) — incremental checks, interpreter tests and native rebuilds after real edits
-- [`bench/rattle/README.md`](../bench/rattle/README.md) — running the Rattle benchmark rows on `linux/amd64`
-
-## Historical engineering records
-
-- [Wasm64 qualification](reports/wasm64.md) — toolchains, engines, test coverage and limitations
-- [`reports/`](reports/) — engineering reports per implementation phase and feature (including [`reports/freestanding-availability.md`](reports/freestanding-availability.md), [`reports/runtime-summary.md`](reports/runtime-summary.md), and [`reports/perf-review.md`](reports/perf-review.md))
-- [`specs/`](../specs/) — per-feature design specifications and implementation plans
-- [`CHANGELOG.md`](../CHANGELOG.md) — release notes and historical changes
+| [ADR-018](decisions/ADR-018-wasm64.md) | WebAssembly libraries and trap termination |

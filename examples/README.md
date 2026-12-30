@@ -1,76 +1,94 @@
-# Examples
+# Kern by example
 
-These Kern programs demonstrate the language, standard library, runtime,
-tooling, and self-hosting components. Every tool in the application groups runs
-a self-contained demonstration when invoked with no arguments.
+[Build Kern](../README.md#try-kern) · [First project](../docs/getting-started.md) · [Coding with AI](../docs/ai-coding.md) · [Documentation](../docs/INDEX.md)
 
-Run a single-file example in the interpreter or build it natively:
+Run the commands from the repository root with this checkout's reference
+compiler on `PATH`. Some examples are libraries. Use `kern check` or an
+inspection command for those, and `kern run` for programs with an entry point.
 
-```bash
-kern run examples/hello/hello.kern
-kern build --opt=release -o vector examples/vector/vector.kern
+## Three things to try before installing Clang
+
+| Try it | What to look for |
+| --- | --- |
+| `kern run examples/hello/hello.kern` | [A complete program](hello/hello.kern) prints `hello, kern`. |
+| `(cd examples/testing && kern dev --once)` | Four [tests](testing/) pass, including two that expect a trap. |
+| `(cd examples/gate && kern gate --human)` | [A checksum](gate/README.md) has one allocation site. Its helper accounts for the one runtime bounds check. |
+
+For a small AI coding exercise, ask your agent to break `Stack.Len` in
+a disposable copy of the stack project, then identify which test depends
+on it. [Run the same experiment yourself](../docs/ai-coding.md#run-an-edit-a-failure-and-a-repair).
+
+## Build something visual
+
+[![Kinetic knot, a teal sculpture suspended above a dial of gold pins in the WebGPU demo](../docs/images/kinetic-knot.png)](web-graphics/README.md)
+
+**[Kinetic knot](web-graphics/README.md)** runs Kern in a browser. Lift a
+single pin, change the material shared by the knot and dial, or tap the
+base to rebuild all 1,024 pins. Start your own scene with the
+[box](web-graphics/box/main.kern). The [sculpture](web-graphics/sculpture/main.kern)
+shows how to handle animation and picks in Kern.
+
+**[kray](kray/kray.kern)** traces reflections on the CPU. With Clang,
+compare one worker with four in your terminal.
+
+```sh
+mkdir -p dist
+kern build --opt=release -o dist/kray examples/kray/kray.kern
+dist/kray
 ```
 
-Run tests inside a project example:
+[Render a full-size image](../README.md#build-something-you-can-see).
 
-```bash
-(cd examples/testing && kern test --human)
+## See what ownership buys you
+
+| Source | Follow the value |
+| --- | --- |
+| [Vector](vector/vector.kern) | A `with` block edits one element. A later reader computes statistics. |
+| [Job queue](selfhost_memory/main.kern) | Replace an owner, watch its destructor run, then drain the box. |
+| [Generic buffers](selfhost_slices/main.kern) | One `fill` loop edits borrowed windows of bytes and integers. |
+| [B-tree](btree/btree.kern) | Checked handles link nodes in a pool. |
+| [Expression tree](arena_ast/ast.kern) | An arena owns the syntax tree's nodes. |
+| [Thread handoff](thread_handoff/handoff.kern) | Move a job to a worker, lend data to scoped threads and lock a shared counter. |
+| [Packet parser](packet_parser/parser.kern) | Decode a header and borrow a payload without copying it. |
+| [JavaScript host](wasm64/README.md) | Call that parser as a wasm32 or Memory64 library. |
+
+## Test a claim
+
+- **Behavior.** [The stack](testing/stack/stack_test.kern) traps on overflow
+  or underflow. Run `(cd examples/testing && kern test --human)` with Clang
+  to compare interpreter and native outcomes.
+- **Inputs.** [Byte packing](properties/bytes_test.kern) checks a round trip
+  in both byte orders. [Break a shift](../docs/dev.md#property-tests) and
+  let Kern shrink the failure.
+- **Sequences.** [The property lab](property_lab/) exercises Unicode
+  records, a stack model and a four-byte marker. Run
+  `(cd examples/property_lab && kern dev --once --fuzz)` to see the
+  inputs retained for new coverage.
+- **Cost.** [The gate](gate/README.md) catches changes even when output is
+  identical. [The gzip codec](kzip/kzip.kern) declares zero-allocation
+  budgets on individual functions.
+
+## Read a complete application
+
+Build the AWK interpreter and ask it to add a column. The result is `12`.
+
+```sh
+mkdir -p dist
+kern build --opt=release -o dist/kawk examples/kawk/kawk.kern
+printf 'oak 7\nelm 5\n' | dist/kawk '{ total += $2 } END { print total }'
 ```
 
-## Core language and data structures
+| Area | Programs |
+| --- | --- |
+| Languages | [kawk](kawk/) with its [comparison corpus](kawk/corpus/README.md), [klisp](klisp/) with a collected heap, and [kvm](kvm/) with a compiler and stack VM |
+| Data and storage | [kq](kq/) for JSON queries, [kdb](kdb/) for a paged B+ tree, [ksort](ksort/) for external merge sorting under a memory budget |
+| Files and processes | [ksearch](ksearch/) for parallel search over mapped files, [ksum](ksum/) for pipelined file digests, [supervise](supervise/) for child process management |
+| Servers | [httpd](httpd/) with a worker pool, [kvstore](kvstore/) with a poller and write-ahead log, [kcache](kcache/) with eviction over UDP, [kpass](kpass/) with socket handoff over a Unix stream |
+| Simulation | [ksim](ksim/) runs discrete events using generic containers and a bounded allocator. |
 
-| Example | Description |
-|---|---|
-| [`hello`](hello/) | Minimal entry point printing `hello, kern` |
-| [`vector`](vector/) | `Vec[u64]` traversal with `view` and `edit` access conventions |
-| [`btree`](btree/) | B-tree using checked `Pool` handles |
-| [`arena_ast`](arena_ast/) | Expression AST allocated in an `Arena` |
-| [`packet_parser`](packet_parser/) | Bounds-checked binary packet decoder (also used in machine-API examples) |
-| [`wasm64`](wasm64/) | Compile the packet decoder into a Memory64 library and call it from an offline browser demo |
-| [`thread_handoff`](thread_handoff/) | Ownership transfer across threads with `Send` and `Mutex` |
-| [`properties`](properties/) | Generate byte pairs and byte orders, check a round trip and [replay failures](../docs/dev.md#property-tests) |
-| [`property_lab`](property_lab/) | [Guide a search](../docs/dev.md#coverage-guided-testing), bound integers, draw Unicode records and compare a two-slot stack to a reference model |
-| [`testing`](testing/) | Multi-file module with `*_test.kern` unit tests, trap assertions, and `setup`/`teardown` |
-| [`gate`](gate/) | Cost-budget workflow with `kern.gate.json` and two rewrites illustrating `kern gate` failures |
+## Follow Kern through the compiler
 
-## Self-hosting
-
-| Example | Description |
-|---|---|
-| [`selfhost`](selfhost/) | A kern lexer written in kern |
-| [`selfhost_parser`](selfhost_parser/) | A kern parser written in kern, verified against the compiler's test corpus |
-| [`selfhost_ir`](selfhost_ir/) | A loop and function call compiled by the [Kern-written backend](../selfhost/PLAN.md#first-native-programs) |
-
-## Runtime applications
-
-| Example | Description |
-|---|---|
-| [`kq`](kq/) | JSON query tool in the style of `jq` |
-| [`kvstore`](kvstore/) | Single-threaded key-value server on `net.Poller` with write-ahead log replay |
-| [`ksearch`](ksearch/) | Multi-threaded pattern search over directory trees using memory-mapped files (`std/mem`) |
-| [`supervise`](supervise/) | Process supervisor starting, restarting, and stopping configured child processes (`std/process`, `std/signal`) |
-| [`httpd`](httpd/) | Static file HTTP server backed by a worker thread pool |
-
-## Language and library showcases
-
-| Example | Description |
-|---|---|
-| [`klisp`](klisp/) | Lisp interpreter with a garbage-collected heap, packaged as a module with tests |
-| [`ksort`](ksort/) | External merge sort over files larger than its memory budget using a counting allocator |
-| [`kzip`](kzip/) | Gzip reader and writer whose inner loops declare zero allocations |
-| [`kcache`](kcache/) | Expiring, evicting cache behind `sync.RwLock`, served over UDP |
-| [`kray`](kray/) | Multi-threaded SIMD ray tracer rendering PPM images |
-
-## Extended stress-test programs
-
-Longer programs written to surface flaws in the language, compiler, and runtime
-(findings recorded in [`CHANGELOG.md`](../CHANGELOG.md)):
-
-| Example | Description |
-|---|---|
-| [`kdb`](kdb/) | Ordered key-value store: a paged B+tree in a single file under byte-range locks |
-| [`kvm`](kvm/) | Compiler and stack virtual machine for a small scripting language with a collected heap |
-| [`kpass`](kpass/) | Multi-process server handing accepted connections to workers over a `UnixStream` |
-| [`ksim`](ksim/) | Discrete-event simulator over generic containers and interfaces within a bounded allocator |
-| [`ksum`](ksum/) | Six cryptographic/hash digests behind one interface, hashing files through a thread pipeline |
-| [`kawk`](kawk/) | AWK implementation (~6,200 lines) using `std/regex`, checked against system `awk` on a 556-program corpus |
+Start with the [lexer](selfhost/) and [parser](selfhost_parser/). The
+[sum loop](selfhost_ir/main.kern) is small enough to follow through
+`emit-ir`. Then [rebuild the compiler](../docs/self-hosting.md) and use it
+to compile the same AWK interpreter.

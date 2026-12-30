@@ -8,6 +8,33 @@ section of this file into a GitHub release is `docs/releasing.md`.
 
 ## [Unreleased]
 
+Build the [reference CLI from source](docs/getting-started.md) to try
+these changes. The programs below use the current checkout.
+
+### Development and testing
+
+- [`kern dev`](docs/dev.md) checks edits, runs interpreter tests or rebuilds
+  hosted applications. Editors and AI coding agents can [keep a session
+  open](docs/ai-coding.md), request checks over stdin and inspect the
+  dependency path behind each affected test.
+- Property tests support [coverage-guided input selection](docs/dev.md#coverage-guided-testing),
+  [saved failures](docs/dev.md#keeping-a-regression), [composable generators](docs/generators.md)
+  and [stateful models](docs/stateful-testing.md).
+
+### Compilers and targets
+
+- The experimental [Kern-built compiler](docs/self-hosting.md) can rebuild
+  itself, check hosted projects, report layouts and source sites, preview
+  edits and run native tests. The [development kit](selfhost/PACKAGE.md)
+  supports rebuilding from a trusted native seed without Go.
+- The reference CLI can check and build [wasm32 and wasm64 libraries](examples/wasm64/README.md).
+  The experimental [scene library and Three.js host](examples/web-graphics/README.md)
+  package interactive scenes for WebGPU and WebGL 2. See the
+  [desktop results and remaining qualification work](docs/reports/web-graphics.md).
+- [Diagnostic lockfile](spec/rules.lock) additions since v0.3.0 include
+  `TEST_REGRESSION` (P.5), `WASM_ABI`, `WASM_ENTRY`, `WASM_SYMBOL`,
+  `WASM_UNAVAILABLE` (6.11), `WASM_OUTPUT` and `WASM_TOOLCHAIN` (P.6).
+
 ## [v0.3.0] - 2026-12-29
 
 A minor release adding compile-time capability injection (`needs`/`provide`),

@@ -7,8 +7,9 @@ show-bounds-checks` lists every check as `proven`, with the reason, or
 `runtime-checked`.
 
 This guide describes the shipping Go compiler. In the
-[Kern-built compiler](../selfhost/PLAN.md#verification), use `emit-ir` to
-look for `proven.checked.index` and other operations marked `proven.`.
+[Kern-built compiler](../selfhost/PLAN.md#verification), use `show-bounds-checks`
+for [source locations and hints](../selfhost/PLAN.md#inspecting-source-sites)
+or `emit-ir` to look for `proven.checked.index` and other operations marked `proven.`.
 Release builds expand small direct calls before proving bounds and
 checking budgets. A loop guard can prove an access inside an inlined
 helper. Any remaining check still counts against the helper’s budget.

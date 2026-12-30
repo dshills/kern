@@ -8,12 +8,13 @@ the language. The Go implementation remains the reference and shipping CLI.
 
 ## Try it
 
-Run from the repository root on Linux or macOS with Clang available.
-The first command also needs Go unless you supply a verified seed.
+Start with [the bootstrap walkthrough](../docs/self-hosting.md). It covers
+the pinned Go inputs, including revisions where the working tree has
+moved ahead of the pin, and the trusted native seed route. After a
+Go bootstrap and native rebuild, try these from the repository root.
+If you started with a native seed, use `kern-self` in place of `kern-front`.
 
 ```sh
-scripts/bootstrap.sh
-scripts/selfhost-rebuild.sh
 dist/bootstrap/kern-self index selfhost/main.kern
 dist/bootstrap/kern-front resolve selfhost/main.kern
 dist/bootstrap/kern-front types selfhost/main.kern

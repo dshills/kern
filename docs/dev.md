@@ -1,5 +1,9 @@
 # The Kern edit loop
 
+For a first run, [write a small project](getting-started.md). To connect a
+coding agent, [try the complete edit and repair example](ai-coding.md)
+or jump to the [stdin protocol](#editor-and-agent-requests).
+
 This guide describes the Go driver. The [Kern-built driver](../selfhost/PLAN.md#native-development-sessions)
 also supports watch mode, `--once` and `--stdio`. Both drivers accept
 `--affected --explain` in persistent test sessions. The native driver

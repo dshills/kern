@@ -1,0 +1,129 @@
+# Build Kern with Kern
+
+[Documentation](INDEX.md) · [Implementation and verification](../selfhost/PLAN.md) · [Native kit](../selfhost/PACKAGE.md)
+
+The compiler in [selfhost/](../selfhost/) can compile its own source,
+then ask its child to do it again. The rebuild compares the emitted LLVM,
+compares the two binaries and runs the compiler's own tests before
+installing `dist/bootstrap/kern-self`.
+
+The Go implementation remains the reference. Use it for the interpreter,
+`gate`, `show-reach`, LSP, deterministic scheduling, coverage-guided
+search, freestanding images and Wasm. The Kern-built driver compiles
+hosted programs with Clang, even for `run`. Both drivers support
+[development sessions](dev.md), property tests, diagnostics and
+[inspection commands](../selfhost/PLAN.md#hosted-commands).
+Their release optimizers can [prove different checks](../selfhost/PLAN.md#verification).
+
+## Choose a starting compiler
+
+Run from the checkout root on macOS or Linux with Clang, system headers,
+a linker and `shasum`. These commands update `dist/bootstrap`. The normal
+`kern` executable stays in place.
+
+**With a trusted native seed** for your host, use its previously recorded
+digest. This route needs no Go toolchain.
+
+```sh
+KERN_FRONT=/path/to/trusted/kern-self KERN_FRONT_SHA256="${TRUSTED_SHA256:?Set the trusted digest}" \
+  scripts/selfhost-rebuild.sh
+```
+
+**With Go 1.25 or newer**, compare the reference sources with the
+[stage 0 pin](../selfhost/stage0.sha256) first.
+
+```sh
+scripts/bootstrap.sh --input-hash
+cat selfhost/stage0.sha256
+```
+
+If the digests match, run `scripts/bootstrap.sh && scripts/selfhost-rebuild.sh`.
+If they differ, the bootstrap deliberately stops. Try the last committed
+pin below or use a trusted native seed. Changing the pin is a separate
+[maintainer decision](../selfhost/PLAN.md#the-bootstrap-boundary).
+
+## Bootstrap from the pinned sources
+
+Use a Git checkout with history for `selfhost/stage0.sha256`. This recipe
+builds only the initial Go compiler from the commit that last changed the
+pin. For example, at `3332b29` that commit was `93435f2`. The Kern compiler
+source under test comes from your working tree. The subshell stops on a
+digest mismatch or build failure. If the pin has uncommitted changes,
+resolve those with the maintainer before using this route.
+
+```sh
+(
+  set -eu
+  seed=$(mktemp -d)
+  echo "Temporary seed directory: $seed"
+  revision=$(git log -1 --format=%H -- selfhost/stage0.sha256)
+  git archive --output="$seed/source.tar" "$revision"
+  tar -xf "$seed/source.tar" -C "$seed"
+  (cd "$seed" && scripts/bootstrap.sh --input-hash) > "$seed/inputs.sha256"
+  diff selfhost/stage0.sha256 "$seed/inputs.sha256"
+  (cd "$seed" && CGO_ENABLED=0 GOWORK=off go build -mod=readonly \
+    -trimpath -buildvcs=false -ldflags=-buildid= -o ./kern0 ./cmd/kern)
+  digest=$(shasum -a 256 < "$seed/kern0" | cut -d' ' -f1)
+  KERN_STAGE0="$seed/kern0" KERN_STAGE0_SHA256="$digest" scripts/bootstrap.sh
+  scripts/selfhost-rebuild.sh
+)
+```
+
+The source comparison checks the inputs against the repository pin.
+The second digest checks the copy of the compiler you just built.
+Only use sources and toolchains you trust. You can remove the temporary
+seed directory after the rebuild.
+
+The rebuild blocks Go on `PATH`. It requires stages 2 and 3 to emit
+identical LLVM. Binary equality is reported separately because linker
+metadata can vary. Both stages produced byte-identical executables
+on each of the [tested Linux x86-64 and macOS arm64 hosts](../selfhost/PLAN.md#verification).
+
+## Use the compiler you just built
+
+```sh
+compiler="$PWD/dist/bootstrap/kern-self"
+"$compiler" run examples/selfhost_ir/main.kern
+"$compiler" test --human --jobs=2 --run='^stack\.test_push_' examples/testing/app.kern
+"$compiler" build --opt=release -o dist/bootstrap/kawk examples/kawk/kawk.kern
+printf 'oak 7\nelm 5\n' | dist/bootstrap/kawk '{ total += $2 } END { print total }'
+```
+
+Look for `sum = 50`, two passing stack tests and `12` from the
+[AWK interpreter](../examples/kawk/corpus/README.md). The sum loop skips
+five. The test filter includes the case that pushes past capacity.
+
+**Watch a generic turn into concrete code.** The
+[buffer example](../examples/selfhost_slices/main.kern) borrows a mutable
+slice from two different types of buffer.
+
+```sh
+"$compiler" emit-ir examples/selfhost_slices/main.kern | grep 'func @demo.fill'
+"$compiler" run --opt=release examples/selfhost_slices/main.kern
+```
+
+One source function becomes two specializations, for bytes and signed
+integers. The program prints `KERN = 42`.
+
+**Look inside the compiler.** Follow the driver's call to `ParseFile`
+through name resolution and type checking, then ask which traps the
+small sum program can trigger.
+
+```sh
+"$compiler" resolve --bindings selfhost/main.kern | grep 'main.kern:.* ParseFile ->'
+"$compiler" types --show-types selfhost/main.kern | grep 'main.kern:.* ParseFile :'
+"$compiler" show-effects examples/selfhost_ir/main.kern
+```
+
+For a longer experiment, try the [native edit loop](../selfhost/PLAN.md#native-development-sessions),
+[release inliner tests](../tests/selfhost_inline_test.go) or
+[ownership checks](../selfhost/PLAN.md#ownership-and-initialization).
+
+## Keep a working seed
+
+Run `scripts/selfhost-package.sh` to stage and rebuild a
+[relocatable native kit](../selfhost/PACKAGE.md) under `dist/seeds`.
+Keep a trusted digest separately. The kit includes sources, the standard
+library, the hosted C runtime and the native test runner. Read the
+[recovery procedure](../selfhost/PLAN.md#rebuilding-without-go) before
+replacing your only working compiler.

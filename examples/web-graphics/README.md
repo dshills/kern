@@ -4,6 +4,8 @@ The experimental [scene library](../../std/scene.kern) runs a Kern scene
 inside a bundled Three.js host. Try the sculpture first. Use the small
 [box project](box/main.kern) as a starting point for your own scene.
 
+[![Teal knot above the sculpture’s gold pins in the wasm32 WebGPU example](../../docs/images/kinetic-knot.png)](sculpture/main.kern)
+
 ## Run the examples
 
 Use a recent Node with npm, Go, Clang with a WebAssembly backend and
@@ -32,13 +34,31 @@ actual backend. The default wasm32 build works in desktop Safari. For
 Memory64 engines run `npm --prefix examples/web-graphics run scenes -- --target wasm64`
 to generate separate files with a 64 suffix.
 
+## Trace a click from the browser to Kern
+
+The [box](box/main.kern) is a good place to start reading. Its setup
+creates a green material with ID 2 and a mesh with node ID 3. After a
+pick, the host passes the selected node to Kern in a `scene.Frame`.
+
+```kern
+if frame.picked(scene.node(3u32)) {
+    s.standard(scene.material(2u32), scene.rgb(1.0f32, 0.4f32, 0.1f32), 0.3f32, 0.1f32)?
+}
+```
+
+The box turns orange. Reusing the material ID updates the finish while
+the geometry stays in place. For a first edit, change that RGB triple to
+`0.1f32, 0.3f32, 1.0f32` in the project copy below. Rebuild, then tap
+the box to turn it blue.
+
 ## Start a project
 
 ```sh
 project=$(mktemp -d)
-cp examples/web-graphics/box/{kern.mod,main.kern} "$project/"
+cp examples/web-graphics/box/kern.mod examples/web-graphics/box/main.kern "$project/"
 # Edit setup and update in main.kern. Keep the four scene exports.
 npm --prefix examples/web-graphics run dev -- --project "$project"
+# Stop the development server with Ctrl-C before packaging.
 npm --prefix examples/web-graphics run scenes -- --project "$project" --out "$project/site"
 ```
 
@@ -99,13 +119,19 @@ raw WebGL comparison lives in `dist/wasm/webgl/index.html`.
 
 ### Supply your own scene
 
+Use the wasm32 bytes from `dist/wasm/webgl/knot32.wasm` for `bytes` below.
+The import paths assume a module beside [main.mjs](main.mjs) and a
+bundler that resolves `three`. Supply your own `scene` and `material`.
+
 ```js
 import * as THREE from 'three';
 import {openLibrary} from '../wasm64/host.mjs';
 import {attachKnot, knotSignatures} from './knot.mjs';
 
 const geometry = new THREE.BufferGeometry();
-const knot = attachKnot(THREE, openLibrary(bytes, knotSignatures), geometry);
+const library = openLibrary(bytes, knotSignatures, 'wasm32',
+  {mesh_bytes: 'usize', knot_mesh: 'i32'});
+const knot = attachKnot(THREE, library, geometry);
 knot.update(3, 0.18);
 scene.add(new THREE.Mesh(geometry, material));
 ```
@@ -116,7 +142,7 @@ only for changes to the winding (3, 5 or 7) or radius (0.04 through 0.24).
 It returns counts and bounds. Disposing the producer leaves the geometry
 usable until its owner disposes it. The JS adapter has no renderer dependency.
 
-## M1 evidence
+## Earlier Memory64 geometry measurements
 
 On macOS arm64 at dddaf3c the existing Go CLI produced 1,409 bytes with
 Clang/LLD 23.1.8. The trigonometric oracle and guard checks passed.
@@ -133,19 +159,12 @@ Chrome by default. Select a Playwright channel with CHROME_CHANNEL, or set
 FIREFOX to a Playwright Firefox executable and pass the desired modes as
 arguments. Hardware availability and browser policy affect WebGPU support.
 
-## M2 portable geometry
-
-Pass the requested target explicitly when opening a portable knot module.
-
-```js
-const library = openLibrary(bytes, knotSignatures, 'wasm32',
-  {mesh_bytes:'usize', knot_mesh:'i32'});
-```
+## Portable geometry measurements
 
 The loader checks the ABI marker, memory address type and typed function
-signatures before calling exports. The first example above uses the default
-wasm64 loader for compatibility. Set KERN to the absolute path of an
-installed binary when running the raw builder to avoid a Go build.
+signatures before calling exports in the example above. For the optional
+Memory64 build, pair `knot.wasm` with `'wasm64'`. Set `KERN` to the absolute
+path of a compatible compiler to skip the raw builder's Go build.
 
 On macOS 27.2.1, the same 1,381-byte wasm32 artifact passed forced WebGPU
 and forced WebGL 2 rendering and ray picks on Safari 27.2, Chrome 159 and
