@@ -1,0 +1,219 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="912" height="871.2" viewBox="0 0 760 726" role="img" aria-labelledby="title desc">
+<title id="title">Release throughput</title>
+<desc id="desc">Each row compares six languages over ten rounds. Higher percentages mean more operations per second.</desc>
+<defs>
+  <clipPath id="frame"><rect width="760" height="726" rx="16"/></clipPath>
+  <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#161839"/><stop offset="1" stop-color="#241a48"/></linearGradient>
+  <radialGradient id="glow"><stop stop-color="#6aaaff"/><stop offset=".49" stop-color="#8653ff" stop-opacity=".5"/><stop offset="1" stop-color="#69178e" stop-opacity="0"/></radialGradient>
+  <linearGradient id="sun" x2="0" y2="1"><stop stop-color="#bfffff"/><stop offset=".5" stop-color="#6aaaff"/><stop offset="1" stop-color="#8653ff"/></linearGradient>
+  <linearGradient id="teal"><stop stop-color="#229ccc"/><stop offset="1" stop-color="#57f4ed"/></linearGradient>
+  <linearGradient id="blue"><stop stop-color="#4755b1"/><stop offset="1" stop-color="#a5aaff"/></linearGradient>
+  <clipPath id="bands"><path d="M560 10h130v40H560z M560 52h130v7H560z M560 62h130v6H560z M560 72h130v5H560z M560 82h130v4H560z M560 92h130v3H560z"/></clipPath>
+</defs>
+<g clip-path="url(#frame)" font-family="Arial, Helvetica, sans-serif" style="font-variant-numeric:tabular-nums">
+<rect width="760" height="726" fill="#090e20"/>
+<rect width="760" height="106" fill="url(#sky)"/>
+<ellipse cx="619" cy="80" rx="177" ry="134" fill="url(#glow)"/>
+<circle cx="619" cy="64" r="48" fill="url(#sun)" clip-path="url(#bands)"/>
+<path fill="#161530" d="M439 106V91h21V75h12v12h15V57h16v27h9V68h19V36h17v48h10V67h17v13h14v10h7v-9h10v10h7v-5h22v-9h8v10h5V65h13v20h8V48h18v26h6V32h10v38h23v36Z"/>
+<path fill="#090e20" d="M428 106V99h35V89h16V67h18v27h12V39h7V29h13v10h6v53h12V76h10V57h16v39h8V84h8v13h23v6h15v-8h14v-6h15V73h9V40h15v36h10V56h22V21h6V8h21v72h9V43h18v63Z"/>
+<path fill="none" stroke="#6d71c9" stroke-width="1.5" d="M520 29V12m45 45V39m108 1V16m53-8V0m-174 76V61"/>
+<path fill="none" stroke="#37dbe5" stroke-width="2" d="M514 46v40m46-25v16m111-32h6m-6 5h6m-6 5h6M718 25v46m-236 1h11"/>
+<path fill="none" stroke="#ff478d" stroke-width="2" d="M522 45h9m-9 6h9m-9 6h9m37 9v15M698 60v24m35-70v43M661 77v11"/>
+<path fill="none" stroke="#fac4a0" stroke-width="1.5" d="M520 12v4m45 23v3m108-26v4m-92 5h2m102-16h2m-188 9h2m52 6h2m-83 23h2"/>
+<path d="M470 106l143-11h14l133 8v3" fill="#37204b"/>
+<path d="M467 106l146-11-99 11" fill="#22bbeb"/><path d="M760 106L627 95l90 11" fill="#ff387f"/>
+<rect y="106" width="760" height="620" fill="#090e20"/>
+<g transform="translate(26 22) scale(.31)">
+  <path fill="#8295FF" d="M7 0H47Q51 0 51 4V12Q51 16 47 16H25Q22 16 22 19V81Q22 84 25 84H47Q51 84 51 88V96Q51 100 47 100H7Q0 100 0 93V7Q0 0 7 0Z"/>
+  <path fill="#FF693D" d="M30 42L70 2Q72 0 75 0H96Q100 0 100 4V6Q100 8 98 10L58 50L98 90Q100 92 100 94V96Q100 100 96 100H75Q72 100 70 98L30 58Q28 56 28 53V47Q28 44 30 42Z"/>
+</g>
+<text x="70" y="49" font-size="33" fill="#f6f8ff" font-weight="700" text-anchor="start">Release throughput</text>
+<text x="27" y="83" font-size="19" fill="#c4ccec" font-weight="500" text-anchor="start">M1 Pro   ·   100% = fastest mean in each row</text>
+<text x="249" y="147" font-size="22" fill="#57f4ed" font-weight="700" text-anchor="middle">Kern</text>
+<text x="337" y="147" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">C</text>
+<text x="425" y="147" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">C++</text>
+<text x="513" y="147" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">Rust</text>
+<text x="601" y="147" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">Go</text>
+<text x="689" y="147" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">Blood</text>
+<text x="26" y="186" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Vector</text>
+<rect x="207" y="162" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="249" y="186" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">79%</text>
+<rect x="295" y="162" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="337" y="186" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="383" y="162" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="425" y="186" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">73%</text>
+<rect x="471" y="162" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="513" y="186" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">53%</text>
+<rect x="559" y="162" width="84.00" height="34" rx="5" fill="#312960"/>
+<text x="601" y="186" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">43%</text>
+<rect x="647" y="162" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="689" y="186" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">67%</text>
+<text x="26" y="224" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Hash table</text>
+<rect x="207" y="200" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="249" y="224" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">89%</text>
+<rect x="295" y="200" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="337" y="224" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">99%</text>
+<rect x="383" y="200" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="425" y="224" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="471" y="200" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="513" y="224" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">91%</text>
+<rect x="559" y="200" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="601" y="224" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">77%</text>
+<rect x="647" y="200" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="689" y="224" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">93%</text>
+<text x="26" y="262" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">B-tree</text>
+<rect x="207" y="238" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="249" y="262" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="295" y="238" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="337" y="262" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">95%</text>
+<rect x="383" y="238" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="425" y="262" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">93%</text>
+<rect x="471" y="238" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="513" y="262" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">95%</text>
+<rect x="559" y="238" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="601" y="262" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">83%</text>
+<rect x="647" y="238" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="689" y="262" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">88%</text>
+<text x="26" y="300" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Arena AST</text>
+<rect x="207" y="276" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="249" y="300" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">98%</text>
+<rect x="295" y="276" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="337" y="300" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">86%</text>
+<rect x="383" y="276" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="425" y="300" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">73%</text>
+<rect x="471" y="276" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="513" y="300" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="559" y="276" width="84.00" height="34" rx="5" fill="#312960"/>
+<text x="601" y="300" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">45%</text>
+<rect x="647" y="276" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="689" y="300" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">86%</text>
+<text x="26" y="338" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Ring buffer</text>
+<rect x="207" y="314" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="249" y="338" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="295" y="314" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="337" y="338" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">50%</text>
+<rect x="383" y="314" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="425" y="338" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">94%</text>
+<rect x="471" y="314" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="513" y="338" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">95%</text>
+<rect x="559" y="314" width="84.00" height="34" rx="5" fill="#312960"/>
+<text x="601" y="338" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">30%</text>
+<rect x="647" y="314" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="689" y="338" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">52%</text>
+<text x="26" y="376" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Write-ahead log</text>
+<rect x="207" y="352" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="249" y="376" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">94%</text>
+<rect x="295" y="352" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="337" y="376" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">71%</text>
+<rect x="383" y="352" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="425" y="376" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">69%</text>
+<rect x="471" y="352" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="513" y="376" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="559" y="352" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="601" y="376" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">69%</text>
+<rect x="647" y="352" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="689" y="376" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">94%</text>
+<text x="26" y="414" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Packet parser</text>
+<rect x="207" y="390" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="249" y="414" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="295" y="390" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="337" y="414" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">94%</text>
+<rect x="383" y="390" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="425" y="414" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">92%</text>
+<rect x="471" y="390" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="513" y="414" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">91%</text>
+<rect x="559" y="390" width="84.00" height="34" rx="5" fill="#312960"/>
+<text x="601" y="414" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">36%</text>
+<rect x="647" y="390" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="689" y="414" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">99%</text>
+<text x="26" y="452" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Buffer pool</text>
+<rect x="207" y="428" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="249" y="452" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">81%</text>
+<rect x="295" y="428" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="337" y="452" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">80%</text>
+<rect x="383" y="428" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="425" y="452" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">80%</text>
+<rect x="471" y="428" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="513" y="452" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">82%</text>
+<rect x="559" y="428" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="601" y="452" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="647" y="428" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="689" y="452" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">76%</text>
+<text x="26" y="490" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Page frames</text>
+<rect x="207" y="466" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="249" y="490" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">94%</text>
+<rect x="295" y="466" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="337" y="490" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">92%</text>
+<rect x="383" y="466" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="425" y="490" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">93%</text>
+<rect x="471" y="466" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="513" y="490" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="559" y="466" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="601" y="490" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">74%</text>
+<rect x="647" y="466" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="689" y="490" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">91%</text>
+<text x="26" y="528" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Run queue</text>
+<rect x="207" y="504" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="249" y="528" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="295" y="504" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="337" y="528" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">98%</text>
+<rect x="383" y="504" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="425" y="528" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">99%</text>
+<rect x="471" y="504" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="513" y="528" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">99%</text>
+<rect x="559" y="504" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="601" y="528" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">87%</text>
+<rect x="647" y="504" width="84.00" height="34" rx="5" fill="#312960"/>
+<text x="689" y="528" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">48%</text>
+<text x="26" y="566" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Thread pool</text>
+<rect x="207" y="542" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="249" y="566" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">95%</text>
+<rect x="295" y="542" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="337" y="566" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="383" y="542" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="425" y="566" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">88%</text>
+<rect x="471" y="542" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="513" y="566" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">57%</text>
+<rect x="559" y="542" width="84.00" height="34" rx="5" fill="#312960"/>
+<text x="601" y="566" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">36%</text>
+<rect x="647" y="542" width="84.00" height="34" rx="5" fill="#312960"/>
+<text x="689" y="566" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">46%</text>
+<text x="26" y="604" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Locked map</text>
+<rect x="207" y="580" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="249" y="604" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="295" y="580" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="337" y="604" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">90%</text>
+<rect x="383" y="580" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="425" y="604" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">83%</text>
+<rect x="471" y="580" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="513" y="604" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">74%</text>
+<rect x="559" y="580" width="84.00" height="34" rx="5" fill="#312960"/>
+<text x="601" y="604" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">30%</text>
+<rect x="647" y="580" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="689" y="604" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">55%</text>
+<text x="26" y="642" font-size="20" fill="#f6f8ff" font-weight="500" text-anchor="start">Lock-free queue</text>
+<rect x="207" y="618" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="249" y="642" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">67%</text>
+<rect x="295" y="618" width="84.00" height="34" rx="5" fill="#82cbdc"/>
+<text x="337" y="642" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">98%</text>
+<rect x="383" y="618" width="84.00" height="34" rx="5" fill="#57f4ed"/>
+<text x="425" y="642" font-size="22" fill="#090e20" font-weight="700" text-anchor="middle">100%</text>
+<rect x="471" y="618" width="84.00" height="34" rx="5" fill="#424996"/>
+<text x="513" y="642" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">65%</text>
+<rect x="559" y="618" width="84.00" height="34" rx="5" fill="#312960"/>
+<text x="601" y="642" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">49%</text>
+<rect x="647" y="618" width="84.00" height="34" rx="5" fill="#5367b7"/>
+<text x="689" y="642" font-size="22" fill="#f6f8ff" font-weight="700" text-anchor="middle">83%</text>
+<rect x="40" y="681" width="20.00" height="20" rx="4" fill="#312960"/>
+<text x="70" y="698" font-size="19" fill="#b3bfdf" font-weight="500" text-anchor="start">&lt; 50%</text>
+<rect x="182" y="681" width="20.00" height="20" rx="4" fill="#424996"/>
+<text x="212" y="698" font-size="19" fill="#b3bfdf" font-weight="500" text-anchor="start">50–74%</text>
+<rect x="324" y="681" width="20.00" height="20" rx="4" fill="#5367b7"/>
+<text x="354" y="698" font-size="19" fill="#b3bfdf" font-weight="500" text-anchor="start">75–89%</text>
+<rect x="466" y="681" width="20.00" height="20" rx="4" fill="#82cbdc"/>
+<text x="496" y="698" font-size="19" fill="#b3bfdf" font-weight="500" text-anchor="start">90–99%</text>
+<rect x="608" y="681" width="20.00" height="20" rx="4" fill="#57f4ed"/>
+<text x="638" y="698" font-size="19" fill="#b3bfdf" font-weight="500" text-anchor="start">100%</text>
+</g>
+</svg>

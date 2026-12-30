@@ -13,7 +13,9 @@
   <a href="#try-kern">Quick start</a> ·
   <a href="docs/ai-coding.md">Coding with AI</a> ·
   <a href="examples/README.md">Examples</a> ·
-  <a href="#measurements">Measurements</a> ·
+  <a href="#iterating-with-an-ai-coding-agent">Edit speed</a> ·
+  <a href="#compile-times">Compile times</a> ·
+  <a href="#runtime-benchmarks">Runtime benchmarks</a> ·
   <a href="docs/INDEX.md">Documentation</a>
 </p>
 
@@ -164,11 +166,136 @@ a small render in the terminal.
 
 ## Measurements
 
-**How quickly does an edit get checked?** On a Ryzen 7 9800X3D running
-Linux, changing one function in a 20,304-line generated program took a
-median **11.66 ms** to check in a persistent session versus **35.89 ms**
-with a fresh CLI. A native rebuild saved about 6 ms. See the
-[paired measurements](docs/reports/dev.md#original-agent-requests).
+### Iterating with an AI coding agent
+
+A coding agent can keep [`kern dev`](docs/dev.md) running between edits.
+When one function changed in a 20,304-line program, the session checked
+just that body. On Linux the median check time fell from **35.89 ms to 11.66 ms**.
+Rebuilding the executable saved about 6 ms.
+
+![Checking an edit took 3.08 times as long with a fresh Kern process as with a persistent session.](docs/images/bench-edit.svg)
+
+<details>
+<summary>View the raw edit times for Linux and macOS</summary>
+
+Median milliseconds from request to reply on the same 20,304-line program.
+Each pair checked or built the same edit in alternating order. The timer
+includes CLI startup or the session round trip and excludes the source
+write and warmup. Both build paths had a warm LLVM object cache.
+
+| Host | Task | Pairs | Fresh CLI (ms) | Persistent session (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Ryzen 7 9800X3D · Linux | Check | 16 | 35.89 | 11.66 |
+| Ryzen 7 9800X3D · Linux | Rebuild | 12 | 120.20 | 114.31 |
+| M1 Pro · macOS | Check | 16 | 53.31 | 16.47 |
+| M1 Pro · macOS | Rebuild | 12 | 210.52 | 205.01 |
+
+[Method](docs/reports/dev.md#original-agent-requests) ·
+[Linux samples](docs/reports/dev/linux.csv) · [macOS samples](docs/reports/dev/m1-pro.csv)
+
+</details>
+
+### Compile times
+
+On an Apple M1 Pro, **Kern led debug builds at 241.1 ms**. Go led
+release builds at 630.2 ms, followed by Kern at 778.0 ms. All six
+programs printed the same checksum. Each chart has its own time scale.
+
+![Median clean build times for six languages, ranked separately for debug and release. Shorter bars are faster.](docs/images/bench-compile.svg)
+
+<details>
+<summary>View raw compile times, source sizes and build settings</summary>
+
+| Language | Source lines | Debug (ms) ↓ | Release (ms) ↓ |
+| --- | ---: | ---: | ---: |
+| Kern | 20,304 | **241.1** | 778.0 |
+| C | 16,185 | 283.6 | 17,241 |
+| Go | 12,792 | 340.3 | **630.2** |
+| C++ | 16,554 | 703.5 | 17,703 |
+| Blood | 20,485 | 805.2 | 3,110 |
+| Rust | 20,279 | 915.7 | 8,916 |
+
+The [M1 Pro study](docs/reports/m1-pro-2026-12-29/README.md) used Kern
+`00f6ab0` on December 29, 2026. Times are medians of three clean
+application builds. Compilers could reuse runtime or standard library
+artifacts. The [compile report](docs/reports/m1-pro-2026-12-29/COMPILE_SPEED.md)
+also records a 6,996 ms Rust release build with one code generation unit.
+
+Only Kern and Blood had a check-only measurement. Without code generation,
+Kern took **64.5 ms** and Blood took **237.0 ms**.
+
+</details>
+
+In a [later M1 Pro experiment](docs/reports/llvm-switch.md#clean-release-builds),
+Kern built the same release workload in **497.1 ms** after compiler
+optimizations. The smaller `kdb` example saw little change on Linux.
+
+### Runtime benchmarks
+
+Kern had the highest mean throughput on **5 of 13 workloads**, including
+the ring buffer and packet parser. C led on the vector test and C++ led on
+the lock-free queue. Each row below sets its fastest implementation to
+100%. Small differences can fall within measurement noise.
+
+![Release throughput relative to the fastest language on each workload. Kern led on B-tree, ring buffer, packet parser, intrusive run queue and lock-protected map.](docs/images/bench-runtime.svg)
+
+<details>
+<summary>View all 78 throughput measurements in millions of operations per second</summary>
+
+The M1 Pro ran ten interleaved rounds. These are arithmetic means
+for each language’s main release program. Bold marks the highest mean
+in each row. The chart uses the rounded rates in this table.
+
+| Workload | Kern | C | C++ | Rust | Go | Blood |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Vector | 768.5 | **972.2** | 710.2 | 520.1 | 420.4 | 652.4 |
+| Hash table | 13.0 | 14.5 | **14.6** | 13.3 | 11.2 | 13.6 |
+| B-tree | **4.1** | 3.9 | 3.8 | 3.9 | 3.4 | 3.6 |
+| Arena AST | 110.1 | 96.7 | 82.3 | **112.4** | 50.6 | 97.1 |
+| Ring buffer | **787.6** | 390.6 | 742.6 | 752.0 | 234.7 | 407.9 |
+| Write-ahead log | 4.9 | 3.7 | 3.6 | **5.2** | 3.6 | 4.9 |
+| Packet parser | **60.6** | 56.8 | 55.7 | 54.9 | 22.0 | 60.2 |
+| Buffer pool | 18.3 | 18.1 | 18.2 | 18.7 | **22.7** | 17.3 |
+| Page frame allocator | 128.6 | 125.2 | 127.0 | **136.2** | 100.5 | 124.5 |
+| Intrusive run queue | **53.7** | 52.8 | 53.0 | 53.2 | 46.7 | 25.8 |
+| Thread pool | 24.1 | **25.5** | 22.4 | 14.6 | 9.2 | 11.8 |
+| Lock-protected map | **33.6** | 30.1 | 27.8 | 24.9 | 10.2 | 18.4 |
+| Lock-free queue | 382.3 | 561.9 | **570.5** | 371.3 | 279.2 | 475.8 |
+
+[Full results with 95% confidence intervals, latency and memory use](docs/reports/m1-pro-2026-12-29/REPORT.md) ·
+[Reproduce the study](docs/reports/m1-pro-2026-12-29/README.md#reproduction)
+
+</details>
+
+Kern met the [throughput target](bench/PROTOCOL.md) on **9 of 13**
+workloads. The target is 90% of the faster C or Rust implementation,
+accounting for uncertainty across rounds. Vector and lock-free queue
+missed. Hash table and arena AST were inconclusive.
+
+### Kern and Rattle on Linux
+
+[Rattle](bench/rattle/README.md) targets x86-64 Linux. On a Ryzen 7
+9800X3D, it built the stress program faster in both modes. In the
+[seven-language Linux runtime study](docs/reports/mutex-contention.md#scaling-and-verification),
+Kern averaged **0.991× Rattle's throughput** across 13 workloads by
+geometric mean. Rattle led on eight. Kern reached 71.7% of Rattle's
+throughput on the thread pool and 69.2% on the lock-protected map.
+
+<details>
+<summary>View the Linux compile times for Kern and Rattle</summary>
+
+| Language | Debug (ms) ↓ | Release (ms) ↓ |
+| --- | ---: | ---: |
+| Kern | 126.0 | 295.2 |
+| Rattle | **22.1** | **166.4** |
+
+These are [medians of 21 builds](docs/reports/llvm-switch/linux-21.md)
+with a later Kern compiler. Rattle used `--unproved` to skip proof checking.
+Kern ran ownership checks and validated its intermediate representation.
+
+</details>
+
+### Compiler queries and AI agents
 
 **When do compiler queries help agents?** The biggest gains came when
 a task depended on knowing which checks the compiler could prove.
@@ -178,12 +305,6 @@ and queries, versus **16 of 150** with text diagnostics alone. Two models
 also tried a tailored written guide without queries. Both matched or
 beat their results with structured tools. In a
 [broader experiment](bench/agent/REPORT.md), structured tools won only **1 of 10** tasks under the study's scoring rule.
-
-**How fast are the programs?** In the [M1 Pro study](docs/reports/m1-pro-2026-12-29/README.md),
-nine of thirteen workloads reached at least 90% of the faster C or Rust
-implementation's throughput. Two missed and two were inconclusive.
-The report separates the original results from follow-up runs on the
-vector, queue and hash table.
 
 ## Versioning and stability
 
