@@ -1,0 +1,148 @@
+// Call signatures pair declaration names with the instantiated callee
+// type. A receiver is part of the declaration but absent at the call.
+module resolve
+import "std/json"
+import "std/str"
+import "syntax"
+
+func lsp_signature_help(g: view[Graph], a: edit[LspAnalysis], file: usize, off: usize, o: edit[str.String]) -> bool {
+    call := 0usize
+    open := 0usize
+    scope := 0usize
+    with f := g.files.get(file) {
+        for n in 1usize..f.ast.node_count() {
+            k := f.ast.kind(n)
+            if k != syntax.N_CALL && k != syntax.N_FUNC && k != syntax.N_DESTRUCTOR { continue }
+            if f.ast.start(n) >= off || off >= f.ast.end(n) { continue }
+            if k != syntax.N_CALL {
+                scope = a.types.offsets.as_view()[file] + n
+                continue
+            }
+            callee := f.ast.child(n, 0usize)
+            paren := lsp_open_paren(f.ast.source(), f.ast.end(callee))
+            if off <= paren || (call != 0usize && paren <= open) { continue }
+            open = paren
+            call = n
+        }
+    }
+    if call == 0usize { return false }
+    callee := g.files.get(file).ast.child(call, 0usize)
+    if !a.valid { a.types.lsp_recover_method(g.files.get(file), file, callee, call, scope) }
+    target := a.types.lsp_callee(g, a.idx, file, g.files.get(file), callee, call, scope)
+    // An indirect call or synthesized intrinsic has no declaration.
+    // Do not fall back to the surrounding call in that case.
+    if target.node == 0usize || g.files.get(target.file).ast.kind(target.node) != syntax.N_FUNC { return true }
+    active := lsp_argument_index(g.files.get(file).ast.source(), open + 1usize, off)
+    ty := a.types.facts.as_view()[a.types.offsets.as_view()[file] + callee]
+    a.types.lsp_write_signature(g.files.get(target.file), target, ty, active, o)
+    return true
+}
+
+impl Typing {
+    // Wrong arity on an enclosing call can skip its arguments entirely.
+    // On a failed, disposable check, try a method on a known receiver
+    // without checking the incomplete arguments or inventing their types.
+    func lsp_recover_method(edit self, f: view[Unit], file: usize, callee: usize, call: usize, scope: usize) {
+        if f.ast.kind(callee) != syntax.N_FIELDX { return }
+        self.offset = self.offsets.as_view()[file]
+        if self.id(callee) != 0usize || self.fact(callee) != 0usize { return }
+        base := f.ast.child(callee, 0usize)
+        if f.ast.kind(base) != syntax.N_IDENT || self.symbol(base).ty == 0usize { return }
+        self.context = scope
+        errors := new_diagnostics()
+        method := self.selection(f, callee, call, syntax.N_FUNC, errors)
+        if errors.len() == 0usize && method.params == 0usize { self.remember(callee, method.ty) }
+    }
+
+    func lsp_callee(view self, g: view[Graph], idx: view[Index], file: usize, f: view[Unit], callee: usize, call: usize, scope: usize) -> Ref {
+        name := callee
+        if f.ast.kind(name) == syntax.N_INDEX { name = f.ast.child(name, 0usize) }
+        id := self.ids.as_view()[self.offsets.as_view()[file] + name]
+        if id != 0usize { return idx.decls.as_view()[id - 1usize].at }
+        if f.ast.kind(name) != syntax.N_FIELDX { return zero[Ref]() }
+        return self.lsp_selection(g, idx, file, f, name, call, scope)
+    }
+
+    // A generic variable in the declaration is not a resolved type at
+    // an incomplete call. A variable in a checked specialization, on
+    // the other hand, can be the caller's own type parameter.
+    func lsp_unbound_type(view self, ty: usize) -> bool {
+        if ty <= UNIT { return false }
+        t := self.shape(ty)
+        return t.tag == PARAM || self.lsp_unbound_type(t.a) || self.lsp_unbound_type(t.b)
+    }
+
+    func lsp_signature_type(view self, ty: usize, instantiated: bool, label: edit[str.String]) {
+        if !instantiated && self.lsp_unbound_type(ty) { label.push(63u8); return }
+        t := self.shape(ty)
+        if t.tag == FUNCTION && t.b == UNIT {
+            if t.key == 0usize { label.push_str("func(") } else { label.push_str("closure(") }
+            self.describe_list(t.a, label)
+            label.push(41u8)
+        } else {
+            self.describe(ty, label)
+        }
+    }
+
+    func lsp_write_signature(view self, f: view[Unit], target: Ref, ty: usize, active: usize, o: edit[str.String]) {
+        params := f.ast.child(target.node, 2usize)
+        sig := self.shape(ty)
+        instantiated := sig.tag == FUNCTION
+        if !instantiated {
+            // An unfinished call often fails arity checking before the
+            // checker records a specialization. Keep the declared types.
+            sig = self.shape(self.facts.as_view()[self.offsets.as_view()[target.file] + target.node])
+        }
+        link := sig.a
+        label := str.String.from(f.ast.spelling(target.node))
+        label.push(40u8)
+        ranges := str.String.new()
+        count := 0usize
+        units := lsp_column(label.as_view(), 0usize, label.len(), false)
+        for i in 0usize..f.ast.child_count(params) {
+            p := f.ast.child(params, i)
+            if f.ast.flagged(p, syntax.F_VIEW) {
+                if !instantiated { link = self.shape(link).b }
+                continue
+            }
+            if count != 0usize {
+                label.push_str(", ")
+                units = units + 2usize
+                ranges.push(44u8)
+            }
+            count = count + 1usize
+            // Parameter offsets in labels are always UTF-16, even when
+            // the client negotiated UTF-8 for document positions.
+            ranges.push_str("{\"label\":[")
+            ranges.push_u64(u64(units))
+            start := label.len()
+            label.push_str(f.ast.spelling(p))
+            label.push_str(": ")
+            param := self.shape(link)
+            mode := param.key
+            if link == 0usize { mode = usize(f.ast.number(p)) }
+            if mode == 3usize { label.push_str("own ") }
+            if mode == 4usize { label.push_str("out ") }
+            self.lsp_signature_type(param.a, instantiated, label)
+            link = param.b
+            units = units + lsp_column(label.as_view(), start, label.len(), false)
+            ranges.push(44u8)
+            ranges.push_u64(u64(units))
+            ranges.push_str("]}")
+        }
+        label.push(41u8)
+        if f.ast.child_count(f.ast.child(target.node, 3usize)) != 0usize {
+            label.push_str(" -> ")
+            self.lsp_signature_type(sig.b, instantiated, label)
+        }
+        index := active
+        if count == 0usize { index = 0usize } else if index >= count { index = count - 1usize }
+        o.push_str("{\"signatures\":[{\"label\":")
+        json.write_string(label.as_view(), o)
+        o.push_str(",\"parameters\":[")
+        o.push_str(ranges.as_view())
+        o.push_str("]}],\"activeSignature\":0,\"activeParameter\":")
+        o.push_u64(u64(index))
+        o.push(125u8)
+    }
+}

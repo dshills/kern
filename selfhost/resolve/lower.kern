@@ -14,6 +14,14 @@ func binding_span(f: view[Unit], n: usize) -> ir.Span {
 }
 
 func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline]) {
+    report := new_ownership_report()
+    generate_with_report(g, idx, c, emit, costs, text, tests, errors, split, units, gate, report)
+    if emit == EXPLAIN_OWNERSHIP && errors.len() == 0usize { ownership_rows(g, report, text) }
+}
+
+// Keep ownership indexed by declaration until the CLI needs source order.
+// Editor hovers consume the same rows directly, without a JSON round trip.
+func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline], places: edit[OwnershipReport]) {
     if c.deferred != 0usize {
         errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types")
         return
@@ -127,8 +135,8 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
     }
     if emit == CHECK_POLICY { policy_errors(g, idx, c, ctx, program, errors); return }
     if emit == EXPLAIN_OWNERSHIP {
-        report := replace(ctx.report, new_ownership_report())
-        ownership_rows(g, ctx, program, c, report, text)
+        places = replace(ctx.report, new_ownership_report())
+        finish_ownership(g, ctx, program, c, places)
         return
     }
     // Trace the original calls before release inlining removes them.

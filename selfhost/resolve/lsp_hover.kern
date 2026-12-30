@@ -70,141 +70,85 @@ func lsp_signature(f: view[Unit], c: view[Typing], hit: LspName, id: usize, o: e
     if id == 0usize { ty = c.facts.as_view()[c.offsets.as_view()[hit.target.file] + n] }
     if (local || k == syntax.N_FUNC || k == syntax.N_FIELD) && ty != 0usize {
         o.push_str(": ")
-        t := c.shape(ty)
-        if t.tag == FUNCTION && t.b == UNIT {
-            if t.key == 0usize { o.push_str("func(") } else { o.push_str("closure(") }
-            c.describe_list(t.a, o)
-            o.push(41u8)
-        } else {
-            c.describe(ty, o)
-        }
+        c.lsp_signature_type(ty, true, o)
     }
     return local && id != 0usize
 }
 
-func lsp_hover_offset(span: edit[json.Value], name: view[]u8) -> usize {
-    field := lsp_field(span, name)
-    match json.as_u64(field) {
-        Some(off) => return usize(off)
-        None => return 0usize
+func lsp_hover_contract(f: view[Unit], list: usize, kind: view[]u8, o: edit[str.String]) {
+    for i in 0usize..f.ast.child_count(list) {
+        clause := f.ast.string_literal(f.ast.child(list, i))
+        o.push(10u8)
+        o.push_str(kind)
+        o.push(32u8)
+        o.push_str(clause.as_view())
+        o.push(10u8)
     }
 }
 
-func lsp_hover_contract(clauses_by_kind: edit[json.Value], kind: view[]u8, o: edit[str.String]) {
-    match lsp_field(clauses_by_kind, kind) {
-        Array(clauses) => {
-            for clause in clauses.as_view() {
-                match clause {
-                    Text(s) => {
-                        o.push(10u8)
-                        o.push_str(kind)
-                        o.push(32u8)
-                        o.push_str(s.as_view())
-                        o.push(10u8)
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
+func lsp_render_place(row: view[PlaceRow], f: view[Unit], utf8: bool, o: edit[str.String]) {
+    lines := lsp_lines(f.ast.source(), utf8)
+    if row.access { o.push_str("\nstate: access\n") } else { o.push_str("\nstate: owned\n") }
+    if row.events.len() != 0usize { o.push(10u8) }
+    for event in row.events.as_view() {
+        o.push_str("- ")
+        event.write_kind(o)
+        o.push_str(" at line ")
+        o.push_u64(u64(lines.position(f.ast.source(), event.at.Start).line + 1usize))
+        o.push(10u8)
+    }
+    if row.cleanup.End != 0usize {
+        o.push_str("\ndropped at line ")
+        o.push_u64(u64(lines.position(f.ast.source(), row.cleanup.Start).line + 1usize))
+        o.push(10u8)
+    }
+    if row.contract_node != 0usize {
+        lsp_hover_contract(f, f.ast.child(row.contract_node, 1usize), "requires", o)
+        lsp_hover_contract(f, f.ast.child(row.contract_node, 2usize), "ensures", o)
+        lsp_hover_contract(f, f.ast.child(row.contract_node, 0usize), "invariant", o)
     }
 }
 
-func lsp_render_place(row: edit[json.Value], src: view[]u8, utf8: bool, o: edit[str.String]) {
-    lines := lsp_lines(src, utf8)
-    state := lsp_string(lsp_field(row, "state"))
-    o.push_str("\nstate: ")
-    o.push_str(state.as_view())
-    o.push(10u8)
-    match lsp_field(row, "accesses") {
-        Array(events) => {
-            if events.len() != 0usize { o.push(10u8) }
-            for i in 0usize..events.len() {
-                kind := lsp_string(lsp_field(events.at(i), "kind"))
-                span := lsp_field(events.at(i), "span")
-                off := lsp_hover_offset(span, "start")
-                o.push_str("- ")
-                o.push_str(kind.as_view())
-                o.push_str(" at line ")
-                o.push_u64(u64(lines.position(src, off).line + 1usize))
-                o.push(10u8)
-            }
-        }
-        _ => {}
-    }
-    cleanup := lsp_field(row, "drop_at")
-    match cleanup {
-        Null => {}
-        _ => {
-            at := lsp_field(cleanup, "span")
-            off := lsp_hover_offset(at, "start")
-            o.push_str("\ndropped at line ")
-            o.push_u64(u64(lines.position(src, off).line + 1usize))
-            o.push(10u8)
-        }
-    }
-    clauses_by_kind := lsp_field(row, "contract")
-    lsp_hover_contract(clauses_by_kind, "requires", o)
-    lsp_hover_contract(clauses_by_kind, "ensures", o)
-    lsp_hover_contract(clauses_by_kind, "invariant", o)
-}
-
-func lsp_hover_place(g: edit[Graph], idx: view[Index], c: edit[Typing], hit: LspName, id: usize, utf8: bool, o: edit[str.String]) {
-    sym := c.symbols.as_view()[id]
-    n := hit.target.node
-    at := ir_span(g.files.get(hit.target.file), n)
-    if sym.kind == syntax.N_NAME || sym.kind == syntax.N_FOR {
-        at = loop_span(g.files.get(hit.target.file), n, hit.second)
-    }
-    if sym.kind == syntax.N_PBIND {
-        if sym.origin != 0usize { return }
-        at.End = g.files.get(hit.target.file).ast.end(sym.source)
-    }
-    // Query at the declaration even for a use. The initializer may also
-    // contain bindings, so match the complete place span in the result.
-    query := OwnershipSpan { file: hit.target.file, start: at.Start, end: at.End }
-    g.ownership = query
-    rows := str.String.from("[")
+// A single lowering already visits every function in the file. Keep its
+// indexed rows with the validated graph, never the IR or rendered ranges.
+func lsp_hover_places(g: edit[Graph], a: edit[LspAnalysis], file: usize) {
+    if a.place_file == file { return }
+    g.ownership = OwnershipSpan { file: file, start: 0usize, end: len(g.files.get(file).ast.source()) }
     tests := Vec[TestSpec].new()
     errors := new_diagnostics()
     units := Vec[str.String].new()
     gate := new_gate_baseline()
-    generate(g, idx, c, EXPLAIN_OWNERSHIP, NoCosts, rows, tests, errors, false, units, gate)
-    if errors.len() != 0usize { return }
-    rows.push(93u8)
-    match json.parse(rows.as_view()) {
-        Err(e) => {}
-        Ok(v) => {
-            match v {
-                Array(items) => {
-                    for i in 0usize..items.len() {
-                        with row := items.at(i) {
-                            loc := lsp_field(row, "loc")
-                            span := lsp_field(loc, "span")
-                            if lsp_hover_offset(span, "start") == query.start && lsp_hover_offset(span, "end") == query.end {
-                                lsp_render_place(row, g.files.get(query.file).ast.source(), utf8, o)
-                                return
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+    text := str.String.new()
+    // Inspection qualifies names and walks files. Restore both for
+    // future signatures. Interned specializations only append new IDs.
+    offset := a.types.offset
+    prefixes := take(a.types.prefixes)
+    generate_with_report(g, a.idx, a.types, EXPLAIN_OWNERSHIP, NoCosts, text, tests, errors, false, units, gate, a.places)
+    a.types.prefixes = prefixes
+    a.types.offset = offset
+    if errors.len() != 0usize {
+        a.valid = false
+        a.places = new_ownership_report()
+        return
     }
+    a.place_file = file
 }
 
-func lsp_hover(g: edit[Graph], idx: view[Index], c: edit[Typing], hit: LspName, valid: bool, utf8: bool, o: edit[str.String]) -> bool {
-    if hit.end <= hit.start { o.push_str("null"); return false }
-    id := lsp_hover_id(c, hit)
+func lsp_hover(g: edit[Graph], a: edit[LspAnalysis], hit: LspName, utf8: bool, o: edit[str.String]) {
+    id := lsp_hover_id(a.types, hit)
     text := str.String.from("```kern\n")
-    local := lsp_signature(g.files.get(hit.target.file), c, hit, id, text)
+    local := lsp_signature(g.files.get(hit.target.file), a.types, hit, id, text)
     text.push_str("\n```\n")
-    if valid && local { lsp_hover_place(g, idx, c, hit, id, utf8, text) }
+    if a.valid && local {
+        lsp_hover_places(g, a, hit.target.file)
+        if id < a.places.index.len() {
+            pos := a.places.index.as_view()[id]
+            if pos != 0usize { lsp_render_place(a.places.rows.get(pos - 1usize), g.files.get(hit.target.file), utf8, text) }
+        }
+    }
     o.push_str("{\"contents\":{\"kind\":\"markdown\",\"value\":")
     json.write_string(text.as_view(), o)
     o.push_str("},\"range\":")
     lsp_range(g.files.get(hit.file).ast.source(), hit.start, hit.end, utf8, o)
     o.push(125u8)
-    return valid && local
 }

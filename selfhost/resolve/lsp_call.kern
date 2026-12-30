@@ -1,0 +1,76 @@
+module resolve
+
+// A comment may itself contain delimiters, including the apparent
+// opening parenthesis after a callee.
+func lsp_call_trivia(src: view[]u8, from: usize) -> usize {
+    i := from
+    while i < len(src) {
+        c := src[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i = i + 1usize
+        } else if c == 47u8 && i + 1usize < len(src) && src[i + 1usize] == 47u8 {
+            while i < len(src) && src[i] != 10u8 { i = i + 1usize }
+        } else { break }
+    }
+    return i
+}
+
+func lsp_open_paren(src: view[]u8, from: usize) -> usize {
+    i := lsp_call_trivia(src, from)
+    if i < len(src) && src[i] == 40u8 { return i }
+    return len(src)
+}
+
+// Signature requests can stop in the middle of an escape or a quoted
+// character. Scan the prefix directly, keeping only expected closers.
+func lsp_scan_call(src: view[]u8, from: usize, stack: edit[Vec[u8]]) -> usize {
+    commas := 0usize
+    i := lsp_call_trivia(src, from)
+    while i < len(src) {
+        c := src[i]
+        i = i + 1usize
+        if c == 34u8 || c == 39u8 {
+            while i < len(src) {
+                b := src[i]
+                i = i + 1usize
+                if b == c { break }
+                if b == 92u8 && i < len(src) { i = i + 1usize }
+            }
+        } else if c == 40u8 {
+            stack.push(41u8)
+        } else if c == 91u8 {
+            stack.push(93u8)
+        } else if c == 123u8 {
+            stack.push(125u8)
+        } else if c == 41u8 || c == 93u8 || c == 125u8 {
+            if stack.len() != 0usize { closed := stack.pop() }
+        } else if c == 44u8 && stack.len() == 0usize {
+            commas = commas + 1usize
+        }
+        i = lsp_call_trivia(src, i)
+    }
+    return commas
+}
+
+func lsp_argument_index(src: view[]u8, from: usize, off: usize) -> usize {
+    stack := Vec[u8].new()
+    if off >= len(src) { return lsp_scan_call(src, from, stack) }
+    return lsp_scan_call(src[:off], from, stack)
+}
+
+func lsp_closers(src: view[]u8) -> Vec[u8] {
+    stack := Vec[u8].new()
+    commas := lsp_scan_call(src, 0usize, stack)
+    result := Vec[u8].new()
+    while stack.len() != 0usize {
+        match stack.pop() {
+            Some(c) => {
+                // Repair only the calls and indexes inside the current block.
+                if c == 125u8 { break }
+                result.push(c)
+            }
+            None => break
+        }
+    }
+    return result
+}

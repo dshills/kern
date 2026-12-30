@@ -1,0 +1,34 @@
+module resolve
+import "std/str"
+
+func test_lsp_call_paren() {
+    expect(lsp_open_paren("f(x)", 1usize) == 1usize)
+    src := str.String.from("f \t// (\r\n (")
+    expect(lsp_open_paren(src.as_view(), 1usize) == src.len() - 1usize)
+    expect(lsp_open_paren("f + g()", 1usize) == 7usize)
+    expect(lsp_open_paren("f // (", 1usize) == 6usize)
+    expect(lsp_open_paren("f", 1usize) == 1usize)
+}
+
+func test_lsp_call_argument_index() {
+    src := str.String.from("f(a, nested(1, 2), [1, 2], Point { x: 1, y: 2 }, \"a,\\\"b\", ',', // ,)\n x)")
+    expect(lsp_argument_index(src.as_view(), 2usize, 3usize) == 0usize)
+    expect(lsp_argument_index(src.as_view(), 2usize, 4usize) == 1usize)
+    expect(lsp_argument_index(src.as_view(), 2usize, 15usize) == 1usize)
+    expect(lsp_argument_index(src.as_view(), 2usize, src.len() - 1usize) == 6usize)
+    expect(lsp_argument_index("f(a, \"b,c\", d)", 2usize, 9usize) == 1usize)
+    expect(lsp_argument_index("f()", 2usize, 2usize) == 0usize)
+}
+
+func test_lsp_call_closers() {
+    nested := lsp_closers("func f() {\n    x := a(b[c(\"(\" // (\n")
+    expect(str.equal(nested.as_view(), ")])"))
+    block := lsp_closers("outer(func() { inner(x[")
+    expect(str.equal(block.as_view(), "])"))
+    quotes := lsp_closers("f(')', \"(\\\"[\", \"unfinished, ]\\")
+    expect(str.equal(quotes.as_view(), ")"))
+    closed := lsp_closers("f(Point { x: g(a[1]) })")
+    expect(closed.len() == 0usize)
+    broken := lsp_closers("))]f(")
+    expect(str.equal(broken.as_view(), ")"))
+}

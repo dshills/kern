@@ -677,6 +677,44 @@ before and after these changes for all 182 runtime fixtures. We repeated
 the comparison when adding per-test process isolation. All 364 modules
 per host matched byte for byte across debug and release in both checks.
 
+## Native ownership hover and signature help
+
+The [editor checks](../../tests/selfhost_lsp_nav_test.go) ask for two
+different declarations named `v`, then return to the first. Changing a move
+into a read after the declaration must replace its consume event with a
+drop. An unrelated name error must suppress ownership information while
+keeping the local's type. The [signature tests](../../tests/selfhost_lsp_signature_test.go)
+exercise an unfinished nested call, a concrete generic receiver, an
+explicit type argument and a subsequent edit at the original cursor.
+A wrong argument count still fails checking.
+
+The [hover benchmark](../../bench/dev/selfhost_lsp.py) opened the same
+167-file compiler with the previous release-mode build from `bb53636`
+and the new one. It alternated between `args` and `n` in the entry file.
+The table gives median round-trip milliseconds over seven rounds with
+other tests running. The first query includes resolution and lowering
+and is a separate single observation.
+
+| Host | First query, new | Repeated `args`, previous | Repeated `args`, new | Alternate `n`, new |
+| --- | ---: | ---: | ---: | ---: |
+| macOS arm64 | 443.68 | 386.74 | 5.03 | 4.68 |
+| Linux x86-64 | 312.73 | 257.40 | 1.10 | 1.08 |
+
+The speedup applies to an unchanged program. The server revalidates the
+source graph before reusing the file's ownership rows. To reproduce,
+run `python3 bench/dev/selfhost_lsp.py --hover --rounds 7` once per build
+using `--compiler PATH` with the same checkout.
+
+On both hosts, the new compiler passed 94 internal tests in debug and
+release, compiled all 181 single-file runtime fixtures, and matched the
+interpreter in 640 generated comparisons across both optimization modes
+(seeds 689–720 and 1041–1072). AddressSanitizer on the condition-variable
+handoff and ThreadSanitizer on the message-passing test produced the
+expected output with zero live allocations at exit. The relocated native
+kits reproduced their archives and recovered from failed updates. These
+checks cover the hosted development compiler. The [release workflow](../releasing.md)
+still builds the Go driver.
+
 ## Rebuilding the native compiler with cached objects
 
 At the first native object-cache milestone, each trial ran

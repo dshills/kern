@@ -221,7 +221,8 @@ func count(m: view[map.Map[u64, u64]], f: view[Fixed]) -> u64 {
 }
 
 func TestSelfhostLSPHover(t *testing.T) {
-	const src = `module app
+	src := `module app
+contract { requires "at least one item" }
 func total(v: own Vec[u64]) -> u64 {
     return v.get(0usize)
 }
@@ -251,15 +252,28 @@ func main() -> i32 {
 		}
 		return got.Contents.Value
 	}
-	hover("v.push", "v", "Vec[u64]", "state: owned", "consume")
-	hover("v.get", "v", "Vec[u64]", "state: owned", "dropped")
+	first := hover("v.push", "v", "Vec[u64]", "state: owned", "consume")
+	hover("v.get", "v", "Vec[u64]", "state: owned", "dropped", "requires at least one item")
 	hover("total(move", "total", "total", "own", "u64")
 	hover("Vec[u64].new", "Vec", "type Vec")
 	hover("v: own Vec[u64]", "v: own Vec[u64]", "param own v", "dropped")
 	c.navigate("hover", navToken(t, uri, src, "func main", "func"), false, nil)
 
+	if again := hover("v.push", "v", "consume"); again != first {
+		t.Errorf("hover changed after visiting a second v: %q vs %q", first, again)
+	}
+	// An edit after the declaration changes its lifetime. The same
+	// offset and type now describe a local with a drop, not a move.
+	src = strings.Replace(src, "total(move v)", "v.get(0usize)", 1)
+	if ds := c.changeNavigation(uri, src); len(ds) != 0 {
+		t.Fatalf("unexpected diagnostics after edit: %+v", ds)
+	}
+	if text := hover("v.push", "v", "Vec[u64]", "state: owned", "dropped"); strings.Contains(text, "consume") {
+		t.Errorf("hover kept a stale move: %q", text)
+	}
 	// Keep type information during a broken edit, but discard stale ownership facts.
-	if ds := c.changeNavigation(uri, src+"func bad() -> u64 { return nope }\n"); len(ds) == 0 {
+	c.write(lspFrame(fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":%q,"version":3},"contentChanges":[{"text":%q}]}}`, uri, src+"func bad() -> u64 { return nope }\n")))
+	if ds := c.publication(uri, 3); len(ds) == 0 {
 		t.Fatal("expected a diagnostic for the unresolved name")
 	}
 	if text := hover("v.push", "v", "Vec[u64]"); strings.Contains(text, "state:") || strings.Contains(text, "consume") {

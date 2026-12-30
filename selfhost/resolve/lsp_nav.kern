@@ -7,7 +7,10 @@ import "std/str"
 import "syntax"
 
 struct LspName { file: usize; start: usize; end: usize; target: Ref; second: bool; decl: bool }
-struct LspAnalysis nocopy { idx: Index; types: Typing; names: Vec[LspName]; valid: bool }
+struct LspAnalysis nocopy {
+    idx: Index; types: Typing; names: Vec[LspName]; valid: bool
+    places: OwnershipReport; place_file: usize
+}
 struct LspNavigation nocopy { last: LspBaseline; analysis: Option[LspAnalysis] }
 
 func lsp_empty_navigation() -> LspNavigation {
@@ -15,7 +18,7 @@ func lsp_empty_navigation() -> LspNavigation {
 }
 
 func lsp_navigation(method: view[]u8) -> bool {
-    return str.equal(method, "textDocument/definition") || str.equal(method, "textDocument/references") || str.equal(method, "textDocument/hover")
+    return str.equal(method, "textDocument/definition") || str.equal(method, "textDocument/references") || str.equal(method, "textDocument/hover") || str.equal(method, "textDocument/signatureHelp")
 }
 
 func lsp_record_name(g: view[Graph], site: Ref, d: Decl, decl: bool, names: edit[Vec[LspName]]) {
@@ -79,7 +82,7 @@ func lsp_analyze(g: edit[Graph], cfg: view[Driver]) -> Option[LspAnalysis] {
     }
     valid := complete && findings.len() == 0usize && c.deferred == 0usize
     if valid { lsp_member_names(g, idx, c, names) }
-    return Some(LspAnalysis { idx: idx, types: c, names: names, valid: valid })
+    return Some(LspAnalysis { idx: idx, types: c, names: names, valid: valid, places: new_ownership_report(), place_file: g.files.len() })
 }
 
 func lsp_hit(g: view[Graph], names: view[]LspName, file: usize, offset: usize, hover: bool) -> LspName {
@@ -166,13 +169,48 @@ impl LspSession {
         if refs { o.push(93u8) }
     }
 
-    func lookup_name(view self, path: view[]u8, cfg: view[Driver], pos: LspPosition, hover: bool, refs: bool, include: bool, cache: edit[LspNavigation], o: edit[str.String]) {
+    // Retry only when there was no enclosing call. The private overlay
+    // precedes the real buffers and is discarded along with its analysis.
+    func retry_signature(view self, path: view[]u8, pos: LspPosition, cfg: view[Driver], o: edit[str.String]) {
+        i := self.holder(path)
+        if i == self.docs.len() { return }
+        off := lsp_offset(self.docs.get(i).text.as_view(), pos, self.utf8)
+        closers := lsp_closers(self.docs.get(i).text.as_view()[:off])
+        if closers.len() == 0usize { return }
+        repaired := Vec[u8].new()
+        repaired.extend(self.docs.get(i).text.as_view()[:off])
+        repaired.extend(closers.as_view())
+        repaired.extend(self.docs.get(i).text.as_view()[off:])
+        g := new_graph()
+        g.overlays.push(SourceOverlay { path: str.String.from(path), data: repaired })
+        config := str.String.new()
+        errors := new_diagnostics()
+        self.load_program(path, cfg, g, config, errors)
+        if errors.len() != 0usize || g.files.len() == 0usize { return }
+        match lsp_analyze(g, cfg) {
+            None => {}
+            Some(a) => {
+                for file in 0usize..g.files.len() {
+                    if g.files.get(file).path.equals(path) {
+                        found := lsp_signature_help(g, a, file, off, o)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    func lookup_name(view self, path: view[]u8, cfg: view[Driver], pos: LspPosition, method: view[]u8, include: bool, cache: edit[LspNavigation], o: edit[str.String]) -> bool {
+        hover := str.equal(method, "textDocument/hover")
+        refs := str.equal(method, "textDocument/references")
+        signature := str.equal(method, "textDocument/signatureHelp")
+        found := false
         g := new_graph()
         g.prior = take(cache.last.trees)
         errors := new_diagnostics()
         config := str.String.new()
         self.load_program(path, cfg, g, config, errors)
-        if errors.len() != 0usize || g.files.len() == 0usize { cache.analysis = None; return }
+        if errors.len() != 0usize || g.files.len() == 0usize { cache.analysis = None; return false }
         // Revalidate imports and overlays even when the requesting buffer
         // did not change. All offsets and type IDs belong to this graph.
         if g.reused != g.files.len() || g.prior.len() != g.files.len() || !cache.last.config.equals(config.as_view()) {
@@ -182,34 +220,38 @@ impl LspSession {
         match cache.analysis { None => fresh = true; Some(previous) => {} }
         if fresh { cache.analysis = lsp_analyze(g, cfg) }
         match replace(cache.analysis, None) {
-            None => return
+            None => return false
             Some(a) => {
                 hit := zero[LspName]()
                 for i in 0usize..g.files.len() {
                     if g.files.get(i).path.equals(path) {
-                        hit = lsp_hit(g, a.names.as_view(), i, lsp_offset(g.files.get(i).ast.source(), pos, self.utf8), hover)
+                        off := lsp_offset(g.files.get(i).ast.source(), pos, self.utf8)
+                        if signature {
+                            found = lsp_signature_help(g, a, i, off, o)
+                        } else {
+                            hit = lsp_hit(g, a.names.as_view(), i, off, hover)
+                            found = hit.end != 0usize
+                        }
                         break
                     }
                 }
-                lowered := false
                 if hit.end != 0usize {
                     if hover {
-                        lowered = lsp_hover(g, a.idx, a.types, hit, a.valid, self.utf8, o)
+                        lsp_hover(g, a, hit, self.utf8, o)
                     } else {
                         self.locations(g, a.names.as_view(), hit, refs, include, o)
                     }
                 }
-                // Ownership lowering can mutate the type arena.
-                if !lowered && a.valid { cache.analysis = Some(a) } else { drop(a) }
+                if a.valid { cache.analysis = Some(a) } else { drop(a) }
             }
         }
         cache.last.trees = checked_units(g)
         cache.last.config = config
+        return found
     }
 
     func navigate(edit self, id: view[]u8, method: view[]u8, params: own json.Value, i: usize, cfg: view[Driver]) -> Result[(), io.IoErr] {
         refs := str.equal(method, "textDocument/references")
-        hover := str.equal(method, "textDocument/hover")
         include := false
         if refs {
             context := lsp_field(params, "context")
@@ -227,8 +269,11 @@ impl LspSession {
                 if i < self.docs.len() && str.ends_with(self.docs.get(i).path.as_view(), ".kern") {
                     path := str.String.from(self.docs.get(i).path.as_view())
                     cache := replace(self.nav, lsp_empty_navigation())
-                    self.lookup_name(path.as_view(), cfg, pos, hover, refs, include, cache, result)
+                    found := self.lookup_name(path.as_view(), cfg, pos, method, include, cache, result)
                     self.nav = cache
+                    if !found && str.equal(method, "textDocument/signatureHelp") {
+                        self.retry_signature(path.as_view(), pos, cfg, result)
+                    }
                 }
             }
         }

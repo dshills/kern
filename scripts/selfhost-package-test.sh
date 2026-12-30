@@ -71,12 +71,16 @@ bin/kern dev --help | cmp - "$tmp/help"
         send_frame '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///kern-unsaved-example/app.kern","version":1,"languageId":"kern","text":"module app\nfunc f() -> i32 { return missing }\n"}}}'
         send_frame '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///kern-unsaved-example/app.kern","version":2},"contentChanges":[{"text":"module app\nfunc f() -> i32 { x := 1i32; return x }\n"}]}}'
         send_frame '{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///kern-unsaved-example/app.kern"},"position":{"line":1,"character":36}}}'
+        send_frame '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///kern-unsaved-example/app.kern","version":3},"contentChanges":[{"text":"module app\nfunc add(a: u64, b: u64) -> u64 { return a + b }\nfunc f() -> u64 { return add(1u64, 2u64) }\n"}]}}'
+        send_frame '{"jsonrpc":"2.0","id":4,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///kern-unsaved-example/app.kern"},"position":{"line":2,"character":35}}}'
         send_frame '{"jsonrpc":"2.0","id":2,"method":"shutdown"}'
         send_frame '{"jsonrpc":"2.0","method":"exit"}'
     ) | kern lsp > "$tmp/editor"
     grep -Fq '"documentFormattingProvider":true' "$tmp/editor"
     grep -Fq '"code":"NAME_UNRESOLVED"' "$tmp/editor"
     grep -Fq '"id":3,"result":{"uri":"file:///kern-unsaved-example/app.kern","range":{"start":{"line":1,"character":18},"end":{"line":1,"character":19}}}' "$tmp/editor"
+    grep -Fq '"id":4,"result":{"signatures":[{"label":"add(a: u64, b: u64) -> u64"' "$tmp/editor"
+    grep -Fq '"activeParameter":1' "$tmp/editor"
     grep -Fq '"id":2,"result":null' "$tmp/editor"
 )
 starter=cmd/kern/guide/starter/app_test.kern

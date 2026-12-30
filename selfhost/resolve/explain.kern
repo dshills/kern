@@ -219,6 +219,12 @@ func place_location(path: view[]u8, at: ir.Span, o: edit[str.String]) {
     o.push(125u8)
 }
 
+impl PlaceEvent {
+    func write_kind(view self, o: edit[str.String]) {
+        if self.mode == 1usize { o.push_str("view") } else if self.mode == 3usize { o.push_str("consume") } else { o.push_str("edit") }
+    }
+}
+
 impl PlaceRow {
     func write(view self, f: view[Unit], path: view[]u8, o: edit[str.String]) {
         o.push_str("{\"loc\":")
@@ -231,7 +237,7 @@ impl PlaceRow {
             if i != 0usize { o.push(44u8) }
             e := self.events.as_view()[i]
             o.push_str("{\"kind\":\"")
-            if e.mode == 1usize { o.push_str("view") } else if e.mode == 3usize { o.push_str("consume") } else { o.push_str("edit") }
+            e.write_kind(o)
             o.push_str("\",\"span\":{\"start\":")
             o.push_u64(u64(e.at.Start))
             o.push_str(",\"end\":")
@@ -256,7 +262,7 @@ impl PlaceRow {
     }
 }
 
-func ownership_rows(g: view[Graph], ctx: view[Lowering], program: view[ir.Program], c: view[Typing], report: edit[OwnershipReport], o: edit[str.String]) {
+func finish_ownership(g: view[Graph], ctx: view[Lowering], program: view[ir.Program], c: view[Typing], report: edit[OwnershipReport]) {
     with f := g.files.get(g.ownership.file) {
         for i in 0usize..ctx.work.len() {
             def := ctx.templates.as_view()[ctx.work.as_view()[i].scope]
@@ -265,6 +271,12 @@ func ownership_rows(g: view[Graph], ctx: view[Lowering], program: view[ir.Progra
             report.frame = ir_span(f, def.node)
             report.finish_frame(f, def.node, program.Funcs.get(i), c)
         }
+    }
+}
+
+// Sorting invalidates the declaration index. Only sort for CLI output.
+func ownership_rows(g: view[Graph], report: edit[OwnershipReport], o: edit[str.String]) {
+    with f := g.files.get(g.ownership.file) {
         // Resolution can visit a closure initializer before its binding.
         for i in 1usize..report.rows.len() {
             j := i

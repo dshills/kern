@@ -187,6 +187,7 @@ impl LspSession {
             if utf8 { o.push_str("\"utf-8\"") } else { o.push_str("\"utf-16\"") }
             o.push_str(",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"documentFormattingProvider\":true,\"documentSymbolProvider\":true")
             o.push_str(",\"definitionProvider\":true,\"referencesProvider\":true,\"hoverProvider\":true")
+            o.push_str(",\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]}")
             if self.literal {
                 o.push_str(",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}")
             } else { o.push_str(",\"codeActionProvider\":true") }

@@ -70,7 +70,25 @@ def edit(proc, version, text, expected, inventory):
     return elapsed
 
 
-def measure(proc, rounds):
+def hover_sample(proc, request, text, site, signature):
+    if text.count(site) != 1:
+        raise RuntimeError(f"expected one declaration of {site!r}")
+    prefix = text[:text.index(site)]
+    column = len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2
+    pos = {"line": prefix.count("\n"), "character": column}
+    start = time.perf_counter_ns()
+    send(proc, "textDocument/hover", {"textDocument": {"uri": URI}, "position": pos}, request)
+    reply = receive(proc)
+    elapsed = time.perf_counter_ns() - start
+    result = reply.get("result") or {}
+    body = result.get("contents", {}).get("value", "")
+    if (reply.get("id") != request or signature not in body or "state: owned" not in body
+            or result.get("range", {}).get("start") != pos):
+        raise RuntimeError(f"incorrect ownership hover for {site!r}: {reply}")
+    return elapsed, result
+
+
+def measure(proc, rounds, hover=False):
     text = ENTRY.read_text()
     broken = text.replace("args := io.args()", "args := noSuchInput()", 1)
     changed = text.replace("return 2i32", "return 3i32", 1)
@@ -85,13 +103,27 @@ def measure(proc, rounds):
     print(f"open {len(files)} files: {opened / 1e6:.2f} ms", file=sys.stderr)
     samples = []
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(["round", "error_ns", "repair_ns", "body_ns", "restore_ns"])
+    metrics = ["repeat", "other_local"] if hover else ["error", "repair", "body", "restore"]
+    writer.writerow(["round", *(m + "_ns" for m in metrics)])
+    if hover:
+        sites = [("args := io.args()", "local args: Vec[Vec[u8]]"), ("n := args.len()", "local n: usize")]
+        version += 1
+        first, initial = hover_sample(proc, version, text, *sites[0])
+        print(f"first local hover: {first / 1e6:.2f} ms", file=sys.stderr)
     for i in range(rounds):
         row = []
-        for source in (broken, text, changed, text):
-            version += 1
-            expected = [(URI, "NAME_UNRESOLVED")] if source == broken else []
-            row.append(edit(proc, version, source, expected, files))
+        if hover:
+            for index, site in enumerate(sites):
+                version += 1
+                elapsed, result = hover_sample(proc, version, text, *site)
+                if index == 0 and result != initial:
+                    raise RuntimeError("ownership changed without an edit")
+                row.append(elapsed)
+        else:
+            for source in (broken, text, changed, text):
+                version += 1
+                expected = [(URI, "NAME_UNRESOLVED")] if source == broken else []
+                row.append(edit(proc, version, source, expected, files))
         writer.writerow([i + 1, *row])
         samples.append(row)
     send(proc, "shutdown", request=version + 1)
@@ -102,7 +134,7 @@ def measure(proc, rounds):
     if proc.wait(timeout=10) or ENTRY.read_text() != text:
         raise RuntimeError("server failure or modified input")
     ms = [round(statistics.median(ns) / 1e6, 2) for ns in zip(*samples)]
-    print("median ms (error, repair, body, restore)", *ms, file=sys.stderr)
+    print(f"median ms ({', '.join(metrics)})", *ms, file=sys.stderr)
 
 
 def timeout(signum, frame):
@@ -113,6 +145,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "dist/bootstrap/kern-self")
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--hover", action="store_true", help="measure repeated ownership queries on two locals")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -122,7 +155,7 @@ def main():
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         signal.alarm(60 + 20 * args.rounds)
         try:
-            measure(proc, args.rounds)
+            measure(proc, args.rounds, args.hover)
         finally:
             signal.alarm(0)
             if proc.poll() is None:

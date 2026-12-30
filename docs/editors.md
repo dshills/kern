@@ -24,8 +24,13 @@ check, where it is borrowed, consumed or dropped. While a function has an
 unresolved name, hover can still show types in other functions. Member
 navigation and ownership details require a clean check.
 
-Use the Go server for rename, completion, signature help and its
-per-module cache.
+Signature help shows the parameter names and types as you type a call.
+It tracks the innermost call, highlights the active argument and omits
+the method receiver. For example, after `xs.push(` on a `Vec[u64]` it
+shows `push(v: own u64)`. An unfinished call can be checked with temporary
+closing delimiters. This leaves your buffer and diagnostics unchanged.
+
+Use the Go server for rename, completion and its per-module cache.
 
 ## What the Go server provides
 

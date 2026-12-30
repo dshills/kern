@@ -147,12 +147,22 @@ from a partially checked diagnostics baseline. After a name error confined
 to function bodies, unaffected bodies can still supply hover types.
 
 [Hover](resolve/lsp_hover.kern) uses the type printer and the compiler's
-ownership report. A local hover can lower the program and discards the
-mutable type arena afterward. Ownership details and member navigation
-require a clean check. Embedded library declarations have no editor
-locations. The native server lacks the Go server's batching, per-module
-cache, panic recovery, inferred outline types, rename,
-completion and signature help. The [editor guide](../docs/editors.md)
+ownership report. The first local hover lowers the program and retains
+the requested file's ownership rows, indexed by declaration ID. Subsequent
+hovers reuse these rows while the navigation snapshot is valid. The IR
+is discarded. Only the command line sorts rows and serializes them to
+JSON. Ownership details and member navigation require a clean check.
+Embedded library declarations have no editor locations.
+
+[Signature help](resolve/lsp_signature.kern) pairs the declaration's
+parameter names with the specialized callee type. The checker preserves
+known type arguments on an arity error. An incomplete call can retry
+with [closing delimiters](resolve/lsp_call.kern) in a private overlay.
+Synthetic input never enters the document or either cache. A call through
+a function value has no target declaration and returns `null`.
+
+The native server lacks the Go server's batching, per-module cache,
+panic recovery, inferred outline types, rename and completion. The [editor guide](../docs/editors.md)
 describes how to choose a server.
 
 Run `python3 bench/dev/selfhost_lsp.py --rounds 7` from the checkout
@@ -161,7 +171,10 @@ and repairs an unresolved name, then changes and restores a valid
 function body. Each sample includes publishing diagnostics and answering
 a document symbol request. It checks the file inventory, diagnostic
 codes and versions. Pass `--compiler PATH` to test an earlier native
-server against the same sources.
+server against the same sources. Add `--hover` to measure the first
+ownership query and then alternate between two locals in the same file.
+The benchmark verifies both types, ownership states and source positions
+and checks that repeated responses agree.
 
 ### Checking module permissions
 
