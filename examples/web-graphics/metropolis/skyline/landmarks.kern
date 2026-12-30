@@ -1,0 +1,76 @@
+module skyline
+import "std/scene"
+
+impl District {
+    // An octagonal clock and four slender ribs crown the station. The
+    // hands give a local scale reference against the nearby roof vents.
+    func station(edit self, x: f32, z: f32) {
+        self.box(shadow,x+1.8f32,0.42f32,z-2.0f32,88.0f32,0.4f32,85.0f32)
+        self.box(chalk,x,1.21f32,z,84.0f32,2.13f32,81.0f32)
+        self.box(terra,x,9.0f32,z+20.0f32,79.0f32,16.0f32,25.0f32)
+        self.box(gable,x,20.8f32,z+20.0f32,81.0f32,8.6f32,27.0f32)
+        self.box(terra,x,31.0f32,z+20.0f32,19.0f32,59.0f32,20.0f32)
+        self.box(chalk,x,53.0f32,z+20.0f32,21.3f32,18.0f32,21.3f32)
+        self.box(navy,x,53.0f32,z+20.0f32,22.0f32,15.5f32,22.0f32)
+        self.box(honey,x,43.9f32,z+20.0f32,22.6f32,1.4f32,22.6f32)
+        self.box(chalk,x,62.4f32,z+20.0f32,23.3f32,1.6f32,23.3f32)
+        self.box(needle,x,76.0f32,z+20.0f32,24.0f32,26.0f32,24.0f32)
+        self.box(honey,x,90.0f32,z+20.0f32,1.03f32,7.7f32,1.03f32)
+        self.box(glow,x,94.0f32,z+20.0f32,1.67f32,1.67f32,1.67f32)
+        for i in 0usize..3usize {
+            u := x-26.0f32+26.0f32*f32(i)
+            self.box(steel,u,6.1f32,z-16.0f32,24.3f32,10.1f32,45.1f32)
+            self.box(office,u,6.1f32,z-16.0f32,24.3f32,10.1f32,45.1f32)
+            for side in [-1.0f32,1.0f32] {
+                self.box(oxide,u+side*6.1f32,11.2f32,z-16.0f32,12.1f32,1.4f32,45.1f32)
+            }
+            self.box(lagoon,u,12.3f32,z-16.0f32,7.9f32,1.15f32,43.8f32)
+        }
+        for sign in [-1.0f32,1.0f32] {
+            self.add(disk,scene.xyz(x,53.0f32,z+20.0f32+sign*11.22f32),
+                scene.quat(sign*0.7071068f32,0.0f32,0.0f32,0.7071068f32),scene.uniform(13.31f32))
+            self.add(disk,scene.xyz(x+sign*11.22f32,53.0f32,z+20.0f32),
+                scene.quat(0.0f32,0.0f32,-sign*0.7071068f32,0.7071068f32),scene.uniform(13.31f32))
+            v := z+20.0f32+sign*11.57f32
+            self.beam(navy,x-3.3f32,56.1f32,x,53.0f32,v,0.99f32)
+            self.beam(navy,x,53.0f32,x+3.4f32,54.7f32,v,0.91f32)
+            self.box(navy,x+sign*11.67f32,55.3f32,z+20.0f32,0.8f32,5.2f32,0.95f32)
+            self.box(navy,x+sign*11.67f32,53.0f32,z+21.7f32,0.8f32,0.92f32,3.6f32)
+            for side in [-1.0f32,1.0f32] {
+                self.box(chalk,x+9.3f32*sign,22.0f32,z+20.0f32+side*9.40f32,1.45f32,43.0f32,1.45f32)
+                self.box(navy,x+5.3f32*side,53.0f32,v,0.75f32,1.45f32,0.45f32)
+                self.box(navy,x,53.0f32+5.3f32*side,v,1.45f32,0.75f32,0.45f32)
+            }
+        }
+        for i in 0usize..12usize {
+            u := x-35.2f32+6.4f32*f32(i)
+            self.box(navy,u,8.0f32,z+32.4f32,4.9f32,12.0f32,1.83f32)
+            self.box(glow,u,11.6f32,z+33.4f32,4.0f32,4.12f32,0.26f32)
+            self.box(chalk,u+2.7f32,8.0f32,z+32.4f32,0.88f32,14.6f32,3.0f32)
+        }
+    }
+
+    func yard(edit self, x: f32, z: f32) {
+        self.box(shadow,x+18.4f32,0.31f32,z-2.0f32,54.0f32,0.26f32,86.0f32)
+        for i in 0usize..3usize {
+            u := z+f32(i)*26.3f32-26.3f32
+            self.box(terra,x+17.0f32,6.48f32,u,47.2f32,12.5f32,24.6f32)
+            self.box(gable,x+17.0f32,15.4f32,u,48.0f32,6.1f32,25.4f32)
+            self.box(roof,x-6.85f32,4.9f32,u,0.9f32,9.2f32,13.0f32)
+            self.box(glow,x-7.63f32,10.1f32,u,1.12f32,0.53f32,12.75f32)
+            for j in 0usize..4usize {
+                k := jade
+                if (i+j)%3usize == 0usize { k = coral }
+                if j == 1usize { k = ochre }
+                self.box(k,x-28.0f32,2.49f32,u+5.49f32*f32(j)-8.3f32,18.8f32,4.45f32,4.66f32)
+            }
+        }
+        self.box(copper,x-21.0f32,18.0f32,z,3.0f32,36.0f32,4.37f32)
+        self.box(honey,x-31.0f32,31.5f32,z,39.0f32,2.04f32,2.01f32)
+        self.beam(honey,x-49.0f32,32.0f32,x-21.0f32,40.0f32,z,0.84f32)
+        self.beam(honey,x-21.0f32,40.0f32,x-11.9f32,32.0f32,z,0.84f32)
+        self.box(navy,x-11.8f32,29.4f32,z,4.2f32,3.40f32,4.0f32)
+        self.box(honey,x-47.0f32,24.0f32,z,0.41f32,14.1f32,0.48f32)
+        self.box(glow,x-47.0f32,16.5f32,z,1.03f32,1.03f32,1.03f32)
+    }
+}

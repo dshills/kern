@@ -1,0 +1,123 @@
+module skyline
+import "std/scene"
+
+impl District {
+    func tree(edit self, x: f32, z: f32, height: f32, kind: u32) {
+        size := height*0.68f32
+        self.box(shadow,x+height*0.11f32,0.27f32,z-height*0.07f32,size,0.088f32,size*0.81f32)
+        self.box(pier,x,height*0.26f32,z,0.64f32,height*0.55f32,0.64f32)
+        self.box(kind,x,height*0.64f32,z,size,height*0.8f32,size)
+    }
+    func blocks(edit self, rng: edit[Seed], left: bool) {
+        sign := 1.0f32
+        if left { sign = -1.0f32 }
+        // Seven continuous strips on either bank, avoiding the river
+        // column. All seeds share the same navigation landmarks.
+        for i in 0usize..7usize {
+            x := sign*120.0f32*f32(i+1usize)
+            for j in 0usize..11usize {
+                z := 120.0f32*f32(j)-600.0f32
+                self.box(paving,x,-0.06f32,z,105.8f32,0.54f32,105.8f32)
+                self.box(wall,x,0.19f32,z,99.0f32,0.12f32,99.0f32)
+                if left && i == 0usize && j == 4usize {
+                    self.station(x,z)
+                } else if !left && i <= 1usize && (j == 6usize || j == 7usize) {
+                    self.yard(x,z)
+                } else if (!left && i == 0usize && j == 5usize) || (i*3usize+j*5usize)%11usize == 2usize {
+                    self.square(x,z,rng)
+                } else {
+                    for u in [-1.0f32,1.0f32] {
+                        for v in [-1.0f32,1.0f32] {
+                            tall := left && i < 4usize && j <= 6usize && rng.next() < 0.62f32
+                            w := 28.0f32+rng.next()*12.0f32
+                            d := 26.0f32+rng.next()*14.0f32
+                            h := 12.0f32+rng.next()*19.0f32
+                            finish := chalk
+                            choice := rng.next()
+                            if choice < 0.29f32 { finish = ochre }
+                            if choice < 0.16f32 { finish = terra }
+                            if choice > 0.80f32 { finish = steel }
+                            if tall {
+                                h = 43.0f32+86.0f32*rng.next()
+                                if i == 0usize { h = h*0.67f32 }
+                                finish = steel
+                                if choice < 0.36f32 { finish = oxide }
+                                if choice > 0.74f32 { finish = chalk }
+                            } else if left { h = h*1.43f32 }
+                            px := x+u*(24.0f32+3.0f32*rng.next())
+                            pz := z+v*(24.0f32+3.0f32*rng.next())
+                            self.building(px,pz,w,h,d,tall,finish,rng)
+                        }
+                    }
+                }
+                // Pavement planting and lit bollards break up long sight lines.
+                for a in [-1.0f32,1.0f32] {
+                    for row in 0usize..3usize {
+                        where := f32(row)*29.0f32-29.0f32+rng.next()*3.2f32
+                        k := pine
+                        if rng.next() > 0.74f32 { k = lime }
+                        if j%3usize == 0usize && row == 1usize { k = amber }
+                        self.tree(x+49.3f32*a,z+where,6.1f32+4.9f32*rng.next(),k)
+                    }
+                    self.box(navy,x-16.0f32*a,2.9f32,z+50.7f32*a,0.36f32,5.6f32,0.36f32)
+                    self.box(glow,x-16.0f32*a,5.7f32,z+50.7f32*a,0.82f32,0.66f32,2.4f32)
+                }
+            }
+        }
+    }
+
+    func building(edit self, x: f32, z: f32, w: f32, h: f32, d: f32, tall: bool, finish: u32, rng: edit[Seed]) {
+        self.box(shadow,x+1.6f32,0.30f32,z-1.45f32,w+5.2f32,0.16f32,d+4.5f32)
+        self.box(navy,x,1.24f32,z,w+1.2f32,2.25f32,d+1.2f32)
+        self.box(finish,x,h*0.5f32+1.0f32,z,w,h,d)
+        band := townhouse
+        if tall { band = office }
+        self.box(band,x,h*0.5f32+1.0f32,z,w,h,d)
+        if rng.next() > 0.15f32 { self.box(band+1u32,x,h*0.5f32+1.0f32,z,w,h,d) }
+        self.box(roof,x,h+1.35f32,z,w+0.98f32,0.85f32,d+0.98f32)
+        if !tall && rng.next() < 0.29f32 {
+            self.box(gable,x,h+4.8f32,z,w+1.94f32,6.6f32,d+1.94f32)
+            self.box(terra,x+0.21f32*w,h+7.1f32,z+0.135f32*d,1.71f32,5.5f32,2.67f32)
+            return
+        }
+        self.box(steel,x,h+1.56f32,z,w-1.9f32,0.8f32,d-1.9f32)
+        self.box(wall,x+0.11f32*w,h+2.4f32,z-0.23f32*d,0.46f32*w,1.6f32,0.29f32*d)
+        if tall {
+            self.box(navy,x,h+4.6f32,z,w*0.65f32,5.6f32,d*0.62f32)
+            self.box(finish,x,h+7.38f32,z,w*0.68f32,0.9f32,d*0.65f32)
+            self.box(steel,x,h+9.85f32,z,w*0.42f32,4.1f32,d*0.37f32)
+            self.box(glow,x,h+6.76f32,z,w*0.66f32,0.56f32,d*0.63f32)
+            if rng.next() > 0.42f32 {
+                self.box(steel,x,h+16.0f32,z,0.75f32,10.8f32,0.75f32)
+                self.box(coral,x,h+21.82f32,z,1.07f32,1.07f32,1.07f32)
+            }
+        } else {
+            for i in 0usize..2usize {
+                self.box(chalk,x-0.31f32*w,h+2.54f32,z-0.22f32*d+f32(i)*6.0f32,4.0f32,1.92f32,4.0f32)
+            }
+            self.box(roof,x+0.23f32*w,h+3.1f32,z+0.18f32*d,0.22f32*w,2.75f32,0.27f32*d)
+        }
+    }
+
+    func square(edit self, x: f32, z: f32, rng: edit[Seed]) {
+        self.box(park_base,x,0.25f32,z,96.0f32,0.1f32,96.0f32)
+        for sign in [-1.0f32,1.0f32] {
+            for side in [-1.0f32,1.0f32] {
+                self.box(grass,x+sign*25.0f32,0.33f32,z+side*25.0f32,41.5f32,0.19f32,41.5f32)
+                for k in 0usize..6usize {
+                    a := f32(k%3usize)*12.8f32+9.0f32+rng.next()*4.4f32
+                    b := f32(k/3usize)*15.4f32+16.0f32+rng.next()*6.7f32
+                    kind := lime
+                    if k%2usize == 0usize { kind = pine }
+                    self.tree(x+sign*a,z+side*b,7.6f32+6.2f32*rng.next(),kind)
+                }
+            }
+            self.box(paving,x+sign*29.0f32,0.33f32,z,38.0f32,0.11f32,5.41f32)
+            self.box(paving,x,0.33f32,z+sign*29.0f32,5.41f32,0.11f32,38.0f32)
+        }
+        self.box(chalk,x,0.69f32,z,20.0f32,1.33f32,20.0f32)
+        self.box(lagoon,x,1.42f32,z,18.0f32,0.24f32,18.0f32)
+        self.box(needle,x,7.5f32,z,6.55f32,13.2f32,6.55f32)
+        self.box(glow,x,14.12f32,z,1.1f32,1.1f32,1.1f32)
+    }
+}

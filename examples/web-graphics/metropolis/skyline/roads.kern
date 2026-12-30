@@ -1,0 +1,92 @@
+module skyline
+import "std/scene"
+
+// Road IDs increase east then south at each row-major junction. All three
+// batches share this exact order, so tapping a stripe selects its street.
+impl District {
+    func segment(edit self, x: f32, z: f32, south: bool) {
+        q := scene.identity_rotation()
+        if south { q = scene.quat(0.0f32,-0.7071068f32,0.0f32,0.7071068f32) }
+        self.add(deck,scene.xyz(x,-0.60f32,z),q,scene.xyz(102.0f32,1.20f32,14.0f32))
+        self.add(lines,scene.xyz(x,0.0f32,z),q,scene.uniform(1.0f32))
+        self.add(dashes,scene.xyz(x,0.0f32,z),q,scene.uniform(1.0f32))
+    }
+    func roads(edit self) {
+        for row in 0usize..12usize {
+            for col in 0usize..16usize {
+                x := f32(col)*120.0f32-900.0f32
+                z := f32(row)*120.0f32-660.0f32
+                self.box(junction,x,-0.60f32,z,18.0f32,1.20f32,18.0f32)
+                if col < 15usize && (col != 7usize || row == 2usize || row == 5usize || row == 9usize) {
+                    self.segment(x+60.0f32,z,false)
+                }
+                if row < 11usize { self.segment(x,z+60.0f32,true) }
+            }
+        }
+    }
+
+    func bridge(edit self, which: u32, z: f32) {
+        accent := jade
+        if which == arch { accent = honey }
+        if which == viaduct { accent = coral }
+        self.box(navy,0.0f32,-1.53f32,z,100.0f32,1.0f32,17.0f32)
+        for sign in [-1.0f32,1.0f32] {
+            u := z+sign*8.6f32
+            self.box(paving,0.0f32,-0.44f32,u,101.8f32,1.16f32,3.2f32)
+            self.box(accent,0.0f32,-0.45f32,z+sign*10.2f32,101.0f32,1.3f32,0.55f32)
+            self.box(glow,0.0f32,0.23f32,z+sign*10.2f32,100.7f32,0.17f32,0.49f32)
+            self.box(steel,0.0f32,1.18f32,z+sign*10.1f32,99.7f32,0.16f32,0.18f32)
+            for k in 0usize..31usize {
+                self.box(steel,-49.5f32+3.30f32*f32(k),0.63f32,z+sign*10.1f32,0.20f32,1.24f32,0.22f32)
+            }
+            if which == arch {
+                // Twin tied arches taper into the abutments. The outer
+                // light ribbon and the inner rib share every sample.
+                for k in 0usize..24usize {
+                    x := -48.0f32+4.0f32*f32(k)
+                    y := arch_height(x)
+                    top := arch_height(x+4.0f32)
+                    self.beam(accent,x,y,x+4.0f32,top,u,1.65f32)
+                    self.beam(glow,x,y+0.89f32,x+4.0f32,top+0.89f32,u,0.34f32)
+                    self.beam(copper,x,y-1.35f32,x+4.0f32,top-1.35f32,u,0.45f32)
+                    if k > 0usize {
+                        self.box(chalk,x,y*0.5f32,u,0.31f32,y,0.31f32)
+                        if k%4usize == 0usize && sign > 0.0f32 {
+                            self.box(honey,x,y,z,0.93f32,0.76f32,17.2f32)
+                        }
+                    }
+                }
+            } else if which == truss {
+                // Warren truss in weathered green steel.
+                self.box(jade,0.0f32,13.0f32,u,80.0f32,1.7f32,1.58f32)
+                self.box(glow,0.0f32,13.92f32,u,80.0f32,0.29f32,1.43f32)
+                for k in 0usize..5usize {
+                    x := -50.0f32+20.0f32*f32(k)
+                    self.beam(jade,x,0.0f32,x+10.0f32,13.0f32,u,1.07f32)
+                    self.beam(jade,x+10.0f32,13.0f32,x+20.0f32,0.0f32,u,1.07f32)
+                    self.box(oxide,x+10.0f32,6.4f32,u,0.76f32,12.8f32,0.76f32)
+                    if sign > 0.0f32 { self.box(jade,x+10.0f32,13.0f32,z,0.8f32,0.94f32,17.2f32) }
+                }
+            } else {
+                for i in 0usize..5usize {
+                    x := f32(i)*19.0f32-38.0f32
+                    self.box(coral,x,-4.5f32,u,3.8f32,7.0f32,2.0f32)
+                    for j in 0usize..3usize {
+                        self.box(terra,x,-4.8f32+f32(j)*1.23f32,u,4.6f32+f32(j)*3.1f32,1.25f32,2.6f32)
+                    }
+                }
+            }
+            for i in 0usize..5usize {
+                x := -44.0f32+f32(i)*22.0f32
+                self.box(navy,x,2.3f32,z+sign*7.26f32,0.30f32,4.6f32,0.30f32)
+                self.box(glow,x,4.72f32,z+sign*7.26f32,1.24f32,0.64f32,0.77f32)
+            }
+            self.box(wall,sign*43.0f32,-4.3f32,z,6.0f32,8.0f32,20.0f32)
+            self.box(chalk,sign*43.0f32,-1.75f32,z,6.5f32,1.54f32,21.3f32)
+        }
+    }
+}
+
+func arch_height(x: f32) -> f32 {
+    return 0.72f32+28.0f32*(1.0f32-x*x/2304.0f32)
+}

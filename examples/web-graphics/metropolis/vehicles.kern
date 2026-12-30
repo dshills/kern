@@ -1,0 +1,54 @@
+module metropolis
+import "std/scene"
+import "traffic"
+
+// Reuse each car's orientation and translation for body and paired lights.
+// The three shapes have different local origins baked into their vertices.
+func vehicles(s: edit[scene.Writer], city: view[traffic.City], alpha: f32, setup: bool) -> Result[(),scene.Error] {
+    var poses: [2048]scene.Matrix = zero()
+    for i in 0usize..2048usize {
+        p := traffic.Pose(city,u32(i),alpha)
+        poses[i] = scene.Matrix { values: [
+            p.DX,0.0f32,p.DZ,0.0f32, 0.0f32,1.0f32,0.0f32,0.0f32,
+            -p.DZ,0.0f32,p.DX,0.0f32, p.X,0.16f32,p.Z,1.0f32
+        ] }
+    }
+    for i in 0usize..4usize {
+        batch(s,60u32+u32(i),2u32,20u32+u32(i),poses[i*512usize:(i+1usize)*512usize],setup)?
+    }
+    batch(s,64u32,3u32,24u32,poses,setup)?
+    return batch(s,65u32,4u32,25u32,poses,setup)
+}
+
+// Concatenate small boxes in local coordinates into one indexed shape.
+func part(v: edit[]scene.Vertex, indices: edit[]u32, k: usize, p: scene.Vec3, half: scene.Vec3) {
+    x := scene.xyz(1.0f32,0.0f32,0.0f32)
+    y := scene.xyz(0.0f32,1.0f32,0.0f32)
+    z := scene.xyz(0.0f32,0.0f32,1.0f32)
+    neg := -1.0f32
+    scene.face(v,indices,k*6usize,x,y,z,half)
+    scene.face(v,indices,k*6usize+1usize,y,z,x,half)
+    scene.face(v,indices,k*6usize+2usize,z,x,y,half)
+    scene.face(v,indices,k*6usize+3usize,scene.xyz(neg,0.0f32,0.0f32),z,y,half)
+    scene.face(v,indices,k*6usize+4usize,scene.xyz(0.0f32,neg,0.0f32),x,z,half)
+    scene.face(v,indices,k*6usize+5usize,scene.xyz(0.0f32,0.0f32,neg),y,x,half)
+    for j in k*24usize..(k+1usize)*24usize {
+        a := v[j].position
+        v[j].position = scene.xyz(a.x+p.x,a.y+p.y,a.z+p.z)
+    }
+}
+func shapes(s: edit[scene.Writer]) -> Result[(),scene.Error] {
+    var v: [48]scene.Vertex = zero()
+    var indices: [72]u32 = zero()
+    part(v,indices,0usize,scene.xyz(0.0f32,0.55f32,0.0f32),scene.xyz(2.15f32,0.48f32,1.0f32))
+    part(v,indices,1usize,scene.xyz(-0.22f32,1.23f32,0.0f32),scene.xyz(1.12f32,0.28f32,0.88f32))
+    s.indexed(scene.geometry(2u32),v,indices)?
+    for j in 0usize..2usize {
+        x := 2.1f32-4.2f32*f32(j)
+        for i in 0usize..2usize {
+            part(v,indices,i,scene.xyz(x,0.93f32,1.26f32*f32(i)-0.63f32),scene.xyz(0.19f32,0.2f32,0.29f32))
+        }
+        s.indexed(scene.geometry(3u32+u32(j)),v,indices)?
+    }
+    return Ok(())
+}

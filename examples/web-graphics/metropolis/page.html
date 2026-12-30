@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Metropolis · Kern</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;background:linear-gradient(#34415e,#d39881 50%,#122737);color:#f6f4ea;font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;--gold:#ffca72;--muted:#bac6d6;--line:1px solid #ffffff21}
+main{position:fixed;inset:0;overflow:auto}#city,canvas,.shade{position:absolute;inset:0;width:100%;height:100%}.shade{pointer-events:none;background:linear-gradient(#061121a6,transparent 22%,transparent 72%,#041427b0)}
+header,.panel,.stats,nav,footer{position:absolute;display:flex;align-items:center;gap:12px}header{top:28px;left:32px;pointer-events:none;text-shadow:0 2px 14px #081120}h1,h2,p{margin:0}h1{font-size:34px;letter-spacing:-1.5px;line-height:1.12;font-weight:680}
+small,.label{display:block;color:var(--muted);text-transform:uppercase;font-size:10px;letter-spacing:1.65px;font-weight:650}header small{color:var(--gold);margin-bottom:3px}
+svg{display:block;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8;width:20px;height:20px}header svg{color:var(--gold);width:53px;height:53px;stroke-width:2.4;filter:drop-shadow(0 2px 4px #162435)}
+.glass{border:var(--line);background:#0c1a2cf0;box-shadow:0 6px 25px #030d2038,inset 0 1px #ffffff08;border-radius:16px}
+.panel{right:28px;top:108px;width:282px;display:block;padding:20px}
+h2{font-size:23px;letter-spacing:-.65px;line-height:1.2}button,input,select,summary{color:inherit;font:inherit;min-height:44px;min-width:44px;cursor:pointer;border:0;border-radius:10px;background:none;transition:background .15s}button,summary{display:flex;align-items:center;justify-content:center;gap:7px;font-weight:600}
+button:enabled:hover,summary:hover{background:#ffffff1c}button:disabled{opacity:.48;cursor:default}button[aria-pressed=true]{color:var(--gold);background:#ffca721c}:focus-visible{outline:3px solid #fff;outline-offset:2px}
+nav{top:26px;right:28px;padding:5px;gap:1px}nav button{font-size:14px}#clock{padding:0 13px;color:var(--gold);font-size:17px;font-weight:600;letter-spacing:.5px}
+.sep{height:22px;border-left:var(--line);margin:0 6px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:6px}#state{font-size:12px;display:flex;align-items:center;gap:6px;color:#8aebc3}#state:before{content:"";background:currentColor;width:7px;height:7px;border-radius:50%}#state.closed{color:#ff9984}
+select,input{background:#fff1;border:var(--line);padding:0 10px}select{max-width:100%;width:100%;font-size:20px;letter-spacing:-.5px;font-weight:650;margin:4px 0 12px;background:transparent;border:0;padding:0}option{color:#111}
+.measures{display:flex;gap:30px;color:var(--muted);font-size:13px}.measures b{display:block;font-size:22px;color:white}
+#action{background:var(--gold);color:#1c2027;width:100%;margin:16px 0 10px}#action:enabled:hover{background:#ffdc9c}#note{font-size:12px;color:#dae2ed;min-height:34px;line-height:1.45}
+.crossings{border-top:var(--line);margin-top:10px;padding-top:16px}.crossings .label{letter-spacing:1.25px;margin-bottom:5px}.bridge{width:100%;justify-content:space-between;font-size:13px;padding:0 9px}.bridge span{width:56px;text-align:left}.bridge i{flex:1;height:5px;border-radius:4px;background:#ffffff19;overflow:hidden}.bridge i:after{content:"";display:block;width:var(--flow,0);height:100%;background:currentColor}.bridge b{min-width:28px;text-align:right}
+#overlay{width:100%;margin-top:8px;border:var(--line);font-size:13px}
+.stats{bottom:32px;left:32px;gap:0;pointer-events:none;text-shadow:0 2px 8px #011124}.stats div{padding:0 24px;border-left:1px solid #ffffff47}.stats div:first-child{padding-left:0;border:0}.stats b{display:block;font-size:30px;font-weight:600;letter-spacing:-1px}.stats small{color:#f4f6fa}
+footer{bottom:26px;right:28px;gap:8px}summary{padding:0 12px;list-style:none;font-size:12px;color:#deebf9}summary::-webkit-details-marker{display:none}details{position:relative}details section{width:258px;position:absolute;bottom:65px;right:0;padding:16px;z-index:3}details p{white-space:pre-line;margin:8px 0;color:var(--muted);line-height:1.7}form{display:flex;align-items:center;gap:6px}input{width:116px}form button{padding:0 12px;background:#fff1}
+#failure{position:absolute;top:30%;left:50%;transform:translateX(-50%);padding:18px;max-width:90%;z-index:4}#failure button{margin-top:8px;padding:0 14px;background:#fff1}
+@media(max-width:960px){.stats div{padding:0 12px}.stats b{font-size:22px}.panel{right:12px}header{left:16px}nav,footer{right:12px}.stats{left:16px}}
+@media(max-width:780px),(max-height:650px){
+#city{height:74%}
+header{top:10px;left:14px;gap:7px}h1{font-size:23px}header svg{width:32px;height:32px}header small{display:none}
+nav{top:56px;right:50%;transform:translateX(50%);padding:2px;gap:0}nav .sep{margin:0 2px}#clock{font-size:14px;padding:0 8px}
+footer{top:5px;right:10px;bottom:auto}details section{top:52px;bottom:auto}summary{padding:0 8px;font-size:11px}
+.panel{top:auto;bottom:max(9px,env(safe-area-inset-bottom));right:50%;transform:translateX(50%);width:min(96%,470px);padding:12px 14px;display:grid;grid-template-columns:1fr 1fr;gap:3px 12px}
+.panel>.row{grid-column:1/-1}.panel select{font-size:17px;margin:0;grid-column:1;grid-row:2;width:106%}
+.measures{grid-column:2;grid-row:2;justify-self:end;gap:10px;font-size:11px;text-align:right;pointer-events:none}.measures b{font-size:16px}
+#note{grid-column:1/-1;min-height:18px;font-size:11.5px}#action{grid-row:3;grid-column:1}#action,#overlay{margin:0;padding:2px;font-size:12px}#overlay{grid-row:3;grid-column:2}
+.crossings{display:flex;grid-column:1/-1;gap:2px;margin:3px 0 0;padding-top:4px;flex-wrap:wrap}.crossings .label{width:100%;font-size:9px;margin:0}.bridge{flex:1;padding:0 5px;font-size:12px;gap:2px}.bridge span{width:auto}.bridge i{display:none}.bridge b{min-width:18px}
+.stats{bottom:calc(259px + env(safe-area-inset-bottom));width:100%;left:0;justify-content:center}.stats b{font-size:20px}.stats small{font-size:9px;letter-spacing:.7px}.stats div{padding:0 11px}.shade{background:linear-gradient(#0a152ac4,transparent 24%,transparent 48%,#031226dc 72%)}
+}
+@media(max-height:665px){main{min-height:670px}}
+@media(orientation:landscape) and (max-height:575px){main{min-height:380px}#city{height:100%}nav{top:8px;left:8px;right:auto;transform:none}header{display:none}.panel{right:8px;transform:none;width:352px}.stats{bottom:12px;left:8px;width:auto}.stats div{padding:0 7px}}
+</style>
+<main>
+<div id="city" aria-label="River city. Drag to orbit, pinch or scroll to zoom."></div><div class="shade"></div>
+<header><svg viewBox="0 0 56 56" aria-hidden="true"><path d="M3 39h50M6 34h44M9 46h6c8-13 18-13 26 0h6M9 32V20h7v12m5 0V9h8v23m5 0V15h6v17m5-8v8M25 9V4"/></svg><div><small>Kern · Traffic simulation</small><h1>Metropolis</h1></div></header>
+<nav class="glass" aria-label="Time and view">
+<span id="clock">18:00</span><i class="sep"></i>
+<button id="pause" aria-label="Pause" title="Pause"><svg viewBox="0 0 24 24"><path id="symbol" d="M8 5v14M16 5v14" stroke-width="4"/></svg></button>
+<button id="step" title="Step one tick" aria-label="Step one tick" disabled><svg viewBox="0 0 24 24"><path d="m5 5 10 7-10 7ZM19 5v14"/></svg></button>
+<button data-speed="1">1×</button><button data-speed="2">2×</button><button data-speed="4">4×</button><i class="sep"></i>
+<button id="home" title="Home camera" aria-label="Home camera"><svg viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/><circle cx="12" cy="12" r="4"/></svg></button>
+<button id="reset" title="Reset simulation" aria-label="Reset simulation"><svg viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></svg></button>
+</nav>
+<aside class="glass panel" aria-label="Road inspector">
+<div class="row"><label class="label" for="road">Selected road</label><span id="state"></span></div>
+<select id="road"></select>
+<div class="measures"><span><b id="queue">0</b>In queue</span><span><b id="flow">0</b>Crossings</span></div>
+<button id="action" disabled>Close road</button>
+<p id="note" role="status">Building the city…</p>
+<div class="crossings">
+<span id="window" class="label">Bridge counts · first minute</span>
+<button class="bridge" data-road="75"><span>North</span><i></i><b>0</b></button>
+<button class="bridge" data-road="166"><span>Central</span><i></i><b>0</b></button>
+<button class="bridge" data-road="287"><span>South</span><i></i><b>0</b></button>
+</div>
+<button id="overlay"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h6"/></svg>Congestion</button>
+</aside>
+<section class="stats" aria-label="Traffic">
+<div><b id="cars">2,048</b><small>Active cars</small></div><div><b id="queued">0</b><small>Queued</small></div>
+<div><b id="trips">0</b><small>Trips / min</small></div><div><b id="reroutes">0</b><small>Reroutes</small></div>
+</section>
+<footer><details class="glass"><summary><svg viewBox="0 0 24 24"><path d="M2 13h4l3-8 6 14 3-6h4"/></svg><span id="backend">Loading</span></summary>
+<section class="glass"><strong>Performance</strong><p id="metrics"></p>
+<form><label for="seed">Seed</label><input id="seed" type="number" required min="0" max="4294967295" value="42"><button>Apply</button></form>
+<p>Drag to orbit. Pinch or scroll to zoom. Choose a bridge to look closer.</p></section></details></footer>
+<div id="failure" role="alert" hidden class="glass"><p></p><button>Restart</button></div>
+</main>
+<script>/*BUNDLE*/</script>
+</html>

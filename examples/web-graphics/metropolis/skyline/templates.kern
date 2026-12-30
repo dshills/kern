@@ -1,0 +1,142 @@
+module skyline
+import "std/scene"
+
+// Instanced templates. Small details such as individual panes and road
+// stripes are faces in one mesh, not one matrix (or draw call) per detail.
+struct Shape {
+    vertices: [1024]scene.Vertex
+    indices: [1536]u32
+    n: usize
+    k: usize
+}
+
+func difference(a: scene.Vec3, b: scene.Vec3) -> scene.Vec3 {
+    return scene.xyz(a.x-b.x,a.y-b.y,a.z-b.z)
+}
+
+impl Shape {
+    func triangle(edit self, a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) {
+        normal := scene.normalized(scene.cross(difference(b,a), difference(c,a)))
+        for v in [a,b,c] {
+            self.vertices[self.n] = scene.vertex(v, normal)
+            self.indices[self.k] = u32(self.n)
+            self.n = self.n+1usize
+            self.k = self.k+1usize
+        }
+    }
+    func quad(edit self, a: scene.Vec3, b: scene.Vec3, c: scene.Vec3, d: scene.Vec3) {
+        start := u32(self.n)
+        self.triangle(a,b,c)
+        self.vertices[self.n] = scene.vertex(d, self.vertices[self.n-1usize].normal)
+        self.n = self.n+1usize
+        for i in [0u32,2u32,3u32] {
+            self.indices[self.k] = start+i
+            self.k = self.k+1usize
+        }
+    }
+    func publish(edit self, s: edit[scene.Writer], kind: u32) -> Result[(), scene.Error] {
+        s.indexed(geometry(kind), self.vertices[:self.n], self.indices[:self.k])?
+        self.n = 0usize
+        self.k = 0usize
+        return Ok(())
+    }
+    func strip(edit self, x: f32, z: f32, w: f32, d: f32) {
+        a := x-w*0.5f32
+        b := x+w*0.5f32
+        u := z-d*0.5f32
+        v := z+d*0.5f32
+        self.quad(scene.xyz(a,0.04f32,v),scene.xyz(b,0.04f32,v),scene.xyz(b,0.04f32,u),scene.xyz(a,0.04f32,u))
+    }
+    // Four facades around a unit block. Lit rooms are inset from their
+    // dark reveals, with the blind lowered to three different heights.
+    func windows(edit self, high: bool, lit: bool) {
+        rows := 4usize
+        columns := 5usize
+        if high { rows = 11usize; columns = 3usize }
+        for face in 0usize..4usize {
+            for j in 0usize..rows {
+                for i in 0usize..columns {
+                    pattern := i*7usize+j*11usize+i*j+face*3usize
+                    if lit && pattern%7usize > 2usize { continue }
+                    w := 0.90f32/f32(columns)
+                    h := 0.88f32/f32(rows)
+                    x := -0.45f32+w*(f32(i)+0.5f32)
+                    y := -0.43f32+h*(f32(j)+0.5f32)
+                    half := w*0.32f32
+                    if high { half = w*0.47f32 }
+                    base := y-h*0.34f32
+                    top := y+h*0.34f32
+                    z := 0.503f32
+                    if lit {
+                        half = half-w*0.06f32
+                        base = base+h*0.07f32
+                        top = top-h*(0.07f32+0.11f32*f32(pattern%3usize))
+                        z = 0.508f32
+                    }
+                    self.quad(side(face,x-half,base,z),side(face,x+half,base,z),
+                              side(face,x+half,top,z),side(face,x-half,top,z))
+                }
+            }
+        }
+    }
+    // Leave a tiny ring at pointed tips to keep every face nondegenerate.
+    func taper(edit self, bottom: f32, top: f32, r0: f32, r1: f32) {
+        for i in 0usize..8usize {
+            self.quad(ring(i,bottom,r0),ring(i+1usize,bottom,r0),
+                      ring(i+1usize,top,r1),ring(i,top,r1))
+        }
+    }
+}
+
+func side(face: usize, x: f32, y: f32, z: f32) -> scene.Vec3 {
+    if face == 1usize { return scene.xyz(z,y,-x) }
+    if face == 2usize { return scene.xyz(-x,y,-z) }
+    if face == 3usize { return scene.xyz(-z,y,x) }
+    return scene.xyz(x,y,z)
+}
+
+func ring(i: usize, y: f32, r: f32) -> scene.Vec3 {
+    edge := [0.0f32,0.7071068f32,1.0f32,0.7071068f32,0.0f32,-0.7071068f32,-1.0f32,-0.7071068f32]
+    return scene.xyz(edge[i%8usize]*r,y,edge[(i+2usize)%8usize]*r)
+}
+
+func templates(s: edit[scene.Writer], shape: edit[Shape]) -> Result[(), scene.Error] {
+    s.box(scene.geometry(cube),1.0f32,1.0f32,1.0f32)?
+    shape.n = 0usize
+    shape.k = 0usize
+    for sign in [-1.0f32,1.0f32] {
+        shape.strip(0.0f32, 6.25f32*sign, 101.7f32, 0.22f32)
+        shape.strip(50.65f32*sign, 3.0f32*sign, 0.56f32, 5.7f32)
+        for j in 0usize..8usize {
+            shape.strip(48.3f32*sign, -5.25f32+1.5f32*f32(j), 2.1f32, 0.67f32)
+        }
+    }
+    shape.publish(s,lines)?
+    for j in 0usize..11usize { shape.strip(-43.0f32+f32(j)*8.6f32,0.0f32,4.8f32,0.27f32) }
+    shape.publish(s,dashes)?
+    shape.taper(-0.5f32,-0.22f32,0.16f32,0.50f32)
+    shape.taper(-0.22f32,0.19f32,0.50f32,0.38f32)
+    shape.taper(0.19f32,0.51f32,0.38f32,0.004f32)
+    shape.publish(s,pine)?
+    for i in 0u32..4u32 {
+        shape.windows(i >= 2u32, i%2u32 == 1u32)
+        shape.publish(s,townhouse+i)?
+    }
+    for sign in [1.0f32,-1.0f32] {
+        u := scene.xyz(-0.5f32*sign,-0.5f32,0.5f32*sign)
+        v := scene.xyz(0.5f32*sign,-0.5f32,0.5f32*sign)
+        p := scene.xyz(0.5f32*sign,0.5f32,0.0f32)
+        q := scene.xyz(-0.5f32*sign,0.5f32,0.0f32)
+        shape.quad(u,v,p,q)
+        shape.triangle(v,scene.xyz(v.x,v.y,-v.z),p)
+    }
+    shape.publish(s,gable)?
+    shape.taper(-0.50f32,0.50f32,0.5f32,0.012f32)
+    shape.publish(s,needle)?
+    for i in 0usize..4usize {
+        j := 2usize*i
+        shape.quad(ring(j,0.0f32,0.5f32),ring(j+1usize,0.0f32,0.5f32),
+            ring(j+2usize,0.0f32,0.5f32),scene.uniform(0.0f32))
+    }
+    return shape.publish(s,disk)
+}

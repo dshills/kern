@@ -1,0 +1,114 @@
+// River-v1 runs identically in a native replay and a scene session.
+// Presentation can interpolate between ticks, never feed back into a route.
+module metropolis
+import "std/scene"
+import "skyline"
+import "transport"
+import "traffic"
+
+struct App {
+    city: traffic.City
+    district: skyline.District
+    fraction: f32
+    alpha: f32
+}
+
+func picked(f: view[scene.Frame], app: view[App], previous: u32) -> u32 {
+    id := f.pick_node
+    if id == 0u32 { return 0u32 }
+    if id >= 60u32 && id < 66u32 {
+        car := f.pick_instance
+        if id < 64u32 { car = car + (id-60u32)*512u32 }
+        return traffic.Pose(app.city,car,app.alpha).Road
+    }
+    if id == 90u32 { return f.pick_instance/2u32 + 1u32 }
+    if id == 91u32 || id == 92u32 { return app.city.Closed }
+    road := skyline.RoadFor(id,f.pick_instance)
+    if road != 0u32 { return road }
+    return previous
+}
+
+func input(st: edit[transport.State[App]], f: view[scene.Frame]) {
+    op := st.Command.Op
+    arg := st.Command.Arg
+    if f.setup {
+        traffic.Init(st.App.city,arg)
+        st.Summary.Seed = arg
+        st.Summary.Speed = 1u32
+        st.Summary.Selected = 166u32
+        st.App.alpha = 1.0f32
+    } else if f.pick {
+        st.Summary.Selected = picked(f,st.App,st.Summary.Selected)
+    } else if op == 2u32 {
+        if arg > 347u32 { st.Summary.Result = 1u32 } else { st.Summary.Selected = arg }
+    } else if op == 3u32 {
+        st.Summary.Result = traffic.Close(st.App.city,arg)
+    } else if op == 4u32 {
+        st.Summary.Result = traffic.Reopen(st.App.city,arg)
+    } else if op == 5u32 {
+        if arg == 1u32 || arg == 2u32 || arg == 4u32 { st.Summary.Speed = arg } else { st.Summary.Result = 1u32 }
+    } else if op == 6u32 {
+        if arg > 1u32 { st.Summary.Result = 1u32 } else { st.Summary.Overlay = arg }
+    }
+}
+
+func snapshot(city: view[traffic.City], info: edit[transport.Summary]) {
+    info.Closed = city.Closed
+    info.Tick = city.Tick
+    info.Cars = city.Cars
+    info.Queued = city.Queued
+    info.Trips = city.Trips
+    info.Reroutes = city.Reroutes
+    info.SelectedQueue = traffic.Queue(city,info.Selected)
+    info.SelectedFlow = traffic.Flow(city,info.Selected)
+    info.North = traffic.Flow(city,75u32)
+    info.Central = traffic.Flow(city,166u32)
+    info.South = traffic.Flow(city,287u32)
+    digest := traffic.Digest(city)
+    info.DigestLo = u32(digest & 4294967295u64)
+    info.DigestHi = u32(digest >> 32u32)
+}
+
+func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[transport.State[App]]) -> Result[(),scene.Error] {
+    before := st.Summary
+    input(st,f)
+    if f.setup {
+        skyline.Setup(s,st.Summary.Seed,st.App.district)?
+        resources(s)?
+        s.camera(scene.node(9u32),scene.xyz(205.0f32,615.0f32,825.0f32),scene.xyz(0.0f32,10.0f32,15.0f32),0.84f32,2.5f32,6000.0f32)?
+    }
+    step := st.Command.Op == 7u32
+    if step {
+        traffic.Advance(st.App.city)
+        st.App.fraction = 0.0f32
+        st.App.alpha = 1.0f32
+    } else if f.delta > 0.0f32 {
+        st.App.fraction = st.App.fraction + f.delta*10.0f32*f32(st.Summary.Speed)
+        for j in 0usize..4usize {
+            if st.App.fraction < 1.0f32 { break }
+            traffic.Advance(st.App.city)
+            st.App.fraction = st.App.fraction - 1.0f32
+            st.App.alpha = 0.0f32
+        }
+        // Keep a manually stepped pose pinned until the next full tick.
+        if st.App.alpha < 1.0f32 { st.App.alpha = st.App.fraction }
+    }
+    snapshot(st.App.city,st.Summary)
+    if before.Tick/10u32 != st.Summary.Tick/10u32 { skyline.Lighting(s,st.Summary.Tick)? }
+    if f.setup || f.delta > 0.0f32 || step { vehicles(s,st.App.city,st.App.alpha,f.setup)? }
+    if f.setup || before.Tick != st.Summary.Tick { signals(s,st.App.city,f.setup)? }
+    if f.setup || before.Overlay != st.Summary.Overlay || (st.Summary.Overlay != 0u32 && before.Tick != st.Summary.Tick) {
+        queues(s,st.App.city,st.Summary.Overlay != 0u32,f.setup)?
+    }
+    if f.setup || before.Selected != st.Summary.Selected || before.Closed != st.Summary.Closed {
+        highlight(s,st.App.city,st.Summary.Selected,f.setup)?
+    }
+    return Ok(())
+}
+
+extern "C" func scene_version() -> u32 { return 2u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[transport.State[App]]()) }
+extern "C" func scene_output_bytes() -> u32 { return 4194304u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return transport.Step(state,input,output,capacity,draw)
+}

@@ -1,0 +1,78 @@
+module skyline
+import "std/scene"
+
+// Linear RGB. Low-albedo stone and asphalt keep the window ribbons,
+// lamp heads and vehicle markers readable in the same exposure.
+func palette(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    colors := [
+        scene.rgb(0.036f32,0.048f32,0.074f32), // asphalt
+        scene.rgb(0.58f32,0.62f32,0.63f32),   // lane edges
+        scene.rgb(0.95f32,0.55f32,0.13f32),   // centerline
+        scene.rgb(0.042f32,0.054f32,0.079f32), // junction
+        scene.rgb(0.29f32,0.295f32,0.30f32), // paving
+        scene.rgb(0.125f32,0.13f32,0.155f32), // quay
+        scene.rgb(0.033f32,0.045f32,0.064f32), // contact
+        scene.rgb(0.015f32,0.105f32,0.166f32), // river
+        scene.rgb(0.02f32,0.19f32,0.235f32), // shallows
+        scene.rgb(0.12f32,0.34f32,0.42f32), // ripples
+        scene.rgb(1.0f32,0.74f32,0.37f32),
+        scene.rgb(1.0f32,0.43f32,0.052f32),
+        scene.rgb(0.78f32,0.70f32,0.55f32),
+        scene.rgb(0.60f32,0.365f32,0.21f32),
+        scene.rgb(0.45f32,0.112f32,0.078f32),
+        scene.rgb(0.98f32,0.155f32,0.061f32),
+        scene.rgb(0.025f32,0.54f32,0.57f32),
+        scene.rgb(0.04f32,0.082f32,0.12f32),
+        scene.rgb(0.23f32,0.32f32,0.38f32),
+        scene.rgb(0.088f32,0.291f32,0.258f32),
+        scene.rgb(0.175f32,0.205f32,0.245f32),
+        scene.rgb(0.064f32,0.17f32,0.133f32),
+        scene.rgb(0.166f32,0.32f32,0.14f32),
+        scene.rgb(0.73f32,0.265f32,0.082f32),
+        scene.rgb(0.27f32,0.155f32,0.097f32),
+        scene.rgb(0.024f32,0.235f32,0.16f32),
+        scene.rgb(0.39f32,0.49f32,0.092f32),
+        scene.rgb(0.93f32,0.285f32,0.047f32),
+        scene.rgb(0.035f32,0.055f32,0.083f32),
+        scene.rgb(1.0f32,0.60f32,0.19f32),
+        scene.rgb(0.027f32,0.109f32,0.162f32),
+        scene.rgb(1.0f32,0.81f32,0.46f32),
+        scene.rgb(0.59f32,0.175f32,0.099f32),
+        scene.rgb(0.065f32,0.30f32,0.29f32),
+        scene.rgb(1.0f32,0.84f32,0.53f32)
+    ]
+    for i, c in colors {
+        rough := 0.83f32
+        if u32(i) == water || u32(i) == office { rough = 0.39f32 }
+        s.standard(scene.material(paint+u32(i)), c, rough, 0.02f32)?
+    }
+    return Ok(())
+}
+
+func blend(a: scene.Vec3, b: scene.Vec3, k: f32) -> scene.Vec3 {
+    return scene.xyz(a.x+(b.x-a.x)*k, a.y+(b.y-a.y)*k, a.z+(b.z-a.z)*k)
+}
+
+// Evaluate once per simulated second. Sunset at 0, midnight at 600 ticks,
+// sunrise at 1200 and noon at 1800. Only shared lights and finishes change.
+func Lighting(s: edit[scene.Writer], tick: u32) -> Result[(), scene.Error] {
+    minute := tick % 2400u32
+    phase := f32(minute)/600.0f32
+    day := 0.0f32
+    if phase < 1.0f32 { day = (1.0f32-phase)*0.5f32 } else if phase < 3.0f32 { day = (phase-1.0f32)*0.5f32 } else { day = 1.0f32-(phase-3.0f32)*0.5f32 }
+    horizon := day*(1.0f32-day)*4.0f32
+    sky := blend(scene.rgb(0.26f32,0.37f32,0.82f32), scene.rgb(0.9f32,0.96f32,1.0f32), day)
+    sun := blend(scene.rgb(0.45f32,0.59f32,1.0f32), scene.rgb(1.0f32,0.96f32,0.82f32), day)
+    gold := blend(sun, scene.rgb(1.0f32,0.473f32,0.188f32), horizon)
+    s.ambient(scene.node(1200u32), sky, 1.23f32+day*0.31f32)?
+    s.directional(scene.node(1201u32), gold, 0.83f32+day*2.6f32+horizon*1.6f32,
+        scene.normalized(scene.xyz(0.70f32, -0.47f32-day*0.27f32, -0.55f32)))?
+    s.directional(scene.node(1202u32), scene.rgb(0.16f32,0.50f32,1.0f32), 1.44f32-day*0.59f32,
+        scene.normalized(scene.xyz(-0.47f32,-0.44f32,0.76f32)))?
+    // Fade the windows into dark glass as the sky brightens.
+    fade := day*day*day*day
+    home := blend(scene.rgb(1.0f32,0.565f32,0.155f32), scene.rgb(0.05f32,0.12f32,0.17f32), fade)
+    work := blend(scene.rgb(1.0f32,0.82f32,0.50f32), scene.rgb(0.075f32,0.21f32,0.29f32), fade)
+    s.standard(scene.material(paint+townhouse_lit), home, 0.7f32, 0.0f32)?
+    return s.standard(scene.material(paint+office_lit), work, 0.7f32, 0.0f32)
+}

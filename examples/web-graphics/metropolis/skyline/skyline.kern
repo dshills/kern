@@ -1,0 +1,149 @@
+// Metropolis scenery. One road batch in graph order, three individually
+// addressable spans, then the two banks. Every shape is static after setup.
+module skyline
+import "std/scene"
+
+const cube: u32 = 1000u32
+const paint: u32 = 1100u32
+const streets: u32 = 2000u32
+const truss: u32 = 2100u32
+const arch: u32 = 2200u32
+const viaduct: u32 = 2300u32
+const shore: u32 = 2400u32
+const west: u32 = 2500u32
+const east: u32 = 2600u32
+
+// A bin selects a geometry/material pair. The same IDs within each hundred
+// are used for static meshes and for identifying their owning bridge.
+const deck: u32 = 0u32
+const lines: u32 = 1u32
+const dashes: u32 = 2u32
+const junction: u32 = 3u32
+const paving: u32 = 4u32
+const wall: u32 = 5u32
+const shadow: u32 = 6u32
+const water: u32 = 7u32
+const lagoon: u32 = 8u32
+const foam: u32 = 9u32
+const glow: u32 = 10u32
+const honey: u32 = 11u32
+const chalk: u32 = 12u32
+const ochre: u32 = 13u32
+const terra: u32 = 14u32
+const coral: u32 = 15u32
+const jade: u32 = 16u32
+const navy: u32 = 17u32
+const steel: u32 = 18u32
+const oxide: u32 = 19u32
+const roof: u32 = 20u32
+const park_base: u32 = 21u32
+const grass: u32 = 22u32
+const copper: u32 = 23u32
+const pier: u32 = 24u32
+const pine: u32 = 25u32
+const lime: u32 = 26u32
+const amber: u32 = 27u32
+const townhouse: u32 = 28u32
+const townhouse_lit: u32 = 29u32
+const office: u32 = 30u32
+const office_lit: u32 = 31u32
+const gable: u32 = 32u32
+const needle: u32 = 33u32
+const disk: u32 = 34u32
+const bins: usize = 35usize
+
+struct Seed { bits: u32 }
+impl Seed {
+    func next(edit self) -> f32 {
+        self.bits = wrapping_add(wrapping_mul(self.bits, 1664525u32), 1013904223u32)
+        return f32(self.bits >> 8u32) / 16777216.0f32
+    }
+}
+
+// Gather mixed decorations in spatial order. Compact by finish once during
+// setup. This avoids reserving a separate maximum-sized array per material.
+struct Piece { kind: u32; pose: scene.Transform }
+struct District {
+    pieces: [9600]Piece
+    outbox: [1800]scene.Matrix
+    shape: Shape
+    used: usize
+    full: bool
+}
+
+func geometry(kind: u32) -> scene.Geometry {
+    if kind == lines || kind == dashes || kind >= pine {
+        if kind == lime || kind == amber { return scene.geometry(cube+pine) }
+        return scene.geometry(cube+kind)
+    }
+    return scene.geometry(cube)
+}
+
+impl District {
+    func add(edit self, kind: u32, pos: scene.Vec3, q: scene.Quaternion, size: scene.Vec3) {
+        if self.used == 9600usize { self.full = true; return }
+        self.pieces[self.used] = Piece { kind: kind, pose: scene.trs(pos, q, size) }
+        self.used = self.used+1usize
+    }
+    func box(edit self, kind: u32, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) {
+        self.add(kind, scene.xyz(x, y, z), scene.identity_rotation(), scene.xyz(w, h, d))
+    }
+    // A rectangular strut spanning two points in the elevation drawing.
+    func beam(edit self, kind: u32, x: f32, y: f32, x2: f32, y2: f32, z: f32, t: f32) {
+        dx := x2-x
+        dy := y2-y
+        r := sqrt(dx*dx+dy*dy)
+        c := sqrt((r+dx)/(2.0f32*r))
+        a := sqrt((r-dx)/(2.0f32*r))
+        if dy < 0.0f32 { a = -a }
+        self.add(kind, scene.xyz((x+x2)*0.5f32, (y+y2)*0.5f32, z), scene.quat(0.0f32, 0.0f32, a, c), scene.xyz(r+t*0.32f32,t,t))
+    }
+    func flush(edit self, s: edit[scene.Writer], base: u32) -> Result[(), scene.Error] {
+        if self.full { return Err(scene.Error.Capacity) }
+        for k in 0usize..bins {
+            n := 0usize
+            for j in 0usize..self.used {
+                if self.pieces[j].kind != u32(k) { continue }
+                if n == 1800usize { return Err(scene.Error.Capacity) }
+                self.outbox[n] = scene.matrix(self.pieces[j].pose)
+                n = n+1usize
+            }
+            if n > 0usize {
+                s.instances(scene.node(base+u32(k)), scene.root(), geometry(u32(k)), scene.material(paint+u32(k)), self.outbox[:n])?
+            }
+        }
+        self.used = 0usize
+        return Ok(())
+    }
+}
+
+func RoadFor(node: u32, instance: u32) -> u32 {
+    if node >= streets && node <= streets+dashes && instance < 347u32 { return instance+1u32 }
+    if node >= truss && node < truss+u32(bins) { return 75u32 }
+    if node >= arch && node < arch+u32(bins) { return 166u32 }
+    if node >= viaduct && node < viaduct+u32(bins) { return 287u32 }
+    return 0u32
+}
+
+func Setup(s: edit[scene.Writer], seed: u32, district: edit[District]) -> Result[(), scene.Error] {
+    templates(s, district.shape)?
+    palette(s)?
+    Lighting(s, 0u32)?
+    district.full = false
+    district.used = 0usize
+    district.roads()
+    district.flush(s, streets)?
+    district.bridge(truss, -420.0f32)
+    district.flush(s, truss)?
+    district.bridge(arch, -60.0f32)
+    district.flush(s, arch)?
+    district.bridge(viaduct, 420.0f32)
+    district.flush(s, viaduct)?
+    rng := Seed { bits: seed ^ 2747636419u32 }
+    district.harbor(rng)
+    district.flush(s, shore)?
+    district.blocks(rng, true)
+    district.flush(s, west)?
+    district.blocks(rng, false)
+    return district.flush(s, east)
+}
