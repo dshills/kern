@@ -8,6 +8,11 @@ the skyline, [build Nightline](nightline/README.md), the README film.
 
 [![Teal knot above the sculpture’s gold pins in the wasm32 WebGPU example](../../docs/images/kinetic-knot.png)](sculpture/main.kern)
 
+**[Metropolis](metropolis/README.md)** runs a city in a standalone page.
+Close Central Bridge and watch the other two crossings absorb traffic.
+Run `npm --prefix examples/web-graphics run dev:metropolis` after installing
+the dependencies below.
+
 ## Run the examples
 
 Use a recent Node with npm, Go, Clang with a WebAssembly backend and

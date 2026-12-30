@@ -1,6 +1,8 @@
 # Metropolis · A city you can interrupt
 
-**Proposed v0.1** · [Implementation plan](PLAN.md) · [Kern web graphics](../web-graphics/SPEC.md) · [Scene protocol v1](../web-graphics/PROTOCOL.md)
+**v0.1** · [Implementation plan](PLAN.md) · [Kern web graphics](../web-graphics/SPEC.md) · [Scene protocol v1](../web-graphics/PROTOCOL.md)
+
+[Run Metropolis](../../examples/web-graphics/metropolis/README.md) · [Desktop evidence and remaining device checks](../../docs/reports/metropolis.md)
 
 ## The first minute
 
@@ -176,13 +178,13 @@ positions to obtain the result.
 
 ## R6 · Browser integration
 
-### Baseline and proposed extension
+### Baseline and opt-in extension
 
 First demonstrate a picked bridge using unmodified scene v1. The complete
 dashboard needs commands and typed results. V1 reserves four input words,
 rejects unknown records and forbids JavaScript reads of application state.
-Keep those guarantees. Propose the following **opt-in scene v2 envelope**
-for review and conformance testing before adopting it. Existing v1 modules,
+Keep those guarantees. Use the **opt-in scene v2 envelope** described in the
+[protocol appendix](../web-graphics/PROTOCOL.md). Existing v1 modules,
 fixtures and callers keep their current behavior.
 
 Keep `scene_version`, `scene_state_bytes`, `scene_output_bytes`, `scene_step`

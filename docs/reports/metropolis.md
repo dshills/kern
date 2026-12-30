@@ -173,3 +173,41 @@ The [capture](../../tests/web-graphics/metropolis/capture.mjs) uses a
 fixed test clock, pauses at landmarks, and writes stills and a silent
 WebM under `dist/web-graphics/metropolis/capture/`. The walkthrough
 is an H.264 conversion. Playback speed in the recording is illustrative.
+
+## Packaging and verification
+
+The P5 art, dashboard regression tests and measurements landed in
+`1af2b37`. The P6 build produces release and test HTML, Wasm and a
+SHA-256 manifest per width. The graphics job includes both widths in
+the artifact inventory. It checks a short fixed-clock intervention on
+both, runs the keyboard path in Chrome and Firefox and saves screenshots.
+Building the example does not deploy it.
+
+The local run used a fresh clone with the phase files applied and
+`npm ci`. Both the build and reuse runs verified 31 graphics artifacts.
+The existing box, sculpture and knot demos were included. The Wasm
+qualification script passed its debug and release checks. The full
+Go run exposed two failures. The skyline's inline array comments were
+merged by formatting, fixed in P5. The self-hosted driver sorted equal-site
+invalid roots by message instead of request order, fixed separately in
+`558dc29`. Both failures passed on targeted reruns, along with related
+reach, gate and ownership tests. The full suite was not repeated after
+those fixes. Go lint reported zero issues.
+
+```sh
+go test ./... -timeout 20m
+go test -count=1 ./compiler/analysis ./compiler/format ./compiler/diag ./cmd/kern ./tests \
+  -run '^(TestCorpus|TestHostedOnlyInventory|TestSelfhost(Reach|Flow|Gate|DevFlow).*|TestShowReach.*|TestSort.*)$'
+golangci-lint run ./...
+scripts/test-wasm64.sh
+scripts/test-web-graphics.sh --ci
+scripts/test-web-graphics.sh --ci --reuse
+```
+
+Use the same Git revision for both graphics commands. The phone phase
+requires an actual iPhone with the release served via HTTPS. The generic
+iOS graphics script exercises earlier demo pages. It does not qualify
+Metropolis. Record the first-minute touch workflow, portrait and landscape
+layouts, background and foreground recovery, reduced motion, device and
+browser versions, renderer, buffer dimensions, memory and 60-second
+frame intervals on that device before claiming a mobile pass.

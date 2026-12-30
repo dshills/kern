@@ -1,6 +1,6 @@
 # Building Metropolis
 
-**Proposed implementation plan** · [Specification](SPEC.md) · [Existing graphics plan](../web-graphics/PLAN.md)
+**Implementation plan** · [Specification](SPEC.md) · [Existing graphics plan](../web-graphics/PLAN.md)
 
 ## Delivery strategy
 
@@ -9,10 +9,11 @@ browser. Keep the bridge, one alternative path and the traffic counters
 in focus. Prove that changing a road changes the simulation before
 investing in the skyline. Preserve that tiny map as a regression fixture.
 
-All phases below are pending. Complete, test and commit each phase
-separately. Record the exact commands and evidence for each milestone.
-Keep the public demo on the last passing milestone until the next one
-meets its acceptance criteria.
+P0 through P6 have landed locally. See the [runnable example](../../examples/web-graphics/metropolis/README.md)
+and [desktop report](../../docs/reports/metropolis.md) for commands, measurements
+and the actual browser coverage. P7 remains open pending physical iPhone
+testing. Deployment is separate. The phase descriptions below preserve
+the original acceptance criteria.
 
 | Milestone | Phases | Demonstration |
 |---|---|---|
@@ -21,13 +22,13 @@ meets its acceptance criteria.
 | Flagship demo | P5–P6 | Explore a finished river city at dusk, offline or over HTTPS, with measured desktop performance |
 | Mobile qualification | P7 | Operate the same city on a physical iPhone and publish the device results |
 
-## Proposed source layout
+## Source layout
 
 | Area | Responsibility |
 |---|---|
 | `examples/web-graphics/metropolis/kern.mod`, `main.kern` | Start from [box](../../examples/web-graphics/box/). Declare the Wasm target and minimum capabilities. Keep the four exported functions in a thin adapter |
 | `metropolis/traffic/` under that project | Pure Kern map, bounded storage, movement, junctions, route tables, counters and canonical digest. No browser or hosted dependencies |
-| `metropolis/city.kern`, `vehicles.kern`, `display.kern` | Procedural scene, stable node and instance assignments, lights, interaction and pose interpolation |
+| `metropolis/skyline/`, `vehicles.kern`, `display.kern` | Procedural scene, stable node and instance assignments, lights, interaction and pose interpolation |
 | `metropolis/replay/` | Native CLI importing the same traffic module. Own file I/O, scenario loading, trace reporting and control comparisons here |
 | `metropolis/build.mjs`, `page.html`, `app.mjs` | Bundle, DOM controls and accessible results. Reuse the shared renderer and session stack |
 | `tests/web-graphics/metropolis/` | Small maps, expected traces, protocol vectors, browser tests and performance harness |
@@ -55,12 +56,12 @@ enter the Wasm reachability closure.
 - Add a deterministic test clock, an independent check of node-to-road
   mapping and a clean-build test with no pre-existing `dist` assets.
 
-From the repository root, after the project exists, use the current
+From the repository root, for the retained v1 fixture, use the current
 [scene bundler](../../examples/web-graphics/build-scenes.mjs) for this phase.
 
 ```sh
 npm --prefix examples/web-graphics ci
-project="$PWD/examples/web-graphics/metropolis"
+project="$PWD/examples/web-graphics/metropolis/prototype"
 npm --prefix examples/web-graphics run scenes -- --project "$project"
 npm --prefix examples/web-graphics run dev -- --project "$project"
 ```

@@ -15,14 +15,15 @@ from urllib.request import Request, urlopen
 
 DIST = Path(__file__).resolve().parents[3] / "dist/web-graphics"
 FILES = ("test.html", "box-test.html", "sculpture-test.html")
+METROPOLIS = "metropolis/index-test.html"
 
 
 @contextmanager
-def origin(remote):
+def origin(remote, files):
     # Serve exactly the previously verified pages. A remote HTTPS deployment
     # must contain the same bytes before a browser session can start.
-    pages = {name: (DIST / name).read_bytes() for name in FILES}
-    if remote:
+    pages = {name: (DIST / name).read_bytes() for name in files}
+    if remote is not None:
         url = urlsplit(remote)
         if url.scheme != "https" or not url.hostname or url.query or url.fragment:
             raise ValueError("Expected an HTTPS directory URL")
@@ -58,7 +59,51 @@ def origin(remote):
             thread.join()
 
 
-def run(port, base, phone):
+def metropolis(evaluate):
+    """Desktop smoke only. Pause before setup and wait for each UI acknowledgment."""
+    def snapshot():
+        state = evaluate("""
+          const {summary:s, stopped, lastBytes, memoryBytes} = metro.host.stats;
+          return {...s, stopped, lastBytes, memoryBytes,
+            header:document.querySelector('#backend').textContent,
+            state:document.querySelector('#state').textContent};
+        """)
+        assert not state["stopped"] and state["cars"] == 2048 and not state["result"], state
+        return state
+
+    initial = snapshot()
+    assert initial["tick"] == 0 and initial["selected"] == 166 and not initial["closed"], initial
+    assert "wasm32" in initial["header"], initial
+    hits = evaluate("""
+      const {view} = metro.host;
+      return [-36,-18,0,18,36].map(x => {
+        const p = view.camera.position.clone().set(x,0,-60).project(view.camera);
+        return view.pick(p.x,p.y);
+      });
+    """)
+    # Moving cars can obscure individual rays. Require a direct hit on
+    # Central's deck, paint or arch somewhere along the projected span.
+    assert any((2000 <= hit["id"] <= 2002 and hit["instance"] == 165)
+               or 2200 <= hit["id"] < 2300 for hit in hits), hits
+    for button, tick, closed in (("action", 0, 166), ("step", 1, 166), ("action", 1, 0)):
+        seq = evaluate(f"""
+          const seq = metro.host.stats.summary.seq;
+          document.getElementById('{button}').click();
+          return seq + 1;
+        """)
+        for _ in range(100):
+            result = snapshot()
+            if result["seq"] == seq:
+                break
+            time.sleep(0.05)
+        assert result["seq"] == seq and result["tick"] == tick and result["closed"] == closed, result
+        assert result["state"] == ("Closed" if closed else "Open"), result
+        assert result["memoryBytes"] == initial["memoryBytes"] and result["lastBytes"] <= 512*1024, result
+        assert result["reroutes"] > 0, result
+    return {"hits": hits, **result}
+
+
+def run(port, base, phone, files):
     def request(route, body=None, method=None):
         data = None if body is None else json.dumps(body).encode()
         req = Request(f"http://127.0.0.1:{port}/{route}", data=data, method=method,
@@ -91,11 +136,16 @@ def run(port, base, phone):
         if phone:
             assert caps["platformName"].lower() == "ios" and not caps.get("safari:useSimulator")
         for mode in ("auto", "webgl2", "webgpu"):
-            for name in FILES:
-                request(root + "/url", {"url": base + name + "?renderer=" + mode})
+            for name in files:
+                url = base + name + "?renderer=" + mode
+                if name == METROPOLIS:
+                    url += "&paused=1"
+                request(root + "/url", {"url": url})
                 for _ in range(150):
                     status = evaluate("""
-                      return document.querySelector('#error')?.textContent || window.preview?.backend ||
+                      return document.querySelector('#failure:not([hidden]) p')?.textContent ||
+                        document.documentElement.dataset.ready ||
+                        document.querySelector('#error')?.textContent || window.preview?.backend ||
                         (window.host?.stats.frameCount && host.stats.backend);
                     """)
                     if status:
@@ -103,7 +153,9 @@ def run(port, base, phone):
                     time.sleep(0.1)
                 if status not in (("webgpu", "webgl2") if mode == "auto" else (mode,)):
                     raise RuntimeError(f"{name} {mode}: {status}")
-                if name == "test.html":
+                if name == METROPOLIS:
+                    result = metropolis(evaluate)
+                elif name == "test.html":
                     result = evaluate("""
                       const a = preview.stats();
                       document.querySelector('[data-q="5"]').click();
@@ -138,7 +190,8 @@ def run(port, base, phone):
                     assert result["visible"] > 100 and result["hit"] and not result["stopped"], result
                     assert result["pins"] == (1024 if name == "sculpture-test.html" else 0)
                 image = b64decode(request(root + "/screenshot"))
-                (DIST / f"safari-{platform}-{name[:-5]}-{mode}.png").write_bytes(image)
+                label = name[:-5].replace("/", "-")
+                (DIST / f"safari-{platform}-{label}-{mode}.png").write_bytes(image)
                 print(name, mode, status, result)
     finally:
         request(root, method="DELETE")
@@ -148,14 +201,20 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Safari qualification requires Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--iphone", metavar="HTTPS_DIRECTORY")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--iphone", metavar="HTTPS_DIRECTORY")
+    selection.add_argument("--metropolis", action="store_true", help="only the desktop Metropolis smoke")
     args = parser.parse_args()
-    with origin(args.iphone) as base:
+    # Keep the physical iPhone HTTPS artifact set separate from desktop coverage.
+    files = FILES
+    if args.iphone is None:
+        files = (METROPOLIS,) if args.metropolis else (*FILES, METROPOLIS)
+    with origin(args.iphone, files) as base:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         with subprocess.Popen(["/usr/bin/safaridriver", "-p", str(port)]) as driver:
             try:
-                run(port, base, args.iphone is not None)
+                run(port, base, args.iphone is not None, files)
             finally:
                 driver.terminate()

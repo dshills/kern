@@ -29,6 +29,7 @@ if [[ "$mode" == --desktop || "$mode" == --require-all ]]; then
     [[ $(uname) == Darwin ]] || { echo 'Desktop Safari requires a Mac.' >&2; exit 2; }
 fi
 web=examples/web-graphics
+metro=tests/web-graphics/metropolis
 python=${PYTHON:-python3}
 for tool in node go clang wasm-ld "$python"; do command -v "$tool" >/dev/null || { echo "Missing $tool"; exit 1; }; done
 [[ -d "$web/node_modules/playwright" ]] || { echo "Run npm --prefix $web ci first"; exit 1; }
@@ -69,12 +70,19 @@ if [[ "$reuse" == 0 ]]; then
     npm --prefix "$web" run build
     npm --prefix "$web" run scenes
     npm --prefix "$web" run scenes -- --target wasm64
+    npm --prefix "$web" run metropolis
+    npm --prefix "$web" run metropolis -- --target wasm64
     "$python" -B "$web/test/artifacts.py"
     node "$web/test/hosting.mjs"
 else
     "$python" -B "$web/test/artifacts.py" --verify --same-revision
 fi
-node --test "$web"/test/*.test.mjs tests/web-graphics/*.test.mjs
+node --test "$web"/test/*.test.mjs tests/web-graphics/*.test.mjs "$metro"/*.test.mjs
+for target in wasm32 wasm64; do
+    node "$metro/replay.mjs" --quick --target "$target"
+done
+node "$metro/transport-browser.mjs"
+node "$metro/browser.mjs" --quick
 node "$web/test/qualify.mjs"
 if [[ "$mode" != --fast ]]; then
     if [[ -z "$firefox" ]]; then
@@ -82,6 +90,7 @@ if [[ "$mode" != --fast ]]; then
     fi
     [[ -x "$firefox" ]] || { echo 'Install the locked Playwright Firefox or set FIREFOX.' >&2; exit 1; }
     FIREFOX="$firefox" node "$web/test/qualify.mjs"
+    FIREFOX="$firefox" node "$metro/browser.mjs" --quick
 fi
 case "$mode" in
     --ci)
@@ -99,6 +108,7 @@ case "$mode" in
             node "$web/test/local-smoke.mjs"
             node "$web/test/local-smoke.mjs" --scene
             node "$web/test/local-smoke.mjs" --box
+            node "$web/test/local-smoke.mjs" --metropolis
             echo 'Physical iOS Safari deferred. Desktop evidence only.'
         fi
         ;;

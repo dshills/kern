@@ -9,20 +9,57 @@ import assert from 'node:assert/strict';
 const path = '/' + randomUUID();
 const box = process.argv.includes('--box');
 const scene = box || process.argv.includes('--scene');
-const file = box ? 'box-test.html' : scene ? 'sculpture-test.html' : 'test.html';
+const metropolis = process.argv.includes('--metropolis');
+const file = metropolis ? 'metropolis/index-test.html' :
+  box ? 'box-test.html' : scene ? 'sculpture-test.html' : 'test.html';
 const page = readFileSync(new URL('../../../dist/web-graphics/'+file,import.meta.url),'utf8');
-async function check(scene,box) {
+async function check(scene,box,metropolis) {
   const mode = new URLSearchParams(location.search).get('renderer');
-  const status = document.querySelector('#status');
+  const status = document.querySelector(metropolis ? '#note' : '#status');
   const info = {mode, userAgent:navigator.userAgent};
   try {
     const deadline = performance.now()+15000;
-    while (scene ? !window.host?.stats.frameCount : !window.preview) {
-      const failure = document.querySelector('#error').textContent;
-      if (failure || performance.now()>deadline) throw Error(failure || 'Initialization timed out');
-      await new Promise(resolve=>setTimeout(resolve,50));
+    async function waitFor(ready) {
+      while (!ready()) {
+        const failure = document.querySelector(metropolis ? '#failure:not([hidden]) p' : '#error');
+        if (failure?.textContent || performance.now()>deadline) throw Error(failure?.textContent || 'Timed out');
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
     }
-    if (scene) {
+    await waitFor(()=>metropolis ? document.documentElement.dataset.ready :
+      scene ? window.host?.stats.frameCount : window.preview);
+    if (metropolis) {
+      const {host} = window.metro;
+      info.backend = host.stats.backend;
+      info.header = document.querySelector('#backend').textContent;
+      // A car can obscure a ray through the middle of Central Bridge.
+      const {view} = host;
+      info.hits = [-36,-18,0,18,36].map(x=>{
+        const p = view.camera.position.clone().set(x,0,-60).project(view.camera);
+        return view.pick(p.x,p.y);
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width=canvas.height=128;
+      const ctx = canvas.getContext('2d');
+      host.renderer().render(view.scene,view.camera);
+      ctx.drawImage(host.renderer().domElement,0,0,128,128);
+      const pixels = ctx.getImageData(0,0,128,128).data;
+      info.colors = new Set(new Uint32Array(pixels.buffer)).size;
+
+      function snapshot() {
+        const {summary,stopped,memoryBytes,lastBytes} = host.stats;
+        const {seq,tick,closed,selected,cars,reroutes,result} = summary;
+        const state = document.querySelector('#state').textContent;
+        return {seq,tick,closed,selected,cars,reroutes,result,state,stopped,memoryBytes,lastBytes};
+      }
+      info.steps = [snapshot()];
+      for (const id of ['action','step','action']) {
+        const seq = host.stats.summary.seq;
+        document.getElementById(id).click();
+        await waitFor(()=>host.stats.summary.seq!==seq);
+        info.steps.push(snapshot());
+      }
+    } else if (scene) {
       info.backend = host.stats.backend;
       info.before = host.stats;
       if (!box) host.pause(false);
@@ -82,12 +119,13 @@ async function check(scene,box) {
 }
 
 const modes=['auto','webgpu','webgl2'];
+const query = mode => '?renderer='+mode+(metropolis ? '&paused=1' : '');
 const results=[];
 const server=createServer(async(req,res)=>{
   if (req.url.split('?')[0]!==path) return res.writeHead(404).end();
   if (req.method==='GET') {
     res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});
-    return res.end(page+'<script>('+check.toString()+')('+scene+','+box+')</script>');
+    return res.end(page+'<script>('+check.toString()+')('+scene+','+box+','+metropolis+')</script>');
   }
   let body='';
   for await (const chunk of req) {
@@ -97,11 +135,11 @@ const server=createServer(async(req,res)=>{
   results.push(JSON.parse(body));
   console.log(results.at(-1));
   const mode=modes[results.length];
-  res.end(mode?'?renderer='+mode:'');
+  res.end(mode?query(mode):'');
   if (!mode) server.close();
 });
 server.listen(0,'127.0.0.1',()=>{
-  const url='http://127.0.0.1:'+server.address().port+path+'?renderer='+modes[0];
+  const url='http://127.0.0.1:'+server.address().port+path+query(modes[0]);
   execFileSync('open',['-a','Safari',url]);
 });
 const timer=setTimeout(()=>{server.closeAllConnections();server.close();},60000);
@@ -110,8 +148,23 @@ clearTimeout(timer);
 assert.equal(results.length,modes.length);
 for (const [i,r] of results.entries()) {
   assert.equal(r.error,undefined);
+  assert.equal(r.mode,modes[i]);
   if (modes[i]==='auto') assert.ok(['webgpu','webgl2'].includes(r.backend));
   else assert.equal(r.backend,modes[i]);
+  if (metropolis) {
+    assert.equal(r.header,(r.backend==='webgpu'?'WebGPU':'WebGL 2')+' · wasm32');
+    assert.ok(r.colors>100,'Expected a rendered city');
+    assert.ok(r.hits.some(({id,instance})=>
+      (id>=2000 && id<=2002 && instance===165) || (id>=2200 && id<2300)),'Expected a hit on Central Bridge');
+    assert.deepEqual(r.steps.map(s=>[s.seq,s.tick,s.closed]),[[1,0,0],[2,0,166],[3,1,166],[4,1,0]]);
+    for (const s of r.steps) {
+      assert.ok(!s.stopped && !s.result && s.cars===2048 && s.selected===166);
+      assert.equal(s.state,s.closed ? 'Closed' : 'Open');
+      assert.equal(s.memoryBytes,r.steps[0].memoryBytes);
+      if (s.seq>1) assert.ok(s.lastBytes<=512*1024 && s.reroutes>0);
+    }
+    continue;
+  }
   if (scene) {
     assert.equal(r.after.instanceUpdates,r.before.instanceUpdates);
     assert.equal(r.after.geometryUpdates,r.before.geometryUpdates);

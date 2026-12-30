@@ -159,6 +159,9 @@ jobs:
             dist/web-graphics/*.html
             dist/web-graphics/*.json
             dist/web-graphics/*.wasm
+            dist/web-graphics/metropolis/*.html
+            dist/web-graphics/metropolis/*.json
+            dist/web-graphics/metropolis/*.wasm
             dist/wasm/webgl/*.wasm
             dist/wasm/webgl/index.html
 
@@ -169,6 +172,7 @@ jobs:
           path: |
             dist-graphics.log
             dist/web-graphics/*.png
+            dist/web-graphics/metropolis/*.png
 
   graphics-mac:
     name: Apple graphics qualification
@@ -222,6 +226,7 @@ jobs:
           path: |
             apple-graphics.log
             dist/web-graphics/*.png
+            dist/web-graphics/metropolis/*.png
             dist/web-graphics/*.log
             dist/web-graphics/*.jsonl
             dist/web-graphics/artifacts.json

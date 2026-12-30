@@ -20,6 +20,12 @@ on it. [Run the same experiment yourself](../docs/ai-coding.md#run-an-edit-a-fai
 
 ## Build something visual
 
+[![Dusk over the three bridges of Metropolis](../docs/images/metropolis.jpg)](web-graphics/metropolis/README.md)
+
+**[Metropolis](web-graphics/metropolis/README.md)** lets you close a bridge,
+watch 2,048 cars reroute and compare the results against a native replay.
+Try the [silent walkthrough](../docs/images/metropolis.mp4).
+
 **[Nightline](web-graphics/nightline/README.md)** puts a chase camera behind
 a neon coupe. Tap the car to change its paint, then follow the control
 points in [`coupe`](web-graphics/nightline/main.kern) from the nose to the tail.
