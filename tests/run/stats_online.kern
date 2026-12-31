@@ -24,6 +24,17 @@ func is_none(o: Option[f64]) -> bool {
     }
 }
 
+func is_pos_inf(x: f64) -> bool {
+    return x > 0.0f64 && !is_finite(x) && x == x
+}
+
+func opt_pos_inf(o: Option[f64]) -> bool {
+    match o {
+        Some(v) => return is_pos_inf(v)
+        None => return false
+    }
+}
+
 func opt_near(o: Option[f64], expected: f64, tol: f64) -> bool {
     match o {
         Some(v) => return near(v, expected, tol)
@@ -109,6 +120,64 @@ func verify_nonempty(
                 ok = false
             }
         }
+    }
+    print_str(label)
+    if ok {
+        print_str(" ok")
+    } else {
+        print_str(" fail")
+    }
+    println()
+}
+
+// scaled returns `x * 10^e`. Float literals have no exponent form.
+func scaled(x: f64, e: usize) -> f64 {
+    var r: f64 = x
+    for i in 0usize..e {
+        r = r * 10.0f64
+    }
+    return r
+}
+
+// f64_max returns DBL_MAX, `(2 - 2^-52) * 2^1023`.
+func f64_max() -> f64 {
+    var eps: f64 = 1.0f64
+    for i in 0usize..52usize {
+        eps = eps * 0.5f64
+    }
+    var r: f64 = 2.0f64 - eps
+    for i in 0usize..1023usize {
+        r = r * 2.0f64
+    }
+    return r
+}
+
+// verify_overflow checks a summary whose M2 exceeds DBL_MAX: the mean must be
+// finite and near `want_mean`, M2 and every spread statistic +Infinity.
+func verify_overflow(
+    label: view[]u8,
+    s: stats.Summary,
+    want_n: u64,
+    want_mean: f64,
+    want_min: f64,
+    want_max: f64,
+    tol: f64
+) {
+    var ok: bool = s.count() == want_n
+    if !check_opt(label, "mean", s.mean(), want_mean, tol) { ok = false }
+    if !check_opt(label, "min", s.min(), want_min, 0.0f64) { ok = false }
+    if !check_opt(label, "max", s.max(), want_max, 0.0f64) { ok = false }
+    if !is_pos_inf(s.m2()) ||
+        !opt_pos_inf(s.population_variance()) ||
+        !opt_pos_inf(s.sample_variance()) ||
+        !opt_pos_inf(s.population_stddev()) ||
+        !opt_pos_inf(s.sample_stddev()) {
+        print_str("FAIL ")
+        print_str(label)
+        print_str(".spread expected +Infinity, m2=")
+        show_f64(s.m2())
+        println()
+        ok = false
     }
     print_str(label)
     if ok {
@@ -310,4 +379,87 @@ func main() {
     }
     m_neg_large := stats.merge(neg_hi, neg_lo)
     verify_nonempty("merge_neg_large_offset", m_neg_large, 101u64, -base9 - 51.0f64, 85850.0f64, -base9 - 101.0f64, -base9 - 1.0f64, 850.0f64, Some(858.5f64), 0.0000001f64)
+
+    // 7. Extreme values: `x - mean` or `mean_b - mean_a` exceeds DBL_MAX. The
+    // mean stays finite and M2 is +Infinity, also after later samples.
+    big := scaled(1.0f64, 308usize)
+    dbl_max := f64_max()
+    // Rounding slack for means computed from values near 1e308.
+    slack := scaled(1.0f64, 293usize)
+
+    // 7a. push in both orders, then further samples.
+    var up: stats.Summary = stats.Summary.new()
+    up.push(-big)
+    up.push(big)
+    verify_overflow("extreme_push_up", up, 2u64, 0.0f64, -big, big, 0.0f64)
+    up.push(0.0f64)
+    verify_overflow("extreme_push_up_zero", up, 3u64, 0.0f64, -big, big, 0.0f64)
+    up.push(4.0f64)
+    verify_overflow("extreme_push_up_small", up, 4u64, 1.0f64, -big, big, 0.0f64)
+
+    var down: stats.Summary = stats.Summary.new()
+    down.push(big)
+    down.push(-big)
+    verify_overflow("extreme_push_down", down, 2u64, 0.0f64, -big, big, 0.0f64)
+    down.push(0.0f64)
+    verify_overflow("extreme_push_down_zero", down, 3u64, 0.0f64, -big, big, 0.0f64)
+    down.push(4.0f64)
+    verify_overflow("extreme_push_down_small", down, 4u64, 1.0f64, -big, big, 0.0f64)
+
+    // 7b. Unequal weights: the overflowing sample arrives third or fourth.
+    third_vals := [big, big, -big]
+    third := stats.Summary.from_slice(third_vals)
+    verify_overflow("extreme_push_third", third, 3u64, big / 3.0f64, -big, big, slack)
+    fourth_vals := [-big, -big, -big, big]
+    fourth := stats.Summary.from_slice(fourth_vals)
+    verify_overflow("extreme_push_fourth", fourth, 4u64, -big / 2.0f64, -big, big, slack)
+
+    // 7c. The largest finite magnitudes in both orders.
+    max_up_vals := [-dbl_max, dbl_max]
+    max_up := stats.Summary.from_slice(max_up_vals)
+    verify_overflow("extreme_dbl_max_up", max_up, 2u64, 0.0f64, -dbl_max, dbl_max, 0.0f64)
+    max_down_vals := [dbl_max, -dbl_max]
+    max_down := stats.Summary.from_slice(max_down_vals)
+    verify_overflow("extreme_dbl_max_down", max_down, 2u64, 0.0f64, -dbl_max, dbl_max, 0.0f64)
+
+    // A midpoint between adjacent doubles rounds to the even endpoint.
+    // Their difference is still large enough to overflow the variance.
+    previous := dbl_max - dbl_max / 9007199254740992.0f64
+    adjacent := [dbl_max, previous]
+    verify_overflow("extreme_adjacent", stats.Summary.from_slice(adjacent), 2u64, previous, previous, dbl_max, 0.0f64)
+
+    // 7d. merge of singletons in both orders, then further samples and merges.
+    lone_neg_vals := [-big]
+    lone_neg := stats.Summary.from_slice(lone_neg_vals)
+    lone_pos_vals := [big]
+    lone_pos := stats.Summary.from_slice(lone_pos_vals)
+    var merged_up: stats.Summary = stats.merge(lone_neg, lone_pos)
+    verify_overflow("extreme_merge_up", merged_up, 2u64, 0.0f64, -big, big, 0.0f64)
+    merged_up.push(0.0f64)
+    merged_up.push(4.0f64)
+    verify_overflow("extreme_merge_up_push", merged_up, 4u64, 1.0f64, -big, big, 0.0f64)
+    var merged_down: stats.Summary = stats.merge(lone_pos, lone_neg)
+    verify_overflow("extreme_merge_down", merged_down, 2u64, 0.0f64, -big, big, 0.0f64)
+    merged_down.push(0.0f64)
+    merged_down.push(4.0f64)
+    verify_overflow("extreme_merge_down_push", merged_down, 4u64, 1.0f64, -big, big, 0.0f64)
+    verify_overflow("extreme_merge_both", stats.merge(merged_up, merged_down), 8u64, 1.0f64, -big, big, 0.0f64)
+
+    // 7e. merge of unequal partitions in both directions agrees with push.
+    trio_vals := [-big, -big, -big]
+    trio := stats.Summary.from_slice(trio_vals)
+    verify_overflow("extreme_merge_heavy_left", stats.merge(trio, lone_pos), 4u64, -big / 2.0f64, -big, big, slack)
+    verify_overflow("extreme_merge_heavy_right", stats.merge(lone_pos, trio), 4u64, -big / 2.0f64, -big, big, slack)
+
+    // 7f. M2 overflow while the differences themselves stay finite.
+    wide := scaled(1.0f64, 200usize)
+    wide_push_vals := [-wide, wide]
+    wide_push := stats.Summary.from_slice(wide_push_vals)
+    verify_overflow("extreme_m2_push", wide_push, 2u64, 0.0f64, -wide, wide, 0.0f64)
+    wide_neg_vals := [-wide]
+    wide_neg := stats.Summary.from_slice(wide_neg_vals)
+    wide_pos_vals := [wide]
+    wide_pos := stats.Summary.from_slice(wide_pos_vals)
+    wide_merge := stats.merge(wide_neg, wide_pos)
+    verify_overflow("extreme_m2_merge", wide_merge, 2u64, 0.0f64, -wide, wide, 0.0f64)
 }

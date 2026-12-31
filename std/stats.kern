@@ -29,16 +29,19 @@
 //   Accuracy is still bounded by the 53-bit `f64` significand of the inputs
 //   themselves: once `|mean| / |x - mean|` approaches 2^53, the deviations
 //   lose precision in the input values.
-// - Overflow: if `|x - mean|` or `|mean_b - mean_a|` exceeds DBL_MAX
-//   (~1.7977e308), differences overflow to +/-Infinity. If squared deviations
-//   or accumulated M2 exceed DBL_MAX (roughly `|x - mean| > 1.34e154` or
-//   `n * variance > 1.7977e308`), `m2` and variances overflow to +Infinity.
+// - Overflow: the mean of finite observations stays finite. If `|x - mean|` or
+//   `|mean_b - mean_a|` exceeds DBL_MAX (~1.7977e308), the mean is updated from
+//   the difference at half scale. If squared deviations or accumulated M2
+//   exceed DBL_MAX (roughly `|x - mean| > 1.34e154` or
+//   `n * variance > 1.7977e308`), `m2`, variances, and standard deviations are
+//   +Infinity and stay so for every later `push` and `merge`.
 // - Underflow: tiny deviations below ~1.49e-154 have squared deviations that
 //   underflow toward subnormals or `0.0f64`, so `m2` and variances may
 //   underflow to `0.0f64` for extremely small-scale data.
 // - Order dependence: in exact arithmetic, `merge` is associative and
 //   commutative and matches sequential `push`; under IEEE-754 rounding,
-//   different ingestion or merge orders can differ by a few ULPs.
+//   cancellation can make order-dependent differences large relative to
+//   the final mean, even if they are small relative to the inputs.
 // - Non-negativity: `m2` and variance results are clamped at `0.0f64` so
 //   floating-point rounding never yields a negative variance or NaN from
 //   `sqrt`.
@@ -88,13 +91,28 @@ impl Summary {
         }
         self.n = self.n + 1u64
         delta := x - self.avg
-        self.avg = self.avg + delta / f64(self.n)
-        delta2 := x - self.avg
-        next_m2 := self.sum_sq + delta * delta2
-        if next_m2 < 0.0f64 {
-            self.sum_sq = 0.0f64
+        if delta - delta == 0.0f64 {
+            self.avg = self.avg + delta / f64(self.n)
+            delta2 := x - self.avg
+            // If the mean rounded to x, subtraction erased the residual.
+            // Recover it from the old delta and the prior sample weight.
+            if delta2 == 0.0f64 && delta != 0.0f64 {
+                delta2 = delta * (f64(self.n - 1u64) / f64(self.n))
+            }
+            next_m2 := self.sum_sq + delta * delta2
+            if next_m2 < 0.0f64 {
+                self.sum_sq = 0.0f64
+            } else {
+                self.sum_sq = next_m2
+            }
         } else {
-            self.sum_sq = next_m2
+            // `x - avg` overflowed. Halving both operands is exact at this
+            // scale and keeps the difference finite; `n >= 2`, so dividing by
+            // `n / 2` cannot overflow either. The squared deviation exceeds
+            // DBL_MAX. A non-finite `x` still propagates into the mean.
+            half_delta := x * 0.5f64 - self.avg * 0.5f64
+            self.avg = self.avg + half_delta / (f64(self.n) * 0.5f64)
+            self.sum_sq = self.sum_sq + delta * delta
         }
         if x < self.lo { self.lo = x }
         if x > self.hi { self.hi = x }
@@ -130,16 +148,29 @@ impl Summary {
         // Anchor the combined mean on the larger partition so imbalanced
         // merges on large-offset streams take a small step from the heavier
         // mean rather than a large step from the lighter one.
+        // When `delta` overflows, use the exact-halving form as in `push`: the
+        // lighter partition's weight is at most 1/2, so doubling it gives at
+        // most 1 and the step stays finite.
         var combined_mean: f64 = 0.0f64
-        if self.n >= other.n {
-            combined_mean = self.avg + delta * (fb / ft)
+        if delta - delta == 0.0f64 {
+            if self.n >= other.n {
+                combined_mean = self.avg + delta * (fb / ft)
+            } else {
+                combined_mean = other.avg - delta * (fa / ft)
+            }
         } else {
-            combined_mean = other.avg - delta * (fa / ft)
+            half_delta := other.avg * 0.5f64 - self.avg * 0.5f64
+            if self.n >= other.n {
+                combined_mean = self.avg + half_delta * (2.0f64 * (fb / ft))
+            } else {
+                combined_mean = other.avg - half_delta * (2.0f64 * (fa / ft))
+            }
         }
         // fa * fb <= (2^64)^2 (~3.4e38) << DBL_MAX, and w = (fa * fb) / ft <=
         // 2^63 (~9.2e18). Multiplying `delta * (delta * w)` avoids spurious
         // intermediate overflow of `delta * delta` when `w < 1` (n_a == n_b
-        // == 1) and improves underflow resistance for tiny `delta`.
+        // == 1) and improves underflow resistance for tiny `delta`. An
+        // overflowed `delta` is nonzero, so its product is +Infinity, not NaN.
         w := (fa * fb) / ft
         combined_m2 := self.sum_sq + other.sum_sq + delta * (delta * w)
         if combined_m2 < 0.0f64 {
