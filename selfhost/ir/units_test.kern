@@ -223,3 +223,20 @@ func test_unit_expansion() {
     plan = p.expansion_plan(share[:], false)
     expect(plan.len() == 0usize)
 }
+
+func test_object_source_prefixes() {
+    p := New()
+    p.Files.push(Source("main", "ab\ncd\n\n"))
+    p.Files.push(Source("lib", "a\nb\nc\n\n"))
+    p.Files.push(Source("unused", "\n\n"))
+    fn := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    fn.Declaration = Span { Start: 0usize, End: 4usize }
+    step := Op(Call, Void, 0usize, 0usize, 0usize, Span { Start: 4usize, End: 5usize })
+    step.origin = 2usize
+    fn.code.push(step)
+    p.Funcs.push(fn)
+    p.trim_object_sources()
+    expect(p.Files.get(0usize).size == 4usize && p.Files.get(0usize).lines.len() == 2usize)
+    expect(p.Files.get(1usize).size == 5usize && p.Files.get(1usize).lines.len() == 3usize)
+    expect(p.Files.get(2usize).size == 0usize && p.Files.get(2usize).lines.len() == 1usize)
+}

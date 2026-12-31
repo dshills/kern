@@ -123,7 +123,31 @@ impl Program {
         self.llvm_part(o, options, trim_prefix, target, part, sites)
     }
 
-    func object_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
+    // Only the prefix through the last emitted span can affect a trap or
+    // backtrace. Keep offsets inside it exact, including inlined steps from
+    // other files. Run after validation, only for cached native objects.
+    func trim_object_sources(edit self) {
+        ends := Vec[usize].new()
+        for i in 0usize..self.Files.len() { ends.push(0usize) }
+        for fn in self.Funcs.as_view() {
+            if fn.Declaration.End > ends.as_view()[fn.File] { ends.as_edit()[fn.File] = fn.Declaration.End }
+            for step in fn.code.as_view() {
+                file := source_file(fn.File, step)
+                if step.at.End > ends.as_view()[file] { ends.as_edit()[file] = step.at.End }
+            }
+        }
+        for i in 0usize..self.Files.len() {
+            with file := self.Files.at(i) {
+                file.size = ends.as_view()[i]
+                while file.lines.len() > 1usize && file.lines.as_view()[file.lines.len() - 1usize] > file.size {
+                    file.lines.pop()
+                }
+            }
+        }
+    }
+
+    func object_units(edit self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
+        self.trim_object_sources()
         // A separate object has a fixed clang startup cost. Bound both
         // the number of processes and duplicated declarations and glue.
         count := 1usize

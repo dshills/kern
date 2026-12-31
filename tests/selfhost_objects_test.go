@@ -275,11 +275,41 @@ func test_ready() { expect(io.exists("ready")) }
 	if r := session("test"); !r.OK || r.Result == nil || r.Result.Tests == nil || r.Result.Tests.Pass != 1 || !r.Result.Reused {
 		t.Fatalf("expected a fresh pass from the previous executable, got %+v", r.Result)
 	}
-	// Even a comment can change the line table embedded in the LLVM.
-	write("a_test.kern", src+"// repaired\n\n")
-	if r := session("test"); !r.OK || r.Result == nil || r.Result.Reused {
-		t.Fatalf("unexpected reuse after changing line offsets: %+v", r.Result)
+	// No emitted location can refer to this suffix. The executable is
+	// reusable, but the test must still see the changed external input.
+	if err := os.Remove(filepath.Join(dir, "ready")); err != nil {
+		t.Fatal(err)
 	}
+	write("a_test.kern", src+"// longer trailing comment\n\n")
+	if r := session("test"); r.OK || r.Result == nil || !r.Result.Reused || r.Result.Tests == nil || r.Result.Tests.Fail != 1 {
+		t.Fatalf("expected a fresh failure from the reused executable, got %+v", r.Result)
+	}
+}
+
+func TestSelfhostDevSourceLocations(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	const prefix = "module app\n"
+	const body = "func main() { trap() }\n"
+	write("app.kern", prefix+body)
+	session := nativeDev(t, dir, "--stdio", "--trim-paths", "app.kern")
+	check := func(src string, line int, reuse bool) {
+		t.Helper()
+		write("app.kern", src)
+		r := session("run")
+		if r.OK || r.Result == nil || r.Result.Run == nil || r.Result.Reused != reuse || r.Result.Run.Outcome != "trap" {
+			t.Fatalf("unexpected run %+v diagnostics %+v", r.Result, r.Diagnostics)
+		}
+		trap := parseTrap(t, r.Result.Run.Stderr).Trap
+		if trap.File != "app.kern" || trap.Line != line || trap.Span.Start != strings.Index(src, "trap()") {
+			t.Fatalf("stale trap location %+v in %q", trap, src)
+		}
+	}
+	check(prefix+body, 2, false)
+	check(prefix+body+"// tail\n\n", 2, true)
+	check(prefix+"\n"+body, 3, false)
+	// Same byte offsets, different line table.
+	check(prefix+" "+body, 2, false)
+	check(prefix+" "+body+"\n", 2, true)
 }
 
 // Only the entry unit reads the TLS table. On ELF, a hidden declaration in
