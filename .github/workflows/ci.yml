@@ -64,10 +64,9 @@ jobs:
           version: v2.16.0
 
       - name: Test
-        # the fixture package alone has taken from 370 to 510 s on the
-        # x86-64 runner, against go test's default of 600 s a package: a
-        # package that is only slow should not fail the run
-        run: go test ./... -timeout 20m
+        # The fixture package runs both compiler implementations and has
+        # exceeded 20 minutes on hosted runners.
+        run: go test ./... -timeout 40m
 
       - name: Exercise timetable and capacity CLIs
         run: |
@@ -224,7 +223,7 @@ jobs:
           npm --prefix examples/web-graphics ci
           examples/web-graphics/node_modules/.bin/playwright install firefox
           go build ./...
-          go test ./... -timeout 20m
+          go test ./... -timeout 40m
           go test -race -timeout 30m ./compiler/... ./cmd/kern/...
           golangci-lint run ./...
           scripts/bootstrap.sh

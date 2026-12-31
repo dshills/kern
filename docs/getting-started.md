@@ -258,7 +258,7 @@ awk -v name="$archive.tar.gz" '$2 == name' SHA256SUMS | shasum -a 256 -c - &&
 
 ## Contribute to the compiler
 
-To work on the compiler itself, run `go test ./... -timeout 20m` from
+To work on the compiler itself, run `go test ./... -timeout 40m` from
 the checkout. Freestanding tests can skip without QEMU. See the
 [Linux](../.github/workflows/ci.yml) and [macOS](../.github/workflows/macos.yml)
 workflows for full toolchain requirements.
