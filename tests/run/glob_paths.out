@@ -44,6 +44,9 @@ brackets
 <[abc]> <ab> no
 <[a-cx-z]> <y> yes
 <[a-cx-z]> <m> no
+<[\]-a]> <^> yes
+<[X-\]]> <]> yes
+<[X-\]]> <^> no
 <[a-a]> <a> yes
 <[!a-c]> <b> no
 <[!a-c]> <d> yes
