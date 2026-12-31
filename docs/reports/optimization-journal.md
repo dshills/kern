@@ -582,3 +582,57 @@ The Clang job-count fixture now explicitly selects ordinary Clang in
 its subprocess. That group and the separate LLVM worker and fast linker
 groups passed together with both helpers exported in the parent. Linux
 dev, JIT flag rejection, observation and property tests also passed.
+
+### M1 Pro verification
+
+With the parent monitor from 28aca5b on 9345896, all 11 JIT tests
+passed. Forced driver exit stopped the running suite and shell within
+500 ms. With LLVM and LLD helpers enabled, test counts agreed in all
+56 pairs over eight rounds. JIT won all 32 edits. Native won the
+median for each unchanged rerun.
+
+| Workload | Native median ms | JIT median ms |
+| --- | ---: | ---: |
+| krg failing edit | 130.67 | 37.17 |
+| krg repair | 124.72 | 38.91 |
+| krg unchanged | 16.53 | 26.17 |
+| Four tiny tests edited | 100.86 | 13.31 |
+| Four tiny tests unchanged | 8.89 | 10.12 |
+| Sixteen expected traps edited | 107.52 | 23.02 |
+| Sixteen expected traps unchanged | 17.72 | 18.48 |
+
+Five alternating clean compiler rebuild pairs after one warmup took
+1911.78 ms for the Go seed and 2488.62 ms for Kern (1.30×).
+Repeated binaries were stable within each compiler and both passed
+the version and program probes.
+
+## 2026-12-31 · End IR printer dispatch at the matched opcode
+
+The printer kept checking unrelated opcodes after rendering an operation.
+Returning immediately also lets LLVM optimize the dispatch separately.
+On Linux, traces from two different driver snapshots put dump_function
+at 337.79 ms before and 24.51 ms plus 61.99 ms for dump_operation
+after. Treat these as clues. The paired wall times below isolate the edit.
+
+Clean compiler rebuilds after a warmup, alternating the order each pair,
+with stable binaries per variant and checks against the compiler source:
+
+| Host | Pairs | Before median ms | After median ms | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Linux | 8 | 2344.93 | 2186.85 | 8 |
+| Local Mac under load | 8 | 3643.11 | 3200.18 | 4 |
+
+An initial four pairs gave 2346.45 to 2180.50 ms on Linux and a regression
+from 1741.00 to 2040.26 ms on the busy Mac. No reliable Mac gain.
+Emitting the compiler IR itself barely moved on Linux (263.15 to
+261.21 ms) and slowed on the Mac (304.76 to 312.29 ms). Keep this
+for the consistent Linux rebuild benefit. Linux produced identical
+IR for 211 run fixtures, krg and the compiler in debug and release
+(426 comparisons, including 11,654,947 bytes for the compiler).
+The non-native self-hosted IR suite passed on both hosts.
+
+A separate parity fix in 052d4a3 allows overlapping read-only slice
+arguments in the Go seed. A checker-only experiment still failed IR
+validation. Recording shared access during resolution fixed lowering
+as well. Both compilers accepted five legal cases in debug and release
+and rejected three conflicting edits including mutation in a bound.

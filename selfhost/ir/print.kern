@@ -133,192 +133,7 @@ impl Program {
                 o.push_str(" = ")
             }
             if bounds_check(op) && proofs.as_view()[i] { o.push_str("proven.") }
-            if op == Label { ref(o, "b", s.x); o.push_str(":") }
-            if op == Literal { o.push_str("const "); literal_value(o, s) }
-            if op == Load { ref(o, "load $", s.x) }
-            if op == OutAddr { ref(o, "out.addr $", s.x) }
-            if op == InitOut { ref(o, "out.init $", s.x); ref(o, ", %v", s.y); ref(o, ", ", s.z) }
-            if op == OutReady { ref(o, "out.ready $", s.x); ref(o, ", call ", s.y); ref(o, ", ", s.z) }
-            if op == Store { ref(o, "store $", s.x); ref(o, ", %v", s.y) }
-            if op >= SizeOf && op <= SysFree { fn.dump_raw(o, s) }
-            if op == BoxBuild {
-                if s.z == BoxTry { o.push_str("box.try_new") } else if s.z == BoxTryInit { o.push_str("box.try_new_with") } else { o.push_str("box.new_with") }
-                ref(o, " %v", s.x)
-                if s.y != 0usize { ref(o, ", %v", s.y) }
-            }
-            if op >= HandleNew && op <= NotifyAll { dump_handle(o, s) }
-            if op >= AtomicNew && op <= WakeAll { dump_atomic(o, s) }
-            if op == NewScope { o.push_str("thread.scope") }
-            if op == WorkerJoin { ref(o, "join %v", s.x) }
-            if op == Spawn {
-                if s.x != 0usize { ref(o, "scope.spawn %v", s.x) } else { o.push_str("thread.spawn") }
-                for j in 0usize..s.z { ref(o, " %v", fn.Args.as_view()[s.y + j]) }
-            }
-            if op == DeferAccess {
-                o.push_str("defer @")
-                o.push_str(self.Funcs.get(self.Layouts.get(s.ty - Aggregate).Destructor - 1usize).name.as_view())
-                ref(o, " %v", s.x)
-            }
-            if op == MakeClosure {
-                o.push_str("closure @")
-                o.push_str(self.Funcs.get(s.x).name.as_view())
-                for j in 0usize..s.z { ref(o, " %v", fn.Args.as_view()[s.y + j]) }
-            }
-            if op == ArrayClone {
-                ref(o, "array.clone %v", s.y)
-                o.push_str(", @")
-                o.push_str(self.Funcs.get(s.x).name.as_view())
-            }
-            if op == FunctionRef { o.push_str("function @"); o.push_str(self.Funcs.get(s.x).name.as_view()) }
-            if invocation(op) || op == HostCall {
-                if indirect_call(op) { ref(o, "call %v", s.x) } else { o.push_str("call @") }
-                if op == HostCall {
-                    h := signature(s.x)
-                    o.push_str("kern_")
-                    o.push_str(h.name.as_view())
-                } else if !indirect_call(op) { o.push_str(self.Funcs.get(s.x).name.as_view()) }
-                o.push_str("(")
-                j := 0usize
-                while j < s.z {
-                    if j != 0usize { o.push_str(", ") }
-                    ref(o, "%v", fn.Args.as_view()[s.y + j])
-                    j = j + 1usize
-                }
-                o.push_str(")")
-            }
-            if op >= SimdAdd && op <= SimdReduce {
-                o.push_str("simd.")
-                simd_name(o, op)
-                ref(o, " %v", s.x)
-                if op != SimdReduce { ref(o, ", %v", s.y) }
-                if op == SimdShuffle { ref(o, ", %v", s.z) }
-            }
-            if op == Print { ref(o, "print %v", s.x) }
-            if op == AccessPart { ref(o, "access.part %v", s.x); ref(o, ", ", s.y) }
-            if op == TestInput { ref(o, "test.input ", s.x) }
-            if op == RunTest {
-                if s.y == NormalReturn { o.push_str("expect.return") } else { ref(o, "expect.trap ", s.y) }
-                ref(o, " call @f.", s.x)
-            }
-            if op == Text || op == InlineAsm {
-                if op == Text { o.push_str("print_str ") } else { o.push_str("asm ") }
-                o.push(34u8)
-                escaped(o, fn.Strings.get(s.x).as_view())
-                o.push(34u8)
-            }
-            if op == Newline { o.push_str("println") }
-            if op == Widen {
-                if unsigned(fn.code.as_view()[s.x].ty) { ref(o, "zext %v", s.x) } else { ref(o, "sext %v", s.x) }
-            }
-            if op >= Add && op <= Ge {
-                src := fn.code.as_view()[s.x].ty
-                if Floating(src) {
-                    if op == Add { o.push_str("fadd") }
-                    if op == Sub { o.push_str("fsub") }
-                    if op == Mul { o.push_str("fmul") }
-                    if op == Eq { o.push_str("foeq") }
-                    if op == Ne { o.push_str("fune") }
-                    if op == Lt { o.push_str("folt") }
-                    if op == Le { o.push_str("fole") }
-                    if op == Gt { o.push_str("fogt") }
-                    if op == Ge { o.push_str("foge") }
-                } else {
-                    if op <= Mul { o.push_str("checked.") }
-                    binary_name(o, op, unsigned(src))
-                }
-                ref(o, " %v", s.x)
-                ref(o, ", %v", s.y)
-            }
-            if op == VecRemovePrefix || op == VecPop || (op >= VecNew && op <= VecResize) {
-                if op == VecRemovePrefix { o.push_str("vec.remove_prefix") }
-                if op == VecPop { o.push_str("vec.pop") }
-                if op == VecNew { o.push_str("vec.new") }
-                if op == VecLen { o.push_str("vec.len") }
-                if op == VecCap { o.push_str("vec.capacity") }
-                if op == VecView { o.push_str("vec.view") }
-                if op == VecClear { o.push_str("vec.clear") }
-                if op == VecPush { o.push_str("vec.push") }
-                if op == VecExtend { o.push_str("vec.extend") }
-                if op == VecReserve { o.push_str("vec.reserve") }
-                if op == VecResize { o.push_str("vec.resize") }
-                if op != VecNew { ref(o, " %v", s.x) }
-                if s.y != 0usize { ref(o, ", %v", s.y) }
-                if s.z != 0usize { ref(o, ", %v", s.z) }
-            }
-            if op == TableAddr { ref(o, "address @table.", s.x) }
-            if (op == Divide || op == Rem) && Floating(s.ty) {
-                if op == Rem { ref(o, "frem %v", s.x) } else { ref(o, "fdiv %v", s.x) }
-                ref(o, ", %v", s.y)
-            } else if op >= BitAnd && op <= Truncate {
-                if op >= ShiftRight && op != Truncate { o.push_str("checked.") }
-                integer_name(o, op, s.ty)
-                ref(o, " %v", s.x)
-                if op < Narrow { ref(o, ", %v", s.y) }
-            }
-            if op == Decimal { o.push_str("decimal "); o.push_str(fn.Strings.get(s.x).as_view()) }
-            if op == Sqrt { ref(o, "sqrt %v", s.x) }
-            if op == FromFloat { ref(o, "checked.from.float %v", s.x) }
-            if op == ToFloat { ref(o, "to.float %v", s.x) }
-            if op == FloatNeg { ref(o, "fneg %v", s.x) }
-            if op == CountBits { bit_name(o, s.y); ref(o, " %v", s.x) }
-            if op == Wrapping || op == Optional || op == Saturating {
-                if op == Wrapping { o.push_str("wrapping.") } else if op == Saturating { o.push_str("saturating.") } else { o.push_str("optional.") }
-                if s.z <= Mul { binary_name(o, s.z, unsigned(fn.code.as_view()[s.x].ty)) } else { integer_name(o, s.z, fn.code.as_view()[s.x].ty) }
-                ref(o, " %v", s.x)
-                ref(o, ", %v", s.y)
-            }
-            if op == LoadLE { ref(o, "load.le %v", s.x); ref(o, ", %v", s.y) }
-            if op == LoadBE { ref(o, "load.be %v", s.x); ref(o, ", %v", s.y) }
-            if op == StoreLE || op == StoreBE {
-                if op == StoreLE { o.push_str("store.le") } else { o.push_str("store.be") }
-                ref(o, " %v", s.x)
-                ref(o, ", %v", s.y)
-                ref(o, ", %v", s.z)
-            }
-            if op == Tag { ref(o, "tag %v", s.x) }
-            if op == PayloadPtr { ref(o, "payload %v", s.x); ref(o, ", ", s.y) }
-            if op == Unpack { ref(o, "unpack $", s.x); ref(o, " case ", s.z); ref(o, " into $", s.y) }
-            if op == Variant { ref(o, "variant ", s.z); o.push_str(" ") }
-            if op == Construct || op == Variant {
-                o.push_str("construct (")
-                for j in 0usize..s.y {
-                    if j > 0usize { o.push_str(", ") }
-                    ref(o, "%v", fn.Args.as_view()[s.x + j])
-                }
-                o.push_str(")")
-            }
-            if op == Slice {
-                ref(o, "checked.slice %v", s.x)
-                o.push_str("[")
-                if s.y != 0usize { ref(o, "%v", s.y) }
-                o.push_str(":")
-                if s.z != 0usize { ref(o, "%v", s.z) }
-                o.push_str("]")
-            }
-            if op == Length { ref(o, "len %v", s.x) }
-            if op == Bytes { ref(o, "bytes @str.", s.x) }
-            if op == PrintBytes { if s.y == 1usize { o.push_str("e") }; ref(o, "print_str %v", s.x) }
-            if op == Zero { o.push_str("zero") }
-            if op == SlotAddr { ref(o, "address $", s.x) }
-            if op == FieldPtr { ref(o, "field %v", s.x); ref(o, ", ", s.y) }
-            if op == Swap { ref(o, "swap %v", s.x); ref(o, ", %v", s.y) }
-            if op == IndexPtr { ref(o, "checked.index %v", s.x); ref(o, ", %v", s.y) }
-            if op == Read { ref(o, "read %v", s.x) }
-            if op == Write { ref(o, "write %v", s.x); ref(o, ", %v", s.y) }
-            if op == Exchange { ref(o, "replace %v", s.x); ref(o, ", %v", s.y) }
-            if op == Move { ref(o, "move $", s.x) }
-            if op == DropField { ref(o, "out.drop $", s.x); ref(o, ", ", s.z) }
-            if op == Drop { ref(o, "drop $", s.x) }
-            if op == BoxPtr { ref(o, "box.ptr %v", s.x) }
-            if op == BoxNew { ref(o, "box.new %v", s.x) }
-            if op == Unbox { ref(o, "box.into %v", s.x) }
-            if op == Jump { ref(o, "jump b", s.x) }
-            if op == Branch { ref(o, "branch %v", s.x); ref(o, ", b", s.y); ref(o, ", b", s.z) }
-            if op == Return {
-                o.push_str("return")
-                if fn.Result != Void { ref(o, " %v", s.x) }
-            }
-            if op == Trap { if s.x == 11usize { o.push_str("trap explicit") } else { ref(o, "trap ", s.x) } }
+            self.dump_operation(fn, o, s)
             if op != Label {
                 ref(o, "  ; ", s.at.Start)
                 ref(o, "..", s.at.End)
@@ -329,5 +144,213 @@ impl Program {
             i = i + 1usize
         }
         o.push_str("}\n")
+    }
+
+    func dump_operation(view self, fn: view[Function], o: edit[str.String], s: Step) {
+        op := s.op
+        if op == Label { ref(o, "b", s.x); o.push_str(":"); return }
+        if op == Literal { o.push_str("const "); literal_value(o, s); return }
+        if op == Load { ref(o, "load $", s.x); return }
+        if op == OutAddr { ref(o, "out.addr $", s.x); return }
+        if op == InitOut { ref(o, "out.init $", s.x); ref(o, ", %v", s.y); ref(o, ", ", s.z); return }
+        if op == OutReady { ref(o, "out.ready $", s.x); ref(o, ", call ", s.y); ref(o, ", ", s.z); return }
+        if op == Store { ref(o, "store $", s.x); ref(o, ", %v", s.y); return }
+        if op >= SizeOf && op <= SysFree { fn.dump_raw(o, s); return }
+        if op == BoxBuild {
+            if s.z == BoxTry { o.push_str("box.try_new") } else if s.z == BoxTryInit { o.push_str("box.try_new_with") } else { o.push_str("box.new_with") }
+            ref(o, " %v", s.x)
+            if s.y != 0usize { ref(o, ", %v", s.y) }
+            return
+        }
+        if op >= HandleNew && op <= NotifyAll { dump_handle(o, s); return }
+        if op >= AtomicNew && op <= WakeAll { dump_atomic(o, s); return }
+        if op == NewScope { o.push_str("thread.scope"); return }
+        if op == WorkerJoin { ref(o, "join %v", s.x); return }
+        if op == Spawn {
+            if s.x != 0usize { ref(o, "scope.spawn %v", s.x) } else { o.push_str("thread.spawn") }
+            for j in 0usize..s.z { ref(o, " %v", fn.Args.as_view()[s.y + j]) }
+            return
+        }
+        if op == DeferAccess {
+            o.push_str("defer @")
+            o.push_str(self.Funcs.get(self.Layouts.get(s.ty - Aggregate).Destructor - 1usize).name.as_view())
+            ref(o, " %v", s.x)
+            return
+        }
+        if op == MakeClosure {
+            o.push_str("closure @")
+            o.push_str(self.Funcs.get(s.x).name.as_view())
+            for j in 0usize..s.z { ref(o, " %v", fn.Args.as_view()[s.y + j]) }
+            return
+        }
+        if op == ArrayClone {
+            ref(o, "array.clone %v", s.y)
+            o.push_str(", @")
+            o.push_str(self.Funcs.get(s.x).name.as_view())
+            return
+        }
+        if op == FunctionRef { o.push_str("function @"); o.push_str(self.Funcs.get(s.x).name.as_view()); return }
+        if invocation(op) || op == HostCall {
+            if indirect_call(op) { ref(o, "call %v", s.x) } else { o.push_str("call @") }
+            if op == HostCall {
+                h := signature(s.x)
+                o.push_str("kern_")
+                o.push_str(h.name.as_view())
+            } else if !indirect_call(op) { o.push_str(self.Funcs.get(s.x).name.as_view()) }
+            o.push_str("(")
+            j := 0usize
+            while j < s.z {
+                if j != 0usize { o.push_str(", ") }
+                ref(o, "%v", fn.Args.as_view()[s.y + j])
+                j = j + 1usize
+            }
+            o.push_str(")")
+            return
+        }
+        if op >= SimdAdd && op <= SimdReduce {
+            o.push_str("simd.")
+            simd_name(o, op)
+            ref(o, " %v", s.x)
+            if op != SimdReduce { ref(o, ", %v", s.y) }
+            if op == SimdShuffle { ref(o, ", %v", s.z) }
+            return
+        }
+        if op == Print { ref(o, "print %v", s.x); return }
+        if op == AccessPart { ref(o, "access.part %v", s.x); ref(o, ", ", s.y); return }
+        if op == TestInput { ref(o, "test.input ", s.x); return }
+        if op == RunTest {
+            if s.y == NormalReturn { o.push_str("expect.return") } else { ref(o, "expect.trap ", s.y) }
+            ref(o, " call @f.", s.x)
+            return
+        }
+        if op == Text || op == InlineAsm {
+            if op == Text { o.push_str("print_str ") } else { o.push_str("asm ") }
+            o.push(34u8)
+            escaped(o, fn.Strings.get(s.x).as_view())
+            o.push(34u8)
+            return
+        }
+        if op == Newline { o.push_str("println"); return }
+        if op == Widen {
+            if unsigned(fn.code.as_view()[s.x].ty) { ref(o, "zext %v", s.x) } else { ref(o, "sext %v", s.x) }
+            return
+        }
+        if op >= Add && op <= Ge {
+            src := fn.code.as_view()[s.x].ty
+            if Floating(src) {
+                if op == Add { o.push_str("fadd") }
+                if op == Sub { o.push_str("fsub") }
+                if op == Mul { o.push_str("fmul") }
+                if op == Eq { o.push_str("foeq") }
+                if op == Ne { o.push_str("fune") }
+                if op == Lt { o.push_str("folt") }
+                if op == Le { o.push_str("fole") }
+                if op == Gt { o.push_str("fogt") }
+                if op == Ge { o.push_str("foge") }
+            } else {
+                if op <= Mul { o.push_str("checked.") }
+                binary_name(o, op, unsigned(src))
+            }
+            ref(o, " %v", s.x)
+            ref(o, ", %v", s.y)
+            return
+        }
+        if op == VecRemovePrefix || op == VecPop || (op >= VecNew && op <= VecResize) {
+            if op == VecRemovePrefix { o.push_str("vec.remove_prefix") }
+            if op == VecPop { o.push_str("vec.pop") }
+            if op == VecNew { o.push_str("vec.new") }
+            if op == VecLen { o.push_str("vec.len") }
+            if op == VecCap { o.push_str("vec.capacity") }
+            if op == VecView { o.push_str("vec.view") }
+            if op == VecClear { o.push_str("vec.clear") }
+            if op == VecPush { o.push_str("vec.push") }
+            if op == VecExtend { o.push_str("vec.extend") }
+            if op == VecReserve { o.push_str("vec.reserve") }
+            if op == VecResize { o.push_str("vec.resize") }
+            if op != VecNew { ref(o, " %v", s.x) }
+            if s.y != 0usize { ref(o, ", %v", s.y) }
+            if s.z != 0usize { ref(o, ", %v", s.z) }
+            return
+        }
+        if op == TableAddr { ref(o, "address @table.", s.x); return }
+        if (op == Divide || op == Rem) && Floating(s.ty) {
+            if op == Rem { ref(o, "frem %v", s.x) } else { ref(o, "fdiv %v", s.x) }
+            ref(o, ", %v", s.y)
+        } else if op >= BitAnd && op <= Truncate {
+            if op >= ShiftRight && op != Truncate { o.push_str("checked.") }
+            integer_name(o, op, s.ty)
+            ref(o, " %v", s.x)
+            if op < Narrow { ref(o, ", %v", s.y) }
+            return
+        }
+        if op == Decimal { o.push_str("decimal "); o.push_str(fn.Strings.get(s.x).as_view()); return }
+        if op == Sqrt { ref(o, "sqrt %v", s.x); return }
+        if op == FromFloat { ref(o, "checked.from.float %v", s.x); return }
+        if op == ToFloat { ref(o, "to.float %v", s.x); return }
+        if op == FloatNeg { ref(o, "fneg %v", s.x); return }
+        if op == CountBits { bit_name(o, s.y); ref(o, " %v", s.x); return }
+        if op == Wrapping || op == Optional || op == Saturating {
+            if op == Wrapping { o.push_str("wrapping.") } else if op == Saturating { o.push_str("saturating.") } else { o.push_str("optional.") }
+            if s.z <= Mul { binary_name(o, s.z, unsigned(fn.code.as_view()[s.x].ty)) } else { integer_name(o, s.z, fn.code.as_view()[s.x].ty) }
+            ref(o, " %v", s.x)
+            ref(o, ", %v", s.y)
+            return
+        }
+        if op == LoadLE { ref(o, "load.le %v", s.x); ref(o, ", %v", s.y); return }
+        if op == LoadBE { ref(o, "load.be %v", s.x); ref(o, ", %v", s.y); return }
+        if op == StoreLE || op == StoreBE {
+            if op == StoreLE { o.push_str("store.le") } else { o.push_str("store.be") }
+            ref(o, " %v", s.x)
+            ref(o, ", %v", s.y)
+            ref(o, ", %v", s.z)
+            return
+        }
+        if op == Tag { ref(o, "tag %v", s.x); return }
+        if op == PayloadPtr { ref(o, "payload %v", s.x); ref(o, ", ", s.y); return }
+        if op == Unpack { ref(o, "unpack $", s.x); ref(o, " case ", s.z); ref(o, " into $", s.y); return }
+        if op == Construct || op == Variant {
+            if op == Variant { ref(o, "variant ", s.z); o.push_str(" ") }
+            o.push_str("construct (")
+            for j in 0usize..s.y {
+                if j > 0usize { o.push_str(", ") }
+                ref(o, "%v", fn.Args.as_view()[s.x + j])
+            }
+            o.push_str(")")
+            return
+        }
+        if op == Slice {
+            ref(o, "checked.slice %v", s.x)
+            o.push_str("[")
+            if s.y != 0usize { ref(o, "%v", s.y) }
+            o.push_str(":")
+            if s.z != 0usize { ref(o, "%v", s.z) }
+            o.push_str("]")
+            return
+        }
+        if op == Length { ref(o, "len %v", s.x); return }
+        if op == Bytes { ref(o, "bytes @str.", s.x); return }
+        if op == PrintBytes { if s.y == 1usize { o.push_str("e") }; ref(o, "print_str %v", s.x); return }
+        if op == Zero { o.push_str("zero"); return }
+        if op == SlotAddr { ref(o, "address $", s.x); return }
+        if op == FieldPtr { ref(o, "field %v", s.x); ref(o, ", ", s.y); return }
+        if op == Swap { ref(o, "swap %v", s.x); ref(o, ", %v", s.y); return }
+        if op == IndexPtr { ref(o, "checked.index %v", s.x); ref(o, ", %v", s.y); return }
+        if op == Read { ref(o, "read %v", s.x); return }
+        if op == Write { ref(o, "write %v", s.x); ref(o, ", %v", s.y); return }
+        if op == Exchange { ref(o, "replace %v", s.x); ref(o, ", %v", s.y); return }
+        if op == Move { ref(o, "move $", s.x); return }
+        if op == DropField { ref(o, "out.drop $", s.x); ref(o, ", ", s.z); return }
+        if op == Drop { ref(o, "drop $", s.x); return }
+        if op == BoxPtr { ref(o, "box.ptr %v", s.x); return }
+        if op == BoxNew { ref(o, "box.new %v", s.x); return }
+        if op == Unbox { ref(o, "box.into %v", s.x); return }
+        if op == Jump { ref(o, "jump b", s.x); return }
+        if op == Branch { ref(o, "branch %v", s.x); ref(o, ", b", s.y); ref(o, ", b", s.z); return }
+        if op == Return {
+            o.push_str("return")
+            if fn.Result != Void { ref(o, " %v", s.x) }
+            return
+        }
+        if op == Trap { if s.x == 11usize { o.push_str("trap explicit") } else { ref(o, "trap ", s.x) }; return }
     }
 }
