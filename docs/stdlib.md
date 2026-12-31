@@ -63,6 +63,8 @@ Each search uses logarithmically many comparisons and allocates nothing.
   no allocation. `capacity()` reports the number of slots before growth.
   `push_front`, `push_back`, `pop_front` and `pop_back` take amortized
   constant time. The fallible pushes consume the argument even on failure.
+  For `Copy` elements, `peek_front()` and `peek_back()` return a copy in
+  `Some`, or `None` for an empty deque. Neither removes the element.
   Pop explicitly if destruction order matters. Remaining values are dropped
   in storage order, which can differ from queue order after wrapping.
 - `ring.Ring.new(storage)` in `std/ring` queues bytes in a fixed buffer.

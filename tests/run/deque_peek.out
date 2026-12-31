@@ -1,0 +1,21 @@
+new: len 0, front none none, back none none, len 0
+one: len 1, front 7 7, back 7 7, len 1
+ 7
+emptied, head 1: len 0, front none none, back none none, len 0
+one, head 0: len 1, front 8 8, back 8 8, len 1
+ 8
+emptied, head 0: len 0, front none none, back none none, len 0
+one, last slot: len 1, front 9 9, back 9 9, len 1
+full: len 4, front 1 1, back 4 4, len 4
+ 1 2
+back in the last slot: len 2, front 3 3, back 4 4, len 2
+wrapped: len 3, front 3 3, back 5 5, len 3
+wrapped, full: len 4, front 3 3, back 6 6, len 4
+grown at the back: len 5, front 3 3, back 7 7, len 5
+  order: 3 4 5 6 7
+wrapped at the front: len 2, front 11 11, back 12 12, len 2
+grown at the front: len 5, front 8 8, back 12 12, len 5
+  order: 8 9 10 11 12
+changed copy 102, front 1 2, back 3 4
+mixed: differences 0, grew past 64
+move-only: len 2, popped 2

@@ -21,18 +21,15 @@ impl RollingPeak {
 
     // push adds a value and returns the peak of the window ending there, or
     // None until width values have arrived. A window of width 0 has no peak.
-    //
-    // Deque has no peek, so a look is a pop and, for a sample that stays, a
-    // push back to the same end. That reuses the slot just freed.
     func push(edit self, value: u32) -> Option[Sample] {
         if self.width == 0usize { return None }
         seq := self.seen
         self.seen = seq + 1usize
 
         // Each push moves the window by one, so at most the front expires.
-        match self.candidates.pop_front() {
+        match self.candidates.peek_front() {
             Some(front) => {
-                if seq - front.seq < self.width { self.candidates.push_front(front) }
+                if seq - front.seq >= self.width { self.candidates.pop_front() }
             }
             None => { }
         }
@@ -40,12 +37,10 @@ impl RollingPeak {
         // A smaller earlier sample can never be a peak again. An equal one
         // stays, ahead of the new sample, and so wins the tie.
         while true {
-            match self.candidates.pop_back() {
+            match self.candidates.peek_back() {
                 Some(back) => {
-                    if back.value >= value {
-                        self.candidates.push_back(back)
-                        break
-                    }
+                    if back.value >= value { break }
+                    self.candidates.pop_back()
                 }
                 None => break
             }
@@ -53,12 +48,7 @@ impl RollingPeak {
         self.candidates.push_back(Sample { seq: seq, value: value })
 
         if self.seen < self.width { return None }
-        peak := self.candidates.pop_front()
-        match peak {
-            Some(p) => self.candidates.push_front(p)
-            None => { }
-        }
-        return peak
+        return self.candidates.peek_front()
     }
 }
 

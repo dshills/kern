@@ -16,9 +16,8 @@ steps:
 never grows. Each sample can expire or be trimmed only once, so processing
 n values takes O(n) time after setup and O(width) storage.
 
-`Deque` has no peek. To look at an end, the program pops the sample and pushes
-it back to the same end if it stays. That takes constant time and never
-allocates, because the pop has just freed a slot.
+Each sample is a pair of integers, so `peek_front()` and `peek_back()` can
+copy it without changing the deque. Only expired or smaller samples are popped.
 
 There is one peak per full window. A series shorter than the window, an empty
 series and a width of 0 all give none.

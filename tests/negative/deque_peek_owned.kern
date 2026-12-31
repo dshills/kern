@@ -1,0 +1,6 @@
+//! expect: reject CONSTRAINT_UNSATISFIED rule=T.4
+//! twin: deque_peek_owned_ok
+module m
+import "std/deque"
+struct Token nocopy { id: u64 }
+func first(d: view[deque.Deque[Token]]) -> Option[Token] { return d.peek_front() }

@@ -114,6 +114,22 @@ impl Deque[T] {
         return replace(self.slots.at(at), None)
     }
 
+    // peek_front is a copy of the first element, or None when the deque is
+    // empty. The deque is unchanged. Only a deque of Copy elements has it: a
+    // move-only element leaves by a pop.
+    func peek_front(view self) -> Option[T] where T: Copy {
+        if self.count == 0usize { return None }
+        return copy(self.slots.get(self.head))
+    }
+
+    // peek_back is a copy of the last element, or None when the deque is
+    // empty. The deque is unchanged. Only a deque of Copy elements has it, as
+    // for peek_front.
+    func peek_back(view self) -> Option[T] where T: Copy {
+        if self.count == 0usize { return None }
+        return copy(self.slots.get(self.slot(self.count - 1usize)))
+    }
+
     // slot is the slot i places after head, for i <= capacity and a
     // capacity above 0. It compares with the slots left before the end
     // rather than adding first, so no sum can overflow.

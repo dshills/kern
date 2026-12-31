@@ -1,0 +1,7 @@
+//! phase: 6
+//! expect: accept
+//! twin: deque_peek_owned
+module m
+import "std/deque"
+struct Token nocopy { id: u64 }
+func first(d: edit[deque.Deque[Token]]) -> Option[Token] { return d.pop_front() }
