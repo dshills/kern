@@ -120,3 +120,14 @@ func test_resolve_apple_launcher() {
     resolve_ld(empty, "/Library/Developer/CommandLineTools/usr/bin/ld")
     expect(empty.len() == 0usize)
 }
+
+func test_dev_link_template() {
+    job := link_job(" \"/usr/bin/ld\" \"-o\" \"/work dir/app\" \"-L/system\" \"/work dir/in.o\"\n", "/work dir/in.o", "/work dir/app")
+    expect(job.len() == 5usize)
+    expect(dev_link_template(job, "/work dir/in.o", "/work dir/app", "/work dir"))
+    expect(job.get(2usize).len() == 0usize && job.get(4usize).len() == 0usize)
+    expect(job.get(3usize).equals("-L/system"))
+    extra := link_job(" \"/usr/bin/ld\" \"/tmp/x/in.o\" \"-o\" \"/tmp/x/app\" \"-L/tmp/x/lib\"\n", "/tmp/x/in.o", "/tmp/x/app")
+    expect(extra.len() == 5usize)
+    expect(!dev_link_template(extra, "/tmp/x/in.o", "/tmp/x/app", "/tmp/x"))
+}

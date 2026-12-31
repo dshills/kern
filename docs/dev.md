@@ -22,7 +22,10 @@ After source edits it rechecks the program, regenerates LLVM
 and [reuses matching objects](reports/dev.md#native-object-reuse).
 If all build inputs match, it can skip the link and rerun the executable.
 For debug builds it [prepares the link](reports/dev.md#self-hosted-debug-linking)
-while compiling changed objects in parallel. Set `KERN_CODEGEN_JOBS=1`
+while compiling changed objects in parallel. On supported macOS and Linux
+x86-64 toolchains, later edits reuse the validated linker command with
+fresh paths. Restart the session after changing toolchains or SDKs.
+Set `KERN_CODEGEN_JOBS=1`
 to serialize object compilation. Trailing comments and blank lines beyond
 the last emitted source location can reuse the binary. Moving a trap still
 updates its location, and rerunning a test always executes it.
@@ -398,7 +401,9 @@ response. The timing here is illustrative.
   and `units`. Optional `objects.llvm_hits` counts units whose LLVM text
   Kern reused. An absent count means zero. An object hit can also occur
   after fresh emission produces identical bytes. `objects.planned_link`
-  is true when Kern used the linker command prepared during code generation.
+  is true when Kern invoked the linker directly. `objects.link_plan_reused`
+  is true when it also skipped the Clang probe by reusing a session plan.
+  Kern still links the current objects on each such request.
   Only run the output after a successful response. A failed
   build leaves the previous executable in place.
 

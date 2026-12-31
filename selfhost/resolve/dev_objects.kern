@@ -6,11 +6,13 @@ import "std/str"
 
 struct DevObjects nocopy {
     runtime: str.String; release: bool; support: usize; planned: bool; binary: Vec[u8]
+    plan: DevLinkPlan; reused_plan: bool
     units: Vec[str.String]; data: Vec[Vec[u8]]; workers: Vec[Mutex[CompilerLane]]
 }
 
 func empty_objects() -> DevObjects {
     return DevObjects { runtime: str.String.new(), release: false, support: 0usize, planned: false, binary: Vec[u8].new(),
+        plan: empty_link_plan(), reused_plan: false,
         workers: Vec[Mutex[CompilerLane]].new(), units: Vec[str.String].new(), data: Vec[Vec[u8]].new() }
 }
 
@@ -187,6 +189,7 @@ impl DevSession {
             return Ok(1i32)
         }
         next.binary = io.read_file(binary)?
+        if next.reused_plan { next.plan = replace(self.objects.plan, empty_link_plan()) }
         hits := 0usize
         support_hits := 0usize
         for i in 0usize..next.data.len() {
@@ -213,6 +216,7 @@ impl DevSession {
                 c.extra.push_u64(u64(emitted))
             }
             if next.planned { c.extra.push_str(",\"planned_link\":true") }
+            if next.reused_plan { c.extra.push_str(",\"link_plan_reused\":true") }
             c.extra.push(125u8)
         }
         self.objects = next

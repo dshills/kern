@@ -34,7 +34,11 @@ type devReply struct {
 		Omitted                 int
 		Tests                   *struct{ Pass, Fail, Skipped int }
 		Reused                  bool `json:"binary_reused"`
-		Failures                []struct {
+		Objects                 *struct {
+			Planned        bool `json:"planned_link"`
+			LinkPlanReused bool `json:"link_plan_reused"`
+		}
+		Failures []struct {
 			Name, Status string
 			Prop         *testrun.PropResult
 			Runs         []backtraceRecord

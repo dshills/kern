@@ -1009,9 +1009,17 @@ while compiling objects. It accepts one quoted job with a known absolute
 linker path, the expected input marker and the expected output path.
 On macOS it recognizes the standard Xcode and Command Line Tools paths.
 If Clang names the `/usr/bin/ld` launcher, Kern asks `xcrun` for the
-selected tool on each build. On native Linux x86-64 it asks Clang to
+selected tool during the probe. On native Linux x86-64 it asks Clang to
 prefer `/usr/bin/ld.lld`, then `/usr/bin/ld.gold`, when available.
 Kern executes the validated command without a shell. A successful direct link sets `objects.planned_link`.
+On supported macOS and Linux x86-64 setups the session retains that command
+with empty slots for the input list and output. Before each relink it checks
+the target, driver, linker, reported configuration files and platform-specific
+SDK or tool search paths. A match skips the probe and sets
+`objects.link_plan_reused` on success. The linker still receives fresh paths
+and the Homebrew LTO check still runs against the current objects.
+This metadata check cannot detect every in-place toolchain change. Restart
+the session after changing the installed toolchain. No plan is saved to disk.
 Script wrappers, unfamiliar commands and failed attempts use the ordinary
 Clang driver. See the [paired timings](../docs/reports/dev.md#self-hosted-debug-linking).
 The [Go driver](../docs/dev.md) runs guided searches in the interpreter.

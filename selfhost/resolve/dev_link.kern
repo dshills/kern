@@ -122,10 +122,45 @@ func probe_clang(cc: own process.Command) -> Vec[u8] {
     return Vec[u8].new()
 }
 
+// Only a successful direct link can publish a plan. Include configuration
+// files reported by the driver (notably Homebrew's SDK selection).
+struct DevLinkPlan nocopy {
+    args: Vec[str.String]; configs: Vec[str.String]; key: str.String
+}
+
+func empty_link_plan() -> DevLinkPlan {
+    return DevLinkPlan { args: Vec[str.String].new(), configs: Vec[str.String].new(), key: str.String.new() }
+}
+
+func probed_plan(text: view[]u8, args: own Vec[str.String]) -> DevLinkPlan {
+    plan := empty_link_plan()
+    plan.args = take(args)
+    start := 0usize
+    for end in 0usize..(len(text) + 1usize) {
+        if end < len(text) && text[end] != 10u8 { continue }
+        with line := text[start:end] {
+            if str.starts_with(line, "Configuration file: ") { plan.configs.push(str.String.from(line[20usize:])) }
+        }
+        start = end + 1usize
+    }
+    return plan
+}
+
+impl DevLinkPlan {
+    func stamp(view self, key: edit[str.String]) -> bool {
+        if key.len() == 0usize || self.args.len() == 0usize { return false }
+        if !stamp_tool(self.args.get(0usize).as_view(), key) { return false }
+        for path in self.configs.as_view() {
+            if !stamp_tool(path.as_view(), key) { return false }
+        }
+        return true
+    }
+}
+
 // Homebrew Clang can name the macOS launcher. Resolve it during
-// compilation, respecting the current developer directory on every edit.
+// the first compilation, respecting the current developer directory.
 // Keep the exact driver command when xcrun cannot identify a known tool.
-func probe_dev_link(cc: own process.Command, input: own str.String, output: own str.String, mac: bool) -> Vec[str.String] {
+func probe_dev_link(cc: own process.Command, input: own str.String, output: own str.String, mac: bool) -> DevLinkPlan {
     // Homebrew's driver startup and xcrun are independent. Apple
     // normally names ld directly, so avoid starting xcrun there.
     if mac && str.starts_with(clang_path().as_view(), "/opt/homebrew/") {
@@ -135,7 +170,7 @@ func probe_dev_link(cc: own process.Command, input: own str.String, output: own 
                 args := link_job(text.as_view(), input.as_view(), output.as_view())
                 ld := worker.join()
                 resolve_ld(args, ld.as_view())
-                return args
+                return probed_plan(text.as_view(), args)
             }
             Err(e) => {}
         }
@@ -146,7 +181,7 @@ func probe_dev_link(cc: own process.Command, input: own str.String, output: own 
         ld := find_apple_ld()
         resolve_ld(args, ld.as_view())
     }
-    return args
+    return probed_plan(text.as_view(), args)
 }
 
 func resolve_ld(args: edit[Vec[str.String]], path: view[]u8) {
@@ -210,11 +245,29 @@ impl DevObjects {
     }
 }
 
+// link_job rejects empty arguments and requires exactly one input and
+// one -o output. Clear those two slots before retaining the command.
+// Never keep a third reference to a request's private directory.
+func dev_link_template(args: edit[Vec[str.String]], marker: view[]u8, binary: view[]u8, dir: view[]u8) -> bool {
+    for i in 0usize..args.len() {
+        if args.get(i).equals(marker) || args.get(i).equals(binary) {
+            with slot := args.at(i) { slot.clear() }
+        } else {
+            match str.find(args.get(i).as_view(), dir) {
+                Some(offset) => return false
+                None => {}
+            }
+        }
+    }
+    return true
+}
+
 func direct_link(args: view[Vec[str.String]], placeholder: view[]u8, binary: view[]u8, paths: view[Vec[str.String]], omit_lto: bool) -> bool {
     if args.len() == 0usize { return false }
     ld := process.Command.new(args.get(0usize).as_view())
     for i in 1usize..args.len() {
         if omit_lto && (i == 2usize || i == 3usize) { continue }
+        if args.get(i - 1usize).equals("-o") { ld.arg(binary); continue }
         with arg := args.get(i) {
             if arg.equals(placeholder) {
                 for path in paths.as_view() { ld.arg(path.as_view()) }
@@ -232,6 +285,21 @@ impl DevObjects {
     func build(view self, cfg: view[Driver], next: edit[DevObjects], paths: view[Vec[str.String]],
                binary: view[]u8, dir: view[]u8) -> Result[i32, io.IoErr] {
         if !next.release && cfg.companions.len() == 0usize && direct_clang() {
+            key := dev_link_key(cfg)
+            mac := str.ends_with(cfg.target.as_view(), "-apple-macosx")
+            check := str.String.from(key.as_view())
+            if self.plan.stamp(check) && self.plan.key.equals(check.as_view()) {
+                code := self.compile_objects(cfg, next, paths)?
+                if code != 0i32 { return Ok(code) }
+                omit_lto := mac && brew_native_job(self.plan.args, "") && self.native_inputs(next)
+                if direct_link(self.plan.args, "", binary, paths, omit_lto) {
+                    next.planned = true
+                    next.reused_plan = true
+                    return Ok(0i32)
+                }
+                discard_file(binary)
+                return link_objects(cfg, next.release, paths, binary)
+            }
             marker := io.join(dir, "inputs.o")
             match io.write_file(marker.as_view(), "") {
                 Ok(u) => {
@@ -240,19 +308,23 @@ impl DevObjects {
                     cc.arg(marker.as_view())
                     prefer_elf_linker(cc, cfg.target.as_view())
                     link_flags(cfg, cc, binary)
-                    mac := str.ends_with(cfg.target.as_view(), "-apple-macosx")
                     match thread.spawn(probe_dev_link, cc, str.String.from(marker.as_view()), str.String.from(binary), mac) {
                         Ok(worker) => {
                             // Always join, even if an object failed to compile.
                             result := self.compile_objects(cfg, next, paths)
-                            job := worker.join()
+                            plan := worker.join()
                             discard_file(marker.as_view())
                             match result {
                                 Err(e) => return Err(e)
                                 Ok(code) => { if code != 0i32 { return Ok(code) } }
                             }
-                            omit_lto := mac && brew_native_job(job, marker.as_view()) && self.native_inputs(next)
-                            if direct_link(job, marker.as_view(), binary, paths, omit_lto) {
+                            omit_lto := mac && brew_native_job(plan.args, marker.as_view()) && self.native_inputs(next)
+                            if direct_link(plan.args, marker.as_view(), binary, paths, omit_lto) {
+                                fresh := dev_link_key(cfg)
+                                if fresh.equals(key.as_view()) && plan.stamp(fresh) && dev_link_template(plan.args, marker.as_view(), binary, dir) {
+                                    plan.key = str.String.from(fresh.as_view())
+                                    next.plan = replace(plan, empty_link_plan())
+                                }
                                 next.planned = true
                                 return Ok(0i32)
                             }

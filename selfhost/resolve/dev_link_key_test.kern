@@ -1,0 +1,59 @@
+module resolve
+import "std/io"
+import "std/str"
+
+func test_link_key_config() {
+    expect(plain_config(""))
+    expect(plain_config("-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX27.sdk\n"))
+    expect(!plain_config("@other.cfg\n"))
+    expect(!plain_config("-isysroot /tmp/MacOSX.sdk\n"))
+    expect(!plain_config("-isysroot /Library/Developer/CommandLineTools/SDKs/../../x.sdk\n"))
+    expect(!plain_config("-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk\n-L/tmp/x.sdk\n"))
+}
+
+func test_link_key_driver() {
+    cfg := new_driver("dev")
+    cfg.target = str.String.from("wasm32-unknown-unknown")
+    other := dev_link_key(cfg)
+    expect(other.len() == 0usize)
+    cfg.target = str.String.from("aarch64-apple-macosx")
+    first := dev_link_key(cfg)
+    second := dev_link_key(cfg)
+    expect(first.equals(second.as_view()))
+    // Empty is valid on a host without a supported driver.
+    cfg.debug_info = true
+    debug := dev_link_key(cfg)
+    expect(first.len() == 0usize || !first.equals(debug.as_view()))
+    cfg.companions.push(str.String.from("/extra.c"))
+    extra := dev_link_key(cfg)
+    expect(extra.len() == 0usize)
+}
+
+func test_link_key_files() {
+    match io.make_temp_dir("kern-link-key-") {
+        Err(e) => expect(false)
+        Ok(root) => {
+            dir := str.String.from(root.as_view())
+            dir.push_str("/")
+            file := io.join(root.as_view(), "clang.cfg")
+            absent := str.String.new()
+            expect(key_configs(absent, dir.as_view(), "t"))
+            missing := str.String.new()
+            key_file(missing, file.as_view())
+            match io.write_file(file.as_view(), "\n") { Ok(u) => {}; Err(e) => expect(false) }
+            empty := str.String.new()
+            expect(key_configs(empty, dir.as_view(), "t"))
+            expect(!empty.equals(absent.as_view()))
+            present := str.String.new()
+            key_file(present, file.as_view())
+            expect(!present.equals(missing.as_view()))
+            match io.write_file(file.as_view(), "@more\n") { Ok(u) => {}; Err(e) => expect(false) }
+            other := str.String.new()
+            expect(!key_configs(other, dir.as_view(), "t"))
+            changed := str.String.new()
+            key_file(changed, file.as_view())
+            expect(!changed.equals(present.as_view()))
+            match io.remove_dir_all(root.as_view()) { Ok(u) => {}; Err(e) => {} }
+        }
+    }
+}

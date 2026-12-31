@@ -1,0 +1,169 @@
+// Identify the system link plan chosen by Clang without running it. The
+// key covers what selects the arguments, not the files the linker reads:
+// the linker opens those again on every link. An empty key means probe.
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+
+const clt_sdks: view[]u8 = "/Library/Developer/CommandLineTools/SDKs/"
+
+// The caller has already checked for a direct debug link. The process
+// environment, working directory and OS version cannot change in a session.
+func dev_link_key(cfg: view[Driver]) -> str.String {
+    if cfg.image.enabled || cfg.companions.len() != 0usize { return str.String.new() }
+    if redirected_tools() { return str.String.new() }
+    linux := cfg.target.equals("x86_64-unknown-linux-gnu")
+    if !linux && !str.ends_with(cfg.target.as_view(), "-apple-macosx") { return str.String.new() }
+    driver := clang_path()
+    if driver.len() == 0usize { return str.String.new() }
+    key := str.String.from("link-plan-1")
+    key_part(key, cfg.target.as_view())
+    if cfg.debug_info { key.push(103u8) }
+    if cfg.hooks { key.push(104u8) }
+    key_file(key, driver.as_view())
+    if linux {
+        if env_set("LIBRARY_PATH") || env_set("SDKROOT") || !regular("/proc/self/exe") { return str.String.new() }
+        if !linux_link_tools(key, driver.as_view()) { return str.String.new() }
+        return key
+    }
+    // Apple's Python launcher exports these even in a default shell.
+    match process.env("LIBRARY_PATH") {
+        Some(libs) => { if !str.equal(libs.as_view(), "/usr/local/lib") { return str.String.new() } }
+        None => {}
+    }
+    match process.env("SDKROOT") {
+        Some(sdk) => {
+            if !str.starts_with(sdk.as_view(), "/") { return str.String.new() }
+            settings := io.join(sdk.as_view(), "SDKSettings.json")
+            if !stamp_tool(settings.as_view(), key) { return str.String.new() }
+            key_file(key, sdk.as_view())
+        }
+        None => {}
+    }
+    // Apple's launcher and xcrun follow these links to choose tools.
+    key_file(key, "/var/db/xcode_select_link")
+    key_file(key, "/private/var/select/developer_dir")
+    key_file(key, "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang")
+    key_file(key, "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld")
+    key_file(key, "/Library/Developer/CommandLineTools/usr/bin/clang")
+    key_file(key, "/Library/Developer/CommandLineTools/usr/bin/ld")
+    key_sdks(key, clt_sdks)
+    key_sdks(key, "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/")
+    if !driver.equals("/usr/bin/clang") {
+        if !key_brew_configs(key, driver.as_view(), cfg.target.as_view()) { return str.String.new() }
+    }
+    return key
+}
+
+// These variables name more tools, directories or options to track.
+func redirected_tools() -> bool {
+    return env_set("DEVELOPER_DIR") || env_set("TOOLCHAINS") ||
+        env_set("COMPILER_PATH") || env_set("CCC_OVERRIDE_OPTIONS") ||
+        env_set("CLANG_CONFIG_PATH")
+}
+
+func env_set(name: view[]u8) -> bool {
+    match process.env(name) { Some(value) => return true; None => return false }
+}
+
+func key_part(key: edit[str.String], text: view[]u8) {
+    key.push(0u8)
+    key.push_u64(u64(len(text)))
+    key.push(58u8)
+    key.push_str(text)
+}
+
+// Resolve links so that switching one between files with equal sizes and
+// times still changes the key. A missing file is part of the key too.
+func key_file(key: edit[str.String], path: view[]u8) {
+    key_part(key, path)
+    match io.metadata(path) {
+        Err(e) => { key.push(45u8); return }
+        Ok(info) => {
+            key.push(0u8)
+            key.push_u64(info.size)
+            key.push(0u8)
+            key.push_u64(info.modified_ns)
+        }
+    }
+    match io.canonicalize(path) {
+        Ok(real) => key_part(key, real.as_view())
+        Err(e) => key.push(45u8)
+    }
+}
+
+// Clang takes the SDK version from its settings file.
+func key_sdks(key: edit[str.String], dir: view[]u8) {
+    key_part(key, dir)
+    match io.list_dir(dir) {
+        Err(e) => key.push(45u8)
+        Ok(names) => {
+            for name in names.as_view() {
+                file := str.String.from(dir)
+                file.push_str(name.as_view())
+                file.push_str("/SDKSettings.json")
+                key_file(key, file.as_view())
+            }
+        }
+    }
+}
+
+// Homebrew looks for three names in the user, installed and binary
+// directories. Record absent files because a new one takes precedence.
+func key_brew_configs(key: edit[str.String], driver: view[]u8, target: view[]u8) -> bool {
+    match io.canonicalize(driver) {
+        Err(e) => return false
+        Ok(real) => {
+            if !str.starts_with(real.as_view(), "/opt/homebrew/Cellar/llvm") { return false }
+            with bin := real.as_view()[0usize:base(real.as_view())] {
+                etc := str.String.from(bin)
+                etc.push_str("../etc/clang/")
+                if !key_configs(key, bin, target) || !key_configs(key, etc.as_view(), target) { return false }
+            }
+        }
+    }
+    match process.env("HOME") {
+        None => return false
+        Some(home) => {
+            user := io.join(home.as_view(), ".config/clang/")
+            return key_configs(key, user.as_view(), target)
+        }
+    }
+}
+
+func key_configs(key: edit[str.String], dir: view[]u8, target: view[]u8) -> bool {
+    for i in 0usize..3usize {
+        path := str.String.from(dir)
+        if i != 0usize { path.push_str(target) }
+        if i == 1usize { path.push_str("-") }
+        if i != 2usize { path.push_str("clang") }
+        path.push_str(".cfg")
+        key_part(key, path.as_view())
+        match io.read_file(path.as_view()) {
+            Ok(text) => {
+                if !plain_config(text.as_view()) { return false }
+                key_part(key, text.as_view())
+            }
+            Err(e) => { match e { NotFound => key.push(45u8); _ => return false } }
+        }
+    }
+    return true
+}
+
+// Homebrew's own files select one Command Line Tools SDK. Other options
+// could include more files or name an SDK that the key does not cover.
+func plain_config(text: view[]u8) -> bool {
+    bounds := str.trim(text)
+    with line := text[bounds.lo:bounds.hi] {
+        if len(line) == 0usize { return true }
+        if !str.starts_with(line, "-isysroot ") { return false }
+        with path := line[10usize:] {
+            if !str.starts_with(path, clt_sdks) || !str.ends_with(path, ".sdk") { return false }
+            for c in path[len(clt_sdks):] {
+                if c <= 32u8 || c == 34u8 || c == 39u8 || c == 47u8 || c == 92u8 { return false }
+            }
+        }
+    }
+    return true
+}

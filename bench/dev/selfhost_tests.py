@@ -74,7 +74,8 @@ def measure(compiler, rounds, count, cases, writer, before, worker):
                     assert objects and objects["support_hits"] == objects["support_units"] == 2, objects
                     assert objects["hits"] == objects["units"] - 1, objects
                     row.extend([objects["units"], objects["hits"], objects["support_hits"],
-                                int(objects.get("planned_link", False))])
+                                int(objects.get("planned_link", False)),
+                                int(objects.get("link_plan_reused", False))])
                 if worker:
                     if not objects or objects.get("worker_units") != 1:
                         raise RuntimeError(f"expected one worker-emitted object: {objects}")
@@ -103,7 +104,7 @@ def main():
     worker = args.worker.resolve() if args.worker else None
     if worker and before is None:
         before = args.compiler.resolve()
-    columns = ["before_ns", "after_ns", "units", "hits", "support_hits", "planned_link"] if before else ["full_ns", "affected_ns"]
+    columns = ["before_ns", "after_ns", "units", "hits", "support_hits", "planned_link", "link_plan_reused"] if before else ["full_ns", "affected_ns"]
     if worker:
         columns.append("worker_units")
     writer.writerow(["tests", "cases_each", "round", *columns])

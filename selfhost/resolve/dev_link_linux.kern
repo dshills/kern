@@ -1,0 +1,40 @@
+// Limit reuse to the native GNU layout. A new GCC installation can
+// change Clang's startup objects even when the driver hasn't changed.
+module resolve
+import "std/str"
+import "std/io"
+import "std/process"
+
+func linux_link_tools(key: edit[str.String], driver: view[]u8) -> bool {
+    match host_target() {
+        Ok(host) => { if !host.equals("x86_64-unknown-linux-gnu") { return false } }
+        Err(e) => return false
+    }
+    match io.canonicalize(driver) {
+        Err(e) => return false
+        Ok(path) => {
+            with bin := path.as_view()[0usize:base(path.as_view())] {
+                key_file(key, bin)
+                etc := io.join(bin, "../etc/clang")
+                key_file(key, etc.as_view())
+            }
+        }
+    }
+    match process.env("HOME") {
+        Some(home) => {
+            user := io.join(home.as_view(), ".config/clang")
+            key_file(key, user.as_view())
+        }
+        None => return false
+    }
+    key_file(key, "/usr/bin/ld.lld")
+    key_file(key, "/usr/bin/ld.gold")
+    key_file(key, "/usr/bin/ld")
+    key_file(key, "/etc/clang")
+    key_file(key, "/usr/lib/gcc")
+    key_file(key, "/usr/lib/gcc/x86_64-linux-gnu")
+    key_file(key, "/usr/lib/gcc-cross")
+    key_file(key, "/usr/lib/x86_64-linux-gnu")
+    key_file(key, "/usr/lib64")
+    return true
+}

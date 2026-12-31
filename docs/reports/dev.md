@@ -170,6 +170,38 @@ python3 bench/dev/selfhost_tests.py --before /path/to/previous/kern-self --round
 
 ## Self-hosted debug linking
 
+### Reusing Clang's linker command
+
+On 31 December 2026 we compared the compiler from `461240b` with session
+link plan reuse. Each cell gives median warm edit-to-result milliseconds
+before and after. Both sides used the same object compiler in each row.
+
+| Host and driver | IR compiler | 4 tests | 64 tests | 25 property cases | krg repair |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Linux x86-64, Clang 18 | Worker | 12.06 → 7.66 | 12.71 → 9.47 | 23.81 → 19.31 | 66.81 → 67.60 |
+| M4 Pro, Apple Clang 21 | Worker | 104.13 → 96.72 | 110.53 → 105.54 | 193.59 → 187.46 | 129.24 → 132.08 |
+| M4 Pro, Homebrew Clang 23 | Worker | 96.49 → 67.49 | 96.50 → 69.15 | 187.07 → 155.39 | 156.57 → 130.04 |
+| Linux x86-64, Clang 18 | Clang | 14.26 → 13.86 | 16.22 → 15.95 | 25.67 → 26.26 | 76.33 → 76.96 |
+| M4 Pro, Apple Clang 21 | Clang | 106.27 → 108.88 | 107.15 → 106.99 | 201.12 → 208.52 | 152.78 → 155.18 |
+| M4 Pro, Homebrew Clang 23 | Clang | 96.10 → 98.57 | 98.40 → 98.84 | 213.35 → 211.40 | 165.03 → 165.47 |
+
+The [small suites](dev/link-plan.csv) alternated request order over
+12 pairs per suite using `selfhost_tests.py --before OLD --compiler NEW --rounds 12`.
+For the worker rows we exported `KERN_LLVM_WORKER` for both compilers.
+The [krg runs](dev/link-plan-krg.csv) alternated six pairs of sessions
+with two measured failure and repair cycles per session. Each broken
+edit failed three selected tests and each repair passed all four.
+All 360 measured candidate relinks reported `link_plan_reused`.
+A separate Linux trace of three changing runs showed one Clang probe
+instead of three, with three linker invocations in both cases.
+
+The largest savings came with the [persistent worker](#persistent-llvm-worker).
+The old driver already ran its probe in parallel with compilation, so
+removing it saves little when object generation takes longer. With Clang
+compiling objects there was no consistent latency win. Several medians
+increased, including the Apple Clang property suite. These warm timings
+exclude the initial probe and say nothing about release builds.
+
 ### System linker selection
 
 On 31 December 2026 we compared `9baee32` with the new self-hosted
