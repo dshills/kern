@@ -5,8 +5,9 @@ import (
 	"testing"
 )
 
-// Thin extern "C" wrappers exercise std/io.write_to and std/io.FixedWriter over
-// a non-allocating in-memory Writer across wasm32 and wasm64. Every parameter and buffer
+// Thin extern "C" wrappers exercise std/io.write_to, std/io.FixedWriter and
+// std/io.FixedReader over a non-allocating in-memory Writer and Reader across
+// wasm32 and wasm64. Every parameter and buffer
 // crosses the Wasm boundary dynamically so release builds cannot fold work.
 //
 // fault: 0=none, 1=Ok(0), 2=Ok(len+1), 3=Ok(bad_count),
@@ -189,6 +190,104 @@ extern "C" func fixed_case(
 ) {
     run_fixed(src_ptr, src_len, storage_ptr, storage_len, out_ptr, stats_ptr, chunk, step, bad_call, fault, bad_count, retry)
 }
+
+// Src reads data[pos:size] at most step bytes at a time. Its faults are Mem's;
+// a faulty call consumes nothing but first overwrites the room it was given.
+struct Src {
+    data: [64]u8
+    size: usize
+    pos: usize
+    step: usize
+    bad_call: u32
+    fault: u32
+    bad_count: usize
+    calls: u32
+    asked: usize
+}
+
+impl io.Reader for Src {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        self.calls = self.calls + 1u32
+        self.asked = len(buf)
+        if self.calls == self.bad_call {
+            for i in 0usize..len(buf) { buf[i] = 33u8 }
+            if self.fault == 2u32 { return Ok(len(buf) + 1usize) }
+            if self.fault == 3u32 { return Ok(self.bad_count) }
+            if self.fault == 5u32 { return Err(io.IoErr.Permission) }
+            return Err(io.IoErr.Other(77i32))
+        }
+        var n: usize = self.size - self.pos
+        if n > self.step { n = self.step }
+        if n > len(buf) { n = len(buf) }
+        for i in 0usize..n { buf[i] = self.data[self.pos + i] }
+        self.pos = self.pos + n
+        return Ok(n)
+    }
+}
+
+// run_reads makes one FixedReader over storage[0:size] and one read per op.
+// An op is [bytes wanted, storage length passed]. Bytes read are joined in out.
+// stats has 6 slots per op: [tag, code, count, buffered, calls, last asked].
+contract { requires "src holds at most 64 bytes, storage and out have 64 bytes, ops has 2 * op_count u32 slots, stats has 6 * op_count i32 slots, op_count is at most 8, and all are valid, disjoint and aligned" }
+func run_reads(
+    src_ptr: RawPtr[u8], src_len: usize,
+    storage_ptr: RawPtr[u8], size: usize,
+    ops_ptr: RawPtr[u32], op_count: usize,
+    out_ptr: RawPtr[u8], stats_ptr: RawPtr[i32],
+    step: usize, bad_call: u32, fault: u32, bad_count: usize,
+) {
+    var r: Src = Src {
+        data: zero(), size: src_len, pos: 0usize, step: step,
+        bad_call: bad_call, fault: fault, bad_count: bad_count,
+        calls: 0u32, asked: 0usize,
+    }
+    var ops: [16]u32 = zero()
+    var stats: [48]i32 = zero()
+    var got: [64]u8 = zero()
+    var off: usize = 0usize
+    unsafe {
+        with src := ptr_view_seq(src_ptr, src_len) {
+            for i in 0usize..len(src) { r.data[i] = src[i] }
+        }
+        with src := ptr_view_seq(ops_ptr, op_count * 2usize) {
+            for i in 0usize..len(src) { ops[i] = src[i] }
+        }
+        with storage := ptr_edit_seq(storage_ptr, 64usize) {
+            b := io.FixedReader.new(storage[0usize : size])
+            for i in 0usize..op_count {
+                want := truncate[usize](ops[i * 2usize])
+                used := truncate[usize](ops[i * 2usize + 1usize])
+                base := i * 6usize
+                match b.read(storage[0usize : used], r, got[off : off + want]) {
+                    Ok(n) => {
+                        stats[base + 2usize] = truncate[i32](n)
+                        off = off + n
+                    }
+                    Err(e) => { record_res(Err(e), stats, base) }
+                }
+                stats[base + 3usize] = truncate[i32](b.buffered())
+                stats[base + 4usize] = truncate[i32](r.calls)
+                stats[base + 5usize] = truncate[i32](r.asked)
+            }
+        }
+        with dst := ptr_edit_seq(out_ptr, 64usize) {
+            for i in 0usize..off { dst[i] = got[i] }
+        }
+        with dst := ptr_edit_seq(stats_ptr, op_count * 6usize) {
+            for i in 0usize..len(dst) { dst[i] = stats[i] }
+        }
+    }
+}
+
+extern "C" func read_case(
+    src_ptr: RawPtr[u8], src_len: usize,
+    storage_ptr: RawPtr[u8], size: usize,
+    ops_ptr: RawPtr[u32], op_count: usize,
+    out_ptr: RawPtr[u8], stats_ptr: RawPtr[i32],
+    step: usize, bad_call: u32, fault: u32, bad_count: usize,
+) {
+    run_reads(src_ptr, src_len, storage_ptr, size, ops_ptr, op_count, out_ptr, stats_ptr, step, bad_call, fault, bad_count)
+}
 `
 
 const wasmIOHost = `
@@ -201,7 +300,8 @@ const wide = arch === "wasm64", word = wide ? BigInt : Number;
 const lib = openLibrary(new WebAssembly.Module(readFileSync(path)), {
   write_case: ["usize", "usize", "usize", "usize", "usize", "usize", "u32", "u32", "usize", "i32", "u32"],
   fixed_case: ["usize", "usize", "usize", "usize", "usize", "usize", "usize", "usize", "u32", "u32", "usize", "u32"],
-}, arch, {write_case: null, fixed_case: null});
+  read_case: ["usize", "usize", "usize", "usize", "usize", "usize", "usize", "usize", "usize", "u32", "u32", "usize"],
+}, arch, {write_case: null, fixed_case: null, read_case: null});
 
 const base = lib.reserve(1024);
 const srcOff = 1, outOff = 128, statsOff = 256; // unaligned src, 4-byte aligned stats
@@ -344,6 +444,86 @@ for (const [fault, badCount, tag, code] of [
 }
 assert.deepEqual(fixed("", {cap: 0, badCall: 1, fault: FAULT.Zero}),
   {steps: [[TAG.Ok, 0, 0, 0], [TAG.Ok, 0, 0, 0]], taken: 0, calls: 0, flushes: 1, waiting: "", text: ""});
+
+// reads runs one FixedReader of size bytes. An op is a byte count to ask for,
+// or [count, storage length] to pass storage of another length than new had.
+// Each step is [tag, code, count, buffered, reader calls, last room offered].
+const opsOff = 448, readStorageOff = 577; // unaligned storage
+function reads(text, size, ops, {step = 64, badCall = 0, fault = 0, badCount = 0} = {}) {
+  const bytes = enc.encode(text);
+  const mem = lib.view(base, 1024);
+  mem.fill(0xa5);
+  mem.set(bytes, srcOff);
+  const opView = new DataView(mem.buffer, mem.byteOffset + opsOff, ops.length * 8);
+  ops.forEach((op, i) => {
+    const [want, used] = Array.isArray(op) ? op : [op, size];
+    opView.setUint32(i * 8, want, true);
+    opView.setUint32(i * 8 + 4, used, true);
+  });
+  lib.call(
+    "read_case",
+    base + word(srcOff), word(bytes.length),
+    base + word(readStorageOff), word(size),
+    base + word(opsOff), word(ops.length),
+    base + word(outOff), base + word(statsOff),
+    word(step), badCall, fault, word(badCount),
+  );
+  const view = lib.view(base, 1024);
+  const dv = new DataView(view.buffer, view.byteOffset + statsOff, ops.length * 24);
+  const steps = ops.map((_, i) => Array.from({length: 6}, (_, j) => dv.getInt32(i * 24 + j * 4, true)));
+  const total = steps.reduce((n, s) => n + s[2], 0);
+  assert.equal(view[readStorageOff - 1], 0xa5);
+  for (let i = readStorageOff + size; i < 1024; ++i) assert.equal(view[i], 0xa5);
+  for (let i = total; i < 64; ++i) assert.equal(view[outOff + i], 0xa5);
+  return {
+    steps,
+    storage: String.fromCharCode(...view.subarray(readStorageOff, readStorageOff + size)),
+    text: dec.decode(view.subarray(outOff, outOff + total)),
+  };
+}
+const untouched = n => String.fromCharCode(0xa5).repeat(n);
+
+// Read ahead: a refill offers the whole storage, and the bytes left over are
+// served without the reader, even when fewer than wanted. An empty buf never
+// reaches the reader; the end does, each time.
+assert.deepEqual(reads("abcdef", 4, [0, 1, 0, 8, 3, 1, 1]), {steps: [
+  [TAG.Ok, 0, 0, 0, 0, 0], [TAG.Ok, 0, 1, 3, 1, 4], [TAG.Ok, 0, 0, 3, 1, 4], [TAG.Ok, 0, 3, 0, 1, 4],
+  [TAG.Ok, 0, 2, 0, 2, 4], [TAG.Ok, 0, 0, 0, 3, 4], [TAG.Ok, 0, 0, 0, 4, 4],
+], storage: "efcd", text: "abcdef"});
+
+// A buf as large as the storage bypasses it, as every read does without storage.
+assert.deepEqual(reads("abcdef", 4, [4, 5]),
+  {steps: [[TAG.Ok, 0, 4, 0, 1, 4], [TAG.Ok, 0, 2, 0, 2, 5]], storage: untouched(4), text: "abcdef"});
+assert.deepEqual(reads("abcd", 0, [0, 1, 2, 8, 1], {step: 2}), {steps: [
+  [TAG.Ok, 0, 0, 0, 0, 0], [TAG.Ok, 0, 1, 0, 1, 1], [TAG.Ok, 0, 2, 0, 2, 2], [TAG.Ok, 0, 1, 0, 3, 8], [TAG.Ok, 0, 0, 0, 4, 1],
+], storage: "", text: "abcd"});
+
+// Storage of the wrong length is refused before anything else, for an empty
+// buf and for one that would bypass it too, and the unread bytes survive.
+assert.deepEqual(reads("abcdef", 4, [[1, 3], 1, [1, 3], [0, 5], [8, 0], 3, [8, 5], 2]), {steps: [
+  [TAG.Other, 0, 0, 0, 0, 0], [TAG.Ok, 0, 1, 3, 1, 4], [TAG.Other, 0, 0, 3, 1, 4], [TAG.Other, 0, 0, 3, 1, 4],
+  [TAG.Other, 0, 0, 3, 1, 4], [TAG.Ok, 0, 3, 0, 1, 4], [TAG.Other, 0, 0, 0, 1, 4], [TAG.Ok, 0, 2, 0, 2, 4],
+], storage: "efcd", text: "abcdef"});
+assert.deepEqual(reads("ab", 0, [[1, 1], 2]),
+  {steps: [[TAG.Other, 0, 0, 0, 0, 0], [TAG.Ok, 0, 2, 0, 1, 2]], storage: "", text: "ab"});
+
+// The reader's errors pass through and counts above the room offered become
+// Other(0). Nothing is buffered or lost, so the same read succeeds next time.
+for (const [fault, badCount, tag, code] of [
+  [FAULT.PlusOne, 0, TAG.Other, 0],
+  ...bigCounts.map(n => [FAULT.Count, n, TAG.Other, 0]),
+  [FAULT.Permission, 0, TAG.Permission, 0],
+  [FAULT.Other, 0, TAG.Other, 77],
+]) {
+  const bad = {badCall: 2, fault, badCount};
+  assert.deepEqual(reads("abcdef", 4, [3, 1, 1, 1, 1], bad), {steps: [ // refill
+    [TAG.Ok, 0, 3, 1, 1, 4], [TAG.Ok, 0, 1, 0, 1, 4], [tag, code, 0, 0, 2, 4], [TAG.Ok, 0, 1, 1, 3, 4], [TAG.Ok, 0, 1, 0, 3, 4],
+  ], storage: "ef!!", text: "abcdef"});
+  for (const size of [0, 2]) { // bypass
+    assert.deepEqual(reads("abcdef", size, [3, 3, 3], bad),
+      {steps: [[TAG.Ok, 0, 3, 0, 1, 3], [tag, code, 0, 0, 2, 3], [TAG.Ok, 0, 3, 0, 3, 3]], storage: untouched(size), text: "abcdef"});
+  }
+}
 `
 
 func TestWasmIO(t *testing.T) {
