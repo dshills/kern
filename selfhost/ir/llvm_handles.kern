@@ -117,6 +117,15 @@ impl Function {
     func handle_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
         op := s.op
         if op == HandleNew || op == HandleTry { make_handle(o, id, i, s, layouts); return }
+        if op == GuardPtr {
+            lock := self.locked_data(i)
+            if lock != 0usize {
+                result_name(o, i)
+                ref(o, "getelementptr i8, ptr %locked", lock)
+                o.push_str(", i64 0\n")
+                return
+            }
+        }
         ref(o, "  %handle", i)
         ref(o, " = load ptr, ptr %v", s.x)
         access_alignment(o, unaligned)
@@ -128,7 +137,8 @@ impl Function {
             ref(o, "  %clone", i)
             o.push_str(" = call ptr @")
         } else if op == MutexLock {
-            o.push_str("  call ptr @")
+            ref(o, "  %locked", i)
+            o.push_str(" = call ptr @")
         } else if op == MutexTry || op == CondWaitNs {
             ref(o, "  %status", i)
             o.push_str(" = call i32 @")

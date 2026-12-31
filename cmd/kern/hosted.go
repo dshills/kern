@@ -8,6 +8,7 @@ import (
 	"github.com/dshills/kern/compiler/backend/native"
 	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/ir"
+	"github.com/dshills/kern/compiler/opt"
 	"github.com/dshills/kern/compiler/project"
 	"github.com/dshills/kern/compiler/source"
 )
@@ -23,7 +24,17 @@ type hostedDeps struct {
 
 // hostedDefaults are the evaluation's real dependencies.
 func hostedDefaults() hostedDeps {
-	return hostedDeps{lower: Build, analyze: analysis.HostedOnly}
+	return hostedDeps{lower: lowerHosted, analyze: analysis.HostedOnly}
+}
+
+// Inspect all original bodies. Inlining a generated release into another
+// function would attribute the positionless copy to its caller, potentially
+// even using that caller's offsets in the callee's file.
+func lowerHosted(srcs []*source.File, optLevel string) (*ir.Module, []diag.Diagnostic, error) {
+	opts := opt.OptionsFor(optLevel)
+	opts.Inline = false
+	_, mod, ds, err := buildProg(srcs, optLevel, opts)
+	return mod, ds, err
 }
 
 // freestandingTriple is the target a freestanding command builds for: the

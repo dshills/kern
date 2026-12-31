@@ -206,6 +206,52 @@ func (e *emitter) isZeroSize(t resolve.Type) bool {
 	return isUnit(t) || e.layout().Of(t).Size == 0
 }
 
+// Glue bodies are emitted once. The diagnostic belongs to every use,
+// including a later request for glue first emitted in a different function.
+type glueRecord struct {
+	children   []*glueRecord
+	symbols    []string
+	destructor *ir.Func
+}
+
+func (r *recording) enterGlue(name string) func() {
+	node := r.glue[name]
+	if node == nil {
+		node = &glueRecord{}
+		r.glue[name] = node
+	}
+	parent := r.current
+	if parent != nil {
+		parent.children = append(parent.children, node)
+	}
+	r.current = node
+	return func() {
+		r.current = parent
+		if parent != nil || r.in == nil {
+			return
+		}
+		// Walk only after the outer body is complete. Recursive types may
+		// refer back to a parent whose remaining fields were still pending.
+		seen := make(map[*glueRecord]bool)
+		work := []*glueRecord{node}
+		for len(work) > 0 {
+			g := work[0]
+			work = work[1:]
+			if seen[g] {
+				continue
+			}
+			seen[g] = true
+			for _, sym := range g.symbols {
+				r.refs = append(r.refs, RuntimeRef{Symbol: sym, Func: r.f, Block: r.b, Instr: r.in})
+			}
+			if g.destructor != nil {
+				r.destructors[r.in] = append(r.destructors[r.in], g.destructor)
+			}
+			work = append(work, g.children...)
+		}
+	}
+}
+
 // glueFor returns the symbol of the drop glue function `void(ptr)` for t,
 // emitting it once, or "null" when t needs no destruction.
 func (e *emitter) glueFor(t resolve.Type) string {
@@ -214,6 +260,9 @@ func (e *emitter) glueFor(t resolve.Type) string {
 	}
 	name := "drop." + t.String()
 	sym := fnSym(name)
+	if e.rec != nil && e.rec.glue != nil {
+		defer e.rec.enterGlue(name)()
+	}
 	if e.glue[name] {
 		return sym
 	}
@@ -282,6 +331,9 @@ func (e *emitter) namedGlue(b *strings.Builder, n *resolve.Named) {
 	}
 	ty := e.namedType(n)
 	if df := e.mod.Func(n.String() + ".destructor"); df != nil && !df.Intrinsic {
+		if e.rec != nil && e.rec.current != nil && df.Library {
+			e.rec.current.destructor = df
+		}
 		e.declareCrossFunc(df)
 		// a kern destructor: the type's own, or a prelude container's (a
 		// library function, with no call site to report: an empty span)
@@ -331,7 +383,11 @@ func (e *emitter) declare(name, sig string) {
 	// has no console, so include unprefixed output calls as well.
 	if e.rec != nil && (strings.HasPrefix(name, "kern_") || target.IsWasm(e.opts.Triple) && isRuntimeEntry(name)) {
 		r := e.rec
-		e.rec.refs = append(e.rec.refs, RuntimeRef{Symbol: name, Func: r.f, Block: r.b, Instr: r.in})
+		if r.current != nil {
+			r.current.symbols = append(r.current.symbols, name)
+		} else {
+			r.refs = append(r.refs, RuntimeRef{Symbol: name, Func: r.f, Block: r.b, Instr: r.in})
+		}
 	}
 	key := name
 	if e.runtime[key] {

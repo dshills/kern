@@ -37,18 +37,34 @@ the concrete types for generic function calls. A test reads both nodes
 and adds the sizes of two different type arguments. A type-dependent
 field or custom destructor still prevents this shortcut.
 
-After that fix the same 323 files gave these results on each host.
-The counts compare each file's ordered diagnostic list with Go.
+The recursive layout fix brought all 323 accept/reject decisions into
+agreement. Only 240 debug and 239 release files matched on every diagnostic.
+The follow-up exposed mistakes in **both** compilers.
 
-| Build mode | Same accept/reject | Same codes and spans | Same codes, spans and messages |
-| --- | ---: | ---: | ---: |
-| Debug | 323 | 279 | 240 |
-| Release | 323 | 278 | 239 |
+- Go missed the implicit close of an owned `io.File`. It also missed a
+  second owner when two functions shared the same generated drop code.
+  [Recording cleanup dependencies](../../compiler/backend/llvm/types.go)
+  now associates nested runtime calls and library destructors with each
+  use. The [ownership regression](../../compiler/analysis/hosted_test.go)
+  includes a borrowed file that must stay open.
+- Go's release inliner copied a generated unlock to another function.
+  It then reported the unlock against the caller's declaration. The
+  [driver](../../cmd/kern/hosted.go) now checks original bodies before
+  inlining, with the requested optimization level for resolution.
+- Kern now uses the binding name for an implicit drop in a match arm,
+  the call for an explicit `drop` and the function for a generated unlock.
+  It reports source method names and combines entries from specializations.
+  The immediate mutex guard projection uses the data pointer returned by
+  `kern_mutex_lock`. A later projection still reads the guard.
 
-Both drivers rejected 94 files in each mode. Remaining differences include
-extra cleanup reports in Kern, missing `Mutex.unlock` sites and different
-names for methods and intrinsics. This comparison does not establish full
-diagnostic parity.
+The repeat comparison used the rebuilt native compiler and the Go reference
+on macOS arm64 and Linux x86-64. Each host checked the same 323 files for
+each combination of ARM64 and x86-64 freestanding targets and debug and
+release modes. **All 2,584 comparisons matched** on exit status and the
+ordered list of codes, byte ranges and messages. Each combination rejected
+94 files with 1,333 Rule 6.8 diagnostics. This covers the JSON output of
+`check` for the single-file corpus. It does not cover all projects or
+human-readable output.
 
 With both `ld.lld` and `llvm-ar` hidden, Darwin's `ar rcs` returned success
 and left a 96-byte archive with no ELF members. Disabling its Mach-O

@@ -14,6 +14,22 @@ func handle_type(layouts: view[Vec[Layout]], s: Step) -> usize {
 }
 
 impl Function {
+    // The lock returns the data pointer. Reuse it only for the immediate
+    // projection through the guard slot, before any intervening operation.
+    func locked_data(view self, i: usize) -> usize {
+        if i < 4usize { return 0usize }
+        with code := self.code.as_view() {
+            addr := code[i - 1usize]
+            store := code[i - 2usize]
+            lock := i - 3usize
+            if code[i].op == GuardPtr && code[i].x == i - 1usize && addr.op == SlotAddr &&
+                store.op == Store && store.x == addr.x && store.y == lock && code[lock].op == MutexLock {
+                return lock
+            }
+        }
+        return 0usize
+    }
+
     func valid_handle(view self, layouts: view[Vec[Layout]], ready: view[]bool, s: Step) -> bool {
         if s.op == CondWait || s.op == CondWaitNs {
             if self.pointee(layouts, ready, s.y) == Void || self.code.as_view()[s.y].op != GuardPtr { return false }

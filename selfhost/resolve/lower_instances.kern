@@ -264,7 +264,7 @@ impl Typing {
             if ty != UNIT { result = self.lower_type(f, n, ty, ctx, errors) }
         }
         needs := f.ast.child(n, 8usize)
-        if ctx.source_effects { name = self.source_symbol(f, def, item, dtor) }
+        if ctx.source_effects || (ctx.availability && f.standard) { name = self.source_symbol(f, def, item, dtor) }
         fn := ir.NewFunction(name, def.source, result, count + f.ast.child_count(needs))
         if !f.standard { fn.Declaration = ir_span(f, n) }
         fn.ReturnsAddress = borrowed

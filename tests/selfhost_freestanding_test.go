@@ -177,3 +177,55 @@ func TestSelfhostFreestandingArchive(t *testing.T) {
 		}
 	}
 }
+
+func TestSelfhostFreestandingCleanup(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	const lock = "func use(m: view[Mutex[u64]]) { with x := m.lock() { x = 3u64 } }"
+	const src = `module fs
+import "std/io"
+struct Holder { x: Shared[u64] }
+func first(x: own Holder) {}
+func second(y: own Holder) {}
+func close_a(a: own io.File) {}
+func close_b(b: own io.File) {}
+func borrow(c: view[io.File]) {}
+func explicit(d: own io.File) { drop(d) }
+func matched() { match io.open_read("path") { Ok(file) => {}; Err(e) => {} } }
+` + lock + `
+func main() {}
+`
+	write("app.kern", src)
+	want := []struct{ span, name, entries string }{
+		{"x: own Holder", "an operation", "`kern_shared_drop`"},
+		{"y: own Holder", "an operation", "`kern_shared_drop`"},
+		{"a: own io.File", "an operation", "`kern_io_close`"},
+		{"b: own io.File", "an operation", "`kern_io_close`"},
+		{"drop(d)", "an operation", "`kern_io_close`"},
+		{"io.open_read(\"path\")", "io.open_read", "`kern_io_err_code` and 1 more"},
+		{"file", "an operation", "`kern_io_close`"},
+		{lock, "Mutex.unlock", "`kern_mutex_unlock`"},
+		{"m.lock()", "Mutex.lock", "`kern_mutex_lock`"},
+	}
+	for _, level := range []string{"debug", "release"} {
+		ds := run(2, new(any), "check", "--env=freestanding", "--opt="+level, "app.kern")
+		if len(ds) != len(want) {
+			t.Fatalf("%s: expected %d sites, got %+v", level, len(want), ds)
+		}
+		for i, d := range ds {
+			w := want[i]
+			message := "call to `" + w.name + "` needs the hosted runtime (" + w.entries + "), which a freestanding image does not have"
+			if d.Code != "ENV_HOSTED_ONLY" || src[d.Span.Start:d.Span.End] != w.span || d.Message != message {
+				t.Fatalf("%s: site %d at %q: %+v", level, i, src[d.Span.Start:d.Span.End], d)
+			}
+		}
+	}
+	std, err := filepath.Abs("../std")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("app.kern", "module fs\n"+lock+"\nfunc main() { m := Mutex.new(1u64); use(m) }\n")
+	program := sourceCommand(t, dir, nil, 0, "emit-llvm", "--std", std, "app.kern")
+	if !bytes.Contains(program, []byte("call ptr @kern_mutex_lock(")) || bytes.Contains(program, []byte("call ptr @kern_mutex_data(")) {
+		t.Fatal("expected lock to supply the data pointer directly")
+	}
+}

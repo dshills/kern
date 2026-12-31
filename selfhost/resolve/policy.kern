@@ -228,10 +228,7 @@ func policy_errors(g: view[Graph], idx: view[Index], c: view[Typing], ctx: view[
             // several exits from the same scope emit a drop.
             ref := idx.decls.as_view()[site.Binding - 1usize].at
             if ref.file == site.File + 1usize {
-                with f := g.files.get(ref.file) {
-                    at = ir_span(f, ref.node)
-                    if f.ast.kind(ref.node) == syntax.N_NAME { at = binding_span(f, ref.node) }
-                }
+                at = owner_span(g.files.get(ref.file), ref.node)
             }
         }
         detail := str.String.new()

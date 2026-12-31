@@ -78,6 +78,10 @@ type recording struct {
 	b    *ir.Block
 	in   ir.Instr
 	refs []RuntimeRef
+	// Freestanding checks also need the dependencies of cached drop glue.
+	glue        map[string]*glueRecord
+	current     *glueRecord
+	destructors map[ir.Instr][]*ir.Func
 }
 
 // EmitRecorded emits a module as EmitWith does and returns, instead of the
@@ -85,9 +89,16 @@ type recording struct {
 // emission order. A symbol requested at several instructions is recorded
 // at each.
 func EmitRecorded(mod *ir.Module, opts Options) ([]RuntimeRef, []error) {
+	refs, _, errs := EmitRecordedWithDrops(mod, opts)
+	return refs, errs
+}
+
+// EmitRecordedWithDrops also returns the library destructors invoked by
+// each freestanding instruction, including through nested drop glue.
+func EmitRecordedWithDrops(mod *ir.Module, opts Options) ([]RuntimeRef, map[ir.Instr][]*ir.Func, []error) {
 	opts.Record = true
 	e, _, errs := emitWith(mod, opts)
-	return e.rec.refs, errs
+	return e.rec.refs, e.rec.destructors, errs
 }
 
 // EmitWith renders a module for the given options.
@@ -100,6 +111,10 @@ func emitWith(mod *ir.Module, opts Options) (*emitter, string, []error) {
 	e := &emitter{mod: mod, opts: opts, types: map[string]bool{}, glue: map[string]bool{}, runtime: map[string]bool{}, files: map[string]string{}, locs: map[string]string{}, fnLocIdx: map[string]int64{}}
 	if opts.Record {
 		e.rec = &recording{}
+		if opts.Freestanding {
+			e.rec.glue = make(map[string]*glueRecord)
+			e.rec.destructors = make(map[ir.Instr][]*ir.Func)
+		}
 	}
 	if opts.Wasm {
 		if !target.IsWasm(opts.Triple) || opts.Sources != nil || mod.Entry != "" || len(mod.Tests) != 0 ||

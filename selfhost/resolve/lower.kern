@@ -13,6 +13,12 @@ func binding_span(f: view[Unit], n: usize) -> ir.Span {
     return ir.Span { Start: f.ast.name_start(n), End: f.ast.name_end(n) }
 }
 
+// A match or with binding has a name span but no statement span.
+func owner_span(f: view[Unit], n: usize) -> ir.Span {
+    if f.ast.kind(n) == syntax.N_NAME { return binding_span(f, n) }
+    return ir_span(f, n)
+}
+
 // A projected write evaluates its new owner before the target. Only a
 // propagating target needs a cleanup slot. A closure has its own return.
 func target_propagates(f: view[Unit], n: usize) -> bool {

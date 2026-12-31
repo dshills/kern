@@ -144,7 +144,7 @@ func link_image(cfg: view[Driver], release: bool, input: view[]u8, binary: view[
 
 func hosted_errors(g: view[Graph], idx: view[Index], program: view[ir.Program], libraries: view[]bool, errors: edit[Diagnostics]) {
     declarations := Vec[ir.Span].new()
-    for d in idx.decls.as_view() { declarations.push(ir_span(g.files.get(d.at.file), d.at.node)) }
+    for d in idx.decls.as_view() { declarations.push(owner_span(g.files.get(d.at.file), d.at.node)) }
     uses := program.hosted_uses(libraries, declarations.as_view())
     for site in uses.as_view() {
         first := 0usize

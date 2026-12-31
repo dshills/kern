@@ -208,3 +208,26 @@ func TestHostedOnlyEvaluationEntry(t *testing.T) {
 		t.Errorf("the native build was reached after a failing evaluation")
 	}
 }
+
+// An implicit unlock belongs to the original function. A release build
+// used to repeat it at the declaration of every caller that inlined it.
+func TestHostedOnlyInlinedUnlock(t *testing.T) {
+	const lock = "func use(m: view[Mutex[u64]]) { with x := m.lock() { x = 3u64 } }"
+	const src = "module m\n" + lock + "\nfunc forward(m: view[Mutex[u64]]) { use(m) }\nfunc main() {}\n"
+	path := writeProgram(t, src)
+	for _, level := range []string{"debug", "release"} {
+		code, out, _ := invoke(t, "", "check", "--env=freestanding", "--opt="+level, path)
+		var result struct {
+			Diagnostics []diag.Diagnostic `json:"diagnostics"`
+		}
+		if code != 2 || json.Unmarshal([]byte(out), &result) != nil || len(result.Diagnostics) != 2 {
+			t.Fatalf("%s: exit %d, %s", level, code, out)
+		}
+		for i, span := range []string{lock, "m.lock()"} {
+			d := result.Diagnostics[i]
+			if d.Code != "ENV_HOSTED_ONLY" || src[d.Span.Start:d.Span.End] != span {
+				t.Errorf("%s: want %q, got %+v", level, span, d)
+			}
+		}
+	}
+}

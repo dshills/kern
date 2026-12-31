@@ -18,19 +18,22 @@ func report_use(uses: edit[Vec[RuntimeUse]], fn: view[Function], step: Step, nam
     at := step.at
     if at.Start == 0usize && at.End == 0usize { at = fn.Declaration }
     file := source_file(fn.File, step)
+    start := 0usize
+    if str.starts_with(name, "core.") { start = 5usize }
+    end := len(name)
+    match str.find_byte(name, 91u8) { Some(i) => end = i; None => {} }
     // Multiple specializations of a generic body share a source site.
     for i in 0usize..uses.len() {
         with site := uses.at(i) {
             if site.File == file && site.At.Start == at.Start && site.At.End == at.End {
+                // Several different implicit operations can share one
+                // enclosing declaration. No single method names them all.
+                if !site.Name.equals(name[start:end]) { site.Name = str.String.from("an operation") }
                 add_symbol(site.Entries, symbol)
                 return
             }
         }
     }
-    start := 0usize
-    if str.starts_with(name, "core.") { start = 5usize }
-    end := len(name)
-    match str.find_byte(name, 91u8) { Some(i) => end = i; None => {} }
     entries := Vec[str.String].new()
     entries.push(str.String.from(symbol))
     uses.push(RuntimeUse { File: file, At: at, Name: str.String.from(name[start:end]), Entries: entries })
@@ -61,6 +64,36 @@ func runtime_spelling(op: usize, symbol: view[]u8) -> str.String {
         if str.starts_with(symbol, "kern_shared_") { name.push_str("Shared") }
         if str.starts_with(symbol, "kern_condvar_") { name.push_str("Condvar") }
         if op == HandleTry { name.push_str(".try_new") } else { name.push_str(".new") }
+        return name
+    }
+    if op == SharedPtr { return str.String.from("Shared.get") }
+    if op == SharedClone { return str.String.from("Shared.clone") }
+    if op == MutexLock { return str.String.from("Mutex.lock") }
+    if op == MutexTry { return str.String.from("Mutex.try_acquire") }
+    if op == MutexData { return str.String.from("Mutex.held") }
+    if op == MutexUnlock { return str.String.from("Mutex.unlock") }
+    if op == CondWait { return str.String.from("Condvar.wait") }
+    if op == CondWaitNs { return str.String.from("Condvar.wait_ns") }
+    if op == NotifyOne { return str.String.from("Condvar.notify_one") }
+    if op == NotifyAll { return str.String.from("Condvar.notify_all") }
+    if op == NewScope { return str.String.from("thread.scope") }
+    if op == Spawn {
+        if str.equal(symbol, "kern_scope_spawn") { return str.String.from("scope.spawn") }
+        return str.String.from("thread.spawn")
+    }
+    if op == WorkerJoin {
+        if str.equal(symbol, "kern_join_get") { return str.String.from("Join.get") }
+        return str.String.from("Thread.join")
+    }
+    if str.starts_with(symbol, "kern_test_") {
+        if str.equal(symbol, "kern_test_shared_seed_count") { return str.String.from("testing.seed_shared_count") }
+        name := str.String.from("testing.")
+        name.push_str(symbol[10usize:])
+        return name
+    }
+    if str.starts_with(symbol, "kern_thread_") {
+        name := str.String.from("thread.")
+        name.push_str(symbol[12usize:])
         return name
     }
     return str.String.from(symbol[5usize:])
@@ -115,16 +148,16 @@ impl Program {
                     fn.cleanup_targets(self.Layouts, n, s, targets)
                     // An implicit drop runs at scope exit. Attribute it to
                     // the owner so separate bindings keep distinct sites.
-                    if s.op == Drop && targets.len() != 0usize {
+                    if s.op == Drop && s.internal && targets.len() != 0usize {
                         decl := fn.Slots.as_view()[s.x].decl
                         if decl != 0usize && decl <= len(declarations) {
                             s.at = declarations[decl - 1usize]
-                        }
+                        } else { s.at = zero[Span]() }
                     }
                     for target in targets.as_view() {
                         if standard.as_view()[target] { callers.at(target).push(RuntimeCaller { id: id, step: s }) }
                     }
-                    if !runtime_op(s.op) { continue }
+                    if !runtime_op(s.op) || (s.op == GuardPtr && fn.locked_data(i) != 0usize) { continue }
                     symbol := fn.runtime_symbol(s, self.Layouts)
                     if image_provides(symbol.as_view()) { continue }
                     if libraries[fn.File] {
@@ -147,6 +180,9 @@ impl Program {
             symbol := str.String.from(needs.get(need.id).get(need.index).as_view())
             name := str.String.from("an operation")
             if need.id < n { name = str.String.from(self.Funcs.get(need.id).symbol_name()) }
+            if need.id >= n && self.Layouts.get(need.id - n).Kind == Guard {
+                name = str.String.from("Mutex.unlock")
+            }
             for caller in callers.get(need.id).as_view() {
                 if standard.as_view()[caller.id] {
                     if add_symbol(needs.at(caller.id), symbol.as_view()) {

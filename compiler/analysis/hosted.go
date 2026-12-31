@@ -30,7 +30,7 @@ type HostedResult struct {
 // freestanding image on triple, and the provided set is the runtime's
 // own (freestanding.Provided), so the result agrees with the linker.
 func HostedOnly(mod *ir.Module, triple string) (HostedResult, error) {
-	refs, errs := llvm.EmitRecorded(mod, llvm.Options{Triple: triple, Freestanding: true, StackCheck: true})
+	refs, drops, errs := llvm.EmitRecordedWithDrops(mod, llvm.Options{Triple: triple, Freestanding: true, StackCheck: true})
 	if len(errs) > 0 {
 		return HostedResult{}, fmt.Errorf("hosted-only evaluation: emitting: %w", errors.Join(errs...))
 	}
@@ -73,13 +73,17 @@ func HostedOnly(mod *ir.Module, triple string) (HostedResult, error) {
 			}
 		}
 	}
+	edges := map[*ir.Func][]*ir.Func{}
+	for f := range reach {
+		edges[f] = callees(mod, f, drops)
+	}
 	for changed := true; changed; {
 		changed = false
 		for _, f := range mod.Funcs {
 			if !f.Library {
 				continue
 			}
-			for _, g := range callees(mod, f) {
+			for _, g := range edges[f] {
 				if !g.Library {
 					continue
 				}
@@ -117,6 +121,9 @@ func HostedOnly(mod *ir.Module, triple string) (HostedResult, error) {
 			g = &found{name: name, entries: map[string]bool{}}
 			at[k] = g
 			order = append(order, k)
+		} else if g.name != name {
+			// Different implicit operations can share a declaration span.
+			g.name = "an operation"
 		}
 		for s := range entries {
 			g.entries[s] = true
@@ -131,7 +138,12 @@ func HostedOnly(mod *ir.Module, triple string) (HostedResult, error) {
 		}
 		for _, b := range f.Blocks {
 			for _, in := range b.Instrs {
-				g := calleeOf(mod, in)
+				for _, d := range drops[in] {
+					if len(reach[d]) > 0 {
+						add(f, b, posOf(in), nameOf(in), reach[d])
+					}
+				}
+				g := hostedCallee(mod, in)
 				if g == nil || !g.Library || len(reach[g]) == 0 {
 					continue
 				}
@@ -164,12 +176,21 @@ func HostedOnly(mod *ir.Module, triple string) (HostedResult, error) {
 	return res, nil
 }
 
-// callees are the module functions f calls or references by name.
-func callees(mod *ir.Module, f *ir.Func) []*ir.Func {
+// An accessor release can call a library method without a Call instruction.
+func hostedCallee(mod *ir.Module, in ir.Instr) *ir.Func {
+	if end, ok := in.(*ir.AccessEnd); ok && end.Release != "" {
+		return mod.Func(end.Release)
+	}
+	return calleeOf(mod, in)
+}
+
+// callees includes library functions reached through implicit cleanup.
+func callees(mod *ir.Module, f *ir.Func, drops map[ir.Instr][]*ir.Func) []*ir.Func {
 	var out []*ir.Func
 	for _, b := range f.Blocks {
 		for _, in := range b.Instrs {
-			if g := calleeOf(mod, in); g != nil {
+			out = append(out, drops[in]...)
+			if g := hostedCallee(mod, in); g != nil {
 				out = append(out, g)
 			}
 		}

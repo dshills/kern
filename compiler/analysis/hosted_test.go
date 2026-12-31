@@ -285,3 +285,29 @@ func main() -> i32 {
 		}
 	}
 }
+
+// Sharing the emitted glue must not make a later caller disappear. A borrowed
+// parameter does not run a destructor, even when an owned one has the same type.
+func TestHostedOnlyRepeatedCleanup(t *testing.T) {
+	const src = `module m
+import "std/io"
+struct Holder { x: Shared[u64] }
+func first(x: own Holder) {}
+func second(y: own Holder) {}
+func close_a(a: own io.File) {}
+func close_b(b: own io.File) {}
+func borrow(c: view[io.File]) {}
+func main() {}
+`
+	want := []string{
+		msg("x: own Holder", "an operation", "kern_shared_drop"),
+		msg("y: own Holder", "an operation", "kern_shared_drop"),
+		msg("a: own io.File", "an operation", "kern_io_close"),
+		msg("b: own io.File", "an operation", "kern_io_close"),
+	}
+	for _, level := range []string{"debug", "release"} {
+		if _, got := hosted(t, src, level); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s:\n got %q\nwant %q", level, got, want)
+		}
+	}
+}

@@ -95,6 +95,16 @@ pair, which is the second phase's. **Baseline:** the compiler at 7071ca3.
   error. 116 of the checks report `ENV_HOSTED_ONLY`, from hosted programs
   that use the clock, files or processes.
 
+## Cleanup follow-up
+
+The [self-hosted comparison](selfhost-correctness.md#freestanding-images)
+found two omissions in the original recording. A cached drop body could
+lose later use sites, and a library destructor called inside generated
+code could be absent from the call graph. The inventory below includes
+those dependencies. Each row combines the specializations reached by the
+corpus. For example, a vector of files needs a close operation, while a
+vector of integers does not.
+
 ## Library functions that reach the hosted runtime (R7)
 
 The list covers the library functions the corpus compiles, not every
@@ -122,8 +132,9 @@ The two freestanding targets give the same list.
 | `BufWriter` | `kern_io_err_code`, `kern_io_flush_stdout`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
 | `BufWriter.drain` | `kern_io_err_code`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
 | `BufWriter.flush` | `kern_io_err_code`, `kern_io_flush_stdout`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
-| `BufWriter.into_inner` | `kern_io_err_code`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
+| `BufWriter.into_inner` | `kern_io_close`, `kern_io_err_code`, `kern_io_write`, `kern_proc_close`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
 | `BufWriter.write` | `kern_io_err_code`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
+| `Channel` | `kern_io_close`, `kern_net_close` |
 | `Channel.acquire` | `kern_park` |
 | `Channel.await_item` | `kern_park` |
 | `Channel.await_item_ns` | `kern_park_ns` |
@@ -133,6 +144,7 @@ The two freestanding targets give the same list.
 | `Channel.len` | `kern_park`, `kern_unpark_one` |
 | `Channel.recv` | `kern_park`, `kern_unpark_one` |
 | `Channel.recv_ns` | `kern_park`, `kern_park_ns`, `kern_unpark_one` |
+| `Channel.release` | `kern_io_close`, `kern_net_close` |
 | `Channel.send` | `kern_park`, `kern_unpark_one` |
 | `Channel.took` | `kern_unpark_one` |
 | `Channel.try_recv` | `kern_park`, `kern_unpark_one` |
@@ -148,25 +160,25 @@ The two freestanding targets give the same list.
 | `Child.take_stdout` | `kern_proc_errno` |
 | `Child.terminate` | `kern_proc_signal` |
 | `Child.try_wait` | `kern_proc_wait` |
-| `Child.wait` | `kern_proc_close`, `kern_proc_flush_inherited`, `kern_proc_wait` |
+| `Child.wait` | `kern_proc_close`, `kern_proc_flush_inherited`, `kern_proc_release`, `kern_proc_wait` |
 | `Child.wait_timeout` | `kern_proc_close`, `kern_proc_flush_inherited`, `kern_proc_wait` |
 | `Command.check` | `kern_proc_errno` |
 | `Command.child_env` | `kern_proc_env_at`, `kern_proc_env_count` |
-| `Command.output` | `kern_join_drop`, `kern_join_get`, `kern_proc_close`, `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_flush_inherited`, `kern_proc_read`, `kern_proc_spawn`, `kern_proc_wait`, `kern_proc_write`, `kern_scope_drop`, `kern_scope_new`, `kern_scope_spawn` |
-| `Command.output_timeout` | `kern_join_drop`, `kern_join_get`, `kern_proc_close`, `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_flush_inherited`, `kern_proc_read`, `kern_proc_signal`, `kern_proc_spawn`, `kern_proc_wait`, `kern_proc_write`, `kern_scope_drop`, `kern_scope_new`, `kern_scope_spawn` |
+| `Command.output` | `kern_join_drop`, `kern_join_get`, `kern_proc_close`, `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_flush_inherited`, `kern_proc_read`, `kern_proc_release`, `kern_proc_spawn`, `kern_proc_wait`, `kern_proc_write`, `kern_scope_drop`, `kern_scope_new`, `kern_scope_spawn` |
+| `Command.output_timeout` | `kern_join_drop`, `kern_join_get`, `kern_proc_close`, `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_flush_inherited`, `kern_proc_read`, `kern_proc_release`, `kern_proc_signal`, `kern_proc_spawn`, `kern_proc_wait`, `kern_proc_write`, `kern_scope_drop`, `kern_scope_new`, `kern_scope_spawn` |
 | `Command.spawn` | `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_spawn` |
 | `Command.spawn_modes` | `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_spawn` |
 | `Command.start_child` | `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_spawn` |
-| `Command.status` | `kern_proc_close`, `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_flush_inherited`, `kern_proc_spawn`, `kern_proc_wait` |
-| `Descriptor.adopt` | `kern_net_fd_adopt` |
+| `Command.status` | `kern_proc_close`, `kern_proc_env_at`, `kern_proc_env_count`, `kern_proc_errno`, `kern_proc_flush_inherited`, `kern_proc_release`, `kern_proc_spawn`, `kern_proc_wait` |
+| `Descriptor.adopt` | `kern_net_close`, `kern_net_fd_adopt` |
 | `Descriptor.destructor` | `kern_net_close` |
-| `Descriptor.into_file` | `kern_net_fd_adopt` |
-| `Descriptor.into_tcp_listener` | `kern_net_fd_adopt` |
-| `Descriptor.into_tcp_stream` | `kern_net_fd_adopt` |
-| `Descriptor.into_udp_socket` | `kern_net_fd_adopt` |
-| `Descriptor.into_unix_datagram` | `kern_net_fd_adopt` |
-| `Descriptor.into_unix_listener` | `kern_net_fd_adopt` |
-| `Descriptor.into_unix_stream` | `kern_net_fd_adopt` |
+| `Descriptor.into_file` | `kern_net_close`, `kern_net_fd_adopt` |
+| `Descriptor.into_tcp_listener` | `kern_net_close`, `kern_net_fd_adopt` |
+| `Descriptor.into_tcp_stream` | `kern_net_close`, `kern_net_fd_adopt` |
+| `Descriptor.into_udp_socket` | `kern_net_close`, `kern_net_fd_adopt` |
+| `Descriptor.into_unix_datagram` | `kern_net_close`, `kern_net_fd_adopt` |
+| `Descriptor.into_unix_listener` | `kern_net_close`, `kern_net_fd_adopt` |
+| `Descriptor.into_unix_stream` | `kern_net_close`, `kern_net_fd_adopt` |
 | `Descriptor.kind` | `kern_net_fd_kind` |
 | `File.close` | `kern_io_close` |
 | `File.destructor` | `kern_io_close` |
@@ -298,9 +310,10 @@ The two freestanding targets give the same list.
 | `UnixStream.set_recv_buffer` | `kern_net_set_opt` |
 | `UnixStream.set_send_buffer` | `kern_net_set_opt` |
 | `UnixStream.write_all` | `kern_net_send` |
-| `Vec` | `kern_join_drop` |
-| `Vec.clear` | `kern_join_drop` |
-| `Vec.release` | `kern_join_drop` |
+| `Vec` | `kern_io_close`, `kern_join_drop`, `kern_net_close`, `kern_proc_close`, `kern_proc_release`, `kern_thread_drop` |
+| `Vec.clear` | `kern_io_close`, `kern_join_drop`, `kern_net_close`, `kern_proc_close`, `kern_proc_release`, `kern_thread_drop` |
+| `Vec.release` | `kern_io_close`, `kern_join_drop`, `kern_net_close`, `kern_proc_close`, `kern_proc_release`, `kern_thread_drop` |
+| `Vec.remove_prefix` | `kern_net_close` |
 | `VecIn` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `VecIn.release` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `VecIn.seed_len` | `kern_test_require_hooks` |
@@ -373,12 +386,12 @@ The two freestanding targets give the same list.
 | `process.env_entry_into` | `kern_proc_env_at` |
 | `process.errno_err` | `kern_proc_errno` |
 | `process.fail_next_io` | `kern_proc_fault_arm` |
-| `process.gather` | `kern_join_drop`, `kern_join_get`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_read`, `kern_proc_write`, `kern_scope_drop`, `kern_scope_new`, `kern_scope_spawn` |
+| `process.gather` | `kern_join_drop`, `kern_join_get`, `kern_proc_close`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_read`, `kern_proc_write`, `kern_scope_drop`, `kern_scope_new`, `kern_scope_spawn` |
 | `process.gather_timed` | `kern_join_drop`, `kern_join_get`, `kern_proc_close`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_flush_inherited`, `kern_proc_read`, `kern_proc_signal`, `kern_proc_wait`, `kern_proc_write`, `kern_scope_drop`, `kern_scope_new`, `kern_scope_spawn` |
 | `process.is_epipe` | `kern_proc_errno` |
-| `process.read_end` | `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_read` |
+| `process.read_end` | `kern_proc_close`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_read` |
 | `process.stop` | `kern_proc_close`, `kern_proc_flush_inherited`, `kern_proc_signal`, `kern_proc_wait` |
-| `process.write_end` | `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
+| `process.write_end` | `kern_proc_close`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
 | `rand.below` | `kern_rand_fill` |
 | `rand.fill` | `kern_rand_fill` |
 | `rand.system_u64` | `kern_rand_fill` |
