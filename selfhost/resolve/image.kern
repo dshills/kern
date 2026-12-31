@@ -79,7 +79,7 @@ func link_image(cfg: view[Driver], release: bool, input: view[]u8, binary: view[
         cc.arg("-ffreestanding")
         cc.arg("-nostdlib")
         cc.arg("-fno-builtin")
-        cc.arg("-O1")
+        if cfg.debug_info { cc.arg("-g"); cc.arg("-O0") } else { cc.arg("-O1") }
         cc.arg("-Wno-override-module")
         cc.arg("-ffp-model=strict")
         cc.arg("-c")

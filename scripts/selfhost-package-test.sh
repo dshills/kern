@@ -135,6 +135,12 @@ exec "$4"
 SH
     chmod +x "$tmp/debug-tools/lldb"
     PATH="$tmp/debug-tools:$PATH" kern debug | cmp - <(printf '42\n')
+    PATH="$tmp/debug-tools:$PATH" kern build --debug --emit-llvm=saved.ll -o 'saved app'
+    grep -Fq '!DICompileUnit(' saved.ll
+    if [[ $(uname) == Darwin ]]; then
+        test -s 'saved app.dSYM/Contents/Resources/DWARF/saved app'
+    fi
+    './saved app' | cmp - <(printf '42\n')
     kern show-reach --opt=release --root=samples.total app.kern > "$tmp/cost"
     grep -Fq '"allocations":0' "$tmp/cost"
     # Check an unsaved buffer through the installed language server.

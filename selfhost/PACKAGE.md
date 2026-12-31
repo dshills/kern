@@ -48,6 +48,11 @@ interpreter configurations and reports that native tests were skipped.
 Use `--engine=native` to require Clang. Use `kern dev` for quick checks
 between edits and `kern test` to compare results before handoff.
 
+To keep a debuggable executable without starting a debugger, use
+`kern build --debug -o demo examples/selfhost_ir/main.kern`. On macOS
+keep `demo.dSYM` beside `demo`. Linux stores the symbols in the executable.
+`--opt=debug` selects language checks. Add `--debug` for source symbols.
+
 To step through the example, run `kern debug --opt=debug examples/selfhost_ir/main.kern`.
 In LLDB, enter `breakpoint set -f main.kern -l 13`, then `run`, `frame variable n`
 and `kern-own`. Expect `n = 10` and an owned binding for `total`.

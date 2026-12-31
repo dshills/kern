@@ -636,6 +636,23 @@ program printed 42. The optimized constant case stopped on
 `return 7i32` and exited with status 7. Linux exercised the saved session
 and debugger argument forwarding without an installed LLDB.
 
+### Saved debug builds
+
+At `62d4a4a` the native driver rejected `build --debug`. The saved build
+now uses the same DWARF emitter as the interactive debugger. The
+[linked-image tests](../../tests/selfhost_debug_test.go) read the result
+after temporary files have been removed. On macOS they check that the
+executable and dSYM have matching UUIDs after a release rebuild under
+the same filename. An invalid bundle destination leaves the previous
+executable in place.
+
+On macOS arm64 a separate LLDB session stopped at line 13 of
+[the sum example](../../examples/selfhost_ir/main.kern), reported
+`n = 10` and continued to `sum = 50`. Linux x86-64 passed the ELF
+symbol, source line and execution checks. Both hosts also booted
+[debug images](../../tests/selfhost_freestanding_test.go) under QEMU
+for ARM64 and x86-64 after confirming `fs.main` in the linked DWARF.
+
 ## Linux test outcomes under load
 
 At `f90cac7`, three concurrent copies of the Go CLI's

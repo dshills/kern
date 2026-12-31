@@ -82,7 +82,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     } else if str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "debug") || str.equal(cmd, "profile") {
         build := str.equal(cmd, "build")
         if str.equal(cmd, "run") { message.push_str(" [--engine=native|interp]") }
-        if build { message.push_str(" [-o PATH] [--cache=DIR] [--emit-llvm=FILE] [--tests]") }
+        if build { message.push_str(" [-o PATH] [--cache=DIR] [--emit-llvm=FILE] [--tests] [--debug]") }
         message.push_str(" [--opt=debug|release] [--backtrace] [--target=TRIPLE]")
         if build {
             message.push_str(" [--env=hosted|freestanding|wasm] [FILE...]")
@@ -101,6 +101,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         if str.equal(cmd, "profile") { message.push_str("Write user function calls and native IR block visits as JSON on stderr. Inlining changes attribution.\n") }
         if build {
             message.push_str("Use --cache=DIR to reuse hosted LLVM and runtime objects across builds.\n")
+            message.push_str("Use --debug to keep DWARF source information without launching LLDB. This bypasses the object cache.\n")
             message.push_str("Use --target=wasm32 or --target=wasm64 for a library with extern \"C\" exports and no main. Requires Clang and wasm-ld.\n")
             message.push_str("For bare metal use --env=freestanding with aarch64-unknown-none-elf (default) or x86_64-unknown-none-elf.\n")
             message.push_str("Override --board=FILE --startup=FILE --linker-script=FILE --heap-bytes=N. Without ld.lld the output is an archive.\n")

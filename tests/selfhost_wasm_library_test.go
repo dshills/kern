@@ -83,7 +83,7 @@ extern "C" func twice(n: u64) -> u64 { return n * 2u64 }
 func unused() { println() }
 `)
 	run(0, new(any), "check", "--env=wasm", "--target=wasm64-unknown-unknown")
-	for _, flags := range [][]string{{"run"}, {"test"}, {"build", "--cache=cache"}, {"build", "--env=hosted"}, {"check", "--env=freestanding"}} {
+	for _, flags := range [][]string{{"run"}, {"test"}, {"build", "--cache=cache"}, {"build", "--debug"}, {"build", "--env=hosted"}, {"check", "--env=freestanding"}} {
 		if ds := run(2, nil, flags...); len(ds) != 1 || ds[0].Code != "CLI_INVALID_FLAGS" {
 			t.Fatalf("%v: %v", flags, ds)
 		}

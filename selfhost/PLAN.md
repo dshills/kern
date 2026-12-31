@@ -45,7 +45,13 @@ usage or an unhandled I/O failure.
 
 ## Hosted commands
 
-`kern debug` enables [DWARF emission](ir/debug.kern) in the hosted pipeline.
+Both `kern debug` and `kern build --debug` enable [DWARF emission](ir/debug.kern).
+The latter saves the executable without starting LLDB. Linux keeps
+DWARF in the ELF image. On macOS the driver links under the requested
+basename and publishes the matching `.dSYM` alongside the program.
+Saved debug builds bypass the object cache and use Clang `-O0 -g`.
+`--opt=release` still selects Kern's release semantics and inlining.
+Bare-metal images also accept `--debug`. Wasm libraries reject it.
 The emitter maps byte spans to source lines, retains the origin file of
 inlined steps, and describes parameters, locals, fixed arrays and record
 fields using the compiler's slot types and layout offsets. Union payloads
@@ -137,7 +143,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `show-bounds-checks [FILE...]` | Locate bounds, overflow, generation and disjointness checks. Explain proofs and remaining bounds checks. |
 | `emit-ir --json [FILE...]` | Return validated semantic IR in `result.ir`. Plain `emit-ir` retains the bootstrap text format and requires a main function. |
 | `emit-asm [--target=TRIPLE] [--backtrace] [--human] [FILE...]` | Return `result.target` and `result.asm`. Use `--human` for assembly text suitable for Clang. |
-| `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [--backtrace] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
+| `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [--debug] [--backtrace] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
 | `run [--engine=native\|interp] [--target=TRIPLE] [--backtrace] [FILE...] [-- ARG...]` | By default, compile in a temporary directory and forward arguments and standard streams. Return the child's exit code or 128 plus the signal number. [Interpret supported programs](#running-without-clang) in process with `--engine=interp`. |
 | `debug [--opt=LEVEL] [FILE...] [-- ARG...]` | Build with source information and open LLDB with `kern-own`. Without LLDB, keep the files for a manual session. |
 | `test [--target=TRIPLE] [--engine=native\|interp] [--clock-ns=N] [--det-sched] [--det-runs=N] [--det-seed=N] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare interpreter and native execution at both optimization levels. Select an engine and an optimization level independently. |
@@ -149,9 +155,11 @@ An optional `schema_version` must be supported and does not set the
 response version. Unsupported manifest fields are rejected.
 A manifest output is relative to the project root and cannot
 contain `..`. A command-line `-o` is relative to the working directory.
-Use `--opt=debug` or `--opt=release` to override the manifest. The three
-commands that link accept `--stack-bytes=N`, repeated `--c-source=FILE.c`
-and debug-only `--test-hooks`. A source or link error leaves an existing
+Use `--opt=debug` or `--opt=release` to override the manifest for builds
+and runs. Ordinary tests cover both levels by default. The hosted commands
+that link accept `--stack-bytes=N` and repeated `--c-source=FILE.c`.
+Use `--test-hooks` with debug builds and runs. The test command rejects
+that flag. A source or link error leaves an existing
 binary in place. The compiler renames a completed file into place and
 stages a sibling copy if the temporary directory is on a different mount.
 

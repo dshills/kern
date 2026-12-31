@@ -218,7 +218,7 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     if !g.freestanding { g.stack_bytes = cfg.stack }
     g.backtrace = cfg.backtrace
     g.profile = cfg.profile
-    g.debugger = cfg.debugger
+    g.debugger = cfg.debug_info
     g.trim_prefix = str.String.from(cfg.trim_prefix.as_view())
     // Wasm trap locations travel with the module. Preserve the caller's
     // relative spelling across moves, including implicit manifest entries.
@@ -260,7 +260,7 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     executable := ir.New()
     report := str.String.new()
     units := Vec[str.String].new()
-    cached := cfg.build && cfg.cache.len() != 0usize && cfg.llvm.len() == 0usize && cfg.companions.len() == 0usize
+    cached := cfg.build && !cfg.debug_info && cfg.cache.len() != 0usize && cfg.llvm.len() == 0usize && cfg.companions.len() == 0usize
     if errors.len() == 0usize {
         if checks.graph.len() != 0usize { checks.prepare(cfg, g) }
         idx := resolve_graph(g, errors)

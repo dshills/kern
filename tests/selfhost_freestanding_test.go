@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"debug/dwarf"
 	"debug/elf"
 	"os"
 	"os/exec"
@@ -40,6 +41,44 @@ func TestSelfhostFreestandingBoot(t *testing.T) {
 					})
 				}
 			}
+		})
+	}
+}
+
+func TestSelfhostFreestandingDebug(t *testing.T) {
+	want, err := os.ReadFile("freestanding/hello.out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, triple := range fsTriples {
+		t.Run(triple, func(t *testing.T) {
+			bootable(t, triple)
+			image := filepath.Join(t.TempDir(), "image")
+			if b := sourceCommand(t, ".", nil, 0, "build", "--env=freestanding", "--debug", "--target="+triple, "-o", image, "freestanding/hello.kern"); len(b) > 0 {
+				t.Fatalf("debug image: %s", b)
+			}
+			f, err := elf.Open(image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := f.DWARF()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := data.Reader()
+			for {
+				e, err := r.Next()
+				if err != nil || e == nil {
+					t.Fatalf("no Kern DWARF: %v", err)
+				}
+				if e.Tag == dwarf.TagSubprogram && e.Val(dwarf.AttrName) == "fs.main" {
+					break
+				}
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			qemuRun(t, triple, image, want)
 		})
 	}
 }

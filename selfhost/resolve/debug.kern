@@ -86,3 +86,71 @@ func debug_in(cfg: view[Driver], llvm: view[]u8, g: view[Graph], release: bool, 
     for arg in cfg.arguments.as_view() { cmd.arg(arg.as_view()) }
     return invoke(cmd)
 }
+
+// Clang derives both the bundle identifier and the DWARF filename from
+// the executable basename. Preserve that name inside a private directory
+// so a failed link cannot replace the previous executable or its symbols.
+func build_macos_debug(cfg: view[Driver], llvm: view[]u8, release: bool, input: view[]u8, dir: view[]u8) -> Result[i32, io.IoErr] {
+    bundle := str.String.from(cfg.output.as_view())
+    bundle.push_str(".dSYM")
+    if cfg.llvm.equals(bundle.as_view()) ||
+        (str.starts_with(cfg.llvm.as_view(), bundle.as_view()) && cfg.llvm.as_view()[bundle.len()] == 47u8) {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "LLVM output conflicts with the debug bundle", 2i32)
+    }
+    if !output_destination(cfg.output.as_view()) {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "invalid debug executable destination", 2i32)
+    }
+    io.make_dir(dir)?
+    name := base(cfg.output.as_view())
+    exe := io.join(dir, cfg.output.as_view()[name:])
+    io.write_file(input, llvm)?
+    match link_native(cfg, release, input, exe.as_view()) {
+        Err(e) => return problem(cfg, "", "BUILD_LINK", "could not run clang", 2i32)
+        Ok(code) => { if code != 0i32 { return problem(cfg, "", "BUILD_LINK", "clang failed", 1i32) } }
+    }
+    linked := str.String.from(exe.as_view())
+    linked.push_str(".dSYM")
+    dwarf := io.join(linked.as_view(), "Contents/Resources/DWARF")
+    symbols := io.join(dwarf.as_view(), cfg.output.as_view()[name:])
+    if !regular(symbols.as_view()) {
+        return problem(cfg, "", "BUILD_LINK", "clang produced no debug symbols", 2i32)
+    }
+    match sync_symbols(linked.as_view(), bundle.as_view(), false) {
+        Err(e) => return problem(cfg, "", "CLI_INVALID_FLAGS", "invalid .dSYM bundle destination", 2i32)
+        Ok(u) => {}
+    }
+    if cfg.llvm.len() != 0usize { publish(input, cfg.llvm.as_view())? }
+    sync_symbols(linked.as_view(), bundle.as_view(), true)?
+    publish(exe.as_view(), cfg.output.as_view())?
+    return Ok(0i32)
+}
+
+// Walk only Clang's freshly written tree. Reject incompatible destinations
+// before replacing files and leave unrelated entries in an old bundle alone.
+func sync_symbols(src: view[]u8, dst: view[]u8, write: bool) -> Result[(), io.IoErr] {
+    match io.symlink_metadata(dst) {
+        Err(e) => {
+            match io.kind(e) { NotFound => {}; _ => return Err(e) }
+            if !write { return Ok(()) }
+            match io.rename(src, dst) {
+                Ok(u) => return Ok(())
+                Err(err) => io.make_dir(dst)?
+            }
+        }
+        Ok(meta) => { match meta.kind { Directory => {}; _ => return Err(io.err_of(22i32)) } }
+    }
+    entries := io.read_dir(src)?
+    for entry in entries.as_view() {
+        a := io.join(src, entry.name.as_view())
+        b := io.join(dst, entry.name.as_view())
+        match entry.kind {
+            Directory => sync_symbols(a.as_view(), b.as_view(), write)?
+            RegularFile => {
+                if !output_destination(b.as_view()) { return Err(io.err_of(22i32)) }
+                if write { publish(a.as_view(), b.as_view())? }
+            }
+            _ => return Err(io.err_of(22i32))
+        }
+    }
+    return Ok(())
+}

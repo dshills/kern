@@ -269,6 +269,19 @@ The [ownership query](../selfhost/PLAN.md#inspecting-ownership) shows
 what a line declares, where each value is borrowed or consumed, and
 where the compiler schedules cleanup.
 
+**Save a binary with source symbols.** Use `--debug` to inspect it later
+with LLDB or GDB. This bypasses the object cache. Keep the matching
+`sum.dSYM` directory with the executable on macOS. Linux embeds the
+symbols in the executable.
+
+```sh
+"$compiler" build --debug -o dist/bootstrap/sum examples/selfhost_ir/main.kern
+lldb dist/bootstrap/sum
+```
+
+In a standalone LLDB session, try the commands below without `kern-own`.
+The `debug` command loads that helper automatically.
+
 **Stop at a binding in LLDB.** Run
 `"$compiler" debug --opt=debug examples/selfhost_ir/main.kern` and enter
 these commands at the LLDB prompt.

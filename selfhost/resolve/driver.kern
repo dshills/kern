@@ -22,7 +22,7 @@ struct Driver nocopy {
     cases: usize; seed: Option[u64]; capture: bool; replay: bool; guided: bool; tape: Vec[u64]
     machine: bool; wire: str.String; write_format: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
     filter: TestFilter; flag_error: str.String; target: str.String
-    native: bool; check: bool; build: bool; run: bool; debugger: bool; profile: bool; test: bool
+    native: bool; check: bool; build: bool; run: bool; debugger: bool; debug_info: bool; profile: bool; test: bool
     types: bool; bindings: bool; show: bool; emit: usize
     opt: usize; hooks: bool; stack: u64; backtrace: bool
     home: str.String; std: str.String; output: str.String; llvm: str.String; cache: str.String
@@ -60,7 +60,7 @@ func new_driver(cmd: view[]u8) -> Driver {
         image: new_image(), rules: NameTable.new(), baseline: str.String.new(), update: false, reach_roots: Vec[str.String].new(), ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
         guided: false, machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
-        debugger: debugger, run: debugger || profile || str.equal(cmd, "run"), profile: profile, test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
+        debugger: debugger, debug_info: debugger, run: debugger || profile || str.equal(cmd, "run"), profile: profile, test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
         bindings: false, show: false, emit: emit, opt: 0usize, hooks: false, stack: 0u64, backtrace: false,
         home: str.String.new(), std: str.String.new(), output: str.String.new(), llvm: str.String.new(), cache: str.String.new(),
         files: Vec[str.String].new(), companions: Vec[str.String].new(), arguments: Vec[str.String].new() }
@@ -270,6 +270,8 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     return false
                 }
                 cfg.cache = absolute(cwd, arg[8usize:])
+            } else if !cfg.dev && cfg.build && str.equal(arg, "--debug") {
+                cfg.debug_info = true
             } else if !cfg.dev && cfg.build && str.equal(arg, "--tests") {
                 cfg.emit = EMIT_TESTS
             } else if !cfg.dev && cfg.build && str.starts_with(arg, "--emit-llvm=") {
@@ -432,6 +434,27 @@ func checkout_home(program: view[]u8) -> str.String {
     return str.String.new()
 }
 
+func output_destination(path: view[]u8) -> bool {
+    cut := base(path)
+    if cut == len(path) { return false }
+    if cut > 0usize {
+        match io.metadata(path[0usize:cut]) {
+            Err(e) => return false
+            Ok(parent) => {
+                match parent.kind { Directory => {}; _ => return false }
+            }
+        }
+    }
+    match io.symlink_metadata(path) {
+        Err(e) => {
+            match io.kind(e) { NotFound => return true; _ => return false }
+        }
+        Ok(info) => {
+            match info.kind { RegularFile => return true; _ => return false }
+        }
+    }
+}
+
 func output_conflict(cfg: view[Driver], path: view[]u8) -> bool {
     return cfg.output.equals(path) || (cfg.llvm.len() > 0usize && cfg.llvm.equals(path))
 }
@@ -474,6 +497,9 @@ func link_inputs(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]]
 }
 
 func build_in(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+    if cfg.build && cfg.debug_info && str.ends_with(cfg.target.as_view(), "-apple-macosx") {
+        return build_macos_debug(cfg, llvm, release, input, binary)
+    }
     match link_inputs(cfg, llvm, units, release, input, binary) {
         Err(e) => { return problem(cfg, "", "BUILD_LINK", "could not run clang", 2i32) }
         Ok(code) => { if code != 0i32 { return problem(cfg, "", "BUILD_LINK", "clang failed", 1i32) } }
@@ -539,8 +565,11 @@ func native_command(cfg: view[Driver], release: bool) -> process.Command {
     cc.arg(cfg.target.as_view())
     cc.arg("-Wno-override-module")
     cc.arg("-fno-omit-frame-pointer")
-    if cfg.debugger { cc.arg("-g") }
-    if release { cc.arg("-O2") } else { cc.arg("-O0") }
+    if cfg.debug_info { cc.arg("-g") }
+    // A saved --debug build keeps Kern's chosen semantics but lets the
+    // debugger see source locals. An explicitly optimized LLDB session
+    // continues to exercise the optimized executable.
+    if release && !(cfg.build && cfg.debug_info) { cc.arg("-O2") } else { cc.arg("-O0") }
     if cfg.hooks { cc.arg("-DKERN_TEST_HOOKS") }
     return cc
 }

@@ -57,29 +57,8 @@ func wasm_siblings(cfg: view[Driver]) -> bool {
     return wasm_same_file(cfg.output.as_view()[0usize:a], cfg.llvm.as_view()[0usize:b])
 }
 
-func wasm_destination(path: view[]u8) -> bool {
-    cut := base(path)
-    if cut == len(path) { return false }
-    if cut > 0usize {
-        match io.metadata(path[0usize:cut]) {
-            Err(e) => return false
-            Ok(parent) => {
-                match parent.kind { Directory => {}; _ => return false }
-            }
-        }
-    }
-    match io.symlink_metadata(path) {
-        Err(e) => {
-            match io.kind(e) { NotFound => return true; _ => return false }
-        }
-        Ok(info) => {
-            match info.kind { RegularFile => return true; _ => return false }
-        }
-    }
-}
-
 func wasm_check_outputs(cfg: view[Driver]) -> Result[i32, io.IoErr] {
-    if !wasm_destination(cfg.output.as_view()) {
+    if !output_destination(cfg.output.as_view()) {
         return wasm_output_error(cfg, "invalid module destination", cfg.output.as_view())
     }
     // The self-hosted compiler reads this source from its installation.
@@ -88,7 +67,7 @@ func wasm_check_outputs(cfg: view[Driver]) -> Result[i32, io.IoErr] {
         return wasm_output_error(cfg, "output aliases input", support.as_view())
     }
     if cfg.llvm.len() > 0usize {
-        if !wasm_destination(cfg.llvm.as_view()) {
+        if !output_destination(cfg.llvm.as_view()) {
             return wasm_output_error(cfg, "invalid LLVM destination", cfg.llvm.as_view())
         }
         a := base(cfg.output.as_view())

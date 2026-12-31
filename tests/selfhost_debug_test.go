@@ -124,6 +124,126 @@ func checkKernDWARF(t *testing.T, exe string) {
 	}
 }
 
+func writeDebugProject(write func(string, string)) {
+	write("kern.mod", `{"entry":"app : one.kern"}`)
+	write("app : one.kern", "module demo\nimport \"lib\"\nfunc main() { print_u64(lib.Plus(40u64)) }\n")
+	write("lib/other.kern", `module lib
+struct Pair { tag: u8; value: u64 }
+func Plus(num: u64) -> u64 {
+    data := Pair { tag: 4u8, value: num }
+    answer := data.value + 2u64
+    return answer
+}
+`)
+}
+
+// A saved build must work after the private link directory is gone.
+// On Darwin the bundle and executable must also identify the same build.
+func checkSavedSymbols(t *testing.T, exe string) {
+	t.Helper()
+	if runtime.GOOS == "darwin" {
+		uuid := func(path string) string {
+			t.Helper()
+			f, err := macho.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := f.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			for _, l := range f.Loads {
+				b := l.Raw()
+				if len(b) == 24 && f.ByteOrder.Uint32(b) == 0x1b {
+					return string(b[8:])
+				} // LC_UUID
+			}
+			t.Fatalf("missing LC_UUID in %s", path)
+			return ""
+		}
+		if uuid(exe) != uuid(filepath.Join(exe+".dSYM", "Contents/Resources/DWARF", filepath.Base(exe))) {
+			t.Fatal("stale dSYM after rebuild")
+		}
+	}
+	r := linkedDWARF(t, exe).Reader()
+	for {
+		e, err := r.Next()
+		if err != nil || e == nil {
+			t.Fatalf("no linked demo.main: %v", err)
+		}
+		if e.Tag == dwarf.TagSubprogram && e.Val(dwarf.AttrName) == "demo.main" {
+			return
+		}
+	}
+}
+
+func TestSelfhostBuildDebug(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeDebugProject(write)
+	const name = "result with spaces"
+	exe := filepath.Join(dir, name)
+	build := func(extra ...string) {
+		t.Helper()
+		args := append([]string{"build", "--debug", "-o", name}, extra...)
+		if b := sourceCommand(t, dir, nil, 0, args...); len(b) > 0 {
+			t.Fatalf("debug build: %s", b)
+		}
+		checkSavedSymbols(t, exe)
+	}
+	build("--emit-llvm=saved.ll")
+	checkKernDWARF(t, exe)
+	ir, err := os.ReadFile(filepath.Join(dir, "saved.ll"))
+	if err != nil || !strings.Contains(string(ir), "!DICompileUnit(") {
+		t.Fatalf("missing metadata: %v", err)
+	}
+	if runtime.GOOS == "darwin" {
+		write(name+".dSYM/keep", "unrelated")
+		ds := run(2, nil, "build", "--debug", "-o", name, "--emit-llvm="+name+".dSYM")
+		if ds[0].Code != "CLI_INVALID_FLAGS" {
+			t.Fatal(ds)
+		}
+	}
+	write("app : one.kern", "module demo\nimport \"lib\"\nfunc main() { print_u64(lib.Plus(44u64)) }\n")
+	build("--opt=release", "--cache=objects")
+	if _, err := os.Stat(filepath.Join(dir, "objects")); !os.IsNotExist(err) {
+		t.Fatalf("debug build used object cache: %v", err)
+	}
+	if runtime.GOOS == "darwin" {
+		if b, err := os.ReadFile(exe + ".dSYM/keep"); err != nil || string(b) != "unrelated" {
+			t.Fatalf("bundle refresh: %s %v", b, err)
+		}
+		write("blocked", "keep")
+		if err := os.Symlink("blocked", filepath.Join(dir, "other.dSYM")); err != nil {
+			t.Fatal(err)
+		}
+		write("other", "original")
+		ds := run(2, nil, "build", "--debug", "-o", "other")
+		if ds[0].Code != "CLI_INVALID_FLAGS" || !strings.Contains(ds[0].Message, ".dSYM") {
+			t.Fatal(ds)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, "other")); err != nil || string(b) != "original" {
+			t.Fatalf("replaced previous output: %s %v", b, err)
+		}
+	}
+	write("app_test.kern", "module demo\nfunc test_math() { expect(2u64+2u64 == 4u64); print_str(\"ran\") }\n")
+	if got := sourceCommand(t, dir, nil, 0, "build", "--debug", "--tests", "-o", "runner"); len(got) != 0 {
+		t.Fatalf("debug test build: %s", got)
+	}
+	if got, err := exec.Command(filepath.Join(dir, "runner")).Output(); err != nil || !strings.Contains(string(got), "ran") {
+		t.Fatalf("debug test runner: %s %v", got, err)
+	}
+	write("app : one.kern", "module demo\nfunc broken(")
+	run(2, nil, "build", "--debug", "-o", name)
+	checkSavedSymbols(t, exe)
+	if got, err := exec.Command(exe).Output(); err != nil || string(got) != "46" {
+		t.Fatalf("saved program: %s %v", got, err)
+	}
+}
+
 func TestSelfhostDebug(t *testing.T) {
 	if !native.Available() {
 		t.Skip("clang not available")
@@ -141,16 +261,7 @@ func TestSelfhostDebug(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("kern.mod", `{"entry":"app : one.kern"}`)
-	write("app : one.kern", "module demo\nimport \"lib\"\nfunc main() { print_u64(lib.Plus(40u64)) }\n")
-	write("lib/other.kern", `module lib
-struct Pair { tag: u8; value: u64 }
-func Plus(num: u64) -> u64 {
-    data := Pair { tag: 4u8, value: num }
-    answer := data.value + 2u64
-    return answer
-}
-`)
+	writeDebugProject(write)
 	// Isolate tool discovery without taking the platform linker and
 	// dsymutil away from clang.
 	tool := func(name, src string) {
