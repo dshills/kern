@@ -10,7 +10,7 @@ import "std/str"
 struct DevBody { node: usize; owner: usize; start: usize; end: usize }
 
 // A new call can change whether a generic body can copy or default a value.
-// Check the entire graph in that case, just as for declared budgets.
+// A disk cache has no previous syntax tree, so it needs a whole-graph hit.
 func needs_instance_check(f: view[Unit], n: usize) -> bool {
     if n == 0usize { return false }
     if f.ast.kind(n) == syntax.N_TAKE || f.ast.kind(n) == syntax.N_COPY { return true }
@@ -25,6 +25,27 @@ func needs_instance_check(f: view[Unit], n: usize) -> bool {
     return false
 }
 
+// Compare every byte outside numeric expression literals, including the
+// type suffixes. Array lengths belong to N_ARRAY, not N_INT. Signs,
+// operators, type arguments and control flow must stay identical. Each
+// tree supplies its own byte offsets, so a value can grow or shrink.
+func numeric_edits(old: view[syntax.File], next: view[syntax.File]) -> bool {
+    if old.node_count() != next.node_count() { return false }
+    a := 0usize
+    b := 0usize
+    for i in 1usize..next.node_count() {
+        k := next.kind(i)
+        if old.kind(i) != k { return false }
+        if k != syntax.N_INT && k != syntax.N_FLOAT { continue }
+        x := old.name_start(i)
+        y := next.name_start(i)
+        if x < a || y < b || !str.equal(old.source()[a:x], next.source()[b:y]) { return false }
+        a = old.name_end(i) - len(old.suffix(i))
+        b = next.name_end(i) - len(next.suffix(i))
+    }
+    return str.equal(old.source()[a:], next.source()[b:])
+}
+
 impl Unit {
     func check_body(view self, n: usize) -> bool {
         if !self.partial { return true }
@@ -33,15 +54,20 @@ impl Unit {
     }
 
     func spans(view self, list: usize, owner: usize, selection: bool, spans_list: edit[Vec[DevBody]]) -> bool {
+        instances := false
+        return self.collect_spans(list, owner, selection, spans_list, instances) && !instances
+    }
+
+    func collect_spans(view self, list: usize, owner: usize, selection: bool, spans_list: edit[Vec[DevBody]], instances: edit[bool]) -> bool {
         for i in 0usize..self.ast.child_count(list) {
             n := self.ast.child(list, i)
             if self.ast.kind(n) == syntax.N_IMPL {
                 first := spans_list.len()
-                if !self.spans(self.ast.child(n, 3usize), n, selection, spans_list) { return false }
+                if !self.collect_spans(self.ast.child(n, 3usize), n, selection, spans_list, instances) { return false }
                 dtor := self.ast.child(n, 4usize)
                 if dtor != 0usize {
                     block := self.ast.child(dtor, 0usize)
-                    if !selection && self.ast.child_count(self.ast.child(n, 0usize)) != 0usize && needs_instance_check(self, block) { return false }
+                    if !selection && !instances && self.ast.child_count(self.ast.child(n, 0usize)) != 0usize && needs_instance_check(self, block) { instances = true }
                     // The parser stores the destructor separately, but the
                     // gaps between spans must follow source order.
                     pos := spans_list.len()
@@ -60,10 +86,10 @@ impl Unit {
                 // Budget validation needs facts for every reachable body.
                 if !selection && self.ast.child(n, 7usize) != 0usize { return false }
                 body := self.ast.child(n, 5usize)
-                if !selection {
+                if !selection && !instances {
                     generic := owner != 0usize && self.ast.child_count(self.ast.child(owner, 0usize)) != 0usize
                     if (generic || self.ast.child_count(self.ast.child(n, 1usize)) != 0usize ||
-                        self.ast.child_count(self.ast.child(n, 8usize)) != 0usize) && needs_instance_check(self, body) { return false }
+                        self.ast.child_count(self.ast.child(n, 8usize)) != 0usize) && needs_instance_check(self, body) { instances = true }
                 }
                 if body != 0usize {
                     spans_list.push(DevBody { node: n, owner: owner, start: self.ast.start(body), end: self.ast.end(body) })
@@ -80,12 +106,12 @@ impl Unit {
         } else { names.push(self.dev_name(body)) }
     }
 
-    func changes(edit self, old: view[Unit], names: edit[Vec[str.String]], initializers: edit[Vec[str.String]]) -> bool {
+    func changes(edit self, old: view[Unit], names: edit[Vec[str.String]], initializers: edit[Vec[str.String]], instances: edit[bool]) -> bool {
         if self.standard || old.standard || !self.path.equals(old.path.as_view()) { return false }
         before := Vec[DevBody].new()
         after := Vec[DevBody].new()
-        if !old.spans(old.ast.declarations(), 0usize, false, before) ||
-            !self.spans(self.ast.declarations(), 0usize, false, after) || before.len() != after.len() { return false }
+        if !old.collect_spans(old.ast.declarations(), 0usize, false, before, instances) ||
+            !self.collect_spans(self.ast.declarations(), 0usize, false, after, instances) || before.len() != after.len() { return false }
         a := 0usize
         b := 0usize
         for i in 0usize..before.len() {
@@ -114,15 +140,16 @@ impl Graph {
     func can_recheck(edit self, names: edit[Vec[str.String]], initializers: edit[Vec[str.String]]) -> bool {
         if self.prior.len() != self.files.len() { return false }
         retained := 0usize
+        instances := false
         for i in 0usize..self.files.len() {
             match self.prior.get(i) {
-                Some(old) => { if !self.files.at(i).changes(old, names, initializers) { return false } }
+                Some(old) => { if !self.files.at(i).changes(old, names, initializers, instances) { return false } }
                 None => {
                     retained = retained + 1usize
                     with f := self.files.get(i) {
                         if !f.standard {
                             list := Vec[DevBody].new()
-                            if !f.spans(f.ast.declarations(), 0usize, false, list) { return false }
+                            if !f.collect_spans(f.ast.declarations(), 0usize, false, list, instances) { return false }
                         }
                     }
                 }
@@ -130,6 +157,19 @@ impl Graph {
         }
         // Every empty slot must correspond to a tree borrowed this cycle.
         if retained != self.reused { return false }
+        if instances {
+            // Only reuse the last successful specialization check when
+            // every edit preserves types. Recheck the edited bodies for
+            // literal ranges, ownership and disjoint access as usual.
+            if initializers.len() != 0usize { return false }
+            for i in 0usize..self.files.len() {
+                match self.prior.get(i) {
+                    Some(old) => { if !numeric_edits(old.ast, self.files.get(i).ast) { return false } }
+                    None => {}
+                }
+            }
+            self.same_instances = true
+        }
         for i in 0usize..self.files.len() { self.files.at(i).partial = true }
         return true
     }

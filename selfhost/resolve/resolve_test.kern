@@ -267,12 +267,36 @@ func test_imported_slice_permissions() {
     }
 }
 
+func test_dev_numeric_instances() {
+    old := dev_unit("module app\nfunc f() { var a: [2]u8; x := 3u8; y := 44.0f64 }\n")
+    next := dev_unit("module app\nfunc f() { var a: [2]u8; x := 123u8; y := 1.0f64 }\n")
+    expect(numeric_edits(old.ast, next.ast))
+    size := dev_unit("module app\nfunc f() { var a: [3]u8; x := 3u8; y := 44.0f64 }\n")
+    suffix := dev_unit("module app\nfunc f() { var a: [2]u8; x := 3u16; y := 44.0f64 }\n")
+    kind := dev_unit("module app\nfunc f() { var a: [2]u8; x := 3u8; y := 44 }\n")
+    sign := dev_unit("module app\nfunc f() { var a: [2]u8; x := 3u8; y := -44.0f64 }\n")
+    expect(!numeric_edits(old.ast, size.ast))
+    expect(!numeric_edits(old.ast, suffix.ast))
+    expect(!numeric_edits(old.ast, kind.ast))
+    expect(!numeric_edits(old.ast, sign.ast))
+
+    g := new_graph()
+    g.prior.push(Some(dev_unit("module app\nfunc dup[T](x: view[T]) -> T { return copy(x) }\nfunc f() { x := 1u8; y := dup(x) }\n")))
+    g.files.push(dev_unit("module app\nfunc dup[T](x: view[T]) -> T { return copy(x) }\nfunc f() { x := 22u8; y := dup(x) }\n"))
+    names := Vec[str.String].new()
+    initializers := Vec[str.String].new()
+    expect(g.can_recheck(names, initializers))
+    expect(g.same_instances && g.files.get(0usize).partial)
+    expect(names.len() == 1usize && names.get(0usize).equals("app.f"))
+}
+
 func test_dev_body_edits() {
     old := dev_unit("module app\nfunc f() { print_u64(1) }\nfunc g() {}\nfunc h() {}\n")
     next := dev_unit("module app\nfunc f() { x := 42u64; print_u64(x) }\nfunc g() {}\nfunc h() { println() }\n")
     names := Vec[str.String].new()
     initializers := Vec[str.String].new()
-    expect(next.changes(old, names, initializers))
+    instances := false
+    expect(next.changes(old, names, initializers, instances))
     expect(names.len() == 2usize)
     expect(names.get(0usize).equals("app.f"))
     expect(names.get(1usize).equals("app.h"))
@@ -288,7 +312,8 @@ func test_dev_value_edits() {
     next := dev_unit("module app\nconst n: u64 = 1u64 + 2u64\nthread_local k: u64 = zero()\nfunc f() -> u64 { return n }\n")
     names := Vec[str.String].new()
     initializers := Vec[str.String].new()
-    expect(next.changes(old, names, initializers))
+    instances := false
+    expect(next.changes(old, names, initializers, instances))
     expect(names.len() == 0usize && initializers.len() == 2usize)
     expect(initializers.get(0usize).equals("app.n"))
     expect(initializers.get(1usize).equals("app.k"))
@@ -319,8 +344,9 @@ func test_dev_invalidation() {
     directive := dev_unit("module app\nfunc f() {}\n//! prop: cases=10\nfunc g() {}\n")
     names := Vec[str.String].new()
     initializers := Vec[str.String].new()
-    expect(!signature.changes(old, names, initializers))
-    expect(!directive.changes(old, names, initializers))
+    instances := false
+    expect(!signature.changes(old, names, initializers, instances))
+    expect(!directive.changes(old, names, initializers, instances))
     // The AST was exchanged for a quiet poll. Restore the old snapshot
     // before a new edit can reuse any of its bodies.
     g := new_graph()

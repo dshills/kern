@@ -766,6 +766,15 @@ constant can make two borrows in an unchanged caller overlap, even across
 modules. That edit requires a full check. Replacing one string literal
 with another keeps the selective path.
 
+Generic copies and defaults can depend on concrete types supplied by
+distant callers. In these projects the live checker can reuse the last
+successful specialization check for numeric edits within bodies. It
+compares both syntax trees and requires identical source bytes outside
+the numeric values, including signs, suffixes and array lengths. The
+edited bodies still undergo type and ownership checks. Initializer edits
+and other changes trigger full checking. The on-disk check cache lacks
+the previous syntax trees and still requires a whole-project match.
+
 A failed check preserves the last successful snapshot. The next
 check compares every file against that snapshot, so a second edit cannot
 hide an outstanding error in another function. Reverting exactly to the

@@ -317,10 +317,27 @@ After five warmups, the median of 30 requests in milliseconds was
 | Ordinary integer local | 0.62 / 0.57 | 0.79 / 0.78 |
 | Generic `copy` of a box | 0.58 / 1.16 | 0.78 / 1.72 |
 
-The second program rechecks specializations even when only an unrelated
-literal changes. These figures measure one small project. Reusing the
-previous check would require proving that the reachable type arguments
-and their copy behavior stayed the same.
+At `7278da9`, the second program rechecked specializations even when
+only an unrelated literal changed. The live checker now reuses the last
+successful specialization check for edits confined to numeric values in
+function bodies. It compares the syntax and the bytes around each number.
+Changing a suffix, an array length, an initializer or a call still requires
+a full check in this program.
+
+We repeated the experiment for five rounds, alternating which compiler ran
+first. Each cell shows the median of the five per-round medians in milliseconds.
+Timing starts after the file write and includes the request and response over
+stdio. These numbers describe one small project.
+
+| Program | macOS arm64 at `7278da9` / now | Linux x86-64 at `7278da9` / now |
+| --- | ---: | ---: |
+| Ordinary integer local | 0.55 / 0.55 | 0.79 / 0.77 |
+| Generic `copy` of a box | 1.14 / 0.57 | 1.37 / 0.79 |
+
+The [cross-module regression](../../tests/selfhost_dev_instances_test.go)
+compares each edit with a fresh compiler. It checks an out-of-range integer,
+a change from a box to a mutex, a second edit while each error is outstanding,
+and the output after repair.
 
 ## Interpreted execution
 

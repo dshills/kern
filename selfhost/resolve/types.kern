@@ -418,7 +418,7 @@ func check_into(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, e
     wasm_errors := new_diagnostics()
     // Generic defaults and deep copies depend on the substituted type. Walk
     // the same specializations as emission, including test-only callers.
-    if checking && c.check_instances && errors.len() == 0usize {
+    if checking && c.check_instances && !g.same_instances && errors.len() == 0usize {
         generate(g, idx, c, CHECK_ONLY, NoCosts, report, tests, errors, false, units, gate)
         if errors.len() != 0usize { return }
     }
