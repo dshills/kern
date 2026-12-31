@@ -852,26 +852,19 @@ func (e *emitter) function(f *ir.Func) {
 	}
 	for i, p := range f.Params {
 		pt := e.paramType(p)
-		if f.Closure && i < f.Captures {
+		captured := f.Closure && i < f.Captures
+		if captured {
 			// a captured access arrives through the environment
 			fmt.Fprintf(&fe.pstores, "  %%p%d.env = getelementptr %s, ptr %%env, i32 0, i32 %d\n  %%p%d = load %s, ptr %%p%d.env\n", i, e.envType(f), i, i, pt, i)
-			if fe.ssa.paramAddr[p] == "" {
-				if e.isZeroSize(p.Type) {
-					continue
-				}
-				fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
-			}
-			continue
 		}
+		// The access slot holds a pointer or descriptor even when the
+		// pointee has zero size (in particular, an out parameter).
 		if p.Conv == ast.ConvOut || p.Conv == ast.ConvView || p.Conv == ast.ConvEdit {
-			if pt == e.seqTy() {
+			if !captured && pt == e.seqTy() {
 				// a sequence access arrives as two scalars
 				fmt.Fprintf(&fe.pstores, "  %%p%d.a = insertvalue %s undef, ptr %%p%d.p, 0\n  %%p%d = insertvalue %s %%p%d.a, %s %%p%d.n, 1\n", i, pt, i, i, pt, i, e.word(), i)
 			}
 			if fe.ssa.paramAddr[p] == "" {
-				if e.isZeroSize(p.Type) {
-					continue
-				}
 				fmt.Fprintf(&fe.pstores, "  store %s %%p%d, ptr %s\n", pt, i, fe.local(p))
 			}
 			continue

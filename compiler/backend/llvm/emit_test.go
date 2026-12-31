@@ -965,3 +965,25 @@ func main() -> i32 {
 		}
 	}
 }
+
+func TestDebugEmptyAccessSlots(t *testing.T) {
+	const src = `module t
+struct Empty {}
+func forward(a: view[Empty], b: edit[Empty], c: out Empty) {
+    b = a
+    c = a
+}
+func main() {
+    a := Empty {}
+    b := Empty {}
+    var c: Empty
+    forward(a, b, out c)
+}
+`
+	text := emitFiles(t, map[string]string{"t.kern": src}, "debug", true)
+	for i := 0; i < 3; i++ {
+		if !strings.Contains(text, fmt.Sprintf("store ptr %%p%d, ptr %%l%d\n", i, i)) {
+			t.Errorf("missing pointer store for empty parameter %d", i)
+		}
+	}
+}
