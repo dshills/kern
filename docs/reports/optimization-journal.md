@@ -1181,3 +1181,23 @@ and disabling the SIMD rewrite as well cost 81.42. With Homebrew LLVM,
 scalar was 67.49 → 67.02 and SIMD 71.51 → 79.54, or 83.04 with the
 rewrite disabled. The M1 Pro result does not generalize. No policy change.
 A clone for a known input width remains a separate experiment.
+
+The separate clone did not transfer either. In scratch LLVM IR both
+callers had a proven 32-byte extent. A noinline clone with that constant
+substituted at entry slowed M4 Pro SIMD from 69.32 to 72.09 ms with
+Apple Clang, and 69.55 to 76.14 with Homebrew. Combining the clone with
+the disabled SIMD rewrite took 76.48 and 80.81 ms respectively. Sixteen
+rotating rounds per toolchain, two warmups, checksums verified. Clang
+used its host target for these IR experiments. Retain the current compiler
+and keep the M1 SIMD regression open.
+
+### Qualification after macOS pipe and Wasm caller-location fixes
+
+At 4ab1a0ce the Linux rebuild had identical LLVM from all stages,
+identical stage 2/3 executables and 182 passing tests with no live
+allocations. The 22 top-level Wasm test groups passed on Linux and the
+M4 Pro using Node 26.15.1 and requiring Wasm64. Linux Node 18 with
+experimental memory64 could not run the full memory API tests.
+The macOS closed-pipe tests also passed with a configured stack and a
+worker thread, including ignored, blocked, caught and suppressed signals.
+The kawk integration run matched all 562 cases and both closed-pipe tests.
