@@ -948,7 +948,11 @@ union DescriptorKind { File; TcpStream; TcpListener; UdpSocket; UnixStream; Unix
 // Received is what recv_with read: the number of bytes (0 when the peer
 // has closed its end), alone or with the descriptor that came with them.
 // It is a union so that a match takes the descriptor out of it:
-// `match s.recv_with(buf)? { Bytes(n) => { ... } WithDescriptor(n, d) => { ... } }`.
+//
+//     match s.recv_with(buf)? {
+//         Bytes(n) => consume(n)
+//         WithDescriptor(n, d) => consume_with_descriptor(n, d)
+//     }
 union Received { Bytes(usize); WithDescriptor(usize, Descriptor) }
 
 func received(n: usize, fd: i32) -> Received {

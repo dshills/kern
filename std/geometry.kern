@@ -138,9 +138,9 @@ impl Transform {
     // compose is the matrix product self * inner: inner applies first,
     // then self. To rounding,
     //     outer.compose(inner).point(p) == outer.point(inner.point(p))
-    // and the order matters: translation(t).compose(scale(s)) scales and
-    // then moves by t, while scale(s).compose(translation(t)) moves and
-    // then scales, the offset included.
+    // Transform.translation(t).compose(Transform.scale(s)) scales first,
+    // then moves by t. Transform.scale(s).compose(Transform.translation(t))
+    // moves first, so the scale applies to the offset too.
     func compose(view self, inner: Transform) -> Transform {
         return Transform {
             x_axis: self.direction(inner.x_axis),

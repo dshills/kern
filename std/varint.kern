@@ -75,8 +75,8 @@ func encode_u64(v: u64, dst: edit[]u8) -> Option[usize] {
 }
 
 // decode_u64 decodes one canonical unsigned LEB128 `u64` from the start of
-// `src`, returning `Some(Decoded { value, len })` on success. Trailing bytes
-// after the terminating byte are ignored and remain at `src[len:len(src)]`.
+// `src`. On success, `Some(d)` holds the decoded number in `d.value` and the
+// byte count in `d.len`. Trailing bytes remain at `src[d.len:len(src)]`.
 //
 // Returns `None` if `src` is empty, unterminated (reaches the end of `src`
 // while continuation bit 7 is set), overflows `u64` (more than 10 bytes or a
@@ -118,9 +118,8 @@ func encode_i64(v: i64, dst: edit[]u8) -> Option[usize] {
 }
 
 // decode_i64 decodes one canonical ZigZag + unsigned LEB128 `i64` from the
-// start of `src`, returning `Some(Decoded { value, len })` on success.
-// Trailing bytes after the terminating byte are ignored and remain at
-// `src[len:len(src)]`.
+// start of `src`. On success, `Some(d)` holds the signed number in `d.value`
+// and the byte count in `d.len`. Trailing bytes remain at `src[d.len:len(src)]`.
 //
 // Returns `None` for the same malformed inputs rejected by `decode_u64`:
 // empty, unterminated, overflowing, or non-minimal encodings.

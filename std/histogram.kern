@@ -183,8 +183,8 @@ impl Histogram {
     }
 
     // counts returns all `len(bounds) + 1` bucket frequency counts in bucket
-    // order. `counts()[0..len(bounds)]` are the bounded buckets and
-    // `counts()[overflow_index()]` is the overflow bucket.
+    // order. For a histogram h, `h.counts()[0usize:h.overflow_index()]`
+    // holds the bounded buckets. The last count is the overflow bucket.
     func counts(view self) -> view[]u64 {
         return self.counts_buf.as_view()
     }

@@ -177,8 +177,8 @@ result. Encoding and decoding leave the destination untouched on error.
 ## Reading lines across errors
 
 `io.BufReader.read_line` can consume and append part of a line before
-returning an error. If a read may need to be retried, keep an
-`io.LineBuf` and call `lines.read_line(reader, line)`. It retains the
+returning an error. If a read may need to be retried, keep a line buffer
+`buf := io.LineBuf.new()` and call `buf.read_line(reader, line)`. It retains the
 partial line internally and leaves the destination unchanged on error.
 Retry with the same reader and line buffer so a CR and LF split across
 reads still form one terminator.
@@ -375,7 +375,8 @@ returns transparent black when both alpha values are zero.
 `std/pack` reads and writes fixed-width integers. For example,
 `pack.Reader.new()` starts at byte zero and `r.u32_le(buf)` reads a
 little-endian word. A short buffer leaves the position and bytes
-unchanged and returns `Short { need, have }`.
+unchanged and returns a `pack.Short` error. Its `need` and `have` fields
+give the required and available byte counts.
 
 `std/bits` reads and writes up to 64 bits at a time, most significant
 bit first. Use `read_at` and `write_at` for bit offsets or a `Reader`
@@ -415,7 +416,7 @@ Implicitly imported in every program.
   `BoxIn`, `VecIn`, `PoolIn`, `ArenaIn`, with in-place initializers
   (`new_with`, `alloc_with`) and fallible `try_*` forms.
 - **Concurrency & synchronization**: `Shared`, `Mutex` (with `try_with`),
-  `Condvar` (with timed `wait_ns`), `Atomic`, `park`/`unpark`, and scoped
+  `Condvar` (with timed `wait_ns`), `Atomic`, `park`, `park_ns`, `unpark_one`, `unpark_all`, and scoped
   threads (`thread.spawn`, `thread.scope`).
 - **Low-level & numeric intrinsics**: raw pointers (`RawPtr[T]`), `size_of`,
   `align_of`, `needs_drop`, `zero`, `wrapping_add`/`sub`/`mul`,
@@ -459,7 +460,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/glob` | Hosted & freestanding | Wildcard matching of whole slash-separated paths, including `**`, without allocation or file access |
 | `std/graph` | Hosted & freestanding | `Sorter` for dependency order, dependency closure and cycle reporting, with reusable storage |
 | `std/hex` | Hosted & freestanding | Hexadecimal encoding and decoding into caller buffers, without allocation |
-| `std/histogram` | Hosted & freestanding | `Histogram`, exact `u64` counts over fixed `i64` buckets with inclusive upper bounds and an overflow bucket. Supports weighted recording, cumulative counts and merging. Construction and `try_clone` allocate and report failure. A count that would overflow returns `Err(CountOverflow)` and changes nothing. |
+| `std/histogram` | Hosted & freestanding | `Histogram`, exact `u64` counts over fixed `i64` buckets with inclusive upper bounds and an overflow bucket. Supports weighted recording, cumulative counts and merging. Construction and `try_clone` allocate and report failure. An overflowing operation reports `histogram.HistogramErr.CountOverflow` and changes nothing. |
 | `std/math` | Hosted & freestanding | `f64` classification, rounding, `min`, `max`, `clamp` and `lerp` |
 | `std/noise` | Hosted & freestanding | Seeded 2D value noise with smooth interpolation. |
 | `std/ppm` | Hosted & freestanding | Binary P6 pixmap headers and packed RGB images. |
