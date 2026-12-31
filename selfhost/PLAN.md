@@ -1359,9 +1359,13 @@ one additional report per compiler test.
 ### Interpreted tests and schedule replay
 
 `kern-self test --engine=interp` runs the selected tests without Clang
-or a linker. Each trial starts a fresh interpreter process, reads the
-project again and checks its sources against the discovery pass. The
-per-test timeout includes that startup work. Test hooks, ordinary property
+or a linker. The supervisor compiles the selected suite once per build
+mode. It keeps the validated IR in memory and sends it over a private
+pipe to a fresh process for each test, property input or schedule seed.
+The child reopens and parses the project, checks the ordered source
+fingerprint and build mode, then validates the IR before selecting the
+test. A source change aborts the run. The per-test timeout includes
+transfer and startup. Test hooks, ordinary property
 trials and saved cases use the same test report as native execution.
 C companions and guided `--fuzz` trials still need native execution.
 

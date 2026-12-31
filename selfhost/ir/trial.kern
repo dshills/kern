@@ -1,0 +1,202 @@
+// Private, single-invocation wire format between the suite and its own
+// child processes. Only encode what the interpreter and validator consume.
+// Source tables are rebuilt from the child's checked source inventory.
+module ir
+import "std/str"
+
+struct TrialWriter nocopy { data: Vec[u8] }
+struct TrialReader nocopy { data: Vec[u8]; pos: usize; failed: bool }
+
+impl TrialWriter {
+    // Most operands are small indices. Keep full-width literals exact.
+    func word(edit self, value: usize) {
+        n := value
+        while n >= 128usize {
+            self.data.push(u8(n & 127usize) | 128u8)
+            n = n >> 7u32
+        }
+        self.data.push(u8(n))
+    }
+
+    func flag(edit self, value: bool) {
+        if value { self.data.push(1u8) } else { self.data.push(0u8) }
+    }
+
+    func text(edit self, value: view[]u8) {
+        self.word(len(value))
+        self.data.extend(value)
+    }
+
+    func words(edit self, items: view[]usize) {
+        self.word(len(items))
+        for n in items { self.word(n) }
+    }
+
+    func strings(edit self, items: view[]str.String) {
+        self.word(len(items))
+        for item in items { self.text(item.as_view()) }
+    }
+
+    func slots(edit self, items: view[]Slot) {
+        self.word(len(items))
+        for s in items {
+            self.word(s.decl); self.word(s.ty); self.flag(s.Borrowed); self.flag(s.Output)
+        }
+    }
+
+    func steps(edit self, items: view[]Step) {
+        self.word(len(items))
+        for s in items {
+            self.word(s.op); self.word(s.ty); self.word(s.x); self.word(s.y); self.word(s.z)
+            self.word(usize(s.magnitude)); self.flag(s.negative); self.flag(s.internal)
+            self.word(s.at.Start); self.word(s.at.End); self.word(s.origin)
+        }
+    }
+
+    func layout(edit self, l: view[Layout]) {
+        self.word(l.Kind); self.text(l.Name.as_view()); self.word(l.Count); self.flag(l.Owned)
+        self.flag(l.Packed); self.flag(l.ResultType); self.word(l.Destructor)
+        self.word(l.Result); self.flag(l.ReturnsAddress); self.slots(l.Params.as_view())
+        self.words(l.Fields.as_view()); self.words(l.Starts.as_view())
+        self.word(l.ABI.Size); self.word(l.ABI.Alignment); self.words(l.Offsets.as_view())
+    }
+
+    func function(edit self, f: view[Function]) {
+        self.text(f.name.as_view()); self.word(f.File); self.word(f.Result); self.word(f.params)
+        self.text(f.CName.as_view()); self.flag(f.Imported); self.flag(f.Omitted); self.flag(f.Root)
+        self.word(f.Declaration.Start); self.word(f.Declaration.End); self.flag(f.TestWrapper)
+        self.flag(f.ReturnsAddress); self.word(f.ClosureType); self.flag(f.outputs_lowered)
+        self.slots(f.Slots.as_view()); self.steps(f.code.as_view())
+        self.words(f.labels.as_view()); self.words(f.Args.as_view()); self.strings(f.Strings.as_view())
+    }
+}
+
+impl TrialReader {
+    func word(edit self) -> usize {
+        n := 0usize
+        shift := 0u32
+        while self.pos < self.data.len() {
+            b := self.data.as_view()[self.pos]
+            self.pos = self.pos + 1usize
+            if shift == 63u32 && b > 1u8 { break }
+            n = n | (usize(b & 127u8) << shift)
+            if b < 128u8 { return n }
+            shift = shift + 7u32
+        }
+        self.failed = true
+        return 0usize
+    }
+
+    // Never allocate or iterate over a declared count without room for
+    // at least the fixed part of each item in the remaining input.
+    func count(edit self, minimum: usize) -> usize {
+        n := self.word()
+        if self.failed || n > (self.data.len() - self.pos) / minimum {
+            self.failed = true
+            return 0usize
+        }
+        return n
+    }
+
+    func flag(edit self) -> bool {
+        n := self.word()
+        if n > 1usize { self.failed = true }
+        return n == 1usize
+    }
+
+    func text(edit self) -> str.String {
+        size := self.count(1usize)
+        start := self.pos
+        self.pos = start + size
+        return str.String.from(self.data.as_view()[start:self.pos])
+    }
+
+    func words(edit self, dst: edit[Vec[usize]]) {
+        n := self.count(1usize)
+        for i in 0usize..n { dst.push(self.word()) }
+    }
+
+    func strings(edit self, dst: edit[Vec[str.String]]) {
+        n := self.count(1usize)
+        for i in 0usize..n { dst.push(self.text()) }
+    }
+
+    func slots(edit self, dst: edit[Vec[Slot]]) {
+        n := self.count(4usize)
+        for i in 0usize..n {
+            s := zero[Slot]()
+            s.decl = self.word(); s.ty = self.word(); s.Borrowed = self.flag(); s.Output = self.flag()
+            dst.push(s)
+        }
+    }
+
+    func steps(edit self, dst: edit[Vec[Step]]) {
+        n := self.count(11usize)
+        dst.reserve(n)
+        for i in 0usize..n {
+            s := zero[Step]()
+            s.op = self.word(); s.ty = self.word(); s.x = self.word(); s.y = self.word(); s.z = self.word()
+            s.magnitude = u64(self.word()); s.negative = self.flag(); s.internal = self.flag()
+            s.at.Start = self.word(); s.at.End = self.word(); s.origin = self.word()
+            dst.push(s)
+        }
+    }
+
+    func layout(edit self) -> Layout {
+        kind := self.word()
+        name := self.text()
+        count := self.word()
+        l := NewLayout(kind, name.as_view(), count, self.flag())
+        l.Packed = self.flag(); l.ResultType = self.flag(); l.Destructor = self.word()
+        l.Result = self.word(); l.ReturnsAddress = self.flag(); self.slots(l.Params)
+        self.words(l.Fields); self.words(l.Starts)
+        l.ABI.Size = self.word(); l.ABI.Alignment = self.word(); self.words(l.Offsets)
+        return l
+    }
+
+    func function(edit self) -> Function {
+        name := self.text()
+        file := self.word()
+        result := self.word()
+        f := NewFunction(name, file, result, self.word())
+        f.CName = self.text(); f.Imported = self.flag(); f.Omitted = self.flag(); f.Root = self.flag()
+        f.Declaration.Start = self.word(); f.Declaration.End = self.word(); f.TestWrapper = self.flag()
+        f.ReturnsAddress = self.flag(); f.ClosureType = self.word(); f.outputs_lowered = self.flag()
+        self.slots(f.Slots); self.steps(f.code)
+        self.words(f.labels); self.words(f.Args); self.strings(f.Strings)
+        return f
+    }
+}
+
+impl Program {
+    func trial_image(view self, tag: u64, release: bool) -> Vec[u8] {
+        w := TrialWriter { data: Vec[u8].new() }
+        w.text("KTR1"); w.word(usize(tag)); w.flag(release); w.word(self.Entry)
+        w.steps(self.Data.Values.as_view()); w.words(self.Data.Children.as_view()); w.strings(self.Data.Strings.as_view())
+        w.word(self.Tables.len())
+        for t in self.Tables.as_view() { w.word(t.Ty); w.word(t.Root); w.flag(t.ThreadLocal) }
+        w.word(self.Layouts.len())
+        for l in self.Layouts.as_view() { w.layout(l) }
+        w.word(self.Funcs.len())
+        for f in self.Funcs.as_view() { w.function(f) }
+        return take(w.data)
+    }
+
+    func read_trial(edit self, data: own Vec[u8], tag: u64, release: bool) -> bool {
+        r := TrialReader { data: data, pos: 0usize, failed: false }
+        if !r.text().equals("KTR1") || u64(r.word()) != tag || r.flag() != release { return false }
+        self.Entry = r.word()
+        r.steps(self.Data.Values); r.words(self.Data.Children); r.strings(self.Data.Strings)
+        tables := r.count(3usize)
+        for i in 0usize..tables {
+            t := zero[Table]()
+            t.Ty = r.word(); t.Root = r.word(); t.ThreadLocal = r.flag()
+            self.Tables.push(t)
+        }
+        layouts := r.count(15usize)
+        for i in 0usize..layouts { self.Layouts.push(r.layout()) }
+        functions := r.count(19usize)
+        for i in 0usize..functions { self.Funcs.push(r.function()) }
+        return !r.failed && r.pos == r.data.len() && self.valid()
+    }
+}

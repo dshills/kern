@@ -174,6 +174,27 @@ func test_timed() {
 	if got.Tests[0].Runs[0].Stdout != "7" || got.Tests[0].DetSched.Passed != 2 {
 		t.Fatal(got)
 	}
+	// The private program can exceed the pipe buffer. The guest must
+	// see the original EOF, even after a large transfer in both modes.
+	write("app_test.kern", `module m
+import "std/io"
+func test_stdin() {
+    match io.read_stdin() {
+        Ok(data) => expect(data.len() == 0usize)
+        Err(e) => trap()
+    }
+    print_str("`+strings.Repeat("x", 131072)+`")
+}
+`)
+	run(0, &got, "test", "--det-runs=2", "app_test.kern")
+	if got.Tests[0].DetSched.Passed != 2 || len(got.Tests[0].Runs) != 2 {
+		t.Fatal("large trial did not finish in both modes")
+	}
+	for _, r := range got.Tests[0].Runs {
+		if len(r.Stdout) != 65536 || r.Stdout != strings.Repeat("x", 65536) {
+			t.Fatalf("large trial output length %d", len(r.Stdout))
+		}
+	}
 	// A runnable thread that never finishes must time out, not deadlock.
 	write("app_test.kern", `module m
 func test_spin() { while true { yield_now() } }

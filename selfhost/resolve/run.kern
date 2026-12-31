@@ -155,8 +155,7 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     match cfg.trial {
         Some(i) => {
             if !cfg.interp_tests || cfg.opt == 0usize { return Ok(2i32) }
-            selected := Vec[TestSpec].new()
-            return compile(cfg, root.as_view(), entries, cfg.opt == RELEASE_BUILD, selected)
+            return run_trial(cfg, root.as_view(), entries, i)
         }
         None => {}
     }
@@ -257,8 +256,9 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
             } else { check_with_units(g, idx, cfg.show, emit, report, tests, cfg.filter, errors, cached, units) }
         }
     }
+    tag := 0u64
     if cfg.interp_tests && errors.len() == 0usize {
-        tag := trial_sources(g)
+        tag = trial_sources(g)
         match cfg.trial_tag {
             None => cfg.trial_tag = Some(tag)
             Some(want) => {
@@ -279,19 +279,12 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     }
     if cfg.check { return Ok(0i32) }
     if cfg.interp_tests {
-        match cfg.trial {
-            None => {
-                check := executable.vm_check()
-                if check.Kind == ir.VmUnsupported { return vm_unsupported(cfg, check) }
-                return Ok(0i32)
-            }
-            Some(i) => {
-                if !executable.select_test(i) { return Ok(3i32) }
-                ready := trial_ready()
-                io.write_stderr(ready.as_view())?
-                return run_interpreted(cfg, executable)
-            }
+        check := executable.vm_check()
+        if check.Kind == ir.VmUnsupported { return vm_unsupported(cfg, check) }
+        if release { cfg.release_trial = executable.trial_image(tag, true) } else {
+            cfg.debug_trial = executable.trial_image(tag, false)
         }
+        return Ok(0i32)
     }
     if emit == INTERPRET { return run_interpreted(cfg, executable) }
     if inspection(emit) { return report_analysis(cfg, report.as_view()) }

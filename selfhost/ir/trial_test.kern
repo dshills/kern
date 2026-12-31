@@ -1,0 +1,56 @@
+module ir
+import "std/str"
+
+func trial_destination() -> Program {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    return p
+}
+
+func test_interpreter_trial_image() {
+    p := trial_destination()
+    at := zero[Span]()
+    fn := NewFunction(str.String.from("demo.test_max"), 0usize, Void, 0usize)
+    block := fn.label()
+    fn.start(block, at)
+    value := fn.literal(U64, 18446744073709551615u64, false, at)
+    fn.effect(Print, value, 0usize, 0usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(fn)
+    driver := NewFunction(str.String.from("test.runner"), 0usize, Void, 0usize)
+    first := driver.label()
+    driver.start(first, at)
+    driver.Strings.push(str.String.from("demo.test_max"))
+    driver.effect(RunTest, 0usize, NormalReturn, 0usize, at)
+    driver.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(driver)
+    p.Entry = 1usize
+    expect(p.valid())
+    image := p.trial_image(123u64, true)
+    decoded := trial_destination()
+    expect(decoded.read_trial(copy(image), 123u64, true))
+    expect(str.equal(decoded.trial_image(123u64, true).as_view(), image.as_view()))
+    expect(!decoded.select_test(1usize))
+    expect(decoded.select_test(0usize))
+    expect(decoded.Funcs.get(decoded.Entry).code.as_view()[value].magnitude == 18446744073709551615u64)
+    wrong := trial_destination()
+    expect(!wrong.read_trial(copy(image), 123u64, false))
+    expect(!wrong.read_trial(copy(image), 124u64, true))
+    for end in 0usize..image.len() {
+        prefix := Vec[u8].new()
+        prefix.extend(image.as_view()[0usize:end])
+        partial := trial_destination()
+        expect(!partial.read_trial(prefix, 123u64, true))
+    }
+    image.push(0u8)
+    trailing := trial_destination()
+    expect(!trailing.read_trial(image, 123u64, true))
+    // Even a well-formed stream must pass IR validation before selection.
+    p.Entry = 2usize
+    invalid := trial_destination()
+    expect(!invalid.read_trial(p.trial_image(123u64, true), 123u64, true))
+    bytes := Vec[u8].new()
+    bytes.resize(10usize, 255u8)
+    r := TrialReader { data: bytes, pos: 0usize, failed: false }
+    expect(r.word() == 0usize && r.failed)
+}

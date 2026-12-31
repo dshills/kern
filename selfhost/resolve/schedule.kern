@@ -1,4 +1,5 @@
 module resolve
+import "ir"
 import "std/io"
 import "std/str"
 import "std/process"
@@ -101,6 +102,36 @@ func trial_sources(g: view[Graph]) -> u64 {
 
 func trial_ready() -> str.String { return str.String.from("kern-test-ready\n") }
 
+func run_trial(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], ordinal: usize) -> Result[i32, io.IoErr] {
+    // Drain the private pipe before starting the guest. Its stdin
+    // sees EOF, just as it did with an empty supervisor input.
+    data := io.read_stdin()?
+    graph := new_graph()
+    graph.release = cfg.opt == RELEASE_BUILD
+    graph.supervised = true
+    errors := new_diagnostics()
+    load(graph, root, cfg.std.as_view(), entries, true, errors)
+    if errors.len() != 0usize || graph.files.len() < 2usize { return Ok(3i32) }
+    tag := trial_sources(graph)
+    // The implicit prelude follows all explicit source files.
+    program := ir.New()
+    for j in 1usize..graph.files.len() {
+        with f := graph.files.get(j) { program.Files.push(ir.Source(f.path.as_view(), f.ast.source())) }
+    }
+    with core := graph.files.get(0usize) { program.Files.push(ir.Source(core.path.as_view(), core.ast.source())) }
+    if !program.read_trial(data, tag, graph.release) || !program.select_test(ordinal) { return Ok(3i32) }
+    ready := trial_ready()
+    io.write_stderr(ready.as_view())?
+    return run_interpreted(cfg, program)
+}
+
+impl Driver {
+    func trial_input(view self, release: bool) -> view[]u8 {
+        if release { return self.release_trial.as_view() }
+        return self.debug_trial.as_view()
+    }
+}
+
 // Run each test in its own interpreter process. Reuse the original flags,
 // project root and filter so discovery ordinals refer to the same wrappers.
 // A trap, exit, blocked syscall or change to signal dispositions belongs
@@ -113,8 +144,6 @@ func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Opti
     if cfg.auto_tests { cmd.arg("--engine=interp") }
     index := str.String.from("--kern-trial=")
     index.push_u64(u64(ordinal))
-    index.push(44u8)
-    match cfg.trial_tag { Some(tag) => index.push_u64(tag); None => return Err(io.err_of(5i32)) }
     cmd.arg(index.as_view())
     if release { cmd.arg("--opt=release") } else { cmd.arg("--opt=debug") }
     match seed {
@@ -127,7 +156,7 @@ func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Opti
     }
     if property { cmd.env_set("KERN_PROP_TAPE", tape) }
     started := time.now()
-    output := cmd.output_timeout("", time.seconds(cfg.timeout))?
+    output := cmd.output_timeout(cfg.trial_input(release), time.seconds(cfg.timeout))?
     data := Vec[u8].new()
     data.resize(5usize, 0u8)
     stderr := Vec[u8].new()

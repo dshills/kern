@@ -95,6 +95,14 @@ orders and an atomic counter trace. They check each test's status,
 stdout, trap location, first failing seed and deadlock classification
 in debug and release. A separate case verifies that a timed condition
 wait reacquires its lock without sleeping for the requested duration.
+
+Interpreted trials reuse the supervisor's compiled program. The
+[IR round-trip test](../../selfhost/ir/trial_test.kern) checks the full
+width of integer literals and rejects each truncated prefix of a sample
+program, trailing data, an invalid entry point and mismatched source
+and build tags. The suite sends a program with a 128 KiB literal through
+the pipe and checks that guest stdin starts at EOF in both modes. A trial
+that changes the test source must stop the next seed before it runs.
 See [schedule replay](../../selfhost/PLAN.md#interpreted-tests-and-schedule-replay)
 for the limits of reproducibility.
 
