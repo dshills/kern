@@ -1,0 +1,116 @@
+//! phase: 6
+//! expect: output stats_meter
+//! env: freestanding
+// Two sensors read in pairs on bare metal, summarized by std/stats in fixed
+// space. Both sit on offsets so large that one step of the signal is one or
+// two units in the last place (0.5 at 2^51, 1 at 2^52), and most updates of a
+// running mean are under half a unit. A mean that dropped them would stall
+// and spoil every result below. Nothing here allocates.
+module fs
+import "std/stats"
+
+const X0: f64 = 2251799813685248.0f64   // 2^51
+const Y0: f64 = -4503599627370496.0f64  // -2^52
+const TOL: f64 = 0.000000001f64
+
+struct Meter {
+    x: stats.Summary
+    y: stats.Summary
+    xy: stats.Covariance
+}
+
+impl Meter {
+    budget { allocations 0 }
+    func new() -> Meter {
+        return Meter { x: stats.Summary.new(), y: stats.Summary.new(), xy: stats.Covariance.new() }
+    }
+
+    // feed takes n pairs at one level: x rises by level, y falls by twice it.
+    budget { allocations 0 }
+    func feed(edit self, n: u64, level: f64) {
+        for i in 0u64..n {
+            x := X0 + level
+            y := Y0 - 2.0f64 * level
+            self.x.push(x)
+            self.y.push(y)
+            self.xy.push(x, y)
+        }
+    }
+
+    budget { allocations 0 }
+    func merge(edit self, other: Meter) {
+        self.x.merge(other.x)
+        self.y.merge(other.y)
+        self.xy.merge(other.xy)
+    }
+}
+
+// check is false for None, NaN and infinities.
+budget { allocations 0 }
+func check(name: view[]u8, got: Option[f64], want: f64, tol: f64) {
+    print_str(name)
+    match got {
+        Some(v) => {
+            off := v - want
+            if off <= tol && off >= -tol { print_str(" ok") } else { print_str(" FAIL") }
+        }
+        None => print_str(" none")
+    }
+}
+
+// show compares a meter with the known sum of squared x deviations. As
+// y = Y0 - 2 (x - X0), that of y is 4 times it and the co-moment -2 times it.
+// The means are given as steps above the offsets, within mean_tol.
+budget { allocations 0 }
+func show(name: view[]u8, m: view[Meter], step: f64, mean_tol: f64, m2: f64) {
+    n := f64(m.xy.count())
+    print_str(name)
+    print_str(": pairs ")
+    print_u64(m.xy.count())
+    if m.x.count() != m.xy.count() || m.y.count() != m.xy.count() { print_str(" MISCOUNT") }
+    check(", mean", m.x.mean(), X0 + step, mean_tol)
+    check("", m.y.mean(), Y0 - 2.0f64 * step, 2.0f64 * mean_tol)
+    check(", range", m.x.min(), X0, 0.0f64)
+    check("", m.x.max(), X0 + 1.0f64, 0.0f64)
+    check("", m.y.min(), Y0 - 2.0f64, 0.0f64)
+    check("", m.y.max(), Y0, 0.0f64)
+    check(", variance", m.x.population_variance(), m2 / n, TOL)
+    check("", m.y.sample_variance(), 4.0f64 * m2 / (n - 1.0f64), TOL)
+    check(", covariance", m.xy.population_covariance(), -2.0f64 * m2 / n, TOL)
+    check("", m.xy.sample_covariance(), -2.0f64 * m2 / (n - 1.0f64), TOL)
+    println()
+}
+
+budget { allocations 0 }
+func main() -> i32 {
+    // With a pairs at 0 and b at 1 the mean is b / (a + b) and the squared
+    // deviations sum to a * b / (a + b).
+    var short: Meter = Meter.new()
+    short.feed(24u64, 0.0f64)
+    short.feed(40u64, 1.0f64)
+    // 0.625 lies between two f64 values, so the mean may be either one.
+    show("short", short, 0.5f64, 0.5f64, 15.0f64)
+
+    var long: Meter = Meter.new()
+    long.feed(104u64, 0.0f64)
+    long.feed(88u64, 1.0f64)
+    show("long", long, 0.5f64, 0.5f64, 9152.0f64 / 192.0f64)
+
+    // Together 128 pairs at each level: the means are exact.
+    var forward: Meter = short
+    forward.merge(long)
+    show("short + long", forward, 0.5f64, 0.0f64, 64.0f64)
+    var backward: Meter = long
+    backward.merge(short)
+    show("long + short", backward, 0.5f64, 0.0f64, 64.0f64)
+
+    // One stream of the same pairs agrees, and the batches are unchanged.
+    var stream: Meter = Meter.new()
+    stream.feed(24u64, 0.0f64)
+    stream.feed(40u64, 1.0f64)
+    stream.feed(104u64, 0.0f64)
+    stream.feed(88u64, 1.0f64)
+    show("one stream", stream, 0.5f64, 0.0f64, 64.0f64)
+    show("short again", short, 0.5f64, 0.5f64, 15.0f64)
+    return 0i32
+}

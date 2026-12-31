@@ -1,0 +1,7 @@
+short: pairs 64, mean ok ok, range ok ok ok ok, variance ok ok, covariance ok ok
+long: pairs 192, mean ok ok, range ok ok ok ok, variance ok ok, covariance ok ok
+short + long: pairs 256, mean ok ok, range ok ok ok ok, variance ok ok, covariance ok ok
+long + short: pairs 256, mean ok ok, range ok ok ok ok, variance ok ok, covariance ok ok
+one stream: pairs 256, mean ok ok, range ok ok ok ok, variance ok ok, covariance ok ok
+short again: pairs 64, mean ok ok, range ok ok ok ok, variance ok ok, covariance ok ok
+{"halt":{"code":0}}
