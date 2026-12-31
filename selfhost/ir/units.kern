@@ -291,7 +291,11 @@ impl Program {
         share := Vec[usize].new()
         if options.Optimized {
             for fn in self.Funcs.as_view() {
-                if !fn.Omitted && fn.share_body() { share.push(fn.code.len()) } else { share.push(0usize) }
+                // Unroll a loop once in its owner. Importing the body
+                // repeats that work even when LLVM keeps the call.
+                if !fn.Omitted && fn.share_body() && fn.unroll_latch(self.Layouts, options) == 0usize {
+                    share.push(fn.code.len())
+                } else { share.push(0usize) }
             }
         }
         self.balance_units(part, share.as_view())

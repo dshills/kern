@@ -1,0 +1,62 @@
+// Small fixed-array reductions can expose independent loads and arithmetic
+// across iterations. After inlining their helper calls LLVM often considers
+// the body too large to unroll. Keep the hint on the original back edge.
+// LLVM still owns the transformation and all checks remain in the IR.
+module ir
+
+impl Function {
+    // Recognize the four blocks emitted for a straight-line for loop.
+    // Zero is the entry label, never a back edge.
+    func unroll_latch(view self, layouts: view[Vec[Layout]], options: HostedCode) -> usize {
+        if !options.Optimized || options.DebugInfo || options.Profile || options.Freestanding || options.Wasm ||
+            self.edge_base != 0usize || self.labels.len() != 4usize || self.code.len() > 64usize ||
+            self.Result < S32 || self.Result >= Float { return 0usize }
+
+        with code := self.code.as_view() {
+            head := self.labels.as_view()[1usize]
+            body := self.labels.as_view()[2usize]
+            done := self.labels.as_view()[3usize]
+            if head < 3usize || body != head + 4usize || done <= body + 4usize { return 0usize }
+            enter := code[head - 1usize]
+            load := code[head + 1usize]
+            test := code[head + 2usize]
+            branch := code[head + 3usize]
+            back := code[done - 1usize]
+            if enter.op != Jump || enter.x != 1usize || load.op != Load || test.op != Lt || test.x != head + 1usize ||
+                branch.op != Branch || branch.x != head + 2usize || branch.y != 2usize || branch.z != 3usize ||
+                back.op != Jump || back.x != 1usize { return 0usize }
+
+            init := code[head - 2usize]
+            if init.op != Store || init.x != load.x { return 0usize }
+            start := code[init.y]
+            end := code[test.y]
+            if start.op != Literal || start.magnitude != 0u64 || end.op != Literal || end.negative ||
+                end.magnitude < 8u64 || end.magnitude > 32u64 || end.magnitude % 4u64 != 0u64 { return 0usize }
+            one := code[body + 1usize]
+            add := code[body + 2usize]
+            next := code[body + 3usize]
+            if one.op != Literal || one.negative || one.magnitude != 1u64 || add.op != Add ||
+                add.x != test.x || add.y != body + 1usize || next.op != Store ||
+                next.x != load.x || next.y != body + 2usize { return 0usize }
+
+            // Iterating an array uses the counter directly. A range
+            // first copies it into the user-visible iteration variable.
+            binding := code[body + 4usize]
+            indexed := false
+            calls := 0usize
+            for i in body + 4usize..(done - 1usize) {
+                s := code[i]
+                if s.op == Call { calls = calls + 1usize }
+                if s.op != IndexPtr { continue }
+                with array := layouts.get(code[s.x].ty - Aggregate) {
+                    if array.Kind != Fixed || u64(array.Count) < end.magnitude { continue }
+                }
+                index := code[s.y]
+                if s.y == test.x || (binding.op == Store && binding.y == test.x &&
+                    index.op == Load && index.x == binding.x) { indexed = true }
+            }
+            if !indexed || calls < 2usize || calls > 3usize { return 0usize }
+            return done - 1usize
+        }
+    }
+}
