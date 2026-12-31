@@ -966,3 +966,45 @@ objects reused. With LLVM and LLD helpers (28/32 reused), 20 pairs gave
 JIT run gave 44.18 → 40.20 and 44.98 → 41.40 ms (13 and 12 wins in 20).
 Both hosts passed the 175 compiler tests and focused dev object, cache,
 worker and backtrace checks. Mac JIT tests passed.
+
+### Split units and worker recheck · 2026-12-31
+
+M1 Pro, 20 alternating pairs after two warmups. Holding f22d5d3 fixed,
+the updated LLVM worker reduced four-test JIT edit time from 7.96 to
+7.51 ms (20 wins), rerun 4.40 → 4.39. krg failure/repair went from
+31.43/30.63 to 30.40/29.96 ms, rerun 10.02 → 10.15. With that worker
+fixed, f22d5d3 → 3af3781 gave 30.79/30.88 → 29.97/29.48 ms (16 wins
+each), rerun 9.70 → 9.72. All 200 normalized replies agreed.
+
+Linux 3af3781, seven rounds after warmup with LLVM and LLD workers.
+krg release median 213.73 ms, dev failure/repair 22.59/22.67 ms
+(28/32 objects reused). Compiler check/debug/release 100/473/2239 ms.
+The generated project still took 128/358 ms debug/release, versus Go
+215/409. Rebuild produced identical stage IR and identical stage 2/3
+executables. All 175 compiler tests passed.
+
+### Space Linux x86-64 mutex probes · 2026-12-31
+
+Keep one acquisition retry. After seeing a held lock without waiters,
+pause in batches of 160, up to four batches while state remains 1.
+Skip further delay on observing contention. Parked waiters still acquire
+as state 2 to preserve the wake chain. No change on ARM.
+
+Linux self-hosted release binaries, one warmup and 40 alternating
+pairs per workload. Checksums matched throughout. Medians in ms except
+the final column, which is the median of per-run p99s in ns.
+
+| Workload | Elapsed | Process CPU | p99 |
+| --- | ---: | ---: | ---: |
+| Thread pool | 15.621 → 14.565 | 61.23 → 58.34 | 2245 → 2190 |
+| Locked map | 47.122 → 45.469 | 186.73 → 181.22 | 2100 → 2100 |
+
+Both won every pair. In a separate million-increment experiment
+(9 pairs), one worker was flat and 32 workers went 25.86 → 15.83 ms.
+These results are specific to the Ryzen host. Longer critical sections
+and other x86 CPUs may pay more for extra pauses. Rejected a fixed
+320-pause delay (pool p99 2180 → 4120 ns), an extra initial load and
+inlining both fast paths in LLVM (pool 15.56 → 15.86 ms, map 47.11 →
+51.93 ms). Unlock-only helped the map but hurt the pool. Hosted tests
+passed locally and on Linux, including 12 Linux handoff repetitions
+and eight checked mutex fixture executions.

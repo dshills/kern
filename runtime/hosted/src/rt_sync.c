@@ -74,9 +74,9 @@ void kern_test_shared_seed_count(kern_shared *s, int64_t n) { atomic_store(&s->c
 // compare-and-swap attempts, which cost lock_protected_map about 15% of
 // its throughput, and every layout that moved the owner to another line
 // cost thread_pool as much, since each hand-off then migrated one more
-// line between cores (docs/reports/perf-gaps.md). Polling the lock before
-// parking also hurt the pool. The bounded retry below uses processor
-// hints without polling. It never delays a thread returning from a park.
+// line between cores (docs/reports/perf-gaps.md). Tight polling before
+// parking also hurt the pool. Space probes with processor hints and
+// never delay a thread returning from a park.
 //
 // Parking is os_sync_wait_on_address on macOS and a futex on Linux. Both
 // compare the 32-bit value and sleep only while it is unchanged, so a
@@ -148,7 +148,14 @@ void kern_mutex_try_new(int64_t size, void *src, void (*glue)(void *), char *out
 static inline int kern_mutex_retry(kern_mutex *mx, uint32_t observed) {
     if (observed != 1) return 0;
 #if defined(__linux__) && defined(__x86_64__)
-    for (unsigned i = 0; i < 160; ++i) __builtin_ia32_pause();
+    // Give short holders a chance to finish, but join the parking
+    // protocol as soon as another waiter has marked the lock contended.
+    for (unsigned rounds = 4; rounds; --rounds) {
+        for (unsigned i = 0; i < 160; ++i) __builtin_ia32_pause();
+        uint32_t state = atomic_load_explicit(&mx->state, memory_order_relaxed);
+        if (state == 0) break;
+        if (state != 1 || rounds == 1) return 0;
+    }
 #elif defined(__APPLE__) && defined(__aarch64__)
     for (unsigned i = 0; i < 2048; ++i) __builtin_arm_yield();
 #else

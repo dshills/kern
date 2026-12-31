@@ -7,6 +7,8 @@ On these workloads a short delay saved enough trips into the kernel to
 reduce total CPU time and increase throughput. The map paid for some
 of that improvement in tail latency.
 
+On 31 December the [Linux x86-64 retry policy changed](optimization-journal.md#space-linux-x86-64-mutex-probes--2026-12-31). The measurements below describe the original single delay.
+
 ## Release results
 
 Mean throughput in millions of operations per second. Speedups are paired
