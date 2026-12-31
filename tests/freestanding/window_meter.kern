@@ -1,0 +1,139 @@
+//! phase: 6
+//! expect: output window_meter
+//! env: freestanding
+// A microphone gate on bare metal: the level is the RMS of the newest 8
+// samples, kept by std/window.Rms over a buffer main owns. The gate opens at
+// a level of 1000 and closes below 500, so it holds in between, and it
+// decides nothing until the window is full. The blocks are no multiple of 8,
+// so the window goes round its buffer in the middle of them. Nothing here
+// allocates.
+module fs
+import "std/window"
+
+const OPEN_AT: f64 = 1000.0f64
+const CLOSE_BELOW: f64 = 500.0f64
+
+struct Meter nocopy {
+    level: window.Rms
+    open: bool
+    seen: u64  // samples since the last reset
+}
+
+impl Meter {
+    // push takes one sample and reports whether the gate moved.
+    budget { allocations 0 }
+    func push(edit self, buffer: edit[]i16, x: i16) -> Result[bool, window.WrongSize] {
+        self.level.push(buffer, x)?
+        self.seen = self.seen + 1u64
+        if !self.level.is_full() { return Ok(false) }
+        match self.level.rms() {
+            Some(r) => {
+                was := self.open
+                if was { self.open = r >= CLOSE_BELOW } else { self.open = r >= OPEN_AT }
+                return Ok(self.open != was)
+            }
+            None => return Ok(false)
+        }
+    }
+
+    budget { allocations 0 }
+    func reset(edit self) {
+        self.level.clear()
+        self.open = false
+        self.seen = 0u64
+    }
+}
+
+// show prints the state, with the level rounded down.
+budget { allocations 0 }
+func show(m: view[Meter]) {
+    if m.open { print_str("open") } else { print_str("shut") }
+    print_str(" after ")
+    print_u64(m.seen)
+    print_str(", held ")
+    print_u64(u64(m.level.count()))
+    print_str(", squares ")
+    print_u64(m.level.sum_squares())
+    print_str(", level ")
+    match m.level.rms() {
+        Some(r) => print_u64(u64(r))
+        None => print_str("none")
+    }
+    println()
+}
+
+// feed processes one block and prints each move of the gate, then the state
+// at the end of the block. A buffer of the wrong size ends the block.
+budget { allocations 0 }
+func feed(m: edit[Meter], buffer: edit[]i16, name: view[]u8, block: view[]i16) {
+    print_str(name)
+    println()
+    for x in block {
+        match m.push(buffer, x) {
+            Ok(moved) => { if moved { print_str("  * "); show(m) } }
+            Err(e) => {
+                print_str("  refused: want ")
+                print_u64(u64(e.want))
+                print_str(" have ")
+                print_u64(u64(e.have))
+                println()
+                break
+            }
+        }
+    }
+    print_str("  ")
+    show(m)
+}
+
+budget { allocations 0 }
+func run(m: edit[Meter], buffer: edit[]i16) {
+    show(m)
+    // A click before the window is full does not open the gate, and by the
+    // time the window is full it averages below the threshold.
+    click := [2000i16, 0i16, 0i16, 0i16, 0i16]
+    feed(m, buffer, "click", click)
+    hiss := [30i16, -30i16, 30i16, -30i16, 30i16, -30i16, 30i16]
+    feed(m, buffer, "hiss", hiss)
+    // The gate opens only when all 8 are at 1000: the level is then exact.
+    tone := [1000i16, -1000i16, 1000i16, -1000i16, 1000i16, -1000i16, 1000i16, -1000i16, 1000i16]
+    feed(m, buffer, "tone", tone)
+    // Between the thresholds the gate holds, and shuts as the tone leaves.
+    fade := [600i16, -600i16, 600i16, -600i16, 600i16, -600i16, 600i16, -600i16, 600i16, -600i16, 600i16]
+    feed(m, buffer, "fade", fade)
+    silence := [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+    feed(m, buffer, "silence", silence)
+    // The loudest signal there is; it stops with the window part way round.
+    clipping := [-32768i16, -32768i16, -32768i16, -32768i16, -32768i16, -32768i16, -32768i16, -32768i16, -32768i16, -32768i16, -32768i16]
+    feed(m, buffer, "clipping", clipping)
+
+    // Reset leaves the loud samples in the buffer. They must neither count
+    // nor be taken away when new samples overwrite them.
+    m.reset()
+    print_str("reset")
+    println()
+    show(m)
+    hiss2 := [30i16, -30i16, 30i16, -30i16, 30i16, -30i16, 30i16, -30i16, 30i16, -30i16, 30i16]
+    feed(m, buffer, "hiss", hiss2)
+    voice := [3000i16, -3000i16, 3000i16]
+    feed(m, buffer, "voice", voice)
+
+    // Part of the buffer is refused, and the meter carries on unharmed.
+    short := [9000i16, 9000i16]
+    feed(m, buffer[0usize:5usize], "short buffer", short)
+    voice2 := [-3000i16]
+    feed(m, buffer, "voice", voice2)
+}
+
+budget { allocations 0 }
+func main() -> i32 {
+    // What the buffer holds before the first push never counts.
+    var buffer: [8]i16 = [99i16, 99i16, 99i16, 99i16, 99i16, 99i16, 99i16, 99i16]
+    match window.Rms.new(buffer) {
+        Ok(level) => {
+            m := Meter { level: level, open: false, seen: 0u64 }
+            run(m, buffer)
+            return 0i32
+        }
+        Err(e) => return 1i32
+    }
+}

@@ -1,0 +1,29 @@
+shut after 0, held 0, squares 0, level none
+click
+  shut after 5, held 5, squares 4000000, level 894
+hiss
+  shut after 12, held 8, squares 6300, level 28
+tone
+  * open after 20, held 8, squares 8000000, level 1000
+  open after 21, held 8, squares 8000000, level 1000
+fade
+  open after 32, held 8, squares 2880000, level 600
+silence
+  * shut after 35, held 8, squares 1800000, level 474
+  shut after 42, held 8, squares 0, level 0
+clipping
+  * open after 43, held 8, squares 1073741824, level 11585
+  open after 53, held 8, squares 8589934592, level 32768
+reset
+shut after 0, held 0, squares 0, level none
+hiss
+  shut after 11, held 8, squares 7200, level 30
+voice
+  * open after 12, held 8, squares 9006300, level 1061
+  open after 14, held 8, squares 27004500, level 1837
+short buffer
+  refused: want 8 have 5
+  open after 14, held 8, squares 27004500, level 1837
+voice
+  open after 15, held 8, squares 36003600, level 2121
+{"halt":{"code":0}}
