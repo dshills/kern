@@ -19,6 +19,7 @@ relative
 IPv6 authority
 <http://[2001:db8::7]:80/c?d> s[http] a[[2001:db8::7]:80] p[/c] q[d] f-
 <//[::1]> s- a[[::1]] p[] q- f-
+<http://[a/b]/c> s[http] a[[a] p[/b]/c] q- f-
 <ldap://[fe80::1%25en0]/x#[y]> s[ldap] a[[fe80::1%25en0]] p[/x] q- f[[y]]
 <http://[::1> s[http] a[[::1] p[] q- f-
 empty parts
@@ -83,6 +84,7 @@ decode <%%41> in 64 bad escape at 0
 decode <%4%41> in 64 bad escape at 0
 decode <%+1> in 64 bad escape at 0
 decode <%41%zz%> in 64 bad escape at 3
+decode <%41%42%zz> in 1 bad escape at 6
 decode <long enough%> in 0 bad escape at 11
 every byte
 -.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~ kept 66

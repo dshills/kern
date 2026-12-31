@@ -1,0 +1,157 @@
+//! phase: 6
+//! expect: output cli_alloc
+//! test-hooks: true
+// std/cli's try_flag and try_value. A long name of 24 bytes is allocated:
+// with testing.fail_next_alloc() armed both return Err(OutOfMemory), and
+// the same call then succeeds. A name of up to 23 bytes, or none, is built
+// while the failure is armed and leaves it armed, which shows it made no
+// allocation call. Options from the try_ forms then scan like those from
+// flag and value.
+module t
+import "std/cli"
+
+union Id { Output; Color; Jobs; Dry; Quiet }
+
+func say(s: view[]u8) { print_str(s); println() }
+
+// spend uses up an armed failure, and prints whether there was one.
+func spend() {
+    v := Vec[u8].new()
+    match v.try_push(1u8) {
+        Ok(u) => say("  failure already used")
+        Err(e) => say("  failure still armed")
+    }
+}
+
+func scan_with(opts: view[]cli.Opt[Id], args: view[]Vec[u8]) -> Result[(), cli.Error] {
+    scan := cli.Scanner.new(1usize)
+    while true {
+        match scan.next(args, opts)? {
+            Some(it) => match it {
+                Opt(id, value) => {
+                    match id {
+                        Output => print_str("  output")
+                        Color => print_str("  color")
+                        Jobs => print_str("  jobs")
+                        Dry => print_str("  dry")
+                        Quiet => print_str("  quiet")
+                    }
+                    print_str(" '")
+                    print_str(cli.text(args, value))
+                    say("'")
+                }
+                Positional(arg) => {
+                    print_str("  positional ")
+                    say(cli.text(args, arg))
+                }
+            }
+            None => break
+        }
+    }
+    return Ok(())
+}
+
+func scanned(opts: view[]cli.Opt[Id], args: view[]Vec[u8]) {
+    match scan_with(opts, args) {
+        Ok(u) => {}
+        Err(e) => {
+            print_str("  scan error '")
+            print_str(cli.text(args, e.name))
+            say("'")
+        }
+    }
+}
+
+// tried scans args with the one option built. It allocates nothing.
+func tried(r: own Result[cli.Opt[Id], AllocErr], args: view[]Vec[u8]) -> Result[(), AllocErr] {
+    opts := [r?]
+    scanned(opts, args)
+    return Ok(())
+}
+
+func show(r: own Result[cli.Opt[Id], AllocErr], args: view[]Vec[u8]) {
+    match tried(r, args) {
+        Ok(u) => {}
+        Err(e) => match e {
+            OutOfMemory => say("  err out of memory")
+        }
+    }
+}
+
+func add(args: edit[Vec[Vec[u8]]], s: view[]u8) {
+    v := Vec[u8].new()
+    v.extend(s)
+    args.push(v)
+}
+
+// build stops at the first option that cannot be allocated, and destroys
+// the ones before it.
+func build(refuse: bool) -> Result[(), AllocErr] {
+    args := Vec[Vec[u8]].new()
+    add(args, "prog")
+    add(args, "--output-directory-for-logs=out")
+    add(args, "--output-directory-for-logs")
+    add(args, "logs")
+    add(args, "-nj4")
+    add(args, "--never-use-terminal-color")
+    add(args, "--quiet")
+    add(args, "app")
+    first := cli.try_value(Id.Output, "o", "output-directory-for-logs")?
+    if refuse { testing.fail_next_alloc() }
+    opts := [
+        first,
+        cli.try_flag(Id.Color, "", "never-use-terminal-color")?,
+        cli.try_value(Id.Jobs, "j", "jobs")?,
+        cli.try_flag(Id.Dry, "n", "")?,
+        cli.flag(Id.Quiet, "q", "quiet"),
+    ]
+    with a := args.as_view() {
+        scanned(opts, a)
+    }
+    return Ok(())
+}
+
+func built(r: Result[(), AllocErr]) {
+    match r {
+        Ok(u) => say("  built")
+        Err(e) => say("  err out of memory")
+    }
+}
+
+// line is an argument vector of the program's name and three arguments.
+func line(a: view[]u8, b: view[]u8, c: view[]u8) -> Vec[Vec[u8]] {
+    args := Vec[Vec[u8]].new()
+    add(args, "prog")
+    add(args, a)
+    add(args, b)
+    add(args, c)
+    return args
+}
+
+func main() -> i32 {
+    color := line("-c", "app", "--never-use-terminal-color")
+    output := line("-oa", "--write-the-output-to-file=b", "--write-the-output-to-file")
+    color23 := line("--never-use-terminal-colo", "app", "-c")
+    output23 := line("-j", "a", "--write-the-output-to-fil=b")
+    dry := line("-n", "app", "--n")
+
+    say("24 bytes, refused then allowed")
+    testing.fail_next_alloc()
+    show(cli.try_flag(Id.Color, "c", "never-use-terminal-color"), color.as_view())
+    show(cli.try_flag(Id.Color, "c", "never-use-terminal-color"), color.as_view())
+    testing.fail_next_alloc()
+    show(cli.try_value(Id.Output, "o", "write-the-output-to-file"), output.as_view())
+    show(cli.try_value(Id.Output, "o", "write-the-output-to-file"), output.as_view())
+
+    say("23 bytes and none, no allocation")
+    testing.fail_next_alloc()
+    show(cli.try_flag(Id.Color, "", "never-use-terminal-colo"), color23.as_view())
+    show(cli.try_value(Id.Jobs, "j", "write-the-output-to-fil"), output23.as_view())
+    show(cli.try_flag(Id.Dry, "n", ""), dry.as_view())
+    spend()
+
+    say("a list of options")
+    built(build(true))
+    built(build(false))
+    return 0i32
+}

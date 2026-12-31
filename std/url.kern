@@ -50,7 +50,8 @@ struct Parts {
 //     ":". Anything else before a ":" belongs to the path: "1a:b" and ":b"
 //     are paths. "localhost:80" has the scheme "localhost".
 //   - "//" at the front, or right after the scheme, begins the authority,
-//     which ends at the next "/". Brackets are not matched: "[::1]:80" is
+//     which ends at "/", "?", "#", or the end of input. Brackets are not
+//     matched: "[::1]:80" is
 //     returned whole. "\" is not a "/".
 //
 // Writing the present components back with their delimiters gives s again,
@@ -93,9 +94,9 @@ func split(s: view[]u8) -> Parts {
     return Parts { scheme: scheme, authority: authority, path: Span { lo: at, hi: end }, query: query, fragment: fragment }
 }
 
-// Error is why encode or decode wrote nothing.
+// Error describes a failed length calculation, encoding or decoding.
 union Error {
-    NoSpace           // dst is shorter than the result
+    NoSpace           // result exceeds usize or the destination length
     BadEscape(usize)  // src has a "%" at this index without two hex digits
 }
 

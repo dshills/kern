@@ -15,7 +15,7 @@
 //                     // scratch of len(csv.text(input, f)) bytes is enough
 //                     match csv.unescape(csv.text(input, f), scratch) {
 //                         Some(n) => use_field(scratch[0usize:n])
-//                         None => grow_scratch()
+//                         None => trap() // scratch must hold the raw field
 //                     }
 //                 } else {
 //                     use_field(csv.text(input, f))
@@ -114,7 +114,7 @@ impl Reader {
     // new starts at the front of an input. It traps unless
     // valid_delimiter(delimiter).
     func new(delimiter: u8) -> Reader {
-        expect_msg(valid_delimiter(delimiter), "a CSV delimiter cannot be a quote, CR or LF")
+        expect(valid_delimiter(delimiter))
         return Reader { at: 0usize, delimiter: delimiter, open: false }
     }
 
@@ -205,7 +205,7 @@ impl Writer {
     // new writes records that end in CRLF if crlf is set and in LF if not.
     // It traps unless valid_delimiter(delimiter).
     func new(delimiter: u8, crlf: bool) -> Writer {
-        expect_msg(valid_delimiter(delimiter), "a CSV delimiter cannot be a quote, CR or LF")
+        expect(valid_delimiter(delimiter))
         return Writer { at: 0usize, delimiter: delimiter, crlf: crlf, first: true, blank: true }
     }
 

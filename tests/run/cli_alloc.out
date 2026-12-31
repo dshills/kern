@@ -1,0 +1,29 @@
+24 bytes, refused then allowed
+  err out of memory
+  color ''
+  positional app
+  color ''
+  err out of memory
+  output 'a'
+  output 'b'
+  scan error 'write-the-output-to-file'
+23 bytes and none, no allocation
+  color ''
+  positional app
+  scan error 'c'
+  jobs 'a'
+  jobs 'b'
+  dry ''
+  positional app
+  scan error 'n'
+  failure still armed
+a list of options
+  err out of memory
+  output 'out'
+  output 'logs'
+  dry ''
+  jobs '4'
+  color ''
+  quiet ''
+  positional app
+  built

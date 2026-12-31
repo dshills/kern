@@ -66,3 +66,109 @@ end
   drop 5/0
   drop 0/0
 try_new refused
+creation refused at allocation 1
+  out of memory
+  len 0 kept 0 slots 0 live 0 bytes 0 calls 1
+  drop 1/1
+  out of memory
+  len 0 kept 0 slots 0 live 0 bytes 0 calls 2
+  new
+  len 1 kept 1 slots 16 live 3 bytes 272 calls 5
+  drop 1/0
+  live at end 0
+  bytes at end 0
+creation refused at allocation 2
+  out of memory
+  len 0 kept 0 slots 0 live 0 bytes 0 calls 2
+  drop 1/1
+  out of memory
+  len 0 kept 0 slots 0 live 0 bytes 0 calls 4
+  new
+  len 1 kept 1 slots 16 live 3 bytes 272 calls 7
+  drop 1/0
+  live at end 0
+  bytes at end 0
+creation refused at allocation 3
+  out of memory
+  len 0 kept 0 slots 0 live 0 bytes 0 calls 3
+  drop 1/1
+  out of memory
+  len 0 kept 0 slots 0 live 0 bytes 0 calls 6
+  new
+  len 1 kept 1 slots 16 live 3 bytes 272 calls 9
+  drop 1/0
+  live at end 0
+  bytes at end 0
+growth refused at allocation 1
+  len 11 kept 11 slots 16 live 3 bytes 272 calls 3
+  drop 50/1
+  out of memory
+  len 11 kept 11 slots 16 live 3 bytes 272 calls 4
+  drop 5/1
+  out of memory
+  len 11 kept 11 slots 16 live 3 bytes 272 calls 5
+  new
+  len 12 kept 12 slots 32 live 3 bytes 544 calls 8
+  drop 0/0
+  drop 5/0
+  drop 10/0
+  drop 2/0
+  drop 7/0
+  drop 4/0
+  drop 9/0
+  drop 1/0
+  drop 6/0
+  drop 3/0
+  drop 50/0
+  drop 8/0
+  live at end 0
+  bytes at end 0
+growth refused at allocation 2
+  len 11 kept 11 slots 16 live 3 bytes 272 calls 3
+  drop 50/1
+  out of memory
+  len 11 kept 11 slots 16 live 3 bytes 272 calls 5
+  drop 5/1
+  out of memory
+  len 11 kept 11 slots 16 live 3 bytes 272 calls 7
+  new
+  len 12 kept 12 slots 32 live 3 bytes 544 calls 10
+  drop 0/0
+  drop 5/0
+  drop 10/0
+  drop 2/0
+  drop 7/0
+  drop 4/0
+  drop 9/0
+  drop 1/0
+  drop 6/0
+  drop 3/0
+  drop 50/0
+  drop 8/0
+  live at end 0
+  bytes at end 0
+growth refused at allocation 3
+  len 11 kept 11 slots 16 live 3 bytes 272 calls 3
+  drop 50/1
+  out of memory
+  len 11 kept 11 slots 16 live 3 bytes 272 calls 6
+  drop 5/1
+  out of memory
+  len 11 kept 11 slots 16 live 3 bytes 272 calls 9
+  new
+  len 12 kept 12 slots 32 live 3 bytes 544 calls 12
+  drop 0/0
+  drop 5/0
+  drop 10/0
+  drop 2/0
+  drop 7/0
+  drop 4/0
+  drop 9/0
+  drop 1/0
+  drop 6/0
+  drop 3/0
+  drop 50/0
+  drop 8/0
+  live at end 0
+  bytes at end 0
+  drop 59/9

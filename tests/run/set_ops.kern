@@ -9,6 +9,13 @@
 // the element, remove destroys the element alone, and the set destroys
 // what it still holds. A refused growth is an Err that destroys the key
 // and leaves the set as it was, for a duplicate key too.
+//
+// A table is three allocations: states, keys, values. The test hook only
+// refuses the first, and HashSet has no allocator to choose, so refusals
+// at each of the three are made on the set's table type, a MapIn whose
+// values are (), over an allocator that refuses chosen calls. A refused
+// creation or growth frees what it was granted, destroys the key it was
+// given and nothing else, and leaves the table as it was.
 module run
 import "std/map"
 import "std/set"
@@ -137,6 +144,111 @@ func no_table() -> Result[(), AllocErr] {
     return Ok(())
 }
 
+// Refuser serves requests from the system allocator, except the calls
+// numbered first and second (from 1), which it refuses. It counts the
+// live allocations and their bytes.
+struct Refuser nocopy { first: usize; second: usize; calls: usize; live: usize; bytes: usize }
+impl Allocator for Refuser {
+    contract { requires "size and align meet the allocator obligations of spec §6" }
+    func alloc(edit self, size: usize, align: usize) -> Result[RawPtr[u8], AllocErr] {
+        self.calls = self.calls + 1usize
+        if self.calls == self.first || self.calls == self.second { return Err(OutOfMemory) }
+        sys := SystemAllocator.new()
+        unsafe {
+            match sys.alloc(size, align) {
+                Ok(p) => {
+                    self.live = self.live + 1usize
+                    self.bytes = self.bytes + size
+                    return Ok(p)
+                }
+                Err(e) => return Err(e)
+            }
+        }
+    }
+    contract { requires "ptr, size and align are those of one live allocation of this Refuser" }
+    func free(edit self, ptr: RawPtr[u8], size: usize, align: usize) {
+        self.live = self.live - 1usize
+        self.bytes = self.bytes - size
+        sys := SystemAllocator.new()
+        unsafe { sys.free(ptr, size, align) }
+    }
+}
+impl Refuser {
+    destructor(edit self) { num("  live at end", u64(self.live)); num("  bytes at end", u64(self.bytes)) }
+}
+
+func table(first: usize, second: usize) -> map.MapIn[Tok, (), Refuser] {
+    return map.MapIn[Tok, (), Refuser].new_in(Refuser { first: first, second: second, calls: 0usize, live: 0usize, bytes: 0usize })
+}
+
+// state prints all a refusal must leave alone, and the calls made so far.
+// kept is how many of the ids below 60 a lookup finds with tag 0; probe is
+// the key it looks up.
+func state(m: view[map.MapIn[Tok, (), Refuser]], probe: edit[Tok]) {
+    kept := 0u64
+    for id in 0u64..60u64 {
+        probe.id = id
+        match m.find(probe) {
+            Some(slot) => { with k := m.key_at(slot) { if k.tag == 0u64 { kept = kept + 1u64 } } }
+            None => { }
+        }
+    }
+    print_str("  len ")
+    print_u64(u64(m.len()))
+    print_str(" kept ")
+    print_u64(kept)
+    print_str(" slots ")
+    print_u64(u64(m.cursor_end()))
+    with a := m.allocator() {
+        print_str(" live ")
+        print_u64(u64(a.live))
+        print_str(" bytes ")
+        print_u64(u64(a.bytes))
+        print_str(" calls ")
+        print_u64(u64(a.calls))
+    }
+    println()
+}
+
+func put(m: edit[map.MapIn[Tok, (), Refuser]], probe: edit[Tok], id: u64, tag: u64) {
+    match m.try_insert(Tok { id: id, tag: tag }, ()) {
+        Ok(old) => match old {
+            Some(u) => { print_str("  duplicate"); println() }
+            None => { print_str("  new"); println() }
+        }
+        Err(e) => { print_str("  out of memory"); println() }
+    }
+    state(m, probe)
+}
+
+// creation refuses the at-th allocation of the first table, made without a
+// key and then for one, and then grants it.
+func creation(at: usize, probe: edit[Tok]) {
+    num("creation refused at allocation", u64(at))
+    m := table(at, at + at)
+    match m.try_reserve(1usize) {
+        Ok(u) => { print_str("  unexpected table"); println() }
+        Err(e) => { print_str("  out of memory"); println() }
+    }
+    state(m, probe)
+    put(m, probe, 1u64, 1u64)
+    put(m, probe, 1u64, 0u64)
+}
+
+// rebuild fills the first table (calls 1 to 3) to the 3/4 mark, refuses the
+// at-th allocation of the next for an absent and for a duplicate key, and
+// then grants it.
+func rebuild(at: usize, probe: edit[Tok]) -> Result[(), AllocErr] {
+    num("growth refused at allocation", u64(at))
+    m := table(3usize + at, 3usize + at + at)
+    for k in 0u64..11u64 { old := m.try_insert(Tok { id: k, tag: 0u64 }, ())? }
+    state(m, probe)
+    put(m, probe, 50u64, 1u64)
+    put(m, probe, 5u64, 1u64)
+    put(m, probe, 50u64, 0u64)
+    return Ok(())
+}
+
 func main() -> i32 {
     numbers()
     growth()
@@ -149,6 +261,14 @@ func main() -> i32 {
     match no_table() {
         Ok(u) => { print_str("unexpected table"); println() }
         Err(e) => { print_str("try_new refused"); println() }
+    }
+    probe := Tok { id: 0u64, tag: 9u64 }
+    for at in 1usize..4usize { creation(at, probe) }
+    for at in 1usize..4usize {
+        match rebuild(at, probe) {
+            Ok(u) => { }
+            Err(e) => { print_str("unexpected refusal"); println() }
+        }
     }
     return 0i32
 }

@@ -9,9 +9,10 @@
 //
 // Everything here is arithmetic on its arguments: nothing allocates, reads
 // a clock or knows a time zone other than UTC. std/time's wall clock gives
-// nanoseconds since the epoch; divide them by 1000000000 for from_unix.
+// nanoseconds since the epoch. Convert to signed whole seconds with
+// calendar.from_unix(i64(time.wall_nanos() / 1000000000u64)).
 //
-// Years run from 1 to 9999, which is what four digits can write. The
+// Years run from 1 to 9999. Year 0000 is excluded. The
 // Gregorian rules apply to all of them, including the years before the
 // calendar was adopted (the proleptic calendar, as ISO 8601 has it). Unix
 // time has no leap seconds, so a second is 0 to 59 and :60 is refused.
@@ -158,12 +159,12 @@ func has_form(s: view[]u8, form: view[]u8) -> bool {
     return true
 }
 
-// two_digits is the number written by the digits s[at] and s[at + 1].
+// two_digits requires two ASCII digits starting at byte offset at.
 func two_digits(s: view[]u8, at: usize) -> u32 {
     return u32(s[at] - 48u8) * 10u32 + u32(s[at + 1usize] - 48u8)
 }
 
-// put_two writes v, which is below 100, as two digits at dst[at].
+// put_two requires v below 100 and two writable bytes starting at dst[at].
 func put_two(dst: edit[]u8, at: usize, v: u32) {
     dst[at] = 48u8 + truncate[u8](v / 10u32)
     dst[at + 1usize] = 48u8 + truncate[u8](v % 10u32)

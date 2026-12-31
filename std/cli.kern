@@ -72,6 +72,20 @@ func define[T: Copy](id: T, short: view[]u8, long: view[]u8, takes_value: bool) 
     return Opt[T] { id: id, short: b, long: str.String.from(long), takes_value: takes_value }
 }
 
+// The try_ forms return Err(OutOfMemory) where flag and value trap oom, so
+// only a long name of more than 23 bytes can fail. A short name longer than
+// one byte still traps.
+func try_flag[T: Copy](id: T, short: view[]u8, long: view[]u8) -> Result[Opt[T], AllocErr] { return try_define(id, short, long, false) }
+func try_value[T: Copy](id: T, short: view[]u8, long: view[]u8) -> Result[Opt[T], AllocErr] { return try_define(id, short, long, true) }
+
+func try_define[T: Copy](id: T, short: view[]u8, long: view[]u8, takes_value: bool) -> Result[Opt[T], AllocErr] {
+    expect_msg(len(short) <= 1usize, "a short option name is one byte")
+    b := 0u8
+    if len(short) == 1usize { b = short[0usize] }
+    name := str.String.try_from(long)?
+    return Ok(Opt[T] { id: id, short: b, long: name, takes_value: takes_value })
+}
+
 // Span is the bytes lo..hi of argument arg. text reads it from the
 // arguments that were scanned.
 struct Span { arg: usize; lo: usize; hi: usize }

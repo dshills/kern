@@ -67,6 +67,8 @@ directory.
 ## Command-line options (`std/cli`)
 
 Define flags with `cli.flag` and options requiring a value with `cli.value`.
+Use `cli.try_flag` and `cli.try_value` to handle allocation failures when
+copying long names. A short name longer than one byte still traps.
 Both take a Copy identifier, a one-byte short name and a long name. Use
 an empty name to omit either spelling. The [scanner example](../std/cli.kern)
 uses a union for the identifiers so the compiler checks every match arm.
