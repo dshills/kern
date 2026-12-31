@@ -746,3 +746,256 @@ func main() -> i32 { eprint_str("{\"trap\":{\"kind\":\"explicit\"}}\n"); return 
 		}
 	})
 }
+
+func TestSelfhostDevIncrementalCache(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const lib = `module lib
+interface Score { func Points(view self) -> u64 }
+struct Wrap[T] { Val: T }
+impl Wrap[T] {
+    func Get(view self) -> T where T: Copy { return self.Val }
+    func Measure(view self) -> u64 where T: Score { return self.Val.Points() }
+}
+struct Counter nocopy { N: u64 }
+impl Score for Counter {
+    func Points(view self) -> u64 { return self.N }
+}
+impl Counter {
+    func Bump(edit self, delta: u64) -> u64 { return self.N + delta }
+    destructor(edit self) { self.N = 0u64 }
+}
+`
+	const app = `module app
+import "lib"
+import "std/time"
+
+union Shape { Empty; Dot(u64) }
+union Other { Empty }
+
+const label: view[]u8 = "ok"
+thread_local count: u64 = 1u64
+
+func head(x: u64) -> u64 {
+    return x + 1u64
+}
+
+func keeper() -> u64 {
+    acquire := 7u64
+    return acquire
+}
+
+func use_all(v: u64) -> u64 needs { time.clock } {
+    var a: Shape = Empty
+    var b: Other = Empty
+    w := lib.Wrap[u64] { Val: v }
+    c := lib.Counter { N: v }
+    wc := lib.Wrap[lib.Counter] { Val: c }
+    n := clock.now_ns()
+    return w.Get() + wc.Measure() + n + count
+}
+
+func atomic_probe(a: view[Atomic[u64]]) -> u64 {
+    return a.load(relaxed)
+}
+`
+	write("kern.mod", `{"entry":"app.kern"}`)
+	write("lib/lib.kern", lib)
+	write("app.kern", app)
+
+	dev := nativeDev(t, dir, "--stdio")
+	check := func(status int, hits int, functions []string, initializers []string) {
+		t.Helper()
+		r := dev("check")
+		want := clean(status, &diag.CheckResult{}, "check")
+		if r.OK != (status == 0) || r.Result == nil || !reflect.DeepEqual(r.Diagnostics, want) {
+			t.Fatalf("status=%d session=%+v clean=%+v", status, r.Diagnostics, want)
+		}
+		if hits >= 0 && (r.Result.Modules != 2 || r.Result.Hits != hits) {
+			t.Fatalf("want %d hits got %+v", hits, r.Result)
+		}
+		gotFns := r.checkedFunctions()
+		if len(gotFns) == 0 {
+			gotFns = nil
+		}
+		if !reflect.DeepEqual(gotFns, functions) {
+			t.Fatalf("functions got %v want %v", gotFns, functions)
+		}
+		gotInits := r.Result.Initializers
+		if len(gotInits) == 0 {
+			gotInits = nil
+		}
+		if !reflect.DeepEqual(gotInits, initializers) {
+			t.Fatalf("initializers got %v want %v", gotInits, initializers)
+		}
+	}
+
+	// Cold check + unchanged fast-path check.
+	check(0, 0, nil, nil)
+	check(0, 2, nil, nil)
+
+	// Grow the first function so every subsequent AST node ID in app.kern shifts.
+	grown := strings.Replace(app, "return x + 1u64", "a := x + 1u64\n    b := a + 2u64\n    c := b + 3u64\n    return c", 1)
+	write("app.kern", grown)
+	check(0, 1, []string{"app.head"}, nil)
+	check(0, 2, nil, nil)
+
+	// Edit a later function after shifted node IDs: parameter shadowing error.
+	shadowErr := strings.Replace(grown, "n := clock.now_ns()", "v := clock.now_ns()", 1)
+	write("app.kern", shadowErr)
+	check(2, 1, []string{"app.use_all"}, nil)
+
+	// Edit a later function with unsatisfied where bound on Wrap[u64].Measure.
+	whereErr := strings.Replace(grown, "return w.Get() + wc.Measure() + n + count", "return w.Measure() + n", 1)
+	write("app.kern", whereErr)
+	check(2, 1, []string{"app.use_all"}, nil)
+
+	// Fix app.kern and edit lib/lib.kern simultaneously (multi-file body edit).
+	app2 := strings.Replace(grown, "return w.Get() + wc.Measure() + n + count", "return w.Get() + wc.Measure() + n + count + 1u64", 1)
+	lib2 := strings.Replace(lib, "return self.N + delta", "step := delta + 1u64\n        return self.N + step", 1)
+	write("app.kern", app2)
+	write("lib/lib.kern", lib2)
+	check(0, 0, []string{"app.use_all", "lib.Counter.Bump"}, nil)
+
+	// ATOMIC_INVALID_ORDERING fix suppression must still see acquire in unchanged keeper().
+	atomicErr := strings.Replace(app2, "a.load(relaxed)", "a.load(release)", 1)
+	write("app.kern", atomicErr)
+	check(2, 1, []string{"app.atomic_probe"}, nil)
+	write("app.kern", app2)
+	check(0, 2, nil, nil)
+
+	// Destructor body edit + string access constant + thread_local edit.
+	libDtorErr := strings.Replace(lib2, "self.N = 0u64", "self.N = false", 1)
+	write("lib/lib.kern", libDtorErr)
+	check(2, 1, []string{"lib.Counter.destructor"}, nil)
+	write("lib/lib.kern", lib2)
+	check(0, 2, nil, nil)
+
+	appInits := strings.Replace(app2, `const label: view[]u8 = "ok"`, `const label: view[]u8 = "updated"`, 1)
+	appInits = strings.Replace(appInits, "thread_local count: u64 = 1u64", "thread_local count: u64 = 2u64", 1)
+	write("app.kern", appInits)
+	check(0, 1, nil, []string{"app.label", "app.count"})
+
+	// Signature change invalidates cache; subsequent body edit uses rebuilt cache.
+	libSig := strings.Replace(lib2, "func Bump(edit self, delta: u64) -> u64", "func Bump(edit self, delta: u64, extra: u64) -> u64", 1)
+	write("lib/lib.kern", libSig)
+	check(0, 0, nil, nil)
+	libSigBody := strings.Replace(libSig, "step := delta + 1u64", "step := delta + extra", 1)
+	write("lib/lib.kern", libSigBody)
+	check(0, 1, []string{"lib.Counter.Bump"}, nil)
+
+	// Directory scan invalidation: add and remove a test sibling, then edit body.
+	write("extra_test.kern", "module app\nfunc test_ok() { expect(head(1u64) == 7u64) }\n")
+	check(0, 0, nil, nil)
+	write("extra_test.kern", "module app\nfunc test_ok() { expect(head(1u64) == false) }\n")
+	check(2, 1, []string{"app.test_ok"}, nil)
+	if err := os.Remove(filepath.Join(dir, "extra_test.kern")); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 0, nil, nil)
+	write("app.kern", strings.Replace(appInits, "return c", "return c + 1u64", 1))
+	check(0, 1, []string{"app.head"}, nil)
+}
+
+func TestSelfhostDevLargeParallelCheck(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	if err := os.Mkdir(filepath.Join(dir, "parts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const count = 60
+	var sumExpr strings.Builder
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			sumExpr.WriteString(" + ")
+		}
+		fmt.Fprintf(&sumExpr, "parts.F%02d()", i)
+		write(fmt.Sprintf("parts/p%02d.kern", i), fmt.Sprintf("module parts\nfunc F%02d() -> u64 { return %du64 }\n", i, i+1))
+	}
+	write("kern.mod", `{"entry":"app.kern"}`)
+	write("app.kern", fmt.Sprintf("module app\nimport \"parts\"\nfunc Total() -> u64 { return %s }\n", sumExpr.String()))
+
+	dev := nativeDev(t, dir, "--stdio")
+	check := func(status int, hits int, functions ...string) {
+		t.Helper()
+		r := dev("check")
+		want := clean(status, &diag.CheckResult{}, "check")
+		if r.OK != (status == 0) || r.Result == nil || !reflect.DeepEqual(r.Diagnostics, want) {
+			t.Fatalf("status=%d session=%+v clean=%+v", status, r.Diagnostics, want)
+		}
+		if hits >= 0 && (r.Result.Modules != 2 || r.Result.Hits != hits) {
+			t.Fatalf("want %d hits got %+v", hits, r.Result)
+		}
+		got := r.checkedFunctions()
+		if len(got) == 0 {
+			got = nil
+		}
+		if !reflect.DeepEqual(got, functions) {
+			t.Fatalf("functions got %v want %v", got, functions)
+		}
+	}
+
+	check(0, 0)
+	check(0, 2)
+
+	// Same-length, same-mtime edit must still be detected by the 4-thread scanner.
+	p15 := filepath.Join(dir, "parts/p15.kern")
+	info, err := os.Stat(p15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("parts/p15.kern", "module parts\nfunc F15() -> u64 { return 96u64 }\n")
+	if err := os.Chtimes(p15, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 1, "parts.F15")
+	check(0, 2)
+
+	// Simultaneous edits across all four parallel scan partitions preserve discovery order.
+	write("parts/p01.kern", "module parts\nfunc F01() -> u64 { return 101u64 }\n")
+	write("parts/p20.kern", "module parts\nfunc F20() -> u64 { return 120u64 }\n")
+	write("parts/p40.kern", "module parts\nfunc F40() -> u64 { return 140u64 }\n")
+	write("parts/p59.kern", "module parts\nfunc F59() -> u64 { return 159u64 }\n")
+	check(0, 1, "parts.F01", "parts.F20", "parts.F40", "parts.F59")
+
+	// Type error in one chunk followed by repair.
+	write("parts/p40.kern", "module parts\nfunc F40() -> u64 { return false }\n")
+	check(2, 1, "parts.F40")
+	write("parts/p40.kern", "module parts\nfunc F40() -> u64 { return 41u64 }\n")
+	check(0, 1, "parts.F40")
+}
+
+func TestSelfhostDevPrimitiveOwners(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	const src = `module app
+import "std/map"
+interface Score { func Points(view self) -> u64 }
+impl Score for u32 { func Points(view self) -> u64 { return 7u64 } }
+func total[T: Score](x: view[T]) -> u64 { return x.Points() }
+func f() -> u64 { %s }
+func main() -> i32 { return 0i32 }
+`
+	write("app.kern", fmt.Sprintf(src, "return 1u64"))
+	dev := nativeDev(t, dir, "--stdio")
+	for i, step := range []struct {
+		body   string
+		status int
+	}{
+		{"return 1u64", 0},
+		{"a := 4u16\n return total(a)", 2},
+		{"a := 4u16\n return total(a)", 2},
+		{"a := 4u32\n return total(a)", 0},
+		{"m := map.Map[u64, u64].new()\n k := 3u64\n v := 4u64\n old := m.insert(k, v)\n return u64(m.len())", 0},
+		{"a := 4u64\n b := a\n c := b\n d := c\n e := d\n return e.foo", 2},
+		{"a := 4u32\n return total(a)", 0},
+	} {
+		write("app.kern", fmt.Sprintf(src, step.body))
+		r := dev("check")
+		want := clean(step.status, &diag.CheckResult{}, "check")
+		if r.OK != (step.status == 0) || r.Result == nil || !reflect.DeepEqual(r.Diagnostics, want) {
+			t.Fatalf("step %d session=%+v clean=%+v", i, r.Diagnostics, want)
+		}
+	}
+}

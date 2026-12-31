@@ -139,13 +139,11 @@ impl Index {
             Some(s) => {
                 with name := s.text.as_view() {
                     if self.global(f.mid, name) != 0usize || self.imported(f.mid, name) != 0usize { return true }
-                    for decl in self.decls.as_view() {
-                        if decl.at.file != file { continue }
-                        k := decl.kind
+                    for n in 1usize..f.ast.node_count() {
+                        k := f.ast.kind(n)
                         if k == syntax.N_PARAM || k == syntax.N_VAR || k == syntax.N_SHORT || k == syntax.N_NAME || k == syntax.N_FOR {
-                            if decl.second {
-                                if str.equal(f.ast.second(decl.at.node), name) { return true }
-                            } else if str.equal(f.ast.spelling(decl.at.node), name) { return true }
+                            if str.equal(f.ast.spelling(n), name) { return true }
+                            if k == syntax.N_FOR && str.equal(f.ast.second(n), name) { return true }
                         }
                     }
                 }

@@ -24,11 +24,15 @@ impl Typing {
     }
 
     func ownership(edit self, f: view[Unit], n: usize, body: usize, result: usize, findings: edit[Diagnostics]) {
+        self.ownership_with_context(f, n, body, result, self.offset + n, findings)
+    }
+
+    func ownership_with_context(edit self, f: view[Unit], n: usize, body: usize, result: usize, ctx_scope: usize, findings: edit[Diagnostics]) {
         if body == 0usize { return }
         // A failed read or out argument invalidates only its binding.
         // Keep those diagnostics separate from errors that stop the walk.
         errors := new_diagnostics()
-        self.context = self.offset + n
+        self.context = ctx_scope
         self.return_type = result
         st := new_flow(self.access_result(result))
         if f.ast.kind(n) == syntax.N_DESTRUCTOR {

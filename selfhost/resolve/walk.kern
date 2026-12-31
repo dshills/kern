@@ -288,6 +288,14 @@ impl Index {
         if walk_children {
             i := 0usize
             while i < f.ast.child_count(n) {
+                if f.partial {
+                    if k == syntax.N_FUNC && i == 5usize && !f.check_body(n) { i = i + 1usize; continue }
+                    if k == syntax.N_DESTRUCTOR && i == 0usize && !f.check_body(n) { i = i + 1usize; continue }
+                    if (k == syntax.N_GLOBAL || (k == syntax.N_CONST && f.ast.kind(a) != syntax.N_ACCESS)) && i == 1usize && !f.check_body(n) {
+                        i = i + 1usize
+                        continue
+                    }
+                }
                 child := f.ast.child(n, i)
                 if (k == syntax.N_INTERFACE && i == 1usize) || (k == syntax.N_IMPL && b != 0usize && i == 3usize) {
                     self.walk_interface_methods(f, child, inner, errors)

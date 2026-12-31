@@ -272,3 +272,24 @@ M1 Pro 59b60f6 without LLVM or LLD workers, eight rounds. Clean krg
 release median 946.32 ms. Failing edits 186.93 ms, repairs 186.26 ms.
 All selected test results and binary checksums matched expectations.
 Selfhost check fresh 116.854 ms, edited 24.449 ms, unchanged 6.436 ms.
+
+### Incremental type checking
+
+The cached checker verifies the source bytes, directory contents and
+manifest before reusing the graph. Dirty bodies use a temporary tail of
+the symbol table. Structural changes and uncertain generic dependencies
+fall back to a full cycle. Both check paths share type and ownership
+checking and rollback.
+
+Independent review found that appending locals shifted primitive method
+keys. A single local could make a u16 pass a constraint implemented only
+for u32. Reproduced the false acceptance before fixing the index to use
+the stable member table extent. The regression compares fresh and
+session diagnostics for repeated errors, repairs, Map and missing members.
+The reviewer reported zero differences in 17,100 edits with that fix.
+
+Eight rounds of bench/dev/selfhost.py on compiler sources. M4 Pro fresh,
+edited, unchanged medians 87.622, 1.559, 1.062 ms. Linux 105.236, 1.029,
+0.401 ms. Both meet the edited check target. The selected dev, LSP,
+JIT, guided, capture and reach test groups passed on both hosts.
+These check measurements exclude object generation and execution.

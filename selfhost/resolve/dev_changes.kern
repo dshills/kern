@@ -53,6 +53,43 @@ impl Unit {
         return false
     }
 
+    func scan_dev_meta(view self, list: usize, owner: usize, has_budget: edit[bool], needs_inst: edit[bool]) {
+        for i in 0usize..self.ast.child_count(list) {
+            if has_budget { return }
+            n := self.ast.child(list, i)
+            k := self.ast.kind(n)
+            if k == syntax.N_IMPL {
+                self.scan_dev_meta(self.ast.child(n, 3usize), n, has_budget, needs_inst)
+                if has_budget { return }
+                dtor := self.ast.child(n, 4usize)
+                if dtor != 0usize && !needs_inst && self.ast.child_count(self.ast.child(n, 0usize)) != 0usize &&
+                    needs_instance_check(self, self.ast.child(dtor, 0usize)) { needs_inst = true }
+            } else if k == syntax.N_FUNC {
+                if self.ast.child(n, 7usize) != 0usize { has_budget = true; return }
+                if !needs_inst {
+                    body := self.ast.child(n, 5usize)
+                    generic := owner != 0usize && self.ast.child_count(self.ast.child(owner, 0usize)) != 0usize
+                    if (generic || self.ast.child_count(self.ast.child(n, 1usize)) != 0usize ||
+                        self.ast.child_count(self.ast.child(n, 8usize)) != 0usize) && needs_instance_check(self, body) { needs_inst = true }
+                }
+            }
+        }
+    }
+
+    func dev_meta(edit self, instances: edit[bool]) -> bool {
+        if !self.dev_meta_valid {
+            has_budget := false
+            needs_inst := false
+            self.scan_dev_meta(self.ast.declarations(), 0usize, has_budget, needs_inst)
+            self.dev_has_budget = has_budget
+            self.dev_needs_instances = needs_inst
+            self.dev_meta_valid = true
+        }
+        if self.dev_has_budget { return false }
+        if self.dev_needs_instances { instances = true }
+        return true
+    }
+
     func spans(view self, list: usize, owner: usize, selection: bool, spans_list: edit[Vec[DevBody]]) -> bool {
         instances := false
         return self.collect_spans(list, owner, selection, spans_list, instances) && !instances
@@ -146,12 +183,7 @@ impl Graph {
                 Some(old) => { if !self.files.at(i).changes(old, names, initializers, instances) { return false } }
                 None => {
                     retained = retained + 1usize
-                    with f := self.files.get(i) {
-                        if !f.standard {
-                            list := Vec[DevBody].new()
-                            if !f.collect_spans(f.ast.declarations(), 0usize, false, list, instances) { return false }
-                        }
-                    }
+                    if !self.files.get(i).standard && !self.files.at(i).dev_meta(instances) { return false }
                 }
             }
         }

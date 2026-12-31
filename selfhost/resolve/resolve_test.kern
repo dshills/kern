@@ -26,7 +26,7 @@ func test_lexical_binding() {
     ast := syntax.ParseFile(src, false)
     expect(ast.valid())
     g := new_graph()
-    g.files.push(Unit { partial: false, dirty: Vec[usize].new(), path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize })
+    g.files.push(Unit { partial: false, dirty: Vec[usize].new(), dev_meta_valid: false, dev_has_budget: false, dev_needs_instances: false, path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize })
     errors := new_diagnostics()
     idx := resolve_graph(g, errors)
     expect(errors.len() == 0usize)
@@ -41,7 +41,7 @@ func expect_types(src: own Vec[u8], summary: view[]u8) {
     ast := syntax.ParseFile(src, false)
     expect(ast.valid())
     g := new_graph()
-    g.files.push(Unit { partial: false, dirty: Vec[usize].new(), path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize })
+    g.files.push(Unit { partial: false, dirty: Vec[usize].new(), dev_meta_valid: false, dev_has_budget: false, dev_needs_instances: false, path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize })
     text := str.String.new()
     errors := fixture_types(g, text)
     expect(errors.len() == 0usize)
@@ -265,7 +265,7 @@ func dev_unit(text: view[]u8) -> Unit {
     src.extend(text)
     ast := syntax.ParseFile(src, false)
     expect(ast.valid())
-    return Unit { partial: false, dirty: Vec[usize].new(), path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize }
+    return Unit { partial: false, dirty: Vec[usize].new(), dev_meta_valid: false, dev_has_budget: false, dev_needs_instances: false, path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize }
 }
 
 // Keep the imported-constant regression in the Go-free compiler kit.

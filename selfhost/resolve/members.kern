@@ -117,7 +117,9 @@ impl Typing {
 
     // Primitive IDs and declaration IDs occupy separate namespaces.
     func owner_key(view self, owner: usize) -> usize {
-        if owner == BOOL || numeric(owner) { return self.symbols.len() + owner }
+        // A cached check appends temporary locals to symbols. The primitive
+        // range stays at the end of the original member table.
+        if owner == BOOL || numeric(owner) { return self.member_lists.len() - UNIT + owner }
         t := self.shape(owner)
         if t.tag == NAMED { return t.key }
         return 0usize

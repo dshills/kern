@@ -14,6 +14,7 @@ struct DevSession nocopy {
     baseline: TestBaseline; objects: DevObjects
     images: Vec[DevImage]; newest: usize
     watch: str.String; pending: str.String
+    check_cache: Option[DevCheckCache]
 }
 
 struct DevCycle nocopy {
@@ -29,7 +30,7 @@ func new_dev(opt: usize) -> DevSession {
         seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
         config: str.String.new(), runtime: str.String.new(), current: false,
         baseline: new_baseline(), objects: empty_objects(), images: Vec[DevImage].new(), newest: 0usize,
-        watch: str.String.new(), pending: str.String.new() }
+        watch: str.String.new(), pending: str.String.new(), check_cache: None }
 }
 
 func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
@@ -235,11 +236,18 @@ impl DevCycle {
 impl DevSession {
     func cycle(edit self, cfg: edit[Driver], host: edit[str.String], cwd: view[]u8, action: view[]u8, watch: bool) -> Result[i32, io.IoErr] {
         started := time.now()
+        if !watch && str.equal(action, "check") && self.valid {
+            match self.try_fast_check(cfg, cwd, started)? {
+                Some(code) => return Ok(code)
+                None => {}
+            }
+        }
         first := str.String.new()
         if cfg.files.len() != 0usize { first.push_str(cfg.files.get(0usize).as_view()) }
         g := new_graph()
         g.prior = take(self.last)
         g.snapshot = watch
+        g.record_fast = str.equal(action, "check") && !cfg.once
         c := DevCycle { action: str.String.from(action), started: started, root: root_dir(cwd, first.as_view()),
             graph: g, manifest_data: str.String.new(), errors: new_diagnostics(), names: Vec[str.String].new(),
             next: new_baseline(), mode: str.String.new(), initializers: Vec[str.String].new(),
@@ -278,12 +286,16 @@ impl DevSession {
         if !had_valid { c.graph.prior.clear() }
         c.inventory(same, partial)
         if c.errors.len() == 0usize {
-            match self.execute(cfg, c, same) {
-                Ok(u) => {}
-                Err(e) => {
-                    self.current = false
-                    c.errors.add("", 0usize, 0usize, "INTERNAL", "development cycle I/O failure")
-                    c.status = 3i32
+            if c.action.equals("check") {
+                self.check_cycle(cfg, c, same, partial)
+            } else {
+                match self.execute(cfg, c, same) {
+                    Ok(u) => {}
+                    Err(e) => {
+                        self.current = false
+                        c.errors.add("", 0usize, 0usize, "INTERNAL", "development cycle I/O failure")
+                        c.status = 3i32
+                    }
                 }
             }
         }
@@ -295,6 +307,7 @@ impl DevSession {
             self.valid = true
             return c.reply(cfg, self.seq)
         }
+        if !same && !partial && !c.action.equals("check") { self.check_cache = None }
         self.config = replace(c.manifest_data, str.String.new())
         self.last = checked_units(c.graph)
         return c.reply(cfg, self.seq)

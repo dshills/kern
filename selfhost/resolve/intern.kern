@@ -44,4 +44,16 @@ impl Typing {
         with cell := self.type_slots.at(slot) { cell = id }
         return id
     }
+
+    func truncate_types(edit self, keep: usize) {
+        if self.arena.len() <= keep { return }
+        self.arena.resize(keep, zero[Ty]())
+        size := self.type_slots.len()
+        self.type_slots.clear()
+        self.type_slots.resize(size, 0usize)
+        for id in (UNIT + 1usize)..self.arena.len() {
+            slot := self.type_slot(self.arena.as_view()[id])
+            with cell := self.type_slots.at(slot) { cell = id }
+        }
+    }
 }

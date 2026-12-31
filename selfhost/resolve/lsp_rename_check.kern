@@ -101,7 +101,7 @@ impl RenamePlan {
                 data.extend(f.ast.source()[cursor:])
                 ast := syntax.ParseFile(data, f.standard)
                 if !ast.valid() { return false }
-                after.files.push(Unit { path: str.String.from(f.path.as_view()), ast: ast, mid: f.mid, standard: f.standard, partial: false, dirty: Vec[usize].new() })
+                after.files.push(Unit { path: str.String.from(f.path.as_view()), ast: ast, mid: f.mid, standard: f.standard, partial: false, dirty: Vec[usize].new(), dev_meta_valid: false, dev_has_budget: false, dev_needs_instances: false })
             }
         }
         return true

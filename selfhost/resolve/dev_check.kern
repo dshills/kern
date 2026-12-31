@@ -1,0 +1,851 @@
+// Persistent declaration-level semantic snapshot for dev check sessions.
+// Reuses resolved module tables, interned types, signatures, bounds, impls
+// and members across body-only and initializer-only edits, checking only
+// dirty bodies in a temporary scratch tail that is rolled back after every
+// cycle regardless of success or failure.
+module resolve
+import "std/io"
+import "std/str"
+import "std/time"
+import "syntax"
+
+struct CachedItem { id: usize; fact: usize; scope: usize }
+struct SavedNode { id: usize; old_node: usize }
+struct SavedLoan { id: usize; old_loan: usize }
+struct DirtyWork { file: usize; offset: usize; node: usize; kind: u32; scope: usize }
+struct ChangedSource nocopy { file: usize; data: Vec[u8] }
+struct ScanRangeResult nocopy { ok: bool; changed: Vec[ChangedSource] }
+
+func scan_file_range_into(files: view[Vec[Option[Unit]]], core_raw: view[]u8, lo: usize, hi: usize,
+                          scratch: edit[Vec[u8]], changed: edit[Vec[ChangedSource]]) -> bool {
+    for i in lo..hi {
+        match files.get(i) {
+            None => return false
+            Some(unit) => {
+                match read_regular_file_into(unit.path.as_view(), scratch) {
+                    Err(e) => return false
+                    Ok(u) => {
+                        same_bytes := false
+                        if i == 0usize && unit.standard {
+                            same_bytes = str.equal(core_raw, scratch.as_view())
+                        } else {
+                            same_bytes = str.equal(unit.ast.source(), scratch.as_view())
+                        }
+                        if !same_bytes {
+                            if unit.standard { return false }
+                            changed.push(ChangedSource { file: i, data: copy(scratch) })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
+func scan_file_range(files: view[Vec[Option[Unit]]], core_raw: view[]u8, lo: usize, hi: usize) -> ScanRangeResult {
+    scratch := Vec[u8].new()
+    changed := Vec[ChangedSource].new()
+    ok := scan_file_range_into(files, core_raw, lo, hi, scratch, changed)
+    return ScanRangeResult { ok: ok, changed: changed }
+}
+
+func append_scan_result(res: own ScanRangeResult, dst: edit[Vec[ChangedSource]]) -> bool {
+    if !res.ok { return false }
+    if res.changed.len() == 0usize { return true }
+    // Reverse twice or copy? Usually 0 or 1 changed file; pop into rev then pop into dst.
+    rev := Vec[ChangedSource].new()
+    while res.changed.len() > 0usize {
+        match res.changed.pop() { Some(x) => rev.push(x); None => break }
+    }
+    while rev.len() > 0usize {
+        match rev.pop() { Some(x) => dst.push(x); None => break }
+    }
+    return true
+}
+
+struct DevCheckCache nocopy {
+    idx: Index
+    typing: Typing
+    base_decls: usize
+    base_symbols: usize
+    base_arena: usize
+    base_nodes: usize
+    base_second: usize
+    base_loans: usize
+    file_headers_ready: Vec[bool]
+    file_headers: Vec[Vec[CachedItem]]
+    // Fast-path verification metadata for warm check cycles.
+    fast_ready: bool
+    root: str.String
+    has_manifest: bool
+    manifest_path: str.String
+    dirs: Vec[DirScan]
+    core_raw: Vec[u8]
+    modules: usize
+    unit_needs_inst: Vec[bool]
+    scratch: Vec[u8]
+}
+
+func new_check_cache(root: view[]u8, g: edit[Graph], idx: own Index, typing: own Typing) -> DevCheckCache {
+    idx.bindings.clear()
+    idx.locals.clear()
+    typing.cap_uses.clear()
+    typing.callback_exits.clear()
+    typing.ownership_issues.items.clear()
+    typing.pending.clear()
+    typing.providers.clear()
+    typing.unsafe_uses.clear()
+    typing.deferred = 0usize
+    typing.check_instances = false
+    typing.context = 0usize
+    typing.offset = 0usize
+    typing.return_type = UNIT
+    typing.has_unsafe = false
+    typing.inside_unsafe = false
+    ready := Vec[bool].new()
+    headers := Vec[Vec[CachedItem]].new()
+    unit_needs_inst := Vec[bool].new()
+    modules := 0usize
+    fast_ok := g.record_fast && g.fast_dirs_ok && g.core_raw.len() != 0usize
+    for i in 0usize..g.files.len() {
+        ready.push(false)
+        headers.push(Vec[CachedItem].new())
+        inst := false
+        with f := g.files.get(i) {
+            if !f.standard && f.mid == i { modules = modules + 1usize }
+        }
+        if !g.files.get(i).standard {
+            if !g.files.at(i).dev_meta(inst) { fast_ok = false }
+        }
+        unit_needs_inst.push(inst)
+    }
+    manifest_path := io.join(root, "kern.mod")
+    has_manifest := regular(manifest_path.as_view())
+    base_decls := idx.decls.len()
+    base_symbols := typing.symbols.len()
+    base_arena := typing.arena.len()
+    base_nodes := typing.ids.len()
+    base_second := typing.second.len()
+    base_loans := typing.constant_loans.len()
+    return DevCheckCache {
+        idx: idx,
+        typing: typing,
+        base_decls: base_decls,
+        base_symbols: base_symbols,
+        base_arena: base_arena,
+        base_nodes: base_nodes,
+        base_second: base_second,
+        base_loans: base_loans,
+        file_headers_ready: ready,
+        file_headers: headers,
+        fast_ready: fast_ok,
+        root: str.String.from(root),
+        has_manifest: has_manifest,
+        manifest_path: str.String.from(manifest_path.as_view()),
+        dirs: take(g.dir_scans),
+        core_raw: take(g.core_raw),
+        modules: modules,
+        unit_needs_inst: unit_needs_inst,
+        scratch: Vec[u8].new()
+    }
+}
+
+func same_dir_scan(scan: view[DirScan]) -> bool {
+    match io.list_dir(scan.path.as_view()) {
+        Err(e) => return false
+        Ok(names) => {
+            pi := 0usize
+            ti := 0usize
+            for item in names.as_view() {
+                with name := item.as_view() {
+                    if !str.ends_with(name, ".kern") { continue }
+                    if str.ends_with(name, "_test.kern") {
+                        if scan.scan_test {
+                            if ti >= scan.tests.len() || !str.equal(scan.tests.get(ti).as_view(), name) { return false }
+                            ti = ti + 1usize
+                        }
+                    } else if scan.scan_prod {
+                        if pi >= scan.prod.len() || !str.equal(scan.prod.get(pi).as_view(), name) { return false }
+                        pi = pi + 1usize
+                    }
+                }
+            }
+            if scan.scan_prod && pi != scan.prod.len() { return false }
+            if scan.scan_test && ti != scan.tests.len() { return false }
+            return true
+        }
+    }
+}
+
+func collect_cached_items(f: view[Unit], file: usize, list: usize, base_off: usize, idx: view[Index], c: view[Typing], items: edit[Vec[CachedItem]]) {
+    for i in 0usize..f.ast.child_count(list) {
+        n := f.ast.child(list, i)
+        k := f.ast.kind(n)
+        if k == syntax.N_IMPL {
+            tps := f.ast.child(n, 0usize)
+            for j in 0usize..f.ast.child_count(tps) {
+                tp := f.ast.child(tps, j)
+                items.push(CachedItem { id: c.ids.as_view()[base_off + tp], fact: 0usize, scope: 0usize })
+            }
+            target := f.ast.child(n, 2usize)
+            if f.ast.kind(target) == syntax.N_TNAME {
+                args := f.ast.child(target, 0usize)
+                for j in 0usize..f.ast.child_count(args) {
+                    arg := f.ast.child(args, j)
+                    id := c.ids.as_view()[base_off + arg]
+                    owner_tp := 0usize
+                    if id != 0usize && c.symbols.as_view()[id].kind == syntax.N_TP {
+                        d := idx.decls.as_view()[id - 1usize]
+                        if d.at.file == file && d.at.node == arg { owner_tp = id }
+                    }
+                    items.push(CachedItem { id: owner_tp, fact: 0usize, scope: 0usize })
+                }
+            }
+            collect_cached_items(f, file, f.ast.child(n, 3usize), base_off, idx, c, items)
+            dtor := f.ast.child(n, 4usize)
+            if dtor != 0usize {
+                items.push(CachedItem { id: c.ids.as_view()[base_off + dtor], fact: c.facts.as_view()[base_off + dtor], scope: base_off + dtor })
+            }
+        } else if k == syntax.N_FUNC {
+            items.push(CachedItem { id: c.ids.as_view()[base_off + n], fact: c.facts.as_view()[base_off + n], scope: base_off + n })
+            tps := f.ast.child(n, 1usize)
+            for j in 0usize..f.ast.child_count(tps) {
+                tp := f.ast.child(tps, j)
+                items.push(CachedItem { id: c.ids.as_view()[base_off + tp], fact: 0usize, scope: 0usize })
+            }
+            params := f.ast.child(n, 2usize)
+            for j in 0usize..f.ast.child_count(params) {
+                p := f.ast.child(params, j)
+                items.push(CachedItem { id: c.ids.as_view()[base_off + p], fact: c.facts.as_view()[base_off + p], scope: 0usize })
+            }
+            needs := f.ast.child(n, 8usize)
+            for j in 0usize..f.ast.child_count(needs) {
+                cap := f.ast.child(needs, j)
+                items.push(CachedItem { id: c.ids.as_view()[base_off + cap], fact: c.facts.as_view()[base_off + cap], scope: 0usize })
+            }
+        } else if k == syntax.N_CONST || k == syntax.N_GLOBAL {
+            items.push(CachedItem { id: c.ids.as_view()[base_off + n], fact: c.facts.as_view()[base_off + n], scope: 0usize })
+        }
+    }
+}
+
+impl DevCheckCache {
+    func remap_decl_node(edit self, id: usize, new_node: usize, saved_nodes: edit[Vec[SavedNode]]) {
+        if id == 0usize { return }
+        old_node := self.typing.symbols.as_view()[id].node
+        saved_nodes.push(SavedNode { id: id, old_node: old_node })
+        with sym := self.typing.symbols.at(id) { sym.node = new_node }
+        with d := self.idx.decls.at(id - 1usize) { d.at.node = new_node }
+    }
+
+    func resolve_dirty_list(edit self, f: view[Unit], file: usize, list: usize, new_off: usize, items: view[]CachedItem,
+                            pos: edit[usize], saved_nodes: edit[Vec[SavedNode]], work: edit[Vec[DirtyWork]], errors: edit[Diagnostics]) {
+        for i in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            k := f.ast.kind(n)
+            if k == syntax.N_IMPL {
+                mark := self.idx.locals.len()
+                tps := f.ast.child(n, 0usize)
+                for j in 0usize..f.ast.child_count(tps) {
+                    tp := f.ast.child(tps, j)
+                    item := items[pos]
+                    pos = pos + 1usize
+                    if item.id != 0usize {
+                        self.remap_decl_node(item.id, tp, saved_nodes)
+                        self.idx.locals.push(item.id)
+                    }
+                }
+                target := f.ast.child(n, 2usize)
+                if f.ast.kind(target) == syntax.N_TNAME {
+                    args := f.ast.child(target, 0usize)
+                    for j in 0usize..f.ast.child_count(args) {
+                        arg := f.ast.child(args, j)
+                        item := items[pos]
+                        pos = pos + 1usize
+                        if item.id != 0usize {
+                            self.remap_decl_node(item.id, arg, saved_nodes)
+                            self.idx.locals.push(item.id)
+                        }
+                    }
+                }
+                self.resolve_dirty_list(f, file, f.ast.child(n, 3usize), new_off, items, pos, saved_nodes, work, errors)
+                dtor := f.ast.child(n, 4usize)
+                if dtor != 0usize {
+                    item := items[pos]
+                    pos = pos + 1usize
+                    if f.check_body(dtor) {
+                        with x := self.typing.ids.at(new_off + dtor) { x = item.id }
+                        with y := self.typing.facts.at(new_off + dtor) { y = item.fact }
+                        self.remap_decl_node(item.id, dtor, saved_nodes)
+                        dmark := self.idx.locals.len()
+                        if item.id != 0usize { self.idx.locals.push(item.id) }
+                        self.idx.walk(f, f.ast.child(dtor, 0usize), self.idx.locals.len(), errors)
+                        self.idx.locals.resize(dmark, 0usize)
+                        work.push(DirtyWork { file: file, offset: new_off, node: dtor, kind: syntax.N_DESTRUCTOR, scope: item.scope })
+                    }
+                }
+                self.idx.locals.resize(mark, 0usize)
+            } else if k == syntax.N_FUNC {
+                fn_item := items[pos]
+                pos = pos + 1usize
+                tps := f.ast.child(n, 1usize)
+                params := f.ast.child(n, 2usize)
+                needs := f.ast.child(n, 8usize)
+                dirty := f.check_body(n)
+                if !dirty {
+                    pos = pos + f.ast.child_count(tps) + f.ast.child_count(params) + f.ast.child_count(needs)
+                } else {
+                    with x := self.typing.ids.at(new_off + n) { x = fn_item.id }
+                    with y := self.typing.facts.at(new_off + n) { y = fn_item.fact }
+                    fmark := self.idx.locals.len()
+                    for j in 0usize..f.ast.child_count(tps) {
+                        tp := f.ast.child(tps, j)
+                        item := items[pos]
+                        pos = pos + 1usize
+                        if item.id != 0usize {
+                            with x := self.typing.ids.at(new_off + tp) { x = item.id }
+                            self.remap_decl_node(item.id, tp, saved_nodes)
+                            self.idx.locals.push(item.id)
+                        }
+                    }
+                    for j in 0usize..f.ast.child_count(params) {
+                        p := f.ast.child(params, j)
+                        item := items[pos]
+                        pos = pos + 1usize
+                        if item.id != 0usize {
+                            with x := self.typing.ids.at(new_off + p) { x = item.id }
+                            with y := self.typing.facts.at(new_off + p) { y = item.fact }
+                            self.remap_decl_node(item.id, p, saved_nodes)
+                            self.idx.locals.push(item.id)
+                        }
+                    }
+                    for j in 0usize..f.ast.child_count(needs) {
+                        cap := f.ast.child(needs, j)
+                        item := items[pos]
+                        pos = pos + 1usize
+                        if item.id != 0usize {
+                            with x := self.typing.ids.at(new_off + cap) { x = item.id }
+                            with y := self.typing.facts.at(new_off + cap) { y = item.fact }
+                            self.remap_decl_node(item.id, cap, saved_nodes)
+                            self.idx.locals.push(item.id)
+                        }
+                    }
+                    body := f.ast.child(n, 5usize)
+                    if body != 0usize {
+                        self.idx.walk(f, body, self.idx.locals.len(), errors)
+                    }
+                    self.idx.locals.resize(fmark, 0usize)
+                    work.push(DirtyWork { file: file, offset: new_off, node: n, kind: syntax.N_FUNC, scope: fn_item.scope })
+                }
+            } else if k == syntax.N_CONST || k == syntax.N_GLOBAL {
+                item := items[pos]
+                pos = pos + 1usize
+                if f.check_body(n) {
+                    with x := self.typing.ids.at(new_off + n) { x = item.id }
+                    with y := self.typing.facts.at(new_off + n) { y = item.fact }
+                    init := f.ast.child(n, 1usize)
+                    if init != 0usize {
+                        self.idx.walk(f, init, 0usize, errors)
+                    }
+                    work.push(DirtyWork { file: file, offset: new_off, node: n, kind: k, scope: 0usize })
+                }
+            }
+        }
+    }
+
+    func rollback(edit self, saved_nodes: view[Vec[SavedNode]], saved_loans: view[Vec[SavedLoan]]) {
+        i := saved_nodes.len()
+        while i > 0usize {
+            i = i - 1usize
+            s := saved_nodes.as_view()[i]
+            with sym := self.typing.symbols.at(s.id) { sym.node = s.old_node }
+            with d := self.idx.decls.at(s.id - 1usize) { d.at.node = s.old_node }
+        }
+        i = saved_loans.len()
+        while i > 0usize {
+            i = i - 1usize
+            s := saved_loans.as_view()[i]
+            with sym := self.typing.symbols.at(s.id) { sym.constant_loan = s.old_loan }
+        }
+        while self.typing.constant_loans.len() > self.base_loans {
+            dropped := self.typing.constant_loans.pop()
+        }
+        self.idx.decls.resize(self.base_decls, zero[Decl]())
+        self.idx.bindings.clear()
+        self.idx.locals.clear()
+        self.typing.symbols.resize(self.base_symbols, zero[SymbolType]())
+        while self.typing.labels.len() > self.base_symbols {
+            dropped := self.typing.labels.pop()
+        }
+        self.typing.ids.resize(self.base_nodes, 0usize)
+        self.typing.facts.resize(self.base_nodes, 0usize)
+        self.typing.call_modes.resize(self.base_nodes, zero[CallMode]())
+        self.typing.second.resize(self.base_second, zero[SecondBinding]())
+        self.typing.cap_uses.clear()
+        self.typing.callback_exits.clear()
+        self.typing.ownership_issues.items.clear()
+        self.typing.pending.clear()
+        self.typing.providers.clear()
+        self.typing.unsafe_uses.clear()
+        self.typing.deferred = 0usize
+        self.typing.check_instances = false
+        self.typing.context = 0usize
+        self.typing.offset = 0usize
+        self.typing.return_type = UNIT
+        self.typing.has_unsafe = false
+        self.typing.inside_unsafe = false
+        self.typing.truncate_types(self.base_arena)
+    }
+
+    func prepare_file_headers(edit self, file: usize, old: view[Unit]) {
+        if self.file_headers_ready.as_view()[file] { return }
+        items := Vec[CachedItem].new()
+        collect_cached_items(old, file, old.ast.declarations(), self.typing.offsets.as_view()[file], self.idx, self.typing, items)
+        with slot := self.file_headers.at(file) { slot = items }
+        with flag := self.file_headers_ready.at(file) { flag = true }
+    }
+
+    func finish_dirty_work(edit self, changed: view[Vec[Unit]], file_map: view[Vec[usize]], file_offs: view[Vec[usize]],
+                           work: view[Vec[DirtyWork]], same_instances: bool, saved_nodes: view[Vec[SavedNode]],
+                           saved_loans: edit[Vec[SavedLoan]], errors: edit[Diagnostics]) -> bool {
+        // Materialize newly resolved local declarations and bindings into Typing.
+        for d_idx in self.base_decls..self.idx.decls.len() {
+            d := self.idx.decls.as_view()[d_idx]
+            id := self.typing.symbols.len()
+            n := d.at.node
+            slot := file_offs.as_view()[d.at.file] + n
+            if d.second {
+                self.typing.second.push(SecondBinding { slot: slot, id: id })
+            } else {
+                with x := self.typing.ids.at(slot) { x = id }
+            }
+            info := zero[SymbolType]()
+            info.kind = d.kind
+            info.node = n
+            cu_idx := file_map.as_view()[d.at.file]
+            with f := changed.get(cu_idx) {
+                info.mid = f.mid
+                info.standard = f.standard
+                info.prelude = f.standard && f.mid == 0usize
+                if d.kind == syntax.N_PARAM { info.convention = usize(f.ast.number(n)) }
+                if d.kind == syntax.N_CAPREF {
+                    self.typing.labels.push(str.String.from(f.ast.spelling(n)))
+                } else {
+                    self.typing.labels.push(str.String.new())
+                }
+            }
+            self.typing.symbols.push(info)
+        }
+        for b in self.idx.bindings.as_view() {
+            slot := file_offs.as_view()[b.use_site.file] + b.use_site.node
+            local := self.typing.ids.as_view()[slot]
+            kind := self.typing.symbols.as_view()[local].kind
+            if kind == syntax.N_CAPREF || kind == syntax.N_PBIND {
+                with x := self.typing.symbols.at(local) { x.capability = b.id }
+            } else {
+                with x := self.typing.ids.at(slot) { x = b.id }
+            }
+        }
+
+        // Phase 2: Type-check dirty bodies and initializers in file order.
+        for w in work.as_view() {
+            cu_idx := file_map.as_view()[w.file]
+            with f := changed.get(cu_idx) {
+                self.typing.offset = w.offset
+                self.typing.pending.clear()
+                first_error := errors.len()
+                if w.kind == syntax.N_DESTRUCTOR {
+                    self.typing.check_dtor_body(f, w.node, w.scope, errors)
+                } else if w.kind == syntax.N_FUNC {
+                    if f.ast.child(w.node, 5usize) != 0usize {
+                        self.typing.check_func_body(f, w.node, w.scope, errors)
+                    }
+                } else {
+                    id := self.typing.ids.as_view()[w.offset + w.node]
+                    if id != 0usize && w.kind == syntax.N_CONST {
+                        saved_loans.push(SavedLoan { id: id, old_loan: self.typing.symbols.as_view()[id].constant_loan })
+                    }
+                    self.typing.check_value_init(f, w.node, w.kind, errors)
+                }
+                for j in first_error..errors.len() {
+                    with d := errors.items.at(j) {
+                        if d.code.equals("ATOMIC_INVALID_ORDERING") && self.idx.shadows_order(f, w.file, d) { d.fix = None }
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Flow and ownership checks on dirty functions and destructors.
+        typed := errors.len() == 0usize
+        for w in work.as_view() {
+            cu_idx := file_map.as_view()[w.file]
+            with f := changed.get(cu_idx) {
+                self.typing.offset = w.offset
+                if w.kind == syntax.N_DESTRUCTOR {
+                    if typed {
+                        self.typing.ownership_with_context(f, w.node, f.ast.child(w.node, 0usize), UNIT, w.scope, errors)
+                    }
+                } else if w.kind == syntax.N_FUNC {
+                    body := f.ast.child(w.node, 5usize)
+                    if typed {
+                        self.typing.ownership_with_context(f, w.node, body, self.typing.shape(self.typing.fact(w.node)).b, w.scope, errors)
+                    } else if body != 0usize {
+                        params := new_flow(false)
+                        self.typing.flow_params(f, f.ast.child(w.node, 2usize), params, errors)
+                    }
+                }
+            }
+        }
+
+        if errors.len() == 0usize && self.typing.check_instances && !same_instances {
+            self.rollback(saved_nodes, saved_loans)
+            return false
+        }
+        if errors.len() == 0usize && self.typing.deferred != 0usize {
+            errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types")
+        }
+        self.rollback(saved_nodes, saved_loans)
+        return true
+    }
+
+    func check_partial_units(edit self, prior: view[Vec[Option[Unit]]], changed_files: view[Vec[usize]], changed: view[Vec[Unit]],
+                             same_instances: bool, errors: edit[Diagnostics]) -> bool {
+        if self.file_headers_ready.len() != prior.len() { return false }
+        saved_nodes := Vec[SavedNode].new()
+        saved_loans := Vec[SavedLoan].new()
+        work := Vec[DirtyWork].new()
+        file_offs := Vec[usize].new()
+        file_offs.resize(prior.len(), 0usize)
+        file_map := Vec[usize].new()
+        file_map.resize(prior.len(), 0usize)
+
+        for ci in 0usize..changed.len() {
+            file := changed_files.as_view()[ci]
+            with slot := file_map.at(file) { slot = ci }
+            with f := changed.get(ci) {
+                if f.dirty.len() == 0usize { continue }
+                if !self.file_headers_ready.as_view()[file] {
+                    match prior.get(file) {
+                        None => { self.rollback(saved_nodes, saved_loans); return false }
+                        Some(old) => self.prepare_file_headers(file, old)
+                    }
+                }
+                new_off := self.typing.ids.len()
+                with off_slot := file_offs.at(file) { off_slot = new_off }
+                count := f.ast.node_count()
+                self.typing.ids.resize(new_off + count, 0usize)
+                self.typing.facts.resize(new_off + count, 0usize)
+                self.typing.call_modes.resize(new_off + count, zero[CallMode]())
+                self.idx.file = file
+                pos := 0usize
+                headers := take(self.file_headers.at(file))
+                self.resolve_dirty_list(f, file, f.ast.declarations(), new_off, headers.as_view(), pos, saved_nodes, work, errors)
+                with slot := self.file_headers.at(file) { slot = headers }
+            }
+        }
+        if errors.len() != 0usize {
+            self.rollback(saved_nodes, saved_loans)
+            return true
+        }
+        return self.finish_dirty_work(changed, file_map, file_offs, work, same_instances, saved_nodes, saved_loans, errors)
+    }
+
+    func check_partial(edit self, g: view[Graph], errors: edit[Diagnostics]) -> bool {
+        if self.file_headers_ready.len() != g.files.len() { return false }
+        saved_nodes := Vec[SavedNode].new()
+        saved_loans := Vec[SavedLoan].new()
+        work := Vec[DirtyWork].new()
+        file_offs := Vec[usize].new()
+        file_offs.resize(g.files.len(), 0usize)
+
+        // Phase 1: Lazily capture baseline header items for edited files and
+        // resolve only dirty bodies/initializers into the scratch tail.
+        for i in 0usize..g.files.len() {
+            with f := g.files.get(i) {
+                if f.dirty.len() == 0usize { continue }
+                if !self.file_headers_ready.as_view()[i] {
+                    match g.prior.get(i) {
+                        None => { self.rollback(saved_nodes, saved_loans); return false }
+                        Some(old) => self.prepare_file_headers(i, old)
+                    }
+                }
+                new_off := self.typing.ids.len()
+                with off_slot := file_offs.at(i) { off_slot = new_off }
+                count := f.ast.node_count()
+                self.typing.ids.resize(new_off + count, 0usize)
+                self.typing.facts.resize(new_off + count, 0usize)
+                self.typing.call_modes.resize(new_off + count, zero[CallMode]())
+                self.idx.file = i
+                pos := 0usize
+                headers := take(self.file_headers.at(i))
+                self.resolve_dirty_list(f, i, f.ast.declarations(), new_off, headers.as_view(), pos, saved_nodes, work, errors)
+                with slot := self.file_headers.at(i) { slot = headers }
+            }
+        }
+        if errors.len() != 0usize {
+            self.rollback(saved_nodes, saved_loans)
+            return true
+        }
+
+        // The complete graph uses the original file indices. Share the
+        // same typing, ownership and rollback logic with the compact path.
+        file_map := Vec[usize].new()
+        for i in 0usize..g.files.len() { file_map.push(i) }
+        return self.finish_dirty_work(g.files, file_map, file_offs, work, g.same_instances, saved_nodes, saved_loans, errors)
+    }
+}
+
+impl DevSession {
+    // Fast-path check for warm sessions: verify manifest, directory listings
+    // and actual file bytes without reconstructing Graph, NameTables or import
+    // edges. Falls back to the full cycle on any structural or I/O change.
+    func try_fast_check(edit self, cfg: view[Driver], cwd: view[]u8, started: time.Instant) -> Result[Option[i32], io.IoErr] {
+        match replace(self.check_cache, None) {
+            None => return Ok(None)
+            Some(cache) => {
+                if !cache.fast_ready || cache.file_headers_ready.len() != self.last.len() || self.last.len() == 0usize {
+                    self.check_cache = Some(cache)
+                    return Ok(None)
+                }
+                first := str.String.new()
+                if cfg.files.len() != 0usize { first.push_str(cfg.files.get(0usize).as_view()) }
+                root := root_dir(cwd, first.as_view())
+                if !cache.root.equals(root.as_view()) {
+                    self.check_cache = Some(cache)
+                    return Ok(None)
+                }
+                if cache.has_manifest {
+                    match read_regular_file_into(cache.manifest_path.as_view(), cache.scratch) {
+                        Err(e) => { self.check_cache = Some(cache); return Ok(None) }
+                        Ok(u) => {
+                            if !self.config.equals(cache.scratch.as_view()) {
+                                self.check_cache = Some(cache)
+                                return Ok(None)
+                            }
+                        }
+                    }
+                } else if regular(cache.manifest_path.as_view()) {
+                    self.check_cache = Some(cache)
+                    return Ok(None)
+                }
+                dirs_ok := true
+                for dir in cache.dirs.as_view() {
+                    if !same_dir_scan(dir) {
+                        dirs_ok = false
+                        break
+                    }
+                }
+                if !dirs_ok {
+                    self.check_cache = Some(cache)
+                    return Ok(None)
+                }
+                changed_src := Vec[ChangedSource].new()
+                scan_ok := true
+                n_files := self.last.len()
+                if n_files >= 48usize {
+                    q1 := n_files / 4usize
+                    q2 := n_files / 2usize
+                    q3 := (n_files * 3usize) / 4usize
+                    with scope := thread.scope() {
+                        t1 := scope.spawn(scan_file_range, self.last, cache.core_raw.as_view(), q1, q2)
+                        t2 := scope.spawn(scan_file_range, self.last, cache.core_raw.as_view(), q2, q3)
+                        t3 := scope.spawn(scan_file_range, self.last, cache.core_raw.as_view(), q3, n_files)
+                        scan_ok = scan_file_range_into(self.last, cache.core_raw.as_view(), 0usize, q1, cache.scratch, changed_src)
+                        match move t1 {
+                            Ok(h) => { if !append_scan_result(h.get(), changed_src) { scan_ok = false } }
+                            Err(e) => { if !scan_file_range_into(self.last, cache.core_raw.as_view(), q1, q2, cache.scratch, changed_src) { scan_ok = false } }
+                        }
+                        match move t2 {
+                            Ok(h) => { if !append_scan_result(h.get(), changed_src) { scan_ok = false } }
+                            Err(e) => { if !scan_file_range_into(self.last, cache.core_raw.as_view(), q2, q3, cache.scratch, changed_src) { scan_ok = false } }
+                        }
+                        match move t3 {
+                            Ok(h) => { if !append_scan_result(h.get(), changed_src) { scan_ok = false } }
+                            Err(e) => { if !scan_file_range_into(self.last, cache.core_raw.as_view(), q3, n_files, cache.scratch, changed_src) { scan_ok = false } }
+                        }
+                    }
+                } else {
+                    scan_ok = scan_file_range_into(self.last, cache.core_raw.as_view(), 0usize, n_files, cache.scratch, changed_src)
+                }
+                if !scan_ok {
+                    self.check_cache = Some(cache)
+                    return Ok(None)
+                }
+                if changed_src.len() == 0usize {
+                    self.seq = self.seq + 1u64
+                    rechecked := Vec[str.String].new()
+                    names := Vec[str.String].new()
+                    initializers := Vec[str.String].new()
+                    errors := new_diagnostics()
+                    modules := cache.modules
+                    self.check_cache = Some(cache)
+                    code := write_dev_reply(cfg, self.seq, "check", started, modules, rechecked, names, initializers,
+                        self.last.len(), "", 0i32, errors)?
+                    return Ok(Some(code))
+                }
+                names := Vec[str.String].new()
+                initializers := Vec[str.String].new()
+                changed_files := Vec[usize].new()
+                changed_units := Vec[Unit].new()
+                is_changed := Vec[bool].new()
+                is_changed.resize(self.last.len(), false)
+                instances := false
+                for ci in 0usize..changed_src.len() {
+                    file := changed_src.get(ci).file
+                    with flag := is_changed.at(file) { flag = true }
+                    ast := syntax.ParseFile(take(changed_src.at(ci).data), false)
+                    if !ast.valid() {
+                        self.check_cache = Some(cache)
+                        return Ok(None)
+                    }
+                    ok_change := false
+                    path_copy := str.String.new()
+                    mid := 0usize
+                    match self.last.get(file) {
+                        None => {}
+                        Some(old) => {
+                            if str.equal(ast.module_name(), old.ast.module_name()) {
+                                path_copy = str.String.from(old.path.as_view())
+                                mid = old.mid
+                                ok_change = true
+                            }
+                        }
+                    }
+                    if !ok_change {
+                        self.check_cache = Some(cache)
+                        return Ok(None)
+                    }
+                    unit := Unit { partial: true, dirty: Vec[usize].new(),
+                        dev_meta_valid: false, dev_has_budget: false, dev_needs_instances: false,
+                        path: path_copy, ast: ast, mid: mid, standard: false }
+                    match self.last.get(file) {
+                        None => { self.check_cache = Some(cache); return Ok(None) }
+                        Some(old) => {
+                            if !unit.changes(old, names, initializers, instances) {
+                                self.check_cache = Some(cache)
+                                return Ok(None)
+                            }
+                        }
+                    }
+                    changed_files.push(file)
+                    changed_units.push(unit)
+                }
+                if !instances {
+                    for i in 0usize..self.last.len() {
+                        if !is_changed.as_view()[i] && cache.unit_needs_inst.as_view()[i] {
+                            instances = true
+                            break
+                        }
+                    }
+                }
+                same_instances := false
+                if instances {
+                    if initializers.len() != 0usize {
+                        self.check_cache = Some(cache)
+                        return Ok(None)
+                    }
+                    for ci in 0usize..changed_units.len() {
+                        file := changed_files.as_view()[ci]
+                        match self.last.get(file) {
+                            None => { self.check_cache = Some(cache); return Ok(None) }
+                            Some(old) => {
+                                if !numeric_edits(old.ast, changed_units.get(ci).ast) {
+                                    self.check_cache = Some(cache)
+                                    return Ok(None)
+                                }
+                            }
+                        }
+                    }
+                    same_instances = true
+                }
+                errors := new_diagnostics()
+                if !cache.check_partial_units(self.last, changed_files, changed_units, same_instances, errors) {
+                    self.check_cache = Some(cache)
+                    return Ok(None)
+                }
+                rechecked := Vec[str.String].new()
+                for i in 0usize..self.last.len() {
+                    match self.last.get(i) {
+                        None => {}
+                        Some(u) => {
+                            if u.standard || u.mid != i { continue }
+                            dirty_mod := false
+                            for ci in 0usize..changed_units.len() {
+                                if changed_units.get(ci).mid == i && changed_units.get(ci).dirty.len() != 0usize {
+                                    dirty_mod = true
+                                    break
+                                }
+                            }
+                            if dirty_mod { rechecked.push(str.String.from(u.ast.module_name())) }
+                        }
+                    }
+                }
+                reused := self.last.len() - changed_units.len()
+                self.seq = self.seq + 1u64
+                self.current = false
+                if errors.len() == 0usize {
+                    while changed_units.len() > 0usize {
+                        f_idx := changed_files.as_view()[changed_units.len() - 1usize]
+                        match changed_units.pop() {
+                            None => break
+                            Some(new_u) => {
+                                new_u.partial = false
+                                new_u.dirty.clear()
+                                inst := false
+                                ok_meta := new_u.dev_meta(inst)
+                                with slot_inst := cache.unit_needs_inst.at(f_idx) { slot_inst = inst }
+                                with slot := self.last.at(f_idx) { slot = Some(new_u) }
+                            }
+                        }
+                    }
+                }
+                modules := cache.modules
+                self.check_cache = Some(cache)
+                code := write_dev_reply(cfg, self.seq, "check", started, modules, rechecked, names, initializers,
+                    reused, "", 0i32, errors)?
+                return Ok(Some(code))
+            }
+        }
+    }
+
+    func check_cycle(edit self, cfg: edit[Driver], c: edit[DevCycle], same: bool, partial: bool) {
+        if same {
+            self.valid = true
+            return
+        }
+        if partial {
+            handled := false
+            match self.check_cache {
+                Some(cache) => handled = cache.check_partial(c.graph, c.errors)
+                None => {}
+            }
+            if handled {
+                self.valid = c.errors.len() == 0usize
+                return
+            }
+        }
+        idx := resolve_graph(c.graph, c.errors)
+        if c.errors.len() == 0usize {
+            tests := Vec[TestSpec].new()
+            llvm := str.String.new()
+            units := Vec[str.String].new()
+            gate := new_gate_baseline()
+            typing := new_typing(c.graph, idx, c.errors)
+            check_typed_program(c.graph, idx, typing, false, CHECK_ONLY, llvm, tests, cfg.filter, c.errors, false, units, gate)
+            if c.errors.len() == 0usize {
+                self.valid = true
+                cacheable := !cfg.once && c.graph.allowed.len() == 0usize &&
+                    !c.graph.freestanding && !wasm_target(c.graph.codegen_target.as_view()) &&
+                    !typing.has_budgets && !typing.test_budgets
+                if cacheable {
+                    self.check_cache = Some(new_check_cache(c.root.as_view(), c.graph, idx, typing))
+                    return
+                }
+                self.check_cache = None
+                return
+            }
+        }
+        self.valid = false
+    }
+}

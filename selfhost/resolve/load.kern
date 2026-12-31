@@ -9,10 +9,12 @@ struct Unit nocopy {
     // The check-only fast path sets partial after verifying the previous
     // snapshot and all declaration headers, never for code generation.
     partial: bool; dirty: Vec[usize]
+    dev_meta_valid: bool; dev_has_budget: bool; dev_needs_instances: bool
     path: str.String; ast: syntax.File; mid: usize; standard: bool }
 struct Ref { file: usize; node: usize }
 struct Edge { origin: Ref; source: usize; target: usize }
 struct SourceOverlay nocopy { path: str.String; data: Vec[u8] }
+struct DirScan nocopy { path: str.String; scan_prod: bool; scan_test: bool; prod: Vec[Vec[u8]]; tests: Vec[Vec[u8]] }
 struct Graph nocopy {
     check_listing: Option[str.String]
     overlays: Vec[SourceOverlay]
@@ -28,12 +30,30 @@ struct Graph nocopy {
     edits: Vec[Ref]; prior: Vec[Option[Unit]]; reused: usize; same_instances: bool
     snapshot: bool; originals: Vec[Vec[u8]]
     sources: Vec[str.String]; files: Vec[Unit]; edges: Vec[Edge]; release: bool; enforce_budgets: bool; supervised: bool; interp_tests: bool; legacy_effects: bool; legacy_checks: bool; stack_bytes: u64; trim_prefix: str.String
+    // Per-load lookup tables and scratch buffer to avoid quadratic scans
+    // and repeated allocations when checking unchanged files against prior.
+    scratch: Vec[u8]
+    file_table: NameTable
+    std_table: NameTable
+    mod_by_name: NameTable
+    std_by_name: NameTable
+    dir_to_mod: NameTable
+    dir_cache_idx: NameTable
+    dir_cache: Vec[Vec[Vec[u8]]]
+    record_fast: bool
+    fast_dirs_ok: bool
+    dir_scans: Vec[DirScan]
+    core_raw: Vec[u8]
 }
 
 func new_graph() -> Graph {
     return Graph { codegen_jobs: 0usize, check_listing: None, freestanding: false, stack_check: false, overlays: Vec[SourceOverlay].new(), prelude_tag: 0u64, guided: false, allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), codegen_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
         edits: Vec[Ref].new(), prior: Vec[Option[Unit]].new(), reused: 0usize, same_instances: false, snapshot: false, originals: Vec[Vec[u8]].new(), release: false, supervised: false, interp_tests: false, legacy_effects: false, legacy_checks: false,
-        enforce_budgets: false, stack_bytes: 0u64, backtrace: false, profile: false, debugger: false, trim_prefix: str.String.new() }
+        enforce_budgets: false, stack_bytes: 0u64, backtrace: false, profile: false, debugger: false, trim_prefix: str.String.new(),
+        scratch: Vec[u8].new(), file_table: NameTable.new(), std_table: NameTable.new(),
+        mod_by_name: NameTable.new(), std_by_name: NameTable.new(), dir_to_mod: NameTable.new(),
+        dir_cache_idx: NameTable.new(), dir_cache: Vec[Vec[Vec[u8]]].new(),
+        record_fast: false, fast_dirs_ok: true, dir_scans: Vec[DirScan].new(), core_raw: Vec[u8].new() }
 }
 
 func position(path: view[]u8, start: usize, end: usize, o: edit[str.String]) {
@@ -68,38 +88,89 @@ impl Graph {
         return io.read_file(path)
     }
 
-    func add(edit self, path: view[]u8, expected: view[]u8, standard: bool, errors: edit[Diagnostics]) -> bool {
-        for f in self.files.as_view() {
-            if f.standard == standard && f.path.equals(path) {
-                if len(expected) > 0usize && !str.equal(expected, f.ast.module_name()) {
-                    n := f.ast.root_node()
-                    errors.mismatch(path, f.ast.name_start(n), f.ast.name_end(n), expected)
-                }
-                return true
+    // Read a regular file into a reusable buffer without redundant lseek
+    // or trailing EOF read syscalls. Always reads actual file bytes.
+    func read_source_into(view self, path: view[]u8, known_regular: bool, buf: edit[Vec[u8]]) -> Result[(), io.IoErr] {
+        for entry in self.overlays.as_view() {
+            if entry.path.equals(path) {
+                buf.clear()
+                buf.extend(entry.data.as_view())
+                return Ok(())
             }
         }
-        if !standard {
-            for name in self.sources.as_view() { if name.equals(path) { return true } }
+        if !known_regular && !regular(path) { return Err(io.err_of(2i32)) }
+        return read_regular_file_into(path, buf)
+    }
+
+    func add(edit self, path: view[]u8, expected: view[]u8, standard: bool, errors: edit[Diagnostics]) -> bool {
+        return self.add_file(path, expected, standard, false, errors)
+    }
+
+    func add_file(edit self, path: view[]u8, expected: view[]u8, standard: bool, known_regular: bool, errors: edit[Diagnostics]) -> bool {
+        existing := 0usize
+        if standard { existing = lookup(self.std_table, path) } else { existing = lookup(self.file_table, path) }
+        if existing != 0usize {
+            if standard {
+                with f := self.files.get(existing - 1usize) {
+                    if len(expected) > 0usize && !str.equal(expected, f.ast.module_name()) {
+                        n := f.ast.root_node()
+                        errors.mismatch(path, f.ast.name_start(n), f.ast.name_end(n), expected)
+                    }
+                }
+            } else if existing >= 2usize {
+                with f := self.files.get(existing - 2usize) {
+                    if len(expected) > 0usize && !str.equal(expected, f.ast.module_name()) {
+                        n := f.ast.root_node()
+                        errors.mismatch(path, f.ast.name_start(n), f.ast.name_end(n), expected)
+                    }
+                }
+            }
+            return true
         }
-        match self.read_source(path) {
-            Err(e) => return false
-            Ok(src) => {
-                if self.snapshot && !standard { self.originals.push(copy(src)) }
-                self.include(path, expected, standard, src, errors)
+        buf := take(self.scratch)
+        res := self.read_source_into(path, known_regular, buf)
+        match res {
+            Err(e) => { self.scratch = buf; return false }
+            Ok(u) => {
+                if self.snapshot && !standard { self.originals.push(copy(buf)) }
+                self.include_buf(path, expected, standard, buf, errors)
+                self.scratch = buf
                 return true
             }
         }
     }
 
+    func record_unit(edit self, path: view[]u8, standard: bool, mid: usize, idx: usize) {
+        name := str.String.from(self.files.get(idx).ast.module_name())
+        if standard {
+            self.std_table.insert(path, idx + 1usize)
+            if lookup(self.std_by_name, name.as_view()) == 0usize { self.std_by_name.insert(name.as_view(), mid + 1usize) }
+        } else {
+            self.file_table.insert(path, idx + 2usize)
+            if lookup(self.mod_by_name, name.as_view()) == 0usize { self.mod_by_name.insert(name.as_view(), mid + 1usize) }
+            with dir := path[0usize:base(path)] {
+                if lookup(self.dir_to_mod, dir) == 0usize { self.dir_to_mod.insert(dir, idx + 1usize) }
+            }
+        }
+    }
+
     func include(edit self, path: view[]u8, expected: view[]u8, standard: bool, src: own Vec[u8], errors: edit[Diagnostics]) {
+        self.include_buf(path, expected, standard, src, errors)
+    }
+
+    func include_buf(edit self, path: view[]u8, expected: view[]u8, standard: bool, src: edit[Vec[u8]], errors: edit[Diagnostics]) {
         if standard && str.equal(expected, "core") {
             // Hash before selecting the debug or release handle layout.
             if self.supervised { self.prelude_tag = str.hash(src.as_view()) }
+            if self.record_fast { self.core_raw = copy(src) }
             with buf := src.as_edit() {
                 if self.release { select_prelude(buf, "//@debug") } else { select_prelude(buf, "//@release") }
             }
         }
-        if !standard { self.sources.push(str.String.from(path)) }
+        if !standard {
+            self.sources.push(str.String.from(path))
+            self.file_table.insert(path, 1usize)
+        }
         // Only reuse a tree at the same discovery position. Always rebuild
         // module membership and import edges, including mismatch errors.
         i := self.files.len()
@@ -112,7 +183,7 @@ impl Graph {
                     // A rejected module never occupies a discovery slot.
                     // Leave its tree in the old snapshot for recovery.
                     if hit {
-                        match module_id(self.files.as_view(), path, expected, standard, prev.ast, errors) {
+                        match resolve_module_id(self.files.as_view(), self.mod_by_name, self.std_by_name, self.dir_to_mod, path, expected, standard, prev.ast, errors) {
                             Some(id) => mid = id
                             None => return
                         }
@@ -121,6 +192,7 @@ impl Graph {
                 None => {}
             }
             if hit {
+                mid_ok := false
                 match replace(self.prior.at(i), None) {
                     Some(prev) => {
                         self.reused = self.reused + 1usize
@@ -128,29 +200,88 @@ impl Graph {
                         prev.partial = false
                         prev.dirty.clear()
                         self.files.push(prev)
-                        return
+                        mid_ok = true
                     }
                     None => {}
                 }
+                if mid_ok { self.record_unit(path, standard, mid, i); return }
             }
         }
-        ast := syntax.ParseFile(src, standard)
+        ast := syntax.ParseFile(copy(src), standard)
         if !ast.valid() {
-            for i in 0usize..ast.error_count() {
-                issue := ast.issue(i)
+            for j in 0usize..ast.error_count() {
+                issue := ast.issue(j)
                 errors.add(path, issue.Start, issue.End, "SYNTAX", issue.Message.as_view())
             }
             return
         }
-        match module_id(self.files.as_view(), path, expected, standard, ast, errors) {
-            Some(mid) => self.files.push(Unit { partial: false, dirty: Vec[usize].new(),
-                path: str.String.from(path), ast: ast, mid: mid, standard: standard })
+        match resolve_module_id(self.files.as_view(), self.mod_by_name, self.std_by_name, self.dir_to_mod, path, expected, standard, ast, errors) {
+            Some(mid) => {
+                self.files.push(Unit { partial: false, dirty: Vec[usize].new(),
+                    dev_meta_valid: false, dev_has_budget: false, dev_needs_instances: false,
+                    path: str.String.from(path), ast: ast, mid: mid, standard: standard })
+                self.record_unit(path, standard, mid, i)
+            }
             None => return
         }
     }
 }
 
-func module_id(files: view[]Unit, path: view[]u8, expected: view[]u8, standard: bool, ast: view[syntax.File], errors: edit[Diagnostics]) -> Option[usize] {
+func read_regular_file_into(path: view[]u8, buf: edit[Vec[u8]]) -> Result[(), io.IoErr] {
+    fd := io.io_open(path, 1u32)
+    if fd < 0i32 { return Err(io.err_of(0i32 - fd)) }
+    var raw: [4]u64 = zero()
+    if io.io_fstat(fd, raw) != 0i32 || raw[0usize] != 1u64 {
+        c := io.io_close(fd)
+        return Err(io.err_of(2i32))
+    }
+    size := raw[1usize]
+    if size < 4611686018427387904u64 {
+        want := usize(size)
+        buf.resize(want + 1usize, 0u8)
+        n := io.io_read(fd, buf.as_edit()[0usize : want + 1usize])
+        if n < 0i64 {
+            c := io.io_close(fd)
+            return Err(io.err_of(truncate[i32](0i64 - n)))
+        }
+        if n == i64(want) {
+            buf.resize(want, 0u8)
+            c := io.io_close(fd)
+            return Ok(())
+        }
+        have := usize(n)
+        while true {
+            if have == buf.len() { buf.resize(have + 16384usize, 0u8) }
+            limit := buf.len()
+            r := io.io_read(fd, buf.as_edit()[have : limit])
+            if r < 0i64 {
+                c := io.io_close(fd)
+                return Err(io.err_of(truncate[i32](0i64 - r)))
+            }
+            if r == 0i64 { break }
+            have = have + usize(r)
+        }
+        buf.resize(have, 0u8)
+        c := io.io_close(fd)
+        return Ok(())
+    }
+    buf.clear()
+    var chunk: [16384]u8 = zero()
+    while true {
+        r := io.io_read(fd, chunk)
+        if r < 0i64 {
+            c := io.io_close(fd)
+            return Err(io.err_of(truncate[i32](0i64 - r)))
+        }
+        if r == 0i64 { break }
+        buf.extend(chunk[0usize : usize(r)])
+    }
+    c := io.io_close(fd)
+    return Ok(())
+}
+
+func resolve_module_id(files: view[]Unit, mod_by_name: view[NameTable], std_by_name: view[NameTable], dir_to_mod: view[NameTable],
+                       path: view[]u8, expected: view[]u8, standard: bool, ast: view[syntax.File], errors: edit[Diagnostics]) -> Option[usize] {
     mid := len(files)
     lo := ast.name_start(ast.root_node())
     hi := ast.name_end(ast.root_node())
@@ -160,22 +291,24 @@ func module_id(files: view[]Unit, path: view[]u8, expected: view[]u8, standard: 
             errors.mismatch(path, lo, hi, expected)
             return None
         }
-        for f in files {
-            if standard == f.standard {
-                if str.equal(name, f.ast.module_name()) {
-                    mid = f.mid
-                } else if !standard && same_dir(path, f.path.as_view()) {
-                    errors.mismatch(path, start, start + 6usize, f.ast.module_name())
-                    return None
+        if standard {
+            found := lookup(std_by_name, name)
+            if found != 0usize { mid = found - 1usize }
+        } else {
+            dir_first := lookup(dir_to_mod, path[0usize:base(path)])
+            if dir_first != 0usize {
+                with existing := files[dir_first - 1usize].ast.module_name() {
+                    if !str.equal(name, existing) {
+                        errors.mismatch(path, start, start + 6usize, existing)
+                        return None
+                    }
                 }
             }
+            found := lookup(mod_by_name, name)
+            if found != 0usize { mid = found - 1usize }
         }
     }
     return Some(mid)
-}
-
-func same_dir(a: view[]u8, b: view[]u8) -> bool {
-    return str.equal(a[0usize:base(a)], b[0usize:base(b)])
 }
 
 func library(dir: view[]u8, name: view[]u8) -> str.String {
@@ -201,8 +334,56 @@ func module_paths(dir: view[]u8, tests: bool) -> Result[Vec[Vec[u8]], io.IoErr] 
     return Ok(paths)
 }
 
+func cached_module_paths(g: edit[Graph], dir: view[]u8, tests: bool) -> Result[Vec[Vec[u8]], io.IoErr] {
+    slot := lookup(g.dir_cache_idx, dir)
+    if slot == 0usize {
+        names := io.list_dir(dir)?
+        g.dir_cache.push(names)
+        slot = g.dir_cache.len()
+        g.dir_cache_idx.insert(dir, slot)
+        if g.record_fast {
+            g.dir_scans.push(DirScan { path: str.String.from(dir), scan_prod: false, scan_test: false, prod: Vec[Vec[u8]].new(), tests: Vec[Vec[u8]].new() })
+        }
+    }
+    paths := Vec[Vec[u8]].new()
+    matched := Vec[Vec[u8]].new()
+    skipped := false
+    with names := g.dir_cache.get(slot - 1usize) {
+        for item in names.as_view() {
+            with name := item.as_view() {
+                if str.ends_with(name, ".kern") && str.ends_with(name, "_test.kern") == tests {
+                    path := io.join(dir, name)
+                    if regular(path.as_view()) {
+                        paths.push(take(path))
+                        if g.record_fast {
+                            entry := Vec[u8].new()
+                            entry.extend(name)
+                            matched.push(entry)
+                        }
+                    } else {
+                        skipped = true
+                    }
+                }
+            }
+        }
+    }
+    if g.record_fast {
+        if skipped { g.fast_dirs_ok = false }
+        if slot <= g.dir_scans.len() {
+            with scan := g.dir_scans.at(slot - 1usize) {
+                if tests {
+                    if !scan.scan_test { scan.scan_test = true; scan.tests = take(matched) }
+                } else {
+                    if !scan.scan_prod { scan.scan_prod = true; scan.prod = take(matched) }
+                }
+            }
+        }
+    }
+    return Ok(paths)
+}
+
 func directory(g: edit[Graph], dir: view[]u8, alias: view[]u8, tests: bool, errors: edit[Diagnostics]) -> bool {
-    match module_paths(dir, tests) {
+    match cached_module_paths(g, dir, tests) {
         Err(e) => { g.check_listing = None; return false }
         Ok(paths) => {
             match g.check_listing {
@@ -210,14 +391,14 @@ func directory(g: edit[Graph], dir: view[]u8, alias: view[]u8, tests: bool, erro
                 None => {}
             }
             for path in paths.as_view() {
-                if !g.add(path.as_view(), alias, false, errors) { g.check_listing = None; return false }
+                if !g.add_file(path.as_view(), alias, false, true, errors) { g.check_listing = None; return false }
             }
             return paths.len() != 0usize
         }
     }
 }
 
-func follow(g: edit[Graph], root: view[]u8, std: view[]u8, at: Ref, path: view[]u8, visited: edit[Vec[str.String]], frozen: bool, errors: edit[Diagnostics]) {
+func follow(g: edit[Graph], root: view[]u8, std: view[]u8, at: Ref, path: view[]u8, visited: edit[NameTable], frozen: bool, errors: edit[Diagnostics]) {
     start := base(path)
     standard := str.starts_with(path, "std/")
     if !valid_path(path, false) || (standard && start != 4usize) {
@@ -226,9 +407,7 @@ func follow(g: edit[Graph], root: view[]u8, std: view[]u8, at: Ref, path: view[]
     }
     tail := str.String.from(path[start:len(path)])
     with alias := tail.as_view() {
-        seen := false
-        for s in visited.as_view() { if s.equals(path) { seen = true } }
-        if !seen {
+        if lookup(visited, path) == 0usize {
             if standard {
                 file := library(std, alias)
                 if !g.add(file.as_view(), alias, true, errors) {
@@ -242,14 +421,14 @@ func follow(g: edit[Graph], root: view[]u8, std: view[]u8, at: Ref, path: view[]
                     return
                 }
             }
-            visited.push(str.String.from(path))
+            visited.insert(path, 1usize)
         }
         source := g.files.get(at.file).mid
-        for f in g.files.as_view() {
-            if f.standard == standard && str.equal(f.ast.module_name(), alias) {
-                g.edges.push(Edge { origin: at, source: source, target: f.mid })
-                return
-            }
+        target := 0usize
+        if standard { target = lookup(g.std_by_name, alias) } else { target = lookup(g.mod_by_name, alias) }
+        if target != 0usize {
+            g.edges.push(Edge { origin: at, source: source, target: target - 1usize })
+            return
         }
         if frozen { g.error(at, "NAME_UNRESOLVED", path, errors) }
     }
@@ -272,7 +451,7 @@ func load(g: edit[Graph], root: view[]u8, std: view[]u8, entries: view[Vec[str.S
 // Rechecking an edit uses the original project inventory. Only standard
 // library imports can introduce new files into that snapshot.
 func connect_modules(g: edit[Graph], root: view[]u8, std: view[]u8, tests: bool, frozen: bool, errors: edit[Diagnostics]) {
-    visited := Vec[str.String].new()
+    visited := NameTable.new()
     i := 0usize
     while i < g.files.len() {
         // Only the first file of a reachable project module scans for

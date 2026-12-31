@@ -4,6 +4,56 @@ import "std/str"
 
 // All modules have signatures before the first body is visited.
 impl Typing {
+    func check_dtor_body(edit self, f: view[Unit], dtor: usize, ctx_scope: usize, errors: edit[Diagnostics]) {
+        if f.standard { self.std_bodies = self.std_bodies + 1usize }
+        self.context = ctx_scope
+        self.has_unsafe = false
+        body := f.ast.child(dtor, 0usize)
+        self.function_body(f, body, UNIT, false, errors)
+        if self.has_unsafe { f.error(dtor, "UNSAFE_MISSING_CONTRACT", "use a contracted function for unsafe destructor work", errors) }
+        self.context = 0usize
+    }
+
+    func check_func_body(edit self, f: view[Unit], n: usize, ctx_scope: usize, errors: edit[Diagnostics]) {
+        if f.standard { self.std_bodies = self.std_bodies + 1usize }
+        self.context = ctx_scope
+        head := self.first_need(f, n)
+        while head != 0usize {
+            self.providers.push(head)
+            head = self.symbols.as_view()[head].next_need
+        }
+        fun := self.facts.as_view()[self.offset + n]
+        ret := self.shape(fun).b
+        self.has_unsafe = false
+        self.return_type = ret
+        self.function_body(f, f.ast.child(n, 5usize), ret, f.ast.child_count(f.ast.child(n, 3usize)) != 0usize, errors)
+        self.return_type = UNIT
+        if self.has_unsafe && f.ast.child(n, 0usize) == 0usize {
+            f.error(n, "UNSAFE_MISSING_CONTRACT", "a function containing unsafe requires a contract", errors)
+            errors.suggest(f.ast.start(n), f.ast.start(n), "contract { requires \"TODO: state what the unsafe code relies on\" }\n")
+        }
+        if self.shape(ret).tag == TUPLE && !self.has_unsafe {
+            f.error(n, "ACC_MULTI_ACCESS_SAFE", "returning multiple accesses requires unsafe", errors)
+        }
+        self.providers.clear()
+        self.context = 0usize
+    }
+
+    func check_value_init(edit self, f: view[Unit], n: usize, k: u32, errors: edit[Diagnostics]) {
+        expected := self.symbol(n).ty
+        init := f.ast.child(n, 1usize)
+        if k == syntax.N_GLOBAL && !self.valid_global(f, init, expected) {
+            f.error(n, "TLS_INVALID_DECL", "thread_local requires a Copy type and a literal or zero() initializer", errors)
+        } else {
+            t := self.expect_expr(f, init, expected, errors)
+            // Constant accesses retain their declared permission at every use.
+            if k == syntax.N_CONST && self.access_result(expected) && self.value(t) == self.value(expected) {
+                self.require_type(f, init, expected, t, errors)
+                if errors.len() == 0usize { self.record_constant_loan(f, self.id(n), init) }
+            }
+        }
+    }
+
     func bodies(edit self, f: view[Unit], list: usize, errors: edit[Diagnostics]) {
         i := 0usize
         while i < f.ast.child_count(list) {
@@ -13,50 +63,17 @@ impl Typing {
                 self.bodies(f, f.ast.child(n, 3usize), errors)
                 dtor := f.ast.child(n, 4usize)
                 if dtor != 0usize && f.check_body(dtor) {
-                    if f.standard { self.std_bodies = self.std_bodies + 1usize }
-                    self.context = self.offset + dtor
-                    self.has_unsafe = false
-                    body := f.ast.child(dtor, 0usize)
-                    self.function_body(f, body, UNIT, false, errors)
-                    if self.has_unsafe { f.error(dtor, "UNSAFE_MISSING_CONTRACT", "use a contracted function for unsafe destructor work", errors) }
-                    self.context = 0usize
+                    self.check_dtor_body(f, dtor, self.offset + dtor, errors)
                 }
             } else if k == syntax.N_FUNC && f.ast.child(n, 5usize) != 0usize && f.check_body(n) {
-                if f.standard { self.std_bodies = self.std_bodies + 1usize }
-                self.context = self.offset + n
-                head := self.first_need(f, n)
-                while head != 0usize {
-                    self.providers.push(head)
-                    head = self.symbols.as_view()[head].next_need
-                }
-                fun := self.facts.as_view()[self.offset + n]
-                ret := self.shape(fun).b
-                self.has_unsafe = false
-                self.return_type = ret
-                self.function_body(f, f.ast.child(n, 5usize), ret, f.ast.child_count(f.ast.child(n, 3usize)) != 0usize, errors)
-                self.return_type = UNIT
-                if self.has_unsafe && f.ast.child(n, 0usize) == 0usize {
-                    f.error(n, "UNSAFE_MISSING_CONTRACT", "a function containing unsafe requires a contract", errors)
-                    errors.suggest(f.ast.start(n), f.ast.start(n), "contract { requires \"TODO: state what the unsafe code relies on\" }\n")
-                }
-                if self.shape(ret).tag == TUPLE && !self.has_unsafe {
-                    f.error(n, "ACC_MULTI_ACCESS_SAFE", "returning multiple accesses requires unsafe", errors)
-                }
-                self.providers.clear()
-                self.context = 0usize
+                self.check_func_body(f, n, self.offset + n, errors)
             } else if k == syntax.N_CONST || k == syntax.N_GLOBAL {
                 expected := self.symbol(n).ty
-                init := f.ast.child(n, 1usize)
-                if k == syntax.N_GLOBAL && !self.valid_global(f, init, expected) {
-                    f.error(n, "TLS_INVALID_DECL", "thread_local requires a Copy type and a literal or zero() initializer", errors)
-                } else {
-                    t := self.expect_expr(f, init, expected, errors)
-                    // Constant accesses retain their declared permission at every use.
-                    if k == syntax.N_CONST && self.access_result(expected) && self.value(t) == self.value(expected) {
-                        self.require_type(f, init, expected, t, errors)
-                        if errors.len() == 0usize { self.record_constant_loan(f, self.id(n), init) }
-                    }
+                if !f.check_body(n) && (k == syntax.N_GLOBAL || !self.access_result(expected)) {
+                    i = i + 1usize
+                    continue
                 }
+                self.check_value_init(f, n, k, errors)
             }
             i = i + 1usize
         }

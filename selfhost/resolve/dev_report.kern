@@ -2,6 +2,7 @@ module resolve
 import "std/io"
 import "std/str"
 import "std/json"
+import "std/time"
 
 func dev_strings(items: view[Vec[str.String]], o: edit[str.String]) {
     o.push(91u8)
@@ -12,70 +13,78 @@ func dev_strings(items: view[Vec[str.String]], o: edit[str.String]) {
     o.push(93u8)
 }
 
+func write_dev_reply(cfg: view[Driver], seq: u64, action: view[]u8, started: time.Instant, modules: usize,
+                     rechecked: view[Vec[str.String]], names: view[Vec[str.String]], initializers: view[Vec[str.String]],
+                     trees_reused: usize, extra: view[]u8, status_in: i32, errors: edit[Diagnostics]) -> Result[i32, io.IoErr] {
+    prepare_diagnostics(cfg, errors)
+    status := status_in
+    if errors.len() != 0usize && status != 3i32 { status = 2i32 }
+    elapsed := started.elapsed()
+    hits := modules - rechecked.len()
+    o := str.String.new()
+    if cfg.machine {
+        o = envelope(status == 0i32)
+        o.push_str("{\"sequence\":")
+        o.push_u64(seq)
+        o.push_str(",\"action\":")
+        json.write_string(action, o)
+        o.push_str(",\"modules\":")
+        o.push_u64(u64(modules))
+        o.push_str(",\"hits\":")
+        o.push_u64(u64(hits))
+        o.push_str(",\"rechecked\":")
+        dev_strings(rechecked, o)
+        if names.len() == 1usize {
+            o.push_str(",\"function\":")
+            json.write_string(names.get(0usize).as_view(), o)
+        } else if names.len() != 0usize {
+            o.push_str(",\"functions\":")
+            dev_strings(names, o)
+        }
+        if initializers.len() != 0usize {
+            o.push_str(",\"initializers\":")
+            dev_strings(initializers, o)
+        }
+        o.push_str(",\"trees_reused\":")
+        o.push_u64(u64(trees_reused))
+        o.push_str(",\"elapsed_ms\":")
+        o.push_u64(elapsed.as_millis())
+        o.push(46u8)
+        o.push_padded((elapsed.as_nanos() / 1000u64) % 1000u64, 3usize, 48u8)
+        o.push_str(extra)
+        o.push_str("},\"diagnostics\":[")
+        for i in 0usize..errors.len() {
+            if i > 0usize { o.push(44u8) }
+            errors.items.get(i).write_json(o)
+        }
+        o.push_str("]}\n")
+    } else {
+        errors.text(o)
+        o.push_str(extra)
+        o.push(91u8)
+        o.push_u64(seq)
+        o.push_str("] ")
+        o.push_str(action)
+        if status == 0i32 { o.push_str(" OK ") } else { o.push_str(" FAILED ") }
+        o.push_u64(u64(hits))
+        o.push(47u8)
+        o.push_u64(u64(modules))
+        o.push_str(" module checks reused")
+        for name in initializers.as_view() { o.push_str(" · checked "); o.push_str(name.as_view()) }
+        for name in names.as_view() { o.push_str(" · checked "); o.push_str(name.as_view()) }
+        o.push_str(" · ")
+        o.push_u64(elapsed.as_millis())
+        o.push_str(" ms\n")
+    }
+    io.write_stdout(o.as_view())?
+    io.flush_stdout()?
+    return Ok(status)
+}
+
 impl DevCycle {
     func reply(edit self, cfg: view[Driver], seq: u64) -> Result[i32, io.IoErr] {
-        prepare_diagnostics(cfg, self.errors)
-        if self.errors.len() != 0usize && self.status != 3i32 { self.status = 2i32 }
-        elapsed := self.started.elapsed()
-        hits := self.modules - self.rechecked.len()
-        o := str.String.new()
-        if cfg.machine {
-            o = envelope(self.status == 0i32)
-            o.push_str("{\"sequence\":")
-            o.push_u64(seq)
-            o.push_str(",\"action\":")
-            json.write_string(self.action.as_view(), o)
-            o.push_str(",\"modules\":")
-            o.push_u64(u64(self.modules))
-            o.push_str(",\"hits\":")
-            o.push_u64(u64(hits))
-            o.push_str(",\"rechecked\":")
-            dev_strings(self.rechecked, o)
-            if self.names.len() == 1usize {
-                o.push_str(",\"function\":")
-                json.write_string(self.names.get(0usize).as_view(), o)
-            } else if self.names.len() != 0usize {
-                o.push_str(",\"functions\":")
-                dev_strings(self.names, o)
-            }
-            if self.initializers.len() != 0usize {
-                o.push_str(",\"initializers\":")
-                dev_strings(self.initializers, o)
-            }
-            o.push_str(",\"trees_reused\":")
-            o.push_u64(u64(self.graph.reused))
-            o.push_str(",\"elapsed_ms\":")
-            o.push_u64(elapsed.as_millis())
-            o.push(46u8)
-            o.push_padded((elapsed.as_nanos() / 1000u64) % 1000u64, 3usize, 48u8)
-            o.push_str(self.extra.as_view())
-            o.push_str("},\"diagnostics\":[")
-            for i in 0usize..self.errors.len() {
-                if i > 0usize { o.push(44u8) }
-                self.errors.items.get(i).write_json(o)
-            }
-            o.push_str("]}\n")
-        } else {
-            self.errors.text(o)
-            o.push_str(self.extra.as_view())
-            o.push(91u8)
-            o.push_u64(seq)
-            o.push_str("] ")
-            o.push_str(self.action.as_view())
-            if self.status == 0i32 { o.push_str(" OK ") } else { o.push_str(" FAILED ") }
-            o.push_u64(u64(hits))
-            o.push(47u8)
-            o.push_u64(u64(self.modules))
-            o.push_str(" module checks reused")
-            for name in self.initializers.as_view() { o.push_str(" · checked "); o.push_str(name.as_view()) }
-            for name in self.names.as_view() { o.push_str(" · checked "); o.push_str(name.as_view()) }
-            o.push_str(" · ")
-            o.push_u64(elapsed.as_millis())
-            o.push_str(" ms\n")
-        }
-        io.write_stdout(o.as_view())?
-        io.flush_stdout()?
-        return Ok(self.status)
+        return write_dev_reply(cfg, seq, self.action.as_view(), self.started, self.modules,
+            self.rechecked, self.names, self.initializers, self.graph.reused, self.extra.as_view(), self.status, self.errors)
     }
 }
 
