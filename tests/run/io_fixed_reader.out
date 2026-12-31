@@ -75,3 +75,31 @@
   the reader [ef]
 -- the same as BufReader
   cases 2304 differ 0
+-- failures in a row, then one behind bytes read ahead
+  read 3: [abc] | buffered 1 given 4 calls 1
+  read 1: [d] | buffered 0 given 4 calls 1
+  read 2: Other 77 | buffered 0 given 4 calls 2
+  read 2: Other 0 | buffered 0 given 4 calls 3
+  read 2: [] | buffered 0 given 4 calls 4
+  read 2: Other 0 | buffered 0 given 4 calls 5
+  read 1: [e] | buffered 3 given 8 calls 6
+  read 3: [fgh] | buffered 0 given 8 calls 6
+  read 3: Other 77 | buffered 0 given 8 calls 7
+  read 3: [ij] | buffered 0 given 10 calls 8
+  read 3: [] | buffered 0 given 10 calls 9
+  read 3: [] | buffered 0 given 10 calls 10
+-- the same with an empty storage
+  read 3: [abc] | buffered 0 given 3 calls 1
+  read 1: [d] | buffered 0 given 4 calls 2
+  read 2: Other 77 | buffered 0 given 4 calls 3
+  read 2: Other 0 | buffered 0 given 4 calls 4
+  read 2: [] | buffered 0 given 4 calls 5
+  read 2: Other 0 | buffered 0 given 4 calls 6
+  read 1: [e] | buffered 0 given 5 calls 7
+  read 3: Other 77 | buffered 0 given 5 calls 8
+  read 3: [fgh] | buffered 0 given 8 calls 9
+  read 3: [ij] | buffered 0 given 10 calls 10
+  read 3: [] | buffered 0 given 10 calls 11
+  read 3: [] | buffered 0 given 10 calls 12
+-- every set of failures in the first six calls
+  cases 1920 differ 0
