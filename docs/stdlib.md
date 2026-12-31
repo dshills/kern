@@ -666,7 +666,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/ascii` | Hosted & freestanding | ASCII byte classification and in-place case conversion, without allocation |
 | `std/base64` | Hosted & freestanding | Padded RFC 4648 encoding and decoding into caller buffers, without allocation |
 | `std/bits` | Hosted & freestanding | `Reader` and `Writer` for fields of up to 64 bits, most significant bit first, over caller buffers |
-| `std/bitset` | Hosted & freestanding | `BitSet`, a fixed-length heap-allocated bit array with set-bit search and counting |
+| `std/bitset` | Hosted & freestanding | `BitSet`, a fixed-length heap-allocated bit array with set- and clear-bit search, range counts and in-place set operations. |
 | `std/bytes` | Hosted & freestanding | Lexicographic comparison, common prefixes and suffixes, ASCII case-insensitive equality, reverse search, counting and equal-byte runs on byte views |
 | `std/calendar` | Hosted & freestanding | `DateTime` for Gregorian UTC dates in years 0001 through 9999, with timestamp parsing, formatting and Unix-second conversion. It reads no clock. |
 | `std/cidr` | Hosted & freestanding | IPv4 and IPv6 prefix parsing, masking, membership and formatting without allocation. |

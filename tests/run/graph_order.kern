@@ -261,6 +261,9 @@ func main() {
 
     small := graph.Sorter.new()
     testing.fail_next_alloc()
+    // Neither call needs workspace. The next sort must still fail.
+    closure("root before memory", small, offsets, prereqs, outside)
+    closure("empty before memory", small, offsets, prereqs, none.as_view())
     sort("oom", small, offsets, prereqs)
     sort("after oom", small, offsets, prereqs)
     // The workspace is large enough now, so the failure stays pending until

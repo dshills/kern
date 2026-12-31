@@ -138,8 +138,8 @@ func walk(offsets: view[]usize, prereqs: view[]usize, root: usize, done: usize, 
 }
 
 // Sorter orders graphs. It owns the workspace and the last result, and may
-// be used again for any graph: memory is allocated only for a graph with
-// more nodes than any before it.
+// be reused for any graph. It allocates only when a walk needs room for
+// more nodes than the workspace holds.
 //
 // The buffers' lengths are those of the last graph walked. The result is
 // sorted[0:count], and the cycle path[loop_from:loop_to]; at most one of the
@@ -184,6 +184,7 @@ impl Sorter {
     // On Err the order is empty.
     func sort(edit self, offsets: view[]usize, prereqs: view[]usize) -> Result[(), GraphErr] {
         n := self.begin(offsets, prereqs)?
+        self.start_walk(offsets[0usize:n])?
         for v in 0usize..n { self.visit(offsets, prereqs, v)? }
         return Ok(())
     }
@@ -193,14 +194,17 @@ impl Sorter {
     // order given, and prerequisites as in sort. A repeated root counts
     // once, and no roots give an empty order.
     //
-    // The whole graph is validated, but only a cycle that the roots reach
-    // is an error: use sort to look for one anywhere. On Err the order is
-    // empty.
+    // Validate the whole graph, then each root, before allocating workspace.
+    // BadRoot reports the index of the first invalid root. An empty root
+    // list needs no workspace. Only reachable cycles cause an error.
+    // On Err the order is empty.
     func closure(edit self, offsets: view[]usize, prereqs: view[]usize, roots: view[]usize) -> Result[(), GraphErr] {
         n := self.begin(offsets, prereqs)?
         for i in 0usize..len(roots) {
             if roots[i] >= n { return Err(BadRoot(i)) }
         }
+        if len(roots) == 0usize { return Ok(()) }
+        self.start_walk(offsets[0usize:n])?
         for i in 0usize..len(roots) { self.visit(offsets, prereqs, roots[i])? }
         return Ok(())
     }
@@ -217,15 +221,17 @@ impl Sorter {
     // necessarily the shortest, nor the only one.
     func cycle(view self) -> view[]usize { return self.path.as_view()[self.loop_from:self.loop_to] }
 
-    // begin forgets the last result, validates the graph and prepares the
-    // workspace for a walk of it, returning the number of nodes.
+    // begin forgets the last result and validates the graph.
     func begin(edit self, offsets: view[]usize, prereqs: view[]usize) -> Result[usize, GraphErr] {
         self.count = 0usize
         self.loop_from = 0usize
         self.loop_to = 0usize
-        n := check(offsets, prereqs)?
-        match self.prepare(offsets[0usize:n]) {
-            Ok(u) => return Ok(n)
+        return check(offsets, prereqs)
+    }
+
+    func start_walk(edit self, starts: view[]usize) -> Result[(), GraphErr] {
+        match self.prepare(starts) {
+            Ok(u) => return Ok(())
             Err(e) => return Err(NoMemory)
         }
     }
@@ -300,8 +306,8 @@ func spread_many(offsets: view[]usize, targets: view[]usize, sources: view[]usiz
 
 // Distances measures how far each node of a directed graph is from one
 // source, or from the nearest of several, in edges. It owns the workspace and
-// the last result, and may be used again for any graph and sources: memory is
-// allocated only for a graph with more nodes than any before it.
+// the last result. It allocates only when a search needs room for more
+// nodes than the workspace holds.
 //
 // dist has an entry for each node of the last graph measured, and is empty
 // if there is no result.
