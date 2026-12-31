@@ -10,6 +10,37 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Recovering from unfinished calls
+
+At `768216f`, a missing argument hid mistakes in arguments already present.
+For example, given `union Pair { Both(u8, u8) }`, the call `Both(false)`
+requires a second field and a correction to the first. The checker now
+reports both. It also avoids using the incomplete constructor as a value
+when checking the enclosing return type. A complete `Err(false)` in a
+function returning `bool` is different. The checker knows the union is
+`Result` even though it cannot infer its success type.
+
+The [call matrix](../../tests/selfhost_recovery_test.go) combines 14
+callees, 13 argument lists and three contexts. In a Linux replay of the
+546 individual functions, agreement with Go on status, ordered diagnostic
+codes and byte ranges rose from 290 to 546. All acceptance decisions
+already agreed. The regression test groups functions by callee and checks
+both debug and release. Separate examples assert the expected errors
+independently of either compiler.
+
+The [editor test](../../tests/selfhost_lsp_signature_test.go) checks that
+`first(42u16)` can offer the missing second parameter as `u16`. A separate
+repair test applies an `own` insertion and a numeric literal correction
+together. Parameter diagnostics survive unrelated type errors, while
+ownership analysis of expressions still requires a typed body.
+
+An exploratory Linux replay also checked 1,094 source strings extracted
+from Go tests. The two compilers agreed on every acceptance decision.
+Codes and spans matched on 1,065 inputs. The other 29 include diagnostic
+ordering, missing imports in partial examples and differences in how many
+follow-on errors each compiler reports. These strings include fragments
+of larger projects and do not establish whole-project parity.
+
 ## Compiler review after Wasm32 support
 
 The review started at `b535eb5`. Severity here reflects the consequence

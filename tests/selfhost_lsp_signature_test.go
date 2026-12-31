@@ -47,8 +47,7 @@ func main() {
 		}
 	}
 	check(src, "pick[u32](70001u32)", "70001u32")
-	// The incomplete enclosing call skips its arguments during checking.
-	// Recover the explicit specialization from the unsaved text.
+	// Recover an explicit specialization inside an unfinished outer call.
 	edited := strings.Replace(src, "tab.pick[u32](70001u32)", "twice(tab.pick[u32](", 1)
 	if ds := c.changeNavigation(uri, edited); len(ds) == 0 {
 		t.Fatal("expected incomplete call diagnostic")
@@ -163,5 +162,12 @@ func main() -> i32 {
 		t.Fatal("expected unresolved argument diagnostic")
 	}
 	check("push(missing", "missing", "push(v: own u64)", 0, "v: own u64")
+	// While the second argument is missing, the first already determines T.
+	src = "module app\nfunc first[T: Copy](a: T, b: T) -> T { return a }\nfunc demo() { x := first(42u16) }\n"
+	c.write(lspFrame(fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":%q,"version":8},"contentChanges":[{"text":%q}]}}`, uri, src)))
+	if ds := c.publication(uri, 8); len(ds) != 1 {
+		t.Fatalf("expected one arity diagnostic, got %+v", ds)
+	}
+	check("first(42u16)", ")", "first(a: u16, b: u16) -> u16", 0, "a: u16", "b: u16")
 	c.stopNavigation()
 }

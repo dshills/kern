@@ -387,13 +387,13 @@ func check_semantics(g: view[Graph], idx: view[Index], c: edit[Typing], show: bo
         if show { c.dump_types(f, first_cap, report) }
         i = i + 1usize
     }
-    // Ownership consumes the typed graph. An error in a later file must
-    // not be masked by a move diagnostic in an earlier declaration.
-    if errors.len() != 0usize { return }
+    // A body error prevents flow analysis, but parameter conventions
+    // depend only on signatures. Keep those diagnostics and their fixes.
+    typed := errors.len() == 0usize
     i = 0usize
     for f in g.files.as_view() {
         c.offset = c.offsets.as_view()[i]
-        c.check_ownership(f, f.ast.declarations(), errors)
+        c.check_ownership(f, f.ast.declarations(), typed, errors)
         i = i + 1usize
     }
 }

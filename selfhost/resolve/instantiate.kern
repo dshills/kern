@@ -200,21 +200,22 @@ impl Typing {
         }
         if want != 0usize && subst.len() != 0usize {
             expected := want
-            if sym.kind == syntax.N_VARIANT { expected = self.value(want) }
+            if variant { expected = self.value(want) }
             inferred := self.unify(sig.b, expected, subst)
         }
-        if f.ast.child_count(args) != self.count(sig.a) {
-            f.error(n, "CALL_ARITY", "wrong number of arguments", errors)
-            // A known result still constrains its siblings, for example
-            // the other elements of an inferred array literal.
-            for v in subst.as_view() {
-                if v.actual == 0usize { return 0usize }
-            }
-            // Keep a known callee type for signature help while the
-            // argument list is unfinished. The call still fails arity.
-            fn = self.substitute(fn, subst)
-            self.remember(callee, fn)
-            return self.shape(fn).b
+        supplied := f.ast.child_count(args)
+        required := self.count(sig.a)
+        if supplied != required {
+            msg := str.String.new()
+            if variant {
+                msg.push_str("variant ")
+                msg.push_str(f.ast.spelling(name))
+                msg.push_str(" takes ")
+            } else { msg.push_str("expected ") }
+            msg.push_u64(u64(required))
+            msg.push_str(" arguments, got ")
+            msg.push_u64(u64(supplied))
+            f.error(n, "CALL_ARITY", msg.as_view(), errors)
         }
         pending := false
         check_borrows := false
@@ -222,7 +223,7 @@ impl Typing {
         i := 0usize
         // spawn_signature has already typed the callback once.
         if spawn != 0usize { i = 1usize; p = self.shape(p).b }
-        while p != 0usize {
+        while p != 0usize && i < supplied {
             param := self.shape(p)
             arg := f.ast.child(args, i)
             x := f.ast.child(arg, 0usize)
@@ -248,6 +249,7 @@ impl Typing {
             }
             if actual == 0usize {
                 pending = true
+                if guide != 0usize { self.check_variant_owner(f, x, guide, errors) }
             } else if !self.unify(pattern, actual, subst) {
                 if guide == 0usize {
                     f.error(x, "TYPE_MISMATCH", "incompatible type argument", errors)
@@ -259,6 +261,27 @@ impl Typing {
             }
             p = param.b
             i = i + 1usize
+        }
+        if supplied != required {
+            // A constructor only checks declared payloads. Ordinary calls
+            // also check any extra expressions without a contextual type.
+            while !variant && i < supplied {
+                extra := f.ast.child(args, i)
+                ignored := self.expr(f, f.ast.child(extra, 0usize), 0usize, errors)
+                i = i + 1usize
+            }
+            for v in subst.as_view() {
+                if v.actual == 0usize {
+                    if !variant && !pending { f.error(n, "TYPE_INFER_FAILED", "cannot infer type argument", errors) }
+                    return 0usize
+                }
+            }
+            // Keep the signature for editor queries. An incomplete union
+            // has no value to check against its enclosing expression.
+            fn = self.substitute(fn, subst)
+            self.remember(callee, fn)
+            if variant { return 0usize }
+            return self.shape(fn).b
         }
         if errors.len() == before && (receiver_mode != 0usize || sym.prelude || self.core_owner(n, "Atomic")) {
             self.check_sync_call(f, n, args, f.ast.spelling(name), sym.prelude && str.equal(f.ast.spelling(name), "fence"), errors)
@@ -275,6 +298,9 @@ impl Typing {
         for arg_index in 0usize..method_count {
             v := subst.as_view()[arg_index]
             if v.actual == 0usize {
+                if variant && !pending {
+                    with mode := self.call_modes.at(self.offset + n) { mode.variant = true; mode.owner = sig.b }
+                }
                 if !pending { f.error(n, "TYPE_INFER_FAILED", "cannot infer type argument", errors) }
                 return 0usize
             }

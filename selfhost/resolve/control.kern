@@ -3,16 +3,22 @@ import "syntax"
 import "std/str"
 
 impl Typing {
-    func check_ownership(edit self, f: view[Unit], list: usize, errors: edit[Diagnostics]) {
+    func check_ownership(edit self, f: view[Unit], list: usize, typed: bool, errors: edit[Diagnostics]) {
         for i in 0usize..f.ast.child_count(list) {
             n := f.ast.child(list, i)
             k := f.ast.kind(n)
             if k == syntax.N_IMPL {
-                self.check_ownership(f, f.ast.child(n, 3usize), errors)
+                self.check_ownership(f, f.ast.child(n, 3usize), typed, errors)
                 dtor := f.ast.child(n, 4usize)
-                if dtor != 0usize && f.check_body(dtor) { self.ownership(f, dtor, f.ast.child(dtor, 0usize), UNIT, errors) }
+                if typed && dtor != 0usize && f.check_body(dtor) { self.ownership(f, dtor, f.ast.child(dtor, 0usize), UNIT, errors) }
             } else if k == syntax.N_FUNC && f.check_body(n) {
-                self.ownership(f, n, f.ast.child(n, 5usize), self.shape(self.fact(n)).b, errors)
+                body := f.ast.child(n, 5usize)
+                if typed {
+                    self.ownership(f, n, body, self.shape(self.fact(n)).b, errors)
+                } else if body != 0usize {
+                    params := new_flow(false)
+                    self.flow_params(f, f.ast.child(n, 2usize), params, errors)
+                }
             }
         }
     }

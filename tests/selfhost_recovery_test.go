@@ -1,11 +1,155 @@
 package tests
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/dshills/kern/compiler/diag"
+	"github.com/dshills/kern/compiler/edit"
+	"github.com/dshills/kern/compiler/project"
+	"github.com/dshills/kern/compiler/source"
 )
+
+// Parameter modes are known even if a later expression fails to type
+// check. Both fixes should be usable in one edit of the original source.
+func TestSelfhostParameterRecovery(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	const src = "module app\nfunc f(xs: Vec[u8]) -> u8 { return 1u32 }\n"
+	const file = "main.kern"
+	write(file, src)
+	files := []string{file}
+	pr := project.Load(dir, files)
+	ref := checkFiles(pr.Files)
+	got := run(2, &diag.CheckResult{}, "check", file)
+	if len(got) != 2 || len(ref) != 2 || got[0].Code != "PARAM_OWN_REQUIRED" || got[1].Code != "TYPE_MISMATCH" {
+		t.Fatalf("expected two diagnostics, Go %+v, Kern %+v", ref, got)
+	}
+	var ops []diag.StructuredEditOp
+	for i, d := range got {
+		if d.Code != ref[i].Code || d.Span != ref[i].Span || d.Fix == nil || len(d.Fix.Ops) != 1 || fixText(d.Fix) != fixText(ref[i].Fix) {
+			t.Fatalf("diagnostic %d: Go %+v, Kern %+v", i, ref[i], d)
+		}
+		ops = append(ops, d.Fix.Ops[0])
+	}
+	changed, fail := edit.Apply(pr.Files, ops)
+	if fail != nil || string(changed[file]) != "module app\nfunc f(xs: own Vec[u8]) -> u8 { return 1u8 }\n" {
+		t.Fatalf("combined fixes: %s, %v", changed[file], fail)
+	}
+	verifyNativeEdits(t, dir, files, ops, changed)
+	write(file, string(changed[file]))
+	run(0, &diag.CheckResult{}, "check", file)
+}
+
+// An arity diagnostic should not hide an independent error in a supplied
+// argument. Only complete constructors contribute a union type to the caller.
+func TestSelfhostCallRecovery(t *testing.T) {
+	const prefix = `module app
+union Pair { Both(u8, u8) }
+union Bag[T] { Stuff(T, T) }
+func add(a: u8, b: u8) -> u8 { return a + b }
+func first[T: Copy](a: T, b: T) -> T { return a }
+func f() -> `
+	for _, tc := range []struct {
+		name, result, call string
+		mismatches         []string
+	}{
+		{"missing field", "Pair", "Both(false)", []string{"false"}},
+		{"wrong outer type", "bool", "Pair.Both(1u8)", nil},
+		{"extra field", "bool", "Both(false, true, 3u8)", []string{"false", "true"}},
+		{"contextual union", "Bag[u8]", "Bag.Stuff(false)", []string{"false"}},
+		{"qualified union", "bool", "Bag[u8].Stuff(false)", []string{"false"}},
+		{"inferred union", "bool", "Stuff(1u8, true, 0u8)", []string{"true"}},
+		{"prelude", "Result[(), u8]", "Err(false, true)", []string{"false"}},
+		{"nested call", "u8", "add(add(false, 1u8))", []string{"false"}},
+		{"extra argument", "u8", "add(1u8, 2u8, false + true)", []string{"false + true"}},
+		{"generic", "u8", "first(false)", []string{"false"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			head := prefix + tc.result + " { return "
+			src := head + tc.call + " }\n"
+			want := []flowFinding{{"CALL_ARITY", diag.Span{Start: len(head), End: len(head) + len(tc.call)}}}
+			for _, token := range tc.mismatches {
+				at := len(head) + strings.Index(tc.call, token)
+				want = append(want, flowFinding{"TYPE_MISMATCH", diag.Span{Start: at, End: at + len(token)}})
+			}
+			checkFlowFindings(t, src, want)
+		})
+	}
+	checkFlowFindings(t, prefix+"Bag[u8] { return Bag.Stuff(1, 2) }\n", nil)
+}
+
+func TestSelfhostVariantContext(t *testing.T) {
+	const prefix = "module app\nunion List[T] { Empty; Item(T) }\n"
+	// The missing type argument is independent of the known mismatch
+	// between the union and bool. Check returns and argument positions.
+	for _, expr := range []string{"Err(false)", "Result.Err(1u8)", "None", "Option.None()", "List.Empty", "Empty()"} {
+		for _, use := range []string{"func f() -> bool { return ", "func f() { print_bool("} {
+			end := " }\n"
+			if strings.HasSuffix(use, "(") {
+				end = ") }\n"
+			}
+			src := prefix + use + expr + end
+			start := len(prefix) + len(use)
+			span := diag.Span{Start: start, End: start + len(expr)}
+			t.Run(use+expr, func(t *testing.T) {
+				checkFlowFindings(t, src, []flowFinding{{"TYPE_INFER_FAILED", span}, {"TYPE_MISMATCH", span}})
+			})
+		}
+	}
+	// Without an expected type, there is nothing to mismatch.
+	const head = prefix + "func f() { x := "
+	checkFlowFindings(t, head+"None }\n", []flowFinding{{"TYPE_INFER_FAILED", diag.Span{Start: len(head), End: len(head) + len("None")}}})
+}
+
+// Compare calls in batches to keep process startup out of the inner loop.
+// Each function has independent type variables and a distinct source range.
+func TestSelfhostCallMatrix(t *testing.T) {
+	const prefix = `module demo
+union Pair { Both(u8,u8) }
+union Bag[T] { Stuff(T,T); Empty }
+func add(a:u8,b:u8) -> u8 { return a + b }
+func first[T: Copy](x:T,y:T) -> T { return x }
+struct S { x: u8 }
+impl S { func combine[T: Copy](view self, x:T,y:T) -> T { return y } }
+`
+	const file = "main.kern"
+	for _, fn := range []struct{ name, result string }{
+		{"Both", "Pair"}, {"Pair.Both", "Pair"}, {"Stuff", "Bag[u8]"}, {"Bag.Stuff", "Bag[u8]"},
+		{"Bag[u8].Stuff", "Bag[u8]"}, {"Err", "Result[(),u8]"}, {"Result.Err", "Result[(),u8]"},
+		{"Result[(),u8].Err", "Result[(),u8]"}, {"add", "u8"}, {"first", "u8"}, {"first[u8]", "u8"},
+		{"s.combine", "u8"}, {"s.combine[u8]", "u8"}, {"f", "u8"},
+	} {
+		t.Run(fn.name, func(t *testing.T) {
+			_, write, run := selfhostJSONProject(t)
+			var src strings.Builder
+			src.WriteString(prefix)
+			for i, args := range []string{
+				"", "false", "1u8", "1u8,2u8", "1u8,false", "true,false", "1u8,false,3u8",
+				"false,true,3u8", "1u8,2u8,1+false", "1u8,2u8,add(false)", "add(false)", "first(2u8)", "1u8,1u8,first(1u8)",
+			} {
+				for j, use := range []string{" -> " + fn.result + " { return ", " -> bool { return ", " { x := "} {
+					fmt.Fprintf(&src, "func probe%d_%d(s:view[S], f:func(u8,u8)->u8)%s%s(%s) }\n", i, j, use, fn.name, args)
+				}
+			}
+			write(file, src.String())
+			files := []*source.File{{Name: file, Bytes: []byte(src.String())}}
+			for _, mode := range []string{"debug", "release"} {
+				ref := checkFilesAt(files, "hosted", mode)
+				diag.Sort(ref)
+				got := run(2, &diag.CheckResult{}, "check", "--opt="+mode, file)
+				if len(got) != len(ref) {
+					t.Fatalf("%s: got %d diagnostics, want %d", mode, len(got), len(ref))
+				}
+				for i, d := range got {
+					if d.File != file || d.Code != ref[i].Code || d.Span != ref[i].Span {
+						t.Fatalf("%s: diagnostic %d: Go %+v, Kern %+v", mode, i, ref[i], d)
+					}
+				}
+			}
+		})
+	}
+}
 
 func TestSelfhostCaptureRecovery(t *testing.T) {
 	_, write, run := selfhostJSONProject(t)
