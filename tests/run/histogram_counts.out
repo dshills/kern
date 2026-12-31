@@ -33,11 +33,14 @@ clone_copy [3,3,3,4] total=13 ovf=4 empty=false
 merge_compat [6,6,6,7] total=25 ovf=7 empty=false
 merge_empty_src [6,6,6,7] total=25 ovf=7 empty=false
 merge_empty_dst [3,3,3,3] total=12 ovf=3 empty=false
-merge_incompat_len IncompatibleBounds merge_incompat_val IncompatibleBounds unchanged=true
+merge_incompat_len IncompatibleBounds [3,3,3,3] total=12 ovf=3 empty=false
+merge_incompat_first IncompatibleBounds [3,3,3,3] total=12 ovf=3 empty=false
+merge_incompat_middle IncompatibleBounds [3,3,3,3] total=12 ovf=3 empty=false
+merge_incompat_last IncompatibleBounds [3,3,3,3] total=12 ovf=3 empty=false
 merge_ovf CountOverflow [18446744073709551612,0,0,0] total=18446744073709551612 ovf=0 empty=false
 merge_exact [18446744073709551612,0,0,3] total=18446744073709551615 ovf=3 empty=false
 merge_saturated_empty true
-merge_sat_incompat IncompatibleBounds unchanged=true
+merge_sat_incompat IncompatibleBounds [18446744073709551612,0,0,3] total=18446744073709551615 ovf=3 empty=false
 oom_new NoMemory
 oom_from_slice NoMemory
 oom_clone NoMemory

@@ -53,6 +53,19 @@ func print_counts(h: view[histogram.Histogram]) {
     print_bool(h.is_empty())
 }
 
+// Check every bucket after each refusal, including the overflow bucket.
+func refused_merge(label: view[]u8, dst: edit[histogram.Histogram], src: view[histogram.Histogram]) {
+    print_str(label)
+    print_str(" ")
+    match dst.merge(src) {
+        Ok(u) => print_str("unexpected_ok")
+        Err(e) => err_name(e)
+    }
+    print_str(" ")
+    print_counts(dst)
+    println()
+}
+
 func print_bucket(label: view[]u8, ob: Option[histogram.Bucket]) {
     print_str(label)
     print_str("=")
@@ -366,39 +379,29 @@ func run_all() -> Result[(), histogram.HistogramErr] {
     print_counts(m_empty)
     println()
 
-    // Incompatible bounds: different length, different value, and empty source.
+    // An empty source with fewer bounds, then one mismatch at each position.
     short_b := [-10i64, 0i64]
-    diff_b := [-10i64, 0i64, 11i64]
+    first_b := [-11i64, 0i64, 10i64]
+    middle_b := [-10i64, 1i64, 10i64]
+    last_b := [-10i64, 0i64, 11i64]
     h_short := histogram.Histogram.new(short_b)?
-    h_diff := histogram.Histogram.new(diff_b)?
-    _idx_d := h_diff.record(5i64)?
-    print_str("merge_incompat_len ")
-    match m_empty.merge(h_short) {
-        Ok(u) => print_str("unexpected_ok")
-        Err(e) => err_name(e)
-    }
-    print_str(" merge_incompat_val ")
-    match m_empty.merge(h_diff) {
-        Ok(u) => print_str("unexpected_ok")
-        Err(e) => err_name(e)
-    }
-    print_str(" unchanged=")
-    print_bool(m_empty.total() == 12u64)
-    println()
+    h_first := histogram.Histogram.new(first_b)?
+    h_middle := histogram.Histogram.new(middle_b)?
+    h_last := histogram.Histogram.new(last_b)?
+    _idx_first := h_first.record(-10i64)?
+    _idx_middle := h_middle.record(1i64)?
+    _idx_last := h_last.record(11i64)?
+    refused_merge("merge_incompat_len", m_empty, h_short)
+    refused_merge("merge_incompat_first", m_empty, h_first)
+    refused_merge("merge_incompat_middle", m_empty, h_middle)
+    refused_merge("merge_incompat_last", m_empty, h_last)
 
     // Merge counter overflow across disjoint buckets -> atomic no-op.
     ma := histogram.Histogram.new(std_b)?
     _idx_ma := ma.record_count(-10i64, u64_max - 3u64)?
     mb_over := histogram.Histogram.new(std_b)?
     _idx_mbo := mb_over.record_count(100i64, 4u64)?
-    print_str("merge_ovf ")
-    match ma.merge(mb_over) {
-        Ok(u) => print_str("unexpected_ok")
-        Err(e) => err_name(e)
-    }
-    print_str(" ")
-    print_counts(ma)
-    println()
+    refused_merge("merge_ovf", ma, mb_over)
 
     mb_fit := histogram.Histogram.new(std_b)?
     _idx_mbf := mb_fit.record_count(100i64, 3u64)?
@@ -414,14 +417,7 @@ func run_all() -> Result[(), histogram.HistogramErr] {
 
     // Incompatible non-empty merge into saturated histogram reports
     // IncompatibleBounds before CountOverflow and leaves destination unchanged.
-    print_str("merge_sat_incompat ")
-    match ma.merge(h_diff) {
-        Ok(u) => print_str("unexpected_ok")
-        Err(e) => err_name(e)
-    }
-    print_str(" unchanged=")
-    print_bool(ma.total() == u64_max && ma.overflow() == 3u64)
-    println()
+    refused_merge("merge_sat_incompat", ma, h_last)
 
     // 9. OOM handling and zero-allocation proof for post-construction ops.
     testing.fail_next_alloc()
