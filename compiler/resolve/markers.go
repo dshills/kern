@@ -48,6 +48,12 @@ func IsZeroable(t Type) bool {
 	return !containsFunc(t, nil)
 }
 
+// ZeroFuncMessage explains why zero rejects a type that can hold a
+// function value, both in source and after specialization.
+func ZeroFuncMessage(t Type) string {
+	return typeString(t) + " is not zeroable (it contains a function type)"
+}
+
 // TakeDefault is the value left in a place by take. A zeroable Option
 // starts at its first variant (Some), so prefer zero over None.
 type TakeDefault uint8

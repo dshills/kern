@@ -431,8 +431,9 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 		}
 	}
 	if f.Name == "zero" && f.Module == "core" {
-		if zt, ok := m["T"]; ok && !IsZeroable(zt) {
-			c.errorf("CONSTRAINT_UNSATISFIED", x.Pos, "%s is not zeroable (it contains a function type)", typeString(zt))
+		// The Copy bound above reports the other types that are not zeroable.
+		if zt, ok := m["T"]; ok && containsFunc(zt, nil) {
+			c.errorf("CONSTRAINT_UNSATISFIED", x.Pos, "%s", ZeroFuncMessage(zt))
 		}
 	}
 	if f.Module == "core" && f.Receiver != nil && f.Receiver.Name == "Atomic" {

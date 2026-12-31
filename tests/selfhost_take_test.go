@@ -4,7 +4,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dshills/kern/compiler/check"
 	"github.com/dshills/kern/compiler/diag"
+	"github.com/dshills/kern/compiler/lower"
+	"github.com/dshills/kern/compiler/project"
+	"github.com/dshills/kern/compiler/resolve"
 )
 
 func requireTakeError(t *testing.T, src string, ds []diag.Diagnostic) {
@@ -142,6 +146,101 @@ func main() {}
 	ds := run(2, &diag.CheckResult{}, "check", "app.kern")
 	if len(ds) != 1 || ds[0].Code != "CONSTRAINT_UNSATISFIED" || ds[0].Span.Start != strings.Index(owner, "zero()") {
 		t.Fatal(ds)
+	}
+}
+
+// A type can fail zero for two reasons. Report only those that apply,
+// with the same span and text from both compilers.
+func TestSelfhostZeroDiagnostics(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	const head = `module app
+import "std/csv"
+struct Token nocopy { n: u64 }
+struct Closer { n: u64 }
+impl Closer { destructor(edit self) {} }
+struct Owner { data: Box[u8] }
+struct Outer { r: csv.Reader; n: u64 }
+struct Hook { run: func(u64) -> u64 }
+struct Both nocopy { run: func() }
+union Event { None; Call(func()) }
+struct Wrap[T] { data: T }
+struct Plain { a: [4]u8; p: RawPtr[Token] }
+func clear[T: Copy]() -> T { return zero[T]() }
+`
+	type want struct{ site, msg string }
+	copyOnly := func(site, name string) []want {
+		return []want{{site, name + " does not satisfy Copy"}}
+	}
+	function := func(site, name string) []want {
+		return []want{{site, name + " is not zeroable (it contains a function type)"}}
+	}
+	inferred := func(typ string) string { return "func main() { var x: " + typ + " = zero() }" }
+	for _, tc := range []struct {
+		body string
+		want []want
+	}{
+		{"func main() { x := zero[csv.Reader]() }", copyOnly("zero[csv.Reader]", "Reader")},
+		{inferred("csv.Reader"), copyOnly("zero()", "Reader")},
+		{inferred("Token"), copyOnly("zero()", "Token")},
+		{inferred("Closer"), copyOnly("zero()", "Closer")},
+		{inferred("Owner"), copyOnly("zero()", "Owner")},
+		{inferred("Outer"), copyOnly("zero()", "Outer")},
+		{inferred("[2]Token"), copyOnly("zero()", "[2]Token")},
+		{inferred("Wrap[Token]"), copyOnly("zero()", "Wrap[Token]")},
+		{inferred("Option[Token]"), copyOnly("zero()", "Option[Token]")},
+		{inferred("Vec[u8]"), copyOnly("zero()", "Vec[u8]")},
+		{"const Start: Token = zero()\nfunc main() {}", copyOnly("zero()", "Token")},
+		{"func open[T]() -> T { return zero() }\nfunc main() {}", copyOnly("zero()", "T")},
+		{inferred("func()"), function("zero()", "func()")},
+		{inferred("Hook"), function("zero()", "Hook")},
+		{inferred("[2]Hook"), function("zero()", "[2]Hook")},
+		{inferred("Event"), function("zero()", "Event")},
+		{inferred("Wrap[func()]"), function("zero()", "Wrap[func()]")},
+		{"func main() { x := clear[Hook]() }", function("zero[T]()", "Hook")},
+		{"func main() { x := clear[func()]() }", function("zero[T]()", "func()")},
+		{"func main() { x := clear[Token]() }", copyOnly("clear[Token]", "Token")},
+		{inferred("Both"), append(copyOnly("zero()", "Both"), function("zero()", "Both")...)},
+		{inferred("Plain"), nil},
+		{inferred("PoolId[Token]"), nil},
+		{inferred("()"), nil},
+	} {
+		src := head + tc.body + "\n"
+		write("app.kern", src)
+		pr := project.Load(dir, []string{"app.kern"})
+		if len(pr.Diags) != 0 {
+			t.Fatal(pr.Diags)
+		}
+		status := 2
+		if tc.want == nil {
+			status = 0
+		}
+		// Generic bodies are checked again when lowering specializes them.
+		prog := resolve.Resolve(pr.Files)
+		reference := prog.Diags
+		if len(reference) == 0 {
+			reference = check.Check(prog)
+		}
+		if len(reference) == 0 {
+			_, reference = lower.Lower(prog)
+		}
+		for _, side := range []struct {
+			name string
+			ds   []diag.Diagnostic
+		}{
+			{"Go", reference},
+			{"native", run(status, &diag.CheckResult{}, "check", "app.kern")},
+		} {
+			ok := len(side.ds) == len(tc.want)
+			for i := 0; ok && i < len(tc.want); i++ {
+				d, w := side.ds[i], tc.want[i]
+				start := strings.LastIndex(src, w.site)
+				ok = d.Code == "CONSTRAINT_UNSATISFIED" && d.File == "app.kern" && d.Message == w.msg &&
+					d.Span == (diag.Span{Start: start, End: start + len(w.site)})
+			}
+			if !ok {
+				t.Errorf("%s checker on %s: want %+v, got %+v", side.name, tc.body, tc.want, side.ds)
+			}
+		}
 	}
 }
 

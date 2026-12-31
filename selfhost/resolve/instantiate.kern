@@ -311,7 +311,7 @@ impl Typing {
                 check_numeric_intrinsic(f, n, f.ast.spelling(name), v.actual, errors)
                 if str.equal(f.ast.spelling(name), "zero") {
                     if !self.has_marker(v.actual, NO_FUNCTION) {
-                        f.error(n, "CONSTRAINT_UNSATISFIED", "zero cannot initialize a function value", errors)
+                        self.zero_function(f, n, v.actual, errors)
                     } else if !f.standard && self.uses_parameter(v.actual) && self.shape(v.actual).tag != PTR {
                         self.check_instances = true
                     }

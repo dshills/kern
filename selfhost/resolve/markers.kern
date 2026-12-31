@@ -58,6 +58,15 @@ impl Typing {
         return true
     }
 
+    // The Copy bound reports types without a function. Name the type here
+    // because the function can be nested in one of its fields.
+    func zero_function(view self, f: view[Unit], n: usize, ty: usize, errors: edit[Diagnostics]) {
+        msg := str.String.new()
+        self.describe_type(ty, msg, true)
+        msg.push_str(" is not zeroable (it contains a function type)")
+        f.error(n, "CONSTRAINT_UNSATISFIED", msg.as_view(), errors)
+    }
+
     // Zero means no assertion. UNIT terminates a list of conditions and
     // on its own represents an unconditional assertion.
     func assert_marker(edit self, f: view[Unit], n: usize, errors: edit[Diagnostics]) {
