@@ -31,6 +31,7 @@ impl Bounds {
         i := 0usize
         while i < self.terms.len() {
             id := self.terms.as_view()[i]
+            if i < len(incoming) && incoming[i] == id { i = i + 1usize; continue }
             found := false
             for other in incoming { if id == other { found = true; break } }
             if found { i = i + 1usize; continue }

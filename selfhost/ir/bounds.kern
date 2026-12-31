@@ -92,7 +92,10 @@ impl JoinBounds {
         before := self.facts.edges.len()
         i := 0usize
         while i < self.facts.edges.len() {
-            if incoming.contains(self.facts.edges.as_view()[i]) { i = i + 1usize; continue }
+            // Forks usually retain facts at the same index. A miss still
+            // needs a full search because removals swap in the last edge.
+            edge := self.facts.edges.as_view()[i]
+            if (i < incoming.edges.len() && incoming.edges.as_view()[i] == edge) || incoming.contains(edge) { i = i + 1usize; continue }
             last := self.facts.edges.len() - 1usize
             swap_at(self.facts.edges.as_edit(), i, last)
             self.facts.edges.pop()

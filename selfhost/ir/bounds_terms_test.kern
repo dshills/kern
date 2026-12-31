@@ -41,3 +41,30 @@ func test_bounds_repeated_product() {
     changed := fn.bounds(p.Layouts)
     expect(!changed.as_view()[access])
 }
+
+func test_bounds_join_reordered_facts() {
+    first := Bounds { edges: Vec[Limit].new(), terms: Vec[usize].new() }
+    join := JoinBounds { seen: false, facts: first.fork() }
+    for i in 1usize..5usize {
+        first.add(i, 0usize, 1i64)
+        first.terms.push(i)
+    }
+    expect(join.merge(first))
+    expect(!join.merge(first))
+    // Removing 2 swaps 4 into its slot. Both 4 and 3 survive even
+    // though their positions in the incoming list differ.
+    other := Bounds { edges: Vec[Limit].new(), terms: Vec[usize].new() }
+    other.add(1usize, 0usize, 1i64)
+    other.add(3usize, 0usize, 1i64)
+    other.add(4usize, 0usize, 1i64)
+    other.terms.push(1usize)
+    other.terms.push(3usize)
+    other.terms.push(4usize)
+    expect(join.merge(other))
+    expect(join.facts.edges.len() == 3usize && join.facts.terms.len() == 3usize)
+    expect(join.facts.edges.as_view()[1].left == 4usize && join.facts.terms.as_view()[1] == 4usize)
+    expect(!join.merge(other))
+    empty := Bounds { edges: Vec[Limit].new(), terms: Vec[usize].new() }
+    expect(join.merge(empty))
+    expect(join.facts.edges.len() == 0usize && join.facts.terms.len() == 0usize)
+}

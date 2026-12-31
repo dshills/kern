@@ -1573,3 +1573,46 @@ debug allocation checks. Linux passed applicable regression tests plus
 183 self-hosted tests in each mode. The Linux path does not run this JIT.
 No laptop timing for this change. The remaining cost includes a separate
 link, guest execution, process exit and collection per generated case.
+
+### M1 Pro property retest at 4262286d
+
+All 15 JIT tests passed. Standby off/on medians in ms, 12 pairs each,
+with matching normalized replies. Four properties of 25 cases each went
+from 218.18 to 101.83 on edit and 213.79 to 98.10 on rerun. The 100-
+and 400-case examples went from 214.46 to 95.49 and 875.71 to 396.85
+on rerun. Standby won all 48 property pairs. Four ordinary tests took
+6.03 on edit and 3.32 on rerun with standby. The krg failing edit
+regressed from 26.54 to 26.79, repair improved from 25.97 to 24.31
+and rerun improved from 9.64 to 8.77. Standby remains opt-in.
+
+### Reuse matching positions in bounds joins
+
+Sampling krg repairs on M4 Pro identified send_bounds as the hottest
+Kern leaf. A fork preserves the order of its parent's facts. Check
+the same position before scanning the incoming set. Still search on
+a miss, including after a swap, to preserve the exact order used by
+the fuel-limited proof search. The worst case remains quadratic.
+
+Release compilers based on 0d39dd7e, identical candidate sources as
+input. Median wall ms for emit-llvm --release including process startup
+and stdout capture, two warmup pairs then ten alternating pairs. Every
+pair emitted identical bytes and the candidate won all ten in each row.
+
+| Host | Input | Before | After |
+| --- | --- | ---: | ---: |
+| M4 Pro | tools/krg | 31.93 | 28.70 |
+| M4 Pro | selfhost/main.kern | 305.38 | 255.11 |
+| Linux x86-64 | tools/krg | 26.64 | 23.80 |
+| Linux x86-64 | selfhost/main.kern | 304.02 | 269.48 |
+
+These exclude native optimization and linking. M4 Pro prewarmed JIT,
+four alternating blocks of 12 edits per compiler after two warmups
+per block, matching normalized responses. Affected krg failure went
+from 19.20 to 18.39 ms and repair from 18.05 to 17.31. Rerun stayed
+at 5.31. Full krg repair went from 19.83 to 19.30 and rerun slipped
+from 5.47 to 5.56. Another sample still shows join, add and path
+search costs. Unchanged reruns need a separate improvement.
+
+Linux passed the focused bounds and budget suite and all 184 self-host
+tests in debug and release. M4 Pro passed all 184 in debug. The new
+test covers reordered, shortened and empty incoming sets.
