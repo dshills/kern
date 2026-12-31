@@ -10,6 +10,26 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Linux test outcomes under load
+
+At `f90cac7`, three concurrent copies of the Go CLI's
+`TestKernTestMixed` each failed all four repetitions on Ubuntu. One
+response recorded a bounds trap after 7,143 ms. The repeat reported a
+timeout at 10,000 ms. The kernel was piping core dumps to Apport, and
+multiple crash reporters were running while the tests waited for exit.
+
+The Go driver's native test children now request the same process-local
+core dump setting as the self-hosted runner. All 12 repetitions passed.
+A second run alongside the compiler suite passed all 12 again, taking
+0.45 to 0.50 seconds per repetition. The deadline and host configuration
+were unchanged.
+
+The [Linux regression](../../compiler/testrun/observed_linux_test.go)
+reads the setting inside the child and compares it with a direct run.
+The [dispatch test](../../compiler/testrun/testrun_test.go) checks the
+actual `SIGABRT`, the trap record, property input positions and rejection
+of an incomplete input list.
+
 ## Ownership at binding boundaries
 
 At `c8a0bd2`, adding parentheses to `match one()` could make Go reject

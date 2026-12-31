@@ -49,6 +49,7 @@
 #include <sys/uio.h>
 #if defined(__linux__)
 #include <sys/epoll.h>
+#include <sys/prctl.h>
 #else
 #include <sys/event.h>
 #include <libproc.h>
@@ -126,6 +127,8 @@ int32_t kern_io_is_terminal(int32_t stream);
 
 // Records the program's arguments for kern_io_argc and kern_io_arg; called by the entry code before kern_start.
 void kern_set_args(int32_t argc, char **argv);
+// Returns test argc excluding the runner's trailing --kern-observed marker and disables core dumps for that Linux test process.
+int32_t kern_test_argc(int32_t argc, char **argv);
 // Opens the path with std/io's OpenOptions as bits (1 read, 2 write, 4 append, 8 create, 16 truncate, 32 create_new): a descriptor above 2, close-on-exec, or -errno.
 int32_t kern_io_open(const char *p, int64_t n, uint32_t opts);
 // Reads up to n bytes from fd: the count, 0 at end of file, or -errno.

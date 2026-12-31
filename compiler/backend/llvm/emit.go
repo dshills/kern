@@ -263,6 +263,7 @@ func (e *emitter) attrRef() string {
 // index exits 2 without running anything.
 func (e *emitter) testMain(mod *ir.Module) {
 	e.declare("strtol", "i64 (ptr, ptr, i32)")
+	e.declare("kern_test_argc", "i32 (i32, ptr)")
 	e.declare("kern_set_file", "void (ptr)")
 	e.declare("kern_set_args", "void (i32, ptr)")
 	start := e.startCall()
@@ -272,9 +273,10 @@ func (e *emitter) testMain(mod *ir.Module) {
 	// makes Apple Clang 21 probe an 8-byte dynamic allocation with a
 	// misaligned stack pointer on ARM64, faulting before any test runs.
 	b.WriteString("  %endp = alloca ptr\n")
+	b.WriteString("  %test_argc = call i32 @kern_test_argc(i32 %argc, ptr %argv)\n")
 	b.WriteString(e.fnLocTable())
 	b.WriteString(e.lineTables())
-	b.WriteString("  %few = icmp slt i32 %argc, 2\n  br i1 %few, label %usage, label %pick\n")
+	b.WriteString("  %few = icmp slt i32 %test_argc, 2\n  br i1 %few, label %usage, label %pick\n")
 	b.WriteString("usage:\n  ret i32 2\n")
 	b.WriteString("pick:\n  %a1p = getelementptr ptr, ptr %argv, i64 1\n  %a1 = load ptr, ptr %a1p\n")
 	b.WriteString("  %c0 = load i8, ptr %a1\n  %digit0 = sub i8 %c0, 48\n  %isdigit = icmp ult i8 %digit0, 10\n  br i1 %isdigit, label %parse, label %usage\n")
@@ -297,7 +299,7 @@ func (e *emitter) testMain(mod *ir.Module) {
 				e.declare("strtoull", "i64 (ptr, ptr, i32)")
 				e.tail.WriteString("@kern.prop.argv = internal global ptr null\n")
 			}
-			fmt.Fprintf(&b, "  %%arity%d = icmp eq i32 %%argc, %d\n  br i1 %%arity%d, label %%args%d, label %%usage\nargs%d:\n  store ptr %%argv, ptr @kern.prop.argv\n", i, 2+len(f.Params), i, i, i)
+			fmt.Fprintf(&b, "  %%arity%d = icmp eq i32 %%test_argc, %d\n  br i1 %%arity%d, label %%args%d, label %%usage\nargs%d:\n  store ptr %%argv, ptr @kern.prop.argv\n", i, 2+len(f.Params), i, i, i)
 		}
 		if f != nil && f.File != "" {
 			fmt.Fprintf(&b, "  call void @kern_set_file(ptr %s)\n", e.fileSym(f.File))

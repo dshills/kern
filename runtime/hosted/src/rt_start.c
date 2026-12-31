@@ -4,6 +4,17 @@
 // kern_rt_abi_3 is the ABI symbol every program references (RA4).
 const int32_t KERN_RT_ABI_SYMBOL = KERN_RT_ABI;
 
+// Match the self-hosted test supervisor. A piped Linux core collector
+// can serialize simultaneous traps even with RLIMIT_CORE set to zero.
+// Keep normal debugging for a test invoked directly by ordinal.
+int32_t kern_test_argc(int32_t argc, char **argv) {
+    if (argc < 3 || strcmp(argv[argc - 1], "--kern-observed") != 0) return argc;
+#ifdef __linux__
+    (void)prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L);
+#endif
+    return argc - 1;
+}
+
 // kern_at_exit runs when main returns: what kern_exit does before it ends
 // the process.
 static void kern_at_exit(void) { kern_flush(); kern_alloc_report(); }

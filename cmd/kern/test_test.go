@@ -175,7 +175,7 @@ func TestKernTestMixed(t *testing.T) {
 	_, again, _ := invoke(t, "", "test", "app.kern")
 	millis := regexp.MustCompile(`"millis":\d+`)
 	if millis.ReplaceAllString(out, "") != millis.ReplaceAllString(again, "") {
-		t.Error("two responses differ beyond millis")
+		t.Errorf("two responses differ beyond millis\nfirst: %s\nagain: %s", out, again)
 	}
 }
 

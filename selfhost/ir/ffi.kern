@@ -44,7 +44,7 @@ func ReservedSymbol(name: view[]u8) -> bool {
     }
     // Non-table runtime functions declared by the memory, threading and
     // startup emitters. Do not reserve whole prefixes used by other code.
-    return listed(name[5usize:], "start run_main test_main test_expect trap set_stack_bytes set_args set_file set_lines rt_abi_3 park park_ns unpark_one unpark_all") ||
+    return listed(name[5usize:], "start run_main test_main test_expect test_argc trap set_stack_bytes set_args set_file set_lines rt_abi_3 park park_ns unpark_one unpark_all") ||
         listed(name[5usize:], "set_handler set_fn_locs set_backtrace test_shared_seed_count") ||
         listed(name[5usize:], "sysalloc_alloc sysalloc_alloc_zeroed sysalloc_free sysalloc_new sysalloc_realloc") ||
         listed(name[5usize:], "thread_spawn thread_drop thread_join join_drop join_get scope_drop scope_new scope_spawn") ||

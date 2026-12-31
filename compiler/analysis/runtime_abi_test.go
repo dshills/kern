@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/backend/llvm"
 	"github.com/dshills/kern/compiler/backend/native"
 	"github.com/dshills/kern/compiler/check"
@@ -197,7 +198,7 @@ func abiUnits(t *testing.T) [][]string {
 	// entries no fixture can reach: eprint_str writes to standard error,
 	// which the harness reserves for the trap record
 	extra := filepath.Join(t.TempDir(), "abi_extra.kern")
-	if err := os.WriteFile(extra, []byte("module t\nfunc main() -> i32 {\n    eprint_str(\"x\")\n    return 0i32\n}\n"), 0o644); err != nil {
+	if err := os.WriteFile(extra, []byte("module t\nfunc main() -> i32 {\n    eprint_str(\"x\")\n    return 0i32\n}\nfunc test_entry() { eprint_str(\"x\") }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	units = append(units, []string{extra})
@@ -230,7 +231,12 @@ func compilerDecls(t *testing.T, triple string, freestandingMode bool) map[strin
 		if len(prog.Diags) > 0 || len(check.Check(prog)) > 0 {
 			continue
 		}
-		mod, ds := lower.Lower(prog)
+		// Exercise the hosted dispatcher and its test-only startup entries.
+		var opts lower.Options
+		if !freestandingMode && u[0] == units[len(units)-1][0] {
+			opts.Tests = []*ast.FuncDecl{prog.Main.Funcs["test_entry"].AST}
+		}
+		mod, ds := lower.LowerWith(prog, opts)
 		if len(ds) > 0 || opt.Run(mod, opt.OptionsFor("debug")) != nil {
 			continue
 		}

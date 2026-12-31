@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -382,6 +383,41 @@ func TestNativeIndexStrict(t *testing.T) {
 	}
 	if out, err := exec.Command(exe).Output(); len(out) != 0 || err == nil {
 		t.Errorf("no argument: %q %v", out, err)
+	}
+}
+
+// Verify the actual signal and the property argument layout separately
+// from the runner's status conversion. A shell exit of 134 is insufficient.
+func TestNativeSupervisedDispatch(t *testing.T) {
+	if !native.Available() {
+		t.Skip("clang not found")
+	}
+	files := map[string]string{"a_test.kern": `module t
+//! prop:
+func test_words(a: u64, b: u64) { print_u64(a); print_str(","); print_u64(b) }
+func test_trap() { trap() }
+`}
+	mod, _ := lowerTests(t, files, "debug")
+	exe := filepath.Join(t.TempDir(), "tests")
+	if err := native.BuildModule(mod, srcs(files), exe, native.Options{Opt: "debug"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range [][]string{nil, {"--kern-observed"}} {
+		out, err := exec.Command(exe, append([]string{"0", "ff", "11"}, suffix...)...).Output()
+		if err != nil || string(out) != "255,17" {
+			t.Errorf("property %v: %q %v", suffix, out, err)
+		}
+		out, err = exec.Command(exe, append([]string{"0", "ff"}, suffix...)...).Output()
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 2 || len(out) != 0 {
+			t.Errorf("missing input %v: %q %v", suffix, out, err)
+		}
+	}
+	out, err := exec.Command(exe, "1", "--kern-observed").CombinedOutput()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.Sys().(syscall.WaitStatus).Signal() != syscall.SIGABRT ||
+		!strings.Contains(string(out), `"kind":"explicit"`) {
+		t.Fatalf("expected explicit trap and SIGABRT, got %v: %q", err, out)
 	}
 }
 

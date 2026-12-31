@@ -132,6 +132,13 @@ inside the library or the runtime names the program's call, not the
 library's line. `thread` is the thread's identifier, 0 for the initial
 one.
 
+On Linux, `kern test` asks the kernel to disable core dumps in each
+supervised native test process. Otherwise a busy crash reporter can keep
+a trapped test alive past its deadline. The trap record and `SIGABRT`
+stay the same. To debug a test with core dumps enabled, run the test
+executable directly with its ordinal and any property inputs. This
+preserves the host's usual core dump policy.
+
 **Backtrace.** With `KERN_BACKTRACE=1`, or in a program built with
 `--backtrace` and not run with `KERN_BACKTRACE=0`, the default handler
 follows the record with one more line:
@@ -491,6 +498,7 @@ entry raises its traps.
 | Entry | Contract |
 |---|---|
 | `void kern_set_args(int32_t argc, char **argv)` | Records the program's arguments for kern_io_argc and kern_io_arg; called by the entry code before kern_start. |
+| `int32_t kern_test_argc(int32_t argc, char **argv)` | Returns test argc excluding the runner's trailing --kern-observed marker and disables core dumps for that Linux test process. |
 | `int32_t kern_io_open(const char *p, int64_t n, uint32_t opts)` | Opens the path with std/io's OpenOptions as bits (1 read, 2 write, 4 append, 8 create, 16 truncate, 32 create_new): a descriptor above 2, close-on-exec, or -errno. |
 | `int64_t kern_io_read(int32_t fd, char *buf, int64_t n)` | Reads up to n bytes from fd: the count, 0 at end of file, or -errno. |
 | `int64_t kern_io_read_timeout(int32_t fd, char *buf, int64_t n, uint64_t ns)` | Reads once after waiting up to ns nanoseconds for fd to be ready: the count, 0 at end of file, -2^32 on timeout, or -errno. |

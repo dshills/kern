@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -931,6 +932,11 @@ func runNativeWith(exe string, index int, timeout time.Duration, env map[string]
 	argv := []string{strconv.Itoa(index)}
 	for _, v := range args {
 		argv = append(argv, strconv.FormatUint(v, 16))
+	}
+	// Keep the ordinal and property inputs in their usual slots. Only a
+	// supervised Linux test should opt out of the host's core collector.
+	if runtime.GOOS == "linux" {
+		argv = append(argv, "--kern-observed")
 	}
 	cmd := exec.CommandContext(ctx, exe, argv...)
 	if len(env) > 0 {
