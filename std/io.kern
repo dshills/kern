@@ -379,6 +379,7 @@ func neg(r: i64) -> IoErr { return err_of(truncate[i32](0i64 - r)) }
 
 // Reader is a source of bytes. read fills at most len(buf) bytes and
 // returns how many: 0 at the end of the source, or for an empty buf.
+// read_to_end, BufReader and LineBuf reject larger counts with ErrKind.Other.
 interface Reader {
     func read(edit self, buf: edit[]u8) -> Result[usize, IoErr]
 }
@@ -412,6 +413,7 @@ func read_to_end[R: Reader](r: edit[R], into: edit[Vec[u8]]) -> Result[usize, Io
     var total: usize = 0usize
     while true {
         n := r.read(buf)?
+        if n > len(buf) { return Err(error_of(ErrKind.Other)) }
         if n == 0usize { break }
         into.extend(buf[0usize : n])
         total = total + n
@@ -962,6 +964,7 @@ impl[R: Reader] BufReader[R] {
             }
             None => { }
         }
+        if n > self.buf.len() { return Err(error_of(ErrKind.Other)) }
         self.end = n
         return Ok(n)
     }
@@ -969,7 +972,9 @@ impl[R: Reader] BufReader[R] {
     // read_line appends the next line to line, without its terminator,
     // which is "\n" or "\r\n", and returns true; a last line with no
     // terminator is a line. It returns false at the end, when there was
-    // nothing to read.
+    // nothing to read. On error, a partial line may already have been
+    // consumed and appended. Use LineBuf.read_line when a retry must
+    // preserve an unfinished line and its terminator across calls.
     func read_line(edit self, line: edit[Vec[u8]]) -> Result[bool, IoErr] {
         first := line.len()
         var any: bool = false
@@ -1018,7 +1023,11 @@ impl[R: Reader] Reader for BufReader[R] {
             // nothing buffered and a caller's buffer at least as large:
             // read straight into it
             match self.r {
-                Some(r) => { return r.read(buf) }
+                Some(r) => {
+                    n := r.read(buf)?
+                    if n > len(buf) { return Err(error_of(ErrKind.Other)) }
+                    return Ok(n)
+                }
                 None => { return Ok(0usize) }
             }
         }
@@ -1240,6 +1249,7 @@ impl LineBuf {
         var chunk: [4096]u8 = zero()
         while true {
             n := r.read(chunk)?
+            if n > len(chunk) { return Err(error_of(ErrKind.Other)) }
             if n == 0usize { return Ok(self.take_rest(line)) }
             self.feed(chunk[0usize : n])
             if self.next_line(line) { return Ok(true) }
