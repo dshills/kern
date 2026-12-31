@@ -1,0 +1,128 @@
+// Unit tests of stream-log's filter over readers and writers in memory, which
+// can fail on demand. Run them with `kern test --human` in this directory.
+module stream_log
+
+import "std/cidr"
+import "std/io"
+import "std/log"
+import "std/str"
+
+// Source gives its bytes at most step at a time, then ends or fails.
+struct Source nocopy { data: Vec[u8]; pos: usize; step: usize; fails: bool }
+
+impl io.Reader for Source {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        var n: usize = self.data.len() - self.pos
+        if n == 0usize && self.fails { return Err(io.IoErr.Other(5i32)) }
+        if n > self.step { n = self.step }
+        if n > len(buf) { n = len(buf) }
+        with d := self.data.as_view() {
+            for i in 0usize..n { buf[i] = d[self.pos + i] }
+        }
+        self.pos = self.pos + n
+        return Ok(n)
+    }
+}
+
+// Sink keeps what is written to it. Every flush after the first room fails.
+struct Sink nocopy { bytes: Vec[u8]; flushes: usize; room: usize; write_fails: bool }
+
+impl io.Writer for Sink {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        if self.write_fails { return Err(io.IoErr.Other(28i32)) }
+        self.bytes.extend(data)
+        return Ok(len(data))
+    }
+    func flush(edit self) -> Result[(), io.IoErr] {
+        if self.flushes == self.room { return Err(io.IoErr.Other(28i32)) }
+        self.flushes = self.flushes + 1usize
+        return Ok(())
+    }
+}
+
+func source(text: view[]u8, step: usize) -> Source {
+    data := Vec[u8].new()
+    data.extend(text)
+    return Source { data: data, pos: 0usize, step: step, fails: false }
+}
+
+func sink() -> Sink {
+    return Sink { bytes: Vec[u8].new(), flushes: 0usize, room: 1000usize, write_fails: false }
+}
+
+func config(prefix: view[]u8, level: log.Level) -> Config {
+    match cidr.parse(prefix) {
+        Some(p) => return Config { prefix: p, level: level }
+        None => { expect_msg(false, "bad prefix in a test"); trap() }
+    }
+}
+
+func test_records_at_any_read_size() {
+    want := Vec[u8].new()
+    want.extend("{\"level\":\"info\",\"msg\":\"match\",\"fields\":{\"line\":1,\"ip\":\"10.1.2.3\",\"family\":\"ipv4\",\"prefix\":\"10.0.0.0/8\"}}\n")
+    want.extend("{\"level\":\"debug\",\"msg\":\"skip\",\"fields\":{\"line\":3,\"ip\":\"11.0.0.1\",\"family\":\"ipv4\",\"prefix\":\"10.0.0.0/8\"}}\n")
+    want.extend("{\"level\":\"warn\",\"msg\":\"invalid\",\"fields\":{\"line\":4,\"reason\":\"not_an_address\",\"input\":\"x\\\"y\"}}\n")
+    want.extend("{\"level\":\"debug\",\"msg\":\"skip\",\"fields\":{\"line\":5,\"ip\":\"2001:db8::1\",\"family\":\"ipv6\",\"prefix\":\"10.0.0.0/8\"}}\n")
+    want.extend("{\"level\":\"info\",\"msg\":\"summary\",\"fields\":{\"prefix\":\"10.0.0.0/8\",\"matched\":1,\"skipped\":2,\"invalid\":1}}\n")
+    for step in 1usize..45usize {
+        src := source("10.1.2.3\n\n 11.0.0.1\t\r\nx\"y\n2001:DB8:0::1", step)
+        dst := sink()
+        match filter(config("10.9.9.9/8", log.Level.Debug), src, dst) {
+            Ok(c) => expect(c.matched == 1u64 && c.skipped == 2u64 && c.invalid == 1u64)
+            Err(e) => expect_msg(false, "filter failed")
+        }
+        expect(str.equal(dst.bytes.as_view(), want.as_view()))
+        expect(dst.flushes == 5usize)
+    }
+}
+
+// A filtered record is counted, but neither written nor flushed.
+func test_filtered_records_are_counted() {
+    dst := sink()
+    match filter(config("::/0", log.Level.Error), source("::1\n1.2.3.4\nx\n", 100usize), dst) {
+        Ok(c) => expect(c.matched == 1u64 && c.skipped == 1u64 && c.invalid == 1u64)
+        Err(e) => expect_msg(false, "filter failed")
+    }
+    expect(dst.bytes.len() == 0usize && dst.flushes == 0usize)
+}
+
+func test_read_failure() {
+    src := source("10.0.0.1\n", 100usize)
+    src.fails = true
+    dst := sink()
+    match filter(config("10.0.0.0/8", log.Level.Info), src, dst) {
+        Err(f) => match f {
+            Read(e) => { }
+            Log(e) => expect_msg(false, "want a read failure")
+        }
+        Ok(c) => expect_msg(false, "want a failure")
+    }
+    // the record before the failure is out, and there is no summary
+    expect(dst.flushes == 1usize)
+}
+
+func expect_write_failure(dst: edit[Sink]) {
+    match filter(config("10.0.0.0/8", log.Level.Info), source("10.0.0.1\n10.0.0.2\n", 100usize), dst) {
+        Err(f) => match f {
+            Log(e) => match e {
+                Write(w) => { }
+                _ => expect_msg(false, "want a write failure")
+            }
+            Read(e) => expect_msg(false, "want a write failure")
+        }
+        Ok(c) => expect_msg(false, "want a failure")
+    }
+}
+
+func test_write_failures() {
+    dst := sink()
+    dst.write_fails = true
+    expect_write_failure(dst)
+    // the flush fails at the first record, the second and the summary
+    for room in 0usize..3usize {
+        full := sink()
+        full.room = room
+        expect_write_failure(full)
+        expect(full.flushes == room)
+    }
+}

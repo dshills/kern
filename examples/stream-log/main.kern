@@ -1,0 +1,253 @@
+//! phase: 6
+//! expect: output stream-log
+//! stdin: true
+// stream-log: match a stream of IP addresses against a CIDR prefix and write
+// one JSON line per result.
+//
+//     stream-log [--level debug|info|warn|error] [CIDR]
+//
+// Standard input has one numeric IPv4 or IPv6 address per line. An address in
+// the prefix is an info record, one outside it a debug record, and any other
+// line a warning that does not stop the stream. A summary ends the output. The
+// prefix is 10.0.0.0/8 when none is given.
+module stream_log
+
+import "std/cidr"
+import "std/cli"
+import "std/fmt"
+import "std/io"
+import "std/log"
+import "std/net"
+import "std/str"
+
+// MAX_ECHO is the longest invalid line copied into its record. Escaping makes
+// a byte at most 6, so RECORD_BYTES holds any record: 768 bytes of input, and
+// less than 256 of everything else.
+const MAX_ECHO: usize = 128usize
+const RECORD_BYTES: usize = 1024usize
+
+const USAGE: view[]u8 = "usage: stream-log [-l|--level debug|info|warn|error] [CIDR]\n"
+
+union OptId { Level; Help }
+
+struct Config { prefix: cidr.Prefix; level: log.Level }
+
+// Command is what a valid command line asks for.
+union Command { Help; Filter(Config) }
+
+// UsageErr is why a command line is not valid.
+union UsageErr {
+    BadOption(cli.Error)
+    BadLevel(cli.Span)
+    BadPrefix(cli.Span)
+    ExtraArgument(cli.Span)
+}
+
+// Failure is why the stream ended early.
+union Failure { Read(io.IoErr); Log(log.LogErr) }
+
+struct Counts { matched: u64; skipped: u64; invalid: u64 }
+
+func parse_level(s: view[]u8) -> Option[log.Level] {
+    if str.equal(s, "debug") { return Some(log.Level.Debug) }
+    if str.equal(s, "info") { return Some(log.Level.Info) }
+    if str.equal(s, "warn") { return Some(log.Level.Warn) }
+    if str.equal(s, "error") { return Some(log.Level.Error) }
+    return None
+}
+
+// parse_args reads the arguments after the program's name. --help wins over
+// whatever follows it, and the last --level over those before it.
+func parse_args(args: view[]Vec[u8]) -> Result[Command, UsageErr] {
+    opts := [cli.value(OptId.Level, "l", "level"), cli.flag(OptId.Help, "h", "help")]
+    scan := cli.Scanner.new(1usize)
+    var level: log.Level = log.Level.Info
+    var prefix: Option[cidr.Prefix] = None
+    while true {
+        match scan.next(args, opts) {
+            Err(e) => return Err(UsageErr.BadOption(e))
+            Ok(found) => match found {
+                None => break
+                Some(item) => match item {
+                    Opt(id, value) => match id {
+                        Help => return Ok(Command.Help)
+                        Level => match parse_level(cli.text(args, value)) {
+                            Some(l) => { level = l }
+                            None => return Err(UsageErr.BadLevel(value))
+                        }
+                    }
+                    Positional(arg) => {
+                        match prefix {
+                            Some(p) => return Err(UsageErr.ExtraArgument(arg))
+                            None => { }
+                        }
+                        match cidr.parse(cli.text(args, arg)) {
+                            Some(p) => { prefix = Some(p) }
+                            None => return Err(UsageErr.BadPrefix(arg))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var chosen: cidr.Prefix = cidr.Prefix { ip: net.v4(10u8, 0u8, 0u8, 0u8), bits: 8u8 }
+    match prefix {
+        Some(p) => { chosen = p }
+        None => { }
+    }
+    return Ok(Command.Filter(Config { prefix: chosen, level: level }))
+}
+
+// emit writes the finished record and flushes it, so that a reader down the
+// pipe sees it now and a failed write is not found out only at the end.
+func emit[W: io.Writer](lg: edit[log.Logger], dst: edit[W]) -> Result[(), Failure] {
+    match lg.emit(dst) {
+        Ok(written) => { if !written { return Ok(()) } }
+        Err(e) => return Err(Failure.Log(e))
+    }
+    match dst.flush() {
+        Ok(u) => return Ok(())
+        Err(e) => return Err(Failure.Log(log.LogErr.Write(e)))
+    }
+}
+
+// add_invalid adds why text is not an address. Text that is long or not UTF-8
+// is described by its length, since it cannot be copied into a record.
+func add_invalid(lg: edit[log.Logger], text: view[]u8) {
+    if len(text) <= MAX_ECHO && str.utf8_valid(text) {
+        lg.field("reason", "not_an_address")
+        lg.field("input", text)
+        return
+    }
+    if len(text) > MAX_ECHO { lg.field("reason", "too_long") } else { lg.field("reason", "not_utf8") }
+    lg.field_u64("bytes", u64(len(text)))
+}
+
+// add_line builds the record of a line that is not blank, and counts it.
+func add_line(lg: edit[log.Logger], prefix: cidr.Prefix, prefix_text: view[]u8, line_no: u64, text: view[]u8, counts: edit[Counts]) {
+    match net.parse_ip(text) {
+        Some(ip) => {
+            if cidr.contains(prefix, ip) {
+                counts.matched = counts.matched + 1u64
+                lg.begin(log.Level.Info, "match")
+            } else {
+                counts.skipped = counts.skipped + 1u64
+                lg.begin(log.Level.Debug, "skip")
+            }
+            var ip_text: [39]u8 = zero()
+            n := net.ip_text(ip_text, ip)
+            lg.field_u64("line", line_no)
+            lg.field("ip", ip_text[0usize:n])
+            match ip {
+                V4(b) => lg.field("family", "ipv4")
+                V6(b) => lg.field("family", "ipv6")
+            }
+            lg.field("prefix", prefix_text)
+        }
+        None => {
+            counts.invalid = counts.invalid + 1u64
+            lg.begin(log.Level.Warn, "invalid")
+            lg.field_u64("line", line_no)
+            add_invalid(lg, text)
+        }
+    }
+}
+
+// filter reads src to its end and writes the records to dst.
+func filter[R: io.Reader, W: io.Writer](cfg: Config, src: own R, dst: edit[W]) -> Result[Counts, Failure] {
+    var prefix_text: [43]u8 = zero()  // cidr.max_text
+    w := fmt.Writer.new()
+    match cidr.write(w, prefix_text, cfg.prefix) {
+        Ok(u) => { }
+        Err(e) => trap()  // no prefix is longer than prefix_text
+    }
+    n := w.written()
+
+    reader := io.BufReader[R].new(src)
+    lg := log.Logger.new(Vec[u8].with_capacity(RECORD_BYTES), cfg.level)
+    line := Vec[u8].new()
+    var line_no: u64 = 0u64
+    var counts: Counts = Counts { matched: 0u64, skipped: 0u64, invalid: 0u64 }
+    while true {
+        line.clear()
+        match reader.read_line(line) {
+            Ok(more) => { if !more { break } }
+            Err(e) => return Err(Failure.Read(e))
+        }
+        line_no = line_no + 1u64
+        at := str.trim(line.as_view())
+        if at.lo == at.hi { continue }
+        add_line(lg, cfg.prefix, prefix_text[0usize:n], line_no, line.as_view()[at.lo:at.hi], counts)
+        emit(lg, dst)?
+    }
+
+    lg.begin(log.Level.Info, "summary")
+    lg.field("prefix", prefix_text[0usize:n])
+    lg.field_u64("matched", counts.matched)
+    lg.field_u64("skipped", counts.skipped)
+    lg.field_u64("invalid", counts.invalid)
+    emit(lg, dst)?
+    return Ok(counts)
+}
+
+func complain(what: view[]u8, detail: view[]u8) {
+    eprint_str("stream-log: ")
+    eprint_str(what)
+    eprint_str(detail)
+    eprint_str("\n")
+}
+
+func explain_usage(args: view[]Vec[u8], e: UsageErr) {
+    match e {
+        BadOption(o) => match o.kind {
+            Unknown => complain("unknown option: ", cli.text(args, o.name))
+            MissingValue => complain("option needs a value: ", cli.text(args, o.name))
+            UnexpectedValue => complain("option takes no value: ", cli.text(args, o.name))
+        }
+        BadLevel(at) => complain("level is not debug, info, warn or error: ", cli.text(args, at))
+        BadPrefix(at) => complain("not a CIDR prefix: ", cli.text(args, at))
+        ExtraArgument(at) => complain("unexpected argument: ", cli.text(args, at))
+    }
+    eprint_str(USAGE)
+}
+
+func explain_failure(f: Failure) {
+    match f {
+        Read(e) => complain("cannot read standard input", "")
+        Log(e) => match e {
+            Write(w) => complain("cannot write standard output", "")
+            NoSpace => complain("a record is longer than its buffer", "")
+            InvalidUtf8 => complain("a record is not UTF-8", "")
+        }
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    dst := io.stdout()
+    match parse_args(args.as_view()) {
+        Err(e) => {
+            explain_usage(args.as_view(), e)
+            return 2i32
+        }
+        Ok(cmd) => match cmd {
+            Help => {
+                print_str(USAGE)
+                match dst.flush() {
+                    Ok(u) => return 0i32
+                    Err(e) => {
+                        explain_failure(Failure.Log(log.LogErr.Write(e)))
+                        return 1i32
+                    }
+                }
+            }
+            Filter(cfg) => match filter(cfg, io.stdin(), dst) {
+                Ok(counts) => return 0i32
+                Err(f) => {
+                    explain_failure(f)
+                    return 1i32
+                }
+            }
+        }
+    }
+}

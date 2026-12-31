@@ -1,0 +1,9 @@
+{"level":"info","msg":"match","fields":{"line":1,"ip":"10.1.2.3","family":"ipv4","prefix":"10.0.0.0/8"}}
+{"level":"info","msg":"match","fields":{"line":4,"ip":"10.255.255.255","family":"ipv4","prefix":"10.0.0.0/8"}}
+{"level":"warn","msg":"invalid","fields":{"line":6,"reason":"not_an_address","input":"10.0.0.256"}}
+{"level":"warn","msg":"invalid","fields":{"line":7,"reason":"not_an_address","input":"say \"hi\"\\\u001b[31m"}}
+{"level":"warn","msg":"invalid","fields":{"line":8,"reason":"not_utf8","bytes":2}}
+{"level":"warn","msg":"invalid","fields":{"line":9,"reason":"too_long","bytes":129}}
+{"level":"warn","msg":"invalid","fields":{"line":10,"reason":"not_an_address","input":"010.0.0.1"}}
+{"level":"info","msg":"match","fields":{"line":11,"ip":"10.0.0.0","family":"ipv4","prefix":"10.0.0.0/8"}}
+{"level":"info","msg":"summary","fields":{"prefix":"10.0.0.0/8","matched":3,"skipped":2,"invalid":5}}
