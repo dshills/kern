@@ -1,0 +1,120 @@
+//! phase: 6
+//! expect: output
+module search_bounds
+import "std/search"
+import "std/sort"
+
+struct Record { key: i64; tag: u64 }
+
+func less_i64(a: i64, b: i64) -> bool { return a < b }
+func greater_i64(a: i64, b: i64) -> bool { return a > b }
+func less_record(a: Record, b: Record) -> bool { return a.key < b.key }
+
+func print_probe(label: view[]u8, lb: usize, ub: usize, bs: Option[usize]) {
+    print_str(label)
+    print_str(" ")
+    print_u64(u64(lb))
+    print_str(" ")
+    print_u64(u64(ub))
+    print_str(" ")
+    match bs {
+        Some(i) => {
+            print_str("Some(")
+            print_u64(u64(i))
+            print_str(")")
+        }
+        None => print_str("None")
+    }
+    println()
+}
+
+func probe_i64(label: view[]u8, xs: view[]i64, key: i64, less: func(i64, i64) -> bool) {
+    lb := search.lower_bound[i64](xs, key, less)
+    ub := search.upper_bound[i64](xs, key, less)
+    bs := search.binary_search[i64](xs, key, less)
+    print_probe(label, lb, ub, bs)
+}
+
+func probe_record(label: view[]u8, xs: view[]Record, key: Record) {
+    lb := search.lower_bound[Record](xs, key, less_record)
+    ub := search.upper_bound[Record](xs, key, less_record)
+    bs := search.binary_search[Record](xs, key, less_record)
+    print_probe(label, lb, ub, bs)
+}
+
+func main() {
+    // Empty slice.
+    empty := Vec[i64].new()
+    probe_i64("empty", empty.as_view(), 0i64, less_i64)
+
+    // Singleton slice: before, equal, after.
+    single := [10i64]
+    probe_i64("single:before", single, 5i64, less_i64)
+    probe_i64("single:eq", single, 10i64, less_i64)
+    probe_i64("single:after", single, 15i64, less_i64)
+
+    // Duplicate keys and absent keys (before, between, after).
+    dups := [10i64, 20i64, 20i64, 20i64, 30i64, 30i64, 40i64]
+    probe_i64("dups:before", dups, 5i64, less_i64)
+    probe_i64("dups:10", dups, 10i64, less_i64)
+    probe_i64("dups:between15", dups, 15i64, less_i64)
+    probe_i64("dups:20", dups, 20i64, less_i64)
+    probe_i64("dups:between25", dups, 25i64, less_i64)
+    probe_i64("dups:30", dups, 30i64, less_i64)
+    probe_i64("dups:between35", dups, 35i64, less_i64)
+    probe_i64("dups:40", dups, 40i64, less_i64)
+    probe_i64("dups:after", dups, 50i64, less_i64)
+
+    // All-equal slice.
+    alleq := [7i64, 7i64, 7i64, 7i64]
+    probe_i64("alleq:before", alleq, 6i64, less_i64)
+    probe_i64("alleq:eq", alleq, 7i64, less_i64)
+    probe_i64("alleq:after", alleq, 8i64, less_i64)
+
+    // Descending order (matching std/sort.by with greater_i64).
+    desc := Vec[i64].new()
+    desc.push(20i64)
+    desc.push(40i64)
+    desc.push(30i64)
+    desc.push(10i64)
+    desc.push(30i64)
+    sort.by[i64](desc.as_edit(), greater_i64)
+    with dv := desc.as_view() {
+        probe_i64("desc:before", dv, 50i64, greater_i64)
+        probe_i64("desc:40", dv, 40i64, greater_i64)
+        probe_i64("desc:30", dv, 30i64, greater_i64)
+        probe_i64("desc:between25", dv, 25i64, greater_i64)
+        probe_i64("desc:20", dv, 20i64, greater_i64)
+        probe_i64("desc:10", dv, 10i64, greater_i64)
+        probe_i64("desc:after", dv, 0i64, greater_i64)
+    }
+
+    // Record ordered by one field (key), ignoring tag.
+    recs := [
+        Record { key: -5i64, tag: 1u64 },
+        Record { key: 0i64, tag: 10u64 },
+        Record { key: 0i64, tag: 20u64 },
+        Record { key: 0i64, tag: 30u64 },
+        Record { key: 4i64, tag: 99u64 }
+    ]
+    probe_record("rec:before", recs, Record { key: -9i64, tag: 0u64 })
+    probe_record("rec:-5", recs, Record { key: -5i64, tag: 555u64 })
+    probe_record("rec:0", recs, Record { key: 0i64, tag: 777u64 })
+    probe_record("rec:between", recs, Record { key: 2i64, tag: 0u64 })
+    probe_record("rec:4", recs, Record { key: 4i64, tag: 888u64 })
+    probe_record("rec:after", recs, Record { key: 9i64, tag: 0u64 })
+
+    // Verify binary_search on duplicate records returns the first equivalent element's tag.
+    first_zero := search.binary_search[Record](recs, Record { key: 0i64, tag: 777u64 }, less_record)
+    match first_zero {
+        Some(i) => {
+            print_str("rec:0:tag ")
+            print_u64(recs[i].tag)
+            println()
+        }
+        None => {
+            print_str("rec:0:tag None")
+            println()
+        }
+    }
+}

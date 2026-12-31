@@ -708,3 +708,45 @@ func utf8_valid(s: view[]u8) -> bool {
         None => return false
     }
 }
+
+// parse_i64 reads a strict ASCII decimal integer with an optional leading +
+// or - sign and no whitespace; None when s is empty, has only a sign,
+// contains any non-digit byte after the optional sign, or overflows i64.
+// Both signed extrema (-9223372036854775808 and 9223372036854775807) are
+// accepted.
+func parse_i64(s: view[]u8) -> Option[i64] {
+    n := len(s)
+    if n == 0usize { return None }
+    first := s[0usize]
+    if first == 45u8 {
+        match parse_u64(s[1usize:n]) {
+            Some(v) => {
+                if v == 0u64 { return Some(0i64) }
+                if v <= 9223372036854775808u64 { return Some(0i64 - i64(v - 1u64) - 1i64) }
+                return None
+            }
+            None => return None
+        }
+    }
+    start := 0usize
+    if first == 43u8 { start = 1usize }
+    match parse_u64(s[start:n]) {
+        Some(v) => {
+            if v <= 9223372036854775807u64 { return Some(i64(v)) }
+            return None
+        }
+        None => return None
+    }
+}
+
+// split_once returns the bounds b of the first occurrence of delimiter in s,
+// so the prefix is s[0usize:b.lo], the delimiter is s[b.lo:b.hi], and the
+// suffix is s[b.hi:len(s)]; None when delimiter is empty or not found in s.
+func split_once(s: view[]u8, delimiter: view[]u8) -> Option[Bounds] {
+    m := len(delimiter)
+    if m == 0usize { return None }
+    match find(s, delimiter) {
+        Some(lo) => return Some(Bounds { lo: lo, hi: lo + m })
+        None => return None
+    }
+}

@@ -1,0 +1,116 @@
+// std/bitset: a fixed-length packed bit set backed by Vec[u64].
+// Imported with `import "std/bitset"`.
+//
+// Bits are packed 64 per u64 word in little-endian bit order within each word
+// (bit i lives in word i / 64 at bit position i % 64). Unused trailing bits in
+// the final word (indices >= len()) are always zero, so word-wide operations
+// such as count() and next_set() never observe out-of-range bits.
+module bitset
+
+// word_count returns ceil(n / 64), the number of u64 words required to store
+// n bits, without overflowing usize when n is within 63 of usize max.
+func word_count(n: usize) -> usize {
+    if n == 0usize { return 0usize }
+    return ((n - 1usize) >> 6u32) + 1usize
+}
+
+// BitSet is a fixed-length set of bits backed by a Vec[u64].
+// All bits start cleared; a zero-length BitSet performs no heap allocation.
+struct BitSet nocopy {
+    nbits: usize
+    words: Vec[u64]
+}
+
+impl BitSet {
+    // new allocates a BitSet of n cleared bits. When n == 0, no heap
+    // allocation is performed. Traps oom if backing storage cannot be
+    // allocated.
+    func new(n: usize) -> BitSet {
+        words := Vec[u64].new()
+        words.resize(word_count(n), 0u64)
+        return BitSet { nbits: n, words: words }
+    }
+
+    // try_new is the fallible counterpart of new, returning Err(OutOfMemory)
+    // instead of trapping oom when backing storage cannot be allocated.
+    func try_new(n: usize) -> Result[BitSet, AllocErr] {
+        words := Vec[u64].new()
+        words.try_resize(word_count(n), 0u64)?
+        return Ok(BitSet { nbits: n, words: words })
+    }
+
+    // len returns the fixed number of bits in the set.
+    func len(view self) -> usize {
+        return self.nbits
+    }
+
+    // get reports whether bit i is set. Traps bounds when i >= self.len().
+    func get(view self, i: usize) -> bool {
+        if i >= self.nbits { trap_kind(bounds) }
+        wi := i >> 6u32
+        bit := truncate[u32](i & 63usize)
+        return ((self.words.as_view()[wi] >> bit) & 1u64) != 0u64
+    }
+
+    // set sets bit i to true. Traps bounds when i >= self.len().
+    func set(edit self, i: usize) {
+        if i >= self.nbits { trap_kind(bounds) }
+        wi := i >> 6u32
+        bit := truncate[u32](i & 63usize)
+        with w := self.words.at(wi) {
+            w = w | (1u64 << bit)
+        }
+    }
+
+    // clear clears bit i to false. Traps bounds when i >= self.len().
+    func clear(edit self, i: usize) {
+        if i >= self.nbits { trap_kind(bounds) }
+        wi := i >> 6u32
+        bit := truncate[u32](i & 63usize)
+        with w := self.words.at(wi) {
+            w = w & ((1u64 << bit) ^ 18446744073709551615u64)
+        }
+    }
+
+    // clear_all clears every bit to false without changing self.len().
+    func clear_all(edit self) {
+        with words := self.words.as_edit() {
+            for i in 0usize..len(words) {
+                words[i] = 0u64
+            }
+        }
+    }
+
+    // count returns the number of set bits in the set.
+    func count(view self) -> usize {
+        var total: usize = 0usize
+        for w in self.words.as_view() {
+            total = total + usize(count_ones(w))
+        }
+        return total
+    }
+
+    // next_set returns the smallest set bit index >= start, or None if no
+    // bit at or after start is set (including when start >= self.len()).
+    func next_set(view self, start: usize) -> Option[usize] {
+        if start >= self.nbits { return None }
+        with words := self.words.as_view() {
+            nwords := len(words)
+            wi := start >> 6u32
+            bit := truncate[u32](start & 63usize)
+            shifted := words[wi] >> bit
+            if shifted != 0u64 {
+                return Some(start + usize(count_trailing_zeros(shifted)))
+            }
+            wi = wi + 1usize
+            while wi < nwords {
+                w := words[wi]
+                if w != 0u64 {
+                    return Some((wi << 6u32) + usize(count_trailing_zeros(w)))
+                }
+                wi = wi + 1usize
+            }
+        }
+        return None
+    }
+}

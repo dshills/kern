@@ -1,0 +1,213 @@
+//! phase: 6
+//! expect: output cli_args
+// std/cli: Forge's command line, `forge [-f FILE] [-j N] [-n] [-B] [--]
+// [TARGET ...]`, over vectors shaped like io.args(). Each command is
+// printed with what it scans to. Scanning goes on after an error, so the
+// items following one show how much of the arguments it consumed.
+module t
+import "std/cli"
+import "std/str"
+
+union Id { File; Jobs; Dry; Force; Help; Color }
+
+// split cuts line at each single space, so two spaces in a row, or one at
+// the end, make an empty argument.
+func split(line: view[]u8) -> Vec[Vec[u8]] {
+    args := Vec[Vec[u8]].new()
+    word := Vec[u8].new()
+    for i in 0usize..len(line) {
+        if line[i] == 32u8 {
+            args.push(word)
+            word = Vec[u8].new()
+        } else {
+            word.push(line[i])
+        }
+    }
+    args.push(word)
+    return args
+}
+
+func quoted(s: view[]u8) {
+    print_str("'")
+    print_str(s)
+    print_str("'")
+}
+
+func option(name: view[]u8, value: view[]u8) {
+    print_str(name)
+    print_str("=")
+    quoted(value)
+}
+
+func item(args: view[]Vec[u8], it: cli.Item[Id]) {
+    match it {
+        Opt(id, value) => with v := cli.text(args, value) {
+            match id {
+                File => option("file", v)
+                Jobs => option("jobs", v)
+                Dry => option("dry", v)
+                Force => option("force", v)
+                Help => option("help", v)
+                Color => option("color", v)
+            }
+        }
+        Positional(arg) => quoted(cli.text(args, arg))
+    }
+}
+
+func error(args: view[]Vec[u8], e: cli.Error) {
+    match e.kind {
+        Unknown => print_str("unknown option ")
+        MissingValue => print_str("missing value for ")
+        UnexpectedValue => print_str("unexpected value for ")
+    }
+    quoted(cli.text(args, e.name))
+    print_str(" in ")
+    quoted(args[e.name.arg].as_view())
+}
+
+func show(line: view[]u8) {
+    opts := [
+        cli.value(Id.File, "f", "file"),
+        cli.value(Id.Jobs, "j", "jobs"),
+        cli.flag(Id.Dry, "n", "dry-run"),
+        cli.flag(Id.Force, "B", ""),
+        cli.flag(Id.Help, "h", "help"),
+        cli.value(Id.Color, "", "color"),
+    ]
+    quoted(line)
+    println()
+    owned := split(line)
+    scan := cli.Scanner.new(1usize)
+    with args := owned.as_view() {
+        while true {
+            match scan.next(args, opts) {
+                Ok(found) => match found {
+                    Some(it) => {
+                        print_str("  ")
+                        item(args, it)
+                    }
+                    None => break
+                }
+                Err(e) => {
+                    print_str("  ")
+                    error(args, e)
+                }
+            }
+            println()
+        }
+        // the end is stable
+        match scan.next(args, opts) {
+            Ok(found) => match found {
+                Some(it) => print_str("  item after the end\n")
+                None => {}
+            }
+            Err(e) => print_str("  error after the end\n")
+        }
+    }
+}
+
+// Settings is what Forge keeps of its command line: the last of a repeated
+// option wins, and the first error stops it.
+struct Settings { file: cli.Span; jobs: u64; dry: bool; targets: usize }
+
+func settings(args: view[]Vec[u8]) -> Result[Settings, cli.Error] {
+    opts := [
+        cli.value(Id.File, "f", "file"),
+        cli.value(Id.Jobs, "j", "jobs"),
+        cli.flag(Id.Dry, "n", "dry-run"),
+    ]
+    s := Settings { file: cli.Span { arg: 0usize, lo: 0usize, hi: 0usize }, jobs: 4u64, dry: false, targets: 0usize }
+    scan := cli.Scanner.new(1usize)
+    while true {
+        match scan.next(args, opts)? {
+            Some(it) => match it {
+                Opt(id, value) => match id {
+                    File => s.file = value
+                    Jobs => match str.parse_u64(cli.text(args, value)) {
+                        Some(n) => s.jobs = n
+                        None => s.jobs = 0u64 // not a number
+                    }
+                    Dry => s.dry = true
+                    _ => {}
+                }
+                Positional(arg) => s.targets = s.targets + 1usize
+            }
+            None => break
+        }
+    }
+    return Ok(s)
+}
+
+func apply(line: view[]u8) {
+    owned := split(line)
+    quoted(line)
+    print_str("\n  ")
+    with args := owned.as_view() {
+        match settings(args) {
+            Ok(s) => {
+                option("file", cli.text(args, s.file))
+                print_str(" jobs=")
+                print_u64(s.jobs)
+                print_str(" dry=")
+                print_bool(s.dry)
+                print_str(" targets=")
+                print_u64(u64(s.targets))
+            }
+            Err(e) => error(args, e)
+        }
+    }
+    println()
+}
+
+func main() -> i32 {
+    print_str("-- forms\n")
+    show("forge")
+    show("forge -f Forgefile -j 4 -n -B app")
+    show("forge -fForgefile -j4")
+    show("forge --file Forgefile --jobs 4 --dry-run --help")
+    show("forge --file=Forgefile --jobs=4 --color=auto")
+    show("forge -nB -nj4 -Bf Forgefile app")
+
+    print_str("-- order and repeats\n")
+    show("forge app -n lib -j2 test -n -j 8 --jobs=16")
+    show("forge -nnB")
+
+    print_str("-- positional\n")
+    show("forge - -n -")
+    show("forge -n -- -n --jobs=4 -- - app")
+    show("forge --")
+    show("forge  app ")
+
+    print_str("-- values\n")
+    show("forge -j -n -f --")
+    show("forge --file --jobs -f -")
+    show("forge --file= -f ")
+    show("forge --file=a=b -j=4 -jn")
+    show("forge --color -n")
+
+    print_str("-- errors\n")
+    show("forge -x --bogus app")
+    show("forge -nxB")
+    show("forge --bogus=1 --=1 --job=4 --jobsx 4 ---")
+    show("forge -B --B -c --n")
+    show("forge --dry-run=yes --help= app")
+    show("forge -n -j")
+    show("forge -nf")
+    show("forge --jobs")
+
+    print_str("-- settings\n")
+    apply("forge")
+    apply("forge -nj2 app --file=a -j 8 lib -fb")
+    apply("forge -j many app")
+    apply("forge -n --wat -j")
+
+    // an empty vector, as a program started without a name has
+    none := Vec[Vec[u8]].new()
+    match settings(none.as_view()) {
+        Ok(s) => print_u64(s.jobs)
+        Err(e) => print_str("error")
+    }
+    println()
+    return 0i32
+}

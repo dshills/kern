@@ -1,0 +1,185 @@
+// std/path: lexical operations on POSIX paths. Imported with
+// `import "std/path"`; every declaration is exported (spec/types.md §1).
+//
+// A path is a view of bytes in which only `/` (separator), `.` and `..`
+// (whole components) mean anything; the bytes need not be UTF-8. Nothing
+// here reads the filesystem, the current directory or the environment, so
+// no function knows whether a path exists or crosses a symbolic link;
+// std/io's canonicalize resolves those.
+//
+// Rules shared by every function:
+//   - The empty path stands for the current directory. basename and dirname
+//     answer it, not ".", where there is no component to return; join takes
+//     it as a base that adds nothing, so joining a dirname to its basename
+//     names the path again. The system itself refuses an empty path: give it
+//     normalize's result, which is "." there.
+//   - A path of slashes alone is the root, whose basename and dirname are
+//     both "/".
+//   - A run of slashes is one separator, at the front too: "//a" is "/a",
+//     though POSIX lets a system give exactly two leading slashes a meaning
+//     of their own.
+//   - Slashes after the last component are ignored by basename, dirname and
+//     extension and removed by normalize; join keeps them. "a/" and "a" can
+//     differ to the system when a is a symbolic link or not a directory.
+//
+// basename, dirname and extension allocate nothing: what they return is
+// always a part of the argument, borrowed from it. normalize and join
+// return an owned str.String and trap oom when memory runs out; their try_
+// forms return Err(OutOfMemory) instead.
+module path
+
+import "std/str"
+
+// is_absolute reports whether path begins with a slash.
+func is_absolute(path: view[]u8) -> bool {
+    return len(path) > 0usize && path[0usize] == 47u8
+}
+
+// basename is the last component: "c" for "/a/b/c" and for "/a/b/c//", "/"
+// for the root, empty for the empty path. "." and ".." are returned as they
+// stand: basename("a/..") is "..".
+func basename(path: view[]u8) -> view[]u8 {
+    end := name_end(path)
+    if end == 0usize && is_absolute(path) { return path[0usize:1usize] }
+    return path[name_start(path, end):end]
+}
+
+// dirname is what precedes the last component, without the slashes between
+// them: "/a/b" for "/a/b/c" and for "/a/b//c/", "/" for "/a" and for the
+// root, empty (where dirname(1) prints ".") for a path of one relative
+// component and for the empty path. ".." is a component like any other:
+// dirname("..") is empty and dirname("a/..") is "a", neither of them the
+// parent directory.
+func dirname(path: view[]u8) -> view[]u8 {
+    start := name_start(path, name_end(path))
+    end := name_end(path[0usize:start])
+    if end == 0usize && is_absolute(path) { return path[0usize:1usize] }
+    return path[0usize:end]
+}
+
+// extension is the basename from its last dot on, the dot included: ".gz"
+// for "a.tar.gz" and for "a.tar.gz/", "." for "a.". It is empty when the
+// basename has no dot, when its only dot is its first byte (".profile";
+// ".profile.bak" has ".bak"), and for "." and "..". Only one leading dot is
+// set aside: "..a" has ".a".
+func extension(path: view[]u8) -> view[]u8 {
+    end := name_end(path)
+    start := name_start(path, end)
+    if str.equal(path[start:end], "..") { return path[end:end] }
+    i := end
+    while i > start + 1usize {
+        i = i - 1usize
+        if path[i] == 46u8 { return path[i:end] }
+    }
+    return path[end:end]
+}
+
+// normalize is the shortest path equal to path by its text alone. Empty and
+// "." components go; ".." removes the component before it; a trailing slash
+// goes, except in the root "/"; a path left with nothing is ".".
+//
+// A ".." with nothing left to remove is dropped at the root ("/../a" is
+// "/a") and kept at the front of a relative path ("a/../../b" is "../b").
+// Because a symbolic link is not followed, "link/.." becomes "." wherever
+// link points, so the result can name another file than path does.
+func normalize(path: view[]u8) -> str.String {
+    match try_normalize(path) {
+        Ok(s) => return s
+        Err(e) => trap_kind(oom)
+    }
+}
+
+// try_normalize is normalize returning Err(OutOfMemory) in place of a trap.
+func try_normalize(path: view[]u8) -> Result[str.String, AllocErr] {
+    n := len(path)
+    // The result is never longer than path, or than the one byte of ".":
+    // after this reservation no push below allocates.
+    room := n
+    if room == 0usize { room = 1usize }
+    done := Vec[u8].try_with_capacity(room)?
+    root := 0usize
+    if is_absolute(path) {
+        done.push(47u8)
+        root = 1usize
+    }
+    // ".." removes nothing below keep: the root slash, or the leading ".."
+    // components of a relative path.
+    keep := root
+    i := 0usize
+    while i < n {
+        if path[i] == 47u8 {
+            i = i + 1usize
+            continue
+        }
+        start := i
+        while i < n && path[i] != 47u8 { i = i + 1usize }
+        if str.equal(path[start:i], ".") { continue }
+        up := str.equal(path[start:i], "..")
+        if up && done.len() > keep {
+            while done.len() > keep {
+                match done.pop() {
+                    Some(b) => { if b == 47u8 { break } }
+                    None => break
+                }
+            }
+            continue
+        }
+        if up && root > 0usize { continue }
+        if done.len() > root { done.push(47u8) }
+        done.extend(path[start:i])
+        if up { keep = done.len() }
+    }
+    if done.len() == 0usize { done.push(46u8) }
+    return str.String.try_from(done.as_view())
+}
+
+// join is name taken relative to base: base, one slash unless base ends
+// with one, then name. An absolute name replaces base, as it does when the
+// system resolves it, and an empty base or name leaves the other unchanged.
+//
+// The result is not normalized: join("a", "../b") is "a/../b". Nor is it
+// confined to base: a name that is absolute or has ".." can lead out of it.
+func join(base: view[]u8, name: view[]u8) -> str.String {
+    match try_join(base, name) {
+        Ok(s) => return s
+        Err(e) => trap_kind(oom)
+    }
+}
+
+// try_join is join returning Err(OutOfMemory) in place of a trap.
+func try_join(base: view[]u8, name: view[]u8) -> Result[str.String, AllocErr] {
+    n := len(base)
+    if n == 0usize || is_absolute(name) { return str.String.try_from(name) }
+    if len(name) == 0usize { return str.String.try_from(base) }
+    s := str.String.new()
+    // One reservation for the whole; a sum that does not fit cannot be
+    // allocated either.
+    match checked_add(n, len(name)) {
+        Some(both) => {
+            match checked_add(both, 1usize) {
+                Some(total) => s.try_reserve(total)?
+                None => return Err(OutOfMemory)
+            }
+        }
+        None => return Err(OutOfMemory)
+    }
+    s.try_push_str(base)?
+    if base[n - 1usize] != 47u8 { s.try_push(47u8)? }
+    s.try_push_str(name)?
+    return Ok(s)
+}
+
+// name_end is the index past the last byte of path that is not a slash, 0
+// when there is none: where the last component ends.
+func name_end(path: view[]u8) -> usize {
+    end := len(path)
+    while end > 0usize && path[end - 1usize] == 47u8 { end = end - 1usize }
+    return end
+}
+
+// name_start is where the component of path that ends at end begins.
+func name_start(path: view[]u8, end: usize) -> usize {
+    start := end
+    while start > 0usize && path[start - 1usize] != 47u8 { start = start - 1usize }
+    return start
+}

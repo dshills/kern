@@ -1,0 +1,56 @@
+empty
+  len 0
+ none none
+  len 1
+ 1 none none
+ 2 none none
+  len 0
+wrap
+ 1 2
+  len 4
+  front to back: 3 4 5 6 none
+  out of order 0
+  front to back: 997 998 999 none
+growth, wrapped, at the back
+ 1 2
+  len 9
+  front to back: 3 4 5 6 7 8 9 10 11 none
+growth, wrapped, at the front
+  len 10
+  front to back: 2 3 4 5 6 7 8 9 10 11 none
+alternating ends
+  front, back: 8 9 6 7 4 5 2 3 0 1
+model
+  differences 0, grew past 64
+owned strings
+  back epsilon
+  front alpha
+  front beta
+  front gamma
+move-only elements
+  grown, none dropped
+  took 1
+  drop 1
+  drop 5
+  drop 4
+  drop 3
+  one left to the deque
+  drop 2
+failed growth
+  drop 90
+  err out of memory
+  len 0
+  ok
+  ok
+  drop 91
+  err out of memory
+  drop 92
+  err out of memory
+  len 4
+  ok
+  drop 1
+  drop 2
+  drop 3
+  drop 4
+  drop 5
+end

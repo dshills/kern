@@ -1,0 +1,108 @@
+// std/collections: containers built in safe kern over the core ones.
+// Imported with `import "std/collections"`.
+module collections
+
+// Heap is a priority queue: a binary heap of Copy values in one Vec,
+// ordered by the comparator it was made with. less(a, b) means a comes out
+// before b, as in sort.by, so `a < b` pops the smallest value first and
+// `a > b` the largest.
+//
+// less must be a strict weak ordering that gives the same answer for the
+// same two values for as long as the heap lives. With any other comparator
+// every operation is still memory safe and terminates, and the heap still
+// holds exactly the values pushed and not popped, but the order they come
+// out in is unspecified. Values that are equal under less come out in an
+// unspecified order: the heap is not stable. Add a sequence number to the
+// value and compare it last where insertion order matters.
+//
+// A Heap owns its storage and is move-only. The storage grows by doubling
+// and is freed with the heap; pop does not shrink it.
+struct Heap[T: Copy] nocopy {
+    items: Vec[T]
+    less: func(T, T) -> bool
+}
+
+impl [T: Copy] Heap[T] {
+    // new returns an empty heap ordered by less. It allocates nothing.
+    func new(less: func(T, T) -> bool) -> Heap[T] {
+        return Heap[T] { items: Vec[T].new(), less: less }
+    }
+
+    // len is the number of values in the heap.
+    func len(view self) -> usize { return self.items.len() }
+
+    // peek returns a copy of the value pop would return, or None when the
+    // heap is empty. O(1), with no call to less.
+    func peek(view self) -> Option[T] {
+        if self.items.len() == 0usize { return None }
+        return Some(self.items.as_view()[0usize])
+    }
+
+    // push adds value, trapping oom when the storage cannot grow. O(log n)
+    // calls to less, and amortized O(log n) time.
+    func push(edit self, value: T) {
+        self.items.push(value)
+        less := self.less
+        sift_up[T](self.items.as_edit(), less)
+    }
+
+    // try_push is push returning Err(OutOfMemory) where push traps oom; on
+    // Err the heap is unchanged and less has not been called.
+    func try_push(edit self, value: T) -> Result[(), AllocErr] {
+        self.items.try_push(value)?
+        less := self.less
+        sift_up[T](self.items.as_edit(), less)
+        return Ok(())
+    }
+
+    // pop removes and returns the value that comes first under less, or
+    // None when the heap is empty. O(log n), and it never allocates.
+    func pop(edit self) -> Option[T] {
+        match self.items.pop() {
+            None => return None
+            Some(last) => {
+                if self.items.len() == 0usize { return Some(last) }
+                first := self.items.as_view()[0usize]
+                less := self.less
+                sift_down[T](self.items.as_edit(), last, less)
+                return Some(first)
+            }
+        }
+    }
+}
+
+// sift_up restores the heap order after an append: xs is a heap but for its
+// last value, which moves up past every ancestor it comes before. The value
+// is held aside and written once, so each level costs one store, not a swap.
+func sift_up[T: Copy](xs: edit[]T, less: func(T, T) -> bool) {
+    if len(xs) < 2usize { return }
+    var at: usize = len(xs) - 1usize
+    v := xs[at]
+    while at > 0usize {
+        parent := (at - 1usize) / 2usize
+        if !less(v, xs[parent]) { break }
+        xs[at] = xs[parent]
+        at = parent
+    }
+    xs[at] = v
+}
+
+// sift_down puts v in place of the root of xs, a nonempty heap: the earlier
+// child moves up at each level until v comes no later than both children.
+func sift_down[T: Copy](xs: edit[]T, v: T, less: func(T, T) -> bool) {
+    n := len(xs)
+    // at < half exactly when at has a left child, so 2 * at + 1 < n and
+    // cannot overflow.
+    half := n / 2usize
+    var at: usize = 0usize
+    while at < half {
+        var child: usize = 2usize * at + 1usize
+        if child + 1usize < n && less(xs[child + 1usize], xs[child]) {
+            child = child + 1usize
+        }
+        if !less(xs[child], v) { break }
+        xs[at] = xs[child]
+        at = child
+    }
+    xs[at] = v
+}

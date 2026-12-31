@@ -1,0 +1,8 @@
+//! phase: 6
+//! expect: trap bounds
+module t
+import "std/bitset"
+func main() {
+    bits := bitset.BitSet.new(65usize)
+    bits.set(65usize)
+}

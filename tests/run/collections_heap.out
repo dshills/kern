@@ -1,0 +1,24 @@
+empty
+  len 0 none none none
+singleton
+  len 1 7 7 7 none
+used again after emptying
+  len 2: 1 2 none
+smallest first
+  len 10: 0 1 2 3 4 5 6 7 8 9 none
+largest first
+  len 10: 9 8 7 6 5 4 3 2 1 0 none
+duplicates
+  len 10: 0 0 0 0 1 1 1 2 2 2 none
+all equal
+  len 10: 5 5 5 5 5 5 5 5 5 5 none
+mixed
+  3 1 1 0 4
+  len 2: 5 9 none
+records, equal priorities by arrival
+  9/3/100 5/1/98 5/4/101 2/0/97 2/2/99 2/5/102
+try_push
+  ok ok ok ok ok
+  len 5: 1 2 6 8 9 none
+random runs against a linear scan
+  wrong 0

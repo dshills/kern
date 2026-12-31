@@ -1,0 +1,12 @@
+//! phase: 6
+//! expect: output
+//! test-hooks: true
+module t
+import "std/bitset"
+func main() {
+    testing.fail_next_alloc()
+    match bitset.BitSet.try_new(65usize) {
+        Err(e) => print_str("oom\n")
+        Ok(x) => print_str("unexpected success\n")
+    }
+}

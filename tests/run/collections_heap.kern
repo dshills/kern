@@ -1,0 +1,215 @@
+//! phase: 6
+//! expect: output collections_heap
+// std/collections Heap: a priority queue over a comparator. The last case
+// compares random runs of push, try_push, peek and pop with a model that
+// finds the first value by a linear scan. A refused try_push needs
+// test-hooks, which the release runtime lacks, so it is not covered here.
+module run
+import "std/collections"
+
+func ascending(a: u64, b: u64) -> bool { return a < b }
+func descending(a: u64, b: u64) -> bool { return a > b }
+
+// A record ordered by priority, highest first, then by arrival.
+struct Task { priority: u32; seq: u64; tag: u8 }
+func urgent(a: Task, b: Task) -> bool {
+    if a.priority != b.priority { return a.priority > b.priority }
+    return a.seq < b.seq
+}
+
+func label(s: view[]u8) { print_str(s); println() }
+func show(o: Option[u64]) {
+    match o {
+        Some(v) => { print_str(" "); print_u64(v) }
+        None => print_str(" none")
+    }
+}
+func drain(h: edit[collections.Heap[u64]]) {
+    print_str("  len ")
+    print_u64(u64(h.len()))
+    print_str(":")
+    while h.len() > 0usize { show(h.pop()) }
+    show(h.pop())
+    println()
+}
+func added(r: Result[(), AllocErr]) {
+    match r {
+        Ok(u) => print_str(" ok")
+        Err(e) => print_str(" err")
+    }
+}
+
+func empty_and_singleton() {
+    label("empty")
+    h := collections.Heap[u64].new(ascending)
+    print_str("  len ")
+    print_u64(u64(h.len()))
+    show(h.peek())
+    show(h.pop())
+    show(h.pop())
+    println()
+    label("singleton")
+    h.push(7u64)
+    print_str("  len ")
+    print_u64(u64(h.len()))
+    show(h.peek())
+    show(h.peek())
+    show(h.pop())
+    show(h.peek())
+    println()
+    label("used again after emptying")
+    h.push(2u64)
+    h.push(1u64)
+    drain(h)
+}
+
+func ordering() {
+    xs := [9u64, 4u64, 7u64, 1u64, 8u64, 2u64, 6u64, 3u64, 5u64, 0u64]
+    label("smallest first")
+    a := collections.Heap[u64].new(ascending)
+    for x in xs { a.push(x) }
+    drain(a)
+    label("largest first")
+    d := collections.Heap[u64].new(descending)
+    for x in xs { d.push(x) }
+    drain(d)
+    label("duplicates")
+    e := collections.Heap[u64].new(ascending)
+    for x in xs { e.push(x % 3u64) }
+    drain(e)
+    label("all equal")
+    q := collections.Heap[u64].new(ascending)
+    for x in xs { q.push(5u64) }
+    drain(q)
+}
+
+func mixed() {
+    label("mixed")
+    h := collections.Heap[u64].new(ascending)
+    print_str(" ")
+    h.push(5u64)
+    h.push(3u64)
+    show(h.pop())
+    h.push(1u64)
+    h.push(4u64)
+    show(h.peek())
+    show(h.pop())
+    h.push(9u64)
+    h.push(0u64)
+    show(h.pop())
+    show(h.pop())
+    println()
+    drain(h)
+}
+
+func records() {
+    label("records, equal priorities by arrival")
+    h := collections.Heap[Task].new(urgent)
+    ps := [2u32, 5u32, 2u32, 9u32, 5u32, 2u32]
+    for i in 0usize..6usize {
+        h.push(Task { priority: ps[i], seq: u64(i), tag: 97u8 + truncate[u8](i) })
+    }
+    print_str(" ")
+    while true {
+        match h.pop() {
+            None => break
+            Some(t) => {
+                print_str(" ")
+                print_u64(u64(t.priority))
+                print_str("/")
+                print_u64(t.seq)
+                print_str("/")
+                print_u64(u64(t.tag))
+            }
+        }
+    }
+    println()
+}
+
+func fallible() {
+    label("try_push")
+    h := collections.Heap[u64].new(ascending)
+    print_str(" ")
+    for x in [6u64, 2u64, 8u64, 1u64, 9u64] { added(h.try_push(x)) }
+    println()
+    drain(h)
+}
+
+// take_first removes the first value under less from the model.
+func take_first(m: edit[Vec[u64]], less: func(u64, u64) -> bool) -> Option[u64] {
+    if m.len() == 0usize { return None }
+    with xs := m.as_edit() {
+        var best: usize = 0usize
+        for i in 1usize..len(xs) { if less(xs[i], xs[best]) { best = i } }
+        swap_at(xs, best, len(xs) - 1usize)
+    }
+    return m.pop()
+}
+func same(a: Option[u64], b: Option[u64]) -> bool {
+    match a {
+        None => match b {
+            None => return true
+            Some(y) => return false
+        }
+        Some(x) => match b {
+            None => return false
+            Some(y) => return x == y
+        }
+    }
+}
+
+// random_run does ops operations on values below span (a small span makes
+// many duplicates) and returns the number of answers that differ.
+func random_run(seed: u64, ops: usize, span: u64, less: func(u64, u64) -> bool) -> u64 {
+    h := collections.Heap[u64].new(less)
+    m := Vec[u64].new()
+    var s: u64 = seed
+    var wrong: u64 = 0u64
+    for i in 0usize..ops {
+        s = wrapping_add(wrapping_mul(s, 6364136223846793005u64), 1442695040888963407u64)
+        x := (s >> 24u32) % span
+        op := s >> 61u32
+        if op < 3u64 {
+            h.push(x)
+            m.push(x)
+        } else if op < 5u64 {
+            match h.try_push(x) {
+                Ok(u) => m.push(x)
+                Err(e) => wrong = wrong + 1u64
+            }
+        } else {
+            before := h.peek()
+            got := h.pop()
+            want := take_first(m, less)
+            if !same(before, got) || !same(got, want) { wrong = wrong + 1u64 }
+        }
+        if h.len() != m.len() { wrong = wrong + 1u64 }
+    }
+    while m.len() > 0usize {
+        if !same(h.pop(), take_first(m, less)) { wrong = wrong + 1u64 }
+    }
+    if h.len() != 0usize { wrong = wrong + 1u64 }
+    return wrong
+}
+
+func randomized() {
+    label("random runs against a linear scan")
+    var wrong: u64 = 0u64
+    for seed in 1u64..9u64 {
+        wrong = wrong + random_run(seed * 7919u64, 150usize, 10u64, ascending)
+        wrong = wrong + random_run(seed * 104729u64, 150usize, 1000000u64, descending)
+    }
+    print_str("  wrong ")
+    print_u64(wrong)
+    println()
+}
+
+func main() -> i32 {
+    empty_and_singleton()
+    ordering()
+    mixed()
+    records()
+    fallible()
+    randomized()
+    return 0i32
+}

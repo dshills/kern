@@ -1,0 +1,27 @@
+len0 len=0 count=0 bits=[]
+len0 next_set(0)=none next_set(max)=none
+try0 len=0 count=0 bits=[]
+len1 init len=1 count=0 bits=[]
+len1 get(0)=false
+len1 set0 len=1 count=1 bits=[0]
+len1 get(0)=true next(0)=0 next(1)=none
+len1 clear0 len=1 count=0 bits=[]
+len1 clear_all len=1 count=0 bits=[]
+len63 set len=63 count=3 bits=[0,31,62]
+len63 gets=true,false,true,false,true
+len63 nexts=0,31,31,62,62,none,none
+len63 clear31 len=63 count=2 bits=[0,62]
+len63 clear_all len=63 count=0 bits=[]
+len64 full len=64 count=64 get(63)=true next(63)=63 next(64)=none
+len64 clear63 count=63 get(63)=false next(62)=62 next(63)=none
+len64 only63 len=64 count=1 bits=[63]
+len65 only64 len=65 count=1 bits=[64]
+len65 nexts=64,64,64,none
+len65 boundary len=65 count=3 bits=[0,63,64]
+len65 after clear63 next(1)=64 get(63)=false get(64)=true
+len65 clear_all len=65 count=0 bits=[]
+multi set len=195 count=7 bits=[0,63,64,127,191,192,194]
+multi skip1 next(64)=191 count=5
+multi skip2 next(64)=192 next(194)=194 next(195)=none
+multi clear_all len=195 count=0 bits=[]
+rounding ok

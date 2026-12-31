@@ -1,0 +1,79 @@
+cmp empty eq 0
+cmp empty lt -1
+cmp empty gt 1
+cmp prefix lt -1
+cmp prefix gt 1
+cmp eq long 0
+cmp diff tail lt -1
+cmp diff tail gt 1
+cmp nul eq 0
+cmp nul after lt -1
+cmp nul vs short 1
+cmp nul vs empty 1
+cmp nul vs byte -1
+cmp high 7f vs 80 -1
+cmp high 80 vs 7f 1
+cmp high 00 vs ff -1
+cmp high fe vs ff -1
+cmp high long -1
+rfb empty none
+rfb absent none
+rfb single 0
+rfb last of many 9
+rfb nul first 0
+rfb nul last 8
+rfb nul absent none
+rfb high 80 7
+rfb high ff 11
+rfb borrow trap 0
+rf empty in empty 0
+rf empty in abc 3
+rf long in short none
+rf absent none
+rf single byte 5
+rf whole 0
+rf at start 0
+rf at end 4
+rf multiple 8
+rf overlap aaaa/aa 2
+rf overlap ababa/aba 2
+rf false tail 0
+rf nul overlap 1
+rf nul multi 2
+rf nul absent none
+rf high bytes 2
+rf high absent none
+cnt empty in empty 0
+cnt empty in abc 0
+cnt in empty 0
+cnt long needle 0
+cnt absent 0
+cnt single byte 3
+cnt single absent 0
+cnt disjoint 3
+cnt overlap aaa/aa 1
+cnt overlap aaaa/aa 2
+cnt overlap aaaaa/aa 2
+cnt overlap ababa/aba 1
+cnt overlap abababa/aba 2
+cnt nul byte 3
+cnt nul overlap 2
+cnt nul nonoverlap 1
+cnt high bytes 2
+cnt high single 3
+efa empty true
+efa empty vs non false
+efa diff len false
+efa mixed true
+efa alphabet true
+efa at vs backtick false
+efa bracket vs brace false
+efa slash vs pipe false
+efa nul vs space false
+efa nul match true
+efa nul diff false
+efa high eq true
+efa high c1 vs e1 false
+efa high 80 vs a0 false
+word scan compare bad 0
+word scan reverse_find_byte bad 0

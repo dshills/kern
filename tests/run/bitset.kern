@@ -1,0 +1,162 @@
+//! phase: 6
+//! expect: output bitset
+// std/bitset: fixed-length BitSet across lengths 0, 1, 63, 64, 65 and
+// multi-word boundaries, exercising new, try_new, len, get, set, clear,
+// clear_all, count, next_set (inclusive and past-end), and overflow-safe
+// size rounding near usize max.
+module run
+import "std/bitset"
+
+func print_opt(o: Option[usize]) {
+    match o {
+        Some(v) => print_u64(u64(v))
+        None => print_str("none")
+    }
+}
+
+func dump_set(label: view[]u8, bs: view[bitset.BitSet]) {
+    print_str(label)
+    print_str(" len="); print_u64(u64(bs.len()))
+    print_str(" count="); print_u64(u64(bs.count()))
+    print_str(" bits=[")
+    var cur: usize = 0usize
+    var first: bool = true
+    while true {
+        match bs.next_set(cur) {
+            Some(i) => {
+                if !first { print_str(",") }
+                first = false
+                print_u64(u64(i))
+                cur = i + 1usize
+            }
+            None => break
+        }
+    }
+    print_str("]"); println()
+}
+
+func main() -> i32 {
+    max_usize := wrapping_sub(0usize, 1usize)
+
+    // Length 0: empty set, both new and try_new, clear_all and next_set past end.
+    b0 := bitset.BitSet.new(0usize)
+    dump_set("len0", b0)
+    b0.clear_all()
+    print_str("len0 next_set(0)="); print_opt(b0.next_set(0usize))
+    print_str(" next_set(max)="); print_opt(b0.next_set(max_usize)); println()
+    match bitset.BitSet.try_new(0usize) {
+        Ok(t0) => dump_set("try0", t0)
+        Err(e) => { print_str("try0 err"); println() }
+    }
+
+    // Length 1: single bit lifecycle, idempotent set/clear, clear_all.
+    b1 := bitset.BitSet.new(1usize)
+    dump_set("len1 init", b1)
+    print_str("len1 get(0)="); print_bool(b1.get(0usize)); println()
+    b1.set(0usize)
+    b1.set(0usize)
+    dump_set("len1 set0", b1)
+    print_str("len1 get(0)="); print_bool(b1.get(0usize))
+    print_str(" next(0)="); print_opt(b1.next_set(0usize))
+    print_str(" next(1)="); print_opt(b1.next_set(1usize)); println()
+    b1.clear(0usize)
+    b1.clear(0usize)
+    dump_set("len1 clear0", b1)
+    b1.set(0usize)
+    b1.clear_all()
+    dump_set("len1 clear_all", b1)
+
+    // Length 63: partial first word, inclusive next_set and past-end None.
+    b63 := bitset.BitSet.new(63usize)
+    b63.set(0usize)
+    b63.set(31usize)
+    b63.set(62usize)
+    dump_set("len63 set", b63)
+    print_str("len63 gets="); print_bool(b63.get(0usize))
+    print_str(","); print_bool(b63.get(1usize))
+    print_str(","); print_bool(b63.get(31usize))
+    print_str(","); print_bool(b63.get(61usize))
+    print_str(","); print_bool(b63.get(62usize)); println()
+    print_str("len63 nexts="); print_opt(b63.next_set(0usize))
+    print_str(","); print_opt(b63.next_set(1usize))
+    print_str(","); print_opt(b63.next_set(31usize))
+    print_str(","); print_opt(b63.next_set(32usize))
+    print_str(","); print_opt(b63.next_set(62usize))
+    print_str(","); print_opt(b63.next_set(63usize))
+    print_str(","); print_opt(b63.next_set(64usize)); println()
+    b63.clear(31usize)
+    dump_set("len63 clear31", b63)
+    b63.clear_all()
+    dump_set("len63 clear_all", b63)
+
+    // Length 64: exact single-word boundary, full word count and bit 63 edge.
+    b64 := bitset.BitSet.new(64usize)
+    for i in 0usize..64usize { b64.set(i) }
+    print_str("len64 full len="); print_u64(u64(b64.len()))
+    print_str(" count="); print_u64(u64(b64.count()))
+    print_str(" get(63)="); print_bool(b64.get(63usize))
+    print_str(" next(63)="); print_opt(b64.next_set(63usize))
+    print_str(" next(64)="); print_opt(b64.next_set(64usize)); println()
+    b64.clear(63usize)
+    print_str("len64 clear63 count="); print_u64(u64(b64.count()))
+    print_str(" get(63)="); print_bool(b64.get(63usize))
+    print_str(" next(62)="); print_opt(b64.next_set(62usize))
+    print_str(" next(63)="); print_opt(b64.next_set(63usize)); println()
+    b64.clear_all()
+    b64.set(63usize)
+    dump_set("len64 only63", b64)
+
+    // Length 65: crosses 64-bit word boundary via try_new.
+    match bitset.BitSet.try_new(65usize) {
+        Ok(b65) => {
+            b65.set(64usize)
+            dump_set("len65 only64", b65)
+            print_str("len65 nexts="); print_opt(b65.next_set(0usize))
+            print_str(","); print_opt(b65.next_set(63usize))
+            print_str(","); print_opt(b65.next_set(64usize))
+            print_str(","); print_opt(b65.next_set(65usize)); println()
+            b65.set(0usize)
+            b65.set(63usize)
+            dump_set("len65 boundary", b65)
+            b65.clear(63usize)
+            print_str("len65 after clear63 next(1)="); print_opt(b65.next_set(1usize))
+            print_str(" get(63)="); print_bool(b65.get(63usize))
+            print_str(" get(64)="); print_bool(b65.get(64usize)); println()
+            b65.clear_all()
+            dump_set("len65 clear_all", b65)
+        }
+        Err(e) => { print_str("len65 err"); println() }
+    }
+
+    // Multi-word boundaries (4 words, length 195): adjacent word edges and
+    // skipping completely zero intermediate words.
+    bm := bitset.BitSet.new(195usize)
+    bm.set(0usize)
+    bm.set(63usize)
+    bm.set(64usize)
+    bm.set(127usize)
+    bm.set(191usize)
+    bm.set(192usize)
+    bm.set(194usize)
+    dump_set("multi set", bm)
+    bm.clear(64usize)
+    bm.clear(127usize)
+    print_str("multi skip1 next(64)="); print_opt(bm.next_set(64usize))
+    print_str(" count="); print_u64(u64(bm.count())); println()
+    bm.clear(191usize)
+    print_str("multi skip2 next(64)="); print_opt(bm.next_set(64usize))
+    print_str(" next(194)="); print_opt(bm.next_set(194usize))
+    print_str(" next(195)="); print_opt(bm.next_set(195usize)); println()
+    bm.clear_all()
+    dump_set("multi clear_all", bm)
+
+    // Check rounding directly. A maximal set may actually fit on a
+    // 32-bit machine, and an enormous request can abort under ASan.
+    expected := max_usize / 64usize + 1usize
+    if bitset.word_count(max_usize) == expected &&
+       bitset.word_count(max_usize - 62usize) == expected &&
+       bitset.word_count(max_usize - 63usize) == expected - 1usize {
+        print_str("rounding ok"); println()
+    }
+    return 0i32
+}

@@ -16,6 +16,7 @@
 module kload
 import "std/io"
 import "std/map"
+import "std/search"
 import "std/sort"
 import "std/str"
 
@@ -91,35 +92,7 @@ func seg_best(a: SegNode, b: SegNode) -> SegNode {
     return b
 }
 
-// upper_bound returns the first index in times where times[i] > target.
-func upper_bound(times: view[]i64, target: i64) -> usize {
-    var lo: usize = 0usize
-    var hi: usize = len(times)
-    while lo < hi {
-        mid := lo + (hi - lo) / 2usize
-        if times[mid] <= target {
-            lo = mid + 1usize
-        } else {
-            hi = mid
-        }
-    }
-    return lo
-}
-
-// lower_bound returns the first index in times where times[i] >= target.
-func lower_bound(times: view[]i64, target: i64) -> usize {
-    var lo: usize = 0usize
-    var hi: usize = len(times)
-    while lo < hi {
-        mid := lo + (hi - lo) / 2usize
-        if times[mid] < target {
-            lo = mid + 1usize
-        } else {
-            hi = mid
-        }
-    }
-    return lo
-}
+func time_less(a: i64, b: i64) -> bool { return a < b }
 
 func query_seg_tree(tr: view[]SegNode, num_segs: usize, l: usize, r: usize) -> SegNode {
     var res: SegNode = SegNode { val: -1i64, idx: 0usize }
@@ -257,8 +230,8 @@ impl Resource {
             var clamped_hi: i64 = qe
             if t_last < clamped_hi { clamped_hi = t_last }
 
-            l := upper_bound(ts, clamped_lo) - 1usize
-            r := lower_bound(ts, clamped_hi) - 1usize
+            l := search.upper_bound[i64](ts, clamped_lo, time_less) - 1usize
+            r := search.lower_bound[i64](ts, clamped_hi, time_less) - 1usize
 
             var peak: i64 = 0i64
             var first: i64 = qs

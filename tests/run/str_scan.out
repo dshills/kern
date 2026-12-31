@@ -1,0 +1,93 @@
+i64 0 0
+i64 +0 0
+i64 -0 0
+i64 0000 0
+i64 +0000 0
+i64 -0000 0
+i64 25 zeros 0
+i64 +25 zeros 0
+i64 -25 zeros 0
+i64 1 1
+i64 +1 1
+i64 -1 -1
+i64 007 7
+i64 +007 7
+i64 -007 -7
+i64 long leading zeros 42
+i64 -long leading zeros -42
+i64 max 9223372036854775807
+i64 +max 9223372036854775807
+i64 000max 9223372036854775807
+i64 +000max 9223372036854775807
+i64 min+1 -9223372036854775807
+i64 min -9223372036854775808
+i64 -000min -9223372036854775808
+i64 max+1 none
+i64 +max+1 none
+i64 min-1 none
+i64 u64max none
+i64 -u64max none
+i64 u64max+1 none
+i64 -u64max-1 none
+i64 20 nines none
+i64 -20 nines none
+i64 empty none
+i64 + only none
+i64 - only none
+i64 ++ none
+i64 -- none
+i64 +- none
+i64 -+ none
+i64 ++1 none
+i64 --1 none
+i64 +-1 none
+i64 -+1 none
+i64 space only none
+i64 lead space none
+i64 trail space none
+i64 lead tab none
+i64 trail nl none
+i64 space minus none
+i64 space plus none
+i64 plus space none
+i64 minus space none
+i64 slash none
+i64 colon none
+i64 trail alpha none
+i64 lead alpha none
+i64 underscore none
+i64 hex none
+i64 dot none
+i64 exp none
+i64 nul trail none
+i64 nul lead none
+i64 -1a none
+i64 +1a none
+split empty delim none
+split both empty none
+split empty s 1b none
+split empty s 2b none
+split absent 1b none
+split absent 2b none
+split longer delim none
+split 1b mid 3..4 [key]|[=]|[val]
+split 1b first 1..2 [a]|[=]|[b=c]
+split 1b start 0..1 []|[=]|[tail]
+split 1b end 4..5 [head]|[=]|[]
+split 1b whole 0..1 []|[=]|[]
+split 2b first 1..3 [a]|[::]|[b::c]
+split 2b partial 3..5 [a:b]|[::]|[c]
+split 2b start 0..2 []|[::]|[rest]
+split 2b end 4..6 [head]|[::]|[]
+split 2b whole 0..2 []|[::]|[]
+split overlap 0..2 []|[aa]|[a]
+split utf8 4..7 [left]|[—]|[right—more]
+split utf8 partial 3..6 true
+split crlf 5..7 true
+split bin 6..8 true
+split long hit 6..19 [prefix]|[--DELIMITER--]|[mid--DELIMITER--end]
+split long miss none
+tok 0 12
+tok 1 0
+tok 2 -9223372036854775808
+tok 3 9223372036854775807

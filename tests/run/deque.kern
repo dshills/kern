@@ -1,0 +1,249 @@
+//! phase: 6
+//! expect: output deque
+//! test-hooks: true
+// std/deque: both pops of an empty deque, new and emptied; order across the
+// end of the buffer without growth; growth while the elements wrap, from
+// either end; pushes and pops at alternating ends; a long run of mixed
+// operations against a plain vector as the model; owned strings; a
+// move-only element with a destructor, each destroyed once, by the caller
+// after a pop and by the deque at its end; and a failed growth, which
+// leaves the deque as it was and destroys the argument.
+module t
+import "std/deque"
+import "std/str"
+
+struct Tok nocopy { id: u64 }
+impl Tok {
+    destructor(edit self) { print_str("  drop "); print_u64(self.id); println() }
+}
+
+func label(s: view[]u8) { print_str(s); println() }
+
+func show(o: Option[u64]) {
+    match o {
+        Some(x) => { print_str(" "); print_u64(x) }
+        None => print_str(" none")
+    }
+}
+
+func size(n: usize) { print_str("  len "); print_u64(u64(n)); println() }
+
+// drain pops every element from the front, and the None after them.
+func drain(d: edit[deque.Deque[u64]]) {
+    print_str("  front to back:")
+    while d.len() > 0usize { show(d.pop_front()) }
+    show(d.pop_front())
+    println()
+}
+
+func empty() {
+    label("empty")
+    d := deque.Deque[u64].new()
+    size(d.len())
+    show(d.pop_front())
+    show(d.pop_back())
+    println()
+    d.push_front(1u64)
+    size(d.len())
+    show(d.pop_back())
+    show(d.pop_back())
+    show(d.pop_front())
+    println()
+    d.push_back(2u64)
+    show(d.pop_front())
+    show(d.pop_front())
+    show(d.pop_back())
+    println()
+    size(d.len())
+}
+
+func wrap() {
+    label("wrap")
+    d := deque.Deque[u64].new()
+    for i in 1u64..5u64 { d.push_back(i) }
+    show(d.pop_front())
+    show(d.pop_front())
+    println()
+    d.push_back(5u64)
+    d.push_back(6u64)
+    size(d.len())
+    drain(d)
+    // Three elements through four slots, round many times.
+    for i in 0u64..3u64 { d.push_back(i) }
+    var bad: u64 = 0u64
+    for i in 3u64..1000u64 {
+        d.push_back(i)
+        match d.pop_front() {
+            Some(x) => { if x != i - 3u64 { bad = bad + 1u64 } }
+            None => bad = bad + 1u64
+        }
+    }
+    print_str("  out of order ")
+    print_u64(bad)
+    println()
+    drain(d)
+}
+
+func growth() {
+    label("growth, wrapped, at the back")
+    d := deque.Deque[u64].new()
+    for i in 1u64..5u64 { d.push_back(i) }
+    show(d.pop_front())
+    show(d.pop_front())
+    println()
+    for i in 5u64..12u64 { d.push_back(i) }
+    size(d.len())
+    drain(d)
+    label("growth, wrapped, at the front")
+    e := deque.Deque[u64].new()
+    e.push_back(10u64)
+    e.push_back(11u64)
+    for i in 0u64..8u64 { e.push_front(9u64 - i) }
+    size(e.len())
+    drain(e)
+}
+
+func alternating() {
+    label("alternating ends")
+    d := deque.Deque[u64].new()
+    for i in 0u64..5u64 { d.push_front(i * 2u64); d.push_back(i * 2u64 + 1u64) }
+    print_str("  front, back:")
+    while d.len() > 0usize { show(d.pop_front()); show(d.pop_back()) }
+    println()
+}
+
+func same(a: Option[u64], b: Option[u64]) -> bool {
+    match a {
+        Some(x) => {
+            match b {
+                Some(y) => return x == y
+                None => return false
+            }
+        }
+        None => {
+            match b {
+                Some(y) => return false
+                None => return true
+            }
+        }
+    }
+}
+
+// model runs 4,000 operations chosen by a small generator on a deque and on
+// a vector that shifts, and counts the results that differ. Pushes lead in
+// the first half and pops in the second, so it grows, wraps and empties.
+func model() {
+    label("model")
+    d := deque.Deque[u64].new()
+    m := Vec[u64].new()
+    var seed: u64 = 12345u64
+    var bad: u64 = 0u64
+    var most: usize = 0usize
+    for i in 0u64..4000u64 {
+        seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+        r := (seed >> 16u32) % 10u64
+        var pushes: u64 = 6u64
+        if i >= 2000u64 { pushes = 4u64 }
+        front := (seed >> 8u32) % 2u64 == 0u64
+        if r < pushes {
+            if front {
+                d.push_front(i)
+                next := Vec[u64].new()
+                next.push(i)
+                next.extend(m.as_view())
+                m = next
+            } else {
+                d.push_back(i)
+                m.push(i)
+            }
+        } else if front {
+            var want: Option[u64] = None
+            if m.len() > 0usize {
+                want = Some(m.as_view()[0usize])
+                m.remove_prefix(1usize)
+            }
+            if !same(d.pop_front(), want) { bad = bad + 1u64 }
+        } else {
+            if !same(d.pop_back(), m.pop()) { bad = bad + 1u64 }
+        }
+        if d.len() != m.len() { bad = bad + 1u64 }
+        if d.len() > most { most = d.len() }
+    }
+    print_str("  differences ")
+    print_u64(bad)
+    if most > 64usize { print_str(", grew past 64") }
+    println()
+}
+
+func strings() {
+    label("owned strings")
+    d := deque.Deque[str.String].new()
+    d.push_back(str.String.from("gamma"))
+    d.push_front(str.String.from("beta"))
+    d.push_back(str.String.from("delta"))
+    d.push_front(str.String.from("alpha"))
+    d.push_back(str.String.from("epsilon"))
+    match d.pop_back() {
+        Some(s) => { print_str("  back "); print_str(s.as_view()); println() }
+        None => label("  none")
+    }
+    while d.len() > 1usize {
+        match d.pop_front() {
+            Some(s) => { print_str("  front "); print_str(s.as_view()); println() }
+            None => label("  none")
+        }
+    }
+    // The last one is freed with the deque.
+}
+
+func tokens() {
+    label("move-only elements")
+    d := deque.Deque[Tok].new()
+    for i in 1u64..6u64 { d.push_back(Tok { id: i }) }
+    label("  grown, none dropped")
+    match d.pop_front() {
+        Some(t) => { print_str("  took "); print_u64(t.id); println() }
+        None => label("  none")
+    }
+    while d.len() > 1usize { gone := d.pop_back(); drop(gone) }
+    label("  one left to the deque")
+}
+
+func result(r: Result[(), AllocErr]) {
+    match r {
+        Ok(u) => label("  ok")
+        Err(e) => label("  err out of memory")
+    }
+}
+
+func oom() {
+    label("failed growth")
+    d := deque.Deque[Tok].new()
+    testing.fail_next_alloc()
+    result(d.try_push_back(Tok { id: 90u64 }))
+    size(d.len())
+    result(d.try_push_back(Tok { id: 2u64 }))
+    result(d.try_push_front(Tok { id: 1u64 }))
+    d.push_back(Tok { id: 3u64 })
+    d.push_back(Tok { id: 4u64 })
+    testing.fail_next_alloc()
+    result(d.try_push_back(Tok { id: 91u64 }))
+    testing.fail_next_alloc()
+    result(d.try_push_front(Tok { id: 92u64 }))
+    size(d.len())
+    result(d.try_push_back(Tok { id: 5u64 }))
+    while d.len() > 0usize { gone := d.pop_front(); drop(gone) }
+}
+
+func main() -> i32 {
+    empty()
+    wrap()
+    growth()
+    alternating()
+    model()
+    strings()
+    tokens()
+    oom()
+    label("end")
+    return 0i32
+}

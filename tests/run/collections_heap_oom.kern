@@ -1,0 +1,22 @@
+//! phase: 6
+//! expect: output
+//! test-hooks: true
+module heap_test
+import "std/collections"
+
+func less(a: u64, b: u64) -> bool { return a < b }
+
+func main() {
+    h := collections.Heap[u64].new(less)
+    testing.fail_next_alloc()
+    match h.try_push(1u64) {
+        Ok(u) => print_str("unexpected success")
+        Err(e) => print_u64(u64(h.len()))
+    }
+    h.push(2u64)
+    match h.pop() {
+        Some(n) => print_u64(n)
+        None => print_str("missing")
+    }
+    println()
+}

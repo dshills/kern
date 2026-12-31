@@ -1,0 +1,226 @@
+//! phase: 6
+//! expect: output bytes_ops
+// std/bytes: compare, reverse_find_byte, reverse_find, count and
+// equal_fold_ascii across empty views, embedded NULs, high bytes (0x80..0xff),
+// overlapping matches, absent needles, and unaligned word-scan boundaries.
+module t
+import "std/bytes"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+func cmp(label: view[]u8, v: i32) {
+    print_str(label)
+    print_str(" ")
+    print_i64(i64(v))
+    println()
+}
+
+func at(label: view[]u8, o: Option[usize]) {
+    print_str(label)
+    print_str(" ")
+    match o {
+        Some(v) => { print_u64(u64(v)); println() }
+        None => say("none")
+    }
+}
+
+func num(label: view[]u8, v: usize) {
+    print_str(label)
+    print_str(" ")
+    print_u64(u64(v))
+    println()
+}
+
+func yes(label: view[]u8, b: bool) {
+    print_str(label)
+    print_str(" ")
+    print_bool(b)
+    println()
+}
+
+// Reference byte-by-byte implementations for word-scan verification.
+func ref_compare(a: view[]u8, b: view[]u8) -> i32 {
+    n := len(a)
+    if len(b) < n { n = len(b) }
+    for i in 0usize..n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if len(a) < len(b) { return -1i32 }
+    if len(a) > len(b) { return 1i32 }
+    return 0i32
+}
+
+func ref_reverse_find_byte(s: view[]u8, b: u8) -> Option[usize] {
+    i := len(s)
+    while i > 0usize {
+        i = i - 1usize
+        if s[i] == b { return Some(i) }
+    }
+    return None
+}
+
+func opt_code(o: Option[usize]) -> u64 {
+    match o {
+        Some(i) => return u64(i) + 1u64
+        None => return 0u64
+    }
+}
+
+func check_word_scans() {
+    var a: [40]u8 = zero()
+    var b: [40]u8 = zero()
+    var cmp_bad: u64 = 0u64
+    var rfb_bad: u64 = 0u64
+
+    // compare across lengths 0..25, offsets 0..7, equal and single-byte diffs
+    // including 0x00/0x01 and 0x7f/0x80/0xff unsigned boundaries.
+    for i in 0usize..40usize {
+        a[i] = truncate[u8]((i * 53usize + 17usize) & 255usize)
+    }
+    for n in 0usize..26usize {
+        oa := n % 8usize
+        ob := (n * 3usize + 1usize) % 8usize
+        for i in 0usize..n { b[ob + i] = a[oa + i] }
+        if bytes.compare(a[oa:oa + n], b[ob:ob + n]) != 0i32 { cmp_bad = cmp_bad + 1u64 }
+        if bytes.compare(a[oa:oa + n], b[ob:ob + n + 1usize]) != -1i32 { cmp_bad = cmp_bad + 1u64 }
+        if bytes.compare(a[oa:oa + n + 1usize], b[ob:ob + n]) != 1i32 { cmp_bad = cmp_bad + 1u64 }
+        for p in 0usize..n {
+            keep := b[ob + p]
+            alts := [0u8, 1u8, 127u8, 128u8, 255u8]
+            for k in 0usize..5usize {
+                b[ob + p] = alts[k]
+                if bytes.compare(a[oa:oa + n], b[ob:ob + n]) != ref_compare(a[oa:oa + n], b[ob:ob + n]) { cmp_bad = cmp_bad + 1u64 }
+                if bytes.compare(b[ob:ob + n], a[oa:oa + n]) != ref_compare(b[ob:ob + n], a[oa:oa + n]) { cmp_bad = cmp_bad + 1u64 }
+            }
+            b[ob + p] = keep
+        }
+    }
+
+    // reverse_find_byte across lengths 0..25, offsets 0..7, with tricky
+    // neighbor bytes (v^1, v^128, v+1, v-1, 0, 1, 128, 255) that would
+    // expose borrow/carry bugs in word scans.
+    targets := [0u8, 1u8, 127u8, 128u8, 255u8]
+    for tk in 0usize..5usize {
+        v := targets[tk]
+        fills := [v ^ 1u8, wrapping_add(v, 1u8), wrapping_sub(v, 1u8), v ^ 128u8]
+        for fk in 0usize..4usize {
+            fill := fills[fk]
+            for n in 0usize..26usize {
+                off := (n + tk + fk) % 8usize
+                for i in 0usize..n { a[off + i] = fill }
+                if opt_code(bytes.reverse_find_byte(a[off:off + n], v)) != 0u64 {
+                    rfb_bad = rfb_bad + 1u64
+                }
+                for p in 0usize..n {
+                    a[off + p] = v
+                    got := bytes.reverse_find_byte(a[off:off + n], v)
+                    want := ref_reverse_find_byte(a[off:off + n], v)
+                    if opt_code(got) != opt_code(want) { rfb_bad = rfb_bad + 1u64 }
+                    // Also place an earlier match at 0 to confirm last match wins.
+                    if p > 0usize {
+                        a[off] = v
+                        got2 := bytes.reverse_find_byte(a[off:off + n], v)
+                        if opt_code(got2) != u64(p) + 1u64 { rfb_bad = rfb_bad + 1u64 }
+                        a[off] = fill
+                    }
+                    a[off + p] = fill
+                }
+            }
+        }
+    }
+
+    print_str("word scan compare bad "); print_u64(cmp_bad); println()
+    print_str("word scan reverse_find_byte bad "); print_u64(rfb_bad); println()
+}
+
+func main() {
+    // ---- compare ----
+    cmp("cmp empty eq", bytes.compare("", ""))
+    cmp("cmp empty lt", bytes.compare("", "a"))
+    cmp("cmp empty gt", bytes.compare("a", ""))
+    cmp("cmp prefix lt", bytes.compare("abc", "abcd"))
+    cmp("cmp prefix gt", bytes.compare("abcd", "abc"))
+    cmp("cmp eq long", bytes.compare("0123456789abcdef!", "0123456789abcdef!"))
+    cmp("cmp diff tail lt", bytes.compare("0123456789abcde0", "0123456789abcde1"))
+    cmp("cmp diff tail gt", bytes.compare("0123456789abcde9", "0123456789abcde1"))
+    cmp("cmp nul eq", bytes.compare("a\x00b\x00c", "a\x00b\x00c"))
+    cmp("cmp nul after lt", bytes.compare("a\x00b", "a\x00c"))
+    cmp("cmp nul vs short", bytes.compare("a\x00", "a"))
+    cmp("cmp nul vs empty", bytes.compare("\x00", ""))
+    cmp("cmp nul vs byte", bytes.compare("\x00", "\x01"))
+    cmp("cmp high 7f vs 80", bytes.compare("\x7f", "\x80"))
+    cmp("cmp high 80 vs 7f", bytes.compare("\x80", "\x7f"))
+    cmp("cmp high 00 vs ff", bytes.compare("\x00", "\xff"))
+    cmp("cmp high fe vs ff", bytes.compare("\xfe", "\xff"))
+    cmp("cmp high long", bytes.compare("0123456789\x7fz", "0123456789\x80a"))
+
+    // ---- reverse_find_byte ----
+    at("rfb empty", bytes.reverse_find_byte("", 97u8))
+    at("rfb absent", bytes.reverse_find_byte("abcdef", 122u8))
+    at("rfb single", bytes.reverse_find_byte("x", 120u8))
+    at("rfb last of many", bytes.reverse_find_byte("abacadabra", 97u8))
+    at("rfb nul first", bytes.reverse_find_byte("\x00abcdefghi", 0u8))
+    at("rfb nul last", bytes.reverse_find_byte("a\x00b\x00cdef\x00", 0u8))
+    at("rfb nul absent", bytes.reverse_find_byte("abcdefghij", 0u8))
+    at("rfb high 80", bytes.reverse_find_byte("\x80\x01\x80\x7f\x81\x00\xff\x80\x01\x02", 128u8))
+    at("rfb high ff", bytes.reverse_find_byte("01234567\xff89\xff01234", 255u8))
+    at("rfb borrow trap", bytes.reverse_find_byte("\x00\x01\x02\x03\x04\x05\x06\x07\x08", 0u8))
+
+    // ---- reverse_find ----
+    at("rf empty in empty", bytes.reverse_find("", ""))
+    at("rf empty in abc", bytes.reverse_find("abc", ""))
+    at("rf long in short", bytes.reverse_find("ab", "abc"))
+    at("rf absent", bytes.reverse_find("abcdef", "xyz"))
+    at("rf single byte", bytes.reverse_find("banana", "a"))
+    at("rf whole", bytes.reverse_find("needle", "needle"))
+    at("rf at start", bytes.reverse_find("abxxxx", "ab"))
+    at("rf at end", bytes.reverse_find("xxxxab", "ab"))
+    at("rf multiple", bytes.reverse_find("ab--ab--ab", "ab"))
+    at("rf overlap aaaa/aa", bytes.reverse_find("aaaa", "aa"))
+    at("rf overlap ababa/aba", bytes.reverse_find("ababa", "aba"))
+    at("rf false tail", bytes.reverse_find("ababb", "aba"))
+    at("rf nul overlap", bytes.reverse_find("\x00\x00\x00", "\x00\x00"))
+    at("rf nul multi", bytes.reverse_find("\x00a\x00a\x00b", "\x00a"))
+    at("rf nul absent", bytes.reverse_find("\x00a\x00a", "\x00b"))
+    at("rf high bytes", bytes.reverse_find("\x80\xff\x80\xff\x80", "\x80\xff"))
+    at("rf high absent", bytes.reverse_find("\x80\xfe\x80\xfe", "\x80\xff"))
+
+    // ---- count ----
+    num("cnt empty in empty", bytes.count("", ""))
+    num("cnt empty in abc", bytes.count("abc", ""))
+    num("cnt in empty", bytes.count("", "a"))
+    num("cnt long needle", bytes.count("ab", "abc"))
+    num("cnt absent", bytes.count("abcdef", "gh"))
+    num("cnt single byte", bytes.count("banana", "a"))
+    num("cnt single absent", bytes.count("banana", "z"))
+    num("cnt disjoint", bytes.count("ab-ab-ab", "ab"))
+    num("cnt overlap aaa/aa", bytes.count("aaa", "aa"))
+    num("cnt overlap aaaa/aa", bytes.count("aaaa", "aa"))
+    num("cnt overlap aaaaa/aa", bytes.count("aaaaa", "aa"))
+    num("cnt overlap ababa/aba", bytes.count("ababa", "aba"))
+    num("cnt overlap abababa/aba", bytes.count("abababa", "aba"))
+    num("cnt nul byte", bytes.count("a\x00b\x00c\x00", "\x00"))
+    num("cnt nul overlap", bytes.count("\x00\x00\x00\x00\x00", "\x00\x00"))
+    num("cnt nul nonoverlap", bytes.count("a\x00a\x00a", "a\x00a"))
+    num("cnt high bytes", bytes.count("\xff\x80\xff\x80\xff", "\xff\x80"))
+    num("cnt high single", bytes.count("\x80\x80\x80", "\x80"))
+
+    // ---- equal_fold_ascii ----
+    yes("efa empty", bytes.equal_fold_ascii("", ""))
+    yes("efa empty vs non", bytes.equal_fold_ascii("", "a"))
+    yes("efa diff len", bytes.equal_fold_ascii("ab", "abc"))
+    yes("efa mixed", bytes.equal_fold_ascii("Hello, World! 09", "hELLO, wORLD! 09"))
+    yes("efa alphabet", bytes.equal_fold_ascii("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
+    yes("efa at vs backtick", bytes.equal_fold_ascii("@", "`"))
+    yes("efa bracket vs brace", bytes.equal_fold_ascii("[", "{"))
+    yes("efa slash vs pipe", bytes.equal_fold_ascii("\\", "|"))
+    yes("efa nul vs space", bytes.equal_fold_ascii("A\x00z", "a z"))
+    yes("efa nul match", bytes.equal_fold_ascii("A\x00z", "a\x00Z"))
+    yes("efa nul diff", bytes.equal_fold_ascii("a\x00b", "a\x00c"))
+    yes("efa high eq", bytes.equal_fold_ascii("\x80A\xc1\xff", "\x80a\xc1\xff"))
+    yes("efa high c1 vs e1", bytes.equal_fold_ascii("\xc1", "\xe1"))
+    yes("efa high 80 vs a0", bytes.equal_fold_ascii("\x80", "\xa0"))
+
+    check_word_scans()
+}

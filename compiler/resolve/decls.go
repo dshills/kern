@@ -87,7 +87,15 @@ func cachedStd(name string) (*cachedStdLex, bool) {
 
 // StdModules are the embedded standard-library modules beyond the prelude,
 // loaded when a file imports "std/<name>" (spec/types.md §1).
-var StdModules = []string{"str", "map", "io", "json", "process", "time", "sync", "mem", "net", "signal", "rand", "regex", "prop", "stateful", "scene"}
+var StdModules = func() []string {
+	var names []string
+	for _, name := range std.Names() {
+		if name != "core" {
+			names = append(names, name)
+		}
+	}
+	return names
+}()
 
 // StdSource returns the text of an embedded std module (std/<name>.kern).
 func StdSource(name string) ([]byte, bool) {

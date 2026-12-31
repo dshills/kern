@@ -1,0 +1,167 @@
+//! phase: 6
+//! expect: output path_ops
+//! test-hooks: true
+// std/path's lexical operations at their edges, as the module's comments
+// state them: empty paths, the root, runs of slashes, trailing slashes,
+// dotfiles, "." and "..", ".." past the front of a relative and of an
+// absolute path, bytes that are not UTF-8, and results on both sides of
+// String's 23 inline bytes. Every path is also checked for what must hold
+// of any: normalize is idempotent and keeps absoluteness, the extension
+// ends the basename, dirname joined to basename normalizes to the path
+// itself, and each try_ form agrees with its trapping one. Last, each try_
+// form reports a failed allocation.
+module t
+import "std/path"
+import "std/str"
+
+func say(s: view[]u8) { print_str(s); println() }
+func field(label: view[]u8, s: view[]u8) {
+    print_str(label)
+    print_str(" [")
+    print_str(s)
+    print_str("]")
+}
+func must(what: view[]u8, ok: bool) {
+    if !ok { print_str("  BROKEN "); say(what) }
+}
+
+func same_normalize(p: view[]u8, want: view[]u8) -> Result[bool, AllocErr] {
+    s := path.try_normalize(p)?
+    return Ok(s.equals(want))
+}
+func same_join(a: view[]u8, b: view[]u8, want: view[]u8) -> Result[bool, AllocErr] {
+    s := path.try_join(a, b)?
+    return Ok(s.equals(want))
+}
+func holds(r: Result[bool, AllocErr]) -> bool {
+    match r {
+        Ok(b) => return b
+        Err(e) => return false
+    }
+}
+
+func laws(p: view[]u8) {
+    norm := path.normalize(p)
+    again := path.normalize(norm.as_view())
+    must("idempotent", again.equals(norm.as_view()))
+    must("absoluteness", path.is_absolute(p) == path.is_absolute(norm.as_view()))
+    must("extension ends basename", str.ends_with(path.basename(p), path.extension(p)))
+    whole := path.join(path.dirname(p), path.basename(p))
+    back := path.normalize(whole.as_view())
+    must("dirname + basename", back.equals(norm.as_view()))
+    must("try_normalize", holds(same_normalize(p, norm.as_view())))
+}
+
+func show(p: view[]u8) {
+    norm := path.normalize(p)
+    field("", p)
+    if path.is_absolute(p) { print_str(" abs") } else { print_str(" rel") }
+    field(" base", path.basename(p))
+    field(" dir", path.dirname(p))
+    field(" ext", path.extension(p))
+    field(" norm", norm.as_view())
+    println()
+    laws(p)
+}
+
+func joined(a: view[]u8, b: view[]u8) {
+    s := path.join(a, b)
+    field("", a)
+    field(" +", b)
+    field(" =", s.as_view())
+    println()
+    must("try_join", holds(same_join(a, b, s.as_view())))
+}
+
+func outcome(label: view[]u8, r: Result[bool, AllocErr]) {
+    print_str(label)
+    match r {
+        Ok(b) => { print_str(" ok "); print_bool(b); println() }
+        Err(e) => say(" out of memory")
+    }
+}
+
+func main() {
+    say("empty and root")
+    show("")
+    show("/")
+    show("//")
+    show("///")
+    say("components and slashes")
+    show("a")
+    show("a/")
+    show("/a")
+    show("/a/")
+    show("//a")
+    show("a/b")
+    show("a//b//")
+    show("/a/b/c")
+    show("/a/b//c/")
+    say("extensions")
+    show("a.txt")
+    show("a.tar.gz")
+    show("a.tar.gz/")
+    show("a.")
+    show("a..b")
+    show(".profile")
+    show(".profile.bak")
+    show("x.d/file")
+    show("x.d/.rc")
+    show("...")
+    show("..a")
+    say("dot and dot-dot")
+    show(".")
+    show("./")
+    show("/.")
+    show("./a/./b/.")
+    show("..")
+    show("../")
+    show("/..")
+    show("/../../a")
+    show("a/..")
+    show("/a/..")
+    show("a/../..")
+    show("a/../../b")
+    show("../a/../b")
+    show("../../a/../..")
+    show("a/b/../../c")
+    show("/a/b/../../../c")
+    show("a/.../b")
+    show("a/..b/..")
+    say("lengths and bytes")
+    show("abcdefghijk/lmnopqrstuv")
+    show("abcdefghijk/lmnopqrstuvw")
+    show("/usr/local/lib/../share/./kern//std/path.kern")
+    show("café/naïve.txt")
+    bad := path.normalize("\xff/./\xfe.\x80")
+    print_str("not UTF-8 kept ")
+    print_bool(bad.equals("\xff/\xfe.\x80"))
+    println()
+    laws("\xff/./\xfe.\x80")
+    say("join")
+    joined("", "")
+    joined("", "a")
+    joined("a", "")
+    joined("a/", "")
+    joined("a", "b")
+    joined("a/", "b")
+    joined("a//", "b/")
+    joined("/", "a")
+    joined("/", "")
+    joined("a", "/b")
+    joined("", "/b")
+    joined("a", "../b")
+    joined("a", ".")
+    joined("abcdefghijk", "lmnopqrstuv")
+    joined("abcdefghijk", "lmnopqrstuvw")
+    joined("/usr/local/share/kern", "std/path.kern")
+    say("failed allocation")
+    testing.fail_next_alloc()
+    outcome("try_normalize", same_normalize("a/../b", "b"))
+    outcome("try_normalize again", same_normalize("a/../b", "b"))
+    testing.fail_next_alloc()
+    outcome("try_join", same_join("abcdefghijk", "lmnopqrstuvw", "abcdefghijk/lmnopqrstuvw"))
+    outcome("try_join again", same_join("abcdefghijk", "lmnopqrstuvw", "abcdefghijk/lmnopqrstuvw"))
+    testing.fail_next_alloc()
+    outcome("try_join of a name", same_join("a", "/bcdefghijklmnopqrstuvwxyz", "/bcdefghijklmnopqrstuvwxyz"))
+}

@@ -1,0 +1,191 @@
+//! phase: 6
+//! expect: output str_scan
+// Safe, allocation-free parsing and splitting helpers appended to std/str:
+// parse_i64 covers signed extrema, overflow/underflow, zeros and leading
+// zeros, sign-only and double-sign inputs, whitespace, and non-digit bytes;
+// split_once covers empty, single-byte, multi-byte ASCII, UTF-8, binary,
+// overlapping, and word-width delimiters, plus composing split_once with
+// parse_i64.
+module t
+import "std/str"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+func check_i64(label: view[]u8, s: view[]u8) {
+    print_str(label)
+    print_str(" ")
+    match str.parse_i64(s) {
+        Some(v) => { print_i64(v); println() }
+        None => say("none")
+    }
+}
+
+func check_split(label: view[]u8, s: view[]u8, delim: view[]u8) {
+    print_str(label)
+    print_str(" ")
+    match str.split_once(s, delim) {
+        Some(b) => {
+            print_u64(u64(b.lo))
+            print_str("..")
+            print_u64(u64(b.hi))
+            print_str(" [")
+            print_str(s[0usize:b.lo])
+            print_str("]|[")
+            print_str(s[b.lo:b.hi])
+            print_str("]|[")
+            print_str(s[b.hi:len(s)])
+            say("]")
+        }
+        None => say("none")
+    }
+}
+
+func check_split_bytes(label: view[]u8, s: view[]u8, delim: view[]u8, want_pre: view[]u8, want_suf: view[]u8) {
+    print_str(label)
+    print_str(" ")
+    match str.split_once(s, delim) {
+        Some(b) => {
+            print_u64(u64(b.lo))
+            print_str("..")
+            print_u64(u64(b.hi))
+            print_str(" ")
+            ok := str.equal(s[0usize:b.lo], want_pre) && str.equal(s[b.lo:b.hi], delim) && str.equal(s[b.hi:len(s)], want_suf)
+            print_bool(ok)
+            println()
+        }
+        None => say("none")
+    }
+}
+
+func scan_tokens(s: view[]u8) {
+    pos := 0usize
+    idx := 0usize
+    n := len(s)
+    while pos <= n {
+        match str.split_once(s[pos:n], "::") {
+            Some(b) => {
+                print_str("tok ")
+                print_u64(u64(idx))
+                check_i64("", s[pos:pos + b.lo])
+                pos = pos + b.hi
+                idx = idx + 1usize
+            }
+            None => {
+                print_str("tok ")
+                print_u64(u64(idx))
+                check_i64("", s[pos:n])
+                break
+            }
+        }
+    }
+}
+
+func main() {
+    // ---- parse_i64: basic and zeros ----
+    check_i64("i64 0", "0")
+    check_i64("i64 +0", "+0")
+    check_i64("i64 -0", "-0")
+    check_i64("i64 0000", "0000")
+    check_i64("i64 +0000", "+0000")
+    check_i64("i64 -0000", "-0000")
+    check_i64("i64 25 zeros", "0000000000000000000000000")
+    check_i64("i64 +25 zeros", "+0000000000000000000000000")
+    check_i64("i64 -25 zeros", "-0000000000000000000000000")
+    check_i64("i64 1", "1")
+    check_i64("i64 +1", "+1")
+    check_i64("i64 -1", "-1")
+    check_i64("i64 007", "007")
+    check_i64("i64 +007", "+007")
+    check_i64("i64 -007", "-007")
+    check_i64("i64 long leading zeros", "0000000000000000000000042")
+    check_i64("i64 -long leading zeros", "-0000000000000000000000042")
+
+    // ---- parse_i64: signed extrema ----
+    check_i64("i64 max", "9223372036854775807")
+    check_i64("i64 +max", "+9223372036854775807")
+    check_i64("i64 000max", "0009223372036854775807")
+    check_i64("i64 +000max", "+0009223372036854775807")
+    check_i64("i64 min+1", "-9223372036854775807")
+    check_i64("i64 min", "-9223372036854775808")
+    check_i64("i64 -000min", "-0009223372036854775808")
+
+    // ---- parse_i64: overflows and underflows ----
+    check_i64("i64 max+1", "9223372036854775808")
+    check_i64("i64 +max+1", "+9223372036854775808")
+    check_i64("i64 min-1", "-9223372036854775809")
+    check_i64("i64 u64max", "18446744073709551615")
+    check_i64("i64 -u64max", "-18446744073709551615")
+    check_i64("i64 u64max+1", "18446744073709551616")
+    check_i64("i64 -u64max-1", "-18446744073709551616")
+    check_i64("i64 20 nines", "99999999999999999999")
+    check_i64("i64 -20 nines", "-99999999999999999999")
+
+    // ---- parse_i64: empty, sign-only, and double-sign ----
+    check_i64("i64 empty", "")
+    check_i64("i64 + only", "+")
+    check_i64("i64 - only", "-")
+    check_i64("i64 ++", "++")
+    check_i64("i64 --", "--")
+    check_i64("i64 +-", "+-")
+    check_i64("i64 -+", "-+")
+    check_i64("i64 ++1", "++1")
+    check_i64("i64 --1", "--1")
+    check_i64("i64 +-1", "+-1")
+    check_i64("i64 -+1", "-+1")
+
+    // ---- parse_i64: whitespace and non-digits ----
+    check_i64("i64 space only", " ")
+    check_i64("i64 lead space", " 1")
+    check_i64("i64 trail space", "1 ")
+    check_i64("i64 lead tab", "\t1")
+    check_i64("i64 trail nl", "1\n")
+    check_i64("i64 space minus", " -1")
+    check_i64("i64 space plus", " +1")
+    check_i64("i64 plus space", "+ 1")
+    check_i64("i64 minus space", "- 1")
+    check_i64("i64 slash", "/1")
+    check_i64("i64 colon", ":1")
+    check_i64("i64 trail alpha", "1a")
+    check_i64("i64 lead alpha", "a1")
+    check_i64("i64 underscore", "1_000")
+    check_i64("i64 hex", "0x10")
+    check_i64("i64 dot", "1.0")
+    check_i64("i64 exp", "1e2")
+    check_i64("i64 nul trail", "1\x00")
+    check_i64("i64 nul lead", "\x001")
+    check_i64("i64 -1a", "-1a")
+    check_i64("i64 +1a", "+1a")
+
+    // ---- split_once: empty and missing delimiters ----
+    check_split("split empty delim", "abc", "")
+    check_split("split both empty", "", "")
+    check_split("split empty s 1b", "", ",")
+    check_split("split empty s 2b", "", "::")
+    check_split("split absent 1b", "abcdef", "z")
+    check_split("split absent 2b", "a:b:c", "::")
+    check_split("split longer delim", "ab", "abc")
+
+    // ---- split_once: single-byte delimiter ----
+    check_split("split 1b mid", "key=val", "=")
+    check_split("split 1b first", "a=b=c", "=")
+    check_split("split 1b start", "=tail", "=")
+    check_split("split 1b end", "head=", "=")
+    check_split("split 1b whole", "=", "=")
+
+    // ---- split_once: multi-byte ASCII, UTF-8, binary, and long delimiters ----
+    check_split("split 2b first", "a::b::c", "::")
+    check_split("split 2b partial", "a:b::c", "::")
+    check_split("split 2b start", "::rest", "::")
+    check_split("split 2b end", "head::", "::")
+    check_split("split 2b whole", "::", "::")
+    check_split("split overlap", "aaa", "aa")
+    check_split("split utf8", "left—right—more", "—")
+    check_split_bytes("split utf8 partial", "\xe2\x80a\xe2\x80\x94b", "\xe2\x80\x94", "\xe2\x80a", "b")
+    check_split_bytes("split crlf", "line1\r\nline2\r\n", "\r\n", "line1", "line2\r\n")
+    check_split_bytes("split bin", "ab\x00\x01cd\x00\xffef", "\x00\xff", "ab\x00\x01cd", "ef")
+    check_split("split long hit", "prefix--DELIMITER--mid--DELIMITER--end", "--DELIMITER--")
+    check_split("split long miss", "prefix--DELIMITE--end", "--DELIMITER--")
+
+    // ---- compose split_once and parse_i64 ----
+    scan_tokens("+12::0::-9223372036854775808::9223372036854775807")
+}

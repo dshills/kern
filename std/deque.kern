@@ -1,0 +1,129 @@
+// std/deque: a double-ended queue. Imported with `import "std/deque"`.
+//
+// Deque[T] is a ring buffer: elements are added and removed at both ends in
+// amortized constant time, and no operation shifts the elements it leaves
+// in place. T may be any type, move-only ones included: an element is moved
+// in by a push and moved out by a pop, never copied.
+//
+// The slots are a Vec[Option[T]], None where no element is, so the module
+// holds no unsafe code. The price is Option's tag in each slot, and a None
+// written to every free slot when the buffer grows.
+module deque
+
+// Deque's fields are private to this module's functions. The invariants:
+// slots.len() is the capacity; count <= capacity; head < capacity, or 0
+// when the capacity is 0; the element i places from the front is in the
+// slot i places after head, going round to slot 0 after the last slot; and
+// every slot outside those count is None.
+struct Deque[T] nocopy { slots: Vec[Option[T]]; head: usize; count: usize }
+impl Deque[T] {
+    // new is an empty deque; it allocates nothing until the first push.
+    func new() -> Deque[T] {
+        return Deque[T] { slots: Vec[Option[T]].new(), head: 0usize, count: 0usize }
+    }
+
+    // len is the number of elements.
+    func len(view self) -> usize { return self.count }
+
+    // push_front adds v before the first element, trapping oom when the
+    // buffer must grow and cannot.
+    func push_front(edit self, v: own T) {
+        match self.try_push_front(v) {
+            Ok(u) => { }
+            Err(e) => trap_kind(oom)
+        }
+    }
+
+    // push_back adds v after the last element, trapping oom when the
+    // buffer must grow and cannot.
+    func push_back(edit self, v: own T) {
+        match self.try_push_back(v) {
+            Ok(u) => { }
+            Err(e) => trap_kind(oom)
+        }
+    }
+
+    // try_push_front is push_front returning Err(OutOfMemory) where it
+    // traps. On Err the deque is unchanged and v is destroyed, as
+    // Vec.try_push destroys it.
+    func try_push_front(edit self, v: own T) -> Result[(), AllocErr] {
+        self.make_room()?
+        // The slot before head, which is free: count < capacity.
+        var at: usize = self.head
+        if at == 0usize { at = self.slots.len() }
+        at = at - 1usize
+        gone := replace(self.slots.at(at), Some(v))
+        drop(gone)
+        self.head = at
+        self.count = self.count + 1usize
+        return Ok(())
+    }
+
+    // try_push_back is push_back returning Err(OutOfMemory) where it traps.
+    // On Err the deque is unchanged and v is destroyed, as Vec.try_push
+    // destroys it.
+    func try_push_back(edit self, v: own T) -> Result[(), AllocErr] {
+        self.make_room()?
+        at := self.slot(self.count)
+        gone := replace(self.slots.at(at), Some(v))
+        drop(gone)
+        self.count = self.count + 1usize
+        return Ok(())
+    }
+
+    // pop_front removes the first element and returns it, or None when the
+    // deque is empty. The capacity stays.
+    func pop_front(edit self) -> Option[T] {
+        if self.count == 0usize { return None }
+        at := self.head
+        self.head = self.slot(1usize)
+        self.count = self.count - 1usize
+        return replace(self.slots.at(at), None)
+    }
+
+    // pop_back removes the last element and returns it, or None when the
+    // deque is empty. The capacity stays.
+    func pop_back(edit self) -> Option[T] {
+        if self.count == 0usize { return None }
+        self.count = self.count - 1usize
+        at := self.slot(self.count)
+        return replace(self.slots.at(at), None)
+    }
+
+    // slot is the slot i places after head, for i <= capacity and a
+    // capacity above 0. It compares with the slots left before the end
+    // rather than adding first, so no sum can overflow.
+    func slot(view self, i: usize) -> usize {
+        rest := self.slots.len() - self.head
+        if i < rest { return self.head + i }
+        return i - rest
+    }
+
+    // make_room leaves at least one free slot. A full buffer is replaced by
+    // one of twice the capacity (4 at first), with the elements moved to
+    // its start in order. A growth moves at most twice as many elements as
+    // were pushed since the last one, hence the amortized bound. The one
+    // allocation comes before anything is moved, so on Err the deque is as
+    // it was.
+    func make_room(edit self) -> Result[(), AllocErr] {
+        old := self.slots.len()
+        if self.count < old { return Ok(()) }
+        var want: usize = 4usize
+        if old > 0usize {
+            match checked_mul(old, 2usize) {
+                Some(n) => want = n
+                None => return Err(OutOfMemory)
+            }
+        }
+        next := Vec[Option[T]].try_with_capacity(want)?
+        // These pushes fit the capacity just reserved: none allocates.
+        for i in 0usize..old {
+            at := self.slot(i)
+            next.push(replace(self.slots.at(at), None))
+        }
+        for i in old..want { next.push(None) }
+        self.slots = next
+        self.head = 0usize
+        return Ok(())
+    }
+}

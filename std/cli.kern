@@ -1,0 +1,193 @@
+// std/cli: a scanner for command-line options. Imported with
+// `import "std/cli"`. It turns an argument vector into options and
+// positional arguments, one at a time and in the order they were written.
+// Scanning never prints, exits or allocates: values and names come back
+// as bounds (Span) into the arguments, and the caller decides what an
+// error means.
+//
+// A program names its options with a Copy union of its own, so one match
+// handles them all and the compiler reports an option left out.
+//
+//     union Id { File; Jobs; Dry }
+//
+//     func parse(args: view[]Vec[u8]) -> Result[(), cli.Error] {
+//         opts := [
+//             cli.value(Id.File, "f", "file"),
+//             cli.value(Id.Jobs, "j", "jobs"),
+//             cli.flag(Id.Dry, "n", "dry-run"),
+//         ]
+//         scan := cli.Scanner.new(1usize) // args[0] is the program
+//         while true {
+//             match scan.next(args, opts)? {
+//                 Some(item) => match item {
+//                     Opt(id, value) => match id {
+//                         File => open(cli.text(args, value))
+//                         Jobs => set_jobs(cli.text(args, value))
+//                         Dry => skip_commands()
+//                     }
+//                     Positional(arg) => add_target(cli.text(args, arg))
+//                 }
+//                 None => break
+//             }
+//         }
+//         return Ok(())
+//     }
+//
+//     args := io.args()
+//     parse(args.as_view())
+//
+// The forms read, with a flag n and a value option j named jobs:
+//
+//     -n  --dry-run          a flag
+//     -j4  -j 4              a short option's value, attached or next
+//     --jobs=4  --jobs 4     a long option's value, attached or next
+//     -nj4  -nj 4            short flags together, a value option last
+//     --                     every later argument is positional
+//     -                      positional (by custom, standard input)
+//
+// Options and positional arguments may be mixed, and a repeated option is
+// returned each time. A value is the next argument whatever it holds, so
+// `-j -n` gives j the value "-n" and `-f --` gives f the value "--". An
+// attached value may be empty (`--jobs=`), and a short option's keeps its
+// "=" (`-j=4` is "=4"). Long names match in full, never by a prefix.
+module cli
+
+import "std/str"
+
+// Opt defines an option, by a one-byte short name, a long name or both. A
+// long name of up to 23 bytes is stored without a heap allocation.
+struct Opt[T: Copy] nocopy { id: T; short: u8; long: str.String; takes_value: bool }
+
+// flag defines an option without a value, and value one that requires a
+// value. Names are written without dashes, and "" leaves one out. A short
+// name longer than one byte traps. If two definitions share a name, the
+// first is used.
+func flag[T: Copy](id: T, short: view[]u8, long: view[]u8) -> Opt[T] { return define(id, short, long, false) }
+func value[T: Copy](id: T, short: view[]u8, long: view[]u8) -> Opt[T] { return define(id, short, long, true) }
+
+func define[T: Copy](id: T, short: view[]u8, long: view[]u8, takes_value: bool) -> Opt[T] {
+    expect_msg(len(short) <= 1usize, "a short option name is one byte")
+    b := 0u8
+    if len(short) == 1usize { b = short[0usize] }
+    return Opt[T] { id: id, short: b, long: str.String.from(long), takes_value: takes_value }
+}
+
+// Span is the bytes lo..hi of argument arg. text reads it from the
+// arguments that were scanned.
+struct Span { arg: usize; lo: usize; hi: usize }
+
+func text(args: view[]Vec[u8], at: Span) -> view[]u8 { return args[at.arg].as_view()[at.lo:at.hi] }
+
+// Item is one result. An option carries the id it was defined with, and
+// its value, which is empty for a flag.
+union Item[T: Copy] {
+    Opt(id: T, value: Span)
+    Positional(Span)
+}
+
+union ErrKind {
+    Unknown         // no such option
+    MissingValue    // a value option is the last argument
+    UnexpectedValue // --flag=value
+}
+
+// Error is an option that could not be read. name covers its name without
+// the dashes, and args[name.arg] is the argument it was written in.
+struct Error { kind: ErrKind; name: Span }
+
+// Scanner is a position in an argument vector. Pass every call of next the
+// same arguments and options.
+struct Scanner nocopy {
+    arg: usize   // the argument to read next
+    at: usize    // where a short cluster continues in it, or 0
+    plain: bool  // "--" was read
+}
+
+impl Scanner {
+    // new starts at argument first: 1 for io.args(), which begins with the
+    // program's name.
+    func new(first: usize) -> Scanner { return Scanner { arg: first, at: 0usize, plain: false } }
+
+    // next returns the next item, or None after the last argument. An
+    // error consumes the option it names, so a caller may go on scanning
+    // to report every error.
+    func next[T: Copy](edit self, args: view[]Vec[u8], opts: view[]Opt[T]) -> Result[Option[Item[T]], Error] {
+        if self.at > 0usize { return self.short(args, opts) }
+        if self.arg >= len(args) { return Ok(None) }
+        if !self.plain && str.equal(args[self.arg].as_view(), "--") {
+            self.plain = true
+            self.arg = self.arg + 1usize
+            if self.arg >= len(args) { return Ok(None) }
+        }
+        n := args[self.arg].len()
+        if self.plain || n < 2usize || args[self.arg].as_view()[0usize] != 45u8 {
+            whole := Span { arg: self.arg, lo: 0usize, hi: n }
+            self.arg = self.arg + 1usize
+            return Ok(Some(Item.Positional(whole)))
+        }
+        if args[self.arg].as_view()[1usize] == 45u8 { return self.long(args, opts) }
+        self.at = 1usize
+        return self.short(args, opts)
+    }
+
+    // long reads the argument "--name" or "--name=value".
+    func long[T: Copy](edit self, args: view[]Vec[u8], opts: view[]Opt[T]) -> Result[Option[Item[T]], Error] {
+        end := args[self.arg].len()
+        name := Span { arg: self.arg, lo: 2usize, hi: end }
+        attached := false
+        match str.find_byte(args[self.arg].as_view(), 61u8) {
+            Some(i) => {
+                name.hi = i
+                attached = true
+            }
+            None => {}
+        }
+        self.arg = self.arg + 1usize
+        // an empty name would match an option defined without a long one
+        if name.hi == name.lo { return Err(Error { kind: ErrKind.Unknown, name: name }) }
+        for i in 0usize..len(opts) {
+            if !str.equal(opts[i].long.as_view(), text(args, name)) { continue }
+            if attached {
+                if !opts[i].takes_value { return Err(Error { kind: ErrKind.UnexpectedValue, name: name }) }
+                return Ok(Some(Item.Opt(opts[i].id, Span { arg: name.arg, lo: name.hi + 1usize, hi: end })))
+            }
+            if opts[i].takes_value { return self.detached(args, opts[i].id, name) }
+            return Ok(Some(Item.Opt(opts[i].id, Span { arg: name.arg, lo: end, hi: end })))
+        }
+        return Err(Error { kind: ErrKind.Unknown, name: name })
+    }
+
+    // short reads the option at self.at of a cluster such as "-nj4".
+    func short[T: Copy](edit self, args: view[]Vec[u8], opts: view[]Opt[T]) -> Result[Option[Item[T]], Error] {
+        end := args[self.arg].len()
+        name := Span { arg: self.arg, lo: self.at, hi: self.at + 1usize }
+        b := args[self.arg].as_view()[self.at]
+        self.at = name.hi
+        if name.hi == end { self.finish() }
+        for i in 0usize..len(opts) {
+            // 0 marks an option defined without a short name
+            if b == 0u8 || opts[i].short != b { continue }
+            if !opts[i].takes_value {
+                return Ok(Some(Item.Opt(opts[i].id, Span { arg: name.arg, lo: name.hi, hi: name.hi })))
+            }
+            if name.hi == end { return self.detached(args, opts[i].id, name) }
+            self.finish()
+            return Ok(Some(Item.Opt(opts[i].id, Span { arg: name.arg, lo: name.hi, hi: end })))
+        }
+        return Err(Error { kind: ErrKind.Unknown, name: name })
+    }
+
+    // finish leaves a cluster for the argument after it.
+    func finish(edit self) {
+        self.arg = self.arg + 1usize
+        self.at = 0usize
+    }
+
+    // detached takes the whole next argument as the value of option id.
+    func detached[T: Copy](edit self, args: view[]Vec[u8], id: T, name: Span) -> Result[Option[Item[T]], Error] {
+        if self.arg >= len(args) { return Err(Error { kind: ErrKind.MissingValue, name: name }) }
+        whole := Span { arg: self.arg, lo: 0usize, hi: args[self.arg].len() }
+        self.arg = self.arg + 1usize
+        return Ok(Some(Item.Opt(id, whole)))
+    }
+}

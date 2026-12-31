@@ -1,0 +1,66 @@
+// std/search: binary search and bound queries on ordered sequence views.
+// Imported with `import "std/search"`.
+//
+// Ordering contract: `less` must be a strict weak ordering, matching
+// `std/sort.by` (irreflexive, asymmetric, transitive, with transitive
+// equivalence where `a` and `b` are equivalent iff `!less(a, b) && !less(b, a)`).
+// `xs` must be non-decreasing under `less` (or at least partitioned with
+// respect to the queried predicate around `key`).
+//
+// All operations are allocation-free, iterative, O(log len(xs)) in the number
+// of comparisons, and use an overflow-safe midpoint calculation.
+module search
+
+// lower_bound returns the smallest index `i` in `0..=len(xs)` such that
+// `!less(xs[i], key)`, or `len(xs)` when `xs` is empty or every element
+// satisfies `less(x, key)`.
+//
+// When `xs` is ordered under `less`, `i` is the first index where `key` could
+// be inserted without violating order, and the index of the first element
+// equivalent to `key` if one exists.
+func lower_bound[T: Copy](xs: view[]T, key: T, less: func(T, T) -> bool) -> usize {
+    var lo: usize = 0usize
+    var hi: usize = len(xs)
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        if less(xs[mid], key) {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// upper_bound returns the smallest index `i` in `0..=len(xs)` such that
+// `less(key, xs[i])`, or `len(xs)` when `xs` is empty or no element satisfies
+// `less(key, x)`.
+//
+// When `xs` is ordered under `less`, `i` is the last index where `key` could
+// be inserted without violating order, and `[lower_bound .. upper_bound)` is
+// the exact half-open range of elements equivalent to `key`.
+func upper_bound[T: Copy](xs: view[]T, key: T, less: func(T, T) -> bool) -> usize {
+    var lo: usize = 0usize
+    var hi: usize = len(xs)
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        if less(key, xs[mid]) {
+            hi = mid
+        } else {
+            lo = mid + 1usize
+        }
+    }
+    return lo
+}
+
+// binary_search returns `Some(i)` where `i` is the lowest index in `0..len(xs)`
+// whose element is equivalent to `key` under `less`
+// (`!less(xs[i], key) && !less(key, xs[i])`), or `None` if no equivalent
+// element is present.
+func binary_search[T: Copy](xs: view[]T, key: T, less: func(T, T) -> bool) -> Option[usize] {
+    i := lower_bound[T](xs, key, less)
+    if i < len(xs) && !less(key, xs[i]) {
+        return Some(i)
+    }
+    return None
+}
