@@ -52,6 +52,27 @@ func main() -> i32 {
         if !check_u64(v.as_edit(), true) { ok = false }
     }
 
+    // These median-of-three pivots exhaust the bad partition budget.
+    // Recheck fallback coverage if pivot selection or cutoffs change.
+    skewed := [0u64, 45u64, 60u64, 44u64, 58u64, 43u64, 57u64, 42u64,
+        55u64, 41u64, 54u64, 40u64, 52u64, 39u64, 64u64, 62u64,
+        61u64, 2u64, 59u64, 4u64, 6u64, 56u64, 8u64, 10u64,
+        53u64, 12u64, 51u64, 50u64, 49u64, 48u64, 47u64, 46u64,
+        1u64, 3u64, 5u64, 7u64, 9u64, 11u64, 13u64, 38u64,
+        37u64, 36u64, 35u64, 34u64, 33u64, 32u64, 31u64, 30u64,
+        29u64, 28u64, 27u64, 26u64, 25u64, 24u64, 23u64, 22u64,
+        21u64, 20u64, 19u64, 18u64, 17u64, 16u64, 15u64, 14u64]
+    if !check_u64(skewed, false) { ok = false }
+
+    // Already partitioned around 32. Only the right half finishes within
+    // the partial insertion budget, so the left still needs sorting.
+    var split: [64]u64 = zero()
+    for i in 0usize..32usize {
+        split[i] = u64(31usize - i)
+        split[i + 32usize] = u64(i + 32usize)
+    }
+    if !check_u64(split, false) { ok = false }
+
     n := 520usize
     // Sorted, reverse, nearly sorted (<=8 and >8 inversions), all equal, few unique, organ-pipe, sawtooth.
     sorted := Vec[u64].with_capacity(n)

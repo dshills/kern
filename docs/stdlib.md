@@ -16,7 +16,11 @@ see [`docs/reports/freestanding-availability.md`](reports/freestanding-availabil
 ## Sorting (`std/sort`)
 
 `sort.by[T](items, less)` sorts an editable slice of Copy values in place.
-The comparator must define a strict weak ordering. Iterative pattern-defeating
+The comparator must define a strict weak ordering. If floating-point inputs
+can include NaNs, place all NaNs together before or after the numbers.
+Using `a < b` alone can leave the numbers out of order.
+
+Iterative pattern-defeating
 quicksort falls back to heapsort for O(n log n) worst-case time and uses
 constant extra space. Equal values may change order.
 
