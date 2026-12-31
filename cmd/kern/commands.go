@@ -258,7 +258,9 @@ func applyStructuredEdit(req Request, wire, _ string, srcs []*source.File, stdou
 			edited = append(edited, f)
 		}
 	}
-	ds, err := CheckFiles(edited)
+	// Check word-sized literals for the selected target. An edit may
+	// describe an unfinished library with no exports yet.
+	ds, err := checkFilesForTarget(edited, req.Target)
 	if err != nil {
 		return internal(req, wire, err, stdout, stderr)
 	}

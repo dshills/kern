@@ -286,7 +286,7 @@ func TestQuickFix(t *testing.T) {
 			t.Fatalf("%s: changes %+v", k.name, as[0].Edit.Changes)
 		}
 		fixed := applyEdits(k.text, edits, UTF16)
-		if ds := uncachedCheck([]*source.File{{Name: path, Bytes: []byte(fixed)}}); len(ds) != 0 {
+		if ds := uncachedCheck(program{files: []*source.File{{Name: path, Bytes: []byte(fixed)}}}); len(ds) != 0 {
 			t.Errorf("%s: the fixed text %q does not check clean: %v", k.name, fixed, ds)
 		}
 		// an only filter without quickfix: nothing; with a prefix of it: the fix

@@ -270,7 +270,7 @@ func (s *Server) navTarget(uri string, p Position) (*navIndex, nameRef, bool) {
 	if src == nil {
 		return nil, nameRef{}, false
 	}
-	idx := s.navFor(pg.files, text)
+	idx := s.navFor(pg, text)
 	r, ok := idx.at(d.path, s.lines(d.path, src).offset(p, s.enc))
 	return idx, r, ok
 }

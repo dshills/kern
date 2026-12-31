@@ -47,7 +47,7 @@ func (s *Server) renameTarget(uri string, p Position) (program, map[string][]byt
 	if src == nil {
 		return program{}, nil, nil, nameRef{}, nameRef{}, false
 	}
-	idx := s.navFor(pg.files, text)
+	idx := s.navFor(pg, text)
 	r, ok := idx.at(d.path, s.lines(d.path, src).offset(p, s.enc))
 	if !ok {
 		return program{}, nil, nil, nameRef{}, nameRef{}, false
@@ -103,8 +103,7 @@ func (s *Server) rename(p renameParams) (any, *rpcError) {
 	if why := run(pg, text, idx); why != "" {
 		return fail("%s", why)
 	}
-	// programs are compared by their files: an entry whose program has
-	// exactly the files of one already renamed is that program
+	// A shared source file can be checked under more than one target.
 	done := map[string]bool{filesKey(pg): true}
 	for _, entry := range s.workspaceEntries() {
 		other := s.loadPath(entry)
@@ -125,7 +124,7 @@ func (s *Server) rename(p renameParams) (any, *rpcError) {
 		if !holds {
 			continue // unaffected: it does not load the declaring file
 		}
-		if why := run(other, otext, s.navFor(other.files, otext)); why != "" {
+		if why := run(other, otext, s.navFor(other, otext)); why != "" {
 			return fail("%s (in the program of %s)", why, entry)
 		}
 	}
@@ -151,14 +150,14 @@ func (s *Server) rename(p renameParams) (any, *rpcError) {
 	return edit, nil
 }
 
-// filesKey identifies a program by the sorted names of its files.
+// filesKey identifies a program by its target and sorted file names.
 func filesKey(pg program) string {
 	names := make([]string, 0, len(pg.files))
 	for _, f := range pg.files {
 		names = append(names, f.Name)
 	}
 	sort.Strings(names)
-	return strings.Join(names, "\x00")
+	return pg.config.Target + "\x00" + strings.Join(names, "\x00")
 }
 
 // renameIn renames the target key from old to name in one program: the
@@ -209,12 +208,14 @@ func (s *Server) renameIn(pg program, text map[string][]byte, idx *navIndex, key
 		newText[f.Name] = b
 		files = append(files, &source.File{Name: f.Name, Bytes: b})
 	}
-	if n, o := s.errorCount(files), s.errorCount(pg.files); n > o {
+	renamed := pg
+	renamed.files = files
+	if n, o := s.errorCount(renamed), s.errorCount(pg); n > o {
 		return nil, fmt.Sprintf("renaming %s to %s introduces errors", old, name)
 	}
 	// every name keeps its meaning: the name at the shifted position of
 	// each old name has the shifted declaration (or the same library key)
-	nidx := s.navFor(files, newText)
+	nidx := s.navFor(renamed, newText)
 	byPos := map[site]nameRef{}
 	for _, x := range nidx.refs {
 		byPos[site{x.file, x.span.Start}] = x
@@ -337,9 +338,9 @@ func distinct(idx *navIndex) int {
 }
 
 // errorCount is the number of error diagnostics resolution and checking
-// report for files.
-func (s *Server) errorCount(files []*source.File) int {
-	prog := s.resolveProgram(files)
+// report for pg.
+func (s *Server) errorCount(pg program) int {
+	prog := s.resolveProgram(pg)
 	if prog == nil {
 		return 0
 	}

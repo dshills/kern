@@ -59,7 +59,7 @@ func (s *Server) documentSymbol(p documentSymbolParams) (any, *rpcError) {
 	var file *ast.File
 	var mod *resolve.Module
 	var info *resolve.Info
-	if prog := s.resolveProgram(s.load(d).files); prog != nil {
+	if prog := s.resolveProgram(s.load(d)); prog != nil {
 		info = prog.Info
 		for _, m := range prog.Modules {
 			for _, f := range m.Files {
@@ -310,13 +310,13 @@ func (s *Server) signatureHelp(p textDocumentPositionParams) (any, *rpcError) {
 		return nil, nil
 	}
 	off := s.lines(d.path, src).offset(p.Position, s.enc)
-	call, lparen, prog := s.callAround(pg.files, d.path, src, off)
+	call, lparen, prog := s.callAround(pg, d.path, src, off)
 	if call == nil {
 		// unclosed calls being typed (`pair(scale(`): close every one open
 		// at the cursor
 		if closers := openClosers(src[:off]); closers != "" {
 			closed := append(append(append([]byte(nil), src[:off]...), closers...), src[off:]...)
-			call, lparen, prog = s.callAround(pg.files, d.path, closed, off)
+			call, lparen, prog = s.callAround(pg, d.path, closed, off)
 			src = closed
 		}
 	}
@@ -338,16 +338,17 @@ func (s *Server) signatureHelp(p textDocumentPositionParams) (any, *rpcError) {
 // callAround resolves the program with text as the document's and returns
 // the innermost call whose argument list holds off, with the offset of
 // its `(`.
-func (s *Server) callAround(files []*source.File, path string, text []byte, off int) (*ast.CallExpr, int, *resolve.Program) {
+func (s *Server) callAround(pg program, path string, text []byte, off int) (*ast.CallExpr, int, *resolve.Program) {
 	var with []*source.File
-	for _, f := range files {
+	for _, f := range pg.files {
 		if f.Name == path {
 			with = append(with, &source.File{Name: f.Name, Bytes: text})
 			continue
 		}
 		with = append(with, f)
 	}
-	prog := s.resolveProgram(with)
+	pg.files = with
+	prog := s.resolveProgram(pg)
 	if prog == nil {
 		return nil, 0, nil
 	}

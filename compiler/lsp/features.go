@@ -67,7 +67,7 @@ func (s *Server) hover(p textDocumentPositionParams) (any, *rpcError) {
 	}
 	tab := s.lines(d.path, text)
 	off := tab.offset(p.Position, s.enc)
-	entry := s.resolved(pg.files)
+	entry := s.resolved(pg)
 	if entry == nil {
 		return nil, nil
 	}

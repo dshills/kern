@@ -16,35 +16,32 @@ import (
 	"github.com/dshills/kern/compiler/project"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/source"
+	"github.com/dshills/kern/compiler/target"
 	"github.com/dshills/kern/compiler/testrun"
 )
 
 // uncachedCheck is `kern check`'s work on a file set without the cache:
 // resolution, then checking when resolution reports nothing.
-func uncachedCheck(srcs []*source.File) []diag.Diagnostic {
-	prog := resolve.Resolve(srcs)
+func uncachedCheck(pg program) []diag.Diagnostic {
+	prog := resolve.ResolveForTarget(pg.files, false, pg.config.Target)
 	if len(prog.Diags) > 0 {
 		return prog.Diags
 	}
 	return check.Check(prog)
 }
 
-// cacheConfig is the configuration a cached check is keyed by: the host
-// target, debug, hosted, as `kern check --cache` uses by default.
-var cacheConfig = incremental.Config{Target: native.HostTriple(), Opt: "debug", Env: "hosted"}
-
 // check is the server's check of a document's program (specs/editor-nav
 // R5, R8): the test hook when set; otherwise the incremental cache, or the
 // uncached check when the cache is unavailable or fails (logged once),
 // plus the test files' static diagnostics, sorted.
-func (s *Server) check(uri string, srcs []*source.File) ([]diag.Diagnostic, error) {
+func (s *Server) check(uri string, pg program) ([]diag.Diagnostic, error) {
 	if s.opts.Check != nil {
-		return s.opts.Check(srcs)
+		return s.opts.Check(pg.files)
 	}
 	var ds []diag.Diagnostic
 	cached := false
 	if s.cacheDir != "" {
-		got, st, err := incremental.Check(s.cacheDir, srcs, cacheConfig)
+		got, st, err := incremental.Check(s.cacheDir, pg.files, pg.config)
 		if err == nil {
 			ds, cached = got, true
 			if s.opts.CacheStats != nil {
@@ -57,9 +54,9 @@ func (s *Server) check(uri string, srcs []*source.File) ([]diag.Diagnostic, erro
 		s.cacheUnavailable("no cache directory could be created")
 	}
 	if !cached {
-		ds = uncachedCheck(srcs)
+		ds = uncachedCheck(pg)
 	}
-	ds = append(append([]diag.Diagnostic(nil), ds...), testrun.StaticDiags(srcs)...)
+	ds = append(append([]diag.Diagnostic(nil), ds...), testrun.StaticDiags(pg.files)...)
 	diag.Sort(ds)
 	return ds, nil
 }
@@ -139,6 +136,7 @@ type program struct {
 	files    []*source.File
 	diags    []diag.Diagnostic
 	manifest string
+	config   incremental.Config
 }
 
 // absName makes a loader name absolute against the document's directory.
@@ -188,7 +186,8 @@ func (s *Server) loadPath(path string) program {
 	}
 	// every program includes its test files (specs/editor-nav R7)
 	r := project.LoadWith(dir, entries, project.Options{Discover: true, Tests: true, Overlay: s.overlay})
-	pg := program{dir: dir, files: r.Files, diags: r.Diags}
+	pg := program{dir: dir, files: r.Files, diags: r.Diags,
+		config: incremental.Config{Target: native.HostTriple(), Opt: "debug", Env: "hosted"}}
 	for _, f := range pg.files {
 		f.Name = absName(dir, f.Name)
 	}
@@ -197,6 +196,12 @@ func (s *Server) loadPath(path string) program {
 	}
 	if r.Manifest != nil {
 		pg.manifest = absName(dir, filepath.Join(r.Root, project.ManifestName))
+		// Wasm changes pointer-sized literals and layout even in incomplete
+		// programs. Editor queries do not require a library entry or linker.
+		if t := r.Manifest.Target; t != nil && target.IsWasm(*t) {
+			pg.config.Target = target.Canonical(*t)
+			pg.config.Env = "wasm"
+		}
 	}
 	return pg
 }
@@ -219,7 +224,7 @@ func (s *Server) checkDoc(d *document) {
 			return
 		}
 		var err error
-		if ds, err = s.check(d.uri, pg.files); err != nil {
+		if ds, err = s.check(d.uri, pg); err != nil {
 			failure = err.Error()
 		}
 	}()

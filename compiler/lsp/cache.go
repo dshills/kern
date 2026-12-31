@@ -11,7 +11,7 @@ import (
 	"github.com/dshills/kern/compiler/source"
 )
 
-// resolveCacheSize bounds how many distinct (file set, content) snapshots
+// resolveCacheSize bounds how many distinct (target, file set, content) snapshots
 // the server keeps resolved in memory. Keeping a handful of entries lets
 // consecutive hover, navigation, completion, outline and rename requests
 // reuse resolution (and derived nav/lower state) without unbounded growth
@@ -20,6 +20,7 @@ const resolveCacheSize = 8
 
 type resolvedEntry struct {
 	key       [32]byte
+	target    string
 	prog      *resolve.Program
 	nav       *navIndex
 	lowerOnce bool
@@ -46,12 +47,12 @@ func filesDigest(files []*source.File) [32]byte {
 	return sum
 }
 
-// resolved returns the cached entry for files, resolving once on a miss.
+// resolved returns the cached entry for pg, resolving once on a miss.
 // Returns nil when the resolver returns nil (which is not cached).
-func (s *Server) resolved(files []*source.File) *resolvedEntry {
-	key := filesDigest(files)
+func (s *Server) resolved(pg program) *resolvedEntry {
+	key := filesDigest(pg.files)
 	for i, e := range s.rcache {
-		if e.key == key {
+		if e.target == pg.config.Target && e.key == key {
 			// promote to most recently used
 			if i > 0 {
 				copy(s.rcache[1:i+1], s.rcache[:i])
@@ -60,11 +61,16 @@ func (s *Server) resolved(files []*source.File) *resolvedEntry {
 			return e
 		}
 	}
-	prog := s.opts.Resolve(files)
+	var prog *resolve.Program
+	if s.opts.Resolve != nil {
+		prog = s.opts.Resolve(pg.files)
+	} else {
+		prog = resolve.ResolveForTarget(pg.files, false, pg.config.Target)
+	}
 	if prog == nil {
 		return nil
 	}
-	e := &resolvedEntry{key: key, prog: prog}
+	e := &resolvedEntry{key: key, target: pg.config.Target, prog: prog}
 	if len(s.rcache) >= resolveCacheSize {
 		copy(s.rcache[1:], s.rcache[:resolveCacheSize-1])
 		s.rcache[0] = e
@@ -74,17 +80,17 @@ func (s *Server) resolved(files []*source.File) *resolvedEntry {
 	return e
 }
 
-// resolveProgram returns the cached *resolve.Program for files.
-func (s *Server) resolveProgram(files []*source.File) *resolve.Program {
-	if e := s.resolved(files); e != nil {
+// resolveProgram returns the cached *resolve.Program for pg.
+func (s *Server) resolveProgram(pg program) *resolve.Program {
+	if e := s.resolved(pg); e != nil {
 		return e.prog
 	}
 	return nil
 }
 
-// navFor returns the cached navIndex for files, building it on first use.
-func (s *Server) navFor(files []*source.File, text map[string][]byte) *navIndex {
-	e := s.resolved(files)
+// navFor returns the cached navIndex for pg, building it on first use.
+func (s *Server) navFor(pg program, text map[string][]byte) *navIndex {
+	e := s.resolved(pg)
 	if e == nil {
 		return &navIndex{decls: map[string]nameRef{}}
 	}

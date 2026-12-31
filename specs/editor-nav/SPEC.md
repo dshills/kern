@@ -142,9 +142,11 @@ check includes the test diagnostics as R5 does.
 
 **R8 — Cached checks in the editor.** The server checks a program
 through the incremental cache in a directory it creates at start and
-removes at exit. The configuration is the host target, debug and
-hosted, as `kern check --cache` uses by default. The published
-diagnostics are identical to an uncached check's.
+removes at exit. The default configuration is the host target, debug and
+hosted. For a [WebAssembly target](../wasm64/SPEC.md#2-requirements-for-targets-and-commands)
+in the manifest, use its canonical triple, debug and the Wasm environment.
+Source queries use that target's word size without requiring a library
+export. The published diagnostics are identical to an uncached editor check's.
 
 A check is served entirely from the cache when it meets two conditions:
 - no file of the program changed since the program's last check with
@@ -154,10 +156,9 @@ A check is served entirely from the cache when it meets two conditions:
 
 So after an edit, every open document whose program does not contain
 the edited file, and had no resolution error at its last check, is
-checked from the cache. The manifest affects the editor's check only
-through the set of files it makes the program load (the configuration
-is fixed), and that set is part of what the cache compares, so a
-manifest change that alters the program is a miss. A test counts this through
+checked from the cache. A manifest change that alters the file set or
+effective target is a miss. Equivalent aliases such as `wasm32` and
+`wasm32-unknown-unknown` share a cache key. Tests verify this through
 the cache's statistics.
 
 When the directory cannot be created, or a later cache read or write

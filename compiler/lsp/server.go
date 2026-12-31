@@ -26,7 +26,7 @@ type Options struct {
 	OnCheck func(uri string)
 	// Check replaces resolution and checking of a program's files.
 	Check func([]*source.File) ([]diag.Diagnostic, error)
-	// Resolve replaces the resolution hover runs.
+	// Resolve replaces resolution for interactive queries.
 	Resolve func([]*source.File) *resolve.Program
 	// Log receives the server's log lines; nil is standard error.
 	Log io.Writer
@@ -118,9 +118,6 @@ type Server struct {
 
 // New makes a server reading in and writing out.
 func New(in io.Reader, out io.Writer, opts Options) *Server {
-	if opts.Resolve == nil {
-		opts.Resolve = resolve.Resolve
-	}
 	log := opts.Log
 	if log == nil {
 		log = os.Stderr

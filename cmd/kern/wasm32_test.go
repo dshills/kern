@@ -48,3 +48,21 @@ extern "C" func width() -> usize { return size_of[Slot]() }
 	wasmOK(t, "", "check", "--target=wasm64", "--cache=cache")
 	wasmReject(t, "TYPE_MISMATCH", "", "check", "--cache=cache")
 }
+
+func TestWasmEditTarget(t *testing.T) {
+	inProject(t, map[string]string{
+		"lib.kern": "module lib\n",
+		"kern.mod": `{"entry":"lib.kern","target":"wasm32"}`,
+	})
+	t.Setenv("PATH", t.TempDir())
+	const request = `{"schema_version":"0.6","edit":{"ops":[{"op":"insert","file":"lib.kern","at":11,"text":"const bad: usize = 4294967296usize\n"}]}}`
+	narrow := response(t, wasmOK(t, request, "apply-structured-edit"))
+	if len(narrow.Diagnostics) != 1 || narrow.Diagnostics[0].Code != "TYPE_MISMATCH" ||
+		narrow.Diagnostics[0].Span.Start != 30 || narrow.Diagnostics[0].Span.End != 45 {
+		t.Fatalf("missing Wasm32 preview diagnostic: %+v", narrow)
+	}
+	wide := response(t, wasmOK(t, request, "apply-structured-edit", "--target=wasm64"))
+	if len(wide.Diagnostics) != 0 {
+		t.Fatalf("Wasm64 preview: %+v", wide)
+	}
+}
