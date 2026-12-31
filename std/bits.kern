@@ -1,0 +1,344 @@
+// std/bits: safe, allocation-free MSB-first bit stream reader and writer
+// over caller-provided byte buffers. Imported with `import "std/bits"`;
+// every declaration is exported (spec/types.md §1).
+//
+// Bits are ordered most-significant bit first within each byte and across
+// consecutive bytes: bit offset 0 is bit 7 (0x80) of byte 0, bit offset 7
+// is bit 0 (0x01) of byte 0, and bit offset 8 is bit 7 (0x80) of byte 1.
+// Multi-bit values of width 0..=64 are packed big-endian (first stream bit
+// becomes bit width - 1 of the u64 value; last stream bit becomes bit 0).
+//
+//     var buf: [4]u8 = zero()
+//     w := bits.Writer.new()
+//     w.write(buf, 5u32, 21u64)?
+//     w.write(buf, 11u32, 1337u64)?
+//     w.align_zero(buf)?
+//
+//     r := bits.Reader.new()
+//     tag := r.read(buf, 5u32)?
+//     payload := r.read(buf, 11u32)?
+//
+// Guarantees:
+//   - No heap allocation and no unsafe code.
+//   - Widths 0..=64 are accepted; widths above 64 return Err(Error.InvalidWidth).
+//   - Buffer bounds and bit-offset arithmetic are validated before any read,
+//     write, or cursor update: a failing call never modifies the buffer and
+//     never advances the cursor.
+//   - Writes use only the lowest `width` bits of `value` and strictly preserve
+//     every bit outside `[bit_offset, bit_offset + width)`, including
+//     neighboring bits in partially written leading and trailing bytes.
+module bits
+
+// Error reports why a bit-stream operation failed. No operation that returns
+// an Error modifies the caller's buffer or advances a cursor.
+union Error {
+    InvalidWidth  // requested bit width exceeds 64
+    ShortBuffer   // buffer does not hold enough bits from the bit offset
+}
+
+// byte_len returns ceil(bit_count / 8), the smallest number of bytes needed
+// to hold bit_count bits, without overflowing usize near its maximum.
+func byte_len(bit_count: usize) -> usize {
+    if bit_count == 0usize { return 0usize }
+    return ((bit_count - 1usize) >> 3u32) + 1usize
+}
+
+// checked_end_bit returns Some(bit_offset + count) when the sum fits in usize
+// and does not exceed buf_len * 8, without multiplying buf_len by 8.
+func checked_end_bit(buf_len: usize, bit_offset: usize, count: usize) -> Option[usize] {
+    match checked_add(bit_offset, count) {
+        Some(end_bit) => {
+            end_byte := end_bit >> 3u32
+            end_rem := end_bit & 7usize
+            if end_byte < buf_len || (end_byte == buf_len && end_rem == 0usize) {
+                return Some(end_bit)
+            }
+            return None
+        }
+        None => return None
+    }
+}
+
+// remaining_bits returns the number of bits between bit_pos and buf_len * 8,
+// or 0 when bit_pos is at or past the end of the buffer. Saturates at usize
+// max if the remaining bit count exceeds usize.
+func remaining_bits(buf_len: usize, bit_pos: usize) -> usize {
+    byte_idx := bit_pos >> 3u32
+    bit_rem := bit_pos & 7usize
+    if byte_idx > buf_len || (byte_idx == buf_len && bit_rem > 0usize) {
+        return 0usize
+    }
+    rem_bytes := buf_len - byte_idx
+    if bit_rem == 0usize {
+        return saturating_mul(rem_bytes, 8usize)
+    }
+    return saturating_add(saturating_mul(rem_bytes - 1usize, 8usize), 8usize - bit_rem)
+}
+
+// read_at reads `width` bits (0..=64) MSB-first from `buf` starting at
+// `bit_offset`, right-aligned in the low `width` bits of the returned u64
+// (upper 64 - width bits are zero).
+//
+// Returns Err(Error.InvalidWidth) when width > 64. Returns Err(Error.ShortBuffer)
+// when bit_offset + width overflows usize or exceeds len(buf) * 8 (including
+// width == 0 when bit_offset > len(buf) * 8). For width == 0 at a valid offset
+// (including exact end of buffer), returns Ok(0u64).
+func read_at(buf: view[]u8, bit_offset: usize, width: u32) -> Result[u64, Error] {
+    if width > 64u32 { return Err(Error.InvalidWidth) }
+    match checked_end_bit(len(buf), bit_offset, usize(width)) {
+        Some(end_bit) => {}
+        None => return Err(Error.ShortBuffer)
+    }
+    if width == 0u32 { return Ok(0u64) }
+
+    var byte_idx: usize = bit_offset >> 3u32
+    var bit_in_byte: u32 = truncate[u32](bit_offset & 7usize)
+    var rem: u32 = width
+    var acc: u64 = 0u64
+
+    while rem > 0u32 {
+        avail := 8u32 - bit_in_byte
+        var step: u32 = avail
+        if rem < step { step = rem }
+        chunk := (buf[byte_idx] >> (avail - step)) & (255u8 >> (8u32 - step))
+        acc = wrapping_shl(acc, step) | u64(chunk)
+        rem = rem - step
+        byte_idx = byte_idx + 1usize
+        bit_in_byte = 0u32
+    }
+    return Ok(acc)
+}
+
+// write_at writes the lowest `width` bits (0..=64) of `value` MSB-first into
+// `buf` starting at `bit_offset`, preserving every bit outside
+// `[bit_offset, bit_offset + width)`. Bits of `value` above bit `width - 1`
+// are ignored.
+//
+// Returns Err(Error.InvalidWidth) when width > 64, or Err(Error.ShortBuffer)
+// when bit_offset + width overflows usize or exceeds len(buf) * 8 (including
+// width == 0 when bit_offset > len(buf) * 8). Validation completes before any
+// byte is modified, so a failing call leaves `buf` completely unchanged.
+func write_at(buf: edit[]u8, bit_offset: usize, width: u32, value: u64) -> Result[(), Error] {
+    if width > 64u32 { return Err(Error.InvalidWidth) }
+    match checked_end_bit(len(buf), bit_offset, usize(width)) {
+        Some(end_bit) => {}
+        None => return Err(Error.ShortBuffer)
+    }
+    if width == 0u32 { return Ok(()) }
+
+    var byte_idx: usize = bit_offset >> 3u32
+    var bit_in_byte: u32 = truncate[u32](bit_offset & 7usize)
+    var rem: u32 = width
+
+    while rem > 0u32 {
+        avail := 8u32 - bit_in_byte
+        var step: u32 = avail
+        if rem < step { step = rem }
+        low_mask := 255u8 >> (8u32 - step)
+        bits_val := truncate[u8](value >> (rem - step)) & low_mask
+        dst_shift := avail - step
+        field_mask := wrapping_shl(low_mask, dst_shift)
+        buf[byte_idx] = (buf[byte_idx] & (field_mask ^ 255u8)) | wrapping_shl(bits_val, dst_shift)
+        rem = rem - step
+        byte_idx = byte_idx + 1usize
+        bit_in_byte = 0u32
+    }
+    return Ok(())
+}
+
+// Reader is an MSB-first bit-stream cursor over a caller-provided byte view.
+// Pass the caller's buffer view to each read, peek, skip, or align call.
+struct Reader nocopy {
+    bit_pos: usize
+}
+
+impl Reader {
+    // new returns a Reader positioned at bit offset 0.
+    func new() -> Reader {
+        return Reader { bit_pos: 0usize }
+    }
+
+    // at returns a Reader positioned at `bit_offset`. If `bit_offset` lies
+    // beyond a buffer passed later, operations on that buffer return
+    // Err(Error.ShortBuffer) without advancing the cursor.
+    func at(bit_offset: usize) -> Reader {
+        return Reader { bit_pos: bit_offset }
+    }
+
+    // offset returns the current bit offset from the start of the buffer.
+    func offset(view self) -> usize {
+        return self.bit_pos
+    }
+
+    // set_offset moves the cursor to `bit_offset`.
+    func set_offset(edit self, bit_offset: usize) {
+        self.bit_pos = bit_offset
+    }
+
+    // byte_offset returns the byte index containing the current bit
+    // (bit_offset / 8).
+    func byte_offset(view self) -> usize {
+        return self.bit_pos >> 3u32
+    }
+
+    // bit_in_byte returns the bit offset within the current byte (0..=7,
+    // where 0 is the most-significant bit).
+    func bit_in_byte(view self) -> u32 {
+        return truncate[u32](self.bit_pos & 7usize)
+    }
+
+    // is_aligned reports whether the current bit offset lies on a byte
+    // boundary (bit_in_byte() == 0).
+    func is_aligned(view self) -> bool {
+        return (self.bit_pos & 7usize) == 0usize
+    }
+
+    // remaining returns the number of unread bits in `buf` starting at the
+    // current bit offset, or 0 if the cursor is at or past the end of `buf`.
+    func remaining(view self, buf: view[]u8) -> usize {
+        return remaining_bits(len(buf), self.bit_pos)
+    }
+
+    // peek reads `width` bits (0..=64) MSB-first from `buf` at the current
+    // bit offset without advancing the cursor.
+    func peek(view self, buf: view[]u8, width: u32) -> Result[u64, Error] {
+        return read_at(buf, self.bit_pos, width)
+    }
+
+    // read reads `width` bits (0..=64) MSB-first from `buf` at the current
+    // bit offset and advances the cursor by `width` bits on success. On error
+    // the cursor is unchanged.
+    func read(edit self, buf: view[]u8, width: u32) -> Result[u64, Error] {
+        v := read_at(buf, self.bit_pos, width)?
+        self.bit_pos = self.bit_pos + usize(width)
+        return Ok(v)
+    }
+
+    // read_bit reads a single bit from `buf` and advances the cursor by 1 bit
+    // on success. On error the cursor is unchanged.
+    func read_bit(edit self, buf: view[]u8) -> Result[bool, Error] {
+        v := self.read(buf, 1u32)?
+        return Ok(v != 0u64)
+    }
+
+    // skip advances the cursor by `count` bits if `buf` holds at least
+    // `count` bits from the current offset. On error the cursor is unchanged.
+    func skip(edit self, buf: view[]u8, count: usize) -> Result[(), Error] {
+        match checked_end_bit(len(buf), self.bit_pos, count) {
+            Some(end_bit) => {
+                self.bit_pos = end_bit
+                return Ok(())
+            }
+            None => return Err(Error.ShortBuffer)
+        }
+    }
+
+    // align_byte advances the cursor by 0..=7 bits to the next byte boundary.
+    // Returns Err(Error.ShortBuffer) without moving the cursor if the current
+    // offset is already past the end of `buf`.
+    func align_byte(edit self, buf: view[]u8) -> Result[(), Error] {
+        rem := self.bit_pos & 7usize
+        if rem == 0usize { return self.skip(buf, 0usize) }
+        return self.skip(buf, 8usize - rem)
+    }
+}
+
+// Writer is an MSB-first bit-stream cursor over a caller-provided mutable byte
+// slice. Writes preserve every bit outside the written bit range.
+struct Writer nocopy {
+    bit_pos: usize
+}
+
+impl Writer {
+    // new returns a Writer positioned at bit offset 0.
+    func new() -> Writer {
+        return Writer { bit_pos: 0usize }
+    }
+
+    // at returns a Writer positioned at `bit_offset`. If `bit_offset` lies
+    // beyond a buffer passed later, operations on that buffer return
+    // Err(Error.ShortBuffer) without modifying the buffer or advancing.
+    func at(bit_offset: usize) -> Writer {
+        return Writer { bit_pos: bit_offset }
+    }
+
+    // offset returns the current bit offset from the start of the buffer.
+    func offset(view self) -> usize {
+        return self.bit_pos
+    }
+
+    // set_offset moves the cursor to `bit_offset`.
+    func set_offset(edit self, bit_offset: usize) {
+        self.bit_pos = bit_offset
+    }
+
+    // byte_offset returns the byte index containing the current bit
+    // (bit_offset / 8).
+    func byte_offset(view self) -> usize {
+        return self.bit_pos >> 3u32
+    }
+
+    // bit_in_byte returns the bit offset within the current byte (0..=7,
+    // where 0 is the most-significant bit).
+    func bit_in_byte(view self) -> u32 {
+        return truncate[u32](self.bit_pos & 7usize)
+    }
+
+    // is_aligned reports whether the current bit offset lies on a byte
+    // boundary (bit_in_byte() == 0).
+    func is_aligned(view self) -> bool {
+        return (self.bit_pos & 7usize) == 0usize
+    }
+
+    // byte_len returns ceil(offset() / 8), the length in bytes of the prefix
+    // covering bits 0..offset().
+    func byte_len(view self) -> usize {
+        return byte_len(self.bit_pos)
+    }
+
+    // remaining returns the number of writable bits in `buf` starting at the
+    // current bit offset, or 0 if the cursor is at or past the end of `buf`.
+    func remaining(view self, buf: view[]u8) -> usize {
+        return remaining_bits(len(buf), self.bit_pos)
+    }
+
+    // write writes the lowest `width` bits (0..=64) of `value` MSB-first into
+    // `buf` at the current bit offset and advances the cursor by `width` bits
+    // on success. Surrounding bits in `buf` are strictly preserved. On error,
+    // neither `buf` nor the cursor is modified.
+    func write(edit self, buf: edit[]u8, width: u32, value: u64) -> Result[(), Error] {
+        write_at(buf, self.bit_pos, width, value)?
+        self.bit_pos = self.bit_pos + usize(width)
+        return Ok(())
+    }
+
+    // write_bit writes a single bit into `buf` at the current bit offset and
+    // advances the cursor by 1 bit on success. On error, neither `buf` nor
+    // the cursor is modified.
+    func write_bit(edit self, buf: edit[]u8, bit: bool) -> Result[(), Error] {
+        if bit { return self.write(buf, 1u32, 1u64) }
+        return self.write(buf, 1u32, 0u64)
+    }
+
+    // skip advances the cursor by `count` bits without modifying `buf` if
+    // `buf` holds at least `count` bits from the current offset. On error the
+    // cursor is unchanged.
+    func skip(edit self, buf: view[]u8, count: usize) -> Result[(), Error] {
+        match checked_end_bit(len(buf), self.bit_pos, count) {
+            Some(end_bit) => {
+                self.bit_pos = end_bit
+                return Ok(())
+            }
+            None => return Err(Error.ShortBuffer)
+        }
+    }
+
+    // align_zero writes zero bits (0..=7) to advance the cursor to the next
+    // byte boundary, preserving all earlier bits in the current byte and all
+    // subsequent bytes. On error, neither `buf` nor the cursor is modified.
+    func align_zero(edit self, buf: edit[]u8) -> Result[(), Error] {
+        rem := truncate[u32](self.bit_pos & 7usize)
+        if rem == 0u32 { return self.write(buf, 0u32, 0u64) }
+        return self.write(buf, 8u32 - rem, 0u64)
+    }
+}

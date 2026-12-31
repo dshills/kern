@@ -1,0 +1,252 @@
+// std/pack: cursors that read and write fixed-width integers, big- or
+// little-endian, in a caller's buffer. Imported with `import "std/pack"`.
+// Nothing here allocates, and no call traps:
+//
+//     func header(buf: edit[]u8, kind: u8, size: u32) -> Result[usize, pack.Short] {
+//         w := pack.Writer.new()
+//         w.u8(buf, kind)?
+//         w.u32_be(buf, size)?
+//         return Ok(w.at) // buf[0:w.at] is the header, 5 bytes
+//     }
+//
+// A cursor is only a position: a struct cannot hold a view or an edit, so
+// every call takes the buffer. Pass a cursor the same buffer each time.
+// Another one is safe, but is used at this position, or is Short if it ends
+// before the value does.
+//
+// Each method is named for its type and byte order. Values are packed with
+// no padding and need no alignment; signed ones are two's complement. The
+// bytes themselves are moved by the prelude's load_be, load_le, store_be and
+// store_le, which are the better choice for a field at a known offset but
+// trap when it is out of bounds. For byte strings see std/bytes, and for
+// variable-length integers std/varint.
+//
+// A value that does not fit is Short, and that call changes neither the
+// cursor nor the buffer. This holds for one value, not for a run of them:
+// when the third field of a record is Short, the first two are already read
+// or written. To take a record whole or not at all, save at before it and
+// restore it on Short; bytes already written stay in the buffer.
+module pack
+
+// Short reports a value that does not fit: it takes need bytes and only have
+// are left. For a Reader, have is 0 at or beyond the end of the input, and
+// more than 0 when the input stops inside a value.
+struct Short { need: usize; have: usize }
+
+// advance is the position after a value of need bytes at at, in a buffer of
+// size bytes. It subtracts rather than adds, so no position can overflow it;
+// one beyond the end has nothing left.
+func advance(at: usize, size: usize, need: usize) -> Result[usize, Short] {
+    have := 0usize
+    if at < size { have = size - at }
+    if have < need { return Err(Short { need: need, have: have }) }
+    return Ok(at + need)
+}
+
+// Reader is a position in a buffer being read. at is the offset of the next
+// byte. It may be read, to save a position, and set, to skip or go back; any
+// value is safe, and beyond the end every read is Short. A copy of a Reader is
+// a second, independent position.
+struct Reader { at: usize }
+
+impl Reader {
+    // new starts at the front of a buffer.
+    func new() -> Reader { return Reader { at: 0usize } }
+
+    // Each method below gives the value at the cursor and moves past it.
+
+    func u8(edit self, buf: view[]u8) -> Result[u8, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 1usize)?
+        return Ok(load_be[u8](buf, at))
+    }
+
+    func i8(edit self, buf: view[]u8) -> Result[i8, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 1usize)?
+        return Ok(load_be[i8](buf, at))
+    }
+
+    func u16_be(edit self, buf: view[]u8) -> Result[u16, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 2usize)?
+        return Ok(load_be[u16](buf, at))
+    }
+
+    func u16_le(edit self, buf: view[]u8) -> Result[u16, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 2usize)?
+        return Ok(load_le[u16](buf, at))
+    }
+
+    func i16_be(edit self, buf: view[]u8) -> Result[i16, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 2usize)?
+        return Ok(load_be[i16](buf, at))
+    }
+
+    func i16_le(edit self, buf: view[]u8) -> Result[i16, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 2usize)?
+        return Ok(load_le[i16](buf, at))
+    }
+
+    func u32_be(edit self, buf: view[]u8) -> Result[u32, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 4usize)?
+        return Ok(load_be[u32](buf, at))
+    }
+
+    func u32_le(edit self, buf: view[]u8) -> Result[u32, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 4usize)?
+        return Ok(load_le[u32](buf, at))
+    }
+
+    func i32_be(edit self, buf: view[]u8) -> Result[i32, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 4usize)?
+        return Ok(load_be[i32](buf, at))
+    }
+
+    func i32_le(edit self, buf: view[]u8) -> Result[i32, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 4usize)?
+        return Ok(load_le[i32](buf, at))
+    }
+
+    func u64_be(edit self, buf: view[]u8) -> Result[u64, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 8usize)?
+        return Ok(load_be[u64](buf, at))
+    }
+
+    func u64_le(edit self, buf: view[]u8) -> Result[u64, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 8usize)?
+        return Ok(load_le[u64](buf, at))
+    }
+
+    func i64_be(edit self, buf: view[]u8) -> Result[i64, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 8usize)?
+        return Ok(load_be[i64](buf, at))
+    }
+
+    func i64_le(edit self, buf: view[]u8) -> Result[i64, Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 8usize)?
+        return Ok(load_le[i64](buf, at))
+    }
+}
+
+// Writer is a position in a buffer being written. at is the offset of the
+// next byte, and so, from new, the number of bytes written. It may be read
+// and set as a Reader's may; bytes skipped over keep what they held.
+struct Writer { at: usize }
+
+impl Writer {
+    // new starts at the front of a buffer.
+    func new() -> Writer { return Writer { at: 0usize } }
+
+    // Each method below stores v at the cursor and moves past it. No other
+    // byte of the buffer changes.
+
+    func u8(edit self, buf: edit[]u8, v: u8) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 1usize)?
+        store_be[u8](buf, at, v)
+        return Ok(())
+    }
+
+    func i8(edit self, buf: edit[]u8, v: i8) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 1usize)?
+        store_be[i8](buf, at, v)
+        return Ok(())
+    }
+
+    func u16_be(edit self, buf: edit[]u8, v: u16) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 2usize)?
+        store_be[u16](buf, at, v)
+        return Ok(())
+    }
+
+    func u16_le(edit self, buf: edit[]u8, v: u16) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 2usize)?
+        store_le[u16](buf, at, v)
+        return Ok(())
+    }
+
+    func i16_be(edit self, buf: edit[]u8, v: i16) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 2usize)?
+        store_be[i16](buf, at, v)
+        return Ok(())
+    }
+
+    func i16_le(edit self, buf: edit[]u8, v: i16) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 2usize)?
+        store_le[i16](buf, at, v)
+        return Ok(())
+    }
+
+    func u32_be(edit self, buf: edit[]u8, v: u32) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 4usize)?
+        store_be[u32](buf, at, v)
+        return Ok(())
+    }
+
+    func u32_le(edit self, buf: edit[]u8, v: u32) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 4usize)?
+        store_le[u32](buf, at, v)
+        return Ok(())
+    }
+
+    func i32_be(edit self, buf: edit[]u8, v: i32) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 4usize)?
+        store_be[i32](buf, at, v)
+        return Ok(())
+    }
+
+    func i32_le(edit self, buf: edit[]u8, v: i32) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 4usize)?
+        store_le[i32](buf, at, v)
+        return Ok(())
+    }
+
+    func u64_be(edit self, buf: edit[]u8, v: u64) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 8usize)?
+        store_be[u64](buf, at, v)
+        return Ok(())
+    }
+
+    func u64_le(edit self, buf: edit[]u8, v: u64) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 8usize)?
+        store_le[u64](buf, at, v)
+        return Ok(())
+    }
+
+    func i64_be(edit self, buf: edit[]u8, v: i64) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 8usize)?
+        store_be[i64](buf, at, v)
+        return Ok(())
+    }
+
+    func i64_le(edit self, buf: edit[]u8, v: i64) -> Result[(), Short] {
+        at := self.at
+        self.at = advance(at, len(buf), 8usize)?
+        store_le[i64](buf, at, v)
+        return Ok(())
+    }
+}

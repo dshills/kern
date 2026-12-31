@@ -64,7 +64,7 @@ impl Cursor {
     // None at the end of s. It traps if the cursor is beyond the end.
     func next(edit self, s: view[]u8) -> Result[Option[Scalar], Malformed] {
         lo := self.at
-        expect_msg(lo <= len(s), "the cursor is beyond the end of the text")
+        expect(lo <= len(s))
         if lo == len(s) { return Ok(None) }
         match str.utf8_decode(s, lo) {
             Some(r) => {
@@ -81,7 +81,7 @@ impl Cursor {
     // at most four before it. It traps if the cursor is beyond the end.
     func prev(edit self, s: view[]u8) -> Result[Option[Scalar], Malformed] {
         hi := self.at
-        expect_msg(hi <= len(s), "the cursor is beyond the end of the text")
+        expect(hi <= len(s))
         if hi == 0usize { return Ok(None) }
         // Back over continuation bytes (10xxxxxx) to where a scalar ending
         // at hi would have to start.

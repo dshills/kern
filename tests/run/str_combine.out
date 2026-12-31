@@ -1,0 +1,43 @@
+replace
+7 [1 two 1]
+9 [a<->b<->c]
+2 [ab]
+4 [abab]
+3 [xyz]
+absent, or longer than the input
+3 [abc]
+3 [abc]
+overlap
+2 [ba]
+2 [aa]
+3 [xba]
+the replacement is not searched
+4 [aaaa]
+empty input, needle, replacement
+0 []
+0 []
+3 [abc]
+0 []
+inline limit
+23 [abcdefghijklmnopqrstuvw]
+24 [abcdefghijklmnopqrstuvwx]
+6 [abcxyz]
+bytes
+5 [0F0F0]
+join
+0 []
+1 [a]
+7 [a, , bc]
+3 [abc]
+empty parts
+0 []
+2 [,,]
+0 []
+inline limit
+23 [abcdefghijk-lmnopqrstuv]
+24 [abcdefghijk--lmnopqrstuv]
+61 [abcdefghijk / lmnopqrstuv / a part that is itself on the heap]
+allocation failure
+out of memory
+out of memory
+57 [abcdefghijk-lmnopqrstuv-a part that is itself on the heap]

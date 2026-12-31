@@ -1,0 +1,197 @@
+// std/animation: safe, allocation-free f64 easing and interpolation for
+// web graphics and general animation.
+// Imported with `import "std/animation"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Finite input contract:
+//   All functions assume finite IEEE-754 `f64` inputs (neither NaN nor
+//   +/-Inf) whose intermediate sums, differences, and products do not
+//   overflow `f64`. No function allocates, traps, or uses `unsafe`.
+//
+//   - Unit-domain functions clamp finite `t <= 0.0` to `+0.0` (canonicalizing
+//     `-0.0` to `+0.0`) and finite `t >= 1.0` to `1.0`.
+//   - Non-finite inputs are outside the contract: NaN propagates through
+//     IEEE-754 arithmetic rather than being coerced to a finite endpoint.
+//   - `normalize(time, start, end)` handles forward (`start < end`), reversed
+//     (`start > end`), and degenerate (`start == end`) ranges without dividing
+//     by zero; for `start == end`, finite `time < start` yields `0.0` and
+//     finite `time >= start` yields `1.0`.
+module animation
+import "std/math"
+
+// clamp_unit clamps `t` into the closed unit interval `[0.0, 1.0]`.
+// Finite values `<= 0.0` (including `-0.0`) return `+0.0`; finite values
+// `>= 1.0` return `1.0`. NaN propagates unchanged.
+func clamp_unit(t: f64) -> f64 {
+    if t <= 0.0f64 { return 0.0f64 }
+    if t >= 1.0f64 { return 1.0f64 }
+    return t
+}
+
+// normalize maps `time` across `[start, end]` into normalized clamped time
+// in `[0.0, 1.0]`.
+//
+// Supports forward ranges (`start < end`), reversed ranges (`start > end`),
+// and zero-length ranges (`start == end`, returning `0.0` when `time < start`
+// and `1.0` when `time >= start`) without dividing by zero.
+// Assumes finite inputs whose difference `end - start` does not overflow `f64`.
+func normalize(time: f64, start: f64, end: f64) -> f64 {
+    if start < end {
+        if time <= start { return 0.0f64 }
+        if time >= end { return 1.0f64 }
+        return clamp_unit((time - start) / (end - start))
+    }
+    if start > end {
+        if time >= start { return 0.0f64 }
+        if time <= end { return 1.0f64 }
+        return clamp_unit((time - start) / (end - start))
+    }
+    if start == end {
+        if time < start { return 0.0f64 }
+        if time >= start { return 1.0f64 }
+    }
+    return time - start - end
+}
+
+// lerp performs unclamped linear interpolation between `a` (at `t == 0.0`)
+// and `b` (at `t == 1.0`).
+//
+// Leaving `t` unclamped lets overshoot curves (such as `cubic_bezier` or
+// `catmull_rom`) drive `lerp` directly without clipping; use `lerp_clamped`
+// when `t` should stay within `[0.0, 1.0]`. Returns exact `a` at `t == 0.0`,
+// exact `b` at `t == 1.0`, and exact `a` whenever `a == b` for finite `t`.
+func lerp(a: f64, b: f64, t: f64) -> f64 {
+    return math.lerp(a, b, t)
+}
+
+// lerp_clamped performs linear interpolation between `a` and `b` with `t`
+// clamped to `[0.0, 1.0]`.
+func lerp_clamped(a: f64, b: f64, t: f64) -> f64 {
+    return lerp(a, b, clamp_unit(t))
+}
+
+// linear is the identity easing curve on normalized clamped time `[0.0, 1.0]`.
+func linear(t: f64) -> f64 {
+    return clamp_unit(t)
+}
+
+// ease_in_quad accelerates from zero velocity: `u^2` on clamped `u in [0, 1]`.
+func ease_in_quad(t: f64) -> f64 {
+    u := clamp_unit(t)
+    return u * u
+}
+
+// ease_out_quad decelerates to zero velocity: `1 - (1 - u)^2` on clamped
+// `u in [0, 1]`. Exact dual of `ease_in_quad`: `ease_out_quad(u) == 1 - ease_in_quad(1 - u)`.
+func ease_out_quad(t: f64) -> f64 {
+    u := clamp_unit(t)
+    inv := 1.0f64 - u
+    return 1.0f64 - inv * inv
+}
+
+// ease_in_out_quad accelerates quadratically to `0.5` then decelerates
+// symmetrically to `1.0` on clamped `u in [0, 1]`.
+func ease_in_out_quad(t: f64) -> f64 {
+    u := clamp_unit(t)
+    if u < 0.5f64 { return 2.0f64 * u * u }
+    inv := 1.0f64 - u
+    return 1.0f64 - 2.0f64 * inv * inv
+}
+
+// ease_in_cubic accelerates from zero velocity: `u^3` on clamped `u in [0, 1]`.
+func ease_in_cubic(t: f64) -> f64 {
+    u := clamp_unit(t)
+    return u * u * u
+}
+
+// ease_out_cubic decelerates to zero velocity: `1 - (1 - u)^3` on clamped
+// `u in [0, 1]`. Exact dual of `ease_in_cubic`: `ease_out_cubic(u) == 1 - ease_in_cubic(1 - u)`.
+func ease_out_cubic(t: f64) -> f64 {
+    u := clamp_unit(t)
+    inv := 1.0f64 - u
+    return 1.0f64 - inv * inv * inv
+}
+
+// ease_in_out_cubic accelerates cubically to `0.5` then decelerates
+// symmetrically to `1.0` on clamped `u in [0, 1]`.
+func ease_in_out_cubic(t: f64) -> f64 {
+    u := clamp_unit(t)
+    if u < 0.5f64 { return 4.0f64 * u * u * u }
+    inv := 1.0f64 - u
+    return 1.0f64 - 4.0f64 * inv * inv * inv
+}
+
+// smoothstep evaluates the cubic Hermite S-curve `u^2 * (3 - 2u)` on
+// normalized clamped time `u in [0, 1]`, with zero first derivative at both
+// endpoints. Evaluated symmetrically around `0.5` so outputs remain within
+// `[0.0, 1.0]` with exact `0.0`, `0.5`, and `1.0`.
+func smoothstep(t: f64) -> f64 {
+    u := clamp_unit(t)
+    if u <= 0.5f64 { return u * u * (3.0f64 - 2.0f64 * u) }
+    inv := 1.0f64 - u
+    return 1.0f64 - inv * inv * (3.0f64 - 2.0f64 * inv)
+}
+
+// smootherstep evaluates Ken Perlin's quintic S-curve
+// `u^3 * (u * (6u - 15) + 10)` on normalized clamped time `u in [0, 1]`,
+// with zero first and second derivatives at both endpoints. Evaluated
+// symmetrically around `0.5` so outputs remain strictly within `[0.0, 1.0]`
+// without the near-1.0 overshoot of unmirrored Horner evaluation.
+func smootherstep(t: f64) -> f64 {
+    u := clamp_unit(t)
+    if u <= 0.5f64 { return u * u * u * (u * (u * 6.0f64 - 15.0f64) + 10.0f64) }
+    inv := 1.0f64 - u
+    return 1.0f64 - inv * inv * inv * (inv * (inv * 6.0f64 - 15.0f64) + 10.0f64)
+}
+
+// smoothstep_range normalizes `x` across `[edge0, edge1]` and applies `smoothstep`.
+func smoothstep_range(edge0: f64, edge1: f64, x: f64) -> f64 {
+    return smoothstep(normalize(x, edge0, edge1))
+}
+
+// smootherstep_range normalizes `x` across `[edge0, edge1]` and applies `smootherstep`.
+func smootherstep_range(edge0: f64, edge1: f64, x: f64) -> f64 {
+    return smootherstep(normalize(x, edge0, edge1))
+}
+
+// cubic_bezier evaluates the scalar cubic Bezier curve defined by the four
+// scalar control values `(p0, p1, p2, p3)` at normalized clamped time
+// `u in [0, 1]` using de Casteljau's algorithm:
+//   B(u) = (1-u)^3*p0 + 3*(1-u)^2*u*p1 + 3*(1-u)*u^2*p2 + u^3*p3.
+//
+// Returns exact `p0` for `t <= 0.0`, exact `p3` for `t >= 1.0`, and exact
+// `p0` whenever all four control values are equal. The result always lies
+// within `[min(p0..p3), max(p0..p3)]` (convex hull property) and satisfies
+// reversal symmetry up to rounding: `cubic_bezier(p0, p1, p2, p3, u) == cubic_bezier(p3, p2, p1, p0, 1 - u)`.
+func cubic_bezier(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    u := clamp_unit(t)
+    if u == 0.0f64 { return p0 }
+    if u == 1.0f64 { return p3 }
+    if p0 == p1 && p1 == p2 && p2 == p3 && u == u { return p0 }
+    a0 := lerp(p0, p1, u)
+    a1 := lerp(p1, p2, u)
+    a2 := lerp(p2, p3, u)
+    return lerp(lerp(a0, a1, u), lerp(a1, a2, u), u)
+}
+
+// catmull_rom evaluates the uniform scalar Catmull-Rom spline (tension 0.5)
+// over four scalar control values `(p0, p1, p2, p3)` at normalized clamped
+// time `u in [0, 1]`.
+//
+// The segment interpolates from `p1` (at `t <= 0.0`) to `p2` (at `t >= 1.0`),
+// using `p0` and `p3` to define the endpoint tangents `0.5 * (p2 - p0)` and
+// `0.5 * (p3 - p1)`. Returns exact `p1` at `t <= 0.0`, exact `p2` at
+// `t >= 1.0`, and exact `p1` when all four control values are equal.
+// Reproduces constant, linear, and quadratic polynomials and satisfies
+// reversal symmetry `catmull_rom(p0, p1, p2, p3, u) == catmull_rom(p3, p2, p1, p0, 1 - u)`.
+func catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    u := clamp_unit(t)
+    if u == 0.0f64 { return p1 }
+    if u == 1.0f64 { return p2 }
+    if p0 == p1 && p1 == p2 && p2 == p3 && u == u { return p1 }
+    a0 := 2.0f64 * p1
+    a1 := p2 - p0
+    a2 := 2.0f64 * p0 - 5.0f64 * p1 + 4.0f64 * p2 - p3
+    a3 := 3.0f64 * (p1 - p2) + p3 - p0
+    return 0.5f64 * (a0 + u * (a1 + u * (a2 + u * a3)))
+}

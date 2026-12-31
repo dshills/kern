@@ -1,0 +1,498 @@
+//! phase: 6
+//! expect: output bits_stream
+// std/bits: safe, allocation-free MSB-first bit stream reader and writer
+// across byte boundaries, width 0..=64 (including aligned and unaligned 64-bit
+// spans across 9 bytes), non-zero bit offsets, surrounding-bit preservation,
+// short buffers and invalid widths without partial write or cursor advance,
+// overflow-safe offset checks near usize max, and an exhaustive bit-by-bit
+// reference oracle over offsets 0..=15 and widths 0..=64.
+module t
+import "std/bits"
+
+func hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { return 48u8 + v }
+    return 87u8 + v
+}
+
+func print_hex_bytes(xs: view[]u8) {
+    var pair: [2]u8 = zero()
+    var i: usize = 0usize
+    while i < len(xs) {
+        b := xs[i]
+        pair[0usize] = hex_nibble(b >> 4u32)
+        pair[1usize] = hex_nibble(b & 15u8)
+        print_str(pair[0usize:2usize])
+        i = i + 1usize
+    }
+}
+
+func print_hex_u64(v: u64) {
+    var hex_buf: [16]u8 = zero()
+    var i: usize = 0usize
+    while i < 16usize {
+        shift := truncate[u32]((15usize - i) * 4usize)
+        hex_buf[i] = hex_nibble(truncate[u8]((v >> shift) & 15u64))
+        i = i + 1usize
+    }
+    print_str(hex_buf[0usize:16usize])
+}
+
+func print_err(e: bits.Error) {
+    match e {
+        InvalidWidth => print_str("invalid_width")
+        ShortBuffer => print_str("short_buffer")
+    }
+}
+
+func show_read(label: view[]u8, r: Result[u64, bits.Error], off: usize) {
+    print_str(label)
+    print_str(" ")
+    match r {
+        Ok(v) => {
+            print_str("ok 0x")
+            print_hex_u64(v)
+        }
+        Err(e) => {
+            print_str("err ")
+            print_err(e)
+        }
+    }
+    print_str(" off=")
+    print_u64(u64(off))
+    println()
+}
+
+func show_unit(label: view[]u8, r: Result[(), bits.Error], off: usize) {
+    print_str(label)
+    print_str(" ")
+    match r {
+        Ok(u) => print_str("ok")
+        Err(e) => {
+            print_str("err ")
+            print_err(e)
+        }
+    }
+    print_str(" off=")
+    print_u64(u64(off))
+    println()
+}
+
+func bytes_eq(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    var i: usize = 0usize
+    while i < len(a) {
+        if a[i] != b[i] { return false }
+        i = i + 1usize
+    }
+    return true
+}
+
+func fill_pattern(buf: edit[]u8, start: u8) {
+    var i: usize = 0usize
+    while i < len(buf) {
+        buf[i] = wrapping_add(start, truncate[u8](wrapping_mul(i, 37usize)))
+        i = i + 1usize
+    }
+}
+
+func copy_bytes(dst: edit[]u8, src: view[]u8) {
+    var i: usize = 0usize
+    while i < len(src) {
+        dst[i] = src[i]
+        i = i + 1usize
+    }
+}
+
+// Reference bit-by-bit MSB-first read and write for exhaustive verification.
+func ref_read(buf: view[]u8, bit_offset: usize, width: u32) -> u64 {
+    var acc: u64 = 0u64
+    var k: u32 = 0u32
+    while k < width {
+        pos := bit_offset + usize(k)
+        byte_idx := pos >> 3u32
+        bit_shift := 7u32 - truncate[u32](pos & 7usize)
+        bit := u64((buf[byte_idx] >> bit_shift) & 1u8)
+        acc = wrapping_shl(acc, 1u32) | bit
+        k = k + 1u32
+    }
+    return acc
+}
+
+func ref_write(buf: edit[]u8, bit_offset: usize, width: u32, value: u64) {
+    var k: u32 = 0u32
+    while k < width {
+        pos := bit_offset + usize(k)
+        byte_idx := pos >> 3u32
+        bit_shift := 7u32 - truncate[u32](pos & 7usize)
+        bit := truncate[u8]((value >> (width - 1u32 - k)) & 1u64)
+        mask := wrapping_shl(1u8, bit_shift)
+        if bit != 0u8 {
+            buf[byte_idx] = buf[byte_idx] | mask
+        } else {
+            buf[byte_idx] = buf[byte_idx] & (mask ^ 255u8)
+        }
+        k = k + 1u32
+    }
+}
+
+func check_exhaustive_oracle() {
+    var got_buf: [12]u8 = zero()
+    var ref_buf: [12]u8 = zero()
+    var bad: u64 = 0u64
+
+    // Three buffer fills (all 0s, all 1s, alternating) catch any failure to
+    // clear 1s, set 1s, or preserve surrounding bits on both sides.
+    fills := [0u8, 255u8, 170u8]
+    // Values including full 64-bit patterns whose high bits must be ignored
+    // whenever width < 64.
+    vals := [
+        0u64,
+        18446744073709551615u64,
+        12297829382473034410u64, // 0xaaaaaaaaaaaaaaaa
+        6148914691236517205u64,  // 0x5555555555555555
+        81985529216486895u64,    // 0x0123456789abcdef
+        18364758544493064720u64  // 0xfedcba9876543210
+    ]
+
+    var fi: usize = 0usize
+    while fi < 3usize {
+        fill := fills[fi]
+        var off: usize = 0usize
+        while off < 16usize {
+            var w: u32 = 0u32
+            while w <= 64u32 {
+                val := vals[(off + usize(w) + fi) % 6usize]
+                var i: usize = 0usize
+                while i < 12usize {
+                    got_buf[i] = fill
+                    ref_buf[i] = fill
+                    i = i + 1usize
+                }
+                ref_write(ref_buf[0usize:12usize], off, w, val)
+                writer := bits.Writer.at(off)
+                match writer.write(got_buf[0usize:12usize], w, val) {
+                    Ok(u) => {
+                        if writer.offset() != off + usize(w) { bad = bad + 1u64 }
+                        if !bytes_eq(got_buf[0usize:12usize], ref_buf[0usize:12usize]) { bad = bad + 1u64 }
+                    }
+                    Err(e) => { bad = bad + 1u64 }
+                }
+                reader := bits.Reader.at(off)
+                want := ref_read(ref_buf[0usize:12usize], off, w)
+                match reader.peek(got_buf[0usize:12usize], w) {
+                    Ok(p) => {
+                        if p != want || reader.offset() != off { bad = bad + 1u64 }
+                    }
+                    Err(e) => { bad = bad + 1u64 }
+                }
+                match reader.read(got_buf[0usize:12usize], w) {
+                    Ok(v) => {
+                        if v != want || reader.offset() != off + usize(w) { bad = bad + 1u64 }
+                    }
+                    Err(e) => { bad = bad + 1u64 }
+                }
+                if reader.remaining(got_buf[0usize:12usize]) != 96usize - (off + usize(w)) {
+                    bad = bad + 1u64
+                }
+                w = w + 1u32
+            }
+            off = off + 1usize
+        }
+        fi = fi + 1usize
+    }
+    print_str("oracle bad "); print_u64(bad); println()
+}
+
+func main() -> i32 {
+    // ---- 1. Crossing byte boundaries with mixed widths (0..64) ----
+    var cross_buf: [20]u8 = zero()
+    var i: usize = 0usize
+    while i < 20usize {
+        cross_buf[i] = 255u8
+        i = i + 1usize
+    }
+    w := bits.Writer.new()
+    // Pack: 0b1 (1), 0b010 (3), 0b11001 (5), 0b0010110 (7), 0b101010101 (9),
+    //       0x1abc (13), 0x15555 (17), 0x5a5a5a (23), 0x12345678 (31),
+    //       0u32-width-0, 0x1deadbeef (33)
+    // Total bits = 1+3+5+7+9+13+17+23+31+0+33 = 142 bits (17 bytes + 6 bits)
+    // High garbage bits on several writes verify masking to low `width` bits.
+    widths := [1u32, 3u32, 5u32, 7u32, 9u32, 13u32, 17u32, 23u32, 31u32, 0u32, 33u32]
+    raw_vals := [
+        255u64,                  // low 1 bit = 1
+        250u64,                  // low 3 bits = 010 (2)
+        25u64,                   // low 5 bits = 11001 (25)
+        22u64,                   // low 7 bits = 0010110 (22)
+        341u64,                  // low 9 bits = 101010101 (341)
+        6844u64,                 // low 13 bits = 0x1abc
+        87381u64,                // low 17 bits = 0x15555
+        5921370u64,              // low 23 bits = 0x5a5a5a
+        305419896u64,            // low 31 bits = 0x12345678
+        18446744073709551615u64, // width 0 -> ignored
+        8030895855u64            // low 33 bits = 0x1deadbeef
+    ]
+    want_vals := [
+        1u64, 2u64, 25u64, 22u64, 341u64, 6844u64, 87381u64,
+        5921370u64, 305419896u64, 0u64, 8030895855u64
+    ]
+
+    var cross_ok: bool = true
+    i = 0usize
+    while i < 11usize {
+        match w.write(cross_buf[0usize:20usize], widths[i], raw_vals[i]) {
+            Ok(u) => {}
+            Err(e) => cross_ok = false
+        }
+        i = i + 1usize
+    }
+    print_str("cross write ok="); print_bool(cross_ok)
+    print_str(" off="); print_u64(u64(w.offset()))
+    print_str(" byte_off="); print_u64(u64(w.byte_offset()))
+    print_str(" bit="); print_u64(u64(w.bit_in_byte()))
+    print_str(" aligned="); print_bool(w.is_aligned())
+    print_str(" byte_len="); print_u64(u64(w.byte_len()))
+    print_str(" rem="); print_u64(u64(w.remaining(cross_buf[0usize:20usize])))
+    println()
+    // Byte 17 has 6 written bits and 2 preserved trailing 1-bits; bytes 18..19 untouched (0xff).
+    print_str("cross bytes="); print_hex_bytes(cross_buf[0usize:20usize]); println()
+
+    // Read back with peek + read
+    r := bits.Reader.new()
+    var cross_read_bad: u64 = 0u64
+    i = 0usize
+    while i < 11usize {
+        before := r.offset()
+        match r.peek(cross_buf[0usize:20usize], widths[i]) {
+            Ok(pv) => {
+                if pv != want_vals[i] || r.offset() != before { cross_read_bad = cross_read_bad + 1u64 }
+            }
+            Err(e) => cross_read_bad = cross_read_bad + 1u64
+        }
+        match r.read(cross_buf[0usize:20usize], widths[i]) {
+            Ok(rv) => {
+                if rv != want_vals[i] || r.offset() != before + usize(widths[i]) {
+                    cross_read_bad = cross_read_bad + 1u64
+                }
+            }
+            Err(e) => cross_read_bad = cross_read_bad + 1u64
+        }
+        i = i + 1usize
+    }
+    print_str("cross read bad="); print_u64(cross_read_bad)
+    print_str(" off="); print_u64(u64(r.offset()))
+    print_str(" tail2=");
+    match r.read(cross_buf[0usize:20usize], 2u32) {
+        Ok(v) => print_u64(v)
+        Err(e) => print_err(e)
+    }
+    println()
+
+    // ---- 2. Width 64: byte-aligned and unaligned across 9 bytes ----
+    v64_a := 81985529216486895u64     // 0x0123456789abcdef
+    v64_b := 18364758544493064720u64  // 0xfedcba9876543210
+    v64_max := 18446744073709551615u64
+
+    // Aligned 64-bit write/read on exact 8-byte buffer
+    var b8: [8]u8 = zero()
+    w64 := bits.Writer.new()
+    show_unit("w64 aligned write", w64.write(b8[0usize:8usize], 64u32, v64_a), w64.offset())
+    print_str("w64 aligned bytes="); print_hex_bytes(b8[0usize:8usize]); println()
+    r64 := bits.Reader.new()
+    show_read("r64 aligned read", r64.read(b8[0usize:8usize], 64u32), r64.offset())
+
+    // Unaligned 64-bit across every bit alignment 1..=7 on 9-byte buffer with 0xa5 sentinel
+    var b9: [9]u8 = zero()
+    var align_shift: usize = 1usize
+    while align_shift <= 7usize {
+        var j: usize = 0usize
+        while j < 9usize {
+            b9[j] = 165u8 // 0xa5 = 1010_0101
+            j = j + 1usize
+        }
+        wu := bits.Writer.at(align_shift)
+        res_w := wu.write(b9[0usize:9usize], 64u32, v64_a)
+        ru := bits.Reader.at(align_shift)
+        res_r := ru.read(b9[0usize:9usize], 64u32)
+        // Check leading `align_shift` bits of byte 0 and trailing `8 - align_shift` bits of byte 8
+        lead_ok := false
+        match bits.read_at(b9[0usize:9usize], 0usize, truncate[u32](align_shift)) {
+            Ok(lb) => {
+                want_lead := u64(165u8 >> (8u32 - truncate[u32](align_shift)))
+                lead_ok = lb == want_lead
+            }
+            Err(e) => {}
+        }
+        trail_w := 8u32 - truncate[u32](align_shift)
+        trail_ok := false
+        match bits.read_at(b9[0usize:9usize], align_shift + 64usize, trail_w) {
+            Ok(tb) => {
+                want_trail := u64(165u8 & (255u8 >> truncate[u32](align_shift)))
+                trail_ok = tb == want_trail
+            }
+            Err(e) => {}
+        }
+        print_str("u64 off="); print_u64(u64(align_shift))
+        print_str(" bytes="); print_hex_bytes(b9[0usize:9usize])
+        print_str(" lead="); print_bool(lead_ok)
+        print_str(" trail="); print_bool(trail_ok)
+        match res_w {
+            Ok(u) => print_str(" w=ok")
+            Err(e) => { print_str(" w="); print_err(e) }
+        }
+        match res_r {
+            Ok(v) => { print_str(" r=0x"); print_hex_u64(v) }
+            Err(e) => { print_str(" r="); print_err(e) }
+        }
+        println()
+        align_shift = align_shift + 1usize
+    }
+
+    // Back-to-back unaligned 64-bit stream: 3 bits + 64 bits + 64 bits + 64 bits + 5 bits = 200 bits (25 bytes)
+    var b25: [25]u8 = zero()
+    wb := bits.Writer.new()
+    var bb_ok: bool = true
+    match wb.write(b25[0usize:25usize], 3u32, 5u64) { Ok(u) => {}; Err(e) => bb_ok = false }
+    match wb.write(b25[0usize:25usize], 64u32, v64_a) { Ok(u) => {}; Err(e) => bb_ok = false }
+    match wb.write(b25[0usize:25usize], 64u32, v64_b) { Ok(u) => {}; Err(e) => bb_ok = false }
+    match wb.write(b25[0usize:25usize], 64u32, v64_max) { Ok(u) => {}; Err(e) => bb_ok = false }
+    match wb.write(b25[0usize:25usize], 5u32, 21u64) { Ok(u) => {}; Err(e) => bb_ok = false }
+    rb := bits.Reader.new()
+    var bb_match: bool = bb_ok && wb.offset() == 200usize
+    match rb.read(b25[0usize:25usize], 3u32) { Ok(v) => { if v != 5u64 { bb_match = false } }; Err(e) => bb_match = false }
+    match rb.read(b25[0usize:25usize], 64u32) { Ok(v) => { if v != v64_a { bb_match = false } }; Err(e) => bb_match = false }
+    match rb.read(b25[0usize:25usize], 64u32) { Ok(v) => { if v != v64_b { bb_match = false } }; Err(e) => bb_match = false }
+    match rb.read(b25[0usize:25usize], 64u32) { Ok(v) => { if v != v64_max { bb_match = false } }; Err(e) => bb_match = false }
+    match rb.read(b25[0usize:25usize], 5u32) { Ok(v) => { if v != 21u64 { bb_match = false } }; Err(e) => bb_match = false }
+    print_str("back2back u64 ok="); print_bool(bb_match && rb.offset() == 200usize && rb.remaining(b25[0usize:25usize]) == 0usize); println()
+
+    // ---- 3. Short buffer & invalid width: no partial write, no cursor advance ----
+    var sbuf: [8]u8 = zero()
+    var snap: [8]u8 = zero()
+    fill_pattern(sbuf[0usize:8usize], 42u8)
+    copy_bytes(snap[0usize:8usize], sbuf[0usize:8usize])
+
+    // Width > 64 on Reader and Writer
+    ws := bits.Writer.at(3usize)
+    rs := bits.Reader.at(3usize)
+    show_unit("write width 65", ws.write(sbuf[0usize:8usize], 65u32, 0u64), ws.offset())
+    show_unit("write width 1000", ws.write(sbuf[0usize:8usize], 1000u32, 0u64), ws.offset())
+    show_read("peek width 65", rs.peek(sbuf[0usize:8usize], 65u32), rs.offset())
+    show_read("read width 65", rs.read(sbuf[0usize:8usize], 65u32), rs.offset())
+    print_str("invalid width intact="); print_bool(bytes_eq(sbuf[0usize:8usize], snap[0usize:8usize])); println()
+
+    // Width 64 at offset 1 on 8-byte buffer (1 bit short -> must not touch any byte!)
+    ws.set_offset(1usize)
+    rs.set_offset(1usize)
+    show_unit("write 64 at 1 in 8B", ws.write(sbuf[0usize:8usize], 64u32, v64_max), ws.offset())
+    show_read("read 64 at 1 in 8B", rs.read(sbuf[0usize:8usize], 64u32), rs.offset())
+    print_str("short 64@1 intact="); print_bool(bytes_eq(sbuf[0usize:8usize], snap[0usize:8usize])); println()
+
+    // Multi-byte partial overlap failure: 5 bytes = 40 bits, at bit 3 (37 left), try 38 and 64
+    ws.set_offset(3usize)
+    rs.set_offset(3usize)
+    show_unit("write 38 at 3 in 5B", ws.write(sbuf[0usize:5usize], 38u32, v64_max), ws.offset())
+    show_read("read 38 at 3 in 5B", rs.read(sbuf[0usize:5usize], 38u32), rs.offset())
+    show_unit("skip 38 at 3 in 5B", ws.skip(sbuf[0usize:5usize], 38usize), ws.offset())
+    show_unit("rskip 38 at 3 in 5B", rs.skip(sbuf[0usize:5usize], 38usize), rs.offset())
+    print_str("short 38@3 intact="); print_bool(bytes_eq(sbuf[0usize:8usize], snap[0usize:8usize])); println()
+
+    // Empty buffer behavior
+    var empty_arr: [1]u8 = [99u8]
+    we := bits.Writer.new()
+    re := bits.Reader.new()
+    show_unit("empty write 0 at 0", we.write(empty_arr[0usize:0usize], 0u32, v64_max), we.offset())
+    show_read("empty read 0 at 0", re.read(empty_arr[0usize:0usize], 0u32), re.offset())
+    show_unit("empty write 1 at 0", we.write(empty_arr[0usize:0usize], 1u32, 1u64), we.offset())
+    show_read("empty read 1 at 0", re.read(empty_arr[0usize:0usize], 1u32), re.offset())
+    we.set_offset(1usize)
+    re.set_offset(1usize)
+    show_unit("empty write 0 at 1", we.write(empty_arr[0usize:0usize], 0u32, 0u64), we.offset())
+    show_read("empty read 0 at 1", re.read(empty_arr[0usize:0usize], 0u32), re.offset())
+    print_str("empty guard intact="); print_bool(empty_arr[0usize] == 99u8); println()
+
+    // Exact EOF vs past EOF
+    we.set_offset(64usize)
+    re.set_offset(64usize)
+    show_unit("eof write 0 at 64/8B", we.write(sbuf[0usize:8usize], 0u32, v64_max), we.offset())
+    show_read("eof read 0 at 64/8B", re.read(sbuf[0usize:8usize], 0u32), re.offset())
+    show_unit("eof write 1 at 64/8B", we.write(sbuf[0usize:8usize], 1u32, 1u64), we.offset())
+    show_read("eof read 1 at 64/8B", re.read(sbuf[0usize:8usize], 1u32), re.offset())
+    we.set_offset(65usize)
+    re.set_offset(65usize)
+    show_unit("past eof write 0 at 65/8B", we.write(sbuf[0usize:8usize], 0u32, 0u64), we.offset())
+    show_read("past eof read 0 at 65/8B", re.read(sbuf[0usize:8usize], 0u32), re.offset())
+    print_str("past eof rem="); print_u64(u64(re.remaining(sbuf[0usize:8usize])))
+    print_str(" intact="); print_bool(bytes_eq(sbuf[0usize:8usize], snap[0usize:8usize])); println()
+
+    // ---- 4. Non-zero offsets, bit-by-bit, skip, align_byte, align_zero ----
+    var obuf: [6]u8 = [255u8, 255u8, 255u8, 255u8, 255u8, 255u8]
+    wo := bits.Writer.at(5usize)
+    show_unit("offset write 11b at 5", wo.write(obuf[0usize:6usize], 11u32, 682u64), wo.offset()) // 0b010_1010_1010
+    show_unit("offset write_bit 0", wo.write_bit(obuf[0usize:6usize], false), wo.offset())
+    show_unit("offset write_bit 1", wo.write_bit(obuf[0usize:6usize], true), wo.offset())
+    show_unit("offset write_bit 0", wo.write_bit(obuf[0usize:6usize], false), wo.offset())
+    // Now at bit 19 (byte 2, bit 3): align_zero clears bits 19..24 and leaves bytes 3..5 intact (0xff)
+    show_unit("offset align_zero", wo.align_zero(obuf[0usize:6usize]), wo.offset())
+    // Calling align_zero again when already aligned is a no-op
+    show_unit("offset align_zero noop", wo.align_zero(obuf[0usize:6usize]), wo.offset())
+    // Skip 12 bits (leaves bytes 3..4 untouched as 0xff) and write 4 zero bits at bits 36..40
+    show_unit("offset skip 12", wo.skip(obuf[0usize:6usize], 12usize), wo.offset())
+    show_unit("offset write 4b zero", wo.write(obuf[0usize:6usize], 4u32, 0u64), wo.offset())
+    print_str("offset bytes="); print_hex_bytes(obuf[0usize:6usize]); println()
+
+    // Read back with Reader.at, read_bit, align_byte, skip
+    ro := bits.Reader.at(5usize)
+    show_read("offset read 11b", ro.read(obuf[0usize:6usize], 11u32), ro.offset())
+    print_str("offset bits=");
+    match ro.read_bit(obuf[0usize:6usize]) { Ok(b) => print_bool(b); Err(e) => print_err(e) }
+    print_str(",");
+    match ro.read_bit(obuf[0usize:6usize]) { Ok(b) => print_bool(b); Err(e) => print_err(e) }
+    print_str(",");
+    match ro.read_bit(obuf[0usize:6usize]) { Ok(b) => print_bool(b); Err(e) => print_err(e) }
+    println()
+    show_unit("offset align_byte", ro.align_byte(obuf[0usize:6usize]), ro.offset())
+    show_unit("offset align_byte noop", ro.align_byte(obuf[0usize:6usize]), ro.offset())
+    show_unit("offset rskip 12", ro.skip(obuf[0usize:6usize], 12usize), ro.offset())
+    show_read("offset read 4b", ro.read(obuf[0usize:6usize], 4u32), ro.offset())
+    show_read("offset read tail byte", ro.read(obuf[0usize:6usize], 8u32), ro.offset())
+
+    // align_byte / align_zero past EOF must fail without moving cursor
+    ro.set_offset(51usize)
+    wo.set_offset(51usize)
+    show_unit("past eof align_byte", ro.align_byte(obuf[0usize:6usize]), ro.offset())
+    show_unit("past eof align_zero", wo.align_zero(obuf[0usize:6usize]), wo.offset())
+
+    // ---- 5. Overflow protection near usize::MAX ----
+    max_usize := wrapping_sub(0usize, 1usize)
+    near_max := max_usize - 3usize
+    rmax := bits.Reader.at(near_max)
+    wmax := bits.Writer.at(near_max)
+    var ov_ok: bool = true
+    match rmax.read(sbuf[0usize:8usize], 4u32) { Ok(v) => ov_ok = false; Err(e) => match e { ShortBuffer => {}; InvalidWidth => ov_ok = false } }
+    if rmax.offset() != near_max { ov_ok = false }
+    match rmax.read(sbuf[0usize:8usize], 64u32) { Ok(v) => ov_ok = false; Err(e) => match e { ShortBuffer => {}; InvalidWidth => ov_ok = false } }
+    match wmax.write(sbuf[0usize:8usize], 4u32, 15u64) { Ok(u) => ov_ok = false; Err(e) => match e { ShortBuffer => {}; InvalidWidth => ov_ok = false } }
+    if wmax.offset() != near_max { ov_ok = false }
+    match wmax.align_zero(sbuf[0usize:8usize]) { Ok(u) => ov_ok = false; Err(e) => match e { ShortBuffer => {}; InvalidWidth => ov_ok = false } }
+    match rmax.skip(sbuf[0usize:8usize], 10usize) { Ok(u) => ov_ok = false; Err(e) => match e { ShortBuffer => {}; InvalidWidth => ov_ok = false } }
+    if rmax.remaining(sbuf[0usize:8usize]) != 0usize { ov_ok = false }
+    if !bytes_eq(sbuf[0usize:8usize], snap[0usize:8usize]) { ov_ok = false }
+
+    expected_max_bytes := max_usize / 8usize + 1usize
+    bl_ok := bits.byte_len(0usize) == 0usize &&
+             bits.byte_len(1usize) == 1usize &&
+             bits.byte_len(8usize) == 1usize &&
+             bits.byte_len(9usize) == 2usize &&
+             bits.byte_len(64usize) == 8usize &&
+             bits.byte_len(65usize) == 9usize &&
+             bits.byte_len(max_usize) == expected_max_bytes &&
+             bits.byte_len(max_usize - 6usize) == expected_max_bytes &&
+             bits.byte_len(max_usize - 7usize) == expected_max_bytes - 1usize
+    print_str("overflow safe="); print_bool(ov_ok)
+    print_str(" byte_len="); print_bool(bl_ok); println()
+
+    // ---- 6. Exhaustive bit-by-bit oracle (offsets 0..=15, widths 0..=64) ----
+    check_exhaustive_oracle()
+
+    return 0i32
+}

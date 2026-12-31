@@ -1,0 +1,393 @@
+//! phase: 6
+//! expect: output animation_curves
+// std/animation: Phase 6 verification of normalized clamped time, linear
+// interpolation, quadratic/cubic in/out/in-out easing, smoothstep and
+// smootherstep, scalar cubic Bezier, and uniform Catmull-Rom over 4 scalar
+// control values: endpoints, clamping, monotonicity, symmetry, and control
+// value identities.
+module t
+import "std/animation"
+import "std/str"
+
+func abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { return -x }
+    return x
+}
+
+func near(a: f64, b: f64, eps: f64) -> bool {
+    return abs_f64(a - b) <= eps
+}
+
+func show_f64(v: f64) {
+    s := str.String.new()
+    s.push_f64(v)
+    print_str(s.as_view())
+}
+
+func report(label: view[]u8, bad: u64) {
+    print_str(label)
+    print_str(" bad=")
+    print_u64(bad)
+    println()
+}
+
+func show_samples(label: view[]u8, f: func(f64) -> f64) {
+    print_str(label)
+    ts := [-0.5f64, 0.0f64, 0.25f64, 0.5f64, 0.75f64, 1.0f64, 1.5f64]
+    for t in ts {
+        print_str(" ")
+        show_f64(f(t))
+    }
+    println()
+}
+
+func check_easing_curve(label: view[]u8, f: func(f64) -> f64) {
+    var bad: u64 = 0u64
+
+    // Clamped endpoints and negative-zero canonicalization.
+    if f(-10.0f64) != 0.0f64 { bad = bad + 1u64 }
+    if f(-0.0f64) != 0.0f64 { bad = bad + 1u64 }
+    if f(0.0f64) != 0.0f64 { bad = bad + 1u64 }
+    if f(1.0f64) != 1.0f64 { bad = bad + 1u64 }
+    if f(10.0f64) != 1.0f64 { bad = bad + 1u64 }
+
+    // Strict interior ordering at quarter steps.
+    q1 := f(0.25f64)
+    q2 := f(0.5f64)
+    q3 := f(0.75f64)
+    if !(0.0f64 < q1 && q1 < q2 && q2 < q3 && q3 < 1.0f64) {
+        bad = bad + 1u64
+    }
+
+    // Monotonicity and unit range on 1025 dyadic samples k / 1024.
+    var prev: f64 = 0.0f64
+    for k in 0u64..1025u64 {
+        u := f64(k) / 1024.0f64
+        v := f(u)
+        if v < 0.0f64 || v > 1.0f64 { bad = bad + 1u64 }
+        if v < prev { bad = bad + 1u64 }
+        prev = v
+    }
+
+    // Monotonicity and unit range on 1001 decimal samples k / 1000.
+    prev = 0.0f64
+    for k in 0u64..1001u64 {
+        u := f64(k) / 1000.0f64
+        v := f(u)
+        if v < 0.0f64 || v > 1.0f64 { bad = bad + 1u64 }
+        if v < prev { bad = bad + 1u64 }
+        prev = v
+    }
+
+    report(label, bad)
+}
+
+func check_self_symmetry(label: view[]u8, f: func(f64) -> f64) {
+    var bad: u64 = 0u64
+    if f(0.5f64) != 0.5f64 { bad = bad + 1u64 }
+    for k in 0u64..1025u64 {
+        u := f64(k) / 1024.0f64
+        if f(u) + f(1.0f64 - u) != 1.0f64 { bad = bad + 1u64 }
+    }
+    report(label, bad)
+}
+
+func check_dual_symmetry(label: view[]u8, ease_in: func(f64) -> f64, ease_out: func(f64) -> f64) {
+    var bad: u64 = 0u64
+    for k in 0u64..1025u64 {
+        u := f64(k) / 1024.0f64
+        if ease_out(u) + ease_in(1.0f64 - u) != 1.0f64 { bad = bad + 1u64 }
+    }
+    report(label, bad)
+}
+
+func check_time_and_lerp() {
+    print_str("-- time and lerp\n")
+
+    // clamp_unit endpoints, interior, and -0.0 -> +0.0 canonicalization.
+    var bad_clamp: u64 = 0u64
+    if animation.clamp_unit(-100.0f64) != 0.0f64 { bad_clamp = bad_clamp + 1u64 }
+    neg_zero := animation.clamp_unit(-0.0f64)
+    if neg_zero != 0.0f64 || !(1.0f64 / neg_zero > 0.0f64) { bad_clamp = bad_clamp + 1u64 }
+    if animation.clamp_unit(0.0f64) != 0.0f64 { bad_clamp = bad_clamp + 1u64 }
+    if animation.clamp_unit(0.375f64) != 0.375f64 { bad_clamp = bad_clamp + 1u64 }
+    if animation.clamp_unit(1.0f64) != 1.0f64 { bad_clamp = bad_clamp + 1u64 }
+    if animation.clamp_unit(4.5f64) != 1.0f64 { bad_clamp = bad_clamp + 1u64 }
+    report("clamp_unit", bad_clamp)
+
+    // normalize: forward, reversed, and degenerate ranges.
+    var bad_norm: u64 = 0u64
+    if animation.normalize(0.0f64, 2.0f64, 10.0f64) != 0.0f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(2.0f64, 2.0f64, 10.0f64) != 0.0f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(4.0f64, 2.0f64, 10.0f64) != 0.25f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(6.0f64, 2.0f64, 10.0f64) != 0.5f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(10.0f64, 2.0f64, 10.0f64) != 1.0f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(25.0f64, 2.0f64, 10.0f64) != 1.0f64 { bad_norm = bad_norm + 1u64 }
+    // Reversed range [10.0, 2.0]
+    if animation.normalize(12.0f64, 10.0f64, 2.0f64) != 0.0f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(10.0f64, 10.0f64, 2.0f64) != 0.0f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(8.0f64, 10.0f64, 2.0f64) != 0.25f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(6.0f64, 10.0f64, 2.0f64) != 0.5f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(2.0f64, 10.0f64, 2.0f64) != 1.0f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(-3.0f64, 10.0f64, 2.0f64) != 1.0f64 { bad_norm = bad_norm + 1u64 }
+    // Degenerate zero-length range [3.0, 3.0]
+    if animation.normalize(2.9f64, 3.0f64, 3.0f64) != 0.0f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(3.0f64, 3.0f64, 3.0f64) != 1.0f64 { bad_norm = bad_norm + 1u64 }
+    if animation.normalize(3.1f64, 3.0f64, 3.0f64) != 1.0f64 { bad_norm = bad_norm + 1u64 }
+    report("normalize", bad_norm)
+
+    // lerp & lerp_clamped: exact endpoints, constants, overshoot, monotonicity, symmetry.
+    var bad_lerp: u64 = 0u64
+    if animation.lerp(0.1f64, 0.2f64, 0.0f64) != 0.1f64 { bad_lerp = bad_lerp + 1u64 }
+    if animation.lerp(0.1f64, 0.2f64, -0.0f64) != 0.1f64 { bad_lerp = bad_lerp + 1u64 }
+    if animation.lerp(0.1f64, 0.2f64, 1.0f64) != 0.2f64 { bad_lerp = bad_lerp + 1u64 }
+    if animation.lerp(0.0000000000000001f64, 1.0f64, 1.0f64) != 1.0f64 { bad_lerp = bad_lerp + 1u64 }
+    if animation.lerp(10.0f64, 20.0f64, -0.5f64) != 5.0f64 { bad_lerp = bad_lerp + 1u64 }
+    if animation.lerp(10.0f64, 20.0f64, 1.5f64) != 25.0f64 { bad_lerp = bad_lerp + 1u64 }
+    if animation.lerp_clamped(10.0f64, 20.0f64, -0.5f64) != 10.0f64 { bad_lerp = bad_lerp + 1u64 }
+    if animation.lerp_clamped(10.0f64, 20.0f64, 1.5f64) != 20.0f64 { bad_lerp = bad_lerp + 1u64 }
+    var prev_asc: f64 = -4.0f64
+    var prev_desc: f64 = 12.0f64
+    for k in 0u64..1025u64 {
+        u := f64(k) / 1024.0f64
+        if animation.lerp(0.3f64, 0.3f64, u) != 0.3f64 { bad_lerp = bad_lerp + 1u64 }
+        va := animation.lerp(-4.0f64, 12.0f64, u)
+        vd := animation.lerp(12.0f64, -4.0f64, u)
+        if va < prev_asc { bad_lerp = bad_lerp + 1u64 }
+        if vd > prev_desc { bad_lerp = bad_lerp + 1u64 }
+        if animation.lerp(-4.0f64, 12.0f64, u) != animation.lerp(12.0f64, -4.0f64, 1.0f64 - u) {
+            bad_lerp = bad_lerp + 1u64
+        }
+        prev_asc = va
+        prev_desc = vd
+    }
+    report("lerp", bad_lerp)
+}
+
+func check_easings() {
+    print_str("-- easing samples\n")
+    show_samples("linear", animation.linear)
+    show_samples("ease_in_quad", animation.ease_in_quad)
+    show_samples("ease_out_quad", animation.ease_out_quad)
+    show_samples("ease_in_out_quad", animation.ease_in_out_quad)
+    show_samples("ease_in_cubic", animation.ease_in_cubic)
+    show_samples("ease_out_cubic", animation.ease_out_cubic)
+    show_samples("ease_in_out_cubic", animation.ease_in_out_cubic)
+    show_samples("smoothstep", animation.smoothstep)
+    show_samples("smootherstep", animation.smootherstep)
+
+    print_str("-- easing monotonicity and endpoints\n")
+    check_easing_curve("linear", animation.linear)
+    check_easing_curve("ease_in_quad", animation.ease_in_quad)
+    check_easing_curve("ease_out_quad", animation.ease_out_quad)
+    check_easing_curve("ease_in_out_quad", animation.ease_in_out_quad)
+    check_easing_curve("ease_in_cubic", animation.ease_in_cubic)
+    check_easing_curve("ease_out_cubic", animation.ease_out_cubic)
+    check_easing_curve("ease_in_out_cubic", animation.ease_in_out_cubic)
+    check_easing_curve("smoothstep", animation.smoothstep)
+    check_easing_curve("smootherstep", animation.smootherstep)
+
+    print_str("-- easing symmetry and ordering\n")
+    check_self_symmetry("sym_linear", animation.linear)
+    check_self_symmetry("sym_ease_in_out_quad", animation.ease_in_out_quad)
+    check_self_symmetry("sym_ease_in_out_cubic", animation.ease_in_out_cubic)
+    check_self_symmetry("sym_smoothstep", animation.smoothstep)
+    check_self_symmetry("sym_smootherstep", animation.smootherstep)
+    check_dual_symmetry("dual_quad", animation.ease_in_quad, animation.ease_out_quad)
+    check_dual_symmetry("dual_cubic", animation.ease_in_cubic, animation.ease_out_cubic)
+
+    // Curvature ordering across [0, 1].
+    var bad_order: u64 = 0u64
+    for k in 0u64..1025u64 {
+        u := f64(k) / 1024.0f64
+        c_in := animation.ease_in_cubic(u)
+        q_in := animation.ease_in_quad(u)
+        lin := animation.linear(u)
+        q_out := animation.ease_out_quad(u)
+        c_out := animation.ease_out_cubic(u)
+        if !(c_in <= q_in && q_in <= lin && lin <= q_out && q_out <= c_out) {
+            bad_order = bad_order + 1u64
+        }
+        sm := animation.smoothstep(u)
+        smr := animation.smootherstep(u)
+        if u < 0.5f64 && smr > sm { bad_order = bad_order + 1u64 }
+        if u > 0.5f64 && smr < sm { bad_order = bad_order + 1u64 }
+    }
+    report("curve_ordering", bad_order)
+
+    // smoothstep_range and smootherstep_range on forward, reversed, and degenerate ranges.
+    var bad_range: u64 = 0u64
+    if animation.smoothstep_range(2.0f64, 6.0f64, 1.0f64) != 0.0f64 { bad_range = bad_range + 1u64 }
+    if animation.smoothstep_range(2.0f64, 6.0f64, 4.0f64) != 0.5f64 { bad_range = bad_range + 1u64 }
+    if animation.smoothstep_range(2.0f64, 6.0f64, 7.0f64) != 1.0f64 { bad_range = bad_range + 1u64 }
+    if animation.smoothstep_range(6.0f64, 2.0f64, 5.0f64) != animation.smoothstep(0.25f64) { bad_range = bad_range + 1u64 }
+    if animation.smoothstep_range(4.0f64, 4.0f64, 3.0f64) != 0.0f64 { bad_range = bad_range + 1u64 }
+    if animation.smoothstep_range(4.0f64, 4.0f64, 4.0f64) != 1.0f64 { bad_range = bad_range + 1u64 }
+    if animation.smootherstep_range(2.0f64, 6.0f64, 1.0f64) != 0.0f64 { bad_range = bad_range + 1u64 }
+    if animation.smootherstep_range(2.0f64, 6.0f64, 4.0f64) != 0.5f64 { bad_range = bad_range + 1u64 }
+    if animation.smootherstep_range(2.0f64, 6.0f64, 7.0f64) != 1.0f64 { bad_range = bad_range + 1u64 }
+    if animation.smootherstep_range(6.0f64, 2.0f64, 5.0f64) != animation.smootherstep(0.25f64) { bad_range = bad_range + 1u64 }
+    if animation.smootherstep_range(4.0f64, 4.0f64, 3.0f64) != 0.0f64 { bad_range = bad_range + 1u64 }
+    if animation.smootherstep_range(4.0f64, 4.0f64, 4.0f64) != 1.0f64 { bad_range = bad_range + 1u64 }
+    report("smooth_ranges", bad_range)
+}
+
+func check_cubic_bezier() {
+    print_str("-- cubic_bezier\n")
+
+    // Exact endpoints and clamping on general control values.
+    p0 := -2.0f64
+    p1 := 6.0f64
+    p2 := -4.0f64
+    p3 := 10.0f64
+    print_str("bezier_samples")
+    ts := [-0.5f64, 0.0f64, 0.25f64, 0.5f64, 0.75f64, 1.0f64, 1.5f64]
+    for t in ts {
+        print_str(" ")
+        show_f64(animation.cubic_bezier(p0, p1, p2, p3, t))
+    }
+    println()
+
+    var bad_ep: u64 = 0u64
+    if animation.cubic_bezier(p0, p1, p2, p3, -2.0f64) != p0 { bad_ep = bad_ep + 1u64 }
+    if animation.cubic_bezier(p0, p1, p2, p3, -0.0f64) != p0 { bad_ep = bad_ep + 1u64 }
+    if animation.cubic_bezier(p0, p1, p2, p3, 0.0f64) != p0 { bad_ep = bad_ep + 1u64 }
+    if animation.cubic_bezier(p0, p1, p2, p3, 1.0f64) != p3 { bad_ep = bad_ep + 1u64 }
+    if animation.cubic_bezier(p0, p1, p2, p3, 2.0f64) != p3 { bad_ep = bad_ep + 1u64 }
+    // Midpoint formula: (p0 + 3*p1 + 3*p2 + p3) / 8 = (-2 + 18 - 12 + 10) / 8 = 1.75
+    if animation.cubic_bezier(p0, p1, p2, p3, 0.5f64) != 1.75f64 { bad_ep = bad_ep + 1u64 }
+    report("bezier_endpoints", bad_ep)
+
+    // Constant control values, reduction identities, reversal symmetry, convex hull,
+    // and monotonic control sequence.
+    var bad_ident: u64 = 0u64
+    var bad_sym: u64 = 0u64
+    var bad_hull: u64 = 0u64
+    var bad_mono: u64 = 0u64
+    var prev_mono: f64 = -3.0f64
+    for k in 0u64..1025u64 {
+        u := f64(k) / 1024.0f64
+        if animation.cubic_bezier(0.3f64, 0.3f64, 0.3f64, 0.3f64, u) != 0.3f64 {
+            bad_ident = bad_ident + 1u64
+        }
+        // Equally spaced control values reduce to lerp(10, 40, u).
+        if !near(animation.cubic_bezier(10.0f64, 20.0f64, 30.0f64, 40.0f64, u), animation.lerp(10.0f64, 40.0f64, u), 0.000000000001f64) {
+            bad_ident = bad_ident + 1u64
+        }
+        // (0, 0, 0, 1) == ease_in_cubic, (0, 1, 1, 1) == ease_out_cubic, (0, 0, 1, 1) == smoothstep.
+        if !near(animation.cubic_bezier(0.0f64, 0.0f64, 0.0f64, 1.0f64, u), animation.ease_in_cubic(u), 0.00000000000001f64) {
+            bad_ident = bad_ident + 1u64
+        }
+        if !near(animation.cubic_bezier(0.0f64, 1.0f64, 1.0f64, 1.0f64, u), animation.ease_out_cubic(u), 0.00000000000001f64) {
+            bad_ident = bad_ident + 1u64
+        }
+        if !near(animation.cubic_bezier(0.0f64, 0.0f64, 1.0f64, 1.0f64, u), animation.smoothstep(u), 0.00000000000001f64) {
+            bad_ident = bad_ident + 1u64
+        }
+        // Reversal symmetry: B(p0, p1, p2, p3, u) == B(p3, p2, p1, p0, 1 - u).
+        fwd := animation.cubic_bezier(p0, p1, p2, p3, u)
+        rev := animation.cubic_bezier(p3, p2, p1, p0, 1.0f64 - u)
+        if !near(fwd, rev, 0.000000000001f64) { bad_sym = bad_sym + 1u64 }
+        // Convex hull: value always inside [min(p), max(p)] = [-4.0, 10.0].
+        if fwd < -4.0f64 || fwd > 10.0f64 { bad_hull = bad_hull + 1u64 }
+        // Monotonic control points (-3, 0, 1, 9) produce monotonic curve.
+        vm := animation.cubic_bezier(-3.0f64, 0.0f64, 1.0f64, 9.0f64, u)
+        if vm < prev_mono { bad_mono = bad_mono + 1u64 }
+        prev_mono = vm
+    }
+    // Overshoot curve driving unclamped lerp: B(0, 2, 1, 1, 0.5) = 1.25 -> lerp(10, 20, 1.25) = 22.5.
+    overshoot := animation.cubic_bezier(0.0f64, 2.0f64, 1.0f64, 1.0f64, 0.5f64)
+    if overshoot != 1.25f64 || animation.lerp(10.0f64, 20.0f64, overshoot) != 22.5f64 {
+        bad_ident = bad_ident + 1u64
+    }
+    report("bezier_identities", bad_ident)
+    report("bezier_symmetry", bad_sym)
+    report("bezier_hull", bad_hull)
+    report("bezier_monotonic_controls", bad_mono)
+}
+
+func check_catmull_rom() {
+    print_str("-- catmull_rom\n")
+
+    // Segment interpolates from p1 to p2, shaped by p0 and p3.
+    p0 := 0.0f64
+    p1 := 2.0f64
+    p2 := 6.0f64
+    p3 := 4.0f64
+    print_str("catmull_samples")
+    ts := [-0.5f64, 0.0f64, 0.25f64, 0.5f64, 0.75f64, 1.0f64, 1.5f64]
+    for t in ts {
+        print_str(" ")
+        show_f64(animation.catmull_rom(p0, p1, p2, p3, t))
+    }
+    println()
+
+    var bad_ep: u64 = 0u64
+    if animation.catmull_rom(p0, p1, p2, p3, -2.0f64) != p1 { bad_ep = bad_ep + 1u64 }
+    if animation.catmull_rom(p0, p1, p2, p3, -0.0f64) != p1 { bad_ep = bad_ep + 1u64 }
+    if animation.catmull_rom(p0, p1, p2, p3, 0.0f64) != p1 { bad_ep = bad_ep + 1u64 }
+    if animation.catmull_rom(p0, p1, p2, p3, 1.0f64) != p2 { bad_ep = bad_ep + 1u64 }
+    if animation.catmull_rom(p0, p1, p2, p3, 2.0f64) != p2 { bad_ep = bad_ep + 1u64 }
+    // Changing outer control values must not shift endpoints.
+    if animation.catmull_rom(-99.0f64, p1, p2, 123.0f64, 0.0f64) != p1 { bad_ep = bad_ep + 1u64 }
+    if animation.catmull_rom(-99.0f64, p1, p2, 123.0f64, 1.0f64) != p2 { bad_ep = bad_ep + 1u64 }
+    // Midpoint formula: (-p0 + 9*p1 + 9*p2 - p3) / 16 = (0 + 18 + 54 - 4) / 16 = 68 / 16 = 4.25
+    if animation.catmull_rom(p0, p1, p2, p3, 0.5f64) != 4.25f64 { bad_ep = bad_ep + 1u64 }
+    // Outer control-point influence on equal endpoints:
+    // (0, 1, 1, 0) -> (0 + 9 + 9 - 0) / 16 = 1.125; (2, 1, 1, 2) -> (-2 + 9 + 9 - 2) / 16 = 0.875.
+    if animation.catmull_rom(0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.5f64) != 1.125f64 { bad_ep = bad_ep + 1u64 }
+    if animation.catmull_rom(2.0f64, 1.0f64, 1.0f64, 2.0f64, 0.5f64) != 0.875f64 { bad_ep = bad_ep + 1u64 }
+    report("catmull_endpoints_and_controls", bad_ep)
+
+    // Constant, linear, and quadratic polynomial reproduction + reversal symmetry.
+    var bad_poly: u64 = 0u64
+    var bad_sym: u64 = 0u64
+    for k in 0u64..1025u64 {
+        u := f64(k) / 1024.0f64
+        if animation.catmull_rom(0.3f64, 0.3f64, 0.3f64, 0.3f64, u) != 0.3f64 {
+            bad_poly = bad_poly + 1u64
+        }
+        // Linear reproduction: (0, 10, 20, 30) -> lerp(10, 20, u).
+        if !near(animation.catmull_rom(0.0f64, 10.0f64, 20.0f64, 30.0f64, u), animation.lerp(10.0f64, 20.0f64, u), 0.000000000001f64) {
+            bad_poly = bad_poly + 1u64
+        }
+        // Quadratic reproduction: (0, 1, 4, 9) -> (1 + u)^2.
+        expected_q := (1.0f64 + u) * (1.0f64 + u)
+        if !near(animation.catmull_rom(0.0f64, 1.0f64, 4.0f64, 9.0f64, u), expected_q, 0.000000000001f64) {
+            bad_poly = bad_poly + 1u64
+        }
+        // Reversal symmetry: CR(p0, p1, p2, p3, u) == CR(p3, p2, p1, p0, 1 - u).
+        fwd := animation.catmull_rom(p0, p1, p2, p3, u)
+        rev := animation.catmull_rom(p3, p2, p1, p0, 1.0f64 - u)
+        if !near(fwd, rev, 0.000000000001f64) { bad_sym = bad_sym + 1u64 }
+    }
+    report("catmull_polynomials", bad_poly)
+    report("catmull_symmetry", bad_sym)
+
+    // C1 continuity across adjacent segments (k0, k1, k2, k3) and (k1, k2, k3, k4).
+    // Join at k2 has analytical tangent 0.5 * (k3 - k1) = 0.5 * (-2 - 3) = -2.5.
+    var bad_c1: u64 = 0u64
+    k0 := -1.0f64
+    k1 := 3.0f64
+    k2 := 5.0f64
+    k3 := -2.0f64
+    k4 := 7.0f64
+    if animation.catmull_rom(k0, k1, k2, k3, 1.0f64) != animation.catmull_rom(k1, k2, k3, k4, 0.0f64) {
+        bad_c1 = bad_c1 + 1u64
+    }
+    h := 0.000001f64
+    left_slope := (animation.catmull_rom(k0, k1, k2, k3, 1.0f64) - animation.catmull_rom(k0, k1, k2, k3, 1.0f64 - h)) / h
+    right_slope := (animation.catmull_rom(k1, k2, k3, k4, h) - animation.catmull_rom(k1, k2, k3, k4, 0.0f64)) / h
+    want_slope := 0.5f64 * (k3 - k1)
+    if !near(left_slope, want_slope, 0.0001f64) || !near(right_slope, want_slope, 0.0001f64) {
+        bad_c1 = bad_c1 + 1u64
+    }
+    report("catmull_c1_join", bad_c1)
+}
+
+func main() {
+    check_time_and_lerp()
+    check_easings()
+    check_cubic_bezier()
+    check_catmull_rom()
+}

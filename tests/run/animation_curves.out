@@ -1,0 +1,47 @@
+-- time and lerp
+clamp_unit bad=0
+normalize bad=0
+lerp bad=0
+-- easing samples
+linear 0 0 0.25 0.5 0.75 1 1
+ease_in_quad 0 0 0.0625 0.25 0.5625 1 1
+ease_out_quad 0 0 0.4375 0.75 0.9375 1 1
+ease_in_out_quad 0 0 0.125 0.5 0.875 1 1
+ease_in_cubic 0 0 0.015625 0.125 0.421875 1 1
+ease_out_cubic 0 0 0.578125 0.875 0.984375 1 1
+ease_in_out_cubic 0 0 0.0625 0.5 0.9375 1 1
+smoothstep 0 0 0.15625 0.5 0.84375 1 1
+smootherstep 0 0 0.103515625 0.5 0.896484375 1 1
+-- easing monotonicity and endpoints
+linear bad=0
+ease_in_quad bad=0
+ease_out_quad bad=0
+ease_in_out_quad bad=0
+ease_in_cubic bad=0
+ease_out_cubic bad=0
+ease_in_out_cubic bad=0
+smoothstep bad=0
+smootherstep bad=0
+-- easing symmetry and ordering
+sym_linear bad=0
+sym_ease_in_out_quad bad=0
+sym_ease_in_out_cubic bad=0
+sym_smoothstep bad=0
+sym_smootherstep bad=0
+dual_quad bad=0
+dual_cubic bad=0
+curve_ordering bad=0
+smooth_ranges bad=0
+-- cubic_bezier
+bezier_samples -2 -2 1.28125 1.75 3.34375 10 10
+bezier_endpoints bad=0
+bezier_identities bad=0
+bezier_symmetry bad=0
+bezier_hull bad=0
+bezier_monotonic_controls bad=0
+-- catmull_rom
+catmull_samples 2 2 3 4.25 5.375 6 6
+catmull_endpoints_and_controls bad=0
+catmull_polynomials bad=0
+catmull_symmetry bad=0
+catmull_c1_join bad=0

@@ -1,0 +1,8 @@
+58 bytes 01fe01020201fffefeff0102030404030201fffffffefeffffff01020304050607080807060504030201fffffffffffffffefeffffffffffffff
+then: short need 1 have 0
+807f8000ff7f80000000ffffff7f8000000000000000ffffffffffffff7f
+5 bytes 0700000102aa
+short need 4 have 3 07aaaaaaaaaa
+short need 2 have 1 at 0, then 128625322 at 4
+43690
+sweep: 1490 fit, 3550 short

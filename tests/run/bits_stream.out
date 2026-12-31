@@ -1,0 +1,61 @@
+cross write ok=true off=142 byte_off=17 bit=6 aligned=false byte_len=18 rem=18
+cross bytes=ac96aaeaf2aaab69696891a2b3c77ab6fbbfffff
+cross read bad=0 off=142 tail2=3
+w64 aligned write ok off=64
+w64 aligned bytes=0123456789abcdef
+r64 aligned read ok 0x0123456789abcdef off=64
+u64 off=1 bytes=8091a2b3c4d5e6f7a5 lead=true trail=true w=ok r=0x0123456789abcdef
+u64 off=2 bytes=8048d159e26af37be5 lead=true trail=true w=ok r=0x0123456789abcdef
+u64 off=3 bytes=a02468acf13579bde5 lead=true trail=true w=ok r=0x0123456789abcdef
+u64 off=4 bytes=a0123456789abcdef5 lead=true trail=true w=ok r=0x0123456789abcdef
+u64 off=5 bytes=a0091a2b3c4d5e6f7d lead=true trail=true w=ok r=0x0123456789abcdef
+u64 off=6 bytes=a4048d159e26af37bd lead=true trail=true w=ok r=0x0123456789abcdef
+u64 off=7 bytes=a402468acf13579bdf lead=true trail=true w=ok r=0x0123456789abcdef
+back2back u64 ok=true
+write width 65 err invalid_width off=3
+write width 1000 err invalid_width off=3
+peek width 65 err invalid_width off=3
+read width 65 err invalid_width off=3
+invalid width intact=true
+write 64 at 1 in 8B err short_buffer off=1
+read 64 at 1 in 8B err short_buffer off=1
+short 64@1 intact=true
+write 38 at 3 in 5B err short_buffer off=3
+read 38 at 3 in 5B err short_buffer off=3
+skip 38 at 3 in 5B err short_buffer off=3
+rskip 38 at 3 in 5B err short_buffer off=3
+short 38@3 intact=true
+empty write 0 at 0 ok off=0
+empty read 0 at 0 ok 0x0000000000000000 off=0
+empty write 1 at 0 err short_buffer off=0
+empty read 1 at 0 err short_buffer off=0
+empty write 0 at 1 err short_buffer off=1
+empty read 0 at 1 err short_buffer off=1
+empty guard intact=true
+eof write 0 at 64/8B ok off=64
+eof read 0 at 64/8B ok 0x0000000000000000 off=64
+eof write 1 at 64/8B err short_buffer off=64
+eof read 1 at 64/8B err short_buffer off=64
+past eof write 0 at 65/8B err short_buffer off=65
+past eof read 0 at 65/8B err short_buffer off=65
+past eof rem=0 intact=true
+offset write 11b at 5 ok off=16
+offset write_bit 0 ok off=17
+offset write_bit 1 ok off=18
+offset write_bit 0 ok off=19
+offset align_zero ok off=24
+offset align_zero noop ok off=24
+offset skip 12 ok off=36
+offset write 4b zero ok off=40
+offset bytes=faaa40fff0ff
+offset read 11b ok 0x00000000000002aa off=16
+offset bits=false,true,false
+offset align_byte ok off=24
+offset align_byte noop ok off=24
+offset rskip 12 ok off=36
+offset read 4b ok 0x0000000000000000 off=40
+offset read tail byte ok 0x00000000000000ff off=48
+past eof align_byte err short_buffer off=51
+past eof align_zero err short_buffer off=51
+overflow safe=true byte_len=true
+oracle bad 0

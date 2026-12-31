@@ -270,6 +270,32 @@ report malformed patterns with a byte offset.
 `over(src, dst)` composites directly in the supplied channel space and
 returns transparent black when both alpha values are zero.
 
+## Byte and bit cursors
+
+`std/pack` reads and writes fixed-width integers. For example,
+`pack.Reader.new()` starts at byte zero and `r.u32_le(buf)` reads a
+little-endian word. A short buffer leaves the position and bytes
+unchanged and returns `Short { need, have }`.
+
+`std/bits` reads and writes up to 64 bits at a time, most significant
+bit first. Use `read_at` and `write_at` for bit offsets or a `Reader`
+and `Writer` for sequential fields. Failed operations leave the cursor
+and buffer unchanged.
+
+## String construction (`std/str`)
+
+`try_join(parts, delimiter)` joins a slice of Strings, retaining empty
+parts. `try_replace(s, needle, replacement)` replaces nonoverlapping
+byte sequences from left to right. An empty needle returns a copy.
+Both return an owned String or an allocation error.
+
+## Easing and splines (`std/animation`)
+
+`normalize` maps time to [0, 1] across forward or reversed intervals.
+Use quadratic or cubic easing, `smoothstep`, or `smootherstep` to
+shape progress. `lerp` allows extrapolation. `cubic_bezier` and
+`catmull_rom` clamp their time parameter and operate on one f64 channel.
+
 ## Prelude (`std/core.kern`)
 
 Implicitly imported in every program.

@@ -1,0 +1,99 @@
+//! phase: 3
+//! expect: output str_combine
+//! test-hooks: true
+// str.try_replace and str.try_join: literal non-overlapping matches, the
+// empty input, needle, replacement and delimiter, results on both sides of
+// the 23-byte inline buffer, and an allocation failure.
+module t
+import "std/str"
+
+func show(r: own Result[str.String, AllocErr]) {
+    match r {
+        Ok(s) => {
+            print_u64(u64(s.len()))
+            print_str(" [")
+            print_str(s.as_view())
+            print_str("]")
+        }
+        Err(e) => print_str("out of memory")
+    }
+    println()
+}
+
+func title(s: view[]u8) { print_str(s); println() }
+
+func joined(parts: view[Vec[str.String]], delimiter: view[]u8) {
+    show(str.try_join(parts.as_view(), delimiter))
+}
+
+func main() -> i32 {
+    title("replace")
+    show(str.try_replace("one two one", "one", "1"))
+    show(str.try_replace("a-b-c", "-", "<->"))
+    show(str.try_replace("-a--b-", "-", ""))
+    show(str.try_replace("abab", "ab", "ab"))
+    show(str.try_replace("abc", "abc", "xyz"))
+    title("absent, or longer than the input")
+    show(str.try_replace("abc", "x", "y"))
+    show(str.try_replace("abc", "abcd", "y"))
+    title("overlap")
+    show(str.try_replace("aaa", "aa", "b"))
+    show(str.try_replace("aaaa", "aa", "a"))
+    show(str.try_replace("ababa", "aba", "x"))
+    title("the replacement is not searched")
+    show(str.try_replace("aa", "a", "aa"))
+    title("empty input, needle, replacement")
+    show(str.try_replace("", "a", "b"))
+    show(str.try_replace("", "", "b"))
+    show(str.try_replace("abc", "", "-"))
+    show(str.try_replace("aaa", "a", ""))
+    title("inline limit")
+    show(str.try_replace("abcdefghijklmnopqrstu.", ".", "vw"))
+    show(str.try_replace("abcdefghijklmnopqrstu.", ".", "vwx"))
+    show(str.try_replace("abcdefghijklmnopqrstuvwxyz", "defghijklmnopqrstuvw", ""))
+    title("bytes")
+    var raw: [5]u8 = zero()
+    raw[1usize] = 255u8
+    raw[3usize] = 255u8
+    var nul: [1]u8 = zero()
+    var high: [1]u8 = zero()
+    high[0usize] = 255u8
+    match str.try_replace(raw, nul, "0") {
+        Ok(s) => show(str.try_replace(s.as_view(), high, "F"))
+        Err(e) => title("out of memory")
+    }
+
+    title("join")
+    parts := Vec[str.String].new()
+    joined(parts, ", ")
+    parts.push(str.String.from("a"))
+    joined(parts, ", ")
+    parts.push(str.String.from(""))
+    parts.push(str.String.from("bc"))
+    joined(parts, ", ")
+    joined(parts, "")
+    title("empty parts")
+    blank := Vec[str.String].new()
+    blank.push(str.String.new())
+    joined(blank, ",")
+    blank.push(str.String.new())
+    blank.push(str.String.new())
+    joined(blank, ",")
+    joined(blank, "")
+    title("inline limit")
+    long := Vec[str.String].new()
+    long.push(str.String.from("abcdefghijk"))
+    long.push(str.String.from("lmnopqrstuv"))
+    joined(long, "-")
+    joined(long, "--")
+    long.push(str.String.from("a part that is itself on the heap"))
+    joined(long, " / ")
+
+    title("allocation failure")
+    testing.fail_next_alloc()
+    show(str.try_replace("abcdefghijklmnopqrstu.", ".", "vwx"))
+    testing.fail_next_alloc()
+    joined(long, "-")
+    joined(long, "-")
+    return 0i32
+}

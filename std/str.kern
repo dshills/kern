@@ -750,3 +750,82 @@ func split_once(s: view[]u8, delimiter: view[]u8) -> Option[Bounds] {
         None => return None
     }
 }
+
+// try_replace returns a new String holding s with every occurrence of
+// needle replaced by replacement. Matches are literal bytes, taken from the
+// left without overlap ("aa" is found once in "aaa"), and replacement is
+// not searched again.
+//
+// An empty needle matches nothing, as in split_once, so the result is a
+// copy of s. An empty replacement deletes each match, and an empty s gives
+// an empty String. Err(OutOfMemory) when the result's length overflows
+// usize or its storage cannot be allocated.
+func try_replace(s: view[]u8, needle: view[]u8, replacement: view[]u8) -> Result[String, AllocErr] {
+    n := len(s)
+    // First pass: kept is the bytes outside matches, added those inserted.
+    kept := n
+    added := 0usize
+    at := 0usize
+    while at <= n {
+        match split_once(s[at:n], needle) {
+            Some(b) => {
+                kept = kept - len(needle)
+                match checked_add(added, len(replacement)) {
+                    Some(t) => added = t
+                    None => return Err(OutOfMemory)
+                }
+                at = at + b.hi
+            }
+            None => break
+        }
+    }
+    res := String.new()
+    match checked_add(kept, added) {
+        Some(total) => res.try_reserve(total)?
+        None => return Err(OutOfMemory)
+    }
+    at = 0usize
+    while at <= n {
+        match split_once(s[at:n], needle) {
+            Some(b) => {
+                res.try_push_str(s[at:at + b.lo])?
+                res.try_push_str(replacement)?
+                at = at + b.hi
+            }
+            None => break
+        }
+    }
+    res.try_push_str(s[at:n])?
+    return Ok(res)
+}
+
+// try_join returns a new String holding parts in order with delimiter
+// between each two, and none before the first or after the last. The parts
+// are only read.
+//
+// No parts give an empty String and one part a copy of it. Empty parts keep
+// their delimiters: "", "a", "" joined with "," is ",a,". An empty delimiter
+// concatenates. Err(OutOfMemory) when the result's length overflows usize or
+// its storage cannot be allocated.
+func try_join(parts: view[]String, delimiter: view[]u8) -> Result[String, AllocErr] {
+    total := 0usize
+    for i in 0usize..len(parts) {
+        if i > 0usize {
+            match checked_add(total, len(delimiter)) {
+                Some(t) => total = t
+                None => return Err(OutOfMemory)
+            }
+        }
+        match checked_add(total, parts[i].len()) {
+            Some(t) => total = t
+            None => return Err(OutOfMemory)
+        }
+    }
+    res := String.new()
+    res.try_reserve(total)?
+    for i in 0usize..len(parts) {
+        if i > 0usize { res.try_push_str(delimiter)? }
+        res.try_push_str(parts[i].as_view())?
+    }
+    return Ok(res)
+}

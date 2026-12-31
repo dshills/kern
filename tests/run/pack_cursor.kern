@@ -1,0 +1,349 @@
+//! phase: 6
+//! expect: output pack_cursor
+// std/pack: every Reader and Writer method against bytes written out by
+// hand; then a sweep of each method over every short buffer and position,
+// checked against a decoder that works one byte at a time. A value that does
+// not fit must leave the cursor and every byte alone, at the end of the
+// buffer, inside a value, and at positions up to the maximum usize.
+module t
+import "std/pack"
+
+const top: usize = 18446744073709551615usize
+
+func num(n: usize) { print_u64(u64(n)) }
+
+func bytes(b: view[]u8) {
+    for i in 0usize..len(b) {
+        hi := usize(b[i] >> 4u32)
+        lo := usize(b[i] & 15u8)
+        print_str("0123456789abcdef"[hi:hi + 1usize])
+        print_str("0123456789abcdef"[lo:lo + 1usize])
+    }
+    println()
+}
+
+func short(e: pack.Short) {
+    print_str("short need ")
+    num(e.need)
+    print_str(" have ")
+    num(e.have)
+}
+
+// The methods by number: 0 and 1 are u8 and i8, then u16_be, u16_le, i16_be,
+// i16_le and the same four for 32 and 64 bits.
+const kinds: usize = 14usize
+
+func width(kind: usize) -> usize {
+    if kind < 2usize { return 1usize }
+    if kind < 6usize { return 2usize }
+    if kind < 10usize { return 4usize }
+    return 8usize
+}
+
+func signed(kind: usize) -> bool {
+    if kind < 2usize { return kind == 1usize }
+    return (kind - 2usize) % 4usize >= 2usize
+}
+
+func little(kind: usize) -> bool { return kind >= 2usize && kind % 2usize == 1usize }
+
+func ext(v: i64) -> u64 { return truncate[u64](v) }
+
+// read gives the value as 64 bits, sign-extended for a signed kind.
+func read(kind: usize, r: edit[pack.Reader], b: view[]u8) -> Result[u64, pack.Short] {
+    if kind == 0usize { return Ok(u64(r.u8(b)?)) }
+    if kind == 1usize { return Ok(ext(i64(r.i8(b)?))) }
+    if kind == 2usize { return Ok(u64(r.u16_be(b)?)) }
+    if kind == 3usize { return Ok(u64(r.u16_le(b)?)) }
+    if kind == 4usize { return Ok(ext(i64(r.i16_be(b)?))) }
+    if kind == 5usize { return Ok(ext(i64(r.i16_le(b)?))) }
+    if kind == 6usize { return Ok(u64(r.u32_be(b)?)) }
+    if kind == 7usize { return Ok(u64(r.u32_le(b)?)) }
+    if kind == 8usize { return Ok(ext(i64(r.i32_be(b)?))) }
+    if kind == 9usize { return Ok(ext(i64(r.i32_le(b)?))) }
+    if kind == 10usize { return Ok(r.u64_be(b)?) }
+    if kind == 11usize { return Ok(r.u64_le(b)?) }
+    if kind == 12usize { return Ok(ext(r.i64_be(b)?)) }
+    return Ok(ext(r.i64_le(b)?))
+}
+
+// write stores the low bits of v.
+func write(kind: usize, w: edit[pack.Writer], b: edit[]u8, v: u64) -> Result[(), pack.Short] {
+    if kind == 0usize { return w.u8(b, truncate[u8](v)) }
+    if kind == 1usize { return w.i8(b, truncate[i8](v)) }
+    if kind == 2usize { return w.u16_be(b, truncate[u16](v)) }
+    if kind == 3usize { return w.u16_le(b, truncate[u16](v)) }
+    if kind == 4usize { return w.i16_be(b, truncate[i16](v)) }
+    if kind == 5usize { return w.i16_le(b, truncate[i16](v)) }
+    if kind == 6usize { return w.u32_be(b, truncate[u32](v)) }
+    if kind == 7usize { return w.u32_le(b, truncate[u32](v)) }
+    if kind == 8usize { return w.i32_be(b, truncate[i32](v)) }
+    if kind == 9usize { return w.i32_le(b, truncate[i32](v)) }
+    if kind == 10usize { return w.u64_be(b, v) }
+    if kind == 11usize { return w.u64_le(b, v) }
+    if kind == 12usize { return w.i64_be(b, truncate[i64](v)) }
+    return w.i64_le(b, truncate[i64](v))
+}
+
+// decode is what read should give, put together one byte at a time.
+func decode(kind: usize, b: view[]u8, at: usize) -> u64 {
+    n := width(kind)
+    v := 0u64
+    for i in 0usize..n {
+        k := at + i
+        if little(kind) { k = at + (n - 1usize - i) }
+        v = wrapping_shl(v, 8u32) | u64(b[k])
+    }
+    if signed(kind) && n < 8usize {
+        bits := u32(n * 8usize)
+        if (v >> (bits - 1u32)) == 1u64 { v = v | wrapping_shl(top_word(), bits) }
+    }
+    return v
+}
+
+func top_word() -> u64 { return 18446744073709551615u64 }
+
+// pattern has the high bit set in some bytes and not in others, and no two
+// neighbours equal.
+func pattern(i: usize) -> u8 { return truncate[u8](u64(i) * 91u64 + 129u64) }
+
+func fill(b: edit[]u8) { for i in 0usize..len(b) { b[i] = pattern(i) } }
+
+// refused checks the error of a value that does not fit at at.
+func refused(e: pack.Short, kind: usize, at: usize, size: usize) {
+    have := 0usize
+    if at <= size { have = size - at }
+    expect(e.need == width(kind) && e.have == have && have < e.need)
+}
+
+// check_read and check_write make one call, on a buffer of size bytes with
+// the cursor at at, and report whether the value fitted.
+func check_read(kind: usize, b: view[]u8, at: usize) -> bool {
+    r := pack.Reader.new()
+    r.at = at
+    match read(kind, r, b) {
+        Ok(v) => {
+            expect(v == decode(kind, b, at))
+            expect(r.at == at + width(kind) && r.at <= len(b))
+            return true
+        }
+        Err(e) => {
+            refused(e, kind, at, len(b))
+            expect(r.at == at)
+            return false
+        }
+    }
+}
+
+func check_write(kind: usize, whole: edit[]u8, size: usize, at: usize, v: u64) -> bool {
+    fill(whole)
+    w := pack.Writer.new()
+    w.at = at
+    fitted := false
+    with b := whole[0usize:size] {
+        match write(kind, w, b, v) {
+            Ok(done) => { fitted = true }
+            Err(e) => refused(e, kind, at, size)
+        }
+    }
+    lo := at
+    hi := at
+    if fitted {
+        hi = at + width(kind)
+        // the value was cut to the width; decode extends it the same way
+        n := u32(width(kind) * 8usize)
+        want := v
+        if n < 64u32 {
+            want = v & (wrapping_shl(1u64, n) - 1u64)
+            if signed(kind) && (want >> (n - 1u32)) == 1u64 { want = want | wrapping_shl(top_word(), n) }
+        }
+        expect(decode(kind, whole, at) == want)
+    }
+    expect(w.at == hi)
+    // nothing outside the value changed, past the end of b included
+    for i in 0usize..len(whole) {
+        if i < lo || i >= hi { expect(whole[i] == pattern(i)) }
+    }
+    return fitted
+}
+
+func sweep() {
+    var whole: [20]u8 = zero()
+    fitted := 0usize
+    refusals := 0usize
+    for kind in 0usize..kinds {
+        for size in 0usize..18usize {
+            for at in 0usize..20usize {
+                fill(whole)
+                ok := check_read(kind, whole[0usize:size], at)
+                expect(ok == (at + width(kind) <= size))
+                expect(check_write(kind, whole, size, at, 9259825810226120327u64) == ok)
+                if ok { fitted = fitted + 1usize } else { refusals = refusals + 1usize }
+            }
+            // positions where at + width would overflow
+            for back in 0usize..9usize {
+                fill(whole)
+                expect(!check_read(kind, whole[0usize:size], top - back))
+                expect(!check_write(kind, whole, size, top - back, 1u64))
+            }
+        }
+    }
+    print_str("sweep: ")
+    num(fitted)
+    print_str(" fit, ")
+    num(refusals)
+    print_str(" short")
+    println()
+}
+
+// all writes one value with every method; the bytes are in the .out file.
+func all(b: edit[]u8) -> Result[usize, pack.Short] {
+    w := pack.Writer.new()
+    w.u8(b, 1u8)?
+    w.i8(b, -2i8)?
+    w.u16_be(b, 258u16)?
+    w.u16_le(b, 258u16)?
+    w.i16_be(b, -2i16)?
+    w.i16_le(b, -2i16)?
+    w.u32_be(b, 16909060u32)?
+    w.u32_le(b, 16909060u32)?
+    w.i32_be(b, -2i32)?
+    w.i32_le(b, -2i32)?
+    w.u64_be(b, 72623859790382856u64)?
+    w.u64_le(b, 72623859790382856u64)?
+    w.i64_be(b, -2i64)?
+    w.i64_le(b, -2i64)?
+    return Ok(w.at)
+}
+
+func back(b: view[]u8) -> Result[(), pack.Short] {
+    r := pack.Reader.new()
+    expect(r.u8(b)? == 1u8)
+    expect(r.i8(b)? == -2i8)
+    expect(r.u16_be(b)? == 258u16)
+    expect(r.u16_le(b)? == 258u16)
+    expect(r.i16_be(b)? == -2i16)
+    expect(r.i16_le(b)? == -2i16)
+    expect(r.u32_be(b)? == 16909060u32)
+    expect(r.u32_le(b)? == 16909060u32)
+    expect(r.i32_be(b)? == -2i32)
+    expect(r.i32_le(b)? == -2i32)
+    expect(r.u64_be(b)? == 72623859790382856u64)
+    expect(r.u64_le(b)? == 72623859790382856u64)
+    expect(r.i64_be(b)? == -2i64)
+    expect(r.i64_le(b)? == -2i64)
+    expect(r.at == len(b))
+    r.u8(b)?
+    return Ok(())
+}
+
+// extremes takes the least and greatest value of each width there and back.
+func extremes() -> Result[(), pack.Short] {
+    var b: [30]u8 = zero()
+    w := pack.Writer.new()
+    w.i8(b, -128i8)?
+    w.i8(b, 127i8)?
+    w.i16_be(b, -32768i16)?
+    w.i16_le(b, 32767i16)?
+    w.i32_be(b, -2147483648i32)?
+    w.i32_le(b, 2147483647i32)?
+    w.i64_be(b, -9223372036854775808i64)?
+    w.i64_le(b, 9223372036854775807i64)?
+    bytes(b)
+    r := pack.Reader.new()
+    expect(r.i8(b)? == -128i8 && r.i8(b)? == 127i8)
+    expect(r.i16_be(b)? == -32768i16 && r.i16_le(b)? == 32767i16)
+    expect(r.i32_be(b)? == -2147483648i32 && r.i32_le(b)? == 2147483647i32)
+    expect(r.i64_be(b)? == -9223372036854775808i64 && r.i64_le(b)? == 9223372036854775807i64)
+    return Ok(())
+}
+
+// header is the example in the module's comment.
+func header(buf: edit[]u8, kind: u8, size: u32) -> Result[usize, pack.Short] {
+    w := pack.Writer.new()
+    w.u8(buf, kind)?
+    w.u32_be(buf, size)?
+    return Ok(w.at)
+}
+
+// pair reads two fields, or none: it restores the position on Short.
+func pair(r: edit[pack.Reader], b: view[]u8) -> Result[u32, pack.Short] {
+    start := r.at
+    hi := r.u16_be(b)?
+    match r.u16_be(b) {
+        Ok(lo) => return Ok((u32(hi) << 16u32) | u32(lo))
+        Err(e) => {
+            r.at = start
+            return Err(e)
+        }
+    }
+}
+
+func main() -> i32 {
+    var b: [58]u8 = zero()
+    match all(b) {
+        Ok(n) => { num(n); print_str(" bytes "); bytes(b[0usize:n]) }
+        Err(e) => short(e)
+    }
+    print_str("then: ")
+    match back(b) {
+        Ok(done) => print_str("no end")
+        Err(e) => short(e)
+    }
+    println()
+    match extremes() {
+        Ok(done) => { }
+        Err(e) => short(e)
+    }
+
+    // the example, in a buffer that holds it and one that ends inside size;
+    // there the kind is already written, and nothing of the size is
+    var h: [6]u8 = [170u8, 170u8, 170u8, 170u8, 170u8, 170u8]
+    match header(h, 7u8, 258u32) {
+        Ok(n) => { num(n); print_str(" bytes ") }
+        Err(e) => short(e)
+    }
+    bytes(h)
+    h = [170u8, 170u8, 170u8, 170u8, 170u8, 170u8]
+    with cut := h[0usize:4usize] {
+        match header(cut, 7u8, 258u32) {
+            Ok(n) => num(n)
+            Err(e) => short(e)
+        }
+    }
+    print_str(" ")
+    bytes(h)
+
+    // a smaller value still fits after Short, and input that arrives later
+    // is read from the same position
+    r := pack.Reader.new()
+    match pair(r, h[0usize:3usize]) {
+        Ok(v) => print_u64(u64(v))
+        Err(e) => short(e)
+    }
+    print_str(" at ")
+    num(r.at)
+    match pair(r, h) {
+        Ok(v) => { print_str(", then "); print_u64(u64(v)) }
+        Err(e) => short(e)
+    }
+    print_str(" at ")
+    num(r.at)
+    println()
+    expect(is_err(r.u32_le(h)))
+    match r.u16_le(h) {
+        Ok(v) => { print_u64(u64(v)); println() }
+        Err(e) => short(e)
+    }
+    expect(r.at == 6usize)
+
+    sweep()
+    return 0i32
+}
+
+func is_err(r: Result[u32, pack.Short]) -> bool {
+    match r {
+        Ok(v) => return false
+        Err(e) => return true
+    }
+}
