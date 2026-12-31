@@ -1,0 +1,110 @@
+//! phase: 6
+//! expect: output graph_sets
+//! env: freestanding
+// std/graph.DisjointSets on bare metal: empty and non-empty partitions,
+// deterministic union by size with a-wins tie-breaking, duplicate and self
+// joins, mixed group sizes, out-of-range node errors leaving state intact,
+// and an iterative chain merge over the freestanding arena allocator.
+module fs
+import "std/graph"
+
+func put_bad(e: graph.SetErr) {
+    match e {
+        BadNode(node) => { print_str("bad "); print_u64(u64(node)) }
+    }
+}
+
+func show_bool(label: view[]u8, r: Result[bool, graph.SetErr]) {
+    print_str(label); print_str(": ")
+    match r {
+        Ok(yes) => { if yes { print_str("true") } else { print_str("false") } }
+        Err(e) => put_bad(e)
+    }
+    println()
+}
+
+func show_node(label: view[]u8, r: Result[usize, graph.SetErr]) {
+    print_str(label); print_str(": ")
+    match r {
+        Ok(n) => print_u64(u64(n))
+        Err(e) => put_bad(e)
+    }
+    println()
+}
+
+func show_state(label: view[]u8, sets: edit[graph.DisjointSets]) {
+    print_str(label); print_str(":")
+    for v in 0usize..sets.len() {
+        print_str(" ")
+        match sets.find(v) {
+            Ok(root) => print_u64(u64(root))
+            Err(e) => put_bad(e)
+        }
+        print_str("/")
+        match sets.size(v) {
+            Ok(n) => print_u64(u64(n))
+            Err(e) => put_bad(e)
+        }
+    }
+    print_str(" count="); print_u64(u64(sets.count())); println()
+}
+
+func main() -> i32 {
+    match graph.DisjointSets.try_new(0usize) {
+        Ok(empty) => {
+            print_str("empty: len="); print_u64(u64(empty.len()))
+            print_str(" count="); print_u64(u64(empty.count())); println()
+            show_node("empty find(0)", empty.find(0usize))
+        }
+        Err(e) => { print_str("alloc empty failed"); println(); return 1i32 }
+    }
+
+    match graph.DisjointSets.try_new(8usize) {
+        Ok(sets) => {
+            show_state("init", sets)
+            show_bool("join(3,1)", sets.join(3usize, 1usize))
+            show_bool("join(2,1)", sets.join(2usize, 1usize))
+            show_bool("join(5,7)", sets.join(5usize, 7usize))
+            show_bool("join(6,0)", sets.join(6usize, 0usize))
+            show_bool("join(5,0)", sets.join(5usize, 0usize))
+            show_bool("join(7,6)", sets.join(7usize, 6usize))
+            show_bool("join(4,4)", sets.join(4usize, 4usize))
+            show_state("mixed", sets)
+            show_bool("same(0,7)", sets.same(0usize, 7usize))
+            show_bool("same(2,3)", sets.same(2usize, 3usize))
+            show_bool("same(0,3)", sets.same(0usize, 3usize))
+            show_bool("same(4,5)", sets.same(4usize, 5usize))
+            show_node("find(8)", sets.find(8usize))
+            show_node("size(9)", sets.size(9usize))
+            show_bool("join(8,0)", sets.join(8usize, 0usize))
+            show_bool("join(0,10)", sets.join(0usize, 10usize))
+            show_bool("join(11,12)", sets.join(11usize, 12usize))
+            show_bool("same(2,8)", sets.same(2usize, 8usize))
+            show_bool("same(9,10)", sets.same(9usize, 10usize))
+            show_state("after-bad", sets)
+            show_bool("join(2,0)", sets.join(2usize, 0usize))
+            show_state("merged", sets)
+        }
+        Err(e) => { print_str("alloc 8 failed"); println(); return 1i32 }
+    }
+
+    match graph.DisjointSets.try_new(32usize) {
+        Ok(chain) => {
+            for i in 0usize..31usize {
+                match chain.join(i + 1usize, i) {
+                    Ok(apart) => {
+                        if !apart { print_str("unexpected duplicate"); println(); return 1i32 }
+                    }
+                    Err(e) => { put_bad(e); println(); return 1i32 }
+                }
+            }
+            print_str("chain: len="); print_u64(u64(chain.len()))
+            print_str(" count="); print_u64(u64(chain.count())); println()
+            show_node("chain find(31)", chain.find(31usize))
+            show_node("chain size(0)", chain.size(0usize))
+            show_bool("chain same(0,31)", chain.same(0usize, 31usize))
+        }
+        Err(e) => { print_str("alloc 32 failed"); println(); return 1i32 }
+    }
+    return 0i32
+}
