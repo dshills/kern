@@ -55,7 +55,9 @@ func (a abi) clang(input []byte, args ...string) ([]byte, error) {
 	options := []string{
 		"--target=" + a.triple, "-Werror=override-module", "-mcpu=mvp", "-mbulk-memory",
 		"-mmutable-globals", "-msign-ext", "-mnontrapping-fptoint",
-		"-mreference-types", "-mmultivalue",
+		// With multivalue enabled LLVM 18 requests a two-result __multi3.
+		// support.c uses a caller-provided result slot on both pointer widths.
+		"-mreference-types", "-mno-multivalue",
 	}
 	if a.triple == target.Wasm32 {
 		// LLVM decides the final frame after inlining, spills and alignment.

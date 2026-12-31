@@ -12,7 +12,7 @@ fi
 clang --version
 wasm-ld --version
 set -- --target=wasm64-unknown-unknown -mcpu=mvp -mbulk-memory -mmutable-globals \
-    -msign-ext -mnontrapping-fptoint -mreference-types -mmultivalue
+    -msign-ext -mnontrapping-fptoint -mreference-types -mno-multivalue
 set -x
 clang "$@" -O2 -ffreestanding -fno-builtin -nostdlib -S compiler/backend/llvm/wasm/support.c -o "$out/support.s"
 if grep -E '__stack_pointer|call[[:space:]]+__multi3' "$out/support.s"; then exit 1; fi

@@ -85,6 +85,33 @@ func TestLibrary(t *testing.T) {
 	}
 }
 
+// Exercise the actual lowering of llvm.umul.with.overflow. Plain i32
+// arithmetic never references __multi3, so it cannot catch ABI drift.
+func TestCheckedMultiplyLink(t *testing.T) {
+	const body = `
+declare {i64, i1} @llvm.umul.with.overflow.i64(i64, i64)
+define i32 @overflow(i64 %x, i64 %y) {
+  %pair = call {i64, i1} @llvm.umul.with.overflow.i64(i64 %x, i64 %y)
+  %flag = extractvalue {i64, i1} %pair, 1
+  %result = zext i1 %flag to i32
+  ret i32 %result
+}
+`
+	exports := []target.Export{{Name: "overflow", Params: []byte{0x7e, 0x7e}, Results: []byte{0x7f}}}
+	for _, triple := range []string{target.Wasm32, target.Wasm64} {
+		t.Run(triple, func(t *testing.T) {
+			needToolchain(t, triple)
+			ir := `target triple = "` + triple + `"` + body
+			for _, level := range []string{"debug", "release"} {
+				opts := Options{Triple: triple, Opt: level, StackBytes: 65536, Out: filepath.Join(t.TempDir(), "overflow.wasm")}
+				if ds, err := Build(ir, exports, opts); err != nil || len(ds) != 0 {
+					t.Fatalf("%s: %v %v", level, ds, err)
+				}
+			}
+		})
+	}
+}
+
 func TestFailedPublication(t *testing.T) {
 	dir := t.TempDir()
 	opts := Options{Out: filepath.Join(dir, "lib"), EmitLLVM: filepath.Join(dir, "lib.ll")}
