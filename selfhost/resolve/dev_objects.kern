@@ -6,12 +6,14 @@ import "std/str"
 
 struct DevObjects nocopy {
     runtime: str.String; release: bool; support: usize; planned: bool; binary: Vec[u8]
+    linker: Vec[Mutex[CompilerLane]]; fast_link: bool
     plan: DevLinkPlan; reused_plan: bool
     units: Vec[str.String]; data: Vec[Vec[u8]]; workers: Vec[Mutex[CompilerLane]]
 }
 
 func empty_objects() -> DevObjects {
     return DevObjects { runtime: str.String.new(), release: false, support: 0usize, planned: false, binary: Vec[u8].new(),
+        linker: Vec[Mutex[CompilerLane]].new(), fast_link: false,
         plan: empty_link_plan(), reused_plan: false,
         workers: Vec[Mutex[CompilerLane]].new(), units: Vec[str.String].new(), data: Vec[Vec[u8]].new() }
 }
@@ -165,7 +167,10 @@ impl DevSession {
         next := empty_objects()
         next.runtime = str.String.from(self.runtime.as_view())
         next.release = c.graph.release
-        if !next.release { next.workers = take(self.objects.workers) }
+        if !next.release {
+            next.workers = take(self.objects.workers)
+            next.linker = take(self.objects.linker)
+        }
         next.support = cfg.support_count()
         next.units = take(units)
         paths := Vec[str.String].new()
@@ -216,6 +221,7 @@ impl DevSession {
                 c.extra.push_u64(u64(emitted))
             }
             if next.planned { c.extra.push_str(",\"planned_link\":true") }
+            if next.fast_link { c.extra.push_str(",\"fast_link\":true") }
             if next.reused_plan { c.extra.push_str(",\"link_plan_reused\":true") }
             c.extra.push(125u8)
         }

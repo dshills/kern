@@ -282,17 +282,29 @@ func direct_link(args: view[Vec[str.String]], placeholder: view[]u8, binary: vie
 }
 
 impl DevObjects {
+    func run_link(view self, next: edit[DevObjects], args: view[Vec[str.String]], marker: view[]u8,
+                  binary: view[]u8, paths: view[Vec[str.String]], dir: view[]u8, mac: bool) -> bool {
+        brew := mac && brew_native_job(args, marker)
+        // Never remove LTO options from a job containing bitcode.
+        native := !mac || ((brew || next.linker.len() != 0usize) && self.native_inputs(next))
+        if native && next.try_lld(args, marker, binary, paths, dir, mac) {
+            next.fast_link = true
+            return true
+        }
+        return direct_link(args, marker, binary, paths, brew && native)
+    }
+
     func build(view self, cfg: view[Driver], next: edit[DevObjects], paths: view[Vec[str.String]],
                binary: view[]u8, dir: view[]u8) -> Result[i32, io.IoErr] {
         if !next.release && cfg.companions.len() == 0usize && direct_clang() {
+            next.start_linker(cfg.target.as_view())
             key := dev_link_key(cfg)
             mac := str.ends_with(cfg.target.as_view(), "-apple-macosx")
             check := str.String.from(key.as_view())
             if self.plan.stamp(check) && self.plan.key.equals(check.as_view()) {
                 code := self.compile_objects(cfg, next, paths)?
                 if code != 0i32 { return Ok(code) }
-                omit_lto := mac && brew_native_job(self.plan.args, "") && self.native_inputs(next)
-                if direct_link(self.plan.args, "", binary, paths, omit_lto) {
+                if self.run_link(next, self.plan.args, "", binary, paths, dir, mac) {
                     next.planned = true
                     next.reused_plan = true
                     return Ok(0i32)
@@ -318,8 +330,7 @@ impl DevObjects {
                                 Err(e) => return Err(e)
                                 Ok(code) => { if code != 0i32 { return Ok(code) } }
                             }
-                            omit_lto := mac && brew_native_job(plan.args, marker.as_view()) && self.native_inputs(next)
-                            if direct_link(plan.args, marker.as_view(), binary, paths, omit_lto) {
+                            if self.run_link(next, plan.args, marker.as_view(), binary, paths, dir, mac) {
                                 fresh := dev_link_key(cfg)
                                 if fresh.equals(key.as_view()) && plan.stamp(fresh) && dev_link_template(plan.args, marker.as_view(), binary, dir) {
                                     plan.key = str.String.from(fresh.as_view())

@@ -193,6 +193,40 @@ Kern retries that unit with Clang and retires the failed helper.
 Unset `KERN_LLVM_WORKER` to disable the feature. Release builds and
 `dev --once` use the ordinary toolchain.
 
+## Optional persistent linker
+
+For repeated native debug edits on Apple silicon or Linux x86-64, a
+separate helper can keep LLVM's LLD linker loaded. You can use it with
+Clang or with the LLVM worker above. It still links all current objects
+into a fresh executable on every relink. See the
+[paired timings](reports/dev.md#persistent-lld).
+
+Build the helper from the Kern checkout with a C++20 compiler and matching
+LLVM and LLD development libraries. We tested Homebrew LLVM and LLD 23
+on macOS and LLVM and LLD 18 on Ubuntu. Linux also needs the zlib and
+Zstandard development libraries. Set `LLVM_CONFIG` to the desired
+`llvm-config` and `LLD_PREFIX` to the directory containing LLD's
+`include` and `lib` directories if the defaults don't match your installation.
+
+```sh
+tools/kern-lld-worker/build.sh "$PWD/dist/bootstrap/kern-lld-worker"
+export KERN_DEV_LINKER="$PWD/dist/bootstrap/kern-lld-worker"
+cd tools/krg
+../../dist/bootstrap/kern dev --stdio --affected
+```
+
+Send `test` on its own line. A successful worker link reports
+`objects.fast_link` as true. Set `KERN_DEV_LINKER` only to the absolute
+path of a trusted Kern helper. A standalone `ld.lld` or `ld64.lld`
+doesn't speak the worker protocol. Unset the variable to use the default
+linker. Release builds and one-shot commands keep their usual behavior.
+
+The helper starts alongside compilation and restarts after 128 successful
+links to limit memory growth. If it exits, fails to reply within 15 seconds
+or returns an invalid executable header, Kern retires it and retries with
+the original linker command. An application and its tests may each keep
+one helper while the session is open.
+
 ## Property tests
 
 Start `(cd examples/properties && ../../kern dev)` from the repository root.

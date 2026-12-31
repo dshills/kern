@@ -1,0 +1,115 @@
+// The optional LLD process runs only validated native debug jobs. It has
+// no project state. A failed request retires it and retries the original ld.
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+
+impl DevObjects {
+    func start_linker(edit self, target: view[]u8) {
+        if !str.equal(target, "aarch64-apple-macosx") && !str.equal(target, "x86_64-unknown-linux-gnu") { return }
+        // LLD 18 retains allocations across links. Bound their lifetime
+        // without restarting a failed worker on each following edit.
+        if self.linker.len() != 0usize {
+            with old := self.linker.get(0usize).lock() {
+                if old.emitted < 128usize { return }
+            }
+            self.linker.clear()
+        }
+        match process.env("KERN_DEV_LINKER") {
+            None => return
+            Some(path) => {
+                if !str.starts_with(path.as_view(), "/") { return }
+                lane := CompilerLane { executable: str.String.from(path.as_view()), live: Vec[CompilerChild].new(), emitted: 0usize }
+                // Overlap loading the LLD libraries with object compilation.
+                match lane.start(target, "KERNLLD1\n") { Ok(u) => {}; Err(e) => {} }
+                self.linker.push(Mutex[CompilerLane].new(lane))
+            }
+        }
+    }
+
+    func try_lld(view self, args: view[Vec[str.String]], marker: view[]u8, binary: view[]u8,
+                 paths: view[Vec[str.String]], dir: view[]u8, mac: bool) -> bool {
+        if self.linker.len() == 0usize || args.len() == 0usize { return false }
+        if mac != apple_linker(args.get(0usize).as_view()) { return false }
+        with lane := self.linker.get(0usize).lock() {
+            if lane.live.len() == 0usize { return false }
+            argv := str.String.new()
+            for i in 1usize..args.len() {
+                if args.get(i - 1usize).equals("-o") {
+                    argv.push_str(binary)
+                    argv.push(0u8)
+                    continue
+                }
+                // Apple passes ld-specific LTO options even for native objects.
+                if mac && skip_apple_option(args, i) { continue }
+                with arg := args.get(i) {
+                    if arg.equals(marker) {
+                        for path in paths.as_view() { argv.push_str(path.as_view()); argv.push(0u8) }
+                    } else { argv.push_str(arg.as_view()); argv.push(0u8) }
+                }
+            }
+            file := io.join(dir, "link.argv")
+            result := lane.live.at(0usize).link_request(file.as_view(), argv.as_view())
+            discard_file(file.as_view())
+            match result {
+                Ok(done) => {
+                    if done && linked_program(binary, mac) {
+                        lane.emitted = lane.emitted + 1usize
+                        return true
+                    }
+                }
+                Err(e) => {}
+            }
+            lane.live.clear()
+            discard_file(binary)
+        }
+        return false
+    }
+}
+
+// A reply alone cannot certify an output. Check executable permissions,
+// format, architecture and file type before retaining the new binary.
+func linked_program(path: view[]u8, mac: bool) -> bool {
+    if !executable_file(path) { return false }
+    match io.open_read(path) {
+        Err(e) => return false
+        Ok(file) => {
+            var h: [64]u8 = zero()
+            match file.read(h[:]) {
+                Err(e) => return false
+                Ok(n) => { if n != 64usize { return false } }
+            }
+            if mac {
+                return load_le[u32](h[:], 0usize) == 4277009103u32 &&
+                    load_le[u32](h[:], 4usize) == 16777228u32 && load_le[u32](h[:], 12usize) == 2u32
+            }
+            kind := load_le[u16](h[:], 16usize)
+            if kind != 2u16 && kind != 3u16 { return false }
+            match elf_target(h[:]) {
+                Some(target) => return target.equals("x86_64-unknown-linux-gnu")
+                None => return false
+            }
+        }
+    }
+}
+
+func skip_apple_option(args: view[Vec[str.String]], i: usize) -> bool {
+    if args.get(i).equals("-O0") { return true }
+    if args.get(i).equals("-lto_library") || args.get(i - 1usize).equals("-lto_library") { return true }
+    if args.get(i).equals("-mllvm") && i + 1usize < args.len() {
+        return args.get(i + 1usize).equals("-enable-linkonceodr-outlining")
+    }
+    return args.get(i - 1usize).equals("-mllvm") && args.get(i).equals("-enable-linkonceodr-outlining")
+}
+
+impl CompilerChild {
+    func link_request(edit self, file: view[]u8, argv: view[]u8) -> Result[bool, io.IoErr] {
+        io.write_file(file, argv)?
+        frame := str.String.new()
+        frame.push_u64(u64(len(file)))
+        frame.push(10u8)
+        frame.push_str(file)
+        return self.exchange(frame.as_view())
+    }
+}

@@ -29,7 +29,7 @@ def request(proc, expected, omitted, cases):
     return elapsed, result.get("objects")
 
 
-def measure(compiler, rounds, count, cases, writer, before, worker):
+def measure(compiler, rounds, count, cases, writer, before, worker, linker):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         root.joinpath("kern.mod").write_text('{"entry":"app.kern"}')
@@ -58,12 +58,16 @@ def measure(compiler, rounds, count, cases, writer, before, worker):
         if worker:
             streams["env"].pop("KERN_LLVM_WORKER", None)
             candidate["env"] = dict(streams["env"], KERN_LLVM_WORKER=str(worker))
+        if linker:
+            streams["env"].pop("KERN_DEV_LINKER", None)
+            candidate["env"] = dict(candidate["env"], KERN_DEV_LINKER=str(linker))
         samples = []
         with subprocess.Popen(first, **streams) as left, subprocess.Popen(second, **candidate) as right:
             for proc in (left, right):
                 request(proc, count, 0, cases)
             for i in range(1, rounds + 1):
-                source.write_text(body.replace("1u64", "2u64") if i % 2 else body)
+                # Vary the binary each time to include first-launch costs.
+                source.write_text(body.replace("1u64", f"{i + 1}u64"))
                 if i % 2:
                     left_ns, _ = request(left, expected, count - expected, cases)
                 right_ns, objects = request(right, 1, count - 1, cases)
@@ -80,6 +84,10 @@ def measure(compiler, rounds, count, cases, writer, before, worker):
                     if not objects or objects.get("worker_units") != 1:
                         raise RuntimeError(f"expected one worker-emitted object: {objects}")
                     row.append(objects["worker_units"])
+                if linker:
+                    if not objects or not objects.get("fast_link"):
+                        raise RuntimeError(f"link worker fell back: {objects}")
+                    row.append(1)
                 writer.writerow(row)
                 samples.append((left_ns, right_ns))
             for proc in (left, right):
@@ -95,6 +103,7 @@ def main():
     parser.add_argument("--compiler", type=Path, default=ROOT / "dist/bootstrap/kern-self")
     parser.add_argument("--before", type=Path, help="compare two compilers, both with --affected")
     parser.add_argument("--worker", type=Path, help="compare ordinary Clang with this persistent LLVM worker")
+    parser.add_argument("--linker", type=Path, help="compare the default linker with a persistent LLD helper")
     parser.add_argument("--rounds", type=int, default=10)
     args = parser.parse_args()
     if args.rounds < 1:
@@ -102,14 +111,17 @@ def main():
     writer = csv.writer(sys.stdout, lineterminator="\n")
     before = args.before.resolve() if args.before else None
     worker = args.worker.resolve() if args.worker else None
-    if worker and before is None:
+    linker = args.linker.resolve() if args.linker else None
+    if (worker or linker) and before is None:
         before = args.compiler.resolve()
     columns = ["before_ns", "after_ns", "units", "hits", "support_hits", "planned_link", "link_plan_reused"] if before else ["full_ns", "affected_ns"]
     if worker:
         columns.append("worker_units")
+    if linker:
+        columns.append("fast_link")
     writer.writerow(["tests", "cases_each", "round", *columns])
     for count, cases in [(4, 0), (64, 0), (4, 25)]:
-        measure(args.compiler.resolve(), args.rounds, count, cases, writer, before, worker)
+        measure(args.compiler.resolve(), args.rounds, count, cases, writer, before, worker, linker)
 
 
 if __name__ == "__main__":

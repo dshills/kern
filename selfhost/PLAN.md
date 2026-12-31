@@ -1020,6 +1020,12 @@ SDK or tool search paths. A match skips the probe and sets
 and the Homebrew LTO check still runs against the current objects.
 This metadata check cannot detect every in-place toolchain change. Restart
 the session after changing the installed toolchain. No plan is saved to disk.
+The [optional LLD worker](../docs/dev.md#optional-persistent-linker) accepts
+the current arguments for a validated native link. It runs in a separate
+process and uses the reentrant `lldMain` interface. Kern replaces the input
+and output slots for each request, checks the result and reports
+`objects.fast_link` only on success. The worker does a full link on each
+request. It retains the linker libraries and has no incremental link state.
 Script wrappers, unfamiliar commands and failed attempts use the ordinary
 Clang driver. See the [paired timings](../docs/reports/dev.md#self-hosted-debug-linking).
 The [Go driver](../docs/dev.md) runs guided searches in the interpreter.

@@ -170,6 +170,40 @@ python3 bench/dev/selfhost_tests.py --before /path/to/previous/kern-self --round
 
 ## Self-hosted debug linking
 
+### Persistent LLD
+
+On 31 December 2026 we compared the default linker with the
+[persistent LLD helper](../dev.md#optional-persistent-linker) in the same
+self-hosted compiler. Both sides reused Clang's link plan. Each cell
+shows median milliseconds from edit request to test result, default → LLD.
+The IR compiler column identifies how both sides compiled changed objects.
+
+| Host and driver | IR compiler | 4 tests | 64 tests | 25 property cases | krg repair |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Linux x86-64, Clang 18 | LLVM worker | 7.617 → 4.825 | 9.103 → 6.461 | 19.178 → 16.700 | 68.414 → 64.979 |
+| M4 Pro, Apple Clang 21 | LLVM worker | 103.743 → 96.170 | 104.339 → 94.951 | 184.188 → 177.270 | 134.553 → 120.509 |
+| M4 Pro, Homebrew Clang 23 | LLVM worker | 103.507 → 94.346 | 104.495 → 92.147 | 188.537 → 174.829 | 134.653 → 124.368 |
+| Linux x86-64, Clang 18 | Clang | 13.999 → 11.324 | 15.538 → 12.913 | 25.936 → 23.266 | 78.418 → 74.336 |
+| M4 Pro, Apple Clang 21 | Clang | 114.896 → 104.534 | 114.735 → 102.288 | 197.953 → 187.968 | 157.493 → 135.057 |
+| M4 Pro, Homebrew Clang 23 | Clang | 135.617 → 125.083 | 137.748 → 126.944 | 228.241 → 218.909 | 171.555 → 153.536 |
+
+The [small suites](dev/lld-worker.csv) used
+`python3 bench/dev/selfhost_tests.py --linker "$PWD/dist/bootstrap/kern-lld-worker" --rounds 12`.
+We set `KERN_LLVM_WORKER` for both sides of the LLVM worker runs.
+Request order alternated and each round changed the return value so the
+executable varied. LLD finished first in 203 of 216 pairs. The
+[krg workload](dev/lld-worker-krg.csv) alternated six pairs of sessions
+with two measured failure and repair cycles each. All three expected
+failures appeared and all four selected tests passed after every repair.
+All 360 measured LLD edits reported `fast_link`.
+
+These are warm session results. They exclude startup and the periodic
+restart. Linux used Gold and LLD 18, macOS used Xcode ld and LLD 23.
+In a separate 200-build run, the Linux helper's resident memory rose
+from about 53 to 63 MiB over the first 128 links. Kern restarted it on
+link 129 and memory returned to about 54 MiB. The Mac helper stayed
+around 36–39 MiB. Both sessions closed their helpers at EOF.
+
 ### Reusing Clang's linker command
 
 On 31 December 2026 we compared the compiler from `461240b` with session
