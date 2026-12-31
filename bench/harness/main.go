@@ -2,7 +2,7 @@
 // PLAN.md 2.6 and 3.4 (see bench/PROTOCOL.md for the per-program output line).
 //
 //	go run ./bench/harness [-runs 10] [-out bench/REPORT.md] [-only workload[,...]]
-//	    [-lang c,cpp,rust,go,kern] [-experiment] [-max-load 3.5] [-load-wait 30m]
+//	    [-lang c,cpp,rust,go,kern,blood,rattle] [-kern-bin path] [-experiment] [-max-load 3.5] [-load-wait 30m]
 //
 // Every row is built first; then the rows are measured in -runs interleaved
 // rounds, each running every row once with a workload's rows rotated by the
@@ -12,8 +12,8 @@
 // Rows are grouped by workload, then build configuration, then language.
 // C is built with `clang -O2`, C++ with `clang++ -O2 -std=c++20 -pthread`,
 // Rust with `cargo build --release`, Go with `go build`, and kern with
-// `kern build --opt=release` and `--opt=debug` (the driver is built once from
-// ./cmd/kern). Every `*.kern` file in bench/kern/<workload>/ is a separate
+// `kern build --opt=release` and `--opt=debug` (by default, build the driver once
+// from ./cmd/kern, or supply an existing compiler with -kern-bin). Every `*.kern` file in bench/kern/<workload>/ is a separate
 // row named by its file stem (e.g. packet_parser and packet_parser_simd).
 // Rows whose implementation directory does not exist are skipped and listed
 // in the report. Workloads with a failure path (bench/PROTOCOL.md) are run
@@ -23,6 +23,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -115,6 +116,7 @@ func (r *row) isMain() bool { return r.name == "" || r.name == r.workload }
 func (r *row) isFailureTwin() bool { return strings.HasSuffix(r.name, "_fail") }
 
 type toolchain struct {
+	kernDriver                                         string
 	clang, clangxx, rustc, cargo, goVer, blood, rattle string
 	warnings                                           []string
 }
@@ -128,6 +130,7 @@ func main() {
 	out := flag.String("out", "bench/REPORT.md", "report path (relative to the repository root)")
 	only := flag.String("only", "", "comma-separated workloads to run (default: all)")
 	langs := flag.String("lang", "c,cpp,rust,go,kern,blood,rattle", "comma-separated languages to run")
+	compiler := flag.String("kern-bin", "", "path to an existing Kern compiler (default: build the Go driver)")
 	experiment := flag.Bool("experiment", false, "run the [unproven] aliasing experiment on the vector workload")
 	flag.Parse()
 	if err := validateRuns(*runs); err != nil {
@@ -172,7 +175,16 @@ func main() {
 	rattleBin, rattleLibArgs, rattleSkip := rattle.Find()
 	rows := planRows(root, workloads, wantLang, bloodBin, rattleBin, rattleSkip)
 	kernBin := ""
-	if needsKern(rows) {
+	if needsKern(rows) && *compiler != "" {
+		kernBin, err = filepath.Abs(*compiler)
+		if err != nil {
+			fatalf("resolving -kern-bin: %v", err)
+		}
+		tc.kernDriver, err = describeCompiler(root, kernBin)
+		if err != nil {
+			fatalf("checking -kern-bin: %v", err)
+		}
+	} else if needsKern(rows) {
 		kernBin = filepath.Join(buildDir, "kern")
 		if msg, err := runCmd(root, "go", "build", "-o", kernBin, "./cmd/kern"); err != nil {
 			logf("building kern driver failed: %v: %s", err, msg)
@@ -757,6 +769,20 @@ func mapRuns(rs []runResult, f func(runResult) float64) []float64 {
 		out[i] = f(r)
 	}
 	return out
+}
+
+// Resolve the compiler before timing. Development builds often share the
+// same version string, so identify the supplied binary by content too.
+func describeCompiler(root, path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	version, err := runCmd(root, path, "--version")
+	if err != nil {
+		return "", fmt.Errorf("%s --version: %w: %s", path, err, firstLine(version))
+	}
+	return fmt.Sprintf("%s (SHA-256 %x)", firstLine(version), sha256.Sum256(data)), nil
 }
 
 // readToolchain records the installed tool versions and compares their

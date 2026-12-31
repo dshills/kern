@@ -139,7 +139,11 @@ func writeReport(root string, tc toolchain, workloads []string, rows []*row, run
 	if loads != "" {
 		fmt.Fprintf(&b, "- %s\n", loads)
 	}
-	b.WriteString("- the kern driver is built once with `go build ./cmd/kern`; kern compile times are for `kern build` alone\n")
+	if tc.kernDriver != "" {
+		fmt.Fprintf(&b, "- Kern compiler supplied with `-kern-bin`: %s. Compile times cover `kern build` alone.\n", tc.kernDriver)
+	} else {
+		b.WriteString("- the kern driver is built once with `go build ./cmd/kern`; kern compile times are for `kern build` alone\n")
+	}
 	b.WriteString("- the reserved extension column is always \"no\" in Phase 2; only the user-level row (§2.3(a)) exists per workload in this phase\n")
 	b.WriteString("- threads: the workload's thread count (workers + the main thread where it feeds work); failure path: the failures= count printed by the KERN_BENCH_FAIL=1 run, n/a when the workload has no failure path or the program prints no failures field\n")
 	if la := loadAverage(); la != "" {

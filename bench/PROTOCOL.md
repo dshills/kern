@@ -33,6 +33,16 @@ ops=<N> ns=<total elapsed nanoseconds> p50=<ns per op> p99=<ns per op> checksum=
 | wal | 2,000,000 | append of 64-byte records to an in-memory log with a running CRC, then replay |
 | packet_parser | 10,000,000 | parse of a 32-byte header from a byte buffer into a header struct and a checksum over the payload view |
 
+By default the harness builds the Go driver once. To measure a self-hosted
+compiler, supply its executable explicitly. For example, from the repository
+root run
+```sh
+go run ./bench/harness -kern-bin dist/bootstrap/kern-self -out /tmp/kern-self-report.md
+```
+The report records the supplied compiler's version and SHA-256 digest.
+The compiler must remain unchanged throughout the run. Use a distinct
+report path for each compiler.
+
 The harness (`bench/harness`, Go) builds every implementation, then measures
 them in interleaved rounds (`-runs`, default 10, at least 5): each round runs
 every row once, workload after workload, with a workload's rows in an order
