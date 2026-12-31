@@ -6,6 +6,74 @@ Kern compilers on identical source. Measure the Go language separately
 using the equivalent generated Go program. Keep fresh checks, debug
 builds and persistent edits separate from release builds.
 
+## Cross-unit LLVM declarations
+
+On 31 December 2026 we compared `ba265cb` and `910c7e6` on the same
+updated source. The [planner](../../selfhost/ir/units.kern) records
+references once after choosing imported bodies. Previously every unit
+received every other function's signature. Changing a signature could
+therefore invalidate objects that never used that function.
+
+### Editing a return type
+
+The [signature benchmark](../../bench/dev/signature.py) opens a new
+`kern dev --stdio` session for each sample. It runs the program once,
+changes a helper's return type and literal suffix from `u32` to `u16`,
+then times the next `run` request through receipt of the reply. Both
+runs must print `42`. The two signatures have equal source lengths,
+so line offsets stay fixed. The program has 512 unused functions to
+exercise the eight-unit cache. This isolates signature invalidation.
+
+| Host | Median before | Median after | Time saved | Object hits |
+| --- | ---: | ---: | ---: | ---: |
+| [Linux Ryzen 7 9800X3D](dev/linux-decls-signature.csv) | 81.87 ms | 30.45 ms | 62.8% | 0 → 6 |
+| [macOS M4 Pro](dev/m4pro-decls-signature.csv) | 401.19 ms | 187.18 ms | 53.3% | 0 → 6 |
+
+Only the caller and callee units rebuilt. The new compiler won all
+12 pairs on each host after one warmup pair, alternating order.
+Edits to shared layouts, locations or widely used functions may
+invalidate more units. To repeat, set the two absolute compiler paths
+and run from the checkout root.
+
+```sh
+KERN_ROOT="$PWD" python3 bench/dev/signature.py "$BEFORE" "$AFTER"
+```
+
+### Size and clean builds
+
+We captured the LLVM files passed to Clang for clean release builds.
+The table counts `declare hidden` signatures for `@f.N`, excluding
+definitions and imported bodies. No unreferenced `@f.N` declarations
+remained in either workload. The fixed runtime and intrinsic prelude
+still includes declarations shared across units.
+
+| Host | Workload | Function declarations | Total LLVM bytes |
+| --- | --- | ---: | ---: |
+| [Linux, 16 units](dev/linux-decls-declarations.csv) | Compiler | 22,708 → 2,847 | 27,561,096 → 26,041,154 |
+| Clang 18.1.3 | Stress | 3,615 → 736 | 6,656,451 → 6,447,065 |
+| [Mac, 14 units](dev/m4pro-decls-declarations.csv) | Compiler | 19,434 → 2,690 | 26,636,820 → 25,326,110 |
+| Clang 23.1.8 | Stress | 3,102 → 671 | 6,488,769 → 6,309,389 |
+
+Clean build results were mixed. The Mac compiler rebuild took 2.6%
+longer. Median milliseconds
+below follow the [paired build and runtime procedures](#untraced-build-and-runtime-checks).
+
+| Task | Pairs | Linux before → after | Mac before → after |
+| --- | ---: | ---: | ---: |
+| Build Kern | 6 | [2,102 → 2,091](dev/linux-decls-self-build.csv) | [1,860 → 1,908](dev/m4pro-decls-self-build.csv) |
+| Stress release | 6 | [614 → 609](dev/linux-decls-paired.csv) | [736 → 791](dev/m4pro-decls-paired.csv) |
+| Stress release repeat | 12 | [613 → 612](dev/linux-decls-release.csv) | [647 → 654](dev/m4pro-decls-release.csv) |
+| Run 512 stress iterations | 24 | 33.98 → 34.02 | 38.65 → 38.91 |
+| Rebuilt compiler checks itself | 12 | [151.75 → 151.75](dev/linux-decls-compiler-runtime.csv) | [127.55 → 127.35](dev/m4pro-decls-compiler-runtime.csv) |
+| Rebuilt compiler emits LLVM | 12 | 417.01 → 416.98 | 391.75 → 392.25 |
+
+In six additional pairs a Clang wrapper recorded the monotonic time
+when the first program object job started. This includes parsing,
+checking, LLVM emission and process launch. On [Linux](dev/linux-decls-stages.csv)
+the median moved from 404 to 410 ms for Kern and 77 to 74 ms for
+stress. On [Mac](dev/m4pro-decls-stages.csv) it moved from 434 to
+419 ms for Kern and 85 to 83 ms for stress.
+
 ## Limiting imported function copies
 
 On 31 December 2026 we compared the compiler at `32a60f3` with the
@@ -453,10 +521,9 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Measure the remaining cost of emitting LLVM.** Profile the time Kern
-   spends assembling parallel units, including repeated declarations,
-   and separate that from Clang time. Recheck Mac release and debug
-   builds under steady load.
+1. **Profile repeated helper definitions.** Measure how much Clang work
+   goes to generated drop and collection helpers in each unit before
+   deciding whether to specialize their emission.
 2. **Measure the remaining cost on real projects.** Repeat on the compiler
    itself, a small CLI and a vector-heavy application. Include a one-body
    edit with `kern dev` open. Check generated code, trap locations, bounds
