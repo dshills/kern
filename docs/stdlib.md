@@ -179,6 +179,12 @@ unreachable or out-of-range node, before the first search and after a failed
 search. A bad edge target gives `BadPrereq(index)` and an invalid source
 gives `BadRoot(0)`. Each search takes O(V + E) time and reuses O(V) storage.
 
+For the minimum distance from any of several sources, use
+`d.measure_many(offsets, targets, sources)`. A single search visits each
+reachable node once. Repeated sources have no effect. An empty list leaves
+every node unreachable. `BadRoot(i)` identifies the first invalid source
+by its position in the list.
+
 To find distances **to** one destination, reverse the edges first with
 `back := graph.transpose(offsets, targets)?`, then call
 `d.measure(back.offsets(), back.targets(), destination)`. The result owns
@@ -381,6 +387,13 @@ Push finite values into `stats.Summary.new()` or initialize with
 Means and population variances require at least one observation. Sample
 variance requires two. Undefined results return `None`. Floating-point
 rounding can depend on merge order, and extreme values may overflow.
+
+For paired finite observations, start with `c := stats.Covariance.new()`
+and call `c.push(x, y)`. Use `c.merge(other)` for disjoint batches.
+`population_covariance()` returns `None` for an empty stream and zero for
+a single pair. `sample_covariance()` needs at least two pairs. Both use
+constant space. Large offsets can reduce precision, and products of
+extreme deviations can overflow.
 
 ## Procedural textures and media output
 
@@ -674,7 +687,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/sort` | Hosted & freestanding | `sort.by`, an unstable in-place sort of Copy values with O(n log n) worst-case time and constant extra space |
 | `std/spatial` | Hosted & freestanding | Axis-aligned boxes, rays and their intersection intervals, over `std/geometry` vectors |
 | `std/window` | Hosted & freestanding | Moving mean of up to 4,194,304 recent `i32` samples in caller-owned storage, with an exact `i64` sum and constant-time updates. |
-| `std/stats` | Hosted & freestanding | `Summary`, a mergeable running count, minimum, maximum, mean and variance of finite `f64` values, without allocation |
+| `std/stats` | Hosted & freestanding | `Summary`, a mergeable running count, minimum, maximum, mean and variance of finite `f64` values. `Covariance` summarizes paired observations. Neither allocates. |
 | `std/units` | Hosted & freestanding | Checked byte-size conversions, integer parsing and IEC or SI display without allocation. |
 | `std/url` | Hosted & freestanding | URI reference splitting and percent-encoding, without allocation or name resolution |
 | `std/utf8` | Hosted & freestanding | `Cursor` for forward and backward traversal of Unicode scalars with byte bounds, and `count`. It reports the offset of malformed bytes. |

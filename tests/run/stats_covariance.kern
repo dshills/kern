@@ -1,0 +1,249 @@
+//! phase: 6
+//! expect: output
+module stats_covariance
+import "std/stats"
+import "std/str"
+
+func abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { return -x }
+    return x
+}
+
+func is_none(o: Option[f64]) -> bool {
+    match o {
+        None => return true
+        Some(v) => return false
+    }
+}
+
+// near is false for None, NaN and infinities.
+func near(o: Option[f64], expected: f64, tol: f64) -> bool {
+    match o {
+        Some(v) => return abs_f64(v - expected) <= tol
+        None => return false
+    }
+}
+
+func show(o: Option[f64]) {
+    match o {
+        Some(v) => {
+            s := str.String.new()
+            s.push_f64(v)
+            print_str(s.as_view())
+        }
+        None => print_str("None")
+    }
+}
+
+func report(label: view[]u8, ok: bool) {
+    print_str(label)
+    if ok {
+        print_str(" ok")
+    } else {
+        print_str(" FAIL")
+    }
+    println()
+}
+
+// verify checks the count and both covariances, for two or more pairs.
+func verify(label: view[]u8, c: stats.Covariance, n: u64, co: f64, tol: f64) {
+    pop := co / f64(n)
+    sam := co / f64(n - 1u64)
+    ok := c.count() == n && !c.is_empty() && near(c.population_covariance(), pop, tol) && near(c.sample_covariance(), sam, tol)
+    report(label, ok)
+    if !ok {
+        print_str("  got n=")
+        print_u64(c.count())
+        print_str(" pop=")
+        show(c.population_covariance())
+        print_str(" sample=")
+        show(c.sample_covariance())
+        print_str(" want pop=")
+        show(Some(pop))
+        print_str(" sample=")
+        show(Some(sam))
+        println()
+    }
+}
+
+// two_pass is the reference co-moment: means first, then products of
+// deviations. Offsets are subtracted before summing, so the reference stays
+// accurate for data far from zero.
+func two_pass(xs: view[]f64, ys: view[]f64) -> f64 {
+    n := f64(u64(len(xs)))
+    ox := xs[0usize]
+    oy := ys[0usize]
+    var mx: f64 = 0.0f64
+    var my: f64 = 0.0f64
+    for i in 0usize..len(xs) {
+        mx = mx + (xs[i] - ox)
+        my = my + (ys[i] - oy)
+    }
+    mx = mx / n
+    my = my / n
+    var co: f64 = 0.0f64
+    for i in 0usize..len(xs) {
+        co = co + (xs[i] - ox - mx) * (ys[i] - oy - my)
+    }
+    return co
+}
+
+// of_range accumulates the pairs with indices lo..hi.
+func of_range(xs: view[]f64, ys: view[]f64, lo: usize, hi: usize) -> stats.Covariance {
+    var c: stats.Covariance = stats.Covariance.new()
+    for i in lo..hi {
+        c.push(xs[i], ys[i])
+    }
+    return c
+}
+
+func merged(a: stats.Covariance, b: stats.Covariance) -> stats.Covariance {
+    var c: stats.Covariance = a
+    c.merge(b)
+    return c
+}
+
+func pair(x0: f64, y0: f64, x1: f64, y1: f64) -> stats.Covariance {
+    var c: stats.Covariance = stats.Covariance.new()
+    c.push(x0, y0)
+    c.push(x1, y1)
+    return c
+}
+
+// scaled returns `x * 10^e`. Float literals have no exponent form.
+func scaled(x: f64, e: usize) -> f64 {
+    var r: f64 = x
+    for i in 0usize..e {
+        r = r * 10.0f64
+    }
+    return r
+}
+
+// check_stream compares sequential, split and folded accumulation of 200
+// deterministic noisy pairs, `y = slope * x + noise`, with the reference.
+func check_stream(label: view[]u8, off_x: f64, off_y: f64, slope: f64, tol: f64) {
+    xs := Vec[f64].new()
+    ys := Vec[f64].new()
+    var state: u64 = 12345u64
+    for i in 0usize..200usize {
+        state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+        u := f64(state / 65536u64 % 1000u64) / 8.0f64
+        state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+        e := f64(state / 65536u64 % 100u64) / 8.0f64
+        xs.push(off_x + u)
+        ys.push(off_y + slope * u + e)
+    }
+    co := two_pass(xs.as_view(), ys.as_view())
+    print_str(label)
+    println()
+    report("  sign", (co < 0.0f64) == (slope < 0.0f64))
+    verify("  sequential", of_range(xs.as_view(), ys.as_view(), 0usize, 200usize), 200u64, co, tol)
+    verify("  swapped", of_range(ys.as_view(), xs.as_view(), 0usize, 200usize), 200u64, co, tol)
+    var splits_ok: bool = true
+    for cut in 0usize..201usize {
+        a := of_range(xs.as_view(), ys.as_view(), 0usize, cut)
+        b := of_range(xs.as_view(), ys.as_view(), cut, 200usize)
+        ab := merged(a, b)
+        ba := merged(b, a)
+        if ab.count() != 200u64 || ba.count() != 200u64 || !near(ab.population_covariance(), co / 200.0f64, tol) || !near(ba.sample_covariance(), co / 199.0f64, tol) {
+            splits_ok = false
+        }
+    }
+    report("  every split, both orders", splits_ok)
+    a := of_range(xs.as_view(), ys.as_view(), 0usize, 17usize)
+    b := of_range(xs.as_view(), ys.as_view(), 17usize, 130usize)
+    c := of_range(xs.as_view(), ys.as_view(), 130usize, 200usize)
+    verify("  left fold", merged(merged(a, b), c), 200u64, co, tol)
+    verify("  right fold", merged(a, merged(b, c)), 200u64, co, tol)
+}
+
+func main() {
+    // Empty and singleton.
+    empty := stats.Covariance.new()
+    report("empty", empty.count() == 0u64 && empty.is_empty() && is_none(empty.population_covariance()) && is_none(empty.sample_covariance()))
+    both := merged(empty, empty)
+    report("empty merge", both.is_empty() && is_none(both.population_covariance()))
+    x01 := [42.5f64, 44.5f64]
+    y01 := [-7.0f64, -10.0f64]
+    one := of_range(x01, y01, 0usize, 1usize)
+    report("singleton", one.count() == 1u64 && !one.is_empty() && near(one.population_covariance(), 0.0f64, 0.0f64) && is_none(one.sample_covariance()))
+
+    // Known results: x devs (-2,-1,0,1,2), y devs (-4,0,-2,2,4), co = 18.
+    xs := [1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64]
+    ys := [2.0f64, 6.0f64, 4.0f64, 8.0f64, 10.0f64]
+    five := of_range(xs, ys, 0usize, 5usize)
+    tiny := 0.000000000001f64
+    verify("known", five, 5u64, 18.0f64, tiny)
+    verify("merge empty right", merged(five, empty), 5u64, 18.0f64, tiny)
+    verify("merge empty left", merged(empty, five), 5u64, 18.0f64, tiny)
+    verify("merge itself", merged(five, five), 10u64, 36.0f64, tiny)
+    verify("merge leaves operands", five, 5u64, 18.0f64, tiny)
+    verify("two singletons", merged(one, of_range(x01, y01, 1usize, 2usize)), 2u64, -3.0f64, tiny)
+    // co(x, x) is M2, so it must agree with Summary.
+    verify("matches Summary", of_range(ys, ys, 0usize, 5usize), 5u64, stats.Summary.from_slice(ys).m2(), tiny)
+    // Perfectly anticorrelated: y = -3x, co = -30.
+    down := [-3.0f64, -6.0f64, -9.0f64, -12.0f64, -15.0f64]
+    verify("negative", of_range(xs, down, 0usize, 5usize), 5u64, -30.0f64, tiny)
+
+    // Streams against the two-pass reference.
+    check_stream("positive stream", 0.0f64, 0.0f64, 2.0f64, 0.000000001f64)
+    check_stream("negative stream", 0.0f64, 0.0f64, -0.5f64, 0.000000001f64)
+    base := 1000000000.0f64
+    check_stream("offset 1e9", base, -base, 2.0f64, 0.0001f64)
+    check_stream("offset 1e9 negative", -base, base, -0.5f64, 0.0001f64)
+    check_stream("offset 1e12", base * 1000.0f64, base * 1000.0f64, -2.0f64, 0.1f64)
+
+    // A constant variable gives exactly zero, pushed or merged, even where
+    // the other variable's differences are extreme.
+    big := scaled(1.0f64, 308usize)
+    var flat_x: stats.Covariance = stats.Covariance.new()
+    var flat_y: stats.Covariance = stats.Covariance.new()
+    var flat: stats.Covariance = stats.Covariance.new()
+    for i in 0u64..100u64 {
+        flat_x.push(0.1f64, f64(i * i))
+        flat_y.push(base + f64(i * i), 0.1f64)
+        flat.push(0.1f64, base)
+    }
+    verify("constant x", flat_x, 100u64, 0.0f64, 0.0f64)
+    verify("constant y", flat_y, 100u64, 0.0f64, 0.0f64)
+    verify("constant both", flat, 100u64, 0.0f64, 0.0f64)
+    verify("constant merge", merged(flat_x, flat), 200u64, 0.0f64, 0.0f64)
+    wide := pair(0.1f64, -big, 0.1f64, big)
+    verify("constant x, extreme y", wide, 2u64, 0.0f64, 0.0f64)
+    var lows: stats.Covariance = stats.Covariance.new()
+    var highs: stats.Covariance = stats.Covariance.new()
+    for i in 0usize..100usize {
+        lows.push(0.1f64, -big)
+        highs.push(0.1f64, big)
+    }
+    verify("constant x, extreme merge", merged(lows, highs), 200u64, 0.0f64, 0.0f64)
+
+    // A difference that overflows still gives a representable covariance:
+    // devs -/+1e308 and -/+0.25, so population = 1e308 / 4. A third pair at
+    // (0, 1) depends on the mean being right: sum = 1e308 / 2 still, over 3.
+    slack := scaled(1.0f64, 293usize)
+    var far_x: stats.Covariance = pair(-big, 0.0f64, big, 0.5f64)
+    var far_y: stats.Covariance = pair(0.0f64, -big, 0.5f64, big)
+    report("extreme x", near(far_x.population_covariance(), big / 4.0f64, slack))
+    report("extreme y", near(far_y.population_covariance(), big / 4.0f64, slack))
+    far_x.push(0.0f64, 1.0f64)
+    far_y.push(1.0f64, 0.0f64)
+    report("extreme x mean", near(far_x.population_covariance(), big / 6.0f64, slack))
+    report("extreme y mean", near(far_y.population_covariance(), big / 6.0f64, slack))
+
+    // Overflowed co-moments: an infinity of either sign, NaN when they meet.
+    up := pair(-big, -big, big, big)
+    fall := pair(-big, big, big, -big)
+    match up.population_covariance() {
+        Some(v) => report("overflow positive", v > big && v - v != 0.0f64)
+        None => report("overflow positive", false)
+    }
+    match fall.sample_covariance() {
+        Some(v) => report("overflow negative", v < -big && v - v != 0.0f64)
+        None => report("overflow negative", false)
+    }
+    match merged(up, fall).population_covariance() {
+        Some(v) => report("overflow opposed", v != v)
+        None => report("overflow opposed", false)
+    }
+}

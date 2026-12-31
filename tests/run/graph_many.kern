@@ -1,0 +1,258 @@
+//! phase: 6
+//! expect: output
+//! test-hooks: true
+// std/graph Distances.measure_many: the nearest of several sources, repeated
+// sources, no sources, sources that are not nodes, the order of errors, stale
+// results, workspace reuse and allocation failure, a long ring, and generated
+// graphs compared with the minimum of one measure for each source.
+module run
+import "std/graph"
+
+func check(ok: bool, what: view[]u8) {
+    if !ok {
+        print_str("FAILED: ")
+        print_str(what)
+        println()
+    }
+}
+
+func print_at(what: view[]u8, at: usize) {
+    print_str(what)
+    print_str(" at ")
+    print_u64(u64(at))
+}
+
+// show prints the outcome and the distance to each of the nodes 0..nodes,
+// with - for None.
+func show(label: view[]u8, d: view[graph.Distances], r: Result[(), graph.GraphErr], nodes: usize) {
+    print_str(label)
+    print_str(": ")
+    match r {
+        Ok(u) => print_str("ok")
+        Err(e) => {
+            match e {
+                BadOffset(at) => print_at("bad offset", at)
+                BadPrereq(at) => print_at("bad target", at)
+                BadRoot(at) => print_at("bad source", at)
+                Cycle => print_str("cycle")
+                NoMemory => print_str("no memory")
+            }
+        }
+    }
+    print_str(" [")
+    for v in 0usize..nodes {
+        if v > 0usize { print_str(" ") }
+        match d.to(v) {
+            Some(n) => print_u64(u64(n))
+            None => print_str("-")
+        }
+    }
+    print_str("]")
+    println()
+}
+
+// measure shows two nodes more than the graph has, or than the largest graph
+// here if the call fails, so that a stale distance would be seen.
+func measure(label: view[]u8, d: edit[graph.Distances], offsets: view[]usize, targets: view[]usize, sources: view[]usize) {
+    r := d.measure_many(offsets, targets, sources)
+    var nodes: usize = 9usize
+    match r {
+        Ok(u) => { nodes = len(offsets) + 1usize }
+        Err(e) => { }
+    }
+    show(label, d, r, nodes)
+}
+
+func roll(seed: edit[u64], bound: usize) -> usize {
+    seed = wrapping_add(wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+    return usize((seed >> 33u32) % u64(bound))
+}
+
+// compare measures from all the sources at once with many, and from each
+// alone with one, and returns the number of nodes reached. The reference is
+// the minimum of the separate distances, where n stands for no path.
+func compare(many: edit[graph.Distances], one: edit[graph.Distances], offsets: view[]usize, targets: view[]usize, sources: view[]usize) -> usize {
+    n := len(offsets) - 1usize
+    nearest := Vec[usize].new()
+    nearest.resize(n, n)
+    for source in sources {
+        match one.measure(offsets, targets, source) {
+            Ok(u) => { }
+            Err(e) => check(false, "measure refused a generated graph")
+        }
+        for v in 0usize..n {
+            match one.to(v) {
+                Some(got) => { if got < nearest.get(v) { nearest.at(v) = got } }
+                None => { }
+            }
+        }
+    }
+    match many.measure_many(offsets, targets, sources) {
+        Ok(u) => { }
+        Err(e) => check(false, "measure_many refused a generated graph")
+    }
+    var reached: usize = 0usize
+    for v in 0usize..n {
+        match many.to(v) {
+            Some(got) => {
+                check(got < n && got == nearest.get(v), "wrong distance")
+                reached = reached + 1usize
+            }
+            None => check(nearest.get(v) == n, "a reachable node has no distance")
+        }
+    }
+    match many.to(n) {
+        Some(got) => check(false, "a distance past the last node")
+        None => { }
+    }
+    return reached
+}
+
+// generated compares graphs whose sizes go up and down, all with the same two
+// workspaces. There are from none to twice as many sources as nodes, so many
+// are repeated.
+func generated(many: edit[graph.Distances], one: edit[graph.Distances]) {
+    var seed: u64 = 41u64
+    var reached: usize = 0usize
+    var apart: usize = 0usize
+    var repeated: usize = 0usize
+    var none: usize = 0usize
+    for round in 0usize..150usize {
+        n := 1usize + roll(seed, 12usize)
+        offsets := Vec[usize].new()
+        targets := Vec[usize].new()
+        sources := Vec[usize].new()
+        offsets.push(0usize)
+        for v in 0usize..n {
+            for k in 0usize..roll(seed, 3usize) { targets.push(roll(seed, n)) }
+            offsets.push(targets.len())
+        }
+        most := roll(seed, 2usize * n + 1usize)
+        for k in 0usize..roll(seed, most + 1usize) { sources.push(roll(seed, n)) }
+        if sources.len() == 0usize { none = none + 1usize }
+        if sources.len() > n { repeated = repeated + 1usize }
+        met := compare(many, one, offsets.as_view(), targets.as_view(), sources.as_view())
+        reached = reached + met
+        apart = apart + (n - met)
+    }
+    check(reached > 200usize && apart > 200usize, "the generated graphs are too alike")
+    check(repeated > 5usize && none > 5usize, "the generated sources are too alike")
+    print_str("generated: compared")
+    println()
+}
+
+// deep is a ring 0 -> 1 -> 2 and so on back to 0, with sources at 0 and
+// two thirds of the way around.
+func deep(d: edit[graph.Distances]) {
+    n := 9000usize
+    second := 6000usize
+    offsets := Vec[usize].new()
+    targets := Vec[usize].new()
+    offsets.push(0usize)
+    for v in 0usize..n {
+        targets.push((v + 1usize) % n)
+        offsets.push(targets.len())
+    }
+    sources := [second, 0usize]
+    match d.measure_many(offsets.as_view(), targets.as_view(), sources) {
+        Ok(u) => { }
+        Err(e) => check(false, "a deep ring is refused")
+    }
+    for v in 0usize..n {
+        match d.to(v) {
+            Some(got) => check(got == v % second, "a deep ring has a wrong distance")
+            None => check(false, "a deep ring is cut short")
+        }
+    }
+    print_str("deep: measured")
+    println()
+}
+
+func main() {
+    d := graph.Distances.new()
+    none := Vec[usize].new()
+
+    // 0 -> 1, 0 -> 2, 1 -> 3, 2 -> 3 (twice), 3 -> 4, 0 -> 4 comes last;
+    // 5 -> 0 only leads in, and 6 is isolated.
+    offsets := [0usize, 3usize, 4usize, 6usize, 7usize, 7usize, 8usize, 8usize]
+    targets := [1usize, 2usize, 4usize, 3usize, 3usize, 3usize, 4usize, 0usize]
+    only := [0usize]
+    pair := [5usize, 3usize]
+    turned := [3usize, 5usize]
+    every := [6usize, 5usize, 4usize, 3usize, 2usize, 1usize, 0usize]
+    measure("one source", d, offsets, targets, only)
+    measure("two sources", d, offsets, targets, pair)
+    measure("other order", d, offsets, targets, turned)
+    measure("every node", d, offsets, targets, every)
+
+    // More sources than nodes, so a slot for each would overflow the queue.
+    same := [2usize, 2usize, 2usize, 2usize, 2usize, 2usize, 2usize, 2usize, 2usize, 2usize]
+    mixed := [6usize, 1usize, 6usize, 2usize, 1usize, 1usize, 2usize, 6usize, 1usize, 6usize]
+    measure("repeated", d, offsets, targets, same)
+    measure("repeated, mixed", d, offsets, targets, mixed)
+    single := [0usize, 0usize]
+    zeros := [0usize, 0usize, 0usize]
+    measure("one node, repeated", d, single, none.as_view(), zeros)
+
+    // No sources replace the last result with one that reaches nothing.
+    empty := [0usize]
+    measure("before", d, offsets, targets, only)
+    measure("no sources", d, offsets, targets, none.as_view())
+    measure("no nodes, no sources", d, empty, none.as_view(), none.as_view())
+
+    // Each failure follows a success, whose distances must not remain.
+    beyond := wrapping_sub(0usize, 1usize)
+    first_bad := [7usize, 0usize]
+    later_bad := [0usize, 6usize, beyond, 7usize]
+    two := [0usize, 1usize]
+    short := [0usize, 1usize, 1usize]
+    narrow := [0usize, 2usize]
+    measure("before", d, offsets, targets, only)
+    measure("source 0 of 2", d, offsets, targets, first_bad)
+    measure("before", d, offsets, targets, only)
+    measure("source 2 of 4", d, offsets, targets, later_bad)
+    measure("before", d, offsets, targets, only)
+    measure("no nodes", d, empty, none.as_view(), only)
+    measure("before", d, offsets, targets, only)
+    measure("no offsets", d, none.as_view(), none.as_view(), none.as_view())
+    measure("before", d, offsets, targets, only)
+    measure("target, no sources", d, narrow, two, none.as_view())
+
+    // Offsets are reported before targets, and targets before sources.
+    wild := [9usize, 9usize]
+    measure("offsets first", d, short, wild, later_bad)
+    measure("targets second", d, narrow, two, later_bad)
+
+    // A bad source is reported before memory is asked for: the failure stays
+    // pending until the next call, which needs a workspace.
+    small := graph.Distances.new()
+    testing.fail_next_alloc()
+    measure("source before memory", small, offsets, targets, later_bad)
+    measure("empty before memory", small, offsets, targets, none.as_view())
+    measure("oom", small, offsets, targets, pair)
+    measure("after oom", small, offsets, targets, pair)
+
+    // The workspace is large enough now, for any number of sources, so the
+    // failure stays pending until try_reserve asks for more.
+    testing.fail_next_alloc()
+    measure("reused", small, offsets, targets, mixed)
+    measure("reused, smaller", small, single, none.as_view(), zeros)
+    measure("reused, larger", small, offsets, targets, turned)
+    match small.try_reserve(1000usize) {
+        Ok(u) => check(false, "a large enough workspace allocated")
+        Err(e) => { }
+    }
+    show("kept", small, Ok(()), 8usize)
+
+    // measure and measure_many replace each other's results.
+    alone := small.measure(offsets, targets, 2usize)
+    show("measure after", small, alone, 8usize)
+    measure("measure_many after", small, offsets, targets, pair)
+    refused := small.measure(offsets, targets, 7usize)
+    show("bad measure after", small, refused, 9usize)
+
+    one := graph.Distances.new()
+    generated(d, one)
+    deep(d)
+    measure("after deep", d, offsets, targets, pair)
+}

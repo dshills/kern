@@ -1,0 +1,59 @@
+empty ok
+empty merge ok
+singleton ok
+known ok
+merge empty right ok
+merge empty left ok
+merge itself ok
+merge leaves operands ok
+two singletons ok
+matches Summary ok
+negative ok
+positive stream
+  sign ok
+  sequential ok
+  swapped ok
+  every split, both orders ok
+  left fold ok
+  right fold ok
+negative stream
+  sign ok
+  sequential ok
+  swapped ok
+  every split, both orders ok
+  left fold ok
+  right fold ok
+offset 1e9
+  sign ok
+  sequential ok
+  swapped ok
+  every split, both orders ok
+  left fold ok
+  right fold ok
+offset 1e9 negative
+  sign ok
+  sequential ok
+  swapped ok
+  every split, both orders ok
+  left fold ok
+  right fold ok
+offset 1e12
+  sign ok
+  sequential ok
+  swapped ok
+  every split, both orders ok
+  left fold ok
+  right fold ok
+constant x ok
+constant y ok
+constant both ok
+constant merge ok
+constant x, extreme y ok
+constant x, extreme merge ok
+extreme x ok
+extreme y ok
+extreme x mean ok
+extreme y mean ok
+overflow positive ok
+overflow negative ok
+overflow opposed ok

@@ -20,7 +20,7 @@
 // Every operation is iterative, so depth is limited by memory and not by
 // the native stack. Ordering takes O(V + E) time and O(V) space.
 //
-// Distances counts the edges on a shortest path from one node to each node
+// Distances counts the edges on a shortest path from a source to each node
 // of a directed graph in the same form, in the same time and space. The
 // outgoing edges of v lead to targets[offsets[v]:offsets[v + 1]].
 //
@@ -28,6 +28,12 @@
 //     d.measure(offsets, targets, 1usize)?
 //     d.to(2usize)                        // Some(1), by the edge 1 -> 2
 //     d.to(0usize)                        // None: no edge leads back to 0
+//
+// measure_many takes several sources, and counts from the nearest of them:
+//
+//     sources := [0usize, 1usize]
+//     d.measure_many(offsets, targets, sources)?
+//     d.to(2usize)                        // Some(1)
 //
 // transpose turns every edge of such a graph around, so that what leads to a
 // node can be followed as what leads from it. The result is a graph in the
@@ -47,9 +53,9 @@
 module graph
 
 // GraphErr is why a graph could not be ordered, measured or transposed.
-// For Distances.measure and transpose, prereqs refers to the targets array.
-// The source of measure is its only root, so a source that is not a node is
-// BadRoot(0).
+// For Distances and transpose, prereqs refers to the targets array. The roots
+// of Distances.measure_many are its sources. The source of measure is its
+// only root, so a source that is not a node is BadRoot(0).
 union GraphErr {
     // offsets[at] is wrong: absent (offsets is empty), not 0 at the start,
     // smaller than the entry before it, past the end of prereqs, or, for
@@ -66,8 +72,8 @@ union GraphErr {
 }
 
 // check validates a graph, reporting offsets before prereqs, and returns
-// its number of nodes. sort, closure, measure and transpose do this
-// themselves.
+// its number of nodes. sort, closure, measure, measure_many
+// and transpose do this themselves.
 func check(offsets: view[]usize, prereqs: view[]usize) -> Result[usize, GraphErr] {
     if len(offsets) == 0usize { return Err(BadOffset(0usize)) }
     n := len(offsets) - 1usize
@@ -258,16 +264,25 @@ impl Sorter {
 // nodes.
 const unreached: usize = wrapping_sub(0usize, 1usize)
 
-// spread writes the distance from source to each node it reaches to dist,
-// whose entries must all be unreached. It is a breadth-first search with
-// queue as its queue: nodes are met in order of distance, so the first
-// distance given to a node is its shortest. A node is queued only when first
-// met, so a queue of one slot per node is enough.
+// spread fills a caller-provided distance array from a single source.
+// Initialize every distance to unreached and provide one queue slot per node.
 func spread(offsets: view[]usize, targets: view[]usize, source: usize, dist: edit[]usize, queue: edit[]usize) {
-    dist[source] = 0usize
-    queue[0usize] = source
+    sources := [source]
+    spread_many(offsets, targets, sources, dist, queue)
+}
+
+// Seed the queue with each distinct source at distance zero. Every node
+// enters the queue once at most, on its first and therefore shortest visit.
+func spread_many(offsets: view[]usize, targets: view[]usize, sources: view[]usize, dist: edit[]usize, queue: edit[]usize) {
     var head: usize = 0usize
-    var tail: usize = 1usize
+    var tail: usize = 0usize
+    for source in sources {
+        if dist[source] == unreached {
+            dist[source] = 0usize
+            queue[tail] = source
+            tail = tail + 1usize
+        }
+    }
     while head < tail {
         node := queue[head]
         head = head + 1usize
@@ -284,9 +299,9 @@ func spread(offsets: view[]usize, targets: view[]usize, source: usize, dist: edi
 }
 
 // Distances measures how far each node of a directed graph is from one
-// source, in edges. It owns the workspace and the last result, and may be
-// used again for any graph and source: memory is allocated only for a graph
-// with more nodes than any before it.
+// source, or from the nearest of several, in edges. It owns the workspace and
+// the last result, and may be used again for any graph and sources: memory is
+// allocated only for a graph with more nodes than any before it.
 //
 // dist has an entry for each node of the last graph measured, and is empty
 // if there is no result.
@@ -300,8 +315,8 @@ impl Distances {
     func new() -> Distances { return Distances { dist: Vec[usize].new(), queue: Vec[usize].new() } }
 
     // try_reserve allocates the workspace for graphs with at most this many nodes,
-    // after which measure does not allocate for them. On Err the workspace is
-    // still usable, and so is its last result.
+    // after which measure and measure_many do not allocate for them. On Err
+    // the workspace is still usable, and so is its last result.
     func try_reserve(edit self, nodes: usize) -> Result[(), AllocErr] {
         self.dist.try_reserve(nodes)?
         self.queue.try_reserve(nodes)?
@@ -319,21 +334,42 @@ impl Distances {
     // and only then is memory allocated. A graph without nodes has no valid
     // source. On Err there is no result, not even the one before.
     func measure(edit self, offsets: view[]usize, targets: view[]usize, source: usize) -> Result[(), GraphErr] {
+        sources := [source]
+        return self.measure_many(offsets, targets, sources)
+    }
+
+    // measure_many finds the distance to every node from the source nearest
+    // to it, the smallest that measure would find from any one of them; to
+    // returns them. It is one search, not one for each source, and takes
+    // O(V + E + S) time for S sources.
+    //
+    // The order of the sources does not matter, and a repeated source counts
+    // once. No sources reach no node, which is not an error, even in a graph
+    // without nodes.
+    //
+    // Edges are followed and the graph is validated as in measure, then the
+    // sources: BadRoot(at) is the first that is not a node. Only then is
+    // memory allocated, and none for the sources. On Err there is no result,
+    // not even the one before.
+    func measure_many(edit self, offsets: view[]usize, targets: view[]usize, sources: view[]usize) -> Result[(), GraphErr] {
         self.dist.clear()
         n := check(offsets, targets)?
-        if source >= n { return Err(BadRoot(0usize)) }
+        for i in 0usize..len(sources) {
+            if sources[i] >= n { return Err(BadRoot(i)) }
+        }
+        if len(sources) == 0usize { return Ok(()) }
         match self.prepare(n) {
             Ok(u) => { }
             Err(e) => return Err(NoMemory)
         }
-        spread(offsets, targets, source, self.dist.as_edit(), self.queue.as_edit())
+        spread_many(offsets, targets, sources, self.dist.as_edit(), self.queue.as_edit())
         return Ok(())
     }
 
-    // to is the number of edges on a shortest path from the source of the
-    // last measure to node: 0 for the source itself. It is None if no path
-    // leads there, if node is not in the graph, or if measure failed or has
-    // not been called.
+    // to is the number of edges on a shortest path to node from the source of
+    // the last measure, or from the nearest source of the last measure_many:
+    // 0 for a source itself. It is None if no path leads there, if node is
+    // not in the graph, or if the last call failed or there was none.
     func to(view self, node: usize) -> Option[usize] {
         if node >= self.dist.len() { return None }
         found := self.dist.get(node)

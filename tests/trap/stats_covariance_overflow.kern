@@ -1,0 +1,15 @@
+//! phase: 6
+//! expect: trap overflow
+// Double the count to 2^63, then merge once more to exceed u64.
+module t
+import "std/stats"
+func main() {
+    c := stats.Covariance.new()
+    c.push(1.0f64, 2.0f64)
+    for i in 0usize..63usize {
+        part := c
+        c.merge(part)
+    }
+    last := c
+    c.merge(last)
+}
