@@ -21,6 +21,7 @@ import (
 	"github.com/dshills/kern/compiler/interp"
 	"github.com/dshills/kern/compiler/lower"
 	"github.com/dshills/kern/compiler/opt"
+	"github.com/dshills/kern/compiler/project"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/source"
 )
@@ -122,8 +123,8 @@ func referenceExecution(t *testing.T, path, level string, files []*source.File, 
 	return status, out.Bytes(), errs.Bytes()
 }
 
-// Single-file fixtures TestSelfhostInterpreter leaves out, each with the
-// reason. TestSelfhostInterpreterSignals runs interpreterSignalFixtures.
+// Fixtures TestSelfhostInterpreter leaves out, each with the reason.
+// TestSelfhostInterpreterSignals runs interpreterSignalFixtures.
 var interpreterExceptions = map[string]string{
 	"run/asm_nop":              "native-only: TestSelfhostInterpreterAssembly expects a trap",
 	"freestanding/hosted_only": "rejected before execution",
@@ -135,9 +136,10 @@ var interpreterSignalFixtures = []string{
 	"trap/signal_second_catch", "trap/signal_second_catch_ok",
 }
 
-// Every single-file run, trap and freestanding fixture runs unless it is a
-// named exception. A header never excludes one: a new fixture the interpreter
-// cannot run fails here even if both optimization levels reject it alike.
+// Every run, trap and freestanding fixture runs, single-file or directory,
+// unless it is a named exception. A header never excludes one: a new fixture
+// the interpreter cannot run fails here even if both optimization levels
+// reject it alike.
 func TestSelfhostInterpreter(t *testing.T) {
 	bin := frontBinary(t)
 	skip := map[string]bool{}
@@ -148,9 +150,10 @@ func TestSelfhostInterpreter(t *testing.T) {
 		skip[name] = true
 	}
 	ran := map[string]int{"run": 0, "trap": 0, "freestanding": 0}
+	multi := map[string]int{"run": 0, "trap": 0}
 	for _, path := range fixtures(t) {
 		group := filepath.Dir(path)
-		if _, ok := ran[group]; !ok || filepath.Ext(path) != ".kern" {
+		if _, ok := ran[group]; !ok {
 			continue
 		}
 		name := strings.TrimSuffix(filepath.Base(path), ".kern")
@@ -159,19 +162,33 @@ func TestSelfhostInterpreter(t *testing.T) {
 			continue
 		}
 		ran[group]++
+		if filepath.Ext(path) != ".kern" {
+			multi[group]++
+		}
 		t.Run(group+"/"+name, func(t *testing.T) {
-			entry, files := loadFixture(t, path)
+			entry, _ := loadFixture(t, path)
 			h := parseHeader(t, entry)
+			// Load the reference as the driver does, from the same directory,
+			// so both name an imported file alike in a trap record.
+			dir, names := selfhostFixtureFiles(t, path)
+			pr := project.Load(dir, names)
+			if len(pr.Diags) > 0 {
+				t.Fatal(pr.Diags)
+			}
 			tools := guestUtilities(t, name)
 			for _, level := range nativeLevels(h) {
-				status, stdout, stderr := referenceExecution(t, path, level, files, group == "freestanding", h.testHooks)
+				status, stdout, stderr := referenceExecution(t, names[0], level, pr.Files, group == "freestanding", h.testHooks)
 				if h.expect == "trap" && h.noRecord {
 					if status != 134 || len(stderr) != 0 {
 						t.Fatalf("custom handler: status %d, stderr %q", status, stderr)
 					}
 				} else if h.expect == "trap" {
-					if status != 134 || parseTrap(t, string(stderr)).Trap.Kind != h.code {
+					tr := parseTrap(t, string(stderr)).Trap
+					if status != 134 || tr.Kind != h.code {
 						t.Fatalf("expected %s trap, got %d: %s", h.code, status, string(stderr))
+					}
+					if h.trapFile != "" && tr.File != h.trapFile {
+						t.Fatalf("expected the trap record to name %s, got %s", h.trapFile, stderr)
 					}
 				} else {
 					want, err := os.ReadFile(expectedOutput(path, name))
@@ -186,7 +203,7 @@ func TestSelfhostInterpreter(t *testing.T) {
 				if group == "freestanding" {
 					args = append(args, "--env=freestanding")
 				}
-				got, record := interpretWithPath(t, bin, ".", tools, status, append(args, path)...)
+				got, record := interpretWithPath(t, bin, dir, tools, status, append(args, names...)...)
 				if !bytes.Equal(got, stdout) || !bytes.Equal(record, stderr) {
 					t.Fatalf("%s got stdout %.250q, stderr %.350q; want %.250q and %.350q", level, got, record, stdout, stderr)
 				}
@@ -199,6 +216,11 @@ func TestSelfhostInterpreter(t *testing.T) {
 	for group, n := range ran {
 		if n == 0 {
 			t.Errorf("no %s fixtures found", group)
+		}
+	}
+	for group, n := range multi {
+		if n == 0 {
+			t.Errorf("no multi-file %s fixtures found", group)
 		}
 	}
 }
