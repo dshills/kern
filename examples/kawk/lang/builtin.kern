@@ -278,6 +278,7 @@ impl Interp {
         if b == BClose {
             name := str.String.new()
             self.eval_text(p, p.kids.get(usize(first)), name)
+            if self.halt != 0u8 { return num(0.0) }
             return num(self.close_name(name.as_view()))
         }
         if b == BFflush {

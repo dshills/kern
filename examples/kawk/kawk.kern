@@ -9,7 +9,7 @@
 // The exit status is the one `exit` gives; a program that is not well
 // formed is reported with its line and the status is 2, as it is when a
 // running program fails (a division by zero, a file that cannot be
-// opened).
+// opened, a failed read of the standard input or of a getline's file).
 //
 // The language is POSIX awk as the one-true-awk implements it, which is
 // the awk of the system this was written on and the reference it was

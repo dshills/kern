@@ -554,3 +554,9 @@
 554-re-bare-x-outside 0 -
 555-re-bare-x-in-class 0 -
 556-re-nest-201 0 -
+557-read-error-at-exit 2 -
+558-read-error-at-close 2 -
+559-read-error-over-exit 2 -
+560-read-error-paragraph 2 -
+561-read-error-main-file 0 -
+562-exit-in-close 2 -

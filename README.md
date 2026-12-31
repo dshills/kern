@@ -211,7 +211,7 @@ and the compiler’s report on allocation sites and bounds checks.
 | [kdb · Storage](https://kernlang.org/#kdb) | Follow 20 writes and inspect page space after each split. | [B+ tree](examples/kdb/kdb.kern) |
 | [krg · Search](https://kernlang.org/#krg) | Compare 12 workloads with Rust’s ripgrep. Switch patterns, worker counts and individual rounds. | [Scanner](tools/krg/literal.kern) · [Search study](bench/apps/krg.md) |
 | [klisp · Garbage collection](https://kernlang.org/#klisp) | Close a list into a ring. Drop its last external reference and count the surviving cells. | [Mark and sweep](examples/klisp/lisp/heap.kern) |
-| [kawk · Interpreter](https://kernlang.org/#kawk) | Filter or sum records and compare stdout with the system `awk` after each row. | [Record reader](examples/kawk/lang/io.kern) · [556 reference cases](examples/kawk/corpus/README.md) |
+| [kawk · Interpreter](https://kernlang.org/#kawk) | Filter or sum records and compare stdout with the system `awk` after each row. | [Record reader](examples/kawk/lang/io.kern) · [562 reference cases](examples/kawk/corpus/README.md) |
 | [kzip · Compression](https://kernlang.org/#kzip) | Swap repeated text for random bytes. Flip a checksum bit and see how both `kzip` and `gzip` respond. | [DEFLATE and gzip](examples/kzip/kzip.kern) |
 | [kvm · Bytecode](https://kernlang.org/#kvm) | Step through `6 + 4 * 3`. Add parentheses to get 30 instead of 18 and see which instruction moves. | [Compiler and stack VM](examples/kvm/kvm.kern) |
 

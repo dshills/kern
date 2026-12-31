@@ -250,6 +250,57 @@ func TestKawkCorpus(t *testing.T) {
 	}
 
 	runKawkCorpus(t, corpus, kawk, cases)
+	runKawkReadErrors(t, kawk)
+}
+
+// runKawkReadErrors runs kawk where reading fails: on a directory, opened
+// as the standard input (which a corpus case cannot have) or by getline.
+// The output and the status are the system awk's, and so is the input the
+// message names.
+func runKawkReadErrors(t *testing.T, kawk string) {
+	t.Helper()
+	for _, c := range []struct {
+		name, prog  string
+		operands    []string
+		out, failed string
+	}{
+		{"main input", `{ print } END { print "end", NR }`, nil, "end 0\n", "/dev/stdin"},
+		{"main input then a file", `{ print } END { print "end", NR }`, []string{"-", "a"}, "x\nend 1\n", "/dev/stdin"},
+		{"plain getline and exit", `BEGIN { print (getline); exit 3 }`, nil, "0\n", "/dev/stdin"},
+		{"getline from -", `BEGIN { print (getline v < "-"); print "after" }`, nil, "0\nafter\n", "/dev/stdin"},
+		{"close -", `BEGIN { print (getline v < "-"); close("-"); print "not reached" }`, nil, "0\n", "-"},
+		{"close /dev/stdin", `END { close("/dev/stdin"); print "not reached" }`, nil, "", "/dev/stdin"},
+		{"getline from a directory", `BEGIN { print (getline v < "."); print "after" }`, nil, "0\nafter\n", "."},
+		{"both", `BEGIN { getline v < "."; print (getline) }`, nil, "0\n", "/dev/stdin"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "a"), []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stdin, err := os.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = stdin.Close() }()
+			ctx, cancel := context.WithTimeout(context.Background(), kawkCaseLimit)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, kawk, append([]string{c.prog}, c.operands...)...)
+			cmd.Dir, cmd.Stdin, cmd.Env = dir, stdin, kawkEnv()
+			var out, errOut bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &errOut
+			var ee *exec.ExitError
+			if err := cmd.Run(); !errors.As(err, &ee) || ee.ExitCode() != 2 {
+				t.Errorf("ended with %v, want status 2", err)
+			}
+			if out.String() != c.out {
+				t.Errorf("printed %q, want %q", out.String(), c.out)
+			}
+			if want := "kawk: i/o error occurred on " + c.failed + "\n"; errOut.String() != want {
+				t.Errorf("reported %q, want %q", errOut.String(), want)
+			}
+		})
+	}
 }
 
 // Both compiler implementations must satisfy the same independent records.

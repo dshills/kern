@@ -90,6 +90,7 @@ struct Interp {
     any_file: bool
     stdin_text: Vec[u8]
     stdin_given: bool
+    stdin_failed: bool
     name: str.String
     reading: bool
     late_fs: str.String
@@ -105,7 +106,7 @@ func new_interp(p: view[Prog]) -> Interp {
         halt: 0u8, exit_code: 0i32, retval: uninit(), range_on: Vec[bool].new(), scratch: regex.Scratch.new(), dregs: Vec[regex.Regex].new(),
         dmap: map.Map[str.String, u32].new(), rng: new_random(), seed: 1.0, obuf: str.String.new(), tty: false, outs: Vec[Output].new(),
         ins: Vec[Input].new(), main: new_input("", false), main_open: false, argi: 1.0, any_file: false, stdin_text: Vec[u8].new(),
-        stdin_given: false, name: str.String.from("kawk"), reading: false, late_fs: str.String.new(), has_late_fs: false
+        stdin_given: false, stdin_failed: false, name: str.String.from("kawk"), reading: false, late_fs: str.String.new(), has_late_fs: false
     }
     for i in 0usize..it.nglobals { it.cells.push(Cell { kind: CScalar, arr: 0u32, v: uninit() }) }
     for i in 0usize..p.rules.len() { it.range_on.push(false) }
