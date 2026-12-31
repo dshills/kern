@@ -1,0 +1,231 @@
+// One hosted fixture, run from scripts/selfhost-fixtures.sh. Keep the
+// expected behavior independent of the compiler and its interpreter.
+module fixtures
+import "std/io"
+import "std/json"
+import "std/process"
+import "std/str"
+import "std/time"
+
+struct Case nocopy {
+    files: Vec[Vec[u8]]
+    kind: str.String
+    origin: str.String
+    output: str.String
+    hooks: bool
+    native_only: bool
+    debug_only: bool
+    no_record: bool
+    race: bool
+}
+
+func basename(path: view[]u8) -> usize {
+    i := len(path)
+    while i > 0usize && path[i - 1usize] != 47u8 { i = i - 1usize }
+    return i
+}
+
+func fixture(path: view[]u8) -> Result[Case, io.IoErr] {
+    files := Vec[Vec[u8]].new()
+    if str.ends_with(path, ".kern") {
+        file := Vec[u8].new()
+        file.extend(path)
+        files.push(file)
+    } else {
+        entries := io.read_dir(path)?
+        for entry in entries.as_view() {
+            with name := entry.name.as_view() {
+                if str.ends_with(name, ".kern") && !str.ends_with(name, "_test.kern") {
+                    files.push(io.join(path, name))
+                }
+            }
+        }
+    }
+    if files.len() == 0usize { return Err(io.IoErr.NotFound) }
+    data := io.read_file(files.get(0usize).as_view())?
+    c := Case { files: files, kind: str.String.new(), origin: str.String.new(), output: str.String.new(),
+        hooks: false, native_only: false, debug_only: false, no_record: false, race: false }
+    with src := data.as_view() {
+        start := 0usize
+        while start < len(src) {
+            end := start
+            while end < len(src) && src[end] != 10u8 { end = end + 1usize }
+            with line := src[start:end] {
+                if !str.starts_with(line, "//!") { break }
+                if str.starts_with(line, "//! expect: ") { c.kind = str.String.from(line[12usize:]) }
+                if str.starts_with(line, "//! trap-file: ") { c.origin = str.String.from(line[15usize:]) }
+                if str.equal(line, "//! trap-record: none") { c.no_record = true }
+                if str.equal(line, "//! test-hooks: true") { c.hooks = true }
+                if str.equal(line, "//! native-only: true") { c.native_only = true }
+                if str.equal(line, "//! config: opt=debug") { c.debug_only = true }
+                if str.equal(line, "//! tsan: race") { c.race = true }
+            }
+            start = end + 1usize
+        }
+    }
+    if c.kind.equals("trap identity") || c.hooks { c.debug_only = true }
+    with first := c.files.get(0usize).as_view() {
+        split := basename(first)
+        c.output.push_str(first[:split])
+        if str.starts_with(c.kind.as_view(), "output ") {
+            c.output.push_str(c.kind.as_view()[7usize:])
+        } else {
+            c.output.push_str(first[split:len(first) - 5usize])
+        }
+        c.output.push_str(".out")
+    }
+    return Ok(c)
+}
+
+struct Location nocopy { file: str.String; start: u64; end: u64 }
+
+func trap_location(v: view[json.Value], kind: view[]u8, loc: edit[Location]) -> bool {
+    valid := false
+    match v {
+        Object(fields) => {
+            for field in fields.as_view() {
+                if field.key.equals("kind") {
+                    match field.value { Text(s) => valid = s.equals(kind); _ => return false }
+                }
+                if field.key.equals("file") {
+                    match field.value { Text(s) => loc.file = str.String.from(s.as_view()); _ => return false }
+                }
+                if field.key.equals("span") {
+                    match field.value {
+                        Object(span) => {
+                            for part in span.as_view() {
+                                match json.as_u64(part.value) {
+                                    Some(n) => {
+                                        if part.key.equals("start") { loc.start = n }
+                                        if part.key.equals("end") { loc.end = n }
+                                    }
+                                    None => return false
+                                }
+                            }
+                        }
+                        _ => return false
+                    }
+                }
+            }
+        }
+        _ => return false
+    }
+    return valid && (str.equal(kind, "stack") || (loc.file.len() != 0usize && loc.start < loc.end))
+}
+
+func same_trap(data: view[]u8, c: view[Case], first: edit[Location]) -> bool {
+    loc := Location { file: str.String.new(), start: 18446744073709551615u64, end: 0u64 }
+    match json.parse(data) {
+        Err(e) => return false
+        Ok(record) => {
+            match record {
+                Object(fields) => {
+                    for field in fields.as_view() {
+                        if !field.key.equals("trap") { continue }
+                        if !trap_location(field.value, c.kind.as_view()[5usize:], loc) { return false }
+                        if !str.ends_with(loc.file.as_view(), c.origin.as_view()) { return false }
+                        // The native guard page and interpreter can exhaust
+                        // their stacks in different activations (ADR-012).
+                        if c.kind.equals("trap stack") { return true }
+                        if first.file.len() == 0usize { first = loc; return true }
+                        return first.file.equals(loc.file.as_view()) && first.start == loc.start && first.end == loc.end
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return false
+}
+
+func verify(c: view[Case], result: view[process.Output], first: edit[Location], output: edit[Vec[u8]], initial: bool) -> bool {
+    trapped := str.starts_with(c.kind.as_view(), "trap ")
+    match result.status {
+        Exited(code) => {
+            if trapped && code != 134i32 { return false }
+            if !trapped && code != 0i32 { return false }
+        }
+        Signaled(sig) => return false
+    }
+    if !trapped || c.no_record {
+        if result.stderr.len() != 0usize { return false }
+    } else if !same_trap(result.stderr.as_view(), c, first) { return false }
+    match io.read_file(c.output.as_view()) {
+        Ok(want) => return str.equal(want.as_view(), result.stdout.as_view())
+        Err(e) => {
+            match e { NotFound => {}; _ => return false }
+            if !trapped { return false }
+            // A trap may flush text or run a custom handler without a
+            // golden output file. All configurations must still agree.
+            if initial { output.extend(result.stdout.as_view()); return true }
+            return str.equal(output.as_view(), result.stdout.as_view())
+        }
+    }
+}
+
+func exercise(front: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
+    c := fixture(path)?
+    if c.race {
+        print_str("SKIP tsan-only "); print_str(path); println()
+        return Ok(true)
+    }
+    if !c.kind.equals("output") && !str.starts_with(c.kind.as_view(), "output ") && !str.starts_with(c.kind.as_view(), "trap ") {
+        return Ok(false)
+    }
+    dir := io.make_temp_dir("fixture")?
+    first := Location { file: str.String.new(), start: 0u64, end: 0u64 }
+    output := Vec[u8].new()
+    count := 0u64
+    for native in [false, true] {
+        if !native && c.native_only { continue }
+        for release in [false, true] {
+            if release && c.debug_only { continue }
+            cmd := process.Command.new(front)
+            if str.ends_with(path, ".kern") { cmd.dir(dir.as_view()) } else { cmd.dir(path) }
+            cmd.arg("run")
+            if native { cmd.arg("--engine=native") } else { cmd.arg("--engine=interp") }
+            if release { cmd.arg("--opt=release") } else { cmd.arg("--opt=debug") }
+            if c.hooks { cmd.arg("--test-hooks") }
+            for file in c.files.as_view() { cmd.arg(file.as_view()) }
+            match cmd.output_timeout("", time.seconds(60u64))? {
+                None => { print_str("timeout "); return Ok(false) }
+                Some(result) => {
+                    if !verify(c, result, first, output, count == 0u64) {
+                        print_str("DETAIL "); print_str(path)
+                        if native { print_str(" native ") } else { print_str(" interp ") }
+                        if release { print_str("release ") } else { print_str("debug ") }
+                        match result.status {
+                            Exited(code) => { print_str("exit "); print_i64(i64(code)) }
+                            Signaled(sig) => { print_str("signal "); print_i64(i64(sig)) }
+                        }
+                        println()
+                        io.write_stderr(result.stderr.as_view())?
+                        if result.stdout.len() != 0usize {
+                            n := result.stdout.len()
+                            if n > 512usize { n = 512usize }
+                            io.write_stderr(result.stdout.as_view()[:n])?
+                        }
+                        return Ok(false)
+                    }
+                }
+            }
+            count = count + 1u64
+        }
+    }
+    print_str("PASS "); print_u64(count); print_str(" "); print_str(path); println()
+    return Ok(true)
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 3usize { return 2i32 }
+    path_arg := str.String.from(args.get(2usize).as_view())
+    with path := path_arg.as_view() {
+        match exercise(args.get(1usize).as_view(), path) {
+            Ok(ok) => { if ok { return 0i32 } }
+            Err(e) => print_str("I/O error ")
+        }
+        print_str("FAIL "); print_str(path); println()
+    }
+    return 1i32
+}

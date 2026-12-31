@@ -2039,7 +2039,12 @@ records the bugs behind these checks and the remaining coverage gaps.
 (cd selfhost && ../dist/bootstrap/kern0 test)
 KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 -v ./tests -run '^TestSelfhost'
 scripts/selfhost-coverage.sh
+scripts/selfhost-fixtures.sh
 ```
+
+The coverage script checks LLVM emission and compilation. The
+[hosted fixture runner](../docs/self-hosting.md#run-the-hosted-fixtures-without-go)
+also executes programs and compares their output and trap locations without Go.
 
 The [command comparison](../tests/selfhost_front_test.go) uses the exact
 binary named by `KERN_FRONT`. Leave it unset to build the compiler from

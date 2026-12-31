@@ -298,6 +298,29 @@ For a longer experiment, try the [native edit loop](../selfhost/PLAN.md#native-d
 [release inliner tests](../tests/selfhost_inline_test.go) or
 [ownership checks](../selfhost/PLAN.md#ownership-and-initialization).
 
+## Run the hosted fixtures without Go
+
+From the checkout, point `KERN_FRONT` at a trusted unpacked kit or leave it
+unset to test `dist/bootstrap/kern-self`. The selected compiler builds the
+[fixture runner](../tools/kern-fixtures/main.kern) and runs the programs.
+
+```sh
+scripts/selfhost-fixtures.sh tests/trap/time_overflow.kern tests/trap/import_oom
+KERN_JOBS=6 scripts/selfhost-fixtures.sh
+```
+
+With no paths, the script runs the hosted output, trap and concurrency
+fixtures, including multi-file projects and litmus tests. The default is
+four parallel jobs. Each fixture runs in a temporary directory. Use trusted
+inputs because the runner executes native programs.
+
+The runner checks exit status and expected output, then compares trap kinds,
+files and byte ranges across the interpreter and native code in debug and
+release. Fixture headers can restrict the configurations. Stack exhaustion
+can occur in different frames, so the runner checks only the trap kind
+for stack faults. The deliberate data race needs a separate ThreadSanitizer
+run and appears as a skip. Any failure or missing result fails the script.
+
 ## Keep a working seed
 
 Run `scripts/selfhost-package.sh` to stage and rebuild a

@@ -10,6 +10,42 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Native trap locations through library calls
+
+At `1b051d9`, the [hosted runner](../../scripts/selfhost-fixtures.sh)
+found 42 failures on each host. Ten came from running multi-file projects
+outside their import root. The runner now copies the project into a private
+directory. In the other 32, native code blamed a standard library helper
+while the interpreter identified the user's call. For example,
+[`small.get(id)`](../../tests/trap/arena_foreign_bounds.kern) raised a
+bounds trap inside the arena implementation.
+
+The native emitter now passes a pointer to the source location through
+nested library calls. A function value keeps its original calling convention.
+For callback signatures that include a library target, generated code checks
+which function the caller selected and forwards the location to the library.
+User callbacks report their own failing instruction. A library callback
+entered without a Kern call site, such as a new worker, uses the library
+declaration as a fallback. This change leaves the C and Wasm interfaces intact.
+
+The [regression tests](../../tests/selfhost_trap_sites_test.go) check the
+exact source expression for a direct call, an indirect call and a user
+callback with the same signature. They cover both engines in debug and
+release and a native debug build split into cached objects.
+
+On macOS arm64 and Linux x86-64, each unpacked test kit passed 338 hosted
+fixtures across 1,278 executions with Go blocked. The runner skipped the
+deliberate race. In separate runs, ThreadSanitizer detected that race on
+both hosts and the atomic counter produced its expected output without
+a race report. A deliberately incorrect output file failed on both hosts.
+
+Each host passed 252 top-level self-hosting tests, including 66 QEMU boot
+cases. Stages 2 and 3 produced identical binaries on each host, and the
+127 native compiler tests finished with zero live allocations. Both
+relocated kits reproduced their archives byte for byte and passed the
+failed-update recovery test. The version label `v0.0.0-rc.1` was local
+to the packaging tests.
+
 ## Enforcing declared budgets
 
 At `286a92f`, `show-copies` counted two named bindings in a match on a
@@ -88,6 +124,13 @@ LLVM contained one runtime bounds branch in debug and release. For an
 empty slice and four searches of `[1, 3, 5]`, the executables returned
 the expected insertion positions 0, 0, 1, 2 and 3. A project with a tight
 budget can therefore pass in Kern and still fail in the shipping Go CLI.
+
+The [last-element regression](../../tests/selfhost_bounds_terms_test.go)
+checks why the stronger proof is valid. On an empty slice, checked
+`len(xs) - 1usize` traps on subtraction before the index is used.
+Wrapping subtraction and indexing with the length of a different slice
+both retain the bounds check. The test checks the report and the precise
+trap location in both engines at both optimization levels.
 
 ## Compiler review after Wasm32 support
 
