@@ -264,7 +264,9 @@ the checkout. Freestanding tests can skip without QEMU. See the
 workflows for full toolchain requirements.
 
 Without Wasm tools the standard library tests can skip, and without a
-compatible Node.js engine they can build modules without executing them.
+compatible Node.js engine they build debug and release modules, then report
+execution as skipped. Use `go test -v` or `go test -json` to see which
+targets skipped execution.
 Use the following command with Wasm-capable Clang, `wasm-ld` and Node.js
 with Memory64 support to require execution on both widths.
 

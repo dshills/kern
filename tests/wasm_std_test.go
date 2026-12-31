@@ -27,12 +27,14 @@ func testWasmStdTarget(t *testing.T, arch, library, host string) {
 		module := filepath.Join(dir, opt+".wasm")
 		sourceCommand(t, dir, nil, 0, "build", "--opt="+opt, "-o", module)
 		if !engine {
-			t.Logf("%s %s built but not run: no engine", arch, opt)
 			continue
 		}
 		if out, err := exec.CommandContext(t.Context(), node, "--input-type=module", "-e", host, module, arch).CombinedOutput(); err != nil {
 			t.Fatalf("%s: %v\n%s", opt, err, out)
 		}
+	}
+	if !engine {
+		t.Skipf("%s debug and release built but not run without a compatible Node.js engine", arch)
 	}
 }
 

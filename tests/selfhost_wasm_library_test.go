@@ -221,6 +221,9 @@ func testSelfhostWasmLibrary(t *testing.T, arch string) {
 			}
 		}
 	}
+	if !engine {
+		t.Skipf("%s debug and release built but not run without a compatible Node.js engine", arch)
+	}
 }
 
 // The same manifest-based scene is built both in place and as a copied

@@ -156,11 +156,13 @@ func testWasmUTF8(t *testing.T, arch string) {
 		module := filepath.Join(dir, opt+".wasm")
 		sourceCommand(t, dir, nil, 0, "build", "--target="+arch, "--opt="+opt, "-o", module, "text.kern")
 		if !engine {
-			t.Logf("%s %s: built but not run, no engine", arch, opt)
 			continue
 		}
 		if out, err := exec.CommandContext(t.Context(), node, "--input-type=module", "-e", wasmUTF8Host, module, arch).CombinedOutput(); err != nil {
 			t.Fatalf("%s: %v\n%s", opt, err, out)
 		}
+	}
+	if !engine {
+		t.Skipf("%s debug and release built but not run without a compatible Node.js engine", arch)
 	}
 }
