@@ -440,6 +440,53 @@ func main() {
 	}
 }
 
+func TestSelfhostInterpreterAssembly(t *testing.T) {
+	bin := frontBinary(t)
+	dir, write, _ := selfhostJSONProject(t)
+	// Native execution prints a line. Interpreters must trap at the
+	// template instead, with the usual span and handler behavior.
+	path := filepath.Join("run", "asm_nop.kern")
+	_, files := loadFixture(t, path)
+	write("branch.kern", `module app
+contract { requires "the target accepts nop" }
+func maybe(run: bool) {
+    if run { unsafe { asm("nop") } }
+    print_str("skipped ")
+}
+func main() { maybe(false); maybe(true); print_str("unreachable") }
+`)
+	write("handler.kern", `module app
+func report(info: view[TrapInfo]) {
+    match info.kind {
+        explicit => print_str("explicit")
+        _ => print_str("wrong kind")
+    }
+}
+contract { requires "the target accepts nop" }
+func main() {
+    previous := trap.set_handler(report)
+    unsafe { asm("nop") }
+}
+`)
+	for _, level := range []string{"debug", "release"} {
+		opt := "--opt=" + level
+		status, stdout, want := referenceExecution(t, path, level, files, false, false)
+		out, errs := interpretSource(t, bin, ".", 134, opt, path)
+		if status != 134 || len(stdout) != 0 || len(out) != 0 || !bytes.Equal(errs, want) || parseTrap(t, string(errs)).Trap.Kind != "explicit" {
+			t.Fatalf("%s assembly: got %q %q, reference %d %q %q", level, out, errs, status, stdout, want)
+		}
+		out, errs = interpretSource(t, bin, dir, 134, opt, "branch.kern")
+		tr := parseTrap(t, string(errs)).Trap
+		if string(out) != "skipped " || tr.Kind != "explicit" || tr.Line != 4 {
+			t.Fatalf("%s conditional assembly: got %q %q", level, out, errs)
+		}
+		out, errs = interpretEnv(t, bin, dir, "", "1", 134, opt, "handler.kern")
+		if string(out) != "explicit" || len(errs) != 0 {
+			t.Fatalf("%s assembly handler: got %q %q", level, out, errs)
+		}
+	}
+}
+
 func TestSelfhostInterpreterDriver(t *testing.T) {
 	bin := frontBinary(t)
 	dir, write, _ := selfhostJSONProject(t)
@@ -460,8 +507,9 @@ func main() -> i32 {
 	}
 	write("app.kern", `module app
 import "std/time"
-contract { requires "the target accepts nop" }
-func clock() { print_u64(time.wall_nanos()); unsafe { asm("nop") } }
+extern "C" func c_increment(x: i8) -> i8
+contract { requires "the companion accepts any i8" }
+func clock() { print_u64(time.wall_nanos()); unsafe { n := c_increment(1i8) } }
 func main() { print_str("must not run"); clock() }
 `)
 	for _, args := range [][]string{nil, {"--engine=native"}, {"--backtrace"}, {"--env=freestanding"}} {

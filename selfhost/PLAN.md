@@ -1483,9 +1483,10 @@ trap kind. Stick to unbuffered output, atomics and computation on existing
 data. The interpreter does not enforce these restrictions.
 
 The interpreter checks reachable functions before execution. Unsupported
-instructions produce `CLI_INVALID_FLAGS` with a source location. There is
-no automatic fallback. Use native execution for inline assembly and
-C companions.
+operations such as imported C calls produce `CLI_INVALID_FLAGS` with a
+source location. There is no automatic fallback. An [inline assembly
+instruction](../docs/ownership.md) traps with kind `explicit` when reached.
+Use native execution to run assembly templates or link C companions.
 The interpreter is available only for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
 
 The interpreter limits guest storage for static data, frames and heap

@@ -107,7 +107,7 @@ impl Function {
         if op == BoxBuild || op == AccessPart || (op >= PtrNull && op <= SysFree) { return true }
         if op >= Eq && op <= Ge { return vm_comparable(layouts, self.step_type(s.x)) }
         if op >= Sqrt && op <= SimdReduce { return true }
-        if op == MakeClosure || (op >= NewScope && op <= NotifyAll) { return true }
+        if op == InlineAsm || op == MakeClosure || (op >= NewScope && op <= NotifyAll) { return true }
         if op == HostCall { return vm_host_supported(s.x) }
         return (op >= Label && op <= StoreBE) || op == Saturating || (op >= OutAddr && op <= Indirect) ||
             op == IndirectAddr || op == SizeOf || op == AlignOf || op == Swap || (op >= Jump && op <= Trap)
@@ -355,6 +355,10 @@ impl Machine {
                     kind := self.host_call(p.Funcs.get(f.id), p.Layouts, f, s)
                     if kind != NormalReturn { return p.vm_trap(self.active.frames.as_view(), s, kind) }
                 }
+            } else if op == InlineAsm {
+                // Rule 6.7. The interpreter traps only if execution reaches
+                // the template. Earlier side effects remain observable.
+                return p.vm_trap(self.active.frames.as_view(), s, 11usize)
             } else if op == Trap {
                 return p.vm_trap(self.active.frames.as_view(), s, s.x)
             } else {
@@ -426,7 +430,6 @@ func vm_path(path: view[]u8, prefix: view[]u8, trim: view[]u8) -> str.String {
 
 func VmFeature(op: usize) -> str.String {
     if op == HostCall { return str.String.from("this runtime call") }
-    if op == InlineAsm { return str.String.from("inline assembly") }
     if op == Eq || op == Ne { return str.String.from("this comparison") }
     if op == Call || op == CallAddr { return str.String.from("this call or its return type") }
     return str.String.from("this value type or its cleanup")

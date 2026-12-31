@@ -10,8 +10,9 @@ installing `dist/bootstrap/kern-self`.
 The Kern-built driver uses Clang for native execution by default.
 For a quick run without a linker, try
 [`run --engine=interp`](../selfhost/PLAN.md#running-without-clang).
-The Go implementation remains the reference for full interpreter coverage,
-editor support, deterministic scheduling, freestanding emulation and Wasm.
+The two interpreters agree on the [single-file hosted fixture suite](reports/selfhost-correctness.md#interpreted-execution).
+The Go implementation remains the reference for editor support,
+deterministic scheduling, freestanding emulation and Wasm.
 Both drivers support
 [editor diagnostics and formatting](editors.md#choose-a-server),
 [development sessions](dev.md), [guided property tests](../selfhost/PLAN.md#native-property-tests), diagnostics,
@@ -138,6 +139,12 @@ printf 'oak 7\nelm 5\n' | dist/bootstrap/kawk '{ total += $2 } END { print total
 Look for `sum = 50`, two passing stack tests and `12` from the
 [AWK interpreter](../examples/kawk/corpus/README.md). The sum loop skips
 five. The test filter includes the case that pushes past capacity.
+
+The same AWK program also runs directly in the Kern interpreter.
+
+```sh
+printf 'oak 7\nelm 5\n' | "$compiler" run --engine=interp examples/kawk/kawk.kern -- '{ total += $2 } END { print total }'
+```
 
 To see a native backtrace, run this deliberately failing example.
 

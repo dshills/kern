@@ -13,21 +13,28 @@ accepted it. Agreement alone would have missed the bug.
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)
-matched the Go reference for 297 of 298 single-file hosted fixtures in
-`tests/run` and `tests/trap` in debug. The release comparison excluded 29
-fixtures that require debug test hooks and matched 268 of 269. Both modes
-rejected the inline assembly fixture before execution.
-These counts apply to interpreted execution only.
+matched the Go interpreter's exit status, stdout and stderr for every
+eligible single-file hosted fixture in `tests/run` and `tests/trap`.
+
+| Mode | Matches on each host | Excluded |
+| --- | ---: | --- |
+| Debug | 298 of 298 | None |
+| Release | 269 of 269 | 29 fixtures requiring debug test hooks |
+
+These counts cover interpreted execution. For example, the [inline assembly
+fixture](../../tests/run/asm_nop.kern) prints a line when compiled natively.
+Both interpreters report an `explicit` trap at the assembly instruction.
+The tests also check that a branch can skip that instruction, earlier
+output is preserved and a custom handler sees the trap.
 
 The [regression tests](../../tests/selfhost_interpreter_test.go) pin the
-182 run and 115 trap fixtures, three freestanding examples and 48 generated
+183 run and 115 trap fixtures, three freestanding examples and 48 generated
 arithmetic programs. They use the suite's build modes for each fixture.
 The identity trap, for example, is a debug check. The tests compare exit
 status and both output streams, including trap locations. The compiler
 runs with an empty `PATH` except for process fixtures that need a private
-directory of command links. A separate case checks that reachable inline
-assembly prevents even the first print while an unused function containing
-that assembly leaves execution unaffected.
+directory of command links. A reachable imported C function still
+prevents execution before the first print.
 
 The [handler tests](../../tests/selfhost_handler_test.go) caught a panic in
 the Go interpreter when a program restored the default handler and then
