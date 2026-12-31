@@ -31,6 +31,9 @@ wrong size
   shorter write wrong size, want 4 have 3
   longer read wrong size, want 4 have 6
   shorter read wrong size, want 4 have 3
+  longer peek wrong size, want 4 have 6
+  shorter peek wrong size, want 4 have 3
+  peek of nothing wrong size, want 4 have 6
   write of nothing wrong size, want 4 have 6
   read of nothing wrong size, want 4 have 0
   storage [abc...]
@@ -38,6 +41,55 @@ wrong size
   capacity 4 available 3 free 1
   read 3
   dst [abc-]
+peek and discard
+  peek when empty 0
+  discard 0
+  write 4
+  discard 3
+  write 4
+  storage [fghde]
+  short peek 1
+  dst [d-------]
+  peek 5
+  dst [defgh---]
+  peek again 5
+  dst [defgh---]
+  capacity 5 available 5 free 0
+  discard 0
+  discard 3
+  capacity 5 available 2 free 3
+  peek 2
+  rest [gh--]
+  discard 2
+  capacity 5 available 0 free 5
+  write 5
+  discard 5
+  capacity 5 available 0 free 5
+  write 2
+  read 2
+  rest [no--]
+partial sink
+  write 5
+  discard 5
+  write 8
+  storage [defghabc]
+  offer [abcdefgh]
+  would block
+  offer [abcdefgh]
+  took 3
+  discard 3
+  offer [defgh]
+  would block
+  offer [defgh]
+  took 3
+  discard 3
+  offer [gh]
+  would block
+  offer [gh]
+  took 2
+  discard 2
+  sink [abcdefgh]
+  capacity 8 available 0 free 8
 sweep: 3248 cases, 0 differences
 mixed: 4000 cases, 0 differences
   often full and often empty

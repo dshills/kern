@@ -2,12 +2,15 @@
 //! expect: output ring_bytes
 // std/ring: wraparound shown byte by byte in the storage; a full ring that
 // refuses to overwrite; a ring of capacity 0; storage of the wrong size,
-// which changes nothing even when no byte would move; a sweep of every
+// which changes nothing even when no byte would move; peek and discard, with
+// a wrapped queue and counts past the end; a full ring drained into a writer
+// that takes 3 bytes at a time and blocks every other call; a sweep of every
 // capacity to 5, head, fill, write length and read length; and a long run of
 // mixed operations. The sweep and the run are checked against a plain vector
 // that appends at the back and shifts at the front, so the model has no
 // positions to get wrong in the same way.
 module t
+import "std/io"
 import "std/ring"
 
 func num(n: usize) { print_u64(u64(n)) }
@@ -94,6 +97,9 @@ func wrong_size() {
     moved("shorter write", r.write(storage[0usize:3usize], "XY"))
     moved("longer read", r.read(storage, dst))
     moved("shorter read", r.read(storage[0usize:3usize], dst))
+    moved("longer peek", r.peek(storage, dst))
+    moved("shorter peek", r.peek(storage[0usize:3usize], dst))
+    moved("peek of nothing", r.peek(storage, dst[0usize:0usize]))
     moved("write of nothing", r.write(storage, ""))
     moved("read of nothing", r.read(storage[0usize:0usize], dst[0usize:0usize]))
     text("storage", storage)
@@ -101,6 +107,116 @@ func wrong_size() {
     state(r)
     moved("read", r.read(storage[0usize:4usize], dst))
     text("dst", dst)
+}
+
+func removed(n: usize) {
+    print_str("  discard ")
+    num(n)
+    println()
+}
+
+func peek_discard() {
+    print_str("peek and discard")
+    println()
+    var storage: [5]u8 = [46u8, 46u8, 46u8, 46u8, 46u8]
+    var dst: [8]u8 = [45u8, 45u8, 45u8, 45u8, 45u8, 45u8, 45u8, 45u8]
+    r := ring.Ring.new(storage)
+    moved("peek when empty", r.peek(storage, dst))
+    removed(r.discard(1usize))
+    moved("write", r.write(storage, "abcd"))
+    removed(r.discard(3usize))
+    moved("write", r.write(storage, "efgh"))
+    text("storage", storage)
+    // The queue is de at the end of the storage, then fgh at its front.
+    moved("short peek", r.peek(storage, dst[0usize:1usize]))
+    text("dst", dst)
+    moved("peek", r.peek(storage, dst))
+    text("dst", dst)
+    moved("peek again", r.peek(storage, dst))
+    text("dst", dst)
+    state(r)
+    // Three bytes take the head past the end of the storage.
+    removed(r.discard(0usize))
+    removed(r.discard(3usize))
+    state(r)
+    var rest: [4]u8 = [45u8, 45u8, 45u8, 45u8]
+    moved("peek", r.peek(storage, rest))
+    text("rest", rest)
+    removed(r.discard(3usize))
+    state(r)
+    // The largest count is clamped too, and the ring still works after it.
+    moved("write", r.write(storage, "ijklm"))
+    removed(r.discard(18446744073709551615usize))
+    state(r)
+    moved("write", r.write(storage, "no"))
+    moved("read", r.read(storage, rest))
+    text("rest", rest)
+}
+
+// Sink takes at most 3 bytes a call, and every other call, from the first,
+// fails with WouldBlock and takes nothing.
+struct Sink nocopy { got: Vec[u8]; ready: bool }
+
+impl io.Writer for Sink {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        if !self.ready {
+            self.ready = true
+            return Err(io.error_of(io.ErrKind.WouldBlock))
+        }
+        self.ready = false
+        var n: usize = len(data)
+        if n > 3usize { n = 3usize }
+        self.got.extend(data[0usize:n])
+        return Ok(n)
+    }
+    func flush(edit self) -> Result[(), io.IoErr] { return Ok(()) }
+}
+
+// offer hands w the oldest bytes and discards only those it took. It is false
+// once w fails with anything but WouldBlock.
+func offer[W: io.Writer](r: edit[ring.Ring], storage: view[]u8, w: edit[W]) -> bool {
+    var chunk: [8]u8 = zero()
+    match r.peek(storage, chunk) {
+        Ok(n) => {
+            text("offer", chunk[0usize:n])
+            match w.write(chunk[0usize:n]) {
+                Ok(took) => {
+                    print_str("  took ")
+                    num(took)
+                    println()
+                    removed(r.discard(took))
+                    return true
+                }
+                Err(e) => {
+                    match io.kind(e) {
+                        WouldBlock => { print_str("  would block"); println(); return true }
+                        _ => { print_str("  another error"); println(); return false }
+                    }
+                }
+            }
+        }
+        Err(e) => { print_str("  wrong size"); println(); return false }
+    }
+}
+
+func partial_sink() {
+    print_str("partial sink")
+    println()
+    var storage: [8]u8 = [46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8]
+    r := ring.Ring.new(storage)
+    moved("write", r.write(storage, "....."))
+    removed(r.discard(5usize))
+    moved("write", r.write(storage, "abcdefgh"))
+    text("storage", storage)
+    w := Sink { got: Vec[u8].new(), ready: false }
+    // Six offers are enough; the bound stops a ring that never empties.
+    var calls: usize = 0usize
+    while r.available() > 0usize && calls < 10usize {
+        calls = calls + 1usize
+        if !offer(r, storage, w) { break }
+    }
+    text("sink", w.got.as_view())
+    state(r)
 }
 
 // Pair is a ring over buf[1:1 + size] and the model it must agree with. The
@@ -158,21 +274,34 @@ impl Pair {
         self.settled(buf)
     }
 
-    // read asks for n bytes and checks all of dst, past the end included.
+    // oldest checks that dst is the due oldest bytes, then guards.
+    func oldest(edit self, dst: view[]u8, due: usize) {
+        for i in 0usize..len(dst) {
+            var expected: u8 = guard
+            if i < due { expected = self.model.as_view()[i] }
+            self.want(dst[i] == expected)
+        }
+    }
+
+    // read asks for n bytes and checks all of dst, past the end included. A
+    // peek first must give the same bytes and leave the ring as it was.
     func read(edit self, buf: view[]u8, n: usize) {
         var dst: [16]u8 = zero()
         for i in 0usize..16usize { dst[i] = guard }
         var due: usize = n
         if self.model.len() < due { due = self.model.len() }
+        match self.r.peek(buf[1usize:1usize + self.size], dst[0usize:n]) {
+            Ok(k) => self.want(k == due)
+            Err(e) => self.want(false)
+        }
+        self.oldest(dst, due)
+        self.settled(buf)
+        for i in 0usize..16usize { dst[i] = guard }
         match self.r.read(buf[1usize:1usize + self.size], dst[0usize:n]) {
             Ok(k) => self.want(k == due)
             Err(e) => self.want(false)
         }
-        for i in 0usize..16usize {
-            var expected: u8 = guard
-            if i < due { expected = self.model.as_view()[i] }
-            self.want(dst[i] == expected)
-        }
+        self.oldest(dst, due)
         self.model.remove_prefix(due)
         self.settled(buf)
     }
@@ -240,6 +369,8 @@ func main() -> i32 {
     wrap()
     empty_storage()
     wrong_size()
+    peek_discard()
+    partial_sink()
     sweep()
     mixed()
     return 0i32

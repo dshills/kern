@@ -11,6 +11,22 @@
 // stops at the free space and never overwrites a byte that is still queued,
 // so carry on with input[took:len(input)] after a read.
 //
+// read removes the bytes it copies. For a sink that may take only some of
+// them, or none, peek at them and discard what the sink took, so that the
+// rest stay queued for the next try:
+//
+//     n := r.peek(storage, chunk)?
+//     match w.write(chunk[0usize:n]) {
+//         Ok(k) => { r.discard(k) }
+//         Err(e) => {}  // handle e here, all bytes are still queued
+//     }
+//
+// To fill a ring from a reader, read at most free() bytes into a chunk and
+// write what arrives, but only while free() is not 0. When the ring is full
+// the reader's buffer is empty, and a reader returns 0 for an empty buffer
+// just as it does at the end of the input. So a 0 then means that the ring
+// needs draining, not that the input has ended.
+//
 // A ring is only positions: a struct cannot hold an edit, so every call that
 // moves bytes takes the storage. The whole of it is the capacity, and its
 // length must be the one given to new; any other is WrongSize, and that call
@@ -72,20 +88,36 @@ impl Ring {
         return Ok(n)
     }
 
-    // read moves the oldest bytes to the front of dst and returns how many,
-    // the smaller of len(dst) and available(). That is 0 when the ring or dst
-    // is empty. The rest of dst is left as it was, and the storage is not
-    // cleared.
-    func read(edit self, storage: view[]u8, dst: edit[]u8) -> Result[usize, WrongSize] {
+    // peek copies the oldest bytes to the front of dst and returns how many,
+    // the smaller of len(dst) and available(). They all stay queued, so
+    // another peek gives the same bytes. The rest of dst is left as it was.
+    func peek(view self, storage: view[]u8, dst: edit[]u8) -> Result[usize, WrongSize] {
         self.check(len(storage))?
         n := least(len(dst), self.count)
         at := self.head
         first := least(n, self.size - at)
         copy_bytes(dst[0usize:first], storage[at:at + first])
         copy_bytes(dst[first:n], storage[0usize:n - first])
-        self.head = self.after(n)
-        self.count = self.count - n
         return Ok(n)
+    }
+
+    // discard removes the n oldest bytes, or all of them when fewer are
+    // queued, and returns how many it removed. It takes no storage, since it
+    // only moves positions: the bytes themselves are not cleared.
+    func discard(edit self, n: usize) -> usize {
+        gone := least(n, self.count)
+        self.head = self.after(gone)
+        self.count = self.count - gone
+        return gone
+    }
+
+    // read moves the oldest bytes to the front of dst and returns how many,
+    // the smaller of len(dst) and available(). That is 0 when the ring or dst
+    // is empty. The rest of dst is left as it was, and the storage is not
+    // cleared. It is a peek, then a discard of what the peek copied.
+    func read(edit self, storage: view[]u8, dst: edit[]u8) -> Result[usize, WrongSize] {
+        n := self.peek(storage, dst)?
+        return Ok(self.discard(n))
     }
 
     func check(view self, have: usize) -> Result[(), WrongSize] {

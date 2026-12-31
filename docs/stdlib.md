@@ -51,6 +51,10 @@ Each search uses logarithmically many comparisons and allocates nothing.
   constant time. The fallible pushes consume the argument even on failure.
   Pop explicitly if destruction order matters. Remaining values are dropped
   in storage order, which can differ from queue order after wrapping.
+- `ring.Ring.new(storage)` in `std/ring` queues bytes in a fixed buffer.
+  Pass the same storage to each read or write. For a partial writer, use
+  `peek` to copy the next bytes, then `discard` only the number accepted.
+  If the writer blocks, leave the bytes queued and retry later.
 
 ## Lexical paths (`std/path`)
 
