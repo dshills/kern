@@ -1,0 +1,193 @@
+//! phase: 6
+//! expect: output deque_owned
+// std/deque in debug and release without test hooks: growth after wrap from
+// both ends with move-only payloads (heap-backed and register-sized),
+// verifying exact element order, payload integrity, and destructor counts
+// across wraps, growths, pops, reassignment, and wrapped-state drops.
+module t
+import "std/deque"
+import "std/str"
+
+struct Item nocopy {
+    id: u64
+    tag: str.String
+    drops: Shared[Atomic[u64]]
+    sum: Shared[Atomic[u64]]
+}
+impl Item {
+    destructor(edit self) {
+        self.drops.get().fetch_add(1u64, seq_cst)
+        self.sum.get().fetch_add(self.id, seq_cst)
+    }
+}
+
+struct Tok nocopy {
+    id: u64
+    drops: Shared[Atomic[u64]]
+    sum: Shared[Atomic[u64]]
+}
+impl Tok {
+    destructor(edit self) {
+        self.drops.get().fetch_add(1u64, seq_cst)
+        self.sum.get().fetch_add(self.id, seq_cst)
+    }
+}
+
+func make_item(id: u64, drops: view[Shared[Atomic[u64]]], sum: view[Shared[Atomic[u64]]]) -> Item {
+    s := str.String.from("k:")
+    s.push_u64(id)
+    return Item { id: id, tag: move s, drops: drops.clone(), sum: sum.clone() }
+}
+
+func make_tok(id: u64, drops: view[Shared[Atomic[u64]]], sum: view[Shared[Atomic[u64]]]) -> Tok {
+    return Tok { id: id, drops: drops.clone(), sum: sum.clone() }
+}
+
+func check_tag(it: view[Item]) -> bool {
+    want := str.String.from("k:")
+    want.push_u64(it.id)
+    return str.equal(it.tag.as_view(), want.as_view())
+}
+
+func expect_item(o: own Option[Item], want_id: u64, bad: edit[u64]) {
+    match o {
+        Some(it) => { if it.id != want_id || !check_tag(it) { bad = bad + 1u64 } }
+        None => { bad = bad + 1u64 }
+    }
+}
+
+func expect_tok(o: own Option[Tok], want_id: u64, bad: edit[u64]) {
+    match o {
+        Some(tk) => { if tk.id != want_id { bad = bad + 1u64 } }
+        None => { bad = bad + 1u64 }
+    }
+}
+
+func report(name: view[]u8, drops: view[Shared[Atomic[u64]]], sum: view[Shared[Atomic[u64]]], bad: u64) {
+    print_str(name)
+    print_str(" drops=")
+    print_u64(drops.get().load(seq_cst))
+    print_str(" sum=")
+    print_u64(sum.get().load(seq_cst))
+    print_str(" bad=")
+    print_u64(bad)
+    println()
+}
+
+func grow_wrapped_back() {
+    drops := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+    sum := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+    var bad: u64 = 0u64
+    {
+        d := deque.Deque[Item].new()
+        for i in 1u64..5u64 { d.push_back(make_item(i, drops, sum)) }
+        expect_item(d.pop_front(), 1u64, bad)
+        expect_item(d.pop_front(), 2u64, bad)
+        // Wrapped in cap 4 (head=2, slots=[5, 6, 3, 4]), then grow 4->8.
+        d.push_back(make_item(5u64, drops, sum))
+        d.push_back(make_item(6u64, drops, sum))
+        report("back pre-grow1", drops, sum, bad)
+        d.push_back(make_item(7u64, drops, sum))
+        report("back post-grow1", drops, sum, bad)
+        // Advance head to 3, wrap cap 8, and grow 8->16 via try_push_back.
+        expect_item(d.pop_front(), 3u64, bad)
+        expect_item(d.pop_front(), 4u64, bad)
+        expect_item(d.pop_front(), 5u64, bad)
+        for i in 8u64..15u64 {
+            match d.try_push_back(make_item(i, drops, sum)) {
+                Ok(u) => { }
+                Err(e) => { bad = bad + 1u64 }
+            }
+        }
+        report("back post-grow2", drops, sum, bad)
+        expect_item(d.pop_front(), 6u64, bad)
+        expect_item(d.pop_back(), 14u64, bad)
+        // Remaining 7..13 (7 items) drop with the deque.
+        if d.len() != 7usize { bad = bad + 1u64 }
+        report("back pre-drop", drops, sum, bad)
+    }
+    report("back post-drop", drops, sum, bad)
+}
+
+func grow_wrapped_front() {
+    drops := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+    sum := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+    var bad: u64 = 0u64
+    {
+        d := deque.Deque[Item].new()
+        d.push_back(make_item(20u64, drops, sum))
+        d.push_back(make_item(21u64, drops, sum))
+        // Wrapped in cap 4 (head=2, slots=[20, 21, 18, 19]), then grow 4->8.
+        d.push_front(make_item(19u64, drops, sum))
+        d.push_front(make_item(18u64, drops, sum))
+        report("front pre-grow1", drops, sum, bad)
+        d.push_front(make_item(17u64, drops, sum))
+        report("front post-grow1", drops, sum, bad)
+        // Pop back while head=7, then wrap cap 8 and grow 8->16 via try_push_front.
+        expect_item(d.pop_back(), 21u64, bad)
+        expect_item(d.pop_back(), 20u64, bad)
+        for k in 0u64..7u64 {
+            match d.try_push_front(make_item(16u64 - k, drops, sum)) {
+                Ok(u) => { }
+                Err(e) => { bad = bad + 1u64 }
+            }
+        }
+        report("front post-grow2", drops, sum, bad)
+        expect_item(d.pop_front(), 10u64, bad)
+        expect_item(d.pop_front(), 11u64, bad)
+        expect_item(d.pop_back(), 19u64, bad)
+        // Remaining 12..18 (7 items) drop with the deque.
+        if d.len() != 7usize { bad = bad + 1u64 }
+        report("front pre-drop", drops, sum, bad)
+    }
+    report("front post-drop", drops, sum, bad)
+}
+
+func small_wrapped_lifecycle() {
+    drops := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+    sum := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+    var bad: u64 = 0u64
+    {
+        d := deque.Deque[Tok].new()
+        for i in 1u64..5u64 { d.push_back(make_tok(i, drops, sum)) }
+        expect_tok(d.pop_front(), 1u64, bad)
+        expect_tok(d.pop_front(), 2u64, bad)
+        // Wrapped partial -> full -> grow 4->8 -> reassign while wrapped.
+        d.push_back(make_tok(5u64, drops, sum))
+        d.push_back(make_tok(6u64, drops, sum))
+        d.push_front(make_tok(2u64, drops, sum))
+        report("tok post-grow", drops, sum, bad)
+        d = deque.Deque[Tok].new()
+        report("tok post-reassign", drops, sum, bad)
+        // Emptied with non-zero head should drop cleanly with zero extra drops.
+        {
+            e := deque.Deque[Tok].new()
+            e.push_back(make_tok(30u64, drops, sum))
+            e.push_back(make_tok(31u64, drops, sum))
+            expect_tok(e.pop_front(), 30u64, bad)
+            expect_tok(e.pop_front(), 31u64, bad)
+            match e.pop_front() {
+                Some(tk) => { bad = bad + 1u64 }
+                None => { }
+            }
+        }
+        report("tok post-empty", drops, sum, bad)
+        // Leave wrapped partial (head=2, slots=[35, None, 33, 34]) to drop on exit.
+        d.push_back(make_tok(31u64, drops, sum))
+        d.push_back(make_tok(32u64, drops, sum))
+        d.push_back(make_tok(33u64, drops, sum))
+        expect_tok(d.pop_front(), 31u64, bad)
+        expect_tok(d.pop_front(), 32u64, bad)
+        d.push_back(make_tok(34u64, drops, sum))
+        d.push_back(make_tok(35u64, drops, sum))
+        report("tok pre-exit", drops, sum, bad)
+    }
+    report("tok post-exit", drops, sum, bad)
+}
+
+func main() -> i32 {
+    grow_wrapped_back()
+    grow_wrapped_front()
+    small_wrapped_lifecycle()
+    return 0i32
+}

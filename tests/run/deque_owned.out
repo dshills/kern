@@ -1,0 +1,15 @@
+back pre-grow1 drops=2 sum=3 bad=0
+back post-grow1 drops=2 sum=3 bad=0
+back post-grow2 drops=5 sum=15 bad=0
+back pre-drop drops=7 sum=35 bad=0
+back post-drop drops=14 sum=105 bad=0
+front pre-grow1 drops=0 sum=0 bad=0
+front post-grow1 drops=0 sum=0 bad=0
+front post-grow2 drops=2 sum=41 bad=0
+front pre-drop drops=5 sum=81 bad=0
+front post-drop drops=12 sum=186 bad=0
+tok post-grow drops=2 sum=3 bad=0
+tok post-reassign drops=7 sum=23 bad=0
+tok post-empty drops=9 sum=84 bad=0
+tok pre-exit drops=11 sum=147 bad=0
+tok post-exit drops=14 sum=249 bad=0
