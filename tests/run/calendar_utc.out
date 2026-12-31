@@ -43,6 +43,9 @@
 [2023-02-29T00:00:00Z] = invalid
 [2000-02-30T00:00:00Z] = invalid
 [2024-04-31T00:00:00Z] = invalid
+[2024-06-31T00:00:00Z] = invalid
+[2024-09-31T00:00:00Z] = invalid
+[2024-11-31T00:00:00Z] = invalid
 [2024-01-32T00:00:00Z] = invalid
 [2024-01-00T00:00:00Z] = invalid
 [2024-00-01T00:00:00Z] = invalid
@@ -70,6 +73,29 @@
 [2024-01-01T00:00:00.5Z] = syntax
 [2024-01-01T00:00:00+00:00] = syntax
 [12024-01-01T00:00:00Z] = syntax
+-- precedence
+[0000-00-00T00:00:00Z] = range
+[0000-13-32T24:60:60Z] = range
+[0000-01-01T00:00:00z] = syntax
+[0000-01-01 00:00:00Z] = syntax
+[0000/01/01T00:00:00Z] = syntax
+[0000-13-32T24:60:60] = syntax
+[10000-01-01T00:00:00Z] = syntax
+[-0001-01-01T00:00:00Z] = syntax
+-- bytes
+nul-digit = syntax
+nul-sep = syntax
+nul-end = syntax
+trailing-nul = syntax
+leading-nul = syntax
+high-80-digit = syntax
+high-b0-digit = syntax
+high-ff-digit = syntax
+high-d4-T = syntax
+high-da-Z = syntax
+trailing-ff = syntax
+nul-range = syntax
+high-range = syntax
 -- fields
 951782400
 invalid
@@ -82,5 +108,21 @@ invalid
 86400 1970-01-02T00:00:00Z
 invalid invalid
 range range
+-- check
+0001-01-01T00:00:00Z
+1970-01-02T03:04:05Z
+9999-12-31T23:59:59Z
+invalid
+invalid
+invalid
+invalid
+invalid
+invalid
+range
+range
+range
+range
+-- allocation
+api_ok=true still_armed=true recovered=true
 -- round trips
 3620 tried, 0 broken

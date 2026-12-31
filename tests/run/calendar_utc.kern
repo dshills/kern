@@ -1,10 +1,13 @@
 //! phase: 6
 //! expect: output calendar_utc
+//! test-hooks: true
 // std/calendar at its edges: the epoch and the seconds beside it, leap
 // years and centuries, the first and last times there are, times outside
 // them up to the limits of i64, impossible dates and times, text that is
-// nearly in the form, and a DateTime whose fields were set by hand. Every
-// valid time shown must also survive the way back through text and Unix
+// nearly in the form, NUL and high bytes, precedence between syntax,
+// range and invalid fields, DateTime.check on hand-built values, and
+// allocation refusal proving every API is allocation-free. Every valid
+// time shown must also survive the way back through text and Unix
 // seconds, as must times stepped across the whole range.
 module t
 import "std/calendar"
@@ -90,6 +93,117 @@ func forged(t: calendar.DateTime) {
     println()
 }
 
+func same_dt(a: calendar.DateTime, b: calendar.DateTime) -> bool {
+    return a.year == b.year && a.month == b.month && a.day == b.day &&
+        a.hour == b.hour && a.minute == b.minute && a.second == b.second
+}
+
+func checked(t: calendar.DateTime) {
+    match t.check() {
+        Ok(v) => {
+            if !same_dt(v, t) { print_str("MISMATCH ") }
+            written(v.format())
+        }
+        Err(e) => reason(e)
+    }
+    println()
+}
+
+func raw(label: view[]u8, s: view[]u8) {
+    print_str(label)
+    print_str(" = ")
+    match calendar.parse(s) {
+        Ok(t) => {
+            seconds(t.to_unix())
+            print_str(" ")
+            written(t.format())
+        }
+        Err(e) => reason(e)
+    }
+    println()
+}
+
+func probe_alloc() -> bool {
+    match Vec[u8].try_with_capacity(8usize) {
+        Ok(v) => return true
+        Err(e) => return false
+    }
+}
+
+func err_code(e: calendar.Error) -> u8 {
+    match e {
+        Syntax => return 1u8
+        Invalid => return 2u8
+        Range => return 3u8
+    }
+}
+
+// Exercise every public std/calendar API (both Ok and Err paths) with no
+// printing so an armed allocation refusal stays untouched.
+budget { allocations 0 }
+func exercise_no_alloc() -> bool {
+    var ok: bool = true
+    if !calendar.is_leap_year(2000u32) || calendar.is_leap_year(1900u32) { ok = false }
+    if calendar.days_in_month(2024u32, 2u32) != 29u32 || calendar.days_in_month(2024u32, 13u32) != 0u32 { ok = false }
+
+    match calendar.new(2024u32, 2u32, 29u32, 12u32, 34u32, 56u32) {
+        Ok(t) => {
+            match t.check() {
+                Ok(c) => { if !same_dt(c, t) { ok = false } }
+                Err(e) => { ok = false }
+            }
+            match t.to_unix() {
+                Ok(n) => {
+                    if n != 1709210096i64 { ok = false }
+                    match calendar.from_unix(n) {
+                        Ok(u) => { if !same_dt(u, t) { ok = false } }
+                        Err(e) => { ok = false }
+                    }
+                }
+                Err(e) => { ok = false }
+            }
+            match t.format() {
+                Ok(b) => {
+                    match calendar.parse(b) {
+                        Ok(p) => { if !same_dt(p, t) { ok = false } }
+                        Err(e) => { ok = false }
+                    }
+                }
+                Err(e) => { ok = false }
+            }
+        }
+        Err(e) => { ok = false }
+    }
+
+    match calendar.new(2024u32, 6u32, 31u32, 0u32, 0u32, 0u32) {
+        Ok(t) => { ok = false }
+        Err(e) => { if err_code(e) != 2u8 { ok = false } }
+    }
+    match calendar.from_unix(calendar.max_unix + 1i64) {
+        Ok(t) => { ok = false }
+        Err(e) => { if err_code(e) != 3u8 { ok = false } }
+    }
+    match calendar.parse("0000-01-01T00:00:0\x00Z") {
+        Ok(t) => { ok = false }
+        Err(e) => { if err_code(e) != 1u8 { ok = false } }
+    }
+
+    bad := calendar.DateTime { year: 10000u32, month: 2u32, day: 30u32, hour: 0u32, minute: 0u32, second: 0u32 }
+    match bad.check() {
+        Ok(t) => { ok = false }
+        Err(e) => { if err_code(e) != 3u8 { ok = false } }
+    }
+    match bad.to_unix() {
+        Ok(n) => { ok = false }
+        Err(e) => { if err_code(e) != 3u8 { ok = false } }
+    }
+    match bad.format() {
+        Ok(b) => { ok = false }
+        Err(e) => { if err_code(e) != 3u8 { ok = false } }
+    }
+    return ok
+}
+
 func year_shape(year: u32) {
     print_u64(u64(year))
     if calendar.is_leap_year(year) { print_str(" leap") } else { print_str(" common") }
@@ -154,6 +268,9 @@ func main() {
     text("2023-02-29T00:00:00Z")
     text("2000-02-30T00:00:00Z")
     text("2024-04-31T00:00:00Z")
+    text("2024-06-31T00:00:00Z")
+    text("2024-09-31T00:00:00Z")
+    text("2024-11-31T00:00:00Z")
     text("2024-01-32T00:00:00Z")
     text("2024-01-00T00:00:00Z")
     text("2024-00-01T00:00:00Z")
@@ -183,6 +300,31 @@ func main() {
     text("2024-01-01T00:00:00+00:00")
     text("12024-01-01T00:00:00Z")
 
+    print_str("-- precedence\n")
+    text("0000-00-00T00:00:00Z")
+    text("0000-13-32T24:60:60Z")
+    text("0000-01-01T00:00:00z")
+    text("0000-01-01 00:00:00Z")
+    text("0000/01/01T00:00:00Z")
+    text("0000-13-32T24:60:60")
+    text("10000-01-01T00:00:00Z")
+    text("-0001-01-01T00:00:00Z")
+
+    print_str("-- bytes\n")
+    raw("nul-digit", "2024-01-01T00:00:0\x00Z")
+    raw("nul-sep", "2024\x0001-01T00:00:00Z")
+    raw("nul-end", "2024-01-01T00:00:00\x00")
+    raw("trailing-nul", "2024-01-01T00:00:00Z\x00")
+    raw("leading-nul", "\x002024-01-01T00:00:00Z")
+    raw("high-80-digit", "2024-01-01T00:00:0\x80Z")
+    raw("high-b0-digit", "2024-01-01T00:00:0\xb0Z")
+    raw("high-ff-digit", "2024-01-01T00:00:0\xffZ")
+    raw("high-d4-T", "2024-01-01\xd400:00:00Z")
+    raw("high-da-Z", "2024-01-01T00:00:00\xda")
+    raw("trailing-ff", "2024-01-01T00:00:00Z\xff")
+    raw("nul-range", "0000-01-01T00:00:0\x00Z")
+    raw("high-range", "0000-01-01T00:00:0\xffZ")
+
     print_str("-- fields\n")
     fields(2000u32, 2u32, 29u32, 0u32, 0u32, 0u32)
     fields(1900u32, 2u32, 29u32, 0u32, 0u32, 0u32)
@@ -196,6 +338,34 @@ func main() {
     forged(calendar.DateTime { year: 1970u32, month: 1u32, day: 2u32, hour: 0u32, minute: 0u32, second: 0u32 })
     forged(calendar.DateTime { year: 1970u32, month: 2u32, day: 30u32, hour: 0u32, minute: 0u32, second: 0u32 })
     forged(calendar.DateTime { year: 0u32, month: 0u32, day: 0u32, hour: 0u32, minute: 0u32, second: 0u32 })
+
+    print_str("-- check\n")
+    checked(calendar.DateTime { year: 1u32, month: 1u32, day: 1u32, hour: 0u32, minute: 0u32, second: 0u32 })
+    checked(calendar.DateTime { year: 1970u32, month: 1u32, day: 2u32, hour: 3u32, minute: 4u32, second: 5u32 })
+    checked(calendar.DateTime { year: 9999u32, month: 12u32, day: 31u32, hour: 23u32, minute: 59u32, second: 59u32 })
+    checked(calendar.DateTime { year: 1970u32, month: 2u32, day: 30u32, hour: 0u32, minute: 0u32, second: 0u32 })
+    checked(calendar.DateTime { year: 2024u32, month: 6u32, day: 31u32, hour: 0u32, minute: 0u32, second: 0u32 })
+    checked(calendar.DateTime { year: 2024u32, month: 0u32, day: 1u32, hour: 0u32, minute: 0u32, second: 0u32 })
+    checked(calendar.DateTime { year: 2024u32, month: 1u32, day: 1u32, hour: 24u32, minute: 0u32, second: 0u32 })
+    checked(calendar.DateTime { year: 2024u32, month: 1u32, day: 1u32, hour: 0u32, minute: 60u32, second: 0u32 })
+    checked(calendar.DateTime { year: 2024u32, month: 1u32, day: 1u32, hour: 0u32, minute: 0u32, second: 60u32 })
+    checked(calendar.DateTime { year: 0u32, month: 1u32, day: 1u32, hour: 0u32, minute: 0u32, second: 0u32 })
+    checked(calendar.DateTime { year: 0u32, month: 13u32, day: 32u32, hour: 25u32, minute: 61u32, second: 61u32 })
+    checked(calendar.DateTime { year: 10000u32, month: 1u32, day: 1u32, hour: 0u32, minute: 0u32, second: 0u32 })
+    checked(calendar.DateTime { year: 10000u32, month: 2u32, day: 30u32, hour: 24u32, minute: 0u32, second: 0u32 })
+
+    print_str("-- allocation\n")
+    testing.fail_next_alloc()
+    api_ok := exercise_no_alloc()
+    armed := !probe_alloc()
+    recovered := probe_alloc()
+    print_str("api_ok=")
+    print_bool(api_ok)
+    print_str(" still_armed=")
+    print_bool(armed)
+    print_str(" recovered=")
+    print_bool(recovered)
+    println()
 
     // a step of 1009 days, 1 hour, 1 minute and 1 second reaches every
     // field's values without favouring a month or a time of day
