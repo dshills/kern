@@ -280,3 +280,121 @@ assert.deepEqual(readOut(), [MAX_CAP, MAX_CAP + 1]);
 func TestWasmWindow(t *testing.T) {
 	testWasmStdLibrary(t, wasmWindowLibrary, wasmWindowHost)
 }
+
+// Rms takes each op as an i32: an i16 sample to push, or 65536 to clear.
+const wasmWindowRmsLibrary = `module lib
+import "std/window"
+
+contract { requires "buf addresses cap readable aligned i16s" }
+func make_rms(buf: RawPtr[i16], cap: usize) -> Result[window.Rms, window.TooLarge] {
+    unsafe {
+        with s := ptr_view_seq(buf, cap) { return window.Rms.new(s) }
+    }
+}
+
+contract { requires "buf addresses cap aligned i16s; ops addresses n i32s; meta addresses 2*n u64s; levels addresses n f64s; all disjoint" }
+func do_rms(buf: RawPtr[i16], cap: usize, ops: RawPtr[i32], n: usize, meta: RawPtr[u64], levels: RawPtr[f64]) -> u32 {
+    match make_rms(buf, cap) {
+        Err(e) => return 1u32
+        Ok(w) => {
+            for i in 0usize..n {
+                op := 0i32
+                unsafe { with s := ptr_view_seq(ops, n) { op = s[i] } }
+                if op == 65536i32 {
+                    w.clear()
+                } else {
+                    unsafe {
+                        with storage := ptr_edit_seq(buf, cap) {
+                            match w.push(storage, i16(op)) {
+                                Ok(u) => {}
+                                Err(e) => return 2u32
+                            }
+                        }
+                    }
+                }
+                flags := 0u64; level := 0.0f64
+                if w.is_full() { flags = 1u64 }
+                match w.rms() {
+                    Some(r) => { flags = flags | 2u64; level = r }
+                    None => {}
+                }
+                packed := flags | (u64(w.count()) << 8u32) | (u64(w.capacity()) << 32u32)
+                squares := w.sum_squares()
+                unsafe {
+                    with m := ptr_edit_seq(meta, n * 2usize) {
+                        m[i * 2usize] = packed
+                        m[i * 2usize + 1usize] = squares
+                    }
+                    with l := ptr_edit_seq(levels, n) { l[i] = level }
+                }
+            }
+        }
+    }
+    return 0u32
+}
+
+extern "C" func rms_ops(buf: RawPtr[i16], cap: usize, ops: RawPtr[i32], n: usize, meta: RawPtr[u64], levels: RawPtr[f64]) -> u32 {
+    return do_rms(buf, cap, ops, n, meta, levels)
+}
+`
+
+const wasmWindowRmsHost = `
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {openLibrary} from "../examples/wasm64/host.mjs";
+
+const [path, arch] = process.argv.slice(1);
+const word = arch === "wasm64" ? BigInt : Number;
+const lib = openLibrary(new WebAssembly.Module(readFileSync(path)), {rms_ops: Array(6).fill("usize")}, arch, {rms_ops: "u32"});
+
+const LOW = -32768, HIGH = 32767, CLEAR = 65536, GUARD = 0x5a5a, MAX_CAP = 17, MAX_OPS = 256;
+const meta = lib.reserve(28 * MAX_OPS + 2 * (MAX_CAP + 2));
+const levels = meta + word(16 * MAX_OPS), ops = levels + word(8 * MAX_OPS), guard = ops + word(4 * MAX_OPS);
+const at = (ptr, bytes, align) => {
+  const v = lib.view(ptr, bytes, align);
+  return new DataView(v.buffer, v.byteOffset, bytes);
+};
+
+// The reference sums the squares of the retained samples afresh at each step.
+function check(cap, stream) {
+  assert.ok(cap <= MAX_CAP && stream.length <= MAX_OPS);
+  // Dirty storage between two guards: new must not count what is there.
+  const store = at(guard, 2 * (cap + 2), 2);
+  for (let i = 0; i < cap + 2; ++i) store.setInt16(2 * i, i === 0 || i > cap ? GUARD : 99, true);
+  const opView = at(ops, 4 * stream.length, 4);
+  stream.forEach((x, i) => opView.setInt32(4 * i, x, true));
+  assert.equal(lib.call("rms_ops", guard + word(2), word(cap), ops, word(stream.length), meta, levels), 0);
+
+  const metaView = at(meta, 16 * stream.length, 8), levelView = at(levels, 8 * stream.length, 8);
+  let held = [];
+  stream.forEach((x, i) => {
+    held = x === CLEAR || cap === 0 ? [] : [...held, BigInt(x)].slice(-cap);
+    const n = held.length, squares = held.reduce((sum, v) => sum + v * v, 0n);
+    const step = "cap " + cap + " step " + i + " op " + x;
+    const flags = (n === cap ? 1n : 0n) | (n > 0 ? 2n : 0n);
+    assert.equal(metaView.getBigUint64(16 * i, true), flags | BigInt(n) << 8n | BigInt(cap) << 32n, step + " state");
+    assert.equal(metaView.getBigUint64(16 * i + 8, true), squares, step + " squares");
+    const want = n > 0 ? Math.sqrt(Number(squares) / n) : 0, got = levelView.getFloat64(8 * i, true);
+    assert.ok(Object.is(got, want), step + " rms got " + got + " want " + want);
+  });
+  const after = at(guard, 2 * (cap + 2), 2);
+  assert.equal(after.getInt16(0, true), GUARD, "guard before, cap " + cap);
+  assert.equal(after.getInt16(2 * (cap + 1), true), GUARD, "guard after, cap " + cap);
+}
+
+let seed = 0x9e3779b9;
+const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 16;
+for (const cap of [0, 1, 2, 3, 5, 8, MAX_CAP]) {
+  const lap = (x) => Array(cap + 2).fill(x);
+  // Full laps of each extreme (past 2^32 from capacity 4), clear when empty,
+  // full and partly filled, then a mixed stream that goes round many times.
+  check(cap, [
+    CLEAR, ...lap(LOW), ...lap(HIGH), ...lap(0), ...lap(LOW), CLEAR, CLEAR, 3, CLEAR, -4, ...lap(HIGH), CLEAR,
+    ...Array.from({length: 120}, (_, i) => i % 41 === 40 ? CLEAR : [LOW, HIGH, next() - 32768, next() - 32768][next() & 3]),
+  ]);
+}
+`
+
+func TestWasmWindowRms(t *testing.T) {
+	testWasmStdLibrary(t, wasmWindowRmsLibrary, wasmWindowRmsHost)
+}
