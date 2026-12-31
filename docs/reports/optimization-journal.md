@@ -440,3 +440,46 @@ The geometric mean of the 13 throughput ratios to C was 1.383.
 The lock-protected map and thread pool both exceeded 3× C, so this
 aggregate obscures a persistent 25% deficit on the standalone hash
 table. That benchmark implements its own table, independent of std/map.
+
+## 2026-12-31 · Map probes and rebuilds
+
+Reworked prototype `7bedb16` against `81a89fa`. Keep seven hash bits in
+each occupied state byte and check the full key for matching tags.
+Rebuilds read eight state bytes at once, moving entries in ascending
+slot order. The helper ends the raw borrow before any writes. Recompute
+the tag using the same hash that selected the new slot. Hashable keys
+must hash equally when equal and stay stable while in the table.
+
+The first prototype failed six self-hosted borrow checks despite passing
+the Go checker. Independent review also found a full-table text miss
+could loop forever and a dense cursor loop took nearly twice the cycles.
+Retained the bounded text search and scalar cursor. The repaired dense
+loop measured 19.19 vs 19.55 ms in a local probe. Word-at-a-time lookup
+also regressed misses from 10.28 to 13.79 ms in one M4 run. A smaller
+scalar lookup reduced that case to 7.69 vs 10.44 ms in a separate pair.
+The wide insertion prototype was faster on Linux (193 ms), but repeated
+the same slot writes in five branches. We kept one write path.
+
+### Five million inserts and lookups
+
+A scratch variant of the standalone hash-table workload used
+`map.with_bits[u64, u64](4u32)`, insert, find and value_at, retaining
+the original generator, sampling, operation count and checksum
+2076684288481931776. Release builds with the same self-hosted compiler,
+one warmup pair and nine alternating measured pairs, median internal ms.
+
+| Host | Baseline | Revised |
+| --- | ---: | ---: |
+| M4 Pro | 298.50 | 219.09 |
+| Linux 9800X3D | 246.59 | 217.75 |
+
+A busy Mac run spanned 282–1100 ms for the baseline and 230–844 ms for
+the candidate. The table uses the subsequent quieter run. This is a
+library measurement and leaves the independent C comparison unchanged.
+
+Both hosts passed the map and cursor fixture and interpreter groups,
+kload (seven tests and 107 groups per native mode) and kroute (eight
+tests). Linux additionally passed 31 map, cursor and string fixtures
+with 116 executions. Mac bootstrap passed with the refreshed seed pin.
+The new regression covers wrapped clusters, tombstones, small tables,
+sparse cursors and the full-table text miss.

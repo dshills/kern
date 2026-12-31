@@ -1,0 +1,14 @@
+wrap_slots: 29 30 31 0 1 2 3 4 5 6 7 8 9 10
+wrap_miss: ok ok ok
+upd_old=100
+upd_after_tomb=110
+reuse_slot=30
+post_rebuild len=13 cap=64 sum=2940
+small bits=1 len=1 csum=11 emsum=20
+small bits=2 len=3 csum=51 emsum=66
+small bits=3 len=6 csum=156 emsum=150
+shrink cap=4 v10=100 v20=200
+sparse_cursor: 0=0 17=51 45=135 62=186 63=189
+sparse_each: 0=1 17=52 45=136 62=187 63=190
+live_from_sum=2730
+text len=20 hits=4180 misses=25
