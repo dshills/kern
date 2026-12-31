@@ -49,3 +49,18 @@ func test_interpreter_heap_alignment() {
     vm.release_range(frame, 64usize)
     expect(vm.blocks.len() == 0usize && vm.free.len() == 0usize && vm.memory.len() == 1usize)
 }
+
+func test_interpreter_host_signatures() {
+    // The direct bridge accepts scalar words and typed spans. Other
+    // pointer-shaped runtime arguments need their own conversion first.
+    for id in 1usize..Hosts {
+        if !vm_host_supported(id) { continue }
+        sig := signature(id)
+        expect(sig.result < Aggregate && !Floating(sig.result))
+        for arg in sig.args {
+            expect((arg < Aggregate && !Floating(arg)) || span_element(arg) != Void)
+        }
+    }
+    expect(!vm_host_supported(0usize) && !vm_host_supported(Hosts))
+    expect(vm_host_supported(IoOpen) && vm_host_supported(ProcSpawn) && vm_host_supported(NetResolve))
+}

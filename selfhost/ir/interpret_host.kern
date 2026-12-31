@@ -1,0 +1,146 @@
+// The interpreter owns its file and child tables. Only handles produced
+// by this execution can reach the runtime. Standard streams are borrowed.
+module ir
+import "std/io"
+import "std/process"
+import "std/rand"
+import "std/time"
+
+struct VmChild { key: usize; pid: i64; reaped: bool }
+
+struct VmHost nocopy {
+    files: Vec[i32]
+    children: Vec[VmChild]; next_child: usize
+    pipe_errors: [3]i32
+    random_failure: u64
+    spawn_stack: usize
+}
+
+func new_host() -> VmHost {
+    return VmHost { files: Vec[i32].new(), children: Vec[VmChild].new(), next_child: 1usize, pipe_errors: zero[[3]i32](),
+        random_failure: 0u64, spawn_stack: 8388608usize }
+}
+
+func vm_host_supported(id: usize) -> bool {
+    return (id >= IoOpen && id <= IoErrKind) || id == IoErrCode ||
+        (id >= FailNextAlloc && id <= ProcFaultTake) || (id >= SetStack && id <= FailRandom) || id == RandFill ||
+        (id >= NetTcpListen && id <= NetResolve)
+}
+
+// A span contains an offset and an element count. Integer arguments
+// use the low bits of the word, just as they do in a guest register.
+struct VmArg { bits: u64; start: usize; count: usize }
+
+impl VmArg {
+    func signed(view self) -> i32 { return truncate[i32](self.bits) }
+}
+
+func input_bytes(mem: view[]u8, arg: VmArg) -> view[]u8 {
+    return mem[arg.start:arg.start + arg.count]
+}
+
+func output_bytes(mem: edit[]u8, arg: VmArg) -> edit[]u8 {
+    return mem[arg.start:arg.start + arg.count]
+}
+
+func vm_status(value: i32) -> u64 { return truncate[u64](i64(value)) }
+
+impl Machine {
+    func host_call(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step) -> usize {
+        args := zero[[10]VmArg]()
+        for j in 0usize..s.z {
+            index := fn.Args.as_view()[s.y + j]
+            pos := self.operand(f, index)
+            ty := fn.step_type(index)
+            if sequence(layouts, ty) {
+                elem := layouts.get(ty - Aggregate).Fields.as_view()[0usize]
+                start := self.pointer(pos)
+                n := self.pointer(pos + 8usize)
+                if n == 0usize { start = 0usize }
+                if start > self.memory.len() || n > (self.memory.len() - start) / representation(layouts, elem).Size { return 11usize }
+                args[j].start = start
+                args[j].count = n
+            } else {
+                args[j].bits = vm_read(self.memory.as_view(), pos, representation(layouts, ty).Size)
+            }
+        }
+        id := s.x
+        value := 0u64
+        if id == NowNs { value = now_ns() } else if id == TimeWallNs { value = time.time_wall_ns() } else if id == TimeSleepNs {
+            time.time_sleep_ns(args[0usize].bits)
+        } else if id == SetStack {
+            n := usize(args[0usize].bits)
+            if n >= 65536usize && n <= 1073741824usize { self.host.spawn_stack = n; value = 1u64 }
+        } else if id == ThreadStackBytes { value = u64(self.host.spawn_stack) } else if id == ThreadAvailableParallelism {
+            value = u64(thread.available_parallelism())
+        } else if id == ThreadCurrentId { value = 0u64 } else if id == Yield {
+            yield_now()
+        } else if id == FailRandom {
+            if !self.hooks { return 11usize }
+            self.host.random_failure = args[0usize].bits + 1u64
+        } else if id == RandFill {
+            value = vm_status(self.host.random_bytes(output_bytes(self.memory.as_edit(), args[0usize])))
+        } else if id == ProcFaultArm && !self.hooks {
+            return 11usize
+        } else if id >= ProcEnvCount && id <= ProcFaultTake {
+            value = self.host.process_call(id, args, self.memory.as_edit())
+        } else if id >= NetTcpListen && id <= NetResolve {
+            value = self.host.net_call(id, args, self.memory.as_edit())
+        } else {
+            value = self.host.file_call(id, args, self.memory.as_edit())
+        }
+        if s.ty != Void {
+            dst := self.operand(f, f.pc)
+            vm_write(self.memory.as_edit(), dst, representation(layouts, s.ty).Size, value)
+        }
+        return NormalReturn
+    }
+}
+
+impl VmHost {
+    destructor(edit self) {
+        for fd in self.files.as_view() {
+            if fd >= 0i32 { io.io_close(fd) }
+        }
+        for child in self.children.as_view() {
+            process.proc_release(child.pid)
+        }
+    }
+
+    func random_bytes(edit self, buf: edit[]u8) -> i32 {
+        // A deliberately failed request leaves the guest buffer unchanged.
+        requests := (u64(len(buf)) + 255u64) / 256u64
+        if self.random_failure != 0u64 {
+            if self.random_failure <= requests {
+                self.random_failure = 0u64
+                return 0i32 - process.proc_errno(4u8)
+            }
+            self.random_failure = self.random_failure - requests
+        }
+        return rand.rand_fill(buf)
+    }
+
+    func remember(edit self, fd: i32) -> i32 {
+        if fd < 0i32 { return fd }
+        for i in 0usize..self.files.len() {
+            if self.files.as_view()[i] < 0i32 {
+                with slot := self.files.at(i) { slot = fd }
+                return i32(i + 3usize)
+            }
+        }
+        self.files.push(fd)
+        return i32(self.files.len() + 2usize)
+    }
+
+    func file(view self, key: i32) -> i32 {
+        if key < 3i32 || usize(key - 3i32) >= self.files.len() { return -1i32 }
+        return self.files.as_view()[usize(key - 3i32)]
+    }
+
+    func close_file(edit self, key: i32) -> i32 {
+        fd := self.file(key)
+        if fd < 0i32 { return 0i32 - process.proc_errno(2u8) }
+        with slot := self.files.at(usize(key - 3i32)) { slot = -1i32 }
+        return io.io_close(fd)
+    }
+}

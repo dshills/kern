@@ -1,0 +1,110 @@
+module ir
+import "std/net"
+import "std/process"
+
+impl VmHost {
+    // Connect and accept also return the 64-bit timeout sentinel.
+    func socket_result(edit self, result: i64) -> u64 {
+        if result < 0i64 { return truncate[u64](result) }
+        return vm_status(self.remember(i32(result)))
+    }
+
+    func net_call(edit self, id: usize, a: view[]VmArg, mem: edit[]u8) -> u64 {
+        x := a[0usize]
+        y := a[1usize]
+        z := a[2usize]
+        invalid := vm_status(0i32 - process.proc_errno(0u8))
+        if id == NetTcpListen { return vm_status(self.remember(net.net_tcp_listen(input_bytes(mem, x), y.signed()))) }
+        if id == NetUdpBind { return vm_status(self.remember(net.net_udp_bind(input_bytes(mem, x)))) }
+        if id == NetConnect { return self.socket_result(net.net_connect(input_bytes(mem, x), y.bits, z.bits != 0u64)) }
+        if id == NetUnixListen { return vm_status(self.remember(net.net_unix_listen(input_bytes(mem, x), y.signed()))) }
+        if id == NetUnixConnect { return self.socket_result(net.net_unix_connect(input_bytes(mem, x), y.bits, z.bits != 0u64)) }
+        if id == NetUnixDgram { return vm_status(self.remember(net.net_unix_dgram(input_bytes(mem, x)))) }
+        if id == NetUnixPair {
+            if x.count < 2usize { return invalid }
+            pair := [-1i32, -1i32]
+            r := net.net_unix_pair(pair)
+            if r == 0i32 {
+                for j in 0usize..2usize { store_le(mem, x.start + j * 4usize, self.remember(pair[j])) }
+            }
+            return vm_status(r)
+        }
+        if id == NetIfIndex { return u64(net.net_if_index(input_bytes(mem, x))) }
+        if id == NetIfName { return truncate[u64](net.net_if_name(truncate[u32](x.bits), output_bytes(mem, y))) }
+        if id == NetResolve {
+            name := Vec[u8].new()
+            name.extend(input_bytes(mem, x))
+            return truncate[u64](net.net_resolve(name.as_view(), truncate[u16](y.bits), output_bytes(mem, z)))
+        }
+        if id == NetPollerNew { return vm_status(self.remember(net.net_poller_new())) }
+        if id == NetClose { return vm_status(self.close_file(x.signed())) }
+        fd := self.file(x.signed())
+        if fd < 0i32 { return vm_status(0i32 - process.proc_errno(2u8)) }
+        if id == NetAccept { return self.socket_result(net.net_accept(fd, y.bits, z.bits != 0u64)) }
+        if id == NetAddr { return vm_status(net.net_addr(fd, y.bits != 0u64, output_bytes(mem, z))) }
+        if id == NetRecv { return truncate[u64](net.net_recv(fd, output_bytes(mem, y), z.bits, a[3usize].bits != 0u64)) }
+        if id == NetSend { return truncate[u64](net.net_send(fd, input_bytes(mem, y))) }
+        if id == NetSendTimeout { return truncate[u64](net.net_send_timeout(fd, input_bytes(mem, y), z.bits)) }
+        if id == NetShutdown { return vm_status(net.net_shutdown(fd, y.signed())) }
+        if id == NetSetNodelay { return vm_status(net.net_set_nodelay(fd, y.bits != 0u64)) }
+        if id == NetSetOpt { return vm_status(net.net_set_opt(fd, y.signed(), truncate[i64](z.bits))) }
+        if id == NetGetOpt { return truncate[u64](net.net_get_opt(fd, y.signed())) }
+        if id == NetUnixSendTo { return truncate[u64](net.net_unix_send_to(fd, input_bytes(mem, y), input_bytes(mem, z))) }
+        if id == NetSendTo { return truncate[u64](net.net_send_to(fd, input_bytes(mem, y), input_bytes(mem, z))) }
+        if id == NetUnixRecvFrom || id == NetRecvFrom {
+            // The host fills a 23-byte socket address or a counted Unix
+            // path. Only transfer the bytes it actually initialized.
+            from := zero[[105]u8]()
+            ns := a[3usize].bits
+            timed := a[4usize].bits != 0u64
+            n := 23usize
+            r := 0i64
+            if id == NetUnixRecvFrom {
+                if z.count < 105usize { return invalid }
+                r = net.net_unix_recv_from(fd, output_bytes(mem, y), from, ns, timed)
+                n = usize(from[0usize]) + 1usize
+            } else {
+                if z.count < n { return invalid }
+                r = net.net_recv_from(fd, output_bytes(mem, y), from, ns, timed)
+            }
+            if r >= 0i64 {
+                for j in 0usize..n { mem[z.start + j] = from[j] }
+            }
+            return truncate[u64](r)
+        }
+        if id == NetPollerSet { return vm_status(net.net_poller_set(fd, self.file(y.signed()), z.bits, a[3usize].signed())) }
+        if id == NetPollerWait {
+            // A report is two words. The runtime returns at most 128
+            // reports. Guest words may start at an unaligned byte offset.
+            words := zero[[256]u64]()
+            cap := y.count
+            if cap > len(words) { cap = len(words) }
+            r := net.net_poller_wait(fd, words[:cap], z.bits, a[3usize].bits != 0u64)
+            if r > 0i64 {
+                for j in 0usize..(2usize * usize(r)) { store_le(mem, y.start + j * 8usize, words[j]) }
+            }
+            return truncate[u64](r)
+        }
+        if id == NetSendFd { return truncate[u64](net.net_send_fd(fd, input_bytes(mem, y), self.file(z.signed()))) }
+        if id == NetRecvFd {
+            if z.count == 0usize || y.count == 0usize { return invalid }
+            got := [-1i32]
+            r := net.net_recv_fd(fd, output_bytes(mem, y), got, a[3usize].bits, a[4usize].bits != 0u64)
+            store_le(mem, z.start, self.remember(got[0usize]))
+            return truncate[u64](r)
+        }
+        if id == NetFdKind { return vm_status(net.net_fd_kind(fd)) }
+        if id == NetFdAdopt {
+            r := net.net_fd_adopt(fd, y.signed())
+            if r < 0i32 { return vm_status(r) }
+            return x.bits
+        }
+        if id != NetPeerCred || y.count < 3usize { return invalid }
+        raw := zero[[3]u32]()
+        r := net.net_peer_cred(fd, raw)
+        if r == 0i32 {
+            for j in 0usize..3usize { store_le(mem, y.start + j * 4usize, raw[j]) }
+        }
+        return vm_status(r)
+    }
+}

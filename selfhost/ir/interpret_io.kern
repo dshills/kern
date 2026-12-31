@@ -1,0 +1,64 @@
+module ir
+import "std/io"
+import "std/process"
+
+impl VmHost {
+    func file_call(edit self, id: usize, a: view[]VmArg, mem: edit[]u8) -> u64 {
+        x := a[0usize]
+        y := a[1usize]
+        z := a[2usize]
+        if id == IoOpen { return vm_status(self.remember(io.io_open(input_bytes(mem, x), truncate[u32](y.bits)))) }
+        if id == IoFlushStdout { return vm_status(io.io_flush_stdout()) }
+        if id == IoIsTerminal { return vm_status(io.io_is_terminal(x.signed())) }
+        if id == IoErrKind { return vm_status(io.io_err_kind(x.signed())) }
+        if id == IoErrCode { return vm_status(io.io_err_code(x.signed())) }
+        if id == IoGetcwd { return truncate[u64](io.io_getcwd(output_bytes(mem, x))) }
+        if id == IoKind { return vm_status(io.io_kind(input_bytes(mem, x))) }
+        if id == IoRemove { return vm_status(io.io_remove(input_bytes(mem, x))) }
+        if id == IoMkdir { return vm_status(io.io_mkdir(input_bytes(mem, x))) }
+        if id == IoRmdir { return vm_status(io.io_rmdir(input_bytes(mem, x))) }
+        if id == IoChmod { return vm_status(io.io_chmod(input_bytes(mem, x), truncate[u32](y.bits))) }
+        if id == IoRename { return vm_status(io.io_rename(input_bytes(mem, x), input_bytes(mem, y))) }
+        if id == IoLink { return vm_status(io.io_link(input_bytes(mem, x), input_bytes(mem, y))) }
+        if id == IoSymlink { return vm_status(io.io_symlink(input_bytes(mem, x), input_bytes(mem, y))) }
+        if id == IoList || id == IoTemp || id == IoRealpath || id == IoReadlink {
+            // Keep the path separate while the host fills guest memory.
+            path := Vec[u8].new()
+            path.extend(input_bytes(mem, x))
+            if id == IoList { return truncate[u64](io.io_list(path.as_view(), output_bytes(mem, y))) }
+            if id == IoTemp { return truncate[u64](io.io_temp(path.as_view(), y.bits != 0u64, output_bytes(mem, z))) }
+            if id == IoReadlink { return truncate[u64](io.io_readlink(path.as_view(), output_bytes(mem, y))) }
+            return truncate[u64](io.io_realpath(path.as_view(), output_bytes(mem, y)))
+        }
+        if id == IoStat || id == IoFstat {
+            words := zero[[4]u64]()
+            result := 0i32
+            target := z
+            if id == IoFstat { target = y }
+            if target.count < 4usize { return vm_status(0i32 - process.proc_errno(0u8)) }
+            if id == IoStat { result = io.io_stat(input_bytes(mem, x), y.bits != 0u64, words) } else {
+                result = io.io_fstat(self.file(x.signed()), words)
+            }
+            if result == 0i32 {
+                for j in 0usize..4usize { store_le(mem, target.start + 8usize * j, words[j]) }
+            }
+            return vm_status(result)
+        }
+        key := x.signed()
+        if id == IoClose { return vm_status(self.close_file(key)) }
+        fd := self.file(key)
+        if key == 0i32 && (id == IoRead || id == IoReadTimeout) { fd = key }
+        if id == IoWrite && (key == 1i32 || key == 2i32) { fd = key }
+        if id == IoReadTimeout && y.count == 0usize { return 0u64 }
+        if fd < 0i32 { return vm_status(0i32 - process.proc_errno(2u8)) }
+        if id == IoRead { return truncate[u64](io.io_read(fd, output_bytes(mem, y))) }
+        if id == IoReadTimeout { return truncate[u64](io.io_read_timeout(fd, output_bytes(mem, y), z.bits)) }
+        if id == IoWrite { return truncate[u64](io.io_write(fd, input_bytes(mem, y))) }
+        if id == IoSeek { return truncate[u64](io.io_seek(fd, truncate[i64](y.bits), z.signed())) }
+        if id == IoSetLen { return vm_status(io.io_set_len(fd, y.bits)) }
+        if id == IoSync { return vm_status(io.io_sync(fd)) }
+        if id == IoFlock { return vm_status(io.io_flock(fd, y.signed())) }
+        if id == IoLockRange { return vm_status(io.io_lock_range(fd, y.signed(), z.bits, a[3usize].bits)) }
+        return vm_status(0i32 - process.proc_errno(0u8))
+    }
+}

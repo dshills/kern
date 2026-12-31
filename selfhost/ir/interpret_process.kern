@@ -1,0 +1,92 @@
+module ir
+import "std/process"
+
+impl VmHost {
+    // The runtime returns a PID and native pipe ends. Guest code sees
+    // an execution-local handle and descriptors from the file table.
+    func start_child(edit self, a: view[]VmArg, mem: edit[]u8) -> i64 {
+        target := a[9usize]
+        if target.count < 3usize { return 0i64 - i64(process.proc_errno(0u8)) }
+        // Validation failures leave the caller's descriptor array alone.
+        // Once spawn starts setting up pipes, the runtime writes all three.
+        pipes := [-2i32, -2i32, -2i32, -1i32]
+        count := 3usize
+        if target.count >= 4usize {
+            pipes[3usize] = self.file(load_le[i32](mem, target.start + 12usize))
+            count = 4usize
+        }
+        pid := process.proc_spawn(input_bytes(mem, a[0usize]), input_bytes(mem, a[1usize]), usize(a[2usize].bits),
+            input_bytes(mem, a[3usize]), usize(a[4usize].bits), input_bytes(mem, a[5usize]), a[6usize].bits != 0u64,
+            input_bytes(mem, a[7usize]), input_bytes(mem, a[8usize]), pipes[:count])
+        for i in 0usize..3usize {
+            if pipes[i] == -2i32 { continue }
+            key := self.remember(pipes[i])
+            store_le(mem, target.start + 4usize * i, key)
+        }
+        if pid < 0i64 { return pid }
+        key := self.next_child
+        self.next_child = key + 1usize
+        self.children.push(VmChild { key: key, pid: pid, reaped: false })
+        return i64(key)
+    }
+
+    func process_call(edit self, id: usize, a: view[]VmArg, mem: edit[]u8) -> u64 {
+        x := a[0usize]
+        y := a[1usize]
+        if id == ProcEnvCount { return u64(process.proc_env_count()) }
+        if id == ProcEnvAt { return u64(process.proc_env_at(usize(x.bits), output_bytes(mem, y))) }
+        if id == ProcSpawn { return truncate[u64](self.start_child(a, mem)) }
+        if id == ProcErrno { return vm_status(process.proc_errno(truncate[u8](x.bits))) }
+        if id == ProcFaultArm || id == ProcFaultTake {
+            j := usize(x.bits)
+            if j >= 3usize { return 0u64 }
+            if id == ProcFaultArm { self.pipe_errors[j] = y.signed(); return 0u64 }
+            code := self.pipe_errors[j]
+            self.pipe_errors[j] = 0i32
+            return vm_status(code)
+        }
+        if id == ProcClose { return vm_status(self.close_file(x.signed())) }
+        if id == ProcRead || id == ProcWrite {
+            fd := self.file(x.signed())
+            if fd < 0i32 { return vm_status(0i32 - process.proc_errno(2u8)) }
+            if id == ProcRead { return truncate[u64](process.proc_read(fd, output_bytes(mem, y))) }
+            return truncate[u64](process.proc_write(fd, input_bytes(mem, y)))
+        }
+        // Keep the PID for Child.id after wait, but never signal a PID
+        // that the OS may already have reassigned. Handles are monotonic.
+        i := 0usize
+        while i < self.children.len() && self.children.as_view()[i].key != usize(x.bits) { i = i + 1usize }
+        if i == self.children.len() {
+            if id == ProcSignal || id == ProcWait { return vm_status(-3i32) } // ESRCH
+            return 0u64
+        }
+        child := self.children.as_view()[i]
+        pid := child.pid
+        if id == ProcSignal {
+            if child.reaped { return vm_status(-3i32) }
+            return vm_status(process.proc_signal(pid, y.signed()))
+        }
+        if id == ProcWait {
+            if child.reaped { return vm_status(-10i32) } // ECHILD on both hosts
+            target := a[2usize]
+            if target.count < 2usize { return vm_status(0i32 - process.proc_errno(0u8)) }
+            status := [0i32, 0i32]
+            r := process.proc_wait(pid, y.bits != 0u64, status)
+            if r == 1i32 {
+                store_le(mem, target.start, status[0usize])
+                store_le(mem, target.start + 4usize, status[1usize])
+                with slot := self.children.at(i) { slot.reaped = true }
+            }
+            return vm_status(r)
+        }
+        if id == ProcPid { return u64(process.proc_pid(pid)) }
+        if id == ProcRelease {
+            process.proc_release(pid)
+            last := self.children.len() - 1usize
+            swap_at(self.children.as_edit(), i, last)
+            self.children.resize(last, zero[VmChild]())
+        }
+        if id == ProcFlushInherited { process.proc_flush_inherited(pid) }
+        return 0u64
+    }
+}

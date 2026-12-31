@@ -13,20 +13,29 @@ accepted it. Agreement alone would have missed the bug.
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)
-matched the Go reference for 203 of 298 single-file hosted fixtures in
-`tests/run` and `tests/trap` in debug. It rejected 95 as unsupported.
+matched the Go reference for 234 of 298 single-file hosted fixtures in
+`tests/run` and `tests/trap` in debug. It rejected 64 as unsupported.
 The release comparison excluded the 29 fixtures that require debug test
-hooks. Of the remaining 269, 189 matched and 80 were unsupported. Calls
-to the host runtime and threading account for most of the remaining cases.
+hooks. Of the remaining 269, 216 matched and 53 were unsupported.
+Threads and synchronization were the first unsupported operations
+in 35 of the 64 remaining debug fixtures.
 These counts apply to interpreted execution only.
 
 The [regression tests](../../tests/selfhost_interpreter_test.go) pin the
-115 run and 88 trap fixtures, three freestanding examples and 48 generated
+144 run and 90 trap fixtures, three freestanding examples and 48 generated
 arithmetic programs. They use the suite's build modes for each fixture.
-The identity trap, for example, is a debug check. The tests compare exit status and both output streams,
-including trap locations. The child runs with an empty `PATH`. A separate
-case checks that an unsupported call prevents even the first print while
-an unused function containing that call leaves execution unaffected.
+The identity trap, for example, is a debug check. The tests compare exit
+status and both output streams, including trap locations. The compiler
+runs with an empty `PATH` except for process fixtures that need a private
+directory of command links. A separate case checks that reachable inline
+assembly prevents even the first print while an unused function containing
+that assembly leaves execution unaffected.
+
+The stream tests check binary stdin and stdout, separate stderr, and
+descriptor ownership. They cross-read gzip streams between interpreted
+[`kzip`](../../examples/kzip/kzip.kern) and Go's `compress/gzip` in both
+directions. Networking tests use loopback and Unix sockets, including
+descriptor passing and a [poller with 100 sockets](../../tests/run/net_poller_many.kern).
 
 The [heap tests](../../selfhost/ir/interpret_test.kern) exercise alignment,
 adjacent blocks, zero-size allocations, and reclamation of split ranges.

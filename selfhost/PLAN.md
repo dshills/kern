@@ -1423,11 +1423,24 @@ KERN_ROOT="$PWD" dist/bootstrap/kern-self run --engine=interp --test-hooks tests
 
 `testing.fail_next_alloc()` affects the next guest allocation. Calling
 a function or appending within reserved capacity leaves the hook armed.
+Debug programs can also simulate a failed random request or pipe operation.
+
+Hosted programs can read and write files, use standard streams, query
+the environment and clocks, launch child processes, and use sockets and
+pollers. These operations have real effects on the host. The interpreter
+keeps a table of files, pipes, sockets and child handles for each run.
+For example, pipe compressed data into the system gzip reader.
+
+```sh
+printf 'hello from Kern\n' | KERN_ROOT="$PWD" dist/bootstrap/kern-self run --engine=interp examples/kzip/kzip.kern -- -c | gzip -dc
+```
+
 The interpreter checks reachable functions before execution. Unsupported
 instructions produce `CLI_INVALID_FLAGS` with a source location. There is
-no automatic fallback. Use native execution for floating point, most host
-I/O, threads, C companions and backtraces. The interpreter is available only
-for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
+no automatic fallback. Use native execution for floating point, memory
+mapping, signals, threads, C companions and backtraces. Some library
+functions, including `Command.output`, use worker threads internally.
+The interpreter is available only for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
 
 The interpreter limits guest storage for static data, frames and heap
 objects to 256 MiB in total. The stack limit applies separately. Frame

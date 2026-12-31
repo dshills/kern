@@ -103,7 +103,7 @@ impl Function {
             return !Floating(layouts.get(self.step_type(s.x) - Aggregate).Fields.as_view()[0usize])
         }
         if op == MakeClosure { return true }
-        if op == HostCall { return s.x == ProcessExit || s.x == ArgCount || s.x == ArgBytes || s.x == NextIdentity || s.x == FailNextAlloc || s.x == RequireHooks }
+        if op == HostCall { return vm_host_supported(s.x) }
         return (op >= Label && op <= StoreBE) || op == Saturating || (op >= OutAddr && op <= Indirect) ||
             op == IndirectAddr || op == SizeOf || op == AlignOf || op == Swap || (op >= Jump && op <= Trap)
     }
@@ -284,7 +284,12 @@ impl Machine {
                     dst := self.operand(f, f.pc)
                     store_le(self.memory.as_edit(), dst, self.identity)
                     if self.identity != 0u32 { self.identity = wrapping_add(self.identity, 1u32) }
-                } else { self.read_argument(p.Funcs.get(f.id), f, s, arguments) }
+                } else if s.x == ArgCount || s.x == ArgBytes {
+                    self.read_argument(p.Funcs.get(f.id), f, s, arguments)
+                } else {
+                    kind := self.host_call(p.Funcs.get(f.id), p.Layouts, f, s)
+                    if kind != NormalReturn { return p.vm_trap(self.frames.as_view(), s, kind) }
+                }
             } else if op == Trap {
                 return p.vm_trap(self.frames.as_view(), s, s.x)
             } else {
@@ -299,7 +304,7 @@ impl Machine {
 func new_machine(limit: usize, hooks: bool) -> Machine {
     return Machine { memory: Vec[u8].new(), locations: Vec[usize].new(), fields: Vec[Vec[FieldLocation]].new(),
         strings: Vec[Vec[usize]].new(), tables: Vec[usize].new(), frames: Vec[VmFrame].new(), free: Vec[VmRange].new(),
-        blocks: Vec[VmBlock].new(), identity: 1u32, hooks: hooks, fail_next: false, actions: Vec[VmAction].new(), limit: limit, used: 0usize }
+        blocks: Vec[VmBlock].new(), host: new_host(), identity: 1u32, hooks: hooks, fail_next: false, actions: Vec[VmAction].new(), limit: limit, used: 0usize }
 }
 
 impl Program {

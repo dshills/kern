@@ -2,9 +2,11 @@ package tests
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -26,6 +28,33 @@ import (
 // without Clang, a linker, a Go installation or a fallback executable.
 func interpretSource(t *testing.T, bin, dir string, status int, args ...string) ([]byte, []byte) {
 	t.Helper()
+	return interpretWithPath(t, bin, dir, "", status, args...)
+}
+
+// Only fixtures that launch other programs receive a search path.
+// None of these programs can build a Kern executable.
+func guestUtilities(t *testing.T, name string) string {
+	t.Helper()
+	switch name {
+	case "process_child_id", "io_pipe_streams", "std_process_env", "std_process_pipes", "std_process_run", "std_timeouts_pipe", "std_timeouts_wait":
+	default:
+		return ""
+	}
+	dir := t.TempDir()
+	for _, tool := range []string{"sh", "cat", "printf", "sleep", "true"} {
+		target, err := exec.LookPath(tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func interpretWithPath(t *testing.T, bin, dir, path string, status int, args ...string) ([]byte, []byte) {
+	t.Helper()
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
@@ -34,7 +63,7 @@ func interpretSource(t *testing.T, bin, dir string, status int, args ...string) 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, append([]string{"run", "--engine=interp"}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "PATH=", "KERN_ROOT="+root, "KERN_STACK_BYTES=", "KERN_BACKTRACE=0", "KERN_ALLOC_REPORT=0")
+	cmd.Env = append(os.Environ(), "PATH="+path, "KERN_ROOT="+root, "KERN_STACK_BYTES=", "KERN_BACKTRACE=0", "KERN_ALLOC_REPORT=0")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err = cmd.Run()
@@ -74,22 +103,27 @@ func TestSelfhostInterpreter(t *testing.T) {
 		"run": `
         arena_alloc_with arena_alloc_with_ctx arenain_poolin arith_forms
         assign_destroys_previous bitcount box_new_with box_new_with_ctx box_try_new
-        box_try_new_oom capability_basic closure_basic const_array const_owners
-        destruction_order eq_glue exit_code exit_runs_no_destructors expect_true
-        field_slots for_binding_copy for_binding_edit for_cursor for_cursor_nested
-        for_index for_nested_sequence held_values hello iface_static_call in_alloc_with
-        inline_const_order inlined_params io_line_scan load_order map_in
-        map_rebuild_small map_reserve map_try map_try_oom match_accessor_field
-        match_binding_edit match_binding_free match_owned_payload match_replace_owned
-        match_try_owned match_try_variable out_destructor out_paths out_result out_scalar
-        out_struct out_whole_then_err packed pool_alloc_with pool_alloc_with_ctx
-        pool_alloc_with_ctx_oom pool_alloc_with_oom pool_handles pool_slots poolin_get2
-        projection_targets prove_forms prove_forms_not rand_rng raw_ptr raw_take
-        regex_cost regex_groups regex_match regex_noalloc regex_syntax scope_exits
-        short_circuit simd_and simd_mul simd_or simd_shuffle simd_sub simd_xor
-        static_func_value std_json std_map std_map_borrow std_map_remove_borrow
-        std_process_first_err std_str std_str_format std_utf8 store_order str_edges
-        str_word_scan string_escapes string_try string_try_oom swap_at temp_member_drop
+        box_try_new_oom capability_basic capability_stdlib closure_basic const_array
+        const_owners destruction_order eq_glue exit_code exit_runs_no_destructors
+        expect_true field_slots for_binding_copy for_binding_edit for_cursor
+        for_cursor_nested for_index for_nested_sequence held_values hello
+        iface_static_call in_alloc_with inline_const_order inlined_params io_buffered
+        io_file io_line_scan io_linebuf io_lock_opens io_paths io_pipe_streams io_tree
+        load_order map_in map_rebuild_small map_reserve map_try map_try_oom
+        match_accessor_field match_binding_edit match_binding_free match_owned_payload
+        match_replace_owned match_try_owned match_try_variable net_addrs net_descriptors
+        net_options net_poller net_poller_many net_scopes net_timeouts net_udp
+        out_destructor out_paths out_result out_scalar out_struct out_whole_then_err
+        packed pool_alloc_with pool_alloc_with_ctx pool_alloc_with_ctx_oom
+        pool_alloc_with_oom pool_handles pool_slots poolin_get2 process_child_id
+        projection_targets prove_forms prove_forms_not rand_os rand_os_fails rand_rng
+        raw_ptr raw_take regex_cost regex_groups regex_match regex_noalloc regex_syntax
+        scope_exits short_circuit simd_and simd_mul simd_or simd_shuffle simd_sub
+        simd_xor static_func_value std_dirs std_io std_io_streams std_json std_map
+        std_map_borrow std_map_remove_borrow std_process_env std_process_first_err
+        std_process_pipes std_process_raw std_process_run std_str std_str_format std_time
+        std_timeouts_pipe std_timeouts_wait std_utf8 store_order str_edges str_word_scan
+        string_escapes string_try string_try_oom swap_at temp_member_drop
         temp_receiver_drop try_in_arguments two_phase_edit variant_by_expected_type
         vec_extend vec_remove_prefix vec_reserved_append vec_resize vec_try vec_try_oom
         vec_try_size vecin_budget vecin_edges vecin_exhaust vecin_guard vecin_system
@@ -107,10 +141,11 @@ func TestSelfhostInterpreter(t *testing.T) {
         pool_free_reused pool_get2_first_vacant pool_get2_same_vacant
         pool_get2_second_stale pool_get_freed pool_slot_retired poolin_get2_same
         poolin_get2_stale poolin_stale rand_below_zero rand_below_zero_ok
-        rand_from_state_zero regex_noalloc_control release_not_on_trap shift shift_ok
-        shift_signed_out shift_signed_out_ok simd_shuffle_bounds stack stack_big_frame
-        stack_big_frame_ok stack_ok store_order_bounds store_order_bounds_ok
-        swap_at_bounds swap_at_bounds_ok sysalloc_checked_ok sysalloc_free_twice
+        rand_from_state_zero rand_u64_source_fails rand_u64_source_ok
+        regex_noalloc_control release_not_on_trap shift shift_ok shift_signed_out
+        shift_signed_out_ok simd_shuffle_bounds stack stack_big_frame stack_big_frame_ok
+        stack_ok store_order_bounds store_order_bounds_ok swap_at_bounds
+        swap_at_bounds_ok sysalloc_checked_ok sysalloc_free_twice
         sysalloc_free_unallocated sysalloc_free_wrong_align sysalloc_free_wrong_size
         sysalloc_obligation sysalloc_realloc_wrong_size time_overflow time_overflow_ok
         vacant vacant_ok vec_remove_prefix_bounds vecin_bounds vecin_bounds_ok `,
@@ -122,6 +157,7 @@ func TestSelfhostInterpreter(t *testing.T) {
 				path := filepath.Join(group, name+".kern")
 				entry, files := loadFixture(t, path)
 				h := parseHeader(t, entry)
+				tools := guestUtilities(t, name)
 				for _, level := range nativeLevels(h) {
 					status, stdout, stderr := referenceExecution(t, path, level, files, group == "freestanding", h.testHooks)
 					if h.expect == "trap" {
@@ -141,7 +177,7 @@ func TestSelfhostInterpreter(t *testing.T) {
 					if group == "freestanding" {
 						args = append(args, "--env=freestanding")
 					}
-					got, record := interpretSource(t, bin, ".", status, append(args, path)...)
+					got, record := interpretWithPath(t, bin, ".", tools, status, append(args, path)...)
 					if !bytes.Equal(got, stdout) || !bytes.Equal(record, stderr) {
 						t.Fatalf("%s got stdout %.250q, stderr %.350q; want %.250q and %.350q", level, got, record, stdout, stderr)
 					}
@@ -171,7 +207,8 @@ func main() -> i32 {
 	}
 	write("app.kern", `module app
 import "std/time"
-func clock() { print_u64(time.wall_nanos()) }
+contract { requires "the target accepts nop" }
+func clock() { print_u64(time.wall_nanos()); unsafe { asm("nop") } }
 func main() { print_str("must not run"); clock() }
 `)
 	for _, args := range [][]string{nil, {"--engine=native"}, {"--backtrace"}, {"--env=freestanding"}} {
@@ -186,8 +223,8 @@ func main() { print_str("must not run"); clock() }
 		}
 	}
 	write("app.kern", `module app
-import "std/time"
-func unused() { print_u64(time.wall_nanos()) }
+contract { requires "the target accepts nop" }
+func unused() { unsafe { asm("nop") } }
 func main() { print_str("ok") }
 `)
 	out, errs = interpretSource(t, bin, dir, 0)
@@ -289,6 +326,92 @@ func main() {
 		out, errs = interpretSource(t, bin, dir, 0, "--stack-bytes=65536", "--opt="+level)
 		if string(out) != "90000" || len(errs) != 0 {
 			t.Fatalf("%s returned vectors: %q %q", level, out, errs)
+		}
+	}
+}
+
+func TestSelfhostInterpreterStreams(t *testing.T) {
+	bin := frontBinary(t)
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	write("app.kern", `module app
+import "std/io"
+import "std/process"
+func main() -> i32 {
+    bad := 0i32 - process.proc_errno(2u8)
+    expect(io.io_close(1i32) == bad)
+    expect(io.io_close(3i32) == bad)
+    expect(process.proc_pid(1i64) == 0u32)
+    print_str("start")
+    match io.read_stdin() {
+        Ok(data) => {
+            expect(io.io_write(1i32, data.as_view()) == i64(data.len()))
+            expect(io.io_write(2i32, "done") == 4i64)
+        }
+        Err(e) => return 1i32
+    }
+    return 0i32
+}
+`)
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// File 3 is open in the compiler, but the guest has opened no files.
+	extra, err := os.Open(filepath.Join(dir, "app.kern"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := extra.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	run := func(opt string, input []byte, wantErr string, args ...string) []byte {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, append([]string{"run", "--engine=interp", "--opt=" + opt}, args...)...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "PATH=", "KERN_ROOT="+root, "KERN_ALLOC_REPORT=0", "KERN_STACK_BYTES=")
+		cmd.ExtraFiles = []*os.File{extra}
+		cmd.Stdin = bytes.NewReader(input)
+		var out, errs bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errs
+		if err := cmd.Run(); err != nil || errs.String() != wantErr {
+			t.Fatalf("%s streams: %v, stdout %.250q, stderr %.250q", opt, err, out.Bytes(), errs.Bytes())
+		}
+		return out.Bytes()
+	}
+	data := bytes.Repeat([]byte("kern\x00\xff\n"), 4096)
+	var reference bytes.Buffer
+	w := gzip.NewWriter(&reference)
+	if _, err := w.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	kzip := filepath.Join(root, "examples", "kzip", "kzip.kern")
+	for _, opt := range []string{"debug", "release"} {
+		if got := run(opt, data, "done"); !bytes.Equal(got, append([]byte("start"), data...)) {
+			t.Fatalf("%s: binary stream changed (%d bytes)", opt, len(got))
+		}
+		// Cross-read with an independent codec in both directions.
+		if got := run(opt, reference.Bytes(), "", kzip, "--", "-d"); !bytes.Equal(got, data) {
+			t.Fatalf("%s: kzip decoded %d unexpected bytes", opt, len(got))
+		}
+		compressed := run(opt, data, "", kzip, "--", "-c")
+		r, err := gzip.NewReader(bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(r)
+		if closeErr := r.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("%s: reading kzip output: %v, got %d bytes", opt, err, len(got))
 		}
 	}
 }

@@ -10,26 +10,123 @@ const UintSpan: usize = 103usize
 const BytePointer: usize = 104usize
 const HandlerPointer: usize = 105usize
 const SharedBorrow: usize = 106usize
+
+// Stable IDs shared by validation, lowering and execution.
+const IoOpen: usize = 1usize
+const IoRead: usize = 2usize
+const IoWrite: usize = 3usize
+const IoClose: usize = 4usize
+const IoKind: usize = 5usize
+const IoList: usize = 6usize
 const ArgCount: usize = 7usize
 const ArgBytes: usize = 8usize
-const ProcessExit: usize = 21usize
+const IoGetcwd: usize = 9usize
+const IoReadlink: usize = 10usize
+const IoRealpath: usize = 11usize
+const IoSeek: usize = 12usize
+const IoFstat: usize = 13usize
+const IoErrKind: usize = 14usize
+const StrParseF64: usize = 15usize
+const IoErrCode: usize = 16usize
+const StrF64Digits: usize = 17usize
 const FailNextAlloc: usize = 18usize
 const NextIdentity: usize = 19usize
+const NowNs: usize = 20usize
+const ProcessExit: usize = 21usize
+const TimeSleepNs: usize = 22usize
+const TimeWallNs: usize = 23usize
+const IoSync: usize = 24usize
+const IoFlock: usize = 25usize
+const IoStat: usize = 26usize
+const IoRemove: usize = 27usize
+const IoMkdir: usize = 28usize
+const IoRmdir: usize = 29usize
+const IoTemp: usize = 30usize
+const IoFlushStdout: usize = 31usize
+const IoIsTerminal: usize = 32usize
+const IoSetLen: usize = 33usize
+const IoRename: usize = 34usize
+const IoLink: usize = 35usize
+const IoSymlink: usize = 36usize
+const IoChmod: usize = 37usize
+const IoReadTimeout: usize = 38usize
+const IoLockRange: usize = 39usize
 const RequireHooks: usize = 40usize
+const ProcEnvCount: usize = 41usize
+const ProcEnvAt: usize = 42usize
+const ProcSpawn: usize = 43usize
+const ProcPid: usize = 44usize
+const ProcWait: usize = 45usize
+const ProcSignal: usize = 46usize
+const ProcRelease: usize = 47usize
+const ProcFlushInherited: usize = 48usize
+const ProcClose: usize = 49usize
+const ProcRead: usize = 50usize
+const ProcWrite: usize = 51usize
+const ProcErrno: usize = 52usize
+const ProcFaultArm: usize = 53usize
+const ProcFaultTake: usize = 54usize
 const FailNextSpawn: usize = 55usize
 const SetStack: usize = 56usize
+const ThreadStackBytes: usize = 57usize
+const ThreadAvailableParallelism: usize = 58usize
+const ThreadCurrentId: usize = 59usize
+const Yield: usize = 60usize
 const FailRandom: usize = 61usize
+const MemPageSize: usize = 62usize
 const MemMap: usize = 63usize
+const MemUnmap: usize = 64usize
 const MemMapFile: usize = 65usize
+const MemSync: usize = 66usize
+const RandFill: usize = 67usize
+const SignalOpen: usize = 68usize
+const SignalCatch: usize = 69usize
+const SignalClose: usize = 70usize
+const SignalSet: usize = 71usize
+const SignalWait: usize = 72usize
+const SignalRaise: usize = 73usize
+const SignalFd: usize = 74usize
+const NetTcpListen: usize = 75usize
+const NetUdpBind: usize = 76usize
+const NetAccept: usize = 77usize
+const NetConnect: usize = 78usize
+const NetUnixListen: usize = 79usize
+const NetUnixConnect: usize = 80usize
+const NetUnixPair: usize = 81usize
+const NetUnixDgram: usize = 82usize
+const NetUnixSendTo: usize = 83usize
+const NetUnixRecvFrom: usize = 84usize
+const NetRecv: usize = 85usize
+const NetSend: usize = 86usize
+const NetSendTimeout: usize = 87usize
+const NetShutdown: usize = 88usize
+const NetSetNodelay: usize = 89usize
+const NetSetOpt: usize = 90usize
+const NetGetOpt: usize = 91usize
+const NetIfIndex: usize = 92usize
+const NetIfName: usize = 93usize
+const NetPollerNew: usize = 94usize
+const NetPollerSet: usize = 95usize
+const NetPollerWait: usize = 96usize
+const NetSendFd: usize = 97usize
+const NetRecvFd: usize = 98usize
+const NetFdKind: usize = 99usize
+const NetFdAdopt: usize = 100usize
+const NetPeerCred: usize = 101usize
+const NetAddr: usize = 102usize
+const NetSendTo: usize = 103usize
+const NetRecvFrom: usize = 104usize
+const NetClose: usize = 105usize
+const NetResolve: usize = 106usize
 const SetHandler: usize = 107usize
 const SeedSharedCount: usize = 108usize
 const Hosts: usize = 109usize
 
 func ThreadQuery(name: view[]u8) -> usize {
     if str.equal(name, "set_stack_bytes") { return SetStack }
-    if str.equal(name, "stack_bytes") { return 57usize }
-    if str.equal(name, "available_parallelism") { return 58usize }
-    if str.equal(name, "current_id") { return 59usize }
+    if str.equal(name, "stack_bytes") { return ThreadStackBytes }
+    if str.equal(name, "available_parallelism") { return ThreadAvailableParallelism }
+    if str.equal(name, "current_id") { return ThreadCurrentId }
     return 0usize
 }
 
@@ -46,155 +143,155 @@ func host(name: view[]u8, result: usize, a: usize, b: usize, c: usize) -> Signat
 }
 
 func signature(id: usize) -> Signature {
-    if id == 1usize { return host("io_open", S32, ByteSpan, U32, Void) }
-    if id == 2usize { return host("io_read", S64, S32, ByteSpan, Void) }
-    if id == 3usize { return host("io_write", S64, S32, ByteSpan, Void) }
-    if id == 4usize { return host("io_close", S32, S32, Void, Void) }
-    if id == 5usize { return host("io_kind", S32, ByteSpan, Void, Void) }
-    if id == 6usize { return host("io_list", S64, ByteSpan, ByteSpan, Void) }
+    if id == IoOpen { return host("io_open", S32, ByteSpan, U32, Void) }
+    if id == IoRead { return host("io_read", S64, S32, ByteSpan, Void) }
+    if id == IoWrite { return host("io_write", S64, S32, ByteSpan, Void) }
+    if id == IoClose { return host("io_close", S32, S32, Void, Void) }
+    if id == IoKind { return host("io_kind", S32, ByteSpan, Void, Void) }
+    if id == IoList { return host("io_list", S64, ByteSpan, ByteSpan, Void) }
     if id == ArgCount { return host("io_argc", U64, Void, Void, Void) }
     if id == ArgBytes { return host("io_arg", U64, U64, ByteSpan, Void) }
-    if id == 9usize { return host("io_getcwd", S64, ByteSpan, Void, Void) }
-    if id == 10usize { return host("io_readlink", S64, ByteSpan, ByteSpan, Void) }
-    if id == 11usize { return host("io_realpath", S64, ByteSpan, ByteSpan, Void) }
-    if id == 12usize { return host("io_seek", S64, S32, S64, S32) }
-    if id == 13usize { return host("io_fstat", S32, S32, WordSpan, Void) }
-    if id == 14usize { return host("io_err_kind", S32, S32, Void, Void) }
-    if id == 15usize { return host("str_parse_f64", Float, ByteSpan, Void, Void) }
-    if id == 16usize { return host("io_err_code", S32, S32, Void, Void) }
-    if id == 17usize { return host("str_f64_digits", U64, Float, ByteSpan, Void) }
+    if id == IoGetcwd { return host("io_getcwd", S64, ByteSpan, Void, Void) }
+    if id == IoReadlink { return host("io_readlink", S64, ByteSpan, ByteSpan, Void) }
+    if id == IoRealpath { return host("io_realpath", S64, ByteSpan, ByteSpan, Void) }
+    if id == IoSeek { return host("io_seek", S64, S32, S64, S32) }
+    if id == IoFstat { return host("io_fstat", S32, S32, WordSpan, Void) }
+    if id == IoErrKind { return host("io_err_kind", S32, S32, Void, Void) }
+    if id == StrParseF64 { return host("str_parse_f64", Float, ByteSpan, Void, Void) }
+    if id == IoErrCode { return host("io_err_code", S32, S32, Void, Void) }
+    if id == StrF64Digits { return host("str_f64_digits", U64, Float, ByteSpan, Void) }
     if id == NextIdentity { return host("next_identity", U32, Void, Void, Void) }
     if id == FailNextAlloc { return host("test_fail_next_alloc", Void, Void, Void, Void) }
     if id == RequireHooks { return host("test_require_hooks", Void, Void, Void, Void) }
-    if id == 20usize { return host("now_ns", U64, Void, Void, Void) }
+    if id == NowNs { return host("now_ns", U64, Void, Void, Void) }
     if id == ProcessExit { return host("exit", Void, S32, Void, Void) }
-    if id == 22usize { return host("time_sleep_ns", Void, U64, Void, Void) }
-    if id == 23usize { return host("time_wall_ns", U64, Void, Void, Void) }
-    if id == 24usize { return host("io_sync", S32, S32, Void, Void) }
-    if id == 25usize { return host("io_flock", S32, S32, S32, Void) }
-    if id == 26usize { return host("io_stat", S32, ByteSpan, Bool, WordSpan) }
-    if id == 27usize { return host("io_remove", S32, ByteSpan, Void, Void) }
-    if id == 28usize { return host("io_mkdir", S32, ByteSpan, Void, Void) }
-    if id == 29usize { return host("io_rmdir", S32, ByteSpan, Void, Void) }
-    if id == 30usize { return host("io_temp", S64, ByteSpan, Bool, ByteSpan) }
-    if id == 31usize { return host("io_flush_stdout", S32, Void, Void, Void) }
-    if id == 32usize { return host("io_is_terminal", S32, S32, Void, Void) }
-    if id == 33usize { return host("io_set_len", S32, S32, U64, Void) }
-    if id == 34usize { return host("io_rename", S32, ByteSpan, ByteSpan, Void) }
-    if id == 35usize { return host("io_link", S32, ByteSpan, ByteSpan, Void) }
-    if id == 36usize { return host("io_symlink", S32, ByteSpan, ByteSpan, Void) }
-    if id == 37usize { return host("io_chmod", S32, ByteSpan, U32, Void) }
-    if id == 38usize { return host("io_read_timeout", S64, S32, ByteSpan, U64) }
-    if id == 39usize {
+    if id == TimeSleepNs { return host("time_sleep_ns", Void, U64, Void, Void) }
+    if id == TimeWallNs { return host("time_wall_ns", U64, Void, Void, Void) }
+    if id == IoSync { return host("io_sync", S32, S32, Void, Void) }
+    if id == IoFlock { return host("io_flock", S32, S32, S32, Void) }
+    if id == IoStat { return host("io_stat", S32, ByteSpan, Bool, WordSpan) }
+    if id == IoRemove { return host("io_remove", S32, ByteSpan, Void, Void) }
+    if id == IoMkdir { return host("io_mkdir", S32, ByteSpan, Void, Void) }
+    if id == IoRmdir { return host("io_rmdir", S32, ByteSpan, Void, Void) }
+    if id == IoTemp { return host("io_temp", S64, ByteSpan, Bool, ByteSpan) }
+    if id == IoFlushStdout { return host("io_flush_stdout", S32, Void, Void, Void) }
+    if id == IoIsTerminal { return host("io_is_terminal", S32, S32, Void, Void) }
+    if id == IoSetLen { return host("io_set_len", S32, S32, U64, Void) }
+    if id == IoRename { return host("io_rename", S32, ByteSpan, ByteSpan, Void) }
+    if id == IoLink { return host("io_link", S32, ByteSpan, ByteSpan, Void) }
+    if id == IoSymlink { return host("io_symlink", S32, ByteSpan, ByteSpan, Void) }
+    if id == IoChmod { return host("io_chmod", S32, ByteSpan, U32, Void) }
+    if id == IoReadTimeout { return host("io_read_timeout", S64, S32, ByteSpan, U64) }
+    if id == IoLockRange {
         h := host("io_lock_range", S32, S32, S32, U64)
         h.args[3] = U64
         return h
     }
-    if id == 41usize { return host("proc_env_count", U64, Void, Void, Void) }
-    if id == 42usize { return host("proc_env_at", U64, U64, ByteSpan, Void) }
-    if id == 43usize {
+    if id == ProcEnvCount { return host("proc_env_count", U64, Void, Void, Void) }
+    if id == ProcEnvAt { return host("proc_env_at", U64, U64, ByteSpan, Void) }
+    if id == ProcSpawn {
         // Seven slices expand to pointer/length pairs at the C boundary.
         return Signature { name: str.String.from("proc_spawn"), result: S64,
             args: [ByteSpan, ByteSpan, U64, ByteSpan, U64, ByteSpan, Bool, ByteSpan, ByteSpan, IntSpan],
             location: false }
     }
-    if id == 44usize { return host("proc_pid", U32, S64, Void, Void) }
-    if id == 45usize { return host("proc_wait", S32, S64, Bool, IntSpan) }
-    if id == 46usize { return host("proc_signal", S32, S64, S32, Void) }
-    if id == 47usize { return host("proc_release", Void, S64, Void, Void) }
-    if id == 48usize { return host("proc_flush_inherited", Void, S64, Void, Void) }
-    if id == 49usize { return host("proc_close", S32, S32, Void, Void) }
-    if id == 50usize { return host("proc_read", S64, S32, ByteSpan, Void) }
-    if id == 51usize { return host("proc_write", S64, S32, ByteSpan, Void) }
-    if id == 52usize { return host("proc_errno", S32, Byte, Void, Void) }
-    if id == 53usize { return host("proc_fault_arm", Void, Byte, S32, Void) }
-    if id == 54usize { return host("proc_fault_take", S32, Byte, Void, Void) }
+    if id == ProcPid { return host("proc_pid", U32, S64, Void, Void) }
+    if id == ProcWait { return host("proc_wait", S32, S64, Bool, IntSpan) }
+    if id == ProcSignal { return host("proc_signal", S32, S64, S32, Void) }
+    if id == ProcRelease { return host("proc_release", Void, S64, Void, Void) }
+    if id == ProcFlushInherited { return host("proc_flush_inherited", Void, S64, Void, Void) }
+    if id == ProcClose { return host("proc_close", S32, S32, Void, Void) }
+    if id == ProcRead { return host("proc_read", S64, S32, ByteSpan, Void) }
+    if id == ProcWrite { return host("proc_write", S64, S32, ByteSpan, Void) }
+    if id == ProcErrno { return host("proc_errno", S32, Byte, Void, Void) }
+    if id == ProcFaultArm { return host("proc_fault_arm", Void, Byte, S32, Void) }
+    if id == ProcFaultTake { return host("proc_fault_take", S32, Byte, Void, Void) }
     if id == FailNextSpawn { return host("test_fail_next_spawn", Void, Void, Void, Void) }
     if id == SetStack { return host("thread_set_stack_bytes", Bool, U64, Void, Void) }
-    if id == 57usize { return host("thread_stack_bytes", U64, Void, Void, Void) }
-    if id == 58usize { return host("thread_available_parallelism", U64, Void, Void, Void) }
-    if id == 59usize { return host("thread_current_id", U64, Void, Void, Void) }
-    if id == 60usize { return host("yield", Void, Void, Void, Void) }
+    if id == ThreadStackBytes { return host("thread_stack_bytes", U64, Void, Void, Void) }
+    if id == ThreadAvailableParallelism { return host("thread_available_parallelism", U64, Void, Void, Void) }
+    if id == ThreadCurrentId { return host("thread_current_id", U64, Void, Void, Void) }
+    if id == Yield { return host("yield", Void, Void, Void, Void) }
     if id == FailRandom { return host("test_fail_random", Void, U32, Void, Void) }
-    if id == 62usize { return host("mem_page_size", U64, Void, Void, Void) }
+    if id == MemPageSize { return host("mem_page_size", U64, Void, Void, Void) }
     if id == MemMap { return host("mem_map", BytePointer, U64, Void, Void) }
-    if id == 64usize { return host("mem_unmap", Void, BytePointer, U64, Void) }
+    if id == MemUnmap { return host("mem_unmap", Void, BytePointer, U64, Void) }
     if id == MemMapFile { return host("mem_map_file", S64, S32, U64, Bool) }
-    if id == 66usize { return host("mem_sync", S32, BytePointer, U64, Void) }
-    if id == 67usize { return host("rand_fill", S32, ByteSpan, Void, Void) }
-    if id == 68usize { return host("signal_open", S32, Void, Void, Void) }
-    if id == 69usize { return host("signal_catch", S32, U32, Void, Void) }
-    if id == 70usize { return host("signal_close", Void, Void, Void, Void) }
-    if id == 71usize { return host("signal_set", S32, U32, S32, Void) }
-    if id == 72usize { return host("signal_wait", S64, U32, U64, Bool) }
-    if id == 73usize { return host("signal_raise", S32, U32, Void, Void) }
-    if id == 74usize { return host("signal_fd", S32, Void, Void, Void) }
-    if id == 75usize { return host("net_tcp_listen", S32, ByteSpan, S32, Void) }
-    if id == 76usize { return host("net_udp_bind", S32, ByteSpan, Void, Void) }
-    if id == 77usize { return host("net_accept", S64, S32, U64, Bool) }
-    if id == 78usize { return host("net_connect", S64, ByteSpan, U64, Bool) }
-    if id == 79usize { return host("net_unix_listen", S32, ByteSpan, S32, Void) }
-    if id == 80usize { return host("net_unix_connect", S64, ByteSpan, U64, Bool) }
-    if id == 81usize { return host("net_unix_pair", S32, IntSpan, Void, Void) }
-    if id == 82usize { return host("net_unix_dgram", S32, ByteSpan, Void, Void) }
-    if id == 83usize { return host("net_unix_send_to", S64, S32, ByteSpan, ByteSpan) }
-    if id == 84usize {
+    if id == MemSync { return host("mem_sync", S32, BytePointer, U64, Void) }
+    if id == RandFill { return host("rand_fill", S32, ByteSpan, Void, Void) }
+    if id == SignalOpen { return host("signal_open", S32, Void, Void, Void) }
+    if id == SignalCatch { return host("signal_catch", S32, U32, Void, Void) }
+    if id == SignalClose { return host("signal_close", Void, Void, Void, Void) }
+    if id == SignalSet { return host("signal_set", S32, U32, S32, Void) }
+    if id == SignalWait { return host("signal_wait", S64, U32, U64, Bool) }
+    if id == SignalRaise { return host("signal_raise", S32, U32, Void, Void) }
+    if id == SignalFd { return host("signal_fd", S32, Void, Void, Void) }
+    if id == NetTcpListen { return host("net_tcp_listen", S32, ByteSpan, S32, Void) }
+    if id == NetUdpBind { return host("net_udp_bind", S32, ByteSpan, Void, Void) }
+    if id == NetAccept { return host("net_accept", S64, S32, U64, Bool) }
+    if id == NetConnect { return host("net_connect", S64, ByteSpan, U64, Bool) }
+    if id == NetUnixListen { return host("net_unix_listen", S32, ByteSpan, S32, Void) }
+    if id == NetUnixConnect { return host("net_unix_connect", S64, ByteSpan, U64, Bool) }
+    if id == NetUnixPair { return host("net_unix_pair", S32, IntSpan, Void, Void) }
+    if id == NetUnixDgram { return host("net_unix_dgram", S32, ByteSpan, Void, Void) }
+    if id == NetUnixSendTo { return host("net_unix_send_to", S64, S32, ByteSpan, ByteSpan) }
+    if id == NetUnixRecvFrom {
         h := host("net_unix_recv_from", S64, S32, ByteSpan, ByteSpan)
         h.args[3] = U64
         h.args[4] = Bool
         return h
     }
-    if id == 85usize {
+    if id == NetRecv {
         h := host("net_recv", S64, S32, ByteSpan, U64)
         h.args[3] = Bool
         return h
     }
-    if id == 86usize { return host("net_send", S64, S32, ByteSpan, Void) }
-    if id == 87usize { return host("net_send_timeout", S64, S32, ByteSpan, U64) }
-    if id == 88usize { return host("net_shutdown", S32, S32, S32, Void) }
-    if id == 89usize { return host("net_set_nodelay", S32, S32, Bool, Void) }
-    if id == 90usize { return host("net_set_opt", S32, S32, S32, S64) }
-    if id == 91usize { return host("net_get_opt", S64, S32, S32, Void) }
-    if id == 92usize { return host("net_if_index", U32, ByteSpan, Void, Void) }
-    if id == 93usize { return host("net_if_name", S64, U32, ByteSpan, Void) }
-    if id == 94usize { return host("net_poller_new", S32, Void, Void, Void) }
-    if id == 95usize {
+    if id == NetSend { return host("net_send", S64, S32, ByteSpan, Void) }
+    if id == NetSendTimeout { return host("net_send_timeout", S64, S32, ByteSpan, U64) }
+    if id == NetShutdown { return host("net_shutdown", S32, S32, S32, Void) }
+    if id == NetSetNodelay { return host("net_set_nodelay", S32, S32, Bool, Void) }
+    if id == NetSetOpt { return host("net_set_opt", S32, S32, S32, S64) }
+    if id == NetGetOpt { return host("net_get_opt", S64, S32, S32, Void) }
+    if id == NetIfIndex { return host("net_if_index", U32, ByteSpan, Void, Void) }
+    if id == NetIfName { return host("net_if_name", S64, U32, ByteSpan, Void) }
+    if id == NetPollerNew { return host("net_poller_new", S32, Void, Void, Void) }
+    if id == NetPollerSet {
         h := host("net_poller_set", S32, S32, S32, U64)
         h.args[3] = S32
         return h
     }
-    if id == 96usize {
+    if id == NetPollerWait {
         h := host("net_poller_wait", S64, S32, WordSpan, U64)
         h.args[3] = Bool
         return h
     }
-    if id == 97usize { return host("net_send_fd", S64, S32, ByteSpan, S32) }
-    if id == 98usize {
+    if id == NetSendFd { return host("net_send_fd", S64, S32, ByteSpan, S32) }
+    if id == NetRecvFd {
         h := host("net_recv_fd", S64, S32, ByteSpan, IntSpan)
         h.args[3] = U64
         h.args[4] = Bool
         return h
     }
-    if id == 99usize { return host("net_fd_kind", S32, S32, Void, Void) }
-    if id == 100usize { return host("net_fd_adopt", S32, S32, S32, Void) }
-    if id == 101usize { return host("net_peer_cred", S32, S32, UintSpan, Void) }
-    if id == 102usize { return host("net_addr", S32, S32, Bool, ByteSpan) }
-    if id == 103usize { return host("net_send_to", S64, S32, ByteSpan, ByteSpan) }
-    if id == 104usize {
+    if id == NetFdKind { return host("net_fd_kind", S32, S32, Void, Void) }
+    if id == NetFdAdopt { return host("net_fd_adopt", S32, S32, S32, Void) }
+    if id == NetPeerCred { return host("net_peer_cred", S32, S32, UintSpan, Void) }
+    if id == NetAddr { return host("net_addr", S32, S32, Bool, ByteSpan) }
+    if id == NetSendTo { return host("net_send_to", S64, S32, ByteSpan, ByteSpan) }
+    if id == NetRecvFrom {
         h := host("net_recv_from", S64, S32, ByteSpan, ByteSpan)
         h.args[3] = U64
         h.args[4] = Bool
         return h
     }
-    if id == 105usize { return host("net_close", S32, S32, Void, Void) }
-    if id == 106usize { return host("net_resolve", S64, ByteSpan, U16, ByteSpan) }
+    if id == NetClose { return host("net_close", S32, S32, Void, Void) }
+    if id == NetResolve { return host("net_resolve", S64, ByteSpan, U16, ByteSpan) }
     if id == SetHandler { return host("set_handler", HandlerPointer, HandlerPointer, Void, Void) }
     if id == SeedSharedCount { return host("test_shared_seed_count", Void, SharedBorrow, U64, Void) }
     return host("", Void, Void, Void, Void)
 }
 
 func HostID(modname: view[]u8, name: view[]u8) -> usize {
-    if str.equal(modname, "core") && str.equal(name, "yield_now") { return 60usize }
+    if str.equal(modname, "core") && str.equal(name, "yield_now") { return Yield }
     if !((str.equal(modname, "core") && (str.equal(name, "exit") || str.equal(name, "now_ns"))) ||
         (str.equal(modname, "mem") && str.starts_with(name, "mem_")) ||
         (str.equal(modname, "rand") && str.equal(name, "rand_fill")) ||
