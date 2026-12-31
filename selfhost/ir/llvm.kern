@@ -266,6 +266,21 @@ impl Function {
             o.push(10u8)
             return
         }
+        // An unsigned sum wraps exactly when it is smaller than its left
+        // operand. Keep the scalar recurrence visible to LLVM's loop passes.
+        // Plain add must not carry nuw: the wrapped value drives the trap.
+        if op == Add && unsigned(s.ty) && options.Optimized && !options.Wasm {
+            result_name(o, i)
+            o.push_str("add ")
+            value(o, s.ty, s.x)
+            ref(o, ", %v", s.y)
+            ref(o, "\n  %bad1.", i)
+            o.push_str(" = icmp ult ")
+            value(o, s.ty, i)
+            ref(o, ", %v", s.x)
+            guard(o, self.trap_file(s), i, s, 1usize)
+            return
+        }
         if op >= Add && op <= Mul { checked(o, self.trap_file(s), i, s); return }
         if op == Trap { trap_call(o, self.trap_file(s), s.at, s.x); return }
         o.push_str("  ")

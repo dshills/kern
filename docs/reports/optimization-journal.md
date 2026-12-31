@@ -182,3 +182,28 @@ vector and forced allocation failure tests passed on both. The old
 compiler emitted different LLVM as expected. Bootstrapping again with
 the updated compiler produced identical LLVM at all three stages,
 matching stage 2/3 binaries and 158 passing tests with no live allocations.
+
+### Checked unsigned addition and LLVM vectorization
+
+The packet parser's inner loop carried a pair of the index and overflow
+bit across the back edge. LLVM 18 left it scalar. An ordinary unsigned
+add followed by a comparison of the sum against the left operand detects
+exactly the same carry. Keep the trap and location, and never mark the
+add as no-wrap. This only changes optimized native emission. The same
+source then produced a vector loop in the optimized Linux IR.
+
+Six rotated rounds across all 13 Linux workloads measured 42.50 to
+123.49 M packets/s against C at 76.28. The geometric mean of the 13
+median throughput ratios against C was 1.337. All operation counts and
+checksums matched. The vector result initially appeared 13% slower.
+An additional 30 alternating pairs measured 1,544 and 1,542 M pushes/s,
+so the apparent slowdown did not repeat. The buffer pool and hash table
+still reached only 69% and 75% of C throughput.
+
+The M4 Pro packet smoke test measured 36 to 139 M packets/s in nine
+alternating pairs with other work active. Both hosts exercised max plus
+zero, zero plus max, and max plus one for u8/u16/u32/u64, checking the
+exact overflow diagnostic. Release ksort and kzip passed the application
+oracles on both systems.
+The Linux rebuild matched all three LLVM outputs and stage 2/3 binaries.
+All 158 compiler tests passed with zero live allocations.

@@ -308,6 +308,28 @@ func main() { unsafe { asm(("nop\nnop")) } }
 		if log, err := exec.Command("clang", "-c", "-fno-omit-frame-pointer", "../runtime/hosted/src/kern_rt.c", "-o", obj).CombinedOutput(); err != nil {
 			t.Fatalf("hosted runtime: %v: %s", err, log)
 		}
+		t.Run("unsigned addition", func(t *testing.T) {
+			for _, width := range []int{8, 16, 32, 64} {
+				t.Run(fmt.Sprint(width), func(t *testing.T) {
+					dir := t.TempDir()
+					path := filepath.Join(dir, "main.kern")
+					ll, exe := filepath.Join(dir, "app.ll"), filepath.Join(dir, "app")
+					ty := fmt.Sprintf("u%d", width)
+					maximum := fmt.Sprintf("%d%s", ^uint64(0)>>(64-width), ty)
+					// Exercise max+0 and 0+max before forcing a carry.
+					src := fmt.Sprintf("module demo\nfunc add(x: %[1]s, y: %[1]s) -> %[1]s { return x + y }\n"+
+						"func main() { m := %[2]s; if add(m, 0%[1]s) != m || add(0%[1]s, m) != m { trap() }; print_u64(u64(add(m, 1%[1]s))) }\n", ty, maximum)
+					write(t, path, src)
+					write(t, ll, emit(t, dir, "emit-llvm", "", "--release", path))
+					if log, err := exec.Command("clang", "-Wno-override-module", "-O2", ll, obj, "-lpthread", "-lm", "-o", exe).CombinedOutput(); err != nil {
+						t.Fatalf("clang: %v: %s", err, log)
+					}
+					start := strings.Index(src, "x + y")
+					want := fmt.Sprintf(`{"trap":{"kind":"overflow","file":%q,"span":{"start":%d,"end":%d}}}`, path, start, start+len("x + y"))
+					nativeCompare(t, exe, nil, nil, nil, []byte(want), 134)
+				})
+			}
+		})
 		t.Run("C scalar ABI", func(t *testing.T) {
 			// Check the IR too. The optimizer may happen to ignore upper
 			// register bits even with incorrect extension attributes.
