@@ -165,6 +165,11 @@ func prepare_suite(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]]
 
 func observe_suite(cfg: view[Driver], root: view[]u8, debug: view[]u8, release: view[]u8,
                    tests: edit[Vec[TestSpec]], errors: edit[Diagnostics]) -> Result[Vec[Vec[Observation]], io.IoErr] {
+    return observe_suite_at(cfg, root, debug, release, debug, tests, errors)
+}
+
+func observe_suite_at(cfg: view[Driver], root: view[]u8, debug: view[]u8, release: view[]u8,
+                      probes: view[]u8, tests: edit[Vec[TestSpec]], errors: edit[Diagnostics]) -> Result[Vec[Vec[Observation]], io.IoErr] {
     rows := Vec[Vec[Observation]].new()
     for i in 0usize..tests.len() { rows.push(Vec[Observation].new()) }
     if tests.len() != 0usize {
@@ -173,7 +178,7 @@ func observe_suite(cfg: view[Driver], root: view[]u8, debug: view[]u8, release: 
         pool := Mutex[SuiteQueue].new(SuiteQueue { next: 0usize, failure: None, rows: take(rows) })
         modes := cfg.test_modes()
         for mode in modes.as_view() {
-            if mode.release { execute_tests(cfg, release, debug, mode, tests, pool)? } else { execute_tests(cfg, debug, debug, mode, tests, pool)? }
+            if mode.release { execute_tests(cfg, release, probes, mode, tests, pool)? } else { execute_tests(cfg, debug, probes, mode, tests, pool)? }
         }
         with q := pool.lock() { rows = take(q.rows) }
     }
@@ -182,13 +187,13 @@ func observe_suite(cfg: view[Driver], root: view[]u8, debug: view[]u8, release: 
     for i in 0usize..tests.len() {
         if cfg.opt == RELEASE_BUILD && tests.get(i).expected == 8usize { continue }
         if tests.get(i).schedule.runs != 0usize {
-            path := overflow_path(debug, i)
+            path := overflow_path(probes, i)
             runs := run_schedules(cfg, tests.at(i), path.as_view())?
             with row := rows.at(i) { row = runs }
             continue
         }
         if tests.get(i).property.cases == 0usize { continue }
-        path := overflow_path(debug, i)
+        path := overflow_path(probes, i)
         runs := run_property(cfg, tests.at(i), debug, release, path.as_view())?
         with row := rows.at(i) { row = runs }
     }

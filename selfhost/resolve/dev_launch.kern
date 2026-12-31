@@ -55,6 +55,23 @@ func launch_matches(path: view[]u8, expected: view[]u8, mode: u32) -> bool {
 }
 
 impl DevSession {
+    // Keep the test supervisor at its validated path. On Darwin, concurrent
+    // execs through a freshly renamed hard link can fail signature validation.
+    // The probe files still live in a new per-request directory.
+    func test_image(edit self, path: edit[str.String]) -> bool {
+        for offset in 0usize..self.images.len() {
+            i := (self.newest + offset) % self.images.len()
+            with image := self.images.get(i) {
+                if image.size != self.objects.binary.len() { continue }
+                if !launch_matches(image.file.as_view(), self.objects.binary.as_view(), image.mode) { continue }
+                path.push_str(image.file.as_view())
+            }
+            self.newest = i
+            return true
+        }
+        return false
+    }
+
     func restore_launch(edit self, dir: view[]u8, binary: view[]u8) -> bool {
         if self.images.len() == 0usize { return false }
         alias := io.join(dir, "candidate")

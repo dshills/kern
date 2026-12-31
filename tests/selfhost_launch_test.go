@@ -103,3 +103,29 @@ func TestSelfhostDevLaunchRetests(t *testing.T) {
 		t.Fatalf("rerun %+v", r.Result)
 	}
 }
+
+func TestSelfhostDevParallelRetests(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS launch reuse")
+	}
+	dir, write, _ := selfhostJSONProject(t)
+	write("a_test.kern", "module app\nfunc test_left(){ expect(true) }\nfunc test_right(){ expect(true) }\n")
+	dev := nativeDev(t, dir, "--stdio", "a_test.kern")
+	for i := 0; i < 12; i++ {
+		r := dev("test")
+		if !r.OK || r.Result == nil || r.Result.Tests == nil || r.Result.Tests.Pass != 2 || r.Result.ImageReused != (i != 0) {
+			t.Fatalf("cycle %d: %+v %v", i, r.Result, r.Diagnostics)
+		}
+	}
+	// A changed supervisor must be discarded even when its path is stable.
+	files, err := filepath.Glob(filepath.Join(dir, "kern-dev-*", "suite"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("retained images %v, error %v", files, err)
+	}
+	if err := os.Chmod(files[0], 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := dev("test"); !r.OK || r.Result == nil || r.Result.ImageReused || r.Result.Tests == nil || r.Result.Tests.Pass != 2 {
+		t.Fatalf("changed mode: %+v %v", r.Result, r.Diagnostics)
+	}
+}

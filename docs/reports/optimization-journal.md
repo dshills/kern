@@ -258,3 +258,17 @@ outside it. Both application oracle suites passed on Linux and macOS.
 Other changes include ASCII JSON scanning and decimal conversions.
 The delegate ran fixture, differential and sanitizer checks. No overall
 runtime claim follows from these application measurements.
+
+### macOS supervisor reuse and M1 Pro baseline
+
+With concurrent tests on the external T9, macOS killed two supervisors
+with signal 9. Kernel logs identified signature validation at the new
+hard-link path. Using the verified original supervisor path while keeping
+fresh observation files passed 30 repetitions of TestSelfhostDevObjects.
+The Mac dev, guided and JIT test selection passed. Added a parallel
+rerun test including a mode change. No test retries or validation bypass.
+
+M1 Pro 59b60f6 without LLVM or LLD workers, eight rounds. Clean krg
+release median 946.32 ms. Failing edits 186.93 ms, repairs 186.26 ms.
+All selected test results and binary checksums matched expectations.
+Selfhost check fresh 116.854 ms, edited 24.449 ms, unchanged 6.436 ms.
