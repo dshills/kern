@@ -1,0 +1,36 @@
+edit: 31 -> 31 bytes
+  old bytes [16:19], code points [15:18]
+  remove 30 38 30
+  insert 34 34 33
+  rebuilt
+insertion: 5 -> 10 bytes
+  old bytes [5:5], code points [5:5]
+  remove none
+  insert 69 6e 64 65 78
+  rebuilt
+deletion: 16 -> 11 bytes
+  old bytes [7:12], code points [7:12]
+  remove 76 65 72 79 20
+  insert none
+  rebuilt
+identical: 4 -> 4 bytes
+  old bytes [4:4], code points [4:4]
+  remove none
+  insert none
+  rebuilt
+overlap: 3 -> 2 bytes
+  old bytes [2:3], code points [2:3]
+  remove 61
+  insert none
+  rebuilt
+inside a character: 6 -> 6 bytes
+  old bytes [4:5], code points [inside 3:4]
+  remove a9
+  insert a8
+  rebuilt
+binary: 6 -> 7 bytes
+  old bytes [2:3]
+  remove ff
+  insert fe 01
+  rebuilt
+reference agrees on 3969 pairs

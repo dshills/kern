@@ -1,0 +1,200 @@
+//! phase: 6
+//! expect: output
+// byte-splice: the smallest single replacement that turns one byte array into
+// another, found with std/bytes, applied and verified.
+//
+// Every offset is a count of bytes from the start of the array. It is not a
+// character position, and it may fall inside a multi-byte UTF-8 character.
+module byte_splice
+import "std/bytes"
+import "std/str"
+
+// Splice replaces old[at:at + removed] with new[at:at + added]. The start is
+// the same in both arrays because everything before it is unchanged.
+struct Splice { at: usize; removed: usize; added: usize }
+
+// find_splice keeps the longest common prefix, then the longest common suffix
+// of what remains. Slicing the prefix off first stops the two from claiming
+// the same bytes. Of equally small splices, this is the one that starts last.
+func find_splice(old: view[]u8, new: view[]u8) -> Splice {
+    at := bytes.common_prefix_len(old, new)
+    kept := bytes.common_suffix_len(old[at:len(old)], new[at:len(new)])
+    return Splice { at: at, removed: len(old) - at - kept, added: len(new) - at - kept }
+}
+
+// apply needs only old and the inserted bytes, as a receiver that does not
+// have new would. It traps if the removed range is not inside old.
+func apply(old: view[]u8, at: usize, removed: usize, insert: view[]u8) -> Vec[u8] {
+    rebuilt := Vec[u8].with_capacity(len(old) - removed + len(insert))
+    rebuilt.extend(old[0usize:at])
+    rebuilt.extend(insert)
+    rebuilt.extend(old[at + removed:len(old)])
+    return rebuilt
+}
+
+func rebuilds(old: view[]u8, new: view[]u8, s: Splice) -> bool {
+    rebuilt := apply(old, s.at, s.removed, new[s.at:s.at + s.added])
+    return str.equal(rebuilt.as_view(), new)
+}
+
+// valid is part of the reference. It reports whether a splice leaves only
+// bytes that old and new share, comparing them one at a time.
+func valid(old: view[]u8, new: view[]u8, s: Splice) -> bool {
+    for i in 0usize..s.at {
+        if old[i] != new[i] { return false }
+    }
+    for i in s.at + s.removed..len(old) {
+        if old[i] != new[i - s.removed + s.added] { return false }
+    }
+    return true
+}
+
+// reference tries every range of old, without std/bytes. The lengths fix how
+// many bytes each range must gain. It keeps the splice that removes least,
+// which also adds least, and of equals the one that starts last.
+func reference(old: view[]u8, new: view[]u8) -> Splice {
+    var best: Splice = Splice { at: 0usize, removed: len(old), added: len(new) }
+    for at in 0usize..len(old) + 1usize {
+        for end in at..len(old) + 1usize {
+            kept := len(old) - (end - at)
+            if kept <= len(new) && at <= len(new) {
+                s := Splice { at: at, removed: end - at, added: len(new) - kept }
+                if s.removed <= best.removed && valid(old, new, s) { best = s }
+            }
+        }
+    }
+    return best
+}
+
+// word spells the n low bits of code as bytes 0 and 255.
+func word(n: usize, code: u32) -> Vec[u8] {
+    w := Vec[u8].with_capacity(n)
+    var rest: u32 = code
+    for i in 0usize..n {
+        if rest % 2u32 == 0u32 { w.push(0u8) } else { w.push(255u8) }
+        rest = rest / 2u32
+    }
+    return w
+}
+
+// check_all compares find_splice with the reference on every pair of arrays
+// of up to 5 bytes, each 0 or 255. It returns the number of pairs, or None at
+// the first disagreement or failed rebuild.
+func check_all() -> Option[u64] {
+    var pairs: u64 = 0u64
+    var olds: u32 = 1u32  // 2 to the power n
+    for n in 0usize..6usize {
+        for a in 0u32..olds {
+            old := word(n, a)
+            var news: u32 = 1u32
+            for m in 0usize..6usize {
+                for b in 0u32..news {
+                    new := word(m, b)
+                    s := find_splice(old.as_view(), new.as_view())
+                    r := reference(old.as_view(), new.as_view())
+                    if s.at != r.at || s.removed != r.removed || s.added != r.added { return None }
+                    if !rebuilds(old.as_view(), new.as_view(), s) { return None }
+                    pairs = pairs + 1u64
+                }
+                news = news * 2u32
+            }
+        }
+        olds = olds * 2u32
+    }
+    return Some(pairs)
+}
+
+func print_size(n: usize) { print_u64(u64(n)) }
+
+const digits: view[]u8 = "0123456789abcdef"
+
+func print_bytes(label: view[]u8, b: view[]u8) {
+    print_str(label)
+    if len(b) == 0usize { print_str(" none") }
+    for x in b {
+        hi := usize(x / 16u8)
+        lo := usize(x % 16u8)
+        print_str(" ")
+        print_str(digits[hi:hi + 1usize])
+        print_str(digits[lo:lo + 1usize])
+    }
+    println()
+}
+
+// print_position gives a byte offset in valid UTF-8 as a code point index
+// from 0. A byte of the form 10xxxxxx continues a code point, so an offset
+// at one is inside the code point before it.
+func print_position(text: view[]u8, offset: usize) {
+    var started: usize = 0usize
+    for i in 0usize..offset {
+        if text[i] & 192u8 != 128u8 { started = started + 1usize }
+    }
+    if offset < len(text) && text[offset] & 192u8 == 128u8 {
+        print_str("inside ")
+        started = started - 1usize
+    }
+    print_size(started)
+}
+
+// report shows one splice and returns whether it rebuilds new. Code point
+// positions are printed only for text, since binary data has none.
+func report(label: view[]u8, old: view[]u8, new: view[]u8, is_text: bool) -> bool {
+    s := find_splice(old, new)
+    end := s.at + s.removed
+    print_str(label)
+    print_str(": ")
+    print_size(len(old))
+    print_str(" -> ")
+    print_size(len(new))
+    print_str(" bytes")
+    println()
+    print_str("  old bytes [")
+    print_size(s.at)
+    print_str(":")
+    print_size(end)
+    print_str("]")
+    if is_text {
+        print_str(", code points [")
+        print_position(old, s.at)
+        print_str(":")
+        print_position(old, end)
+        print_str("]")
+    }
+    println()
+    print_bytes("  remove", old[s.at:end])
+    print_bytes("  insert", new[s.at:s.at + s.added])
+    ok := rebuilds(old, new, s)
+    if ok { print_str("  rebuilt") } else { print_str("  NOT REBUILT") }
+    println()
+    return ok
+}
+
+func main() -> i32 {
+    ok := true
+    // The port changes from 8080 to 8443. Its first digit is kept.
+    if !report("edit", "# café\nport = 8080\nlog = info\n", "# café\nport = 8443\nlog = info\n", true) { ok = false }
+    if !report("insertion", "GET /", "GET /index", true) { ok = false }
+    if !report("deletion", "really very good", "really good", true) { ok = false }
+    if !report("identical", "same", "same", true) { ok = false }
+    // The whole arrays share a prefix of 2 and a suffix of 2, but new has only
+    // 2 bytes to share.
+    if !report("overlap", "aaa", "aa", true) { ok = false }
+    // e-acute is c3 a9 and e-grave is c3 a8, so only the second byte changes.
+    if !report("inside a character", "café!", "cafè!", true) { ok = false }
+    if !report("binary", "\x7f\0\xff\0\0\x80", "\x7f\0\xfe\x01\0\0\x80", false) { ok = false }
+    if !ok { return 1i32 }
+    match check_all() {
+        Some(pairs) => {
+            print_str("reference agrees on ")
+            print_u64(pairs)
+            print_str(" pairs")
+            println()
+        }
+        None => {
+            print_str("reference disagrees")
+            println()
+            return 1i32
+        }
+    }
+    return 0i32
+}
