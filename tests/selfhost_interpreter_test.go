@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -59,20 +60,40 @@ func interpretWithPath(t *testing.T, bin, dir, path string, status int, args ...
 	return interpretEnv(t, bin, dir, path, "0", status, args...)
 }
 
+// Allow a guest's own waits to expire before the harness deadline.
+// Stop the whole group on timeout, including helpers holding output pipes.
+const interpreterCaseLimit = time.Minute
+
+func runInterpreterCase(t *testing.T, ctx context.Context, cmd *exec.Cmd) error {
+	t.Helper()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
+	start := time.Now()
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("interpreter stopped after %s: %v: %v", time.Since(start).Round(time.Millisecond), ctx.Err(), cmd.Args)
+	}
+	if err == exec.ErrWaitDelay {
+		t.Fatalf("interpreter exited but output pipes remained open: %v", cmd.Args)
+	}
+	return err
+}
+
 func interpretEnv(t *testing.T, bin, dir, path, trace string, status int, args ...string) ([]byte, []byte) {
 	t.Helper()
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), interpreterCaseLimit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, append([]string{"run", "--engine=interp"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "PATH="+path, "KERN_ROOT="+root, "KERN_STACK_BYTES=", "KERN_BACKTRACE="+trace, "KERN_ALLOC_REPORT=0")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err = cmd.Run()
+	err = runInterpreterCase(t, ctx, cmd)
 	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != status {
 		t.Fatalf("%v: %v, want exit %d; stdout %.450q, stderr %.450q", args, err, status, stdout.Bytes(), stderr.Bytes())
 	}
@@ -702,7 +723,7 @@ func main() -> i32 {
 	})
 	run := func(opt string, input []byte, wantErr string, args ...string) []byte {
 		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), interpreterCaseLimit)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, bin, append([]string{"run", "--engine=interp", "--opt=" + opt}, args...)...)
 		cmd.Dir = dir
@@ -711,7 +732,7 @@ func main() -> i32 {
 		cmd.Stdin = bytes.NewReader(input)
 		var out, errs bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &errs
-		if err := cmd.Run(); err != nil || errs.String() != wantErr {
+		if err := runInterpreterCase(t, ctx, cmd); err != nil || errs.String() != wantErr {
 			t.Fatalf("%s streams: %v, stdout %.250q, stderr %.250q", opt, err, out.Bytes(), errs.Bytes())
 		}
 		return out.Bytes()
