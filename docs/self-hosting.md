@@ -306,10 +306,17 @@ unset to test `dist/bootstrap/kern-self`. The selected compiler builds the
 
 ```sh
 scripts/selfhost-fixtures.sh tests/trap/time_overflow.kern tests/trap/import_oom
+scripts/selfhost-fixtures.sh --front-end
 KERN_JOBS=6 scripts/selfhost-fixtures.sh
 ```
 
-With no paths, the script runs the hosted output, trap and concurrency
+Use `--front-end` for the positive, negative and adversarial fixtures.
+The runner checks expected diagnostic codes and rules in debug and release,
+applies suggested fixes in memory and checks that rejected input produces
+no partial IR. Wasm fixtures use both target widths. The six output cases
+in the positive directory also run their programs.
+
+With no paths, the script also runs the hosted output, trap and concurrency
 fixtures, including multi-file projects and litmus tests. The default is
 four parallel jobs. Each fixture runs in a temporary directory. Use trusted
 inputs because the runner executes native programs.

@@ -1,6 +1,8 @@
 //! expect: reject BUDGET_EXCEEDED rule=7.6
+//! expect-release: accept
 //! twin: budget_exceeded_ok
 module m
+// The unused function is eliminated in release before budget accounting.
 // The midpoint (lo + hi) / 2 is arithmetic the proof rules do not track
 // (docs/bounds-checks.md), so xs[mid] stays checked at run time.
 budget { bounds_checks 0 }

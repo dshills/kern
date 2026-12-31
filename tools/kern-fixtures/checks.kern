@@ -1,0 +1,189 @@
+// Check fixtures against their declared expectations. The compiler in the
+// kit supplies both the checker and the in-memory structured edit command.
+module fixtures
+import "std/io"
+import "std/json"
+import "std/process"
+import "std/str"
+import "std/time"
+
+struct Totals { checks: u64; fixes: u64; rejected: u64 }
+
+func take_field(value: edit[json.Value], key: view[]u8) -> json.Value {
+    match value {
+        Object(fields) => {
+            for i in 0usize..fields.len() {
+                if fields.get(i).key.equals(key) { return replace(fields.at(i).value, json.Value.Null) }
+            }
+        }
+        _ => {}
+    }
+    return json.Value.Null
+}
+
+func text_is(v: own json.Value, want: view[]u8) -> bool {
+    match v { Text(s) => return s.equals(want); _ => return false }
+}
+
+func exited(result: view[process.Output], want: i32) -> bool {
+    match result.status { Exited(code) => return code == want; _ => return false }
+}
+
+func response(result: view[process.Output], reject: bool) -> json.Value {
+    status := 0i32
+    if reject { status = 2i32 }
+    if !exited(result, status) || result.stderr.len() != 0usize { return json.Value.Null }
+    match json.parse(result.stdout.as_view()) {
+        Err(e) => return json.Value.Null
+        Ok(record) => {
+            match take_field(record, "ok") { Bool(b) => { if b == reject { return json.Value.Null } }; _ => return json.Value.Null }
+            return record
+        }
+    }
+}
+
+func clean(record: edit[json.Value]) -> bool {
+    match take_field(record, "diagnostics") {
+        Array(items) => return items.len() == 0usize
+        _ => return false
+    }
+}
+
+func expected_code(expect: view[]u8) -> view[]u8 {
+    with spec := expect[7usize:] {
+        match str.find(spec, " rule=") {
+            Some(i) => return spec[:i]
+            None => return spec
+        }
+    }
+}
+
+// Reapply exactly the operations returned by check. A success response
+// must account for all edits and leave no diagnostics.
+func repair(front: view[]u8, dir: view[]u8, c: view[Case], fix: edit[json.Value]) -> Result[bool, io.IoErr] {
+    req := str.String.from("{\"schema_version\":\"0.6\",\"command\":\"apply-structured-edit\",\"files\":[")
+    for i in 0usize..c.files.len() {
+        if i != 0usize { req.push_str(",") }
+        json.write_string(c.files.get(i).as_view(), req)
+    }
+    req.push_str("],\"edit\":")
+    json.write(fix, req)
+    req.push_str("}")
+    count := 0usize
+    match take_field(fix, "ops") { Array(ops) => count = ops.len(); _ => return Ok(false) }
+    if count == 0usize { return Ok(false) }
+    cmd := process.Command.new(front)
+    cmd.dir(dir)
+    cmd.arg("apply-structured-edit")
+    match cmd.output_timeout(req.as_view(), time.seconds(60u64))? {
+        None => return Ok(false)
+        Some(result) => {
+            record := response(result, false)
+            if !clean(record) { io.write_stderr(result.stdout.as_view())?; return Ok(false) }
+            changes := take_field(record, "result")
+            applied := take_field(changes, "applied")
+            match json.as_u64(applied) {
+                Some(n) => return Ok(n == u64(count))
+                None => return Ok(false)
+            }
+        }
+    }
+}
+
+func verify_check(front: view[]u8, dir: view[]u8, c: view[Case], result: view[process.Output], expect: view[]u8, totals: edit[Totals]) -> Result[bool, io.IoErr] {
+    reject := str.starts_with(expect, "reject ")
+    record := response(result, reject)
+    if !reject { return Ok(str.equal(expect, "accept") && clean(record)) }
+    diagnostic := json.Value.Null
+    match take_field(record, "diagnostics") {
+        Array(items) => {
+            if items.len() != 1usize { return Ok(false) }
+            diagnostic = replace(items.at(0usize), json.Value.Null)
+        }
+        _ => return Ok(false)
+    }
+    if !text_is(take_field(diagnostic, "severity"), "error") { return Ok(false) }
+    with code := expected_code(expect) {
+        if len(code) == 0usize || !text_is(take_field(diagnostic, "code"), code) { return Ok(false) }
+    }
+    match str.find(expect, " rule=") {
+        Some(i) => { if !text_is(take_field(diagnostic, "rule"), expect[i + 6usize:]) { return Ok(false) } }
+        None => {}
+    }
+    fix := take_field(diagnostic, "fix")
+    match fix { Null => return Ok(!c.fix.equals("clean")); _ => {} }
+    if c.fix.equals("none") { return Ok(false) }
+    if c.fix.equals("partial") { return Ok(true) }
+    if !repair(front, dir, c, fix)? { return Ok(false) }
+    totals.fixes = totals.fixes + 1u64
+    return Ok(true)
+}
+
+func checked_mode(front: view[]u8, dir: view[]u8, c: view[Case], expect: view[]u8, release: bool, narrow: bool, totals: edit[Totals]) -> Result[bool, io.IoErr] {
+    cmd := process.Command.new(front)
+    cmd.dir(dir)
+    cmd.arg("check")
+    if c.wasm {
+        if narrow { cmd.arg("--target=wasm32") } else { cmd.arg("--target=wasm64") }
+    }
+    if release { cmd.arg("--opt=release") } else { cmd.arg("--opt=debug") }
+    for file in c.files.as_view() { cmd.arg(file.as_view()) }
+    match cmd.output_timeout("", time.seconds(60u64))? {
+        None => return Ok(false)
+        Some(result) => {
+            if !verify_check(front, dir, c, result, expect, totals)? {
+                io.write_stderr(result.stdout.as_view())?
+                io.write_stderr(result.stderr.as_view())?
+                return Ok(false)
+            }
+        }
+    }
+    totals.checks = totals.checks + 1u64
+    // Budget enforcement belongs to check/build. The hosted emitters
+    // cannot diagnose a target-specific Wasm rejection.
+    if c.wasm || !str.starts_with(expect, "reject ") || str.equal(expected_code(expect), "BUDGET_EXCEEDED") { return Ok(true) }
+    marker := str.String.from(" ")
+    marker.push_str(expected_code(expect))
+    marker.push_str(" ")
+    for llvm in [false, true] {
+        emit := process.Command.new(front)
+        emit.dir(dir)
+        if llvm { emit.arg("emit-llvm") } else { emit.arg("emit-ir") }
+        if release { emit.arg("--release") }
+        for file in c.files.as_view() { emit.arg(file.as_view()) }
+        match emit.output_timeout("", time.seconds(60u64))? {
+            None => return Ok(false)
+            Some(result) => {
+                found := false
+                match str.find(result.stderr.as_view(), marker.as_view()) { Some(i) => found = true; None => {} }
+                if !exited(result, 1i32) || result.stdout.len() != 0usize || !found {
+                    if llvm { print_str("emit-llvm ") } else { print_str("emit-ir ") }
+                    io.write_stderr(result.stderr.as_view())?
+                    return Ok(false)
+                }
+            }
+        }
+        totals.rejected = totals.rejected + 1u64
+    }
+    return Ok(true)
+}
+
+func check_case(front: view[]u8, path: view[]u8, dir: view[]u8, c: view[Case]) -> Result[bool, io.IoErr] {
+    totals := zero[Totals]()
+    for release in [false, true] {
+        if release && c.debug_only { continue }
+        expect := str.String.from(c.kind.as_view())
+        if release && c.release.len() != 0usize { expect = str.String.from(c.release.as_view()) }
+        for narrow in [false, true] {
+            if narrow && !c.wasm { continue }
+            if !checked_mode(front, dir, c, expect.as_view(), release, narrow, totals)? {
+                if release { print_str("release ") } else { print_str("debug ") }
+                if c.wasm { if narrow { print_str("wasm32 ") } else { print_str("wasm64 ") } }
+                return Ok(false)
+            }
+        }
+    }
+    print_str("CHECK "); print_u64(totals.checks); print_str(" "); print_u64(totals.fixes)
+    print_str(" "); print_u64(totals.rejected); print_str(" "); print_str(path); println()
+    return Ok(true)
+}

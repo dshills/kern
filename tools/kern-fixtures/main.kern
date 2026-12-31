@@ -10,6 +10,9 @@ import "std/time"
 struct Case nocopy {
     files: Vec[Vec[u8]]
     kind: str.String
+    release: str.String
+    fix: str.String
+    wasm: bool
     origin: str.String
     output: str.String
     hooks: bool
@@ -44,6 +47,7 @@ func fixture(path: view[]u8) -> Result[Case, io.IoErr] {
     if files.len() == 0usize { return Err(io.IoErr.NotFound) }
     data := io.read_file(files.get(0usize).as_view())?
     c := Case { files: files, kind: str.String.new(), origin: str.String.new(), output: str.String.new(),
+        release: str.String.new(), fix: str.String.new(), wasm: false,
         hooks: false, native_only: false, debug_only: false, no_record: false, race: false }
     with src := data.as_view() {
         start := 0usize
@@ -53,6 +57,9 @@ func fixture(path: view[]u8) -> Result[Case, io.IoErr] {
             with line := src[start:end] {
                 if !str.starts_with(line, "//!") { break }
                 if str.starts_with(line, "//! expect: ") { c.kind = str.String.from(line[12usize:]) }
+                if str.starts_with(line, "//! expect-release: ") { c.release = str.String.from(line[20usize:]) }
+                if str.starts_with(line, "//! fix: ") { c.fix = str.String.from(line[9usize:]) }
+                if str.equal(line, "//! env: wasm") { c.wasm = true }
                 if str.starts_with(line, "//! trap-file: ") { c.origin = str.String.from(line[15usize:]) }
                 if str.equal(line, "//! trap-record: none") { c.no_record = true }
                 if str.equal(line, "//! test-hooks: true") { c.hooks = true }
@@ -169,10 +176,17 @@ func exercise(front: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
         print_str("SKIP tsan-only "); print_str(path); println()
         return Ok(true)
     }
+    dir := io.make_temp_dir("fixture")?
+    if !str.ends_with(path, ".kern") {
+        dir.clear()
+        dir.extend(path)
+    }
+    if c.kind.equals("accept") || str.starts_with(c.kind.as_view(), "reject ") {
+        return check_case(front, path, dir.as_view(), c)
+    }
     if !c.kind.equals("output") && !str.starts_with(c.kind.as_view(), "output ") && !str.starts_with(c.kind.as_view(), "trap ") {
         return Ok(false)
     }
-    dir := io.make_temp_dir("fixture")?
     first := Location { file: str.String.new(), start: 0u64, end: 0u64 }
     output := Vec[u8].new()
     count := 0u64
@@ -181,7 +195,7 @@ func exercise(front: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
         for release in [false, true] {
             if release && c.debug_only { continue }
             cmd := process.Command.new(front)
-            if str.ends_with(path, ".kern") { cmd.dir(dir.as_view()) } else { cmd.dir(path) }
+            cmd.dir(dir.as_view())
             cmd.arg("run")
             if native { cmd.arg("--engine=native") } else { cmd.arg("--engine=interp") }
             if release { cmd.arg("--opt=release") } else { cmd.arg("--opt=debug") }

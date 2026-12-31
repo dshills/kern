@@ -17,8 +17,15 @@ trap 'rm -rf "$tmp"' EXIT
 ulimit -c 0
 unset KERN_ROOT KERN_STACK_BYTES
 export KERN_BACKTRACE=0 KERN_ALLOC_REPORT=0
-if (( $# == 0 )); then
-    set -- "$root"/tests/{run,trap,concurrency,concurrency/litmus}/*.kern "$root"/tests/{run,trap}/*/
+if (( $# == 0 )) || [[ $1 == --front-end ]]; then
+    if (( $# > 1 )); then echo 'Use --front-end alone or specify fixture paths.' >&2; exit 2; fi
+    shopt -s nullglob
+    cases=("$root"/tests/{positive,negative,adversarial}/*.kern "$root"/tests/{positive,negative,adversarial}/*/)
+    if (( $# == 0 )); then
+        cases+=("$root"/tests/{run,trap,concurrency,concurrency/litmus}/*.kern "$root"/tests/{run,trap}/*/)
+    fi
+    shopt -u nullglob
+    set -- "${cases[@]}"
 fi
 index=0
 for path in "$@"; do
@@ -35,14 +42,14 @@ for path in "$@"; do
     printf '%s\0' "$path"
 done > "$tmp/list"
 cd "$tmp"
-"$front" build -o "$tmp/runner" "$root/tools/kern-fixtures/main.kern"
+"$front" build -o "$tmp/runner" "$root"/tools/kern-fixtures/*.kern
 # One private working directory per case, including fixtures that create files.
 export TMPDIR="$tmp"
 status=0
 xargs -0 -n 1 -P "$jobs" "$tmp/runner" "$front" < list > results || status=$?
 sort results
-awk '/^PASS / {p++; runs+=$2} /^SKIP / {s++} END {
-    printf "%d fixtures passed, %d executions, %d skipped, %d failed\n", p, runs, s, n-p-s
+awk '/^PASS / {p++; runs+=$2} /^CHECK / {p++; checks+=$2; fixes+=$3; emits+=$4} /^SKIP / {s++} END {
+    printf "%d fixtures passed, %d executions, %d checks, %d repairs, %d rejected emissions, %d skipped, %d failed\n", p, runs, checks, fixes, emits, s, n-p-s
     if (p+s!=n || p==0) exit 1
 }' n="$#" results
 exit "$status"
