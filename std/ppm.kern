@@ -33,9 +33,9 @@ const max_header_len: usize = 49usize
 // Error reports why sizing or encoding a binary P6 portable pixmap failed.
 // No failing call modifies the caller's destination buffer.
 union Error {
-    InvalidDimensions   // width == 0 or height == 0
-    Overflow            // width * height, * 3, or header + rgb overflows usize
-    InvalidRgbLen       // len(rgb) != width * height * 3
+    InvalidDimensions  // width == 0 or height == 0
+    Overflow  // width * height, * 3, or header + rgb overflows usize
+    InvalidRgbLen  // len(rgb) != width * height * 3
     ShortBuffer(usize)  // dst is shorter than the required byte count (need)
 }
 
@@ -57,39 +57,21 @@ func rgb_len(width: usize, height: usize) -> Result[usize, Error] {
     }
 }
 
-// encode_header writes the binary P6 header `"P6\n<width> <height>\n255\n"`
-// into the front of `dst` using `std/fmt` and returns `Ok(n)` with the exact
-// number of bytes written (`11 <= n <= max_header_len`).
-//
-// Returns `Err(Error.InvalidDimensions)` when `width == 0` or `height == 0`,
-// or `Err(Error.ShortBuffer(n))` when `len(dst) < n`. The header is formatted
-// in a small stack buffer before any byte is written to `dst`, so failing
-// calls leave `dst` completely unchanged. Trailing bytes in `dst[n:len(dst)]`
-// are left untouched.
-func encode_header(width: usize, height: usize, dst: edit[]u8) -> Result[usize, Error] {
-    if width == 0usize || height == 0usize { return Err(Error.InvalidDimensions) }
-    var hdr: [49]u8 = zero()
-    w := fmt.Writer.new()
-    match w.text(hdr, "P6\n") { Ok(u) => {}; Err(f) => return Err(Error.Overflow) }
-    match w.uint(hdr, u64(width), fmt.none()) { Ok(u) => {}; Err(f) => return Err(Error.Overflow) }
-    match w.text(hdr, " ") { Ok(u) => {}; Err(f) => return Err(Error.Overflow) }
-    match w.uint(hdr, u64(height), fmt.none()) { Ok(u) => {}; Err(f) => return Err(Error.Overflow) }
-    match w.text(hdr, "\n255\n") { Ok(u) => {}; Err(f) => return Err(Error.Overflow) }
-    n := w.written()
-    if len(dst) < n { return Err(Error.ShortBuffer(n)) }
-    for i in 0usize..n {
-        dst[i] = hdr[i]
-    }
-    return Ok(n)
-}
-
 // header_len returns the exact byte length of the binary P6 header
 // `"P6\n<width> <height>\n255\n"` (`11 <= n <= max_header_len`).
 //
 // Returns `Err(Error.InvalidDimensions)` when `width == 0` or `height == 0`.
 func header_len(width: usize, height: usize) -> Result[usize, Error] {
-    var hdr: [49]u8 = zero()
-    return encode_header(width, height, hdr)
+    if width == 0usize || height == 0usize { return Err(Error.InvalidDimensions) }
+    var n: usize = 9usize  // "P6\n" (3) + " " (1) + "\n255\n" (5)
+    for dimension in [width, height] {
+        digits := dimension
+        while digits > 0usize {
+            n = n + 1usize
+            digits = digits / 10usize
+        }
+    }
+    return Ok(n)
 }
 
 // encoded_len returns the exact total byte length of a binary P6 PPM image
@@ -108,6 +90,42 @@ func encoded_len(width: usize, height: usize) -> Result[usize, Error] {
     }
 }
 
+// encode_header writes the binary P6 header `"P6\n<width> <height>\n255\n"`
+// into the front of `dst` using `std/fmt` and returns `Ok(n)` with the exact
+// number of bytes written (`11 <= n <= max_header_len`).
+//
+// Returns `Err(Error.InvalidDimensions)` when `width == 0` or `height == 0`,
+// or `Err(Error.ShortBuffer(n))` when `len(dst) < n`. Header length and buffer
+// capacity are checked before any byte is written to `dst`, so failing calls
+// leave `dst` completely unchanged. Trailing bytes in `dst[n:len(dst)]` are
+// left untouched.
+func encode_header(width: usize, height: usize, dst: edit[]u8) -> Result[usize, Error] {
+    n := header_len(width, height)?
+    if len(dst) < n { return Err(Error.ShortBuffer(n)) }
+    w := fmt.Writer.new()
+    match w.text(dst, "P6\n") {
+        Ok(u) => { }
+        Err(f) => return Err(Error.ShortBuffer(n))
+    }
+    match w.uint(dst, u64(width), fmt.none()) {
+        Ok(u) => { }
+        Err(f) => return Err(Error.ShortBuffer(n))
+    }
+    match w.text(dst, " ") {
+        Ok(u) => { }
+        Err(f) => return Err(Error.ShortBuffer(n))
+    }
+    match w.uint(dst, u64(height), fmt.none()) {
+        Ok(u) => { }
+        Err(f) => return Err(Error.ShortBuffer(n))
+    }
+    match w.text(dst, "\n255\n") {
+        Ok(u) => { }
+        Err(f) => return Err(Error.ShortBuffer(n))
+    }
+    return Ok(w.written())
+}
+
 // encode writes a complete binary P6 PPM image (`"P6\n<width> <height>\n255\n"`
 // followed by the raw `rgb` bytes) into the front of `dst` and returns
 // `Ok(total)` with the exact number of bytes written.
@@ -122,18 +140,10 @@ func encoded_len(width: usize, height: usize) -> Result[usize, Error] {
 // Trailing bytes in `dst[total:len(dst)]` are left untouched.
 func encode(width: usize, height: usize, rgb: view[]u8, dst: edit[]u8) -> Result[usize, Error] {
     data_len := rgb_len(width, height)?
-    var hdr: [49]u8 = zero()
-    hdr_len := encode_header(width, height, hdr)?
-    var total_len: usize = 0usize
-    match checked_add(hdr_len, data_len) {
-        Some(total) => total_len = total
-        None => return Err(Error.Overflow)
-    }
+    total_len := encoded_len(width, height)?
     if len(rgb) != data_len { return Err(Error.InvalidRgbLen) }
     if len(dst) < total_len { return Err(Error.ShortBuffer(total_len)) }
-    for i in 0usize..hdr_len {
-        dst[i] = hdr[i]
-    }
+    hdr_len := encode_header(width, height, dst)?
     for i in 0usize..data_len {
         dst[hdr_len + i] = rgb[i]
     }
