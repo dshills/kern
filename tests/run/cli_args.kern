@@ -75,6 +75,24 @@ func show(line: view[]u8) {
         cli.flag(Id.Help, "h", "help"),
         cli.value(Id.Color, "", "color"),
     ]
+    show_with(line, opts)
+}
+
+// repeats shows a line with options that share names. Each pair differs in
+// taking a value, so using the later definition would also change what the
+// following argument is.
+func repeats(line: view[]u8) {
+    opts := [
+        cli.value(Id.File, "f", "file"),
+        cli.flag(Id.Dry, "f", "dry-run"),
+        cli.flag(Id.Force, "B", "file"),
+        cli.flag(Id.Help, "h", "help"),
+        cli.value(Id.Color, "h", "help"),
+    ]
+    show_with(line, opts)
+}
+
+func show_with(line: view[]u8, opts: view[]cli.Opt[Id]) {
     quoted(line)
     println()
     owned := split(line)
@@ -195,6 +213,14 @@ func main() -> i32 {
     show("forge -n -j")
     show("forge -nf")
     show("forge --jobs")
+
+    // the first definition of a name wins, and a later one keeps the name
+    // it does not share
+    print_str("-- shared names\n")
+    repeats("forge -f a --file b --file=c")
+    repeats("forge -h app --help lib -hfd")
+    repeats("forge --help=app")
+    repeats("forge --dry-run -B app")
 
     print_str("-- settings\n")
     apply("forge")
