@@ -6,7 +6,77 @@ Kern compilers on identical source. Measure the Go language separately
 using the equivalent generated Go program. Keep fresh checks, debug
 builds and persistent edits separate from release builds.
 
-## Paired results
+## Parallel code generation
+
+On 31 December 2026 we compared the self-hosted compiler at `fe58a20`
+with [parallel native builds](../../selfhost/PLAN.md#parallel-native-builds)
+at `767a7ae` on the same 20,304-line program. Neither compiler used
+an object cache.
+The table gives median wall time in milliseconds, including the link
+for both build modes. Each build mode improved in all six pairs on
+each host. The M4 Pro remains above our 500 ms release target.
+
+| Host | Task | Before | Parallel | Change in time |
+| --- | --- | ---: | ---: | ---: |
+| [Ryzen 7 9800X3D](dev/linux-parallel-codegen.csv) | Check | 29.41 | 31.11 | +5.8% |
+| Linux x86-64, Clang 18.1.3 | Debug build | 558.73 | 184.38 | −67.0% |
+| | Release build | 6,358.55 | 897.10 | −85.9% |
+| | Execute 512 iterations | 33.39 | 33.63 | +0.7% |
+| [M4 Pro](dev/m4pro-parallel-codegen.csv) | Check | 40.67 | 39.62 | −2.6% |
+| macOS arm64, Clang 23.1.8 | Debug build | 567.17 | 319.58 | −43.7% |
+| | Release build | 5,469.76 | 1,263.25 | −76.9% |
+| | Execute 512 iterations | 36.15 | 36.00 | −0.4% |
+
+The [partitioner](../../selfhost/ir/units.kern) balances work by IR
+instruction count. It exposes eligible helper bodies of up to 256
+instructions to LLVM in their direct callers' units using
+`available_externally`. The linker still sees only one definition.
+This matters for execution speed. An early split without enough
+helper bodies slowed the Linux runtime control by about 28%.
+The final Linux executable still took longer in 20 of 24 runtime
+pairs. Checks skip code generation. Compare within each pair series
+because host load varied between runs, especially on the Mac.
+
+### Building Kern itself on Linux
+
+The stage 3 compiler at `767a7ae` built `selfhost/main.kern` with
+`build --opt=release --trim-paths` and a fresh output path for each
+run. We alternated which worker count went first. Outside the timer
+each new compiler emitted trimmed release LLVM for the compiler source.
+All six outputs matched the stage 3 LLVM byte for byte.
+
+| LLVM jobs | Three builds (seconds) | Median | Executable bytes |
+| ---: | --- | ---: | ---: |
+| 1 | 14.737, 14.703, 14.797 | 14.737 s | 2,888,488 |
+| 16 | 2.358, 2.285, 2.205 | 2.285 s | 3,182,000 |
+
+The median build was 6.45 times faster. The resulting compiler was
+10.2% larger. The [bootstrap script](../../scripts/selfhost-rebuild.sh)
+still saves a single LLVM module for comparison, so these times apply
+to an ordinary native build of the compiler.
+
+### Memory and executable size
+
+One additional Linux release build per worker limit gave the following
+results. We sampled proportional set size across the compiler and its
+descendants from `/proc` roughly every 20 ms. This counts shared pages
+proportionally and can miss brief peaks. The numbers include concurrent
+C runtime compilation when enabled.
+
+| `KERN_CODEGEN_JOBS` | Peak sampled memory | Executable bytes |
+| ---: | ---: | ---: |
+| 1 | 229 MiB | 1,005,880 |
+| 4 | 263 MiB | 1,038,168 |
+| 8 | 347 MiB | 1,042,424 |
+| 16 | 461 MiB | 1,046,856 |
+
+Use the [paired driver](#reproduce) with a compiler built from
+`fe58a20` as `--reference`, `767a7ae` as `--selfhost` and leave
+`KERN_CODEGEN_JOBS` unset.
+For a local single-module control with the current compiler, set
+`KERN_CODEGEN_JOBS=1` on an uncached build.
+
+## Earlier paired results against RC1
 
 31 December 2026. Each row compares the released self-hosted RC1 kit
 (`081a466`) with the stage 3 self-hosted compiler at `120c007`. Both
@@ -80,19 +150,11 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Group related functions for parallel code generation.** The current
-   [cache partitioner](../../selfhost/ir/units.kern) distributes functions
-   by ID. In an exploratory test the split executable took longer to
-   run on both hosts. Keep that path opt-in. Try keeping private helpers
-   with their callers, balance units by instruction count, and compare
-   runtime, build time, peak memory and output size at several worker
-   counts. Preserve stable symbol and source-location numbering.
-2. **Overlap the C runtime build with program compilation.** The ordinary
-   hosted driver passes both inputs to Clang. Compiling the runtime alone
-   took about 290 ms at `-O2` in one Mac run. Measure concurrent builds
-   with cold and warm runtime objects separately. Reuse the validation
-   checks from the [explicit cache](../../selfhost/resolve/object_cache.kern).
-3. **Measure the remaining cost on real projects.** Repeat on the compiler
+1. **Measure the remaining C runtime cost.** Large native builds can
+   now compile the runtime alongside program objects. Compare cold and
+   warm runtime objects separately, keeping the program objects cold.
+   Reuse the validation checks from the [explicit cache](../../selfhost/resolve/object_cache.kern).
+2. **Measure the remaining cost on real projects.** Repeat on the compiler
    itself, a small CLI and a vector-heavy application. Include a one-body
    edit with `kern dev` open. Check generated code, trap locations, bounds
    reports and execution speed before accepting a faster build.

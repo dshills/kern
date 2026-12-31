@@ -373,14 +373,40 @@ successful inventory. Damaged entries or unavailable storage fall
 back to checking. The cache stores file paths and digests. It never
 restores syntax trees, diagnostics or machine code.
 
+### Parallel native builds
+
+For an ordinary hosted `build`, Kern checks and optimizes the whole
+program before [partitioning the IR](ir/units.kern). Programs with
+fewer than 32 live functions or 24,000 IR instructions stay together.
+Above that threshold Kern targets 6,000 instructions per release unit
+and 16,000 per debug unit. It assigns large functions first, keeping
+the entry point and C bridges in unit zero. In release mode LLVM can
+also inline selected direct callees from other units. Each function
+has one owning definition.
+
+The [object workers](resolve/object_cache.kern) run up to 16 LLVM jobs,
+limited by available CPUs and the number of units. A separate worker
+can compile the C runtime. Kern waits for every worker, then links in
+unit order. Uncached builds keep all objects in the build's temporary
+directory. The number of units can affect memory use, inlining and
+binary layout. See the [measurements](../docs/reports/selfhost-compile.md#parallel-code-generation).
+
+Set `KERN_CODEGEN_JOBS` to a positive integer to lower the LLVM worker
+limit. Invalid values and zero keep the default. For a single LLVM
+module use `KERN_CODEGEN_JOBS=1` without `--cache`. Saving LLVM with
+`--emit-llvm=FILE`, requesting debugger information with `--debug` or
+adding C sources also keeps the module together. The automatic clean
+build split does not apply to test runners, profiling, freestanding
+images or WebAssembly.
+
 ### Reusing objects across builds
 
 `build --cache=DIR` rechecks the project, validates and optimizes its IR,
 then emits [one to eight LLVM units](ir/units.kern). This works in debug
-and release, including `build --tests`. Splitting can reduce Clang's
-opportunities for cross-function optimization. Omit the flag for a
-whole-program build. Explicit LLVM dumps and extra C sources bypass
-the cache.
+and release, including `build --tests`. The cache keeps its stable
+function-ID partitioning across worker counts. Lowering the worker
+limit serializes more jobs without changing the cache layout.
+Explicit LLVM dumps and extra C sources bypass the cache.
 
 The [native cache](resolve/object_cache.kern) keys each object by the
 emitted bytes, optimization and hook flags, Clang's reported compilation
@@ -391,7 +417,7 @@ recompilation. The linker reads a private copy of each object and builds
 a fresh executable.
 
 A scoped worker prepares the runtime and, for `--tests`, the C test
-runner while the main thread builds the LLVM objects. Each build runs
+runner while the LLVM workers build program objects. Each build runs
 Clang's preprocessor again to pick up header changes, including files
 that were absent on the previous build. A miss compiles the exact
 preprocessed bytes used to select the entry. This keeps an edit made

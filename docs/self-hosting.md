@@ -192,6 +192,13 @@ the binary. For tests, use `test --human --backtrace` to print the call
 stack under each failure, or read `runs[].backtrace` on a failing test
 in the JSON report.
 
+On large native programs, `kern build` automatically compiles several
+LLVM units at once. This uses more memory and can change inlining.
+Set `KERN_CODEGEN_JOBS=4` to cap LLVM jobs at four, or use
+`KERN_CODEGEN_JOBS=1` without `--cache` for a whole-program build.
+See [parallel native builds](../selfhost/PLAN.md#parallel-native-builds)
+for the limits and exceptions.
+
 For repeated builds across separate compiler invocations, add
 [`--cache=DIR`](../selfhost/PLAN.md#reusing-objects-across-builds).
 Use a private directory you trust. For example, run this command twice.
