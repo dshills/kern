@@ -1,0 +1,16 @@
+empty: last 0 of 0 at 0 [] ok
+empty: last 3 of 0 at 0 [] ok
+device: last 0 of 7 at 45 [] ok
+device: last 1 of 7 at 38 [resetti] ok
+device: last 2 of 7 at 29 [fault 7\r\nresetti] ok
+device: last 3 of 7 at 28 [\nfault 7\r\nresetti] ok
+device: last 5 of 7 at 18 [\r\ntemp 41\n\nfault 7\r\nresetti] ok
+device: last 7 of 7 at 0 [boot v2\r\nuart up\r\n\r\ntemp 41\n\nfault 7\r\nresetti] ok
+device: last 8 of 7 at 0 [boot v2\r\nuart up\r\n\r\ntemp 41\n\nfault 7\r\nresetti] ok
+device: last 18446744073709551615 of 7 at 0 [boot v2\r\nuart up\r\n\r\ntemp 41\n\nfault 7\r\nresetti] ok
+ended lf: last 1 of 2 at 3 [b\n] ok
+ended crlf: last 1 of 2 at 2 [b\r\n] ok
+blank: last 2 of 3 at 1 [\r\n\n] ok
+unterminated: last 1 of 1 at 0 [ready] ok
+bare cr: last 1 of 2 at 4 [c\r] ok
+{"halt":{"code":0}}

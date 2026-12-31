@@ -1,0 +1,130 @@
+//! phase: 6
+//! expect: output lines_tail
+//! env: freestanding
+// The last lines of a device log in memory, on bare metal with no heap.
+// lines.ReverseCursor steps back from the end, reading no more than the
+// lines it gives and the LF before them; its offset is where the tail
+// starts, so one slice of the log is all of those lines, in their own order
+// and with their own terminators. Each tail length is checked against
+// lines.Cursor, which reads the log from its start.
+module fs
+import "std/lines"
+
+// CRLF from the boot loader, LF from the kernel, two blank lines, and a last
+// line cut off before its terminator.
+const DEVICE: view[]u8 = "boot v2\r\nuart up\r\n\r\ntemp 41\n\nfault 7\r\nresetti"
+
+// tail_start is where the last n lines of log start: 0 if it has no more
+// than n, and len(log) for none of them.
+budget { allocations 0 }
+func tail_start(log: view[]u8, n: usize) -> usize {
+    cur := lines.ReverseCursor.new(log)
+    var left: usize = n
+    while left > 0usize {
+        match cur.next(log) {
+            Some(l) => left = left - 1usize
+            None => break
+        }
+    }
+    return cur.at
+}
+
+budget { allocations 0 }
+func count(log: view[]u8) -> usize {
+    cur := lines.Cursor.new()
+    var n: usize = 0usize
+    while true {
+        match cur.next(log) {
+            Some(l) => n = n + 1usize
+            None => break
+        }
+    }
+    return n
+}
+
+// agrees walks log both ways: the k-th line from the end must be line
+// total - k from the start, with the same bounds and terminator, and start
+// where the tail of k lines does. Nothing may come before the first line.
+budget { allocations 0 }
+func agrees(log: view[]u8) -> bool {
+    total := count(log)
+    if tail_start(log, 0usize) != len(log) { return false }
+    back := lines.ReverseCursor.new(log)
+    for k in 1usize..total + 1usize {
+        ahead := lines.Cursor.new()
+        for skipped in 0usize..total - k {
+            match ahead.next(log) {
+                Some(l) => { }
+                None => return false
+            }
+        }
+        match ahead.next(log) {
+            Some(want) => match back.next(log) {
+                Some(got) => {
+                    if got.lo != want.lo || got.hi != want.hi || got.terminator != want.terminator { return false }
+                    if tail_start(log, k) != want.lo { return false }
+                }
+                None => return false
+            }
+            None => return false
+        }
+    }
+    match back.next(log) {
+        Some(l) => return false
+        None => { }
+    }
+    return tail_start(log, total + 1usize) == 0usize
+}
+
+// put prints bytes with CR and LF written as \r and \n.
+budget { allocations 0 }
+func put(bytes: view[]u8) {
+    for i in 0usize..len(bytes) {
+        if bytes[i] == 13u8 {
+            print_str("\\r")
+        } else if bytes[i] == 10u8 {
+            print_str("\\n")
+        } else {
+            print_str(bytes[i:i + 1usize])
+        }
+    }
+}
+
+budget { allocations 0 }
+func show(label: view[]u8, log: view[]u8, n: usize) {
+    at := tail_start(log, n)
+    print_str(label)
+    print_str(": last ")
+    print_u64(u64(n))
+    print_str(" of ")
+    print_u64(u64(count(log)))
+    print_str(" at ")
+    print_u64(u64(at))
+    print_str(" [")
+    put(log[at:len(log)])
+    print_str("]")
+    if agrees(log) { print_str(" ok") } else { print_str(" WRONG") }
+    println()
+}
+
+func main() {
+    show("empty", "", 0usize)
+    show("empty", "", 3usize)
+
+    show("device", DEVICE, 0usize)
+    show("device", DEVICE, 1usize)
+    show("device", DEVICE, 2usize)
+    show("device", DEVICE, 3usize)
+    show("device", DEVICE, 5usize)
+    show("device", DEVICE, 7usize)
+    show("device", DEVICE, 8usize)
+    show("device", DEVICE, 18446744073709551615usize)
+
+    // A terminator at the end starts no further line.
+    show("ended lf", "a\r\nb\n", 1usize)
+    show("ended crlf", "a\nb\r\n", 1usize)
+    show("blank", "\n\r\n\n", 2usize)
+    show("unterminated", "ready", 1usize)
+    // A CR with no LF after it belongs to its line.
+    show("bare cr", "a\rb\nc\r", 1usize)
+}
