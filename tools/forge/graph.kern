@@ -1,6 +1,7 @@
 // Forgefile parsing and dependency planning. Everything here is a function
 // of the file's bytes and the requested targets: no filesystem, no shell.
 module forge
+import "std/graph"
 import "std/str"
 import "std/map"
 
@@ -159,50 +160,66 @@ func graph_edges(file: view[GraphFile]) -> GraphEdges {
     return edges
 }
 
-// graph_cycle_error names the cycle closed by an edge from the top of the
-// walk's stack back to rule `again`, which is on the stack.
-func graph_cycle_error(file: view[GraphFile], stack: view[]usize, again: usize) -> str.String {
+// graph_cycle_error names the cycle reported by std/graph, shortening long
+// loops to at most GRAPH_CYCLE_SHOWN nodes before closing back to the first.
+func graph_cycle_error(file: view[GraphFile], cycle: view[]usize) -> str.String {
     msg := str.String.from("dependency cycle: ")
-    var from: usize = 0usize
-    while stack[from] != again { from = from + 1usize }
-    var shown: usize = 0usize
-    while from < len(stack) && shown < GRAPH_CYCLE_SHOWN {
-        msg.push_str(file.rules.get(stack[from]).target.as_view())
+    if len(cycle) == 0usize { return msg }
+    var i: usize = 0usize
+    while i < len(cycle) && i < GRAPH_CYCLE_SHOWN {
+        msg.push_str(file.rules.get(cycle[i]).target.as_view())
         msg.push_str(" -> ")
-        from = from + 1usize
-        shown = shown + 1usize
+        i = i + 1usize
     }
-    if from < len(stack) { msg.push_str("... -> ") }
-    msg.push_str(file.rules.get(again).target.as_view())
+    if i < len(cycle) { msg.push_str("... -> ") }
+    msg.push_str(file.rules.get(cycle[0usize]).target.as_view())
     return msg
 }
 
-// graph_visit appends root and everything it needs to order, inputs first.
-// The stack is explicit because a generated chain can be deeper than the
-// native one. seen is 0 for a new rule, 1 on the stack and 2 when ordered;
-// next is each rule's first edge not yet followed.
-func graph_visit(file: view[GraphFile], edges: view[GraphEdges], root: usize, seen: edit[]u8, next: edit[]usize, order: edit[Vec[usize]]) -> Result[(), str.String] {
-    if seen[root] != 0u8 { return Ok(()) }
-    stack := Vec[usize].new()
-    stack.push(root)
-    seen[root] = 1u8
-    while stack.len() > 0usize {
-        rule := stack.get(stack.len() - 1usize)
-        if next[rule] == edges.start.get(rule + 1usize) {
-            seen[rule] = 2u8
-            order.push(rule)
-            done := stack.pop()
-            continue
-        }
-        dep := edges.to.get(next[rule])
-        next[rule] = next[rule] + 1usize
-        if seen[dep] == 1u8 { return Err(graph_cycle_error(file, stack.as_view(), dep)) }
-        if seen[dep] == 0u8 {
-            seen[dep] = 1u8
-            stack.push(dep)
-        }
+// graph_sort_error turns a std/graph failure into Forge's user-facing error.
+// BadOffset, BadPrereq and BadRoot cannot happen for edges and roots built
+// from a parsed GraphFile.
+func graph_sort_error(file: view[GraphFile], cycle: view[]usize, err: graph.GraphErr) -> str.String {
+    match err {
+        Cycle => return graph_cycle_error(file, cycle)
+        NoMemory => return str.String.from("out of memory")
+        BadOffset(at) => trap_kind(unreachable)
+        BadPrereq(at) => trap_kind(unreachable)
+        BadRoot(at) => trap_kind(unreachable)
     }
-    return Ok(())
+}
+
+// graph_build_plan moves the ordered rules into a Plan and records each
+// rule's unique parent indices within that plan.
+func graph_build_plan(file: edit[GraphFile], edges: view[GraphEdges], order: view[]usize) -> Plan {
+    count := file.rules.len()
+    needed := len(order)
+    // place is each rule's index in the plan. used is one more than the
+    // last plan index to record a rule as a parent, which drops repeats
+    // without searching.
+    place := Vec[usize].new()
+    place.resize(count, 0usize)
+    used := Vec[usize].new()
+    used.resize(count, 0usize)
+    rules := Vec[Rule].with_capacity(needed)
+    var i: usize = 0usize
+    while i < needed {
+        id := order[i]
+        place.at(id) = i
+        rule := replace(file.rules.at(id), Rule { target: str.String.new(), command: str.String.new(), deps: Vec[str.String].new(), parents: Vec[usize].new() })
+        var e: usize = edges.start.get(id)
+        while e < edges.start.get(id + 1usize) {
+            dep := edges.to.get(e)
+            if used.get(dep) != i + 1usize {
+                used.at(dep) = i + 1usize
+                rule.parents.push(place.get(dep))
+            }
+            e = e + 1usize
+        }
+        rules.push(rule)
+        i = i + 1usize
+    }
+    return Plan { rules: rules }
 }
 
 // plan parses a Forgefile and returns the rules needed for targets, or for
@@ -228,45 +245,20 @@ func plan(data: view[]u8, targets: view[Vec[str.String]]) -> Result[Plan, str.St
     if roots.len() == 0usize { roots.push(0usize) }
 
     edges := graph_edges(file)
-    seen := Vec[u8].new()
-    seen.resize(count, 0u8)
-    next := edges.start.clone()
-    order := Vec[usize].with_capacity(count)
-    for root in roots.as_view() {
-        graph_visit(file, edges, root, seen.as_edit(), next.as_edit(), order)?
+    sorter := graph.Sorter.new()
+    match sorter.closure(edges.start.as_view(), edges.to.as_view(), roots.as_view()) {
+        Ok(u) => { }
+        Err(e) => return Err(graph_sort_error(file, sorter.cycle(), e))
     }
-    // Everything ordered so far is the plan; the rest is walked for cycles.
-    needed := order.len()
-    var i: usize = 0usize
-    while i < count {
-        graph_visit(file, edges, i, seen.as_edit(), next.as_edit(), order)?
-        i = i + 1usize
+    if len(sorter.order()) == count {
+        return Ok(graph_build_plan(file, edges, sorter.order()))
     }
-
-    // place is each rule's index in the plan. used is one more than the
-    // last plan index to record a rule as a parent, which drops repeats
-    // without searching.
-    place := Vec[usize].new()
-    place.resize(count, 0usize)
-    used := Vec[usize].new()
-    used.resize(count, 0usize)
-    rules := Vec[Rule].with_capacity(needed)
-    i = 0usize
-    while i < needed {
-        id := order.get(i)
-        place.at(id) = i
-        rule := replace(file.rules.at(id), Rule { target: str.String.new(), command: str.String.new(), deps: Vec[str.String].new(), parents: Vec[usize].new() })
-        var e: usize = edges.start.get(id)
-        while e < edges.start.get(id + 1usize) {
-            dep := edges.to.get(e)
-            if used.get(dep) != i + 1usize {
-                used.at(dep) = i + 1usize
-                rule.parents.push(place.get(dep))
-            }
-            e = e + 1usize
-        }
-        rules.push(rule)
-        i = i + 1usize
+    // Everything ordered by closure is the plan; walk the full graph so
+    // cycles outside the requested targets are still rejected.
+    order := Vec[usize].with_capacity(len(sorter.order()))
+    order.extend(sorter.order())
+    match sorter.sort(edges.start.as_view(), edges.to.as_view()) {
+        Ok(u) => return Ok(graph_build_plan(file, edges, order.as_view()))
+        Err(e) => return Err(graph_sort_error(file, sorter.cycle(), e))
     }
-    return Ok(Plan { rules: rules })
 }

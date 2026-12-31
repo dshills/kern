@@ -134,8 +134,13 @@ func test_graph_repeated_inputs() {
 func test_graph_cycles() {
     graph_expect("a: a | c", "", "error: dependency cycle: a -> a")
     graph_expect("r: a | c\na: b | c\nb: s c | c\nc: a | c", "", "error: dependency cycle: a -> b -> c -> a")
+    // Requested target determines both cycle precedence and entry node.
+    graph_expect("a: b | c\nb: a | c\nx: y | c\ny: x | c", "x", "error: dependency cycle: x -> y -> x")
+    graph_expect("a: b | c\nb: c | c\nc: a | c", "b", "error: dependency cycle: b -> c -> a -> b")
     // Not reached from the requested target, and still an error.
     graph_expect("ok: | c\na: b | c\nb: a | c", "ok", "error: dependency cycle: a -> b -> a")
+    // Unreached cycle that also depends on reached acyclic rules.
+    graph_expect("ok: leaf | c\nleaf: | c\nu0: ok u1 | c\nu1: leaf u0 | c", "ok", "error: dependency cycle: u0 -> u1 -> u0")
 }
 
 // graph_chain writes n rules, each needing the next, so that a recursive
@@ -181,6 +186,10 @@ func test_graph_deep_chain() {
 }
 
 func test_graph_long_cycle_is_shortened() {
+    exact := graph_chain(12usize, true)
+    graph_expect(exact.as_view(), "", "error: dependency cycle: t0 -> t1 -> t2 -> t3 -> t4 -> t5 -> t6 -> t7 -> t8 -> t9 -> t10 -> t11 -> t0")
+    over := graph_chain(13usize, true)
+    graph_expect(over.as_view(), "", "error: dependency cycle: t0 -> t1 -> t2 -> t3 -> t4 -> t5 -> t6 -> t7 -> t8 -> t9 -> t10 -> t11 -> ... -> t0")
     text := graph_chain(40usize, true)
     graph_expect(text.as_view(), "", "error: dependency cycle: t0 -> t1 -> t2 -> t3 -> t4 -> t5 -> t6 -> t7 -> t8 -> t9 -> t10 -> t11 -> ... -> t0")
 }
