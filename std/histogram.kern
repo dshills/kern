@@ -14,7 +14,7 @@
 //   value `b[i] + 1` belongs to bucket `i + 1` (or the overflow bucket `k`
 //   when `i == k - 1`).
 // - Every `i64` observation maps to exactly one bucket in `O(log k)` time
-//   using `<` comparisons only (`std/search.lower_bound`), with no boundary
+//   using `<` comparisons only (a direct `i64` lower bound), with no boundary
 //   subtraction and no signed integer overflow even at `i64` min/max.
 // - If `b[0] == i64_min`, bucket `0` counts only `x == i64_min`.
 // - If `b[k - 1] == i64_max`, no `i64` exceeds `b[k - 1]`, so `overflow()`
@@ -40,8 +40,6 @@
 //   Every recording, merging, reset, and query operation performs zero heap
 //   allocations.
 module histogram
-
-import "std/search"
 
 // HistogramErr reports why a histogram could not be constructed, updated,
 // merged, or cloned. Every error leaves an existing `Histogram` unchanged.
@@ -73,6 +71,24 @@ struct Bucket {
 
 func less_i64(a: i64, b: i64) -> bool {
     return a < b
+}
+
+// For sorted xs, return the first index with xs[i] >= key, or len(xs).
+// Calling less_i64 directly lets the compiler prove a zero allocation
+// budget. A comparator passed through std/search has an unknown cost.
+budget { allocations 0 }
+func lower_bound_i64(xs: view[]i64, key: i64) -> usize {
+    var lo: usize = 0usize
+    var hi: usize = len(xs)
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        if less_i64(xs[mid], key) {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    return lo
 }
 
 // check_bounds validates that `bounds` is non-empty and strictly increasing.
@@ -220,7 +236,7 @@ impl Histogram {
     // bucket_of returns the bucket index `0..=overflow_index()` that `value`
     // maps to under upper-inclusive boundary rules. Never allocates or traps.
     func bucket_of(view self, value: i64) -> usize {
-        return search.lower_bound[i64](self.bounds_buf.as_view(), value, less_i64)
+        return lower_bound_i64(self.bounds_buf.as_view(), value)
     }
 
     // count_at returns `Some(count)` for bucket `index`, or `None` when
@@ -336,7 +352,7 @@ impl Histogram {
         with b := self.bounds_buf.as_view() {
             with c := self.counts_buf.as_edit() {
                 for v in values {
-                    idx := search.lower_bound[i64](b, v, less_i64)
+                    idx := lower_bound_i64(b, v)
                     c[idx] = c[idx] + 1u64
                 }
             }

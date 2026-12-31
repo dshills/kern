@@ -7,11 +7,11 @@
 // reports them, and arrives in no order. Each rank of a window is checked
 // against the observations themselves.
 //
-// Only fill needs a nonzero budget after construction. Its single
-// potential allocation is the call to record_count, which finds
-// the bucket with search.lower_bound, whose comparison is a function value,
-// and show-allocations lists any call through one as `unknown`. The hosted
-// run/histogram_counts.kern checks record_count with an armed failure.
+// Everything after construction has a budget of zero allocations, fill
+// included: record_count finds its bucket by comparing i64 values directly,
+// not through a function value, so the compiler proves that it cannot
+// allocate. The hosted run/histogram_counts.kern checks the same at run time
+// with an armed failure.
 module fs
 import "std/histogram"
 
@@ -26,7 +26,7 @@ struct Obs {
 
 // fill starts a new window: it empties h and records obs, stopping at the
 // first one refused. It returns how many it recorded.
-budget { allocations 1 }
+budget { allocations 0 }
 func fill(h: edit[histogram.Histogram], obs: view[]Obs) -> usize {
     h.reset()
     for i in 0usize..len(obs) {
