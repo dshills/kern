@@ -28,6 +28,15 @@ impl [T: Copy] Heap[T] {
         return Heap[T] { items: Vec[T].new(), less: less }
     }
 
+    // from_vec makes a heap of the values of items, ordered by less. It
+    // takes over the vector's storage, spare capacity included, and never
+    // allocates. O(n), with at most 2n calls to less, where n pushes
+    // can make O(n log n).
+    func from_vec(items: own Vec[T], less: func(T, T) -> bool) -> Heap[T] {
+        heapify[T](items.as_edit(), less)
+        return Heap[T] { items: items, less: less }
+    }
+
     // len is the number of values in the heap.
     func len(view self) -> usize { return self.items.len() }
 
@@ -87,14 +96,31 @@ func sift_up[T: Copy](xs: edit[]T, less: func(T, T) -> bool) {
     xs[at] = v
 }
 
-// sift_down puts v in place of the root of xs, a nonempty heap: the earlier
-// child moves up at each level until v comes no later than both children.
+// heapify orders xs as a heap, bottom up: from the last value that has a
+// child back to the root, each value sinks into the heaps already made
+// below it.
+func heapify[T: Copy](xs: edit[]T, less: func(T, T) -> bool) {
+    var at: usize = len(xs) / 2usize
+    while at > 0usize {
+        at = at - 1usize
+        sift_down_from[T](xs, at, xs[at], less)
+    }
+}
+
+// sift_down replaces the root of a nonempty heap with v and restores order.
 func sift_down[T: Copy](xs: edit[]T, v: T, less: func(T, T) -> bool) {
+    sift_down_from[T](xs, 0usize, v, less)
+}
+
+// sift_down_from puts v in place of xs[root], whose children, if any, already
+// head heaps: the earlier child moves up at each level until v comes no
+// later than both children. root must be below len(xs).
+func sift_down_from[T: Copy](xs: edit[]T, root: usize, v: T, less: func(T, T) -> bool) {
     n := len(xs)
     // at < half exactly when at has a left child, so 2 * at + 1 < n and
     // cannot overflow.
     half := n / 2usize
-    var at: usize = 0usize
+    var at: usize = root
     while at < half {
         var child: usize = 2usize * at + 1usize
         if child + 1usize < n && less(xs[child + 1usize], xs[child]) {

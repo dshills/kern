@@ -1,0 +1,243 @@
+//! phase: 6
+//! expect: output heap_build
+//! test-hooks: true
+// std/collections Heap.from_vec: a heap built in place from an owned
+// vector. Every length from 0 to 64 is compared, pop by pop, with a heap
+// made by pushing the same values, and the calls to less are counted
+// against the bound of 2n. testing.fail_next_alloc() is armed across a
+// build and must still be armed after it, so the build allocates nothing;
+// the hook exists at debug only.
+module run
+import "std/collections"
+
+thread_local calls: u64 = 0u64
+
+func ascending(a: u64, b: u64) -> bool {
+    calls = calls + 1u64
+    return a < b
+}
+func descending(a: u64, b: u64) -> bool {
+    calls = calls + 1u64
+    return a > b
+}
+
+// A record ordered by priority, highest first, then by arrival.
+struct Task { priority: u32; seq: u64 }
+func urgent(a: Task, b: Task) -> bool {
+    if a.priority != b.priority { return a.priority > b.priority }
+    return a.seq < b.seq
+}
+
+func label(s: view[]u8) { print_str(s); println() }
+func show(o: Option[u64]) {
+    match o {
+        Some(v) => { print_str(" "); print_u64(v) }
+        None => print_str(" none")
+    }
+}
+func drain(h: edit[collections.Heap[u64]]) {
+    print_str("  len ")
+    print_u64(u64(h.len()))
+    print_str(":")
+    while h.len() > 0usize { show(h.pop()) }
+    show(h.pop())
+    println()
+}
+func copied(xs: view[]u64) -> Vec[u64] {
+    v := Vec[u64].new()
+    for x in xs { v.push(x) }
+    return v
+}
+func same(a: Option[u64], b: Option[u64]) -> bool {
+    match a {
+        None => match b {
+            None => return true
+            Some(y) => return false
+        }
+        Some(x) => match b {
+            None => return false
+            Some(y) => return x == y
+        }
+    }
+}
+
+func small() {
+    label("empty")
+    calls = 0u64
+    e := collections.Heap[u64].from_vec(Vec[u64].new(), ascending)
+    show(e.peek())
+    print_str(" calls ")
+    print_u64(calls)
+    println()
+    drain(e)
+    label("used after an empty build")
+    e.push(2u64)
+    e.push(1u64)
+    drain(e)
+    label("one")
+    calls = 0u64
+    single := [7u64]
+    o := collections.Heap[u64].from_vec(copied(single), ascending)
+    show(o.peek())
+    print_str(" calls ")
+    print_u64(calls)
+    println()
+    drain(o)
+}
+
+func ordering() {
+    label("duplicates")
+    repeats := [2u64, 0u64, 1u64, 2u64, 0u64, 1u64, 0u64, 2u64]
+    d := collections.Heap[u64].from_vec(copied(repeats), ascending)
+    drain(d)
+    label("all equal")
+    fives := [5u64, 5u64, 5u64, 5u64, 5u64]
+    q := collections.Heap[u64].from_vec(copied(fives), ascending)
+    drain(q)
+    down := [9u64, 8u64, 7u64, 6u64, 5u64, 4u64, 3u64, 2u64, 1u64, 0u64]
+    label("descending input, smallest first")
+    a := collections.Heap[u64].from_vec(copied(down), ascending)
+    drain(a)
+    label("descending input, largest first")
+    z := collections.Heap[u64].from_vec(copied(down), descending)
+    drain(z)
+    label("push and pop after a build")
+    three := [6u64, 3u64, 8u64]
+    m := collections.Heap[u64].from_vec(copied(three), ascending)
+    m.push(1u64)
+    show(m.pop())
+    show(m.pop())
+    m.push(7u64)
+    println()
+    drain(m)
+}
+
+func records() {
+    label("records, equal priorities by arrival")
+    ps := [2u32, 5u32, 2u32, 9u32, 5u32, 2u32]
+    v := Vec[Task].new()
+    for i in 0usize..6usize { v.push(Task { priority: ps[i], seq: u64(i) }) }
+    h := collections.Heap[Task].from_vec(v, urgent)
+    print_str(" ")
+    while true {
+        match h.pop() {
+            None => break
+            Some(t) => {
+                print_str(" ")
+                print_u64(u64(t.priority))
+                print_str("/")
+                print_u64(t.seq)
+            }
+        }
+    }
+    println()
+}
+
+// parity builds a heap of n generated values below span both ways and
+// returns the number of answers that differ, plus one if from_vec called
+// less more than 2n times.
+func parity(seed: u64, n: usize, span: u64, less: func(u64, u64) -> bool) -> u64 {
+    v := Vec[u64].new()
+    pushed := collections.Heap[u64].new(less)
+    var s: u64 = seed
+    var wrong: u64 = 0u64
+    for i in 0usize..n {
+        s = wrapping_add(wrapping_mul(s, 6364136223846793005u64), 1442695040888963407u64)
+        x := (s >> 24u32) % span
+        v.push(x)
+        pushed.push(x)
+    }
+    calls = 0u64
+    built := collections.Heap[u64].from_vec(v, less)
+    if calls > 2u64 * u64(n) { wrong = wrong + 1u64 }
+    if built.len() != n { wrong = wrong + 1u64 }
+    for i in 0usize..n + 1usize {
+        if !same(built.peek(), pushed.peek()) { wrong = wrong + 1u64 }
+        if !same(built.pop(), pushed.pop()) { wrong = wrong + 1u64 }
+    }
+    return wrong
+}
+
+func generated() {
+    label("generated values against repeated pushes")
+    var wrong: u64 = 0u64
+    for n in 0usize..65usize {
+        wrong = wrong + parity(u64(n) * 7919u64 + 1u64, n, 8u64, ascending)
+        wrong = wrong + parity(u64(n) * 104729u64 + 1u64, n, 1000000u64, descending)
+    }
+    print_str("  wrong ")
+    print_u64(wrong)
+    println()
+}
+
+// Descending input is the worst case for repeated pushes: each value goes
+// all the way to the root. Input already in heap order costs n - 1 calls.
+func comparisons() {
+    label("calls to less for 1023 values")
+    down := Vec[u64].new()
+    up := Vec[u64].new()
+    pushed := collections.Heap[u64].new(ascending)
+    calls = 0u64
+    for i in 0u64..1023u64 {
+        down.push(1023u64 - i)
+        up.push(i)
+        pushed.push(1023u64 - i)
+    }
+    print_str("  pushed ")
+    print_u64(calls)
+    calls = 0u64
+    a := collections.Heap[u64].from_vec(down, ascending)
+    print_str(", built ")
+    print_u64(calls)
+    calls = 0u64
+    b := collections.Heap[u64].from_vec(up, ascending)
+    print_str(", built from sorted ")
+    print_u64(calls)
+    println()
+}
+
+func result(r: Result[(), AllocErr]) {
+    match r {
+        Ok(u) => print_str(" ok")
+        Err(e) => print_str(" out of memory")
+    }
+}
+
+// The vector has room for one more value than it holds. The push that uses
+// that room succeeds with the failure armed, so the heap kept the storage,
+// and the first allocation of another vector then meets the failure.
+func no_allocation() {
+    label("no allocation")
+    v := Vec[u64].new()
+    v.reserve(9usize)
+    for i in 0u64..8u64 { v.push(8u64 - i) }
+    while v.len() < v.capacity() { v.push(9u64) }
+    match v.pop() {
+        Some(x) => { }
+        None => { }
+    }
+    probe := Vec[u64].new()
+    testing.fail_next_alloc()
+    h := collections.Heap[u64].from_vec(v, ascending)
+    kept := h.try_push(0u64)
+    armed := probe.try_push(1u64)
+    print_str("  push into kept storage")
+    result(kept)
+    print_str(", next allocation")
+    result(armed)
+    println()
+    print_str(" ")
+    show(h.pop())
+    show(h.pop())
+    println()
+}
+
+func main() -> i32 {
+    small()
+    ordering()
+    records()
+    generated()
+    comparisons()
+    no_allocation()
+    return 0i32
+}

@@ -1,0 +1,28 @@
+empty
+ none calls 0
+  len 0: none
+used after an empty build
+  len 2: 1 2 none
+one
+ 7 calls 0
+  len 1: 7 none
+duplicates
+  len 8: 0 0 0 1 1 2 2 2 none
+all equal
+  len 5: 5 5 5 5 5 none
+descending input, smallest first
+  len 10: 0 1 2 3 4 5 6 7 8 9 none
+descending input, largest first
+  len 10: 9 8 7 6 5 4 3 2 1 0 none
+push and pop after a build
+ 1 3
+  len 3: 6 7 8 none
+records, equal priorities by arrival
+  9/3 5/1 5/4 2/0 2/2 2/5
+generated values against repeated pushes
+  wrong 0
+calls to less for 1023 values
+  pushed 8194, built 2026, built from sorted 1022
+no allocation
+  push into kept storage ok, next allocation out of memory
+  0 1

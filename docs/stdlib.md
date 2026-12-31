@@ -46,6 +46,10 @@ Each search uses logarithmically many comparisons and allocates nothing.
   Copy values. If `less(a, b)` is true, `a` comes out first. Use a sequence
   number as the last comparison key for predictable ties. `peek()` and
   `pop()` return `None` when empty. `try_push` preserves the heap on failure.
+  When the values are already in a vector, `collections.Heap[T].from_vec(items, less)`
+  takes ownership of the vector and builds the heap in linear time. It reuses
+  the existing storage, including spare capacity, and makes at most two
+  comparisons per element on average.
 - `deque.Deque[T].new()` in `std/deque` accepts move-only elements.
   `push_front`, `push_back`, `pop_front` and `pop_back` take amortized
   constant time. The fallible pushes consume the argument even on failure.
