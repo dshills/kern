@@ -125,8 +125,20 @@ impl DevCycle {
                     return
                 }
                 self.graph.codegen_target = replace(defaults.target, str.String.new())
-            } else if defaults.image.enabled || image_inputs(defaults.image) {
-                self.errors.add("kern.mod", 0usize, 0usize, "PROJECT_INVALID", "dev requires a hosted project or a WebAssembly library")
+            } else if defaults.image.enabled {
+                if !self.action.equals("check") {
+                    self.errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", "freestanding projects require dev --check-only or kern build")
+                    return
+                }
+                if cfg.backtrace || !image_target(defaults.target) {
+                    self.errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", "freestanding checks require a supported bare-metal target without --backtrace")
+                    return
+                }
+                self.graph.freestanding = true
+                self.graph.stack_check = true
+                self.graph.codegen_target = replace(defaults.target, str.String.new())
+            } else if image_inputs(defaults.image) {
+                self.errors.add("kern.mod", 0usize, 0usize, "PROJECT_INVALID", "image options require a freestanding project")
                 return
             } else if defaults.target.len() != 0usize {
                 if host.len() == 0usize {
@@ -157,7 +169,7 @@ impl DevCycle {
         self.graph.guided = cfg.guided && self.graph.supervised
         self.graph.interp_tests = cfg.interp_tests && self.graph.supervised
         self.graph.enforce_budgets = true
-        self.graph.stack_bytes = defaults.stack
+        if !self.graph.freestanding { self.graph.stack_bytes = defaults.stack }
         self.graph.backtrace = cfg.backtrace
         self.graph.trim_prefix = str.String.from(cfg.trim_prefix.as_view())
         include_tests := self.action.equals("check") || self.action.equals("test")
@@ -249,10 +261,10 @@ impl DevSession {
         had_valid := self.valid
         eligible := had_valid && c.errors.len() == 0usize && self.config.equals(c.manifest_data.as_view())
         same := eligible && c.graph.reused == c.graph.files.len() && c.graph.prior.len() == c.graph.files.len()
-        // Wasm eligibility lowers the entire export graph, including unchanged
-        // callers. A partial check would leave those bodies without type facts.
+        // Target availability checks lower unchanged callers too. A partial
+        // check would leave those bodies without type facts.
         partial := !same && eligible && c.action.equals("check") && c.graph.allowed.len() == 0usize &&
-            !wasm_target(c.graph.codegen_target.as_view()) && c.graph.can_recheck(c.names, c.initializers)
+            !c.graph.freestanding && !wasm_target(c.graph.codegen_target.as_view()) && c.graph.can_recheck(c.names, c.initializers)
         if !partial { c.names.clear(); c.initializers.clear() }
         if !same { self.current = false }
         self.valid = false

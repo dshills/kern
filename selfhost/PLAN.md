@@ -670,6 +670,9 @@ the tests immediately and watches for saves. Use `--check-only` to check
 without executing code, or `--build -o PATH` to update an application.
 `--once` runs one cycle. `--json` switches watch or single-cycle output
 to one JSON object per cycle. Interrupt or terminate a watcher to stop it.
+For [freestanding images](#freestanding-images) and
+[Wasm libraries](#webassembly-libraries), select the environment or
+target in `kern.mod` and use `--check-only` or send `check` over `--stdio`.
 
 ```sh
 compiler="$PWD/dist/bootstrap/kern-self"
@@ -836,10 +839,10 @@ alone. A missing file or syntax error prevents all writes. A disk error
 can leave earlier files updated. With `--human`, successful writes are
 silent. JSON still includes the formatted text of every requested entry.
 
-The Go CLI still provides the full request API, broader
-interpreter coverage and other targets. The Kern driver
-reports related locations for budget violations. Diagnostic wording can
-differ from Go.
+The Go CLI provides the full request API and a persistent module cache
+for `check`. For repeated checks with the Kern driver, use `dev --stdio`.
+The Kern driver reports related locations for budget violations.
+Diagnostic wording can differ from Go.
 
 ## Reading the resolver output
 
@@ -1594,7 +1597,11 @@ halt records go to standard output. Use QEMU to test actual image startup.
 `check`, `build` and `run --engine=interp` accept `--env=freestanding` or `"env":"freestanding"`
 in `kern.mod`. The default is `aarch64-unknown-none-elf` on QEMU virt.
 Use `--target=x86_64-unknown-none-elf` for q35. Native `run`, `test`
-and `dev` execution still require hosted programs.
+and `dev` execution still require hosted programs. When `kern.mod` selects
+freestanding, `dev --check-only` and the `check` request over `dev --stdio`
+check production code for hosted calls. Unchanged sources can reuse a
+successful check. Edits trigger a fresh availability check across the
+program, including unchanged callers.
 
 `build` accepts `--board=FILE`, `--startup=FILE`, `--linker-script=FILE`,
 `--heap-bytes=N` and `--stack-bytes=N`. Manifest names are `board`,

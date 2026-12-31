@@ -22,6 +22,11 @@ func image_input(cfg: view[Driver], path: view[]u8) -> bool {
     return len(path) == 0usize || (regular(path) && !output_conflict(cfg, path))
 }
 
+func image_target(target: edit[str.String]) -> bool {
+    if target.len() == 0usize { target.push_str("aarch64-unknown-none-elf") }
+    return target.equals("aarch64-unknown-none-elf") || target.equals("x86_64-unknown-none-elf")
+}
+
 func configure_image(cfg: edit[Driver], defaults: edit[ImageOptions]) -> bool {
     if !cfg.image.selected { cfg.image.enabled = defaults.enabled }
     if !cfg.image.enabled {
@@ -29,8 +34,7 @@ func configure_image(cfg: edit[Driver], defaults: edit[ImageOptions]) -> bool {
             cfg.image.startup.len() == 0usize && cfg.image.linker.len() == 0usize
     }
     if cfg.emit == EMIT_TESTS || cfg.companions.len() != 0usize || cfg.cache.len() != 0usize || cfg.backtrace || cfg.hooks { return false }
-    if cfg.target.len() == 0usize { cfg.target = str.String.from("aarch64-unknown-none-elf") }
-    if !cfg.target.equals("aarch64-unknown-none-elf") && !cfg.target.equals("x86_64-unknown-none-elf") { return false }
+    if !image_target(cfg.target) { return false }
     if cfg.check || cfg.emit == INTERPRET { return true }
     if cfg.image.heap == 0u64 { cfg.image.heap = defaults.heap }
     if cfg.image.board.len() == 0usize { cfg.image.board = replace(defaults.board, str.String.new()) }

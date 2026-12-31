@@ -60,7 +60,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str(" [--once] [--check-only | --build -o PATH] [FILE...]\n")
         message.push_str("       kern dev --stdio [-o PATH] [FILE...]\n\n")
         message.push_str("Watch and test after edits. Use --once for one cycle or --json for structured output.\n")
-        message.push_str("For a Wasm target in kern.mod, use --check-only or send check over --stdio.\n")
+        message.push_str("For Wasm or freestanding projects, use --check-only or send check over --stdio.\n")
         message.push_str("In a persistent test session, --affected selects tests after edits. Add --explain to see why.\n")
         message.push_str("Use --engine=interp to run tests without Clang. --clock-ns=N starts each trial at N nanoseconds.\n")
         message.push_str("Use --fuzz to guide property trials with coverage. Add --capture to save failures.\n")
