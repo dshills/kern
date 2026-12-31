@@ -121,7 +121,8 @@ func checked(o: edit[str.String], file: usize, i: usize, s: Step) {
 }
 
 impl Function {
-    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, narrow: bool, sites: view[CallSites], limits: view[InlineLimits]) {
+    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, options: HostedCode, sites: view[CallSites], limits: view[InlineLimits]) {
+        narrow := options.Narrow
         op := s.op
         // Empty records and unit have a value but no bytes to transfer.
         // A zero-width LLVM access can still trigger instrumentation at
@@ -229,7 +230,7 @@ impl Function {
         if op == HostCall { self.host_call(o, id, i, s); return }
         if op == CountBits { bit_count(o, i, s, self.code.as_view()[s.x].ty); return }
         if op == Optional || op == Wrapping || op == Saturating { self.arithmetic_form(o, i, s); return }
-        if op == VecRemovePrefix || op == VecPop || (op >= VecNew && op <= VecResize) { self.vector_op(o, i, s, layouts, unaligned, narrow); return }
+        if op == VecRemovePrefix || op == VecPop || (op >= VecNew && op <= VecResize) { self.vector_op(o, i, s, layouts, unaligned, options); return }
         if op >= BitAnd && op <= Truncate { self.integer(o, i, s); return }
         if op >= Variant && op <= Unpack { self.tagged_op(o, i, s, layouts, unaligned); return }
         if op >= Construct && op <= Exchange { self.memory(o, i, s, layouts, unaligned); return }
@@ -548,10 +549,10 @@ impl Function {
                 ref(info.nodes, " = distinct !{!", loop)
                 info.nodes.push_str(", !{!\"llvm.loop.unroll.count\", i32 4}}\n")
             } else if scope == 0usize || step.op == Label {
-                self.instruction(o, id, i, step, layouts, unaligned, proven, options.Narrow, sites, limits)
+                self.instruction(o, id, i, step, layouts, unaligned, proven, options, sites, limits)
             } else {
                 fragment.clear()
-                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options.Narrow, sites, limits)
+                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options, sites, limits)
                 file := source_file(self.File, step)
                 block := scope
                 if file != self.File {

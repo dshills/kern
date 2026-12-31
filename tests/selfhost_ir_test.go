@@ -404,6 +404,23 @@ __attribute__((constructor)) static void arm(void) { kern_test_fail_next_alloc()
 			start := strings.Index(src, expr)
 			want := fmt.Sprintf(`{"trap":{"kind":"oom","file":%q,"span":{"start":%d,"end":%d}}}`, path, start, start+len(expr))
 			nativeCompare(t, exe, nil, nil, nil, []byte(want), 134)
+
+			// Inlining the reserve call on a loop back edge must preserve
+			// the user's push location on allocation failure.
+			const push = "v.push(i)"
+			const vec = "module demo\nfunc main() { v := Vec[u64].new(); for i in 0u64..42u64 { " + push + " } }\n"
+			write(t, path, vec)
+			ir := emit(t, dir, "emit-llvm", "", "--release", path)
+			if !regexp.MustCompile(`call ptr @vec\.reserve\(.*\) alwaysinline`).MatchString(ir) {
+				t.Fatal("release loop push did not request inlining")
+			}
+			write(t, ll, ir)
+			if log, err := exec.Command("clang", "-Wno-override-module", "-DKERN_TEST_HOOKS", "-O2", ll, hook, "../runtime/hosted/src/kern_rt.c", "-lpthread", "-lm", "-o", exe).CombinedOutput(); err != nil {
+				t.Fatalf("build vector with allocation hook: %v: %s", err, log)
+			}
+			start = strings.Index(vec, push)
+			want = fmt.Sprintf(`{"trap":{"kind":"oom","file":%q,"span":{"start":%d,"end":%d}}}`, path, start, start+len(push))
+			nativeCompare(t, exe, nil, nil, nil, []byte(want), 134)
 		})
 		t.Run("runtime", func(t *testing.T) {
 			hooks := filepath.Join(t.TempDir(), "runtime_hooks.o")

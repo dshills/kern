@@ -131,7 +131,8 @@ func clear_vector(o: edit[str.String], ty: usize, elem: usize, owned: bool, unal
 }
 
 impl Function {
-    func vector_op(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, narrow: bool) {
+    func vector_op(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, options: HostedCode) {
+        narrow := options.Narrow
         op := s.op
         if op == VecNew {
             result_name(o, i)
@@ -265,7 +266,15 @@ impl Function {
         }
         size_align(o, elem)
         site_values(o, self.trap_file(s), s.at)
-        o.push_str(")\n")
+        o.push(41u8)
+        // A push immediately before a back edge runs on every trip through
+        // that latch. Expose the capacity check to LLVM in this hot path.
+        // Leave conditional pushes and one-off reservations to its inliner.
+        if op == VecPush && options.Optimized && !options.Wasm && i + 1usize < self.code.len() {
+            next := self.code.as_view()[i + 1usize]
+            if next.op == Jump && self.labels.as_view()[next.x] < i { o.push_str(" alwaysinline") }
+        }
+        o.push(10u8)
         if op == VecReserve { return }
         // Zero-sized elements have no payload. Preserve reservation,
         // overflow checks and the length used by pop and destruction.

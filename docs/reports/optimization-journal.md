@@ -121,3 +121,64 @@ with zero live allocations). Clean release trial medians overlapped
 at 989–994 ms, so the change is confined to persistent debug workers.
 Separating library units at 32 partitions (29.20 ms repair) and adding
 mem2reg after globaldce (26.02 ms) did not improve the result.
+
+### Scheduling and instruction selection trials
+
+On Linux, reassignment by exact body size caused a small edit to invalidate
+16 of 32 units (51.19 ms repair). Rounding body sizes to powers of two
+reduced invalidation to five units but still cost 30.28 ms. Striping
+bodies by source file measured 36.66 ms. Explicit FastISel settings
+measured 25.41–25.53 ms and GlobalISel fell back to Clang on all four
+changed objects. None was retained.
+
+### Vector growth in release code
+
+The harness previously always built its Go driver. Commit `5e5851d`
+adds an explicit compiler path and records its version and digest.
+Initial baseline runs used a scratch harness selecting the self-hosted
+compiler. Linux has Clang 18, while the repository lock specifies 23.
+
+On x86-64, an ordinary vector append called the whole reservation routine
+even when there was space. Forcing all capacity checks inline helped the
+vector loop but slowed the ring buffer from about 990 to 708 Mops/s.
+Its latency sampler pushes infrequently. Splitting out a cold helper
+or adding branch weights failed to recover the loss. Instead request
+inlining only for a push immediately preceding an unconditional loop
+back edge in optimized native code. The same capacity, overflow and
+allocation checks execute. The regression test forces allocation failure
+and checks the exact trap kind, path and source span.
+
+Six rotated Linux rounds per workload, using the unmodified benchmark
+sources and checking operation counts and checksums in each round.
+The figures are median release throughput in millions of operations per
+second. The C column uses the harness's Clang build.
+
+| Workload | Before | Loop call site | C |
+| --- | ---: | ---: | ---: |
+| arena_ast | 103.87 | 107.11 | 80.22 |
+| btree | 8.47 | 8.42 | 8.92 |
+| buffer_pool | 31.72 | 31.72 | 45.34 |
+| hash_table | 16.45 | 16.37 | 22.02 |
+| intrusive_run_queue | 70.22 | 70.15 | 70.59 |
+| lock_free_queue | 976.82 | 956.17 | 771.49 |
+| lock_protected_map | 82.04 | 82.36 | 24.89 |
+| packet_parser | 41.51 | 42.48 | 76.35 |
+| page_frame_allocator | 169.73 | 169.85 | 166.22 |
+| ring_buffer | 990.55 | 989.98 | 685.03 |
+| thread_pool | 62.92 | 63.32 | 20.92 |
+| vector | 465.09 | 1663.67 | 683.48 |
+| wal | 5.40 | 5.40 | 5.61 |
+
+The geometric mean of these median throughput ratios is 1.235 relative
+to C. Concurrency dominates the aggregate. Packet parsing, buffer pools
+and hash tables remain well behind. The lock-free queue was 2.1% lower
+in this run. The vector programs use different sampling loops in C and
+Kern, so the before/after Kern comparison is the strongest evidence for
+the compiler change. This is a local measurement, not a cross-host claim.
+
+Linux and M4 Pro release ksort and kzip passed the spill, byte-order,
+gzip round-trip, member boundary and corruption checks. Focused native
+vector and forced allocation failure tests passed on both. The old
+compiler emitted different LLVM as expected. Bootstrapping again with
+the updated compiler produced identical LLVM at all three stages,
+matching stage 2/3 binaries and 158 passing tests with no live allocations.
