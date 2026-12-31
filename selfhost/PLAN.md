@@ -387,8 +387,8 @@ has one owning definition.
 The [object workers](resolve/object_cache.kern) run up to 16 LLVM jobs,
 limited by available CPUs and the number of units. A separate worker
 can compile the C runtime. Kern waits for every worker, then links in
-unit order. Uncached builds keep all objects in the build's temporary
-directory. The number of units can affect memory use, inlining and
+unit order. Without `--cache`, application objects stay in the build's
+temporary directory. The number of units can affect memory use, inlining and
 binary layout. See the [measurements](../docs/reports/selfhost-compile.md#parallel-code-generation).
 
 Set `KERN_CODEGEN_JOBS` to a positive integer to lower the LLVM worker
@@ -401,12 +401,26 @@ images or WebAssembly.
 
 ### Reusing objects across builds
 
+Ordinary hosted `build`, native `run` and native `test` automatically
+reuse C support objects across invocations and projects. This includes
+the test runner when needed. Kern still compiles the application and
+links a fresh executable. See the [cold and warm measurements](../docs/reports/selfhost-compile.md#automatic-runtime-reuse).
+
+The compiler uses a private `kern-runtime-v1` directory under an
+absolute `XDG_CACHE_HOME` on either platform. With that variable unset
+or empty, the base is `$HOME/.cache` on Linux or `$HOME/Library/Caches`
+on macOS. A relative cache location, missing home directory setting,
+world-writable base or unusable directory disables automatic storage.
+Use a trusted location. You can delete `kern-runtime-v1` to start cold.
+Explicit `--cache=DIR` uses `DIR` for both kinds of objects instead.
+Debugger builds, LLVM snapshots and builds with C companions bypass
+object storage. The `dev` protocol retains its own in-memory objects.
+
 `build --cache=DIR` rechecks the project, validates and optimizes its IR,
 then emits [one to eight LLVM units](ir/units.kern). This works in debug
 and release, including `build --tests`. The cache keeps its stable
 function-ID partitioning across worker counts. Lowering the worker
 limit serializes more jobs without changing the cache layout.
-Explicit LLVM dumps and extra C sources bypass the cache.
 
 The [native cache](resolve/object_cache.kern) keys each object by the
 emitted bytes, optimization and hook flags, Clang's reported compilation
@@ -416,9 +430,9 @@ Unrecognized jobs, unavailable cache storage and damaged entries cause
 recompilation. The linker reads a private copy of each object and builds
 a fresh executable.
 
-A scoped worker prepares the runtime and, for `--tests`, the C test
-runner while the LLVM workers build program objects. Each build runs
-Clang's preprocessor again to pick up header changes, including files
+Kern probes Clang's compilation job while preprocessing the runtime.
+On split builds this work also overlaps the LLVM jobs. Each build
+runs the preprocessor again to pick up header changes, including files
 that were absent on the previous build. A miss compiles the exact
 preprocessed bytes used to select the entry. This keeps an edit made
 after preprocessing from changing the object stored under the old key.

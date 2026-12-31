@@ -6,6 +6,53 @@ Kern compilers on identical source. Measure the Go language separately
 using the equivalent generated Go program. Keep fresh checks, debug
 builds and persistent edits separate from release builds.
 
+## Automatic runtime reuse
+
+On 31 December 2026 we compared `a91b7b4` with `e74543d` on the
+[sum example](../../examples/selfhost_ir/main.kern) and the 20,304-line
+stress program. Each invocation compiled the application from source
+and linked a new executable. Only the runtime cache state varied
+between the two new configurations.
+
+The table gives median wall time in milliseconds across six rounds.
+**Cold** starts each build with an empty runtime cache. **Warm** starts
+with the C runtime object from a previous build with the same flags.
+The last column compares warm builds with the previous compiler.
+
+| Host | Program | Mode | Before | Cold | Warm | Warm change |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| [Linux Ryzen 7 9800X3D](dev/linux-runtime-reuse.csv) | Sum | Debug | 91.8 | 102.3 | 42.4 | −53.8% |
+| Clang 18.1.3 | Sum | Release | 548.8 | 560.5 | 46.1 | −91.6% |
+| | Stress | Debug | 184.2 | 185.1 | 166.1 | −9.8% |
+| | Stress | Release | 938.3 | 911.3 | 864.1 | −7.9% |
+| [macOS M4 Pro](dev/m4pro-runtime-reuse.csv) | Sum | Debug | 211.8 | 250.7 | 173.1 | −18.3% |
+| Clang 23.1.8 | Sum | Release | 432.8 | 495.2 | 173.7 | −59.9% |
+| | Stress | Debug | 232.9 | 267.6 | 213.2 | −8.4% |
+| | Stress | Release | 833.9 | 876.1 | 850.9 | +2.0% |
+
+The small example benefits most because Clang previously spent much
+of the build compiling the runtime. A cold build pays for validation
+and storage. On the larger program, runtime compilation already overlaps
+LLVM work. The warm Mac release build won only two of six rounds.
+The other seven warm configurations won all six rounds each. Compare
+within a series because host load changed between experiments.
+
+The [driver](../../bench/dev/runtime_reuse.py) runs all six orderings
+of the three configurations. It primes the warm cache separately,
+checks each program's output outside the timer and verifies that only
+the runtime has a cached object. The [regressions](../../tests/selfhost_cache_test.go)
+count Clang compilations and exercise header edits, toolchain changes,
+damaged entries and sharing across projects.
+
+To reproduce, set `BEFORE` and `AFTER` to the absolute paths of the two
+self-hosted compilers and generate the stress input as [below](#reproduce).
+
+```sh
+KERN_ROOT="$PWD" python3 bench/dev/runtime_reuse.py \
+  "$work/generated/kern/stress.kern" --reference "$BEFORE" \
+  --selfhost "$AFTER" > "$work/runtime-reuse.csv"
+```
+
 ## Parallel code generation
 
 On 31 December 2026 we compared the self-hosted compiler at `fe58a20`
@@ -150,10 +197,9 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Measure the remaining C runtime cost.** Large native builds can
-   now compile the runtime alongside program objects. Compare cold and
-   warm runtime objects separately, keeping the program objects cold.
-   Reuse the validation checks from the [explicit cache](../../selfhost/resolve/object_cache.kern).
+1. **Time the slowest LLVM units.** Compare the time spent emitting
+   repeated declarations, compiling each unit and linking. Check whether
+   a few large functions keep the other workers waiting on release builds.
 2. **Measure the remaining cost on real projects.** Repeat on the compiler
    itself, a small CLI and a vector-heavy application. Include a one-body
    edit with `kern dev` open. Check generated code, trap locations, bounds

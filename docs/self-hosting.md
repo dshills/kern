@@ -199,7 +199,13 @@ Set `KERN_CODEGEN_JOBS=4` to cap LLVM jobs at four, or use
 See [parallel native builds](../selfhost/PLAN.md#parallel-native-builds)
 for the limits and exceptions.
 
-For repeated builds across separate compiler invocations, add
+Ordinary native builds automatically reuse the compiled C runtime
+across projects. Kern preprocesses the runtime again before reuse so
+header edits take effect. Set `KERN_NO_RUNTIME_CACHE=1` to compile it
+directly. See [runtime storage and validation](../selfhost/PLAN.md#reusing-objects-across-builds)
+for the cache location and exceptions.
+
+To reuse application objects across compiler invocations too, add
 [`--cache=DIR`](../selfhost/PLAN.md#reusing-objects-across-builds).
 Use a private directory you trust. For example, run this command twice.
 
@@ -208,10 +214,8 @@ Use a private directory you trust. For example, run this command twice.
 ```
 
 Both builds check the source and link the executable. The second can skip
-compiling unchanged LLVM units and the C runtime. Kern preprocesses the
-runtime on every build so edits to included headers take effect. Set
-`KERN_NO_RUNTIME_CACHE=1` to disable only the C cache. For continuous
-edits, `kern dev` also keeps the working executable in memory.
+compiling unchanged LLVM units and the C runtime. For continuous edits,
+`kern dev` also keeps the working executable in memory.
 
 **Build for another machine.** Use `--target` to override the `target` in
 `kern.mod`. For example, with a Clang toolchain set up for Linux ARM64,
