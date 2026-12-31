@@ -45,8 +45,8 @@ func rgb(r: u8, g: u8, b: u8) -> Rgba8 {
 
 // pack_rgba packs c into a 32-bit word in `0xRRGGBBAA` channel order:
 // red in bits 31..24, green in bits 23..16, blue in bits 15..8, and alpha
-// in bits 7..0. For example, `rgba(0x12, 0x34, 0x56, 0x78)` packs to
-// `0x12345678u32`.
+// in bits 7..0. For example, `color.rgba(18u8, 52u8, 86u8, 120u8)` packs to
+// `305419896u32` (hexadecimal 12345678).
 func pack_rgba(c: Rgba8) -> u32 {
     return (u32(c.r) << 24u32) | (u32(c.g) << 16u32) | (u32(c.b) << 8u32) | u32(c.a)
 }
