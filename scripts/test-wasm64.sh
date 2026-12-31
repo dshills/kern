@@ -37,7 +37,7 @@ if (( !selfhost )); then
     for name in TestResolve TestLibrary TestInspect TestWasmExports TestWasmCheckedExecution TestWasmCLIBuildAndAssembly TestFixtures/negative/wasm_unavailable TestSelfhostWasmSourceCommands; do
         grep -Fq -- "--- PASS: $name" "$tmp/tests.log" || { echo "Missing $name" >&2; exit 1; }
     done
-    for suite in TestWasmPPM TestWasmWAV TestWasmCSV TestWasmStdScalars TestSelfhostWasmUTF8 TestSelfhostWasmLibrary; do
+    for suite in TestWasmUnitsDuration TestWasmPPM TestWasmWAV TestWasmCSV TestWasmStdScalars TestSelfhostWasmUTF8 TestSelfhostWasmLibrary; do
         for arch in wasm32 wasm64; do
             grep -Fq -- "--- PASS: $suite/$arch (" "$tmp/tests.log" || { echo "Missing $suite/$arch" >&2; exit 1; }
         done
