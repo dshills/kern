@@ -1,0 +1,213 @@
+//! phase: 6
+//! expect: output log_typed
+//! test-hooks: true
+// std/log's typed fields: i64, u64 and bool as unquoted JSON values, at
+// their extremes, in order among text fields and with escaped keys; filtered
+// and failed records; storage one byte too small at every length; and no
+// allocation. Integers are also read back with std/json.
+// log_records.kern covers the rest of std/log.
+module t
+import "std/io"
+import "std/json"
+import "std/log"
+import "std/str"
+
+func say(s: view[]u8) { print_str(s); println() }
+func must(what: view[]u8, ok: bool) {
+    if !ok { print_str("  BROKEN "); say(what) }
+}
+
+// Sink is a Writer over storage reserved up front, so that it does not
+// allocate.
+struct Sink nocopy { got: Vec[u8]; writes: u64 }
+func sink() -> Sink { return Sink { got: Vec[u8].with_capacity(1024usize), writes: 0u64 } }
+impl io.Writer for Sink {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        self.writes = self.writes + 1u64
+        self.got.extend(data)
+        return Ok(len(data))
+    }
+    func flush(edit self) -> Result[(), io.IoErr] { return Ok(()) }
+}
+
+func logger(room: usize, min: log.Level) -> log.Logger {
+    return log.Logger.new(Vec[u8].with_capacity(room), min)
+}
+
+// show prints an outcome and what was written for it, and forgets the text.
+func show(r: Result[bool, log.LogErr], dst: edit[Sink]) {
+    match r {
+        Ok(written) => { if written { print_str("written ") } else { print_str("filtered ") } }
+        Err(e) => match e {
+            NoSpace => print_str("NoSpace ")
+            InvalidUtf8 => print_str("InvalidUtf8 ")
+            Write(cause) => print_str("Write ")
+        }
+    }
+    print_u64(dst.writes)
+    print_str(" [")
+    print_str(dst.got.as_view())
+    say("]")
+    dst.got.clear()
+    dst.writes = 0u64
+}
+
+// value_of is the text of the only field, whose key is k, in line.
+func value_of(line: view[]u8) -> view[]u8 {
+    start := len("{\"level\":\"info\",\"msg\":\"n\",\"fields\":{\"k\":")
+    return line[start:len(line) - 3usize]
+}
+
+func signed(v: i64) {
+    lg := logger(128usize, log.Level.Info)
+    dst := sink()
+    lg.begin(log.Level.Info, "n")
+    lg.field_i64("k", v)
+    r := lg.emit(dst)
+    match json.parse(value_of(dst.got.as_view())) {
+        Ok(back) => match json.as_i64(back) {
+            Some(n) => must("i64 reads back", n == v)
+            None => must("an i64", false)
+        }
+        Err(e) => must("valid JSON", false)
+    }
+    show(r, dst)
+}
+
+func unsigned(v: u64) {
+    lg := logger(128usize, log.Level.Info)
+    dst := sink()
+    lg.begin(log.Level.Info, "n")
+    lg.field_u64("k", v)
+    r := lg.emit(dst)
+    match json.parse(value_of(dst.got.as_view())) {
+        Ok(back) => match json.as_u64(back) {
+            Some(n) => must("u64 reads back", n == v)
+            None => must("a u64", false)
+        }
+        Err(e) => must("valid JSON", false)
+    }
+    show(r, dst)
+}
+
+// extremes begins a record and adds the longest values of each type.
+func extremes(lg: edit[log.Logger], l: log.Level) {
+    lg.begin(l, "extremes")
+    lg.field_i64("min", -9223372036854775808i64)
+    lg.field_i64("max", 9223372036854775807i64)
+    lg.field_u64("umax", 18446744073709551615u64)
+    lg.field_bool("t", true)
+    lg.field_bool("f", false)
+}
+
+// spaces emits one record with every capacity below its length, which must
+// write nothing, and with exactly its length.
+func spaces() {
+    whole := sink()
+    big := logger(512usize, log.Level.Info)
+    extremes(big, log.Level.Error)
+    r := big.emit(whole)
+    n := whole.got.len()
+    for room in 0usize..n + 1usize {
+        storage := Vec[u8].with_capacity(room)
+        must("exact storage", storage.capacity() == room)
+        lg := log.Logger.new(storage, log.Level.Info)
+        dst := sink()
+        extremes(lg, log.Level.Error)
+        match lg.emit(dst) {
+            Ok(written) => must("fits only whole", written && room == n && str.equal(dst.got.as_view(), whole.got.as_view()))
+            Err(e) => match e {
+                NoSpace => must("nothing written", room < n && dst.writes == 0u64)
+                _ => must("NoSpace", false)
+            }
+        }
+    }
+    show(r, whole)
+}
+
+func main() {
+    say("i64")
+    signed(-9223372036854775808i64)
+    signed(-9223372036854775807i64)
+    signed(-10i64)
+    signed(-1i64)
+    signed(0i64)
+    signed(9i64)
+    signed(9223372036854775807i64)
+
+    say("u64")
+    unsigned(0u64)
+    unsigned(10u64)
+    unsigned(9223372036854775808u64)
+    unsigned(18446744073709551615u64)
+
+    say("order")
+    lg := logger(256usize, log.Level.Info)
+    dst := sink()
+    lg.begin(log.Level.Warn, "mixed")
+    lg.field_bool("ok", false)
+    lg.field("path", "/a\n")
+    lg.field_i64("delta", -5i64)
+    lg.field_u64("ms", 912u64)
+    lg.field("ms", "912")
+    lg.field_bool("ok", true)
+    show(lg.emit(dst), dst)
+    lg.begin(log.Level.Info, "keys")
+    lg.field_i64("a\"b", 1i64)
+    lg.field_u64("c\n", 2u64)
+    lg.field_bool("\xe2\x80\xa8é", true)
+    lg.field_bool("", false)
+    show(lg.emit(dst), dst)
+
+    say("filtered")
+    lg.begin(log.Level.Debug, "not checked")
+    lg.field_i64("\xff", 1i64)
+    lg.field_u64("\xff", 1u64)
+    lg.field_bool("\xff", true)
+    show(lg.emit(dst), dst)
+
+    // The first failure is the one reported, whichever field meets it, and
+    // the next record starts afresh.
+    say("failed")
+    lg.begin(log.Level.Info, "bad key")
+    lg.field_i64("\xff", 1i64)
+    lg.field_u64("k", 1u64)
+    show(lg.emit(dst), dst)
+    lg.begin(log.Level.Info, "bad key")
+    lg.field_u64("\xff", 1u64)
+    show(lg.emit(dst), dst)
+    lg.begin(log.Level.Info, "bad key")
+    lg.field_bool("\xff", true)
+    show(lg.emit(dst), dst)
+    small := logger(48usize, log.Level.Info)
+    small.begin(log.Level.Info, "full")
+    small.field_i64("k", -9223372036854775808i64)
+    small.field_bool("\xff", true)
+    show(small.emit(dst), dst)
+    small.begin(log.Level.Info, "ok")
+    small.field_u64("k", 7u64)
+    show(small.emit(dst), dst)
+
+    say("storage")
+    spaces()
+
+    // The hook fails the next allocation: it must still be waiting when the
+    // records are done.
+    say("allocation")
+    second := sink()
+    third := sink()
+    testing.fail_next_alloc()
+    extremes(lg, log.Level.Error)
+    first := lg.emit(dst)
+    extremes(small, log.Level.Error)
+    full := small.emit(second)
+    extremes(lg, log.Level.Debug)
+    quiet := lg.emit(third)
+    match Vec[u8].try_with_capacity(8usize) {
+        Ok(v) => must("a record allocated", false)
+        Err(e) => say("none")
+    }
+    show(first, dst)
+    show(full, second)
+    show(quiet, third)
+}

@@ -1,9 +1,9 @@
 // std/log: structured log records as lines of JSON. Imported with
-// `import "std/log"`. A record has a severity, a message and text fields
-// in the order they were added, and is written to any io.Writer as one
-// line:
+// `import "std/log"`. A record has a severity, a message and fields of
+// text, integers and booleans in the order they were added, and is written
+// to any io.Writer as one line:
 //
-//     {"level":"warn","msg":"slow request","fields":{"path":"/a","ms":"912"}}
+//     {"level":"warn","msg":"slow request","fields":{"path":"/a","ms":912}}
 //
 // A Logger builds a record in storage its caller made, and the writer is
 // passed to emit:
@@ -12,17 +12,21 @@
 //     dst := io.stderr()
 //     lg.begin(log.Level.Warn, "slow request")
 //     lg.field("path", path)
-//     lg.field("ms", "912")
+//     lg.field_u64("ms", ms)
 //     written := lg.emit(dst)?
 //
 // Rules:
-//   - begin, field and emit never allocate: the storage's capacity is the
-//     longest line there can be, its line feed included. No byte of a
-//     record reaches the writer until the whole line has been built, so a
-//     record that does not fit, or is not UTF-8, writes nothing.
+//   - begin, the field functions and emit never allocate: the storage's
+//     capacity is the longest line there can be, its line feed included. No
+//     byte of a record reaches the writer until the whole line has been
+//     built, so a record that does not fit, or is not UTF-8, writes nothing.
 //   - A field that fails is remembered, and emit returns the first failure.
 //     Only emit has a result to check.
-//   - Messages, keys and values must be well-formed UTF-8. Nothing is
+//   - field_i64, field_u64 and field_bool write JSON numbers and booleans,
+//     unquoted. Every digit is written, but a reader that keeps numbers as
+//     f64, as JavaScript does, rounds integers beyond 2^53: pass such an
+//     identifier to field as text.
+//   - Messages, keys and text values must be well-formed UTF-8. Nothing is
 //     replaced: other bytes make the record fail with InvalidUtf8.
 //   - `"`, `\`, every control character (U+0000 to U+001F and U+007F to
 //     U+009F) and the separators U+2028 and U+2029 are escaped, so text
@@ -36,6 +40,7 @@
 //     adds it as a field.
 module log
 
+import "std/fmt"
 import "std/io"
 import "std/str"
 
@@ -112,20 +117,38 @@ impl Logger {
         self.put_string(msg)
     }
 
-    // field adds a key and its text to the record. It traps when no record
-    // was begun.
+    // field adds a key and its text to the record. Like every field
+    // function, it traps when no record was begun.
     func field(edit self, key: view[]u8, value: view[]u8) {
-        match self.state {
-            Idle => { expect_msg(false, "log: field without begin"); trap() }
-            Filtered => return
-            Building => {}
-            Failed(e) => return
+        if self.start_field(key) { self.put_string(value) }
+    }
+
+    // field_i64 adds a key and a signed integer, as a JSON number.
+    func field_i64(edit self, key: view[]u8, value: i64) {
+        if !self.start_field(key) { return }
+        var text: [20]u8 = zero()  // the minimum i64 has a sign and 19 digits
+        w := fmt.Writer.new()
+        match w.int(text, value, fmt.none()) {
+            Ok(u) => self.put(text[0usize:w.written()])
+            Err(e) => trap()  // no i64 is longer than text
         }
-        if self.fields == 0usize { self.put(",\"fields\":{") } else { self.put(",") }
-        self.fields = self.fields + 1usize
-        self.put_string(key)
-        self.put(":")
-        self.put_string(value)
+    }
+
+    // field_u64 adds a key and an unsigned integer, as a JSON number.
+    func field_u64(edit self, key: view[]u8, value: u64) {
+        if !self.start_field(key) { return }
+        var text: [20]u8 = zero()  // the maximum u64 has 20 digits
+        w := fmt.Writer.new()
+        match w.uint(text, value, fmt.none()) {
+            Ok(u) => self.put(text[0usize:w.written()])
+            Err(e) => trap()  // no u64 is longer than text
+        }
+    }
+
+    // field_bool adds a key and true or false.
+    func field_bool(edit self, key: view[]u8, value: bool) {
+        if !self.start_field(key) { return }
+        if value { self.put("true") } else { self.put("false") }
     }
 
     // emit ends the record and writes its line to w, returning whether it
@@ -147,6 +170,23 @@ impl Logger {
             Ok(u) => return Ok(true)
             Err(e) => return Err(Write(e))
         }
+    }
+
+    // start_field appends all of a field but its value, and reports whether
+    // the record wants one: a filtered or failed record does not. It traps
+    // when no record was begun.
+    func start_field(edit self, key: view[]u8) -> bool {
+        match self.state {
+            Idle => { expect_msg(false, "log: field without begin"); trap() }
+            Filtered => return false
+            Building => {}
+            Failed(e) => return false
+        }
+        if self.fields == 0usize { self.put(",\"fields\":{") } else { self.put(",") }
+        self.fields = self.fields + 1usize
+        self.put_string(key)
+        self.put(":")
+        return true
     }
 
     // put appends s to a record being built, or fails the record when s

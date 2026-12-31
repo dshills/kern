@@ -1,6 +1,9 @@
 -- escapes
 written, calls 1 [{"level":"info","msg":"say \"hi\" C:\\ /\b\t\n\f\r\u0000\u001b\u007f","fields":{"é\n":"\u0085 \u2028\u2029 漢","":""}}
 ]
+-- typed
+written, calls 1 [{"level":"info","msg":"limits","fields":{"min":-9223372036854775808,"max":18446744073709551615,"ok":true}}
+]
 -- short writes
 written, calls 8 [{"level":"warn","msg":"in pieces","fields":{"k":"v"}}
 ]

@@ -65,6 +65,14 @@ func main() {
     lg.field("", "")
     emit(lg, whole)
 
+    println_str("-- typed")
+    typed := mem(1024usize, 1024usize, false)
+    lg.begin(log.Level.Info, "limits")
+    lg.field_i64("min", -9223372036854775807i64 - 1i64)
+    lg.field_u64("max", 18446744073709551615u64)
+    lg.field_bool("ok", true)
+    emit(lg, typed)
+
     println_str("-- short writes")
     short := mem(7usize, 1024usize, false)
     lg.begin(log.Level.Warn, "in pieces")

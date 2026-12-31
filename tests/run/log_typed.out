@@ -1,0 +1,47 @@
+i64
+written 1 [{"level":"info","msg":"n","fields":{"k":-9223372036854775808}}
+]
+written 1 [{"level":"info","msg":"n","fields":{"k":-9223372036854775807}}
+]
+written 1 [{"level":"info","msg":"n","fields":{"k":-10}}
+]
+written 1 [{"level":"info","msg":"n","fields":{"k":-1}}
+]
+written 1 [{"level":"info","msg":"n","fields":{"k":0}}
+]
+written 1 [{"level":"info","msg":"n","fields":{"k":9}}
+]
+written 1 [{"level":"info","msg":"n","fields":{"k":9223372036854775807}}
+]
+u64
+written 1 [{"level":"info","msg":"n","fields":{"k":0}}
+]
+written 1 [{"level":"info","msg":"n","fields":{"k":10}}
+]
+written 1 [{"level":"info","msg":"n","fields":{"k":9223372036854775808}}
+]
+written 1 [{"level":"info","msg":"n","fields":{"k":18446744073709551615}}
+]
+order
+written 1 [{"level":"warn","msg":"mixed","fields":{"ok":false,"path":"/a\n","delta":-5,"ms":912,"ms":"912","ok":true}}
+]
+written 1 [{"level":"info","msg":"keys","fields":{"a\"b":1,"c\n":2,"\u2028é":true,"":false}}
+]
+filtered
+filtered 0 []
+failed
+InvalidUtf8 0 []
+InvalidUtf8 0 []
+InvalidUtf8 0 []
+NoSpace 0 []
+written 1 [{"level":"info","msg":"ok","fields":{"k":7}}
+]
+storage
+written 1 [{"level":"error","msg":"extremes","fields":{"min":-9223372036854775808,"max":9223372036854775807,"umax":18446744073709551615,"t":true,"f":false}}
+]
+allocation
+none
+written 1 [{"level":"error","msg":"extremes","fields":{"min":-9223372036854775808,"max":9223372036854775807,"umax":18446744073709551615,"t":true,"f":false}}
+]
+NoSpace 0 []
+filtered 0 []

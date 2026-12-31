@@ -215,13 +215,16 @@ reads still form one terminator.
 
 `log.Logger.new(storage, minimum)` takes ownership of a byte vector and
 filters records below the selected severity. Start a record with `begin`,
-add text fields with `field` and call `emit` with an `io.Writer`. Each
-record is a single JSON line. Keep field names unique because readers
+add fields and call `emit` with an `io.Writer`. Each record is a single JSON
+line. Use `field` for text, `field_i64` and `field_u64` for JSON numbers,
+and `field_bool` for booleans. For large identifiers, prefer text if a
+reader uses double precision and could round integers above 2^53.
+Keep field names unique because readers
 can disagree on how to interpret duplicate keys.
 
 A filtered record returns `Ok(false)`. Invalid UTF-8 or insufficient
 storage fails before writing.
-The caller handles flushing and synchronization. Calling `field` or
+The caller handles flushing and synchronization. Calling any field method or
 `emit` without `begin` traps. An in-memory writer works on freestanding
 targets. Writing to a file or standard error requires a host.
 
