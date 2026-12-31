@@ -2,7 +2,9 @@
 //! expect: output
 // std/units: every unit's size and symbol, conversions on both sides of
 // overflow, the texts parse accepts and refuses, and IEC and SI sizes around
-// each unit's boundary, padded, and in a buffer one byte too small.
+// each unit's boundary, padded, and in a buffer one byte too small. Padded IEC
+// output goes back through parse, the longest size meets a buffer of exactly
+// its length, and the widest pad there is changes nothing.
 module t
 import "std/fmt"
 import "std/str"
@@ -84,6 +86,60 @@ func whole(unit: units.Unit, si: bool) -> bool {
         Ok(n) => return n == bytes
         Err(e) => return false
     }
+}
+
+// reparse writes an exact IEC size with pad and parses the bytes written.
+func reparse(bytes: u64, pad: fmt.Pad) {
+    var buf: [16]u8 = zero()
+    w := fmt.Writer.new()
+    match units.write_iec(w, buf, bytes, pad) {
+        Ok(done) => parse(buf[0usize:w.written()])
+        Err(e) => {
+            print_str("full")
+            println()
+        }
+    }
+}
+
+// longest writes 1048575 bytes, "1023.9 KiB", without a pad into buf.
+func longest(buf: edit[]u8) {
+    w := fmt.Writer.new()
+    match units.write_iec(w, buf, 1048575u64, fmt.none()) {
+        Ok(done) => print_str("ok ")
+        Err(e) => {
+            print_str("full need ")
+            print_u64(u64(e.need))
+            print_str(" ")
+        }
+    }
+    print_u64(u64(w.written()))
+    print_str(" [")
+    print_str(buf)
+    print_str("]")
+    println()
+}
+
+// refused writes after "ab" with a pad no buffer has room for, then shows the
+// position and the whole buffer.
+func refused(pad: fmt.Pad) {
+    var buf: [12]u8 = [46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8]
+    w := fmt.Writer.new()
+    match w.text(buf, "ab") {
+        Ok(done) => { }
+        Err(e) => print_str("full ")
+    }
+    match units.write_iec(w, buf, 1024u64, pad) {
+        Ok(done) => print_str("ok ")
+        Err(e) => {
+            print_str("full need width ")
+            print_bool(e.need == pad.width)
+            print_str(" ")
+        }
+    }
+    print_u64(u64(w.written()))
+    print_str(" ")
+    print_str(buf)
+    println()
 }
 
 func main() -> i32 {
@@ -194,5 +250,23 @@ func main() -> i32 {
     }
     print_str(small)
     println()
+
+    // Spaces go in front, where parse takes none; zeros are digits to it. A
+    // width that adds nothing leaves both readable.
+    exact := [0u64, 1023u64, 1024u64, 65536u64, 1072693248u64, 17293822569102704640u64]
+    for v in exact {
+        reparse(v, fmt.spaces(10usize))
+        reparse(v, fmt.zeros(10usize))
+    }
+    reparse(65536u64, fmt.spaces(6usize))
+    reparse(65536u64, fmt.zeros(6usize))
+
+    var ten: [10]u8 = [46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8]
+    longest(ten[0usize:units.max_text - 1usize])
+    longest(ten[0usize:units.max_text])
+
+    widest := wrapping_sub(0usize, 1usize)
+    refused(fmt.spaces(widest))
+    refused(fmt.zeros(widest))
     return 0i32
 }

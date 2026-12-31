@@ -79,3 +79,21 @@ EB 1000000000000000000 most 18 18000000000000000000 then none whole true
 1536 [     1.5 KiB|      1.5 kB]
 1048575 [1023.9 KiB|1.0 MB]
 full need 8 2 ab....... ok ab1.5 KiB
+[       0 B] number
+[00000000 B] 0
+[    1023 B] number
+[00001023 B] 1023
+[     1 KiB] number
+[000001 KiB] 1024
+[    64 KiB] number
+[000064 KiB] 65536
+[  1023 MiB] number
+[001023 MiB] 1072693248
+[    15 EiB] number
+[000015 EiB] 17293822569102704640
+[64 KiB] 65536
+[64 KiB] 65536
+full need 10 0 [.........]
+ok 10 [1023.9 KiB]
+full need width true 2 ab..........
+full need width true 2 ab..........
