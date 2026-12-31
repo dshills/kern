@@ -1,0 +1,43 @@
+//! phase: 6
+//! expect: output ring_commit_ok
+//! twin: ring_commit
+// The same ring as ring_commit, with each commit exactly the length of
+// back(): the 2 bytes before the end of the storage, then the 4 after it.
+module t
+import "std/ring"
+
+func num(n: usize) { print_u64(u64(n)); println() }
+
+func main() -> i32 {
+    var storage: [8]u8 = zero()
+    r := ring.Ring.new(storage)
+    match r.write(storage, "abcdef") {
+        Ok(n) => { num(n) }
+        Err(e) => { return 1i32 }
+    }
+    num(r.discard(4usize))
+    b := r.back()
+    num(b.lo)
+    num(b.hi)
+    num(r.free())
+    storage[6usize] = 103u8
+    storage[7usize] = 104u8
+    r.commit(b.hi - b.lo)
+    num(r.available())
+    c := r.back()
+    num(c.lo)
+    num(c.hi)
+    num(r.free())
+    for i in c.lo..c.hi { storage[i] = 105u8 + truncate[u8](u64(i)) }
+    r.commit(c.hi - c.lo)
+    num(r.available())
+    num(r.free())
+    var got: [8]u8 = zero()
+    match r.read(storage, got) {
+        Ok(n) => { num(n) }
+        Err(e) => { return 1i32 }
+    }
+    print_str(got)
+    println()
+    return 0i32
+}

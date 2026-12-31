@@ -1,0 +1,27 @@
+//! phase: 6
+//! expect: trap explicit
+//! twin: ring_commit_ok
+// commit takes no more than back(), even when free() is larger: here the free
+// bytes go round the end of the storage, 2 before it and 4 after. The output
+// file shows the span and the free space, and that the call does not return.
+module t
+import "std/ring"
+
+func num(n: usize) { print_u64(u64(n)); println() }
+
+func main() -> i32 {
+    var storage: [8]u8 = zero()
+    r := ring.Ring.new(storage)
+    match r.write(storage, "abcdef") {
+        Ok(n) => { num(n) }
+        Err(e) => { return 1i32 }
+    }
+    num(r.discard(4usize))
+    b := r.back()
+    num(b.lo)
+    num(b.hi)
+    num(r.free())
+    r.commit(b.hi - b.lo + 1usize)
+    num(r.available())
+    return 0i32
+}
