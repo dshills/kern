@@ -31,7 +31,7 @@ def runtime_entries(cache):
     return len(list(support.glob("*.obj")))
 
 
-def installed(writer, drivers, directory, source, expected, both_installed):
+def paired(writer, drivers, directory, source, expected, counts):
     """Time fresh release builds and verify the expected runtime cache activity."""
     writer.writerow(["pair", "reference_ns", "selfhost_ns"])
     samples = []
@@ -41,14 +41,14 @@ def installed(writer, drivers, directory, source, expected, both_installed):
             cache = directory / f"cache-{i}-{j}"
             out = directory / f"app-{i}-{j}"
             values[j] = build(drivers[j], source, "release", out, cache, expected)
-            entries = 0 if both_installed or j else 1
+            entries = counts[j]
             if runtime_entries(cache) != entries:
                 raise ValueError(f"expected {entries} runtime entries, check {drivers[j]}")
         if i:
             writer.writerow([i, *values])
             samples.append(values)
-    reference = "installed" if both_installed else "source"
-    print(f"release median ms ({reference}, installed)",
+    labels = ", ".join("source" if n else "installed" for n in counts)
+    print(f"release median ms ({labels})",
           *[round(statistics.median(v) / 1e6, 3) for v in zip(*samples)], file=sys.stderr)
 
 
@@ -87,13 +87,16 @@ def main():
                       help="compare 12 empty-cache release builds with a pre-installation compiler")
     mode.add_argument("--both-installed", action="store_true",
                       help="compare 12 empty-cache builds with two installed release runtimes")
+    mode.add_argument("--both-source", action="store_true",
+                      help="require both drivers to compile the runtime in every fresh cache")
     args = parser.parse_args()
     drivers = [args.reference.resolve(), args.selfhost.resolve(), args.selfhost.resolve()]
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    if args.installed or args.both_installed:
+    if args.installed or args.both_installed or args.both_source:
+        counts = (0, 0) if args.both_installed else (1, int(args.both_source))
         with tempfile.TemporaryDirectory() as tmp:
-            installed(writer, drivers, Path(tmp), args.stress, b"checksum=12749891652333117353",
-                      args.both_installed)
+            paired(writer, drivers, Path(tmp), args.stress, b"checksum=12749891652333117353",
+                   counts)
         return
     writer.writerow(["program", "opt", "round", "reference_ns", "cold_ns", "warm_ns"])
     for name, source, expected in [

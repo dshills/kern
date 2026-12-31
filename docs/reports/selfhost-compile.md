@@ -1,10 +1,56 @@
 # Self-hosted compile speed after RC1
 
-With an empty user cache, a freshly extracted development kit built the
-20,304-line stress program in **376 ms** on the Linux Ryzen 7 9800X3D.
-The locally rebuilt compiler took **383 ms** in the same comparison.
-The result depends on the receiving toolchain. A Debian kit on the
-same Ubuntu box took **750 ms** on first use and **372 ms** on repeat.
+With an empty user cache, a versioned test kit built the 20,304-line
+stress program in **361 ms** on the Linux Ryzen 7 9800X3D when the
+bundled runtime matched. Compiling the runtime from source took
+**543 ms**, down from **740 ms**.
+
+## Release kits and first builds from source
+
+On 31 December 2026 we compared the previous `5002781` kits with
+`e98a3b3`. Both Mac kits were built on the M4 Pro with Xcode's SDK and
+tested on the M1 Pro with its default Apple Clang 21.0.0. The previous
+kit needed an explicit SDK selection during packaging. The versioned
+kit selected Xcode automatically. Linux used Ubuntu 24.04 and Clang
+18.1.3 for both packaging and testing.
+
+| Median time, previous → new | Pairs | Linux | M1 Pro |
+| --- | ---: | ---: | ---: |
+| Build including runtime compilation | 12 | [739.50 → 542.65 ms](dev/linux-release-cold.csv) | [742.45 → 675.46 ms](dev/m1pro-release-cold.csv) |
+| Build with bundled runtime | 12 | [377.56 → 361.50 ms](dev/linux-release-hot.csv) | [652.98 → 640.09 ms](dev/m1pro-release-hot.csv) |
+| Check | 6 | [29.26 → 22.11 ms](dev/linux-release-run.csv) | [43.50 → 31.70 ms](dev/m1pro-release-run.csv) |
+| Run 512 iterations | 24 | [34.07 → 33.99 ms](dev/linux-release-run.csv) | [48.90 → 48.94 ms](dev/m1pro-release-run.csv) |
+
+The self-hosted driver now defines `KERN_RELEASE` like the Go driver.
+This removes debug-only identity tags and allocation bookkeeping from
+release programs, including the compiler itself. The separate C runtime
+job uses `-Os` to reduce expansion of repeated helpers. Application LLVM
+still uses `-O2`. We measured both changes together.
+
+On Linux we also ran [12 pairs of four runtime workloads](dev/linux-release-workloads.csv).
+Vector time changed by less than 0.1%. The buffer pool took 0.6% longer
+and the thread pool took 1.2% longer. In a [72-pair repeat](dev/linux-release-repeat.csv)
+the thread pool changed from 16.31 to 16.29 ms and the lock-protected
+map from 50.08 to 49.53 ms. Every run matched the [expected checksum](../../bench/CHECKSUMS.md).
+
+For each build pair we alternated order, used new output paths and
+empty user caches, and checked output after timing. We discarded one
+warmup pair. The bundled case wrote no runtime objects. For the source
+case we removed only `dist/bootstrap/kern-runtime-release.obj` from
+private copies of both kits and required one new runtime entry per
+build. This isolates the cost of a miss on the same toolchain.
+All 12 source pairs on each host improved. Only the bundled Linux
+builds consistently finished under 400 ms.
+
+To repeat, set `BEFORE` and `AFTER` to the two extracted `bin/kern`
+paths and [generate the workload](#reproduce). Use `--both-installed`
+for intact kits and `--both-source` for the private copies.
+
+```sh
+unset KERN_ROOT KERN_FRONT KERN_FRONT_SHA256 KERN_NO_RUNTIME_CACHE
+python3 bench/dev/runtime_reuse.py "$work/generated/kern/stress.kern" \
+  --reference "$BEFORE" --selfhost "$AFTER" --both-source
+```
 
 ## Kits on independently provisioned machines
 
@@ -752,9 +798,9 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Reduce the source fallback cost.** Profile the first runtime
-   compilation on mismatched toolchains. Keep validation intact and
-   compare the resulting programs with the current release build.
+1. **Measure remaining C compilation time.** Determine how much of
+   the source build can overlap application compilation without
+   starting external tools on invalid input.
 2. **Profile repeated helper definitions.** Measure how much Clang work
    goes to generated drop and collection helpers in each unit before
    deciding whether to specialize their emission.
