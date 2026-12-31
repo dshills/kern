@@ -50,9 +50,19 @@ func run_suite(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]]
     result := suite_in(cfg, root, entries, debug.as_view(), release.as_view(), tests)
     discard_file(debug.as_view())
     discard_file(release.as_view())
-    discard_probes(debug.as_view(), tests)
-    io.remove_dir(dir.as_view())?
+    remove_suite_dir(dir.as_view(), debug.as_view(), tests)?
     return result
+}
+
+// Most suites never spill output. Try the empty directory first so
+// ordinary runs need no per-test path allocation or failed unlink.
+func remove_suite_dir(dir: view[]u8, debug: view[]u8, tests: view[Vec[TestSpec]]) -> Result[(), io.IoErr] {
+    match io.remove_dir(dir) {
+        Ok(u) => return Ok(())
+        Err(e) => { match io.kind(e) { DirectoryNotEmpty => {}; _ => return Err(e) } }
+    }
+    discard_probes(debug, tests)
+    return io.remove_dir(dir)
 }
 
 func discard_probes(debug: view[]u8, tests: view[Vec[TestSpec]]) {

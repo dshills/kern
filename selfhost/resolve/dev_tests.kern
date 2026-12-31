@@ -146,11 +146,12 @@ impl DevSession {
         if !c.graph.interp_tests && units.len() == 0usize && !c.cached { units.push(replace(llvm, str.String.new())) }
         cfg.output = str.String.from(binary.as_view())
         result := self.execute_binary(cfg, c, tests, units, incremental, dir.as_view(), binary.as_view())
-        discard_probes(binary.as_view(), tests)
         if self.jit { discard_jit(binary.as_view()) }
-        if !c.retain_image {
+        if c.retain_image {
+            discard_probes(binary.as_view(), tests)
+        } else {
             discard_file(binary.as_view())
-            io.remove_dir(dir.as_view())?
+            remove_suite_dir(dir.as_view(), binary.as_view(), tests)?
         }
         if cfg.stdio && !cfg.capture && c.status == 1i32 {
             self.failure_root = str.String.from(c.root.as_view())

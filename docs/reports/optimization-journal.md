@@ -1376,3 +1376,36 @@ roughly 2.5 ms inside observation alone for four tests. Linux and M4
 passed the dev, guided and applicable JIT tests. Linux passed all 183
 compiler tests in each mode, all 184 debug allocation reports balanced,
 no release reports.
+
+### Process startup and empty test directories
+
+M4 Pro, four JIT tests. Parent instrumentation (136 observations after
+the first edit/rerun) gave median 176 µs in spawn, 1,630 µs to the ready
+marker and 382 µs from marker to collected status. A separate instrumented
+runner across 256 trials put about 1.50 ms between spawn return and main,
+24 µs reading the bundle and 215 µs linking. Parallel trials were paired
+by start order, so these splits are approximate.
+
+Launching by the stable helper name instead of the suite symlink lost
+17/30 four-test reruns and 22/30 at 64 tests. Compiling C support at -Os
+moved four-test reruns 3.25 → 3.14 ms but krg reruns 5.72 → 5.94 ms.
+Varying worker counts from 6 to 64 found no consistent improvement across
+krg and 64 tests. A smaller inherited environment improved timings in
+an exploratory run but changes observable process behavior. Retain the
+whole environment and the existing launcher.
+
+Instead remove empty test directories directly, falling back to known
+spill paths on DirectoryNotEmpty. Retained launch images keep their
+cleanup. Linux strace across six 64-test requests counted 384 attempted
+suite.N unlinks before and zero after. Property capture with oversized
+output exercised both successful removal and ENOTEMPTY followed by
+probe cleanup and successful retry.
+
+Alternating native Linux pairs, two warmups, normalized replies matched.
+At 64 tests reruns moved 2.356 → 2.284 ms (22/24 wins), then 2.382 → 2.299
+with order reversed (24/32). At 256 tests 6.558 → 6.335 (20/24) and
+6.560 → 6.345 (25/32). Four tests 0.837 → 0.829 and krg 1.534 → 1.525
+showed little change. No clear M4 Pro JIT win in 30 pairs, 64 tests
+19.10 → 19.23 ms, four 3.69 → 3.66 and krg 6.61 → 6.20. Both hosts passed
+test driver, dev tests, watch, capture, properties, interpreted suite,
+guided and applicable JIT test cases. The Mac startup target remains open.
