@@ -253,5 +253,129 @@ func main() -> i32 {
     }
     report("norm_and_budget", norm_bad)
 
+    // 10. Streaming on unaligned stack and heap views (offsets 1..3, lengths
+    //     covering 0..3 mod 4) against independently computed expectations.
+    pat_vec := Vec[u8].new()
+    for i in 0usize..48usize {
+        pat_vec.push(pat[i])
+    }
+    var unaligned_bad: u64 = 0u64
+    var shown_uc: u32 = 0u32
+    var shown_ua: u32 = 0u32
+    with pv := pat_vec.as_view() {
+        // Empty unaligned slices must leave arbitrary non-zero states unchanged.
+        if checksum.crc32_update(305419896u32, pat[3usize:3usize]) != 305419896u32 { unaligned_bad = unaligned_bad + 1u64 }
+        if checksum.crc32_update(4294967295u32, pv[1usize:1usize]) != 4294967295u32 { unaligned_bad = unaligned_bad + 1u64 }
+
+        u_offs := [1usize, 1usize, 2usize, 3usize]
+        u_lens := [32usize, 33usize, 34usize, 35usize]
+        u_want_c := [1160037167u32, 539347712u32, 3178151282u32, 2055123794u32]
+        u_want_a := [180293617u32, 455872621u32, 822677732u32, 1021972790u32]
+        u_full_c := [2760777384u32, 1394112350u32, 4206222254u32, 1131420170u32]
+        u_full_a := [221450244u32, 498274432u32, 1078661459u32, 1681855050u32]
+        u_steps := [3usize, 4usize, 5usize, 7usize]
+        u_cuts := [0usize, 0usize, 1usize, 5usize, 5usize, 8usize, 14usize, 16usize, 23usize, 23usize, 28usize, 32usize]
+
+        for idx in 0usize..4usize {
+            off := u_offs[idx]
+            n := u_lens[idx]
+            wc := u_want_c[idx]
+            wa := u_want_a[idx]
+            with sub := pat[off:off + n] {
+                if checksum.crc32(sub) != wc { unaligned_bad = unaligned_bad + 1u64 }
+                if checksum.adler32(sub) != wa { unaligned_bad = unaligned_bad + 1u64 }
+                for si in 0usize..4usize {
+                    unaligned_bad = unaligned_bad + check_fixed_splits(sub, u_steps[si], wc, wa)
+                }
+            }
+            // Irregular unaligned chunks with interleaved empties on heap Vec view.
+            with hsub := pv[off:off + n] {
+                var hc: u32 = checksum.crc32_init
+                var ha: u32 = checksum.adler32_init
+                for ci in 0usize..11usize {
+                    hc = checksum.crc32_update(hc, hsub[u_cuts[ci]:u_cuts[ci + 1usize]])
+                    ha = checksum.adler32_update(ha, hsub[u_cuts[ci]:u_cuts[ci + 1usize]])
+                }
+                hc = checksum.crc32_update(hc, hsub[32usize:n])
+                ha = checksum.adler32_update(ha, hsub[32usize:n])
+                if hc != wc { unaligned_bad = unaligned_bad + 1u64 }
+                if ha != wa { unaligned_bad = unaligned_bad + 1u64 }
+                if idx == 3usize {
+                    shown_uc = hc
+                    shown_ua = ha
+                }
+            }
+            // Non-initial seed: prefix pat[0:off] then unaligned streamed chunks.
+            var pc: u32 = checksum.crc32_update(checksum.crc32_init, pat[0usize:off])
+            var pa: u32 = checksum.adler32_update(checksum.adler32_init, pat[0usize:off])
+            pc = checksum.crc32_update(pc, pv[off:off + 5usize])
+            pc = checksum.crc32_update(pc, pv[off + 5usize:off + 5usize])
+            pc = checksum.crc32_update(pc, pv[off + 5usize:off + 12usize])
+            pc = checksum.crc32_update(pc, pv[off + 12usize:off + n])
+            pa = checksum.adler32_update(pa, pv[off:off + 5usize])
+            pa = checksum.adler32_update(pa, pv[off + 5usize:off + 5usize])
+            pa = checksum.adler32_update(pa, pv[off + 5usize:off + 12usize])
+            pa = checksum.adler32_update(pa, pv[off + 12usize:off + n])
+            if pc != u_full_c[idx] { unaligned_bad = unaligned_bad + 1u64 }
+            if pa != u_full_a[idx] { unaligned_bad = unaligned_bad + 1u64 }
+        }
+    }
+    show("unaligned_stream", shown_uc, shown_ua)
+    report("unaligned_streaming", unaligned_bad)
+
+    // 11. Adler-32 NMAX=5552 boundaries at max canonical seed (65520, 65520)
+    //     with all-0xFF data (peak s2 = 4294690200 at 5552; 5553 overflows
+    //     u32 without modulo flush), plus unaligned and multi-NMAX calls.
+    max_adler := (65520u32 << 16u32) | 65520u32
+    var max_nmax_bad: u64 = 0u64
+    if checksum.adler32_update(max_adler, "") != max_adler { max_nmax_bad = max_nmax_bad + 1u64 }
+
+    a_max_5551 := checksum.adler32_update(max_adler, ff6000[0usize:5551usize])
+    a_max_5552 := checksum.adler32_update(max_adler, ff6000[0usize:5552usize])
+    a_max_5553 := checksum.adler32_update(max_adler, ff6000[0usize:5553usize])
+    a_max_6000 := checksum.adler32_update(max_adler, ff6000)
+    if a_max_5551 != 715430539u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+    if a_max_5552 != 3324943242u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+    if a_max_5553 != 1657183369u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+    if a_max_6000 != 1974884840u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+
+    // Unaligned slices at exact 5552 and 5553 boundaries (both algorithms).
+    c_u5552 := checksum.crc32_update(checksum.crc32_init, ff6000[1usize:5553usize])
+    a_u5552 := checksum.adler32_update(max_adler, ff6000[1usize:5553usize])
+    c_u5553 := checksum.crc32_update(checksum.crc32_init, ff6000[3usize:5556usize])
+    a_u5553 := checksum.adler32_update(max_adler, ff6000[3usize:5556usize])
+    if c_u5552 != 1919232193u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+    if a_u5552 != 3324943242u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+    if c_u5553 != 319919886u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+    if a_u5553 != 1657183369u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+
+    // Streaming splits across the 5552 boundary from max canonical seed.
+    if checksum.adler32_update(a_max_5551, ff6000[5551usize:5552usize]) != 3324943242u32 {
+        max_nmax_bad = max_nmax_bad + 1u64
+    }
+    if checksum.adler32_update(a_max_5551, ff6000[5551usize:5553usize]) != 1657183369u32 {
+        max_nmax_bad = max_nmax_bad + 1u64
+    }
+    if checksum.adler32_update(a_max_5552, ff6000[5552usize:5553usize]) != 1657183369u32 {
+        max_nmax_bad = max_nmax_bad + 1u64
+    }
+    a_s6000 := checksum.adler32_update(a_max_5552, "")
+    a_s6000 = checksum.adler32_update(a_s6000, ff6000[5552usize:6000usize])
+    if a_s6000 != 1974884840u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+
+    // Multi-block (2*5552 + 1 = 11105) single call at unaligned offset vs streaming.
+    ff_big := Vec[u8].new()
+    ff_big.resize(11108usize, 255u8)
+    a_max_11105 := checksum.adler32_update(max_adler, ff_big.as_view()[3usize:11108usize])
+    if a_max_11105 != 3771807779u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+    a_stream_11104 := checksum.adler32_update(a_max_5552, ff6000[0usize:5552usize])
+    if a_stream_11104 != 2829989668u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+    a_stream_11105 := checksum.adler32_update(a_stream_11104, ff6000[0usize:1usize])
+    if a_stream_11105 != 3771807779u32 { max_nmax_bad = max_nmax_bad + 1u64 }
+
+    show("ff5552_max", c_u5552, a_u5552)
+    show("ff5553_max", c_u5553, a_u5553)
+    report("adler_max_nmax", max_nmax_bad)
+
     return 0i32
 }

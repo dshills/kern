@@ -15,3 +15,8 @@ split_123456789 bad=0
 split_binary bad=0
 split_nmax bad=0
 norm_and_budget bad=0
+unaligned_stream crc32=2055123794 (0x7a7eb352) adler32=1021972790 (0x3cea1136)
+unaligned_streaming bad=0
+ff5552_max crc32=1919232193 (0x726528c1) adler32=3324943242 (0xc62e9b8a)
+ff5553_max crc32=319919886 (0x1311970e) adler32=1657183369 (0x62c69c89)
+adler_max_nmax bad=0
