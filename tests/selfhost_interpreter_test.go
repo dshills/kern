@@ -104,6 +104,9 @@ func interpretEnv(t *testing.T, bin, dir, path, trace string, status int, args .
 func referenceExecution(t *testing.T, path, level string, files []*source.File, bare, hooks bool) (int, []byte, []byte) {
 	t.Helper()
 	prog := resolve.ResolveFor(files, level == "release")
+	if len(prog.Diags) != 0 {
+		t.Fatal(prog.Diags)
+	}
 	if ds := check.Check(prog); len(ds) > 0 {
 		t.Fatal(ds)
 	}
