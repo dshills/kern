@@ -1,0 +1,22 @@
+config tokens period capacity ok ok
+limits ok fine ok ok ok fine ok ok fine ok fine
+arrive no yes no yes 0 1 1 2 2 3
+polled no no no yes no no yes
+full yes 0 1 5
+backward back back back back 0 no back yes 1
+wait 0 1 7 14 never 0
+extremes
+ yes 18446744053 999999999092674980
+ yes 213501 never
+ yes 0 1
+ yes 18446744073709551614 1
+ yes 18446744073709551614 1
+ yes 2 0
+ yes 3 0
+ yes 7905747460161236406 never
+ yes 18446744073709551615 0
+ yes 18446744073709551615 0
+ yes 9223372036854775807 never
+ yes 0 18446744073709551613
+ yes 0 never
+model bad=0

@@ -1,0 +1,172 @@
+// std/ratelimit: an exact token bucket over timestamps the caller supplies.
+// Imported with `import "std/ratelimit"`. Nothing here allocates, reads a
+// clock, uses floating point or traps.
+//
+//     match ratelimit.Bucket.new(100u64, time.seconds(1u64), 20u64, time.now()) {
+//         Ok(b) => serve(b)      // 100 a second, bursts of up to 20
+//         Err(e) => reject(e)
+//     }
+//
+// A bucket holds up to capacity tokens, starts full and gains tokens evenly
+// at tokens per period: a period need not end before a token arrives. The
+// credit is exact to the nanosecond. The part of a token earned so far is
+// kept as a whole numerator over the period, so calling often, or being
+// refused, neither loses nor gains anything against calling once. A full
+// bucket earns nothing, not even part of a token.
+//
+// Timestamps must not go backward. One earlier than the latest accepted is
+// Err(Backward) and the bucket is unchanged; an equal one is allowed. Every
+// Instant is a valid timestamp, and any time may pass between two calls.
+//
+// Limits: with tokens / period in lowest terms, the period in nanoseconds,
+// period * (tokens + 1) must fit in u64, or new gives TooFine. That bounds
+// every later product, so no call can overflow. Whatever the common factor,
+// these always fit:
+//   periods up to a second: 18446744072 tokens
+//   periods up to an hour: 5124094 tokens
+//   periods up to a day: 213502 tokens
+// Round numbers go much further: 1000000 a day is 1 token per 86400000 ns.
+// The capacity may be any u64 but 0.
+module ratelimit
+
+import "std/time"
+
+// ConfigError is why new refused its arguments.
+union ConfigError {
+    ZeroTokens  // no tokens per period
+    ZeroPeriod  // a period of no time
+    ZeroCapacity  // a bucket that never holds a token
+    TooFine  // the rate is outside the limits above
+}
+
+// TimeError is why a timestamp was refused.
+union TimeError {
+    Backward  // it is earlier than one the bucket has accepted
+}
+
+// Bucket is a token bucket. It does not copy, since a copy would spend the
+// same tokens again. Use the methods: the fields rely on the invariants
+// that tokens <= capacity, part < period and part == 0 when full.
+struct Bucket nocopy {
+    rate: u64  // tokens per period, in lowest terms
+    period: u64  // nanoseconds, in lowest terms
+    capacity: u64
+    tokens: u64
+    part: u64  // the part of a token earned, over period
+    last: u64  // the latest timestamp accepted
+}
+
+// Level is what a bucket holds at some time.
+struct Level { tokens: u64; part: u64 }
+
+func gcd(a: u64, b: u64) -> u64 {
+    x := a
+    y := b
+    while y != 0u64 {
+        r := x % y
+        x = y
+        y = r
+    }
+    return x
+}
+
+impl Bucket {
+    // new is a full bucket at now that gains tokens every period.
+    func new(tokens: u64, period: time.Duration, capacity: u64, now: time.Instant) -> Result[Bucket, ConfigError] {
+        if tokens == 0u64 { return Err(ConfigError.ZeroTokens) }
+        if period.ns == 0u64 { return Err(ConfigError.ZeroPeriod) }
+        if capacity == 0u64 { return Err(ConfigError.ZeroCapacity) }
+        common := gcd(tokens, period.ns)
+        rate := tokens / common
+        ns := period.ns / common
+        match checked_mul(ns, rate) {
+            Some(product) => {
+                match checked_add(product, ns) {
+                    Some(bound) => { }
+                    None => return Err(ConfigError.TooFine)
+                }
+            }
+            None => return Err(ConfigError.TooFine)
+        }
+        return Ok(Bucket { rate: rate, period: ns, capacity: capacity, tokens: capacity, part: 0u64, last: now.ns })
+    }
+
+    // level_at is what the bucket holds at now.
+    func level_at(view self, now: time.Instant) -> Result[Level, TimeError] {
+        if now.ns < self.last { return Err(TimeError.Backward) }
+        full := Level { tokens: self.capacity, part: 0u64 }
+        room := self.capacity - self.tokens
+        elapsed := now.ns - self.last
+        periods := elapsed / self.period
+        // Past this test periods * rate is at most room. A bucket with no
+        // room is full here or at the test below.
+        if periods > room / self.rate { return Ok(full) }
+        whole := periods * self.rate
+        // At most (period - 1) * rate + (period - 1), which new checked.
+        earned := (elapsed % self.period) * self.rate + self.part
+        more := earned / self.period
+        if more >= room - whole { return Ok(full) }
+        return Ok(Level { tokens: self.tokens + whole + more, part: earned % self.period })
+    }
+
+    // try_take takes n tokens at now, or none of them: false means fewer
+    // than n were there. More than the capacity is therefore always false,
+    // and 0 always true. Either answer accepts now as the latest timestamp.
+    func try_take(edit self, now: time.Instant, n: u64) -> Result[bool, TimeError] {
+        level := self.level_at(now)?
+        taken := n <= level.tokens
+        self.tokens = level.tokens
+        if taken { self.tokens = level.tokens - n }
+        self.part = level.part
+        self.last = now.ns
+        return Ok(taken)
+    }
+
+    // available is the number of whole tokens at now. It changes nothing.
+    func available(view self, now: time.Instant) -> Result[u64, TimeError] {
+        level := self.level_at(now)?
+        return Ok(level.tokens)
+    }
+
+    // wait is the shortest time after now at which n tokens will be there
+    // if none is taken before then, 0 when they already are. None means
+    // never: n is more than the capacity, or the tokens would come after
+    // the last Instant. So now.plus of the answer cannot overflow. It
+    // changes nothing.
+    func wait(view self, now: time.Instant, n: u64) -> Result[Option[time.Duration], TimeError] {
+        level := self.level_at(now)?
+        if n > self.capacity { return Ok(None) }
+        if n <= level.tokens { return Ok(Some(time.nanos(0u64))) }
+        // The time is (need * period - part) / rate rounded up. need is
+        // split into whole periods' worth and a rest below rate, so that
+        // rest * period stays within the product new checked.
+        need := n - level.tokens
+        periods := need / self.rate
+        rest := (need % self.rate) * self.period
+        extra := 0u64
+        if rest >= level.part {
+            owed := rest - level.part
+            extra = owed / self.rate
+            if owed % self.rate != 0u64 { extra = extra + 1u64 }
+        } else {
+            // rest is 0, as part < period, so periods is 1 or more. The
+            // part held saves some of the last one, but not all of it.
+            periods = periods - 1u64
+            extra = self.period - level.part / self.rate
+        }
+        match checked_mul(periods, self.period) {
+            Some(ns) => {
+                match checked_add(ns, extra) {
+                    Some(total) => {
+                        match checked_add(now.ns, total) {
+                            Some(when) => return Ok(Some(time.nanos(total)))
+                            None => return Ok(None)
+                        }
+                    }
+                    None => return Ok(None)
+                }
+            }
+            None => return Ok(None)
+        }
+    }
+}

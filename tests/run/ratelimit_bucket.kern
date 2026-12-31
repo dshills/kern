@@ -1,0 +1,261 @@
+//! phase: 6
+//! expect: output ratelimit_bucket
+// std/ratelimit: configuration refusals and the edge of the rate limit,
+// tokens arriving on the exact nanosecond, credit kept across calls and
+// refusals, saturation when full, backward timestamps, and a table of
+// extreme values worked out separately with big integers. Then a reference
+// model that adds the rate one nanosecond at a time is compared with
+// random calls, over rates with and without a common factor.
+module t
+import "std/rand"
+import "std/ratelimit"
+import "std/time"
+
+const max: u64 = 18446744073709551615u64
+const second: u64 = 1000000000u64
+const day: u64 = 86400000000000u64
+
+func at(ns: u64) -> time.Instant { return time.Instant { ns: ns } }
+
+func make(tokens: u64, period: u64, capacity: u64, start: u64) -> ratelimit.Bucket {
+    match ratelimit.Bucket.new(tokens, time.nanos(period), capacity, at(start)) {
+        Ok(b) => return b
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func config(tokens: u64, period: u64, capacity: u64) {
+    match ratelimit.Bucket.new(tokens, time.nanos(period), capacity, at(0u64)) {
+        Ok(b) => print_str(" ok")
+        Err(e) => {
+            match e {
+                ZeroTokens => print_str(" tokens")
+                ZeroPeriod => print_str(" period")
+                ZeroCapacity => print_str(" capacity")
+                TooFine => print_str(" fine")
+            }
+        }
+    }
+}
+
+func grab(b: edit[ratelimit.Bucket], now: u64, n: u64) {
+    match b.try_take(at(now), n) {
+        Ok(taken) => {
+            if taken { print_str(" yes") } else { print_str(" no") }
+        }
+        Err(e) => print_str(" back")
+    }
+}
+
+func have(b: view[ratelimit.Bucket], now: u64) {
+    print_str(" ")
+    match b.available(at(now)) {
+        Ok(n) => print_u64(n)
+        Err(e) => print_str("back")
+    }
+}
+
+func until(b: view[ratelimit.Bucket], now: u64, n: u64) {
+    print_str(" ")
+    match b.wait(at(now), n) {
+        Ok(found) => {
+            match found {
+                Some(d) => print_u64(d.as_nanos())
+                None => print_str("never")
+            }
+        }
+        Err(e) => print_str("back")
+    }
+}
+
+func check_config() {
+    print_str("config")
+    config(0u64, 1u64, 1u64)
+    config(1u64, 0u64, 1u64)
+    config(1u64, 1u64, 0u64)
+    config(1u64, 1u64, 1u64)
+    config(max, max, max)
+    println()
+    // The documented tokens per second, hour and day, and one more. One
+    // more an hour still fits, as 5 divides both.
+    print_str("limits")
+    config(18446744072u64, second, 1u64)
+    config(18446744073u64, second, 1u64)
+    config(5124094u64, 3600u64 * second, 1u64)
+    config(5124095u64, 3600u64 * second, 1u64)
+    config(213502u64, day, 1u64)
+    config(213503u64, day, 1u64)
+    config(1000000u64, day, 1u64)
+    config(max - 1u64, 1u64, 1u64)
+    config(max, 1u64, 1u64)
+    config(1u64, max / 2u64, 1u64)
+    config(1u64, max / 2u64 + 1u64, 1u64)
+    println()
+}
+
+func check_boundaries() {
+    // 3 tokens per 10 ns arrive 4, 7 and 10 ns after the bucket is emptied.
+    print_str("arrive")
+    b := make(3u64, 10u64, 5u64, 100u64)
+    grab(b, 100u64, 6u64)
+    grab(b, 100u64, 5u64)
+    grab(b, 100u64, 1u64)
+    grab(b, 100u64, 0u64)
+    have(b, 103u64)
+    have(b, 104u64)
+    have(b, 106u64)
+    have(b, 107u64)
+    have(b, 109u64)
+    have(b, 110u64)
+    println()
+
+    // Refused every nanosecond, the token still comes on time; the 2/10
+    // left over at 104 is why the next one takes only 3 ns.
+    print_str("polled")
+    for t in 101u64..108u64 { grab(b, t, 1u64) }
+    println()
+
+    // Time spent full earns no part of a token.
+    print_str("full")
+    c := make(3u64, 10u64, 5u64, 0u64)
+    grab(c, 1003u64, 5u64)
+    have(c, 1006u64)
+    have(c, 1007u64)
+    have(c, max)
+    println()
+
+    // Backward is refused whatever is asked, and moves nothing.
+    print_str("backward")
+    grab(c, 1002u64, 0u64)
+    grab(c, 0u64, 1u64)
+    have(c, 1002u64)
+    until(c, 1002u64, 9u64)
+    have(c, 1003u64)
+    grab(c, 1006u64, 1u64)
+    grab(c, 1005u64, 0u64)
+    grab(c, 1006u64, 0u64)
+    have(c, 1007u64)
+    println()
+
+    print_str("wait")
+    until(c, 1006u64, 0u64)
+    until(c, 1006u64, 1u64)
+    until(c, 1006u64, 3u64)
+    until(c, 1006u64, 5u64)
+    until(c, 1006u64, 6u64)
+    until(c, 1010u64, 1u64)
+    println()
+}
+
+// extreme starts at 0, takes some, and shows the tokens at dt and the wait
+// from there for asked.
+func extreme(tokens: u64, period: u64, capacity: u64, taken: u64, dt: u64, asked: u64) {
+    b := make(tokens, period, capacity, 0u64)
+    grab(b, 0u64, taken)
+    have(b, dt)
+    until(b, dt, asked)
+    println()
+}
+
+func check_extremes() {
+    print_str("extremes\n")
+    extreme(18446744072u64, second, max, max, 999999999u64, max)
+    extreme(213502u64, day, max, max, day - 1u64, max)
+    extreme(1000000u64, day, 10u64, 10u64, 86399999u64, 1u64)
+    extreme(max - 1u64, 1u64, max, max, 1u64, max)
+    extreme(max, max, max, max, max - 1u64, max)
+    extreme(1u64, max / 2u64, 2u64, 2u64, max - 1u64, 2u64)
+    extreme(2u64, max / 3u64, 3u64, 3u64, max, 3u64)
+    extreme(3u64, 7u64, max, max, max, max)
+    extreme(7u64, 3u64, max, max, max, max)
+    extreme(4294967296u64, 4294967295u64, max, max, max, max)
+    extreme(1u64, 2u64, max, max, max, max)
+    // The last token to come by the last Instant, and the one after it.
+    extreme(1u64, 2u64, max, max, 1u64, max / 2u64)
+    extreme(1u64, 2u64, max, max, 1u64, max / 2u64 + 1u64)
+}
+
+// Model counts credit in 1/period of a token, not in lowest terms, and
+// steps the clock one nanosecond at a time.
+struct Model { rate: u64; period: u64; capacity: u64; credit: u64; now: u64 }
+
+func step(m: edit[Model]) {
+    m.credit = m.credit + m.rate
+    if m.credit > m.capacity * m.period { m.credit = m.capacity * m.period }
+    m.now = m.now + 1u64
+}
+
+// run makes random calls and counts the answers that differ.
+func run(r: edit[rand.Rng], tokens: u64, period: u64, capacity: u64, calls: usize) -> u64 {
+    bad := 0u64
+    m := Model { rate: tokens, period: period, capacity: capacity, credit: capacity * period, now: 50u64 }
+    b := make(tokens, period, capacity, 50u64)
+    for i in 0usize..calls {
+        // A timestamp before the last call is refused, and what follows
+        // shows that it changed nothing.
+        match b.try_take(at(m.now - 1u64 - r.below(50u64)), r.below(3u64)) {
+            Ok(taken) => bad = bad + 1u64
+            Err(e) => { }
+        }
+        // Mostly short steps, some of them none, and a few long ones.
+        steps := r.below(4u64)
+        if r.below(8u64) == 0u64 { steps = r.below(3u64 * period + 1u64) }
+        for s in 0u64..steps { step(m) }
+        n := r.below(capacity + 2u64)
+        if r.below(2u64) == 0u64 { n = 1u64 }
+
+        match b.available(at(m.now)) {
+            Ok(got) => {
+                if got != m.credit / period { bad = bad + 1u64 }
+            }
+            Err(e) => bad = bad + 1u64
+        }
+        // The model's wait: step a copy until n tokens are there.
+        match b.wait(at(m.now), n) {
+            Ok(found) => {
+                match found {
+                    Some(d) => {
+                        ahead := Model { rate: m.rate, period: m.period, capacity: m.capacity, credit: m.credit, now: m.now }
+                        while n <= capacity && ahead.credit < n * period { step(ahead) }
+                        if n > capacity || d.as_nanos() != ahead.now - m.now { bad = bad + 1u64 }
+                    }
+                    None => {
+                        if n <= capacity { bad = bad + 1u64 }
+                    }
+                }
+            }
+            Err(e) => bad = bad + 1u64
+        }
+        fits := m.credit >= n * period
+        match b.try_take(at(m.now), n) {
+            Ok(taken) => {
+                if taken != fits { bad = bad + 1u64 }
+            }
+            Err(e) => bad = bad + 1u64
+        }
+        if fits { m.credit = m.credit - n * period }
+    }
+    return bad
+}
+
+func check_model() {
+    r := rand.Rng.seeded(7u64)
+    rates := [1u64, 1u64, 3u64, 7u64, 6u64, 10u64, 13u64, 12u64, 5u64]
+    periods := [1u64, 9u64, 10u64, 3u64, 4u64, 15u64, 11u64, 4u64, 23u64]
+    bad := 0u64
+    for i in 0usize..9usize {
+        for capacity in 1u64..7u64 {
+            bad = bad + run(r, rates[i], periods[i], capacity * capacity, 40usize)
+        }
+    }
+    print_str("model bad=")
+    print_u64(bad)
+    println()
+}
+
+func main() {
+    check_config()
+    check_boundaries()
+    check_extremes()
+    check_model()
+}
