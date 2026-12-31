@@ -11,8 +11,8 @@
 //   - The empty path stands for the current directory. basename and dirname
 //     answer it, not ".", where there is no component to return; join takes
 //     it as a base that adds nothing, so joining a dirname to its basename
-//     names the path again. The system itself refuses an empty path: give it
-//     normalize's result, which is "." there.
+//     gives the same normalized path. Repeated or trailing slashes may
+//     change. The system refuses an empty path, so pass "." instead.
 //   - A path of slashes alone is the root, whose basename and dirname are
 //     both "/".
 //   - A run of slashes is one separator, at the front too: "//a" is "/a",
@@ -152,11 +152,13 @@ func try_join(base: view[]u8, name: view[]u8) -> Result[str.String, AllocErr] {
     if n == 0usize || is_absolute(name) { return str.String.try_from(name) }
     if len(name) == 0usize { return str.String.try_from(base) }
     s := str.String.new()
-    // One reservation for the whole; a sum that does not fit cannot be
-    // allocated either.
+    // Reserve only the bytes we will write so an existing separator
+    // cannot push an inline result onto the heap.
+    var gap: usize = 0usize
+    if base[n - 1usize] != 47u8 { gap = 1usize }
     match checked_add(n, len(name)) {
         Some(both) => {
-            match checked_add(both, 1usize) {
+            match checked_add(both, gap) {
                 Some(total) => s.try_reserve(total)?
                 None => return Err(OutOfMemory)
             }
@@ -164,7 +166,7 @@ func try_join(base: view[]u8, name: view[]u8) -> Result[str.String, AllocErr] {
         None => return Err(OutOfMemory)
     }
     s.try_push_str(base)?
-    if base[n - 1usize] != 47u8 { s.try_push(47u8)? }
+    if gap != 0usize { s.try_push(47u8)? }
     s.try_push_str(name)?
     return Ok(s)
 }

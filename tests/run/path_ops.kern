@@ -160,6 +160,10 @@ func main() {
     outcome("try_normalize", same_normalize("a/../b", "b"))
     outcome("try_normalize again", same_normalize("a/../b", "b"))
     testing.fail_next_alloc()
+    // Both 23-byte paths fit inline. The failure must remain pending for
+    // the 24-byte join below, whether or not we supplied the slash.
+    outcome("inline with slash", same_join("abcdefghijk/", "lmnopqrstuv", "abcdefghijk/lmnopqrstuv"))
+    outcome("inline without slash", same_join("abcdefghijk", "lmnopqrstuv", "abcdefghijk/lmnopqrstuv"))
     outcome("try_join", same_join("abcdefghijk", "lmnopqrstuvw", "abcdefghijk/lmnopqrstuvw"))
     outcome("try_join again", same_join("abcdefghijk", "lmnopqrstuvw", "abcdefghijk/lmnopqrstuvw"))
     testing.fail_next_alloc()

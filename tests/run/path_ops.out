@@ -70,6 +70,8 @@ join
 failed allocation
 try_normalize out of memory
 try_normalize again ok true
+inline with slash ok true
+inline without slash ok true
 try_join out of memory
 try_join again ok true
 try_join of a name out of memory
