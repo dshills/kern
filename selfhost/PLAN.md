@@ -378,9 +378,9 @@ restores syntax trees, diagnostics or machine code.
 For an ordinary hosted `build`, Kern checks and optimizes the whole
 program before [partitioning the IR](ir/units.kern). Programs with
 fewer than 32 live functions stay together, as do release programs
-under 2,000 IR instructions and debug programs under 24,000. Above
+under 2,000 IR instructions and debug programs under 6,000. Above
 that threshold Kern targets 2,500 instructions per release unit
-and 16,000 per debug unit. Unit zero reserves space for the entry
+and 6,000 per debug unit. Unit zero reserves space for the entry
 point and C bridges. Kern then assigns the most expensive remaining
 group of functions to the least loaded unit, breaking ties by source
 order and unit number. In debug mode the estimate counts IR instructions.
@@ -433,12 +433,26 @@ unit order. Without `--cache`, application objects stay in the build's
 temporary directory. The number of units can affect memory use, inlining and
 binary layout. See the [measurements](../docs/reports/selfhost-compile.md#parallel-code-generation).
 
-On macOS an ordinary release build also overlaps application compilation,
-runtime preparation and a `clang -###` query for the link command. The
-[release linker](resolve/native_link.kern) then runs that command directly.
+An ordinary debug build also [removes generated helpers](ir/llvm_prune.kern)
+that a unit never uses, such as drops and constructors. An optimizer would
+delete them, but `-O0` compiles every one. Source functions always stay.
+
+On macOS an ordinary native build also overlaps application compilation,
+runtime preparation and a `clang -###` query for its jobs. The
+[native linker](resolve/native_link.kern) then runs the link command directly.
 It omits the LTO library only for the recognized Homebrew command with
 native Mach-O inputs. Unfamiliar commands, bitcode or a failed link go
 back to Clang. Adding C sources or requesting `--debug` also uses Clang.
+
+Debug builds [start the runtime and the query](resolve/native_tools.kern) once
+lowering and IR validation succeed, before LLVM emission. With Homebrew
+Clang on Apple silicon they also compile LLVM IR with
+[the `llc` next to Clang](resolve/native_codegen.kern), which skips loading the
+C++ front end. Kern guesses the target version and CPU, then compares the
+compile job that Clang reports. It accepts only options that `llc` received
+or that cannot affect Kern's IR. After any other option, a failure or a
+warning, Clang compiles the units instead. `TestSelfhostDebugBackend` requires
+the same executable bytes from both paths.
 
 Set `KERN_CODEGEN_JOBS` to a positive integer to lower the LLVM worker
 limit. Invalid values and zero keep the default. For a single LLVM

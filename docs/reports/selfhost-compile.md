@@ -29,6 +29,53 @@ and printed the expected checksum. With matching bundled runtimes, a separate
 and new Linux test kits measured 363.93 and 364.00 ms respectively.
 The M1 Pro numbers below predate these changes.
 
+## Debug builds of real applications
+
+On 31 December 2026 we compared `202c09f` with a compiler that applies the
+direct macOS link to debug builds and compiles their LLVM IR with `llc`. The
+host was an M4 Pro with Clang 23.1.8, shared with other work. Builds
+alternated between compilers after a warmup, with a warm runtime cache and
+no application cache. Median milliseconds over 11 pairs. All 77 improved.
+
+| Program | Before | After | Change in time | CPU before → after | Executable |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hello | 181 | 84 | −53% | 237 → 201 | 133 → 133 KB |
+| kload | 207 | 84 | −58% | 265 → 246 | 218 → 218 KB |
+| Forge | 224 | 87 | −61% | 270 → 254 | 270 → 271 KB |
+| krg | 263 | 94 | −63% | 320 → 351 | 402 → 421 KB |
+| kawk | 206 | 104 | −54% | 462 → 470 | 652 → 628 KB |
+| ksum | 346 | 126 | −64% | 373 → 390 | 805 → 840 KB |
+| Kern itself | 522 | 353 | −33% | 2,669 → 2,110 | 5,466 → 4,473 KB |
+
+The krg, Forge and kload medians fall below 100 ms. The compiler does not.
+Each of its 14 LLVM jobs takes 76 to 99 ms on its own, after about
+140 ms of checking, lowering and emission.
+
+- **Direct link and overlap.** The link fell from 83 to 23 ms, and the runtime
+  no longer delays the application. The runtime still costs about 50 ms of
+  Clang on every build and sets the floor for small programs.
+- **Compiling with llc.** Clang takes 37 ms to start and `llc` 17 ms. Given the
+  same target version, the two wrote byte-identical objects for hello,
+  krg, Forge, kload and the compiler.
+- **Smaller units.** Splitting from 6,000 instructions took krg from about
+  150 to 99 ms. Units of 3,000 or 4,000 used more CPU without finishing sooner.
+- **Unused helpers.** Over half of the helpers in each krg unit were never
+  called. Removing them cut the compiler's build CPU by 11% and its debug
+  executable by 18%.
+- **Parallel validation.** Checking the compiler's IR took 35 ms on one thread.
+  Programs with at least 1,024 functions now share that work.
+
+Without splitting and pruning, all six programs compared had byte-identical
+executables. With them, 22 workloads ran in the same number of
+instructions within 0.3%, a trap in ksort printed the same location and
+backtrace, and allocation reports matched. `emit-llvm`, `--debug` and
+`--cache` output did not change. We compiled split units of krg and ksum
+for AArch64 and x86-64 Linux and found no missing or duplicate symbols,
+but did not run them there. The direct link and `llc` apply only to macOS.
+
+LLVM's older instruction selector (`-global-isel=0`) was slower, 123 ms
+against 110 ms for krg. Skipping the link's UUID or signature saved nothing.
+
 ## Release builds of real applications
 
 On 31 December 2026 we compared `0b4ddc0` with prototype `cc4ddd9` on

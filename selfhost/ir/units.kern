@@ -5,6 +5,7 @@ import "std/str"
 
 struct Partition nocopy {
     count: usize
+    prune: bool // Drop helpers that the unit never uses.
     small: bool // Recover whole-module inlining despite the split.
     owners: Vec[usize]
     copies: Vec[usize] // Per-function bit mask of units that import the body.
@@ -14,7 +15,7 @@ struct Partition nocopy {
 }
 
 func partition(count: usize) -> Partition {
-    return Partition { count: count, small: false, owners: Vec[usize].new(), copies: Vec[usize].new(),
+    return Partition { count: count, prune: false, small: false, owners: Vec[usize].new(), copies: Vec[usize].new(),
         targets: Vec[usize].new(), files: Vec[usize].new(), tables: Vec[usize].new(), hosts: Vec[usize].new(),
         indirect: Vec[usize].new(), constructors: Vec[usize].new(), adapters: Vec[usize].new() }
 }
@@ -136,6 +137,15 @@ impl Program {
         return sites
     }
 
+    // Emit one module for an ordinary native build. Code generation at -O0
+    // pays for every helper in it, so drop those the program never uses.
+    func native_llvm(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
+        part := partition(1usize)
+        part.prune = !options.Optimized && !options.DebugInfo && !options.Profile
+        sites := self.plan_declarations(part)
+        self.llvm_unit(o, options, trim_prefix, target, 0usize, part, sites)
+    }
+
     func llvm(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
         part := partition(1usize)
         sites := self.plan_declarations(part)
@@ -182,13 +192,26 @@ impl Program {
         self.emit_units(units, options, trim_prefix, target, part, Vec[Expansion].new(), worker_jobs)
     }
 
+    func llvm_unit(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, unit: usize, part: view[Partition], sites: view[CallSites]) {
+        if !part.prune {
+            self.llvm_part(o, options, trim_prefix, target, unit, part, sites)
+            return
+        }
+        full := str.String.new()
+        self.llvm_part(full, options, trim_prefix, target, unit, part, sites)
+        prune_glue(full.as_view(), o)
+    }
+
     func emit_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: edit[Partition], expansion: own Vec[Expansion], jobs: usize) {
         sites := self.plan_declarations(part)
         sites.expansion = expansion
-        if jobs < 2usize || part.count < 4usize || (!options.Optimized && part.count < 8usize) {
+        least := 4usize
+        if !options.Optimized { least = 8usize }
+        if part.prune { least = 2usize }
+        if jobs < 2usize || part.count < least {
             for i in 0usize..part.count {
                 text := str.String.new()
-                self.llvm_part(text, options, trim_prefix, target, i, part, sites)
+                self.llvm_unit(text, options, trim_prefix, target, i, part, sites)
                 units.push(text)
             }
             return
@@ -224,7 +247,7 @@ func emit_worker(program: view[Program], options: HostedCode, trim_prefix: view[
             q.next = i + 1usize
         }
         text := str.String.new()
-        program.llvm_part(text, options, trim_prefix, target, i, part, sites)
+        program.llvm_unit(text, options, trim_prefix, target, i, part, sites)
         with q := pool.lock() {
             with dest := q.rows.at(i) { dest = text }
         }
@@ -479,10 +502,10 @@ impl Program {
                 live = live + 1usize
             }
         }
-        floor := 24000usize
+        floor := 6000usize
         if options.Optimized { floor = 2000usize }
         if live < 32usize || total < floor { return }
-        size := 16000usize
+        size := 6000usize
         if options.Optimized { size = 2500usize }
         count := (total + size - 1usize) / size
         // The caller caps jobs at 16, so each unit fits in a single mask.
@@ -493,6 +516,7 @@ impl Program {
         // In one module, private linkage makes a body cheaper to inline.
         // Restore it where possible and hint the short bodies that lose it.
         // Both add too much LLVM work to a large program.
+        part.prune = !options.Optimized
         part.small = options.Optimized && total < 24000usize
         // Estimate potential inlining before assigning callers to units.
         // Zero denotes a body that callers cannot import.

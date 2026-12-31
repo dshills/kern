@@ -42,7 +42,7 @@ func test_native_objects() {
             expect(native_objects(paths))
             // The linker never runs without a recognized plan.
             plan := empty_link_plan()
-            expect(!run_linker(plan, "/in.o", "/out", paths))
+            expect(!run_linker(plan, "/in.o", "/out", paths, false))
             paths.push(str.String.from(source.as_view()))
             expect(!native_objects(paths))
             with path := paths.at(1usize) { path.push_str(".missing") }

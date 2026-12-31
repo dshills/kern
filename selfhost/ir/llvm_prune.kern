@@ -1,0 +1,126 @@
+// Every module gets the drop, collection and constructor helpers of every
+// layout. An optimizer deletes the unused ones first. Without it, Clang
+// compiles them all, several times over once a program is split.
+module ir
+import "std/str"
+
+struct GlueBody { lo: usize; hi: usize; name: usize; size: usize; hash: u64; live: bool }
+
+struct GlueTable nocopy { bodies: Vec[GlueBody]; slots: Vec[usize]; pending: Vec[usize] }
+
+// Functions from the source stay, called or not. So does anything whose
+// name we do not recognize.
+func glue_name(name: view[]u8) -> bool {
+    for i in 0usize..len(name) {
+        if name[i] != 46u8 { continue }
+        if i < 3usize || i > 5usize { return false }
+        if i == 3usize { return str.starts_with(name, "vec.") || str.starts_with(name, "box.") }
+        if i == 4usize { return str.starts_with(name, "drop.") || str.starts_with(name, "make.") }
+        return str.starts_with(name, "equal.")
+    }
+    return false
+}
+
+func symbol_end(text: view[]u8, start: usize) -> usize {
+    i := start
+    while i < len(text) {
+        c := text[i]
+        if !((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || (c >= 65u8 && c <= 90u8) || c == 36u8 || c == 45u8) { break }
+        i = i + 1usize
+    }
+    return i
+}
+
+func symbol_hash(name: view[]u8) -> u64 {
+    h := 14695981039346656037u64
+    for c in name { h = wrapping_mul(h ^ u64(c), 1099511628211u64) }
+    return h
+}
+
+impl GlueTable {
+    func find(view self, text: view[]u8, name: view[]u8, hash: u64) -> usize {
+        mask := self.slots.len() - 1usize
+        i := usize(hash & u64(mask))
+        while self.slots.as_view()[i] != 0usize {
+            body := self.bodies.as_view()[self.slots.as_view()[i] - 1usize]
+            if body.hash == hash && str.equal(text[body.name:body.name + body.size], name) { return i }
+            i = (i + 1usize) & mask
+        }
+        return i
+    }
+
+    func scan(edit self, text: view[]u8, start: usize, end: usize) {
+        i := start
+        while i < end {
+            match str.find_byte(text[i:end], 64u8) {
+                None => return
+                Some(n) => { i = i + n + 1usize }
+            }
+            stop := symbol_end(text, i)
+            if glue_name(text[i:stop]) {
+                id := self.slots.as_view()[self.find(text, text[i:stop], symbol_hash(text[i:stop]))]
+                if id != 0usize && !self.bodies.as_view()[id - 1usize].live {
+                    with body := self.bodies.at(id - 1usize) { body.live = true }
+                    self.pending.push(id - 1usize)
+                }
+            }
+            i = stop
+        }
+    }
+}
+
+// Remove unreachable helpers from one module. A helper is live if any
+// text outside the helpers, or another live helper, names it.
+func prune_glue(text: view[]u8, o: edit[str.String]) {
+    glue := GlueTable { bodies: Vec[GlueBody].new(), slots: Vec[usize].new(), pending: Vec[usize].new() }
+    pos := 0usize
+    while pos < len(text) {
+        match str.find(text[pos:], "\ndefine internal ") {
+            None => break
+            Some(n) => { pos = pos + n + 1usize }
+        }
+        name := pos
+        match str.find_byte(text[pos:], 64u8) {
+            None => break
+            Some(n) => { name = pos + n + 1usize }
+        }
+        stop := symbol_end(text, name)
+        if !glue_name(text[name:stop]) { continue }
+        match str.find(text[stop:], "\n}\n") {
+            None => break
+            Some(n) => {
+                hi := stop + n + 3usize
+                glue.bodies.push(GlueBody { lo: pos, hi: hi, name: name, size: stop - name, hash: symbol_hash(text[name:stop]), live: false })
+                // Leave the newline for the next search to match.
+                pos = hi - 1usize
+            }
+        }
+    }
+    size := 16usize
+    while size < glue.bodies.len() * 2usize { size = size * 2usize }
+    glue.slots.resize(size, 0usize)
+    for i in 0usize..glue.bodies.len() {
+        body := glue.bodies.as_view()[i]
+        slot := glue.find(text, text[body.name:body.name + body.size], body.hash)
+        glue.slots.as_edit()[slot] = i + 1usize
+    }
+    pos = 0usize
+    for i in 0usize..glue.bodies.len() {
+        glue.scan(text, pos, glue.bodies.as_view()[i].lo)
+        pos = glue.bodies.as_view()[i].hi
+    }
+    glue.scan(text, pos, len(text))
+    while glue.pending.len() != 0usize {
+        i := glue.pending.as_view()[glue.pending.len() - 1usize]
+        glue.pending.pop()
+        body := glue.bodies.as_view()[i]
+        glue.scan(text, body.name + body.size, body.hi)
+    }
+    pos = 0usize
+    for body in glue.bodies.as_view() {
+        if body.live { continue }
+        o.push_str(text[pos:body.lo])
+        pos = body.hi
+    }
+    o.push_str(text[pos:])
+}

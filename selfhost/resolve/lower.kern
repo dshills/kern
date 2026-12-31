@@ -324,6 +324,11 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     }
     options := ir.HostedCode { Wasm: wasm, Narrow: c.narrow, Freestanding: g.freestanding, StackCheck: g.stack_check, DebugInfo: g.debugger, Optimized: g.release, StackBytes: g.stack_bytes, ExtendC: !actual.equals("aarch64-unknown-linux-gnu"),
         Arm64: str.starts_with(actual.as_view(), "aarch64-"), MachO: str.ends_with(actual.as_view(), "-apple-macosx"), Backtrace: g.backtrace, Profile: g.profile, KeepFrames: g.backtrace && !g.release }
+    // Start only after lowering, entry checks and IR validation. A failing
+    // runtime compiler must not obscure a source diagnostic.
+    if emit == EMIT_LLVM && !g.release && !wasm {
+        with start := g.native.lock() { start.begin() }
+    }
     if !wasm {
         libraries := Vec[bool].new()
         for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
@@ -338,8 +343,8 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     } else {
         if g.codegen_jobs > 1usize {
             program.parallel_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), g.codegen_jobs)
-        }
-        if units.len() == 0usize { program.llvm(text, options, g.trim_prefix.as_view(), g.codegen_target.as_view()) }
+            if units.len() == 0usize { program.native_llvm(text, options, g.trim_prefix.as_view(), g.codegen_target.as_view()) }
+        } else { program.llvm(text, options, g.trim_prefix.as_view(), g.codegen_target.as_view()) }
     }
 }
 

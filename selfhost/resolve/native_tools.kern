@@ -1,0 +1,112 @@
+// The C runtime and Clang's own job description depend on the command and
+// the toolchain, never on the program. Prepare both on another thread. A
+// debug build starts as soon as the sources have passed every check, while
+// Kern emits and compiles their LLVM IR.
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+
+struct NativeTools nocopy {
+    plan: NativePlan
+    support: Vec[str.String]
+    status: Result[i32, io.IoErr]
+}
+
+struct NativeStart nocopy {
+    ahead: Option[Driver] // Set only for a build that may start early.
+    dir: str.String
+    worker: Option[Thread[NativeTools]]
+}
+
+func new_native_start() -> NativeStart {
+    return NativeStart { ahead: None, dir: str.String.new(), worker: None }
+}
+
+// Copy just the options that select the runtime and the native commands.
+func native_options(cfg: view[Driver]) -> Driver {
+    plain := new_driver("build")
+    plain.emit = cfg.emit
+    plain.build = cfg.build
+    plain.profile = cfg.profile
+    plain.hooks = cfg.hooks
+    plain.target = str.String.from(cfg.target.as_view())
+    plain.home = str.String.from(cfg.home.as_view())
+    plain.cache = str.String.from(cfg.cache.as_view())
+    return plain
+}
+
+func native_marker(binary: view[]u8) -> str.String {
+    marker := str.String.from(binary)
+    marker.push_str(".inputs.ll")
+    return marker
+}
+
+func prepare_native(cfg: own Driver, release: bool, units: usize, binary: own str.String) -> NativeTools {
+    support := Vec[str.String].new()
+    marker := native_marker(binary.as_view())
+    match io.write_file(marker.as_view(), "") {
+        Ok(u) => {}
+        Err(e) => return NativeTools { plan: empty_native_plan(), support: support, status: Err(e) }
+    }
+    cc := native_command(cfg, release)
+    cc.arg("-###")
+    cc.arg("-x")
+    cc.arg("ir")
+    cc.arg(marker.as_view())
+    link_flags(cfg, cc, binary.as_view())
+    c_input := str.String.from(binary.as_view())
+    c_input.push_str(".i")
+    match thread.spawn(probe_native, cc, str.String.from(binary.as_view())) {
+        Ok(worker) => {
+            status := runtime_objects(cfg, release, units, c_input.as_view(), support)
+            return NativeTools { plan: worker.join(), support: support, status: status }
+        }
+        Err(e) => {}
+    }
+    // Without a probe the caller links through Clang.
+    status := runtime_objects(cfg, release, units, c_input.as_view(), support)
+    return NativeTools { plan: empty_native_plan(), support: support, status: status }
+}
+
+impl NativeStart {
+    func launch(edit self, cfg: own Driver, release: bool, units: usize, binary: view[]u8) {
+        match thread.spawn(prepare_native, cfg, release, units, str.String.from(binary)) {
+            Ok(worker) => { self.worker = Some(worker) }
+            Err(e) => {}
+        }
+    }
+
+    // Call this once the program has passed all checks.
+    func begin(edit self) {
+        match take(self.ahead) {
+            None => {}
+            Some(cfg) => {
+                match io.make_temp_dir("kern-build-") {
+                    Err(e) => drop(cfg)
+                    Ok(dir) => {
+                        binary := io.join(dir.as_view(), "program")
+                        self.dir = str.String.from(dir.as_view())
+                        self.launch(cfg, false, 1usize, binary.as_view())
+                    }
+                }
+            }
+        }
+    }
+
+    func finish(edit self) -> Option[NativeTools] {
+        match take(self.worker) {
+            Some(worker) => return Some(worker.join())
+            None => return None
+        }
+    }
+
+    // Join any outstanding work before removing its private files.
+    func cancel(edit self) {
+        match self.finish() { Some(tools) => {}; None => {} }
+        if self.dir.len() != 0usize {
+            match io.remove_dir_all(self.dir.as_view()) { Ok(u) => {}; Err(e) => {} }
+            self.dir.clear()
+        }
+    }
+}

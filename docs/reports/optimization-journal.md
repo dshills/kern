@@ -636,3 +636,66 @@ arguments in the Go seed. A checker-only experiment still failed IR
 validation. Recording shared access during resolution fixed lowering
 as well. Both compilers accepted five legal cases in debug and release
 and rejected three conflicting edits including mutation in a bound.
+
+## 2026-12-31 · Rejected large-result experiments
+
+On Linux, after one warmup, keeping frequently used constructors of
+records larger than 128 bytes out of crowded callers brought clean
+release builds of the generated matched workload from 353.60 to
+318.92 ms (10/10 pairs). Repeating the workload 2,000 times with
+varying input slowed from 129.49 to 136.30 ms (9/9 regressions).
+Limiting the rule to results above 256 bytes gave 359.77 to 325.01 ms
+and 129.49 to 132.75 ms, again with every execution slower. Sharing
+temporary return storage for immediate stores moved build time from
+359.92 to 359.66 ms (4/10 wins) and execution from 129.83 to 129.93 ms.
+All variants matched checksums. None landed.
+
+## 2026-12-31 · Clean debug builds
+
+Integrated the work from 3f8fe05 and d646194. Prune unreachable generated
+helpers in native debug units and parallelize smaller programs and
+large IR validation jobs. On macOS overlap tool preparation and emission,
+reuse Clang's link command and try llc for recognized Homebrew LLVM jobs.
+See [the initial measurements](selfhost-compile.md#debug-builds-of-real-applications).
+They predate the final diagnostic and option checks.
+
+Review reproduced a missing-main program that started Clang and could
+print unrelated C errors. A shell wrapper hid the problem by disabling
+the fast path. An executable logging proxy reproduced it. Start only
+after lowering and validation. Verify distinct required options and
+fall back for unexpected PIC levels and stack protector settings.
+The proxy now observes Clang on a valid build and no calls for either
+a type error or a missing entry point.
+
+Nine alternating pairs after warmup, warm runtime cache, no application
+cache or DWARF. Each application won all nine pairs. Linux and local
+Mac ran a version check and search with krg, and checked kload output
+against its fixture. Timings include the build only, in milliseconds.
+
+| Host | Application | Before | Candidate |
+| --- | --- | ---: | ---: |
+| Linux x86-64 | krg | 225.54 | 94.25 |
+| Linux x86-64 | kload | 94.44 | 60.60 |
+| M4 Pro, shared, external temporary directory | krg | 297.29 | 183.76 |
+| M4 Pro, shared, external temporary directory | kload | 218.19 | 138.49 |
+| M1 Pro, Apple Clang 21 | krg | 234.56 | 118.22 |
+| M1 Pro, Apple Clang 21 | kroute | 146.80 | 108.46 |
+
+The M1 Pro used the earlier candidate and verified all 40 executions.
+It lacks Homebrew LLVM and skipped the llc test. Apple Clang fallback
+worked. Linux reached the 100 ms target on these apps. Both Macs
+need further work to reach it consistently.
+
+The first integrated snapshot passed 729 fixtures and 1,498 executions
+on each of Linux and macOS, one TSan skip per host and no QEMU runs.
+Linux reproduced identical LLVM in three stages and identical stage 2
+and 3 binaries. All 174 compiler tests passed with zero live allocations.
+After the review corrections the local backend test and Linux compiler
+tests passed again. During qualification, 97cc1dc isolated two live dev
+sessions' scratch checks. The ownership corpus caught shared slice
+arguments reported as edits and missing cleanup on forwarded Results.
+19fc88d fixed both, verified on Linux and macOS.
+
+A separate M4 Pro run using /tmp gave 270.38 to 153.02 ms for krg
+and 234.78 to 152.89 ms for kload, also 9/9 wins each. The differing
+load between runs prevents attributing the difference to storage.

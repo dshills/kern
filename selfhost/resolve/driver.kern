@@ -485,12 +485,15 @@ func invoke(cmd: view[process.Command]) -> Result[i32, io.IoErr] {
     return Ok(2i32)
 }
 
-func link_and_run(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool) -> Result[i32, io.IoErr] {
-    scratch := io.make_temp_dir("kern-build-")?
+func link_and_run(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool, start: edit[NativeStart]) -> Result[i32, io.IoErr] {
+    scratch := Vec[u8].new()
+    if start.dir.len() != 0usize { scratch.extend(start.dir.as_view()) } else { scratch = io.make_temp_dir("kern-build-")? }
     input := io.join(scratch.as_view(), "program.ll")
     binary := io.join(scratch.as_view(), "program")
     // Keep the result until after cleanup, including a failed spawn or link.
-    result := build_in(cfg, llvm, units, release, input.as_view(), binary.as_view())
+    result := build_in(cfg, llvm, units, release, input.as_view(), binary.as_view(), start)
+    // A worker must not outlive its directory after an early failure.
+    match start.finish() { Some(tools) => {}; None => {} }
     io.remove_dir_all(scratch.as_view())?
     match result {
         Ok(code) => return Ok(code)
@@ -506,21 +509,21 @@ func discard_file(path: view[]u8) {
     match io.remove_file(path) { Ok(u) => {}; Err(e) => {} }
 }
 
-func link_inputs(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
-    if units.len() != 0usize { return link_units(cfg, release, units, input, binary) }
+func link_inputs(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool, input: view[]u8, binary: view[]u8, start: edit[NativeStart]) -> Result[i32, io.IoErr] {
+    if units.len() != 0usize { return link_units(cfg, release, units, input, binary, start) }
     io.write_file(input, llvm)?
     if cfg.image.enabled { return link_image(cfg, release, input, binary) }
     if !cfg.debug_info && cfg.llvm.len() == 0usize && cfg.companions.len() == 0usize {
-        return link_units(cfg, release, units, input, binary)
+        return link_units(cfg, release, units, input, binary, start)
     }
     return link_native(cfg, release, input, binary)
 }
 
-func build_in(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+func build_in(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool, input: view[]u8, binary: view[]u8, start: edit[NativeStart]) -> Result[i32, io.IoErr] {
     if cfg.build && cfg.debug_info && str.ends_with(cfg.target.as_view(), "-apple-macosx") {
         return build_macos_debug(cfg, llvm, release, input, binary)
     }
-    match link_inputs(cfg, llvm, units, release, input, binary) {
+    match link_inputs(cfg, llvm, units, release, input, binary, start) {
         Err(e) => { return problem(cfg, "", "BUILD_LINK", "could not run clang", 2i32) }
         Ok(code) => { if code != 0i32 { return problem(cfg, "", "BUILD_LINK", "clang failed", 1i32) } }
     }

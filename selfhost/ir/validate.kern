@@ -398,8 +398,26 @@ impl Program {
                 if entry.Omitted || entry.ClosureType != Void || entry.ReturnsAddress || entry.params != 0usize || (entry.Result != Void && (entry.Result < S32 || entry.Result >= Float)) { return false }
             }
         }
-        i := 0usize
-        while i < self.Funcs.len() {
+        count := self.Funcs.len()
+        if count < ParallelFuncs { return self.validate_functions(executable, 0usize, count) }
+        // Each function reads the finished program and nothing else.
+        pool := Mutex[ValidationQueue].new(ValidationQueue { next: 0usize, valid: true })
+        jobs := thread.available_parallelism()
+        if jobs > 8usize { jobs = 8usize }
+        with scope := thread.scope() {
+            for i in 1usize..jobs {
+                match scope.spawn(validation_worker, self, executable, pool) {
+                    Ok(handle) => drop(handle)
+                    Err(e) => break
+                }
+            }
+            validation_worker(self, executable, pool)
+        }
+        with q := pool.lock() { return q.valid }
+    }
+
+    func validate_functions(view self, executable: bool, first: usize, end: usize) -> bool {
+        for i in first..end {
             if (!executable || i != self.Entry) && self.Funcs.get(i).has_tests() { return false }
             if !self.Funcs.get(i).validate(self) { return false }
             if self.Funcs.get(i).CName.len() != 0usize {
@@ -407,8 +425,31 @@ impl Program {
                     if !self.Funcs.get(j).compatible_symbol(self.Funcs.get(i)) { return false }
                 }
             }
-            i = i + 1usize
         }
         return true
+    }
+}
+
+// Below this size, starting threads costs more than it saves.
+const ParallelFuncs: usize = 1024usize
+const ValidationBatch: usize = 64usize
+
+struct ValidationQueue { next: usize; valid: bool }
+
+func validation_worker(program: view[Program], executable: bool, pool: view[Mutex[ValidationQueue]]) {
+    count := program.Funcs.len()
+    while true {
+        first := 0usize
+        with q := pool.lock() {
+            if !q.valid || q.next >= count { return }
+            first = q.next
+            q.next = first + ValidationBatch
+        }
+        end := first + ValidationBatch
+        if end > count { end = count }
+        if !program.validate_functions(executable, first, end) {
+            with q := pool.lock() { q.valid = false }
+            return
+        }
     }
 }

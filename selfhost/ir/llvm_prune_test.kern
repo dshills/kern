@@ -1,0 +1,48 @@
+module ir
+import "std/str"
+
+func pruned(text: view[]u8) -> str.String {
+    o := str.String.new()
+    prune_glue(text, o)
+    return o
+}
+
+// Follow references between helpers, including cycles, from anything that
+// is not a helper. Similar names must not keep each other alive.
+func test_prune_glue() {
+    text := str.String.from("@t = global ptr @equal.3\ndefine internal void @drop.1(ptr %p) {\n  call void @drop.2(ptr %p)\n}\ndefine internal void @drop.2(ptr %p) {\n  call void @drop.1(ptr %p)\n}\ndefine internal void @drop.22(ptr %p) {\n  call void @drop.23(ptr %p)\n}\ndefine internal void @drop.23(ptr %p) {\n  call void @drop.22(ptr %p)\n}\ndefine internal i1 @equal.3(ptr %p) {\n  ret i1 true\n}\ndefine internal void @f.4() {\n  call void @drop.1(ptr null)\n}\ndefine internal void @worker.5() {\n}\ndefine internal %t9 @make.9.0() {\n}\n")
+    want := str.String.from("@t = global ptr @equal.3\ndefine internal void @drop.1(ptr %p) {\n  call void @drop.2(ptr %p)\n}\ndefine internal void @drop.2(ptr %p) {\n  call void @drop.1(ptr %p)\n}\ndefine internal i1 @equal.3(ptr %p) {\n  ret i1 true\n}\ndefine internal void @f.4() {\n  call void @drop.1(ptr null)\n}\ndefine internal void @worker.5() {\n}\n")
+    result := pruned(text.as_view())
+    expect(result.equals(want.as_view()))
+    again := pruned(want.as_view())
+    expect(again.equals(want.as_view()))
+}
+
+func test_prune_nothing() {
+    unpruned("")
+    unpruned("\n")
+    unpruned("declare void @drop.1(ptr)\n")
+    unpruned("define internal void @drop.1(ptr %p) {")
+}
+
+func unpruned(text: view[]u8) {
+    result := pruned(text)
+    expect(result.equals(text))
+}
+
+// Every worker must see an invalid function, wherever it falls.
+func test_parallel_validation() {
+    at := zero[Span]()
+    for bad in [0usize, 700usize, 1500usize, 2000usize] {
+        p := New()
+        p.Files.push(Source("main.kern", ""))
+        for i in 0usize..1501usize {
+            fn := NewFunction(str.String.new(), 0usize, Void, 0usize)
+            entry := fn.label()
+            fn.start(entry, at)
+            if i != bad { fn.effect(Return, 0usize, 0usize, 0usize, at) }
+            p.Funcs.push(fn)
+        }
+        expect(p.validate_module(false) == (bad == 2000usize))
+    }
+}
