@@ -1,0 +1,41 @@
+module ir
+import "std/str"
+
+// Entry and foreign bodies come last in source order but reserve unit
+// zero first. Equal jobs must keep their order, including across a merge.
+func test_unit_balance() {
+    p := New()
+    p.Entry = 5usize
+    for n in [1usize, 9usize, 9usize, 3usize, 20usize, 4usize, 4usize] {
+        fn := NewFunction(str.String.new(), 0usize, Void, 0usize)
+        fn.code.resize(n, zero[Step]())
+        p.Funcs.push(fn)
+    }
+    with unused := p.Funcs.at(4usize) { unused.Omitted = true }
+    with bridge := p.Funcs.at(6usize) { bridge.CName = str.String.from("bridge") }
+    part := partition(3usize)
+    none := Vec[usize].new()
+    p.balance_units(part, none.as_view())
+    // Loads after the two largest jobs are 8, 9, 9. The smaller jobs
+    // should go to zero and then one, the first of the tied units.
+    want := [1usize, 1usize, 2usize, 0usize, 0usize, 0usize, 0usize]
+    for i in 0usize..part.owners.len() { expect(part.owners.as_view()[i] == want[i]) }
+}
+
+func test_unit_cost() {
+    p := New()
+    array := NewLayout(Fixed, "array", 32usize, false)
+    array.Fields.push(U64)
+    array.ABI = array.measure(p.Layouts)
+    p.Layouts.push(array)
+    for ty in [U64, Aggregate] {
+        fn := NewFunction(str.String.new(), 0usize, ty, 0usize)
+        fn.code.push(Op(Call, ty, 2usize, 0usize, 0usize, zero[Span]()))
+        p.Funcs.push(fn)
+    }
+    none := [0usize, 0usize, 0usize]
+    shared := [0usize, 0usize, 48usize]
+    expect(p.unit_cost(0usize, none[:]) == p.unit_cost(1usize, none[:]))
+    expect(p.unit_cost(0usize, shared[:]) > p.unit_cost(0usize, none[:]))
+    expect(p.unit_cost(1usize, shared[:]) > p.unit_cost(0usize, shared[:]))
+}

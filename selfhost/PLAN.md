@@ -379,10 +379,13 @@ For an ordinary hosted `build`, Kern checks and optimizes the whole
 program before [partitioning the IR](ir/units.kern). Programs with
 fewer than 32 live functions or 24,000 IR instructions stay together.
 Above that threshold Kern targets 6,000 instructions per release unit
-and 16,000 per debug unit. It assigns large functions first, keeping
-the entry point and C bridges in unit zero. In release mode LLVM can
-also inline selected direct callees from other units. Each function
-has one owning definition.
+and 16,000 per debug unit. Unit zero reserves space for the entry
+point and C bridges. Kern then assigns the most expensive remaining
+function to the least loaded unit, breaking ties by source order
+and unit number. In debug mode the estimate counts IR instructions.
+Release estimates also account for basic blocks, possible inlining
+of short direct callees and large aggregate returns. Each function
+has one owning definition even when LLVM sees its body in other units.
 
 The [object workers](resolve/object_cache.kern) run up to 16 LLVM jobs,
 limited by available CPUs and the number of units. A separate worker
@@ -398,6 +401,22 @@ module use `KERN_CODEGEN_JOBS=1` without `--cache`. Saving LLVM with
 adding C sources also keeps the module together. The automatic clean
 build split does not apply to test runners, profiling, freestanding
 images or WebAssembly.
+
+To inspect individual Clang jobs on a split build, run this from the
+checkout root with a Clang that supports `-ftime-trace`.
+
+```sh
+KERN_ROOT="$PWD" python3 bench/dev/llvm_units.py selfhost/main.kern \
+  --selfhost dist/bootstrap/kern-self --rounds 3 > units.csv
+```
+
+The [profiler](../bench/dev/llvm_units.py) records each unit's LLVM
+text size, definition and import counts, and Clang timings in microseconds.
+Use `--reference PATH` to alternate between two compilers, or
+`--opt debug` for debug builds. By default the profiler builds the
+program without running it. Adding `--expect TEXT` runs each executable
+and checks its output. Trace times overlap across workers and exclude
+Kern's front end and final link. Measure whole builds without tracing.
 
 ### Reusing objects across builds
 

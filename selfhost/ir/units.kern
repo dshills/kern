@@ -68,7 +68,80 @@ impl Function {
     }
 }
 
+struct UnitWork { id: usize; cost: usize }
+
+// Stable largest-first assignment. Equal estimates retain source order.
+func sort_work(rows: edit[]UnitWork, buf: edit[]UnitWork) {
+    if len(rows) < 2usize { return }
+    mid := len(rows) / 2usize
+    sort_work(rows[:mid], buf[:mid])
+    sort_work(rows[mid:], buf[mid:])
+    if rows[mid - 1usize].cost >= rows[mid].cost { return }
+    left := 0usize
+    right := mid
+    for i in 0usize..len(rows) {
+        if left < mid && (right == len(rows) || rows[left].cost >= rows[right].cost) {
+            buf[i] = rows[left]
+            left = left + 1usize
+        } else {
+            buf[i] = rows[right]
+            right = right + 1usize
+        }
+    }
+    for i in 0usize..len(rows) { rows[i] = buf[i] }
+}
+
 impl Program {
+    // Estimate relative LLVM work, in IR steps. In release builds each
+    // basic block adds control-flow analysis, and LLVM can expand a short
+    // helper at every call. Charge only part of its size since many calls
+    // survive. Looking just one edge ahead also bounds recursive calls.
+    func unit_cost(view self, id: usize, share: view[]usize) -> usize {
+        cost := self.Funcs.get(id).code.len()
+        if len(share) == 0usize { return cost }
+        cost = cost + self.Funcs.get(id).labels.len() * 4usize
+        for s in self.Funcs.get(id).code.as_view() {
+            if s.op != Call || share[s.x] == 0usize { continue }
+            steps := share[s.x]
+            if steps > 128usize { steps = 128usize }
+            cost = cost + steps / 4usize
+            // Large inlined returns can expand into many scalar operations.
+            // Cap the estimate because LLVM can also keep them in memory.
+            if s.ty >= Aggregate {
+                words := representation(self.Layouts, s.ty).Size / 8usize
+                if words > 64usize { words = 64usize }
+                if words > 16usize { cost = cost + words * 6usize }
+            }
+        }
+        return cost
+    }
+
+    func balance_units(view self, part: edit[Partition], share: view[]usize) {
+        work := Vec[UnitWork].new()
+        loads := Vec[usize].new()
+        loads.resize(part.count, 0usize)
+        part.owners.resize(self.Funcs.len(), 0usize)
+        for i in 0usize..self.Funcs.len() {
+            if self.Funcs.get(i).Omitted { continue }
+            cost := self.unit_cost(i, share)
+            // Reserve every pinned body before assigning any movable one.
+            if i == self.Entry || self.Funcs.get(i).CName.len() != 0usize {
+                with load := loads.at(0usize) { load = load + cost }
+            } else { work.push(UnitWork { id: i, cost: cost }) }
+        }
+        scratch := Vec[UnitWork].new()
+        scratch.resize(work.len(), zero[UnitWork]())
+        sort_work(work.as_edit(), scratch.as_edit())
+        for item in work.as_view() {
+            best := 0usize
+            for j in 1usize..part.count {
+                if loads.as_view()[j] < loads.as_view()[best] { best = j }
+            }
+            part.owners.as_edit()[item.id] = best
+            with load := loads.at(best) { load = load + item.cost }
+        }
+    }
+
     func parallel_units(view self, units: edit[Vec[str.String]], options: HostedCode,
                         trim_prefix: view[]u8, target: view[]u8, jobs: usize) {
         if self.Funcs.len() < 32usize || options.Freestanding || options.Wasm || options.DebugInfo || options.Profile { return }
@@ -91,34 +164,22 @@ impl Program {
         if count < 2usize { return }
 
         part := partition(count)
-        loads := Vec[usize].new()
-        loads.resize(count, 0usize)
-        part.owners.resize(self.Funcs.len(), 0usize)
-        // Place large bodies first. Stable source order breaks ties.
-        for large in [true, false] {
-            for i in 0usize..self.Funcs.len() {
-                with fn := self.Funcs.get(i) {
-                    if fn.Omitted || (fn.code.len() >= 512usize) != large { continue }
-                    best := 0usize
-                    if i != self.Entry && fn.CName.len() == 0usize {
-                        for j in 1usize..count {
-                            if loads.as_view()[j] < loads.as_view()[best] { best = j }
-                        }
-                    }
-                    part.owners.as_edit()[i] = best
-                    with weight := loads.at(best) { weight = weight + fn.code.len() }
-                }
+        // Use the same eligibility decision for estimation and imports.
+        // Zero denotes a body that callers cannot import.
+        share := Vec[usize].new()
+        if options.Optimized {
+            for fn in self.Funcs.as_view() {
+                if !fn.Omitted && fn.share_body() { share.push(fn.code.len()) } else { share.push(0usize) }
             }
         }
+        self.balance_units(part, share.as_view())
         if options.Optimized {
-            share := Vec[bool].new()
-            for fn in self.Funcs.as_view() { share.push(!fn.Omitted && fn.share_body()) }
             part.copies.resize(self.Funcs.len(), 0usize)
             for i in 0usize..self.Funcs.len() {
                 if self.Funcs.get(i).Omitted { continue }
                 mask := 1usize << u32(part.owners.as_view()[i])
                 for s in self.Funcs.get(i).code.as_view() {
-                    if s.op == Call && share.as_view()[s.x] {
+                    if s.op == Call && share.as_view()[s.x] != 0usize {
                         with bits := part.copies.at(s.x) { bits = bits | mask }
                     }
                 }
