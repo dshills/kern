@@ -1922,3 +1922,43 @@ M4 passed Homebrew and Apple backend comparisons, parallel codegen,
 target checks, and LLD, fallback and system linker tests. This change
 only affects matching macOS debug jobs. The generated debug benchmark
 still misses 100 ms.
+
+### Fresh compiler and native kit qualification
+
+From a clean archive of `66c8291e`, successive release compilers matched
+byte for byte and checked their own source on both machines. Five rounds
+of realworld.py, one warmup. Times in ms. Both generated workloads still
+miss the 100/250 ms clean targets even though they finished ahead of Go.
+
+| Machine | Generated debug Kern / Go | Generated release Kern / Go | krg release | Compiler debug / release |
+| --- | ---: | ---: | ---: | ---: |
+| M4 Pro | 121.42 / 265.67 | 415.15 / 459.50 | 212.04 | 343.28 / 1467.78 |
+| Linux | 120.70 / 210.83 | 343.06 / 410.12 | 240.48 | 489.31 / 2209.41 |
+
+The source checkout had optional helpers that a native kit user could
+not build from the kit. Include their sources and builders, keep all
+three opt-in and document the required libraries. No automatic discovery
+of executables in a project directory.
+
+Relocated development kits built with the same source and the updated
+staging scripts. Used the kit compiler and standard library with
+`realworld.py -w krg-edit-test --rounds 12 --warmups 2`. Each setting
+used a separate session, measured sequentially. Each edit shifted lines
+and omitted eight unaffected tests. The default reused seven of eight
+objects and the worker configurations reused 31 of 32. Medians in ms.
+
+| Machine | Engine and helpers | Failure | Repair |
+| --- | --- | ---: | ---: |
+| M4 Pro | Native default | 144.43 | 146.13 |
+| M4 Pro | Native LLVM and LLD workers | 82.12 | 80.23 |
+| M4 Pro | LLVM worker and prewarmed JIT | 17.72 | 19.00 |
+| Linux | Native default | 62.92 | 62.89 |
+| Linux | Native LLVM and LLD workers | 17.82 | 17.89 |
+
+Both hosts rebuilt and repacked after relocation with identical archives,
+passed failed-update recovery without Go and ran address and thread
+sanitizer checks. Built the workers using only the extracted sources
+and local development libraries. Two successive example test requests
+passed on each platform, with worker activity and native fast linking
+confirmed. Apple silicon also passed both JIT requests. These optional
+configurations meet 25 ms for krg. Default native sessions still miss it.

@@ -59,6 +59,12 @@ fi
 tar -xzf "$name.tar.gz" -C "$tmp/another location"
 cd "$tmp/another location/$name"
 cmp "$root/CHANGELOG.md" CHANGELOG.md
+for source in kern-llvm-worker/worker.c kern-lld-worker/worker.cpp kern-jit-runner/runner.cpp; do
+    builder="tools/${source%/*}/build.sh"
+    test -x "$builder"
+    cmp "$root/$builder" "$builder"
+    cmp "$root/tools/$source" "tools/$source"
+done
 if [[ -n $(find . \( -name '*.go' -o -name go.mod -o -name kern0 -o -name kern-front \) -print) ]]; then
     echo 'Go bootstrap files in the package' >&2; exit 1
 fi

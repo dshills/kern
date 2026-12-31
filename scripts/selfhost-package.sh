@@ -76,7 +76,7 @@ fi
 # ordering and timestamps, including the relative links and gzip header.
 find "$name" -type d -exec chmod 755 {} +
 find "$name" -type f -exec chmod 644 {} +
-chmod 755 "$boot/kern-seed" "$name"/scripts/*.sh
+chmod 755 "$boot/kern-seed" "$name"/scripts/*.sh "$name"/tools/*/build.sh
 find "$name" -exec touch -h -t 200001010000.00 {} +
 if [[ $(tar --version) == *'GNU tar'* ]]; then
     owner=(--owner=0 --group=0 --numeric-owner)

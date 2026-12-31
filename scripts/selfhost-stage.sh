@@ -26,5 +26,14 @@ cp runtime/hosted/src/*.[ch] "$tree/runtime/hosted/src/"
 cp scripts/selfhost-{build,rebuild,recovery,stage,package,xcode}.sh "$tree/scripts/"
 cp tests/run/capability_stdlib.{kern,out} "$tree/tests/run/"
 cp tests/ffi/roundtrip.{kern,c,out} "$tree/tests/ffi/"
+# Include only the optional worker sources. Recipients can build helpers
+# for their installed LLVM without packing host-specific binaries.
+for tool in kern-llvm-worker kern-lld-worker kern-jit-runner; do
+    mkdir -p "$tree/tools/$tool"
+    cp "tools/$tool/build.sh" "$tree/tools/$tool/"
+done
+cp tools/kern-llvm-worker/worker.c "$tree/tools/kern-llvm-worker/"
+cp tools/kern-lld-worker/worker.cpp "$tree/tools/kern-lld-worker/"
+cp tools/kern-jit-runner/runner.cpp "$tree/tools/kern-jit-runner/"
 cp LICENSE CHANGELOG.md "$tree/"
 cp selfhost/PACKAGE.md "$tree/README.md"
