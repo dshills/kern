@@ -83,12 +83,14 @@ func TestSelfhostTestBacktrace(t *testing.T) {
 		Tests []struct{ Runs []backtraceRecord }
 	}
 	clean(1, &suite, "test", "--backtrace", "--trim-paths", "--run=fail", "app.kern")
-	if len(suite.Tests) != 1 || len(suite.Tests[0].Runs) != 2 {
-		t.Fatalf("expected both optimizations: %+v", suite)
+	if len(suite.Tests) != 1 || len(suite.Tests[0].Runs) != 4 {
+		t.Fatalf("expected both engines and optimizations: %+v", suite)
 	}
 	runs := suite.Tests[0].Runs
-	if functions(runs[0]) != want || !strings.HasSuffix(functions(runs[1]), "app.test_fail") {
-		t.Fatalf("unexpected traces: %+v", runs)
+	for _, i := range []int{0, 2} {
+		if functions(runs[i]) != want || !strings.HasSuffix(functions(runs[i+1]), "app.test_fail") {
+			t.Fatalf("unexpected traces: %+v", runs)
+		}
 	}
 	human := sourceCommand(t, dir, nil, 1, "test", "--backtrace", "--human", "--opt=debug", "app.kern")
 	if !strings.Contains(string(human), "\n  at app.fail (app.kern:2)\n  at app.test_fail (app_test.kern:2)") {
@@ -105,7 +107,7 @@ func TestSelfhostTestBacktrace(t *testing.T) {
 	t.Setenv("KERN_BACKTRACE", "0")
 	suite.Tests = nil
 	clean(1, &suite, "test", "--backtrace", "--run=fail", "--opt=debug", "app.kern")
-	if len(suite.Tests) != 1 || len(suite.Tests[0].Runs) != 1 || suite.Tests[0].Runs[0].Backtrace.Frames != nil {
+	if len(suite.Tests) != 1 || len(suite.Tests[0].Runs) != 2 || suite.Tests[0].Runs[0].Backtrace.Frames != nil || suite.Tests[0].Runs[1].Backtrace.Frames != nil {
 		t.Fatalf("trace enabled despite runtime override: %+v", suite)
 	}
 }

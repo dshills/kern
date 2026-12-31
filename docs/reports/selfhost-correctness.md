@@ -42,6 +42,36 @@ native compiler tests finished with zero live allocations, and all
 253 top-level self-hosting tests passed. Both kits reproduced their
 archives after relocation and recovered from a broken source update.
 
+## Comparing test engines by default
+
+At `ee8bb99` the Kern-built driver ran ordinary tests in native debug
+and release. Both could pass despite an interpreter disagreement. The
+[runner](../../selfhost/resolve/suite.kern) now compares both engines at
+both optimization levels, including the final input after shrinking a
+property failure. The [matrix tests](../../tests/selfhost_matrix_test.go)
+change a single byte after the 64 KiB report limit on the third run.
+They also exercise shorter and longer output while both pipes are busy.
+
+That change exposed a second defect. A one-second interpreted test
+printed a line and started a shell that waited two seconds before writing
+a file. The old supervisor lost the line and allowed the shell to finish.
+The [interpreter supervisor](../../selfhost/resolve/trial_io.kern) now
+keeps partial output and ends the test process group on timeout. The
+[regression](../../tests/selfhost_json_test.go) checks the line in both
+engines and verifies the file never appears.
+
+To repeat the comparison with a rebuilt compiler and Clang on PATH, run
+
+```sh
+dist/bootstrap/kern-self test --jobs=4 selfhost/main.kern
+```
+
+On macOS arm64 and Linux x86-64 all 130 compiler tests passed in each
+configuration. With Clang removed from PATH the default reports a
+skipped native engine. An explicit native request fails. The supervisors
+compare overflow bytes directly using a temporary file. This bounds
+memory but uses disk space proportional to the first run's excess output.
+
 ## Native trap locations through library calls
 
 At `1b051d9`, the [hosted runner](../../scripts/selfhost-fixtures.sh)

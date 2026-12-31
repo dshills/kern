@@ -1,0 +1,174 @@
+// Interpreted tests run in a fresh compiler process. The ordinary
+// Command.output_timeout API drops partial output and only stops its
+// direct child. A test needs its own process group and bounded capture.
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+import "std/time"
+
+extern "C" func setpgid(pid: i32, group: i32) -> i32
+extern "C" func kill(pid: i32, signal: i32) -> i32
+
+contract { requires "called in a fresh test worker before executing the guest" }
+func trial_group() -> bool {
+    unsafe { return setpgid(0i32, 0i32) == 0i32 }
+}
+
+contract { requires "child is an unreaped trial owned by this supervisor" }
+func stop_trial(child: edit[process.Child]) -> Result[(), io.IoErr] {
+    id := i32(child.id())
+    if id <= 1i32 { return Err(io.err_of(5i32)) }
+    // The deadline can precede setpgid. Also stop the worker directly.
+    unsafe { sent := kill(-id, 9i32) }
+    child.kill()?
+    status := child.wait_timeout(time.nanos(18446744073709551615u64))?
+    return Ok(())
+}
+
+const trial_limit: usize = 65536usize
+
+struct TrialLog nocopy {
+    data: Vec[u8]; errors: Vec[u8]; spill: io.File; opened: bool; writing: bool
+}
+
+impl TrialLog {
+    // Keep the same five-byte header and exact overflow format as the
+    // native test supervisor. Only the first configuration writes.
+    func append_output(edit self, chunk: view[]u8, path: view[]u8) -> Result[(), io.IoErr] {
+        room := trial_limit + 5usize - self.data.len()
+        if len(chunk) <= room { self.data.extend(chunk); return Ok(()) }
+        self.data.extend(chunk[:room])
+        with header := self.data.as_edit() { header[3usize] = 1u8 }
+        if len(path) == 0usize || self.data.as_view()[4usize] != 0u8 { return Ok(()) }
+        if !self.opened {
+            if self.writing {
+                opts := io.options()
+                opts.write = true
+                opts.create_new = true
+                self.spill = io.open(path, opts)?
+            } else {
+                if !regular(path) {
+                    with header := self.data.as_edit() { header[4usize] = 1u8 }
+                    return Ok(())
+                }
+                self.spill = io.open_read(path)?
+            }
+            self.opened = true
+        }
+        if self.writing { return self.spill.write_all(chunk[room:]) }
+        var other: [8192]u8 = zero()
+        at := room
+        while at < len(chunk) {
+            n := self.spill.read(other[:len(chunk) - at])?
+            if n == 0usize || !str.equal(other[:n], chunk[at:at+n]) {
+                with header := self.data.as_edit() { header[4usize] = 1u8 }
+                break
+            }
+            at = at + n
+        }
+        return Ok(())
+    }
+
+    // Keep the launch marker and at least the final 64 KiB of stderr.
+    func append_error(edit self, chunk: view[]u8, prefix: usize) {
+        if self.errors.len() >= 2usize * trial_limit + prefix {
+            next := Vec[u8].new()
+            next.extend(self.errors.as_view()[:prefix])
+            next.extend(self.errors.as_view()[self.errors.len() - trial_limit:])
+            self.errors = take(next)
+        }
+        self.errors.extend(chunk)
+    }
+
+    func drain(edit self, child: edit[process.Child], end: time.Deadline, path: view[]u8) -> Result[(), io.IoErr] {
+        so := child.take_stdout()?
+        err := child.take_stderr()?
+        ready := trial_ready()
+        var buf: [8192]u8 = zero()
+        done := false
+        limit := end
+        while true {
+            progress := false
+            match so.read_timeout(buf, time.nanos(0u64))? {
+                Some(n) => { if n != 0usize { self.append_output(buf[:n], path)?; progress = true } }
+                None => {}
+            }
+            match err.read_timeout(buf, time.nanos(0u64))? {
+                Some(n) => { if n != 0usize { self.append_error(buf[:n], ready.len()); progress = true } }
+                None => {}
+            }
+            if done {
+                // A descendant may retain a pipe past normal exit.
+                if !progress || limit.expired() { break }
+                continue
+            }
+            match child.try_wait()? {
+                Some(st) => {
+                    with header := self.data.as_edit() {
+                        match st {
+                            Exited(code) => header[0usize] = u8(code)
+                            Signaled(sig) => header[1usize] = u8(sig)
+                        }
+                    }
+                    done = true
+                }
+                None => {
+                    if end.expired() {
+                        stop_trial(child)?
+                        with header := self.data.as_edit() { header[2usize] = 1u8 }
+                        done = true
+                    } else if !progress { time.sleep(time.millis(1u64)) }
+                }
+            }
+            if done { limit = time.after(time.millis(100u64)) }
+        }
+        if self.data.as_view()[2usize] == 0u8 && !str.starts_with(self.errors.as_view(), ready.as_view()) {
+            return Err(io.err_of(5i32))
+        }
+        return Ok(())
+    }
+}
+
+func trial_input_worker(pipe: own process.Pipe, image: view[]u8) -> Result[(), io.IoErr] {
+    return pipe.write_all(image)
+}
+
+func collect_trial(cmd: edit[process.Command], image: view[]u8, timeout: u64, path: view[]u8, writing: bool) -> Result[TrialLog, io.IoErr] {
+    end := time.after(time.seconds(timeout))
+    cmd.stdin(process.Stdio.Piped)
+    cmd.stdout(process.Stdio.Piped)
+    cmd.stderr(process.Stdio.Piped)
+    child := cmd.spawn()?
+    log := TrialLog { data: Vec[u8].new(), errors: Vec[u8].new(), spill: io.file_of(-1i32), opened: false, writing: writing }
+    log.data.resize(5usize, 0u8)
+    input := child.take_stdin()?
+    with scope := thread.scope() {
+        match scope.spawn(trial_input_worker, input, image) {
+            Err(e) => { stop_trial(child)?; return Err(io.err_of(5i32)) }
+            Ok(writer) => {
+                match log.drain(child, end, path) {
+                    Err(e) => {
+                        match child.try_wait()? {
+                            None => { stopped := stop_trial(child) }
+                            Some(st) => {}
+                        }
+                        return Err(e)
+                    }
+                    Ok(u) => {}
+                }
+                sent := writer.get()
+                if log.data.as_view()[2usize] == 0u8 { sent? }
+            }
+        }
+    }
+    if log.opened {
+        file := replace(log.spill, io.file_of(-1i32))
+        if !writing {
+            var extra: [1]u8 = zero()
+            if file.read(extra)? != 0usize { with header := log.data.as_edit() { header[4usize] = 1u8 } }
+        }
+        file.close()?
+    }
+    return Ok(log)
+}

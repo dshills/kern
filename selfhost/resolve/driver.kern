@@ -18,7 +18,7 @@ struct Driver nocopy {
     clock: Option[u64]
     hit_path: str.String; hit_bytes: usize
     debug_trial: Vec[u8]; release_trial: Vec[u8]
-    auto_tests: bool; interp_tests: bool; deterministic: bool; det_runs: usize; det_seed: Option[u64]; trial: Option[usize]; trial_tag: Option[u64]
+    auto_tests: bool; dual_tests: bool; skip_native: bool; interp_tests: bool; deterministic: bool; det_runs: usize; det_seed: Option[u64]; trial: Option[usize]; trial_tag: Option[u64]
     cases: usize; seed: Option[u64]; capture: bool; replay: bool; guided: bool; tape: Vec[u64]
     machine: bool; wire: str.String; write_format: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
     filter: TestFilter; flag_error: str.String; target: str.String
@@ -56,7 +56,7 @@ func new_driver(cmd: view[]u8) -> Driver {
     if debugger || profile || str.equal(cmd, "emit-llvm") || str.equal(cmd, "build") || str.equal(cmd, "run") { emit = EMIT_LLVM }
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
     dev := str.equal(cmd, "dev")
-    return Driver { hit_path: str.String.new(), hit_bytes: 0usize, clock: None, debug_trial: Vec[u8].new(), release_trial: Vec[u8].new(), auto_tests: false, interp_tests: false, deterministic: false, det_runs: 0usize, det_seed: None, trial: None, trial_tag: None,
+    return Driver { hit_path: str.String.new(), hit_bytes: 0usize, clock: None, debug_trial: Vec[u8].new(), release_trial: Vec[u8].new(), auto_tests: false, dual_tests: false, skip_native: false, interp_tests: false, deterministic: false, det_runs: 0usize, det_seed: None, trial: None, trial_tag: None,
         image: new_image(), rules: NameTable.new(), baseline: str.String.new(), update: false, reach_roots: Vec[str.String].new(), ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
         guided: false, machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
@@ -275,7 +275,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
             } else if !cfg.dev && cfg.build && str.starts_with(arg, "--emit-llvm=") {
                 if len(arg) == 12usize { return false }
                 cfg.llvm = absolute(cwd, arg[12usize:])
-            } else if !cfg.dev && (cfg.run || cfg.build || cfg.test) && str.equal(arg, "--test-hooks") {
+            } else if !cfg.dev && (cfg.run || cfg.build) && str.equal(arg, "--test-hooks") {
                 cfg.hooks = true
             } else if !cfg.dev && (cfg.run || cfg.build || cfg.test) && str.starts_with(arg, "--c-source=") {
                 if !str.ends_with(arg, ".c") { return false }

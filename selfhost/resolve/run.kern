@@ -173,7 +173,7 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     if cfg.emit == GATE { return run_gate(cfg, cwd, root.as_view(), entries) }
     if cfg.check || cfg.build || cfg.run || cfg.test || (wasm && cfg.emit == EMIT_ASM) { cfg.rules = replace(defaults.rules, NameTable.new()) }
     if cfg.stack == 0u64 { cfg.stack = defaults.stack }
-    if cfg.opt == 0usize { cfg.opt = defaults.opt }
+    if !cfg.test && cfg.opt == 0usize { cfg.opt = defaults.opt }
     if cfg.guided && cfg.opt == 0usize { cfg.opt = DEBUG_BUILD }
     if cfg.hooks && (cfg.opt == RELEASE_BUILD || (cfg.test && cfg.opt == 0usize)) {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "--test-hooks requires --opt=debug", 2i32)
@@ -302,7 +302,7 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     }
     if checks.graph.len() != 0usize && errors.len() == 0usize { checks.save(g) }
     tag := 0u64
-    if cfg.interp_tests && errors.len() == 0usize {
+    if (cfg.interp_tests || cfg.dual_tests) && errors.len() == 0usize {
         tag = trial_sources(g)
         match cfg.trial_tag {
             None => cfg.trial_tag = Some(tag)

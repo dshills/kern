@@ -105,6 +105,7 @@ func trial_ready() -> str.String { return str.String.from("kern-test-ready\n") }
 func run_trial(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], ordinal: usize) -> Result[i32, io.IoErr] {
     // Tests own the entire pipe. For an application, read exactly the
     // image length so the guest sees its own stdin, including binary data.
+    if cfg.test && !trial_group() { return Ok(3i32) }
     data := Vec[u8].new()
     if cfg.run {
         input := io.stdin()
@@ -173,7 +174,7 @@ func dev_worker(cfg: view[Driver], cmd: edit[process.Command], action: view[]u8)
 // A trap, exit, blocked syscall or change to signal dispositions belongs
 // to this trial only. No shell, native linker or Go executable is needed.
 func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Option[u64],
-                    property: bool, tape: view[]u8, hits: view[]u8) -> Result[Observation, io.IoErr] {
+                    property: bool, tape: view[]u8, hits: view[]u8, spill: view[]u8) -> Result[Observation, io.IoErr] {
     args := io.args()
     cmd := process.Command.new(args.get(0usize).as_view())
     if cfg.dev {
@@ -209,30 +210,11 @@ func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Opti
     }
     if property { cmd.env_set("KERN_PROP_TAPE", tape) }
     started := time.now()
-    output := cmd.output_timeout(cfg.trial_input(release), time.seconds(cfg.timeout))?
-    data := Vec[u8].new()
-    data.resize(5usize, 0u8)
-    stderr := Vec[u8].new()
+    log := collect_trial(cmd, cfg.trial_input(release), cfg.timeout, spill, !release || cfg.opt == RELEASE_BUILD)?
     offset := 0usize
-    match output {
-        None => { with header := data.as_edit() { header[2usize] = 1u8 } }
-        Some(raw) => {
-            ready := trial_ready()
-            if !str.starts_with(raw.stderr.as_view(), ready.as_view()) { return Err(io.err_of(5i32)) }
-            offset = ready.len()
-            with header := data.as_edit() {
-                match raw.status {
-                    Exited(code) => header[0usize] = u8(code)
-                    Signaled(sig) => header[1usize] = u8(sig)
-                }
-                if raw.stdout.len() > 65536usize { header[3usize] = 1u8 }
-            }
-            // Compare all bytes, including differences beyond the report cap.
-            data.extend(raw.stdout.as_view())
-            stderr = take(raw.stderr)
-        }
-    }
-    row := observe(cfg, data.as_view(), stderr.as_view()[offset:], release, started.elapsed().as_millis(), 0usize, false)
+    if log.data.as_view()[2usize] == 0u8 { ready := trial_ready(); offset = ready.len() }
+    row := observe(cfg, log.data.as_view(), log.errors.as_view()[offset:], release, started.elapsed().as_millis(), 0usize, false)
+    row.interpreted = true
     if len(hits) != 0usize {
         // A deadline can expire before the worker finishes creating the
         // map. Count only a complete bitmap, never part of the guest log.
@@ -250,16 +232,17 @@ func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Opti
     return Ok(row)
 }
 
-func run_schedules(cfg: view[Driver], test: edit[TestSpec]) -> Result[Vec[Observation], io.IoErr] {
+func run_schedules(cfg: view[Driver], test: edit[TestSpec], path: view[]u8) -> Result[Vec[Observation], io.IoErr] {
     kinds := trap_kinds()
     expected := trap_name(test.expected, kinds.as_view())
     runs := Vec[Observation].new()
     for i in 0usize..test.schedule.runs {
         runs.clear()
+        discard_file(path)
         seed := wrapping_add(test.schedule.seed, u64(i))
-        if cfg.opt != RELEASE_BUILD { runs.push(vm_observation(cfg, test.ordinal, false, Some(seed), false, "", "")?) }
+        if cfg.opt != RELEASE_BUILD { runs.push(vm_observation(cfg, test.ordinal, false, Some(seed), false, "", "", path)?) }
         if cfg.opt != DEBUG_BUILD && test.expected != 8usize {
-            runs.push(vm_observation(cfg, test.ordinal, true, Some(seed), false, "", "")?)
+            runs.push(vm_observation(cfg, test.ordinal, true, Some(seed), false, "", "", path)?)
         }
         result := verdict(expected.as_view(), runs)
         if !result.equals("pass") {

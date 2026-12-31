@@ -14,7 +14,34 @@ struct Observation nocopy {
     output: Vec[u8]; truncated: bool; different: bool; coverage: Vec[u8]
 }
 
+// The same ordered configurations drive compilation, execution and the
+// report. A persistent dev session and replay of a schedule use one engine.
+struct TestMode { interpreted: bool; release: bool }
+
+impl Driver {
+    func test_modes(view self) -> Vec[TestMode] {
+        modes := Vec[TestMode].new()
+        for interpreted in [true, false] {
+            if !self.dual_tests && interpreted != self.interp_tests { continue }
+            if self.opt != RELEASE_BUILD { modes.push(TestMode { interpreted: interpreted, release: false }) }
+            if self.opt != DEBUG_BUILD { modes.push(TestMode { interpreted: interpreted, release: true }) }
+        }
+        return modes
+    }
+}
+
 func run_suite(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]]) -> Result[i32, io.IoErr] {
+    if !cfg.interp_tests {
+        cfg.dual_tests = cfg.auto_tests && !cfg.guided && cfg.companions.len() == 0usize
+        if tool_path("clang", false).len() == 0usize {
+            if !cfg.auto_tests || cfg.companions.len() != 0usize {
+                return problem(cfg, "", "CLI_INVALID_FLAGS", "native tests require clang on PATH", 2i32)
+            }
+            cfg.skip_native = true
+            cfg.dual_tests = false
+            cfg.interp_tests = true
+        }
+    }
     dir := io.make_temp_dir("kern-tests-")?
     debug := io.join(dir.as_view(), "debug")
     release := io.join(dir.as_view(), "release")
@@ -47,19 +74,26 @@ func overflow_path(debug: view[]u8, i: usize) -> str.String {
 
 func suite_in(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]],
               debug: view[]u8, release: view[]u8, tests: edit[Vec[TestSpec]]) -> Result[i32, io.IoErr] {
-    if cfg.opt != RELEASE_BUILD {
-        cfg.output = str.String.from(debug)
-        code := compile(cfg, root, entries, false, tests)?
-        if code != 0i32 { return Ok(code) }
-    }
-    if cfg.opt != DEBUG_BUILD {
-        cfg.output = str.String.from(release)
-        if cfg.opt == RELEASE_BUILD {
-            code := compile(cfg, root, entries, true, tests)?
+    modes := cfg.test_modes()
+    first := true
+    for mode in modes.as_view() {
+        if !mode.interpreted && cfg.interp_tests && !cfg.dual_tests { break }
+        cfg.interp_tests = mode.interpreted
+        if mode.release { cfg.output = str.String.from(release) } else { cfg.output = str.String.from(debug) }
+        if first {
+            code := compile(cfg, root, entries, mode.release, tests)?
             if code != 0i32 { return Ok(code) }
+            first = false
+            // Only a selected schedule directive forces the entire suite
+            // into the interpreter. A filter can remove that directive.
+            if cfg.dual_tests {
+                for test in tests.as_view() {
+                    if test.schedule.runs != 0usize { cfg.dual_tests = false; break }
+                }
+            }
         } else {
             other := Vec[TestSpec].new()
-            code := compile(cfg, root, entries, true, other)?
+            code := compile(cfg, root, entries, mode.release, other)?
             if code != 0i32 { return Ok(code) }
             if !same_tests(tests, other) {
                 return problem(cfg, "", "INTERNAL", "test discovery changed between builds", 3i32)
@@ -133,11 +167,13 @@ func observe_suite(cfg: view[Driver], root: view[]u8, debug: view[]u8, release: 
     rows := Vec[Vec[Observation]].new()
     for i in 0usize..tests.len() { rows.push(Vec[Observation].new()) }
     if tests.len() != 0usize {
-        // Release compares overflow bytes against the completed debug files.
-        // The scope boundary is also the barrier between configurations.
+        // Every subsequent run compares overflow with the first run.
+        // The scope boundary is the barrier between configurations.
         pool := Mutex[SuiteQueue].new(SuiteQueue { next: 0usize, failure: None, rows: take(rows) })
-        if cfg.opt != RELEASE_BUILD { execute_tests(cfg, debug, debug, false, tests, pool)? }
-        if cfg.opt != DEBUG_BUILD { execute_tests(cfg, release, debug, true, tests, pool)? }
+        modes := cfg.test_modes()
+        for mode in modes.as_view() {
+            if mode.release { execute_tests(cfg, release, debug, mode, tests, pool)? } else { execute_tests(cfg, debug, debug, mode, tests, pool)? }
+        }
         with q := pool.lock() { rows = take(q.rows) }
     }
     // Properties compare matching inputs across modes and shrink in a
@@ -145,7 +181,8 @@ func observe_suite(cfg: view[Driver], root: view[]u8, debug: view[]u8, release: 
     for i in 0usize..tests.len() {
         if cfg.opt == RELEASE_BUILD && tests.get(i).expected == 8usize { continue }
         if tests.get(i).schedule.runs != 0usize {
-            runs := run_schedules(cfg, tests.at(i))?
+            path := overflow_path(debug, i)
+            runs := run_schedules(cfg, tests.at(i), path.as_view())?
             with row := rows.at(i) { row = runs }
             continue
         }
@@ -181,7 +218,7 @@ func same_tests(a: view[Vec[TestSpec]], b: view[Vec[TestSpec]]) -> bool {
 // its output are independent, and never hold up another worker's claim.
 struct SuiteQueue nocopy { next: usize; failure: Option[io.IoErr]; rows: Vec[Vec[Observation]] }
 
-func execute_tests(cfg: view[Driver], binary: view[]u8, debug: view[]u8, release: bool,
+func execute_tests(cfg: view[Driver], binary: view[]u8, debug: view[]u8, mode: TestMode,
                    tests: view[Vec[TestSpec]], pool: view[Mutex[SuiteQueue]]) -> Result[(), io.IoErr] {
     jobs := cfg.jobs
     if jobs == 0usize { jobs = thread.available_parallelism() }
@@ -191,12 +228,12 @@ func execute_tests(cfg: view[Driver], binary: view[]u8, debug: view[]u8, release
         // The caller participates. If a worker cannot start, the remaining
         // threads can still drain the queue without losing a test.
         for i in 1usize..jobs {
-            match scope.spawn(test_worker, cfg, binary, debug, release, tests, pool) {
+            match scope.spawn(test_worker, cfg, binary, debug, mode, tests, pool) {
                 Ok(handle) => drop(handle)
                 Err(e) => break
             }
         }
-        test_worker(cfg, binary, debug, release, tests, pool)
+        test_worker(cfg, binary, debug, mode, tests, pool)
     }
     with q := pool.lock() {
         match q.failure { Some(err) => return Err(err); None => {} }
@@ -204,7 +241,7 @@ func execute_tests(cfg: view[Driver], binary: view[]u8, debug: view[]u8, release
     return Ok(())
 }
 
-func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, release: bool,
+func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, mode: TestMode,
                  tests: view[Vec[TestSpec]], pool: view[Mutex[SuiteQueue]]) {
     timeout := str.String.new()
     timeout.push_u64(cfg.timeout)
@@ -215,9 +252,9 @@ func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, release: 
             if i >= tests.len() { return }
             q.next = i + 1usize
         }
-        if tests.get(i).schedule.runs != 0usize || tests.get(i).property.cases != 0usize || (release && tests.get(i).expected == 8usize) { continue }
+        if tests.get(i).schedule.runs != 0usize || tests.get(i).property.cases != 0usize || (mode.release && tests.get(i).expected == 8usize) { continue }
         path := overflow_path(debug, i)
-        match run_observed(cfg, binary, path.as_view(), tests.get(i).ordinal, timeout.as_view(), release, false, "", false) {
+        match run_observed(cfg, binary, path.as_view(), tests.get(i).ordinal, timeout.as_view(), mode, false, "", false) {
             Ok(run) => { with q := pool.lock() { q.rows.at(i).push(run) } }
             Err(err) => { stop_suite(pool, err); return }
         }
@@ -227,17 +264,19 @@ func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, release: 
 // The child observes only the tape for its own trial. The compiler and
 // other workers never mutate their process-wide environment.
 func run_observed(cfg: view[Driver], binary: view[]u8, path: view[]u8, ordinal: usize,
-                  timeout: view[]u8, release: bool, property: bool, tape: view[]u8, guided: bool) -> Result[Observation, io.IoErr] {
-    if cfg.interp_tests {
-        if guided { return vm_observation(cfg, ordinal, release, None, property, tape, path) }
-        return vm_observation(cfg, ordinal, release, None, property, tape, "")
+                  timeout: view[]u8, mode: TestMode, property: bool, tape: view[]u8, guided: bool) -> Result[Observation, io.IoErr] {
+    release := mode.release
+    if mode.interpreted {
+        if guided { return vm_observation(cfg, ordinal, release, None, property, tape, path, "") }
+        if !cfg.dual_tests && cfg.opt != 0usize { return vm_observation(cfg, ordinal, release, None, property, tape, "", "") }
+        return vm_observation(cfg, ordinal, release, None, property, tape, "", path)
     }
     index := str.String.new()
     index.push_u64(u64(ordinal))
     cmd := process.Command.new(binary)
     cmd.arg("--kern-observe")
     cmd.arg(timeout)
-    if guided { cmd.arg("g") } else if cfg.opt != 0usize { cmd.arg("n") } else if release { cmd.arg("r") } else { cmd.arg("w") }
+    if guided { cmd.arg("g") } else if cfg.dual_tests { cmd.arg("r") } else if cfg.opt != 0usize { cmd.arg("n") } else if release { cmd.arg("r") } else { cmd.arg("w") }
     cmd.arg(path)
     cmd.arg(index.as_view())
     if property { cmd.env_set("KERN_PROP_TAPE", tape) }

@@ -17,7 +17,9 @@ func verdict(expected: view[]u8, runs: view[Vec[Observation]]) -> str.String {
     for run in runs.as_view() {
         if run.outcome.equals("timeout") { return str.String.from("timeout") }
     }
-    if runs.len() == 2usize && !agree(runs.get(0usize), runs.get(1usize)) { return str.String.from("mismatch") }
+    for i in 1usize..runs.len() {
+        if !agree(runs.get(0usize), runs.get(i)) { return str.String.from("mismatch") }
+    }
     with first := runs.get(0usize) {
         if len(expected) == 0usize && first.outcome.equals("return") { return str.String.from("pass") }
         if first.outcome.equals("trap") && first.kind.equals(expected) { return str.String.from("pass") }
@@ -110,10 +112,18 @@ func report_suite(cfg: view[Driver], tests: view[Vec[TestSpec]], rows: view[Vec[
     body := str.String.new()
     if cfg.machine {
         body.push_str("{\"configurations\":[")
-        if cfg.opt != RELEASE_BUILD { configuration(false, cfg.interp_tests, body); body.push(125u8) }
-        if cfg.opt == 0usize { body.push(44u8) }
-        if cfg.opt != DEBUG_BUILD { configuration(true, cfg.interp_tests, body); body.push(125u8) }
-        body.push_str("],\"skipped\":[],\"tests\":[")
+        modes := cfg.test_modes()
+        for i in 0usize..modes.len() {
+            if i != 0usize { body.push(44u8) }
+            mode := modes.as_view()[i]
+            configuration(mode.release, mode.interpreted, body)
+            body.push(125u8)
+        }
+        body.push_str("],\"skipped\":[")
+        if cfg.skip_native { body.push_str("{\"engine\":\"native\",\"reason\":\"clang not found on PATH\"}") }
+        body.push_str("],\"tests\":[")
+    } else if cfg.skip_native {
+        body.push_str("SKIP native: clang not found on PATH\n")
     }
     for i in 0usize..tests.len() {
         if cfg.machine && i != 0usize { body.push(44u8) }
@@ -165,8 +175,9 @@ func human_test(name: view[]u8, status: view[]u8, expected: view[]u8, runs: view
     o.push_str(name)
     if str.equal(status, "pass") || runs.len() == 0usize { return }
     pick := 0usize
-    if str.equal(status, "mismatch") || (str.equal(status, "timeout") && !runs.get(0usize).outcome.equals("timeout")) {
-        pick = 1usize
+    for i in 0usize..runs.len() {
+        if str.equal(status, "timeout") && runs.get(i).outcome.equals("timeout") { pick = i; break }
+        if str.equal(status, "mismatch") && i != 0usize && !agree(runs.get(0usize), runs.get(i)) { pick = i; break }
     }
     with r := runs.get(pick) {
         if r.interpreted { o.push_str(": interp/") } else { o.push_str(": native/") }
@@ -184,7 +195,8 @@ func human_test(name: view[]u8, status: view[]u8, expected: view[]u8, runs: view
         if r.message.len() != 0usize { o.push(32u8); json.write_string(r.message.as_view(), o) }
     }
     if str.equal(status, "mismatch") {
-        if runs.get(0usize).interpreted { o.push_str(" (interp/debug ") } else { o.push_str(" (native/debug ") }
+        if runs.get(0usize).interpreted { o.push_str(" (interp/") } else { o.push_str(" (native/") }
+        if runs.get(0usize).release { o.push_str("release ") } else { o.push_str("debug ") }
         o.push_str(runs.get(0usize).outcome.as_view())
         o.push(41u8)
     } else if len(expected) != 0usize {

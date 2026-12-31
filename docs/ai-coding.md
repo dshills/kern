@@ -22,8 +22,9 @@ and tells you which question still needs a benchmark.
 
 ## Run an edit, a failure and a repair
 
-Use the [Go reference CLI from this checkout](getting-started.md) on
-`PATH`. Run from the repository root. This Python 3 client uses only the
+Put `kern` from the [native kit](../selfhost/PACKAGE.md) or the
+[Go reference CLI](getting-started.md) on `PATH`. Run from the
+repository root. This Python 3 client uses only the
 standard library. It copies the [stack project](../examples/testing/)
 to a temporary directory, changes `Stack.Len` to always return zero, then
 restores the implementation. The tests stay the same throughout.
@@ -87,8 +88,9 @@ cycle result. See the [reply fields](dev.md#reading-replies).
 
 Use selection for isolated tests. An external file, service or clock can
 change without a source edit. Before handoff, run the full suite without
-selection. With Clang installed, the reference driver compares the
-interpreter and native builds in debug and release.
+selection. With Clang installed, both drivers compare interpreter and
+native runs in debug and release. Check `result.skipped` before assuming
+both engines ran.
 
 ```sh
 (cd examples/testing && kern test --human)

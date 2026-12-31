@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -89,8 +90,11 @@ func guidedMarker(t *testing.T) {
 		t.Helper()
 		var r testrun.Result
 		run(status, &r, append([]string{"test", "--run=marker"}, flags...)...)
-		if len(r.Configurations) != 1 || r.Configurations[0] != (testrun.Config{Engine: "native", Opt: "debug"}) ||
-			len(r.Tests) != 1 || r.Tests[0].Name != name || r.Tests[0].Prop == nil {
+		want := []testrun.Config{testrun.AllConfigs[0], testrun.AllConfigs[2]}
+		if slices.Contains(flags, "--fuzz") {
+			want = want[1:]
+		}
+		if !reflect.DeepEqual(r.Configurations, want) || len(r.Tests) != 1 || r.Tests[0].Name != name || r.Tests[0].Prop == nil {
 			t.Fatalf("unexpected marker result: %+v", r)
 		}
 		return r.Tests[0].Prop

@@ -140,7 +140,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [--backtrace] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
 | `run [--engine=native\|interp] [--target=TRIPLE] [--backtrace] [FILE...] [-- ARG...]` | By default, compile in a temporary directory and forward arguments and standard streams. Return the child's exit code or 128 plus the signal number. [Interpret supported programs](#running-without-clang) in process with `--engine=interp`. |
 | `debug [--opt=LEVEL] [FILE...] [-- ARG...]` | Build with source information and open LLDB with `kern-own`. Without LLDB, keep the files for a manual session. |
-| `test [--target=TRIPLE] [--engine=native\|interp] [--clock-ns=N] [--det-sched] [--det-runs=N] [--det-seed=N] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
+| `test [--target=TRIPLE] [--engine=native\|interp] [--clock-ns=N] [--det-sched] [--det-runs=N] [--det-seed=N] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare interpreter and native execution at both optimization levels. Select an engine and an optimization level independently. |
 
 The hosted commands read `entry`, `output`, `opt`, `stack_bytes`, `target`, `caps` and
 `env` from `kern.mod`. An empty manifest marks the project
@@ -630,9 +630,17 @@ Invalid or unsupported expressions report `CLI_INVALID_FLAGS`. All test
 signatures and directives are checked before selection. If nothing matches,
 the hosted runner returns an empty suite without generating a test binary.
 
-The [native suite](resolve/suite.kern) builds both configurations before
-starting workers. `--jobs` accepts 1 through 256 and defaults to the
-available CPU count. Debug finishes before release starts. Reports keep
+The [test runner](resolve/suite.kern) builds all selected configurations
+before starting workers. Ordinary tests and properties run in interpreter
+debug, interpreter release, native debug and native release order. Select
+an engine with `--engine` or an optimization level with `--opt`. The
+manifest's `opt` setting does not narrow the suite. With Clang missing,
+the default reports a skipped native engine. An explicit native request
+or a C companion requires Clang. Schedule replay and virtual clocks select
+the interpreter. Guided search uses [one configuration](#native-property-tests).
+
+`--jobs` accepts 1 through 256 and defaults to the available CPU count.
+Workers finish a configuration before starting the next. Reports keep
 file and declaration order regardless of completion order.
 Each test has a fresh process. On Linux, supervised test children disable
 core dumps to avoid delays from crash reporters. Run the test binary by
@@ -646,9 +654,10 @@ The default deadline is 10 seconds per run. `--timeout` accepts 1 to 3600
 seconds and expiry stops the test's process group.
 
 The [report](resolve/report.kern) includes the first 65,536 stdout bytes
-per run. The [supervisor](test_runner.c) keeps the last 65,536 stderr bytes
-for trap and assertion records. For two configurations it stores overflow
-from debug in a private temporary file and compares release byte for byte
+per run. The [interpreter](resolve/trial_io.kern) and [native](test_runner.c)
+supervisors keep at least the final 65,536 stderr bytes for trap and assertion
+records. When comparing configurations they store the first run's stdout
+overflow in a private temporary file and compare later runs byte for byte
 before cleanup. A timeout takes precedence over a mismatch, which takes
 precedence over a failed expectation. An empty suite succeeds.
 

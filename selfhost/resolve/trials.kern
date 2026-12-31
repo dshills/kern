@@ -5,7 +5,7 @@ import "std/io"
 import "std/str"
 
 struct Trials nocopy {
-    debug: str.String; release: str.String; paths: Vec[str.String]; active: usize; timeout: str.String
+    modes: Vec[TestMode]; debug: str.String; release: str.String; paths: Vec[str.String]; active: usize; timeout: str.String
     ordinal: usize; expected: str.String; skip_release: bool
     remaining: usize; runs: Vec[Observation]
 }
@@ -27,28 +27,31 @@ func same_failure(a: view[Observation], b: view[Observation]) -> bool {
 }
 
 impl Trials {
+    func run_mode(view self, cfg: view[Driver], text: view[]u8, slot: usize, mode: TestMode, guided: bool) -> Result[Observation, io.IoErr] {
+        if mode.release {
+            return run_observed(cfg, self.release.as_view(), self.paths.get(slot).as_view(), self.ordinal,
+                self.timeout.as_view(), mode, true, text, guided)
+        }
+        return run_observed(cfg, self.debug.as_view(), self.paths.get(slot).as_view(), self.ordinal,
+            self.timeout.as_view(), mode, true, text, guided)
+    }
+
     func observe_case(view self, cfg: view[Driver], tape: view[]u64, slot: usize, exact: bool, guided: bool) -> Result[Vec[Observation], io.IoErr] {
-        // Overflow belongs to exactly this pair of runs, never to a
-        // previous trial. The supervisor creates its spill exclusively.
+        // A rejected shrink probe must never replace the accepted spill.
         discard_file(self.paths.get(slot).as_view())
         text := format_tape(tape)
         rows := Vec[Observation].new()
-        if cfg.opt != RELEASE_BUILD {
-            r := run_observed(cfg, self.debug.as_view(), self.paths.get(slot).as_view(), self.ordinal,
-                self.timeout.as_view(), false, true, text.as_view(), guided)?
+        for i in 0usize..self.modes.len() {
+            mode := self.modes.as_view()[i]
+            if mode.release && self.skip_release { continue }
+            r := self.run_mode(cfg, text.as_view(), slot, mode, guided)?
             rows.push(r)
-            // A driver failure only needs the other mode once, after
-            // shrinking. Keep the original observation even if a rerun
-            // might pass. Mismatches still need both modes for each probe.
-            if !exact && (!matches_expected(self.expected.as_view(), rows.get(0usize)) ||
+            // Defer the other configurations until shrinking finishes
+            // when the first run already failed. Mismatch probes need all.
+            if !exact && rows.len() == 1usize && (!matches_expected(self.expected.as_view(), rows.get(0usize)) ||
                 (slot != self.active && !matches_expected(self.expected.as_view(), self.runs.get(0usize)))) {
-                return Ok(rows)
+                break
             }
-        }
-        if cfg.opt != DEBUG_BUILD && !self.skip_release {
-            r := run_observed(cfg, self.release.as_view(), self.paths.get(slot).as_view(), self.ordinal,
-                self.timeout.as_view(), true, true, text.as_view(), guided)?
-            rows.push(r)
         }
         return Ok(rows)
     }
@@ -187,7 +190,7 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
     spare := str.String.from(path)
     spare.push_str(".probe")
     paths.push(spare)
-    trials := Trials { debug: str.String.from(debug), release: str.String.from(release), paths: paths, active: 0usize,
+    trials := Trials { modes: cfg.test_modes(), debug: str.String.from(debug), release: str.String.from(release), paths: paths, active: 0usize,
         timeout: timeout, ordinal: test.ordinal, expected: trap_name(test.expected, kinds.as_view()),
         skip_release: test.expected == 8usize, remaining: 256usize, runs: Vec[Observation].new() }
     if cfg.cases != 0usize { test.property.cases = cfg.cases }
@@ -246,11 +249,14 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
         }
         break
     }
-    if cfg.opt == 0usize && !trials.skip_release && trials.runs.len() == 1usize {
+    if trials.runs.len() == 1usize && trials.modes.len() > 1usize {
         text := format_tape(test.property.tape.as_view())
-        r := run_observed(cfg, release, trials.paths.get(trials.active).as_view(), test.ordinal,
-            trials.timeout.as_view(), true, true, text.as_view(), false)?
-        trials.runs.push(r)
+        for i in 1usize..trials.modes.len() {
+            mode := trials.modes.as_view()[i]
+            if mode.release && trials.skip_release { continue }
+            r := trials.run_mode(cfg, text.as_view(), trials.active, mode, false)?
+            trials.runs.push(r)
+        }
     }
     return Ok(take(trials.runs))
 }

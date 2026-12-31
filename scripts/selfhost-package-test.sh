@@ -107,6 +107,13 @@ bin/kern dev --help | cmp - "$tmp/help"
     kern dev --once > "$tmp/first-test" 2>&1
     grep -Fq '1 passed' "$tmp/first-test"
     kern run | cmp - <(printf '42\n')
+    # Ordinary tests cross-check the engines. Hide Clang as well as Go
+    # and check that the installed driver explains the reduced coverage.
+    kern test > "$tmp/matrix"
+    grep -Fq '"configurations":[{"engine":"interp","opt":"debug"},{"engine":"interp","opt":"release"},{"engine":"native","opt":"debug"},{"engine":"native","opt":"release"}],"skipped":[]' "$tmp/matrix"
+    compiler=$(command -v kern)
+    PATH='' "$compiler" test > "$tmp/no-clang"
+    grep -Fq '"configurations":[{"engine":"interp","opt":"debug"},{"engine":"interp","opt":"release"}],"skipped":[{"engine":"native","reason":"clang not found on PATH"}]' "$tmp/no-clang"
     # Check a whole edit loop with only the relocated compiler on PATH.
     printf '%s\n' check 'run {"engine":"interp"}' test 'run {"engine":"interp"}' |
         PATH="$(dirname "$(command -v kern)")" kern dev --stdio --engine=interp > "$tmp/edit-loop"

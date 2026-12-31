@@ -122,7 +122,7 @@ func test_after() { print_str("after\n") }
 	run(0, "", "", "build", "--tests", "-o", "test runner")
 	write("app_test.kern", "module app\nfunc test_exit() { exit(12i32) }\nfunc test_ok() {}\n")
 	run(0, "PASS app.test_ok\n1 passed, 0 failed, 0 mismatched, 0 timed out, 0 skipped\n", "", "test", "--run=test_ok$", "--jobs=8")
-	run(1, "FAIL app.test_exit: native/debug exit 12\nPASS app.test_ok\n1 passed, 1 failed, 0 mismatched, 0 timed out, 0 skipped\n", "", "test", "--timeout=2")
+	run(1, "FAIL app.test_exit: interp/debug exit 12\nPASS app.test_ok\n1 passed, 1 failed, 0 mismatched, 0 timed out, 0 skipped\n", "", "test", "--timeout=2")
 	for _, tc := range []struct {
 		arg    string
 		status int

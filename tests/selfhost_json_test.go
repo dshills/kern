@@ -93,7 +93,7 @@ func TestSelfhostJSON(t *testing.T) {
 	write("app.kern", "module app\n")
 	var empty testrun.Result
 	run(0, &empty, "test", "app.kern")
-	if empty.Tests == nil || len(empty.Tests) != 0 || len(empty.Configurations) != 2 || empty.Skipped == nil {
+	if empty.Tests == nil || len(empty.Tests) != 0 || !reflect.DeepEqual(empty.Configurations, testrun.AllConfigs) || empty.Skipped == nil {
 		t.Fatal(empty)
 	}
 	for _, arg := range []string{"--timeout=0", "--timeout=3601", "--timeout=1s", "--engine=unknown", "--jobs=", "--jobs=0", "--jobs=257", "--jobs=1.5", "--jobs=18446744073709551616", "--run=(", "--run=[z-a]", "--run=a**", "--run=foo{2,1}"} {
@@ -220,16 +220,17 @@ func test_a() { expect(calls == 1u64); trap() }
 `)
 	var ordered testrun.Result
 	run(0, &ordered, "test")
-	if ordered.Summary.Pass != 3 || len(ordered.Tests) != 3 {
+	if !reflect.DeepEqual(ordered.Configurations, testrun.AllConfigs) || ordered.Summary.Pass != 3 || len(ordered.Tests) != 3 {
 		t.Fatal(ordered.Summary)
 	}
 	for i, want := range []string{"aaa.test_first:first", "app.test_z:startokend", "app.test_a:start"} {
 		test := ordered.Tests[i]
-		if len(test.Runs) != 2 {
+		if len(test.Runs) != len(testrun.AllConfigs) {
 			t.Fatal(test)
 		}
-		for _, r := range test.Runs {
-			if test.Name+":"+r.Stdout != want {
+		for k, r := range test.Runs {
+			cfg := testrun.AllConfigs[k]
+			if r.Engine != cfg.Engine || r.Opt != cfg.Opt || test.Name+":"+r.Stdout != want {
 				t.Fatalf("want %s, got %+v", want, test)
 			}
 		}
@@ -243,8 +244,13 @@ func test_a() { expect(calls == 1u64); trap() }
 	}
 	for i, expected := range []string{"first", "startokend"} {
 		got := filtered.Tests[i]
-		if got.Name != ordered.Tests[i].Name || len(got.Runs) != 2 || got.Runs[0].Stdout != expected || got.Runs[1].Stdout != expected {
+		if got.Name != ordered.Tests[i].Name || len(got.Runs) != len(testrun.AllConfigs) {
 			t.Fatal(got)
+		}
+		for _, r := range got.Runs {
+			if r.Stdout != expected {
+				t.Fatal(got)
+			}
 		}
 	}
 	// A missing C companion would fail if an empty selection still linked.
@@ -304,7 +310,7 @@ func test_read() { provide { meter = One {} } { expect(read() == 1u64) } }
 		run(0, &filtered, "test", "--opt=debug", "--run="+pattern)
 		var got []string
 		for _, test := range filtered.Tests {
-			if len(test.Runs) != 1 || "app."+test.Runs[0].Stdout != test.Name {
+			if len(test.Runs) != 2 || "app."+test.Runs[0].Stdout != test.Name || test.Runs[1].Stdout != test.Runs[0].Stdout {
 				t.Fatal(test)
 			}
 			got = append(got, test.Runs[0].Stdout)
@@ -436,9 +442,13 @@ func test_later() {}
 	if slow.Summary != (testrun.Summary{Pass: 1, Timeout: 1}) || len(slow.Tests) != 2 {
 		t.Fatal(slow.Summary)
 	}
-	r := slow.Tests[0].Runs[0]
-	if r.Status != -1 || r.Outcome != "timeout" || r.Stdout != "before\n" {
-		t.Fatal(r)
+	if len(slow.Tests[0].Runs) != 2 {
+		t.Fatal(slow.Tests[0])
+	}
+	for _, r := range slow.Tests[0].Runs {
+		if r.Status != -1 || r.Outcome != "timeout" || r.Stdout != "before\n" {
+			t.Fatal(r)
+		}
 	}
 	time.Sleep(1300 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(dir, "survivor")); !os.IsNotExist(err) {

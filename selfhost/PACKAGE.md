@@ -42,6 +42,12 @@ visits to Kern IR blocks across threads. Try `--opt=release` to see work
 move into the caller when the compiler inlines a function. These counts
 measure work and the instrumentation itself slows down the program.
 
+For ordinary tests and properties, `kern test` compares interpreter and
+native execution in debug and release. Without Clang it runs both
+interpreter configurations and reports that native tests were skipped.
+Use `--engine=native` to require Clang. Use `kern dev` for quick checks
+between edits and `kern test` to compare results before handoff.
+
 To step through the example, run `kern debug --opt=debug examples/selfhost_ir/main.kern`.
 In LLDB, enter `breakpoint set -f main.kern -l 13`, then `run`, `frame variable n`
 and `kern-own`. Expect `n = 10` and an owned binding for `total`.

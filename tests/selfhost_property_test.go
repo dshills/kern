@@ -25,13 +25,13 @@ func TestSelfhostProperties(t *testing.T) {
 }
 
 // Compare the published fields, including the exact trap sites and the
-// final trial's output. Only the engine name and elapsed time can differ.
+// final trial's output. Only elapsed time can differ.
 func compareProperties(t *testing.T) {
 	_, write, run := selfhostJSONProject(t)
 	compare := func(src string, opts testrun.Options, flags ...string) []testrun.TestResult {
 		t.Helper()
 		write("main_test.kern", src)
-		opts.Configs = testrun.AllConfigs[:2]
+		opts.Configs = testrun.AllConfigs
 		opts.Timeout = 5 * time.Second
 		want, ds, err := testrun.Execute([]*source.File{{Name: "main_test.kern", Bytes: []byte(src)}}, opts)
 		if err != nil || len(ds) > 0 || want == nil {
@@ -48,7 +48,6 @@ func compareProperties(t *testing.T) {
 		}
 		for i, test := range got.Tests {
 			for j := range want.Tests[i].Runs {
-				want.Tests[i].Runs[j].Engine = "native"
 				want.Tests[i].Runs[j].Millis = 0
 			}
 			for j := range test.Runs {
@@ -241,8 +240,15 @@ func test_mismatch(x: u8) {
 	if result.Summary != (testrun.Summary{Fail: 1, Mismatch: 1}) {
 		t.Fatal(result.Summary)
 	}
-	if !result.Tests[0].Runs[0].StdoutTruncated || !result.Tests[0].Runs[1].StdoutTruncated {
-		t.Fatal("probe did not exercise overflow")
+	for _, test := range result.Tests {
+		if len(test.Runs) != len(testrun.AllConfigs) {
+			t.Fatalf("%s: incomplete replay after shrinking", test.Name)
+		}
+	}
+	for _, r := range result.Tests[0].Runs {
+		if !r.StdoutTruncated || len(r.Stdout) != 65536 {
+			t.Fatalf("%s/%s: probe did not exercise overflow", r.Engine, r.Opt)
+		}
 	}
 	for i, test := range result.Tests {
 		p := test.Prop
