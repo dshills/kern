@@ -225,6 +225,9 @@ impl Backend {
                     continue
                 }
             }
+            // Clang can explicitly disable color when stderr is a pipe.
+            // This only changes diagnostic rendering, never object code.
+            if name.equals("-fno-color-diagnostics") { continue }
             if option_in(BACKEND_FLAGS, name.as_view()) {
                 flag := 0usize
                 if name.equals("-O0") { flag = 1usize }

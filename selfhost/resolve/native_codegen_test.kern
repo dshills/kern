@@ -81,6 +81,10 @@ func check_backend(job: view[str.String], want: bool) {
 func test_backend_job() {
     good := clang_job("arm64-apple-macosx27.2.0", "apple-m1", 27usize, "")
     check_backend(good, true)
+    plain := clang_job("arm64-apple-macosx27.2.0", "apple-m1", 27usize, "-fno-color-diagnostics")
+    check_backend(plain, true)
+    reject_option("-fno-color-diagnostics -O1")
+    reject_option("-fno-color-diagnostics-extra")
     version := clang_job("arm64-apple-macosx14.0.0", "apple-m1", 27usize, "")
     check_backend(version, false)
     cpu := clang_job("arm64-apple-macosx27.2.0", "apple-m4", 27usize, "")

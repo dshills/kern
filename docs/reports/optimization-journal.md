@@ -1884,3 +1884,41 @@ Verified all 13 bench/dev test_*.py tests on M4 and Linux. Project
 builds on each machine reported 198 krg and 180 Forge functions in
 nine and five units respectively. The Linux single-file stress run
 checked the executable checksum and reported 300 functions.
+
+### macOS debug compilation fallback
+
+Instrumented scratch builds through `46e19137` timed entry into native
+object generation and completion of the first object pass. On Linux
+Clang 18.1.3 the remaining time to process exit was 17–24 ms across
+krg, Forge, kawk and the generated program in debug and release.
+On M4 Pro with Homebrew Clang 23.1.8 the release tail was 24–27 ms.
+Debug took 91–98 ms after object generation. Further timestamps showed
+a second compilation before the linker started. Eight measured builds
+per combination with a warm runtime cache.
+
+Clang's printed job contained `-fno-color-diagnostics`. Accept precisely
+that diagnostic formatting switch. Other unknown options and mismatches
+still discard speculative objects. A regression test combines the new
+flag with an optimization override and checks a longer lookalike too.
+
+Uninstrumented M4 Pro, fresh application builds with warm runtime cache,
+alternating order, one warmup pair. Same output path and sources for both
+drivers. Wall medians in ms. Every measured pair produced byte-identical
+executables and the candidate won all 66 pairs.
+
+| Debug application | Before | After | Pairs |
+| --- | ---: | ---: | ---: |
+| krg | 150.30 | 91.32 | 12 |
+| Forge | 141.00 | 87.80 | 12 |
+| kawk | 154.46 | 99.32 | 12 |
+| kzip | 134.52 | 87.05 | 12 |
+| Generated scale 1 | 193.16 | 121.53 | 12 |
+| Compiler | 474.81 | 313.75 | 6 |
+
+Checked the generated checksum, kawk sum and rebuilt compiler checking
+itself. Both M4 and Linux passed 186 native tests per mode with zero
+live debug allocations and the backend job test across both engines.
+M4 passed Homebrew and Apple backend comparisons, parallel codegen,
+target checks, and LLD, fallback and system linker tests. This change
+only affects matching macOS debug jobs. The generated debug benchmark
+still misses 100 ms.
