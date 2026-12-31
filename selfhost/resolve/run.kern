@@ -87,19 +87,22 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
         status := read_request(cfg, cwd, args.get(1usize).as_view(), req)?
         if status != 0i32 { return Ok(status) }
     }
-    if cfg.native {
-        if cfg.home.len() == 0usize { cfg.home = compiler_home(args.get(0usize).as_view()) }
-        if cfg.home.len() == 0usize && !cfg.machine && cfg.emit == EMIT_IR && cfg.std.len() == 0usize {
-            cfg.std = str.String.from("std")
-        }
-        if cfg.home.len() == 0usize && (!cfg.query() || cfg.std.len() == 0usize) {
-            return problem(cfg, "", "CLI_INVALID_FLAGS", "set KERN_ROOT or pass --root DIR for this compiler location", 2i32)
-        }
-        if cfg.std.len() == 0usize {
+    if cfg.home.len() == 0usize && (cfg.native || cfg.std.len() == 0usize) {
+        cfg.home = compiler_home(args.get(0usize).as_view())
+    }
+    if cfg.std.len() == 0usize {
+        if cfg.home.len() != 0usize {
             dir := io.join(cfg.home.as_view(), "std")
             cfg.std = str.String.from(dir.as_view())
+        } else if !cfg.native || (!cfg.machine && cfg.emit == EMIT_IR) {
+            // Standalone bootstrap tools can still inspect a source tree
+            // before it contains a compiler in dist/bootstrap.
+            cfg.std = str.String.from("std")
         }
-    } else if cfg.std.len() == 0usize { cfg.std = str.String.from("std") }
+    }
+    if cfg.native && cfg.home.len() == 0usize && (!cfg.query() || cfg.std.len() == 0usize) {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "set KERN_ROOT or pass --root DIR for this compiler location", 2i32)
+    }
     if str.equal(args.get(1usize).as_view(), "apply-structured-edit") { return run_edit(cfg, cwd, "apply-structured-edit") }
     if cfg.dev { return run_dev(cfg, cwd) }
     first := str.String.new()

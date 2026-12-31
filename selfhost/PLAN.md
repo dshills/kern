@@ -905,8 +905,11 @@ The loader visits them breadth first in source order, reads each directory
 in byte order and excludes `*_test.kern` unless explicitly named or using `check`, `test`,
 `build --tests` or `emit-tests`.
 
-`--std` selects a directory of library sources, defaulting to `std` in the
-working directory. File zero is the implicit prelude. `--release` selects
+`--std` selects a directory of library sources. By default, inspection
+commands use the same `std` as `check`, from `KERN_ROOT` or the compiler's
+installation. A standalone bootstrap tool with neither location available
+can still use `std` in the working directory.
+File zero is the implicit prelude. `--release` selects
 the release prelude layout. Both layouts preserve the original byte offsets.
 Files in the same module share the ID of the first file discovered for it.
 IDs are local to one run.

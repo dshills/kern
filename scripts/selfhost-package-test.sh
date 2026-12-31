@@ -78,6 +78,19 @@ bin/kern dev --help | cmp - "$tmp/help"
     grep -Fq '"native":true' "$tmp/tools"
     kern new 'first project'
     cd 'first project'
+    # All project commands should see the same bundled prelude, even
+    # if the working directory has an unrelated std directory.
+    mkdir std
+    for command in resolve types emit-ir emit-llvm emit-tests; do
+        kern "$command" > "$tmp/$command"
+        test -s "$tmp/$command"
+    done
+    if kern types --std std > "$tmp/override" 2> "$tmp/override.err"; then
+        echo 'Ignored explicit --std directory' >&2
+        exit 1
+    fi
+    grep -Fq 'missing prelude' "$tmp/override.err"
+    rmdir std
     kern dev --once > "$tmp/first-test" 2>&1
     grep -Fq '1 passed' "$tmp/first-test"
     kern run | cmp - <(printf '42\n')
