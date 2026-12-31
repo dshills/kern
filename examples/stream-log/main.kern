@@ -20,11 +20,15 @@ import "std/log"
 import "std/net"
 import "std/str"
 
-// MAX_ECHO is the longest invalid line copied into its record. Escaping makes
-// a byte at most 6, so RECORD_BYTES holds any record: 768 bytes of input, and
-// less than 256 of everything else.
+// MAX_ECHO is the most of a line that is kept: the longest invalid line copied
+// into its record, and more than any address, which is at most 45 bytes.
+// Escaping makes a byte at most 6, so RECORD_BYTES holds any record: 768 bytes
+// of input, and less than 256 of everything else.
 const MAX_ECHO: usize = 128usize
 const RECORD_BYTES: usize = 1024usize
+
+// CHUNK_BYTES is the most input read at once.
+const CHUNK_BYTES: usize = 8192usize
 
 const USAGE: view[]u8 = "usage: stream-log [-l|--level debug|info|warn|error] [CIDR]\n"
 
@@ -47,6 +51,76 @@ union UsageErr {
 union Failure { Read(io.IoErr); Log(log.LogErr) }
 
 struct Counts { matched: u64; skipped: u64; invalid: u64 }
+
+// Line is one line without the whitespace around it, in storage that does not
+// grow with it. Bytes count from the first that is not whitespace: seen is how
+// many there are so far, size how many up to the last that is not whitespace,
+// and head keeps the first MAX_ECHO. Whitespace is thus trailing until another
+// byte follows it, and none has to be set aside to find out.
+struct Line { head: [128]u8; seen: u64; size: u64 }
+
+impl Line {
+    func new() -> Line { return Line { head: zero(), seen: 0u64, size: 0u64 } }
+
+    func clear(edit self) {
+        self.seen = 0u64
+        self.size = 0u64
+    }
+
+    func push(edit self, b: u8) {
+        space := str.is_space(b)
+        if space && self.seen == 0u64 { return }
+        if self.seen < u64(MAX_ECHO) { self.head[usize(self.seen)] = b }
+        self.seen = self.seen + 1u64
+        if !space { self.size = self.seen }
+    }
+
+    func too_long(view self) -> bool { return self.size > u64(MAX_ECHO) }
+
+    // text is the trimmed line. It traps on one that is too long.
+    func text(view self) -> view[]u8 { return self.head[0usize:usize(self.size)] }
+}
+
+// LineReader reads lines from src a chunk at a time. chunk[pos:end] is read
+// but not yet used.
+struct LineReader[R: io.Reader] nocopy { src: R; chunk: Vec[u8]; pos: usize; end: usize }
+
+impl[R: io.Reader] LineReader[R] {
+    func new(src: own R) -> LineReader[R] {
+        chunk := Vec[u8].new()
+        chunk.resize(CHUNK_BYTES, 0u8)
+        return LineReader[R] { src: src, chunk: chunk, pos: 0usize, end: 0usize }
+    }
+
+    // next reads the next line into line, and returns false when there is
+    // none. A last line needs no terminator. The "\r" of a "\r\n" is trailing
+    // whitespace like any other.
+    func next(edit self, line: edit[Line]) -> Result[bool, io.IoErr] {
+        line.clear()
+        var any: bool = false
+        while true {
+            if self.pos == self.end {
+                self.pos = 0usize
+                self.end = 0usize
+                var n: usize = 0usize
+                with c := self.chunk.as_edit() { n = self.src.read(c)? }
+                if n > CHUNK_BYTES { return Err(io.IoErr.Other(0i32)) }
+                if n == 0usize { return Ok(any) }
+                self.end = n
+            }
+            any = true
+            with c := self.chunk.as_view() {
+                while self.pos < self.end {
+                    b := c[self.pos]
+                    self.pos = self.pos + 1usize
+                    if b == 10u8 { return Ok(true) }
+                    line.push(b)
+                }
+            }
+        }
+        trap()
+    }
+}
 
 func parse_level(s: view[]u8) -> Option[log.Level] {
     if str.equal(s, "debug") { return Some(log.Level.Debug) }
@@ -111,21 +185,27 @@ func emit[W: io.Writer](lg: edit[log.Logger], dst: edit[W]) -> Result[(), Failur
     }
 }
 
-// add_invalid adds why text is not an address. Text that is long or not UTF-8
+// add_invalid adds why line is not an address. A line that is long or not UTF-8
 // is described by its length, since it cannot be copied into a record.
-func add_invalid(lg: edit[log.Logger], text: view[]u8) {
-    if len(text) <= MAX_ECHO && str.utf8_valid(text) {
+func add_invalid(lg: edit[log.Logger], line: view[Line]) {
+    if !line.too_long() && str.utf8_valid(line.text()) {
         lg.field("reason", "not_an_address")
-        lg.field("input", text)
+        lg.field("input", line.text())
         return
     }
-    if len(text) > MAX_ECHO { lg.field("reason", "too_long") } else { lg.field("reason", "not_utf8") }
-    lg.field_u64("bytes", u64(len(text)))
+    if line.too_long() { lg.field("reason", "too_long") } else { lg.field("reason", "not_utf8") }
+    lg.field_u64("bytes", line.size)
+}
+
+// parse_line is the address on line. A line that is too long cannot be one.
+func parse_line(line: view[Line]) -> Option[net.IpAddr] {
+    if line.too_long() { return None }
+    return net.parse_ip(line.text())
 }
 
 // add_line builds the record of a line that is not blank, and counts it.
-func add_line(lg: edit[log.Logger], prefix: cidr.Prefix, prefix_text: view[]u8, line_no: u64, text: view[]u8, counts: edit[Counts]) {
-    match net.parse_ip(text) {
+func add_line(lg: edit[log.Logger], prefix: cidr.Prefix, prefix_text: view[]u8, line_no: u64, line: view[Line], counts: edit[Counts]) {
+    match parse_line(line) {
         Some(ip) => {
             if cidr.contains(prefix, ip) {
                 counts.matched = counts.matched + 1u64
@@ -148,7 +228,7 @@ func add_line(lg: edit[log.Logger], prefix: cidr.Prefix, prefix_text: view[]u8, 
             counts.invalid = counts.invalid + 1u64
             lg.begin(log.Level.Warn, "invalid")
             lg.field_u64("line", line_no)
-            add_invalid(lg, text)
+            add_invalid(lg, line)
         }
     }
 }
@@ -163,21 +243,19 @@ func filter[R: io.Reader, W: io.Writer](cfg: Config, src: own R, dst: edit[W]) -
     }
     n := w.written()
 
-    reader := io.BufReader[R].new(src)
+    reader := LineReader[R].new(src)
     lg := log.Logger.new(Vec[u8].with_capacity(RECORD_BYTES), cfg.level)
-    line := Vec[u8].new()
+    line := Line.new()
     var line_no: u64 = 0u64
     var counts: Counts = Counts { matched: 0u64, skipped: 0u64, invalid: 0u64 }
     while true {
-        line.clear()
-        match reader.read_line(line) {
+        match reader.next(line) {
             Ok(more) => { if !more { break } }
             Err(e) => return Err(Failure.Read(e))
         }
         line_no = line_no + 1u64
-        at := str.trim(line.as_view())
-        if at.lo == at.hi { continue }
-        add_line(lg, cfg.prefix, prefix_text[0usize:n], line_no, line.as_view()[at.lo:at.hi], counts)
+        if line.size == 0u64 { continue }
+        add_line(lg, cfg.prefix, prefix_text[0usize:n], line_no, line, counts)
         emit(lg, dst)?
     }
 

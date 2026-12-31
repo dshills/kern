@@ -14,8 +14,10 @@ import os
 import pathlib
 import random
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -134,6 +136,74 @@ class StreamLog(unittest.TestCase):
         want.append(record("info", "match", line=len(cases) + 1, ip="10.0.0.1", family="ipv4", prefix="10.0.0.0/8"))
         want.append(summary("10.0.0.0/8", 1, 0, len(cases)))
         self.records(["10.0.0.0/8"], data, want)
+
+    def test_whitespace_around_and_inside_long_lines(self):
+        pad = b" \t\r" * 10000  # longer than what is kept of a line, and than a read
+        fields = [
+            {"reason": "not_an_address", "input": "a b"},
+            {"reason": "not_an_address", "input": "a" + " " * 126 + "b"},
+            {"reason": "too_long", "bytes": 129},
+            {"reason": "too_long", "bytes": len(pad) + 2},
+            {"reason": "not_utf8", "bytes": 2},
+            {"reason": "too_long", "bytes": 100000},
+        ]
+        lines = [b"a b", b"a" + b" " * 126 + b"b", b"a" + b" " * 127 + b"b", b"a" + pad + b"b",
+                 b"\xff\xfe", b"9" * 100000]
+        data, want = b"", []
+        for i, (line, f) in enumerate(zip(lines, fields)):
+            # each is followed by a blank line and by an address
+            data += pad + line + pad + b"\r\n" + pad + b"\n" + pad + b"::1" + pad + b"\n"
+            want.append(record("warn", "invalid", line=3 * i + 1, **f))
+            want.append(record("info", "match", line=3 * i + 3, ip="::1", family="ipv6", prefix="::/0"))
+        want.append(record("info", "match", line=3 * len(lines) + 1, ip="::2", family="ipv6", prefix="::/0"))
+        want.append(summary("::/0", len(lines) + 1, 0, len(lines)))
+        self.records(["::/0"], data + pad + b"::2" + pad, want)
+
+    def test_memory_is_bounded(self):
+        """Lines of 64 MiB leave the peak resident size under 16 MiB."""
+        size, limit = 64 << 20, 16 << 20
+        with tempfile.TemporaryFile() as f:
+            # Keep the test driver's memory bounded too.
+            def repeat(byte):
+                block = byte * (64 << 10)
+                for _ in range(size // len(block)):
+                    f.write(block)
+
+            repeat(b"x")
+            f.write(b"\n")
+            repeat(b" ")
+            f.write(b"::1")
+            repeat(b" ")
+            f.write(b"\nx")
+            repeat(b" ")
+            f.write(b"y\n::2")
+            for name in ("debug", "release"):
+                with self.subTest(program=name), tempfile.TemporaryFile() as out:
+                    f.seek(0)
+                    p = subprocess.Popen(PROGRAMS[name] + ["::/0"], stdin=f, stdout=out)
+                    deadline = time.monotonic() + 120
+                    while True:
+                        pid, status, usage = os.wait4(p.pid, os.WNOHANG)
+                        if pid:
+                            p.returncode = os.waitstatus_to_exitcode(status) if sys.version_info >= (3, 9) else status
+                            break
+                        if time.monotonic() >= deadline:
+                            p.kill()
+                            p.wait()
+                            self.fail("stream-log did not finish within 120 seconds")
+                        time.sleep(0.01)
+                    self.assertEqual(p.returncode, 0)
+                    out.seek(0)
+                    self.assertEqual([json.loads(line) for line in out], [
+                        record("warn", "invalid", line=1, reason="too_long", bytes=size),
+                        record("info", "match", line=2, ip="::1", family="ipv6", prefix="::/0"),
+                        record("warn", "invalid", line=3, reason="too_long", bytes=size + 2),
+                        record("info", "match", line=4, ip="::2", family="ipv6", prefix="::/0"),
+                        summary("::/0", 2, 0, 2),
+                    ])
+                    # macOS counts in bytes, Linux in KiB
+                    peak = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+                    self.assertLess(peak, limit)
 
     def test_against_ipaddress(self):
         """Random addresses near random prefixes, judged by Python."""

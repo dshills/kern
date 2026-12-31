@@ -126,3 +126,113 @@ func test_write_failures() {
         expect(full.flushes == room)
     }
 }
+
+// expect_same_lines reads text with LineReader and with std/io's read_line and
+// str.trim, which keep whole lines, and expects the same of every line.
+func expect_same_lines(text: view[]u8, step: usize) {
+    want := io.BufReader[Source].new(source(text, step))
+    got := LineReader[Source].new(source(text, step))
+    whole := Vec[u8].new()
+    line := Line.new()
+    while true {
+        whole.clear()
+        var want_more: bool = false
+        var got_more: bool = false
+        match want.read_line(whole) {
+            Ok(m) => { want_more = m }
+            Err(e) => trap()
+        }
+        match got.next(line) {
+            Ok(m) => { got_more = m }
+            Err(e) => trap()
+        }
+        expect(want_more == got_more)
+        if !want_more || !got_more { return }
+        at := str.trim(whole.as_view())
+        expect(line.size == u64(at.hi - at.lo))
+        expect(line.too_long() == (at.hi - at.lo > MAX_ECHO))
+        if !line.too_long() { expect(str.equal(line.text(), whole.as_view()[at.lo:at.hi])) }
+    }
+}
+
+func repeat(dst: edit[Vec[u8]], b: u8, n: usize) {
+    for i in 0usize..n { dst.push(b) }
+}
+
+const LETTERS: view[]u8 = "a \t\r\n\x0b"
+
+// Every text of up to five bytes from LETTERS, at three read sizes. Vertical
+// tab is not whitespace to str.trim.
+func test_lines_match_trim_on_short_texts() {
+    var count: usize = 1usize
+    for size in 0usize..6usize {
+        for code in 0usize..count {
+            text := Vec[u8].new()
+            var rest: usize = code
+            for i in 0usize..size {
+                text.push(LETTERS[rest % 6usize])
+                rest = rest / 6usize
+            }
+            for step in 1usize..4usize { expect_same_lines(text.as_view(), step) }
+        }
+        count = count * 6usize
+    }
+}
+
+// Lines on both sides of MAX_ECHO and of the chunk, with whitespace before,
+// inside and after them, each followed by a line that is short.
+func test_lines_match_trim_around_the_bounds() {
+    sizes := [0usize, 1usize, 63usize, 64usize, 126usize, 127usize, 128usize, 129usize, CHUNK_BYTES - 1usize, CHUNK_BYTES, CHUNK_BYTES + 1usize]
+    pads := [0usize, 1usize, 127usize, 128usize, 129usize, CHUNK_BYTES + 1usize]
+    for pad in pads {
+        text := Vec[u8].new()
+        for size in sizes {
+            repeat(text, 32u8, pad)
+            repeat(text, 120u8, size)
+            repeat(text, 9u8, pad)
+            text.extend("\r\nshort\n")
+            // whitespace that may be trailing, until the last byte
+            text.push(120u8)
+            repeat(text, 32u8, size)
+            text.extend("y")
+            repeat(text, 13u8, pad)
+            text.extend("\n ::1 \n")
+        }
+        text.extend("last \r")
+        expect_same_lines(text.as_view(), 100000usize)
+        expect_same_lines(text.as_view(), 127usize)
+    }
+}
+
+// Liar reports more bytes than it was given room for.
+struct Liar { }
+
+impl io.Reader for Liar {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] { return Ok(len(buf) + 1usize) }
+}
+
+func test_reader_that_breaks_its_contract() {
+    dst := sink()
+    match filter(config("::/0", log.Level.Info), Liar { }, dst) {
+        Err(f) => match f {
+            Read(e) => { }
+            Log(e) => expect_msg(false, "want a read failure")
+        }
+        Ok(c) => expect_msg(false, "want a failure")
+    }
+}
+
+// A failure inside a line gives no record of the part that was read.
+func test_read_failure_inside_a_line() {
+    src := source("10.0.0.1", 3usize)
+    src.fails = true
+    dst := sink()
+    match filter(config("10.0.0.0/8", log.Level.Info), src, dst) {
+        Err(f) => match f {
+            Read(e) => { }
+            Log(e) => expect_msg(false, "want a read failure")
+        }
+        Ok(c) => expect_msg(false, "want a failure")
+    }
+    expect(dst.bytes.len() == 0usize && dst.flushes == 0usize)
+}

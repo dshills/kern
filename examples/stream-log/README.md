@@ -72,8 +72,16 @@ rest of the record in 1,024. A failure from the logger is therefore never
 expected, and ends the program with status 1 if it happens.
 
 Each record is flushed as it is written, so the next program in a pipe sees it
-at once and a failed write stops the stream. One line is held in memory at a
-time, however long it is.
+at once and a failed write stops the stream.
+
+The reader processes input in 8,192-byte chunks. It skips leading whitespace
+and saves the next 128 bytes, enough for the longest valid address (45 bytes)
+or the longest invalid input the logger echoes.
+
+Two counters track the bytes since the first non-whitespace byte and the
+position of the last non-whitespace byte. The latter gives the trimmed length,
+even if several chunks of spaces turn out to be internal. The reader scans
+each line to the end to report its length while keeping memory use bounded.
 
 ## Tests
 
@@ -83,12 +91,16 @@ python3 examples/stream-log/test_stream_log.py
 ```
 
 The first needs `kern` on `PATH`. It runs the filter over readers and writers in
-memory, at many read sizes and with reads, writes and flushes that fail.
+memory, at many read sizes and with reads, writes and flushes that fail. It also
+compares the line reader with `io.BufReader` and `str.trim` on every short text
+of a small alphabet and on lines around the two bounds.
 
 The second builds the compiler and the program in a temporary directory
 (`KERN=/path/to/kern` uses a compiler already built). It checks the command
 line and the parsed JSON on debug and release builds and in the interpreter,
-and compares random matches with Python's `ipaddress`.
+and compares random matches with Python's `ipaddress`. Lines of 64 MiB check that
+the native builds stay under 16 MiB of memory. This needs a Unix system and about
+270 MB of temporary disk space.
 
 The repository's fixture suite also runs the program without arguments on
 [stream-log.in](stream-log.in) and expects [stream-log.out](stream-log.out).
