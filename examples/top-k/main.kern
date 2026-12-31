@@ -1,0 +1,118 @@
+//! phase: 6
+//! expect: output
+// top-k: the k best records of a stream in O(k) storage, with
+// collections.Heap.from_vec and replace_top.
+//
+// The heap keeps the worst record held at the top, so one comparison decides
+// whether a new record gets in. Ties go to the record that arrived first.
+module top_k
+import "std/collections"
+
+struct Record { seq: u32; score: u32 }
+
+// Stream makes its records on demand and never holds them all.
+struct Stream { next_seq: u32; count: u32; state: u32 }
+
+impl Stream {
+    func new(count: u32) -> Stream { return Stream { next_seq: 0u32, count: count, state: 22u32 } }
+
+    // next returns a score from 0 to 9, so a short stream has many ties.
+    func next(edit self) -> Option[Record] {
+        if self.next_seq == self.count { return None }
+        self.state = (self.state * 137u32 + 43u32) % 1009u32
+        r := Record { seq: self.next_seq, score: self.state % 10u32 }
+        self.next_seq = self.next_seq + 1u32
+        return Some(r)
+    }
+}
+
+// worse_first puts the record to give up first: the lowest score and, among
+// equal scores, the latest arrival. No two records are equal under it, so
+// the heap's own instability cannot show.
+func worse_first(a: Record, b: Record) -> bool {
+    if a.score != b.score { return a.score < b.score }
+    return a.seq > b.seq
+}
+
+func show(label: view[]u8, r: Record) {
+    print_str(label)
+    print_str(" #")
+    print_u64(u64(r.seq))
+    print_str(" score=")
+    print_u64(u64(r.score))
+}
+
+// top_k returns the k best records of stream, best first, or all of them if
+// there are fewer. Each of the two buffers holds at most k records.
+func top_k(stream: edit[Stream], k: usize) -> Vec[Record] {
+    // Hold the first k, then order them all at once in O(k).
+    first := Vec[Record].with_capacity(k)
+    if k == 0usize { return first }
+    while first.len() < k {
+        match stream.next() {
+            Some(r) => {
+                show("fill   ", r)
+                println()
+                first.push(r)
+            }
+            None => break
+        }
+    }
+    heap := collections.Heap[Record].from_vec(first, worse_first)
+
+    while true {
+        match stream.next() {
+            None => break
+            Some(r) => match heap.peek() {
+                None => break
+                Some(worst) => {
+                    // replace_top does not compare, so the guard is ours.
+                    if worse_first(worst, r) {
+                        heap.replace_top(r)
+                        show("replace", r)
+                        show(" evicts", worst)
+                    } else {
+                        show("skip   ", r)
+                    }
+                    println()
+                }
+            }
+        }
+    }
+
+    // pop gives the worst first, so reverse for the best first.
+    ranked := Vec[Record].with_capacity(heap.len())
+    while true {
+        match heap.pop() {
+            Some(r) => ranked.push(r)
+            None => break
+        }
+    }
+    with xs := ranked.as_edit() {
+        for i in 0usize..len(xs) / 2usize { swap_at(xs, i, len(xs) - 1usize - i) }
+    }
+    return ranked
+}
+
+func report(count: u32, k: usize) {
+    print_str("top ")
+    print_u64(u64(k))
+    print_str(" of ")
+    print_u64(u64(count))
+    println()
+    stream := Stream.new(count)
+    ranked := top_k(stream, k)
+    for i, r in ranked.as_view() {
+        print_str("rank ")
+        print_u64(u64(i) + 1u64)
+        show("", r)
+        println()
+    }
+}
+
+func main() -> i32 {
+    report(16u32, 4usize)
+    report(2u32, 4usize)  // fewer records than k
+    report(3u32, 0usize)  // no records needed
+    return 0i32
+}
