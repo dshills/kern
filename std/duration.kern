@@ -1,12 +1,13 @@
-// std/duration: the text form of std/time's Duration, as 1h30m or 500ms.
-// Imported with `import "std/duration"`. Nothing here allocates or reads a
-// clock.
+// std/duration: the text form of std/time's Duration, as 1h30m or 500ms, and
+// checked arithmetic on it. Imported with `import "std/duration"`. Nothing
+// here allocates or reads a clock.
 //
 //     match duration.parse("1h30m") {
 //         Ok(d) => time.sleep(d)
 //         Err(e) => reject(e)
 //     }
 //     duration.write(w, buf, time.millis(1500u64))?  // 1s500ms
+//     duration.scale(time.millis(1500u64), 2u64)     // Some of 3s
 //
 // The text is one or more terms, each a decimal number and its unit: h, m
 // (minutes), s, ms, us or ns. Units go from larger to smaller and none
@@ -41,6 +42,30 @@ func suffix(table: view[]u8, rank: usize) -> view[]u8 {
     at := rank * 2usize
     if rank < 3usize { return table[at:at + 1usize] }
     return table[at:at + 2usize]
+}
+
+// add is a + b, or None past u64 nanoseconds, where Duration.plus traps.
+func add(a: time.Duration, b: time.Duration) -> Option[time.Duration] {
+    match checked_add(a.ns, b.ns) {
+        Some(ns) => return Some(time.nanos(ns))
+        None => return None
+    }
+}
+
+// subtract is a - b, or None when b is longer, where Duration.minus is 0.
+func subtract(a: time.Duration, b: time.Duration) -> Option[time.Duration] {
+    match checked_sub(a.ns, b.ns) {
+        Some(ns) => return Some(time.nanos(ns))
+        None => return None
+    }
+}
+
+// scale is d * by, or None past u64 nanoseconds.
+func scale(d: time.Duration, by: u64) -> Option[time.Duration] {
+    match checked_mul(d.ns, by) {
+        Some(ns) => return Some(time.nanos(ns))
+        None => return None
+    }
 }
 
 func is_digit(b: u8) -> bool { return b >= 48u8 && b <= 57u8 }

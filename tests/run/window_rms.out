@@ -1,0 +1,42 @@
+slide
+  0/3 squares 0 rms none
+  1/3 squares 1 rms 1
+  2/3 squares 50 rms 5
+  3/3 full squares 75 rms 5
+  3/3 full squares 99 rms 5.744562646538029
+  3/3 full squares 75 rms 5
+  3/3 full squares 50 rms 4.08248290463863
+  3/3 full squares 25 rms 2.886751345948129
+  3/3 full squares 0 rms 0
+  3/3 full squares 9 rms 1.7320508075688772
+clear
+  0/3 squares 0 rms none
+  1/3 squares 49 rms 7
+extremes
+  1/4 squares 1073741824 rms 32768
+  2/4 squares 2147483648 rms 32768
+  3/4 squares 3221225472 rms 32768
+  4/4 full squares 4294967296 rms 32768
+  4/4 full squares 4294901761 rms 32767.750002861045
+  4/4 full squares 4294836226 rms 32767.500003814755
+  4/4 full squares 4294770691 rms 32767.25000286109
+  4/4 full squares 4294705156 rms 32767
+  4/4 full squares 4294770691 rms 32767.25000286109
+capacity 1
+  1/1 full squares 1073676289 rms 32767
+  1/1 full squares 1073741824 rms 32768
+  1/1 full squares 1073676289 rms 32767
+capacity 0
+  0/0 full squares 0 rms none
+  wrong size, want 0 have 4
+wrong size
+  wrong size, want 3 have 4
+  wrong size, want 3 have 2
+  wrong size, want 3 have 0
+  1/3 squares 100 rms 10
+ 10 0 0 0
+  2/3 squares 500 rms 15.811388300841896
+limit
+  too large, max 4194304 have 4194305
+  0/4194304 squares 0 rms none
+sweep: 2000 cases, 0 differences

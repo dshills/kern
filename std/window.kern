@@ -1,5 +1,7 @@
-// std/window: the moving average of the newest i32 samples, over a caller's
-// buffer. Imported with `import "std/window"`. It needs no allocations.
+// std/window: the moving average of the newest i32 samples (Mean) and the
+// moving root mean square of the newest i16 samples (Rms), each over a
+// caller's buffer. Imported with `import "std/window"`. It needs no
+// allocations.
 //
 //     var storage: [60]i32 = zero()
 //     w := window.Mean.new(storage)?  // the last 60 samples
@@ -28,6 +30,19 @@
 // swap or change the storage while samples are held in it: push would take
 // away values that were never added. That is memory safe, but the sum is
 // wrong from then on, and could in time trap on overflow.
+//
+// Rms is the level of an audio or sensor signal, and follows the same rules:
+//
+//     var frame: [480]i16 = zero()
+//     level := window.Rms.new(frame)?  // the last 480 samples
+//     match level.push(frame, sample) { Ok(u) => {}; Err(e) => trap() }
+//     r := level.rms()                 // None before the first push
+//
+// It keeps the exact sum of the squares in a u64. A square is at most 2^30,
+// that of -32768, so the sum of a whole window is at most 2^52, which also
+// converts to f64 exactly. rms is rounded twice, once by the division and
+// once by the square root, and is within one unit in the last place of the
+// true value. It is the level about zero: a constant offset counts in it.
 module window
 
 // max_capacity is the most samples a window can hold, 2^22.
@@ -108,5 +123,79 @@ impl Mean {
         self.next = 0usize
         self.held = 0usize
         self.total = 0i64
+    }
+}
+
+// Use new and the methods below to maintain these invariants, which are those
+// of Mean, with squares the sum of the squares of the held samples. It is
+// move-only for the same reason.
+struct Rms nocopy {
+    size: usize  // the length of the storage
+    next: usize  // where the next sample goes: the oldest one, when full
+    held: usize  // the number of samples in the window
+    squares: u64
+}
+
+// square is x * x, at most 2^30. The product is taken in i64, where that of
+// -32768 fits.
+func square(x: i16) -> u64 { return u64(i64(x) * i64(x)) }
+
+impl Rms {
+    // new is an empty window of the last len(storage) samples. It does not
+    // read or clear the storage. An empty storage gives a window that holds
+    // nothing: a push to it is accepted and dropped, and rms stays None.
+    func new(storage: view[]i16) -> Result[Rms, TooLarge] {
+        if len(storage) > max_capacity {
+            return Err(TooLarge { max: max_capacity, have: len(storage) })
+        }
+        return Ok(Rms { size: len(storage), next: 0usize, held: 0usize, squares: 0u64 })
+    }
+
+    // capacity is the most samples the window holds.
+    func capacity(view self) -> usize { return self.size }
+
+    // count is the number of samples held, the divisor of rms.
+    func count(view self) -> usize { return self.held }
+
+    // is_full reports whether the next push drops a sample. A window of
+    // capacity 0 is always full.
+    func is_full(view self) -> bool { return self.held == self.size }
+
+    // push adds x as the newest sample, in constant time. If the window is
+    // full, x takes the place of the oldest.
+    func push(edit self, storage: edit[]i16, x: i16) -> Result[(), WrongSize] {
+        if len(storage) != self.size {
+            return Err(WrongSize { want: self.size, have: len(storage) })
+        }
+        if self.size == 0usize { return Ok(()) }
+        if self.held == self.size {
+            self.squares = self.squares - square(storage[self.next])
+        } else {
+            self.held = self.held + 1usize
+        }
+        storage[self.next] = x
+        self.squares = self.squares + square(x)
+        self.next = self.next + 1usize
+        if self.next == self.size { self.next = 0usize }
+        return Ok(())
+    }
+
+    // sum_squares is the exact sum of the squares of the samples held, 0 when
+    // there are none.
+    func sum_squares(view self) -> u64 { return self.squares }
+
+    // rms is the square root of sum_squares() / count(), or None when no
+    // samples are held. It is from 0 to 32768.
+    func rms(view self) -> Option[f64] {
+        if self.held == 0usize { return None }
+        return Some(sqrt(f64(self.squares) / f64(u64(self.held))))
+    }
+
+    // clear forgets every sample and keeps the capacity. It needs no storage,
+    // since what is left there is never read again.
+    func clear(edit self) {
+        self.next = 0usize
+        self.held = 0usize
+        self.squares = 0u64
     }
 }

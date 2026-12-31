@@ -493,13 +493,17 @@ The rate and capacity must be positive. After reducing tokens per
 nanosecond to a fraction, `denominator * (numerator + 1)`
 must fit in a `u64`. Otherwise construction returns `TooFine`.
 
-## Duration text (`std/duration`)
+## Duration text and arithmetic (`std/duration`)
 
 `duration.parse` reads whole counts in descending units (`h`, `m`, `s`,
 `ms`, `us`, `ns`) and distinguishes invalid syntax from nanosecond overflow.
 For example, `90m` and `1h30m` give the same `time.Duration`.
 `duration.write` normalizes both to `1h30m` and writes zero as `0s`.
 A buffer with `duration.max_text` bytes free fits any duration.
+
+`duration.add(a, b)`, `duration.subtract(a, b)` and `duration.scale(d, by)`
+return `Some` with the exact duration or `None` if the result is negative
+or exceeds the `u64` nanosecond limit. The scale factor is a `u64`.
 
 ## Byte sizes (`std/units`)
 
@@ -671,7 +675,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/collections` | Hosted & freestanding | `Heap[T: Copy]`, a priority queue ordered by a comparator, with a fallible `try_push` |
 | `std/color` | Hosted & freestanding | `Rgba8` packing, hexadecimal parsing and formatting, and straight-alpha compositing |
 | `std/csv` | Hosted & freestanding | `Reader` and `Writer` for delimiter-separated records over caller buffers, without allocation |
-| `std/duration` | Hosted & freestanding | Checked parsing and normalized formatting of `time.Duration` without a clock. |
+| `std/duration` | Hosted & freestanding | Checked arithmetic, parsing and normalized formatting of `time.Duration` without a clock. |
 | `std/deque` | Hosted & freestanding | `Deque[T]`, a growable double-ended queue that accepts move-only elements, with fallible pushes |
 | `std/fmt` | Hosted & freestanding | `Writer` for padded text, integers and hexadecimal in a caller buffer, without allocation |
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
@@ -687,7 +691,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/search` | Hosted & freestanding | `lower_bound`, `upper_bound`, `equal_range` and `binary_search` on sorted views of Copy values, without allocation |
 | `std/sort` | Hosted & freestanding | `sort.by`, an unstable in-place sort of Copy values with O(n log n) worst-case time and constant extra space |
 | `std/spatial` | Hosted & freestanding | Axis-aligned boxes, rays and their intersection intervals, over `std/geometry` vectors |
-| `std/window` | Hosted & freestanding | Moving mean of up to 4,194,304 recent `i32` samples in caller-owned storage, with an exact `i64` sum and constant-time updates. |
+| `std/window` | Hosted & freestanding | Moving mean (`i32`) and root mean square (`i16`) over up to 4,194,304 samples in caller-owned storage. Both maintain exact sums in constant time per update. |
 | `std/stats` | Hosted & freestanding | `Summary`, a mergeable running count, minimum, maximum, mean and variance of finite `f64` values. `Covariance` summarizes paired observations. Neither allocates. |
 | `std/units` | Hosted & freestanding | Checked byte-size conversions, integer parsing and IEC or SI display without allocation. |
 | `std/url` | Hosted & freestanding | URI reference splitting and percent-encoding, without allocation or name resolution |

@@ -1,0 +1,200 @@
+//! phase: 6
+//! expect: output duration_arithmetic
+// std/duration's checked arithmetic: add, subtract and scale at zero, at the
+// largest duration and one step either side of each limit. The expected
+// output was computed with unbounded integers, not by these functions. The
+// sweep takes every pair of edge values; the laws hold for the same pairs,
+// with each limit found again by comparison or division.
+module t
+import "std/duration"
+import "std/fmt"
+import "std/time"
+
+const max: u64 = 18446744073709551615u64
+const count: usize = 15usize
+const edges: [15]u64 = [0u64, 1u64, 2u64, 3u64, 1000000000u64, 4294967295u64, 4294967296u64, 4294967297u64, 6148914691236517205u64, 9223372036854775807u64, 9223372036854775808u64, 9223372036854775809u64, 18446744073709551613u64, 18446744073709551614u64, 18446744073709551615u64]
+
+func show(a: u64, op: view[]u8, b: u64, got: Option[time.Duration]) {
+    print_u64(a)
+    print_str(op)
+    print_u64(b)
+    print_str(" = ")
+    match got {
+        Some(d) => print_u64(d.as_nanos())
+        None => print_str("none")
+    }
+    println()
+}
+
+func add(a: u64, b: u64) { show(a, " + ", b, duration.add(time.nanos(a), time.nanos(b))) }
+func subtract(a: u64, b: u64) { show(a, " - ", b, duration.subtract(time.nanos(a), time.nanos(b))) }
+func scale(a: u64, by: u64) { show(a, " * ", by, duration.scale(time.nanos(a), by)) }
+
+// Tally counts the outcomes of one operation and sums its results, wrapping.
+struct Tally { some: u64; none: u64; sum: u64 }
+
+impl Tally {
+    func new() -> Tally { return Tally { some: 0u64, none: 0u64, sum: 0u64 } }
+    func note(edit self, got: Option[time.Duration]) {
+        match got {
+            Some(d) => {
+                self.some = self.some + 1u64
+                self.sum = wrapping_add(self.sum, d.as_nanos())
+            }
+            None => self.none = self.none + 1u64
+        }
+    }
+    func report(view self, name: view[]u8) {
+        print_str(name)
+        print_str(" some ")
+        print_u64(self.some)
+        print_str(" none ")
+        print_u64(self.none)
+        print_str(" sum ")
+        print_u64(self.sum)
+        println()
+    }
+}
+
+func sweep() {
+    added := Tally.new()
+    taken := Tally.new()
+    scaled := Tally.new()
+    for i in 0usize..count {
+        for j in 0usize..count {
+            a := time.nanos(edges[i])
+            b := time.nanos(edges[j])
+            added.note(duration.add(a, b))
+            taken.note(duration.subtract(a, b))
+            scaled.note(duration.scale(a, edges[j]))
+        }
+    }
+    added.report("add")
+    taken.report("subtract")
+    scaled.report("scale")
+}
+
+func is(got: Option[time.Duration], ns: u64) -> bool {
+    match got {
+        Some(d) => return d.as_nanos() == ns
+        None => return false
+    }
+}
+
+// sum_holds: a + b fits exactly when b is no more than what a leaves, and
+// then taking either term away gives the other.
+func sum_holds(a: u64, b: u64) -> bool {
+    match duration.add(time.nanos(a), time.nanos(b)) {
+        Some(d) => return b <= max - a && is(duration.subtract(d, time.nanos(b)), a) && is(duration.subtract(d, time.nanos(a)), b)
+        None => return b > max - a
+    }
+}
+
+// difference_holds: a - b exists exactly when a >= b, and then adding b
+// gives a.
+func difference_holds(a: u64, b: u64) -> bool {
+    match duration.subtract(time.nanos(a), time.nanos(b)) {
+        Some(d) => return a >= b && is(duration.add(d, time.nanos(b)), a)
+        None => return a < b
+    }
+}
+
+// product_holds: a * by fits exactly when a is no more than max / by, and
+// then dividing by either factor gives the other.
+func product_holds(a: u64, by: u64) -> bool {
+    match duration.scale(time.nanos(a), by) {
+        Some(d) => {
+            if a == 0u64 || by == 0u64 { return d.as_nanos() == 0u64 }
+            ns := d.as_nanos()
+            return a <= max / by && ns / by == a && ns % by == 0u64 && ns / a == by
+        }
+        None => return by != 0u64 && a > max / by
+    }
+}
+
+func laws() {
+    bad := 0u64
+    for i in 0usize..count {
+        for j in 0usize..count {
+            a := edges[i]
+            b := edges[j]
+            if !sum_holds(a, b) || !difference_holds(a, b) || !product_holds(a, b) { bad = bad + 1u64 }
+        }
+    }
+    print_str("bad ")
+    print_u64(bad)
+    println()
+}
+
+func text(label: view[]u8, got: Option[time.Duration]) {
+    print_str(label)
+    match got {
+        Some(d) => {
+            var buf: [29]u8 = zero()
+            w := fmt.Writer.new()
+            match duration.write(w, buf, d) {
+                Ok(done) => print_str(buf[0usize:w.written()])
+                Err(e) => print_str("FULL")
+            }
+        }
+        None => print_str("none")
+    }
+    println()
+}
+
+func main() {
+    print_str("-- add\n")
+    add(0u64, 0u64)
+    add(0u64, 18446744073709551615u64)
+    add(18446744073709551615u64, 0u64)
+    add(18446744073709551614u64, 1u64)
+    add(18446744073709551615u64, 1u64)
+    add(1u64, 18446744073709551615u64)
+    add(18446744073709551614u64, 2u64)
+    add(18446744073709551615u64, 18446744073709551615u64)
+    add(9223372036854775808u64, 9223372036854775807u64)
+    add(9223372036854775808u64, 9223372036854775808u64)
+    add(1500000000u64, 500000000u64)
+    print_str("-- subtract\n")
+    subtract(0u64, 0u64)
+    subtract(18446744073709551615u64, 0u64)
+    subtract(18446744073709551615u64, 18446744073709551615u64)
+    subtract(18446744073709551615u64, 1u64)
+    subtract(18446744073709551615u64, 18446744073709551614u64)
+    subtract(18446744073709551614u64, 18446744073709551615u64)
+    subtract(0u64, 1u64)
+    subtract(0u64, 18446744073709551615u64)
+    subtract(1u64, 2u64)
+    subtract(9223372036854775808u64, 9223372036854775807u64)
+    subtract(9223372036854775807u64, 9223372036854775808u64)
+    subtract(1500000000u64, 500000000u64)
+    print_str("-- scale\n")
+    scale(0u64, 0u64)
+    scale(0u64, 18446744073709551615u64)
+    scale(18446744073709551615u64, 0u64)
+    scale(18446744073709551615u64, 1u64)
+    scale(1u64, 18446744073709551615u64)
+    scale(18446744073709551615u64, 2u64)
+    scale(2u64, 18446744073709551615u64)
+    scale(9223372036854775807u64, 2u64)
+    scale(9223372036854775808u64, 2u64)
+    scale(6148914691236517205u64, 3u64)
+    scale(6148914691236517206u64, 3u64)
+    scale(4294967296u64, 4294967295u64)
+    scale(4294967296u64, 4294967296u64)
+    scale(4294967295u64, 4294967297u64)
+    scale(18446744073709551615u64, 18446744073709551615u64)
+    scale(1500000000u64, 4u64)
+    scale(3600000000000u64, 5124095u64)
+    scale(3600000000000u64, 5124096u64)
+    print_str("-- sweep\n")
+    sweep()
+    print_str("-- laws\n")
+    laws()
+    print_str("-- units\n")
+    long := time.seconds(5400u64)
+    short := time.seconds(2700u64)
+    text("1h30m + 45m = ", duration.add(long, short))
+    text("1h30m - 45m = ", duration.subtract(long, short))
+    text("1h30m * 3 = ", duration.scale(long, 3u64))
+}

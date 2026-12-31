@@ -1,0 +1,225 @@
+//! phase: 6
+//! expect: output window_rms
+// std/window.Rms: empty, partial and full windows; samples dropped oldest
+// first; both i16 extremes, where -32768 squared is 2^30; clear; a window of
+// capacity 0; storage of the wrong size, which changes nothing; the capacity
+// limit; and a sweep of small capacities over long streams. The sweep is
+// checked after every push against a sum taken afresh from the end of the
+// whole stream, and against a square root taken in integers alone.
+module t
+import "std/str"
+import "std/window"
+
+const low: i16 = -32768i16
+const high: i16 = 32767i16
+
+func num(n: usize) { print_u64(u64(n)) }
+
+func title(s: view[]u8) { print_str(s); println() }
+
+func state(w: view[window.Rms]) {
+    print_str("  ")
+    num(w.count())
+    print_str("/")
+    num(w.capacity())
+    if w.is_full() { print_str(" full") }
+    print_str(" squares ")
+    print_u64(w.sum_squares())
+    print_str(" rms ")
+    match w.rms() {
+        Some(m) => {
+            s := str.String.new()
+            s.push_f64(m)
+            print_str(s.as_view())
+        }
+        None => print_str("none")
+    }
+    println()
+}
+
+func wrong(e: window.WrongSize) {
+    print_str("  wrong size, want ")
+    num(e.want)
+    print_str(" have ")
+    num(e.have)
+    println()
+}
+
+func push(w: edit[window.Rms], storage: edit[]i16, x: i16) {
+    match w.push(storage, x) {
+        Ok(u) => { }
+        Err(e) => wrong(e)
+    }
+}
+
+func too_large(e: window.TooLarge) {
+    print_str("  too large, max ")
+    num(e.max)
+    print_str(" have ")
+    num(e.have)
+    println()
+}
+
+func slide() -> Result[(), window.TooLarge] {
+    title("slide")
+    // What the storage held before is never counted.
+    var storage: [3]i16 = [99i16, 99i16, 99i16]
+    w := window.Rms.new(storage)?
+    state(w)
+    for x in [1i16, 7i16, -5i16, 5i16, -5i16, 0i16, 0i16, 0i16, 3i16] {
+        push(w, storage, x)
+        state(w)
+    }
+    title("clear")
+    w.clear()
+    state(w)
+    push(w, storage, -7i16)
+    state(w)
+    return Ok(())
+}
+
+func extremes() -> Result[(), window.TooLarge] {
+    title("extremes")
+    var storage: [4]i16 = zero()
+    w := window.Rms.new(storage)?
+    for x in [low, low, low, low, high, high, high, high, low] {
+        push(w, storage, x)
+        state(w)
+    }
+    title("capacity 1")
+    var one: [1]i16 = zero()
+    single := window.Rms.new(one)?
+    for x in [high, low, high] {
+        push(single, one, x)
+        state(single)
+    }
+    return Ok(())
+}
+
+func sizes() -> Result[(), window.TooLarge] {
+    title("capacity 0")
+    var storage: [4]i16 = zero()
+    none := window.Rms.new(storage[0usize:0usize])?
+    push(none, storage[0usize:0usize], 5i16)
+    state(none)
+    push(none, storage, 5i16)
+    title("wrong size")
+    w := window.Rms.new(storage[0usize:3usize])?
+    push(w, storage[0usize:3usize], 10i16)
+    push(w, storage, 1000i16)
+    push(w, storage[0usize:2usize], 1000i16)
+    push(w, storage[0usize:0usize], 1000i16)
+    state(w)
+    for x in storage { print_str(" "); print_i64(i64(x)) }
+    println()
+    push(w, storage[0usize:3usize], 20i16)
+    state(w)
+    return Ok(())
+}
+
+func limit() {
+    title("limit")
+    storage := Vec[i16].new()
+    storage.resize(window.max_capacity + 1usize, 0i16)
+    match window.Rms.new(storage.as_view()) {
+        Ok(w) => state(w)
+        Err(e) => too_large(e)
+    }
+    match window.Rms.new(storage.as_view()[0usize:window.max_capacity]) {
+        Ok(w) => state(w)
+        Err(e) => too_large(e)
+    }
+}
+
+// root is the integer square root of v, for v below 2^60, a bit at a time.
+func root(v: u64) -> u64 {
+    var r: u64 = 0u64
+    var bit: u64 = 1u64 << 29u32
+    while bit > 0u64 {
+        if (r + bit) * (r + bit) <= v { r = r + bit }
+        bit = bit >> 1u32
+    }
+    return r
+}
+
+// agrees compares w with the last samples of the whole stream so far. With
+// k = root(sum * 2^16 / n), the true rms times 256 is in [k, k + 1). For
+// n <= 9 it is either k or too far from both ends for rounding to cross one.
+func agrees(w: view[window.Rms], stream: view[]i16, size: usize) -> bool {
+    var from: usize = 0usize
+    if len(stream) > size { from = len(stream) - size }
+    var sum: u64 = 0u64
+    var n: u64 = 0u64
+    for x in stream[from:len(stream)] {
+        var m: u64 = 0u64
+        if x < 0i16 { m = u64(-i64(x)) } else { m = u64(x) }
+        sum = sum + m * m
+        n = n + 1u64
+    }
+    if w.sum_squares() != sum || u64(w.count()) != n { return false }
+    if w.is_full() != (len(stream) >= size) { return false }
+    match w.rms() {
+        Some(r) => {
+            if n == 0u64 { return false }
+            k := root((sum << 16u32) / n)
+            scaled := r * 256.0f64
+            return r == sqrt(f64(sum) / f64(n)) && f64(k) <= scaled && scaled < f64(k + 1u64)
+        }
+        None => return n == 0u64
+    }
+}
+
+// sweep streams 200 samples through each capacity to 9. One in four is an
+// extreme and the rest are spread over all of i16. The storage lies between
+// two guards, which must survive.
+func sweep() -> Result[(), window.TooLarge] {
+    var cases: usize = 0usize
+    var bad: usize = 0usize
+    var seed: u64 = 12345u64
+    for size in 0usize..10usize {
+        var buf: [11]i16 = zero()
+        for i in 0usize..11usize { buf[i] = 77i16 }
+        w := window.Rms.new(buf[1usize:1usize + size])?
+        stream := Vec[i16].new()
+        for i in 0usize..200usize {
+            seed = wrapping_add(wrapping_mul(seed, 6364136223846793005u64), 1u64)
+            var x: i16 = truncate[i16](seed >> 32u32)
+            pick := (seed >> 24u32) % 8u64
+            if pick == 0u64 { x = low }
+            if pick == 1u64 { x = high }
+            stream.push(x)
+            match w.push(buf[1usize:1usize + size], x) {
+                Ok(u) => { }
+                Err(e) => { bad = bad + 1usize }
+            }
+            if !agrees(w, stream.as_view(), size) { bad = bad + 1usize }
+            cases = cases + 1usize
+        }
+        if buf[0usize] != 77i16 { bad = bad + 1usize }
+        for i in 1usize + size..11usize {
+            if buf[i] != 77i16 { bad = bad + 1usize }
+        }
+    }
+    print_str("sweep: ")
+    num(cases)
+    print_str(" cases, ")
+    num(bad)
+    print_str(" differences")
+    println()
+    return Ok(())
+}
+
+func run() -> Result[(), window.TooLarge] {
+    slide()?
+    extremes()?
+    sizes()?
+    limit()
+    return sweep()
+}
+
+func main() -> i32 {
+    match run() {
+        Ok(u) => return 0i32
+        Err(e) => { too_large(e); return 1i32 }
+    }
+}
