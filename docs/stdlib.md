@@ -222,8 +222,13 @@ can disagree on how to interpret duplicate keys.
 A filtered record returns `Ok(false)`. Invalid UTF-8 or insufficient
 storage fails before writing.
 The caller handles flushing and synchronization. Calling `field` or
-`emit` without `begin` traps. Emitting requires a hosted runtime even
-when the writer uses an in-memory buffer.
+`emit` without `begin` traps. An in-memory writer works on freestanding
+targets. Writing to a file or standard error requires a host.
+
+If a writer reports more bytes than supplied or makes no progress on
+nonempty input, `io.write_to` returns `Other(0)`. The zero means there is
+no operating system error number. Errors returned by the writer itself
+pass through unchanged.
 
 After `Write(e)`, the writer may hold part of a JSON line. This can
 happen with `WouldBlock` on a nonblocking standard error stream. Once
@@ -574,9 +579,9 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/time` | Mixed | Durations, and a monotonic clock, deadlines and sleep that also work on bare metal ([`docs/reports/freestanding-clock.md`](reports/freestanding-clock.md)). The wall clock (`wall_nanos`) is hosted only. The `Clock` capability (`time.clock`) has `SystemClock`, whose `wall_nanos` is hosted only, and `FakeClock`, which needs no platform clock ([`docs/capabilities.md`](capabilities.md), [`docs/reports/std-time.md`](reports/std-time.md)). WebAssembly libraries have no platform clock or sleep. |
 | `std/prop` | Mixed | [Shrinkable generators](generators.md) for scalars, bytes, ASCII, Unicode (`rune`, `utf8`), vectors (`vec`, `vec_u64`, `vec_i64`) and optional values (`optional`). Compose callbacks to build records. `Gen.new` reads the test runner's environment and is hosted only. `Gen.from_seed` also works on bare metal. |
 | `std/stateful` | Mixed | [Stateful tests](stateful-testing.md) with named operations and invariant checks. `run` creates a generator with `Gen.new` and is hosted only. `run_with` continues an existing generator and `explore` enumerates a finite state model, and both also work on bare metal. |
-| `std/io` | Mixed | In-memory readers, `BufReader`, `LineBuf` and `MemFs` work freestanding. Hosted operations include `write_to`, `BufWriter`, error-code translation and `File` with `OpenOptions`, seeking, `sync`, `set_len`, advisory file/range locks; metadata, links, renames, `canonicalize`, `copy_file`; directories (`read_dir`, `create_dir_all`, `remove_dir_all`) and temporary files; `Reader`/`Writer` interfaces, `BufReader`, `BufWriter`, and non-owning `LineBuf`; standard streams, arguments, portable `ErrKind`, and the `Fs` capability (`io.fs`, `HostFs`, `MemFs`; [`docs/capabilities.md`](capabilities.md), [`docs/reports/runtime-files.md`](reports/runtime-files.md)) |
+| `std/io` | Mixed | In-memory readers and writers, `BufReader`, `BufWriter`, `write_to`, `LineBuf` and `MemFs` work freestanding. Hosted operations include error-code translation and `File` with `OpenOptions`, seeking, `sync`, `set_len`, advisory file/range locks; metadata, links, renames, `canonicalize`, `copy_file`; directories (`read_dir`, `create_dir_all`, `remove_dir_all`) and temporary files; `Reader`/`Writer` interfaces, `BufReader`, `BufWriter`, and non-owning `LineBuf`; standard streams, arguments, portable `ErrKind`, and the `Fs` capability (`io.fs`, `HostFs`, `MemFs`; [`docs/capabilities.md`](capabilities.md), [`docs/reports/runtime-files.md`](reports/runtime-files.md)) |
 | `std/fs` | Hosted only | `Walker`, a sorted, depth-first directory traversal with `skip_subtree`, over `std/io` |
-| `std/log` | Hosted only | `Logger` builds JSON-line records in caller-supplied storage and writes them to an `io.Writer`. `emit` needs the hosted runtime whatever the writer. |
+| `std/log` | Hosted & freestanding | `Logger` builds JSON-line records in caller-supplied storage and writes them to an `io.Writer`. The writer determines whether a host is required. |
 | `std/process` | Hosted only | Child processes with arguments, environment edits, working directory, inherited, null or piped streams, and [file-backed stdin](reports/std-process.md#file-backed-stdin). Supports waiting, polling, signals, deadlock-free `output` and process environment. |
 | `std/sync` | Hosted only | `RwLock`, `Once`, `WaitGroup`, and bounded `Channel`, written in kern over the prelude's `park` and `Atomic` ([`docs/reports/runtime-sync.md`](reports/runtime-sync.md)) |
 | `std/mem` | Hosted only | Page size, `PageAllocator` (OS-mapped allocations), and `map_file` ([`docs/reports/runtime-memory.md`](reports/runtime-memory.md)) |

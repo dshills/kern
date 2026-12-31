@@ -1,0 +1,224 @@
+//! phase: 6
+//! expect: output io_writer
+//! env: freestanding
+// write_to and BufWriter over an in-memory Writer on bare metal: short
+// writes, buffering, a write past the buffer, flush, into_inner and the
+// destructor's flush. A Writer that takes nothing or reports too much is
+// refused with Other(0), made without the host's error numbers; a
+// Writer's own error comes back as it was, and a failure leaves what was
+// not taken in the buffer.
+module fs
+import "std/io"
+
+const HUGE: usize = 18446744073709551615usize
+
+// Fault is what a Mem does on the one call that goes wrong.
+union Fault { Nothing; TooMany; Largest; Full; Missing }
+
+// Mem takes at most step bytes a call, except on call number bad (from 1),
+// which takes none and answers as fault says. Its destructor shows what it
+// held, so that a flush made by BufWriter's destructor can be seen.
+struct Mem nocopy { name: u64; got: Vec[u8]; step: usize; bad: u64; fault: Fault; calls: u64; flushes: u64; stuck: bool }
+
+func mem(name: u64, step: usize, bad: u64, fault: Fault) -> Mem {
+    return Mem { name: name, got: Vec[u8].new(), step: step, bad: bad, fault: fault, calls: 0u64, flushes: 0u64, stuck: false }
+}
+
+impl Mem {
+    destructor(edit self) {
+        print_str("  mem ")
+        print_u64(self.name)
+        print_str(" [")
+        print_str(self.got.as_view())
+        print_str("] calls ")
+        print_u64(self.calls)
+        print_str(" flushes ")
+        print_u64(self.flushes)
+        println()
+    }
+}
+
+impl io.Writer for Mem {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        self.calls = self.calls + 1u64
+        if self.calls == self.bad {
+            match self.fault {
+                Nothing => return Ok(0usize)
+                TooMany => return Ok(len(data) + 1usize)
+                Largest => return Ok(HUGE)
+                Full => return Err(io.IoErr.Other(77i32))
+                Missing => return Err(io.IoErr.NotFound)
+            }
+        }
+        var n: usize = len(data)
+        if n > self.step { n = self.step }
+        self.got.extend(data[0usize : n])
+        return Ok(n)
+    }
+    func flush(edit self) -> Result[(), io.IoErr] {
+        self.flushes = self.flushes + 1u64
+        if self.stuck {
+            self.stuck = false
+            return Err(io.IoErr.Other(78i32))
+        }
+        return Ok(())
+    }
+}
+
+func say(text: view[]u8) { print_str(text); println() }
+
+func failure(e: view[io.IoErr]) {
+    match e {
+        NotFound => print_str("NotFound")
+        Permission => print_str("Permission")
+        Exists => print_str("Exists")
+        Other(code) => {
+            print_str("Other ")
+            print_i64(i64(code))
+        }
+    }
+    println()
+}
+
+func done(label: view[]u8, r: own Result[(), io.IoErr]) {
+    print_str(label)
+    print_str(": ")
+    match r {
+        Ok(u) => say("ok")
+        Err(e) => failure(e)
+    }
+}
+
+func count(label: view[]u8, r: own Result[usize, io.IoErr]) {
+    print_str(label)
+    print_str(": ")
+    match r {
+        Ok(n) => {
+            print_u64(u64(n))
+            println()
+        }
+        Err(e) => failure(e)
+    }
+}
+
+func held(w: view[io.BufWriter[Mem]]) {
+    print_str("  buffered ")
+    print_u64(u64(w.buffered()))
+    println()
+}
+
+// direct writes six bytes, two a call, to a Mem that fails on call bad.
+func direct(name: u64, bad: u64, fault: Fault) {
+    m := mem(name, 2usize, bad, fault)
+    done("write_to", io.write_to(m, "abcdef"))
+}
+
+// drained fails a flush on call 2, so two bytes were taken and four stay;
+// the next flush writes just those.
+func drained(name: u64, fault: Fault) {
+    w := io.BufWriter[Mem].with_capacity(mem(name, 2usize, 2u64, fault), 16usize)
+    count("write", w.write("abcdef"))
+    done("flush", w.flush())
+    held(w)
+    done("flush again", w.flush())
+    held(w)
+}
+
+// past fails a write as large as the buffer, which goes straight through.
+func past(name: u64, fault: Fault) {
+    w := io.BufWriter[Mem].with_capacity(mem(name, 64usize, 1u64, fault), 4usize)
+    count("large write", w.write("abcdef"))
+    held(w)
+    count("next", w.write("ghijkl"))
+}
+
+func finish(w: own io.BufWriter[Mem]) {
+    match w.into_inner() {
+        Ok(m) => {
+            print_str("into_inner: ")
+            say(m.got.as_view())
+        }
+        Err(e) => {
+            print_str("into_inner: ")
+            failure(e)
+        }
+    }
+}
+
+func main() -> i32 {
+    say("-- write_to")
+    direct(1u64, 0u64, Nothing)
+    direct(2u64, 1u64, Nothing)
+    direct(3u64, 2u64, TooMany)
+    direct(4u64, 2u64, Largest)
+    direct(5u64, 3u64, Full)
+    direct(6u64, 1u64, Missing)
+    if true {
+        m := mem(7u64, 2usize, 1u64, Nothing)
+        done("no bytes, no call", io.write_to(m, ""))
+    }
+
+    say("-- gathered, then into_inner")
+    if true {
+        w := io.BufWriter[Mem].with_capacity(mem(10u64, 3usize, 0u64, Nothing), 8usize)
+        count("write", w.write("abc"))
+        count("write", w.write("defg"))
+        held(w)
+        // no room for these: the seven go first
+        count("write", w.write("hi"))
+        held(w)
+        // as large as the buffer: straight through, and the writer is short
+        count("large write", w.write("0123456789"))
+        held(w)
+        done("write_to", io.write_to(w, "ABCDEFGHIJKL"))
+        finish(w)
+    }
+
+    say("-- flush refused, the rest kept")
+    drained(20u64, Nothing)
+    drained(21u64, TooMany)
+    drained(22u64, Largest)
+    drained(23u64, Full)
+
+    say("-- a write past the buffer")
+    past(30u64, Nothing)
+    past(31u64, TooMany)
+    past(32u64, Largest)
+    past(33u64, Missing)
+
+    say("-- a write that must make room first")
+    if true {
+        w := io.BufWriter[Mem].with_capacity(mem(40u64, 64usize, 1u64, TooMany), 4usize)
+        count("write", w.write("abc"))
+        count("refused", w.write("de"))
+        held(w)
+        count("again", w.write("de"))
+        held(w)
+    }
+
+    say("-- the writer's own flush fails")
+    if true {
+        var m: Mem = mem(50u64, 64usize, 0u64, Nothing)
+        m.stuck = true
+        w := io.BufWriter[Mem].new(m)
+        count("write", w.write("abc"))
+        done("flush", w.flush())
+        held(w)
+        done("flush again", w.flush())
+    }
+
+    say("-- into_inner fails: writer and bytes are destroyed")
+    if true {
+        w := io.BufWriter[Mem].with_capacity(mem(60u64, 2usize, 2u64, Nothing), 16usize)
+        count("write", w.write("abcdef"))
+        finish(w)
+    }
+
+    say("-- dropped with bytes waiting")
+    if true {
+        w := io.BufWriter[Mem].new(mem(70u64, 64usize, 0u64, Nothing))
+        count("write", w.write("last words"))
+        held(w)
+    }
+    return 0i32
+}

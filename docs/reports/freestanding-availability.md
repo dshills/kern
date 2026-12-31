@@ -129,11 +129,11 @@ The two freestanding targets give the same list.
 | `BoxIn.try_new_in` | `kern_mem_map`, `kern_mem_page_size` |
 | `BufReader.fill` | `kern_io_read`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_read` |
 | `BufReader.read_line` | `kern_io_read`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_read` |
-| `BufWriter.destructor` | `kern_io_err_code`, `kern_io_flush_stdout`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
-| `BufWriter.drain` | `kern_io_err_code`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
-| `BufWriter.flush` | `kern_io_err_code`, `kern_io_flush_stdout`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
-| `BufWriter.into_inner` | `kern_io_close`, `kern_io_err_code`, `kern_io_write`, `kern_proc_close`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
-| `BufWriter.write` | `kern_io_err_code`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
+| `BufWriter.destructor` | `kern_io_flush_stdout`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
+| `BufWriter.drain` | `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
+| `BufWriter.flush` | `kern_io_flush_stdout`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
+| `BufWriter.into_inner` | `kern_io_close`, `kern_io_write`, `kern_proc_close`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
+| `BufWriter.write` | `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
 | `Channel.acquire` | `kern_park` |
 | `Channel.await_item` | `kern_park` |
 | `Channel.await_item_ns` | `kern_park_ns` |
@@ -202,7 +202,6 @@ The two freestanding targets give the same list.
 | `File.write` | `kern_io_write` |
 | `File.write_all` | `kern_io_write` |
 | `LineBuf.read_line` | `kern_io_read` |
-| `Logger.emit` | `kern_io_err_code` |
 | `MapIn.destructor` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `MapIn.drop_table` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `MapIn.free_table` | `kern_mem_page_size`, `kern_mem_unmap` |
@@ -374,7 +373,7 @@ The two freestanding targets give the same list.
 | `io.write_file` | `kern_io_close`, `kern_io_open`, `kern_io_write` |
 | `io.write_stderr` | `kern_io_write` |
 | `io.write_stdout` | `kern_io_write` |
-| `io.write_to` | `kern_io_err_code`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
+| `io.write_to` | `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
 | `mem.map_file` | `kern_io_err_code`, `kern_io_fstat`, `kern_mem_map_file` |
 | `mem.page_size` | `kern_mem_page_size` |
 | `mem.pages_for` | `kern_mem_page_size` |

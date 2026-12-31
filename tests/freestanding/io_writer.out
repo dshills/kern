@@ -1,0 +1,90 @@
+-- write_to
+write_to: ok
+  mem 1 [abcdef] calls 3 flushes 0
+write_to: Other 0
+  mem 2 [] calls 1 flushes 0
+write_to: Other 0
+  mem 3 [ab] calls 2 flushes 0
+write_to: Other 0
+  mem 4 [ab] calls 2 flushes 0
+write_to: Other 77
+  mem 5 [abcd] calls 3 flushes 0
+write_to: NotFound
+  mem 6 [] calls 1 flushes 0
+no bytes, no call: ok
+  mem 7 [] calls 0 flushes 0
+-- gathered, then into_inner
+write: 3
+write: 4
+  buffered 7
+write: 2
+  buffered 2
+large write: 3
+  buffered 0
+write_to: ok
+into_inner: abcdefghi012ABCDEFGHIJKL
+  mem 10 [abcdefghi012ABCDEFGHIJKL] calls 9 flushes 1
+-- flush refused, the rest kept
+write: 6
+flush: Other 0
+  buffered 4
+flush again: ok
+  buffered 0
+  mem 20 [abcdef] calls 4 flushes 2
+write: 6
+flush: Other 0
+  buffered 4
+flush again: ok
+  buffered 0
+  mem 21 [abcdef] calls 4 flushes 2
+write: 6
+flush: Other 0
+  buffered 4
+flush again: ok
+  buffered 0
+  mem 22 [abcdef] calls 4 flushes 2
+write: 6
+flush: Other 77
+  buffered 4
+flush again: ok
+  buffered 0
+  mem 23 [abcdef] calls 4 flushes 2
+-- a write past the buffer
+large write: 0
+  buffered 0
+next: 6
+  mem 30 [ghijkl] calls 2 flushes 1
+large write: Other 0
+  buffered 0
+next: 6
+  mem 31 [ghijkl] calls 2 flushes 1
+large write: Other 0
+  buffered 0
+next: 6
+  mem 32 [ghijkl] calls 2 flushes 1
+large write: NotFound
+  buffered 0
+next: 6
+  mem 33 [ghijkl] calls 2 flushes 1
+-- a write that must make room first
+write: 3
+refused: Other 0
+  buffered 3
+again: 2
+  buffered 2
+  mem 40 [abcde] calls 3 flushes 1
+-- the writer's own flush fails
+write: 3
+flush: Other 78
+  buffered 0
+flush again: ok
+  mem 50 [abc] calls 1 flushes 3
+-- into_inner fails: writer and bytes are destroyed
+write: 6
+  mem 60 [ab] calls 2 flushes 0
+into_inner: Other 0
+-- dropped with bytes waiting
+write: 10
+  buffered 10
+  mem 70 [last words] calls 1 flushes 1
+{"halt":{"code":0}}
