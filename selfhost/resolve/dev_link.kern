@@ -126,25 +126,49 @@ func probe_clang(cc: own process.Command) -> Vec[u8] {
 // compilation, respecting the current developer directory on every edit.
 // Keep the exact driver command when xcrun cannot identify a known tool.
 func probe_dev_link(cc: own process.Command, input: own str.String, output: own str.String, mac: bool) -> Vec[str.String] {
-    text := probe_clang(cc)
-    args := link_job(text.as_view(), input.as_view(), output.as_view())
-    if mac && args.len() != 0usize && args.get(0usize).equals("/usr/bin/ld") {
-        cmd := process.Command.new("/usr/bin/xcrun")
-        cmd.arg("--find")
-        cmd.arg("ld")
-        match cmd.output("") {
-            Ok(result) => {
-                if result.status.success() && result.stderr.len() == 0usize {
-                    bounds := str.trim(result.stdout.as_view())
-                    with path := result.stdout.as_view()[bounds.lo:bounds.hi] {
-                        if apple_linker(path) { with tool := args.at(0usize) { tool = str.String.from(path) } }
-                    }
-                }
+    // Homebrew's driver startup and xcrun are independent. Apple
+    // normally names ld directly, so avoid starting xcrun there.
+    if mac && str.starts_with(clang_path().as_view(), "/opt/homebrew/") {
+        match thread.spawn(find_apple_ld) {
+            Ok(worker) => {
+                text := probe_clang(cc)
+                args := link_job(text.as_view(), input.as_view(), output.as_view())
+                ld := worker.join()
+                resolve_ld(args, ld.as_view())
+                return args
             }
             Err(e) => {}
         }
     }
+    text := probe_clang(cc)
+    args := link_job(text.as_view(), input.as_view(), output.as_view())
+    if mac && args.len() != 0usize && args.get(0usize).equals("/usr/bin/ld") {
+        ld := find_apple_ld()
+        resolve_ld(args, ld.as_view())
+    }
     return args
+}
+
+func resolve_ld(args: edit[Vec[str.String]], path: view[]u8) {
+    if args.len() != 0usize && args.get(0usize).equals("/usr/bin/ld") && apple_linker(path) {
+        with first := args.at(0usize) { first = str.String.from(path) }
+    }
+}
+
+func find_apple_ld() -> str.String {
+    cmd := process.Command.new("/usr/bin/xcrun")
+    cmd.arg("--find")
+    cmd.arg("ld")
+    match cmd.output("") {
+        Ok(result) => {
+            if result.status.success() && result.stderr.len() == 0usize {
+                bounds := str.trim(result.stdout.as_view())
+                return str.String.from(result.stdout.as_view()[bounds.lo:bounds.hi])
+            }
+        }
+        Err(e) => {}
+    }
+    return str.String.new()
 }
 
 // Homebrew's libLTO loads another LLVM even for an all-native link.

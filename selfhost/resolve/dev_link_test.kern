@@ -105,3 +105,18 @@ func test_brew_native_job() {
     with extra := args.at(22usize) { extra.clear(); extra.push_str("/plugin.bc") }
     expect(!brew_native_job(args, "/in.o"))
 }
+
+func test_resolve_apple_launcher() {
+    args := link_job(" \"/usr/bin/ld\" \"-o\" \"/out\" \"/in.o\"", "/in.o", "/out")
+    resolve_ld(args, "")
+    resolve_ld(args, "/tmp/ld")
+    expect(args.get(0usize).equals("/usr/bin/ld"))
+    resolve_ld(args, "/Library/Developer/CommandLineTools/usr/bin/ld")
+    expect(args.get(0usize).equals("/Library/Developer/CommandLineTools/usr/bin/ld"))
+    // A speculative lookup cannot override a driver-selected tool.
+    resolve_ld(args, "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld")
+    expect(args.get(0usize).equals("/Library/Developer/CommandLineTools/usr/bin/ld"))
+    empty := Vec[str.String].new()
+    resolve_ld(empty, "/Library/Developer/CommandLineTools/usr/bin/ld")
+    expect(empty.len() == 0usize)
+}

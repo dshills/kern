@@ -111,6 +111,27 @@ func dev_compile_object(cfg: view[Driver], next: view[DevObjects], path: view[]u
         Ok(u) => {}
     }
     cc.arg(input.as_view())
+    // Apple Clang can dispatch cc1 in-process. Only use this for
+    // generated LLVM with the system driver. Retry the original command
+    // for older tools and preserve its diagnostics on failures.
+    if !next.release && str.ends_with(cfg.target.as_view(), "-apple-macosx") && clang_path().equals("/usr/bin/clang") {
+        fast := native_command(cfg, false)
+        fast.arg("-fintegrated-cc1")
+        fast.arg("-c")
+        fast.arg("-o")
+        fast.arg(path)
+        fast.arg(input.as_view())
+        match fast.output("") {
+            Ok(result) => {
+                if result.status.success() && result.stderr.len() == 0usize && result.stdout.len() == 0usize {
+                    discard_file(input.as_view())
+                    return Ok(0i32)
+                }
+            }
+            Err(e) => {}
+        }
+        discard_file(path)
+    }
     status := invoke(cc)
     discard_file(input.as_view())
     return status
