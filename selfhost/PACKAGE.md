@@ -181,6 +181,10 @@ It defaults to the working compiler. For example, run
 The native driver supports hosted `dev`, `format`, `apply-structured-edit`,
 `check`, `explain-ownership`, `show-layout`, `show-effects`, `show-reach`, `show-allocations`, `show-copies`,
 `show-bounds-checks`, `gate`, `build`, `run` and `test`.
+For a bare-metal image use `bin/kern build --env=freestanding -o image app.kern`.
+The kit includes the ARM64 and x86-64 board sources. Install Clang and
+`ld.lld` for a linked image, plus `llvm-objcopy` for x86-64. Without
+`ld.lld`, the compiler creates an object archive.
 The Go toolchain still provides additional commands, deterministic
-scheduling, the interpreter and freestanding targets. This kit is a development
+scheduling, the interpreter and Wasm. This kit is a development
 snapshot and does not replace the official distribution.

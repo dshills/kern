@@ -142,7 +142,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `test [--target=TRIPLE] [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
 
 The hosted commands read `entry`, `output`, `opt`, `stack_bytes`, `target`, `caps` and
-`env` (hosted only) from `kern.mod`. An empty manifest marks the project
+`env` from `kern.mod`. An empty manifest marks the project
 root. If a field occurs more than once, only its last value counts.
 An optional `schema_version` must be supported and does not set the
 response version. Unsupported manifest fields are rejected.
@@ -1395,9 +1395,36 @@ independently recorded digest.
 The tested hosts are macOS arm64 and Linux x86-64. Building requires the
 host Clang toolchain and system headers. The scripts use Bash, `shasum`,
 tar and gzip. Reproducibility here means two builds on the same host
-with the same sources and toolchain. The kit supports the hosted commands
-above. The Go CLI still provides the interpreter, deterministic scheduling
-and freestanding targets.
+with the same sources and toolchain. The Go CLI still provides the
+interpreter, deterministic scheduling and Wasm.
+
+## Freestanding images
+
+`check` and `build` accept `--env=freestanding` or `"env":"freestanding"`
+in `kern.mod`. The default is `aarch64-unknown-none-elf` on QEMU virt.
+Use `--target=x86_64-unknown-none-elf` for q35. Other commands including
+`run`, `test` and `dev` still require hosted programs.
+
+`build` accepts `--board=FILE`, `--startup=FILE`, `--linker-script=FILE`,
+`--heap-bytes=N` and `--stack-bytes=N`. Manifest names are `board`,
+`startup`, `linker_script`, `heap_bytes` and `stack_bytes`. CLI values override
+the manifest. The heap must be a multiple of 16 bytes from 16 through
+1073741824. Stack sizes round up to 16 bytes. Each function checks its
+stack pointer against the startup limit unless the caller explicitly
+passes `--unsafe-no-stack-check`. Hosted test runners, object caching,
+C companion files and backtraces are unavailable in this mode.
+
+The [availability pass](ir/availability.kern) checks production functions
+before inlining. It follows library calls, references and automatic cleanup
+and merges missing runtime entries at the source span. When the runtime
+changes, regenerate its symbol list with
+`go run ./selfhost/tools/provided > selfhost/ir/provided.kern`.
+The generated table ships in the kit. Using it requires no Go toolchain.
+
+The [image builder](resolve/image.kern) links a static ELF with `ld.lld`
+and uses `llvm-objcopy` for the 32-bit Multiboot container on x86-64.
+Without `ld.lld` it produces an archive of five objects, including the
+floating-point text implementation. See the [board guide](../docs/freestanding-porting.md).
 
 ## First native programs
 
@@ -1703,7 +1730,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · hosted exit tests passing | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. See [limits of type checking](#limits-of-type-checking). | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `lsp`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run`, `debug`, `profile`, `bench` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `lsp`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run`, `debug`, `profile`, `bench` and `test` work in Kern with structured diagnostics and native test reports. The driver also checks and builds ARM64 and x86-64 freestanding images. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 
@@ -1890,7 +1917,8 @@ another loop in the same caller. Kern checks the whole caller for back
 edges before inlining a loop. Kern can also omit a chain of unreachable
 helpers even when the Go pass keeps a reference from one unused body
 to another.
-The hosted checker has no freestanding target mode for `ENV_HOSTED_ONLY`.
+See [freestanding images](#freestanding-images) for the separate
+`ENV_HOSTED_ONLY` check.
 
 Positive tests inspect inferred types
 for forward calls, generic function values, imported types, method and

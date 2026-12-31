@@ -9,6 +9,7 @@ const DEBUG_BUILD: usize = 1usize
 const RELEASE_BUILD: usize = 2usize
 
 struct Driver nocopy {
+    image: ImageOptions
     rules: NameTable
     baseline: str.String; update: bool
     reach_roots: Vec[str.String]
@@ -51,7 +52,7 @@ func new_driver(cmd: view[]u8) -> Driver {
     if debugger || profile || str.equal(cmd, "emit-llvm") || str.equal(cmd, "build") || str.equal(cmd, "run") { emit = EMIT_LLVM }
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
     dev := str.equal(cmd, "dev")
-    return Driver { rules: NameTable.new(), baseline: str.String.new(), update: false, reach_roots: Vec[str.String].new(), ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
+    return Driver { image: new_image(), rules: NameTable.new(), baseline: str.String.new(), update: false, reach_roots: Vec[str.String].new(), ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
         guided: false, machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
         debugger: debugger, run: debugger || profile || str.equal(cmd, "run"), profile: profile, test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
@@ -122,8 +123,27 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     return false
                 }
                 cfg.target = str.String.from(arg[9usize:])
+            } else if !cfg.dev && (cfg.check || cfg.build) && str.equal(arg, "--env=freestanding") {
+                cfg.image.selected = true
+                cfg.image.enabled = true
+            } else if cfg.build && !cfg.dev && str.starts_with(arg, "--board=") {
+                if len(arg) == 8usize { return false }
+                cfg.image.board = absolute(cwd, arg[8usize:])
+            } else if cfg.build && !cfg.dev && str.starts_with(arg, "--startup=") {
+                if len(arg) == 10usize { return false }
+                cfg.image.startup = absolute(cwd, arg[10usize:])
+            } else if cfg.build && !cfg.dev && str.starts_with(arg, "--linker-script=") {
+                if len(arg) == 16usize { return false }
+                cfg.image.linker = absolute(cwd, arg[16usize:])
+            } else if cfg.build && !cfg.dev && str.starts_with(arg, "--heap-bytes=") {
+                match str.parse_u64(arg[13usize:]) {
+                    Some(n) => { if !valid_heap(n) { return false }; cfg.image.heap = n }
+                    None => return false
+                }
+            } else if cfg.build && !cfg.dev && str.equal(arg, "--unsafe-no-stack-check") {
+                cfg.image.unchecked = true
             } else if (cfg.test && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.query() || cfg.codegen()) && str.equal(arg, "--env=hosted")) {
-                // The bootstrap compiler has only the hosted native engine.
+                if str.equal(arg, "--env=hosted") { cfg.image.selected = true; cfg.image.enabled = false }
             } else if cfg.test && str.equal(arg, "--fuzz") {
                 cfg.guided = true
             } else if cfg.test && str.equal(arg, "--capture") {
@@ -365,6 +385,7 @@ func discard_file(path: view[]u8) {
 func link_inputs(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
     if units.len() != 0usize { return link_cached(cfg, release, units, input, binary) }
     io.write_file(input, llvm)?
+    if cfg.image.enabled { return link_image(cfg, release, input, binary) }
     return link_native(cfg, release, input, binary)
 }
 

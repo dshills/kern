@@ -21,6 +21,14 @@ func pair(o: edit[str.String], ty: usize) {
     o.push_str(", i1 }")
 }
 
+func parameter_store(o: edit[str.String], ty: usize, i: usize) {
+    o.push_str("  store ")
+    type_name(o, ty, true)
+    ref(o, " %p", i)
+    ref(o, ", ptr %s", i)
+    o.push(10u8)
+}
+
 func trap_call(o: edit[str.String], file: usize, at: Span, kind: usize) {
     ref(o, "  call void @kern_trap(i32 ", kind)
     ref(o, ", i64 ", at.Start)
@@ -380,7 +388,7 @@ impl Function {
             ref(o, " !dbg !", scope)
         }
         o.push_str(" {\nentry:\n")
-        if self.ClosureType != Void { self.unpack_environment(o, id, count) }
+        if !options.StackCheck && self.ClosureType != Void { self.unpack_environment(o, id, count) }
         i = 0usize
         for slot in self.Slots.as_view() {
             if slot.Borrowed { i = i + 1usize; continue }
@@ -389,11 +397,7 @@ impl Function {
             type_name(o, slot.ty, true)
             o.push(10u8)
             if i < self.params && representation(layouts, slot.ty).Size != 0usize {
-                o.push_str("  store ")
-                type_name(o, slot.ty, true)
-                ref(o, " %p", i)
-                ref(o, ", ptr %s", i)
-                o.push(10u8)
+                if !options.StackCheck { parameter_store(o, slot.ty, i) }
             }
             i = i + 1usize
         }
@@ -420,6 +424,19 @@ impl Function {
             if op >= SysAlloc && op <= SysRealloc {
                 ref(o, "  %scratch", j)
                 o.push_str(" = alloca { i8, ptr }\n")
+            }
+        }
+        if options.StackCheck {
+            // Reserve the complete frame before checking it. Only access
+            // parameters and captures on the successful edge.
+            o.push_str("  %sp = call ptr @llvm.stacksave.p0()\n  %lim = load ptr, ptr @kern_stack_limit\n")
+            o.push_str("  %ovf = icmp ult ptr %sp, %lim\n  br i1 %ovf, label %stackovf, label %frame\nstackovf:\n")
+            trap_call(o, self.File, self.Declaration, 10usize)
+            o.push_str("frame:\n")
+            if self.ClosureType != Void { self.unpack_environment(o, id, count) }
+            for j in 0usize..self.params {
+                slot := self.Slots.as_view()[j]
+                if !slot.Borrowed && representation(layouts, slot.ty).Size != 0usize { parameter_store(o, slot.ty, j) }
             }
         }
         if scope != 0usize { info.variables(self, scope, count, files.get(self.File), names, o) }
@@ -536,7 +553,9 @@ impl Program {
             }
         }
         o.push_str("@kern_rt_abi_3 = external constant i32\ndeclare void @kern_start(ptr)\ndeclare i32 @kern_run_main(ptr)\n")
-        o.push_str("declare void @kern_set_args(i32, ptr)\ndeclare void @kern_set_file(ptr)\ndeclare void @kern_set_lines(ptr, i64)\n")
+        if options.StackCheck { o.push_str("@kern_stack_limit = external global ptr\ndeclare ptr @llvm.stacksave.p0()\n") }
+        if !options.Freestanding { o.push_str("declare void @kern_set_args(i32, ptr)\n") }
+        o.push_str("declare void @kern_set_file(ptr)\ndeclare void @kern_set_lines(ptr, i64)\n")
         o.push_str("declare void @kern_trap(i32, i64, i64, ptr) noreturn cold\ndeclare void @print_i64(i64)\ndeclare void @print_u64(i64)\n")
         o.push_str("declare void @print_bool(i8)\ndeclare void @print_str(ptr, i64)\ndeclare void @eprint_str(ptr, i64)\ndeclare void @println()\n")
         for op in Add..(Mul + 1usize) {
@@ -618,7 +637,8 @@ impl Program {
             return
         }
         if isolated { self.Funcs.get(self.Entry).test_table(o) }
-        locations := self.locations(o)
+        locations := 0usize
+        if !options.Freestanding { locations = self.locations(o) }
         if options.Backtrace { o.push_str("declare void @kern_set_backtrace(i32)\n") }
         o.push_str("define internal i32 @kern.entry()")
         thunk := 0usize
@@ -661,19 +681,24 @@ impl Program {
             o.push_str(" x i64] zeroinitializer\n@kern.profile = private global ptr @kern.initial\n")
             o.push_str("declare ptr @\"\\01kern.profile.open\"(ptr, ptr, i64)\n")
         }
-        o.push_str("define i32 @main(i32 %argc, ptr %argv) {\n")
+        if options.Freestanding { o.push_str("define i32 @kern_main() {\n") } else {
+            o.push_str("define i32 @main(i32 %argc, ptr %argv) {\n")
+        }
         if options.Profile { profile_start(o, profiles) }
         ref(o, "  call void @kern_set_lines(ptr @kern.files, i64 ", self.Files.len())
         ref(o, ")\n  call void @kern_set_file(ptr @file.", self.Funcs.get(self.Entry).File)
-        o.push_str(")\n  call void @kern_set_args(i32 %argc, ptr %argv)\n")
+        o.push_str(")\n")
+        if !options.Freestanding { o.push_str("  call void @kern_set_args(i32 %argc, ptr %argv)\n") }
         // Install the build default before the runtime reads KERN_STACK_BYTES.
         if options.StackBytes != 0u64 {
             o.push_str("  call void @kern_set_stack_bytes(i64 ")
             o.push_u64(options.StackBytes)
             o.push_str(")\n")
         }
-        ref(o, "  call void @kern_set_fn_locs(ptr @kern.locations, i64 ", locations)
-        o.push_str(")\n")
+        if !options.Freestanding {
+            ref(o, "  call void @kern_set_fn_locs(ptr @kern.locations, i64 ", locations)
+            o.push_str(")\n")
+        }
         if options.Backtrace { o.push_str("  call void @kern_set_backtrace(i32 1)\n") }
         o.push_str("  call void @kern_start(ptr @kern_rt_abi_3)\n")
         if isolated {

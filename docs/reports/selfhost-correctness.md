@@ -10,6 +10,26 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Freestanding images
+
+The [boot tests](../../tests/selfhost_freestanding_test.go) compare the
+whole console transcript and halt status. Both macOS arm64 and Linux
+x86-64 passed 66 boots each. The 17 ARM64 programs and 16 x86-64 programs
+ran under QEMU in debug and release. Only ARM64 uses the MMIO fixture.
+A custom board also booted on each host. Physical boards were not tested.
+
+The first Rule 6.8 comparison missed three implicit drops. Reusing the
+cleanup graph and locating each drop at its binding brought all nine
+messages and byte spans in the mixed clock, I/O and handle case into
+agreement. A wider Linux comparison checked 323 individual files from
+`tests/run`, `tests/trap`, `tests/positive` and `tests/freestanding`,
+excluding test files, with `check --env=freestanding`. In the first run,
+322 accept/reject decisions agreed. Only 239 files matched on every
+code, span and message. Differences include intrinsic names and additional
+cleanup diagnostics. The remaining acceptance mismatch was
+`tests/positive/expanding_generic.kern`, which reached the layout depth
+guard while checking a recursive generic behind a box.
+
 ## Source debugging in the native driver
 
 The first implementation of `kern debug` lost all Kern line information

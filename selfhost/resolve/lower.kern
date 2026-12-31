@@ -171,10 +171,15 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
         program.name_closures(roots.as_view())
     }
     sites := inspection(emit) && emit != SHOW_EFFECTS
-    if sites || g.release || (costs != NoCosts && ctx.budgets.len() != 0usize) {
+    check_image := g.freestanding && (production || emit == EMIT_LLVM)
+    if check_image || sites || g.release || (costs != NoCosts && ctx.budgets.len() != 0usize) {
         libraries := Vec[bool].new()
         for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
         libraries.push(true) // The implicit prelude follows the explicit files.
+        if check_image {
+            hosted_errors(g, idx, program, libraries.as_view(), errors)
+            if errors.len() != 0usize { return }
+        }
         if emit == SHOW_REACH || emit == GATE {
             if g.reach_roots.len() == 0usize { return }
             reach_rows(g, idx, c, ctx, program, libraries.as_view(), scope, text, errors, emit == GATE, gate)
@@ -252,7 +257,7 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
             }
         }
     }
-    options := ir.HostedCode { DebugInfo: g.debugger, Optimized: g.release, StackBytes: g.stack_bytes, ExtendC: !actual.equals("aarch64-unknown-linux-gnu"),
+    options := ir.HostedCode { Freestanding: g.freestanding, StackCheck: g.stack_check, DebugInfo: g.debugger, Optimized: g.release, StackBytes: g.stack_bytes, ExtendC: !actual.equals("aarch64-unknown-linux-gnu"),
         Arm64: str.starts_with(actual.as_view(), "aarch64-"), MachO: str.ends_with(actual.as_view(), "-apple-macosx"), Backtrace: g.backtrace, Profile: g.profile, KeepFrames: g.backtrace && !g.release }
     if split {
         program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view())

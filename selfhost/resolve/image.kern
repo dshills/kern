@@ -1,0 +1,160 @@
+module resolve
+import "ir"
+import "std/io"
+import "std/process"
+import "std/str"
+
+struct ImageOptions nocopy {
+    enabled: bool; selected: bool; unchecked: bool
+    board: str.String; startup: str.String; linker: str.String; heap: u64
+}
+
+func new_image() -> ImageOptions {
+    return ImageOptions { enabled: false, selected: false, unchecked: false,
+        board: str.String.new(), startup: str.String.new(), linker: str.String.new(), heap: 0u64 }
+}
+
+func valid_heap(n: u64) -> bool {
+    return n >= 16u64 && n <= 1073741824u64 && n % 16u64 == 0u64
+}
+
+func image_input(cfg: view[Driver], path: view[]u8) -> bool {
+    return len(path) == 0usize || (regular(path) && !output_conflict(cfg, path))
+}
+
+func configure_image(cfg: edit[Driver], defaults: edit[ImageOptions]) -> bool {
+    if !cfg.image.selected { cfg.image.enabled = defaults.enabled }
+    if !cfg.image.enabled {
+        return !cfg.image.unchecked && cfg.image.heap == 0u64 && cfg.image.board.len() == 0usize &&
+            cfg.image.startup.len() == 0usize && cfg.image.linker.len() == 0usize
+    }
+    if cfg.emit == EMIT_TESTS || cfg.companions.len() != 0usize || cfg.cache.len() != 0usize || cfg.backtrace || cfg.hooks { return false }
+    if cfg.target.len() == 0usize { cfg.target = str.String.from("aarch64-unknown-none-elf") }
+    if !cfg.target.equals("aarch64-unknown-none-elf") && !cfg.target.equals("x86_64-unknown-none-elf") { return false }
+    if cfg.check { return true }
+    if cfg.image.heap == 0u64 { cfg.image.heap = defaults.heap }
+    if cfg.image.board.len() == 0usize { cfg.image.board = replace(defaults.board, str.String.new()) }
+    if cfg.image.startup.len() == 0usize { cfg.image.startup = replace(defaults.startup, str.String.new()) }
+    if cfg.image.linker.len() == 0usize { cfg.image.linker = replace(defaults.linker, str.String.new()) }
+    return image_input(cfg, cfg.image.board.as_view()) && image_input(cfg, cfg.image.startup.as_view()) &&
+        image_input(cfg, cfg.image.linker.as_view())
+}
+
+func board_path(path: view[]u8, dir: view[]u8, x86: bool, virt: view[]u8, q35: view[]u8) -> str.String {
+    if len(path) != 0usize { return str.String.from(path) }
+    if x86 { return image_file(dir, q35) }
+    return image_file(dir, virt)
+}
+
+func image_file(dir: view[]u8, file: view[]u8) -> str.String {
+    path := io.join(dir, file)
+    return str.String.from(path.as_view())
+}
+
+// All objects live with program.ll in the private build directory. The
+// ordinary build path publishes the completed image only on success.
+func link_image(cfg: view[Driver], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+    dir := io.join(cfg.home.as_view(), "runtime/freestanding/src")
+    x86 := cfg.target.equals("x86_64-unknown-none-elf")
+    script := board_path(cfg.image.linker.as_view(), dir.as_view(), x86, "virt.ld", "q35.ld")
+    sources := Vec[str.String].new()
+    sources.push(str.String.from(input))
+    sources.push(image_file(dir.as_view(), "rt.c"))
+    sources.push(board_path(cfg.image.board.as_view(), dir.as_view(), x86, "board_virt.c", "board_q35.c"))
+    sources.push(board_path(cfg.image.startup.as_view(), dir.as_view(), x86, "start_aarch64.S", "start_x86_64.S"))
+    sources.push(image_file(dir.as_view(), "f64text.c"))
+    objects := Vec[str.String].new()
+    for i in 0usize..sources.len() {
+        obj := str.String.from(binary)
+        obj.push(46u8)
+        obj.push_u64(u64(i))
+        obj.push_str(".o")
+        cc := process.Command.new("clang")
+        cc.arg("-target")
+        cc.arg(cfg.target.as_view())
+        cc.arg("-ffreestanding")
+        cc.arg("-nostdlib")
+        cc.arg("-fno-builtin")
+        cc.arg("-O1")
+        cc.arg("-Wno-override-module")
+        cc.arg("-ffp-model=strict")
+        cc.arg("-c")
+        if i != 0usize { cc.arg("-I"); cc.arg(dir.as_view()) }
+        if !x86 { cc.arg("-mstrict-align") }
+        if release { cc.arg("-DKERN_RELEASE") }
+        if cfg.image.heap != 0u64 {
+            heap := str.String.from("-DKERN_HEAP_SIZE=")
+            heap.push_u64(cfg.image.heap)
+            heap.push(117u8)
+            cc.arg(heap.as_view())
+        }
+        if cfg.stack != 0u64 {
+            stack := str.String.from("-DKERN_STACK_SIZE=")
+            stack.push_u64((cfg.stack + 15u64) / 16u64 * 16u64)
+            cc.arg(stack.as_view())
+        }
+        if i == 2usize { cc.arg("-x"); cc.arg("c") }
+        if i == 3usize { cc.arg("-x"); cc.arg("assembler-with-cpp") }
+        cc.arg("-o")
+        cc.arg(obj.as_view())
+        cc.arg(sources.get(i).as_view())
+        code := invoke(cc)?
+        if code != 0i32 { return Ok(code) }
+        objects.push(obj)
+    }
+    lld := tool_path("ld.lld", false)
+    if lld.len() == 0usize {
+        ar := tool_path("llvm-ar", false)
+        if ar.len() == 0usize { ar = str.String.from("ar") }
+        archive := process.Command.new(ar.as_view())
+        archive.arg("rcs")
+        archive.arg(binary)
+        for obj in objects.as_view() { archive.arg(obj.as_view()) }
+        return invoke(archive)
+    }
+    link := process.Command.new(lld.as_view())
+    link.arg("-nostdlib")
+    link.arg("-static")
+    link.arg("-T")
+    link.arg(script.as_view())
+    link.arg("-o")
+    link.arg(binary)
+    // Float text is an optional archive member, even on direct links.
+    for i in 0usize..objects.len() {
+        if i + 1usize == objects.len() { link.arg("--start-lib") }
+        link.arg(objects.get(i).as_view())
+    }
+    link.arg("--end-lib")
+    status := invoke(link)?
+    if status != 0i32 || !x86 { return Ok(status) }
+    // Multiboot expects ELF32 even though the startup stub enters long mode.
+    convert := process.Command.new("llvm-objcopy")
+    convert.arg("-O")
+    convert.arg("elf32-i386")
+    convert.arg(binary)
+    return invoke(convert)
+}
+
+func hosted_errors(g: view[Graph], idx: view[Index], program: view[ir.Program], libraries: view[]bool, errors: edit[Diagnostics]) {
+    declarations := Vec[ir.Span].new()
+    for d in idx.decls.as_view() { declarations.push(ir_span(g.files.get(d.at.file), d.at.node)) }
+    uses := program.hosted_uses(libraries, declarations.as_view())
+    for site in uses.as_view() {
+        first := 0usize
+        for i in 1usize..site.Entries.len() {
+            if bytes_before(site.Entries.get(i).as_view(), site.Entries.get(first).as_view()) { first = i }
+        }
+        msg := str.String.from("call to `")
+        msg.push_str(site.Name.as_view())
+        msg.push_str("` needs the hosted runtime (`")
+        msg.push_str(site.Entries.get(first).as_view())
+        msg.push(96u8)
+        if site.Entries.len() > 1usize {
+            msg.push_str(" and ")
+            msg.push_u64(u64(site.Entries.len() - 1usize))
+            msg.push_str(" more")
+        }
+        msg.push_str("), which a freestanding image does not have")
+        errors.add(g.files.get(site.File + 1usize).path.as_view(), site.At.Start, site.At.End, "ENV_HOSTED_ONLY", msg.as_view())
+    }
+}

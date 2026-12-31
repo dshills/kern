@@ -97,7 +97,7 @@ func edit_project(cfg: edit[Driver], req: view[MachineRequest], cwd: view[]u8, f
     root := root_dir(cwd, first.as_view())
     m := io.join(root.as_view(), "kern.mod")
     entries := Vec[str.String].new()
-    defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+    defaults := new_defaults(false)
     if regular(m.as_view()) {
         data := io.read_file(m.as_view())?
         valid := parse_manifest(data.as_view(), root.as_view(), entries, defaults, true, true)

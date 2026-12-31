@@ -15,10 +15,28 @@ func handle_declarations(o: edit[str.String]) {
     o.push_str("declare void @kern_condvar_notify_one(ptr)\ndeclare void @kern_condvar_notify_all(ptr)\n")
 }
 
-func handle_symbol(o: edit[str.String], kind: usize) {
-    if kind == SharedHandle { o.push_str("@kern_shared") }
-    if kind == MutexHandle { o.push_str("@kern_mutex") }
-    if kind == Condition { o.push_str("@kern_condvar") }
+// Both LLVM emission and the freestanding check use the same ABI names.
+func sync_entry(s: Step, layouts: view[Vec[Layout]]) -> str.String {
+    op := s.op
+    if op == HandleNew || op == HandleTry {
+        kind := layouts.get(handle_type(layouts, s) - Aggregate).Kind
+        symbol := str.String.new()
+        if kind == SharedHandle { symbol.push_str("kern_shared") }
+        if kind == MutexHandle { symbol.push_str("kern_mutex") }
+        if kind == Condition { symbol.push_str("kern_condvar") }
+        if op == HandleTry { symbol.push_str("_try_new") } else { symbol.push_str("_new") }
+        return symbol
+    }
+    if op == SharedPtr { return str.String.from("kern_shared_get") }
+    if op == SharedClone { return str.String.from("kern_shared_clone") }
+    if op == MutexLock { return str.String.from("kern_mutex_lock") }
+    if op == GuardPtr || op == MutexData { return str.String.from("kern_mutex_data") }
+    if op == MutexTry { return str.String.from("kern_mutex_try_lock") }
+    if op == MutexUnlock { return str.String.from("kern_mutex_unlock") }
+    if op == NotifyOne { return str.String.from("kern_condvar_notify_one") }
+    if op == NotifyAll { return str.String.from("kern_condvar_notify_all") }
+    if op == CondWait { return str.String.from("kern_condvar_wait") }
+    return str.String.from("kern_condvar_wait_ns")
 }
 
 func drop_pointer(o: edit[str.String], layouts: view[Vec[Layout]], ty: usize) {
@@ -61,15 +79,14 @@ func make_handle(o: edit[str.String], id: usize, i: usize, s: Step, layouts: vie
         o.push(10u8)
     }
     if s.op == HandleTry {
-        o.push_str("  call void ")
-        handle_symbol(o, kind)
-        o.push_str("_try_new(")
+        o.push_str("  call void @")
     } else {
         ref(o, "  %created", i)
-        o.push_str(" = call ptr ")
-        handle_symbol(o, kind)
-        o.push_str("_new(")
+        o.push_str(" = call ptr @")
     }
+    symbol := sync_entry(s, layouts)
+    o.push_str(symbol.as_view())
+    o.push(40u8)
     if kind != Condition {
         ref(o, "i64 ", representation(layouts, elem).Size)
         ref(o, ", ptr %source", i)
@@ -104,16 +121,20 @@ impl Function {
         ref(o, " = load ptr, ptr %v", s.x)
         access_alignment(o, unaligned)
         o.push(10u8)
-        if op == SharedPtr { result_name(o, i); o.push_str("call ptr @kern_shared_get") }
-        if op == SharedClone { ref(o, "  %clone", i); o.push_str(" = call ptr @kern_shared_clone") }
-        if op == MutexLock { o.push_str("  call ptr @kern_mutex_lock") }
-        if op == GuardPtr || op == MutexData { result_name(o, i); o.push_str("call ptr @kern_mutex_data") }
-        if op == MutexTry { ref(o, "  %status", i); o.push_str(" = call i32 @kern_mutex_try_lock") }
-        if op == MutexUnlock { o.push_str("  call void @kern_mutex_unlock") }
-        if op == NotifyOne { o.push_str("  call void @kern_condvar_notify_one") }
-        if op == NotifyAll { o.push_str("  call void @kern_condvar_notify_all") }
-        if op == CondWait { o.push_str("  call void @kern_condvar_wait") }
-        if op == CondWaitNs { ref(o, "  %status", i); o.push_str(" = call i32 @kern_condvar_wait_ns") }
+        if op == SharedPtr || op == GuardPtr || op == MutexData {
+            result_name(o, i)
+            o.push_str("call ptr @")
+        } else if op == SharedClone {
+            ref(o, "  %clone", i)
+            o.push_str(" = call ptr @")
+        } else if op == MutexLock {
+            o.push_str("  call ptr @")
+        } else if op == MutexTry || op == CondWaitNs {
+            ref(o, "  %status", i)
+            o.push_str(" = call i32 @")
+        } else { o.push_str("  call void @") }
+        symbol := sync_entry(s, layouts)
+        o.push_str(symbol.as_view())
         ref(o, "(ptr %handle", i)
         if op == CondWait || op == CondWaitNs { ref(o, ", ptr %v", s.y) }
         if op == CondWaitNs { ref(o, ", i64 %v", s.z) }

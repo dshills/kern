@@ -43,7 +43,7 @@ impl LspSession {
         root := root_dir(path[:end], path)
         dev_part(config, root.as_view())
         manifest_path := io.join(root.as_view(), "kern.mod")
-        defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+        defaults := new_defaults(false)
         if regular(manifest_path.as_view()) {
             valid := false
             match io.read_file(manifest_path.as_view()) {

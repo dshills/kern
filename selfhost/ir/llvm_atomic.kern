@@ -49,11 +49,20 @@ func runtime_bool(o: edit[str.String], i: usize) {
     o.push_str(", 0\n")
 }
 
+func park_entry(op: usize) -> str.String {
+    if op == Park { return str.String.from("kern_park") }
+    if op == ParkNs { return str.String.from("kern_park_ns") }
+    if op == WakeOne { return str.String.from("kern_unpark_one") }
+    return str.String.from("kern_unpark_all")
+}
+
 func parking(o: edit[str.String], i: usize, s: Step) {
-    if s.op == Park { o.push_str("  call void @kern_park") }
-    if s.op == ParkNs { ref(o, "  %status", i); o.push_str(" = call i32 @kern_park_ns") }
-    if s.op == WakeOne { o.push_str("  call void @kern_unpark_one") }
-    if s.op == WakeAll { o.push_str("  call void @kern_unpark_all") }
+    if s.op == ParkNs {
+        ref(o, "  %status", i)
+        o.push_str(" = call i32 @")
+    } else { o.push_str("  call void @") }
+    symbol := park_entry(s.op)
+    o.push_str(symbol.as_view())
     ref(o, "(ptr %v", s.x)
     if s.op == Park || s.op == ParkNs { ref(o, ", i32 %v", s.y) }
     if s.op == ParkNs { ref(o, ", i64 %v", s.z) }

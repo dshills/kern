@@ -96,7 +96,7 @@ impl DevCycle {
     func read_project(edit self, cfg: edit[Driver], host: edit[str.String], opt: usize) {
         cfg.target.clear()
         entries := Vec[str.String].new()
-        defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+        defaults := new_defaults(false)
         m := io.join(self.root.as_view(), "kern.mod")
         if regular(m.as_view()) {
             valid := false

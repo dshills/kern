@@ -410,7 +410,7 @@ func check_typed_program(g: view[Graph], idx: view[Index], c: edit[Typing], show
     if errors.len() == 0usize && (emit == CHECK_ONLY || (emit == EMIT_TESTS && g.enforce_budgets)) {
         // A test-only instantiation or caller cannot change the budget
         // of a production declaration. Lower each inventory only on demand.
-        if c.has_budgets { generate(g, idx, c, CHECK_ONLY, ProgramCosts, report, tests, errors, false, units, gate) }
+        if c.has_budgets || g.freestanding { generate(g, idx, c, CHECK_ONLY, ProgramCosts, report, tests, errors, false, units, gate) }
         if c.test_budgets && (errors.len() == 0usize || errors.items.get(0usize).code.equals("BUDGET_EXCEEDED")) {
             findings := new_diagnostics()
             generate(g, idx, c, CHECK_ONLY, TestCosts, report, tests, findings, false, units, gate)

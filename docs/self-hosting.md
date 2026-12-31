@@ -8,8 +8,9 @@ compares the two binaries and runs the compiler's own tests before
 installing `dist/bootstrap/kern-self`.
 
 The Go implementation remains the reference. Use it for the interpreter,
-full editor support, deterministic scheduling, freestanding images and Wasm. The Kern-built driver compiles
-hosted programs with Clang, even for `run`. Both drivers support
+full editor support, deterministic scheduling, freestanding emulation and Wasm.
+The Kern-built driver compiles hosted programs with Clang, even for `run`.
+Both drivers support
 [editor diagnostics and formatting](editors.md#choose-a-server),
 [development sessions](dev.md), [guided property tests](../selfhost/PLAN.md#native-property-tests), diagnostics,
 [cost gates](cost-gate.md) and
@@ -186,6 +187,22 @@ LLVM without linking, use `emit-llvm --target=aarch64-unknown-linux-gnu`.
 The [hosted targets](../selfhost/PLAN.md#hosted-build-targets) cover
 x86-64 and ARM64 on Linux and macOS. Use the host target for `run`,
 `test` and `dev`.
+
+**Boot an image without an OS.** The Kern-built driver checks calls against
+the bare-metal runtime before linking. From the repository root, try
+
+```sh
+"$compiler" check --env=freestanding tests/freestanding/hello.kern
+"$compiler" build --env=freestanding -o /tmp/kern-hello tests/freestanding/hello.kern
+qemu-system-aarch64 -M virt -cpu cortex-a72 -serial stdio -display none -no-reboot -kernel /tmp/kern-hello
+```
+
+With `ld.lld`, the last command prints the greeting, 42 and a halt record
+with code 7. Without `ld.lld`, the build produces an archive for a separate
+link step. For x86-64 use `--target=x86_64-unknown-none-elf` with
+`llvm-objcopy` and the [q35 board](freestanding-porting.md).
+The [image options](../selfhost/PLAN.md#freestanding-images) also let you
+replace the board, startup code and linker script.
 
 **Watch a generic turn into concrete code.** The
 [buffer example](../examples/selfhost_slices/main.kern) borrows a mutable

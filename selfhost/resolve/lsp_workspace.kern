@@ -94,7 +94,7 @@ func lsp_manifest_entries(dir: view[]u8, path: view[]u8, candidates: edit[NameTa
         Err(e) => return lsp_unreadable(path)
         Ok(data) => {
             entries := Vec[str.String].new()
-            defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+            defaults := new_defaults(false)
             if parse_manifest(data.as_view(), dir, entries, defaults, true, true) {
                 for entry in entries.as_view() { candidates.insert(entry.as_view(), 1usize) }
             }

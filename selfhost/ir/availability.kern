@@ -1,0 +1,162 @@
+// Rule 6.8 is checked on the original module before inlining or pruning.
+// Only library-to-library edges propagate requirements. A program caller
+// of another user function should see the error inside that function.
+module ir
+import "std/str"
+
+struct RuntimeUse nocopy {
+    File: usize; At: Span; Name: str.String; Entries: Vec[str.String]
+}
+
+func add_symbol(entries: edit[Vec[str.String]], symbol: view[]u8) -> bool {
+    for entry in entries.as_view() { if entry.equals(symbol) { return false } }
+    entries.push(str.String.from(symbol))
+    return true
+}
+
+func report_use(uses: edit[Vec[RuntimeUse]], fn: view[Function], step: Step, name: view[]u8, symbol: view[]u8) {
+    at := step.at
+    if at.Start == 0usize && at.End == 0usize { at = fn.Declaration }
+    file := source_file(fn.File, step)
+    // Multiple specializations of a generic body share a source site.
+    for i in 0usize..uses.len() {
+        with site := uses.at(i) {
+            if site.File == file && site.At.Start == at.Start && site.At.End == at.End {
+                add_symbol(site.Entries, symbol)
+                return
+            }
+        }
+    }
+    start := 0usize
+    if str.starts_with(name, "core.") { start = 5usize }
+    end := len(name)
+    match str.find_byte(name, 91u8) { Some(i) => end = i; None => {} }
+    entries := Vec[str.String].new()
+    entries.push(str.String.from(symbol))
+    uses.push(RuntimeUse { File: file, At: at, Name: str.String.from(name[start:end]), Entries: entries })
+}
+
+func runtime_op(op: usize) -> bool {
+    return op == HostCall || (op >= NewScope && op <= WorkerJoin) || (op >= Park && op <= NotifyAll)
+}
+
+impl Function {
+    func runtime_symbol(view self, step: Step, layouts: view[Vec[Layout]]) -> str.String {
+        if step.op == HostCall {
+            h := signature(step.x)
+            name := str.String.from("kern_")
+            name.push_str(h.name.as_view())
+            return name
+        }
+        if step.op >= HandleNew { return sync_entry(step, layouts) }
+        if step.op >= Park { return park_entry(step.op) }
+        return self.worker_entry(step, layouts)
+    }
+}
+
+func runtime_spelling(op: usize, symbol: view[]u8) -> str.String {
+    if op == HandleNew || op == HandleTry {
+        name := str.String.new()
+        if str.starts_with(symbol, "kern_mutex_") { name.push_str("Mutex") }
+        if str.starts_with(symbol, "kern_shared_") { name.push_str("Shared") }
+        if str.starts_with(symbol, "kern_condvar_") { name.push_str("Condvar") }
+        if op == HandleTry { name.push_str(".try_new") } else { name.push_str(".new") }
+        return name
+    }
+    return str.String.from(symbol[5usize:])
+}
+
+struct RuntimeCaller { id: usize; step: Step }
+struct RuntimeNeed { id: usize; index: usize }
+
+impl Program {
+    func hosted_uses(view self, libraries: view[]bool, declarations: view[]Span) -> Vec[RuntimeUse] {
+        uses := Vec[RuntimeUse].new()
+        callers := Vec[Vec[RuntimeCaller]].new()
+        needs := Vec[Vec[str.String]].new()
+        queue := Vec[RuntimeNeed].new()
+        standard := Vec[bool].new()
+        for i in 0usize..self.Funcs.len() {
+            standard.push(libraries[self.Funcs.get(i).File])
+            callers.push(Vec[RuntimeCaller].new())
+            needs.push(Vec[str.String].new())
+        }
+        // Reuse the effect checker's layout edges so a handle inside an
+        // Option, record or collection needs its drop entry too.
+        n := self.Funcs.len()
+        cleanup := self.cleanup_graph()
+        targets := Vec[usize].new()
+        for i in 0usize..self.Layouts.len() {
+            standard.push(true)
+            callers.push(Vec[RuntimeCaller].new())
+            needs.push(Vec[str.String].new())
+            kind := self.Layouts.get(i).Kind
+            if sync_handle(kind) || worker_handle(kind) {
+                symbol := drop_entry(kind)
+                if !image_provides(symbol.as_view()) {
+                    needs.at(n + i).push(str.String.from(symbol.as_view()))
+                    queue.push(RuntimeNeed { id: n + i, index: 0usize })
+                }
+            }
+        }
+        for target in 0usize..cleanup.callers.len() {
+            if !standard.as_view()[target] { continue }
+            for parent in cleanup.callers.get(target).as_view() {
+                callers.at(target).push(RuntimeCaller { id: parent, step: zero[Step]() })
+            }
+        }
+        for id in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.get(id) {
+                for i in 0usize..fn.code.len() {
+                    s := fn.code.as_view()[i]
+                    if s.op == Call || s.op == CallAddr || s.op == FunctionRef || s.op == MakeClosure || s.op == ArrayClone {
+                        if standard.as_view()[s.x] { callers.at(s.x).push(RuntimeCaller { id: id, step: s }) }
+                    }
+                    fn.cleanup_targets(self.Layouts, n, s, targets)
+                    // An implicit drop runs at scope exit. Attribute it to
+                    // the owner so separate bindings keep distinct sites.
+                    if s.op == Drop && targets.len() != 0usize {
+                        decl := fn.Slots.as_view()[s.x].decl
+                        if decl != 0usize && decl <= len(declarations) {
+                            s.at = declarations[decl - 1usize]
+                        }
+                    }
+                    for target in targets.as_view() {
+                        if standard.as_view()[target] { callers.at(target).push(RuntimeCaller { id: id, step: s }) }
+                    }
+                    if !runtime_op(s.op) { continue }
+                    symbol := fn.runtime_symbol(s, self.Layouts)
+                    if image_provides(symbol.as_view()) { continue }
+                    if libraries[fn.File] {
+                        if add_symbol(needs.at(id), symbol.as_view()) {
+                            queue.push(RuntimeNeed { id: id, index: needs.get(id).len() - 1usize })
+                        }
+                    } else {
+                        name := runtime_spelling(s.op, symbol.as_view())
+                        report_use(uses, fn, s, name.as_view(), symbol.as_view())
+                    }
+                }
+            }
+        }
+        // Each (library function, runtime entry) is enqueued only once,
+        // so mutually recursive wrappers reach a fixed point.
+        cursor := 0usize
+        while cursor < queue.len() {
+            need := queue.as_view()[cursor]
+            cursor = cursor + 1usize
+            symbol := str.String.from(needs.get(need.id).get(need.index).as_view())
+            name := str.String.from("an operation")
+            if need.id < n { name = str.String.from(self.Funcs.get(need.id).symbol_name()) }
+            for caller in callers.get(need.id).as_view() {
+                if standard.as_view()[caller.id] {
+                    if add_symbol(needs.at(caller.id), symbol.as_view()) {
+                        queue.push(RuntimeNeed { id: caller.id, index: needs.get(caller.id).len() - 1usize })
+                    }
+                } else {
+                    report_use(uses, self.Funcs.get(caller.id), caller.step, name.as_view(), symbol.as_view())
+                }
+            }
+        }
+        return uses
+    }
+}

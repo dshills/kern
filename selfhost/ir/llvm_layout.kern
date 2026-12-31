@@ -30,6 +30,16 @@ func allocator(o: edit[str.String]) {
     o.push_str("  call void @kern_sysalloc_free(ptr %a, ptr %p, i64 %size, i64 %align, ptr null)\n  ret void\n}\n")
 }
 
+func drop_entry(kind: usize) -> str.String {
+    if kind == Guard { return str.String.from("kern_mutex_unlock") }
+    if kind == Condition { return str.String.from("kern_condvar_drop") }
+    if kind == SharedHandle { return str.String.from("kern_shared_drop") }
+    if kind == MutexHandle { return str.String.from("kern_mutex_drop") }
+    if kind == ScopeHandle { return str.String.from("kern_scope_drop") }
+    if kind == ThreadHandle { return str.String.from("kern_thread_drop") }
+    return str.String.from("kern_join_drop")
+}
+
 impl Layout {
     func definition(view self, o: edit[str.String], ty: usize) {
         ref(o, "%t", ty)
@@ -96,32 +106,22 @@ impl Layout {
                     o.push_str(")\n")
                 }
             }
-        } else if sync_handle(self.Kind) {
+        } else if sync_handle(self.Kind) || worker_handle(self.Kind) {
             o.push_str("  %handle = load ptr, ptr %p")
             access_alignment(o, unaligned)
-            o.push_str("\n  call void ")
-            if self.Kind == Guard {
-                o.push_str("@kern_mutex_unlock(ptr %handle)\n")
-            } else if self.Kind == Condition {
-                o.push_str("@kern_condvar_drop(ptr %handle)\n")
-            } else {
-                handle_symbol(o, self.Kind)
-                o.push_str("_drop(ptr %handle, ptr ")
+            o.push_str("\n  call void @")
+            symbol := drop_entry(self.Kind)
+            o.push_str(symbol.as_view())
+            o.push_str("(ptr %handle")
+            if self.Kind == MutexHandle || self.Kind == SharedHandle {
+                o.push_str(", ptr ")
                 drop_pointer(o, layouts, self.Fields.as_view()[0usize])
-                o.push_str(")\n")
             }
-        } else if worker_handle(self.Kind) {
-            o.push_str("  %handle = load ptr, ptr %p")
-            access_alignment(o, unaligned)
-            o.push(10u8)
-            if self.Kind == ScopeHandle {
-                o.push_str("  call void @kern_scope_drop(ptr %handle)\n")
-            } else {
-                if self.Kind == ThreadHandle { o.push_str("  call void @kern_thread_drop(") } else { o.push_str("  call void @kern_join_drop(") }
-                o.push_str("ptr %handle, ptr ")
-                if Owns(layouts, self.Result) { ref(o, "@drop.", self.Result) } else { o.push_str("null") }
-                o.push_str(")\n")
+            if self.Kind == ThreadHandle || self.Kind == JoinHandle {
+                o.push_str(", ptr ")
+                drop_pointer(o, layouts, self.Result)
             }
+            o.push_str(")\n")
         } else if self.Kind != System {
             inner := self.Fields.as_view()[0usize]
             if self.Kind == Vector {

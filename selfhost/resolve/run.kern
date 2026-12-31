@@ -92,7 +92,7 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     root := root_dir(cwd, first.as_view())
     m := io.join(root.as_view(), "kern.mod")
     entries := Vec[str.String].new()
-    defaults := Defaults { rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+    defaults := new_defaults(cfg.check || cfg.build)
     manifest_found := regular(m.as_view())
     if cfg.emit == GATE && cfg.baseline.len() == 0usize {
         if !manifest_found {
@@ -123,7 +123,10 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
         return problem(cfg, "", "CLI_INVALID_FLAGS", "output paths must be distinct from each other and kern.mod", 2i32)
     }
     if cfg.target.len() == 0usize { cfg.target = replace(defaults.target, str.String.new()) }
-    if cfg.codegen() || cfg.emit == EMIT_IR {
+    if !configure_image(cfg, defaults.image) {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "invalid freestanding target, board inputs or build options", 2i32)
+    }
+    if !cfg.image.enabled && (cfg.codegen() || cfg.emit == EMIT_IR) {
         if cfg.emit == EMIT_ASM && cfg.target.len() == 0usize { cfg.target = host_target()? }
         if cfg.target.len() != 0usize && !hosted_triple(cfg.target.as_view()) {
             return problem(cfg, "", "CLI_INVALID_FLAGS", "emission requires a supported 64-bit Linux or macOS target", 2i32)
@@ -170,7 +173,9 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     g.legacy_effects = cfg.wire.equals("0.2") || cfg.wire.equals("0.3")
     g.legacy_checks = g.legacy_effects || cfg.wire.equals("0.4")
     g.enforce_budgets = cfg.check || cfg.build
-    g.stack_bytes = cfg.stack
+    g.freestanding = cfg.image.enabled
+    g.stack_check = g.freestanding && !cfg.image.unchecked
+    if !g.freestanding { g.stack_bytes = cfg.stack }
     g.backtrace = cfg.backtrace
     g.profile = cfg.profile
     g.debugger = cfg.debugger

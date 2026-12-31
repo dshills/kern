@@ -101,7 +101,11 @@ func valid_stack(bytes: u64) -> bool {
     return bytes >= 65536u64 && bytes <= 1073741824u64
 }
 
-struct Defaults nocopy { rules: NameTable; stack: u64; opt: usize; output: str.String; target: str.String }
+func new_defaults(allow_image: bool) -> Defaults {
+    return Defaults { allow_image: allow_image, image: new_image(), rules: NameTable.new(), stack: 0u64, opt: 0usize, output: str.String.new(), target: str.String.new() }
+}
+
+struct Defaults nocopy { allow_image: bool; image: ImageOptions; rules: NameTable; stack: u64; opt: usize; output: str.String; target: str.String }
 
 // An empty kern.mod marks the root. Only commands without explicit
 // files require an entry, which the caller checks after parsing.
@@ -161,7 +165,22 @@ func manifest(v: view[json.Value], root: view[]u8, entries: edit[Vec[str.String]
                     }
                 } else if hosted && field.key.equals("env") {
                     match field.value {
-                        Text(env) => { if !env.equals("hosted") { return false } }
+                        Text(env) => {
+                            if defaults.allow_image && env.equals("freestanding") { defaults.image.enabled = true } else if !env.equals("hosted") { return false }
+                        }
+                        _ => return false
+                    }
+                } else if defaults.allow_image && field.key.equals("heap_bytes") {
+                    match json.as_u64(field.value) {
+                        Some(n) => { if !valid_heap(n) { return false }; defaults.image.heap = n }
+                        None => return false
+                    }
+                } else if defaults.allow_image && (field.key.equals("board") || field.key.equals("startup") || field.key.equals("linker_script")) {
+                    match field.value {
+                        Text(path) => {
+                            if !valid_path(path.as_view(), true) { return false }
+                            if field.key.equals("board") { defaults.image.board = absolute(root, path.as_view()) } else if field.key.equals("startup") { defaults.image.startup = absolute(root, path.as_view()) } else { defaults.image.linker = absolute(root, path.as_view()) }
+                        }
                         _ => return false
                     }
                 } else if hosted && field.key.equals("caps") {

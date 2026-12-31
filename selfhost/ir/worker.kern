@@ -133,10 +133,24 @@ impl Function {
         o.push(10u8)
     }
 
+    func worker_entry(view self, s: Step, layouts: view[Vec[Layout]]) -> str.String {
+        if s.op == NewScope { return str.String.from("kern_scope_new") }
+        if s.op == WorkerJoin {
+            ty := self.code.as_view()[s.x].ty
+            if layouts.get(ty - Aggregate).Kind == JoinHandle { return str.String.from("kern_join_get") }
+            return str.String.from("kern_thread_join")
+        }
+        if s.x != 0usize { return str.String.from("kern_scope_spawn") }
+        return str.String.from("kern_thread_spawn")
+    }
+
     func worker(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
         if s.op == NewScope {
             ref(o, "  %scope", i)
-            indexed_name(o, " = call ptr @kern_scope_new(ptr @loc.", id, i)
+            symbol := self.worker_entry(s, layouts)
+            o.push_str(" = call ptr @")
+            o.push_str(symbol.as_view())
+            indexed_name(o, "(ptr @loc.", id, i)
             o.push_str(")\n")
             result_name(o, i)
             ref(o, "insertvalue %t", s.ty)
@@ -150,7 +164,9 @@ impl Function {
             ref(o, " = extractvalue %t", ty)
             ref(o, " %v", s.x)
             o.push_str(", 0\n  call void ")
-            if layouts.get(ty - Aggregate).Kind == JoinHandle { o.push_str("@kern_join_get") } else { o.push_str("@kern_thread_join") }
+            symbol := self.worker_entry(s, layouts)
+            o.push(64u8)
+            o.push_str(symbol.as_view())
             ref(o, "(ptr %handle", i)
             ref(o, ", ptr %worker.result", i)
             if s.ty == Void { o.push_str(", i64 0)\n"); return }
@@ -200,9 +216,16 @@ impl Function {
             ref(o, "  %scope", i)
             ref(o, " = load ptr, ptr %v", s.x)
             access_alignment(o, unaligned)
-            ref(o, "\n  call void @kern_scope_spawn(ptr %scope", i)
+            o.push(10u8)
+        }
+        symbol := self.worker_entry(s, layouts)
+        o.push_str("  call void @")
+        o.push_str(symbol.as_view())
+        o.push(40u8)
+        if s.x != 0usize {
+            ref(o, "ptr %scope", i)
             o.push_str(", ")
-        } else { o.push_str("  call void @kern_thread_spawn(") }
+        }
         ref(o, "ptr @worker.", cb)
         ref(o, ", ptr %packet", i)
         ref(o, ", i64 ptrtoint (ptr getelementptr (%pack", cb)
