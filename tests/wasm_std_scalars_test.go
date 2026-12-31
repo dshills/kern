@@ -10,12 +10,14 @@ import (
 )
 
 // Combined Wasm regression covering the allocation-free scalar and value
-// modules std/math, std/geometry, std/spatial and std/uuid. Extreme floats
-// and dynamic UUID words cross the Wasm boundary from Node so release builds
-// exercise runtime Wasm instructions rather than constant-folding everything.
+// modules std/math, std/geometry, std/noise, std/spatial and std/uuid. Extreme
+// floats, noise coordinates and dynamic UUID words cross the Wasm boundary
+// from Node so release builds exercise runtime Wasm instructions rather than
+// constant-folding everything.
 const wasmStdScalarsLibrary = `module lib
 import "std/geometry"
 import "std/math"
+import "std/noise"
 import "std/spatial"
 import "std/str"
 import "std/uuid"
@@ -178,6 +180,10 @@ extern "C" func spatial_check(big: f64, least: f64, inf: f64, nan: f64) -> u32 {
     return 0u32
 }
 
+extern "C" func noise_value(seed: u64, x: f64, y: f64) -> f64 { return noise.value_2d(seed, x, y) }
+extern "C" func noise_signed(seed: u64, x: f64, y: f64) -> f64 { return noise.signed_2d(seed, x, y) }
+extern "C" func noise_lattice(seed: u64, ix: i64, iy: i64) -> f64 { return noise.lattice_2d(seed, ix, iy) }
+
 func rejects_uuid(s: view[]u8) -> bool {
     match uuid.parse(s) {
         Some(u) => return false
@@ -269,6 +275,9 @@ const lib = openLibrary(
     math_min: ["f64", "f64"],
     math_check: ["f64", "f64", "f64", "f64"],
     geometry_check: ["f64", "f64", "f64", "f64", "f64", "f64"],
+    noise_value: ["u64", "f64", "f64"],
+    noise_signed: ["u64", "f64", "f64"],
+    noise_lattice: ["u64", "i64", "i64"],
     spatial_check: ["f64", "f64", "f64", "f64"],
     uuid_check: ["u64", "u64"],
   },
@@ -277,6 +286,9 @@ const lib = openLibrary(
     math_min: "f64",
     math_check: "u32",
     geometry_check: "u32",
+    noise_value: "f64",
+    noise_signed: "f64",
+    noise_lattice: "f64",
     spatial_check: "u32",
     uuid_check: "u32",
   },
@@ -288,6 +300,24 @@ assert.ok(Number.isNaN(lib.call("math_min", NaN, 1)), "math_min(NaN, 1)");
 assert.equal(lib.call("math_check", Number.MAX_VALUE, Number.MIN_VALUE, Infinity, NaN), 0, "math_check");
 assert.equal(lib.call("geometry_check", 1e300, 1e-300, Number.MIN_VALUE, Number.MAX_VALUE, Infinity, NaN), 0, "geometry_check");
 assert.equal(lib.call("spatial_check", 1e308, Number.MIN_VALUE, Infinity, NaN), 0, "spatial_check");
+
+// The native fixture's pinned samples, printed in shortest round-trip form,
+// must match bit for bit. Keep the points in step with run/noise_2d.kern.
+const golden = readFileSync("run/noise_2d.out", "utf8");
+const points = [[-2.75, 1.5], [-1, -3.5], [-0.25, -0.75], [0, 0], [0.5, 0.5], [3.25, -2.125]];
+for (const [name, label] of [["noise_value", "samples_s42"], ["noise_signed", "signed_s42"]]) {
+  const want = golden.split("\n").find(l => l.startsWith(label + " ")).split(" ").slice(1).map(Number);
+  assert.deepEqual(points.map(([x, y]) => lib.call(name, 42n, x, y)), want, name);
+}
+// Lattice values at the ends of the continuous range and of i64.
+const edge = 2 ** 52;
+for (const [x, y, want] of [[edge, -edge, 0.3394749490829666], [-edge, edge, 0.8129894090534254]]) {
+  assert.equal(lib.call("noise_lattice", 42n, BigInt(x), BigInt(y)), want, "noise_lattice " + x);
+  assert.equal(lib.call("noise_value", 42n, x, y), want, "noise_value " + x);
+  assert.equal(lib.call("noise_signed", 42n, x, y), 2 * want - 1, "noise_signed " + x);
+}
+assert.equal(lib.call("noise_lattice", 42n, -(2n ** 63n), 2n ** 63n - 1n), 0.6291304784433877, "noise_lattice i64");
+
 for (const [hi, lo] of [
   [0n, 0n],
   [0x0123456789abcdefn, 0xfedcba9876543210n],
@@ -298,9 +328,9 @@ for (const [hi, lo] of [
 }
 `
 
-// std/math, std/geometry, std/spatial and std/uuid allocate nothing and have
-// no host dependency, so all four must compile and pass on wasm32 and wasm64
-// in both debug and release builds.
+// std/math, std/geometry, std/noise, std/spatial and std/uuid allocate nothing
+// and have no host dependency, so all five must compile and pass on wasm32 and
+// wasm64 in both debug and release builds.
 func TestWasmStdScalars(t *testing.T) {
 	for _, arch := range []string{"wasm32", "wasm64"} {
 		t.Run(arch, func(t *testing.T) { testWasmStdScalars(t, arch) })
