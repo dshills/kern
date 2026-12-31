@@ -205,6 +205,7 @@ func testSelfhostWasmLibrary(t *testing.T, arch string) {
 		}
 		t.Skipf("requires %s Clang and wasm-ld", arch)
 	}
+	t.Run("relocation", func(t *testing.T) { testWasmRelocation(t, arch) })
 	dir := t.TempDir()
 	node, err := exec.LookPath("node")
 	engine := err == nil
@@ -229,5 +230,48 @@ func testSelfhostWasmLibrary(t *testing.T, arch string) {
 				t.Fatalf("%s: %v\n%s", opt, err, out)
 			}
 		}
+	}
+}
+
+// The same manifest-based scene is built both in place and as a copied
+// starter. A trap must identify the source without depending on either
+// the location of the project or the install directory of the compiler.
+func testWasmRelocation(t *testing.T, arch string) {
+	root := t.TempDir()
+	read := func(path string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	var first []byte
+	for _, name := range []string{"original", "a longer location"} {
+		project := filepath.Join(root, name)
+		std := filepath.Join(root, name+" kit", "library")
+		for _, dir := range []string{project, std} {
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, path := range []string{"main.kern", "kern.mod", "scene.kern", "core.kern"} {
+			src, dst := filepath.Join("..", "examples", "web-graphics", "box"), project
+			if path == "scene.kern" || path == "core.kern" {
+				src, dst = filepath.Join("..", "std"), std
+			}
+			if err := os.WriteFile(filepath.Join(dst, path), read(filepath.Join(src, path)), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sourceCommand(t, project, nil, 0, "build", "--target="+arch, "--opt=release", "--std", std, "-o", "box.wasm")
+		wasm := read(filepath.Join(project, "box.wasm"))
+		if bytes.Contains(wasm, []byte(root)) || !bytes.Contains(wasm, []byte("main.kern")) || !bytes.Contains(wasm, []byte("std/scene.kern")) {
+			t.Fatal("expected portable project and standard library trap paths")
+		}
+		if first != nil && !bytes.Equal(first, wasm) {
+			t.Fatal("relocating the scene and standard library changed the module")
+		}
+		first = wasm
 	}
 }

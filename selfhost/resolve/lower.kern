@@ -5,6 +5,18 @@ import "syntax"
 import "ir"
 import "std/str"
 
+// A Wasm library can be distributed without its build kit. Name standard
+// sources by their stable import paths in its trap table. Keep the actual
+// filesystem paths on the graph for diagnostics and input/output checks.
+func ir_source(f: view[Unit], wasm: bool) -> ir.File {
+    if wasm && f.standard {
+        name := str.String.from("std/")
+        with path := f.path.as_view() { name.push_str(path[base(path):]) }
+        return ir.Source(name.as_view(), f.ast.source())
+    }
+    return ir.Source(f.path.as_view(), f.ast.source())
+}
+
 func ir_span(f: view[Unit], n: usize) -> ir.Span {
     return ir.Span { Start: f.ast.start(n), End: f.ast.end(n) }
 }
@@ -63,7 +75,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     for f in g.files.as_view() {
         if fid != 0usize {
             c.offset = c.offsets.as_view()[fid]
-            program.Files.push(ir.Source(f.path.as_view(), f.ast.source()))
+            program.Files.push(ir_source(f, wasm))
             // Keep file IDs stable even when excluding test bodies.
             if production && str.ends_with(f.path.as_view(), "_test.kern") { fid = fid + 1usize; continue }
             c.collect_functions(f, fid, program.Files.len() - 1usize, f.ast.declarations(), 0usize, ctx, errors)
@@ -122,7 +134,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         ctx.frame = item
         def := ctx.templates.as_view()[item.scope]
         if def.file == 0usize && def.source == program.Files.len() {
-            with core := g.files.get(0usize) { program.Files.push(ir.Source(core.path.as_view(), core.ast.source())) }
+            with core := g.files.get(0usize) { program.Files.push(ir_source(core, wasm)) }
         }
         c.offset = c.offsets.as_view()[def.file]
         if emit == EXPLAIN_OWNERSHIP {

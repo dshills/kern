@@ -220,7 +220,12 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     g.profile = cfg.profile
     g.debugger = cfg.debugger
     g.trim_prefix = str.String.from(cfg.trim_prefix.as_view())
-    if inspection(emit) { g.trim_prefix = str.String.from(cfg.prefix.as_view()) }
+    // Wasm trap locations travel with the module. Preserve the caller's
+    // relative spelling across moves, including implicit manifest entries.
+    // An explicit --trim-paths also covers absolute inputs under the cwd.
+    if inspection(emit) || (wasm && cfg.trim_prefix.len() == 0usize) {
+        g.trim_prefix = str.String.from(cfg.prefix.as_view())
+    }
     errors := new_diagnostics()
     checks := CheckCache.new()
     if cfg.check && cfg.cache.len() != 0usize && checks.lookup(cfg, root, entries, g) {

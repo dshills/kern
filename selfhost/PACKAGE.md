@@ -209,5 +209,12 @@ The host supplies `env.kern_trap` and calls the exports. Wasm32 uses
 four-byte pointers and ABI version 2. For a Memory64 host, select
 `--target=wasm64` for eight-byte pointers and ABI version 1.
 
+For portable Wasm trap locations, build from the project directory with
+a manifest or relative input paths. The compiler strips the working
+directory from those source names and records standard modules as
+`std/NAME.kern`. Use `--trim-paths` to shorten absolute inputs under the
+working directory too. Files outside that directory can keep absolute
+paths.
+
 This kit is a development snapshot and does not replace the official
 distribution.
