@@ -237,6 +237,31 @@ The [ownership query](../selfhost/PLAN.md#inspecting-ownership) shows
 what a line declares, where each value is borrowed or consumed, and
 where the compiler schedules cleanup.
 
+**Stop at a binding in LLDB.** Run
+`"$compiler" debug --opt=debug examples/selfhost_ir/main.kern` and enter
+these commands at the LLDB prompt.
+
+```text
+breakpoint set -f main.kern -l 13
+run
+frame variable n
+kern-own
+continue
+quit
+```
+
+At the declaration of `total` in `demo.sum`, LLDB should show `n = 10`.
+`kern-own` uses LLDB's Python support to ask the compiler about the
+declarations on the stopped line. It reports `state=owned` for this one.
+It reads the sources on disk, so rebuild after edits. Continuing prints
+`sum = 50`. Optimized builds can inline calls and remove locals.
+
+If LLDB is missing, the driver prints two paths. Run
+`lldb -s COMMAND_FILE -- EXECUTABLE` once LLDB is available. Keep the
+whole temporary directory together, including the Python module, project
+map and any macOS debug symbols. Remove it after debugging. When Kern
+starts LLDB itself, it cleans up after the session.
+
 For a longer experiment, try the [native edit loop](../selfhost/PLAN.md#native-development-sessions),
 [release inliner tests](../tests/selfhost_inline_test.go) or
 [ownership checks](../selfhost/PLAN.md#ownership-and-initialization).

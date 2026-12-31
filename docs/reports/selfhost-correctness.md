@@ -10,6 +10,29 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Source debugging in the native driver
+
+The first implementation of `kern debug` lost all Kern line information
+in 95 of 183 optimized single-file programs on Linux and 94 on macOS.
+LLVM had inlined the program into the runtime entry thunk. Marking just
+that call `noinline` fixed the corpus. A smaller program returning a
+constant still lost its call entirely. An LLVM side-effect intrinsic at
+the start of the optimized debug entry keeps a breakpoint there.
+
+With the fix, each host passed 366 line-table checks across debug and
+release builds of those programs, using a precompiled runtime without
+debug symbols. Ordinary `emit-llvm` output for those same inputs was
+byte-identical to `2b87e9c` on each host. The [regression test](../../tests/selfhost_debug_test.go)
+reads linked DWARF, checks an imported function's parameter and a padded
+record's field offsets, and requires both small optimized entries to survive.
+
+In live macOS LLDB sessions, `lib.Plus` stopped at line 5, column 15 of
+the imported file. The parameter and the second field of the record
+both held 40, `kern-own` reported the line's binding as owned, and the
+program printed 42. The optimized constant case stopped on
+`return 7i32` and exited with status 7. Linux exercised the saved session
+and debugger argument forwarding without an installed LLDB.
+
 ## Linux test outcomes under load
 
 At `f90cac7`, three concurrent copies of the Go CLI's

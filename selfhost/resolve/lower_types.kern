@@ -10,6 +10,7 @@ struct Lowering nocopy {
     // their unsafe blocks, allocator calls and cleanup. Native execution
     // can replace those methods with specialized instructions.
     report: OwnershipReport
+    debug_info: bool
     source_effects: bool
     captures: Vec[Capture]
     pending: Vec[PendingElement]
@@ -35,7 +36,7 @@ struct Lowering nocopy {
 }
 
 func lowering(g: view[Graph], c: edit[Typing]) -> Lowering {
-    ctx := Lowering { report: new_ownership_report(), source_effects: false, captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), projections: Vec[ir.Function].new(), frame: zero[Instance](), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), active: 0usize, depth: 0usize,
+    ctx := Lowering { debug_info: g.debugger, report: new_ownership_report(), source_effects: false, captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), projections: Vec[ir.Function].new(), frame: zero[Instance](), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), active: 0usize, depth: 0usize,
         bindings: Vec[Argument].new(), destructors: Vec[usize].new(), targets: Vec[usize].new(), hosts: Vec[usize].new(), records: Vec[bool].new(),
         types: Vec[usize].new(), layouts: Vec[ir.Layout].new(), aliases: Vec[Alias].new() }
     ctx.constants.resize(c.symbols.len(), zero[Constant]())
@@ -231,6 +232,7 @@ impl Typing {
                     }
                 }
                 if !tagged && self.members.get(i).kind == syntax.N_FIELD {
+                    if ctx.debug_info { layout.DebugFields.push(str.String.from(self.members.get(i).name.as_view())) }
                     pattern := self.members.get(i).ty
                     actual := self.substitute(pattern, fields)
                     field := self.lower_type(f, n, actual, ctx, errors)

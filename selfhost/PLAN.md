@@ -45,6 +45,16 @@ usage or an unhandled I/O failure.
 
 ## Hosted commands
 
+`kern debug` enables [DWARF emission](ir/debug.kern) in the hosted pipeline.
+The emitter maps byte spans to source lines, retains the origin file of
+inlined steps, and describes parameters, locals, fixed arrays and record
+fields using the compiler's slot types and layout offsets. Union payloads
+and runtime handles stay opaque. Locals have function scope in the debug
+information, so shadowed names can be ambiguous. Ordinary builds omit the
+metadata. The [session driver](resolve/debug.kern) saves the project graph
+beside the LLDB helper so `kern-own` can inspect imported modules too.
+See the [breakpoint example](../docs/self-hosting.md#use-the-compiler-you-just-built).
+
 `kern profile` follows the native `run` path. The [LLVM emitter](ir/profile.kern)
 uses one pair of counters per user function in the backtrace table.
 An entry increments calls before branching to the first block. Each
@@ -128,6 +138,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `emit-asm [--target=TRIPLE] [--backtrace] [--human] [FILE...]` | Return `result.target` and `result.asm`. Use `--human` for assembly text suitable for Clang. |
 | `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [--backtrace] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
 | `run [--target=TRIPLE] [--backtrace] [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
+| `debug [--opt=LEVEL] [FILE...] [-- ARG...]` | Build with source information and open LLDB with `kern-own`. Without LLDB, keep the files for a manual session. |
 | `test [--target=TRIPLE] [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
 
 The hosted commands read `entry`, `output`, `opt`, `stack_bytes`, `target`, `caps` and
@@ -1692,7 +1703,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · hosted exit tests passing | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. See [limits of type checking](#limits-of-type-checking). | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `lsp`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run`, `profile`, `bench` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `lsp`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run`, `debug`, `profile`, `bench` and `test` work in Kern with structured diagnostics and native test reports. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 

@@ -173,6 +173,7 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     g.stack_bytes = cfg.stack
     g.backtrace = cfg.backtrace
     g.profile = cfg.profile
+    g.debugger = cfg.debugger
     g.trim_prefix = str.String.from(cfg.trim_prefix.as_view())
     if inspection(emit) { g.trim_prefix = str.String.from(cfg.prefix.as_view()) }
     errors := new_diagnostics()
@@ -244,6 +245,7 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     if inspection(emit) { return report_analysis(cfg, report.as_view()) }
     if emit == EMIT_ASM { return assembly(cfg, report.as_view(), release) }
     if emit == EMIT_IR || emit == EMIT_IR_JSON { return report_emission(cfg, report.as_view()) }
+    if cfg.debugger { return debug_session(cfg, report.as_view(), g, release) }
     if cfg.native { return link_and_run(cfg, report.as_view(), units, release) }
     io.write_stdout(report.as_view())?
     return Ok(0i32)

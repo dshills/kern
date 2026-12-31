@@ -262,10 +262,10 @@ struct Function nocopy {
 }
 
 struct File nocopy { path: str.String; lines: Vec[usize]; size: usize }
-struct Program nocopy { Data: StaticData; Tables: Vec[Table]; Layouts: Vec[Layout]; Files: Vec[File]; Funcs: Vec[Function]; Entry: usize; edge_count: usize }
+struct Program nocopy { DebugNames: Vec[DebugName]; Data: StaticData; Tables: Vec[Table]; Layouts: Vec[Layout]; Files: Vec[File]; Funcs: Vec[Function]; Entry: usize; edge_count: usize }
 
 func New() -> Program {
-    return Program { Data: NewData(), Tables: Vec[Table].new(), Layouts: Vec[Layout].new(), Files: Vec[File].new(), Funcs: Vec[Function].new(), Entry: 0usize, edge_count: 0usize }
+    return Program { DebugNames: Vec[DebugName].new(), Data: NewData(), Tables: Vec[Table].new(), Layouts: Vec[Layout].new(), Files: Vec[File].new(), Funcs: Vec[Function].new(), Entry: 0usize, edge_count: 0usize }
 }
 
 func Source(path: view[]u8, src: view[]u8) -> File {

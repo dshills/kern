@@ -36,6 +36,13 @@ visits to Kern IR blocks across threads. Try `--opt=release` to see work
 move into the caller when the compiler inlines a function. These counts
 measure work and the instrumentation itself slows down the program.
 
+To step through the example, run `kern debug --opt=debug examples/selfhost_ir/main.kern`.
+In LLDB, enter `breakpoint set -f main.kern -l 13`, then `run`, `frame variable n`
+and `kern-own`. Expect `n = 10` and an owned binding for `total`.
+Use `continue` and `quit` to finish. The ownership command uses LLDB's
+Python support and this kit's compiler. If LLDB is missing, Kern prints
+the paths of the saved executable and LLDB command file.
+
 The benchmark runs the release executable once to warm up and then
 reports five timings and their median in nanoseconds. Use
 `kern guide performance` to compare two commands with matching stdout.

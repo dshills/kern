@@ -16,16 +16,33 @@ def kern_own(debugger, command, result, internal_dict):
     spec = entry.GetFileSpec()
     name = spec.GetFilename()
     full = os.path.normpath(os.path.join(spec.GetDirectory() or "", name or ""))
-    files = [f for f in os.environ.get("KERN_FILES", "").split(os.pathsep) if f]
-    match = [f for f in files if os.path.normpath(f) == full]
-    if not match:
-        match = [f for f in files if os.path.basename(f) == name]
+    # The native driver saves the original module graph beside the script.
+    # The Go driver supplies its explicit source files in the environment.
+    config = os.path.join(os.path.dirname(__file__), "kern-debug.json")
+    args = ["explain-ownership", "--line=%d" % line]
+    cwd = None
+    if os.path.isfile(config):
+        with open(config, encoding="utf-8") as source:
+            project = json.load(source)
+        kern = project["compiler"]
+        cwd = project["cwd"]
+        args.extend(["--root", project["root"], "--std", project["std"]])
+        modules = project["files"]
+        module = modules.get(full)
+        files = [f for f in modules if modules[f] == module]
+        match = [full] if full in modules else []
+    else:
+        kern = os.environ.get("KERN_BIN", "kern")
+        files = [f for f in os.environ.get("KERN_FILES", "").split(os.pathsep) if f]
+        match = [f for f in files if os.path.normpath(f) == full]
+        if not match:
+            match = [f for f in files if os.path.basename(f) == name]
     if not line or not match:
         result.AppendMessage("kern-own: no kern source line at this frame")
         return
-    kern = os.environ.get("KERN_BIN", "kern")
+    args.extend(match + [f for f in files if f not in match])
     try:
-        out = subprocess.run([kern, "explain-ownership", "--line=%d" % line] + match + [f for f in files if f not in match], capture_output=True, text=True)
+        out = subprocess.run([kern] + args, cwd=cwd, capture_output=True, text=True)
     except OSError as e:
         result.AppendMessage("kern-own: %s" % e)
         return

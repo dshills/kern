@@ -1,0 +1,175 @@
+// DWARF for hosted debug sessions. File IDs follow Program.Files, and
+// type IDs follow the actual slot representations, including padding.
+module ir
+import "std/str"
+
+struct DebugName nocopy { Name: str.String; Start: usize; File: usize }
+struct DebugInfo nocopy { nodes: str.String; next: usize; types: usize; entry: usize }
+const FirstFile: usize = 4usize
+
+impl File {
+    // Line starts include zero. Find the last start at or before the byte.
+    func debug_line(view self, offset: usize) -> usize {
+        lo := 0usize
+        hi := self.lines.len()
+        while lo < hi {
+            mid := lo + (hi - lo) / 2usize
+            if self.lines.as_view()[mid] <= offset { lo = mid + 1usize } else { hi = mid }
+        }
+        return lo
+    }
+}
+
+impl DebugInfo {
+    func fresh(edit self) -> usize {
+        id := self.next
+        self.next = id + 1usize
+        return id
+    }
+
+    func open(edit self, program: view[Program], optimized: bool) {
+        self.types = FirstFile + program.Files.len()
+        self.next = self.types + Aggregate + program.Layouts.len()
+        self.nodes.push_str("!llvm.dbg.cu = !{!0}\n!llvm.module.flags = !{!1, !2}\n")
+        self.nodes.push_str("!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !4, producer: \"kern\", isOptimized: ")
+        if optimized { self.nodes.push_str("true") } else { self.nodes.push_str("false") }
+        self.nodes.push_str(", runtimeVersion: 0, emissionKind: FullDebug)\n")
+        self.nodes.push_str("!1 = !{i32 2, !\"Dwarf Version\", i32 4}\n!2 = !{i32 2, !\"Debug Info Version\", i32 3}\n")
+        self.nodes.push_str("!3 = !DISubroutineType(types: !{null})\n")
+        for i in 0usize..program.Files.len() {
+            with path := program.Files.get(i).path.as_view() {
+                cut := len(path)
+                while cut > 0usize && path[cut - 1usize] != 47u8 { cut = cut - 1usize }
+                ref(self.nodes, "!", FirstFile + i)
+                self.nodes.push_str(" = !DIFile(filename: \"")
+                escaped(self.nodes, path[cut:])
+                self.nodes.push_str("\", directory: \"")
+                if cut == 0usize { self.nodes.push(46u8) } else {
+                    if cut > 1usize { cut = cut - 1usize }
+                    escaped(self.nodes, path[0usize:cut])
+                }
+                self.nodes.push_str("\")\n")
+            }
+        }
+        for ty in Bool..Aggregate {
+            ref(self.nodes, "!", self.types + ty)
+            self.nodes.push_str(" = !DIBasicType(name: \"")
+            type_name(self.nodes, ty, false)
+            ref(self.nodes, "\", size: ", representation(program.Layouts, ty).Size * 8usize)
+            self.nodes.push_str(", encoding: DW_ATE_")
+            if ty == Bool { self.nodes.push_str("boolean") } else if Floating(ty) { self.nodes.push_str("float") } else if unsigned(ty) { self.nodes.push_str("unsigned") } else { self.nodes.push_str("signed") }
+            self.nodes.push_str(")\n")
+        }
+        for i in 0usize..program.Layouts.len() { self.aggregate(program.Layouts, Aggregate + i) }
+    }
+
+    func aggregate(edit self, layouts: view[Vec[Layout]], ty: usize) {
+        locations := Vec[FieldLocation].new()
+        if layouts.get(ty - Aggregate).DebugFields.len() != 0usize { locations = FieldLocations(layouts, ty) }
+        with layout := layouts.get(ty - Aggregate) {
+            members := str.String.new()
+            if layout.Kind == Fixed {
+                ref(self.nodes, "!", self.types + ty)
+                ref(self.nodes, " = !DICompositeType(tag: DW_TAG_array_type, baseType: !", self.types + layout.Fields.as_view()[0usize])
+                ref(self.nodes, ", size: ", layout.ABI.Size * 8usize)
+                ref(self.nodes, ", elements: !{!DISubrange(count: ", layout.Count)
+                self.nodes.push_str(")})\n")
+                return
+            }
+            if layout.Kind == Record && layout.DebugFields.len() != 0usize {
+                for i in 0usize..layout.DebugFields.len() {
+                    id := self.fresh()
+                    if i != 0usize { members.push_str(", ") }
+                    ref(members, "!", id)
+                    ref(self.nodes, "!", id)
+                    self.nodes.push_str(" = !DIDerivedType(tag: DW_TAG_member, name: \"")
+                    escaped(self.nodes, layout.DebugFields.get(i).as_view())
+                    ref(self.nodes, "\", scope: !", self.types + ty)
+                    ref(self.nodes, ", baseType: !", self.types + layout.Fields.as_view()[i])
+                    ref(self.nodes, ", size: ", locations.as_view()[i].Size * 8usize)
+                    ref(self.nodes, ", offset: ", locations.as_view()[i].Offset * 8usize)
+                    self.nodes.push_str(")\n")
+                }
+            }
+            // Do not present inactive union payloads or runtime-private
+            // handle internals as simultaneously live Kern fields.
+            ref(self.nodes, "!", self.types + ty)
+            self.nodes.push_str(" = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"")
+            escaped(self.nodes, layout.Name.as_view())
+            ref(self.nodes, "\", size: ", layout.ABI.Size * 8usize)
+            self.nodes.push_str(", elements: !{")
+            self.nodes.push_str(members.as_view())
+            self.nodes.push_str("})\n")
+        }
+    }
+
+    // LLDB prefers an explicit linkage name over the source name. Let
+    // LLVM handle linkage so that frames show demo.plus instead of f.0.
+    func subprogram(edit self, fn: view[Function], file: view[File]) -> usize {
+        scope := self.fresh()
+        line := file.debug_line(fn.Declaration.Start)
+        ref(self.nodes, "!", scope)
+        self.nodes.push_str(" = distinct !DISubprogram(name: \"")
+        escaped(self.nodes, fn.name.as_view())
+        ref(self.nodes, "\", scope: !", FirstFile + fn.File)
+        ref(self.nodes, ", file: !", FirstFile + fn.File)
+        ref(self.nodes, ", line: ", line)
+        ref(self.nodes, ", type: !3, scopeLine: ", line)
+        self.nodes.push_str(", spFlags: DISPFlagDefinition, unit: !0)\n")
+        return scope
+    }
+
+    func location(edit self, scope: usize, file: view[File], offset: usize) -> usize {
+        line := file.debug_line(offset)
+        column := offset - file.lines.as_view()[line - 1usize] + 1usize
+        id := self.fresh()
+        ref(self.nodes, "!", id)
+        ref(self.nodes, " = !DILocation(line: ", line)
+        if column <= 65535usize { ref(self.nodes, ", column: ", column) }
+        ref(self.nodes, ", scope: !", scope)
+        self.nodes.push_str(")\n")
+        return id
+    }
+
+    func variables(edit self, fn: view[Function], scope: usize, count: usize, file: view[File], names: view[Vec[DebugName]], o: edit[str.String]) {
+        for i in 0usize..fn.Slots.len() {
+            slot := fn.Slots.as_view()[i]
+            if slot.decl == 0usize || slot.decl > names.len() || slot.ty == Void { continue }
+            with symbol := names.get(slot.decl - 1usize) {
+                if symbol.File != fn.File + 1usize || symbol.Name.len() == 0usize || symbol.Name.equals("_") { continue }
+                id := self.fresh()
+                ref(self.nodes, "!", id)
+                self.nodes.push_str(" = !DILocalVariable(name: \"")
+                escaped(self.nodes, symbol.Name.as_view())
+                self.nodes.push(34u8)
+                if i < count { ref(self.nodes, ", arg: ", i + 1usize) }
+                ref(self.nodes, ", scope: !", scope)
+                ref(self.nodes, ", file: !", FirstFile + fn.File)
+                ref(self.nodes, ", line: ", file.debug_line(symbol.Start))
+                ref(self.nodes, ", type: !", self.types + slot.ty)
+                self.nodes.push_str(")\n")
+                loc := self.location(scope, file, symbol.Start)
+                ref(o, "  call void @llvm.dbg.declare(metadata ptr %s", i)
+                ref(o, ", metadata !", id)
+                ref(o, ", metadata !DIExpression()), !dbg !", loc)
+                o.push(10u8)
+            }
+        }
+    }
+}
+
+// A single IR step can emit several instructions and internal labels.
+// Only the instructions get a location. The emitter indents them by two.
+func located(o: edit[str.String], text: view[]u8, loc: usize) {
+    start := 0usize
+    for i in 0usize..len(text) {
+        if text[i] != 10u8 { continue }
+        o.push_str(text[start:i])
+        if i > start + 2usize && text[start] == 32u8 && text[start + 1usize] == 32u8 {
+            ref(o, ", !dbg !", loc)
+        }
+        o.push(10u8)
+        start = i + 1usize
+    }
+    o.push_str(text[start:])
+}

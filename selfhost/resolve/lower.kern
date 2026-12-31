@@ -241,7 +241,18 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
             }
         }
     }
-    options := ir.HostedCode { StackBytes: g.stack_bytes, ExtendC: !actual.equals("aarch64-unknown-linux-gnu"),
+    if g.debugger {
+        for d in idx.decls.as_view() {
+            with f := g.files.get(d.at.file) {
+                start := f.ast.name_start(d.at.node)
+                end := f.ast.name_end(d.at.node)
+                if d.second { start = f.ast.second_start(d.at.node); end = f.ast.second_end(d.at.node) }
+                name := str.String.from(f.ast.source()[start:end])
+                program.DebugNames.push(ir.DebugName { Name: name, Start: start, File: d.at.file })
+            }
+        }
+    }
+    options := ir.HostedCode { DebugInfo: g.debugger, Optimized: g.release, StackBytes: g.stack_bytes, ExtendC: !actual.equals("aarch64-unknown-linux-gnu"),
         Arm64: str.starts_with(actual.as_view(), "aarch64-"), MachO: str.ends_with(actual.as_view(), "-apple-macosx"), Backtrace: g.backtrace, Profile: g.profile, KeepFrames: g.backtrace && !g.release }
     if split {
         program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view())

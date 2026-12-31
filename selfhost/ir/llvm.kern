@@ -350,7 +350,7 @@ impl Function {
         }
     }
 
-    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool, split: bool, options: HostedCode, location: usize) {
+    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool, split: bool, options: HostedCode, location: usize, files: view[Vec[File]], names: view[Vec[DebugName]], info: edit[DebugInfo]) {
         if self.CName.len() != 0usize {
             self.c_bridge(id, o, split, layouts, options)
             if self.Imported { return }
@@ -374,6 +374,11 @@ impl Function {
         self.function_header(id, o, count)
         o.push(41u8)
         options.marker(o, location)
+        scope := 0usize
+        if options.DebugInfo && location != 0usize {
+            scope = info.subprogram(self, files.get(self.File))
+            ref(o, " !dbg !", scope)
+        }
         o.push_str(" {\nentry:\n")
         if self.ClosureType != Void { self.unpack_environment(o, id, count) }
         i = 0usize
@@ -417,6 +422,15 @@ impl Function {
                 o.push_str(" = alloca { i8, ptr }\n")
             }
         }
+        if scope != 0usize { info.variables(self, scope, count, files.get(self.File), names, o) }
+        if scope != 0usize && id == info.entry && options.Optimized {
+            // Even a noinline call can disappear when main just returns a
+            // constant. Keep a breakpoint site without a machine instruction.
+            loc := info.location(scope, files.get(self.File), self.Declaration.Start)
+            ref(o, "  call void @llvm.sideeffect(), !dbg !", loc)
+            o.push(10u8)
+        }
+        fragment := str.String.new()
         edge := self.edge_base
         if edge != 0usize { hit_edge(o, edge - 1usize) }
         profile := options.Profile && location != 0usize
@@ -426,7 +440,27 @@ impl Function {
         proofs := self.bounds(layouts)
         while i < self.code.len() {
             if edge != 0usize { edge = trace_edges(o, self.code.as_view()[i], edge) }
-            self.instruction(o, id, i, self.code.as_view()[i], layouts, unaligned, proofs.len() != 0usize && proofs.as_view()[i])
+            step := self.code.as_view()[i]
+            proven := proofs.len() != 0usize && proofs.as_view()[i]
+            if scope == 0usize || step.op == Label {
+                self.instruction(o, id, i, step, layouts, unaligned, proven)
+            } else {
+                fragment.clear()
+                self.instruction(fragment, id, i, step, layouts, unaligned, proven)
+                file := source_file(self.File, step)
+                block := scope
+                if file != self.File {
+                    block = info.fresh()
+                    ref(info.nodes, "!", block)
+                    ref(info.nodes, " = !DILexicalBlockFile(scope: !", scope)
+                    ref(info.nodes, ", file: !", FirstFile + file)
+                    info.nodes.push_str(", discriminator: 0)\n")
+                }
+                pos := step.at.Start
+                if step.at.End == 0usize && file == self.File { pos = self.Declaration.Start }
+                loc := info.location(block, files.get(file), pos)
+                located(o, fragment.as_view(), loc)
+            }
             if profile && self.code.as_view()[i].op == Label {
                 o.push_str("  atomicrmw add ptr %visits, i64 1 monotonic, align 8\n")
             }
@@ -544,6 +578,12 @@ impl Program {
         sync_declarations(o)
         self.emit_equality(o)
         self.constant_tables(o, true, part)
+        info := DebugInfo { nodes: str.String.new(), next: 0usize, types: 0usize, entry: self.Entry }
+        if options.DebugInfo {
+            info.open(self, options.Optimized)
+            o.push_str("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n")
+            if options.Optimized { o.push_str("declare void @llvm.sideeffect()\n") }
+        }
         next_location := 0usize
         i := 0usize
         while i < self.Funcs.len() {
@@ -567,9 +607,10 @@ impl Program {
                 self.Funcs.get(i).bridge_signature(i, o, true, false, self.Layouts, options)
                 o.push(10u8)
             }
-            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize || self.Entry == self.Funcs.len(), options, location)
+            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize || self.Entry == self.Funcs.len(), options, location, self.Files, self.DebugNames, info)
             i = i + 1usize
         }
+        if options.DebugInfo { o.push_str(info.nodes.as_view()) }
         if self.Entry == self.Funcs.len() { return }
         isolated := self.Funcs.get(self.Entry).has_tests()
         if part.index != 0usize {
@@ -586,15 +627,22 @@ impl Program {
         o.push_str(" {\n")
         result := self.Funcs.get(self.Entry).Result
         if result == Void {
-            ref(o, "  call void @f.", self.Entry)
-            o.push_str("()\n  ret i32 0\n")
+            o.push_str("  call void")
+        } else {
+            o.push_str("  %r = call ")
+            type_name(o, result, true)
+        }
+        ref(o, " @f.", self.Entry)
+        o.push_str("()")
+        // Inlining main into the unannotated runtime thunk loses every
+        // source line in small optimized programs. Only pin this boundary.
+        if options.DebugInfo { o.push_str(" noinline") }
+        o.push(10u8)
+        if result == Void {
+            o.push_str("  ret i32 0\n")
         } else {
             // The runtime always takes an i32 status. Preserve the sign
             // when widening narrow results and the low bits of wide ones.
-            o.push_str("  %r = call ")
-            type_name(o, result, true)
-            ref(o, " @f.", self.Entry)
-            o.push_str("()\n")
             if width(result) == 32usize {
                 o.push_str("  ret i32 %r\n")
             } else {

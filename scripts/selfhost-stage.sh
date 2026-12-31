@@ -15,6 +15,7 @@ for dir in selfhost examples/selfhost_ir examples/properties examples/property_l
     cp "$dir/kern.mod" "$tree/$dir/"
 done
 mkdir -p "$tree/cmd/kern/guide/starter"
+cp cmd/kern/kern_lldb.py "$tree/cmd/kern/"
 cp cmd/kern/guide/{agents,costs,ownership,performance,start,testing}.md "$tree/cmd/kern/guide/"
 cp cmd/kern/guide/starter/{app.kern,app_test.kern,kern.mod} "$tree/cmd/kern/guide/starter/"
 cp selfhost/{test_runner.c,profile.c,PACKAGE.md} "$tree/selfhost/"

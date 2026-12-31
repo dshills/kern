@@ -1,0 +1,88 @@
+// Keep the executable, any dSYM and its LLDB commands together for the
+// lifetime of the session. The command file also works without the driver.
+module resolve
+import "std/io"
+import "std/json"
+import "std/process"
+import "std/str"
+
+func debug_session(cfg: view[Driver], llvm: view[]u8, g: view[Graph], release: bool) -> Result[i32, io.IoErr] {
+    dir := io.make_temp_dir("kern-debug-")?
+    debugger := tool_path("lldb", false)
+    result := debug_in(cfg, llvm, g, release, dir.as_view(), debugger.as_view())
+    match result {
+        Ok(code) => {
+            if code != 0i32 || debugger.len() != 0usize { io.remove_dir_all(dir.as_view())? }
+            return Ok(code)
+        }
+        Err(e) => {
+            io.remove_dir_all(dir.as_view())?
+            return problem(cfg, "", "BUILD_IO", "could not prepare or start LLDB", 2i32)
+        }
+    }
+}
+
+func debug_in(cfg: view[Driver], llvm: view[]u8, g: view[Graph], release: bool, dir: view[]u8, debugger: view[]u8) -> Result[i32, io.IoErr] {
+    input := io.join(dir, "program.ll")
+    binary := io.join(dir, "program")
+    io.write_file(input.as_view(), llvm)?
+    match link_native(cfg, release, input.as_view(), binary.as_view()) {
+        Err(e) => return problem(cfg, "", "BUILD_LINK", "could not run clang", 2i32)
+        Ok(code) => { if code != 0i32 { return problem(cfg, "", "BUILD_LINK", "clang failed", 1i32) } }
+    }
+    io.remove_file(input.as_view())?
+    script := io.join(dir, "kern_lldb.py")
+    source := io.join(cfg.home.as_view(), "cmd/kern/kern_lldb.py")
+    copied := io.copy_file(source.as_view(), script.as_view())?
+    commands := io.join(dir, "kern.lldb")
+    args := io.args()
+    compiler := str.String.from(args.get(0usize).as_view())
+    if base(compiler.as_view()) == 0usize { compiler = tool_path(args.get(0usize).as_view(), false) }
+    cwd := io.current_dir()?
+    path := absolute(cwd.as_view(), compiler.as_view())
+    // Source names are data, never LLDB or Python commands. Preserve
+    // module membership so a stop inside an import inspects that module.
+    config := str.String.from("{\"compiler\":")
+    json.write_string(path.as_view(), config)
+    config.push_str(",\"root\":")
+    json.write_string(cfg.home.as_view(), config)
+    config.push_str(",\"cwd\":")
+    json.write_string(cwd.as_view(), config)
+    config.push_str(",\"std\":")
+    json.write_string(cfg.std.as_view(), config)
+    config.push_str(",\"files\":{")
+    first := true
+    for i in 1usize..g.files.len() {
+        with file := g.files.get(i) {
+            if file.standard { continue }
+            if !first { config.push(44u8) }
+            first = false
+            json.write_string(file.path.as_view(), config)
+            config.push(58u8)
+            config.push_u64(u64(file.mid))
+        }
+    }
+    config.push_str("}}\n")
+    context := io.join(dir, "kern-debug.json")
+    io.write_file(context.as_view(), config.as_view())?
+    body := str.String.from("command script import ")
+    json.write_string(script.as_view(), body)
+    body.push(10u8)
+    io.write_file(commands.as_view(), body.as_view())?
+    if len(debugger) == 0usize {
+        msg := str.String.from("lldb not found; debug binary: ")
+        msg.push_str(binary.as_view())
+        msg.push_str("\nlldb command file: ")
+        msg.push_str(commands.as_view())
+        msg.push(10u8)
+        io.write_stdout(msg.as_view())?
+        return Ok(0i32)
+    }
+    cmd := process.Command.new(debugger)
+    cmd.arg("-s")
+    cmd.arg(commands.as_view())
+    cmd.arg("--")
+    cmd.arg(binary.as_view())
+    for arg in cfg.arguments.as_view() { cmd.arg(arg.as_view()) }
+    return invoke(cmd)
+}

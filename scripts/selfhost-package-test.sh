@@ -81,6 +81,21 @@ bin/kern dev --help | cmp - "$tmp/help"
     kern dev --once > "$tmp/first-test" 2>&1
     grep -Fq '1 passed' "$tmp/first-test"
     kern run | cmp - <(printf '42\n')
+    # Observe a debug session without requiring LLDB or a terminal in CI.
+    # The relocated kit must supply the Python helper and its source map.
+    mkdir "$tmp/debug-tools"
+    cat > "$tmp/debug-tools/lldb" <<'SH'
+#!/bin/sh
+set -eu
+test "$1" = -s
+grep -q 'kern_lldb.py' "$2"
+test -s "${2%/*}/kern_lldb.py"
+grep -q 'app.kern' "${2%/*}/kern-debug.json"
+test "$3" = --
+exec "$4"
+SH
+    chmod +x "$tmp/debug-tools/lldb"
+    PATH="$tmp/debug-tools:$PATH" kern debug | cmp - <(printf '42\n')
     kern show-reach --opt=release --root=samples.total app.kern > "$tmp/cost"
     grep -Fq '"allocations":0' "$tmp/cost"
     # Check an unsaved buffer through the installed language server.

@@ -53,6 +53,7 @@ struct Layout nocopy {
     Result: usize
     ReturnsAddress: bool
     Name: str.String
+    DebugFields: Vec[str.String]
     Fields: Vec[usize]
     // Half-open field ranges for tagged union payloads, including an end sentinel.
     Starts: Vec[usize]
@@ -62,7 +63,7 @@ struct Layout nocopy {
 }
 
 func NewLayout(kind: usize, name: view[]u8, count: usize, owned: bool) -> Layout {
-    return Layout { ABI: zero[Representation](), Offsets: Vec[usize].new(), Kind: kind, Packed: false, ResultType: false, Params: Vec[Slot].new(), Result: Void, ReturnsAddress: false, Name: str.String.from(name), Count: count,
+    return Layout { ABI: zero[Representation](), Offsets: Vec[usize].new(), Kind: kind, Packed: false, ResultType: false, Params: Vec[Slot].new(), Result: Void, ReturnsAddress: false, Name: str.String.from(name), DebugFields: Vec[str.String].new(), Count: count,
         Fields: Vec[usize].new(), Starts: Vec[usize].new(), Owned: owned, Destructor: 0usize }
 }
 
