@@ -1,0 +1,69 @@
+-- nil
+nil fmt 00000000-0000-0000-0000-000000000000
+nil is_nil true
+nil version 0
+parse nil 00000000-0000-0000-0000-000000000000 v=0 nil=true
+parse nil eq nil true
+non_nil_bad 0
+-- known
+max lo ffffffff-ffff-ffff-ffff-ffffffffffff v=15 nil=false
+max up ffffffff-ffff-ffff-ffff-ffffffffffff v=15 nil=false
+rfc v1 c232ab00-9414-11ec-b3c8-9f6bdeced846 v=1 nil=false
+rfc v3 5df41881-3aed-3515-88a7-2f4a814cf09e v=3 nil=false
+v4 lo 550e8400-e29b-41d4-a716-446655440000 v=4 nil=false
+v4 up 550e8400-e29b-41d4-a716-446655440000 v=4 nil=false
+v4 mix 550e8400-e29b-41d4-a716-446655440000 v=4 nil=false
+rfc v5 2ed6657d-e927-568b-95e1-2665a8aea6a2 v=5 nil=false
+rfc v6 1ec9414c-232a-6b00-b3c8-9f6bdeced846 v=6 nil=false
+rfc v7 017f22e2-79b0-7cc3-98c4-dc0c0c07398f v=7 nil=false
+rfc v8 320c3d4d-cc00-875b-8ec9-32d5f69181c0 v=8 nil=false
+seq up 01234567-89ab-cdef-fedc-ba9876543210 v=12 nil=false
+case eq true
+v4 bytes eq true
+v4 as_bytes eq true
+-- bytes
+raw fmt 00112233-4455-6677-8899-aabbccddeeff
+raw ver 6
+raw to_bytes eq true
+raw text rt eq true
+slice 0 false
+slice 15 false
+slice 16 eq true
+slice 17 false
+-- versions
+version_nibble_bad 0
+-- lengths
+empty none
+short 8 none
+compact 32 none
+len 35 none
+len 37 none
+lead space none
+trail space none
+trail lf none
+trail nul none
+braced none
+urn none
+-- separators
+sep8 space none
+sep13 under none
+sep18 colon none
+sep23 slash none
+sep8 digit none
+sep18 nul none
+shifted 7-5 none
+shifted 5-11 none
+dash in grp none
+exhaustive_sep_bad 0
+-- digits
+g0 slash none
+g0 colon none
+g1 at none
+g1 G none
+g2 backtick none
+g2 g none
+g3 space none
+g3 z none
+g4 nul none
+g4 high none
+exhaustive_dig_bad 0

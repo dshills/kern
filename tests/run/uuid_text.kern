@@ -1,0 +1,243 @@
+//! phase: 6
+//! expect: output uuid_text
+// std/uuid: canonical 8-4-4-4-12 text parsing (lower/upper/mixed case),
+// lowercase [36]u8 formatting, [16]u8 binary round-trips, from_slice/as_bytes,
+// nil detection, version nibble extraction across 0..=15, and strict
+// rejection of malformed lengths, bad separators, and invalid hex digits.
+module t
+import "std/uuid"
+import "std/str"
+
+func is_hex_byte(c: u8) -> bool {
+    return (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+func show_bool(label: view[]u8, b: bool) {
+    print_str(label)
+    print_str(" ")
+    print_bool(b)
+    println()
+}
+
+func show_parse(label: view[]u8, s: view[]u8) {
+    print_str(label)
+    print_str(" ")
+    match uuid.parse(s) {
+        Some(id) => {
+            text := id.format()
+            print_str(text)
+            print_str(" v=")
+            print_u64(u64(id.version()))
+            print_str(" nil=")
+            print_bool(id.is_nil())
+            match uuid.parse(text) {
+                Some(back) => {
+                    if !id.equals(back) { print_str(" ROUNDTRIP_ERR") }
+                }
+                None => print_str(" REPARSE_ERR")
+            }
+            println()
+        }
+        None => {
+            print_str("none")
+            println()
+        }
+    }
+}
+
+func main() {
+    // ---- nil and all-zero ----
+    print_str("-- nil\n")
+    z := uuid.nil()
+    z_fmt := z.format()
+    print_str("nil fmt "); print_str(z_fmt); println()
+    show_bool("nil is_nil", z.is_nil())
+    print_str("nil version "); print_u64(u64(z.version())); println()
+    show_parse("parse nil", "00000000-0000-0000-0000-000000000000")
+    match uuid.parse("00000000-0000-0000-0000-000000000000") {
+        Some(parsed_nil) => show_bool("parse nil eq nil", parsed_nil.equals(z))
+        None => show_bool("parse nil eq nil", false)
+    }
+
+    // Setting any single byte to non-zero clears is_nil.
+    var non_nil_bad: u64 = 0u64
+    var i: usize = 0usize
+    while i < uuid.byte_len {
+        var b: [16]u8 = zero()
+        b[i] = 1u8
+        id := uuid.from_bytes(b)
+        if id.is_nil() { non_nil_bad = non_nil_bad + 1u64 }
+        if id.equals(z) { non_nil_bad = non_nil_bad + 1u64 }
+        i = i + 1usize
+    }
+    print_str("non_nil_bad "); print_u64(non_nil_bad); println()
+
+    // ---- known values (RFC 4122 / RFC 9562, lower/upper/mixed, max) ----
+    print_str("-- known\n")
+    show_parse("max lo", "ffffffff-ffff-ffff-ffff-ffffffffffff")
+    show_parse("max up", "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF")
+    show_parse("rfc v1", "c232ab00-9414-11ec-b3c8-9f6bdeced846")
+    show_parse("rfc v3", "5df41881-3aed-3515-88a7-2f4a814cf09e")
+    show_parse("v4 lo", "550e8400-e29b-41d4-a716-446655440000")
+    show_parse("v4 up", "550E8400-E29B-41D4-A716-446655440000")
+    show_parse("v4 mix", "550e8400-E29b-41D4-a716-446655440000")
+    show_parse("rfc v5", "2ed6657d-e927-568b-95e1-2665a8aea6a2")
+    show_parse("rfc v6", "1ec9414c-232a-6b00-b3c8-9f6bdeced846")
+    show_parse("rfc v7", "017f22e2-79b0-7cc3-98c4-dc0c0c07398f")
+    show_parse("rfc v8", "320c3d4d-cc00-875b-8ec9-32d5f69181c0")
+    show_parse("seq up", "01234567-89AB-CDEF-FEDC-BA9876543210")
+
+    // Case-insensitive parse yields identical bytes.
+    match uuid.parse("550e8400-e29b-41d4-a716-446655440000") {
+        Some(lo_id) => {
+            match uuid.parse("550E8400-E29B-41D4-A716-446655440000") {
+                Some(up_id) => show_bool("case eq", lo_id.equals(up_id))
+                None => show_bool("case eq", false)
+            }
+            want_v4 := [85u8, 14u8, 132u8, 0u8, 226u8, 155u8, 65u8, 212u8, 167u8, 22u8, 68u8, 102u8, 85u8, 68u8, 0u8, 0u8]
+            got_v4 := lo_id.to_bytes()
+            show_bool("v4 bytes eq", str.equal(got_v4[0usize:16usize], want_v4[0usize:16usize]))
+            show_bool("v4 as_bytes eq", str.equal(lo_id.as_bytes(), want_v4[0usize:16usize]))
+        }
+        None => show_bool("case eq", false)
+    }
+
+    // ---- [16]u8 binary round-trip and from_slice ----
+    print_str("-- bytes\n")
+    raw := [0u8, 17u8, 34u8, 51u8, 68u8, 85u8, 102u8, 119u8, 136u8, 153u8, 170u8, 187u8, 204u8, 221u8, 238u8, 255u8]
+    from_raw := uuid.from_bytes(raw)
+    raw_fmt := from_raw.format()
+    print_str("raw fmt "); print_str(raw_fmt); println()
+    print_str("raw ver "); print_u64(u64(from_raw.version())); println()
+    back_raw := from_raw.to_bytes()
+    show_bool("raw to_bytes eq", str.equal(back_raw[0usize:16usize], raw[0usize:16usize]))
+    match uuid.parse(raw_fmt) {
+        Some(rt) => {
+            rt_bytes := rt.to_bytes()
+            show_bool("raw text rt eq", str.equal(rt_bytes[0usize:16usize], raw[0usize:16usize]))
+        }
+        None => show_bool("raw text rt eq", false)
+    }
+
+    var short15: [15]u8 = zero()
+    var long17: [17]u8 = zero()
+    match uuid.from_slice(raw[0usize:0usize]) {
+        Some(u) => show_bool("slice 0", true)
+        None => show_bool("slice 0", false)
+    }
+    match uuid.from_slice(short15[0usize:15usize]) {
+        Some(u) => show_bool("slice 15", true)
+        None => show_bool("slice 15", false)
+    }
+    match uuid.from_slice(raw[0usize:16usize]) {
+        Some(u) => show_bool("slice 16 eq", u.equals(from_raw))
+        None => show_bool("slice 16 eq", false)
+    }
+    match uuid.from_slice(long17[0usize:17usize]) {
+        Some(u) => show_bool("slice 17", true)
+        None => show_bool("slice 17", false)
+    }
+
+    // ---- all 16 version nibbles (0..=15) ----
+    print_str("-- versions\n")
+    var ver_bad: u64 = 0u64
+    var v: u8 = 0u8
+    while v < 16u8 {
+        var vb: [16]u8 = zero()
+        vb[6usize] = (v << 4u32) | 10u8
+        vb[8usize] = 128u8
+        id := uuid.from_bytes(vb)
+        if id.version() != v { ver_bad = ver_bad + 1u64 }
+        txt := id.format()
+        match uuid.parse(txt) {
+            Some(rt) => {
+                if rt.version() != v || !rt.equals(id) { ver_bad = ver_bad + 1u64 }
+            }
+            None => ver_bad = ver_bad + 1u64
+        }
+        v = v + 1u8
+    }
+    print_str("version_nibble_bad "); print_u64(ver_bad); println()
+
+    // ---- malformed lengths ----
+    print_str("-- lengths\n")
+    show_parse("empty", "")
+    show_parse("short 8", "550e8400")
+    show_parse("compact 32", "550e8400e29b41d4a716446655440000")
+    show_parse("len 35", "550e8400-e29b-41d4-a716-44665544000")
+    show_parse("len 37", "550e8400-e29b-41d4-a716-4466554400000")
+    show_parse("lead space", " 550e8400-e29b-41d4-a716-446655440000")
+    show_parse("trail space", "550e8400-e29b-41d4-a716-446655440000 ")
+    show_parse("trail lf", "550e8400-e29b-41d4-a716-446655440000\n")
+    show_parse("trail nul", "550e8400-e29b-41d4-a716-446655440000\x00")
+    show_parse("braced", "{550e8400-e29b-41d4-a716-446655440000}")
+    show_parse("urn", "urn:uuid:550e8400-e29b-41d4-a716-446655440000")
+
+    // ---- malformed separators ----
+    print_str("-- separators\n")
+    show_parse("sep8 space", "550e8400 e29b-41d4-a716-446655440000")
+    show_parse("sep13 under", "550e8400-e29b_41d4-a716-446655440000")
+    show_parse("sep18 colon", "550e8400-e29b-41d4:a716-446655440000")
+    show_parse("sep23 slash", "550e8400-e29b-41d4-a716/446655440000")
+    show_parse("sep8 digit", "550e84000e29b-41d4-a716-446655440000")
+    show_parse("sep18 nul", "550e8400-e29b-41d4\x00a716-446655440000")
+    show_parse("shifted 7-5", "550e840-0e29b-41d4-a716-446655440000")
+    show_parse("shifted 5-11", "550e8400-e29b-41d4-a7164-46655440000")
+    show_parse("dash in grp", "550e-400-e29b-41d4-a716-446655440000")
+
+    // Exhaustive separator test across all 4 hyphen slots and all 256 byte values.
+    var sep_bad: u64 = 0u64
+    seps := [8usize, 13usize, 18usize, 23usize]
+    var si: usize = 0usize
+    while si < 4usize {
+        pos := seps[si]
+        var base: [36]u8 = z.format()
+        var c: usize = 0usize
+        while c < 256usize {
+            b := truncate[u8](c)
+            base[pos] = b
+            match uuid.parse(base[0usize:36usize]) {
+                Some(u) => { if b != 45u8 { sep_bad = sep_bad + 1u64 } }
+                None => { if b == 45u8 { sep_bad = sep_bad + 1u64 } }
+            }
+            c = c + 1usize
+        }
+        si = si + 1usize
+    }
+    print_str("exhaustive_sep_bad "); print_u64(sep_bad); println()
+
+    // ---- invalid hex digits ----
+    print_str("-- digits\n")
+    show_parse("g0 slash", "/50e8400-e29b-41d4-a716-446655440000")
+    show_parse("g0 colon", "550e840:-e29b-41d4-a716-446655440000")
+    show_parse("g1 at", "550e8400-@29b-41d4-a716-446655440000")
+    show_parse("g1 G", "550e8400-e29G-41d4-a716-446655440000")
+    show_parse("g2 backtick", "550e8400-e29b-`1d4-a716-446655440000")
+    show_parse("g2 g", "550e8400-e29b-41dg-a716-446655440000")
+    show_parse("g3 space", "550e8400-e29b-41d4- 716-446655440000")
+    show_parse("g3 z", "550e8400-e29b-41d4-a71z-446655440000")
+    show_parse("g4 nul", "550e8400-e29b-41d4-a716-\x0046655440000")
+    show_parse("g4 high", "550e8400-e29b-41d4-a716-44665544000\xff")
+
+    // Exhaustive digit validation across all 5 groups and all 256 byte values.
+    var dig_bad: u64 = 0u64
+    slots := [0usize, 7usize, 9usize, 12usize, 14usize, 17usize, 19usize, 22usize, 24usize, 35usize]
+    var di: usize = 0usize
+    while di < 10usize {
+        pos := slots[di]
+        var base: [36]u8 = z.format()
+        var c: usize = 0usize
+        while c < 256usize {
+            b := truncate[u8](c)
+            base[pos] = b
+            valid := is_hex_byte(b)
+            match uuid.parse(base[0usize:36usize]) {
+                Some(u) => { if !valid { dig_bad = dig_bad + 1u64 } }
+                None => { if valid { dig_bad = dig_bad + 1u64 } }
+            }
+            c = c + 1usize
+        }
+        di = di + 1usize
+    }
+    print_str("exhaustive_dig_bad "); print_u64(dig_bad); println()
+}

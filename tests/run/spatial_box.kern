@@ -1,0 +1,206 @@
+//! phase: 6
+//! expect: output spatial_box
+// std/spatial: ray against axis-aligned box. Faces, edges and corners as
+// closed boundaries, rays parallel to one and two axes, origins inside and
+// on faces, negative directions, clipping to an interval, flat boxes,
+// invalid operands, both ends of the f64 range, and a sweep checked against
+// the definition by sampling.
+module t
+import "std/geometry"
+import "std/spatial"
+import "std/str"
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func cube() -> spatial.Aabb {
+    return spatial.Aabb { min: v(-1.0f64, -1.0f64, -1.0f64), max: v(1.0f64, 1.0f64, 1.0f64) }
+}
+
+func ray(origin: geometry.Vec3, direction: geometry.Vec3) -> spatial.Ray {
+    return spatial.Ray { origin: origin, direction: direction }
+}
+
+func limits(start: f64, end: f64) -> spatial.Interval { return spatial.Interval { start: start, end: end } }
+
+func number(x: f64) {
+    s := str.String.new()
+    s.push_f64(x)
+    print_str(s.as_view())
+}
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func show_in(label: view[]u8, b: spatial.Aabb, r: spatial.Ray, t: spatial.Interval) {
+    print_str(label)
+    match b.intersect(r, t) {
+        Some(hit) => { print_str(" "); number(hit.start); print_str(" to "); number(hit.end) }
+        None => print_str(" miss")
+    }
+    println()
+}
+
+func show(label: view[]u8, origin: geometry.Vec3, direction: geometry.Vec3) {
+    show_in(label, cube(), ray(origin, direction), spatial.forward())
+}
+
+func parsed(s: view[]u8) -> f64 {
+    match str.parse_f64(s) {
+        Some(x) => return x
+        None => return 0.0f64
+    }
+}
+
+func crossings() {
+    show("through x", v(-3.0f64, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+    show("through -x", v(3.0f64, 0.0f64, 0.0f64), v(-1.0f64, 0.0f64, 0.0f64))
+    show("through -y", v(0.5f64, 5.0f64, 0.5f64), v(0.0f64, -2.0f64, 0.0f64))
+    show("through -z, negative zeros", v(0.5f64, 0.5f64, 2.0f64), v(-0.0f64, -0.0f64, -1.0f64))
+    show("all negative", v(3.0f64, 4.0f64, 5.0f64), v(-1.0f64, -1.0f64, -1.0f64))
+    show("mixed signs", v(-3.0f64, 2.0f64, 0.0f64), v(1.0f64, -0.5f64, 0.0f64))
+    show("longer direction, smaller t", v(-3.0f64, 0.0f64, 0.0f64), v(4.0f64, 0.0f64, 0.0f64))
+    show("behind", v(3.0f64, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+    show("oblique miss", v(-3.0f64, 0.0f64, 0.0f64), v(1.0f64, 1.0f64, 0.0f64))
+}
+
+func touches() {
+    show("corner to corner", v(-2.0f64, -2.0f64, -2.0f64), v(1.0f64, 1.0f64, 1.0f64))
+    show("corner only", v(-3.0f64, 0.0f64, 1.0f64), v(2.0f64, 1.0f64, 0.0f64))
+    show("corner only, three axes", v(0.0f64, 0.0f64, 3.0f64), v(1.0f64, 1.0f64, -2.0f64))
+    show("tangent to an edge", v(-2.0f64, 0.0f64, 0.0f64), v(1.0f64, 1.0f64, 0.0f64))
+    show("just past the edge", v(-2.0f64, 0.0009765625f64, 0.0f64), v(1.0f64, 1.0f64, 0.0f64))
+    show("along a face", v(-3.0f64, 1.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+    show("along an edge", v(-3.0f64, 1.0f64, -1.0f64), v(1.0f64, 0.0f64, 0.0f64))
+}
+
+func parallels() {
+    show("parallel miss above y", v(-3.0f64, 1.5f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+    show("parallel miss below y", v(-3.0f64, -1.5f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+    show("parallel miss above z", v(-3.0f64, 0.0f64, 1.5f64), v(1.0f64, 0.0f64, 0.0f64))
+    show("parallel miss x", v(-1.5f64, 0.0f64, 3.0f64), v(0.0f64, 0.0f64, -1.0f64))
+    show("parallel miss one axis", v(-3.0f64, -3.0f64, 2.0f64), v(1.0f64, 1.0f64, 0.0f64))
+    show("parallel miss, negative zero", v(-3.0f64, 1.5f64, 0.0f64), v(1.0f64, -0.0f64, 0.0f64))
+}
+
+func starts() {
+    show("inside", v(0.0f64, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+    show("inside, negative", v(0.5f64, 0.0f64, 0.0f64), v(-0.5f64, 0.0f64, 0.0f64))
+    show("inside, oblique", v(0.0f64, 0.5f64, 0.0f64), v(1.0f64, 1.0f64, 1.0f64))
+    show("on a face, inwards", v(-1.0f64, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+    show("on a face, outwards", v(-1.0f64, 0.0f64, 0.0f64), v(-1.0f64, 0.0f64, 0.0f64))
+    show("on the far face, inwards", v(1.0f64, 0.0f64, 0.0f64), v(-1.0f64, 0.0f64, 0.0f64))
+    show("on the far face, outwards", v(1.0f64, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+    show("on a face, along it", v(-1.0f64, 0.0f64, 0.0f64), v(0.0f64, 1.0f64, 0.0f64))
+    show("on a corner, outwards", v(1.0f64, 1.0f64, 1.0f64), v(1.0f64, 1.0f64, 1.0f64))
+    show("on a corner, inwards", v(1.0f64, 1.0f64, 1.0f64), v(-1.0f64, -1.0f64, -1.0f64))
+}
+
+func clipping() {
+    // this ray is in the cube from 2 to 4
+    r := ray(v(-3.0f64, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+    inf := spatial.infinity
+    nan := inf - inf
+    show_in("clip none", cube(), r, limits(0.0f64, 10.0f64))
+    show_in("clip start", cube(), r, limits(3.0f64, 10.0f64))
+    show_in("clip end", cube(), r, limits(0.0f64, 3.0f64))
+    show_in("clip both", cube(), r, limits(2.5f64, 3.5f64))
+    show_in("clip to a moment", cube(), r, limits(3.0f64, 3.0f64))
+    show_in("clip ends at entry", cube(), r, limits(0.0f64, 2.0f64))
+    show_in("clip starts at exit", cube(), r, limits(4.0f64, 10.0f64))
+    show_in("clip ends before", cube(), r, limits(0.0f64, 1.5f64))
+    show_in("clip starts after", cube(), r, limits(4.5f64, 10.0f64))
+    back := ray(v(3.0f64, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+    show_in("whole line, behind", cube(), back, limits(-inf, inf))
+    show_in("behind, clipped", cube(), back, limits(-3.0f64, 0.0f64))
+    show_in("limits reversed", cube(), r, limits(4.0f64, 2.0f64))
+    show_in("limits nan start", cube(), r, limits(nan, 10.0f64))
+    show_in("limits nan end", cube(), r, limits(0.0f64, nan))
+    show_in("limits at infinity", cube(), r, limits(inf, inf))
+    show_in("limits at -infinity", cube(), r, limits(-inf, -inf))
+}
+
+func boxes() {
+    inf := spatial.infinity
+    nan := inf - inf
+    r := ray(v(0.0f64, 0.0f64, -3.0f64), v(0.0f64, 0.0f64, 1.0f64))
+    low := v(-1.0f64, -1.0f64, -1.0f64)
+    high := v(1.0f64, 1.0f64, 1.0f64)
+    origin := v(0.0f64, 0.0f64, 0.0f64)
+    show_in("flat box", spatial.Aabb { min: v(-1.0f64, -1.0f64, 0.0f64), max: v(1.0f64, 1.0f64, 0.0f64) }, r, spatial.forward())
+    show_in("flat box edge on", spatial.Aabb { min: v(0.0f64, -1.0f64, -1.0f64), max: v(0.0f64, 1.0f64, 1.0f64) }, r, spatial.forward())
+    show_in("point box", spatial.Aabb { min: origin, max: origin }, r, spatial.forward())
+    show_in("swapped corners", spatial.Aabb { min: high, max: low }, r, spatial.forward())
+    show_in("one axis swapped", spatial.Aabb { min: v(1.0f64, -1.0f64, -1.0f64), max: v(-1.0f64, 1.0f64, 1.0f64) }, r, spatial.forward())
+    show_in("nan box", spatial.Aabb { min: v(-1.0f64, nan, -1.0f64), max: high }, r, spatial.forward())
+    show_in("infinite box", spatial.Aabb { min: low, max: v(1.0f64, 1.0f64, inf) }, r, spatial.forward())
+    show("zero direction", origin, origin)
+    show("nan direction", origin, v(1.0f64, nan, 0.0f64))
+    show("infinite direction", origin, v(inf, 0.0f64, 0.0f64))
+    show("nan origin", v(nan, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+    show("infinite origin", v(-inf, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64))
+
+    check("contains the middle", cube().contains(origin))
+    check("contains a corner", cube().contains(high))
+    check("contains outside", cube().contains(v(0.0f64, 0.0f64, 1.5f64)))
+    check("contains nan", cube().contains(v(0.0f64, nan, 0.0f64)))
+    check("invalid box contains", spatial.Aabb { min: high, max: low }.contains(origin))
+}
+
+func extremes() {
+    big := parsed("1e308")
+    least := parsed("5e-324")
+    far := spatial.Aabb { min: v(big, -1.0f64, -1.0f64), max: v(1.5f64 * big, 1.0f64, 1.0f64) }
+    // the distance overflows, the parameter does not
+    match far.intersect(ray(v(-big, 0.0f64, 0.0f64), v(big, 0.0f64, 0.0f64)), spatial.forward()) {
+        Some(hit) => check("distance past the range", hit.start == 2.0f64 && hit.end == 2.5f64)
+        None => check("distance past the range", false)
+    }
+    show_in("entry past the range", far, ray(v(-big, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64)), spatial.forward())
+    show("least direction, outside", v(-3.0f64, 0.0f64, 0.0f64), v(least, 0.0f64, 0.0f64))
+    show("least direction, inside", v(0.0f64, 0.0f64, 0.0f64), v(least, 0.0f64, 0.0f64))
+    show("least direction, on a face", v(1.0f64, 0.0f64, 0.0f64), v(least, 0.0f64, 0.0f64))
+    show("least slope beside x", v(-3.0f64, 0.0f64, 0.0f64), v(1.0f64, -least, least))
+}
+
+// sweep compares intersect with its definition: with coordinates in
+// quarters, every sampled point is exact, and it is in the box just when
+// its parameter is in the interval.
+func sweep() {
+    b := spatial.Aabb { min: v(-1.0f64, -0.5f64, -0.75f64), max: v(0.5f64, 1.0f64, 0.75f64) }
+    t := limits(-1.0f64, 4.0f64)
+    var hits: u64 = 0u64
+    var misses: u64 = 0u64
+    var wrong: u64 = 0u64
+    for i in 0u64..300u64 {
+        origin := v(f64(i % 7u64) * 0.5f64 - 1.5f64, f64(i % 11u64) * 0.25f64 - 1.25f64, f64(i % 5u64) * 0.5f64 - 1.0f64)
+        r := ray(origin, v(f64(i % 3u64) - 1.0f64, f64(i / 3u64 % 3u64) - 1.0f64, f64(i / 9u64 % 3u64) * 0.5f64 - 0.5f64))
+        if !r.valid() { continue }
+        var found: spatial.Interval = limits(1.0f64, 0.0f64)
+        match b.intersect(r, t) {
+            Some(hit) => { found = hit; hits = hits + 1u64 }
+            None => { misses = misses + 1u64 }
+        }
+        for k in 0u64..21u64 {
+            at := f64(k) * 0.25f64 - 1.0f64
+            if b.contains(r.at(at)) != (found.start <= at && at <= found.end) { wrong = wrong + 1u64 }
+        }
+    }
+    print_str("sweep hits ")
+    print_u64(hits)
+    print_str(" misses ")
+    print_u64(misses)
+    print_str(" wrong ")
+    print_u64(wrong)
+    println()
+}
+
+func main() -> i32 {
+    crossings()
+    touches()
+    parallels()
+    starts()
+    clipping()
+    boxes()
+    extremes()
+    sweep()
+    return 0i32
+}

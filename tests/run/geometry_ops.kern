@@ -1,0 +1,220 @@
+//! phase: 6
+//! expect: output geometry_ops
+// std/geometry: vector arithmetic, orthogonality and handedness of the
+// cross product, lengths and unit vectors at both ends of the f64 range,
+// None for vectors without a direction, and affine transforms: composition
+// order, points against directions, mirrors, and tolerance checks over a
+// sweep of inexact values.
+module t
+import "std/geometry"
+import "std/str"
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func number(x: f64) {
+    s := str.String.new()
+    s.push_f64(x)
+    print_str(s.as_view())
+}
+
+func show(label: view[]u8, a: geometry.Vec3) {
+    print_str(label)
+    print_str(" (")
+    number(a.x)
+    print_str(", ")
+    number(a.y)
+    print_str(", ")
+    number(a.z)
+    print_str(")")
+    println()
+}
+
+func show_number(label: view[]u8, x: f64) { print_str(label); print_str(" "); number(x); println() }
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func show_unit(label: view[]u8, a: geometry.Vec3) {
+    match a.normalized() {
+        Some(u) => show(label, u)
+        None => { print_str(label); print_str(" none"); println() }
+    }
+}
+
+// near compares within an absolute tolerance; a NaN is near nothing.
+func near(a: f64, b: f64, tolerance: f64) -> bool {
+    d := a - b
+    return d <= tolerance && -d <= tolerance
+}
+
+func near3(a: geometry.Vec3, b: geometry.Vec3, tolerance: f64) -> bool {
+    return near(a.x, b.x, tolerance) && near(a.y, b.y, tolerance) && near(a.z, b.z, tolerance)
+}
+
+func parsed(s: view[]u8) -> f64 {
+    match str.parse_f64(s) {
+        Some(x) => return x
+        None => return 0.0f64
+    }
+}
+
+func vectors() {
+    a := v(1.0f64, 2.0f64, 3.0f64)
+    b := v(4.0f64, -5.0f64, 6.0f64)
+    show("add", a.add(b))
+    show("subtract", a.subtract(b))
+    show("scale", a.scale(-2.0f64))
+    show_number("dot", a.dot(b))
+    show("cross", a.cross(b))
+    show("cross swapped", b.cross(a))
+    show("cross parallel", a.cross(a.scale(3.0f64)))
+    show_number("length", v(2.0f64, -3.0f64, 6.0f64).length())
+    show_unit("normalized", v(0.0f64, 3.0f64, -4.0f64))
+
+    c := a.cross(b)
+    check("cross perpendicular to a", c.dot(a) == 0.0f64)
+    check("cross perpendicular to b", c.dot(b) == 0.0f64)
+}
+
+func handedness() {
+    x := v(1.0f64, 0.0f64, 0.0f64)
+    y := v(0.0f64, 1.0f64, 0.0f64)
+    z := v(0.0f64, 0.0f64, 1.0f64)
+    check("x cross y is z", x.cross(y) == z)
+    check("y cross z is x", y.cross(z) == x)
+    check("z cross x is y", z.cross(x) == y)
+    check("y cross x is -z", y.cross(x) == z.scale(-1.0f64))
+    show_number("identity volume", volume(geometry.Transform.identity()))
+    show_number("mirror one axis", volume(geometry.Transform.scale(v(-1.0f64, 1.0f64, 1.0f64))))
+    show_number("mirror two axes", volume(geometry.Transform.scale(v(-1.0f64, -1.0f64, 1.0f64))))
+}
+
+// volume is the determinant: negative when the axes are left-handed.
+func volume(t: geometry.Transform) -> f64 { return t.x_axis.cross(t.y_axis).dot(t.z_axis) }
+
+func extremes() {
+    zero3 := v(0.0f64, 0.0f64, 0.0f64)
+    inf := 1.0f64 / 0.0f64
+    nan := inf - inf
+    show_number("zero length", zero3.length())
+    show_unit("zero unit", zero3)
+    show_unit("negative zero unit", v(-0.0f64, 0.0f64, -0.0f64))
+    show_number("infinite length", v(1.0f64, -inf, 0.0f64).length())
+    show_unit("infinite unit", v(1.0f64, -inf, 0.0f64))
+    nan_length := v(1.0f64, nan, 0.0f64).length()
+    check("nan length is nan", nan_length != nan_length)
+    show_unit("nan unit", v(1.0f64, nan, 0.0f64))
+
+    // the squares of these overflow or underflow, their lengths do not
+    big := parsed("1e300")
+    tiny := parsed("1e-300")
+    least := parsed("5e-324")
+    greatest := parsed("1.7976931348623157e308")
+    check("big length", near(v(3.0f64 * big, 0.0f64, 4.0f64 * big).length() / big, 5.0f64, 0.000000000001f64))
+    check("tiny length", near(v(3.0f64 * tiny, 0.0f64, 4.0f64 * tiny).length() / tiny, 5.0f64, 0.000000000001f64))
+    check("least length", v(0.0f64, -least, 0.0f64).length() == least)
+    show_unit("least unit", v(0.0f64, -least, 0.0f64))
+    check("tiny unit", unit_near(v(3.0f64 * tiny, 0.0f64, 4.0f64 * tiny), v(0.6f64, 0.0f64, 0.8f64)))
+    // this length is past the greatest f64, but the direction is not
+    corner := v(greatest, greatest, greatest)
+    show_number("corner length", corner.length())
+    third := sqrt(1.0f64 / 3.0f64)
+    check("corner unit", unit_near(corner, v(third, third, third)))
+}
+
+func unit_near(a: geometry.Vec3, want: geometry.Vec3) -> bool {
+    match a.normalized() {
+        Some(u) => return near3(u, want, 0.000000000001f64)
+        None => return false
+    }
+}
+
+func transforms() {
+    p := v(1.0f64, 2.0f64, 3.0f64)
+    identity := geometry.Transform.identity()
+    shift := geometry.Transform.translation(v(10.0f64, 20.0f64, 30.0f64))
+    grow := geometry.Transform.scale(v(2.0f64, 3.0f64, 4.0f64))
+    // a quarter turn about z, x towards y, from its axes
+    turn := geometry.Transform {
+        x_axis: v(0.0f64, 1.0f64, 0.0f64),
+        y_axis: v(-1.0f64, 0.0f64, 0.0f64),
+        z_axis: v(0.0f64, 0.0f64, 1.0f64),
+        origin: v(0.0f64, 0.0f64, 0.0f64),
+    }
+    show("identity point", identity.point(p))
+    show("identity direction", identity.direction(p))
+    show("translation point", shift.point(p))
+    show("translation direction", shift.direction(p))
+    show("scale point", grow.point(p))
+    show("scale direction", grow.direction(p))
+    show("turn point", turn.point(p))
+
+    // the right-hand transform applies first
+    show("scale then translate", shift.compose(grow).point(p))
+    show("translate then scale", grow.compose(shift).point(p))
+    show("scale then translate, direction", shift.compose(grow).direction(p))
+    show("translate then scale, direction", grow.compose(shift).direction(p))
+    show("scale then turn", turn.compose(grow).point(p))
+    show("turn then scale", grow.compose(turn).point(p))
+    check("order matters", shift.compose(grow) != grow.compose(shift))
+    check("identity on the left", identity.compose(grow.compose(shift)) == grow.compose(shift))
+    check("identity on the right", grow.compose(shift).compose(identity) == grow.compose(shift))
+    check("associative", shift.compose(turn).compose(grow) == shift.compose(turn.compose(grow)))
+    q := v(-4.0f64, 0.5f64, 8.0f64)
+    m := shift.compose(turn).compose(grow)
+    check("difference of points is a direction", m.point(p).subtract(m.point(q)) == m.direction(p.subtract(q)))
+    show_number("turn keeps handedness", volume(turn))
+}
+
+// sweep checks the laws that hold only to rounding on inexact values.
+func sweep() {
+    tolerance := 0.000000000001f64
+    var units: u64 = 0u64
+    var perpendicular: u64 = 0u64
+    var composed: u64 = 0u64
+    var total: u64 = 0u64
+    for i in 1u64..101u64 {
+        k := f64(i)
+        a := v(k / 7.0f64, 1.0f64 - k / 3.0f64, k * 0.1f64)
+        b := v(0.3f64 - k / 11.0f64, k / 13.0f64, 2.0f64 / k)
+        total = total + 1u64
+        match a.normalized() {
+            Some(u) => {
+                if near(u.length(), 1.0f64, tolerance) && near3(u.scale(a.length()), a, tolerance) { units = units + 1u64 }
+                match b.normalized() {
+                    Some(w) => {
+                        n := u.cross(w)
+                        if near(n.dot(u), 0.0f64, tolerance) && near(n.dot(w), 0.0f64, tolerance) { perpendicular = perpendicular + 1u64 }
+                    }
+                    None => { }
+                }
+            }
+            None => { }
+        }
+        outer := geometry.Transform { x_axis: a, y_axis: b, z_axis: a.cross(b), origin: b.scale(0.7f64) }
+        inner := geometry.Transform.scale(b).compose(geometry.Transform.translation(a))
+        whole := outer.compose(inner)
+        // the values reach thousands, so the tolerance is relative
+        want := outer.point(inner.point(a))
+        want_direction := outer.direction(inner.direction(a))
+        if near3(whole.point(a), want, tolerance * (1.0f64 + want.length())) && near3(whole.direction(a), want_direction, tolerance * (1.0f64 + want_direction.length())) { composed = composed + 1u64 }
+    }
+    print_str("sweep ")
+    print_u64(total)
+    print_str(" units ")
+    print_u64(units)
+    print_str(" perpendicular ")
+    print_u64(perpendicular)
+    print_str(" composed ")
+    print_u64(composed)
+    println()
+    check("tolerance rejects", near(1.0f64, 1.0f64 + 0.00000000001f64, tolerance))
+}
+
+func main() -> i32 {
+    vectors()
+    handedness()
+    extremes()
+    transforms()
+    sweep()
+    return 0i32
+}

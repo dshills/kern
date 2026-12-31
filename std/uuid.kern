@@ -1,0 +1,185 @@
+// std/uuid: safe, allocation-free canonical UUID text and binary conversion.
+// Imported with `import "std/uuid"`; every declaration is exported
+// (spec/types.md §1).
+//
+// A `Uuid` stores 16 bytes in network (big-endian) byte order per RFC 9562
+// (and RFC 4122). All operations operate on values, fixed-size arrays, and
+// caller-provided byte views, allocate nothing, and never trap.
+//
+//     match uuid.parse("550e8400-e29b-41d4-a716-446655440000") {
+//         Some(id) => {
+//             text := id.format()   // [36]u8 lowercase canonical form
+//             ver := id.version()   // 4u8
+//             print_str(text)
+//         }
+//         None => print_str("invalid uuid")
+//     }
+//
+// Text parsing is strictly limited to the canonical 36-byte hyphenated
+// `8-4-4-4-12` ASCII format (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`),
+// accepting lowercase, uppercase, or mixed hexadecimal digits. Alternative
+// encodings such as 32-digit unhyphenated strings, braces (`{...}`),
+// `urn:uuid:` prefixes, and surrounding whitespace are rejected.
+//
+// This module covers parsing, formatting, binary conversion, nil testing,
+// equality, and version nibble inspection. Random or time-based UUID
+// generation and RFC variant-bit validation are intentionally outside this
+// slice.
+module uuid
+
+import "std/hex"
+
+// byte_len is the exact binary length of a UUID in bytes (16).
+const byte_len: usize = 16usize
+
+// text_len is the exact canonical hyphenated ASCII length of a UUID (36).
+const text_len: usize = 36usize
+
+// Uuid is a 128-bit universally unique identifier stored as 16 bytes in
+// network (big-endian) order. It is a Copy value type.
+struct Uuid {
+    bytes: [16]u8
+}
+
+// nil returns the Nil UUID (`00000000-0000-0000-0000-000000000000`), whose
+// 16 bytes are all zero.
+func nil() -> Uuid {
+    var b: [16]u8 = zero()
+    return Uuid { bytes: b }
+}
+
+// from_bytes constructs a Uuid directly from 16 bytes in network (big-endian)
+// order. Every 16-byte sequence is accepted without filtering version or
+// variant bits.
+func from_bytes(bytes: [16]u8) -> Uuid {
+    return Uuid { bytes: bytes }
+}
+
+// from_slice constructs a Uuid from a byte view of exact length 16.
+// Returns `None` if `len(src) != 16`.
+func from_slice(src: view[]u8) -> Option[Uuid] {
+    if len(src) != byte_len { return None }
+    var b: [16]u8 = zero()
+    var i: usize = 0usize
+    while i < byte_len {
+        b[i] = src[i]
+        i = i + 1usize
+    }
+    return Some(Uuid { bytes: b })
+}
+
+// parse strictly parses a canonical 36-byte `8-4-4-4-12` hyphenated ASCII
+// UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) using `std/hex.decode`.
+//
+// Accepts lowercase (`0`-`9`, `a`-`f`), uppercase (`A`-`F`), or mixed hex
+// digits. Any 128-bit value in canonical form is accepted regardless of its
+// version or variant bits (including the Nil and Max UUIDs).
+//
+// Returns `None` if:
+//   - `len(s) != 36` (empty, compact 32-digit, braced, `urn:uuid:`, or extra bytes),
+//   - any separator at byte index 8, 13, 18, or 23 is not ASCII `'-'` (45), or
+//   - any byte in the five hex groups is not an ASCII hexadecimal digit.
+func parse(s: view[]u8) -> Option[Uuid] {
+    if len(s) != text_len { return None }
+    if s[8usize] != 45u8 || s[13usize] != 45u8 || s[18usize] != 45u8 || s[23usize] != 45u8 {
+        return None
+    }
+    var b: [16]u8 = zero()
+    match hex.decode(s[0usize:8usize], b[0usize:4usize]) {
+        Some(n) => {}
+        None => return None
+    }
+    match hex.decode(s[9usize:13usize], b[4usize:6usize]) {
+        Some(n) => {}
+        None => return None
+    }
+    match hex.decode(s[14usize:18usize], b[6usize:8usize]) {
+        Some(n) => {}
+        None => return None
+    }
+    match hex.decode(s[19usize:23usize], b[8usize:10usize]) {
+        Some(n) => {}
+        None => return None
+    }
+    match hex.decode(s[24usize:36usize], b[10usize:16usize]) {
+        Some(n) => {}
+        None => return None
+    }
+    return Some(Uuid { bytes: b })
+}
+
+impl Uuid {
+    // to_bytes returns a copy of the 16 underlying bytes in network
+    // (big-endian) order, inverting `from_bytes`.
+    func to_bytes(view self) -> [16]u8 {
+        return self.bytes
+    }
+
+    // as_bytes returns a 16-byte read-only view of the underlying bytes.
+    func as_bytes(view self) -> view[]u8 {
+        return self.bytes[0usize:byte_len]
+    }
+
+    // format returns the canonical 36-byte lowercase ASCII hyphenated
+    // `8-4-4-4-12` representation (`0`-`9`, `a`-`f`, `'-'`) using
+    // `std/hex.encode`. Every `Uuid` formats infallibly and round-trips
+    // through `parse`.
+    func format(view self) -> [36]u8 {
+        var text: [36]u8 = zero()
+        match hex.encode(self.bytes[0usize:4usize], text[0usize:8usize]) {
+            Some(n) => {}
+            None => {}
+        }
+        text[8usize] = 45u8
+        match hex.encode(self.bytes[4usize:6usize], text[9usize:13usize]) {
+            Some(n) => {}
+            None => {}
+        }
+        text[13usize] = 45u8
+        match hex.encode(self.bytes[6usize:8usize], text[14usize:18usize]) {
+            Some(n) => {}
+            None => {}
+        }
+        text[18usize] = 45u8
+        match hex.encode(self.bytes[8usize:10usize], text[19usize:23usize]) {
+            Some(n) => {}
+            None => {}
+        }
+        text[23usize] = 45u8
+        match hex.encode(self.bytes[10usize:16usize], text[24usize:36usize]) {
+            Some(n) => {}
+            None => {}
+        }
+        return text
+    }
+
+    // is_nil reports whether all 16 bytes are zero (the Nil UUID).
+    func is_nil(view self) -> bool {
+        var i: usize = 0usize
+        while i < byte_len {
+            if self.bytes[i] != 0u8 { return false }
+            i = i + 1usize
+        }
+        return true
+    }
+
+    // version returns the 4-bit version nibble from the high four bits of
+    // byte 6 (`bytes[6] >> 4`), always in the range `0..=15`.
+    //
+    // This extracts the raw version nibble without inspecting variant bits:
+    // standard RFC 9562 / RFC 4122 versions yield `1`..`8`, the Nil UUID
+    // yields `0`, and the Max UUID (`ffff...`) yields `15`.
+    func version(view self) -> u8 {
+        return self.bytes[6usize] >> 4u32
+    }
+
+    // equals reports whether `self` and `other` have identical bytes.
+    func equals(view self, other: Uuid) -> bool {
+        var i: usize = 0usize
+        while i < byte_len {
+            if self.bytes[i] != other.bytes[i] { return false }
+            i = i + 1usize
+        }
+        return true
+    }
+}

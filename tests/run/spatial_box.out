@@ -1,0 +1,72 @@
+through x 2 to 4
+through -x 2 to 4
+through -y 2 to 3
+through -z, negative zeros 1 to 3
+all negative 4 to 4
+mixed signs 2 to 4
+longer direction, smaller t 0.5 to 1
+behind miss
+oblique miss miss
+corner to corner 1 to 3
+corner only 1 to 1
+corner only, three axes 1 to 1
+tangent to an edge 1 to 1
+just past the edge miss
+along a face 2 to 4
+along an edge 2 to 4
+parallel miss above y miss
+parallel miss below y miss
+parallel miss above z miss
+parallel miss x miss
+parallel miss one axis miss
+parallel miss, negative zero miss
+inside 0 to 1
+inside, negative 0 to 3
+inside, oblique 0 to 0.5
+on a face, inwards 0 to 2
+on a face, outwards 0 to 0
+on the far face, inwards 0 to 2
+on the far face, outwards 0 to 0
+on a face, along it 0 to 1
+on a corner, outwards 0 to 0
+on a corner, inwards 0 to 2
+clip none 2 to 4
+clip start 3 to 4
+clip end 2 to 3
+clip both 2.5 to 3.5
+clip to a moment 3 to 3
+clip ends at entry 2 to 2
+clip starts at exit 4 to 4
+clip ends before miss
+clip starts after miss
+whole line, behind -4 to -2
+behind, clipped -3 to -2
+limits reversed miss
+limits nan start miss
+limits nan end miss
+limits at infinity miss
+limits at -infinity miss
+flat box 3 to 3
+flat box edge on 2 to 4
+point box 3 to 3
+swapped corners miss
+one axis swapped miss
+nan box miss
+infinite box miss
+zero direction miss
+nan direction miss
+infinite direction miss
+nan origin miss
+infinite origin miss
+contains the middle true
+contains a corner true
+contains outside false
+contains nan false
+invalid box contains false
+distance past the range true
+entry past the range miss
+least direction, outside miss
+least direction, inside 0 to Infinity
+least direction, on a face 0 to 0
+least slope beside x 2 to 4
+sweep hits 142 misses 147 wrong 0

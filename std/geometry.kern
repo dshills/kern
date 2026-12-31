@@ -1,0 +1,165 @@
+// std/geometry: f64 vectors and affine transforms in three dimensions.
+// Imported with `import "std/geometry"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe Copy arithmetic: nothing allocates, nothing
+// traps, and nothing needs a host. Results follow IEEE-754. Even finite
+// inputs can yield infinity or NaN when intermediate products overflow.
+// length and normalized rescale their inputs to avoid this problem.
+//
+// Conventions, the same for every function:
+//   - Vectors are columns, and a transform is the 3x4 matrix written to
+//     their left: p' = M p.
+//   - Axes are right-handed: x cross y is z.
+//   - Composition reads right to left, as matrices do:
+//     outer.compose(inner) applies inner first, then outer.
+//   - A point has a position, so translation moves it; a direction (a
+//     velocity, an edge, the difference of two points) has none, so
+//     translation leaves it alone.
+module geometry
+
+// Vec3 is a point or a direction; which one is the caller's to know.
+// `==` compares fields exactly; after rounding, compare a.subtract(b).length()
+// with a tolerance instead.
+struct Vec3 { x: f64; y: f64; z: f64 }
+
+// vec3 is the vector (x, y, z).
+func vec3(x: f64, y: f64, z: f64) -> Vec3 { return Vec3 { x: x, y: y, z: z } }
+
+// direct_minimum is the least squared length taken at face value. Below it
+// the squares may have lost digits to underflow, so length and normalized
+// divide by the largest component first. Its exact value is not critical:
+// both ways are accurate for a wide range on either side.
+const direct_minimum: f64 = 0.000000000000000000000000000001f64
+
+// finite reports whether x is neither an infinity nor a NaN.
+func finite(x: f64) -> bool { return x - x == 0.0f64 }
+
+impl Vec3 {
+    // add is self + b.
+    func add(view self, b: Vec3) -> Vec3 { return vec3(self.x + b.x, self.y + b.y, self.z + b.z) }
+
+    // subtract is self - b: for two points, the direction from b to self.
+    func subtract(view self, b: Vec3) -> Vec3 { return vec3(self.x - b.x, self.y - b.y, self.z - b.z) }
+
+    // scale multiplies every component by k.
+    func scale(view self, k: f64) -> Vec3 { return vec3(self.x * k, self.y * k, self.z * k) }
+
+    // dot is |self| |b| cos(angle): 0 for perpendicular vectors.
+    func dot(view self, b: Vec3) -> f64 { return self.x * b.x + self.y * b.y + self.z * b.z }
+
+    // cross is the right-handed vector product: perpendicular to both,
+    // |self| |b| sin(angle) long, and negated when the operands swap.
+    func cross(view self, b: Vec3) -> Vec3 {
+        return vec3(self.y * b.z - self.z * b.y, self.z * b.x - self.x * b.z, self.x * b.y - self.y * b.x)
+    }
+
+    // largest is the greatest component magnitude; a NaN is passed over.
+    func largest(view self) -> f64 {
+        var m: f64 = 0.0f64
+        for c in [self.x, self.y, self.z] {
+            if c > m { m = c }
+            if -c > m { m = -c }
+        }
+        return m
+    }
+
+    // over divides every component by d. It is not scale(1/d), whose
+    // reciprocal rounds once more and overflows for a subnormal d.
+    func over(view self, d: f64) -> Vec3 { return vec3(self.x / d, self.y / d, self.z / d) }
+
+    // length is the Euclidean length. Squares that would overflow or
+    // underflow are avoided, so it is infinite only when the length itself
+    // is out of range or a component is infinite.
+    func length(view self) -> f64 {
+        square := self.dot(self)
+        if square != square { return square }
+        if square >= direct_minimum && finite(square) { return sqrt(square) }
+        m := self.largest()
+        if m == 0.0f64 || !finite(m) { return m }
+        u := self.over(m)
+        return m * sqrt(u.dot(u))
+    }
+
+    // normalized is the vector of length 1 (to rounding) in the direction
+    // of self. It is None when there is no such direction: for the zero
+    // vector, and for one with an infinite or NaN component. Every other
+    // vector has one, however short or long; there is no "nearly zero"
+    // cut-off, so a caller that wants one tests length() itself.
+    func normalized(view self) -> Option[Vec3] {
+        square := self.dot(self)
+        if square != square { return None }
+        if square >= direct_minimum && finite(square) { return Some(self.over(sqrt(square))) }
+        m := self.largest()
+        if m == 0.0f64 || !finite(m) { return None }
+        u := self.over(m)
+        return Some(u.over(sqrt(u.dot(u))))
+    }
+}
+
+// Transform is an affine map, held as the columns of its 3x4 matrix:
+//
+//     | x_axis.x  y_axis.x  z_axis.x  origin.x |
+//     | x_axis.y  y_axis.y  z_axis.y  origin.y |
+//     | x_axis.z  y_axis.z  z_axis.z  origin.z |
+//
+// The axes are where the unit x, y and z directions go, and origin is
+// where the point (0, 0, 0) goes. A rotation, shear or change of basis is
+// written as a literal from its axes; this module has no trigonometry.
+struct Transform { x_axis: Vec3; y_axis: Vec3; z_axis: Vec3; origin: Vec3 }
+
+impl Transform {
+    // identity moves nothing.
+    func identity() -> Transform { return Transform.translation(vec3(0.0f64, 0.0f64, 0.0f64)) }
+
+    // translation moves points by offset, and directions not at all.
+    func translation(offset: Vec3) -> Transform {
+        return Transform {
+            x_axis: vec3(1.0f64, 0.0f64, 0.0f64),
+            y_axis: vec3(0.0f64, 1.0f64, 0.0f64),
+            z_axis: vec3(0.0f64, 0.0f64, 1.0f64),
+            origin: offset,
+        }
+    }
+
+    // scale multiplies x, y and z by the matching component of factors,
+    // about the point (0, 0, 0). A zero factor flattens that axis, and an
+    // odd number of negative ones mirrors, turning right-handed axes
+    // left-handed.
+    func scale(factors: Vec3) -> Transform {
+        return Transform {
+            x_axis: vec3(factors.x, 0.0f64, 0.0f64),
+            y_axis: vec3(0.0f64, factors.y, 0.0f64),
+            z_axis: vec3(0.0f64, 0.0f64, factors.z),
+            origin: vec3(0.0f64, 0.0f64, 0.0f64),
+        }
+    }
+
+    // compose is the matrix product self * inner: inner applies first,
+    // then self. To rounding,
+    //     outer.compose(inner).point(p) == outer.point(inner.point(p))
+    // and the order matters: translation(t).compose(scale(s)) scales and
+    // then moves by t, while scale(s).compose(translation(t)) moves and
+    // then scales, the offset included.
+    func compose(view self, inner: Transform) -> Transform {
+        return Transform {
+            x_axis: self.direction(inner.x_axis),
+            y_axis: self.direction(inner.y_axis),
+            z_axis: self.direction(inner.z_axis),
+            origin: self.point(inner.origin),
+        }
+    }
+
+    // point transforms a position: the axes apply, then the origin.
+    // Finite positions only: an infinite component meets the zeros of the
+    // matrix as infinity * 0, a NaN, even under the identity.
+    func point(view self, p: Vec3) -> Vec3 { return self.direction(p).add(self.origin) }
+
+    // direction transforms a direction: the axes apply, the origin does
+    // not. The result keeps its scaled length. A surface normal under a
+    // non-uniform scale is not a direction in this sense: it needs the
+    // inverse transpose, which this module does not compute.
+    func direction(view self, d: Vec3) -> Vec3 {
+        return self.x_axis.scale(d.x).add(self.y_axis.scale(d.y)).add(self.z_axis.scale(d.z))
+    }
+}

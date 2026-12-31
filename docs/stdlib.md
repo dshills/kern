@@ -232,6 +232,29 @@ Means and population variances require at least one observation. Sample
 variance requires two. Undefined results return `None`. Floating-point
 rounding can depend on merge order, and extreme values may overflow.
 
+## UUIDs (`std/uuid`)
+
+`uuid.parse` accepts exactly 36 bytes of hyphenated hex in either case.
+`Uuid.format` returns lowercase text. Use `from_slice` for 16 bytes in
+network order. All bit patterns are accepted. `version` reads the high
+nibble of byte six without validating the variant.
+
+## Scalar math and 3D geometry
+
+`std/math` provides f64 classification, rounding, min, max, clamp and
+linear interpolation. `lerp` preserves finite bounds for t in [0, 1].
+Extrapolation may overflow. `round` breaks ties away from zero.
+
+`std/geometry` uses right-handed column vectors. `Vec3.normalized`
+returns `None` for zero or nonfinite vectors. `outer.compose(inner)`
+applies the inner transform first. Use `point` for positions and
+`direction` to skip translation.
+
+In `std/spatial`, `box.intersect(ray, spatial.forward())` returns the
+interval of nonnegative parameters inside an axis-aligned box. Touching
+counts as a hit. Invalid inputs and misses return `None`. Supply a
+custom `Interval` to limit the search.
+
 ## Prelude (`std/core.kern`)
 
 Implicitly imported in every program.

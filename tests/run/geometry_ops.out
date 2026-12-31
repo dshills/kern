@@ -1,0 +1,53 @@
+add (5, -3, 9)
+subtract (-3, 7, -3)
+scale (-2, -4, -6)
+dot 12
+cross (27, 6, -13)
+cross swapped (-27, -6, 13)
+cross parallel (0, 0, 0)
+length 7
+normalized (0, 0.6, -0.8)
+cross perpendicular to a true
+cross perpendicular to b true
+x cross y is z true
+y cross z is x true
+z cross x is y true
+y cross x is -z true
+identity volume 1
+mirror one axis -1
+mirror two axes 1
+zero length 0
+zero unit none
+negative zero unit none
+infinite length Infinity
+infinite unit none
+nan length is nan true
+nan unit none
+big length true
+tiny length true
+least length true
+least unit (0, -1, 0)
+tiny unit true
+corner length Infinity
+corner unit true
+identity point (1, 2, 3)
+identity direction (1, 2, 3)
+translation point (11, 22, 33)
+translation direction (1, 2, 3)
+scale point (2, 6, 12)
+scale direction (2, 6, 12)
+turn point (-2, 1, 3)
+scale then translate (12, 26, 42)
+translate then scale (22, 66, 132)
+scale then translate, direction (2, 6, 12)
+translate then scale, direction (2, 6, 12)
+scale then turn (-6, 2, 12)
+turn then scale (-4, 3, 12)
+order matters true
+identity on the left true
+identity on the right true
+associative true
+difference of points is a direction true
+turn keeps handedness 1
+sweep 100 units 100 perpendicular 100 composed 100
+tolerance rejects false

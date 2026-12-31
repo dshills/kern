@@ -1,0 +1,217 @@
+//! phase: 6
+//! expect: output math_scalar
+// std/math: constants, predicates, abs, min, max, clamp, lerp and the four
+// rounding functions over signed zeros, NaN, infinities, subnormals, ties
+// and their neighbours, and both sides of 2^52, 2^53 and 2^63; then a sweep
+// that checks the rounding and lerp laws on generated values. Texts are
+// push_f64's, which round-trip and keep -0.
+module t
+import "std/math"
+import "std/str"
+
+func put(v: f64) {
+    s := str.String.new()
+    s.push_f64(v)
+    print_str(" ")
+    print_str(s.as_view())
+}
+
+func parsed(s: view[]u8) -> f64 {
+    match str.parse_f64(s) {
+        Some(v) => return v
+        None => trap()
+    }
+}
+
+// unary prints x, its class, abs, floor, ceil, trunc and round.
+func unary(x: f64) {
+    put(x)
+    print_str(" |")
+    if math.is_nan(x) { print_str(" nan") }
+    if math.is_inf(x) { print_str(" inf") }
+    if math.is_finite(x) { print_str(" finite") }
+    print_str(" |")
+    put(math.abs(x))
+    put(math.floor(x))
+    put(math.ceil(x))
+    put(math.trunc(x))
+    put(math.round(x))
+    println()
+}
+
+func both(x: f64) {
+    unary(x)
+    unary(-x)
+}
+
+// pair prints min and max in both argument orders.
+func pair(a: f64, b: f64) {
+    print_str("minmax")
+    put(a)
+    put(b)
+    print_str(" |")
+    put(math.min(a, b))
+    put(math.min(b, a))
+    put(math.max(a, b))
+    put(math.max(b, a))
+    println()
+}
+
+func clamped(x: f64, lo: f64, hi: f64) {
+    print_str("clamp")
+    put(x)
+    put(lo)
+    put(hi)
+    print_str(" |")
+    put(math.clamp(x, lo, hi))
+    println()
+}
+
+func mixed(a: f64, b: f64, t: f64) {
+    print_str("lerp")
+    put(a)
+    put(b)
+    put(t)
+    print_str(" |")
+    put(math.lerp(a, b, t))
+    println()
+}
+
+// count adds one to n when a law does not hold.
+func count(n: edit[u64], holds: bool) {
+    if !holds { n = n + 1u64 }
+}
+
+func sweep() {
+    seed := 12345u64
+    bad_round := 0u64
+    bad_lerp := 0u64
+    for i in 0u64..2000u64 {
+        seed = wrapping_add(wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+        whole := i64(seed >> 24u32)
+        n := f64(whole)
+        seed = wrapping_add(wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+        // n < 2^40 and q in 1..=4095 of 4096, so n + frac is exact
+        q := (seed >> 40u32) % 4095u64 + 1u64
+        frac := f64(q) / 4096.0f64
+        x := n + frac
+        up := n + 1.0f64
+        near := n
+        if q >= 2048u64 { near = up }
+        count(bad_round, math.floor(x) == n && math.trunc(x) == n)
+        count(bad_round, math.ceil(x) == up && math.round(x) == near)
+        count(bad_round, math.floor(-x) == -up && math.trunc(-x) == -n)
+        count(bad_round, math.ceil(-x) == -n && math.round(-x) == -near)
+
+        a := x / 1000.0f64
+        b := f64(seed >> 11u32) / 3.0f64
+        if i % 2u64 == 1u64 { a = -a }
+        if i % 3u64 == 1u64 { b = -b }
+        m := math.lerp(a, b, frac)
+        count(bad_lerp, m >= math.min(a, b) && m <= math.max(a, b))
+        count(bad_lerp, math.lerp(a, b, 0.0f64) == a && math.lerp(a, b, 1.0f64) == b)
+        count(bad_lerp, math.lerp(a, a, frac) == a)
+    }
+    print_str("sweep bad rounding ")
+    print_u64(bad_round)
+    print_str(" bad lerp ")
+    print_u64(bad_lerp)
+    println()
+}
+
+func main() -> i32 {
+    zero := 0.0f64
+    inf := 1.0f64 / zero
+    nan := zero / zero
+    biggest := parsed("1.7976931348623157e308")
+    smallest := parsed("5e-324")
+
+    print_str("constants")
+    put(math.pi)
+    put(math.e)
+    println()
+
+    both(0.0f64)
+    both(smallest)
+    both(parsed("2.2250738585072014e-308"))
+    both(0.25f64)
+    both(0.49999999999999994f64)
+    both(0.5f64)
+    both(0.5000000000000001f64)
+    both(0.9999999999999999f64)
+    both(1.0f64)
+    both(1.5f64)
+    both(2.4999999999999996f64)
+    both(2.5f64)
+    both(3.5f64)
+    both(2251799813685247.75f64)
+    both(4503599627370495.0f64)
+    both(4503599627370495.5f64)
+    both(4503599627370496.0f64)
+    both(4503599627370497.0f64)
+    both(9007199254740991.0f64)
+    both(9007199254740992.0f64)
+    both(9223372036854774784.0f64)
+    both(9223372036854775808.0f64)
+    both(parsed("1e300"))
+    both(biggest)
+    both(inf)
+    both(nan)
+
+    pair(1.0f64, 2.0f64)
+    pair(-1.0f64, -2.0f64)
+    pair(3.0f64, 3.0f64)
+    pair(0.0f64, -0.0f64)
+    pair(-0.0f64, -0.0f64)
+    pair(0.0f64, 0.0f64)
+    pair(-smallest, 0.0f64)
+    pair(-biggest, biggest)
+    pair(-inf, inf)
+    pair(inf, biggest)
+    pair(nan, 1.0f64)
+    pair(nan, -inf)
+    pair(nan, nan)
+
+    clamped(5.0f64, 0.0f64, 10.0f64)
+    clamped(-5.0f64, 0.0f64, 10.0f64)
+    clamped(15.0f64, 0.0f64, 10.0f64)
+    clamped(-0.0f64, 0.0f64, 1.0f64)
+    clamped(0.0f64, -1.0f64, -0.0f64)
+    clamped(5.0f64, 10.0f64, 0.0f64)
+    clamped(inf, -biggest, biggest)
+    clamped(-inf, -biggest, biggest)
+    clamped(biggest, -inf, inf)
+    clamped(nan, 0.0f64, 1.0f64)
+    clamped(0.5f64, nan, 1.0f64)
+    clamped(0.5f64, 0.0f64, nan)
+
+    mixed(10.0f64, 20.0f64, 0.25f64)
+    mixed(20.0f64, 10.0f64, 0.25f64)
+    mixed(-10.0f64, 10.0f64, 0.5f64)
+    mixed(10.0f64, 20.0f64, 1.5f64)
+    mixed(10.0f64, 20.0f64, -0.5f64)
+    mixed(0.1f64, 0.7f64, 1.0f64)
+    mixed(-0.0f64, 5.0f64, 0.0f64)
+    mixed(5.0f64, -0.0f64, 1.0f64)
+    mixed(-biggest, biggest, 0.5f64)
+    mixed(-biggest, biggest, 0.75f64)
+    mixed(biggest, biggest, 0.3f64)
+    mixed(1.0f64, biggest, 2.0f64)
+    mixed(biggest, 1.0f64, 2.0f64)
+    mixed(smallest, smallest, 0.5f64)
+    mixed(1.0f64, inf, 0.0f64)
+    mixed(1.0f64, inf, 0.5f64)
+    mixed(inf, 1.0f64, 0.5f64)
+    mixed(inf, 1.0f64, 1.0f64)
+    mixed(inf, inf, 0.5f64)
+    mixed(-inf, inf, 0.5f64)
+    mixed(1.0f64, 2.0f64, inf)
+    mixed(1.0f64, 2.0f64, -inf)
+    mixed(0.0f64, 1.0f64, inf)
+    mixed(nan, 1.0f64, 1.0f64)
+    mixed(1.0f64, nan, 0.0f64)
+    mixed(1.0f64, 1.0f64, nan)
+
+    sweep()
+    return 0i32
+}

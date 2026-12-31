@@ -1,0 +1,147 @@
+// std/math: safe, allocation-free scalar helpers on f64. Imported with
+// `import "std/math"`; every declaration is exported (spec/types.md §1).
+//
+// Nothing here traps, for any argument. The rules shared by every function:
+//
+//   - NaN propagates: a function returning f64 yields NaN when any argument
+//     is NaN. Which NaN (its sign and payload) is unspecified.
+//   - Signed zeros are kept apart: -0.0 orders below +0.0 in min, max and
+//     clamp, and the rounding functions keep the sign of their argument, so
+//     ceil(-0.5) is -0.0. `==` still treats the two zeros as equal.
+//   - At magnitude 2^52 and above every f64 is an integer, so the rounding
+//     functions return such values, and the infinities, unchanged. No result
+//     passes through an integer type that could not hold it.
+//
+// The correctly rounded square root is the prelude's sqrt. There are no
+// transcendental functions.
+module math
+
+// pi and e are the f64 values nearest the mathematical constants.
+const pi: f64 = 3.141592653589793f64
+const e: f64 = 2.718281828459045f64
+
+// integral_from is 2^52: every f64 of this magnitude or more is an integer.
+const integral_from: f64 = 4503599627370496.0f64
+
+// is_nan reports whether x is a NaN of either sign.
+func is_nan(x: f64) -> bool {
+    return x != x
+}
+
+// is_finite reports whether x is neither an infinity nor NaN.
+func is_finite(x: f64) -> bool {
+    // an infinity less itself is NaN, as is NaN less itself
+    return x - x == 0.0f64
+}
+
+// is_inf reports whether x is positive or negative infinity.
+func is_inf(x: f64) -> bool {
+    return !is_nan(x) && !is_finite(x)
+}
+
+// abs is the magnitude of x: abs(-0.0) is +0.0 and abs of either infinity is
+// positive infinity. It is exact for every x.
+func abs(x: f64) -> f64 {
+    // subtracting, not negating, takes both zeros to +0.0
+    if x <= 0.0f64 { return 0.0f64 - x }
+    return x
+}
+
+// negative_zero reports whether x is -0.0.
+func negative_zero(x: f64) -> bool {
+    return x == 0.0f64 && 1.0f64 / x < 0.0f64
+}
+
+// min is the lesser of a and b, NaN when either is NaN, and -0.0 for zeros of
+// opposite sign in either order.
+func min(a: f64, b: f64) -> f64 {
+    if is_nan(a) || a < b { return a }
+    if a == b && negative_zero(a) { return a }
+    return b
+}
+
+// max is the greater of a and b, NaN when either is NaN, and +0.0 for zeros
+// of opposite sign in either order.
+func max(a: f64, b: f64) -> f64 {
+    if is_nan(a) || a > b { return a }
+    if a == b && negative_zero(b) { return a }
+    return b
+}
+
+// clamp is x limited to lo..=hi, defined as min(max(x, lo), hi): NaN when any
+// argument is NaN, and hi when the bounds are reversed (lo > hi). Infinite
+// bounds leave that side open.
+func clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    return min(max(x, lo), hi)
+}
+
+// lerp interpolates linearly from a (t = 0) to b (t = 1); t outside 0..=1
+// extrapolates.
+//
+//   - The ends are exact: lerp(a, b, 0) is a and lerp(a, b, 1) is b, signed
+//     zeros and infinities included. When a == b the result is a for every
+//     other t.
+//   - For finite a and b and t in 0..=1 the result lies between a and b and
+//     never overflows, even when b - a would.
+//   - Extrapolation can overflow to an infinity.
+//   - NaN in any argument yields NaN. Away from the ends, infinite arguments
+//     follow IEEE arithmetic, so opposite infinities, or an infinite t with a
+//     zero endpoint, can also yield NaN.
+func lerp(a: f64, b: f64, t: f64) -> f64 {
+    if is_nan(a) || is_nan(b) || is_nan(t) { return a + b + t }
+    if t == 1.0f64 { return b }
+    if t == 0.0f64 || a == b { return a }
+    // across zero b - a can overflow, but the weighted terms cannot cancel
+    crosses := (a <= 0.0f64 && b >= 0.0f64) || (a >= 0.0f64 && b <= 0.0f64)
+    if crosses || is_inf(a) || is_inf(b) {
+        return (1.0f64 - t) * a + t * b
+    }
+    // Beyond b, measure from b so the step from a cannot overflow
+    // before it cancels against a (for example, max to 1 at t = 2).
+    if t > 1.0f64 { return b + (t - 1.0f64) * (b - a) }
+    x := a + t * (b - a)
+    // rounding may step past b by an ulp: hold the result on t's side of it
+    if b < a { return max(x, b) }
+    return min(x, b)
+}
+
+// trunc is x rounded toward zero to an integer. Results of zero keep x's
+// sign: trunc(-0.5) is -0.0.
+func trunc(x: f64) -> f64 {
+    // false for NaN too, so the conversion below is always in range
+    if !(abs(x) < integral_from) { return x }
+    t := f64(i64(x))
+    // the integer lost the sign of a zero; x is finite, so x * 0.0 has it
+    if t == 0.0f64 { return x * 0.0f64 }
+    return t
+}
+
+// floor is the greatest integer not above x. floor(-0.0) is -0.0, and
+// floor(-0.5) is -1.0.
+func floor(x: f64) -> f64 {
+    t := trunc(x)
+    if t > x { return t - 1.0f64 }
+    return t
+}
+
+// ceil is the least integer not below x. Arguments above -1.0 and up to -0.0
+// yield -0.0.
+func ceil(x: f64) -> f64 {
+    t := trunc(x)
+    if t < x { return t + 1.0f64 }
+    return t
+}
+
+// round is the integer nearest x, ties away from zero: round(2.5) is 3.0 and
+// round(-2.5) is -3.0. Arguments from above -0.5 up to -0.0 yield -0.0. The
+// tie is judged on the exact fraction, so the f64 just below 0.5 rounds to
+// 0.0, where floor(x + 0.5) would give 1.0.
+func round(x: f64) -> f64 {
+    t := trunc(x)
+    // exact below 2^52; zero or NaN for the values trunc returned unchanged
+    if abs(x - t) >= 0.5f64 {
+        if x < 0.0f64 { return t - 1.0f64 }
+        return t + 1.0f64
+    }
+    return t
+}

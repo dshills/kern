@@ -1,0 +1,136 @@
+// std/spatial: axis-aligned boxes in three dimensions, and where a ray
+// passes through one. Imported with `import "std/spatial"`; every
+// declaration is exported (spec/types.md §1).
+//
+// Everything here is safe Copy arithmetic on geometry.Vec3: nothing
+// allocates, nothing traps, and nothing needs a host.
+//
+// Boxes and intervals are closed: a face, edge or corner belongs to its
+// box, so a ray that only touches one hits it. Comparisons are exact, with
+// no tolerance: when the true ray grazes an edge, rounding may decide
+// either way. A caller that must not miss such a ray grows the box first.
+module spatial
+import "std/geometry"
+
+const infinity: f64 = 1.0f64 / 0.0f64
+
+// finite3 reports whether no component is an infinity or a NaN.
+func finite3(a: geometry.Vec3) -> bool {
+    return geometry.finite(a.x) && geometry.finite(a.y) && geometry.finite(a.z)
+}
+
+// Interval is the ray parameters from start to end, both included. Either
+// end may be infinite, for a ray without a limit on that side.
+struct Interval { start: f64; end: f64 }
+
+// forward is every parameter from 0 up: the ray from its origin onwards.
+func forward() -> Interval { return Interval { start: 0.0f64, end: infinity } }
+
+impl Interval {
+    // valid reports whether the interval holds a finite parameter. start
+    // may equal end; a reversed interval, a NaN, and one lying wholly at
+    // an infinity are not valid.
+    func valid(view self) -> bool {
+        return self.start <= self.end && self.start < infinity && self.end > -infinity
+    }
+}
+
+// Ray is the points origin + t * direction. The direction needs no
+// particular length: t counts in multiples of it, so t is a distance only
+// when the direction is a unit vector.
+struct Ray { origin: geometry.Vec3; direction: geometry.Vec3 }
+
+impl Ray {
+    // valid reports whether every component is finite and the direction is
+    // not zero. Single zero components are fine: the ray is then parallel
+    // to that axis's faces.
+    func valid(view self) -> bool {
+        d := self.direction
+        return finite3(self.origin) && finite3(d) && (d.x != 0.0f64 || d.y != 0.0f64 || d.z != 0.0f64)
+    }
+
+    // at is the point at parameter t. It is rounded, so the point where a
+    // ray enters a box may lie just outside it.
+    func at(view self, t: f64) -> geometry.Vec3 { return self.origin.add(self.direction.scale(t)) }
+}
+
+// Aabb is the axis-aligned box between two opposite corners. The fields
+// can hold any numbers, so every query tests valid() itself, and an
+// invalid box contains nothing and is hit by nothing.
+struct Aabb { min: geometry.Vec3; max: geometry.Vec3 }
+
+impl Aabb {
+    // valid reports whether every component is finite and min <= max on
+    // each axis. Equality is allowed: a box may be flat, a segment or a
+    // point. Swapped corners are not put in order.
+    func valid(view self) -> bool {
+        return finite3(self.min) && finite3(self.max) && self.min.x <= self.max.x && self.min.y <= self.max.y && self.min.z <= self.max.z
+    }
+
+    // contains reports whether p is inside the box or on its surface.
+    func contains(view self, p: geometry.Vec3) -> bool {
+        return self.valid() && within(p.x, self.min.x, self.max.x) && within(p.y, self.min.y, self.max.y) && within(p.z, self.min.z, self.max.z)
+    }
+
+    // intersect is the part of limits for which the ray is in the box, or
+    // None when there is none. forward() asks about the ray from its
+    // origin onwards.
+    //
+    //   - start is where the ray enters, or limits.start when it is already
+    //     inside by then; end is where it leaves, or limits.end.
+    //   - From an origin on a face, a ray that leaves the box still touches
+    //     it at 0 and gives 0 to 0.
+    //   - A ray parallel to a pair of faces hits only when its origin is
+    //     between them or on one: a ray running along a face hits.
+    //   - A touch on an edge or corner gives start == end.
+    //   - A negative start in limits looks behind the origin.
+    //   - An invalid box, ray or limits gives None.
+    //   - A crossing whose parameter is past the f64 range counts as at
+    //     infinity: entering there is a miss, and leaving there gives an
+    //     infinite end when limits allow one.
+    func intersect(view self, ray: Ray, limits: Interval) -> Option[Interval] {
+        if !self.valid() || !ray.valid() || !limits.valid() { return None }
+        x := clip_axis(limits, self.min.x, self.max.x, ray.origin.x, ray.direction.x)
+        y := clip_axis(x, self.min.y, self.max.y, ray.origin.y, ray.direction.y)
+        z := clip_axis(y, self.min.z, self.max.z, ray.origin.z, ray.direction.z)
+        if z.valid() { return Some(z) }
+        return None
+    }
+}
+
+// within reports low <= x <= high; a NaN is within nothing.
+func within(x: f64, low: f64, high: f64) -> bool { return low <= x && x <= high }
+
+// clip_axis is the part of t for which origin + t * direction is between
+// low and high on one axis; an interval that is not valid() when there is
+// none, which stays so through further clips. The numbers are finite.
+func clip_axis(t: Interval, low: f64, high: f64, origin: f64, direction: f64) -> Interval {
+    // dividing by zero would give 0 / 0, a NaN, for an origin on a face
+    if direction == 0.0f64 {
+        if within(origin, low, high) { return t }
+        return Interval { start: infinity, end: -infinity }
+    }
+    var near: f64 = crossing(low, origin, direction)
+    var far: f64 = crossing(high, origin, direction)
+    if direction < 0.0f64 {
+        swapped := near
+        near = far
+        far = swapped
+    }
+    var start: f64 = t.start
+    var end: f64 = t.end
+    if near > start { start = near }
+    if far < end { end = far }
+    return Interval { start: start, end: end }
+}
+
+// crossing is the t at which origin + t * direction == plane, for finite
+// numbers and a direction other than zero. It is never a NaN.
+func crossing(plane: f64, origin: f64, direction: f64) -> f64 {
+    distance := plane - origin
+    // adding 0 turns a -0 into 0
+    if geometry.finite(distance) { return distance / direction + 0.0f64 }
+    // the subtraction overflowed, but the quotient may be in range; numbers
+    // this large halve exactly
+    return (plane * 0.5f64 - origin * 0.5f64) / direction * 2.0f64
+}
