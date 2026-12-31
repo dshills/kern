@@ -188,6 +188,7 @@ case " $* " in
         ;;
     *" -E "*)
         if test -f no-preprocess; then exit 1; fi
+        case " $* " in *"/test_runner.c "*) if test -f no-runner-probe; then exit 1; fi ;; esac
         if test -f next-header; then
             "$REAL_CLANG" "$@" || exit 1
             mv next-header private/runtime/hosted/src/marker.h
@@ -351,6 +352,14 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 	}
 	const pass = "PASS app.test_ok\n"
 	build(pass, 1, "--tests")
+	build(pass, 0, "--tests")
+	// A failed second preprocessor must pass the original runner to
+	// Clang, while the independently validated runtime stays cached.
+	write("no-runner-probe", "")
+	build(pass, 1, "--tests")
+	if err := os.Remove(filepath.Join(dir, "no-runner-probe")); err != nil {
+		t.Fatal(err)
+	}
 	build(pass, 0, "--tests")
 	write("private/selfhost/test_runner.c", helper+"\nint changed_runner = 1;\n")
 	build(pass, 1, "--tests")

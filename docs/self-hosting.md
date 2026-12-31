@@ -196,6 +196,10 @@ For all but small native programs, `kern build` automatically compiles
 several LLVM units at once. This uses more memory and can change inlining.
 Set `KERN_CODEGEN_JOBS=4` to cap LLVM jobs at four, or use
 `KERN_CODEGEN_JOBS=1` without `--cache` for a whole-program build.
+Saving IR with `--emit-llvm=FILE` also selects one module in both the
+self-hosted compiler and the Go seed. This can change generated code
+and runtime performance. Benchmark the ordinary build without that flag
+and use its executable for disassembly or profiling.
 See [parallel native builds](../selfhost/PLAN.md#parallel-native-builds)
 for the limits and exceptions.
 

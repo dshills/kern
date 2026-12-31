@@ -809,3 +809,37 @@ JIT, inline, series, debug backend, ownership, guided and inventory tests
 passed after review. The earlier M1 suite passed before these corrections.
 The independent 332-program comparison included 74 aborts and found 20
 allocation-counter differences, also variable between native runs.
+
+### Test builds and runtime recheck · 2026-12-31
+
+Preprocess the independent test runner or profiler alongside the runtime
+and Clang job probe. Keep each input's own header validation, cache key,
+fallback and link order. Added a test for failure of only the runner probe.
+Cache, runtime, object reuse and profile selections passed on Linux and Mac.
+
+Twelve alternating pairs after two warmups, debug `build --tests`, warm
+runtime cache, no project cache. Executed every result and compared sorted
+PASS lines (4, 12 and 7 respectively). Median wall time in ms.
+
+| Suite | Linux before / after | M4 Pro before / after |
+| --- | ---: | ---: |
+| examples/testing | 53.52 / 43.12 | 160.29 / 118.11 |
+| tools/krg | 252.98 / 243.84 | 255.87 / 251.27 |
+| examples/kload | 109.86 / 101.07 | 203.88 / 159.89 |
+
+Linux won 36/36, Mac 33/36. This affects full test builds. A warm dev
+session already holds the support objects. M1 Pro retested the final
+runner at 25de1b8 with Apple Clang 21. All 11 JIT and 10 formatter tests
+passed. JIT won 45/45 pairs with workers. Medians were 34.24/32.25 ms for
+krg break/repair and 9.09/5.44 ms for four-test edits/reruns.
+
+Linux x86-64, Clang 18 (lock specifies 23), self-hosted 61f39b2 compiler.
+The harness checked all 13 workloads in both runs. Geometric means below
+use the printed release throughput of each primary implementation, excluding
+alternate SIMD and intentional failure rows. Nine interleaved rounds gave
+1.409× C, 1.690× Go and 1.489× Blood. Rattle was missing from PATH. Seven
+fresh rounds with its built compiler and library paths gave 1.413× C and
+0.967× Rattle. Every workload's checksums agreed. The aggregate hides
+packet parsing at 0.65× Blood, arena AST at 0.77× Rattle and the three
+concurrency rows at 0.76–0.88× Rattle. The lock-free queue took 940 and
+941 ms to compile in debug, despite LLVM emission taking only 5 ms.

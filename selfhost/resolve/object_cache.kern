@@ -509,13 +509,27 @@ func runtime_objects(cfg: view[Driver], release: bool, units: usize, input: view
     dir := io.join(root.as_view(), "kern-runtime-v1")
     job := str.String.new()
     first := Vec[u8].new()
+    second := Vec[u8].new()
     if root.len() != 0usize {
         // The probe describes the compiler job, while preprocessing reads
         // the runtime and its headers. Neither needs the other's result.
         src := cfg.support_source(0usize)
         with scope := thread.scope() {
             worker := scope.spawn(preprocess, cfg, release, src.as_view())
-            job = object_job(cfg, release, root.as_view(), dir.as_view(), "cpp-output")
+            // Test and profiling builds have one more independent C input.
+            if cfg.support_count() == 2usize {
+                extra := cfg.support_source(1usize)
+                with helpers := thread.scope() {
+                    other := helpers.spawn(preprocess, cfg, release, extra.as_view())
+                    job = object_job(cfg, release, root.as_view(), dir.as_view(), "cpp-output")
+                    match move other {
+                        Ok(handle) => { second = handle.get() }
+                        Err(e) => { second = preprocess(cfg, release, extra.as_view()) }
+                    }
+                }
+            } else {
+                job = object_job(cfg, release, root.as_view(), dir.as_view(), "cpp-output")
+            }
             match move worker {
                 Ok(handle) => { first = handle.get() }
                 Err(e) => { first = preprocess(cfg, release, src.as_view()) }
@@ -541,7 +555,7 @@ func runtime_objects(cfg: view[Driver], release: bool, units: usize, input: view
     for i in 0usize..cfg.support_count() {
         src := cfg.support_source(i)
         source := take(first)
-        if i != 0usize { source = preprocess(cfg, release, src.as_view()) }
+        if i == 1usize { source = take(second) }
         if source.len() == 0usize {
             paths.push(str.String.from(src.as_view()))
             continue
