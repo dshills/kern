@@ -53,6 +53,12 @@ What counts as "the same length":
 - a guard `len(a) == len(b)` makes the two lengths one, and `len(xs) ==
   K` gives `K - 1 < len(xs)`.
 
+A length comparison can also justify an index in one direction. After
+`if len(b) < len(a) { return }`, a loop with `i < len(a)` can read
+`b[i]`. The same test does not justify `b[i + 1usize]`. The bootstrap
+compiler looks through one intermediate length for nonnegative index
+offsets, skipping this extra search above 64 active strict bounds.
+
 **A constant bound** (`constant`). A literal index into an array whose
 type gives its length, or an index bounded by a constant below that
 length:

@@ -1136,3 +1136,66 @@ func TestProveParenFixtures(t *testing.T) {
 		}
 	}
 }
+
+func TestProveOrderedLengths(t *testing.T) {
+	src := `module t
+func guarded(a: view[]u8, b: view[]u8) -> u64 {
+    if len(b) < len(a) { return 0u64 }
+    s := 0u64
+    i := 0usize
+    while i < len(a) {
+        s = wrapping_add(s, u64(b[i]))
+        i = i + 1usize
+    }
+    return s
+}
+func ordered(a: view[]u8, b: view[]u8, i: usize) -> u8 {
+    if len(a) <= len(b) && i < len(a) { return b[i] + b[i + 1usize] }
+    return 0u8
+}
+func reverse(a: view[]u8, b: view[]u8, i: usize) -> u8 {
+    if len(a) < len(b) { return 0u8 }
+    if i < len(a) { return b[i] }
+    return 0u8
+}
+func join(a: view[]u8, b: view[]u8, i: usize, flag: bool) -> u8 {
+    if flag {
+        if len(b) < len(a) { return 0u8 }
+    }
+    if i < len(a) { return b[i] }
+    return 0u8
+}
+func weak(a: view[]u8, b: view[]u8, i: usize) -> u8 {
+    if len(a) <= len(b) && i <= len(a) { return b[i] }
+    return 0u8
+}
+func short(a: view[]u8, b: view[]u8, i: usize) -> u8 {
+    if len(a) - 1usize <= len(b) && i < len(a) { return b[i] }
+    return 0u8
+}
+func last(a: view[]u8, b: view[]u8) -> u8 {
+    if len(a) <= len(b) && len(b) <= len(a) && len(a) > 0usize { return a[len(a) - 1usize] }
+    return 0u8
+}
+func changed(a: view[]u8, b: view[]u8, start: usize) -> u8 {
+    i := start
+    if len(a) > len(b) { return 0u8 }
+    if i < len(a) {
+        i = len(b)
+        return b[i]
+    }
+    return 0u8
+}
+func main() -> i32 { return 0i32 }
+`
+	mod := proveWith(t, src)
+	for name, want := range map[string]string{
+		"guarded": "dominated_by_check", "ordered": "dominated_by_check runtime",
+		"reverse": "runtime", "join": "runtime", "changed": "runtime",
+		"weak": "runtime", "short": "runtime", "last": "runtime",
+	} {
+		if got := checkLabels(mod, "t."+name); got != want {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+}

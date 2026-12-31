@@ -1317,3 +1317,24 @@ produced distinct debug and release assembly for tests/run/bitset_ops.kern
 on Linux x86-64 and macOS arm64. Both cmd/kern and compiler/backend/native
 test suites passed on both hosts. This improves profiling accuracy.
 Single-module assembly can still differ from a partitioned executable.
+
+### Ordered slice lengths in bootstrap analysis
+
+After a short-destination return, an index below the source length also
+fits the destination. The self-hosted compiler already proved this.
+Go's show-bounds-checks suggested an unnecessary second guard. Compose
+two facts about the same length value only at final marking, with a
+bounded search and no new dataflow state. Reversed, bypassed and
+one-short guards, changed indices and out-of-range offsets remain checked.
+
+A 1,024-round dot product of shrinking byte slices changed the second
+read from runtime-checked to proven. Checksum 1081709352704 throughout.
+The initial 24 alternating pairs won only 9 on M4 Pro and 13 on Linux.
+LLVM already removed the extra check. Linux executable disassembly matched
+exactly, including after restricting the rule to nonnegative offsets.
+No measured runtime win. Release ksearch over selfhost and std matched
+all 409,767 output bytes before and after on both hosts.
+
+Linux and M4 Pro passed the optimizer, analysis and CLI packages and
+the native/interpreter differential tests for random programs, non-strict
+boundaries and ordered lengths in debug and release.

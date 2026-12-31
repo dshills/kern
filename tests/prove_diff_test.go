@@ -516,3 +516,42 @@ func TestNonStrictBoundaries(t *testing.T) {
 		})
 	}
 }
+
+// Length ordering is directional. A one-short destination must still
+// trap if the caller weakens the guard by one or indexes past the end.
+func TestOrderedLengthBoundaries(t *testing.T) {
+	if !native.Available() {
+		t.Skip("clang not available")
+	}
+	for _, tc := range []struct{ name, guard, index string }{
+		{"ordered", "len(b) < len(a)", "i"},
+		{"reversed", "len(a) < len(b)", "i"},
+		{"short", "len(a) - 1usize > len(b)", "i"},
+		{"offset", "len(b) < len(a)", "i + 1usize"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			diffProgram(t, fmt.Sprintf(`module d
+func read(a: view[]u64, b: view[]u64) -> u64 {
+    if %s { return 0u64 }
+    i := 0usize
+    sum := 0u64
+    while i < len(a) {
+        sum = sum + b[%s]
+        i = i + 1usize
+    }
+    return sum
+}
+func main() -> i32 {
+    a := [1u64, 2u64]
+    b := [3u64, 4u64, 5u64]
+    print_u64(read(a[:], b[:]))
+    print_u64(read(a[:], b[:2usize]))
+    print_u64(read(a[:], b[:1usize]))
+    print_u64(read(a[:0usize], b[:0usize]))
+    return 0i32
+}
+`, tc.guard, tc.index))
+		})
+	}
+}

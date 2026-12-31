@@ -42,7 +42,9 @@ import (
 // lengths makes them one. A comparison establishes its strict bound on
 // the strict edge, and `x <= y` the bound `x - 1 < y` for any offset of x
 // (specs/prove-nonstrict G1: a fact's offset may be negative, and facts
-// are read in the integers). A slice's high bound is in range when it is
+// are read in the integers). For a nonnegative index offset we also
+// compose index < len(a) and len(a) <= len(b) at the check site.
+// A slice's high bound is in range when it is
 // the length, a literal within an array's length, the literal 0, or a
 // value plus an offset ho >= 0 with a fact giving value + (ho - 1) <
 // length; never when ho < 0, which keeps the fourth agent suite's
@@ -619,6 +621,30 @@ func (s *facts) bound(base *ir.Value, ln *ir.Value) (int64, bool) {
 	return best, found
 }
 
+// orderedLength composes base + off < mid and mid <= ln. A bound of
+// mid - 1 < ln encodes the second relation in mathematical integers,
+// including when mid is zero. Match the same length value on both edges.
+// Only query the final state, never add derived facts to the solver.
+func (p *prover) orderedLength(s *facts, base *ir.Value, off int64, ln *ir.Value) bool {
+	// Bound the cost of failed searches in long straight-line functions.
+	if off < 0 || s.lt.size() < 2 || s.lt.size() > 64 {
+		return false
+	}
+	found := false
+	s.lt.each(func(k ltKey, limit int64) {
+		if found || k.ln != ln || limit < -1 {
+			return
+		}
+		if _, ok := p.defOf(k.base).(*ir.Len); !ok {
+			return
+		}
+		if n, ok := s.getLt(ltKey{base, k.base}); ok && n >= off {
+			found = true
+		}
+	})
+	return found
+}
+
 // ---- the meet ----
 
 // meet is the intersection of two states: what both know, with the
@@ -944,7 +970,7 @@ func (p *prover) indexCheck(s *facts, i *ir.CheckBounds, mark bool) {
 			}
 		}
 		if i.Prov.Label != "proven" {
-			if k, ok := s.bound(base, ln); ok && k >= off {
+			if k, ok := s.bound(base, ln); (ok && k >= off) || p.orderedLength(s, base, off, ln) {
 				i.Prov = ir.Provenance{Label: "proven", ProvenBy: "dominated_by_check"}
 			}
 		}
