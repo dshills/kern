@@ -242,10 +242,10 @@ macOS spends about 60 ms on the first launch of each new executable. In a
 self-hosted debug session, a helper can link the compiled objects in memory
 instead. This works for `run` requests and for [tests](#in-memory-tests). In our
 [paired runs](reports/dev.md#in-memory-runs-on-macos) an edit reached its
-output 70 to 95 ms sooner. Plain reruns are faster with the native engine.
+output 70 to 85 ms sooner. Plain reruns take about as long as native ones.
 
-The helper needs macOS on arm64 and LLVM's development libraries. We
-tested Homebrew LLVM 23. From the Kern checkout, run
+The helper needs macOS on arm64 and a C++ compiler such as Apple Clang.
+From the Kern checkout, run
 
 ```sh
 tools/kern-jit-runner/build.sh "$PWD/dist/bootstrap/kern-jit-runner"
@@ -277,10 +277,13 @@ Expect these differences from a native executable.
 - Crash reports and debuggers name the process `kern-jit-runner`. LLDB
   has no symbols for the program. Use `kern debug` or a native run.
 - `total` in a `KERN_ALLOC_REPORT` can differ slightly. It counts each
-  reallocation that moved, and LLVM has already used the heap.
+  reallocation that moved, which also varies between native runs.
 - Release sessions, C companions and other hosts are unsupported.
 - The helper rejects objects that need a loader, for example C constructors
-  or Objective-C metadata. Kern's own objects have none.
+  or Objective-C metadata. It also rejects any section or relocation kind
+  it does not know. It supports up to 2 GiB of mapped image layout and
+  16 KiB alignment. Branches must fit the ARM64 instruction range.
+  Use native execution for programs outside these limits.
 
 ### In-memory tests
 
@@ -291,8 +294,8 @@ in watch mode, without `--stdio`.
 ../../dist/bootstrap/kern dev --engine=jit --affected
 ```
 
-In [prototype measurements](reports/dev.md#in-memory-tests-on-macos) an edit to
-krg reached its test results in 29 ms instead of 99. Test records have
+In our [measurements](reports/dev.md#in-memory-tests-on-macos) an edit to
+krg reached its test results in 31 ms instead of 107. Test records have
 `engine` set to `jit`. Verdicts, trap locations, backtraces and captured
 output match the native engine. Application requests in the same session
 still choose their own engine.
@@ -305,12 +308,9 @@ does not leave a running test behind. If any helper
 process fails to load the program, the request reports a diagnostic and no
 test results, even if other tests finished. Kern does not repeat them.
 
-Prefer the native engine in these cases.
-
-- **Repeated runs without an edit.** macOS already knows the executable.
-- **Property suites with many trials.** Trials run one after another, and
-  each links the program. With 100 trials of a tiny program in total, an
-  edit took 677 ms instead of 452.
+Repeated runs without an edit are usually faster too, since a native test
+launches its executable twice. Property suites take about as long with
+either engine.
 
 `--fuzz`, `--clock-ns`, `--once`, `--opt=release` and `det_sched` tests are
 rejected with `--engine=jit`. `kern test` does not accept it.

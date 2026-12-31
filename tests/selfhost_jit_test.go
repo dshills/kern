@@ -651,6 +651,24 @@ func TestSelfhostJITRunner(t *testing.T) {
 		_ = cmd.Run()
 		return out.String(), errs.String(), cmd.ProcessState.ExitCode()
 	}
+	t.Run("large zero fill", func(t *testing.T) {
+		path, _ := stage(t, `static _Thread_local unsigned char data[70000000];
+int main(void) {
+    if (data[69999999]) return 1;
+    data[69999999] = 7;
+    return data[69999999];
+}`)
+		if out, errs, status := start(path); out != "" || errs != "" || status != 7 {
+			t.Fatalf("large TLS: %q %q %d", out, errs, status)
+		}
+	})
+	t.Run("multiple undefined", func(t *testing.T) {
+		path, _ := stage(t, `int missing_left(void); int missing_right(void);
+int main(void) { return missing_left() + missing_right(); }`)
+		if _, errs, status := start(path); status != 125 || !strings.Contains(errs, "_missing_left") || !strings.Contains(errs, "_missing_right") {
+			t.Fatalf("expected both undefined names: %q %d", errs, status)
+		}
+	})
 	t.Run("common", func(t *testing.T) {
 		// Force a tentative definition even on toolchains defaulting to -fno-common.
 		path, _ := stage(t, `__attribute__((common, aligned(64))) int items[1024];`,
@@ -662,6 +680,79 @@ int main(void) {
 }`)
 		if out, errs, status := start(path); out != "" || errs != "" || status != 17 {
 			t.Fatalf("common storage: %q %q %d", out, errs, status)
+		}
+	})
+	// Every relocation and instruction form the runner patches, against ld.
+	t.Run("relocations", func(t *testing.T) {
+		const first = `#include <arm_neon.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+extern int far_data; extern __thread long far_local; int far_call(int); extern int (*const far_table[])(int);
+int missing(void) __attribute__((weak_import));
+int8_t a8 = 1; int16_t a16 = 2; int32_t a32 = 3; int64_t a64 = 4; __int128 a128 = 5; float f = 1.5f; double d = 2.5;
+uint8x16_t q = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+char pad[5]; int8_t b8[7] = {1, 2, 3, 4, 5, 6, 7}; const char *tail = &"long tail"[5];
+static const char *const names[] = {"zero", "one", "two"};
+static __thread double fraction = 1.25; static __thread int many[100];
+// Differences between labels in other sections, as 4 and 8 bytes.
+__asm__(".section __TEXT,__const\n.p2align 3\n.globl _apart\n_apart: .quad _far_data - _a32\n.long _a64 - _apart\n.long 0\n");
+extern const int64_t apart[2];
+// An addend that does not fit in the instruction.
+__asm__(".text\n.p2align 2\n.globl _third\n_third: adrp x0, _row@PAGE+8\nadd x0, x0, _row@PAGEOFF+8\nldr w0, [x0]\nret\n"
+        ".section __TEXT,__const\n.p2align 2\n_row: .long 31, 32, 33, 34\n");
+int third(void);
+static int compare(const void *x, const void *y) { return *(const int *)x - *(const int *)y; }
+static int pick(int n) {
+    switch (n) { case 0: return 7; case 1: return 11; case 2: return far_call(n); case 3: return far_data; case 4: return (int)far_local; case 5: puts("5"); return 2; }
+    return -1;
+}
+int main(void) {
+    q = vaddq_u8(q, q); a8++; a16++; a32++; a64++; a128 += a64; f *= 2; d *= f; b8[3] += a8; many[99] = 8;
+    printf("%d %d %d %lld %lld %g %g %d %d\n", a8, a16, a32, a64, (long long)a128, f, d, b8[3], vgetq_lane_u8(q, 15));
+    printf("%s %s %d %g %d\n", tail, names[a8], pad[4], fraction, many[99]);
+    for (int i = -1; i < 7; i++) printf("%d ", pick(i));
+    int v[] = {3, 1, 2}; qsort(v, 3, sizeof *v, compare);
+    double (*wave)(double) = cos;
+    printf("\n%d%d%d %d %d %.3f %d\n", v[0], v[1], v[2], far_table[1](5), missing == 0, wave(0.5), third());
+    printf("%d %d\n", apart[0] == (char *)&far_data - (char *)&a32, (int32_t)apart[1] == (int32_t)((char *)&a64 - (char *)apart));
+    fprintf(stderr, "done %.3f\n", sin(1.0));
+    return 3;
+}
+`
+		const second = `int far_data = 13; __thread long far_local = 77;
+static int inc(int x) { return x + 1; }
+static int twice(int x) { return x * 2 + far_data; }
+int (*const far_table[])(int) = {inc, twice};
+int far_call(int n) { static int seen; seen += n; return far_table[0](n) + seen; }
+`
+		for _, level := range []string{"-O0", "-O2"} {
+			path, objects := stage(t, first, second)
+			dir := filepath.Dir(path)
+			bundle := []byte("KERNJIT1\n")
+			for i, o := range objects {
+				if out, err := exec.Command("clang", "-target", "arm64-apple-macosx", level, "-c", "-o", o, filepath.Join(dir, fmt.Sprintf("u%d.c", i))).CombinedOutput(); err != nil {
+					t.Fatalf("clang: %v %s", err, out)
+				}
+				data, err := os.ReadFile(o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundle = append(binary.LittleEndian.AppendUint64(bundle, uint64(len(data))), data...)
+			}
+			if err := os.WriteFile(path+".objects", bundle, 0600); err != nil {
+				t.Fatal(err)
+			}
+			native := filepath.Join(dir, "native")
+			if out, err := exec.Command("clang", append(objects, "-Wl,-undefined,dynamic_lookup", "-o", native)...).CombinedOutput(); err != nil {
+				t.Fatalf("clang: %v %s", err, out)
+			}
+			out, errs, status := start(path)
+			wantOut, wantErrs, wantStatus := start(native)
+			if out != wantOut || errs != wantErrs || status != wantStatus || status != 3 {
+				t.Errorf("%s: got %q %q %d, want %q %q %d", level, out, errs, status, wantOut, wantErrs, wantStatus)
+			}
 		}
 	})
 	t.Run("storage", func(t *testing.T) {
@@ -710,8 +801,10 @@ int main(int argc, char **argv) {
 		"undefined":   {"_nowhere", []string{"void nowhere(void);\nint main(void) { nowhere(); return 0; }\n"}},
 		"no-main":     {"_main", []string{"int other(void) { return 0; }\n"}},
 		"section":     {"no section for section$start$__TEXT$__none", []string{"extern char lo __asm(\"section$start$__TEXT$__none\");\nint main(void) { return lo; }\n"}},
-		// LLVM's own names must stay invisible to a program.
-		"private": {"_LLVMContextCreate", []string{"void LLVMContextCreate(void);\nint main(void) { LLVMContextCreate(); return 0; }\n"}},
+		// The runner's own names must stay invisible to a program.
+		"private":  {"_kern_jit_tls_init", []string{"void kern_jit_tls_init(void);\nint main(void) { kern_jit_tls_init(); return 0; }\n"}},
+		"absolute": {"unsupported absolute symbol", []string{"__asm__(\".globl _fixed\\n.set _fixed, 5\");\nint main(void) { return 0; }\n"}},
+		"unwind":   {"ignored section", []string{"__asm__(\".section __DWARF,__debug_x\\n_note: .quad 1\\n.data\\n.p2align 3\\n.quad _note\");\nint main(void) { return 0; }\n"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path, _ := stage(t, c.sources...)
@@ -818,9 +911,15 @@ int main(void) { write(1, "running", 7); sleep(5); write(1, "late", 4); return 1
 		if err := os.Remove(path + ".entered"); err != nil {
 			t.Fatal(err)
 		}
+		patch := func(b []byte, at int, value byte) []byte {
+			b = append([]byte{}, b...)
+			b[at] = value
+			return b
+		}
 		for name, data := range map[string][]byte{
 			"empty": {}, "header": good[:5], "none": good[:9], "size": good[:12], "short": good[:len(good)-1],
 			"foreign": append(append([]byte{}, good[:17]...), make([]byte, len(good)-17)...),
+			"command": patch(good, 17+36, 0xff), "commands": patch(good, 17+16, 0xff), "symbols": patch(good, len(good)-1, 'x'),
 		} {
 			if err := os.WriteFile(path+".objects", data, 0600); err != nil {
 				t.Fatal(err)

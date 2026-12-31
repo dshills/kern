@@ -219,22 +219,33 @@ used Homebrew Clang and Xcode's linker.
 
 | Program | Edit, workers | Edit, default | Rerun, workers |
 | --- | ---: | ---: | ---: |
-| Three lines | 84.41 → 14.55 | 127.27 → 47.33 | 5.40 → 10.03 |
-| [klisp](../../examples/klisp/) | 126.17 → 51.77 | 167.68 → 83.34 | 33.03 → 32.85 |
-| [kawk](../../examples/kawk/) | 142.94 → 66.20 | 183.51 → 98.08 | 5.79 → 20.70 |
-| [krg](../../tools/krg/) | 126.56 → 43.68 | 172.27 → 76.99 | 5.58 → 10.39 |
+| Three lines | 82.25 → 9.49 | 147.78 → 55.19 | 5.36 → 4.75 |
+| [klisp](../../examples/klisp/) | 118.59 → 48.64 | 196.87 → 110.81 | 30.73 → 30.25 |
+| [kawk](../../examples/kawk/) | 116.83 → 35.28 | 223.25 → 106.82 | 5.90 → 5.72 |
+| [krg](../../tools/krg/) | 102.29 → 20.65 | 199.30 → 92.87 | 5.72 → 5.31 |
 
 All 64 worker edits and all 48 default edits finished sooner in memory.
-Reruns of kawk and krg were always slower, because the native session
-relaunches a file macOS has already seen. The host was busy, with a load
-average between 8 and 10 on 14 cores. The [benchmark](../../bench/dev/jit.py)
-alternates the engines within each pair, uses distinct constants so that
-neither launches the other's program, and compares their output.
+So did 53 of the 64 worker reruns, mostly by less than a millisecond. The
+host was very busy, with a load average between 50 and 70 on 14 cores. The
+[benchmark](../../bench/dev/jit.py) alternates the engines within each
+pair, uses distinct constants so that neither launches the other's
+program, and compares their output.
 
-Started directly, a tiny program took 2.61 ms as an already launched
-native file and 4.44 ms in memory. For kawk, with a 619 KiB debug object,
-the times were 7.31 and 14.19 ms. Reading objects and applying
-relocations are the two largest parts of the difference.
+The first helper used LLVM's JITLink, which lost almost every rerun. For
+each process it built a general link graph, resolved every symbol through
+ORC and then applied the relocations. Kern's objects need eight simple
+relocation kinds in fourteen sections, so the helper now lays out, copies
+and patches them itself. We alternated 150 direct launches of one test
+from the same objects. Instructions vary little with the load.
+
+| Program | JITLink | Direct | Native file |
+| --- | ---: | ---: | ---: |
+| krg, 704 KB bundle | 7.87 ms, 75.2 M | 2.39 ms, 18.5 M | 2.29 ms, 20.1 M |
+| 64 tiny tests, 165 KB | 4.99 ms, 47.4 M | 2.18 ms, 16.6 M | 2.20 ms, 19.9 M |
+
+Smaller steps were not enough. Linking zstd statically instead of loading
+Homebrew's library saved 0.2 ms. We did not build a cache of linked
+images. It would leave executable state on disk and could not help edits.
 
 The rerun column also includes waiting. `Child.wait_timeout` checks for an
 exit after sleeps of 1, 2, 4, 8 and then 10 ms, so a process that ends just
@@ -243,17 +254,20 @@ after a check is noticed late. That is why many samples fall near 10 and
 
 One plain design does not work. Linking each object separately gives every
 object its own text range, but the fault handler scans a single
-`__kern_text` to name the function that trapped. The helper merges all
-objects into one link graph, as the system linker would, so the runtime
+`__kern_text` to name the function that trapped. The helper places equal
+sections of all objects together, as the system linker would, so the runtime
 needs no changes. We also considered forking a warmed process. We rejected
 it, since macOS libraries do not promise to work after a fork without exec
 and every run would share one address layout.
 
-We ran 359 programs from `tests` and `examples` both ways with backtraces
-and allocation reports on. Output, error text and status were identical
-for 351, including 81 that abort. Seven of the others also varied between
-native runs. The last, kdb, differed only in the allocation report's
-`total`, which counts reallocations that moved.
+We ran 332 programs from `tests` and `examples` natively and with both
+helpers, with backtraces and allocation reports on. Status, output and
+error text matched, including 74 programs that abort. For 20 programs only
+the allocation report differed, and it also differed between two native
+runs. Another 39 programs need test hooks, and both helpers rejected them.
+Two C files with other instruction forms matched `ld` in 48 builds from two
+compilers. 3,000 damaged bundles under address and undefined behavior
+sanitizers either linked or failed with a message.
 
 ```sh
 KERN_LLVM_WORKER="$PWD/dist/bootstrap/kern-llvm-worker" \
@@ -264,30 +278,31 @@ KERN_DEV_LINKER="$PWD/dist/bootstrap/kern-lld-worker" \
 ### In-memory tests on macOS
 
 On 31 December 2026 we ran the same comparison for tests on the M4 Pro.
-These measurements precede the driver-exit monitor. See the
-[performance journal](optimization-journal.md) for the integrated runs.
+This table uses the native supervisor from `fd4d070`, before supervisor
+reuse in `e8656114`. See the [journal](optimization-journal.md) for a
+repeat with supervisor reuse and the revised loader.
 Each cell shows median request-to-result time in milliseconds for native
 and in-memory tests. The [worker runs](dev/m4pro-jit-tests-workers.csv)
 have 16 pairs and the [default runs](dev/m4pro-jit-tests-default.csv) 12.
 
 | Suite | Tests run | Edit, workers | Edit, default | Rerun, workers |
 | --- | ---: | ---: | ---: | ---: |
-| krg, affected, broken | 4 | 98.54 → 29.24 | 218.47 → 106.97 | |
-| krg, affected, repaired | 4 | 99.34 → 29.45 | 205.32 → 120.91 | |
-| krg, all | 12 | 105.64 → 31.15 | 203.45 → 119.55 | 8.36 → 14.99 |
-| Tiny | 4 | 81.56 → 9.58 | 173.70 → 59.96 | 6.61 → 6.65 |
-| Tiny | 64 | 107.75 → 43.21 | 227.99 → 140.94 | 31.72 → 37.95 |
-| Expected traps | 16 | 82.49 → 18.11 | 179.24 → 70.77 | 13.40 → 13.93 |
-| Properties, 25 cases each | 4 | 452.04 → 677.09 | 432.77 → 634.71 | 386.47 → 676.10 |
+| krg, affected, broken | 4 | 110.05 → 30.68 | 185.23 → 80.76 | |
+| krg, affected, repaired | 4 | 106.89 → 30.57 | 168.06 → 80.66 | |
+| krg, all | 12 | 170.58 → 57.94 | 174.03 → 79.89 | 22.20 → 16.66 |
+| Tiny | 4 | 106.28 → 16.09 | 128.34 → 43.16 | 13.92 → 10.29 |
+| Tiny | 64 | 165.90 → 42.64 | 168.75 → 62.40 | 57.33 → 38.48 |
+| Expected traps | 16 | 101.41 → 20.57 | 137.52 → 53.73 | 30.32 → 16.85 |
+| Properties, 25 cases each | 4 | 535.46 → 455.56 | 427.24 → 313.24 | 348.66 → 350.84 |
 
-Without the properties, 166 of 168 edits finished sooner in memory. With
-the workers, reruns were usually slower. Properties were slower in all 28
-edits. Their 100 trials run one after another. The native engine keeps one
-supervisor per property and relaunches a known executable, while each
-trial in memory links the program again.
+Without the properties, 167 of 168 edits and 128 of 140 reruns finished
+sooner in memory. A native test launches the executable twice, for the
+supervisor and for the test. In memory there is one launch. Properties
+finished sooner in 26 of 28 edits and 19 of 28 reruns. Their trials run one
+after another, and the native engine keeps one supervisor per property.
 
-The host was busy. The one-minute load average on 14 cores reached 28 by
-the end of the default runs, which inflates both engines' times there.
+The host was very busy, with a one-minute load average between 29 and 70 on
+14 cores. Compare within a row and column, not across the two runs.
 The [benchmark](../../bench/dev/jit_tests.py) alternates the engines, gives
 each different constants and requires equal results apart from engine and
 time.

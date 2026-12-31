@@ -1090,7 +1090,7 @@ and the Homebrew LTO check still runs against the current objects.
 This metadata check cannot detect every in-place toolchain change. Restart
 the session after changing the installed toolchain. No plan is saved to disk.
 On Apple silicon, `run {"engine":"jit"}` hands the same objects to the
-[optional ORC runner](../docs/dev.md#optional-in-memory-runs-on-apple-silicon)
+[optional in-memory runner](../docs/dev.md#optional-in-memory-runs-on-apple-silicon)
 named by `KERN_DEV_JIT`. The [driver](resolve/dev_jit.kern) writes one
 bundle to the request's private directory and starts the runner through a
 symlink with the executable's usual name. The runner creates a marker

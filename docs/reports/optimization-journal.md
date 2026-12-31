@@ -777,3 +777,35 @@ consistent. Of 17 Linux benchmark sources, only those two maps changed
 LLVM. krg, kawk, kload, kroute, ksort and kzip retained identical LLVM.
 Linux passed 730 fixtures with one TSan skip before narrowing the rule.
 The final inline tests passed on Linux and the local Mac.
+
+### Apple silicon in-memory test linking · 2026-12-31
+
+The optional runner now links supported Mach-O objects directly inside
+each fresh test process. Native remains the default. The old LLVM JITLink
+helper lost most launch comparisons. Direct loading still lost on a
+standalone kawk launch (4.50 ms vs 4.05 native, 12.29 JITLink). The main
+gain is avoiding a fresh executable link after an edit.
+
+[Local M4 Pro recheck](dev/m4pro-jit-tests-recheck.csv), nine paired
+rounds with LLVM and linker workers and supervisor reuse, median ms
+(native / direct). Tests required matching pass and failure counts.
+
+| Workload | Edited | Unchanged |
+| --- | ---: | ---: |
+| krg broken / repaired, four selected | 105.03 / 26.70 and 108.89 / 27.60 | 10.89 / 8.44 (all 12) |
+| Four small tests | 82.17 / 6.99 | 6.39 / 3.99 |
+| 64 small tests | 101.98 / 26.97 | 25.69 / 22.33 |
+| 16 expected traps | 88.25 / 13.36 | 14.12 / 9.24 |
+
+Every edit won, but a krg rerun reached 52.84 ms. The 25 ms krg and
+3 ms unchanged goals remain open. On M1 Pro before final loader review,
+krg edits took 32.82 and 32.83 ms, four-test edits 9.21 ms and unchanged
+four-test runs 5.36 ms. All 45 M1 pairs favored direct loading.
+
+Review caught a valid 70 MB thread-local rejected by a 64 MiB cutoff.
+Raised the layout ceiling to 2 GiB, checked paired relocation offsets and
+added coverage for large TLS and multiple unresolved symbols. The local
+JIT, inline, series, debug backend, ownership, guided and inventory tests
+passed after review. The earlier M1 suite passed before these corrections.
+The independent 332-program comparison included 74 aborts and found 20
+allocation-counter differences, also variable between native runs.
