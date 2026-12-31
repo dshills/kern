@@ -105,6 +105,12 @@ def timings(events):
         yield symbol, costs
 
 
+# Split builds may give unit-local Kern functions internal linkage. Generated
+# LLVM glue also uses internal linkage, so require a numbered Kern symbol.
+DEFINITION = re.compile(
+    rb"^define (?:(available_externally )?hidden|internal) [^\n@]*@(f\.\d+)\(", re.M)
+
+
 class Functions:
     def __init__(self):
         self.locations = {}
@@ -115,8 +121,7 @@ class Functions:
         if unit == 0:
             self.locations = locations(ir)
         definitions = {}
-        for imported, key in re.findall(
-                rb"^define (available_externally )?hidden [^\n@]*@(f\.\d+)\(", ir, re.M):
+        for imported, key in DEFINITION.findall(ir):
             symbol = key.decode()
             definitions[symbol] = bool(imported)
             if imported:

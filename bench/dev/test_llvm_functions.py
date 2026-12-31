@@ -3,9 +3,12 @@
 import contextlib
 import csv
 import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import llvm_functions as lf
 import llvm_units
@@ -37,6 +40,48 @@ class TestFunctions(unittest.TestCase):
             row = llvm_units.trace_row(unit)
             self.assertEqual(row[2:5], (2, 1, 200))
             self.assertEqual(len(row), 11)
+
+    def test_private_body_and_generated_helpers(self):
+        ir = ROOT.replace(b"define hidden i64 @f.7", b"define internal i64 @f.7")
+        ir += b"define internal void @drop.7() {\n"
+        ir += b"define hidden void @kern.trap.rel() {\n"
+        with tempfile.TemporaryDirectory() as work:
+            unit = Path(work) / "program.ll0.o.ll"
+            unit.write_bytes(ir)
+            events = [event("Total ExecuteCompiler", 0, 200),
+                      event("OptFunction", 0, 70), event("OptFunction", 80, 10, "f.8"),
+                      event("OptFunction", 100, 90, "drop.7")]
+            Path(str(unit) + ".json").write_text(json.dumps({"traceEvents": events}))
+            profile = lf.Functions()
+            row = llvm_units.trace_row(unit, profile)
+            self.assertEqual(row[2:5], (2, 0, 200))
+            self.assertEqual(row[-4:], (80, 0, "f.7", 70))
+            self.assertEqual([r["symbol"] for r in profile.rows()], ["f.7", "f.8"])
+
+    def test_project_and_file_build_commands(self):
+        with tempfile.TemporaryDirectory() as work:
+            project = Path(work)
+            for source in (project, project / "main.kern"):
+                directory = project / ("project" if source == project else "file")
+                args = SimpleNamespace(source=source, opt="release", expect="ok")
+                def emit_units(command, **kwargs):
+                    for i in range(2):
+                        path = directory / f"program.ll{i}.o.ll"
+                        path.write_bytes(ROOT)
+                        Path(str(path) + ".json").write_text(json.dumps({
+                            "traceEvents": [event("Total ExecuteCompiler", 0, 200)]}))
+
+                with patch("subprocess.run", side_effect=emit_units) as build, \
+                        patch("subprocess.check_output", return_value=b"ok") as run:
+                    rows = llvm_units.profile(args, directory, {}, "kern", None)
+                self.assertEqual([row[0] for row in rows], [0, 1])
+                command = ["kern", "build", "--opt=release", "-o", directory / "product"]
+                if source != project:
+                    command.append(source)
+                self.assertEqual(build.call_args.args[0], command)
+                cwd = project if source == project else None
+                self.assertEqual(build.call_args.kwargs["cwd"], cwd)
+                run.assert_called_once_with([directory / "product"], cwd=cwd)
 
     def test_partitioned_trace(self):
         profile = lf.Functions()

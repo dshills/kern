@@ -1845,3 +1845,42 @@ Both M4 and Linux passed 186 native tests in debug and release, no live
 debug allocations, plus bounds, budget and proof integration tests.
 M1 Pro passed the new partial-batch rejection test on both engines and
 optimization modes. M4 passed the interpreter check too.
+
+### Profiling private functions in split builds
+
+The old Clang profiler counted hidden definitions but missed private
+Kern bodies with internal linkage. In a release trace of krg that hid
+51 of 198 bodies, including work accounting for 183 of 650 ms of
+attributed function time on M4 and 341 of 1,186 ms on Linux. Forge
+lost 39 of 180 bodies, 132 of 365 ms and 178 of 708 ms respectively.
+These are sums of trace intervals across parallel jobs, not elapsed
+build times. The updated definitions and imports columns count numbered
+Kern functions only. Generated helpers stay in Clang unit durations.
+
+With compiler sources through `46e19137`, two detailed rounds placed
+krg.main at 84 ms on M4 and 119 ms on Linux. Forge.execute and
+Forge.run_build shared unit 1 on both hosts. The following experiments
+stayed in scratch. Timings below exclude tracing.
+
+* Holding mutating scalar calls out of line in large callers cut the
+  generated M4 build from 381 to 338 ms but slowed 2,000 executions
+  from 126 to 136 ms. Six alternating rounds, verified checksums.
+* Taking a snapshot before importing nested helpers removed 50 LLVM
+  copies from kawk and ten from Forge on each machine. In 12 pairs kawk
+  built in 334 → 328 ms on Linux and 251 → 253 ms on M4. Processing
+  500,000 records matched system awk but took slightly longer on both
+  machines (39 and 44 ms workloads, about 0.3 ms slower each, 40 pairs).
+* Separating callees above 512 steps from their sole callers moved
+  Forge.execute to another unit but increased median builds on both
+  machines. kzip improved 148 → 145 ms on M4 and 154 → 146 ms on
+  Linux. krg regressed 207 → 239 and 245 → 342 ms respectively.
+* Lowering the bulk ABI threshold to 32 bytes for owning types made
+  krg substantially worse on both machines (207 → 309 and 241 → 325 ms,
+  zero wins in ten pairs on each). Holding calls returning owned records
+  out of line in large functions improved M4 krg and Forge by about
+  8 ms but lost 5 ms on kawk. Linux was mixed. Neither policy landed.
+
+Verified all 13 bench/dev test_*.py tests on M4 and Linux. Project
+builds on each machine reported 198 krg and 180 Forge functions in
+nine and five units respectively. The Linux single-file stress run
+checked the executable checksum and reported 300 functions.

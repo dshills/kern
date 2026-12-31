@@ -39,9 +39,9 @@ def trace_row(path, functions=None):
     times = {e["name"]: e["dur"] for e in events if e["name"].startswith("Total ")}
     unit = int(re.fullmatch(r"program\.ll(\d+)\.o\.ll", path.name)[1])
     detail = functions.add_unit(unit, ir, events) if functions is not None else ()
-    # The compiler itself embeds the LLVM keywords as string constants.
-    return (unit, len(ir), len(re.findall(rb"^define hidden ", ir, re.M)),
-            len(re.findall(rb"^define available_externally ", ir, re.M)),
+    definitions = llvm_functions.DEFINITION.findall(ir)
+    imports = sum(bool(imported) for imported, _ in definitions)
+    return (unit, len(ir), len(definitions) - imports, imports,
             times["Total ExecuteCompiler"], times.get("Total Optimizer", 0),
             times.get("Total CodeGenPasses", 0), times.get("Total SLPVectorizerPass", 0),
             times.get("Total InlinerPass", 0), times.get("Total InstCombinePass", 0),
@@ -51,10 +51,15 @@ def trace_row(path, functions=None):
 def profile(args, directory, env, compiler, functions):
     directory.mkdir()
     exe = directory / "product"
-    subprocess.run([compiler, "build", "--opt=" + args.opt, "-o", exe, args.source],
-                   env=dict(env, UNIT_DIR=str(directory)), stdout=subprocess.PIPE, check=True)
+    project = args.source.is_dir()
+    command = [compiler, "build", "--opt=" + args.opt, "-o", exe]
+    if not project:
+        command.append(args.source)
+    cwd = args.source if project else None
+    subprocess.run(command, cwd=cwd, env=dict(env, UNIT_DIR=str(directory)),
+                   stdout=subprocess.PIPE, check=True)
     if args.expect is not None:
-        output = subprocess.check_output([exe]).strip()
+        output = subprocess.check_output([exe], cwd=cwd).strip()
         if output != args.expect.encode():
             raise ValueError(f"unexpected output from {exe}: {output!r}")
     rows = sorted(trace_row(p, functions) for p in directory.glob("program.ll*.o.ll"))
@@ -65,7 +70,7 @@ def profile(args, directory, env, compiler, functions):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path)
+    parser.add_argument("source", type=Path, help="Kern file or project directory")
     parser.add_argument("--selfhost", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--rounds", type=int, default=5)

@@ -799,6 +799,19 @@ python3 bench/dev/llvm_units.py selfhost/main.kern \
   --reference "$BEFORE" --selfhost "$AFTER" --rounds 3 > "$work/compiler-units.csv"
 ```
 
+The source can also be a project directory. The profiler runs the build
+and optional output check there. To profile krg from the repository root,
+use the following command.
+
+```sh
+KERN_ROOT="$PWD" python3 -B bench/dev/llvm_units.py tools/krg \
+  --selfhost "$AFTER" --functions "$work/krg-functions.csv" > "$work/krg-units.csv"
+```
+
+The current definitions column counts numbered Kern bodies with hidden
+or internal linkage. Older reports missed internal bodies and counted
+hidden glue. Unit durations include all Clang work in either version.
+
 ## Automatic runtime reuse
 
 On 31 December 2026 we compared `a91b7b4` with `e74543d` on the
