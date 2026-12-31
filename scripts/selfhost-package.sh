@@ -17,10 +17,15 @@ source_file=selfhost/resolve/version.kern
 if [[ -z $version ]]; then
     version=$(sed -n 's/^const KIT_VERSION: view\[\]u8 = "\([^"]*\)"$/\1/p' "$root/$source_file")
 fi
-tag='^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$'
+id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+tag="^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-${id}(\.${id})*)?$"
 if [[ $version != devel && ! $version =~ $tag ]] || (( ${#version} > 48 )); then
     echo 'Expected devel or a version such as v1.2.3-rc.1 (up to 48 characters).' >&2
     exit 2
+fi
+commit=$(sed -n 's/^const KIT_COMMIT: view\[\]u8 = "\([^"]*\)"$/\1/p' "$root/$source_file")
+if [[ -n $commit && ! $commit =~ ^[0-9a-f]{12}$ ]]; then
+    echo 'Invalid native kit revision.' >&2; exit 2
 fi
 case $(uname -s) in
     Darwin) os=darwin ;;
@@ -81,7 +86,7 @@ kit="$tmp/unpacked kit/$name"
 (
     export PATH="$kit/bin:$PATH"
     cd "$kit/examples/selfhost_ir"
-    kern --version | cmp - <(printf 'kern %s (self-hosted, %s/%s)\n' "$version" "$os" "$arch")
+    kern --version | cmp - <(printf 'kern %s (%sself-hosted, %s/%s)\n' "$version" "${commit:+$commit, }" "$os" "$arch")
     kern run --opt=release | cmp - <(printf 'sum = 50\n')
     cd "$kit/examples/testing"
     kern test --human --jobs=2 > "$tmp/test.log"

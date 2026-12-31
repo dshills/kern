@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # Build, move, rebuild and repack using only the files a recipient gets.
 set -euo pipefail
+output=
+if [[ ${1:-} == --output && -n ${2:-} ]]; then
+    output=$2
+    [[ $output == /* ]] || output="$PWD/$output"
+    shift 2
+fi
 if (( $# != 0 )) && [[ $# != 2 || $1 != --version ]]; then
-    echo 'usage: scripts/selfhost-package-test.sh [--version vX.Y.Z[-LABEL]]' >&2
+    echo 'usage: scripts/selfhost-package-test.sh [--output NEW-DIRECTORY] [--version vX.Y.Z[-LABEL]]' >&2
     exit 2
 fi
 version=${2-devel}
 root=$(cd "$(dirname "$0")/.." && pwd -P)
+commit=$(sed -n 's/^const KIT_COMMIT: view\[\]u8 = "\([^"]*\)"$/\1/p' "$root/selfhost/resolve/version.kern")
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin" "$tmp/another location"
@@ -17,7 +24,7 @@ exit 1
 SH
 chmod +x "$tmp/bin/go"
 export KERN_GO_INVOKED="$tmp/go-invoked" PATH="$tmp/bin:$PATH"
-for invalid in '' '../other' 'v1.2.3/' 'v1.2.3-rc"' 'v1.2.3-' "v1.2.3-$(printf '%050d' 0)"; do
+for invalid in '' '../other' 'v1.2.3/' 'v1.2.3-rc"' 'v1.2.3-' 'v01.2.3' 'v1.2.3-rc.01' "v1.2.3-$(printf '%050d' 0)"; do
     status=0
     "$root/scripts/selfhost-package.sh" --version "$invalid" "$tmp/rejected" > "$tmp/log" 2>&1 || status=$?
     if [[ $status != 2 || -e "$tmp/rejected" ]]; then
@@ -38,6 +45,7 @@ else
 fi
 tar -xzf "$name.tar.gz" -C "$tmp/another location"
 cd "$tmp/another location/$name"
+cmp "$root/CHANGELOG.md" CHANGELOG.md
 if [[ -n $(find . \( -name '*.go' -o -name go.mod -o -name kern0 -o -name kern-front \) -print) ]]; then
     echo 'Go bootstrap files in the package' >&2; exit 1
 fi
@@ -99,7 +107,7 @@ bin/kern dev --help | cmp - "$tmp/help"
         PATH="$(dirname "$(command -v kern)")" kern dev --stdio --engine=interp > "$tmp/edit-loop"
     [[ $(grep -Fc '"ok":true' "$tmp/edit-loop") == 4 ]]
     [[ $(grep -Fc '"stdout":"42\n"' "$tmp/edit-loop") == 2 ]]
-    tail -1 "$tmp/edit-loop" | grep -Fq '"binary_reused":true'
+    grep -Fq '"binary_reused":true' < <(tail -1 "$tmp/edit-loop")
     # Observe a debug session without requiring LLDB or a terminal in CI.
     # The relocated kit must supply the Python helper and its source map.
     mkdir "$tmp/debug-tools"
@@ -187,7 +195,7 @@ test -s "$tmp/tiny"
 bin/kern check selfhost/main.kern > "$tmp/check"
 grep -Fq '"ok":true' "$tmp/check"
 bin/kern version > "$tmp/version"
-grep -Fq "\"version\":\"$version\",\"commit\":\"\",\"go\":\"\"" "$tmp/version"
+grep -Fq "\"version\":\"$version\",\"commit\":\"$commit\",\"go\":\"\"" "$tmp/version"
 grep -Fq '"schema_versions":["0.2","0.3","0.4","0.5","0.6"]' "$tmp/version"
 bin/kern --version | cmp - <(bin/kern version --human)
 printf '%s\n' '{"schema_version":"0.2","command":"check","files":["examples/selfhost_ir/main.kern"]}' |
@@ -274,3 +282,10 @@ cmp "$tmp/one/$name.tar.gz" "$tmp/second build/$name.tar.gz"
 bin/kern run examples/selfhost_ir/main.kern | cmp - <(printf 'sum = 50\n')
 test ! -e "$KERN_GO_INVOKED"
 echo 'Seed verification and failed-update recovery passed without Go.'
+
+# Keep the actual tested bytes only after all the checks above succeed.
+if [[ -n $output ]]; then
+    mkdir "$output"
+    cp "$tmp/one/$name.tar.gz" "$tmp/one/$name.tar.gz.sha256" "$output/"
+    (cd "$output" && shasum -a 256 -c "$name.tar.gz.sha256")
+fi

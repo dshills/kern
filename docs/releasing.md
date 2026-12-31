@@ -45,6 +45,37 @@ A binary reports its version with `kern version` (JSON) or
   build in a tree with a stray file says `-dirty` even when the tracked
   files are clean.
 
+## Local native release rehearsal
+
+Use a trusted Kern-built compiler to prepare a versioned archive on each
+host. The build uses the committed sources at `HEAD`. Staged, unstaged
+and untracked changes are excluded. The default seed is the local
+`dist/bootstrap/kern-self`. To use another seed, set `KERN_FRONT` to its
+path and `KERN_FRONT_SHA256` to its independently recorded digest.
+
+```bash
+scripts/release.sh --selfhost v0.0.0-local.1 "dist/native trial"
+cd "dist/native trial"
+shasum -a 256 -c SHA256SUMS
+cat REVISION
+tar -xzf kern-self-*.tar.gz
+./kern-self-*/bin/kern --version
+```
+
+The destination must be new. Omitting it selects
+`dist/native/<version>/<system>-<machine>/`. Run on each host at the
+same revision and compare the full commit IDs in `REVISION`. The archive
+includes the compiler, sources, license, changelog and
+[kit instructions](../selfhost/PACKAGE.md). The release script keeps the
+archive that passed the relocation, compiler rebuild, byte-for-byte
+repack and failed-update recovery checks with Go blocked. It leaves
+the checkout's compiler and previous archives in place.
+
+This is a local rehearsal. It creates no tag and publishes nothing.
+The four-platform publication workflow still uses the Go driver and
+requires the changelog and CI checks below. Native qualification covers
+only the host on which the checks ran.
+
 ## Wasm64 qualification
 
 For a release advertising Wasm64, run [the qualification suite](../scripts/test-wasm64.sh)

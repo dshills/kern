@@ -1500,10 +1500,18 @@ scripts/selfhost-package-test.sh
 
 The first command writes a host archive and its SHA-256 file to
 `dist/seeds/`. Pass a different output directory as the sole argument
-to archive them outside `dist`, which the Go release script cleans.
+to archive them outside `dist`. The Go release script preserves the
+bootstrap directory and native kits.
 Keep a trusted copy of the digest separately. Verify it before extracting
 into an empty directory. Read the [kit instructions](PACKAGE.md) for the
 first build and recovery commands.
+
+For a [versioned local release](../docs/releasing.md#local-native-release-rehearsal),
+run `scripts/release.sh --selfhost v0.0.0-local.1`. This uses a snapshot
+of the current commit and retains the archive after package testing.
+The version command shows the first 12 characters of the source commit.
+Development kits built directly from the working directory leave the
+commit field empty.
 
 The [staging script](../scripts/selfhost-stage.sh) copies only the source
 groups needed for the hosted compiler, runtime, examples and recovery.

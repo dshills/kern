@@ -9,6 +9,11 @@ Verify the archive against a digest from a trusted source before extracting
 it into an empty directory. A checksum bundled with an untrusted download
 cannot establish its origin. Keep the archive for recovery.
 
+`kern version` reports the kit version and, for a snapshot of a Git
+commit, its first 12 hexadecimal characters. The `go` field is empty.
+Rebuilding the bundled sources retains the original kit identity, even
+after local edits.
+
 ## Try it
 
 From the extracted directory, run these commands in a fresh shell.

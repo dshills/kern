@@ -3,9 +3,10 @@ import "std/io"
 import "std/str"
 import "std/json"
 
-// Packaging sets this in the staged sources. A rebuild keeps the label
-// without inheriting a revision or Go runtime from the bootstrap host.
+// Packaging sets these in the staged sources. A rebuild keeps the kit's
+// identity without inheriting a revision or Go runtime from the seed.
 const KIT_VERSION: view[]u8 = "devel"
+const KIT_COMMIT: view[]u8 = ""
 
 func version_command(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
     alias := str.equal(args.get(1usize).as_view(), "--version")
@@ -21,7 +22,12 @@ func version_command(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
     if human {
         line := str.String.from("kern ")
         line.push_str(KIT_VERSION)
-        line.push_str(" (self-hosted, ")
+        line.push_str(" (")
+        if len(KIT_COMMIT) != 0usize {
+            line.push_str(KIT_COMMIT)
+            line.push_str(", ")
+        }
+        line.push_str("self-hosted, ")
         line.push_str(host.os.as_view())
         line.push(47u8)
         line.push_str(host.arch.as_view())
@@ -32,7 +38,9 @@ func version_command(args: view[Vec[Vec[u8]]]) -> Result[i32, io.IoErr] {
     o := envelope(true)
     o.push_str("{\"version\":")
     json.write_string(KIT_VERSION, o)
-    o.push_str(",\"commit\":\"\",\"go\":\"\",\"os\":")
+    o.push_str(",\"commit\":")
+    json.write_string(KIT_COMMIT, o)
+    o.push_str(",\"go\":\"\",\"os\":")
     json.write_string(host.os.as_view(), o)
     o.push_str(",\"arch\":")
     json.write_string(host.arch.as_view(), o)
