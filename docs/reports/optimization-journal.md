@@ -733,3 +733,47 @@ Tests exercised isolated state, stdin EOF, ordinal assignment,
 failure attribution, fallback to one-shot runners and a broken
 supervisor after submission. The Mac focused tests and Linux dev,
 guided and property protocol groups passed.
+
+### M1 Pro confirmation at e8656114
+
+On Apple Clang the landed debug build took 119.11 ms for krg against
+235.38 ms on 3dcdb330. The 174-test rerun took 81.50 ms against
+135.54 ms on 1a057d96. Both won nine of nine pairs. Every test ran
+on every request and all three supervisor compatibility cases passed.
+
+## 2026-12-31 · Inline small vector search loops
+
+Starting with the experiments in 3c71dbe, measured the changes separately.
+The full prototype took 241.31 ms for the Linux standalone hash table
+and 237.56 ms without new parameter attributes. The extra aliasing
+assumptions were unnecessary. Cold outlining alone took 288.83 ms
+and inlining alone 237.49 ms in a second rotation. Keeping the existing
+size limits and allowing only loops still recovered most of the gain.
+
+A broader rule for loop bodies increased Linux compiler rebuild time
+from 2176 to 2280 ms across six alternating pairs. Restricting this to
+scalar leaves removed almost all the extra calls expanded in the compiler.
+The repeat measured 2324 to 2117 ms with stable binaries for each version.
+The differing baselines warrant caution. Keep the narrower rule.
+Only a caller without a back edge can take the loop. Tests cover two
+sites, five sites, function references, nested loops and trap spans.
+
+Median times in ms, after one warmup with rotating order, Clang -O2.
+Each hash-table execution returned checksum 2076684288481931776.
+The final restriction produced identical Linux benchmark binaries
+and identical local Mac hash-table LLVM to the timed candidate.
+
+| Host | Workload | Before | After | C | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Linux | hash_table | 303.49 | 250.98 | 230.01 | 12/12 |
+| Linux | lock_protected_map | 48.80 | 47.38 | 161.35 | 9/9 |
+| M1 Pro | hash_table | 396.48 | 358.93 | 326.77 | 12/12 |
+| M4 Pro under load | hash_table | 435.84 | 491.80 | 369.14 | 7/12 |
+
+The local Mac regressed by median in this run, with individual baseline
+times between 350 and 849 ms. An earlier nine-round comparison there
+went from 319.44 to 301.35 ms. Linux and M1 Pro results are more
+consistent. Of 17 Linux benchmark sources, only those two maps changed
+LLVM. krg, kawk, kload, kroute, ksort and kzip retained identical LLVM.
+Linux passed 730 fixtures with one TSan skip before narrowing the rule.
+The final inline tests passed on Linux and the local Mac.

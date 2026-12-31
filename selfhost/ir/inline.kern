@@ -326,14 +326,24 @@ impl Function {
                 exposes_length = true
             }
         }
-        if sites > 1usize && !exposes_length && self.Result < Aggregate && self.code.len() > 6usize { return skip }
+        // Small vector accessors can carry a bounds-checked search loop.
+        // Expose it to a few straight-line callers, retaining both size
+        // limits and the caller's prohibition on nesting another loop.
         loop := self.has_back_edge()
-        if loop && !single { return skip }
+        vector := false
+        if loop && sites > 1usize && sites <= InlineSharedSites && self.Result != Void && self.Result < Aggregate {
+            for step in self.code.as_view() {
+                if invocation(step.op) { return skip }
+                if step.op == VecView { vector = true }
+            }
+        }
+        if sites > 1usize && !vector && !exposes_length && self.Result < Aggregate && self.code.len() > 6usize { return skip }
+        if loop && !single && !vector { return skip }
         returns := 0usize
         for i in 1usize..self.code.len() {
             s := self.code.as_view()[i]
             op := s.op
-            if sites > 1usize && self.Result < Aggregate && (op == VecView || (!exposes_length && bounds_check(op))) { return skip }
+            if sites > 1usize && !vector && self.Result < Aggregate && (op == VecView || (!exposes_length && bounds_check(op))) { return skip }
             if sites > InlineSharedSites && op == Call { return skip }
             if op == Return { returns = returns + 1usize; continue }
             if op == Unpack && s.y < self.params { return skip }

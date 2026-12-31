@@ -2445,8 +2445,10 @@ twice the current body size against a per-caller budget of 512. A helper
 whose size times its original call count exceeds 4,096 stays a call.
 A helper with one direct call and no other references can
 exceed the ordinary limits if the estimated caller stays within 2,048
-instructions. Only these single-use helpers can bring in a loop, and
-only if the original caller has no back edge. Helpers with more than
+instructions. A caller without a back edge can also take a loop from
+a single-use helper or a small scalar leaf with two to four direct
+calls that accesses a vector through a view. The shared leaf still
+counts against the ordinary size and growth limits. Helpers with more than
 four call sites stay separate if they return aggregates or contain
 direct calls. Scalar leaves can still expose bounds proofs at many sites.
 

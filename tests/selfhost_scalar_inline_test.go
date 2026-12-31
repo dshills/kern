@@ -364,3 +364,48 @@ func main() {
 		})
 	}
 }
+
+func TestSelfhostInlineVectorLoop(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	const src = `module demo
+func sum(xs: view[Vec[u64]], count: usize) -> u64 {
+    n := 0u64
+    for i in 0usize..count { n = n + xs.get(i) }
+    return n
+}
+func main() {
+    xs := Vec[u64].new()
+    xs.push(11u64)
+    xs.push(13u64)
+    %s
+}
+`
+	const call = "print_u64(sum(xs, 2usize))"
+	for _, tc := range []struct {
+		body  string
+		calls int
+	}{
+		{call + "; " + call, 0},
+		{"for i in 0usize..2usize { " + call + "; " + call + " }", 2},
+		{strings.Repeat(call+"; ", 5), 5},
+		{"f := sum; " + call, 1},
+	} {
+		write("main.kern", fmt.Sprintf(src, tc.body))
+		ir := string(sourceCommand(t, dir, nil, 0, "emit-ir", "--opt=release", "main.kern"))
+		if got := strings.Count(ir, "call @demo.sum("); got != tc.calls {
+			t.Fatalf("%s: got %d calls, want %d", tc.body, got, tc.calls)
+		}
+	}
+	write("main.kern", fmt.Sprintf(src, call+"; "+call))
+	if got := string(sourceCommand(t, dir, nil, 0, "run", "--opt=release", "main.kern")); got != "2424" {
+		t.Fatalf("sum: %s", got)
+	}
+	bad := fmt.Sprintf(src, "print_u64(sum(xs, 3usize)); "+call)
+	write("main.kern", bad)
+	start := strings.Index(bad, "xs.get(i)")
+	data := sourceCommand(t, dir, nil, 134, "run", "--opt=release", "main.kern")
+	var r trapRecord
+	if err := json.Unmarshal(data, &r); err != nil || r.Trap.Kind != "bounds" || r.Trap.Span.Start != start || r.Trap.Span.End != start+len("xs.get(i)") {
+		t.Fatalf("trap: %s", data)
+	}
+}
