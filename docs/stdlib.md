@@ -170,6 +170,15 @@ error, `cycle()` lists the loop without repeating its first node. A cycle
 outside the requested closure is only reported by a full sort. To reject
 all cycles before planning selected targets, run the full sort first.
 
+For shortest paths in an unweighted graph, create `d := graph.Distances.new()`
+and call `d.measure(offsets, targets, source)`. The search follows outgoing
+edges in the listed direction. List each edge twice for an undirected graph,
+once from each end. After success, `d.to(node)` returns the minimum number
+of edges in `Some`, including zero for the source. It returns `None` for an
+unreachable or out-of-range node, before the first search and after a failed
+search. A bad edge target gives `BadPrereq(index)` and an invalid source
+gives `BadRoot(0)`. Each search takes O(V + E) time and reuses O(V) storage.
+
 For undirected connectivity, `graph.DisjointSets.try_new(n)` creates one
 set per node in `0..n`. No later operation allocates. `join(a, b)` returns
 `Ok(true)` when it merges two sets. The larger set keeps its representative,
@@ -636,7 +645,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/fmt` | Hosted & freestanding | `Writer` for padded text, integers and hexadecimal in a caller buffer, without allocation |
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
 | `std/glob` | Hosted & freestanding | Wildcard matching of whole slash-separated paths, including `**`, without allocation or file access |
-| `std/graph` | Hosted & freestanding | `Sorter` for dependency order, dependency closure and cycle reporting. `DisjointSets` for incremental undirected connectivity. |
+| `std/graph` | Hosted & freestanding | `Sorter` for dependency order, dependency closure and cycle reporting. `Distances` for unweighted shortest paths. `DisjointSets` for incremental undirected connectivity. |
 | `std/hex` | Hosted & freestanding | Hexadecimal encoding and decoding into caller buffers, without allocation |
 | `std/histogram` | Hosted & freestanding | `Histogram`, exact `u64` counts over fixed `i64` buckets with inclusive upper bounds and an overflow bucket. Supports weighted recording, cumulative counts and merging. Construction and `try_clone` allocate and report failure. An overflowing operation reports `histogram.HistogramErr.CountOverflow` and changes nothing. |
 | `std/math` | Hosted & freestanding | Classification, magnitude, min, max and clamp for `f32` and `f64`, plus rounding and `lerp` for `f64` |

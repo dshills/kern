@@ -1,4 +1,5 @@
-// std/graph: dependency order and connected components over dense node ids.
+// std/graph: dependency order, shortest distances and connected components
+// over dense node ids.
 // Imported with `import "std/graph"`.
 //
 // A graph of n nodes, named 0..n, is two arrays in compressed sparse row
@@ -19,6 +20,15 @@
 // Every operation is iterative, so depth is limited by memory and not by
 // the native stack. Ordering takes O(V + E) time and O(V) space.
 //
+// Distances counts the edges on a shortest path from one node to each node
+// of a directed graph in the same form, in the same time and space. The
+// outgoing edges of v lead to targets[offsets[v]:offsets[v + 1]].
+//
+//     d := graph.Distances.new()
+//     d.measure(offsets, targets, 1usize)?
+//     d.to(2usize)                        // Some(1), by the edge 1 -> 2
+//     d.to(0usize)                        // None: no edge leads back to 0
+//
 // DisjointSets answers which nodes are connected as undirected edges are
 // added, and needs no arrays from the caller:
 //
@@ -28,7 +38,9 @@
 //     sets.count()                        // 3
 module graph
 
-// GraphErr is why a graph could not be ordered.
+// GraphErr is why a graph could not be ordered or its distances measured.
+// For Distances.measure, prereqs refers to the targets array, and the source is the
+// only root, so a source that is not a node is BadRoot(0).
 union GraphErr {
     // offsets[at] is wrong: absent (offsets is empty), not 0 at the start,
     // smaller than the entry before it, past the end of prereqs, or, for
@@ -45,7 +57,7 @@ union GraphErr {
 }
 
 // check validates a graph, reporting offsets before prereqs, and returns
-// its number of nodes. sort and closure do this themselves.
+// its number of nodes. sort, closure and measure do this themselves.
 func check(offsets: view[]usize, prereqs: view[]usize) -> Result[usize, GraphErr] {
     if len(offsets) == 0usize { return Err(BadOffset(0usize)) }
     n := len(offsets) - 1usize
@@ -135,7 +147,7 @@ impl Sorter {
         }
     }
 
-    // try_reserve allocates the workspace for graphs of up to nodes nodes,
+    // try_reserve allocates the workspace for graphs with at most this many nodes,
     // after which sort and closure do not allocate for them. On Err the
     // sorter is still usable, and so is its last result.
     func try_reserve(edit self, nodes: usize) -> Result[(), AllocErr] {
@@ -227,6 +239,103 @@ impl Sorter {
                 return Err(Cycle)
             }
         }
+        return Ok(())
+    }
+}
+
+// unreached marks a node the search has not met. No distance equals it: a
+// shortest path repeats no node, so it has fewer edges than the graph has
+// nodes.
+const unreached: usize = wrapping_sub(0usize, 1usize)
+
+// spread writes the distance from source to each node it reaches to dist,
+// whose entries must all be unreached. It is a breadth-first search with
+// queue as its queue: nodes are met in order of distance, so the first
+// distance given to a node is its shortest. A node is queued only when first
+// met, so a queue of one slot per node is enough.
+func spread(offsets: view[]usize, targets: view[]usize, source: usize, dist: edit[]usize, queue: edit[]usize) {
+    dist[source] = 0usize
+    queue[0usize] = source
+    var head: usize = 0usize
+    var tail: usize = 1usize
+    while head < tail {
+        node := queue[head]
+        head = head + 1usize
+        next := dist[node] + 1usize
+        for e in offsets[node]..offsets[node + 1usize] {
+            target := targets[e]
+            if dist[target] == unreached {
+                dist[target] = next
+                queue[tail] = target
+                tail = tail + 1usize
+            }
+        }
+    }
+}
+
+// Distances measures how far each node of a directed graph is from one
+// source, in edges. It owns the workspace and the last result, and may be
+// used again for any graph and source: memory is allocated only for a graph
+// with more nodes than any before it.
+//
+// dist has an entry for each node of the last graph measured, and is empty
+// if there is no result.
+struct Distances nocopy {
+    dist: Vec[usize]
+    queue: Vec[usize]
+}
+
+impl Distances {
+    // new has no workspace and no result; it allocates nothing.
+    func new() -> Distances { return Distances { dist: Vec[usize].new(), queue: Vec[usize].new() } }
+
+    // try_reserve allocates the workspace for graphs with at most this many nodes,
+    // after which measure does not allocate for them. On Err the workspace is
+    // still usable, and so is its last result.
+    func try_reserve(edit self, nodes: usize) -> Result[(), AllocErr] {
+        self.dist.try_reserve(nodes)?
+        self.queue.try_reserve(nodes)?
+        return Ok(())
+    }
+
+    // measure finds the distance from source to every node; to returns them.
+    //
+    // Edges are followed only in the direction listed, from v to
+    // targets[offsets[v]:offsets[v + 1]]; for an undirected graph, list each
+    // edge at both ends. Every edge counts as one. Cycles, self-edges and
+    // repeated edges are allowed, and shorten nothing.
+    //
+    // The whole graph is validated, whatever source reaches, then source,
+    // and only then is memory allocated. A graph without nodes has no valid
+    // source. On Err there is no result, not even the one before.
+    func measure(edit self, offsets: view[]usize, targets: view[]usize, source: usize) -> Result[(), GraphErr] {
+        self.dist.clear()
+        n := check(offsets, targets)?
+        if source >= n { return Err(BadRoot(0usize)) }
+        match self.prepare(n) {
+            Ok(u) => { }
+            Err(e) => return Err(NoMemory)
+        }
+        spread(offsets, targets, source, self.dist.as_edit(), self.queue.as_edit())
+        return Ok(())
+    }
+
+    // to is the number of edges on a shortest path from the source of the
+    // last measure to node: 0 for the source itself. It is None if no path
+    // leads there, if node is not in the graph, or if measure failed or has
+    // not been called.
+    func to(view self, node: usize) -> Option[usize] {
+        if node >= self.dist.len() { return None }
+        found := self.dist.get(node)
+        if found == unreached { return None }
+        return Some(found)
+    }
+
+    // prepare marks n nodes unreached; dist is empty before, and after Err.
+    func prepare(edit self, n: usize) -> Result[(), AllocErr] {
+        self.try_reserve(n)?
+        self.queue.try_resize(n, 0usize)?
+        self.dist.try_resize(n, unreached)?
         return Ok(())
     }
 }
