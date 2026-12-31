@@ -1509,3 +1509,22 @@ diagnostic checks, and Go tests lint. Linux passed the applicable focused
 tests plus 183 compiler tests each in debug and release. A debug Mac
 compiler also passed JIT session, runtime mutation and helper loss tests
 with the allocation-report checks enabled.
+
+### Native and JIT smoke comparison at 4615b8d8
+
+M4 Pro, prewarming enabled, LLVM and LLD workers configured, four
+measured rounds of bench/dev/jit_tests.py. The benchmark compares
+normalized results and alternates the engine tested first. Median ms,
+native → JIT. This compares engines, not the staging change alone.
+
+| Workload | Edit | Unchanged |
+| --- | ---: | ---: |
+| Four ordinary tests | 87.46 → 4.93 | 5.61 → 2.35 |
+| krg repair | 99.82 → 18.59 | 8.62 → 5.03 |
+| 16 expected traps | 92.73 → 8.08 | 10.63 → 4.90 |
+| Four properties, 25 cases each | 312.60 → 192.22 | 269.71 → 184.47 |
+
+All replies agreed. This short run identifies the next bottleneck.
+Property cases still launch one runner at a time. Explore preparing
+single-use processes ahead of dispatch, keeping test execution ordered,
+including the first failure, saved cases and shrinking.
