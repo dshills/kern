@@ -247,3 +247,120 @@ func main() { %s }
 		})
 	}
 }
+
+// Keep calls to a second helper and calls following the match eligible.
+// The last comparison and fallthrough have no next test to bound the arm.
+func TestSelfhostInlineMatchBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		arms, repeats, want int
+	}{
+		{"wide", 24, 4, 22*4 - 4},
+		{"few arms", 12, 12, 0},
+		{"few calls", 24, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, write, _ := selfhostJSONProject(t)
+			var src strings.Builder
+			src.WriteString("module demo\nunion Op {\n")
+			for i := 0; i < tc.arms; i++ {
+				fmt.Fprintf(&src, "    V%d(arg: u64)\n", i)
+			}
+			src.WriteString(`}
+func step(x: u64) -> u64 { return wrapping_add(x ^ 1u64, 3u64) }
+func other(x: u64, y: u64) -> u64 { return wrapping_add(x, y) }
+func work(op: view[Op]) -> u64 {
+    a := 0u64
+    match op {
+`)
+			for i := 0; i < tc.arms; i++ {
+				fmt.Fprintf(&src, "        V%d(n) => {\n", i)
+				src.WriteString(strings.Repeat("            a = step(a)\n", tc.repeats))
+				src.WriteString("            a = other(a, n)\n        }\n")
+			}
+			fmt.Fprintf(&src, `    }
+    return step(a)
+}
+func main() {
+    first := Op.V0(0u64)
+    middle := Op.V8(0u64)
+    last := Op.V%d(0u64)
+    print_u64(work(first) + work(middle) + work(last))
+}
+`, tc.arms-1)
+			write("main.kern", src.String())
+			llvm := string(sourceCommand(t, dir, nil, 0, "emit-llvm", "--release", "main.kern"))
+			if got := strings.Count(llvm, ") noinline"); got != tc.want {
+				t.Fatalf("got %d retained calls, want %d", got, tc.want)
+			}
+			if tc.want == 0 {
+				return
+			}
+			if regexp.MustCompile(`call i64 @f\.\d+\(i64 [^,)]+, i64 [^)]+\) noinline`).MatchString(llvm) {
+				t.Fatal("also retained the second helper")
+			}
+			if strings.Contains(string(sourceCommand(t, dir, nil, 0, "emit-llvm", "main.kern")), ") noinline") {
+				t.Fatal("debug build limited inlining")
+			}
+			if got := string(sourceCommand(t, dir, nil, 0, "run", "--opt=release", "main.kern")); got != "60" {
+				t.Fatalf("wrong match result %q", got)
+			}
+		})
+	}
+}
+
+func TestSelfhostInlineRecordBudget(t *testing.T) {
+	const prefix = `module demo
+struct A { x: u64; y: u64 }
+struct B { x: u64; y: u64; z: u64 }
+func makeA(x: u64) -> A { return A { x: x + 1u64, y: x } }
+func makeB(x: u64) -> B { return B { x: x + 1u64, y: x, z: x } }
+func main() {
+    x := 0u64
+`
+	for _, tc := range []struct {
+		name        string
+		mixed, loop bool
+		count, want int
+	}{
+		{"mixed", true, false, 40, 36},
+		{"homogeneous", false, false, 40, 0},
+		{"loop", true, true, 40, 0},
+		{"short", true, false, 15, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, write, _ := selfhostJSONProject(t)
+			var src strings.Builder
+			src.WriteString(prefix)
+			if tc.loop {
+				src.WriteString("    for j in 0usize..2usize {\n")
+			}
+			for i := 0; i < tc.count; i++ {
+				fn := "makeA"
+				if tc.mixed && i%2 == 1 {
+					fn = "makeB"
+				}
+				fmt.Fprintf(&src, "    rec%d := %s(x)\n    x = rec%d.x\n", i, fn, i)
+				src.WriteString("    if x == 0u64 { x = 1u64 }\n")
+			}
+			if tc.loop {
+				src.WriteString("    }\n")
+			}
+			src.WriteString("    print_u64(x)\n}\n")
+			write("main.kern", src.String())
+			llvm := string(sourceCommand(t, dir, nil, 0, "emit-llvm", "--release", "main.kern"))
+			if got := strings.Count(llvm, ") noinline"); got != tc.want {
+				t.Fatalf("got %d retained calls, want %d", got, tc.want)
+			}
+			if tc.want == 0 {
+				return
+			}
+			if strings.Contains(string(sourceCommand(t, dir, nil, 0, "emit-llvm", "main.kern")), ") noinline") {
+				t.Fatal("debug build limited inlining")
+			}
+			if got := string(sourceCommand(t, dir, nil, 0, "run", "--opt=release", "main.kern")); got != "40" {
+				t.Fatalf("wrong record result %q", got)
+			}
+		})
+	}
+}

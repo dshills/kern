@@ -37,7 +37,9 @@ def trace_row(path):
     unit = int(re.fullmatch(r"program\.ll(\d+)\.o\.ll", path.name)[1])
     return (unit, len(ir), ir.count(b"define hidden "), ir.count(b"define available_externally "),
             times["Total ExecuteCompiler"], times.get("Total Optimizer", 0),
-            times.get("Total CodeGenPasses", 0), times.get("Total SLPVectorizerPass", 0))
+            times.get("Total CodeGenPasses", 0), times.get("Total SLPVectorizerPass", 0),
+            times.get("Total InlinerPass", 0), times.get("Total InstCombinePass", 0),
+            times.get("Total LoopVectorizePass", 0))
 
 
 def profile(args, directory, env, compiler):
@@ -72,7 +74,8 @@ def main():
         drivers.insert(0, ("reference", args.reference.resolve()))
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["driver", "round", "unit", "ir_bytes", "definitions", "imports",
-                     "clang_us", "optimizer_us", "codegen_us", "slp_us"])
+                     "clang_us", "optimizer_us", "codegen_us", "slp_us",
+                     "inliner_us", "instcombine_us", "loop_vectorize_us"])
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         wrapper = root / "clang"

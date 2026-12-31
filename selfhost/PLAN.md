@@ -2266,6 +2266,17 @@ only if the original caller has no back edge. Helpers with more than
 four call sites stay separate if they return aggregates or contain
 direct calls. Scalar leaves can still expose bounds proofs at many sites.
 
+LLVM can inline the remaining calls again. For optimized hosted native
+code without debug information or profiling, the emitter limits expansion
+at individual call sites in large functions with at least 32 labels.
+The existing loop setup rule requires 1,024 instructions. Two rules
+starting at 512 instructions cover a repeated integer helper in at least
+16 match arms and small integer records of different types produced in
+at least 16 blocks. The record rule skips loops containing those calls.
+Each rule leaves a prefix eligible for LLVM inlining. See the
+[compile measurements](../docs/reports/selfhost-compile.md) for the
+build time and runtime tradeoff.
+
 Single-use bodies can also create closures and read through raw pointer
 offsets. The compiler remaps captures and pointer operands into the caller.
 It names closures before expansion so `show-effects` retains their lexical

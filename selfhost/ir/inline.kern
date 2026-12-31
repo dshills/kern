@@ -11,26 +11,137 @@ const InlineGrowth: usize = 512usize
 const InlineSharedSites: usize = 4usize
 const InlineFanout: usize = 4096usize
 
-// LLVM's SLP vectorizer can spend seconds comparing repeated scalar
-// expressions from inlined setup calls in large, branchy loops. Keep a
-// short prefix eligible for inlining. Only calls in the half-open range
-// below get noinline, so the same helper remains eligible in the loop.
-struct EntryCalls { first: usize; end: usize }
-const EntryInlineBudget: usize = 4usize
+// LLVM can spend more time simplifying and vectorizing repeated inlined
+// bodies than compiling the rest of a large function. Limit only selected
+// call sites. Keep the callee eligible for inlining everywhere else.
+struct CallRange { first: usize; end: usize; callee: usize }
+struct InlineLimits { setup: CallRange; arms: CallRange; records: usize }
+const InlinePrefix: usize = 4usize
+const RecordBlocks: usize = 16usize
+const WideMatchTests: usize = 16usize
+const WideMatchCalls: usize = 32usize
+
+impl CallRange {
+    func contains(view self, i: usize, s: Step) -> bool {
+        return i >= self.first && i < self.end && s.op == Call && s.x == self.callee
+    }
+}
 
 impl Function {
-    func entry_calls(view self, options: HostedCode) -> EntryCalls {
-        none := zero[EntryCalls]()
+    func inline_limits(view self, layouts: view[Vec[Layout]], options: HostedCode) -> InlineLimits {
+        limits := zero[InlineLimits]()
         if !options.Optimized || options.DebugInfo || options.Profile || options.Freestanding || options.Wasm ||
-            self.code.len() < 1024usize || self.labels.len() < 32usize { return none }
+            self.code.len() < 512usize || self.labels.len() < 32usize { return limits }
+        limits.setup = self.entry_calls()
+        limits.arms = self.match_calls()
+        limits.records = self.record_limit(layouts)
+        return limits
+    }
+
+    // A long series of different record producers in separate blocks can
+    // expand into thousands of scalar operations with little chance of SLP.
+    // Leave homogeneous runs and calls inside loops to LLVM.
+    func record_limit(view self, layouts: view[Vec[Layout]]) -> usize {
+        first := 0usize
+        last := 0usize
+        ty := Void
+        varied := false
+        blocks := 0usize
+        block := 0usize
+        for i in 1usize..self.code.len() {
+            s := self.code.as_view()[i]
+            if s.op == Label { block = i }
+            if last != 0usize {
+                if s.op == Jump && self.labels.as_view()[s.x] <= last { return 0usize }
+                if s.op == Branch && (self.labels.as_view()[s.y] <= last || self.labels.as_view()[s.z] <= last) { return 0usize }
+            }
+            if !self.record_call(s, layouts) { continue }
+            if last == 0usize { ty = s.ty }
+            if s.ty != ty { varied = true }
+            if last == 0usize || block > last { blocks = blocks + 1usize }
+            last = i
+            if blocks == InlinePrefix { first = i + 1usize }
+        }
+        if !varied || blocks < RecordBlocks { return 0usize }
+        return first
+    }
+
+    func record_call(view self, s: Step, layouts: view[Vec[Layout]]) -> bool {
+        if s.op != Call || s.ty < Aggregate || s.z != 1usize { return false }
+        arg := self.code.as_view()[self.Args.as_view()[s.y]]
+        if address(arg.op) || arg.ty < S32 || arg.ty >= Float { return false }
+        with layout := layouts.get(s.ty - Aggregate) {
+            if layout.Kind != Record || layout.Owned || layout.ABI.Size > 64usize || layout.Fields.len() < 2usize { return false }
+            for ty in layout.Fields.as_view() {
+                if ty < S32 || ty >= Float { return false }
+            }
+            return true
+        }
+    }
+
+    func tag_test(view self, i: usize, s: Step, tag: usize) -> bool {
+        if s.op != Eq || s.x != tag { return false }
+        next := self.code.as_view()[i + 1usize]
+        return next.op == Branch && next.x == i
+    }
+
+    // Only one match arm runs. Bound expansion of a scalar helper repeated
+    // across many arms, leaving other calls and the code after the match alone.
+    func match_calls(view self) -> CallRange {
+        none := zero[CallRange]()
+        tag := 0usize
+        tests := 0usize
+        end := 0usize
+        for i in 1usize..self.code.len() {
+            s := self.code.as_view()[i]
+            if s.op == Tag {
+                if tag != 0usize { return none }
+                tag = i
+            }
+            if tag != 0usize && self.tag_test(i, s, tag) {
+                tests = tests + 1usize
+                end = i
+            }
+        }
+        // Stop before the last test. The fallthrough arm and following
+        // code have no further comparison to delimit them.
+        if tests <= WideMatchTests { return none }
+        first := 0usize
+        calls := 0usize
+        callee := 0usize
+        arms := 0usize
+        counted := true
+        for i in tag..end {
+            s := self.code.as_view()[i]
+            if self.tag_test(i, s, tag) { counted = false }
+            if s.op != Call || s.ty < S32 || s.ty >= Float { continue }
+            if calls != 0usize && s.x != callee { continue }
+            for j in 0usize..s.z {
+                arg := self.code.as_view()[self.Args.as_view()[s.y + j]]
+                if address(arg.op) || arg.ty >= Float { return none }
+            }
+            if !counted { arms = arms + 1usize; counted = true }
+            callee = s.x
+            calls = calls + 1usize
+            if calls == InlinePrefix { first = i + 1usize }
+        }
+        if calls < WideMatchCalls || arms < WideMatchTests { return none }
+        return CallRange { first: first, end: end, callee: callee }
+    }
+
+    // Keep a short prefix of repeated scalar setup calls eligible. Calls
+    // to the same helper in the loop body keep their normal LLVM policy.
+    func entry_calls(view self) -> CallRange {
+        none := zero[CallRange]()
+        if self.code.len() < 1024usize { return none }
         first := 0usize
         callee := 0usize
         calls := 0usize
         for i in 1usize..self.code.len() {
             s := self.code.as_view()[i]
             if s.op >= Jump {
-                if calls >= 2usize * EntryInlineBudget && self.has_back_edge() {
-                    return EntryCalls { first: first, end: i }
+                if calls >= 2usize * InlinePrefix && self.has_back_edge() {
+                    return CallRange { first: first, end: i, callee: callee }
                 }
                 break
             }
@@ -39,7 +150,7 @@ impl Function {
             if calls != 0usize && s.x != callee { return none }
             callee = s.x
             calls = calls + 1usize
-            if calls == EntryInlineBudget { first = i + 1usize }
+            if calls == InlinePrefix { first = i + 1usize }
         }
         return none
     }
