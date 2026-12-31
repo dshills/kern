@@ -95,6 +95,11 @@ function check(rate, period, cap, start, a, na, b, nb, now, n) {
 }
 // 3 tokens per 7 ns, ending on the last Instant: 9/7 refuses 2 and keeps the 2/7.
 assert.deepEqual(check(3n, 7n, 5n, top - 5n, top - 5n, 5n, top - 2n, 2n, top - 1n, 2n), [1n, 1n, 1n]);
+// Drain the bucket and request a full period of tokens after spending
+// the whole tokens earned in 1 ns. At 7/3 the remaining 1/3 token saves
+// no whole nanoseconds. At 3/7 the remaining 3/7 token saves exactly one.
+assert.deepEqual(check(7n, 3n, 7n, 0n, 0n, 7n, 1n, 2n, 1n, 7n), [5n, 0n, 3n]);
+assert.deepEqual(check(3n, 7n, 3n, 0n, 0n, 3n, 1n, 0n, 1n, 3n), [5n, 0n, 6n]);
 // A token due on the last Instant comes; one due 1 ns later never does.
 assert.deepEqual(check(1n, 10n, 1n, top - 10n, top - 10n, 1n, top - 10n, 1n, top - 10n, 1n), [1n, 0n, 10n]);
 assert.deepEqual(check(1n, 10n, 1n, top - 9n, top - 9n, 1n, top - 9n, 1n, top - 9n, 1n), [33n, 0n, 0n]);

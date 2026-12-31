@@ -149,8 +149,8 @@ impl Bucket {
             extra = owed / self.rate
             if owed % self.rate != 0u64 { extra = extra + 1u64 }
         } else {
-            // rest is 0, as part < period, so periods is 1 or more. The
-            // part held saves some of the last one, but not all of it.
+            // rest is 0 because part < period. Borrow one whole period
+            // and subtract floor(part / rate) nanoseconds, possibly zero.
             periods = periods - 1u64
             extra = self.period - level.part / self.rate
         }
