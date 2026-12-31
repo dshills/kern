@@ -189,7 +189,7 @@ allocator, so its slot accessors, rebuild and release are raw-memory code
 | `MapIn.val_ptr` | 1 | `ptr_offset` | requires "i < cap; vals addresses cap values" |
 | `MapIn.slot` | 1 | `map.probe_in` | Zero capacity checked before probing. |
 | `MapIn.try_table` | 1 | `ptr_cast`, `ptr_offset`, `ptr_store`, `self.a.alloc`, `self.a.free` | ensures "Ok holds three buffers of 2^bits slots allocated from a, every state empty (0), which only adopt and free_table release" |
-| `MapIn.try_rebuild` | 1 | `ptr_offset`, `ptr_store`, `ptr_take`, `ptr_load`, `map.state_word` | requires "the three buffers address cap slots allocated from a; full slots hold initialized entries; 2^bits slots leave one empty beside the live entries" |
+| `MapIn.try_rebuild` | 1 | `ptr_offset`, `ptr_store`, `ptr_take`, `ptr_load`, `map.state_word` | requires "the three buffers address cap slots allocated from a; full slots hold initialized entries". The requested capacity must leave a spare slot, checked before allocation. |
 | `MapIn.free_table` | 1 | `ptr_cast`, `self.a.free` | requires "the three buffers address cap slots allocated from a; no slot holds a live entry the caller still needs" |
 | `MapIn.place` | 1 | `probe_hashed`, `ptr_offset`, `ptr_store`, `ptr_take` | requires "cap > 0 and the table has a free slot within its 3/4 load" |
 | `MapIn.contains`, `MapIn.find` | 2 | `probe_find` | Empty table checked before probing. Lookup stops at an empty slot or after one circuit. |

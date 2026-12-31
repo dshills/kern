@@ -16,7 +16,35 @@ func found(m: view[map.Map[u64, u64]], n: u64) -> u64 {
 }
 func line(label: view[]u8, v: u64) { print_str(label); print_str(" "); print_u64(v); println() }
 
+// Direct allocator-backed rebuilds request an exact size. Both a full
+// target table and a smaller one must fail without consuming entries.
+func exact_size() {
+    m := map.MapIn[u64, u64, SystemAllocator].new_in(SystemAllocator.new())
+    for k in 0u64..5u64 {
+        match m.try_insert(k, k * 3u64) {
+            Ok(v) => {}
+            Err(e) => trap()
+        }
+        if k >= 3u64 {
+            before := m.cursor_end()
+            match m.try_rebuild(2u32) {
+                Ok(u) => trap()
+                Err(e) => {}
+            }
+            if m.cursor_end() != before || u64(m.len()) != k + 1u64 { trap() }
+            for i in 0u64..k + 1u64 {
+                if !m.contains(i) || m.get(i) != i * 3u64 { trap() }
+            }
+        }
+    }
+    match m.try_rebuild(3u32) {
+        Ok(u) => line("exact capacity", u64(m.cursor_end()))
+        Err(e) => trap()
+    }
+}
+
 func main() -> i32 {
+    exact_size()
     m := map.Map[u64, u64].new()
     for k in 0u64..40u64 { m.insert(k, k * 3u64) }
     match m.try_rebuild(1u32) {

@@ -1,3 +1,4 @@
+exact capacity 8
 try_rebuild small 40
 entries 40
 rebuild small 40

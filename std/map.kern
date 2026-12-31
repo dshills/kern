@@ -465,9 +465,15 @@ impl[K, V, A: Allocator] MapIn[K, V, A] {
     // try_rebuild makes a table of 2^bits slots through a (try_table) and
     // moves the live entries into it in slot order, dropping tombstones;
     // when an allocation is refused the map is unchanged. Moving makes no
-    // allocation call; the old table is then freed.
-    contract { requires "the three buffers address cap slots allocated from a; full slots hold initialized entries; 2^bits slots leave one empty beside the live entries" }
+    // allocation call; the old table is then freed. Unlike Map.try_rebuild,
+    // this takes an exact size. Refuse a table without a spare slot before
+    // allocating or moving any entries.
+    contract { requires "the three buffers address cap slots allocated from a; full slots hold initialized entries" }
     func try_rebuild(edit self, bits: u32) -> Result[(), AllocErr] where K: Hashable {
+        match checked_shl(1usize, bits) {
+            Some(capacity) => { if capacity <= self.count { return Err(OutOfMemory) } }
+            None => return Err(OutOfMemory)
+        }
         tab := self.try_table(bits)?
         old_cap := self.cap
         if old_cap > 0usize && self.count > 0usize {
