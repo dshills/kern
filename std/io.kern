@@ -1248,6 +1248,84 @@ impl FixedWriter {
     }
 }
 
+// FixedReader is BufReader over a caller's buffer, for reading bytes. It
+// allocates nothing and calls nothing hosted, so it also works in a Wasm
+// library:
+//
+//     var storage: [256]u8 = zero()
+//     b := io.FixedReader.new(storage)
+//     n := b.read(storage, r, buf)?  // use buf[0:n] on success
+//
+// Like FixedWriter it is only positions, and each read takes the storage and
+// the reader. That makes these the caller's part:
+//
+// - Storage: its length must be the one given to new. Any other is Other(0),
+//   and that call changes nothing and does not reach the reader. Another
+//   buffer of the same length cannot be told apart. While buffered() is not
+//   0 the storage holds unread bytes: do not swap or change it, or later
+//   reads give the wrong bytes. That is memory safe. While buffered() is 0
+//   the storage is free for any use between calls.
+// - Reader: a refill asks it for as much as the storage holds, so it can be
+//   buffered() bytes ahead of what read has returned. Those bytes come first
+//   whichever reader the next call is given, and are lost when the
+//   FixedReader is dropped. To take them before using the reader directly,
+//   read until buffered() is 0: a read never reaches the reader before that.
+//
+// An empty storage buffers nothing: each read into a buf that is not empty
+// goes straight to the reader. (BufReader.with_capacity(r, 0) has one byte.)
+//
+// Use new and the methods below to maintain the invariant
+// pos <= end <= size. It is move-only, since two of them over one storage
+// would overwrite each other's bytes.
+struct FixedReader nocopy {
+    size: usize  // the length of the storage
+    pos: usize   // storage[pos:end] are the unread bytes
+    end: usize
+}
+
+impl FixedReader {
+    // new is an empty buffer of len(storage) bytes. It does not read or
+    // clear the storage.
+    func new(storage: view[]u8) -> FixedReader {
+        return FixedReader { size: len(storage), pos: 0usize, end: 0usize }
+    }
+
+    // buffered is the number of unread bytes in the storage.
+    func buffered(view self) -> usize { return self.end - self.pos }
+
+    // read fills at most len(buf) bytes and returns how many: 0 at the end
+    // of r, or for an empty buf, which does not reach r. Unread bytes are
+    // served first, without r, even when they are fewer than len(buf). With
+    // none left it reads from r once: straight into a buf at least as large
+    // as the storage, otherwise into the storage.
+    //
+    // It fails only when r does, or when r reports more bytes than it was
+    // given room for, which is Other(0). Nothing was buffered then and
+    // nothing is after, so no byte read before is lost, and the next call
+    // asks r again. It asks again after the end too. A failed read may have
+    // written to buf or the storage; those bytes are not data.
+    func read[R: Reader](edit self, storage: edit[]u8, r: edit[R], buf: edit[]u8) -> Result[usize, IoErr] {
+        if len(storage) != self.size { return Err(Other(0i32)) }
+        if len(buf) == 0usize { return Ok(0usize) }
+        if self.pos == self.end {
+            if len(buf) >= self.size {
+                n := r.read(buf)?
+                if n > len(buf) { return Err(Other(0i32)) }
+                return Ok(n)
+            }
+            got := r.read(storage)?
+            if got > len(storage) { return Err(Other(0i32)) }
+            self.pos = 0usize
+            self.end = got
+        }
+        var n: usize = self.end - self.pos
+        if n > len(buf) { n = len(buf) }
+        for i in 0usize..n { buf[i] = storage[self.pos + i] }
+        self.pos = self.pos + n
+        return Ok(n)
+    }
+}
+
 // ---- line buffers (specs/std-streams) ----
 
 // LineBuf splits bytes into lines without owning where they come from:

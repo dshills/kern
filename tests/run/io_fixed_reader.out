@@ -1,0 +1,77 @@
+-- small reads, what is left, straight through, the end
+  read 0: [] | buffered 0 given 0 calls 0
+  read 1: [a] | buffered 3 given 4 calls 1
+  read 2: [bc] | buffered 1 given 4 calls 1
+  read 0: [] | buffered 1 given 4 calls 1
+  read 8: [d] | buffered 0 given 4 calls 1
+  read 4: [efgh] | buffered 0 given 8 calls 2
+  read 6: [ijklmn] | buffered 0 given 14 calls 3
+  read 3: [op] | buffered 0 given 16 calls 4
+  read 3: [] | buffered 0 given 16 calls 5
+  read 3: [] | buffered 0 given 16 calls 6
+  read 8: [] | buffered 0 given 16 calls 7
+-- a refill that fails: an error, one too many, the largest, an early end
+  read 3: [abc] | buffered 1 given 4 calls 1
+  read 3: [d] | buffered 0 given 4 calls 1
+  read 2: Other 77 | buffered 0 given 4 calls 2
+  read 2: [ef] | buffered 1 given 7 calls 3
+  read 2: [g] | buffered 0 given 7 calls 3
+  read 3: [abc] | buffered 1 given 4 calls 1
+  read 3: [d] | buffered 0 given 4 calls 1
+  read 2: Other 0 | buffered 0 given 4 calls 2
+  read 2: [ef] | buffered 1 given 7 calls 3
+  read 2: [g] | buffered 0 given 7 calls 3
+  read 3: [abc] | buffered 1 given 4 calls 1
+  read 3: [d] | buffered 0 given 4 calls 1
+  read 2: Other 0 | buffered 0 given 4 calls 2
+  read 2: [ef] | buffered 1 given 7 calls 3
+  read 2: [g] | buffered 0 given 7 calls 3
+  read 3: [abc] | buffered 1 given 4 calls 1
+  read 3: [d] | buffered 0 given 4 calls 1
+  read 2: [] | buffered 0 given 4 calls 2
+  read 2: [ef] | buffered 1 given 7 calls 3
+  read 2: [g] | buffered 0 given 7 calls 3
+-- the same straight through
+  read 3: [abc] | buffered 1 given 4 calls 1
+  read 3: [d] | buffered 0 given 4 calls 1
+  read 5: Other 77 | buffered 0 given 4 calls 2
+  read 5: [efg] | buffered 0 given 7 calls 3
+  read 5: [] | buffered 0 given 7 calls 4
+  read 3: [abc] | buffered 1 given 4 calls 1
+  read 3: [d] | buffered 0 given 4 calls 1
+  read 5: Other 0 | buffered 0 given 4 calls 2
+  read 5: [efg] | buffered 0 given 7 calls 3
+  read 5: [] | buffered 0 given 7 calls 4
+  read 3: [abc] | buffered 1 given 4 calls 1
+  read 3: [d] | buffered 0 given 4 calls 1
+  read 5: Other 0 | buffered 0 given 4 calls 2
+  read 5: [efg] | buffered 0 given 7 calls 3
+  read 5: [] | buffered 0 given 7 calls 4
+  read 3: [abc] | buffered 1 given 4 calls 1
+  read 3: [d] | buffered 0 given 4 calls 1
+  read 5: [] | buffered 0 given 4 calls 2
+  read 5: [efg] | buffered 0 given 7 calls 3
+  read 5: [] | buffered 0 given 7 calls 4
+-- storage of another length
+  read 2: Other 0 | buffered 0 given 0 calls 0
+  read 2: [ab] | buffered 2 given 4 calls 1
+  read 2: Other 0 | buffered 2 given 4 calls 1
+  read 8: Other 0 | buffered 2 given 4 calls 1
+  read 0: Other 0 | buffered 2 given 4 calls 1
+  read 2: Other 0 | buffered 2 given 4 calls 1
+  read 2: [cd] | buffered 0 given 4 calls 1
+  read 2: [ef] | buffered 0 given 6 calls 2
+-- an empty storage
+  read 0: [] | buffered 0 given 0 calls 0
+  read 1: [a] | buffered 0 given 1 calls 1
+  read 3: [bc] | buffered 0 given 3 calls 2
+  read 1: Other 77 | buffered 0 given 3 calls 3
+  read 1: [d] | buffered 0 given 4 calls 4
+  read 1: [] | buffered 0 given 4 calls 5
+-- bytes read ahead, then the reader itself
+  read 1: [a] | buffered 3 given 4 calls 1
+  read 2: [bc] | buffered 1 given 4 calls 1
+  read 2: [d] | buffered 0 given 4 calls 1
+  the reader [ef]
+-- the same as BufReader
+  cases 2304 differ 0

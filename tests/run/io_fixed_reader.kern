@@ -1,0 +1,228 @@
+//! phase: 6
+//! expect: output io_fixed_reader
+// io.FixedReader over a caller's storage: when the reader is asked, what is
+// read ahead, failures and the end tried again, the wrong storage, an empty
+// storage, and the same calls and results as BufReader over a flaky reader.
+module t
+import "std/io"
+
+const HUGE: usize = 18446744073709551615usize
+
+// Source gives text, at most limit bytes a call. Call number bad (from 1)
+// gives nothing and scribbles on the buffer: it fails with Other(77) when
+// extra is 0, or returns 0 when extra is HUGE - 1, or HUGE when extra is
+// HUGE, or else extra more than the buffer holds.
+struct Source nocopy {
+    text: [26]u8
+    n: usize
+    at: usize
+    limit: usize
+    bad: u64
+    extra: usize
+    calls: u64
+}
+const END: usize = HUGE - 1usize
+func source(text: view[]u8, limit: usize, bad: u64, extra: usize) -> Source {
+    var t: [26]u8 = zero()
+    for i in 0usize..len(text) { t[i] = text[i] }
+    return Source { text: t, n: len(text), at: 0usize, limit: limit, bad: bad, extra: extra, calls: 0u64 }
+}
+impl io.Reader for Source {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        self.calls = self.calls + 1u64
+        if self.calls == self.bad {
+            for i in 0usize..len(buf) { buf[i] = 33u8 }
+            if self.extra == 0usize { return Err(io.IoErr.Other(77i32)) }
+            if self.extra == END { return Ok(0usize) }
+            if self.extra == HUGE { return Ok(HUGE) }
+            return Ok(len(buf) + self.extra)
+        }
+        var n: usize = self.n - self.at
+        if n > len(buf) { n = len(buf) }
+        if n > self.limit { n = self.limit }
+        for i in 0usize..n { buf[i] = self.text[self.at + i] }
+        self.at = self.at + n
+        return Ok(n)
+    }
+}
+
+// get reads into want bytes and shows the result and the state after it.
+func get(b: edit[io.FixedReader], storage: edit[]u8, s: edit[Source], want: usize) {
+    var to: [8]u8 = zero()
+    print_str("  read ")
+    print_u64(u64(want))
+    print_str(": ")
+    match b.read(storage, s, to[0usize:want]) {
+        Ok(n) => {
+            print_str("[")
+            print_str(to[0usize:n])
+            print_str("]")
+        }
+        Err(e) => match e {
+            Other(c) => { print_str("Other "); print_i64(i64(c)) }
+            _ => print_str("another kind")
+        }
+    }
+    print_str(" | buffered ")
+    print_u64(u64(b.buffered()))
+    print_str(" given ")
+    print_u64(u64(s.at))
+    print_str(" calls ")
+    print_u64(s.calls)
+    println()
+}
+
+func title(s: view[]u8) { print_str("-- "); print_str(s); println() }
+
+func plain() {
+    title("small reads, what is left, straight through, the end")
+    var storage: [4]u8 = zero()
+    s := source("abcdefghijklmnop", 64usize, 0u64, 0usize)
+    b := io.FixedReader.new(storage)
+    get(b, storage, s, 0usize)
+    get(b, storage, s, 1usize)
+    get(b, storage, s, 2usize)
+    get(b, storage, s, 0usize)
+    get(b, storage, s, 8usize)  // only the byte left
+    get(b, storage, s, 4usize)  // as large as the storage
+    get(b, storage, s, 6usize)  // larger
+    get(b, storage, s, 3usize)  // a short refill
+    get(b, storage, s, 3usize)
+    get(b, storage, s, 3usize)
+    get(b, storage, s, 8usize)
+}
+
+// retried fails the second call: a refill, or a read straight through.
+func retried(want: usize, extra: usize) {
+    var storage: [4]u8 = zero()
+    s := source("abcdefg", 64usize, 2u64, extra)
+    b := io.FixedReader.new(storage)
+    get(b, storage, s, 3usize)
+    get(b, storage, s, 3usize)
+    get(b, storage, s, want)
+    get(b, storage, s, want)
+    get(b, storage, s, want)
+}
+
+func wrong_size() {
+    title("storage of another length")
+    var storage: [4]u8 = zero()
+    var other: [5]u8 = zero()
+    s := source("abcdef", 64usize, 0u64, 0usize)
+    b := io.FixedReader.new(storage)
+    get(b, other, s, 2usize)
+    get(b, storage, s, 2usize)
+    get(b, other, s, 2usize)
+    get(b, other, s, 8usize)
+    get(b, other, s, 0usize)
+    get(b, storage[0usize:3usize], s, 2usize)
+    get(b, storage, s, 2usize)
+    get(b, storage, s, 2usize)
+}
+
+func empty() {
+    title("an empty storage")
+    var one: [1]u8 = zero()
+    s := source("abcd", 2usize, 3u64, 0usize)
+    b := io.FixedReader.new(one[0usize:0usize])
+    get(b, one[0usize:0usize], s, 0usize)
+    get(b, one[0usize:0usize], s, 1usize)
+    get(b, one[0usize:0usize], s, 3usize)
+    get(b, one[0usize:0usize], s, 1usize)
+    get(b, one[0usize:0usize], s, 1usize)
+    get(b, one[0usize:0usize], s, 1usize)
+}
+
+// handed takes the bytes read ahead, then uses the reader directly.
+func handed() {
+    title("bytes read ahead, then the reader itself")
+    var storage: [4]u8 = zero()
+    var to: [2]u8 = zero()
+    s := source("abcdef", 64usize, 0u64, 0usize)
+    b := io.FixedReader.new(storage)
+    get(b, storage, s, 1usize)
+    while b.buffered() > 0usize { get(b, storage, s, 2usize) }
+    match s.read(to) {
+        Ok(n) => { print_str("  the reader ["); print_str(to[0usize:n]); print_str("]") }
+        Err(e) => print_str("  failed")
+    }
+    println()
+}
+
+func code(r: own Result[usize, io.IoErr]) -> i64 {
+    match r {
+        Ok(n) => { return i64(n) }
+        Err(e) => match e {
+            Other(c) => { return -1i64 - i64(c) }
+            _ => { return -1000i64 }
+        }
+    }
+}
+
+// same runs the same reads through both buffers and compares every result,
+// the bytes, and what was asked of the readers. The good bytes together are
+// the text, each once and in order.
+func same(text: view[]u8, size: usize, limit: usize, bad: u64, extra: usize) -> bool {
+    var room: [8]u8 = zero()
+    s := source(text, limit, bad, extra)
+    f := io.FixedReader.new(room[0usize:size])
+    b := io.BufReader[Source].with_capacity(source(text, limit, bad, extra), size)
+    var at: usize = 0usize
+    for i in 0usize..40usize {
+        var p: [10]u8 = zero()
+        var q: [10]u8 = zero()
+        want := (i * 7usize + size) % 11usize
+        x := code(f.read(room[0usize:size], s, p[0usize:want]))
+        y := code(b.read(q[0usize:want]))
+        if x != y || f.buffered() > size { return false }
+        if x > 0i64 {
+            n := usize(x)
+            for k in 0usize..n {
+                if p[k] != q[k] || p[k] != text[at + k] { return false }
+            }
+            at = at + n
+        }
+        if at + f.buffered() != s.at { return false }
+    }
+    t := b.into_inner()
+    return s.at == t.at && s.calls == t.calls && at == len(text)
+}
+
+func main() -> i32 {
+    plain()
+    title("a refill that fails: an error, one too many, the largest, an early end")
+    retried(2usize, 0usize)
+    retried(2usize, 1usize)
+    retried(2usize, HUGE)
+    retried(2usize, END)
+    title("the same straight through")
+    retried(5usize, 0usize)
+    retried(5usize, 1usize)
+    retried(5usize, HUGE)
+    retried(5usize, END)
+    wrong_size()
+    empty()
+    handed()
+    title("the same as BufReader")
+    var cases: u64 = 0u64
+    var differ: u64 = 0u64
+    for size in 1usize..9usize {
+        for limit in 1usize..10usize {
+            for bad in 0u64..8u64 {
+                for kind in 0usize..4usize {
+                    var extra: usize = kind
+                    if kind == 2usize { extra = END }
+                    if kind == 3usize { extra = HUGE }
+                    cases = cases + 1u64
+                    if !same("abcdefghijklmnopqrstuvwxyz", size, limit, bad, extra) { differ = differ + 1u64 }
+                }
+            }
+        }
+    }
+    print_str("  cases ")
+    print_u64(cases)
+    print_str(" differ ")
+    print_u64(differ)
+    println()
+    return 0i32
+}

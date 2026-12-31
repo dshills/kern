@@ -231,6 +231,19 @@ partial line internally and leaves the destination unchanged on error.
 Retry with the same reader and line buffer so a CR and LF split across
 reads still form one terminator.
 
+## Buffered input without a heap
+
+Use `b := io.FixedReader.new(storage)` with a caller-owned byte array.
+Pass the same storage and reader to `b.read(storage, r, dst)`. A read
+returns buffered bytes first, even when they only partly fill `dst`.
+When the buffer is empty, a destination at least as large as the storage
+reads directly from `r`. Zero-capacity storage always bypasses buffering.
+
+Keep the storage intact until `b.buffered()` reaches zero. Before reading
+directly from `r` or switching readers, collect those remaining bytes with
+a nonempty destination. Dropping the buffer loses unread bytes. A read
+into an empty destination returns zero without checking for EOF.
+
 ## Buffered output without a heap
 
 Use `b := io.FixedWriter.new(storage)` with a caller-owned byte array.
@@ -626,7 +639,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/time` | Mixed | Durations, and a monotonic clock, deadlines and sleep that also work on bare metal ([`docs/reports/freestanding-clock.md`](reports/freestanding-clock.md)). The wall clock (`wall_nanos`) is hosted only. The `Clock` capability (`time.clock`) has `SystemClock`, whose `wall_nanos` is hosted only, and `FakeClock`, which needs no platform clock ([`docs/capabilities.md`](capabilities.md), [`docs/reports/std-time.md`](reports/std-time.md)). WebAssembly libraries have no platform clock or sleep. |
 | `std/prop` | Mixed | [Shrinkable generators](generators.md) for scalars, bytes, ASCII, Unicode (`rune`, `utf8`), vectors (`vec`, `vec_u64`, `vec_i64`) and optional values (`optional`). Compose callbacks to build records. `Gen.new` reads the test runner's environment and is hosted only. `Gen.from_seed` also works on bare metal. |
 | `std/stateful` | Mixed | [Stateful tests](stateful-testing.md) with named operations and invariant checks. `run` creates a generator with `Gen.new` and is hosted only. `run_with` continues an existing generator and `explore` enumerates a finite state model, and both also work on bare metal. |
-| `std/io` | Mixed | In-memory readers and writers, `BufReader`, `BufWriter`, `FixedWriter`, `write_to`, `LineBuf` and `MemFs` work freestanding. Hosted operations include error-code translation and `File` with `OpenOptions`, seeking, `sync`, `set_len`, advisory file/range locks; metadata, links, renames, `canonicalize`, `copy_file`; directories (`read_dir`, `create_dir_all`, `remove_dir_all`) and temporary files; `Reader`/`Writer` interfaces, `BufReader`, `BufWriter`, and non-owning `LineBuf`; standard streams, arguments, portable `ErrKind`, and the `Fs` capability (`io.fs`, `HostFs`, `MemFs`; [`docs/capabilities.md`](capabilities.md), [`docs/reports/runtime-files.md`](reports/runtime-files.md)) |
+| `std/io` | Mixed | In-memory readers and writers, `BufReader`, `BufWriter`, `FixedReader`, `FixedWriter`, `write_to`, `LineBuf` and `MemFs` work freestanding. Hosted operations include error-code translation and `File` with `OpenOptions`, seeking, `sync`, `set_len`, advisory file/range locks; metadata, links, renames, `canonicalize`, `copy_file`; directories (`read_dir`, `create_dir_all`, `remove_dir_all`) and temporary files; `Reader`/`Writer` interfaces, `BufReader`, `BufWriter`, and non-owning `LineBuf`; standard streams, arguments, portable `ErrKind`, and the `Fs` capability (`io.fs`, `HostFs`, `MemFs`; [`docs/capabilities.md`](capabilities.md), [`docs/reports/runtime-files.md`](reports/runtime-files.md)) |
 | `std/fs` | Hosted only | `Walker`, a sorted, depth-first directory traversal with `skip_subtree`, over `std/io` |
 | `std/log` | Hosted & freestanding | `Logger` builds JSON-line records in caller-supplied storage and writes them to an `io.Writer`. The writer determines whether a host is required. |
 | `std/process` | Hosted only | Child processes with arguments, environment edits, working directory, inherited, null or piped streams, and [file-backed stdin](reports/std-process.md#file-backed-stdin). Supports waiting, polling, signals, deadlock-free `output` and process environment. |
