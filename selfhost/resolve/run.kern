@@ -152,12 +152,16 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
         return problem(cfg, "", "CLI_INVALID_FLAGS", "invalid freestanding target, board inputs or build options", 2i32)
     }
     if !wasm && !cfg.image.enabled && (cfg.codegen() || cfg.emit == EMIT_IR) {
-        if cfg.emit == EMIT_ASM && cfg.target.len() == 0usize { cfg.target = host_target()? }
         if cfg.target.len() != 0usize && !hosted_triple(cfg.target.as_view()) {
             return problem(cfg, "", "CLI_INVALID_FLAGS", "emission requires a supported 64-bit Linux or macOS target", 2i32)
         }
     }
-    if !cfg.image.enabled && (cfg.run || cfg.test) && cfg.target.len() != 0usize {
+    // Resolve the ABI once for LLVM, object cache probes and the final
+    // link. Clang's default CPU can differ from the running compiler's.
+    if !cfg.image.enabled && !wasm && cfg.target.len() == 0usize &&
+        (cfg.emit == EMIT_ASM || cfg.emit == EMIT_LLVM || (cfg.emit == EMIT_TESTS && !cfg.interp_tests)) {
+        cfg.target = host_target()?
+    } else if !cfg.image.enabled && (cfg.run || cfg.test) && cfg.target.len() != 0usize {
         host := host_target()?
         if !cfg.target.equals(host.as_view()) {
             return problem(cfg, "", "CLI_INVALID_FLAGS", "run and test require the host target", 2i32)

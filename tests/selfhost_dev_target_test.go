@@ -56,8 +56,15 @@ func TestSelfhostDevTargetEdits(t *testing.T) {
 		t.Fatalf("repaired build: %+v %v", r.Result, r.Diagnostics)
 	}
 	write("kern.mod", `{"entry":"app.kern"}`)
-	if r := dev("run"); !r.OK || r.Result == nil || r.Result.Reused || r.Result.Run == nil || r.Result.Run.Stdout != "43" {
+	// Recheck after the manifest edit. The implicit host now produces
+	// exactly the same link inputs as the explicit host.
+	if r := dev("run"); !r.OK || r.Result == nil || !r.Result.Reused || len(r.Result.Rechecked) != 1 ||
+		r.Result.Rechecked[0] != "app" || r.Result.Run == nil || r.Result.Run.Stdout != "43" {
 		t.Fatalf("removed target: %+v %v", r.Result, r.Diagnostics)
+	}
+	write("app.kern", "module app\nfunc main() { print_u64(44u64) }\n")
+	if r := dev("run"); !r.OK || r.Result == nil || r.Result.Reused || r.Result.Run == nil || r.Result.Run.Stdout != "44" {
+		t.Fatalf("implicit target source edit: %+v %v", r.Result, r.Diagnostics)
 	}
 }
 

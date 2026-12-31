@@ -140,26 +140,29 @@ impl DevCycle {
             } else if image_inputs(defaults.image) {
                 self.errors.add("kern.mod", 0usize, 0usize, "PROJECT_INVALID", "image options require a freestanding project")
                 return
-            } else if defaults.target.len() != 0usize {
-                if host.len() == 0usize {
-                    match host_target() {
-                        Ok(triple) => host.push_str(triple.as_view())
-                        Err(e) => {
-                            self.errors.add("kern.mod", 0usize, 0usize, "BUILD_IO", "cannot determine host target")
-                            return
-                        }
-                    }
-                }
-                if !host.equals(defaults.target.as_view()) {
-                    self.errors.add("kern.mod", 0usize, 0usize, "PROJECT_INVALID", "dev requires the target to match the host")
-                    return
-                }
-                cfg.target.push_str(host.as_view())
-                self.graph.codegen_target = replace(defaults.target, str.String.new())
             }
         } else if cfg.files.len() == 0usize {
             self.errors.add("", 0usize, 0usize, "PROJECT_NOT_FOUND", "no kern.mod or named files")
             return
+        }
+        // A hosted manifest may omit the CPU, as may a named file.
+        native := !self.action.equals("check") && !(self.action.equals("test") && cfg.interp_tests)
+        if defaults.target.len() != 0usize || native {
+            if host.len() == 0usize {
+                match host_target() {
+                    Ok(triple) => host.push_str(triple.as_view())
+                    Err(e) => {
+                        self.errors.add("kern.mod", 0usize, 0usize, "BUILD_IO", "cannot determine host target")
+                        return
+                    }
+                }
+            }
+            if defaults.target.len() != 0usize && !host.equals(defaults.target.as_view()) {
+                self.errors.add("kern.mod", 0usize, 0usize, "PROJECT_INVALID", "dev requires the target to match the host")
+                return
+            }
+            cfg.target.push_str(host.as_view())
+            self.graph.codegen_target = str.String.from(host.as_view())
         }
         cfg.opt = opt
         if cfg.opt == 0usize { cfg.opt = defaults.opt }

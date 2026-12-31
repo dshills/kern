@@ -16,6 +16,15 @@ out="$root/dist/bootstrap"
 seed=${KERN_FRONT:-"$out/kern-front"}
 emit_flags=(--release)
 build_flags=(--opt=release)
+# Build for the shell's host even when the seed or Clang runs under
+# translation. The resulting compiler must select this CPU on its own.
+case $(uname -sm) in
+    'Darwin arm64') target=aarch64-apple-macosx ;;
+    'Darwin x86_64') target=x86_64-apple-macosx ;;
+    'Linux aarch64') target=aarch64-unknown-linux-gnu ;;
+    'Linux x86_64') target=x86_64-unknown-linux-gnu ;;
+    *) echo 'Expected an arm64 or x86-64 Linux or macOS host.' >&2; exit 2 ;;
+esac
 pin=
 # Keep the verified input separate from the replaceable working compiler.
 # A partial installation must never silently select a different compiler.
@@ -67,17 +76,17 @@ EOF
 chmod +x "$tmp/bin/go"
 export KERN_GO_INVOKED="$tmp/go-invoked" PATH="$tmp/bin:$PATH"
 emit() {
-    "$1" emit-llvm "${emit_flags[@]}" --std "$root/std" selfhost/main.kern > "$2"
+    "$1" emit-llvm "${emit_flags[@]}" "${@:3}" --std "$root/std" selfhost/main.kern > "$2"
     test -s "$2"
 }
 # Match the driver basename. On macOS the linker uses it as the
 # identifier in the ad hoc signature, so it affects the final bytes.
 link_compiler() {
-    clang -Wno-override-module -fno-omit-frame-pointer -O2 "$tmp/program.ll" \
+    clang -target "$target" -Wno-override-module -fno-omit-frame-pointer -O2 "$tmp/program.ll" \
         "$root/runtime/hosted/src/kern_rt.c" -lpthread -lm -o "$tmp/program"
     mv "$tmp/program" "$1"
 }
-emit "$tmp/stage1" "$tmp/program.ll"
+emit "$tmp/stage1" "$tmp/program.ll" "--target=$target"
 link_compiler "$tmp/stage2"
 echo "Stage 2  $(digest "$tmp/stage2")"
 mv "$tmp/program.ll" "$tmp/initial.ll"

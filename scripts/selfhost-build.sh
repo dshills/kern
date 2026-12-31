@@ -46,6 +46,8 @@ if [[ $emitter == emit-tests ]]; then sources+=("$root/selfhost/test_runner.c");
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "$front" "$emitter" "${front_flags[@]}" "$@" > "$tmp/program.ll"
+target=$(sed -n '1s/^target triple = "\([^"]*\)"$/\1/p;1q' "$tmp/program.ll")
+if [[ -n $target ]]; then runtime_flags+=(-target "$target"); fi
 if [[ -n $sanitizer ]]; then
     # Clang adds sanitizer attributes to C functions. LLVM input already
     # passed the frontend, so mark every Kern function before optimization.

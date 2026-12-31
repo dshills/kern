@@ -15,6 +15,8 @@ import (
 // A successful host build alone cannot distinguish a forwarded target
 // from Clang's default. Check every job, including cache probes on hits.
 func TestSelfhostBuildTarget(t *testing.T) {
+	// Build the test compiler before installing the Clang wrapper.
+	t.Setenv("KERN_FRONT", frontBinaryAt(t, "debug"))
 	dir, write, _ := selfhostJSONProject(t)
 	clang, err := exec.LookPath("clang")
 	if err != nil {
@@ -22,6 +24,11 @@ func TestSelfhostBuildTarget(t *testing.T) {
 	}
 	write("clang", `#!/bin/sh
 printf '%s\n' "$*" >> jobs
+# Model a driver with a different default CPU, even on a native test host.
+case " $* " in
+  *" -target $EXPECTED_CPU "*|*" --target=$EXPECTED_CPU "*) ;;
+  *) exit 90 ;;
+esac
 exec "$REAL_CLANG" "$@"
 `)
 	if err := os.Chmod(filepath.Join(dir, "clang"), 0700); err != nil {
@@ -31,6 +38,7 @@ exec "$REAL_CLANG" "$@"
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("KERN_NO_RUNTIME_CACHE", "")
 	host := native.HostTriple()
+	t.Setenv("EXPECTED_CPU", host)
 	write("app.kern", "module demo\nfunc main() { print_u64(42u64) }\n")
 	manifest := func(triple string) {
 		write("kern.mod", fmt.Sprintf(`{"entry":"app.kern","target":%q,"output":"app"}`, triple))
@@ -71,6 +79,21 @@ exec "$REAL_CLANG" "$@"
 		if out, err := exec.CommandContext(t.Context(), filepath.Join(dir, "app")).Output(); err != nil || string(out) != "42" {
 			t.Fatalf("%v: executable returned %q, %v", flags, out, err)
 		}
+	}
+	write("kern.mod", `{"entry":"app.kern","output":"app"}`)
+	build("link", "--emit-llvm=implicit.ll")
+	if ir, err := os.ReadFile(filepath.Join(dir, "implicit.ll")); err != nil || !strings.HasPrefix(string(ir), fmt.Sprintf("target triple = %q\n", host)) {
+		t.Fatalf("missing implicit host triple %q: %v %.120s", host, err, ir)
+	}
+	build("ir link preprocess probe-ir probe-runtime runtime", "--cache=implicit")
+	build("link preprocess probe-ir probe-runtime", "--cache=implicit")
+	write("app_test.kern", "module demo\nfunc test_ok() { expect(true) }\n")
+	dev := nativeDev(t, dir, "--stdio")
+	if r := dev("run"); !r.OK || r.Result == nil || r.Result.Run == nil || r.Result.Run.Stdout != "42" {
+		t.Fatalf("implicit dev run: %+v %v", r.Result, r.Diagnostics)
+	}
+	if r := dev("test"); !r.OK || r.Result == nil || r.Result.Tests == nil || r.Result.Tests.Pass != 1 {
+		t.Fatalf("implicit dev test: %+v %v", r.Result, r.Diagnostics)
 	}
 	manifest(host)
 	build("link", "--env=hosted")

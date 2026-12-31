@@ -1,5 +1,28 @@
 module resolve
 
+func test_elf_target() {
+    var header: [20]u8 = zero()
+    header[0usize] = 127u8
+    header[1usize] = 69u8
+    header[2usize] = 76u8
+    header[3usize] = 70u8
+    header[4usize] = 2u8
+    header[5usize] = 1u8
+    header[18usize] = 183u8
+    match elf_target(header[:]) {
+        Some(cpu) => expect(cpu.equals("aarch64-unknown-linux-gnu"))
+        None => expect(false)
+    }
+    header[18usize] = 62u8
+    match elf_target(header[:]) {
+        Some(cpu) => expect(cpu.equals("x86_64-unknown-linux-gnu"))
+        None => expect(false)
+    }
+    match elf_target(header[:19usize]) { Some(cpu) => expect(false); None => {} }
+    header[5usize] = 2u8
+    match elf_target(header[:]) { Some(cpu) => expect(false); None => {} }
+}
+
 func test_link_job() {
     check_link_job("/tmp/dev project/all.o", "/tmp/dev project/app")
 }

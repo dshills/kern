@@ -8,7 +8,35 @@ import "std/json"
 import "std/process"
 import "std/str"
 
+// A child uname can run on a different CPU under Linux user emulation.
+// Read e_machine from the running compiler's little-endian ELF64 header.
+func elf_target(header: view[]u8) -> Option[str.String] {
+    if len(header) < 20usize || header[0usize] != 127u8 || !str.equal(header[1usize:4usize], "ELF") ||
+        header[4usize] != 2u8 || header[5usize] != 1u8 { return None }
+    machine := load_le[u16](header, 18usize)
+    if machine == 62u16 { return Some(str.String.from("x86_64-unknown-linux-gnu")) }
+    if machine == 183u16 { return Some(str.String.from("aarch64-unknown-linux-gnu")) }
+    return None
+}
+
 func host_target() -> Result[str.String, io.IoErr] {
+    match io.open_read("/proc/self/exe") {
+        Ok(file) => {
+            var header: [20]u8 = zero()
+            used := 0usize
+            while used < 20usize {
+                n := file.read(header[used:])?
+                if n == 0usize { return Err(io.err_of(5i32)) }
+                used = used + n
+            }
+            match elf_target(header[:]) {
+                Some(triple) => return Ok(triple)
+                None => return Err(io.err_of(22i32))
+            }
+        }
+        Err(e) => {}
+    }
+    // macOS (including Rosetta) and Linux without procfs.
     cmd := process.Command.new("/usr/bin/uname")
     cmd.arg("-sm")
     result := cmd.output("")?

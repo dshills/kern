@@ -181,9 +181,11 @@ The `--check-only` mode rejects these code generation flags.
 `build`, `emit-llvm` and `emit-tests` accept the same four
 [hosted triples as assembly](#inspecting-generated-code). A command-line
 `--target=TRIPLE` overrides the manifest. With neither setting, the driver
-keeps the host defaults. The only supported environment is `hosted`.
+uses the running compiler's CPU. Linux reads the ELF machine type from
+`/proc/self/exe` because a child `uname` can run outside user-mode emulation.
+On macOS and Linux without procfs, the driver uses `uname -sm`.
 
-An explicit target selects the C calling convention and appears in each
+The selected target determines the C calling convention and appears in each
 LLVM module, including cached units. The driver also passes it to Clang
 when probing the compiler, preprocessing the runtime, compiling objects
 and linking. A cross-build needs headers, libraries and a linker for the
@@ -204,6 +206,23 @@ link the other host's LLVM with its local runtime and rebuild the compiler.
 For a binary comparison, use the same names as the rebuild script. Linux
 records `program.ll` in the symbol table and macOS uses the output name
 `program` in the linker signature.
+
+To exercise a second CPU on the same OS, configure Clang on `PATH` with
+the destination's sysroot and linker. Run one of these from the checkout
+after a native rebuild. On Apple silicon the Intel example needs Rosetta.
+On x86-64 Linux set `ARM64_ROOT` to the directory containing the guest
+`lib/ld-linux-aarch64.so.1`.
+
+```sh
+scripts/selfhost-cross-test.sh x86_64-apple-macosx
+scripts/selfhost-cross-test.sh aarch64-unknown-linux-gnu qemu-aarch64 -L "$ARM64_ROOT"
+```
+
+The [cross test](../scripts/selfhost-cross-test.sh) passes an explicit target
+only to the initial compiler. It checks executable headers, compares LLVM
+across the rebuild, exercises a narrow C callback at `-O2` and runs each
+compiler test by ordinal. This avoids system-wide emulator registration.
+The native rebuild separately tests the supervisor that launches children.
 
 ### Native editor support
 

@@ -199,7 +199,9 @@ Clang needs the destination's headers, libraries and linker. To generate
 LLVM without linking, use `emit-llvm --target=aarch64-unknown-linux-gnu`.
 The [hosted targets](../selfhost/PLAN.md#hosted-build-targets) cover
 x86-64 and ARM64 on Linux and macOS. Use the host target for `run`,
-`test` and `dev`.
+`test` and `dev`. Without a target, hosted builds follow the running
+compiler's CPU. For example, an Intel compiler running under Rosetta
+produces an Intel executable even if Clang defaults to Apple silicon.
 
 **Boot an image without an OS.** The Kern-built driver checks calls against
 the bare-metal runtime before linking. From the repository root, try

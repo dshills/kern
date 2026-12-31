@@ -529,10 +529,8 @@ func finish_copy(file: own io.File, data: view[]u8, mode: u32, temp: view[]u8, d
 
 func native_command(cfg: view[Driver], release: bool) -> process.Command {
     cc := process.Command.new("clang")
-    if cfg.target.len() != 0usize {
-        cc.arg("-target")
-        cc.arg(cfg.target.as_view())
-    }
+    cc.arg("-target")
+    cc.arg(cfg.target.as_view())
     cc.arg("-Wno-override-module")
     cc.arg("-fno-omit-frame-pointer")
     if cfg.debugger { cc.arg("-g") }

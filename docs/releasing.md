@@ -81,8 +81,9 @@ kern build --target=wasm64 -o math.wasm math.kern
 ```
 
 A successful build writes `math.wasm` silently. Confirm that a Memory64
-host gets 42 from `twice(21)`. The self-hosted bootstrap compiler does
-not implement this target.
+host gets 42 from `twice(21)`. Repeat with the self-hosted kit using
+its bundled Wasm support source. See the [Wasm64 report](reports/wasm64.md)
+for the engines tested with both compilers.
 
 ## Web graphics qualification
 
