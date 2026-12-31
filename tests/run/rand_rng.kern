@@ -66,6 +66,11 @@ func main() -> i32 {
     row("below(2^63 + 1):", out5)
     for i in 0usize..3usize { out3[i] = c.next_u64() }
     row("the numbers after those draws:", out3)
+    // For 2^64 - 1 only zero is rejected. This state draws 1 (exactly
+    // the threshold) then 5761, so rejecting the first draw is observable.
+    edge := rand.Rng.from_state([1u64, 9037623572223672684u64, 0u64, 0u64])
+    expect(edge.below(18446744073709551615u64) == 1u64)
+    expect(edge.next_u64() == 5761u64)
     // a sequence saved and taken up again
     saved := c.state()
     resumed := rand.Rng.from_state(saved)

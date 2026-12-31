@@ -309,6 +309,8 @@ To spread retries across clients, give each client a differently seeded
 `rand.Rng`. Each call to `next_jittered(rng)` advances the same sequence
 and returns a uniform delay from zero through the current delay, inclusive.
 The caller decides whether to sleep and how many times to retry.
+When converting a delay to a deadline, leave room for the current clock
+reading. `time.after(delay)` traps if the sum exceeds `u64` nanoseconds.
 
 ## Rate limiting (`std/ratelimit`)
 
