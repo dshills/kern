@@ -1,0 +1,83 @@
+//! phase: 6
+//! expect: output graph_fixed
+//! env: freestanding
+// graph.closure_into on bare metal with no heap: the workspace is four
+// arrays on the stack. A bad root and a short slice are refused with every
+// entry left as it was; the same workspace then orders one closure and,
+// without being cleared, another. The budgets hold each function here to no
+// allocation sites of its own.
+module fs
+import "std/graph"
+
+const ROOM: usize = 6usize
+// Neither a node of the graph nor a state of the walk.
+const MARK: usize = 77usize
+const STATE_MARK: u8 = 9u8
+
+struct Work nocopy {
+    state: [6]u8
+    next: [6]usize
+    path: [6]usize
+    sorted: [6]usize
+}
+
+impl Work {
+    budget { allocations 0 }
+    func untouched(view self) -> bool {
+        for i in 0usize..ROOM {
+            if self.state[i] != STATE_MARK || self.next[i] != MARK { return false }
+            if self.path[i] != MARK || self.sorted[i] != MARK { return false }
+        }
+        return true
+    }
+}
+
+// order closes over the roots with the first room entries of w.sorted, and
+// prints the outcome and whether w is still as main made it.
+budget { allocations 0 }
+func order(label: view[]u8, w: edit[Work], room: usize, roots: view[]usize) {
+    // 0 needs 2 and 1, 1 and 2 need 3, 4 needs 2.
+    offsets := [0usize, 2usize, 3usize, 4usize, 4usize, 5usize]
+    prereqs := [2usize, 1usize, 3usize, 3usize, 2usize]
+    r := graph.closure_into(offsets, prereqs, roots, w.state, w.next, w.path, w.sorted[0usize:room])
+    print_str(label)
+    print_str(":")
+    match r {
+        Ok(count) => {
+            for id in w.sorted[0usize:count] { print_str(" "); print_u64(u64(id)) }
+        }
+        Err(e) => {
+            match e {
+                Invalid(why) => {
+                    match why {
+                        BadRoot(at) => { print_str(" bad root at "); print_u64(u64(at)) }
+                        _ => print_str(" bad graph")
+                    }
+                }
+                Short(nodes) => { print_str(" short, needs "); print_u64(u64(nodes)) }
+                Cyclic(found) => print_str(" cycle")
+            }
+        }
+    }
+    if w.untouched() { print_str(", untouched") } else { print_str(", written") }
+    println()
+}
+
+budget { allocations 0 }
+func main() -> i32 {
+    var w: Work = Work { state: zero(), next: zero(), path: zero(), sorted: zero() }
+    for i in 0usize..ROOM {
+        w.state[i] = STATE_MARK
+        w.next[i] = MARK
+        w.path[i] = MARK
+        w.sorted[i] = MARK
+    }
+    outside := [4usize, 5usize]
+    four := [4usize]
+    zero_four := [0usize, 4usize]
+    order("root outside", w, ROOM, outside)
+    order("one entry short", w, 4usize, four)
+    order("4 needs", w, ROOM, four)
+    order("0 and 4 need", w, ROOM, zero_four)
+    return 0i32
+}

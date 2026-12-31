@@ -1,0 +1,5 @@
+root outside: bad root at 1, untouched
+one entry short: short, needs 5, untouched
+4 needs: 3 2 4, written
+0 and 4 need: 3 2 1 0 4, written
+{"halt":{"code":0}}
