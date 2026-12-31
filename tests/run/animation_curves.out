@@ -45,3 +45,8 @@ catmull_endpoints_and_controls bad=0
 catmull_polynomials bad=0
 catmull_symmetry bad=0
 catmull_c1_join bad=0
+-- numerical stability
+normalize_extreme_endpoints bad=0
+catmull_large_controls bad=0
+catmull_large_offsets bad=0
+extreme_bezier_and_nonfinite_endpoints bad=0

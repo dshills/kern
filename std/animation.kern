@@ -3,15 +3,37 @@
 // Imported with `import "std/animation"`; every declaration is exported
 // (spec/types.md §1).
 //
-// Finite input contract:
+// Finite input contract and floating-point behavior:
 //   All functions assume finite IEEE-754 `f64` inputs (neither NaN nor
-//   +/-Inf) whose intermediate sums, differences, and products do not
-//   overflow `f64`. No function allocates, traps, or uses `unsafe`.
+//   +/-Inf). No function allocates, traps, or uses `unsafe`.
 //
-//   - Unit-domain functions clamp finite `t <= 0.0` to `+0.0` (canonicalizing
-//     `-0.0` to `+0.0`) and finite `t >= 1.0` to `1.0`.
-//   - Non-finite inputs are outside the contract: NaN propagates through
-//     IEEE-754 arithmetic rather than being coerced to a finite endpoint.
+//   - `normalize`, `lerp_clamped`, all unit-domain easings, `smoothstep_range`,
+//     `smootherstep_range`, and `cubic_bezier` are overflow-free across all
+//     finite `f64` inputs. `lerp` may overflow when extrapolating outside
+//     `[0.0, 1.0]`, and `catmull_rom` avoids spurious intermediate overflow via
+//     power-of-two rescaling, overflowing to signed infinity only when the
+//     true overshooting spline value itself exceeds finite `f64` range.
+//   - Unit-domain functions clamp `t <= 0.0` (including `-0.0` and `-Inf`) to
+//     `+0.0` and `t >= 1.0` (including `+Inf`) to `1.0`.
+//   - Algebraic properties (such as reversal symmetry, polynomial reproduction,
+//     and monotonicity of `cubic_bezier` for monotonic control sequences) hold
+//     up to IEEE-754 `f64` rounding; in particular, `cubic_bezier` does not
+//     enforce strict bitwise monotonicity and may exhibit tiny local
+//     reversals between closely spaced `t` values.
+//   - Non-finite inputs are outside the finite contract:
+//       * `NaN` in `t` (or any `normalize` or `lerp` argument) propagates as
+//         `NaN` rather than being coerced to a finite endpoint.
+//       * At clamped endpoints (`t <= 0.0` or `t >= 1.0`, including `+/-Inf`),
+//         `cubic_bezier` and `catmull_rom` return the selected endpoint control
+//         directly without inspecting the remaining controls, so non-finite
+//         unused controls (including `NaN` or `+/-Inf`) are not propagated
+//         there.
+//       * `lerp` delegates to `std/math.lerp`, which propagates `NaN` from any
+//         argument even at `t == 0.0` or `t == 1.0`, while returning exact `a`
+//         or `b` at those endpoints even if the opposite endpoint is infinite.
+//       * In `normalize(time, start, end)`, `time = +/-Inf` clamps to `0.0` or
+//         `1.0` against finite bounds; infinite bounds follow IEEE-754
+//         comparisons and arithmetic and may yield `0.0`, `1.0`, or `NaN`.
 //   - `normalize(time, start, end)` handles forward (`start < end`), reversed
 //     (`start > end`), and degenerate (`start == end`) ranges without dividing
 //     by zero; for `start == end`, finite `time < start` yields `0.0` and
@@ -20,8 +42,8 @@ module animation
 import "std/math"
 
 // clamp_unit clamps `t` into the closed unit interval `[0.0, 1.0]`.
-// Finite values `<= 0.0` (including `-0.0`) return `+0.0`; finite values
-// `>= 1.0` return `1.0`. NaN propagates unchanged.
+// Values `<= 0.0` (including `-0.0` and `-Inf`) return `+0.0`; values `>= 1.0`
+// (including `+Inf`) return `1.0`. NaN propagates unchanged.
 func clamp_unit(t: f64) -> f64 {
     if t <= 0.0f64 { return 0.0f64 }
     if t >= 1.0f64 { return 1.0f64 }
@@ -33,24 +55,28 @@ func clamp_unit(t: f64) -> f64 {
 //
 // Supports forward ranges (`start < end`), reversed ranges (`start > end`),
 // and zero-length ranges (`start == end`, returning `0.0` when `time < start`
-// and `1.0` when `time >= start`) without dividing by zero.
-// Assumes finite inputs whose difference `end - start` does not overflow `f64`.
+// and `1.0` when `time >= start`) without dividing by zero. Handles all finite
+// `f64` inputs without intermediate overflow by rescaling with `0.5` when
+// `end - start` overflows across opposite extreme endpoints. Outside the finite
+// contract, any `NaN` propagates, `time = +/-Inf` clamps against finite bounds,
+// and infinite bounds follow IEEE-754 comparisons and arithmetic.
 func normalize(time: f64, start: f64, end: f64) -> f64 {
     if start < end {
         if time <= start { return 0.0f64 }
         if time >= end { return 1.0f64 }
-        return clamp_unit((time - start) / (end - start))
-    }
-    if start > end {
+    } else if start > end {
         if time >= start { return 0.0f64 }
         if time <= end { return 1.0f64 }
-        return clamp_unit((time - start) / (end - start))
+    } else {
+        if time < start && start == end { return 0.0f64 }
+        if time >= start && start == end { return 1.0f64 }
+        return time - start - end
     }
-    if start == end {
-        if time < start { return 0.0f64 }
-        if time >= start { return 1.0f64 }
+    span := end - start
+    if !math.is_finite(span) {
+        return clamp_unit((0.5f64 * time - 0.5f64 * start) / (0.5f64 * end - 0.5f64 * start))
     }
-    return time - start - end
+    return clamp_unit((time - start) / span)
 }
 
 // lerp performs unclamped linear interpolation between `a` (at `t == 0.0`)
@@ -160,9 +186,16 @@ func smootherstep_range(edge0: f64, edge1: f64, x: f64) -> f64 {
 //   B(u) = (1-u)^3*p0 + 3*(1-u)^2*u*p1 + 3*(1-u)*u^2*p2 + u^3*p3.
 //
 // Returns exact `p0` for `t <= 0.0`, exact `p3` for `t >= 1.0`, and exact
-// `p0` whenever all four control values are equal. The result always lies
-// within `[min(p0..p3), max(p0..p3)]` (convex hull property) and satisfies
-// reversal symmetry up to rounding: `cubic_bezier(p0, p1, p2, p3, u) == cubic_bezier(p3, p2, p1, p0, 1 - u)`.
+// `p0` whenever all four control values are equal. For finite control values,
+// de Casteljau evaluation via `lerp` never overflows and stays within
+// `[min(p0..p3), max(p0..p3)]` (convex hull property). Reversal symmetry
+// (`cubic_bezier(p0, p1, p2, p3, u) == cubic_bezier(p3, p2, p1, p0, 1 - u)`)
+// and monotonicity for monotonic control sequences hold up to IEEE-754 `f64`
+// rounding; closely spaced `t` values may exhibit tiny local
+// monotonicity reversals, and strict bitwise monotonicity is not enforced.
+// Outside the finite contract, `t <= 0.0` (including `-Inf`) returns `p0` and
+// `t >= 1.0` (including `+Inf`) returns `p3` directly without inspecting the
+// remaining control values.
 func cubic_bezier(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
     u := clamp_unit(t)
     if u == 0.0f64 { return p0 }
@@ -180,18 +213,54 @@ func cubic_bezier(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
 //
 // The segment interpolates from `p1` (at `t <= 0.0`) to `p2` (at `t >= 1.0`),
 // using `p0` and `p3` to define the endpoint tangents `0.5 * (p2 - p0)` and
-// `0.5 * (p3 - p1)`. Returns exact `p1` at `t <= 0.0`, exact `p2` at
-// `t >= 1.0`, and exact `p1` when all four control values are equal.
-// Reproduces constant, linear, and quadratic polynomials and satisfies
-// reversal symmetry `catmull_rom(p0, p1, p2, p3, u) == catmull_rom(p3, p2, p1, p0, 1 - u)`.
+// `0.5 * (p3 - p1)`. Evaluated in stable second-difference form anchored to
+// `[p1, p2]` so common large offsets preserve precision without catastrophic
+// cancellation, and rescaled by exact powers of two (`0.125` / `8.0`) when
+// `8.0 * max(|p_i|)` would overflow so large representable controls do not
+// spuriously overflow. Because uniform Catmull-Rom can overshoot its controls
+// by up to `1.25x`, extreme controls whose true spline value exceeds `f64`
+// range overflow to signed infinity.
+//
+// Returns exact `p1` at `t <= 0.0`, exact `p2` at `t >= 1.0`, and exact `p1`
+// when all four control values are equal. Constant, linear, and quadratic
+// reproduction and reversal symmetry
+// (`catmull_rom(p0, p1, p2, p3, u) == catmull_rom(p3, p2, p1, p0, 1 - u)`)
+// hold up to IEEE-754 `f64` rounding. Outside the finite contract, `t <= 0.0`
+// (including `-Inf`) returns `p1` and `t >= 1.0` (including `+Inf`) returns
+// `p2` directly without inspecting the remaining control values.
 func catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
     u := clamp_unit(t)
     if u == 0.0f64 { return p1 }
     if u == 1.0f64 { return p2 }
     if p0 == p1 && p1 == p2 && p2 == p3 && u == u { return p1 }
-    a0 := 2.0f64 * p1
-    a1 := p2 - p0
-    a2 := 2.0f64 * p0 - 5.0f64 * p1 + 4.0f64 * p2 - p3
-    a3 := 3.0f64 * (p1 - p2) + p3 - p0
-    return 0.5f64 * (a0 + u * (a1 + u * (a2 + u * a3)))
+    var q0: f64 = p0
+    var q1: f64 = p1
+    var q2: f64 = p2
+    var q3: f64 = p3
+    var inv_scale: f64 = 1.0f64
+    peak := math.max(math.max(math.abs(p0), math.abs(p1)), math.max(math.abs(p2), math.abs(p3)))
+    if math.is_finite(peak) && !math.is_finite(8.0f64 * peak) {
+        q0 = 0.125f64 * p0
+        q1 = 0.125f64 * p1
+        q2 = 0.125f64 * p2
+        q3 = 0.125f64 * p3
+        inv_scale = 8.0f64
+    }
+    d0 := q1 - q0
+    d1 := q2 - q1
+    d2 := q3 - q2
+    c1 := d0 - d1
+    c2 := d1 - d2
+    corr := 0.5f64 * (u * (1.0f64 - u)) * lerp(c1, c2, u)
+    crosses := (q1 <= 0.0f64 && q2 >= 0.0f64) || (q1 >= 0.0f64 && q2 <= 0.0f64)
+    var val: f64 = 0.0f64
+    if crosses || math.is_inf(q1) || math.is_inf(q2) {
+        val = lerp(q1, q2, u) + corr
+    } else if u <= 0.5f64 {
+        val = q1 + (u * d1 + corr)
+    } else {
+        val = q2 + (corr - (1.0f64 - u) * d1)
+    }
+    if inv_scale != 1.0f64 { return inv_scale * val }
+    return val
 }

@@ -7,7 +7,15 @@
 // value identities.
 module t
 import "std/animation"
+import "std/math"
 import "std/str"
+
+func parsed(s: view[]u8) -> f64 {
+    match str.parse_f64(s) {
+        Some(v) => return v
+        None => trap()
+    }
+}
 
 func abs_f64(x: f64) -> f64 {
     if x < 0.0f64 { return -x }
@@ -385,9 +393,159 @@ func check_catmull_rom() {
     report("catmull_c1_join", bad_c1)
 }
 
+func check_numerical_stability() {
+    print_str("-- numerical stability\n")
+
+    dbl_max := parsed("1.7976931348623157e308")
+    dbl_sub := parsed("5e-324")
+    big_1e308 := parsed("1e308")
+    big_1e300 := parsed("1e300")
+    pos_inf := dbl_max * 2.0f64
+    neg_inf := -pos_inf
+    nan := 0.0f64 / 0.0f64
+
+    // normalize: opposite extreme finite endpoints (forward, reversed, asymmetric) and subnormals.
+    var bad_norm_ext: u64 = 0u64
+    if animation.normalize(0.0f64, -dbl_max, dbl_max) != 0.5f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    if animation.normalize(-0.5f64 * dbl_max, -dbl_max, dbl_max) != 0.25f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    if animation.normalize(0.5f64 * dbl_max, -dbl_max, dbl_max) != 0.75f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    if animation.normalize(-dbl_max, -dbl_max, dbl_max) != 0.0f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    if animation.normalize(dbl_max, -dbl_max, dbl_max) != 1.0f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    // Reversed extreme range [dbl_max, -dbl_max].
+    if animation.normalize(0.0f64, dbl_max, -dbl_max) != 0.5f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    if animation.normalize(0.5f64 * dbl_max, dbl_max, -dbl_max) != 0.25f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    if animation.normalize(-0.5f64 * dbl_max, dbl_max, -dbl_max) != 0.75f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    if animation.normalize(dbl_max, dbl_max, -dbl_max) != 0.0f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    if animation.normalize(-dbl_max, dbl_max, -dbl_max) != 1.0f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    // Asymmetric opposite extremes where end - start overflows.
+    asym := animation.normalize(0.0f64, -dbl_max, big_1e300)
+    if !math.is_finite(asym) || asym <= 0.99999999f64 || asym >= 1.0f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    near_lo := animation.normalize(-big_1e308 + big_1e300, -big_1e308, big_1e308)
+    near_hi := animation.normalize(big_1e308 - big_1e300, -big_1e308, big_1e308)
+    if !near(near_lo, parsed("5e-9"), parsed("1e-15")) { bad_norm_ext = bad_norm_ext + 1u64 }
+    if !near(near_hi, 1.0f64 - parsed("5e-9"), parsed("1e-15")) { bad_norm_ext = bad_norm_ext + 1u64 }
+    // Subnormal range must remain exact without premature halving underflow.
+    if animation.normalize(0.0f64, -dbl_sub, dbl_sub) != 0.5f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    if animation.normalize(dbl_sub, 0.0f64, 4.0f64 * dbl_sub) != 0.25f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    // smoothstep_range / smootherstep_range inherit extreme-range stability.
+    if animation.smoothstep_range(-dbl_max, dbl_max, 0.0f64) != 0.5f64 { bad_norm_ext = bad_norm_ext + 1u64 }
+    if animation.smootherstep_range(-dbl_max, dbl_max, 0.5f64 * dbl_max) != animation.smootherstep(0.75f64) {
+        bad_norm_ext = bad_norm_ext + 1u64
+    }
+    report("normalize_extreme_endpoints", bad_norm_ext)
+
+    // catmull_rom: large representable controls avoid spurious overflow; genuine overshoot overflows to signed Inf.
+    var bad_cr_large: u64 = 0u64
+    if animation.catmull_rom(-big_1e308, big_1e308, big_1e308, -big_1e308, 0.5f64) != parsed("1.25e308") {
+        bad_cr_large = bad_cr_large + 1u64
+    }
+    if animation.catmull_rom(-big_1e308, big_1e308, -big_1e308, big_1e308, 0.25f64) != parsed("6.875e307") {
+        bad_cr_large = bad_cr_large + 1u64
+    }
+    if animation.catmull_rom(-big_1e308, big_1e308, -big_1e308, big_1e308, 0.5f64) != 0.0f64 {
+        bad_cr_large = bad_cr_large + 1u64
+    }
+    if animation.catmull_rom(-dbl_max, 0.5f64 * dbl_max, 0.5f64 * dbl_max, -dbl_max, 0.5f64) != 0.6875f64 * dbl_max {
+        bad_cr_large = bad_cr_large + 1u64
+    }
+    if animation.catmull_rom(dbl_max, 0.0f64, 0.0f64, dbl_max, 0.5f64) != -0.125f64 * dbl_max {
+        bad_cr_large = bad_cr_large + 1u64
+    }
+    if animation.catmull_rom(dbl_max, dbl_max, 0.0f64, 0.0f64, 0.5f64) != 0.5f64 * dbl_max {
+        bad_cr_large = bad_cr_large + 1u64
+    }
+    big_1p6e308 := parsed("1.6e308")
+    small_u_big := animation.catmull_rom(-big_1p6e308, big_1p6e308, big_1p6e308, -big_1p6e308, 0.01f64)
+    if !math.is_finite(small_u_big) || !near(small_u_big, parsed("1.61584e308"), parsed("1e294")) {
+        bad_cr_large = bad_cr_large + 1u64
+    }
+    // Reversal symmetry at extreme magnitude.
+    fwd_big := animation.catmull_rom(-big_1e308, big_1e308, 0.5f64 * big_1e308, -0.25f64 * big_1e308, 0.375f64)
+    rev_big := animation.catmull_rom(-0.25f64 * big_1e308, 0.5f64 * big_1e308, big_1e308, -big_1e308, 0.625f64)
+    if !math.is_finite(fwd_big) || !near(fwd_big, rev_big, parsed("1e294")) {
+        bad_cr_large = bad_cr_large + 1u64
+    }
+    // True overshoot past DBL_MAX (1.25 * DBL_MAX) overflows cleanly to signed infinity, not NaN.
+    ovf_pos := animation.catmull_rom(-dbl_max, dbl_max, dbl_max, -dbl_max, 0.5f64)
+    ovf_neg := animation.catmull_rom(dbl_max, -dbl_max, -dbl_max, dbl_max, 0.5f64)
+    if !(math.is_inf(ovf_pos) && ovf_pos > 0.0f64) { bad_cr_large = bad_cr_large + 1u64 }
+    if !(math.is_inf(ovf_neg) && ovf_neg < 0.0f64) { bad_cr_large = bad_cr_large + 1u64 }
+    report("catmull_large_controls", bad_cr_large)
+
+    // catmull_rom: common large offsets preserve small-delta precision without cancellation.
+    var bad_cr_off: u64 = 0u64
+    // Just below 2^50 (ULP = 0.125): 5*base jumps 3 exponents; naive formula collapses u=0.75/0.999 back to p1.
+    base_2p50 := 1125899906842614.0f64
+    if animation.catmull_rom(base_2p50, base_2p50 + 0.125f64, base_2p50 + 0.25f64, base_2p50 + 0.375f64, 0.75f64) != base_2p50 + 0.25f64 {
+        bad_cr_off = bad_cr_off + 1u64
+    }
+    if animation.catmull_rom(base_2p50, base_2p50 + 0.125f64, base_2p50 + 0.25f64, base_2p50 + 0.375f64, 1023.0f64 / 1024.0f64) != base_2p50 + 0.25f64 {
+        bad_cr_off = bad_cr_off + 1u64
+    }
+    // At 1e15 (ULP = 0.125): single-ULP bump (0, 0, 0.125, 0) at 0.5 has exact delta 0.0703125 -> rounds to +0.125.
+    base15 := 1000000000000000.0f64
+    if animation.catmull_rom(base15, base15, base15 + 0.125f64, base15, 0.5f64) != base15 + 0.125f64 {
+        bad_cr_off = bad_cr_off + 1u64
+    }
+    // Linear and quadratic reproduction at +/-1e15 and 1e9 with tiny deltas.
+    base9 := 1000000000.0f64
+    for k in 0u64..1025u64 {
+        u := f64(k) / 1024.0f64
+        if animation.catmull_rom(base15, base15 + 1.0f64, base15 + 2.0f64, base15 + 3.0f64, u) != animation.lerp(base15 + 1.0f64, base15 + 2.0f64, u) {
+            bad_cr_off = bad_cr_off + 1u64
+        }
+        if animation.catmull_rom(-base15, -base15 - 1.0f64, -base15 - 2.0f64, -base15 - 3.0f64, u) != animation.lerp(-base15 - 1.0f64, -base15 - 2.0f64, u) {
+            bad_cr_off = bad_cr_off + 1u64
+        }
+        q_got := animation.catmull_rom(base15, base15 + 0.125f64, base15 + 0.5f64, base15 + 1.125f64, u)
+        q_exp := base15 + 0.125f64 * (1.0f64 + u) * (1.0f64 + u)
+        if !near(q_got, q_exp, 0.125f64) { bad_cr_off = bad_cr_off + 1u64 }
+        if animation.catmull_rom(base9, base9 + 0.0001f64, base9 + 0.0002f64, base9 + 0.0003f64, u) != animation.lerp(base9 + 0.0001f64, base9 + 0.0002f64, u) {
+            bad_cr_off = bad_cr_off + 1u64
+        }
+    }
+    // Extreme offset near 1e308 (both rescaled and difference-stable).
+    step294 := parsed("1e294")
+    if animation.catmull_rom(big_1e308, big_1e308 + step294, big_1e308 + 2.0f64 * step294, big_1e308 + 3.0f64 * step294, 0.5f64) != big_1e308 + 1.5f64 * step294 {
+        bad_cr_off = bad_cr_off + 1u64
+    }
+    report("catmull_large_offsets", bad_cr_off)
+
+    // Extreme Bezier controls and documented non-finite endpoint behavior outside the finite contract.
+    var bad_contract: u64 = 0u64
+    if animation.cubic_bezier(-dbl_max, dbl_max, -dbl_max, dbl_max, 0.5f64) != 0.0f64 {
+        bad_contract = bad_contract + 1u64
+    }
+    bez_ext := animation.cubic_bezier(-dbl_max, -dbl_max, dbl_max, dbl_max, 0.25f64)
+    if !math.is_finite(bez_ext) || bez_ext < -dbl_max || bez_ext > dbl_max {
+        bad_contract = bad_contract + 1u64
+    }
+    if animation.clamp_unit(neg_inf) != 0.0f64 { bad_contract = bad_contract + 1u64 }
+    if animation.clamp_unit(pos_inf) != 1.0f64 { bad_contract = bad_contract + 1u64 }
+    if !math.is_nan(animation.clamp_unit(nan)) { bad_contract = bad_contract + 1u64 }
+    if animation.normalize(neg_inf, 2.0f64, 10.0f64) != 0.0f64 { bad_contract = bad_contract + 1u64 }
+    if animation.normalize(pos_inf, 2.0f64, 10.0f64) != 1.0f64 { bad_contract = bad_contract + 1u64 }
+    if !math.is_nan(animation.normalize(nan, 2.0f64, 10.0f64)) { bad_contract = bad_contract + 1u64 }
+    if !math.is_nan(animation.normalize(5.0f64, nan, 10.0f64)) { bad_contract = bad_contract + 1u64 }
+    if !math.is_nan(animation.normalize(5.0f64, 2.0f64, nan)) { bad_contract = bad_contract + 1u64 }
+    // Clamped endpoints return the endpoint control without inspecting unused controls.
+    if animation.cubic_bezier(1.0f64, nan, pos_inf, 4.0f64, 0.0f64) != 1.0f64 { bad_contract = bad_contract + 1u64 }
+    if animation.cubic_bezier(1.0f64, nan, pos_inf, 4.0f64, neg_inf) != 1.0f64 { bad_contract = bad_contract + 1u64 }
+    if animation.cubic_bezier(1.0f64, nan, pos_inf, 4.0f64, 1.0f64) != 4.0f64 { bad_contract = bad_contract + 1u64 }
+    if animation.cubic_bezier(1.0f64, nan, pos_inf, 4.0f64, pos_inf) != 4.0f64 { bad_contract = bad_contract + 1u64 }
+    if !math.is_nan(animation.cubic_bezier(1.0f64, 2.0f64, 3.0f64, 4.0f64, nan)) { bad_contract = bad_contract + 1u64 }
+    if animation.catmull_rom(nan, 2.0f64, 6.0f64, pos_inf, 0.0f64) != 2.0f64 { bad_contract = bad_contract + 1u64 }
+    if animation.catmull_rom(nan, 2.0f64, 6.0f64, pos_inf, neg_inf) != 2.0f64 { bad_contract = bad_contract + 1u64 }
+    if animation.catmull_rom(nan, 2.0f64, 6.0f64, pos_inf, 1.0f64) != 6.0f64 { bad_contract = bad_contract + 1u64 }
+    if animation.catmull_rom(nan, 2.0f64, 6.0f64, pos_inf, pos_inf) != 6.0f64 { bad_contract = bad_contract + 1u64 }
+    if !math.is_nan(animation.catmull_rom(0.0f64, 2.0f64, 6.0f64, 4.0f64, nan)) { bad_contract = bad_contract + 1u64 }
+    report("extreme_bezier_and_nonfinite_endpoints", bad_contract)
+}
+
 func main() {
     check_time_and_lerp()
     check_easings()
     check_cubic_bezier()
     check_catmull_rom()
+    check_numerical_stability()
 }
