@@ -6,10 +6,14 @@ impl Machine {
         size := representation(layouts, t).Size
         x := vm_read(self.memory.as_view(), self.operand(f, s.x), size)
         y := 0u64
-        if s.op != Widen && s.op != Truncate && s.op != Narrow && s.op != CountBits {
+        if s.op != Widen && s.op != Truncate && s.op != Narrow && s.op != CountBits &&
+            s.op != FloatNeg && s.op != ToFloat && s.op != FromFloat && s.op != Sqrt {
             y = vm_read(self.memory.as_view(), self.operand(f, s.y), representation(layouts, fn.step_type(s.y)).Size)
         }
-        result := vm_integer(s, t, x, y)
+        result := vm_ok(0u64)
+        if Floating(t) || s.op == ToFloat { result = self.float_number(s, t, x, y) } else {
+            result = vm_integer(s, t, x, y)
+        }
         if s.op == Optional {
             tag := 0u64
             if result.trap != NormalReturn { tag = 1u64 }
@@ -119,6 +123,9 @@ impl Machine {
         } else if op == DeferAccess {
             receiver := self.operand(f, s.x)
             self.put_pointer(dst, receiver)
+        } else if op == Decimal {
+            bits := self.decimal_bits(s.ty, fn.Strings.get(s.x).as_view())
+            vm_write(self.memory.as_edit(), dst, size, bits)
         } else if op == Literal {
             vm_literal(self.memory.as_edit(), dst, size, s)
         } else if op == Zero {
@@ -230,9 +237,15 @@ impl Machine {
         stride := representation(layouts, lane).Size
         left := self.operand(f, s.x)
         sum := 0u64
+        if s.op == SimdReduce && Floating(lane) {
+            if lane == Single { sum = self.pack32(-0.0f32) } else { sum = self.pack64(-0.0f64) }
+        }
         for j in 0usize..count {
             x := vm_read(self.memory.as_view(), left + j * stride, stride)
-            if s.op == SimdReduce { sum = wrapping_add(sum, x); continue }
+            if s.op == SimdReduce {
+                if Floating(lane) { sum = self.float_math(s.op, lane, sum, x) } else { sum = wrapping_add(sum, x) }
+                continue
+            }
             right := self.operand(f, s.y)
             y := vm_read(self.memory.as_view(), right + j * stride, stride)
             v := 0u64
@@ -242,6 +255,8 @@ impl Machine {
                 src := left
                 if n >= count { src = right; n = n - count }
                 v = vm_read(self.memory.as_view(), src + n * stride, stride)
+            } else if Floating(lane) && s.op <= SimdMul {
+                v = self.float_math(s.op, lane, x, y)
             } else if s.op == SimdAdd {
                 v = wrapping_add(x, y)
             } else if s.op == SimdSub {
@@ -263,10 +278,16 @@ impl Machine {
 // Compare only the active variant and the declared fields. Padding and
 // bytes left over from a previous iteration are not part of the value.
 impl Machine {
-    func same_value(view self, layouts: view[Vec[Layout]], ty: usize, a: usize, b: usize) -> bool {
+    func same_value(edit self, layouts: view[Vec[Layout]], ty: usize, a: usize, b: usize) -> bool {
         if ty < Aggregate {
             size := representation(layouts, ty).Size
-            return vm_read(self.memory.as_view(), a, size) == vm_read(self.memory.as_view(), b, size)
+            x := vm_read(self.memory.as_view(), a, size)
+            y := vm_read(self.memory.as_view(), b, size)
+            if Floating(ty) {
+                left := self.as_double(ty, x)
+                return left == self.as_double(ty, y)
+            }
+            return x == y
         }
         index := ty - Aggregate
         kind := layouts.get(index).Kind
@@ -298,7 +319,7 @@ impl Machine {
 }
 
 func vm_comparable(layouts: view[Vec[Layout]], ty: usize) -> bool {
-    if ty < Aggregate { return !Floating(ty) }
+    if ty < Aggregate { return true }
     kind := layouts.get(ty - Aggregate).Kind
     if kind != Fixed && kind != Record && kind != Tagged { return false }
     for j in 0usize..layouts.get(ty - Aggregate).Fields.len() {

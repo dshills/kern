@@ -13,17 +13,15 @@ accepted it. Agreement alone would have missed the bug.
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)
-matched the Go reference for 271 of 298 single-file hosted fixtures in
-`tests/run` and `tests/trap` in debug. It rejected 27 as unsupported.
-The release comparison excluded the 29 fixtures that require debug test
-hooks. Of the remaining 269, 243 matched and 26 were unsupported.
-Of the 27 unsupported debug cases, 16 stopped at runtime calls for memory
-mapping, signals or trap handlers, seven at floating-point operations,
-three at other type operations and one at inline assembly.
+matched the Go reference for 281 of 298 single-file hosted fixtures in
+`tests/run` and `tests/trap` in debug. The release comparison excluded 29
+fixtures that require debug test hooks and matched 252 of 269. Both modes
+rejected the same 17 programs before execution. Sixteen need memory
+mapping, signals or trap handlers. One uses inline assembly.
 These counts apply to interpreted execution only.
 
 The [regression tests](../../tests/selfhost_interpreter_test.go) pin the
-167 run and 104 trap fixtures, three freestanding examples and 48 generated
+177 run and 104 trap fixtures, three freestanding examples and 48 generated
 arithmetic programs. They use the suite's build modes for each fixture.
 The identity trap, for example, is a debug check. The tests compare exit
 status and both output streams, including trap locations. The compiler
@@ -31,6 +29,13 @@ runs with an empty `PATH` except for process fixtures that need a private
 directory of command links. A separate case checks that reachable inline
 assembly prevents even the first print while an unused function containing
 that assembly leaves execution unaffected.
+
+Separate checks pin integer-to-float rounding just past a midpoint,
+signed zero in SIMD reductions, NaN comparisons and the source line of
+failed conversions. The [floating-point implementation](../../selfhost/ir/interpret_float.kern)
+also has bit-level round-trip tests for negative zero, subnormal values
+and NaN payloads. The array copy test repeatedly clones nested arrays of
+boxes, mutates one copy and checks the original and its siblings.
 
 The [synchronization tests](../../tests/run/sync_basics.kern) cover one
 guest thread. They exercise timed waits, lock guards, channels, and

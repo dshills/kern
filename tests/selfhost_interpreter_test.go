@@ -105,13 +105,14 @@ func TestSelfhostInterpreter(t *testing.T) {
         arena_alloc_with arena_alloc_with_ctx arenain_poolin arith_forms
         assign_destroys_previous atomic_in_vec atomic_widths bitcount box_new_with
         box_new_with_ctx box_try_new box_try_new_oom capability_basic capability_stdlib
-        closure_basic const_array const_owners destruction_order eq_glue exit_code
-        exit_runs_no_destructors expect_true field_slots for_binding_copy
-        for_binding_edit for_cursor for_cursor_nested for_index for_nested_sequence
-        generic_func_value held_values hello iface_static_call in_alloc_with
-        inline_const_order inlined_params io_buffered io_file io_line_scan io_linebuf
-        io_lock_opens io_paths io_pipe_streams io_tree large_aggregates load_order map_in
-        map_in_diff map_order_kept map_rebuild_small map_reserve map_try map_try_oom
+        closure_basic const_array const_globals const_owners consts containers
+        destruction_order eq_glue exit_code exit_runs_no_destructors expect_true
+        field_slots float_text float_text_long for_binding_copy for_binding_edit
+        for_cursor for_cursor_nested for_index for_nested_sequence generic_func_value
+        held_values hello iface_static_call in_alloc_with inline_const_order
+        inlined_params io_buffered io_file io_line_scan io_linebuf io_lock_opens io_paths
+        io_pipe_streams io_tree json_float large_aggregates load_order map_in map_in_diff
+        map_order_kept map_rebuild_small map_reserve map_try map_try_oom
         match_accessor_field match_binding_edit match_binding_free match_owned_payload
         match_replace_owned match_try_owned match_try_variable net_addrs net_descriptors
         net_options net_poller net_poller_many net_scopes net_timeouts net_udp
@@ -122,14 +123,15 @@ func TestSelfhostInterpreter(t *testing.T) {
         raw_ptr raw_take regex_cost regex_groups regex_match regex_noalloc regex_syntax
         release_accessor runtime_try_new runtime_try_new_oom scope_exits
         scope_spawn_alloc_fails scoped_edit scoped_nested scoped_sum short_circuit
-        simd_and simd_mul simd_or simd_shuffle simd_sub simd_xor spawn_alloc_fails
-        spawn_fail_drop static_func_value std_dirs std_io std_io_streams std_json std_map
-        std_map_borrow std_map_remove_borrow std_process_env std_process_first_err
-        std_process_output std_process_output_faults std_process_pipes std_process_raw
-        std_process_run std_process_threads std_str std_str_format std_time
-        std_timeouts_output std_timeouts_pipe std_timeouts_wait std_utf8 store_order
-        str_edges str_word_scan string_escapes string_try string_try_oom swap_at
-        sync_basics sync_bounds_ok temp_member_drop temp_receiver_drop thread_queries tls
+        simd_add simd_and simd_mul simd_or simd_reduce_add simd_shuffle simd_sub simd_xor
+        spawn_alloc_fails spawn_fail_drop sqrt static_func_value std_dirs std_io
+        std_io_streams std_json std_map std_map_borrow std_map_remove_borrow
+        std_process_env std_process_first_err std_process_output
+        std_process_output_faults std_process_pipes std_process_raw std_process_run
+        std_process_threads std_str std_str_format std_time std_timeouts_output
+        std_timeouts_pipe std_timeouts_wait std_utf8 store_order str_edges str_word_scan
+        string_escapes string_sso string_try string_try_oom swap_at sync_basics
+        sync_bounds_ok temp_member_drop temp_receiver_drop thread_queries tls
         try_in_arguments two_phase_edit variant_by_expected_type vec_extend
         vec_remove_prefix vec_reserved_append vec_resize vec_try vec_try_oom vec_try_size
         vecin_budget vecin_edges vecin_exhaust vecin_guard vecin_system where_method
@@ -603,5 +605,79 @@ func TestSelfhostInterpreterArithmetic(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSelfhostInterpreterFloating(t *testing.T) {
+	bin := frontBinary(t)
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	// The two large integers lie just beyond f32 midpoints. An intermediate
+	// f64 loses the deciding bit. Pin the exact results independently.
+	write("app.kern", `module app
+const W: [2]f32 = [-0.0f32, 1.5f32]
+func check(x: u64, y: i64) {
+    expect(u64(f32(x)) == 9223373136366403584u64)
+    expect(i64(f32(y)) == -4611686568183201792i64)
+    expect(i8(-128.75f32) == -128i8 && u8(-0.75f64) == 0u8)
+    expect(u64(18446744073709549568.0f64) == 18446744073709549568u64)
+    expect(i64(-9223372036854775808.0f64) == -9223372036854775808i64)
+    expect(f64(f32(0.1f64)) == 0.10000000149011612f64)
+    expect(-5.5f32 % 2.0f32 == -1.5f32 && 5.5f64 % -2.0f64 == 1.5f64)
+    nan := sqrt(-1.0f64)
+    expect(nan != nan && !(nan < nan || nan <= nan || nan > nan || nan >= nan))
+    expect([nan] != [nan] && W == [0.0f32, 1.5f32])
+    expect(1.0f32 / W[0usize] < 0.0f32)
+    expect(simd_reduce_add([16777216.0f32, 1.0f32, -16777216.0f32, 1.0f32]) == 1.0f32)
+    expect(1.0f64 / simd_reduce_add([-0.0f64, -0.0f64]) < 0.0f64)
+    v := simd_sub(simd_mul(W, W), W)
+    expect(simd_shuffle(v, W, [1u32, 3u32]) == [0.75f32, 1.5f32])
+}
+func main() { check(9223372586610589697u64, -4611686293305294849i64); print_str("ok") }
+`)
+	for _, level := range []string{"debug", "release"} {
+		out, errs := interpretSource(t, bin, dir, 0, "--opt="+level)
+		if string(out) != "ok" || len(errs) != 0 {
+			t.Fatalf("%s floating point: %q %q", level, out, errs)
+		}
+	}
+	for _, expr := range []string{
+		"u64(sqrt(-1.0f32))", "i64(1.0f64 / 0.0f64)", "u8(-1.0f64)",
+		"i16(-32769.0f32)", "i8(128.0f32)", "u64(18446744073709551616.0f64)",
+		"i64(9223372036854775808.0f64)",
+	} {
+		write("app.kern", "module app\nfunc main() {\n    n := "+expr+"\n    print_bool(n == n)\n}\n")
+		for _, level := range []string{"debug", "release"} {
+			out, errs := interpretSource(t, bin, dir, 134, "--opt="+level)
+			tr := parseTrap(t, string(errs)).Trap
+			if len(out) != 0 || tr.Kind != "conversion" || tr.Line != 3 {
+				t.Fatalf("%s %s: %q %q", level, expr, out, errs)
+			}
+		}
+	}
+}
+
+func TestSelfhostInterpreterArrayClone(t *testing.T) {
+	bin := frontBinary(t)
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	write("app.kern", `module app
+func main() {
+    a := [[Box.new(1u64), Box.new(2u64)], [Box.new(3u64), Box.new(4u64)]]
+    for i in 0usize..3usize {
+        b := copy(a)
+        with n := b[1usize][i % 2usize].at() { n = 99u64 }
+        expect(a[1usize][0usize].get() == 3u64 && a[1usize][1usize].get() == 4u64)
+        expect(b[0usize][0usize].get() == 1u64 && b[0usize][1usize].get() == 2u64)
+        expect(b[1usize][i % 2usize].get() == 99u64)
+    }
+    print_str("ok")
+}
+`)
+	for _, level := range []string{"debug", "release"} {
+		out, errs := interpretSource(t, bin, dir, 0, "--opt="+level)
+		if string(out) != "ok" || len(errs) != 0 {
+			t.Fatalf("%s nested copy: %q %q", level, out, errs)
+		}
 	}
 }

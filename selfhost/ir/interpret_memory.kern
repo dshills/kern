@@ -4,10 +4,11 @@
 module ir
 
 struct VmFrame {
-    id: usize; pc: usize; base: usize; regs: usize; mark: usize; size: usize; charge: usize
+    id: usize; pc: usize; base: usize; regs: usize; mark: usize; size: usize; charge: usize; clone_index: usize
 }
 
 struct Machine nocopy {
+    scratch: Vec[u64]
     memory: Vec[u8]
     fields: Vec[Vec[FieldLocation]]
     strings: Vec[Vec[usize]]
@@ -102,6 +103,10 @@ impl Machine {
             self.memory.resize(at + size, 0u8)
             constants.push(at)
             if s.op == Literal { vm_literal(self.memory.as_edit(), at, size, s) }
+            if s.op == Decimal {
+                bits := self.decimal_bits(s.ty, p.Data.Strings.get(s.x).as_view())
+                vm_write(self.memory.as_edit(), at, size, bits)
+            }
             if s.op == Bytes {
                 with literal := p.Data.Strings.get(s.x) {
                     if literal.len() > MaxVmData - self.memory.len() { return false }
@@ -157,7 +162,7 @@ impl Machine {
                 with pos := self.active.locations.at(i) { pos = pos + mark }
             }
             self.active.used = self.active.used + overhead + size
-            self.active.frames.push(VmFrame { id: id, pc: 0usize, base: base, regs: regs, mark: mark, size: size, charge: overhead + size })
+            self.active.frames.push(VmFrame { id: id, pc: 0usize, base: base, regs: regs, mark: mark, size: size, charge: overhead + size, clone_index: 0usize })
         }
         return true
     }

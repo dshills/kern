@@ -4,6 +4,7 @@ module ir
 import "std/io"
 import "std/process"
 import "std/rand"
+import "std/str"
 import "std/time"
 
 struct VmChild { key: usize; pid: i64; reaped: bool }
@@ -22,7 +23,7 @@ func new_host() -> VmHost {
 }
 
 func vm_host_supported(id: usize) -> bool {
-    return (id >= IoOpen && id <= IoErrKind) || id == IoErrCode ||
+    return (id >= IoOpen && id <= IoErrKind) || id == IoErrCode || id == StrParseF64 || id == StrF64Digits ||
         (id >= FailNextAlloc && id <= FailNextSpawn) || (id >= SetStack && id <= FailRandom) || id == RandFill || id == SeedSharedCount ||
         (id >= NetTcpListen && id <= NetResolve)
 }
@@ -69,7 +70,13 @@ impl Machine {
         if self.running > 1usize && vm_blocking(id) {
             return self.start_io(id, args, self.operand(f, f.pc), representation(layouts, s.ty).Size)
         }
-        if id == NowNs { value = now_ns() } else if id == TimeWallNs { value = time.time_wall_ns() } else if id == TimeSleepNs {
+        if id == StrParseF64 {
+            parsed := str.str_parse_f64(input_bytes(self.memory.as_view(), args[0usize]))
+            value = self.pack64(parsed)
+        } else if id == StrF64Digits {
+            number := self.unpack64(args[0usize].bits)
+            value = u64(str.str_f64_digits(number, output_bytes(self.memory.as_edit(), args[1usize])))
+        } else if id == NowNs { value = now_ns() } else if id == TimeWallNs { value = time.time_wall_ns() } else if id == TimeSleepNs {
             self.sleep_for(args[0usize].bits)
         } else if id == SetStack {
             n := usize(args[0usize].bits)

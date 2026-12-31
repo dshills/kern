@@ -1,0 +1,127 @@
+// Guest registers store IEEE bits. Reinterpret them in a private aligned
+// word, never through a pointer into the movable, unaligned guest heap.
+module ir
+import "std/str"
+
+impl Machine {
+    contract { requires "scratch owns one u64 and no pointer escapes this operation" }
+    func unpack32(edit self, bits: u64) -> f32 {
+        p := self.scratch.ptr_at(0usize)
+        unsafe {
+            ptr_store(ptr_cast[u32, u64](p), truncate[u32](bits))
+            return ptr_load(ptr_cast[f32, u64](p))
+        }
+    }
+
+    contract { requires "scratch owns one u64 and no pointer escapes this operation" }
+    func unpack64(edit self, bits: u64) -> f64 {
+        p := self.scratch.ptr_at(0usize)
+        unsafe {
+            ptr_store(p, bits)
+            return ptr_load(ptr_cast[f64, u64](p))
+        }
+    }
+
+    contract { requires "scratch owns one u64 and no pointer escapes this operation" }
+    func pack32(edit self, value: f32) -> u64 {
+        p := self.scratch.ptr_at(0usize)
+        unsafe {
+            ptr_store(ptr_cast[f32, u64](p), value)
+            return u64(ptr_load(ptr_cast[u32, u64](p)))
+        }
+    }
+
+    contract { requires "scratch owns one u64 and no pointer escapes this operation" }
+    func pack64(edit self, value: f64) -> u64 {
+        p := self.scratch.ptr_at(0usize)
+        unsafe {
+            ptr_store(ptr_cast[f64, u64](p), value)
+            return ptr_load(p)
+        }
+    }
+
+    func decimal_bits(edit self, ty: usize, text: view[]u8) -> u64 {
+        value := str.str_parse_f64(text)
+        if ty == Single { return self.pack32(f32(value)) }
+        return self.pack64(value)
+    }
+
+    func as_double(edit self, ty: usize, bits: u64) -> f64 {
+        if ty == Single { return f64(self.unpack32(bits)) }
+        return self.unpack64(bits)
+    }
+
+    // Cast directly from the integer width to avoid rounding twice.
+    func to_float(edit self, src: usize, dst: usize, bits: u64) -> u64 {
+        if dst == Single {
+            if src == Float {
+                value := self.unpack64(bits)
+                return self.pack32(f32(value))
+            }
+            if unsigned(src) { return self.pack32(f32(bits)) }
+            return self.pack32(f32(truncate[i64](vm_extend(src, bits))))
+        }
+        if src == Single {
+            value := self.unpack32(bits)
+            return self.pack64(f64(value))
+        }
+        if unsigned(src) { return self.pack64(f64(bits)) }
+        return self.pack64(f64(truncate[i64](vm_extend(src, bits))))
+    }
+
+    func float_math(edit self, op: usize, ty: usize, x: u64, y: u64) -> u64 {
+        if ty == Single {
+            a := self.unpack32(x)
+            b := self.unpack32(y)
+            if op == Add || op == SimdAdd || op == SimdReduce { return self.pack32(a + b) }
+            if op == Sub || op == SimdSub { return self.pack32(a - b) }
+            if op == Mul || op == SimdMul { return self.pack32(a * b) }
+            if op == Divide { return self.pack32(a / b) }
+            if op == Rem { return self.pack32(a % b) }
+            if op == Sqrt { return self.pack32(sqrt(a)) }
+            return self.pack32(-a)
+        }
+        a := self.unpack64(x)
+        b := self.unpack64(y)
+        if op == Add || op == SimdAdd || op == SimdReduce { return self.pack64(a + b) }
+        if op == Sub || op == SimdSub { return self.pack64(a - b) }
+        if op == Mul || op == SimdMul { return self.pack64(a * b) }
+        if op == Divide { return self.pack64(a / b) }
+        if op == Rem { return self.pack64(a % b) }
+        if op == Sqrt { return self.pack64(sqrt(a)) }
+        return self.pack64(-a)
+    }
+
+    func float_number(edit self, s: Step, ty: usize, x: u64, y: u64) -> VmNumber {
+        if s.op == ToFloat { return vm_ok(self.to_float(ty, s.ty, x)) }
+        if s.op == FromFloat { return vm_from_float(s.ty, self.as_double(ty, x)) }
+        if s.op >= Eq && s.op <= Ge {
+            a := self.as_double(ty, x)
+            b := self.as_double(ty, y)
+            if s.op == Eq { return vm_bool(a == b) }
+            if s.op == Ne { return vm_bool(a != b) }
+            if s.op == Lt { return vm_bool(a < b) }
+            if s.op == Le { return vm_bool(a <= b) }
+            if s.op == Gt { return vm_bool(a > b) }
+            return vm_bool(a >= b)
+        }
+        return vm_ok(self.float_math(s.op, ty, x, y))
+    }
+}
+
+// Check the host cast before executing it. At the 64-bit endpoints the
+// spacing of f64 exceeds one. For narrower types check after truncation.
+func vm_from_float(ty: usize, v: f64) -> VmNumber {
+    bad := VmNumber { bits: 0u64, trap: 4usize }
+    if unsigned(ty) {
+        if !(v > -1.0f64 && v < 18446744073709551616.0f64) { return bad }
+        bits := u64(v)
+        if bits > vm_mask(ty) { return bad }
+        return vm_ok(bits)
+    }
+    if !(v >= -9223372036854775808.0f64 && v < 9223372036854775808.0f64) { return bad }
+    bits := truncate[u64](i64(v))
+    result := bits & vm_mask(ty)
+    if vm_extend(ty, result) != bits { return bad }
+    return vm_ok(result)
+}

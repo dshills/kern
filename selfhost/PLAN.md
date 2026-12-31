@@ -1411,8 +1411,15 @@ and executes validated IR directly. It needs the standard library sources.
 It skips LLVM generation, assembly and linking. Use `--` to pass arguments
 and `--opt=debug` or `--opt=release` to select the optimization level.
 
-The interpreter supports integer arithmetic, control flow, slices,
-aggregates, closures, vectors, boxes, destructors and in-place initializers.
+The interpreter supports integer and floating-point arithmetic, SIMD,
+control flow, slices, aggregates, closures, vectors, boxes, destructors
+and in-place initializers. Copying an array of owned values runs the
+element copier in index order, including for nested arrays.
+
+Floating-point operations preserve the declared precision. Converting an
+integer directly to `f32` rounds once. Converting a float to an integer
+truncates toward zero and traps on NaN, infinity or an out-of-range result.
+
 Raw pointers address guest allocations. The interpreter checks the size
 and alignment on free and reallocation. A failed reallocation leaves the
 old block live. To exercise an allocation failure in a debug program, try
@@ -1450,7 +1457,7 @@ printf 'hello from Kern\n' | KERN_ROOT="$PWD" dist/bootstrap/kern-self run --eng
 
 The interpreter checks reachable functions before execution. Unsupported
 instructions produce `CLI_INVALID_FLAGS` with a source location. There is
-no automatic fallback. Use native execution for floating point, memory
+no automatic fallback. Use native execution for inline assembly, memory
 mapping, signals, trap handlers, C companions and backtraces.
 The interpreter is available only for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
 

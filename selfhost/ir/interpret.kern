@@ -87,7 +87,7 @@ impl Program {
                         self.vm_cleanup(target - self.Funcs.len(), layouts, live, pending)
                     }
                 }
-                if s.op == Call || s.op == CallAddr || s.op == FunctionRef || s.op == MakeClosure { keep_function(live, pending, s.x) }
+                if s.op == Call || s.op == CallAddr || s.op == FunctionRef || s.op == MakeClosure || s.op == ArrayClone { keep_function(live, pending, s.x) }
             }
         }
         return vm_exit(0i32)
@@ -97,13 +97,11 @@ impl Program {
 impl Function {
     func vm_supported(view self, layouts: view[Vec[Layout]], s: Step) -> bool {
         op := s.op
-        if Floating(s.ty) { return false }
-        if op == DeferAccess || op == DropField || op == VecRemovePrefix { return true }
+        if op >= Decimal && op <= ToFloat { return true }
+        if op == ArrayClone || op == DeferAccess || op == DropField || op == VecRemovePrefix { return true }
         if op == BoxBuild || op == AccessPart || (op >= PtrNull && op <= SysFree) { return true }
         if op >= Eq && op <= Ge { return vm_comparable(layouts, self.step_type(s.x)) }
-        if op >= SimdAdd && op <= SimdReduce {
-            return !Floating(layouts.get(self.step_type(s.x) - Aggregate).Fields.as_view()[0usize])
-        }
+        if op >= Sqrt && op <= SimdReduce { return true }
         if op == MakeClosure || (op >= NewScope && op <= NotifyAll) { return true }
         if op == HostCall { return vm_host_supported(s.x) }
         return (op >= Label && op <= StoreBE) || op == Saturating || (op >= OutAddr && op <= Indirect) ||
@@ -200,7 +198,16 @@ impl Machine {
                     self.finish_box(p.Layouts, call, self.active.locations.as_view()[target], fn.Result, src)
                 } else if fn.ReturnsAddress { self.point(target, src) } else {
                     dst := self.active.locations.as_view()[target]
-                    vm_copy(self.memory.as_edit(), dst, src, representation(p.Layouts, fn.Result).Size)
+                    size := representation(p.Layouts, fn.Result).Size
+                    if call.op == ArrayClone {
+                        dst = dst + parent.clone_index * size
+                        count := p.Layouts.get(call.ty - Aggregate).Count
+                        with caller := self.active.frames.at(self.active.frames.len() - 2usize) {
+                            caller.clone_index = parent.clone_index + 1usize
+                            if caller.clone_index < count { caller.pc = parent.pc - 1usize } else { caller.clone_index = 0usize }
+                        }
+                    }
+                    vm_copy(self.memory.as_edit(), dst, src, size)
                 }
             }
         }
@@ -260,6 +267,15 @@ impl Machine {
             } else if op == PtrInit || (op == BoxBuild && s.z != BoxTry) {
                 kind := self.initialize(p, f, s)
                 if kind != NormalReturn { return p.vm_trap(self.active.frames.as_view(), s, kind) }
+            } else if op == ArrayClone {
+                // Each element runs its own copier. The parent keeps the
+                // index across nested copies, calls and worker switches.
+                if p.Layouts.get(s.ty - Aggregate).Count == 0usize { continue }
+                size := representation(p.Layouts, p.Funcs.get(s.x).Result).Size
+                src := self.operand(f, s.y) + f.clone_index * size
+                base := self.active.locations.len()
+                if !self.enter(p, s.x) { return p.vm_trap(self.active.frames.as_view(), s, 10usize) }
+                self.point(base, src)
             } else if invocation(op) {
                 id := s.x
                 if indirect_call(op) { id = self.word(f, s.x) }
@@ -329,7 +345,9 @@ func new_machine(limit: usize, hooks: bool) -> Machine {
     workers.push(zero[VmWorker]())
     suspended := Vec[VmStack].new()
     suspended.push(vm_stack(0usize))
-    return Machine { memory: Vec[u8].new(), fields: Vec[Vec[FieldLocation]].new(), strings: Vec[Vec[usize]].new(),
+    scratch := Vec[u64].new()
+    scratch.push(0u64)
+    return Machine { scratch: scratch, memory: Vec[u8].new(), fields: Vec[Vec[FieldLocation]].new(), strings: Vec[Vec[usize]].new(),
         initial: Vec[usize].new(), active: vm_stack(limit), suspended: suspended, workers: workers, vacant: Vec[usize].new(),
         requests: Vec[VmRequest].new(), running: 1usize, current: 0usize, next_thread: 1usize, quantum: VmQuantum, fail_spawn: false, free: Vec[VmRange].new(),
         blocks: Vec[VmBlock].new(), host: new_host(), identity: 1u32, next_mutex: 1usize, hooks: hooks, fail_next: false }
@@ -353,9 +371,6 @@ impl Program {
 func VmFeature(op: usize) -> str.String {
     if op == HostCall { return str.String.from("this runtime call") }
     if op == InlineAsm { return str.String.from("inline assembly") }
-    if op == FloatNeg || op == Decimal || op == ToFloat || op == FromFloat || op == Sqrt || (op >= SimdAdd && op <= SimdReduce) {
-        return str.String.from("floating-point operations")
-    }
     if op == Eq || op == Ne { return str.String.from("this comparison") }
     if op == Call || op == CallAddr { return str.String.from("this call or its return type") }
     return str.String.from("this value type or its cleanup")

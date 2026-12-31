@@ -104,12 +104,29 @@ func test_interpreter_host_signatures() {
     for id in 1usize..Hosts {
         if !vm_host_supported(id) { continue }
         sig := signature(id)
-        expect(sig.result < Aggregate && !Floating(sig.result))
+        expect(sig.result < Aggregate && (!Floating(sig.result) || id == StrParseF64))
         for arg in sig.args {
-            expect((arg < Aggregate && !Floating(arg)) || span_element(arg) != Void ||
+            expect((arg < Aggregate && (!Floating(arg) || id == StrF64Digits)) || span_element(arg) != Void ||
                 (id == SeedSharedCount && arg == SharedBorrow))
         }
     }
     expect(!vm_host_supported(0usize) && !vm_host_supported(Hosts))
     expect(vm_host_supported(IoOpen) && vm_host_supported(ProcSpawn) && vm_host_supported(NetResolve))
+}
+
+func test_interpreter_float_bits() {
+    vm := new_machine(65536usize, false)
+    // Include negative zero, the least subnormal and a quiet NaN with payload.
+    for bits in [2147483648u64, 1u64, 2143289393u64] {
+        value := vm.unpack32(bits)
+        expect(vm.pack32(value) == bits)
+    }
+    for bits in [9223372036854775808u64, 1u64, 9221120237041090609u64] {
+        value := vm.unpack64(bits)
+        expect(vm.pack64(value) == bits)
+    }
+    expect(vm_from_float(Byte, -0.75f64).bits == 0u64)
+    expect(vm_from_float(S8, -128.75f64).bits == 128u64)
+    expect(vm_from_float(S8, 128.0f64).trap == 4usize)
+    expect(vm_from_float(U64, sqrt(-1.0f64)).trap == 4usize)
 }
