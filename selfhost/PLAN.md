@@ -517,10 +517,19 @@ preprocessed source, then links a private copy. A hit leaves the user
 cache empty. If validation fails Kern builds from source as usual.
 Explicit caches remain independent of this installation.
 
-Relocatable packages omit the object because paths and toolchain stamps
-belong to the build machine. A local rebuild in the extracted kit can
-install a matching object. Set `KERN_NO_RUNTIME_CACHE=1` to bypass both
-runtime locations and compile C directly while retaining LLVM object reuse.
+Native packages include the same verified release object when available.
+For the hosted release runtime Kern makes the kit's own source paths
+relative in Clang line markers before hashing and compiling. System
+header paths and flags, expanded C literals such as `__FILE__` and Clang
+job and tool stamps still participate in validation. Packaging extracts
+the archive at a different path and checks reuse with an empty cache.
+
+If a different host requires a different object, the ordinary source
+fallback still works. In a writable kit, `scripts/selfhost-rebuild.sh
+--runtime-only` runs the existing compiler through the example check
+and installs its runtime without rebuilding the compiler. Set
+`KERN_NO_RUNTIME_CACHE=1` to bypass both runtime locations and compile
+C directly while retaining LLVM object reuse.
 
 Use a trusted private directory. The checksum detects accidental damage.
 Anyone who can write to the cache can supply objects. Entries in

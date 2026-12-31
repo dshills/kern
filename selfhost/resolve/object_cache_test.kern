@@ -1,0 +1,17 @@
+module resolve
+import "std/str"
+
+func test_runtime_markers() {
+    src := str.String.from("# 1 \"/my kit/runtime/hosted/src/kern_rt.c\"\n# 12 \"/my kit/runtime/hosted/src/rt_io.c\" 1 3\n")
+    want := str.String.from("# 1 \"runtime/hosted/src/kern_rt.c\"\n# 12 \"runtime/hosted/src/rt_io.c\" 1 3\n")
+    explicit := runtime_markers(src.as_view(), "/my kit")
+    inferred := runtime_markers(src.as_view(), "/my kit/")
+    expect(str.equal(explicit.as_view(), want.as_view()))
+    expect(str.equal(inferred.as_view(), want.as_view()))
+
+    // Macro expansions are ordinary C tokens. Only line markers for
+    // files inside the runtime source directory can change.
+    other := str.String.from("# 27 \"/usr/include/stdio.h\" 3\n# 8 \"/my kit/other.c\"\nconst char *p = \"/my kit/runtime/hosted/src/kern_rt.c\";\n# ")
+    kept := runtime_markers(other.as_view(), "/my kit")
+    expect(str.equal(kept.as_view(), other.as_view()))
+}

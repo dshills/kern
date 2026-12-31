@@ -4,16 +4,22 @@ set -euo pipefail
 export LC_ALL=C
 trim=false
 keep=false
+runtime_only=false
 for arg in "$@"; do
     case $arg in
         --trim-paths) trim=true ;;
         --keep-seed) keep=true; trim=true ;;
-        *) echo 'usage: scripts/selfhost-rebuild.sh [--trim-paths] [--keep-seed]' >&2; exit 2 ;;
+        --runtime-only) runtime_only=true ;;
+        *) echo 'usage: scripts/selfhost-rebuild.sh [--trim-paths] [--keep-seed] | --runtime-only' >&2; exit 2 ;;
     esac
 done
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 out="$root/dist/bootstrap"
 seed=${KERN_FRONT:-"$out/kern-front"}
+if $runtime_only; then
+    if $keep || $trim; then echo 'Use --runtime-only by itself.' >&2; exit 2; fi
+    seed=${KERN_FRONT:-"$out/kern-self"}
+fi
 emit_flags=(--release)
 build_flags=(--opt=release)
 # Build for the shell's host even when the seed or Clang runs under
@@ -75,6 +81,31 @@ exit 1
 EOF
 chmod +x "$tmp/bin/go"
 export KERN_GO_INVOKED="$tmp/go-invoked" PATH="$tmp/bin:$PATH"
+
+# A private explicit cache forces a fresh runtime build. Only publish
+# the exact checksum envelope linked into the working example.
+build_runtime() {
+    "$1" build --root "$root" --opt=release --cache="$tmp/support" \
+        -o "$tmp/example" examples/selfhost_ir/main.kern
+    "$tmp/example" > "$tmp/output"
+    printf 'sum = 50\n' | cmp - "$tmp/output"
+}
+install_runtime() {
+    local support=("$tmp/support/kern-runtime-v1/"*.obj)
+    if [[ ${#support[@]} == 1 && -f ${support[0]} ]]; then
+        mv "${support[0]}" "$out/kern-runtime-release.obj"
+    elif $runtime_only; then
+        echo 'Clang could not produce a reusable runtime object.' >&2
+        exit 1
+    fi
+}
+if $runtime_only; then
+    KERN_NO_RUNTIME_CACHE='' build_runtime "$tmp/stage1"
+    install_runtime
+    echo "Ready  $out/kern-runtime-release.obj"
+    exit 0
+fi
+
 emit() {
     "$1" emit-llvm "${emit_flags[@]}" "${@:3}" --std "$root/std" selfhost/main.kern > "$2"
     test -s "$2"
@@ -111,12 +142,7 @@ if cmp -s "$tmp/stage2" "$tmp/stage3"; then echo 'Stage 2 and 3 binaries match';
 # Also check the manifest path and a native program outside the compiler.
 (cd selfhost && "$tmp/stage3" types --std ../std > "$tmp/types")
 grep ' deferred=0$' "$tmp/types"
-# Use a fresh explicit cache so the smoke test builds its own runtime,
-# independent of any previous installation or user cache.
-"$tmp/stage3" build --root "$root" --opt=release --cache="$tmp/support" \
-    -o "$tmp/example" examples/selfhost_ir/main.kern
-"$tmp/example" > "$tmp/output"
-printf 'sum = 50\n' | cmp - "$tmp/output"
+build_runtime "$tmp/stage3"
 # Require all compiler tests, including those in imported modules.
 "$tmp/stage3" build --root "$root" -o "$tmp/tests" --tests --opt=release selfhost/main.kern
 KERN_ALLOC_REPORT=1 "$tmp/tests" > "$tmp/results" 2> "$tmp/report" || { cat "$tmp/report" >&2; exit 1; }
@@ -146,12 +172,7 @@ if $keep; then
         exit 1
     fi
 fi
-# Keep the checksum envelope intact. Unsupported Clang probes and
-# KERN_NO_RUNTIME_CACHE can leave the compiler without a support object.
-support=("$tmp/support/kern-runtime-v1/"*.obj)
-if [[ ${#support[@]} == 1 && -f ${support[0]} ]]; then
-    mv "${support[0]}" "$out/kern-runtime-release.obj"
-fi
+install_runtime
 mv "$tmp/stage3" "$out/kern-self"
 if [[ ! -e $out/kern && ! -L $out/kern ]]; then ln -s kern-self "$out/kern"; fi
 echo "Ready  $out/kern-self"

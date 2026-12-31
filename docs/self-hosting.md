@@ -200,10 +200,12 @@ See [parallel native builds](../selfhost/PLAN.md#parallel-native-builds)
 for the limits and exceptions.
 
 Ordinary native builds automatically reuse the compiled C runtime
-across projects. A local `scripts/selfhost-rebuild.sh` also installs
-the release runtime it tested. With an empty user cache, release builds
-can use this object if the Clang job and preprocessed sources still
-match. Relocatable kits omit this machine-specific file.
+across projects. Local rebuilds and new native kits include a tested
+release runtime. With an empty user cache, release builds can use it
+when the Clang job, tool metadata and preprocessed sources still match.
+On a mismatch Kern compiles the runtime automatically. To update the
+object in a writable kit, run `scripts/selfhost-rebuild.sh --runtime-only`
+in the extracted directory. This leaves the compiler intact.
 Set `KERN_NO_RUNTIME_CACHE=1` to compile the C runtime directly.
 See [runtime storage and validation](../selfhost/PLAN.md#reusing-objects-across-builds)
 for the cache location and exceptions.

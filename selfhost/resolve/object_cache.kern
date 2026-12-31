@@ -185,6 +185,37 @@ func compile_object(cfg: view[Driver], release: bool, language: view[]u8, dir: v
     return Ok(code)
 }
 
+// Relocate only Clang's # <line> "<file>" markers for the bundled
+// runtime. Preserve system header flags, other paths and C expressions
+// (including expanded __FILE__). Compile the same bytes that we hash.
+func runtime_markers(source: view[]u8, home: view[]u8) -> Vec[u8] {
+    // The executable-derived home includes a final slash. An explicit
+    // --root usually does not. Match support_source's path in either case.
+    prefix := io.join(home, "runtime/hosted/src/")
+    skip := prefix.len() - len("runtime/hosted/src/")
+    result := Vec[u8].new()
+    start := 0usize
+    pos := 0usize
+    while pos < len(source) {
+        match str.find(source[pos:], "# ") {
+            None => break
+            Some(offset) => { pos = pos + offset }
+        }
+        marker := pos
+        pos = pos + 2usize
+        if marker != 0usize && source[marker - 1usize] != 10u8 { continue }
+        while pos < len(source) && source[pos] >= 48u8 && source[pos] <= 57u8 { pos = pos + 1usize }
+        if pos == marker + 2usize || !str.starts_with(source[pos:], " \"") { continue }
+        pos = pos + 2usize
+        if !str.starts_with(source[pos:], prefix.as_view()) { continue }
+        result.extend(source[start:pos])
+        pos = pos + skip
+        start = pos
+    }
+    result.extend(source[start:])
+    return result
+}
+
 // Preprocess on every build so the compiler observes changed system
 // headers, include search order, predefined macros and __has_include.
 // Preserve diagnostics by using the ordinary C path on warnings or errors.
@@ -194,7 +225,12 @@ func preprocess(cfg: view[Driver], release: bool, src: view[]u8) -> Vec[u8] {
     cc.arg(src)
     match cc.output("") {
         Ok(result) => {
-            if result.status.success() && result.stderr.len() == 0usize { return take(result.stdout) }
+            if result.status.success() && result.stderr.len() == 0usize {
+                if release && str.ends_with(src, "/runtime/hosted/src/kern_rt.c") {
+                    return runtime_markers(result.stdout.as_view(), cfg.home.as_view())
+                }
+                return take(result.stdout)
+            }
         }
         Err(e) => {}
     }

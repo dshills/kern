@@ -51,13 +51,12 @@ mv "$tmp/version.kern" "$tree/$source_file"
 unset KERN_ROOT
 # Always build the shipped binary from the staged sources. The supplied
 # compiler is only the input, and may belong to an older revision.
-KERN_FRONT=${KERN_FRONT:-"$root/dist/bootstrap/kern-self"} "$tree/scripts/selfhost-rebuild.sh" --trim-paths
+KERN_NO_RUNTIME_CACHE='' KERN_FRONT=${KERN_FRONT:-"$root/dist/bootstrap/kern-self"} \
+    "$tree/scripts/selfhost-rebuild.sh" --trim-paths
 cd "$tmp"
 boot="$name/dist/bootstrap"
-# The installed runtime is specific to this build host and source path.
-# A recipient's local rebuild installs one for their own toolchain.
-if [[ -f $boot/kern-runtime-release.obj ]]; then
-    mv "$boot/kern-runtime-release.obj" "$tmp/"
+if [[ -f $boot/kern-runtime-release.obj ]] && grep -aFq "$tree/" "$boot/kern-runtime-release.obj"; then
+    echo 'Runtime contains the staging path.' >&2; exit 1
 fi
 mv "$boot/kern-self" "$boot/kern-seed"
 shasum -a 256 < "$boot/kern-seed" | cut -d' ' -f1 > "$boot/seed.sha256"
@@ -92,7 +91,14 @@ kit="$tmp/unpacked kit/$name"
     export PATH="$kit/bin:$PATH"
     cd "$kit/examples/selfhost_ir"
     kern --version | cmp - <(printf 'kern %s (%sself-hosted, %s/%s)\n' "$version" "${commit:+$commit, }" "$os" "$arch")
+    export XDG_CACHE_HOME="$tmp/empty-cache" KERN_NO_RUNTIME_CACHE=''
     kern run --opt=release | cmp - <(printf 'sum = 50\n')
+    if [[ -f $kit/dist/bootstrap/kern-runtime-release.obj ]]; then
+        support="$XDG_CACHE_HOME/kern-runtime-v1"
+        if [[ ! -d $support || -n $(find "$support" -name '*.obj' -print) ]]; then
+            echo 'Relocated kit did not reuse its runtime.' >&2; exit 1
+        fi
+    fi
     cd "$kit/examples/testing"
     kern test --human --jobs=2 > "$tmp/test.log"
     grep -Fxq '4 passed, 0 failed, 0 mismatched, 0 timed out, 0 skipped' "$tmp/test.log"

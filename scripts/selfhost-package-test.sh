@@ -65,6 +65,36 @@ fi
 grep -Fq 'does not match seed.sha256' "$tmp/log"
 test ! -e "$tmp/ran"
 mv "$tmp/original" "$boot/kern-seed"
+
+# Simulate a recipient with a different Clang driver. Count actual C
+# compilations so a fallback cannot masquerade as a hit.
+(
+    REAL_CLANG=$(command -v clang)
+    export REAL_CLANG JOBS="$tmp/runtime-jobs" KERN_NO_RUNTIME_CACHE=''
+    mkdir "$tmp/other-clang"
+    cat > "$tmp/other-clang/clang" <<'SH'
+#!/bin/sh
+case " $* " in
+    *" -### "*|*" -E "*) ;;
+    *" -x cpp-output "*|*"kern_rt.c "*) echo runtime >> "$JOBS" ;;
+esac
+exec "$REAL_CLANG" "$@"
+SH
+    chmod +x "$tmp/other-clang/clang"
+    other_path="$tmp/other-clang:$PATH"
+    check_runtime() {
+        : > "$JOBS"
+        PATH="$other_path" XDG_CACHE_HOME="$tmp/$1" bin/kern run --opt=release examples/selfhost_ir/main.kern > "$tmp/sum"
+        printf 'sum = 50\n' | cmp - "$tmp/sum"
+        test "$(wc -l < "$JOBS")" -eq "$2"
+    }
+    check_runtime changed-driver 1
+    PATH="$other_path" scripts/selfhost-rebuild.sh --runtime-only
+    test -L "$boot/kern-self"
+    test "$(shasum -a 256 < "$boot/kern-seed" | cut -d' ' -f1)" = "$(cat "$boot/seed.sha256")"
+    check_runtime refreshed-driver 0
+)
+
 scripts/selfhost-rebuild.sh
 test ! -L "$boot/kern-self"
 cmp "$boot/kern-seed" "$boot/kern-self"
