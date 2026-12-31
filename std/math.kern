@@ -1,13 +1,17 @@
-// std/math: safe, allocation-free scalar helpers on f64. Imported with
-// `import "std/math"`; every declaration is exported (spec/types.md §1).
+// std/math: safe, allocation-free scalar helpers on f64, plus f32
+// counterparts for classification, magnitude, ordering and clamping. Imported
+// with `import "std/math"`; every declaration is exported (spec/types.md §1).
 //
 // Nothing here traps, for any argument. The rules shared by every function:
 //
-//   - NaN propagates: a function returning f64 yields NaN when any argument
-//     is NaN. Which NaN (its sign and payload) is unspecified.
+//   - No implicit precision changes: the f64 functions operate in f64 and the
+//     _f32 functions operate directly in f32 without widening or narrowing.
+//   - NaN propagates: a function returning a float yields NaN when any
+//     argument is NaN. Which NaN (its sign and payload) is unspecified.
 //   - Signed zeros are kept apart: -0.0 orders below +0.0 in min, max and
-//     clamp, and the rounding functions keep the sign of their argument, so
-//     ceil(-0.5) is -0.0. `==` still treats the two zeros as equal.
+//     clamp (both f64 and f32), and the rounding functions keep the sign of
+//     their argument, so ceil(-0.5) is -0.0. `==` still treats the two zeros
+//     as equal.
 //   - At magnitude 2^52 and above every f64 is an integer, so the rounding
 //     functions return such values, and the infinities, unchanged. No result
 //     passes through an integer type that could not hold it.
@@ -144,4 +148,58 @@ func round(x: f64) -> f64 {
         return t + 1.0f64
     }
     return t
+}
+
+// ---- f32 scalar helpers ----
+
+// is_nan_f32 reports whether x is a NaN of either sign.
+func is_nan_f32(x: f32) -> bool {
+    return x != x
+}
+
+// is_finite_f32 reports whether x is neither an infinity nor NaN.
+func is_finite_f32(x: f32) -> bool {
+    // an infinity less itself is NaN, as is NaN less itself
+    return x - x == 0.0f32
+}
+
+// is_inf_f32 reports whether x is positive or negative infinity.
+func is_inf_f32(x: f32) -> bool {
+    return !is_nan_f32(x) && !is_finite_f32(x)
+}
+
+// abs_f32 is the magnitude of x: abs_f32(-0.0f32) is +0.0f32 and abs_f32 of
+// either infinity is positive infinity. It is exact for every x.
+func abs_f32(x: f32) -> f32 {
+    // subtracting, not negating, takes both zeros to +0.0f32
+    if x <= 0.0f32 { return 0.0f32 - x }
+    return x
+}
+
+// negative_zero_f32 reports whether x is -0.0f32.
+func negative_zero_f32(x: f32) -> bool {
+    return x == 0.0f32 && 1.0f32 / x < 0.0f32
+}
+
+// min_f32 is the lesser of a and b, NaN when either is NaN, and -0.0f32 for
+// zeros of opposite sign in either order.
+func min_f32(a: f32, b: f32) -> f32 {
+    if is_nan_f32(a) || a < b { return a }
+    if a == b && negative_zero_f32(a) { return a }
+    return b
+}
+
+// max_f32 is the greater of a and b, NaN when either is NaN, and +0.0f32 for
+// zeros of opposite sign in either order.
+func max_f32(a: f32, b: f32) -> f32 {
+    if is_nan_f32(a) || a > b { return a }
+    if a == b && negative_zero_f32(b) { return a }
+    return b
+}
+
+// clamp_f32 is x limited to lo..=hi, defined as min_f32(max_f32(x, lo), hi):
+// NaN when any argument is NaN, and hi when the bounds are reversed (lo > hi).
+// Infinite bounds leave that side open.
+func clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    return min_f32(max_f32(x, lo), hi)
 }

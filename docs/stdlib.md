@@ -414,6 +414,11 @@ nibble of byte six without validating the variant.
 linear interpolation. `lerp` preserves finite bounds for t in [0, 1].
 Extrapolation may overflow. `round` breaks ties away from zero.
 
+For single precision, use `is_nan_f32`, `is_inf_f32`, `is_finite_f32`,
+`negative_zero_f32`, `abs_f32`, `min_f32`, `max_f32` and `clamp_f32`.
+These operate directly on `f32`. As with `f64`, min, max and clamp
+propagate NaNs and order negative zero below positive zero.
+
 `std/geometry` uses right-handed column vectors. `Vec3.normalized`
 returns `None` for zero or nonfinite vectors. `outer.compose(inner)`
 applies the inner transform first. Use `point` for positions and
@@ -536,7 +541,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/graph` | Hosted & freestanding | `Sorter` for dependency order, dependency closure and cycle reporting, with reusable storage |
 | `std/hex` | Hosted & freestanding | Hexadecimal encoding and decoding into caller buffers, without allocation |
 | `std/histogram` | Hosted & freestanding | `Histogram`, exact `u64` counts over fixed `i64` buckets with inclusive upper bounds and an overflow bucket. Supports weighted recording, cumulative counts and merging. Construction and `try_clone` allocate and report failure. An overflowing operation reports `histogram.HistogramErr.CountOverflow` and changes nothing. |
-| `std/math` | Hosted & freestanding | `f64` classification, rounding, `min`, `max`, `clamp` and `lerp` |
+| `std/math` | Hosted & freestanding | Classification, magnitude, min, max and clamp for `f32` and `f64`, plus rounding and `lerp` for `f64` |
 | `std/noise` | Hosted & freestanding | Seeded 2D value noise with smooth interpolation. |
 | `std/ppm` | Hosted & freestanding | Binary P6 pixmap headers and packed RGB images. |
 | `std/pack` | Hosted & freestanding | `Reader` and `Writer` for fixed-width big-endian and little-endian integers in caller buffers |

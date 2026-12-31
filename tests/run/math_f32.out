@@ -1,0 +1,91 @@
+range bad 0
+ 0 | finite | 0
+ -0 | finite neg0 | 0
+ 1.401298464324817e-45 | finite | 1.401298464324817e-45
+ -1.401298464324817e-45 | finite | 1.401298464324817e-45
+ 1.1754942106924411e-38 | finite | 1.1754942106924411e-38
+ -1.1754942106924411e-38 | finite | 1.1754942106924411e-38
+ 1.1754943508222875e-38 | finite | 1.1754943508222875e-38
+ -1.1754943508222875e-38 | finite | 1.1754943508222875e-38
+ 0.25 | finite | 0.25
+ -0.25 | finite | 0.25
+ 0.5 | finite | 0.5
+ -0.5 | finite | 0.5
+ 0.9999999403953552 | finite | 0.9999999403953552
+ -0.9999999403953552 | finite | 0.9999999403953552
+ 1 | finite | 1
+ -1 | finite | 1
+ 1.0000001192092896 | finite | 1.0000001192092896
+ -1.0000001192092896 | finite | 1.0000001192092896
+ 2.5 | finite | 2.5
+ -2.5 | finite | 2.5
+ 8388607 | finite | 8388607
+ -8388607 | finite | 8388607
+ 8388608 | finite | 8388608
+ -8388608 | finite | 8388608
+ 16777215 | finite | 16777215
+ -16777215 | finite | 16777215
+ 16777216 | finite | 16777216
+ -16777216 | finite | 16777216
+ 3.4028234663852886e+38 | finite | 3.4028234663852886e+38
+ -3.4028234663852886e+38 | finite | 3.4028234663852886e+38
+ Infinity | inf | Infinity
+ -Infinity | inf | Infinity
+ NaN | nan | NaN
+ NaN | nan | NaN
+minmax 1 2 | 1 1 2 2
+minmax -1 -2 | -2 -2 -1 -1
+minmax 3 3 | 3 3 3 3
+minmax 0.9999999403953552 1 | 0.9999999403953552 0.9999999403953552 1 1
+minmax 1 1.0000001192092896 | 1 1 1.0000001192092896 1.0000001192092896
+minmax 0 -0 | -0 -0 0 0
+minmax -0 -0 | -0 -0 -0 -0
+minmax 0 0 | 0 0 0 0
+minmax -1.401298464324817e-45 0 | -1.401298464324817e-45 -1.401298464324817e-45 0 0
+minmax -1.401298464324817e-45 -0 | -1.401298464324817e-45 -1.401298464324817e-45 -0 -0
+minmax 1.401298464324817e-45 -0 | -0 -0 1.401298464324817e-45 1.401298464324817e-45
+minmax -3.4028234663852886e+38 3.4028234663852886e+38 | -3.4028234663852886e+38 -3.4028234663852886e+38 3.4028234663852886e+38 3.4028234663852886e+38
+minmax -Infinity Infinity | -Infinity -Infinity Infinity Infinity
+minmax Infinity 3.4028234663852886e+38 | 3.4028234663852886e+38 3.4028234663852886e+38 Infinity Infinity
+minmax -Infinity -3.4028234663852886e+38 | -Infinity -Infinity -3.4028234663852886e+38 -3.4028234663852886e+38
+minmax NaN 1 | NaN NaN NaN NaN
+minmax NaN 1 | NaN NaN NaN NaN
+minmax NaN -0 | NaN NaN NaN NaN
+minmax NaN 0 | NaN NaN NaN NaN
+minmax NaN -Infinity | NaN NaN NaN NaN
+minmax NaN Infinity | NaN NaN NaN NaN
+minmax NaN NaN | NaN NaN NaN NaN
+clamp 5 0 10 | 5
+clamp -5 0 10 | 0
+clamp 15 0 10 | 10
+clamp 0 0 10 | 0
+clamp 10 0 10 | 10
+clamp 0.9999999403953552 1 1.0000001192092896 | 1
+clamp 1.0000001192092896 0.9999999403953552 1 | 1
+clamp -0 0 1 | 0
+clamp 0 -1 -0 | -0
+clamp -0 -0 0 | -0
+clamp 0 -0 0 | 0
+clamp 0 0 -0 | -0
+clamp -0 0 -0 | -0
+clamp -0 -0 -0 | -0
+clamp 0 0 0 | 0
+clamp 5 10 0 | 0
+clamp -5 10 0 | 0
+clamp 15 10 0 | 0
+clamp -1.401298464324817e-45 -0 1.401298464324817e-45 | -0
+clamp 1.401298464324817e-45 -1.401298464324817e-45 0 | 0
+clamp Infinity -3.4028234663852886e+38 3.4028234663852886e+38 | 3.4028234663852886e+38
+clamp -Infinity -3.4028234663852886e+38 3.4028234663852886e+38 | -3.4028234663852886e+38
+clamp 3.4028234663852886e+38 -Infinity Infinity | 3.4028234663852886e+38
+clamp -3.4028234663852886e+38 -Infinity Infinity | -3.4028234663852886e+38
+clamp Infinity -Infinity Infinity | Infinity
+clamp -Infinity -Infinity Infinity | -Infinity
+clamp NaN 0 1 | NaN
+clamp 0.5 NaN 1 | NaN
+clamp 0.5 0 NaN | NaN
+clamp NaN 10 0 | NaN
+clamp 0.5 10 NaN | NaN
+clamp Infinity NaN 1 | NaN
+clamp NaN -1 1 | NaN
+sweep bad class 0 abs 0 order 0 clamp 0
