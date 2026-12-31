@@ -5,6 +5,7 @@ import (
 
 	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/diag"
+	"github.com/dshills/kern/compiler/layout"
 	"github.com/dshills/kern/compiler/lexer"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/source"
@@ -67,12 +68,13 @@ func ClassifyBounds(prog *resolve.Program, srcs []*source.File, snap *BoundsSnap
 	var st ClassifyStats
 	decls := map[*ast.File][]namedFunc{}
 	index := map[*ast.FuncDecl]*funcIndex{}
+	sizes := layout.ForTarget(prog.Target)
 	for i, c := range snap.Result.Checks {
 		if c.Kind != diag.CheckBounds || c.Label != diag.LabelRuntimeChecked || (want != nil && !want(c)) {
 			continue
 		}
 		st.Entries++
-		cl := &classifier{info: prog.Info, src: text[c.Loc.File], decls: decls, index: index}
+		cl := &classifier{info: prog.Info, sizes: sizes, src: text[c.Loc.File], decls: decls, index: index}
 		r, ok := cl.classify(files[c.Loc.File], c.Loc.Span, snap.highFailed[i], snap.highNegative[i])
 		if !ok {
 			st.Unlocated++
@@ -89,6 +91,7 @@ func ClassifyBounds(prog *resolve.Program, srcs []*source.File, snap *BoundsSnap
 // many entries it has.
 type classifier struct {
 	info  *resolve.Info
+	sizes layout.Context
 	src   []byte
 	decls map[*ast.File][]namedFunc
 	index map[*ast.FuncDecl]*funcIndex
@@ -380,16 +383,11 @@ func (c *classifier) byteWidth(x *ast.CallExpr) int {
 	} else if len(x.Args) >= 3 {
 		t = c.info.Types[x.Args[2].X]
 	}
-	if p, ok := t.(*resolve.Prim); ok {
-		return intBytes[p.Name]
+	if resolve.IsInteger(t) {
+		return c.sizes.Of(t).Size
 	}
 	return 0
 }
-
-var intBytes = map[string]int{"u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "u64": 8, "i64": 8, "usize": 8, "isize": 8}
-
-// unsignedBits are the widths of the unsigned integer types.
-var unsignedBits = map[string]int{"u8": 8, "u16": 16, "u32": 32, "u64": 64, "usize": 64}
 
 // typeRange matches §3's type_range: the index is a conversion U(e) of a
 // narrower unsigned e (a checked conversion, not truncate[U]) into an
@@ -408,9 +406,11 @@ func (c *classifier) typeRange(acc access) (string, string, uint64, bool) {
 	if !ok {
 		return "", "", 0, false
 	}
-	ub, uok := unsignedBits[u.Name]
-	b, tok := unsignedBits[t.Name]
-	if !uok || !tok || b >= ub {
+	if !resolve.IsInteger(u) || !resolve.IsInteger(t) || u.Name[0] != 'u' || t.Name[0] != 'u' {
+		return "", "", 0, false
+	}
+	b := 8 * c.sizes.Of(t).Size
+	if b >= 8*c.sizes.Of(u).Size {
 		return "", "", 0, false
 	}
 	xt := c.info.Types[acc.x]

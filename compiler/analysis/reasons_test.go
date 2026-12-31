@@ -365,6 +365,48 @@ func main() -> i32 { return 0i32 }
 		fmt.Sprintf("no guard establishes `%s < len(buf)` on every path to it, and the rules do not derive it from guards on the parts of `%s`: put `%s` in a local and test it below `len(buf)` just before the access", cut, cut, cut))
 }
 
+func TestReasonsWordWidth(t *testing.T) {
+	const src = `module m
+func read(buf: view[]u8, i: usize) -> usize { return load_le[usize](buf, i) }
+func write(buf: edit[]u8, i: usize, v: isize) { store_be[isize](buf, i, v) }
+func fixed(buf: view[]u8, i: usize) -> u64 { return load_be[u64](buf, i) }
+`
+	for _, tc := range []struct {
+		target string
+		offset int
+	}{{"", 7}, {"wasm32", 3}, {"wasm64", 7}} {
+		srcs := []*source.File{{Name: "m.kern", Bytes: []byte(src)}}
+		prog := resolve.ResolveForTarget(srcs, false, tc.target)
+		if len(prog.Diags) > 0 {
+			t.Fatalf("%q: resolve: %v", tc.target, prog.Diags)
+		}
+		if ds := check.Check(prog); len(ds) > 0 {
+			t.Fatalf("%q: check: %v", tc.target, ds)
+		}
+		mod, ds := lower.Lower(prog)
+		if len(ds) > 0 {
+			t.Fatalf("%q: lower: %v", tc.target, ds)
+		}
+		snap := analysis.Snapshot(mod)
+		reasons, stats := analysis.ClassifyBounds(prog, srcs, snap, nil)
+		if stats.Entries != 3 || stats.Unlocated != 0 {
+			t.Fatalf("%q: expected all three accesses, got %+v", tc.target, stats)
+		}
+		for i, r := range reasons {
+			span := snap.Result.Checks[i].Loc.Span
+			call := src[span.Start:span.End]
+			offset := tc.offset
+			if call == "load_be[u64](buf, i)" {
+				offset = 7
+			}
+			want := fmt.Sprintf("test `i + %dusize < len(buf)` on every path to it", offset)
+			if r.Code != analysis.ReasonNoGuard || r.Hint != want {
+				t.Errorf("%q %s: got %+v, want %s", tc.target, call, r, want)
+			}
+		}
+	}
+}
+
 // TestReasonsCandidates: which candidate a hint cites, closures, for
 // headers, an inverted guard and a parenthesized length (§3).
 func TestReasonsCandidates(t *testing.T) {
