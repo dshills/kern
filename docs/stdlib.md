@@ -266,7 +266,10 @@ rounding can depend on merge order, and extreme values may overflow.
 - `std/noise` samples seeded 2D value noise. Use `noise.value_2d(seed, x, y)`
   for values in [0, 1) or `noise.signed_2d` for [−1, 1). Coordinates outside
   ±2⁵², infinities and NaNs produce NaN. Sample fractional coordinates to
-  interpolate between lattice points.
+  interpolate between lattice points. Keep coordinates near the origin when
+  fine detail matters. At 2⁵⁰, an `f64` has only four positions per cell.
+  When combining octaves, use a different seed for each one so they do
+  not all sample the same lattice value at the origin.
 - `std/ppm` writes binary P6 pixmaps. Pass `ppm.encode` the width, height,
   packed RGB bytes in row order and a destination sized by `ppm.encoded_len`.
   For streaming output, write just `ppm.encode_header` followed by RGB rows.
