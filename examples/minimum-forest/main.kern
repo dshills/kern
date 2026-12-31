@@ -1,0 +1,97 @@
+//! phase: 6
+//! expect: output
+// minimum-forest: Kruskal's minimum spanning forest with std/graph and std/sort.
+//
+// Seven nodes (0..7) form three components: {0, 1, 2, 3}, {4, 5}, and the
+// isolated node {6}. Three weight-2 edges on {0, 1, 2} exercise deterministic
+// tie-breaking and a redundant cycle edge; 0-3 (weight 5) is a heavier chord.
+module minimum_forest
+import "std/graph"
+import "std/sort"
+
+const NODES: usize = 7usize
+
+struct Edge { u: usize; v: usize; weight: u64 }
+
+func edge(u: usize, v: usize, weight: u64) -> Edge { return Edge { u: u, v: v, weight: weight } }
+
+// Order edges by weight, breaking ties by endpoint ids so the forest does not
+// depend on sort.by's unstable order.
+func edge_less(a: Edge, b: Edge) -> bool {
+    if a.weight != b.weight { return a.weight < b.weight }
+    if a.u != b.u { return a.u < b.u }
+    return a.v < b.v
+}
+
+func show_edge(action: view[]u8, e: Edge) {
+    print_str(action)
+    print_str(" ")
+    print_u64(u64(e.u))
+    print_str("-")
+    print_u64(u64(e.v))
+    print_str(" weight=")
+    print_u64(e.weight)
+    println()
+}
+
+func kruskal(sets: edit[graph.DisjointSets], edges: edit[]Edge) -> Result[(), graph.SetErr] {
+    sort.by[Edge](edges, edge_less)
+    var kept: usize = 0usize
+    var skipped: usize = 0usize
+    var total: u64 = 0u64
+    for e in edges {
+        if sets.join(e.u, e.v)? {
+            show_edge("keep", e)
+            kept = kept + 1usize
+            total = total + e.weight
+        } else {
+            show_edge("skip", e)
+            skipped = skipped + 1usize
+        }
+    }
+    print_str("forest edges=")
+    print_u64(u64(kept))
+    print_str(" skipped=")
+    print_u64(u64(skipped))
+    print_str(" weight=")
+    print_u64(total)
+    print_str(" components=")
+    print_u64(u64(sets.count()))
+    println()
+    for v in 0usize..sets.len() {
+        if sets.find(v)? == v {
+            print_str("component ")
+            print_u64(u64(v))
+            print_str(" size=")
+            print_u64(u64(sets.size(v)?))
+            println()
+        }
+    }
+    return Ok(())
+}
+
+func main() -> i32 {
+    var edges: [6]Edge = [
+        edge(0usize, 3usize, 5u64),  // heavier redundant chord
+        edge(1usize, 2usize, 2u64),  // weight-2 tie (closes cycle)
+        edge(2usize, 3usize, 3u64),  // extends component {0, 1, 2, 3}
+        edge(0usize, 2usize, 2u64),  // weight-2 tie (kept)
+        edge(4usize, 5usize, 1u64),  // separate component, lightest edge
+        edge(0usize, 1usize, 2u64)  // weight-2 tie (kept first)
+    ]
+    match graph.DisjointSets.try_new(NODES) {
+        Ok(sets) => {
+            match kruskal(sets, edges) {
+                Ok(u) => return 0i32
+                Err(e) => {
+                    eprint_str("minimum-forest: invalid node\n")
+                    return 1i32
+                }
+            }
+        }
+        Err(e) => {
+            eprint_str("minimum-forest: out of memory\n")
+            return 1i32
+        }
+    }
+}

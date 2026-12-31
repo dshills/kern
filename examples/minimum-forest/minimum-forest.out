@@ -1,0 +1,10 @@
+keep 4-5 weight=1
+keep 0-1 weight=2
+keep 0-2 weight=2
+skip 1-2 weight=2
+keep 2-3 weight=3
+skip 0-3 weight=5
+forest edges=4 skipped=2 weight=8 components=3
+component 0 size=4
+component 4 size=2
+component 6 size=1
