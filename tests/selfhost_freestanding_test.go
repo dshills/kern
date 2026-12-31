@@ -145,6 +145,8 @@ func main() -> i32 {
 // malformed project, even when the test filter would select nothing.
 func TestSelfhostFreestandingProject(t *testing.T) {
 	dir, write, run := selfhostJSONProject(t)
+	// Resolve the compiler before hiding the toolchain from source commands.
+	t.Setenv("KERN_FRONT", frontBinary(t))
 	write("app.kern", "module fs\nfunc main() -> i32 { print_str(\"works\"); return 7i32 }\n")
 	const want = "works{\"halt\":{\"code\":7}}\n"
 	for _, triple := range fsTriples {

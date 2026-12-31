@@ -12,6 +12,8 @@ import (
 
 func TestSelfhostWasmSourceCommands(t *testing.T) {
 	dir, write, run := selfhostJSONProject(t)
+	// Resolve the compiler before hiding the toolchain from source commands.
+	t.Setenv("KERN_FRONT", frontBinary(t))
 	write("kern.mod", `{"entry":"lib.kern","target":"wasm32"}`)
 	const src = "module lib\n"
 	write("lib.kern", src)

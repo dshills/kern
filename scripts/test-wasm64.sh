@@ -32,9 +32,9 @@ if (( !selfhost )); then
     # A skipped test or an empty suite cannot qualify the compiler.
     go test -count=1 -v ./compiler/target ./compiler/backend/wasm | tee "$tmp/tests.log"
     go test -count=1 -v -run '^TestWasm' ./compiler/analysis ./compiler/backend/llvm ./cmd/kern | tee -a "$tmp/tests.log"
-    KERN_REQUIRE_WASM32=1 go test -count=1 -v -run '^TestFixtures$/^negative$/^wasm_|^Test(WasmCSV|WasmStdScalars|SelfhostWasmUTF8|SelfhostWasmLibrary)$' ./tests | tee -a "$tmp/tests.log"
+    KERN_REQUIRE_WASM32=1 go test -count=1 -v -run '^TestFixtures$/^negative$/^wasm_|^Test(Selfhost)?Wasm' ./tests | tee -a "$tmp/tests.log"
     if grep -Eq -- '--- SKIP:|no tests to run' "$tmp/tests.log"; then exit 1; fi
-    for name in TestResolve TestLibrary TestInspect TestWasmExports TestWasmCheckedExecution TestWasmCLIBuildAndAssembly TestFixtures/negative/wasm_unavailable; do
+    for name in TestResolve TestLibrary TestInspect TestWasmExports TestWasmCheckedExecution TestWasmCLIBuildAndAssembly TestFixtures/negative/wasm_unavailable TestSelfhostWasmSourceCommands; do
         grep -Fq -- "--- PASS: $name" "$tmp/tests.log" || { echo "Missing $name" >&2; exit 1; }
     done
     for suite in TestWasmCSV TestWasmStdScalars TestSelfhostWasmUTF8 TestSelfhostWasmLibrary; do
