@@ -1064,3 +1064,40 @@ four modes and 178 compiler tests. Linux reproduced the stage 2 and 3
 compiler binary. Mac kzip passed gzip interoperability, corruption and
 multi-member tests with identical compressed output to the baseline.
 These checks do not establish an overall runtime ratio against C.
+
+### M1 Pro reductions and rejected shift experiment · 2026-12-31
+
+M1 Pro, Apple Clang 21, cef6f3ed → 8a31d4a, two warmups then 16 pairs.
+Scalar packet_parser 305.90 → 159.50 ms (16 wins), explicit SIMD
+156.08 → 173.11 ms (one win). All 72 checksums and all 12 fixture
+executions agreed. Investigating the SIMD regression. The Linux pass
+before matcher cleanup passed 750 fixtures (1,580 executions, 1 skipped,
+no QEMU or TSan). A separate M4 experiment removing redundant literal
+shift and widened bit-loss checks saved only 7,939 bytes of 17.37 MB
+of self-build IR. Scalar 66.76 → 68.08 ms and SIMD 69.38 → 69.33 ms.
+Set that experiment aside.
+
+### Interpreted trial startup · 2026-12-31
+
+Parse only the import prefix when a trial reloads its sources, retaining
+the full source for locations and hashing. Derive paths from the ordinary
+project loader. Compare the resulting inventory against the trial image
+instead of copying the image and using its paths as read hints. Validate
+the IR as before. A changed application prelude now invalidates a trial.
+
+Medians in ms from 20 alternating pairs after two warmups. Compared
+the compiler with reductions against the new compiler, normalizing
+responses and requiring equality in every round. Interpreter only.
+
+| Workload | Linux | M4 Pro |
+| --- | ---: | ---: |
+| Four tests, edit | 3.16 → 1.97 | 5.37 → 4.26 |
+| Four tests, rerun | 2.14 → 0.93 | 4.37 → 3.32 |
+| 64 tests, edit | 14.37 → 5.95 | 27.30 → 20.32 |
+| 64 tests, rerun | 13.16 → 4.70 | 26.58 → 19.11 |
+| krg failure | 19.07 → 13.49 | 20.79 → 16.07 |
+| krg repair | 32.97 → 27.33 | 36.56 → 31.63 |
+| krg rerun | 28.35 → 20.40 | 30.23 → 25.10 |
+
+Trial inventory, application, guided tests, schedules and types passed
+on both hosts. Mac also passed 179 compiler tests without live allocations.

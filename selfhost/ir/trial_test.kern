@@ -42,6 +42,23 @@ func test_interpreter_trial_image() {
         partial := trial_destination()
         expect(!partial.read_trial(prefix, 123u64, true))
     }
+    // The image must match the independently discovered files.
+    renamed := New()
+    renamed.Files.push(Source("other.kern", ""))
+    expect(!renamed.read_trial(copy(image), 123u64, true))
+    longer := New()
+    longer.Files.push(Source("test.kern", " "))
+    expect(!longer.read_trial(copy(image), 123u64, true))
+    // Only the final prelude can be missing from the image.
+    extra := trial_destination()
+    extra.Files.push(Source("core.kern", ""))
+    expect(extra.read_trial(copy(image), 123u64, true))
+    another := trial_destination()
+    another.Files.push(Source("other.kern", ""))
+    another.Files.push(Source("core.kern", ""))
+    expect(!another.read_trial(copy(image), 123u64, true))
+    none := New()
+    expect(!none.read_trial(copy(image), 123u64, true))
     image.push(0u8)
     trailing := trial_destination()
     expect(!trailing.read_trial(image, 123u64, true))

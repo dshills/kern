@@ -16,6 +16,7 @@ struct Edge { origin: Ref; source: usize; target: usize }
 struct SourceOverlay nocopy { path: str.String; data: Vec[u8] }
 struct DirScan nocopy { path: str.String; scan_prod: bool; scan_test: bool; prod: Vec[Vec[u8]]; tests: Vec[Vec[u8]] }
 struct Graph nocopy {
+    trial_headers: bool
     check_listing: Option[str.String]
     overlays: Vec[SourceOverlay]
     codegen_jobs: usize
@@ -48,7 +49,7 @@ struct Graph nocopy {
 }
 
 func new_graph() -> Graph {
-    return Graph { codegen_jobs: 0usize, native: Mutex[NativeStart].new(new_native_start()), check_listing: None, freestanding: false, stack_check: false, overlays: Vec[SourceOverlay].new(), prelude_tag: 0u64, guided: false, allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), codegen_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
+    return Graph { trial_headers: false, codegen_jobs: 0usize, native: Mutex[NativeStart].new(new_native_start()), check_listing: None, freestanding: false, stack_check: false, overlays: Vec[SourceOverlay].new(), prelude_tag: 0u64, guided: false, allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), codegen_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
         edits: Vec[Ref].new(), prior: Vec[Option[Unit]].new(), reused: 0usize, same_instances: false, snapshot: false, originals: Vec[Vec[u8]].new(), release: false, supervised: false, interp_tests: false, legacy_effects: false, legacy_checks: false,
         enforce_budgets: false, stack_bytes: 0u64, backtrace: false, profile: false, debugger: false, trim_prefix: str.String.new(),
         scratch: Vec[u8].new(), file_table: NameTable.new(), std_table: NameTable.new(),
@@ -208,7 +209,10 @@ impl Graph {
                 if mid_ok { self.record_unit(path, standard, mid, i); return }
             }
         }
-        ast := syntax.ParseFile(copy(src), standard)
+        end := src.len()
+        if self.trial_headers { end = import_header(src.as_view()) }
+        ast := syntax.ParsePrefix(copy(src), standard, end)
+        if end < src.len() && !ast.valid() { ast = syntax.ParseFile(copy(src), standard) }
         if !ast.valid() {
             for j in 0usize..ast.error_count() {
                 issue := ast.issue(j)

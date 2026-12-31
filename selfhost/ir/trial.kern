@@ -1,6 +1,7 @@
 // Private, single-invocation wire format between the suite and its own
 // child processes. Only encode what the interpreter and validator consume.
-// Source tables are rebuilt from the child's checked source inventory.
+// Source tables are rebuilt from the child's checked source inventory. The
+// image names that inventory so the child can check it, never supply it.
 module ir
 import "std/str"
 
@@ -171,7 +172,10 @@ impl TrialReader {
 impl Program {
     func trial_image(view self, tag: u64, release: bool) -> Vec[u8] {
         w := TrialWriter { data: Vec[u8].new() }
-        w.text("KTR1"); w.word(usize(tag)); w.flag(release); w.word(self.Entry)
+        w.text("KTR2"); w.word(usize(tag)); w.flag(release)
+        w.word(self.Files.len())
+        for f in self.Files.as_view() { w.text(f.path.as_view()); w.word(f.size) }
+        w.word(self.Entry)
         w.steps(self.Data.Values.as_view()); w.words(self.Data.Children.as_view()); w.strings(self.Data.Strings.as_view())
         w.word(self.Tables.len())
         for t in self.Tables.as_view() { w.word(t.Ty); w.word(t.Root); w.flag(t.ThreadLocal) }
@@ -182,9 +186,18 @@ impl Program {
         return take(w.data)
     }
 
+    // The caller has already added every discovered file, ending with the
+    // implicit prelude. Images leave that one out when no function uses it.
     func read_trial(edit self, data: own Vec[u8], tag: u64, release: bool) -> bool {
         r := TrialReader { data: data, pos: 0usize, failed: false }
-        if !r.text().equals("KTR1") || u64(r.word()) != tag || r.flag() != release { return false }
+        if !r.text().equals("KTR2") || u64(r.word()) != tag || r.flag() != release { return false }
+        files := r.count(2usize)
+        if files > self.Files.len() || files + 1usize < self.Files.len() { return false }
+        for i in 0usize..files {
+            path := r.text()
+            size := r.word()
+            if !path.equals(self.Files.get(i).path.as_view()) || size != self.Files.get(i).size { return false }
+        }
         self.Entry = r.word()
         r.steps(self.Data.Values); r.words(self.Data.Children); r.strings(self.Data.Strings)
         tables := r.count(3usize)

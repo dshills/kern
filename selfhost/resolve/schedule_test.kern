@@ -1,0 +1,47 @@
+module resolve
+import "std/str"
+import "syntax"
+
+// The header must contain every import whenever it parses on its own.
+func same_imports(source: view[]u8) -> bool {
+    all := Vec[u8].new()
+    all.extend(source)
+    full := syntax.ParseFile(all, false)
+    expect(full.valid())
+    prefix := Vec[u8].new()
+    prefix.extend(source)
+    header := syntax.ParsePrefix(prefix, false, import_header(source))
+    // The caller parses the whole file when a header does not parse.
+    if !header.valid() { return true }
+    a := full.imports()
+    b := header.imports()
+    want_name := str.String.from(full.module_name())
+    got_name := str.String.from(header.module_name())
+    if full.child_count(a) != header.child_count(b) || !want_name.equals(got_name.as_view()) { return false }
+    for i in 0usize..full.child_count(a) {
+        want := full.import_path(full.child(a, i))
+        got := header.import_path(header.child(b, i))
+        if !want.equals(got.as_view()) || full.start(full.child(a, i)) != header.start(header.child(b, i)) { return false }
+    }
+    return true
+}
+
+func test_import_header() {
+    ordinary := str.String.from("// About\n\nmodule m // here\r\n\timport \"std/str\"\n// Next\nimport \"lib\"\n\n")
+    text := str.String.from(ordinary.as_view())
+    text.push_str("func import_x() {}\nconst s: view[]u8 = \"import\"\n")
+    expect(import_header(text.as_view()) == ordinary.len())
+    expect(same_imports(text.as_view()))
+    // A file with no declarations is its own header.
+    expect(import_header(ordinary.as_view()) == ordinary.len())
+    expect(import_header("") == 0usize)
+    // Statements can share lines, and an empty one can start a line.
+    expect(same_imports("module m; import \"a\"; import \"b\"; func f() {\n}\n"))
+    expect(same_imports("module m\n;import \"a\"\nfunc f() {}\n"))
+    expect(same_imports("module m\nimport \"a\"\n ; ;\nimport \"b\"\nfunc f() {}\n"))
+    expect(import_header("module m\n;import \"a\"\nfunc f() {}\n") == 33usize)
+    // Tokens of one statement can sit on several lines.
+    expect(same_imports("module\nm\nimport\n\"a\"\nimport \"b\"\nfunc f() {}\n"))
+    expect(same_imports("module\tm\nimport\t\"a\"\nimport\"b\"\nfunc f() {}\n"))
+    expect(same_imports("module m\nimport \"a\"\nimport\"b\"\nimport \"c\"\nfunc f() {}\n"))
+}

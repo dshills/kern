@@ -10,9 +10,16 @@ struct File nocopy {
 }
 
 func ParseFile(src: own Vec[u8], bodyless: bool) -> File {
+    end := src.len()
+    return ParsePrefix(src, bodyless, end)
+}
+
+// The trial loader needs imports and the complete original bytes for
+// source identity and diagnostic locations. Only tokenize the prefix.
+func ParsePrefix(src: own Vec[u8], bodyless: bool, end: usize) -> File {
     toks := Vec[Tok].new()
     errors := Vec[LexErr].new()
-    with s := src.as_view() { Lex(s, toks, errors) }
+    with s := src.as_view() { Lex(s[:end], toks, errors) }
     tree := new_parser(src, toks, bodyless)
     root := 0usize
     if errors.len() == 0usize {

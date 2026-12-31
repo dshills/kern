@@ -91,13 +91,47 @@ func selected_schedule(g: edit[Graph], filter: view[TestFilter]) -> bool {
 // test into the same ordinal. Check the ordered source inventory first.
 func trial_sources(g: view[Graph]) -> u64 {
     tag := g.prelude_tag
+    // Tests hash the prelude as loaded. Applications hash the selected text.
+    if !g.supervised { tag = str.hash(g.files.get(0usize).ast.source()) }
     for i in 1usize..g.files.len() {
         with f := g.files.get(i) {
-            tag = wrapping_mul(tag ^ str.hash(f.path.as_view()), 1099511628211u64)
-            tag = wrapping_mul(tag ^ str.hash(f.ast.source()), 1099511628211u64)
+            tag = tag_source(tag, f.path.as_view(), f.ast.source())
         }
     }
     return tag
+}
+
+func tag_source(tag: u64, path: view[]u8, source: view[]u8) -> u64 {
+    next := wrapping_mul(tag ^ str.hash(path), 1099511628211u64)
+    return wrapping_mul(next ^ str.hash(source), 1099511628211u64)
+}
+
+// The length of a prefix holding every import, or the whole file if the
+// layout is unusual. Imports precede all declarations, and no token or
+// comment spans lines, so parsing whole lines of the prefix yields the
+// same imports. Only an empty statement could still hide one after the cut.
+func import_header(src: view[]u8) -> usize {
+    start := 0usize
+    while start < len(src) {
+        end := start
+        while end < len(src) && src[end] != 10u8 { end = end + 1usize }
+        at := start
+        while at < end && (src[at] == 32u8 || src[at] == 9u8 || src[at] == 13u8) { at = at + 1usize }
+        if at < end && !str.starts_with(src[at:end], "//") &&
+            !str.starts_with(src[at:end], "module") && !str.starts_with(src[at:end], "import") {
+            if src[at] == 59u8 { return len(src) }
+            return start
+        }
+        start = end + 1usize
+    }
+    return len(src)
+}
+
+func trial_graph(cfg: view[Driver]) -> Graph {
+    g := new_graph()
+    g.release = cfg.opt == RELEASE_BUILD
+    g.supervised = cfg.test
+    return g
 }
 
 func trial_ready() -> str.String { return str.String.from("kern-test-ready\n") }
@@ -118,15 +152,15 @@ func run_trial(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]]
             data.extend(buf[:n])
         }
     } else { data = io.read_stdin()? }
-    graph := new_graph()
-    graph.release = cfg.opt == RELEASE_BUILD
-    graph.supervised = cfg.test
+    program := ir.New()
+    // Discover paths from the manifest and imports, never from the
+    // image. Keep the full bytes for the hash and diagnostic locations.
+    graph := trial_graph(cfg)
+    graph.trial_headers = true
     errors := new_diagnostics()
     load(graph, root, cfg.std.as_view(), entries, cfg.test, errors)
     if errors.len() != 0usize || graph.files.len() < 2usize { return Ok(3i32) }
     tag := trial_sources(graph)
-    // The implicit prelude follows all explicit source files.
-    program := ir.New()
     for j in 1usize..graph.files.len() {
         with f := graph.files.get(j) { program.Files.push(ir.Source(f.path.as_view(), f.ast.source())) }
     }
