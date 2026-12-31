@@ -621,3 +621,12 @@ func main() -> i32 {
 		t.Error("show-layout does not list Pair")
 	}
 }
+
+func TestBuildHelp(t *testing.T) {
+	for _, args := range [][]string{{"help", "build"}, {"build", "--help"}, {"build", "-h"}} {
+		var out, errb bytes.Buffer
+		if code := run(args, strings.NewReader(""), &out, &errb); code != 0 || errb.Len() != 0 || !strings.Contains(out.String(), "--opt=debug|release") || !strings.Contains(out.String(), "wasm64") {
+			t.Fatalf("%v: %d %s %s", args, code, out.String(), errb.String())
+		}
+	}
+}

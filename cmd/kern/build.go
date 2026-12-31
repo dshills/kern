@@ -12,6 +12,27 @@ import (
 	"github.com/dshills/kern/compiler/project"
 )
 
+const buildUsage = `usage: kern build [options] [files...]
+With no files, build the entry in kern.mod.
+
+  -o PATH                     Write the executable or library to PATH
+  --opt=debug|release         Select optimization mode
+  --target=TRIPLE             Native target triple, wasm32 or wasm64
+  --env=hosted|freestanding|wasm
+  --emit-llvm=FILE            Save the generated LLVM IR
+  --cache=DIR                 Cache native object files
+  --debug                     Include debugger information
+  --backtrace                 Include backtraces on traps
+  --stack-bytes=N             Set the stack size in bytes
+  --test-hooks                Enable runtime test hooks in debug mode
+
+Freestanding builds also accept --board=FILE, --linker-script=FILE,
+--startup=FILE and --heap-bytes=N.
+
+Example
+  kern build --opt=release -o kroute examples/kroute/kroute.kern
+`
+
 // buildCommand implements `kern build [--target=T] [--opt=O] [--env=E] [--cache=DIR]
 // [--test-hooks] [--emit-llvm=F] [-o out] [files...]`: the files default to
 // the manifest's entry, and -o to its output (specs/module-discovery/SPEC.md).

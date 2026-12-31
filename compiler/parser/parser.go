@@ -115,7 +115,11 @@ func (p *parser) errorf(t lexer.Token, format string, args ...any) {
 func (p *parser) expect(k lexer.Kind) lexer.Token {
 	t := p.cur()
 	if t.Kind != k {
-		p.errorf(t, "expected %s, found %s", k, describe(t))
+		if k == lexer.Ident && lexer.IsKeyword(t.Text) {
+			p.errorf(t, "expected identifier, found reserved keyword %q", t.Text)
+		} else {
+			p.errorf(t, "expected %s, found %s", k, describe(t))
+		}
 	}
 	return p.next()
 }

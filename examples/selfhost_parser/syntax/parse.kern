@@ -110,10 +110,17 @@ impl P {
         t := self.cur()
         if t.k != k {
             v := Vec[u8].new()
-            v.extend("expected ")
-            kind_name(k, v)
-            v.extend(", found ")
-            self.describe(t, v)
+            if k == IDENT && t.k >= KW_MODULE && t.k <= KW_THREAD_LOCAL {
+                v.extend("expected identifier, found reserved keyword ")
+                v.push(34u8)
+                keyword_text(t.k, v)
+                v.push(34u8)
+            } else {
+                v.extend("expected ")
+                kind_name(k, v)
+                v.extend(", found ")
+                self.describe(t, v)
+            }
             self.fail_at(t, v)
             return t
         }

@@ -92,6 +92,9 @@ func TestFixturesSanitized(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, exe)
+			if h.stdin {
+				cmd.Stdin = bytes.NewReader(fixtureInput(t, path, h))
+			}
 			cmd.Dir = t.TempDir() // fixtures that write files write them in the working directory
 			cmd.Env = append(os.Environ(), "ASAN_OPTIONS=detect_leaks="+leaks+":exitcode=99:allocator_may_return_null=1", "UBSAN_OPTIONS=print_stacktrace=1")
 			var out, errb bytes.Buffer

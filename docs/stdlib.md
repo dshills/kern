@@ -9,6 +9,25 @@ form traps ([`docs/reports/fallible-alloc.md`](reports/fallible-alloc.md)).
 For the exact list of library functions that reach hosted-only runtime entries,
 see [`docs/reports/freestanding-availability.md`](reports/freestanding-availability.md).
 
+## Sorting (`std/sort`)
+
+`sort.by[T](items, less)` sorts an editable slice of Copy values in place.
+The comparator must define a strict weak ordering. Heap sort uses constant
+extra space and O(n log n) worst-case time. Equal values may change order.
+
+```kern
+import "std/sort"
+
+func earlier(a: u64, b: u64) -> bool { return a < b }
+
+func order(times: edit[Vec[u64]]) {
+    sort.by[u64](times.as_edit(), earlier)
+}
+```
+
+See [kroute](../examples/kroute/README.md) for numeric keys and
+[kload](../examples/kload/README.md) for multi-field event ordering.
+
 ## Prelude (`std/core.kern`)
 
 Implicitly imported in every program.

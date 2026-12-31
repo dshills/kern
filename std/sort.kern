@@ -1,0 +1,32 @@
+module sort
+
+func sift[T: Copy](xs: edit[]T, from: usize, n: usize, less: func(T, T) -> bool) {
+    var root: usize = from
+    while root < n / 2usize {
+        var child: usize = 2usize * root + 1usize
+        if child + 1usize < n && less(xs[child], xs[child + 1usize]) {
+            child = child + 1usize
+        }
+        if !less(xs[root], xs[child]) { return }
+        swap_at(xs, root, child)
+        root = child
+    }
+}
+
+// Sort in place using a strict weak ordering. Unstable, O(n log n)
+// worst-case time and O(1) auxiliary storage.
+func by[T: Copy](xs: edit[]T, less: func(T, T) -> bool) {
+    n := len(xs)
+    if n < 2usize { return }
+    var i: usize = n / 2usize
+    while i > 0usize {
+        i = i - 1usize
+        sift[T](xs, i, n, less)
+    }
+    var end: usize = n
+    while end > 1usize {
+        end = end - 1usize
+        swap_at(xs, 0usize, end)
+        sift[T](xs, 0usize, end, less)
+    }
+}

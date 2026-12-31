@@ -69,6 +69,13 @@ jobs:
         # package that is only slow should not fail the run
         run: go test ./... -timeout 20m
 
+      - name: Exercise timetable and capacity CLIs
+        run: |
+          export KERN="$RUNNER_TEMP/kern"
+          go build -o "$KERN" ./cmd/kern
+          python3 examples/kroute/test_kroute.py
+          python3 examples/kload/test_kload.py --kern "$KERN"
+
   wasm64:
     name: wasm64 (ubuntu-24.04)
     runs-on: ubuntu-24.04

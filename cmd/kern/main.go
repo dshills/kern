@@ -58,7 +58,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  dev                   watch, check and run interpreter tests (dev --help)")
 	_, _ = fmt.Fprintln(w, "  format                canonical source formatting (-w/--write updates files in place)")
 	_, _ = fmt.Fprintln(w, "  run                   execute in the reference interpreter")
-	_, _ = fmt.Fprintln(w, "  build                 compile a native executable, board image or WebAssembly library")
+	_, _ = fmt.Fprintln(w, "  build                 compile a native executable, board image or WebAssembly library (build --help)")
 	_, _ = fmt.Fprintln(w, "    --target=wasm32     build a browser-compatible library with 32-bit pointers")
 	_, _ = fmt.Fprintln(w, "    --target=wasm64     build a Memory64 library with 64-bit pointers")
 	_, _ = fmt.Fprintln(w, "    --cache=DIR         reuse unchanged hosted LLVM objects in a private directory")
@@ -87,6 +87,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	cmd := args[0]
+	if len(args) == 2 && ((cmd == "help" && args[1] == "build") ||
+		(cmd == "build" && (args[1] == "--help" || args[1] == "-h"))) {
+		_, _ = io.WriteString(stdout, buildUsage)
+		return 0
+	}
 	if cmd == "help" || cmd == "--help" || cmd == "-h" {
 		if len(args) > 1 {
 			return fail(stdout, "CLI_INVALID_FLAGS", "%s takes no further arguments (got %s)", cmd, args[1])

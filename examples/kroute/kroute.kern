@@ -1,0 +1,373 @@
+//! phase: 6
+//! expect: output
+//! stdin: true
+// kroute: a journey planner over a timetable of direct services.
+//
+//     kroute < TIMETABLE
+//
+// The input is lines of fields separated by whitespace: any number of
+// services, in any order, and then one or more queries.
+//
+//     T FROM TO DEPART ARRIVE
+//     Q FROM TO START
+//
+// Every query is answered with a line: the earliest arrival at TO of a
+// journey that leaves FROM no earlier than START, and the fewest services
+// that any journey arriving then takes; or NONE. Nothing is printed until
+// the whole input has been read and found valid. README.md has the rules.
+//
+// How it is built:
+//   - Stations are numbered as the services name them, through a map.
+//   - The services are put in order twice, by departure and by arrival.
+//     An order is a vector of u64, a time above the index of a service,
+//     so that sorting it is sorting numbers.
+//   - A query is one pass over the arrivals (see plan). It keeps for each
+//     station the fewest legs of any journey there by now, not only those
+//     of the earliest one: a later arrival with fewer legs replaces them
+//     for the services that have not left yet, and for no others.
+module kroute
+import "std/io"
+import "std/map"
+import "std/sort"
+import "std/str"
+
+const TIME_MAX: u64 = 1000000000u64
+const NAME_MAX: usize = 32usize
+// An index takes the low half of an entry of an order.
+const INDEX_BITS: u32 = 32u32
+const INDEX_MASK: u64 = 4294967295u64
+// UNREACHED is more legs than any journey has.
+const UNREACHED: u64 = 18446744073709551615u64
+
+struct Service { from: usize; to: usize }
+
+// A station that no service names has no number.
+struct Query { from: Option[usize]; to: Option[usize]; same: bool; start: u64 }
+
+struct Timetable {
+    services: Vec[Service]
+    departures: Vec[u64]
+    arrivals: Vec[u64]
+    stations: usize
+}
+
+struct Journey { arrival: u64; legs: u64 }
+
+// ---- what can be wrong with the input ----
+
+union Fault {
+    UnknownRecord
+    ServiceFields
+    QueryFields
+    BadStation
+    BadTime
+    NotLater
+    ServiceAfterQuery
+    TooManyServices
+    NoQuery
+}
+
+struct Bad { line: u64; fault: Fault }
+
+func report(b: Bad) {
+    text := str.String.from("kroute: ")
+    match b.fault {
+        NoQuery => { }
+        _ => {
+            text.push_str("line ")
+            text.push_u64(b.line)
+            text.push_str(": ")
+        }
+    }
+    match b.fault {
+        UnknownRecord => text.push_str("a record begins with T or Q")
+        ServiceFields => text.push_str("a service is T FROM TO DEPART ARRIVE")
+        QueryFields => text.push_str("a query is Q FROM TO START")
+        BadStation => text.push_str("a station is 1 to 32 letters, digits and underscores")
+        BadTime => text.push_str("a time is a whole number from 0 to 1000000000")
+        NotLater => text.push_str("a service arrives later than it departs")
+        ServiceAfterQuery => text.push_str("a service comes after a query")
+        TooManyServices => text.push_str("too many services")
+        NoQuery => text.push_str("the input ends without a query")
+    }
+    text.push(10u8)
+    eprint_str(text.as_view())
+}
+
+// ---- stations ----
+
+// Name is a station as a key. A string's own hash leaves its high bits,
+// which choose the slot in a map, much alike for names that differ only
+// at their ends, as S001 and S002 do; mix spreads them.
+struct Name { text: str.String }
+
+impl map.Hashable for Name {
+    func hash(view self) -> u64 { return map.mix(str.hash(self.text.as_view())) }
+    func eq(view self, other: view[Name]) -> bool { return self.text.equals(other.text.as_view()) }
+}
+
+func find_station(names: view[map.Map[Name, usize]], text: view[]u8) -> Option[usize] {
+    key := Name { text: str.String.from(text) }
+    match names.find(key) {
+        Some(slot) => { return Some(names.value_at(slot)) }
+        None => { return None }
+    }
+}
+
+// number_station is find_station, but numbers a station not seen before.
+func number_station(names: edit[map.Map[Name, usize]], text: view[]u8) -> usize {
+    match find_station(names, text) {
+        Some(n) => { return n }
+        None => {
+            n := names.len()
+            names.insert(Name { text: str.String.from(text) }, n)
+            return n
+        }
+    }
+}
+
+// ---- reading ----
+
+// is_blank is true of the ASCII whitespace that can be inside a line. The
+// carriage return of a CRLF ending is among it.
+func is_blank(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || (b >= 11u8 && b <= 13u8)
+}
+
+func is_name(s: view[]u8) -> bool {
+    if len(s) == 0usize || len(s) > NAME_MAX { return false }
+    for b in s {
+        letter := (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        digit := b >= 48u8 && b <= 57u8
+        if !letter && !digit && b != 95u8 { return false }
+    }
+    return true
+}
+
+func parse_time(s: view[]u8) -> Result[u64, Fault] {
+    match str.parse_u64(s) {
+        Some(t) => {
+            if t > TIME_MAX { return Err(Fault.BadTime) }
+            return Ok(t)
+        }
+        None => { return Err(Fault.BadTime) }
+    }
+}
+
+// split finds the fields of a line and returns how many it has, of which
+// it stores as many as there is room for.
+func split(line: view[]u8, fields: edit[]str.Bounds) -> usize {
+    var count: usize = 0usize
+    var at: usize = 0usize
+    while true {
+        while at < len(line) && is_blank(line[at]) { at = at + 1usize }
+        if at >= len(line) { return count }
+        lo := at
+        while at < len(line) && !is_blank(line[at]) { at = at + 1usize }
+        if count < len(fields) { fields[count] = str.Bounds { lo: lo, hi: at } }
+        count = count + 1usize
+    }
+    return count
+}
+
+struct Input {
+    names: map.Map[Name, usize]
+    table: Timetable
+    queries: Vec[Query]
+}
+
+func new_input() -> Input {
+    return Input {
+        names: map.Map[Name, usize].new(),
+        table: Timetable {
+            services: Vec[Service].new(),
+            departures: Vec[u64].new(),
+            arrivals: Vec[u64].new(),
+            stations: 0usize,
+        },
+        queries: Vec[Query].new(),
+    }
+}
+
+func read_service(inp: edit[Input], from: view[]u8, to: view[]u8, depart: view[]u8, arrive: view[]u8) -> Result[(), Fault] {
+    if inp.queries.len() > 0usize { return Err(Fault.ServiceAfterQuery) }
+    if !is_name(from) || !is_name(to) { return Err(Fault.BadStation) }
+    left := parse_time(depart)?
+    reached := parse_time(arrive)?
+    if reached <= left { return Err(Fault.NotLater) }
+    index := u64(inp.table.services.len())
+    if index > INDEX_MASK { return Err(Fault.TooManyServices) }
+    a := number_station(inp.names, from)
+    b := number_station(inp.names, to)
+    inp.table.services.push(Service { from: a, to: b })
+    inp.table.departures.push((left << INDEX_BITS) | index)
+    inp.table.arrivals.push((reached << INDEX_BITS) | index)
+    return Ok(())
+}
+
+func read_query(inp: edit[Input], from: view[]u8, to: view[]u8, start: view[]u8) -> Result[(), Fault] {
+    if !is_name(from) || !is_name(to) { return Err(Fault.BadStation) }
+    at := parse_time(start)?
+    a := find_station(inp.names, from)
+    b := find_station(inp.names, to)
+    inp.queries.push(Query { from: a, to: b, same: str.equal(from, to), start: at })
+    return Ok(())
+}
+
+func read_line(inp: edit[Input], line: view[]u8) -> Result[(), Fault] {
+    var f: [5]str.Bounds = zero()
+    count := split(line, f)
+    if count == 0usize { return Ok(()) }
+    if str.equal(line[f[0].lo:f[0].hi], "T") {
+        if count != 5usize { return Err(Fault.ServiceFields) }
+        return read_service(inp, line[f[1].lo:f[1].hi], line[f[2].lo:f[2].hi], line[f[3].lo:f[3].hi], line[f[4].lo:f[4].hi])
+    }
+    if str.equal(line[f[0].lo:f[0].hi], "Q") {
+        if count != 4usize { return Err(Fault.QueryFields) }
+        return read_query(inp, line[f[1].lo:f[1].hi], line[f[2].lo:f[2].hi], line[f[3].lo:f[3].hi])
+    }
+    return Err(Fault.UnknownRecord)
+}
+
+func read_input(data: view[]u8) -> Result[Input, Bad] {
+    inp := new_input()
+    var number: u64 = 0u64
+    var at: usize = 0usize
+    while at < len(data) {
+        number = number + 1u64
+        var end: usize = len(data)
+        match str.find_byte(data[at:len(data)], 10u8) {
+            Some(n) => { end = at + n }
+            None => { }
+        }
+        match read_line(inp, data[at:end]) {
+            Ok(u) => { }
+            Err(e) => { return Err(Bad { line: number, fault: e }) }
+        }
+        at = end + 1usize
+    }
+    if inp.queries.len() == 0usize { return Err(Bad { line: number, fault: Fault.NoQuery }) }
+    inp.table.stations = inp.names.len()
+    sort.by[u64](inp.table.departures.as_edit(), earlier)
+    sort.by[u64](inp.table.arrivals.as_edit(), earlier)
+    return Ok(inp)
+}
+
+// ---- orders ----
+
+func earlier(a: u64, b: u64) -> bool { return a < b }
+
+func time_of(entry: u64) -> u64 { return entry >> INDEX_BITS }
+func index_of(entry: u64) -> usize { return usize(entry & INDEX_MASK) }
+
+// first_from is the position of the first entry at time t or later.
+func first_from(order: view[]u64, t: u64) -> usize {
+    var lo: usize = 0usize
+    var hi: usize = len(order)
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        if time_of(order[mid]) < t { lo = mid + 1usize } else { hi = mid }
+    }
+    return lo
+}
+
+// ---- planning ----
+
+// plan finds the earliest arrival at to, and the fewest legs of the
+// journeys that arrive then.
+//
+// It goes through the arrivals in order of time. Before an arrival at time
+// t takes effect every service that departs before t is boarded, with one
+// leg more than the best journey to its station so far. That is the right
+// moment: the arrivals up to its departure have all taken effect, those at
+// the very minute included, and no later one has, since that one would
+// have boarded the service first. A service arrives after it departs, so
+// its own legs are known by the time they are asked for.
+func plan(table: view[Timetable], from: usize, to: usize, start: u64) -> Option[Journey] {
+    // the fewest legs to each station by now, and to the end of each service
+    reach := Vec[u64].new()
+    reach.resize(table.stations, UNREACHED)
+    reach.at(from) = 0u64
+    ride := Vec[u64].new()
+    ride.resize(table.services.len(), UNREACHED)
+    var next: usize = first_from(table.departures.as_view(), start)
+    var best: Option[Journey] = None
+    for entry in table.arrivals.as_view() {
+        t := time_of(entry)
+        match best {
+            Some(j) => { if t > j.arrival { return best } }
+            None => { }
+        }
+        while next < table.departures.len() && time_of(table.departures.get(next)) < t {
+            i := index_of(table.departures.get(next))
+            legs := reach.get(table.services.get(i).from)
+            if legs != UNREACHED { ride.at(i) = legs + 1u64 }
+            next = next + 1usize
+        }
+        i := index_of(entry)
+        legs := ride.get(i)
+        there := table.services.get(i).to
+        if legs < reach.get(there) {
+            reach.at(there) = legs
+            if there == to { best = Some(Journey { arrival: t, legs: legs }) }
+        }
+    }
+    return best
+}
+
+func answer(table: view[Timetable], q: Query) -> Option[Journey] {
+    if q.same { return Some(Journey { arrival: q.start, legs: 0u64 }) }
+    match q.from {
+        Some(a) => {
+            match q.to {
+                Some(b) => { return plan(table, a, b, q.start) }
+                None => { return None }
+            }
+        }
+        None => { return None }
+    }
+}
+
+// ---- the program ----
+
+// run returns the exit status.
+func run() -> Result[i32, io.IoErr] {
+    data := io.read_stdin()?
+    match read_input(data.as_view()) {
+        Ok(inp) => {
+            text := str.String.new()
+            for q in inp.queries.as_view() {
+                match answer(inp.table, q) {
+                    Some(j) => {
+                        text.push_u64(j.arrival)
+                        text.push(32u8)
+                        text.push_u64(j.legs)
+                    }
+                    None => text.push_str("NONE")
+                }
+                text.push(10u8)
+            }
+            io.write_stdout(text.as_view())?
+            io.flush_stdout()?
+            return Ok(0i32)
+        }
+        Err(b) => {
+            report(b)
+            return Ok(1i32)
+        }
+    }
+}
+
+func main() -> i32 {
+    if io.args().len() > 1usize {
+        eprint_str("usage: kroute < TIMETABLE\n")
+        return 2i32
+    }
+    match run() {
+        Ok(status) => { return status }
+        Err(e) => {
+            eprint_str("kroute: standard input or output failed\n")
+            return 1i32
+        }
+    }
+}

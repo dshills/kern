@@ -493,6 +493,7 @@ litmus/message_passing litmus/store_buffering
 					if h.expect == "output" && h.code != "" {
 						output = h.code
 					}
+					input := fixtureInput(t, src, h)
 					want, err := os.ReadFile(expectedOutput(src, output))
 					if err != nil {
 						t.Fatal(err)
@@ -542,6 +543,9 @@ litmus/message_passing litmus/store_buffering
 							// execution whose output we compare.
 							ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 							cmd := exec.CommandContext(ctx, exe)
+							if input != nil {
+								cmd.Stdin = bytes.NewReader(input)
+							}
 							cmd.Env = []string{"KERN_ALLOC_REPORT=1"}
 							var diag bytes.Buffer
 							cmd.Stderr = &diag

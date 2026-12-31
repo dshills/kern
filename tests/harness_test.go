@@ -41,6 +41,8 @@ const Phase = 6
 
 type header struct {
 	phase     int
+	stdin     bool
+	input     []byte
 	expect    string // accept | reject | trap | output
 	code      string
 	rule      string
@@ -73,6 +75,11 @@ func readHeader(f *source.File) (header, error) {
 		key, val, _ := strings.Cut(line, ":")
 		val = strings.TrimSpace(val)
 		switch strings.TrimSpace(key) {
+		case "stdin":
+			if val != "true" {
+				return h, fmt.Errorf("%s: expected stdin: true", f.Name)
+			}
+			h.stdin = true
 		case "phase":
 			n := 0
 			for _, ch := range val {
@@ -267,6 +274,20 @@ func expectedOutput(path, name string) string {
 		dir = path
 	}
 	return filepath.Join(dir, name+".out")
+}
+
+// A hosted fixture with //! stdin: true reads <fixture>.in beside its .out.
+func fixtureInput(t *testing.T, path string, h header) []byte {
+	t.Helper()
+	if !h.stdin {
+		return nil
+	}
+	name := strings.TrimSuffix(filepath.Base(path), ".kern")
+	input, err := os.ReadFile(strings.TrimSuffix(expectedOutput(path, name), ".out") + ".in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input
 }
 
 // loadFixture loads a single-file or directory fixture.
@@ -517,6 +538,10 @@ func execute(t *testing.T, path string, files []*source.File, h header, ahead *a
 		}
 		return
 	}
+	if h.stdin && (h.cfile != "" || h.native || h.env == "freestanding" || h.tsan != "") {
+		t.Fatal("stdin requires a hosted differential fixture")
+	}
+	h.input = fixtureInput(t, path, h)
 	if h.cfile != "" || h.native {
 		// FFI fixtures execute natively with their C counterpart (the
 		// interpreter bridge is deferred, docs/reports/phase-2.md); inline
@@ -529,6 +554,9 @@ func execute(t *testing.T, path string, files []*source.File, h header, ahead *a
 	}
 	var out, errb bytes.Buffer
 	it := interp.New(mod, path, &out, &errb)
+	if h.stdin {
+		it.SetStdin(string(h.input))
+	}
 	it.TestHooks = h.testHooks
 	if h.env == "freestanding" {
 		freestandingRun(t, path, files, h, mod)
@@ -864,7 +892,7 @@ func nativeRun(t *testing.T, path string, files []*source.File, h header, wantOu
 	t.Helper()
 	for _, level := range nativeLevels(h) {
 		if b := ahead.take(t, path, level); b != nil {
-			nativeCompare(t, b.exe, b.ds, b.err, wantOut, wantErr, wantStatus)
+			nativeCompareInput(t, b.exe, b.ds, b.err, h.input, wantOut, wantErr, wantStatus)
 			continue
 		}
 		nativeRunOpt(t, files, h, wantOut, wantErr, wantStatus, level)
@@ -897,12 +925,17 @@ func nativeRunOpt(t *testing.T, files []*source.File, h header, wantOut, wantErr
 	}
 	exe := filepath.Join(t.TempDir(), "prog")
 	ds, err := native.Build(files, exe, nativeOptions(h, optLevel))
-	nativeCompare(t, exe, ds, err, wantOut, wantErr, wantStatus)
+	nativeCompareInput(t, exe, ds, err, h.input, wantOut, wantErr, wantStatus)
 }
 
 // nativeCompare runs the executable a build made, when the build
 // succeeded, and compares the run with the interpreter's.
 func nativeCompare(t *testing.T, exe string, ds []diag.Diagnostic, err error, wantOut, wantErr []byte, wantStatus int) {
+	t.Helper()
+	nativeCompareInput(t, exe, ds, err, nil, wantOut, wantErr, wantStatus)
+}
+
+func nativeCompareInput(t *testing.T, exe string, ds []diag.Diagnostic, err error, input, wantOut, wantErr []byte, wantStatus int) {
 	t.Helper()
 	if err != nil {
 		t.Fatalf("native build: %v", err)
@@ -914,6 +947,9 @@ func nativeCompare(t *testing.T, exe string, ds []diag.Diagnostic, err error, wa
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe)
 	var out, errb bytes.Buffer
+	if input != nil {
+		cmd.Stdin = bytes.NewReader(input)
+	}
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
 	status := 0

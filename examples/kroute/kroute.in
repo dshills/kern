@@ -1,0 +1,6 @@
+T A B 0 10
+T B C 10 15
+T A C 2 18
+Q A C 0
+Q A C 1
+Q C A 0

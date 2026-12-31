@@ -1,0 +1,547 @@
+//! phase: 6
+//! expect: output
+//! stdin: true
+// kload: resource usage and peak capacity analyzer.
+//
+// Reads ASCII whitespace-separated records from standard input:
+//   R NAME START END UNITS   (zero or more, in arbitrary order)
+//   Q NAME START END         (one or more, after all reservations)
+//
+// For each query, outputs one line:
+//   PEAK FIRST AREA
+// where PEAK is the maximum active usage over half-open [START, END),
+// FIRST is the earliest timestamp in [START, END) achieving PEAK (or START
+// when usage is zero throughout), and AREA is the integrated unit-time over
+// [START, END) checked against signed 64-bit max (9223372036854775807).
+module kload
+import "std/io"
+import "std/map"
+import "std/sort"
+import "std/str"
+
+const MAX_TIME: i64 = 1000000000i64
+const MIN_UNITS: i64 = 1i64
+const MAX_UNITS: i64 = 1000000i64
+const I64_MAX_U64: u64 = 9223372036854775807u64
+
+union KloadErr {
+    InvalidSyntax
+    InvalidOrder
+    NoQueries
+    AreaOverflow
+    UsageOverflow
+}
+
+struct Span { lo: usize; hi: usize }
+struct Event { time: i64; delta: i64 }
+struct U128 { hi: u64; lo: u64 }
+struct SegNode { val: i64; idx: usize }
+struct Query { has_res: bool; res_id: usize; start: i64; end: i64 }
+struct QueryAns { peak: i64; first: i64; area: i64 }
+
+// ---- 128-bit unsigned arithmetic for exact prefix and query areas ----
+
+func u128_zero() -> U128 { return U128 { hi: 0u64, lo: 0u64 } }
+
+func u128_mul_u64(a: u64, b: u64) -> U128 {
+    mask := 4294967295u64
+    a0 := a & mask
+    a1 := a >> 32u32
+    b0 := b & mask
+    b1 := b >> 32u32
+    p00 := a0 * b0
+    p01 := a0 * b1
+    p10 := a1 * b0
+    p11 := a1 * b1
+    mid := (p00 >> 32u32) + (p01 & mask) + (p10 & mask)
+    lo := (p00 & mask) | ((mid & mask) << 32u32)
+    hi := p11 + (p01 >> 32u32) + (p10 >> 32u32) + (mid >> 32u32)
+    return U128 { hi: hi, lo: lo }
+}
+
+func u128_add(a: U128, b: U128) -> U128 {
+    lo := wrapping_add(a.lo, b.lo)
+    var carry: u64 = 0u64
+    if lo < a.lo { carry = 1u64 }
+    hi := a.hi + b.hi + carry
+    return U128 { hi: hi, lo: lo }
+}
+
+func u128_sub(a: U128, b: U128) -> U128 {
+    lo := wrapping_sub(a.lo, b.lo)
+    var borrow: u64 = 0u64
+    if a.lo < b.lo { borrow = 1u64 }
+    hi := a.hi - b.hi - borrow
+    return U128 { hi: hi, lo: lo }
+}
+
+// ---- event sorting (in-place heap sort, O(n log n) worst case) ----
+
+func event_less(a: Event, b: Event) -> bool {
+    if a.time != b.time { return a.time < b.time }
+    return a.delta < b.delta
+}
+
+// ---- segment tree helpers ----
+
+func seg_best(a: SegNode, b: SegNode) -> SegNode {
+    if a.val > b.val { return a }
+    if b.val > a.val { return b }
+    if a.idx <= b.idx { return a }
+    return b
+}
+
+// upper_bound returns the first index in times where times[i] > target.
+func upper_bound(times: view[]i64, target: i64) -> usize {
+    var lo: usize = 0usize
+    var hi: usize = len(times)
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        if times[mid] <= target {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// lower_bound returns the first index in times where times[i] >= target.
+func lower_bound(times: view[]i64, target: i64) -> usize {
+    var lo: usize = 0usize
+    var hi: usize = len(times)
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        if times[mid] < target {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+func query_seg_tree(tr: view[]SegNode, num_segs: usize, l: usize, r: usize) -> SegNode {
+    var res: SegNode = SegNode { val: -1i64, idx: 0usize }
+    var lo: usize = l + num_segs
+    var hi: usize = r + 1usize + num_segs
+    while lo < hi {
+        if (lo & 1usize) == 1usize {
+            res = seg_best(res, tr[lo])
+            lo = lo + 1usize
+        }
+        if (hi & 1usize) == 1usize {
+            hi = hi - 1usize
+            res = seg_best(res, tr[hi])
+        }
+        lo = lo >> 1u32
+        hi = hi >> 1u32
+    }
+    return res
+}
+
+// ---- per-resource timeline profile ----
+
+struct Resource nocopy {
+    events: Vec[Event]
+    built: bool
+    times: Vec[i64]
+    usage: Vec[i64]
+    prefix_area: Vec[U128]
+    seg_tree: Vec[SegNode]
+}
+
+impl Resource {
+    func new() -> Resource {
+        return Resource {
+            events: Vec[Event].new(),
+            built: false,
+            times: Vec[i64].new(),
+            usage: Vec[i64].new(),
+            prefix_area: Vec[U128].new(),
+            seg_tree: Vec[SegNode].new(),
+        }
+    }
+
+    func add_reservation(edit self, start: i64, end: i64, units: i64) {
+        self.events.push(Event { time: start, delta: units })
+        self.events.push(Event { time: end, delta: 0i64 - units })
+    }
+
+    func build(edit self) -> Result[(), KloadErr] {
+        if self.built { return Ok(()) }
+        sort.by[Event](self.events.as_edit(), event_less)
+        n_ev := self.events.len()
+        var cur: i64 = 0i64
+        var i: usize = 0usize
+        with ev := self.events.as_view() {
+            while i < n_ev {
+                t := ev[i].time
+                while i < n_ev && ev[i].time == t {
+                    d := ev[i].delta
+                    match checked_add(cur, d) {
+                        Some(next) => { cur = next }
+                        None => { return Err(KloadErr.UsageOverflow) }
+                    }
+                    i = i + 1usize
+                }
+                if self.times.len() == 0usize {
+                    self.times.push(t)
+                    self.usage.push(cur)
+                } else {
+                    prev_u := self.usage.as_view()[self.usage.len() - 1usize]
+                    if cur != prev_u {
+                        self.times.push(t)
+                        self.usage.push(cur)
+                    }
+                }
+            }
+        }
+        // Release raw events now that compressed profile is built.
+        self.events.release()
+
+        m := self.times.len()
+        if m >= 2usize {
+            num_segs := m - 1usize
+            self.prefix_area.reserve(m)
+            self.prefix_area.push(u128_zero())
+            var acc: U128 = u128_zero()
+            with ts := self.times.as_view() {
+                with us := self.usage.as_view() {
+                    var k: usize = 0usize
+                    while k < num_segs {
+                        dt := u64(ts[k + 1usize] - ts[k])
+                        seg_area := u128_mul_u64(u64(us[k]), dt)
+                        acc = u128_add(acc, seg_area)
+                        self.prefix_area.push(acc)
+                        k = k + 1usize
+                    }
+                }
+            }
+
+            tree_len := 2usize * num_segs
+            self.seg_tree.resize(tree_len, SegNode { val: 0i64, idx: 0usize })
+            with us := self.usage.as_view() {
+                with tr := self.seg_tree.as_edit() {
+                    var k: usize = 0usize
+                    while k < num_segs {
+                        tr[num_segs + k] = SegNode { val: us[k], idx: k }
+                        k = k + 1usize
+                    }
+                    var p: usize = num_segs
+                    while p > 1usize {
+                        p = p - 1usize
+                        tr[p] = seg_best(tr[2usize * p], tr[2usize * p + 1usize])
+                    }
+                }
+            }
+        }
+        self.built = true
+        return Ok(())
+    }
+
+    func query(view self, qs: i64, qe: i64) -> Result[QueryAns, KloadErr] {
+        m := self.times.len()
+        if m < 2usize {
+            return Ok(QueryAns { peak: 0i64, first: qs, area: 0i64 })
+        }
+        num_segs := m - 1usize
+        with ts := self.times.as_view() {
+            t_first := ts[0usize]
+            t_last := ts[m - 1usize]
+            if qe <= t_first || qs >= t_last {
+                return Ok(QueryAns { peak: 0i64, first: qs, area: 0i64 })
+            }
+            var clamped_lo: i64 = qs
+            if t_first > clamped_lo { clamped_lo = t_first }
+            var clamped_hi: i64 = qe
+            if t_last < clamped_hi { clamped_hi = t_last }
+
+            l := upper_bound(ts, clamped_lo) - 1usize
+            r := lower_bound(ts, clamped_hi) - 1usize
+
+            var peak: i64 = 0i64
+            var first: i64 = qs
+            var area_128: U128 = u128_zero()
+
+            if l == r {
+                u := self.usage.as_view()[l]
+                peak = u
+                if peak > 0i64 { first = clamped_lo }
+                area_128 = u128_mul_u64(u64(u), u64(clamped_hi - clamped_lo))
+            } else {
+                best := query_seg_tree(self.seg_tree.as_view(), num_segs, l, r)
+                peak = best.val
+                if peak > 0i64 {
+                    t_best := ts[best.idx]
+                    if t_best > qs {
+                        first = t_best
+                    } else {
+                        first = qs
+                    }
+                }
+                with us := self.usage.as_view() {
+                    with pa := self.prefix_area.as_view() {
+                        left_area := u128_mul_u64(u64(us[l]), u64(ts[l + 1usize] - clamped_lo))
+                        mid_area := u128_sub(pa[r], pa[l + 1usize])
+                        right_area := u128_mul_u64(u64(us[r]), u64(clamped_hi - ts[r]))
+                        area_128 = u128_add(u128_add(left_area, mid_area), right_area)
+                    }
+                }
+            }
+
+            if area_128.hi != 0u64 || area_128.lo > I64_MAX_U64 {
+                return Err(KloadErr.AreaOverflow)
+            }
+            return Ok(QueryAns { peak: peak, first: first, area: truncate[i64](area_128.lo) })
+        }
+    }
+}
+
+// ---- lexical & field parsing ----
+
+func is_line_space(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 11u8 || b == 12u8
+}
+
+func is_name_byte(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+func is_valid_name(s: view[]u8) -> bool {
+    n := len(s)
+    if n == 0usize || n > 32usize { return false }
+    var i: usize = 0usize
+    while i < n {
+        if !is_name_byte(s[i]) { return false }
+        i = i + 1usize
+    }
+    return true
+}
+
+func parse_bounded_i64(s: view[]u8, lo: i64, hi: i64) -> Option[i64] {
+    n := len(s)
+    if n == 0usize { return None }
+    var v: i64 = 0i64
+    var i: usize = 0usize
+    while i < n {
+        b := s[i]
+        if b < 48u8 || b > 57u8 { return None }
+        d := i64(b - 48u8)
+        if v > (hi - d) / 10i64 { return None }
+        v = v * 10i64 + d
+        i = i + 1usize
+    }
+    if v < lo || v > hi { return None }
+    return Some(v)
+}
+
+func append_ans(buf: edit[str.String], ans: QueryAns) {
+    buf.push_i64(ans.peak)
+    buf.push(32u8)
+    buf.push_i64(ans.first)
+    buf.push(32u8)
+    buf.push_i64(ans.area)
+    buf.push(10u8)
+}
+
+// ---- end-to-end analysis ----
+
+func parse_line(line: view[]u8, seen_query: edit[bool], name_to_id: edit[map.Map[str.String, usize]], resources: edit[Vec[Resource]], queries: edit[Vec[Query]]) -> Result[(), KloadErr] {
+    var fields: [5]Span = zero()
+    var count: usize = 0usize
+    var pos: usize = 0usize
+    line_len := len(line)
+    while pos < line_len {
+        while pos < line_len && is_line_space(line[pos]) {
+            pos = pos + 1usize
+        }
+        if pos >= line_len { break }
+        f_start := pos
+        while pos < line_len && !is_line_space(line[pos]) {
+            pos = pos + 1usize
+        }
+        if count >= 5usize { return Err(KloadErr.InvalidSyntax) }
+        fields[count] = Span { lo: f_start, hi: pos }
+        count = count + 1usize
+    }
+    if count == 0usize { return Ok(()) }
+
+    if fields[0usize].hi - fields[0usize].lo != 1usize {
+        return Err(KloadErr.InvalidSyntax)
+    }
+    kind := line[fields[0usize].lo]
+
+    if kind == 82u8 {
+        // R NAME START END UNITS
+        if seen_query { return Err(KloadErr.InvalidOrder) }
+        if count != 5usize { return Err(KloadErr.InvalidSyntax) }
+        if !is_valid_name(line[fields[1usize].lo:fields[1usize].hi]) {
+            return Err(KloadErr.InvalidSyntax)
+        }
+
+        var start: i64 = 0i64
+        match parse_bounded_i64(line[fields[2usize].lo:fields[2usize].hi], 0i64, MAX_TIME) {
+            Some(v) => { start = v }
+            None => { return Err(KloadErr.InvalidSyntax) }
+        }
+        var end: i64 = 0i64
+        match parse_bounded_i64(line[fields[3usize].lo:fields[3usize].hi], 0i64, MAX_TIME) {
+            Some(v) => { end = v }
+            None => { return Err(KloadErr.InvalidSyntax) }
+        }
+        if end <= start { return Err(KloadErr.InvalidSyntax) }
+        var units: i64 = 0i64
+        match parse_bounded_i64(line[fields[4usize].lo:fields[4usize].hi], MIN_UNITS, MAX_UNITS) {
+            Some(v) => { units = v }
+            None => { return Err(KloadErr.InvalidSyntax) }
+        }
+
+        var id: usize = 0usize
+        with name := line[fields[1usize].lo:fields[1usize].hi] {
+            match map.find_text(name_to_id, name) {
+                Some(slot) => { id = name_to_id.value_at(slot) }
+                None => {
+                    id = resources.len()
+                    resources.push(Resource.new())
+                    old := name_to_id.insert(str.String.from(name), id)
+                }
+            }
+        }
+        with res := resources.at(id) {
+            res.add_reservation(start, end, units)
+        }
+        return Ok(())
+    } else if kind == 81u8 {
+        // Q NAME START END
+        seen_query = true
+        if count != 4usize { return Err(KloadErr.InvalidSyntax) }
+        if !is_valid_name(line[fields[1usize].lo:fields[1usize].hi]) {
+            return Err(KloadErr.InvalidSyntax)
+        }
+
+        var start: i64 = 0i64
+        match parse_bounded_i64(line[fields[2usize].lo:fields[2usize].hi], 0i64, MAX_TIME) {
+            Some(v) => { start = v }
+            None => { return Err(KloadErr.InvalidSyntax) }
+        }
+        var end: i64 = 0i64
+        match parse_bounded_i64(line[fields[3usize].lo:fields[3usize].hi], 0i64, MAX_TIME) {
+            Some(v) => { end = v }
+            None => { return Err(KloadErr.InvalidSyntax) }
+        }
+        if end <= start { return Err(KloadErr.InvalidSyntax) }
+
+        with name := line[fields[1usize].lo:fields[1usize].hi] {
+            match map.find_text(name_to_id, name) {
+                Some(slot) => {
+                    id := name_to_id.value_at(slot)
+                    queries.push(Query { has_res: true, res_id: id, start: start, end: end })
+                }
+                None => {
+                    queries.push(Query { has_res: false, res_id: 0usize, start: start, end: end })
+                }
+            }
+        }
+        return Ok(())
+    }
+    return Err(KloadErr.InvalidSyntax)
+}
+
+func analyze(input: view[]u8) -> Result[str.String, KloadErr] {
+    name_to_id := map.Map[str.String, usize].new()
+    resources := Vec[Resource].new()
+    queries := Vec[Query].new()
+
+    var seen_query: bool = false
+    total := len(input)
+    var line_start: usize = 0usize
+    while line_start < total {
+        var line_end: usize = line_start
+        while line_end < total && input[line_end] != 10u8 {
+            line_end = line_end + 1usize
+        }
+        has_lf := line_end < total
+        var content_end: usize = line_end
+        if has_lf && content_end > line_start && input[content_end - 1usize] == 13u8 {
+            content_end = content_end - 1usize
+        }
+        parse_line(input[line_start:content_end], seen_query, name_to_id, resources, queries)?
+        if has_lf {
+            line_start = line_end + 1usize
+        } else {
+            line_start = total
+        }
+    }
+
+    if queries.len() == 0usize { return Err(KloadErr.NoQueries) }
+
+    buf := str.String.new()
+    var qi: usize = 0usize
+    nq := queries.len()
+    with qs := queries.as_view() {
+        while qi < nq {
+            q := qs[qi]
+            if !q.has_res {
+                append_ans(buf, QueryAns { peak: 0i64, first: q.start, area: 0i64 })
+            } else {
+                with res := resources.at(q.res_id) {
+                    res.build()?
+                    ans := res.query(q.start, q.end)?
+                    append_ans(buf, ans)
+                }
+            }
+            qi = qi + 1usize
+        }
+    }
+    return Ok(buf)
+}
+
+func report_err(e: KloadErr) {
+    match e {
+        InvalidSyntax => { eprint_str("kload: invalid input syntax or range\n") }
+        InvalidOrder => { eprint_str("kload: reservation after query\n") }
+        NoQueries => { eprint_str("kload: at least one query is required\n") }
+        AreaOverflow => { eprint_str("kload: query area overflows signed 64-bit integer\n") }
+        UsageOverflow => { eprint_str("kload: active usage overflows signed 64-bit integer\n") }
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() > 1usize {
+        eprint_str("usage: kload < input\n")
+        return 2i32
+    }
+    var data: Vec[u8] = Vec[u8].new()
+    match io.read_stdin() {
+        Ok(bytes) => { data = bytes }
+        Err(e) => {
+            eprint_str("kload: failed to read standard input\n")
+            return 1i32
+        }
+    }
+    match analyze(data.as_view()) {
+        Ok(buf) => {
+            match io.write_stdout(buf.as_view()) {
+                Ok(u) => {
+                    match io.flush_stdout() {
+                        Ok(done) => { return 0i32 }
+                        Err(err) => {
+                            eprint_str("kload: failed to flush standard output\n")
+                            return 1i32
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprint_str("kload: failed to write standard output\n")
+                    return 1i32
+                }
+            }
+        }
+        Err(e) => {
+            report_err(e)
+            return 1i32
+        }
+    }
+}

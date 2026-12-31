@@ -131,3 +131,12 @@ func TestCompositeTypeArgsAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected one SYNTAX diagnostic, got %v", ds)
 	}
 }
+
+func TestReservedIdentifier(t *testing.T) {
+	for _, word := range []string{"in", "out"} {
+		_, ds := Parse(&source.File{Name: "bad.kern", Bytes: []byte("module m\nfunc " + word + "() {}\n")})
+		if len(ds) == 0 || ds[0].Message != "expected identifier, found reserved keyword \""+word+"\"" {
+			t.Fatalf("%s: %+v", word, ds)
+		}
+	}
+}

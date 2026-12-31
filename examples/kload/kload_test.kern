@@ -1,0 +1,143 @@
+// Unit tests for kload, runnable with `kern test --human` in examples/kload.
+module kload
+import "std/str"
+
+func expect_ok(input: view[]u8, want: view[]u8) {
+    match analyze(input) {
+        Ok(got) => {
+            expect_msg(str.equal(got.as_view(), want), "analyze output mismatch")
+        }
+        Err(e) => {
+            expect_msg(false, "expected Ok from analyze, got Err")
+        }
+    }
+}
+
+func expect_err(input: view[]u8) {
+    match analyze(input) {
+        Ok(got) => {
+            expect_msg(false, "expected Err from analyze, got Ok")
+        }
+        Err(e) => { }
+    }
+}
+
+func test_u128_arithmetic() {
+    // (2^64 - 1) * (2^64 - 1) = (2^64 - 2) * 2^64 + 1
+    max64 := 18446744073709551615u64
+    p := u128_mul_u64(max64, max64)
+    expect(p.hi == max64 - 1u64)
+    expect(p.lo == 1u64)
+
+    // carry across 64-bit boundary and borrow back
+    a := U128 { hi: 0u64, lo: max64 }
+    b := U128 { hi: 0u64, lo: 1u64 }
+    sum := u128_add(a, b)
+    expect(sum.hi == 1u64 && sum.lo == 0u64)
+    diff := u128_sub(sum, b)
+    expect(diff.hi == 0u64 && diff.lo == max64)
+}
+
+func test_basic_overlap_and_half_open() {
+    expect_ok("R cpu 10 20 5\nR cpu 15 25 7\nR cpu 20 30 3\nQ cpu 0 40\nQ cpu 10 15\nQ cpu 15 20\nQ cpu 20 25\nQ cpu 25 35\nQ cpu 30 40\n", "12 15 150\n5 10 25\n12 15 60\n10 20 50\n3 25 15\n0 30 0\n")
+}
+
+func test_touching_duplicates_and_ties() {
+    // Touching intervals must not spike at boundary; duplicate reservations sum.
+    // Earliest peak tie-break picks the earlier timestamp inside query.
+    expect_ok("R mem 0 10 5\nR mem 10 20 5\nR mem 30 40 5\nR mem 30 40 5\nR mem 50 60 10\nQ mem 0 20\nQ mem 5 15\nQ mem 0 70\nQ mem 35 65\nQ mem 20 30\n", "5 0 100\n5 5 50\n10 30 300\n10 35 150\n0 20 0\n")
+}
+
+func test_whitespace_crlf_and_case_sensitivity() {
+    expect_ok("\r\n  \t \nR\tCPU_01   10   20   4  \r\nR cpu_01 10 20 9\n\nQ  CPU_01  0  30\r\nQ cpu_01 12 18\r\nQ missing 7 9", "4 10 40\n9 12 54\n0 7 0\n")
+}
+
+func test_zero_reservations_valid() {
+    expect_ok("Q gpu 100 200", "0 100 0\n")
+}
+
+func test_validation_rejections() {
+    // No queries / empty
+    expect_err("")
+    expect_err("   \n\r\n\t ")
+    expect_err("R a 0 10 1\n")
+
+    // Order violation: R after Q
+    expect_err("Q a 0 10\nR a 0 10 1\n")
+    expect_err("R a 0 10 1\nQ a 0 10\nR b 0 10 1\n")
+
+    // Bad field counts / tags
+    expect_err("r a 0 10 1\nQ a 0 10\n")
+    expect_err("R a 0 10\nQ a 0 10\n")
+    expect_err("R a 0 10 1 2\nQ a 0 10\n")
+    expect_err("Q a 0\n")
+    expect_err("Q a 0 10 1\n")
+
+    // Bad names (invalid chars or > 32 bytes)
+    expect_err("Q bad-name 0 10\n")
+    expect_err("Q 123456789012345678901234567890123 0 10\n")
+
+    // Bad time/unit ranges and start >= end
+    expect_err("Q a 10 10\n")
+    expect_err("Q a 11 10\n")
+    expect_err("Q a 0 1000000001\n")
+    expect_err("R a 0 10 0\nQ a 0 10\n")
+    expect_err("R a 0 10 1000001\nQ a 0 10\n")
+    expect_err("R a -1 10 1\nQ a 0 10\n")
+    expect_err("R a +0 10 1\nQ a 0 10\n")
+
+    // Bare CR not followed by LF
+    expect_err("R a 0 10 1\rQ a 0 10\n")
+    expect_err("Q a 0 10\r")
+}
+
+func test_i64_max_boundary_and_overflow() {
+    // Exact i64::MAX = 9223372036854775807
+    // = 9223 * 1_000_000 * 1_000_000_000 + 372_036 * 1_000_000_000 + 1 * 854_775_807
+    res := Resource.new()
+    var i: usize = 0usize
+    while i < 9223usize {
+        res.add_reservation(0i64, 1000000000i64, 1000000i64)
+        i = i + 1usize
+    }
+    res.add_reservation(0i64, 1000000000i64, 372036i64)
+    res.add_reservation(0i64, 854775807i64, 1i64)
+    match res.build() {
+        Ok(u) => { }
+        Err(e) => { expect_msg(false, "build failed") }
+    }
+    match res.query(0i64, 1000000000i64) {
+        Ok(ans) => {
+            expect(ans.peak == 9223372037i64)
+            expect(ans.first == 0i64)
+            expect(ans.area == 9223372036854775807i64)
+        }
+        Err(e) => { expect_msg(false, "exact i64::MAX query should succeed") }
+    }
+
+    // Adding 1 more unit-time overflows full query, while sub-query still fits!
+    res2 := Resource.new()
+    var j: usize = 0usize
+    while j < 9223usize {
+        res2.add_reservation(0i64, 1000000000i64, 1000000i64)
+        j = j + 1usize
+    }
+    res2.add_reservation(0i64, 1000000000i64, 372036i64)
+    res2.add_reservation(0i64, 854775808i64, 1i64)
+    match res2.build() {
+        Ok(u) => { }
+        Err(e) => { expect_msg(false, "build2 failed") }
+    }
+    match res2.query(0i64, 1000000000i64) {
+        Ok(ans) => { expect_msg(false, "i64::MAX + 1 should overflow") }
+        Err(e) => { }
+    }
+    match res2.query(1i64, 1000000000i64) {
+        Ok(ans) => {
+            expect(ans.peak == 9223372037i64)
+            expect(ans.first == 1i64)
+            expect(ans.area == 9223372027631403771i64)
+        }
+        Err(e) => { expect_msg(false, "narrower query within i64::MAX should succeed") }
+    }
+}
