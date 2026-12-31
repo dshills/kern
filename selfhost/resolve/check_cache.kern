@@ -128,7 +128,7 @@ impl CheckCache {
 
     func lookup(edit self, cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], g: edit[Graph]) -> bool {
         dir := io.join(cfg.cache.as_view(), "kern-check-v1")
-        if !private_cache(cfg.cache.as_view(), dir.as_view()) { return false }
+        if !private_cache(cfg.cache.as_view(), dir.as_view(), false) { return false }
         config := check_compiler()
         if config.len() == 0usize { return false }
         dev_part(config, cfg.wire.as_view())

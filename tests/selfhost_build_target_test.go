@@ -37,6 +37,7 @@ exec "$REAL_CLANG" "$@"
 	t.Setenv("REAL_CLANG", clang)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("KERN_NO_RUNTIME_CACHE", "")
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	host := native.HostTriple()
 	t.Setenv("EXPECTED_CPU", host)
 	write("app.kern", "module demo\nfunc main() { print_u64(42u64) }\n")
@@ -96,7 +97,8 @@ exec "$REAL_CLANG" "$@"
 		t.Fatalf("implicit dev test: %+v %v", r.Result, r.Diagnostics)
 	}
 	manifest(host)
-	build("link", "--env=hosted")
+	build("link preprocess probe-runtime runtime", "--env=hosted")
+	build("link preprocess probe-runtime", "--env=hosted")
 	// The explicit target must replace the manifest target in every job.
 	other := "aarch64-unknown-linux-gnu"
 	if other == host {

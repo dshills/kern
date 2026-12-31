@@ -494,6 +494,9 @@ func link_inputs(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]]
     if units.len() != 0usize { return link_units(cfg, release, units, input, binary) }
     io.write_file(input, llvm)?
     if cfg.image.enabled { return link_image(cfg, release, input, binary) }
+    if !cfg.debug_info && cfg.llvm.len() == 0usize && cfg.companions.len() == 0usize {
+        return link_units(cfg, release, units, input, binary)
+    }
     return link_native(cfg, release, input, binary)
 }
 

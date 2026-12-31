@@ -60,9 +60,21 @@ func stamp_job(job: view[]u8, key: edit[str.String]) -> bool {
     return found
 }
 
+// Keep the probe and compilation flags identical. The runtime has no
+// project-local debug info. Avoid a different cc1 job for each project.
+func object_command(cfg: view[Driver], release: bool, language: view[]u8) -> process.Command {
+    cc := native_command(cfg, release)
+    if str.equal(language, "cpp-output") { cc.arg("-ffile-compilation-dir=.") }
+    cc.arg("-x")
+    cc.arg(language)
+    cc.arg("-c")
+    return cc
+}
+
 // Probe once with stable placeholders so temporary names do not spoil hits.
 // Unknown driver formats, unavailable tools and cache I/O errors are misses.
-func object_job(cfg: view[Driver], release: bool, dir: view[]u8, language: view[]u8) -> str.String {
+func object_job(cfg: view[Driver], release: bool, root: view[]u8, dir: view[]u8, language: view[]u8) -> str.String {
+    if len(root) == 0usize { return str.String.new() }
     key := str.String.new()
     // The driver and cc1 binary can differ on machines with toolchain shims.
     driver := clang_path()
@@ -73,23 +85,27 @@ func object_job(cfg: view[Driver], release: bool, dir: view[]u8, language: view[
     }
     if release { key.push(1u8) } else { key.push(0u8) }
     if cfg.hooks { key.push(1u8) } else { key.push(0u8) }
-    cc := native_command(cfg, release)
+    cc := object_command(cfg, release, language)
     cc.arg("-###")
-    cc.arg("-x")
-    cc.arg(language)
-    cc.arg("-c")
     cc.arg("-")
     cc.arg("-o")
     cc.arg("unit.o")
     job := probe_clang(cc)
     if !stamp_job(job.as_view(), key) { return str.String.new() }
-    if !private_cache(cfg.cache.as_view(), dir) { return str.String.new() }
+    if !private_cache(root, dir, cfg.cache.len() == 0usize) { return str.String.new() }
     key.push(0u8)
     return key
 }
 
-func private_cache(root: view[]u8, dir: view[]u8) -> bool {
+func private_cache(root: view[]u8, dir: view[]u8, automatic: bool) -> bool {
     match io.create_dir_all(root) { Err(e) => return false; Ok(u) => {} }
+    if automatic {
+        // Never accept a pre-existing entry under a public temp directory.
+        match io.metadata(root) {
+            Err(e) => return false
+            Ok(info) => { if (info.mode & 2u32) != 0u32 { return false } }
+        }
+    }
     match io.make_dir(dir) {
         Ok(u) => { match io.set_mode(dir, 448u32) { Err(e) => return false; Ok(v) => {} } }
         Err(e) => { match e { Exists => {}; _ => return false } }
@@ -148,10 +164,7 @@ func compile_object(cfg: view[Driver], release: bool, language: view[]u8, dir: v
         }
     }
     io.write_file(input, source)?
-    cc := native_command(cfg, release)
-    cc.arg("-x")
-    cc.arg(language)
-    cc.arg("-c")
+    cc := object_command(cfg, release, language)
     cc.arg(input)
     cc.arg("-o")
     cc.arg(path)
@@ -178,10 +191,57 @@ func preprocess(cfg: view[Driver], release: bool, src: view[]u8) -> Vec[u8] {
     return Vec[u8].new()
 }
 
-func runtime_objects(cfg: view[Driver], release: bool, input: view[]u8,
+// Automatic reuse is confined to support objects. Never set cfg.cache
+// here: doing so would change LLVM partitioning and persist project code.
+func runtime_root(cfg: view[Driver]) -> str.String {
+    if cfg.cache.len() != 0usize { return str.String.from(cfg.cache.as_view()) }
+    match process.env("XDG_CACHE_HOME") {
+        Some(path) => {
+            if str.starts_with(path.as_view(), "/") { return str.String.from(path.as_view()) }
+            if path.len() != 0usize { return str.String.new() }
+        }
+        None => {}
+    }
+    match process.env("HOME") {
+        Some(home) => {
+            if !str.starts_with(home.as_view(), "/") { return str.String.new() }
+            match host_target() {
+                Ok(host) => {
+                    path := io.join(home.as_view(), ".cache")
+                    if str.ends_with(host.as_view(), "-apple-macosx") { path = io.join(home.as_view(), "Library/Caches") }
+                    return str.String.from(path.as_view())
+                }
+                Err(e) => {}
+            }
+        }
+        None => {}
+    }
+    return str.String.new()
+}
+
+func runtime_objects(cfg: view[Driver], release: bool, parallel: bool, input: view[]u8,
                      paths: edit[Vec[str.String]]) -> Result[i32, io.IoErr] {
-    if cfg.cache.len() == 0usize {
-        // An uncached build has one runtime source and no persistent state.
+    root := runtime_root(cfg)
+    dir := io.join(root.as_view(), "kern-runtime-v1")
+    job := str.String.new()
+    first := Vec[u8].new()
+    if root.len() != 0usize {
+        // The probe describes the compiler job, while preprocessing reads
+        // the runtime and its headers. Neither needs the other's result.
+        src := cfg.support_source(0usize)
+        with scope := thread.scope() {
+            worker := scope.spawn(preprocess, cfg, release, src.as_view())
+            job = object_job(cfg, release, root.as_view(), dir.as_view(), "cpp-output")
+            match move worker {
+                Ok(handle) => { first = handle.get() }
+                Err(e) => { first = preprocess(cfg, release, src.as_view()) }
+            }
+        }
+    }
+    if job.len() == 0usize {
+        // Preserve overlap for large native builds without usable storage.
+        // Other builds can pass the C sources directly to the final link.
+        if !parallel || cfg.cache.len() != 0usize { return Ok(0i32) }
         src := cfg.support_source(0usize)
         path := str.String.from(input)
         path.push_str(".o")
@@ -194,12 +254,10 @@ func runtime_objects(cfg: view[Driver], release: bool, input: view[]u8,
         paths.push(path)
         return Ok(code)
     }
-    dir := io.join(cfg.cache.as_view(), "kern-runtime-v1")
-    job := object_job(cfg, release, dir.as_view(), "cpp-output")
-    if job.len() == 0usize { return Ok(0i32) }
     for i in 0usize..cfg.support_count() {
         src := cfg.support_source(i)
-        source := preprocess(cfg, release, src.as_view())
+        source := take(first)
+        if i != 0usize { source = preprocess(cfg, release, src.as_view()) }
         if source.len() == 0usize {
             paths.push(str.String.from(src.as_view()))
             continue
@@ -271,7 +329,7 @@ func program_objects(cfg: view[Driver], release: bool, units: view[Vec[str.Strin
     job := str.String.new()
     if cfg.cache.len() != 0usize {
         dir := io.join(cfg.cache.as_view(), "kern-llvm-v1")
-        job = object_job(cfg, release, dir.as_view(), "ir")
+        job = object_job(cfg, release, cfg.cache.as_view(), dir.as_view(), "ir")
     }
     jobs := codegen_jobs()
     if jobs > units.len() { jobs = units.len() }
@@ -309,13 +367,20 @@ func runtime_cache_enabled() -> bool {
 func link_units(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
     linker := native_command(cfg, release)
     support := Vec[str.String].new()
-    if runtime_cache_enabled() {
+    c_input := str.String.from(binary)
+    c_input.push_str(".i")
+    if units.len() == 0usize {
+        // Let Clang compile the single LLVM module and link in one job.
+        linker.arg(input)
+        if runtime_cache_enabled() {
+            status := runtime_objects(cfg, release, false, c_input.as_view(), support)?
+            if status != 0i32 { return Ok(status) }
+        }
+    } else if runtime_cache_enabled() {
         // Preprocessing and LLVM work use separate scratch files. The scope
         // joins the worker before cleanup even if an LLVM job fails.
-        c_input := str.String.from(binary)
-        c_input.push_str(".i")
         with scope := thread.scope() {
-            worker := scope.spawn(runtime_objects, cfg, release, c_input.as_view(), support)
+            worker := scope.spawn(runtime_objects, cfg, release, true, c_input.as_view(), support)
             code := program_objects(cfg, release, units, input, linker)?
             if code != 0i32 { return Ok(code) }
             match move worker {

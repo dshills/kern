@@ -156,6 +156,11 @@ exec "$REAL_CLANG" "$@"
 // Count support compilations independently of the cache implementation.
 // Change both included and probed headers and check the resulting binary.
 func TestSelfhostRuntimeCache(t *testing.T) {
+	t.Run("explicit", func(t *testing.T) { testRuntimeCache(t, true) })
+	t.Run("automatic", func(t *testing.T) { testRuntimeCache(t, false) })
+}
+
+func testRuntimeCache(t *testing.T, explicit bool) {
 	dir, write, _ := selfhostJSONProject(t)
 	root, std, helper := privateRuntime(t, dir, write)
 	front := frontBinary(t)
@@ -165,7 +170,10 @@ func TestSelfhostRuntimeCache(t *testing.T) {
 	}
 	write("clang", `#!/bin/sh
 case " $* " in
-    *" -### "*) ;;
+    *" -### "*)
+        if test -f new-job; then echo "changed compilation job" >&2; fi
+        if test -f no-probe; then exit 1; fi
+        ;;
     *" -E "*)
         if test -f no-preprocess; then exit 1; fi
         if test -f next-header; then
@@ -174,7 +182,10 @@ case " $* " in
             exit $?
         fi
         ;;
-    *" -x ir "*) if test -f fail-program; then exit 1; fi ;;
+    *" -x ir "*|*"program.ll "*)
+        if test -f fail-program; then exit 1; fi
+        case " $* " in *".c "*) echo runtime >> jobs ;; esac
+        ;;
     *" -x cpp-output "*|*".c "*) echo runtime >> jobs ;;
 esac
 exec "$REAL_CLANG" "$@"
@@ -210,7 +221,13 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 	write("app_test.kern", "module app\nfunc test_ok() { expect(true) }\n")
 	binary := filepath.Join(dir, "app")
 	disable := ""
-	args := []string{"build", "--root", root, "--std", std, "--cache=private objects", "-o", binary}
+	args := []string{"build", "--root", root, "--std", std, "-o", binary}
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	if explicit {
+		cache = filepath.Join(dir, "private objects")
+		args = append(args, "--cache=private objects")
+	}
 	compile := func(ctx context.Context, flags ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, front, append(args, flags...)...)
 		cmd.Dir = dir
@@ -237,7 +254,7 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 	}
 	build("42", 1)
 	build("42", 0)
-	entries, err := filepath.Glob(filepath.Join(dir, "private objects/kern-runtime-v1/*.obj"))
+	entries, err := filepath.Glob(filepath.Join(cache, "kern-runtime-v1/*.obj"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("runtime entries %v, %v", entries, err)
 	}
@@ -285,6 +302,89 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 	if err := os.Remove(filepath.Join(dir, "fail-program")); err != nil {
 		t.Fatal(err)
 	}
+	// The same preprocessed source can produce a different object when
+	// Clang's effective flags change. A failed probe must bypass reuse.
+	write("new-job", "")
+	build("999", 1)
+	build("999", 0)
+	write("no-probe", "")
+	build("999", 1)
+	if err := os.Remove(filepath.Join(dir, "no-probe")); err != nil {
+		t.Fatal(err)
+	}
 	write("no-preprocess", "")
 	build("999", 1)
+}
+
+// Two projects can share the hosted runtime without sharing any application
+// objects. Use the real HOME fallback with a disposable home directory.
+func TestSelfhostRuntimeCacheProjects(t *testing.T) {
+	tools, write, _ := selfhostJSONProject(t)
+	t.Setenv("KERN_FRONT", frontBinary(t))
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("clang", `#!/bin/sh
+case " $* " in
+    *" -### "*|*" -E "*) ;;
+    *" -x cpp-output "*) echo compile >> jobs ;;
+    *"kern_rt.c "*) echo direct >> jobs ;;
+esac
+exec "$REAL_CLANG" "$@"
+`)
+	if err := os.Chmod(filepath.Join(tools, "clang"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", "")
+	t.Setenv("KERN_NO_RUNTIME_CACHE", "")
+	t.Setenv("REAL_CLANG", clang)
+	t.Setenv("PATH", tools+":"+os.Getenv("PATH"))
+	homeCache, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(value, want string) {
+		t.Helper()
+		dir := t.TempDir()
+		text := "module demo\nfunc main() { print_u64(" + value + "u64) }\n"
+		if err := os.WriteFile(filepath.Join(dir, "app.kern"), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sourceCommand(t, dir, nil, 0, "build", "-o", "app", "app.kern")
+		output, err := exec.CommandContext(t.Context(), filepath.Join(dir, "app")).Output()
+		if err != nil || string(output) != value {
+			t.Fatalf("program: %q, %v", output, err)
+		}
+		jobs, err := os.ReadFile(filepath.Join(dir, "jobs"))
+		if (err != nil && !os.IsNotExist(err)) || string(jobs) != want {
+			t.Fatalf("job log: %q, %v, want %q", jobs, err, want)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "relative")); !os.IsNotExist(err) {
+			t.Fatal("created project-local cache")
+		}
+	}
+	build("41", "compile\n")
+	build("42", "")
+	entries, err := os.ReadDir(filepath.Join(homeCache, "kern-runtime-v1"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected one shared runtime object: %v, %v", entries, err)
+	}
+	if _, err := os.Stat(filepath.Join(homeCache, "kern-llvm-v1")); !os.IsNotExist(err) {
+		t.Fatal("persisted application IR")
+	}
+	t.Setenv("XDG_CACHE_HOME", "relative")
+	build("43", "direct\n")
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tools, "clang"))
+	build("44", "direct\n")
+	public := t.TempDir()
+	if err := os.Chmod(public, 0777); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CACHE_HOME", public)
+	build("45", "direct\n")
+	if _, err := os.Stat(filepath.Join(public, "kern-runtime-v1")); !os.IsNotExist(err) {
+		t.Fatal("used a public cache root")
+	}
 }

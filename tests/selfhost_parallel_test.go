@@ -19,6 +19,8 @@ func TestSelfhostParallelCodegen(t *testing.T) {
 		t.Skip("needs two available CPUs")
 	}
 	dir, write, _ := selfhostJSONProject(t)
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("KERN_NO_RUNTIME_CACHE", "")
 	front := frontBinary(t)
 	root, err := filepath.Abs("..")
 	if err != nil {
@@ -30,6 +32,8 @@ func TestSelfhostParallelCodegen(t *testing.T) {
 	}
 	write("clang", `#!/bin/sh
 case " $* " in
+    *" -### "*|*" -E "*) ;;
+    *" -x cpp-output "*) echo support >> runtime-jobs ;;
     *" -x ir -c "*)
         echo unit >> jobs
         if mkdir first 2>/dev/null; then
@@ -133,6 +137,10 @@ func mix(x: u64) -> u64 {
 	}
 	if jobs := build("2", false, "--emit-llvm=program.ll"); jobs != "whole\n" {
 		t.Fatalf("LLVM snapshot: %q", jobs)
+	}
+	// The parallel and single-module builds should share one runtime.
+	if jobs, err := os.ReadFile(filepath.Join(dir, "runtime-jobs")); err != nil || string(jobs) != "support\n" {
+		t.Fatalf("runtime jobs: %q, %v", jobs, err)
 	}
 	for _, path := range []string{"first", "second"} {
 		if err := os.Remove(filepath.Join(dir, path)); err != nil {
