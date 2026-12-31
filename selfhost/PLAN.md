@@ -1421,6 +1421,11 @@ changes, regenerate its symbol list with
 `go run ./selfhost/tools/provided > selfhost/ir/provided.kern`.
 The generated table ships in the kit. Using it requires no Go toolchain.
 
+The [recursive layout regression](../tests/selfhost_recursive_layout_test.go)
+checks that generic records whose parameters only flow to the next boxed
+or vector element can share a finite representation. Concrete method and
+function specializations still use their original type arguments.
+
 The [image builder](resolve/image.kern) links a static ELF with `ld.lld`
 and uses `llvm-objcopy` for the 32-bit Multiboot container on x86-64.
 Without `ld.lld` it produces an archive of five objects, including the

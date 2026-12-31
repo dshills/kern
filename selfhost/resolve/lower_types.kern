@@ -30,6 +30,9 @@ struct Lowering nocopy {
     targets: Vec[usize]
     hosts: Vec[usize]
     records: Vec[bool]
+    // Declaration ID to storage representative. Zero is unexamined,
+    // UNIT marks an ordinary record with no shared representative.
+    cycle_types: Vec[usize]
     types: Vec[usize]
     layouts: Vec[ir.Layout]
     aliases: Vec[Alias]
@@ -38,13 +41,14 @@ struct Lowering nocopy {
 func lowering(g: view[Graph], c: edit[Typing]) -> Lowering {
     ctx := Lowering { debug_info: g.debugger, report: new_ownership_report(), source_effects: false, captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), projections: Vec[ir.Function].new(), frame: zero[Instance](), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), active: 0usize, depth: 0usize,
         bindings: Vec[Argument].new(), destructors: Vec[usize].new(), targets: Vec[usize].new(), hosts: Vec[usize].new(), records: Vec[bool].new(),
-        types: Vec[usize].new(), layouts: Vec[ir.Layout].new(), aliases: Vec[Alias].new() }
+        cycle_types: Vec[usize].new(), types: Vec[usize].new(), layouts: Vec[ir.Layout].new(), aliases: Vec[Alias].new() }
     ctx.constants.resize(c.symbols.len(), zero[Constant]())
     ctx.templates.resize(c.facts.len(), zero[Template]())
     ctx.destructors.resize(c.symbols.len(), 0usize)
     ctx.hosts.resize(c.symbols.len(), 0usize)
     ctx.targets.resize(c.symbols.len(), 0usize)
     ctx.records.resize(c.symbols.len(), false)
+    ctx.cycle_types.resize(c.symbols.len(), 0usize)
     ctx.types.resize(c.arena.len(), 0usize)
     fid := 0usize
     for f in g.files.as_view() {
@@ -79,6 +83,67 @@ impl Typing {
         return s.tag == NAMED && self.symbols.as_view()[s.key].prelude && self.labels.get(s.key).equals("Box")
     }
 
+    func uses_parameter(view self, t: usize) -> bool {
+        if t <= UNIT { return false }
+        s := self.shape(t)
+        return s.tag == PARAM || self.uses_parameter(s.a) || self.uses_parameter(s.b)
+    }
+
+    // A parameter passed only to the next node of the same record
+    // cannot affect any field or cleanup. Require a real indirection,
+    // and only cross built-in wrappers with known storage and drop glue.
+    func cycle_record(view self, key: usize, ctx: view[Lowering]) -> bool {
+        if self.symbols.as_view()[key].kind != syntax.N_STRUCT || ctx.destructors.as_view()[key] != 0usize { return false }
+        recursive := false
+        cursor := self.first_member(key)
+        while cursor != 0usize {
+            i := self.advance_member(cursor)
+            if self.members.get(i).kind != syntax.N_FIELD { continue }
+            ty := self.members.get(i).ty
+            if !self.uses_parameter(ty) { continue }
+            indirect := false
+            while true {
+                s := self.shape(ty)
+                if s.tag != NAMED { return false }
+                if s.key == key {
+                    if s.a != self.symbols.as_view()[key].params { recursive = true }
+                    break
+                }
+                if !self.symbols.as_view()[s.key].prelude { return false }
+                if self.is_box(ty) || self.is_vec(ty) { indirect = true } else if !self.labels.get(s.key).equals("Option") { return false }
+                ty = self.shape(s.a).a
+            }
+            if !indirect { return false }
+        }
+        return recursive
+    }
+
+    // Use a single storage representative for a phantom recursive
+    // parameter. Keep concrete types in the checker and instance queue.
+    // The wrapper also needs its canonical ID for projections and stores.
+    func storage_type(edit self, t: usize, ctx: edit[Lowering], depth: usize) -> usize {
+        if t <= UNIT || depth >= 64usize { return t }
+        s := self.shape(t)
+        if s.tag != NAMED || s.a == 0usize { return t }
+        if self.symbols.as_view()[s.key].prelude {
+            if !self.is_box(t) && !self.is_vec(t) && !self.labels.get(s.key).equals("Option") { return t }
+            arg := self.shape(s.a)
+            child := self.storage_type(arg.a, ctx, depth + 1usize)
+            if child == arg.a { return t }
+            args := self.intern(LINK, arg.key, child, arg.b)
+            return self.intern(NAMED, s.key, args, s.b)
+        }
+        if !ctx.records.as_view()[s.key] { return t }
+        chosen := ctx.cycle_types.as_view()[s.key]
+        if chosen == 0usize {
+            chosen = UNIT
+            if self.cycle_record(s.key, ctx) { chosen = t }
+            with cell := ctx.cycle_types.at(s.key) { cell = chosen }
+        }
+        if chosen == UNIT { return t }
+        return chosen
+    }
+
     // Index by interned source type, never by the spelling of a struct.
     // The in-progress sentinel catches cycles before recursive layout.
     func lower_type(edit self, f: view[Unit], n: usize, t: usize, ctx: edit[Lowering], errors: edit[Diagnostics]) -> usize {
@@ -97,6 +162,14 @@ impl Typing {
         if t >= ctx.types.len() { ctx.types.resize(self.arena.len(), 0usize) }
         cached := ctx.types.as_view()[t]
         if cached >= ir.Aggregate { return cached }
+        if cached == 0usize {
+            storage := self.storage_type(t, ctx, 0usize)
+            if storage != t {
+                id := self.lower_type(f, n, storage, ctx, errors)
+                with x := ctx.types.at(t) { x = id }
+                return id
+            }
+        }
         // Expanding generic fields can form a cycle without repeating
         // the exact interned type. Bound that path before recursing.
         if cached != 0usize || ctx.depth >= 64usize {
