@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// Thin extern "C" wrapper exercises std/io.write_to over a non-allocating
-// in-memory Writer across wasm32 and wasm64. Every parameter and buffer
+// Thin extern "C" wrappers exercise std/io.write_to and std/io.FixedWriter over
+// a non-allocating in-memory Writer across wasm32 and wasm64. Every parameter and buffer
 // crosses the Wasm boundary dynamically so release builds cannot fold work.
 //
 // fault: 0=none, 1=Ok(0), 2=Ok(len+1), 3=Ok(bad_count),
@@ -113,6 +113,82 @@ extern "C" func write_case(
 ) {
     run_write(src_ptr, src_len, out_ptr, out_cap, stats_ptr, step, bad_call, fault, bad_count, err_code, retry)
 }
+
+// put writes data[off:] in pieces of at most chunk bytes. After a failure
+// data[off:] is what the buffer did not take. A write that goes straight to
+// the writer returns its count, so taking nothing is refused here, as in
+// io.write_to.
+func put(b: edit[io.FixedWriter], storage: edit[]u8, m: edit[Mem], data: view[]u8, chunk: usize, off: edit[usize]) -> Result[(), io.IoErr] {
+    while off < len(data) {
+        var n: usize = len(data) - off
+        if n > chunk { n = chunk }
+        took := b.write(storage, m, data[off : off + n])?
+        if took == 0usize { return Err(io.IoErr.Other(0i32)) }
+        off = off + took
+    }
+    return Ok(())
+}
+
+// run_fixed writes src through a FixedWriter over the caller's storage and
+// flushes it. With retry it then writes what was not taken and flushes again.
+// src is copied first, so that storage is the only raw borrow held.
+// stats[19]: [tag, code, buffered, written] after each of the four steps,
+// then [taken by the first step, calls, flushes].
+contract { requires "src holds at most 64 bytes, out has 64 bytes, and src, storage, out and stats are valid and disjoint, with stats 4-byte aligned for 19 i32 slots" }
+func run_fixed(
+    src_ptr: RawPtr[u8], src_len: usize,
+    storage_ptr: RawPtr[u8], storage_len: usize,
+    out_ptr: RawPtr[u8], stats_ptr: RawPtr[i32],
+    chunk: usize, step: usize, bad_call: u32, fault: u32, bad_count: usize, retry: u32,
+) {
+    var m: Mem = Mem {
+        got: zero(), written: 0usize, step: step,
+        bad_call: bad_call, fault: fault, bad_count: bad_count, err_code: 77i32,
+        calls: 0u32, flushes: 0u32,
+    }
+    var data: [64]u8 = zero()
+    var stats: [19]i32 = zero()
+    var off: usize = 0usize
+    unsafe {
+        with src := ptr_view_seq(src_ptr, src_len) {
+            for i in 0usize..len(src) { data[i] = src[i] }
+        }
+        with storage := ptr_edit_seq(storage_ptr, storage_len) {
+            b := io.FixedWriter.new(storage)
+            var steps: usize = 2usize
+            if retry != 0u32 { steps = 4usize }
+            for i in 0usize..steps {
+                var res: Result[(), io.IoErr] = Ok(())
+                if i % 2usize == 0usize {
+                    res = put(b, storage, m, data[0usize : src_len], chunk, off)
+                } else {
+                    res = b.flush(storage, m)
+                }
+                record_res(res, stats, i * 4usize)
+                stats[i * 4usize + 2usize] = truncate[i32](b.buffered())
+                stats[i * 4usize + 3usize] = truncate[i32](m.written)
+                if i == 0usize { stats[16usize] = truncate[i32](off) }
+            }
+        }
+        stats[17usize] = truncate[i32](m.calls)
+        stats[18usize] = truncate[i32](m.flushes)
+        with got := ptr_edit_seq(out_ptr, 64usize) {
+            for i in 0usize..m.written { got[i] = m.got[i] }
+        }
+        with dst := ptr_edit_seq(stats_ptr, 19usize) {
+            for i in 0usize..19usize { dst[i] = stats[i] }
+        }
+    }
+}
+
+extern "C" func fixed_case(
+    src_ptr: RawPtr[u8], src_len: usize,
+    storage_ptr: RawPtr[u8], storage_len: usize,
+    out_ptr: RawPtr[u8], stats_ptr: RawPtr[i32],
+    chunk: usize, step: usize, bad_call: u32, fault: u32, bad_count: usize, retry: u32,
+) {
+    run_fixed(src_ptr, src_len, storage_ptr, storage_len, out_ptr, stats_ptr, chunk, step, bad_call, fault, bad_count, retry)
+}
 `
 
 const wasmIOHost = `
@@ -124,7 +200,8 @@ const [path, arch] = process.argv.slice(1);
 const wide = arch === "wasm64", word = wide ? BigInt : Number;
 const lib = openLibrary(new WebAssembly.Module(readFileSync(path)), {
   write_case: ["usize", "usize", "usize", "usize", "usize", "usize", "u32", "u32", "usize", "i32", "u32"],
-}, arch, {write_case: null});
+  fixed_case: ["usize", "usize", "usize", "usize", "usize", "usize", "usize", "usize", "u32", "u32", "usize", "u32"],
+}, arch, {write_case: null, fixed_case: null});
 
 const base = lib.reserve(1024);
 const srcOff = 1, outOff = 128, statsOff = 256; // unaligned src, 4-byte aligned stats
@@ -206,6 +283,67 @@ for (const [fault, errCode, tag, code] of [
   assert.deepEqual(run("abcdef", {step: 2, badCall: 3, fault, errCode, retry: 1}),
     {tag, code, firstWritten: 4, retryTag: TAG.Ok, retryCode: 0, written: 6, calls: 4, flushes: 0, text: "abcdef"});
 }
+
+// FixedWriter keeps its waiting bytes in the first cap bytes of host memory
+// at storageOff; the bytes around them must stay 0xa5.
+const storageOff = 385; // unaligned
+function fixed(text, {cap, chunk = 64, step = 64, badCall = 0, fault = 0, badCount = 0, retry = 0}) {
+  const bytes = enc.encode(text);
+  const mem = lib.view(base, 512);
+  mem.fill(0xa5);
+  mem.set(bytes, srcOff);
+  lib.call(
+    "fixed_case",
+    base + word(srcOff), word(bytes.length),
+    base + word(storageOff), word(cap),
+    base + word(outOff), base + word(statsOff),
+    word(chunk), word(step), badCall, fault, word(badCount), retry,
+  );
+  const view = lib.view(base, 512);
+  const dv = new DataView(view.buffer, view.byteOffset + statsOff, 76);
+  const s = Array.from({length: 19}, (_, i) => dv.getInt32(i * 4, true));
+  const steps = [0, 4, 8, 12].slice(0, retry ? 4 : 2).map(i => s.slice(i, i + 4));
+  const [, , buffered, written] = steps.at(-1);
+  assert.equal(view[storageOff - 1], 0xa5);
+  for (let i = storageOff + cap; i < 512; ++i) assert.equal(view[i], 0xa5);
+  for (let i = written; i < 64; ++i) assert.equal(view[outOff + i], 0xa5);
+  return {
+    steps, taken: s[16], calls: s[17], flushes: s[18],
+    waiting: dec.decode(view.subarray(storageOff, storageOff + buffered)),
+    text: dec.decode(view.subarray(outOff, outOff + written)),
+  };
+}
+
+// Pieces of 3 bytes through 4 bytes of storage: one spill, then the flush.
+assert.deepEqual(fixed("abcdefg", {cap: 4, chunk: 3, step: 2}),
+  {steps: [[TAG.Ok, 0, 4, 3], [TAG.Ok, 0, 0, 7]], taken: 7, calls: 4, flushes: 1, waiting: "", text: "abcdefg"});
+
+for (const [fault, badCount, tag, code] of [
+  [FAULT.Zero, 0, TAG.Other, 0],
+  [FAULT.PlusOne, 0, TAG.Other, 0],
+  ...bigCounts.map(n => [FAULT.Count, n, TAG.Other, 0]),
+  [FAULT.Permission, 0, TAG.Permission, 0],
+  [FAULT.Other, 0, TAG.Other, 77],
+]) {
+  const bad = {step: 2, badCall: 2, fault, badCount};
+  // A flush that fails after two bytes moves the rest to the front of the
+  // storage and does not flush the writer; the next flush finishes the job.
+  assert.deepEqual(fixed("abcde", {cap: 8, ...bad}),
+    {steps: [[TAG.Ok, 0, 5, 0], [tag, code, 3, 2]], taken: 5, calls: 2, flushes: 0, waiting: "cde", text: "ab"});
+  assert.deepEqual(fixed("abcde", {cap: 8, ...bad, retry: 1}),
+    {steps: [[TAG.Ok, 0, 5, 0], [tag, code, 3, 2], [TAG.Ok, 0, 3, 2], [TAG.Ok, 0, 0, 5]],
+     taken: 5, calls: 4, flushes: 1, waiting: "", text: "abcde"});
+  // A write whose spill fails takes none of its own bytes, so it can be retried.
+  assert.deepEqual(fixed("abcdefgh", {cap: 6, chunk: 4, ...bad, retry: 1}),
+    {steps: [[tag, code, 2, 2], [TAG.Ok, 0, 0, 4], [TAG.Ok, 0, 4, 4], [TAG.Ok, 0, 0, 8]],
+     taken: 4, calls: 5, flushes: 2, waiting: "", text: "abcdefgh"});
+  // Without storage each write goes straight to the writer and nothing waits.
+  assert.deepEqual(fixed("abcde", {cap: 0, ...bad, retry: 1}),
+    {steps: [[tag, code, 0, 2], [TAG.Ok, 0, 0, 2], [TAG.Ok, 0, 0, 5], [TAG.Ok, 0, 0, 5]],
+     taken: 2, calls: 4, flushes: 2, waiting: "", text: "abcde"});
+}
+assert.deepEqual(fixed("", {cap: 0, badCall: 1, fault: FAULT.Zero}),
+  {steps: [[TAG.Ok, 0, 0, 0], [TAG.Ok, 0, 0, 0]], taken: 0, calls: 0, flushes: 1, waiting: "", text: ""});
 `
 
 func TestWasmIO(t *testing.T) {

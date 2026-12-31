@@ -234,6 +234,8 @@ Pass the same storage and writer to each `b.write(storage, w, data)`.
 The returned count tells you how much input was accepted. A large write
 can go straight to the writer and accept only part of the input.
 Zero capacity sends all nonempty writes directly to the writer.
+If a direct write returns `Ok(0)` for nonempty input, stop or wait for
+the writer to become ready before retrying.
 
 Call `b.flush(storage, w)` before changing writers or dropping the buffer.
 If draining fails, the first `b.buffered()` bytes of storage hold the
