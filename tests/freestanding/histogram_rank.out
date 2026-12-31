@@ -1,0 +1,27 @@
+new: 0 0 0 0 0 total=0 over=0
+  rank 0: none
+busy: 4 5 6 0 3 total=18 over=3
+  rank 0: <=10 x4
+  rank 3: <=10 x4
+  rank 4: >10 <=50 x5
+  rank 8: >10 <=50 x5
+  rank 9: >50 <=100 x6
+  rank 14: >50 <=100 x6
+  rank 15: >500 x3
+  rank 17: >500 x3
+  rank 18: none
+  rank 18446744073709551615: none
+  every rank ok
+stalled: 0 0 0 0 3 total=3 over=3
+  rank 0: >500 x3
+  rank 3: none
+  every rank ok
+recorded 2 of 3
+full: 0 0 0 18446744073709551614 1 total=18446744073709551615 over=1
+  rank 0: >100 <=500 x18446744073709551614
+  rank 18446744073709551613: >100 <=500 x18446744073709551614
+  rank 18446744073709551614: >500 x1
+  rank 18446744073709551615: none
+reset: 0 0 0 0 0 total=0 over=0
+  rank 0: none
+{"halt":{"code":0}}

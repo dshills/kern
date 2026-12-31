@@ -1,0 +1,187 @@
+//! phase: 6
+//! expect: output histogram_rank
+//! env: freestanding
+// Device latencies in one histogram on bare metal. main allocates its
+// buckets once; every window after that resets and refills the same storage.
+// An observation carries a weight, as a driver that coalesces completions
+// reports them, and arrives in no order. Each rank of a window is checked
+// against the observations themselves.
+//
+// Only fill needs a nonzero budget after construction. Its single
+// potential allocation is the call to record_count, which finds
+// the bucket with search.lower_bound, whose comparison is a function value,
+// and show-allocations lists any call through one as `unknown`. The hosted
+// run/histogram_counts.kern checks record_count with an armed failure.
+module fs
+import "std/histogram"
+
+const U64_MAX: u64 = 18446744073709551615u64
+const I64_MAX: i64 = 9223372036854775807i64
+
+// Obs is `n` completions that each took `us` microseconds.
+struct Obs {
+    us: i64
+    n: u64
+}
+
+// fill starts a new window: it empties h and records obs, stopping at the
+// first one refused. It returns how many it recorded.
+budget { allocations 1 }
+func fill(h: edit[histogram.Histogram], obs: view[]Obs) -> usize {
+    h.reset()
+    for i in 0usize..len(obs) {
+        match h.record_count(obs[i].us, obs[i].n) {
+            Ok(bucket) => { }
+            Err(e) => return i
+        }
+    }
+    return len(obs)
+}
+
+// at_most counts the completions that took no longer than `us`.
+budget { allocations 0 }
+func at_most(obs: view[]Obs, us: i64) -> u64 {
+    var sum: u64 = 0u64
+    for i in 0usize..len(obs) {
+        if obs[i].us <= us { sum = sum + obs[i].n }
+    }
+    return sum
+}
+
+// agrees checks every rank below the total: as many completions as the rank
+// or fewer lie at or below its bucket's lower edge, and more than the rank
+// at or below its upper edge. The total itself must be no rank.
+budget { allocations 0 }
+func agrees(h: view[histogram.Histogram], obs: view[]Obs) -> bool {
+    total := at_most(obs, I64_MAX)
+    if h.total() != total { return false }
+    for rank in 0u64..total {
+        match h.bucket_at_rank(rank) {
+            Some(b) => {
+                match b.lower {
+                    Some(lo) => { if at_most(obs, lo) > rank { return false } }
+                    None => { }
+                }
+                match b.upper {
+                    Some(hi) => { if at_most(obs, hi) <= rank { return false } }
+                    None => { }
+                }
+            }
+            None => return false
+        }
+    }
+    match h.bucket_at_rank(total) {
+        Some(b) => return false
+        None => return true
+    }
+}
+
+budget { allocations 0 }
+func show(label: view[]u8, h: view[histogram.Histogram]) {
+    print_str(label)
+    print_str(":")
+    for i in 0usize..h.bucket_count() {
+        print_str(" ")
+        print_u64(h.counts()[i])
+    }
+    print_str(" total=")
+    print_u64(h.total())
+    print_str(" over=")
+    print_u64(h.overflow())
+    println()
+}
+
+budget { allocations 0 }
+func show_rank(h: view[histogram.Histogram], rank: u64) {
+    print_str("  rank ")
+    print_u64(rank)
+    print_str(": ")
+    match h.bucket_at_rank(rank) {
+        Some(b) => {
+            match b.lower {
+                Some(lo) => { print_str(">"); print_i64(lo); print_str(" ") }
+                None => { }
+            }
+            match b.upper {
+                Some(hi) => { print_str("<="); print_i64(hi); print_str(" ") }
+                None => { }
+            }
+            print_str("x")
+            print_u64(b.count)
+        }
+        None => print_str("none")
+    }
+    println()
+}
+
+budget { allocations 0 }
+func show_agrees(h: view[histogram.Histogram], obs: view[]Obs) {
+    if agrees(h, obs) { print_str("  every rank ok") } else { print_str("  WRONG") }
+    println()
+}
+
+budget { allocations 0 }
+func windows(h: edit[histogram.Histogram]) {
+    show("new", h)
+    show_rank(h, 0u64)
+
+    // Both sides of the edges at 10, 50 and 500, a weight of zero, and
+    // nothing in (100, 500].
+    busy := [
+        Obs { us: 501i64, n: 2u64 }, Obs { us: 11i64, n: 3u64 },
+        Obs { us: 100i64, n: 5u64 }, Obs { us: 10i64, n: 4u64 },
+        Obs { us: 9000i64, n: 1u64 }, Obs { us: 51i64, n: 1u64 },
+        Obs { us: 300i64, n: 0u64 }, Obs { us: 50i64, n: 2u64 },
+    ]
+    _busy := fill(h, busy)
+    show("busy", h)
+    show_rank(h, 0u64)
+    show_rank(h, 3u64)
+    show_rank(h, 4u64)
+    show_rank(h, 8u64)
+    show_rank(h, 9u64)
+    show_rank(h, 14u64)
+    show_rank(h, 15u64) // steps over the empty bucket
+    show_rank(h, 17u64)
+    show_rank(h, 18u64)
+    show_rank(h, U64_MAX)
+    show_agrees(h, busy)
+
+    // Nothing of the busy window is left: rank 0 is in the overflow bucket.
+    stalled := [Obs { us: I64_MAX, n: 1u64 }, Obs { us: 501i64, n: 2u64 }]
+    _stalled := fill(h, stalled)
+    show("stalled", h)
+    show_rank(h, 0u64)
+    show_rank(h, 3u64)
+    show_agrees(h, stalled)
+
+    // Weights that add up to exactly u64 max leave room for no more. The
+    // third observation is refused and changes nothing.
+    full := [
+        Obs { us: 500i64, n: U64_MAX - 1u64 }, Obs { us: 501i64, n: 1u64 },
+        Obs { us: 10i64, n: 1u64 },
+    ]
+    recorded := fill(h, full)
+    print_str("recorded ")
+    print_u64(u64(recorded))
+    print_str(" of 3")
+    println()
+    show("full", h)
+    show_rank(h, 0u64)
+    show_rank(h, U64_MAX - 2u64)
+    show_rank(h, U64_MAX - 1u64)
+    show_rank(h, U64_MAX)
+
+    h.reset()
+    show("reset", h)
+    show_rank(h, 0u64)
+}
+
+func main() -> i32 {
+    bounds := [10i64, 50i64, 100i64, 500i64]
+    match histogram.Histogram.new(bounds) {
+        Ok(h) => windows(h)
+        Err(e) => { print_str("no histogram"); println(); return 1i32 }
+    }
+    return 0i32
+}
