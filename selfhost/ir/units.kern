@@ -3,11 +3,14 @@
 module ir
 import "std/str"
 
+struct UnitHelpers nocopy { reductions: str.String; bodies: str.String }
+
 struct Partition nocopy {
     count: usize
     prune: bool // Drop helpers that the unit never uses.
     small: bool // Recover whole-module inlining despite the split.
     split_sites: bool // Group source records in unit zero and emit relative trap spans.
+    helpers: Option[UnitHelpers]
     owners: Vec[usize]
     copies: Vec[usize] // Per-function bit mask of units that import the body.
     // Each bit identifies a unit that references the corresponding symbol.
@@ -17,6 +20,7 @@ struct Partition nocopy {
 
 func partition(count: usize) -> Partition {
     return Partition { count: count, prune: false, small: false, split_sites: false, owners: Vec[usize].new(), copies: Vec[usize].new(),
+        helpers: None,
         targets: Vec[usize].new(), files: Vec[usize].new(), tables: Vec[usize].new(), hosts: Vec[usize].new(),
         indirect: Vec[usize].new(), constructors: Vec[usize].new(), adapters: Vec[usize].new() }
 }
@@ -214,6 +218,14 @@ impl Program {
         least := 4usize
         if !options.Optimized { least = 8usize }
         if part.prune { least = 2usize }
+        // Share the whole-program scans when a writer would repeat them.
+        // With one writer per unit, keep this work off the serial path.
+        if part.count > 1usize && (part.count > jobs || part.count < least) {
+            shared := UnitHelpers { reductions: str.String.new(), bodies: str.String.new() }
+            if !options.Wasm { self.reduction_declarations(shared.reductions, options) }
+            self.emit_shared_helpers(shared.bodies, options)
+            part.helpers = Some(shared)
+        }
         if jobs < 2usize || part.count < least {
             for i in 0usize..part.count {
                 text := str.String.new()

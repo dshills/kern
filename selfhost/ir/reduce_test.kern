@@ -184,4 +184,18 @@ func test_reduce_scalar_and_simd_emission() {
     expect(bulk_has(text, "rl.v32."))
     expect(bulk_has(text, "rl.loop."))
     expect(bulk_has(text, "inlinehint"))
+
+    // The same split program must declare both explicit SIMD operations
+    // and inferred reductions, independent of the number of writers.
+    serial := Vec[str.String].new()
+    parallel := Vec[str.String].new()
+    serial_part := partition(4usize)
+    parallel_part := partition(4usize)
+    p.emit_units(serial, opts, "", "aarch64-apple-macosx", serial_part, Vec[Expansion].new(), 1usize)
+    p.emit_units(parallel, opts, "", "aarch64-apple-macosx", parallel_part, Vec[Expansion].new(), 4usize)
+    expect(serial.len() == 4usize && parallel.len() == 4usize)
+    for i in 0usize..4usize {
+        expect(serial.get(i).equals(parallel.get(i).as_view()))
+        expect(bulk_has(serial.get(i), "declare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)"))
+    }
 }

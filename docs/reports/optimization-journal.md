@@ -1689,3 +1689,57 @@ Use --baseline-compiler and/or --baseline-runner for paired builds with
 prewarming on both sides. Exercised each option alone and together on
 macOS. On Linux a synthetic stdio peer confirmed rejection of changed
 test counts and unexpected rebuilds. Linux does not run the macOS JIT.
+
+### Share LLVM helpers when writers process multiple units
+
+First tried reducing the work done by each isolated JIT process. A
+scratch runtime omitting rt_net, rt_rand and rt_signal on workloads
+that don't call them moved consecutive krg reruns from 5.530 to 5.528
+ms and four tests from 2.456 to 2.409 (96 pairs on M4 Pro). Affected
+krg repair went from 17.41 to 17.32 ms in 40 pairs. This was a cost
+estimate only. Kept the complete runtime and fresh per-test links.
+
+The compiler profile showed repeated scans of every function for worker
+thunks, equality and reductions in each LLVM unit. Generate two shared
+text blocks once per partition when serial emission or more units than
+writers would repeat that work. The two insertion points preserve exact
+declaration order. The storage dies with the partition.
+
+Always sharing on split builds hurt Linux compiler rebuilds in a small
+trial (debug 489 to 495 ms, release 2269 to 2318, four pairs). M4 Pro
+went 449 to 417 and 1587 to 1558 in three pairs. That experiment
+captured every unit using a Clang wrapper, matching all bytes on both
+hosts. Keep fully parallel units independent to avoid serializing their
+setup. These clean build timings describe the discarded version.
+
+Final change, affected krg with a persistent LLVM worker. Wall medians
+in ms, four alternating blocks after two warmups per session. Apple
+uses prewarmed JIT and Linux uses native tests. Local and Linux base
+compiler sources precede the laptop's intervening library updates.
+Within each comparison the two builds used matching project inputs.
+
+| Host | Pairs | Fail before / after | Repair before / after |
+| --- | ---: | ---: | ---: |
+| M4 Pro | 64 | 18.40 / 18.03 | 17.27 / 17.08 |
+| M1 Pro | 40 | 24.93 / 23.88 | 23.21 / 22.21 |
+| Linux | 36 | 22.59 / 22.65 | 22.50 / 22.53 |
+| M4 Pro, KERN_CODEGEN_JOBS=1 | 40 | 27.49 / 25.90 | 26.45 / 24.85 |
+| Linux, KERN_CODEGEN_JOBS=1 | 36 | 31.21 / 29.83 | 31.08 / 29.60 |
+
+At default parallelism full krg repair moved 19.36 to 19.14 on M4,
+25.07 to 25.16 on M1 and 22.85 to 22.82 on Linux. Four-test edits
+moved 4.77 to 4.66 on M4 and 5.91 to 5.97 on M1. Unchanged reruns
+skip this code. M1 four-test reruns still took 3.34 ms. To reproduce
+use bench/dev/jit_standby.py with --baseline-compiler, --compiler,
+--runner, --workloads krg krg-all tests-4 and --rounds 10 on Apple.
+
+On M4 and Linux a forwarding worker compared the actual LLVM inputs
+byte for byte for krg. Both versions emitted 32 initial units, then
+one per break and repair and zero on rerun. An older Linux worker
+fell back to Clang, so we discarded that run and rebuilt the worker
+from source. The reduction test compares all four units from serial
+and parallel writers, including the vector intrinsic declarations.
+It passed on M1 Pro under native and interpreter, debug and release.
+Linux passed 184 tests in both modes and the focused parallel, object
+cache and worker suites. M4 passed 184 in both modes and focused JIT
+and development tests. Debug allocation reports had no live allocations.
