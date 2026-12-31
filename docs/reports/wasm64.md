@@ -6,6 +6,55 @@ The original experiment at `f1ca14d` was 358 bytes. The 79-byte increase
 buys the checked library contract, including a version marker. Other
 programs can differ between LLVM versions, as the suite below shows.
 
+## Self-hosted compiler at `fcc7b91`
+
+The Kern-built compiler produced the same 950-byte release packet parser
+and 420-byte release slot module on macOS arm64 (Clang and LLD 23.1.8)
+and Linux x86-64 (Clang and LLD 18.1.3). The release suite differed by
+16 bytes. Both versions passed the same tests. The reference compiler's
+release packet parser was smaller at 437 bytes on macOS.
+
+The [fixture builder](../../tests/wasm64/build.sh) now selects
+`run --engine=interp` for the self-hosted driver. Its default `run`
+uses native execution, so an earlier run exercised the native backend
+twice. The script also passes `--trim-paths` to the self-hosted Wasm
+build. Absolute paths in trap records had changed the binary when
+the checkout moved. Both modes now reproduce all three modules byte
+for byte across two macOS checkout locations.
+
+On both hosts, the reference and self-hosted drivers ran the interpreter
+and a separately compiled native executable in debug and release.
+Node 26.15.1 and Wasmtime 51.0.0 ran each host's modules locally.
+Chrome 159.0.8154.113 on macOS executed both sets of modules. The
+pinned Linux Chrome for Testing 159.0.8154.112 could not start its
+sandbox. The Linux Chrome gate remains open. The full
+[`scripts/test-wasm64.sh`](../../scripts/test-wasm64.sh) reference
+check passed on macOS.
+
+To reproduce the self-hosted run, build the [native compiler](../self-hosting.md),
+set up the three engines as described below and run from the checkout root.
+
+```sh
+out=$(mktemp -d)
+tests/wasm64/build.sh "$PWD/dist/bootstrap/kern-self" "$out"
+tests/wasm64/verify.sh "$out"
+```
+
+| Build host | Mode | Module | Bytes | SHA-256 |
+| --- | --- | --- | ---: | --- |
+| macOS | debug | packet | 3909 | `b9e9883cd28484aa541dd84ac9be50cbd55c8bfcd8b2fca2e5543d83eee26633` |
+| macOS | debug | slot | 587 | `71a4ffb64e0a6312629f7f19f38ffe51169ddbf4c93c3cb5e5167be245ff3beb` |
+| macOS | debug | suite | 6570 | `7e46445e0a32884bd399910cacd112e6a119847329a4f5d2a6d56d497435a908` |
+| macOS | release | packet | 950 | `02e293b7ac756c6ee37fd6d820fbd0faebd0b1c27a60c8ab7aa6fb14d4b538ad` |
+| macOS | release | slot | 420 | `8fde6a6b5ac7b28ca82f385138df484291f85cc0f1574d16cf3488b9173cfc74` |
+| macOS | release | suite | 4031 | `4a887de167571a4f0cfbfe385683df9e1c46cacc9f7783d6af9952cb8a04450d` |
+| Linux | debug | packet | 5577 | `ce37905d40447de47cec1191975f3553ed07bce7bd12b452cd96f5eb93190966` |
+| Linux | debug | slot | 861 | `24bafbcd9db9686e8d6861683fda4e0ca6ce74034076692e29a15e84cd53c129` |
+| Linux | debug | suite | 9531 | `b5393780a30f66efe4fa488fd1e3b0cea1224987b3be196b18aabb45e6b30e0d` |
+| Linux | release | packet | 950 | `02e293b7ac756c6ee37fd6d820fbd0faebd0b1c27a60c8ab7aa6fb14d4b538ad` |
+| Linux | release | slot | 420 | `8fde6a6b5ac7b28ca82f385138df484291f85cc0f1574d16cf3488b9173cfc74` |
+| Linux | release | suite | 4047 | `4d33bbd3a3145c97c193c610093871be842ea0a078ac18176a2652ffc64ff8cd` |
+
 ## Scope and reproduction
 
 Local run on 2026-12-30 with Go 1.27.5 and the fixtures in this revision.
