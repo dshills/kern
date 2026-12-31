@@ -171,6 +171,15 @@ error, `cycle()` lists the loop without repeating its first node. A cycle
 outside the requested closure is only reported by a full sort. To reject
 all cycles before planning selected targets, run the full sort first.
 
+For Wasm libraries or fixed storage, use
+`graph.closure_into(offsets, prereqs, roots, state, next, path, sorted)`.
+Supply a `u8` slice for `state` and three `usize` slices for the other buffers.
+Each needs one entry per graph node. Empty roots need no storage.
+Read `sorted[0:count]` on `Ok(count)` or `path[loop.from:loop.to]` on
+`Cyclic(loop)`. The function checks the graph and roots before reporting
+`Short(nodes)`. Invalid input and short buffers leave storage unchanged.
+You can reuse all four buffers without clearing them.
+
 For shortest paths in an unweighted graph, create `d := graph.Distances.new()`
 and call `d.measure(offsets, targets, source)`. The search follows outgoing
 edges in the listed direction. List each edge twice for an undirected graph,
@@ -682,7 +691,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/fmt` | Hosted & freestanding | `Writer` for padded text, integers and hexadecimal in a caller buffer, without allocation |
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
 | `std/glob` | Hosted & freestanding | Wildcard matching of whole slash-separated paths, including `**`, without allocation or file access |
-| `std/graph` | Hosted & freestanding | `Sorter` for dependency order, dependency closure and cycle reporting. `Distances` for unweighted shortest paths and `transpose` for reversing edges. `DisjointSets` for incremental undirected connectivity. |
+| `std/graph` | Hosted & freestanding | `Sorter` for dependency order and cycle reporting, and `closure_into` for allocation-free dependency closure on native and Wasm targets. `Distances` for unweighted shortest paths and `transpose` for reversing edges. `DisjointSets` for incremental undirected connectivity. |
 | `std/hex` | Hosted & freestanding | Hexadecimal encoding and decoding into caller buffers, without allocation |
 | `std/histogram` | Hosted & freestanding | `Histogram`, exact `u64` counts over fixed `i64` buckets with inclusive upper bounds and an overflow bucket. Supports weighted recording, cumulative counts, rank queries and merging. Construction and `try_clone` allocate and report failure. An overflowing operation reports `histogram.HistogramErr.CountOverflow` and changes nothing. |
 | `std/math` | Hosted & freestanding | Classification, magnitude, min, max and clamp for `f32` and `f64`, plus rounding and `lerp` for `f64` |

@@ -1,0 +1,272 @@
+//! phase: 6
+//! expect: output
+//! test-hooks: true
+// std/graph closure_into: order and cycles in the caller's slices, the order
+// of validation, a workspace one entry short in each slice, slices left alone
+// on refusal and past the last node, dirty reuse, no allocation, a deep
+// chain, and generated graphs compared with Sorter.closure.
+module run
+import "std/graph"
+
+// No node of the graphs here, so a slot that still holds it was not written.
+const mark: usize = 77usize
+const state_mark: u8 = 9u8
+
+func check(ok: bool, what: view[]u8) {
+    if !ok {
+        print_str("FAILED: ")
+        print_str(what)
+        println()
+    }
+}
+
+func print_ids(ids: view[]usize) {
+    print_str("[")
+    for i in 0usize..len(ids) {
+        if i > 0usize { print_str(" ") }
+        print_u64(u64(ids[i]))
+    }
+    print_str("]")
+}
+
+func print_at(what: view[]u8, at: usize) {
+    print_str(what)
+    print_u64(u64(at))
+}
+
+func print_invalid(e: graph.GraphErr) {
+    match e {
+        BadOffset(at) => print_at("bad offset at ", at)
+        BadPrereq(at) => print_at("bad prereq at ", at)
+        BadRoot(at) => print_at("bad root at ", at)
+        Cycle => print_str("FAILED: Invalid(Cycle)")
+        NoMemory => print_str("FAILED: Invalid(NoMemory)")
+    }
+}
+
+// Work is a workspace whose slices can have different lengths.
+struct Work nocopy {
+    state: Vec[u8]
+    next: Vec[usize]
+    path: Vec[usize]
+    sorted: Vec[usize]
+}
+
+func work(state: usize, next: usize, path: usize, sorted: usize) -> Work {
+    w := Work { state: Vec[u8].new(), next: Vec[usize].new(), path: Vec[usize].new(), sorted: Vec[usize].new() }
+    w.state.resize(state, state_mark)
+    w.next.resize(next, mark)
+    w.path.resize(path, mark)
+    w.sorted.resize(sorted, mark)
+    return w
+}
+
+func run(w: edit[Work], offsets: view[]usize, prereqs: view[]usize, roots: view[]usize) -> Result[usize, graph.ClosureErr] {
+    return graph.closure_into(offsets, prereqs, roots, w.state.as_edit(), w.next.as_edit(), w.path.as_edit(), w.sorted.as_edit())
+}
+
+// untouched: every entry from index from on is as work made it.
+func untouched(w: view[Work], from: usize) -> bool {
+    for i in from..w.state.len() { if w.state.get(i) != state_mark { return false } }
+    for i in from..w.next.len() { if w.next.get(i) != mark { return false } }
+    for i in from..w.path.len() { if w.path.get(i) != mark { return false } }
+    for i in from..w.sorted.len() { if w.sorted.get(i) != mark { return false } }
+    return true
+}
+
+func show(label: view[]u8, w: edit[Work], offsets: view[]usize, prereqs: view[]usize, roots: view[]usize) {
+    r := run(w, offsets, prereqs, roots)
+    print_str(label)
+    print_str(": ")
+    match r {
+        Ok(count) => {
+            print_str("order ")
+            print_ids(w.sorted.as_view()[0usize:count])
+        }
+        Err(e) => {
+            match e {
+                Invalid(why) => print_invalid(why)
+                Short(nodes) => print_at("short, needs ", nodes)
+                Cyclic(found) => {
+                    print_str("cycle ")
+                    print_ids(w.path.as_view()[found.from:found.to])
+                }
+            }
+        }
+    }
+    println()
+}
+
+// refuse is show with a fresh workspace, none of which may be written.
+func refuse(label: view[]u8, given: own Work, offsets: view[]usize, prereqs: view[]usize, roots: view[]usize) {
+    w := given
+    show(label, w, offsets, prereqs, roots)
+    check(untouched(w, 0usize), "a refusal wrote to the workspace")
+}
+
+func roll(seed: edit[u64], bound: usize) -> usize {
+    seed = wrapping_add(wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+    return usize((seed >> 33u32) % u64(bound))
+}
+
+func same(a: view[]usize, b: view[]usize) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) { if a[i] != b[i] { return false } }
+    return true
+}
+
+// generated reuses one workspace, never cleared, for graphs whose sizes go
+// up and down, and expects what Sorter gives.
+func generated() {
+    w := work(8usize, 8usize, 8usize, 8usize)
+    s := graph.Sorter.new()
+    var seed: u64 = 11u64
+    var ordered: usize = 0usize
+    var cyclic: usize = 0usize
+    for round in 0usize..200usize {
+        n := 1usize + roll(seed, 8usize)
+        offsets := Vec[usize].new()
+        prereqs := Vec[usize].new()
+        roots := Vec[usize].new()
+        offsets.push(0usize)
+        for v in 0usize..n {
+            for k in 0usize..roll(seed, 3usize) { prereqs.push(roll(seed, n)) }
+            offsets.push(prereqs.len())
+        }
+        for k in 0usize..roll(seed, 4usize) { roots.push(roll(seed, n)) }
+        var ok: bool = false
+        match s.closure(offsets.as_view(), prereqs.as_view(), roots.as_view()) {
+            Ok(u) => { ok = true }
+            Err(e) => { }
+        }
+        match run(w, offsets.as_view(), prereqs.as_view(), roots.as_view()) {
+            Ok(count) => {
+                check(ok, "ordered what Sorter refuses")
+                check(same(w.sorted.as_view()[0usize:count], s.order()), "not the order of Sorter")
+                ordered = ordered + 1usize
+            }
+            Err(e) => {
+                match e {
+                    Cyclic(found) => {
+                        check(!ok, "refused what Sorter orders")
+                        check(same(w.path.as_view()[found.from:found.to], s.cycle()), "not the cycle of Sorter")
+                        cyclic = cyclic + 1usize
+                    }
+                    Invalid(why) => check(false, "a generated graph is invalid")
+                    Short(nodes) => check(false, "a generated graph does not fit")
+                }
+            }
+        }
+    }
+    check(ordered > 50usize && cyclic > 50usize, "the generated graphs are too alike")
+    print_str("generated: compared")
+    println()
+}
+
+// deep is a chain 0 needs 1 needs 2 and so on, far longer than the native
+// stack could follow.
+func deep() {
+    n := 20000usize
+    w := work(n, n, n, n)
+    offsets := Vec[usize].new()
+    prereqs := Vec[usize].new()
+    offsets.push(0usize)
+    for v in 1usize..n {
+        prereqs.push(v)
+        offsets.push(prereqs.len())
+    }
+    offsets.push(prereqs.len())
+    roots := [0usize]
+    match run(w, offsets.as_view(), prereqs.as_view(), roots) {
+        Ok(count) => {
+            check(count == n, "a deep chain is cut short")
+            for i in 0usize..count { check(w.sorted.get(i) == n - 1usize - i, "a deep chain is out of order") }
+        }
+        Err(e) => check(false, "a deep chain is refused")
+    }
+    print_str("deep: ordered")
+    println()
+}
+
+// fixed keeps the whole workspace in arrays, and allocates nothing: the
+// failure asked for first is still pending at the end.
+func fixed(offsets: view[]usize, prereqs: view[]usize) {
+    var state: [6]u8 = zero()
+    var next: [6]usize = zero()
+    var path: [6]usize = zero()
+    var sorted: [6]usize = zero()
+    roots := [0usize]
+    testing.fail_next_alloc()
+    match graph.closure_into(offsets, prereqs, roots, state, next, path, sorted) {
+        Ok(count) => {
+            print_str("arrays: order ")
+            print_ids(sorted[0usize:count])
+            println()
+        }
+        Err(e) => check(false, "arrays are refused")
+    }
+    probe := Vec[u8].new()
+    match probe.try_reserve(1usize) {
+        Ok(u) => check(false, "closure_into allocated")
+        Err(e) => { }
+    }
+}
+
+func main() {
+    none := Vec[usize].new()
+    // 0 needs 1 and 2; 1 needs 2 twice; 2 needs 3; 4 needs 3; 5 is isolated.
+    offsets := [0usize, 2usize, 4usize, 5usize, 5usize, 6usize, 6usize]
+    prereqs := [1usize, 2usize, 2usize, 2usize, 3usize, 3usize]
+    first := [0usize]
+    several := [4usize, 1usize, 4usize]
+    alone := [5usize]
+    w := work(8usize, 9usize, 10usize, 11usize)
+    show("root 0", w, offsets, prereqs, first)
+    show("roots 4 1 4", w, offsets, prereqs, several)
+    show("isolated", w, offsets, prereqs, alone)
+    check(untouched(w, 6usize), "written past the last node")
+    exact := work(6usize, 6usize, 6usize, 6usize)
+    show("exact", exact, offsets, prereqs, first)
+
+    // 0 needs 1, 1 needs 2, 2 needs 3, 3 needs 1; 4 needs itself; 5 needs 6.
+    ring := [0usize, 1usize, 2usize, 3usize, 4usize, 5usize, 6usize, 6usize]
+    round := [1usize, 2usize, 3usize, 1usize, 4usize, 6usize]
+    itself := [4usize]
+    late := [5usize, 3usize]
+    show("cycle", w, ring, round, first)
+    show("self", w, ring, round, itself)
+    show("cycle after 5", w, ring, round, late)
+    show("cycle not reached", w, ring, round, alone)
+    show("smaller again", w, offsets, prereqs, first)
+
+    // One entry short in each slice in turn, then in all.
+    refuse("state", work(5usize, 6usize, 6usize, 6usize), offsets, prereqs, first)
+    refuse("next", work(6usize, 5usize, 6usize, 6usize), offsets, prereqs, first)
+    refuse("path", work(6usize, 6usize, 5usize, 6usize), offsets, prereqs, first)
+    refuse("sorted", work(6usize, 6usize, 6usize, 5usize), offsets, prereqs, first)
+    refuse("no space", work(0usize, 0usize, 0usize, 0usize), offsets, prereqs, first)
+
+    // The graph is validated before the roots, and the roots before space.
+    outside := [0usize, 6usize, 7usize]
+    wild := [wrapping_sub(0usize, 1usize)]
+    falling := [0usize, 2usize, 1usize, 2usize]
+    two := [0usize, 1usize]
+    narrow := [0usize, 2usize]
+    empty := [0usize]
+    refuse("no offsets", work(6usize, 6usize, 6usize, 6usize), none.as_view(), none.as_view(), first)
+    refuse("offset before root", work(0usize, 0usize, 0usize, 0usize), falling, two, wild)
+    refuse("prereq before root", work(0usize, 0usize, 0usize, 0usize), narrow, two, wild)
+    refuse("root before space", work(0usize, 0usize, 0usize, 0usize), offsets, prereqs, outside)
+    refuse("root max", work(6usize, 6usize, 6usize, 6usize), offsets, prereqs, wild)
+    refuse("no nodes, a root", work(6usize, 6usize, 6usize, 6usize), empty, none.as_view(), first)
+
+    // No roots need no space, but the graph must still be valid.
+    refuse("no roots", work(6usize, 6usize, 6usize, 6usize), ring, round, none.as_view())
+    refuse("no roots, no space", work(0usize, 0usize, 0usize, 0usize), offsets, prereqs, none.as_view())
+    refuse("no roots, no nodes", work(0usize, 0usize, 0usize, 0usize), empty, none.as_view(), none.as_view())
+    refuse("no roots, bad graph", work(0usize, 0usize, 0usize, 0usize), narrow, two, none.as_view())
+
+    fixed(offsets, prereqs)
+    generated()
+    deep()
+}

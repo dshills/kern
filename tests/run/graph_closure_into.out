@@ -1,0 +1,27 @@
+root 0: order [3 2 1 0]
+roots 4 1 4: order [3 4 2 1]
+isolated: order [5]
+exact: order [3 2 1 0]
+cycle: cycle [1 2 3]
+self: cycle [4]
+cycle after 5: cycle [3 1 2]
+cycle not reached: order [6 5]
+smaller again: order [3 2 1 0]
+state: short, needs 6
+next: short, needs 6
+path: short, needs 6
+sorted: short, needs 6
+no space: short, needs 6
+no offsets: bad offset at 0
+offset before root: bad offset at 2
+prereq before root: bad prereq at 1
+root before space: bad root at 1
+root max: bad root at 0
+no nodes, a root: bad root at 0
+no roots: order []
+no roots, no space: order []
+no roots, no nodes: order []
+no roots, bad graph: bad prereq at 1
+arrays: order [3 2 1 0]
+generated: compared
+deep: ordered

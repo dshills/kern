@@ -5,48 +5,35 @@ import (
 	"testing"
 )
 
-// Sorter owns its workspace in Vecs and Wasm libraries have no heap, so
-// Sorter.closure cannot be built for them (TestWasmGraphSorterUnavailable).
-// This runs what closure is made of, graph.check and graph.walk, over a
-// workspace the host owns. order_roots stands in for closure's own loop but
-// leaves out its root validation: BadRoot is not covered here, only the
-// bounds trap of a walk from a root that is not a node.
+// Wasm libraries have no heap. The host supplies reusable closure storage.
 const wasmGraphLibrary = `module lib
 import "std/graph"
 
 // Returns 0 with the count in info[0], 1 with the cycle path[info[0]:info[1]],
-// or 2 or 3 with the index of a bad offset or prerequisite in info[0].
+// or 2..4 with a bad offset, prerequisite or root index, or 5 with required size.
 func order_roots(offsets: view[]usize, prereqs: view[]usize, roots: view[]usize, state: edit[]u8, next: edit[]usize, path: edit[]usize, sorted: edit[]usize, info: edit[]usize) -> u32 {
-    match graph.check(offsets, prereqs) {
-        Ok(n) => {
-            for v in 0usize..n {
-                state[v] = 0u8
-                next[v] = offsets[v]
-            }
-        }
+    match graph.closure_into(offsets, prereqs, roots, state, next, path, sorted) {
+        Ok(count) => { info[0usize] = count; return 0u32 }
         Err(e) => {
             match e {
-                BadOffset(at) => { info[0usize] = at; return 2u32 }
-                BadPrereq(at) => { info[0usize] = at; return 3u32 }
-                BadRoot(at) => return 4u32
-                Cycle => return 5u32
-                NoMemory => return 6u32
+                Cyclic(found) => {
+                    info[0usize] = found.from
+                    info[1usize] = found.to
+                    return 1u32
+                }
+                Short(n) => { info[0usize] = n; return 5u32 }
+                Invalid(why) => {
+                    match why {
+                        BadOffset(at) => { info[0usize] = at; return 2u32 }
+                        BadPrereq(at) => { info[0usize] = at; return 3u32 }
+                        BadRoot(at) => { info[0usize] = at; return 4u32 }
+                        Cycle => return 6u32
+                        NoMemory => return 7u32
+                    }
+                }
             }
         }
     }
-    var count: usize = 0usize
-    for i in 0usize..len(roots) {
-        match graph.walk(offsets, prereqs, roots[i], count, state, next, path, sorted) {
-            Ok(done) => { count = done }
-            Err(found) => {
-                info[0usize] = found.from
-                info[1usize] = found.to
-                return 1u32
-            }
-        }
-    }
-    info[0usize] = count
-    return 0u32
 }
 
 contract { requires "offsets, prereqs and roots address entries, edges and count usizes; state addresses nodes bytes; next, path and sorted address nodes usizes each; info addresses 2 usizes; all are aligned and disjoint" }
@@ -92,15 +79,17 @@ function open() {
   // The workspace is not cleared between calls: every call reuses it.
   for (const name of names) bytes(name).fill(STALE);
 
-  return (offsets, prereqs, roots) => {
+  return (offsets, prereqs, roots, capacity = Math.max(offsets.length - 1, 0)) => {
     Object.entries({offsets, prereqs, roots}).forEach(([name, list]) => words(name).set(list.map(word)));
     const nodes = Math.max(offsets.length - 1, 0);
-    const spare = () => [["state", nodes], ["next", nodes * size], ["path", nodes * size], ["sorted", nodes * size], ["info", 2 * size]]
+    const spare = nodes => [["state", nodes], ["next", nodes * size], ["path", nodes * size], ["sorted", nodes * size], ["info", 2 * size]]
       .map(([name, used]) => bytes(name).slice(used));
-    const before = spare();
+    const before = spare(0);
     const status = lib.call("graph_order", at.offsets, word(offsets.length), at.prereqs, word(prereqs.length),
-      at.roots, word(roots.length), word(nodes), at.state, at.next, at.path, at.sorted, at.info);
-    assert.deepEqual(spare(), before, "written past the workspace");
+      at.roots, word(roots.length), word(capacity), at.state, at.next, at.path, at.sorted, at.info);
+    const used = status >= 2 || roots.length === 0 ? 0 : nodes;
+    const after = spare(used);
+    after.forEach((tail, i) => assert.deepEqual(tail, before[i].slice(before[i].length - tail.length), names[i + 3]));
     const [a, b] = Array.from(words("info").subarray(0, 2), Number);
     const list = (name, from, to) => Array.from(words(name).subarray(from, to), Number);
     if (status === 0) return {order: list("sorted", 0, a)};
@@ -192,10 +181,12 @@ check(chain, [0], {order: ids.toReversed()});
 chain[SLOTS - 2] = [0];
 check(chain, [0], {cycle: ids});
 
-// walk leaves roots to its caller: one that is not a node traps. A trap
-// retires the instance, so each case opens its own.
+// Validate roots before workspace size, including the largest usize.
 for (const root of [6, wide ? 2n ** 64n - 1n : 2 ** 32 - 1])
-  assert.throws(() => open()(...csr(plain), [1, root]), {kind: "bounds"});
+  assert.deepEqual(run(...csr(plain), [1, root], 0), {status: 4, at: 1});
+assert.deepEqual(run(...csr(plain), [], 0), {order: []});
+assert.deepEqual(run(...csr(plain), [1], 5), {status: 5, at: 6});
+assert.deepEqual(run(...csr(plain), [1], 9), {order: [3, 2, 1]});
 `
 
 func TestWasmGraph(t *testing.T) {
@@ -203,7 +194,7 @@ func TestWasmGraph(t *testing.T) {
 }
 
 // Pins Rule 6.11 for Sorter. If Wasm libraries gain a heap this fails, and
-// closure itself, BadRoot included, should then be run above.
+// the owning Sorter should then be exercised alongside closure_into.
 func TestWasmGraphSorterUnavailable(t *testing.T) {
 	const call = "s.closure(offsets, offsets[0usize:0usize], offsets[0usize:1usize])"
 	const src = `module lib

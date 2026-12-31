@@ -17,6 +17,9 @@
 //         Err(e) => report(e, s.cycle())
 //     }
 //
+// closure_into does the work of Sorter.closure in slices of the caller's,
+// and allocates nothing.
+//
 // Every operation is iterative, so depth is limited by memory and not by
 // the native stack. Ordering takes O(V + E) time and O(V) space.
 //
@@ -72,7 +75,7 @@ union GraphErr {
 }
 
 // check validates a graph, reporting offsets before prereqs, and returns
-// its number of nodes. sort, closure, measure, measure_many
+// its number of nodes. sort, closure, closure_into, measure, measure_many
 // and transpose do this themselves.
 func check(offsets: view[]usize, prereqs: view[]usize) -> Result[usize, GraphErr] {
     if len(offsets) == 0usize { return Err(BadOffset(0usize)) }
@@ -92,7 +95,8 @@ func check(offsets: view[]usize, prereqs: view[]usize) -> Result[usize, GraphErr
     return Ok(n)
 }
 
-// Loop is the part of the walk's path, path[from:to], that is a cycle.
+// Loop is the part of the walk's path, path[from:to], that is a cycle. It is
+// never empty.
 struct Loop { from: usize; to: usize }
 
 // The states of a node during a walk.
@@ -132,6 +136,77 @@ func walk(offsets: view[]usize, prereqs: view[]usize, root: usize, done: usize, 
             state[need] = ON_PATH
             path[depth] = need
             depth = depth + 1usize
+        }
+    }
+    return Ok(count)
+}
+
+// ClosureErr is why closure_into gave no order.
+union ClosureErr {
+    // The graph or a root is wrong: BadOffset, BadPrereq or BadRoot, and no
+    // other GraphErr.
+    Invalid(GraphErr)
+    // A slice of the workspace has fewer entries than the graph has nodes,
+    // which is this number.
+    Short(usize)
+    // The nodes to be ordered need each other: path[from:to] is the cycle, as
+    // Sorter.cycle describes it.
+    Cyclic(Loop)
+}
+
+// closure_into orders the roots and everything they need, as Sorter.closure
+// does and in the same order, but in the caller's slices: it allocates
+// nothing. It returns the number of nodes ordered; sorted[0:count] is the
+// order, prerequisites first.
+//
+//     // room for graphs of up to 64 nodes
+//     var state: [64]u8 = zero()
+//     var next: [64]usize = zero()
+//     var path: [64]usize = zero()
+//     var sorted: [64]usize = zero()
+//     match graph.closure_into(offsets, prereqs, roots, state, next, path, sorted) {
+//         Ok(count) => run(sorted[0usize:count])
+//         Err(e) => {
+//             match e {
+//                 Cyclic(found) => report(path[found.from:found.to])
+//                 Invalid(why) => refuse(why)
+//                 Short(nodes) => grow(nodes)
+//             }
+//         }
+//     }
+//
+// state, next, path and sorted each need one entry per node of the graph,
+// reachable or not. They may be longer, and entries past the last node are
+// left alone. What they hold before does not matter, so they may be reused
+// for any graph without being cleared.
+//
+// The whole graph is validated, then each root, then the workspace. No roots
+// give Ok(0) and need no workspace. Until a node is to be ordered nothing is
+// written, so Ok(0), Invalid and Short leave all four slices as they were.
+//
+// After Ok only sorted[0:count] is meaningful, and after Cyclic only
+// path[from:to]; the rest of the workspace is unspecified. Either lasts until
+// the caller writes to its slice, or passes it to another call.
+func closure_into(offsets: view[]usize, prereqs: view[]usize, roots: view[]usize, state: edit[]u8, next: edit[]usize, path: edit[]usize, sorted: edit[]usize) -> Result[usize, ClosureErr] {
+    var n: usize = 0usize
+    match check(offsets, prereqs) {
+        Ok(nodes) => { n = nodes }
+        Err(e) => return Err(Invalid(e))
+    }
+    for i in 0usize..len(roots) {
+        if roots[i] >= n { return Err(Invalid(BadRoot(i))) }
+    }
+    if len(roots) == 0usize { return Ok(0usize) }
+    if len(state) < n || len(next) < n || len(path) < n || len(sorted) < n { return Err(Short(n)) }
+    for v in 0usize..n {
+        state[v] = FRESH
+        next[v] = offsets[v]
+    }
+    var count: usize = 0usize
+    for root in roots {
+        match walk(offsets, prereqs, root, count, state, next, path, sorted) {
+            Ok(done) => { count = done }
+            Err(found) => return Err(Cyclic(found))
         }
     }
     return Ok(count)
