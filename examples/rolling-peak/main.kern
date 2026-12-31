@@ -1,0 +1,170 @@
+//! phase: 6
+//! expect: output
+// rolling-peak: the maximum of every sliding window over a stream, in O(n)
+// time and O(width) storage, with a monotonic std/deque.
+//
+// The deque holds the samples that can still be a peak, in arrival order and
+// never rising in value, so the front is always the current peak. Ties go to
+// the sample that arrived first.
+module rolling_peak
+import "std/deque"
+
+struct Sample { seq: usize; value: u32 }
+
+// RollingPeak takes one sample at a time and keeps at most width of them.
+struct RollingPeak nocopy { width: usize; seen: usize; candidates: deque.Deque[Sample] }
+
+impl RollingPeak {
+    func new(width: usize) -> RollingPeak {
+        return RollingPeak { width: width, seen: 0usize, candidates: deque.Deque[Sample].with_capacity(width) }
+    }
+
+    // push adds a value and returns the peak of the window ending there, or
+    // None until width values have arrived. A window of width 0 has no peak.
+    //
+    // Deque has no peek, so a look is a pop and, for a sample that stays, a
+    // push back to the same end. That reuses the slot just freed.
+    func push(edit self, value: u32) -> Option[Sample] {
+        if self.width == 0usize { return None }
+        seq := self.seen
+        self.seen = seq + 1usize
+
+        // Each push moves the window by one, so at most the front expires.
+        match self.candidates.pop_front() {
+            Some(front) => {
+                if seq - front.seq < self.width { self.candidates.push_front(front) }
+            }
+            None => { }
+        }
+
+        // A smaller earlier sample can never be a peak again. An equal one
+        // stays, ahead of the new sample, and so wins the tie.
+        while true {
+            match self.candidates.pop_back() {
+                Some(back) => {
+                    if back.value >= value {
+                        self.candidates.push_back(back)
+                        break
+                    }
+                }
+                None => break
+            }
+        }
+        self.candidates.push_back(Sample { seq: seq, value: value })
+
+        if self.seen < self.width { return None }
+        peak := self.candidates.pop_front()
+        match peak {
+            Some(p) => self.candidates.push_front(p)
+            None => { }
+        }
+        return peak
+    }
+}
+
+// scan_peak is the reference: it reads the whole window ending at last. Only
+// a strictly greater value replaces the best, so the earliest peak wins.
+func scan_peak(xs: view[]u32, last: usize, width: usize) -> Option[Sample] {
+    if width == 0usize || last + 1usize < width { return None }
+    first := last + 1usize - width
+    var best: Sample = Sample { seq: first, value: xs[first] }
+    for i in first..last + 1usize {
+        if xs[i] > best.value { best = Sample { seq: i, value: xs[i] } }
+    }
+    return Some(best)
+}
+
+func same(a: Option[Sample], b: Option[Sample]) -> bool {
+    match a {
+        Some(x) => match b {
+            Some(y) => return x.seq == y.seq && x.value == y.value
+            None => return false
+        }
+        None => match b {
+            Some(y) => return false
+            None => return true
+        }
+    }
+}
+
+// agrees compares every step over xs with the reference, and checks that no
+// more than width samples are held.
+func agrees(xs: view[]u32, width: usize) -> bool {
+    rolling := RollingPeak.new(width)
+    for i in 0usize..len(xs) {
+        if !same(rolling.push(xs[i]), scan_peak(xs, i, width)) { return false }
+        if rolling.candidates.capacity() != width || rolling.candidates.len() > width { return false }
+    }
+    return true
+}
+
+// check_all tries every series of up to 5 values from 0 to 2, at every width
+// from 0 to one past its length. It returns the number of cases, or None at
+// the first disagreement.
+func check_all() -> Option[u64] {
+    var cases: u64 = 0u64
+    var total: u32 = 1u32  // 3 to the power n
+    for n in 0usize..6usize {
+        for code in 0u32..total {
+            xs := Vec[u32].with_capacity(n)
+            var rest: u32 = code
+            for i in 0usize..n {
+                xs.push(rest % 3u32)
+                rest = rest / 3u32
+            }
+            for width in 0usize..n + 2usize {
+                if !agrees(xs.as_view(), width) { return None }
+                cases = cases + 1u64
+            }
+        }
+        total = total * 3u32
+    }
+    return Some(cases)
+}
+
+func report(xs: view[]u32, width: usize) {
+    print_str("width ")
+    print_u64(u64(width))
+    print_str(" over ")
+    print_u64(u64(len(xs)))
+    println()
+    rolling := RollingPeak.new(width)
+    for i, x in xs {
+        match rolling.push(x) {
+            Some(p) => {
+                print_str("window ")
+                print_u64(u64(i + 1usize - width))
+                print_str("..")
+                print_u64(u64(i))
+                print_str(" peak=")
+                print_u64(u64(p.value))
+                print_str(" at #")
+                print_u64(u64(p.seq))
+                println()
+            }
+            None => { }
+        }
+    }
+}
+
+func main() -> i32 {
+    xs := [5u32, 3u32, 5u32, 1u32, 2u32, 0u32, 2u32, 4u32]
+    report(xs[0usize:len(xs)], 3usize)
+    report(xs[0usize:3usize], 1usize)  // each value is its own peak
+    report(xs[0usize:2usize], 3usize)  // no full window
+    report(xs[0usize:0usize], 3usize)  // no values
+    match check_all() {
+        Some(cases) => {
+            print_str("reference agrees on ")
+            print_u64(cases)
+            print_str(" cases")
+            println()
+        }
+        None => {
+            print_str("reference disagrees")
+            println()
+            return 1i32
+        }
+    }
+    return 0i32
+}

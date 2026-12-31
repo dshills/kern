@@ -99,7 +99,7 @@ For a shell pipeline such as `dist/kawk '{print}' file | head -1`, the default
 
 | Area | Programs |
 | --- | --- |
-| Collections | [Top K](top-k/README.md) keeps the best K records in a stream and breaks ties by arrival order. |
+| Collections | [Top K](top-k/README.md) keeps the best K records in a stream and breaks ties by arrival order. [Rolling peak](rolling-peak/README.md) finds the maximum in each sliding window with a deque. |
 | Graphs | [Minimum spanning forest](minimum-forest/README.md) uses Kruskal’s algorithm to connect seven nodes in three components. |
 | Languages | [kawk](kawk/) with its [comparison corpus](kawk/corpus/README.md), [klisp](klisp/) with a collected heap, and [kvm](kvm/) with a compiler and stack VM |
 | Data and storage | [kq](kq/) for JSON queries, [kdb](kdb/) for a paged B+ tree, [ksort](ksort/) for external merge sorting under a memory budget |
