@@ -121,7 +121,13 @@ ASCII letter case and compares all other bytes exactly. `reverse_find_byte`
 and `reverse_find` return the last matching index as an option. An empty
 needle matches at the end for `reverse_find`. The `count` function counts
 non-overlapping matches from the left and returns zero for an empty needle.
-All five operations accept embedded zeros and allocate no storage.
+These operations accept embedded zeros and allocate no storage.
+
+`common_prefix_len(a, b)` and `common_suffix_len(a, b)` count matching bytes
+from either end without allocating. The matches can overlap. For example,
+`"aaa"` and `"aa"` share two bytes at each end. To isolate a changed region,
+compute the prefix length first and compare the suffixes of the remaining
+slices. Both lengths count raw bytes and can split a UTF-8 character.
 
 Use `cur := bytes.RunCursor.new()` to scan consecutive equal bytes without
 copying. Each call to `cur.next(input)` returns `Some(run)` with the byte
@@ -612,7 +618,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/base64` | Hosted & freestanding | Padded RFC 4648 encoding and decoding into caller buffers, without allocation |
 | `std/bits` | Hosted & freestanding | `Reader` and `Writer` for fields of up to 64 bits, most significant bit first, over caller buffers |
 | `std/bitset` | Hosted & freestanding | `BitSet`, a fixed-length heap-allocated bit array with set-bit search and counting |
-| `std/bytes` | Hosted & freestanding | Lexicographic comparison, ASCII case-insensitive equality, reverse search, counting and equal-byte runs on byte views |
+| `std/bytes` | Hosted & freestanding | Lexicographic comparison, common prefixes and suffixes, ASCII case-insensitive equality, reverse search, counting and equal-byte runs on byte views |
 | `std/calendar` | Hosted & freestanding | `DateTime` for Gregorian UTC dates in years 0001 through 9999, with timestamp parsing, formatting and Unix-second conversion. It reads no clock. |
 | `std/cidr` | Hosted & freestanding | IPv4 and IPv6 prefix parsing, masking, membership and formatting without allocation. |
 | `std/checksum` | Hosted & freestanding | CRC-32 (IEEE) and Adler-32, one-shot or incremental. Neither is cryptographic. |

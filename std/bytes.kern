@@ -55,6 +55,66 @@ func compare(a: view[]u8, b: view[]u8) -> i32 {
     return 0i32
 }
 
+// common_prefix_len returns the number of leading bytes a and b share:
+// the largest n such that a[0:n] equals b[0:n]. It is 0 when either view is
+// empty and never exceeds the shorter length. Bytes are compared by raw
+// value: NUL is an ordinary byte, no case is folded, and UTF-8 is not
+// decoded, so the result may fall inside a multi-byte character. Nothing is
+// allocated, and a and b may view the same storage.
+//
+// It is independent of common_suffix_len. The two results may cover the same
+// bytes, and their sum may exceed either length: "aaa" and "aa" share a
+// prefix of 2 and a suffix of 2. To split views into a prefix, a middle and
+// a suffix that do not overlap, take the prefix first and call
+// common_suffix_len on what remains.
+func common_prefix_len(a: view[]u8, b: view[]u8) -> usize {
+    i := 0usize
+    // Stop at the last full word before forming i + 8, even near usize max.
+    end := len(a) - len(a) % 8usize
+    while i < end && i + 8usize <= len(a) && i + 8usize <= len(b) {
+        diff := load_le[u64](a, i) ^ load_le[u64](b, i)
+        // In little-endian order the lowest set bit is in the first
+        // differing byte.
+        if diff != 0u64 { return i + usize(count_trailing_zeros(diff) >> 3u32) }
+        i = i + 8usize
+    }
+    while i < len(a) && i < len(b) && a[i] == b[i] { i = i + 1usize }
+    return i
+}
+
+// common_suffix_len returns the number of trailing bytes a and b share,
+// aligning the views at their ends: the largest n such that the last n bytes
+// of a equal the last n bytes of b. It is 0 when either view is empty and
+// never exceeds the shorter length. Bytes are compared by raw value, as in
+// common_prefix_len, so the suffix may start inside a UTF-8 character.
+// Nothing is allocated, and a and b may view the same storage.
+//
+// It takes no account of any common prefix, so the two may overlap; see
+// common_prefix_len for how to split views without overlap.
+func common_suffix_len(a: view[]u8, b: view[]u8) -> usize {
+    i := len(a)
+    j := len(b)
+    while i >= 8usize && j >= 8usize {
+        p := i - 8usize
+        q := j - 8usize
+        if p + 8usize > len(a) || q + 8usize > len(b) { break }
+        diff := load_le[u64](a, p) ^ load_le[u64](b, q)
+        // In little-endian order the highest set bit is in the last
+        // differing byte.
+        if diff != 0u64 { return len(a) - i + usize(count_leading_zeros(diff) >> 3u32) }
+        i = p
+        j = q
+    }
+    while i > 0usize && j > 0usize {
+        p := i - 1usize
+        q := j - 1usize
+        if p >= len(a) || q >= len(b) || a[p] != b[q] { break }
+        i = p
+        j = q
+    }
+    return len(a) - i
+}
+
 // reverse_find_byte returns the index of the last byte of s equal to b,
 // or None when b does not appear in s. Views of at least eight bytes are
 // scanned eight bytes at a time from the end using the carry-free

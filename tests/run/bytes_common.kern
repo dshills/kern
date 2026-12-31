@@ -1,0 +1,188 @@
+//! phase: 6
+//! expect: output bytes_common
+// std/bytes: common_prefix_len and common_suffix_len on hand-checked inputs,
+// all short inputs over a tricky alphabet, and single differences at every
+// position across the eight-byte word boundaries at unaligned slice starts,
+// each checked against a reference that compares whole slices.
+module t
+import "std/bytes"
+
+// Equal bytes lie just outside the two copies of abc.
+const text: view[]u8 = "xabcabcx"
+const three: view[]u8 = "aaa"
+const two: view[]u8 = "aa"
+
+func show(label: view[]u8, a: view[]u8, b: view[]u8) {
+    print_str(label)
+    print_str(": ")
+    print_u64(u64(bytes.common_prefix_len(a, b)))
+    print_str(" ")
+    print_u64(u64(bytes.common_suffix_len(a, b)))
+    println()
+}
+
+// same compares equal-length views one byte at a time.
+func same(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// The references follow the definition, not the implementation: try every
+// length from the longest down and return the first whose slices are equal.
+func ref_prefix(a: view[]u8, b: view[]u8) -> usize {
+    n := len(a)
+    if len(b) < n { n = len(b) }
+    while n > 0usize && !same(a[0usize:n], b[0usize:n]) { n = n - 1usize }
+    return n
+}
+
+func ref_suffix(a: view[]u8, b: view[]u8) -> usize {
+    n := len(a)
+    if len(b) < n { n = len(b) }
+    while n > 0usize && !same(a[len(a) - n:len(a)], b[len(b) - n:len(b)]) { n = n - 1usize }
+    return n
+}
+
+struct Tally { pairs: u64; bad: u64 }
+
+// check compares both functions with the references, in both argument orders.
+func check(a: view[]u8, b: view[]u8, t: edit[Tally]) {
+    t.pairs = t.pairs + 1u64
+    p := ref_prefix(a, b)
+    s := ref_suffix(a, b)
+    if bytes.common_prefix_len(a, b) != p || bytes.common_prefix_len(b, a) != p { t.bad = t.bad + 1u64 }
+    if bytes.common_suffix_len(a, b) != s || bytes.common_suffix_len(b, a) != s { t.bad = t.bad + 1u64 }
+}
+
+func report(label: view[]u8, t: view[Tally]) {
+    print_str(label)
+    print_str(": pairs ")
+    print_u64(t.pairs)
+    print_str(" bad ")
+    print_u64(t.bad)
+    println()
+}
+
+// fill writes the n digits of code in base 3 as bytes 0, 127 and 255.
+func fill(buf: edit[]u8, n: usize, code: usize) {
+    c := code
+    for i in 0usize..n {
+        d := c % 3usize
+        buf[i] = 0u8
+        if d == 1usize { buf[i] = 127u8 }
+        if d == 2usize { buf[i] = 255u8 }
+        c = c / 3usize
+    }
+}
+
+// exhaustive checks every pair of inputs of up to three bytes.
+func exhaustive() {
+    t := Tally { pairs: 0u64, bad: 0u64 }
+    var a: [3]u8 = zero()
+    var b: [3]u8 = zero()
+    var ca: usize = 1usize
+    for na in 0usize..4usize {
+        for x in 0usize..ca {
+            fill(a[0usize:3usize], na, x)
+            var cb: usize = 1usize
+            for nb in 0usize..4usize {
+                for y in 0usize..cb {
+                    fill(b[0usize:3usize], nb, y)
+                    check(a[0usize:na], b[0usize:nb], t)
+                }
+                cb = cb * 3usize
+            }
+        }
+        ca = ca * 3usize
+    }
+    report("exhaustive", t)
+}
+
+// boundaries checks lengths 0 to 18 at different unaligned starts, equal and
+// with one byte changed by its low or high bit. The bytes just outside both
+// slices are equal, so reading past either end gives a wrong length.
+func boundaries() {
+    t := Tally { pairs: 0u64, bad: 0u64 }
+    var a: [32]u8 = zero()
+    var b: [32]u8 = zero()
+    for n in 0usize..19usize {
+        for i in 0usize..32usize {
+            a[i] = 170u8
+            b[i] = 170u8
+        }
+        for i in 0usize..n {
+            v := truncate[u8](i * 37usize + 128usize)
+            a[3usize + i] = v
+            b[6usize + i] = v
+        }
+        check(a[3usize:3usize + n], b[6usize:6usize + n], t)
+        for i in 0usize..n {
+            keep := b[6usize + i]
+            b[6usize + i] = keep ^ 1u8
+            check(a[3usize:3usize + n], b[6usize:6usize + n], t)
+            b[6usize + i] = keep ^ 128u8
+            check(a[3usize:3usize + n], b[6usize:6usize + n], t)
+            b[6usize + i] = keep
+        }
+    }
+    report("boundaries", t)
+}
+
+// lengths checks unequal lengths over one repeated byte with at most one
+// difference, so prefix and suffix overlap and end at every offset.
+func lengths() {
+    t := Tally { pairs: 0u64, bad: 0u64 }
+    var a: [18]u8 = zero()
+    var b: [18]u8 = zero()
+    for na in 0usize..19usize {
+        for nb in 0usize..19usize {
+            check(a[0usize:na], b[0usize:nb], t)
+            if nb > 0usize {
+                k := (na * 5usize + nb * 3usize) % nb
+                b[k] = 255u8
+                check(a[0usize:na], b[0usize:nb], t)
+                b[k] = 0u8
+            }
+        }
+    }
+    report("lengths", t)
+}
+
+func main() {
+    show("both empty", "", "")
+    show("one empty", "", "abc")
+    show("identical", "same", "same")
+    show("identical long", "0123456789abcdefXYZ", "0123456789abcdefXYZ")
+    show("prefix only", "kernel", "kerning")
+    show("suffix only", "testing", "running")
+    show("both ends", "left-old-right", "left-newer-right")
+    show("neither", "abc", "xyz")
+    show("whole prefix", "foo", "foobar")
+    show("whole suffix", "bar", "foobar")
+    show("overlap", "aaa", "aa")
+    show("case", "Abc", "abC")
+    z1 := [97u8, 0u8, 98u8, 0u8, 99u8]
+    z2 := [97u8, 0u8, 120u8, 0u8, 99u8]
+    show("embedded zero", z1[0usize:5usize], z2[0usize:5usize])
+    show("trailing zero", z1[0usize:3usize], z1[0usize:4usize])
+    // U+00E9 and U+00E8 share their first byte; U+00E9 and U+0129 their last.
+    e1 := [195u8, 169u8]
+    e2 := [195u8, 168u8]
+    e3 := [196u8, 169u8]
+    show("inside a character, front", e1[0usize:2usize], e2[0usize:2usize])
+    show("inside a character, back", e1[0usize:2usize], e3[0usize:2usize])
+    h1 := [255u8, 128u8, 127u8]
+    h2 := [255u8, 0u8, 127u8]
+    show("high bit", h1[0usize:3usize], h2[0usize:3usize])
+    show("shared storage", text[1usize:4usize], text[4usize:7usize])
+    show("overlapping views", text[1usize:6usize], text[4usize:7usize])
+    // Take the prefix first to split without overlap.
+    p := bytes.common_prefix_len(three, two)
+    show("after prefix", three[p:len(three)], two[p:len(two)])
+    exhaustive()
+    boundaries()
+    lengths()
+}

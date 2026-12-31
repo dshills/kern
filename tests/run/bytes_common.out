@@ -1,0 +1,23 @@
+both empty: 0 0
+one empty: 0 0
+identical: 4 4
+identical long: 19 19
+prefix only: 4 0
+suffix only: 0 3
+both ends: 5 6
+neither: 0 0
+whole prefix: 3 0
+whole suffix: 0 3
+overlap: 2 2
+case: 0 0
+embedded zero: 2 2
+trailing zero: 3 0
+inside a character, front: 1 0
+inside a character, back: 0 1
+high bit: 1 1
+shared storage: 3 3
+overlapping views: 3 0
+after prefix: 0 0
+exhaustive: pairs 1600 bad 0
+boundaries: pairs 361 bad 0
+lengths: pairs 703 bad 0
