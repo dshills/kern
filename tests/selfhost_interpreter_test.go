@@ -101,112 +101,83 @@ func referenceExecution(t *testing.T, path, level string, files []*source.File, 
 	return status, out.Bytes(), errs.Bytes()
 }
 
-// The inventory is explicit. Rejecting a previously supported fixture must
-// fail this test even if both optimization levels reject it the same way.
+// Single-file fixtures TestSelfhostInterpreter leaves out, each with the
+// reason. TestSelfhostInterpreterSignals runs interpreterSignalFixtures.
+var interpreterExceptions = map[string]string{
+	"run/asm_nop":              "native-only: TestSelfhostInterpreterAssembly expects a trap",
+	"freestanding/hosted_only": "rejected before execution",
+}
+
+var interpreterSignalFixtures = []string{
+	"run/signal_basics", "run/signal_children",
+	"trap/signal_ignore_held", "trap/signal_ignore_held_ok",
+	"trap/signal_second_catch", "trap/signal_second_catch_ok",
+}
+
+// Every single-file run, trap and freestanding fixture runs unless it is a
+// named exception. A header never excludes one: a new fixture the interpreter
+// cannot run fails here even if both optimization levels reject it alike.
 func TestSelfhostInterpreter(t *testing.T) {
 	bin := frontBinary(t)
-	for group, names := range map[string]string{
-		"run": `
-        arena_alloc_with arena_alloc_with_ctx arenain_poolin arith_forms
-        assign_destroys_previous atomic_in_vec atomic_widths bitcount box_new_with
-        box_new_with_ctx box_try_new box_try_new_oom capability_basic capability_stdlib
-        closure_basic const_array const_globals const_owners consts containers
-        destruction_order eq_glue exit_code exit_runs_no_destructors expect_true
-        field_slots float_text float_text_long for_binding_copy for_binding_edit
-        for_cursor for_cursor_nested for_index for_nested_sequence generic_func_value
-        held_values hello iface_static_call in_alloc_with inline_const_order
-        inlined_params io_buffered io_file io_line_scan io_linebuf io_lock_opens io_paths
-        io_pipe_streams io_reader_count io_tree io_writer_count json_float large_aggregates load_order map_in map_in_diff
-        map_order_kept map_rebuild_small map_reserve map_swar_edges map_try map_try_oom
-        match_accessor_field match_binding_edit match_binding_free match_owned_payload
-        match_replace_owned match_try_owned match_try_variable mem_map_file
-        mem_map_shared mem_pages net_addrs net_descriptors net_options net_poller
-        net_poller_many net_scopes net_timeouts net_udp out_destructor out_paths
-        out_result out_scalar out_struct out_whole_then_err packed pool_alloc_with
-        pool_alloc_with_ctx pool_alloc_with_ctx_oom pool_alloc_with_oom pool_handles
-        pool_slots poolin_get2 process_child_id projection_targets prove_forms
-        prove_forms_not rand_os rand_os_fails rand_rng raw_ptr raw_take regex_cost
-        regex_groups regex_match regex_noalloc regex_syntax release_accessor
-        runtime_try_new runtime_try_new_oom scope_exits scope_spawn_alloc_fails
-        scoped_edit scoped_nested scoped_sum short_circuit simd_add simd_and simd_mul
-        simd_or simd_reduce_add simd_shuffle simd_sub simd_xor spawn_alloc_fails
-        spawn_fail_drop sqrt static_func_value std_dirs std_io std_io_streams std_json
-        std_map std_map_borrow std_map_remove_borrow std_process_env
-        std_process_first_err std_process_output std_process_output_faults
-        std_process_pipes std_process_raw std_process_run std_process_threads std_str
-        std_str_format std_time std_timeouts_output std_timeouts_pipe std_timeouts_wait
-        std_utf8 store_order str_edges str_word_scan string_escapes string_sso string_try
-        string_try_oom swap_at sync_basics sync_bounds_ok temp_member_drop
-        temp_receiver_drop thread_queries tls try_in_arguments two_phase_edit
-        variant_by_expected_type vec_extend vec_remove_prefix vec_reserved_append
-        vec_resize vec_try vec_try_oom vec_try_size vecin_budget vecin_edges
-        vecin_exhaust vecin_guard vecin_system where_method word_sum wrapping `,
-		"trap": `
-        arena_foreign_bounds bounds bounds_const_guard bounds_const_guard_ok bounds_guard
-        bounds_guard_ok bounds_ok box_new_with_trap boxin_released boxin_released_ok
-        condvar_mismatch condvar_mismatch_ok condvar_wait_ns_mismatch
-        condvar_wait_ns_mismatch_ok conversion conversion_ok destructor_traps disjoint
-        disjoint_ok div_zero div_zero_ok div_zero_rem div_zero_signed expect_false
-        explicit explicit_ok generation generation_ok handler_nested handler_nested_ok
-        handler_overflow handler_overflow_ok handler_previous identity identity_ok
-        inlined_bounds inlined_bounds_ok load_order_bounds load_order_bounds_ok
-        map_value_at_past map_value_at_vacant map_with_bits_over map_with_bits_zero
-        mem_map_readonly_mut mem_map_readonly_ok mutex_recursive mutex_recursive_ok oom
-        oom_condvar_new oom_mutex_new oom_ok oom_scope oom_shared_new oom_vec_grow
-        overflow overflow_add_signed overflow_min_div overflow_min_rem overflow_mul
-        overflow_neg overflow_ok overflow_sub pool_alloc_with_stale pool_foreign_bounds
-        pool_free_reused pool_get2_first_vacant pool_get2_same_vacant
-        pool_get2_second_stale pool_get_freed pool_slot_retired poolin_get2_same
-        poolin_get2_stale poolin_stale rand_below_zero rand_below_zero_ok
-        rand_from_state_zero rand_u64_source_fails rand_u64_source_ok
-        regex_noalloc_control release_not_on_trap shared_overflow shift shift_ok
-        shift_signed_out shift_signed_out_ok simd_shuffle_bounds stack stack_big_frame
-        stack_big_frame_ok stack_ok store_order_bounds store_order_bounds_ok
-        swap_at_bounds swap_at_bounds_ok sync_channel_zero_capacity
-        sync_waitgroup_add_overflow sync_waitgroup_done_below_zero sysalloc_checked_ok
-        sysalloc_free_twice sysalloc_free_unallocated sysalloc_free_wrong_align
-        sysalloc_free_wrong_size sysalloc_obligation sysalloc_realloc_wrong_size
-        time_overflow time_overflow_ok vacant vacant_ok vec_remove_prefix_bounds
-        vecin_bounds vecin_bounds_ok `,
-		"freestanding": `
-        atomic clock containers double_free float float_text hello hosted_only_ok
-        map_in mmio rand_rng realloc_freed regex stack trap_bounds try_alloc vecin `,
-	} {
-		for _, name := range strings.Fields(names) {
-			t.Run(group+"/"+name, func(t *testing.T) {
-				path := filepath.Join(group, name+".kern")
-				entry, files := loadFixture(t, path)
-				h := parseHeader(t, entry)
-				tools := guestUtilities(t, name)
-				for _, level := range nativeLevels(h) {
-					status, stdout, stderr := referenceExecution(t, path, level, files, group == "freestanding", h.testHooks)
-					if h.expect == "trap" && h.noRecord {
-						if status != 134 || len(stderr) != 0 {
-							t.Fatalf("custom handler: status %d, stderr %q", status, stderr)
-						}
-					} else if h.expect == "trap" {
-						if status != 134 || parseTrap(t, string(stderr)).Trap.Kind != h.code {
-							t.Fatalf("expected %s trap, got %d: %s", h.code, status, string(stderr))
-						}
-					} else {
-						want, err := os.ReadFile(expectedOutput(path, name))
-						if err != nil || !bytes.Equal(stdout, want) {
-							t.Fatalf("reference output %q, want %q: %v", stdout, want, err)
-						}
+	skip := map[string]bool{}
+	for name := range interpreterExceptions {
+		skip[name] = true
+	}
+	for _, name := range interpreterSignalFixtures {
+		skip[name] = true
+	}
+	ran := map[string]int{"run": 0, "trap": 0, "freestanding": 0}
+	for _, path := range fixtures(t) {
+		group := filepath.Dir(path)
+		if _, ok := ran[group]; !ok || filepath.Ext(path) != ".kern" {
+			continue
+		}
+		name := strings.TrimSuffix(filepath.Base(path), ".kern")
+		if skip[group+"/"+name] {
+			delete(skip, group+"/"+name)
+			continue
+		}
+		ran[group]++
+		t.Run(group+"/"+name, func(t *testing.T) {
+			entry, files := loadFixture(t, path)
+			h := parseHeader(t, entry)
+			tools := guestUtilities(t, name)
+			for _, level := range nativeLevels(h) {
+				status, stdout, stderr := referenceExecution(t, path, level, files, group == "freestanding", h.testHooks)
+				if h.expect == "trap" && h.noRecord {
+					if status != 134 || len(stderr) != 0 {
+						t.Fatalf("custom handler: status %d, stderr %q", status, stderr)
 					}
-					args := []string{"--opt=" + level}
-					if h.testHooks {
-						args = append(args, "--test-hooks")
+				} else if h.expect == "trap" {
+					if status != 134 || parseTrap(t, string(stderr)).Trap.Kind != h.code {
+						t.Fatalf("expected %s trap, got %d: %s", h.code, status, string(stderr))
 					}
-					if group == "freestanding" {
-						args = append(args, "--env=freestanding")
-					}
-					got, record := interpretWithPath(t, bin, ".", tools, status, append(args, path)...)
-					if !bytes.Equal(got, stdout) || !bytes.Equal(record, stderr) {
-						t.Fatalf("%s got stdout %.250q, stderr %.350q; want %.250q and %.350q", level, got, record, stdout, stderr)
+				} else {
+					want, err := os.ReadFile(expectedOutput(path, name))
+					if err != nil || !bytes.Equal(stdout, want) {
+						t.Fatalf("reference output %q, want %q: %v", stdout, want, err)
 					}
 				}
-			})
+				args := []string{"--opt=" + level}
+				if h.testHooks {
+					args = append(args, "--test-hooks")
+				}
+				if group == "freestanding" {
+					args = append(args, "--env=freestanding")
+				}
+				got, record := interpretWithPath(t, bin, ".", tools, status, append(args, path)...)
+				if !bytes.Equal(got, stdout) || !bytes.Equal(record, stderr) {
+					t.Fatalf("%s got stdout %.250q, stderr %.350q; want %.250q and %.350q", level, got, record, stdout, stderr)
+				}
+			}
+		})
+	}
+	for name := range skip {
+		t.Errorf("exception %s names no fixture", name)
+	}
+	for group, n := range ran {
+		if n == 0 {
+			t.Errorf("no %s fixtures found", group)
 		}
 	}
 }
@@ -215,11 +186,7 @@ func TestSelfhostInterpreter(t *testing.T) {
 // keep its dispositions independent of the Go test runner.
 func TestSelfhostInterpreterSignals(t *testing.T) {
 	bin := frontBinary(t)
-	for _, name := range []string{
-		"run/signal_basics", "run/signal_children",
-		"trap/signal_ignore_held", "trap/signal_ignore_held_ok",
-		"trap/signal_second_catch", "trap/signal_second_catch_ok",
-	} {
+	for _, name := range interpreterSignalFixtures {
 		t.Run(name, func(t *testing.T) {
 			path := name + ".kern"
 			entry, _ := loadFixture(t, path)

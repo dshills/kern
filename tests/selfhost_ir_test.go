@@ -54,11 +54,34 @@ func TestSelfhostIR(t *testing.T) {
 		}
 		return out.String()
 	}
+	// Every concurrency fixture runs natively, except those that race
+	// deliberately for ThreadSanitizer, whose execution is undefined.
+	var concurrent, racing []string
+	for _, path := range fixtures(t) {
+		if !strings.HasPrefix(path, "concurrency"+string(filepath.Separator)) {
+			continue
+		}
+		src, _, err := readFixture(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parseHeader(t, src).tsan == "race" {
+			racing = append(racing, path)
+		} else {
+			concurrent = append(concurrent, path)
+		}
+	}
+	if len(concurrent) == 0 || len(racing) == 0 {
+		t.Fatalf("found %d concurrency fixtures to run and %d to compile only", len(concurrent), len(racing))
+	}
 	// Marker assertions constrain type checking but have no runtime body.
-	// The ThreadSanitizer fixture deliberately races, so only compile it.
+	// The ThreadSanitizer fixtures deliberately race, so only compile them.
 	t.Run("marker assertions", func(t *testing.T) {
 		for _, command := range []string{"emit-ir", "emit-llvm"} {
-			emit(t, ".", command, "", "concurrency/race_raw_ptr.kern")
+			for _, path := range racing {
+				dir, files := selfhostFixtureFiles(t, path)
+				emit(t, dir, command, "", files...)
+			}
 			for _, tc := range []struct{ kind, code string }{{"send", "SEND_NOT_SEND"}, {"share", "SHARE_NOT_SHARE"}} {
 				dir := t.TempDir()
 				for _, suffix := range []string{"_ok", ""} {
@@ -449,12 +472,6 @@ __attribute__((constructor)) static void arm(void) { kern_test_fail_next_alloc()
 			if log, err := exec.Command("clang", "-DKERN_TEST_HOOKS", "-c", "../runtime/hosted/src/kern_rt.c", "-o", hooks).CombinedOutput(); err != nil {
 				t.Fatalf("runtime hooks: %v: %s", err, log)
 			}
-			concurrent := strings.Fields(`
-atomic_counter atomic_snapshot condvar_handoff mutex_counter mutex_parked owners_across_threads
-regex_shared scoped_handles scoped_handles_moved shared_handoff sync_channel_pool
-sync_timeouts sync_types thread_detach_stress thread_detached_result
-litmus/message_passing litmus/store_buffering
-`)
 			// Check the actual call site, even when the trap comes from C.
 			t.Run("sync traps", func(t *testing.T) {
 				for _, tc := range []struct{ name, expr string }{
@@ -675,9 +692,10 @@ litmus/message_passing litmus/store_buffering
 				})
 			}
 			t.Run("concurrency", func(t *testing.T) {
-				for _, name := range concurrent {
-					run(t, "concurrency", filepath.Join("concurrency", name+".kern"))
+				for _, path := range concurrent {
+					run(t, "concurrency", path)
 				}
+				t.Logf("concurrency inventory contains %d fixtures", len(concurrent))
 			})
 		})
 		const token = `struct T { id: u64 }
