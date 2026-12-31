@@ -1,0 +1,121 @@
+//! phase: 6
+//! expect: output
+module sort_patterns
+import "std/rand"
+import "std/sort"
+
+struct Item { key: i64; tag: u64 }
+
+func less_u64(a: u64, b: u64) -> bool { return a < b }
+func greater_u64(a: u64, b: u64) -> bool { return a > b }
+func less_item(a: Item, b: Item) -> bool { return a.key < b.key }
+
+func hash_u64(xs: view[]u64) -> u64 {
+    var s: u64 = 0u64
+    var x: u64 = 0u64
+    for v in xs {
+        m := wrapping_mul(v ^ 11400714819323198485u64, 14029467366897019727u64)
+        s = wrapping_add(s, m)
+        x = x ^ m
+    }
+    return s ^ x
+}
+
+func check_u64(xs: edit[]u64, desc: bool) -> bool {
+    before := hash_u64(xs)
+    if desc {
+        sort.by[u64](xs, greater_u64)
+    } else {
+        sort.by[u64](xs, less_u64)
+    }
+    if hash_u64(xs) != before { return false }
+    for i in 1usize..len(xs) {
+        if desc {
+            if xs[i] > xs[i - 1usize] { return false }
+        } else {
+            if xs[i] < xs[i - 1usize] { return false }
+        }
+    }
+    return true
+}
+
+func main() -> i32 {
+    rng := rand.Rng.seeded(20261231u64)
+    var ok: bool = true
+
+    // Boundary sizes around insert_limit (24), 2*block_size (64), ninther_limit (128).
+    sizes := [0usize, 1usize, 2usize, 3usize, 23usize, 24usize, 25usize, 63usize, 64usize, 65usize, 128usize, 129usize, 513usize]
+    for n in sizes {
+        v := Vec[u64].with_capacity(n)
+        for i in 0usize..n { v.push(rng.next_u64()) }
+        if !check_u64(v.as_edit(), false) { ok = false }
+        if !check_u64(v.as_edit(), true) { ok = false }
+    }
+
+    n := 520usize
+    // Sorted, reverse, nearly sorted (<=8 and >8 inversions), all equal, few unique, organ-pipe, sawtooth.
+    sorted := Vec[u64].with_capacity(n)
+    rev := Vec[u64].with_capacity(n)
+    alleq := Vec[u64].with_capacity(n)
+    few := Vec[u64].with_capacity(n)
+    organ := Vec[u64].with_capacity(n)
+    saw := Vec[u64].with_capacity(n)
+    for i in 0usize..n {
+        sorted.push(u64(i))
+        rev.push(u64(n - i))
+        alleq.push(42u64)
+        few.push(rng.below(4u64))
+        if i < n / 2usize { organ.push(u64(i)) } else { organ.push(u64(n - i)) }
+        saw.push(u64(i % 17usize))
+    }
+    nearly_few := sorted.clone()
+    with s := nearly_few.as_edit() {
+        swap_at(s, 10usize, 12usize)
+        swap_at(s, 200usize, 205usize)
+        swap_at(s, 400usize, 395usize)
+    }
+    nearly_many := sorted.clone()
+    with s := nearly_many.as_edit() {
+        for k in 0usize..40usize {
+            swap_at(s, k * 12usize, k * 12usize + 7usize)
+        }
+    }
+
+    if !check_u64(sorted.as_edit(), false) { ok = false }
+    if !check_u64(rev.as_edit(), false) { ok = false }
+    if !check_u64(nearly_few.as_edit(), false) { ok = false }
+    if !check_u64(nearly_many.as_edit(), false) { ok = false }
+    if !check_u64(alleq.as_edit(), false) { ok = false }
+    if !check_u64(few.as_edit(), false) { ok = false }
+    if !check_u64(organ.as_edit(), false) { ok = false }
+    if !check_u64(saw.as_edit(), false) { ok = false }
+
+    // Partial-key strict weak ordering on structs: verify ordering and multiset preservation of (key, tag).
+    items := Vec[Item].with_capacity(400usize)
+    var sum_before: u64 = 0u64
+    var xor_before: u64 = 0u64
+    for i in 0usize..400usize {
+        k := i64(rng.below(25u64)) - 12i64
+        t := u64(i) * 2654435761u64
+        items.push(Item { key: k, tag: t })
+        m := wrapping_mul(u64(k + 12i64) ^ t, 14029467366897019727u64)
+        sum_before = wrapping_add(sum_before, m)
+        xor_before = xor_before ^ m
+    }
+    sort.by[Item](items.as_edit(), less_item)
+    var sum_after: u64 = 0u64
+    var xor_after: u64 = 0u64
+    with it := items.as_view() {
+        for i in 0usize..len(it) {
+            if i > 0usize && it[i].key < it[i - 1usize].key { ok = false }
+            m := wrapping_mul(u64(it[i].key + 12i64) ^ it[i].tag, 14029467366897019727u64)
+            sum_after = wrapping_add(sum_after, m)
+            xor_after = xor_after ^ m
+        }
+    }
+    if sum_after != sum_before || xor_after != xor_before { ok = false }
+
+    print_bool(ok)
+    println()
+    return 0i32
+}

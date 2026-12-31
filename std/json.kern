@@ -34,9 +34,12 @@ func parse(text: view[]u8) -> Result[Value, JsonErr] {
 }
 
 func skip_ws(p: edit[Parser], s: view[]u8) {
-    while p.at < len(s) && (s[p.at] == 32u8 || s[p.at] == 9u8 || s[p.at] == 10u8 || s[p.at] == 13u8) {
-        p.at = p.at + 1usize
+    n := len(s)
+    var at: usize = p.at
+    while at < n && (s[at] == 32u8 || s[at] == 9u8 || s[at] == 10u8 || s[at] == 13u8) {
+        at = wrapping_add(at, 1usize)
     }
+    p.at = at
 }
 
 // literal consumes word at the parser's position.
@@ -61,16 +64,28 @@ func parse_value(p: edit[Parser], s: view[]u8) -> Result[Value, JsonErr] {
         return Ok(Text(t))
     }
     if c == 45u8 || (c >= 48u8 && c <= 57u8) { return parse_number(p, s) }
-    if literal(p, s, "true") { return Ok(Bool(true)) }
-    if literal(p, s, "false") { return Ok(Bool(false)) }
-    if literal(p, s, "null") { return Ok(Null) }
+    if c == 116u8 {
+        if literal(p, s, "true") { return Ok(Bool(true)) }
+        return Err(Syntax(p.at))
+    }
+    if c == 102u8 {
+        if literal(p, s, "false") { return Ok(Bool(false)) }
+        return Err(Syntax(p.at))
+    }
+    if c == 110u8 {
+        if literal(p, s, "null") { return Ok(Null) }
+        return Err(Syntax(p.at))
+    }
     return Err(Syntax(p.at))
 }
 
 func digits(p: edit[Parser], s: view[]u8) -> usize {
+    n := len(s)
     start := p.at
-    while p.at < len(s) && s[p.at] >= 48u8 && s[p.at] <= 57u8 { p.at = p.at + 1usize }
-    return p.at - start
+    var at: usize = start
+    while at < n && s[at] >= 48u8 && s[at] <= 57u8 { at = wrapping_add(at, 1usize) }
+    p.at = at
+    return at - start
 }
 
 // parse_number accepts -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?
@@ -118,8 +133,21 @@ func hex4(s: view[]u8, at: usize) -> Option[u32] {
 
 // parse_string reads a string token, its escapes decoded.
 func parse_string(p: edit[Parser], s: view[]u8) -> Result[str.String, JsonErr] {
+    n := len(s)
+    var at: usize = p.at + 1usize // the opening quote
+    start := at
+    while at < n {
+        b := s[at]
+        if b < 32u8 || b >= 128u8 || b == 34u8 || b == 92u8 { break }
+        at = wrapping_add(at, 1usize)
+    }
+    if at < n && s[at] == 34u8 {
+        p.at = wrapping_add(at, 1usize)
+        return Ok(str.String.from(s[start:at]))
+    }
     dst := str.String.new()
-    p.at = p.at + 1usize // the opening quote
+    if at > start { dst.push_str(s[start:at]) }
+    p.at = at
     while true {
         if p.at >= len(s) { return Err(Syntax(p.at)) }
         c := s[p.at]

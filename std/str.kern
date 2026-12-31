@@ -221,17 +221,14 @@ impl String {
     func push_u64(edit self, v: u64) {
         if v == 0u64 { self.push(48u8); return }
         var digits: [20]u8 = zero()
-        n := 0usize
+        var pos: usize = 20usize
         x := v
         while x > 0u64 {
-            digits[n] = truncate[u8](x % 10u64) + 48u8
+            pos = wrapping_sub(pos, 1usize)
+            digits[pos] = truncate[u8](x % 10u64) + 48u8
             x = x / 10u64
-            n = n + 1usize
         }
-        while n > 0usize {
-            n = n - 1usize
-            self.push(digits[n])
-        }
+        self.push_str(digits[pos:20usize])
     }
     // push_i64 appends v in decimal, with a leading - when negative; the
     // magnitude is taken in u64, so the minimum i64 needs no wider type.
@@ -248,18 +245,15 @@ impl String {
     func push_hex(edit self, v: u64) {
         if v == 0u64 { self.push(48u8); return }
         var digits: [16]u8 = zero()
-        n := 0usize
+        var pos: usize = 16usize
         x := v
         while x > 0u64 {
+            pos = wrapping_sub(pos, 1usize)
             d := truncate[u8](x & 15u64)
-            if d < 10u8 { digits[n] = d + 48u8 } else { digits[n] = d + 87u8 }
+            if d < 10u8 { digits[pos] = d + 48u8 } else { digits[pos] = d + 87u8 }
             x = x >> 4u32
-            n = n + 1usize
         }
-        while n > 0usize {
-            n = n - 1usize
-            self.push(digits[n])
-        }
+        self.push_str(digits[pos:16usize])
     }
     // push_padded appends v in decimal right-aligned in width bytes, filled
     // on the left with fill; a wider number is appended whole.
@@ -599,10 +593,22 @@ func find(s: view[]u8, needle: view[]u8) -> Option[usize] {
 // parse_u64 reads a decimal number; None when s is empty, has a byte that
 // is not a digit, or does not fit in a u64.
 func parse_u64(s: view[]u8) -> Option[u64] {
-    if len(s) == 0usize { return None }
+    n := len(s)
+    if n == 0usize { return None }
+    if n <= 19usize {
+        var v: u64 = 0u64
+        var i: usize = 0usize
+        while i < n {
+            b := s[i]
+            if b < 48u8 || b > 57u8 { return None }
+            v = wrapping_add(wrapping_mul(v, 10u64), u64(b - 48u8))
+            i = wrapping_add(i, 1usize)
+        }
+        return Some(v)
+    }
     v := 0u64
     i := 0usize
-    while i < len(s) {
+    while i < n {
         b := s[i]
         if b < 48u8 || b > 57u8 { return None }
         match checked_mul(v, 10u64) {

@@ -23,6 +23,10 @@ def check(tool, old):
     inputs = [b"", b"z", bytes(range(256)) * 513, rng.randbytes(135_000)]
     inputs += [bytes(range(n)) * 1025 for n in range(1, 18)]
     inputs += [rng.randbytes(n) + b"abracadabra" * 4096 for n in (511, 32767, 32768, 65535)]
+    # The last fast match consumes both input and output slack. The next
+    # match needs more space than remains in the first 512-byte buffer.
+    prefix = random.Random(245)
+    inputs.append(bytes(prefix.randrange(66, 143) for _ in range(240)) + b"A" * 309 + b"BCDE")
     members = []
     for data in inputs:
         packed = run(tool, "-c", data)

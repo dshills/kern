@@ -126,37 +126,48 @@ struct Options { numeric: bool; reverse: bool; unique: bool }
 // leading is the whole number a line begins with, after spaces: 0 when
 // it begins with none, and the nearest end of i64 when it is too large.
 func leading(s: view[]u8) -> i64 {
+    n := len(s)
     var i: usize = 0usize
-    while i < len(s) && (s[i] == 32u8 || s[i] == 9u8) { i = i + 1usize }
+    while i < n && (s[i] == 32u8 || s[i] == 9u8) { i = wrapping_add(i, 1usize) }
     var negative: bool = false
-    if i < len(s) && s[i] == 45u8 {
+    if i < n && s[i] == 45u8 {
         negative = true
-        i = i + 1usize
+        i = wrapping_add(i, 1usize)
     }
+    while i < n && s[i] == 48u8 { i = wrapping_add(i, 1usize) }
     var v: i64 = 0i64
-    while i < len(s) && s[i] >= 48u8 && s[i] <= 57u8 {
+    var digits: usize = 0usize
+    while i < n && s[i] >= 48u8 && s[i] <= 57u8 && digits < 18usize {
+        v = v * 10i64 + i64(s[i] - 48u8)
+        i = wrapping_add(i, 1usize)
+        digits = wrapping_add(digits, 1usize)
+    }
+    if negative { v = 0i64 - v }
+    while i < n && s[i] >= 48u8 && s[i] <= 57u8 {
         d := i64(s[i] - 48u8)
         if negative {
             v = saturating_sub(saturating_mul(v, 10i64), d)
         } else {
             v = saturating_add(saturating_mul(v, 10i64), d)
         }
-        i = i + 1usize
+        i = wrapping_add(i, 1usize)
     }
     return v
 }
 
 func bytes_before(a: view[]u8, b: view[]u8) -> bool {
+    var n: usize = len(a)
+    if len(b) < n { n = len(b) }
     var i: usize = 0usize
-    while i + 8usize <= len(a) && i + 8usize <= len(b) {
+    while i + 8usize <= n {
         x := load_be[u64](a, i)
         y := load_be[u64](b, i)
         if x != y { return x < y }
-        i = i + 8usize
+        i = wrapping_add(i, 8usize)
     }
-    while i < len(a) && i < len(b) {
+    while i < n {
         if a[i] != b[i] { return a[i] < b[i] }
-        i = i + 1usize
+        i = wrapping_add(i, 1usize)
     }
     return len(a) < len(b)
 }
@@ -213,23 +224,52 @@ func digit(data: view[]u8, s: Span, pos: usize) -> usize {
     return usize(data[s.at + pos]) + 1usize
 }
 
-// Sort a range with a known common prefix. Each swap places one span
-// into its final bucket. Only offsets move, even for very long lines.
+// Pack up to 8 bytes starting at prefix into a big-endian u64 (zero-padded).
+// Unequal keys determine bytewise order directly; equal keys fall back to bytes_before.
+func prefix_key(data: view[]u8, s: Span, prefix: usize) -> u64 {
+    if s.n <= prefix { return 0u64 }
+    rem := s.n - prefix
+    off := s.at + prefix
+    if rem >= 8usize { return load_be[u64](data, off) }
+    var k: u64 = 0u64
+    var i: usize = 0usize
+    while i < rem {
+        k = (k << 8u32) | u64(data[off + i])
+        i = wrapping_add(i, 1usize)
+    }
+    return k << (u32(8usize - rem) * 8u32)
+}
+
+// Sort a range with a known common prefix. Each cycle places spans into
+// their final buckets. Only offsets move, even for very long lines.
 // Skip shared prefixes without recursion, and cap the number of nested
 // partitions on skewed inputs by falling back to the in-place heap.
 func radix(xs: edit[]Span, data: view[]u8, prefix: usize, depth: usize) {
     if len(xs) < 2usize { return }
-    if len(xs) <= 24usize {
+    if len(xs) <= 32usize {
+        var keys: [32]u64 = zero()
+        for i in 0usize..len(xs) { keys[i] = prefix_key(data, xs[i], prefix) }
         for i in 1usize..len(xs) {
             x := xs[i]
+            kx := keys[i]
             j := i
             while j > 0usize {
-                y := xs[j - 1usize]
-                if !bytes_before(data[x.at + prefix:x.at + x.n], data[y.at + prefix:y.at + y.n]) { break }
-                xs[j] = y
-                j = j - 1usize
+                ky := keys[j - 1usize]
+                if kx > ky { break }
+                if kx == ky {
+                    y := xs[j - 1usize]
+                    if x.n >= prefix + 8usize && y.n >= prefix + 8usize {
+                        if !bytes_before(data[x.at + prefix + 8usize:x.at + x.n], data[y.at + prefix + 8usize:y.at + y.n]) { break }
+                    } else {
+                        if !bytes_before(data[x.at + prefix:x.at + x.n], data[y.at + prefix:y.at + y.n]) { break }
+                    }
+                }
+                xs[j] = xs[j - 1usize]
+                keys[j] = ky
+                j = wrapping_sub(j, 1usize)
             }
             xs[j] = x
+            keys[j] = kx
         }
         return
     }
@@ -246,65 +286,199 @@ func radix(xs: edit[]Span, data: view[]u8, prefix: usize, depth: usize) {
         j := prefix
         while j + 8usize <= pos {
             if load_le[u64](data, first.at + j) != load_le[u64](data, x.at + j) { break }
-            j = j + 8usize
+            j = wrapping_add(j, 8usize)
         }
-        while j < pos && data[first.at + j] == data[x.at + j] { j = j + 1usize }
+        while j < pos && data[first.at + j] == data[x.at + j] { j = wrapping_add(j, 1usize) }
         pos = j
     }
     var ends: [257]usize = zero()
     var next: [257]usize = zero()
+    var min_b: usize = 256usize
+    var max_b: usize = 0usize
     for x in xs {
         b := digit(data, x, pos)
-        ends[b] = ends[b] + 1usize
+        ends[b] = wrapping_add(ends[b], 1usize)
+        if b < min_b { min_b = b }
+        if b > max_b { max_b = b }
     }
-    for b in 1usize..257usize {
-        next[b] = ends[b - 1usize]
-        ends[b] = ends[b] + next[b]
+    if min_b == max_b { return }
+    var acc: usize = 0usize
+    var b: usize = min_b
+    while b <= max_b {
+        c := ends[b]
+        next[b] = acc
+        acc = wrapping_add(acc, c)
+        ends[b] = acc
+        b = wrapping_add(b, 1usize)
     }
-    for b in 0usize..257usize {
+    b = min_b
+    while b < max_b {
         while next[b] < ends[b] {
             at := next[b]
-            dest := digit(data, xs[at], pos)
-            if dest != b { swap_at(xs, at, next[dest]) }
-            next[dest] = next[dest] + 1usize
+            cur := xs[at]
+            dest := digit(data, cur, pos)
+            if dest == b {
+                next[b] = wrapping_add(at, 1usize)
+            } else {
+                while dest != b {
+                    to := next[dest]
+                    next[dest] = wrapping_add(to, 1usize)
+                    tmp := xs[to]
+                    xs[to] = cur
+                    cur = tmp
+                    dest = digit(data, cur, pos)
+                }
+                xs[at] = cur
+                next[b] = wrapping_add(at, 1usize)
+            }
         }
+        b = wrapping_add(b, 1usize)
     }
-    for b in 1usize..257usize {
-        lo := ends[b - 1usize]
-        hi := ends[b]
-        if hi > lo + 1usize { radix(xs[lo:hi], data, pos + 1usize, depth + 1usize) }
+    var start: usize = 0usize
+    if min_b == 0usize { start = ends[0usize] }
+    var rb: usize = min_b
+    if rb == 0usize { rb = 1usize }
+    while rb <= max_b {
+        hi := ends[rb]
+        if hi > start + 1usize {
+            radix(xs[start:hi], data, pos + 1usize, depth + 1usize)
+        }
+        start = hi
+        rb = wrapping_add(rb, 1usize)
     }
 }
 
-// heap_push adds v to a heap whose first element is the one that less
-// puts before every other, and heap_pop takes that element out.
-func heap_push[T](h: edit[Vec[T]], v: own T, less: closure(view[T], view[T]) -> bool) {
-    h.push(v)
-    var i: usize = h.len() - 1usize
-    with xs := h.as_edit() {
-        while i > 0usize {
-            parent := (i - 1usize) / 2usize
-            if !less(xs[i], xs[parent]) { break }
-            swap_at(xs, i, parent)
-            i = parent
+// Order-preserving map from i64 to u64 (i64::MIN -> 0, i64::MAX -> u64::MAX).
+func numeric_key(v: i64) -> u64 {
+    if v < 0i64 { return u64(v + 9223372036854775807i64 + 1i64) }
+    return u64(v) + 9223372036854775808u64
+}
+
+func sort_numeric_radix(xs: edit[]Span, data: view[]u8, base: u64, shift: u32) {
+    if len(xs) < 2usize { return }
+    if len(xs) <= 32usize {
+        var nums: [32]i64 = zero()
+        for i in 0usize..len(xs) {
+            s := xs[i]
+            nums[i] = leading(data[s.at:s.at + s.n])
         }
+        for i in 1usize..len(xs) {
+            x := xs[i]
+            kx := nums[i]
+            j := i
+            while j > 0usize {
+                ky := nums[j - 1usize]
+                if kx > ky { break }
+                if kx == ky {
+                    y := xs[j - 1usize]
+                    if !bytes_before(data[x.at:x.at + x.n], data[y.at:y.at + y.n]) { break }
+                }
+                xs[j] = xs[j - 1usize]
+                nums[j] = ky
+                j = wrapping_sub(j, 1usize)
+            }
+            xs[j] = x
+            nums[j] = kx
+        }
+        return
+    }
+    var ends: [256]usize = zero()
+    var next: [256]usize = zero()
+    var min_b: usize = 255usize
+    var max_b: usize = 0usize
+    for s in xs {
+        k := numeric_key(leading(data[s.at:s.at + s.n]))
+        b := usize(((k - base) >> shift) & 255u64)
+        ends[b] = wrapping_add(ends[b], 1usize)
+        if b < min_b { min_b = b }
+        if b > max_b { max_b = b }
+    }
+    if min_b == max_b {
+        if shift == 0u32 {
+            radix(xs, data, 0usize, 0usize)
+        } else {
+            var next_shift: u32 = 0u32
+            if shift > 8u32 { next_shift = shift - 8u32 }
+            sort_numeric_radix(xs, data, base + (u64(min_b) << shift), next_shift)
+        }
+        return
+    }
+    var acc: usize = 0usize
+    var b: usize = min_b
+    while b <= max_b {
+        c := ends[b]
+        next[b] = acc
+        acc = wrapping_add(acc, c)
+        ends[b] = acc
+        b = wrapping_add(b, 1usize)
+    }
+    b = min_b
+    while b < max_b {
+        while next[b] < ends[b] {
+            at := next[b]
+            cur := xs[at]
+            dest := usize(((numeric_key(leading(data[cur.at:cur.at + cur.n])) - base) >> shift) & 255u64)
+            if dest == b {
+                next[b] = wrapping_add(at, 1usize)
+            } else {
+                while dest != b {
+                    to := next[dest]
+                    next[dest] = wrapping_add(to, 1usize)
+                    tmp := xs[to]
+                    xs[to] = cur
+                    cur = tmp
+                    dest = usize(((numeric_key(leading(data[cur.at:cur.at + cur.n])) - base) >> shift) & 255u64)
+                }
+                xs[at] = cur
+                next[b] = wrapping_add(at, 1usize)
+            }
+        }
+        b = wrapping_add(b, 1usize)
+    }
+    var start: usize = 0usize
+    var rb: usize = min_b
+    while rb <= max_b {
+        hi := ends[rb]
+        if hi > start + 1usize {
+            if shift == 0u32 {
+                radix(xs[start:hi], data, 0usize, 0usize)
+            } else {
+                var next_shift: u32 = 0u32
+                if shift > 8u32 { next_shift = shift - 8u32 }
+                sort_numeric_radix(xs[start:hi], data, base + (u64(rb) << shift), next_shift)
+            }
+        }
+        start = hi
+        rb = wrapping_add(rb, 1usize)
     }
 }
-func heap_pop[T](h: edit[Vec[T]], less: closure(view[T], view[T]) -> bool) -> Option[T] {
-    n := h.len()
-    if n == 0usize { return None }
-    with xs := h.as_edit() {
-        swap_at(xs, 0usize, n - 1usize)
-        var root: usize = 0usize
-        while 2usize * root + 1usize < n - 1usize {
-            var child: usize = 2usize * root + 1usize
-            if child + 1usize < n - 1usize && less(xs[child + 1usize], xs[child]) { child = child + 1usize }
-            if !less(xs[child], xs[root]) { break }
-            swap_at(xs, root, child)
-            root = child
-        }
+
+// Sort spans by leading i64 then bytewise using MSB radix over the exact
+// key span (at most 8 passes, O(1) stack storage) and radix on ties.
+func sort_numeric(xs: edit[]Span, data: view[]u8) {
+    if len(xs) < 2usize { return }
+    if len(xs) <= 32usize {
+        sort_numeric_radix(xs, data, 0u64, 0u32)
+        return
     }
-    return h.pop()
+    s0 := xs[0usize]
+    var min_k: u64 = numeric_key(leading(data[s0.at:s0.at + s0.n]))
+    var max_k: u64 = min_k
+    for i in 1usize..len(xs) {
+        s := xs[i]
+        k := numeric_key(leading(data[s.at:s.at + s.n]))
+        if k < min_k { min_k = k }
+        if k > max_k { max_k = k }
+    }
+    if min_k == max_k {
+        radix(xs, data, 0usize, 0usize)
+        return
+    }
+    span := max_k - min_k
+    top := 63u32 - count_leading_zeros(span)
+    var shift: u32 = 0u32
+    if top >= 7u32 { shift = top - 7u32 }
+    sort_numeric_radix(xs, data, min_k, shift)
 }
 
 // ---- runs ----
@@ -333,12 +507,12 @@ impl Sorter {
                 }
                 if i >= len(xs) { return }
                 if o.numeric {
-                    sort(xs, |x, y| before(b[x.at:x.at + x.n], b[y.at:y.at + y.n], o))
+                    sort_numeric(xs, b)
                 } else {
                     radix(xs, b, 0usize, 0usize)
-                    if o.reverse {
-                        for k in 0usize..len(xs) / 2usize { swap_at(xs, k, len(xs) - 1usize - k) }
-                    }
+                }
+                if o.reverse {
+                    for k in 0usize..len(xs) / 2usize { swap_at(xs, k, len(xs) - 1usize - k) }
                 }
             }
         }
@@ -347,6 +521,7 @@ impl Sorter {
     // emit writes the lines in memory, in the order they are in, to w,
     // one of each run of equal lines when only is set.
     func emit[W: io.Writer](view self, w: edit[W], only: bool) -> Result[(), io.IoErr] {
+        stage := Vec[u8].with_capacity(65536usize)
         with b := self.chunk.bytes.as_view() {
             var last: Option[Span] = None
             for s in self.chunk.spans.as_view() {
@@ -358,12 +533,22 @@ impl Sorter {
                     }
                 }
                 if !same {
-                    io.write_to(w, b[s.at:s.at + s.n])?
-                    io.write_to(w, "\n")?
+                    if stage.len() > 0usize && stage.len() + s.n + 1usize > 65536usize {
+                        io.write_to(w, stage.as_view())?
+                        stage.clear()
+                    }
+                    if s.n + 1usize > 65536usize {
+                        io.write_to(w, b[s.at:s.at + s.n])?
+                        io.write_to(w, "\n")?
+                    } else {
+                        stage.extend(b[s.at:s.at + s.n])
+                        stage.push(10u8)
+                    }
                 }
                 last = Some(s)
             }
         }
+        if stage.len() > 0usize { io.write_to(w, stage.as_view())? }
         return Ok(())
     }
 
@@ -379,7 +564,7 @@ impl Sorter {
         self.order()
         path := self.next_run()
         f := io.create(path.as_view())?
-        w := io.BufWriter[io.File].new(f)
+        w := io.BufWriter[io.File].with_capacity(f, 65536usize)
         self.emit(w, false)?
         w.flush()?
         self.runs.push(path)
@@ -448,7 +633,7 @@ impl Sorter {
         while self.runs.len() > fan_in {
             path := self.next_run()
             f := io.create(path.as_view())?
-            longer := io.BufWriter[io.File].new(f)
+            longer := io.BufWriter[io.File].with_capacity(f, 65536usize)
             with rs := self.runs.as_view() { merge(rs[0usize:fan_in], longer, self.o, false)? }
             longer.flush()?
             for i in 0usize..fan_in { io.remove_file(self.runs.get(i).as_view())? }
@@ -461,50 +646,174 @@ impl Sorter {
     }
 }
 
-// Source is a run being merged: its reader and the line it is at.
-struct Source { reader: io.BufReader[io.File]; line: Vec[u8]; more: bool }
+// Source is a run being merged: a read buffer that borrows complete lines
+// in place without copying, falling back to carry only across refills.
+struct Source {
+    file: io.File
+    buf: Vec[u8]
+    pos: usize
+    end: usize
+    line_lo: usize
+    line_hi: usize
+    carry: Vec[u8]
+    in_carry: bool
+    num: i64
+    more: bool
+}
 
-func step(s: edit[Source]) -> Result[(), io.IoErr] {
-    s.line.clear()
-    s.more = s.reader.read_line(s.line)?
+impl Source {
+    func line(view self) -> view[]u8 {
+        if self.in_carry { return self.carry.as_view() }
+        return self.buf.as_view()[self.line_lo:self.line_hi]
+    }
+}
+
+func step(s: edit[Source], numeric: bool) -> Result[(), io.IoErr] {
+    s.in_carry = false
+    s.carry.clear()
+    var any: bool = false
+    while true {
+        if s.pos >= s.end {
+            s.pos = 0usize
+            var n: usize = 0usize
+            with b := s.buf.as_edit() { n = s.file.read(b)? }
+            s.end = n
+            if n == 0usize {
+                s.more = any
+                if any {
+                    s.in_carry = true
+                    if numeric { s.num = leading(s.carry.as_view()) }
+                }
+                return Ok(())
+            }
+        }
+        var found: bool = false
+        with b := s.buf.as_view() {
+            match str.find_byte(b[s.pos:s.end], 10u8) {
+                Some(k) => {
+                    end := s.pos + k
+                    if !any {
+                        s.line_lo = s.pos
+                        s.line_hi = end
+                        if numeric { s.num = leading(b[s.pos:end]) }
+                    } else {
+                        s.carry.extend(b[s.pos:end])
+                        s.in_carry = true
+                        if numeric { s.num = leading(s.carry.as_view()) }
+                    }
+                    s.pos = end + 1usize
+                    s.more = true
+                    found = true
+                }
+                None => {
+                    s.carry.extend(b[s.pos:s.end])
+                    s.pos = s.end
+                    any = true
+                }
+            }
+        }
+        if found { return Ok(()) }
+    }
     return Ok(())
+}
+
+func source_before(a: view[Source], b: view[Source], o: Options) -> bool {
+    if o.reverse { return source_forward(b, a, o.numeric) }
+    return source_forward(a, b, o.numeric)
+}
+
+func source_forward(a: view[Source], b: view[Source], numeric: bool) -> bool {
+    if numeric {
+        if a.num != b.num { return a.num < b.num }
+    }
+    return bytes_before(a.line(), b.line())
+}
+
+func merge_sift_down(heap: edit[]usize, n: usize, from: usize, sources: view[]Source, o: Options) {
+    v := heap[from]
+    var root: usize = from
+    half := n / 2usize
+    while root < half {
+        var child: usize = 2usize * root + 1usize
+        if child + 1usize < n && source_before(sources[heap[child + 1usize]], sources[heap[child]], o) {
+            child = child + 1usize
+        }
+        if !source_before(sources[heap[child]], sources[v], o) { break }
+        heap[root] = heap[child]
+        root = child
+    }
+    heap[root] = v
 }
 
 // merge writes the lines of sorted runs to w in order. The heap holds
 // the numbers of the runs, ordered by the line each is at.
 func merge[W: io.Writer](paths: view[]Vec[u8], w: edit[W], o: Options, only: bool) -> Result[(), io.IoErr] {
-    sources := Vec[Source].new()
+    sources := Vec[Source].with_capacity(len(paths))
     for p in paths {
         f := io.open_read(p.as_view())?
-        sources.push(Source { reader: io.BufReader[io.File].new(f), line: Vec[u8].new(), more: false })
+        buf := Vec[u8].new()
+        buf.resize(32768usize, 0u8)
+        sources.push(Source { file: f, buf: buf, pos: 0usize, end: 0usize, line_lo: 0usize, line_hi: 0usize, carry: Vec[u8].new(), in_carry: false, num: 0i64, more: false })
     }
-    heap := Vec[usize].new()
+    var heap: [16]usize = zero()
+    var hlen: usize = 0usize
     for i in 0usize..sources.len() {
-        step(sources.at(i))?
-        if sources.get(i).more { heap_push(heap, i, |a, b| before(sources.get(a).line.as_view(), sources.get(b).line.as_view(), o)) }
-    }
-    last := Vec[u8].new()
-    var wrote: bool = false
-    while true {
-        match heap_pop(heap, |a, b| before(sources.get(a).line.as_view(), sources.get(b).line.as_view(), o)) {
-            Some(i) => {
-                with line := sources.get(i).line.as_view() {
-                    if !only || !wrote || !str.equal(line, last.as_view()) {
-                        io.write_to(w, line)?
-                        io.write_to(w, "\n")?
-                        if only {
-                            last.clear()
-                            last.extend(line)
-                        }
-                        wrote = true
-                    }
-                }
-                step(sources.at(i))?
-                if sources.get(i).more { heap_push(heap, i, |a, b| before(sources.get(a).line.as_view(), sources.get(b).line.as_view(), o)) }
-            }
-            None => { break }
+        step(sources.at(i), o.numeric)?
+        if sources.get(i).more {
+            heap[hlen] = i
+            hlen = hlen + 1usize
         }
     }
+    if hlen > 1usize {
+        with ss := sources.as_view() {
+            var k: usize = hlen / 2usize
+            while k > 0usize {
+                k = k - 1usize
+                merge_sift_down(heap, hlen, k, ss, o)
+            }
+        }
+    }
+    stage := Vec[u8].with_capacity(65536usize)
+    last := Vec[u8].new()
+    var wrote: bool = false
+    while hlen > 0usize {
+        i := heap[0usize]
+        with line := sources.get(i).line() {
+            if !only || !wrote || !str.equal(line, last.as_view()) {
+                if stage.len() > 0usize && stage.len() + len(line) + 1usize > 65536usize {
+                    io.write_to(w, stage.as_view())?
+                    stage.clear()
+                }
+                if len(line) + 1usize > 65536usize {
+                    io.write_to(w, line)?
+                    io.write_to(w, "\n")?
+                } else {
+                    stage.extend(line)
+                    stage.push(10u8)
+                }
+                if only {
+                    last.clear()
+                    last.extend(line)
+                }
+                wrote = true
+            }
+        }
+        step(sources.at(i), o.numeric)?
+        if sources.get(i).more {
+            if hlen > 1usize {
+                with ss := sources.as_view() { merge_sift_down(heap, hlen, 0usize, ss, o) }
+            }
+        } else {
+            hlen = hlen - 1usize
+            if hlen > 0usize {
+                heap[0usize] = heap[hlen]
+                if hlen > 1usize {
+                    with ss := sources.as_view() { merge_sift_down(heap, hlen, 0usize, ss, o) }
+                }
+            }
+        }
+    }
+    if stage.len() > 0usize { io.write_to(w, stage.as_view())? }
     return Ok(())
 }
 
@@ -744,7 +1053,7 @@ func main() -> i32 {
         if out_at > 0usize {
             match io.create(beside.as_view()) {
                 Ok(f) => {
-                    w := io.BufWriter[io.File].new(f)
+                    w := io.BufWriter[io.File].with_capacity(f, 65536usize)
                     match sort_files(all[at:len(all)], w, o, limit) {
                         Ok(r) => {
                             match w.flush() {
@@ -763,7 +1072,7 @@ func main() -> i32 {
                 Err(e) => { failed = Some(e) }
             }
         } else {
-            w := io.BufWriter[io.Stdout].new(io.stdout())
+            w := io.BufWriter[io.Stdout].with_capacity(io.stdout(), 65536usize)
             match sort_files(all[at:len(all)], w, o, limit) {
                 Ok(r) => {
                     match w.flush() {

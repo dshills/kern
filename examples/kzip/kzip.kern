@@ -50,7 +50,7 @@ union Flaw { NotGzip; Truncated; Corrupt; Checksum }
 struct Code { count: [16]u16; symbol: [288]u16; quick: [512]u16 }
 
 struct Tables {
-    crc: [2048]u32
+    crc: [4096]u32
     len_base: [29]u16
     len_extra: [29]u8
     dist_base: [30]u16
@@ -60,17 +60,13 @@ struct Tables {
     fixed_dist: Code
 }
 
-func new_tables() -> Tables {
-    var t: Tables = Tables {
-        crc: zero(),
-        len_base: [3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 13u16, 15u16, 17u16, 19u16, 23u16, 27u16, 31u16, 35u16, 43u16, 51u16, 59u16, 67u16, 83u16, 99u16, 115u16, 131u16, 163u16, 195u16, 227u16, 258u16],
-        len_extra: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8, 5u8, 5u8, 5u8, 5u8, 0u8],
-        dist_base: [1u16, 2u16, 3u16, 4u16, 5u16, 7u16, 9u16, 13u16, 17u16, 25u16, 33u16, 49u16, 65u16, 97u16, 129u16, 193u16, 257u16, 385u16, 513u16, 769u16, 1025u16, 1537u16, 2049u16, 3073u16, 4097u16, 6145u16, 8193u16, 12289u16, 16385u16, 24577u16],
-        dist_extra: [0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 6u8, 7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8, 11u8, 11u8, 12u8, 12u8, 13u8, 13u8],
-        order: [16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8, 10u8, 5u8, 11u8, 4u8, 12u8, 3u8, 13u8, 2u8, 14u8, 1u8, 15u8],
-        fixed_lit: zero(),
-        fixed_dist: zero(),
-    }
+// Initialize in place so the compiler never returns a 20 KiB aggregate.
+func init_tables(t: edit[Tables]) {
+    t.len_base = [3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 13u16, 15u16, 17u16, 19u16, 23u16, 27u16, 31u16, 35u16, 43u16, 51u16, 59u16, 67u16, 83u16, 99u16, 115u16, 131u16, 163u16, 195u16, 227u16, 258u16]
+    t.len_extra = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8, 5u8, 5u8, 5u8, 5u8, 0u8]
+    t.dist_base = [1u16, 2u16, 3u16, 4u16, 5u16, 7u16, 9u16, 13u16, 17u16, 25u16, 33u16, 49u16, 65u16, 97u16, 129u16, 193u16, 257u16, 385u16, 513u16, 769u16, 1025u16, 1537u16, 2049u16, 3073u16, 4097u16, 6145u16, 8193u16, 12289u16, 16385u16, 24577u16]
+    t.dist_extra = [0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 6u8, 7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8, 11u8, 11u8, 12u8, 12u8, 13u8, 13u8]
+    t.order = [16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8, 10u8, 5u8, 11u8, 4u8, 12u8, 3u8, 13u8, 2u8, 14u8, 1u8, 15u8]
     for n in 0usize..256usize {
         var v: u32 = u32(n)
         for k in 0u32..8u32 {
@@ -79,7 +75,7 @@ func new_tables() -> Tables {
         t.crc[n] = v
     }
     // Slice k is the contribution of a byte followed by k zero bytes.
-    for slice in 1usize..8usize {
+    for slice in 1usize..16usize {
         for n in 0usize..256usize {
             prior := t.crc[(slice - 1usize) * 256usize + n]
             t.crc[slice * 256usize + n] = t.crc[usize(prior & 255u32)] ^ (prior >> 8u32)
@@ -96,15 +92,26 @@ func new_tables() -> Tables {
     var five: [30]u8 = zero()
     for i in 0usize..30usize { five[i] = 5u8 }
     b := build(t.fixed_dist, five)
-    return t
 }
 
 // crc_of is the CRC-32 of data.
 budget { allocations 0 }
 func crc_of(t: view[Tables], data: view[]u8) -> u32 {
     var v: u32 = 4294967295u32
-    // Slicing by eight removes seven serial dependencies per word.
+    // Slicing by sixteen removes fifteen serial dependencies per block.
     i := 0usize
+    while i + 16usize <= len(data) {
+        a := v ^ load_le[u32](data, i)
+        b := load_le[u32](data, i + 4usize)
+        c := load_le[u32](data, i + 8usize)
+        d := load_le[u32](data, i + 12usize)
+        w0 := t.crc[3840usize + usize(a & 255u32)] ^ t.crc[3584usize + usize((a >> 8u32) & 255u32)] ^ t.crc[3328usize + usize((a >> 16u32) & 255u32)] ^ t.crc[3072usize + usize(a >> 24u32)]
+        w1 := t.crc[2816usize + usize(b & 255u32)] ^ t.crc[2560usize + usize((b >> 8u32) & 255u32)] ^ t.crc[2304usize + usize((b >> 16u32) & 255u32)] ^ t.crc[2048usize + usize(b >> 24u32)]
+        w2 := t.crc[1792usize + usize(c & 255u32)] ^ t.crc[1536usize + usize((c >> 8u32) & 255u32)] ^ t.crc[1280usize + usize((c >> 16u32) & 255u32)] ^ t.crc[1024usize + usize(c >> 24u32)]
+        w3 := t.crc[768usize + usize(d & 255u32)] ^ t.crc[512usize + usize((d >> 8u32) & 255u32)] ^ t.crc[256usize + usize((d >> 16u32) & 255u32)] ^ t.crc[usize(d >> 24u32)]
+        v = (w0 ^ w1) ^ (w2 ^ w3)
+        i = i + 16usize
+    }
     while i + 8usize <= len(data) {
         a := v ^ load_le[u32](data, i)
         b := load_le[u32](data, i + 4usize)
@@ -205,19 +212,9 @@ impl Bits {
         return Ok(v)
     }
 
-    // Decode a short code in one lookup. At EOF even one bit may suffice.
+    // Canonical fallback for codes longer than 9 bits or at EOF.
     budget { allocations 0 }
-    func decode(edit self, data: view[]u8, c: view[Code]) -> Result[u32, Flaw] {
-        if self.n < 9u32 { self.refill(data) }
-        if self.n >= 9u32 {
-            entry := c.quick[usize(self.acc & 511u64)]
-            if entry != 0u16 {
-                bits := u32(entry & 15u16)
-                self.acc = self.acc >> bits
-                self.n = self.n - bits
-                return Ok(u32(entry >> 4u32))
-            }
-        }
+    func decode_slow(edit self, data: view[]u8, c: view[Code]) -> Result[u32, Flaw] {
         var code: i32 = 0i32
         var first: i32 = 0i32
         var index: i32 = 0i32
@@ -231,6 +228,22 @@ impl Bits {
             code = code * 2i32
         }
         return Err(Corrupt)
+    }
+
+    // Decode a short code in one lookup. At EOF even one bit may suffice.
+    budget { allocations 0 }
+    func decode(edit self, data: view[]u8, c: view[Code]) -> Result[u32, Flaw] {
+        if self.n < 9u32 { self.refill(data) }
+        if self.n >= 9u32 {
+            entry := c.quick[usize(self.acc & 511u64)]
+            if entry != 0u16 {
+                bits := u32(entry & 15u16)
+                self.acc = self.acc >> bits
+                self.n = self.n - bits
+                return Ok(u32(entry >> 4u32))
+            }
+        }
+        return self.decode_slow(data, c)
     }
 
     // skip_to_byte drops the bits left of the byte being read.
@@ -271,16 +284,114 @@ func repeat_bytes(buf: edit[]u8, start: usize, distance: usize, n: usize) {
 // bytes below pos are valid history, and only within the current member.
 func coded(r: edit[Bits], data: view[]u8, t: view[Tables], lit: view[Code], dist: view[Code], restored: edit[Vec[u8]], member: usize, start: usize) -> Result[usize, Flaw] {
     pos := start
+    data_len := len(data)
+    var at: usize = r.at
+    var acc: u64 = r.acc
+    var bn: u32 = r.n
     while true {
-        sym := r.decode(data, lit)?
-        if sym == 256u32 { break }
-        // A single DEFLATE token produces at most 258 bytes.
-        if restored.len() - pos < 258usize {
+        // Leave 258 + 8 bytes of slack so fast matches can write full words.
+        if restored.len() - pos < 266usize {
             need := pos + 32768usize
             if pos == member { need = pos + 512usize }
             if need > restored.capacity() { restored.grow_to(need) }
             restored.resize(need, 0u8)
         }
+        // Fast path: enough input for two 32-bit refills and enough output for a full match + 8-byte word slack.
+        if data_len >= 12usize && at <= data_len - 12usize {
+            in_limit := data_len - 12usize
+            var finished: bool = false
+            var fail: Option[Flaw] = None
+            with buf := restored.as_edit() {
+                out_limit := len(buf) - 266usize
+                while at <= in_limit && pos <= out_limit {
+                    if bn <= 32u32 {
+                        acc = acc | (u64(load_le[u32](data, at)) << bn)
+                        at = wrapping_add(at, 4usize)
+                        bn = wrapping_add(bn, 32u32)
+                    }
+                    entry := lit.quick[usize(acc & 511u64)]
+                    var sym: u32 = 0u32
+                    if entry != 0u16 {
+                        bits := u32(entry & 15u16)
+                        acc = acc >> bits
+                        bn = wrapping_sub(bn, bits)
+                        sym = u32(entry >> 4u32)
+                    } else {
+                        r.at = at; r.acc = acc; r.n = bn
+                        match r.decode_slow(data, lit) {
+                            Ok(s) => { sym = s }
+                            Err(e) => { fail = Some(e); break }
+                        }
+                        at = r.at; acc = r.acc; bn = r.n
+                    }
+                    if sym < 256u32 {
+                        buf[pos] = truncate[u8](sym)
+                        pos = wrapping_add(pos, 1usize)
+                        continue
+                    }
+                    if sym == 256u32 {
+                        finished = true
+                        break
+                    }
+                    li := usize(sym - 257u32)
+                    if li >= 29usize { fail = Some(Corrupt); break }
+                    le := u32(t.len_extra[li])
+                    n := usize(t.len_base[li]) + usize(acc & ((1u64 << le) - 1u64))
+                    acc = acc >> le
+                    bn = wrapping_sub(bn, le)
+                    if bn <= 32u32 {
+                        acc = acc | (u64(load_le[u32](data, at)) << bn)
+                        at = wrapping_add(at, 4usize)
+                        bn = wrapping_add(bn, 32u32)
+                    }
+                    dentry := dist.quick[usize(acc & 511u64)]
+                    var di: usize = 0usize
+                    if dentry != 0u16 {
+                        bits := u32(dentry & 15u16)
+                        acc = acc >> bits
+                        bn = wrapping_sub(bn, bits)
+                        di = usize(dentry >> 4u32)
+                    } else {
+                        r.at = at; r.acc = acc; r.n = bn
+                        match r.decode_slow(data, dist) {
+                            Ok(s) => { di = usize(s) }
+                            Err(e) => { fail = Some(e); break }
+                        }
+                        at = r.at; acc = r.acc; bn = r.n
+                    }
+                    if di >= 30usize { fail = Some(Corrupt); break }
+                    de := u32(t.dist_extra[di])
+                    d := usize(t.dist_base[di]) + usize(acc & ((1u64 << de) - 1u64))
+                    acc = acc >> de
+                    bn = wrapping_sub(bn, de)
+                    if d > pos - member { fail = Some(Corrupt); break }
+                    if d >= 8usize {
+                        var p: usize = pos
+                        end := wrapping_add(pos, n)
+                        while p < end && p + 8usize <= len(buf) {
+                            store_le[u64](buf, p, load_le[u64](buf, p - d))
+                            p = wrapping_add(p, 8usize)
+                        }
+                    } else {
+                        repeat_bytes(buf, pos, d, n)
+                    }
+                    pos = wrapping_add(pos, n)
+                }
+            }
+            r.at = at; r.acc = acc; r.n = bn
+            match fail {
+                Some(e) => { return Err(e) }
+                None => { }
+            }
+            if finished { return Ok(pos) }
+            // A final match can exhaust both input and output slack.
+            // Recheck capacity before decoding the next token in the tail.
+            continue
+        }
+        // Safe tail path near end of input.
+        r.at = at; r.acc = acc; r.n = bn
+        sym := r.decode(data, lit)?
+        if sym == 256u32 { return Ok(pos) }
         if sym < 256u32 {
             with dst := restored.at(pos) { dst = truncate[u8](sym) }
             pos = pos + 1usize
@@ -295,7 +406,9 @@ func coded(r: edit[Bits], data: view[]u8, t: view[Tables], lit: view[Code], dist
             repeat_bytes(restored.as_edit(), pos, d, n)
             pos = pos + n
         }
+        at = r.at; acc = r.acc; bn = r.n
     }
+    r.at = at; r.acc = acc; r.n = bn
     return Ok(pos)
 }
 
@@ -471,81 +584,92 @@ impl Packer {
 // code for the given counts, none longer than limit: the classic
 // construction, and when that gives a code that is too long the counts
 // are flattened and it is made again.
+budget { allocations 0 }
 func lengths_for(counts: view[]u32, limit: u8, lens: edit[]u8) {
     n := len(counts)
-    weights := Vec[u64].new()
-    for c in counts { weights.push(u64(c)) }
+    if n > 286usize { trap() }
+    var weights: [286]u64 = zero()
+    for i in 0usize..n { weights[i] = u64(counts[i]) }
+    var used: [286]usize = zero()
+    var node_w: [572]u64 = zero()
+    var parent: [572]usize = zero()
     while true {
         for i in 0usize..n { lens[i] = 0u8 }
         // the symbols in use, by weight and then by number
-        used := Vec[usize].new()
+        var leaves: usize = 0usize
         for s in 0usize..n {
-            if weights.get(s) > 0u64 { used.push(s) }
+            if weights[s] > 0u64 {
+                used[leaves] = s
+                leaves = leaves + 1usize
+            }
         }
-        if used.len() == 0usize { return }
-        if used.len() == 1usize {
-            lens[used.get(0usize)] = 1u8
+        if leaves == 0usize { return }
+        if leaves == 1usize {
+            lens[used[0usize]] = 1u8
             return
         }
-        with u := used.as_edit() {
-            var i: usize = 1usize
-            while i < len(u) {
-                var j: usize = i
-                while j > 0usize && (weights.get(u[j]) < weights.get(u[j - 1usize])) {
-                    swap_at(u, j, j - 1usize)
-                    j = j - 1usize
-                }
-                i = i + 1usize
+        var i: usize = 1usize
+        while i < leaves {
+            u_val := used[i]
+            u_w := weights[u_val]
+            var j: usize = i
+            while j > 0usize && u_w < weights[used[j - 1usize]] {
+                used[j] = used[j - 1usize]
+                j = j - 1usize
             }
+            used[j] = u_val
+            i = i + 1usize
         }
         // nodes: the leaves in order, then each pair's parent; the two
         // lightest are always at the front of the leaves or of the
         // parents, which come out in order of weight
-        leaves := used.len()
-        node_w := Vec[u64].new()
-        parent := Vec[usize].new()
         for k in 0usize..leaves {
-            node_w.push(weights.get(used.get(k)))
-            parent.push(0usize)
+            node_w[k] = weights[used[k]]
+            parent[k] = 0usize
         }
+        var total_nodes: usize = leaves
+        target_nodes := 2usize * leaves - 1usize
         var leaf: usize = 0usize
         var inner: usize = leaves
-        while node_w.len() < 2usize * leaves - 1usize {
-            var pick: [2]usize = zero()
-            for k in 0usize..2usize {
-                if leaf < leaves && (inner >= node_w.len() || node_w.get(leaf) <= node_w.get(inner)) {
-                    pick[k] = leaf
-                    leaf = leaf + 1usize
-                } else {
-                    pick[k] = inner
-                    inner = inner + 1usize
-                }
+        while total_nodes < target_nodes {
+            var p0: usize = 0usize
+            if leaf < leaves && (inner >= total_nodes || node_w[leaf] <= node_w[inner]) {
+                p0 = leaf
+                leaf = leaf + 1usize
+            } else {
+                p0 = inner
+                inner = inner + 1usize
             }
-            at := node_w.len()
-            node_w.push(node_w.get(pick[0usize]) + node_w.get(pick[1usize]))
-            parent.push(0usize)
-            with p := parent.as_edit() {
-                p[pick[0usize]] = at
-                p[pick[1usize]] = at
+            var p1: usize = 0usize
+            if leaf < leaves && (inner >= total_nodes || node_w[leaf] <= node_w[inner]) {
+                p1 = leaf
+                leaf = leaf + 1usize
+            } else {
+                p1 = inner
+                inner = inner + 1usize
             }
+            at := total_nodes
+            node_w[at] = node_w[p0] + node_w[p1]
+            parent[at] = 0usize
+            parent[p0] = at
+            parent[p1] = at
+            total_nodes = total_nodes + 1usize
         }
-        root := node_w.len() - 1usize
+        root := total_nodes - 1usize
         var longest: u8 = 0u8
         for k in 0usize..leaves {
             var depth: u8 = 0u8
             var at: usize = k
             while at != root {
-                at = parent.get(at)
+                at = parent[at]
                 depth = depth + 1u8
             }
-            lens[used.get(k)] = depth
+            lens[used[k]] = depth
             if depth > longest { longest = depth }
         }
         if longest <= limit { return }
-        with w := weights.as_edit() {
-            for s in 0usize..n {
-                if w[s] > 0u64 { w[s] = (w[s] + 1u64) / 2u64 }
-            }
+        for s in 0usize..n {
+            if weights[s] > 0u64 { weights[s] = (weights[s] + 1u64) / 2u64 }
         }
     }
 }
@@ -577,6 +701,11 @@ func codes_for(lens: view[]u8, codes: edit[]u16) {
 // to 22, the distance less 1 in bits 0 to 14.
 const repeat_bit: u32 = 2147483648u32
 
+func hash3_word(w: u32) -> usize {
+    v := wrapping_mul(w & 255u32, 2654435761u32) ^ wrapping_mul((w >> 8u32) & 255u32, 40503u32) ^ wrapping_mul((w >> 16u32) & 255u32, 2246822519u32)
+    return usize((v >> 12u32) & 32767u32)
+}
+
 func hash3(data: view[]u8, i: usize) -> usize {
     // the products are meant to lose their high bits: an ordinary `*`
     // would trap on them
@@ -597,54 +726,45 @@ func same_run(data: view[]u8, a: usize, b: usize, most: usize) -> usize {
     return n
 }
 
-// Finder remembers where each three bytes were last seen (the place
-// plus one, 0 for never) and, for each place, the place before it with
-// the same three bytes.
-struct Finder { head: Vec[u32]; prev: Vec[u32] }
-
-impl Finder {
-    func note(edit self, data: view[]u8, i: usize) {
-        if i + 3usize > len(data) { return }
-        h := hash3(data, i)
-        before := self.head.get(h)
-        with p := self.prev.at(i % 32768usize) { p = before }
-        with slot := self.head.at(h) { slot = u32(i) + 1u32 }
-    }
-
-    // longest is the longest repeat of what begins at i, as a token, or
-    // 0 when there is none of three bytes or more.
-    budget { allocations 0 }
-    func longest(view self, data: view[]u8, i: usize) -> u32 {
-        if i + 3usize > len(data) { return 0u32 }
-        var most: usize = len(data) - i
-        if most > 258usize { most = 258usize }
-        var best: usize = 0usize
-        var best_dist: usize = 0usize
-        var cand: u32 = self.head.get(hash3(data, i))
-        var tries: u32 = 0u32
-        while cand != 0u32 && tries < 24u32 {
-            p := usize(cand - 1u32)
-            if i - p > 32768usize { break }
-            // A mismatch just past the best length cannot improve it.
-            // Keep the earlier (nearer) candidate when lengths tie.
-            if data[p + best] == data[i + best] {
-                n := same_run(data, p, i, most)
-                if n > best {
-                    best = n
-                    best_dist = i - p
-                    if n == most { break }
-                }
+// longest_match searches the hash chain starting at first_cand for the
+// longest repeat of what begins at i (at least 3 bytes), keeping the
+// nearer candidate on ties.
+budget { allocations 0 }
+func longest_match(prev: view[]u32, data: view[]u8, i: usize, first_cand: u32, w24: u32, has_word: bool) -> u32 {
+    if len(prev) < 32768usize { return 0u32 }
+    var min_p: usize = 0usize
+    if i > 32768usize { min_p = i - 32768usize }
+    var cand: u32 = first_cand
+    p0 := usize(cand - 1u32)
+    if p0 < min_p { return 0u32 }
+    var most: usize = len(data) - i
+    if most > 258usize { most = 258usize }
+    var best: usize = 2usize
+    var best_dist: usize = 0usize
+    var end_byte: u8 = data[i + 2usize]
+    var tries: u32 = 0u32
+    while true {
+        p := usize(cand - 1u32)
+        if p < min_p { break }
+        // A mismatch just past the best length cannot improve it.
+        // Keep the earlier (nearer) candidate when lengths tie.
+        if data[p + best] == end_byte && (!has_word || (load_le[u32](data, p) & 16777215u32) == w24) {
+            n := same_run(data, p, i, most)
+            if n > best {
+                best = n
+                best_dist = i - p
+                if n == most { break }
+                end_byte = data[i + best]
             }
-            cand = self.prev.get(p % 32768usize)
-            tries = tries + 1u32
         }
-        if best < 3usize { return 0u32 }
-        return repeat_bit | (u32(best - 3usize) * 32768u32) | u32(best_dist - 1usize)
+        tries = wrapping_add(tries, 1u32)
+        if tries >= 24u32 { break }
+        cand = prev[p & 32767usize]
+        if cand == 0u32 { break }
     }
+    if best < 3usize { return 0u32 }
+    return repeat_bit | (u32(best - 3usize) * 32768u32) | u32(best_dist - 1usize)
 }
-
-// Block is one block's tokens and the bytes of the input they stand for.
-struct Block { tok_from: usize; tok_to: usize; in_from: usize; in_to: usize }
 
 // Shape counts what a compression wrote.
 struct Shape { stored: u64; coded: u64 }
@@ -669,13 +789,12 @@ func dist_symbol(d: usize) -> usize {
 
 // write_block writes one block: with codes made for it, or stored when
 // that is no larger.
-func write_block(w: edit[Packer], data: view[]u8, toks: view[]u32, b: Block, last: bool, t: view[Tables], shape: edit[Shape]) {
+func write_block(w: edit[Packer], data: view[]u8, toks: view[]u32, in_from: usize, in_to: usize, last: bool, t: view[Tables], shape: edit[Shape]) {
     var lit_n: [286]u32 = zero()
     var dist_n: [30]u32 = zero()
     var extra: u64 = 0u64
     lit_n[256usize] = 1u32
-    for k in b.tok_from..b.tok_to {
-        tok := toks[k]
+    for tok in toks {
         if (tok & repeat_bit) == 0u32 {
             lit_n[usize(tok)] = lit_n[usize(tok)] + 1u32
         } else {
@@ -707,7 +826,7 @@ func write_block(w: edit[Packer], data: view[]u8, toks: view[]u32, b: Block, las
     for i in 0usize..19usize { bits = bits + u64(meta_n[i]) * u64(meta_len[i]) }
     for i in 0usize..286usize { bits = bits + u64(lit_n[i]) * u64(lit_len[i]) }
     for i in 0usize..30usize { bits = bits + u64(dist_n[i]) * u64(dist_len[i]) }
-    raw := b.in_to - b.in_from
+    raw := in_to - in_from
     var final: u32 = 0u32
     if last { final = 1u32 }
     if (bits + 7u64) / 8u64 >= u64(raw) + 5u64 {
@@ -717,7 +836,7 @@ func write_block(w: edit[Packer], data: view[]u8, toks: view[]u32, b: Block, las
         w.finish_byte()
         w.put(u32(raw), 16u32)
         w.put(u32(raw) ^ 65535u32, 16u32)
-        w.bytes.extend(data[b.in_from:b.in_to])
+        w.bytes.extend(data[in_from:in_to])
         shape.stored = shape.stored + 1u64
         return
     }
@@ -727,67 +846,241 @@ func write_block(w: edit[Packer], data: view[]u8, toks: view[]u32, b: Block, las
     codes_for(lit_len, lit_code)
     codes_for(dist_len, dist_code)
     codes_for(meta_len, meta_code)
-    w.put(final, 1u32)
-    w.put(2u32, 2u32)
-    w.put(u32(nlit - 257usize), 5u32)
-    w.put(u32(ndist - 1usize), 5u32)
-    w.put(u32(ncode - 4usize), 4u32)
-    for i in 0usize..ncode { w.put(u32(meta_len[usize(t.order[i])]), 3u32) }
-    for i in 0usize..nlit { w.put_code(meta_code[usize(lit_len[i])], meta_len[usize(lit_len[i])]) }
-    for i in 0usize..ndist { w.put_code(meta_code[usize(dist_len[i])], meta_len[usize(dist_len[i])]) }
-    for k in b.tok_from..b.tok_to {
-        tok := toks[k]
-        if (tok & repeat_bit) == 0u32 {
-            w.put_code(lit_code[usize(tok)], lit_len[usize(tok)])
-        } else {
-            n := usize((tok >> 15u32) & 255u32) + 3usize
-            d := usize(tok & 32767u32) + 1usize
-            ls := len_symbol(n)
-            ds := dist_symbol(d)
-            w.put_code(lit_code[257usize + ls], lit_len[257usize + ls])
-            w.put(u32(n - usize(t.len_base[ls])), u32(t.len_extra[ls]))
-            w.put_code(dist_code[ds], dist_len[ds])
-            w.put(u32(d - usize(t.dist_base[ds])), u32(t.dist_extra[ds]))
+
+    // Pre-size output buffer for this block and pack bits in local registers,
+    // flushing 32 bits at a time.
+    start_pos := w.bytes.len()
+    need := start_pos + usize((bits + u64(w.n) + 7u64) / 8u64) + 8usize
+    if need > w.bytes.capacity() { w.bytes.grow_to(need) }
+    w.bytes.resize(need, 0u8)
+    var acc: u64 = w.acc
+    var bn: u32 = w.n
+    var opos: usize = start_pos
+    with buf := w.bytes.as_edit() {
+        hdr := u64(final) | (2u64 << 1u32) | (u64(nlit - 257usize) << 3u32) | (u64(ndist - 1usize) << 8u32) | (u64(ncode - 4usize) << 13u32)
+        acc = acc | wrapping_shl(hdr, bn)
+        bn = bn + 17u32
+        if bn >= 32u32 {
+            store_le[u32](buf, opos, truncate[u32](acc))
+            opos = opos + 4usize
+            acc = acc >> 32u32
+            bn = bn - 32u32
+        }
+        for i in 0usize..ncode {
+            acc = acc | wrapping_shl(u64(meta_len[usize(t.order[i])]), bn)
+            bn = bn + 3u32
+            if bn >= 32u32 {
+                store_le[u32](buf, opos, truncate[u32](acc))
+                opos = opos + 4usize
+                acc = acc >> 32u32
+                bn = bn - 32u32
+            }
+        }
+        for i in 0usize..nlit {
+            ml := usize(lit_len[i])
+            acc = acc | wrapping_shl(u64(meta_code[ml]), bn)
+            bn = bn + u32(meta_len[ml])
+            if bn >= 32u32 {
+                store_le[u32](buf, opos, truncate[u32](acc))
+                opos = opos + 4usize
+                acc = acc >> 32u32
+                bn = bn - 32u32
+            }
+        }
+        for i in 0usize..ndist {
+            ml := usize(dist_len[i])
+            acc = acc | wrapping_shl(u64(meta_code[ml]), bn)
+            bn = bn + u32(meta_len[ml])
+            if bn >= 32u32 {
+                store_le[u32](buf, opos, truncate[u32](acc))
+                opos = opos + 4usize
+                acc = acc >> 32u32
+                bn = bn - 32u32
+            }
+        }
+        for tok in toks {
+            if (tok & repeat_bit) == 0u32 {
+                idx := usize(tok)
+                acc = acc | wrapping_shl(u64(lit_code[idx]), bn)
+                bn = wrapping_add(bn, u32(lit_len[idx]))
+                if bn >= 32u32 {
+                    store_le[u32](buf, opos, truncate[u32](acc))
+                    opos = wrapping_add(opos, 4usize)
+                    acc = acc >> 32u32
+                    bn = wrapping_sub(bn, 32u32)
+                }
+            } else {
+                n := usize((tok >> 15u32) & 255u32) + 3usize
+                d := usize(tok & 32767u32) + 1usize
+                ls := len_symbol(n)
+                ds := dist_symbol(d)
+                acc = acc | wrapping_shl(u64(lit_code[257usize + ls]), bn)
+                bn = wrapping_add(bn, u32(lit_len[257usize + ls]))
+                acc = acc | wrapping_shl(u64(n - usize(t.len_base[ls])), bn)
+                bn = wrapping_add(bn, u32(t.len_extra[ls]))
+                if bn >= 32u32 {
+                    store_le[u32](buf, opos, truncate[u32](acc))
+                    opos = wrapping_add(opos, 4usize)
+                    acc = acc >> 32u32
+                    bn = wrapping_sub(bn, 32u32)
+                }
+                acc = acc | wrapping_shl(u64(dist_code[ds]), bn)
+                bn = wrapping_add(bn, u32(dist_len[ds]))
+                acc = acc | wrapping_shl(u64(d - usize(t.dist_base[ds])), bn)
+                bn = wrapping_add(bn, u32(t.dist_extra[ds]))
+                if bn >= 32u32 {
+                    store_le[u32](buf, opos, truncate[u32](acc))
+                    opos = wrapping_add(opos, 4usize)
+                    acc = acc >> 32u32
+                    bn = wrapping_sub(bn, 32u32)
+                }
+            }
+        }
+        acc = acc | wrapping_shl(u64(lit_code[256usize]), bn)
+        bn = wrapping_add(bn, u32(lit_len[256usize]))
+        while bn >= 8u32 {
+            buf[opos] = truncate[u8](acc)
+            opos = opos + 1usize
+            acc = acc >> 8u32
+            bn = bn - 8u32
         }
     }
-    w.put_code(lit_code[256usize], lit_len[256usize])
+    w.bytes.resize(opos, 0u8)
+    w.acc = acc
+    w.n = bn
     shape.coded = shape.coded + 1u64
 }
 
 // deflate writes data as a DEFLATE stream.
 func deflate(data: view[]u8, t: view[Tables], w: edit[Packer], shape: edit[Shape]) {
-    var f: Finder = Finder { head: Vec[u32].new(), prev: Vec[u32].new() }
-    f.head.resize(32768usize, 0u32)
-    f.prev.resize(32768usize, 0u32)
-    toks := Vec[u32].new()
-    blocks := Vec[Block].new()
-    var from_tok: usize = 0usize
+    head_vec := Vec[u32].new()
+    prev_vec := Vec[u32].new()
+    head_vec.resize(32768usize, 0u32)
+    prev_vec.resize(32768usize, 0u32)
+    toks_vec := Vec[u32].new()
+    toks_vec.resize(32768usize, 0u32)
+    data_len := len(data)
     var from_in: usize = 0usize
+    var ntoks: usize = 0usize
     var i: usize = 0usize
-    while i < len(data) {
-        found := f.longest(data, i)
-        f.note(data, i)
-        if found == 0u32 {
-            toks.push(u32(data[i]))
-            i = i + 1usize
-        } else {
-            toks.push(found)
-            n := usize((found >> 15u32) & 255u32) + 3usize
-            for k in 1usize..n { f.note(data, i + k) }
-            i = i + n
+    with head := head_vec.as_edit() {
+        with prev := prev_vec.as_edit() {
+            with tok_buf := toks_vec.as_edit() {
+                if len(head) >= 32768usize && len(prev) >= 32768usize && len(tok_buf) >= 32768usize {
+                    // Fast main loop while at least 4 bytes remain for word loads.
+                    if data_len >= 4usize {
+                        fast_end := data_len - 4usize
+                        while i <= fast_end {
+                            word := load_le[u32](data, i)
+                            h := hash3_word(word)
+                            first_cand := head[h]
+                            var found: u32 = 0u32
+                            if first_cand != 0u32 {
+                                var min_p: usize = 0usize
+                                if i > 32768usize { min_p = i - 32768usize }
+                                if usize(first_cand - 1u32) >= min_p {
+                                    // Inline match search for the common 4-byte-ahead path.
+                                    var most: usize = data_len - i
+                                    if most > 258usize { most = 258usize }
+                                    w24 := word & 16777215u32
+                                    var best: usize = 2usize
+                                    var best_dist: usize = 0usize
+                                    var end_byte: u8 = truncate[u8](word >> 16u32)
+                                    var cand: u32 = first_cand
+                                    var tries: u32 = 0u32
+                                    while true {
+                                        p := usize(cand - 1u32)
+                                        if p < min_p { break }
+                                        if data[p + best] == end_byte && (load_le[u32](data, p) & 16777215u32) == w24 {
+                                            n := same_run(data, p, i, most)
+                                            if n > best {
+                                                best = n
+                                                best_dist = i - p
+                                                if n == most { break }
+                                                end_byte = data[i + best]
+                                            }
+                                        }
+                                        tries = wrapping_add(tries, 1u32)
+                                        if tries >= 24u32 { break }
+                                        cand = prev[p & 32767usize]
+                                        if cand == 0u32 { break }
+                                    }
+                                    if best >= 3usize {
+                                        found = repeat_bit | (u32(best - 3usize) * 32768u32) | u32(best_dist - 1usize)
+                                    }
+                                }
+                            }
+                            prev[i & 32767usize] = first_cand
+                            head[h] = u32(i) + 1u32
+                            if found == 0u32 {
+                                tok_buf[ntoks] = word & 255u32
+                                ntoks = wrapping_add(ntoks, 1usize)
+                                i = wrapping_add(i, 1usize)
+                            } else {
+                                tok_buf[ntoks] = found
+                                ntoks = wrapping_add(ntoks, 1usize)
+                                n := usize((found >> 15u32) & 255u32) + 3usize
+                                next_i := wrapping_add(i, n)
+                                var pos: usize = wrapping_add(i, 1usize)
+                                var word_end: usize = next_i
+                                if word_end > fast_end + 1usize { word_end = fast_end + 1usize }
+                                while pos < word_end {
+                                    hn := hash3_word(load_le[u32](data, pos))
+                                    prev[pos & 32767usize] = head[hn]
+                                    head[hn] = u32(pos) + 1u32
+                                    pos = wrapping_add(pos, 1usize)
+                                }
+                                while pos < next_i {
+                                    if pos + 3usize <= data_len {
+                                        hn := hash3(data, pos)
+                                        prev[pos & 32767usize] = head[hn]
+                                        head[hn] = u32(pos) + 1u32
+                                    }
+                                    pos = wrapping_add(pos, 1usize)
+                                }
+                                i = next_i
+                            }
+                            if i - from_in >= 32768usize {
+                                write_block(w, data, tok_buf[0usize:ntoks], from_in, i, i >= data_len, t, shape)
+                                ntoks = 0usize
+                                from_in = i
+                            }
+                        }
+                    }
+                    // Tail: at most 3 bytes remaining.
+                    while i < data_len {
+                        var found: u32 = 0u32
+                        if i + 3usize <= data_len {
+                            h := hash3(data, i)
+                            first_cand := head[h]
+                            if first_cand != 0u32 {
+                                found = longest_match(prev, data, i, first_cand, 0u32, false)
+                            }
+                            prev[i & 32767usize] = first_cand
+                            head[h] = u32(i) + 1u32
+                        }
+                        if found == 0u32 {
+                            tok_buf[ntoks] = u32(data[i])
+                            ntoks = wrapping_add(ntoks, 1usize)
+                            i = wrapping_add(i, 1usize)
+                        } else {
+                            tok_buf[ntoks] = found
+                            ntoks = wrapping_add(ntoks, 1usize)
+                            n := usize((found >> 15u32) & 255u32) + 3usize
+                            i = wrapping_add(i, n)
+                        }
+                        if i - from_in >= 32768usize {
+                            write_block(w, data, tok_buf[0usize:ntoks], from_in, i, i >= data_len, t, shape)
+                            ntoks = 0usize
+                            from_in = i
+                        }
+                    }
+                    if from_in < data_len || data_len == 0usize {
+                        write_block(w, data, tok_buf[0usize:ntoks], from_in, data_len, true, t, shape)
+                    }
+                }
+            }
         }
-        if i - from_in >= 32768usize {
-            blocks.push(Block { tok_from: from_tok, tok_to: toks.len(), in_from: from_in, in_to: i })
-            from_tok = toks.len()
-            from_in = i
-        }
-    }
-    if from_in < len(data) || blocks.len() == 0usize {
-        blocks.push(Block { tok_from: from_tok, tok_to: toks.len(), in_from: from_in, in_to: len(data) })
-    }
-    for k in 0usize..blocks.len() {
-        b := blocks.get(k)
-        write_block(w, data, toks.as_view(), b, k + 1usize == blocks.len(), t, shape)
     }
     w.finish_byte()
 }
@@ -855,7 +1148,8 @@ const theirs: view[]u8 = "\x1f\x8b\x08\0\0\0\0\0\x02\x03\xcbH\xcd\xc9\xc9\xd7Q\x
 const verse: view[]u8 = "A value has one owner, and the owner is a name.\nA name goes out of scope, and the value is destroyed.\nA value may be moved, and the name it left is dead.\nA value may be viewed by any number at once,\nor edited by one, and never both.\nAn access does not escape the call it was made for.\n"
 
 func demo() -> i32 {
-    t := new_tables()
+    var t: Tables = zero()
+    init_tables(t)
     say("-- compressed and restored")
     round("nothing", "", t)
     round("one byte", "a", t)
@@ -958,7 +1252,8 @@ func main() -> i32 {
     if args.len() == 2usize && str.equal(args.get(1usize).as_view(), "-c") {
         match io.read_stdin() {
             Ok(input) => {
-                t := new_tables()
+                var t: Tables = zero()
+                init_tables(t)
                 var shape: Shape = Shape { stored: 0u64, coded: 0u64 }
                 packed := gzip(input.as_view(), t, shape)
                 match io.write_stdout(packed.as_view()) {
@@ -969,7 +1264,8 @@ func main() -> i32 {
             Err(e) => { return fail("cannot read standard input", "") }
         }
     }
-    t := new_tables()
+    var t: Tables = zero()
+    init_tables(t)
     restore := str.equal(args.get(1usize).as_view(), "-d")
     test := str.equal(args.get(1usize).as_view(), "-t")
     if (restore || test) && args.len() == 2usize {

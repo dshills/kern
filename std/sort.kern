@@ -1,32 +1,336 @@
 module sort
 
-func sift[T: Copy](xs: edit[]T, from: usize, n: usize, less: func(T, T) -> bool) {
+const insert_limit: usize = 24usize
+const ninther_limit: usize = 128usize
+const partial_moves: usize = 8usize
+const block_size: usize = 32usize
+const block_mask: usize = 31usize
+
+func sift[T: Copy](xs: edit[]T, base: usize, from: usize, n: usize, less: func(T, T) -> bool) {
+    v := xs[base + from]
     var root: usize = from
-    while root < n / 2usize {
+    half := n / 2usize
+    while root < half {
         var child: usize = 2usize * root + 1usize
-        if child + 1usize < n && less(xs[child], xs[child + 1usize]) {
+        if child + 1usize < n && less(xs[base + child], xs[base + child + 1usize]) {
             child = child + 1usize
         }
-        if !less(xs[root], xs[child]) { return }
-        swap_at(xs, root, child)
+        if !less(v, xs[base + child]) { break }
+        xs[base + root] = xs[base + child]
         root = child
     }
+    xs[base + root] = v
 }
 
-// Sort in place using a strict weak ordering. Unstable, O(n log n)
-// worst-case time and O(1) auxiliary storage.
-func by[T: Copy](xs: edit[]T, less: func(T, T) -> bool) {
-    n := len(xs)
+func heapsort[T: Copy](xs: edit[]T, lo: usize, hi: usize, less: func(T, T) -> bool) {
+    n := hi - lo
     if n < 2usize { return }
     var i: usize = n / 2usize
     while i > 0usize {
         i = i - 1usize
-        sift[T](xs, i, n, less)
+        sift[T](xs, lo, i, n, less)
     }
     var end: usize = n
     while end > 1usize {
         end = end - 1usize
-        swap_at(xs, 0usize, end)
-        sift[T](xs, 0usize, end, less)
+        swap_at(xs, lo, lo + end)
+        sift[T](xs, lo, 0usize, end, less)
+    }
+}
+
+func insertion_sort[T: Copy](xs: edit[]T, lo: usize, hi: usize, less: func(T, T) -> bool) {
+    if hi - lo < 2usize { return }
+    var i: usize = lo + 1usize
+    while i < hi {
+        v := xs[i]
+        if less(v, xs[i - 1usize]) {
+            var j: usize = i
+            while j > lo && less(v, xs[j - 1usize]) {
+                xs[j] = xs[j - 1usize]
+                j = j - 1usize
+            }
+            xs[j] = v
+        }
+        i = i + 1usize
+    }
+}
+
+// Try insertion sort with a small move budget; returns true if [lo..hi) is now sorted.
+func partial_insertion_sort[T: Copy](xs: edit[]T, lo: usize, hi: usize, less: func(T, T) -> bool) -> bool {
+    if hi - lo < 2usize { return true }
+    var moves: usize = 0usize
+    var i: usize = lo + 1usize
+    while i < hi {
+        v := xs[i]
+        if less(v, xs[i - 1usize]) {
+            if moves >= partial_moves { return false }
+            var j: usize = i
+            while j > lo && less(v, xs[j - 1usize]) {
+                xs[j] = xs[j - 1usize]
+                j = j - 1usize
+            }
+            xs[j] = v
+            moves = moves + (i - j)
+        }
+        i = i + 1usize
+    }
+    return true
+}
+
+func sort3[T: Copy](xs: edit[]T, a: usize, b: usize, c: usize, less: func(T, T) -> bool) {
+    if less(xs[b], xs[a]) { swap_at(xs, a, b) }
+    if less(xs[c], xs[b]) {
+        swap_at(xs, b, c)
+        if less(xs[b], xs[a]) { swap_at(xs, a, b) }
+    }
+}
+
+func floor_log2(n: usize) -> u8 {
+    var k: u8 = 0u8
+    var x: usize = n
+    while x > 1usize {
+        x = x >> 1u32
+        k = k + 1u8
+    }
+    return k
+}
+
+// Sort in place using a strict weak ordering. Unstable, O(n log n)
+// worst-case time and O(1) auxiliary storage (iterative pattern-defeating
+// quicksort with heapsort fallback).
+func by[T: Copy](xs: edit[]T, less: func(T, T) -> bool) {
+    total := len(xs)
+    if total < 2usize { return }
+    if total <= insert_limit {
+        insertion_sort[T](xs, 0usize, total, less)
+        return
+    }
+
+    var s_lo: [64]usize = zero()
+    var s_hi: [64]usize = zero()
+    var s_bad: [64]u8 = zero()
+    var s_pred: [64]u8 = zero()
+    var sp: usize = 0usize
+    var off_l: [32]u8 = zero()
+    var off_r: [32]u8 = zero()
+
+    var lo: usize = 0usize
+    var hi: usize = total
+    var bad: u8 = floor_log2(total)
+    var has_pred: bool = false
+    var was_balanced: bool = true
+
+    while true {
+        n := hi - lo
+        if n <= insert_limit {
+            insertion_sort[T](xs, lo, hi, less)
+            if sp == 0usize { return }
+            sp = sp - 1usize
+            lo = s_lo[sp]
+            hi = s_hi[sp]
+            bad = s_bad[sp]
+            has_pred = s_pred[sp] != 0u8
+            was_balanced = true
+            continue
+        }
+
+        // Choose pivot (median-of-3, or Tukey ninther for larger slices) and place at xs[lo].
+        mid := lo + n / 2usize
+        if n > ninther_limit {
+            sort3[T](xs, lo, lo + 1usize, lo + 2usize, less)
+            sort3[T](xs, mid - 1usize, mid, mid + 1usize, less)
+            sort3[T](xs, hi - 3usize, hi - 2usize, hi - 1usize, less)
+            sort3[T](xs, lo + 1usize, mid, hi - 2usize, less)
+        } else {
+            sort3[T](xs, lo, mid, hi - 1usize, less)
+        }
+        swap_at(xs, lo, mid)
+        pivot := xs[lo]
+
+        // If pivot equals the predecessor element at xs[lo - 1], group all equal
+        // elements to the left and sort only the strictly greater suffix.
+        if has_pred && !less(xs[lo - 1usize], pivot) {
+            var i: usize = lo + 1usize
+            var j: usize = hi
+            while true {
+                while i < j && !less(pivot, xs[i]) { i = i + 1usize }
+                while j > i && less(pivot, xs[j - 1usize]) { j = j - 1usize }
+                if i >= j { break }
+                j = j - 1usize
+                swap_at(xs, i, j)
+                i = i + 1usize
+            }
+            lo = i
+            has_pred = true
+            was_balanced = true
+            continue
+        }
+
+        // Partition [lo..hi) into [< pivot | pivot | >= pivot].
+        var i: usize = lo + 1usize
+        var j: usize = hi
+        while i < j && less(xs[i], pivot) { i = i + 1usize }
+        while j > i && !less(xs[j - 1usize], pivot) { j = j - 1usize }
+        already_partitioned := i >= j
+        if !already_partitioned {
+            j = j - 1usize
+            swap_at(xs, i, j)
+            i = i + 1usize
+
+            // Branchless block partitioning (BlockQuicksort) while >= 2 blocks remain.
+            var num_l: usize = 0usize
+            var num_r: usize = 0usize
+            var start_l: usize = 0usize
+            var start_r: usize = 0usize
+            while j - i >= 2usize * block_size {
+                if num_l == 0usize {
+                    start_l = 0usize
+                    with blk := xs[i : i + block_size] {
+                        var k: usize = 0usize
+                        while k < block_size {
+                            off_l[num_l & block_mask] = truncate[u8](k)
+                            if !less(blk[k], pivot) { num_l = wrapping_add(num_l, 1usize) }
+                            k = wrapping_add(k, 1usize)
+                        }
+                    }
+                }
+                if num_r == 0usize {
+                    start_r = 0usize
+                    with blk := xs[j - block_size : j] {
+                        var k: usize = 0usize
+                        while k < block_size {
+                            off_r[num_r & block_mask] = truncate[u8](wrapping_add(k, 1usize))
+                            if less(blk[block_mask - k], pivot) { num_r = wrapping_add(num_r, 1usize) }
+                            k = wrapping_add(k, 1usize)
+                        }
+                    }
+                }
+                var num: usize = num_l
+                if num_r < num { num = num_r }
+                if num > 0usize {
+                    var l0: usize = wrapping_add(i, usize(off_l[start_l & block_mask]))
+                    var r0: usize = wrapping_sub(j, usize(off_r[start_r & block_mask]))
+                    tmp := xs[l0]
+                    xs[l0] = xs[r0]
+                    var m: usize = 1usize
+                    while m < num {
+                        l0 = wrapping_add(i, usize(off_l[wrapping_add(start_l, m) & block_mask]))
+                        xs[r0] = xs[l0]
+                        r0 = wrapping_sub(j, usize(off_r[wrapping_add(start_r, m) & block_mask]))
+                        xs[l0] = xs[r0]
+                        m = wrapping_add(m, 1usize)
+                    }
+                    xs[r0] = tmp
+                    num_l = wrapping_sub(num_l, num)
+                    num_r = wrapping_sub(num_r, num)
+                    start_l = wrapping_add(start_l, num)
+                    start_r = wrapping_add(start_r, num)
+                }
+                if num_l == 0usize { i = wrapping_add(i, block_size) }
+                if num_r == 0usize { j = wrapping_sub(j, block_size) }
+            }
+
+            // Finish remaining < 2 * block_size elements with scalar Hoare scan.
+            while true {
+                while i < j && less(xs[i], pivot) { i = i + 1usize }
+                while j > i && !less(xs[j - 1usize], pivot) { j = j - 1usize }
+                if i >= j { break }
+                j = j - 1usize
+                swap_at(xs, i, j)
+                i = i + 1usize
+            }
+        }
+        pivot_pos := i - 1usize
+        xs[lo] = xs[pivot_pos]
+        xs[pivot_pos] = pivot
+
+        left_len := pivot_pos - lo
+        right_lo := pivot_pos + 1usize
+        right_len := hi - right_lo
+        highly_unbalanced := left_len < n / 8usize || right_len < n / 8usize
+
+        if highly_unbalanced {
+            if bad == 0u8 {
+                heapsort[T](xs, lo, hi, less)
+                if sp == 0usize { return }
+                sp = sp - 1usize
+                lo = s_lo[sp]
+                hi = s_hi[sp]
+                bad = s_bad[sp]
+                has_pred = s_pred[sp] != 0u8
+                was_balanced = true
+                continue
+            }
+            bad = bad - 1u8
+            if left_len >= insert_limit {
+                q := left_len / 4usize
+                swap_at(xs, lo, lo + q)
+                swap_at(xs, pivot_pos - 1usize, pivot_pos - q)
+                if left_len > ninther_limit {
+                    swap_at(xs, lo + 1usize, lo + q + 1usize)
+                    swap_at(xs, lo + 2usize, lo + q + 2usize)
+                    swap_at(xs, pivot_pos - 2usize, pivot_pos - q - 1usize)
+                    swap_at(xs, pivot_pos - 3usize, pivot_pos - q - 2usize)
+                }
+            }
+            if right_len >= insert_limit {
+                q := right_len / 4usize
+                swap_at(xs, right_lo, right_lo + q)
+                swap_at(xs, hi - 1usize, hi - q)
+                if right_len > ninther_limit {
+                    swap_at(xs, right_lo + 1usize, right_lo + q + 1usize)
+                    swap_at(xs, right_lo + 2usize, right_lo + q + 2usize)
+                    swap_at(xs, hi - 2usize, hi - q - 1usize)
+                    swap_at(xs, hi - 3usize, hi - q - 2usize)
+                }
+            }
+        } else if was_balanced && already_partitioned {
+            left_done := partial_insertion_sort[T](xs, lo, pivot_pos, less)
+            right_done := partial_insertion_sort[T](xs, right_lo, hi, less)
+            if left_done && right_done {
+                if sp == 0usize { return }
+                sp = sp - 1usize
+                lo = s_lo[sp]
+                hi = s_hi[sp]
+                bad = s_bad[sp]
+                has_pred = s_pred[sp] != 0u8
+                was_balanced = true
+                continue
+            }
+            if left_done {
+                lo = right_lo
+                has_pred = true
+                was_balanced = true
+                continue
+            }
+            if right_done {
+                hi = pivot_pos
+                was_balanced = true
+                continue
+            }
+        }
+
+        was_balanced = !highly_unbalanced
+        // Push the larger half so stack depth stays < log2(total) <= 63.
+        if left_len >= right_len {
+            if left_len > 1usize {
+                s_lo[sp] = lo
+                s_hi[sp] = pivot_pos
+                s_bad[sp] = bad
+                if has_pred { s_pred[sp] = 1u8 } else { s_pred[sp] = 0u8 }
+                sp = sp + 1usize
+            }
+            lo = right_lo
+            has_pred = true
+        } else {
+            if right_len > 1usize {
+                s_lo[sp] = right_lo
+                s_hi[sp] = hi
+                s_bad[sp] = bad
+                s_pred[sp] = 1u8
+                sp = sp + 1usize
+            }
+            hi = pivot_pos
+        }
     }
 }

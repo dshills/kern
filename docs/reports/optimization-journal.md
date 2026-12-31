@@ -234,3 +234,27 @@ kawk, 110.63 and 26.03 for krg. All 20 edits favored the JIT.
 Unchanged krg reruns favored native (5.51 vs 10.40 ms). Keep native
 as the default. The JIT does not apply to tests or release builds.
 Mac JIT, worker, guided and capture tests and Linux dev tests passed.
+
+### Sorting, gzip and standard library fast paths
+
+Neon's iterative pattern-defeating sort retains a heap fallback. The
+insertion shortcut counts shifts to limit wasted work on distant keys.
+The independent review caught a valid gzip stream where the final fast
+match exhausted input and output slack together. Rechecking capacity
+before the tail fixes the trap. Added the reproducer to check_zip.py.
+Returning the expanded 20 KiB CRC tables by value made LLVM 23 take
+over a minute under concurrent local load. Initializing them in place
+built in 0.87 s on M4 Pro and 0.45 s on Linux. These are individual
+observations. Investigate large aggregate lowering separately.
+
+Linux release executables, eight alternating pairs after one warmup on
+120,000 generated server log lines. Median wall times in ms, old to new,
+including pipes and startup. In-memory ksort 12.28 to 10.03, 1 MiB
+spill 19.94 to 13.57, kzip compress 49.98 to 40.86, decompress 12.32
+to 8.99. Outputs matched the old binaries, Python sorting and gzip
+round trips. Discarded an earlier no-argument sort run that invoked the
+demo. The spill budget covers chunks, with larger fixed I/O buffers
+outside it. Both application oracle suites passed on Linux and macOS.
+Other changes include ASCII JSON scanning and decimal conversions.
+The delegate ran fixture, differential and sanitizer checks. No overall
+runtime claim follows from these application measurements.
