@@ -788,6 +788,7 @@ def run_krg_edit_test(
                 "support_units": int(f_obj.get("support_units", 0)),
                 "support_hits": int(f_obj.get("support_hits", 0)),
                 "planned_link": bool(f_obj.get("planned_link", False)),
+                "worker_units": int(f_obj.get("worker_units", 0)),
                 "failing_tests": failing_names,
                 "verified": True,
             }
@@ -832,6 +833,7 @@ def run_krg_edit_test(
                 "support_units": int(r_obj.get("support_units", 0)),
                 "support_hits": int(r_obj.get("support_hits", 0)),
                 "planned_link": bool(r_obj.get("planned_link", False)),
+                "worker_units": int(r_obj.get("worker_units", 0)),
                 "failing_tests": [],
                 "verified": True,
             }

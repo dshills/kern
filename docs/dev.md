@@ -161,6 +161,35 @@ to group nearby saves. It checks again as soon as each cycle finishes.
 Watch mode's `elapsed_ms` starts at the poll that detected the last edit,
 so it excludes the wait for that poll. See [measured save latency](reports/dev.md).
 
+## Optional persistent LLVM worker
+
+In a self-hosted native debug session, you can keep LLVM loaded across
+edits. This helps most when one edit changes several compilation units.
+See the [timings and tradeoffs](reports/dev.md#persistent-llvm-worker).
+
+From the Kern checkout, with a bootstrapped compiler and the LLVM development
+headers and shared library installed (tested with LLVM 18 and 23), run
+
+```sh
+tools/kern-llvm-worker/build.sh "$PWD/dist/bootstrap/kern-llvm-worker"
+cd tools/krg
+KERN_LLVM_WORKER="$PWD/../../dist/bootstrap/kern-llvm-worker" \
+  ../../dist/bootstrap/kern dev --stdio --affected
+```
+
+Send `test` on its own line, edit a file and send `test` again. The
+`objects.worker_units` count reports newly compiled LLVM units when
+the worker pool is active. Set `LLVM_CONFIG` when building the helper
+if your `llvm-config` is outside the search path.
+
+Use an absolute path to a trusted worker. Each application or test session
+starts helpers on demand and retains up to four until the session closes.
+Set `KERN_CODEGEN_JOBS=1` to limit each pool to one. Clang still handles C
+and link preparation. If a helper fails or takes over 15 seconds to reply,
+Kern retries that unit with Clang and retires the failed helper.
+Unset `KERN_LLVM_WORKER` to disable the feature. Release builds and
+`dev --once` use the ordinary toolchain.
+
 ## Property tests
 
 Start `(cd examples/properties && ../../kern dev)` from the repository root.

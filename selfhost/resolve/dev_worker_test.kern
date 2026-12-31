@@ -1,0 +1,28 @@
+module resolve
+
+func test_worker_objects() {
+    var h: [64]u8 = zero()
+    h[0usize] = 127u8
+    h[1usize] = 69u8
+    h[2usize] = 76u8
+    h[3usize] = 70u8
+    h[4usize] = 2u8
+    h[5usize] = 1u8
+    h[16usize] = 1u8
+    h[18usize] = 62u8
+    expect(worker_header("x86_64-unknown-linux-gnu", h[:]))
+    expect(!worker_header("x86_64-unknown-linux-gnu", h[:63usize]))
+    expect(!worker_header("aarch64-unknown-linux-gnu", h[:]))
+    h[16usize] = 2u8
+    expect(!worker_header("x86_64-unknown-linux-gnu", h[:]))
+    h[0usize] = 207u8
+    h[1usize] = 250u8
+    h[2usize] = 237u8
+    h[3usize] = 254u8
+    h[4usize] = 12u8
+    h[5usize] = 0u8
+    h[7usize] = 1u8
+    h[12usize] = 1u8
+    expect(worker_header("aarch64-apple-macosx", h[:]))
+    expect(!worker_header("x86_64-apple-macosx", h[:]))
+}

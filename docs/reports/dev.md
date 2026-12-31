@@ -240,6 +240,33 @@ alternated six pairs of sessions, with two measured repairs in each.
 The improvement is small on `krg`, where four units compile in parallel.
 The sub-100 ms medians apply only to the four-test workload.
 
+### Persistent LLVM worker
+
+The [optional worker](../dev.md#optional-persistent-llvm-worker) keeps
+LLVM loaded across native debug requests. Each cell shows median warm
+edit-to-result time in milliseconds with the same self-hosted compiler,
+first using Clang for changed IR and then using the worker.
+
+| Host and driver | 4 tests | 64 tests | 25 property cases | krg repair |
+| --- | ---: | ---: | ---: | ---: |
+| [Linux x86-64, Clang 18](dev/linux-worker.csv) | 14.27 → 12.24 | 15.99 → 12.19 | 25.98 → 23.51 | [76.23 → 66.92](dev/linux-worker-krg.csv) |
+| [M4 Pro, Apple Clang 21](dev/m4pro-apple-worker.csv) | 117.62 → 110.61 | 115.77 → 112.25 | 194.63 → 192.55 | [152.72 → 127.87](dev/m4pro-apple-worker-krg.csv) |
+| [M4 Pro, Homebrew Clang 23](dev/m4pro-brew-worker.csv) | 98.03 → 94.01 | 99.07 → 95.73 | 182.92 → 180.87 | [170.22 → 150.48](dev/m4pro-brew-worker-krg.csv) |
+
+The [small suites](../../bench/dev/selfhost_tests.py) used `--worker PATH`
+and alternated request order over 12 pairs on Linux and 10 on macOS.
+Each edit compiled one IR unit. For [krg](../../bench/dev/realworld.md),
+we alternated six pairs of `--workloads krg-edit-test --warmups 1 --rounds 2`
+sessions with `KERN_LLVM_WORKER` unset or set to the helper. Each edit
+changed four of eight units. Three selected tests failed on the broken
+edit and all four passed after repair. Eight unrelated tests were omitted.
+The worker handled every changed IR unit in the enabled runs.
+
+The Linux worker used LLVM 18 and both Mac runs used LLVM 23. The Apple
+Clang comparison therefore also changes the code generator version.
+These measurements exclude worker startup and do not cover clean or
+release builds. Small differences on the single-unit suites may be noise.
+
 ### Initial direct linking measurements
 
 In a persistent debug session the Kern-built compiler asks Clang for

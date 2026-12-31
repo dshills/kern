@@ -1,0 +1,130 @@
+// Optional native debug code generation. Each lane owns a private process
+// and at most one outstanding request. A failed lane stays on Clang.
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+import "std/time"
+
+struct CompilerChild nocopy {
+    child: process.Child
+    pipes: Vec[process.Pipe]
+}
+
+impl CompilerChild {
+    destructor(edit self) {
+        self.pipes.clear()
+        match self.child.wait_timeout(time.millis(100u64)) {
+            Ok(status) => { match status { Some(done) => return; None => {} } }
+            Err(e) => {}
+        }
+        stopped := self.child.kill()
+        reaped := self.child.wait_timeout(time.seconds(2u64))
+    }
+
+    func request(edit self, target: view[]u8, input: view[]u8, output: view[]u8) -> Result[bool, io.IoErr] {
+        frame := str.String.new()
+        frame.push_u64(u64(len(input)))
+        frame.push(10u8)
+        frame.push_str(input)
+        frame.push_u64(u64(len(output)))
+        frame.push(10u8)
+        frame.push_str(output)
+        // One request at a time. Even if the worker never reads its
+        // header, the entire transaction must fit in the pipe buffer.
+        if frame.len() > 4086usize { return Ok(false) }
+        self.pipes.at(0usize).write_all(frame.as_view())?
+        var reply: [1]u8 = zero()
+        match self.pipes.at(1usize).read_timeout(reply[:], time.seconds(15u64))? {
+            Some(n) => { if n != 1usize || reply[0usize] != 49u8 { return Ok(false) } }
+            None => return Ok(false)
+        }
+        if !regular(output) { return Ok(false) }
+        file := io.open_read(output)?
+        var header: [64]u8 = zero()
+        if file.read(header[:])? != 64usize { return Ok(false) }
+        return Ok(worker_header(target, header[:]))
+    }
+}
+
+// Reject empty files, partial headers, executables and foreign objects
+// before admitting a worker result to the session's object cache.
+func worker_header(target: view[]u8, header: view[]u8) -> bool {
+    if len(header) < 64usize { return false }
+    if str.ends_with(target, "-apple-macosx") {
+        if !native_macho(header) { return false }
+        cpu := load_le[u32](header, 4usize)
+        return (cpu == 16777228u32 && str.starts_with(target, "aarch64-")) ||
+            (cpu == 16777223u32 && str.starts_with(target, "x86_64-"))
+    }
+    match elf_target(header) {
+        Some(name) => return name.equals(target) && load_le[u16](header, 16usize) == 1u16
+        None => return false
+    }
+}
+
+struct CompilerLane nocopy {
+    executable: str.String
+    live: Vec[CompilerChild]
+    emitted: usize
+}
+
+impl CompilerLane {
+    func start(edit self, target: view[]u8) -> Result[(), io.IoErr] {
+        cmd := process.Command.new(self.executable.as_view())
+        cmd.arg(target)
+        cmd.stdin(process.Stdio.Piped)
+        cmd.stdout(process.Stdio.Piped)
+        cmd.stderr(process.Stdio.Null)
+        proc := CompilerChild { child: cmd.spawn()?, pipes: Vec[process.Pipe].new() }
+        input := proc.child.take_stdin()?
+        output := proc.child.take_stdout()?
+        input.write_all("KERNLLVM1\n")?
+        proc.pipes.push(input)
+        proc.pipes.push(output)
+        self.live.push(proc)
+        return Ok(())
+    }
+
+    func emit(edit self, target: view[]u8, input: view[]u8, output: view[]u8) -> Result[bool, io.IoErr] {
+        if self.live.len() == 0usize { self.start(target)? }
+        return self.live.at(0usize).request(target, input, output)
+    }
+}
+
+impl DevObjects {
+    func prepare_workers(edit self, jobs: usize) {
+        if self.release { return }
+        match process.env("KERN_LLVM_WORKER") {
+            None => return
+            Some(path) => {
+                if !str.starts_with(path.as_view(), "/") { return }
+                // Bound retained LLVM state even on large machines.
+                while self.workers.len() < jobs && self.workers.len() < 4usize {
+                    lane := CompilerLane { executable: str.String.from(path.as_view()), live: Vec[CompilerChild].new(), emitted: 0usize }
+                    self.workers.push(Mutex[CompilerLane].new(lane))
+                }
+            }
+        }
+        for worker in self.workers.as_view() {
+            with lane := worker.lock() { lane.emitted = 0usize }
+        }
+    }
+
+    func worker_object(view self, index: usize, target: view[]u8, input: view[]u8, output: view[]u8) -> bool {
+        if index >= self.workers.len() || !str.starts_with(input, "/") { return false }
+        with lane := self.workers.get(index).lock() {
+            if lane.executable.len() == 0usize { return false }
+            match lane.emit(target, input, output) {
+                Ok(done) => {
+                    if done { lane.emitted = lane.emitted + 1usize; return true }
+                }
+                Err(e) => {}
+            }
+            lane.live.clear()
+            lane.executable.clear()
+            discard_file(output)
+        }
+        return false
+    }
+}

@@ -29,7 +29,7 @@ def request(proc, expected, omitted, cases):
     return elapsed, result.get("objects")
 
 
-def measure(compiler, rounds, count, cases, writer, before):
+def measure(compiler, rounds, count, cases, writer, before, worker):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         root.joinpath("kern.mod").write_text('{"entry":"app.kern"}')
@@ -54,8 +54,12 @@ def measure(compiler, rounds, count, cases, writer, before):
             expected = 1
         streams = dict(cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                        env=dict(os.environ, KERN_ROOT=str(ROOT)))
+        candidate = dict(streams)
+        if worker:
+            streams["env"].pop("KERN_LLVM_WORKER", None)
+            candidate["env"] = dict(streams["env"], KERN_LLVM_WORKER=str(worker))
         samples = []
-        with subprocess.Popen(first, **streams) as left, subprocess.Popen(second, **streams) as right:
+        with subprocess.Popen(first, **streams) as left, subprocess.Popen(second, **candidate) as right:
             for proc in (left, right):
                 request(proc, count, 0, cases)
             for i in range(1, rounds + 1):
@@ -71,6 +75,10 @@ def measure(compiler, rounds, count, cases, writer, before):
                     assert objects["hits"] == objects["units"] - 1, objects
                     row.extend([objects["units"], objects["hits"], objects["support_hits"],
                                 int(objects.get("planned_link", False))])
+                if worker:
+                    if not objects or objects.get("worker_units") != 1:
+                        raise RuntimeError(f"expected one worker-emitted object: {objects}")
+                    row.append(objects["worker_units"])
                 writer.writerow(row)
                 samples.append((left_ns, right_ns))
             for proc in (left, right):
@@ -85,16 +93,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "dist/bootstrap/kern-self")
     parser.add_argument("--before", type=Path, help="compare two compilers, both with --affected")
+    parser.add_argument("--worker", type=Path, help="compare ordinary Clang with this persistent LLVM worker")
     parser.add_argument("--rounds", type=int, default=10)
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     before = args.before.resolve() if args.before else None
+    worker = args.worker.resolve() if args.worker else None
+    if worker and before is None:
+        before = args.compiler.resolve()
     columns = ["before_ns", "after_ns", "units", "hits", "support_hits", "planned_link"] if before else ["full_ns", "affected_ns"]
+    if worker:
+        columns.append("worker_units")
     writer.writerow(["tests", "cases_each", "round", *columns])
     for count, cases in [(4, 0), (64, 0), (4, 25)]:
-        measure(args.compiler.resolve(), args.rounds, count, cases, writer, before)
+        measure(args.compiler.resolve(), args.rounds, count, cases, writer, before, worker)
 
 
 if __name__ == "__main__":

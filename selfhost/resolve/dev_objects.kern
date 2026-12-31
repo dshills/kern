@@ -6,12 +6,12 @@ import "std/str"
 
 struct DevObjects nocopy {
     runtime: str.String; release: bool; support: usize; planned: bool; binary: Vec[u8]
-    units: Vec[str.String]; data: Vec[Vec[u8]]
+    units: Vec[str.String]; data: Vec[Vec[u8]]; workers: Vec[Mutex[CompilerLane]]
 }
 
 func empty_objects() -> DevObjects {
     return DevObjects { runtime: str.String.new(), release: false, support: 0usize, planned: false, binary: Vec[u8].new(),
-        units: Vec[str.String].new(), data: Vec[Vec[u8]].new() }
+        workers: Vec[Mutex[CompilerLane]].new(), units: Vec[str.String].new(), data: Vec[Vec[u8]].new() }
 }
 
 impl DevObjects {
@@ -46,6 +46,7 @@ impl DevObjects {
         }
         jobs := codegen_jobs()
         if jobs > missing.len() { jobs = missing.len() }
+        next.prepare_workers(jobs)
         pool := Mutex[ObjectQueue].new(ObjectQueue { next: 0usize, code: 0i32, failure: None })
         // The scope joins every compiler before reading or removing outputs.
         with scope := thread.scope() {
@@ -74,12 +75,17 @@ func dev_object_worker(cfg: view[Driver], next: view[DevObjects], paths: view[Ve
                        missing: view[]usize, pool: view[Mutex[ObjectQueue]]) {
     while true {
         i := 0usize
+        lane := 0usize
         with q := pool.lock() {
             if q.next >= len(missing) { return }
             i = missing[q.next]
             q.next = q.next + 1usize
+            // C support jobs come first and disappear on warm edits.
+            // Number LLVM jobs from the end so a single changed unit
+            // always returns to worker zero regardless of thread order.
+            if next.workers.len() != 0usize { lane = (len(missing) - q.next) % next.workers.len() }
         }
-        match dev_compile_object(cfg, next, paths.get(i).as_view(), i) {
+        match dev_compile_object(cfg, next, paths.get(i).as_view(), i, lane) {
             Ok(code) => {
                 if code != 0i32 {
                     with q := pool.lock() { q.code = code; q.next = len(missing) }
@@ -94,7 +100,7 @@ func dev_object_worker(cfg: view[Driver], next: view[DevObjects], paths: view[Ve
     }
 }
 
-func dev_compile_object(cfg: view[Driver], next: view[DevObjects], path: view[]u8, i: usize) -> Result[i32, io.IoErr] {
+func dev_compile_object(cfg: view[Driver], next: view[DevObjects], path: view[]u8, i: usize, lane: usize) -> Result[i32, io.IoErr] {
     cc := native_command(cfg, next.release)
     cc.arg("-c")
     cc.arg("-o")
@@ -109,6 +115,10 @@ func dev_compile_object(cfg: view[Driver], next: view[DevObjects], path: view[]u
     match io.write_file(input.as_view(), next.units.get(i - next.support).as_view()) {
         Err(e) => { discard_file(input.as_view()); return Err(e) }
         Ok(u) => {}
+    }
+    if next.worker_object(lane, cfg.target.as_view(), input.as_view(), path) {
+        discard_file(input.as_view())
+        return Ok(0i32)
     }
     cc.arg(input.as_view())
     // Apple Clang can dispatch cc1 in-process. Only use this for
@@ -153,6 +163,7 @@ impl DevSession {
         next := empty_objects()
         next.runtime = str.String.from(self.runtime.as_view())
         next.release = c.graph.release
+        if !next.release { next.workers = take(self.objects.workers) }
         next.support = cfg.support_count()
         next.units = take(units)
         paths := Vec[str.String].new()
@@ -193,6 +204,14 @@ impl DevSession {
             c.extra.push_u64(u64(next.support))
             c.extra.push_str(",\"support_hits\":")
             c.extra.push_u64(u64(support_hits))
+            if next.workers.len() != 0usize {
+                emitted := 0usize
+                for worker in next.workers.as_view() {
+                    with lane := worker.lock() { emitted = emitted + lane.emitted }
+                }
+                c.extra.push_str(",\"worker_units\":")
+                c.extra.push_u64(u64(emitted))
+            }
             if next.planned { c.extra.push_str(",\"planned_link\":true") }
             c.extra.push(125u8)
         }
