@@ -1,0 +1,106 @@
+//! phase: 6
+//! expect: output log_memory
+//! env: freestanding
+// std/log's Logger.emit over an in-memory Writer on bare metal: the exact
+// escaped line, short writes, filtered records, a Writer's own error and a
+// stalled Writer, and records that fail before the Writer is called.
+// tests/run/log_records.kern covers the rest of std/log on a host.
+module fs
+import "std/io"
+import "std/log"
+
+// Mem takes at most step bytes a call and room bytes in all. Then it fails
+// with Other(77), or takes nothing if stall is set.
+struct Mem nocopy { got: Vec[u8]; step: usize; room: usize; stall: bool; calls: u64 }
+
+func mem(step: usize, room: usize, stall: bool) -> Mem {
+    return Mem { got: Vec[u8].new(), step: step, room: room, stall: stall, calls: 0u64 }
+}
+
+impl io.Writer for Mem {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        self.calls = self.calls + 1u64
+        var n: usize = len(data)
+        if n > self.step { n = self.step }
+        if n > self.room - self.got.len() { n = self.room - self.got.len() }
+        if n == 0usize && !self.stall { return Err(io.IoErr.Other(77i32)) }
+        self.got.extend(data[0usize:n])
+        return Ok(n)
+    }
+    func flush(edit self) -> Result[(), io.IoErr] {
+        println_str("emit flushed")
+        return Ok(())
+    }
+}
+
+func println_str(s: view[]u8) { print_str(s); println() }
+
+// emit ends lg's record into w, then prints the result and all w holds.
+func emit(lg: edit[log.Logger], w: edit[Mem]) {
+    match lg.emit(w) {
+        Ok(written) => { if written { print_str("written") } else { print_str("filtered") } }
+        Err(e) => match e {
+            NoSpace => print_str("NoSpace")
+            InvalidUtf8 => print_str("InvalidUtf8")
+            Write(cause) => match cause {
+                Other(code) => { print_str("Write Other "); print_i64(i64(code)) }
+                _ => print_str("Write, another error")
+            }
+        }
+    }
+    print_str(", calls ")
+    print_u64(w.calls)
+    print_str(" [")
+    print_str(w.got.as_view())
+    println_str("]")
+}
+
+func main() {
+    lg := log.Logger.new(Vec[u8].with_capacity(160usize), log.Level.Info)
+
+    println_str("-- escapes")
+    whole := mem(1024usize, 1024usize, false)
+    lg.begin(log.Level.Info, "say \"hi\" C:\\ /\x08\t\n\x0c\r\x00\x1b\x7f")
+    lg.field("é\n", "\xc2\x85 \xe2\x80\xa8\xe2\x80\xa9 漢")
+    lg.field("", "")
+    emit(lg, whole)
+
+    println_str("-- short writes")
+    short := mem(7usize, 1024usize, false)
+    lg.begin(log.Level.Warn, "in pieces")
+    lg.field("k", "v")
+    emit(lg, short)
+
+    println_str("-- filtered")
+    quiet := mem(1024usize, 1024usize, false)
+    lg.begin(log.Level.Debug, "not checked \xff")
+    lg.field("k", "\xff")
+    emit(lg, quiet)
+    lg.set_level(log.Level.Error)
+    lg.begin(log.Level.Warn, "below")
+    emit(lg, quiet)
+    lg.begin(log.Level.Error, "at the minimum")
+    emit(lg, quiet)
+
+    println_str("-- writer failure")
+    broken := mem(1024usize, 0usize, false)
+    lg.begin(log.Level.Error, "lost")
+    emit(lg, broken)
+    torn := mem(5usize, 12usize, false)
+    lg.begin(log.Level.Error, "cut off")
+    emit(lg, torn)
+    stalled := mem(5usize, 12usize, true)
+    lg.begin(log.Level.Error, "stalled")
+    emit(lg, stalled)
+
+    println_str("-- nothing written")
+    none := mem(1024usize, 1024usize, false)
+    lg.begin(log.Level.Error, "bad value")
+    lg.field("k", "\xff")
+    emit(lg, none)
+    small := log.Logger.new(Vec[u8].with_capacity(32usize), log.Level.Info)
+    small.begin(log.Level.Info, "1234567")  // 33 bytes with its line feed
+    emit(small, none)
+    small.begin(log.Level.Info, "123456")
+    emit(small, none)
+}

@@ -1,0 +1,21 @@
+-- escapes
+written, calls 1 [{"level":"info","msg":"say \"hi\" C:\\ /\b\t\n\f\r\u0000\u001b\u007f","fields":{"é\n":"\u0085 \u2028\u2029 漢","":""}}
+]
+-- short writes
+written, calls 8 [{"level":"warn","msg":"in pieces","fields":{"k":"v"}}
+]
+-- filtered
+filtered, calls 0 []
+filtered, calls 0 []
+written, calls 1 [{"level":"error","msg":"at the minimum"}
+]
+-- writer failure
+Write Other 77, calls 1 []
+Write Other 77, calls 4 [{"level":"er]
+Write Other 0, calls 4 [{"level":"er]
+-- nothing written
+InvalidUtf8, calls 0 []
+NoSpace, calls 0 []
+written, calls 1 [{"level":"info","msg":"123456"}
+]
+{"halt":{"code":0}}
