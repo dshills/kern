@@ -97,19 +97,25 @@ impl CompilerLane {
     }
 }
 
+func dev_worker_path() -> Vec[u8] {
+    match process.env("KERN_LLVM_WORKER") {
+        None => return Vec[u8].new()
+        Some(path) => {
+            if str.starts_with(path.as_view(), "/") { return path }
+            return Vec[u8].new()
+        }
+    }
+}
+
 impl DevObjects {
     func prepare_workers(edit self, jobs: usize) {
         if self.release { return }
-        match process.env("KERN_LLVM_WORKER") {
-            None => return
-            Some(path) => {
-                if !str.starts_with(path.as_view(), "/") { return }
-                // Bound retained LLVM state even on large machines.
-                while self.workers.len() < jobs && self.workers.len() < 4usize {
-                    lane := CompilerLane { executable: str.String.from(path.as_view()), live: Vec[CompilerChild].new(), emitted: 0usize }
-                    self.workers.push(Mutex[CompilerLane].new(lane))
-                }
-            }
+        path := dev_worker_path()
+        if path.len() == 0usize { return }
+        // Bound retained LLVM state even on large machines.
+        while self.workers.len() < jobs && self.workers.len() < 4usize {
+            lane := CompilerLane { executable: str.String.from(path.as_view()), live: Vec[CompilerChild].new(), emitted: 0usize }
+            self.workers.push(Mutex[CompilerLane].new(lane))
         }
         for worker in self.workers.as_view() {
             with lane := worker.lock() { lane.emitted = 0usize }

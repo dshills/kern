@@ -75,3 +75,27 @@ passed on Linux and the M4 Pro with the change. Linux dev tests passed.
 Trimmed bootstrap emitted identical LLVM across all three compilers,
 identical stage 2 and 3 binaries, and passed 158 tests with zero live
 allocations. Drop and vector helpers still duplicate across units.
+
+### Smaller debug objects
+
+For native incremental debug builds with an absolute LLVM worker path,
+split the existing largest class (192+ functions) into 32 units. The
+concurrency cap stays at four. Clang alone retains eight units. The 16,
+24, 32 and 48 unit prototypes repaired in roughly 40, 44, 32 and 38 ms.
+Both 24 and 48 dirtied five units and required a second wave of work.
+Separating library bodies from user code at eight units took 57 ms.
+
+Final Linux comparison against `2390a0c`, both workers enabled. Six
+alternating pairs, three measured rounds per session after one warmup.
+Median initial krg test time rose from 109.86 to 122.46 ms. Failure
+fell from 52.08 to 34.25 ms and repair from 50.92 to 33.14 ms. The
+first changed request recovers the startup cost on this workload.
+All edits compiled four units with the worker, reused the rest, used
+the persistent linker and verified the expected test outcomes. The
+absolute 25 ms target remains open. The first M4 Pro smoke run still
+exceeded 100 ms for repairs. Larger partitions may be preferable for
+workloads with widespread invalidation or repeated helper failures.
+
+Linux dev and parallel tests passed. A new 200-function regression test
+on Linux and the M4 Pro checks that a change to one leaf produces the
+new result with one new object and no additional worker processes.

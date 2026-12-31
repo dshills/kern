@@ -156,14 +156,19 @@ impl Program {
         }
     }
 
-    func object_units(edit self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
+    func object_units(edit self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, persistent: bool) {
         self.trim_object_sources()
         // A separate object has a fixed clang startup cost. Bound both
         // the number of processes and duplicated declarations and glue.
         count := 1usize
         if self.Funcs.len() >= 32usize { count = 2usize }
         if self.Funcs.len() >= 128usize { count = 4usize }
-        if self.Funcs.len() >= 192usize { count = 8usize }
+        if self.Funcs.len() >= 192usize {
+            count = 8usize
+            // Persistent workers pay startup once. Use smaller cache entries
+            // for large programs, keeping the same cap on concurrent jobs.
+            if persistent { count = 32usize }
+        }
         part := partition(count)
         self.emit_units(units, options, trim_prefix, target, part, Vec[Expansion].new())
     }
