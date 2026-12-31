@@ -1,0 +1,20 @@
+mixed: [0 2 4 5 8 8 8] [5 5 0 1 5 0 1 1]
+no nodes: [0] []
+no edges: [0 0 0 0] []
+one node, two self-edges: [0 2] [0 0]
+no offsets: bad offset at 0
+first offset: bad offset at 0
+decreasing: bad offset at 2
+past the end: bad offset at 1
+edges left over: bad offset at 2
+no nodes, edges: bad offset at 0
+target: bad target at 1
+target max: bad target at 1
+target, oom pending: bad target at 1
+oom targets: no memory
+after oom: [0 2 4 5 8 8 8] [5 5 0 1 5 0 1 1]
+oom offsets: no memory
+after oom: [0 0 0 0] []
+kept: [0 4 5 6] [0 1 2 2 1 0]
+edges to 3: 1 1 - 0 - 2
+generated: compared

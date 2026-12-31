@@ -24,11 +24,14 @@
 //   - The lines and their terminators are the whole input, in order: each
 //     line starts where the terminator before it ends.
 //
+// ReverseCursor gives the same lines from the last to the first.
+//
 // These are the lines of std/io's LineBuf and BufReader.read_line. Use
 // those for input that arrives in pieces: here the end of the view is taken
 // for the end of the last line.
 module lines
 
+import "std/bytes"
 import "std/str"
 
 // Line is the bytes lo..hi of the input and the width of the terminator at
@@ -65,5 +68,51 @@ impl Cursor {
                 return Some(Line { lo: lo, hi: len(input), terminator: 0usize })
             }
         }
+    }
+}
+
+// ReverseCursor is a position in an input, read towards its start: it gives
+// exactly the lines of Cursor, with the same bounds, last line first. Like
+// Cursor it takes the same input on every call, and a whole walk reads each
+// byte a bounded number of times:
+//
+//     cur := lines.ReverseCursor.new(input)
+//     while true {
+//         match cur.next(input) {
+//             Some(l) => use(input[l.lo:l.hi])
+//             None => break // the start of input
+//         }
+//     }
+//
+// at may be read, to save a position, and set, to return to one; after next
+// it is where the line just given starts. The lines that follow are those of
+// input[0:at], so set to the lo of a line they are the ones before it. Set
+// inside a line, the next line is the part of that one before at.
+struct ReverseCursor { at: usize }
+
+impl ReverseCursor {
+    // new is a cursor at the end of input.
+    func new(input: view[]u8) -> ReverseCursor { return ReverseCursor { at: len(input) } }
+
+    // next gives the line that ends, with its terminator, at the cursor and
+    // moves to its start, or gives None at the start of input, however often
+    // it is called there. It traps if the cursor is beyond the end.
+    func next(edit self, input: view[]u8) -> Option[Line] {
+        end := self.at
+        expect(end <= len(input))
+        if end == 0usize { return None }
+        hi := end
+        if input[end - 1usize] == 10u8 {
+            hi = end - 1usize
+            if hi > 0usize && input[hi - 1usize] == 13u8 { hi = hi - 1usize }
+        }
+        // The line starts after the LF before it, or at the start of input.
+        lo := 0usize
+        match bytes.reverse_find_byte(input[0usize:hi], 10u8) {
+            Some(lf) => lo = lf + 1usize
+            None => { }
+        }
+        self.at = lo
+        return Some(Line { lo: lo, hi: hi, terminator: end - hi })
     }
 }

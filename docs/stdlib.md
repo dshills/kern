@@ -179,6 +179,12 @@ unreachable or out-of-range node, before the first search and after a failed
 search. A bad edge target gives `BadPrereq(index)` and an invalid source
 gives `BadRoot(0)`. Each search takes O(V + E) time and reuses O(V) storage.
 
+To find distances **to** one destination, reverse the edges first with
+`back := graph.transpose(offsets, targets)?`, then call
+`d.measure(back.offsets(), back.targets(), destination)`. The result owns
+its arrays and preserves duplicate edges, self-edges and isolated nodes.
+Each reversed list is ordered by original source index.
+
 For undirected connectivity, `graph.DisjointSets.try_new(n)` creates one
 set per node in `0..n`. No later operation allocates. `join(a, b)` returns
 `Ok(true)` when it merges two sets. The larger set keeps its representative,
@@ -404,6 +410,11 @@ view until it returns `None`. Each `Some(line)` gives the contents at
 or 0 for a final unterminated line. Lone CR bytes stay in the contents.
 A trailing newline adds no extra line. Use `io.LineBuf` for streaming input.
 
+For a backward scan, start with `cur := lines.ReverseCursor.new(input)`.
+Each `cur.next(input)` gives the same bounds and terminator widths in reverse
+order. Set `cur.at` to a line’s `lo` to resume immediately before that line.
+Neither direction allocates.
+
 ## Retry delays (`std/backoff`)
 
 `backoff.Backoff.new(time.millis(100u64), time.seconds(1u64))` starts
@@ -626,7 +637,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/scene` | WebAssembly and native | [Scene writer](../std/scene.kern) for meshes, instances, materials, lights, cameras and model placements. The [browser starter](../examples/web-graphics/README.md) supplies storage and a Three.js renderer. |
 | `std/str` | Hosted & freestanding | Owned `String` with 23-byte small-string optimization (zero heap allocations up to 23 bytes), decimal, signed, hexadecimal, padded and round-trip floating-point formatting, and fallible `try_` appends. Byte-view helpers cover search, prefix and suffix tests, trimming, `split_once`, and `parse_u64`, `parse_i64` and `parse_f64`. `try_join` and `try_replace` build new strings. UTF-8 decoding, validation, counting and encoding. |
 | `std/set` | Hosted & freestanding | `HashSet[K]` owns `map.Hashable` keys. `insert` reports a new key, `contains` and `remove` borrow named keys, and `for k in s` visits read-only views in unspecified order. `try_new` and `try_insert` report allocation failure. `try_insert` consumes its key even on `Err`, which leaves the set unchanged. The key may already be present, because the table can grow before the lookup, so `Err` does not mean the key was absent. |
-| `std/lines` | Hosted & freestanding | Zero-copy line offsets and terminator widths for complete byte views. |
+| `std/lines` | Hosted & freestanding | Forward and reverse zero-copy line offsets and terminator widths for complete byte views. |
 | `std/map` | Hosted & freestanding | Hash map over `Hashable` keys (`Map` and `MapIn` over a caller's allocator), borrowed-key lookup and removal (`find`, `remove_ref`), slot access (`value_at`, `value_at_mut`, `remove_at`), `String`-key lookup and removal by `view[]u8` (`find_text`, `find_text_in`, `remove_text`, `remove_text_in`), closure visits (`each`/`each_mut`), `for k, v in m` cursor iteration in unspecified order, and `reserve`/`try_reserve` |
 | `std/json` | Hosted & freestanding | JSON values, a parser that keeps numbers' text and rejects invalid UTF-8, numbers read and written as integers or floats, and a writer |
 | `std/backoff` | Hosted & freestanding | Capped exponential retry delays with optional full jitter. |
@@ -651,7 +662,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/fmt` | Hosted & freestanding | `Writer` for padded text, integers and hexadecimal in a caller buffer, without allocation |
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
 | `std/glob` | Hosted & freestanding | Wildcard matching of whole slash-separated paths, including `**`, without allocation or file access |
-| `std/graph` | Hosted & freestanding | `Sorter` for dependency order, dependency closure and cycle reporting. `Distances` for unweighted shortest paths. `DisjointSets` for incremental undirected connectivity. |
+| `std/graph` | Hosted & freestanding | `Sorter` for dependency order, dependency closure and cycle reporting. `Distances` for unweighted shortest paths and `transpose` for reversing edges. `DisjointSets` for incremental undirected connectivity. |
 | `std/hex` | Hosted & freestanding | Hexadecimal encoding and decoding into caller buffers, without allocation |
 | `std/histogram` | Hosted & freestanding | `Histogram`, exact `u64` counts over fixed `i64` buckets with inclusive upper bounds and an overflow bucket. Supports weighted recording, cumulative counts, rank queries and merging. Construction and `try_clone` allocate and report failure. An overflowing operation reports `histogram.HistogramErr.CountOverflow` and changes nothing. |
 | `std/math` | Hosted & freestanding | Classification, magnitude, min, max and clamp for `f32` and `f64`, plus rounding and `lerp` for `f64` |

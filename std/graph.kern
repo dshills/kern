@@ -1,5 +1,5 @@
-// std/graph: dependency order, shortest distances and connected components
-// over dense node ids.
+// std/graph: dependency order, shortest distances, reversed edges and
+// connected components over dense node ids.
 // Imported with `import "std/graph"`.
 //
 // A graph of n nodes, named 0..n, is two arrays in compressed sparse row
@@ -29,6 +29,14 @@
 //     d.to(2usize)                        // Some(1), by the edge 1 -> 2
 //     d.to(0usize)                        // None: no edge leads back to 0
 //
+// transpose turns every edge of such a graph around, so that what leads to a
+// node can be followed as what leads from it. The result is a graph in the
+// same form, for Distances, Sorter or a walk of the caller's:
+//
+//     back := graph.transpose(offsets, targets)?
+//     d.measure(back.offsets(), back.targets(), 2usize)?
+//     d.to(0usize)                        // Some(1): 0 -> 2, followed back
+//
 // DisjointSets answers which nodes are connected as undirected edges are
 // added, and needs no arrays from the caller:
 //
@@ -38,9 +46,10 @@
 //     sets.count()                        // 3
 module graph
 
-// GraphErr is why a graph could not be ordered or its distances measured.
-// For Distances.measure, prereqs refers to the targets array, and the source is the
-// only root, so a source that is not a node is BadRoot(0).
+// GraphErr is why a graph could not be ordered, measured or transposed.
+// For Distances.measure and transpose, prereqs refers to the targets array.
+// The source of measure is its only root, so a source that is not a node is
+// BadRoot(0).
 union GraphErr {
     // offsets[at] is wrong: absent (offsets is empty), not 0 at the start,
     // smaller than the entry before it, past the end of prereqs, or, for
@@ -52,12 +61,13 @@ union GraphErr {
     BadRoot(usize)
     // The nodes to be ordered need each other; Sorter.cycle names them.
     Cycle
-    // The workspace could not be allocated.
+    // The workspace, or the result of transpose, could not be allocated.
     NoMemory
 }
 
 // check validates a graph, reporting offsets before prereqs, and returns
-// its number of nodes. sort, closure and measure do this themselves.
+// its number of nodes. sort, closure, measure and transpose do this
+// themselves.
 func check(offsets: view[]usize, prereqs: view[]usize) -> Result[usize, GraphErr] {
     if len(offsets) == 0usize { return Err(BadOffset(0usize)) }
     n := len(offsets) - 1usize
@@ -337,6 +347,76 @@ impl Distances {
         self.queue.try_resize(n, 0usize)?
         self.dist.try_resize(n, unreached)?
         return Ok(())
+    }
+}
+
+// Transposed is a directed graph with every edge turned around, in the same
+// form as the graph it was made from. It owns its arrays and borrows nothing.
+struct Transposed nocopy {
+    starts: Vec[usize]
+    sources: Vec[usize]
+}
+
+impl Transposed {
+    // offsets has one entry more than the graph has nodes: the reversed edges
+    // of v lead to targets()[offsets()[v]:offsets()[v + 1]].
+    func offsets(view self) -> view[]usize { return self.starts.as_view() }
+
+    // targets holds, for each node in turn, the nodes that had an edge to it.
+    func targets(view self) -> view[]usize { return self.sources.as_view() }
+}
+
+// transpose reverses a directed graph: for each edge v -> w it has an edge
+// w -> v. The nodes are the same, those without edges included; an edge
+// listed k times is reversed k times, and a self-edge stays one.
+//
+// The reversed edges of each node are in the order the graph lists the
+// originals, so their targets never decrease. Transposing twice therefore
+// gives the same graph with the edges of each node sorted.
+//
+// The whole graph is validated before anything is allocated. This takes
+// O(V + E) time, and no space but the result's.
+func transpose(offsets: view[]usize, targets: view[]usize) -> Result[Transposed, GraphErr] {
+    n := check(offsets, targets)?
+    match blank(n, len(targets)) {
+        Ok(made) => {
+            turn(offsets, targets, made.starts.as_edit(), made.sources.as_edit())
+            return Ok(made)
+        }
+        Err(e) => return Err(NoMemory)
+    }
+}
+
+// blank has room for a graph of this size, all zero.
+func blank(nodes: usize, edges: usize) -> Result[Transposed, AllocErr] {
+    sources := Vec[usize].new()
+    starts := Vec[usize].new()
+    sources.try_resize(edges, 0usize)?
+    starts.try_resize(nodes + 1usize, 0usize)?
+    return Ok(Transposed { starts: starts, sources: sources })
+}
+
+// turn is a counting sort of the edges by target. starts, all zero before,
+// first counts the edges to each node, then holds the end of each node's
+// slots. Filling these from the last edge to the first moves each end back to
+// the start and keeps the edges of a node in order, with no other workspace.
+func turn(offsets: view[]usize, targets: view[]usize, starts: edit[]usize, sources: edit[]usize) {
+    for target in targets { starts[target] = starts[target] + 1usize }
+    var end: usize = 0usize
+    for v in 0usize..len(starts) {
+        end = end + starts[v]
+        starts[v] = end
+    }
+    var v: usize = len(offsets) - 1usize
+    var e: usize = len(targets)
+    while v > 0usize {
+        v = v - 1usize
+        while e > offsets[v] {
+            e = e - 1usize
+            slot := starts[targets[e]] - 1usize
+            starts[targets[e]] = slot
+            sources[slot] = v
+        }
     }
 }
 

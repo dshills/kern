@@ -15,7 +15,7 @@ Cedar --- Dune --- Elm ---> Alder
 `measure` finds the hops from one station to all others, but a rider needs the
 hops to a destination:
 
-- **Measure.** Turn every link around and measure from the destination.
+- **Measure.** Reverse the links with `graph.transpose` and measure from the destination.
   `to(station)` is then the hops left from that station. One measure serves
   every start.
 - **Ride.** Follow the links as they really run, each time to a station with

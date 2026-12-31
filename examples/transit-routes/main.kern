@@ -36,13 +36,6 @@ func link(from: usize, to: usize) -> Link { return Link { from: from, to: to } }
 // targets[offsets[v]:offsets[v + 1]].
 struct Lines nocopy { offsets: Vec[usize]; targets: Vec[usize] }
 
-// turned is the same links with their ends exchanged.
-func turned(links: view[]Link) -> Vec[Link] {
-    ends := Vec[Link].with_capacity(len(links))
-    for l in links { ends.push(link(l.to, l.from)) }
-    return ends
-}
-
 // lines sorts links by the station they leave.
 func lines(stations: usize, links: view[]Link) -> Lines {
     offsets := Vec[usize].new()
@@ -68,17 +61,18 @@ func lines(stations: usize, links: view[]Link) -> Lines {
 }
 
 // Network is a map with its links both as they run and turned around.
-struct Network nocopy { ahead: Lines; back: Lines }
+struct Network nocopy { ahead: Lines; back: graph.Transposed }
 
 impl Network {
-    func new(stations: usize, links: view[]Link) -> Network {
-        back := turned(links)
-        return Network { ahead: lines(stations, links), back: lines(stations, back.as_view()) }
+    func new(stations: usize, links: view[]Link) -> Result[Network, graph.GraphErr] {
+        ahead := lines(stations, links)
+        back := graph.transpose(ahead.offsets.as_view(), ahead.targets.as_view())?
+        return Ok(Network { ahead: ahead, back: back })
     }
 
     // measure finds the hops left to destination from every station.
     func measure(view self, left: edit[graph.Distances], destination: usize) -> Result[(), graph.GraphErr] {
-        return left.measure(self.back.offsets.as_view(), self.back.targets.as_view(), destination)
+        return left.measure(self.back.offsets(), self.back.targets(), destination)
     }
 
     // route returns the stations from start to the destination left was
@@ -189,7 +183,7 @@ func same(a: view[Option[Vec[usize]]], b: view[Option[Vec[usize]]]) -> bool {
 // agrees compares the routes to destination from every station with the
 // reference.
 func agrees(left: edit[graph.Distances], stations: usize, links: view[]Link, destination: usize) -> Result[bool, graph.GraphErr] {
-    network := Network.new(stations, links)
+    network := Network.new(stations, links)?
     network.measure(left, destination)?
     for start in 0usize..stations {
         found := network.route(left, start)
@@ -268,7 +262,7 @@ func run() -> Result[bool, graph.GraphErr] {
         link(ELM, DUNE),
         link(ELM, ALDER)  // one way: nothing runs from Alder to Elm
     ]
-    network := Network.new(STATIONS, links)
+    network := Network.new(STATIONS, links)?
     left := graph.Distances.new()
     report(left, network, ELM)?
     report(left, network, ALDER)?

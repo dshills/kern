@@ -1,0 +1,213 @@
+//! phase: 6
+//! expect: output
+//! test-hooks: true
+// std/graph transpose: repeated edges, self-edges, nodes without edges,
+// malformed input, allocation failure, a result that outlives its source,
+// a reversed graph measured, and generated graphs compared with edges found
+// by scanning the whole graph once for each node.
+module run
+import "std/graph"
+
+func check(ok: bool, what: view[]u8) {
+    if !ok {
+        print_str("FAILED: ")
+        print_str(what)
+        println()
+    }
+}
+
+func print_ids(ids: view[]usize) {
+    print_str("[")
+    for i in 0usize..len(ids) {
+        if i > 0usize { print_str(" ") }
+        print_u64(u64(ids[i]))
+    }
+    print_str("]")
+}
+
+func print_at(what: view[]u8, at: usize) {
+    print_str(what)
+    print_str(" at ")
+    print_u64(u64(at))
+}
+
+func show(label: view[]u8, offsets: view[]usize, targets: view[]usize) {
+    print_str(label)
+    print_str(": ")
+    match graph.transpose(offsets, targets) {
+        Ok(back) => {
+            print_ids(back.offsets())
+            print_str(" ")
+            print_ids(back.targets())
+        }
+        Err(e) => {
+            match e {
+                BadOffset(at) => print_at("bad offset", at)
+                BadPrereq(at) => print_at("bad target", at)
+                BadRoot(at) => print_at("bad root", at)
+                Cycle => print_str("cycle")
+                NoMemory => print_str("no memory")
+            }
+        }
+    }
+    println()
+}
+
+func reversed(offsets: view[]usize, targets: view[]usize) -> graph.Transposed {
+    match graph.transpose(offsets, targets) {
+        Ok(back) => return back
+        Err(e) => trap_kind(unreachable)
+    }
+}
+
+func roll(seed: edit[u64], bound: usize) -> usize {
+    seed = wrapping_add(wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+    return usize((seed >> 33u32) % u64(bound))
+}
+
+func equal(a: view[]usize, b: view[]usize) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) { if a[i] != b[i] { return false } }
+    return true
+}
+
+// matches compares a result with the reference: for each node w, every edge
+// of the graph is looked at in order, and the source of each that leads to w
+// is appended. That is O(V * E), with no counting and no offsets computed
+// ahead.
+func matches(offsets: view[]usize, targets: view[]usize, back: view[graph.Transposed]) -> bool {
+    n := len(offsets) - 1usize
+    want_offsets := Vec[usize].new()
+    want_targets := Vec[usize].new()
+    want_offsets.push(0usize)
+    for w in 0usize..n {
+        for v in 0usize..n {
+            for e in offsets[v]..offsets[v + 1usize] {
+                if targets[e] == w { want_targets.push(v) }
+            }
+        }
+        want_offsets.push(want_targets.len())
+    }
+    return equal(back.offsets(), want_offsets.as_view()) && equal(back.targets(), want_targets.as_view())
+}
+
+func generated() {
+    var seed: u64 = 41u64
+    var loops: usize = 0usize
+    var repeats: usize = 0usize
+    var sinks: usize = 0usize
+    var unsorted: usize = 0usize
+    for round in 0usize..120usize {
+        n := 1usize + roll(seed, 9usize)
+        offsets := Vec[usize].new()
+        targets := Vec[usize].new()
+        offsets.push(0usize)
+        for v in 0usize..n {
+            first := targets.len()
+            for k in 0usize..roll(seed, 5usize) {
+                w := roll(seed, n)
+                if w == v { loops = loops + 1usize }
+                for e in first..targets.len() {
+                    if targets.get(e) == w { repeats = repeats + 1usize }
+                    if targets.get(e) > w { unsorted = unsorted + 1usize }
+                }
+                targets.push(w)
+            }
+            if targets.len() == first { sinks = sinks + 1usize }
+            offsets.push(targets.len())
+        }
+        back := reversed(offsets.as_view(), targets.as_view())
+        check(matches(offsets.as_view(), targets.as_view(), back), "wrong reversed edges")
+        // The result is itself a valid graph, whose reverse has the first
+        // graph's offsets.
+        again := reversed(back.offsets(), back.targets())
+        check(matches(back.offsets(), back.targets(), again), "wrong edges reversed twice")
+        check(equal(again.offsets(), offsets.as_view()), "reversing twice moved the offsets")
+    }
+    check(loops > 50usize && repeats > 50usize && sinks > 50usize && unsorted > 50usize, "the generated graphs are too alike")
+    print_str("generated: compared")
+    println()
+}
+
+// kept returns a result after the arrays it was made from are gone.
+func kept() -> graph.Transposed {
+    offsets := Vec[usize].new()
+    targets := Vec[usize].new()
+    offsets.push(0usize)
+    for v in 0usize..3usize {
+        targets.push(2usize - v)
+        targets.push(0usize)
+        offsets.push(targets.len())
+    }
+    return reversed(offsets.as_view(), targets.as_view())
+}
+
+func main() {
+    none := Vec[usize].new()
+
+    // 0 -> 3, 0 -> 1; 1 -> 3 (twice), 1 -> 1; 2 and 4 lead nowhere, and
+    // nothing leads to 4; 5 -> 0, 5 -> 2, 5 -> 0.
+    offsets := [0usize, 2usize, 5usize, 5usize, 5usize, 5usize, 8usize]
+    targets := [3usize, 1usize, 3usize, 1usize, 3usize, 0usize, 2usize, 0usize]
+    empty := [0usize]
+    apart := [0usize, 0usize, 0usize, 0usize]
+    single := [0usize, 2usize]
+    loops := [0usize, 0usize]
+    show("mixed", offsets, targets)
+    show("no nodes", empty, none.as_view())
+    show("no edges", apart, none.as_view())
+    show("one node, two self-edges", single, loops)
+
+    two := [0usize, 1usize]
+    late := [1usize, 2usize]
+    falling := [0usize, 2usize, 1usize, 2usize]
+    past := [0usize, 3usize, 1usize, 2usize]
+    short := [0usize, 1usize, 1usize]
+    huge := [0usize, wrapping_sub(0usize, 1usize)]
+    show("no offsets", none.as_view(), none.as_view())
+    show("first offset", late, two)
+    show("decreasing", falling, two)
+    show("past the end", past, two)
+    show("edges left over", short, two)
+    show("no nodes, edges", empty, two)
+    show("target", single, two)
+    show("target max", single, huge)
+
+    // Malformed input is refused before anything is allocated, so the failure
+    // stays pending for the next graph. The targets are allocated first; a
+    // graph without edges has only offsets to allocate.
+    testing.fail_next_alloc()
+    show("target, oom pending", single, two)
+    show("oom targets", offsets, targets)
+    show("after oom", offsets, targets)
+    testing.fail_next_alloc()
+    show("oom offsets", apart, none.as_view())
+    show("after oom", apart, none.as_view())
+
+    back := kept()
+    print_str("kept: ")
+    print_ids(back.offsets())
+    print_str(" ")
+    print_ids(back.targets())
+    println()
+
+    // Distances over the reversed edges are distances to a node: of the mixed
+    // graph, 0, 1 and 5 lead to 3.
+    turned := reversed(offsets, targets)
+    d := graph.Distances.new()
+    match d.measure(turned.offsets(), turned.targets(), 3usize) {
+        Ok(u) => { }
+        Err(e) => check(false, "a reversed graph is refused")
+    }
+    print_str("edges to 3:")
+    for v in 0usize..6usize {
+        print_str(" ")
+        match d.to(v) {
+            Some(edges) => print_u64(u64(edges))
+            None => print_str("-")
+        }
+    }
+    println()
+
+    generated()
+}
