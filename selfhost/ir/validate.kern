@@ -430,7 +430,7 @@ impl Program {
             }
         }
         count := self.Funcs.len()
-        if count < ParallelFuncs { return self.validate_functions(executable, 0usize, count) }
+        if !self.parallel_validation() { return self.validate_functions(executable, 0usize, count) }
         // Each function reads the finished program and nothing else.
         pool := Mutex[ValidationQueue].new(ValidationQueue { next: 0usize, valid: true })
         jobs := thread.available_parallelism()
@@ -447,6 +447,19 @@ impl Program {
         with q := pool.lock() { return q.valid }
     }
 
+    // A few hundred functions can carry as much IR as a much larger
+    // module. Count only until we have enough work to amortize startup.
+    func parallel_validation(view self) -> bool {
+        if self.Funcs.len() < 8usize * SmallValidationBatch { return false }
+        if self.Funcs.len() >= LargeModuleFuncs { return true }
+        remaining := 16384usize
+        for fn in self.Funcs.as_view() {
+            if fn.code.len() >= remaining { return true }
+            remaining = remaining - fn.code.len()
+        }
+        return false
+    }
+
     func validate_functions(view self, executable: bool, first: usize, end: usize) -> bool {
         for i in first..end {
             if (!executable || i != self.Entry) && self.Funcs.get(i).has_tests() { return false }
@@ -461,22 +474,23 @@ impl Program {
     }
 }
 
-// Below this size, starting threads costs more than it saves.
-const ParallelFuncs: usize = 1024usize
-const ValidationBatch: usize = 64usize
+const LargeModuleFuncs: usize = 1024usize
+const SmallValidationBatch: usize = 16usize
 
 struct ValidationQueue { next: usize; valid: bool }
 
 func validation_worker(program: view[Program], executable: bool, pool: view[Mutex[ValidationQueue]]) {
     count := program.Funcs.len()
+    batch := SmallValidationBatch
+    if count >= LargeModuleFuncs { batch = 64usize }
     while true {
         first := 0usize
         with q := pool.lock() {
             if !q.valid || q.next >= count { return }
             first = q.next
-            q.next = first + ValidationBatch
+            q.next = first + batch
         }
-        end := first + ValidationBatch
+        end := first + batch
         if end > count { end = count }
         if !program.validate_functions(executable, first, end) {
             with q := pool.lock() { q.valid = false }

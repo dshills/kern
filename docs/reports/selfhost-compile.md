@@ -63,7 +63,9 @@ Each of its 14 LLVM jobs takes 76 to 99 ms on its own, after about
   called. Removing them cut the compiler's build CPU by 11% and its debug
   executable by 18%.
 - **Parallel validation.** Checking the compiler's IR took 35 ms on one thread.
-  Programs with at least 1,024 functions now share that work.
+  Programs with at least 1,024 functions share that work. The validator
+  also parallelizes programs with 128–1,023 functions when they contain
+  at least 16,384 IR steps. See the [measurements](optimization-journal.md#scheduling-validation-by-ir-volume).
 
 Without splitting and pruning, all six programs compared had byte-identical
 executables. With them, 22 workloads ran in the same number of

@@ -1809,3 +1809,39 @@ M4 moved 460.62 → 470.76 ms (6 of 12) then 439.40 → 429.31 ms
 (11 of 16) starting with the candidate. Spotlight indexing was active
 between runs. Mac end-to-end impact is inconclusive. Repeated execution
 checksums agreed throughout. No runtime speedup attributed to validation.
+
+M1 Pro independently reversed just the 13 packed validation files.
+Release emission fell 35.304 → 33.671 ms for krg and 329.609 → 313.589
+for Kern, ten wins each and identical LLVM. The join test passed under
+native and interpreter in both modes. Linux also passed TestSelfhostIR.
+
+A separate scratch trial kept Arena.grow cold and out of line. Across 60
+alternating pairs arena_ast moved 9.063 → 9.047 ms on M4, 8.968 → 8.973
+on Linux with the IR tests running. No compelling gain, discarded.
+
+### Scheduling validation by IR volume
+
+Compared with packed joins (`558c092b`). Functions vary widely in size.
+For 128–1023 functions, parallelize at 16,384 steps and give each
+worker 16 functions at a time. Retain 64 per batch for 1024+ functions.
+Using 16 everywhere gave no consistent benefit on the compiler.
+The smaller inputs still run serially.
+
+Release LLVM emission in ms, same two warmups and ten alternating pairs.
+All outputs matched byte for byte.
+
+| Machine | Generated | krg | kawk | Forge | kzip | Compiler |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M4 Pro | 52.55 → 48.38 | 26.34 → 25.43 | 36.58 → 34.78 | 19.39 → 18.76 | 25.76 → 25.59 | 242.41 → 247.47 |
+| Linux | 54.45 → 50.64 | 23.29 → 21.65 | 34.36 → 31.90 | 16.41 → 15.88 | 20.23 → 20.51 | 262.98 → 261.05 |
+| M1 Pro | — | 33.74 → 32.80 | 47.32 → 45.13 | — | — | — |
+
+krg and kawk won 59 of 60 pairs across the three machines. No consistent
+change on kzip or the compiler, which retain their previous scheduling.
+Full generated release builds moved 390.34 → 393.33 ms on M4 (5/12)
+and 349.13 → 347.87 on Linux (8/12). LLVM and linking still dominate.
+
+Both M4 and Linux passed 186 native tests in debug and release, no live
+debug allocations, plus bounds, budget and proof integration tests.
+M1 Pro passed the new partial-batch rejection test on both engines and
+optimization modes. M4 passed the interpreter check too.

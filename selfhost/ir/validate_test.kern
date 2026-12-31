@@ -1642,3 +1642,27 @@ func test_ir_packed_joins() {
     expect(!propagate(states, 1usize, path, queue, owners))
     expect(queue.len() == 2usize)
 }
+
+func test_ir_validation_batches() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    at := zero[Span]()
+    // 127 bodies of 128 steps each fall just below the threshold.
+    for i in 0usize..129usize {
+        fn := NewFunction(str.String.from("demo.block"), 0usize, Void, 0usize)
+        entry := fn.label()
+        fn.start(entry, at)
+        for j in 0usize..126usize {
+            id := fn.literal(U64, 1u64, false, at)
+            drop(id)
+        }
+        fn.effect(Return, 0usize, 0usize, 0usize, at)
+        if i == 127usize { expect(!p.parallel_validation()) }
+        p.Funcs.push(fn)
+    }
+    // An invalid final partial batch must invalidate the whole module.
+    expect(p.parallel_validation())
+    expect(p.valid())
+    p.Funcs.at(128usize).effect(Return, 0usize, 0usize, 0usize, at)
+    expect(!p.valid())
+}
