@@ -195,7 +195,7 @@ impl Function {
             if !sequence(program.Layouts, x) || program.Layouts.get(x - Aggregate).Fields.as_view()[0usize] != Byte || self.operand(ready, s.y) != Word(program.Narrow) { return false }
             if op < StoreLE { return s.ty >= S32 && s.ty < Float }
             v := self.operand(ready, s.z)
-            return s.ty == Void && v >= S32 && v < Float
+            return s.ty == Void && v >= S32 && v < Float && !self.immutable_table(program, s.x)
         }
         if op >= BitAnd && op <= Rem {
             if x < S32 || x >= Float || s.ty != x { return false }
@@ -295,8 +295,17 @@ impl Function {
             i = i + 1usize
         }
         if !closed || count != self.labels.len() || self.labels.as_view()[0usize] != 0usize { return false }
-        pending := self.field_start(program.Layouts, self.params)
-        owners.resize(pending, false)
+        // Before output specialization, definite initialization intersects
+        // at joins. Afterwards each version must agree on the live fields
+        // of owning outputs or a later write could skip a required drop.
+        for j in 0usize..self.params {
+            slot := self.Slots.as_view()[j]
+            if slot.Output {
+                count_fields := output_width(program.Layouts, slot.ty)
+                owners.resize(owners.len() + count_fields, self.outputs_lowered && Owns(program.Layouts, slot.ty))
+            }
+        }
+        pending := owners.len()
         // Pending calls need their own dominance bits. The returned Result
         // may already have been consumed, or the function may return void.
         if has_destinations { owners.resize(pending + self.code.len(), false) }

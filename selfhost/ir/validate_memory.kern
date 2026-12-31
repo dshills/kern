@@ -370,7 +370,9 @@ impl Function {
         }
         if s.op == Return {
             if self.Result != Void && !self.consume(owners, ready, s.x) { return false }
-            for i in 0usize..len(owners) {
+            // Only slots and SSA results belong to this frame. Live
+            // output fields pass to the caller on a successful return.
+            for i in 0usize..(self.Slots.len() + self.code.len()) {
                 if owners[i] && ready.as_view()[i] { return false }
             }
         }

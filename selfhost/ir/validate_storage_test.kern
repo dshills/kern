@@ -1,0 +1,89 @@
+module ir
+import "std/str"
+
+func test_ir_storage_endian_writes() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    array := NewLayout(Fixed, "array", 4usize, false)
+    array.Fields.push(Byte)
+    array.ABI = array.measure(p.Layouts)
+    p.Layouts.push(array)
+    seq := NewLayout(Sequence, "slice", 0usize, false)
+    seq.Fields.push(Byte)
+    seq.ABI = seq.measure(p.Layouts)
+    p.Layouts.push(seq)
+    slice := Aggregate + 1usize
+    at := zero[Span]()
+    byte := p.Data.add(Number(Byte, 0u64, false, at))
+    bytes := [byte, byte, byte, byte]
+    root := p.Data.group(Aggregate, bytes, at)
+    p.Tables.push(Table { Ty: Aggregate, Root: root, ThreadLocal: true })
+    fn := NewFunction(str.String.from("demo.main"), 0usize, Void, 0usize)
+    first := fn.label()
+    fn.start(first, at)
+    fn.Strings.push(str.String.from("abcd"))
+    text := fn.emit(Op(Bytes, slice, 0usize, 0usize, 0usize, at))
+    base := fn.emit(Op(TableAddr, Aggregate, 0usize, 0usize, 0usize, at))
+    full := fn.emit(Op(Slice, slice, base, 0usize, 0usize, at))
+    part := fn.emit(Op(Slice, slice, full, 0usize, 0usize, at))
+    index := fn.literal(U64, 0u64, false, at)
+    value := fn.emit(Op(LoadBE, U32, text, index, 0usize, at))
+    write := fn.code.len()
+    fn.effect(StoreLE, part, index, value, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(fn)
+    for op in [StoreLE, StoreBE] {
+        with step := p.Funcs.at(0usize).code.at(write) { step.op = op; step.x = part }
+        with table := p.Tables.at(0usize) { table.ThreadLocal = true }
+        expect(p.valid())
+        with table := p.Tables.at(0usize) { table.ThreadLocal = false }
+        expect(!p.valid())
+        with step := p.Funcs.at(0usize).code.at(write) { step.x = text }
+        expect(!p.valid())
+    }
+}
+
+func test_ir_storage_output_join() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    vec := NewLayout(Vector, "Vec", 0usize, true)
+    vec.Fields.push(U64)
+    p.Layouts.push(vec)
+    pair := NewLayout(Record, "Pair", 2usize, true)
+    pair.Fields.push(Aggregate)
+    pair.Fields.push(U64)
+    p.Layouts.push(pair)
+    fn := NewFunction(str.String.from("demo.build"), 0usize, Void, 1usize)
+    fn.output_slot(1usize, Aggregate + 1usize)
+    at := zero[Span]()
+    entry := fn.label()
+    empty := fn.label()
+    partial := fn.label()
+    join := fn.label()
+    fn.start(entry, at)
+    c := fn.literal(Bool, 0u64, false, at)
+    branch := fn.code.len()
+    fn.effect(Branch, c, empty, partial, at)
+    fn.start(empty, at)
+    fn.effect(Jump, join, 0usize, 0usize, at)
+    fn.start(partial, at)
+    old := fn.emit(Op(VecNew, Aggregate, 0usize, 0usize, 0usize, at))
+    fn.effect(InitOut, 0usize, old, 1usize, at)
+    fn.effect(Jump, join, 0usize, 0usize, at)
+    fn.start(join, at)
+    fresh := fn.emit(Op(VecNew, Aggregate, 0usize, 0usize, 0usize, at))
+    fn.effect(InitOut, 0usize, fresh, 1usize, at)
+    n := fn.literal(U64, 7u64, false, at)
+    fn.effect(InitOut, 0usize, n, 2usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    // Before specializing outputs this join is legal. After specialization
+    // the partial arm must drop its previous vector before replacing it.
+    fn.outputs_lowered = true
+    expect(!fn.validate(p))
+    with step := fn.code.at(branch) { step.y = partial; step.z = empty }
+    expect(!fn.validate(p))
+    fn.outputs_lowered = false
+    expect(fn.specialize_outputs(p.Layouts))
+    expect(fn.validate(p))
+}

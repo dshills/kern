@@ -210,8 +210,12 @@ impl Typing {
             subst.push(Argument { variable: self.symbols.as_view()[b.iface].self_type, actual: recv })
             result := self.specialize(method, subst)
             if result.params != 0usize {
-                result.owner_params = self.symbols.as_view()[b.iface].params
-                result.owner_args = b.args
+                // The signature is specialized now, but method bounds are
+                // checked after inference. Carry Self alongside the interface
+                // parameters so a bound such as Source[Self] uses the caller's type.
+                iface := self.symbols.as_view()[b.iface]
+                result.owner_params = self.intern(LINK, 0usize, iface.self_type, iface.params)
+                result.owner_args = self.intern(LINK, 0usize, recv, b.args)
             }
             return result
         }
