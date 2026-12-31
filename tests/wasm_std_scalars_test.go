@@ -1,10 +1,6 @@
 package tests
 
-import (
-	"os/exec"
-	"path/filepath"
-	"testing"
-)
+import "testing"
 
 // Combined Wasm regression covering the allocation-free scalar and value
 // modules std/math, std/geometry, std/noise, std/spatial and std/uuid. Extreme
@@ -329,28 +325,5 @@ for (const [hi, lo] of [
 // and have no host dependency, so all five must compile and pass on wasm32 and
 // wasm64 in both debug and release builds.
 func TestWasmStdScalars(t *testing.T) {
-	for _, arch := range []string{"wasm32", "wasm64"} {
-		t.Run(arch, func(t *testing.T) { testWasmStdScalars(t, arch) })
-	}
-}
-
-func testWasmStdScalars(t *testing.T, arch string) {
-	dir, write, run := selfhostJSONProject(t)
-	write("lib.kern", wasmStdScalarsLibrary)
-	write("kern.mod", `{"entry":"lib.kern","target":"`+arch+`"}`)
-	// Availability is a check of the source and needs no Wasm toolchain.
-	run(0, new(any), "check")
-
-	node, engine := wasmTestTools(t, arch, wasmMemoryAPI)
-	for _, opt := range []string{"debug", "release"} {
-		module := filepath.Join(dir, opt+".wasm")
-		sourceCommand(t, dir, nil, 0, "build", "--opt="+opt, "-o", module)
-		if !engine {
-			t.Logf("%s %s built but not run: no engine", arch, opt)
-			continue
-		}
-		if out, err := exec.CommandContext(t.Context(), node, "--input-type=module", "-e", wasmStdScalarsHost, module, arch).CombinedOutput(); err != nil {
-			t.Fatalf("%s: %v\n%s", opt, err, out)
-		}
-	}
+	testWasmStdLibrary(t, wasmStdScalarsLibrary, wasmStdScalarsHost)
 }

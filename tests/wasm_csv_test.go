@@ -1,10 +1,6 @@
 package tests
 
-import (
-	"os/exec"
-	"path/filepath"
-	"testing"
-)
+import "testing"
 
 // The library exports a Writer to Reader round trip and both constructors.
 // round_trip returns 0, or the number of the step that went wrong.
@@ -89,28 +85,5 @@ for (const name of ["reader", "writer"]) {
 // std/csv has no host dependency, so Reader and Writer must be available to
 // Wasm libraries of both widths. A rejected delimiter still traps there.
 func TestWasmCSV(t *testing.T) {
-	for _, arch := range []string{"wasm32", "wasm64"} {
-		t.Run(arch, func(t *testing.T) { testWasmCSV(t, arch) })
-	}
-}
-
-func testWasmCSV(t *testing.T, arch string) {
-	dir, write, run := selfhostJSONProject(t)
-	write("lib.kern", wasmCSVLibrary)
-	write("kern.mod", `{"entry":"lib.kern","target":"`+arch+`"}`)
-	// Availability is a check of the source and needs no Wasm toolchain.
-	run(0, new(any), "check")
-
-	node, engine := wasmTestTools(t, arch, wasmMemoryAPI)
-	for _, opt := range []string{"debug", "release"} {
-		module := filepath.Join(dir, opt+".wasm")
-		sourceCommand(t, dir, nil, 0, "build", "--opt="+opt, "-o", module)
-		if !engine {
-			t.Logf("%s %s built but not run: no engine", arch, opt)
-			continue
-		}
-		if out, err := exec.CommandContext(t.Context(), node, "--input-type=module", "-e", wasmCSVHost, module, arch).CombinedOutput(); err != nil {
-			t.Fatalf("%s: %v\n%s", opt, err, out)
-		}
-	}
+	testWasmStdLibrary(t, wasmCSVLibrary, wasmCSVHost)
 }
