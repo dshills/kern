@@ -120,26 +120,26 @@ The two freestanding targets give the same list.
 
 | library function | hosted-only entries it reaches |
 |---|---|
-| `ArenaIn` | `kern_mem_page_size`, `kern_mem_unmap` |
+| `ArenaIn.destructor` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `ArenaIn.release` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `ArenaIn.try_alloc` | `kern_mem_map`, `kern_mem_page_size`, `kern_mem_unmap` |
 | `ArenaIn.try_grow` | `kern_mem_map`, `kern_mem_page_size`, `kern_mem_unmap` |
-| `BoxIn` | `kern_mem_page_size`, `kern_mem_unmap` |
+| `BoxIn.destructor` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `BoxIn.release` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `BoxIn.try_new_in` | `kern_mem_map`, `kern_mem_page_size` |
 | `BufReader.fill` | `kern_io_read`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_read` |
 | `BufReader.read_line` | `kern_io_read`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_read` |
-| `BufWriter` | `kern_io_err_code`, `kern_io_flush_stdout`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
+| `BufWriter.destructor` | `kern_io_err_code`, `kern_io_flush_stdout`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
 | `BufWriter.drain` | `kern_io_err_code`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
 | `BufWriter.flush` | `kern_io_err_code`, `kern_io_flush_stdout`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
 | `BufWriter.into_inner` | `kern_io_close`, `kern_io_err_code`, `kern_io_write`, `kern_proc_close`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
 | `BufWriter.write` | `kern_io_err_code`, `kern_io_write`, `kern_proc_errno`, `kern_proc_fault_take`, `kern_proc_write` |
-| `Channel` | `kern_io_close`, `kern_net_close` |
 | `Channel.acquire` | `kern_park` |
 | `Channel.await_item` | `kern_park` |
 | `Channel.await_item_ns` | `kern_park_ns` |
 | `Channel.await_space` | `kern_park` |
 | `Channel.close` | `kern_unpark_all` |
+| `Channel.destructor` | `kern_io_close`, `kern_net_close` |
 | `Channel.gave` | `kern_unpark_one` |
 | `Channel.len` | `kern_park`, `kern_unpark_one` |
 | `Channel.recv` | `kern_park`, `kern_unpark_one` |
@@ -203,7 +203,7 @@ The two freestanding targets give the same list.
 | `File.write_all` | `kern_io_write` |
 | `LineBuf.read_line` | `kern_io_read` |
 | `Logger.emit` | `kern_io_err_code` |
-| `MapIn` | `kern_mem_page_size`, `kern_mem_unmap` |
+| `MapIn.destructor` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `MapIn.drop_table` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `MapIn.free_table` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `MapIn.release` | `kern_mem_page_size`, `kern_mem_unmap` |
@@ -231,7 +231,7 @@ The two freestanding targets give the same list.
 | `Poller.wait_timeout` | `kern_net_poller_wait` |
 | `Poller.watch` | `kern_io_err_code`, `kern_net_poller_set`, `kern_signal_fd` |
 | `Pool.seed_generation` | `kern_test_require_hooks` |
-| `PoolIn` | `kern_mem_page_size`, `kern_mem_unmap` |
+| `PoolIn.destructor` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `PoolIn.release` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `PoolIn.try_alloc` | `kern_mem_map`, `kern_mem_page_size`, `kern_mem_unmap` |
 | `PoolIn.try_grow` | `kern_mem_map`, `kern_mem_page_size`, `kern_mem_unmap` |
@@ -316,12 +316,12 @@ The two freestanding targets give the same list.
 | `UnixStream.set_recv_buffer` | `kern_net_set_opt` |
 | `UnixStream.set_send_buffer` | `kern_net_set_opt` |
 | `UnixStream.write_all` | `kern_net_send` |
-| `Vec` | `kern_io_close`, `kern_join_drop`, `kern_net_close`, `kern_proc_close`, `kern_proc_release`, `kern_shared_drop`, `kern_thread_drop` |
 | `Vec.clear` | `kern_io_close`, `kern_join_drop`, `kern_net_close`, `kern_proc_close`, `kern_proc_release`, `kern_shared_drop`, `kern_thread_drop` |
+| `Vec.destructor` | `kern_io_close`, `kern_join_drop`, `kern_net_close`, `kern_proc_close`, `kern_proc_release`, `kern_shared_drop`, `kern_thread_drop` |
 | `Vec.release` | `kern_io_close`, `kern_join_drop`, `kern_net_close`, `kern_proc_close`, `kern_proc_release`, `kern_shared_drop`, `kern_thread_drop` |
 | `Vec.remove_prefix` | `kern_net_close` |
 | `Vec.try_with_capacity` | `kern_shared_drop` |
-| `VecIn` | `kern_mem_page_size`, `kern_mem_unmap` |
+| `VecIn.destructor` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `VecIn.release` | `kern_mem_page_size`, `kern_mem_unmap` |
 | `VecIn.seed_len` | `kern_test_require_hooks` |
 | `VecIn.try_grow` | `kern_mem_map`, `kern_mem_page_size`, `kern_mem_unmap` |

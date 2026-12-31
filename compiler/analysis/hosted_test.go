@@ -311,3 +311,60 @@ func main() {}
 		}
 	}
 }
+
+// Generic destructors keep their `.destructor` suffix in the library map
+// while normal generic methods and user-site diagnostics stay unchanged.
+func TestHostedOnlyGenericDestructors(t *testing.T) {
+	const src = `module m
+import "std/io"
+import "std/mem"
+func use_arena() {
+    a := ArenaIn[u64, mem.PageAllocator].new_in(mem.PageAllocator.new())
+    r := a.try_alloc(1u64)
+}
+func use_box() {
+    b := BoxIn[u64, mem.PageAllocator].try_new_in(1u64, mem.PageAllocator.new())
+}
+func use_writer(w: own io.BufWriter[io.File]) {
+    r := w.flush()
+}
+func use_vec(v: own Vec[io.File]) {}
+func main() {}
+`
+	wantMsg := func(call, name, entries string) string {
+		return call + ": call to `" + name + "` needs the hosted runtime (" + entries + "), which a freestanding image does not have"
+	}
+	wantDiags := []string{
+		wantMsg("a := ArenaIn[u64, mem.PageAllocator].new_in(mem.PageAllocator.new())", "an operation", "`kern_mem_page_size` and 1 more"),
+		wantMsg("a.try_alloc(1u64)", "ArenaIn.try_alloc", "`kern_mem_map` and 2 more"),
+		wantMsg("b := BoxIn[u64, mem.PageAllocator].try_new_in(1u64, mem.PageAllocator.new())", "an operation", "`kern_mem_page_size` and 1 more"),
+		wantMsg("BoxIn[u64, mem.PageAllocator].try_new_in(1u64, mem.PageAllocator.new())", "BoxIn.try_new_in", "`kern_mem_map` and 1 more"),
+		wantMsg("w: own io.BufWriter[io.File]", "an operation", "`kern_io_close` and 2 more"),
+		wantMsg("w.flush()", "BufWriter.flush", "`kern_io_err_code` and 1 more"),
+		wantMsg("v: own Vec[io.File]", "an operation", "`kern_io_close`"),
+	}
+	for _, level := range []string{"debug", "release"} {
+		res, got := hosted(t, src, level)
+		if !reflect.DeepEqual(got, wantDiags) {
+			t.Errorf("%s diagnostics:\n got %q\nwant %q", level, got, wantDiags)
+		}
+		for _, bad := range []string{"ArenaIn", "BoxIn", "BufWriter", "Vec"} {
+			if entries, ok := res.Library[bad]; ok {
+				t.Errorf("%s: truncated destructor key %q present with %v", level, bad, entries)
+			}
+		}
+		for _, want := range []string{
+			"ArenaIn.destructor",
+			"ArenaIn.try_alloc",
+			"BoxIn.destructor",
+			"BoxIn.try_new_in",
+			"BufWriter.destructor",
+			"BufWriter.flush",
+			"Vec.destructor",
+		} {
+			if len(res.Library[want]) == 0 {
+				t.Errorf("%s: missing expected library entry %q in %v", level, want, res.Library)
+			}
+		}
+	}
+}

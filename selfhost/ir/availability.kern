@@ -14,21 +14,37 @@ func add_symbol(entries: edit[Vec[str.String]], symbol: view[]u8) -> bool {
     return true
 }
 
+// Drop type arguments and the prelude prefix while keeping a generic
+// type's `.destructor` suffix intact.
+func source_name(name: view[]u8) -> str.String {
+    start := 0usize
+    if str.starts_with(name, "core.") { start = 5usize }
+    end := len(name)
+    dtor := false
+    match str.find_byte(name[start:], 91u8) {
+        Some(i) => {
+            end = start + i
+            dtor = str.ends_with(name, ".destructor")
+        }
+        None => {}
+    }
+    result := str.String.from(name[start:end])
+    if dtor { result.push_str(".destructor") }
+    return result
+}
+
 func report_use(uses: edit[Vec[RuntimeUse]], fn: view[Function], step: Step, name: view[]u8, symbol: view[]u8) {
     at := step.at
     if at.Start == 0usize && at.End == 0usize { at = fn.Declaration }
     file := source_file(fn.File, step)
-    start := 0usize
-    if str.starts_with(name, "core.") { start = 5usize }
-    end := len(name)
-    match str.find_byte(name, 91u8) { Some(i) => end = i; None => {} }
+    label := source_name(name)
     // Multiple specializations of a generic body share a source site.
     for i in 0usize..uses.len() {
         with site := uses.at(i) {
             if site.File == file && site.At.Start == at.Start && site.At.End == at.End {
                 // Several different implicit operations can share one
                 // enclosing declaration. No single method names them all.
-                if !site.Name.equals(name[start:end]) { site.Name = str.String.from("an operation") }
+                if !site.Name.equals(label.as_view()) { site.Name = str.String.from("an operation") }
                 add_symbol(site.Entries, symbol)
                 return
             }
@@ -36,7 +52,7 @@ func report_use(uses: edit[Vec[RuntimeUse]], fn: view[Function], step: Step, nam
     }
     entries := Vec[str.String].new()
     entries.push(str.String.from(symbol))
-    uses.push(RuntimeUse { File: file, At: at, Name: str.String.from(name[start:end]), Entries: entries })
+    uses.push(RuntimeUse { File: file, At: at, Name: label, Entries: entries })
 }
 
 func runtime_op(op: usize) -> bool {

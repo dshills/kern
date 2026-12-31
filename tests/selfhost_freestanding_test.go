@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/dshills/kern/compiler/backend/native"
+	"github.com/dshills/kern/compiler/source"
 )
 
 // Boot the actual output of the Kern driver. The fixture transcript checks
@@ -318,5 +319,42 @@ func main() {}
 	program := sourceCommand(t, dir, nil, 0, "emit-llvm", "--std", std, "app.kern")
 	if !bytes.Contains(program, []byte("call ptr @kern_mutex_lock(")) || bytes.Contains(program, []byte("call ptr @kern_mutex_data(")) {
 		t.Fatal("expected lock to supply the data pointer directly")
+	}
+}
+
+// Generic library destructors and generic methods report matching freestanding
+// diagnostics in the Go seed and self-hosted compilers.
+func TestSelfhostFreestandingGenericDestructorParity(t *testing.T) {
+	_, write, run := selfhostJSONProject(t)
+	const src = `module fs
+import "std/io"
+import "std/mem"
+func use_arena() {
+    a := ArenaIn[u64, mem.PageAllocator].new_in(mem.PageAllocator.new())
+    r := a.try_alloc(1u64)
+}
+func use_box() {
+    b := BoxIn[u64, mem.PageAllocator].try_new_in(1u64, mem.PageAllocator.new())
+}
+func use_writer(w: own io.BufWriter[io.File]) {
+    r := w.flush()
+}
+func use_vec(v: own Vec[io.File]) {}
+func main() {}
+`
+	write("app.kern", src)
+	fs := []*source.File{{Name: "app.kern", Bytes: []byte(src)}}
+	for _, level := range []string{"debug", "release"} {
+		goDiags := checkFilesAt(fs, "freestanding", level)
+		shDiags := run(2, new(any), "check", "--env=freestanding", "--opt="+level, "app.kern")
+		if len(shDiags) != len(goDiags) {
+			t.Fatalf("%s: selfhost %d diagnostics != go %d\nselfhost: %+v\ngo: %+v", level, len(shDiags), len(goDiags), shDiags, goDiags)
+		}
+		for i, g := range goDiags {
+			s := shDiags[i]
+			if s.Code != g.Code || s.Span.Start != g.Span.Start || s.Span.End != g.Span.End || s.Message != g.Message {
+				t.Fatalf("%s site %d mismatch:\nselfhost: %+v\ngo:       %+v", level, i, s, g)
+			}
+		}
 	}
 }

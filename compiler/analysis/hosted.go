@@ -253,11 +253,15 @@ func nameOf(in ir.Instr) string {
 }
 
 // sourceName drops a function's type arguments and the prelude's module
-// prefix, which source never writes: `Vec.push[T=u8]` is `Vec.push`, and
-// `core.now_ns` is `now_ns`.
+// prefix, which source never writes: `Vec.push[T=u8]` is `Vec.push`,
+// `Vec[u8].destructor` is `Vec.destructor`, and `core.now_ns` is `now_ns`.
 func sourceName(name string) string {
 	if i := strings.IndexByte(name, '['); i >= 0 {
-		name = name[:i]
+		if strings.HasSuffix(name, ".destructor") {
+			name = name[:i] + ".destructor"
+		} else {
+			name = name[:i]
+		}
 	}
 	return strings.TrimPrefix(name, "core.")
 }

@@ -1,0 +1,43 @@
+module ir
+import "std/str"
+
+// Generic destructors keep their `.destructor` suffix while normal generic
+// methods and prelude functions drop type arguments and the `core.` prefix.
+func test_availability_source_name() {
+    expect(source_name("Vec.push[T=u8]").equals("Vec.push"))
+    expect(source_name("core.Vec.push[T=Option[u8]]").equals("Vec.push"))
+    expect(source_name("core.now_ns").equals("now_ns"))
+    expect(source_name("time.wall_nanos").equals("time.wall_nanos"))
+    expect(source_name("BufWriter.flush[W=io.File]").equals("BufWriter.flush"))
+    expect(source_name("File.destructor").equals("File.destructor"))
+    expect(source_name("Vec[u8].destructor").equals("Vec.destructor"))
+    expect(source_name("core.Vec[u8].destructor").equals("Vec.destructor"))
+    expect(source_name("Vec[Option[io.File]].destructor").equals("Vec.destructor"))
+    expect(source_name("io.BufWriter[io.File].destructor").equals("io.BufWriter.destructor"))
+    expect(source_name("ArenaIn[u64,mem.PageAllocator].destructor").equals("ArenaIn.destructor"))
+    expect(source_name("MapIn[String,Vec[u8],PageAllocator].destructor").equals("MapIn.destructor"))
+}
+
+// Specializations of one generic destructor or method merge under the same
+// source name at a shared site; distinct names collapse to `an operation`.
+func test_availability_report_use_names() {
+    uses := Vec[RuntimeUse].new()
+    fn := NewFunction(str.String.from("demo.main"), 0usize, Void, 0usize)
+    dtor_step := Op(Call, Void, 0usize, 0usize, 0usize, Span { Start: 10usize, End: 20usize })
+    report_use(uses, fn, dtor_step, "Vec[io.File].destructor", "kern_io_close")
+    report_use(uses, fn, dtor_step, "Vec[net.TcpStream].destructor", "kern_net_close")
+    expect(uses.len() == 1usize)
+    expect(uses.get(0usize).Name.equals("Vec.destructor"))
+    expect(uses.get(0usize).Entries.len() == 2usize)
+
+    method_step := Op(Call, Void, 0usize, 0usize, 0usize, Span { Start: 30usize, End: 40usize })
+    report_use(uses, fn, method_step, "BufWriter.flush[W=io.File]", "kern_io_write")
+    report_use(uses, fn, method_step, "BufWriter.flush[W=process.Pipe]", "kern_proc_write")
+    expect(uses.len() == 2usize)
+    expect(uses.get(1usize).Name.equals("BufWriter.flush"))
+    expect(uses.get(1usize).Entries.len() == 2usize)
+
+    // A different method at the same site still collapses to `an operation`.
+    report_use(uses, fn, dtor_step, "Vec.clear[T=io.File]", "kern_io_close")
+    expect(uses.get(0usize).Name.equals("an operation"))
+}
