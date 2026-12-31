@@ -144,6 +144,12 @@ Look for `sum = 50`, two passing stack tests and `12` from the
 [AWK interpreter](../examples/kawk/corpus/README.md). The sum loop skips
 five. The test filter includes the case that pushes past capacity.
 
+`--run` searches the qualified name, including the module. For
+example, `--run='^stack\.(?i:test_push_)'` ignores case only in the test
+prefix. Use `\p{L}` for Unicode letters. Word boundaries and `\w` follow
+Go's ASCII word rules. See [test filters](../selfhost/resolve/filter.kern)
+for the matcher used by both test discovery and regression replay.
+
 The same AWK program also runs directly in the Kern interpreter.
 
 ```sh

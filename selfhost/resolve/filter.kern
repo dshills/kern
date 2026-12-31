@@ -1,133 +1,105 @@
-// Test names are UTF-8 identifiers joined by a dot. Adapt the common
-// Go regexp operations on those names to the byte-oriented Kern matcher.
+// --run is a boolean search over qualified names. Keep the byte-oriented
+// POSIX semantics of std/regex separate. This machine consumes one rune at
+// a time, shares character sets across repeats and never backtracks.
 module resolve
-import "std/regex"
 import "std/str"
 
-struct TestFilter nocopy { pattern: Option[regex.Regex] }
+struct TestFilter nocopy { pattern: Option[FilterProgram] }
+struct FilterProgram nocopy { code: Vec[FilterOp]; sets: Vec[FilterTerm] }
 
-// A qualified name is already valid UTF-8. Match whole runes, so a dot
-// or a repeated non-ASCII literal never consumes part of a name.
-func nonascii(o: edit[str.String]) {
-    o.push_str("[\\xc2-\\xdf][\\x80-\\xbf]|[\\xe0-\\xef][\\x80-\\xbf]{2}|[\\xf0-\\xf4][\\x80-\\xbf]{3}")
+// Relative jumps let counted repetitions copy a complete subexpression.
+union FilterOp {
+    Skip(delta: usize)
+    Fork(delta: usize)
+    Loop(delta: usize)
+    Assert(kind: u8)
+    Consume(first: usize, end: usize, folded: bool, negative: bool)
 }
 
-func filter_escape(s: view[]u8, at: usize, bracket: bool, o: edit[str.String]) -> usize {
-    if at + 1usize >= len(s) { return 0usize }
-    c := s[at + 1usize]
-    if !bracket && (c == 65u8 || c == 122u8) {
-        if c == 65u8 { o.push(94u8) } else { o.push(36u8) }
-    } else if c == 100u8 || c == 119u8 || c == 115u8 || c == 68u8 || c == 87u8 || c == 83u8 {
-        negative := c < 97u8
-        if negative && bracket { return 0usize }
-        if negative { o.push_str("([^\\x80-\\xff") } else if !bracket { o.push(91u8) }
-        if c == 100u8 || c == 68u8 { o.push_str("0-9") }
-        if c == 119u8 || c == 87u8 { o.push_str("a-zA-Z0-9_") }
-        if c == 115u8 || c == 83u8 { o.push_str("\\t\\n\\f\\r ") }
-        if !bracket { o.push(93u8) }
-        if negative { o.push(124u8); nonascii(o); o.push(41u8) }
-    } else if c == 120u8 {
-        // Byte escapes outside ASCII could select a continuation byte.
-        if at + 3usize >= len(s) || regex.hex_value(s[at + 2usize]) >= 8u32 ||
-            regex.hex_value(s[at + 3usize]) >= 16u32 { return 0usize }
-        o.push_str(s[at:at + 4usize])
-        return at + 4usize
-    } else {
-        o.push_str(s[at:at + 2usize])
-    }
-    return at + 2usize
+struct FilterScratch nocopy { seen: Vec[usize]; active: Vec[usize]; pending: Vec[usize] }
+
+func filter_scratch() -> FilterScratch {
+    return FilterScratch { seen: Vec[usize].new(), active: Vec[usize].new(), pending: Vec[usize].new() }
 }
 
-func filter_class(s: view[]u8, start: usize, o: edit[str.String]) -> usize {
-    i := start + 1usize
-    negative := i < len(s) && s[i] == 94u8
-    if negative { o.push_str("([^\\x80-\\xff"); i = i + 1usize } else { o.push(91u8) }
-    first := i
-    while i < len(s) {
-        c := s[i]
-        if c == 93u8 && i != first {
-            o.push(93u8)
-            if negative { o.push(124u8); nonascii(o); o.push(41u8) }
-            return i + 1usize
+// Word boundaries use ASCII even under (?i). Qualified names have no
+// newlines, so multiline and dot-all have no observable effect.
+func filter_word(r: u32) -> bool {
+    return (r >= 65u32 && r <= 90u32) || (r >= 97u32 && r <= 122u32) ||
+        (r >= 48u32 && r <= 57u32) || r == 95u32
+}
+
+func filter_assert(kind: u8, start: bool, end: bool, boundary: bool) -> bool {
+    if kind == 94u8 { return start }
+    if kind == 36u8 { return end }
+    if kind == 98u8 { return boundary }
+    return !boundary
+}
+
+impl FilterProgram {
+    func search(view self, name: view[]u8, sc: edit[FilterScratch]) -> bool {
+        sc.active.clear()
+        sc.seen.clear()
+        sc.seen.resize(self.code.len(), 0usize)
+        at := 0usize
+        prev := false
+        while true {
+            r := zero[str.Rune]()
+            if at < len(name) {
+                match str.utf8_decode(name, at) {
+                    Some(next) => r = next
+                    None => return false
+                }
+            }
+            word := filter_word(r.code)
+            sc.pending.clear()
+            // Start another unanchored search at every rune boundary.
+            sc.active.push(0usize)
+            i := 0usize
+            while i < sc.active.len() {
+                pc := sc.active.as_view()[i]
+                i = i + 1usize
+                if pc == self.code.len() { return true }
+                // Visit each state at most once per position, even for
+                // loops whose bodies can match the empty string.
+                if sc.seen.as_view()[pc] == at + 1usize { continue }
+                with mark := sc.seen.at(pc) { mark = at + 1usize }
+                op := self.code.as_view()[pc]
+                match op {
+                    Skip(delta) => sc.active.push(pc + delta)
+                    Fork(delta) => { sc.active.push(pc + 1usize); sc.active.push(pc + delta) }
+                    Loop(delta) => { sc.active.push(pc + 1usize); sc.active.push(pc - delta) }
+                    Assert(kind) => {
+                        if filter_assert(kind, at == 0usize, at == len(name), prev != word) { sc.active.push(pc + 1usize) }
+                    }
+                    Consume(first, end, folded, negative) => {
+                        if at < len(name) && filter_member(self.sets.as_view()[first:end], r.code, folded) != negative {
+                            sc.pending.push(pc + 1usize)
+                        }
+                    }
+                }
+            }
+            if at == len(name) { return false }
+            sc.active.clear()
+            sc.active.extend(sc.pending.as_view())
+            prev = word
+            at = at + r.len
         }
-        if c == 92u8 {
-            i = filter_escape(s, i, true, o)
-            if i == 0usize { return 0usize }
-        } else if c == 91u8 && i + 1usize < len(s) && s[i + 1usize] == 58u8 {
-            end := i + 2usize
-            while end + 1usize < len(s) && !(s[end] == 58u8 && s[end + 1usize] == 93u8) { end = end + 1usize }
-            if end + 1usize >= len(s) { return 0usize }
-            o.push_str(s[i:end + 2usize])
-            i = end + 2usize
-        } else {
-            if c >= 128u8 { return 0usize }
-            if i == first && negative && (c == 93u8 || c == 45u8) { o.push(92u8) }
-            o.push(c)
-            i = i + 1usize
-        }
+        return false
     }
-    return 0usize
 }
 
 impl TestFilter {
     func compile(edit self, s: view[]u8) -> bool {
-        opts := regex.options()
-        i := 0usize
-        if str.starts_with(s, "(?i)") { opts.ignore_case = true; i = 4usize }
-        translated := str.String.new()
-        repeated := false
-        while i < len(s) {
-            c := s[i]
-            if c == 42u8 || c == 43u8 || c == 63u8 || (c == 123u8 && regex.interval_at(s, i).found) {
-                if repeated { return false }
-                repeated = true
-                end := i + 1usize
-                if c == 123u8 { end = regex.interval_at(s, i).end }
-                translated.push_str(s[i:end])
-                i = end
-                // Greediness cannot affect a boolean match.
-                if i < len(s) && s[i] == 63u8 { i = i + 1usize }
-                continue
-            }
-            repeated = false
-            if c == 92u8 {
-                i = filter_escape(s, i, false, translated)
-                if i == 0usize { return false }
-            } else if c == 91u8 {
-                i = filter_class(s, i, translated)
-                if i == 0usize { return false }
-            } else if c == 46u8 {
-                translated.push_str("([\\x00-\\x7f]|")
-                nonascii(translated)
-                translated.push(41u8)
-                i = i + 1usize
-            } else if c == 40u8 && str.starts_with(s[i:], "(?:") {
-                translated.push(40u8)
-                i = i + 3usize
-            } else if c >= 128u8 {
-                match str.utf8_decode(s, i) {
-                    Some(r) => {
-                        translated.push(40u8)
-                        translated.push_str(s[i:i + r.len])
-                        translated.push(41u8)
-                        i = i + r.len
-                    }
-                    None => return false
-                }
-            } else {
-                translated.push(c)
-                i = i + 1usize
-            }
-        }
-        match regex.compile_with(translated.as_view(), opts) {
-            Ok(re) => { self.pattern = Some(re); return true }
-            Err(e) => return false
-        }
+        parser := FilterParser { at: 0usize, program: FilterProgram { code: Vec[FilterOp].new(), sets: Vec[FilterTerm].new() } }
+        if !str.utf8_valid(s) || parser.group(s, false, 0usize) == 0usize { return false }
+        self.pattern = Some(FilterProgram { code: take(parser.program.code), sets: take(parser.program.sets) })
+        return true
     }
 
-    func accepts(view self, name: view[]u8, scratch: edit[regex.Scratch]) -> bool {
+    func accepts(view self, name: view[]u8, scratch: edit[FilterScratch]) -> bool {
         match self.pattern {
-            Some(re) => return re.is_match(scratch, name)
+            Some(re) => return re.search(name, scratch)
             None => return true
         }
     }

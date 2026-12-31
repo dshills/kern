@@ -42,6 +42,22 @@ native compiler tests finished with zero live allocations, and all
 253 top-level self-hosting tests passed. Both kits reproduced their
 archives after relocation and recovered from a broken source update.
 
+## Selecting tests by name
+
+At `9520200`, `--run='(?i)test_σ$'` selected neither `test_Σ` nor
+`test_ς`. The command succeeded with an empty selection. The old filter
+translated patterns into byte expressions and folded ASCII letters only.
+The [matcher](../../selfhost/resolve/filter.kern) now consumes complete
+code points and visits each instruction at most once per input position.
+This also bounds work for expressions with empty loops such as `(a?)*`.
+
+The [comparison tests](../../tests/selfhost_filter_test.go) check CLI
+selection and error codes, then compare a seeded set of expressions with
+Go's `regexp` package. On macOS arm64 and Linux x86-64, 68,892 patterns
+agreed on acceptance and on membership for 20 names. These include invalid
+patterns, nested repeats, script and category names, and flag changes before
+a quantifier. Large expressions can still hit different resource limits.
+
 ## Comparing test engines by default
 
 At `ee8bb99` the Kern-built driver ran ordinary tests in native debug

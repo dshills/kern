@@ -14,6 +14,9 @@ these changes.
 
 ### Development and testing
 
+- Self-hosted `kern test` and `kern dev` now handle Unicode case folding,
+  character classes, word boundaries and scoped flags in `--run`. Previously
+  a case-insensitive filter could silently skip matching tests.
 - [`kern dev`](docs/dev.md) checks edits, runs interpreter tests or rebuilds
   hosted applications. Editors and AI coding agents can [keep a session
   open](docs/ai-coding.md), request checks over stdin and inspect the

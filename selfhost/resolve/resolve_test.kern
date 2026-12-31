@@ -1,6 +1,5 @@
 module resolve
 import "std/str"
-import "std/regex"
 import "syntax"
 
 func test_paths() {
@@ -198,7 +197,7 @@ func test_directive_kinds() {
 
 func test_name_filter() {
     filter := TestFilter { pattern: None }
-    scratch := regex.Scratch.new()
+    scratch := filter_scratch()
     expect(filter.accepts("lib.test_first", scratch))
     expect(filter.compile("^app\\.test_(?:push|pop)\\d+$"))
     expect(filter.accepts("app.test_push17", scratch))
@@ -210,6 +209,35 @@ func test_name_filter() {
     expect(!filter.compile("("))
     expect(!filter.compile("a**"))
     expect(!filter.compile("[z-a]"))
+}
+
+func test_name_filter_unicode() {
+    filter := TestFilter { pattern: None }
+    scratch := filter_scratch()
+    expect(filter.compile("^\\bapp\\b\\.(?i:test_σ)\\B$"))
+    expect(filter.accepts("app.test_ς", scratch))
+    expect(filter.accepts("app.test_Σ", scratch))
+    expect(!filter.accepts("App.test_Σ", scratch))
+    expect(filter.compile("test_[\\p{Han}\\p{Greek}]{1,2}\\p{Nd}$"))
+    expect(filter.accepts("app.test_東京９", scratch))
+    expect(!filter.accepts("app.test_東京π９", scratch))
+    expect(filter.compile("(?i)\\Qtest_k\\E$"))
+    expect(filter.accepts("lib.test_K", scratch))
+    expect(!filter.compile("\\p{Missing}"))
+    expect(!filter.compile("(?i-:name)"))
+    expect(!filter.compile("(a{50}){21}"))
+}
+
+func test_name_filter_empty_loops() {
+    filter := TestFilter { pattern: None }
+    scratch := filter_scratch()
+    expect(filter.compile("^(|app\\.)*test_(a?)*b$"))
+    expect(filter.accepts("app.test_aaaab", scratch))
+    expect(!filter.accepts("app.test_aaaa", scratch))
+    expect(filter.compile("test_a(?i)?$"))
+    expect(!filter.accepts("app.test_A", scratch))
+    expect(filter.accepts("app.test_", scratch))
+    expect(!filter.compile("a{999999999999999999999}"))
 }
 
 func test_name_corrections() {

@@ -1,0 +1,210 @@
+// A bracket expression is a union. Each negative escape complements its
+// own folded set before union, then [^...] complements the entire union.
+module resolve
+import "std/regex"
+import "std/str"
+
+struct FilterTerm { kind: FilterSet; negative: bool }
+union FilterSet {
+    Range(lo: u32, hi: u32)
+    Bytes(bits: regex.ByteSet)
+    Property(id: u64)
+}
+
+func filter_info(r: u32) -> u64 {
+    lo := 0usize
+    hi := len(filter_ranges)
+    while lo + 1usize < hi {
+        mid := (lo + hi) / 2usize
+        if filter_ranges[mid] >> 35u32 <= u64(r) { lo = mid } else { hi = mid }
+    }
+    return filter_ranges[lo]
+}
+
+func filter_matches(kind: FilterSet, r: u32) -> bool {
+    match kind {
+        Range(lo, hi) => return r >= lo && r <= hi
+        Bytes(bits) => return r < 128u32 && bits.has(u8(r))
+        Property(id) => {
+            info := filter_info(r)
+            if id >= 4294967296u64 { return (info >> 22u32) & 255u64 == id - 4294967296u64 }
+            return (id >> u32((info >> 30u32) & 31u64)) & 1u64 != 0u64
+        }
+    }
+}
+
+func filter_member(terms: view[]FilterTerm, code: u32, folded: bool) -> bool {
+    for term in terms {
+        r := code
+        hit := filter_matches(term.kind, r)
+        while folded && !hit {
+            r = r + u32(filter_info(r) & 4194303u64) - 2097152u32
+            if r == code { break }
+            hit = filter_matches(term.kind, r)
+        }
+        if hit != term.negative { return true }
+    }
+    return false
+}
+
+// Reserve the value just above the last possible script for ASCII.
+const filter_ascii: u64 = 4294967552u64
+
+func filter_property(s: view[]u8) -> u64 {
+    key := str.String.new()
+    for b in s {
+        if b == 95u8 || b == 32u8 || b == 45u8 { continue }
+        if b >= 65u8 && b <= 90u8 { key.push(b + 32u8) } else { key.push(b) }
+    }
+    if key.equals("ascii") { return filter_ascii }
+    start := 0usize
+    index := 0usize
+    for i in 0usize..len(filter_keys) {
+        if filter_keys[i] == 124u8 {
+            if key.equals(filter_keys[start:i]) { return filter_properties[index] }
+            index = index + 1usize
+            start = i + 1usize
+        }
+    }
+    return 0u64
+}
+
+const bad_filter_rune: u32 = 1114112u32
+
+impl FilterParser {
+    func literal(edit self, s: view[]u8) -> u32 {
+        match str.utf8_decode(s, self.at) {
+            Some(r) => { self.at = self.at + r.len; return r.code }
+            None => return bad_filter_rune
+        }
+    }
+
+    func escaped(edit self, s: view[]u8) -> u32 {
+        if !self.consume_byte(s, 92u8) { return self.literal(s) }
+        if self.at == len(s) { return bad_filter_rune }
+        c := s[self.at]
+        self.at = self.at + 1usize
+        if c < 128u8 && !regex.is_letter(c) && !regex.is_digit(c) { return u32(c) }
+        if c == 97u8 { return 7u32 }
+        if c == 102u8 { return 12u32 }
+        if c == 110u8 { return 10u32 }
+        if c == 114u8 { return 13u32 }
+        if c == 116u8 { return 9u32 }
+        if c == 118u8 { return 11u32 }
+        if c >= 48u8 && c <= 55u8 {
+            start := self.at
+            r := u32(c - 48u8)
+            while self.at < len(s) && self.at < start + 2usize && s[self.at] >= 48u8 && s[self.at] <= 55u8 {
+                r = r * 8u32 + u32(s[self.at] - 48u8)
+                self.at = self.at + 1usize
+            }
+            if self.at == start && c != 48u8 { return bad_filter_rune }
+            return r
+        }
+        if c == 120u8 {
+            braces := self.consume_byte(s, 123u8)
+            start := self.at
+            r := 0u32
+            while self.at < len(s) {
+                d := regex.hex_value(s[self.at])
+                if d >= 16u32 { break }
+                r = r * 16u32 + d
+                if r >= bad_filter_rune { return bad_filter_rune }
+                self.at = self.at + 1usize
+                if !braces && self.at == start + 2usize { return r }
+            }
+            if braces && self.at > start && self.consume_byte(s, 125u8) { return r }
+        }
+        return bad_filter_rune
+    }
+
+    func span(edit self, lo: u32, hi: u32) {
+        self.program.sets.push(FilterTerm { kind: FilterSet.Range(lo, hi), negative: false })
+    }
+
+    func property(edit self, s: view[]u8, negative: bool) -> bool {
+        invert := negative
+        start := self.at
+        end := start
+        if self.consume_byte(s, 123u8) {
+            if self.consume_byte(s, 94u8) { invert = !invert }
+            start = self.at
+            while self.at < len(s) && s[self.at] != 125u8 { self.at = self.at + 1usize }
+            end = self.at
+            if !self.consume_byte(s, 125u8) { return false }
+        } else {
+            if self.literal(s) == bad_filter_rune { return false }
+            end = self.at
+        }
+        id := filter_property(s[start:end])
+        if id == 0u64 { return false }
+        kind := FilterSet.Property(id)
+        if id == filter_ascii { kind = FilterSet.Range(0u32, 127u32) }
+        self.program.sets.push(FilterTerm { kind: kind, negative: invert })
+        return true
+    }
+
+    func named(edit self, s: view[]u8) -> bool {
+        negative := self.consume_byte(s, 94u8)
+        bits := zero[regex.ByteSet]()
+        if str.starts_with(s[self.at:], "word:]") {
+            bits.add_range(48u8, 57u8)
+            bits.add_range(65u8, 90u8)
+            bits.add_range(97u8, 122u8)
+            bits.add(95u8)
+            self.at = self.at + 6usize
+        } else {
+            match regex.class_at(s, self.at, bits) {
+                Some(end) => self.at = end
+                None => return false
+            }
+        }
+        self.program.sets.push(FilterTerm { kind: FilterSet.Bytes(bits), negative: negative })
+        return true
+    }
+
+    func term(edit self, s: view[]u8, bracket: bool, quoted: bool) -> bool {
+        if !quoted && self.at + 1usize < len(s) && s[self.at] == 92u8 {
+            c := s[self.at + 1usize]
+            lower := c | 32u8
+            if lower == 112u8 {
+                self.at = self.at + 2usize
+                return self.property(s, c == 80u8)
+            }
+            if lower == 100u8 || lower == 119u8 || lower == 115u8 {
+                self.at = self.at + 2usize
+                bits := zero[regex.ByteSet]()
+                if lower == 115u8 {
+                    bits.add_range(9u8, 10u8)
+                    bits.add_range(12u8, 13u8)
+                    bits.add(32u8)
+                } else {
+                    bits.add_range(48u8, 57u8)
+                    if lower == 119u8 {
+                        bits.add_range(65u8, 90u8)
+                        bits.add_range(97u8, 122u8)
+                        bits.add(95u8)
+                    }
+                }
+                self.program.sets.push(FilterTerm { kind: FilterSet.Bytes(bits), negative: c != lower })
+                return true
+            }
+        }
+        if bracket && str.starts_with(s[self.at:], "[:") {
+            match str.find(s[self.at + 2usize:], ":]") {
+                Some(end) => { self.at = self.at + 2usize; return self.named(s) }
+                None => {}
+            }
+        }
+        lo := 0u32
+        if quoted { lo = self.literal(s) } else { lo = self.escaped(s) }
+        hi := lo
+        if bracket && self.at + 1usize < len(s) && s[self.at] == 45u8 && s[self.at + 1usize] != 93u8 {
+            self.at = self.at + 1usize
+            hi = self.escaped(s)
+        }
+        if hi == bad_filter_rune || lo > hi { return false }
+        self.span(lo, hi)
+        return true
+    }
+}

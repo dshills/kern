@@ -2,7 +2,6 @@ module resolve
 import "ir"
 import "syntax"
 import "std/str"
-import "std/regex"
 
 struct TestSpec nocopy {
     schedule: TestSchedule
@@ -166,7 +165,7 @@ func test_entry(name: view[]u8) -> bool {
 // Validate the whole suite before lowering. Only selected declarations
 // acquire ordinals, which remain stable when the report sorts by path.
 func discover_tests(g: view[Graph], checking: bool, tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics]) {
-    scratch := regex.Scratch.new()
+    scratch := filter_scratch()
     fid := 0usize
     for f in g.files.as_view() {
         file := fid

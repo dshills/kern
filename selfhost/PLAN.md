@@ -630,11 +630,17 @@ dist/bootstrap/kern-self test --human --jobs=2 --run='^stack\.test_push_' exampl
 ```
 
 The [filter](resolve/filter.kern) matches qualified names such as
-`stack.test_push_pop`. It supports anchors, groups, alternation, repetition,
-ASCII classes, UTF-8 literals, a dot per Unicode code point, `\d`, `\w`,
-`\s` and a leading `(?i)` for ASCII case folding. Use Go for the full
-regexp syntax, including Unicode classes, word boundaries and scoped flags.
-Invalid or unsupported expressions report `CLI_INVALID_FLAGS`. All test
+`stack.test_push_pop`. It searches by Unicode code point and supports
+Unicode categories and scripts, scoped flags, named groups, quoted
+literals, word boundaries and simple Unicode case folding. As in Go,
+`\w` and `\b` use ASCII word characters even under `(?i)`.
+For example, `(?i:stack)\.test_\p{Greek}+$` ignores case only in the
+module name. Test discovery and saved regression replay use the same filter.
+
+The [parser](resolve/filter_parse.kern) limits the expanded program to
+100,000 instructions and nesting to 999 groups. These resource limits
+can reject expressions accepted by Go. Invalid or oversized expressions
+report `CLI_INVALID_FLAGS`. All test
 signatures and directives are checked before selection. If nothing matches,
 the hosted runner returns an empty suite without generating a test binary.
 
@@ -2079,6 +2085,8 @@ The checked-in Unicode 17 table uses the reference toolchain's letter,
 decimal digit and printable classes. Regenerate only when intentionally
 updating the language's Unicode data. To check it with a matching Go
 toolchain, run `go run ./selfhost/tools | cmp - selfhost/syntax/unicode.kern`.
+The name filter also needs scripts, categories and simple case folding.
+Check its table with `go run ./selfhost/tools/filterunicode | cmp - selfhost/resolve/filter_unicode.kern`.
 
 Keep LLVM, Clang and the C runtime through the first self-build. Add a runtime
 facility when a real compiler use case needs it, with matching interpreter

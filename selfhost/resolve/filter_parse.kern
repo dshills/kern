@@ -1,0 +1,227 @@
+module resolve
+import "std/regex"
+import "std/str"
+
+struct FilterParser nocopy { at: usize; program: FilterProgram }
+const filter_limit: usize = 100000usize
+
+impl FilterParser {
+    func consume_byte(edit self, s: view[]u8, c: u8) -> bool {
+        if self.at >= len(s) || s[self.at] != c { return false }
+        self.at = self.at + 1usize
+        return true
+    }
+
+    func atom(edit self, s: view[]u8, folded: bool, quoted: bool) -> bool {
+        c := s[self.at]
+        if !quoted {
+            if c == 94u8 || c == 36u8 {
+                self.at = self.at + 1usize
+                self.program.code.push(FilterOp.Assert(c))
+                return true
+            }
+            if c == 92u8 && self.at + 1usize < len(s) {
+                k := s[self.at + 1usize]
+                if k == 65u8 || k == 122u8 || k == 98u8 || k == 66u8 {
+                    self.at = self.at + 2usize
+                    if k == 65u8 { k = 94u8 }
+                    if k == 122u8 { k = 36u8 }
+                    self.program.code.push(FilterOp.Assert(k))
+                    return true
+                }
+            }
+        }
+        start := self.program.sets.len()
+        negative := false
+        if !quoted && self.consume_byte(s, 91u8) {
+            negative = self.consume_byte(s, 94u8)
+            while true {
+                if self.at == len(s) { return false }
+                if self.program.sets.len() > start && self.consume_byte(s, 93u8) { break }
+                if !self.term(s, true, false) { return false }
+            }
+        } else if !quoted && self.consume_byte(s, 46u8) {
+            negative = true
+        } else if !self.term(s, false, quoted) { return false }
+        self.program.code.push(FilterOp.Consume(start, self.program.sets.len(), folded, negative))
+        return true
+    }
+
+    // A malformed count is a literal brace. A syntactically complete count
+    // above 1000 is an error, even if it overflows machine-sized integers.
+    func count(edit self, s: view[]u8) -> usize {
+        start := self.at
+        value := 0usize
+        while self.at < len(s) && regex.is_digit(s[self.at]) {
+            if value <= 1000usize { value = 10usize * value + usize(s[self.at] - 48u8) }
+            self.at = self.at + 1usize
+        }
+        if self.at == start || (self.at > start + 1usize && s[start] == 48u8) { return 0usize }
+        return value + 1usize
+    }
+
+    func interval(edit self, s: view[]u8, lo: edit[usize], hi: edit[usize], more: edit[bool]) -> bool {
+        if self.consume_byte(s, 42u8) { more = true; return true }
+        if self.consume_byte(s, 43u8) { lo = 1usize; more = true; return true }
+        if self.consume_byte(s, 63u8) { hi = 1usize; return true }
+        start := self.at
+        if !self.consume_byte(s, 123u8) { return false }
+        a := self.count(s)
+        b := a
+        if self.consume_byte(s, 44u8) {
+            if self.at < len(s) && s[self.at] == 125u8 { more = true } else { b = self.count(s) }
+        }
+        if a == 0usize || b == 0usize || !self.consume_byte(s, 125u8) {
+            self.at = start
+            return false
+        }
+        lo = a - 1usize
+        hi = b - 1usize
+        return true
+    }
+
+    func patch(edit self, at: usize, op: FilterOp) {
+        with item := self.program.code.at(at) { item = op }
+    }
+
+    func repeat(edit self, start: usize, lo: usize, hi: usize, more: bool) -> bool {
+        width := self.program.code.len() - start
+        if width == 0usize { return true }
+        if hi == 0usize && !more {
+            self.program.code.resize(start, FilterOp.Skip(1usize))
+            return true
+        }
+        copies := hi
+        if more { copies = lo }
+        if start + (width + 1usize) * copies + 2usize > filter_limit { return false }
+        from := start
+        if lo == 0usize {
+            // Insert a bypass before the first copy. Jumps in the body
+            // stay relative to their instructions, including the exit.
+            self.program.code.push(FilterOp.Skip(1usize))
+            i := start + width
+            while i > start {
+                op := self.program.code.as_view()[i - 1usize]
+                self.patch(i, op)
+                i = i - 1usize
+            }
+            delta := width + 1usize
+            if more { delta = delta + 1usize }
+            self.patch(start, FilterOp.Fork(delta))
+            from = from + 1usize
+        }
+        if copies > 1usize {
+            for iteration in 1usize..copies {
+                if iteration >= lo { self.program.code.push(FilterOp.Fork(width + 1usize)) }
+                for j in from..from + width {
+                    op := self.program.code.as_view()[j]
+                    self.program.code.push(op)
+                }
+            }
+        }
+        if more { self.program.code.push(FilterOp.Loop(width)) }
+        return true
+    }
+
+    // Captures do not affect membership. Parse their names and all four
+    // flags, but only case folding changes which identifiers match.
+    func flags(edit self, s: view[]u8, folded: edit[bool], scoped: edit[bool]) -> bool {
+        if !self.consume_byte(s, 63u8) { return true }
+        if str.starts_with(s[self.at:], "P<") { self.at = self.at + 1usize }
+        if self.consume_byte(s, 60u8) {
+            first := self.at
+            while self.at < len(s) && filter_word(u32(s[self.at])) { self.at = self.at + 1usize }
+            return self.at > first && self.consume_byte(s, 62u8)
+        }
+        on := true
+        any := false
+        while self.at < len(s) {
+            c := s[self.at]
+            self.at = self.at + 1usize
+            if c == 58u8 { return on || any }
+            if c == 41u8 { scoped = false; return any }
+            if c == 45u8 && on { on = false; any = false; continue }
+            if c == 105u8 { folded = on } else if c != 109u8 && c != 115u8 && c != 85u8 { return false }
+            any = true
+        }
+        return false
+    }
+
+    // Each branch starts with a slot for a fork to its successor. At
+    // group close, patch all exits to skip the remaining alternatives.
+    // Return the largest nested repeat product, or zero for an error.
+    func group(edit self, s: view[]u8, initial: bool, depth: usize) -> usize {
+        if depth >= 1000usize { return 0usize }
+        folded := initial
+        branch := self.program.code.len()
+        self.program.code.push(FilterOp.Skip(1usize))
+        exits := Vec[usize].new()
+        piece := 0usize
+        weight := 1usize
+        largest := 1usize
+        quoted := false
+        repeated := false
+        while self.at < len(s) {
+            if self.program.code.len() >= filter_limit { return 0usize }
+            if quoted && str.starts_with(s[self.at:], "\\E") {
+                quoted = false
+                self.at = self.at + 2usize
+                continue
+            }
+            if !quoted && str.starts_with(s[self.at:], "\\Q") {
+                repeated = false
+                quoted = true
+                self.at = self.at + 2usize
+                continue
+            }
+            if !quoted {
+                lo := 0usize
+                hi := 0usize
+                more := false
+                if self.interval(s, lo, hi, more) {
+                    if repeated || piece == 0usize || hi > 1000usize || (!more && lo > hi) { return 0usize }
+                    // Greediness does not affect membership.
+                    if self.at < len(s) && s[self.at] == 63u8 { self.at = self.at + 1usize }
+                    if hi > 0usize { weight = weight * hi }
+                    if weight > 1000usize || !self.repeat(piece, lo, hi, more) { return 0usize }
+                    repeated = true
+                    continue
+                }
+            }
+            repeated = false
+            local := folded
+            group := !quoted && self.consume_byte(s, 40u8)
+            if group {
+                scoped := true
+                if !self.flags(s, local, scoped) { return 0usize }
+                // A flag change emits no atom. A subsequent quantifier
+                // still applies to the last piece, with its original flags.
+                if !scoped { folded = local; continue }
+            }
+            if weight > largest { largest = weight }
+            piece = self.program.code.len()
+            weight = 1usize
+            if group {
+                weight = self.group(s, local, depth + 1usize)
+                if weight == 0usize { return 0usize }
+                continue
+            }
+            if !quoted && s[self.at] == 41u8 { break }
+            if !quoted && self.consume_byte(s, 124u8) {
+                exits.push(piece)
+                self.patch(branch, FilterOp.Fork(piece + 1usize - branch))
+                self.program.code.push(FilterOp.Skip(1usize))
+                branch = piece + 1usize
+                self.program.code.push(FilterOp.Skip(1usize))
+                piece = 0usize
+            } else if !self.atom(s, folded, quoted) { return 0usize }
+        }
+        if depth == 0usize {
+            if self.at != len(s) { return 0usize }
+        } else if !self.consume_byte(s, 41u8) { return 0usize }
+        end := self.program.code.len()
+        for exit in exits.as_view() { self.patch(exit, FilterOp.Skip(end - exit)) }
+        if weight > largest { return weight }
+        return largest
+    }
+}

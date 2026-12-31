@@ -3,7 +3,6 @@
 module resolve
 import "std/io"
 import "std/json"
-import "std/regex"
 import "std/str"
 
 struct SavedCase nocopy { file: str.String; tape: Vec[u64] }
@@ -116,7 +115,7 @@ func select_saved(cfg: view[Driver], tests: edit[Vec[TestSpec]], seen: edit[Vec[
         if key.name.equals(name.as_view()) && key.replay.equals(replay.as_view()) { return str.String.from("duplicate saved replay") }
     }
     seen.push(SavedKey { name: str.String.from(name.as_view()), replay: str.String.from(replay.as_view()) })
-    scratch := regex.Scratch.new()
+    scratch := filter_scratch()
     if !cfg.filter.accepts(name.as_view(), scratch) { return str.String.new() }
     if cfg.replay {
         exact := format_tape(cfg.tape.as_view())
