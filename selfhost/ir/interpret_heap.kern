@@ -5,21 +5,24 @@ module ir
 struct VmRange { start: usize; size: usize }
 
 impl Machine {
-    func allocate(edit self, requested: usize) -> usize {
+    func allocate(edit self, requested: usize, alignment: usize) -> usize {
         size := requested
         if size == 0usize { size = 1usize }
         for i in 0usize..self.free.len() {
             gap := self.free.as_view()[i]
-            if gap.size < size { continue }
-            if gap.size == size { self.remove_gap(i) } else {
-                with left := self.free.at(i) { left.start = gap.start + size; left.size = gap.size - size }
-            }
-            vm_zero(self.memory.as_edit(), gap.start, size)
-            return gap.start
+            start := rounded(gap.start, alignment)
+            if start + size > gap.start + gap.size { continue }
+            self.remove_gap(i)
+            if start > gap.start { self.release_range(gap.start, start - gap.start) }
+            if start + size < gap.start + gap.size { self.release_range(start + size, gap.start + gap.size - (start + size)) }
+            vm_zero(self.memory.as_edit(), start, size)
+            return start
         }
-        start := self.memory.len()
+        end := self.memory.len()
+        start := rounded(end, alignment)
         if start > MaxVmData || size > MaxVmData - start { return 0usize }
         self.memory.resize(start + size, 0u8)
+        if start > end { self.release_range(end, start - end) }
         return start
     }
 
@@ -67,7 +70,7 @@ impl Machine {
         store_le(self.memory.as_edit(), addr, u64(value))
     }
 
-    func reserve_items(edit self, header: usize, stride: usize, wanted: usize, grow: bool) -> bool {
+    func reserve_items(edit self, header: usize, stride: usize, alignment: usize, wanted: usize, grow: bool) -> bool {
         capacity := self.pointer(header + 16usize)
         if wanted <= capacity { return true }
         next := wanted
@@ -81,13 +84,13 @@ impl Machine {
             if next < doubled { next = doubled }
         }
         if stride != 0usize && next > MaxVmData / stride { return false }
-        allocated := self.allocate(next * stride)
+        allocated := self.heap_alloc(next * stride, alignment)
         if allocated == 0usize { return false }
         old := self.pointer(header)
         if old != 0usize {
             length := self.pointer(header + 8usize)
             vm_copy(self.memory.as_edit(), allocated, old, length * stride)
-            self.release_range(old, capacity * stride)
+            self.heap_free(old)
         }
         self.put_pointer(header, allocated)
         self.put_pointer(header + 16usize, next)
@@ -129,7 +132,7 @@ impl Machine {
                 if n > 18446744073709551615usize - count { return 1usize }
                 next = count + n
             } else { next = self.word(f, s.y) }
-            if !self.reserve_items(header, stride, next, grow) { return 9usize }
+            if !self.reserve_items(header, stride, representation(layouts, elem).Alignment, next, grow) { return 9usize }
             if op == VecReserve { return NormalReturn }
             data = self.pointer(header)
             if op == VecResize {

@@ -1,0 +1,131 @@
+// Raw pointers name bytes in live guest allocations. A pointer and a
+// length must fit one block, even when its neighbour is also live.
+// Frames and constant data never enter this table.
+module ir
+
+struct VmBlock { start: usize; size: usize; alignment: usize }
+
+impl Machine {
+    // Upper bound also gives the insertion point for a new allocation.
+    func block_end(view self, addr: usize) -> usize {
+        lo := 0usize
+        hi := self.blocks.len()
+        while lo < hi {
+            mid := lo + (hi - lo) / 2usize
+            if self.blocks.as_view()[mid].start <= addr { lo = mid + 1usize } else { hi = mid }
+        }
+        return lo
+    }
+
+    func contains_bytes(view self, addr: usize, size: usize) -> bool {
+        if size == 0usize { return true }
+        i := self.block_end(addr)
+        if i == 0usize { return false }
+        b := self.blocks.as_view()[i - 1usize]
+        return size <= b.size && addr - b.start <= b.size - size
+    }
+
+    func exact_block(view self, addr: usize, size: usize, alignment: usize) -> bool {
+        i := self.block_end(addr)
+        if i == 0usize { return false }
+        b := self.blocks.as_view()[i - 1usize]
+        return b.start == addr && b.size == size && b.alignment == alignment
+    }
+
+    func heap_alloc(edit self, size: usize, alignment: usize) -> usize {
+        // Interpreter bookkeeping and guest calls never consume a hook.
+        if self.fail_next { self.fail_next = false; return 0usize }
+        if size > MaxVmData { return 0usize }
+        addr := self.allocate(size, alignment)
+        if addr == 0usize { return 0usize }
+        i := self.block_end(addr)
+        j := self.blocks.len()
+        self.blocks.push(VmBlock { start: addr, size: size, alignment: alignment })
+        while j > i { swap_at(self.blocks.as_edit(), j, j - 1usize); j = j - 1usize }
+        return addr
+    }
+
+    func heap_free(edit self, addr: usize) {
+        if addr == 0usize { return }
+        end := self.block_end(addr)
+        if end == 0usize { return }
+        b := self.blocks.as_view()[end - 1usize]
+        if b.start != addr { return }
+        for j in end..self.blocks.len() { swap_at(self.blocks.as_edit(), j - 1usize, j) }
+        self.blocks.resize(self.blocks.len() - 1usize, zero[VmBlock]())
+        self.release_range(addr, b.size)
+    }
+
+    func system_step(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step, dst: usize) -> usize {
+        if s.op == SysNew { self.put_pointer(dst, 0usize); return NormalReturn }
+        a := [0usize, 0usize, 0usize, 0usize]
+        for j in 0usize..s.z { a[j] = self.word(f, fn.Args.as_view()[s.y + j]) }
+        alignment := a[s.z - 1usize]
+        if s.op == SysFree || s.op == SysRealloc {
+            if !self.exact_block(a[0usize], a[1usize], alignment) { return 11usize }
+            if s.op == SysFree { self.heap_free(a[0usize]); return NormalReturn }
+        }
+        size := a[s.z - 2usize]
+        if alignment == 0usize || alignment > 4096usize || (alignment & (alignment - 1usize)) != 0usize || size % alignment != 0usize { return 11usize }
+        ptr := self.heap_alloc(size, alignment)
+        vm_zero(self.memory.as_edit(), dst, representation(layouts, s.ty).Size)
+        if ptr == 0usize {
+            vm_write(self.memory.as_edit(), dst, 1usize, 1u64)
+            return NormalReturn
+        }
+        if s.op == SysRealloc {
+            n := a[1usize]
+            if n > size { n = size }
+            vm_copy(self.memory.as_edit(), ptr, a[0usize], n)
+            self.heap_free(a[0usize])
+        }
+        self.put_pointer(dst + self.offset(layouts, s.ty, 0usize), ptr)
+        return NormalReturn
+    }
+
+    func raw_step(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step, dst: usize) -> usize {
+        op := s.op
+        if op >= SysNew { return self.system_step(fn, layouts, f, s, dst) }
+        if op == PtrNull { self.put_pointer(dst, 0usize); return NormalReturn }
+        addr := self.word(f, s.x)
+        if op == PtrAddr || op == PtrCast || op == PtrFromAddr {
+            self.put_pointer(dst, addr)
+            return NormalReturn
+        }
+        elem := raw_element(layouts, fn.step_type(s.x))
+        stride := representation(layouts, elem).Size
+        if op == PtrOffset {
+            delta := wrapping_mul(self.word(f, s.y), stride)
+            self.put_pointer(dst, wrapping_add(addr, delta))
+            return NormalReturn
+        }
+        if op == PtrSpan || op == PtrCopy || op == PtrStoreSeq {
+            count := 0usize
+            src := 0usize
+            if op == PtrSpan { count = self.word(f, s.y) } else {
+                src = self.word(f, s.y)
+                if op == PtrCopy { count = self.word(f, s.z) } else { count = self.pointer(self.operand(f, s.y) + 8usize) }
+            }
+            if stride != 0usize && count > MaxVmData / stride { return 11usize }
+            bytes := count * stride
+            if !self.contains_bytes(addr, bytes) { return 11usize }
+            if op == PtrSpan {
+                vm_slice(self.memory.as_edit(), dst, addr, count)
+            } else {
+                if op == PtrCopy && !self.contains_bytes(src, bytes) { return 11usize }
+                vm_copy(self.memory.as_edit(), addr, src, bytes)
+            }
+            return NormalReturn
+        }
+        if !self.contains_bytes(addr, stride) { return 11usize }
+        if op == PtrBorrow {
+            self.point(f.regs + f.pc, addr)
+        } else if op == PtrStore || op == PtrStoreVolatile {
+            src := self.operand(f, s.y)
+            vm_copy(self.memory.as_edit(), addr, src, stride)
+        } else {
+            vm_copy(self.memory.as_edit(), dst, addr, stride)
+        }
+        return NormalReturn
+    }
+}

@@ -1,0 +1,51 @@
+module ir
+
+func test_interpreter_heap_ranges() {
+    vm := new_machine(65536usize, false)
+    vm.memory.push(0u8)
+    a := vm.heap_alloc(8usize, 8usize)
+    b := vm.heap_alloc(8usize, 8usize)
+    expect(a != 0usize && a % 8usize == 0usize && b == a + 8usize)
+    expect(vm.contains_bytes(a + 3usize, 5usize))
+    expect(!vm.contains_bytes(a + 3usize, 6usize))
+    expect(!vm.contains_bytes(0usize, 1usize))
+    expect(!vm.contains_bytes(18446744073709551615usize, 2usize))
+    expect(!vm.contains_bytes(a, 18446744073709551615usize))
+    expect(!vm.exact_block(a, 8usize, 4usize))
+    expect(!vm.exact_block(a, 4usize, 8usize))
+    expect(!vm.exact_block(a + 1usize, 8usize, 8usize))
+    vm.heap_free(a)
+    expect(!vm.contains_bytes(a, 1usize))
+    expect(vm.exact_block(b, 8usize, 8usize))
+    vm.heap_free(b)
+    expect(vm.blocks.len() == 0usize && vm.free.len() == 0usize && vm.memory.len() == 1usize)
+}
+
+func test_interpreter_heap_alignment() {
+    vm := new_machine(65536usize, true)
+    vm.memory.push(0u8)
+    page := vm.heap_alloc(4096usize, 4096usize)
+    expect(page == 4096usize)
+    // Reuse both sides of a gap split by an aligned block.
+    mid := vm.heap_alloc(512usize, 512usize)
+    first := vm.heap_alloc(511usize, 1usize)
+    last := vm.heap_alloc(3072usize, 1024usize)
+    expect(mid == 512usize && first == 1usize && last == 1024usize)
+    vm.heap_free(mid)
+    vm.heap_free(first)
+    vm.heap_free(last)
+    vm.heap_free(page)
+    expect(vm.memory.len() == 1usize)
+    vm.fail_next = true
+    frame := vm.allocate(64usize, 1usize)
+    expect(!vm.contains_bytes(frame, 1usize))
+    expect(vm.heap_alloc(8usize, 8usize) == 0usize)
+    a := vm.heap_alloc(0usize, 8usize)
+    b := vm.heap_alloc(0usize, 8usize)
+    expect(a != 0usize && b != 0usize && a != b)
+    expect(vm.exact_block(a, 0usize, 8usize) && !vm.contains_bytes(a, 1usize))
+    vm.heap_free(b)
+    vm.heap_free(a)
+    vm.release_range(frame, 64usize)
+    expect(vm.blocks.len() == 0usize && vm.free.len() == 0usize && vm.memory.len() == 1usize)
+}

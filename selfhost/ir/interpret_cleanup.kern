@@ -48,10 +48,9 @@ impl Machine {
             n := p.Layouts.get(index).Count
             if kind != Fixed {
                 data = self.pointer(addr)
-                cap := 1usize
                 n = 1usize
-                if kind == Vector { cap = self.pointer(addr + 16usize); n = self.pointer(addr + 8usize) }
-                self.schedule(VmFree, data, Void, cap * representation(p.Layouts, elem).Size, 0usize)
+                if kind == Vector { n = self.pointer(addr + 8usize) }
+                self.schedule(VmFree, data, Void, 0usize, 0usize)
             }
             self.drop_array(p.Layouts, elem, data, n)
         }
@@ -60,7 +59,7 @@ impl Machine {
     func cleanup_step(edit self, p: view[Program], f: VmFrame, task: VmAction) -> bool {
         self.actions.resize(self.actions.len() - 1usize, zero[VmAction]())
         if task.op == VmFree {
-            self.release_range(task.addr, task.count)
+            self.heap_free(task.addr)
         } else if task.op == VmCopy {
             vm_copy(self.memory.as_edit(), task.addr, task.src, task.count)
         } else if task.op == VmReturn {

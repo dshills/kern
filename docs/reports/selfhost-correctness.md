@@ -13,17 +13,26 @@ accepted it. Agreement alone would have missed the bug.
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)
-matched the Go reference for 117 of 298 single-file hosted fixtures in
-`tests/run` and `tests/trap` in both debug and release. It rejected the
-other 181 as unsupported. The largest remaining group involves calls
-to the host runtime. These counts apply to interpreted execution only.
+matched the Go reference for 203 of 298 single-file hosted fixtures in
+`tests/run` and `tests/trap` in debug. It rejected 95 as unsupported.
+The release comparison excluded the 29 fixtures that require debug test
+hooks. Of the remaining 269, 189 matched and 80 were unsupported. Calls
+to the host runtime and threading account for most of the remaining cases.
+These counts apply to interpreted execution only.
 
 The [regression tests](../../tests/selfhost_interpreter_test.go) pin the
-68 run and 49 trap fixtures, three freestanding examples and 48 generated
-arithmetic programs. They compare exit status and both output streams,
+115 run and 88 trap fixtures, three freestanding examples and 48 generated
+arithmetic programs. They use the suite's build modes for each fixture.
+The identity trap, for example, is a debug check. The tests compare exit status and both output streams,
 including trap locations. The child runs with an empty `PATH`. A separate
 case checks that an unsupported call prevents even the first print while
 an unused function containing that call leaves execution unaffected.
+
+The [heap tests](../../selfhost/ir/interpret_test.kern) exercise alignment,
+adjacent blocks, zero-size allocations, and reclamation of split ranges.
+The [fallible vector tests](../../tests/run/vec_try_oom.kern) also check
+that failed growth preserves the old contents and drops a moved argument
+exactly once.
 
 ```sh
 KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./tests -run '^TestSelfhostInterpreter'

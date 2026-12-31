@@ -27,7 +27,7 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32
     arguments := Vec[str.String].new()
     arguments.push(display_name(cfg, program.entry_path()))
     for arg in cfg.arguments.as_view() { arguments.push(str.String.from(arg.as_view())) }
-    result := program.interpret(stack, arguments)
+    result := program.interpret(stack, cfg.hooks, arguments)
     if result.Kind == ir.NormalReturn { return interpreted_status(cfg, result.Status) }
     if result.Kind == ir.VmUnsupported {
         msg := str.String.from("--engine=interp does not yet support ")

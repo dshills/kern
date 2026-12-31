@@ -1412,12 +1412,22 @@ It skips LLVM generation, assembly and linking. Use `--` to pass arguments
 and `--opt=debug` or `--opt=release` to select the optimization level.
 
 The interpreter supports integer arithmetic, control flow, slices,
-aggregates, closures, vectors, boxes and destructors. It checks reachable
-functions before running the program. Unsupported instructions produce
-`CLI_INVALID_FLAGS` with a source location. There is no automatic fallback.
-Use native execution for floating point, raw memory, most host I/O, threads,
-C companions, backtraces and test hooks. The interpreter is available
-only for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
+aggregates, closures, vectors, boxes, destructors and in-place initializers.
+Raw pointers address guest allocations. The interpreter checks the size
+and alignment on free and reallocation. A failed reallocation leaves the
+old block live. To exercise an allocation failure in a debug program, try
+
+```sh
+KERN_ROOT="$PWD" dist/bootstrap/kern-self run --engine=interp --test-hooks tests/run/box_try_new_oom.kern
+```
+
+`testing.fail_next_alloc()` affects the next guest allocation. Calling
+a function or appending within reserved capacity leaves the hook armed.
+The interpreter checks reachable functions before execution. Unsupported
+instructions produce `CLI_INVALID_FLAGS` with a source location. There is
+no automatic fallback. Use native execution for floating point, most host
+I/O, threads, C companions and backtraces. The interpreter is available only
+for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
 
 The interpreter limits guest storage for static data, frames and heap
 objects to 256 MiB in total. The stack limit applies separately. Frame

@@ -77,14 +77,14 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         if str.equal(cmd, "run") { message.push_str(" [--engine=native|interp]") }
         if build { message.push_str(" [-o PATH] [--cache=DIR] [--emit-llvm=FILE] [--tests]") }
         message.push_str(" [--opt=debug|release] [--backtrace] [--target=TRIPLE]")
-        if build { message.push_str(" [--env=hosted|freestanding] [FILE...]") } else { message.push_str(" [--env=hosted] [FILE...]") }
+        if build || str.equal(cmd, "run") { message.push_str(" [--env=hosted|freestanding] [FILE...]") } else { message.push_str(" [--env=hosted] [FILE...]") }
         if !build { message.push_str(" [-- ARGS...]") }
         message.push_str("\nUse --c-source=FILE.c to link C code, --stack-bytes=N for stack size,\n")
         message.push_str("and --trim-paths to remove the project path from trap records.\n")
         message.push_str("Use --backtrace to print call frames after a trap. KERN_BACKTRACE=0 or 1 overrides this at runtime.\n")
         if str.equal(cmd, "run") {
             message.push_str("Native is the default. --engine=interp runs supported IR directly, including --env=freestanding.\n")
-            message.push_str("The interpreter rejects unsupported operations before execution. C sources, backtraces and test hooks require native.\n")
+            message.push_str("The interpreter rejects unsupported operations before execution. C sources and backtraces require native. Use --test-hooks in debug for allocation failure tests.\n")
         }
         if str.equal(cmd, "debug") { message.push_str("Use kern-own in LLDB to inspect the current line. Without LLDB, keep the executable and command file.\n") }
         if str.equal(cmd, "profile") { message.push_str("Write user function calls and native IR block visits as JSON on stderr. Inlining changes attribution.\n") }

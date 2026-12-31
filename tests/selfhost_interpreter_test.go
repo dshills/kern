@@ -44,7 +44,7 @@ func interpretSource(t *testing.T, bin, dir string, status int, args ...string) 
 	return stdout.Bytes(), stderr.Bytes()
 }
 
-func referenceExecution(t *testing.T, path, level string, files []*source.File, bare bool) (int, []byte, []byte) {
+func referenceExecution(t *testing.T, path, level string, files []*source.File, bare, hooks bool) (int, []byte, []byte) {
 	t.Helper()
 	prog := resolve.ResolveFor(files, level == "release")
 	if ds := check.Check(prog); len(ds) > 0 {
@@ -60,6 +60,7 @@ func referenceExecution(t *testing.T, path, level string, files []*source.File, 
 	var out, errs bytes.Buffer
 	oracle := interp.New(mod, path, &out, &errs)
 	oracle.Freestanding = bare
+	oracle.TestHooks = hooks
 	status := oracle.Run()
 
 	return status, out.Bytes(), errs.Bytes()
@@ -71,30 +72,48 @@ func TestSelfhostInterpreter(t *testing.T) {
 	bin := frontBinary(t)
 	for group, names := range map[string]string{
 		"run": `
-        arith_forms assign_destroys_previous bitcount capability_basic closure_basic
-        const_array const_owners destruction_order eq_glue exit_code
-        exit_runs_no_destructors expect_true field_slots for_index for_nested_sequence
-        hello iface_static_call inline_const_order inlined_params load_order
-        match_accessor_field match_owned_payload match_replace_owned match_try_owned
-        match_try_variable out_destructor out_paths out_result out_scalar out_struct
-        out_whole_then_err projection_targets prove_forms prove_forms_not rand_rng
-        regex_cost regex_groups regex_match regex_syntax scope_exits short_circuit
-        simd_and simd_mul simd_or simd_shuffle simd_sub simd_xor static_func_value
-        std_json std_process_first_err std_str std_str_format std_utf8 store_order
-        str_edges str_word_scan string_escapes swap_at temp_member_drop
+        arena_alloc_with arena_alloc_with_ctx arenain_poolin arith_forms
+        assign_destroys_previous bitcount box_new_with box_new_with_ctx box_try_new
+        box_try_new_oom capability_basic closure_basic const_array const_owners
+        destruction_order eq_glue exit_code exit_runs_no_destructors expect_true
+        field_slots for_binding_copy for_binding_edit for_cursor for_cursor_nested
+        for_index for_nested_sequence held_values hello iface_static_call in_alloc_with
+        inline_const_order inlined_params io_line_scan load_order map_in
+        map_rebuild_small map_reserve map_try map_try_oom match_accessor_field
+        match_binding_edit match_binding_free match_owned_payload match_replace_owned
+        match_try_owned match_try_variable out_destructor out_paths out_result out_scalar
+        out_struct out_whole_then_err packed pool_alloc_with pool_alloc_with_ctx
+        pool_alloc_with_ctx_oom pool_alloc_with_oom pool_handles pool_slots poolin_get2
+        projection_targets prove_forms prove_forms_not rand_rng raw_ptr raw_take
+        regex_cost regex_groups regex_match regex_noalloc regex_syntax scope_exits
+        short_circuit simd_and simd_mul simd_or simd_shuffle simd_sub simd_xor
+        static_func_value std_json std_map std_map_borrow std_map_remove_borrow
+        std_process_first_err std_str std_str_format std_utf8 store_order str_edges
+        str_word_scan string_escapes string_try string_try_oom swap_at temp_member_drop
         temp_receiver_drop try_in_arguments two_phase_edit variant_by_expected_type
-        vec_extend vec_remove_prefix where_method word_sum wrapping `,
+        vec_extend vec_remove_prefix vec_reserved_append vec_resize vec_try vec_try_oom
+        vec_try_size vecin_budget vecin_edges vecin_exhaust vecin_guard vecin_system
+        where_method word_sum wrapping `,
 		"trap": `
-        bounds bounds_const_guard bounds_const_guard_ok bounds_guard bounds_guard_ok
-        bounds_ok conversion conversion_ok destructor_traps div_zero div_zero_ok
-        div_zero_rem div_zero_signed expect_false explicit explicit_ok inlined_bounds
-        inlined_bounds_ok load_order_bounds load_order_bounds_ok oom_ok overflow
+        arena_foreign_bounds bounds bounds_const_guard bounds_const_guard_ok bounds_guard
+        bounds_guard_ok bounds_ok box_new_with_trap boxin_released boxin_released_ok
+        conversion conversion_ok destructor_traps disjoint disjoint_ok div_zero
+        div_zero_ok div_zero_rem div_zero_signed expect_false explicit explicit_ok
+        generation generation_ok identity identity_ok inlined_bounds inlined_bounds_ok
+        load_order_bounds load_order_bounds_ok map_value_at_past map_value_at_vacant
+        map_with_bits_over map_with_bits_zero oom oom_ok oom_vec_grow overflow
         overflow_add_signed overflow_min_div overflow_min_rem overflow_mul overflow_neg
-        overflow_ok overflow_sub rand_below_zero rand_below_zero_ok rand_from_state_zero
-        release_not_on_trap shift shift_ok shift_signed_out shift_signed_out_ok
-        simd_shuffle_bounds stack stack_big_frame stack_big_frame_ok stack_ok
-        store_order_bounds store_order_bounds_ok swap_at_bounds swap_at_bounds_ok
-        time_overflow time_overflow_ok vec_remove_prefix_bounds `,
+        overflow_ok overflow_sub pool_alloc_with_stale pool_foreign_bounds
+        pool_free_reused pool_get2_first_vacant pool_get2_same_vacant
+        pool_get2_second_stale pool_get_freed pool_slot_retired poolin_get2_same
+        poolin_get2_stale poolin_stale rand_below_zero rand_below_zero_ok
+        rand_from_state_zero regex_noalloc_control release_not_on_trap shift shift_ok
+        shift_signed_out shift_signed_out_ok simd_shuffle_bounds stack stack_big_frame
+        stack_big_frame_ok stack_ok store_order_bounds store_order_bounds_ok
+        swap_at_bounds swap_at_bounds_ok sysalloc_checked_ok sysalloc_free_twice
+        sysalloc_free_unallocated sysalloc_free_wrong_align sysalloc_free_wrong_size
+        sysalloc_obligation sysalloc_realloc_wrong_size time_overflow time_overflow_ok
+        vacant vacant_ok vec_remove_prefix_bounds vecin_bounds vecin_bounds_ok `,
 		"freestanding": `
         hello stack trap_bounds `,
 	} {
@@ -103,8 +122,8 @@ func TestSelfhostInterpreter(t *testing.T) {
 				path := filepath.Join(group, name+".kern")
 				entry, files := loadFixture(t, path)
 				h := parseHeader(t, entry)
-				for _, level := range []string{"debug", "release"} {
-					status, stdout, stderr := referenceExecution(t, path, level, files, group == "freestanding")
+				for _, level := range nativeLevels(h) {
+					status, stdout, stderr := referenceExecution(t, path, level, files, group == "freestanding", h.testHooks)
 					if h.expect == "trap" {
 						if status != 134 || parseTrap(t, string(stderr)).Trap.Kind != h.code {
 							t.Fatalf("expected %s trap, got %d: %s", h.code, status, string(stderr))
@@ -116,6 +135,9 @@ func TestSelfhostInterpreter(t *testing.T) {
 						}
 					}
 					args := []string{"--opt=" + level}
+					if h.testHooks {
+						args = append(args, "--test-hooks")
+					}
 					if group == "freestanding" {
 						args = append(args, "--env=freestanding")
 					}
@@ -152,7 +174,7 @@ import "std/time"
 func clock() { print_u64(time.wall_nanos()) }
 func main() { print_str("must not run"); clock() }
 `)
-	for _, args := range [][]string{nil, {"--engine=native"}, {"--backtrace"}, {"--test-hooks"}, {"--env=freestanding"}} {
+	for _, args := range [][]string{nil, {"--engine=native"}, {"--backtrace"}, {"--env=freestanding"}} {
 		out, errs = interpretSource(t, bin, dir, 2, args...)
 		var response diag.Response
 		want := "CLI_INVALID_FLAGS"
@@ -171,6 +193,77 @@ func main() { print_str("ok") }
 	out, errs = interpretSource(t, bin, dir, 0)
 	if string(out) != "ok" || len(errs) != 0 {
 		t.Fatalf("dead code blocked execution: %q %q", out, errs)
+	}
+	out, errs = interpretSource(t, bin, dir, 2, "--test-hooks", "--opt=release")
+	var response diag.Response
+	if json.Unmarshal(out, &response) != nil || len(response.Diagnostics) != 1 || string(response.Diagnostics[0].Code) != "CLI_INVALID_FLAGS" || len(errs) != 0 {
+		t.Fatalf("release accepted allocation hooks: %q %q", out, errs)
+	}
+
+	write("app.kern", `module app
+func probe() -> Result[(), AllocErr] {
+    b := Box[u64].try_new(7u64)?
+    return Ok(())
+}
+func main() {
+    testing.require_hooks()
+    testing.fail_next_alloc()
+    for i in 0usize..2usize {
+        match probe() {
+            Ok(v) => print_str("ok")
+            Err(e) => print_str("failed")
+        }
+    }
+}
+`)
+	out, errs = interpretSource(t, bin, dir, 134)
+	if len(out) != 0 || parseTrap(t, string(errs)).Trap.Kind != "explicit" {
+		t.Fatalf("hooks enabled without opt-in: %q %q", out, errs)
+	}
+	out, errs = interpretSource(t, bin, dir, 0, "--test-hooks")
+	if string(out) != "failedok" || len(errs) != 0 {
+		t.Fatalf("hook must fail exactly one allocation: %q %q", out, errs)
+	}
+
+	// A failed realloc must preserve the old block. Exercise overlapping
+	// copies in both directions, then a successful realloc of that block.
+	write("app.kern", `module app
+contract { requires "the five words fit in each allocation" }
+func main() {
+    a := SystemAllocator.new()
+    unsafe {
+        match a.alloc_zeroed(64usize, 64usize) {
+            Ok(p) => {
+                w := ptr_cast[u64, u8](p)
+                ptr_store(w, 1u64)
+                ptr_store(ptr_offset(w, 1isize), 2u64)
+                ptr_store(ptr_offset(w, 2isize), 3u64)
+                ptr_store(ptr_offset(w, 3isize), 4u64)
+                ptr_copy(ptr_offset(w, 1isize), w, 4usize)
+                testing.fail_next_alloc()
+                match a.realloc(p, 64usize, 128usize, 64usize) {
+                    Ok(q) => { a.free(q, 128usize, 64usize); return }
+                    Err(e) => {}
+                }
+                ptr_copy(w, ptr_offset(w, 1isize), 3usize)
+                match a.realloc(p, 64usize, 128usize, 64usize) {
+                    Ok(q) => {
+                        expect(ptr_addr(q) % 64usize == 0usize)
+                        r := ptr_cast[u64, u8](q)
+                        for i in 0isize..6isize { print_u64(ptr_load(ptr_offset(r, i))) }
+                        a.free(q, 128usize, 64usize)
+                    }
+                    Err(e) => { a.free(p, 64usize, 64usize) }
+                }
+            }
+            Err(e) => {}
+        }
+    }
+}
+`)
+	out, errs = interpretSource(t, bin, dir, 0, "--test-hooks")
+	if string(out) != "123340" || len(errs) != 0 {
+		t.Fatalf("overlap and realloc: %q %q", out, errs)
 	}
 
 	// Reserve 600 MiB cumulatively, with just two 1 MiB buffers live.
@@ -212,7 +305,7 @@ func TestSelfhostInterpreterArithmetic(t *testing.T) {
 			}
 			files := []*source.File{{Name: path, Bytes: src}}
 			for _, level := range []string{"debug", "release"} {
-				code, stdout, stderr := referenceExecution(t, path, level, files, false)
+				code, stdout, stderr := referenceExecution(t, path, level, files, false, false)
 				got, record := interpretSource(t, bin, dir, code, "--opt="+level, path)
 				if !bytes.Equal(got, stdout) || !bytes.Equal(record, stderr) {
 					t.Fatalf("%s got %q %q, want %q %q for %s", level, got, record, stdout, stderr, src)

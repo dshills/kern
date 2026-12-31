@@ -97,13 +97,13 @@ impl Function {
         op := s.op
         if Floating(s.ty) { return false }
         if op == DeferAccess || op == DropField || op == VecRemovePrefix { return true }
-        if op == BoxBuild { return s.z == BoxTry }
+        if op == BoxBuild || op == AccessPart || (op >= PtrNull && op <= SysFree) { return true }
         if op >= Eq && op <= Ge { return vm_comparable(layouts, self.step_type(s.x)) }
         if op >= SimdAdd && op <= SimdReduce {
             return !Floating(layouts.get(self.step_type(s.x) - Aggregate).Fields.as_view()[0usize])
         }
         if op == MakeClosure { return true }
-        if op == HostCall { return s.x == ProcessExit || s.x == ArgCount || s.x == ArgBytes }
+        if op == HostCall { return s.x == ProcessExit || s.x == ArgCount || s.x == ArgBytes || s.x == NextIdentity || s.x == FailNextAlloc || s.x == RequireHooks }
         return (op >= Label && op <= StoreBE) || op == Saturating || (op >= OutAddr && op <= Indirect) ||
             op == IndirectAddr || op == SizeOf || op == AlignOf || op == Swap || (op >= Jump && op <= Trap)
     }
@@ -135,13 +135,68 @@ impl Machine {
         return true
     }
 
+    // An initializer writes through its first (out) parameter. The
+    // ordinary return path handles partial and failed output cleanup.
+    func initialize(edit self, p: view[Program], f: VmFrame, s: Step) -> usize {
+        callback := s.y
+        context := s.z
+        ptr := 0usize
+        if s.op == BoxBuild {
+            dst := self.operand(f, f.pc)
+            vm_zero(self.memory.as_edit(), dst, representation(p.Layouts, s.ty).Size)
+            box := p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize]
+            elem := p.Layouts.get(box - Aggregate).Fields.as_view()[0usize]
+            abi := representation(p.Layouts, elem)
+            ptr = self.heap_alloc(abi.Size, abi.Alignment)
+            if ptr == 0usize {
+                if s.z == BoxInit { return 9usize }
+                vm_write(self.memory.as_edit(), dst, 1usize, 1u64)
+                return NormalReturn
+            }
+            self.put_pointer(dst + self.offset(p.Layouts, s.ty, 0usize), ptr)
+            callback = s.x
+            context = s.y
+        } else {
+            ptr = self.word(f, s.x)
+            elem := raw_element(p.Layouts, p.Funcs.get(f.id).step_type(s.x))
+            if !self.contains_bytes(ptr, representation(p.Layouts, elem).Size) { return 11usize }
+        }
+        id := self.word(f, callback)
+        base := self.locations.len()
+        if !self.enter(p, id) { return 10usize }
+        self.point(base, ptr)
+        if context != 0usize { self.point(base + 1usize, self.operand(f, context)) }
+        return NormalReturn
+    }
+
+    // Success already has Ok(box). On failure the initializer has disposed
+    // of any live fields. Transfer its cause and free only the backing bytes.
+    func finish_box(edit self, layouts: view[Vec[Layout]], call: Step, dst: usize, result: usize, src: usize) {
+        if self.memory.as_view()[src] == 0u8 { return }
+        ptr := self.pointer(dst + self.offset(layouts, call.ty, 0usize))
+        self.heap_free(ptr)
+        vm_write(self.memory.as_edit(), dst, 1usize, 1u64)
+        target := dst + self.offset(layouts, call.ty, 1usize)
+        if call.z == BoxTryInit {
+            wrapper := layouts.get(call.ty - Aggregate).Fields.as_view()[1usize]
+            vm_write(self.memory.as_edit(), target, 1usize, 1u64)
+            target = target + self.offset(layouts, wrapper, 1usize)
+        }
+        cause := layouts.get(result - Aggregate).Fields.as_view()[1usize]
+        from := src + self.offset(layouts, result, 1usize)
+        vm_copy(self.memory.as_edit(), target, from, representation(layouts, cause).Size)
+    }
+
     func resume(edit self, p: view[Program], f: VmFrame, s: Step) {
         parent := self.frames.as_view()[self.frames.len() - 2usize]
         target := parent.regs + parent.pc - 1usize
+        call := p.Funcs.get(parent.id).code.as_view()[parent.pc - 1usize]
         with fn := p.Funcs.get(f.id) {
             if fn.Result != Void {
                 src := self.operand(f, s.x)
-                if fn.ReturnsAddress { self.point(target, src) } else {
+                if call.op == BoxBuild {
+                    self.finish_box(p.Layouts, call, self.locations.as_view()[target], fn.Result, src)
+                } else if fn.ReturnsAddress { self.point(target, src) } else {
                     dst := self.locations.as_view()[target]
                     vm_copy(self.memory.as_edit(), dst, src, representation(p.Layouts, fn.Result).Size)
                 }
@@ -198,6 +253,9 @@ impl Machine {
                     if self.memory.as_view()[self.operand(f, s.x)] != 0u8 { label = s.y }
                 }
                 self.jump(p.Funcs.get(f.id).labels.as_view()[label] + 1usize)
+            } else if op == PtrInit || (op == BoxBuild && s.z != BoxTry) {
+                kind := self.initialize(p, f, s)
+                if kind != NormalReturn { return p.vm_trap(self.frames.as_view(), s, kind) }
             } else if invocation(op) {
                 id := s.x
                 if indirect_call(op) { id = self.word(f, s.x) }
@@ -219,7 +277,14 @@ impl Machine {
                     code := load_le[u32](self.memory.as_view(), self.operand(f, i))
                     return vm_exit(truncate[i32](code))
                 }
-                self.read_argument(p.Funcs.get(f.id), f, s, arguments)
+                if s.x == FailNextAlloc || s.x == RequireHooks {
+                    if !self.hooks { return p.vm_trap(self.frames.as_view(), s, 11usize) }
+                    if s.x == FailNextAlloc { self.fail_next = true }
+                } else if s.x == NextIdentity {
+                    dst := self.operand(f, f.pc)
+                    store_le(self.memory.as_edit(), dst, self.identity)
+                    if self.identity != 0u32 { self.identity = wrapping_add(self.identity, 1u32) }
+                } else { self.read_argument(p.Funcs.get(f.id), f, s, arguments) }
             } else if op == Trap {
                 return p.vm_trap(self.frames.as_view(), s, s.x)
             } else {
@@ -231,16 +296,21 @@ impl Machine {
     }
 }
 
+func new_machine(limit: usize, hooks: bool) -> Machine {
+    return Machine { memory: Vec[u8].new(), locations: Vec[usize].new(), fields: Vec[Vec[FieldLocation]].new(),
+        strings: Vec[Vec[usize]].new(), tables: Vec[usize].new(), frames: Vec[VmFrame].new(), free: Vec[VmRange].new(),
+        blocks: Vec[VmBlock].new(), identity: 1u32, hooks: hooks, fail_next: false, actions: Vec[VmAction].new(), limit: limit, used: 0usize }
+}
+
 impl Program {
     func entry_path(view self) -> view[]u8 { return self.Files.get(0usize).path.as_view() }
 
-    func interpret(view self, stack: u64, arguments: view[Vec[str.String]]) -> Execution {
+    func interpret(view self, stack: u64, hooks: bool, arguments: view[Vec[str.String]]) -> Execution {
         check := self.vm_check()
         if check.Kind != NormalReturn { return check }
         limit := usize(stack)
         if limit == 0usize { limit = 8388608usize }
-        vm := Machine { memory: Vec[u8].new(), locations: Vec[usize].new(), fields: Vec[Vec[FieldLocation]].new(),
-            strings: Vec[Vec[usize]].new(), tables: Vec[usize].new(), frames: Vec[VmFrame].new(), free: Vec[VmRange].new(), actions: Vec[VmAction].new(), limit: limit, used: 0usize }
+        vm := new_machine(limit, hooks)
         return vm.execute(self, arguments)
     }
 }
@@ -248,9 +318,8 @@ impl Program {
 func VmFeature(op: usize) -> str.String {
     if op == HostCall { return str.String.from("this runtime call") }
     if op == InlineAsm { return str.String.from("inline assembly") }
-    if op >= PtrNull && op <= SysFree { return str.String.from("raw memory operations") }
     if op >= NewScope && op <= NotifyAll { return str.String.from("threads or synchronization") }
-    if op == Decimal || op == ToFloat || op == FromFloat || op == Sqrt || (op >= SimdAdd && op <= SimdReduce) {
+    if op == FloatNeg || op == Decimal || op == ToFloat || op == FromFloat || op == Sqrt || (op >= SimdAdd && op <= SimdReduce) {
         return str.String.from("floating-point operations")
     }
     if op == Eq || op == Ne { return str.String.from("this comparison") }

@@ -74,6 +74,7 @@ impl Machine {
         op := s.op
         dst := self.operand(f, f.pc)
         size := representation(layouts, s.ty).Size
+        if op >= PtrNull && op <= SysFree { return self.raw_step(fn, layouts, f, s, dst) }
         if (op >= VecNew && op <= VecResize) || op == VecRemovePrefix || op == VecPop {
             return self.vector_step(fn, layouts, f, s, dst)
         }
@@ -92,7 +93,7 @@ impl Machine {
             src := self.operand(f, s.x)
             ty := fn.step_type(s.x)
             bytes := representation(layouts, ty).Size
-            ptr := self.allocate(bytes)
+            ptr := self.heap_alloc(bytes, representation(layouts, ty).Alignment)
             target := dst
             if op == BoxBuild {
                 vm_zero(self.memory.as_edit(), dst, size)
@@ -112,7 +113,7 @@ impl Machine {
         } else if op == Unbox {
             ptr := self.word(f, s.x)
             vm_copy(self.memory.as_edit(), dst, ptr, size)
-            self.release_range(ptr, size)
+            self.heap_free(ptr)
         } else if op == DeferAccess {
             receiver := self.operand(f, s.x)
             self.put_pointer(dst, receiver)
@@ -178,7 +179,7 @@ impl Machine {
                 field := dst + self.offset(layouts, s.ty, start + j)
                 vm_copy(self.memory.as_edit(), field, src, representation(layouts, fn.step_type(a)).Size)
             }
-        } else if op == FieldPtr || op == PayloadPtr {
+        } else if op == FieldPtr || op == PayloadPtr || op == AccessPart {
             addr := self.operand(f, s.x) + self.offset(layouts, fn.step_type(s.x), s.y)
             self.point(f.regs + f.pc, addr)
         } else if op == Tag {
