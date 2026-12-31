@@ -1645,3 +1645,47 @@ Two M4 Pro scratch experiments stayed out of main.
   42.52. Require repeatable cycle savings and invalidation tests for
   library edits, new imports, manifest changes and failed checks before
   shipping any reuse of ownership results.
+
+### Consecutive reruns and first access to the Mach-O bundle
+
+M4 Pro, release compiler from e7827ec1, JIT debug guests. Instrumented
+the runner in scratch with CLOCK_UPTIME_RAW and logged timestamps just
+before entering the guest. Across 26 krg requests (312 processes), the
+first eight prewarmed helpers often finished mapping the same 641,945
+byte file within a few microseconds of one another. The median mmap call
+took 454–557 µs across two samples. The four later helpers in a typical
+request took about 2 µs each. These waits overlap. Adding them would
+greatly overstate the opportunity. The cause of the shared delay is
+unknown. Symbol resolution took about 150 µs per process.
+
+Trials below used uninstrumented builds, alternating order, two warmups
+per session and matching normalized results. No production changes.
+
+* Reading up to 4 MiB into a private buffer instead of mapping it left
+  the affected krg rerun flat (6.62 to 6.60 ms), and 64 tests slowed
+  from 14.77 to 15.72 ms in 40 pairs. Host load varied.
+* Raising the standby cap from 8 to 16 helped the affected krg rerun
+  (5.14 to 4.72 ms) but slowed the whole failure, repair and rerun
+  cycle (41.06 to 41.97 ms, 18 wins in 40). Starting cold processes
+  first instead slowed the 64-test cycle from 31.95 to 33.37 ms.
+* Combining the whole bundle into a single write initially improved
+  affected krg reruns from 5.28 to 5.01 ms (38/48), but a separate
+  fixed-source run reversed the result (6.18 to 6.36 ms). A bounded
+  BufWriter of 256 KiB or 1 MiB failed to show a consistent benefit
+  across edits and reruns. Keep the streaming writer.
+
+Run from the repository root with the same LLVM worker for both sessions:
+
+    python3 bench/dev/jit_standby.py --rerun-only --workloads tests-4 krg krg-all tests-64 properties --rounds 5
+
+The new mode builds once per session, then checks binary reuse and a
+nonempty test result on every request. In 20 pairs, prewarming off/on
+medians in ms were 3.16/2.47 for four tests, 5.27/5.52 for affected krg,
+5.84/5.82 for all krg, 28.92/19.88 for 64 tests and 209.86/86.90 for
+the 100-case property example. Work after a reply can delay the next
+request. Keep measuring bursts alongside requests with a pause.
+
+Use --baseline-compiler and/or --baseline-runner for paired builds with
+prewarming on both sides. Exercised each option alone and together on
+macOS. On Linux a synthetic stdio peer confirmed rejection of changed
+test counts and unexpected rebuilds. Linux does not run the macOS JIT.

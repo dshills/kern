@@ -2,6 +2,8 @@
 
 Run each session separately so background launches cannot slow its competitor.
 Alternate session order across four blocks. Sleep outside each request timer.
+Supply --baseline-compiler or --baseline-runner to compare two prewarmed
+builds. Use --rerun-only to isolate a continuous stream of unchanged tests.
 """
 import argparse
 import os
@@ -20,21 +22,24 @@ from jit_tests import ROOT, WORKLOADS, normal, request
 EXAMPLES = {"properties": 100, "property_lab": 400}
 
 
-def session(args, name, enabled):
+def session(args, name, compiler, runner, enabled):
     if name in EXAMPLES:
         phases, flags = [], []
     else:
         phases, flags, prepare = WORKLOADS[name]
-    command = [args.compiler, "dev", "--stdio", "--engine=jit", *flags]
-    env = dict(os.environ, KERN_ROOT=str(ROOT), KERN_DEV_JIT=str(args.runner),
+    command = [compiler, "dev", "--stdio", "--engine=jit", *flags]
+    env = dict(os.environ, KERN_ROOT=str(ROOT), KERN_DEV_JIT=str(runner),
                KERN_DEV_JIT_PREWARM=str(enabled))
-    samples = {phase: [] for phase in phases + ["rerun"]}
+    samples = {"rerun": []} if args.rerun_only else {phase: [] for phase in phases + ["rerun"]}
     replies = []
     with tempfile.TemporaryDirectory() as tmp:
         if name in EXAMPLES:
             shutil.copytree(ROOT / "examples" / name, tmp, dirs_exist_ok=True)
         else:
             edit = prepare(Path(tmp))
+            if args.rerun_only:
+                # Start from a passing project, including krg's repaired body.
+                edit(150000, phases[-1])
         with subprocess.Popen(command, cwd=tmp, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
                 for i in range(args.rounds + 2):
@@ -44,7 +49,7 @@ def session(args, name, enabled):
                         if args.gap_ms:
                             time.sleep(args.gap_ms / 1000)
                         # The first request in an unedited project builds its image.
-                        first = name in EXAMPLES and i == 0
+                        first = (args.rerun_only or name in EXAMPLES) and i == 0
                         ns, reply = request(proc, "jit", "edit" if first else phase)
                         if name in EXAMPLES and reply["result"]["property_cases"] != EXAMPLES[name]:
                             raise RuntimeError(f"{name}: unexpected case count: {reply}")
@@ -61,33 +66,45 @@ def session(args, name, enabled):
 
 
 def compare(args, name):
+    baseline = args.baseline_compiler or args.baseline_runner
+    labels = ("baseline", "candidate") if baseline else ("off", "on")
+    variants = [(args.baseline_compiler or args.compiler,
+                 args.baseline_runner or args.runner, int(bool(baseline))),
+                (args.compiler, args.runner, 1)]
     results = [{}, {}]
     for block in range(4):
         reference = None
-        for enabled in (block % 2, 1 - block % 2):
-            samples, replies = session(args, name, enabled)
+        for index in (block % 2, 1 - block % 2):
+            samples, replies = session(args, name, *variants[index])
             if reference is not None and reference != replies:
                 raise RuntimeError(f"{name} block {block}: JIT results differ")
             reference = replies
             for phase, values in samples.items():
-                results[enabled].setdefault(phase, []).extend(values)
-    for phase, cold in results[0].items():
-        warm = results[1][phase]
-        wins = sum(b < a for a, b in zip(cold, warm))
-        print(f"{name} {phase}: median ms off {statistics.median(cold):.3f} "
-              f"on {statistics.median(warm):.3f}, faster {wins}/{len(cold)}", flush=True)
+                results[index].setdefault(phase, []).extend(values)
+    for phase, left in results[0].items():
+        right = results[1][phase]
+        wins = sum(b < a for a, b in zip(left, right))
+        print(f"{name} {phase}: median ms {labels[0]} {statistics.median(left):.3f} "
+              f"{labels[1]} {statistics.median(right):.3f}, faster {wins}/{len(left)}", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "dist/bootstrap/kern-self")
     parser.add_argument("--runner", type=Path, default=ROOT / "dist/bootstrap/kern-jit-runner")
+    parser.add_argument("--baseline-compiler", type=Path, help="reference compiler with prewarming enabled")
+    parser.add_argument("--baseline-runner", type=Path, help="reference runner with prewarming enabled")
+    parser.add_argument("--rerun-only", action="store_true", help="build once and repeat unchanged test requests")
     parser.add_argument("--workloads", nargs="+", choices=[*WORKLOADS, *EXAMPLES], default=["tests-4", "krg", "tests-64"])
     parser.add_argument("--rounds", type=int, default=6, help="measured rounds per block")
     parser.add_argument("--gap-ms", type=int, default=0)
     args = parser.parse_args()
     args.compiler = args.compiler.resolve()
     args.runner = args.runner.resolve()
+    if args.baseline_compiler:
+        args.baseline_compiler = args.baseline_compiler.resolve()
+    if args.baseline_runner:
+        args.baseline_runner = args.baseline_runner.resolve()
     if args.rounds < 1 or args.gap_ms < 0:
         parser.error("rounds must be positive and gap nonnegative")
     for workload in args.workloads:

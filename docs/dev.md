@@ -334,6 +334,20 @@ launches its executable twice. To compare property runs with and without
 prewarming, run `python3 bench/dev/jit_standby.py --workloads properties property_lab`
 from the repository root.
 
+To measure consecutive requests against a fixed project, use
+`python3 bench/dev/jit_standby.py --rerun-only --workloads tests-4 krg`.
+The first request builds a passing suite. Each later request must reuse
+the binary and execute tests. Add `--gap-ms 25` to leave time between
+requests for idle helpers to start. The delay is outside the timer.
+
+To compare two builds with prewarming enabled on both, supply
+`--baseline-compiler PATH`, `--baseline-runner PATH`, or both. The
+other build uses `--compiler` and `--runner` (defaulting to the local
+bootstrap binaries). An unspecified baseline component uses the same
+binary as the other build. Both use the current checkout's library and
+runtime sources. The benchmark alternates session order and rejects
+differences in normalized test replies.
+
 `--fuzz`, `--clock-ns`, `--once`, `--opt=release` and `det_sched` tests are
 rejected with `--engine=jit`. `kern test` does not accept it.
 
