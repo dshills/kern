@@ -180,19 +180,19 @@ allocator, so its slot accessors, rebuild and release are raw-memory code
 | Function | Blocks | Raw operations | Contract |
 |---|---|---|---|
 | `map.state_word` | 1 | `ptr_view_seq`, `load_le` | Eight initialized state bytes fit starting at the offset. The borrow ends before table mutation. |
-| `map.probe_in` | 1 | `probe_hashed` | Valid table with some empty slot. Hash computed from the search key. |
-| `map.probe_hashed` | 1 | `ptr_load`, `ptr_offset`, `ptr_view` | One or more empty slots. Only full slots with matching hash tags open key views. |
+| `map.probe_in` | 1 | `probe_hashed` | Valid table, capacity returned if no slot exists. Hash computed from the search key. |
+| `map.probe_hashed` | 1 | `ptr_load`, `ptr_offset`, `ptr_view` | At most one circuit of the table. Only full slots with matching hash tags open key views. |
 | `map.probe_find` | 1 | `ptr_load`, `ptr_offset`, `ptr_view` | Same table requirements. Returns capacity on a miss. |
-| `map.probe_empty` | 1 | `ptr_load`, `ptr_offset` | Key absent, no tombstones and at least one empty slot. |
+| `map.probe_empty` | 1 | `ptr_load`, `ptr_offset` | Key absent, no tombstones. A full scan returns capacity. |
 | `MapIn.state` | 1 | `ptr_load`, `ptr_offset` | requires "i < cap; states addresses cap bytes" |
 | `MapIn.key_ptr` | 1 | `ptr_offset` | requires "i < cap; keys addresses cap keys" |
 | `MapIn.val_ptr` | 1 | `ptr_offset` | requires "i < cap; vals addresses cap values" |
-| `MapIn.slot` | 1 | `map.probe_in` | requires "cap > 0: the three buffers address cap slots and some slot is empty" |
+| `MapIn.slot` | 1 | `map.probe_in` | Zero capacity checked before probing. |
 | `MapIn.try_table` | 1 | `ptr_cast`, `ptr_offset`, `ptr_store`, `self.a.alloc`, `self.a.free` | ensures "Ok holds three buffers of 2^bits slots allocated from a, every state empty (0), which only adopt and free_table release" |
 | `MapIn.try_rebuild` | 1 | `ptr_offset`, `ptr_store`, `ptr_take`, `ptr_load`, `map.state_word` | requires "the three buffers address cap slots allocated from a; full slots hold initialized entries; 2^bits slots leave one empty beside the live entries" |
 | `MapIn.free_table` | 1 | `ptr_cast`, `self.a.free` | requires "the three buffers address cap slots allocated from a; no slot holds a live entry the caller still needs" |
 | `MapIn.place` | 1 | `probe_hashed`, `ptr_offset`, `ptr_store`, `ptr_take` | requires "cap > 0 and the table has a free slot within its 3/4 load" |
-| `MapIn.contains`, `MapIn.find` | 2 | `probe_find` | Empty table checked before probing. Lookup stops at an empty slot. |
+| `MapIn.contains`, `MapIn.find` | 2 | `probe_find` | Empty table checked before probing. Lookup stops at an empty slot or after one circuit. |
 | `MapIn.get` | 1 | `probe_find`, `ptr_offset`, `ptr_view` | requires "a full slot holds an initialized value" |
 | `MapIn.at` | 1 | `probe_find`, `ptr_offset`, `ptr_edit` | requires "a full slot holds an initialized value" |
 | `MapIn.key_at` | 1 | `ptr_view` | requires "a full slot holds an initialized key" |

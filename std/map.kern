@@ -83,7 +83,8 @@ impl Map[K, V] {
     func len(view self) -> usize { return self.t.count }
 
     // slot finds the slot holding key, or, when key is absent, the first
-    // slot (deleted or empty) an insert of it would use.
+    // slot (deleted or empty) an insert of it would use, or cursor_end()
+    // if direct placement filled the table.
     func slot(view self, key: view[K]) -> usize where K: Hashable { return self.t.slot(key) }
 
     // Lookups take the key by value (a Copy key is copied, an owned key such
@@ -297,8 +298,8 @@ func state_word(states: RawPtr[u8], cap: usize, i: usize) -> u64 {
 }
 
 // probe_in is the probe: in a table of 2^bits slots, the slot holding
-// key, or the first slot (deleted or empty) an insert of it would use.
-contract { requires "states and keys address 2^bits slots (1 <= bits <= 58); a full slot (>= 128) holds an initialized key; some slot is empty" }
+// key, the first slot an insert would use, or cap if neither exists.
+contract { requires "states and keys address 2^bits slots (1 <= bits <= 58); a full slot (>= 128) holds an initialized key" }
 func probe_in[K: Hashable](states: RawPtr[u8], keys: RawPtr[K], bits: u32, key: view[K]) -> usize {
     unsafe { return probe_hashed(states, keys, bits, key, key.hash()) }
 }
@@ -310,6 +311,7 @@ func probe_hashed[K: Hashable](states: RawPtr[u8], keys: RawPtr[K], bits: u32, k
     tag := state_tag(h)
     i := usize(h >> wrapping_sub(64u32, bits))
     free := cap
+    start := i
     unsafe {
         while true {
             st := ptr_load(ptr_offset(states, truncate[isize](i)))
@@ -323,18 +325,20 @@ func probe_hashed[K: Hashable](states: RawPtr[u8], keys: RawPtr[K], bits: u32, k
                 if free == cap { free = i }
             }
             i = wrapping_add(i, 1usize) & mask
+            if i == start { break }
         }
     }
-    return cap
+    return free
 }
 
 // Lookup only needs to find a live key, so it can skip tombstones.
-contract { requires "states and keys address cap = 2^bits slots; full slots hold initialized keys; some slot is empty" }
+contract { requires "states and keys address cap = 2^bits slots; full slots hold initialized keys" }
 func probe_find[K: Hashable](states: RawPtr[u8], keys: RawPtr[K], cap: usize, bits: u32, key: view[K]) -> usize {
     mask := wrapping_sub(cap, 1usize)
     h := key.hash()
     tag := state_tag(h)
     i := usize(h >> wrapping_sub(64u32, bits))
+    start := i
     unsafe {
         while true {
             st := ptr_load(ptr_offset(states, truncate[isize](i)))
@@ -343,22 +347,24 @@ func probe_find[K: Hashable](states: RawPtr[u8], keys: RawPtr[K], cap: usize, bi
                 if ptr_view(ptr_offset(keys, truncate[isize](i))).eq(key) { return i }
             }
             i = wrapping_add(i, 1usize) & mask
+            if i == start { break }
         }
     }
     return cap
 }
 
 // probe_empty finds the first empty slot for a key guaranteed absent from
-// a fresh table (no tombstones and no duplicate keys), skipping eq calls
-// during rebuild.
-contract { requires "states addresses 2^bits slots (1 <= bits <= 58) with no tombstones and at least one empty slot" }
+// a fresh table without comparing keys. Returns cap if the table is full.
+contract { requires "states addresses 2^bits slots (1 <= bits <= 58) with no tombstones" }
 func probe_empty[K: Hashable](states: RawPtr[u8], bits: u32, key: view[K]) -> usize {
     cap := 1usize << bits
     mask := wrapping_sub(cap, 1usize)
     i := usize(key.hash() >> wrapping_sub(64u32, bits))
+    start := i
     unsafe {
         while ptr_load(ptr_offset(states, truncate[isize](i))) != 0u8 {
             i = wrapping_add(i, 1usize) & mask
+            if i == start { return cap }
         }
     }
     return i
@@ -386,10 +392,10 @@ impl[K, V, A: Allocator] MapIn[K, V, A] {
     }
 
     // slot finds the slot holding key, or, when key is absent, the first
-    // slot (deleted or empty) an insert of it would use; the table must
-    // exist.
-    contract { requires "cap > 0: the three buffers address cap slots and some slot is empty" }
+    // slot an insert would use. Returns cap if there is no such slot.
+    contract { requires "when cap > 0 the three buffers address cap slots" }
     func slot(view self, key: view[K]) -> usize where K: Hashable {
+        if self.cap == 0usize { return 0usize }
         unsafe { return probe_in(self.states, self.keys, self.bits, key) }
     }
 
@@ -615,9 +621,11 @@ impl[K, V, A: Allocator] MapIn[K, V, A] {
     // table must have room.
     contract { requires "cap > 0 and the table has a free slot within its 3/4 load" }
     func place(edit self, key: own K, val: own V) -> Option[V] where K: Hashable {
+        if self.cap == 0usize { trap() }
         h := key.hash()
         unsafe {
             i := probe_hashed(self.states, self.keys, self.bits, key, h)
+            if i == self.cap { trap() }
             if self.state(i) >= 128u8 {
                 old := ptr_take(self.val_ptr(i))
                 ptr_store(self.val_ptr(i), val)
@@ -634,7 +642,7 @@ impl[K, V, A: Allocator] MapIn[K, V, A] {
 
     // The lookups take the key by value (it is destroyed after the
     // lookup); get and at trap explicit on an absent key.
-    contract { requires "when cap > 0, states and keys address cap = 2^bits slots with at least one empty slot and initialized full keys" }
+    contract { requires "when cap > 0, states and keys address cap = 2^bits slots with initialized full keys" }
     func contains(view self, key: own K) -> bool where K: Hashable {
         cap := self.cap
         if cap == 0usize { return false }
@@ -663,7 +671,7 @@ impl[K, V, A: Allocator] MapIn[K, V, A] {
     // find is a lookup that borrows its key: the slot holding key, or
     // None. A slot stays valid until the next try_insert, remove,
     // try_reserve or release.
-    contract { requires "when cap > 0, states and keys address cap = 2^bits slots with at least one empty slot and initialized full keys" }
+    contract { requires "when cap > 0, states and keys address cap = 2^bits slots with initialized full keys" }
     func find(view self, key: view[K]) -> Option[usize] where K: Hashable {
         cap := self.cap
         if cap == 0usize { return None }
@@ -715,7 +723,7 @@ impl[K, V, A: Allocator] MapIn[K, V, A] {
     // remove_ref takes the entry under key out of the map while borrowing
     // key, leaving a tombstone: its stored key is destroyed, its value
     // returned, and the caller keeps key.
-    contract { requires "when cap > 0, the three buffers address cap = 2^bits slots with at least one empty slot and initialized full entries" }
+    contract { requires "when cap > 0, the three buffers address cap = 2^bits slots with initialized full entries" }
     func remove_ref(edit self, key: view[K]) -> Option[V] where K: Hashable {
         cap := self.cap
         if cap == 0usize { return None }
