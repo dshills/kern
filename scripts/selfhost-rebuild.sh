@@ -111,7 +111,11 @@ if cmp -s "$tmp/stage2" "$tmp/stage3"; then echo 'Stage 2 and 3 binaries match';
 # Also check the manifest path and a native program outside the compiler.
 (cd selfhost && "$tmp/stage3" types --std ../std > "$tmp/types")
 grep ' deferred=0$' "$tmp/types"
-"$tmp/stage3" run --root "$root" --opt=release examples/selfhost_ir/main.kern > "$tmp/output"
+# Use a fresh explicit cache so the smoke test builds its own runtime,
+# independent of any previous installation or user cache.
+"$tmp/stage3" build --root "$root" --opt=release --cache="$tmp/support" \
+    -o "$tmp/example" examples/selfhost_ir/main.kern
+"$tmp/example" > "$tmp/output"
 printf 'sum = 50\n' | cmp - "$tmp/output"
 # Require all compiler tests, including those in imported modules.
 "$tmp/stage3" build --root "$root" -o "$tmp/tests" --tests --opt=release selfhost/main.kern
@@ -141,6 +145,12 @@ if $keep; then
         unlink "$out/kern-seed"
         exit 1
     fi
+fi
+# Keep the checksum envelope intact. Unsupported Clang probes and
+# KERN_NO_RUNTIME_CACHE can leave the compiler without a support object.
+support=("$tmp/support/kern-runtime-v1/"*.obj)
+if [[ ${#support[@]} == 1 && -f ${support[0]} ]]; then
+    mv "${support[0]}" "$out/kern-runtime-release.obj"
 fi
 mv "$tmp/stage3" "$out/kern-self"
 if [[ ! -e $out/kern && ! -L $out/kern ]]; then ln -s kern-self "$out/kern"; fi

@@ -482,7 +482,7 @@ absolute `XDG_CACHE_HOME` on either platform. With that variable unset
 or empty, the base is `$HOME/.cache` on Linux or `$HOME/Library/Caches`
 on macOS. A relative cache location, missing home directory setting,
 world-writable base or unusable directory disables automatic storage.
-Use a trusted location. You can delete `kern-runtime-v1` to start cold.
+Use a trusted location. Deleting `kern-runtime-v1` clears the user cache.
 Explicit `--cache=DIR` uses `DIR` for both kinds of objects instead.
 Debugger builds, LLVM snapshots and builds with C companions bypass
 object storage. The `dev` protocol retains its own in-memory objects.
@@ -507,8 +507,20 @@ runs the preprocessor again to pick up header changes, including files
 that were absent on the previous build. A miss compiles the exact
 preprocessed bytes used to select the entry. This keeps an edit made
 after preprocessing from changing the object stored under the old key.
-Set `KERN_NO_RUNTIME_CACHE=1` to compile the C sources directly while
-retaining LLVM object reuse.
+
+On an automatic release cache miss Kern also checks the local compiler's
+`dist/bootstrap/kern-runtime-release.obj`. The rebuild script saves this
+object from the example it built and ran in a fresh explicit cache.
+The object carries the same checksum as a user entry. Kern verifies it
+against the expected entry name computed from the current job and
+preprocessed source, then links a private copy. A hit leaves the user
+cache empty. If validation fails Kern builds from source as usual.
+Explicit caches remain independent of this installation.
+
+Relocatable packages omit the object because paths and toolchain stamps
+belong to the build machine. A local rebuild in the extracted kit can
+install a matching object. Set `KERN_NO_RUNTIME_CACHE=1` to bypass both
+runtime locations and compile C directly while retaining LLVM object reuse.
 
 Use a trusted private directory. The checksum detects accidental damage.
 Anyone who can write to the cache can supply objects. Entries in

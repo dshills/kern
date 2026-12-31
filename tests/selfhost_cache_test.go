@@ -278,6 +278,50 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 	build("144", 0, "--test-hooks")
 	build("44", 1, "--opt=release")
 	build("44", 0, "--opt=release")
+	if !explicit {
+		// Reproduce the local compiler installation using an isolated
+		// smoke build. Keep the user cache empty for the first link.
+		seed := t.TempDir()
+		build("44", 1, "--opt=release", "--cache="+seed)
+		files, err := filepath.Glob(filepath.Join(seed, "kern-runtime-v1/*.obj"))
+		if err != nil || len(files) != 1 {
+			t.Fatalf("smoke build objects: %v, %v", files, err)
+		}
+		boot := filepath.Join(root, "dist", "bootstrap")
+		if err := os.MkdirAll(boot, 0700); err != nil {
+			t.Fatal(err)
+		}
+		installed := filepath.Join(boot, "kern-runtime-release.obj")
+		if err := os.Rename(files[0], installed); err != nil {
+			t.Fatal(err)
+		}
+		cold := t.TempDir()
+		t.Setenv("XDG_CACHE_HOME", cold)
+		build("44", 0, "--opt=release")
+		if entries, err := os.ReadDir(filepath.Join(cold, "kern-runtime-v1")); err != nil || len(entries) != 0 {
+			t.Fatalf("expected empty runtime cache: %v, %v", entries, err)
+		}
+		build("44", 1, "--opt=release", "--cache="+seed)
+		disable = "1"
+		build("44", 1, "--opt=release")
+		disable = ""
+		build("144", 1, "--test-hooks")
+		write("new-job", "")
+		build("44", 1, "--opt=release")
+		if err := os.Remove(filepath.Join(dir, "new-job")); err != nil {
+			t.Fatal(err)
+		}
+		write(src+"local_marker.h", "#undef VALUE\n#define VALUE 45\n")
+		build("45", 1, "--opt=release")
+		write(src+"local_marker.h", "#undef VALUE\n#define VALUE 44\n")
+		build("44", 0, "--opt=release")
+		if err := os.WriteFile(installed, []byte("truncated"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		build("44", 1, "--opt=release")
+		build("44", 0, "--opt=release")
+		t.Setenv("XDG_CACHE_HOME", cache)
+	}
 	const pass = "PASS app.test_ok\n"
 	build(pass, 1, "--tests")
 	build(pass, 0, "--tests")

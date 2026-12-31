@@ -54,6 +54,11 @@ unset KERN_ROOT
 KERN_FRONT=${KERN_FRONT:-"$root/dist/bootstrap/kern-self"} "$tree/scripts/selfhost-rebuild.sh" --trim-paths
 cd "$tmp"
 boot="$name/dist/bootstrap"
+# The installed runtime is specific to this build host and source path.
+# A recipient's local rebuild installs one for their own toolchain.
+if [[ -f $boot/kern-runtime-release.obj ]]; then
+    mv "$boot/kern-runtime-release.obj" "$tmp/"
+fi
 mv "$boot/kern-self" "$boot/kern-seed"
 shasum -a 256 < "$boot/kern-seed" | cut -d' ' -f1 > "$boot/seed.sha256"
 ln -s kern-seed "$boot/kern-self"

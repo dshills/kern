@@ -126,11 +126,12 @@ func object_entry(dir: view[]u8, job: view[]u8, source: view[]u8) -> str.String 
     return str.String.from(path.as_view())
 }
 
-// Bind the checksum to the entry name so swapping intact files is a miss.
-func restore_object(entry: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
-    meta := io.symlink_metadata(entry)?
+// The digest includes the expected job/source key, even when the file
+// has a fixed installation name. Always link a verified private copy.
+func restore_object(file: view[]u8, entry: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
+    meta := io.symlink_metadata(file)?
     match meta.kind { RegularFile => {}; _ => return Ok(false) }
-    data := io.read_file(entry)?
+    data := io.read_file(file)?
     if data.len() <= 64usize { return Ok(false) }
     with bytes := data.as_view() {
         digest := object_digest(entry[base(entry):], bytes[64usize:])
@@ -158,9 +159,18 @@ func compile_object(cfg: view[Driver], release: bool, language: view[]u8, dir: v
                     source: view[]u8, input: view[]u8, path: view[]u8) -> Result[i32, io.IoErr] {
     entry := object_entry(dir, job, source)
     if entry.len() != 0usize {
-        match restore_object(entry.as_view(), path) {
+        match restore_object(entry.as_view(), entry.as_view(), path) {
             Ok(hit) => { if hit { return Ok(0i32) } }
             Err(e) => {}
+        }
+        // The local compiler rebuild installs the release runtime it
+        // linked into its smoke test. Explicit caches stay self-contained.
+        if release && cfg.cache.len() == 0usize && str.equal(language, "cpp-output") {
+            installed := io.join(cfg.home.as_view(), "dist/bootstrap/kern-runtime-release.obj")
+            match restore_object(installed.as_view(), entry.as_view(), path) {
+                Ok(hit) => { if hit { return Ok(0i32) } }
+                Err(e) => {}
+            }
         }
     }
     io.write_file(input, source)?

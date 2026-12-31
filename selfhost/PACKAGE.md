@@ -91,6 +91,11 @@ Use `caps` in `kern.mod` to restrict production modules. For example,
 before building, running or testing, including in `kern dev`.
 Test files are exempt. These compile-time checks do not isolate a process.
 
+After a local compiler rebuild, ordinary release builds can use the
+runtime object installed by `scripts/selfhost-rebuild.sh` even with an
+empty user cache. Kern checks the Clang job and preprocessed sources
+on every use. The downloaded kit omits this machine-specific object.
+
 To reuse LLVM and C runtime objects between builds, pass `--cache=DIR` to
 `kern build`. Choose a private directory you trust. The compiler checks
 each object in process and recompiles on a miss. It always rechecks the
