@@ -1546,15 +1546,19 @@ trap kind. Stick to unbuffered output, atomics and computation on existing
 data. The interpreter does not enforce these restrictions.
 
 The interpreter checks reachable functions before execution. Unsupported
-operations such as imported C calls produce `CLI_INVALID_FLAGS` with a
-source location. There is no automatic fallback. An [inline assembly
-instruction](../docs/ownership.md) traps with kind `explicit` when reached.
-Use native execution to run assembly templates or link C companions.
+IR operations produce `CLI_INVALID_FLAGS` with a source location. There
+is no automatic fallback. An [inline assembly instruction](../docs/ownership.md)
+or a call to an imported C function traps with kind `explicit` when
+reached. Passing a foreign function as a value is allowed. Invoking it
+or spawning it as a worker traps at that operation. Use native execution
+to run assembly templates or link C companions.
 The interpreter supports `run` and [hosted tests](#interpreted-tests-and-schedule-replay). See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
 
 The interpreter limits guest storage for static data, frames and heap
-objects to 256 MiB in total. The stack limit applies separately. Frame
-sizes can differ from native code. With `--env=freestanding`, trap and
+objects to 256 MiB in total. The stack limit applies separately. The
+interpreter calculates fixed slot and instruction offsets once per
+function. Each call pays for its own frame, inline data and dynamic
+addresses. Frame sizes can differ from native code. With `--env=freestanding`, trap and
 halt records go to standard output. Use QEMU to test actual image startup.
 
 ## Freestanding images

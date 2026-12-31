@@ -79,7 +79,9 @@ impl Program {
         while i < pending.len() {
             id := pending.as_view()[i]
             i = i + 1usize
-            if self.Funcs.get(id).Imported {
+            // An imported function can be passed around without being
+            // invoked. Trap at an executed call or spawn, as for assembly.
+            if id == self.Entry && self.Funcs.get(id).Imported {
                 return self.vm_failure(id, Op(Call, Void, 0usize, 0usize, 0usize, self.Funcs.get(id).Declaration), VmUnsupported)
             }
             targets := Vec[usize].new()
@@ -121,8 +123,8 @@ impl Machine {
     }
 
     func invoke(edit self, p: view[Program], f: VmFrame, s: Step, id: usize) -> bool {
-        base := self.active.locations.len()
         if !self.enter(p, id) { return false }
+        callee := self.top_frame()
         for j in 0usize..p.Funcs.get(id).params {
             src := 0usize
             if j < s.z {
@@ -133,8 +135,8 @@ impl Machine {
                 src = usize(load_le[u64](self.memory.as_view(), environment + 8usize * (j - s.z)))
             }
             param := p.Funcs.get(id).Slots.as_view()[j]
-            if param.Borrowed { self.point(base + j, src) } else {
-                dst := self.active.locations.as_view()[base + j]
+            if param.Borrowed { self.point(callee, j, src) } else {
+                dst := self.location(callee, j)
                 self.copy_bytes(dst, src, representation(p.Layouts, param.ty).Size)
             }
         }
@@ -168,10 +170,11 @@ impl Machine {
             if !self.contains_bytes(ptr, representation(p.Layouts, elem).Size) { return 11usize }
         }
         id := self.word(f, callback)
-        base := self.active.locations.len()
+        if id >= p.Funcs.len() || p.Funcs.get(id).Imported { return 11usize }
         if !self.enter(p, id) { return 10usize }
-        self.point(base, ptr)
-        if context != 0usize { self.point(base + 1usize, self.operand(f, context)) }
+        callee := self.top_frame()
+        self.point(callee, 0usize, ptr)
+        if context != 0usize { self.point(callee, 1usize, self.operand(f, context)) }
         return NormalReturn
     }
 
@@ -201,9 +204,9 @@ impl Machine {
             if fn.Result != Void {
                 src := self.operand(f, s.x)
                 if call.op == BoxBuild {
-                    self.finish_box(p.Layouts, call, self.active.locations.as_view()[target], fn.Result, src)
-                } else if fn.ReturnsAddress { self.point(target, src) } else {
-                    dst := self.active.locations.as_view()[target]
+                    self.finish_box(p.Layouts, call, self.location(parent, target), fn.Result, src)
+                } else if fn.ReturnsAddress { self.point(parent, target, src) } else {
+                    dst := self.location(parent, target)
                     size := representation(p.Layouts, fn.Result).Size
                     if call.op == ArrayClone {
                         dst = dst + parent.clone_index * size
@@ -321,21 +324,23 @@ impl Machine {
                 if p.Layouts.get(s.ty - Aggregate).Count == 0usize { continue }
                 size := representation(p.Layouts, p.Funcs.get(s.x).Result).Size
                 src := self.operand(f, s.y) + f.clone_index * size
-                base := self.active.locations.len()
                 if !self.enter(p, s.x) { return p.vm_trap(self.active.frames.as_view(), s, 10usize) }
-                self.point(base, src)
+                callee := self.top_frame()
+                self.point(callee, 0usize, src)
             } else if invocation(op) {
                 id := s.x
                 if indirect_call(op) {
                     id = self.word(f, s.x)
                     if id >= p.Funcs.len() { return p.vm_trap(self.active.frames.as_view(), s, 12usize) }
                 }
+                if p.Funcs.get(id).Imported { return p.vm_trap(self.active.frames.as_view(), s, 11usize) }
                 if !self.invoke(p, f, s, id) {
                     call := Op(Call, Void, 0usize, 0usize, 0usize, p.Funcs.get(id).Declaration)
                     return p.vm_failure(id, call, 10usize)
                 }
             } else if op == Spawn {
                 id := self.word(f, p.Funcs.get(f.id).Args.as_view()[s.y])
+                if id >= p.Funcs.len() || p.Funcs.get(id).Imported { return p.vm_trap(self.active.frames.as_view(), s, 11usize) }
                 if !self.spawn_worker(p, f, s, id) {
                     call := Op(Call, Void, 0usize, 0usize, 0usize, p.Funcs.get(id).Declaration)
                     return p.vm_failure(id, call, 10usize)
@@ -409,7 +414,7 @@ func new_machine(limit: usize, hooks: bool) -> Machine {
     suspended.push(vm_stack(0usize))
     scratch := Vec[u64].new()
     scratch.push(0u64)
-    return Machine { scratch: scratch, memory: Vec[u8].new(), fields: Vec[Vec[FieldLocation]].new(), strings: Vec[Vec[usize]].new(),
+    return Machine { plans: Vec[VmPlan].new(), scratch: scratch, memory: Vec[u8].new(), fields: Vec[Vec[FieldLocation]].new(), strings: Vec[Vec[usize]].new(),
         initial: Vec[usize].new(), active: vm_stack(limit), suspended: suspended, workers: workers, vacant: Vec[usize].new(),
         coverage: NoCoverage(), clock: None, tape: Vec[u64].new(), seeded: false, rng: 0u64, choices: Vec[usize].new(),
         requests: Vec[VmRequest].new(), running: 1usize, current: 0usize, next_thread: 1usize, quantum: VmQuantum, fail_spawn: false, free: Vec[VmRange].new(),

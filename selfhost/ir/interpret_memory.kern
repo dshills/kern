@@ -7,7 +7,45 @@ struct VmFrame {
     id: usize; pc: usize; base: usize; regs: usize; mark: usize; size: usize; charge: usize; clone_index: usize
 }
 
+// Inline values have a fixed byte offset. Only borrowed slots and results
+// that alias other storage need a new address in each activation.
+struct VmLocation { offset: usize; indirect: bool }
+struct VmPlan nocopy {
+    locations: Vec[VmLocation]
+    bytes: usize; aliases: usize
+}
+
+impl VmPlan {
+    func add(edit self, indirect: bool, bytes: usize) {
+        offset := self.bytes
+        if indirect {
+            offset = self.aliases
+            self.aliases = self.aliases + 1usize
+        } else {
+            self.bytes = self.bytes + bytes
+        }
+        self.locations.push(VmLocation { offset: offset, indirect: indirect })
+    }
+
+    func layout(edit self, fn: view[Function], layouts: view[Vec[Layout]]) {
+        for slot in fn.Slots.as_view() {
+            self.add(slot.Borrowed, representation(layouts, slot.ty).Size)
+            if self.bytes > MaxVmData { return }
+        }
+        for s in fn.code.as_view() {
+            bytes := 0usize
+            if s.ty != Void { bytes = representation(layouts, s.ty).Size }
+            if s.op == MakeClosure { bytes = bytes + 8usize * s.z }
+            // AccessPart points into a multi-access result, including for
+            // a slice whose descriptor is stored in the parent.
+            self.add(address(s.op) || s.op == AccessPart, bytes)
+            if self.bytes > MaxVmData { return }
+        }
+    }
+}
+
 struct Machine nocopy {
+    plans: Vec[VmPlan]
     scratch: Vec[u64]
     memory: Vec[u8]
     fields: Vec[Vec[FieldLocation]]
@@ -70,8 +108,18 @@ func vm_literal(mem: edit[]u8, dst: usize, size: usize, s: Step) {
 }
 
 impl Machine {
-    func point(edit self, slot: usize, at: usize) {
-        with addr := self.active.locations.at(slot) { addr = at }
+    func top_frame(view self) -> VmFrame {
+        return self.active.frames.as_view()[self.active.frames.len() - 1usize]
+    }
+
+    func point(edit self, f: VmFrame, slot: usize, at: usize) {
+        loc := self.plans.get(f.id).locations.as_view()[slot]
+        if !loc.indirect { trap() }
+        with addr := self.active.aliases.at(f.base + loc.offset) { addr = at }
+    }
+
+    func location(view self, f: VmFrame, slot: usize) -> usize {
+        return self.active.location(f, self.plans.get(f.id).locations.as_view()[slot])
     }
 
     func offset(view self, layouts: view[Vec[Layout]], ty: usize, field: usize) -> usize {
@@ -88,6 +136,7 @@ impl Machine {
         self.memory.push(0u8) // zero is the empty allocation
         for i in 0usize..p.Layouts.len() { self.fields.push(FieldLocations(p.Layouts, Aggregate + i)) }
         for fn in p.Funcs.as_view() {
+            self.plans.push(VmPlan { locations: Vec[VmLocation].new(), bytes: 0usize, aliases: 0usize })
             starts := Vec[usize].new()
             for literal in fn.Strings.as_view() {
                 if literal.len() > MaxVmData - self.memory.len() { return false }
@@ -141,47 +190,38 @@ impl Machine {
     }
 
     func enter(edit self, p: view[Program], id: usize) -> bool {
-        with fn := p.Funcs.get(id) {
-            base := self.active.locations.len()
-            regs := base + fn.Slots.len()
-            size := 0usize
-            // Budget the activation itself and one address per local and
-            // result, in addition to the bytes of each inline value.
-            overhead := 64usize + 8usize * (fn.Slots.len() + fn.code.len())
-            if overhead > self.active.limit - self.active.used { return false }
-            available := self.active.limit - self.active.used - overhead
-            for slot in fn.Slots.as_view() {
-                self.active.locations.push(size)
-                if !slot.Borrowed { size = size + representation(p.Layouts, slot.ty).Size }
-                if size > available { return false }
-            }
-            for s in fn.code.as_view() {
-                self.active.locations.push(size)
-                if s.op == MakeClosure { size = size + 8usize * s.z }
-                if s.ty != Void && !address(s.op) { size = size + representation(p.Layouts, s.ty).Size }
-                if size > available { return false }
-            }
-            mark := self.allocate(size, 1usize)
-            if mark == 0usize { return false }
-            for i in base..self.active.locations.len() {
-                with pos := self.active.locations.at(i) { pos = pos + mark }
-            }
-            self.active.used = self.active.used + overhead + size
-            if fn.edge_base != 0usize { self.coverage.hit(fn.edge_base - 1usize) }
-            self.active.frames.push(VmFrame { id: id, pc: 0usize, base: base, regs: regs, mark: mark, size: size, charge: overhead + size, clone_index: 0usize })
+        if p.Funcs.get(id).Imported { return false }
+        // Cache the layout on first use. An unused function with a large
+        // local must not consume any of the running thread's stack budget.
+        with plan := self.plans.at(id) {
+            if plan.locations.len() == 0usize { plan.layout(p.Funcs.get(id), p.Layouts) }
         }
+        size := self.plans.get(id).bytes
+        aliases := self.plans.get(id).aliases
+        charge := 64usize + 8usize * aliases + size
+        if size > MaxVmData || charge > self.active.limit - self.active.used { return false }
+        mark := self.allocate(size, 1usize)
+        if mark == 0usize { return false }
+        base := self.active.aliases.len()
+        self.active.aliases.resize(base + aliases, 0usize)
+        self.active.used = self.active.used + charge
+        // Every activation visits the entry edge, including calls that
+        // reuse a layout built earlier in this trial.
+        entry := p.Funcs.get(id).edge_base
+        if entry != 0usize { self.coverage.hit(entry - 1usize) }
+        self.active.frames.push(VmFrame { id: id, pc: 0usize, base: base, regs: p.Funcs.get(id).Slots.len(), mark: mark, size: size, charge: charge, clone_index: 0usize })
         return true
     }
 
     func leave(edit self, f: VmFrame) {
-        self.active.locations.resize(f.base, 0usize)
+        self.active.aliases.resize(f.base, 0usize)
         self.release_range(f.mark, f.size)
         self.active.used = self.active.used - f.charge
         self.active.frames.resize(self.active.frames.len() - 1usize, zero[VmFrame]())
     }
 
     func operand(view self, f: VmFrame, i: usize) -> usize {
-        return self.active.locations.as_view()[f.regs + i]
+        return self.location(f, f.regs + i)
     }
 
     func word(view self, f: VmFrame, i: usize) -> usize {

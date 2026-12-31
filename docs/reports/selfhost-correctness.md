@@ -71,8 +71,26 @@ arithmetic programs. They use the suite's build modes for each fixture.
 The identity trap, for example, is a debug check. The tests compare exit
 status and both output streams, including trap locations. The compiler
 runs with an empty `PATH` except for process fixtures that need a private
-directory of command links. A reachable imported C function still
-prevents execution before the first print.
+directory of command links.
+
+On the same hosts, the Kern interpreter also matched recorded stdout
+and exited successfully for all 26 top-level example programs with an
+output fixture, in both debug and release. Two of them exposed gaps.
+
+- [gate](../../examples/gate/gate.kern) only calls `getpid` on a branch
+  the demonstration skips. Preflight used to reject the whole program.
+  Both interpreters now trap at an executed foreign call. The tests
+  compare prior output and the exact trap location for direct calls,
+  function values and both forms of worker spawn.
+- [klisp](../../examples/klisp/klisp.kern) evaluates a deliberately deep
+  expression. The interpreter used to exhaust its default 8 MiB stack
+  before Lisp could report its own recursion error. Each call had stored
+  an address for every instruction, including branches. The [frame
+  layout](../../selfhost/ir/interpret_memory.kern) now stores fixed offsets
+  once per function. Recursive calls keep independent local values and
+  aliases. A [budget test](../../selfhost/ir/interpret_test.kern) checks
+  that two frames fit exactly, a third is refused and returning restores
+  the caller's aliases and stack budget.
 
 The [handler tests](../../tests/selfhost_handler_test.go) caught a panic in
 the Go interpreter when a program restored the default handler and then

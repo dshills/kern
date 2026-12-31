@@ -487,6 +487,57 @@ func main() {
 	}
 }
 
+func TestSelfhostInterpreterImportedCalls(t *testing.T) {
+	bin := frontBinary(t)
+	dir, write, _ := selfhostJSONProject(t)
+	const decl = `module app
+extern "C" func getpid() -> i32
+func invoke(f: func() -> i32) -> i32 { return f() }
+contract { ensures "process id" }
+`
+	for _, tc := range []struct{ name, body string }{
+		{"direct", "return getpid()"},
+		{"indirect", "return invoke(getpid)"},
+		{"worker", "match thread.spawn(getpid) { Ok(t) => { return t.join() }; Err(e) => { return 1i32 } }"},
+		{"scoped", "with s := thread.scope() { match s.spawn(getpid) { Ok(j) => { return j.get() }; Err(e) => { return 1i32 } } }"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := decl + "func main() -> i32 { print_str(\"before\"); unsafe { " + tc.body + " } }\n"
+			write("app.kern", src)
+			files := []*source.File{{Name: "app.kern", Bytes: []byte(src)}}
+			for _, level := range []string{"debug", "release"} {
+				status, stdout, want := referenceExecution(t, "app.kern", level, files, false, false)
+				out, errs := interpretSource(t, bin, dir, 134, "--opt="+level, "app.kern")
+				if status != 134 || string(stdout) != "before" || !bytes.Equal(out, stdout) ||
+					!bytes.Equal(errs, want) || parseTrap(t, string(errs)).Trap.Kind != "explicit" {
+					t.Fatalf("%s: got %q %q, reference %d %q %q", level, out, errs, status, stdout, want)
+				}
+			}
+		})
+	}
+}
+
+func TestSelfhostInterpreterExamples(t *testing.T) {
+	bin := frontBinary(t)
+	// gate skips a branch containing an imported call. klisp needs its
+	// own recursion limit to fire before the default guest stack runs out.
+	for _, name := range []string{"gate", "klisp"} {
+		dir := filepath.Join("..", "examples", name)
+		want, err := os.ReadFile(filepath.Join(dir, name+".out"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, level := range []string{"debug", "release"} {
+			t.Run(name+"/"+level, func(t *testing.T) {
+				out, errs := interpretSource(t, bin, dir, 0, "--opt="+level)
+				if !bytes.Equal(out, want) || len(errs) != 0 {
+					t.Fatalf("got %.300q %.300q, want %.300q", out, errs, want)
+				}
+			})
+		}
+	}
+}
+
 func TestSelfhostInterpreterDriver(t *testing.T) {
 	bin := frontBinary(t)
 	dir, write, _ := selfhostJSONProject(t)
@@ -510,9 +561,22 @@ import "std/time"
 extern "C" func c_increment(x: i8) -> i8
 contract { requires "the companion accepts any i8" }
 func clock() { print_u64(time.wall_nanos()); unsafe { n := c_increment(1i8) } }
-func main() { print_str("must not run"); clock() }
+func main() { print_str("before "); clock() }
 `)
-	for _, args := range [][]string{nil, {"--engine=native"}, {"--backtrace"}, {"--env=freestanding"}} {
+	for _, args := range [][]string{nil, {"--backtrace"}} {
+		out, errs = interpretEnv(t, bin, dir, "", "", 134, args...)
+		tr := parseTrap(t, string(errs)).Trap
+		if !bytes.HasPrefix(out, []byte("before ")) || tr.Kind != "explicit" || tr.Line != 5 {
+			t.Fatalf("expected trap at foreign call for %q, got %q %q", args, out, errs)
+		}
+		if len(args) != 0 {
+			rec, _ := parseBacktrace(t, string(errs))
+			if !strings.HasSuffix(functions(rec), "app.main") {
+				t.Fatalf("missing caller: %q", errs)
+			}
+		}
+	}
+	for _, args := range [][]string{{"--engine=native"}, {"--env=freestanding"}} {
 		out, errs = interpretSource(t, bin, dir, 2, args...)
 		var response diag.Response
 		want := "CLI_INVALID_FLAGS"

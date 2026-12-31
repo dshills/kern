@@ -47,7 +47,7 @@ impl Machine {
         } else if s.op == IndexPtr {
             index := self.word(f, s.y)
             if index >= count { return 0usize }
-            self.point(f.regs + f.pc, data + index * representation(layouts, elem).Size)
+            self.point(f, f.regs + f.pc, data + index * representation(layouts, elem).Size)
         } else if s.op == Slice {
             lo := 0usize
             hi := count
@@ -92,7 +92,7 @@ impl Machine {
             vm_write(self.memory.as_edit(), dst, 1usize, vm_bool(same == (op == Eq)).bits)
         } else if op == Drop || op == DropField {
             ty := fn.slot_type(s.x)
-            addr := self.active.locations.as_view()[f.base + s.x]
+            addr := self.location(f, s.x)
             if op == DropField {
                 addr = addr + self.offset(layouts, ty, s.z - 1usize)
                 ty = layouts.get(ty - Aggregate).Fields.as_view()[s.z - 1usize]
@@ -118,7 +118,7 @@ impl Machine {
             self.put_pointer(target, ptr)
         } else if op == BoxPtr {
             ptr := self.word(f, s.x)
-            self.point(f.regs + f.pc, ptr)
+            self.point(f, f.regs + f.pc, ptr)
         } else if op == Unbox {
             ptr := self.word(f, s.x)
             self.copy_bytes(dst, ptr, size)
@@ -134,13 +134,13 @@ impl Machine {
         } else if op == Zero {
             vm_zero(self.memory.as_edit(), dst, size)
         } else if op == SlotAddr || op == OutAddr {
-            target := self.active.locations.as_view()[f.base + s.x]
-            self.point(f.regs + f.pc, target)
+            target := self.location(f, s.x)
+            self.point(f, f.regs + f.pc, target)
         } else if op == TableAddr {
             target := self.active.tables.as_view()[s.x]
-            self.point(f.regs + f.pc, target)
+            self.point(f, f.regs + f.pc, target)
         } else if op == Load || op == Move {
-            src := self.active.locations.as_view()[f.base + s.x]
+            src := self.location(f, s.x)
             self.copy_bytes(dst, src, size)
         } else if op == Read {
             src := self.operand(f, s.x)
@@ -148,7 +148,7 @@ impl Machine {
         } else if op == Store || op == InitOut || op == Exchange || op == Write {
             target := 0usize
             if op == Store || op == InitOut {
-                target = self.active.locations.as_view()[f.base + s.x]
+                target = self.location(f, s.x)
                 if op == InitOut && s.z != 0usize { target = target + self.offset(layouts, fn.slot_type(s.x), s.z - 1usize) }
             } else { target = self.operand(f, s.x) }
             if op == Exchange { self.copy_bytes(dst, target, size) }
@@ -198,19 +198,19 @@ impl Machine {
             }
         } else if op == FieldPtr || op == PayloadPtr || op == AccessPart {
             addr := self.operand(f, s.x) + self.offset(layouts, fn.step_type(s.x), s.y)
-            self.point(f.regs + f.pc, addr)
+            self.point(f, f.regs + f.pc, addr)
         } else if op == Tag {
             bytes := layouts.get(fn.step_type(s.x) - Aggregate).tag_bytes()
             self.mapped_bytes(self.operand(f, s.x), bytes, false)
             tag := vm_read(self.memory.as_view(), self.operand(f, s.x), bytes)
             vm_write(self.memory.as_edit(), dst, size, tag)
         } else if op == Unpack {
-            base := self.active.locations.as_view()[f.base + s.x]
+            base := self.location(f, s.x)
             with layout := layouts.get(fn.slot_type(s.x) - Aggregate) {
                 start := layout.Starts.as_view()[s.z]
                 for j in start..layout.Starts.as_view()[s.z + 1usize] {
                     src := base + layout.Offsets.as_view()[j]
-                    target := self.active.locations.as_view()[f.base + s.y + (j - start)]
+                    target := self.location(f, s.y + (j - start))
                     n := self.fields.get(fn.slot_type(s.x) - Aggregate).as_view()[j].Size
                     self.copy_bytes(target, src, n)
                 }

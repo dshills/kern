@@ -1,4 +1,30 @@
 module ir
+import "std/str"
+
+func test_interpreter_recursive_frames() {
+    p := New()
+    fn := NewFunction(str.String.from("recursive"), 0usize, Void, 1usize)
+    fn.borrow_slot(1usize, U64)
+    local := fn.slot(2usize, U64)
+    p.Funcs.push(fn)
+    // Each call pays for the frame, the borrowed address and the local.
+    vm := new_machine(160usize, false)
+    expect(vm.prepare(p))
+    expect(vm.enter(p, 0usize))
+    outer := vm.top_frame()
+    vm.point(outer, 0usize, vm.location(outer, local))
+    expect(vm.enter(p, 0usize))
+    inner := vm.top_frame()
+    vm.point(inner, 0usize, vm.location(inner, local))
+    expect(vm.location(outer, 0usize) != vm.location(inner, 0usize))
+    expect(!vm.enter(p, 0usize))
+    expect(vm.active.aliases.len() == 2usize && vm.active.used == 160usize)
+    vm.leave(inner)
+    expect(vm.location(outer, 0usize) == vm.location(outer, local))
+    expect(vm.active.used == 80usize && vm.plans.get(0usize).locations.len() == 2usize)
+    vm.leave(outer)
+    expect(vm.active.used == 0usize && vm.active.aliases.len() == 0usize)
+}
 
 func test_interpreter_heap_ranges() {
     vm := new_machine(65536usize, false)

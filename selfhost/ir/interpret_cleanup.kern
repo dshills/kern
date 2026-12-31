@@ -91,9 +91,9 @@ impl Machine {
                 if p.Layouts.get(task.ty - Aggregate).Kind == ReleaseGuard {
                     receiver = self.pointer(task.addr)
                 } else { self.schedule(VmFields, task.addr, task.ty, 0usize, 0usize) }
-                param := self.active.locations.len()
                 if !self.enter(p, dtor - 1usize) { return false }
-                self.point(param, receiver)
+                callee := self.top_frame()
+                self.point(callee, 0usize, receiver)
             } else { self.drop_fields(p, task.ty, task.addr) }
         }
         return true
@@ -106,7 +106,7 @@ impl Machine {
         for i in 0usize..fn.params {
             slot := fn.Slots.as_view()[i]
             if slot.Output && Owns(layouts, slot.ty) {
-                at := self.active.locations.as_view()[f.base + i]
+                at := self.location(f, i)
                 self.schedule(VmDestroy, at, slot.ty, 0usize, 0usize)
             }
         }

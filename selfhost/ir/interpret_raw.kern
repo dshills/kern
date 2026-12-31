@@ -128,7 +128,7 @@ impl Machine {
         }
         if !self.contains_bytes(addr, stride) { return 11usize }
         if op == PtrBorrow {
-            self.point(f.regs + f.pc, addr)
+            self.point(f, f.regs + f.pc, addr)
         } else if op == PtrStore || op == PtrStoreVolatile {
             src := self.operand(f, s.y)
             self.copy_bytes(addr, src, stride)

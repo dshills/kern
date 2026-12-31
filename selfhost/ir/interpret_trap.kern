@@ -33,9 +33,9 @@ impl Machine {
         self.put_pointer(info + self.offset(p.Layouts, ty, 2usize), failure.At.Start)
         self.put_pointer(info + self.offset(p.Layouts, ty, 3usize), failure.At.End)
         self.put_pointer(info + self.offset(p.Layouts, ty, 4usize), failure.Thread)
-        base := self.active.locations.len()
         if !self.enter(p, id) { return }
-        self.point(base, info)
+        callee := self.top_frame()
+        self.point(callee, 0usize, info)
         depth := self.active.frames.len()
         self.dispatch(p, arguments, depth)
     }

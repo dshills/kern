@@ -111,7 +111,7 @@ impl Machine {
         if op == HandleNew || op == HandleTry || op == NewScope { return self.make_sync(layouts, f, s, dst) }
         block := self.word(f, s.x)
         if op == SharedPtr || op == GuardPtr || op == MutexData {
-            self.point(f.regs + f.pc, block + VmHandleHeader)
+            self.point(f, f.regs + f.pc, block + VmHandleHeader)
         } else if op == SharedClone {
             count := self.pointer(block)
             if count == 18446744073709551615usize { return 1usize }

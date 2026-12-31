@@ -3,7 +3,7 @@
 module ir
 
 struct VmStack nocopy {
-    locations: Vec[usize]
+    aliases: Vec[usize]
     tables: Vec[usize]
     frames: Vec[VmFrame]
     actions: Vec[VmAction]
@@ -11,8 +11,15 @@ struct VmStack nocopy {
 }
 
 func vm_stack(limit: usize) -> VmStack {
-    return VmStack { locations: Vec[usize].new(), tables: Vec[usize].new(), frames: Vec[VmFrame].new(),
+    return VmStack { aliases: Vec[usize].new(), tables: Vec[usize].new(), frames: Vec[VmFrame].new(),
         actions: Vec[VmAction].new(), limit: limit, used: 0usize }
+}
+
+impl VmStack {
+    func location(view self, f: VmFrame, loc: VmLocation) -> usize {
+        if loc.indirect { return self.aliases.as_view()[f.base + loc.offset] }
+        return f.mark + loc.offset
+    }
 }
 
 // A scoped worker has two owners. The scope remembers creation order
@@ -103,12 +110,14 @@ impl Machine {
             self.active.tables.push(at)
         }
         if !self.enter(p, id) { return false }
+        callee := self.top_frame()
         for j in 1usize..s.z {
             arg := p.Funcs.get(f.id).Args.as_view()[s.y + j]
-            src := self.suspended.get(parent).locations.as_view()[f.regs + arg]
+            loc := self.plans.get(f.id).locations.as_view()[f.regs + arg]
+            src := self.suspended.get(parent).location(f, loc)
             param := p.Funcs.get(id).Slots.as_view()[j - 1usize]
-            if param.Borrowed { self.point(j - 1usize, src) } else {
-                target := self.active.locations.as_view()[j - 1usize]
+            if param.Borrowed { self.point(callee, j - 1usize, src) } else {
+                target := self.location(callee, j - 1usize)
                 self.copy_bytes(target, src, representation(p.Layouts, param.ty).Size)
             }
         }
