@@ -379,7 +379,9 @@ func neg(r: i64) -> IoErr { return err_of(truncate[i32](0i64 - r)) }
 
 // Reader is a source of bytes. read fills at most len(buf) bytes and
 // returns how many: 0 at the end of the source, or for an empty buf.
-// read_to_end, BufReader and LineBuf reject larger counts with ErrKind.Other.
+// read_to_end, BufReader and LineBuf reject larger counts with Other(0).
+// There is no system error number for an invalid count. Constructing this
+// error locally also keeps in-memory readers usable without a host.
 interface Reader {
     func read(edit self, buf: edit[]u8) -> Result[usize, IoErr]
 }
@@ -413,7 +415,7 @@ func read_to_end[R: Reader](r: edit[R], into: edit[Vec[u8]]) -> Result[usize, Io
     var total: usize = 0usize
     while true {
         n := r.read(buf)?
-        if n > len(buf) { return Err(error_of(ErrKind.Other)) }
+        if n > len(buf) { return Err(Other(0i32)) }
         if n == 0usize { break }
         into.extend(buf[0usize : n])
         total = total + n
@@ -964,7 +966,7 @@ impl[R: Reader] BufReader[R] {
             }
             None => { }
         }
-        if n > self.buf.len() { return Err(error_of(ErrKind.Other)) }
+        if n > self.buf.len() { return Err(Other(0i32)) }
         self.end = n
         return Ok(n)
     }
@@ -1025,7 +1027,7 @@ impl[R: Reader] Reader for BufReader[R] {
             match self.r {
                 Some(r) => {
                     n := r.read(buf)?
-                    if n > len(buf) { return Err(error_of(ErrKind.Other)) }
+                    if n > len(buf) { return Err(Other(0i32)) }
                     return Ok(n)
                 }
                 None => { return Ok(0usize) }
@@ -1249,7 +1251,7 @@ impl LineBuf {
         var chunk: [4096]u8 = zero()
         while true {
             n := r.read(chunk)?
-            if n > len(chunk) { return Err(error_of(ErrKind.Other)) }
+            if n > len(chunk) { return Err(Other(0i32)) }
             if n == 0usize { return Ok(self.take_rest(line)) }
             self.feed(chunk[0usize : n])
             if self.next_line(line) { return Ok(true) }

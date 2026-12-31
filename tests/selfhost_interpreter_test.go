@@ -116,7 +116,7 @@ func TestSelfhostInterpreter(t *testing.T) {
         for_cursor for_cursor_nested for_index for_nested_sequence generic_func_value
         held_values hello iface_static_call in_alloc_with inline_const_order
         inlined_params io_buffered io_file io_line_scan io_linebuf io_lock_opens io_paths
-        io_pipe_streams io_tree io_writer_count json_float large_aggregates load_order map_in map_in_diff
+        io_pipe_streams io_reader_count io_tree io_writer_count json_float large_aggregates load_order map_in map_in_diff
         map_order_kept map_rebuild_small map_reserve map_swar_edges map_try map_try_oom
         match_accessor_field match_binding_edit match_binding_free match_owned_payload
         match_replace_owned match_try_owned match_try_variable mem_map_file

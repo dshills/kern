@@ -1,0 +1,106 @@
+-- read_to_end: a little too many, the largest
+  read_to_end: Other
+  appended [ABCD]
+  the next read_to_end returns 4
+  appended [ABCDgood]
+  read_to_end: Other
+  appended [ABCD]
+  the next read_to_end returns 4
+  appended [ABCDgood]
+-- a full buffer is no failure
+  read_to_end took it all
+  LineBuf took it all
+-- BufReader.fill: 6 in 4 bytes, one too many, the largest
+  fill 4
+  read [ABC]
+  read [D]
+  fill: Other
+  fill: Other
+  fill 2
+  read [ef]
+  read at the end []
+  calls 5
+  fill 4
+  read [ABC]
+  read [D]
+  fill: Other
+  fill: Other
+  fill 2
+  read [ef]
+  read at the end []
+  calls 5
+  fill 4
+  read [ABC]
+  read [D]
+  fill: Other
+  fill: Other
+  fill 2
+  read [ef]
+  read at the end []
+  calls 5
+-- BufReader.read through the buffer
+  read [ABC]
+  read [D]
+  read: Other
+  read [ef]
+  read: Other
+  read at the end []
+  calls 5
+  read [ABC]
+  read [D]
+  read: Other
+  read [ef]
+  read: Other
+  read at the end []
+  calls 5
+-- BufReader.read past the buffer
+  read [ABCD]
+  read: Other
+  read [ef]
+  read at the end []
+  calls 4
+  read [ABCD]
+  read: Other
+  read [ef]
+  read at the end []
+  calls 4
+-- BufReader.read_line
+  read_line: Other
+  line so far [ABCD]
+  line [ef]
+  line [gh]
+  no more lines
+  calls 6
+  read_line: Other
+  line so far [ABCD]
+  line [ef]
+  line [gh]
+  no more lines
+  calls 6
+  read_line: Other
+  line so far [ABC]
+  line [ef]
+  line [gh]
+  no more lines
+  calls 6
+-- LineBuf.read_line
+  read_line: Other
+  line [> ]
+  pending 4
+  line [> ABCDef]
+  read_line: Other
+  line []
+  pending 2
+  last line [gh]
+  pending 0
+  calls 5
+  read_line: Other
+  line [> ]
+  pending 4
+  line [> ABCDef]
+  read_line: Other
+  line []
+  pending 2
+  last line [gh]
+  pending 0
+  calls 5

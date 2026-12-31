@@ -1,0 +1,229 @@
+//! phase: 6
+//! expect: output io_reader_count
+// A Reader that reports more bytes than its buffer holds breaks its
+// contract: read_to_end, BufReader and LineBuf refuse the count with kind
+// Other before they count with it, for a count a little too large and for
+// the largest usize. A refused refill leaves a BufReader empty, so neither
+// what the reader wrote nor what an earlier read left in the buffer is
+// ever handed out, and the next good read is served as usual.
+module t
+import "std/io"
+
+const HUGE: usize = 18446744073709551615usize
+
+func num(label: view[]u8, n: u64) { print_str(label); print_str(" "); print_u64(n); println() }
+func text(label: view[]u8, s: view[]u8) { print_str(label); print_str(" ["); print_str(s); print_str("]"); println() }
+func refused[T](label: view[]u8, r: own Result[T, io.IoErr]) {
+    print_str(label)
+    match r {
+        Ok(v) => print_str(": no failure")
+        Err(e) => {
+            match io.kind(e) {
+                Other => print_str(": Other")
+                _ => print_str(": another kind")
+            }
+        }
+    }
+    println()
+}
+
+// Liar plays a script, one piece a call, pieces separated by "|". A plain
+// piece is an honest read of it. A piece that starts with "!" writes the
+// rest of itself and reports the length of the buffer plus extra, or HUGE
+// when extra is HUGE. "*" honestly fills the whole buffer with "z". After
+// the script comes the end of the source. gave counts the honest bytes.
+struct Liar nocopy { script: Vec[u8]; pos: usize; extra: usize; calls: u64; gave: usize }
+func liar(script: view[]u8, extra: usize) -> Liar {
+    v := Vec[u8].new()
+    v.extend(script)
+    return Liar { script: v, pos: 0usize, extra: extra, calls: 0u64, gave: 0usize }
+}
+impl io.Reader for Liar {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        self.calls = self.calls + 1u64
+        var lie: bool = false
+        var n: usize = 0usize
+        with s := self.script.as_view() {
+            while self.pos < len(s) {
+                c := s[self.pos]
+                self.pos = self.pos + 1usize
+                if c == 124u8 { break }
+                if c == 33u8 {
+                    lie = true
+                } else if c == 42u8 {
+                    for i in 0usize..len(buf) { buf[i] = 122u8 }
+                    n = len(buf)
+                } else {
+                    buf[n] = c
+                    n = n + 1usize
+                }
+            }
+        }
+        if lie {
+            if self.extra == HUGE { return Ok(HUGE) }
+            return Ok(len(buf) + self.extra)
+        }
+        self.gave = self.gave + n
+        return Ok(n)
+    }
+}
+
+func to_end(extra: usize) -> Result[(), io.IoErr] {
+    r := liar("ABCD|!xy|good", extra)
+    into := Vec[u8].new()
+    refused("  read_to_end", io.read_to_end(r, into))
+    text("  appended", into.as_view())
+    num("  the next read_to_end returns", u64(io.read_to_end(r, into)?))
+    text("  appended", into.as_view())
+    return Ok(())
+}
+
+// filled: a count of exactly the buffer's length is a good one.
+func filled() -> Result[(), io.IoErr] {
+    r := liar("*|end\n", 0usize)
+    into := Vec[u8].new()
+    n := io.read_to_end(r, into)?
+    if n == r.gave && into.len() == n { print_str("  read_to_end took it all") } else { print_str("  read_to_end lost count") }
+    println()
+    s := liar("*|end\n", 0usize)
+    held := io.LineBuf.new()
+    line := Vec[u8].new()
+    whole := held.read_line(s, line)?
+    if whole && line.len() + 1usize == s.gave { print_str("  LineBuf took it all") } else { print_str("  LineBuf lost count") }
+    println()
+    return Ok(())
+}
+
+// small reads through the buffer of 4 bytes, 3 at a time.
+func small(label: view[]u8, b: edit[io.BufReader[Liar]]) -> Result[(), io.IoErr] {
+    var to: [3]u8 = zero()
+    n := b.read(to)?
+    text(label, to[0usize:n])
+    return Ok(())
+}
+
+// filling refuses a refill, twice, then fills with fewer bytes than the
+// buffer still has from before, and comes to the end.
+func filling(extra: usize) -> Result[(), io.IoErr] {
+    b := io.BufReader[Liar].with_capacity(liar("ABCD|!xy|!|ef", extra), 4usize)
+    num("  fill", u64(b.fill()?))
+    small("  read", b)?
+    small("  read", b)?
+    refused("  fill", b.fill())
+    refused("  fill", b.fill())
+    num("  fill", u64(b.fill()?))
+    small("  read", b)?
+    small("  read at the end", b)?
+    r := b.into_inner()
+    num("  calls", r.calls)
+    return Ok(())
+}
+
+// reading has read itself refill the buffer, and the source end after it.
+func reading(extra: usize) -> Result[(), io.IoErr] {
+    b := io.BufReader[Liar].with_capacity(liar("ABCD|!xy|ef|!xy", extra), 4usize)
+    small("  read", b)?
+    small("  read", b)?
+    refused("  read", small("  a refused read gave", b))
+    small("  read", b)?
+    refused("  read", small("  a refused read gave", b))
+    small("  read at the end", b)?
+    r := b.into_inner()
+    num("  calls", r.calls)
+    return Ok(())
+}
+
+// direct reads past the buffer, straight into the caller's 4 bytes.
+func direct(extra: usize) -> Result[(), io.IoErr] {
+    b := io.BufReader[Liar].with_capacity(liar("ABCD|!xy|ef", extra), 4usize)
+    var to: [4]u8 = zero()
+    n := b.read(to)?
+    text("  read", to[0usize:n])
+    refused("  read", b.read(to))
+    small("  read", b)?
+    small("  read at the end", b)?
+    r := b.into_inner()
+    num("  calls", r.calls)
+    return Ok(())
+}
+
+func next(b: edit[io.BufReader[Liar]], line: edit[Vec[u8]]) -> Result[(), io.IoErr] {
+    line.clear()
+    if b.read_line(line)? { text("  line", line.as_view()) } else { print_str("  no more lines"); println() }
+    return Ok(())
+}
+
+// lines refuses a refill in the middle of a line. What was read of it is
+// already in line; a newline the refused read wrote ends no line.
+func lines(script: view[]u8, extra: usize) -> Result[(), io.IoErr] {
+    b := io.BufReader[Liar].with_capacity(liar(script, extra), 4usize)
+    line := Vec[u8].new()
+    refused("  read_line", b.read_line(line))
+    text("  line so far", line.as_view())
+    next(b, line)?
+    next(b, line)?
+    next(b, line)?
+    r := b.into_inner()
+    num("  calls", r.calls)
+    return Ok(())
+}
+
+// held_lines: a LineBuf keeps what it held, and line is unchanged.
+func held_lines(extra: usize) -> Result[(), io.IoErr] {
+    r := liar("ABCD|!x\ny|ef\ngh|!\n|", extra)
+    held := io.LineBuf.new()
+    line := Vec[u8].new()
+    line.extend("> ")
+    refused("  read_line", held.read_line(r, line))
+    text("  line", line.as_view())
+    num("  pending", u64(held.pending()))
+    if held.read_line(r, line)? { text("  line", line.as_view()) }
+    line.clear()
+    refused("  read_line", held.read_line(r, line))
+    text("  line", line.as_view())
+    num("  pending", u64(held.pending()))
+    if held.read_line(r, line)? { text("  last line", line.as_view()) }
+    num("  pending", u64(held.pending()))
+    num("  calls", r.calls)
+    return Ok(())
+}
+
+func step(label: view[]u8, r: own Result[(), io.IoErr]) {
+    match r {
+        Ok(u) => { }
+        Err(e) => { print_str("unexpected failure: "); print_str(label); println() }
+    }
+}
+
+func main() -> i32 {
+    print_str("-- read_to_end: a little too many, the largest")
+    println()
+    step("to_end", to_end(2usize))
+    step("to_end", to_end(HUGE))
+    print_str("-- a full buffer is no failure")
+    println()
+    step("filled", filled())
+    print_str("-- BufReader.fill: 6 in 4 bytes, one too many, the largest")
+    println()
+    step("filling", filling(2usize))
+    step("filling", filling(1usize))
+    step("filling", filling(HUGE))
+    print_str("-- BufReader.read through the buffer")
+    println()
+    step("reading", reading(2usize))
+    step("reading", reading(HUGE))
+    print_str("-- BufReader.read past the buffer")
+    println()
+    step("direct", direct(2usize))
+    step("direct", direct(HUGE))
+    print_str("-- BufReader.read_line")
+    println()
+    step("lines", lines("ABCD|!xy|ef\n|gh", 2usize))
+    step("lines", lines("ABCD|!xy|ef\n|gh", HUGE))
+    step("lines", lines("ABC|!x\ny|ef\n|gh", 2usize))
+    print_str("-- LineBuf.read_line")
+    println()
+    step("held_lines", held_lines(1usize))
+    step("held_lines", held_lines(HUGE))
+    return 0i32
+}
