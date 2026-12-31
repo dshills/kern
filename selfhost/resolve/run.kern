@@ -180,7 +180,10 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     }
     match cfg.trial {
         Some(i) => {
-            if !cfg.interp_tests || cfg.opt == 0usize { return Ok(2i32) }
+            if cfg.opt == 0usize || cfg.image.enabled || wasm { return Ok(2i32) }
+            if cfg.run {
+                if cfg.emit != INTERPRET { return Ok(2i32) }
+            } else if !cfg.interp_tests { return Ok(2i32) }
             return run_trial(cfg, root.as_view(), entries, i)
         }
         None => {}

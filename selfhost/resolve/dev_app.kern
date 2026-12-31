@@ -23,7 +23,15 @@ impl DevSession {
                 match v {
                     Object(fields) => {
                         for field in fields.as_view() {
-                            if field.key.equals("stdin") {
+                            if field.key.equals("engine") {
+                                match field.value {
+                                    Text(s) => {
+                                        if !s.equals("interp") && !s.equals("native") { return false }
+                                        self.interpret = s.equals("interp")
+                                    }
+                                    _ => return false
+                                }
+                            } else if field.key.equals("stdin") {
                                 match field.value {
                                     Text(s) => self.input = str.String.from(s.as_view())
                                     _ => return false
@@ -54,7 +62,7 @@ impl DevSession {
         return true
     }
 
-    func application(view self, cfg: view[Driver], c: edit[DevCycle], binary: view[]u8) -> Result[(), io.IoErr] {
+    func application(edit self, cfg: view[Driver], c: edit[DevCycle], binary: view[]u8) -> Result[(), io.IoErr] {
         if cfg.machine {
             c.extra.push_str(",\"binary_reused\":")
             if c.cached { c.extra.push_str("true") } else { c.extra.push_str("false") }
@@ -73,16 +81,30 @@ impl DevSession {
             return Ok(())
         }
         cmd := process.Command.new(binary)
+        payload := Vec[u8].new()
+        if self.interpret {
+            args := io.args()
+            cmd = process.Command.new(args.get(0usize).as_view())
+            dev_worker(cfg, cmd, "run")
+            size := str.String.from("--kern-program=")
+            size.push_u64(u64(self.program.len()))
+            cmd.arg(size.as_view())
+            if c.graph.release { cmd.arg("--opt=release") } else { cmd.arg("--opt=debug") }
+            cmd.arg("--")
+            payload.extend(self.program.as_view())
+        }
+        payload.extend(self.input.as_view())
         for arg in self.args.as_view() { cmd.arg(arg.as_view()) }
         cmd.env_remove("KERN_ALLOC_REPORT")
         started := time.now()
-        output := cmd.output_timeout(self.input.as_view(), time.seconds(cfg.timeout))?
+        output := cmd.output_timeout(payload.as_view(), time.seconds(cfg.timeout))?
         elapsed := started.elapsed()
         data := Vec[u8].new()
         data.resize(5usize, 0u8)
         stderr := Vec[u8].new()
-        tail := 0usize
-        end := 0usize
+        start := 0usize
+        stop := 0usize
+        trapped := false
         match output {
             None => { with header := data.as_edit() { header[2usize] = 1u8 } }
             Some(raw) => {
@@ -97,18 +119,35 @@ impl DevSession {
                 // Show the start of the log but classify from its end, where
                 // the runtime writes the final trap and backtrace records.
                 stderr = take(raw.stderr)
-                end = stderr.len()
-                if end > 65536usize { tail = end - 65536usize; end = 65536usize }
+                stop = stderr.len()
+                if self.interpret {
+                    ready := trial_ready()
+                    if !str.starts_with(stderr.as_view(), ready.as_view()) {
+                        c.errors.add("", 0usize, 0usize, "INTERNAL", "interpreter could not load the application snapshot")
+                        self.current = false
+                        return Ok(())
+                    }
+                    start = ready.len()
+                    if data.as_view()[0usize] == 134u8 {
+                        if stop == start { return Err(io.err_of(5i32)) }
+                        stop = stop - 1usize
+                        trapped = stderr.as_view()[stop] == 84u8
+                        if !trapped && stderr.as_view()[stop] != 82u8 { return Err(io.err_of(5i32)) }
+                    }
+                }
             }
         }
-        run := observe(cfg, data.as_view(), stderr.as_view()[tail:], c.graph.release, elapsed.as_millis(), 0usize)
+        tail := start
+        end := stop
+        if stop - start > 65536usize { tail = stop - 65536usize; end = start + 65536usize }
+        run := observe(cfg, data.as_view(), stderr.as_view()[tail:stop], c.graph.release, elapsed.as_millis(), 0usize, trapped)
         if !run.outcome.equals("return") { c.status = 1i32 }
         c.extra.push_str(",\"run\":")
         run.write_streams(c.extra)
         c.extra.push_str(",\"stderr\":")
-        json.write_string(stderr.as_view()[:end], c.extra)
+        json.write_string(stderr.as_view()[start:end], c.extra)
         c.extra.push_str(",\"stderr_truncated\":")
-        if tail != 0usize { c.extra.push_str("true}") } else { c.extra.push_str("false}") }
+        if tail != start { c.extra.push_str("true}") } else { c.extra.push_str("false}") }
         return Ok(())
     }
 

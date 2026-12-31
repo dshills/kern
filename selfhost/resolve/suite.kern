@@ -252,7 +252,7 @@ func run_observed(cfg: view[Driver], binary: view[]u8, path: view[]u8, ordinal: 
         if size == 0u64 || size > 8388608u64 || usize(size) > raw.stdout.len() - 13usize { return Err(io.err_of(5i32)) }
         bytes = usize(size)
     }
-    return Ok(observe(cfg, raw.stdout.as_view(), raw.stderr.as_view(), release, elapsed.as_millis(), bytes))
+    return Ok(observe(cfg, raw.stdout.as_view(), raw.stderr.as_view(), release, elapsed.as_millis(), bytes, false))
 }
 
 func stop_suite(pool: view[Mutex[SuiteQueue]], err: io.IoErr) {
@@ -265,14 +265,14 @@ func stop_suite(pool: view[Mutex[SuiteQueue]], err: io.IoErr) {
 // The supervisor supplies exit, signal, timeout, truncation and overflow
 // comparison flags as five bytes. Guided trials add a length and bitmap
 // before the captured stdout. Never interpret user output as coverage.
-func observe(cfg: view[Driver], data: view[]u8, stderr: view[]u8, release: bool, ms: u64, bytes: usize) -> Observation {
+func observe(cfg: view[Driver], data: view[]u8, stderr: view[]u8, release: bool, ms: u64, bytes: usize, vm_trap: bool) -> Observation {
     captured := Vec[u8].new()
     coverage := Vec[u8].new()
     if bytes != 0usize {
         coverage.extend(data[13usize:13usize + bytes])
         captured.extend(data[13usize + bytes:])
     } else { captured.extend(data[5usize:]) }
-    run := Observation { interpreted: cfg.interp_tests && cfg.emit == EMIT_TESTS, deadlock: false, release: release, outcome: str.String.from("return"), status: i32(data[0usize]), millis: ms,
+    run := Observation { interpreted: cfg.emit == INTERPRET || (cfg.interp_tests && cfg.emit == EMIT_TESTS), deadlock: false, release: release, outcome: str.String.from("return"), status: i32(data[0usize]), millis: ms,
         kind: str.String.new(), file: str.String.new(), start: 0usize, end: 0usize, line: 0u64, col: 0u64, message: str.String.new(),
         thread: None, trace: None, coverage: coverage, output: captured, truncated: data[3usize] != 0u8, different: data[4usize] != 0u8 }
     if data[2usize] != 0u8 {
@@ -284,8 +284,8 @@ func observe(cfg: view[Driver], data: view[]u8, stderr: view[]u8, release: bool,
     // Application runs know whether the OS reported a signal. A normal
     // return of 134 is an exit, even when the program logged trap-like text.
     // Test verdicts still follow the test command's status-134 rule.
-    application := cfg.dev && cfg.emit == EMIT_LLVM
-    if application && data[1usize] == 0u8 {
+    application := cfg.dev && (cfg.emit == EMIT_LLVM || cfg.emit == INTERPRET)
+    if application && data[1usize] == 0u8 && !vm_trap {
         if run.status != 0i32 { run.outcome = str.String.from("exit") }
         return run
     }

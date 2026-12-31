@@ -10,7 +10,7 @@ func test_observed_trace() {
     data := [0u8, 6u8, 0u8, 0u8, 0u8]
     log := str.String.from(observed_trap)
     log.push_str(observed_frames)
-    run := observe(cfg, data[0usize:], log.as_view(), false, 0u64, 0usize)
+    run := observe(cfg, data[0usize:], log.as_view(), false, 0u64, 0usize, false)
     expect(run.outcome.equals("trap"))
     match run.trace {
         Some(trace) => {
@@ -22,11 +22,11 @@ func test_observed_trace() {
     // A later trap replaces both the location and the optional frames.
     log.push_str(observed_trap)
     log.push_str("{\"backtrace\":{\"thread\":3,\"frames\":[]}}\n")
-    latest := observe(cfg, data[0usize:], log.as_view(), false, 0u64, 0usize)
+    latest := observe(cfg, data[0usize:], log.as_view(), false, 0u64, 0usize, false)
     match latest.trace { Some(trace) => expect(false); None => {} }
     log = str.String.from(observed_trap)
     log.push_str("{\"backtrace\":{\"thread\":7,\"frames\":[false]}}\n")
-    broken := observe(cfg, data[0usize:], log.as_view(), false, 0u64, 0usize)
+    broken := observe(cfg, data[0usize:], log.as_view(), false, 0u64, 0usize, false)
     match broken.trace { Some(trace) => expect(false); None => {} }
     expect(broken.outcome.equals("trap"))
 }
@@ -36,11 +36,16 @@ func test_observed_status() {
     cfg.emit = EMIT_LLVM
     exited := [134u8, 0u8, 0u8, 0u8, 0u8]
     aborted := [0u8, 6u8, 0u8, 0u8, 0u8]
-    normal := observe(cfg, exited[0usize:], partial_trap, false, 0u64, 0usize)
+    normal := observe(cfg, exited[0usize:], partial_trap, false, 0u64, 0usize, false)
     expect(normal.outcome.equals("exit") && normal.kind.len() == 0usize)
-    app := observe(cfg, aborted[0usize:], partial_trap, false, 0u64, 0usize)
+    app := observe(cfg, aborted[0usize:], partial_trap, false, 0u64, 0usize, false)
     expect(app.outcome.equals("trap"))
+    cfg.emit = INTERPRET
+    returned := observe(cfg, exited[0usize:], partial_trap, false, 0u64, 0usize, false)
+    expect(returned.interpreted && returned.outcome.equals("exit"))
+    trapped := observe(cfg, exited[0usize:], partial_trap, false, 0u64, 0usize, true)
+    expect(trapped.interpreted && trapped.outcome.equals("trap"))
     cfg.emit = EMIT_TESTS
-    test := observe(cfg, aborted[0usize:], partial_trap, false, 0u64, 0usize)
+    test := observe(cfg, aborted[0usize:], partial_trap, false, 0u64, 0usize, false)
     expect(test.outcome.equals("crash"))
 }

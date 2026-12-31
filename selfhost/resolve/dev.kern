@@ -7,7 +7,7 @@ import "std/time"
 import "std/str"
 
 struct DevSession nocopy {
-    input: str.String; args: Vec[str.String]
+    input: str.String; args: Vec[str.String]; interpret: bool; program: Vec[u8]
     failed: Vec[TestSpec]; failure_root: str.String; retries: RetryInputs
     seq: u64; opt: usize; valid: bool; last: Vec[Option[Unit]]
     config: str.String; runtime: str.String; current: bool
@@ -23,7 +23,7 @@ struct DevCycle nocopy {
 }
 
 func new_dev(opt: usize) -> DevSession {
-    return DevSession { input: str.String.new(), args: Vec[str.String].new(),
+    return DevSession { input: str.String.new(), args: Vec[str.String].new(), interpret: false, program: Vec[u8].new(),
         failed: Vec[TestSpec].new(), failure_root: str.String.new(), retries: new_retries(),
         seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
         config: str.String.new(), runtime: str.String.new(), current: false,
@@ -49,12 +49,13 @@ func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
             } else if command.equals("capture") {
                 code = session.save_failures(cfg)?
             } else if command.equals("run") || command.equals("build") || str.starts_with(command.as_view(), "run ") {
+                app.interpret = false
                 app.input.clear()
                 app.args.clear()
                 if command.equals("build") && cfg.destination.len() == 0usize {
                     code = problem(cfg, "", "CLI_INVALID_FLAGS", "build requires -o PATH at startup", 2i32)?
                 } else if command.len() > 3usize && !command.equals("build") && !app.run_input(command.as_view()[4usize:]) {
-                    code = problem(cfg, "", "API_MALFORMED_REQUEST", "expected run with optional args and stdin", 2i32)?
+                    code = problem(cfg, "", "API_MALFORMED_REQUEST", "expected run with optional args, stdin and engine (native or interp)", 2i32)?
                 } else {
                     session.failed.clear()
                     app.seq = session.seq
@@ -93,7 +94,7 @@ func dev_part(key: edit[str.String], bytes: view[]u8) {
 }
 
 impl DevCycle {
-    func read_project(edit self, cfg: edit[Driver], host: edit[str.String], opt: usize) {
+    func read_project(edit self, cfg: edit[Driver], host: edit[str.String], opt: usize, interpret: bool) {
         cfg.target.clear()
         entries := Vec[str.String].new()
         defaults := new_defaults(true)
@@ -146,7 +147,7 @@ impl DevCycle {
             return
         }
         // A hosted manifest may omit the CPU, as may a named file.
-        native := !self.action.equals("check") && !(self.action.equals("test") && cfg.interp_tests)
+        native := !interpret && !self.action.equals("check") && !(self.action.equals("test") && cfg.interp_tests)
         if defaults.target.len() != 0usize || native {
             if host.len() == 0usize {
                 match host_target() {
@@ -240,7 +241,7 @@ impl DevSession {
             graph: g, manifest_data: str.String.new(), errors: new_diagnostics(), names: Vec[str.String].new(),
             next: new_baseline(), mode: str.String.new(), initializers: Vec[str.String].new(),
             modules: 0usize, rechecked: Vec[str.String].new(), extra: str.String.new(), status: 0i32, cached: false }
-        c.read_project(cfg, host, self.opt)
+        c.read_project(cfg, host, self.opt, self.interpret)
         if watch {
             key := c.key()
             if !c.action.equals("check") {

@@ -291,6 +291,22 @@ status and both output streams, including trap locations. The compiler
 runs with an empty `PATH` except for process fixtures that need a private
 directory of command links.
 
+The Kern-built [development session](../dev.md) also ran 269 single-file
+fixtures in debug and 263 in release on each host. For each configuration
+we compared a first and a cached `run {"engine":"interp"}` with standalone
+`run --engine=interp`. All 1,064 responses per host matched the exit status
+and the first 64 KiB of each output stream. The worker had access to the
+guest command links above. We excluded 29 fixtures requiring test hooks
+and omitted the identity check and five debug-only allocator checks in
+release. This comparison checks consistency between the two entry points.
+They share the same interpreter.
+
+The [session regression](../../tests/selfhost_dev_test.go) also interleaves
+tests and application runs, checks a trap against a normal exit of 134,
+recovers from a timeout and switches between interpretation and native
+builds. The [relocated kit test](../../scripts/selfhost-package-test.sh)
+repeats a check, run, test and cached run with only the kit on `PATH`.
+
 On the same hosts, the Kern interpreter also matched recorded stdout
 and exited successfully for all 26 top-level example programs with an
 output fixture, in both debug and release. Two of them exposed gaps.

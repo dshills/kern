@@ -4,7 +4,15 @@ import "std/io"
 import "std/process"
 import "std/str"
 
-func interpreted_status(cfg: view[Driver], code: i32) -> Result[i32, io.IoErr] {
+func interpreted_status(cfg: view[Driver], code: i32, trapped: bool) -> Result[i32, io.IoErr] {
+    // A VM trap and a guest return of 134 both exit the worker normally.
+    // Qualify that status in the private protocol, outside the guest log.
+    if cfg.run && truncate[u8](code) == 134u8 {
+        match cfg.trial {
+            Some(size) => { if trapped { io.write_stderr("T")? } else { io.write_stderr("R")? } }
+            None => {}
+        }
+    }
     if cfg.image.enabled {
         print_str("{\"halt\":{\"code\":")
         print_u64(u64(truncate[u32](code)))
@@ -44,7 +52,7 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program], coverage: own
         }
     }
     result := program.interpret(stack, cfg.hooks, cfg.image.enabled, arguments, cfg.prefix.as_view(), cfg.trim_prefix.as_view(), trace, cfg.det_seed, tape.as_view(), cfg.clock, coverage)
-    if result.Kind == ir.NormalReturn { return interpreted_status(cfg, result.Status) }
+    if result.Kind == ir.NormalReturn { return interpreted_status(cfg, result.Status, false) }
     if result.Kind == ir.VmUnsupported { return vm_unsupported(cfg, result) }
     kinds := trap_kinds()
     name := trap_name(result.Kind + 1usize, kinds.as_view())
@@ -76,7 +84,7 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program], coverage: own
         record.push_str("}\n")
     }
     if cfg.image.enabled { print_str(record.as_view()) } else { io.write_stderr(record.as_view())? }
-    return interpreted_status(cfg, result.Status)
+    return interpreted_status(cfg, result.Status, true)
 }
 
 func vm_limitation(result: view[ir.Execution]) -> str.String {

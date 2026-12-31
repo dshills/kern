@@ -173,6 +173,12 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 cfg.det_seed = str.parse_u64(arg[11usize:])
                 match cfg.det_seed { None => return false; Some(n) => {} }
                 cfg.deterministic = true
+            } else if cfg.run && str.starts_with(arg, "--kern-program=") {
+                match cfg.trial { Some(i) => return false; None => {} }
+                match str.parse_u64(arg[15usize:]) {
+                    Some(n) => { if n == 0u64 { return false }; cfg.trial = Some(usize(n)) }
+                    None => return false
+                }
             } else if cfg.test && !cfg.dev && str.starts_with(arg, "--kern-trial=") {
                 match cfg.trial { Some(i) => return false; None => {} }
                 end := len(arg)

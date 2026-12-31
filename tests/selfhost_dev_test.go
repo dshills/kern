@@ -644,3 +644,87 @@ func TestSelfhostDevRuntimeInputs(t *testing.T) {
 	test(true, false)
 	test(true, true)
 }
+
+func TestSelfhostDevInterpretedApplication(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	const app = `module app
+import "std/io"
+func main() -> i32 {
+    args := io.args()
+    print_str(args.get(0usize).as_view())
+    if args.len() > 1usize { print_str(args.get(1usize).as_view()) }
+    match io.read_stdin() {
+        Ok(text) => print_str(text.as_view())
+        Err(e) => return 2i32
+    }
+    return 0i32
+}
+`
+	write("app.kern", app)
+	write("app_test.kern", "module app\nfunc test_ok() { expect(true) }\n")
+	const run = `run {"engine":"interp"}`
+	t.Run("without-clang", func(t *testing.T) {
+		t.Setenv("KERN_FRONT", frontBinaryAt(t, "debug"))
+		t.Setenv("PATH", t.TempDir())
+		session := nativeDev(t, dir, "--stdio", "--engine=interp", "--backtrace", "--trim-paths", "--timeout=2", "app.kern")
+		for _, bad := range []string{`run {"engine":"typo"}`, `run {"engine":true}`} {
+			if r := session(bad); r.OK || r.Result != nil || len(r.Diagnostics) != 1 || r.Diagnostics[0].Code != "API_MALFORMED_REQUEST" {
+				t.Fatal(r)
+			}
+		}
+		if r := session(`run {"engine":"interp","args":["--help"],"stdin":"hello\u0000\n"}`); !r.OK || r.Result == nil || r.Result.Run == nil ||
+			r.Result.Run.Engine != "interp" || r.Result.Run.Stdout != "app.kern--helphello\x00\n" || r.Result.Run.Stderr != "" || r.Result.Reused {
+			t.Fatalf("first run %+v %v", r.Result, r.Diagnostics)
+		}
+		for range 2 {
+			if r := session("test"); !r.OK || r.Result.Tests.Pass != 1 {
+				t.Fatalf("test %+v %v", r.Result, r.Diagnostics)
+			}
+			if r := session(run); !r.OK || !r.Result.Reused || r.Result.Run.Stdout != "app.kern" {
+				t.Fatalf("warm run %+v %v", r.Result, r.Diagnostics)
+			}
+		}
+		write("app.kern", "module app\nfunc main(\n")
+		if r := session(run); r.OK || len(r.Diagnostics) == 0 || r.Result.Run != nil {
+			t.Fatalf("invalid edit %+v", r)
+		}
+		write("app.kern", "module app\nfunc fail() { trap() }\nfunc main() { eprint_str(\"prefix\"); fail() }\n")
+		if r := session(run); r.OK || r.Result.Run == nil || r.Result.Run.Outcome != "trap" || r.Result.Run.Status != 134 ||
+			r.Result.Run.Trap.File != "app.kern" || functions(r.Result.Run.backtraceRecord) != "app.fail app.main" || !strings.HasPrefix(r.Result.Run.Stderr, "prefix{") {
+			t.Fatalf("trap %+v %v", r.Result, r.Diagnostics)
+		}
+		write("app.kern", `module app
+func main() -> i32 { eprint_str("{\"trap\":{\"kind\":\"explicit\"}}\n"); return 134i32 }
+`)
+		if r := session(run); r.OK || r.Result.Run.Outcome != "exit" || r.Result.Run.Status != 134 || r.Result.Run.Stderr != "{\"trap\":{\"kind\":\"explicit\"}}\n" {
+			t.Fatalf("exit %+v", r.Result.Run)
+		}
+		write("app.kern", "module app\nfunc main() { while true {} }\n")
+		if r := session(run); r.OK || r.Result.Run == nil || r.Result.Run.Outcome != "timeout" {
+			t.Fatalf("timeout %+v %v", r.Result, r.Diagnostics)
+		}
+		write("app.kern", app)
+		if r := session(run); !r.OK || r.Result.Run.Stdout != "app.kern" || r.Result.Reused {
+			t.Fatalf("after timeout %+v %v", r.Result, r.Diagnostics)
+		}
+	})
+	t.Run("switch", func(t *testing.T) {
+		write("app.kern", app)
+		write("kern.mod", `{"entry":"app.kern"}`)
+		session := nativeDev(t, dir, "--stdio", "--opt=release", "-o", "demo")
+		if r := session(run); !r.OK || r.Result.Run.Engine != "interp" {
+			t.Fatalf("release %+v %v", r.Result, r.Diagnostics)
+		}
+		if r := session("build"); !r.OK || r.Result.Reused || r.Result.Output != "demo" {
+			t.Fatalf("build %+v %v", r.Result, r.Diagnostics)
+		}
+		for _, cmd := range []string{"run", `run {"engine":"native"}`} {
+			if r := session(cmd); !r.OK || r.Result.Run.Engine != "native" || !r.Result.Reused {
+				t.Fatalf("native %+v %v", r.Result, r.Diagnostics)
+			}
+		}
+		if r := session(run); !r.OK || r.Result.Run.Engine != "interp" || r.Result.Run.Stdout != "app.kern" {
+			t.Fatalf("switch back %+v %v", r.Result, r.Diagnostics)
+		}
+	})
+}

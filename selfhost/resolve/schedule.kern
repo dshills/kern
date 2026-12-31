@@ -103,14 +103,25 @@ func trial_sources(g: view[Graph]) -> u64 {
 func trial_ready() -> str.String { return str.String.from("kern-test-ready\n") }
 
 func run_trial(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], ordinal: usize) -> Result[i32, io.IoErr] {
-    // Drain the private pipe before starting the guest. Its stdin
-    // sees EOF, just as it did with an empty supervisor input.
-    data := io.read_stdin()?
+    // Tests own the entire pipe. For an application, read exactly the
+    // image length so the guest sees its own stdin, including binary data.
+    data := Vec[u8].new()
+    if cfg.run {
+        input := io.stdin()
+        var buf: [8192]u8 = zero[[8192]u8]()
+        while data.len() < ordinal {
+            count := ordinal - data.len()
+            if count > len(buf) { count = len(buf) }
+            n := input.read(buf[:count])?
+            if n == 0usize { return Ok(3i32) }
+            data.extend(buf[:n])
+        }
+    } else { data = io.read_stdin()? }
     graph := new_graph()
     graph.release = cfg.opt == RELEASE_BUILD
-    graph.supervised = true
+    graph.supervised = cfg.test
     errors := new_diagnostics()
-    load(graph, root, cfg.std.as_view(), entries, true, errors)
+    load(graph, root, cfg.std.as_view(), entries, cfg.test, errors)
     if errors.len() != 0usize || graph.files.len() < 2usize { return Ok(3i32) }
     tag := trial_sources(graph)
     // The implicit prelude follows all explicit source files.
@@ -127,7 +138,7 @@ func run_trial(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]]
         libraries.push(true)
         coverage = program.trial_coverage(libraries.as_view(), cfg.hit_path.as_view())?
     }
-    if !program.select_test(ordinal) { return Ok(3i32) }
+    if cfg.test && !program.select_test(ordinal) { return Ok(3i32) }
     ready := trial_ready()
     io.write_stderr(ready.as_view())?
     return run_interpreted(cfg, program, coverage)
@@ -147,6 +158,16 @@ impl Driver {
     }
 }
 
+func dev_worker(cfg: view[Driver], cmd: edit[process.Command], action: view[]u8) {
+    cmd.arg(action)
+    cmd.arg("--engine=interp")
+    cmd.arg("--root"); cmd.arg(cfg.home.as_view())
+    cmd.arg("--std"); cmd.arg(cfg.std.as_view())
+    if cfg.backtrace { cmd.arg("--backtrace") }
+    if cfg.trim_prefix.len() != 0usize { cmd.arg("--trim-paths") }
+    for file in cfg.arguments.as_view() { cmd.arg(file.as_view()) }
+}
+
 // Run each test in its own interpreter process. Reuse the original flags,
 // project root and filter so discovery ordinals refer to the same wrappers.
 // A trap, exit, blocked syscall or change to signal dispositions belongs
@@ -158,12 +179,7 @@ func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Opti
     if cfg.dev {
         // A dev child executes one test. It must never start another
         // watch session or consume the supervisor's command stream.
-        cmd.arg("test")
-        cmd.arg("--engine=interp")
-        cmd.arg("--root"); cmd.arg(cfg.home.as_view())
-        cmd.arg("--std"); cmd.arg(cfg.std.as_view())
-        if cfg.backtrace { cmd.arg("--backtrace") }
-        if cfg.trim_prefix.len() != 0usize { cmd.arg("--trim-paths") }
+        dev_worker(cfg, cmd, "test")
         if cfg.guided { cmd.arg("--fuzz") }
         match cfg.clock {
             Some(n) => {
@@ -173,7 +189,6 @@ func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Opti
             }
             None => {}
         }
-        for file in cfg.arguments.as_view() { cmd.arg(file.as_view()) }
     } else {
         for i in 1usize..args.len() { cmd.arg(args.get(i).as_view()) }
         if cfg.auto_tests { cmd.arg("--engine=interp") }
@@ -217,7 +232,7 @@ func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Opti
             stderr = take(raw.stderr)
         }
     }
-    row := observe(cfg, data.as_view(), stderr.as_view()[offset:], release, started.elapsed().as_millis(), 0usize)
+    row := observe(cfg, data.as_view(), stderr.as_view()[offset:], release, started.elapsed().as_millis(), 0usize, false)
     if len(hits) != 0usize {
         // A deadline can expire before the worker finishes creating the
         // map. Count only a complete bitmap, never part of the guest log.

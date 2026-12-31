@@ -739,7 +739,7 @@ number. Check `ok` and `diagnostics` on every response.
 | `check` | Rediscover imports and test siblings. Check the current snapshot including tests. |
 | `test` | Run tests in fresh processes. Use `--engine=interp` at startup for interpreted tests. Use startup flags such as `--run=REGEXP`, `--jobs=N`, `--cases=N`, `--seed=N`, `--replay=TAPE` and `--capture`. Read saved cases again on each request. |
 | `capture` | Save the last failing property's minimized input without rerunning it. Send this before the next cycle. |
-| `run` | Run the application in a new process. Optionally send `run {"args":["one"],"stdin":"two\n"}`. |
+| `run` | Run the application in a new process. Use `run {"engine":"interp","args":["one"],"stdin":"two\n"}` to interpret it. All fields are optional. The engine defaults to `native` on each request. |
 | `build` | Publish the application to the output set by `dev --stdio -o PATH`. A failed compile leaves the prior executable in place. |
 
 `run` and `build` share an application snapshot that excludes automatically
@@ -783,8 +783,13 @@ A `test` with `--affected` compares with the last completed test run.
 the sources, manifest, runtime and, for tests, the native test helper.
 For `dev --engine=interp`, the session keeps the compiled test IR while the
 project and manifest match. Each request starts a fresh property search.
-Application `run` and `build` requests still use the native toolchain.
-The session always executes the requested tests or application again.
+An interpreted `run` retains a separate application image. The worker
+verifies the source inventory, reads only the image bytes from the pipe
+and leaves the remaining input for the application. A test request
+between two runs preserves both images. The startup test engine does
+not change how applications run. A `build` always produces a native
+executable. The session always executes the requested tests or
+application again.
 
 For isolated tests, use `dev --affected` or `dev --stdio --affected`.
 The [session](resolve/dev_selection.kern) compares bodies and initializers

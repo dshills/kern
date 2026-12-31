@@ -65,7 +65,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("Use --engine=interp to run tests without Clang. --clock-ns=N starts each trial at N nanoseconds.\n")
         message.push_str("Use --fuzz to guide property trials with coverage. Add --capture to save failures.\n")
         message.push_str("With --stdio send one command per line (check, test, capture, run, build).\n")
-        message.push_str("Each reply is JSON. Set -o PATH for build. Close stdin to finish.\n")
+        message.push_str("Use run {\"engine\":\"interp\"} to run an application without Clang.\nEach reply is JSON. Set -o PATH for build. Close stdin to finish.\n")
         message.push_str("Use --backtrace for frames in run and test failures and in built programs.\n")
         message.push_str("Use --trim-paths to remove the working directory from runtime paths.\n")
     } else if str.equal(cmd, "test") {

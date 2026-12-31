@@ -94,6 +94,12 @@ bin/kern dev --help | cmp - "$tmp/help"
     kern dev --once > "$tmp/first-test" 2>&1
     grep -Fq '1 passed' "$tmp/first-test"
     kern run | cmp - <(printf '42\n')
+    # Check a whole edit loop with only the relocated compiler on PATH.
+    printf '%s\n' check 'run {"engine":"interp"}' test 'run {"engine":"interp"}' |
+        PATH="$(dirname "$(command -v kern)")" kern dev --stdio --engine=interp > "$tmp/edit-loop"
+    [[ $(grep -Fc '"ok":true' "$tmp/edit-loop") == 4 ]]
+    [[ $(grep -Fc '"stdout":"42\n"' "$tmp/edit-loop") == 2 ]]
+    tail -1 "$tmp/edit-loop" | grep -Fq '"binary_reused":true'
     # Observe a debug session without requiring LLDB or a terminal in CI.
     # The relocated kit must supply the Python helper and its source map.
     mkdir "$tmp/debug-tools"

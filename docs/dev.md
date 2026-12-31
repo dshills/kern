@@ -19,9 +19,23 @@ The Kern-built driver also supports [guided property testing](../selfhost/PLAN.m
 with `--fuzz`. It measures native control flow by default. Use
 `dev --engine=interp --fuzz` to run the search without invoking Clang.
 The test program stays in memory between unchanged requests. Each trial
-runs in a separate process. Application `run` and `build` commands remain
-native. The two drivers share replay tapes and saved cases, though their
-coverage counts can differ.
+runs in a separate process. The two drivers share replay tapes and saved
+cases, though their coverage counts can differ.
+
+With the Kern-built driver, request an interpreted application run by
+sending `run {"engine":"interp"}`. The setting applies to one request.
+Plain `run` and `run {"engine":"native"}` use the native toolchain, as does
+`build`. The startup flag `--engine=interp` selects the test engine.
+For a complete session without Clang, run this from the checkout root.
+
+```sh
+printf '%s\n' check 'run {"engine":"interp"}' test 'run {"engine":"interp"}' |
+    dist/bootstrap/kern-self dev --stdio --engine=interp examples/testing/app.kern
+```
+
+The second run reuses compiled application code and starts a fresh
+interpreter. Both runs print `12`. The Go driver already interprets
+`run` and rejects the optional `engine` field.
 
 Build the driver from this checkout and start it in a project directory.
 
