@@ -24,9 +24,10 @@ A separate [12-pair Linux run](dev/linux-runtime-parts.csv) compared the
 `8e20c57` compiler and runtime with the parallel build on the 20,304-line
 stress program. The median release build with a fresh runtime cache and
 no installed object fell from **544.26 to 434.69 ms**. Every output ran
-and printed the expected checksum. This measures the cost of compiling
-the runtime from source. The installed kit measurements below cover
-a different path. The M1 Pro numbers below predate these changes.
+and printed the expected checksum. With matching bundled runtimes, a separate
+[12-pair comparison](dev/linux-runtime-parts-installed.csv) of the previous
+and new Linux test kits measured 363.93 and 364.00 ms respectively.
+The M1 Pro numbers below predate these changes.
 
 ## Release kits and first builds from source
 
