@@ -25,10 +25,27 @@ parse 007 7
 parse 1 space none
 find empty in abc 0
 find empty in empty 0
+find 1b in empty none
 find long in short none
 find at end 2
 find whole 0
 find first of two 0
+find tail false start 2b none
+find tail repeated first none
+find tail partial at limit none
+find tail byte past word none
+find tail 7b at limit 8 none
+find word at last start 8 8
+find 8b at last start 1 1
+find 8b whole miss none
+find overlap start 0
+find overlap run to end 3
+find overlap run miss none
+find overlap skip to end 2
+find overlap skip tail miss none
+find overlap ababc at end 2
+find overlap aabaac at end 3
+find overlap aabaac tail miss none
 starts long false
 starts empty true
 ends long false

@@ -1,0 +1,22 @@
+-- determinism
+samples_s42 0.4516778839485042 0.18027501106543958 0.6794969896720001 0.42033322250773864 0.5873382659327548 0.8583091383892072
+signed_s42 -0.09664423210299156 -0.6394499778691208 0.35899397934400024 -0.15933355498452273 0.1746765318655097 0.7166182767784144
+repeat bad=0
+value2_parity bad=0
+bounds_and_signed bad=0
+distribution_and_asymmetry bad=0
+-- lattice continuity
+exact_lattice bad=0
+cell_interior_and_edges bad=0
+negative_floor_indexing bad=0
+c2_boundary_continuity bad=0
+-- seed variation
+pairwise_distinct bad=0
+zero_seed_nondegenerate bad=0
+seed_nontranslation bad=0
+-- edge cases
+signed_zero bad=0
+tiny_negative_continuity bad=0
+range_boundaries bad=0
+out_of_range_and_nonfinite bad=0
+extreme_i64_lattice bad=0

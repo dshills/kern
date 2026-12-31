@@ -1,0 +1,411 @@
+//! phase: 6
+//! expect: output wav_pcm
+// std/wav: canonical mono and stereo interleaved 16-bit PCM RIFF/WAVE encoding
+// via std/pack using small synthetic integer vectors. Verifies headers, sample
+// byte order, rate/alignment/length validation, error precedence, untouched
+// trailing bytes, and zero partial writes across every short buffer capacity.
+module t
+
+import "std/pack"
+import "std/wav"
+
+func print_hex(b: view[]u8) {
+    for i in 0usize..len(b) {
+        hi := usize(b[i] >> 4u32)
+        lo := usize(b[i] & 15u8)
+        print_str("0123456789abcdef"[hi:hi + 1usize])
+        print_str("0123456789abcdef"[lo:lo + 1usize])
+    }
+    println()
+}
+
+func pattern(i: usize) -> u8 {
+    return truncate[u8](u64(i) * 73u64 + 165u64)
+}
+
+func fill_sentinel(buf: edit[]u8) {
+    for i in 0usize..len(buf) {
+        buf[i] = pattern(i)
+    }
+}
+
+func expect_untouched(buf: view[]u8, lo: usize, hi: usize) {
+    for i in lo..hi {
+        expect(buf[i] == pattern(i))
+    }
+}
+
+func expect_bytes_equal(a: view[]u8, b: view[]u8) {
+    expect(len(a) == len(b))
+    for i in 0usize..len(a) {
+        expect(a[i] == b[i])
+    }
+}
+
+// verify_wav parses a canonical 44-byte RIFF/WAVE header and payload with
+// std/pack.Reader and checks every header field and every i16 sample.
+func verify_wav(buf: view[]u8, channels: wav.Channels, rate: u32, samples: view[]i16) {
+    r := pack.Reader.new()
+    ch := channels.count()
+    align := channels.block_align()
+    byte_rate := rate * u32(align)
+    data_size := truncate[u32](u64(len(samples)) * 2u64)
+    riff_size := 36u32 + data_size
+
+    // "RIFF", ChunkSize, "WAVE"
+    match r.u32_be(buf) {
+        Ok(v) => expect(v == 1380533830u32)
+        Err(e) => expect(false)
+    }
+    match r.u32_le(buf) {
+        Ok(v) => expect(v == riff_size)
+        Err(e) => expect(false)
+    }
+    match r.u32_be(buf) {
+        Ok(v) => expect(v == 1463899717u32)
+        Err(e) => expect(false)
+    }
+
+    // "fmt ", Subchunk1Size=16, AudioFormat=1, NumChannels, SampleRate, ByteRate, BlockAlign, BitsPerSample=16
+    match r.u32_be(buf) {
+        Ok(v) => expect(v == 1718449184u32)
+        Err(e) => expect(false)
+    }
+    match r.u32_le(buf) {
+        Ok(v) => expect(v == 16u32)
+        Err(e) => expect(false)
+    }
+    match r.u16_le(buf) {
+        Ok(v) => expect(v == 1u16)
+        Err(e) => expect(false)
+    }
+    match r.u16_le(buf) {
+        Ok(v) => expect(v == ch)
+        Err(e) => expect(false)
+    }
+    match r.u32_le(buf) {
+        Ok(v) => expect(v == rate)
+        Err(e) => expect(false)
+    }
+    match r.u32_le(buf) {
+        Ok(v) => expect(v == byte_rate)
+        Err(e) => expect(false)
+    }
+    match r.u16_le(buf) {
+        Ok(v) => expect(v == align)
+        Err(e) => expect(false)
+    }
+    match r.u16_le(buf) {
+        Ok(v) => expect(v == 16u16)
+        Err(e) => expect(false)
+    }
+
+    // "data", Subchunk2Size
+    match r.u32_be(buf) {
+        Ok(v) => expect(v == 1684108385u32)
+        Err(e) => expect(false)
+    }
+    match r.u32_le(buf) {
+        Ok(v) => expect(v == data_size)
+        Err(e) => expect(false)
+    }
+    expect(r.at == wav.header_len)
+
+    // Interleaved signed 16-bit little-endian samples
+    for i in 0usize..len(samples) {
+        match r.i16_le(buf) {
+            Ok(v) => expect(v == samples[i])
+            Err(e) => expect(false)
+        }
+    }
+    expect(r.at == len(buf))
+}
+
+func is_invalid_rate(r: Result[usize, wav.Error]) -> bool {
+    match r {
+        Ok(n) => return false
+        Err(e) => {
+            match e {
+                InvalidRate => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_unaligned(r: Result[usize, wav.Error]) -> bool {
+    match r {
+        Ok(n) => return false
+        Err(e) => {
+            match e {
+                UnalignedSamples => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_length_overflow(r: Result[usize, wav.Error]) -> bool {
+    match r {
+        Ok(n) => return false
+        Err(e) => {
+            match e {
+                LengthOverflow => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_too_small(r: Result[usize, wav.Error], want_need: usize) -> bool {
+    match r {
+        Ok(n) => return false
+        Err(e) => {
+            match e {
+                BufferTooSmall(need) => return need == want_need
+                _ => return false
+            }
+        }
+    }
+}
+
+func sweep_short_buffers(channels: wav.Channels, rate: u32, samples: view[]i16, want_len: usize) {
+    var backing: [72]u8 = zero()
+    for cap in 0usize..want_len {
+        fill_sentinel(backing)
+        with dst := backing[0usize:cap] {
+            expect(is_too_small(wav.encode(channels, rate, samples, dst), want_len))
+        }
+        expect_untouched(backing, 0usize, len(backing))
+    }
+}
+
+func test_channels() {
+    match wav.Channels.from_count(0u16) {
+        Some(c) => expect(false)
+        None => {}
+    }
+    match wav.Channels.from_count(1u16) {
+        Some(c) => {
+            expect(c.count() == 1u16)
+            expect(c.block_align() == 2u16)
+        }
+        None => expect(false)
+    }
+    match wav.Channels.from_count(2u16) {
+        Some(c) => {
+            expect(c.count() == 2u16)
+            expect(c.block_align() == 4u16)
+        }
+        None => expect(false)
+    }
+    match wav.Channels.from_count(3u16) {
+        Some(c) => expect(false)
+        None => {}
+    }
+    match wav.Channels.from_count(65535u16) {
+        Some(c) => expect(false)
+        None => {}
+    }
+}
+
+func test_vectors() {
+    var empty_arr: [1]i16 = [0i16]
+    with empty := empty_arr[0usize:0usize] {
+        // 1. Empty mono (8000 Hz)
+        var buf_empty_mono: [52]u8 = zero()
+        fill_sentinel(buf_empty_mono)
+        match wav.encode_mono(8000u32, empty, buf_empty_mono) {
+            Ok(n) => {
+                expect(n == 44usize)
+                verify_wav(buf_empty_mono[0usize:n], wav.Channels.Mono, 8000u32, empty)
+                expect_untouched(buf_empty_mono, n, len(buf_empty_mono))
+                print_str("empty_mono ")
+                print_hex(buf_empty_mono[0usize:n])
+            }
+            Err(e) => expect(false)
+        }
+        sweep_short_buffers(wav.Channels.Mono, 8000u32, empty, 44usize)
+
+        // 2. Empty stereo (44100 Hz)
+        var buf_empty_stereo: [44]u8 = zero()
+        fill_sentinel(buf_empty_stereo)
+        match wav.encode_stereo(44100u32, empty, buf_empty_stereo) {
+            Ok(n) => {
+                expect(n == 44usize)
+                verify_wav(buf_empty_stereo[0usize:n], wav.Channels.Stereo, 44100u32, empty)
+                print_str("empty_stereo ")
+                print_hex(buf_empty_stereo[0usize:n])
+            }
+            Err(e) => expect(false)
+        }
+    }
+
+    // 3. Synthetic mono integer vector (8000 Hz): 0, 1, -1, 4660 (0x1234), 32767, -32768
+    var mono_samples: [6]i16 = [0i16, 1i16, -1i16, 4660i16, 32767i16, -32768i16]
+    var buf_mono_exact: [56]u8 = zero()
+    var buf_mono_over: [64]u8 = zero()
+    fill_sentinel(buf_mono_exact)
+    fill_sentinel(buf_mono_over)
+    match wav.encode(wav.Channels.Mono, 8000u32, mono_samples, buf_mono_exact) {
+        Ok(n) => {
+            expect(n == 56usize)
+            verify_wav(buf_mono_exact[0usize:n], wav.Channels.Mono, 8000u32, mono_samples)
+            print_str("mono_vec ")
+            print_hex(buf_mono_exact[0usize:n])
+        }
+        Err(e) => expect(false)
+    }
+    match wav.encode_mono(8000u32, mono_samples, buf_mono_over) {
+        Ok(n) => {
+            expect(n == 56usize)
+            expect_bytes_equal(buf_mono_exact, buf_mono_over[0usize:n])
+            expect_untouched(buf_mono_over, n, len(buf_mono_over))
+        }
+        Err(e) => expect(false)
+    }
+    sweep_short_buffers(wav.Channels.Mono, 8000u32, mono_samples, 56usize)
+
+    // 4. Synthetic single-sample mono vector (16000 Hz): odd length allowed for mono
+    var one_sample: [1]i16 = [-12345i16]
+    var buf_one: [46]u8 = zero()
+    match wav.encode_mono(16000u32, one_sample, buf_one) {
+        Ok(n) => {
+            expect(n == 46usize)
+            verify_wav(buf_one[0usize:n], wav.Channels.Mono, 16000u32, one_sample)
+        }
+        Err(e) => expect(false)
+    }
+
+    // 5. Synthetic interleaved stereo vector (48000 Hz): 4 frames (8 samples)
+    var stereo_samples: [8]i16 = [-32768i16, 32767i16, -1i16, 0i16, 258i16, -258i16, 1000i16, -2000i16]
+    var buf_stereo_exact: [60]u8 = zero()
+    var buf_stereo_over: [72]u8 = zero()
+    fill_sentinel(buf_stereo_exact)
+    fill_sentinel(buf_stereo_over)
+    match wav.encode(wav.Channels.Stereo, 48000u32, stereo_samples, buf_stereo_exact) {
+        Ok(n) => {
+            expect(n == 60usize)
+            verify_wav(buf_stereo_exact[0usize:n], wav.Channels.Stereo, 48000u32, stereo_samples)
+            print_str("stereo_vec ")
+            print_hex(buf_stereo_exact[0usize:n])
+        }
+        Err(e) => expect(false)
+    }
+    match wav.encode_stereo(48000u32, stereo_samples, buf_stereo_over) {
+        Ok(n) => {
+            expect(n == 60usize)
+            expect_bytes_equal(buf_stereo_exact, buf_stereo_over[0usize:n])
+            expect_untouched(buf_stereo_over, n, len(buf_stereo_over))
+        }
+        Err(e) => expect(false)
+    }
+    sweep_short_buffers(wav.Channels.Stereo, 48000u32, stereo_samples, 60usize)
+}
+
+func test_validation() {
+    var mono_ok: [2]i16 = [10i16, -10i16]
+    var stereo_odd1: [1]i16 = [7i16]
+    var stereo_odd3: [3]i16 = [1i16, 2i16, 3i16]
+    var buf: [64]u8 = zero()
+
+    // Zero sample rate rejected without modifying dst
+    fill_sentinel(buf)
+    expect(is_invalid_rate(wav.encode_mono(0u32, mono_ok, buf)))
+    expect_untouched(buf, 0usize, len(buf))
+    expect(is_invalid_rate(wav.encode_stereo(0u32, mono_ok, buf)))
+    expect_untouched(buf, 0usize, len(buf))
+
+    // Mono max valid sample rate (ByteRate = 4294967294) vs overflow (2147483648)
+    fill_sentinel(buf)
+    match wav.encode_mono(2147483647u32, mono_ok, buf) {
+        Ok(n) => {
+            expect(n == 48usize)
+            verify_wav(buf[0usize:n], wav.Channels.Mono, 2147483647u32, mono_ok)
+            expect_untouched(buf, n, len(buf))
+        }
+        Err(e) => expect(false)
+    }
+    fill_sentinel(buf)
+    expect(is_invalid_rate(wav.encode_mono(2147483648u32, mono_ok, buf)))
+    expect_untouched(buf, 0usize, len(buf))
+    expect(is_invalid_rate(wav.encode_mono(4294967295u32, mono_ok, buf)))
+    expect_untouched(buf, 0usize, len(buf))
+
+    // Stereo max valid sample rate (ByteRate = 4294967292) vs overflow (1073741824)
+    fill_sentinel(buf)
+    match wav.encode_stereo(1073741823u32, mono_ok, buf) {
+        Ok(n) => {
+            expect(n == 48usize)
+            verify_wav(buf[0usize:n], wav.Channels.Stereo, 1073741823u32, mono_ok)
+            expect_untouched(buf, n, len(buf))
+        }
+        Err(e) => expect(false)
+    }
+    fill_sentinel(buf)
+    expect(is_invalid_rate(wav.encode_stereo(1073741824u32, mono_ok, buf)))
+    expect_untouched(buf, 0usize, len(buf))
+    expect(is_invalid_rate(wav.encode_stereo(4294967295u32, mono_ok, buf)))
+    expect_untouched(buf, 0usize, len(buf))
+
+    // Stereo unaligned sample counts rejected without modifying dst
+    fill_sentinel(buf)
+    expect(is_unaligned(wav.encode_stereo(44100u32, stereo_odd1, buf)))
+    expect_untouched(buf, 0usize, len(buf))
+    expect(is_unaligned(wav.encode_stereo(44100u32, stereo_odd3, buf)))
+    expect_untouched(buf, 0usize, len(buf))
+
+    // Error precedence: InvalidRate > UnalignedSamples > BufferTooSmall
+    fill_sentinel(buf)
+    with tiny := buf[0usize:0usize] {
+        expect(is_invalid_rate(wav.encode_stereo(0u32, stereo_odd1, tiny)))
+        expect(is_invalid_rate(wav.encode_stereo(1073741824u32, stereo_odd3, tiny)))
+        expect(is_unaligned(wav.encode_stereo(44100u32, stereo_odd1, tiny)))
+        expect(is_too_small(wav.encode_stereo(44100u32, mono_ok, tiny), 48usize))
+    }
+    expect_untouched(buf, 0usize, len(buf))
+
+    // Checked lengths via encoded_len
+    match wav.encoded_len(wav.Channels.Mono, 0usize) {
+        Ok(n) => expect(n == 44usize)
+        Err(e) => expect(false)
+    }
+    match wav.encoded_len(wav.Channels.Stereo, 0usize) {
+        Ok(n) => expect(n == 44usize)
+        Err(e) => expect(false)
+    }
+    match wav.encoded_len(wav.Channels.Mono, 3usize) {
+        Ok(n) => expect(n == 50usize)
+        Err(e) => expect(false)
+    }
+    expect(is_unaligned(wav.encoded_len(wav.Channels.Stereo, 1usize)))
+    expect(is_unaligned(wav.encoded_len(wav.Channels.Stereo, 3usize)))
+    expect(is_unaligned(wav.encoded_len(wav.Channels.Stereo, 2147483629usize)))
+
+    // RIFF 32-bit ChunkSize boundary (36 + data_bytes <= u32::MAX)
+    match wav.encoded_len(wav.Channels.Mono, 2147483629usize) {
+        Ok(n) => expect(u64(n) == 4294967302u64)
+        Err(e) => expect(false)
+    }
+    expect(is_length_overflow(wav.encoded_len(wav.Channels.Mono, 2147483630usize)))
+    match wav.encoded_len(wav.Channels.Stereo, 2147483628usize) {
+        Ok(n) => expect(u64(n) == 4294967300u64)
+        Err(e) => expect(false)
+    }
+    expect(is_length_overflow(wav.encoded_len(wav.Channels.Stereo, 2147483630usize)))
+
+    // usize multiplication / addition overflow
+    usize_max := wrapping_sub(0usize, 1usize)
+    expect(is_length_overflow(wav.encoded_len(wav.Channels.Mono, usize_max)))
+    expect(is_length_overflow(wav.encoded_len(wav.Channels.Mono, usize_max / 2usize)))
+    expect(is_length_overflow(wav.encoded_len(wav.Channels.Stereo, usize_max - 1usize)))
+}
+
+func main() -> i32 {
+    test_channels()
+    test_vectors()
+    test_validation()
+    print_str("validation ok")
+    println()
+    return 0i32
+}

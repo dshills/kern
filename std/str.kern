@@ -564,24 +564,27 @@ func find_byte(s: view[]u8, b: u8) -> Option[usize] {
 
 // find returns the index of the first occurrence of needle in s: 0 for an
 // empty needle, None for one longer than s. It looks for the needle's
-// first byte with find_byte and compares with equal at each place found.
+// first byte in the candidate start positions with find_byte and compares
+// with equal at each place found.
 func find(s: view[]u8, needle: view[]u8) -> Option[usize] {
     m := len(needle)
-    if m > len(s) { return None }
     if m < 1usize { return Some(0usize) }
+    if m > len(s) { return None }
     first := needle[0usize]
     if m == 1usize { return find_byte(s, first) }
+    limit := len(s) - m + 1usize
+    if limit > len(s) { return None }
     i := 0usize
-    while i < len(s) {
+    while i < limit && i < len(s) {
         if s[i] != first {
-            match find_byte(s[i + 1usize:len(s)], first) {
+            match find_byte(s[i + 1usize:limit], first) {
                 Some(k) => i = i + 1usize + k
                 None => return None
             }
         }
-        // the first byte is at i: an occurrence there ends at e, and when
-        // that is past the end so is every later one (`i > e` never holds:
-        // with the other test it is the guard that proves the slice)
+        // the first byte is at i < limit = len(s) - m + 1, so i <= len(s) - m
+        // and e = i + m cannot overflow usize or pass len(s) (`e > len(s) ||
+        // i > e` never holds: it is the guard that proves the slice)
         e := i + m
         if e > len(s) || i > e { return None }
         if equal(s[i:e], needle) { return Some(i) }

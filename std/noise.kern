@@ -1,0 +1,155 @@
+// std/noise: safe, allocation-free seeded deterministic 2D value noise for
+// Wasm graphics and procedural generation.
+// Imported with `import "std/noise"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Finite input range:
+//   Continuous 2D queries (`value_2d`, `signed_2d`, and the matching methods
+//   on `Value2`) accept finite IEEE-754 `f64` coordinates `x` and `y` within
+//   the closed interval `[min_coord, max_coord]`, where `min_coord = -2^52`
+//   and `max_coord = 2^52` (`+/-4503599627370496.0f64`). Within this range:
+//     - Every integer lattice point is exact in `f64` and converts safely to
+//       `i64` with `ix + 1` in range (no integer overflow or conversion trap).
+//     - Negative coordinates use floor-based cell indexing so every unit cell
+//       has uniform width and smooth C2 transitions across zero and all
+//       negative lattice boundaries.
+//     - Interpolation uses Ken Perlin's C2 quintic curve (`smootherstep`),
+//       giving zero first and second derivatives at every integer lattice line
+//       and exact equality with `lattice_2d` at integer coordinates.
+//     - Outputs lie in `[0.0, 1.0)` for `value_2d` and `[-1.0, 1.0)` for
+//       `signed_2d`, and are deterministic across interpreter, native, and
+//       Wasm targets for the same seed and coordinates.
+//
+//   Coordinates outside `[min_coord, max_coord]` (including `NaN` and
+//   `+/-Inf`) never trap and return `NaN`.
+//
+//   Integer lattice queries (`hash_2d`, `lattice_2d`) accept every `u64` seed
+//   and every `i64` coordinate (including `i64` min and max) using wrapping
+//   two's-complement mixing and never trap.
+//
+// No function allocates, traps, uses `unsafe`, or requires a host.
+module noise
+import "std/animation"
+import "std/math"
+
+// min_coord and max_coord bound the documented finite input range `[-2^52, 2^52]`
+// for continuous 2D value noise queries.
+const min_coord: f64 = -4503599627370496.0f64
+const max_coord: f64 = 4503599627370496.0f64
+
+// unit_divisor is 2^53: scaling a 53-bit integer by `1 / 2^53` is exact in
+// IEEE-754 `f64` and produces a uniform value in `[0.0, 1.0)`.
+const unit_divisor: f64 = 9007199254740992.0f64
+
+// in_range reports whether `x` lies within the documented finite input range
+// `[min_coord, max_coord]`. Returns `false` for `NaN`, `+/-Inf`, and any
+// finite value with `|x| > max_coord`.
+func in_range(x: f64) -> bool {
+    return x >= min_coord && x <= max_coord
+}
+
+// mix64 applies the SplitMix64 (Stafford Mix13) 64-bit avalanche finalizer.
+func mix64(x: u64) -> u64 {
+    var z: u64 = x
+    z = wrapping_mul(z ^ (z >> 30u32), 13787848793156543929u64)
+    z = wrapping_mul(z ^ (z >> 27u32), 10723151780598845931u64)
+    return z ^ (z >> 31u32)
+}
+
+// unit_from_u64 converts the top 53 bits of `h` into an exact IEEE-754 `f64`
+// in `[0.0, 1.0)`.
+func unit_from_u64(h: u64) -> f64 {
+    return f64(h >> 11u32) / unit_divisor
+}
+
+// hash_2d hashes `seed` and integer lattice coordinate `(ix, iy)` into a
+// deterministic 64-bit word. Works for every `u64` seed and every `i64`
+// coordinate (including negative values and `i64` bounds) without trapping.
+func hash_2d(seed: u64, ix: i64, iy: i64) -> u64 {
+    h0 := mix64(wrapping_add(seed, 11400714819323198485u64))
+    hx := mix64(h0 ^ wrapping_mul(truncate[u64](ix), 11400714819323198485u64))
+    return mix64(hx ^ wrapping_mul(truncate[u64](iy), 14029467366897019727u64))
+}
+
+// lattice_2d returns the deterministic lattice value in `[0.0, 1.0)` for
+// `seed` at integer grid coordinate `(ix, iy)`.
+func lattice_2d(seed: u64, ix: i64, iy: i64) -> f64 {
+    return unit_from_u64(hash_2d(seed, ix, iy))
+}
+
+// value_2d evaluates seeded, C2-smooth 2D value noise at `(x, y)` in
+// `[0.0, 1.0)`.
+//
+// Coordinates outside `[min_coord, max_coord]` (including `NaN` and `+/-Inf`)
+// return `NaN` without trapping. At integer coordinates `(f64(ix), f64(iy))`
+// within range, returns `lattice_2d(seed, ix, iy)` exactly.
+func value_2d(seed: u64, x: f64, y: f64) -> f64 {
+    if !in_range(x) || !in_range(y) {
+        zero_f := 0.0f64
+        return zero_f / zero_f
+    }
+    fx_floor := math.floor(x)
+    fy_floor := math.floor(y)
+    ix := i64(fx_floor)
+    iy := i64(fy_floor)
+    u := animation.smootherstep(x - fx_floor)
+    v := animation.smootherstep(y - fy_floor)
+
+    ux0 := truncate[u64](ix)
+    ux1 := wrapping_add(ux0, 1u64)
+    uy0 := truncate[u64](iy)
+    uy1 := wrapping_add(uy0, 1u64)
+
+    h0 := mix64(wrapping_add(seed, 11400714819323198485u64))
+    hx0 := mix64(h0 ^ wrapping_mul(ux0, 11400714819323198485u64))
+    hx1 := mix64(h0 ^ wrapping_mul(ux1, 11400714819323198485u64))
+    my0 := wrapping_mul(uy0, 14029467366897019727u64)
+    my1 := wrapping_mul(uy1, 14029467366897019727u64)
+
+    v00 := unit_from_u64(mix64(hx0 ^ my0))
+    v10 := unit_from_u64(mix64(hx1 ^ my0))
+    v01 := unit_from_u64(mix64(hx0 ^ my1))
+    v11 := unit_from_u64(mix64(hx1 ^ my1))
+
+    nx0 := math.lerp(v00, v10, u)
+    nx1 := math.lerp(v01, v11, u)
+    return math.lerp(nx0, nx1, v)
+}
+
+// signed_2d maps `value_2d(seed, x, y)` linearly from `[0.0, 1.0)` to
+// `[-1.0, 1.0)`. Returns `NaN` when either coordinate is outside
+// `[min_coord, max_coord]` (including `NaN` and `+/-Inf`).
+func signed_2d(seed: u64, x: f64, y: f64) -> f64 {
+    return 2.0f64 * value_2d(seed, x, y) - 1.0f64
+}
+
+// Value2 binds a 64-bit seed for repeated 2D value noise queries.
+// It is a plain `Copy` value and allocates no heap memory.
+struct Value2 {
+    seed: u64
+}
+
+impl Value2 {
+    // seeded constructs a 2D value noise generator for `seed`.
+    func seeded(seed: u64) -> Value2 {
+        return Value2 { seed: seed }
+    }
+
+    // lattice returns the deterministic lattice value in `[0.0, 1.0)` at
+    // integer grid coordinate `(ix, iy)`.
+    func lattice(view self, ix: i64, iy: i64) -> f64 {
+        return lattice_2d(self.seed, ix, iy)
+    }
+
+    // sample evaluates smooth 2D value noise at `(x, y)` in `[0.0, 1.0)`,
+    // returning `NaN` outside `[min_coord, max_coord]`.
+    func sample(view self, x: f64, y: f64) -> f64 {
+        return value_2d(self.seed, x, y)
+    }
+
+    // sample_signed evaluates smooth 2D value noise at `(x, y)` in
+    // `[-1.0, 1.0)`, returning `NaN` outside `[min_coord, max_coord]`.
+    func sample_signed(view self, x: f64, y: f64) -> f64 {
+        return signed_2d(self.seed, x, y)
+    }
+}

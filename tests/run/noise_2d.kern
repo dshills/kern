@@ -1,0 +1,372 @@
+//! phase: 6
+//! expect: output noise_2d
+// std/noise: Phase 6 verification of seeded deterministic 2D value noise:
+// determinism, Value2 parity, lattice continuity (C0/C1/C2 and negative
+// coordinates), seed variation, and documented finite-range / non-finite
+// edge cases.
+module t
+import "std/animation"
+import "std/math"
+import "std/noise"
+import "std/str"
+
+func abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { return -x }
+    return x
+}
+
+func near(a: f64, b: f64, eps: f64) -> bool {
+    return abs_f64(a - b) <= eps
+}
+
+func show_f64(v: f64) {
+    s := str.String.new()
+    s.push_f64(v)
+    print_str(s.as_view())
+}
+
+func report(label: view[]u8, bad: u64) {
+    print_str(label)
+    print_str(" bad=")
+    print_u64(bad)
+    println()
+}
+
+func check_determinism() {
+    print_str("-- determinism\n")
+
+    // Pinned samples across seeds and positive/zero/negative coordinates.
+    print_str("samples_s42")
+    xs := [-2.75f64, -1.0f64, -0.25f64, 0.0f64, 0.5f64, 3.25f64]
+    ys := [1.5f64, -3.5f64, -0.75f64, 0.0f64, 0.5f64, -2.125f64]
+    for i in 0usize..6usize {
+        print_str(" ")
+        show_f64(noise.value_2d(42u64, xs[i], ys[i]))
+    }
+    println()
+
+    print_str("signed_s42")
+    for i in 0usize..6usize {
+        print_str(" ")
+        show_f64(noise.signed_2d(42u64, xs[i], ys[i]))
+    }
+    println()
+
+    // Repeat calls, Value2 parity, bounds, signed identity, spread, and asymmetry.
+    var bad_repeat: u64 = 0u64
+    var bad_parity: u64 = 0u64
+    var bad_bounds: u64 = 0u64
+    var min_v: f64 = 1.0f64
+    var max_v: f64 = 0.0f64
+    var sum_v: f64 = 0.0f64
+    var count: u64 = 0u64
+
+    gen := noise.Value2.seeded(42u64)
+    gen_copy := gen
+    if gen.seed != 42u64 || gen_copy.seed != 42u64 { bad_parity = bad_parity + 1u64 }
+
+    var iy: i64 = -10i64
+    while iy <= 10i64 {
+        var ix: i64 = -10i64
+        while ix <= 10i64 {
+            x := f64(ix) * 0.375f64
+            y := f64(iy) * 0.625f64
+            a := noise.value_2d(42u64, x, y)
+            b := noise.value_2d(42u64, x, y)
+            if a != b { bad_repeat = bad_repeat + 1u64 }
+            if gen.sample(x, y) != a || gen_copy.sample(x, y) != a { bad_parity = bad_parity + 1u64 }
+            if noise.hash_2d(42u64, ix, iy) != noise.hash_2d(42u64, ix, iy) {
+                bad_repeat = bad_repeat + 1u64
+            }
+            if gen.lattice(ix, iy) != noise.lattice_2d(42u64, ix, iy) {
+                bad_parity = bad_parity + 1u64
+            }
+            sv := noise.signed_2d(42u64, x, y)
+            if gen.sample_signed(x, y) != sv { bad_parity = bad_parity + 1u64 }
+            if sv != 2.0f64 * a - 1.0f64 { bad_bounds = bad_bounds + 1u64 }
+            if !(a >= 0.0f64 && a < 1.0f64) { bad_bounds = bad_bounds + 1u64 }
+            if !(sv >= -1.0f64 && sv < 1.0f64) { bad_bounds = bad_bounds + 1u64 }
+            if a < min_v { min_v = a }
+            if a > max_v { max_v = a }
+            sum_v = sum_v + a
+            count = count + 1u64
+            ix = ix + 1i64
+        }
+        iy = iy + 1i64
+    }
+
+    mean_v := sum_v / f64(count)
+    var bad_dist: u64 = 0u64
+    if !(min_v < 0.15f64 && max_v > 0.85f64) { bad_dist = bad_dist + 1u64 }
+    if !(mean_v > 0.35f64 && mean_v < 0.65f64) { bad_dist = bad_dist + 1u64 }
+    // Off-diagonal asymmetry: value_2d(seed, x, y) must not collapse to value_2d(seed, y, x).
+    var asym_same: u64 = 0u64
+    for k in 1i64..12i64 {
+        if noise.value_2d(42u64, f64(k) + 0.25f64, -f64(k) - 0.75f64) == noise.value_2d(42u64, -f64(k) - 0.75f64, f64(k) + 0.25f64) {
+            asym_same = asym_same + 1u64
+        }
+    }
+    if asym_same != 0u64 { bad_dist = bad_dist + 1u64 }
+
+    report("repeat", bad_repeat)
+    report("value2_parity", bad_parity)
+    report("bounds_and_signed", bad_bounds)
+    report("distribution_and_asymmetry", bad_dist)
+}
+
+func check_lattice_continuity() {
+    print_str("-- lattice continuity\n")
+    seed := 1337u64
+
+    // Exact equality at integer lattice points (negative, zero, and positive).
+    var bad_lattice: u64 = 0u64
+    var iy: i64 = -6i64
+    while iy <= 6i64 {
+        var ix: i64 = -6i64
+        while ix <= 6i64 {
+            lv := noise.lattice_2d(seed, ix, iy)
+            vv := noise.value_2d(seed, f64(ix), f64(iy))
+            if !(lv >= 0.0f64 && lv < 1.0f64) { bad_lattice = bad_lattice + 1u64 }
+            if vv != lv { bad_lattice = bad_lattice + 1u64 }
+            ix = ix + 1i64
+        }
+        iy = iy + 1i64
+    }
+    report("exact_lattice", bad_lattice)
+
+    // Cell interiors (positive, zero-crossing, and negative): convex hull,
+    // exact midpoint average, and exact smootherstep profile along edges.
+    var bad_cell: u64 = 0u64
+    cell_xs := [-4i64, -1i64, 0i64, 3i64]
+    cell_ys := [-3i64, -1i64, 0i64, 2i64]
+    for cy in cell_ys {
+        for cx in cell_xs {
+            v00 := noise.lattice_2d(seed, cx, cy)
+            v10 := noise.lattice_2d(seed, cx + 1i64, cy)
+            v01 := noise.lattice_2d(seed, cx, cy + 1i64)
+            v11 := noise.lattice_2d(seed, cx + 1i64, cy + 1i64)
+            lo := math.min(math.min(v00, v10), math.min(v01, v11))
+            hi := math.max(math.max(v00, v10), math.max(v01, v11))
+
+            // Exact midpoint average.
+            mid := noise.value_2d(seed, f64(cx) + 0.5f64, f64(cy) + 0.5f64)
+            want_mid := 0.25f64 * (v00 + v10 + v01 + v11)
+            if !near(mid, want_mid, 0.000000000001f64) { bad_cell = bad_cell + 1u64 }
+
+            // Edge profiles must follow smootherstep between corner lattice values.
+            for k in 0u64..17u64 {
+                t := f64(k) / 16.0f64
+                w := animation.smootherstep(t)
+                eh := noise.value_2d(seed, f64(cx) + t, f64(cy))
+                ev := noise.value_2d(seed, f64(cx), f64(cy) + t)
+                if !near(eh, math.lerp(v00, v10, w), 0.00000000000001f64) { bad_cell = bad_cell + 1u64 }
+                if !near(ev, math.lerp(v00, v01, w), 0.00000000000001f64) { bad_cell = bad_cell + 1u64 }
+            }
+
+            // Interior grid must stay inside corner convex hull.
+            for ky in 1u64..8u64 {
+                for kx in 1u64..8u64 {
+                    val := noise.value_2d(seed, f64(cx) + f64(kx) / 8.0f64, f64(cy) + f64(ky) / 8.0f64)
+                    if val < lo || val > hi { bad_cell = bad_cell + 1u64 }
+                }
+            }
+        }
+    }
+    report("cell_interior_and_edges", bad_cell)
+
+    // Negative coordinate floor-based indexing check: (-0.25, 0) lies in cell
+    // [-1, 0] with fractional offset 0.75, not in cell [0, 1].
+    var bad_neg: u64 = 0u64
+    want_neg_x := math.lerp(noise.lattice_2d(seed, -1i64, 0i64), noise.lattice_2d(seed, 0i64, 0i64), animation.smootherstep(0.75f64))
+    if !near(noise.value_2d(seed, -0.25f64, 0.0f64), want_neg_x, 0.00000000000001f64) {
+        bad_neg = bad_neg + 1u64
+    }
+    // Cell (-2, -3) at (-1.25, -2.75) has fx = 0.75, fy = 0.25.
+    u_neg := animation.smootherstep(0.75f64)
+    v_neg := animation.smootherstep(0.25f64)
+    want_neg_2d := math.lerp(
+        math.lerp(noise.lattice_2d(seed, -2i64, -3i64), noise.lattice_2d(seed, -1i64, -3i64), u_neg),
+        math.lerp(noise.lattice_2d(seed, -2i64, -2i64), noise.lattice_2d(seed, -1i64, -2i64), u_neg),
+        v_neg
+    )
+    if !near(noise.value_2d(seed, -1.25f64, -2.75f64), want_neg_2d, 0.00000000000001f64) {
+        bad_neg = bad_neg + 1u64
+    }
+    report("negative_floor_indexing", bad_neg)
+
+    // C0, C1, and C2 continuity across negative, zero, and positive boundaries.
+    var bad_smooth: u64 = 0u64
+    bounds := [-3.0f64, -1.0f64, 0.0f64, 1.0f64, 4.0f64]
+    h := 0.001f64
+    for b in bounds {
+        // Horizontal crossing at y = -0.625.
+        y0 := -0.625f64
+        fc := noise.value_2d(seed, b, y0)
+        fl := noise.value_2d(seed, b - h, y0)
+        fr := noise.value_2d(seed, b + h, y0)
+        // Quintic fade behaves as 10*h^3 near boundaries, so |fl - fc| <= 1e-8 for h = 1e-3.
+        if abs_f64(fl - fc) > 0.0000001f64 || abs_f64(fr - fc) > 0.0000001f64 {
+            bad_smooth = bad_smooth + 1u64
+        }
+        // First derivative ~ 0 and second derivative ~ 0 at lattice line (C2).
+        d1 := (fr - fl) / (2.0f64 * h)
+        d2 := (fr - 2.0f64 * fc + fl) / (h * h)
+        if abs_f64(d1) > 0.0001f64 || abs_f64(d2) > 0.02f64 {
+            bad_smooth = bad_smooth + 1u64
+        }
+
+        // Vertical crossing at x = 0.375.
+        x0 := 0.375f64
+        gc := noise.value_2d(seed, x0, b)
+        gl := noise.value_2d(seed, x0, b - h)
+        gr := noise.value_2d(seed, x0, b + h)
+        if abs_f64(gl - gc) > 0.0000001f64 || abs_f64(gr - gc) > 0.0000001f64 {
+            bad_smooth = bad_smooth + 1u64
+        }
+        gd1 := (gr - gl) / (2.0f64 * h)
+        gd2 := (gr - 2.0f64 * gc + gl) / (h * h)
+        if abs_f64(gd1) > 0.0001f64 || abs_f64(gd2) > 0.02f64 {
+            bad_smooth = bad_smooth + 1u64
+        }
+    }
+    report("c2_boundary_continuity", bad_smooth)
+}
+
+func check_seed_variation() {
+    print_str("-- seed variation\n")
+    seeds := [0u64, 1u64, 2u64, 42u64, 123456789u64, 9223372036854775807u64, 18446744073709551615u64]
+
+    // Pairwise distinct across seeds at origin and at fractional negative coordinates.
+    var bad_distinct: u64 = 0u64
+    for i in 0usize..7usize {
+        for j in (i + 1usize)..7usize {
+            if noise.value_2d(seeds[i], 0.0f64, 0.0f64) == noise.value_2d(seeds[j], 0.0f64, 0.0f64) {
+                bad_distinct = bad_distinct + 1u64
+            }
+            if noise.value_2d(seeds[i], -1.37f64, 2.62f64) == noise.value_2d(seeds[j], -1.37f64, 2.62f64) {
+                bad_distinct = bad_distinct + 1u64
+            }
+        }
+    }
+
+    // Seed 0 must not degenerate to 0 at (0, 0) or produce a flat field.
+    var bad_zero_seed: u64 = 0u64
+    z0 := noise.value_2d(0u64, 0.0f64, 0.0f64)
+    if z0 == 0.0f64 || !(z0 > 0.0f64 && z0 < 1.0f64) { bad_zero_seed = bad_zero_seed + 1u64 }
+    if noise.value_2d(0u64, 1.0f64, 0.0f64) == z0 { bad_zero_seed = bad_zero_seed + 1u64 }
+    if noise.value_2d(0u64, 0.0f64, 1.0f64) == z0 { bad_zero_seed = bad_zero_seed + 1u64 }
+
+    // Changing seed must not translate the lattice by unit shifts.
+    var bad_shift: u64 = 0u64
+    s1_origin := noise.lattice_2d(1u64, 0i64, 0i64)
+    if s1_origin == noise.lattice_2d(0u64, 1i64, 0i64) { bad_shift = bad_shift + 1u64 }
+    if s1_origin == noise.lattice_2d(0u64, -1i64, 0i64) { bad_shift = bad_shift + 1u64 }
+    if s1_origin == noise.lattice_2d(0u64, 0i64, 1i64) { bad_shift = bad_shift + 1u64 }
+    if s1_origin == noise.lattice_2d(0u64, 0i64, -1i64) { bad_shift = bad_shift + 1u64 }
+
+    report("pairwise_distinct", bad_distinct)
+    report("zero_seed_nondegenerate", bad_zero_seed)
+    report("seed_nontranslation", bad_shift)
+}
+
+func check_edge_cases() {
+    print_str("-- edge cases\n")
+    seed := 99u64
+
+    // Signed zero equivalence.
+    var bad_zero: u64 = 0u64
+    if noise.value_2d(seed, -0.0f64, -0.0f64) != noise.value_2d(seed, 0.0f64, 0.0f64) { bad_zero = bad_zero + 1u64 }
+    if noise.value_2d(seed, -0.0f64, 0.5f64) != noise.value_2d(seed, 0.0f64, 0.5f64) { bad_zero = bad_zero + 1u64 }
+    if noise.value_2d(seed, 0.5f64, -0.0f64) != noise.value_2d(seed, 0.5f64, 0.0f64) { bad_zero = bad_zero + 1u64 }
+    report("signed_zero", bad_zero)
+
+    // Tiny negative normal and subnormal values near 0.0: floor(-tiny) == -1.0
+    // and (-tiny - (-1.0)) rounds to 1.0, which must evaluate identically to 0.0
+    // rather than jumping. Also verify -1e-16 (strictly below 1.0 offset).
+    var bad_tiny: u64 = 0u64
+    tiny := 0.000000000000000000000000000001f64
+    var small_norm: f64 = tiny
+    for step in 0u64..9u64 { small_norm = small_norm * tiny }
+    sub := small_norm * 0.00000000000000000001f64
+    if !(small_norm > 0.0f64 && sub > 0.0f64) { bad_tiny = bad_tiny + 1u64 }
+    if !(math.floor(-sub) == -1.0f64 && (-sub - (-1.0f64)) == 1.0f64) { bad_tiny = bad_tiny + 1u64 }
+    if noise.value_2d(seed, -small_norm, 0.375f64) != noise.value_2d(seed, 0.0f64, 0.375f64) { bad_tiny = bad_tiny + 1u64 }
+    if noise.value_2d(seed, -sub, 0.375f64) != noise.value_2d(seed, 0.0f64, 0.375f64) { bad_tiny = bad_tiny + 1u64 }
+    if noise.value_2d(seed, 0.375f64, -sub) != noise.value_2d(seed, 0.375f64, 0.0f64) { bad_tiny = bad_tiny + 1u64 }
+    if noise.value_2d(seed, -sub, -sub) != noise.value_2d(seed, 0.0f64, 0.0f64) { bad_tiny = bad_tiny + 1u64 }
+    eps_neg := -0.0000000000000001f64
+    if !near(noise.value_2d(seed, eps_neg, 0.375f64), noise.value_2d(seed, 0.0f64, 0.375f64), 0.000000000001f64) {
+        bad_tiny = bad_tiny + 1u64
+    }
+    report("tiny_negative_continuity", bad_tiny)
+
+    // Documented finite input range boundaries: [-2^52, +2^52].
+    var bad_range_ok: u64 = 0u64
+    min_c := noise.min_coord
+    max_c := noise.max_coord
+    if min_c != -4503599627370496.0f64 || max_c != 4503599627370496.0f64 { bad_range_ok = bad_range_ok + 1u64 }
+    if !noise.in_range(min_c) || !noise.in_range(max_c) || !noise.in_range(0.0f64) || !noise.in_range(-0.0f64) {
+        bad_range_ok = bad_range_ok + 1u64
+    }
+    if noise.value_2d(seed, max_c, max_c) != noise.lattice_2d(seed, 4503599627370496i64, 4503599627370496i64) {
+        bad_range_ok = bad_range_ok + 1u64
+    }
+    if noise.value_2d(seed, min_c, min_c) != noise.lattice_2d(seed, -4503599627370496i64, -4503599627370496i64) {
+        bad_range_ok = bad_range_ok + 1u64
+    }
+    if noise.value_2d(seed, max_c, min_c) != noise.lattice_2d(seed, 4503599627370496i64, -4503599627370496i64) {
+        bad_range_ok = bad_range_ok + 1u64
+    }
+    // Half-step inside boundary: exact 4-corner average.
+    edge_mid := noise.value_2d(seed, max_c - 0.5f64, min_c + 0.5f64)
+    want_edge_mid := 0.25f64 * (
+        noise.lattice_2d(seed, 4503599627370495i64, -4503599627370496i64) +
+        noise.lattice_2d(seed, 4503599627370496i64, -4503599627370496i64) +
+        noise.lattice_2d(seed, 4503599627370495i64, -4503599627370495i64) +
+        noise.lattice_2d(seed, 4503599627370496i64, -4503599627370495i64)
+    )
+    if !near(edge_mid, want_edge_mid, 0.000000000001f64) { bad_range_ok = bad_range_ok + 1u64 }
+    report("range_boundaries", bad_range_ok)
+
+    // Out-of-range finite and non-finite inputs must return NaN without trapping.
+    var bad_oor: u64 = 0u64
+    zero_f := 0.0f64
+    inf := 1.0f64 / zero_f
+    nan := zero_f / zero_f
+    huge := 100000000000000000000.0f64
+    gen := noise.Value2.seeded(seed)
+    bad_coords := [max_c + 1.0f64, min_c - 1.0f64, huge, -huge, inf, -inf, nan]
+    for c in bad_coords {
+        if noise.in_range(c) { bad_oor = bad_oor + 1u64 }
+        if !math.is_nan(noise.value_2d(seed, c, 0.0f64)) { bad_oor = bad_oor + 1u64 }
+        if !math.is_nan(noise.value_2d(seed, 0.0f64, c)) { bad_oor = bad_oor + 1u64 }
+        if !math.is_nan(noise.value_2d(seed, c, c)) { bad_oor = bad_oor + 1u64 }
+        if !math.is_nan(noise.signed_2d(seed, c, 0.5f64)) { bad_oor = bad_oor + 1u64 }
+        if !math.is_nan(noise.signed_2d(seed, 0.5f64, c)) { bad_oor = bad_oor + 1u64 }
+        if !math.is_nan(gen.sample(c, 0.0f64)) { bad_oor = bad_oor + 1u64 }
+        if !math.is_nan(gen.sample_signed(0.0f64, c)) { bad_oor = bad_oor + 1u64 }
+    }
+    report("out_of_range_and_nonfinite", bad_oor)
+
+    // Extreme i64 lattice coordinates on hash_2d / lattice_2d never trap.
+    var bad_i64: u64 = 0u64
+    i64_max := 9223372036854775807i64
+    i64_min := -9223372036854775807i64 - 1i64
+    l_mm := noise.lattice_2d(seed, i64_min, i64_min)
+    l_mx := noise.lattice_2d(seed, i64_min, i64_max)
+    l_xm := noise.lattice_2d(seed, i64_max, i64_min)
+    l_xx := noise.lattice_2d(seed, i64_max, i64_max)
+    if !(l_mm >= 0.0f64 && l_mm < 1.0f64) { bad_i64 = bad_i64 + 1u64 }
+    if !(l_mx >= 0.0f64 && l_mx < 1.0f64) { bad_i64 = bad_i64 + 1u64 }
+    if !(l_xm >= 0.0f64 && l_xm < 1.0f64) { bad_i64 = bad_i64 + 1u64 }
+    if !(l_xx >= 0.0f64 && l_xx < 1.0f64) { bad_i64 = bad_i64 + 1u64 }
+    if l_mm == l_xx || l_mx == l_xm { bad_i64 = bad_i64 + 1u64 }
+    report("extreme_i64_lattice", bad_i64)
+}
+
+func main() {
+    check_determinism()
+    check_lattice_continuity()
+    check_seed_variation()
+    check_edge_cases()
+}

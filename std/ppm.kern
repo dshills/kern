@@ -1,0 +1,141 @@
+// std/ppm: safe, allocation-free binary P6 portable pixmap (PPM) encoder over
+// caller-provided byte buffers. Imported with `import "std/ppm"`; every
+// declaration is exported (spec/types.md §1).
+//
+// Format (Netpbm ppm(5) binary P6, 8-bit RGB, maxval 255):
+//
+//     P6\n<width> <height>\n255\n<rgb>
+//
+// where `<width>` and `<height>` are positive ASCII decimal integers formatted
+// with `std/fmt`, and `<rgb>` is `width * height * 3` raw bytes in row-major
+// top-to-bottom, left-to-right, R-G-B channel order.
+//
+//     var rgb: [3]u8 = [255u8, 0u8, 0u8]
+//     var dst: [32]u8 = zero()
+//     n := ppm.encode(1usize, 1usize, rgb, dst)?
+//     // dst[0usize:n] is "P6\n1 1\n255\n\xff\x00\x00" (14 bytes)
+//
+// Guarantees:
+//   - Zero heap allocation, no `unsafe`, and no traps.
+//   - Dimensions, pixel/byte counts, and header + raster totals use checked
+//     `usize` arithmetic before any write.
+//   - Every failing call returns `Err(...)` without modifying any byte of
+//     `dst`; trailing bytes of `dst` past the returned count are untouched.
+module ppm
+
+import "std/fmt"
+
+// max_header_len is the maximum byte length of a binary P6 header for any
+// 64-bit `width` and `height`: `"P6\n"` (3) + 20 digits + `" "` (1) + 20
+// digits + `"\n255\n"` (5) = 49 bytes.
+const max_header_len: usize = 49usize
+
+// Error reports why sizing or encoding a binary P6 portable pixmap failed.
+// No failing call modifies the caller's destination buffer.
+union Error {
+    InvalidDimensions   // width == 0 or height == 0
+    Overflow            // width * height, * 3, or header + rgb overflows usize
+    InvalidRgbLen       // len(rgb) != width * height * 3
+    ShortBuffer(usize)  // dst is shorter than the required byte count (need)
+}
+
+// rgb_len returns the exact RGB raster byte count (`width * height * 3`) for
+// positive dimensions, using checked `usize` arithmetic.
+//
+// Returns `Err(Error.InvalidDimensions)` when `width == 0` or `height == 0`,
+// or `Err(Error.Overflow)` when `width * height * 3` overflows `usize`.
+func rgb_len(width: usize, height: usize) -> Result[usize, Error] {
+    if width == 0usize || height == 0usize { return Err(Error.InvalidDimensions) }
+    var pixels: usize = 0usize
+    match checked_mul(width, height) {
+        Some(p) => pixels = p
+        None => return Err(Error.Overflow)
+    }
+    match checked_mul(pixels, 3usize) {
+        Some(n) => return Ok(n)
+        None => return Err(Error.Overflow)
+    }
+}
+
+// encode_header writes the binary P6 header `"P6\n<width> <height>\n255\n"`
+// into the front of `dst` using `std/fmt` and returns `Ok(n)` with the exact
+// number of bytes written (`11 <= n <= max_header_len`).
+//
+// Returns `Err(Error.InvalidDimensions)` when `width == 0` or `height == 0`,
+// or `Err(Error.ShortBuffer(n))` when `len(dst) < n`. The header is formatted
+// in a small stack buffer before any byte is written to `dst`, so failing
+// calls leave `dst` completely unchanged. Trailing bytes in `dst[n:len(dst)]`
+// are left untouched.
+func encode_header(width: usize, height: usize, dst: edit[]u8) -> Result[usize, Error] {
+    if width == 0usize || height == 0usize { return Err(Error.InvalidDimensions) }
+    var hdr: [49]u8 = zero()
+    w := fmt.Writer.new()
+    match w.text(hdr, "P6\n") { Ok(u) => {}; Err(f) => return Err(Error.Overflow) }
+    match w.uint(hdr, u64(width), fmt.none()) { Ok(u) => {}; Err(f) => return Err(Error.Overflow) }
+    match w.text(hdr, " ") { Ok(u) => {}; Err(f) => return Err(Error.Overflow) }
+    match w.uint(hdr, u64(height), fmt.none()) { Ok(u) => {}; Err(f) => return Err(Error.Overflow) }
+    match w.text(hdr, "\n255\n") { Ok(u) => {}; Err(f) => return Err(Error.Overflow) }
+    n := w.written()
+    if len(dst) < n { return Err(Error.ShortBuffer(n)) }
+    for i in 0usize..n {
+        dst[i] = hdr[i]
+    }
+    return Ok(n)
+}
+
+// header_len returns the exact byte length of the binary P6 header
+// `"P6\n<width> <height>\n255\n"` (`11 <= n <= max_header_len`).
+//
+// Returns `Err(Error.InvalidDimensions)` when `width == 0` or `height == 0`.
+func header_len(width: usize, height: usize) -> Result[usize, Error] {
+    var hdr: [49]u8 = zero()
+    return encode_header(width, height, hdr)
+}
+
+// encoded_len returns the exact total byte length of a binary P6 PPM image
+// (`header_len(width, height) + width * height * 3`), using checked `usize`
+// arithmetic.
+//
+// Returns `Err(Error.InvalidDimensions)` when `width == 0` or `height == 0`,
+// or `Err(Error.Overflow)` when pixel count, RGB length, or total length
+// overflows `usize`.
+func encoded_len(width: usize, height: usize) -> Result[usize, Error] {
+    data_len := rgb_len(width, height)?
+    hdr_len := header_len(width, height)?
+    match checked_add(hdr_len, data_len) {
+        Some(total) => return Ok(total)
+        None => return Err(Error.Overflow)
+    }
+}
+
+// encode writes a complete binary P6 PPM image (`"P6\n<width> <height>\n255\n"`
+// followed by the raw `rgb` bytes) into the front of `dst` and returns
+// `Ok(total)` with the exact number of bytes written.
+//
+// Checks run in order before any byte of `dst` is modified:
+//   1. `Err(Error.InvalidDimensions)` if `width == 0` or `height == 0`.
+//   2. `Err(Error.Overflow)` if `width * height`, `* 3`, or `header + rgb`
+//      overflows `usize`.
+//   3. `Err(Error.InvalidRgbLen)` if `len(rgb) != width * height * 3`.
+//   4. `Err(Error.ShortBuffer(total))` if `len(dst) < total`.
+//
+// Trailing bytes in `dst[total:len(dst)]` are left untouched.
+func encode(width: usize, height: usize, rgb: view[]u8, dst: edit[]u8) -> Result[usize, Error] {
+    data_len := rgb_len(width, height)?
+    var hdr: [49]u8 = zero()
+    hdr_len := encode_header(width, height, hdr)?
+    var total_len: usize = 0usize
+    match checked_add(hdr_len, data_len) {
+        Some(total) => total_len = total
+        None => return Err(Error.Overflow)
+    }
+    if len(rgb) != data_len { return Err(Error.InvalidRgbLen) }
+    if len(dst) < total_len { return Err(Error.ShortBuffer(total_len)) }
+    for i in 0usize..hdr_len {
+        dst[i] = hdr[i]
+    }
+    for i in 0usize..data_len {
+        dst[hdr_len + i] = rgb[i]
+    }
+    return Ok(total_len)
+}

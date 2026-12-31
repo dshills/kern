@@ -261,6 +261,23 @@ Means and population variances require at least one observation. Sample
 variance requires two. Undefined results return `None`. Floating-point
 rounding can depend on merge order, and extreme values may overflow.
 
+## Procedural textures and media output
+
+- `std/noise` samples seeded 2D value noise. Use `noise.value_2d(seed, x, y)`
+  for values in [0, 1) or `noise.signed_2d` for [−1, 1). Coordinates outside
+  ±2⁵², infinities and NaNs produce NaN. Sample fractional coordinates to
+  interpolate between lattice points.
+- `std/ppm` writes binary P6 pixmaps. Pass `ppm.encode` the width, height,
+  packed RGB bytes in row order and a destination sized by `ppm.encoded_len`.
+  For streaming output, write just `ppm.encode_header` followed by RGB rows.
+- `std/wav` encodes signed 16-bit PCM. Pass `wav.encode_mono` or
+  `wav.encode_stereo` a sample rate in Hz, samples and a destination.
+  Stereo samples alternate left and right. `wav.encoded_len` takes the
+  channel layout and total sample count across both channels.
+
+Both encoders return the number of bytes written and leave the destination
+unchanged on error. Neither requires a file system or a heap.
+
 ## Lines in memory (`std/lines`)
 
 Create a `lines.Cursor.new()` and call `cur.next(input)` on the same byte
@@ -421,6 +438,8 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/hex` | Hosted & freestanding | Hexadecimal encoding and decoding into caller buffers, without allocation |
 | `std/histogram` | Hosted & freestanding | `Histogram`, exact `u64` counts over fixed `i64` buckets with inclusive upper bounds and an overflow bucket. Supports weighted recording, cumulative counts and merging. Construction and `try_clone` allocate and report failure. A count that would overflow returns `Err(CountOverflow)` and changes nothing. |
 | `std/math` | Hosted & freestanding | `f64` classification, rounding, `min`, `max`, `clamp` and `lerp` |
+| `std/noise` | Hosted & freestanding | Seeded 2D value noise with smooth interpolation. |
+| `std/ppm` | Hosted & freestanding | Binary P6 pixmap headers and packed RGB images. |
 | `std/pack` | Hosted & freestanding | `Reader` and `Writer` for fixed-width big-endian and little-endian integers in caller buffers |
 | `std/path` | Hosted & freestanding | Lexical POSIX path splitting, joining and normalization, without file access. `join` and `normalize` allocate and have `try_` forms. |
 | `std/search` | Hosted & freestanding | `lower_bound`, `upper_bound` and `binary_search` on sorted views of Copy values, without allocation |
@@ -430,6 +449,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/units` | Hosted & freestanding | Checked byte-size conversions, integer parsing and IEC or SI display without allocation. |
 | `std/url` | Hosted & freestanding | URI reference splitting and percent-encoding, without allocation or name resolution |
 | `std/utf8` | Hosted & freestanding | `Cursor` for forward and backward traversal of Unicode scalars with byte bounds, and `count`. It reports the offset of malformed bytes. |
+| `std/wav` | Hosted & freestanding | Mono or stereo 16-bit PCM in a RIFF/WAVE buffer. |
 | `std/uuid` | Hosted & freestanding | UUID parsing, formatting and byte conversion. It does not generate UUIDs. |
 | `std/varint` | Hosted & freestanding | Canonical LEB128 for `u64` and ZigZag-mapped `i64` |
 | `std/rand` | Mixed | `Rng`, a seeded generator whose sequence is identical everywhere (`below`, `fill`, `shuffle`, usable on bare metal); system CSPRNG (`fill`, `u64`, `below`, hosted only; [`docs/reports/runtime-signal-rand.md`](reports/runtime-signal-rand.md)) |

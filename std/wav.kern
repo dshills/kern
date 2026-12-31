@@ -1,0 +1,185 @@
+// std/wav: compact, allocation-free canonical RIFF/WAVE encoder for mono and
+// stereo interleaved signed 16-bit little-endian PCM into a caller's buffer.
+// Imported with `import "std/wav"`; every declaration is exported
+// (spec/types.md §1).
+//
+//     var samples: [4]i16 = [0i16, 1000i16, -1000i16, 32767i16]
+//     var buf: [64]u8 = zero()
+//     match wav.encode_stereo(48000u32, samples, buf) {
+//         Ok(n) => use_bytes(buf[0usize:n])
+//         Err(e) => handle_error(e)
+//     }
+//
+// Output is the standard 44-byte RIFF/WAVE PCM header (`AudioFormat = 1`,
+// `BitsPerSample = 16`) immediately followed by signed 16-bit little-endian
+// samples (interleaved `L0, R0, L1, R1, ...` for stereo), serialized through
+// `std/pack`. Nothing allocates, no `unsafe` is used, and no call traps.
+//
+// Every call validates sample rate (non-zero with `u32`-representable
+// `ByteRate`), channel alignment, checked RIFF/WAVE and `usize` lengths, and
+// destination capacity before writing any byte. On any error, `dst` is left
+// completely unmodified; on success, bytes past the returned length are left
+// untouched.
+module wav
+
+import "std/pack"
+
+// header_len is the exact byte length of the canonical 16-bit PCM RIFF/WAVE
+// header (44 bytes: 12-byte RIFF header + 24-byte `fmt ` chunk + 8-byte `data`
+// chunk header).
+const header_len: usize = 44usize
+
+// riff_overhead is the number of bytes after the 8-byte RIFF prefix that
+// precede the PCM payload (`"WAVE"` + 24-byte `fmt ` + 8-byte `data` header).
+const riff_overhead: u32 = 36u32
+
+// max_data_bytes is the largest `data` chunk byte length whose RIFF chunk size
+// (`36 + data_bytes`) still fits in an unsigned 32-bit integer (`u32::MAX - 36`).
+const max_data_bytes: u32 = 4294967259u32
+
+// FourCC chunk identifiers packed in big-endian byte order for `pack.Writer.u32_be`.
+const fourcc_riff: u32 = 1380533830u32 // "RIFF" (0x52494646)
+const fourcc_wave: u32 = 1463899717u32 // "WAVE" (0x57415645)
+const fourcc_fmt: u32 = 1718449184u32  // "fmt " (0x666d7420)
+const fourcc_data: u32 = 1684108385u32 // "data" (0x64617461)
+
+// Channels selects mono (1 channel) or interleaved stereo (2 channels: L, R).
+union Channels {
+    Mono
+    Stereo
+}
+
+impl Channels {
+    // from_count maps 1 to Mono and 2 to Stereo, returning None for any other
+    // channel count.
+    func from_count(n: u16) -> Option[Channels] {
+        if n == 1u16 { return Some(Channels.Mono) }
+        if n == 2u16 { return Some(Channels.Stereo) }
+        return None
+    }
+
+    // count returns the number of channels: 1 for Mono, 2 for Stereo.
+    func count(view self) -> u16 {
+        match self {
+            Mono => return 1u16
+            Stereo => return 2u16
+        }
+    }
+
+    // block_align returns bytes per 16-bit PCM frame: 2 for Mono, 4 for Stereo.
+    func block_align(view self) -> u16 {
+        match self {
+            Mono => return 2u16
+            Stereo => return 4u16
+        }
+    }
+}
+
+// Error explains why WAV length computation or encoding failed.
+// Every error leaves the caller's destination buffer untouched.
+union Error {
+    InvalidRate                 // sample_rate is 0 or ByteRate overflows u32
+    UnalignedSamples            // sample count is not a multiple of channel count
+    LengthOverflow              // byte length overflows usize or the 32-bit RIFF limit
+    BufferTooSmall(need: usize) // destination buffer is shorter than need bytes
+}
+
+// map_short converts a pack.Short failure into Error.BufferTooSmall(need).
+func map_short(r: Result[(), pack.Short], need: usize) -> Result[(), Error] {
+    match r {
+        Ok(done) => return Ok(())
+        Err(e) => return Err(Error.BufferTooSmall(need))
+    }
+}
+
+// encoded_len returns the exact encoded RIFF/WAVE byte length for sample_count
+// interleaved signed 16-bit PCM samples (`header_len + sample_count * 2`).
+//
+// Validation precedence:
+//   1. UnalignedSamples if sample_count is not a multiple of channels.count().
+//   2. LengthOverflow if sample_count * 2 or header_len + data_bytes overflows
+//      usize, or if data_bytes exceeds max_data_bytes (36 + data_bytes > u32::MAX).
+func encoded_len(channels: Channels, sample_count: usize) -> Result[usize, Error] {
+    if sample_count % usize(channels.count()) != 0usize {
+        return Err(Error.UnalignedSamples)
+    }
+    var data_bytes: usize = 0usize
+    match checked_mul(sample_count, 2usize) {
+        Some(v) => data_bytes = v
+        None => return Err(Error.LengthOverflow)
+    }
+    var total_len: usize = 0usize
+    match checked_add(header_len, data_bytes) {
+        Some(v) => total_len = v
+        None => return Err(Error.LengthOverflow)
+    }
+    if u64(data_bytes) > u64(max_data_bytes) {
+        return Err(Error.LengthOverflow)
+    }
+    return Ok(total_len)
+}
+
+// encode writes a canonical 16-bit signed PCM RIFF/WAVE file for samples into
+// dst[0:written] using std/pack and returns Ok(written).
+//
+// For Stereo, samples are interleaved as [L0, R0, L1, R1, ...]. Empty input
+// (0 samples) is valid and writes the 44-byte header with a 0-byte data chunk.
+//
+// Validation completes before any byte of dst is written, in this order:
+//   1. InvalidRate if sample_rate == 0 or sample_rate * block_align overflows u32.
+//   2. UnalignedSamples if len(samples) is not a multiple of channels.count().
+//   3. LengthOverflow if byte lengths overflow usize or the 32-bit RIFF limit.
+//   4. BufferTooSmall(need) if len(dst) < need.
+//
+// On error, dst is completely unchanged. On success, bytes in dst[written:]
+// are left untouched.
+func encode(channels: Channels, sample_rate: u32, samples: view[]i16, dst: edit[]u8) -> Result[usize, Error] {
+    if sample_rate == 0u32 {
+        return Err(Error.InvalidRate)
+    }
+    block_align := channels.block_align()
+    var byte_rate: u32 = 0u32
+    match checked_mul(sample_rate, u32(block_align)) {
+        Some(v) => byte_rate = v
+        None => return Err(Error.InvalidRate)
+    }
+    total_len := encoded_len(channels, len(samples))?
+    if len(dst) < total_len {
+        return Err(Error.BufferTooSmall(total_len))
+    }
+
+    data_size := truncate[u32](u64(total_len - header_len))
+    riff_size := riff_overhead + data_size
+
+    w := pack.Writer.new()
+    map_short(w.u32_be(dst, fourcc_riff), total_len)?
+    map_short(w.u32_le(dst, riff_size), total_len)?
+    map_short(w.u32_be(dst, fourcc_wave), total_len)?
+    map_short(w.u32_be(dst, fourcc_fmt), total_len)?
+    map_short(w.u32_le(dst, 16u32), total_len)?
+    map_short(w.u16_le(dst, 1u16), total_len)?
+    map_short(w.u16_le(dst, channels.count()), total_len)?
+    map_short(w.u32_le(dst, sample_rate), total_len)?
+    map_short(w.u32_le(dst, byte_rate), total_len)?
+    map_short(w.u16_le(dst, block_align), total_len)?
+    map_short(w.u16_le(dst, 16u16), total_len)?
+    map_short(w.u32_be(dst, fourcc_data), total_len)?
+    map_short(w.u32_le(dst, data_size), total_len)?
+    var i: usize = 0usize
+    while i < len(samples) {
+        map_short(w.i16_le(dst, samples[i]), total_len)?
+        i = i + 1usize
+    }
+    return Ok(w.at)
+}
+
+// encode_mono encodes mono signed 16-bit PCM samples into dst.
+func encode_mono(sample_rate: u32, samples: view[]i16, dst: edit[]u8) -> Result[usize, Error] {
+    return encode(Channels.Mono, sample_rate, samples, dst)
+}
+
+// encode_stereo encodes interleaved stereo ([L0, R0, ...]) signed 16-bit PCM
+// samples into dst.
+func encode_stereo(sample_rate: u32, samples: view[]i16, dst: edit[]u8) -> Result[usize, Error] {
+    return encode(Channels.Stereo, sample_rate, samples, dst)
+}

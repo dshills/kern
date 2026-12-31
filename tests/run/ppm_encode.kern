@@ -1,0 +1,547 @@
+//! phase: 6
+//! expect: output ppm_encode
+//! test-hooks: true
+// std/ppm: exact P6 bytes, header/length sizing, bad dimensions, bad RGB
+// lengths, short destination buffers, all three usize overflow boundaries,
+// no-partial-output guarantees on every error path, and zero heap allocation.
+module t
+import "std/fmt"
+import "std/ppm"
+
+func bytes_eq(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    var i: usize = 0usize
+    while i < len(a) {
+        if a[i] != b[i] { return false }
+        i = i + 1usize
+    }
+    return true
+}
+
+func fill_sentinel(buf: edit[]u8, v: u8) {
+    var i: usize = 0usize
+    while i < len(buf) {
+        buf[i] = v
+        i = i + 1usize
+    }
+}
+
+func all_eq(buf: view[]u8, v: u8) -> bool {
+    var i: usize = 0usize
+    while i < len(buf) {
+        if buf[i] != v { return false }
+        i = i + 1usize
+    }
+    return true
+}
+
+func hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { return 48u8 + v }
+    return 87u8 + v
+}
+
+func print_hex(xs: view[]u8) {
+    var pair: [2]u8 = zero()
+    var i: usize = 0usize
+    while i < len(xs) {
+        b := xs[i]
+        pair[0usize] = hex_nibble(b >> 4u32)
+        pair[1usize] = hex_nibble(b & 15u8)
+        print_str(pair[0usize:2usize])
+        i = i + 1usize
+    }
+}
+
+func print_err(e: ppm.Error) {
+    match e {
+        InvalidDimensions => print_str("invalid_dimensions")
+        Overflow => print_str("overflow")
+        InvalidRgbLen => print_str("invalid_rgb_len")
+        ShortBuffer(need) => {
+            print_str("short_buffer(")
+            print_u64(u64(need))
+            print_str(")")
+        }
+    }
+}
+
+func print_res(r: Result[usize, ppm.Error]) {
+    match r {
+        Ok(n) => {
+            print_str("ok(")
+            print_u64(u64(n))
+            print_str(")")
+        }
+        Err(e) => {
+            print_str("err ")
+            print_err(e)
+        }
+    }
+}
+
+func is_invalid_dims(r: Result[usize, ppm.Error]) -> bool {
+    match r {
+        Ok(n) => return false
+        Err(e) => {
+            match e {
+                InvalidDimensions => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_overflow(r: Result[usize, ppm.Error]) -> bool {
+    match r {
+        Ok(n) => return false
+        Err(e) => {
+            match e {
+                Overflow => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_invalid_rgb_len(r: Result[usize, ppm.Error]) -> bool {
+    match r {
+        Ok(n) => return false
+        Err(e) => {
+            match e {
+                InvalidRgbLen => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_short_buffer(r: Result[usize, ppm.Error], want_need: usize) -> bool {
+    match r {
+        Ok(n) => return false
+        Err(e) => {
+            match e {
+                ShortBuffer(need) => return need == want_need
+                _ => return false
+            }
+        }
+    }
+}
+
+func check_exact(label: view[]u8, w: usize, h: usize, rgb: view[]u8, want: view[]u8) {
+    var dst: [64]u8 = zero()
+    fill_sentinel(dst[0usize:64usize], 165u8)
+    var ok: bool = true
+
+    // Oversized buffer: exact bytes at front, trailing sentinels untouched.
+    match ppm.encode(w, h, rgb, dst[0usize:64usize]) {
+        Ok(n) => {
+            if n != len(want) { ok = false }
+            if !bytes_eq(dst[0usize:n], want) { ok = false }
+            if !all_eq(dst[n:64usize], 165u8) { ok = false }
+        }
+        Err(e) => ok = false
+    }
+
+    // Exact-sized buffer: succeeds and leaves bytes past the slice untouched.
+    fill_sentinel(dst[0usize:64usize], 90u8)
+    match ppm.encode(w, h, rgb, dst[0usize:len(want)]) {
+        Ok(n) => {
+            if n != len(want) { ok = false }
+            if !bytes_eq(dst[0usize:n], want) { ok = false }
+            if !all_eq(dst[n:64usize], 90u8) { ok = false }
+        }
+        Err(e) => ok = false
+    }
+
+    // Sizing helpers agree with exact output length.
+    match ppm.encoded_len(w, h) {
+        Ok(n) => { if n != len(want) { ok = false } }
+        Err(e) => ok = false
+    }
+    match ppm.rgb_len(w, h) {
+        Ok(n) => { if n != len(rgb) { ok = false } }
+        Err(e) => ok = false
+    }
+
+    print_str("exact ")
+    print_str(label)
+    print_str(" ok=")
+    print_bool(ok)
+    print_str(" len=")
+    print_u64(u64(len(want)))
+    print_str(" hex=")
+    print_hex(dst[0usize:len(want)])
+    println()
+}
+
+func check_larger_images() {
+    // Asymmetric multi-digit dimensions: 12x3 (header "P6\n12 3\n255\n" = 12 bytes,
+    // raster = 108 bytes, total = 120 bytes).
+    var rgb12: [108]u8 = zero()
+    var i: usize = 0usize
+    while i < 108usize {
+        rgb12[i] = truncate[u8]((i * 73usize + 19usize) & 255usize)
+        i = i + 1usize
+    }
+    var dst12: [140]u8 = zero()
+    fill_sentinel(dst12[0usize:140usize], 170u8)
+    var ok12: bool = true
+    match ppm.encode(12usize, 3usize, rgb12[0usize:108usize], dst12[0usize:140usize]) {
+        Ok(n) => {
+            if n != 120usize { ok12 = false }
+            if !bytes_eq(dst12[0usize:12usize], "P6\n12 3\n255\n") { ok12 = false }
+            if !bytes_eq(dst12[12usize:120usize], rgb12[0usize:108usize]) { ok12 = false }
+            if !all_eq(dst12[120usize:140usize], 170u8) { ok12 = false }
+        }
+        Err(e) => ok12 = false
+    }
+    // Exact capacity 120 succeeds; 0, 11, 12, 119 fail with ShortBuffer(120) and no partial write.
+    var caps: [4]usize = [0usize, 11usize, 12usize, 119usize]
+    var ci: usize = 0usize
+    while ci < 4usize {
+        fill_sentinel(dst12[0usize:140usize], 85u8)
+        if !is_short_buffer(ppm.encode(12usize, 3usize, rgb12[0usize:108usize], dst12[0usize:caps[ci]]), 120usize) {
+            ok12 = false
+        }
+        if !all_eq(dst12[0usize:140usize], 85u8) { ok12 = false }
+        ci = ci + 1usize
+    }
+    fill_sentinel(dst12[0usize:140usize], 85u8)
+    match ppm.encode(12usize, 3usize, rgb12[0usize:108usize], dst12[0usize:120usize]) {
+        Ok(n) => {
+            if n != 120usize { ok12 = false }
+            if !bytes_eq(dst12[0usize:12usize], "P6\n12 3\n255\n") { ok12 = false }
+            if !bytes_eq(dst12[12usize:120usize], rgb12[0usize:108usize]) { ok12 = false }
+            if !all_eq(dst12[120usize:140usize], 85u8) { ok12 = false }
+        }
+        Err(e) => ok12 = false
+    }
+    print_str("multi_12x3 ok="); print_bool(ok12); println()
+
+    // 16x16 image exercising all 256 byte values 0x00..=0xff across channels.
+    // Header "P6\n16 16\n255\n" = 13 bytes, raster = 768 bytes, total = 781 bytes.
+    var rgb16: [768]u8 = zero()
+    i = 0usize
+    while i < 256usize {
+        rgb16[i * 3usize] = truncate[u8](i)
+        rgb16[i * 3usize + 1usize] = truncate[u8](255usize - i)
+        rgb16[i * 3usize + 2usize] = truncate[u8]((i ^ 170usize) & 255usize)
+        i = i + 1usize
+    }
+    var dst16: [800]u8 = zero()
+    fill_sentinel(dst16[0usize:800usize], 204u8)
+    var ok16: bool = true
+    match ppm.encode(16usize, 16usize, rgb16[0usize:768usize], dst16[0usize:781usize]) {
+        Ok(n) => {
+            if n != 781usize { ok16 = false }
+            if !bytes_eq(dst16[0usize:13usize], "P6\n16 16\n255\n") { ok16 = false }
+            if !bytes_eq(dst16[13usize:781usize], rgb16[0usize:768usize]) { ok16 = false }
+            if !all_eq(dst16[781usize:800usize], 204u8) { ok16 = false }
+        }
+        Err(e) => ok16 = false
+    }
+    print_str("all_bytes_16x16 ok="); print_bool(ok16); println()
+}
+
+func check_headers() {
+    var dst: [64]u8 = zero()
+    fill_sentinel(dst[0usize:64usize], 165u8)
+    var ok: bool = true
+
+    // 1920x1080 header and sizing helpers.
+    match ppm.encode_header(1920usize, 1080usize, dst[0usize:64usize]) {
+        Ok(n) => {
+            if n != 17usize { ok = false }
+            if !bytes_eq(dst[0usize:n], "P6\n1920 1080\n255\n") { ok = false }
+            if !all_eq(dst[n:64usize], 165u8) { ok = false }
+        }
+        Err(e) => ok = false
+    }
+    match ppm.header_len(1920usize, 1080usize) {
+        Ok(n) => { if n != 17usize { ok = false } }
+        Err(e) => ok = false
+    }
+    match ppm.rgb_len(1920usize, 1080usize) {
+        Ok(n) => { if n != 6220800usize { ok = false } }
+        Err(e) => ok = false
+    }
+    match ppm.encoded_len(1920usize, 1080usize) {
+        Ok(n) => { if n != 6220817usize { ok = false } }
+        Err(e) => ok = false
+    }
+
+    // Short header buffers for 1920x1080 (need = 17): 0..=16 fail without mutating dst.
+    var cap: usize = 0usize
+    while cap < 17usize {
+        fill_sentinel(dst[0usize:64usize], 90u8)
+        if !is_short_buffer(ppm.encode_header(1920usize, 1080usize, dst[0usize:cap]), 17usize) {
+            ok = false
+        }
+        if !all_eq(dst[0usize:64usize], 90u8) { ok = false }
+        cap = cap + 1usize
+    }
+
+    // Maximum usize dimensions still fit within max_header_len (49 bytes) and match fmt.
+    umax := wrapping_sub(0usize, 1usize)
+    var want_max: [64]u8 = zero()
+    fw := fmt.Writer.new()
+    match fw.text(want_max, "P6\n") { Ok(u) => {}; Err(f) => ok = false }
+    match fw.uint(want_max, u64(umax), fmt.none()) { Ok(u) => {}; Err(f) => ok = false }
+    match fw.text(want_max, " ") { Ok(u) => {}; Err(f) => ok = false }
+    match fw.uint(want_max, u64(umax), fmt.none()) { Ok(u) => {}; Err(f) => ok = false }
+    match fw.text(want_max, "\n255\n") { Ok(u) => {}; Err(f) => ok = false }
+    max_n := fw.written()
+    if max_n > ppm.max_header_len { ok = false }
+
+    fill_sentinel(dst[0usize:64usize], 165u8)
+    match ppm.encode_header(umax, umax, dst[0usize:max_n]) {
+        Ok(n) => {
+            if n != max_n { ok = false }
+            if !bytes_eq(dst[0usize:n], want_max[0usize:max_n]) { ok = false }
+            if !all_eq(dst[n:64usize], 165u8) { ok = false }
+        }
+        Err(e) => ok = false
+    }
+    fill_sentinel(dst[0usize:64usize], 165u8)
+    if !is_short_buffer(ppm.encode_header(umax, umax, dst[0usize:max_n - 1usize]), max_n) {
+        ok = false
+    }
+    if !all_eq(dst[0usize:64usize], 165u8) { ok = false }
+
+    print_str("headers ok="); print_bool(ok); println()
+}
+
+func check_bad_dimensions() {
+    umax := wrapping_sub(0usize, 1usize)
+    var ws: [7]usize = [0usize, 0usize, 1usize, 0usize, 100usize, 0usize, umax]
+    var hs: [7]usize = [0usize, 1usize, 0usize, 100usize, 0usize, umax, 0usize]
+    var rgb: [3]u8 = [1u8, 2u8, 3u8]
+    var dst: [32]u8 = zero()
+    var ok: bool = true
+
+    var i: usize = 0usize
+    while i < 7usize {
+        w := ws[i]
+        h := hs[i]
+        if !is_invalid_dims(ppm.rgb_len(w, h)) { ok = false }
+        if !is_invalid_dims(ppm.header_len(w, h)) { ok = false }
+        if !is_invalid_dims(ppm.encoded_len(w, h)) { ok = false }
+
+        fill_sentinel(dst[0usize:32usize], 165u8)
+        if !is_invalid_dims(ppm.encode_header(w, h, dst[0usize:32usize])) { ok = false }
+        if !all_eq(dst[0usize:32usize], 165u8) { ok = false }
+
+        fill_sentinel(dst[0usize:32usize], 90u8)
+        if !is_invalid_dims(ppm.encode(w, h, rgb[0usize:0usize], dst[0usize:32usize])) { ok = false }
+        if !all_eq(dst[0usize:32usize], 90u8) { ok = false }
+
+        fill_sentinel(dst[0usize:32usize], 170u8)
+        if !is_invalid_dims(ppm.encode(w, h, rgb[0usize:3usize], dst[0usize:0usize])) { ok = false }
+        if !all_eq(dst[0usize:32usize], 170u8) { ok = false }
+
+        i = i + 1usize
+    }
+    print_str("bad_dimensions ok="); print_bool(ok); println()
+}
+
+func check_bad_rgb_len() {
+    var rgb: [16]u8 = zero()
+    var dst: [64]u8 = zero()
+    var ok: bool = true
+
+    // 1x1 expects 3 bytes: 0, 1, 2, 4, 6 must fail with InvalidRgbLen and leave dst untouched.
+    var bad1: [5]usize = [0usize, 1usize, 2usize, 4usize, 6usize]
+    var i: usize = 0usize
+    while i < 5usize {
+        fill_sentinel(dst[0usize:64usize], 165u8)
+        if !is_invalid_rgb_len(ppm.encode(1usize, 1usize, rgb[0usize:bad1[i]], dst[0usize:64usize])) {
+            ok = false
+        }
+        if !all_eq(dst[0usize:64usize], 165u8) { ok = false }
+
+        // Even with short dst (cap 0 and cap 5), InvalidRgbLen takes precedence and dst is untouched.
+        fill_sentinel(dst[0usize:64usize], 90u8)
+        if !is_invalid_rgb_len(ppm.encode(1usize, 1usize, rgb[0usize:bad1[i]], dst[0usize:0usize])) {
+            ok = false
+        }
+        if !all_eq(dst[0usize:64usize], 90u8) { ok = false }
+
+        fill_sentinel(dst[0usize:64usize], 90u8)
+        if !is_invalid_rgb_len(ppm.encode(1usize, 1usize, rgb[0usize:bad1[i]], dst[0usize:5usize])) {
+            ok = false
+        }
+        if !all_eq(dst[0usize:64usize], 90u8) { ok = false }
+
+        i = i + 1usize
+    }
+
+    // 2x2 expects 12 bytes: 0, 11, 13 must fail with InvalidRgbLen and leave dst untouched.
+    var bad2: [3]usize = [0usize, 11usize, 13usize]
+    i = 0usize
+    while i < 3usize {
+        fill_sentinel(dst[0usize:64usize], 204u8)
+        if !is_invalid_rgb_len(ppm.encode(2usize, 2usize, rgb[0usize:bad2[i]], dst[0usize:64usize])) {
+            ok = false
+        }
+        if !all_eq(dst[0usize:64usize], 204u8) { ok = false }
+        i = i + 1usize
+    }
+
+    print_str("bad_rgb_len ok="); print_bool(ok); println()
+}
+
+func check_short_dst_no_partial() {
+    var rgb1: [3]u8 = [10u8, 20u8, 30u8]
+    var rgb2: [12]u8 = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    var dst: [32]u8 = zero()
+    var ok: bool = true
+
+    // 1x1 needs 14 bytes: every cap in 0..=13 must return ShortBuffer(14) with zero mutation.
+    var cap: usize = 0usize
+    while cap < 14usize {
+        fill_sentinel(dst[0usize:32usize], 165u8)
+        if !is_short_buffer(ppm.encode(1usize, 1usize, rgb1[0usize:3usize], dst[0usize:cap]), 14usize) {
+            ok = false
+        }
+        if !all_eq(dst[0usize:32usize], 165u8) { ok = false }
+        cap = cap + 1usize
+    }
+
+    // 2x2 needs 23 bytes: every cap in 0..=22 must return ShortBuffer(23) with zero mutation.
+    cap = 0usize
+    while cap < 23usize {
+        fill_sentinel(dst[0usize:32usize], 90u8)
+        if !is_short_buffer(ppm.encode(2usize, 2usize, rgb2[0usize:12usize], dst[0usize:cap]), 23usize) {
+            ok = false
+        }
+        if !all_eq(dst[0usize:32usize], 90u8) { ok = false }
+        cap = cap + 1usize
+    }
+
+    print_str("short_dst_no_partial ok="); print_bool(ok); println()
+}
+
+func check_overflows() {
+    umax := wrapping_sub(0usize, 1usize)
+    half := umax / 2usize
+    third := umax / 3usize
+    var empty: [1]u8 = [0u8]
+    var dst: [64]u8 = zero()
+    var ok: bool = true
+
+    // Stage 1: width * height overflows usize.
+    var s1_w: [5]usize = [umax, 2usize, umax, half + 1usize, 2usize]
+    var s1_h: [5]usize = [2usize, umax, umax, 2usize, half + 1usize]
+    var i: usize = 0usize
+    while i < 5usize {
+        w := s1_w[i]
+        h := s1_h[i]
+        if !is_overflow(ppm.rgb_len(w, h)) { ok = false }
+        if !is_overflow(ppm.encoded_len(w, h)) { ok = false }
+        fill_sentinel(dst[0usize:64usize], 165u8)
+        if !is_overflow(ppm.encode(w, h, empty[0usize:0usize], dst[0usize:64usize])) { ok = false }
+        if !all_eq(dst[0usize:64usize], 165u8) { ok = false }
+        i = i + 1usize
+    }
+
+    // Stage 2: width * height fits, but (width * height) * 3 overflows usize.
+    var s2_w: [4]usize = [third + 1usize, 1usize, third, half]
+    var s2_h: [4]usize = [1usize, third + 1usize, 2usize, 2usize]
+    i = 0usize
+    while i < 4usize {
+        w := s2_w[i]
+        h := s2_h[i]
+        if !is_overflow(ppm.rgb_len(w, h)) { ok = false }
+        if !is_overflow(ppm.encoded_len(w, h)) { ok = false }
+        fill_sentinel(dst[0usize:64usize], 90u8)
+        if !is_overflow(ppm.encode(w, h, empty[0usize:0usize], dst[0usize:64usize])) { ok = false }
+        if !all_eq(dst[0usize:64usize], 90u8) { ok = false }
+        i = i + 1usize
+    }
+
+    // Stage 3: width * height * 3 fits in usize, but header_len + rgb_len overflows usize.
+    // On both 32-bit and 64-bit, umax is a multiple of 3 so third * 3 == umax.
+    match ppm.rgb_len(third, 1usize) {
+        Ok(n) => { if n != umax { ok = false } }
+        Err(e) => ok = false
+    }
+    if !is_overflow(ppm.encoded_len(third, 1usize)) { ok = false }
+    if !is_overflow(ppm.encoded_len(1usize, third)) { ok = false }
+    fill_sentinel(dst[0usize:64usize], 170u8)
+    if !is_overflow(ppm.encode(third, 1usize, empty[0usize:0usize], dst[0usize:64usize])) { ok = false }
+    if !all_eq(dst[0usize:64usize], 170u8) { ok = false }
+    if !is_overflow(ppm.encode(1usize, third, empty[0usize:0usize], dst[0usize:64usize])) { ok = false }
+    if !all_eq(dst[0usize:64usize], 170u8) { ok = false }
+
+    // Exact 1-pixel boundary where header_len + data_len crosses umax.
+    var hdr_n: usize = 0usize
+    match ppm.header_len(third, 1usize) {
+        Ok(n) => hdr_n = n
+        Err(e) => ok = false
+    }
+    w_ok := (umax - hdr_n) / 3usize
+    // w_ok + 1 fits in rgb_len, but header_len + rgb_len overflows usize.
+    match ppm.rgb_len(w_ok + 1usize, 1usize) {
+        Ok(n) => {}
+        Err(e) => ok = false
+    }
+    if !is_overflow(ppm.encoded_len(w_ok + 1usize, 1usize)) { ok = false }
+    fill_sentinel(dst[0usize:64usize], 204u8)
+    if !is_overflow(ppm.encode(w_ok + 1usize, 1usize, empty[0usize:0usize], dst[0usize:64usize])) { ok = false }
+    if !all_eq(dst[0usize:64usize], 204u8) { ok = false }
+
+    // w_ok fits in encoded_len; encode passes overflow check and rejects empty rgb with InvalidRgbLen.
+    match ppm.encoded_len(w_ok, 1usize) {
+        Ok(total) => {
+            if total != hdr_n + w_ok * 3usize { ok = false }
+        }
+        Err(e) => ok = false
+    }
+    fill_sentinel(dst[0usize:64usize], 204u8)
+    if !is_invalid_rgb_len(ppm.encode(w_ok, 1usize, empty[0usize:0usize], dst[0usize:64usize])) { ok = false }
+    if !all_eq(dst[0usize:64usize], 204u8) { ok = false }
+
+    print_str("overflows ok="); print_bool(ok); println()
+}
+
+func pending() -> Result[bool, AllocErr] {
+    v := Vec[u8].try_with_capacity(100usize)?
+    return Ok(v.len() == 0usize)
+}
+
+func main() {
+    testing.fail_next_alloc()
+
+    check_exact("1x1_red", 1usize, 1usize, "\xff\x00\x00", "P6\n1 1\n255\n\xff\x00\x00")
+    check_exact("2x1_asym", 2usize, 1usize, "\x01\x02\x03\xfe\xfd\xfc", "P6\n2 1\n255\n\x01\x02\x03\xfe\xfd\xfc")
+    check_exact("1x2_asym", 1usize, 2usize, "\x0a\x14\x1e\x28\x32\x3c", "P6\n1 2\n255\n\x0a\x14\x1e\x28\x32\x3c")
+    check_exact(
+        "2x2_binary",
+        2usize,
+        2usize,
+        "\x00\x0a\x0d\x20\x23\x50\x7f\x80\xfe\xff\x36\x09",
+        "P6\n2 2\n255\n\x00\x0a\x0d\x20\x23\x50\x7f\x80\xfe\xff\x36\x09"
+    )
+
+    // Spot-check formatted error outputs directly.
+    var rgb: [3]u8 = [1u8, 2u8, 3u8]
+    var small: [13]u8 = zero()
+    print_str("sample_bad_dim "); print_res(ppm.encode(0usize, 1usize, rgb[0usize:3usize], small[0usize:13usize])); println()
+    print_str("sample_bad_rgb "); print_res(ppm.encode(1usize, 1usize, rgb[0usize:2usize], small[0usize:13usize])); println()
+    print_str("sample_short "); print_res(ppm.encode(1usize, 1usize, rgb[0usize:3usize], small[0usize:13usize])); println()
+    print_str("sample_overflow "); print_res(ppm.encoded_len(wrapping_sub(0usize, 1usize), 2usize)); println()
+
+    check_larger_images()
+    check_headers()
+    check_bad_dimensions()
+    check_bad_rgb_len()
+    check_short_dst_no_partial()
+    check_overflows()
+
+    print_str("allocation ")
+    match pending() {
+        Ok(b) => print_str("unexpected_alloc")
+        Err(e) => print_str("none")
+    }
+    println()
+}

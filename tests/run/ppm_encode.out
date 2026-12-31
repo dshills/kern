@@ -1,0 +1,16 @@
+exact 1x1_red ok=true len=14 hex=50360a3120310a3235350aff0000
+exact 2x1_asym ok=true len=17 hex=50360a3220310a3235350a010203fefdfc
+exact 1x2_asym ok=true len=17 hex=50360a3120320a3235350a0a141e28323c
+exact 2x2_binary ok=true len=23 hex=50360a3220320a3235350a000a0d2023507f80feff3609
+sample_bad_dim err invalid_dimensions
+sample_bad_rgb err invalid_rgb_len
+sample_short err short_buffer(14)
+sample_overflow err overflow
+multi_12x3 ok=true
+all_bytes_16x16 ok=true
+headers ok=true
+bad_dimensions ok=true
+bad_rgb_len ok=true
+short_dst_no_partial ok=true
+overflows ok=true
+allocation none
