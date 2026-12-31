@@ -15,6 +15,28 @@ func show(label: view[]u8, s: view[str.String]) {
     println()
 }
 
+// Start with an empty inline or previously promoted string. A byte pop
+// can split the UTF-8 encoding of é, and must keep the original storage.
+func check_pop(s: edit[str.String]) -> bool {
+    cap := s.capacity()
+    s.push_str("\xc3\xa9")
+    match s.pop_byte() {
+        Some(b) => { if b != 169u8 || !s.equals("\xc3") { return false } }
+        None => return false
+    }
+    match s.pop_byte() {
+        Some(b) => { if b != 195u8 { return false } }
+        None => return false
+    }
+    match s.pop_byte() {
+        Some(b) => return false
+        None => {}
+    }
+    if s.len() != 0usize || s.capacity() != cap { return false }
+    s.push(65u8)
+    return s.equals("A") && s.capacity() == cap
+}
+
 func main() -> i32 {
     // Arm a single allocation failure; every inline operation below must
     // succeed without consuming it, leaving the trap armed for try_reserve(32).
@@ -22,6 +44,7 @@ func main() -> i32 {
 
     s0 := str.String.new()
     show("new", s0)
+    if !check_pop(s0) { return 1i32 }
 
     s1 := str.String.from("0123456789abcdefghijklm")
     show("from23", s1)
@@ -83,6 +106,8 @@ func main() -> i32 {
 
     // Clearing a heap string keeps its capacity; cloning it when <= 23 bytes
     // returns an inline string with zero heap allocation.
+    q.clear()
+    if !check_pop(q) { return 1i32 }
     q.clear()
     q.push_str("short again")
     show("heap_reused", q)

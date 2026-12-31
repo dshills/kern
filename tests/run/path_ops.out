@@ -74,6 +74,7 @@ cancel ok true
 inline ok true
 try_normalize out of memory
 try_normalize again ok true
+shrink heap ok true
 shrink ok true
 inline with slash ok true
 inline without slash ok true

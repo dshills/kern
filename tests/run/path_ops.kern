@@ -27,7 +27,10 @@ func must(what: view[]u8, ok: bool) {
 
 func same_normalize(p: view[]u8, want: view[]u8) -> Result[bool, AllocErr] {
     s := path.try_normalize(p)?
-    return Ok(s.equals(want))
+    // A shortened path should not retain the input-sized scratch buffer.
+    expected := len(want)
+    if expected < 23usize { expected = 23usize }
+    return Ok(s.equals(want) && s.capacity() == expected)
 }
 func same_join(a: view[]u8, b: view[]u8, want: view[]u8) -> Result[bool, AllocErr] {
     s := path.try_join(a, b)?
@@ -163,6 +166,7 @@ func main() {
     outcome("inline", same_normalize("abcdefghijklmnopqrstuvw", "abcdefghijklmnopqrstuvw"))
     outcome("try_normalize", same_normalize("abcdefghijklmnopqrstuvwx", "abcdefghijklmnopqrstuvwx"))
     outcome("try_normalize again", same_normalize("abcdefghijklmnopqrstuvwx", "abcdefghijklmnopqrstuvwx"))
+    outcome("shrink heap", same_normalize("abcdefghijklmnopqrstuvwx///", "abcdefghijklmnopqrstuvwx"))
     outcome("shrink", same_normalize("abcdefghijklmnopqrstuvwx/../b", "b"))
     testing.fail_next_alloc()
     // Both 23-byte paths fit inline. The failure must remain pending for
