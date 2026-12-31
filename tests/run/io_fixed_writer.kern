@@ -2,7 +2,8 @@
 //! expect: output io_fixed_writer
 // io.FixedWriter over a caller's storage: when bytes reach the writer, what
 // stays after a failure and is tried again, the wrong storage, an empty
-// storage, and the same calls and results as BufWriter over a flaky writer.
+// storage, the same calls and results as BufWriter over a flaky writer, and
+// every byte once and in order through several bad calls in a row.
 module t
 import "std/io"
 
@@ -10,6 +11,10 @@ const HUGE: usize = 18446744073709551615usize
 
 // Sink takes at most limit bytes a call. Call number bad (from 1) takes
 // nothing: it fails with Other(77), or returns count when that is not 1.
+// script has a base 5 digit for each call, the lowest first: 0 is a call as
+// above, 1 takes one byte, and 2 to 4 take nothing: Other(77), one byte more
+// than it was given, and the largest count. failed is the code() a caller
+// should see for the last such call.
 struct Sink nocopy {
     got: [64]u8
     n: usize
@@ -18,9 +23,11 @@ struct Sink nocopy {
     count: usize
     calls: u64
     flushes: u64
+    script: u64
+    failed: i64
 }
 func sink(limit: usize, bad: u64, count: usize) -> Sink {
-    return Sink { got: zero(), n: 0usize, limit: limit, bad: bad, count: count, calls: 0u64, flushes: 0u64 }
+    return Sink { got: zero(), n: 0usize, limit: limit, bad: bad, count: count, calls: 0u64, flushes: 0u64, script: 0u64, failed: 0i64 }
 }
 impl io.Writer for Sink {
     func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
@@ -29,8 +36,20 @@ impl io.Writer for Sink {
             if self.count == 1usize { return Err(io.IoErr.Other(77i32)) }
             return Ok(self.count)
         }
+        step := self.script % 5u64
+        self.script = self.script / 5u64
+        if step == 2u64 {
+            self.failed = -78i64
+            return Err(io.IoErr.Other(77i32))
+        }
+        if step > 2u64 {
+            self.failed = -1i64
+            if step == 3u64 { return Ok(len(data) + 1usize) }
+            return Ok(HUGE)
+        }
         var n: usize = len(data)
         if n > self.limit { n = self.limit }
+        if step == 1u64 && n > 1usize { n = 1usize }
         for i in 0usize..n { self.got[self.n + i] = data[i] }
         self.n = self.n + n
         return Ok(n)
@@ -239,6 +258,89 @@ func same(text: view[]u8, size: usize, limit: usize, bad: u64, count: usize) -> 
     }
 }
 
+// again meets an error, one too many, a short write and the largest count in
+// four calls, and then a writer that works.
+func again() {
+    print_str("-- bad calls in a row, then a writer that works")
+    println()
+    script := 2u64 + 5u64 * (3u64 + 5u64 * (1u64 + 5u64 * 4u64))
+    var storage: [4]u8 = zero()
+    s := sink(3usize, 0u64, 0usize)
+    s.script = script
+    b := io.FixedWriter.new(storage)
+    wrote(b.write(storage, s, "abc"))
+    state(b, storage, s)
+    for i in 0usize..4usize {
+        wrote(b.write(storage, s, "de"))
+        state(b, storage, s)
+    }
+    did("flush", b.flush(storage, s))
+    state(b, storage, s)
+
+    // no capacity: the same script, and the caller holds the bytes
+    z := sink(3usize, 0u64, 0usize)
+    z.script = script
+    e := io.FixedWriter.new(storage[0usize:0usize])
+    for i in 0usize..3usize {
+        wrote(e.write(storage[0usize:0usize], z, "abc"))
+        state(e, storage, z)
+    }
+    for i in 0usize..2usize {
+        wrote(e.write(storage[0usize:0usize], z, "bc"))
+        state(e, storage, z)
+    }
+    did("flush", e.flush(storage[0usize:0usize], z))
+    state(e, storage, z)
+}
+
+// exact is whether the sink's bytes and then the waiting ones are text: none
+// lost, repeated or out of order.
+func exact(text: view[]u8, s: view[Sink], waiting: view[]u8) -> bool {
+    if s.n + len(waiting) != len(text) { return false }
+    for i in 0usize..s.n { if s.got[i] != text[i] { return false } }
+    for i in 0usize..len(waiting) { if waiting[i] != text[s.n + i] { return false } }
+    return true
+}
+
+// recovers writes text through a script of bad calls, trying again what was
+// not taken. After every call the bytes must be exact, and the result must be
+// the sink's failure in that call or, without one, a success.
+func recovers(text: view[]u8, size: usize, script: u64) -> bool {
+    var room: [8]u8 = zero()
+    s := sink(3usize, 0u64, 0usize)
+    s.script = script
+    b := io.FixedWriter.new(room[0usize:size])
+    var at: usize = 0usize
+    var flushed: u64 = 0u64
+    for i in 0usize..32usize {
+        // every fourth call, and all once the text is taken, are flushes
+        if i % 4usize == 3usize || at == len(text) {
+            s.failed = 0i64
+            x := unit(b.flush(room[0usize:size], s))
+            if x != s.failed { return false }
+            if x == 0i64 {
+                flushed = flushed + 1u64
+                if b.buffered() != 0usize { return false }
+            }
+        } else {
+            var n: usize = i % 5usize + 1usize
+            if n > len(text) - at { n = len(text) - at }
+            s.failed = 0i64
+            x := code(b.write(room[0usize:size], s, text[at:at + n]))
+            if s.failed != 0i64 {
+                if x != s.failed { return false }
+            } else {
+                if x <= 0i64 || x > i64(n) { return false }
+                at = at + usize(x)
+            }
+        }
+        if s.flushes != flushed { return false }
+        if !exact(text[0usize:at], s, room[0usize:b.buffered()]) { return false }
+    }
+    // all of it arrived, and the whole script was met on the way
+    return s.n == len(text) && s.script == 0u64
+}
+
 func main() -> i32 {
     plain()
     print_str("-- a drain that fails part way: an error, 0, too many, the largest")
@@ -278,5 +380,23 @@ func main() -> i32 {
     print_str(" differ ")
     print_u64(differ)
     println()
+    again()
+    print_str("-- every script of four calls, by capacity from none")
+    println()
+    for size in 0usize..6usize {
+        var scripts: u64 = 0u64
+        var wrong: u64 = 0u64
+        for script in 0u64..625u64 {
+            scripts = scripts + 1u64
+            if !recovers("abcdefghijklmnop", size, script) { wrong = wrong + 1u64 }
+        }
+        print_str("  capacity ")
+        print_u64(u64(size))
+        print_str(" scripts ")
+        print_u64(scripts)
+        print_str(" wrong ")
+        print_u64(wrong)
+        println()
+    }
     return 0i32
 }

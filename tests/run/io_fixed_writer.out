@@ -63,3 +63,23 @@
   flush ok | waiting [] sink [abc] calls 3 flushes 1
 -- the same as BufWriter
   cases 960 differ 0
+-- bad calls in a row, then a writer that works
+  write 3 | waiting [abc] sink [] calls 0 flushes 0
+  write Other 77 | waiting [abc] sink [] calls 1 flushes 0
+  write Other 0 | waiting [abc] sink [] calls 2 flushes 0
+  write Other 0 | waiting [bc] sink [a] calls 4 flushes 0
+  write 2 | waiting [bcde] sink [a] calls 4 flushes 0
+  flush ok | waiting [] sink [abcde] calls 6 flushes 1
+  write Other 77 | waiting [] sink [] calls 1 flushes 0
+  write Other 0 | waiting [] sink [] calls 2 flushes 0
+  write 1 | waiting [] sink [a] calls 3 flushes 0
+  write Other 0 | waiting [] sink [a] calls 4 flushes 0
+  write 2 | waiting [] sink [abc] calls 5 flushes 0
+  flush ok | waiting [] sink [abc] calls 5 flushes 1
+-- every script of four calls, by capacity from none
+  capacity 0 scripts 625 wrong 0
+  capacity 1 scripts 625 wrong 0
+  capacity 2 scripts 625 wrong 0
+  capacity 3 scripts 625 wrong 0
+  capacity 4 scripts 625 wrong 0
+  capacity 5 scripts 625 wrong 0
