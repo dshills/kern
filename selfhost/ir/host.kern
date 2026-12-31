@@ -506,7 +506,7 @@ impl Program {
 
     func site_declarations(view self, o: edit[str.String], unit: usize, part: view[Partition], sites: view[CallSites]) {
         for id in 0usize..self.Funcs.len() {
-            if part.count > 1usize && self.Funcs.get(id).Omitted { continue }
+            if self.Funcs.get(id).Omitted { continue }
             local := part.contains(unit, id, self.Entry, self.Funcs.get(id).CName.len() != 0usize) || part.imports(unit, id)
             if !local && !(part.split_sites && unit == 0usize) { continue }
             with fn := self.Funcs.get(id) {

@@ -113,7 +113,8 @@ impl Program {
         }
         for id in 0usize..self.Funcs.len() {
             with fn := self.Funcs.get(id) {
-                if part.count > 1usize && fn.Omitted { continue }
+                // An adapter needs its target's body, which may be omitted too.
+                if fn.Omitted { continue }
                 mask := 1usize << u32(part.owner(id, self.Entry, fn.CName.len() != 0usize))
                 if part.copies.len() != 0usize { mask = mask | part.copies.as_view()[id] }
                 part.collect_references(fn, self.Layouts, mask, sites)

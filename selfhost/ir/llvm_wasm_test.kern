@@ -138,3 +138,73 @@ func test_llvm_wasm_empty_array() {
     expect(llvm_position(buffer.as_view(), "@drop.") < buffer.len())
     expect(llvm_position(buffer.as_view(), "@box.free") == buffer.len())
 }
+
+// A trap in the library names the user's call on both widths. An export
+// keeps its ABI, and an omitted reference must not emit an adapter whose
+// target has no body.
+func test_llvm_wasm_library_site() {
+    for narrow in [false, true] {
+        p := New()
+        p.Narrow = narrow
+        p.Files.push(Source("demo.kern", "Call() Dead()"))
+        p.Files.push(Source("std/demo.kern", "trap()"))
+        callback := NewLayout(Callback, "func()", 0usize, false)
+        callback.Narrow = narrow
+        callback.ABI = callback.measure(p.Layouts)
+        p.Layouts.push(callback)
+        at := Span { Start: 0usize, End: 6usize }
+        root := NewFunction(str.String.from("demo.call"), 0usize, Void, 0usize)
+        root.Root = true
+        root.CName.push_str("call")
+        root.Declaration = at
+        root_entry := root.label()
+        root.start(root_entry, at)
+        root.effect(Call, 1usize, 0usize, 0usize, at)
+        root.effect(Return, 0usize, 0usize, 0usize, at)
+        p.Funcs.push(root)
+        outer := NewFunction(str.String.from("std.outer"), 1usize, Void, 0usize)
+        outer_entry := outer.label()
+        outer.start(outer_entry, at)
+        outer.effect(Call, 2usize, 0usize, 0usize, at)
+        outer.effect(Return, 0usize, 0usize, 0usize, at)
+        p.Funcs.push(outer)
+        inner := NewFunction(str.String.from("std.inner"), 1usize, Void, 0usize)
+        inner_entry := inner.label()
+        inner.start(inner_entry, at)
+        inner.effect(Trap, 11usize, 0usize, 0usize, at)
+        p.Funcs.push(inner)
+        gone := NewFunction(str.String.from("std.gone"), 1usize, Void, 0usize)
+        gone.Omitted = true
+        p.Funcs.push(gone)
+        dead := NewFunction(str.String.from("demo.dead"), 0usize, Void, 0usize)
+        dead_entry := dead.label()
+        dead.start(dead_entry, at)
+        value := dead.emit(Op(FunctionRef, Aggregate, 3usize, 0usize, 0usize, at))
+        dead.effect(Indirect, value, 0usize, 0usize, at)
+        dead.effect(Return, 0usize, 0usize, 0usize, at)
+        dead.Omitted = true
+        p.Funcs.push(dead)
+        p.Entry = p.Funcs.len()
+        libraries := [false, true]
+        p.library_sites(libraries)
+
+        options := zero[HostedCode]()
+        options.Wasm = true
+        options.Narrow = narrow
+        options.StackBytes = 65536u64
+        buffer := str.String.new()
+        p.llvm(buffer, options, "", "")
+        with text := buffer.as_view() {
+            n := len(text)
+            expect(llvm_position(text, "define void @\"call\"() #0") < n)
+            expect(llvm_position(text, "@loc.0.1 = private constant { i64, i64, ptr } { i64 0, i64 6, ptr @file.0 }") < n)
+            expect(llvm_position(text, "call void @f.1(ptr @loc.0.1)") < n)
+            expect(llvm_position(text, "call void @f.2(ptr %site)") < n)
+            expect(llvm_position(text, "@kern_trap(i32 11, i64 %site.start, i64 %site.end, ptr %site.file)") < n)
+            expect(llvm_position(text, "@loc.1.") == n)
+            expect(llvm_position(text, "@ref.") == n)
+            expect(llvm_position(text, "@dispatch.") == n)
+            expect(llvm_position(text, "@f.3") == n)
+        }
+    }
+}
