@@ -1,0 +1,81 @@
+// Rule 6.11 limits each live object to fewer than 2^32 bytes. A
+// specialization may introduce the type only after source checking.
+module ir
+
+struct WasmLayoutUse { FunctionID: usize; Ty: usize; At: Span }
+
+// A view or raw pointer can carry a type that will never have a slot
+// of its own. Check the size of the element used for pointer arithmetic.
+func large_object(layouts: view[Vec[Layout]], ty: usize) -> usize {
+    elem := ty
+    for i in 0usize..layouts.len() {
+        if elem < Aggregate { return Void }
+        with l := layouts.get(elem - Aggregate) {
+            if l.ABI.Size >= 4294967296usize { return elem }
+            if l.Kind != Sequence && l.Kind != Raw { return Void }
+            elem = l.Fields.as_view()[0usize]
+        }
+    }
+    return Void
+}
+
+func layout_use(layouts: view[Vec[Layout]], uses: edit[Vec[WasmLayoutUse]], id: usize, ty: usize, at: Span) {
+    large := large_object(layouts, ty)
+    if large == Void { return }
+    for prev in uses.as_view() {
+        if prev.FunctionID == id && prev.At == at { return }
+    }
+    uses.push(WasmLayoutUse { FunctionID: id, Ty: large, At: at })
+}
+
+impl Program {
+    // LLVM 18 can fold away an alloca larger than the signed pointer
+    // range before its frame-size warning runs. Check actual storage,
+    // leaving borrowed slots and layout queries alone.
+    func wasm_oversized_slot(view self, live: view[]bool) -> usize {
+        for id in 0usize..self.Funcs.len() {
+            if !live[id] { continue }
+            for slot in self.Funcs.get(id).Slots.as_view() {
+                if slot.Borrowed { continue }
+                size := representation(self.Layouts, slot.ty).Size
+                if size > 2147483647usize { return size }
+            }
+        }
+        return 0usize
+    }
+
+    func wasm_large_objects(view self, live: view[]bool, folded: view[]WasmLayoutUse) -> Vec[WasmLayoutUse] {
+        uses := Vec[WasmLayoutUse].new()
+        large := false
+        for l in self.Layouts.as_view() {
+            if l.ABI.Size >= 4294967296usize { large = true; break }
+        }
+        if !large { return uses }
+        for id in 0usize..self.Funcs.len() {
+            if !live[id] { continue }
+            with fn := self.Funcs.get(id) {
+                layout_use(self.Layouts, uses, id, fn.Result, fn.Declaration)
+                for slot in fn.Slots.as_view() { layout_use(self.Layouts, uses, id, slot.ty, fn.Declaration) }
+                for step in fn.code.as_view() {
+                    if step.op == SizeOf || step.op == AlignOf {
+                        layout_use(self.Layouts, uses, id, step.x, step.at)
+                    }
+                    // A zero initializer for a local already has its owner's
+                    // declaration site. Keep the instruction for temporaries.
+                    if step.op == Zero && uses.len() != 0usize {
+                        reported := false
+                        for prev in uses.as_view() {
+                            if prev.FunctionID == id && prev.Ty == step.ty && prev.At == fn.Declaration { reported = true; break }
+                        }
+                        if reported { continue }
+                    }
+                    layout_use(self.Layouts, uses, id, step.ty, step.at)
+                }
+            }
+        }
+        for use in folded {
+            if live[use.FunctionID] { layout_use(self.Layouts, uses, use.FunctionID, use.Ty, use.At) }
+        }
+        return uses
+    }
+}

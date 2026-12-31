@@ -19,7 +19,22 @@ impl Typing {
         }
         if k == syntax.N_ARRAY || k == syntax.N_RAWPTR || k == syntax.N_SLICE || k == syntax.N_ACCESS {
             elem := self.read_type(f, a, errors)
-            if k == syntax.N_ARRAY { return self.intern(ARRAY, usize(f.ast.number(n)), elem, 0usize) }
+            if k == syntax.N_ARRAY {
+                count := f.ast.number(n)
+                // Length itself must fit usize, even for zero-sized elements.
+                if self.narrow && !fits_integer(U32, count, false) {
+                    msg := str.String.from("array length ")
+                    msg.push_u64(count)
+                    msg.push_str(" for [")
+                    msg.push_u64(count)
+                    msg.push(93u8)
+                    self.describe(elem, msg)
+                    msg.push_str(" does not fit usize on wasm32-unknown-unknown")
+                    f.error(n, "WASM_ABI", msg.as_view(), errors)
+                    return 0usize
+                }
+                return self.intern(ARRAY, usize(count), elem, 0usize)
+            }
             if k == syntax.N_RAWPTR { return self.intern(PTR, 0usize, elem, 0usize) }
             if k == syntax.N_SLICE || f.ast.flagged(n, syntax.F_SEQ) {
                 elem = self.intern(SLICE, 0usize, elem, 0usize)

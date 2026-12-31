@@ -8,6 +8,19 @@ func value(o: edit[str.String], ty: usize, id: usize) {
     ref(o, " %v", id)
 }
 
+// Only pointer-sized operands vary by target. The trap spans and
+// explicitly typed i64 arithmetic retain their width on Wasm32.
+func word_text(o: edit[str.String], narrow: bool, prefix: view[]u8, suffix: view[]u8) {
+    o.push_str(prefix)
+    type_name(o, Word(narrow), true)
+    o.push_str(suffix)
+}
+
+func word_ref(o: edit[str.String], narrow: bool, prefix: view[]u8, suffix: view[]u8, index: usize) {
+    word_text(o, narrow, prefix, suffix)
+    num(o, index)
+}
+
 func overflow_name(o: edit[str.String], op: usize, ty: usize) {
     o.push_str("@llvm.")
     binary_name(o, op, unsigned(ty))
@@ -41,14 +54,23 @@ func whole_store(s: Step) -> bool {
     return s.op == Store || s.op == Write || (s.op == InitOut && s.z == 0usize)
 }
 
+// Match the reference emitter's large aggregate threshold. A record can
+// contain nested arrays that LLVM would otherwise expand element by element.
+func zero_in_memory(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    if ty < Aggregate { return false }
+    with layout := layouts.get(ty - Aggregate) {
+        return layout.Kind == Fixed || layout.ABI.Size > 128usize
+    }
+}
+
 impl Function {
-    // Even an unused freeze of a large array can overflow LLVM's Wasm
+    // Even an unused freeze of a large aggregate can overflow LLVM's Wasm
     // instruction selector at -O0. Omit it when all uses lower to memset.
     func memset_only(view self, layouts: view[Vec[Layout]]) -> Vec[bool] {
         omit := Vec[bool].new()
         for i in 0usize..self.code.len() {
             s := self.code.as_view()[i]
-            if s.op == Zero && s.ty >= Aggregate && layouts.get(s.ty - Aggregate).Kind == Fixed {
+            if s.op == Zero && zero_in_memory(layouts, s.ty) {
                 if omit.len() == 0usize { omit.resize(self.code.len(), false) }
                 with bit := omit.at(i) { bit = true }
             }
@@ -101,7 +123,7 @@ func checked(o: edit[str.String], file: usize, i: usize, s: Step) {
 }
 
 impl Function {
-    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool) {
+    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, narrow: bool) {
         op := s.op
         // Empty records and unit have a value but no bytes to transfer.
         // A zero-width LLVM access can still trigger instrumentation at
@@ -125,13 +147,13 @@ impl Function {
                 }
                 return
             }
-            // Storing a large array as an SSA value can make LLVM
+            // Storing a large aggregate as an SSA value can make LLVM
             // materialize a temporary for each element at -O0. Fill
             // the destination directly and leave other uses of Zero intact.
-            if ty >= Aggregate && self.code.as_view()[s.y].op == Zero && layouts.get(ty - Aggregate).Kind == Fixed && whole_store(s) {
-                o.push_str("  call void @llvm.memset.p0.i64(ptr ")
+            if self.code.as_view()[s.y].op == Zero && whole_store(s) && zero_in_memory(layouts, ty) {
+                word_text(o, narrow, "  call void @llvm.memset.p0.", "(ptr ")
                 if op == Write { ref(o, "%v", s.x) } else { ref(o, "%s", s.x) }
-                ref(o, ", i8 0, i64 ", size)
+                word_ref(o, narrow, ", i8 0, ", " ", size)
                 o.push_str(", i1 false)\n")
                 return
             }
@@ -146,23 +168,23 @@ impl Function {
             size := representation(layouts, self.code.as_view()[s.x].ty).Size
             if size == 0usize { return }
             for j in 0usize..3usize {
-                o.push_str("  call void @llvm.memcpy.p0.p0.i64(ptr ")
+                word_text(o, narrow, "  call void @llvm.memcpy.p0.p0.", "(ptr ")
                 if j == 0usize { ref(o, "%scratch", i) } else if j == 1usize { ref(o, "%v", s.x) } else { ref(o, "%v", s.y) }
                 if j == 0usize { ref(o, ", ptr %v", s.x) } else if j == 1usize { ref(o, ", ptr %v", s.y) } else { ref(o, ", ptr %scratch", i) }
-                ref(o, ", i64 ", size)
+                word_ref(o, narrow, ", ", " ", size)
                 o.push_str(", i1 false)\n")
             }
             return
         }
         if (op >= Slice && op <= PrintBytes) || op == IndexPtr || (op >= LoadLE && op <= StoreBE) {
-            self.sequence_op(o, id, i, s, layouts, proven)
+            self.sequence_op(o, id, i, s, layouts, proven, narrow)
             return
         }
         if op == Decimal || op == FloatNeg || op == ToFloat || op == FromFloat || op == Sqrt || ((op == Divide || op == Rem) && Floating(s.ty)) {
             self.float_op(o, i, s)
             return
         }
-        if op >= SizeOf && op <= PtrInit { self.raw_op(o, i, s, layouts); return }
+        if op >= SizeOf && op <= PtrInit { self.raw_op(o, i, s, layouts, narrow); return }
         if op >= SysNew && op <= SysFree { self.system_op(o, id, i, s, unaligned); return }
         if op == BoxBuild { self.box_build_call(o, id, i, s); return }
         if op == ArrayClone { array_clone(o, i, s, layouts.get(s.ty - Aggregate)); return }
@@ -209,7 +231,7 @@ impl Function {
         if op == HostCall { self.host_call(o, id, i, s); return }
         if op == CountBits { bit_count(o, i, s, self.code.as_view()[s.x].ty); return }
         if op == Optional || op == Wrapping || op == Saturating { self.arithmetic_form(o, i, s); return }
-        if op == VecRemovePrefix || op == VecPop || (op >= VecNew && op <= VecResize) { self.vector_op(o, i, s, layouts, unaligned); return }
+        if op == VecRemovePrefix || op == VecPop || (op >= VecNew && op <= VecResize) { self.vector_op(o, i, s, layouts, unaligned, narrow); return }
         if op >= BitAnd && op <= Truncate { self.integer(o, i, s); return }
         if op >= Variant && op <= Unpack { self.tagged_op(o, i, s, layouts, unaligned); return }
         if op >= Construct && op <= Exchange { self.memory(o, i, s, layouts, unaligned); return }
@@ -498,10 +520,10 @@ impl Function {
             step := self.code.as_view()[i]
             proven := proofs.len() != 0usize && proofs.as_view()[i]
             if scope == 0usize || step.op == Label {
-                self.instruction(o, id, i, step, layouts, unaligned, proven)
+                self.instruction(o, id, i, step, layouts, unaligned, proven, options.Narrow)
             } else {
                 fragment.clear()
-                self.instruction(fragment, id, i, step, layouts, unaligned, proven)
+                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options.Narrow)
                 file := source_file(self.File, step)
                 block := scope
                 if file != self.File {
@@ -592,7 +614,11 @@ impl Program {
             }
         }
         if options.Wasm {
-            o.push_str("attributes #0 = { noredzone }\ndeclare ptr @llvm.stacksave.p0()\n")
+            o.push_str("attributes #0 = { noredzone")
+            // Reject Wasm32 frames which could wrap the stack pointer
+            // back into the guard's valid range after the subtraction.
+            if options.Narrow { o.push_str(" \"warn-stack-size\"=\"2147483647\"") }
+            o.push_str(" }\ndeclare ptr @llvm.stacksave.p0()\n")
             o.push_str("declare void @kern_trap(i32, i64, i64, ptr) noreturn cold\n")
         } else {
             o.push_str("@kern_rt_abi_3 = external constant i32\ndeclare void @kern_start(ptr)\ndeclare i32 @kern_run_main(ptr)\n")

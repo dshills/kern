@@ -65,8 +65,8 @@ impl Typing {
         ty := ir.Void
         y := 0usize
         z := 0usize
-        if name.equals("len") { op = ir.VecLen; ty = ir.U64 }
-        if name.equals("capacity") { op = ir.VecCap; ty = ir.U64 }
+        if name.equals("len") { op = ir.VecLen; ty = ir.Word(self.narrow) }
+        if name.equals("capacity") { op = ir.VecCap; ty = ir.Word(self.narrow) }
         if name.equals("remove_prefix") { op = ir.VecRemovePrefix }
         if name.equals("pop") { op = ir.VecPop; ty = self.lower_type(f, n, result, ctx, errors) }
         if name.equals("clear") { op = ir.VecClear }

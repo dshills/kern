@@ -323,12 +323,12 @@ impl Function {
     // and a masked back edge. Compute one invariant over every assignment
     // to an unaliased local. A checked decrement preserves that invariant
     // even when its input was loaded on an earlier iteration.
-    func cursor_limits(view self, exposed: view[]bool) -> Vec[u64] {
+    func cursor_limits(view self, exposed: view[]bool, word: usize) -> Vec[u64] {
         limits := Vec[u64].new()
         limits.resize(self.Slots.len(), 0u64)
         for i in 0usize..self.code.len() {
             s := self.code.as_view()[i]
-            if s.op != Store || s.x < self.params || exposed[s.x] || self.Slots.as_view()[s.x].ty != U64 { continue }
+            if s.op != Store || s.x < self.params || exposed[s.x] || self.Slots.as_view()[s.x].ty != word { continue }
             value := self.code.as_view()[s.y]
             if value.op == Sub {
                 src := self.code.as_view()[value.x]
@@ -356,7 +356,8 @@ impl Function {
         if !needed { return proven }
         proven.resize(self.code.len(), false)
         exposed := self.exposed_slots(layouts)
-        limits := self.cursor_limits(exposed.as_view())
+        word := Word(layouts.len() != 0usize && layouts.get(0usize).Narrow)
+        limits := self.cursor_limits(exposed.as_view(), word)
         states := Vec[JoinBounds].new()
         for i in 0usize..self.labels.len() {
             states.push(JoinBounds { seen: i == 0usize, facts: Bounds { edges: Vec[Limit].new(), terms: Vec[usize].new() } })
@@ -393,7 +394,7 @@ impl Function {
                 } else {
                     self.learn(facts, pos, s, exposed.as_view(), layouts)
                     if pure_term(s) { self.learn_term(facts, pos, s) }
-                    if s.op == Load && s.ty == U64 && s.x >= self.params && !exposed.as_view()[s.x] {
+                    if s.op == Load && s.ty == word && s.x >= self.params && !exposed.as_view()[s.x] {
                         high := limits.as_view()[s.x]
                         if high > 0u64 && high < UnknownLimit { facts.add(pos, 0usize, i64(high) - 1i64) }
                     }

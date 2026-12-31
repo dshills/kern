@@ -106,31 +106,126 @@ func unused() { println() }
 	}
 }
 
+func TestSelfhostWasmWidths(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"m.kern","target":"wasm32","output":"m.wasm"}`)
+	const slot = `module m
+struct Slot { p: RawPtr[u8]; tag: u32 }
+extern "C" func width() -> usize { return size_of[Slot]() }
+`
+	write("m.kern", slot)
+	for _, tc := range []struct{ arch, offset string }{{"wasm32", "4"}, {"wasm64", "8"}} {
+		data := sourceCommand(t, dir, nil, 0, "show-layout", "--target="+tc.arch)
+		for _, want := range []string{`"target":"` + tc.arch + `-unknown-unknown"`, `"name":"tag","offset":` + tc.offset + ","} {
+			if !bytes.Contains(data, []byte(want)) {
+				t.Fatalf("missing %s in %s", want, data)
+			}
+		}
+	}
+	write("m.kern", slot+"const large: usize = 4294967296usize\n")
+	if ds := run(2, new(any), "check"); len(ds) != 1 || ds[0].Code != "TYPE_MISMATCH" {
+		t.Fatalf("oversized usize: %v", ds)
+	}
+	run(0, new(any), "check", "--target=wasm64")
+
+	write("m.kern", `module m
+func read(buf: view[]u8, i: usize) -> usize { return load_le[usize](buf, i) }
+func write(buf: edit[]u8, i: usize, v: isize) { store_be[isize](buf, i, v) }
+func fixed(buf: view[]u8, i: usize) -> u64 { return load_be[u64](buf, i) }
+extern "C" func f(i: usize) -> u64 {
+    a := zero[[64]u8]()
+    write(a, i, 2isize)
+    return fixed(a, i) + u64(read(a, i))
+}
+`)
+	for _, tc := range []struct {
+		arch          string
+		fourByteHints int
+	}{{"wasm32", 2}, {"wasm64", 0}} {
+		data := sourceCommand(t, dir, nil, 0, "show-bounds-checks", "--target="+tc.arch)
+		if bytes.Count(data, []byte("i + 3usize < len(buf)")) != tc.fourByteHints ||
+			bytes.Count(data, []byte("i + 7usize < len(buf)")) != 3-tc.fourByteHints {
+			t.Fatalf("%s bounds hints: %s", tc.arch, data)
+		}
+	}
+
+	// A valid usize can still exceed LLVM's signed stack object limit.
+	// Clang 18 at -O2 used to remove the array and return zero even for i == j.
+	const frame = `module m
+extern "C" func frame(i: usize, j: usize) -> u32 {
+    a := zero[[4294967295]u8]()
+    a[i] = 42u8
+    return u32(a[j])
+}
+`
+	write("m.kern", frame)
+	write("m.wasm", "previous")
+	run(0, new(any), "check")
+	for _, opt := range []string{"debug", "release"} {
+		ds := run(2, nil, "build", "--opt="+opt)
+		if len(ds) != 1 || ds[0].Code != "WASM_TOOLCHAIN" || !strings.Contains(ds[0].Message, "4294967295") {
+			t.Fatalf("%s oversized stack slot: %+v", opt, ds)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "m.wasm")); err != nil || string(got) != "previous" {
+		t.Fatalf("replaced module after stack error: %v", err)
+	}
+
+	// The generic layout only exists after specialization. Even a folded
+	// intrinsic must report the source use, but only for reachable code.
+	const block = "module m\nstruct Block[T] { contents: [1073741824]T }\n"
+	for _, op := range []string{"size_of", "align_of", "needs_drop"} {
+		call := op + "[Block[u32]]()"
+		body := "func probe() { x := " + call + " }\n"
+		write("m.kern", block+body+`extern "C" func entry() {}`+"\n")
+		run(0, new(any), "check")
+		src := block + `extern "C" ` + body
+		write("m.kern", src)
+		ds := run(2, new(any), "check", "--target=wasm32-unknown-unknown")
+		if len(ds) != 1 || ds[0].Code != "WASM_ABI" || src[ds[0].Span.Start:ds[0].Span.End] != call ||
+			!strings.Contains(ds[0].Message, "4294967296") || !strings.Contains(ds[0].Message, "Block[u32]") {
+			t.Fatalf("oversized %s: %+v", call, ds)
+		}
+		run(0, new(any), "check", "--target=wasm64")
+	}
+}
+
 func TestSelfhostWasmLibrary(t *testing.T) {
+	for _, arch := range []string{"wasm32", "wasm64"} {
+		t.Run(arch, func(t *testing.T) { testSelfhostWasmLibrary(t, arch) })
+	}
+}
+
+func testSelfhostWasmLibrary(t *testing.T, arch string) {
 	targets, err := exec.CommandContext(t.Context(), "clang", "--print-targets").Output()
 	_, ld := exec.LookPath("wasm-ld")
-	if err != nil || !bytes.Contains(targets, []byte("wasm64")) || ld != nil {
-		if os.Getenv("KERN_REQUIRE_WASM64") == "1" {
-			t.Fatal("missing Wasm64 Clang or wasm-ld")
+	if err != nil || !bytes.Contains(targets, []byte(arch)) || ld != nil {
+		if os.Getenv("KERN_REQUIRE_"+strings.ToUpper(arch)) == "1" {
+			t.Fatalf("missing %s Clang or wasm-ld", arch)
 		}
-		t.Skip("requires Wasm64 Clang and wasm-ld")
+		t.Skipf("requires %s Clang and wasm-ld", arch)
 	}
 	dir := t.TempDir()
 	node, err := exec.LookPath("node")
-	engine := err == nil && exec.CommandContext(t.Context(), node, "-e", `new WebAssembly.Memory({address:"i64",initial:1n}).grow(1n)`).Run() == nil
+	engine := err == nil
+	marker := byte(2)
+	if arch == "wasm64" {
+		marker = 1
+		engine = engine && exec.CommandContext(t.Context(), node, "-e", `new WebAssembly.Memory({address:"i64",initial:1n}).grow(1n)`).Run() == nil
+	}
 	for _, opt := range []string{"debug", "release"} {
 		module := filepath.Join(dir, opt+".wasm")
 		llvm := filepath.Join(dir, opt+".ll")
-		sourceCommand(t, ".", nil, 0, "build", "--target=wasm64", "--stack-bytes=65536", "--opt="+opt, "--emit-llvm="+llvm, "-o", module, "wasm64/suite.kern")
-		if data, err := os.ReadFile(module); err != nil || !bytes.HasSuffix(data, []byte("\x00\x0a\x08kern.abi\x01")) {
+		sourceCommand(t, ".", nil, 0, "build", "--target="+arch, "--stack-bytes=65536", "--opt="+opt, "--emit-llvm="+llvm, "-o", module, "wasm64/suite.kern")
+		if data, err := os.ReadFile(module); err != nil || !bytes.HasSuffix(data, append([]byte("\x00\x0a\x08kern.abi"), marker)) {
 			t.Fatalf("missing ABI marker for %s: %v", opt, err)
 		}
-		if data, err := os.ReadFile(llvm); err != nil || !strings.Contains(string(data), `target triple = "wasm64-unknown-unknown"`) {
+		if data, err := os.ReadFile(llvm); err != nil || !strings.Contains(string(data), `target triple = "`+arch+`-unknown-unknown"`) {
 			t.Fatalf("invalid %s LLVM: %v", opt, err)
 		}
 		if engine {
-			script := `import {testSuite} from "./wasm64/suite.mjs"; import {readFileSync} from "node:fs"; testSuite(readFileSync(process.argv[1]))`
-			if out, err := exec.CommandContext(t.Context(), node, "--input-type=module", "-e", script, module).CombinedOutput(); err != nil {
+			script := `import {testSuite} from "./wasm64/suite.mjs"; import {readFileSync} from "node:fs"; testSuite(readFileSync(process.argv[1]),process.argv[2])`
+			if out, err := exec.CommandContext(t.Context(), node, "--input-type=module", "-e", script, module, arch).CombinedOutput(); err != nil {
 				t.Fatalf("%s: %v\n%s", opt, err, out)
 			}
 		}

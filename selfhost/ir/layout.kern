@@ -42,6 +42,7 @@ func sequence(layouts: view[Vec[Layout]], ty: usize) -> bool {
 // Inline children precede their parents. Arrays and boxes have one element
 // type. Destructor uses a one-based function index, zero for none.
 struct Layout nocopy {
+    Narrow: bool
     ABI: Representation
     Offsets: Vec[usize]
     Kind: usize
@@ -63,7 +64,7 @@ struct Layout nocopy {
 }
 
 func NewLayout(kind: usize, name: view[]u8, count: usize, owned: bool) -> Layout {
-    return Layout { ABI: zero[Representation](), Offsets: Vec[usize].new(), Kind: kind, Packed: false, ResultType: false, Params: Vec[Slot].new(), Result: Void, ReturnsAddress: false, Name: str.String.from(name), DebugFields: Vec[str.String].new(), Count: count,
+    return Layout { Narrow: false, ABI: zero[Representation](), Offsets: Vec[usize].new(), Kind: kind, Packed: false, ResultType: false, Params: Vec[Slot].new(), Result: Void, ReturnsAddress: false, Name: str.String.from(name), DebugFields: Vec[str.String].new(), Count: count,
         Fields: Vec[usize].new(), Starts: Vec[usize].new(), Owned: owned, Destructor: 0usize }
 }
 

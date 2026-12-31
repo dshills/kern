@@ -14,6 +14,7 @@ struct Lowering nocopy {
     report: OwnershipReport
     debug_info: bool
     wasm: bool
+    folded_layouts: Vec[ir.WasmLayoutUse]
     source_effects: bool
     availability: bool
     captures: Vec[Capture]
@@ -43,7 +44,7 @@ struct Lowering nocopy {
 }
 
 func lowering(g: view[Graph], c: edit[Typing]) -> Lowering {
-    ctx := Lowering { debug_info: g.debugger, report: new_ownership_report(), source_effects: false, wasm: wasm64(g.codegen_target.as_view()), availability: g.freestanding || wasm64(g.codegen_target.as_view()), captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), projections: Vec[ir.Function].new(), frame: zero[Instance](), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), active: 0usize, depth: 0usize,
+    ctx := Lowering { folded_layouts: Vec[ir.WasmLayoutUse].new(), debug_info: g.debugger, report: new_ownership_report(), source_effects: false, wasm: wasm_target(g.codegen_target.as_view()), availability: g.freestanding || wasm_target(g.codegen_target.as_view()), captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), projections: Vec[ir.Function].new(), frame: zero[Instance](), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), active: 0usize, depth: 0usize,
         bindings: Vec[Argument].new(), destructors: Vec[usize].new(), targets: Vec[usize].new(), hosts: Vec[usize].new(), records: Vec[bool].new(),
         cycle_types: Vec[usize].new(), types: Vec[usize].new(), layouts: Vec[ir.Layout].new(), aliases: Vec[Alias].new() }
     ctx.constants.resize(c.symbols.len(), zero[Constant]())
@@ -168,8 +169,10 @@ impl Typing {
         if t == U8 { return ir.Byte }
         if t == BOOL { return ir.Bool }
         if t == I32 { return ir.S32 }
-        if t == I64 || t == ISIZE { return ir.S64 }
-        if t == U64 || t == USIZE { return ir.U64 }
+        if t == I64 { return ir.S64 }
+        if t == U64 { return ir.U64 }
+        if t == ISIZE { return ir.SignedWord(self.narrow) }
+        if t == USIZE { return ir.Word(self.narrow) }
         if t >= ctx.types.len() { ctx.types.resize(self.arena.len(), 0usize) }
         cached := ctx.types.as_view()[t]
         if cached >= ir.Aggregate { return cached }
@@ -357,6 +360,7 @@ impl Typing {
                 layout.Owned = true
             }
         }
+        layout.Narrow = self.narrow
         layout.ABI = layout.measure(ctx.layouts)
         if layout.ABI.Size >= ir.MaxSize {
             f.error(n, "IR_UNSUPPORTED", "storage layout is too large", errors)

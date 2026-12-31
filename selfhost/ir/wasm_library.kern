@@ -2,29 +2,32 @@ module ir
 import "std/str"
 
 // A zero byte marks a type for which the caller needs a boundary adapter.
-// Raw pointers and machine words are both i64 on Memory64.
-func wasm_value(ty: usize, layouts: view[Vec[Layout]]) -> u8 {
+// Lowering has already resolved machine words. Raw pointers retain a
+// layout identity, so their value type depends on the requested ABI.
+func wasm_value(ty: usize, layouts: view[Vec[Layout]], abi: WasmABI) -> u8 {
     if ty == S32 || ty == U32 { return 127u8 }
-    if ty == S64 || ty == U64 || (ty >= Aggregate && layouts.get(ty - Aggregate).Kind == Raw) { return 126u8 }
+    if ty == S64 || ty == U64 { return 126u8 }
+    if ty >= Aggregate && layouts.get(ty - Aggregate).Kind == Raw { return abi.address }
     if ty == Single { return 125u8 }
     if ty == Float { return 124u8 }
     return 0u8
 }
 
 impl Function {
-    func wasm_export(view self, layouts: view[Vec[Layout]]) -> WasmExport {
+    func wasm_export(view self, layouts: view[Vec[Layout]], narrow: bool) -> WasmExport {
+        abi := wasm_abi(narrow)
         ex := WasmExport { Name: str.String.from(self.CName.as_view()), Params: Vec[u8].new(), Results: Vec[u8].new() }
-        for i in 0usize..self.params { ex.Params.push(wasm_value(self.Slots.as_view()[i].ty, layouts)) }
-        if self.Result != Void { ex.Results.push(wasm_value(self.Result, layouts)) }
+        for i in 0usize..self.params { ex.Params.push(wasm_value(self.Slots.as_view()[i].ty, layouts, abi)) }
+        if self.Result != Void { ex.Results.push(wasm_value(self.Result, layouts, abi)) }
         return ex
     }
 }
 
 impl Program {
-    func wasm_exports(view self) -> Vec[WasmExport] {
+    func wasm_exports(view self, narrow: bool) -> Vec[WasmExport] {
         exports := Vec[WasmExport].new()
         for fn in self.Funcs.as_view() {
-            if fn.Root { exports.push(fn.wasm_export(self.Layouts)) }
+            if fn.Root { exports.push(fn.wasm_export(self.Layouts, narrow)) }
         }
         return exports
     }

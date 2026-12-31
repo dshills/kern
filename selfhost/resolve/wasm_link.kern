@@ -20,6 +20,12 @@ func wasm_clang(cfg: view[Driver]) -> process.Command {
     // LLVM 18 otherwise lowers checked multiplication to a two-result
     // __multi3. The C helper takes its result slot as the first argument.
     cmd.arg("-mno-multivalue")
+    if wasm32(cfg.target.as_view()) {
+        // Final stack use is known only after LLVM has allocated spills.
+        // Reject wrapping frames and tools that ignore the diagnostic.
+        cmd.arg("-Werror=unknown-warning-option")
+        cmd.arg("-Werror=frame-larger-than")
+    }
     return cmd
 }
 
@@ -166,7 +172,8 @@ func wasm_library(cfg: view[Driver], dir: view[]u8, imports: view[]u8, text: vie
     allow := str.String.from("--allow-undefined-file=")
     allow.push_str(imports)
     ld := process.Command.new("wasm-ld")
-    ld.arg("-mwasm64")
+    narrow := wasm32(cfg.target.as_view())
+    if narrow { ld.arg("-mwasm32") } else { ld.arg("-mwasm64") }
     ld.arg("--no-entry")
     ld.arg("--stack-first")
     ld.arg("-z")
@@ -196,9 +203,9 @@ func wasm_library(cfg: view[Driver], dir: view[]u8, imports: view[]u8, text: vie
             return problem(cfg, "", "INTERNAL", "wasm-ld did not produce a readable module", 3i32)
         }
         Ok(data) => {
-            if !ir.WasmFinalize(data, exports, top) {
-                if probe { return wasm_failure(cfg, "wasm-ld capability probe", "invalid Wasm64 module or ABI") }
-                return problem(cfg, "", "INTERNAL", "linked Wasm64 module failed ABI validation", 3i32)
+            if !ir.WasmFinalize(data, exports, top, narrow) {
+                if probe { return wasm_failure(cfg, "wasm-ld capability probe", "invalid Wasm module or ABI") }
+                return problem(cfg, "", "INTERNAL", "linked Wasm module failed ABI validation", 3i32)
             }
             if probe { return Ok(0i32) }
             return wasm_publish(cfg, dir, data.as_view(), text)

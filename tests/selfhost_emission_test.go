@@ -193,7 +193,7 @@ func TestSelfhostEmissionErrors(t *testing.T) {
 			code string
 		}{
 			{[]string{"bad.kern"}, "NAME_UNRESOLVED"},
-			{[]string{"--target=wasm32", "ok.kern"}, "CLI_INVALID_FLAGS"},
+			{[]string{"--target=wasm32-wasi", "ok.kern"}, "CLI_INVALID_FLAGS"},
 			{[]string{"--target=wasm64-wasi", "ok.kern"}, "CLI_INVALID_FLAGS"},
 			{[]string{"--c-source=file.c", "ok.kern"}, "CLI_INVALID_FLAGS"},
 			{[]string{"--test-hooks", "ok.kern"}, "CLI_INVALID_FLAGS"},

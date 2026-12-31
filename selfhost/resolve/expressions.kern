@@ -50,7 +50,7 @@ impl Typing {
             } else {
                 self.require_type(f, n, self.value(want), self.value(got), errors)
             }
-            if errors.len() != before { literal_fix(f, n, want, errors) }
+            if errors.len() != before { literal_fix(f, n, want, self.narrow, errors) }
         }
         return got
     }
@@ -205,7 +205,7 @@ impl Typing {
             return UNIT
         }
         if k == syntax.N_BOOL { return BOOL }
-        if k == syntax.N_INT || k == syntax.N_FLOAT { return literal_type(f, n, want, errors) }
+        if k == syntax.N_INT || k == syntax.N_FLOAT { return literal_type(f, n, want, self.narrow, errors) }
         if k == syntax.N_STRING {
             bytes := self.intern(SLICE, 0usize, U8, 0usize)
             return self.intern(VIEW, 0usize, bytes, 0usize)
@@ -492,7 +492,15 @@ impl Typing {
     }
 }
 
-func literal_type(f: view[Unit], n: usize, want: usize, errors: edit[Diagnostics]) -> usize {
+// Apply target width only when comparing limits or measuring values.
+// usize and isize keep their identities during inference and overload resolution.
+func target_integer(t: usize, narrow: bool) -> usize {
+    if narrow && t == USIZE { return U32 }
+    if narrow && t == ISIZE { return I32 }
+    return t
+}
+
+func literal_type(f: view[Unit], n: usize, want: usize, narrow: bool, errors: edit[Diagnostics]) -> usize {
     t := primitive(f.ast.suffix(n))
     if f.ast.kind(n) == syntax.N_FLOAT {
         if t != 0usize { return t }
@@ -503,7 +511,7 @@ func literal_type(f: view[Unit], n: usize, want: usize, errors: edit[Diagnostics
         t = I64
         if numeric(want) { t = want }
     }
-    if integer(t) && !fits_integer(t, f.ast.number(n), f.ast.flagged(n, syntax.F_VIEW)) {
+    if integer(t) && !fits_integer(target_integer(t, narrow), f.ast.number(n), f.ast.flagged(n, syntax.F_VIEW)) {
         f.error(n, "TYPE_MISMATCH", "integer literal out of range", errors)
     }
     return t

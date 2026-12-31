@@ -110,6 +110,7 @@ struct CallMode {
 
 struct SecondBinding { slot: usize; id: usize }
 struct Typing nocopy {
+    narrow: bool
     core: SpawnTypes
     ownership_issues: Diagnostics
     callback_exits: Vec[ScopedLoan]
@@ -153,7 +154,7 @@ struct Typing nocopy {
 }
 
 func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> Typing {
-    c := Typing { reach_file: 0usize, unsafe_uses: Vec[UnsafeUse].new(),
+    c := Typing { narrow: wasm32(g.codegen_target.as_view()), reach_file: 0usize, unsafe_uses: Vec[UnsafeUse].new(),
         ownership_issues: new_diagnostics(),
         callback_exits: Vec[ScopedLoan].new(), constant_loans: Vec[ConstantLoan].new(),
         cap_uses: Vec[CapUse].new(), releases: Vec[ReleaseTarget].new(), providers: Vec[usize].new(), core: zero[SpawnTypes](), has_packed: false, collecting: true, has_unsafe: false, inside_unsafe: false, obligations: Vec[MarkerCheck].new(),
@@ -417,7 +418,7 @@ func check_into(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, e
     if errors.len() == 0usize && (emit == CHECK_ONLY || (emit == EMIT_TESTS && g.enforce_budgets)) {
         // A test-only instantiation or caller cannot change the budget
         // of a production declaration. Lower each inventory only on demand.
-        if c.has_budgets || g.freestanding || wasm64(g.codegen_target.as_view()) { generate(g, idx, c, CHECK_ONLY, ProgramCosts, report, tests, errors, false, units, gate) }
+        if c.has_budgets || g.freestanding || wasm_target(g.codegen_target.as_view()) { generate(g, idx, c, CHECK_ONLY, ProgramCosts, report, tests, errors, false, units, gate) }
         // Source policy and test budgets take precedence over target diagnostics.
         if errors.len() != 0usize && str.starts_with(errors.items.get(0usize).code.as_view(), "WASM_") {
             wasm_errors.append_all(errors)
@@ -458,7 +459,7 @@ func check_into(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, e
         if errors.len() == 0usize {
             costs := NoCosts
             if g.enforce_budgets && emit != EMIT_TESTS && c.has_budgets { costs = ProgramCosts }
-            if emit == INTERPRET || wasm64(g.codegen_target.as_view()) || (g.interp_tests && emit == EMIT_TESTS) {
+            if emit == INTERPRET || wasm_target(g.codegen_target.as_view()) || (g.interp_tests && emit == EMIT_TESTS) {
                 places := new_ownership_report()
                 generate_into(g, idx, c, emit, costs, report, tests, errors, split, units, gate, places, executable)
             } else {

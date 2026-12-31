@@ -116,7 +116,7 @@ impl Typing {
         at := ir_span(f, iter)
         if ctx.source_effects { at = ir_span(f, n) }
         mark := fn.Slots.len()
-        index_type := ir.U64
+        index_type := ir.Word(self.narrow)
         elem := ir.Void
         seq := 0usize
         begin := 0usize
@@ -145,14 +145,14 @@ impl Typing {
                 advance = self.cursor_method(f, iter, cursor, "cursor_next", ctx, errors)
                 limit = self.cursor_method(f, iter, cursor, "cursor_end", ctx, errors)
                 if errors.len() != 0usize { return }
-                begin = start.call(fn, seq, 0usize, ir.Call, ir.U64, at)
+                begin = start.call(fn, seq, 0usize, ir.Call, ir.Word(self.narrow), at)
             } else if shape.tag == ARRAY || shape.tag == SLICE {
                 elem = self.lower_type(f, iter, shape.a, ctx, errors)
-                begin = fn.literal(ir.U64, 0u64, false, at)
+                begin = fn.literal(ir.Word(self.narrow), 0u64, false, at)
                 if shape.tag == ARRAY {
-                    end = fn.literal(ir.U64, u64(shape.key), false, at)
+                    end = fn.literal(ir.Word(self.narrow), u64(shape.key), false, at)
                 } else {
-                    end = fn.emit(ir.Op(ir.Length, ir.U64, seq, 0usize, 0usize, at))
+                    end = fn.emit(ir.Op(ir.Length, ir.Word(self.narrow), seq, 0usize, 0usize, at))
                 }
             } else {
                 f.error(iter, "IR_UNSUPPORTED", "expected a range, array, slice or cursor", errors)
@@ -168,14 +168,14 @@ impl Typing {
         fn.effect(ir.Jump, head, 0usize, 0usize, at)
         fn.start(head, at)
         index := fn.emit(ir.Op(ir.Load, index_type, counter, 0usize, 0usize, at))
-        if cursor != 0usize { end = limit.call(fn, seq, 0usize, ir.Call, ir.U64, at) }
+        if cursor != 0usize { end = limit.call(fn, seq, 0usize, ir.Call, ir.Word(self.narrow), at) }
         inside := fn.emit(ir.Op(ir.Lt, ir.Bool, index, end, 0usize, at))
         fn.effect(ir.Branch, inside, body, done, at)
         before := fn.snapshot()
         fn.start(body, at)
         next := 0usize
         if cursor != 0usize {
-            next = advance.call(fn, seq, index, ir.Call, ir.U64, at)
+            next = advance.call(fn, seq, index, ir.Call, ir.Word(self.narrow), at)
         } else {
             one := fn.literal(index_type, 1u64, false, at)
             // The loop condition ensures the increment is representable.

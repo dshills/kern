@@ -216,16 +216,16 @@ impl Function {
                     result.Starts.as_view()[1usize] == 1usize && result.Fields.as_view()[0usize] == elem
             }
         }
-        if s.op == VecLen || s.op == VecCap { return s.ty == U64 }
+        if s.op == VecLen || s.op == VecCap { return s.ty == Word(p.Narrow) }
         if s.op == VecView { return sequence(p.Layouts, s.ty) && p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize] == elem }
         if s.ty != Void { return false }
         if s.op == VecClear { return true }
         y := self.operand(ready, s.y)
         if s.op == VecPush { return y == elem }
-        if s.op == VecReserve || s.op == VecRemovePrefix { return y == U64 }
+        if s.op == VecReserve || s.op == VecRemovePrefix { return y == Word(p.Narrow) }
         if Owns(p.Layouts, elem) { return false }
         if s.op == VecExtend { return sequence(p.Layouts, y) && p.Layouts.get(y - Aggregate).Fields.as_view()[0usize] == elem }
-        return s.op == VecResize && y == U64 && self.operand(ready, s.z) == elem
+        return s.op == VecResize && y == Word(p.Narrow) && self.operand(ready, s.z) == elem
     }
 
     // Trace direct projections, including an index through a subslice.
@@ -249,7 +249,7 @@ impl Function {
         if op == Length || op == PrintBytes {
             seq := self.operand(ready, s.x)
             if !sequence(p.Layouts, seq) { return false }
-            if op == Length { return s.ty == U64 }
+            if op == Length { return s.ty == Word(p.Narrow) }
             return s.ty == Void && s.y <= 1usize && s.z == 0usize && p.Layouts.get(seq - Aggregate).Fields.as_view()[0usize] == Byte
         }
         if op == Slice || op == IndexPtr {
@@ -263,10 +263,10 @@ impl Function {
                 base_step := self.code.as_view()[s.x]
                 if s.z != 0usize && (s.z != PreludeIndex || base_step.op != VecView ||
                     base_step.at != s.at || base_step.origin != s.origin) { return false }
-                return s.ty == elem && self.operand(ready, s.y) == U64
+                return s.ty == elem && self.operand(ready, s.y) == Word(p.Narrow)
             }
             if !sequence(p.Layouts, s.ty) || p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize] != elem { return false }
-            return (s.y == 0usize || self.operand(ready, s.y) == U64) && (s.z == 0usize || self.operand(ready, s.z) == U64)
+            return (s.y == 0usize || self.operand(ready, s.y) == Word(p.Narrow)) && (s.z == 0usize || self.operand(ready, s.z) == Word(p.Narrow))
         }
         if op == SlotAddr || op == Move || op == Drop || op == Load {
             if s.x >= self.Slots.len() { return false }
@@ -332,7 +332,7 @@ impl Function {
         // vector IR keeps the pointee as its only type parameter.
         if op == FieldPtr && p.Layouts.get(base - Aggregate).Kind == Vector {
             if s.y == 0usize { return raw_element(p.Layouts, s.ty) == p.Layouts.get(base - Aggregate).Fields.as_view()[0usize] }
-            return s.y < 3usize && s.ty == U64
+            return s.y < 3usize && s.ty == Word(p.Narrow)
         }
         with layout := p.Layouts.get(base - Aggregate) {
             if op == Tag { return layout.Kind == Tagged && s.ty == U32 }

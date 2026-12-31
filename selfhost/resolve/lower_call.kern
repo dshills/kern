@@ -166,7 +166,7 @@ impl Typing {
             if array.tag == SLICE {
                 mark := fn.Slots.len()
                 descriptor := self.lower_place(f, seq, ctx, fn, errors)
-                length := fn.emit(ir.Op(ir.Length, ir.U64, descriptor, 0usize, 0usize, at))
+                length := fn.emit(ir.Op(ir.Length, ir.Word(self.narrow), descriptor, 0usize, 0usize, at))
                 fn.cleanup(ctx.layouts, mark, at)
                 return length
             }
@@ -176,7 +176,7 @@ impl Typing {
                 mark := fn.Slots.len()
                 addr := self.lower_place(f, seq, ctx, fn, errors)
                 fn.cleanup(ctx.layouts, mark, at)
-                return fn.literal(ir.U64, u64(array.key), false, at)
+                return fn.literal(ir.Word(self.narrow), u64(array.key), false, at)
             }
         }
         name := a
@@ -226,12 +226,16 @@ impl Typing {
                 concrete := self.substitute(self.shape(args).a, ctx.bindings)
                 queried := self.lower_type(f, n, concrete, ctx, errors)
                 if str.equal(f.ast.spelling(name), "needs_drop") {
+                    // Folding removes the only IR reference to the queried type.
+                    if self.narrow && ctx.active != 0usize {
+                        ctx.folded_layouts.push(ir.WasmLayoutUse { FunctionID: ctx.active - 1usize, Ty: queried, At: at })
+                    }
                     if ir.Owns(ctx.layouts, queried) { return fn.literal(ir.Bool, 1u64, false, at) }
                     return fn.literal(ir.Bool, 0u64, false, at)
                 }
                 op := ir.SizeOf
                 if str.equal(f.ast.spelling(name), "align_of") { op = ir.AlignOf }
-                return fn.emit(ir.Op(op, ir.U64, queried, 0usize, 0usize, at))
+                return fn.emit(ir.Op(op, ir.Word(self.narrow), queried, 0usize, 0usize, at))
             }
             wide := 0usize
             with text := f.ast.spelling(name) {

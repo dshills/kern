@@ -6,6 +6,15 @@ import "std/str"
 struct WasmExport nocopy { Name: str.String; Params: Vec[u8]; Results: Vec[u8] }
 struct WasmSignature { params: Span; results: Span }
 
+// Select all three from the requested target. A linker emitting the wrong
+// memory width must fail validation even if the exports use only scalars.
+struct WasmABI { version: u8; address: u8; memory_flags: u8 }
+
+func wasm_abi(narrow: bool) -> WasmABI {
+    if narrow { return WasmABI { version: 2u8, address: 127u8, memory_flags: 0u8 } }
+    return WasmABI { version: 1u8, address: 126u8, memory_flags: 4u8 }
+}
+
 // Each reader is confined to a single section. Lengths, names and signatures
 // refer to offsets in the original module, avoiding copies of function bodies.
 struct WasmReader { pos: usize; end: usize; failed: bool }
@@ -18,8 +27,7 @@ impl WasmReader {
         return b
     }
 
-    // Section lengths and indices are u32 even on Memory64. Only page
-    // counts use u64, bounded to 2^48 pages of 64 KiB each.
+    // Section lengths and indices are u32 even on Memory64.
     func leb(edit self, data: view[]u8, wide: bool) -> u64 {
         n := 0u64
         shift := 0u32
@@ -27,10 +35,7 @@ impl WasmReader {
             b := self.octet(data)
             if (!wide && shift == 28u32 && b > 15u8) || (shift == 63u32 && b > 1u8) { break }
             n = n | (u64(b & 127u8) << shift)
-            if b < 128u8 {
-                if wide && n > (1u64 << 48u32) { break }
-                return n
-            }
+            if b < 128u8 { return n }
             shift = shift + 7u32
         }
         self.failed = true
@@ -38,6 +43,13 @@ impl WasmReader {
     }
 
     func index(edit self, data: view[]u8) -> usize { return usize(self.leb(data, false)) }
+
+    func pages(edit self, data: view[]u8, narrow: bool) -> u64 {
+        n := self.leb(data, !narrow)
+        // Each page holds 64 KiB, leaving 16 or 48 bits for page indices.
+        if (narrow && n > 65536u64) || n > (1u64 << 48u32) { self.failed = true }
+        return n
+    }
 
     func vector(edit self, data: view[]u8) -> Span {
         size := self.index(data)
@@ -69,8 +81,10 @@ func wasm_rank(id: u8) -> u8 {
     return id
 }
 
-func wasm_inspect(data: view[]u8, exports: view[Vec[WasmExport]], top: u64, marker_at: usize) -> bool {
+func wasm_inspect(data: view[]u8, exports: view[Vec[WasmExport]], top: u64, marker_at: usize, narrow: bool) -> bool {
     if !str.starts_with(data, "\x00asm\x01\x00\x00\x00") || exports.len() == 0usize { return false }
+    abi := wasm_abi(narrow)
+    trap_params := [127u8, 126u8, 126u8, abi.address]
     types := Vec[WasmSignature].new()
     funcs := Vec[usize].new()
     seen := Vec[bool].new()
@@ -95,7 +109,7 @@ func wasm_inspect(data: view[]u8, exports: view[Vec[WasmExport]], top: u64, mark
                 // The new section must begin at the original end of the file.
                 // An earlier marker and a truncated section must not absorb it.
                 if marker_at != 0usize && start != marker_at { return false }
-                if marker || s.end - s.pos != 1usize || data[s.pos] != 1u8 { return false }
+                if marker || s.end - s.pos != 1usize || data[s.pos] != abi.version { return false }
                 marker = true
             }
             continue
@@ -123,7 +137,7 @@ func wasm_inspect(data: view[]u8, exports: view[Vec[WasmExport]], top: u64, mark
                 idx := s.index(data)
                 if s.failed || kind != 0u8 || idx >= types.len() ||
                     !str.equal(data[ns.Start:ns.End], "env") || !str.equal(data[name.Start:name.End], "kern_trap") ||
-                    !types.get(idx).matches(data, "\x7f\x7e\x7e\x7e", "") { return false }
+                    !types.get(idx).matches(data, trap_params[0usize:4usize], "") { return false }
                 funcs.push(idx)
             }
         } else if id == 3u8 {
@@ -134,11 +148,11 @@ func wasm_inspect(data: view[]u8, exports: view[Vec[WasmExport]], top: u64, mark
             }
         } else if id == 5u8 {
             flags := s.octet(data)
-            if n != 1usize || (flags != 4u8 && flags != 5u8) { return false }
-            minimum := s.leb(data, true)
+            if n != 1usize || (flags & 254u8) != abi.memory_flags { return false }
+            minimum := s.pages(data, narrow)
             pages := top / 65536u64
             if top % 65536u64 != 0u64 { pages = pages + 1u64 }
-            if minimum < pages || (flags == 5u8 && s.leb(data, true) < minimum) { return false }
+            if minimum < pages || ((flags & 1u8) != 0u8 && s.pages(data, narrow) < minimum) { return false }
             memory = true
         } else if id == 7u8 {
             if n != exports.len() + 1usize { return false }
@@ -183,10 +197,11 @@ func wasm_inspect(data: view[]u8, exports: view[Vec[WasmExport]], top: u64, mark
     return marker && memory && memory_export && funcs.len() == imported + bodies
 }
 
-func WasmFinalize(data: edit[Vec[u8]], exports: view[Vec[WasmExport]], top: u64) -> bool {
+func WasmFinalize(data: edit[Vec[u8]], exports: view[Vec[WasmExport]], top: u64, narrow: bool) -> bool {
     size := data.len()
-    data.extend("\x00\x0a\x08kern.abi\x01")
-    if wasm_inspect(data.as_view(), exports, top, size) { return true }
+    data.extend("\x00\x0a\x08kern.abi")
+    data.push(wasm_abi(narrow).version)
+    if wasm_inspect(data.as_view(), exports, top, size, narrow) { return true }
     data.resize(size, 0u8)
     return false
 }

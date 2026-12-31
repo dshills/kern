@@ -6,7 +6,7 @@ import "std/str"
 
 struct HostedCode {
     Freestanding: bool; StackCheck: bool
-    Wasm: bool
+    Wasm: bool; Narrow: bool
     StackBytes: u64
     ExtendC: bool
     Arm64: bool

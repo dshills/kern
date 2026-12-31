@@ -10,6 +10,29 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Wasm32 object sizes
+
+The [width regressions](../../tests/selfhost_wasm_library_test.go) cover
+two distinct limits. A generic record containing 2³⁰ elements of type
+`u32` takes 4 GiB. A reachable use of that layout must fail with
+`WASM_ABI`, even when the compiler folds a query such as `needs_drop`.
+An unused helper containing the same query must leave the library buildable.
+
+A 4,294,967,295-byte array has a representable length but cannot fit on
+the Wasm32 stack. On Linux, Clang 18 at `-O2` removed the local array
+before checking the frame size. The exported function wrote 42 to one
+index, then read another. The generated code returned zero even when
+the indices matched. Debug compilation rejected the same frame.
+The self-hosted emitter now rejects stack slots larger than 2,147,483,647
+bytes before invoking LLVM. The test checks for `WASM_TOOLCHAIN` in both
+modes and verifies that a failed build preserves the previous module.
+
+The Nightline example exposed a separate failure. LLVM expanded a large
+zero-initialized record element by element and crashed on Linux. Kern
+now clears the destination in memory for large whole-record stores.
+The [emission tests](../../selfhost/ir/llvm_wasm_test.kern) also check
+that the zero value stays available when another instruction needs it.
+
 ## Ownership reports
 
 The [ownership tests](../../tests/selfhost_explain_test.go) compare all

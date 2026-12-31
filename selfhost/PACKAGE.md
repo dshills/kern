@@ -190,13 +190,14 @@ For interpreted tests, try `bin/kern test --engine=interp examples/testing/app.k
 Use `--det-seed=N` to replay a thread schedule and `--clock-ns=N` to start
 each trial with a virtual clock.
 
-For a Memory64 library, define an `extern "C"` function in the entry module
-and omit `main`. Run `bin/kern check --target=wasm64 lib.kern` to check the
+For a WebAssembly library, define an `extern "C"` function in the entry module
+and omit `main`. Run `bin/kern check --target=wasm32 lib.kern` to check the
 exports and their dependencies without external tools. Run
-`bin/kern build --target=wasm64 -o lib.wasm lib.kern` with Wasm64-capable
+`bin/kern build --target=wasm32 -o lib.wasm lib.kern` with Wasm-capable
 Clang and `wasm-ld` on PATH. The kit includes the arithmetic helpers.
-A Memory64 host supplies `env.kern_trap` and calls the exports. Use the
-Go driver for Wasm32.
+The host supplies `env.kern_trap` and calls the exports. Wasm32 uses
+four-byte pointers and ABI version 2. For a Memory64 host, select
+`--target=wasm64` for eight-byte pointers and ABI version 1.
 
 This kit is a development snapshot and does not replace the official
 distribution.

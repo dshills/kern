@@ -1,0 +1,64 @@
+module resolve
+import "std/str"
+
+// Compare both widths using the same source and compiler process. Width
+// affects representability, while usize stays distinct from u32 and u64.
+func width_diagnostics(decl: view[]u8, narrow: bool) -> Diagnostics {
+    g := new_graph()
+    if narrow {
+        g.codegen_target = canonical_target("wasm32")
+    } else { g.codegen_target = canonical_target("wasm64") }
+    src := str.String.from("module app\n")
+    src.push_str(decl)
+    src.push(10u8)
+    g.files.push(dev_unit(src.as_view()))
+    text := str.String.new()
+    return fixture_types(g, text)
+}
+
+func narrow_error(decl: view[]u8, code: view[]u8) {
+    wide := width_diagnostics(decl, false)
+    expect(wide.len() == 0usize)
+    small := width_diagnostics(decl, true)
+    expect(small.len() == 1usize)
+    expect(small.items.get(0usize).code.equals(code))
+}
+
+func test_wasm_word_limits() {
+    good := width_diagnostics("const max: usize = 4294967295usize\nconst lo: isize = -2147483648\nconst hi: isize = 2147483647isize\nconst fixed: u64 = 18446744073709551615u64\nconst signed: i64 = -9223372036854775808i64\nstruct A { a: [4294967295]u8 }", true)
+    expect(good.len() == 0usize)
+    narrow_error("const c: usize = 4294967296", "TYPE_MISMATCH")
+    narrow_error("const a: [1]usize = [4294967296usize]", "TYPE_MISMATCH")
+    narrow_error("const c: isize = 2147483648isize", "TYPE_MISMATCH")
+    narrow_error("const c: isize = -2147483649isize", "TYPE_MISMATCH")
+    narrow_error("func f[T: Copy](x: T) -> usize { return 4294967296usize }", "TYPE_MISMATCH")
+    narrow_error("func f(x: view[]u8) -> u8 { return x[4294967296] }", "TYPE_MISMATCH")
+    narrow_error("thread_local c: usize = 4294967296usize", "TLS_INVALID_DECL")
+    narrow_error("struct A { a: [4294967296]() }", "WASM_ABI")
+    expect(reason_bytes(USIZE, true) == 4usize)
+    expect(reason_bytes(ISIZE, true) == 4usize)
+    expect(reason_bytes(USIZE, false) == 8usize)
+    expect(reason_bytes(I64, true) == 8usize)
+}
+
+func test_wasm_literal_fixes() {
+    for narrow in [false, true] {
+        errors := width_diagnostics("func f() -> usize { return 4294967296u64 }", narrow)
+        expect(errors.len() == 1usize)
+        with d := errors.items.get(0usize) {
+            expect(d.code.equals("TYPE_MISMATCH"))
+            match d.fix {
+                Some(fix) => expect(!narrow && fix.text.equals("4294967296usize"))
+                None => expect(narrow)
+            }
+        }
+        fits := width_diagnostics("func f() -> usize { return 123u32 }", narrow)
+        expect(fits.len() == 1usize)
+        with d := fits.items.get(0usize) {
+            match d.fix {
+                Some(fix) => expect(fix.text.equals("123usize"))
+                None => expect(false)
+            }
+        }
+    }
+}

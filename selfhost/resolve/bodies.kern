@@ -69,7 +69,8 @@ impl Typing {
         if kind == syntax.N_INT {
             suffix := primitive(f.ast.suffix(init))
             if ty == F32 || ty == F64 { return suffix == 0usize || suffix == ty }
-            return integer(ty) && (suffix == 0usize || suffix == ty) && fits_integer(ty, f.ast.number(init), f.ast.flagged(init, syntax.F_VIEW))
+            return integer(ty) && (suffix == 0usize || suffix == ty) &&
+                fits_integer(target_integer(ty, self.narrow), f.ast.number(init), f.ast.flagged(init, syntax.F_VIEW))
         }
         a := f.ast.child(init, 0usize)
         if kind == syntax.N_CALL {

@@ -1,9 +1,21 @@
-// Section 4.1 layout on the supported 64-bit targets. Compute each
+// Section 4.1 layout for native and Wasm targets. Compute each
 // aggregate once, after its inline children. Pointers break recursion.
 module ir
 
 const MaxSize: usize = 1099511627776usize
 struct Representation { Size: usize; Alignment: usize }
+
+// Lower machine words before measuring aggregates. Fixed-width i64/u64
+// retain eight-byte size and alignment even on a four-byte pointer target.
+func Word(narrow: bool) -> usize {
+    if narrow { return U32 }
+    return U64
+}
+
+func SignedWord(narrow: bool) -> usize {
+    if narrow { return S32 }
+    return S64
+}
 
 func scalar(size: usize) -> Representation {
     return Representation { Size: size, Alignment: size }
@@ -90,9 +102,10 @@ impl Layout {
             if alignment < tag { alignment = tag }
             return Representation { Size: rounded(base + payload, alignment), Alignment: alignment }
         }
-        if self.Kind == Vector { return Representation { Size: 24usize, Alignment: 8usize } }
-        if self.Kind == Sequence || self.Kind == Closure { return Representation { Size: 16usize, Alignment: 8usize } }
-        return scalar(8usize)
+        word := representation(layouts, Word(self.Narrow))
+        if self.Kind == Vector { word.Size = 3usize * word.Size }
+        if self.Kind == Sequence || self.Kind == Closure { word.Size = 2usize * word.Size }
+        return word
     }
 }
 

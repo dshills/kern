@@ -103,6 +103,7 @@ impl Graph {
 // source bytes and import edges, including dependencies imported by tests.
 func check_production(g: view[Graph], filter: view[TestFilter], errors: edit[Diagnostics]) {
     prod := new_graph()
+    prod.codegen_target = str.String.from(g.codegen_target.as_view())
     files := Vec[usize].new()
     modules := Vec[usize].new()
     modules.resize(g.files.len(), 0usize)

@@ -6,13 +6,14 @@ func range_end(o: edit[str.String], bound: usize, i: usize, upper: bool) {
 }
 
 impl Function {
-    func sequence_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], proven: bool) {
+    func sequence_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], proven: bool, narrow: bool) {
         if s.op == Bytes {
             result_name(o, i)
             ref(o, "insertvalue %t", s.ty)
             ref(o, " { ptr @str.", id)
             ref(o, ".", s.x)
-            ref(o, ", i64 0 }, i64 ", self.Strings.get(s.x).len())
+            word_text(o, narrow, ", ", " 0 }")
+            word_ref(o, narrow, ", ", " ", self.Strings.get(s.x).len())
             o.push_str(", 1\n")
             return
         }
@@ -31,7 +32,7 @@ impl Function {
                 ref(o, " = getelementptr %t", base)
                 ref(o, ", ptr %v", s.x)
                 ref(o, ", i32 0, i32 0\n  %len", i)
-                ref(o, " = add i64 0, ", layout.Count)
+                word_ref(o, narrow, " = add ", " 0, ", layout.Count)
             } else {
                 ref(o, "  %data", i)
                 ref(o, " = extractvalue %t", base)
@@ -45,7 +46,7 @@ impl Function {
                 o.push_str("\n  call void @")
                 if s.y == 1usize { o.push_str("e") }
                 ref(o, "print_str(ptr %data", i)
-                ref(o, ", i64 %len", i)
+                word_ref(o, narrow, ", ", " %len", i)
                 o.push_str(")\n")
                 return
             }
@@ -55,10 +56,10 @@ impl Function {
                 // Match the language's checked last-byte addition.
                 // Overflow takes precedence over a bounds trap.
                 ref(o, "\n  %last", i)
-                ref(o, " = add i64 %v", s.y)
+                word_ref(o, narrow, " = add ", " %v", s.y)
                 ref(o, ", ", width(word) / 8usize - 1usize)
                 ref(o, "\n  %bad1.", i)
-                ref(o, " = icmp ult i64 %last", i)
+                word_ref(o, narrow, " = icmp ult ", " %last", i)
                 ref(o, ", %v", s.y)
                 guard(o, source_file(self.File, s), i, s, 1usize)
             }
@@ -67,21 +68,21 @@ impl Function {
             } else {
                 if s.op >= LoadLE && s.op <= StoreBE {
                     ref(o, "  %inside", i)
-                    ref(o, " = icmp ult i64 %last", i)
+                    word_ref(o, narrow, " = icmp ult ", " %last", i)
                     ref(o, ", %len", i)
                 } else if s.op == IndexPtr {
                     ref(o, "\n  %inside", i)
-                    ref(o, " = icmp ult i64 %v", s.y)
+                    word_ref(o, narrow, " = icmp ult ", " %v", s.y)
                     ref(o, ", %len", i)
                 } else {
                     // Unsigned lo <= hi <= len permits the empty suffix.
                     ref(o, "\n  %ordered", i)
-                    o.push_str(" = icmp ule i64 ")
+                    word_text(o, narrow, " = icmp ule ", " ")
                     range_end(o, s.y, i, false)
                     o.push_str(", ")
                     range_end(o, s.z, i, true)
                     ref(o, "\n  %fits", i)
-                    o.push_str(" = icmp ule i64 ")
+                    word_text(o, narrow, " = icmp ule ", " ")
                     range_end(o, s.z, i, true)
                     ref(o, ", %len", i)
                     ref(o, "\n  %inside", i)
@@ -104,7 +105,7 @@ impl Function {
             o.push_str("getelementptr ")
             type_name(o, layout.Fields.as_view()[0usize], true)
             ref(o, ", ptr %data", i)
-            o.push_str(", i64 ")
+            word_text(o, narrow, ", ", " ")
             range_end(o, s.y, i, false)
             o.push(10u8)
         }
@@ -142,7 +143,7 @@ impl Function {
         }
         if s.op == Slice {
             ref(o, "  %width", i)
-            o.push_str(" = sub i64 ")
+            word_text(o, narrow, " = sub ", " ")
             range_end(o, s.z, i, true)
             o.push_str(", ")
             range_end(o, s.y, i, false)
@@ -153,7 +154,7 @@ impl Function {
             result_name(o, i)
             ref(o, "insertvalue %t", s.ty)
             ref(o, " %head", i)
-            ref(o, ", i64 %width", i)
+            word_ref(o, narrow, ", ", " %width", i)
             o.push_str(", 1\n")
         }
     }

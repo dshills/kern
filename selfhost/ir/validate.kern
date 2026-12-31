@@ -192,7 +192,7 @@ impl Function {
             return x >= S32 && x < Float && s.ty >= S32 && s.ty < Float && Conversion(x, s.ty, op == Truncate) == op
         }
         if op >= LoadLE && op <= StoreBE {
-            if !sequence(program.Layouts, x) || program.Layouts.get(x - Aggregate).Fields.as_view()[0usize] != Byte || self.operand(ready, s.y) != U64 { return false }
+            if !sequence(program.Layouts, x) || program.Layouts.get(x - Aggregate).Fields.as_view()[0usize] != Byte || self.operand(ready, s.y) != Word(program.Narrow) { return false }
             if op < StoreLE { return s.ty >= S32 && s.ty < Float }
             v := self.operand(ready, s.z)
             return s.ty == Void && v >= S32 && v < Float
@@ -367,7 +367,7 @@ impl Program {
     func validate_module(view self, executable: bool) -> bool {
         offsets := Vec[usize].new()
         for j in 0usize..self.Layouts.len() {
-            if !self.Layouts.get(j).valid(Aggregate + j, self) { return false }
+            if self.Layouts.get(j).Narrow != self.Narrow || !self.Layouts.get(j).valid(Aggregate + j, self) { return false }
             computed := self.Layouts.get(j).compute(self.Layouts, offsets)
             with l := self.Layouts.get(j) {
                 if l.Destructor != 0usize && (l.Destructor > self.Funcs.len() || self.Funcs.get(l.Destructor - 1usize).Omitted) { return false }

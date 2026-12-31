@@ -241,7 +241,8 @@ func reason_slice(f: view[Unit], n: usize, x: view[]u8, high_failed: bool, high_
     reason_write("slice_high_bound", hint.as_view(), o)
 }
 
-func reason_bytes(t: usize) -> usize {
+func reason_bytes(ty: usize, narrow: bool) -> usize {
+    t := target_integer(ty, narrow)
     if t == I8 || t == U8 { return 1usize }
     if t == I16 || t == U16 { return 2usize }
     if t == I32 || t == U32 { return 4usize }
@@ -264,11 +265,11 @@ func reason_type_range(f: view[Unit], c: view[Typing], place: usize, idx: usize,
     if f.ast.kind(idx) != syntax.N_CONV || f.ast.flagged(idx, syntax.F_VIEW) { return false }
     t := c.fact(f.ast.child(idx, 0usize))
     u := c.fact(idx)
-    if t < U8 || t > USIZE || u < U8 || u > USIZE || reason_bytes(t) >= reason_bytes(u) { return false }
+    if t < U8 || t > USIZE || u < U8 || u > USIZE || reason_bytes(t, c.narrow) >= reason_bytes(u, c.narrow) { return false }
     if u != primitive(f.ast.spelling(idx)) { return false }
     arr := c.value(c.fact(place))
     a := c.shape(arr)
-    limit := 1u64 << u32(8usize * reason_bytes(t))
+    limit := 1u64 << u32(8usize * reason_bytes(t, c.narrow))
     if a.tag != ARRAY || u64(a.key) < limit || reason_param(c, arr) { return false }
     hint.push_str("the range of `"); primitive_text(t, hint)
     hint.push_str("` is not a bound the rules use: mask the index, `"); hint.push_str(e)
@@ -329,8 +330,8 @@ func bounds_reason(f: view[Unit], c: view[Typing], at: ir.Span, high_failed: boo
             if load || store {
                 place = reason_argument(f, args, 0usize)
                 idx = reason_argument(f, args, 1usize)
-                if load { width = reason_bytes(c.fact(n)) } else if f.ast.child_count(args) >= 3usize {
-                    width = reason_bytes(c.fact(f.ast.child(f.ast.child(args, 2usize), 0usize)))
+                if load { width = reason_bytes(c.fact(n), c.narrow) } else if f.ast.child_count(args) >= 3usize {
+                    width = reason_bytes(c.fact(f.ast.child(f.ast.child(args, 2usize), 0usize)), c.narrow)
                 }
             }
         }

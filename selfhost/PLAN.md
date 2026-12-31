@@ -1461,20 +1461,27 @@ host Clang toolchain and system headers. The scripts use Bash, `shasum`,
 tar and gzip. Reproducibility here means two builds on the same host
 with the same sources and toolchain.
 
-## Wasm64 libraries
+## WebAssembly libraries
 
-The self-hosted driver accepts `--target=wasm64` and
-`wasm64-unknown-unknown` for library checks, assembly and builds. It selects
+The self-hosted driver accepts `--target=wasm32` and `--target=wasm64`,
+including their full `-unknown-unknown` triples, for library checks,
+assembly and builds. It selects
 the entry module's C definitions before inlining. The reachability graph
 includes indirect calls and destructors. Only live code can introduce an
 unavailable operation or a conflicting external symbol. The compiler
 checks the linked module's imports, exports, signatures and memory before
-adding the version 1 ABI marker. The kit ships the C arithmetic helpers.
+adding the ABI marker (2 for Wasm32, 1 for Wasm64). The kit ships the C arithmetic helpers.
 
 To exercise a rebuilt compiler, run `tests/wasm64/build.sh "$PWD/dist/bootstrap/kern-self" /tmp/kern-wasm64`
 and then `tests/wasm64/verify.sh /tmp/kern-wasm64` from the repository root.
 The second step needs Memory64 support in Node, Chrome and Python Wasmtime.
-The 32-bit layout and version 2 ABI still require the Go CLI.
+The [Wasm library tests](../tests/selfhost_wasm_library_test.go) exercise
+both targets and check target-dependent layout, literal limits, oversized
+generic instantiations and stack guards. Wasm32 uses four-byte pointers,
+`usize` and `isize`. Fixed-width 64-bit fields retain eight-byte alignment.
+A Wasm32 library rejects live objects of 4 GiB or more. Before emitting
+LLVM, the compiler rejects individual stack slots of 2 GiB or more.
+Clang checks the final frame size after optimization and register spills.
 
 ## Running without Clang
 
@@ -1913,7 +1920,7 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · hosted exit tests passing | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. See [limits of type checking](#limits-of-type-checking). | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `lsp`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run`, `debug`, `profile`, `bench` and `test` work in Kern with structured diagnostics and native test reports. The driver also checks and builds ARM64 and x86-64 freestanding images. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `lsp`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run`, `debug`, `profile`, `bench` and `test` work in Kern with structured diagnostics and native test reports. The driver also checks and builds ARM64 and x86-64 freestanding images and Wasm32 and Wasm64 libraries. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 

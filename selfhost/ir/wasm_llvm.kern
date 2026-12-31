@@ -6,8 +6,9 @@ impl HostedCode {
     // subtraction catches both frames below the guard and SP underflow.
     // Static allocas precede this check, all frame accesses follow it.
     func wasm_stack(view self, o: edit[str.String], file: usize, at: Span, glue: bool) {
-        o.push_str("  %wasm.sp = call ptr @llvm.stacksave.p0()\n  %wasm.addr = ptrtoint ptr %wasm.sp to i64\n")
-        o.push_str("  %wasm.offset = sub i64 %wasm.addr, 16\n  %wasm.exhausted = icmp ugt i64 %wasm.offset, ")
+        word_text(o, self.Narrow, "  %wasm.sp = call ptr @llvm.stacksave.p0()\n  %wasm.addr = ptrtoint ptr %wasm.sp to ", "\n")
+        word_text(o, self.Narrow, "  %wasm.offset = sub ", " %wasm.addr, 16\n")
+        word_text(o, self.Narrow, "  %wasm.exhausted = icmp ugt ", " %wasm.offset, ")
         o.push_u64(self.StackBytes)
         o.push_str("\n  br i1 %wasm.exhausted, label %wasm.trap, label %")
         if glue {

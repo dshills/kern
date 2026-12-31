@@ -10,6 +10,7 @@ func release_type(layouts: edit[Vec[Layout]], receiver: usize, cleanup: usize) -
         }
     }
     guard := NewLayout(ReleaseGuard, "ReleaseGuard", 1usize, true)
+    if layouts.len() != 0usize { guard.Narrow = layouts.get(0usize).Narrow }
     guard.Fields.push(receiver)
     guard.Destructor = cleanup + 1usize
     guard.ABI = guard.measure(layouts)

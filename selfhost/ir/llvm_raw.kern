@@ -30,11 +30,11 @@ impl Function {
         o.push_str(", 0\n")
     }
 
-    func raw_op(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]]) {
+    func raw_op(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], narrow: bool) {
         op := s.op
         if op == SizeOf || op == AlignOf {
             result_name(o, i)
-            o.push_str("add i64 0, ")
+            word_text(o, narrow, "add ", " 0, ")
             abi := representation(layouts, s.x)
             if op == AlignOf { num(o, abi.Alignment) } else { num(o, abi.Size) }
             o.push(10u8)
@@ -48,7 +48,7 @@ impl Function {
         }
         if op == PtrFromAddr {
             ref(o, "  %ptr", i)
-            ref(o, " = inttoptr i64 %v", s.x)
+            word_ref(o, narrow, " = inttoptr ", " %v", s.x)
             o.push_str(" to ptr\n")
             wrap_pointer(o, i, s.ty)
             return
@@ -64,14 +64,14 @@ impl Function {
         if op == PtrAddr {
             result_name(o, i)
             ref(o, "ptrtoint ptr %raw", i)
-            o.push_str(" to i64\n")
+            word_text(o, narrow, " to ", "\n")
         } else if op == PtrOffset {
             ref(o, "  %stride", i)
-            ref(o, " = mul i64 %v", s.y)
+            word_ref(o, narrow, " = mul ", " %v", s.y)
             ref(o, ", ", representation(layouts, elem).Size)
             ref(o, "\n  %ptr", i)
             ref(o, " = getelementptr i8, ptr %raw", i)
-            ref(o, ", i64 %stride", i)
+            word_ref(o, narrow, ", ", " %stride", i)
             o.push(10u8)
             wrap_pointer(o, i, s.ty)
         } else if op == PtrLoad || op == PtrLoadVolatile || op == PtrTake {
@@ -96,14 +96,14 @@ impl Function {
                 o.push_str(", 1\n")
             }
             ref(o, "  %bytes", i)
-            o.push_str(" = mul i64 ")
+            word_text(o, narrow, " = mul ", " ")
             if op == PtrStoreSeq { ref(o, "%count", i) } else { ref(o, "%v", s.z) }
             o.push_str(", ")
             num(o, representation(layouts, elem).Size)
             if op == PtrStoreSeq { o.push_str("\n  call void @llvm.memcpy") } else { o.push_str("\n  call void @llvm.memmove") }
-            ref(o, ".p0.p0.i64(ptr %raw", i)
+            word_ref(o, narrow, ".p0.p0.", "(ptr %raw", i)
             ref(o, ", ptr %from", i)
-            ref(o, ", i64 %bytes", i)
+            word_ref(o, narrow, ", ", " %bytes", i)
             o.push_str(", i1 false)\n")
         } else if op == PtrSpan {
             ref(o, "  %span", i)
@@ -113,7 +113,7 @@ impl Function {
             result_name(o, i)
             ref(o, "insertvalue %t", s.ty)
             ref(o, " %span", i)
-            ref(o, ", i64 %v", s.y)
+            word_ref(o, narrow, ", ", " %v", s.y)
             o.push_str(", 1\n")
         } else if op == PtrInit {
             self.extract_pointer(o, "  %initfn", i, s.y)

@@ -122,7 +122,7 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
         return problem(cfg, "", "CLI_INVALID_FLAGS", "build needs -o FILE or a manifest output", 2i32)
     }
     if cfg.target.len() == 0usize { cfg.target = replace(defaults.target, str.String.new()) }
-    wasm := wasm64(cfg.target.as_view())
+    wasm := wasm_target(cfg.target.as_view())
     if cfg.build && !wasm && (cfg.output.equals(cfg.llvm.as_view()) || cfg.output.equals(m.as_view()) || cfg.llvm.equals(m.as_view())) {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "output paths must be distinct from each other and kern.mod", 2i32)
     }
@@ -139,7 +139,7 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
             return wasm_output_error(cfg, "output aliases input", m.as_view())
         }
     } else if cfg.image.wasm || str.starts_with(cfg.target.as_view(), "wasm") {
-        return problem(cfg, "", "CLI_INVALID_FLAGS", "Wasm requires --target=wasm64", 2i32)
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "Wasm requires --target=wasm32 or --target=wasm64", 2i32)
     } else if !configure_image(cfg, defaults.image) {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "invalid freestanding target, board inputs or build options", 2i32)
     }
@@ -185,7 +185,7 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     g := new_graph()
     for name in cfg.reach_roots.as_view() { g.reach_roots.push(str.String.from(name.as_view())) }
     if emit == EMIT_IR && cfg.machine { emit = EMIT_IR_JSON }
-    wasm := wasm64(cfg.target.as_view())
+    wasm := wasm_target(cfg.target.as_view())
     if cfg.codegen() || wasm { g.codegen_target = str.String.from(cfg.target.as_view()) }
     // Ownership queries describe the original declarations before inlining.
     g.release = release && emit != EXPLAIN_OWNERSHIP
@@ -304,7 +304,7 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     if emit == INTERPRET { return run_interpreted(cfg, executable, ir.NoCoverage()) }
     if inspection(emit) { return report_analysis(cfg, report.as_view()) }
     if wasm && (cfg.build || emit == EMIT_ASM) {
-        exports := executable.wasm_exports()
+        exports := executable.wasm_exports(executable.Narrow)
         return wasm_link(cfg, report.as_view(), exports, release)
     }
     if emit == EMIT_ASM { return assembly(cfg, report.as_view(), release) }

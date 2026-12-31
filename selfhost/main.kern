@@ -37,7 +37,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("  debug    Build with DWARF and inspect ownership in LLDB\n")
         message.push_str("  profile  Run with per-function call and block counts on stderr\n")
         message.push_str("  bench    Time a command and compare matching output\n")
-        message.push_str("  build    Build a hosted executable, freestanding image or Wasm64 library\n")
+        message.push_str("  build    Build a hosted executable, freestanding image or Wasm library\n")
         message.push_str("  format   Preview or write formatted source\n\n")
         message.push_str("Inspect   explain-ownership, show-layout, show-effects, show-reach,\n")
         message.push_str("          show-allocations, show-copies, show-bounds-checks, gate\n")
@@ -98,7 +98,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         if str.equal(cmd, "profile") { message.push_str("Write user function calls and native IR block visits as JSON on stderr. Inlining changes attribution.\n") }
         if build {
             message.push_str("Use --cache=DIR to reuse hosted LLVM and runtime objects across builds.\n")
-            message.push_str("Use --target=wasm64 for a Memory64 library with extern \"C\" exports and no main. Requires Clang and wasm-ld.\n")
+            message.push_str("Use --target=wasm32 or --target=wasm64 for a library with extern \"C\" exports and no main. Requires Clang and wasm-ld.\n")
             message.push_str("For bare metal use --env=freestanding with aarch64-unknown-none-elf (default) or x86_64-unknown-none-elf.\n")
             message.push_str("Override --board=FILE --startup=FILE --linker-script=FILE --heap-bytes=N. Without ld.lld the output is an archive.\n")
         }

@@ -48,9 +48,12 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types")
         return
     }
+    program.Narrow = c.narrow
     production := emit == CHECK_ONLY && costs == ProgramCosts
-    wasm := wasm64(g.codegen_target.as_view()) && (production || emit == EMIT_LLVM || emit == EMIT_ASM)
+    wasm := wasm_target(g.codegen_target.as_view()) && (production || emit == EMIT_LLVM || emit == EMIT_ASM)
     ctx := lowering(g, c)
+    // Textual IR exposes the original C names, even without a library entry.
+    if emit == EMIT_IR || emit == EMIT_IR_JSON { ctx.wasm = false }
     if emit == EXPLAIN_OWNERSHIP { ctx.report.select(g.files.get(g.ownership.file), g.ownership, idx, c) }
     ctx.source_effects = inspection(emit) || emit == CHECK_POLICY
     if ctx.source_effects { c.qualify_names(g, idx) }
@@ -141,7 +144,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     program.Layouts = replace(ctx.layouts, Vec[ir.Layout].new())
     // A library has no process entry. Retain its concrete definitions
     // across release inlining and omit the executable startup wrapper.
-    library := wasm || (missing && (emit == EMIT_ASM || emit == EMIT_IR_JSON))
+    library := wasm || (missing && (emit == EMIT_ASM || emit == EMIT_IR_JSON || (wasm_target(g.codegen_target.as_view()) && emit == EMIT_IR)))
     if wasm {
         program.Entry = program.Funcs.len()
         for id in 0usize..program.Funcs.len() {
@@ -285,6 +288,16 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         }
     }
     if wasm {
+        if c.narrow {
+            size := program.wasm_oversized_slot(live_wasm.as_view())
+            if size != 0usize {
+                msg := str.String.from("LLVM emission for wasm32-unknown-unknown: stack frame size of at least ")
+                msg.push_u64(u64(size))
+                msg.push_str(" bytes exceeds the 2147483647 byte limit for a local object")
+                errors.add("", 0usize, 0usize, "WASM_TOOLCHAIN", msg.as_view())
+                return
+            }
+        }
         // Keep indices stable for calls, closures and drop glue.
         for id in 0usize..program.Funcs.len() {
             with fn := program.Funcs.at(id) {
@@ -296,7 +309,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
             }
         }
     }
-    options := ir.HostedCode { Wasm: wasm, Freestanding: g.freestanding, StackCheck: g.stack_check, DebugInfo: g.debugger, Optimized: g.release, StackBytes: g.stack_bytes, ExtendC: !actual.equals("aarch64-unknown-linux-gnu"),
+    options := ir.HostedCode { Wasm: wasm, Narrow: c.narrow, Freestanding: g.freestanding, StackCheck: g.stack_check, DebugInfo: g.debugger, Optimized: g.release, StackBytes: g.stack_bytes, ExtendC: !actual.equals("aarch64-unknown-linux-gnu"),
         Arm64: str.starts_with(actual.as_view(), "aarch64-"), MachO: str.ends_with(actual.as_view(), "-apple-macosx"), Backtrace: g.backtrace, Profile: g.profile, KeepFrames: g.backtrace && !g.release }
     if split {
         program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view())

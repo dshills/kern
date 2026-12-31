@@ -45,11 +45,11 @@ impl Layout {
         ref(o, "%t", ty)
         if self.Packed { o.push_str(" = type <{ ") } else { o.push_str(" = type { ") }
         if self.Kind == Vector {
-            o.push_str("ptr, i64, i64")
+            if self.Narrow { o.push_str("ptr, i32, i32") } else { o.push_str("ptr, i64, i64") }
         } else if self.Kind == Closure {
             o.push_str("ptr, ptr")
         } else if self.Kind == Sequence {
-            o.push_str("ptr, i64")
+            word_text(o, self.Narrow, "ptr, ", "")
         } else if self.Kind == ReleaseGuard || sync_handle(self.Kind) || worker_handle(self.Kind) || self.Kind == Heap || self.Kind == Callback || self.Kind == Raw || self.Kind == System {
             o.push_str("ptr")
         } else if self.Kind == AtomicCell {
@@ -157,9 +157,15 @@ impl Layout {
 
 impl Program {
     func emit_layouts(view self, o: edit[str.String], unaligned: bool, options: HostedCode) {
-        o.push_str("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n")
-        o.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n")
-        o.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n")
+        if options.Narrow {
+            o.push_str("declare void @llvm.memmove.p0.p0.i32(ptr, ptr, i32, i1)\n")
+            o.push_str("declare void @llvm.memcpy.p0.p0.i32(ptr, ptr, i32, i1)\n")
+            o.push_str("declare void @llvm.memset.p0.i32(ptr, i8, i32, i1)\n")
+        } else {
+            o.push_str("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n")
+            o.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n")
+            o.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n")
+        }
         heap := false
         vectors := false
         for i in 0usize..self.Layouts.len() {

@@ -107,7 +107,7 @@ func TestSelfhostBuildTargetErrors(t *testing.T) {
 	}
 	reject(native.HostTriple(), "--target=")
 	reject(native.HostTriple(), "--env=freestanding")
-	for _, target := range []string{"invalid", "wasm32", "wasm64-wasi"} {
+	for _, target := range []string{"invalid", "wasm32-wasi", "wasm64-wasi"} {
 		reject(native.HostTriple(), "--target="+target)
 		reject(target)
 	}

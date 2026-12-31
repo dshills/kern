@@ -3,9 +3,14 @@ import "ir"
 import "syntax"
 import "std/str"
 
-func wasm64(target: view[]u8) -> bool { return str.equal(target, "wasm64-unknown-unknown") }
+func wasm32(target: view[]u8) -> bool { return str.equal(target, "wasm32-unknown-unknown") }
+
+func wasm_target(target: view[]u8) -> bool {
+    return wasm32(target) || str.equal(target, "wasm64-unknown-unknown")
+}
 
 func canonical_target(target: view[]u8) -> str.String {
+    if str.equal(target, "wasm32") { return str.String.from("wasm32-unknown-unknown") }
     if str.equal(target, "wasm64") { return str.String.from("wasm64-unknown-unknown") }
     return str.String.from(target)
 }
@@ -17,7 +22,7 @@ func image_inputs(image: view[ImageOptions]) -> bool {
 
 func configure_wasm(cfg: edit[Driver], defaults: view[Defaults], entries: view[Vec[str.String]]) -> bool {
     if (cfg.image.selected && !cfg.image.wasm) || image_inputs(cfg.image) || image_inputs(defaults.image) ||
-        cfg.run || cfg.test || cfg.emit == EMIT_TESTS || cfg.emit == GATE || cfg.emit == EMIT_IR ||
+        cfg.run || cfg.test || cfg.emit == EMIT_TESTS || cfg.emit == GATE ||
         cfg.companions.len() != 0usize || cfg.backtrace || cfg.hooks || cfg.arguments.len() != 0usize ||
         (cfg.build && cfg.cache.len() != 0usize) { return false }
     if cfg.codegen() {
@@ -112,10 +117,21 @@ func check_wasm_library(g: view[Graph], idx: view[Index], c: view[Typing], ctx: 
     if errors.len() != 0usize { return live }
     for id in roots.as_view() {
         def := ctx.templates.as_view()[ctx.work.as_view()[id].scope]
-        ex := program.Funcs.get(id).wasm_export(program.Layouts)
+        ex := program.Funcs.get(id).wasm_export(program.Layouts, c.narrow)
         wasm_signature(g.files.get(def.file), def.node, ex, errors)
     }
     if errors.len() != 0usize { return live }
+    if c.narrow {
+        oversized := program.wasm_large_objects(live.as_view(), ctx.folded_layouts.as_view())
+        for use in oversized.as_view() {
+            msg := str.String.from("layout of ")
+            msg.push_str(program.Layouts.get(use.Ty - ir.Aggregate).Name.as_view())
+            msg.push_str(" is at least 4294967296 bytes, too large for wasm32-unknown-unknown")
+            file := program.Funcs.get(use.FunctionID).File + 1usize
+            errors.add(g.files.get(file).path.as_view(), use.At.Start, use.At.End, "WASM_ABI", msg.as_view())
+        }
+        if errors.len() != 0usize { return live }
+    }
     declarations := Vec[ir.Span].new()
     for d in idx.decls.as_view() { declarations.push(owner_span(g.files.get(d.at.file), d.at.node)) }
     uses := program.wasm_uses(libraries, declarations.as_view(), live.as_view(), signatures.as_view())
@@ -148,7 +164,8 @@ func check_wasm_library(g: view[Graph], idx: view[Index], c: view[Typing], ctx: 
             msg.push_u64(u64(site.Entries.len() - 1usize))
             msg.push_str(" more")
         }
-        msg.push_str(", unavailable on wasm64-unknown-unknown")
+        msg.push_str(", unavailable on ")
+        msg.push_str(g.codegen_target.as_view())
         errors.add(g.files.get(site.File + 1usize).path.as_view(), site.At.Start, site.At.End, "WASM_UNAVAILABLE", msg.as_view())
     }
     return live

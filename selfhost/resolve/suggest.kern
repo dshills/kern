@@ -4,7 +4,7 @@ import "std/str"
 
 // Preserve the literal's separators and spelling. Integer negation
 // is part of the node's span, but a float's minus is a separate operator.
-func literal_fix(f: view[Unit], expr: usize, want: usize, errors: edit[Diagnostics]) {
+func literal_fix(f: view[Unit], expr: usize, want: usize, narrow: bool, errors: edit[Diagnostics]) {
     n := expr
     if f.ast.kind(n) == syntax.N_UNARY && str.equal(f.ast.spelling(n), "-") {
         n = f.ast.child(n, 0usize)
@@ -17,7 +17,7 @@ func literal_fix(f: view[Unit], expr: usize, want: usize, errors: edit[Diagnosti
     text := str.String.new()
     if k == syntax.N_INT {
         neg := f.ast.flagged(n, syntax.F_VIEW)
-        if !integer(want) || !fits_integer(want, f.ast.number(n), neg) { return }
+        if !integer(want) || !fits_integer(target_integer(want, narrow), f.ast.number(n), neg) { return }
         if neg { text.push(45u8) }
     } else if want != F32 && want != F64 { return }
     end := len(f.ast.spelling(n)) - suffix

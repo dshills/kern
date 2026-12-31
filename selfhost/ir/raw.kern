@@ -60,7 +60,7 @@ impl Function {
             ty := self.operand(ready, self.Args.as_view()[s.y + j])
             if j == 0usize && count > 2usize {
                 if raw_element(p.Layouts, ty) != Byte { return false }
-            } else if ty != U64 { return false }
+            } else if ty != Word(p.Narrow) { return false }
         }
         if s.op == SysFree { return s.ty == Void }
         if !pair_union(p.Layouts, s.ty, true) { return false }
@@ -72,21 +72,21 @@ impl Function {
     func valid_raw(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
         op := s.op
         if op >= SysNew { return self.valid_system(p, s, ready) }
-        if op == SizeOf || op == AlignOf { return s.ty == U64 && s.x != Void && s.x < Aggregate + p.Layouts.len() }
+        if op == SizeOf || op == AlignOf { return s.ty == Word(p.Narrow) && s.x != Void && s.x < Aggregate + p.Layouts.len() }
         if op == PtrNull { return raw_element(p.Layouts, s.ty) != Void }
         x := self.operand(ready, s.x)
-        if op == PtrFromAddr { return x == U64 && raw_element(p.Layouts, s.ty) != Void }
+        if op == PtrFromAddr { return x == Word(p.Narrow) && raw_element(p.Layouts, s.ty) != Void }
         elem := raw_element(p.Layouts, x)
         if elem == Void { return false }
         if op == PtrCast { return raw_element(p.Layouts, s.ty) != Void }
-        if op == PtrAddr { return s.ty == U64 }
+        if op == PtrAddr { return s.ty == Word(p.Narrow) }
         if op == PtrTake || op == PtrBorrow { return s.ty == elem }
         if op == PtrLoad || op == PtrLoadVolatile { return s.ty == elem && !Owns(p.Layouts, elem) }
         y := self.operand(ready, s.y)
-        if op == PtrOffset { return x == s.ty && y == S64 }
+        if op == PtrOffset { return x == s.ty && y == SignedWord(p.Narrow) }
         if op == PtrStore || op == PtrStoreVolatile { return s.ty == Void && y == elem && (op == PtrStore || !Owns(p.Layouts, elem)) }
-        if op == PtrCopy { return s.ty == Void && x == y && self.operand(ready, s.z) == U64 }
-        if op == PtrSpan { return y == U64 && sequence(p.Layouts, s.ty) && p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize] == elem }
+        if op == PtrCopy { return s.ty == Void && x == y && self.operand(ready, s.z) == Word(p.Narrow) }
+        if op == PtrSpan { return y == Word(p.Narrow) && sequence(p.Layouts, s.ty) && p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize] == elem }
         if op == PtrStoreSeq { return s.ty == Void && sequence(p.Layouts, y) && p.Layouts.get(y - Aggregate).Fields.as_view()[0usize] == elem }
         if op != PtrInit || y < Aggregate || !pair_union(p.Layouts, s.ty, true) || !unit_type(p.Layouts, p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize]) { return false }
         context := self.pointee(p.Layouts, ready, s.z)

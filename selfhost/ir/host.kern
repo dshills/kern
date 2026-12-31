@@ -142,15 +142,19 @@ func host(name: view[]u8, result: usize, a: usize, b: usize, c: usize) -> Signat
         location: str.equal(name, "str_parse_f64") || str.equal(name, "time_sleep_ns") || str.equal(name, "time_wall_ns") }
 }
 
-func signature(id: usize) -> Signature {
+func signature(id: usize) -> Signature { return target_signature(id, U64) }
+
+// Unreachable host operations still undergo IR validation in a Wasm
+// library. Only parameters declared as usize follow the target width.
+func target_signature(id: usize, word: usize) -> Signature {
     if id == IoOpen { return host("io_open", S32, ByteSpan, U32, Void) }
     if id == IoRead { return host("io_read", S64, S32, ByteSpan, Void) }
     if id == IoWrite { return host("io_write", S64, S32, ByteSpan, Void) }
     if id == IoClose { return host("io_close", S32, S32, Void, Void) }
     if id == IoKind { return host("io_kind", S32, ByteSpan, Void, Void) }
     if id == IoList { return host("io_list", S64, ByteSpan, ByteSpan, Void) }
-    if id == ArgCount { return host("io_argc", U64, Void, Void, Void) }
-    if id == ArgBytes { return host("io_arg", U64, U64, ByteSpan, Void) }
+    if id == ArgCount { return host("io_argc", word, Void, Void, Void) }
+    if id == ArgBytes { return host("io_arg", word, word, ByteSpan, Void) }
     if id == IoGetcwd { return host("io_getcwd", S64, ByteSpan, Void, Void) }
     if id == IoReadlink { return host("io_readlink", S64, ByteSpan, ByteSpan, Void) }
     if id == IoRealpath { return host("io_realpath", S64, ByteSpan, ByteSpan, Void) }
@@ -159,7 +163,7 @@ func signature(id: usize) -> Signature {
     if id == IoErrKind { return host("io_err_kind", S32, S32, Void, Void) }
     if id == StrParseF64 { return host("str_parse_f64", Float, ByteSpan, Void, Void) }
     if id == IoErrCode { return host("io_err_code", S32, S32, Void, Void) }
-    if id == StrF64Digits { return host("str_f64_digits", U64, Float, ByteSpan, Void) }
+    if id == StrF64Digits { return host("str_f64_digits", word, Float, ByteSpan, Void) }
     if id == NextIdentity { return host("next_identity", U32, Void, Void, Void) }
     if id == FailNextAlloc { return host("test_fail_next_alloc", Void, Void, Void, Void) }
     if id == RequireHooks { return host("test_require_hooks", Void, Void, Void, Void) }
@@ -187,12 +191,12 @@ func signature(id: usize) -> Signature {
         h.args[3] = U64
         return h
     }
-    if id == ProcEnvCount { return host("proc_env_count", U64, Void, Void, Void) }
-    if id == ProcEnvAt { return host("proc_env_at", U64, U64, ByteSpan, Void) }
+    if id == ProcEnvCount { return host("proc_env_count", word, Void, Void, Void) }
+    if id == ProcEnvAt { return host("proc_env_at", word, word, ByteSpan, Void) }
     if id == ProcSpawn {
         // Seven slices expand to pointer/length pairs at the C boundary.
         return Signature { name: str.String.from("proc_spawn"), result: S64,
-            args: [ByteSpan, ByteSpan, U64, ByteSpan, U64, ByteSpan, Bool, ByteSpan, ByteSpan, IntSpan],
+            args: [ByteSpan, ByteSpan, word, ByteSpan, word, ByteSpan, Bool, ByteSpan, ByteSpan, IntSpan],
             location: false }
     }
     if id == ProcPid { return host("proc_pid", U32, S64, Void, Void) }
@@ -207,17 +211,17 @@ func signature(id: usize) -> Signature {
     if id == ProcFaultArm { return host("proc_fault_arm", Void, Byte, S32, Void) }
     if id == ProcFaultTake { return host("proc_fault_take", S32, Byte, Void, Void) }
     if id == FailNextSpawn { return host("test_fail_next_spawn", Void, Void, Void, Void) }
-    if id == SetStack { return host("thread_set_stack_bytes", Bool, U64, Void, Void) }
-    if id == ThreadStackBytes { return host("thread_stack_bytes", U64, Void, Void, Void) }
-    if id == ThreadAvailableParallelism { return host("thread_available_parallelism", U64, Void, Void, Void) }
+    if id == SetStack { return host("thread_set_stack_bytes", Bool, word, Void, Void) }
+    if id == ThreadStackBytes { return host("thread_stack_bytes", word, Void, Void, Void) }
+    if id == ThreadAvailableParallelism { return host("thread_available_parallelism", word, Void, Void, Void) }
     if id == ThreadCurrentId { return host("thread_current_id", U64, Void, Void, Void) }
     if id == Yield { return host("yield", Void, Void, Void, Void) }
     if id == FailRandom { return host("test_fail_random", Void, U32, Void, Void) }
-    if id == MemPageSize { return host("mem_page_size", U64, Void, Void, Void) }
-    if id == MemMap { return host("mem_map", BytePointer, U64, Void, Void) }
-    if id == MemUnmap { return host("mem_unmap", Void, BytePointer, U64, Void) }
-    if id == MemMapFile { return host("mem_map_file", S64, S32, U64, Bool) }
-    if id == MemSync { return host("mem_sync", S32, BytePointer, U64, Void) }
+    if id == MemPageSize { return host("mem_page_size", word, Void, Void, Void) }
+    if id == MemMap { return host("mem_map", BytePointer, word, Void, Void) }
+    if id == MemUnmap { return host("mem_unmap", Void, BytePointer, word, Void) }
+    if id == MemMapFile { return host("mem_map_file", S64, S32, word, Bool) }
+    if id == MemSync { return host("mem_sync", S32, BytePointer, word, Void) }
     if id == RandFill { return host("rand_fill", S32, ByteSpan, Void, Void) }
     if id == SignalOpen { return host("signal_open", S32, Void, Void, Void) }
     if id == SignalCatch { return host("signal_catch", S32, U32, Void, Void) }
@@ -341,7 +345,7 @@ func trap_handler(layouts: view[Vec[Layout]], ty: usize) -> bool {
         with fields := info.Fields.as_view() {
             tag = fields[0usize]
             file = fields[1usize]
-            if fields[2usize] != U64 || fields[3usize] != U64 || fields[4usize] != U64 { return false }
+            if fields[2usize] != Word(info.Narrow) || fields[3usize] != Word(info.Narrow) || fields[4usize] != U64 { return false }
         }
     }
     if tag < Aggregate || raw_element(layouts, file) != Byte { return false }
@@ -353,7 +357,7 @@ func trap_handler(layouts: view[Vec[Layout]], ty: usize) -> bool {
 impl Function {
     func valid_host(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
         if s.x == 0usize || s.x >= Hosts || s.y > self.Args.len() || s.z > self.Args.len() - s.y { return false }
-        h := signature(s.x)
+        h := target_signature(s.x, Word(p.Narrow))
         if s.z > len(h.args) { return false }
         if h.result == BytePointer {
             if raw_element(p.Layouts, s.ty) != Byte { return false }
