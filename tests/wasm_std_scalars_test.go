@@ -17,6 +17,8 @@ import "std/uuid"
 
 func neg_zero(x: f64) -> bool { return x == 0.0f64 && 1.0f64 / x < 0.0f64 }
 func pos_zero(x: f64) -> bool { return x == 0.0f64 && 1.0f64 / x > 0.0f64 }
+func neg_zero_f32(x: f32) -> bool { return x == 0.0f32 && 1.0f32 / x < 0.0f32 }
+func pos_zero_f32(x: f32) -> bool { return x == 0.0f32 && 1.0f32 / x > 0.0f32 }
 
 func near(a: f64, b: f64, tol: f64) -> bool {
     d := a - b
@@ -49,6 +51,10 @@ func is_miss(b: spatial.Aabb, r: spatial.Ray, lim: spatial.Interval) -> bool {
 }
 
 extern "C" func math_min(a: f64, b: f64) -> f64 { return math.min(a, b) }
+extern "C" func math_abs_f32(x: f32) -> f32 { return math.abs_f32(x) }
+extern "C" func math_min_f32(a: f32, b: f32) -> f32 { return math.min_f32(a, b) }
+extern "C" func math_max_f32(a: f32, b: f32) -> f32 { return math.max_f32(a, b) }
+extern "C" func math_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { return math.clamp_f32(x, lo, hi) }
 
 extern "C" func math_check(biggest: f64, smallest: f64, inf: f64, nan: f64) -> u32 {
     if !(math.pi > 3.14f64 && math.pi < 3.15f64 && math.e > 2.71f64 && math.e < 2.72f64) { return 1u32 }
@@ -76,6 +82,55 @@ extern "C" func math_check(biggest: f64, smallest: f64, inf: f64, nan: f64) -> u
     if math.lerp(1.0f64, inf, 0.0f64) != 1.0f64 || math.lerp(inf, 1.0f64, 1.0f64) != 1.0f64 { return 18u32 }
     if math.lerp(-biggest, biggest, 0.5f64) != 0.0f64 || !near(math.lerp(-biggest, biggest, 0.75f64) / biggest, 0.5f64, 0.000000000001f64) { return 19u32 }
     if !math.is_finite(math.lerp(biggest, 1.0f64, 2.0f64)) || !math.is_nan(math.lerp(1.0f64, 2.0f64, nan)) { return 20u32 }
+    return 0u32
+}
+
+extern "C" func math_f32_check(biggest: f32, smallest_sub: f32, largest_sub: f32, smallest_norm: f32, inf: f32, nan: f32, neg_z: f32, pos_z: f32) -> u32 {
+    // Classification across NaN, infinities, finite extremes, subnormals and signed zeros.
+    if !math.is_nan_f32(nan) || !math.is_nan_f32(-nan) || math.is_finite_f32(nan) || math.is_inf_f32(nan) || math.negative_zero_f32(nan) { return 1u32 }
+    if !math.is_inf_f32(inf) || !math.is_inf_f32(-inf) || math.is_finite_f32(inf) || math.is_finite_f32(-inf) || math.is_nan_f32(inf) || math.negative_zero_f32(-inf) { return 2u32 }
+    if !math.is_finite_f32(biggest) || !math.is_finite_f32(-biggest) || math.is_inf_f32(biggest) || math.is_nan_f32(biggest) { return 3u32 }
+    if !math.is_finite_f32(smallest_sub) || !math.is_finite_f32(-smallest_sub) || !math.is_finite_f32(largest_sub) || !math.is_finite_f32(-largest_sub) || !math.is_finite_f32(smallest_norm) { return 4u32 }
+    if !math.is_finite_f32(pos_z) || !math.is_finite_f32(neg_z) || math.is_nan_f32(neg_z) || math.is_inf_f32(neg_z) { return 5u32 }
+    if !math.negative_zero_f32(neg_z) || math.negative_zero_f32(pos_z) || math.negative_zero_f32(-smallest_sub) || math.negative_zero_f32(smallest_sub) || math.negative_zero_f32(-biggest) { return 6u32 }
+
+    // f32-width range boundaries: overflow past f32 max and underflow past f32 min subnormal.
+    over := biggest * 2.0f32
+    under_pos := smallest_sub * 0.5f32
+    under_neg := (-smallest_sub) * 0.5f32
+    if !math.is_inf_f32(over) || math.is_finite_f32(over) || math.is_nan_f32(over) || !math.is_nan_f32(over - over) { return 7u32 }
+    if !math.is_finite_f32(under_pos) || !pos_zero_f32(under_pos) || math.negative_zero_f32(under_pos) { return 8u32 }
+    if !math.is_finite_f32(under_neg) || !neg_zero_f32(under_neg) || !math.negative_zero_f32(under_neg) { return 9u32 }
+
+    // Magnitude: signed zeros -> +0, subnormals preserved, infinities -> +inf, NaN propagates.
+    if !pos_zero_f32(math.abs_f32(neg_z)) || !pos_zero_f32(math.abs_f32(pos_z)) || !pos_zero_f32(math.abs_f32(under_neg)) { return 10u32 }
+    if math.abs_f32(-smallest_sub) != smallest_sub || math.abs_f32(smallest_sub) != smallest_sub || math.abs_f32(-largest_sub) != largest_sub || math.abs_f32(-biggest) != biggest { return 11u32 }
+    if math.abs_f32(-inf) != inf || math.abs_f32(inf) != inf || math.abs_f32(-over) != inf || !math.is_nan_f32(math.abs_f32(nan)) || !math.is_nan_f32(math.abs_f32(-nan)) { return 12u32 }
+
+    // min_f32 / max_f32: signed zeros, subnormals, infinities and NaN in both orders.
+    if !neg_zero_f32(math.min_f32(pos_z, neg_z)) || !neg_zero_f32(math.min_f32(neg_z, pos_z)) || !neg_zero_f32(math.min_f32(neg_z, neg_z)) || !pos_zero_f32(math.min_f32(pos_z, pos_z)) { return 13u32 }
+    if !pos_zero_f32(math.max_f32(pos_z, neg_z)) || !pos_zero_f32(math.max_f32(neg_z, pos_z)) || !neg_zero_f32(math.max_f32(neg_z, neg_z)) || !pos_zero_f32(math.max_f32(pos_z, pos_z)) { return 14u32 }
+    if math.min_f32(-smallest_sub, pos_z) != -smallest_sub || math.min_f32(pos_z, -smallest_sub) != -smallest_sub || !pos_zero_f32(math.max_f32(-smallest_sub, pos_z)) || !pos_zero_f32(math.max_f32(pos_z, -smallest_sub)) { return 15u32 }
+    if math.min_f32(-smallest_sub, neg_z) != -smallest_sub || math.min_f32(neg_z, -smallest_sub) != -smallest_sub || !neg_zero_f32(math.max_f32(-smallest_sub, neg_z)) || !neg_zero_f32(math.max_f32(neg_z, -smallest_sub)) { return 16u32 }
+    if !neg_zero_f32(math.min_f32(smallest_sub, neg_z)) || !neg_zero_f32(math.min_f32(neg_z, smallest_sub)) || math.max_f32(smallest_sub, neg_z) != smallest_sub || math.max_f32(neg_z, smallest_sub) != smallest_sub { return 17u32 }
+    if math.min_f32(largest_sub, smallest_norm) != largest_sub || math.min_f32(smallest_norm, largest_sub) != largest_sub || math.max_f32(largest_sub, smallest_norm) != smallest_norm || math.max_f32(smallest_norm, largest_sub) != smallest_norm { return 18u32 }
+    if math.min_f32(-inf, inf) != -inf || math.min_f32(inf, -inf) != -inf || math.max_f32(-inf, inf) != inf || math.max_f32(inf, -inf) != inf { return 19u32 }
+    if math.min_f32(inf, biggest) != biggest || math.min_f32(biggest, inf) != biggest || math.max_f32(-inf, -biggest) != -biggest || math.max_f32(-biggest, -inf) != -biggest { return 20u32 }
+    if !math.is_nan_f32(math.min_f32(nan, 1.0f32)) || !math.is_nan_f32(math.min_f32(1.0f32, nan)) || !math.is_nan_f32(math.min_f32(nan, neg_z)) || !math.is_nan_f32(math.min_f32(-inf, nan)) || !math.is_nan_f32(math.min_f32(nan, nan)) { return 21u32 }
+    if !math.is_nan_f32(math.max_f32(nan, 1.0f32)) || !math.is_nan_f32(math.max_f32(1.0f32, nan)) || !math.is_nan_f32(math.max_f32(neg_z, nan)) || !math.is_nan_f32(math.max_f32(nan, inf)) || !math.is_nan_f32(math.max_f32(nan, nan)) { return 22u32 }
+
+    // clamp_f32: signed zeros, subnormals, infinite bounds, reversed bounds and NaN propagation.
+    if !pos_zero_f32(math.clamp_f32(neg_z, pos_z, 1.0f32)) || !neg_zero_f32(math.clamp_f32(pos_z, -1.0f32, neg_z)) { return 23u32 }
+    if !neg_zero_f32(math.clamp_f32(neg_z, neg_z, pos_z)) || !pos_zero_f32(math.clamp_f32(pos_z, neg_z, pos_z)) { return 24u32 }
+    if !neg_zero_f32(math.clamp_f32(pos_z, pos_z, neg_z)) || !neg_zero_f32(math.clamp_f32(neg_z, pos_z, neg_z)) || !neg_zero_f32(math.clamp_f32(1.0f32, pos_z, neg_z)) || !neg_zero_f32(math.clamp_f32(-1.0f32, pos_z, neg_z)) { return 25u32 }
+    if !neg_zero_f32(math.clamp_f32(-smallest_sub, neg_z, smallest_sub)) || !pos_zero_f32(math.clamp_f32(smallest_sub, -smallest_sub, pos_z)) { return 26u32 }
+    if math.clamp_f32(smallest_norm, -largest_sub, largest_sub) != largest_sub || math.clamp_f32(-smallest_norm, -largest_sub, largest_sub) != -largest_sub { return 27u32 }
+    if !pos_zero_f32(math.clamp_f32(5.0f32, 10.0f32, pos_z)) || !pos_zero_f32(math.clamp_f32(-5.0f32, 10.0f32, pos_z)) || !neg_zero_f32(math.clamp_f32(15.0f32, 10.0f32, neg_z)) { return 28u32 }
+    if math.clamp_f32(pos_z, smallest_sub, -smallest_sub) != -smallest_sub || math.clamp_f32(pos_z, inf, -inf) != -inf || math.clamp_f32(inf, inf, -inf) != -inf || math.clamp_f32(-inf, inf, -inf) != -inf { return 29u32 }
+    if math.clamp_f32(inf, -biggest, biggest) != biggest || math.clamp_f32(-inf, -biggest, biggest) != -biggest || math.clamp_f32(inf, -inf, inf) != inf || math.clamp_f32(-inf, -inf, inf) != -inf { return 30u32 }
+    if math.clamp_f32(-100.0f32, -inf, pos_z) != -100.0f32 || math.clamp_f32(100.0f32, pos_z, inf) != 100.0f32 { return 31u32 }
+    if !math.is_nan_f32(math.clamp_f32(nan, pos_z, 1.0f32)) || !math.is_nan_f32(math.clamp_f32(0.5f32, nan, 1.0f32)) || !math.is_nan_f32(math.clamp_f32(0.5f32, pos_z, nan)) { return 32u32 }
+    if !math.is_nan_f32(math.clamp_f32(nan, 10.0f32, pos_z)) || !math.is_nan_f32(math.clamp_f32(0.5f32, 10.0f32, nan)) || !math.is_nan_f32(math.clamp_f32(inf, nan, -inf)) || !math.is_nan_f32(math.clamp_f32(-nan, -1.0f32, 1.0f32)) { return 33u32 }
     return 0u32
 }
 
@@ -266,7 +321,12 @@ const lib = openLibrary(
   mod,
   {
     math_min: ["f64", "f64"],
+    math_abs_f32: ["f32"],
+    math_min_f32: ["f32", "f32"],
+    math_max_f32: ["f32", "f32"],
+    math_clamp_f32: ["f32", "f32", "f32"],
     math_check: ["f64", "f64", "f64", "f64"],
+    math_f32_check: ["f32", "f32", "f32", "f32", "f32", "f32", "f32", "f32"],
     geometry_check: ["f64", "f64", "f64", "f64", "f64", "f64"],
     noise_value: ["u64", "f64", "f64"],
     noise_signed: ["u64", "f64", "f64"],
@@ -277,7 +337,12 @@ const lib = openLibrary(
   arch,
   {
     math_min: "f64",
+    math_abs_f32: "f32",
+    math_min_f32: "f32",
+    math_max_f32: "f32",
+    math_clamp_f32: "f32",
     math_check: "u32",
+    math_f32_check: "u32",
     geometry_check: "u32",
     noise_value: "f64",
     noise_signed: "f64",
@@ -291,6 +356,62 @@ assert.ok(Object.is(lib.call("math_min", 0, -0), -0), "math_min(0, -0)");
 assert.ok(Object.is(lib.call("math_min", -0, 0), -0), "math_min(-0, 0)");
 assert.ok(Number.isNaN(lib.call("math_min", NaN, 1)), "math_min(NaN, 1)");
 assert.equal(lib.call("math_check", Number.MAX_VALUE, Number.MIN_VALUE, Infinity, NaN), 0, "math_check");
+
+const f32Max = (2 - 2 ** -23) * 2 ** 127;
+const f32SmallestSub = 2 ** -149;
+const f32LargestSub = (2 ** 23 - 1) * 2 ** -149;
+const f32SmallestNorm = 2 ** -126;
+const f32OneDown = 1 - 2 ** -24;
+const f32OneUp = 1 + 2 ** -23;
+for (const v of [f32Max, f32SmallestSub, f32LargestSub, f32SmallestNorm, f32OneDown, f32OneUp]) {
+  assert.equal(Math.fround(v), v, "exact binary32 constant");
+}
+
+assert.ok(Object.is(lib.call("math_abs_f32", -0), 0), "math_abs_f32(-0)");
+assert.ok(Object.is(lib.call("math_abs_f32", 0), 0), "math_abs_f32(0)");
+assert.ok(Object.is(lib.call("math_abs_f32", -f32SmallestSub), f32SmallestSub), "math_abs_f32(-smallestSub)");
+assert.ok(Object.is(lib.call("math_abs_f32", -f32LargestSub), f32LargestSub), "math_abs_f32(-largestSub)");
+assert.ok(Object.is(lib.call("math_abs_f32", -Infinity), Infinity), "math_abs_f32(-Infinity)");
+assert.ok(Number.isNaN(lib.call("math_abs_f32", NaN)), "math_abs_f32(NaN)");
+
+assert.ok(Object.is(lib.call("math_min_f32", 0, -0), -0), "math_min_f32(0, -0)");
+assert.ok(Object.is(lib.call("math_min_f32", -0, 0), -0), "math_min_f32(-0, 0)");
+assert.ok(Object.is(lib.call("math_max_f32", 0, -0), 0), "math_max_f32(0, -0)");
+assert.ok(Object.is(lib.call("math_max_f32", -0, 0), 0), "math_max_f32(-0, 0)");
+assert.ok(Object.is(lib.call("math_min_f32", -f32SmallestSub, -0), -f32SmallestSub), "math_min_f32(-smallestSub, -0)");
+assert.ok(Object.is(lib.call("math_max_f32", -f32SmallestSub, -0), -0), "math_max_f32(-smallestSub, -0)");
+assert.ok(Object.is(lib.call("math_min_f32", f32SmallestSub, -0), -0), "math_min_f32(smallestSub, -0)");
+assert.ok(Object.is(lib.call("math_min_f32", f32LargestSub, f32SmallestNorm), f32LargestSub), "math_min_f32(sub, norm)");
+assert.ok(Object.is(lib.call("math_max_f32", f32OneDown, 1), 1), "math_max_f32(oneDown, 1)");
+assert.ok(Object.is(lib.call("math_min_f32", 1, f32OneUp), 1), "math_min_f32(1, oneUp)");
+assert.ok(Object.is(lib.call("math_min_f32", -Infinity, Infinity), -Infinity), "math_min_f32(-inf, inf)");
+assert.ok(Object.is(lib.call("math_max_f32", -Infinity, Infinity), Infinity), "math_max_f32(-inf, inf)");
+assert.ok(Number.isNaN(lib.call("math_min_f32", NaN, 1)), "math_min_f32(NaN, 1)");
+assert.ok(Number.isNaN(lib.call("math_min_f32", 1, NaN)), "math_min_f32(1, NaN)");
+assert.ok(Number.isNaN(lib.call("math_max_f32", NaN, -0)), "math_max_f32(NaN, -0)");
+assert.ok(Number.isNaN(lib.call("math_max_f32", -0, NaN)), "math_max_f32(-0, NaN)");
+
+assert.ok(Object.is(lib.call("math_clamp_f32", -0, 0, 1), 0), "math_clamp_f32(-0, 0, 1)");
+assert.ok(Object.is(lib.call("math_clamp_f32", 0, -1, -0), -0), "math_clamp_f32(0, -1, -0)");
+assert.ok(Object.is(lib.call("math_clamp_f32", 0, 0, -0), -0), "math_clamp_f32(0, 0, -0)");
+assert.ok(Object.is(lib.call("math_clamp_f32", -0, 0, -0), -0), "math_clamp_f32(-0, 0, -0)");
+assert.ok(Object.is(lib.call("math_clamp_f32", 5, 10, 0), 0), "math_clamp_f32(5, 10, 0)");
+assert.ok(Object.is(lib.call("math_clamp_f32", -5, 10, -0), -0), "math_clamp_f32(-5, 10, -0)");
+assert.ok(Object.is(lib.call("math_clamp_f32", 0, f32SmallestSub, -f32SmallestSub), -f32SmallestSub), "math_clamp_f32 reversed subnormal");
+assert.ok(Object.is(lib.call("math_clamp_f32", -f32SmallestSub, -0, f32SmallestSub), -0), "math_clamp_f32 subnormal to -0");
+assert.ok(Object.is(lib.call("math_clamp_f32", f32SmallestSub, -f32SmallestSub, 0), 0), "math_clamp_f32 subnormal to +0");
+assert.ok(Object.is(lib.call("math_clamp_f32", Infinity, -f32Max, f32Max), f32Max), "math_clamp_f32(+inf, finite)");
+assert.ok(Object.is(lib.call("math_clamp_f32", -Infinity, -f32Max, f32Max), -f32Max), "math_clamp_f32(-inf, finite)");
+assert.ok(Object.is(lib.call("math_clamp_f32", 0, Infinity, -Infinity), -Infinity), "math_clamp_f32 reversed inf");
+assert.ok(Number.isNaN(lib.call("math_clamp_f32", NaN, 10, 0)), "math_clamp_f32(NaN, reversed)");
+assert.ok(Number.isNaN(lib.call("math_clamp_f32", 0.5, NaN, 1)), "math_clamp_f32(0.5, NaN, 1)");
+assert.ok(Number.isNaN(lib.call("math_clamp_f32", 0.5, 10, NaN)), "math_clamp_f32(0.5, 10, NaN)");
+
+assert.equal(
+  lib.call("math_f32_check", f32Max, f32SmallestSub, f32LargestSub, f32SmallestNorm, Infinity, NaN, -0, 0),
+  0,
+  "math_f32_check",
+);
 assert.equal(lib.call("geometry_check", 1e300, 1e-300, Number.MIN_VALUE, Number.MAX_VALUE, Infinity, NaN), 0, "geometry_check");
 assert.equal(lib.call("spatial_check", 1e308, Number.MIN_VALUE, Infinity, NaN), 0, "spatial_check");
 
