@@ -1,0 +1,79 @@
+//! phase: 6
+//! expect: output cidr_text
+//! env: freestanding
+// std/cidr on bare metal: parse, mask, contains and write across v4/v6
+// non-byte prefix boundaries, mixed families, invalid lengths, and short-buffer
+// refusal leaving prior bytes untouched. Hosted sweeps live in tests/run/cidr.kern.
+module fs
+import "std/cidr"
+import "std/fmt"
+import "std/net"
+
+func show(text: view[]u8) {
+    print_str(text); print_str(" => ")
+    match cidr.parse(text) {
+        Some(p) => {
+            var buf: [43]u8 = zero()
+            w := fmt.Writer.new()
+            match cidr.write(w, buf, p) {
+                Ok(done) => print_str(buf[0usize:w.written()])
+                Err(e) => print_str("FULL")
+            }
+        }
+        None => print_str("none")
+    }
+    println()
+}
+
+func check_has(block: view[]u8, addr: view[]u8) {
+    print_str(block); print_str(" has "); print_str(addr); print_str(": ")
+    match cidr.parse(block) {
+        Some(p) => match net.parse_ip(addr) {
+            Some(ip) => { if cidr.contains(p, ip) { print_str("yes") } else { print_str("no") } }
+            None => print_str("bad-ip")
+        }
+        None => print_str("bad-cidr")
+    }
+    println()
+}
+
+func put_try(w: edit[fmt.Writer], buf: edit[]u8, cap: usize, p: cidr.Prefix) {
+    match cidr.write(w, buf[0usize:cap], p) {
+        Ok(done) => print_str("ok ")
+        Err(e) => { print_str("full "); print_u64(u64(e.need)); print_str(" ") }
+    }
+    print_u64(u64(w.written())); print_str(" "); print_str(buf); println()
+}
+
+func check_buf(p: cidr.Prefix, short_cap: usize, fit_cap: usize) {
+    var buf: [24]u8 = zero()
+    for i in 0usize..24usize { buf[i] = 35u8 }
+    w := fmt.Writer.new()
+    match w.text(buf, "p=") {
+        Ok(done) => { }
+        Err(e) => { }
+    }
+    put_try(w, buf, short_cap, p)
+    put_try(w, buf, fit_cap, p)
+}
+
+func main() {
+    show("192.0.2.255/25")
+    show("2001:0DB8:abcd::1/45")
+    show("::ffff:192.0.2.255/121")
+    show("192.0.2.0/33")
+    show("::/129")
+    check_has("192.0.2.255/25", "192.0.2.128")
+    check_has("192.0.2.255/25", "192.0.2.127")
+    check_has("2001:0DB8:abcd::1/45", "2001:db8:abcf:ffff::1")
+    check_has("2001:0DB8:abcd::1/45", "2001:db8:abd0::1")
+    check_has("192.0.2.255/25", "::ffff:192.0.2.128")
+    match cidr.prefix(net.v4(192u8, 0u8, 2u8, 255u8), 25u8) {
+        Some(p) => check_buf(p, 15usize, 16usize)
+        None => { }
+    }
+    match cidr.parse("2001:0DB8:abcd::1/45") {
+        Some(p) => check_buf(p, 19usize, 20usize)
+        None => { }
+    }
+}
