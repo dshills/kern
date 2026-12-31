@@ -1,0 +1,16 @@
+init cap=5 avail=0 free=5 front=0..0 back=0..5
+commit4 cap=5 avail=4 free=1 front=0..4 back=4..5
+take3 cap=5 avail=1 free=4 front=3..4 back=4..5
+wrap_hi cap=5 avail=2 free=3 front=3..5 back=0..3
+full cap=5 avail=5 free=0 front=3..5 back=3..3
+storage:fghde
+drain1 cap=5 avail=4 free=1 front=4..5 back=3..4
+drain2 cap=5 avail=3 free=2 front=0..3 back=3..5
+drain4 cap=5 avail=1 free=4 front=2..3 back=3..5
+empty cap=5 avail=0 free=5 front=3..3 back=3..5
+fifo:abcdefgh
+clamp:3 0 avail=0 free=5
+relay:0123456789abcdef turns=20 full=4 guards=true
+cap0 cap=0 avail=0 free=0 front=0..0 back=0..0
+cap0_check: discard=0 guard=Z
+{"halt":{"code":0}}

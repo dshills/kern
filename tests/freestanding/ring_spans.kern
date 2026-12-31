@@ -1,0 +1,171 @@
+//! phase: 6
+//! expect: output ring_spans
+//! env: freestanding
+// std/ring direct span operations on bare metal with fixed stack storage
+// and no heap allocation: back/commit and front/discard across wrap,
+// partial transfers, clamped discard, FIFO streaming with guard bytes,
+// and zero capacity.
+module fs
+import "std/ring"
+
+func num(n: usize) { print_u64(u64(n)) }
+
+func span(s: ring.Span) {
+    num(s.lo)
+    print_str("..")
+    num(s.hi)
+}
+
+func state(tag: view[]u8, r: view[ring.Ring]) {
+    print_str(tag)
+    print_str(" cap=")
+    num(r.capacity())
+    print_str(" avail=")
+    num(r.available())
+    print_str(" free=")
+    num(r.free())
+    print_str(" front=")
+    span(r.front())
+    print_str(" back=")
+    span(r.back())
+    println()
+}
+
+func copy_bytes(dst: edit[]u8, src: view[]u8, n: usize) {
+    for i in 0usize..n { dst[i] = src[i] }
+}
+
+func put_span(r: edit[ring.Ring], storage: edit[]u8, src: view[]u8) -> usize {
+    b := r.back()
+    var n: usize = b.hi - b.lo
+    if len(src) < n { n = len(src) }
+    copy_bytes(storage[b.lo:b.lo + n], src, n)
+    r.commit(n)
+    return n
+}
+
+func take_span(r: edit[ring.Ring], storage: view[]u8, dst: edit[]u8, limit: usize) -> usize {
+    f := r.front()
+    var n: usize = f.hi - f.lo
+    if limit < n { n = limit }
+    if len(dst) < n { n = len(dst) }
+    copy_bytes(dst, storage[f.lo:f.lo + n], n)
+    return r.discard(n)
+}
+
+func wrap_steps() {
+    var storage: [5]u8 = [46u8, 46u8, 46u8, 46u8, 46u8]
+    var dst: [8]u8 = zero()
+    var got: usize = 0usize
+    r := ring.Ring.new(storage)
+    state("init", r)
+
+    // Partial commit into back() (4 of 5 free bytes).
+    n0 := put_span(r, storage, "abcd")
+    if n0 != 4usize { trap() }
+    state("commit4", r)
+
+    // Partial discard from front() (3 of 4 queued bytes); free() is now 4
+    // but back() stops at storage end (4..5).
+    got = got + take_span(r, storage, dst[got:8usize], 3usize)
+    state("take3", r)
+
+    // Direct fill across wrap in two back() spans until full.
+    n1 := put_span(r, storage, "efgh")
+    state("wrap_hi", r)
+    n2 := put_span(r, storage, "efgh"[n1:4usize])
+    if n1 != 1usize || n2 != 3usize { trap() }
+    r.commit(0usize)
+    state("full", r)
+    print_str("storage:")
+    print_str(storage)
+    println()
+
+    // Partial drain across wrap: 1 + 1 from tail span, then 2 + 1 from front.
+    got = got + take_span(r, storage, dst[got:8usize], 1usize)
+    state("drain1", r)
+    got = got + take_span(r, storage, dst[got:8usize], 1usize)
+    state("drain2", r)
+    got = got + take_span(r, storage, dst[got:8usize], 2usize)
+    state("drain4", r)
+    got = got + take_span(r, storage, dst[got:8usize], 4usize)
+    state("empty", r)
+    print_str("fifo:")
+    print_str(dst[0usize:got])
+    println()
+
+    // Clamped discard across a wrapped queue and on an empty ring.
+    c1 := put_span(r, storage, "ij")
+    c2 := put_span(r, storage, "k")
+    if c1 != 2usize || c2 != 1usize { trap() }
+    d1 := r.discard(10usize)
+    d2 := r.discard(4usize)
+    print_str("clamp:")
+    num(d1)
+    print_str(" ")
+    num(d2)
+    print_str(" avail=")
+    num(r.available())
+    print_str(" free=")
+    num(r.free())
+    println()
+}
+
+func fixed_relay(msg: view[]u8) {
+    var buf: [7]u8 = [35u8, 46u8, 46u8, 46u8, 46u8, 46u8, 35u8]
+    var dst: [16]u8 = zero()
+    r := ring.Ring.new(buf[1usize:6usize])
+    var src_pos: usize = 0usize
+    var dst_pos: usize = 0usize
+    var turn: usize = 0usize
+    var full_hits: usize = 0usize
+    while dst_pos < 16usize && turn < 40usize {
+        if src_pos < 16usize {
+            if r.free() == 0usize {
+                full_hits = full_hits + 1usize
+            } else {
+                var want: usize = 3usize
+                if turn % 2usize == 1usize { want = 4usize }
+                rem := 16usize - src_pos
+                if rem < want { want = rem }
+                src_pos = src_pos + put_span(r, buf[1usize:6usize], msg[src_pos:src_pos + want])
+            }
+        }
+        if r.available() > 0usize {
+            var want: usize = 2usize
+            if turn % 3usize == 0usize { want = 0usize }
+            if turn % 3usize == 1usize { want = 1usize }
+            dst_pos = dst_pos + take_span(r, buf[1usize:6usize], dst[dst_pos:16usize], want)
+        }
+        turn = turn + 1usize
+    }
+    print_str("relay:")
+    print_str(dst[0usize:dst_pos])
+    print_str(" turns=")
+    num(turn)
+    print_str(" full=")
+    num(full_hits)
+    print_str(" guards=")
+    print_bool(buf[0usize] == 35u8 && buf[6usize] == 35u8)
+    println()
+}
+
+func zero_cap() {
+    var zbuf: [1]u8 = [90u8]
+    z := ring.Ring.new(zbuf[0usize:0usize])
+    z.commit(0usize)
+    gone := z.discard(5usize)
+    state("cap0", z)
+    print_str("cap0_check: discard=")
+    num(gone)
+    print_str(" guard=")
+    print_str(zbuf)
+    println()
+}
+
+func main() -> i32 {
+    wrap_steps()
+    fixed_relay("0123456789abcdef")
+    zero_cap()
+    return 0i32
+}
