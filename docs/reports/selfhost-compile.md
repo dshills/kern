@@ -6,6 +6,75 @@ Kern compilers on identical source. Measure the Go language separately
 using the equivalent generated Go program. Keep fresh checks, debug
 builds and persistent edits separate from release builds.
 
+## LLVM inlining and vectorization
+
+On 31 December 2026 we compared `c8f492d` with `dc5def8` on the same
+source tree. The stress release build finished sooner in all six pairs
+on each host. The M4 Pro is still 169 ms above the 500 ms target.
+The compiler itself showed no build speedup.
+
+The [LLVM emitter](../../selfhost/ir/inline.kern) leaves some calls
+out of line in large functions. It targets an integer helper repeated
+across many arms of one match and calls returning different small
+integer records across many blocks. These patterns create a lot of
+work for LLVM's instruction combiner and its straight-line vectorizer
+(SLP). The rules leave other callers eligible for inlining. Both SLP
+and loop vectorization remain enabled.
+
+### Build and runtime tradeoffs
+
+Median milliseconds using the [paired procedure](#reproduce) with a
+warm runtime cache, fresh application objects and tracing off. The
+compiler rebuild follows the [same four-pair procedure](#end-to-end-measurements)
+used for the scheduler comparison. Both drivers emitted identical
+trimmed LLVM for the compiler source on each host.
+
+| Host | Task | Before | After | Change in time |
+| --- | --- | ---: | ---: | ---: |
+| [Linux Ryzen 7 9800X3D](dev/linux-inline-paired.csv) | Stress release | 811.2 | 700.0 | −13.7% |
+| Clang 18.1.3 | Execute 512 iterations | 33.71 | 34.00 | +0.9% |
+| | Stress debug | 165.3 | 173.8 | +5.2% |
+| | [Build Kern itself](dev/linux-inline-self-build.csv) | 2,180.5 | 2,182.5 | +0.1% |
+| [macOS M4 Pro](dev/m4pro-inline-paired.csv) | Stress release | 751.3 | 669.0 | −11.0% |
+| Clang 23.1.8 | Execute 512 iterations | 36.94 | 37.16 | +0.6% |
+| | Stress debug | 229.8 | 231.6 | +0.8% |
+| | [Build Kern itself](dev/m4pro-inline-self-build.csv) | 1,882.0 | 1,932.6 | +2.7% |
+
+The runtime cost is small but consistent on Linux. The new executable
+took longer in 23 of 24 pairs there. Stress release binaries shrank
+from 1,046,856 to 952,648 bytes on Linux and 753,240 to 720,216 on Mac.
+Debug LLVM was byte-identical. Repeating debug builds for 20 alternating
+pairs after warmup gave [169.1 → 172.8 ms on Linux](dev/linux-inline-debug-repeat.csv)
+and [244.0 → 242.4 ms on Mac](dev/m4pro-inline-debug-repeat.csv).
+The possible Linux debug regression remains unexplained.
+
+For a vectorization control, both drivers emitted identical release
+LLVM for [the vector benchmark](../../bench/kern/vector/vector.kern)
+on each host. Clang at `-O2` retained packed integer additions.
+We alternated 16 pairs after warmup, checking 20 million pushes and
+`checksum=599999970000000` every time. Median internal timings were
+[44.81 → 43.34 ms on Linux](dev/linux-inline-vector.csv) and
+[31.29 → 31.10 ms on Mac](dev/m4pro-inline-vector.csv).
+Identical input to Clang gives us no reason to claim a vector speedup.
+
+### Time inside LLVM
+
+The [per-unit profiler](#individual-clang-jobs) now includes
+`InlinerPass`, `InstCombinePass` and `LoopVectorizePass`. Each pass
+column shows the median of the sum across simultaneous Clang jobs
+over five builds, in milliseconds. Passes can nest. Only the last
+column measures an individual job's elapsed time.
+
+| Stress build | Inliner | Instruction combining | SLP | Loop vectorization | Slowest Clang job |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Linux](dev/linux-inline-stress.csv) | 259 → 218 | 2,415 → 1,812 | 938 → 664 | 4.3 → 4.2 | 707 → 590 |
+| [Mac](dev/m4pro-inline-stress.csv) | 171 → 145 | 994 → 747 | 2,275 → 1,639 | 2.7 → 2.4 | 565 → 459 |
+
+The biggest savings came after inlining. The [Linux compiler traces](dev/linux-inline-self.csv)
+and [Mac compiler traces](dev/m4pro-inline-self.csv) show much less SLP
+work to begin with. The next experiment should target the compiler's
+own slowest functions before expanding these rules.
+
 ## Balancing LLVM units
 
 On 31 December 2026 we compared `95e0604` with `f09aca5` on the same
@@ -234,7 +303,7 @@ gap on clean release builds.
    instructions and at least 32 labels. When all calls there target
    the same integer-returning function and there are at least eight,
    LLVM may inline the first four. The remaining setup calls carry
-   `noinline`. Calls inside subsequent blocks keep their original policy.
+   `noinline`. This setup rule stops at the first branch.
    Debug, profiling, freestanding and Wasm emission are unchanged.
 
 2. **Prove fixed accesses before propagating bounds.** Sampling the
@@ -264,10 +333,10 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Reduce the work within a unit.** On the balanced Linux stress
-   build, LLVM optimization took about 500 ms of the slowest unit's
-   698 ms. Inspect its inlining and vectorization passes before changing
-   the scheduler again. Check resulting executable speed alongside build time.
+1. **Profile individual functions during a compiler rebuild.** Attribute
+   instruction combining and machine code generation to the most
+   expensive functions in each unit. Check the Linux debug result
+   separately with front-end and Clang timings.
 2. **Measure the remaining cost on real projects.** Repeat on the compiler
    itself, a small CLI and a vector-heavy application. Include a one-body
    edit with `kern dev` open. Check generated code, trap locations, bounds
