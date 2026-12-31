@@ -1,0 +1,14 @@
+empty: 0 observations
+  p50 none
+  p95 none
+  p99 none
+mixed: 100 observations
+  p50 rank 50 at most 100 us
+  p95 rank 95 in (500, 1000] us
+  p99 rank 99 above 1000 us, no upper bound
+u64 max: 18446744073709551615 observations
+  p50 rank 9223372036854775808 at most 100 us
+  p95 rank 17524406870024074035 in (500, 1000] us
+  p99 rank 18262276632972456099 above 1000 us, no upper bound
+rank definition agrees on 20100 cases
+raw samples agree on 1280 merges

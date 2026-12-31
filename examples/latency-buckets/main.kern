@@ -1,0 +1,277 @@
+//! phase: 6
+//! expect: output
+// latency-buckets: p50, p95 and p99 of weighted latencies, counted by two
+// workers into their own std/histogram and then merged.
+//
+// A histogram does not keep its observations, so a percentile is reported as
+// the interval that holds it, never as a number. All arithmetic is on
+// integers and is exact for every total up to u64 max.
+module latency_buckets
+import "std/histogram"
+
+// Sample is a latency in microseconds, observed weight times.
+struct Sample { micros: i64; weight: u64 }
+
+union Failure {
+    Spawn
+    Histogram(histogram.HistogramErr)
+}
+
+// observe counts one batch into a histogram that no other worker sees.
+func observe(bounds: view[]i64, batch: view[]Sample) -> Result[histogram.Histogram, histogram.HistogramErr] {
+    h := histogram.Histogram.new(bounds)?
+    for s in batch { h.record_count(s.micros, s.weight)? }
+    return Ok(h)
+}
+
+func merged(a: own Result[histogram.Histogram, histogram.HistogramErr], b: own Result[histogram.Histogram, histogram.HistogramErr]) -> Result[histogram.Histogram, histogram.HistogramErr] {
+    all := a?
+    other := b?
+    all.merge(other)?
+    return Ok(all)
+}
+
+// collect observes each batch on its own thread and merges the counts.
+func collect(bounds: view[]i64, a: view[]Sample, b: view[]Sample) -> Result[histogram.Histogram, Failure] {
+    with s := thread.scope() {
+        match s.spawn(observe, bounds, a) {
+            Err(e) => return Err(Spawn)
+            Ok(ja) => match s.spawn(observe, bounds, b) {
+                Err(e) => return Err(Spawn)
+                Ok(jb) => match merged(ja.get(), jb.get()) {
+                    Ok(h) => return Ok(h)
+                    Err(e) => return Err(Histogram(e))
+                }
+            }
+        }
+    }
+}
+
+// nearest_rank returns ceil(percent * total / 100), the one-based nearest
+// rank. It is None for an empty total or a percent outside 1..=100.
+//
+// With total = 100q + r the rank is percent * q + ceil(percent * r / 100).
+// Neither term, nor their sum, exceeds total, and percent * r is below 10000.
+func nearest_rank(total: u64, percent: u64) -> Option[u64] {
+    if total == 0u64 || percent == 0u64 || percent > 100u64 { return None }
+    return Some(total / 100u64 * percent + (total % 100u64 * percent + 99u64) / 100u64)
+}
+
+// percentile returns the bucket holding the nearest-rank percentile.
+func percentile(h: view[histogram.Histogram], percent: u64) -> Option[histogram.Bucket] {
+    match nearest_rank(h.total(), percent) {
+        Some(rank) => return h.bucket_at_rank(rank - 1u64)  // it counts from 0
+        None => return None
+    }
+}
+
+// The reference below works on the raw samples and never asks the histogram.
+
+func holds(b: histogram.Bucket, x: i64) -> bool {
+    match b.lower {
+        Some(lo) => { if x <= lo { return false } }
+        None => { }
+    }
+    match b.upper {
+        Some(hi) => return x <= hi
+        None => return true
+    }
+}
+
+// weight_to is the number of observations in xs that are at most limit.
+func weight_to(xs: view[]Sample, limit: i64) -> u64 {
+    var sum: u64 = 0u64
+    for s in xs {
+        if s.micros <= limit { sum = sum + s.weight }
+    }
+    return sum
+}
+
+// exact finds the observation at a one-based rank: the smallest value with at
+// least rank observations at or below it.
+func exact(xs: view[]Sample, rank: u64) -> Option[i64] {
+    var best: Option[i64] = None
+    for i in 0usize..len(xs) {
+        x := xs[i].micros
+        if weight_to(xs, x) >= rank {
+            match best {
+                Some(b) => { if x < b { best = Some(x) } }
+                None => best = Some(x)
+            }
+        }
+    }
+    return best
+}
+
+// agrees checks that each reported bucket contains the exact percentile of xs
+// and counts exactly the observations of xs inside it.
+func agrees(h: view[histogram.Histogram], xs: view[]Sample) -> bool {
+    var total: u64 = 0u64
+    for s in xs { total = total + s.weight }
+    if h.total() != total { return false }
+    for percent in [50u64, 95u64, 99u64] {
+        match percentile(h, percent) {
+            None => { if total != 0u64 { return false } }
+            Some(b) => match nearest_rank(total, percent) {
+                None => return false
+                Some(rank) => match exact(xs, rank) {
+                    None => return false
+                    Some(x) => {
+                        if !holds(b, x) { return false }
+                        var inside: u64 = 0u64
+                        for s in xs {
+                            if holds(b, s.micros) { inside = inside + s.weight }
+                        }
+                        if b.count != inside { return false }
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
+// check_ranks compares nearest_rank with its definition, the least r with
+// 100 * r >= percent * total. For a fixed percent r never falls as total
+// rises, so it is found by counting up.
+func check_ranks() -> Option[u64] {
+    var cases: u64 = 0u64
+    for percent in 1u64..101u64 {
+        var r: u64 = 0u64
+        for total in 1u64..202u64 {
+            while 100u64 * r < percent * total { r = r + 1u64 }
+            match nearest_rank(total, percent) {
+                Some(rank) => { if rank != r { return None } }
+                None => return None
+            }
+            cases = cases + 1u64
+        }
+    }
+    return Some(cases)
+}
+
+// check_splits gives four values, on and just past each edge, every mix of
+// four weights, and splits them between two workers at every point.
+func check_splits() -> Result[Option[u64], histogram.HistogramErr] {
+    bounds := [10i64, 20i64]
+    weights := [0u64, 1u64, 19u64, 80u64]
+    var cases: u64 = 0u64
+    for code in 0usize..256usize {
+        xs := [Sample { micros: 21i64, weight: weights[code % 4usize] }, Sample { micros: 10i64, weight: weights[code / 4usize % 4usize] }, Sample { micros: 20i64, weight: weights[code / 16usize % 4usize] }, Sample { micros: 11i64, weight: weights[code / 64usize % 4usize] }]
+        for cut in 0usize..5usize {
+            h := merged(observe(bounds, xs[0usize:cut]), observe(bounds, xs[cut:4usize]))?
+            if !agrees(h, xs) { return Ok(None) }
+            cases = cases + 1u64
+        }
+    }
+    return Ok(Some(cases))
+}
+
+func print_interval(b: histogram.Bucket) {
+    match b.lower {
+        Some(lo) => match b.upper {
+            Some(hi) => {
+                print_str("in (")
+                print_i64(lo)
+                print_str(", ")
+                print_i64(hi)
+                print_str("] us")
+            }
+            None => {
+                print_str("above ")
+                print_i64(lo)
+                print_str(" us, no upper bound")
+            }
+        }
+        None => match b.upper {
+            Some(hi) => {
+                print_str("at most ")
+                print_i64(hi)
+                print_str(" us")
+            }
+            None => print_str("unbounded")
+        }
+    }
+}
+
+// report prints the merged percentiles and says whether the samples agree.
+func report(label: view[]u8, a: view[]Sample, b: view[]Sample) -> Result[bool, Failure] {
+    bounds := [100i64, 250i64, 500i64, 1000i64]
+    h := collect(bounds, a, b)?
+    print_str(label)
+    print_str(": ")
+    print_u64(h.total())
+    print_str(" observations")
+    println()
+    for percent in [50u64, 95u64, 99u64] {
+        print_str("  p")
+        print_u64(percent)
+        match nearest_rank(h.total(), percent) {
+            Some(rank) => {
+                print_str(" rank ")
+                print_u64(rank)
+                print_str(" ")
+            }
+            None => print_str(" ")
+        }
+        match percentile(h, percent) {
+            Some(bucket) => print_interval(bucket)
+            None => print_str("none")
+        }
+        println()
+    }
+    xs := Vec[Sample].new()
+    xs.extend(a)
+    xs.extend(b)
+    return Ok(agrees(h, xs.as_view()))
+}
+
+func run() -> Result[bool, Failure] {
+    none := [Sample { micros: 0i64, weight: 0u64 }]
+    a := [Sample { micros: 180i64, weight: 30u64 }, Sample { micros: 80i64, weight: 40u64 }, Sample { micros: 240i64, weight: 5u64 }]
+    b := [Sample { micros: 5000i64, weight: 2u64 }, Sample { micros: 100i64, weight: 10u64 }, Sample { micros: 900i64, weight: 4u64 }, Sample { micros: 400i64, weight: 9u64 }]
+    // The weights add up to u64 max. The p50 rank is the last in its bucket,
+    // and the p95 and p99 ranks are the first in theirs.
+    huge_a := [Sample { micros: 90i64, weight: 9223372036854775808u64 }, Sample { micros: 700i64, weight: 737869762948382064u64 }]
+    huge_b := [Sample { micros: 200i64, weight: 8301034833169298226u64 }, Sample { micros: 2000i64, weight: 184467440737095517u64 }]
+    var ok: bool = report("empty", none[0usize:0usize], none[0usize:0usize])?
+    if !report("mixed", a, b)? { ok = false }
+    if !report("u64 max", huge_a, huge_b)? { ok = false }
+    return Ok(ok)
+}
+
+func checked() -> bool {
+    match run() {
+        Ok(ok) => { if !ok { return false } }
+        Err(e) => return false
+    }
+    match check_ranks() {
+        Some(cases) => {
+            print_str("rank definition agrees on ")
+            print_u64(cases)
+            print_str(" cases")
+            println()
+        }
+        None => return false
+    }
+    match check_splits() {
+        Ok(found) => match found {
+            Some(cases) => {
+                print_str("raw samples agree on ")
+                print_u64(cases)
+                print_str(" merges")
+                println()
+                return true
+            }
+            None => return false
+        }
+        Err(e) => return false
+    }
+}
+
+func main() -> i32 {
+    if checked() { return 0i32 }
+    print_str("check failed")
+    println()
+    return 1i32
+}
