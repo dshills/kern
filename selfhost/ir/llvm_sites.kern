@@ -62,6 +62,7 @@ func unpack_site(o: edit[str.String]) {
 // with a library value need to distinguish it from a user callback.
 struct AdapterRef { id: usize; layout: usize }
 struct CallSites nocopy {
+    expansion: Vec[Expansion]
     refs: Vec[AdapterRef]
     direct: Vec[bool]
     callbacks: Vec[bool]

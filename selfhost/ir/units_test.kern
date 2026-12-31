@@ -47,6 +47,7 @@ func test_unit_import_sites() {
     at := zero[Span]()
     opts := zero[HostedCode]()
     opts.Optimized = true
+    plan := Vec[Expansion].new()
     share := [32usize, 33usize, 0usize]
     var seen: [3]usize = zero()
     var copies: [3]usize = zero()
@@ -56,16 +57,16 @@ func test_unit_import_sites() {
     a.effect(Call, 2usize, 0usize, 0usize, at)
     a.effect(Call, 2usize, 0usize, 0usize, at)
     for mask in [1usize, 2usize] {
-        a.plan_imports(mask, share[:], seen[:], copies[:], p.Layouts, opts)
+        a.plan_imports(mask, share[:], seen[:], copies[:], p.Layouts, opts, 0usize, plan.as_view())
     }
     expect(copies[0usize] == 3usize && copies[1usize] == 0usize && copies[2usize] == 0usize)
     b := NewFunction(str.String.new(), 0usize, Void, 0usize)
     b.effect(Call, 1usize, 0usize, 0usize, at)
     b.TestWrapper = true
-    b.plan_imports(1usize, share[:], seen[:], copies[:], p.Layouts, opts)
+    b.plan_imports(1usize, share[:], seen[:], copies[:], p.Layouts, opts, 0usize, plan.as_view())
     expect(copies[1usize] == 0usize)
     b.TestWrapper = false
-    b.plan_imports(2usize, share[:], seen[:], copies[:], p.Layouts, opts)
+    b.plan_imports(2usize, share[:], seen[:], copies[:], p.Layouts, opts, 0usize, plan.as_view())
     expect(copies[1usize] == 2usize)
 }
 
@@ -76,6 +77,7 @@ func test_unit_import_loops() {
     at := zero[Span]()
     opts := zero[HostedCode]()
     opts.Optimized = true
+    plan := Vec[Expansion].new()
     share := [64usize, 64usize, 64usize, 64usize, 64usize]
     var seen: [5]usize = zero()
     var copies: [5]usize = zero()
@@ -100,7 +102,7 @@ func test_unit_import_loops() {
     fn.effect(Jump, second, 0usize, 0usize, at)
     fn.start(done, at)
     fn.effect(Call, 4usize, 0usize, 0usize, at)
-    fn.plan_imports(1usize, share[:], seen[:], copies[:], p.Layouts, opts)
+    fn.plan_imports(1usize, share[:], seen[:], copies[:], p.Layouts, opts, 0usize, plan.as_view())
     expect(copies[1usize] == 1usize && copies[3usize] == 1usize)
     expect(copies[0usize] == 0usize && copies[2usize] == 0usize && copies[4usize] == 0usize)
 }
@@ -165,4 +167,59 @@ func test_unit_callback_declarations() {
     expect(part.adapters.as_view()[2usize] == 3usize)
     expect(part.targets.as_view()[2usize] == 2usize)
     expect(part.indirect.as_view()[0usize] == 2usize)
+}
+
+// Count only live direct uses. A small caller still needs the body even
+// when a larger caller in another unit keeps every call out of line.
+func test_unit_expansion() {
+    p := New()
+    at := zero[Span]()
+    leaf := NewFunction(str.String.new(), 0usize, U64, 0usize)
+    entry := leaf.label()
+    leaf.start(entry, at)
+    v := leaf.literal(U64, 1u64, false, at)
+    for i in 0usize..7usize { v = leaf.emit(Op(BitXor, U64, v, v, 0usize, at)) }
+    expect(!leaf.arithmetic_leaf())
+    v = leaf.emit(Op(BitOr, U64, v, v, 0usize, at))
+    leaf.effect(Return, v, 0usize, 0usize, at)
+    expect(leaf.arithmetic_leaf())
+    p.Funcs.push(leaf)
+    call := Op(Call, U64, 0usize, 0usize, 0usize, at)
+    for n in [3usize, 1020usize, 8usize] {
+        fn := NewFunction(str.String.new(), 0usize, Void, 0usize)
+        fn.code.resize(n, call)
+        fn.Omitted = n == 8usize
+        p.Funcs.push(fn)
+    }
+    share := [12usize, 3usize, 0usize, 0usize]
+    plan := p.expansion_plan(share[:], false)
+    expect(plan.len() == 0usize)
+    with large := p.Funcs.at(2usize) {
+        large.code.push(call)
+        large.effect(Call, 1usize, 0usize, 0usize, at)
+    }
+    plan = p.expansion_plan(share[:], false)
+    expect(plan.len() == 4usize && plan.as_view()[0usize].leaf)
+    expect(!limit_expansion(plan.as_view(), 1usize, call))
+    expect(limit_expansion(plan.as_view(), 2usize, call))
+    expect(!limit_expansion(plan.as_view(), 2usize, Op(Indirect, U64, 99usize, 0usize, 0usize, at)))
+    var seen: [4]usize = zero()
+    var copies: [4]usize = zero()
+    opts := zero[HostedCode]()
+    opts.Optimized = true
+    for i in 1usize..3usize {
+        p.Funcs.get(i).plan_imports(i, share[:], seen[:], copies[:], p.Layouts, opts, i, plan.as_view())
+    }
+    expect(copies[0usize] == 1usize && copies[1usize] == 0usize)
+    // ARM64 keeps the three-call helper eligible, but still limits
+    // repeated direct calls to the leaf itself.
+    plan = p.expansion_plan(share[:], true)
+    expect(limit_expansion(plan.as_view(), 2usize, call))
+    expect(!limit_expansion(plan.as_view(), 2usize, Op(Call, Void, 1usize, 0usize, 0usize, at)))
+    with helper := p.Funcs.at(1usize) { helper.Result = Aggregate }
+    plan = p.expansion_plan(share[:], true)
+    expect(limit_expansion(plan.as_view(), 2usize, Op(Call, Aggregate, 1usize, 0usize, 0usize, at)))
+    share[0usize] = 0usize
+    plan = p.expansion_plan(share[:], false)
+    expect(plan.len() == 0usize)
 }

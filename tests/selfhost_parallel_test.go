@@ -79,12 +79,26 @@ func mix(x: u64) -> u64 {
     if x == 4u64 { trap() }
     return wrapping_mul(x ^ bias, 31u64)
 }
+func scramble(x: u64, salt: u64) -> u64 {
+    a := wrapping_mul(x ^ salt, 3u64)
+    b := wrapping_mul(a ^ 7u64, 9u64)
+    c := wrapping_mul(b ^ 11u64, 13u64)
+    return wrapping_mul(c ^ 15u64, 19u64)
+}
 `)
 	want := uint64(3)
 	const functions = 64
+	const repeats = 16
 	for i := 0; i < functions; i++ {
 		fmt.Fprintf(&src, "func body%d(seed: u64) -> u64 {\n x := mix(seed)\n", i)
 		want = (want ^ 17) * 31
+		for j := 0; j < repeats; j++ {
+			src.WriteString(" x = scramble(x, 5u64)\n")
+			want = (want ^ 5) * 3
+			want = (want ^ 7) * 9
+			want = (want ^ 11) * 13
+			want = (want ^ 15) * 19
+		}
 		for j := 0; j < 100; j++ {
 			fmt.Fprintf(&src, " x = wrapping_add(x ^ %du64, %du64)\n", i, j)
 			want = (want ^ uint64(i)) + uint64(j)
@@ -138,12 +152,17 @@ func mix(x: u64) -> u64 {
 	// Clang rejects missing declarations. Also catch the opposite regression
 	// where both units get every signature, even for unrelated functions.
 	symbol := regexp.MustCompile(`@f\.\d+\b`)
+	// Only scramble has two arguments. The main function can also retain
+	// calls to bodyN after Kern has inlined some of the other bodies.
+	retained := regexp.MustCompile(`call i64 @f\.\d+\(i64 %v\d+, i64 %v\d+\) noinline`)
+	kept := 0
 	declared := 0
 	for i := 0; i < 2; i++ {
 		data, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("program.ll%d.o.ll", i)))
 		if err != nil {
 			t.Fatal(err)
 		}
+		kept += len(retained.FindAll(data, -1))
 		used := make(map[string]bool)
 		var declarations []string
 		for _, line := range strings.Split(string(data), "\n") {
@@ -166,6 +185,9 @@ func mix(x: u64) -> u64 {
 	}
 	if declared == 0 {
 		t.Fatal("fixture did not exercise a cross-unit declaration")
+	}
+	if kept != functions*repeats {
+		t.Fatalf("retained %d scramble calls, want %d", kept, functions*repeats)
 	}
 	if jobs := build("1", false); jobs != "whole\n" {
 		t.Fatalf("single worker: %q", jobs)

@@ -73,7 +73,7 @@ impl Program {
     // Walk the IR once after choosing imports. An imported body needs its
     // own direct dependencies declared even if it is never inlined.
     func plan_declarations(view self, part: edit[Partition]) -> CallSites {
-        sites := CallSites { direct: Vec[bool].new(), callbacks: Vec[bool].new(), refs: Vec[AdapterRef].new() }
+        sites := CallSites { expansion: Vec[Expansion].new(), direct: Vec[bool].new(), callbacks: Vec[bool].new(), refs: Vec[AdapterRef].new() }
         sites.callbacks.resize(self.Layouts.len(), false)
         for fn in self.Funcs.as_view() { sites.direct.push(fn.caller_site) }
         part.adapters.resize(self.Funcs.len(), 0usize)
@@ -131,11 +131,12 @@ impl Program {
         if self.Funcs.len() >= 128usize { count = 4usize }
         if self.Funcs.len() >= 512usize { count = 8usize }
         part := partition(count)
-        self.emit_units(units, options, trim_prefix, target, part)
+        self.emit_units(units, options, trim_prefix, target, part, Vec[Expansion].new())
     }
 
-    func emit_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: edit[Partition]) {
+    func emit_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: edit[Partition], expansion: own Vec[Expansion]) {
         sites := self.plan_declarations(part)
+        sites.expansion = expansion
         for i in 0usize..part.count {
             part.index = i
             text := str.String.new()
@@ -164,7 +165,7 @@ impl Function {
     }
 
     func plan_imports(view self, mask: usize, share: view[]usize, seen: edit[]usize, copies: edit[]usize,
-                      layouts: view[Vec[Layout]], options: HostedCode) {
+                      layouts: view[Vec[Layout]], options: HostedCode, id: usize, plan: view[]Expansion) {
         limits := self.inline_limits(layouts, options)
         // Walk backwards. A back edge covers the steps down to its target.
         // The earliest target seen so far handles nested and disjoint loops.
@@ -179,7 +180,7 @@ impl Function {
                 if self.labels.as_view()[s.z] < head { head = self.labels.as_view()[s.z] }
             }
             if s.op != Call || share[s.x] == 0usize || (copies[s.x] & mask) != 0usize { continue }
-            if self.retain_call(i, s, limits, layouts) { continue }
+            if self.retain_call(i, s, limits, layouts, id, plan) { continue }
             if i < head && share[s.x] > SingleSiteSteps && (seen[s.x] & mask) == 0usize {
                 seen[s.x] = seen[s.x] | mask
                 continue
@@ -294,7 +295,9 @@ impl Program {
             }
         }
         self.balance_units(part, share.as_view())
+        expansion := Vec[Expansion].new()
         if options.Optimized {
+            expansion = self.expansion_plan(share.as_view(), options.Arm64)
             // Each bit records the first eligible site across all callers
             // assigned to that unit, independent of sites in other units.
             seen := Vec[usize].new()
@@ -303,9 +306,9 @@ impl Program {
             for i in 0usize..self.Funcs.len() {
                 if self.Funcs.get(i).Omitted { continue }
                 mask := 1usize << u32(part.owners.as_view()[i])
-                self.Funcs.get(i).plan_imports(mask, share.as_view(), seen.as_edit(), part.copies.as_edit(), self.Layouts, options)
+                self.Funcs.get(i).plan_imports(mask, share.as_view(), seen.as_edit(), part.copies.as_edit(), self.Layouts, options, i, expansion.as_view())
             }
         }
-        self.emit_units(units, options, trim_prefix, target, part)
+        self.emit_units(units, options, trim_prefix, target, part, expansion)
     }
 }

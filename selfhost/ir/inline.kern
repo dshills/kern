@@ -21,6 +21,73 @@ const RecordBlocks: usize = 16usize
 const WideMatchTests: usize = 16usize
 const WideMatchCalls: usize = 32usize
 
+// Count physical call sites after Kern inlining, before making any
+// cross-unit copies. A widely used arithmetic leaf can grow the native
+// program twice: first in a small helper, then again in its callers.
+struct Expansion { leaf: bool; crowded: bool; costly: bool }
+const LeafSites: usize = 1024usize
+const LeafOperations: usize = 8usize
+const RepeatedCalls: usize = 6usize
+
+func limit_expansion(plan: view[]Expansion, id: usize, s: Step) -> bool {
+    if len(plan) == 0usize || s.op != Call { return false }
+    return plan[id].crowded && (plan[s.x].leaf || plan[s.x].costly)
+}
+
+impl Function {
+    func arithmetic_leaf(view self) -> bool {
+        if self.Result < S32 || self.Result >= Float || self.labels.len() != 1usize { return false }
+        for i in 0usize..self.params {
+            slot := self.Slots.as_view()[i]
+            if slot.ty >= Float || slot.Borrowed { return false }
+        }
+        ops := 0usize
+        for s in self.code.as_view() {
+            if s.op == Wrapping || (s.op >= Add && s.op <= Mul) || (s.op >= BitAnd && s.op <= Rem) {
+                ops = ops + 1usize
+            } else if s.op != Load && s.op != Store && s.op != Literal && s.op != Return && s.op != Label { return false }
+        }
+        return ops >= LeafOperations
+    }
+}
+
+impl Program {
+    func expansion_plan(view self, share: view[]usize, arm64: bool) -> Vec[Expansion] {
+        uses := Vec[usize].new()
+        uses.resize(self.Funcs.len(), 0usize)
+        for fn in self.Funcs.as_view() {
+            if fn.Omitted { continue }
+            for s in fn.code.as_view() {
+                if s.op == Call { with n := uses.at(s.x) { n = n + 1usize } }
+            }
+        }
+        plan := Vec[Expansion].new()
+        for i in 0usize..uses.len() {
+            if uses.as_view()[i] < LeafSites || share[i] == 0usize || !self.Funcs.get(i).arithmetic_leaf() { continue }
+            if plan.len() == 0usize { plan.resize(uses.len(), zero[Expansion]()) }
+            plan.as_edit()[i].leaf = true
+        }
+        if plan.len() == 0usize { return plan }
+        for i in 0usize..self.Funcs.len() {
+            if self.Funcs.get(i).Omitted { continue }
+            calls := 0usize
+            for s in self.Funcs.get(i).code.as_view() {
+                if s.op == Call && plan.as_view()[s.x].leaf { calls = calls + 1usize }
+            }
+            // Keep small callers eligible, including loops with one site.
+            // On ARM64 retaining calls to small mutating helpers cost more
+            // at runtime. Give those helpers the full caller budget there.
+            // Aggregate builders also expand their fields at each site.
+            with row := plan.at(i) {
+                row.crowded = calls >= RepeatedCalls
+                row.costly = row.crowded || (!arm64 && calls >= 3usize) ||
+                    (calls >= 2usize && self.Funcs.get(i).Result >= Aggregate)
+            }
+        }
+        return plan
+    }
+}
+
 impl CallRange {
     func contains(view self, i: usize, s: Step) -> bool {
         return i >= self.first && i < self.end && s.op == Call && s.x == self.callee
@@ -29,8 +96,9 @@ impl CallRange {
 
 impl Function {
     // Keep the import planner and the call-site LLVM attribute in sync.
-    func retain_call(view self, i: usize, s: Step, limits: view[InlineLimits], layouts: view[Vec[Layout]]) -> bool {
-        return self.TestWrapper || limits.setup.contains(i, s) || limits.arms.contains(i, s) ||
+    func retain_call(view self, i: usize, s: Step, limits: view[InlineLimits], layouts: view[Vec[Layout]],
+                     id: usize, plan: view[]Expansion) -> bool {
+        return self.TestWrapper || limit_expansion(plan, id, s) || limits.setup.contains(i, s) || limits.arms.contains(i, s) ||
             (limits.records != 0usize && i >= limits.records && self.record_call(s, layouts))
     }
 
