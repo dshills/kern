@@ -607,6 +607,7 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 	projected := *sourcePlace
 	projected.perm = perm
 	acc := &access{pl: projected, kind: kind, start: start, end: forever, pos: x.Pos, release: info.Release, cursor: cursor}
+	acc.mutexLock = isCoreMethod(info, "Mutex", "lock")
 	_ = sourceAcc
 	f.accs = append(f.accs, acc)
 	return &result{pl: projected, isAccess: true, acc: acc, release: info.Release || (srcResult != nil && srcResult.release), t: t}
@@ -693,7 +694,7 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 					continue
 				}
 			}
-			acc := &access{pl: r.pl, kind: kind, start: f.tick(), end: forever, pos: a.Pos}
+			acc := &access{pl: r.pl, kind: kind, start: f.tick(), end: forever, pos: a.Pos, workerView: kind == accView}
 			f.accs = append(f.accs, acc)
 			st.workers = append(st.workers, workerLoan{scope: scopeSym, acc: acc})
 		default:

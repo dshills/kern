@@ -68,6 +68,12 @@ func NewLayout(kind: usize, name: view[]u8, count: usize, owned: bool) -> Layout
 }
 
 impl Layout {
+    func resolve_element(edit self, slot: usize, ty: usize) {
+        if self.Kind != Callback && self.Kind != Closure { self.Fields.push(ty); return }
+        if slot == 0usize { self.Result = ty; return }
+        with param := self.Params.at(slot - 1usize) { param.ty = ty }
+    }
+
     func callback_param(edit self, ty: usize, borrowed: bool, output: bool) {
         self.Params.push(Slot { decl: 0usize, ty: ty, Borrowed: borrowed || output, Output: output })
     }

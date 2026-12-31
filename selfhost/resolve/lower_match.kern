@@ -56,6 +56,12 @@ impl Typing {
         source := 0usize
         v := 0usize
         if owned {
+            // A match move on a Copy specialization lowers to a load.
+            // Keep the source consume even though the IR needs no move.
+            if ctx.report.active && f.ast.flagged(n, syntax.F_VIEW) && !ir.Owns(ctx.layouts, ty) {
+                base := ungroup(f, subject)
+                if f.ast.kind(base) == syntax.N_IDENT { ctx.report.record(self.id(base), 3usize, ir_span(f, base)) }
+            }
             v = self.lower_expr(f, subject, ctx, fn, errors)
             source = fn.slot(0usize, ty)
             fn.effect(ir.Store, source, v, 0usize, at)

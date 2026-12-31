@@ -1265,6 +1265,11 @@ condition that can succeed, stop the loop or propagate an error.
 arguments borrowed through a call and protect a `with` subject for the
 duration of its block. Returning a reference through a helper still fails
 if it depends on a mutex guard that will release at block exit.
+A parent may lock a mutex while a scoped worker holds a shared view of
+it. The guard freezes the mutex locally and borrows its contents separately.
+The [scoped worker tests](../tests/selfhost_types_test.go) reject a parent
+write while a worker borrows those contents, and a lock while a worker
+has exclusive access to the mutex.
 The [projection tests](../tests/selfhost_projection_ownership_test.go)
 check that a returned access stays live while a subscript evaluates its
 index or bounds. They also cover moves through borrowed fields and
@@ -1763,7 +1768,7 @@ to the hosted runtime for traps.
 | Shared ownership and synchronization | `Shared`, `Mutex` and `Condvar` constructors, including fallible forms. Clone, borrow, lock, try-acquire, unlock, wait and notify through the hosted ABI. Closure-based helpers include `Once` and `RwLock`. |
 | Hosted services | Socket and poller operations, descriptor passing, signal handling, mapped memory and OS random fills through the [hosted ABI](ir/host.kern). |
 | Child processes | Environment, working directory, spawning, pipes, signals, exit status and timeout handling through `std/process`. |
-| Function values and indirect calls | Pass free functions, explicit generic specializations and static methods as callbacks. [Closures](resolve/lower_closure.kern) borrow captures for the call. Plain callbacks can return multiple borrows tied to one input. |
+| Function values and indirect calls | Pass free functions, explicit generic specializations and static methods as callbacks. A record can contain callbacks that take or return that record, including arrays of handlers. [Closures](resolve/lower_closure.kern) borrow captures for the call. Plain callbacks can return multiple borrows tied to one input. |
 | Generic functions, structs and inherent methods | Specialization supports concrete type arguments, inferred method arguments, static constructors, `view`, `edit` and `own` receivers and generic destructors. |
 | Interface bounds | Resolve static functions and receiver methods to the implementation on the concrete type, including primitives and generic records. |
 | Raw memory and `SystemAllocator` | Typed offsets, pointer conversions, loads, stores, volatile operations, move-out, overlapping copies, single and paired accesses, sequence accesses and initializer callbacks. Allocation, zeroed allocation, reallocation and free use the hosted runtime. |

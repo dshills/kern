@@ -4,7 +4,9 @@ import "syntax"
 import "std/str"
 
 struct Alias { decl: usize; addr: usize }
-struct PendingElement { layout: usize; elem: usize; depth: usize }
+// For callback signatures slot zero is the result, then one-based
+// parameters. Other indirect layouts have a single pointee.
+struct PendingElement { layout: usize; elem: usize; depth: usize; slot: usize }
 struct Lowering nocopy {
     // Source-level analysis follows the actual prelude methods, including
     // their unsafe blocks, allocator calls and cleanup. Native execution
@@ -145,6 +147,13 @@ impl Typing {
         return chosen
     }
 
+    // Callback storage is a pointer. A record in its signature can
+    // contain the callback itself, whichever type is encountered first.
+    func signature_record(view self, t: usize, ctx: view[Lowering]) -> bool {
+        s := self.shape(t)
+        return s.tag == NAMED && ctx.records.as_view()[s.key] && !self.symbols.as_view()[s.key].prelude
+    }
+
     // Index by interned source type, never by the spelling of a struct.
     // The in-progress sentinel catches cycles before recursive layout.
     func lower_type(edit self, f: view[Unit], n: usize, t: usize, ctx: edit[Lowering], errors: edit[Diagnostics]) -> usize {
@@ -203,7 +212,7 @@ impl Typing {
             }
         } else if s.tag == PTR {
             layout = ir.NewLayout(ir.Raw, "RawPtr", 1usize, false)
-            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: s.a, depth: ctx.depth })
+            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: s.a, depth: ctx.depth, slot: 0usize })
         } else if self.system_allocator(t) {
             layout = ir.NewLayout(ir.System, "SystemAllocator", 0usize, true)
         } else if s.tag == NAMED && s.key == self.core.scope {
@@ -226,16 +235,33 @@ impl Typing {
             layout = ir.NewLayout(ir.Callback, name.as_view(), 0usize, false)
             if s.key != 0usize { layout.Kind = ir.Closure }
             layout.ReturnsAddress = borrowed_result && self.single_address(s.b)
-            if s.b != UNIT { layout.Result = self.lower_type(f, n, self.value(s.b), ctx, errors) }
+            result := self.value(s.b)
+            if s.b != UNIT && !self.signature_record(result, ctx) {
+                layout.Result = self.lower_type(f, n, result, ctx, errors)
+            }
             sources := 0usize
             args := s.a
             while args != 0usize {
                 param := self.shape(args)
                 actual := self.value(param.a)
-                ty := self.lower_type(f, n, actual, ctx, errors)
+                ty := ir.Void
+                if !self.signature_record(actual, ctx) { ty = self.lower_type(f, n, actual, ctx, errors) }
                 borrowed := (param.key == 1usize || param.key == 2usize) && self.shape(actual).tag != SLICE
                 layout.callback_param(ty, borrowed, param.key == 4usize)
                 if param.key == 1usize || param.key == 2usize { sources = sources + 1usize }
+                args = param.b
+            }
+            // Nested signatures can append layouts. Queue references only
+            // after the current callback's layout index is known.
+            if s.b != UNIT && layout.Result == ir.Void {
+                ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: result, depth: ctx.depth, slot: 0usize })
+            }
+            args = s.a
+            for i in 0usize..layout.Params.len() {
+                param := self.shape(args)
+                if self.signature_record(self.value(param.a), ctx) {
+                    ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: self.value(param.a), depth: ctx.depth, slot: i + 1usize })
+                }
                 args = param.b
             }
             if borrowed_result && sources != 1usize {
@@ -255,7 +281,7 @@ impl Typing {
             kind := ir.SharedHandle
             if self.labels.get(s.key).equals("Mutex") { kind = ir.MutexHandle }
             layout = ir.NewLayout(kind, self.labels.get(s.key).as_view(), 1usize, true)
-            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: self.shape(s.a).a, depth: ctx.depth })
+            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: self.shape(s.a).a, depth: ctx.depth, slot: 0usize })
         } else if s.tag == NAMED && self.symbols.as_view()[s.key].prelude && self.labels.get(s.key).equals("Atomic") {
             elem := self.shape(s.a).a
             if !integer(elem) && elem != BOOL {
@@ -269,10 +295,10 @@ impl Typing {
             layout.Fields.push(inner)
         } else if !ctx.source_effects && self.is_vec(t) && s.tag == NAMED {
             layout = ir.NewLayout(ir.Vector, "Vec", 0usize, true)
-            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: self.shape(s.a).a, depth: ctx.depth })
+            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: self.shape(s.a).a, depth: ctx.depth, slot: 0usize })
         } else if !ctx.source_effects && self.is_box(t) && s.tag == NAMED {
             layout = ir.NewLayout(ir.Heap, "Box", 1usize, true)
-            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: self.shape(s.a).a, depth: ctx.depth })
+            ctx.pending.push(PendingElement { layout: ctx.layouts.len(), elem: self.shape(s.a).a, depth: ctx.depth, slot: 0usize })
         } else if s.tag == NAMED && ctx.records.as_view()[s.key] {
             name := str.String.new()
             self.describe(t, name)
@@ -350,7 +376,7 @@ impl Typing {
                 child := self.lower_type(f, n, p.elem, ctx, errors)
                 ctx.depth = 0usize
                 if errors.len() != 0usize { return ir.Void }
-                with descriptor := ctx.layouts.at(p.layout) { descriptor.Fields.push(child) }
+                ctx.layouts.at(p.layout).resolve_element(p.slot, child)
                 i = i + 1usize
             }
             ctx.pending.clear()

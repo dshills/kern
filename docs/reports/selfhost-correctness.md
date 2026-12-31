@@ -14,7 +14,9 @@ accepted it. Agreement alone would have missed the bug.
 
 The [ownership tests](../../tests/selfhost_explain_test.go) compare all
 fields returned by `explain-ownership` on 183 run, 115 trap and 28 concurrency
-fixtures. They also check declarations and byte ranges against the source.
+fixtures plus 31 example entry files. Each file is checked in its own
+directory so local imports resolve. The tests also check declarations and
+byte ranges against the source.
 The Go reference used to assign an inner variable's drop to a shadowed
 outer variable. The Kern report could miss the assignment that destroyed
 a previous value. Both reports now use declaration identity and prefer the
@@ -28,6 +30,23 @@ compiler reads type signatures and produce no executable instructions.
 The [IR tests](../../tests/selfhost_ir_test.go) compile the marker fixture
 without running it and check both accepting and rejecting conditional
 `Send` and `Share` examples through IR and LLVM emission.
+
+Four examples exposed problems that the smaller fixtures missed. On
+macOS arm64 and Linux x86-64, each printed its expected output in both
+debug and release builds.
+
+| Example | What changed |
+| --- | --- |
+| `ksum` | The Go compiler now uses the resolved slice permission. Slicing an array passed by value creates a view even though the parameter occupies a local slot. |
+| `kdb` | Kern records the consume in `match move` when a generic specialization uses a Copy type and needs only a load. |
+| `ksearch` | A scoped worker can share a mutex with a parent that locks it. The guard gives exclusive access to the protected value. Borrowing that value across unlock still fails. |
+| `ksim` | Kern defers record references in callback signatures until the containing layout is complete. The simulator can store a table of handlers that take the simulator's state. |
+
+The [native comparisons](../../tests/selfhost_diff_test.go) check the
+counter after a scoped join and call through a table whose record also
+has a callback returning that record. Both programs must print `42`.
+The [validator tests](../../selfhost/ir/validate_test.kern) reject
+out-of-range references and cycles between callback signatures.
 
 ## Interpreted execution
 

@@ -514,11 +514,13 @@ func (fl *fnLower) slice(x *ast.SliceExpr) operand {
 	base := fl.materialize(fl.expr(x.X, nil))
 	usize := &resolve.Prim{Name: "usize"}
 	var seq ir.Place
+	perm := base.perm
 	switch {
 	case base.isPlace():
 		seq = base.pl
 	case base.access != nil:
 		seq = ir.Place{Access: base.access}
+		perm = permOf(base.access)
 	default:
 		fl.fail(x.Pos, "slice of a non-place")
 	}
@@ -542,10 +544,16 @@ func (fl *fnLower) slice(x *ast.SliceExpr) operand {
 	fl.pendingAccs = fl.pendingAccs[:pending]
 	fl.emit(&ir.CheckBounds{Lo: lo, Hi: hi, Len: ln, Prov: ir.RuntimeChecked, Pos: x.Pos})
 	t := fl.typeOf(x)
+	// A by-value parameter can occupy a writable slot but yield a view.
+	// Conversely, a closure may capture a mutable array read-only.
+	// A slice must respect both the expression and its actual base.
+	if a, ok := t.(*resolve.Access); ok && a.Edit && perm != ast.ConvEdit {
+		t = &resolve.Access{Seq: a.Seq, Elem: a.Elem}
+	}
 	v := fl.newValue(t)
 	np := seq
 	np.Path = append(append([]ir.PathElem{}, seq.Path...), ir.PathElem{Kind: ir.PathSlice, Lo: lo, Hi: hi})
-	fl.emit(&ir.AccessBegin{Dst: v, Edit: permOf2(base) == ast.ConvEdit, Place: np, Pos: x.Pos})
+	fl.emit(&ir.AccessBegin{Dst: v, Edit: permOf(v) == ast.ConvEdit, Place: np, Pos: x.Pos})
 	if base.access != nil && base.ownsAccess {
 		// Keep any release hook (and chained parent accesses) or tied
 		// temporaries alive until this sub-slice ends, while ending a
@@ -559,16 +567,6 @@ func (fl *fnLower) slice(x *ast.SliceExpr) operand {
 		}
 	}
 	return operand{access: v, ownsAccess: true}
-}
-
-func permOf2(o operand) ast.Conv {
-	if o.isPlace() {
-		return o.perm
-	}
-	if o.access != nil {
-		return permOf(o.access)
-	}
-	return ast.ConvView
 }
 
 func (fl *fnLower) binary(x *ast.Binary) operand {

@@ -139,6 +139,13 @@ func reset() {
     a = Vec[u8].new()
     a.push(2u8)
 }
+func inspect(data: [2]u8) {
+    with part := data[0usize:1usize] { first := part[0usize] }
+}
+func consume[T](item: own Option[T]) {
+    match move item { Some(v) => {}; None => {} }
+}
+func demo() { consume[u8](Some(1u8)) }
 `
 	write("app.kern", src)
 	// Check against the actual declarations. Matching by spelling alone
@@ -180,6 +187,14 @@ func reset() {
 		a.Accesses[2].Kind != "edit" || a.Accesses[2].Span.Start != strings.Index(src, "a.push(2") {
 		t.Fatal(a)
 	}
+	// A by-value array parameter yields a view, even in a local slot.
+	if p := places(24); len(p.Accesses) != 1 || p.Accesses[0].Kind != "view" {
+		t.Fatal(p)
+	}
+	// A Copy instantiation still consumes the explicitly moved subject.
+	if p := places(27); len(p.Accesses) != 1 || p.Accesses[0].Kind != "consume" || p.Accesses[0].Span != p.Loc.Span {
+		t.Fatal(p)
+	}
 }
 
 func TestSelfhostExplainOwnershipErrors(t *testing.T) {
@@ -216,23 +231,26 @@ func TestSelfhostExplainOwnershipErrors(t *testing.T) {
 // Inspect hosted fixtures without executing them. Check declarations
 // independently so agreement cannot hide missing variables.
 func TestSelfhostExplainOwnershipCorpus(t *testing.T) {
-	dir, write, _ := selfhostJSONProject(t)
 	var files []string
-	for _, group := range []string{"run", "trap", "concurrency"} {
+	for _, group := range []string{"run", "trap", "concurrency", "../examples/*"} {
 		paths, err := filepath.Glob(filepath.Join(group, "*.kern"))
 		if err != nil || len(paths) == 0 {
 			t.Fatalf("%s fixtures: %v", group, err)
 		}
-		files = append(files, paths...)
+		for _, path := range paths {
+			if !project.TestFile(path) {
+				files = append(files, path)
+			}
+		}
 	}
-	const name = "app.kern"
 	for _, path := range files {
-		t.Run(filepath.ToSlash(path), func(t *testing.T) {
+		t.Run(strings.TrimPrefix(filepath.ToSlash(path), "../"), func(t *testing.T) {
 			src, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			write(name, string(src))
+			// Keep the project directory so imports in examples resolve.
+			dir, name := filepath.Dir(path), filepath.Base(path)
 			req, err := json.Marshal(diag.Request{
 				SchemaVersion: diag.SchemaVersion, Command: explainCommand, Files: []string{name},
 				Span: &diag.RequestSpan{File: name, End: len(src)},

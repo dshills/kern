@@ -58,7 +58,10 @@ impl Typing {
         if st.loans.len() != 0usize {
             // A worker can still be using storage after its local alias
             // has gone out of scope. Compare the original paths as well.
-            if self.worker_conflict(f, st, self.storage_root(f, path), path, write) { return Overlap { found: true, binding: 0usize } }
+            // Locking through a shared view can coexist with a worker's
+            // view. The local freeze and an exclusive worker still apply.
+            exclusive := write && !self.mutex_lock(f, path)
+            if self.worker_conflict(f, st, self.storage_root(f, path), path, exclusive) { return Overlap { found: true, binding: 0usize } }
         }
         return self.overlaps_active(f, st, root, path, write, mark)
     }

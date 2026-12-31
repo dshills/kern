@@ -379,6 +379,40 @@ func main() {
 	checkOutputTrace(t, src, want.Bytes())
 }
 
+// A callback in a table can refer back to the enclosing record through
+// either side of its signature without increasing the size of the record.
+func TestSelfhostRecursiveCallback(t *testing.T) {
+	checkOutputTrace(t, `module demo
+struct State { value: u64; step: [1]func(edit[State]) -> u64; reset: func() -> State }
+func advance(s: edit[State]) -> u64 { s.value = s.value + 2u64; return s.value }
+func build() -> State { return State { value: 40u64, step: [advance], reset: build } }
+func main() {
+    first := build()
+    s := first.reset()
+    f := s.step[0usize]
+    print_u64(f(s))
+}
+`, []byte("42"))
+}
+
+func TestSelfhostScopedMutex(t *testing.T) {
+	checkOutputTrace(t, `module demo
+func bump(m: view[Mutex[u64]]) { with g := m.lock() { g = g + 1u64 } }
+func run(m: view[Mutex[u64]]) -> Result[(), SpawnErr] {
+    with s := thread.scope() {
+        j := s.spawn(bump, m)?
+        with g := m.lock() { g = g + 1u64 }
+    }
+    return Ok(())
+}
+func main() {
+    m := Mutex[u64].new(40u64)
+    match run(m) { Ok(done) => {}; Err(e) => { trap() } }
+    with g := m.lock() { print_u64(copy(g)) }
+}
+`, []byte("42"))
+}
+
 func checkOutputTrace(t *testing.T, src string, want []byte) {
 	t.Helper()
 	if !native.Available() {

@@ -672,6 +672,9 @@ func fill(x: out u8) { x = 1 }
 			{"parent read method", "", "j := s.spawn(inspect, v)?; n := v.len()"},
 			{"parent read before spawn", "", "x = read(x); j := s.spawn(write, x)?"},
 			{"parent closure", "ACC_CONFLICT", "j := s.spawn(write, x)?; run(|| { n := x })"},
+			{"lock in parent", "", "j := s.spawn(observe, m)?; with g := m.lock() { g = 1 }"},
+			{"lock in callback", "", "j := s.spawn(observe, m)?; run(|| { with g := m.lock() { g = 1 } })"},
+			{"guard freezes mutex locally", "ACC_CONFLICT", "j := s.spawn(observe, m)?; with g := m.lock() { observe(m) }"},
 			{"outer projected storage", "", "with v := project(x) { j := s.spawn(read, v)? }"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -679,6 +682,7 @@ func fill(x: out u8) { x = 1 }
 func both(x: edit[u8], n: u8) { x = n }
 func scan(xs: view[]u8) {}
 func inspect(xs: view[Vec[u8]]) {}
+func observe(m: view[Mutex[u8]]) {}
 func run(fn: closure()) { fn() }
 func project(x: view[u8]) -> view[u8] { return x }
 func f(c: bool, i: usize, m: view[Mutex[u8]], opt: Option[u8]) -> Result[(), SpawnErr] {
@@ -693,6 +697,12 @@ func f(c: bool, i: usize, m: view[Mutex[u8]], opt: Option[u8]) -> Result[(), Spa
 		}
 		t.Run("outer guard and parent after join", func(t *testing.T) {
 			check(t, workers+"func f(m: view[Mutex[u8]]) { with g := m.lock() { with s := thread.scope() { j := s.spawn(write, g) }; g = 2 } }", "")
+		})
+		t.Run("worker borrows guard contents", func(t *testing.T) {
+			check(t, workers+"func f(m: view[Mutex[u8]]) { with g := m.lock() { with s := thread.scope() { j := s.spawn(read, g); g = 2 } } }", "ACC_CONFLICT")
+		})
+		t.Run("worker borrows mutex exclusively", func(t *testing.T) {
+			check(t, "func use(m: edit[Mutex[u8]]) {}\nfunc f(m: edit[Mutex[u8]]) { with s := thread.scope() { j := s.spawn(use, m); with g := m.lock() { g = 2 } } }", "ACC_CONFLICT")
 		})
 	})
 	// The seed currently misses cross-iteration conflicts and borrows

@@ -22,6 +22,15 @@ func packable(layouts: view[Vec[Layout]], ty: usize) -> bool {
     return true
 }
 
+// Signature references do not contribute inline storage. Only record
+// and union references can be forward, never an unbound or cyclic signature.
+func signature_type(layouts: view[Vec[Layout]], owner: usize, ty: usize) -> bool {
+    if ty < owner { return true }
+    if ty - Aggregate >= layouts.len() { return false }
+    kind := layouts.get(ty - Aggregate).Kind
+    return kind == Record || kind == Tagged
+}
+
 impl Layout {
     func matches(view self, fn: view[Function]) -> bool {
         if self.Kind != Callback || fn.ClosureType != Void || fn.ReturnsAddress != self.ReturnsAddress || fn.Result != self.Result || fn.params != self.Params.len() || fn.Slots.len() < fn.params { return false }
@@ -80,10 +89,10 @@ impl Layout {
             return elem != Void && elem < Aggregate + p.Layouts.len() && !sequence(p.Layouts, elem) && !access_group(p.Layouts, elem) && !closure_type(p.Layouts, elem)
         }
         if self.Kind == Callback || self.Kind == Closure {
-            if self.Owned || self.Destructor != 0usize || self.Fields.len() != 0usize || self.Result >= ty || closure_type(p.Layouts, self.Result) { return false }
+            if self.Owned || self.Destructor != 0usize || self.Fields.len() != 0usize || !signature_type(p.Layouts, ty, self.Result) || closure_type(p.Layouts, self.Result) { return false }
             sources := 0usize
             for arg in self.Params.as_view() {
-                if arg.ty == Void || arg.ty >= ty || access_group(p.Layouts, arg.ty) || (arg.Output && !arg.Borrowed) || (arg.Borrowed && sequence(p.Layouts, arg.ty)) { return false }
+                if arg.ty == Void || !signature_type(p.Layouts, ty, arg.ty) || access_group(p.Layouts, arg.ty) || (arg.Output && !arg.Borrowed) || (arg.Borrowed && sequence(p.Layouts, arg.ty)) { return false }
                 if !arg.Output && (arg.Borrowed || sequence(p.Layouts, arg.ty)) { sources = sources + 1usize }
             }
             descriptor := sequence(p.Layouts, self.Result) || access_group(p.Layouts, self.Result)

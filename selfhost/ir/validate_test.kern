@@ -366,6 +366,26 @@ func test_ir_output_drop() {
     expect(!fn.validate(p))
 }
 
+func test_ir_callback_record_reference() {
+    p := New()
+    p.Layouts.push(NewLayout(Callback, "first", 0usize, false))
+    p.Layouts.push(NewLayout(Record, "state", 0usize, false))
+    p.Layouts.push(NewLayout(Callback, "later", 0usize, false))
+    sig := NewLayout(Callback, "step", 0usize, false)
+    sig.callback_param(Aggregate + 1usize, true, false)
+    sig.Result = Aggregate + 1usize
+    expect(sig.valid(Aggregate, p))
+    sig.Result = Aggregate
+    expect(!sig.valid(Aggregate, p))
+    sig.Result = Aggregate + p.Layouts.len()
+    expect(!sig.valid(Aggregate, p))
+    sig.Result = Void
+    sig.resolve_element(1usize, Aggregate + 2usize)
+    expect(!sig.valid(Aggregate, p))
+    sig.resolve_element(1usize, Aggregate + p.Layouts.len())
+    expect(!sig.valid(Aggregate, p))
+}
+
 func test_ir_callback_abi() {
     p := New()
     p.Files.push(Source("test.kern", ""))

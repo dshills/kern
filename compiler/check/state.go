@@ -118,12 +118,14 @@ func (k accKind) String() string {
 // access is one live access interval within a statement (or an enclosing
 // binding, with an unbounded interval).
 type access struct {
-	pl      place
-	kind    accKind
-	start   int
-	end     int
-	pos     ast.Pos
-	release bool // carries a pending release function
+	pl         place
+	kind       accKind
+	start      int
+	end        int
+	pos        ast.Pos
+	release    bool // carries a pending release function
+	workerView bool // shared borrow lasting until a scoped worker joins
+	mutexLock  bool // edit of the protected value returned by Mutex.lock
 	// note, on the freeze of a match arm, is the related span the conflict
 	// it causes is reported with (specs/match-bindings M7)
 	note *diag.Related
@@ -236,6 +238,11 @@ func conflicts(a, b *access) bool {
 	}
 	if a.kind == accFreeze || b.kind == accFreeze {
 		return true
+	}
+	// A lock borrows the mutex by view and serializes access to its
+	// contents. Keep the local freeze and any exclusive worker borrow.
+	if (a.workerView && b.mutexLock) || (b.workerView && a.mutexLock) {
+		return false
 	}
 	return a.kind != accView || b.kind != accView
 }

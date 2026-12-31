@@ -16,7 +16,11 @@ impl Typing {
         if f.ast.kind(x) != syntax.N_IDENT { return false }
         binding := self.symbol(x)
         if binding.kind != syntax.N_NAME || binding.source == 0usize { return false }
-        call := binding.source
+        return self.mutex_lock(f, binding.source)
+    }
+
+    func mutex_lock(view self, f: view[Unit], expr: usize) -> bool {
+        call := ungroup(f, expr)
         return f.ast.kind(call) == syntax.N_CALL && self.core_owner(call, "Mutex") &&
             str.equal(f.ast.spelling(f.ast.child(call, 0usize)), "lock")
     }
