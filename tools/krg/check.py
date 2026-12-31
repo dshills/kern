@@ -129,8 +129,58 @@ def check(binary, root):
         assert sorted(serial[1].splitlines()) == sorted(parallel[1].splitlines())
     finally:
         shutil.rmtree(many)
+    check_options(binary, root)
     check_walk(binary, root)
     print("Passed native CLI, JSON, traversal and worker checks")
+
+
+def check_options(binary, root):
+    def refused(args, message):
+        got = run(binary, root, args)
+        assert got == (2, b"", f"krg: {message}\n".encode()), (args, got)
+
+    def hits(args, output, data=b""):
+        got = run(binary, root, args, data)
+        assert got == (0, output, b""), (args, got)
+
+    # A diagnostic quotes the whole argument, not just the option's name.
+    for arg in ("--bogus", "---", "-z", "-nz", "-n-", "-n=", "-nz=x", "-n\u00e9", "--Files", "--file-"):
+        refused([arg, "hit"], "unknown option: " + arg)
+    for arg in ("--bogus=x", "--bogus=", "--=x", "--=", "---=x", "--count=1", "--count=", "--help=x"):
+        refused([arg, "hit"], "unexpected value for " + arg)
+    for arg in ("-e", "-ne", "--regexp", "-m", "--max-count", "--color", "-uuj"):
+        refused([arg], "missing value for " + arg)
+    refused(["-m", "", "hit"], "expected a nonnegative integer, got ")
+    refused(["--max-count=", "hit"], "expected a nonnegative integer, got ")
+    refused(["-m=1", "hit"], "expected a nonnegative integer, got =1")
+    refused(["-j257", "hit"], "value too large: 257")
+    refused(["-e", "--bogus", "-t", "--"], "unknown file type: --")
+
+    # Options take effect in order, so the first problem or exit wins.
+    refused(["-m", "x", "--bogus"], "expected a nonnegative integer, got x")
+    refused(["--bogus", "-m", "x"], "unknown option: --bogus")
+    refused(["-tnope", "--help"], "unknown file type: nope")
+    hits(["-nV", "--bogus"], b"krg 0.1 (Kern)\n")
+    hits(["--version", "-e"], b"krg 0.1 (Kern)\n")
+    got = run(binary, root, ["-Vz"])
+    assert got == (0, b"krg 0.1 (Kern)\n", b""), got
+
+    # Clusters, attached and detached values, and values that look like options.
+    for args in (["-nm1"], ["-nm", "1"], ["-n", "--max-count=1"], ["-n", "--max-count", "1"]):
+        hits([*args, "hit", "sample"], b"2:hit one hit\n")
+        hits(["hit", *args, "sample"], b"2:hit one hit\n")
+        hits(["hit", "sample", *args], b"2:hit one hit\n")
+    hits(["-ce", "-n", "-"], b"1\n", b"a-n\nb\n")
+    hits(["-F", "-e=x"], b"a=x\n", b"a=x\nx\n")
+    hits(["-F", "--regexp=a=b"], b"a=b\n", b"a=b\na\n")
+    hits(["-Fe", "--", "-"], b"x--\n", b"x--\ny\n")
+    hits(["-c", "--regexp="], b"2\n", b"a\nb\n")
+    hits(["-c", ""], b"2\n", b"a\nb\n")
+    hits(["-r", "", "-o", "hit", "sample"], b"\n\n\n\n")
+    # After "--" everything is positional, including another "--".
+    hits(["-F", "--", "--", "-"], b"x--\n", b"x--\ny\n")
+    hits(["match", "--", "-name"], b"match\n")
+    print("Passed option parsing and diagnostic checks")
 
 
 def check_walk(binary, root):

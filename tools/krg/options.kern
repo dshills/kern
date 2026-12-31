@@ -1,4 +1,5 @@
 module krg
+import "std/cli"
 import "std/io"
 import "std/str"
 
@@ -46,6 +47,7 @@ struct Flags {
 }
 struct Args {
     flags: Flags
+    explicit: bool  // -e or -f was given, so no positional pattern
     replacement: str.String
     patterns: Vec[str.String]
     paths: Vec[str.String]
@@ -134,198 +136,157 @@ func read_patterns(dst: edit[Vec[str.String]], path: view[]u8) -> Result[(), i32
     return Ok(())
 }
 
-// Short options use ASCII. Long-only options have codes above 127.
-const opt_null: u8 = 48u8  // -0
-const opt_after_context: u8 = 65u8  // -A
-const opt_before_context: u8 = 66u8  // -B
-const opt_context: u8 = 67u8  // -C
-const opt_fixed_strings: u8 = 70u8  // -F
-const opt_with_filename: u8 = 72u8  // -H
-const opt_no_filename: u8 = 73u8  // -I
-const opt_follow: u8 = 76u8  // -L
-const opt_no_line_number: u8 = 78u8  // -N
-const opt_smart_case: u8 = 83u8  // -S
-const opt_type_not: u8 = 84u8  // -T
-const opt_version: u8 = 86u8  // -V
-const opt_text: u8 = 97u8  // -a
-const opt_count: u8 = 99u8  // -c
-const opt_max_depth: u8 = 100u8  // -d
-const opt_regexp: u8 = 101u8  // -e
-const opt_file: u8 = 102u8  // -f
-const opt_glob: u8 = 103u8  // -g
-const opt_help: u8 = 104u8  // -h
-const opt_ignore_case: u8 = 105u8  // -i
-const opt_threads: u8 = 106u8  // -j
-const opt_files_with_matches: u8 = 108u8  // -l
-const opt_max_count: u8 = 109u8  // -m
-const opt_line_number: u8 = 110u8  // -n
-const opt_only_matching: u8 = 111u8  // -o
-const opt_quiet: u8 = 113u8  // -q
-const opt_replace: u8 = 114u8  // -r
-const opt_case_sensitive: u8 = 115u8  // -s
-const opt_type: u8 = 116u8  // -t
-const opt_unrestricted: u8 = 117u8  // -u
-const opt_invert_match: u8 = 118u8  // -v
-const opt_word_regexp: u8 = 119u8  // -w
-const opt_line_regexp: u8 = 120u8  // -x
-const opt_files: u8 = 128u8
-const opt_files_without_match: u8 = 129u8
-const opt_count_matches: u8 = 130u8
-const opt_column: u8 = 131u8
-const opt_hidden: u8 = 132u8
-const opt_no_ignore: u8 = 133u8
-const opt_no_ignore_vcs: u8 = 134u8
-const opt_no_ignore_parent: u8 = 135u8
-const opt_heading: u8 = 136u8
-const opt_no_heading: u8 = 137u8
-const opt_no_messages: u8 = 138u8
-const opt_type_list: u8 = 139u8
-const opt_color: u8 = 141u8
-const opt_sort: u8 = 142u8
-const opt_binary: u8 = 143u8
-const opt_line_buffered: u8 = 144u8
-const opt_json: u8 = 145u8
-
-// All spellings use the same handlers, including clustered short switches.
-func long_code(s: view[]u8) -> u8 {
-    if str.equal(s, "null") { return opt_null }
-    if str.equal(s, "files") { return opt_files }
-    if str.equal(s, "files-without-match") { return opt_files_without_match }
-    if str.equal(s, "count-matches") { return opt_count_matches }
-    if str.equal(s, "column") { return opt_column }
-    if str.equal(s, "hidden") { return opt_hidden }
-    if str.equal(s, "no-ignore") { return opt_no_ignore }
-    if str.equal(s, "no-ignore-vcs") { return opt_no_ignore_vcs }
-    if str.equal(s, "no-ignore-parent") { return opt_no_ignore_parent }
-    if str.equal(s, "heading") { return opt_heading }
-    if str.equal(s, "no-heading") { return opt_no_heading }
-    if str.equal(s, "no-messages") { return opt_no_messages }
-    if str.equal(s, "type-list") { return opt_type_list }
-    if str.equal(s, "color") { return opt_color }
-    if str.equal(s, "sort") { return opt_sort }
-    if str.equal(s, "follow") { return opt_follow }
-    if str.equal(s, "json") { return opt_json }
-    if str.equal(s, "replace") { return opt_replace }
-    if str.equal(s, "binary") { return opt_binary }
-    if str.equal(s, "line-buffered") { return opt_line_buffered }
-    if str.equal(s, "help") { return opt_help }
-    if str.equal(s, "version") { return opt_version }
-    if str.equal(s, "ignore-case") { return opt_ignore_case }
-    if str.equal(s, "case-sensitive") { return opt_case_sensitive }
-    if str.equal(s, "smart-case") { return opt_smart_case }
-    if str.equal(s, "fixed-strings") { return opt_fixed_strings }
-    if str.equal(s, "word-regexp") { return opt_word_regexp }
-    if str.equal(s, "line-regexp") { return opt_line_regexp }
-    if str.equal(s, "invert-match") { return opt_invert_match }
-    if str.equal(s, "line-number") { return opt_line_number }
-    if str.equal(s, "no-line-number") { return opt_no_line_number }
-    if str.equal(s, "with-filename") { return opt_with_filename }
-    if str.equal(s, "no-filename") { return opt_no_filename }
-    if str.equal(s, "only-matching") { return opt_only_matching }
-    if str.equal(s, "count") { return opt_count }
-    if str.equal(s, "files-with-matches") { return opt_files_with_matches }
-    if str.equal(s, "quiet") { return opt_quiet }
-    if str.equal(s, "text") { return opt_text }
-    if str.equal(s, "unrestricted") { return opt_unrestricted }
-    if str.equal(s, "regexp") { return opt_regexp }
-    if str.equal(s, "file") { return opt_file }
-    if str.equal(s, "glob") { return opt_glob }
-    if str.equal(s, "type") { return opt_type }
-    if str.equal(s, "type-not") { return opt_type_not }
-    if str.equal(s, "max-count") { return opt_max_count }
-    if str.equal(s, "after-context") { return opt_after_context }
-    if str.equal(s, "before-context") { return opt_before_context }
-    if str.equal(s, "context") { return opt_context }
-    if str.equal(s, "threads") { return opt_threads }
-    if str.equal(s, "max-depth") { return opt_max_depth }
-    return 0u8
+union Switch {
+    AfterContext
+    BeforeContext
+    Binary
+    CaseSensitive
+    Color
+    Column
+    Context
+    Count
+    CountMatches
+    File
+    Files
+    FilesWithMatches
+    FilesWithoutMatch
+    FixedStrings
+    Follow
+    Glob
+    Heading
+    Help
+    Hidden
+    IgnoreCase
+    InvertMatch
+    Json
+    LineBuffered
+    LineNumber
+    LineRegexp
+    MaxCount
+    MaxDepth
+    NoFilename
+    NoHeading
+    NoIgnore
+    NoIgnoreParent
+    NoIgnoreVcs
+    NoLineNumber
+    NoMessages
+    Null
+    OnlyMatching
+    Quiet
+    Regexp
+    Replace
+    SmartCase
+    Sort
+    Text
+    Threads
+    Type
+    TypeList
+    TypeNot
+    Unrestricted
+    Version
+    WithFilename
+    WordRegexp
 }
 
-func takes_value(c: u8) -> bool {
-    if c == opt_replace || c == opt_color || c == opt_sort { return true }
-    if c == opt_regexp || c == opt_file || c == opt_glob { return true }
-    if c == opt_type || c == opt_type_not || c == opt_max_count { return true }
-    if c == opt_after_context || c == opt_before_context || c == opt_context { return true }
-    return c == opt_threads || c == opt_max_depth
+// apply acts on one option. s is its value, empty for a flag. Err is the exit
+// status, 0 after --help, --version or --type-list has printed.
+func apply(o: edit[Args], id: Switch, s: view[]u8) -> Result[(), i32] {
+    match id {
+        Follow => o.flags.follow = true
+        Json => o.flags.events = true
+        Binary => o.flags.binary = true
+        LineBuffered => o.flags.line_buffered = true
+        Null => o.flags.null_sep = true
+        Files => o.flags.mode = files
+        FilesWithoutMatch => o.flags.mode = missing
+        FilesWithMatches => o.flags.mode = names
+        Count => o.flags.mode = count
+        CountMatches => o.flags.mode = occurrences
+        Column => { o.flags.column = true; o.flags.number = true }
+        Hidden => o.flags.hidden = true
+        NoIgnore => o.flags.no_ignore = true
+        NoIgnoreVcs => o.flags.no_vcs = true
+        NoIgnoreParent => o.flags.parents = false
+        Heading => o.flags.heading = true
+        NoHeading => o.flags.heading = false
+        NoMessages => o.flags.silent = true
+        IgnoreCase => { o.flags.fold = true; o.flags.smart = false }
+        CaseSensitive => { o.flags.fold = false; o.flags.smart = false }
+        SmartCase => o.flags.smart = true
+        FixedStrings => o.flags.fixed = true
+        WordRegexp => o.flags.word = true
+        LineRegexp => o.flags.exact = true
+        InvertMatch => o.flags.invert = true
+        LineNumber => o.flags.number = true
+        NoLineNumber => o.flags.number = false
+        WithFilename => { o.flags.force_name = true; o.flags.filename = true }
+        NoFilename => { o.flags.force_name = true; o.flags.filename = false }
+        OnlyMatching => o.flags.only = true
+        Quiet => o.flags.quiet = true
+        Text => o.flags.text = true
+        Unrestricted => {
+            if !o.flags.no_ignore { o.flags.no_ignore = true } else if !o.flags.hidden { o.flags.hidden = true } else {
+                o.flags.text = true
+            }
+        }
+        TypeList => { list_types(); return Err(0i32) }
+        Help => { help(); return Err(0i32) }
+        Version => { print_str("krg 0.1 (Kern)\n"); return Err(0i32) }
+        Replace => { o.flags.subst = true; o.replacement = str.String.from(s) }
+        Regexp => { o.explicit = true; o.patterns.push(str.String.from(s)) }
+        File => { o.explicit = true; read_patterns(o.patterns, s)? }
+        Glob => o.globs.push(str.String.from(s))
+        Type => o.types.push(known_type(s)?)
+        TypeNot => o.excludes.push(known_type(s)?)
+        Color => {
+            if str.equal(s, "auto") { o.flags.color = io.is_terminal(io.Stream.Stdout) } else if str.equal(s, "always") {
+                o.flags.color = true
+            } else if str.equal(s, "never") { o.flags.color = false } else { return Err(problem("invalid color mode: ", s)) }
+        }
+        Sort => {
+            if !str.equal(s, "path") { return Err(problem("expected --sort path, got ", s)) }
+            o.flags.sorted = true
+        }
+        Threads => o.flags.jobs = number(s, 256u64)?
+        MaxCount => o.flags.limit = number(s, 4294967295u64)?
+        MaxDepth => o.flags.depth = number(s, 4294967295u64)?
+        AfterContext => o.flags.after = number(s, 4294967295u64)?
+        BeforeContext => o.flags.before = number(s, 4294967295u64)?
+        Context => { n := number(s, 4294967295u64)?; o.flags.after = n; o.flags.before = n }
+    }
+    return Ok(())
 }
 
-func toggle(f: edit[Flags], c: u8) -> Result[(), i32] {
-    if c == opt_follow { f.follow = true; return Ok(()) }
-    if c == opt_json { f.events = true; return Ok(()) }
-    if c == opt_binary { f.binary = true; return Ok(()) }
-    if c == opt_line_buffered { f.line_buffered = true; return Ok(()) }
-    if c == opt_null { f.null_sep = true; return Ok(()) }
-    if c == opt_files { f.mode = files; return Ok(()) }
-    if c == opt_files_without_match { f.mode = missing; return Ok(()) }
-    if c == opt_count_matches { f.mode = occurrences; return Ok(()) }
-    if c == opt_column { f.column = true; f.number = true; return Ok(()) }
-    if c == opt_hidden { f.hidden = true; return Ok(()) }
-    if c == opt_no_ignore { f.no_ignore = true; return Ok(()) }
-    if c == opt_no_ignore_vcs { f.no_vcs = true; return Ok(()) }
-    if c == opt_no_ignore_parent { f.parents = false; return Ok(()) }
-    if c == opt_heading { f.heading = true; return Ok(()) }
-    if c == opt_no_heading { f.heading = false; return Ok(()) }
-    if c == opt_no_messages { f.silent = true; return Ok(()) }
-    if c == opt_type_list { list_types(); return Err(0i32) }
-    if c == opt_help { help(); return Err(0i32) }
-    if c == opt_version { print_str("krg 0.1 (Kern)\n"); return Err(0i32) }
-    if c == opt_ignore_case { f.fold = true; f.smart = false; return Ok(()) }
-    if c == opt_case_sensitive { f.fold = false; f.smart = false; return Ok(()) }
-    if c == opt_smart_case { f.smart = true; return Ok(()) }
-    if c == opt_fixed_strings { f.fixed = true; return Ok(()) }
-    if c == opt_word_regexp { f.word = true; return Ok(()) }
-    if c == opt_line_regexp { f.exact = true; return Ok(()) }
-    if c == opt_invert_match { f.invert = true; return Ok(()) }
-    if c == opt_line_number { f.number = true; return Ok(()) }
-    if c == opt_no_line_number { f.number = false; return Ok(()) }
-    if c == opt_with_filename { f.force_name = true; f.filename = true; return Ok(()) }
-    if c == opt_no_filename { f.force_name = true; f.filename = false; return Ok(()) }
-    if c == opt_only_matching { f.only = true; return Ok(()) }
-    if c == opt_count { f.mode = count; return Ok(()) }
-    if c == opt_files_with_matches { f.mode = names; return Ok(()) }
-    if c == opt_quiet { f.quiet = true; return Ok(()) }
-    if c == opt_text { f.text = true; return Ok(()) }
-    if c == opt_unrestricted {
-        if !f.no_ignore { f.no_ignore = true } else if !f.hidden { f.hidden = true } else { f.text = true }
-        return Ok(())
-    }
-    return Err(2i32)
-}
-
-func value(o: edit[Args], c: u8, s: view[]u8) -> Result[(), i32] {
-    if c == opt_replace { o.flags.subst = true; o.replacement = str.String.from(s); return Ok(()) }
-    if c == opt_regexp { o.patterns.push(str.String.from(s)); return Ok(()) }
-    if c == opt_file { return read_patterns(o.patterns, s) }
-    if c == opt_glob { o.globs.push(str.String.from(s)); return Ok(()) }
-    if c == opt_type || c == opt_type_not {
-        glob := type_glob(s)
-        if glob.len() == 0usize { return Err(problem("unknown file type: ", s)) }
-        if c == opt_type { o.types.push(glob) } else { o.excludes.push(glob) }
-        return Ok(())
-    }
-    if c == opt_color {
-        if str.equal(s, "auto") { o.flags.color = io.is_terminal(io.Stream.Stdout) } else if str.equal(s, "always") {
-            o.flags.color = true
-        } else if str.equal(s, "never") { o.flags.color = false } else { return Err(problem("invalid color mode: ", s)) }
-        return Ok(())
-    }
-    if c == opt_sort {
-        if !str.equal(s, "path") { return Err(problem("expected --sort path, got ", s)) }
-        o.flags.sorted = true
-        return Ok(())
-    }
+func number(s: view[]u8, max: u64) -> Result[usize, i32] {
     match str.parse_u64(s) {
         Some(n) => {
-            if n > 4294967295u64 || (c == opt_threads && n > 256u64) { return Err(problem("value too large: ", s)) }
-            if c == opt_threads { o.flags.jobs = usize(n) }
-            if c == opt_max_count { o.flags.limit = usize(n) }
-            if c == opt_max_depth { o.flags.depth = usize(n) }
-            if c == opt_after_context || c == opt_context { o.flags.after = usize(n) }
-            if c == opt_before_context || c == opt_context { o.flags.before = usize(n) }
+            if n > max { return Err(problem("value too large: ", s)) }
+            return Ok(usize(n))
         }
         None => return Err(problem("expected a nonnegative integer, got ", s))
     }
-    return Ok(())
+}
+
+func known_type(s: view[]u8) -> Result[str.String, i32] {
+    glob := type_glob(s)
+    if glob.len() == 0usize { return Err(problem("unknown file type: ", s)) }
+    return Ok(glob)
+}
+
+// refuse reports an option that could not be read, quoting the whole argument.
+// An attached value is reported even when the long name is unknown too.
+func refuse(argv: view[]Vec[u8], e: cli.Error) -> i32 {
+    with a := argv[e.name.arg].as_view() {
+        if e.kind == cli.ErrKind.MissingValue { return problem("missing value for ", a) }
+        if str.starts_with(a, "--") {
+            match str.find_byte(a, 61u8) {
+                Some(i) => return problem("unexpected value for ", a)
+                None => { }
+            }
+        }
+        return problem("unknown option: ", a)
+    }
 }
 
 func parse(argv: view[]Vec[u8]) -> Result[Args, i32] {
@@ -338,6 +299,7 @@ func parse(argv: view[]Vec[u8]) -> Result[Args, i32] {
     flags.color = flags.number
     o := Args {
         flags: flags,
+        explicit: false,
         replacement: str.String.new(),
         patterns: Vec[str.String].new(),
         paths: Vec[str.String].new(),
@@ -345,59 +307,78 @@ func parse(argv: view[]Vec[u8]) -> Result[Args, i32] {
         types: Vec[str.String].new(),
         excludes: Vec[str.String].new(),
     }
-    i := 1usize
-    positional := false
-    explicit := false
-    while i < len(argv) {
-        arg := str.String.from(argv[i].as_view())
-        with a := arg.as_view() {
-            i = i + 1usize
-            if positional || len(a) < 2usize || a[0usize] != 45u8 {
-                o.paths.push(str.String.from(a))
-            } else if str.equal(a, "--") {
-                positional = true
-            } else {
-                j := 1usize
-                long := a[1usize] == 45u8
-                while j < len(a) {
-                    c := a[j]
-                    j = j + 1usize
-                    attached := false
-                    if long {
-                        end := len(a)
-                        match str.find_byte(a[2usize:len(a)], 61u8) {
-                            Some(k) => { end = 2usize + k; attached = true }
-                            None => { }
-                        }
-                        c = long_code(a[2usize:end])
-                        j = len(a)
-                        if attached { j = end + 1usize }
-                    } else {
-                        attached = j < len(a)
-                        if c >= 128u8 { c = 0u8 }
-                    }
-                    if takes_value(c) {
-                        if c == opt_regexp || c == opt_file { explicit = true }
-                        if attached { value(o, c, a[j:len(a)])? } else {
-                            if i == len(argv) { return Err(problem("missing value for ", a)) }
-                            value(o, c, argv[i].as_view())?
-                            i = i + 1usize
-                        }
-                        break
-                    }
-                    if long && attached { return Err(problem("unexpected value for ", a)) }
-                    match toggle(o.flags, c) {
-                        Ok(u) => { }
-                        Err(status) => {
-                            if status == 0i32 { return Err(status) }
-                            return Err(problem("unknown option: ", a))
-                        }
-                    }
+    table := [
+        // options with a value
+        cli.value(Switch.AfterContext, "A", "after-context"),
+        cli.value(Switch.BeforeContext, "B", "before-context"),
+        cli.value(Switch.Context, "C", "context"),
+        cli.value(Switch.MaxCount, "m", "max-count"),
+        cli.value(Switch.MaxDepth, "d", "max-depth"),
+        cli.value(Switch.Threads, "j", "threads"),
+        cli.value(Switch.Regexp, "e", "regexp"),
+        cli.value(Switch.File, "f", "file"),
+        cli.value(Switch.Glob, "g", "glob"),
+        cli.value(Switch.Type, "t", "type"),
+        cli.value(Switch.TypeNot, "T", "type-not"),
+        cli.value(Switch.Replace, "r", "replace"),
+        cli.value(Switch.Color, "", "color"),
+        cli.value(Switch.Sort, "", "sort"),
+        // matching
+        cli.flag(Switch.FixedStrings, "F", "fixed-strings"),
+        cli.flag(Switch.IgnoreCase, "i", "ignore-case"),
+        cli.flag(Switch.CaseSensitive, "s", "case-sensitive"),
+        cli.flag(Switch.SmartCase, "S", "smart-case"),
+        cli.flag(Switch.WordRegexp, "w", "word-regexp"),
+        cli.flag(Switch.LineRegexp, "x", "line-regexp"),
+        cli.flag(Switch.InvertMatch, "v", "invert-match"),
+        // output
+        cli.flag(Switch.LineNumber, "n", "line-number"),
+        cli.flag(Switch.NoLineNumber, "N", "no-line-number"),
+        cli.flag(Switch.Column, "", "column"),
+        cli.flag(Switch.WithFilename, "H", "with-filename"),
+        cli.flag(Switch.NoFilename, "I", "no-filename"),
+        cli.flag(Switch.Null, "0", "null"),
+        cli.flag(Switch.Heading, "", "heading"),
+        cli.flag(Switch.NoHeading, "", "no-heading"),
+        cli.flag(Switch.Json, "", "json"),
+        cli.flag(Switch.Binary, "", "binary"),
+        cli.flag(Switch.LineBuffered, "", "line-buffered"),
+        cli.flag(Switch.OnlyMatching, "o", "only-matching"),
+        // what to print
+        cli.flag(Switch.Count, "c", "count"),
+        cli.flag(Switch.CountMatches, "", "count-matches"),
+        cli.flag(Switch.FilesWithMatches, "l", "files-with-matches"),
+        cli.flag(Switch.FilesWithoutMatch, "", "files-without-match"),
+        cli.flag(Switch.Files, "", "files"),
+        cli.flag(Switch.TypeList, "", "type-list"),
+        // filtering
+        cli.flag(Switch.Follow, "L", "follow"),
+        cli.flag(Switch.Hidden, "", "hidden"),
+        cli.flag(Switch.NoIgnore, "", "no-ignore"),
+        cli.flag(Switch.NoIgnoreVcs, "", "no-ignore-vcs"),
+        cli.flag(Switch.NoIgnoreParent, "", "no-ignore-parent"),
+        cli.flag(Switch.Unrestricted, "u", "unrestricted"),
+        cli.flag(Switch.Text, "a", "text"),
+        // other
+        cli.flag(Switch.Quiet, "q", "quiet"),
+        cli.flag(Switch.NoMessages, "", "no-messages"),
+        cli.flag(Switch.Help, "h", "help"),
+        cli.flag(Switch.Version, "V", "version")
+    ]
+    scan := cli.Scanner.new(1usize)
+    while true {
+        match scan.next(argv, table) {
+            Ok(next) => match next {
+                Some(item) => match item {
+                    Opt(id, value) => apply(o, id, cli.text(argv, value))?
+                    Positional(arg) => o.paths.push(str.String.from(cli.text(argv, arg)))
                 }
+                None => break
             }
+            Err(e) => return Err(refuse(argv, e))
         }
     }
-    if o.flags.mode != files && !explicit {
+    if o.flags.mode != files && !o.explicit {
         if o.paths.len() == 0usize { return Err(problem("expected a pattern. Try ", "krg --help")) }
         o.patterns.push(o.paths.get(0usize).clone())
         o.paths.remove_prefix(1usize)
