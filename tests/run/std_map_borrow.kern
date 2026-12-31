@@ -75,11 +75,13 @@ func main() -> i32 {
     print_u64(total)
     println()
     m.each_mut(|key, v| { v = v + u64(key.len()) })
+    first := true
     m.each(|key, v| {
+        if !first { print_str(" ") }
+        first = false
         print_str(key.as_view())
         print_str(":")
         print_u64(v)
-        print_str(" ")
     })
     println()
     // the same inserts give the same visit order

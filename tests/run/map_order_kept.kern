@@ -10,6 +10,8 @@
 // slot to the first) and in which insert, remove and a lookup destroy a
 // key or a value; a map of a key type that is not Hashable, which exists
 // and is empty; values of no bytes; and a map moved to another thread.
+// The String order and slots were recorded again when String's hash began
+// to be mixed; nothing else here moved.
 module t
 import "std/map"
 import "std/str"

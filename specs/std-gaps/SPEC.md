@@ -110,7 +110,7 @@ rebuilding the table; the documentation says so.
 
 **R3 — `find_text`.** For a map whose keys are `str.String`, it returns
 the slot `find` would return for a `String` holding the bytes of `key`,
-without building one: it hashes with `str.hash` and compares with
+without building one: it hashes with `map.mix(str.hash(key))` and compares with
 `String.equals`, which is what `String`'s `Hashable` implementation
 uses.
 

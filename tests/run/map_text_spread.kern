@@ -1,0 +1,94 @@
+//! phase: 6
+//! expect: output map_text_spread
+// String keys that differ only at their ends (key0, key1, ...) must spread
+// over a table instead of crowding into a few runs of slots: str.hash alone
+// leaves its top bits, which pick the slot, much alike for them. The longest
+// run of full slots bounds every probe. Lookup by bytes must agree with
+// lookup by String, for keys present, removed and never inserted, in a Map
+// and a MapIn, through growth.
+module t
+import "std/map"
+import "std/str"
+
+func key(prefix: view[]u8, n: u64) -> str.String {
+    k := str.String.from(prefix)
+    k.push_u64(n)
+    return k
+}
+
+// longest_run is the longest run of full slots, including wraparound.
+func longest_run(m: view[map.Map[str.String, u64]]) -> u64 {
+    longest := 0u64
+    run := 0u64
+    prefix := 0u64
+    next := 0usize
+    i := m.cursor_first()
+    while i != m.cursor_end() {
+        if i == next { run = run + 1u64 } else { run = 1u64 }
+        if i == usize(prefix) { prefix = prefix + 1u64 }
+        if run > longest { longest = run }
+        next = i + 1usize
+        i = m.cursor_next(i)
+    }
+    if next == m.cursor_end() && prefix + run > longest { return prefix + run }
+    return longest
+}
+
+func same(a: Option[usize], b: Option[usize], present: bool) -> bool {
+    match a {
+        Some(x) => {
+            match b {
+                Some(y) => return present && x == y
+                None => return false
+            }
+        }
+        None => {}
+    }
+    match b {
+        Some(y) => return false
+        None => return !present
+    }
+}
+
+func spread(prefix: view[]u8) {
+    var m: map.Map[str.String, u64] = map.with_bits(1u32)
+    n := map.MapIn[str.String, u64, SystemAllocator].new_in(SystemAllocator.new())
+    for i in 0u64..512u64 {
+        r := m.insert(key(prefix, i), i)
+        match n.try_insert(key(prefix, i), i) {
+            Ok(old) => {}
+            Err(e) => trap()
+        }
+    }
+    print_str(prefix); print_str(": len "); print_u64(u64(m.len()))
+    print_str(" slots "); print_u64(u64(m.cursor_end()))
+    print_str(" short runs "); print_bool(longest_run(m) <= 32u64); println()
+    for i in 0u64..512u64 {
+        if i % 3u64 == 0u64 {
+            k := key(prefix, i)
+            match map.remove_text(m, k.as_view()) {
+                Some(v) => { if v != i { trap() } }
+                None => trap()
+            }
+            match map.remove_text_in(n, k.as_view()) {
+                Some(v) => { if v != i { trap() } }
+                None => trap()
+            }
+        }
+    }
+    agree := 0u64
+    for i in 0u64..600u64 {
+        k := key(prefix, i)
+        present := i < 512u64 && i % 3u64 != 0u64
+        if same(m.find(k), map.find_text(m, k.as_view()), present) { agree = agree + 1u64 }
+        if same(n.find(k), map.find_text_in(n, k.as_view()), present) { agree = agree + 1u64 }
+    }
+    print_str("  lookups that agree "); print_u64(agree); println()
+}
+
+func main() -> i32 {
+    spread("w")
+    spread("key")
+    spread("/api/v1/users/")
+    return 0i32
+}

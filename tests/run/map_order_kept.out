@@ -10,10 +10,10 @@ u64 keys from two slots
   find 194: absent
   find 291: slot 1736
 String keys from two slots
-  len 97 slots 256 order 14450018962018394388
-  find_text name-0: slot 0 value 2962
-  find_text name-31: slot 204 value 2894
-  find_text name-62: slot 194 value 2933
+  len 97 slots 256 order 13145239285238957070
+  find_text name-0: slot 42 value 2962
+  find_text name-31: slot 154 value 2894
+  find_text name-62: slot 65 value 2933
   find_text name-93: absent
   find_text name-124: absent
 what is destroyed, and when

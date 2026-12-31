@@ -8,6 +8,13 @@ section of this file into a GitHub release is `docs/releasing.md`.
 
 ## [Unreleased]
 
+### Changed
+
+- String keys with common prefixes now spread more evenly across hash
+  tables. String map and set iteration order can change, including in
+  serialized output such as compacted kvstore logs. Sort keys first when
+  output order matters. `str.hash` itself is unchanged.
+
 ## [v0.4.0-rc.1] - 2026-12-31
 
 Kern can now compile itself. This release candidate includes incremental

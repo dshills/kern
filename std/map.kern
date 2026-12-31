@@ -15,7 +15,7 @@ interface Hashable {
     func eq(view self, other: view[Self]) -> bool
 }
 
-// mix scrambles an integer key (Fibonacci hashing of its folded halves).
+// mix scrambles an integer key or a text's hash (Fibonacci hashing of its folded halves).
 func mix(x: u64) -> u64 { return wrapping_mul(x ^ (x >> 32u32), 11400714819323198485u64) }
 
 impl Hashable for u64 {
@@ -38,8 +38,11 @@ impl Hashable for u8 {
     func hash(view self) -> u64 { return mix(u64(self)) }
     func eq(view self, other: view[u8]) -> bool { return self == other }
 }
+// The top bits of a hash pick the slot, and str.hash (FNV-1a) barely carries
+// a text's last bytes into them: key1, key2, key3 would crowd together. mix
+// spreads them. find_text_in must hash a text the same way.
 impl Hashable for str.String {
-    func hash(view self) -> u64 { return str.hash(self.as_view()) }
+    func hash(view self) -> u64 { return mix(str.hash(self.as_view())) }
     func eq(view self, other: view[str.String]) -> bool { return self.equals(other.as_view()) }
 }
 
@@ -875,7 +878,7 @@ func find_text_in[V, A: Allocator](m: view[MapIn[str.String, V, A]], key: view[]
     cap := m.cap
     if cap == 0usize { return None }
     mask := cap - 1usize
-    hash := str.hash(key)
+    hash := mix(str.hash(key))
     tag := state_tag(hash)
     i := usize(hash >> (64u32 - m.bits))
     probes := 0usize

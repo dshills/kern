@@ -1,0 +1,6 @@
+w: len 512 slots 1024 short runs true
+  lookups that agree 1200
+key: len 512 slots 1024 short runs true
+  lookups that agree 1200
+/api/v1/users/: len 512 slots 1024 short runs true
+  lookups that agree 1200
