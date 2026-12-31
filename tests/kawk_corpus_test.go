@@ -251,6 +251,8 @@ func TestKawkCorpus(t *testing.T) {
 
 	runKawkCorpus(t, corpus, kawk, cases)
 	runKawkReadErrors(t, kawk)
+	runKawkWriteErrors(t, kawk)
+	runKawkClosedPipe(t, kawk)
 }
 
 // runKawkReadErrors runs kawk where reading fails: on a directory, opened
@@ -298,6 +300,162 @@ func runKawkReadErrors(t *testing.T, kawk string) {
 			}
 			if want := "kawk: i/o error occurred on " + c.failed + "\n"; errOut.String() != want {
 				t.Errorf("reported %q, want %q", errOut.String(), want)
+			}
+		})
+	}
+}
+
+// runKawkWriteErrors runs kawk where writing fails, each time in a way that
+// needs no full disk and does not depend on timing: a standard output that
+// is open only for reading, a file that reaches the process's size limit,
+// and a command that has closed its input before it is written to. What a
+// case prints to /dev/stderr shows when the failure was met: writes are
+// held back, so a short one fails only when it is flushed.
+func runKawkWriteErrors(t *testing.T, kawk string) {
+	t.Helper()
+	const (
+		// more than the size limit, less than kawk holds back
+		long = `BEGIN { s = sprintf("%03000d", 1); `
+		// c is open and its reader gone once the program goes on
+		gone = `BEGIN { c = "exec 0<&-; : > gone"; printf "" | c; system("while ! test -e gone; do sleep 0.01; done"); `
+		on   = ` print "on" > "/dev/stderr"`
+
+		stdoutError = "kawk: write error on /dev/stdout\n"
+		fileError   = "kawk: write error on f\n"
+		pipeError   = "kawk: write error on exec 0<&-; : > gone\n"
+	)
+	for _, c := range []struct {
+		name, prog string
+		readOnly   bool   // the standard output is open only for reading
+		out        string // the standard output, when it can be written
+		errOut     string
+		status     int
+	}{
+		{"stdout at the end", `BEGIN { print "x";` + on + ` }`, true, "", "on\n" + stdoutError, 2},
+		{"stdout, nothing printed", `BEGIN { printf ""; exit 3 }`, true, "", "", 3},
+		{"stdout over exit", `BEGIN { print "x"; exit 3 } END {` + on + ` }`, true, "", "on\n" + stdoutError, 2},
+		{"stdout, no action", `NR < 3`, true, "", stdoutError, 2},
+		{"stdout when the buffer fills", `BEGIN { while (i++ < 100000) print "xxxxxxxxxxxxxxx";` + on + ` } END {` + on + ` }`, true, "", stdoutError, 2},
+		{"printf when the buffer fills", `BEGIN { while (i++ < 100000) printf "xxxxxxxxxxxxxxx";` + on + ` }`, true, "", stdoutError, 2},
+		{"stdout by name", `BEGIN { print "x" > "/dev/stdout";` + on + ` }`, true, "", "on\n" + stdoutError, 2},
+		{"stdout held over getline", `BEGIN { print "x"; while ((getline v < "in") > 0) n++; getline; print "y"; print n > "/dev/stderr" }`, true, "", "2\n" + stdoutError, 2},
+		{"fflush", `BEGIN { print "x"; print fflush() > "/dev/stderr" }`, true, "", "0\n" + stdoutError, 2},
+		{"fflush of the name, twice", `BEGIN { print "x"; print fflush("/dev/stdout"), fflush("/dev/stdout") > "/dev/stderr" }`, true, "", "-1 -1\n" + stdoutError, 2},
+		{"print after fflush", `BEGIN { print "x"; fflush();` + on + `; print "y";` + on + ` }`, true, "", "on\n" + stdoutError, 2},
+		{"print after system", `BEGIN { print "x"; print system("exit 4") > "/dev/stderr"; printf "y";` + on + ` }`, true, "", "4\n" + stdoutError, 2},
+		{"command read", `BEGIN { print "x"; "echo hi" | getline v; print v > "/dev/stderr" }`, true, "", "hi\n" + stdoutError, 2},
+		{"close of stdout", `BEGIN { print "x"; close("/dev/stdout");` + on + ` }`, true, "", stdoutError, 2},
+		{"another error first", `BEGIN { print "x"; print 1 / 0 } END {` + on + ` }`, true, "", "kawk: division by zero\n", 2},
+		{"another error after a failure", `BEGIN { print "x"; fflush(); print 1 / 0 } END {` + on + ` }`, true, "", "kawk: division by zero\n", 2},
+		{"stdout and a file", long + `print "x"; print s > "f" }`, true, "", stdoutError, 2},
+		{"close of a good stdout", `BEGIN { print "x"; print close("/dev/stdout"); print "y" }`, false, "x\n0\ny\n", "", 0},
+		{"fflush of names", `BEGIN { print fflush("f"), fflush("/dev/stdout"), fflush(""); print 1 > "f"; print fflush("f"); getline v < "f"; print v }`, false, "-1 0 0\n0\n1\n", "", 0},
+		{"fflush of the record", `{ print > "f"; print fflush($0); getline v < "f"; print v; exit }`, false, "0\na\n", "", 0},
+		{"file at the end", long + `print "x"; print s > "f"; print "y" } END { print "z" }`, false, "x\ny\nz\n", fileError, 2},
+		{"file by printf", long + `printf "%s", s > "f"; print "y" }`, false, "y\n", fileError, 2},
+		{"file when the buffer fills", long + `print "x"; while (i++ < 100) print s > "f"; print "no" } END { print "no" }`, false, "x\n", fileError, 2},
+		{"file at close", long + `print s > "f"; print "x"; close("f"); print "no" }`, false, "x\n", fileError, 2},
+		{"file appended to", long + `print "x" > "f"; close("f"); print s >> "f"; print "y"; close("f"); print "no" }`, false, "y\n", fileError, 2},
+		{"file at fflush", long + `print s > "f"; print fflush("f"); print "x"; print "y" > "f"; print "no" }`, false, "-1\nx\n", fileError, 2},
+		{"file at system", long + `print s > "f"; print system("exit 4"); print "y" > "f"; print "no" }`, false, "4\n", fileError, 2},
+		{"file over exit", long + `print s > "f"; exit 3 }`, false, "", fileError, 2},
+		{"two files", long + `print s > "f"; print s > "g" }`, false, "", fileError, 2},
+		{"command at the end", gone + `print "x" | c; print "y" } END { print "z" }`, false, "y\nz\n", pipeError, 2},
+		{"command by printf", gone + `printf "x" | c; print "y" }`, false, "y\n", pipeError, 2},
+		{"command when the buffer fills", gone + `while (i++ < 10000) print "xxxxxxxxxxxxxxx" | c; print "no" }`, false, "", pipeError, 2},
+		{"command at close", gone + `print "x" | c; print "y"; close(c); print "no" }`, false, "y\n", pipeError, 2},
+		{"command not written to", gone + `print close(c) }`, false, "0\n", "", 0},
+	} {
+		t.Run("write/"+c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "in"), []byte("a\nb\n"), 0o444); err != nil {
+				t.Fatal(err)
+			}
+			in, err := os.Open(filepath.Join(dir, "in"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = in.Close() }()
+			ctx, cancel := context.WithTimeout(context.Background(), kawkCaseLimit)
+			defer cancel()
+			// the limit is one block, 512 or 1024 bytes as the shell has it;
+			// with the signal ignored, a write past it is an error. SIGPIPE
+			// is left as it is: a command's pipe never raises it
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `trap '' XFSZ; ulimit -f 1; exec "$0" "$1"`, kawk, c.prog)
+			cmd.Dir, cmd.Stdin, cmd.Env = dir, in, kawkEnv()
+			cmd.WaitDelay = 2 * time.Second
+			var out, errOut bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &errOut
+			if c.readOnly {
+				ro, err := os.Open(filepath.Join(dir, "in"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = ro.Close() }()
+				cmd.Stdout = ro
+			}
+			err = cmd.Run()
+			var ee *exec.ExitError
+			if err != nil && !errors.As(err, &ee) {
+				t.Fatal(err)
+			}
+			if got := cmd.ProcessState.ExitCode(); got != c.status {
+				t.Errorf("ended with status %d, want %d", got, c.status)
+			}
+			if out.String() != c.out {
+				t.Errorf("printed %q, want %q", out.String(), c.out)
+			}
+			if errOut.String() != c.errOut {
+				t.Errorf("reported %q, want %q", errOut.String(), c.errOut)
+			}
+		})
+	}
+}
+
+// runKawkClosedPipe runs kawk with a standard output whose reader is gone.
+// With SIGPIPE ignored the write is an error, reported as any other; with
+// the default action the signal ends the program and nothing is reported.
+func runKawkClosedPipe(t *testing.T, kawk string) {
+	t.Helper()
+	for _, c := range []struct {
+		name, trap string
+		signaled   bool
+		errOut     string
+	}{
+		{"SIGPIPE ignored", `trap '' PIPE; `, false, "kawk: write error on /dev/stdout\n"},
+		{"SIGPIPE default", ``, true, ""},
+	} {
+		t.Run("closed pipe/"+c.name, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = r.Close()
+			defer func() { _ = w.Close() }()
+			ctx, cancel := context.WithTimeout(context.Background(), kawkCaseLimit)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", c.trap+`exec "$0" "$1"`, kawk, `BEGIN { print "x" }`)
+			cmd.Env = kawkEnv()
+			var errOut bytes.Buffer
+			cmd.Stdout, cmd.Stderr = w, &errOut
+			err = cmd.Run()
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) {
+				t.Fatalf("ended with %v, want a failure", err)
+			}
+			ws, ok := ee.Sys().(syscall.WaitStatus)
+			if !ok {
+				t.Fatalf("no wait status in %T", ee.Sys())
+			}
+			if c.signaled {
+				if !ws.Signaled() || ws.Signal() != syscall.SIGPIPE {
+					t.Errorf("ended with %v, want SIGPIPE", err)
+				}
+			} else if ws.ExitStatus() != 2 {
+				t.Errorf("ended with %v, want status 2", err)
+			}
+			if errOut.String() != c.errOut {
+				t.Errorf("reported %q, want %q", errOut.String(), c.errOut)
 			}
 		})
 	}

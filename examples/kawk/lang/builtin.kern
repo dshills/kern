@@ -46,6 +46,21 @@ func expand(dst: edit[str.String], repl: view[]u8, matched: view[]u8) {
     }
 }
 
+// is_record reports whether a node is $0, written so.
+func is_record(p: view[Prog], at: u32) -> bool {
+    nd := p.nodes.get(usize(at))
+    match nd {
+        Field(x) => {
+            inner := p.nodes.get(usize(x))
+            match inner {
+                Num(v) => { return v == 0.0 }
+                _ => { return false }
+            }
+        }
+        _ => { return false }
+    }
+}
+
 impl Interp {
     func regex_of(edit self, p: view[Prog], e: u32) -> ReRef {
         nd := p.nodes.get(usize(e))
@@ -282,8 +297,16 @@ impl Interp {
             return num(self.close_name(name.as_view()))
         }
         if b == BFflush {
-            if count == 1u32 { unused := self.eval(p, p.kids.get(usize(first))) }
-            self.flush_all()
+            // with no name, an empty one or $0, everything is flushed and
+            // the result is 0, as in the one-true-awk: a failure is
+            // reported later, as any flush's is
+            if count == 1u32 {
+                a := p.kids.get(usize(first))
+                name := str.String.new()
+                self.eval_text(p, a, name)
+                if self.halt != 0u8 { return num(0.0) }
+                if name.len() > 0usize && !is_record(p, a) { return num(self.flush_name(name.as_view())) }
+            }
             self.sync_stdout()
             return num(0.0)
         }

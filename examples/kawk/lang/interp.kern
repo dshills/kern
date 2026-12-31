@@ -82,6 +82,7 @@ struct Interp {
     seed: f64
     obuf: str.String
     tty: bool
+    out_failed: bool
     outs: Vec[Output]
     ins: Vec[Input]
     main: Input
@@ -104,7 +105,7 @@ func new_interp(p: view[Prog]) -> Interp {
         nr: 0.0, fnr: 0.0, ofs: str.String.from(" "), ors: str.String.from("\n"), subsep: str.String.from("\x1c"),
         convfmt: str.String.from("%.6g"), ofmt: str.String.from("%.6g"), rs_mode: 0u8, rs_ch: 10u8, rs_re: awk_empty(),
         halt: 0u8, exit_code: 0i32, retval: uninit(), range_on: Vec[bool].new(), scratch: regex.Scratch.new(), dregs: Vec[regex.Regex].new(),
-        dmap: map.Map[str.String, u32].new(), rng: new_random(), seed: 1.0, obuf: str.String.new(), tty: false, outs: Vec[Output].new(),
+        dmap: map.Map[str.String, u32].new(), rng: new_random(), seed: 1.0, obuf: str.String.new(), tty: false, out_failed: false, outs: Vec[Output].new(),
         ins: Vec[Input].new(), main: new_input("", false), main_open: false, argi: 1.0, any_file: false, stdin_text: Vec[u8].new(),
         stdin_given: false, stdin_failed: false, name: str.String.from("kawk"), reading: false, late_fs: str.String.new(), has_late_fs: false
     }
@@ -272,17 +273,19 @@ impl Interp {
     // ---- failures ----
 
     // fatal reports an error of the running program and stops it: what
-    // was printed stays printed, END does not run, the status is 2.
+    // was printed stays printed, END does not run, the status is 2. Only
+    // the first error is reported: one met while stopping, such as a
+    // standard output that takes no more, is not.
     func fatal(edit self, msg: view[]u8) {
         if self.halt == 2u8 { return }
+        self.halt = 2u8
+        self.exit_code = 2i32
         self.flush_stdout()
         m := str.String.from(self.name.as_view())
         m.push_str(": ")
         m.push_str(msg)
         m.push(10u8)
         eprint_str(m.as_view())
-        self.halt = 2u8
-        self.exit_code = 2i32
     }
     func fatal2(edit self, msg: view[]u8, what: view[]u8) {
         m := str.String.from(msg)

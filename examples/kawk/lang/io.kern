@@ -21,7 +21,9 @@ func new_input(name: view[]u8, is_cmd: bool) -> Input {
 
 // Output is a file or a command being written to. std is 1 for the
 // standard output under its name /dev/stdout and 2 for the standard error.
-struct Output { name: str.String; is_cmd: bool; std: u8; file: Source; child: Option[process.Child]; buf: Vec[u8] }
+// buf is what was printed and not yet written; failed is set when a write
+// failed.
+struct Output { name: str.String; is_cmd: bool; std: u8; file: Source; child: Option[process.Child]; buf: Vec[u8]; failed: bool }
 
 impl Input {
     // fill reads more bytes after the ones held and reports whether it
@@ -186,44 +188,64 @@ impl Input {
 }
 
 impl Output {
+    // flush hands what is held to the system. A failure is noted in
+    // failed, which stays set, as a stdio stream's error does: whoever
+    // flushed may be in the middle of something else, so it is the next
+    // print to this output, its close or the end that reports it. Nothing
+    // is written after a failure: it would follow a gap.
     func flush(edit self) {
+        if self.failed { self.buf.clear() }
         if self.buf.len() == 0usize { return }
         if self.std == 2u8 {
             match io.write_stderr(self.buf.as_view()) {
                 Ok(u) => { }
-                Err(e) => { }
+                Err(e) => { self.failed = true }
             }
         } else {
             match self.file {
                 File(f) => {
                     match f.write_all(self.buf.as_view()) {
                         Ok(u) => { }
-                        Err(e) => { }
+                        Err(e) => { self.failed = true }
                     }
                 }
                 Pipe(q) => {
                     match q.write_all(self.buf.as_view()) {
                         Ok(u) => { }
-                        Err(e) => { }
+                        Err(e) => { self.failed = true }
                     }
                 }
-                _ => { }
+                _ => { self.failed = true }
             }
         }
         self.buf.clear()
     }
-    func shut(edit self) {
+
+    // shut flushes and closes the output, waiting for a command to end,
+    // and reports whether closing went well: a write the system had only
+    // queued can fail there. How the command itself ended is not looked at.
+    func shut(edit self) -> bool {
         self.flush()
-        self.file = Source.Closed
+        var good: bool = true
+        match replace(self.file, Source.Closed) {
+            File(f) => {
+                match f.close() {
+                    Ok(u) => { }
+                    Err(e) => { good = false }
+                }
+            }
+            _ => { }
+        }
         match replace(self.child, None) {
             Some(c) => {
                 match c.wait() {
                     Ok(st) => { }
-                    Err(e) => { }
+                    Err(e) => { good = false }
                 }
             }
             None => { }
         }
+        return good
     }
 }
 
@@ -323,16 +345,43 @@ func unescape_all(s: view[]u8) -> str.String {
 impl Interp {
     // ---- the standard output ----
 
+    // flush_stdout hands everything printed to the system. A failure is
+    // only noted, in out_failed, since io.flush_stdout tells of it once:
+    // the next print, a close or the end reports it, and nothing is
+    // written after it. It never calls fatal, which calls it.
     func flush_stdout(edit self) {
+        if self.out_failed { self.obuf.clear() }
         if self.obuf.len() > 0usize {
             print_str(self.obuf.as_view())
             self.obuf.clear()
         }
+        match io.flush_stdout() {
+            Ok(u) => { }
+            Err(e) => { self.out_failed = true }
+        }
     }
+
+    // write_stdout prints data, and stops the program if the standard
+    // output has failed, now or before. A terminal is given each line as
+    // it ends; anything else is written when enough is held.
     func write_stdout(edit self, data: view[]u8) {
         self.obuf.push_str(data)
-        if self.obuf.len() >= 32768usize || self.tty { self.flush_stdout() }
+        if self.tty {
+            match str.find_byte(data, 10u8) {
+                Some(k) => { self.flush_stdout() }
+                None => {
+                    // the runtime holds it, and writes it before it reads
+                    // the standard input
+                    print_str(self.obuf.as_view())
+                    self.obuf.clear()
+                }
+            }
+        } else if self.obuf.len() >= 65536usize {
+            self.flush_stdout()
+        }
+        if self.out_failed { self.fatal("write error on /dev/stdout") }
     }
+
     // sync_stdout hands everything printed to the system, to files and
     // commands too, before a child runs that may share the standard
     // output or read what was written.
@@ -340,10 +389,6 @@ impl Interp {
         self.flush_stdout()
         for i in 0usize..self.outs.len() {
             with o := self.outs.at(i) { o.flush() }
-        }
-        match io.flush_stdout() {
-            Ok(u) => { }
-            Err(e) => { }
         }
     }
 
@@ -583,7 +628,7 @@ impl Interp {
         for i in 0usize..self.outs.len() {
             if self.outs.get(i).is_cmd == is_cmd && self.outs.get(i).name.equals(name) { return i64(i) }
         }
-        o := Output { name: str.String.from(name), is_cmd: is_cmd, std: 0u8, file: Source.Closed, child: None, buf: Vec[u8].new() }
+        o := Output { name: str.String.from(name), is_cmd: is_cmd, std: 0u8, file: Source.Closed, child: None, buf: Vec[u8].new(), failed: false }
         if is_cmd {
             self.sync_stdout()
             cmd := process.Command.new("/bin/sh")
@@ -620,7 +665,8 @@ impl Interp {
         return i64(self.outs.len()) - 1i64
     }
 
-    // emit writes data where a print's redirection says.
+    // emit writes data where a print's redirection says. An output that
+    // has failed, now or before, stops the program.
     func emit(edit self, p: view[Prog], redir: u8, dest: u32, data: view[]u8) {
         if redir == RNone {
             self.write_stdout(data)
@@ -632,14 +678,17 @@ impl Interp {
         at := self.output_for(name.as_view(), redir)
         if at < 0i64 { return }
         var std: u8 = 0u8
+        var failed: bool = false
         with o := self.outs.at(usize(at)) {
             std = o.std
             if std != 1u8 {
                 o.buf.extend(data)
                 if o.buf.len() >= 16384usize || std == 2u8 { o.flush() }
+                failed = o.failed
             }
         }
         if std == 1u8 { self.write_stdout(data) }
+        if failed { self.fatal2("write error on ", name.as_view()) }
     }
 
     func print(edit self, p: view[Prog], first: u32, count: u32, redir: u8, dest: u32) {
@@ -705,15 +754,26 @@ impl Interp {
 
     // close_name closes the outputs and inputs open under a name and
     // returns 0, or -1 when there is none. Closing an input that a read
-    // failed on stops the program.
+    // failed on, or an output that could not be written or closed, stops
+    // the program. The standard output is flushed, not closed.
     func close_name(edit self, name: view[]u8) -> f64 {
         var found: bool = false
         var failed: bool = self.stdin_failed && str.equal(name, "/dev/stdin")
+        var unwritten: bool = false
+        var unclosed: bool = false
+        if str.equal(name, "/dev/stdout") {
+            found = true
+            self.flush_stdout()
+            unwritten = self.out_failed
+        }
         var i: usize = 0usize
         while i < self.outs.len() {
             if self.outs.get(i).name.equals(name) {
                 found = true
-                with o := self.outs.at(i) { o.shut() }
+                with o := self.outs.at(i) {
+                    if !o.shut() { unclosed = true }
+                    if o.failed { unwritten = true }
+                }
                 match self.outs.pop() {
                     Some(last) => {
                         if i < self.outs.len() {
@@ -748,36 +808,66 @@ impl Interp {
                 i = i + 1usize
             }
         }
+        if unwritten { self.fatal2("write error on ", name) }
+        if unclosed { self.fatal2("i/o error occurred while closing ", name) }
         if failed { self.fatal2("i/o error occurred on ", name) }
         if found { return 0.0 }
         return -1.0
     }
 
-    // flush_all writes out what is buffered for every output.
-    func flush_all(edit self) {
-        self.flush_stdout()
-        for i in 0usize..self.outs.len() {
-            with o := self.outs.at(i) { o.flush() }
+    // flush_name is fflush of a name: 0, or -1 when nothing is open under
+    // it or what was printed to it could not be written.
+    func flush_name(edit self, name: view[]u8) -> f64 {
+        if str.equal(name, "/dev/stdout") {
+            self.flush_stdout()
+            if self.out_failed { return -1.0 }
+            return 0.0
         }
+        var found: bool = str.equal(name, "/dev/stderr") || str.equal(name, "/dev/stdin")
+        var failed: bool = false
+        for i in 0usize..self.outs.len() {
+            if self.outs.get(i).name.equals(name) {
+                found = true
+                with o := self.outs.at(i) {
+                    o.flush()
+                    if o.failed { failed = true }
+                }
+            }
+        }
+        for i in 0usize..self.ins.len() {
+            if self.ins.get(i).name.equals(name) { found = true }
+        }
+        if failed || !found { return -1.0 }
+        return 0.0
     }
 
     // close_all ends the program's input and output: the standard output
     // first, then each file and command in the order it was opened. The
-    // first input that a read failed on is reported, the standard input
-    // before the others, and the exit status is then 2.
+    // first failure is reported, the standard output's before those of
+    // the other outputs and these before the inputs', the standard input
+    // first among them, and the exit status is then 2.
     func close_all(edit self) {
-        self.sync_stdout()
-        for i in 0usize..self.outs.len() {
-            with o := self.outs.at(i) { o.shut() }
-        }
         bad := str.String.new()
-        if self.stdin_failed { bad.push_str("/dev/stdin") }
+        self.sync_stdout()
+        if self.out_failed { bad.push_str("write error on /dev/stdout") }
+        for i in 0usize..self.outs.len() {
+            var closed: bool = true
+            with o := self.outs.at(i) { closed = o.shut() }
+            if bad.len() == 0usize && (self.outs.get(i).failed || !closed) {
+                if self.outs.get(i).failed { bad.push_str("write error on ") } else { bad.push_str("i/o error occurred while closing ") }
+                bad.push_str(self.outs.get(i).name.as_view())
+            }
+        }
+        if bad.len() == 0usize && self.stdin_failed { bad.push_str("i/o error occurred on /dev/stdin") }
         for i in 0usize..self.ins.len() {
-            if bad.len() == 0usize && self.ins.get(i).failed { bad.push_str(self.ins.get(i).name.as_view()) }
+            if bad.len() == 0usize && self.ins.get(i).failed {
+                bad.push_str("i/o error occurred on ")
+                bad.push_str(self.ins.get(i).name.as_view())
+            }
             with inp := self.ins.at(i) { inp.shut() }
         }
         self.main.shut()
-        if bad.len() > 0usize { self.fatal2("i/o error occurred on ", bad.as_view()) }
+        if bad.len() > 0usize { self.fatal(bad.as_view()) }
     }
 
     // system runs a command with the shell and returns how it ended: its
