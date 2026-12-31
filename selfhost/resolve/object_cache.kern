@@ -5,32 +5,13 @@ import "std/io"
 import "std/process"
 import "std/str"
 
-func checksum_command(input: view[]u8) -> Result[process.Output, io.IoErr] {
-    cmd := process.Command.new("sha256sum")
-    match cmd.output(input) {
-        Ok(result) => return Ok(result)
-        Err(e) => {
-            // Older macOS releases ship shasum alone.
-            fallback := process.Command.new("shasum")
-            fallback.arg("-a")
-            fallback.arg("256")
-            return fallback.output(input)
-        }
-    }
-}
-
-func object_digest(prefix: view[]u8, bytes: view[]u8) -> Result[str.String, io.IoErr] {
-    input := Vec[u8].new()
-    input.extend(prefix)
-    input.extend(bytes)
-    result := checksum_command(input.as_view())?
-    if !result.status.success() || result.stdout.len() < 64usize { return Err(io.err_of(5i32)) }
-    with digest := result.stdout.as_view()[0usize:64usize] {
-        for c in digest {
-            if !(c >= 48u8 && c <= 57u8) && !(c >= 97u8 && c <= 102u8) { return Err(io.err_of(5i32)) }
-        }
-        return Ok(str.String.from(digest))
-    }
+// Feed the two parts in order to keep the v1 on-disk format without
+// allocating another copy of an entire LLVM module or object.
+func object_digest(prefix: view[]u8, bytes: view[]u8) -> str.String {
+    hash := Sha256.new()
+    hash.update(prefix)
+    hash.update(bytes)
+    return hash.finish()
 }
 
 func stamp_tool(path: view[]u8, key: edit[str.String]) -> bool {
@@ -120,14 +101,10 @@ func object_job(cfg: view[Driver], release: bool, dir: view[]u8, language: view[
 
 func object_entry(dir: view[]u8, job: view[]u8, source: view[]u8) -> str.String {
     if len(job) == 0usize { return str.String.new() }
-    match object_digest(job, source) {
-        Err(e) => return str.String.new()
-        Ok(name) => {
-            name.push_str(".obj")
-            path := io.join(dir, name.as_view())
-            return str.String.from(path.as_view())
-        }
-    }
+    name := object_digest(job, source)
+    name.push_str(".obj")
+    path := io.join(dir, name.as_view())
+    return str.String.from(path.as_view())
 }
 
 // Bind the checksum to the entry name so swapping intact files is a miss.
@@ -137,7 +114,7 @@ func restore_object(entry: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
     data := io.read_file(entry)?
     if data.len() <= 64usize { return Ok(false) }
     with bytes := data.as_view() {
-        digest := object_digest(entry[base(entry):], bytes[64usize:])?
+        digest := object_digest(entry[base(entry):], bytes[64usize:])
         if !digest.equals(bytes[0usize:64usize]) { return Ok(false) }
         io.write_file(path, bytes[64usize:])?
     }
@@ -147,7 +124,7 @@ func restore_object(entry: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
 func save_object(entry: view[]u8, path: view[]u8, temp: view[]u8) -> Result[(), io.IoErr] {
     code := io.read_file(path)?
     if code.len() == 0usize { return Ok(()) }
-    digest := object_digest(entry[base(entry):], code.as_view())?
+    digest := object_digest(entry[base(entry):], code.as_view())
     bytes := Vec[u8].new()
     bytes.extend(digest.as_view())
     bytes.extend(code.as_view())

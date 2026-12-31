@@ -3,6 +3,7 @@ package tests
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
@@ -48,6 +49,13 @@ exec "$REAL_CLANG" "$@"
 		}
 	}
 	install(wrapper)
+	// A warm hit must work even when the host has no checksum utility.
+	for _, tool := range []string{"sha256sum", "shasum"} {
+		write(tool, "#!/bin/sh\necho external-digest >> jobs\nexit 1\n")
+		if err := os.Chmod(filepath.Join(dir, tool), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	read := func(path string) []byte {
 		t.Helper()
 		data, err := os.ReadFile(filepath.Join(dir, path))
@@ -93,6 +101,15 @@ exec "$REAL_CLANG" "$@"
 	first := filepath.Join("private objects", "kern-llvm-v1", filepath.Base(entries[0]))
 	second := filepath.Join("private objects", "kern-llvm-v1", filepath.Base(entries[1]))
 	a, b := read(first), read(second)
+	for name, entry := range map[string][]byte{first: a, second: b} {
+		if len(entry) <= 64 {
+			t.Fatalf("short cache entry %s", name)
+		}
+		sum := sha256.Sum256(append([]byte(filepath.Base(name)), entry[64:]...))
+		if string(entry[:64]) != fmt.Sprintf("%x", sum) {
+			t.Fatalf("incompatible v1 digest in %s", name)
+		}
+	}
 	write(first, string(b))
 	write(second, string(a))
 	build("42", 2, cache)

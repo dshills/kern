@@ -4,7 +4,6 @@
 module resolve
 import "std/io"
 import "std/json"
-import "std/process"
 import "std/str"
 
 func case_json(test: view[TestSpec]) -> str.String {
@@ -34,14 +33,10 @@ func case_json(test: view[TestSpec]) -> str.String {
     return text
 }
 
-func case_name(name: view[]u8, data: view[]u8) -> Result[str.String, io.IoErr] {
-    // shasum is also used by the bootstrap scripts. Feed the complete
-    // record through stdin, without interpreting any project text as flags.
-    cmd := process.Command.new("shasum")
-    cmd.arg("-a")
-    cmd.arg("256")
-    result := cmd.output(data)?
-    if !result.status.success() || result.stdout.len() < 64usize { return Err(io.err_of(5i32)) }
+func case_name(name: view[]u8, data: view[]u8) -> str.String {
+    hash := Sha256.new()
+    hash.update(data)
+    digest := hash.finish()
     start := 0usize
     for i in 0usize..len(name) { if name[i] == 46u8 { start = i + 1usize } }
     file := str.String.new()
@@ -52,12 +47,9 @@ func case_name(name: view[]u8, data: view[]u8) -> Result[str.String, io.IoErr] {
         file.push(c)
     }
     file.push(45u8)
-    for c in result.stdout.as_view()[0usize:24usize] {
-        if !(c >= 48u8 && c <= 57u8) && !(c >= 97u8 && c <= 102u8) { return Err(io.err_of(5i32)) }
-        file.push(c)
-    }
+    file.push_str(digest.as_view()[0usize:24usize])
     file.push_str(".json")
-    return Ok(file)
+    return file
 }
 
 func publish_case(file: own io.File, data: view[]u8, temp: view[]u8, dst: view[]u8) -> Result[(), io.IoErr] {
@@ -80,7 +72,7 @@ func capture_case(root: view[]u8, binary: view[]u8, test: view[TestSpec]) -> Res
         if same_tape(saved.tape.as_view(), test.property.tape.as_view()) { return Ok(str.String.from(saved.file.as_view())) }
     }
     data := case_json(test)
-    name := case_name(test.name.as_view(), data.as_view())?
+    name := case_name(test.name.as_view(), data.as_view())
     dir := io.join(root, "kern.regressions")
     match io.make_dir(dir.as_view()) {
         Ok(u) => {}
@@ -119,7 +111,7 @@ func capture_cases(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]]
                 Err(e) => {
                     msg := str.String.from("cannot capture ")
                     msg.push_str(test.name.as_view())
-                    msg.push_str(", check shasum and the regression directory")
+                    msg.push_str(", check the regression directory")
                     errors.add("kern.regressions", 0usize, 0usize, "TEST_REGRESSION", msg.as_view())
                     return
                 }

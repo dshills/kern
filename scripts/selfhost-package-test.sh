@@ -220,16 +220,18 @@ compiler="$PWD/bin/kern"
     cd "$tmp/lab"
     status=0
     # The installed interpreter needs neither a linker nor a Go tool.
-    PATH= "$compiler" test --engine=interp --run=marker --fuzz > "$tmp/interpreted" || status=$?
+    PATH= "$compiler" test --engine=interp --run=marker --fuzz --capture > "$tmp/interpreted" || status=$?
     test "$status" = 1
     grep -Fq '"replay":"1,2,3,4"' "$tmp/interpreted"
     grep -Fq '"mutations":65' "$tmp/interpreted"
+    mv kern.regressions "$tmp/interpreted-cases"
     status=0
     "$compiler" test --run=marker --fuzz --capture > "$tmp/marker" || status=$?
     test "$status" = 1
     grep -Fq '"replay":"1,2,3,4"' "$tmp/marker"
     grep -Fq '"mutations":65' "$tmp/marker"
-    test -f kern.regressions/test_marker-7b1f5d59e05abc66f78fd966.json
+    name=test_marker-7b1f5d59e05abc66f78fd966.json
+    cmp "kern.regressions/$name" "$tmp/interpreted-cases/$name"
 )
 
 # A second archive must be independent of the build path, input compiler

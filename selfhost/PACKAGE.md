@@ -48,8 +48,8 @@ reports five timings and their median in nanoseconds. Use
 `kern guide performance` to compare two commands with matching stdout.
 
 Add `--capture` to keep minimized failures under
-`kern.regressions/` in your project. Capture needs `shasum` and a filesystem
-that supports hard links. Both compilers read these saved inputs.
+`kern.regressions/` in your project. Capture needs a filesystem that
+supports hard links. Both compilers read these saved inputs.
 The last command checks the stack project and runs its tests twice.
 Look for `"binary_reused":true` in the second test response.
 
@@ -75,8 +75,8 @@ before building, running or testing, including in `kern dev`.
 Test files are exempt. These compile-time checks do not isolate a process.
 
 To reuse LLVM and C runtime objects between builds, pass `--cache=DIR` to
-`kern build`. Choose a private directory you trust. The compiler uses
-`sha256sum` or `shasum` and recompiles on a miss. It always rechecks the
+`kern build`. Choose a private directory you trust. The compiler checks
+each object in process and recompiles on a miss. It always rechecks the
 source, preprocesses runtime inputs and links again. Set
 `KERN_NO_RUNTIME_CACHE=1` to bypass C object reuse. Entries remain
 until you clear the directory.

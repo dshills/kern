@@ -1,5 +1,5 @@
-// Streaming stdout for kern bench. The SHA-256 compression function is
-// from examples/ksum. Keep just the partial block between pipe reads.
+// Streaming SHA-256 for benchmark output, saved cases and object caches.
+// The compression function comes from examples/ksum.
 module resolve
 import "std/str"
 

@@ -340,8 +340,8 @@ retaining LLVM object reuse.
 Use a trusted private directory. The checksum detects accidental damage.
 Anyone who can write to the cache can supply objects. Entries in
 `DIR/kern-llvm-v1` and `DIR/kern-runtime-v1` are separate from the Go
-driver's cache and remain until you clear them. The compiler uses
-`sha256sum` or `shasum -a 256`.
+driver's cache and remain until you clear them. The compiler computes
+checksums in process with the [streaming digest](resolve/bench_digest.kern).
 
 Use `--trim-paths` with `build`, `run`, `test`, `emit-asm`, `emit-llvm` or `emit-tests`
 to record source files beneath the working directory as relative paths
@@ -644,8 +644,8 @@ across compilers or optimization levels.
 [Saved inputs](resolve/regression.kern) run in filename order before new
 cases. A changed argument name, type or range can invalidate a case.
 The runner reports `TEST_REGRESSION` before starting tests when that happens.
-[Capture](resolve/capture.kern) uses `shasum -a 256` for the same filenames
-as Go and publishes with a hard link on the project filesystem. A failed
+[Capture](resolve/capture.kern) computes the same filenames as Go from
+the JSON bytes and publishes with a hard link on the project filesystem. A failed
 write returns exit 2 and retains the test report. Passing cases and timeouts
 create no files. An explicit replay skips the corpus unless `--capture`
 also needs to check for an existing file.
