@@ -52,6 +52,17 @@ impl String {
             Heap(v) => return v.as_view()
         }
     }
+    // Remove one byte, even inside a UTF-8 sequence. Retain capacity.
+    func pop_byte(edit self) -> Option[u8] {
+        match self.repr {
+            Inline(s) => {
+                if s.len == 0u8 { return None }
+                s.len = s.len - 1u8
+                return Some(s.buf[usize(s.len)])
+            }
+            Heap(v) => return v.pop()
+        }
+    }
     func push(edit self, b: u8) {
         match self.repr {
             Inline(s) => {

@@ -68,8 +68,13 @@ join
  [abcdefghijk] + [lmnopqrstuvw] = [abcdefghijk/lmnopqrstuvw]
  [/usr/local/share/kern] + [std/path.kern] = [/usr/local/share/kern/std/path.kern]
 failed allocation
+empty ok true
+short ok true
+cancel ok true
+inline ok true
 try_normalize out of memory
 try_normalize again ok true
+shrink ok true
 inline with slash ok true
 inline without slash ok true
 try_join out of memory

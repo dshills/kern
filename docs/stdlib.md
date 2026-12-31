@@ -670,6 +670,10 @@ parts. `try_replace(s, needle, replacement)` replaces nonoverlapping
 byte sequences from left to right. An empty needle returns a copy.
 Both return an owned String or an allocation error.
 
+`String.pop_byte()` removes the last byte and returns it as `Some(byte)`,
+or returns `None` for an empty string. It retains capacity and can split
+a UTF-8 sequence.
+
 ## Easing and splines (`std/animation`)
 
 `normalize` maps time to [0, 1] across forward or reversed intervals.
@@ -755,7 +759,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/noise` | Hosted & freestanding | Seeded 2D value noise with smooth interpolation. |
 | `std/ppm` | Hosted & freestanding | Binary P6 pixmap headers and packed RGB images. |
 | `std/pack` | Hosted & freestanding | `Reader` and `Writer` for fixed-width big-endian and little-endian integers in caller buffers |
-| `std/path` | Hosted & freestanding | Lexical POSIX path splitting, joining and normalization, without file access. `join` and `normalize` allocate and have `try_` forms. |
+| `std/path` | Hosted & freestanding | Lexical POSIX path splitting, joining and normalization, without file access. `join` fits results up to 23 bytes inline. `normalize` needs no allocation for inputs up to 23 bytes. Both have `try_` forms. |
 | `std/search` | Hosted & freestanding | `lower_bound`, `upper_bound`, `equal_range` and `binary_search` on sorted views of Copy values, without allocation |
 | `std/sort` | Hosted & freestanding | `sort.by`, an unstable in-place sort of Copy values with O(n log n) worst-case time and constant extra space |
 | `std/spatial` | Hosted & freestanding | Axis-aligned boxes, rays and their intersection intervals, over `std/geometry` vectors |

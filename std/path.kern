@@ -94,9 +94,8 @@ func try_normalize(path: view[]u8) -> Result[str.String, AllocErr] {
     n := len(path)
     // The result is never longer than path, or than the one byte of ".":
     // after this reservation no push below allocates.
-    room := n
-    if room == 0usize { room = 1usize }
-    done := Vec[u8].try_with_capacity(room)?
+    done := str.String.new()
+    done.try_reserve(n)?
     root := 0usize
     if is_absolute(path) {
         done.push(47u8)
@@ -117,7 +116,7 @@ func try_normalize(path: view[]u8) -> Result[str.String, AllocErr] {
         up := str.equal(path[start:i], "..")
         if up && done.len() > keep {
             while done.len() > keep {
-                match done.pop() {
+                match done.pop_byte() {
                     Some(b) => { if b == 47u8 { break } }
                     None => break
                 }
@@ -126,11 +125,13 @@ func try_normalize(path: view[]u8) -> Result[str.String, AllocErr] {
         }
         if up && root > 0usize { continue }
         if done.len() > root { done.push(47u8) }
-        done.extend(path[start:i])
+        done.push_str(path[start:i])
         if up { keep = done.len() }
     }
     if done.len() == 0usize { done.push(46u8) }
-    return str.String.try_from(done.as_view())
+    // Release excess storage when components canceled each other out.
+    if done.len() < n && n > 23usize { return str.String.try_from(done.as_view()) }
+    return Ok(done)
 }
 
 // join is name taken relative to base: base, one slash unless base ends

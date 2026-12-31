@@ -157,8 +157,13 @@ func main() {
     joined("/usr/local/share/kern", "std/path.kern")
     say("failed allocation")
     testing.fail_next_alloc()
-    outcome("try_normalize", same_normalize("a/../b", "b"))
-    outcome("try_normalize again", same_normalize("a/../b", "b"))
+    outcome("empty", same_normalize("", "."))
+    outcome("short", same_normalize("a/b", "a/b"))
+    outcome("cancel", same_normalize("a/../b", "b"))
+    outcome("inline", same_normalize("abcdefghijklmnopqrstuvw", "abcdefghijklmnopqrstuvw"))
+    outcome("try_normalize", same_normalize("abcdefghijklmnopqrstuvwx", "abcdefghijklmnopqrstuvwx"))
+    outcome("try_normalize again", same_normalize("abcdefghijklmnopqrstuvwx", "abcdefghijklmnopqrstuvwx"))
+    outcome("shrink", same_normalize("abcdefghijklmnopqrstuvwx/../b", "b"))
     testing.fail_next_alloc()
     // Both 23-byte paths fit inline. The failure must remain pending for
     // the 24-byte join below, whether or not we supplied the slash.

@@ -154,16 +154,21 @@ for the initializer's error), `try_new_with_ctx` / `new_with_ctx`,
 `try_with_capacity` / `with_capacity`, `try_reserve` / `reserve`,
 `try_push` / `push`, `try_extend` / `extend`, `try_resize` / `resize`,
 `try_from` / `from`, `try_push` / `push`, `try_push_str` / `push_str`.
-In particular the resulting capacity is the one the mirrored operation
-produces: `reserve(n)` and `try_reserve(n)` leave the capacity
-unchanged when `n <= capacity()` and set it to exactly `n` otherwise;
-`push` and `try_push` on a full vector set it to 4 when it was 0 and
-double it otherwise; `extend` and `try_extend` set it to the larger of
-double the old capacity (4 when it was 0) and `len() + len(src)` when
-that exceeds the capacity; `resize(n, x)` and `try_resize(n, x)` with
-`n > capacity()` set it to exactly `n`. `capacity()` of a vector or
-string with no allocation is 0. `String.try_reserve(n)` and
-`String.capacity()` are those of its byte vector.
+The mirrored operations produce the same capacity.
+
+- A new vector has capacity zero. On the first growth from zero, the
+  growth target is `16 / size_of[T]()` elements for element sizes of
+  one through three bytes, and four elements otherwise. Subsequent
+  growth targets twice the current capacity. A push on a full vector
+  uses that target. An extend that exceeds capacity uses the larger
+  of the target and `len() + len(src)`.
+- Vector resize and reserve grow to exactly the requested capacity
+  when needed. Neither reduces capacity.
+- An inline string has capacity 23. Reserving more allocates exactly
+  the requested capacity. Appending past the inline limit allocates
+  the larger of 48 and the resulting length. Constructing a string
+  from more than 23 bytes allocates exactly its length. Heap strings
+  follow the byte vector rules.
 
 **Failures of each form.**
 
