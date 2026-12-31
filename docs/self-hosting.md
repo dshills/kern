@@ -13,7 +13,9 @@ For a quick run without a linker, try
 The two interpreters agree on the [single-file hosted fixture suite](reports/selfhost-correctness.md#interpreted-execution).
 Use [interpreted tests and schedule replay](../selfhost/PLAN.md#interpreted-tests-and-schedule-replay)
 to reproduce a concurrent test failure with `test --det-seed=N`.
-The Go implementation remains the shipping CLI and reference compiler.
+The [native kit assessment](reports/selfhost-correctness.md#native-release-candidate-assessment)
+records the tested revision, archive checksums, edit and rebuild checks
+and platform limits. Go remains the shipping CLI and reference compiler.
 The Kern-built driver can check and build [Wasm32 and Wasm64 libraries](../selfhost/PLAN.md#webassembly-libraries).
 Checking needs no external tools. Building a library requires Clang
 with the selected WebAssembly target and `wasm-ld` on `PATH`.

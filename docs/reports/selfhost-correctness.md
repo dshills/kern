@@ -1,14 +1,68 @@
 # Self-hosted compiler correctness review
 
-The [final compiler review](../../selfhost/PLAN.md#full-compiler-review-after-implementation)
-is in progress. Full coverage of `tests/run` leaves open questions about
-other targets, optimization, incremental builds and the shipping CLI.
+The [compiler review](../../selfhost/PLAN.md#full-compiler-review-after-implementation)
+covers the native compiler and the development tools shipped in its kit.
+The [Go compiler](../decisions/ADR-013-self-hosting.md) remains the reference
+and public release driver.
 
 This review followed source programs through parsing, module loading, name
 resolution, type and ownership checks, specialization, IR validation, LLVM
 emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
+
+## Native release candidate assessment
+
+Revision `f22314ef3fa1e145279915a0c347e0b19aa5ec27` passed the native kit
+checks on macOS arm64 and Linux x86-64. The [release rehearsal](../releasing.md#local-native-release-rehearsal)
+used `v0.0.0-local.1` and a verified seed from `9520200`. Each host rebuilt
+the compiler without Go, relocated the kit, reproduced the archive byte
+for byte and recovered from an invalid update. The checksums below identify
+the two local archives. No release tag was created.
+
+| Platform | Archive SHA-256 |
+| --- | --- |
+| macOS arm64 | `3fc2e92f9b5b28dc5694a22ade8ecd9108a9316b79af7b02df2db538ba4fe6fe` |
+| Linux x86-64 | `4b99d85f07f1fa039dab3f59d8287a08e23077ae36795f2475a2aac170918a89` |
+
+**Everyday development.** In a copy of the bundled stack project,
+seven successive versions changed the caller, a generic identity function's
+input and a method in the imported module. A persistent `kern dev` session,
+the interpreter, builds sharing a cache and builds with fresh cache
+directories all produced the expected series `12, 54, 88, 44, 44, 49, 12`.
+The cached and clean builds covered debug and release. In a second session
+we broke and repaired `Stack.Len`, then broke and repaired the product
+assertion. Across six requests, `--affected` and fresh full interpreter
+runs identified the same failures, including both returns to green.
+
+**Applications.** The installed compilers built all six programs in the
+[README](../../README.md). The five demos matched their expected output.
+The search tool passed 12 tests and its CLI checks. The AWK executable
+built with its project's stack setting matched all 556 recorded cases on
+macOS and all 529 portable cases on Linux. The other 27 depend on macOS
+command output.
+
+**Other targets.** The [cross-host test](../../scripts/selfhost-cross-test.sh)
+used Rosetta for macOS x86-64 and QEMU user mode for Linux arm64. Each
+reproduced LLVM and compiler binaries, passed the C callback and ran all
+132 compiler tests with zero live allocations. These checks cover emulation.
+The two native archives above are the only packaged hosts in this rehearsal.
+
+**Regression suite.** We split the Go test harness across processes on
+each host. The self-hosting groups used the development compiler built
+from the same sources. The CLI cost-gate property test used the installed
+kit. All 35 packages with tests passed. The two opt-in sanitizer tests
+passed separately with `KERN_SANITIZE=1`. Three Linux-only tests covering
+linker fallback and unavailable stack space skipped on macOS and passed
+on Linux. The [reproduction commands](#reproduce) run the same groups
+without splitting them.
+
+**Scope.** The kits are ready for native release-candidate testing.
+Keep driver-specific cost baselines because [bounds proofs can differ](#capability-callbacks-and-diagnostic-replay).
+Linux Chrome could not start its sandbox. Node and Wasmtime ran on both
+hosts, and Mac Chrome ran both sets of Wasm64 modules. Mac Chrome and
+Firefox checked both graphics builds. Linux browser execution, Safari
+and physical iOS remain unqualified for this revision.
 
 ## Testing the installed compiler without Go
 
@@ -37,10 +91,12 @@ now runs the inspection commands with an empty local `std` directory
 and verifies that an explicit override takes precedence. The other
 gap was [console emulation](#freestanding-images).
 
-On each host, stages 2 and 3 produced the same compiler binary, 127
+On each host, stages 2 and 3 produced the same compiler binary, 132
 native compiler tests finished with zero live allocations, and all
-253 top-level self-hosting tests passed. Both kits reproduced their
-archives after relocation and recovered from a broken source update.
+267 top-level self-hosting groups in `./tests` passed without skips.
+The release coverage check also compiled all 183 single-file runtime
+fixtures with Clang. The separate Go reference suite ran 242 fixtures
+under AddressSanitizer and UndefinedBehaviorSanitizer on each host.
 
 ## Selecting tests by name
 
@@ -2053,6 +2109,7 @@ scripts/selfhost-recovery.sh
 scripts/selfhost-package-test.sh
 export KERN_FRONT="$PWD/dist/bootstrap/kern-self"
 go test -timeout 20m ./...
+KERN_SANITIZE=1 go test -count=1 -timeout 15m ./tests -run '^Test(FixturesSanitized|SanitizerDetects)$'
 scripts/selfhost-coverage.sh
 go test -count=1 ./tests -run '^TestSelfhostProperties$'
 KERN_DIFF_SEED=689 KERN_DIFF_PROGRAMS=32 go test -count=1 ./tests -run '^TestSelfhostDifferential$'

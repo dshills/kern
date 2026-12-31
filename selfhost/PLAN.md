@@ -2047,12 +2047,13 @@ the seed and digest together when archiving a working bootstrap.
 | **2. Types and ownership** · hosted exit tests passing | The checker covers signatures, primitives, generics, interfaces, closures, scoped worker lifetimes, capabilities, multi-value `with`, moves, borrows, initialization and standard library bodies. The effect report follows calls and cleanup. See [limits of type checking](#limits-of-type-checking). | Check the front end and standard library. Compare accepted programs and rejected ownership fixtures with Go. |
 | **3. First executable** · implemented | Generic functions and records, inherent methods, slices, borrowed results, loops, destructors, unions, boxes and vectors compile through validated IR and LLVM. | Compare output, exit status and traps with the reference on each supported fixture. Reject unsupported constructs explicitly. |
 | **4. Compile the compiler** · implemented | Compile the compiler and its reachable library functions. Rebuild twice from the same source and run the resulting compiler tests. | Stage 1 builds stage 2 from the same sources. Stage 2 builds stage 3 with no Go invocation. Compare stage 2 and 3 output and explain any nondeterminism. |
-| **5. Replace the build chain** · in progress | Hosted `new`, `guide`, `doctor`, `lsp`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run`, `debug`, `profile`, `bench` and `test` work in Kern with structured diagnostics and native test reports. The driver also checks and builds ARM64 and x86-64 freestanding images and Wasm32 and Wasm64 libraries. Native kits include verified seeds and recovery instructions. Extend developer workflows, optimization and target coverage for release. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
+| **5. Replace the build chain** · native kits qualified for local trials | Hosted `new`, `guide`, `doctor`, `lsp`, `dev`, `format`, `apply-structured-edit`, `check`, `explain-ownership`, six `show-*` commands, `gate`, `emit-ir`, `emit-asm`, `build`, `run`, `debug`, `profile`, `bench` and `test` work in Kern with structured diagnostics and native test reports. The driver also checks and builds ARM64 and x86-64 freestanding images and Wasm32 and Wasm64 libraries. Native kits include verified seeds and recovery instructions. | A clean checkout can build and test from a trusted Kern-built seed on supported hosts without Go. Retire the Go implementation only after parity and recovery checks pass. |
 
 ## Full compiler review after implementation
 
-Once the remaining implementation work is complete, review the compiler
-end to end. Keep the Go reference available through that review.
+The [native kit assessment](../docs/reports/selfhost-correctness.md#native-release-candidate-assessment)
+records the results for `f22314e`. Keep Go available as an independent
+reference. Repeat these checks before changing the public release driver.
 
 1. Trace valid programs and malformed inputs through lexing, parsing, imports,
    resolution, type inference, specialization, capabilities and ownership.
