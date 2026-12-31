@@ -4,22 +4,28 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 usage() {
-    echo 'usage: scripts/test-web-graphics.sh [--fast|--ci|--desktop|--require-all] [--reuse]'
+    echo 'usage: scripts/test-web-graphics.sh [--fast|--ci|--desktop|--require-all] [--reuse|--selfhost]'
     echo '  --fast          compiler, Node, Wasmtime and Chrome (default)'
     echo '  --ci            add locked Firefox and short transfer probes'
     echo '  --desktop       include desktop Safari, lifetime tests and full timings'
     echo '  --require-all   require Apple WebDriver and physical iOS over HTTPS too'
+    echo '  --selfhost      build with KERN_FRONT or dist/bootstrap/kern-self with Go blocked'
     echo '  --reuse         verify and consume the CI artifacts in dist without rebuilding'
 }
-mode='' reuse=0
+mode='' reuse=0 selfhost=0
 for arg in "$@"; do
     case "$arg" in
         --fast|--ci|--desktop|--require-all) [[ -z "$mode" ]] || { usage; exit 2; }; mode=$arg ;;
         --reuse) reuse=1 ;;
+        --selfhost) selfhost=1 ;;
         --help) usage; exit 0 ;;
         *) usage; exit 2 ;;
     esac
 done
+if (( reuse && selfhost )); then
+    echo 'Use --selfhost with fresh artifacts. Remove --reuse.' >&2
+    exit 2
+fi
 mode=${mode:---fast}
 if [[ "$mode" == --require-all && ${KERN_IOS_URL:-} != https://* ]]; then
     echo 'Missing KERN_IOS_URL for the physical iPhone. Use --desktop for deferred mobile testing.' >&2
@@ -31,7 +37,7 @@ fi
 web=examples/web-graphics
 metro=tests/web-graphics/metropolis
 python=${PYTHON:-python3}
-for tool in node go clang wasm-ld "$python"; do command -v "$tool" >/dev/null || { echo "Missing $tool"; exit 1; }; done
+for tool in node clang wasm-ld "$python"; do command -v "$tool" >/dev/null || { echo "Missing $tool"; exit 1; }; done
 [[ -d "$web/node_modules/playwright" ]] || { echo "Run npm --prefix $web ci first"; exit 1; }
 tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd)
@@ -41,14 +47,19 @@ firefox=${FIREFOX:-}
 unset FIREFOX WASM64 SCENE_URL
 echo "Kern graphics $mode"
 git rev-parse HEAD
-go version
 node --version
 clang --version
 wasm-ld --version
-go build -o "$KERN" ./cmd/kern
 export KERN_REQUIRE_WASM64=1
-go test -count=1 ./compiler/target ./compiler/backend/wasm
-go test -count=1 ./compiler/analysis ./compiler/backend/llvm ./cmd/kern -run '^TestWasm'
+if (( selfhost )); then
+    source scripts/selfhost-web.sh
+    selfhost_web_setup "$tmp"
+else
+    go version
+    go build -o "$KERN" ./cmd/kern
+    go test -count=1 ./compiler/target ./compiler/backend/wasm
+    go test -count=1 ./compiler/analysis ./compiler/backend/llvm ./cmd/kern -run '^TestWasm'
+fi
 "$KERN" test tests/web-graphics/writer/main.kern
 for opt in debug release; do
     dir="$tmp/$opt"
@@ -114,4 +125,5 @@ case "$mode" in
         ;;
 esac
 "$python" -B "$web/test/artifacts.py" --verify
+if (( selfhost )); then selfhost_web_finish; fi
 echo "Passed $mode"

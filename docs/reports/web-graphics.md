@@ -5,6 +5,36 @@ The Go compiler, scene writer and Three.js host are experimental. P6 desktop
 work landed in `396d5b2`. P7 uses a separate release gate for the full matrix.
 Physical iPhone testing is deferred. No desktop result qualifies iOS.
 
+## Self-hosted builds
+
+The Kern compiler changes in `cf0fdd3` were tested with the graphics
+sources from `5b170ef`. The original [hosting test](../../examples/web-graphics/test/hosting.mjs)
+built a copy of the box project in another directory. The resulting
+Wasm32 module differed from the original by 16 bytes in length. Its trap
+table named the absolute build and installation paths. After the
+[compiler fix](../../selfhost/resolve/lower.kern), the two builds were
+byte-identical. The hosting test still compares every byte.
+
+On macOS arm64 with Clang and LLD 23.1.8, the unpacked kit passed
+`scripts/test-web-graphics.sh --selfhost --ci`. On Linux x86-64 with
+Clang and LLD 18.1.3 the unpacked kit built a separate set of pages
+and modules. Both hosts ran 36 Node tests with no skips and replayed
+900 Metropolis ticks at each pointer width. Both used Node 26.15.1
+and Wasmtime 51.0.0 with Go blocked.
+
+| Build host | Files | SHA-256 of artifacts.json |
+| --- | ---: | --- |
+| macOS arm64 | 31 | `2cbb1dfd764cd19b6cea7f997b8f9ce2504a5d02cb5eb274e1932ceae780dbc6` |
+| Linux x86-64 | 31 | `52869ff4f83389d8b5f8553a433756f31b520a017811b7ab1d070166f181ec7a` |
+
+Chrome 159.0.8154.113 and Firefox 148.0.2 on macOS exercised both sets
+with WebGL 2, WebGPU and Memory64 available. Chrome could not start its
+sandbox on the Linux machine. For that set, we verified the manifest
+and lock on the Mac before and after running `test/qualify.mjs` and
+the quick Metropolis browser test in both browsers. Those checks cover
+the transferred pages. Linux browser execution, Safari and physical
+devices remain outside this run.
+
 ## Reproduce
 
 On macOS 27.2.1 arm64 with an Apple M4 Pro, the local runs used Go 1.27.5,

@@ -1555,7 +1555,11 @@ unavailable operation or a conflicting external symbol. The compiler
 checks the linked module's imports, exports, signatures and memory before
 adding the ABI marker (2 for Wasm32, 1 for Wasm64). The kit ships the C arithmetic helpers.
 
-To exercise a rebuilt compiler, run `tests/wasm64/build.sh "$PWD/dist/bootstrap/kern-self" /tmp/kern-wasm64`
+Run `scripts/test-wasm64.sh --selfhost` to qualify a rebuilt compiler
+with Go blocked. Set `KERN_FRONT` to test an unpacked kit. The
+[release guide](../docs/releasing.md#wasm64-qualification) also describes
+the browser tests. To separate compilation from execution, run
+`tests/wasm64/build.sh "$PWD/dist/bootstrap/kern-self" /tmp/kern-wasm64`
 and then `tests/wasm64/verify.sh /tmp/kern-wasm64` from the repository root.
 The second step needs Memory64 support in Node, Chrome and Python Wasmtime.
 The [Wasm library tests](../tests/selfhost_wasm_library_test.go) exercise

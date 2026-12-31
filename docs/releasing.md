@@ -90,6 +90,20 @@ interpreter with the Wasmtime package.
 scripts/test-wasm64.sh
 ```
 
+For a Kern-built compiler, run the same probes, external project, native
+and interpreted oracles, and three engines with the extracted kit. Set
+`KERN_FRONT` to its executable, or leave it unset to test
+`dist/bootstrap/kern-self`.
+
+```sh
+KERN_FRONT=/path/to/kit/bin/kern scripts/test-wasm64.sh --selfhost
+```
+
+The self-hosted mode blocks Go on PATH and checks the Wasm rejection
+fixtures and their valid counterparts using the Kern fixture runner.
+It requires all four combinations of target width and optimization level
+for each source. The default invocation retains the Go package tests.
+
 Record the tool versions, compiler revision, debug and release module
 sizes and hashes, engine results and any failures in the
 [qualification report](reports/wasm64.md). For each build, compare the
@@ -128,6 +142,15 @@ Safari result cannot qualify physical iOS Safari.
 
 Use [the graphics script](../scripts/test-web-graphics.sh) after installing
 the pinned dependencies in the [report](reports/web-graphics.md#reproduce).
+To build the pages and modules with the native kit in a private checkout,
+run the following after installing the dependencies. The command writes
+fresh artifacts under `dist`. It rejects `--reuse` because prebuilt pages
+could come from a different compiler.
+
+```sh
+KERN_FRONT=/path/to/kit/bin/kern scripts/test-web-graphics.sh --selfhost --ci
+```
+
 The Linux job runs `--ci`. It saves the tested pages, Wasm modules, inventories
 and `artifacts.json` as the `web-graphics` artifact. Download that artifact
 under `dist/` at the same revision and pass `--reuse` on the Mac. The script

@@ -6,6 +6,32 @@ The original experiment at `f1ca14d` was 358 bytes. The 79-byte increase
 buys the checked library contract, including a version marker. Other
 programs can differ between LLVM versions, as the suite below shows.
 
+## Installed Kern compiler with portable trap paths
+
+With the compiler changes in `cf0fdd3`, the installed Mac kit passed
+`scripts/test-wasm64.sh --selfhost` with Go blocked. The run covered
+32 checks of the eight Wasm fixtures, a manifest project outside the
+checkout, interpreter and native oracles, and both optimization levels.
+All six modules passed Node 26.15.1, Wasmtime 51.0.0 and Chrome
+159.0.8154.113. The Go reference invocation also passed on the Mac.
+
+The Linux kit built the same fixtures and ran the oracles, Node and
+Wasmtime locally. Chrome for Testing could not start its sandbox on this
+Linux host. We transferred the six modules and their layout and copy
+reports, checked the module digests and ran `tests/wasm64/verify.sh` on
+macOS. The six Linux outputs passed all three engines there. The twelve
+module digests match the table below. This leaves local Linux Chrome
+unverified.
+
+The [graphics regression](web-graphics.md#self-hosted-builds) exposed a
+path dependency outside the original fixtures. Moving a manifest project
+or its compiler kit used to change the Wasm bytes. The driver now records
+working-directory-relative project paths for relative entries and stable
+`std/NAME.kern` paths for library sources. The
+[relocation test](../../tests/selfhost_wasm_library_test.go) reproduces
+the failure on both pointer widths with the previous compiler and compares
+the entire output after moving both directories.
+
 ## Self-hosted compiler at `fcc7b91`
 
 The Kern-built compiler produced the same 950-byte release packet parser
