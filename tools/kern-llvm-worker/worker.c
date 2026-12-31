@@ -26,6 +26,8 @@
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
+#include <llvm-c/Error.h>
+#include <llvm-c/Transforms/PassBuilder.h>
 #include <llvm-c/IRReader.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
@@ -230,7 +232,16 @@ static bool emit(const Config *cfg, LLVMContextRef ctx, LLVMModuleRef module, co
         // The verifier may set an empty message on success.
         if (message) LLVMDisposeMessage(message);
         message = NULL;
-        if (LLVMTargetMachineEmitToMemoryBuffer(machine, module, LLVMObjectFile, &message, &object)) {
+        // Each debug unit includes internal aggregate helpers for the module.
+        // Verify all bodies first, then skip codegen for unreachable helpers.
+        LLVMPassBuilderOptionsRef options = LLVMCreatePassBuilderOptions();
+        LLVMErrorRef error = LLVMRunPasses(module, "globaldce", machine, options);
+        LLVMDisposePassBuilderOptions(options);
+        if (error) {
+            char *detail = LLVMGetErrorMessage(error);
+            complain("cannot discard unused helpers", detail);
+            LLVMDisposeErrorMessage(detail);
+        } else if (LLVMTargetMachineEmitToMemoryBuffer(machine, module, LLVMObjectFile, &message, &object)) {
             complain("cannot emit an object", message);
         } else {
             ok = !*failed && write_object(output, object);
