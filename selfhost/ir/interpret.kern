@@ -419,7 +419,7 @@ func new_machine(limit: usize, hooks: bool) -> Machine {
         coverage: NoCoverage(), clock: None, tape: Vec[u64].new(), seeded: false, rng: 0u64, choices: Vec[usize].new(),
         requests: Vec[VmRequest].new(), running: 1usize, current: 0usize, next_thread: 1usize, quantum: VmQuantum, fail_spawn: false, free: Vec[VmRange].new(),
         mappings: Vec[VmMapping].new(), map_fault: NormalReturn,
-        blocks: Vec[VmBlock].new(), host: new_host(), handler: 0usize, identity: 1u32, next_mutex: 1usize, hooks: hooks, fail_next: false }
+        blocks: Vec[VmBlock].new(), host: new_host(), handler: 0usize, identity: 1u32, next_mutex: 1usize, freestanding: false, hooks: hooks, fail_next: false }
 }
 
 impl Program {
@@ -440,12 +440,13 @@ impl Program {
 
     func entry_path(view self) -> view[]u8 { return self.Files.get(0usize).path.as_view() }
 
-    func interpret(view self, stack: u64, hooks: bool, arguments: view[Vec[str.String]], prefix: view[]u8, trim: view[]u8, trace: bool, seed: Option[u64], tape: view[]u64, clock: Option[u64], coverage: own VmCoverage) -> Execution {
+    func interpret(view self, stack: u64, hooks: bool, freestanding: bool, arguments: view[Vec[str.String]], prefix: view[]u8, trim: view[]u8, trace: bool, seed: Option[u64], tape: view[]u64, clock: Option[u64], coverage: own VmCoverage) -> Execution {
         check := self.vm_check()
         if check.Kind != NormalReturn { return check }
         limit := usize(stack)
         if limit == 0usize { limit = 8388608usize }
         vm := new_machine(limit, hooks)
+        vm.freestanding = freestanding
         vm.coverage = coverage
         vm.clock = clock
         vm.tape.extend(tape)

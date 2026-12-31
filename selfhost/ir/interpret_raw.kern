@@ -3,6 +3,9 @@
 // Frames and constant data never enter this table.
 module ir
 
+// PL011 data register on the emulated AArch64 virt board.
+const ConsoleAddr: usize = 150994944usize // 0x0900_0000
+
 struct VmBlock { start: usize; size: usize; alignment: usize; pages: bool }
 
 impl Machine {
@@ -126,7 +129,16 @@ impl Machine {
             }
             return NormalReturn
         }
-        if !self.contains_bytes(addr, stride) { return 11usize }
+        if !self.contains_bytes(addr, stride) {
+            // The virtual heap can also span the device address. Live
+            // allocations keep their ordinary byte storage in that case.
+            if self.freestanding && op == PtrStoreVolatile && addr == ConsoleAddr && elem >= S32 && elem < Float {
+                src := self.operand(f, s.y)
+                print_str(self.memory.as_view()[src:src + 1usize])
+                return NormalReturn
+            }
+            return 11usize
+        }
         if op == PtrBorrow {
             self.point(f, f.regs + f.pc, addr)
         } else if op == PtrStore || op == PtrStoreVolatile {

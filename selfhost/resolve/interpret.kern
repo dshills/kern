@@ -43,7 +43,7 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program], coverage: own
             None => {}
         }
     }
-    result := program.interpret(stack, cfg.hooks, arguments, cfg.prefix.as_view(), cfg.trim_prefix.as_view(), trace, cfg.det_seed, tape.as_view(), cfg.clock, coverage)
+    result := program.interpret(stack, cfg.hooks, cfg.image.enabled, arguments, cfg.prefix.as_view(), cfg.trim_prefix.as_view(), trace, cfg.det_seed, tape.as_view(), cfg.clock, coverage)
     if result.Kind == ir.NormalReturn { return interpreted_status(cfg, result.Status) }
     if result.Kind == ir.VmUnsupported { return vm_unsupported(cfg, result) }
     kinds := trap_kinds()

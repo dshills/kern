@@ -65,6 +65,7 @@ struct Machine nocopy {
     mappings: Vec[VmMapping]; map_fault: usize
     host: VmHost
     handler: usize
+    freestanding: bool
     hooks: bool; fail_next: bool; identity: u32; next_mutex: usize
 }
 

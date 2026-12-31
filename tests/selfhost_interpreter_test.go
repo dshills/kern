@@ -169,7 +169,8 @@ func TestSelfhostInterpreter(t *testing.T) {
         time_overflow time_overflow_ok vacant vacant_ok vec_remove_prefix_bounds
         vecin_bounds vecin_bounds_ok `,
 		"freestanding": `
-        hello stack trap_bounds `,
+        atomic clock containers double_free float float_text hello hosted_only_ok
+        map_in mmio rand_rng realloc_freed regex stack trap_bounds try_alloc vecin `,
 	} {
 		for _, name := range strings.Fields(names) {
 			t.Run(group+"/"+name, func(t *testing.T) {
@@ -1066,5 +1067,46 @@ func TestSelfhostInterpreterBacktrace(t *testing.T) {
 				t.Fatalf("%s unexpected frame: %+v", level, frame)
 			}
 		}
+	}
+}
+
+// Only a freestanding volatile store can write the PL011 data register.
+// Keep ordinary guest memory checks for every other operation.
+func TestSelfhostInterpreterConsole(t *testing.T) {
+	bin := frontBinary(t)
+	for _, tc := range []struct{ name, env, body string }{
+		{"word", "freestanding", "ptr_store_volatile(ptr_from_addr[u32](150994944usize), 321u32)"},
+		{"hosted", "hosted", "ptr_store_volatile(ptr_from_addr[u8](150994944usize), 65u8)"},
+		{"ordinary", "freestanding", "ptr_store(ptr_from_addr[u8](150994944usize), 65u8)"},
+		{"adjacent", "freestanding", "ptr_store_volatile(ptr_from_addr[u8](150994945usize), 65u8)"},
+		{"load", "freestanding", "x := ptr_load_volatile(ptr_from_addr[u8](150994944usize))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, write, _ := selfhostJSONProject(t)
+			write("main.kern", `module demo
+contract { requires "the interpreter is emulating the console" }
+func main() { unsafe { `+tc.body+` } }
+`)
+			status := 134
+			if tc.name == "word" {
+				status = 0
+			}
+			for _, mode := range []string{"debug", "release"} {
+				out, errs := interpretWithPath(t, bin, dir, "", status, "--env="+tc.env, "--opt="+mode, "main.kern")
+				if status == 0 {
+					if string(out) != "A{\"halt\":{\"code\":0}}\n" || len(errs) > 0 {
+						t.Fatalf("word output %q, stderr %q", out, errs)
+					}
+					continue
+				}
+				if tc.env == "hosted" {
+					if len(out) != 0 || parseTrap(t, string(errs)).Trap.Kind != "explicit" {
+						t.Fatalf("hosted output %q, stderr %q", out, errs)
+					}
+				} else if len(errs) != 0 || parseTrap(t, string(out)).Trap.Kind != "explicit" || !strings.HasSuffix(string(out), "{\"halt\":{\"code\":134}}\n") {
+					t.Fatalf("bare output %q, stderr %q", out, errs)
+				}
+			}
+		})
 	}
 }
