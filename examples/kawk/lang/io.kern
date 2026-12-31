@@ -382,9 +382,8 @@ impl Interp {
                 self.open_stdin()
                 return true
             }
-            index := str.String.new()
-            push_num(index, self.argi, "%.6g")
-            key := Key { s: index }
+            key := str.String.new()
+            push_num(key, self.argi, "%.6g")
             self.argi = self.argi + 1.0
             if !self.elem_exists(argv, key) { continue }
             arg := into_text(self.elem_get(argv, key), self.convfmt.as_view())

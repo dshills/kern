@@ -46,12 +46,12 @@ func run_job(job: edit[Job]) -> i32 {
         it.tty = false
     }
     argv := it.array_at(usize(VARGV))
-    zero := key_of("0")
+    zero := str.String.from("0")
     it.elem_set(argv, zero, text(job.name.as_view()))
-    key := Key { s: str.String.new() }
+    key := str.String.new()
     for i in 0usize..job.operands.len() {
-        key.s.clear()
-        key.s.push_u64(u64(i) + 1u64)
+        key.clear()
+        key.push_u64(u64(i) + 1u64)
         it.elem_set(argv, key, input(job.operands.get(i).as_view()))
     }
     it.set_cell(usize(VARGC), num(f64(job.operands.len()) + 1.0))
@@ -61,7 +61,7 @@ func run_job(job: edit[Job]) -> i32 {
         match str.find_byte(entry.as_view(), 61u8) {
             Some(eq) => {
                 with e := entry.as_view() {
-                    name := key_of(e[0usize:eq])
+                    name := str.String.from(e[0usize:eq])
                     it.elem_set(env, name, input(e[eq + 1usize : len(e)]))
                 }
             }

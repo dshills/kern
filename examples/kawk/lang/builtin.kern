@@ -177,11 +177,11 @@ impl Interp {
         if self.halt != 0u8 { return 0.0 }
         id := self.array_of(vr)
         self.clear_array(id)
-        key := Key { s: str.String.new() }
+        key := str.String.new()
         for i in 0usize..spans.len() {
             sp := spans.get(i)
-            key.s.clear()
-            key.s.push_u64(u64(i) + 1u64)
+            key.clear()
+            key.push_u64(u64(i) + 1u64)
             with t := s.as_view() { self.elem_set(id, key, input(t[sp.lo : sp.hi])) }
         }
         return f64(spans.len())

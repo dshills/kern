@@ -26,26 +26,15 @@ const COwnArr: u8 = 2u8
 const CUnset: u8 = 3u8
 struct Cell { kind: u8; arr: u32; v: Value }
 
-// Key is an array's subscript. It is a String with a hash of its own: the
-// library's hash of a String is FNV-1a as it comes, and the map takes a
-// slot from its top bits, which the last bytes of a key barely reach, so
-// that keys like w1, w2, w3 would crowd into a few slots. Here the hash
-// is mixed first.
-struct Key { s: str.String }
-impl map.Hashable for Key {
-    func hash(view self) -> u64 { return map.mix(str.hash(self.s.as_view())) }
-    func eq(view self, other: view[Key]) -> bool { return self.s.equals(other.s.as_view()) }
-}
-func key_of(s: view[]u8) -> Key { return Key { s: str.String.from(s) } }
-
 // Elem is an element of an array, numbered in the order of insertion.
+// Its key is the subscript's text.
 struct Elem { v: Value; seq: u64 }
 // Grow records that the one-true-awk's table would have grown to `size`
 // buckets just before element seq went in (see keys_in_order).
 struct Grow { seq: u64; size: u64 }
-struct Arr { m: map.Map[Key, Elem]; nseq: u64; size: u64; grows: Vec[Grow] }
+struct Arr { m: map.Map[str.String, Elem]; nseq: u64; size: u64; grows: Vec[Grow] }
 
-func new_arr() -> Arr { return Arr { m: map.Map[Key, Elem].new(), nseq: 0u64, size: 50u64, grows: Vec[Grow].new() } }
+func new_arr() -> Arr { return Arr { m: map.Map[str.String, Elem].new(), nseq: 0u64, size: 50u64, grows: Vec[Grow].new() } }
 
 // Span is a field: bytes lo..hi of the record. ty says what was assigned
 // to it since the record was split: nothing (0: it is input), a string
@@ -224,8 +213,8 @@ func keys_in_order(a: view[Arr]) -> Vec[str.String] {
     keys := Vec[str.String].new()
     items := Vec[KeyItem].new()
     for k, e in a.m {
-        items.push(KeyItem { seq: e.seq, hash: awk_hash(k.s.as_view()), idx: truncate[u32](keys.len()) })
-        keys.push(k.s.clone())
+        items.push(KeyItem { seq: e.seq, hash: awk_hash(k.as_view()), idx: truncate[u32](keys.len()) })
+        keys.push(k.clone())
     }
     sort_items(items)
     n := items.len()
@@ -364,7 +353,7 @@ impl Interp {
 
     // slot_of finds an element, making it when it is not there, and
     // returns its slot in the array's map, good until the next insertion.
-    func slot_of(edit self, id: u32, key: view[Key]) -> usize {
+    func slot_of(edit self, id: u32, key: view[str.String]) -> usize {
         with a := self.arrays.at(usize(id)) {
             match a.m.find(key) {
                 Some(slot) => { return slot }
@@ -374,7 +363,7 @@ impl Interp {
                 a.size = a.size * 4u64
                 a.grows.push(Grow { seq: a.nseq, size: a.size })
             }
-            a.m.insert(Key { s: key.s.clone() }, Elem { v: uninit(), seq: a.nseq })
+            a.m.insert(key.clone(), Elem { v: uninit(), seq: a.nseq })
             a.nseq = a.nseq + 1u64
             match a.m.find(key) {
                 Some(slot) => { return slot }
@@ -383,19 +372,19 @@ impl Interp {
         }
         trap()
     }
-    func elem_get(edit self, id: u32, key: view[Key]) -> Value {
+    func elem_get(edit self, id: u32, key: view[str.String]) -> Value {
         slot := self.slot_of(id, key)
         return clone_value(self.arrays.get(usize(id)).m.value_at(slot).v)
     }
-    func elem_num(edit self, id: u32, key: view[Key]) -> f64 {
+    func elem_num(edit self, id: u32, key: view[str.String]) -> f64 {
         slot := self.slot_of(id, key)
         with e := self.arrays.at(usize(id)).m.value_at_mut(slot) { return as_number(e.v) }
     }
-    func elem_set(edit self, id: u32, key: view[Key], v: own Value) {
+    func elem_set(edit self, id: u32, key: view[str.String], v: own Value) {
         slot := self.slot_of(id, key)
         with e := self.arrays.at(usize(id)).m.value_at_mut(slot) { e.v = v }
     }
-    func elem_exists(view self, id: u32, key: view[Key]) -> bool {
+    func elem_exists(view self, id: u32, key: view[str.String]) -> bool {
         match self.arrays.get(usize(id)).m.find(key) {
             Some(slot) => { return true }
             None => { return false }
@@ -696,13 +685,13 @@ impl Interp {
 
     // ---- expressions ----
 
-    func subscript(edit self, p: view[Prog], first: u32, count: u32) -> Key {
+    func subscript(edit self, p: view[Prog], first: u32, count: u32) -> str.String {
         key := str.String.new()
         for i in 0u32..count {
             if i > 0u32 { key.push_str(self.subsep.as_view()) }
             self.eval_text(p, p.kids.get(usize(first + i)), key)
         }
-        return Key { s: key }
+        return key
     }
 
     func arith(edit self, op: u8, x: f64, y: f64) -> f64 {

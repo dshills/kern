@@ -96,31 +96,20 @@ func report(b: Bad) {
 
 // ---- stations ----
 
-// Name is a station as a key. A string's own hash leaves its high bits,
-// which choose the slot in a map, much alike for names that differ only
-// at their ends, as S001 and S002 do; mix spreads them.
-struct Name { text: str.String }
-
-impl map.Hashable for Name {
-    func hash(view self) -> u64 { return map.mix(str.hash(self.text.as_view())) }
-    func eq(view self, other: view[Name]) -> bool { return self.text.equals(other.text.as_view()) }
-}
-
-func find_station(names: view[map.Map[Name, usize]], text: view[]u8) -> Option[usize] {
-    key := Name { text: str.String.from(text) }
-    match names.find(key) {
+func find_station(names: view[map.Map[str.String, usize]], text: view[]u8) -> Option[usize] {
+    match map.find_text(names, text) {
         Some(slot) => { return Some(names.value_at(slot)) }
         None => { return None }
     }
 }
 
 // number_station is find_station, but numbers a station not seen before.
-func number_station(names: edit[map.Map[Name, usize]], text: view[]u8) -> usize {
+func number_station(names: edit[map.Map[str.String, usize]], text: view[]u8) -> usize {
     match find_station(names, text) {
         Some(n) => { return n }
         None => {
             n := names.len()
-            names.insert(Name { text: str.String.from(text) }, n)
+            names.insert(str.String.from(text), n)
             return n
         }
     }
@@ -171,14 +160,14 @@ func split(line: view[]u8, fields: edit[]str.Bounds) -> usize {
 }
 
 struct Input {
-    names: map.Map[Name, usize]
+    names: map.Map[str.String, usize]
     table: Timetable
     queries: Vec[Query]
 }
 
 func new_input() -> Input {
     return Input {
-        names: map.Map[Name, usize].new(),
+        names: map.Map[str.String, usize].new(),
         table: Timetable {
             services: Vec[Service].new(),
             departures: Vec[u64].new(),
