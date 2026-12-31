@@ -165,3 +165,29 @@ func test_interpreter_trap_path() {
     vm.heap_free(addr)
     expect(vm.memory.len() == 1usize && vm.blocks.len() == 0usize)
 }
+
+func test_interpreter_seeded_queue() {
+    vm := new_machine(65536usize, false)
+    vm.seeded = true
+    vm.rng = 42u64
+    a := zero[VmWorker]()
+    a.id = 8usize
+    late := vm.worker_slot(a)
+    a.id = 3usize
+    early := vm.worker_slot(a)
+    vm.candidate(late)
+    vm.candidate(early)
+    vm.candidate(0usize)
+    expect(vm.choices.as_view()[0usize] == 0usize && vm.choices.as_view()[1usize] == early)
+    expect(vm.choices.as_view()[2usize] == late)
+    vm.block_on(VmJoin, early)
+    with worker := vm.workers.at(late) { worker.state = VmPark; worker.key = 9usize }
+    with worker := vm.workers.at(early) { worker.state = VmPark; worker.key = 10usize }
+    expect(!vm.dispatch_seeded())
+    // A timed waiter makes the same state recoverable without a real delay.
+    with worker := vm.workers.at(late) { worker.deadline = 1u64 }
+    expect(vm.dispatch_seeded() && vm.current == late)
+    expect(vm.workers.as_view()[late].state == VmReady)
+    expect(vm.workers.as_view()[early].state == VmPark)
+    expect(vm.rng == 11400714819323198527u64)
+}

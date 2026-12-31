@@ -20,6 +20,7 @@ func vm_stack(limit: usize) -> VmStack {
 struct VmWorker {
     id: usize; next: usize; scoped: bool; taken: bool; abandoned: bool
     result: usize; ty: usize
+    offered: bool; yields: usize; relock: usize
     state: usize; key: usize; mutex: usize; dst: usize; deadline: u64
 }
 
@@ -111,7 +112,7 @@ impl Machine {
                 self.copy_bytes(target, src, representation(p.Layouts, param.ty).Size)
             }
         }
-        self.quantum = VmQuantum
+        if self.seeded { self.quantum = 0usize } else { self.quantum = VmQuantum }
         return true
     }
 
@@ -156,6 +157,7 @@ impl Machine {
             self.block_on(VmJoin, i)
             return
         }
+        if self.seeded { self.quantum = 0usize }
         size := representation(layouts, worker.ty).Size
         if worker.ty != Void {
             dst := self.operand(f, f.pc)
@@ -187,6 +189,7 @@ impl Machine {
             self.block_on(VmJoin, head)
             return true
         }
+        if self.seeded { self.quantum = 0usize }
         self.put_pointer(scope, worker.next)
         if worker.next == 0usize { self.put_pointer(scope + 8usize, 0usize) }
         with slot := self.workers.at(head) { slot.scoped = false }

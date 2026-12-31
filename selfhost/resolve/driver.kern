@@ -15,6 +15,7 @@ struct Driver nocopy {
     reach_roots: Vec[str.String]
     ownership: OwnershipRequest
     dev: bool; stdio: bool; once: bool; affected: bool; explain: bool; destination: str.String
+    auto_tests: bool; interp_tests: bool; deterministic: bool; det_runs: usize; det_seed: Option[u64]; trial: Option[usize]; trial_tag: Option[u64]
     cases: usize; seed: Option[u64]; capture: bool; replay: bool; guided: bool; tape: Vec[u64]
     machine: bool; wire: str.String; write_format: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
     filter: TestFilter; flag_error: str.String; target: str.String
@@ -52,7 +53,8 @@ func new_driver(cmd: view[]u8) -> Driver {
     if debugger || profile || str.equal(cmd, "emit-llvm") || str.equal(cmd, "build") || str.equal(cmd, "run") { emit = EMIT_LLVM }
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
     dev := str.equal(cmd, "dev")
-    return Driver { image: new_image(), rules: NameTable.new(), baseline: str.String.new(), update: false, reach_roots: Vec[str.String].new(), ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
+    return Driver { auto_tests: false, interp_tests: false, deterministic: false, det_runs: 0usize, det_seed: None, trial: None, trial_tag: None,
+        image: new_image(), rules: NameTable.new(), baseline: str.String.new(), update: false, reach_roots: Vec[str.String].new(), ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
         guided: false, machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
         debugger: debugger, run: debugger || profile || str.equal(cmd, "run"), profile: profile, test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
@@ -147,7 +149,33 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 if engine { return false }
                 engine = true
                 if str.equal(arg, "--engine=interp") { cfg.emit = INTERPRET }
-            } else if (cfg.test && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.query() || cfg.codegen()) && str.equal(arg, "--env=hosted")) {
+            } else if cfg.test && !cfg.dev && (str.equal(arg, "--engine=native") || str.equal(arg, "--engine=interp")) {
+                if engine { return false }
+                engine = true
+                cfg.interp_tests = str.equal(arg, "--engine=interp")
+            } else if cfg.test && !cfg.dev && str.equal(arg, "--det-sched") {
+                cfg.deterministic = true
+            } else if cfg.test && !cfg.dev && str.starts_with(arg, "--det-runs=") {
+                cfg.det_runs = positive_count(arg[11usize:], 10000u64)
+                if cfg.det_runs == 0usize { return false }
+                cfg.deterministic = true
+            } else if cfg.test && !cfg.dev && str.starts_with(arg, "--det-seed=") {
+                cfg.det_seed = str.parse_u64(arg[11usize:])
+                match cfg.det_seed { None => return false; Some(n) => {} }
+                cfg.deterministic = true
+            } else if cfg.test && !cfg.dev && str.starts_with(arg, "--kern-trial=") {
+                match str.find_byte(arg[13usize:], 44u8) {
+                    Some(pos) => {
+                        match str.parse_u64(arg[13usize:13usize + pos]) {
+                            Some(n) => cfg.trial = Some(usize(n))
+                            None => return false
+                        }
+                        cfg.trial_tag = str.parse_u64(arg[14usize + pos:])
+                        match cfg.trial_tag { Some(tag) => {}; None => return false }
+                    }
+                    None => return false
+                }
+            } else if (cfg.dev && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.query() || cfg.codegen()) && str.equal(arg, "--env=hosted")) {
                 if str.equal(arg, "--env=hosted") { cfg.image.selected = true; cfg.image.enabled = false }
             } else if cfg.test && str.equal(arg, "--fuzz") {
                 cfg.guided = true
@@ -260,6 +288,18 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
             cfg.flag_error = str.String.from("gate takes its roots from the baseline; --root goes with --update")
             return false
         }
+    }
+    cfg.auto_tests = cfg.test && !cfg.dev && !engine && !cfg.deterministic
+    if cfg.deterministic {
+        if engine && !cfg.interp_tests {
+            cfg.flag_error = str.String.from("deterministic schedules require the interpreter")
+            return false
+        }
+        cfg.interp_tests = true
+    }
+    if cfg.interp_tests && (cfg.companions.len() != 0usize || cfg.guided) {
+        cfg.flag_error = str.String.from("interpreted tests do not support C companions or --fuzz")
+        return false
     }
     if cfg.run && cfg.image.enabled && cfg.emit != INTERPRET { return false }
     if cfg.emit == INTERPRET && cfg.companions.len() != 0usize {

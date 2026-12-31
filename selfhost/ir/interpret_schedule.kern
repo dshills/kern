@@ -2,6 +2,7 @@
 // yield must leave a turn for the worker that can change its condition.
 module ir
 import "std/time"
+import "std/rand"
 
 const VmQuantum: usize = 128usize
 const VmReady: usize = 0usize
@@ -40,12 +41,12 @@ impl Machine {
 
     func wait_for(edit self, f: VmFrame, s: Step, key: usize, mutex: usize, dst: usize) {
         state := VmPark
-        if mutex != 0usize { state = VmCond; self.put_pointer(mutex, 0usize) }
+        if mutex != 0usize { state = VmCond; self.unlock_guest(mutex) }
         self.block_on(state, key)
         if s.op == ParkNs || s.op == CondWaitNs {
             ns := u64(self.word(f, s.z))
             with slot := self.workers.at(self.current) {
-                slot.deadline = vm_deadline(ns)
+                if self.seeded { slot.deadline = 1u64 } else { slot.deadline = vm_deadline(ns) }
                 slot.dst = dst
             }
         }
@@ -59,16 +60,19 @@ impl Machine {
             slot.deadline = 0u64
             slot.state = VmReady
             // Notification and timeout both return with the lock held.
-            if worker.state == VmCond { slot.state = VmLock; slot.key = worker.mutex }
+            if self.seeded {
+                if notified && (worker.state == VmPark || worker.state == VmCond) { slot.yields = 1usize }
+                if worker.state == VmCond { slot.relock = worker.mutex; slot.yields = slot.yields + 1usize }
+            } else if worker.state == VmCond { slot.state = VmLock; slot.key = worker.mutex }
         }
     }
 
     func notify(edit self, state: usize, key: usize, all: bool) {
         for i in 0usize..self.workers.len() {
             worker := self.workers.as_view()[i]
-            if worker.state == state && worker.key == key {
+            if worker.state == state && (worker.key == key || (self.seeded && state == VmPark)) {
                 self.wake(i, true)
-                if !all { return }
+                if !all && !self.seeded { return }
             }
         }
     }
@@ -108,5 +112,91 @@ impl Machine {
             }
             time.time_sleep_ns(delay)
         }
+    }
+}
+
+// Match the reference interpreter's synchronization points. The ordinary
+// scheduler keeps its instruction budget, including for pure spin loops.
+func vm_before(op: usize) -> bool {
+    return (op >= AtomicLoad && op <= AtomicWeak) || op == SharedClone || op == MutexLock || op == MutexTry
+}
+
+func vm_after(op: usize) -> bool {
+    return (op >= AtomicLoad && op <= Fence) || op == WakeOne || op == WakeAll ||
+        op == MutexUnlock || op == NotifyOne || op == NotifyAll
+}
+
+impl Machine {
+    func unlock_guest(edit self, mutex: usize) {
+        self.put_pointer(mutex, 0usize)
+        if self.seeded { self.notify(VmLock, mutex, true) }
+    }
+
+    // Slots are reused after join. Sort by the permanent thread ID so
+    // reusing a slot never changes what an existing seed means.
+    func candidate(edit self, i: usize) {
+        j := self.choices.len()
+        self.choices.push(i)
+        while j != 0usize {
+            prev := self.choices.as_view()[j - 1usize]
+            if self.workers.as_view()[prev].id < self.workers.as_view()[i].id { break }
+            swap_at(self.choices.as_edit(), j, j - 1usize)
+            j = j - 1usize
+        }
+    }
+
+    func dispatch_seeded(edit self) -> bool {
+        while true {
+            if self.requests.len() != 0usize { self.poll_io() }
+            self.choices.clear()
+            delay := 1000000u64
+            external := self.requests.len() != 0usize
+            for i in 0usize..self.workers.len() {
+                w := self.workers.as_view()[i]
+                if w.state == VmSleep {
+                    now := now_ns()
+                    if now >= w.deadline { self.wake(i, false) } else {
+                        external = true
+                        if w.deadline - now < delay { delay = w.deadline - now }
+                    }
+                }
+                if w.state == VmJoin && self.workers.as_view()[w.key].state == VmDone { self.wake(i, true) }
+                if self.workers.as_view()[i].state == VmReady { self.candidate(i) }
+            }
+            // Timed synchronization waits expire only when the ready set
+            // is empty. Host I/O and sleeps still use real time.
+            if self.choices.len() == 0usize {
+                for i in 0usize..self.workers.len() {
+                    w := self.workers.as_view()[i]
+                    if (w.state == VmPark || w.state == VmCond) && w.deadline != 0u64 { self.candidate(i) }
+                }
+            }
+            if self.choices.len() == 0usize {
+                if !external { return false }
+                time.time_sleep_ns(delay)
+                continue
+            }
+            // Consume a draw even when just one worker is eligible.
+            n := usize(rand.splitmix64(self.rng) % u64(self.choices.len()))
+            i := self.choices.as_view()[n]
+            if self.workers.as_view()[i].state != VmReady { self.wake(i, false) }
+            w := self.workers.as_view()[i]
+            if w.yields != 0usize {
+                with slot := self.workers.at(i) { slot.yields = w.yields - 1usize }
+                continue
+            }
+            if w.relock != 0usize {
+                if self.pointer(w.relock) != 0usize {
+                    with slot := self.workers.at(i) { slot.state = VmLock; slot.key = w.relock; slot.yields = 1usize }
+                    continue
+                }
+                self.put_pointer(w.relock, w.id + 1usize)
+                with slot := self.workers.at(i) { slot.relock = 0usize }
+            }
+            self.switch_to(i)
+            self.quantum = VmQuantum
+            return true
+        }
+        return false
     }
 }

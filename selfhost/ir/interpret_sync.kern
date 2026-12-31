@@ -91,7 +91,7 @@ impl Machine {
     func drop_handle(edit self, layouts: view[Vec[Layout]], ty: usize, addr: usize) {
         kind := layouts.get(ty - Aggregate).Kind
         block := self.pointer(addr)
-        if kind == Guard { self.put_pointer(block, 0usize); return }
+        if kind == Guard { self.unlock_guest(block); return }
         if kind == SharedHandle && self.pointer(block) > 1usize {
             self.put_pointer(block, self.pointer(block) - 1usize)
             return
@@ -123,12 +123,15 @@ impl Machine {
                 vm_write(self.memory.as_edit(), dst, 1usize, vm_bool(free).bits)
             } else {
                 if self.pointer(block) == self.workers.as_view()[self.current].id + 1usize { return 11usize }
-                if !free { self.block_on(VmLock, block) }
+                if !free {
+                    if self.seeded { self.jump(f.pc) }
+                    self.block_on(VmLock, block)
+                }
                 self.put_pointer(dst, block)
             }
             if free { self.put_pointer(block, self.workers.as_view()[self.current].id + 1usize) }
         } else if op == MutexUnlock {
-            self.put_pointer(block, 0usize)
+            self.unlock_guest(block)
         } else if op == CondWait || op == CondWaitNs {
             mutex := self.word(f, fn.code.as_view()[s.y].x)
             // A second Shared owner can release the lock while the

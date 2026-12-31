@@ -5,6 +5,7 @@ import "std/str"
 import "std/regex"
 
 struct TestSpec nocopy {
+    schedule: TestSchedule
     reason: SelectionReason
     property: Property
     decl: Ref; name: str.String; file: str.String; start: usize; end: usize; expected: usize; ordinal: usize
@@ -91,7 +92,7 @@ func trap_number(text: view[]u8, kinds: view[]u8) -> usize {
 
 // Match the reference runner's contiguous comment block immediately
 // preceding the declaration. A blank line detaches the directive.
-func test_outcome(f: view[Unit], node: usize, src: view[]u8, property: edit[Property], errors: edit[Diagnostics]) -> usize {
+func test_outcome(f: view[Unit], node: usize, src: view[]u8, property: edit[Property], schedule: edit[TestSchedule], errors: edit[Diagnostics]) -> usize {
     pos := f.ast.start(node)
     while pos > 0usize && src[pos - 1usize] != 10u8 {
         if !str.is_space(src[pos - 1usize]) { return 0usize }
@@ -121,8 +122,11 @@ func test_outcome(f: view[Unit], node: usize, src: view[]u8, property: edit[Prop
                 continue
             }
             if str.starts_with(line, "//! det_sched:") {
-                f.error(node, "IR_TEST", "native driver does not support schedule directives", errors)
-                return 0usize
+                if !str.starts_with(f.ast.spelling(node), "test_") || schedule.runs != 0usize || !schedule.parse(line[14usize:]) {
+                    errors.add(f.path.as_view(), pos + b.lo, pos + b.hi, "TEST_DIRECTIVE", "expected one det_sched directive on a test with runs=1..10000 and seed=N")
+                    return 0usize
+                }
+                continue
             }
             if !str.starts_with(line, "//! expect:") { continue }
             if !str.starts_with(f.ast.spelling(node), "test_") || seen {
@@ -138,7 +142,9 @@ func test_outcome(f: view[Unit], node: usize, src: view[]u8, property: edit[Prop
         }
     }
     if prop_end != 0usize {
-        if !property.parameters(f, node) {
+        if schedule.runs != 0usize {
+            errors.add(f.path.as_view(), prop_start, prop_end, "TEST_DIRECTIVE", "a test cannot combine prop and det_sched directives")
+        } else if !property.parameters(f, node) {
             f.error(node, "TEST_SIGNATURE", "property arguments must be by-value integers or bool", errors)
         } else if !property.options(src[prop_start + 9usize:prop_end]) {
             if property.invalid_range {
@@ -172,7 +178,8 @@ func discover_tests(g: view[Graph], checking: bool, tests: edit[Vec[TestSpec]], 
             if f.ast.kind(n) != syntax.N_FUNC { continue }
             property := new_property()
             before := errors.len()
-            outcome := test_outcome(f, n, f.ast.source(), property, errors)
+            schedule := zero[TestSchedule]()
+            outcome := test_outcome(f, n, f.ast.source(), property, schedule, errors)
             if errors.len() != before { continue }
             if property.cases != 0usize && !checking && !g.supervised {
                 f.error(n, "IR_TEST", "property trials require the test command", errors)
@@ -192,8 +199,12 @@ func discover_tests(g: view[Graph], checking: bool, tests: edit[Vec[TestSpec]], 
             name.push(46u8)
             name.push_str(f.ast.spelling(n))
             if !filter.accepts(name.as_view(), scratch) { continue }
+            if schedule.runs != 0usize && !g.interp_tests {
+                f.error(n, "IR_TEST", "det_sched requires test --engine=interp", errors)
+                continue
+            }
             ordinal := tests.len()
-            tests.push(TestSpec { reason: new_reason(), property: property, decl: Ref { file: file, node: n }, ordinal: ordinal, name: name,
+            tests.push(TestSpec { schedule: schedule, reason: new_reason(), property: property, decl: Ref { file: file, node: n }, ordinal: ordinal, name: name,
                 file: str.String.from(f.path.as_view()), start: f.ast.start(n), end: f.ast.end(n), expected: outcome })
         }
     }

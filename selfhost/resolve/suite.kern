@@ -8,7 +8,7 @@ import "std/json"
 import "std/time"
 
 struct Observation nocopy {
-    release: bool; outcome: str.String; status: i32; millis: u64
+    interpreted: bool; deadlock: bool; release: bool; outcome: str.String; status: i32; millis: u64
     kind: str.String; file: str.String; start: usize; end: usize; line: u64; col: u64; message: str.String
     thread: Option[u64]; trace: Option[ObservedTrace]
     output: Vec[u8]; truncated: bool; different: bool; coverage: Vec[u8]
@@ -87,7 +87,10 @@ func prepare_suite(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]]
     // File discovery is breadth first. Execution uses the display path
     // and declaration position, preserving the binary's original ordinal.
     for i in 0usize..tests.len() {
-        with item := tests.at(i) { item.file = display_name(cfg, item.file.as_view()) }
+        with item := tests.at(i) {
+            item.file = display_name(cfg, item.file.as_view())
+            if item.property.cases == 0usize { item.schedule.configure(cfg) }
+        }
         j := i
         while j > 0usize && test_before(tests.get(j), tests.get(j - 1usize)) {
             swap_at(tests.as_edit(), j, j - 1usize)
@@ -140,7 +143,13 @@ func observe_suite(cfg: view[Driver], root: view[]u8, debug: view[]u8, release: 
     // Properties compare matching inputs across modes and shrink in a
     // deterministic order after ordinary parallel workers have joined.
     for i in 0usize..tests.len() {
-        if tests.get(i).property.cases == 0usize || (cfg.opt == RELEASE_BUILD && tests.get(i).expected == 8usize) { continue }
+        if cfg.opt == RELEASE_BUILD && tests.get(i).expected == 8usize { continue }
+        if tests.get(i).schedule.runs != 0usize {
+            runs := run_schedules(cfg, tests.at(i))?
+            with row := rows.at(i) { row = runs }
+            continue
+        }
+        if tests.get(i).property.cases == 0usize { continue }
         path := overflow_path(debug, i)
         runs := run_property(cfg, tests.at(i), debug, release, path.as_view())?
         with row := rows.at(i) { row = runs }
@@ -206,7 +215,7 @@ func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, release: 
             if i >= tests.len() { return }
             q.next = i + 1usize
         }
-        if tests.get(i).property.cases != 0usize || (release && tests.get(i).expected == 8usize) { continue }
+        if tests.get(i).schedule.runs != 0usize || tests.get(i).property.cases != 0usize || (release && tests.get(i).expected == 8usize) { continue }
         path := overflow_path(debug, i)
         match run_observed(cfg, binary, path.as_view(), tests.get(i).ordinal, timeout.as_view(), release, false, "", false) {
             Ok(run) => { with q := pool.lock() { q.rows.at(i).push(run) } }
@@ -219,6 +228,7 @@ func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, release: 
 // other workers never mutate their process-wide environment.
 func run_observed(cfg: view[Driver], binary: view[]u8, path: view[]u8, ordinal: usize,
                   timeout: view[]u8, release: bool, property: bool, tape: view[]u8, guided: bool) -> Result[Observation, io.IoErr] {
+    if cfg.interp_tests { return vm_observation(cfg, ordinal, release, None, property, tape) }
     index := str.String.new()
     index.push_u64(u64(ordinal))
     cmd := process.Command.new(binary)
@@ -259,7 +269,7 @@ func observe(cfg: view[Driver], data: view[]u8, stderr: view[]u8, release: bool,
         coverage.extend(data[13usize:13usize + bytes])
         captured.extend(data[13usize + bytes:])
     } else { captured.extend(data[5usize:]) }
-    run := Observation { release: release, outcome: str.String.from("return"), status: i32(data[0usize]), millis: ms,
+    run := Observation { interpreted: cfg.interp_tests, deadlock: false, release: release, outcome: str.String.from("return"), status: i32(data[0usize]), millis: ms,
         kind: str.String.new(), file: str.String.new(), start: 0usize, end: 0usize, line: 0u64, col: 0u64, message: str.String.new(),
         thread: None, trace: None, coverage: coverage, output: captured, truncated: data[3usize] != 0u8, different: data[4usize] != 0u8 }
     if data[2usize] != 0u8 {
@@ -330,6 +340,18 @@ func read_record(cfg: view[Driver], line: view[]u8, run: edit[Observation]) -> b
                         kind := record_text(f.value, "kind")
                         if kind.len() == 0usize { continue }
                         run.kind = kind
+                        if cfg.interp_tests {
+                            match f.value {
+                                Object(fields) => {
+                                    for item in fields.as_view() {
+                                        if item.key.equals("deadlock") {
+                                            match item.value { Bool(b) => run.deadlock = b; _ => {} }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         file := record_text(f.value, "file")
                         run.file = display_name(cfg, file.as_view())
                         run.thread = record_number(f.value, "thread")

@@ -15,7 +15,7 @@ struct Edge { origin: Ref; source: usize; target: usize }
 struct SourceOverlay nocopy { path: str.String; data: Vec[u8] }
 struct Graph nocopy {
     overlays: Vec[SourceOverlay]
-    guided: bool
+    prelude_tag: u64; guided: bool
     allowed: Vec[usize]
     reach_roots: Vec[str.String]
     ownership: OwnershipSpan
@@ -25,12 +25,12 @@ struct Graph nocopy {
     // for incomplete files. Ordinary compilations only store the AST.
     edits: Vec[Ref]; prior: Vec[Option[Unit]]; reused: usize
     snapshot: bool; originals: Vec[Vec[u8]]
-    sources: Vec[str.String]; files: Vec[Unit]; edges: Vec[Edge]; release: bool; enforce_budgets: bool; supervised: bool; legacy_effects: bool; legacy_checks: bool; stack_bytes: u64; trim_prefix: str.String
+    sources: Vec[str.String]; files: Vec[Unit]; edges: Vec[Edge]; release: bool; enforce_budgets: bool; supervised: bool; interp_tests: bool; legacy_effects: bool; legacy_checks: bool; stack_bytes: u64; trim_prefix: str.String
 }
 
 func new_graph() -> Graph {
-    return Graph { freestanding: false, stack_check: false, overlays: Vec[SourceOverlay].new(), guided: false, allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), codegen_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
-        edits: Vec[Ref].new(), prior: Vec[Option[Unit]].new(), reused: 0usize, snapshot: false, originals: Vec[Vec[u8]].new(), release: false, supervised: false, legacy_effects: false, legacy_checks: false,
+    return Graph { freestanding: false, stack_check: false, overlays: Vec[SourceOverlay].new(), prelude_tag: 0u64, guided: false, allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), codegen_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
+        edits: Vec[Ref].new(), prior: Vec[Option[Unit]].new(), reused: 0usize, snapshot: false, originals: Vec[Vec[u8]].new(), release: false, supervised: false, interp_tests: false, legacy_effects: false, legacy_checks: false,
         enforce_budgets: false, stack_bytes: 0u64, backtrace: false, profile: false, debugger: false, trim_prefix: str.String.new() }
 }
 
@@ -91,6 +91,8 @@ impl Graph {
 
     func include(edit self, path: view[]u8, expected: view[]u8, standard: bool, src: own Vec[u8], errors: edit[Diagnostics]) {
         if standard && str.equal(expected, "core") {
+            // Hash before selecting the debug or release handle layout.
+            if self.supervised { self.prelude_tag = str.hash(src.as_view()) }
             with buf := src.as_edit() {
                 if self.release { select_prelude(buf, "//@debug") } else { select_prelude(buf, "//@release") }
             }

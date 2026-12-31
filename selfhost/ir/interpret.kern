@@ -6,13 +6,13 @@ import "std/str"
 const VmUnsupported: usize = 14usize
 struct Execution {
     Kind: usize; Status: i32; Path: str.String; At: Span; Line: usize; Column: usize
-    Operation: usize; Thread: usize; Frames: Vec[usize]; Truncated: bool
+    Operation: usize; Thread: usize; Frames: Vec[usize]; Truncated: bool; Deadlocked: bool
 }
 
 func vm_exit(status: i32) -> Execution {
     return Execution { Kind: NormalReturn, Status: status, Path: str.String.new(), At: zero[Span](),
         Line: 0usize, Column: 0usize, Operation: 0usize, Thread: 0usize,
-        Frames: Vec[usize].new(), Truncated: false }
+        Frames: Vec[usize].new(), Truncated: false, Deadlocked: false }
 }
 
 impl Program {
@@ -85,6 +85,7 @@ impl Program {
             targets := Vec[usize].new()
             for j in 0usize..self.Funcs.get(id).code.len() {
                 s := self.Funcs.get(id).code.as_view()[j]
+                if s.op == RunTest { keep_function(live, pending, s.x); continue }
                 if !self.Funcs.get(id).vm_supported(self.Layouts, s) { return self.vm_failure(id, s, VmUnsupported) }
                 self.Funcs.get(id).cleanup_targets(self.Layouts, self.Funcs.len(), s, targets)
                 for target in targets.as_view() {
@@ -107,7 +108,7 @@ impl Function {
         if op == BoxBuild || op == AccessPart || (op >= PtrNull && op <= SysFree) { return true }
         if op >= Eq && op <= Ge { return vm_comparable(layouts, self.step_type(s.x)) }
         if op >= Sqrt && op <= SimdReduce { return true }
-        if op == InlineAsm || op == MakeClosure || (op >= NewScope && op <= NotifyAll) { return true }
+        if op == TestInput || op == InlineAsm || op == MakeClosure || (op >= NewScope && op <= NotifyAll) { return true }
         if op == HostCall { return vm_host_supported(s.x) }
         return (op >= Label && op <= StoreBE) || op == Saturating || (op >= OutAddr && op <= Indirect) ||
             op == IndirectAddr || op == SizeOf || op == AlignOf || op == Swap || (op >= Jump && op <= Trap)
@@ -258,8 +259,20 @@ impl Machine {
     func dispatch(edit self, p: view[Program], arguments: view[Vec[str.String]], handler_depth: usize) -> Execution {
         while true {
             if handler_depth == 0usize {
-                if self.quantum == 0usize { self.reschedule() }
-                self.quantum = self.quantum - 1usize
+                if self.seeded {
+                    if self.quantum == 0usize && !self.dispatch_seeded() {
+                        deadlock := vm_exit(134i32)
+                        deadlock.Kind = 11usize
+                        deadlock.Deadlocked = true
+                        deadlock.Path = str.String.from(p.Files.get(p.Funcs.get(p.Entry).File).path.as_view())
+                        deadlock.Line = 1usize
+                        deadlock.Column = 1usize
+                        return deadlock
+                    }
+                } else {
+                    if self.quantum == 0usize { self.reschedule() }
+                    self.quantum = self.quantum - 1usize
+                }
             }
             f := self.active.frames.as_view()[self.active.frames.len() - 1usize]
             if self.active.actions.len() != 0usize {
@@ -276,6 +289,19 @@ impl Machine {
             }
             s := p.Funcs.get(f.id).code.as_view()[f.pc]
             op := s.op
+            if self.seeded && handler_depth == 0usize {
+                if vm_before(op) {
+                    // Returning from this scheduling point must execute the
+                    // pending instruction exactly once, even after a switch.
+                    if !self.workers.as_view()[self.current].offered {
+                        with w := self.workers.at(self.current) { w.offered = true }
+                        self.quantum = 0usize
+                        continue
+                    }
+                    with w := self.workers.at(self.current) { w.offered = false }
+                }
+                if vm_after(op) { self.quantum = 0usize }
+            }
             self.jump(f.pc + 1usize)
             if op == Label { continue }
             if op == Jump || op == Branch {
@@ -355,6 +381,11 @@ impl Machine {
                     kind := self.host_call(p.Funcs.get(f.id), p.Layouts, f, s)
                     if kind != NormalReturn { return p.vm_trap(self.active.frames.as_view(), s, kind) }
                 }
+            } else if op == TestInput {
+                value := 0u64
+                if s.x < self.tape.len() { value = self.tape.as_view()[s.x] }
+                dst := self.operand(f, f.pc)
+                vm_write(self.memory.as_edit(), dst, representation(p.Layouts, s.ty).Size, value)
             } else if op == InlineAsm {
                 // Rule 6.7. The interpreter traps only if execution reaches
                 // the template. Earlier side effects remain observable.
@@ -379,22 +410,47 @@ func new_machine(limit: usize, hooks: bool) -> Machine {
     scratch.push(0u64)
     return Machine { scratch: scratch, memory: Vec[u8].new(), fields: Vec[Vec[FieldLocation]].new(), strings: Vec[Vec[usize]].new(),
         initial: Vec[usize].new(), active: vm_stack(limit), suspended: suspended, workers: workers, vacant: Vec[usize].new(),
+        tape: Vec[u64].new(), seeded: false, rng: 0u64, choices: Vec[usize].new(),
         requests: Vec[VmRequest].new(), running: 1usize, current: 0usize, next_thread: 1usize, quantum: VmQuantum, fail_spawn: false, free: Vec[VmRange].new(),
         mappings: Vec[VmMapping].new(), map_fault: NormalReturn,
         blocks: Vec[VmBlock].new(), host: new_host(), handler: 0usize, identity: 1u32, next_mutex: 1usize, hooks: hooks, fail_next: false }
 }
 
 impl Program {
+    // The generated test driver retains validated wrapper targets through
+    // optimization. Select by discovery order, before report sorting.
+    func select_test(edit self, ordinal: usize) -> bool {
+        index := 0usize
+        target := self.Funcs.len()
+        for step in self.Funcs.get(self.Entry).code.as_view() {
+            if step.op != RunTest { continue }
+            if index == ordinal { target = step.x; break }
+            index = index + 1usize
+        }
+        if target >= self.Funcs.len() { return false }
+        self.Entry = target
+        return true
+    }
+
     func entry_path(view self) -> view[]u8 { return self.Files.get(0usize).path.as_view() }
 
-    func interpret(view self, stack: u64, hooks: bool, arguments: view[Vec[str.String]], prefix: view[]u8, trim: view[]u8, trace: bool) -> Execution {
+    func interpret(view self, stack: u64, hooks: bool, arguments: view[Vec[str.String]], prefix: view[]u8, trim: view[]u8, trace: bool, seed: Option[u64], tape: view[]u64) -> Execution {
         check := self.vm_check()
         if check.Kind != NormalReturn { return check }
         limit := usize(stack)
         if limit == 0usize { limit = 8388608usize }
         vm := new_machine(limit, hooks)
+        vm.tape.extend(tape)
+        match seed {
+            Some(n) => { vm.seeded = true; vm.rng = n; if n == 0u64 { vm.rng = 1u64 } }
+            None => {}
+        }
         result := vm.execute(self, arguments)
         if result.Kind == NormalReturn { return result }
+        if result.Deadlocked {
+            result.Path = vm_path(result.Path.as_view(), prefix, trim)
+            return result
+        }
         result.Thread = vm.workers.as_view()[vm.current].id
         // The handler and the default JSON record use the same filename.
         result.Path = vm_path(result.Path.as_view(), prefix, trim)

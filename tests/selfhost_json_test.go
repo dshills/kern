@@ -96,7 +96,7 @@ func TestSelfhostJSON(t *testing.T) {
 	if empty.Tests == nil || len(empty.Tests) != 0 || len(empty.Configurations) != 2 || empty.Skipped == nil {
 		t.Fatal(empty)
 	}
-	for _, arg := range []string{"--timeout=0", "--timeout=3601", "--timeout=1s", "--engine=interp", "--jobs=", "--jobs=0", "--jobs=257", "--jobs=1.5", "--jobs=18446744073709551616", "--run=(", "--run=[z-a]", "--run=a**", "--run=foo{2,1}"} {
+	for _, arg := range []string{"--timeout=0", "--timeout=3601", "--timeout=1s", "--engine=unknown", "--jobs=", "--jobs=0", "--jobs=257", "--jobs=1.5", "--jobs=18446744073709551616", "--run=(", "--run=[z-a]", "--run=a**", "--run=foo{2,1}"} {
 		if d := run(2, nil, "test", arg, "app.kern"); d[0].Code != "CLI_INVALID_FLAGS" {
 			t.Fatal(d)
 		}

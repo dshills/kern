@@ -1,0 +1,176 @@
+module resolve
+import "std/io"
+import "std/str"
+import "std/process"
+import "std/time"
+
+struct TestSchedule {
+    runs: usize; seed: u64; passed: usize; failed: bool; deadlock: bool
+}
+
+impl TestSchedule {
+    func parse(edit self, text: view[]u8) -> bool {
+        self.runs = 16usize
+        self.seed = 1u64
+        start := 0usize
+        for i in 0usize..(len(text) + 1usize) {
+            if i < len(text) && !str.is_space(text[i]) { continue }
+            if i > start {
+                with word := text[start:i] {
+                    if str.starts_with(word, "runs=") {
+                        self.runs = positive_count(word[5usize:], 10000u64)
+                        if self.runs == 0usize { return false }
+                    } else if str.starts_with(word, "seed=") {
+                        match str.parse_u64(word[5usize:]) { Some(n) => self.seed = n; None => return false }
+                    } else { return false }
+                }
+            }
+            start = i + 1usize
+        }
+        return true
+    }
+
+    func configure(edit self, cfg: view[Driver]) {
+        if !cfg.deterministic && self.runs == 0usize { return }
+        if self.runs == 0usize { self.runs = 16usize; self.seed = 1u64 }
+        if cfg.det_runs != 0usize { self.runs = cfg.det_runs }
+        match cfg.seed { Some(n) => self.seed = n; None => {} }
+        match cfg.det_seed { Some(n) => { self.seed = n; self.runs = 1usize }; None => {} }
+    }
+
+    func write_result(view self, o: edit[str.String]) {
+        o.push_str(",\"det_sched\":{\"runs\":")
+        o.push_u64(u64(self.runs))
+        o.push_str(",\"passed\":")
+        o.push_u64(u64(self.passed))
+        o.push_str(",\"seed\":")
+        o.push_u64(self.seed)
+        if self.failed {
+            o.push_str(",\"failing_seed\":")
+            o.push_u64(wrapping_add(self.seed, u64(self.passed)))
+            if self.deadlock { o.push_str(",\"deadlock\":true") }
+        }
+        o.push(125u8)
+    }
+
+    func explain(view self, o: edit[str.String]) {
+        o.push_str(" [det_sched ")
+        if self.deadlock { o.push_str("deadlock, ") } else { o.push_str("schedule, ") }
+        o.push_u64(u64(self.passed))
+        o.push(47u8)
+        o.push_u64(u64(self.runs))
+        o.push_str(" passed, --det-seed=")
+        o.push_u64(wrapping_add(self.seed, u64(self.passed)))
+        o.push(93u8)
+    }
+}
+
+// Discovery applies the actual filter and directive attachment rules.
+// A comment in a string or in a filtered-out test must not change engines.
+func selected_schedule(g: edit[Graph], filter: view[TestFilter]) -> bool {
+    present := false
+    for f in g.files.as_view() {
+        if f.standard || !str.ends_with(f.path.as_view(), "_test.kern") { continue }
+        match str.find(f.ast.source(), "//! det_sched:") {
+            None => continue
+            Some(pos) => { present = true; break }
+        }
+    }
+    if !present { return false }
+    candidates := Vec[TestSpec].new()
+    errors := new_diagnostics()
+    g.interp_tests = true
+    discover_tests(g, false, candidates, filter, errors)
+    for test in candidates.as_view() { if test.schedule.runs != 0usize { return true } }
+    g.interp_tests = false
+    return false
+}
+
+// An edit between discovery and a child launch can move an unrelated
+// test into the same ordinal. Check the ordered source inventory first.
+func trial_sources(g: view[Graph]) -> u64 {
+    tag := g.prelude_tag
+    for i in 1usize..g.files.len() {
+        with f := g.files.get(i) {
+            tag = wrapping_mul(tag ^ str.hash(f.path.as_view()), 1099511628211u64)
+            tag = wrapping_mul(tag ^ str.hash(f.ast.source()), 1099511628211u64)
+        }
+    }
+    return tag
+}
+
+func trial_ready() -> str.String { return str.String.from("kern-test-ready\n") }
+
+// Run each test in its own interpreter process. Reuse the original flags,
+// project root and filter so discovery ordinals refer to the same wrappers.
+// A trap, exit, blocked syscall or change to signal dispositions belongs
+// to this trial only. No shell, native linker or Go executable is needed.
+func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Option[u64],
+                    property: bool, tape: view[]u8) -> Result[Observation, io.IoErr] {
+    args := io.args()
+    cmd := process.Command.new(args.get(0usize).as_view())
+    for i in 1usize..args.len() { cmd.arg(args.get(i).as_view()) }
+    if cfg.auto_tests { cmd.arg("--engine=interp") }
+    index := str.String.from("--kern-trial=")
+    index.push_u64(u64(ordinal))
+    index.push(44u8)
+    match cfg.trial_tag { Some(tag) => index.push_u64(tag); None => return Err(io.err_of(5i32)) }
+    cmd.arg(index.as_view())
+    if release { cmd.arg("--opt=release") } else { cmd.arg("--opt=debug") }
+    match seed {
+        Some(n) => {
+            flag := str.String.from("--det-seed=")
+            flag.push_u64(n)
+            cmd.arg(flag.as_view())
+        }
+        None => {}
+    }
+    if property { cmd.env_set("KERN_PROP_TAPE", tape) }
+    started := time.now()
+    output := cmd.output_timeout("", time.seconds(cfg.timeout))?
+    data := Vec[u8].new()
+    data.resize(5usize, 0u8)
+    stderr := Vec[u8].new()
+    offset := 0usize
+    match output {
+        None => { with header := data.as_edit() { header[2usize] = 1u8 } }
+        Some(raw) => {
+            ready := trial_ready()
+            if !str.starts_with(raw.stderr.as_view(), ready.as_view()) { return Err(io.err_of(5i32)) }
+            offset = ready.len()
+            with header := data.as_edit() {
+                match raw.status {
+                    Exited(code) => header[0usize] = u8(code)
+                    Signaled(sig) => header[1usize] = u8(sig)
+                }
+                if raw.stdout.len() > 65536usize { header[3usize] = 1u8 }
+            }
+            // Compare all bytes, including differences beyond the report cap.
+            data.extend(raw.stdout.as_view())
+            stderr = take(raw.stderr)
+        }
+    }
+    return Ok(observe(cfg, data.as_view(), stderr.as_view()[offset:], release, started.elapsed().as_millis(), 0usize))
+}
+
+func run_schedules(cfg: view[Driver], test: edit[TestSpec]) -> Result[Vec[Observation], io.IoErr] {
+    kinds := trap_kinds()
+    expected := trap_name(test.expected, kinds.as_view())
+    runs := Vec[Observation].new()
+    for i in 0usize..test.schedule.runs {
+        runs.clear()
+        seed := wrapping_add(test.schedule.seed, u64(i))
+        if cfg.opt != RELEASE_BUILD { runs.push(vm_observation(cfg, test.ordinal, false, Some(seed), false, "")?) }
+        if cfg.opt != DEBUG_BUILD && test.expected != 8usize {
+            runs.push(vm_observation(cfg, test.ordinal, true, Some(seed), false, "")?)
+        }
+        result := verdict(expected.as_view(), runs)
+        if !result.equals("pass") {
+            test.schedule.failed = true
+            for run in runs.as_view() { if run.deadlock { test.schedule.deadlock = true } }
+            break
+        }
+        test.schedule.passed = test.schedule.passed + 1usize
+    }
+    return Ok(runs)
+}

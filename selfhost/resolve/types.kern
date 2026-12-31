@@ -452,7 +452,7 @@ func check_into(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, e
         if errors.len() == 0usize {
             costs := NoCosts
             if g.enforce_budgets && emit != EMIT_TESTS && c.has_budgets { costs = ProgramCosts }
-            if emit == INTERPRET {
+            if emit == INTERPRET || (g.interp_tests && emit == EMIT_TESTS) {
                 places := new_ownership_report()
                 generate_into(g, idx, c, emit, costs, report, tests, errors, split, units, gate, places, executable)
             } else {

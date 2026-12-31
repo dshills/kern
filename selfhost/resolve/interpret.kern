@@ -36,14 +36,16 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32
         None => {}
     }
     if cfg.image.enabled { trace = false }
-    result := program.interpret(stack, cfg.hooks, arguments, cfg.prefix.as_view(), cfg.trim_prefix.as_view(), trace)
-    if result.Kind == ir.NormalReturn { return interpreted_status(cfg, result.Status) }
-    if result.Kind == ir.VmUnsupported {
-        msg := str.String.from("--engine=interp does not yet support ")
-        msg.push_str(ir.VmFeature(result.Operation).as_view())
-        msg.push_str(". Use --engine=native for this program.")
-        return problem_at(cfg, result.Path.as_view(), result.At.Start, result.At.End, "CLI_INVALID_FLAGS", msg.as_view(), 2i32)
+    tape := Vec[u64].new()
+    if cfg.interp_tests {
+        match process.env("KERN_PROP_TAPE") {
+            Some(text) => { parse_replay(text.as_view(), tape) }
+            None => {}
+        }
     }
+    result := program.interpret(stack, cfg.hooks, arguments, cfg.prefix.as_view(), cfg.trim_prefix.as_view(), trace, cfg.det_seed, tape.as_view())
+    if result.Kind == ir.NormalReturn { return interpreted_status(cfg, result.Status) }
+    if result.Kind == ir.VmUnsupported { return vm_unsupported(cfg, result) }
     kinds := trap_kinds()
     name := trap_name(result.Kind + 1usize, kinds.as_view())
     record := str.String.from("{\"trap\":{\"kind\":\"")
@@ -56,6 +58,7 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32
     record.push_u64(u64(result.Column))
     record.push_str(",\"thread\":")
     record.push_u64(u64(result.Thread))
+    if result.Deadlocked { record.push_str(",\"deadlock\":true") }
     record.push_str("}}\n")
     if trace {
         observed := ObservedTrace { thread: u64(result.Thread), frames: Vec[ObservedFrame].new(), truncated: result.Truncated }
@@ -74,4 +77,11 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32
     }
     if cfg.image.enabled { print_str(record.as_view()) } else { io.write_stderr(record.as_view())? }
     return interpreted_status(cfg, result.Status)
+}
+
+func vm_unsupported(cfg: view[Driver], result: view[ir.Execution]) -> Result[i32, io.IoErr] {
+    msg := str.String.from("--engine=interp does not yet support ")
+    msg.push_str(ir.VmFeature(result.Operation).as_view())
+    msg.push_str(". Use --engine=native for this program.")
+    return problem_at(cfg, result.Path.as_view(), result.At.Start, result.At.End, "CLI_INVALID_FLAGS", msg.as_view(), 2i32)
 }

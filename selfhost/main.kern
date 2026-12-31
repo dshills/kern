@@ -68,9 +68,11 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("Use --trim-paths to remove the working directory from runtime paths.\n")
     } else if str.equal(cmd, "test") {
         message.push_str(" [--human | --json] [--opt=debug|release] [--target=TRIPLE] [--env=hosted] [FILE...]\n")
+        message.push_str("  --engine=native|interp   Choose compiled or interpreted tests\n")
+        message.push_str("  --det-sched    Try 16 seeded interpreter schedules\n  --det-runs=N   Set the schedule count\n  --det-seed=N   Replay one schedule\n")
         message.push_str("  --run=REGEXP   Filter test names\n  --jobs=N       Limit parallel tests\n  --timeout=N    Set the per-test timeout in seconds\n")
         message.push_str("  --fuzz         Guide property inputs with native edge coverage in one build mode\n")
-        message.push_str("  --backtrace    Include native call frames for traps\n  --trim-paths   Remove the working directory from runtime paths\n")
+        message.push_str("  --backtrace    Include call frames for traps\n  --trim-paths   Remove the working directory from runtime paths\n")
         message.push_str("  --seed=N       Choose a property seed\n  --cases=N      Set trials per property\n  --replay=TAPE  Run one recorded case instead of generating trials\n  --capture      Save minimized failures in kern.regressions/\n")
     } else if str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "debug") || str.equal(cmd, "profile") {
         build := str.equal(cmd, "build")
@@ -84,7 +86,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("Use --backtrace to print call frames after a trap. KERN_BACKTRACE=0 or 1 overrides this at runtime.\n")
         if str.equal(cmd, "run") {
             message.push_str("Native is the default. --engine=interp runs supported IR directly, including --env=freestanding.\n")
-            message.push_str("The interpreter rejects unsupported operations before execution. C sources and backtraces require native. Use --test-hooks in debug for allocation failure tests.\n")
+            message.push_str("Use native for C sources. Inline assembly traps when reached in the interpreter. Use --test-hooks in debug for allocation failure tests.\n")
         }
         if str.equal(cmd, "debug") { message.push_str("Use kern-own in LLDB to inspect the current line. Without LLDB, keep the executable and command file.\n") }
         if str.equal(cmd, "profile") { message.push_str("Write user function calls and native IR block visits as JSON on stderr. Inlining changes attribution.\n") }

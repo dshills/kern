@@ -11,8 +11,10 @@ The Kern-built driver uses Clang for native execution by default.
 For a quick run without a linker, try
 [`run --engine=interp`](../selfhost/PLAN.md#running-without-clang).
 The two interpreters agree on the [single-file hosted fixture suite](reports/selfhost-correctness.md#interpreted-execution).
+Use [interpreted tests and schedule replay](../selfhost/PLAN.md#interpreted-tests-and-schedule-replay)
+to reproduce a concurrent test failure with `test --det-seed=N`.
 The Go implementation remains the reference for editor support,
-deterministic scheduling, freestanding emulation and Wasm.
+freestanding emulation and Wasm.
 Both drivers support
 [editor diagnostics and formatting](editors.md#choose-a-server),
 [development sessions](dev.md), [guided property tests](../selfhost/PLAN.md#native-property-tests), diagnostics,

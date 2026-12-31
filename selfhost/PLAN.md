@@ -139,7 +139,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [--backtrace] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
 | `run [--engine=native\|interp] [--target=TRIPLE] [--backtrace] [FILE...] [-- ARG...]` | By default, compile in a temporary directory and forward arguments and standard streams. Return the child's exit code or 128 plus the signal number. [Interpret supported programs](#running-without-clang) in process with `--engine=interp`. |
 | `debug [--opt=LEVEL] [FILE...] [-- ARG...]` | Build with source information and open LLDB with `kern-own`. Without LLDB, keep the files for a manual session. |
-| `test [--target=TRIPLE] [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
+| `test [--target=TRIPLE] [--engine=native\|interp] [--det-sched] [--det-runs=N] [--det-seed=N] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
 
 The hosted commands read `entry`, `output`, `opt`, `stack_bytes`, `target`, `caps` and
 `env` from `kern.mod`. An empty manifest marks the project
@@ -827,7 +827,7 @@ can leave earlier files updated. With `--human`, successful writes are
 silent. JSON still includes the formatted text of every requested entry.
 
 The Go CLI still provides the full request API, broader
-interpreter coverage, schedule exploration and other targets. The Kern driver
+interpreter coverage and other targets. The Kern driver
 reports related locations for budget violations. Diagnostic wording can
 differ from Go.
 
@@ -1342,7 +1342,7 @@ stops on the first failure. The hosted `test` command collects every
 verdict and uses the runtime trap record on stderr, as the Go runner does.
 Use `kern-self test` for filtering and [properties](#native-property-tests).
 The standalone `build --tests` and `emit-tests` drivers reject properties.
-Deterministic scheduling requires the reference interpreter.
+Use [interpreted tests](#interpreted-tests-and-schedule-replay) to reproduce a thread schedule.
 
 ```sh
 dist/bootstrap/kern-self build -o dist/bootstrap/stack-tests --tests examples/testing/app.kern
@@ -1355,6 +1355,44 @@ argument selects the zero-based test in discovery order and exposes the
 raw outcome, including a trap if the test expects one. An invalid selector
 returns status 2. The bootstrap checks the runner's allocation report and
 one additional report per compiler test.
+
+### Interpreted tests and schedule replay
+
+`kern-self test --engine=interp` runs the selected tests without Clang
+or a linker. Each trial starts a fresh interpreter process, reads the
+project again and checks its sources against the discovery pass. The
+per-test timeout includes that startup work. Test hooks, ordinary property
+trials and saved cases use the same test report as native execution.
+C companions and guided `--fuzz` trials still need native execution.
+
+```sh
+dist/bootstrap/kern-self test --engine=interp --human examples/testing/app.kern
+dist/bootstrap/kern-self test --det-runs=8 --seed=3 --opt=debug examples/testing/app.kern
+dist/bootstrap/kern-self test --det-seed=6 --run='test_push' examples/testing/app.kern
+```
+
+For a concurrent test, put `//! det_sched: runs=25 seed=1` immediately
+above its declaration. A selected directive switches the suite to the
+interpreter unless you explicitly requested native execution, which
+reports an error. The directive applies to that test only. A test cannot
+combine `det_sched` and `prop`.
+
+* `--det-sched` explores 16 schedules starting at seed 1 for ordinary
+  tests. A directive supplies its own defaults.
+* `--det-runs=N` sets the count from 1 to 10000. `--seed=N` sets the
+  first seed. Each successful schedule advances the seed by one.
+* `--det-seed=N` takes precedence and runs one schedule. The first
+  failure stops the search for that test. The human report includes
+  this replay flag. JSON includes `det_sched.failing_seed` and marks
+  a detected deadlock with `det_sched.deadlock`.
+
+The [scheduler](ir/interpret_schedule.kern) chooses among runnable guest
+threads at synchronization points using their stable IDs. Seed zero
+uses the same random sequence as seed one. A timed synchronization wait
+can expire when there are no runnable threads. If only untimed waits
+remain, the interpreter reports an explicit trap. Host I/O, real sleeps,
+external signals and the wall clock can still vary across runs. A pure
+spin loop without synchronization can reach the supervisor timeout.
 
 ### Native compiler kits
 
@@ -1487,7 +1525,7 @@ operations such as imported C calls produce `CLI_INVALID_FLAGS` with a
 source location. There is no automatic fallback. An [inline assembly
 instruction](../docs/ownership.md) traps with kind `explicit` when reached.
 Use native execution to run assembly templates or link C companions.
-The interpreter is available only for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
+The interpreter supports `run` and [hosted tests](#interpreted-tests-and-schedule-replay). See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
 
 The interpreter limits guest storage for static data, frames and heap
 objects to 256 MiB in total. The stack limit applies separately. Frame

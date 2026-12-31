@@ -220,7 +220,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         errors.add("", 0usize, 0usize, "IR_INVALID", "loop guard failed validation")
         return
     }
-    if emit == INTERPRET { return }
+    if emit == INTERPRET || (g.interp_tests && emit == EMIT_TESTS) { return }
     if emit == EMIT_IR || emit == EMIT_IR_JSON {
         program.dump(text)
         return

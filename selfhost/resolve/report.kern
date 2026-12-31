@@ -25,8 +25,8 @@ func verdict(expected: view[]u8, runs: view[Vec[Observation]]) -> str.String {
     return str.String.from("fail")
 }
 
-func configuration(release: bool, o: edit[str.String]) {
-    o.push_str("{\"engine\":\"native\",\"opt\":")
+func configuration(release: bool, interpreted: bool, o: edit[str.String]) {
+    if interpreted { o.push_str("{\"engine\":\"interp\",\"opt\":") } else { o.push_str("{\"engine\":\"native\",\"opt\":") }
     if release { o.push_str("\"release\"") } else { o.push_str("\"debug\"") }
 }
 
@@ -36,7 +36,7 @@ impl Observation {
         o.push(125u8)
     }
     func write_streams(view self, o: edit[str.String]) {
-        configuration(self.release, o)
+        configuration(self.release, self.interpreted, o)
         o.push_str(",\"outcome\":")
         json.write_string(self.outcome.as_view(), o)
         o.push_str(",\"status\":")
@@ -55,7 +55,9 @@ impl Observation {
             }
         }
         o.push_str(",\"stdout\":")
-        json.write_string(self.output.as_view(), o)
+        if self.output.len() > 65536usize { json.write_string(self.output.as_view()[:65536usize], o) } else {
+            json.write_string(self.output.as_view(), o)
+        }
         o.push_str(",\"stdout_truncated\":")
         if self.truncated { o.push_str("true") } else { o.push_str("false") }
         o.push_str(",\"millis\":")
@@ -76,6 +78,7 @@ func write_test(cfg: view[Driver], test: view[TestSpec], runs: view[Vec[Observat
     if status.equals("skipped") { counts.skipped = counts.skipped + 1u64 }
     if !cfg.machine {
         human_test(test.name.as_view(), status.as_view(), expected.as_view(), runs, o)
+        if test.schedule.failed { test.schedule.explain(o) }
         if test.property.cases != 0usize && runs.len() != 0usize { test.property.explain(cfg, test.name.as_view(), o) }
         o.push(10u8)
         return
@@ -97,6 +100,7 @@ func write_test(cfg: view[Driver], test: view[TestSpec], runs: view[Vec[Observat
         runs.get(j).write_run(o)
     }
     o.push(93u8)
+    if test.schedule.runs != 0usize && runs.len() != 0usize { test.schedule.write_result(o) }
     if test.property.cases != 0usize && runs.len() != 0usize { test.property.write_result(o) }
     o.push(125u8)
 }
@@ -106,9 +110,9 @@ func report_suite(cfg: view[Driver], tests: view[Vec[TestSpec]], rows: view[Vec[
     body := str.String.new()
     if cfg.machine {
         body.push_str("{\"configurations\":[")
-        if cfg.opt != RELEASE_BUILD { configuration(false, body); body.push(125u8) }
+        if cfg.opt != RELEASE_BUILD { configuration(false, cfg.interp_tests, body); body.push(125u8) }
         if cfg.opt == 0usize { body.push(44u8) }
-        if cfg.opt != DEBUG_BUILD { configuration(true, body); body.push(125u8) }
+        if cfg.opt != DEBUG_BUILD { configuration(true, cfg.interp_tests, body); body.push(125u8) }
         body.push_str("],\"skipped\":[],\"tests\":[")
     }
     for i in 0usize..tests.len() {
@@ -165,7 +169,8 @@ func human_test(name: view[]u8, status: view[]u8, expected: view[]u8, runs: view
         pick = 1usize
     }
     with r := runs.get(pick) {
-        if r.release { o.push_str(": native/release ") } else { o.push_str(": native/debug ") }
+        if r.interpreted { o.push_str(": interp/") } else { o.push_str(": native/") }
+        if r.release { o.push_str("release ") } else { o.push_str("debug ") }
         o.push_str(r.outcome.as_view())
         if r.outcome.equals("trap") {
             o.push(32u8)
@@ -179,7 +184,7 @@ func human_test(name: view[]u8, status: view[]u8, expected: view[]u8, runs: view
         if r.message.len() != 0usize { o.push(32u8); json.write_string(r.message.as_view(), o) }
     }
     if str.equal(status, "mismatch") {
-        o.push_str(" (native/debug ")
+        if runs.get(0usize).interpreted { o.push_str(" (interp/debug ") } else { o.push_str(" (native/debug ") }
         o.push_str(runs.get(0usize).outcome.as_view())
         o.push(41u8)
     } else if len(expected) != 0usize {

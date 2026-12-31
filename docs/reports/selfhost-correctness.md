@@ -86,8 +86,17 @@ that reusing a worker slot preserves distinct thread IDs. The
 [process output fixture](../../tests/run/std_process_output.kern) makes
 a child write 1 MiB to stderr before reading 1 MiB from its parent.
 A blocking write on the scheduler thread would deadlock that test.
-These checks exercise one scheduling policy. They do not establish
-race freedom or explore all possible interleavings.
+These worker fixtures exercise the default round-robin scheduler.
+They do not establish race freedom or explore all possible interleavings.
+
+The [seeded tests](../../tests/selfhost_schedule_test.go) compare the
+Kern and Go interpreters on a lost update, opposing mutex acquisition
+orders and an atomic counter trace. They check each test's status,
+stdout, trap location, first failing seed and deadlock classification
+in debug and release. A separate case verifies that a timed condition
+wait reacquires its lock without sleeping for the requested duration.
+See [schedule replay](../../selfhost/PLAN.md#interpreted-tests-and-schedule-replay)
+for the limits of reproducibility.
 
 The [native runtime](../../runtime/hosted/src/rt_sync.c) used a mutex address
 to identify the lock bound to a condition variable. On both hosts, dropping
@@ -111,7 +120,7 @@ that failed growth preserves the old contents and drops a moved argument
 exactly once.
 
 ```sh
-KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./tests -run '^TestSelfhostInterpreter'
+KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./tests -run '^TestSelfhost(Interpreter|Schedules)'
 ```
 
 ## Freestanding images

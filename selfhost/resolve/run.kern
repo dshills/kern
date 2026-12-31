@@ -152,17 +152,25 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     if cfg.hooks && (cfg.opt == RELEASE_BUILD || (cfg.test && cfg.opt == 0usize)) {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "--test-hooks requires --opt=debug", 2i32)
     }
+    match cfg.trial {
+        Some(i) => {
+            if !cfg.interp_tests || cfg.opt == 0usize { return Ok(2i32) }
+            selected := Vec[TestSpec].new()
+            return compile(cfg, root.as_view(), entries, cfg.opt == RELEASE_BUILD, selected)
+        }
+        None => {}
+    }
     if cfg.test {
         match run_suite(cfg, root.as_view(), entries) {
             Ok(code) => return Ok(code)
-            Err(e) => return problem(cfg, "", "INTERNAL", "could not build or execute native tests", 3i32)
+            Err(e) => return problem(cfg, "", "INTERNAL", "could not prepare or execute tests", 3i32)
         }
     }
     tests := Vec[TestSpec].new()
     return compile(cfg, root.as_view(), entries, cfg.opt == RELEASE_BUILD, tests)
 }
 
-func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], release: bool, tests: edit[Vec[TestSpec]]) -> Result[i32, io.IoErr] {
+func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], release: bool, tests: edit[Vec[TestSpec]]) -> Result[i32, io.IoErr] {
     emit := cfg.emit
     g := new_graph()
     for name in cfg.reach_roots.as_view() { g.reach_roots.push(str.String.from(name.as_view())) }
@@ -171,6 +179,7 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     // Ownership queries describe the original declarations before inlining.
     g.release = release && emit != EXPLAIN_OWNERSHIP
     g.supervised = cfg.test
+    g.interp_tests = cfg.interp_tests
     g.guided = cfg.guided
     g.legacy_effects = cfg.wire.equals("0.2") || cfg.wire.equals("0.3")
     g.legacy_checks = g.legacy_effects || cfg.wire.equals("0.4")
@@ -235,11 +244,26 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
         }
         if (cfg.types || cfg.check || emit != 0usize) && errors.len() == 0usize {
             if cfg.check { emit = CHECK_ONLY }
-            if emit == INTERPRET {
+            if cfg.auto_tests && !cfg.interp_tests && selected_schedule(g, cfg.filter) {
+                if cfg.guided || cfg.companions.len() != 0usize {
+                    return problem(cfg, "", "CLI_INVALID_FLAGS", "det_sched cannot run with --fuzz or C companions", 2i32)
+                }
+                cfg.interp_tests = true
+            }
+            if emit == INTERPRET || cfg.interp_tests {
                 gate := new_gate_baseline()
                 c := new_typing(g, idx, errors)
                 check_into(g, idx, c, false, emit, report, tests, cfg.filter, errors, false, units, gate, executable)
             } else { check_with_units(g, idx, cfg.show, emit, report, tests, cfg.filter, errors, cached, units) }
+        }
+    }
+    if cfg.interp_tests && errors.len() == 0usize {
+        tag := trial_sources(g)
+        match cfg.trial_tag {
+            None => cfg.trial_tag = Some(tag)
+            Some(want) => {
+                if want != tag { return problem(cfg, "", "INTERNAL", "test sources changed during execution", 3i32) }
+            }
         }
     }
     if emit == EMIT_TESTS && errors.len() == 0usize && tests.len() == 0usize {
@@ -254,6 +278,21 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
         return Ok(1i32)
     }
     if cfg.check { return Ok(0i32) }
+    if cfg.interp_tests {
+        match cfg.trial {
+            None => {
+                check := executable.vm_check()
+                if check.Kind == ir.VmUnsupported { return vm_unsupported(cfg, check) }
+                return Ok(0i32)
+            }
+            Some(i) => {
+                if !executable.select_test(i) { return Ok(3i32) }
+                ready := trial_ready()
+                io.write_stderr(ready.as_view())?
+                return run_interpreted(cfg, executable)
+            }
+        }
+    }
     if emit == INTERPRET { return run_interpreted(cfg, executable) }
     if inspection(emit) { return report_analysis(cfg, report.as_view()) }
     if emit == EMIT_ASM { return assembly(cfg, report.as_view(), release) }
