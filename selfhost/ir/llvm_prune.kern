@@ -56,7 +56,7 @@ impl GlueTable {
                 None => return
                 Some(n) => { i = i + n + 1usize }
             }
-            stop := symbol_end(text, i)
+            stop := symbol_end(text[:end], i)
             if glue_name(text[i:stop]) {
                 id := self.slots.as_view()[self.find(text, text[i:stop], symbol_hash(text[i:stop]))]
                 if id != 0usize && !self.bodies.as_view()[id - 1usize].live {
@@ -96,6 +96,7 @@ func prune_glue(text: view[]u8, o: edit[str.String]) {
             }
         }
     }
+    if glue.bodies.len() == 0usize { o.push_str(text); return }
     size := 16usize
     while size < glue.bodies.len() * 2usize { size = size * 2usize }
     glue.slots.resize(size, 0usize)

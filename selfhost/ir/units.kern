@@ -189,6 +189,9 @@ impl Program {
             if worker_jobs != 0usize { count = 32usize }
         }
         part := partition(count)
+        // A split duplicates helper bodies across objects. For a single
+        // cached unit the scan costs more than it saves on small edits.
+        part.prune = count > 1usize && !options.Optimized && !options.DebugInfo && !options.Profile
         self.emit_units(units, options, trim_prefix, target, part, Vec[Expansion].new(), worker_jobs)
     }
 

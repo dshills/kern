@@ -938,3 +938,31 @@ Linux krg remained under 25 ms at 24.71 and 24.60 ms. The shared M4 Pro
 rose to 28.04 and 26.72 ms (baseline 28.65 and 28.99), with 3.62 ms for
 four unchanged tests. Both measurements overlapped other local work.
 The Mac targets remain open.
+
+### M1 Pro JIT observation recheck · 2026-12-31
+
+Fresh f4d7e6f and f22d5d3 builds with identical portable LLVM and LLD
+helpers. The laptop lacked llvm-config, so this isolates the observer
+change. The stock worker session test skipped, its protocol checks passed
+with the existing binary via a temporary Go overlay, and all 11 JIT tests
+and both dev worker regressions passed. Normalized replies matched for
+all 225 pairs and 205 improved. After two warmups, 25 alternating pairs per
+phase gave four-test edits 8.40 → 8.05 ms, reruns 4.97 → 4.44 ms, krg
+break/repair 32.29/32.45 → 30.80/30.68 ms, krg reruns 10.77 → 9.91 ms
+and 64-test reruns 27.80 → 23.95 ms.
+
+### Remove unreachable generated helpers in split dev units · 2026-12-31
+
+Use the clean build's helper pruning before caching partitioned debug IR.
+Retain every user function. Scanning single units lost all 20 small Linux
+edit pairs (4.58 → 4.72 ms), so keep the original path there. An alternative
+that pruned only on cache misses added another emission path for little
+gain (Linux krg 24.45 → 24.05 / 24.05 → 23.93 ms). Discarded it.
+
+Linux native krg without optional workers won every edit in 12 alternating
+pairs, fail 69.29 → 65.70 and repair 69.19 → 65.25 ms. Four of eight
+objects reused. With LLVM and LLD helpers (28/32 reused), 20 pairs gave
+24.58 → 24.66 and 24.63 → 24.21 ms, essentially flat. The loaded Mac
+JIT run gave 44.18 → 40.20 and 44.98 → 41.40 ms (13 and 12 wins in 20).
+Both hosts passed the 175 compiler tests and focused dev object, cache,
+worker and backtrace checks. Mac JIT tests passed.
