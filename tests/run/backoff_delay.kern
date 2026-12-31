@@ -1,0 +1,211 @@
+//! phase: 6
+//! expect: output backoff_delay
+// std/backoff: configuration refusals, doubling up to limits that are and
+// are not a doubling of the first delay, reset, and the edges of u64. Then
+// full jitter: seeded delays worked out separately, the same seed giving
+// the same delays, every value of a small range reached with both ends,
+// and the widest range, which has more choices than u64 can count, up to its
+// last value. Last, a model that shifts the first delay is compared with
+// random sequences.
+module t
+import "std/backoff"
+import "std/rand"
+import "std/time"
+
+const max: u64 = 18446744073709551615u64
+const half: u64 = 9223372036854775808u64
+
+func make(first: u64, limit: u64) -> backoff.Backoff {
+    match backoff.Backoff.new(time.nanos(first), time.nanos(limit)) {
+        Ok(b) => return b
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func config(first: u64, limit: u64) {
+    match backoff.Backoff.new(time.nanos(first), time.nanos(limit)) {
+        Ok(b) => print_str(" ok")
+        Err(e) => {
+            match e {
+                ZeroFirst => print_str(" zero")
+                LimitBelowFirst => print_str(" below")
+            }
+        }
+    }
+}
+
+func show(b: edit[backoff.Backoff], n: usize) {
+    for i in 0usize..n {
+        print_str(" ")
+        print_u64(b.next().as_nanos())
+    }
+}
+
+func plain(name: view[]u8, first: u64, limit: u64, n: usize) {
+    print_str(name)
+    b := make(first, limit)
+    show(b, n)
+    println()
+}
+
+func jittered(name: view[]u8, seed: u64, first: u64, limit: u64, n: usize) {
+    print_str(name)
+    r := rand.Rng.seeded(seed)
+    b := make(first, limit)
+    for i in 0usize..n {
+        print_str(" ")
+        print_u64(b.next_jittered(r).as_nanos())
+    }
+    println()
+}
+
+func check_reset() {
+    print_str("reset")
+    b := make(5u64, 30u64)
+    b.reset()
+    show(b, 2usize)
+    b.reset()
+    show(b, 5usize)
+    b.reset()
+    print_str(" peek ")
+    print_u64(b.peek().as_nanos())
+    print_str(" ")
+    print_u64(b.peek().as_nanos())
+    show(b, 1usize)
+    println()
+}
+
+// check_last forces the generator's last number, by a state worked back
+// from it: the widest range gives it as it is, and one narrower wraps.
+func check_last() {
+    print_str("draw max")
+    limits := [max, max - 1u64]
+    for limit in limits {
+        r := rand.Rng.from_state([0u64, 5748594724359139783u64, 0u64, 0u64])
+        b := make(limit, limit)
+        print_str(" ")
+        print_u64(b.next_jittered(r).as_nanos())
+    }
+    println()
+}
+
+// check_repeat replays a seed, with a reset between, and checks that plain
+// and jittered delays advance the sequence alike.
+func check_repeat() {
+    bad := 0u64
+    r := rand.Rng.seeded(99u64)
+    s := rand.Rng.seeded(99u64)
+    a := make(1000u64, 1000000u64)
+    b := make(1000u64, 1000000u64)
+    c := make(1000u64, 1000000u64)
+    for i in 0usize..40usize {
+        if i == 25usize {
+            a.reset()
+            b.reset()
+            c.reset()
+        }
+        x := a.next_jittered(r).as_nanos()
+        y := b.next_jittered(s).as_nanos()
+        most := c.next().as_nanos()
+        if x != y || x > most { bad = bad + 1u64 }
+        if a.peek().as_nanos() != c.peek().as_nanos() { bad = bad + 1u64 }
+    }
+    print_str("repeat bad=")
+    print_u64(bad)
+    println()
+}
+
+// check_ends counts the draws from 0 to 3, all of which must turn up.
+func check_ends() {
+    r := rand.Rng.seeded(3u64)
+    b := make(3u64, 3u64)
+    var seen: [4]u64 = zero()
+    outside := 0u64
+    for i in 0usize..400usize {
+        d := b.next_jittered(r).as_nanos()
+        if d < 4u64 {
+            k := truncate[usize](d)
+            seen[k] = seen[k] + 1u64
+        } else {
+            outside = outside + 1u64
+        }
+    }
+    print_str("ends")
+    for k in 0usize..4usize {
+        print_str(" ")
+        print_u64(seen[k])
+    }
+    print_str(" outside=")
+    print_u64(outside)
+    println()
+}
+
+// expected is the delay after k doublings, found without doubling.
+func expected(first: u64, limit: u64, k: u32) -> u64 {
+    if k > 63u32 { return limit }
+    if first > limit >> k { return limit }
+    return first << k
+}
+
+func check_model() {
+    r := rand.Rng.seeded(7u64)
+    bad := 0u64
+    for t in 0usize..60usize {
+        // Shifting by a random amount gives every magnitude a turn.
+        x := (r.next_u64() >> truncate[u32](r.below(64u64))) | 1u64
+        y := (r.next_u64() >> truncate[u32](r.below(64u64))) | 1u64
+        first := x
+        limit := y
+        if y < x {
+            first = y
+            limit = x
+        }
+        b := make(first, limit)
+        for k in 0u32..67u32 {
+            want := expected(first, limit, k)
+            if b.peek().as_nanos() != want { bad = bad + 1u64 }
+            if b.next().as_nanos() != want { bad = bad + 1u64 }
+        }
+        b.reset()
+        if b.next().as_nanos() != first { bad = bad + 1u64 }
+    }
+    print_str("model bad=")
+    print_u64(bad)
+    println()
+}
+
+func main() {
+    print_str("config")
+    config(0u64, 0u64)
+    config(0u64, max)
+    config(2u64, 1u64)
+    config(max, max - 1u64)
+    config(1u64, 1u64)
+    config(1u64, max)
+    config(max, max)
+    println()
+
+    plain("exact", 100u64, 800u64, 6usize)
+    plain("between", 100u64, 799u64, 5usize)
+    plain("odd", 1u64, 7u64, 5usize)
+    plain("constant", 9u64, 9u64, 3usize)
+    // 2^63 is the last power of two: doubling it, or anything from there
+    // up, would leave u64.
+    plain("top", half / 2u64, max, 4usize)
+    plain("half", half, max, 3usize)
+    plain("half-1", half - 1u64, max, 3usize)
+    plain("half cap", half / 2u64, half, 3usize)
+    plain("last", max - 1u64, max, 3usize)
+    plain("max", max, max, 2usize)
+    check_reset()
+
+    jittered("seed 1", 1u64, 100000000u64, 1000000000u64, 7usize)
+    jittered("seed 2", 2u64, 100000000u64, 1000000000u64, 7usize)
+    jittered("one", 1u64, 1u64, 1u64, 12usize)
+    jittered("wide", 1u64, max, max, 3usize)
+    jittered("wide-1", 1u64, max - 1u64, max - 1u64, 3usize)
+    check_last()
+    check_repeat()
+    check_ends()
+    check_model()
+}

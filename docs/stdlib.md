@@ -290,6 +290,19 @@ view until it returns `None`. Each `Some(line)` gives the contents at
 or 0 for a final unterminated line. Lone CR bytes stay in the contents.
 A trailing newline adds no extra line. Use `io.LineBuf` for streaming input.
 
+## Retry delays (`std/backoff`)
+
+`backoff.Backoff.new(time.millis(100u64), time.seconds(1u64))` starts
+at 100 ms. Calls to `next()` return 100, 200, 400, 800, then 1,000 ms
+on every subsequent call. The first delay must be positive and no
+greater than the limit. Use `peek()` to inspect the next delay and
+`reset()` to restart the sequence after success.
+
+To spread retries across clients, give each client a differently seeded
+`rand.Rng`. Each call to `next_jittered(rng)` advances the same sequence
+and returns a uniform delay from zero through the current delay, inclusive.
+The caller decides whether to sleep and how many times to retry.
+
 ## Rate limiting (`std/ratelimit`)
 
 `ratelimit.Bucket.new(100u64, time.seconds(1u64), 20u64, now)` creates
@@ -470,6 +483,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/lines` | Hosted & freestanding | Zero-copy line offsets and terminator widths for complete byte views. |
 | `std/map` | Hosted & freestanding | Hash map over `Hashable` keys (`Map` and `MapIn` over a caller's allocator), borrowed-key lookup and removal (`find`, `remove_ref`), slot access (`value_at`, `value_at_mut`, `remove_at`), `String`-key lookup and removal by `view[]u8` (`find_text`, `find_text_in`, `remove_text`, `remove_text_in`), closure visits (`each`/`each_mut`), `for k, v in m` cursor iteration in unspecified order, and `reserve`/`try_reserve` |
 | `std/json` | Hosted & freestanding | JSON values, a parser that keeps numbers' text and rejects invalid UTF-8, numbers read and written as integers or floats, and a writer |
+| `std/backoff` | Hosted & freestanding | Capped exponential retry delays with optional full jitter. |
 | `std/ratelimit` | Hosted & freestanding | Token bucket with exact fractional credit and caller-supplied timestamps. |
 | `std/regex` | Hosted & freestanding | Regular expressions over bytes in POSIX extended syntax, written in kern with no `unsafe` ([`docs/regex.md`](regex.md), [`specs/std-regex/SPEC.md`](../specs/std-regex/SPEC.md)) |
 | `std/animation` | Hosted & freestanding | Easing curves, `smoothstep`, interpolation and cubic splines on finite `f64` values, without allocation |

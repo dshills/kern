@@ -1,0 +1,78 @@
+// std/backoff: bounded exponential delays between retries.
+// Imported with `import "std/backoff"`. Nothing here allocates, sleeps,
+// reads a clock, runs the retries or traps.
+//
+//     match backoff.Backoff.new(time.millis(100u64), time.seconds(30u64)) {
+//         Ok(b) => retry(b)
+//         Err(e) => reject(e)
+//     }
+//
+// Each delay doubles until it reaches the limit, then stays there.
+// The caller decides when to sleep and when to give up. After a success,
+// reset starts the sequence again from first.
+//
+// Clients that fail together retry together, so next_jittered spreads them
+// with full jitter: any whole number of nanoseconds from 0 to the delay,
+// each as likely as any other. The caller supplies the generator, so a
+// seeded one gives the same delays every time. Clients must not share a
+// seed, or they stay in step.
+module backoff
+
+import "std/rand"
+import "std/time"
+
+// ConfigError is why new refused its arguments.
+union ConfigError {
+    ZeroFirst  // a first delay of no time, which doubling never grows
+    LimitBelowFirst  // the limit is shorter than the first delay
+}
+
+// Backoff is a sequence of delays. It does not copy, since a copy would
+// give the same delays again. Use the methods: the fields rely on the
+// invariant that 0 < first <= delay <= limit.
+struct Backoff nocopy {
+    first: u64  // nanoseconds, as are the others
+    limit: u64
+    delay: u64  // the next delay, before jitter
+}
+
+impl Backoff {
+    // new is a sequence that starts at first and never passes limit. Any
+    // limit from first up to the longest Duration will do.
+    func new(first: time.Duration, limit: time.Duration) -> Result[Backoff, ConfigError] {
+        if first.ns == 0u64 { return Err(ConfigError.ZeroFirst) }
+        if limit.ns < first.ns { return Err(ConfigError.LimitBelowFirst) }
+        return Ok(Backoff { first: first.ns, limit: limit.ns, delay: first.ns })
+    }
+
+    // peek is the delay next would give. It changes nothing.
+    func peek(view self) -> time.Duration { return time.nanos(self.delay) }
+
+    // next is the delay before the next retry, and doubles the one after.
+    func next(edit self) -> time.Duration {
+        delay := self.delay
+        // Comparing with half the limit keeps the doubling within u64.
+        if delay > self.limit / 2u64 {
+            self.delay = self.limit
+        } else {
+            self.delay = delay * 2u64
+        }
+        return time.nanos(delay)
+    }
+
+    // next_jittered is next with full jitter: from 0 to that delay, both
+    // included. The sequence advances as for next, whatever was drawn. It
+    // may use several numbers of rng.
+    func next_jittered(edit self, rng: edit[rand.Rng]) -> time.Duration {
+        most := self.next().ns
+        // There are most + 1 choices, which u64 cannot count when most is
+        // its last value; every number is then a choice.
+        match checked_add(most, 1u64) {
+            Some(choices) => return time.nanos(rng.below(choices))
+            None => return time.nanos(rng.next_u64())
+        }
+    }
+
+    // reset makes first the next delay again. It leaves any generator alone.
+    func reset(edit self) { self.delay = self.first }
+}
