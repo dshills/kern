@@ -101,6 +101,13 @@ needle matches at the end for `reverse_find`. The `count` function counts
 non-overlapping matches from the left and returns zero for an empty needle.
 All five operations accept embedded zeros and allocate no storage.
 
+Use `cur := bytes.RunCursor.new()` to scan consecutive equal bytes without
+copying. Each call to `cur.next(input)` returns `Some(run)` with the byte
+in `run.value` and its range in `input[run.lo:run.hi]`. For example,
+`"aaabb"` gives two runs of lengths 3 and 2, followed by `None`.
+Save `cur.at` to resume later on the same input. Starting inside a run
+returns just the remaining bytes of that run.
+
 ## Packed bits (`std/bitset`)
 
 `bitset.BitSet.new(n)` creates a fixed-length set of cleared bits.
@@ -491,7 +498,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/base64` | Hosted & freestanding | Padded RFC 4648 encoding and decoding into caller buffers, without allocation |
 | `std/bits` | Hosted & freestanding | `Reader` and `Writer` for fields of up to 64 bits, most significant bit first, over caller buffers |
 | `std/bitset` | Hosted & freestanding | `BitSet`, a fixed-length heap-allocated bit array with set-bit search and counting |
-| `std/bytes` | Hosted & freestanding | Lexicographic comparison, ASCII case-insensitive equality, reverse search and counting on byte views |
+| `std/bytes` | Hosted & freestanding | Lexicographic comparison, ASCII case-insensitive equality, reverse search, counting and equal-byte runs on byte views |
 | `std/calendar` | Hosted & freestanding | `DateTime` for Gregorian UTC dates in years 0001 through 9999, with timestamp parsing, formatting and Unix-second conversion. It reads no clock. |
 | `std/checksum` | Hosted & freestanding | CRC-32 (IEEE) and Adler-32, one-shot or incremental. Neither is cryptographic. |
 | `std/cli` | Hosted & freestanding | `Scanner` for short and long options over an argument vector the caller supplies. Hosted programs get theirs from `io.args`. |

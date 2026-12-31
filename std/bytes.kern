@@ -174,3 +174,57 @@ func equal_fold_ascii(a: view[]u8, b: view[]u8) -> bool {
     }
     return true
 }
+
+// Run is a non-empty sequence of identical bytes starting at the cursor:
+// every byte in input[lo:hi] equals value, with lo < hi <= len(input).
+struct Run { value: u8; lo: usize; hi: usize }
+
+// RunCursor is a position in an input for scanning consecutive equal-byte runs
+// in place without copying or allocating. A view cannot be stored in a struct,
+// so every call to next takes the input. at may be read to save a position and
+// set to return to one; after next it is where the following run starts. Set
+// inside a run, the next run is the rest of that one.
+struct RunCursor { at: usize }
+
+impl RunCursor {
+    // new is a run cursor at the start of an input.
+    func new() -> RunCursor { return RunCursor { at: 0usize } }
+
+    // next gives the run of identical bytes starting at the cursor and moves
+    // past it, or gives None at the end of input, however often it is called
+    // there. It traps if the cursor is beyond the end. Long runs are scanned
+    // eight bytes at a time via load_le with proven bounds guards.
+    func next(edit self, input: view[]u8) -> Option[Run] {
+        lo := self.at
+        n := len(input)
+        if lo >= n {
+            expect(lo == n)
+            return None
+        }
+        value := input[lo]
+        hi := lo + 1usize
+        if hi < n && input[hi] == value {
+            hi = hi + 1usize
+            if n >= 8usize {
+                t := n - 8usize
+                if hi <= t {
+                    // Repeat value in all eight bytes. In little-endian order,
+                    // each eight trailing zero bits of the XOR mean one match.
+                    pat := wrapping_mul(u64(value), 72340172838076673u64)
+                    while hi <= t && hi + 8usize <= n {
+                        w := load_le[u64](input, hi) ^ pat
+                        if w != 0u64 {
+                            hi = hi + usize(count_trailing_zeros(w) >> 3u32)
+                            self.at = hi
+                            return Some(Run { value: value, lo: lo, hi: hi })
+                        }
+                        hi = hi + 8usize
+                    }
+                }
+            }
+            while hi < n && input[hi] == value { hi = hi + 1usize }
+        }
+        self.at = hi
+        return Some(Run { value: value, lo: lo, hi: hi })
+    }
+}
