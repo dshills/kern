@@ -293,3 +293,25 @@ edited, unchanged medians 87.622, 1.559, 1.062 ms. Linux 105.236, 1.029,
 0.401 ms. Both meet the edited check target. The selected dev, LSP,
 JIT, guided, capture and reach test groups passed on both hosts.
 These check measurements exclude object generation and execution.
+
+### Cross-machine qualification and native reruns
+
+Linux 9adc651 produced identical LLVM in all three stages, identical
+stage 2/3 binaries and 158 passing compiler tests with zero live allocations.
+On M1 Pro an eight-round check measured 113.393 ms fresh, 2.323 edited,
+1.650 unchanged. With private relocatable LLVM/LLD helpers the laptop
+krg edit and repair measured 92.06 and 93.40 ms. All 20 operations,
+including warmups, verified selection, 28/32 hits and four worker units.
+Two JIT tests failed on the laptop. Reproduced with Apple Clang 21
+locally. Accept JITLink's synthetic common section only for writable,
+non-executable zero-fill blocks. A two-object fixture checks alignment,
+initial contents and writes. Mac JIT suite passed with Apple Clang 21
+and twice with Homebrew Clang 23.
+
+Linux native rerun medians for 1/4/16/64 tests were 0.94/0.86/1.58/4.58
+ms over 12 samples. With workers the affected edit was 5.21 ms for
+4 tests, 6.74 for 64, 17.81 for four properties with 25 cases each.
+Mac reruns miss the 3 ms target even for a single test. Tried waiting
+on EVFILT_PROC after pipe EOF. Over 32 alternating pairs the 1/4/16/64
+medians moved from 5.23/5.85/11.13/32.97 to 5.19/5.69/11.06/32.23 ms.
+The 64-test p95 worsened from 38.79 to 39.78. Discarded the experiment.

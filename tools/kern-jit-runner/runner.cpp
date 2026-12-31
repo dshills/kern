@@ -204,7 +204,15 @@ public:
     void add(LinkGraph &g) {
         for (Section &s : g.sections()) {
             if (s.blocks().empty() || ignored(s.getName())) continue;
-            if (!supported(s.getName())) fail("unsupported section " + s.getName());
+            // Apple Clang can emit tentative definitions as common symbols.
+            // JITLink gives them a synthetic section without a segment prefix.
+            // Accept only writable zero-fill storage, never arbitrary content.
+            if (s.getName() == "__common") {
+                if (s.getMemProt() != (orc::MemProt::Read | orc::MemProt::Write))
+                    fail("unexpected common permissions");
+                for (Block *b : s.blocks())
+                    if (!b->isZeroFill()) fail("unexpected initialized common storage");
+            } else if (!supported(s.getName())) fail("unsupported section " + s.getName());
             Section *to = out->findSectionByName(s.getName());
             if (!to) {
                 to = &out->createSection(s.getName(), protection(s));

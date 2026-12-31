@@ -292,6 +292,19 @@ func TestSelfhostJITRunner(t *testing.T) {
 		_ = cmd.Run()
 		return out.String(), errs.String(), cmd.ProcessState.ExitCode()
 	}
+	t.Run("common", func(t *testing.T) {
+		// Force a tentative definition even on toolchains defaulting to -fno-common.
+		path, _ := stage(t, `__attribute__((common, aligned(64))) int items[1024];`,
+			`extern int items[1024];
+int main(void) {
+    if ((unsigned long)items % 64 || items[1023] != 0) return 1;
+    items[1023] = 17;
+    return items[1023];
+}`)
+		if out, errs, status := start(path); out != "" || errs != "" || status != 17 {
+			t.Fatalf("common storage: %q %q %d", out, errs, status)
+		}
+	})
 	t.Run("storage", func(t *testing.T) {
 		const src = `#include <pthread.h>
 #include <stdio.h>
