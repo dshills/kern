@@ -89,6 +89,9 @@ func test_validation_rejections() {
     // Bare CR not followed by LF
     expect_err("R a 0 10 1\rQ a 0 10\n")
     expect_err("Q a 0 10\r")
+    expect_err("Q a 0 10\n\r")
+    // Only the CR right before the LF belongs to the terminator
+    expect_err("Q a 0 10\r\r\n")
 }
 
 func test_i64_max_boundary_and_overflow() {

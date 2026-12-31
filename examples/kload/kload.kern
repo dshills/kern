@@ -15,6 +15,7 @@
 // [START, END) checked against signed 64-bit max (9223372036854775807).
 module kload
 import "std/io"
+import "std/lines"
 import "std/map"
 import "std/search"
 import "std/sort"
@@ -427,23 +428,11 @@ func analyze(input: view[]u8) -> Result[str.String, KloadErr] {
     queries := Vec[Query].new()
 
     var seen_query: bool = false
-    total := len(input)
-    var line_start: usize = 0usize
-    while line_start < total {
-        var line_end: usize = line_start
-        while line_end < total && input[line_end] != 10u8 {
-            line_end = line_end + 1usize
-        }
-        has_lf := line_end < total
-        var content_end: usize = line_end
-        if has_lf && content_end > line_start && input[content_end - 1usize] == 13u8 {
-            content_end = content_end - 1usize
-        }
-        parse_line(input[line_start:content_end], seen_query, name_to_id, resources, queries)?
-        if has_lf {
-            line_start = line_end + 1usize
-        } else {
-            line_start = total
+    cur := lines.Cursor.new()
+    while true {
+        match cur.next(input) {
+            Some(l) => { parse_line(input[l.lo:l.hi], seen_query, name_to_id, resources, queries)? }
+            None => { break }
         }
     }
 
