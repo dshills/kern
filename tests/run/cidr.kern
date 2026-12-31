@@ -1,0 +1,350 @@
+//! phase: 6
+//! expect: output cidr
+//! test-hooks: true
+// std/cidr: canonical text and cleared host bits at the lengths 0, 32 and
+// 128 and around byte edges, every malformed length, mixed families
+// (IPv4-mapped addresses among them), hand-built prefixes, buffers that are
+// too short, and allocation refusal proving every API is allocation-free.
+// A sweep over every length holds contains, mask and write to a bit-by-bit
+// model, to net.format_ip and to parse.
+module t
+import "std/cidr"
+import "std/fmt"
+import "std/net"
+
+func put(p: cidr.Prefix) {
+    var buf: [43]u8 = zero()
+    w := fmt.Writer.new()
+    match cidr.write(w, buf, p) {
+        Ok(done) => print_str(buf[0usize:w.written()])
+        Err(e) => print_str("FULL")
+    }
+}
+
+func show(text: view[]u8) {
+    print_str("[")
+    print_str(text)
+    print_str("] ")
+    match cidr.parse(text) {
+        Some(p) => put(p)
+        None => print_str("none")
+    }
+    println()
+}
+
+func inside(block: view[]u8, text: view[]u8) {
+    print_str(block)
+    print_str(" has ")
+    print_str(text)
+    print_str(": ")
+    match cidr.parse(block) {
+        Some(p) => {
+            match net.parse_ip(text) {
+                Some(ip) => { if cidr.contains(p, ip) { print_str("yes") } else { print_str("no") } }
+                None => print_str("bad address")
+            }
+        }
+        None => print_str("bad prefix")
+    }
+    println()
+}
+
+// room writes p behind two bytes in a buffer with size bytes in all, twice
+// when the first is refused: a refusal must change nothing.
+func room(p: cidr.Prefix, size: usize) {
+    var buf: [48]u8 = zero()
+    for i in 0usize..48usize { buf[i] = 35u8 }
+    w := fmt.Writer.new()
+    match w.text(buf, "> ") {
+        Ok(done) => { }
+        Err(e) => { }
+    }
+    match cidr.write(w, buf[0usize:size], p) {
+        Ok(done) => print_str("ok ")
+        Err(e) => {
+            print_str("full ")
+            print_u64(u64(e.need))
+            print_str(" ")
+        }
+    }
+    print_u64(u64(w.written()))
+    print_str(" ")
+    print_str(buf[0usize:20usize])
+    println()
+}
+
+func same(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) { if a[i] != b[i] { return false } }
+    return true
+}
+
+func bit(b: view[]u8, at: usize) -> bool {
+    return (u32(b[at / 8usize]) >> (7u32 - truncate[u32](at % 8usize))) & 1u32 == 1u32
+}
+
+// masked reports whether got is src with the bits from bits on cleared.
+func masked(src: view[]u8, got: view[]u8, bits: usize) -> bool {
+    if len(src) != len(got) { return false }
+    for i in 0usize..len(src) * 8usize {
+        if bit(got, i) != (i < bits && bit(src, i)) { return false }
+    }
+    return true
+}
+func masks(src: net.IpAddr, got: net.IpAddr, bits: usize) -> bool {
+    match src {
+        V4(a) => {
+            match got {
+                V4(b) => { return masked(a, b, bits) }
+                V6(b) => { return false }
+            }
+        }
+        V6(a) => {
+            match got {
+                V4(b) => { return false }
+                V6(b) => { return masked(a, b, bits) }
+            }
+        }
+    }
+}
+
+// flip is ip with one bit changed.
+func flip(ip: net.IpAddr, at: usize) -> net.IpAddr {
+    change := 128u8 >> truncate[u32](at % 8usize)
+    match ip {
+        V4(b) => {
+            var c: [4]u8 = b
+            c[at / 8usize] = c[at / 8usize] ^ change
+            return net.IpAddr.V4(c)
+        }
+        V6(b) => {
+            var c: [16]u8 = b
+            c[at / 8usize] = c[at / 8usize] ^ change
+            return net.IpAddr.V6(c)
+        }
+    }
+}
+
+// holds checks one address at one length against the model.
+func holds(ip: net.IpAddr, bits: u8) -> bool {
+    n := usize(cidr.width(ip))
+    match cidr.prefix(ip, bits) {
+        Some(p) => {
+            if p.bits != bits || !masks(ip, p.ip, usize(bits)) { return false }
+            if !cidr.contains(p, ip) || !cidr.contains(p, p.ip) { return false }
+            // a changed bit leaves the block exactly when it is a prefix bit
+            for at in 0usize..n {
+                if cidr.contains(p, flip(ip, at)) != (at >= usize(bits)) { return false }
+            }
+            var buf: [43]u8 = zero()
+            w := fmt.Writer.new()
+            match cidr.write(w, buf, p) {
+                Ok(done) => { }
+                Err(e) => { return false }
+            }
+            // the address part is net's own canonical text
+            slash := w.written()
+            while slash > 0usize && buf[slash - 1usize] != 47u8 { slash = slash - 1usize }
+            if slash == 0usize { return false }
+            text := net.format_ip(p.ip)
+            if !same(text.as_view(), buf[0usize:slash - 1usize]) { return false }
+            match cidr.parse(buf[0usize:w.written()]) {
+                Some(q) => { return q.bits == bits && masks(ip, q.ip, usize(bits)) }
+                None => { return false }
+            }
+        }
+        None => { return false }
+    }
+}
+
+func sweep(text: view[]u8) {
+    print_str("sweep ")
+    print_str(text)
+    match net.parse_ip(text) {
+        Some(ip) => {
+            var bad: usize = 0usize
+            for bits in 0u8..cidr.width(ip) { if !holds(ip, bits) { bad = bad + 1usize } }
+            if !holds(ip, cidr.width(ip)) { bad = bad + 1usize }
+            match cidr.prefix(ip, cidr.width(ip) + 1u8) {
+                Some(p) => { bad = bad + 1usize }
+                None => { }
+            }
+            match cidr.prefix(ip, 255u8) {
+                Some(p) => { bad = bad + 1usize }
+                None => { }
+            }
+            print_str(": ")
+            print_u64(u64(bad))
+        }
+        None => print_str(": bad address")
+    }
+    println()
+}
+
+// shapes writes every pattern of zero and nonzero groups as a /128, for the
+// choice of the run written `::`.
+func shapes() {
+    var bad: usize = 0usize
+    for pattern in 0u32..256u32 {
+        var b: [16]u8 = zero()
+        for g in 0usize..8usize {
+            if (pattern >> truncate[u32](g)) & 1u32 == 1u32 { b[g * 2usize + 1usize] = 10u8 }
+        }
+        if !holds(net.IpAddr.V6(b), 128u8) { bad = bad + 1usize }
+    }
+    print_str("shapes: ")
+    print_u64(u64(bad))
+    println()
+}
+
+// quiet uses every function with no printing, so that an armed allocation
+// refusal is still there to be hit afterwards.
+budget { allocations 0 }
+func quiet(text: view[]u8, buf: edit[]u8) -> usize {
+    match cidr.parse(text) {
+        Some(p) => {
+            w := fmt.Writer.new()
+            match cidr.write(w, buf, p) {
+                Ok(done) => { }
+                Err(e) => { return 0usize }
+            }
+            if !cidr.contains(p, cidr.mask(p.ip, cidr.width(p.ip))) { return 0usize }
+            match cidr.prefix(p.ip, p.bits) {
+                Some(q) => { }
+                None => { return 0usize }
+            }
+            return w.written()
+        }
+        None => { return 0usize }
+    }
+}
+
+func probe_alloc() -> bool {
+    match Box[u8].try_new(0u8) {
+        Ok(b) => return true
+        Err(e) => return false
+    }
+}
+
+func main() {
+    print_str("-- v4\n")
+    show("0.0.0.0/0")
+    show("255.255.255.255/0")
+    show("255.255.255.255/1")
+    show("10.1.2.3/8")
+    show("192.0.2.255/25")
+    show("192.0.2.255/31")
+    show("192.0.2.255/32")
+
+    print_str("-- v6\n")
+    show("::/0")
+    show("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/0")
+    show("FFFF:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128")
+    show("2001:DB8:0:0:1:0:0:1/128")
+    show("2001:db8:0:0:1:0:0:1/64")
+    show("2001:db8:0:1:1:1:1:1/128")
+    show("fe80::1/10")
+    show("::1/128")
+    show("::1/127")
+    show("::ffff:192.0.2.1/128")
+    show("::ffff:192.0.2.1/120")
+    show("::ffff:192.0.2.1/96")
+    show("::ffff:192.0.2.1/95")
+
+    print_str("-- malformed\n")
+    show("")
+    show("/")
+    show("/8")
+    show("10.0.0.0")
+    show("::")
+    show("10.0.0.0/")
+    show("10.0.0.0/33")
+    show("10.0.0.0/128")
+    show("::/129")
+    show("::/256")
+    show("::/999")
+    show("::/1000")
+    show("::/4294967296")
+    show("10.0.0.0/08")
+    show("10.0.0.0/00")
+    show("10.0.0.0/+8")
+    show("10.0.0.0/-1")
+    show("10.0.0.0/ 8")
+    show("10.0.0.0/8 ")
+    show(" 10.0.0.0/8")
+    show("10.0.0.0/8/8")
+    show("10.0.0.0//8")
+    show("10.0.0.0/a")
+    show("10.0.0.0/1:")
+    show("10.0.0.0/255.0.0.0")
+    show("10.0.0/8")
+    show("256.0.0.0/8")
+    show("[::]/0")
+    show("fe80::1%1/64")
+
+    print_str("-- contains\n")
+    inside("0.0.0.0/0", "255.255.255.255")
+    inside("10.0.0.0/8", "10.255.255.255")
+    inside("10.0.0.0/8", "11.0.0.0")
+    inside("192.0.2.128/25", "192.0.2.128")
+    inside("192.0.2.128/25", "192.0.2.127")
+    inside("192.0.2.1/32", "192.0.2.1")
+    inside("192.0.2.1/32", "192.0.2.0")
+    inside("::/0", "ffff::")
+    inside("2001:db8::/32", "2001:db8:ffff::1")
+    inside("2001:db8::/32", "2001:db9::")
+    inside("::1/128", "::1")
+    inside("::1/128", "::")
+
+    print_str("-- mixed families\n")
+    inside("0.0.0.0/0", "::")
+    inside("::/0", "0.0.0.0")
+    inside("10.0.0.0/8", "::ffff:10.0.0.1")
+    inside("::ffff:10.0.0.0/104", "10.0.0.1")
+    inside("::ffff:10.0.0.0/104", "::ffff:10.0.0.1")
+
+    print_str("-- hand-built\n")
+    loose := cidr.Prefix { ip: net.v4(10u8, 1u8, 2u8, 3u8), bits: 8u8 }
+    put(loose)
+    if cidr.contains(loose, net.v4(10u8, 9u8, 9u8, 9u8)) { print_str(" yes") }
+    println()
+    long := cidr.Prefix { ip: net.v4(10u8, 1u8, 2u8, 3u8), bits: 255u8 }
+    put(long)
+    if cidr.contains(long, net.v4(10u8, 1u8, 2u8, 3u8)) { print_str(" yes") }
+    if !cidr.contains(long, net.v4(10u8, 1u8, 2u8, 2u8)) { print_str(" no") }
+    println()
+
+    print_str("-- room\n")
+    room(loose, 11usize)
+    room(loose, 12usize)
+    room(loose, 2usize)
+
+    print_str("-- sweeps\n")
+    sweep("0.0.0.0")
+    sweep("255.255.255.255")
+    sweep("192.0.2.129")
+    sweep("::")
+    sweep("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+    sweep("2001:db8:8421::a5a5:1")
+    sweep("::ffff:203.0.113.77")
+    shapes()
+
+    print_str("-- no allocation\n")
+    var buf: [43]u8 = zero()
+    testing.fail_next_alloc()
+    four := quiet("10.1.2.3/8", buf)
+    six := quiet("2001:db8::1/64", buf)
+    bad := quiet("10.0.0.0/33", buf)
+    armed := !probe_alloc()
+    recovered := probe_alloc()
+    print_u64(u64(four))
+    print_str(" ")
+    print_u64(u64(six))
+    print_str(" ")
+    print_u64(u64(bad))
+    print_str(" still_armed=")
+    print_bool(armed)
+    print_str(" recovered=")
+    print_bool(recovered)
+    println()
+}

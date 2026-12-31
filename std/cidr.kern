@@ -1,0 +1,192 @@
+// std/cidr: IPv4 and IPv6 address prefixes, as 192.0.2.0/24 or
+// 2001:db8::/32, over std/net's IpAddr. Imported with `import "std/cidr"`.
+// Nothing here allocates, calls the host or traps.
+//
+//     match cidr.parse("10.1.2.3/8") {
+//         Some(p) => {
+//             inside := cidr.contains(p, net.v4(10u8, 9u8, 8u8, 7u8))  // true
+//             cidr.write(w, buf, p)?  // 10.0.0.0/8
+//         }
+//         None => reject()
+//     }
+//
+// The two families never mix: an IPv4-mapped address such as
+// ::ffff:10.0.0.1 is IPv6, so 10.0.0.0/8 does not contain it.
+module cidr
+
+import "std/fmt"
+import "std/net"
+
+// max_text is the length of the longest text write produces: eight full
+// groups and /128.
+const max_text: usize = 43usize
+
+// Prefix is the block of addresses that share their first bits with ip. It
+// is a small value that copies. From prefix or parse, ip is the block's
+// first address and bits is at most width(ip). contains and write also take
+// a hand-built one: they ignore ip's host bits and read a longer length as
+// width(ip).
+struct Prefix {
+    ip: net.IpAddr
+    bits: u8
+}
+
+// width is the number of bits in an address: 32 or 128.
+func width(ip: net.IpAddr) -> u8 {
+    match ip {
+        V4(b) => { return 32u8 }
+        V6(b) => { return 128u8 }
+    }
+}
+
+// prefix is the block of the given length around ip, whose host bits are
+// cleared, or None when the length exceeds width(ip).
+func prefix(ip: net.IpAddr, bits: u8) -> Option[Prefix] {
+    if bits > width(ip) { return None }
+    return Some(Prefix { ip: mask(ip, bits), bits: bits })
+}
+
+// parse reads an address in any form net.parse_ip takes, a slash and a
+// length in decimal, without a sign or leading zeros. Host bits may be set
+// and are cleared. A missing or too large length is None, as are a scope,
+// brackets, spaces and a netmask such as /255.0.0.0.
+func parse(text: view[]u8) -> Option[Prefix] {
+    for i in 0usize..len(text) {
+        if text[i] == 47u8 {
+            match net.number(text[i + 1usize:len(text)], 3usize, true) {
+                Some(bits) => {
+                    if bits > 128u32 { return None }
+                    match net.parse_ip(text[0usize:i]) {
+                        Some(ip) => { return prefix(ip, truncate[u8](bits)) }
+                        None => { return None }
+                    }
+                }
+                None => { return None }
+            }
+        }
+    }
+    return None
+}
+
+// mask is ip with every bit after the first bits cleared. A length of
+// width(ip) or more clears none.
+func mask(ip: net.IpAddr, bits: u8) -> net.IpAddr {
+    match ip {
+        V4(b) => {
+            var kept: [4]u8 = b
+            clear_host(kept, bits)
+            return net.IpAddr.V4(kept)
+        }
+        V6(b) => {
+            var kept: [16]u8 = b
+            clear_host(kept, bits)
+            return net.IpAddr.V6(kept)
+        }
+    }
+}
+
+// contains reports whether ip is in the block. An address of the other
+// family never is, even for a length of 0.
+func contains(p: Prefix, ip: net.IpAddr) -> bool {
+    match p.ip {
+        V4(a) => {
+            match ip {
+                V4(b) => { return same_start(a, b, p.bits) }
+                V6(b) => { return false }
+            }
+        }
+        V6(a) => {
+            match ip {
+                V4(b) => { return false }
+                V6(b) => { return same_start(a, b, p.bits) }
+            }
+        }
+    }
+}
+
+// write writes a prefix's canonical text, which parse reads back: its first
+// address as net.format_ip gives it, a slash and the length. Without room
+// it returns Full and changes nothing; max_text free bytes always suffice.
+func write(w: edit[fmt.Writer], buf: edit[]u8, p: Prefix) -> Result[(), fmt.Full] {
+    // The parts are joined here first, so that buf gets all or none.
+    var text: [43]u8 = zero()
+    joined := fmt.Writer.new()
+    match mask(p.ip, p.bits) {
+        V4(b) => { write_v4(joined, text, b)? }
+        V6(b) => { write_v6(joined, text, b)? }
+    }
+    bits := p.bits
+    if bits > width(p.ip) { bits = width(p.ip) }
+    joined.text(text, "/")?
+    joined.uint(text, u64(bits), fmt.none())?
+    return w.text(buf, text[0usize:joined.written()])
+}
+
+// host_bits is how many low bits of byte i lie after the first bits, 0 to 8.
+func host_bits(i: usize, bits: u8) -> u32 {
+    first := i * 8usize
+    n := usize(bits)
+    if n <= first { return 8u32 }
+    if n - first >= 8usize { return 0u32 }
+    return truncate[u32](8usize - (n - first))
+}
+
+func clear_host(b: edit[]u8, bits: u8) {
+    for i in 0usize..len(b) {
+        // u16, since a shift by 8 is out of range for a u8
+        host := (1u16 << host_bits(i, bits)) - 1u16
+        b[i] = b[i] & truncate[u8](255u16 - host)
+    }
+}
+
+// same_start reports whether a and b, equally long, agree in their first
+// bits.
+func same_start(a: view[]u8, b: view[]u8, bits: u8) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) {
+        if u16(a[i] ^ b[i]) >> host_bits(i, bits) != 0u16 { return false }
+    }
+    return true
+}
+
+func write_v4(w: edit[fmt.Writer], buf: edit[]u8, b: view[]u8) -> Result[(), fmt.Full] {
+    for i in 0usize..len(b) {
+        if i > 0usize { w.text(buf, ".")? }
+        w.uint(buf, u64(b[i]), fmt.none())?
+    }
+    return Ok(())
+}
+
+// write_v6 is net.push_v6 for a buffer: lowercase groups without leading
+// zeros, the first longest run of two or more zero groups as `::`, and an
+// IPv4-mapped address with its IPv4 part dotted.
+func write_v6(w: edit[fmt.Writer], buf: edit[]u8, b: [16]u8) -> Result[(), fmt.Full] {
+    var groups: [8]u64 = zero()
+    for g in 0usize..8usize { groups[g] = u64(b[g * 2usize]) * 256u64 + u64(b[g * 2usize + 1usize]) }
+    // the run starts at run and ends before end; at 8 there is none
+    run := 8usize
+    end := 8usize
+    longest := 1usize
+    for g in 0usize..8usize {
+        e := g
+        while e < 8usize && groups[e] == 0u64 { e = e + 1usize }
+        if e - g > longest {
+            run = g
+            end = e
+            longest = e - g
+        }
+    }
+    if run == 0usize && end == 5usize && groups[5usize] == 65535u64 {
+        w.text(buf, "::ffff:")?
+        return write_v4(w, buf, b[12usize:16usize])
+    }
+    for g in 0usize..8usize {
+        if g == run {
+            w.text(buf, "::")?
+        } else if g < run || g >= end {
+            if g > 0usize && g != end { w.text(buf, ":")? }
+            w.hex(buf, groups[g], fmt.none())?
+        }
+    }
+    return Ok(())
+}

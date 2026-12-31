@@ -430,6 +430,18 @@ counts as a hit. Invalid inputs and misses return `None`. Supply a
 custom `Interval` to limit the search. Parameters measure distance only
 when the direction vector has unit length.
 
+## IP prefixes (`std/cidr`)
+
+`cidr.parse("192.0.2.19/24")` returns the network `192.0.2.0/24`.
+Use `cidr.prefix(ip, bits)` for a `net.IpAddr` you already have. Both
+return `None` for lengths beyond the address width. `cidr.contains(p, ip)`
+checks membership within one address family. IPv4-mapped IPv6 addresses
+remain IPv6, even when testing an IPv4 `/0`.
+
+`cidr.write(w, buf, p)` appends canonical text through a `fmt.Writer`.
+Reserve `cidr.max_text` bytes (43) for any prefix. If the text does
+not fit, the writer and buffer remain unchanged.
+
 ## Path matching (`std/glob`)
 
 `glob.matches(pattern, path)` matches the entire slash-separated path.
@@ -528,6 +540,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/bitset` | Hosted & freestanding | `BitSet`, a fixed-length heap-allocated bit array with set-bit search and counting |
 | `std/bytes` | Hosted & freestanding | Lexicographic comparison, ASCII case-insensitive equality, reverse search, counting and equal-byte runs on byte views |
 | `std/calendar` | Hosted & freestanding | `DateTime` for Gregorian UTC dates in years 0001 through 9999, with timestamp parsing, formatting and Unix-second conversion. It reads no clock. |
+| `std/cidr` | Hosted & freestanding | IPv4 and IPv6 prefix parsing, masking, membership and formatting without allocation. |
 | `std/checksum` | Hosted & freestanding | CRC-32 (IEEE) and Adler-32, one-shot or incremental. Neither is cryptographic. |
 | `std/cli` | Hosted & freestanding | `Scanner` for short and long options over an argument vector the caller supplies. Hosted programs get theirs from `io.args`. |
 | `std/collections` | Hosted & freestanding | `Heap[T: Copy]`, a priority queue ordered by a comparator, with a fallible `try_push` |
