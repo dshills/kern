@@ -130,7 +130,7 @@ func direct_link(job: view[]u8, placeholder: view[]u8, binary: view[]u8, paths: 
 
 impl DevObjects {
     func build(view self, cfg: view[Driver], next: edit[DevObjects], paths: view[Vec[str.String]],
-               input: view[]u8, binary: view[]u8, dir: view[]u8) -> Result[i32, io.IoErr] {
+               binary: view[]u8, dir: view[]u8) -> Result[i32, io.IoErr] {
         if !next.release && cfg.companions.len() == 0usize && direct_clang() {
             marker := io.join(dir, "inputs.o")
             match io.write_file(marker.as_view(), "") {
@@ -142,7 +142,7 @@ impl DevObjects {
                     match thread.spawn(probe_clang, cc) {
                         Ok(worker) => {
                             // Always join, even if an object failed to compile.
-                            result := self.compile_objects(cfg, next, paths, input)
+                            result := self.compile_objects(cfg, next, paths)
                             job := worker.join()
                             discard_file(marker.as_view())
                             match result {
@@ -163,7 +163,7 @@ impl DevObjects {
             }
             discard_file(marker.as_view())
         }
-        code := self.compile_objects(cfg, next, paths, input)?
+        code := self.compile_objects(cfg, next, paths)?
         if code != 0i32 { return Ok(code) }
         return link_objects(cfg, next.release, paths, binary)
     }

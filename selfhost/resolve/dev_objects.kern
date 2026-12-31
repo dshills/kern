@@ -35,43 +35,92 @@ impl DevObjects {
         return true
     }
 
-    func compile_objects(view self, cfg: view[Driver], next: edit[DevObjects], paths: view[Vec[str.String]],
-                         input: view[]u8) -> Result[i32, io.IoErr] {
+    func compile_objects(view self, cfg: view[Driver], next: edit[DevObjects], paths: view[Vec[str.String]]) -> Result[i32, io.IoErr] {
+        missing := Vec[usize].new()
         for i in 0usize..paths.len() {
-            with path := paths.get(i) {
-                if self.hit(next, i) {
-                    io.write_file(path.as_view(), self.data.get(i).as_view())?
-                    // Transfer these bytes only after the link succeeds.
-                    next.data.push(Vec[u8].new())
-                    continue
+            if self.hit(next, i) {
+                io.write_file(paths.get(i).as_view(), self.data.get(i).as_view())?
+            } else { missing.push(i) }
+            // Transfer hits only after the link succeeds.
+            next.data.push(Vec[u8].new())
+        }
+        jobs := codegen_jobs()
+        if jobs > missing.len() { jobs = missing.len() }
+        pool := Mutex[ObjectQueue].new(ObjectQueue { next: 0usize, code: 0i32, failure: None })
+        // The scope joins every compiler before reading or removing outputs.
+        with scope := thread.scope() {
+            for i in 1usize..jobs {
+                match scope.spawn(dev_object_worker, cfg, next, paths, missing.as_view(), pool) {
+                    Ok(handle) => drop(handle)
+                    Err(e) => break
                 }
-                cc := native_command(cfg, next.release)
-                cc.arg("-c")
-                if i < next.support {
-                    src := cfg.support_source(i)
-                    cc.arg(src.as_view())
-                } else {
-                    io.write_file(input, next.units.get(i - next.support).as_view())?
-                    cc.arg(input)
-                }
-                cc.arg("-o")
-                cc.arg(path.as_view())
-                code := invoke(cc)?
-                if code != 0i32 { return Ok(code) }
-                bytes := io.read_file(path.as_view())?
-                if bytes.len() == 0usize { return Ok(1i32) }
-                next.data.push(bytes)
             }
+            dev_object_worker(cfg, next, paths, missing.as_view(), pool)
+        }
+        with q := pool.lock() {
+            match q.failure { Some(e) => return Err(e); None => {} }
+            if q.code != 0i32 { return Ok(q.code) }
+        }
+        for i in missing.as_view() {
+            bytes := io.read_file(paths.get(i).as_view())?
+            if bytes.len() == 0usize { return Ok(1i32) }
+            with dest := next.data.at(i) { dest = bytes }
         }
         return Ok(0i32)
     }
 }
 
+func dev_object_worker(cfg: view[Driver], next: view[DevObjects], paths: view[Vec[str.String]],
+                       missing: view[]usize, pool: view[Mutex[ObjectQueue]]) {
+    while true {
+        i := 0usize
+        with q := pool.lock() {
+            if q.next >= len(missing) { return }
+            i = missing[q.next]
+            q.next = q.next + 1usize
+        }
+        match dev_compile_object(cfg, next, paths.get(i).as_view(), i) {
+            Ok(code) => {
+                if code != 0i32 {
+                    with q := pool.lock() { q.code = code; q.next = len(missing) }
+                    return
+                }
+            }
+            Err(e) => {
+                with q := pool.lock() { q.failure = Some(e); q.next = len(missing) }
+                return
+            }
+        }
+    }
+}
+
+func dev_compile_object(cfg: view[Driver], next: view[DevObjects], path: view[]u8, i: usize) -> Result[i32, io.IoErr] {
+    cc := native_command(cfg, next.release)
+    cc.arg("-c")
+    cc.arg("-o")
+    cc.arg(path)
+    if i < next.support {
+        src := cfg.support_source(i)
+        cc.arg(src.as_view())
+        return invoke(cc)
+    }
+    input := str.String.from(path)
+    input.push_str(".ll")
+    match io.write_file(input.as_view(), next.units.get(i - next.support).as_view()) {
+        Err(e) => { discard_file(input.as_view()); return Err(e) }
+        Ok(u) => {}
+    }
+    cc.arg(input.as_view())
+    status := invoke(cc)
+    discard_file(input.as_view())
+    return status
+}
+
 impl DevSession {
     func dev_link(edit self, cfg: view[Driver], c: edit[DevCycle], units: edit[Vec[str.String]],
                   incremental: bool, dir: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
-        input := io.join(dir, "suite.ll")
         if !incremental {
+            input := io.join(dir, "suite.ll")
             match io.write_file(input.as_view(), units.get(0usize).as_view()) {
                 Err(e) => { discard_file(input.as_view()); return Err(e) }
                 Ok(u) => {}
@@ -93,8 +142,7 @@ impl DevSession {
             path := io.join(dir, name.as_view())
             paths.push(str.String.from(path.as_view()))
         }
-        result := self.objects.build(cfg, next, paths, input.as_view(), binary, dir)
-        discard_file(input.as_view())
+        result := self.objects.build(cfg, next, paths, binary, dir)
         for path in paths.as_view() { discard_file(path.as_view()) }
         match result {
             Err(e) => return Err(e)

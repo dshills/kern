@@ -153,7 +153,7 @@ impl Program {
         count := 1usize
         if self.Funcs.len() >= 32usize { count = 2usize }
         if self.Funcs.len() >= 128usize { count = 4usize }
-        if self.Funcs.len() >= 512usize { count = 8usize }
+        if self.Funcs.len() >= 192usize { count = 8usize }
         part := partition(count)
         self.emit_units(units, options, trim_prefix, target, part, Vec[Expansion].new())
     }

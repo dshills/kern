@@ -22,7 +22,10 @@ After source edits it rechecks the program, regenerates LLVM
 and [reuses matching objects](reports/dev.md#native-object-reuse).
 If all build inputs match, it can skip the link and rerun the executable.
 For debug builds it [prepares the link](reports/dev.md#self-hosted-debug-linking)
-while compiling changed objects.
+while compiling changed objects in parallel. Set `KERN_CODEGEN_JOBS=1`
+to serialize object compilation. Trailing comments and blank lines beyond
+the last emitted source location can reuse the binary. Moving a trap still
+updates its location, and rerunning a test always executes it.
 Its selector [can save time on test execution](reports/dev.md#native-test-selection).
 It measures changes since the last completed test run, so intermediate
 `check` commands preserve them.

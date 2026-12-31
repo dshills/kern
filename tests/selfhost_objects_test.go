@@ -37,6 +37,7 @@ for arg in "$@"; do
     esac
 done
 echo "$kind" >> "$JOBS_LOG"
+if [ "$kind" = ir ] && [ -f fail-ir ]; then exit 1; fi
 if [ "$kind" = link ] && [ -f fail-link ]; then exit 1; fi
 if [ "$kind" = link ] && [ -f edit-header ]; then echo >> private/runtime/hosted/src/kern_rt.h; fi
 exec "$REAL_CLANG" "$@"
@@ -118,9 +119,17 @@ exec "$REAL_CLANG" "$@"
 			if ok && (stats == nil || stats.Units != units || stats.Hits != hits || stats.Support != support || stats.SupportHits != supportHits) {
 				t.Fatalf("want %d units, %d hits, %d support hits, got %.430s", units, hits, supportHits, line)
 			}
-			want := strings.Repeat("support\n", support-supportHits) + strings.Repeat("ir\n", units-hits) + "link\n"
-			if string(jobs) != want {
-				t.Fatalf("want %q jobs, got %q", want, jobs)
+			// Compilation order is unconstrained. Only the link must come last.
+			log := string(jobs)
+			if _, err := os.Stat(filepath.Join(dir, "fail-ir")); os.IsNotExist(err) {
+				if !strings.HasSuffix(log, "link\n") {
+					t.Fatalf("missing final link in %q", log)
+				}
+				log = strings.TrimSuffix(log, "link\n")
+			}
+			if strings.Count(log, "support\n") != support-supportHits || strings.Count(log, "ir\n") != units-hits ||
+				strings.Count(log, "\n") != support-supportHits+units-hits {
+				t.Fatalf("want %d support and %d IR jobs, got %q", support-supportHits, units-hits, jobs)
 			}
 		}
 		if ok && action == "test" && r.Result.Tests.Pass != 3 {
@@ -163,6 +172,14 @@ func test_bounds(){ print_u64(values[usize(answer())]) }
 	dev("test", true, 0, 0, 0)
 	// This edit changes only the initializer in the primary unit.
 	edited := strings.Replace(src, "39u64", "38u64", 1)
+	write("app.kern", edited)
+	write("fail-ir", "")
+	dev("build", false, 2, 1, 1)
+	write("app.kern", src)
+	dev("run", true, 0, 0, 0)
+	if err := os.Remove(filepath.Join(dir, "fail-ir")); err != nil {
+		t.Fatal(err)
+	}
 	write("app.kern", edited)
 	write("fail-link", "")
 	dev("build", false, 2, 1, 1)
