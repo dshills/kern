@@ -1,0 +1,246 @@
+//! phase: 6
+//! expect: output ring_bytes
+// std/ring: wraparound shown byte by byte in the storage; a full ring that
+// refuses to overwrite; a ring of capacity 0; storage of the wrong size,
+// which changes nothing even when no byte would move; a sweep of every
+// capacity to 5, head, fill, write length and read length; and a long run of
+// mixed operations. The sweep and the run are checked against a plain vector
+// that appends at the back and shifts at the front, so the model has no
+// positions to get wrong in the same way.
+module t
+import "std/ring"
+
+func num(n: usize) { print_u64(u64(n)) }
+
+func moved(what: view[]u8, r: Result[usize, ring.WrongSize]) {
+    print_str("  ")
+    print_str(what)
+    match r {
+        Ok(n) => { print_str(" "); num(n) }
+        Err(e) => { print_str(" wrong size, want "); num(e.want); print_str(" have "); num(e.have) }
+    }
+    println()
+}
+
+func state(r: view[ring.Ring]) {
+    print_str("  capacity ")
+    num(r.capacity())
+    print_str(" available ")
+    num(r.available())
+    print_str(" free ")
+    num(r.free())
+    println()
+}
+
+func text(what: view[]u8, b: view[]u8) {
+    print_str("  ")
+    print_str(what)
+    print_str(" [")
+    print_str(b)
+    print_str("]")
+    println()
+}
+
+func wrap() {
+    print_str("wrap")
+    println()
+    var storage: [5]u8 = [46u8, 46u8, 46u8, 46u8, 46u8]
+    var dst: [8]u8 = [45u8, 45u8, 45u8, 45u8, 45u8, 45u8, 45u8, 45u8]
+    r := ring.Ring.new(storage)
+    state(r)
+    moved("write", r.write(storage, "abcd"))
+    text("storage", storage)
+    moved("read", r.read(storage, dst[0usize:3usize]))
+    text("dst", dst)
+    state(r)
+    // One byte goes to the end and three to the front; ij does not fit.
+    moved("write", r.write(storage, "efghij"))
+    text("storage", storage)
+    state(r)
+    moved("write when full", r.write(storage, "XYZ"))
+    text("storage", storage)
+    moved("write of nothing", r.write(storage, ""))
+    moved("read of nothing", r.read(storage, dst[0usize:0usize]))
+    moved("read", r.read(storage, dst))
+    text("dst", dst)
+    moved("read when empty", r.read(storage, dst))
+    text("dst", dst)
+    state(r)
+}
+
+func empty_storage() {
+    print_str("capacity 0")
+    println()
+    var storage: [1]u8 = [46u8]
+    var dst: [2]u8 = [45u8, 45u8]
+    r := ring.Ring.new(storage[0usize:0usize])
+    state(r)
+    moved("write", r.write(storage[0usize:0usize], "ab"))
+    moved("read", r.read(storage[0usize:0usize], dst))
+    moved("write", r.write(storage, "ab"))
+    text("storage", storage)
+    text("dst", dst)
+    state(r)
+}
+
+func wrong_size() {
+    print_str("wrong size")
+    println()
+    var storage: [6]u8 = [46u8, 46u8, 46u8, 46u8, 46u8, 46u8]
+    var dst: [4]u8 = [45u8, 45u8, 45u8, 45u8]
+    r := ring.Ring.new(storage[0usize:4usize])
+    moved("write", r.write(storage[0usize:4usize], "abc"))
+    moved("longer write", r.write(storage, "XY"))
+    moved("shorter write", r.write(storage[0usize:3usize], "XY"))
+    moved("longer read", r.read(storage, dst))
+    moved("shorter read", r.read(storage[0usize:3usize], dst))
+    moved("write of nothing", r.write(storage, ""))
+    moved("read of nothing", r.read(storage[0usize:0usize], dst[0usize:0usize]))
+    text("storage", storage)
+    text("dst", dst)
+    state(r)
+    moved("read", r.read(storage[0usize:4usize], dst))
+    text("dst", dst)
+}
+
+// Pair is a ring over buf[1:1 + size] and the model it must agree with. The
+// bytes of buf on both sides of the storage are guards.
+struct Pair nocopy {
+    r: ring.Ring
+    model: Vec[u8]
+    size: usize
+    next: u8  // the next byte value to write
+    bad: usize  // the number of disagreements
+}
+
+const guard: u8 = 255u8
+
+impl Pair {
+    func new(buf: edit[]u8, size: usize) -> Pair {
+        for i in 0usize..len(buf) { buf[i] = guard }
+        return Pair {
+            r: ring.Ring.new(buf[1usize:1usize + size]),
+            model: Vec[u8].new(),
+            size: size,
+            next: 0u8,
+            bad: 0usize,
+        }
+    }
+
+    func want(edit self, ok: bool) { if !ok { self.bad = self.bad + 1usize } }
+
+    func settled(edit self, buf: view[]u8) {
+        have := self.model.len()
+        self.want(self.r.capacity() == self.size)
+        self.want(self.r.available() == have)
+        self.want(self.r.free() == self.size - have)
+        self.want(buf[0usize] == guard)
+        for i in 1usize + self.size..len(buf) { self.want(buf[i] == guard) }
+    }
+
+    // write offers n bytes, values 0 to 250 in turn. The model takes them one
+    // at a time while it is below the capacity.
+    func write(edit self, buf: edit[]u8, n: usize) {
+        var src: [16]u8 = zero()
+        for i in 0usize..n {
+            src[i] = truncate[u8]((u32(self.next) + truncate[u32](u64(i))) % 251u32)
+        }
+        var fits: usize = 0usize
+        while fits < n && self.model.len() < self.size {
+            self.model.push(src[fits])
+            fits = fits + 1usize
+        }
+        match self.r.write(buf[1usize:1usize + self.size], src[0usize:n]) {
+            Ok(k) => self.want(k == fits)
+            Err(e) => self.want(false)
+        }
+        self.next = truncate[u8]((u32(self.next) + truncate[u32](u64(fits))) % 251u32)
+        self.settled(buf)
+    }
+
+    // read asks for n bytes and checks all of dst, past the end included.
+    func read(edit self, buf: view[]u8, n: usize) {
+        var dst: [16]u8 = zero()
+        for i in 0usize..16usize { dst[i] = guard }
+        var due: usize = n
+        if self.model.len() < due { due = self.model.len() }
+        match self.r.read(buf[1usize:1usize + self.size], dst[0usize:n]) {
+            Ok(k) => self.want(k == due)
+            Err(e) => self.want(false)
+        }
+        for i in 0usize..16usize {
+            var expected: u8 = guard
+            if i < due { expected = self.model.as_view()[i] }
+            self.want(dst[i] == expected)
+        }
+        self.model.remove_prefix(due)
+        self.settled(buf)
+    }
+}
+
+func report(what: view[]u8, cases: usize, bad: usize) {
+    print_str(what)
+    print_str(": ")
+    num(cases)
+    print_str(" cases, ")
+    num(bad)
+    print_str(" differences")
+    println()
+}
+
+// sweep reaches every state of every small ring, then writes, reads and
+// drains it. Reading what was written one byte at a time moves the head.
+func sweep() {
+    var buf: [8]u8 = zero()
+    var cases: usize = 0usize
+    var bad: usize = 0usize
+    for size in 0usize..6usize {
+        for head in 0usize..size + 1usize {
+            for fill in 0usize..size + 1usize {
+                for w in 0usize..size + 2usize {
+                    for d in 0usize..size + 2usize {
+                        p := Pair.new(buf, size)
+                        for i in 0usize..head { p.write(buf, 1usize); p.read(buf, 1usize) }
+                        p.write(buf, fill)
+                        p.write(buf, w)
+                        p.read(buf, d)
+                        p.read(buf, size + 1usize)
+                        cases = cases + 1usize
+                        bad = bad + p.bad
+                    }
+                }
+            }
+        }
+    }
+    report("sweep", cases, bad)
+}
+
+// mixed runs operations of 0 to 15 bytes on a ring of 11. Writes lead for
+// 200 operations and reads for the next 200, so it fills and empties.
+func mixed() {
+    var buf: [13]u8 = zero()
+    p := Pair.new(buf, 11usize)
+    var seed: u64 = 12345u64
+    var full: usize = 0usize
+    var drained: usize = 0usize
+    for i in 0usize..4000usize {
+        seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+        n := usize((seed >> 16u32) % 16u64)
+        var writes: u64 = 7u64
+        if (i / 200usize) % 2usize == 1usize { writes = 3u64 }
+        if (seed >> 8u32) % 10u64 < writes { p.write(buf, n) } else { p.read(buf, n) }
+        if p.r.free() == 0usize { full = full + 1usize }
+        if p.r.available() == 0usize { drained = drained + 1usize }
+    }
+    report("mixed", 4000usize, p.bad)
+    if full > 100usize && drained > 100usize { print_str("  often full and often empty"); println() }
+}
+
+func main() -> i32 {
+    wrap()
+    empty_storage()
+    wrong_size()
+    sweep()
+    mixed()
+    return 0i32
+}

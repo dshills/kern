@@ -1,0 +1,118 @@
+// std/ring: a byte queue of fixed capacity over a caller's buffer, for
+// streaming between a producer and a consumer that move different amounts.
+// Imported with `import "std/ring"`. The queue needs no allocations.
+//
+//     var storage: [4096]u8 = zero()
+//     r := ring.Ring.new(storage)
+//     took := r.write(storage, input)?  // input[0:took] is queued
+//     got := r.read(storage, chunk)?    // chunk[0:got] is the oldest bytes
+//
+// Bytes come out in the order they went in. A full ring takes no more: write
+// stops at the free space and never overwrites a byte that is still queued,
+// so carry on with input[took:len(input)] after a read.
+//
+// A ring is only positions: a struct cannot hold an edit, so every call that
+// moves bytes takes the storage. The whole of it is the capacity, and its
+// length must be the one given to new; any other is WrongSize, and that call
+// changes nothing. Another buffer of the same length cannot be told apart. It
+// is safe, but reads then give that buffer's bytes. Do not change the storage
+// while bytes are queued in it.
+//
+// For a queue that owns its storage, grows, or holds other types, see
+// std/deque.
+module ring
+
+// WrongSize reports storage whose length is not the ring's capacity: want is
+// the capacity and have the length passed.
+struct WrongSize { want: usize; have: usize }
+
+// Use new and the methods below to maintain these invariants.
+// count <= size; head < size, or 0 when size is 0; and the queued byte i
+// places from the oldest is i places after head, going round to the front of
+// the storage after its end. It is move-only, since two rings over the same
+// storage would write over each other's bytes.
+struct Ring nocopy {
+    size: usize  // the length of the storage
+    head: usize  // where the oldest byte is
+    count: usize  // the number of bytes queued
+}
+
+impl Ring {
+    // new is an empty ring whose capacity is len(storage). It does not read
+    // or clear the storage. An empty storage gives a ring that is always both
+    // empty and full: every write and read of it moves 0 bytes.
+    func new(storage: view[]u8) -> Ring {
+        return Ring { size: len(storage), head: 0usize, count: 0usize }
+    }
+
+    // capacity is the most bytes the ring can hold.
+    func capacity(view self) -> usize { return self.size }
+
+    // available is the number of bytes queued: exactly what a read with a
+    // large enough dst returns.
+    func available(view self) -> usize { return self.count }
+
+    // free is the number of bytes there is room for: exactly what a write
+    // with a long enough src takes. available() + free() is capacity().
+    func free(view self) -> usize { return self.size - self.count }
+
+    // write queues bytes from the front of src and returns how many it took,
+    // the smaller of len(src) and free(). That is 0 when the ring is full or
+    // src is empty.
+    func write(edit self, storage: edit[]u8, src: view[]u8) -> Result[usize, WrongSize] {
+        self.check(len(storage))?
+        n := least(len(src), self.size - self.count)
+        at := self.after(self.count)
+        // The first part runs up to the end of the storage, and the rest,
+        // if any, goes to its front.
+        first := least(n, self.size - at)
+        copy_bytes(storage[at:at + first], src[0usize:first])
+        copy_bytes(storage[0usize:n - first], src[first:n])
+        self.count = self.count + n
+        return Ok(n)
+    }
+
+    // read moves the oldest bytes to the front of dst and returns how many,
+    // the smaller of len(dst) and available(). That is 0 when the ring or dst
+    // is empty. The rest of dst is left as it was, and the storage is not
+    // cleared.
+    func read(edit self, storage: view[]u8, dst: edit[]u8) -> Result[usize, WrongSize] {
+        self.check(len(storage))?
+        n := least(len(dst), self.count)
+        at := self.head
+        first := least(n, self.size - at)
+        copy_bytes(dst[0usize:first], storage[at:at + first])
+        copy_bytes(dst[first:n], storage[0usize:n - first])
+        self.head = self.after(n)
+        self.count = self.count - n
+        return Ok(n)
+    }
+
+    func check(view self, have: usize) -> Result[(), WrongSize] {
+        if have != self.size { return Err(WrongSize { want: self.size, have: have }) }
+        return Ok(())
+    }
+
+    // after is the position i places after head, for i <= size. It compares
+    // with the places left before the end rather than adding first, so no sum
+    // can overflow.
+    func after(view self, i: usize) -> usize {
+        rest := self.size - self.head
+        if i < rest { return self.head + i }
+        return i - rest
+    }
+}
+
+func least(a: usize, b: usize) -> usize {
+    if a < b { return a }
+    return b
+}
+
+// copy_bytes copies src to dst, which have the same length.
+func copy_bytes(dst: edit[]u8, src: view[]u8) {
+    i := 0usize
+    while i < len(dst) && i < len(src) {
+        dst[i] = src[i]
+        i = i + 1usize
+    }
+}

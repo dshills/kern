@@ -494,6 +494,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/json` | Hosted & freestanding | JSON values, a parser that keeps numbers' text and rejects invalid UTF-8, numbers read and written as integers or floats, and a writer |
 | `std/backoff` | Hosted & freestanding | Capped exponential retry delays with optional full jitter. |
 | `std/ratelimit` | Hosted & freestanding | Token bucket with exact fractional credit and caller-supplied timestamps. |
+| `std/ring` | Hosted & freestanding | Fixed-capacity byte queue in caller-owned storage. Reads and writes can be partial. A full queue never overwrites unread bytes. |
 | `std/regex` | Hosted & freestanding | Regular expressions over bytes in POSIX extended syntax, written in kern with no `unsafe` ([`docs/regex.md`](regex.md), [`specs/std-regex/SPEC.md`](../specs/std-regex/SPEC.md)) |
 | `std/animation` | Hosted & freestanding | Easing curves, `smoothstep`, interpolation and cubic splines on finite `f64` values, without allocation |
 | `std/ascii` | Hosted & freestanding | ASCII byte classification and in-place case conversion, without allocation |

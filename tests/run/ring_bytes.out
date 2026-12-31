@@ -1,0 +1,43 @@
+wrap
+  capacity 5 available 0 free 5
+  write 4
+  storage [abcd.]
+  read 3
+  dst [abc-----]
+  capacity 5 available 1 free 4
+  write 4
+  storage [fghde]
+  capacity 5 available 5 free 0
+  write when full 0
+  storage [fghde]
+  write of nothing 0
+  read of nothing 0
+  read 5
+  dst [defgh---]
+  read when empty 0
+  dst [defgh---]
+  capacity 5 available 0 free 5
+capacity 0
+  capacity 0 available 0 free 0
+  write 0
+  read 0
+  write wrong size, want 0 have 1
+  storage [.]
+  dst [--]
+  capacity 0 available 0 free 0
+wrong size
+  write 3
+  longer write wrong size, want 4 have 6
+  shorter write wrong size, want 4 have 3
+  longer read wrong size, want 4 have 6
+  shorter read wrong size, want 4 have 3
+  write of nothing wrong size, want 4 have 6
+  read of nothing wrong size, want 4 have 0
+  storage [abc...]
+  dst [----]
+  capacity 4 available 3 free 1
+  read 3
+  dst [abc-]
+sweep: 3248 cases, 0 differences
+mixed: 4000 cases, 0 differences
+  often full and often empty
