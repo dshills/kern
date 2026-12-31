@@ -20,12 +20,14 @@ called by a WebAssembly host, see [section 14](#14-webassembly-libraries).
 | WebAssembly library | `compiler/backend/wasm` | a host with memory32 or Memory64 | synchronous exports, one memory and optional trap delivery |
 | Interpreter | `compiler/interp` | `kern run`, `kern test`, and the reference every native build is compared with | the same behaviour, written a second time |
 
-The hosted runtime is one translation unit, `kern_rt.c`, which includes
-the interface `kern_rt.h` and then one file per area (`rt_base.c`,
+The hosted runtime starts at `kern_rt.c`, which includes the interface
+`kern_rt.h`, shared helpers in `rt_local.h` and one file per area (`rt_base.c`,
 `rt_io.c`, `rt_proc.c`, `rt_trap.c`, `rt_alloc.c`, `rt_mem.c`,
 `rt_time.c`, `rt_net.c`, `rt_signal.c`, `rt_rand.c`, `rt_str.c`,
-`rt_sync.c`, `rt_thread.c`, `rt_start.c`). `kern build` compiles it with
-the program and links only what the program reaches: a program that opens
+`rt_sync.c`, `rt_thread.c`, `rt_start.c`). On a release cache miss, the
+self-hosted compiler can compile the preprocessed source in three parallel
+jobs. It retries as one translation unit if a job fails or emits a warning.
+The linker keeps only what the program reaches. A program that opens
 no socket imports no socket call.
 
 Every hosted runtime entry is declared in the header with
