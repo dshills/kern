@@ -9,6 +9,17 @@ import "std/str"
 
 struct DevBody { node: usize; owner: usize; start: usize; end: usize }
 
+// A new call can instantiate an unchanged take with a different type.
+// Check the entire graph in that case, just as for declared budgets.
+func contains_take(f: view[Unit], n: usize) -> bool {
+    if n == 0usize { return false }
+    if f.ast.kind(n) == syntax.N_TAKE { return true }
+    for i in 0usize..f.ast.child_count(n) {
+        if contains_take(f, f.ast.child(n, i)) { return true }
+    }
+    return false
+}
+
 impl Unit {
     func check_body(view self, n: usize) -> bool {
         if !self.partial { return true }
@@ -25,6 +36,7 @@ impl Unit {
                 dtor := self.ast.child(n, 4usize)
                 if dtor != 0usize {
                     block := self.ast.child(dtor, 0usize)
+                    if !selection && self.ast.child_count(self.ast.child(n, 0usize)) != 0usize && contains_take(self, block) { return false }
                     // The parser stores the destructor separately, but the
                     // gaps between spans must follow source order.
                     pos := spans_list.len()
@@ -43,6 +55,11 @@ impl Unit {
                 // Budget validation needs facts for every reachable body.
                 if !selection && self.ast.child(n, 7usize) != 0usize { return false }
                 body := self.ast.child(n, 5usize)
+                if !selection {
+                    generic := owner != 0usize && self.ast.child_count(self.ast.child(owner, 0usize)) != 0usize
+                    if (generic || self.ast.child_count(self.ast.child(n, 1usize)) != 0usize ||
+                        self.ast.child_count(self.ast.child(n, 8usize)) != 0usize) && contains_take(self, body) { return false }
+                }
                 if body != 0usize {
                     spans_list.push(DevBody { node: n, owner: owner, start: self.ast.start(body), end: self.ast.end(body) })
                 }

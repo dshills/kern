@@ -127,19 +127,20 @@ impl Typing {
                 // An owning or function-bearing Option instead needs None.
                 elem := self.value(actual)
                 base := self.shape(elem)
-                if !ir.Owns(ctx.layouts, ty) && self.has_marker(elem, NO_FUNCTION) {
+                kind := self.take_default(elem)
+                if kind == TAKE_ZERO {
                     replacement = fn.emit(ir.Op(ir.Zero, ty, 0usize, 0usize, 0usize, at))
-                } else if self.is_vec(elem) {
+                } else if kind == TAKE_VEC {
                     if ctx.source_effects {
                         member := self.member_index(base.key, "new", syntax.N_FUNC)
                         if member == self.members.len() { f.error(n, "IR_UNSUPPORTED", "missing Vec.new", errors); return 0usize }
                         target := ctx.request(f, n, self.members.get(member).scope, elem, 0usize, errors)
                         replacement = fn.emit(ir.Op(ir.Call, ty, target, fn.Args.len(), 0usize, at))
                     } else { replacement = fn.emit(ir.Op(ir.VecNew, ty, 0usize, 0usize, 0usize, at)) }
-                } else if base.tag == NAMED && self.symbols.as_view()[base.key].prelude && self.labels.get(base.key).equals("Option") {
+                } else if kind == TAKE_NONE {
                     replacement = fn.emit(ir.Op(ir.Variant, ty, fn.Args.len(), 0usize, 1usize, at))
                 } else {
-                    f.error(n, "IR_UNSUPPORTED", "take requires a declared default", errors)
+                    f.error(n, "CONSTRAINT_UNSATISFIED", "type has no default for take, use replace with an explicit value", errors)
                     return 0usize
                 }
             } else {

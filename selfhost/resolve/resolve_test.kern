@@ -66,6 +66,20 @@ func test_closure_types() {
     expect_types(src, "signatures=2 calls=3 generic_calls=0 deferred=0\n")
 }
 
+func test_take_defaults() {
+    g := new_graph()
+    g.files.push(dev_unit("module app\nstruct Token nocopy { n: u8 }\nfunc reset(p: edit[Token]) { old := take(p) }\n"))
+    text := str.String.new()
+    errors := fixture_types(g, text)
+    expect(errors.len() == 1usize)
+    expect(errors.items.get(0usize).code.equals("CONSTRAINT_UNSATISFIED"))
+    bad := dev_unit("module app\nfunc reset[T](p: edit[T]) -> T { return take(p) }\n")
+    good := dev_unit("module app\nfunc reset(p: edit[u8]) -> u8 { return take(p) }\n")
+    bodies := Vec[DevBody].new()
+    expect(!bad.spans(bad.ast.declarations(), 0usize, false, bodies))
+    expect(good.spans(good.ast.declarations(), 0usize, false, bodies))
+}
+
 func test_instantiation() {
     src := Vec[u8].new()
     src.extend("module app\nfunc id[T: Copy](x: T) -> T { return x }\nfunc f() -> bool { n := id(1u8); return id(true) }\n")

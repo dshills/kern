@@ -313,23 +313,18 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 // empty value for library containers.
 func (fl *fnLower) defaultValue(t resolve.Type, pos ast.Pos) *ir.Value {
 	v := fl.newValue(t)
-	if resolve.IsZeroable(t) {
+	switch resolve.DefaultForTake(t) {
+	case resolve.TakeZero:
 		fl.emit(&ir.Zero{Dst: v})
-		return v
+	case resolve.TakeNone:
+		fl.emit(&ir.MakeUnion{Dst: v, Tag: 1})
+	case resolve.TakeEmptyVec:
+		n := t.(*resolve.Named)
+		fl.emit(&ir.Call{Dsts: []*ir.Value{v}, Callee: fl.l.request(n.Decl.Methods["new"], typeArgs(n), fl.file), Pos: pos, TypeArgs: n.Args})
+	default:
+		panic(lowerError{code: "CONSTRAINT_UNSATISFIED", file: fl.file, pos: pos, msg: "type " + t.String() + " has no default for take, use replace with an explicit value"})
 	}
-	if n, ok := t.(*resolve.Named); ok {
-		switch n.Decl.Module + "." + n.Decl.Name {
-		case "core.Option":
-			fl.emit(&ir.MakeUnion{Dst: v, Tag: 1})
-			return v
-		case "core.Vec":
-			// the empty vector, Vec[T].new()
-			fl.emit(&ir.Call{Dsts: []*ir.Value{v}, Callee: fl.l.request(n.Decl.Methods["new"], typeArgs(n), fl.file), Pos: pos, TypeArgs: n.Args})
-			return v
-		}
-	}
-	fl.fail(pos, "type %s declares no default for take", t)
-	return nil
+	return v
 }
 
 // consumed returns the variable a `move x` or `drop(x)` expression names,

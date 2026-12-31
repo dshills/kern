@@ -46,7 +46,10 @@ func LowerWith(prog *resolve.Program, o Options) (mod *ir.Module, diags []diag.D
 	defer func() {
 		if r := recover(); r != nil {
 			if le, ok := r.(lowerError); ok {
-				l.diags = append(l.diags, diag.New("INTERNAL", le.file, diag.Span{Start: le.pos.Start, End: le.pos.End}, "lowering: %s", le.msg))
+				if le.code == "" {
+					le.code, le.msg = "INTERNAL", "lowering: "+le.msg
+				}
+				l.diags = append(l.diags, diag.New(le.code, le.file, diag.Span{Start: le.pos.Start, End: le.pos.End}, "%s", le.msg))
 				mod, diags = l.mod, l.diags
 				return
 			}
@@ -114,6 +117,7 @@ func LowerWith(prog *resolve.Program, o Options) (mod *ir.Module, diags []diag.D
 }
 
 type lowerError struct {
+	code diag.Code
 	file string
 	pos  ast.Pos
 	msg  string

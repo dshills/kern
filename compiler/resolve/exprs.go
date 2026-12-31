@@ -154,12 +154,15 @@ func (c *fnCtx) expr(sc *scope, e ast.Expr, want Type) Type {
 		t := c.expr(sc, x.X, nil)
 		return c.record(e, valueOf(t))
 	case *ast.Take:
+		before := len(c.r.prog.Diags)
 		c.demandEdit(sc, x.Place)
-		t := c.expr(sc, x.Place, nil)
+		t := valueOf(c.expr(sc, x.Place, nil))
 		if !c.isPlace(sc, x.Place) {
 			c.errorf("PLACE_REQUIRED", x.Place.Span(), "take requires a place")
+		} else if len(c.r.prog.Diags) == before && DefaultForTake(t) == TakeMissing {
+			c.errorf("CONSTRAINT_UNSATISFIED", x.Pos, "type %s has no default for take, use replace with an explicit value", t)
 		}
-		return c.record(e, valueOf(t))
+		return c.record(e, t)
 	case *ast.Replace:
 		c.demandEdit(sc, x.Place)
 		t := c.expr(sc, x.Place, nil)
@@ -494,7 +497,8 @@ func mentionsUnbound(t Type, params map[string]bool, m map[string]Type) bool {
 	switch x := t.(type) {
 	case *TypeParamType:
 		_, bound := m[x.Name]
-		return params[x.Name] && !bound
+		// A nil parameter set asks about any free parameter.
+		return (params == nil || params[x.Name]) && !bound
 	case *Array:
 		return mentionsUnbound(x.Elem, params, m)
 	case *Slice:

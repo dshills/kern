@@ -235,12 +235,19 @@ impl Typing {
         if k == syntax.N_TAKE || k == syntax.N_REPLACE {
             // Resolve the target first. A call can return a view of an
             // editable owner, and a field can project through that view.
+            before := errors.len()
             place := self.expr(f, a, 0usize, errors)
             value := self.value(place)
             if !self.is_place(f, a) {
                 f.error(a, "PLACE_REQUIRED", "take and replace require a place", errors)
             } else if !self.demand_edit(f, a) {
                 f.error(n, "ACC_PERMISSION_ESCALATION", "cannot modify a read-only binding", errors)
+            } else if k == syntax.N_TAKE && errors.len() == before && value != 0usize {
+                kind := self.take_default(value)
+                if kind == TAKE_DEFERRED { self.generic_take = true }
+                if kind == TAKE_MISSING {
+                    f.error(n, "CONSTRAINT_UNSATISFIED", "type has no default for take, use replace with an explicit value", errors)
+                }
             }
             if k == syntax.N_REPLACE {
                 replacement := self.expect_expr(f, b, value, errors)

@@ -91,6 +91,19 @@ func sink(b: own Box[u64]) { drop(b) }
 func f(b: own Box[u64], c: bool) { if c { sink(move b) } }    // OWN_CONDITIONAL_MOVE: b moved on one path, still owned on the other
 ```
 
+### Defaults for `take`
+
+`take(place)` returns the old value and installs a default. A [zeroable
+type](../spec/types.md) gets its all-zero value. This includes
+`Option[u8]`, whose first variant is `Some(0)`. An option that cannot
+be zeroed, such as `Option[func()]`, gets `None`. A `Vec[T]` becomes empty.
+
+For a type with no default, such as `Box[u8]`, use
+`replace(place, new_value)`. Both checkers report
+`CONSTRAINT_UNSATISFIED` at the `take` expression. When the default
+depends on a generic argument, `kern check` checks the concrete uses,
+including those in test files.
+
 ### Rule 5.1.6 — No partial moves
 The rule also applies to temporary owners. If `make()` returns a record
 with a move-only field, `x := make().item` would give two owners

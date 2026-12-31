@@ -4,6 +4,27 @@ module resolve
 import "syntax"
 import "std/str"
 
+// The value left in the place after take. Recompute for concrete
+// instances because even a Copy parameter can be a function pointer.
+const TAKE_MISSING: usize = 0usize
+const TAKE_ZERO: usize = 1usize
+const TAKE_NONE: usize = 2usize
+const TAKE_VEC: usize = 3usize
+const TAKE_DEFERRED: usize = 4usize
+
+impl Typing {
+    func take_default(edit self, ty: usize) -> usize {
+        t := self.shape(ty)
+        if t.tag == SLICE { return TAKE_MISSING }
+        if self.is_vec(ty) { return TAKE_VEC }
+        option := t.tag == NAMED && self.symbols.as_view()[t.key].prelude && self.labels.get(t.key).equals("Option")
+        if !option && self.uses_parameter(ty) { return TAKE_DEFERRED }
+        if self.has_marker(ty, COPY_BOUND) && self.has_marker(ty, NO_FUNCTION) { return TAKE_ZERO }
+        if option { return TAKE_NONE }
+        return TAKE_MISSING
+    }
+}
+
 const NO_FUNCTION: usize = 4usize
 // A packed field cannot hold an Atomic inline. A generic wrapper can
 // also put an Atomic in a nested packed type, even behind a pointer.

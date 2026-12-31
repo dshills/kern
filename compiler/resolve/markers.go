@@ -29,6 +29,44 @@ func IsZeroable(t Type) bool {
 	return !containsFunc(t, nil)
 }
 
+// TakeDefault is the value left in a place by take. A zeroable Option
+// starts at its first variant (Some), so prefer zero over None.
+type TakeDefault uint8
+
+const (
+	TakeMissing TakeDefault = iota
+	TakeZero
+	TakeNone
+	TakeEmptyVec
+	TakeDeferred
+)
+
+// DefaultForTake is shared by resolution and specialization. Only the
+// concrete instantiation can choose a default for an open type.
+func DefaultForTake(t Type) TakeDefault {
+	if _, slice := t.(*Slice); slice {
+		return TakeMissing
+	}
+	if n, ok := t.(*Named); ok && n.Decl.Module == "core" {
+		switch n.Decl.Name {
+		case "Vec":
+			return TakeEmptyVec
+		case "Option":
+			if IsZeroable(t) {
+				return TakeZero
+			}
+			return TakeNone
+		}
+	}
+	if mentionsUnbound(t, nil, nil) {
+		return TakeDeferred
+	}
+	if IsZeroable(t) {
+		return TakeZero
+	}
+	return TakeMissing
+}
+
 func containsFunc(t Type, visiting map[string]bool) bool {
 	switch x := t.(type) {
 	case *Func:
