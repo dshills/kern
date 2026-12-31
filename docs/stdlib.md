@@ -19,6 +19,7 @@ quicksort falls back to heapsort for O(n log n) worst-case time and uses
 constant extra space. Equal values may change order.
 
 ```kern
+module ordering
 import "std/sort"
 
 func earlier(a: u64, b: u64) -> bool { return a < b }
@@ -303,6 +304,36 @@ each `time.Instant`, so the bucket works without a system clock.
 - `available(now)` and `wait(now, n)` leave the bucket unchanged. A wait
   of `None` means the request exceeds capacity or would pass the last
   representable instant.
+
+This example spends the initial burst and checks when the next token arrives.
+
+```kern
+module demo
+import "std/time"
+import "std/ratelimit"
+
+func main() {
+    start := time.Instant { ns: 0u64 }
+    match ratelimit.Bucket.new(100u64, time.seconds(1u64), 20u64, start) {
+        Ok(b) => {
+            match b.try_take(start, 20u64) {
+                Ok(taken) => expect(taken)
+                Err(e) => trap()
+            }
+            match b.wait(start, 1u64) {
+                Ok(delay) => {
+                    match delay {
+                        Some(d) => expect(d.as_nanos() == 10000000u64)
+                        None => trap()
+                    }
+                }
+                Err(e) => trap()
+            }
+        }
+        Err(e) => trap()
+    }
+}
+```
 
 The rate and capacity must be positive. After reducing tokens per
 nanosecond to a fraction, `denominator * (numerator + 1)`
