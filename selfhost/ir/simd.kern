@@ -164,7 +164,7 @@ impl Function {
             if j == 1usize { indexed_name(o, ", %outside.", i, 0usize) } else { indexed_name(o, ", %any.", i, j - 1usize) }
             o.push(10u8)
         }
-        guard(o, source_file(self.File, s), i, s, 0usize)
+        guard(o, self.trap_file(s), i, s, 0usize)
         ref(o, "  %joined", i)
         o.push_str(" = shufflevector ")
         lanes(o, n, lane)

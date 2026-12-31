@@ -131,3 +131,50 @@ func main() { xs := [1u64,2u64,3u64]; print_u64(scan(xs, 1usize, 2usize)) }
 		}
 	}
 }
+
+// The proof for len(xs)-1 is conditional on checked subtraction returning.
+// It cannot erase underflow or extend to wrapping arithmetic or another slice.
+func TestSelfhostBoundsLastElement(t *testing.T) {
+	for _, tc := range []struct{ index, trap, expr string }{
+		{"len(xs) - 1usize", "overflow", "len(xs) - 1usize"},
+		{"wrapping_sub(len(xs), 1usize)", "bounds", "xs[wrapping_sub(len(xs), 1usize)]"},
+		{"len(ys) - 1usize", "bounds", "xs[len(ys) - 1usize]"},
+	} {
+		t.Run(tc.index, func(t *testing.T) {
+			dir, write, _ := selfhostJSONProject(t)
+			src := fmt.Sprintf(`module demo
+func last(xs: view[]u64, ys: view[]u64) -> u64 { return xs[%s] }
+func main() {
+    xs := [1u64]
+    keep := last
+    print_u64(last(xs[:0usize], xs[:]))
+}
+`, tc.index)
+			write("main.kern", src)
+			for _, mode := range []string{"debug", "release"} {
+				data := sourceCommand(t, dir, nil, 0, "show-bounds-checks", "--opt="+mode, "main.kern")
+				var report struct{ Result diag.ShowBoundsChecksResult }
+				if err := json.Unmarshal(data, &report); err != nil {
+					t.Fatal(err)
+				}
+				want := diag.LabelRuntimeChecked
+				if tc.trap == "overflow" {
+					want = diag.LabelProven
+				}
+				found := false
+				for _, row := range report.Result.Checks {
+					if row.Kind == diag.CheckBounds && row.Loc.Span.Start == strings.Index(src, "xs[") {
+						found = row.Label == want
+					}
+				}
+				if !found {
+					t.Errorf("%s want %s, got %s", mode, want, data)
+				}
+				for _, engine := range []string{"interp", "native"} {
+					out := sourceCommand(t, dir, nil, 134, "run", "--engine="+engine, "--opt="+mode, "main.kern")
+					checkTrapSite(t, out, src, tc.expr, tc.trap)
+				}
+			}
+		})
+	}
+}

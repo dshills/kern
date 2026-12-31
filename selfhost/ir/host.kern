@@ -456,8 +456,7 @@ impl Function {
         }
         if h.location {
             if s.z != 0usize { o.push_str(", ") }
-            ref(o, "ptr @loc.", id)
-            ref(o, ".", i)
+            self.site_pointer(o, id, i)
         }
         o.push_str(")\n")
         if host_pointer(h.result) { wrap_pointer(o, i, s.ty) }
@@ -470,7 +469,7 @@ impl Function {
 }
 
 impl Program {
-    func host_declarations(view self, o: edit[str.String], part: Partition) {
+    func host_declarations(view self, o: edit[str.String], part: Partition, sites: view[CallSites]) {
         for id in 1usize..Hosts {
             h := signature(id)
             o.push_str("declare ")
@@ -499,9 +498,14 @@ impl Program {
         for id in 0usize..self.Funcs.len() {
             if !part.contains(id, self.Entry, self.Funcs.get(id).CName.len() != 0usize) { continue }
             with fn := self.Funcs.get(id) {
+                if fn.caller_site { continue }
                 for i in 0usize..fn.code.len() {
                     s := fn.code.as_view()[i]
-                    if s.op == HostCall {
+                    if s.op == Call || s.op == CallAddr {
+                        if !sites.direct.as_view()[s.x] { continue }
+                    } else if indirect_call(s.op) {
+                        if !fn.dispatch(s, sites) { continue }
+                    } else if s.op == HostCall {
                         h := signature(s.x)
                         if !h.location { continue }
                     } else if !handle_location(s.op) && s.op != Spawn && s.op != NewScope && (s.op < SysAlloc || s.op > SysFree) { continue }

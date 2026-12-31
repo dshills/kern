@@ -175,7 +175,7 @@ impl Function {
             ref(o, "  %bad0.", i)
             word_ref(o, narrow, " = icmp ugt ", " %v", s.y)
             ref(o, ", %old", i)
-            guard(o, source_file(self.File, s), i, s, 0usize)
+            guard(o, self.trap_file(s), i, s, 0usize)
             ref(o, "  call void @vec.remove", ty)
             ref(o, "(ptr %v", s.x)
             word_ref(o, narrow, ", ", " %v", s.y)
@@ -252,7 +252,7 @@ impl Function {
             ref(o, "\n  %bad1.", i)
             ref(o, " = icmp ult i64 %total", i)
             ref(o, ", %old", i)
-            guard(o, source_file(self.File, s), i, s, 1usize)
+            guard(o, self.trap_file(s), i, s, 1usize)
         }
         ref(o, "  %buffer", i)
         ref(o, " = call ptr @vec.reserve(ptr %v", s.x)
@@ -264,9 +264,7 @@ impl Function {
             o.push_str(", i1 false, ")
         }
         size_align(o, elem)
-        ref(o, ", i64 ", s.at.Start)
-        ref(o, ", i64 ", s.at.End)
-        ref(o, ", ptr @file.", source_file(self.File, s))
+        site_values(o, self.trap_file(s), s.at)
         o.push_str(")\n")
         if op == VecReserve { return }
         // Zero-sized elements have no payload. Preserve reservation,

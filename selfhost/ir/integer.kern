@@ -56,7 +56,7 @@ impl Function {
             o.push_str(" = icmp eq ")
             value(o, src, s.y)
             o.push_str(", 0")
-            guard(o, source_file(self.File, s), i, s, 2usize)
+            guard(o, self.trap_file(s), i, s, 2usize)
             if !unsigned(src) {
                 ref(o, "  %min", i)
                 o.push_str(" = icmp eq ")
@@ -69,11 +69,11 @@ impl Function {
                 ref(o, ", -1\n  %bad1.", i)
                 ref(o, " = and i1 %min", i)
                 ref(o, ", %minusone", i)
-                guard(o, source_file(self.File, s), i, s, 1usize)
+                guard(o, self.trap_file(s), i, s, 1usize)
             }
         }
         if op == Narrow || op == Truncate {
-            conversion(o, source_file(self.File, s), i, s, src)
+            conversion(o, self.trap_file(s), i, s, src)
             return
         }
         shift := op == ShiftLeft || op == ShiftRight
@@ -81,7 +81,7 @@ impl Function {
             ref(o, "  %bad3.", i)
             ref(o, " = icmp uge i32 %v", s.y)
             ref(o, ", ", width(src))
-            guard(o, source_file(self.File, s), i, s, 3usize)
+            guard(o, self.trap_file(s), i, s, 3usize)
             if width(src) != 32usize {
                 ref(o, "  %amount", i)
                 if width(src) < 32usize { o.push_str(" = trunc ") } else { o.push_str(" = zext ") }
@@ -110,7 +110,7 @@ impl Function {
             o.push_str(" = icmp ne ")
             value(o, src, s.x)
             ref(o, ", %back", i)
-            guard(o, source_file(self.File, s), i, s, 1usize)
+            guard(o, self.trap_file(s), i, s, 1usize)
         }
         o.push(10u8)
     }

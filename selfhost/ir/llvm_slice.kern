@@ -61,7 +61,7 @@ impl Function {
                 ref(o, "\n  %bad1.", i)
                 word_ref(o, narrow, " = icmp ult ", " %last", i)
                 ref(o, ", %v", s.y)
-                guard(o, source_file(self.File, s), i, s, 1usize)
+                guard(o, self.trap_file(s), i, s, 1usize)
             }
             if proven {
                 o.push(10u8)
@@ -94,7 +94,7 @@ impl Function {
                 ref(o, ", label %bounds", i)
                 ref(o, "\nbounds", i)
                 o.push_str(":\n")
-                trap_call(o, source_file(self.File, s), s.at, 0usize)
+                trap_call(o, self.trap_file(s), s.at, 0usize)
                 ref(o, "ok", i)
                 o.push_str(":\n")
             }

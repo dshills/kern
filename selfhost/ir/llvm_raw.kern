@@ -159,8 +159,8 @@ impl Function {
             ref(o, ", ptr %scratch", i)
             o.push_str(", i64 8")
         }
-        ref(o, ", ptr @loc.", id)
-        ref(o, ".", i)
+        o.push_str(", ")
+        self.site_pointer(o, id, i)
         o.push_str(")\n")
         if s.op == SysFree { return }
         ref(o, "  %pair", i)

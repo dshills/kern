@@ -1,0 +1,183 @@
+// A library call carries the user instruction's location across
+// nested library helpers. Keep it out of the public C and callback ABIs.
+module ir
+import "std/str"
+
+impl Program {
+    // Choose signatures once, before splitting the module. Implicit calls by
+    // generated glue retain their existing calling convention.
+    func library_sites(edit self, libraries: view[]bool) {
+        indirect := Vec[bool].new()
+        indirect.resize(self.Funcs.len(), false)
+        for layout in self.Layouts.as_view() {
+            if layout.Destructor != 0usize { indirect.as_edit()[layout.Destructor - 1usize] = true }
+        }
+        for fn in self.Funcs.as_view() {
+            for s in fn.code.as_view() {
+                if s.op == MakeClosure || s.op == RunTest || s.op == ArrayClone {
+                    indirect.as_edit()[s.x] = true
+                }
+            }
+        }
+        for i in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.at(i) {
+                fn.caller_site = i != self.Entry && !indirect.as_view()[i] && !fn.Imported &&
+                    fn.CName.len() == 0usize && fn.ClosureType == Void && libraries[fn.File]
+            }
+        }
+    }
+}
+
+const CallerFile: usize = 18446744073709551615usize
+
+impl Function {
+    func trap_file(view self, s: Step) -> usize {
+        if self.caller_site { return CallerFile }
+        return source_file(self.File, s)
+    }
+
+    func site_pointer(view self, o: edit[str.String], id: usize, i: usize) {
+        if self.caller_site { o.push_str("ptr %site") } else { indexed_name(o, "ptr @loc.", id, i) }
+    }
+}
+
+func site_values(o: edit[str.String], file: usize, at: Span) {
+    if file == CallerFile {
+        o.push_str(", i64 %site.start, i64 %site.end, ptr %site.file")
+    } else {
+        ref(o, ", i64 ", at.Start)
+        ref(o, ", i64 ", at.End)
+        ref(o, ", ptr @file.", file)
+    }
+}
+
+func unpack_site(o: edit[str.String]) {
+    o.push_str("  %site.val = load { i64, i64, ptr }, ptr %site\n")
+    o.push_str("  %site.start = extractvalue { i64, i64, ptr } %site.val, 0\n")
+    o.push_str("  %site.end = extractvalue { i64, i64, ptr } %site.val, 1\n")
+    o.push_str("  %site.file = extractvalue { i64, i64, ptr } %site.val, 2\n")
+}
+
+// Function values keep their ordinary one-pointer ABI. Only signatures
+// with a library value need to distinguish it from a user callback.
+struct CallSites nocopy {
+    direct: Vec[bool]
+    callbacks: Vec[bool]
+}
+
+impl Function {
+    func dispatch(view self, s: Step, sites: view[CallSites]) -> bool {
+        return indirect_call(s.op) && sites.callbacks.as_view()[self.code.as_view()[s.x].ty - Aggregate]
+    }
+}
+
+impl Program {
+    func call_sites(view self, o: edit[str.String], part: Partition) -> CallSites {
+        sites := CallSites { direct: Vec[bool].new(), callbacks: Vec[bool].new() }
+        sites.callbacks.resize(self.Layouts.len(), false)
+        for fn in self.Funcs.as_view() { sites.direct.push(fn.caller_site) }
+        refs := Vec[usize].new()
+        types := Vec[usize].new()
+        seen := Vec[bool].new()
+        seen.resize(self.Funcs.len(), false)
+        for fn in self.Funcs.as_view() {
+            for s in fn.code.as_view() {
+                if s.op != FunctionRef || !sites.direct.as_view()[s.x] || seen.as_view()[s.x] { continue }
+                seen.as_edit()[s.x] = true
+                refs.push(s.x)
+                types.push(s.ty - Aggregate)
+            }
+        }
+        if refs.len() == 0usize { return sites }
+        for k in 0usize..refs.len() {
+            id := refs.as_view()[k]
+            self.Layouts.get(types.as_view()[k]).site_adapter(o, id, self.Funcs.get(id), part, self.Entry)
+        }
+        for j in 0usize..self.Layouts.len() {
+            with layout := self.Layouts.get(j) {
+                if layout.Kind != Callback { continue }
+                for id in refs.as_view() {
+                    if !layout.matches(self.Funcs.get(id)) { continue }
+                    if !sites.callbacks.as_view()[j] {
+                        sites.callbacks.as_edit()[j] = true
+                        o.push_str("define internal ")
+                        layout.callback_result(o)
+                        ref(o, " @dispatch.", Aggregate + j)
+                        o.push_str("(ptr %callee, ptr %site")
+                        if layout.Params.len() != 0usize { o.push_str(", ") }
+                        layout.callback_args(o)
+                        o.push_str(") {\nentry:\n")
+                    }
+                    ref(o, "  %is.", id)
+                    ref(o, " = icmp eq ptr %callee, @ref.", id)
+                    ref(o, "\n  br i1 %is.", id)
+                    ref(o, ", label %lib.", id)
+                    ref(o, ", label %next.", id)
+                    ref(o, "\nlib.", id)
+                    o.push_str(":\n")
+                    layout.callback_return(o, id, true)
+                    ref(o, "next.", id)
+                    o.push_str(":\n")
+                }
+                if sites.callbacks.as_view()[j] {
+                    layout.callback_return(o, self.Funcs.len(), false)
+                    o.push_str("}\n")
+                }
+            }
+        }
+        return sites
+    }
+}
+
+impl Layout {
+    func callback_result(view self, o: edit[str.String]) {
+        if self.ReturnsAddress { o.push_str("ptr") } else { type_name(o, self.Result, true) }
+    }
+
+    func callback_args(view self, o: edit[str.String]) {
+        for i in 0usize..self.Params.len() {
+            if i != 0usize { o.push_str(", ") }
+            worker_param(o, self.Params.as_view()[i])
+            ref(o, " %arg", i)
+        }
+    }
+
+    func callback_return(view self, o: edit[str.String], id: usize, library: bool) {
+        o.push_str("  ")
+        if self.Result != Void { ref(o, "%result.", id); o.push_str(" = ") }
+        o.push_str("call ")
+        self.callback_result(o)
+        if library { ref(o, " @f.", id) } else { o.push_str(" %callee") }
+        o.push(40u8)
+        self.callback_args(o)
+        if library {
+            if self.Params.len() != 0usize { o.push_str(", ") }
+            o.push_str("ptr %site")
+        }
+        o.push_str(")\n  ret ")
+        self.callback_result(o)
+        if self.Result != Void { ref(o, " %result.", id) }
+        o.push(10u8)
+    }
+
+    // Callbacks invoked without a Kern caller (e.g. a new worker) use
+    // the library declaration. The adapter has one identity across units.
+    func site_adapter(view self, o: edit[str.String], id: usize, fn: view[Function], part: Partition, entry: usize) {
+        local := part.contains(id, entry, false)
+        if !local { o.push_str("declare hidden ") } else if part.count > 1usize { o.push_str("define hidden ") } else { o.push_str("define internal ") }
+        self.callback_result(o)
+        ref(o, " @ref.", id)
+        o.push(40u8)
+        self.callback_args(o)
+        if !local { o.push_str(")\n"); return }
+        o.push_str(") {\nentry:\n  %site = getelementptr i8, ptr @fallback.")
+        ref(o, "", id)
+        o.push_str(", i64 0\n")
+        self.callback_return(o, id, true)
+        ref(o, "}\n@fallback.", id)
+        ref(o, " = private constant { i64, i64, ptr } { i64 ", fn.Declaration.Start)
+        ref(o, ", i64 ", fn.Declaration.End)
+        ref(o, ", ptr @file.", fn.File)
+        o.push_str(" }\n")
+    }
+}

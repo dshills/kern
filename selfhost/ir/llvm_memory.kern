@@ -90,9 +90,7 @@ impl Function {
             ref(o, "  %box", i)
             o.push_str(" = call ptr @box.alloc(")
             size_align(o, ty)
-            ref(o, ", i64 ", s.at.Start)
-            ref(o, ", i64 ", s.at.End)
-            ref(o, ", ptr @file.", source_file(self.File, s))
+            site_values(o, self.trap_file(s), s.at)
             o.push_str(")\n")
             if representation(layouts, ty).Size != 0usize {
                 o.push_str("  store ")

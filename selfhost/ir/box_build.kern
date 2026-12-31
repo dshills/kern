@@ -64,6 +64,7 @@ impl Function {
         o.push_str("(")
         value(o, self.code.as_view()[s.x].ty, s.x)
         if s.y != 0usize { ref(o, ", ptr %v", s.y) }
+        if self.caller_site { o.push_str(", ptr %site") }
         o.push_str(")\n")
     }
 
@@ -82,11 +83,13 @@ impl Function {
         type_name(o, arg, true)
         o.push_str(" %arg")
         if s.y != 0usize { o.push_str(", ptr %ctx") }
+        if self.caller_site { o.push_str(", ptr %site") }
         o.push_str(") {\nentry:\n  %p = call ptr @box.try(")
         size_align(o, elem)
         o.push_str(")\n  %null = icmp eq ptr %p, null\n  br i1 %null, label %oom, label %allocated\noom:\n")
         if s.z == BoxInit {
-            trap_call(o, source_file(self.File, s), s.at, 9usize)
+            if self.caller_site { unpack_site(o) }
+            trap_call(o, self.trap_file(s), s.at, 9usize)
         } else {
             if s.z == BoxTry && Owns(layouts, elem) {
                 ref(o, "  %tmp = alloca %t", elem)

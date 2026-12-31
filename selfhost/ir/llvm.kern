@@ -44,9 +44,7 @@ func parameter_store(o: edit[str.String], ty: usize, i: usize) {
 
 func trap_call(o: edit[str.String], file: usize, at: Span, kind: usize) {
     ref(o, "  call void @kern_trap(i32 ", kind)
-    ref(o, ", i64 ", at.Start)
-    ref(o, ", i64 ", at.End)
-    ref(o, ", ptr @file.", file)
+    site_values(o, file, at)
     o.push_str(")\n  unreachable\n")
 }
 
@@ -123,7 +121,7 @@ func checked(o: edit[str.String], file: usize, i: usize, s: Step) {
 }
 
 impl Function {
-    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, narrow: bool) {
+    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, narrow: bool, sites: view[CallSites]) {
         op := s.op
         // Empty records and unit have a value but no bytes to transfer.
         // A zero-width LLVM access can still trigger instrumentation at
@@ -267,8 +265,8 @@ impl Function {
             o.push(10u8)
             return
         }
-        if op >= Add && op <= Mul { checked(o, source_file(self.File, s), i, s); return }
-        if op == Trap { trap_call(o, source_file(self.File, s), s.at, s.x); return }
+        if op >= Add && op <= Mul { checked(o, self.trap_file(s), i, s); return }
+        if op == Trap { trap_call(o, self.trap_file(s), s.at, s.x); return }
         o.push_str("  ")
         if s.ty != Void { ref(o, "%v", i); o.push_str(" = ") }
         if op == Literal {
@@ -282,7 +280,7 @@ impl Function {
             o.push_str(", 0")
         } else if op == FunctionRef {
             ref(o, "insertvalue %t", s.ty)
-            ref(o, " poison, ptr @f.", s.x)
+            if sites.direct.as_view()[s.x] { ref(o, " poison, ptr @ref.", s.x) } else { ref(o, " poison, ptr @f.", s.x) }
             o.push_str(", 0")
         } else if op == TableAddr {
             o.push_str("getelementptr ")
@@ -302,8 +300,19 @@ impl Function {
         } else if invocation(op) {
             o.push_str("call ")
             if op == CallAddr || op == IndirectAddr { o.push_str("ptr") } else { type_name(o, s.ty, true) }
-            if indirect_call(op) { ref(o, " %callee", i) } else { ref(o, " @f.", s.x) }
-            o.push(40u8)
+            if self.dispatch(s, sites) {
+                ref(o, " @dispatch.", self.code.as_view()[s.x].ty)
+                ref(o, "(ptr %callee", i)
+                o.push_str(", ")
+                self.site_pointer(o, id, i)
+                if s.z != 0usize { o.push_str(", ") }
+            } else if indirect_call(op) {
+                ref(o, " %callee", i)
+                o.push(40u8)
+            } else {
+                ref(o, " @f.", s.x)
+                o.push(40u8)
+            }
             if indirect_call(op) && closure_type(layouts, self.code.as_view()[s.x].ty) {
                 ref(o, "ptr %context", i)
                 if s.z != 0usize { o.push_str(", ") }
@@ -314,6 +323,10 @@ impl Function {
                 arg := self.Args.as_view()[s.y + j]
                 if address(self.code.as_view()[arg].op) { ref(o, "ptr %v", arg) } else { value(o, self.code.as_view()[arg].ty, arg) }
                 j = j + 1usize
+            }
+            if !indirect_call(op) && sites.direct.as_view()[s.x] {
+                if s.z != 0usize { o.push_str(", ") }
+                self.site_pointer(o, id, i)
             }
             o.push(41u8)
             if self.TestWrapper { o.push_str(" noinline") }
@@ -409,9 +422,13 @@ impl Function {
             }
             i = i + 1usize
         }
+        if self.caller_site {
+            if count != 0usize { o.push_str(", ") }
+            o.push_str("ptr %site")
+        }
     }
 
-    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool, split: bool, options: HostedCode, location: usize, files: view[Vec[File]], names: view[Vec[DebugName]], info: edit[DebugInfo]) {
+    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool, split: bool, options: HostedCode, location: usize, files: view[Vec[File]], names: view[Vec[DebugName]], info: edit[DebugInfo], sites: view[CallSites]) {
         if self.CName.len() != 0usize && (!options.Wasm || self.Root) {
             self.c_bridge(id, o, split, layouts, options)
             if self.Imported { return }
@@ -441,6 +458,7 @@ impl Function {
             ref(o, " !dbg !", scope)
         }
         o.push_str(" {\nentry:\n")
+        if self.caller_site { unpack_site(o) }
         guarded := options.StackCheck || options.Wasm
         if !guarded && self.ClosureType != Void { self.unpack_environment(o, id, count) }
         i = 0usize
@@ -520,10 +538,10 @@ impl Function {
             step := self.code.as_view()[i]
             proven := proofs.len() != 0usize && proofs.as_view()[i]
             if scope == 0usize || step.op == Label {
-                self.instruction(o, id, i, step, layouts, unaligned, proven, options.Narrow)
+                self.instruction(o, id, i, step, layouts, unaligned, proven, options.Narrow, sites)
             } else {
                 fragment.clear()
-                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options.Narrow)
+                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options.Narrow, sites)
                 file := source_file(self.File, step)
                 block := scope
                 if file != self.File {
@@ -647,7 +665,6 @@ impl Program {
         if !options.Wasm { self.reduction_declarations(o) }
         self.tables(o, trim_prefix, part, options.Wasm)
         if !options.Wasm {
-            self.host_declarations(o, part)
             if options.StackBytes != 0u64 { o.push_str("declare void @kern_set_stack_bytes(i64)\n") }
         }
         // Borrows may cross calls and slice boundaries. When the program
@@ -657,6 +674,8 @@ impl Program {
             if layout.Packed { unaligned = true; break }
         }
         self.emit_layouts(o, unaligned, options)
+        sites := self.call_sites(o, part)
+        if !options.Wasm { self.host_declarations(o, part, sites) }
         // LLVM requires a complete type at the caller's alloca.
         for id in 0usize..self.Funcs.len() {
             with fn := self.Funcs.get(id) {
@@ -700,7 +719,7 @@ impl Program {
                 self.Funcs.get(i).bridge_signature(i, o, true, false, self.Layouts, options)
                 o.push(10u8)
             }
-            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize || (!options.Wasm && self.Entry == self.Funcs.len()), options, location, self.Files, self.DebugNames, info)
+            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize || (!options.Wasm && self.Entry == self.Funcs.len()), options, location, self.Files, self.DebugNames, info, sites)
             i = i + 1usize
         }
         if options.DebugInfo { o.push_str(info.nodes.as_view()) }

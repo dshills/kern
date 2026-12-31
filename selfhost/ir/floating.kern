@@ -70,7 +70,7 @@ impl Function {
         ref(o, ".0\n  %bad4.", i)
         ref(o, " = or i1 %below", i)
         ref(o, ", %above", i)
-        guard(o, source_file(self.File, s), i, s, 4usize)
+        guard(o, self.trap_file(s), i, s, 4usize)
         result_name(o, i)
         if unsigned(s.ty) { o.push_str("fptoui ") } else { o.push_str("fptosi ") }
         ref(o, "double %whole", i)
