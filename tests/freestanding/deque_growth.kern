@@ -1,0 +1,109 @@
+//! phase: 6
+//! expect: output deque_growth
+//! env: freestanding
+// std/deque on the static arena: a full ring whose elements go round its
+// end grows, from a push at either end, and keeps their order; drained, it
+// is refilled to capacity without growing again. The frames are wide so that
+// the buffers of all the rounds together pass the 1 MiB arena: the program
+// ends only if growth and destruction give their blocks back. (The
+// emulation's heap is unbounded; the QEMU targets check that part.) The
+// hosted run/deque.kern covers the other operations.
+module fs
+import "std/deque"
+
+const ROUNDS: u64 = 1024u64
+
+// Frame is 256 bytes, so a slot is more than that, and the 4, 8 and 16
+// slots of one round take more than 7,168 bytes. Even leaking just the
+// four-slot buffer each round would exhaust the arena.
+struct Frame {
+    id: u64
+    body: [31]u64
+}
+
+func frame(id: u64) -> Frame {
+    var body: [31]u64 = zero()
+    for i in 0usize..31usize { body[i] = id * 3u64 + u64(i) }
+    return Frame { id: id, body: body }
+}
+
+func size(d: view[deque.Deque[Frame]]) {
+    print_str("len ")
+    print_u64(u64(d.len()))
+    print_str(" cap ")
+    print_u64(u64(d.capacity()))
+    println()
+}
+
+// next pops the front frame and returns its id, or 999 for a missing or
+// damaged one.
+func next(d: edit[deque.Deque[Frame]]) -> u64 {
+    match d.pop_front() {
+        Some(f) => {
+            for i in 0usize..31usize {
+                if f.body[i] != f.id * 3u64 + u64(i) { return 999u64 }
+            }
+            return f.id
+        }
+        None => return 999u64
+    }
+}
+
+func drain(d: edit[deque.Deque[Frame]]) {
+    print_str("order:")
+    while d.len() > 0usize { print_str(" "); print_u64(next(d)) }
+    println()
+}
+
+// wrap fills an empty ring of 4 with 3, 4, 5, 6, the last two in its first
+// slots, and returns how many frames came out wrong on the way.
+func wrap(d: edit[deque.Deque[Frame]]) -> u64 {
+    var bad: u64 = 0u64
+    for i in 1u64..5u64 { d.push_back(frame(i)) }
+    for i in 1u64..3u64 { if next(d) != i { bad = bad + 1u64 } }
+    for i in 5u64..7u64 { d.push_back(frame(i)) }
+    return bad
+}
+
+// round grows a wrapped ring from 4 to 8 at the front and, wrapped again by
+// that push, from 8 to 16 at the back. It returns the number of errors.
+func round() -> u64 {
+    d := deque.Deque[Frame].new()
+    var bad: u64 = wrap(d)
+    d.push_front(frame(2u64))
+    for i in 7u64..11u64 { d.push_back(frame(i)) }
+    if d.capacity() != 16usize { bad = bad + 1u64 }
+    for i in 2u64..11u64 { if next(d) != i { bad = bad + 1u64 } }
+    return bad
+}
+
+func main() -> i32 {
+    d := deque.Deque[Frame].new()
+    print_str("wrong: ")
+    print_u64(wrap(d))
+    println()
+    size(d)
+    // Growth at the back, 4 to 8.
+    d.push_back(frame(7u64))
+    size(d)
+    // Fill it with the front wrapped to the last slots; growth at the front.
+    for i in 0u64..3u64 { d.push_front(frame(2u64 - i)) }
+    size(d)
+    d.push_front(frame(100u64))
+    size(d)
+    drain(d)
+
+    // Drained, with the head part way along: 16 more go round the end and
+    // fill the same buffer.
+    size(d)
+    for i in 20u64..36u64 { d.push_back(frame(i)) }
+    size(d)
+    drain(d)
+
+    var bad: u64 = 0u64
+    for i in 0u64..ROUNDS { bad = bad + round() }
+    print_str("wrong in all rounds: ")
+    print_u64(bad)
+    println()
+    return 0i32
+}
