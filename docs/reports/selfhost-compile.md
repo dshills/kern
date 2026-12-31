@@ -3,6 +3,73 @@
 With an empty user cache, a freshly extracted development kit built the
 20,304-line stress program in **376 ms** on the Linux Ryzen 7 9800X3D.
 The locally rebuilt compiler took **383 ms** in the same comparison.
+The result depends on the receiving toolchain. A Debian kit on the
+same Ubuntu box took **750 ms** on first use and **372 ms** on repeat.
+
+## Kits on independently provisioned machines
+
+On 31 December 2026 we transferred native development kits from
+`5002781` and verified the archives before extraction. No recipient
+rebuilt the compiler. The first and repeat columns show individual
+builds sharing an initially empty cache. The last two columns show
+medians from 12 alternating pairs with a **new empty cache every time**.
+The refresh runs `scripts/selfhost-rebuild.sh --runtime-only` once
+outside the timer. Each row links to its raw measurements in nanoseconds.
+
+| Kit producer → recipient | Bundled runtime | First | Repeat | As shipped | After refresh |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Debian 13 → Ubuntu 24.04](dev/linux-kit-debian.csv) | Miss | 750 ms | 372 ms | 729 ms | 375 ms |
+| [Ubuntu 24.04 → same box](dev/linux-kit-ubuntu.csv) | Hit | 375 ms | 378 ms | 373 ms | 373 ms |
+| [M4 Pro, Homebrew LLVM → M1 Pro](dev/m1pro-kit-brew.csv) | Miss | 788 ms | 703 ms | 754 ms | 659 ms |
+| [M4 Pro, Command Line Tools SDK → M1 Pro](dev/m1pro-kit-apple.csv) | Miss | 966 ms | 679 ms | 757 ms | 657 ms |
+| [M4 Pro, Xcode SDK → M1 Pro](dev/m1pro-kit-xcode.csv) | Hit | 661 ms | 688 ms | 648 ms | 662 ms |
+
+The Ryzen 7 9800X3D ran Ubuntu with Clang 18.1.3. Debian used Clang
+19.1.7 in an isolated x86-64 container on the M4 Pro. The reverse
+[Ubuntu → Debian](dev/debian-translated-kit-ubuntu.csv) check missed
+as expected and the [Debian control](dev/debian-translated-kit-debian.csv)
+hit. Both passed under translation. We exclude those two-pair checks
+from the native timings.
+
+Both Macs ran macOS 27.2.1. The M1 Pro used Apple Clang 21.0.0 with
+Xcode's SDK. The original M4 kit used Homebrew Clang 23.1.8. Switching
+the producer to the exact same Apple Clang binaries still produced a
+different Clang job and different preprocessed source because the M4
+selected the Command Line Tools SDK. Packaging on the M4 with
+`SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk`
+matched the M1's defaults and yielded 12 hits in 12 fresh caches. On
+the M4, changing only `SDKROOT` for that same archive produced a
+[hit with Xcode](dev/m4pro-kit-sdk-xcode.csv) and a
+[miss with Command Line Tools](dev/m4pro-kit-sdk-clt.csv).
+
+All four example tests passed for each kit on its target machine.
+Xcode warned about filesystem events and cache directories in the M1
+sandbox. Repeating the mismatched SDK test outside the sandbox still
+gave a miss. These cases establish compatibility for the configurations
+tested. They cannot estimate a population-wide hit rate.
+
+For persistent caches, ordinary builds handle a mismatch automatically.
+The one-time refresh cost 571 ms on the Linux box and 743–761 ms on
+the M1 Pro. It helps when successive builds start with empty caches.
+
+### Repeating a transfer
+
+Use the [generated stress source](#reproduce) and a verified, freshly
+extracted kit with a bundled runtime. Copy the source and the two
+benchmark scripts to the receiver. Only Python 3 and the native build
+tools are needed there. Add `--expect hit` or `--expect miss` to turn
+a known combination into a regression check.
+
+```sh
+python3 -B bench/dev/kit_transfer.py "$KIT" "$work/generated/kern/stress.kern" > transfer.csv
+```
+
+The [driver](../../bench/dev/kit_transfer.py) works in a private copy.
+It checks the pinned seed, runs each executable outside the timer and
+requires the expected checksum and byte-identical executables within
+each run. A control build with the bundled object removed must populate
+the cache. Its filename supplies the recipient's key for checking the
+bundled and refreshed objects independently of their build times.
 
 ## First release build from an extracted kit
 
@@ -11,8 +78,8 @@ They include the release runtime checked during packaging. Moving the kit
 no longer changes the runtime key just because Clang recorded the original
 directory in line markers. The Clang job, tool metadata, preprocessed
 sources and object checksum still have to match. Each kit was extracted
-on its build host at a new path. The hit rate across independently
-provisioned machines remains unmeasured.
+on its build host at a new path. See the [transfer tests](#kits-on-independently-provisioned-machines)
+for the effect of different tools and SDKs.
 
 | Median release build, 12 pairs each | Linux, Clang 18.1.3 | M4 Pro, Clang 23.1.8 |
 | --- | ---: | ---: |
@@ -685,9 +752,9 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Test across independent installations.** Measure runtime hit rates
-   with separately installed Clang packages and headers. Profile the
-   source fallback on hosts that cannot reuse the bundled object.
+1. **Reduce the source fallback cost.** Profile the first runtime
+   compilation on mismatched toolchains. Keep validation intact and
+   compare the resulting programs with the current release build.
 2. **Profile repeated helper definitions.** Measure how much Clang work
    goes to generated drop and collection helpers in each unit before
    deciding whether to specialize their emission.

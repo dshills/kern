@@ -1,0 +1,9 @@
+phase,round,elapsed_ns,runtime_entries
+first,0,563470084,1
+repeat,0,423684167,1
+control,0,511894000,1
+setup,0,566570709,
+shipped,1,502730209,1
+refreshed,1,405609334,0
+refreshed,2,410751916,0
+shipped,2,526248666,1
