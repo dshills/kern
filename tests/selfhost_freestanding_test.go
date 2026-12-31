@@ -1,7 +1,10 @@
 package tests
 
 import (
+	"bytes"
+	"debug/elf"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -132,4 +135,45 @@ func TestSelfhostFreestandingOptions(t *testing.T) {
 	}
 	sourceCommand(t, dir, nil, 0, "build", "--emit-llvm=app.ll", "--unsafe-no-stack-check")
 	checkGuard(false)
+}
+
+// Exercise the last fallback even where LLVM is installed. Darwin ar
+// can exit successfully with an empty archive after invoking ranlib.
+func TestSelfhostFreestandingArchive(t *testing.T) {
+	dir, _, _ := selfhostJSONProject(t)
+	for _, tool := range []string{"clang", "ar"} {
+		path, err := exec.LookPath(tool)
+		if err != nil {
+			t.Skipf("%s unavailable", tool)
+		}
+		if err = os.Symlink(path, filepath.Join(dir, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	archive := filepath.Join(dir, "program.a")
+	for _, triple := range fsTriples {
+		sourceCommand(t, ".", nil, 0, "build", "--env=freestanding", "--target="+triple, "-o", archive, "freestanding/hello.kern")
+		list, err := exec.Command("ar", "t", archive).Output()
+		if err != nil || len(strings.Fields(string(list))) != 5 {
+			t.Fatalf("%s: expected five objects, got %s (%v)", triple, list, err)
+		}
+		want := elf.EM_AARCH64
+		if triple == native.FreestandingTripleX8664 {
+			want = elf.EM_X86_64
+		}
+		for _, name := range strings.Fields(string(list)) {
+			data, err := exec.Command("ar", "p", archive, name).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			obj, err := elf.NewFile(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if obj.Machine != want || obj.Type != elf.ET_REL {
+				t.Fatalf("%s: %s %s", name, obj.Machine, obj.Type)
+			}
+		}
+	}
 }

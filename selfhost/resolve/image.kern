@@ -105,9 +105,16 @@ func link_image(cfg: view[Driver], release: bool, input: view[]u8, binary: view[
     lld := tool_path("ld.lld", false)
     if lld.len() == 0usize {
         ar := tool_path("llvm-ar", false)
-        if ar.len() == 0usize { ar = str.String.from("ar") }
+        index := true
+        if ar.len() == 0usize {
+            ar = str.String.from("ar")
+            // Apple's ranlib silently discards non-Mach-O members. Keep
+            // the ELF objects intact for ld.lld, which reads them directly.
+            host := host_target()?
+            index = !str.ends_with(host.as_view(), "-apple-macosx")
+        }
         archive := process.Command.new(ar.as_view())
-        archive.arg("rcs")
+        if index { archive.arg("rcs") } else { archive.arg("rcS") }
         archive.arg(binary)
         for obj in objects.as_view() { archive.arg(obj.as_view()) }
         return invoke(archive)

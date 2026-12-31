@@ -30,6 +30,35 @@ cleanup diagnostics. The remaining acceptance mismatch was
 `tests/positive/expanding_generic.kern`, which reached the layout depth
 guard while checking a recursive generic behind a box.
 
+The [recursive layout fix](../../tests/selfhost_recursive_layout_test.go)
+shares storage only when the parameter passes through a box or vector
+to another node of the same record, possibly through `Option`. It keeps
+the concrete types for generic function calls. A test reads both nodes
+and adds the sizes of two different type arguments. A type-dependent
+field or custom destructor still prevents this shortcut.
+
+After that fix the same 323 files gave these results on each host.
+The counts compare each file's ordered diagnostic list with Go.
+
+| Build mode | Same accept/reject | Same codes and spans | Same codes, spans and messages |
+| --- | ---: | ---: | ---: |
+| Debug | 323 | 279 | 240 |
+| Release | 323 | 278 | 239 |
+
+Both drivers rejected 94 files in each mode. Remaining differences include
+extra cleanup reports in Kern, missing `Mutex.unlock` sites and different
+names for methods and intrinsics. This comparison does not establish full
+diagnostic parity.
+
+With both `ld.lld` and `llvm-ar` hidden, Darwin's `ar rcs` returned success
+and left a 96-byte archive with no ELF members. Disabling its Mach-O
+indexing step preserves all five objects. The archive regression reads
+each object and checks the machine and file type. On both hosts we also
+linked each target's archive separately with `ld.lld` and booted it under
+QEMU. A custom startup, board and script passed the stack probe on both
+architectures. A 65,537-byte request trapped and 1 MiB produced 501.
+Invalid board source left the previous image intact.
+
 ## Source debugging in the native driver
 
 The first implementation of `kern debug` lost all Kern line information

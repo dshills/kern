@@ -37,7 +37,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("  debug    Build with DWARF and inspect ownership in LLDB\n")
         message.push_str("  profile  Run with per-function call and block counts on stderr\n")
         message.push_str("  bench    Time a command and compare matching output\n")
-        message.push_str("  build    Link a hosted executable with Clang\n")
+        message.push_str("  build    Build a hosted executable or freestanding image\n")
         message.push_str("  format   Preview or write formatted source\n\n")
         message.push_str("Inspect   explain-ownership, show-layout, show-effects, show-reach,\n")
         message.push_str("          show-allocations, show-copies, show-bounds-checks, gate\n")
@@ -53,7 +53,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     } else if str.equal(cmd, "guide") {
         message.push_str(" [topic | --search TERM]\nRun kern guide to list offline topics.\n")
     } else if str.equal(cmd, "doctor") {
-        message.push_str(" [--json] [--target=native|wasm32|wasm64]\nCheck tools only. This compiler builds hosted native programs.\n")
+        message.push_str(" [--json] [--target=native|wasm32|wasm64]\nCheck tools only. Use kern help build for native targets.\n")
     } else if str.equal(cmd, "lsp") {
         message.push_str("\nServe diagnostics, quick fixes, formatting, symbols, definitions, references, rename, hover, completion and signature help over stdio.\n")
     } else if str.equal(cmd, "dev") {
@@ -75,14 +75,19 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     } else if str.equal(cmd, "build") || str.equal(cmd, "run") || str.equal(cmd, "debug") || str.equal(cmd, "profile") {
         build := str.equal(cmd, "build")
         if build { message.push_str(" [-o PATH] [--cache=DIR] [--emit-llvm=FILE] [--tests]") }
-        message.push_str(" [--opt=debug|release] [--backtrace] [--target=TRIPLE] [--env=hosted] [FILE...]")
+        message.push_str(" [--opt=debug|release] [--backtrace] [--target=TRIPLE]")
+        if build { message.push_str(" [--env=hosted|freestanding] [FILE...]") } else { message.push_str(" [--env=hosted] [FILE...]") }
         if !build { message.push_str(" [-- ARGS...]") }
         message.push_str("\nUse --c-source=FILE.c to link C code, --stack-bytes=N for stack size,\n")
         message.push_str("and --trim-paths to remove the project path from trap records.\n")
         message.push_str("Use --backtrace to print call frames after a trap. KERN_BACKTRACE=0 or 1 overrides this at runtime.\n")
         if str.equal(cmd, "debug") { message.push_str("Use kern-own in LLDB to inspect the current line. Without LLDB, keep the executable and command file.\n") }
         if str.equal(cmd, "profile") { message.push_str("Write user function calls and native IR block visits as JSON on stderr. Inlining changes attribution.\n") }
-        if build { message.push_str("Use --cache=DIR to reuse LLVM and runtime objects in a private directory across builds.\n") }
+        if build {
+            message.push_str("Use --cache=DIR to reuse hosted LLVM and runtime objects across builds.\n")
+            message.push_str("For bare metal use --env=freestanding with aarch64-unknown-none-elf (default) or x86_64-unknown-none-elf.\n")
+            message.push_str("Override --board=FILE --startup=FILE --linker-script=FILE --heap-bytes=N. Without ld.lld the output is an archive.\n")
+        }
     } else if str.equal(cmd, "bench") {
         message.push_str(" [--runs=N] [--input=FILE] -- PROGRAM [ARGS] [--vs PROGRAM [ARGS]]\n")
         message.push_str("Warm up once, then time 1 to 1000 runs (default 10). Each run gets fresh stdin.\n")
@@ -119,6 +124,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     } else if str.equal(cmd, "help") {
         message.push_str(" [COMMAND]\n")
     } else if str.equal(cmd, "check") || str.equal(cmd, "emit-asm") || (str.starts_with(cmd, "show-") && resolve.DriverCommand(cmd)) {
+        if str.equal(cmd, "check") { message.push_str(" [--env=hosted|freestanding]") }
         if str.equal(cmd, "emit-asm") { message.push_str(" [--backtrace]") }
         message.push_str(" [--human | --json] [--target=TRIPLE] [FILE...]\n")
     } else { return false }
