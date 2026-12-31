@@ -592,6 +592,12 @@ up to 10, 11 through 20, and above 20. `record_count` adds a weighted
 observation. `merge` requires identical bounds. Overflow leaves all
 counts unchanged.
 
+`bucket_at_rank(r)` returns the bucket containing the observation at
+zero-based rank `r` in ascending order. With bounds [10, 20] and observations
+[18, 5, 12], rank 1 falls in (10, 20]. The histogram retains the interval
+and its count, so the exact value may be unknown. Ranks at or above
+`total()` return `None`, including every rank in an empty histogram.
+
 ## Prelude (`std/core.kern`)
 
 Implicitly imported in every program.
@@ -647,7 +653,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/glob` | Hosted & freestanding | Wildcard matching of whole slash-separated paths, including `**`, without allocation or file access |
 | `std/graph` | Hosted & freestanding | `Sorter` for dependency order, dependency closure and cycle reporting. `Distances` for unweighted shortest paths. `DisjointSets` for incremental undirected connectivity. |
 | `std/hex` | Hosted & freestanding | Hexadecimal encoding and decoding into caller buffers, without allocation |
-| `std/histogram` | Hosted & freestanding | `Histogram`, exact `u64` counts over fixed `i64` buckets with inclusive upper bounds and an overflow bucket. Supports weighted recording, cumulative counts and merging. Construction and `try_clone` allocate and report failure. An overflowing operation reports `histogram.HistogramErr.CountOverflow` and changes nothing. |
+| `std/histogram` | Hosted & freestanding | `Histogram`, exact `u64` counts over fixed `i64` buckets with inclusive upper bounds and an overflow bucket. Supports weighted recording, cumulative counts, rank queries and merging. Construction and `try_clone` allocate and report failure. An overflowing operation reports `histogram.HistogramErr.CountOverflow` and changes nothing. |
 | `std/math` | Hosted & freestanding | Classification, magnitude, min, max and clamp for `f32` and `f64`, plus rounding and `lerp` for `f64` |
 | `std/noise` | Hosted & freestanding | Seeded 2D value noise with smooth interpolation. |
 | `std/ppm` | Hosted & freestanding | Binary P6 pixmap headers and packed RGB images. |

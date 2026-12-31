@@ -267,6 +267,33 @@ impl Histogram {
         }
     }
 
+    // bucket_at_rank returns the bucket holding the observation at zero-based
+    // `rank` in ascending order: rank 0 is the smallest observation and rank
+    // `total() - 1` is the largest. Returns `None` when `rank >= total()`,
+    // which includes every rank of an empty histogram.
+    //
+    // The bucket is exact, but the value is not: a histogram does not keep its
+    // observations, so all that is known is that the observation `x` satisfies
+    // `lower < x <= upper`. A `lower` of `None` (bucket 0) or an `upper` of
+    // `None` (the overflow bucket) leaves that side bounded only by `i64`.
+    // Neither edge need have been observed, and every rank that falls in one
+    // bucket returns the same `Bucket`, whose `count` is the whole bucket's.
+    //
+    // Takes `O(bucket_count())` time, never allocates, and is exact for every
+    // `total()` up to `u64` max. The returned bucket always has `count > 0`.
+    func bucket_at_rank(view self, rank: u64) -> Option[Bucket] {
+        if rank >= self.total() { return None }
+        // `left` is the rank relative to the start of bucket `i`. Subtracting
+        // counts from it, not summing them, cannot overflow.
+        var left: u64 = rank
+        for i in 0usize..self.bucket_count() {
+            count := self.counts_buf.as_view()[i]
+            if left < count { return self.bucket(i) }
+            left = left - count
+        }
+        return None
+    }
+
     // record adds one observation of `value` to its bucket and returns the
     // bucket index (`0..=overflow_index()`).
     // Returns `Err(CountOverflow)` without modifying `self` if `self.total()`

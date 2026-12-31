@@ -1,0 +1,151 @@
+//! phase: 6
+//! expect: output
+//! test-hooks: true
+// std/histogram bucket_at_rank: zero-based sorted rank lookup over empty,
+// sparse, overflow, repeated, merged, reset, and u64-max-total histograms.
+// Expected lines are worked out by hand from the recorded values; the last
+// case compares every rank with the sorted observations themselves.
+module run
+import "std/histogram"
+
+func print_opt_i64(o: Option[i64]) {
+    match o {
+        Some(v) => print_i64(v)
+        None => print_str("none")
+    }
+}
+
+func show(h: view[histogram.Histogram], rank: u64) {
+    print_str("  ")
+    print_u64(rank)
+    print_str(" -> ")
+    match h.bucket_at_rank(rank) {
+        None => print_str("none")
+        Some(b) => {
+            print_str("(")
+            print_opt_i64(b.lower)
+            print_str(",")
+            print_opt_i64(b.upper)
+            print_str("] x")
+            print_u64(b.count)
+        }
+    }
+    println()
+}
+
+func show_all(label: view[]u8, h: view[histogram.Histogram], ranks: view[]u64) {
+    print_str(label)
+    print_str(" total=")
+    print_u64(h.total())
+    println()
+    for r in ranks { show(h, r) }
+}
+
+// holds reports whether `b` is the half-open interval that contains `x`.
+func holds(b: histogram.Bucket, x: i64) -> bool {
+    var ok: bool = true
+    match b.lower {
+        Some(lo) => { if x <= lo { ok = false } }
+        None => { }
+    }
+    match b.upper {
+        Some(hi) => { if x > hi { ok = false } }
+        None => { }
+    }
+    return ok
+}
+
+func run_all() -> Result[(), histogram.HistogramErr] {
+    i64_max := 9223372036854775807i64
+    i64_min := -9223372036854775807i64 - 1i64
+    u64_max := wrapping_sub(0u64, 1u64)
+    bounds := [10i64, 20i64, 30i64, 40i64]
+
+    h := histogram.Histogram.new(bounds)?
+    r_empty := [0u64, 1u64, u64_max]
+    show_all("empty", h, r_empty)
+
+    // Unsorted input. Sorted: 5 10 | 35 | 41 900; buckets 1 and 2 are empty.
+    sparse_vals := [900i64, 10i64, 35i64, 5i64, 41i64]
+    h.record_slice(sparse_vals)?
+    r_sparse := [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, u64_max]
+    show_all("sparse", h, r_sparse)
+
+    // Seven copies of one value fill ranks 0..=6 of a single bucket.
+    rep := histogram.Histogram.new(bounds)?
+    _r := rep.record_count(25i64, 7u64)?
+    r_repeated := [0u64, 3u64, 6u64, 7u64]
+    show_all("repeated", rep, r_repeated)
+
+    // Every observation above the last boundary.
+    over_vals := [41i64, i64_max]
+    over := histogram.Histogram.from_slice(bounds, over_vals)?
+    r_overflow := [0u64, 1u64, 2u64]
+    show_all("overflow", over, r_overflow)
+
+    // sparse + repeated: 5 10 | 25 x7 | 35 | 41 900.
+    h.merge(rep)?
+    r_merged := [0u64, 1u64, 2u64, 8u64, 9u64, 10u64, 11u64, 12u64]
+    show_all("merged", h, r_merged)
+    r_merge_source := [6u64, 7u64]
+    show_all("merge source", rep, r_merge_source)
+
+    h.reset()
+    r_reset := [0u64, 11u64]
+    show_all("reset", h, r_reset)
+    _s := h.record(15i64)?
+    r_reused := [0u64, 1u64]
+    show_all("reused", h, r_reused)
+
+    // A total of exactly u64 max: 1 | max - 3 | 0 | 0 | 2. Rank u64 max is
+    // the one rank out of range.
+    full := histogram.Histogram.new(bounds)?
+    _a := full.record(i64_min)?
+    _b := full.record_count(20i64, u64_max - 3u64)?
+    _c := full.record_count(i64_max, 2u64)?
+    r_full := [0u64, 1u64, u64_max - 3u64, u64_max - 2u64, u64_max - 1u64, u64_max]
+    show_all("full", full, r_full)
+
+    // One bucket holding u64 max observations.
+    zero_bound := [0i64]
+    one := histogram.Histogram.new(zero_bound)?
+    _d := one.record_count(0i64, u64_max)?
+    r_one_bucket := [0u64, u64_max - 1u64, u64_max]
+    show_all("one bucket", one, r_one_bucket)
+
+    // Sorted observations as the oracle: rank r must name the bucket that
+    // contains sorted[r].
+    sorted := [i64_min, -3i64, 10i64, 10i64, 11i64, 20i64, 20i64, 20i64, 31i64, 40i64, 41i64, i64_max]
+    o := histogram.Histogram.from_slice(bounds, sorted)?
+    testing.fail_next_alloc()
+    var ok: bool = true
+    for i in 0usize..len(sorted) {
+        match o.bucket_at_rank(u64(i)) {
+            Some(b) => { if !holds(b, sorted[i]) { ok = false } }
+            None => { ok = false }
+        }
+    }
+    match o.bucket_at_rank(u64(len(sorted))) {
+        Some(b) => { ok = false }
+        None => { }
+    }
+    print_str("sorted oracle ")
+    print_bool(ok)
+    println()
+
+    // The armed failure is still pending, so no lookup above allocated.
+    print_str("allocation still armed ")
+    match o.try_clone() {
+        Ok(c) => print_bool(false)
+        Err(e) => print_bool(true)
+    }
+    println()
+    return Ok(())
+}
+
+func main() {
+    match run_all() {
+        Ok(u) => { }
+        Err(e) => trap_kind(explicit)
+    }
+}

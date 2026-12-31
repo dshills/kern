@@ -1,0 +1,52 @@
+empty total=0
+  0 -> none
+  1 -> none
+  18446744073709551615 -> none
+sparse total=5
+  0 -> (none,10] x2
+  1 -> (none,10] x2
+  2 -> (30,40] x1
+  3 -> (40,none] x2
+  4 -> (40,none] x2
+  5 -> none
+  18446744073709551615 -> none
+repeated total=7
+  0 -> (20,30] x7
+  3 -> (20,30] x7
+  6 -> (20,30] x7
+  7 -> none
+overflow total=2
+  0 -> (40,none] x2
+  1 -> (40,none] x2
+  2 -> none
+merged total=12
+  0 -> (none,10] x2
+  1 -> (none,10] x2
+  2 -> (20,30] x7
+  8 -> (20,30] x7
+  9 -> (30,40] x1
+  10 -> (40,none] x2
+  11 -> (40,none] x2
+  12 -> none
+merge source total=7
+  6 -> (20,30] x7
+  7 -> none
+reset total=0
+  0 -> none
+  11 -> none
+reused total=1
+  0 -> (10,20] x1
+  1 -> none
+full total=18446744073709551615
+  0 -> (none,10] x1
+  1 -> (10,20] x18446744073709551612
+  18446744073709551612 -> (10,20] x18446744073709551612
+  18446744073709551613 -> (40,none] x2
+  18446744073709551614 -> (40,none] x2
+  18446744073709551615 -> none
+one bucket total=18446744073709551615
+  0 -> (none,0] x18446744073709551615
+  18446744073709551614 -> (none,0] x18446744073709551615
+  18446744073709551615 -> none
+sorted oracle true
+allocation still armed true
