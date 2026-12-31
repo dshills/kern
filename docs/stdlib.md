@@ -1,10 +1,12 @@
 # Standard Library
 
 The kern standard library is embedded in the `kern` binary from [`std/`](../std/).
-Every container is written in kern over audited `unsafe` blocks
-([`docs/unsafe-audit.md`](unsafe-audit.md)), and every allocating operation has
-a fallible `try_` form that returns `Err(OutOfMemory)` where the convenience
-form traps ([`docs/reports/fallible-alloc.md`](reports/fallible-alloc.md)).
+Core containers use [audited unsafe operations](unsafe-audit.md).
+Higher-level containers such as `HashSet` reuse that storage through safe APIs.
+Many container and String operations have [fallible alternatives](reports/fallible-alloc.md)
+that return `Err(OutOfMemory)`. Check each API before relying on recovery.
+For example, `fs.walk`, `Walker.next`, `cli.flag`, and `cli.value` can trap
+on allocation failure.
 
 For the exact list of library functions that reach hosted-only runtime entries,
 see [`docs/reports/freestanding-availability.md`](reports/freestanding-availability.md).
@@ -137,7 +139,8 @@ Create a `Reader` with a delimiter byte and pass the same complete input
 to each `next` call. A field's `last` flag ends a record. Borrow its
 contents with `csv.text` and use `csv.unescape` for doubled quotes when
 `escaped` is true. Blank lines produce one empty field. Parsing errors
-carry byte offsets. The reader accepts LF and CRLF.
+carry byte offsets and end the scan. Further calls repeat the error.
+The reader accepts LF and CRLF.
 
 `Writer.new(delimiter, crlf)` writes fields into a caller-supplied buffer.
 After a successful `end_record`, use `written()` to select the output.
@@ -149,7 +152,9 @@ delimiters with `valid_delimiter` before constructing a reader or writer.
 
 `std/calendar` uses Gregorian dates for years 0001 through 9999.
 `calendar.parse` accepts exactly `YYYY-MM-DDTHH:MM:SSZ`. The inverse
-`DateTime.format()` returns a 20-byte array. `calendar.from_unix` and
+`DateTime.format()` rechecks the fields and returns `Result[[20]u8, Error]`.
+Parsing and both Unix conversions also return a `Result`.
+`calendar.from_unix` and
 `DateTime.to_unix()` convert signed seconds relative to midnight UTC on
 1970-01-01. Negative seconds represent earlier dates. The module rejects
 leap seconds, fractional seconds and timezone offsets.
@@ -176,7 +181,9 @@ can disagree on how to interpret duplicate keys.
 
 A filtered record returns `Ok(false)`. Invalid UTF-8 or insufficient
 storage fails before writing. A writer failure can leave a partial line.
-The caller handles flushing and synchronization.
+The caller handles flushing and synchronization. Calling `field` or
+`emit` without `begin` traps. Emitting requires a hosted runtime even
+when the writer uses an in-memory buffer.
 
 ## Formatting into fixed storage
 
@@ -221,7 +228,9 @@ or `adler32_init`. These checksums detect accidental corruption.
 Start `utf8.Cursor.new` at zero to walk forward with `next` or at the
 byte length to walk backward with `prev`. Pass the same input view each
 time. A scalar carries its code point and byte bounds. Malformed input
-returns a byte offset and leaves the cursor in place. `utf8.count` counts
+returns a byte offset and leaves the cursor in place. To skip a malformed
+byte after `next`, set `cur.at = e.at + 1usize`. After `prev`, use
+`cur.at = e.at`. Retrying without moving repeats the error. `utf8.count` counts
 Unicode scalars, which can differ from visible characters.
 
 ## Streaming statistics
@@ -253,14 +262,18 @@ applies the inner transform first. Use `point` for positions and
 In `std/spatial`, `box.intersect(ray, spatial.forward())` returns the
 interval of nonnegative parameters inside an axis-aligned box. Touching
 counts as a hit. Invalid inputs and misses return `None`. Supply a
-custom `Interval` to limit the search.
+custom `Interval` to limit the search. Parameters measure distance only
+when the direction vector has unit length.
 
 ## Path matching (`std/glob`)
 
 `glob.matches(pattern, path)` matches the entire slash-separated path.
 `?` consumes one byte, `*` stays inside one component, and a standalone
 `**` component consumes zero or more components. Leading dots are ordinary
-bytes. Use `glob.check` to validate a pattern independently. Both calls
+bytes. `[a-z]` matches one byte in a range. `[!a-z]` and `[^a-z]` negate it.
+A backslash quotes the following byte within a component. Braces such
+as `{a,b}` are literal, and named classes such as `[[:alpha:]]` are errors.
+Use `glob.check` to validate a pattern independently. Both calls
 report malformed patterns with a byte offset.
 
 ## Color (`std/color`)
