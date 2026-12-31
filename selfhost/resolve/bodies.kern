@@ -104,10 +104,20 @@ impl Typing {
     func loop_types(edit self, f: view[Unit], n: usize, iter: usize, errors: edit[Diagnostics]) {
         two := len(f.ast.second(n)) != 0usize
         if f.ast.kind(iter) == syntax.N_RANGE {
-            lo := self.expr(f, f.ast.child(iter, 0usize), 0usize, errors)
+            low := f.ast.child(iter, 0usize)
+            lo := self.expr(f, low, 0usize, errors)
             if lo != 0usize && !integer(lo) {
-                f.error(f.ast.child(iter, 0usize), "TYPE_MISMATCH", "range requires integer bounds", errors)
-                return
+                // A projection such as v.get(i) has access type. The loop
+                // copies its integer. As in the reference compiler, only
+                // usize can come from a projection in the low bound.
+                bound := self.value(lo)
+                if bound != USIZE {
+                    if integer(bound) { self.require_type(f, low, USIZE, bound, errors) } else {
+                        f.error(low, "TYPE_MISMATCH", "range requires integer bounds", errors)
+                    }
+                    return
+                }
+                lo = USIZE
             }
             hi := self.expect_expr(f, f.ast.child(iter, 1usize), lo, errors)
             self.define(n, lo)
