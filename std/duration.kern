@@ -1,0 +1,105 @@
+// std/duration: the text form of std/time's Duration, as 1h30m or 500ms.
+// Imported with `import "std/duration"`. Nothing here allocates or reads a
+// clock.
+//
+//     match duration.parse("1h30m") {
+//         Ok(d) => time.sleep(d)
+//         Err(e) => reject(e)
+//     }
+//     duration.write(w, buf, time.millis(1500u64))?  // 1s500ms
+//
+// The text is one or more terms, each a decimal number and its unit: h, m
+// (minutes), s, ms, us or ns. Units go from larger to smaller and none
+// repeats, so 1h30m is read but 30m1h and 1m1m are not. Numbers are whole
+// and may exceed the next unit: 90m and 1h90m are read. Signs, fractions,
+// spaces, capitals and a number without a unit, even 0, are refused.
+module duration
+
+import "std/fmt"
+import "std/str"
+import "std/time"
+
+// Error is why a text was refused, from the first term at fault. A term
+// that is not a number and a unit in order is Syntax, however large.
+union Error {
+    Syntax  // the text is not in the form above
+    Overflow  // the duration does not fit in u64 nanoseconds
+}
+
+// max_text is the length of the longest text write produces.
+const max_text: usize = 29usize
+
+// The units by rank, from the hour, 0, to the nanosecond, 5: their names,
+// two bytes each, and their nanoseconds.
+const units: usize = 6usize
+const names: view[]u8 = "h m s msusns"
+const scales: [6]u64 = [3600000000000u64, 60000000000u64, 1000000000u64, 1000000u64, 1000u64, 1u64]
+
+// suffix is the name at rank, below units, in table, which is names: a
+// returned view must come from an argument.
+func suffix(table: view[]u8, rank: usize) -> view[]u8 {
+    at := rank * 2usize
+    if rank < 3usize { return table[at:at + 1usize] }
+    return table[at:at + 2usize]
+}
+
+func is_digit(b: u8) -> bool { return b >= 48u8 && b <= 57u8 }
+
+// parse reads the whole of s as a duration. Leading zeros and zero terms
+// are allowed, so several texts can mean the same duration.
+func parse(s: view[]u8) -> Result[time.Duration, Error] {
+    if len(s) == 0usize { return Err(Error.Syntax) }
+    total := 0u64
+    rank := 0usize  // the largest unit the next term may have
+    at := 0usize
+    while at < len(s) {
+        number := at
+        while at < len(s) && is_digit(s[at]) { at = at + 1usize }
+        unit := at
+        while at < len(s) && !is_digit(s[at]) { at = at + 1usize }
+        // The name runs to the next digit, so m is never read out of ms.
+        while rank < units && !str.equal(s[unit:at], suffix(names, rank)) { rank = rank + 1usize }
+        if unit == number || rank == units { return Err(Error.Syntax) }
+        match add_term(total, s[number:unit], scales[rank]) {
+            Some(sum) => total = sum
+            None => return Err(Error.Overflow)
+        }
+        rank = rank + 1usize
+    }
+    return Ok(time.nanos(total))
+}
+
+// add_term is total + digits * by, or None past u64. digits holds one digit
+// or more and nothing else, so parse_u64 too fails only for overflow.
+func add_term(total: u64, digits: view[]u8, by: u64) -> Option[u64] {
+    match str.parse_u64(digits) {
+        Some(n) => {
+            match checked_mul(n, by) {
+                Some(ns) => return checked_add(total, ns)
+                None => return None
+            }
+        }
+        None => return None
+    }
+}
+
+// write appends the exact text of d, which parse reads back: normalized
+// terms, with no zero term, minutes and seconds below 60 and ms, us and ns
+// below 1000. Zero is 0s. A text that does not fit is Full, and then
+// neither the buffer nor the writer has changed.
+func write(w: edit[fmt.Writer], buf: edit[]u8, d: time.Duration) -> Result[(), fmt.Full] {
+    if d.ns == 0u64 { return w.text(buf, "0s") }
+    // The terms are joined here first, so that buf gets all or none.
+    var text: [29]u8 = zero()
+    joined := fmt.Writer.new()
+    rest := d.ns
+    for rank in 0usize..units {
+        n := rest / scales[rank]
+        rest = rest % scales[rank]
+        if n > 0u64 {
+            joined.uint(text, n, fmt.none())?
+            joined.text(text, suffix(names, rank))?
+        }
+    }
+    return w.text(buf, text[0usize:joined.written()])
+}

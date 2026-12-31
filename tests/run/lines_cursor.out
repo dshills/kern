@@ -1,0 +1,19 @@
+empty: end 0
+unterminated: 0..2+0 end 2
+lf: 0..2+1 end 3
+crlf: 0..2+2 end 4
+only lf: 0..0+1 end 1
+only crlf: 0..0+2 end 2
+only cr: 0..1+0 end 1
+mixed: 0..1+2 3..3+1 4..6+1 7..7+2 9..10+0 end 10
+bare cr: 0..3+1 end 4
+cr last: 0..1+1 2..3+0 end 3
+cr crlf: 0..2+2 end 4
+lf cr: 0..1+1 2..4+1 end 5
+restored: [one]+2 [two]+1 [three]+0 none [two]+1
+inside a line: [ne]+2
+inside a CRLF: []+1 [two]+1
+short inputs: 21845 inputs, 52792 lines, 0 wrong
+short inputs as LineBuf: 341 inputs, 568 lines, 0 wrong
+long lines: 221 inputs, 2769 lines, 0 wrong
+long lines as LineBuf: 1 inputs, 42 lines, 0 wrong

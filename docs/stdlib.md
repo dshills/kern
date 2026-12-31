@@ -261,6 +261,22 @@ Means and population variances require at least one observation. Sample
 variance requires two. Undefined results return `None`. Floating-point
 rounding can depend on merge order, and extreme values may overflow.
 
+## Lines in memory (`std/lines`)
+
+Create a `lines.Cursor.new()` and call `cur.next(input)` on the same byte
+view until it returns `None`. Each `Some(line)` gives the contents at
+`input[line.lo:line.hi]` and a terminator width of 2 for CRLF, 1 for LF,
+or 0 for a final unterminated line. Lone CR bytes stay in the contents.
+A trailing newline adds no extra line. Use `io.LineBuf` for streaming input.
+
+## Duration text (`std/duration`)
+
+`duration.parse` reads whole counts in descending units (`h`, `m`, `s`,
+`ms`, `us`, `ns`) and distinguishes invalid syntax from nanosecond overflow.
+For example, `90m` and `1h30m` give the same `time.Duration`.
+`duration.write` normalizes both to `1h30m` and writes zero as `0s`.
+A buffer with `duration.max_text` bytes free fits any duration.
+
 ## Byte sizes (`std/units`)
 
 `units.parse` accepts a whole number and a case-sensitive symbol, with an
@@ -380,6 +396,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/scene` | WebAssembly and native | [Scene writer](../std/scene.kern) for meshes, instances, materials, lights, cameras and model placements. The [browser starter](../examples/web-graphics/README.md) supplies storage and a Three.js renderer. |
 | `std/str` | Hosted & freestanding | Owned `String` with 23-byte small-string optimization (zero heap allocations up to 23 bytes), decimal, signed, hexadecimal, padded and round-trip floating-point formatting, and fallible `try_` appends. Byte-view helpers cover search, prefix and suffix tests, trimming, `split_once`, and `parse_u64`, `parse_i64` and `parse_f64`. `try_join` and `try_replace` build new strings. UTF-8 decoding, validation, counting and encoding. |
 | `std/set` | Hosted & freestanding | `HashSet[K]` owns `map.Hashable` keys. `insert` reports a new key, `contains` and `remove` borrow named keys, and `for k in s` visits read-only views in unspecified order. `try_new` and `try_insert` report allocation failure. `try_insert` consumes its key even on `Err`, which leaves the set unchanged. The key may already be present, because the table can grow before the lookup, so `Err` does not mean the key was absent. |
+| `std/lines` | Hosted & freestanding | Zero-copy line offsets and terminator widths for complete byte views. |
 | `std/map` | Hosted & freestanding | Hash map over `Hashable` keys (`Map` and `MapIn` over a caller's allocator), borrowed-key lookup and removal (`find`, `remove_ref`), slot access (`value_at`, `value_at_mut`, `remove_at`), `String`-key lookup and removal by `view[]u8` (`find_text`, `find_text_in`, `remove_text`, `remove_text_in`), closure visits (`each`/`each_mut`), `for k, v in m` cursor iteration in unspecified order, and `reserve`/`try_reserve` |
 | `std/json` | Hosted & freestanding | JSON values, a parser that keeps numbers' text and rejects invalid UTF-8, numbers read and written as integers or floats, and a writer |
 | `std/regex` | Hosted & freestanding | Regular expressions over bytes in POSIX extended syntax, written in kern with no `unsafe` ([`docs/regex.md`](regex.md), [`specs/std-regex/SPEC.md`](../specs/std-regex/SPEC.md)) |
@@ -395,6 +412,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/collections` | Hosted & freestanding | `Heap[T: Copy]`, a priority queue ordered by a comparator, with a fallible `try_push` |
 | `std/color` | Hosted & freestanding | `Rgba8` packing, hexadecimal parsing and formatting, and straight-alpha compositing |
 | `std/csv` | Hosted & freestanding | `Reader` and `Writer` for delimiter-separated records over caller buffers, without allocation |
+| `std/duration` | Hosted & freestanding | Checked parsing and normalized formatting of `time.Duration` without a clock. |
 | `std/deque` | Hosted & freestanding | `Deque[T]`, a growable double-ended queue that accepts move-only elements, with fallible pushes |
 | `std/fmt` | Hosted & freestanding | `Writer` for padded text, integers and hexadecimal in a caller buffer, without allocation |
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |

@@ -1,0 +1,182 @@
+//! phase: 6
+//! expect: output duration_text
+// std/duration: every unit, sums of units, and the refusals: order, repeats,
+// missing numbers and units, signs, fractions, spaces and capitals. Overflow
+// is met in a number, in its scaling and in the sum, each beside the largest
+// value that fits. Writing gives normalized exact text, up to max_text
+// bytes, or Full with nothing changed; a sweep reads back what it writes.
+module t
+import "std/duration"
+import "std/fmt"
+import "std/str"
+import "std/time"
+
+func show(d: time.Duration) {
+    var buf: [29]u8 = zero()
+    w := fmt.Writer.new()
+    match duration.write(w, buf, d) {
+        Ok(done) => print_str(buf[0usize:w.written()])
+        Err(e) => print_str("FULL")
+    }
+}
+
+func read(s: view[]u8) {
+    print_str("[")
+    print_str(s)
+    print_str("] ")
+    match duration.parse(s) {
+        Ok(d) => {
+            print_u64(d.as_nanos())
+            print_str(" ")
+            show(d)
+        }
+        Err(e) => {
+            match e {
+                Syntax => print_str("syntax")
+                Overflow => print_str("overflow")
+            }
+        }
+    }
+    println()
+}
+
+// trips reports whether ns survives being written and read back.
+func trips(ns: u64) -> bool {
+    var buf: [29]u8 = zero()
+    w := fmt.Writer.new()
+    match duration.write(w, buf, time.nanos(ns)) {
+        Ok(done) => { }
+        Err(e) => return false
+    }
+    match duration.parse(buf[0usize:w.written()]) {
+        Ok(d) => return d.as_nanos() == ns
+        Err(e) => return false
+    }
+}
+
+// fit writes 1h30m after `t=` in the first size bytes of a dotted buffer.
+func fit(size: usize) {
+    var buf: [8]u8 = zero()
+    for i in 0usize..8usize { buf[i] = 46u8 }
+    w := fmt.Writer.new()
+    match w.text(buf[0usize:size], "t=") {
+        Ok(done) => { }
+        Err(e) => print_str("no prefix ")
+    }
+    match duration.write(w, buf[0usize:size], time.seconds(5400u64)) {
+        Ok(done) => print_str("ok ")
+        Err(e) => {
+            print_str("full need ")
+            print_u64(u64(e.need))
+            print_str(" ")
+        }
+    }
+    print_u64(u64(w.written()))
+    print_str(" ")
+    print_str(buf)
+    println()
+}
+
+func main() {
+    print_str("-- read\n")
+    read("1h30m")
+    read("500ms")
+    read("3us")
+    read("9ns")
+    read("1h")
+    read("1m")
+    read("1s")
+    read("1h2m3s4ms5us6ns")
+    read("1m1ms")
+    read("1h1ns")
+    read("90m")
+    read("1h90m")
+    read("1500ms")
+    read("0s")
+    read("0h0ns")
+    read("007s")
+
+    print_str("-- syntax\n")
+    read("")
+    read("0")
+    read("5")
+    read("1h30")
+    read("h")
+    read("hm")
+    read("1hm")
+    read("30m1h")
+    read("1ms1m")
+    read("1m1m")
+    read("1ns1ns")
+    read("1ns1h")
+    read("-1s")
+    read("+1s")
+    read("1.5s")
+    read("1 s")
+    read(" 1s")
+    read("1s ")
+    read("1h 30m")
+    read("1H")
+    read("1d")
+    read("1sec")
+    read("1n")
+    read("1µs")
+    read("1s\t")
+
+    print_str("-- limits\n")
+    read("18446744073709551615ns")
+    read("18446744073709551616ns")
+    read("00000000000000000000000001ns")
+    read("99999999999999999999999ns")
+    read("18446744073709551us615ns")
+    read("18446744073709551us616ns")
+    read("18446744073709552us")
+    read("5124095h34m33s709ms551us615ns")
+    read("5124095h34m33s709ms551us616ns")
+    read("5124096h")
+    read("18446744073709551615h")
+    // the first term at fault decides, and its form before its size
+    read("18446744073709551616x")
+    read("5124096h1x")
+    read("1x5124096h")
+
+    print_str("-- fit\n")
+    fit(8usize)
+    fit(7usize)
+    fit(6usize)
+    fit(2usize)
+
+    print_str("-- round trip\n")
+    bad := 0u64
+    longest := 0usize
+    p := 1u64
+    for i in 0usize..64usize {
+        if !trips(p) || !trips(p - 1u64) || !trips(18446744073709551615u64 - (p - 1u64)) { bad = bad + 1u64 }
+        if i < 63usize { p = p * 2u64 }
+    }
+    // a step that visits every unit with varied digits
+    ns := 1u64
+    for i in 0usize..400usize {
+        if !trips(ns) { bad = bad + 1u64 }
+        ns = wrapping_add(wrapping_mul(ns, 6364136223846793005u64), 1442695040888963407u64)
+    }
+    print_str("bad ")
+    print_u64(bad)
+    println()
+
+    // every unit at its widest: the longest text there is
+    var buf: [29]u8 = zero()
+    w := fmt.Writer.new()
+    match duration.parse("1000000h59m59s999ms999us999ns") {
+        Ok(d) => {
+            match duration.write(w, buf, d) {
+                Ok(done) => longest = w.written()
+                Err(e) => { }
+            }
+        }
+        Err(e) => { }
+    }
+    print_str("longest is max_text ")
+    print_bool(longest == duration.max_text)
+    println()
+}

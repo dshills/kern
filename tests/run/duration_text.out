@@ -1,0 +1,66 @@
+-- read
+[1h30m] 5400000000000 1h30m
+[500ms] 500000000 500ms
+[3us] 3000 3us
+[9ns] 9 9ns
+[1h] 3600000000000 1h
+[1m] 60000000000 1m
+[1s] 1000000000 1s
+[1h2m3s4ms5us6ns] 3723004005006 1h2m3s4ms5us6ns
+[1m1ms] 60001000000 1m1ms
+[1h1ns] 3600000000001 1h1ns
+[90m] 5400000000000 1h30m
+[1h90m] 9000000000000 2h30m
+[1500ms] 1500000000 1s500ms
+[0s] 0 0s
+[0h0ns] 0 0s
+[007s] 7000000000 7s
+-- syntax
+[] syntax
+[0] syntax
+[5] syntax
+[1h30] syntax
+[h] syntax
+[hm] syntax
+[1hm] syntax
+[30m1h] syntax
+[1ms1m] syntax
+[1m1m] syntax
+[1ns1ns] syntax
+[1ns1h] syntax
+[-1s] syntax
+[+1s] syntax
+[1.5s] syntax
+[1 s] syntax
+[ 1s] syntax
+[1s ] syntax
+[1h 30m] syntax
+[1H] syntax
+[1d] syntax
+[1sec] syntax
+[1n] syntax
+[1µs] syntax
+[1s	] syntax
+-- limits
+[18446744073709551615ns] 18446744073709551615 5124095h34m33s709ms551us615ns
+[18446744073709551616ns] overflow
+[00000000000000000000000001ns] 1 1ns
+[99999999999999999999999ns] overflow
+[18446744073709551us615ns] 18446744073709551615 5124095h34m33s709ms551us615ns
+[18446744073709551us616ns] overflow
+[18446744073709552us] overflow
+[5124095h34m33s709ms551us615ns] 18446744073709551615 5124095h34m33s709ms551us615ns
+[5124095h34m33s709ms551us616ns] overflow
+[5124096h] overflow
+[18446744073709551615h] overflow
+[18446744073709551616x] syntax
+[5124096h1x] overflow
+[1x5124096h] syntax
+-- fit
+ok 7 t=1h30m.
+ok 7 t=1h30m.
+full need 5 2 t=......
+full need 5 2 t=......
+-- round trip
+bad 0
+longest is max_text true

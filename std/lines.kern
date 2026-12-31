@@ -1,0 +1,69 @@
+// std/lines: a cursor over the lines of a complete input, in place.
+// Imported with `import "std/lines"`. It gives each line as offsets into
+// the input and nothing here allocates or copies:
+//
+//     cur := lines.Cursor.new()
+//     while true {
+//         match cur.next(input) {
+//             Some(l) => use(input[l.lo:l.hi])
+//             None => break // the end of input
+//         }
+//     }
+//
+// A cursor is only a position: a view cannot be stored in a struct, so
+// every call takes the input. Pass it the same one each time.
+//
+// A line ends at LF, at CRLF or at the end of the input, and one input may
+// mix them:
+//
+//   - A CR is part of a terminator only right before an LF. Any other one,
+//     also as the last byte of the input, is part of its line.
+//   - An empty line is a line. A terminator at the end of the input starts
+//     no further one, so "a\n" and "a" are both one line; empty input has
+//     none.
+//   - The lines and their terminators are the whole input, in order: each
+//     line starts where the terminator before it ends.
+//
+// These are the lines of std/io's LineBuf and BufReader.read_line. Use
+// those for input that arrives in pieces: here the end of the view is taken
+// for the end of the last line.
+module lines
+
+import "std/str"
+
+// Line is the bytes lo..hi of the input and the width of the terminator at
+// hi: 2 for CRLF, 1 for LF, and 0 for a last line that has none.
+struct Line { lo: usize; hi: usize; terminator: usize }
+
+// Cursor is a position in an input. at may be read, to save a position, and
+// set, to return to one; after next it is where the following line starts.
+// Set inside a line, the next line is the rest of that one.
+struct Cursor { at: usize }
+
+impl Cursor {
+    // new is a cursor at the start of an input.
+    func new() -> Cursor { return Cursor { at: 0usize } }
+
+    // next gives the line that starts at the cursor and moves past it and
+    // its terminator, or gives None at the end of input, however often it
+    // is called there. It traps if the cursor is beyond the end.
+    func next(edit self, input: view[]u8) -> Option[Line] {
+        lo := self.at
+        expect(lo <= len(input))
+        if lo == len(input) { return None }
+        match str.find_byte(input[lo:len(input)], 10u8) {
+            Some(n) => {
+                lf := lo + n
+                self.at = lf + 1usize
+                if n > 0usize && input[lf - 1usize] == 13u8 {
+                    return Some(Line { lo: lo, hi: lf - 1usize, terminator: 2usize })
+                }
+                return Some(Line { lo: lo, hi: lf, terminator: 1usize })
+            }
+            None => {
+                self.at = len(input)
+                return Some(Line { lo: lo, hi: len(input), terminator: 0usize })
+            }
+        }
+    }
+}

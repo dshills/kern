@@ -1,0 +1,231 @@
+//! phase: 6
+//! expect: output lines_cursor
+// std/lines: Cursor.next on inputs whose lines are written out by hand;
+// then every input of up to 7 bytes over CR, LF, an ordinary byte and NUL,
+// and lines of 0 to 41 bytes that put the terminator at every place of a
+// machine word, checked against a scan that works one byte at a time; the
+// same inputs through io.LineBuf, whose lines these must be; and a cursor
+// saved, restored and set inside a line and inside a CRLF.
+module t
+import "std/io"
+import "std/lines"
+
+func num(n: usize) { print_u64(u64(n)) }
+
+// show prints each line as lo..hi+terminator, then the cursor at the end.
+func show(label: view[]u8, input: view[]u8) {
+    print_str(label)
+    print_str(":")
+    cur := lines.Cursor.new()
+    while true {
+        match cur.next(input) {
+            Some(l) => {
+                print_str(" ")
+                num(l.lo)
+                print_str("..")
+                num(l.hi)
+                print_str("+")
+                num(l.terminator)
+            }
+            None => break
+        }
+    }
+    print_str(" end ")
+    num(cur.at)
+    println()
+}
+
+func same(a: lines.Line, b: lines.Line) -> bool {
+    return a.lo == b.lo && a.hi == b.hi && a.terminator == b.terminator
+}
+
+// slow is the line that starts at lo, which is before the end of input.
+func slow(input: view[]u8, lo: usize) -> lines.Line {
+    for i in lo..len(input) {
+        if input[i] == 10u8 { return lines.Line { lo: lo, hi: i, terminator: 1usize } }
+        if input[i] == 13u8 && i + 1usize < len(input) && input[i + 1usize] == 10u8 {
+            return lines.Line { lo: lo, hi: i, terminator: 2usize }
+        }
+    }
+    return lines.Line { lo: lo, hi: len(input), terminator: 0usize }
+}
+
+struct Tally { inputs: u64; lines: u64; bad: u64 }
+
+func note(t: edit[Tally], ok: bool) {
+    if !ok { t.bad = t.bad + 1u64 }
+}
+
+// walk checks every line of input from the offset from on, that the end is
+// reached exactly there, and that it stays reached.
+func walk(input: view[]u8, from: usize, t: edit[Tally]) {
+    cur := lines.Cursor { at: from }
+    at := from
+    while at < len(input) {
+        want := slow(input, at)
+        match cur.next(input) {
+            Some(l) => note(t, same(l, want))
+            None => note(t, false)
+        }
+        at = want.hi + want.terminator
+        note(t, cur.at == at)
+        t.lines = t.lines + 1u64
+    }
+    for again in 0usize..2usize {
+        match cur.next(input) {
+            Some(l) => note(t, false)
+            None => note(t, cur.at == len(input))
+        }
+    }
+    t.inputs = t.inputs + 1u64
+}
+
+func equal_bytes(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// streamed checks that a LineBuf fed input gives the same bytes line by
+// line, the unterminated last one by take_rest.
+func streamed(input: view[]u8, t: edit[Tally]) {
+    held := io.LineBuf.new()
+    held.feed(input)
+    line := Vec[u8].new()
+    cur := lines.Cursor.new()
+    while true {
+        line.clear()
+        whole := held.next_line(line)
+        any := whole
+        if !whole { any = held.take_rest(line) }
+        match cur.next(input) {
+            Some(l) => {
+                note(t, any && whole == (l.terminator > 0usize))
+                note(t, equal_bytes(line.as_view(), input[l.lo:l.hi]))
+                t.lines = t.lines + 1u64
+            }
+            None => {
+                note(t, !any)
+                break
+            }
+        }
+    }
+    t.inputs = t.inputs + 1u64
+}
+
+func report(label: view[]u8, t: Tally) {
+    print_str(label)
+    print_str(": ")
+    print_u64(t.inputs)
+    print_str(" inputs, ")
+    print_u64(t.lines)
+    print_str(" lines, ")
+    print_u64(t.bad)
+    print_str(" wrong")
+    println()
+}
+
+// short_inputs walks every input of up to size bytes over the alphabet from
+// its start, and those of up to 4 bytes through a LineBuf.
+func short_inputs(size: usize) {
+    alphabet := [13u8, 10u8, 97u8, 0u8]
+    walked := Tally { inputs: 0u64, lines: 0u64, bad: 0u64 }
+    fed := Tally { inputs: 0u64, lines: 0u64, bad: 0u64 }
+    var buf: [8]u8 = zero()
+    total := 1usize
+    for n in 0usize..size + 1usize {
+        for code in 0usize..total {
+            rest := code
+            for i in 0usize..n {
+                buf[i] = alphabet[rest % 4usize]
+                rest = rest / 4usize
+            }
+            walk(buf[0usize:n], 0usize, walked)
+            if n <= 4usize { streamed(buf[0usize:n], fed) }
+        }
+        total = total * 4usize
+    }
+    report("short inputs", walked)
+    report("short inputs as LineBuf", fed)
+}
+
+// long_lines walks one text from many offsets. Its bytes are one bit from
+// an LF, 128 from it, and the like, so that a word-wide search that took
+// one for an LF would show.
+func long_lines() {
+    near := [11u8, 138u8, 13u8, 0u8, 255u8, 8u8, 26u8, 141u8]
+    text := Vec[u8].new()
+    for n in 0usize..42usize {
+        for i in 0usize..n { text.push(near[(i * 5usize + n) % 8usize]) }
+        if n % 3usize == 0usize { text.push(13u8) }
+        if n < 41usize { text.push(10u8) }
+    }
+    walked := Tally { inputs: 0u64, lines: 0u64, bad: 0u64 }
+    fed := Tally { inputs: 0u64, lines: 0u64, bad: 0u64 }
+    with input := text.as_view() {
+        // every fifth offset, and each of the last 50, near the end
+        from := 0usize
+        while from <= len(input) {
+            walk(input, from, walked)
+            if from + 50usize < len(input) { from = from + 5usize } else { from = from + 1usize }
+        }
+        streamed(input, fed)
+    }
+    report("long lines", walked)
+    report("long lines as LineBuf", fed)
+}
+
+func step(cur: edit[lines.Cursor], input: view[]u8) {
+    match cur.next(input) {
+        Some(l) => {
+            print_str(" [")
+            print_str(input[l.lo:l.hi])
+            print_str("]+")
+            num(l.terminator)
+        }
+        None => print_str(" none")
+    }
+}
+
+func positions(input: view[]u8) {
+    cur := lines.Cursor.new()
+    print_str("restored:")
+    step(cur, input)
+    saved := cur
+    step(cur, input)
+    step(cur, input)
+    step(cur, input)
+    cur = saved
+    step(cur, input)
+    println()
+    print_str("inside a line:")
+    cur.at = 1usize
+    step(cur, input)
+    println()
+    // The CR is before the cursor, so what is left is an empty line.
+    print_str("inside a CRLF:")
+    cur.at = 4usize
+    step(cur, input)
+    step(cur, input)
+    println()
+}
+
+func main() {
+    show("empty", "")
+    show("unterminated", "ab")
+    show("lf", "ab\n")
+    show("crlf", "ab\r\n")
+    show("only lf", "\n")
+    show("only crlf", "\r\n")
+    show("only cr", "\r")
+    show("mixed", "a\r\n\nbc\n\r\nd")
+    show("bare cr", "a\rb\n")
+    show("cr last", "a\n\r")
+    show("cr crlf", "a\r\r\n")
+    show("lf cr", "a\n\rb\n")
+    positions("one\r\ntwo\nthree")
+    short_inputs(7usize)
+    long_lines()
+}
