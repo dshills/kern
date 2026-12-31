@@ -29,8 +29,12 @@ impl Typing {
         self.function_body(f, f.ast.child(n, 5usize), ret, f.ast.child_count(f.ast.child(n, 3usize)) != 0usize, errors)
         self.return_type = UNIT
         if self.has_unsafe && f.ast.child(n, 0usize) == 0usize {
-            f.error(n, "UNSAFE_MISSING_CONTRACT", "a function containing unsafe requires a contract", errors)
-            errors.suggest(f.ast.start(n), f.ast.start(n), "contract { requires \"TODO: state what the unsafe code relies on\" }\n")
+            if f.ast.child(n, 6usize) != 0usize {
+                f.error(n, "UNSAFE_MISSING_CONTRACT", "extern functions cannot carry a contract block. Move the unsafe code to a helper function with a contract", errors)
+            } else {
+                f.error(n, "UNSAFE_MISSING_CONTRACT", "a function containing unsafe requires a contract", errors)
+                errors.suggest(f.ast.start(n), f.ast.start(n), "contract { requires \"TODO: state what the unsafe code relies on\" }\n")
+            }
         }
         if self.shape(ret).tag == TUPLE && !self.has_unsafe {
             f.error(n, "ACC_MULTI_ACCESS_SAFE", "returning multiple accesses requires unsafe", errors)

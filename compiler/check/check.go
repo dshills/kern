@@ -361,8 +361,12 @@ func (c *checker) checkFunc(file string, fd *resolve.FuncDecl, body *ast.Block, 
 	}
 	f.popScope()
 	if f.hasUnsafe && fd.Contract == nil {
-		f.errorf("UNSAFE_MISSING_CONTRACT", fd.Pos, "function %s contains unsafe but has no contract block", fd.Name)
-		f.fix(diag.InsertAt(f.file, fd.Pos.Start, "contract { requires \"TODO: state what the unsafe code relies on\" }\n"))
+		if fd.Extern != "" {
+			f.errorf("UNSAFE_MISSING_CONTRACT", fd.Pos, "extern functions cannot carry a contract block. Move the unsafe code to a helper function with a contract")
+		} else {
+			f.errorf("UNSAFE_MISSING_CONTRACT", fd.Pos, "function %s contains unsafe but has no contract block", fd.Name)
+			f.fix(diag.InsertAt(f.file, fd.Pos.Start, "contract { requires \"TODO: state what the unsafe code relies on\" }\n"))
+		}
 	}
 	if len(fd.Ret) > 1 && !f.hasUnsafe && !fd.Intrinsic {
 		f.errorf("ACC_MULTI_ACCESS_SAFE", fd.Pos, "function %s returns several accesses but is not implemented inside unsafe", fd.Name)

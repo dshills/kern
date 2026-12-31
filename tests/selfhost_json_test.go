@@ -546,6 +546,35 @@ func TestSelfhostJSONCorpus(t *testing.T) {
 	}
 }
 
+func TestSelfhostExternContractDiagnostic(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	const file = "lib.kern"
+	const decl = `extern "C" func f(p: RawPtr[u32]) -> u32 { unsafe { return ptr_load(p) } }`
+	src := "module lib\n" + decl + "\n"
+	write(file, src)
+	pr := project.Load(dir, []string{file})
+	if len(pr.Diags) != 0 {
+		t.Fatal(pr.Diags)
+	}
+	check := func(ds []diag.Diagnostic) {
+		t.Helper()
+		if len(ds) != 1 || ds[0].Code != "UNSAFE_MISSING_CONTRACT" || ds[0].Fix != nil ||
+			src[ds[0].Span.Start:ds[0].Span.End] != decl || !strings.Contains(ds[0].Message, "helper") {
+			t.Fatalf("expected guidance without an invalid extern edit, got %+v", ds)
+		}
+	}
+	check(checkFiles(pr.Files))
+	for _, target := range []string{"wasm32", "wasm64"} {
+		check(run(2, &diag.CheckResult{}, "check", "--target="+target, file))
+	}
+	write(file, `module lib
+contract { requires "p points to an initialized u32" }
+func load(p: RawPtr[u32]) -> u32 { unsafe { return ptr_load(p) } }
+extern "C" func f(p: RawPtr[u32]) -> u32 { return load(p) }
+`)
+	run(0, &diag.CheckResult{}, "check", "--target=wasm32", file)
+}
+
 // Round-trip the self-hosted edits through the shipping editor and both
 // checkers. The file name and comment exercise JSON escaping and byte offsets.
 func TestSelfhostQuickFixes(t *testing.T) {
