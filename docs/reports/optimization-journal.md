@@ -483,3 +483,31 @@ tests). Linux additionally passed 31 map, cursor and string fixtures
 with 116 executions. Mac bootstrap passed with the refreshed seed pin.
 The new regression covers wrapped clusters, tombstones, small tables,
 sparse cursors and the full-table text miss.
+
+## 2026-12-31 · Rebuilding the compilers
+
+[compiler_rebuild.py](../../bench/dev/compiler_rebuild.py) compared
+clean compiler builds with warm standard dependencies at 8fe5bde, using
+the 202c09f self-hosted driver. The Go seed and self-hosted compiler
+are different programs. The second measurement uses matching generated
+programs from realworld.py at scale 1. Each row gives medians of five
+alternating pairs after one warmup, in milliseconds.
+
+| Workload | M4 Go | M4 Kern | Linux Go | Linux Kern |
+| --- | ---: | ---: | ---: | ---: |
+| Compiler rebuild | 1654.72 | 1981.39 | 1310.72 | 2916.07 |
+| Matched debug | 280.89 | 206.55 | 210.32 | 145.23 |
+| Matched release | 495.55 | 510.21 | 408.06 | 359.77 |
+
+Compiler rebuild ratios were 1.20 on M4 and 2.22 on Linux. Linux needs
+roughly 295 ms less to reach twice the seed time at this baseline.
+The matched application misses the absolute 100/250 ms thresholds on
+both hosts. The krg result does not generalize to every program.
+
+A second aggregate lowering experiment (e02fd00) independently traced
+the old by-value kzip compilation delay to LLVM instruction selection.
+We kept the implementation from 202c09f. The historical be95950 source
+trapped in both debug and release on an external gzip stream. Applying
+only the existing final-match slack fix, retaining the large return by
+value, passed check_zip.py in both modes. No historical application
+source or second lowering was added to main.

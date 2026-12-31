@@ -73,3 +73,20 @@ Use `--csv PATH` for one flat row per measured sample across all selected worklo
 - **Go/Kern matching**: `go-kern` isolates `GOCACHE`, `GOPATH`, `GOMODCACHE`, and `GOENV` inside scratch with `GOTOOLCHAIN=local` (zero network access). Go stdlib (`fmt`, `os`) and Kern C runtime (`std/io`) are pre-warmed once before paired alternating builds. It measures single-package cold builds; multi-module incremental Go vs Kern builds are out of scope.
 - **Single-host timing noise**: Wall-clock timings use `time.perf_counter_ns()` and are sensitive to thermal state, background load, and Clang version/SDK differences across hosts. Prefer `--rounds 5` (or higher) on quiet machines for published comparisons.
 - **Python 3.9 & OS scope**: Tested with standard-library Python 3.9+ constructs on macOS; Linux and M1 runs should be verified on their target hosts.
+
+## Clean compiler rebuild comparison
+
+Run `python3 -B bench/dev/compiler_rebuild.py --compiler dist/bootstrap/kern-self`
+from the repository root. This separate benchmark pairs the Go bootstrap
+compiler in `cmd/kern` with a self-build of `selfhost/main.kern`. The
+implementations differ in scope and code size. For a matched application
+use `realworld.py --workloads go-kern`.
+
+The benchmark precompiles the Go standard dependencies into an isolated
+cache. Each Go build gets an independent copy of that cache and uses
+the seed flags from `scripts/bootstrap.sh`. Kern shares a private runtime
+cache and builds release code without application object caching. After
+one warmup pair, build order alternates for five pairs by default.
+Cache preparation, digest checks, version checks and compiling a small
+probe with each new compiler are outside the timed interval. Unstable
+binary digests within either series fail the run.
