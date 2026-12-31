@@ -147,10 +147,50 @@ func probe_dev_link(cc: own process.Command, input: own str.String, output: own 
     return args
 }
 
-func direct_link(args: view[Vec[str.String]], placeholder: view[]u8, binary: view[]u8, paths: view[Vec[str.String]]) -> bool {
+// Homebrew's libLTO loads another LLVM even for an all-native link.
+// Match only the standard Darwin debug job, with one marker and no
+// caller-supplied libraries or plugin options. Deviations keep the flag.
+func brew_native_job(args: view[Vec[str.String]], marker: view[]u8) -> bool {
+    if args.len() != 23usize || !apple_linker(args.get(0usize).as_view()) { return false }
+    with lib := args.get(3usize).as_view() {
+        if !str.starts_with(lib, "/opt/homebrew/Cellar/llvm/") || !str.ends_with(lib, "/lib/libLTO.dylib") { return false }
+    }
+    return args.get(1usize).equals("-demangle") && args.get(2usize).equals("-lto_library") &&
+        args.get(4usize).equals("-no_deduplicate") && args.get(5usize).equals("-dynamic") &&
+        args.get(6usize).equals("-arch") && args.get(7usize).equals("arm64") &&
+        args.get(8usize).equals("-platform_version") && args.get(9usize).equals("macos") &&
+        args.get(12usize).equals("-syslibroot") && args.get(14usize).equals("-mllvm") &&
+        args.get(15usize).equals("-enable-linkonceodr-outlining") && args.get(16usize).equals("-o") &&
+        args.get(18usize).equals(marker) && args.get(19usize).equals("-lpthread") &&
+        args.get(20usize).equals("-lm") && args.get(21usize).equals("-lSystem") &&
+        str.starts_with(args.get(22usize).as_view(), "/opt/homebrew/Cellar/llvm/") &&
+        str.ends_with(args.get(22usize).as_view(), "/lib/darwin/libclang_rt.osx.a")
+}
+
+// A raw bitcode file can also have an .o suffix. Require a little-endian
+// 64-bit Mach-O MH_OBJECT header in each new or reused object.
+func native_macho(data: view[]u8) -> bool {
+    return len(data) >= 32usize && data[0usize] == 207u8 && data[1usize] == 250u8 &&
+        data[2usize] == 237u8 && data[3usize] == 254u8 && data[12usize] == 1u8 &&
+        data[13usize] == 0u8 && data[14usize] == 0u8 && data[15usize] == 0u8
+}
+
+impl DevObjects {
+    func native_inputs(view self, next: view[DevObjects]) -> bool {
+        for i in 0usize..next.data.len() {
+            if next.data.get(i).len() == 0usize {
+                if i >= self.data.len() || !native_macho(self.data.get(i).as_view()) { return false }
+            } else if !native_macho(next.data.get(i).as_view()) { return false }
+        }
+        return next.data.len() != 0usize
+    }
+}
+
+func direct_link(args: view[Vec[str.String]], placeholder: view[]u8, binary: view[]u8, paths: view[Vec[str.String]], omit_lto: bool) -> bool {
     if args.len() == 0usize { return false }
     ld := process.Command.new(args.get(0usize).as_view())
     for i in 1usize..args.len() {
+        if omit_lto && (i == 2usize || i == 3usize) { continue }
         with arg := args.get(i) {
             if arg.equals(placeholder) {
                 for path in paths.as_view() { ld.arg(path.as_view()) }
@@ -187,7 +227,8 @@ impl DevObjects {
                                 Err(e) => return Err(e)
                                 Ok(code) => { if code != 0i32 { return Ok(code) } }
                             }
-                            if direct_link(job, marker.as_view(), binary, paths) {
+                            omit_lto := mac && brew_native_job(job, marker.as_view()) && self.native_inputs(next)
+                            if direct_link(job, marker.as_view(), binary, paths, omit_lto) {
                                 next.planned = true
                                 return Ok(0i32)
                             }

@@ -198,6 +198,24 @@ Median repair time fell from 168.47 to 151.47 ms on the
 [M4 Pro with Apple Clang](dev/m4pro-krg-link.csv) and from 84.10 to
 77.18 ms on [Linux with Gold](dev/linux-krg-link.csv).
 
+### Homebrew LLVM loading on macOS
+
+A follow-up on the M4 Pro with Homebrew Clang 23 compared `1d9358e`
+with a narrower change to the direct debug link. The default Homebrew
+command asks Apple's linker to load Homebrew's LTO library even for
+native objects. Kern omits that option only for a recognized arm64
+job after checking every new and reused input for a Mach-O object
+header. Unrecognized commands and bitcode keep the library option.
+
+In [12 paired edits per suite](dev/m4pro-brew-native-link.csv) the median
+fell from 121.90 to 102.84 ms for four tests, from 121.33 to 101.84 ms
+for 64 tests, and from 202.71 to 184.44 ms for 25 property cases.
+[The krg benchmark](dev/m4pro-brew-native-krg.csv) used six alternating
+session pairs with two measured cycles each. Median failure time fell
+from 192.43 to 171.39 ms and repair time from 191.50 to 165.71 ms.
+A small program built with both drivers at the same output path produced
+byte-identical executables that passed strict code signature verification.
+
 ### Initial direct linking measurements
 
 In a persistent debug session the Kern-built compiler asks Clang for
