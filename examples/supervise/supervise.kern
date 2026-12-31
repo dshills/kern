@@ -14,9 +14,13 @@
 //           "command": ["python3", "-m", "http.server", "8000"],
 //           "restart": "on-failure",      or "always", or "never" (the default)
 //           "max_restarts": 3,            the default
-//           "backoff_ms": 200,            the default; doubled at every restart
+//           "backoff_ms": 200,            the default initial delay
 //           "dir": "/srv/www",
 //           "env": { "LANG": "C" } } ] }
+//
+// A delay below 30000 ms doubles after each restart. Once it reaches
+// or exceeds 30000 ms it stays fixed. For example, 25600 becomes 51200.
+// A delay of zero keeps restarts immediate.
 //
 // Each line a service writes to its standard output is written as
 // `name | line`, and what the supervisor does with a service as
