@@ -62,6 +62,13 @@ func TestSelfhostFormat(t *testing.T) {
 		}
 		checked++
 	}
+	check("nested array comments", []byte(`module app
+const table: [2][2]u8 = [
+    [1u8, // first
+     2u8], // row
+    [3u8, 4u8]
+]
+`))
 	for _, root := range selfhostDirs {
 		err := filepath.WalkDir(filepath.Join("..", root), func(path string, d fs.DirEntry, err error) error {
 			if err != nil {

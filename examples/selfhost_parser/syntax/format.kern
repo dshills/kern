@@ -225,13 +225,31 @@ impl Printer {
                 self.open_body(f)
                 for i in 0usize..f.child_count(b) {
                     field := f.child(b, i)
-                    self.before(f, f.start(field), f.end(field))
+                    self.before(f, f.start(field), self.nested_header(f, field, f.end(field)))
                     self.item(f, field); self.w(",")
                     self.after(f, f.end(field))
                 }
                 self.close_body(f, f.end(n))
             } else { self.w("{ "); self.list(f, b, ", "); self.w(" }") }
-        } else if k == N_ARRAYLIT { self.w("["); self.list(f, a, ", "); self.w("]") } else if k == N_RANGE { self.item(f, a); self.w(".."); self.item(f, b) } else if k == N_UNITLIT { self.w("()") } else if k == N_PAREN { self.w("("); self.item(f, a); self.w(")") }
+        } else if k == N_ARRAYLIT {
+            self.w("[")
+            if self.has_comment(f.start(n), f.end(n)) {
+                self.newline(f)
+                self.depth = self.depth + 1usize
+                self.allow_blank = false
+                for i in 0usize..f.child_count(a) {
+                    el := f.child(a, i)
+                    self.before(f, f.start(el), self.nested_header(f, el, f.end(el)))
+                    self.item(f, el)
+                    if i + 1usize < f.child_count(a) { self.w(",") }
+                    self.after(f, f.end(el))
+                }
+                self.flush(f, f.end(n))
+                self.depth = self.depth - 1usize
+                self.indent()
+            } else { self.list(f, a, ", ") }
+            self.w("]")
+        } else if k == N_RANGE { self.item(f, a); self.w(".."); self.item(f, b) } else if k == N_UNITLIT { self.w("()") } else if k == N_PAREN { self.w("("); self.item(f, a); self.w(")") }
     }
 
     func statement(edit self, f: view[File], n: usize, k: u32, a: usize, b: usize) {
@@ -395,34 +413,38 @@ func needs_lines(f: view[File], n: usize) -> bool {
     return false
 }
 
-func header_end(f: view[File], n: usize) -> usize {
-    k := f.kind(n)
-    if k == N_BLOCK || k == N_STRUCT || k == N_UNION || k == N_INTERFACE || k == N_IMPL ||
-        k == N_IMPORT || k == N_FIELD || k == N_VARIANT || k == N_STRV || k == N_DESTRUCTOR || k == N_BITEM { return f.start(n) }
-    if k == N_UNSAFE { return f.start(f.child(n, 0usize)) }
-    if k == N_WITH || k == N_ARM { return f.start(f.child(n, 2usize)) }
-    if k == N_IF || k == N_FOR || k == N_WHILE || k == N_PROVIDE { return f.start(f.child(n, 1usize)) }
-    if k == N_MATCH { return f.end(f.child(n, 0usize)) }
-    if k == N_FUNC && f.child(n, 5usize) != 0usize { return f.start(f.child(n, 5usize)) }
-    if k == N_VAR || k == N_SHORT || k == N_ASSIGN || k == N_EXPR || k == N_RETURN {
-        return nested_header(f, n, f.end(n))
-    }
-    return f.end(n)
-}
-
-func nested_header(f: view[File], n: usize, limit: usize) -> usize {
-    if n == 0usize { return limit }
-    if f.kind(n) == N_CLOSURE && f.child(n, 2usize) != 0usize { return f.start(f.child(n, 2usize)) }
-    if f.kind(n) == N_STRUCTLIT && newlines(f, f.start(n), f.end(n)) > 0usize {
-        for i in f.end(f.child(n, 0usize))..f.end(n) {
-            if f.source()[i] == 123u8 { return i }
+impl Printer {
+    func header_end(view self, f: view[File], n: usize) -> usize {
+        k := f.kind(n)
+        if k == N_BLOCK || k == N_STRUCT || k == N_UNION || k == N_INTERFACE || k == N_IMPL ||
+            k == N_IMPORT || k == N_FIELD || k == N_VARIANT || k == N_STRV || k == N_DESTRUCTOR || k == N_BITEM { return f.start(n) }
+        if k == N_UNSAFE { return f.start(f.child(n, 0usize)) }
+        if k == N_WITH { return self.nested_header(f, f.child(n, 1usize), f.start(f.child(n, 2usize))) }
+        if k == N_ARM { return f.start(f.child(n, 2usize)) }
+        if k == N_IF || k == N_FOR || k == N_WHILE || k == N_PROVIDE { return self.nested_header(f, f.child(n, 0usize), f.start(f.child(n, 1usize))) }
+        if k == N_MATCH { return self.nested_header(f, f.child(n, 0usize), f.end(f.child(n, 0usize))) }
+        if k == N_FUNC && f.child(n, 5usize) != 0usize { return f.start(f.child(n, 5usize)) }
+        if k == N_CONST || k == N_GLOBAL || k == N_VAR || k == N_SHORT || k == N_ASSIGN || k == N_EXPR || k == N_RETURN {
+            return self.nested_header(f, n, f.end(n))
         }
+        return f.end(n)
     }
-    for i in 0usize..f.child_count(n) {
-        end := nested_header(f, f.child(n, i), limit)
-        if end < limit { return end }
+
+    func nested_header(view self, f: view[File], n: usize, limit: usize) -> usize {
+        if n == 0usize || self.cursor >= self.notes.len() || self.notes.as_view()[self.cursor].start >= limit { return limit }
+        if f.kind(n) == N_ARRAYLIT && self.has_comment(f.start(n), f.end(n)) { return f.start(n) }
+        if f.kind(n) == N_CLOSURE && f.child(n, 2usize) != 0usize { return f.start(f.child(n, 2usize)) }
+        if f.kind(n) == N_STRUCTLIT && newlines(f, f.start(n), f.end(n)) > 0usize {
+            for i in f.end(f.child(n, 0usize))..f.end(n) {
+                if f.source()[i] == 123u8 { return i }
+            }
+        }
+        for i in 0usize..f.child_count(n) {
+            end := self.nested_header(f, f.child(n, i), limit)
+            if end < limit { return end }
+        }
+        return limit
     }
-    return limit
 }
 
 impl Printer {
@@ -477,10 +499,10 @@ impl Printer {
                 self.allow_blank = false
                 start = f.end(budget)
             }
-            self.before(f, start, header_end(f, n))
+            self.before(f, start, self.header_end(f, n))
             self.function(f, n)
         } else {
-            self.before(f, start, header_end(f, n))
+            self.before(f, start, self.header_end(f, n))
             self.item(f, n)
         }
         self.after(f, f.end(n))
