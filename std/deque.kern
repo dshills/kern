@@ -22,6 +22,30 @@ impl Deque[T] {
         return Deque[T] { slots: Vec[Option[T]].new(), head: 0usize, count: 0usize }
     }
 
+    // with_capacity is an empty deque with room for exactly n elements: the
+    // first n held at once never allocate. It traps oom when the buffer
+    // cannot be allocated, or its byte size is past usize. A capacity of 0
+    // allocates nothing. Making the deque writes its n free slots, so this
+    // takes time in proportion to n.
+    func with_capacity(n: usize) -> Deque[T] {
+        match Deque[T].try_with_capacity(n) {
+            Ok(d) => return d
+            Err(e) => trap_kind(oom)
+        }
+    }
+
+    // try_with_capacity is with_capacity returning Err(OutOfMemory) where
+    // it traps.
+    func try_with_capacity(n: usize) -> Result[Deque[T], AllocErr] {
+        slots := Vec[Option[T]].try_with_capacity(n)?
+        // These pushes fit the capacity just reserved: none allocates.
+        for i in 0usize..n { slots.push(None) }
+        return Ok(Deque[T] { slots: move slots, head: 0usize, count: 0usize })
+    }
+
+    // capacity is the number of elements the buffer holds without growing.
+    func capacity(view self) -> usize { return self.slots.len() }
+
     // len is the number of elements.
     func len(view self) -> usize { return self.count }
 
@@ -100,7 +124,7 @@ impl Deque[T] {
     }
 
     // make_room leaves at least one free slot. A full buffer is replaced by
-    // one of twice the capacity (4 at first), with the elements moved to
+    // one of twice the capacity (4 from none), with the elements moved to
     // its start in order. A growth moves at most twice as many elements as
     // were pushed since the last one, hence the amortized bound. The one
     // allocation comes before anything is moved, so on Err the deque is as

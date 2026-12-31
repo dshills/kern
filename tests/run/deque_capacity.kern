@@ -1,0 +1,185 @@
+//! phase: 6
+//! expect: output deque_capacity
+// std/deque's capacity planning: with_capacity and try_with_capacity make
+// room for exactly n elements, and capacity reports it. A capacity of 0
+// allocates nothing and grows as a new deque does; a planned buffer fills,
+// and wraps at both ends, without growing; the push past it doubles the
+// capacity and keeps the order; move-only elements are each destroyed once,
+// and free slots destroy nothing; and a byte size past usize is
+// Err(OutOfMemory), never a trap or a wrapped, smaller buffer.
+module t
+import "std/deque"
+import "std/str"
+
+struct Tok nocopy { id: u64; name: str.String }
+impl Tok {
+    destructor(edit self) { print_str("  drop "); print_str(self.name.as_view()); println() }
+}
+func tok(id: u64) -> Tok {
+    s := str.String.from("t")
+    s.push_u64(id)
+    return Tok { id: id, name: move s }
+}
+
+func label(s: view[]u8) { print_str(s); println() }
+
+func size(d: view[deque.Deque[u64]]) {
+    print_str("  len ")
+    print_u64(u64(d.len()))
+    print_str(" cap ")
+    print_u64(u64(d.capacity()))
+    println()
+}
+
+func size_tok(d: view[deque.Deque[Tok]]) {
+    print_str("  len ")
+    print_u64(u64(d.len()))
+    print_str(" cap ")
+    print_u64(u64(d.capacity()))
+    println()
+}
+
+func show(o: Option[u64]) {
+    match o {
+        Some(x) => { print_str(" "); print_u64(x) }
+        None => print_str(" none")
+    }
+}
+
+// drain pops every element from the front, and the None after them.
+func drain(d: edit[deque.Deque[u64]]) {
+    print_str("  front to back:")
+    while d.len() > 0usize { show(d.pop_front()) }
+    show(d.pop_front())
+    println()
+}
+
+func zero_capacity() -> Result[(), AllocErr] {
+    label("zero")
+    a := deque.Deque[u64].new()
+    size(a)
+    b := deque.Deque[u64].with_capacity(0usize)
+    size(b)
+    c := deque.Deque[u64].try_with_capacity(0usize)?
+    size(c)
+    print_str("  pops:")
+    show(b.pop_front())
+    show(b.pop_back())
+    println()
+    // The first push grows each as it grows a new deque.
+    a.push_back(1u64)
+    size(a)
+    b.push_front(2u64)
+    size(b)
+    c.try_push_back(3u64)?
+    size(c)
+    drain(a)
+    drain(b)
+    drain(c)
+    return Ok(())
+}
+
+func one() {
+    label("one")
+    d := deque.Deque[u64].with_capacity(1usize)
+    size(d)
+    for i in 0u64..3u64 { d.push_back(i); show(d.pop_front()) }
+    println()
+    size(d)
+    d.push_front(7u64)
+    d.push_front(6u64)
+    size(d)
+    d.push_back(8u64)
+    size(d)
+    drain(d)
+    size(d)
+}
+
+func wrap() -> Result[(), AllocErr] {
+    label("wrap and grow")
+    d := deque.Deque[u64].try_with_capacity(5usize)?
+    size(d)
+    for i in 1u64..6u64 { d.push_back(i) }
+    size(d)
+    // Head moves to slot 3, and the refills go round the end.
+    for i in 0usize..3usize { show(d.pop_front()) }
+    println()
+    for i in 6u64..9u64 { d.push_back(i) }
+    size(d)
+    // Round the start the other way, still within the plan.
+    show(d.pop_back())
+    println()
+    d.push_front(3u64)
+    size(d)
+    // Full and wrapped: one more doubles 5 to 10.
+    d.push_back(8u64)
+    size(d)
+    drain(d)
+    size(d)
+    return Ok(())
+}
+
+func move_only() -> Result[(), AllocErr] {
+    label("move-only, never filled")
+    {
+        e := deque.Deque[Tok].with_capacity(8usize)
+        size_tok(e)
+    }
+    label("move-only")
+    d := deque.Deque[Tok].try_with_capacity(3usize)?
+    for i in 1u64..4u64 { d.push_back(tok(i)) }
+    size_tok(d)
+    first := d.pop_front()
+    drop(first)
+    d.push_back(tok(4u64))
+    size_tok(d)
+    d.push_front(tok(0u64))
+    size_tok(d)
+    match d.pop_back() {
+        Some(t) => { print_str("  popped "); print_u64(t.id); println() }
+        None => label("  none")
+    }
+    label("  end")
+    return Ok(())
+}
+
+func numbers(n: usize) {
+    match deque.Deque[u64].try_with_capacity(n) {
+        Ok(d) => size(d)
+        Err(e) => label("  err out of memory")
+    }
+}
+
+func toks(n: usize) {
+    match deque.Deque[Tok].try_with_capacity(n) {
+        Ok(d) => size_tok(d)
+        Err(e) => label("  err out of memory")
+    }
+}
+
+func oversized() {
+    label("oversized")
+    most := 18446744073709551615usize
+    numbers(most)
+    // 2^60 + 1: at 16 bytes a slot, a product that wraps is 16 bytes.
+    numbers(1152921504606846977usize)
+    toks(most)
+    toks(most / 2usize)
+    numbers(2usize)
+}
+
+func check(r: Result[(), AllocErr]) {
+    match r {
+        Ok(u) => { }
+        Err(e) => label("  unexpected err")
+    }
+}
+
+func main() -> i32 {
+    check(zero_capacity())
+    one()
+    check(wrap())
+    check(move_only())
+    oversized()
+    return 0i32
+}

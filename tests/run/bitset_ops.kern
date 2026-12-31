@@ -1,0 +1,195 @@
+//! phase: 6
+//! expect: output bitset_ops
+// std/bitset set algebra: union_with, intersect_with, difference_with and
+// intersects over empty, boundary and multi-word lengths, checked bit by bit
+// against predicates, and refusal of unequal lengths with both sets unchanged.
+// count() reads whole words, so it also shows that padding stays zero.
+module run
+import "std/bitset"
+
+func in_a(i: usize) -> bool { return i % 2usize == 0usize }
+func in_b(i: usize) -> bool { return i % 3usize == 0usize }
+
+func want(op: usize, i: usize) -> bool {
+    if op == 0usize { return in_a(i) || in_b(i) }
+    if op == 1usize { return in_a(i) && in_b(i) }
+    return in_a(i) && !in_b(i)
+}
+
+func apply(op: usize, a: edit[bitset.BitSet], b: view[bitset.BitSet]) -> Result[(), bitset.BitSetErr] {
+    if op == 0usize { return a.union_with(b) }
+    if op == 1usize { return a.intersect_with(b) }
+    return a.difference_with(b)
+}
+
+func print_status(r: Result[(), bitset.BitSetErr]) {
+    match r {
+        Ok(u) => print_str("ok")
+        Err(e) => {
+            match e {
+                LengthMismatch => print_str("mismatch")
+            }
+        }
+    }
+}
+
+func print_hit(r: Result[bool, bitset.BitSetErr]) {
+    match r {
+        Ok(hit) => print_bool(hit)
+        Err(e) => {
+            match e {
+                LengthMismatch => print_str("mismatch")
+            }
+        }
+    }
+}
+
+func print_bits(bs: view[bitset.BitSet]) {
+    print_u64(u64(bs.count()))
+    print_str("[")
+    var cur: usize = 0usize
+    while true {
+        match bs.next_set(cur) {
+            Some(i) => {
+                if cur != 0usize { print_str(" ") }
+                print_u64(u64(i))
+                cur = i + 1usize
+            }
+            None => break
+        }
+    }
+    print_str("]")
+}
+
+// sweep compares every bit of each operation with its predicate and prints
+// how many bits the predicate selects.
+func sweep(n: usize) {
+    print_str("n=")
+    print_u64(u64(n))
+    for op in 0usize..3usize {
+        a := bitset.BitSet.new(n)
+        b := bitset.BitSet.new(n)
+        for i in 0usize..n {
+            if in_a(i) { a.set(i) }
+            if in_b(i) { b.set(i) }
+        }
+        print_str(" ")
+        print_status(apply(op, a, b))
+        var total: usize = 0usize
+        for i in 0usize..n {
+            expect(a.get(i) == want(op, i))
+            expect(b.get(i) == in_b(i))
+            if want(op, i) { total = total + 1usize }
+        }
+        expect(a.len() == n)
+        expect(a.count() == total)
+        print_str(":")
+        print_u64(u64(total))
+    }
+    println()
+}
+
+func pair(n: usize, x: usize, y: usize) {
+    a := bitset.BitSet.new(n)
+    b := bitset.BitSet.new(n)
+    a.set(x)
+    b.set(y)
+    print_hit(a.intersects(b))
+    print_str("/")
+    print_hit(b.intersects(a))
+    println()
+}
+
+// mismatch tries every operation on sets of two different lengths, with the
+// first and last bits of a and the second and last bits of b set, and shows
+// both sets afterwards.
+func mismatch(n: usize, m: usize) {
+    a := bitset.BitSet.new(n)
+    b := bitset.BitSet.new(m)
+    if n > 0usize { a.set(0usize); a.set(n - 1usize) }
+    if m > 1usize { b.set(1usize); b.set(m - 1usize) }
+    print_u64(u64(n))
+    print_str(" vs ")
+    print_u64(u64(m))
+    print_str(": ")
+    for op in 0usize..3usize { print_status(apply(op, a, b)); print_str(" ") }
+    print_hit(a.intersects(b))
+    print_str(" ")
+    print_bits(a)
+    print_str(" ")
+    print_bits(b)
+    println()
+}
+
+func main() -> i32 {
+    sweep(0usize)
+    sweep(1usize)
+    sweep(63usize)
+    sweep(64usize)
+    sweep(65usize)
+    sweep(127usize)
+    sweep(128usize)
+    sweep(129usize)
+    sweep(195usize)
+
+    // Hand-placed bits on word edges.
+    a := bitset.BitSet.new(130usize)
+    b := bitset.BitSet.new(130usize)
+    a.set(0usize)
+    a.set(63usize)
+    a.set(64usize)
+    a.set(129usize)
+    b.set(63usize)
+    b.set(127usize)
+    b.set(128usize)
+    b.set(129usize)
+    print_status(a.union_with(b))
+    print_str(" ")
+    print_bits(a)
+    println()
+    print_status(a.difference_with(b))
+    print_str(" ")
+    print_bits(a)
+    println()
+    print_hit(a.intersects(b))
+    println()
+    a.set(128usize)
+    print_status(a.intersect_with(b))
+    print_str(" ")
+    print_bits(a)
+    println()
+    print_status(b.difference_with(a))
+    print_str(" ")
+    print_bits(b)
+    println()
+
+    // A set meets itself exactly when it is not empty.
+    e := bitset.BitSet.new(130usize)
+    z := bitset.BitSet.new(0usize)
+    print_hit(b.intersects(b))
+    print_str(" ")
+    print_hit(e.intersects(e))
+    print_str(" ")
+    print_hit(z.intersects(z))
+    println()
+
+    // One bit each: shared in the first, middle and last word, then
+    // neighbours on either side of a word edge, then equal positions in
+    // different words.
+    pair(1usize, 0usize, 0usize)
+    pair(195usize, 0usize, 0usize)
+    pair(195usize, 64usize, 64usize)
+    pair(195usize, 194usize, 194usize)
+    pair(195usize, 63usize, 64usize)
+    pair(195usize, 1usize, 129usize)
+
+    // Unequal lengths, including pairs that occupy the same number of words.
+    mismatch(0usize, 1usize)
+    mismatch(1usize, 0usize)
+    mismatch(63usize, 64usize)
+    mismatch(64usize, 65usize)
+    mismatch(65usize, 64usize)
+    mismatch(65usize, 66usize)
+    mismatch(195usize, 2usize)
+    return 0i32
+}

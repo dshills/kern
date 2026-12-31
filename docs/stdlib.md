@@ -58,6 +58,9 @@ Each search uses logarithmically many comparisons and allocates nothing.
   To keep the largest k values, build a min-heap from the first k and
   replace the root only when the next value is larger.
 - `deque.Deque[T].new()` in `std/deque` accepts move-only elements.
+  Use `with_capacity(n)` to prepare exactly n slots in O(n) time or
+  `try_with_capacity(n)` to handle allocation failure. Zero slots cost
+  no allocation. `capacity()` reports the number of slots before growth.
   `push_front`, `push_back`, `pop_front` and `pop_back` take amortized
   constant time. The fallible pushes consume the argument even on failure.
   Pop explicitly if destruction order matters. Remaining values are dropped
@@ -134,6 +137,12 @@ returns just the remaining bytes of that run.
 index below `len()`. `next_set(i)` returns the first set index at or after
 `i`, or `None` if no such index exists. `count()` counts the set bits and
 `clear_all()` resets them without changing the length.
+
+For sets of equal length, `a.union_with(b)`, `a.intersect_with(b)` and
+`a.difference_with(b)` update `a` in place without allocating. The last
+operation removes the bits set in `b`. Use `a.intersects(b)` to check for
+a shared bit without modifying either set. All four return
+`Err(LengthMismatch)` before changing any bits if the lengths differ.
 
 ## Dependency graphs (`std/graph`)
 

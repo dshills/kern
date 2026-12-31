@@ -1,0 +1,48 @@
+zero
+  len 0 cap 0
+  len 0 cap 0
+  len 0 cap 0
+  pops: none none
+  len 1 cap 4
+  len 1 cap 4
+  len 1 cap 4
+  front to back: 1 none
+  front to back: 2 none
+  front to back: 3 none
+one
+  len 0 cap 1
+ 0 1 2
+  len 0 cap 1
+  len 2 cap 2
+  len 3 cap 4
+  front to back: 6 7 8 none
+  len 0 cap 4
+wrap and grow
+  len 0 cap 5
+  len 5 cap 5
+ 1 2 3
+  len 5 cap 5
+ 8
+  len 5 cap 5
+  len 6 cap 10
+  front to back: 3 4 5 6 7 8 none
+  len 0 cap 10
+move-only, never filled
+  len 0 cap 8
+move-only
+  len 3 cap 3
+  drop t1
+  len 3 cap 3
+  len 4 cap 6
+  popped 4
+  drop t4
+  end
+  drop t0
+  drop t3
+  drop t2
+oversized
+  err out of memory
+  err out of memory
+  err out of memory
+  err out of memory
+  len 0 cap 2

@@ -14,6 +14,15 @@ func word_count(n: usize) -> usize {
     return ((n - 1usize) >> 6u32) + 1usize
 }
 
+// BitSetErr reports why two sets could not be combined or compared.
+union BitSetErr {
+    // The sets have different len() values. Neither set was modified.
+    LengthMismatch
+}
+
+// The set operations state that equal len() means equal word counts with one
+// check ahead of the loop, which spares a bounds check on every word.
+
 // BitSet is a fixed-length set of bits backed by a Vec[u64].
 // All bits start cleared; a zero-length BitSet performs no heap allocation.
 struct BitSet nocopy {
@@ -79,6 +88,71 @@ impl BitSet {
                 words[i] = 0u64
             }
         }
+    }
+
+    // union_with sets every bit of self that is set in other, in place and
+    // without allocating. Sets of different lengths are never padded or
+    // truncated to fit: Err(LengthMismatch) is returned with self unchanged,
+    // even when one of them has length zero.
+    func union_with(edit self, other: view[BitSet]) -> Result[(), BitSetErr] {
+        if self.nbits != other.nbits { return Err(LengthMismatch) }
+        with o := other.words.as_view() {
+            with w := self.words.as_edit() {
+                if len(o) != len(w) { trap_kind(unreachable) }
+                for i in 0usize..len(w) {
+                    w[i] = w[i] | o[i]
+                }
+            }
+        }
+        return Ok(())
+    }
+
+    // intersect_with clears every bit of self that is not set in other, in
+    // place and without allocating. Returns Err(LengthMismatch) with self
+    // unchanged when the lengths differ.
+    func intersect_with(edit self, other: view[BitSet]) -> Result[(), BitSetErr] {
+        if self.nbits != other.nbits { return Err(LengthMismatch) }
+        with o := other.words.as_view() {
+            with w := self.words.as_edit() {
+                if len(o) != len(w) { trap_kind(unreachable) }
+                for i in 0usize..len(w) {
+                    w[i] = w[i] & o[i]
+                }
+            }
+        }
+        return Ok(())
+    }
+
+    // difference_with clears every bit of self that is set in other, in place
+    // and without allocating. Returns Err(LengthMismatch) with self unchanged
+    // when the lengths differ.
+    func difference_with(edit self, other: view[BitSet]) -> Result[(), BitSetErr] {
+        if self.nbits != other.nbits { return Err(LengthMismatch) }
+        with o := other.words.as_view() {
+            with w := self.words.as_edit() {
+                if len(o) != len(w) { trap_kind(unreachable) }
+                for i in 0usize..len(w) {
+                    w[i] = w[i] & (o[i] ^ 18446744073709551615u64)
+                }
+            }
+        }
+        return Ok(())
+    }
+
+    // intersects reports whether any bit is set in both sets, stopping at the
+    // first word that shares one. Returns Err(LengthMismatch) when the lengths
+    // differ, rather than comparing the common prefix.
+    func intersects(view self, other: view[BitSet]) -> Result[bool, BitSetErr] {
+        if self.nbits != other.nbits { return Err(LengthMismatch) }
+        with w := self.words.as_view() {
+            with o := other.words.as_view() {
+                if len(o) != len(w) { trap_kind(unreachable) }
+                for i in 0usize..len(w) {
+                    if (w[i] & o[i]) != 0u64 { return Ok(true) }
+                }
+            }
+        }
+        return Ok(false)
     }
 
     // count returns the number of set bits in the set.
