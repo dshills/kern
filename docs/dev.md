@@ -236,6 +236,52 @@ or returns an invalid executable header, Kern retires it and retries with
 the original linker command. An application and its tests may each keep
 one helper while the session is open.
 
+## Optional in-memory runs on Apple silicon
+
+macOS spends about 60 ms on the first launch of each new executable. For
+`run` requests in a self-hosted debug session, a helper can link the
+compiled objects in memory instead. In our
+[paired runs](reports/dev.md#in-memory-runs-on-macos) an edit reached its
+output 70 to 95 ms sooner. Plain reruns are faster with the native engine.
+
+The helper needs macOS on arm64 and LLVM's development libraries. We
+tested Homebrew LLVM 23. From the Kern checkout, run
+
+```sh
+tools/kern-jit-runner/build.sh "$PWD/dist/bootstrap/kern-jit-runner"
+export KERN_DEV_JIT="$PWD/dist/bootstrap/kern-jit-runner"
+cd tools/krg
+../../dist/bootstrap/kern dev --stdio
+```
+
+Then ask for the engine by name on each request.
+
+```text
+run {"engine":"jit","args":["func main","main.kern"]}
+```
+
+The reply has `run.engine` set to `jit`. Setting the variable changes
+nothing for `run`, `test` or `build`. Use the absolute path of a trusted
+helper. It combines well with the persistent LLVM worker above.
+
+Every request starts a fresh process, which links the program and then
+calls its `main`. Traps, source locations, backtraces, thread-locals,
+arguments, standard streams and exit statuses match a native debug build.
+A program can start itself again through argument zero. Kern never
+switches engines for you. If the helper cannot load the program, the reply
+is a diagnostic and no application code has run. Once `main` has started,
+Kern reports whatever happens and never repeats the run.
+
+Expect these differences from a native executable.
+
+- Crash reports and debuggers name the process `kern-jit-runner`. LLDB
+  has no symbols for the program. Use `kern debug` or a native run.
+- `total` in a `KERN_ALLOC_REPORT` can differ slightly. It counts each
+  reallocation that moved, and LLVM has already used the heap.
+- Release sessions, tests, C companions and other hosts are unsupported.
+- The helper rejects objects that need a loader, for example C constructors
+  or Objective-C metadata. Kern's own objects have none.
+
 ## Property tests
 
 Start `(cd examples/properties && ../../kern dev)` from the repository root.

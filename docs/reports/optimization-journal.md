@@ -207,3 +207,30 @@ exact overflow diagnostic. Release ksort and kzip passed the application
 oracles on both systems.
 The Linux rebuild matched all three LLVM outputs and stage 2/3 binaries.
 All 158 compiler tests passed with zero live allocations.
+
+### First sub-25 ms Linux krg edit run
+
+After rebuilding from `cd924cb`, eight measured rounds following two
+warmups with both persistent helpers gave 24.68 ms failing and 23.64 ms
+repaired. Four of 32 units compiled per request and eight tests were
+omitted. This clears the median target on this machine with the helpers.
+Initial dev tests took 111.97 ms and clean krg release 980.54 ms. The
+scale-1 synthetic build measured 153.66 ms debug and 362.77 ms release.
+Clean builds remain above target.
+
+### Isolated Apple silicon JIT for application runs
+
+Integrated the opt-in ORC runner with the 32-unit emitter. A separate
+process links debug objects in memory and runs once. The entry marker
+distinguishes loader failures from program exits. A runner that could
+not be executed originally ended the development session. A regression
+test now checks that a missing interpreter reports a diagnostic and a
+subsequent native request succeeds.
+
+M4 Pro with LLVM and LLD workers, five paired edits per application.
+Median native and JIT times in milliseconds were 84.43 and 14.48 for
+the small fixture, 122.14 and 49.72 for klisp, 123.27 and 45.71 for
+kawk, 110.63 and 26.03 for krg. All 20 edits favored the JIT.
+Unchanged krg reruns favored native (5.51 vs 10.40 ms). Keep native
+as the default. The JIT does not apply to tests or release builds.
+Mac JIT, worker, guided and capture tests and Linux dev tests passed.

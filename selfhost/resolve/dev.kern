@@ -7,7 +7,7 @@ import "std/time"
 import "std/str"
 
 struct DevSession nocopy {
-    input: str.String; args: Vec[str.String]; interpret: bool; program: Vec[u8]
+    input: str.String; args: Vec[str.String]; interpret: bool; jit: bool; program: Vec[u8]
     failed: Vec[TestSpec]; failure_root: str.String; retries: RetryInputs
     seq: u64; opt: usize; valid: bool; last: Vec[Option[Unit]]
     config: str.String; runtime: str.String; current: bool
@@ -24,7 +24,7 @@ struct DevCycle nocopy {
 }
 
 func new_dev(opt: usize) -> DevSession {
-    return DevSession { input: str.String.new(), args: Vec[str.String].new(), interpret: false, program: Vec[u8].new(),
+    return DevSession { input: str.String.new(), args: Vec[str.String].new(), interpret: false, jit: false, program: Vec[u8].new(),
         failed: Vec[TestSpec].new(), failure_root: str.String.new(), retries: new_retries(),
         seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
         config: str.String.new(), runtime: str.String.new(), current: false,
@@ -52,12 +52,13 @@ func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
                 code = session.save_failures(cfg)?
             } else if command.equals("run") || command.equals("build") || str.starts_with(command.as_view(), "run ") {
                 app.interpret = false
+                app.jit = false
                 app.input.clear()
                 app.args.clear()
                 if command.equals("build") && cfg.destination.len() == 0usize {
                     code = problem(cfg, "", "CLI_INVALID_FLAGS", "build requires -o PATH at startup", 2i32)?
                 } else if command.len() > 3usize && !command.equals("build") && !app.run_input(command.as_view()[4usize:]) {
-                    code = problem(cfg, "", "API_MALFORMED_REQUEST", "expected run with optional args, stdin and engine (native or interp)", 2i32)?
+                    code = problem(cfg, "", "API_MALFORMED_REQUEST", "expected run with optional args, stdin and engine (native, interp or jit)", 2i32)?
                 } else {
                     session.failed.clear()
                     app.seq = session.seq

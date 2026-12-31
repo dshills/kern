@@ -207,6 +207,60 @@ KERN_DEV_LINKER="$PWD/dist/bootstrap/kern-lld-worker" \
   python3 bench/dev/startup.py --before /path/to/previous/kern-self --seed 567000
 ```
 
+### In-memory runs on macOS
+
+On 31 December 2026 we compared the native engine with the
+[in-memory engine](../dev.md#optional-in-memory-runs-on-apple-silicon) on
+an M4 Pro. Both sessions used the same compiler and the same objects.
+Each cell shows median request-to-result time in milliseconds for native
+and in-memory runs. The [worker runs](dev/m4pro-jit-workers.csv) enabled
+the LLVM and LLD helpers for both. The [default runs](dev/m4pro-jit-default.csv)
+used Homebrew Clang and Xcode's linker.
+
+| Program | Edit, workers | Edit, default | Rerun, workers |
+| --- | ---: | ---: | ---: |
+| Three lines | 84.41 → 14.55 | 127.27 → 47.33 | 5.40 → 10.03 |
+| [klisp](../../examples/klisp/) | 126.17 → 51.77 | 167.68 → 83.34 | 33.03 → 32.85 |
+| [kawk](../../examples/kawk/) | 142.94 → 66.20 | 183.51 → 98.08 | 5.79 → 20.70 |
+| [krg](../../tools/krg/) | 126.56 → 43.68 | 172.27 → 76.99 | 5.58 → 10.39 |
+
+All 64 worker edits and all 48 default edits finished sooner in memory.
+Reruns of kawk and krg were always slower, because the native session
+relaunches a file macOS has already seen. The host was busy, with a load
+average between 8 and 10 on 14 cores. The [benchmark](../../bench/dev/jit.py)
+alternates the engines within each pair, uses distinct constants so that
+neither launches the other's program, and compares their output.
+
+Started directly, a tiny program took 2.61 ms as an already launched
+native file and 4.44 ms in memory. For kawk, with a 619 KiB debug object,
+the times were 7.31 and 14.19 ms. Reading objects and applying
+relocations are the two largest parts of the difference.
+
+The rerun column also includes waiting. `Child.wait_timeout` checks for an
+exit after sleeps of 1, 2, 4, 8 and then 10 ms, so a process that ends just
+after a check is noticed late. That is why many samples fall near 10 and
+20 ms. It affects both engines.
+
+One plain design does not work. Linking each object separately gives every
+object its own text range, but the fault handler scans a single
+`__kern_text` to name the function that trapped. The helper merges all
+objects into one link graph, as the system linker would, so the runtime
+needs no changes. We also considered forking a warmed process. We rejected
+it, since macOS libraries do not promise to work after a fork without exec
+and every run would share one address layout.
+
+We ran 359 programs from `tests` and `examples` both ways with backtraces
+and allocation reports on. Output, error text and status were identical
+for 351, including 81 that abort. Seven of the others also varied between
+native runs. The last, kdb, differed only in the allocation report's
+`total`, which counts reallocations that moved.
+
+```sh
+KERN_LLVM_WORKER="$PWD/dist/bootstrap/kern-llvm-worker" \
+KERN_DEV_LINKER="$PWD/dist/bootstrap/kern-lld-worker" \
+  python3 bench/dev/jit.py --rounds 16 > jit.csv
+```
+
 ### Persistent LLD
 
 On 31 December 2026 we compared the default linker with the

@@ -5,6 +5,7 @@ import "std/io"
 import "std/str"
 
 struct DevObjects nocopy {
+    jit: bool
     runtime: str.String; release: bool; support: usize; planned: bool; binary: Vec[u8]
     linker: Vec[Mutex[CompilerLane]]; fast_link: bool
     plan: DevLinkPlan; reused_plan: bool
@@ -12,7 +13,7 @@ struct DevObjects nocopy {
 }
 
 func empty_objects() -> DevObjects {
-    return DevObjects { runtime: str.String.new(), release: false, support: 0usize, planned: false, binary: Vec[u8].new(),
+    return DevObjects { jit: false, runtime: str.String.new(), release: false, support: 0usize, planned: false, binary: Vec[u8].new(),
         linker: Vec[Mutex[CompilerLane]].new(), fast_link: false,
         plan: empty_link_plan(), reused_plan: false,
         workers: Vec[Mutex[CompilerLane]].new(), units: Vec[str.String].new(), data: Vec[Vec[u8]].new() }
@@ -30,8 +31,10 @@ impl DevObjects {
 
     // Even when the source changed, an identical link input set yields
     // the previous executable. Compare after a complete successful check.
-    func matches_build(view self, units: view[Vec[str.String]], runtime: view[]u8, release: bool) -> bool {
-        if self.binary.len() == 0usize || self.release != release || self.units.len() != units.len() { return false }
+    func matches_build(view self, units: view[Vec[str.String]], runtime: view[]u8, release: bool, jit: bool) -> bool {
+        // The JIT needs only the objects. Either engine can use the other's.
+        if jit { if self.data.len() == 0usize { return false } } else if self.binary.len() == 0usize { return false }
+        if self.release != release || self.units.len() != units.len() { return false }
         if !self.runtime.equals(runtime) { return false }
         for i in 0usize..units.len() {
             if !self.units.get(i).equals(units.get(i).as_view()) { return false }
@@ -43,7 +46,7 @@ impl DevObjects {
         missing := Vec[usize].new()
         for i in 0usize..paths.len() {
             if self.hit(next, i) {
-                io.write_file(paths.get(i).as_view(), self.data.get(i).as_view())?
+                if !next.jit { io.write_file(paths.get(i).as_view(), self.data.get(i).as_view())? }
             } else { missing.push(i) }
             // Transfer hits only after the link succeeds.
             next.data.push(Vec[u8].new())
@@ -167,6 +170,7 @@ impl DevSession {
         next := empty_objects()
         next.runtime = str.String.from(self.runtime.as_view())
         next.release = c.graph.release
+        next.jit = self.jit
         if !next.release {
             next.workers = take(self.objects.workers)
             next.linker = take(self.objects.linker)
@@ -193,8 +197,8 @@ impl DevSession {
         if !dev_runtime(cfg, cfg.emit == EMIT_TESTS, current) || !current.equals(next.runtime.as_view()) {
             return Ok(1i32)
         }
-        next.binary = io.read_file(binary)?
-        if next.reused_plan { next.plan = replace(self.objects.plan, empty_link_plan()) }
+        if !next.jit { next.binary = io.read_file(binary)? }
+        if next.reused_plan || next.jit { next.plan = replace(self.objects.plan, empty_link_plan()) }
         hits := 0usize
         support_hits := 0usize
         for i in 0usize..next.data.len() {

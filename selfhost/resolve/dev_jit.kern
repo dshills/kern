@@ -1,0 +1,77 @@
+// Optional in-memory linking for `run {"engine":"jit"}` on Apple silicon.
+// tools/kern-jit-runner links the same objects a native debug build uses
+// and becomes the application. macOS then has no new executable to assess.
+// The request names the engine. Nothing here falls back to another one,
+// and a program that reached main is never started a second time.
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+
+func beside(binary: view[]u8, suffix: view[]u8) -> str.String {
+    path := str.String.from(binary)
+    path.push_str(suffix)
+    return path
+}
+
+func jit_runner() -> str.String {
+    match process.env("KERN_DEV_JIT") {
+        Some(path) => { if str.starts_with(path.as_view(), "/") && executable_file(path.as_view()) { return str.String.from(path.as_view()) } }
+        None => {}
+    }
+    return str.String.new()
+}
+
+// Why this request cannot use the runner. Empty when it can.
+func jit_refusal(cfg: view[Driver], release: bool) -> str.String {
+    if !cfg.target.equals("aarch64-apple-macosx") { return str.String.from("engine jit requires macOS on arm64") }
+    if release { return str.String.from("engine jit supports debug sessions only") }
+    runner := jit_runner()
+    if runner.len() == 0usize { return str.String.from("engine jit requires KERN_DEV_JIT to be the absolute path of kern-jit-runner") }
+    return str.String.new()
+}
+
+// The first line of the runner's own report, or a plain statement when it
+// died without one.
+func jit_failure(stderr: view[]u8) -> str.String {
+    message := str.String.from("the JIT did not start the program")
+    end := 0usize
+    while end < len(stderr) && end < 1024usize && stderr[end] != 10u8 { end = end + 1usize }
+    if end != 0usize {
+        message.push_str(": ")
+        message.push_str(stderr[0usize:end])
+    }
+    return message
+}
+
+impl DevObjects {
+    // Length-prefixed objects in link order, readable by this user only.
+    func write_bundle(view self, path: view[]u8) -> Result[(), io.IoErr] {
+        bundle := io.create(path)?
+        io.set_mode(path, 384u32)?
+        bundle.write_all("KERNJIT1\n")?
+        for object in self.data.as_view() {
+            var size: [8]u8 = zero()
+            store_le(size[:], 0usize, u64(object.len()))
+            bundle.write_all(size[:])?
+            bundle.write_all(object.as_view())?
+        }
+        return Ok(())
+    }
+
+    // The program is started by the name a native build would have, so its
+    // argument zero is the same and it can start itself again.
+    func stage_jit(view self, binary: view[]u8) -> Result[(), io.IoErr] {
+        objects := beside(binary, ".objects")
+        self.write_bundle(objects.as_view())?
+        runner := jit_runner()
+        return io.symlink(runner.as_view(), binary)
+    }
+}
+
+func discard_jit(binary: view[]u8) {
+    objects := beside(binary, ".objects")
+    discard_file(objects.as_view())
+    entered := beside(binary, ".entered")
+    discard_file(entered.as_view())
+}

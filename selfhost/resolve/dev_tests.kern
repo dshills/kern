@@ -60,17 +60,30 @@ impl DevSession {
             c.errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", "choose a binary output distinct from source and manifest files")
             return Ok(())
         }
+        if self.jit {
+            refusal := jit_refusal(cfg, c.graph.release)
+            if refusal.len() != 0usize {
+                c.errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", refusal.as_view())
+                return Ok(())
+            }
+        }
         if testing || application {
             if testing { cfg.emit = EMIT_TESTS } else if self.interpret { cfg.emit = INTERPRET } else { cfg.emit = EMIT_LLVM }
             key := str.String.new()
             cacheable := true
             if self.interpret { dev_part(key, "interp") } else { cacheable = dev_runtime(cfg, testing, key) }
             incremental = cacheable && !cfg.once
+            if self.jit && !incremental {
+                c.errors.add("", 0usize, 0usize, "BUILD_LINK", "engine jit could not read the runtime sources")
+                return Ok(())
+            }
             if testing && cfg.affected {
                 c.mode = str.String.from("full_compile")
                 if cacheable { self.baseline.compare(c, key.as_view()) }
             }
             c.cached = same && cacheable && self.current && self.runtime.equals(key.as_view())
+            // The last run may have linked these objects in memory only.
+            if application && !self.interpret && !self.jit && self.objects.binary.len() == 0usize { c.cached = false }
             if !c.cached {
                 self.current = false
                 self.runtime = replace(key, str.String.new())
@@ -122,6 +135,7 @@ impl DevSession {
         cfg.output = str.String.from(binary.as_view())
         result := self.execute_binary(cfg, c, tests, units, incremental, dir.as_view(), binary.as_view())
         discard_probes(binary.as_view(), tests)
+        if self.jit { discard_jit(binary.as_view()) }
         if !c.retain_image {
             discard_file(binary.as_view())
             io.remove_dir(dir.as_view())?
@@ -151,7 +165,7 @@ impl DevSession {
             self.current = incremental
         } else if !testing || tests.len() != 0usize {
             if !c.cached && incremental {
-                c.cached = self.objects.matches_build(units, self.runtime.as_view(), c.graph.release)
+                c.cached = self.objects.matches_build(units, self.runtime.as_view(), c.graph.release, self.jit)
             }
             if !c.cached {
                 linked := false
@@ -165,9 +179,9 @@ impl DevSession {
                 }
             }
             // Published builds must never share an inode with a session file.
-            launch := incremental && !c.graph.release && !c.action.equals("build") &&
+            launch := !self.jit && incremental && !c.graph.release && !c.action.equals("build") &&
                 str.ends_with(cfg.target.as_view(), "-apple-macosx")
-            if launch && self.restore_launch(dir, binary) {
+            if self.jit { self.objects.stage_jit(binary)? } else if launch && self.restore_launch(dir, binary) {
                 if cfg.machine { c.extra.push_str(",\"image_reused\":true") }
             } else {
                 if c.cached {

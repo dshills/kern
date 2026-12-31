@@ -296,6 +296,7 @@ impl DevObjects {
 
     func build(view self, cfg: view[Driver], next: edit[DevObjects], paths: view[Vec[str.String]],
                binary: view[]u8, dir: view[]u8) -> Result[i32, io.IoErr] {
+        if next.jit { return self.compile_objects(cfg, next, paths) }
         if !next.release && cfg.companions.len() == 0usize && direct_clang() {
             next.start_linker(cfg.target.as_view())
             key := dev_link_key(cfg)

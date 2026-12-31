@@ -8,6 +8,7 @@ import "std/json"
 import "std/time"
 
 struct Observation nocopy {
+    jit: bool
     interpreted: bool; deadlock: bool; release: bool; outcome: str.String; status: i32; millis: u64
     kind: str.String; file: str.String; start: usize; end: usize; line: u64; col: u64; message: str.String
     thread: Option[u64]; trace: Option[ObservedTrace]
@@ -311,7 +312,7 @@ func observe(cfg: view[Driver], data: view[]u8, stderr: view[]u8, release: bool,
         coverage.extend(data[13usize:13usize + bytes])
         captured.extend(data[13usize + bytes:])
     } else { captured.extend(data[5usize:]) }
-    run := Observation { interpreted: cfg.emit == INTERPRET || (cfg.interp_tests && cfg.emit == EMIT_TESTS), deadlock: false, release: release, outcome: str.String.from("return"), status: i32(data[0usize]), millis: ms,
+    run := Observation { jit: false, interpreted: cfg.emit == INTERPRET || (cfg.interp_tests && cfg.emit == EMIT_TESTS), deadlock: false, release: release, outcome: str.String.from("return"), status: i32(data[0usize]), millis: ms,
         kind: str.String.new(), file: str.String.new(), start: 0usize, end: 0usize, line: 0u64, col: 0u64, message: str.String.new(),
         thread: None, trace: None, coverage: coverage, output: captured, truncated: data[3usize] != 0u8, different: data[4usize] != 0u8 }
     if data[2usize] != 0u8 {

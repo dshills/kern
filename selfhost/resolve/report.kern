@@ -38,7 +38,7 @@ impl Observation {
         o.push(125u8)
     }
     func write_streams(view self, o: edit[str.String]) {
-        configuration(self.release, self.interpreted, o)
+        if self.jit { o.push_str("{\"engine\":\"jit\",\"opt\":\"debug\"") } else { configuration(self.release, self.interpreted, o) }
         o.push_str(",\"outcome\":")
         json.write_string(self.outcome.as_view(), o)
         o.push_str(",\"status\":")

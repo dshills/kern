@@ -26,8 +26,9 @@ impl DevSession {
                             if field.key.equals("engine") {
                                 match field.value {
                                     Text(s) => {
-                                        if !s.equals("interp") && !s.equals("native") { return false }
+                                        if !s.equals("interp") && !s.equals("native") && !s.equals("jit") { return false }
                                         self.interpret = s.equals("interp")
+                                        self.jit = s.equals("jit")
                                     }
                                     _ => return false
                                 }
@@ -97,7 +98,22 @@ impl DevSession {
         for arg in self.args.as_view() { cmd.arg(arg.as_view()) }
         cmd.env_remove("KERN_ALLOC_REPORT")
         started := time.now()
-        output := cmd.output_timeout(payload.as_view(), time.seconds(cfg.timeout))?
+        var output: Option[process.Output] = None
+        match cmd.output_timeout(payload.as_view(), time.seconds(cfg.timeout)) {
+            Ok(result) => output = result
+            Err(e) => {
+                if self.jit {
+                    // A runner can have execute permission yet fail to load.
+                    // Once main was entered, preserve the original I/O error.
+                    entered := beside(binary, ".entered")
+                    if !regular(entered.as_view()) {
+                        c.errors.add("", 0usize, 0usize, "BUILD_LINK", "the JIT did not start the program; check KERN_DEV_JIT")
+                        return Ok(())
+                    }
+                }
+                return Err(e)
+            }
+        }
         elapsed := started.elapsed()
         data := Vec[u8].new()
         data.resize(5usize, 0u8)
@@ -137,10 +153,19 @@ impl DevSession {
                 }
             }
         }
+        if self.jit {
+            entered := beside(binary, ".entered")
+            if !regular(entered.as_view()) {
+                message := jit_failure(stderr.as_view())
+                c.errors.add("", 0usize, 0usize, "BUILD_LINK", message.as_view())
+                return Ok(())
+            }
+        }
         tail := start
         end := stop
         if stop - start > 65536usize { tail = stop - 65536usize; end = start + 65536usize }
         run := observe(cfg, data.as_view(), stderr.as_view()[tail:stop], c.graph.release, elapsed.as_millis(), 0usize, trapped)
+        run.jit = self.jit
         if !run.outcome.equals("return") { c.status = 1i32 }
         c.extra.push_str(",\"run\":")
         run.write_streams(c.extra)
