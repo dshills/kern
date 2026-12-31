@@ -101,7 +101,7 @@ func TestSelfhostTestBacktrace(t *testing.T) {
 	write("app.kern", "module app\nfunc fail() { print_u64(1u64); trap() }\n")
 	r := dev("test")
 	expectSelection(t, r, "affected", 0, 1, 1, "fail")
-	if len(r.Result.Failures) != 1 || len(r.Result.Failures[0].Runs) != 1 || functions(r.Result.Failures[0].Runs[0]) != want {
+	if len(r.Result.Failures) != 1 || len(r.Result.Failures[0].Runs) != 1 || functions(r.Result.Failures[0].Runs[0].backtraceRecord) != want {
 		t.Fatalf("affected failure: %+v", r.Result.Failures)
 	}
 	t.Setenv("KERN_BACKTRACE", "0")

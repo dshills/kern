@@ -8,10 +8,18 @@
 //   PATH.objects  "KERNJIT1\n", then per Mach-O object its size as eight
 //                 little-endian bytes followed by the object.
 //   PATH.entered  created immediately before the application's main runs.
+//   PATH.failed   the first reason a process could not reach main.
 //
 // Without PATH.entered no application code has run, and stderr holds the
 // reason. Kern reports that as a build error. It must never retry a program
 // that was entered. A program that starts itself again finds the same files.
+//
+// A bundle that starts with "KERNTST1\n" holds a test program. Kern starts
+// one process per test, so a shared file cannot say which of them reached
+// main. Each process that Kern watches (--kern-observed) leads a process
+// group and writes a ready line to stderr instead. A test can relaunch
+// itself through argv[0]. If that process cannot link, PATH.failed
+// keeps the failure from being mistaken for a test result.
 //
 // Every process runs one program and exits with it. The linked memory is
 // never released, since detached threads and atexit handlers may use it.
@@ -29,6 +37,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -149,9 +158,15 @@ std::vector<ThreadData> &thread_data = *new std::vector<ThreadData>;
 uint64_t thread_size = 0, thread_align = 16;
 pthread_key_t thread_key;
 
+std::string &self = *new std::string;
+
 [[noreturn]] void fail(const Twine &reason) {
     std::string text = ("kern-jit-runner: " + reason + "\n").str();
     (void)!write(STDERR_FILENO, text.data(), text.size());
+    if (!self.empty()) {
+        int fd = open((self + ".failed").c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) (void)!write(fd, text.data(), text.size());
+    }
     _exit(125);
 }
 
@@ -393,9 +408,10 @@ StringRef read_bundle(const std::string &path) {
 
 using Main = int (*)(int, char **);
 
-Main link(const std::string &self) {
+Main link(bool &testing) {
     StringRef rest = read_bundle(self + ".objects");
-    if (!rest.consume_front("KERNJIT1\n")) fail("not a Kern object bundle");
+    testing = rest.consume_front("KERNTST1\n");
+    if (!testing && !rest.consume_front("KERNJIT1\n")) fail("not a Kern object bundle");
     auto pool = std::make_shared<orc::SymbolStringPool>();
     Triple triple("arm64-apple-macosx");
     Program program(std::make_unique<LinkGraph>("kern", pool, triple, SubtargetFeatures(), aarch64::getEdgeKindName));
@@ -438,6 +454,23 @@ Main link(const std::string &self) {
     return entry->getAddress().toPtr<Main>();
 }
 
+// The driver normally enforces the deadline. If it dies, an isolated
+// test group cannot be left running forever. A kqueue would expose an
+// extra descriptor to the guest. Most tests finish before the first wake.
+void watch_driver(pid_t parent) {
+    if (parent <= 1 || getppid() != parent) fail("test driver exited");
+    static const pid_t driver = parent;
+    pthread_t watcher;
+    int err = pthread_create(&watcher, nullptr, [](void *) -> void * {
+        while (getppid() == driver) usleep(100000);
+        // setpgid succeeded before we started. Signal only our own group.
+        kill(-getpid(), SIGKILL);
+        _exit(125);
+    }, nullptr);
+    if (err) fail(Twine("cannot start driver monitor: ") + strerror(err));
+    pthread_detach(watcher);
+}
+
 } // namespace
 
 // The first access on each thread. pthread frees the copy when it ends.
@@ -450,18 +483,31 @@ extern "C" char *kern_jit_tls_init(void) {
 }
 
 int main(int argc, char **argv) {
+    const pid_t parent = getppid();
     static Main program;
     {
         uint32_t size = 0;
         _NSGetExecutablePath(nullptr, &size);
-        std::string self(size, '\0');
-        if (_NSGetExecutablePath(self.data(), &size) != 0) fail("cannot find the executable path");
-        self.resize(strlen(self.c_str()));
-        if (self.empty() || self[0] != '/') fail("Kern starts this helper by its absolute path");
-        program = link(self);
-        int fd = open((self + ".entered").c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd < 0) fail(Twine("cannot record the start: ") + strerror(errno));
-        close(fd);
+        std::string path(size, '\0');
+        if (_NSGetExecutablePath(path.data(), &size) != 0) fail("cannot find the executable path");
+        path.resize(strlen(path.c_str()));
+        if (path.empty() || path[0] != '/') fail("Kern starts this helper by its absolute path");
+        self = path;
+        bool testing = false;
+        program = link(testing);
+        if (testing) {
+            static const char ready[] = "kern-test-ready\n";
+            if (argc == 3 && strcmp(argv[1], "--kern-observed") == 0) {
+                if (setpgid(0, 0) != 0) fail(Twine("cannot isolate test: ") + strerror(errno));
+                watch_driver(parent);
+                if (write(STDERR_FILENO, ready, sizeof ready - 1) != (ssize_t)(sizeof ready - 1))
+                    fail(Twine("cannot start a test: ") + strerror(errno));
+            }
+        } else {
+            int fd = open((self + ".entered").c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) fail(Twine("cannot record the start: ") + strerror(errno));
+            close(fd);
+        }
         errno = 0;
     }
     exit(program(argc, argv));

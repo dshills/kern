@@ -238,9 +238,9 @@ one helper while the session is open.
 
 ## Optional in-memory runs on Apple silicon
 
-macOS spends about 60 ms on the first launch of each new executable. For
-`run` requests in a self-hosted debug session, a helper can link the
-compiled objects in memory instead. In our
+macOS spends about 60 ms on the first launch of each new executable. In a
+self-hosted debug session, a helper can link the compiled objects in memory
+instead. This works for `run` requests and for [tests](#in-memory-tests). In our
 [paired runs](reports/dev.md#in-memory-runs-on-macos) an edit reached its
 output 70 to 95 ms sooner. Plain reruns are faster with the native engine.
 
@@ -260,7 +260,7 @@ Then ask for the engine by name on each request.
 run {"engine":"jit","args":["func main","main.kern"]}
 ```
 
-The reply has `run.engine` set to `jit`. Setting the variable changes
+The reply has `run.engine` set to `jit`. Setting the variable alone changes
 nothing for `run`, `test` or `build`. Use the absolute path of a trusted
 helper. It combines well with the persistent LLVM worker above.
 
@@ -278,9 +278,42 @@ Expect these differences from a native executable.
   has no symbols for the program. Use `kern debug` or a native run.
 - `total` in a `KERN_ALLOC_REPORT` can differ slightly. It counts each
   reallocation that moved, and LLVM has already used the heap.
-- Release sessions, tests, C companions and other hosts are unsupported.
+- Release sessions, C companions and other hosts are unsupported.
 - The helper rejects objects that need a loader, for example C constructors
   or Objective-C metadata. Kern's own objects have none.
+
+### In-memory tests
+
+Choose the engine for a session's tests when you start it. This also works
+in watch mode, without `--stdio`.
+
+```sh
+../../dist/bootstrap/kern dev --engine=jit --affected
+```
+
+In [prototype measurements](reports/dev.md#in-memory-tests-on-macos) an edit to
+krg reached its test results in 29 ms instead of 99. Test records have
+`engine` set to `jit`. Verdicts, trap locations, backtraces and captured
+output match the native engine. Application requests in the same session
+still choose their own engine.
+
+Each test gets a fresh process and links the program again, so a crash,
+an exit or a leaked thread stays with its test. The `--timeout` deadline
+includes linking and ends the test's whole process group. A monitor
+thread checks every 100 ms for driver exit so an interrupted session
+does not leave a running test behind. If any helper
+process fails to load the program, the request reports a diagnostic and no
+test results, even if other tests finished. Kern does not repeat them.
+
+Prefer the native engine in these cases.
+
+- **Repeated runs without an edit.** macOS already knows the executable.
+- **Property suites with many trials.** Trials run one after another, and
+  each links the program. With 100 trials of a tiny program in total, an
+  edit took 677 ms instead of 452.
+
+`--fuzz`, `--clock-ns`, `--once`, `--opt=release` and `det_sched` tests are
+rejected with `--engine=jit`. `kern test` does not accept it.
 
 ## Property tests
 

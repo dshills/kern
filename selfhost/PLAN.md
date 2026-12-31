@@ -1084,6 +1084,13 @@ file just before `main`. Without the marker the request fails with a
 diagnostic. With it the run is final, whatever its status. The driver
 never retries or changes engines. Native and in-memory requests share
 cached objects, so a later `build` only links.
+`dev --engine=jit` runs a session's tests the same way. The driver starts
+one runner per test and supervises it with the
+[interpreter's trial code](resolve/trial_io.kern), which provides the
+process group, deadline and bounded capture. A ready line on stderr
+replaces the marker file, since tests run in parallel. A runner that fails
+inside a test's own child leaves `suite.failed`, and the request then
+reports a diagnostic instead of test results.
 
 The [optional LLD worker](../docs/dev.md#optional-persistent-linker) accepts
 the current arguments for a validated native link. It runs in a separate

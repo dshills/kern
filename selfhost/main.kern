@@ -63,6 +63,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("For Wasm or freestanding projects, use --check-only or send check over --stdio.\n")
         message.push_str("In a persistent test session, --affected selects tests after edits. Add --explain to see why.\n")
         message.push_str("Use --engine=interp to run tests without Clang. --clock-ns=N starts each trial at N nanoseconds.\n")
+        message.push_str("On Apple silicon, --engine=jit links debug tests in memory with the helper in KERN_DEV_JIT.\n")
         message.push_str("Use --fuzz to guide property trials with coverage. Add --capture to save failures.\n")
         message.push_str("With --stdio send one command per line (check, test, capture, run, build).\n")
         message.push_str("Use run {\"engine\":\"interp\"} to run an application without Clang.\nEach reply is JSON. Set -o PATH for build. Close stdin to finish.\n")

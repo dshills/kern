@@ -33,6 +33,12 @@ struct TrialLog nocopy {
 }
 
 impl TrialLog {
+    // The worker writes the marker itself, just before the guest starts.
+    func entered(view self) -> bool {
+        ready := trial_ready()
+        return str.starts_with(self.errors.as_view(), ready.as_view())
+    }
+
     // Keep the same five-byte header and exact overflow format as the
     // native test supervisor. Only the first configuration writes.
     func append_output(edit self, chunk: view[]u8, path: view[]u8) -> Result[(), io.IoErr] {
@@ -122,9 +128,6 @@ impl TrialLog {
                 }
             }
             if done { limit = time.after(time.millis(100u64)) }
-        }
-        if self.data.as_view()[2usize] == 0u8 && !str.starts_with(self.errors.as_view(), ready.as_view()) {
-            return Err(io.err_of(5i32))
         }
         return Ok(())
     }

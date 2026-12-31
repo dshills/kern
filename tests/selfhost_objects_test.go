@@ -49,7 +49,10 @@ exec "$REAL_CLANG" "$@"
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, compiler, append([]string{"dev", "--stdio", "-o", "product"}, extra...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "KERN_ROOT="+root, "PATH="+tools+":"+os.Getenv("PATH"), "JOBS_LOG="+logPath, "REAL_CLANG="+clang, "TMPDIR="+dir)
+	// These assertions count Clang jobs through the wrapper above. The
+	// optional workers bypass it and have separate coverage.
+	cmd.Env = append(os.Environ(), "KERN_LLVM_WORKER=", "KERN_DEV_LINKER=",
+		"KERN_ROOT="+root, "PATH="+tools+":"+os.Getenv("PATH"), "JOBS_LOG="+logPath, "REAL_CLANG="+clang, "TMPDIR="+dir)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

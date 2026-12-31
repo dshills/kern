@@ -180,7 +180,7 @@ func human_test(name: view[]u8, status: view[]u8, expected: view[]u8, runs: view
         if str.equal(status, "mismatch") && i != 0usize && !agree(runs.get(0usize), runs.get(i)) { pick = i; break }
     }
     with r := runs.get(pick) {
-        if r.interpreted { o.push_str(": interp/") } else { o.push_str(": native/") }
+        if r.interpreted { o.push_str(": interp/") } else if r.jit { o.push_str(": jit/") } else { o.push_str(": native/") }
         if r.release { o.push_str("release ") } else { o.push_str("debug ") }
         o.push_str(r.outcome.as_view())
         if r.outcome.equals("trap") {

@@ -1,15 +1,18 @@
 package tests
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dshills/kern/compiler/diag"
 )
@@ -252,6 +255,362 @@ func TestSelfhostJITNeverFallsBack(t *testing.T) {
 	})
 }
 
+// A test engine is chosen when the session starts.
+func jitTests(t *testing.T, app, tests string, args ...string) (string, func(string, string), func(string) devReply) {
+	t.Helper()
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	write("app.kern", app)
+	write("app_test.kern", tests)
+	return dir, write, nativeDev(t, dir, append([]string{"--stdio"}, args...)...)
+}
+
+// Every verdict, and everything a test can observe about its process.
+func TestSelfhostJITTestsMatchNative(t *testing.T) {
+	jitRunner(t)
+	const app = "module app\nfunc value() -> u64 { return 1u64 }\nfunc main() {}\n"
+	const src = `module app
+import "std/io"
+import "std/process"
+
+thread_local mark: u64 = 40u64
+
+func pick(xs: view[]u64, i: usize) -> u64 { return xs[i] }
+func past() { var a: [2]u64 = [1u64, 2u64]; print_u64(pick(a[:], 7usize)) }
+func deep(n: u64) -> u64 { if n == 0u64 { return 0u64 } return deep(n + 1u64) + n }
+func bump(n: u64) -> u64 { mark = mark + n; return mark }
+
+func test_pass() { expect(value() == 1u64) }
+func test_expect() { print_str("before"); expect(value() == 2u64) }
+func test_bounds() { past() }
+func test_stack() { print_u64(deep(1u64)) }
+func test_exit() { exit(125i32) }
+func test_signal() {
+    args := io.args()
+    expect(args.len() == 1usize)
+    cmd := process.Command.new("/bin/sh")
+    cmd.arg("-c")
+    cmd.arg("kill -9 $PPID")
+    match cmd.output("") { Ok(o) => {}; Err(e) => {} }
+}
+//! expect: trap bounds
+func test_trap() { past() }
+//! expect: trap overflow
+func test_wrong_trap() { past() }
+//! expect: trap bounds
+func test_no_trap() { print_str("calm") }
+// Only a fresh process starts from 40.
+func test_fresh_a() { expect(bump(1u64) == 41u64) }
+func test_fresh_b() { expect(bump(1u64) == 41u64) }
+func test_thread() {
+    match thread.spawn(bump, 2u64) { Ok(h) => expect(h.join() == 42u64); Err(e) => expect(false) }
+}
+func test_stdin() { match io.read_stdin() { Ok(data) => expect(data.len() == 0usize); Err(e) => expect(false) } }
+// Fails on purpose, to report the descriptors a test starts with.
+func test_files() { match io.list_dir("/dev/fd") { Ok(names) => print_u64(u64(names.len())); Err(e) => {} }; expect(false) }
+func test_again() {
+    args := io.args()
+    cmd := process.Command.new(args.get(0usize).as_view())
+    cmd.arg("0")
+    match cmd.output("") { Ok(o) => expect(o.status.success()); Err(e) => expect(false) }
+}
+func test_long() { for i in 0usize..9000usize { print_str("0123456789") }; expect(false) }
+//! prop: cases=5
+func test_prop(x: u16) { expect(x < 60000u16) }
+//! prop: cases=5
+func test_holds(x: u16) { expect(u64(x) < 65536u64) }
+`
+	reports := map[string]string{}
+	for _, engine := range []string{"native", "jit"} {
+		dir, _, dev := jitTests(t, app, src, "--backtrace", "--engine="+engine)
+		for i := range 2 {
+			r := dev("test")
+			if r.OK || len(r.Diagnostics) != 0 || r.Result.Reused != (i == 1) {
+				t.Fatalf("%s: %+v %v", engine, r.Result, r.Diagnostics)
+			}
+			if i == 0 && (r.Result.Tests.Pass != 8 || r.Result.Tests.Fail != 10) {
+				t.Errorf("%s: %+v", engine, r.Result.Tests)
+			}
+			var text strings.Builder
+			for _, f := range r.Result.Failures {
+				fmt.Fprintf(&text, "%s %s %+v\n", f.Name, f.Status, f.Prop)
+				for _, run := range f.Runs {
+					if run.Engine != engine {
+						t.Errorf("%s ran on %s", f.Name, run.Engine)
+					}
+					run.Engine = ""
+					fmt.Fprintf(&text, "  %+v\n", run)
+				}
+			}
+			key := fmt.Sprint(i)
+			if engine == "native" {
+				reports[key] = text.String()
+			} else if reports[key] != text.String() {
+				t.Errorf("engines differ in cycle %d\nnative\n%s\njit\n%s", i, reports[key], text.String())
+			}
+		}
+		if left, err := filepath.Glob(filepath.Join(dir, "kern-dev-*", "suite.*")); err != nil || len(left) != 0 {
+			t.Errorf("%s: inputs left behind: %v %v", engine, left, err)
+		}
+	}
+}
+
+// The deadline ends the whole process group and still reports the output.
+func TestSelfhostJITTestDeadline(t *testing.T) {
+	jitRunner(t)
+	const src = `module app
+import "std/process"
+import "std/time"
+func test_slow() {
+    print_str("waiting")
+    cmd := process.Command.new("/bin/sh")
+    cmd.arg("-c")
+    cmd.arg("sleep 3; : > survived")
+    match cmd.output("") { Ok(o) => {}; Err(e) => {} }
+}
+func test_quick() { expect(true) }
+`
+	dir, _, dev := jitTests(t, "module app\nfunc main() {}\n", src, "--timeout=1", "--engine=jit")
+	started := time.Now()
+	r := dev("test")
+	if r.OK || len(r.Diagnostics) != 0 || r.Result.Tests.Pass != 1 || len(r.Result.Failures) != 1 {
+		t.Fatalf("%+v %v", r.Result, r.Diagnostics)
+	}
+	f := r.Result.Failures[0]
+	if f.Status != "timeout" || f.Runs[0].Outcome != "timeout" || f.Runs[0].Stdout != "waiting" {
+		t.Errorf("%+v", f)
+	}
+	time.Sleep(time.Until(started.Add(4 * time.Second)))
+	if _, err := os.Stat(filepath.Join(dir, "survived")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a child outlived its test: %v", err)
+	}
+}
+
+// Many workers link at once, and edits, selection and saved inputs work
+// as they do natively. The same session still runs applications natively.
+func TestSelfhostJITTestSession(t *testing.T) {
+	jitRunner(t)
+	app := func(a, b int) string {
+		return fmt.Sprintf("module app\nfunc one() -> u64 { return %du64 }\nfunc two() -> u64 { return %du64 }\nfunc main() { print_u64(two()) }\n", a, b)
+	}
+	var src strings.Builder
+	src.WriteString("module app\nfunc test_one() { expect(one() == 1u64) }\n//! prop: cases=3\nfunc test_prop(x: u8) { expect(one() != 9u64) }\n")
+	for i := range 64 {
+		fmt.Fprintf(&src, "func test_two_%d() { expect(two() == 2u64) }\n", i)
+	}
+	for _, engine := range []string{"native", "jit"} {
+		t.Run(engine, func(t *testing.T) { jitTestSession(t, engine, app, src.String()) })
+	}
+}
+
+func jitTestSession(t *testing.T, engine string, app func(int, int) string, src string) {
+	_, write, dev := jitTests(t, app(1, 2), src, "--affected", "--jobs=16", "--engine="+engine)
+	step := func(name string, pass, fail, omitted int) devReply {
+		t.Helper()
+		r := dev("test")
+		if len(r.Diagnostics) != 0 || r.Result.Tests.Pass != pass || r.Result.Tests.Fail != fail || r.Result.Omitted != omitted {
+			t.Fatalf("%s: %+v %+v %v", name, r.Result, r.Result.Tests, r.Diagnostics)
+		}
+		return r
+	}
+	step("first", 66, 0, 0)
+	if r := step("same", 66, 0, 0); !r.Result.Reused {
+		t.Errorf("unchanged program linked again: %+v", r.Result)
+	}
+	write("app.kern", app(9, 2))
+	step("fail", 0, 2, 64)
+	if r := dev("capture"); !r.OK || len(r.Result.Captured) != 1 {
+		t.Fatalf("capture: %+v %v", r.Result, r.Diagnostics)
+	}
+	write("app.kern", app(1, 2))
+	if r := step("repair", 66, 0, 0); r.Result.Regressions != 1 {
+		t.Errorf("saved case did not run: %+v", r.Result)
+	}
+	// A new case selects everything once. The next edit is narrow again.
+	write("app.kern", app(1, 3))
+	step("narrow", 0, 64, 2)
+	write("app.kern", app(1, 2))
+	step("narrow repair", 64, 0, 2)
+	if r := dev("run"); !r.OK || r.Result.Run.Engine != "native" || r.Result.Run.Stdout != "2" {
+		t.Errorf("run: %+v %v", r.Result, r.Diagnostics)
+	}
+	if r := dev(runJIT); !r.OK || r.Result.Run.Engine != "jit" || r.Result.Run.Stdout != "2" {
+		t.Errorf("run: %+v %v", r.Result, r.Diagnostics)
+	}
+	write("app.kern", "module app\nfunc main() { nope() }\n")
+	if r := dev("test"); r.OK || len(r.Diagnostics) == 0 || r.Result.Tests != nil {
+		t.Errorf("broken edit: %+v", r.Result)
+	}
+	if r := dev("check"); r.OK || len(r.Diagnostics) == 0 {
+		t.Errorf("broken check: %+v", r.Result)
+	}
+}
+
+// A helper that cannot start a test is an error, never a verdict. Fakes
+// cover ends the real runner should not have.
+func TestSelfhostJITTestsNeverGuess(t *testing.T) {
+	const app = "module app\nfunc main() {}\n"
+	const src = "module app\nfunc test_a() { expect(true) }\n//! expect: trap bounds\nfunc test_b() { trap_kind(bounds) }\n"
+	refuse := func(t *testing.T, code diag.Code, text string, args ...string) {
+		t.Helper()
+		dir, _, dev := jitTests(t, app, src, append(args, "--engine=jit")...)
+		r := dev("test")
+		if r.OK || len(r.Diagnostics) != 1 || r.Diagnostics[0].Code != code || !strings.Contains(r.Diagnostics[0].Message, text) {
+			t.Fatalf("want %s %q, got %+v %v", code, text, r.Result, r.Diagnostics)
+		}
+		if r.Result != nil && r.Result.Tests != nil {
+			t.Fatalf("a refused request has results: %+v", r.Result.Tests)
+		}
+		if left, err := filepath.Glob(filepath.Join(dir, "kern-dev-*")); err != nil || len(left) != 0 {
+			t.Fatalf("request files left behind: %v %v", left, err)
+		}
+		// Checking needs no engine.
+		if r := dev("check"); !r.OK {
+			t.Fatalf("check after a refusal: %v", r.Diagnostics)
+		}
+	}
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Setenv("KERN_DEV_JIT", "/bin/sh")
+		refuse(t, "CLI_INVALID_FLAGS", "macOS on arm64")
+		return
+	}
+	t.Run("unset", func(t *testing.T) {
+		t.Setenv("KERN_DEV_JIT", "")
+		refuse(t, "CLI_INVALID_FLAGS", "KERN_DEV_JIT")
+	})
+	t.Run("release", func(t *testing.T) {
+		t.Setenv("KERN_DEV_JIT", "/bin/sh")
+		refuse(t, "CLI_INVALID_FLAGS", "debug", "--opt=release")
+	})
+	const ready = "echo kern-test-ready >&2\n"
+	for name, c := range map[string]struct{ script, text string }{
+		"cannot-exec": {"", "KERN_DEV_JIT"},
+		"reason":      {"echo 'cannot link: x' >&2; exit 125", "cannot link: x"},
+		"passed":      {"exit 0", "did not start"},
+		"killed":      {"kill -9 $$", "did not start"},
+		"trapped":     {`echo '{"trap":{"kind":"bounds"}}' >&2; exit 134`, "did not start"},
+		"hung":        {"exec sleep 20", "--timeout"},
+		// The watched process ran but could not relaunch itself through argv[0].
+		"nested": {ready + `echo 'kern-jit-runner: cannot link: y' > "$0.failed"; exit 0`, "cannot link: y"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "helper")
+			text := "#!/bin/sh\nprintf X >> '" + path + ".calls'\n" + c.script + "\n"
+			if name == "cannot-exec" {
+				text = "#!/nonexistent/kern-interpreter\n"
+			}
+			if err := os.WriteFile(path, []byte(text), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("KERN_DEV_JIT", path)
+			refuse(t, "INTERNAL", c.text, "--timeout=1")
+			calls, err := os.ReadFile(path + ".calls")
+			if name != "cannot-exec" && (err != nil || len(calls) > 2) {
+				t.Fatalf("two tests started %d processes: %v", len(calls), err)
+			}
+		})
+	}
+}
+
+// A failed link must not become a saved counterexample.
+func TestSelfhostJITTestsCaptureNothing(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("macOS arm64 only")
+	}
+	path := filepath.Join(t.TempDir(), "helper")
+	for _, broken := range []bool{false, true} {
+		script := "#!/bin/sh\necho kern-test-ready >&2\n"
+		if broken {
+			script += "echo 'kern-jit-runner: cannot link: y' > \"$0.failed\"\n"
+		}
+		if err := os.WriteFile(path, []byte(script+"exit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("KERN_DEV_JIT", path)
+		dir, _, dev := jitTests(t, "module app\nfunc main() {}\n", "module app\n//! prop: cases=2\nfunc test_p(x: u8) { expect(true) }\n", "--capture", "--engine=jit")
+		r := dev("test")
+		saved, err := filepath.Glob(filepath.Join(dir, "kern.regressions", "*"))
+		if r.OK || err != nil || (len(saved) == 0) != broken || (len(r.Diagnostics) != 0) != broken {
+			t.Errorf("broken=%t: saved %v %v, %+v %v", broken, saved, err, r.Result, r.Diagnostics)
+		}
+	}
+}
+
+// Watch mode names the engine too, and reuses objects between cycles.
+func TestSelfhostJITTestWatch(t *testing.T) {
+	jitRunner(t)
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	write("app.kern", "module app\nfunc main() {}\n")
+	write("app_test.kern", "module app\nfunc test_a() { expect(false) }\n")
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(frontBinary(t), "dev", "--engine=jit")
+	cmd.Dir, cmd.Env = dir, append(os.Environ(), "KERN_ROOT="+root, "TMPDIR="+dir)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stop := time.AfterFunc(30*time.Second, func() { _ = cmd.Process.Kill() })
+	defer stop.Stop()
+	lines := bufio.NewScanner(out)
+	cycle := func(want ...string) {
+		t.Helper()
+		var text strings.Builder
+		for lines.Scan() {
+			text.WriteString(lines.Text() + "\n")
+			if strings.HasPrefix(lines.Text(), "[") {
+				break
+			}
+		}
+		for _, w := range want {
+			if !strings.Contains(text.String(), w) {
+				t.Errorf("no %q in\n%s", w, text.String())
+			}
+		}
+	}
+	cycle("FAIL app.test_a: jit/debug trap explicit", "FAILED")
+	write("app.kern", "module app\nfunc main() {}\n// later\n")
+	cycle("jit/debug", "objects reused")
+	write("app_test.kern", "module app\nfunc test_a() { expect(true) }\n")
+	cycle("1 passed", "test OK")
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Error(err)
+	}
+}
+
+// Options that need another engine or a session fail before any work.
+func TestSelfhostJITTestFlags(t *testing.T) {
+	bin := frontBinary(t)
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ args, text string }{
+		{"dev --stdio --engine=jit --fuzz", "--fuzz"},
+		{"dev --stdio --engine=jit --clock-ns=5", "interpreter"},
+		{"dev --stdio --engine=jit --engine=native", ""},
+		{"dev --once --engine=jit", "persistent"},
+		{"dev --check-only --engine=jit", "test mode"},
+		{"test --engine=jit", "kern dev"},
+	} {
+		cmd := exec.Command(bin, strings.Fields(c.args)...)
+		cmd.Dir, cmd.Env = t.TempDir(), append(os.Environ(), "KERN_ROOT="+root)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), c.text) || !strings.Contains(string(out), "CLI_INVALID_FLAGS") && c.text != "" {
+			t.Errorf("%s: %v %s", c.args, err, out)
+		}
+	}
+}
+
 // The runner alone, on objects the compiler would never give it.
 func TestSelfhostJITRunner(t *testing.T) {
 	runner := jitRunner(t)
@@ -365,6 +724,88 @@ int main(int argc, char **argv) {
 			}
 		})
 	}
+	t.Run("driver-exit", func(t *testing.T) {
+		// The shell stands in for the driver. Its child inherits the
+		// output pipe, so EOF proves it exited too. Bound the guest even
+		// on a broken runner to leave no persistent test process.
+		path, _ := stage(t, `#include <unistd.h>
+int main(void) { write(1, "running", 7); sleep(5); write(1, "late", 4); return 1; }`)
+		data, err := os.ReadFile(path + ".objects")
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(data, "KERNTST1\n")
+		if err := os.WriteFile(path+".objects", data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("/bin/sh", "-c", `"$1" --kern-observed 0 & read -r done`, "driver", path)
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer in.Close()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		cmd.Stdout = w
+		if err := cmd.Start(); err != nil {
+			w.Close()
+			t.Fatal(err)
+		}
+		w.Close()
+		defer cmd.Process.Kill()
+		if err := r.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var buf [7]byte
+		if _, err := io.ReadFull(r, buf[:]); err != nil || string(buf[:]) != "running" {
+			t.Fatalf("guest startup: %q, %v", buf, err)
+		}
+		if _, err := fmt.Fprintln(in, "stop"); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := r.Read(buf[:]); n != 0 || err != io.EOF {
+			t.Fatalf("guest survived driver exit: %q, %v", buf[:n], err)
+		}
+	})
+	t.Run("tests", func(t *testing.T) {
+		const src = "#include <stdio.h>\n#include <unistd.h>\nint main(void) { printf(\"%d\", getpgrp() == getpid()); return 4; }\n"
+		path, _ := stage(t, src)
+		good, err := os.ReadFile(path + ".objects")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := append([]byte("KERNTST1\n"), good[9:]...)
+		if err := os.WriteFile(path+".objects", data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Only a watched process leads a group and reports its start.
+		if out, errs, status := start(path, "--kern-observed", "0"); out != "1" || errs != "kern-test-ready\n" || status != 4 {
+			t.Errorf("watched: %q %q %d", out, errs, status)
+		}
+		if out, errs, status := start(path, "--kern-trap-test", "0"); out != "0" || errs != "" || status != 4 {
+			t.Errorf("nested: %q %q %d", out, errs, status)
+		}
+		for _, suffix := range []string{".entered", ".failed"} {
+			if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s exists: %v", suffix, err)
+			}
+		}
+		if err := os.WriteFile(path+".objects", data[:len(data)-1], 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, errs, status := start(path, "--kern-trap-test", "0"); status != 125 || !strings.Contains(errs, "truncated bundle") {
+			t.Errorf("nested failure: %q %d", errs, status)
+		}
+		if b, err := os.ReadFile(path + ".failed"); err != nil || !strings.Contains(string(b), "truncated bundle") {
+			t.Errorf("recorded %q %v", b, err)
+		}
+	})
 	t.Run("bundle", func(t *testing.T) {
 		path, _ := stage(t, "int main(void) { return 0; }\n")
 		good, err := os.ReadFile(path + ".objects")

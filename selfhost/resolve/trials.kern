@@ -202,7 +202,8 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
     match cfg.seed { Some(seed) => test.property.seed = seed; None => {} }
     // Older runner sources and other configurations keep the one-shot
     // path. The handshake occurs before a test can start.
-    if cfg.dev && cfg.companions.len() == 0usize && !cfg.guided && !cfg.interp_tests && !cfg.dual_tests && cfg.opt != 0usize &&
+    // A session with --engine=jit has no native supervisor to reuse.
+    if cfg.dev && !cfg.jit_tests && cfg.companions.len() == 0usize && !cfg.guided && !cfg.interp_tests && !cfg.dual_tests && cfg.opt != 0usize &&
        trials.modes.len() == 1usize && test.property.cases > 1usize {
         match start_series(debug, trials.timeout.as_view(), test.ordinal) {
             Ok(worker) => trials.series.push(worker)

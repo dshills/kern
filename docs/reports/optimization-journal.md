@@ -533,3 +533,52 @@ independent compiler rebuild benchmark with the rebuilt compiler itself,
 2137.60 ms Kern vs 1310.18 ms Go, or 1.63×. Focused Mac cache tests and
 Linux dev, property and observation tests passed. Program.dump_function
 is now the largest individual LLVM cost in the Linux trace.
+
+## 2026-12-31 · Opt-in JIT tests on Apple silicon
+
+Integrated the isolated ORC test path from bae84c7, including the fix
+that keeps JIT properties out of the native property supervisor. The
+default remains native. Each trial links in a fresh process. A missing
+startup marker rejects the request, and a deadline before startup now
+identifies --timeout. The benchmark accepts --test-engine jit and
+distinguishes JIT results in JSON, CSV and rendered summaries.
+
+The first integrated run of the shifted-line krg protocol took
+29.29 ms for a failure and 29.18 for a repair (10 rounds, two warmups).
+Review then reproduced an orphaned looping test when an editor killed
+the driver. Monitoring the parent with kqueue passed that regression
+but exposed an eighth descriptor instead of seven to the guest. The
+final monitor uses a detached thread checking the parent every 100 ms,
+and terminates the isolated test group if the driver exits. The parity
+suite passed with the original descriptor count. Skipping the empty
+stdin writer thread had no consistent benefit and was discarded.
+
+Six alternating pairs on a heavily loaded M4 Pro after that repair,
+both workers enabled, medians in ms. All application results matched
+after excluding engine, timing and cache details.
+
+| Workload | Native | JIT |
+| --- | ---: | ---: |
+| krg failing edit | 120.44 | 42.57 |
+| krg repair | 125.99 | 44.96 |
+| krg unchanged, 12 tests | 16.18 | 25.81 |
+| Four small tests, edit | 87.88 | 16.07 |
+| 16 expected traps, edit | 105.23 | 31.38 |
+| Four properties × 25 cases, edit | 632.34 | 963.58 |
+
+The one-minute load average exceeded 30 on 14 CPUs. The shifted-line
+recheck measured 45.96/41.30 ms across eight rounds. These runs cannot
+isolate the cost of monitoring. The 25 ms edit goal is still open.
+Each property case pays for linking again. Prefer native for that use.
+
+The Mac JIT tests passed, including driver exit, timeout reporting and
+native parity. Four object-count tests expected ordinary Clang jobs
+and failed when run with the optional LLVM worker exported. The broad
+Mac dev suite passed with those optional workers unset. Linux verified
+all three LLVM outputs, matching stage 2 and 3 binaries and 168 compiler
+tests with zero live allocations. Linux does not run the Apple JIT.
+
+The Clang job-count fixture now explicitly selects ordinary Clang in
+its subprocess. That group and the separate LLVM worker and fast linker
+groups passed together with both helpers exported in the parent. Linux
+dev, JIT flag rejection, observation and property tests also passed.

@@ -212,7 +212,11 @@ func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Opti
     started := time.now()
     log := collect_trial(cmd, cfg.trial_input(release), cfg.timeout, spill, !release || cfg.opt == RELEASE_BUILD)?
     offset := 0usize
-    if log.data.as_view()[2usize] == 0u8 { ready := trial_ready(); offset = ready.len() }
+    if log.data.as_view()[2usize] == 0u8 {
+        if !log.entered() { return Err(io.err_of(5i32)) }
+        ready := trial_ready()
+        offset = ready.len()
+    }
     row := observe(cfg, log.data.as_view(), log.errors.as_view()[offset:], release, started.elapsed().as_millis(), 0usize, false)
     row.interpreted = true
     if len(hits) != 0usize {

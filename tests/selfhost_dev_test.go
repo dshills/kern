@@ -43,7 +43,13 @@ type devReply struct {
 		Failures []struct {
 			Name, Status string
 			Prop         *testrun.PropResult
-			Runs         []backtraceRecord
+			Runs         []struct {
+				backtraceRecord
+				Engine, Outcome, Stdout string
+				Status                  int
+				Trap                    any
+				Truncated               bool `json:"stdout_truncated"`
+			}
 		}
 		Cases       int `json:"property_cases"`
 		Retries     int `json:"property_retries"`

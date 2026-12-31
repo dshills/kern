@@ -197,6 +197,8 @@ func observe_suite_at(cfg: view[Driver], root: view[]u8, debug: view[]u8, releas
         runs := run_property(cfg, tests.at(i), debug, release, path.as_view())?
         with row := rows.at(i) { row = runs }
     }
+    // A program that never linked is no evidence against a property.
+    if cfg.jit_tests && jit_reason(probes).len() != 0usize { return Ok(rows) }
     if cfg.capture { capture_cases(cfg, root, tests, rows, errors) }
     return Ok(rows)
 }
@@ -277,6 +279,7 @@ func run_observed(cfg: view[Driver], binary: view[]u8, path: view[]u8, ordinal: 
         if !cfg.dual_tests && cfg.opt != 0usize { return vm_observation(cfg, ordinal, release, None, property, tape, "", "") }
         return vm_observation(cfg, ordinal, release, None, property, tape, "", path)
     }
+    if cfg.jit_tests { return jit_observation(cfg, binary, ordinal, property, tape) }
     index := str.String.new()
     index.push_u64(u64(ordinal))
     cmd := process.Command.new(binary)

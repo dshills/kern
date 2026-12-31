@@ -160,7 +160,7 @@ impl DevCycle {
                 if retries != 1usize { self.extra.push(115u8) }
             }
             if self.cached {
-                if cfg.interp_tests { self.extra.push_str(" · interpreter program reused") } else { self.extra.push_str(" · native binary reused") }
+                if cfg.interp_tests { self.extra.push_str(" · interpreter program reused") } else if cfg.jit_tests { self.extra.push_str(" · objects reused") } else { self.extra.push_str(" · native binary reused") }
             }
             self.extra.push(10u8)
         }

@@ -261,6 +261,52 @@ KERN_DEV_LINKER="$PWD/dist/bootstrap/kern-lld-worker" \
   python3 bench/dev/jit.py --rounds 16 > jit.csv
 ```
 
+### In-memory tests on macOS
+
+On 31 December 2026 we ran the same comparison for tests on the M4 Pro.
+These measurements precede the driver-exit monitor. See the
+[performance journal](optimization-journal.md) for the integrated runs.
+Each cell shows median request-to-result time in milliseconds for native
+and in-memory tests. The [worker runs](dev/m4pro-jit-tests-workers.csv)
+have 16 pairs and the [default runs](dev/m4pro-jit-tests-default.csv) 12.
+
+| Suite | Tests run | Edit, workers | Edit, default | Rerun, workers |
+| --- | ---: | ---: | ---: | ---: |
+| krg, affected, broken | 4 | 98.54 → 29.24 | 218.47 → 106.97 | |
+| krg, affected, repaired | 4 | 99.34 → 29.45 | 205.32 → 120.91 | |
+| krg, all | 12 | 105.64 → 31.15 | 203.45 → 119.55 | 8.36 → 14.99 |
+| Tiny | 4 | 81.56 → 9.58 | 173.70 → 59.96 | 6.61 → 6.65 |
+| Tiny | 64 | 107.75 → 43.21 | 227.99 → 140.94 | 31.72 → 37.95 |
+| Expected traps | 16 | 82.49 → 18.11 | 179.24 → 70.77 | 13.40 → 13.93 |
+| Properties, 25 cases each | 4 | 452.04 → 677.09 | 432.77 → 634.71 | 386.47 → 676.10 |
+
+Without the properties, 166 of 168 edits finished sooner in memory. With
+the workers, reruns were usually slower. Properties were slower in all 28
+edits. Their 100 trials run one after another. The native engine keeps one
+supervisor per property and relaunches a known executable, while each
+trial in memory links the program again.
+
+The host was busy. The one-minute load average on 14 cores reached 28 by
+the end of the default runs, which inflates both engines' times there.
+The [benchmark](../../bench/dev/jit_tests.py) alternates the engines, gives
+each different constants and requires equal results apart from engine and
+time.
+
+A native test starts two processes from the test executable. The first
+supervises the second. In memory that would link the program twice, so
+the driver supervises the test directly, as it does for interpreted tests.
+Each watched process writes a line to stderr just before `main`. Without
+that line there is no result to report. A test can start another copy of itself
+through argument zero. If that copy cannot link, it leaves a file and
+Kern reports the link error. The runner watches the driver for exit and
+terminates its test group if the driver dies.
+
+```sh
+KERN_LLVM_WORKER="$PWD/dist/bootstrap/kern-llvm-worker" \
+KERN_DEV_LINKER="$PWD/dist/bootstrap/kern-lld-worker" \
+  python3 bench/dev/jit_tests.py --rounds 16 > jit-tests.csv
+```
+
 ### Persistent LLD
 
 On 31 December 2026 we compared the default linker with the

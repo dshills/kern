@@ -8,7 +8,7 @@
 |---|---|---|
 | `selfhost` | Kern compiling itself (`selfhost/main.kern`) in `check`, `debug`, and `release` modes | `check` JSON `ok` with zero diagnostics; every built `debug`/`release` compiler executes `--version` and `check` on a scratch `.kern` probe; asserts no `kern-llvm-v1` cache leak |
 | `krg-release` | Clean `--opt=release` build of real `tools/krg` in a disposable copy | Executes every built `krg` binary across 6 deterministic search queries (literal, case-folded, regex, `.gitignore` tree search, positive/negative `-g` glob search, absent-pattern exit `1`) and asserts identical combined SHA-256 across all builds |
-| `krg-edit-test` | Persistent `kern dev --stdio --affected` native fail/repair cycle on real `tools/krg/literal.kern` (`krg.ascii_lower`) with varying **newline shifts** on every edit | Verifies cold initial full run, clean compile + native failure + affected omission on fail edits, clean native pass + affected omission on repair edits, `binary_reused == false`, nonzero `line_delta` on every transition, and object/support cache counts |
+| `krg-edit-test` | Persistent `kern dev --stdio --affected` fail/repair cycle (native by default) on real `tools/krg/literal.kern` (`krg.ascii_lower`) with varying **newline shifts** on every edit | Verifies cold initial full run, clean compile + selected engine failure + affected omission on fail edits, clean pass + affected omission on repair edits, `binary_reused == false`, nonzero `line_delta` on every transition, and object/support cache counts |
 | `go-kern` | Matched Go and Kern generated compile-stress programs (`bench/dev/realworld_gen.py`, ported from `bench/compile_stress/gen.go`) in paired alternating `debug` and `release` rounds | Uses isolated pre-warmed stdlib/runtime caches (`GOCACHE` for Go with a unique module per build; `XDG_CACHE_HOME` for Kern with no `--cache`); executes **every** Go and Kern binary and checks the exact runtime checksum (`checksum=12749891652333117353` at `--scale 1`) |
 
 ## Quick Usage
@@ -90,3 +90,14 @@ one warmup pair, build order alternates for five pairs by default.
 Cache preparation, digest checks, version checks and compiling a small
 probe with each new compiler are outside the timed interval. Unstable
 binary digests within either series fail the run.
+
+## Testing in memory on Apple silicon
+
+Build the [optional runner](../../docs/dev.md#in-memory-tests) and set
+`KERN_DEV_JIT` to its absolute path. Add `--test-engine jit` to
+`realworld.py --workloads krg-edit-test` to repeat the same shifted-line
+edit protocol with in-memory linking. JSON records the engine and CSV
+uses `dev-affected-jit`. Older reports without this field describe the
+native engine. The harness verifies the engine of every failed run.
+Use `jit_tests.py` to interleave the two engines and check parity across
+different suite sizes, unchanged reruns, expected traps and properties.

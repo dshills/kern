@@ -37,6 +37,7 @@ func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
     // One lazy host lookup shared by the application and test snapshots.
     host := str.String.new()
     session := new_dev(cfg.opt)
+    session.jit = cfg.jit_tests
     if cfg.stdio {
         app := new_dev(cfg.opt)
         input := io.BufReader[io.Stdin].new(io.stdin())

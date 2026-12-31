@@ -18,7 +18,7 @@ struct Driver nocopy {
     clock: Option[u64]
     hit_path: str.String; hit_bytes: usize
     debug_trial: Vec[u8]; release_trial: Vec[u8]
-    auto_tests: bool; dual_tests: bool; skip_native: bool; interp_tests: bool; deterministic: bool; det_runs: usize; det_seed: Option[u64]; trial: Option[usize]; trial_tag: Option[u64]
+    auto_tests: bool; dual_tests: bool; skip_native: bool; interp_tests: bool; jit_tests: bool; deterministic: bool; det_runs: usize; det_seed: Option[u64]; trial: Option[usize]; trial_tag: Option[u64]
     cases: usize; seed: Option[u64]; capture: bool; replay: bool; guided: bool; tape: Vec[u64]
     machine: bool; wire: str.String; write_format: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
     filter: TestFilter; flag_error: str.String; target: str.String
@@ -56,7 +56,7 @@ func new_driver(cmd: view[]u8) -> Driver {
     if debugger || profile || str.equal(cmd, "emit-llvm") || str.equal(cmd, "build") || str.equal(cmd, "run") { emit = EMIT_LLVM }
     if str.equal(cmd, "emit-tests") || str.equal(cmd, "test") { emit = EMIT_TESTS }
     dev := str.equal(cmd, "dev")
-    return Driver { hit_path: str.String.new(), hit_bytes: 0usize, clock: None, debug_trial: Vec[u8].new(), release_trial: Vec[u8].new(), auto_tests: false, dual_tests: false, skip_native: false, interp_tests: false, deterministic: false, det_runs: 0usize, det_seed: None, trial: None, trial_tag: None,
+    return Driver { hit_path: str.String.new(), hit_bytes: 0usize, clock: None, debug_trial: Vec[u8].new(), release_trial: Vec[u8].new(), auto_tests: false, dual_tests: false, skip_native: false, interp_tests: false, jit_tests: false, deterministic: false, det_runs: 0usize, det_seed: None, trial: None, trial_tag: None,
         image: new_image(), rules: NameTable.new(), baseline: str.String.new(), update: false, reach_roots: Vec[str.String].new(), ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
         guided: false, machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
@@ -159,6 +159,14 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 if engine { return false }
                 engine = true
                 cfg.interp_tests = str.equal(arg, "--engine=interp")
+            } else if cfg.test && str.equal(arg, "--engine=jit") {
+                if engine { return false }
+                if !cfg.dev {
+                    cfg.flag_error = str.String.from("--engine=jit requires kern dev")
+                    return false
+                }
+                engine = true
+                cfg.jit_tests = true
             } else if cfg.test && str.starts_with(arg, "--clock-ns=") {
                 match cfg.clock { Some(n) => return false; None => {} }
                 cfg.clock = str.parse_u64(arg[11usize:])
@@ -345,6 +353,14 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
     }
     if cfg.dev {
         if cfg.stdio { cfg.machine = true }
+        if cfg.jit_tests && cfg.guided {
+            cfg.flag_error = str.String.from("--fuzz needs the native engine or the interpreter")
+            return false
+        }
+        if cfg.jit_tests && cfg.once {
+            cfg.flag_error = str.String.from("--engine=jit requires a persistent test session")
+            return false
+        }
         if cfg.check && (cfg.backtrace || cfg.trim_prefix.len() != 0usize) {
             cfg.flag_error = str.String.from("--backtrace and --trim-paths require code generation")
             return false
@@ -370,7 +386,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
         selected := false
         match cfg.seed { Some(seed) => selected = true; None => {} }
         match cfg.filter.pattern { Some(pat) => selected = true; None => {} }
-        if (cfg.check || cfg.build) && (cfg.interp_tests || cfg.capture || cfg.replay || cfg.guided || cfg.cases != 0usize || selected) {
+        if (cfg.check || cfg.build) && (cfg.interp_tests || cfg.jit_tests || cfg.capture || cfg.replay || cfg.guided || cfg.cases != 0usize || selected) {
             cfg.flag_error = str.String.from("test options require test mode")
             return false
         }

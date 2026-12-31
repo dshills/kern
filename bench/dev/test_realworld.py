@@ -81,6 +81,18 @@ class TestKrgEditTransforms(unittest.TestCase):
 
 
 class TestReportReuse(unittest.TestCase):
+    def test_jit_results_are_distinct_from_legacy_native_reports(self):
+        edit = {"initial": {"elapsed_ns": 100}, "samples": [{"phase": "fail"}],
+                "summary": {"initial_ms": 1.0}}
+        report = {"workloads": {"krg-edit-test": edit}}
+        for engine, label, mode in (("native", "krg dev initial", "dev-affected"),
+                                    ("jit", "krg dev jit initial", "dev-affected-jit")):
+            if engine == "jit":
+                edit["engine"] = engine
+            self.assertEqual([row[1] for row in realworld.flatten_csv_rows(report)], [mode, mode])
+            self.assertEqual(realworld.extract_metric_map(report)[0][0], label)
+
+
     def test_flatten_csv_and_multi_report_summary(self):
         sample_report = {
             "schema_version": 1,

@@ -4,7 +4,7 @@
 Workloads:
   selfhost       Kern compiling itself (selfhost/main.kern: check, debug, release)
   krg-release    Real tools/krg clean release build + deterministic search verification
-  krg-edit-test  Real tools/krg persistent native dev --affected fail/repair with newline shifts
+  krg-edit-test  Real tools/krg persistent dev --affected fail/repair with newline shifts
   go-kern        Matched Go/Kern generated stress workload with isolated stdlib/runtime caches,
                  verifying the runtime checksum on every single build
 
@@ -626,7 +626,7 @@ def run_krg_release(
 
 
 # ============================================================================
-# WORKLOAD 3: krg-edit-test (native affected fail/repair with newline shifts)
+# WORKLOAD 3: krg-edit-test (affected fail/repair with newline shifts)
 # ============================================================================
 
 KRG_LITERAL_ANCHOR = (
@@ -674,6 +674,7 @@ def run_krg_edit_test(
     scratch: Path,
     rounds: int,
     warmups: int,
+    engine: str = "native",
 ) -> Dict[str, Any]:
     work = scratch / "krg-edit-test"
     work.mkdir(parents=True, exist_ok=True)
@@ -687,7 +688,7 @@ def run_krg_edit_test(
     prev_lines = original.count("\n")
 
     proc = subprocess.Popen(
-        [str(compiler), "dev", "--stdio", "--affected"],
+        [str(compiler), "dev", "--stdio", "--affected"] + (["--engine=jit"] if engine == "jit" else []),
         cwd=str(krg_src),
         env=env,
         stdin=subprocess.PIPE,
@@ -714,7 +715,7 @@ def run_krg_edit_test(
     try:
         init_ns, init_reply = send_test()
         if not init_reply.get("ok") or init_reply.get("diagnostics"):
-            raise RuntimeError("krg initial native test failed: %r" % (init_reply,))
+            raise RuntimeError("krg initial test failed: %r" % (init_reply,))
         init_res = init_reply["result"]
         init_tests = init_res["tests"]
         init_pass = int(init_tests["pass"])
@@ -752,7 +753,7 @@ def run_krg_edit_test(
             fail_ns, fail_reply = send_test()
             fail_res = fail_reply["result"]
             if fail_reply.get("ok") or fail_reply.get("diagnostics"):
-                raise RuntimeError("Expected clean compile + native test failure, got: %r" % (fail_reply,))
+                raise RuntimeError("Expected clean compile + test failure, got: %r" % (fail_reply,))
             if fail_res.get("binary_reused"):
                 raise RuntimeError("Fail edit unexpectedly reused binary: %r" % (fail_res,))
             f_tests = fail_res["tests"]
@@ -769,8 +770,8 @@ def run_krg_edit_test(
                 raise RuntimeError("Failure detail count mismatch: %r" % (fail_res,))
             for failure in failures:
                 runs = failure.get("runs") or []
-                if not runs or not any(r.get("engine") == "native" for r in runs):
-                    raise RuntimeError("Expected native engine failure record: %r" % (failure,))
+                if not runs or not all(r.get("engine") == engine for r in runs):
+                    raise RuntimeError("Expected %s engine failure record: %r" % (engine, failure))
             f_obj = fail_res.get("objects") or {}
             fail_row = {
                 "round": run_num,
@@ -807,7 +808,7 @@ def run_krg_edit_test(
             rep_ns, rep_reply = send_test()
             rep_res = rep_reply["result"]
             if not rep_reply.get("ok") or rep_reply.get("diagnostics"):
-                raise RuntimeError("Expected passing native repair test, got: %r" % (rep_reply,))
+                raise RuntimeError("Expected passing repair test, got: %r" % (rep_reply,))
             if rep_res.get("binary_reused"):
                 raise RuntimeError("Repair edit unexpectedly reused binary: %r" % (rep_res,))
             r_tests = rep_res["tests"]
@@ -896,6 +897,7 @@ def run_krg_edit_test(
     return {
         "status": "ok",
         "source_dir": "tools/krg",
+        "engine": engine,
         "edit_file": "literal.kern",
         "edit_function": "krg.ascii_lower",
         "initial": initial_record,
@@ -1214,11 +1216,12 @@ def flatten_csv_rows(report: Dict[str, Any]) -> List[List[Any]]:
 
     if "krg-edit-test" in workloads:
         w = workloads["krg-edit-test"]
+        mode = "dev-affected-jit" if w.get("engine") == "jit" else "dev-affected"
         init = w.get("initial")
         if init:
             rows.append([
                 "krg-edit-test",
-                "dev-affected",
+                mode,
                 "kern",
                 "initial",
                 0,
@@ -1236,7 +1239,7 @@ def flatten_csv_rows(report: Dict[str, Any]) -> List[List[Any]]:
         for s in w.get("samples", []):
             rows.append([
                 "krg-edit-test",
-                "dev-affected",
+                mode,
                 "kern",
                 s.get("phase", ""),
                 s.get("round", ""),
@@ -1294,13 +1297,14 @@ def extract_metric_map(report: Dict[str, Any]) -> List[Tuple[str, str]]:
 
     if "krg-edit-test" in workloads:
         s = workloads["krg-edit-test"].get("summary", {})
+        prefix = "krg dev jit" if workloads["krg-edit-test"].get("engine") == "jit" else "krg dev"
         if s.get("initial_ms") is not None:
-            items.append(("krg dev initial", "%.2f ms" % s["initial_ms"]))
+            items.append((prefix + " initial", "%.2f ms" % s["initial_ms"]))
         for phase in ("fail", "repair"):
             m = s.get(phase, {})
             if m.get("median_ms") is not None:
                 items.append((
-                    "krg dev %s (shifted)" % phase,
+                    prefix + " %s (shifted)" % phase,
                     "%.2f ms (hits %s/%s, omit %s)" % (
                         m["median_ms"],
                         m.get("median_object_hits"),
@@ -1429,6 +1433,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--test-engine", choices=("native", "jit"), default="native",
+                        help="engine for krg-edit-test (jit requires KERN_DEV_JIT on Apple silicon)")
     parser.add_argument(
         "--workloads", "-w",
         default="all",
@@ -1663,7 +1669,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if "krg-edit-test" in workloads:
             report["workloads"]["krg-edit-test"] = run_krg_edit_test(
                 compiler, kern_root_override, clang_bin_dir, scratch_path,
-                rounds, warmups,
+                rounds, warmups, args.test_engine,
             )
 
         if "go-kern" in workloads:
