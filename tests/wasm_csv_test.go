@@ -1,11 +1,8 @@
 package tests
 
 import (
-	"bytes"
-	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -104,19 +101,7 @@ func testWasmCSV(t *testing.T, arch string) {
 	// Availability is a check of the source and needs no Wasm toolchain.
 	run(0, new(any), "check")
 
-	targets, err := exec.CommandContext(t.Context(), "clang", "--print-targets").Output()
-	_, ld := exec.LookPath("wasm-ld")
-	if err != nil || !bytes.Contains(targets, []byte(arch)) || ld != nil {
-		if os.Getenv("KERN_REQUIRE_"+strings.ToUpper(arch)) == "1" {
-			t.Fatalf("missing %s Clang or wasm-ld", arch)
-		}
-		t.Skipf("requires %s Clang and wasm-ld", arch)
-	}
-	node, err := exec.LookPath("node")
-	engine := err == nil
-	if arch == "wasm64" {
-		engine = engine && exec.CommandContext(t.Context(), node, "-e", `new WebAssembly.Memory({address:"i64",initial:1n}).grow(1n)`).Run() == nil
-	}
+	node, engine := wasmTestTools(t, arch, wasmMemoryAPI)
 	for _, opt := range []string{"debug", "release"} {
 		module := filepath.Join(dir, opt+".wasm")
 		sourceCommand(t, dir, nil, 0, "build", "--opt="+opt, "-o", module)

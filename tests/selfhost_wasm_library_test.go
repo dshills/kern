@@ -197,22 +197,12 @@ func TestSelfhostWasmLibrary(t *testing.T) {
 }
 
 func testSelfhostWasmLibrary(t *testing.T, arch string) {
-	targets, err := exec.CommandContext(t.Context(), "clang", "--print-targets").Output()
-	_, ld := exec.LookPath("wasm-ld")
-	if err != nil || !bytes.Contains(targets, []byte(arch)) || ld != nil {
-		if os.Getenv("KERN_REQUIRE_"+strings.ToUpper(arch)) == "1" {
-			t.Fatalf("missing %s Clang or wasm-ld", arch)
-		}
-		t.Skipf("requires %s Clang and wasm-ld", arch)
-	}
+	node, engine := wasmTestTools(t, arch, wasmMemoryAPI)
 	t.Run("relocation", func(t *testing.T) { testWasmRelocation(t, arch) })
 	dir := t.TempDir()
-	node, err := exec.LookPath("node")
-	engine := err == nil
 	marker := byte(2)
 	if arch == "wasm64" {
 		marker = 1
-		engine = engine && exec.CommandContext(t.Context(), node, "-e", `new WebAssembly.Memory({address:"i64",initial:1n}).grow(1n)`).Run() == nil
 	}
 	for _, opt := range []string{"debug", "release"} {
 		module := filepath.Join(dir, opt+".wasm")
@@ -274,4 +264,30 @@ func testWasmRelocation(t *testing.T, arch string) {
 		}
 		first = wasm
 	}
+}
+
+const wasmMemoryAPI = `new WebAssembly.Memory({address:"i64",initial:1n}).grow(1n)`
+
+// Optional local runs still build both optimization levels without Node.
+// A required target must execute as well as compile.
+func wasmTestTools(t *testing.T, arch, probe64 string) (string, bool) {
+	t.Helper()
+	flag := "KERN_REQUIRE_" + strings.ToUpper(arch)
+	required := os.Getenv(flag) == "1"
+	targets, err := exec.CommandContext(t.Context(), "clang", "--print-targets").Output()
+	_, ld := exec.LookPath("wasm-ld")
+	if err != nil || !bytes.Contains(targets, []byte(arch)) || ld != nil {
+		if required {
+			t.Fatalf("missing %s Clang or wasm-ld", arch)
+		}
+		t.Skipf("requires %s Clang and wasm-ld", arch)
+	}
+	node, err := exec.LookPath("node")
+	if err == nil && arch == "wasm64" {
+		err = exec.CommandContext(t.Context(), node, "-e", probe64).Run()
+	}
+	if err != nil && required {
+		t.Fatalf("%s=1 requires Node.js with %s support: %v", flag, arch, err)
+	}
+	return node, err == nil
 }

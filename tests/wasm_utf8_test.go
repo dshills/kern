@@ -1,11 +1,9 @@
 package tests
 
 import (
-	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -142,26 +140,14 @@ func TestSelfhostWasmUTF8(t *testing.T) {
 }
 
 func testWasmUTF8(t *testing.T, arch string) {
-	targets, err := exec.CommandContext(t.Context(), "clang", "--print-targets").Output()
-	_, ld := exec.LookPath("wasm-ld")
-	if err != nil || !bytes.Contains(targets, []byte(arch)) || ld != nil {
-		if os.Getenv("KERN_REQUIRE_"+strings.ToUpper(arch)) == "1" {
-			t.Fatalf("missing %s Clang or wasm-ld", arch)
-		}
-		t.Skipf("requires %s Clang and wasm-ld", arch)
-	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "text.kern"), []byte(wasmUTF8Source), 0600); err != nil {
 		t.Fatal(err)
 	}
-	node, err := exec.LookPath("node")
-	engine := err == nil
-	if engine && arch == "wasm64" {
-		// The library uses no JavaScript memory API, so accepting a module
-		// with a 64-bit memory is enough.
-		const probe = `process.exit(WebAssembly.validate(Uint8Array.of(0,97,115,109,1,0,0,0,5,3,1,4,1)) ? 0 : 1)`
-		engine = exec.CommandContext(t.Context(), node, "-e", probe).Run() == nil
-	}
+	// The library uses no JavaScript memory API, so accepting a module
+	// with a 64-bit memory is enough.
+	const probe = `process.exit(WebAssembly.validate(Uint8Array.of(0,97,115,109,1,0,0,0,5,3,1,4,1)) ? 0 : 1)`
+	node, engine := wasmTestTools(t, arch, probe)
 	for _, opt := range []string{"debug", "release"} {
 		module := filepath.Join(dir, opt+".wasm")
 		sourceCommand(t, dir, nil, 0, "build", "--target="+arch, "--opt="+opt, "-o", module, "text.kern")
