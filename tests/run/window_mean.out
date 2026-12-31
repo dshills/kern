@@ -1,0 +1,40 @@
+slide
+  0/3 sum 0 mean none
+  1/3 sum 1 mean 1
+  2/3 sum 3 mean 1.5
+  3/3 full sum 9 mean 3
+  3/3 full sum -1 mean -0.3333333333333333
+  3/3 full sum 1 mean 0.3333333333333333
+  3/3 full sum -1 mean -0.3333333333333333
+  3/3 full sum 13 mean 4.333333333333333
+clear
+  0/3 sum 0 mean none
+  1/3 sum -7 mean -7
+extremes
+  1/4 sum -2147483648 mean -2147483648
+  2/4 sum -4294967296 mean -2147483648
+  3/4 sum -6442450944 mean -2147483648
+  4/4 full sum -8589934592 mean -2147483648
+  4/4 full sum -4294967297 mean -1073741824.25
+  4/4 full sum -2 mean -0.5
+  4/4 full sum 4294967293 mean 1073741823.25
+  4/4 full sum 8589934588 mean 2147483647
+  4/4 full sum 4294967293 mean 1073741823.25
+capacity 1
+  1/1 full sum 2147483647 mean 2147483647
+  1/1 full sum -2147483648 mean -2147483648
+  1/1 full sum 2147483647 mean 2147483647
+capacity 0
+  0/0 full sum 0 mean none
+  wrong size, want 0 have 4
+wrong size
+  wrong size, want 3 have 4
+  wrong size, want 3 have 2
+  wrong size, want 3 have 0
+  1/3 sum 10 mean 10
+ 10 0 0 0
+  2/3 sum 30 mean 15
+limit
+  too large, max 4194304 have 4194305
+  0/4194304 sum 0 mean none
+sweep: 2000 cases, 0 differences

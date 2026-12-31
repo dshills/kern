@@ -1,0 +1,112 @@
+// std/window: the moving average of the newest i32 samples, over a caller's
+// buffer. Imported with `import "std/window"`. It needs no allocations.
+//
+//     var storage: [60]i32 = zero()
+//     w := window.Mean.new(storage)?  // the last 60 samples
+//     match w.push(storage, reading) { Ok(u) => {}; Err(e) => trap() }
+//     m := w.mean()                   // None before the first push
+//
+// Each push past the capacity drops the oldest sample. That is the difference
+// from stats.Summary in std/stats, which is cumulative: every value it has
+// seen counts for good, it takes f64 values, and it also gives a variance.
+//
+// - Empty: before the first push, and after clear, mean is None and sum is 0.
+// - Partial: until the window is full, mean divides by count(), the samples
+//   held, and not by capacity(). There is no padding with zeros. Use is_full
+//   to wait for a whole window.
+//
+// The sum is an exact i64. Dropping a sample takes away just what it added,
+// so no error builds up however long the stream is. The capacity is at most
+// max_capacity, 2^22 samples: the sum then stays within 2^53 either way,
+// which is far from overflow and converts to f64 exactly, so mean is the true
+// average rounded once, to the nearest f64.
+//
+// A window is only positions and the sum: a struct cannot hold an edit, so
+// push takes the storage. The whole of it is the capacity, and its length
+// must be the one given to new; any other is WrongSize, and that push changes
+// nothing. Another buffer of the same length cannot be told apart. Do not
+// swap or change the storage while samples are held in it: push would take
+// away values that were never added. That is memory safe, but the sum is
+// wrong from then on, and could in time trap on overflow.
+module window
+
+// max_capacity is the most samples a window can hold, 2^22.
+const max_capacity: usize = 4194304usize
+
+// TooLarge reports storage longer than max_capacity: max is that limit and
+// have the length passed.
+struct TooLarge { max: usize; have: usize }
+
+// WrongSize reports storage whose length is not the window's capacity: want
+// is the capacity and have the length passed.
+struct WrongSize { want: usize; have: usize }
+
+// Use new and the methods below to maintain these invariants.
+// size <= max_capacity; held <= size; next < size, or 0 when size is 0; total
+// is the sum of the held samples; and those are the held places before next,
+// going round to the end of the storage before its front. It is move-only,
+// since two windows over the same storage would overwrite each other.
+struct Mean nocopy {
+    size: usize  // the length of the storage
+    next: usize  // where the next sample goes: the oldest one, when full
+    held: usize  // the number of samples in the window
+    total: i64
+}
+
+impl Mean {
+    // new is an empty window of the last len(storage) samples. It does not
+    // read or clear the storage. An empty storage gives a window that holds
+    // nothing: a push to it is accepted and dropped, and mean stays None.
+    func new(storage: view[]i32) -> Result[Mean, TooLarge] {
+        if len(storage) > max_capacity {
+            return Err(TooLarge { max: max_capacity, have: len(storage) })
+        }
+        return Ok(Mean { size: len(storage), next: 0usize, held: 0usize, total: 0i64 })
+    }
+
+    // capacity is the most samples the window holds.
+    func capacity(view self) -> usize { return self.size }
+
+    // count is the number of samples held, the divisor of mean.
+    func count(view self) -> usize { return self.held }
+
+    // is_full reports whether the next push drops a sample. A window of
+    // capacity 0 is always full.
+    func is_full(view self) -> bool { return self.held == self.size }
+
+    // push adds x as the newest sample, in constant time. If the window is
+    // full, x takes the place of the oldest.
+    func push(edit self, storage: edit[]i32, x: i32) -> Result[(), WrongSize] {
+        if len(storage) != self.size {
+            return Err(WrongSize { want: self.size, have: len(storage) })
+        }
+        if self.size == 0usize { return Ok(()) }
+        if self.held == self.size {
+            self.total = self.total - i64(storage[self.next])
+        } else {
+            self.held = self.held + 1usize
+        }
+        storage[self.next] = x
+        self.total = self.total + i64(x)
+        self.next = self.next + 1usize
+        if self.next == self.size { self.next = 0usize }
+        return Ok(())
+    }
+
+    // sum is the exact sum of the samples held, 0 when there are none.
+    func sum(view self) -> i64 { return self.total }
+
+    // mean is sum() / count(), or None when no samples are held.
+    func mean(view self) -> Option[f64] {
+        if self.held == 0usize { return None }
+        return Some(f64(self.total) / f64(u64(self.held)))
+    }
+
+    // clear forgets every sample and keeps the capacity. It needs no storage,
+    // since what is left there is never read again.
+    func clear(edit self) {
+        self.next = 0usize
+        self.held = 0usize
+        self.total = 0i64
+    }
+}

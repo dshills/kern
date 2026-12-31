@@ -528,6 +528,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/search` | Hosted & freestanding | `lower_bound`, `upper_bound` and `binary_search` on sorted views of Copy values, without allocation |
 | `std/sort` | Hosted & freestanding | `sort.by`, an unstable in-place sort of Copy values with O(n log n) worst-case time and constant extra space |
 | `std/spatial` | Hosted & freestanding | Axis-aligned boxes, rays and their intersection intervals, over `std/geometry` vectors |
+| `std/window` | Hosted & freestanding | Moving mean of up to 4,194,304 recent `i32` samples in caller-owned storage, with an exact `i64` sum and constant-time updates. |
 | `std/stats` | Hosted & freestanding | `Summary`, a mergeable running count, minimum, maximum, mean and variance of finite `f64` values, without allocation |
 | `std/units` | Hosted & freestanding | Checked byte-size conversions, integer parsing and IEC or SI display without allocation. |
 | `std/url` | Hosted & freestanding | URI reference splitting and percent-encoding, without allocation or name resolution |
