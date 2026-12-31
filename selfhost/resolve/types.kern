@@ -462,13 +462,17 @@ func check_into(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, e
     if emit == EMIT_TESTS && tests.len() == 0usize { return }
     if emit != 0usize {
         if errors.len() == 0usize {
-            costs := NoCosts
-            if g.enforce_budgets && emit != EMIT_TESTS && c.has_budgets { costs = ProgramCosts }
+            // Count source operations before executable lowering replaces
+            // prelude calls and binding spans with native operations.
+            if g.enforce_budgets && emit != EMIT_TESTS && c.has_budgets {
+                generate(g, idx, c, CHECK_SOURCE, ProgramCosts, report, tests, errors, false, units, gate)
+                if errors.len() != 0usize { return }
+            }
             if emit == INTERPRET || wasm_target(g.codegen_target.as_view()) || (g.interp_tests && emit == EMIT_TESTS) {
                 places := new_ownership_report()
-                generate_into(g, idx, c, emit, costs, report, tests, errors, split, units, gate, places, executable)
+                generate_into(g, idx, c, emit, NoCosts, report, tests, errors, split, units, gate, places, executable)
             } else {
-                generate(g, idx, c, emit, costs, report, tests, errors, split, units, gate)
+                generate(g, idx, c, emit, NoCosts, report, tests, errors, split, units, gate)
             }
         }
         return

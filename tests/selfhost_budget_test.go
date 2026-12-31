@@ -58,6 +58,10 @@ func TestSelfhostBudgets(t *testing.T) {
 		{"array remainder", limit + "func read(xs: view[[8]u64], i: usize) -> u64 { return xs[i % 8usize] }", "", 0},
 		{"repeated", "budget { bounds_checks 1 }\n" + pick + "{ return xs[i] + xs[i] }", "", 1},
 		{"first excess", "budget { bounds_checks 1 }\nfunc read(xs: view[]u64,i: usize,j: usize) -> u64 { return xs[i] + xs[j] }", "xs[j]", 2},
+		{"truncated hints", limit + "func read(xs: view[]u64) { " +
+			"print_u64(xs[0usize]); print_u64(xs[1usize]); print_u64(xs[2usize]); print_u64(xs[3usize]); " +
+			"print_u64(xs[4usize]); print_u64(xs[5usize]); print_u64(xs[6usize]); print_u64(xs[7usize]); " +
+			"print_u64(xs[8usize]); print_u64(xs[9usize]); print_u64(xs[10usize]) }", "xs[0usize]", 11},
 		{"ordered slice", limit + "func cut(xs: view[]u8, i: usize, j: usize) { if i <= j && j <= len(xs) { print_str(xs[i:j]) } }", "", 0},
 		{"unordered slice", limit + "func cut(xs: view[]u8, i: usize, j: usize) { if j <= len(xs) { print_str(xs[i:j]) } }", "xs[i:j]", 1},
 		{"wide load", limit + "func read(xs: view[]u8,i: usize) -> u64 { if i + 7usize < len(xs) { return load_be[u64](xs,i) }; return 0 }", "", 0},
@@ -124,6 +128,9 @@ func TestSelfhostBudgets(t *testing.T) {
 				verify(resp.Diagnostics)
 				if len(ref) != 0 && !slices.Equal(resp.Diagnostics[0].Related, ref[0].Related) {
 					t.Fatalf("related locations: got %+v, want %+v", resp.Diagnostics[0].Related, ref[0].Related)
+				}
+				if len(ref) != 0 && resp.Diagnostics[0].Message != ref[0].Message {
+					t.Fatalf("budget message: got %q, want %q", resp.Diagnostics[0].Message, ref[0].Message)
 				}
 				if tc.checks < 0 {
 					continue
@@ -437,6 +444,70 @@ func main() { keep := walk }
 				if ir := string(out); err != nil || strings.Count(ir, "= checked.index") != 1 ||
 					strings.Contains(ir, "proven.checked.index") != want {
 					t.Fatalf("%s expected moved=%t: %v\n%s", mode, want, err, ir)
+				}
+			}
+		})
+	}
+}
+
+// Budgets must report exactly the public sites, including named match
+// bindings and the last byte of a wide load, even after release inlining.
+func TestSelfhostBudgetReports(t *testing.T) {
+	_, write, run := selfhostJSONProject(t)
+	const src = `module app
+struct Pair { x: u64; y: u64 }
+func make_pair() -> Result[Pair, Pair] { return Ok(Pair { x: 1u64, y: 2u64 }) }
+budget { copies 1; allocations 0 }
+func bindings() {
+    match make_pair() { Ok(p) => {}; Err(e) => {} }
+    box := Box.new(1u64)
+}
+budget { bounds_checks 1 }
+func read(xs: view[]u8, i: usize, j: usize) -> u64 {
+    if j <= len(xs) { print_str(xs[i:j]) }
+    return load_be[u64](xs,i)
+}
+func main() { bindings(); keep := read }
+`
+	write("main.kern", src)
+	for _, mode := range []string{"debug", "release"} {
+		t.Run(mode, func(t *testing.T) {
+			opt := "--opt=" + mode
+			var copies diag.ShowCopiesResult
+			var alloc diag.ShowAllocationsResult
+			var bounds diag.ShowBoundsChecksResult
+			run(0, &copies, "show-copies", opt, "main.kern")
+			run(0, &alloc, "show-allocations", opt, "main.kern")
+			run(0, &bounds, "show-bounds-checks", opt, "main.kern")
+			var runtime []diag.BoundsCheck
+			for _, b := range bounds.Checks {
+				if b.Kind == diag.CheckBounds && b.Label == "runtime-checked" {
+					runtime = append(runtime, b)
+				}
+			}
+			if len(copies.Copies) != 2 || len(alloc.Sites) != 1 || len(runtime) != 2 {
+				t.Fatalf("unexpected sites: %+v %+v %+v", copies, alloc, bounds)
+			}
+			ref := checkFilesAt([]*source.File{{Name: "main.kern", Bytes: []byte(src)}}, "hosted", mode)
+			for _, ds := range [][]diag.Diagnostic{
+				run(2, &diag.CheckResult{}, "check", opt, "main.kern"),
+				run(2, nil, "build", opt, "-o", "app", "main.kern"),
+			} {
+				if len(ds) != 3 || ds[0].Span != copies.Copies[1].Loc.Span || ds[1].Span != alloc.Sites[0].Loc.Span || ds[2].Span != runtime[1].Loc.Span {
+					t.Fatalf("budget sites disagree with inspection: %+v", ds)
+				}
+				for _, b := range runtime {
+					if b.Hint == nil || !strings.Contains(ds[2].Message, "("+*b.Hint+")") {
+						t.Fatalf("missing hint for %+v in %q", b, ds[2].Message)
+					}
+				}
+				if len(ref) != len(ds) {
+					t.Fatalf("reference: %+v", ref)
+				}
+				for i, d := range ds {
+					if d.Code != "BUDGET_EXCEEDED" || d.Message != ref[i].Message || !slices.Equal(d.Related, ref[i].Related) {
+						t.Fatalf("got %+v, want %+v", d, ref[i])
+					}
 				}
 			}
 		})

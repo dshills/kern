@@ -24,18 +24,55 @@ func register_budget(f: view[Unit], def: Template, ctx: edit[Lowering]) {
     }
 }
 
-func check_ir_budgets(g: view[Graph], c: view[Typing], budgets: view[]Budget, program: view[ir.Program], libraries: view[]bool, costs: usize, errors: edit[Diagnostics]) {
-    effects := Vec[bool].new()
-    for budget in budgets {
-        if budget.kind == ir.AllocationSites { effects = program.allocation_effects(); break }
+// Inspection rows are ordered by displayed path, then source span. A
+// declaration owns each site whose starting byte falls inside its span.
+func budget_start(rows: view[]ir.CostSite, paths: view[Vec[str.String]], file: usize, at: usize) -> usize {
+    key := zero[ir.CostSite]()
+    key.File = file
+    key.At.Start = at
+    lo := 0usize
+    hi := len(rows)
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        if site_before(rows[mid], key, paths) { lo = mid + 1usize } else { hi = mid }
     }
-    for budget in budgets {
-        if str.ends_with(g.files.get(budget.file).path.as_view(), "_test.kern") != (costs == TestCosts) { continue }
-        sites := program.budget_sites(budget.kind, libraries, effects.as_view(), budget.source, budget.body)
-        if sites.len() > budget.limit {
-            budget_error(g.files.get(budget.file), c, budget, sites.as_view(), errors)
+    return lo
+}
+
+func retain_runtime_bounds(rows: edit[Vec[ir.CostSite]]) {
+    count := 0usize
+    for i in 0usize..rows.len() {
+        row := rows.as_view()[i]
+        if row.Kind != ir.BoundsCheck || row.Proof.Proven { continue }
+        rows.as_edit()[count] = row
+        count = count + 1usize
+    }
+    rows.resize(count, zero[ir.CostSite]())
+}
+
+func check_ir_budgets(g: view[Graph], idx: view[Index], c: edit[Typing], budgets: view[]Budget, program: view[ir.Program], libraries: view[]bool, costs: usize, errors: edit[Diagnostics]) {
+    paths := inspection_paths(g)
+    saved := c.offset
+    // Compute each requested report once, even across many declarations.
+    for kind in [ir.BoundsSites, ir.CopySites, ir.AllocationSites] {
+        rows := Vec[ir.CostSite].new()
+        ready := false
+        for budget in budgets {
+            if budget.kind != kind || str.ends_with(g.files.get(budget.file).path.as_view(), "_test.kern") != (costs == TestCosts) { continue }
+            if !ready {
+                rows = inspection_sites(g, idx, program, libraries, kind, paths)
+                if kind == ir.BoundsSites { retain_runtime_bounds(rows) }
+                ready = true
+            }
+            lo := budget_start(rows.as_view(), paths, budget.source, budget.body.Start)
+            hi := budget_start(rows.as_view(), paths, budget.source, budget.body.End)
+            if hi - lo > budget.limit {
+                c.offset = c.offsets.as_view()[budget.file]
+                budget_error(g.files.get(budget.file), c, budget, rows.as_view()[lo:hi], errors)
+            }
         }
     }
+    c.offset = saved
 }
 
 func budget_space(ch: u32) -> bool {
@@ -81,8 +118,8 @@ func budget_noun(kind: usize, plural: bool) -> str.String {
     return str.String.from("allocation site")
 }
 
-func budget_error(f: view[Unit], c: view[Typing], b: Budget, sites: view[]ir.Span, errors: edit[Diagnostics]) {
-    at := sites[b.limit]
+func budget_error(f: view[Unit], c: view[Typing], b: Budget, sites: view[]ir.CostSite, errors: edit[Diagnostics]) {
+    at := sites[b.limit].At
     msg := str.String.from("function `")
     if b.owner != 0usize { c.describe(b.owner, msg); msg.push(46u8) }
     msg.push_str(f.ast.spelling(b.node))
@@ -97,18 +134,18 @@ func budget_error(f: view[Unit], c: view[Typing], b: Budget, sites: view[]ir.Spa
     line := 1usize
     col := 1usize
     cursor := 0usize
-    with src := f.ast.source() {
-        for i in 0usize..len(sites) {
-            if i != 0usize {
-                if b.kind == ir.BoundsSites { msg.push_str("; ") } else { msg.push_str(", ") }
-            }
-            if i == 10usize {
-                msg.push_str("and ")
-                msg.push_u64(u64(len(sites) - i))
-                msg.push_str(" more")
-                break
-            }
-            site := sites[i]
+    for i in 0usize..len(sites) {
+        if i != 0usize {
+            if b.kind == ir.BoundsSites { msg.push_str("; ") } else { msg.push_str(", ") }
+        }
+        if i == 10usize {
+            msg.push_str("and ")
+            msg.push_u64(u64(len(sites) - i))
+            msg.push_str(" more")
+            break
+        }
+        site := sites[i].At
+        with src := f.ast.source() {
             while cursor < site.Start {
                 ch := src[cursor]
                 if ch == 10u8 { line = line + 1usize; col = 1usize } else if (ch & 192u8) != 128u8 { col = col + 1usize }
@@ -121,6 +158,13 @@ func budget_error(f: view[Unit], c: view[Typing], b: Budget, sites: view[]ir.Spa
             budget_snippet(src[site.Start:site.End], msg)
             msg.push(96u8)
         }
+        if b.kind == ir.BoundsSites {
+            proof := sites[i].Proof
+            why := bounds_reason(f, c, site, proof.HighFailed, proof.HighNegative)
+            msg.push_str(" (")
+            msg.push_str(why.hint.as_view())
+            msg.push(41u8)
+        }
     }
     index := errors.len()
     errors.add(f.path.as_view(), at.Start, at.End, "BUDGET_EXCEEDED", msg.as_view())
@@ -128,7 +172,7 @@ func budget_error(f: view[Unit], c: view[Typing], b: Budget, sites: view[]ir.Spa
         d.related.push(Related { label: str.String.from("budget declared here"), start: f.ast.start(b.item), end: f.ast.end(b.item) })
         for i in 0usize..len(sites) {
             if i != b.limit {
-                d.related.push(Related { label: budget_noun(b.kind, false), start: sites[i].Start, end: sites[i].End })
+                d.related.push(Related { label: budget_noun(b.kind, false), start: sites[i].At.Start, end: sites[i].At.End })
             }
         }
     }

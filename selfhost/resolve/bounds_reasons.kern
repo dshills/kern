@@ -4,7 +4,6 @@ module resolve
 import "syntax"
 import "ir"
 import "std/str"
-import "std/json"
 
 struct ReasonAccess { node: usize; scope: usize }
 struct ReasonVariable { node: usize; offset: i64 }
@@ -180,11 +179,10 @@ func reason_position(f: view[Unit], start: usize, o: edit[str.String]) {
     o.push_u64(u64(col))
 }
 
-func reason_write(code: view[]u8, hint: view[]u8, o: edit[str.String]) {
-    o.push_str(",\"reason\":")
-    json.write_string(code, o)
-    o.push_str(",\"hint\":")
-    json.write_string(hint, o)
+struct BoundsReason nocopy { code: str.String; hint: str.String }
+
+func explanation(code: view[]u8, hint: own str.String) -> BoundsReason {
+    return BoundsReason { code: str.String.from(code), hint: hint }
 }
 
 func reason_simple(f: view[Unit], n: usize) -> bool {
@@ -192,7 +190,7 @@ func reason_simple(f: view[Unit], n: usize) -> bool {
     return reason_variable(f, n).node != 0usize
 }
 
-func reason_slice(f: view[Unit], n: usize, x: view[]u8, high_failed: bool, high_negative: bool, o: edit[str.String]) {
+func reason_slice(f: view[Unit], n: usize, x: view[]u8, high_failed: bool, high_negative: bool) -> BoundsReason {
     lo := ungroup(f, f.ast.child(n, 1usize))
     hi := ungroup(f, f.ast.child(n, 2usize))
     l := str.String.from("0usize")
@@ -210,8 +208,7 @@ func reason_slice(f: view[Unit], n: usize, x: view[]u8, high_failed: bool, high_
             hint.push_str("put `"); hint.push_str(l.as_view()); hint.push_str("` and `"); hint.push_str(h.as_view())
             hint.push_str("` in locals, test the first `<=` the second just before the access, and slice with them")
         }
-        reason_write("slice_low_bound", hint.as_view(), o)
-        return
+        return explanation("slice_low_bound", hint)
     }
     test_low := lo != 0usize && (f.ast.kind(lo) != syntax.N_INT || f.ast.number(lo) != 0u64 || f.ast.flagged(lo, syntax.F_VIEW))
     if high_negative {
@@ -238,7 +235,7 @@ func reason_slice(f: view[Unit], n: usize, x: view[]u8, high_failed: bool, high_
         hint.push_str("put the bounds in locals, test the low one `<=` the high one when the low one is not `0usize` and the high one `<= len(")
         hint.push_str(x); hint.push_str(")` just before the access, and slice with them")
     }
-    reason_write("slice_high_bound", hint.as_view(), o)
+    return explanation("slice_high_bound", hint)
 }
 
 func reason_bytes(ty: usize, narrow: bool) -> usize {
@@ -281,7 +278,7 @@ func reason_test(hint: edit[str.String], e: view[]u8, x: view[]u8) {
     hint.push_str("`"); hint.push_str(e); hint.push_str(" < len("); hint.push_str(x); hint.push_str(")`")
 }
 
-func reason_guard(f: view[Unit], guard: ReasonGuard, variable: usize, e: view[]u8, x: view[]u8, o: edit[str.String]) {
+func reason_guard(f: view[Unit], guard: ReasonGuard, variable: usize, e: view[]u8, x: view[]u8) -> BoundsReason {
     hint := str.String.from("the guard at ")
     reason_position(f, guard.start, hint)
     v := reason_text(f, variable, 0usize)
@@ -291,21 +288,21 @@ func reason_guard(f: view[Unit], guard: ReasonGuard, variable: usize, e: view[]u
         hint.push_str(v.as_view())
         hint.push_str("`, a call that edits it or a write that may reach it may come after it): test ")
         reason_test(hint, e, x); hint.push_str(" just before it")
-        reason_write("guard_not_on_every_path", hint.as_view(), o)
+        return explanation("guard_not_on_every_path", hint)
     } else if guard.priority == 2usize {
         hint.push_str(" does not bound `"); hint.push_str(e); hint.push_str("` below `len(")
         hint.push_str(x); hint.push_str(")` as the rules read it: test "); reason_test(hint, e, x)
-        reason_write("guard_too_weak", hint.as_view(), o)
+        return explanation("guard_too_weak", hint)
     } else {
         q := reason_text(f, guard.place, 0usize)
         hint.push_str(" bounds `"); hint.push_str(v.as_view()); hint.push_str("` by `len(")
         hint.push_str(q.as_view()); hint.push_str(")`, not `len("); hint.push_str(x)
         hint.push_str(")`: test "); reason_test(hint, e, x); hint.push_str(" just before it")
-        reason_write("other_length", hint.as_view(), o)
+        return explanation("other_length", hint)
     }
 }
 
-func bounds_reason(f: view[Unit], c: view[Typing], at: ir.Span, high_failed: bool, high_negative: bool, o: edit[str.String]) {
+func bounds_reason(f: view[Unit], c: view[Typing], at: ir.Span, high_failed: bool, high_negative: bool) -> BoundsReason {
     decl := reason_decl(f, f.ast.declarations(), at.Start)
     acc := reason_access(f, decl, decl, at)
     n := acc.node
@@ -316,8 +313,7 @@ func bounds_reason(f: view[Unit], c: view[Typing], at: ir.Span, high_failed: boo
     width := 0usize
     if k == syntax.N_SLICEX {
         x := reason_text(f, place, 0usize)
-        reason_slice(f, n, x.as_view(), high_failed, high_negative, o)
-        return
+        return reason_slice(f, n, x.as_view(), high_failed, high_negative)
     }
     if k == syntax.N_INDEX && f.ast.child_count(args) == 1usize {
         idx = ungroup(f, f.ast.child(args, 0usize))
@@ -337,8 +333,7 @@ func bounds_reason(f: view[Unit], c: view[Typing], at: ir.Span, high_failed: boo
         }
     }
     if idx == 0usize {
-        reason_write("no_guard", "test that the index is below the length on every path to it", o)
-        return
+        return explanation("no_guard", str.String.from("test that the index is below the length on every path to it"))
     }
     // A byte-order check tests the last byte of its argument.
     v := reason_variable(f, idx)
@@ -352,12 +347,10 @@ func bounds_reason(f: view[Unit], c: view[Typing], at: ir.Span, high_failed: boo
         search := ReasonSearch { scope: acc.scope, start: at.Start, place: place, index: v, best: zero[ReasonGuard]() }
         search.guards(f, acc.scope)
         if search.best.priority != 0usize {
-            reason_guard(f, search.best, v.node, e.as_view(), x.as_view(), o)
-            return
+            return reason_guard(f, search.best, v.node, e.as_view(), x.as_view())
         }
     } else if k != syntax.N_CALL && reason_type_range(f, c, place, idx, e.as_view(), hint) {
-        reason_write("type_range", hint.as_view(), o)
-        return
+        return explanation("type_range", hint)
     } else if f.ast.kind(idx) != syntax.N_INT {
         rem := k != syntax.N_CALL && f.ast.kind(idx) == syntax.N_BINARY && str.equal(f.ast.spelling(idx), "%") && f.ast.kind(ungroup(f, f.ast.child(idx, 1usize))) != syntax.N_INT
         if rem {
@@ -369,9 +362,9 @@ func bounds_reason(f: view[Unit], c: view[Typing], at: ir.Span, high_failed: boo
         }
         hint.push_str(e.as_view()); hint.push_str("` in a local and test it below `len(")
         hint.push_str(x.as_view()); hint.push_str(")` just before the access")
-        if rem { reason_write("remainder_by_value", hint.as_view(), o) } else { reason_write("computed_index", hint.as_view(), o) }
-        return
+        if rem { return explanation("remainder_by_value", hint) }
+        return explanation("computed_index", hint)
     }
     hint.push_str("test "); reason_test(hint, e.as_view(), x.as_view()); hint.push_str(" on every path to it")
-    reason_write("no_guard", hint.as_view(), o)
+    return explanation("no_guard", hint)
 }

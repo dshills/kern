@@ -88,7 +88,11 @@ func check_json(f: view[Unit], c: view[Typing], r: ir.CostSite, legacy: bool, o:
     } else { o.push_str("\",\"label\":\"runtime-checked\",\"proven_by\":null") }
     if legacy { return }
     if r.Kind == ir.BoundsCheck && !r.Proof.Proven {
-        bounds_reason(f, c, r.At, r.Proof.HighFailed, r.Proof.HighNegative, o)
+        why := bounds_reason(f, c, r.At, r.Proof.HighFailed, r.Proof.HighNegative)
+        o.push_str(",\"reason\":")
+        json.write_string(why.code.as_view(), o)
+        o.push_str(",\"hint\":")
+        json.write_string(why.hint.as_view(), o)
     } else { o.push_str(",\"reason\":null,\"hint\":null") }
 }
 

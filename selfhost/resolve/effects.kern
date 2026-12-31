@@ -205,6 +205,8 @@ impl Typing {
 // stay short. Library names are independent of user declarations.
 impl Typing {
     func qualify_names(edit self, g: view[Graph], idx: view[Index]) {
+        // Budget, policy and executable passes share the same symbols.
+        if self.prefixes.len() != 0usize { return }
         library := NameTable.new()
         all := NameTable.new()
         for id in 1usize..self.symbols.len() {

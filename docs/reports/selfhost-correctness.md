@@ -10,6 +10,27 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Enforcing declared budgets
+
+At `286a92f`, `show-copies` counted two named bindings in a match on a
+`Result[Pair, Pair]`. The self-hosted checker accepted a limit of zero.
+Its separate counter missed both bindings. Bounds budget messages also
+omitted the hints shown by `show-bounds-checks`.
+
+The [regression](../../tests/selfhost_budget_test.go) sets the copy limit
+to one so the error must point to the second binding. It checks the
+allocation and bounds budgets in the same program. In debug and release,
+`check` and `build` now agree with all three inspection reports and with
+the Go reference on the messages and related spans. A separate case with
+11 bounds checks verifies that the message stops after ten hints while
+the related spans still cover every other check.
+
+On macOS arm64 and Linux x86-64 a two-file program exercised the disk
+cache. With a copy limit of two the program printed 42. Lowering the
+limit to one failed both checks and builds twice in succession. The
+previous executable still printed 42. Restoring the original limit
+allowed both commands to succeed again in debug and release.
+
 ## Recovering from unfinished calls
 
 At `768216f`, a missing argument hid mistakes in arguments already present.

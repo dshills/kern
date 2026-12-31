@@ -56,7 +56,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     // Textual IR exposes the original C names, even without a library entry.
     if emit == EMIT_IR || emit == EMIT_IR_JSON { ctx.wasm = false }
     if emit == EXPLAIN_OWNERSHIP { ctx.report.select(g.files.get(g.ownership.file), g.ownership, idx, c) }
-    ctx.source_effects = inspection(emit) || emit == CHECK_POLICY
+    ctx.source_effects = inspection(emit) || emit == CHECK_POLICY || (costs != NoCosts && c.has_budgets)
     if ctx.source_effects { c.qualify_names(g, idx) }
     entry := idx.global(g.files.get(1usize).mid, "main")
     fid := 0usize
@@ -221,7 +221,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
             return
         }
         if costs != NoCosts && ctx.budgets.len() != 0usize {
-            check_ir_budgets(g, c, ctx.budgets.as_view(), program, libraries.as_view(), costs, errors)
+            check_ir_budgets(g, idx, c, ctx.budgets.as_view(), program, libraries.as_view(), costs, errors)
         }
         if errors.len() != 0usize { return }
     }

@@ -2087,8 +2087,14 @@ expressions that used its previous result. The arithmetic still runs with
 its original overflow behavior. Checked unsigned addition also proves
 `i <= i + width` on success. Wrapping addition gives no such guarantee.
 
-The [budget analysis](ir/budget.kern) counts a potentially allocating library
-call at the caller's location. User functions have their own budgets.
+The [budget analysis](resolve/lower_budget.kern) uses the same sorted,
+merged [source sites](resolve/sites.kern) as `show-copies`, `show-allocations`
+and `show-bounds-checks`. It computes each requested report once per
+inventory. Only runtime bounds checks count, and the first ten sites in
+an exceeded bounds budget include the same hints as the report. A build
+with budgets runs this analysis before native lowering replaces source
+operations. A potentially allocating library call counts at the caller's
+location. User functions have their own budgets.
 When `check` loads test files, it counts production costs without test
 callers. If tests declare budgets it runs a separate pass with those
 files included. A test can instantiate a generic without changing what
