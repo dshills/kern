@@ -63,10 +63,39 @@ func test_interpreter_handle_storage() {
     block := vm.pointer(1usize)
     expect(block != 0usize && !vm.contains_bytes(block, 1usize))
     vm.drop_fields(p, Aggregate, 1usize)
-    expect(vm.actions.len() == 1usize)
-    release := vm.actions.as_view()[0usize]
+    expect(vm.active.actions.len() == 1usize)
+    release := vm.active.actions.as_view()[0usize]
     expect(vm.cleanup_step(p, f, release))
     expect(vm.memory.len() == 9usize && vm.free.len() == 0usize)
+}
+
+func test_interpreter_wake_and_relock() {
+    vm := new_machine(65536usize, false)
+    vm.memory.resize(24usize, 0u8)
+    vm.put_pointer(8usize, 1usize)
+    waiter := zero[VmWorker]()
+    waiter.id = 7usize
+    waiter.state = VmCond
+    waiter.mutex = 8usize
+    waiter.key = 16usize
+    waiter.dst = 1usize
+    first := vm.worker_slot(waiter)
+    waiter.id = 9usize
+    waiter.dst = 2usize
+    second := vm.worker_slot(waiter)
+    vm.notify(VmPark, 16usize, true)
+    expect(!vm.runnable(first))
+    vm.notify(VmCond, 16usize, false)
+    expect(vm.memory.as_view()[1usize] == 1u8 && vm.memory.as_view()[2usize] == 0u8)
+    expect(!vm.runnable(first))
+    vm.put_pointer(8usize, 0usize)
+    expect(vm.runnable(first) && vm.pointer(8usize) == 8usize)
+    vm.wake(second, false)
+    expect(!vm.runnable(second))
+    vm.put_pointer(8usize, 0usize)
+    expect(vm.runnable(second) && vm.pointer(8usize) == 10usize)
+    expect(vm.memory.as_view()[2usize] == 0u8)
+    expect(vm_deadline(18446744073709551615u64) == 18446744073709551615u64)
 }
 
 func test_interpreter_host_signatures() {

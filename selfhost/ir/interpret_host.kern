@@ -23,7 +23,7 @@ func new_host() -> VmHost {
 
 func vm_host_supported(id: usize) -> bool {
     return (id >= IoOpen && id <= IoErrKind) || id == IoErrCode ||
-        (id >= FailNextAlloc && id <= ProcFaultTake) || (id >= SetStack && id <= FailRandom) || id == RandFill || id == SeedSharedCount ||
+        (id >= FailNextAlloc && id <= FailNextSpawn) || (id >= SetStack && id <= FailRandom) || id == RandFill || id == SeedSharedCount ||
         (id >= NetTcpListen && id <= NetResolve)
 }
 
@@ -66,15 +66,18 @@ impl Machine {
         }
         id := s.x
         value := 0u64
+        if self.running > 1usize && vm_blocking(id) {
+            return self.start_io(id, args, self.operand(f, f.pc), representation(layouts, s.ty).Size)
+        }
         if id == NowNs { value = now_ns() } else if id == TimeWallNs { value = time.time_wall_ns() } else if id == TimeSleepNs {
-            time.time_sleep_ns(args[0usize].bits)
+            self.sleep_for(args[0usize].bits)
         } else if id == SetStack {
             n := usize(args[0usize].bits)
             if n >= 65536usize && n <= 1073741824usize { self.host.spawn_stack = n; value = 1u64 }
         } else if id == ThreadStackBytes { value = u64(self.host.spawn_stack) } else if id == ThreadAvailableParallelism {
             value = u64(thread.available_parallelism())
-        } else if id == ThreadCurrentId { value = 0u64 } else if id == Yield {
-            yield_now()
+        } else if id == ThreadCurrentId { value = u64(self.workers.as_view()[self.current].id) } else if id == Yield {
+            self.quantum = 0usize
         } else if id == FailRandom {
             if !self.hooks { return 11usize }
             self.host.random_failure = args[0usize].bits + 1u64
@@ -83,7 +86,16 @@ impl Machine {
         } else if id == ProcFaultArm && !self.hooks {
             return 11usize
         } else if id >= ProcEnvCount && id <= ProcFaultTake {
+            // A child may still need input from a peer. Keep PID ownership
+            // in the scheduler and retry the nonblocking wait on a timer.
+            retry := self.running > 1usize && id == ProcWait && args[1usize].bits != 0u64
+            if retry { args[1usize].bits = 0u64 }
             value = self.host.process_call(id, args, self.memory.as_edit())
+            if retry && value == 0u64 {
+                self.jump(f.pc)
+                self.sleep_for(100000u64)
+                return NormalReturn
+            }
         } else if id >= NetTcpListen && id <= NetResolve {
             value = self.host.net_call(id, args, self.memory.as_edit())
         } else {

@@ -1423,12 +1423,20 @@ KERN_ROOT="$PWD" dist/bootstrap/kern-self run --engine=interp --test-hooks tests
 
 `testing.fail_next_alloc()` affects the next guest allocation. Calling
 a function or appending within reserved capacity leaves the hook armed.
-Debug programs can also simulate a failed random request or pipe operation.
+Debug programs can also simulate a failed spawn, random request or pipe
+operation.
 
-Single-threaded programs can use atomics, shared values, mutexes,
-condition variables and the synchronization library. Timed waits can
-expire. An untimed wait that needs another thread to wake it will block.
-Use native execution for programs that spawn workers.
+The interpreter schedules guest workers in round-robin order. A worker
+can run for up to 128 IR steps before another runnable worker gets a
+turn. Each has its own stack, cleanup actions, thread ID and thread-local
+storage. Scoped workers can borrow their parent's data. Leaving the scope
+waits for its workers in spawn order. Dropping an independent thread
+handle detaches the worker.
+
+Atomics, mutexes, condition variables and timed waits operate on guest
+memory. When other workers are live, native helper threads handle blocking
+pipe, file and socket operations with their own buffers. Use native builds
+to measure parallel performance and the Go driver for schedule exploration.
 
 Hosted programs can read and write files, use standard streams, query
 the environment and clocks, launch child processes, and use sockets and
@@ -1443,8 +1451,7 @@ printf 'hello from Kern\n' | KERN_ROOT="$PWD" dist/bootstrap/kern-self run --eng
 The interpreter checks reachable functions before execution. Unsupported
 instructions produce `CLI_INVALID_FLAGS` with a source location. There is
 no automatic fallback. Use native execution for floating point, memory
-mapping, signals, threads, C companions and backtraces. Some library
-functions, including `Command.output`, use worker threads internally.
+mapping, signals, trap handlers, C companions and backtraces.
 The interpreter is available only for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
 
 The interpreter limits guest storage for static data, frames and heap

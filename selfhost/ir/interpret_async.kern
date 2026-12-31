@@ -1,0 +1,134 @@
+// A blocking call must not stop a guest peer from draining the pipe or
+// sending the message it needs. Native helpers own copies of their spans.
+// Only the scheduler accesses guest memory and the execution's file table.
+module ir
+
+struct VmTransfer { index: usize; addr: usize; size: usize }
+struct VmIoJob nocopy {
+    id: usize; args: [10]VmArg
+    bytes: Vec[u8]; outputs: Vec[VmTransfer]
+    fd: i32; passed: i32
+    local: VmHost
+    value: u64
+}
+struct VmRequest nocopy {
+    index: usize; dst: usize; size: usize
+    ready: Shared[Atomic[bool]]
+    handle: Option[Thread[VmIoJob]]
+}
+
+func vm_blocking(id: usize) -> bool {
+    return id == ProcRead || id == ProcWrite || id == IoRead || id == IoWrite || id == IoReadTimeout ||
+        id == IoOpen || id == IoFlock || id == IoLockRange || id == NetAccept || id == NetConnect ||
+        id == NetUnixConnect || id == NetRecv || id == NetSend || id == NetSendTimeout ||
+        id == NetUnixSendTo || id == NetUnixRecvFrom || id == NetSendTo || id == NetRecvFrom ||
+        id == NetPollerWait || id == NetSendFd || id == NetRecvFd
+}
+
+func vm_output(id: usize, arg: usize) -> bool {
+    if arg == 2usize { return id == NetRecvFrom || id == NetUnixRecvFrom || id == NetRecvFd }
+    return arg == 1usize && (id == ProcRead || id == IoRead || id == IoReadTimeout || id == NetRecv ||
+        id == NetUnixRecvFrom || id == NetRecvFrom || id == NetRecvFd || id == NetPollerWait)
+}
+
+func vm_io_run(job: own VmIoJob, ready: own Shared[Atomic[bool]]) -> VmIoJob {
+    // The first two keys are borrowed from the guest. Newly opened or
+    // received files stay owned by the job until the scheduler takes them.
+    if job.fd >= 0i32 { job.local.files.push(job.fd) }
+    if job.passed >= 0i32 { job.local.files.push(job.passed) }
+    borrowed := job.local.files.len()
+    if job.id == ProcRead || job.id == ProcWrite {
+        job.value = job.local.process_call(job.id, job.args, job.bytes.as_edit())
+    } else if job.id >= NetTcpListen {
+        job.value = job.local.net_call(job.id, job.args, job.bytes.as_edit())
+    } else {
+        job.value = job.local.file_call(job.id, job.args, job.bytes.as_edit())
+    }
+    for i in 0usize..borrowed { with slot := job.local.files.at(i) { slot = -1i32 } }
+    ready.get().store(true, release)
+    return job
+}
+
+impl VmHost {
+    func take_file(edit self, key: i32) -> i32 {
+        fd := self.file(key)
+        if fd >= 0i32 { with slot := self.files.at(usize(key - 3i32)) { slot = -1i32 } }
+        return fd
+    }
+}
+
+impl Machine {
+    func start_io(edit self, id: usize, args: [10]VmArg, dst: usize, size: usize) -> usize {
+        job := VmIoJob { id: id, args: args, bytes: Vec[u8].new(), outputs: Vec[VmTransfer].new(),
+            fd: -1i32, passed: -1i32, local: new_host(), value: 0u64 }
+        if id != NetConnect && id != NetUnixConnect && id != IoOpen {
+            job.fd = self.host.file(args[0usize].signed())
+            if args[0usize].signed() >= 3i32 { job.args[0usize].bits = 3u64 }
+            if id == NetSendFd && job.fd >= 0i32 {
+                job.passed = self.host.file(args[2usize].signed())
+                job.args[2usize].bits = 4u64
+            }
+        }
+        sig := signature(id)
+        for i in 0usize..3usize {
+            if args[i].count == 0usize { continue }
+            n := args[i].count
+            if sig.args[i] == WordSpan { n = n * 8usize }
+            if sig.args[i] == IntSpan || sig.args[i] == UintSpan { n = n * 4usize }
+            pos := args[i].start
+            job.args[i].start = job.bytes.len()
+            job.bytes.extend(self.memory.as_view()[pos:pos + n])
+            if vm_output(id, i) { job.outputs.push(VmTransfer { index: i, addr: pos, size: n }) }
+        }
+        ready := Shared[Atomic[bool]].new(Atomic[bool].new(false))
+        match thread.spawn(vm_io_run, job, ready.clone()) {
+            Ok(handle) => {
+                self.requests.push(VmRequest { index: self.current, dst: dst, size: size, ready: ready, handle: Some(handle) })
+                self.block_on(VmIo, 0usize)
+                return NormalReturn
+            }
+            Err(e) => return 9usize
+        }
+        return 9usize
+    }
+
+    func complete_io(edit self, req: view[VmRequest], job: own VmIoJob) {
+        if (job.id == NetAccept || job.id == NetConnect || job.id == NetUnixConnect || job.id == IoOpen) &&
+            truncate[i64](job.value) >= 0i64 {
+            job.value = vm_status(self.host.remember(job.local.take_file(truncate[i32](job.value))))
+        }
+        for output in job.outputs.as_view() {
+            src := job.args[output.index].start
+            if job.id == NetRecvFd && output.index == 2usize && job.args[1usize].count != 0usize {
+                key := load_le[i32](job.bytes.as_view(), src)
+                if key >= 0i32 {
+                    file := self.host.remember(job.local.take_file(key))
+                    store_le(job.bytes.as_edit(), src, file)
+                }
+            }
+            for j in 0usize..output.size {
+                with b := self.memory.at(output.addr + j) { b = job.bytes.as_view()[src + j] }
+            }
+        }
+        vm_write(self.memory.as_edit(), req.dst, req.size, job.value)
+        with slot := self.workers.at(req.index) { slot.state = VmReady }
+    }
+
+    func poll_io(edit self) {
+        i := 0usize
+        while i < self.requests.len() {
+            if !self.requests.get(i).ready.get().load(acquire) { i = i + 1usize; continue }
+            last := self.requests.len() - 1usize
+            swap_at(self.requests.as_edit(), i, last)
+            match self.requests.pop() {
+                Some(req) => {
+                    match replace(req.handle, None) {
+                        Some(handle) => self.complete_io(req, handle.join())
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}

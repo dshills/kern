@@ -1,15 +1,18 @@
 // A guest atomic operation executes in a single interpreter step. The
 // resulting total order is valid for every memory order allowed by the IR.
 module ir
-import "std/time"
 
 const VmHandleHeader: usize = 16usize
 
 impl Machine {
     func atomic_step(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step, dst: usize) -> usize {
         op := s.op
-        if op == Fence || op == WakeOne || op == WakeAll { return NormalReturn }
+        if op == Fence { return NormalReturn }
         cell := self.operand(f, s.x)
+        if op == WakeOne || op == WakeAll {
+            self.notify(VmPark, cell, op == WakeAll)
+            return NormalReturn
+        }
         width := representation(layouts, fn.step_type(s.x)).Size
         old := vm_read(self.memory.as_view(), cell, width)
         if op == AtomicNew || op == AtomicLoad {
@@ -18,8 +21,9 @@ impl Machine {
         }
         arg := vm_read(self.memory.as_view(), self.operand(f, s.y), width)
         if op == Park || op == ParkNs {
-            if old == arg { self.wait_timeout(f, s) }
-            if op == ParkNs { vm_write(self.memory.as_edit(), dst, 1usize, vm_bool(old != arg).bits) }
+            if old == arg { self.wait_for(f, s, cell, 0usize, dst) } else if op == ParkNs {
+                vm_write(self.memory.as_edit(), dst, 1usize, 1u64)
+            }
             return NormalReturn
         }
         if op == AtomicCas || op == AtomicWeak {
@@ -44,15 +48,6 @@ impl Machine {
         vm_write(self.memory.as_edit(), cell, width, next)
         if op != AtomicStore { vm_write(self.memory.as_edit(), dst, width, old) }
         return NormalReturn
-    }
-
-    // With no guest workers an unmatched wait has no possible notifier.
-    func wait_timeout(view self, f: VmFrame, s: Step) {
-        if s.op == ParkNs || s.op == CondWaitNs {
-            time.time_sleep_ns(u64(self.word(f, s.z)))
-            return
-        }
-        while true { time.time_sleep_ns(1000000000u64) }
     }
 
     // The first word is a reference count, lock owner or bound mutex ID.
@@ -125,25 +120,25 @@ impl Machine {
             if op == MutexTry {
                 vm_write(self.memory.as_edit(), dst, 1usize, vm_bool(free).bits)
             } else {
-                if !free { return 11usize }
+                if self.pointer(block) == self.workers.as_view()[self.current].id + 1usize { return 11usize }
+                if !free { self.block_on(VmLock, block) }
                 self.put_pointer(dst, block)
             }
-            if free { self.put_pointer(block, 1usize) }
+            if free { self.put_pointer(block, self.workers.as_view()[self.current].id + 1usize) }
         } else if op == MutexUnlock {
             self.put_pointer(block, 0usize)
         } else if op == CondWait || op == CondWaitNs {
             mutex := self.word(f, fn.code.as_view()[s.y].x)
             // A second Shared owner can release the lock while the
             // original guard is still in scope. Check before parking.
-            if self.pointer(mutex) != 1usize { return 11usize }
+            if self.pointer(mutex) != self.workers.as_view()[self.current].id + 1usize { return 11usize }
             id := self.pointer(mutex + 8usize)
             bound := self.pointer(block)
             if bound != 0usize && bound != id { return 11usize }
             self.put_pointer(block, id)
-            self.put_pointer(mutex, 0usize)
-            self.wait_timeout(f, s)
-            self.put_pointer(mutex, 1usize)
-            if op == CondWaitNs { vm_write(self.memory.as_edit(), dst, 1usize, 0u64) }
+            self.wait_for(f, s, block, mutex, dst)
+        } else if op == NotifyOne || op == NotifyAll {
+            self.notify(VmCond, block, op == NotifyAll)
         }
         return NormalReturn
     }

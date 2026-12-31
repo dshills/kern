@@ -9,18 +9,19 @@ struct VmFrame {
 
 struct Machine nocopy {
     memory: Vec[u8]
-    locations: Vec[usize]
     fields: Vec[Vec[FieldLocation]]
     strings: Vec[Vec[usize]]
-    tables: Vec[usize]
-    frames: Vec[VmFrame]
-    limit: usize
-    used: usize
+    initial: Vec[usize]
+    active: VmStack
+    suspended: Vec[VmStack]
+    workers: Vec[VmWorker]
+    requests: Vec[VmRequest]; running: usize
+    vacant: Vec[usize]
+    current: usize; next_thread: usize; quantum: usize; fail_spawn: bool
     free: Vec[VmRange]
     blocks: Vec[VmBlock]
     host: VmHost
     hooks: bool; fail_next: bool; identity: u32; next_mutex: usize
-    actions: Vec[VmAction]
 }
 
 func vm_read(mem: view[]u8, at: usize, size: usize) -> u64 {
@@ -64,7 +65,7 @@ func vm_literal(mem: edit[]u8, dst: usize, size: usize, s: Step) {
 
 impl Machine {
     func point(edit self, slot: usize, at: usize) {
-        with addr := self.locations.at(slot) { addr = at }
+        with addr := self.active.locations.at(slot) { addr = at }
     }
 
     func offset(view self, layouts: view[Vec[Layout]], ty: usize, field: usize) -> usize {
@@ -121,7 +122,8 @@ impl Machine {
             at := self.memory.len()
             size := representation(p.Layouts, table.Ty).Size
             if size > MaxVmData || at > MaxVmData - size { return false }
-            self.tables.push(at)
+            self.active.tables.push(at)
+            self.initial.push(constants.as_view()[table.Root])
             self.memory.resize(at + size, 0u8)
             vm_copy(self.memory.as_edit(), at, constants.as_view()[table.Root], size)
         }
@@ -130,45 +132,45 @@ impl Machine {
 
     func enter(edit self, p: view[Program], id: usize) -> bool {
         with fn := p.Funcs.get(id) {
-            base := self.locations.len()
+            base := self.active.locations.len()
             regs := base + fn.Slots.len()
             size := 0usize
             // Budget the activation itself and one address per local and
             // result, in addition to the bytes of each inline value.
             overhead := 64usize + 8usize * (fn.Slots.len() + fn.code.len())
-            if overhead > self.limit - self.used { return false }
-            available := self.limit - self.used - overhead
+            if overhead > self.active.limit - self.active.used { return false }
+            available := self.active.limit - self.active.used - overhead
             for slot in fn.Slots.as_view() {
-                self.locations.push(size)
+                self.active.locations.push(size)
                 if !slot.Borrowed { size = size + representation(p.Layouts, slot.ty).Size }
                 if size > available { return false }
             }
             for s in fn.code.as_view() {
-                self.locations.push(size)
+                self.active.locations.push(size)
                 if s.op == MakeClosure { size = size + 8usize * s.z }
                 if s.ty != Void && !address(s.op) { size = size + representation(p.Layouts, s.ty).Size }
                 if size > available { return false }
             }
             mark := self.allocate(size, 1usize)
             if mark == 0usize { return false }
-            for i in base..self.locations.len() {
-                with pos := self.locations.at(i) { pos = pos + mark }
+            for i in base..self.active.locations.len() {
+                with pos := self.active.locations.at(i) { pos = pos + mark }
             }
-            self.used = self.used + overhead + size
-            self.frames.push(VmFrame { id: id, pc: 0usize, base: base, regs: regs, mark: mark, size: size, charge: overhead + size })
+            self.active.used = self.active.used + overhead + size
+            self.active.frames.push(VmFrame { id: id, pc: 0usize, base: base, regs: regs, mark: mark, size: size, charge: overhead + size })
         }
         return true
     }
 
     func leave(edit self, f: VmFrame) {
-        self.locations.resize(f.base, 0usize)
+        self.active.locations.resize(f.base, 0usize)
         self.release_range(f.mark, f.size)
-        self.used = self.used - f.charge
-        self.frames.resize(self.frames.len() - 1usize, zero[VmFrame]())
+        self.active.used = self.active.used - f.charge
+        self.active.frames.resize(self.active.frames.len() - 1usize, zero[VmFrame]())
     }
 
     func operand(view self, f: VmFrame, i: usize) -> usize {
-        return self.locations.as_view()[f.regs + i]
+        return self.active.locations.as_view()[f.regs + i]
     }
 
     func word(view self, f: VmFrame, i: usize) -> usize {

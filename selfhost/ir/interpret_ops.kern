@@ -85,7 +85,7 @@ impl Machine {
             vm_write(self.memory.as_edit(), dst, 1usize, vm_bool(same == (op == Eq)).bits)
         } else if op == Drop || op == DropField {
             ty := fn.slot_type(s.x)
-            addr := self.locations.as_view()[f.base + s.x]
+            addr := self.active.locations.as_view()[f.base + s.x]
             if op == DropField {
                 addr = addr + self.offset(layouts, ty, s.z - 1usize)
                 ty = layouts.get(ty - Aggregate).Fields.as_view()[s.z - 1usize]
@@ -124,13 +124,13 @@ impl Machine {
         } else if op == Zero {
             vm_zero(self.memory.as_edit(), dst, size)
         } else if op == SlotAddr || op == OutAddr {
-            target := self.locations.as_view()[f.base + s.x]
+            target := self.active.locations.as_view()[f.base + s.x]
             self.point(f.regs + f.pc, target)
         } else if op == TableAddr {
-            target := self.tables.as_view()[s.x]
+            target := self.active.tables.as_view()[s.x]
             self.point(f.regs + f.pc, target)
         } else if op == Load || op == Move {
-            src := self.locations.as_view()[f.base + s.x]
+            src := self.active.locations.as_view()[f.base + s.x]
             vm_copy(self.memory.as_edit(), dst, src, size)
         } else if op == Read {
             src := self.operand(f, s.x)
@@ -138,7 +138,7 @@ impl Machine {
         } else if op == Store || op == InitOut || op == Exchange || op == Write {
             target := 0usize
             if op == Store || op == InitOut {
-                target = self.locations.as_view()[f.base + s.x]
+                target = self.active.locations.as_view()[f.base + s.x]
                 if op == InitOut && s.z != 0usize { target = target + self.offset(layouts, fn.slot_type(s.x), s.z - 1usize) }
             } else { target = self.operand(f, s.x) }
             if op == Exchange { vm_copy(self.memory.as_edit(), dst, target, size) }
@@ -189,12 +189,12 @@ impl Machine {
             tag := vm_read(self.memory.as_view(), self.operand(f, s.x), bytes)
             vm_write(self.memory.as_edit(), dst, size, tag)
         } else if op == Unpack {
-            base := self.locations.as_view()[f.base + s.x]
+            base := self.active.locations.as_view()[f.base + s.x]
             with layout := layouts.get(fn.slot_type(s.x) - Aggregate) {
                 start := layout.Starts.as_view()[s.z]
                 for j in start..layout.Starts.as_view()[s.z + 1usize] {
                     src := base + layout.Offsets.as_view()[j]
-                    target := self.locations.as_view()[f.base + s.y + (j - start)]
+                    target := self.active.locations.as_view()[f.base + s.y + (j - start)]
                     n := self.fields.get(fn.slot_type(s.x) - Aggregate).as_view()[j].Size
                     vm_copy(self.memory.as_edit(), target, src, n)
                 }

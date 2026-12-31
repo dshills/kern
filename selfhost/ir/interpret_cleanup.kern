@@ -10,11 +10,12 @@ const VmFree: usize = 4usize
 const VmCopy: usize = 5usize
 const VmReturn: usize = 6usize
 const VmRelease: usize = 7usize
+const VmFinish: usize = 8usize
 struct VmAction { depth: usize; op: usize; addr: usize; ty: usize; count: usize; src: usize }
 
 impl Machine {
     func schedule(edit self, op: usize, addr: usize, ty: usize, count: usize, src: usize) {
-        self.actions.push(VmAction { depth: self.frames.len(), op: op, addr: addr, ty: ty, count: count, src: src })
+        self.active.actions.push(VmAction { depth: self.active.frames.len(), op: op, addr: addr, ty: ty, count: count, src: src })
     }
 
     func defer_copy(edit self, dst: usize, src: usize, size: usize) {
@@ -28,6 +29,11 @@ impl Machine {
     func drop_fields(edit self, p: view[Program], ty: usize, addr: usize) {
         index := ty - Aggregate
         kind := p.Layouts.get(index).Kind
+        if kind == ThreadHandle || kind == JoinHandle {
+            self.drop_worker(p.Layouts, self.pointer(addr))
+            return
+        }
+        if kind == ScopeHandle && self.end_scope(p.Layouts, ty, addr) { return }
         if sync_handle(kind) || kind == ScopeHandle {
             self.drop_handle(p.Layouts, ty, addr)
             return
@@ -62,8 +68,10 @@ impl Machine {
     }
 
     func cleanup_step(edit self, p: view[Program], f: VmFrame, task: VmAction) -> bool {
-        self.actions.resize(self.actions.len() - 1usize, zero[VmAction]())
-        if task.op == VmFree {
+        self.active.actions.resize(self.active.actions.len() - 1usize, zero[VmAction]())
+        if task.op == VmFinish {
+            self.finish_worker(p, f)
+        } else if task.op == VmFree {
             self.heap_free(task.addr)
         } else if task.op == VmRelease {
             self.release_range(task.addr, task.count)
@@ -83,7 +91,7 @@ impl Machine {
                 if p.Layouts.get(task.ty - Aggregate).Kind == ReleaseGuard {
                     receiver = self.pointer(task.addr)
                 } else { self.schedule(VmFields, task.addr, task.ty, 0usize, 0usize) }
-                param := self.locations.len()
+                param := self.active.locations.len()
                 if !self.enter(p, dtor - 1usize) { return false }
                 self.point(param, receiver)
             } else { self.drop_fields(p, task.ty, task.addr) }
@@ -98,7 +106,7 @@ impl Machine {
         for i in 0usize..fn.params {
             slot := fn.Slots.as_view()[i]
             if slot.Output && Owns(layouts, slot.ty) {
-                at := self.locations.as_view()[f.base + i]
+                at := self.active.locations.as_view()[f.base + i]
                 self.schedule(VmDestroy, at, slot.ty, 0usize, 0usize)
             }
         }

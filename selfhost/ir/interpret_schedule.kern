@@ -1,0 +1,112 @@
+// Bound each turn in IR steps. Even a guest spinning without an explicit
+// yield must leave a turn for the worker that can change its condition.
+module ir
+import "std/time"
+
+const VmQuantum: usize = 128usize
+const VmReady: usize = 0usize
+const VmDone: usize = 1usize
+const VmJoin: usize = 2usize
+const VmLock: usize = 3usize
+const VmPark: usize = 4usize
+const VmCond: usize = 5usize
+const VmSleep: usize = 6usize
+const VmIo: usize = 7usize
+
+func vm_deadline(ns: u64) -> u64 {
+    now := now_ns()
+    if ns > 18446744073709551615u64 - now { return 18446744073709551615u64 }
+    if now == 0u64 && ns == 0u64 { return 1u64 }
+    return now + ns
+}
+
+impl Machine {
+    func block_on(edit self, state: usize, key: usize) {
+        with slot := self.workers.at(self.current) {
+            slot.state = state
+            slot.key = key
+            slot.deadline = 0u64
+            slot.dst = 0usize
+            slot.mutex = 0usize
+        }
+        self.quantum = 0usize
+    }
+
+    func sleep_for(edit self, ns: u64) {
+        if ns == 0u64 { return }
+        self.block_on(VmSleep, 0usize)
+        with slot := self.workers.at(self.current) { slot.deadline = vm_deadline(ns) }
+    }
+
+    func wait_for(edit self, f: VmFrame, s: Step, key: usize, mutex: usize, dst: usize) {
+        state := VmPark
+        if mutex != 0usize { state = VmCond; self.put_pointer(mutex, 0usize) }
+        self.block_on(state, key)
+        if s.op == ParkNs || s.op == CondWaitNs {
+            ns := u64(self.word(f, s.z))
+            with slot := self.workers.at(self.current) {
+                slot.deadline = vm_deadline(ns)
+                slot.dst = dst
+            }
+        }
+        with slot := self.workers.at(self.current) { slot.mutex = mutex }
+    }
+
+    func wake(edit self, i: usize, notified: bool) {
+        worker := self.workers.as_view()[i]
+        if worker.dst != 0usize { vm_write(self.memory.as_edit(), worker.dst, 1usize, vm_bool(notified).bits) }
+        with slot := self.workers.at(i) {
+            slot.deadline = 0u64
+            slot.state = VmReady
+            // Notification and timeout both return with the lock held.
+            if worker.state == VmCond { slot.state = VmLock; slot.key = worker.mutex }
+        }
+    }
+
+    func notify(edit self, state: usize, key: usize, all: bool) {
+        for i in 0usize..self.workers.len() {
+            worker := self.workers.as_view()[i]
+            if worker.state == state && worker.key == key {
+                self.wake(i, true)
+                if !all { return }
+            }
+        }
+    }
+
+    func runnable(edit self, i: usize) -> bool {
+        worker := self.workers.as_view()[i]
+        if worker.state == VmReady { return true }
+        if worker.state == VmLock {
+            if self.pointer(worker.key) != 0usize { return false }
+            self.put_pointer(worker.key, worker.id + 1usize)
+        } else if worker.state == VmJoin {
+            if self.workers.as_view()[worker.key].state != VmDone { return false }
+        } else { return false }
+        with slot := self.workers.at(i) { slot.state = VmReady }
+        return true
+    }
+
+    func reschedule(edit self) {
+        self.quantum = VmQuantum
+        if self.workers.len() == 1usize && self.workers.as_view()[0usize].state == VmReady { return }
+        while true {
+            i := self.current
+            delay := 1000000000u64
+            if self.requests.len() != 0usize { self.poll_io(); delay = 100000u64 }
+            for n in 0usize..self.workers.len() {
+                i = i + 1usize
+                if i == self.workers.len() { i = 0usize }
+                deadline := self.workers.as_view()[i].deadline
+                if deadline != 0u64 {
+                    now := now_ns()
+                    if now >= deadline { self.wake(i, false) } else if deadline - now < delay { delay = deadline - now }
+                }
+                if self.runnable(i) {
+                    self.switch_to(i)
+                    return
+                }
+            }
+            time.time_sleep_ns(delay)
+        }
+    }
+}

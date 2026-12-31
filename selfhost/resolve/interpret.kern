@@ -49,7 +49,9 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32
     record.push_u64(u64(result.Line))
     record.push_str(",\"col\":")
     record.push_u64(u64(result.Column))
-    record.push_str(",\"thread\":0}}\n")
+    record.push_str(",\"thread\":")
+    record.push_u64(u64(result.Thread))
+    record.push_str("}}\n")
     if cfg.image.enabled { print_str(record.as_view()) } else { io.write_stderr(record.as_view())? }
     return interpreted_status(cfg, result.Status)
 }

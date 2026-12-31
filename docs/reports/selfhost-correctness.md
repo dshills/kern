@@ -13,17 +13,17 @@ accepted it. Agreement alone would have missed the bug.
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)
-matched the Go reference for 252 of 298 single-file hosted fixtures in
-`tests/run` and `tests/trap` in debug. It rejected 46 as unsupported.
+matched the Go reference for 271 of 298 single-file hosted fixtures in
+`tests/run` and `tests/trap` in debug. It rejected 27 as unsupported.
 The release comparison excluded the 29 fixtures that require debug test
-hooks. Of the remaining 269, 229 matched and 40 were unsupported.
-Of the 46 unsupported debug cases, 17 stopped at worker operations, 18
-at runtime calls, seven at floating point, three at other type operations
-and one at inline assembly.
+hooks. Of the remaining 269, 243 matched and 26 were unsupported.
+Of the 27 unsupported debug cases, 16 stopped at runtime calls for memory
+mapping, signals or trap handlers, seven at floating-point operations,
+three at other type operations and one at inline assembly.
 These counts apply to interpreted execution only.
 
 The [regression tests](../../tests/selfhost_interpreter_test.go) pin the
-151 run and 101 trap fixtures, three freestanding examples and 48 generated
+167 run and 104 trap fixtures, three freestanding examples and 48 generated
 arithmetic programs. They use the suite's build modes for each fixture.
 The identity trap, for example, is a debug check. The tests compare exit
 status and both output streams, including trap locations. The compiler
@@ -39,7 +39,20 @@ check wrapping integer updates and compare-exchange results. A guard
 can remain in scope after another shared owner unlocks the mutex. Both
 wait operations must trap before parking in that case. Additional cases
 check that the interpreter rejects a new mutex after the old one is
-dropped and that the last shared owner destroys a nested value exactly once. Spawn, join and interleaving are still outside this coverage.
+dropped and that the last shared owner destroys a nested value exactly once.
+
+The [worker tests](../../tests/selfhost_interpreter_test.go) also compare
+26 programs from [tests/concurrency](../../tests/concurrency) against
+their expected output in both modes. They cover scoped handles that move
+between workers, detached result destruction, shared counters, timed
+waits, channels, file locks, sockets and two memory-ordering tests.
+A separate trap case checks
+that reusing a worker slot preserves distinct thread IDs. The
+[process output fixture](../../tests/run/std_process_output.kern) makes
+a child write 1 MiB to stderr before reading 1 MiB from its parent.
+A blocking write on the scheduler thread would deadlock that test.
+These checks exercise one scheduling policy. They do not establish
+race freedom or explore all possible interleavings.
 
 The [native runtime](../../runtime/hosted/src/rt_sync.c) used a mutex address
 to identify the lock bound to a condition variable. On both hosts, dropping

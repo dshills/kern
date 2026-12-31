@@ -36,12 +36,13 @@ func interpretSource(t *testing.T, bin, dir string, status int, args ...string) 
 func guestUtilities(t *testing.T, name string) string {
 	t.Helper()
 	switch name {
-	case "process_child_id", "io_pipe_streams", "std_process_env", "std_process_pipes", "std_process_run", "std_timeouts_pipe", "std_timeouts_wait":
+	case "std_process_output", "std_process_output_faults", "std_process_threads", "std_timeouts_output",
+		"process_child_id", "io_pipe_streams", "std_process_env", "std_process_pipes", "std_process_run", "std_timeouts_pipe", "std_timeouts_wait":
 	default:
 		return ""
 	}
 	dir := t.TempDir()
-	for _, tool := range []string{"sh", "cat", "printf", "sleep", "true"} {
+	for _, tool := range []string{"sh", "cat", "printf", "sleep", "true", "head", "ls"} {
 		target, err := exec.LookPath(tool)
 		if err != nil {
 			t.Fatal(err)
@@ -107,47 +108,52 @@ func TestSelfhostInterpreter(t *testing.T) {
         closure_basic const_array const_owners destruction_order eq_glue exit_code
         exit_runs_no_destructors expect_true field_slots for_binding_copy
         for_binding_edit for_cursor for_cursor_nested for_index for_nested_sequence
-        held_values hello iface_static_call in_alloc_with inline_const_order
-        inlined_params io_buffered io_file io_line_scan io_linebuf io_lock_opens io_paths
-        io_pipe_streams io_tree load_order map_in map_rebuild_small map_reserve map_try
-        map_try_oom match_accessor_field match_binding_edit match_binding_free
-        match_owned_payload match_replace_owned match_try_owned match_try_variable
-        net_addrs net_descriptors net_options net_poller net_poller_many net_scopes
-        net_timeouts net_udp out_destructor out_paths out_result out_scalar out_struct
-        out_whole_then_err packed pool_alloc_with pool_alloc_with_ctx
-        pool_alloc_with_ctx_oom pool_alloc_with_oom pool_handles pool_slots poolin_get2
-        process_child_id projection_targets prove_forms prove_forms_not rand_os
-        rand_os_fails rand_rng raw_ptr raw_take regex_cost regex_groups regex_match
-        regex_noalloc regex_syntax release_accessor runtime_try_new runtime_try_new_oom
-        scope_exits short_circuit simd_and simd_mul simd_or simd_shuffle simd_sub
-        simd_xor static_func_value std_dirs std_io std_io_streams std_json std_map
+        generic_func_value held_values hello iface_static_call in_alloc_with
+        inline_const_order inlined_params io_buffered io_file io_line_scan io_linebuf
+        io_lock_opens io_paths io_pipe_streams io_tree large_aggregates load_order map_in
+        map_in_diff map_order_kept map_rebuild_small map_reserve map_try map_try_oom
+        match_accessor_field match_binding_edit match_binding_free match_owned_payload
+        match_replace_owned match_try_owned match_try_variable net_addrs net_descriptors
+        net_options net_poller net_poller_many net_scopes net_timeouts net_udp
+        out_destructor out_paths out_result out_scalar out_struct out_whole_then_err
+        packed pool_alloc_with pool_alloc_with_ctx pool_alloc_with_ctx_oom
+        pool_alloc_with_oom pool_handles pool_slots poolin_get2 process_child_id
+        projection_targets prove_forms prove_forms_not rand_os rand_os_fails rand_rng
+        raw_ptr raw_take regex_cost regex_groups regex_match regex_noalloc regex_syntax
+        release_accessor runtime_try_new runtime_try_new_oom scope_exits
+        scope_spawn_alloc_fails scoped_edit scoped_nested scoped_sum short_circuit
+        simd_and simd_mul simd_or simd_shuffle simd_sub simd_xor spawn_alloc_fails
+        spawn_fail_drop static_func_value std_dirs std_io std_io_streams std_json std_map
         std_map_borrow std_map_remove_borrow std_process_env std_process_first_err
-        std_process_pipes std_process_raw std_process_run std_str std_str_format std_time
-        std_timeouts_pipe std_timeouts_wait std_utf8 store_order str_edges str_word_scan
-        string_escapes string_try string_try_oom swap_at sync_basics sync_bounds_ok
-        temp_member_drop temp_receiver_drop try_in_arguments two_phase_edit
-        variant_by_expected_type vec_extend vec_remove_prefix vec_reserved_append
-        vec_resize vec_try vec_try_oom vec_try_size vecin_budget vecin_edges
-        vecin_exhaust vecin_guard vecin_system where_method word_sum wrapping `,
+        std_process_output std_process_output_faults std_process_pipes std_process_raw
+        std_process_run std_process_threads std_str std_str_format std_time
+        std_timeouts_output std_timeouts_pipe std_timeouts_wait std_utf8 store_order
+        str_edges str_word_scan string_escapes string_try string_try_oom swap_at
+        sync_basics sync_bounds_ok temp_member_drop temp_receiver_drop thread_queries tls
+        try_in_arguments two_phase_edit variant_by_expected_type vec_extend
+        vec_remove_prefix vec_reserved_append vec_resize vec_try vec_try_oom vec_try_size
+        vecin_budget vecin_edges vecin_exhaust vecin_guard vecin_system where_method
+        word_sum wrapping `,
 		"trap": `
         arena_foreign_bounds bounds bounds_const_guard bounds_const_guard_ok bounds_guard
         bounds_guard_ok bounds_ok box_new_with_trap boxin_released boxin_released_ok
-        condvar_wait_ns_mismatch condvar_wait_ns_mismatch_ok conversion conversion_ok
-        destructor_traps disjoint disjoint_ok div_zero div_zero_ok div_zero_rem
-        div_zero_signed expect_false explicit explicit_ok generation generation_ok
-        identity identity_ok inlined_bounds inlined_bounds_ok load_order_bounds
-        load_order_bounds_ok map_value_at_past map_value_at_vacant map_with_bits_over
-        map_with_bits_zero mutex_recursive mutex_recursive_ok oom oom_condvar_new
-        oom_mutex_new oom_ok oom_shared_new oom_vec_grow overflow overflow_add_signed
-        overflow_min_div overflow_min_rem overflow_mul overflow_neg overflow_ok
-        overflow_sub pool_alloc_with_stale pool_foreign_bounds pool_free_reused
-        pool_get2_first_vacant pool_get2_same_vacant pool_get2_second_stale
-        pool_get_freed pool_slot_retired poolin_get2_same poolin_get2_stale poolin_stale
-        rand_below_zero rand_below_zero_ok rand_from_state_zero rand_u64_source_fails
-        rand_u64_source_ok regex_noalloc_control release_not_on_trap shared_overflow
-        shift shift_ok shift_signed_out shift_signed_out_ok simd_shuffle_bounds stack
-        stack_big_frame stack_big_frame_ok stack_ok store_order_bounds
-        store_order_bounds_ok swap_at_bounds swap_at_bounds_ok sync_channel_zero_capacity
+        condvar_mismatch condvar_mismatch_ok condvar_wait_ns_mismatch
+        condvar_wait_ns_mismatch_ok conversion conversion_ok destructor_traps disjoint
+        disjoint_ok div_zero div_zero_ok div_zero_rem div_zero_signed expect_false
+        explicit explicit_ok generation generation_ok identity identity_ok inlined_bounds
+        inlined_bounds_ok load_order_bounds load_order_bounds_ok map_value_at_past
+        map_value_at_vacant map_with_bits_over map_with_bits_zero mutex_recursive
+        mutex_recursive_ok oom oom_condvar_new oom_mutex_new oom_ok oom_scope
+        oom_shared_new oom_vec_grow overflow overflow_add_signed overflow_min_div
+        overflow_min_rem overflow_mul overflow_neg overflow_ok overflow_sub
+        pool_alloc_with_stale pool_foreign_bounds pool_free_reused pool_get2_first_vacant
+        pool_get2_same_vacant pool_get2_second_stale pool_get_freed pool_slot_retired
+        poolin_get2_same poolin_get2_stale poolin_stale rand_below_zero
+        rand_below_zero_ok rand_from_state_zero rand_u64_source_fails rand_u64_source_ok
+        regex_noalloc_control release_not_on_trap shared_overflow shift shift_ok
+        shift_signed_out shift_signed_out_ok simd_shuffle_bounds stack stack_big_frame
+        stack_big_frame_ok stack_ok store_order_bounds store_order_bounds_ok
+        swap_at_bounds swap_at_bounds_ok sync_channel_zero_capacity
         sync_waitgroup_add_overflow sync_waitgroup_done_below_zero sysalloc_checked_ok
         sysalloc_free_twice sysalloc_free_unallocated sysalloc_free_wrong_align
         sysalloc_free_wrong_size sysalloc_obligation sysalloc_realloc_wrong_size
@@ -187,6 +193,96 @@ func TestSelfhostInterpreter(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// Compare concurrency fixtures against the checked-in answers. Guest worker
+// schedules need not match the Go interpreter or the native runtime.
+func TestSelfhostInterpreterWorkers(t *testing.T) {
+	bin := frontBinary(t)
+	const fixtures = `
+        atomic_counter atomic_snapshot condvar_handoff io_lock io_lock_range
+        litmus/message_passing litmus/store_buffering mutex_counter mutex_parked
+        net_poller_threads net_sockets_move net_tcp_echo net_unix net_unix_dgram
+        net_write_timeout owners_across_threads regex_shared scoped_handles scoped_handles_moved
+        shared_handoff sync_channel_pool sync_timeouts sync_types thread_detach_stress
+        thread_detached_result yield_spin`
+	for _, name := range strings.Fields(fixtures) {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join("concurrency", name+".kern")
+			want, err := os.ReadFile(expectedOutput(path, filepath.Base(name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, level := range []string{"debug", "release"} {
+				out, errs := interpretSource(t, bin, ".", 0, "--opt="+level, path)
+				if !bytes.Equal(out, want) || len(errs) != 0 {
+					t.Fatalf("%s: got %.300q, stderr %.200q, want %.300q", level, out, errs, want)
+				}
+			}
+		})
+	}
+
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	// The waiter spins without yielding. Its parent must still get to set
+	// the flag. A nested worker starts from the thread-local initializer.
+	write("app.kern", `module app
+thread_local data: u64 = 10u64
+func leaf() -> u64 { data = data + 1u64; return data }
+func waiter(flag: view[Atomic[u32]]) -> u64 {
+    data = 20u64
+    while flag.load(acquire) == 0u32 {}
+    match thread.spawn(leaf) {
+        Ok(h) => { child := h.join(); return data + child }
+        Err(e) => trap()
+    }
+    return 0u64
+}
+func run(flag: view[Atomic[u32]]) -> Result[u64, SpawnErr] {
+    with scope := thread.scope() {
+        w := scope.spawn(waiter, flag)?
+        flag.store(1u32, release)
+        return Ok(w.get())
+    }
+}
+func main() {
+    data = 40u64
+    flag := Atomic[u32].new(0u32)
+    match run(flag) {
+        Ok(n) => print_u64(n + data)
+        Err(e) => trap()
+    }
+}
+`)
+	for _, level := range []string{"debug", "release"} {
+		out, errs := interpretSource(t, bin, dir, 0, "--opt="+level)
+		if string(out) != "71" || len(errs) != 0 {
+			t.Fatalf("%s nested workers: %q %q", level, out, errs)
+		}
+	}
+
+	// The first joined worker leaves a reusable slot. Its successor still
+	// has a fresh ID and a trap in that worker must end the entire program.
+	write("app.kern", `module app
+func work(fail: bool) -> u64 {
+    if fail { trap() }
+    return thread.current_id()
+}
+func run() -> Result[u64, SpawnErr] {
+    first := thread.spawn(work, false)?
+    print_u64(first.join())
+    second := thread.spawn(work, true)?
+    return Ok(second.join())
+}
+func main() { r := run(); print_str("unreachable") }
+`)
+	for _, level := range []string{"debug", "release"} {
+		out, errs := interpretSource(t, bin, dir, 134, "--opt="+level)
+		tr := parseTrap(t, string(errs)).Trap
+		if string(out) != "1" || tr.Kind != "explicit" || tr.Line != 3 || tr.Thread != 2 {
+			t.Fatalf("%s worker trap: %q %q", level, out, errs)
 		}
 	}
 }

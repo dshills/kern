@@ -1,0 +1,196 @@
+// Only one guest stack is active. Switching moves its vectors, leaving
+// borrowed slots, slices and heap values at stable guest addresses.
+module ir
+
+struct VmStack nocopy {
+    locations: Vec[usize]
+    tables: Vec[usize]
+    frames: Vec[VmFrame]
+    actions: Vec[VmAction]
+    limit: usize; used: usize
+}
+
+func vm_stack(limit: usize) -> VmStack {
+    return VmStack { locations: Vec[usize].new(), tables: Vec[usize].new(), frames: Vec[VmFrame].new(),
+        actions: Vec[VmAction].new(), limit: limit, used: 0usize }
+}
+
+// A scoped worker has two owners. The scope remembers creation order
+// independently of handles that can be moved, taken or dropped elsewhere.
+struct VmWorker {
+    id: usize; next: usize; scoped: bool; taken: bool; abandoned: bool
+    result: usize; ty: usize
+    state: usize; key: usize; mutex: usize; dst: usize; deadline: u64
+}
+
+impl Machine {
+    func switch_to(edit self, i: usize) {
+        if i == self.current { return }
+        stack := vm_stack(0usize)
+        with slot := self.suspended.at(i) { stack = replace(slot, vm_stack(0usize)) }
+        old := replace(self.active, stack)
+        with slot := self.suspended.at(self.current) { slot = old }
+        self.current = i
+    }
+
+    func worker_slot(edit self, worker: VmWorker) -> usize {
+        match self.vacant.pop() {
+            Some(i) => {
+                with slot := self.workers.at(i) { slot = worker }
+                with slot := self.suspended.at(i) { slot = vm_stack(self.host.spawn_stack) }
+                return i
+            }
+            None => {
+                self.workers.push(worker)
+                self.suspended.push(vm_stack(self.host.spawn_stack))
+                return self.workers.len() - 1usize
+            }
+        }
+    }
+
+    func failed_spawn(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step, dst: usize) {
+        vm_write(self.memory.as_edit(), dst, 1usize, 1u64)
+        // Pending cleanup runs last-in first-out. The moved arguments
+        // must be destroyed in source order, skipping every borrow.
+        j := s.z
+        while j > 1usize {
+            j = j - 1usize
+            arg := fn.Args.as_view()[s.y + j]
+            step := fn.code.as_view()[arg]
+            if !address(step.op) && Owns(layouts, step.ty) {
+                self.schedule(VmDestroy, self.operand(f, arg), step.ty, 0usize, 0usize)
+            }
+        }
+    }
+
+    func spawn_worker(edit self, p: view[Program], f: VmFrame, s: Step, id: usize) -> bool {
+        dst := self.operand(f, f.pc)
+        vm_zero(self.memory.as_edit(), dst, representation(p.Layouts, s.ty).Size)
+        worker := zero[VmWorker]()
+        worker.ty = p.Funcs.get(id).Result
+        bytes := representation(p.Layouts, worker.ty).Size
+        if self.fail_spawn { self.fail_spawn = false } else { worker.result = self.runtime_alloc(bytes, 1usize) }
+        if worker.result == 0usize {
+            self.failed_spawn(p.Funcs.get(f.id), p.Layouts, f, s, dst)
+            return true
+        }
+        worker.id = self.next_thread
+        self.next_thread = self.next_thread + 1usize
+        worker.scoped = s.x != 0usize
+        index := self.worker_slot(worker)
+        self.put_pointer(dst + self.offset(p.Layouts, s.ty, 0usize), index)
+        if worker.scoped {
+            scope := self.word(f, s.x)
+            tail := self.pointer(scope + 8usize)
+            if tail == 0usize { self.put_pointer(scope, index) } else {
+                with last := self.workers.at(tail) { last.next = index }
+            }
+            self.put_pointer(scope + 8usize, index)
+        }
+        self.running = self.running + 1usize
+        parent := self.current
+        self.switch_to(index)
+        for i in 0usize..p.Tables.len() {
+            table := p.Tables.as_view()[i]
+            at := self.suspended.get(parent).tables.as_view()[i]
+            if table.ThreadLocal {
+                size := representation(p.Layouts, table.Ty).Size
+                at = self.allocate(size, 1usize)
+                if at == 0usize { return false }
+                vm_copy(self.memory.as_edit(), at, self.initial.as_view()[i], size)
+            }
+            self.active.tables.push(at)
+        }
+        if !self.enter(p, id) { return false }
+        for j in 1usize..s.z {
+            arg := p.Funcs.get(f.id).Args.as_view()[s.y + j]
+            src := self.suspended.get(parent).locations.as_view()[f.regs + arg]
+            param := p.Funcs.get(id).Slots.as_view()[j - 1usize]
+            if param.Borrowed { self.point(j - 1usize, src) } else {
+                target := self.active.locations.as_view()[j - 1usize]
+                vm_copy(self.memory.as_edit(), target, src, representation(p.Layouts, param.ty).Size)
+            }
+        }
+        self.quantum = VmQuantum
+        return true
+    }
+
+    func worker_return(edit self, p: view[Program], f: VmFrame, s: Step) {
+        worker := self.workers.as_view()[self.current]
+        if worker.ty != Void {
+            src := self.operand(f, s.x)
+            vm_copy(self.memory.as_edit(), worker.result, src, representation(p.Layouts, worker.ty).Size)
+        }
+        // A detached thread owns cleanup while still running. Keep its
+        // root frame and thread locals until the destructor has returned.
+        if !worker.scoped && worker.abandoned && Owns(p.Layouts, worker.ty) {
+            self.schedule(VmFinish, 0usize, Void, 0usize, 0usize)
+            self.schedule(VmDestroy, worker.result, worker.ty, 0usize, 0usize)
+        } else { self.finish_worker(p, f) }
+    }
+
+    func finish_worker(edit self, p: view[Program], f: VmFrame) {
+        self.running = self.running - 1usize
+        self.leave(f)
+        for i in 0usize..p.Tables.len() {
+            table := p.Tables.as_view()[i]
+            if table.ThreadLocal {
+                self.release_range(self.active.tables.as_view()[i], representation(p.Layouts, table.Ty).Size)
+            }
+        }
+        self.active = vm_stack(0usize)
+        with slot := self.workers.at(self.current) { slot.state = VmDone }
+        worker := self.workers.as_view()[self.current]
+        if !worker.scoped && worker.abandoned {
+            self.release_range(worker.result, representation(p.Layouts, worker.ty).Size)
+            self.vacant.push(self.current)
+        }
+        self.quantum = 0usize
+    }
+
+    func join_worker(edit self, layouts: view[Vec[Layout]], f: VmFrame, s: Step) {
+        i := self.word(f, s.x)
+        worker := self.workers.as_view()[i]
+        if worker.state != VmDone {
+            self.jump(f.pc)
+            self.block_on(VmJoin, i)
+            return
+        }
+        size := representation(layouts, worker.ty).Size
+        if worker.ty != Void {
+            dst := self.operand(f, f.pc)
+            vm_copy(self.memory.as_edit(), dst, worker.result, size)
+        }
+        self.release_range(worker.result, size)
+        with slot := self.workers.at(i) { slot.taken = true }
+        if !worker.scoped { self.vacant.push(i) }
+    }
+
+    func drop_worker(edit self, layouts: view[Vec[Layout]], i: usize) {
+        with slot := self.workers.at(i) { slot.abandoned = true }
+        worker := self.workers.as_view()[i]
+        if worker.scoped || worker.state != VmDone { return }
+        self.vacant.push(i)
+        self.schedule(VmRelease, worker.result, Void, representation(layouts, worker.ty).Size, 0usize)
+        if Owns(layouts, worker.ty) { self.schedule(VmDestroy, worker.result, worker.ty, 0usize, 0usize) }
+    }
+
+    // Pop at most one worker. Its result's destructor may run arbitrary
+    // guest code before the next join, including another scoped spawn.
+    func end_scope(edit self, layouts: view[Vec[Layout]], ty: usize, addr: usize) -> bool {
+        scope := self.pointer(addr)
+        head := self.pointer(scope)
+        if head == 0usize { return false }
+        self.schedule(VmFields, addr, ty, 0usize, 0usize)
+        worker := self.workers.as_view()[head]
+        if worker.state != VmDone {
+            self.block_on(VmJoin, head)
+            return true
+        }
+        self.put_pointer(scope, worker.next)
+        if worker.next == 0usize { self.put_pointer(scope + 8usize, 0usize) }
+        with slot := self.workers.at(head) { slot.scoped = false }
+        if worker.taken { self.vacant.push(head) } else if worker.abandoned { self.drop_worker(layouts, head) }
+        return true
+    }
+}
