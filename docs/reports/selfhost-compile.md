@@ -6,6 +6,71 @@ Kern compilers on identical source. Measure the Go language separately
 using the equivalent generated Go program. Keep fresh checks, debug
 builds and persistent edits separate from release builds.
 
+## Profiling the compiler by function
+
+On 31 December 2026 we profiled the self-hosted compiler at `5239a91`
+building `selfhost/main.kern` in release mode. The same Kern and standard
+library sources ran on Linux (Ryzen 7 9800X3D, Clang 18.1.3, 16 units)
+and macOS (M4 Pro, Clang 23.1.8, 14 units). We discarded one warmup and
+recorded five builds per host.
+
+**Parsing command-line flags cost the most on both hosts.** The
+[flag parser](../../selfhost/resolve/driver.kern#L69) has a long
+chain of branches. Machine code generation accounted for 111 ms on
+Linux, including 36 ms in greedy register allocation. On the Mac those
+figures were 127 and 66 ms. The [runtime dependency analysis](../../selfhost/ir/availability.kern#L118)
+had the highest Linux instruction combining cost at 21 ms.
+
+These are median milliseconds of attributed Clang work. Different
+functions compile concurrently. Each column has its own median.
+
+| Function | Linux optimization | Linux code generation | [Linux total](dev/linux-self-functions.csv) | [Mac total](dev/m4pro-self-functions.csv) |
+| --- | ---: | ---: | ---: | ---: |
+| `resolve.parse_flags` | 75.8 | 111.3 | 187.1 | 187.4 |
+| `Program.runtime_uses` | 101.8 | 77.1 | 178.0 | 116.2 |
+| `resolve.Run` | 84.3 | 87.8 | 171.7 | 128.3 |
+| `Typing.emit_call` | 45.9 | 92.0 | 137.8 | 95.2 |
+| `resolve.generate_into` | 53.1 | 68.7 | 121.7 | 82.5 |
+
+### Which work delays the build?
+
+The flag parser's unit never had the longest Clang duration in these
+ten builds. On [Linux](dev/linux-self-function-units.csv), unit 0 took
+longest three times, led by [DevSession.execute](../../selfhost/resolve/dev_tests.kern#L52).
+Units 10 and 13 took longest once each, led by
+[resolve.generate_into](../../selfhost/resolve/lower.kern#L58) and
+[resolve.compile](../../selfhost/resolve/run.kern#L212) respectively.
+On the [Mac](dev/m4pro-self-function-units.csv), unit 13 took longest
+three times, led by `Program.runtime_uses`. Unit assignments vary by
+host. Durations exclude queueing and the final link.
+
+Across the 16 Linux jobs, Clang processed 3,109 imported function bodies
+per build. The median share of attributed work spent on imported
+copies was **14.6% on Linux** and **12.2% on Mac**. Inlining those copies
+can improve runtime. The next experiment should limit imports for
+functions that have few call sites per importing unit and measure
+untraced builds and runtime before changing the default.
+
+### Reproduce the profile
+
+From the repository root, use a self-hosted compiler built from the
+revision under test and leave `KERN_CODEGEN_JOBS` unset.
+
+```sh
+KERN_ROOT="$PWD" python3 bench/dev/llvm_units.py selfhost/main.kern \
+  --selfhost "$PWD/dist/bootstrap/kern-self" --rounds 5 \
+  --functions functions.csv > units.csv
+```
+
+The [profiler](../../selfhost/PLAN.md#parallel-native-builds)
+requests full Clang traces. Tracing adds overhead, so use these numbers
+for attribution and time clean builds separately. The function files
+include 1,681 `@f.N` definitions per host, of which 1,492 have a source
+location. Unit counts also include two generated `@ref.N` wrappers.
+Earlier reports counted three definition strings and one import string
+inside the compiler's own LLVM emitter. The profiler now counts only
+definitions at the start of a line. Earlier timings remain valid.
+
 ## LLVM inlining and vectorization
 
 On 31 December 2026 we compared `c8f492d` with `dc5def8` on the same
@@ -333,10 +398,10 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Profile individual functions during a compiler rebuild.** Attribute
-   instruction combining and machine code generation to the most
-   expensive functions in each unit. Check the Linux debug result
-   separately with front-end and Clang timings.
+1. **Measure the value of imported functions.** Compare fewer imports
+   against the current policy on the slowest compiler units and the
+   release stress build. Check the Linux debug result separately with
+   front-end and Clang timings.
 2. **Measure the remaining cost on real projects.** Repeat on the compiler
    itself, a small CLI and a vector-heavy application. Include a one-body
    edit with `kern dev` open. Check generated code, trap locations, bounds
