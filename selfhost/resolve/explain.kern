@@ -52,10 +52,10 @@ struct PlaceRow nocopy {
     explicit_drop: ir.Span; cleanup: ir.Span; contract_node: usize
 }
 struct OwnershipReport nocopy {
-    active: bool; frame: ir.Span; index: Vec[usize]; rows: Vec[PlaceRow]
+    active: bool; frame: ir.Span; index: Vec[usize]; rows: Vec[PlaceRow]; view_slices: Vec[usize]
 }
 func new_ownership_report() -> OwnershipReport {
-    return OwnershipReport { active: false, frame: zero[ir.Span](), index: Vec[usize].new(), rows: Vec[PlaceRow].new() }
+    return OwnershipReport { active: false, frame: zero[ir.Span](), index: Vec[usize].new(), rows: Vec[PlaceRow].new(), view_slices: Vec[usize].new() }
 }
 
 impl OwnershipReport {
@@ -122,10 +122,10 @@ impl OwnershipReport {
         }
     }
 
-    func finish_frame(edit self, f: view[Unit], node: usize, fn: view[ir.Function], c: view[Typing]) {
+    func finish_frame(edit self, f: view[Unit], node: usize, fn: view[ir.Function], layouts: view[Vec[ir.Layout]], c: view[Typing]) {
         contract_id := 0usize
         if f.ast.kind(node) == syntax.N_FUNC { contract_id = f.ast.child(node, 0usize) }
-        slots := fn.ownership_slots()
+        slots := fn.ownership_slots(layouts)
         for slot in slots.as_view() {
             pos := self.lookup(slot.Decl)
             if pos == 0usize { continue }
@@ -166,6 +166,15 @@ impl Typing {
             arg := f.ast.child(args, i)
             if param.key == 1usize || param.key == 2usize || param.key == 4usize {
                 value := f.ast.child(arg, 0usize)
+                // A view argument takes shared access at the innermost
+                // slice. Bounds and calls in the base keep their own modes.
+                if !late && param.key == 1usize {
+                    base := ungroup(f, value)
+                    while f.ast.kind(base) == syntax.N_SLICEX {
+                        report.view_slices.push(base)
+                        base = ungroup(f, f.ast.child(base, 0usize))
+                    }
+                }
                 if late == (param.key == 2usize && self.field_path(f, value)) {
                     self.explain_borrow(f, value, arg, param.key, report)
                 }
@@ -291,7 +300,7 @@ func finish_ownership(g: view[Graph], ctx: view[Lowering], program: view[ir.Prog
             if def.file != g.ownership.file { continue }
             report.active = true
             report.frame = ir_span(f, def.node)
-            report.finish_frame(f, def.node, program.Funcs.get(i), c)
+            report.finish_frame(f, def.node, program.Funcs.get(i), program.Layouts, c)
         }
         for i in 0usize..report.rows.len() { report.rows.at(i).finish_events() }
     }

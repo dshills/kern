@@ -18,9 +18,11 @@ impl Typing {
 
     func lower_call(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
         if !ctx.report.active { return self.emit_call(f, n, ctx, fn, errors) }
+        mark := ctx.report.view_slices.len()
         self.explain_call(f, n, false, ctx.report)
         result := self.emit_call(f, n, ctx, fn, errors)
         self.explain_call(f, n, true, ctx.report)
+        while ctx.report.view_slices.len() > mark { ctx.report.view_slices.pop() }
         return result
     }
 

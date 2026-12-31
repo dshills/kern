@@ -49,6 +49,7 @@ impl Typing {
             if ctx.report.active {
                 mode := 1usize
                 if self.place_mutable(f, a) { mode = 2usize }
+                for slice in ctx.report.view_slices.as_view() { if slice == n { mode = 1usize; break } }
                 self.explain_borrow(f, a, n, mode, ctx.report)
             }
             base := self.lower_place(f, a, ctx, fn, errors)

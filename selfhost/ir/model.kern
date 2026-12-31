@@ -345,18 +345,34 @@ impl Function {
 // span with Dropped set denotes implicit cleanup only.
 struct OwnershipSlot { Decl: usize; Dropped: bool; Direct: Span }
 impl Function {
-    func ownership_slots(view self) -> Vec[OwnershipSlot] {
+    func ownership_slots(view self, layouts: view[Vec[Layout]]) -> Vec[OwnershipSlot] {
         slots := Vec[OwnershipSlot].new()
         for slot in self.Slots.as_view() {
             slots.push(OwnershipSlot { Decl: slot.decl, Dropped: false, Direct: zero[Span]() })
         }
-        for s in self.code.as_view() {
+        // A forwarded Result tests its tag at runtime. Its Err cleanup
+        // has no explicit Drop step, unlike a literal Err return.
+        dynamic := zero[Span]()
+        for j in 0usize..self.code.len() {
+            s := self.code.as_view()[j]
+            if s.op == Return && self.fallible_output(layouts) && self.code.as_view()[s.x].op != Variant {
+                if dynamic.End == 0usize || s.at.Start < dynamic.Start { dynamic = s.at }
+            }
             if s.op == Drop {
                 with slot := slots.at(s.x) {
                     slot.Dropped = true
                     if !s.internal && s.at.End != 0usize && (slot.Direct.End == 0usize || s.at.Start < slot.Direct.Start) {
                         slot.Direct = s.at
                     }
+                }
+            }
+        }
+        if dynamic.End != 0usize {
+            for i in 0usize..self.params {
+                if !self.owns_output(layouts, i) { continue }
+                with slot := slots.at(i) {
+                    slot.Dropped = true
+                    if slot.Direct.End == 0usize || dynamic.Start < slot.Direct.Start { slot.Direct = dynamic }
                 }
             }
         }
