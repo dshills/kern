@@ -58,6 +58,7 @@ func walk(name: view[]u8, s: view[]u8) {
     print_str(" end")
     println()
 
+    chunks(s, seen.as_view())
     print_str("  prev:")
     left := seen.len()
     while true {
@@ -142,6 +143,39 @@ func positions(s: view[]u8) {
         Err(e) => expect(false)
     }
     expect(cur.at == mark.at)
+}
+
+// Simulate successive reads by extending the visible prefix. Retain up to
+// three bytes on error and compare each result with the complete text.
+func chunks(s: view[]u8, seen: view[]utf8.Scalar) {
+    for width in 1usize..6usize {
+        var end: usize = 0usize
+        var base: usize = 0usize
+        var index: usize = 0usize
+        while end < len(s) {
+            end = end + width
+            if end > len(s) { end = len(s) }
+            cur := utf8.Cursor.new(0usize)
+            while base + cur.at < end {
+                want := seen[index]
+                expect(want.lo == base + cur.at)
+                match cur.next(s[base:end]) {
+                    Ok(step) => match step {
+                        Some(c) => expect(c.code == want.code && base + c.hi == want.hi)
+                        None => expect(false)
+                    }
+                    Err(e) => {
+                        if end < len(s) && end - base - e.at < 4usize { break }
+                        expect(want.code == 4294967295u32 && want.lo == base + e.at)
+                        cur.at = e.at + 1usize
+                    }
+                }
+                index = index + 1usize
+            }
+            base = base + cur.at
+        }
+        expect(base == len(s) && index == len(seen))
+    }
 }
 
 func main() -> i32 {

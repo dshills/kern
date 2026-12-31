@@ -406,6 +406,20 @@ byte after `next`, set `cur.at = e.at + 1usize`. After `prev`, use
 `cur.at = e.at`. Retrying without moving repeats the error. `utf8.count` counts
 Unicode scalars, which can differ from visible characters.
 
+`utf8.offset(s, index)` returns the byte position of the zero-based scalar
+index. The position just past the last scalar is `Some(len(s))`. Larger
+indices give `None`. Only malformed bytes before the requested position
+cause an error.
+
+For streaming input, `next` treats a scalar split across chunks as malformed.
+For example, the first three bytes of `a€b` end partway through `€`.
+If more input may arrive and `len(s) - e.at < 4usize`, keep the bytes
+from `e.at` onward (at most three), append more input and restart at
+byte zero of that combined view. Repeat if the next chunk is also short.
+This can delay reporting a genuinely malformed byte. At end of input,
+process all remaining bytes using the normal error rule above. Add the
+stream position of the view's first byte to each local offset.
+
 ## Moving windows (`std/window`)
 
 Use `window.Mean.new(storage)` for the moving average of `i32` samples
@@ -739,7 +753,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/stats` | Hosted & freestanding | `Summary`, a mergeable running count, minimum, maximum, mean and variance of finite `f64` values. `Covariance` summarizes paired observations. Neither allocates. |
 | `std/units` | Hosted & freestanding | Checked byte-size conversions, integer parsing and IEC or SI display without allocation. |
 | `std/url` | Hosted & freestanding | URI reference splitting and percent-encoding, without allocation or name resolution |
-| `std/utf8` | Hosted & freestanding | `Cursor` for forward and backward traversal of Unicode scalars with byte bounds, and `count`. It reports the offset of malformed bytes. |
+| `std/utf8` | Hosted & freestanding | `Cursor` for forward and backward traversal of Unicode scalars with byte bounds, `count` for scalar counts and `offset` for scalar-to-byte positions. |
 | `std/wav` | Hosted & freestanding | Mono or stereo 16-bit PCM in a RIFF/WAVE buffer. |
 | `std/uuid` | Hosted & freestanding | UUID parsing, formatting and byte conversion. It does not generate UUIDs. |
 | `std/varint` | Hosted & freestanding | Canonical LEB128 for `u64` and ZigZag-mapped `i64` |
