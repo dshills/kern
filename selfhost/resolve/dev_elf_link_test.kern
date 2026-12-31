@@ -1,0 +1,83 @@
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+
+func test_elf_linker_order() {
+    expect(elf_linker("x86_64-unknown-linux-gnu", true, true).equals("/usr/bin/ld.lld"))
+    expect(elf_linker("x86_64-unknown-linux-gnu", true, false).equals("/usr/bin/ld.lld"))
+    expect(elf_linker("x86_64-unknown-linux-gnu", false, true).equals("/usr/bin/ld.gold"))
+    expect(elf_linker("x86_64-unknown-linux-gnu", false, false).len() == 0usize)
+}
+
+func test_elf_linker_other_targets() {
+    expect(elf_linker("", true, true).len() == 0usize)
+    expect(elf_linker("aarch64-unknown-linux-gnu", true, true).len() == 0usize)
+    expect(elf_linker("x86_64-apple-macosx", true, true).len() == 0usize)
+    expect(elf_linker("aarch64-apple-macosx", true, true).len() == 0usize)
+    expect(elf_linker("x86_64-unknown-none-elf", true, true).len() == 0usize)
+    expect(elf_linker("wasm32", true, true).len() == 0usize)
+}
+
+func test_executable_file() {
+    match io.make_temp_dir("kern-elf-link") {
+        Err(e) => expect(false)
+        Ok(dir) => {
+            tool := io.join(dir.as_view(), "tool")
+            alias := io.join(dir.as_view(), "alias")
+            expect(!executable_file(tool.as_view()))
+            expect(!executable_file(dir.as_view()))
+            match io.write_file(tool.as_view(), "x") {
+                Ok(u) => { }
+                Err(e) => expect(false)
+            }
+            match io.symlink(tool.as_view(), alias.as_view()) {
+                Ok(u) => { }
+                Err(e) => expect(false)
+            }
+            match io.set_mode(tool.as_view(), 420u32) {
+                Ok(u) => { }
+                Err(e) => expect(false)
+            }
+            expect(!executable_file(tool.as_view()))
+            match io.set_mode(tool.as_view(), 493u32) {
+                Ok(u) => { }
+                Err(e) => expect(false)
+            }
+            expect(executable_file(tool.as_view()))
+            expect(executable_file(alias.as_view()))
+            match io.remove_dir_all(dir.as_view()) {
+                Ok(u) => { }
+                Err(e) => expect(false)
+            }
+        }
+    }
+}
+
+// On any host, the command gets exactly the flag the choice implies.
+func check_preference(target: view[]u8) {
+    cc := process.Command.new("/bin/echo")
+    prefer_elf_linker(cc, target)
+    want := str.String.new()
+    linker := elf_linker(target, executable_file("/usr/bin/ld.lld"), executable_file("/usr/bin/ld.gold"))
+    match host_target() {
+        Ok(host) => {
+            if host.equals(target) && linker.len() != 0usize {
+                want.push_str("--ld-path=")
+                want.push_str(linker.as_view())
+            }
+        }
+        Err(e) => { }
+    }
+    want.push_str("\n")
+    match cc.output("") {
+        Ok(got) => { with text := got.stdout.as_view() { expect(want.equals(text)) } }
+        Err(e) => expect(false)
+    }
+}
+
+func test_linker_preference() {
+    check_preference("x86_64-unknown-linux-gnu")
+    check_preference("aarch64-unknown-linux-gnu")
+    check_preference("aarch64-apple-macosx")
+}

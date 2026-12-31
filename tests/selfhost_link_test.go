@@ -30,11 +30,12 @@ func TestSelfhostDevLinkFallback(t *testing.T) {
 #include <unistd.h>
 int main(int argc, char **argv) {
     const char *input = NULL, *output = NULL;
-    int compile = 0;
+    int compile = 0, preferred = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-###") && i+1 < argc) input = argv[i+1];
         if (!strcmp(argv[i], "-o") && i+1 < argc) output = argv[i+1];
         if (!strcmp(argv[i], "-c")) compile = 1;
+        if (!strncmp(argv[i], "--ld-path=", 10)) preferred = 1;
     }
     if (!compile) {
         FILE *f = fopen("jobs", "a");
@@ -46,6 +47,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, " \"/usr/bin/ld\" \"-o\" \"%s\" \"%s\" \"--kern-invalid-option\"\n", output, input);
         return 0;
     }
+    // A failed direct link must retry with the unmodified driver.
+    if (preferred) return 1;
     argv[0] = getenv("REAL_CLANG");
     execv(argv[0], argv);
     return 1;

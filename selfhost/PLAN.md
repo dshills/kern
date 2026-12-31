@@ -1005,9 +1005,13 @@ and omits the object counters.
 For a fresh link, `result.objects` reports `units` and `hits` for LLVM
 modules and `support_units` and `support_hits` for C inputs. In persistent
 debug sessions, Kern asks Clang for a [linker command](resolve/dev_link.kern)
-while compiling objects. It accepts a single quoted `/usr/bin/ld` job
-with the expected input marker and output path and executes it directly
-without a shell. A successful direct link sets `objects.planned_link`.
+while compiling objects. It accepts one quoted job with a known absolute
+linker path, the expected input marker and the expected output path.
+On macOS it recognizes the standard Xcode and Command Line Tools paths.
+If Clang names the `/usr/bin/ld` launcher, Kern asks `xcrun` for the
+selected tool on each build. On native Linux x86-64 it asks Clang to
+prefer `/usr/bin/ld.lld`, then `/usr/bin/ld.gold`, when available.
+Kern executes the validated command without a shell. A successful direct link sets `objects.planned_link`.
 Script wrappers, unfamiliar commands and failed attempts use the ordinary
 Clang driver. See the [paired timings](../docs/reports/dev.md#self-hosted-debug-linking).
 The [Go driver](../docs/dev.md) runs guided searches in the interpreter.

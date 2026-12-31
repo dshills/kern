@@ -1,0 +1,40 @@
+// Prefer a faster linker for native Linux x86-64 debug dev sessions.
+// Only fixed system paths qualify: the link job is run directly, so its
+// program must never come from PATH. Everything else keeps Clang's default.
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+
+// The caller adds this to the command it probes with -###, and leaves the
+// ordinary Clang retry without it.
+func prefer_elf_linker(cc: edit[process.Command], target: view[]u8) {
+    if !str.equal(target, "x86_64-unknown-linux-gnu") { return }
+    linker := elf_linker(target, executable_file("/usr/bin/ld.lld"), executable_file("/usr/bin/ld.gold"))
+    if linker.len() == 0usize { return }
+    // Asked last because a host without procfs has to run uname.
+    match host_target() {
+        Ok(host) => { if !host.equals(target) { return } }
+        Err(e) => return
+    }
+    flag := str.String.from("--ld-path=")
+    flag.push_str(linker.as_view())
+    cc.arg(flag.as_view())
+}
+
+// Empty means that Clang keeps its default linker.
+func elf_linker(target: view[]u8, lld: bool, gold: bool) -> str.String {
+    if !str.equal(target, "x86_64-unknown-linux-gnu") { return str.String.new() }
+    if lld { return str.String.from("/usr/bin/ld.lld") }
+    if gold { return str.String.from("/usr/bin/ld.gold") }
+    return str.String.new()
+}
+
+// Distributions install these as symlinks, which metadata follows.
+func executable_file(path: view[]u8) -> bool {
+    if !regular(path) { return false }
+    match io.metadata(path) {
+        Ok(info) => return (info.mode & 73u32) != 0u32
+        Err(e) => return false
+    }
+}
