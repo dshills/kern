@@ -50,6 +50,14 @@
   the error is returned, nothing appended: true
   pending 3
   rest [abc]
+-- retry after a carriage return
+  error [head:]
+  pending 3
+  line [head:ab]
+  error [head:ab]
+  pending 3
+  line [head:abcd\r]
+  pending 0
 -- the work is linear in the bytes
   the lines came out whole: true
   a byte at a time, and many short lines: within the limit

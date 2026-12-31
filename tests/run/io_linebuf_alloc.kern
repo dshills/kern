@@ -1,0 +1,24 @@
+//! phase: 6
+//! expect: output io_linebuf_alloc
+//! test-hooks: true
+module t
+import "std/io"
+
+// Keep a constant backlog without letting the buffer empty. After the
+// first lap both vectors have room for all later laps if storage is reused.
+func main() {
+    lb := io.LineBuf.new()
+    line := Vec[u8].new()
+    for i in 0usize..256usize { lb.feed("123456789abcdef\n") }
+    for i in 0usize..1024usize {
+        if i == 256usize { testing.fail_next_alloc() }
+        line.clear()
+        expect(lb.next_line(line) && line.len() == 15usize)
+        lb.feed("123456789abcdef\n")
+        expect(lb.pending() == 4096usize)
+    }
+    match Vec[u8].try_with_capacity(1usize) {
+        Err(e) => { print_str("backlog reused storage"); println() }
+        Ok(v) => trap()
+    }
+}

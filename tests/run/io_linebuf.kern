@@ -200,11 +200,52 @@ func read_fails() {
     rest(lb)
 }
 
+// Both errors leave a trailing CR pending. Only the first belongs to CRLF.
+struct Interrupted { calls: usize }
+impl io.Reader for Interrupted {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        self.calls = self.calls + 1usize
+        if self.calls == 1usize {
+            buf[0usize] = 97u8
+            buf[1usize] = 98u8
+            buf[2usize] = 13u8
+            return Ok(3usize)
+        }
+        if self.calls == 3usize {
+            buf[0usize] = 10u8
+            buf[1usize] = 99u8
+            buf[2usize] = 100u8
+            buf[3usize] = 13u8
+            return Ok(4usize)
+        }
+        if self.calls == 2usize || self.calls == 4usize {
+            return Err(io.error_of(io.ErrKind.Other))
+        }
+        return Ok(0usize)
+    }
+}
+
+func retry_cr() {
+    say("-- retry after a carriage return")
+    r := Interrupted { calls: 0usize }
+    lb := io.LineBuf.new()
+    line := Vec[u8].new()
+    line.extend("head:")
+    for i in 0usize..5usize {
+        match lb.read_line(r, line) {
+            Err(e) => { show("  error", line.as_view()); pending(lb) }
+            Ok(more) => {
+                if more { show("  line", line.as_view()) } else { pending(lb) }
+            }
+        }
+    }
+}
+
 // cost compares three loads in this run: (a) one line of 65,536 bytes in
 // one feed; (b) the same line a byte at a time, asking for a line after
-// every byte; (c) 100,000 lines of ten bytes in one feed, taken one by
-// one. A buffer that searched its bytes again at every call, or moved
-// them at every line, would take thousands of times (a).
+// every byte; (c) 100,000 lines of ten bytes in one feed, replacing the first
+// 50,000 as they are taken to exercise feeds with a large backlog.
+// Repeated scans or moves of the backlog would make this quadratic.
 func cost() {
     say("-- the work is linear in the bytes")
     big := Vec[u8].new()
@@ -237,12 +278,13 @@ func cost() {
     c.feed(many.as_view())
     line.clear()
     while c.next_line(line) {
+        if lines_c < 50000u64 { c.feed("123456789\n") }
         lines_c = lines_c + 1u64
         line.clear()
     }
     tc := now_ns() - t2
     print_str("  the lines came out whole: ")
-    print_bool(whole && first == 65536usize && second == 65536usize && lines_b == 1u64 && lines_c == 100000u64)
+    print_bool(whole && first == 65536usize && second == 65536usize && lines_b == 1u64 && lines_c == 150000u64)
     println()
     limit := ta * 400u64 + 1000000000u64
     if tb < limit && tc < limit {
@@ -266,6 +308,7 @@ func main() -> i32 {
         Err(e) => say("a read failed")
     }
     read_fails()
+    retry_cr()
     cost()
     return 0i32
 }
