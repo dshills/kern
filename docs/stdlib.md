@@ -293,7 +293,10 @@ unchanged and returns `Short { need, have }`.
 `std/bits` reads and writes up to 64 bits at a time, most significant
 bit first. Use `read_at` and `write_at` for bit offsets or a `Reader`
 and `Writer` for sequential fields. Failed operations leave the cursor
-and buffer unchanged.
+and buffer unchanged. `remaining` counts bits in the buffer, but the
+end offset must also fit in `usize`. On wasm32, a 512 MiB buffer has
+one bit left at offset 4,294,967,295. Reading it returns `ShortBuffer`
+because advancing by one would overflow the cursor.
 
 ## String construction (`std/str`)
 
