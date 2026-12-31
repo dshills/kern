@@ -339,8 +339,8 @@ func main() {}
 		wantMsg("a.try_alloc(1u64)", "ArenaIn.try_alloc", "`kern_mem_map` and 2 more"),
 		wantMsg("b := BoxIn[u64, mem.PageAllocator].try_new_in(1u64, mem.PageAllocator.new())", "an operation", "`kern_mem_page_size` and 1 more"),
 		wantMsg("BoxIn[u64, mem.PageAllocator].try_new_in(1u64, mem.PageAllocator.new())", "BoxIn.try_new_in", "`kern_mem_map` and 1 more"),
-		wantMsg("w: own io.BufWriter[io.File]", "an operation", "`kern_io_close` and 2 more"),
-		wantMsg("w.flush()", "BufWriter.flush", "`kern_io_err_code` and 1 more"),
+		wantMsg("w: own io.BufWriter[io.File]", "an operation", "`kern_io_close` and 1 more"),
+		wantMsg("w.flush()", "BufWriter.flush", "`kern_io_write`"),
 		wantMsg("v: own Vec[io.File]", "an operation", "`kern_io_close`"),
 	}
 	for _, level := range []string{"debug", "release"} {
