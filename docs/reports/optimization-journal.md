@@ -414,3 +414,29 @@ and LLD workers enabled. Wall-clock milliseconds, median and release range.
 Both release medians meet 250 ms on this workload. The Mac still
 misses 25 ms for edits. An earlier M1 Pro prototype measured 258.19 ms
 release and 93.51/92.54 ms for edits before the final repairs.
+
+### Cross-platform follow-up on 202c09f
+
+The M1 Pro repeated the eight-round protocol. Clean krg release reached
+245.57 ms (236.84–261.15), with identical binaries and correct search
+checksums across all ten builds including warmups. The median meets
+250 ms with little margin. Fail and repair took 93.10 and 86.90 ms,
+with all selection checks passing. The large Result fixture passed too.
+
+On Linux we rotated the order of the previous compiler, 202c09f and C
+across nine rounds on 13 native workloads. Every operation count and
+checksum matched. Median throughput in millions of operations per second
+for selected workloads follows.
+
+| Workload | Prior Kern | 202c09f | C |
+| --- | ---: | ---: | ---: |
+| Buffer pool | 31.34 | 43.49 | 45.65 |
+| Standalone hash table | 16.50 | 16.45 | 21.92 |
+| Vector | 1634.83 | 1648.04 | 684.50 |
+| Lock-free queue | 978.61 | 965.09 | 773.45 |
+| WAL | 5.42 | 5.40 | 5.60 |
+
+The geometric mean of the 13 throughput ratios to C was 1.383.
+The lock-protected map and thread pool both exceeded 3× C, so this
+aggregate obscures a persistent 25% deficit on the standalone hash
+table. That benchmark implements its own table, independent of std/map.
