@@ -273,4 +273,4 @@ jobs:
       - name: Sanitized fixtures
         env:
           KERN_SANITIZE: "1"
-        run: go test ./tests -run '^TestFixturesSanitized$' -timeout 60m
+        run: go test ./tests -run '^Test(FixturesSanitized|SanitizerDetects)$' -timeout 60m
