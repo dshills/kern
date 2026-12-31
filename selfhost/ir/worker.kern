@@ -4,7 +4,7 @@ module ir
 import "std/str"
 
 impl Function {
-    func valid_worker(view self, p: view[Program], ready: view[]bool, s: Step) -> bool {
+    func valid_worker(view self, p: view[Program], ready: view[Ready], s: Step) -> bool {
         if s.op == NewScope {
             return s.ty >= Aggregate && p.Layouts.get(s.ty - Aggregate).Kind == ScopeHandle && s.x == 0usize && s.y == 0usize && s.z == 0usize
         }

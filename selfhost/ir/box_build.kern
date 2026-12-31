@@ -23,7 +23,7 @@ func pair_union(layouts: view[Vec[Layout]], ty: usize, result: bool) -> bool {
 }
 
 impl Function {
-    func valid_box_build(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
+    func valid_box_build(view self, p: view[Program], s: Step, ready: view[Ready]) -> bool {
         if !pair_union(p.Layouts, s.ty, true) { return false }
         box := p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize]
         if box < Aggregate || p.Layouts.get(box - Aggregate).Kind != Heap { return false }

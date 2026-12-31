@@ -1743,3 +1743,69 @@ It passed on M1 Pro under native and interpreter, debug and release.
 Linux passed 184 tests in both modes and the focused parallel, object
 cache and worker suites. M4 passed 184 in both modes and focused JIT
 and development tests. Debug allocation reports had no live allocations.
+
+## 2026-12-31 · Clean builds and packed IR validation
+
+Baseline `824ffe42`. Five rounds after one warmup of
+`bench/dev/realworld.py -w krg-release,go-kern` and compiler_rebuild.py.
+Wall medians in ms, Kern / Go where paired. M4 Pro used Clang 23.1.8 and
+Go 1.27.5. Linux 9800X3D used Clang 18.1.3 (lock specifies 23.1.4) and
+Go 1.27.3. Local Clang tracing may overlap the final Mac rebuild pair.
+
+| Machine | krg release | Matched debug | Matched release | Compiler rebuild |
+| --- | ---: | ---: | ---: | ---: |
+| M4 Pro | 209.18 | 199.80 / 259.27 | 391.96 / 444.24 | 1616 / 1488 |
+| Linux | 244.65 | 127.71 / 210.81 | 357.70 / 406.27 | 2245 / 1310 |
+
+Both rebuild medians are under twice Go. The generated workload still
+misses 100/250 ms. Linux krg ranged from 240.39 to 273.24 ms.
+
+Linux harness, seven runs per language, all 13 checksums agreed in both
+groups. Geometric mean of the 13 ratios from printed release throughput
+was 1.462× C and 1.766× Go. Vector reached 1.96× C. Btree RSS was 1.23× C.
+Pool and locked map throughput beat Go, but p99 took 1977 vs 587 ns and
+1910 vs 1550 ns. Queue p99 took 29 vs 40 ns. In the separate Blood and
+Rattle run Kern reached 1.558× Blood and 1.005× Rattle (3237c1496bb7,
+--unproved -O3). That average hides eight losses to Rattle, including
+arena_ast at 0.802× and pool, locked map and queue at 0.818/0.854/0.883×.
+
+### Rejected LLVM experiments
+
+On the generated scale-1 build, limiting inlining of loop callees to one
+or four per caller cost 420/435 ms vs 382 on M4. Size hints on large
+loop-heavy functions cut 395 to 343/329 ms but slowed a 2,000-iteration
+varying-seed execution from 124.42 to 132.64/132.47 ms. Linux went from
+361 to 345/336 ms and 129.69 to 131.16/132.10 ms respectively. Disabling
+unrolling gave 358 to 353 ms on Linux. An initial 395 to 376 ms on Mac
+reversed to 420 to 430 ms with identical generated LLVM and reversed
+build order (five wins in ten). Kept the original settings.
+
+### Packed joins
+
+Sampling the generated build pointed to propagate. Skipping equal
+entries and reusing the per-block buffer cut debug LLVM emission from
+52.91 to 49.88 ms on M4. Packing snapshots lets one intersection handle
+64 definitions. A masked XOR rejects ownership differences in either
+direction. A new test exercises both directions and requeue behavior
+across word boundaries, including a one-bit final word.
+
+Release emit-llvm, ten alternating pairs after two warmups on the same
+patched inputs. Each pair produced byte-identical LLVM. Times include
+writing the IR to a pipe and exclude LLVM optimization and linking.
+
+| Machine | Generated | krg | Kern itself |
+| --- | ---: | ---: | ---: |
+| M4 Pro | 63.39 → 51.53 | 27.11 → 25.79 | 243.15 → 232.14 |
+| Linux | 64.48 → 54.81 | 23.80 → 23.34 | 269.40 → 261.36 |
+
+All ten pairs improved in each cell except Linux krg (eight). Both
+machines passed 185 native compiler tests in each of debug and release,
+zero live allocations reported in debug, plus focused Go integration
+tests for validation, ownership, outputs, budgets and bounds.
+
+Full generated release builds, alternating order with output checks,
+one warmup pair. Linux improved 358.60 → 348.15 ms (11 of 12).
+M4 moved 460.62 → 470.76 ms (6 of 12) then 439.40 → 429.31 ms
+(11 of 16) starting with the candidate. Spotlight indexing was active
+between runs. Mac end-to-end impact is inconclusive. Repeated execution
+checksums agreed throughout. No runtime speedup attributed to validation.

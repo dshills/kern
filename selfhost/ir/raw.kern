@@ -48,7 +48,7 @@ impl Function {
         }
     }
 
-    func valid_system(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
+    func valid_system(view self, p: view[Program], s: Step, ready: view[Ready]) -> bool {
         if s.op == SysNew { return s.ty >= Aggregate && p.Layouts.get(s.ty - Aggregate).Kind == System }
         receiver := self.pointee(p.Layouts, ready, s.x)
         if receiver < Aggregate || p.Layouts.get(receiver - Aggregate).Kind != System { return false }
@@ -69,7 +69,7 @@ impl Function {
         return raw_element(p.Layouts, result) == Byte && allocation_error(p.Layouts, err)
     }
 
-    func valid_raw(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
+    func valid_raw(view self, p: view[Program], s: Step, ready: view[Ready]) -> bool {
         op := s.op
         if op >= SysNew { return self.valid_system(p, s, ready) }
         if op == SizeOf || op == AlignOf { return s.ty == Word(p.Narrow) && s.x != Void && s.x < Aggregate + p.Layouts.len() }

@@ -30,7 +30,7 @@ impl Function {
         return true
     }
 
-    func valid_closure(view self, p: view[Program], ready: view[]bool, s: Step) -> bool {
+    func valid_closure(view self, p: view[Program], ready: view[Ready], s: Step) -> bool {
         if s.x >= p.Funcs.len() || !closure_type(p.Layouts, s.ty) || s.y > self.Args.len() || s.z > self.Args.len() - s.y { return false }
         count := p.Layouts.get(s.ty - Aggregate).Params.len()
         with target := p.Funcs.get(s.x) {
@@ -48,7 +48,7 @@ impl Function {
 
     // An earlier argument may capture a place before a later argument
     // moves its owner. Recheck the captured addresses at the use site.
-    func live_closure(view self, layouts: view[Vec[Layout]], ready: view[]bool, id: usize) -> bool {
+    func live_closure(view self, layouts: view[Vec[Layout]], ready: view[Ready], id: usize) -> bool {
         if self.operand(ready, id) == Void { return false }
         s := self.code.as_view()[id]
         if s.op == Load || s.op == Read { return true }

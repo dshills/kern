@@ -57,7 +57,7 @@ func cell_type(elem: usize) -> usize {
 }
 
 impl Function {
-    func valid_atomic(view self, layouts: view[Vec[Layout]], ready: view[]bool, s: Step) -> bool {
+    func valid_atomic(view self, layouts: view[Vec[Layout]], ready: view[Ready], s: Step) -> bool {
         if s.negative { return false }
         if s.op == AtomicNew || s.op >= Park {
             if s.magnitude != 0u64 { return false }

@@ -29,25 +29,53 @@ func valid_number(s: Step) -> bool {
     return s.magnitude < limit || (s.negative && s.magnitude == limit)
 }
 
-struct Incoming nocopy { ready: Vec[bool] }
+// Each block keeps a packed snapshot. Only set can change individual bits,
+// so padding in the final word stays zero even after an intersection.
+struct Ready nocopy {
+    count: usize
+    words: Vec[u64]
+}
 
-func propagate(states: edit[Vec[Incoming]], target: usize, ready: view[]bool, queue: edit[Vec[usize]], owners: view[]bool) -> bool {
+impl Ready {
+    func new(count: usize) -> Ready {
+        words := Vec[u64].new()
+        if count != 0usize { words.resize(((count - 1usize) >> 6u32) + 1usize, 0u64) }
+        return Ready { count: count, words: words }
+    }
+
+    func get(view self, i: usize) -> bool {
+        if i >= self.count { trap_kind(bounds) }
+        return ((self.words.as_view()[i >> 6u32] >> truncate[u32](i & 63usize)) & 1u64) != 0u64
+    }
+
+    func set(edit self, i: usize, live: bool) {
+        if i >= self.count { trap_kind(bounds) }
+        mask := 1u64 << truncate[u32](i & 63usize)
+        with w := self.words.at(i >> 6u32) {
+            if live { w = w | mask } else { w = w & (mask ^ 18446744073709551615u64) }
+        }
+    }
+}
+
+struct Incoming nocopy { ready: Vec[u64] }
+
+func propagate(states: edit[Vec[Incoming]], target: usize, ready: view[Ready], queue: edit[Vec[usize]], owners: view[Ready]) -> bool {
     if target == 0usize || target >= states.len() { return false }
     changed := false
     with state := states.at(target) {
         if state.ready.len() == 0usize {
-            state.ready.extend(ready)
+            state.ready.extend(ready.words.as_view())
             changed = true
         } else {
-            i := 0usize
-            while i < len(ready) {
-                if owners[i] && state.ready.as_view()[i] != ready[i] { return false }
-                if !ready[i] {
-                    with bit := state.ready.at(i) {
-                        if bit { bit = false; changed = true }
-                    }
+            // Owners require exact agreement in both directions. Ordinary
+            // definitions can only disappear as new paths arrive.
+            with prior := state.ready.as_edit() {
+                for i in 0usize..ready.words.len() {
+                    old := prior[i]
+                    if ((old ^ ready.words.as_view()[i]) & owners.words.as_view()[i]) != 0u64 { return false }
+                    both := old & ready.words.as_view()[i]
+                    if old != both { prior[i] = both; changed = true }
                 }
-                i = i + 1usize
             }
         }
     }
@@ -56,20 +84,20 @@ func propagate(states: edit[Vec[Incoming]], target: usize, ready: view[]bool, qu
 }
 
 impl Function {
-    func operand(view self, ready: view[]bool, id: usize) -> usize {
-        if id >= self.code.len() || !ready[self.Slots.len() + id] { return Void }
+    func operand(view self, ready: view[Ready], id: usize) -> usize {
+        if id >= self.code.len() || !ready.get(self.Slots.len() + id) { return Void }
         if address(self.code.as_view()[id].op) { return Void }
         return self.code.as_view()[id].ty
     }
 
-    func valid_argument(view self, layouts: view[Vec[Layout]], ready: view[]bool, call: Step, i: usize, param: Slot) -> bool {
+    func valid_argument(view self, layouts: view[Vec[Layout]], ready: view[Ready], call: Step, i: usize, param: Slot) -> bool {
         arg := self.Args.as_view()[call.y + i]
         if param.ty == Void || param.ty >= Aggregate + layouts.len() { return false }
         if closure_type(layouts, param.ty) && !self.live_closure(layouts, ready, arg) { return false }
         if param.Output {
-            if arg >= self.code.len() || !ready[self.Slots.len() + arg] { return false }
+            if arg >= self.code.len() || !ready.get(self.Slots.len() + arg) { return false }
             dest := self.code.as_view()[arg]
-            if dest.op != OutAddr || (ready[dest.x] && Owns(layouts, dest.ty)) { return false }
+            if dest.op != OutAddr || (ready.get(dest.x) && Owns(layouts, dest.ty)) { return false }
             for j in 0usize..i {
                 earlier := self.code.as_view()[self.Args.as_view()[call.y + j]]
                 if earlier.op == OutAddr && earlier.x == dest.x { return false }
@@ -80,7 +108,7 @@ impl Function {
         return self.operand(ready, arg) == param.ty
     }
 
-    func valid_step(view self, program: view[Program], s: Step, ready: view[]bool, pos: usize) -> bool {
+    func valid_step(view self, program: view[Program], s: Step, ready: view[Ready], pos: usize) -> bool {
         op := s.op
         if s.ty >= Aggregate + program.Layouts.len() { return false }
         if op == Literal { return valid_number(s) }
@@ -214,7 +242,7 @@ impl Function {
         if op == Store {
             if s.x >= self.Slots.len() { return false }
             slot := self.Slots.as_view()[s.x]
-            return !slot.Borrowed && !closure_type(program.Layouts, slot.ty) && !sequence(program.Layouts, slot.ty) && (!ready[s.x] || !Owns(program.Layouts, slot.ty)) && self.operand(ready, s.y) == slot.ty
+            return !slot.Borrowed && !closure_type(program.Layouts, slot.ty) && !sequence(program.Layouts, slot.ty) && (!ready.get(s.x) || !Owns(program.Layouts, slot.ty)) && self.operand(ready, s.y) == slot.ty
         }
         if op == RunTest {
             if s.x >= program.Funcs.len() || s.x == program.Entry || s.y > NormalReturn || s.z >= self.Strings.len() { return false }
@@ -231,7 +259,7 @@ impl Function {
             if self.Result < Aggregate || !program.Layouts.get(self.Result - Aggregate).ResultType ||
                 s.x >= self.code.len() || self.code.as_view()[s.x].op != Variant || self.code.as_view()[s.x].z != 1usize {
                 for i in 0usize..self.params {
-                    if self.Slots.as_view()[i].Output && !ready[i] { return false }
+                    if self.Slots.as_view()[i].Output && !ready.get(i) { return false }
                 }
             } else if self.outputs_lowered {
                 for i in 0usize..self.params {
@@ -309,23 +337,26 @@ impl Function {
         // Pending calls need their own dominance bits. The returned Result
         // may already have been consumed, or the function may return void.
         if has_destinations { owners.resize(pending + self.code.len(), false) }
-        states := Vec[Incoming].new()
-        while states.len() < count { states.push(Incoming { ready: Vec[bool].new() }) }
-        with entry := states.at(0usize) {
-            entry.ready.resize(self.params, true)
-            entry.ready.resize(owners.len(), false)
-            for j in 0usize..self.params {
-                if self.Slots.as_view()[j].Output { with bit := entry.ready.at(j) { bit = false } }
-            }
+        // Keep indexed ownership checks for transfers and pack once for joins.
+        mask := Ready.new(owners.len())
+        for j in 0usize..owners.len() {
+            if owners.as_view()[j] { mask.set(j, true) }
         }
+        states := Vec[Incoming].new()
+        while states.len() < count { states.push(Incoming { ready: Vec[u64].new() }) }
+        ready := Ready.new(owners.len())
+        for j in 0usize..self.params {
+            if !self.Slots.as_view()[j].Output { ready.set(j, true) }
+        }
+        with entry := states.at(0usize) { entry.ready.extend(ready.words.as_view()) }
         queue := Vec[usize].new()
         queue.push(0usize)
         next := 0usize
         while next < queue.len() {
             block := queue.as_view()[next]
             next = next + 1usize
-            ready := Vec[bool].new()
-            ready.extend(states.get(block).ready.as_view())
+            ready.words.clear()
+            ready.words.extend(states.get(block).ready.as_view())
             pos := self.labels.as_view()[block] + 1usize
             while pos < self.code.len() {
                 s := self.code.as_view()[pos]
@@ -334,28 +365,28 @@ impl Function {
                     pos = pos + 1usize
                     continue
                 }
-                if !self.valid_step(program, s, ready.as_view(), pos) { return false }
+                if !self.valid_step(program, s, ready, pos) { return false }
                 if !self.transfer(owners.as_view(), ready, s) { return false }
                 if invocation(s.op) {
                     for j in 0usize..s.z {
                         arg := self.code.as_view()[self.Args.as_view()[s.y + j]]
                         if arg.op == OutAddr {
                             self.output_state(program, ready, arg)
-                            with bit := ready.at(pending + pos) { bit = true }
+                            ready.set(pending + pos, true)
                         }
                     }
                 }
                 if s.op == OutReady {
                     call := self.code.as_view()[s.y]
                     addr := self.Args.as_view()[call.y + s.z]
-                    with bit := ready.at(self.Slots.len() + addr) { bit = false }
+                    ready.set(self.Slots.len() + addr, false)
                 }
                 if s.op == DropField || s.op == Drop || s.op == Move || s.op == InitOut || s.op == OutReady { self.output_state(program, ready, s) }
-                if s.op == Store { with bit := ready.at(s.x) { bit = true } }
-                if s.ty != Void { with bit := ready.at(self.Slots.len() + pos) { bit = true } }
-                if s.op == Jump && !propagate(states, s.x, ready.as_view(), queue, owners.as_view()) { return false }
+                if s.op == Store { ready.set(s.x, true) }
+                if s.ty != Void { ready.set(self.Slots.len() + pos, true) }
+                if s.op == Jump && !propagate(states, s.x, ready, queue, mask) { return false }
                 if s.op == Branch {
-                    if !propagate(states, s.y, ready.as_view(), queue, owners.as_view()) || !propagate(states, s.z, ready.as_view(), queue, owners.as_view()) { return false }
+                    if !propagate(states, s.y, ready, queue, mask) || !propagate(states, s.z, ready, queue, mask) { return false }
                 }
                 if s.op >= Jump { break }
                 pos = pos + 1usize

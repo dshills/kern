@@ -94,8 +94,8 @@ impl Layout {
 impl Function {
     // Move all the fields together. No instruction can observe a
     // partially initialized destination or drop the old union again.
-    func unpack(view self, p: view[Program], s: Step, ready: edit[Vec[bool]]) -> bool {
-        if s.ty != Void || s.x >= self.Slots.len() || !ready.as_view()[s.x] { return false }
+    func unpack(view self, p: view[Program], s: Step, ready: edit[Ready]) -> bool {
+        if s.ty != Void || s.x >= self.Slots.len() || !ready.get(s.x) { return false }
         slot := self.Slots.as_view()[s.x]
         if slot.Borrowed || slot.ty < Aggregate || s.y > self.Slots.len() { return false }
         with layout := p.Layouts.get(slot.ty - Aggregate) {
@@ -105,11 +105,11 @@ impl Function {
             if count > self.Slots.len() - s.y { return false }
             for j in 0usize..count {
                 dst := self.Slots.as_view()[s.y + j]
-                if dst.Borrowed || dst.ty != layout.Fields.as_view()[start + j] || (ready.as_view()[s.y + j] && layout.Owned) { return false }
-                with bit := ready.at(s.y + j) { bit = true }
+                if dst.Borrowed || dst.ty != layout.Fields.as_view()[start + j] || (ready.get(s.y + j) && layout.Owned) { return false }
+                ready.set(s.y + j, true)
             }
         }
-        with bit := ready.at(s.x) { bit = false }
+        ready.set(s.x, false)
         return true
     }
 

@@ -4,7 +4,7 @@ module ir
 import "std/str"
 
 impl Function {
-    func valid_simd(view self, layouts: view[Vec[Layout]], ready: view[]bool, s: Step) -> bool {
+    func valid_simd(view self, layouts: view[Vec[Layout]], ready: view[Ready], s: Step) -> bool {
         ty := self.operand(ready, s.x)
         if ty < Aggregate || ty - Aggregate >= layouts.len() { return false }
         n := layouts.get(ty - Aggregate).Count

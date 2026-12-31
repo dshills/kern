@@ -355,7 +355,7 @@ func trap_handler(layouts: view[Vec[Layout]], ty: usize) -> bool {
 }
 
 impl Function {
-    func valid_host(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
+    func valid_host(view self, p: view[Program], s: Step, ready: view[Ready]) -> bool {
         if s.x == 0usize || s.x >= Hosts || s.y > self.Args.len() || s.z > self.Args.len() - s.y { return false }
         h := target_signature(s.x, Word(p.Narrow))
         if s.z > len(h.args) { return false }

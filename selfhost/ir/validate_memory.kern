@@ -133,15 +133,15 @@ impl Layout {
 }
 
 impl Function {
-    func pointee(view self, layouts: view[Vec[Layout]], ready: view[]bool, id: usize) -> usize {
+    func pointee(view self, layouts: view[Vec[Layout]], ready: view[Ready], id: usize) -> usize {
         return self.address_type(layouts, ready, id, false)
     }
 
     // Fixed-array subscripts and record offsets only compute addresses.
     // For a[0][init(out a)] the first bounds trap must precede the call.
     // A read, write, slice or borrow still requires initialized storage.
-    func address_type(view self, layouts: view[Vec[Layout]], ready: view[]bool, id: usize, project: bool) -> usize {
-        if id >= self.code.len() || !ready[self.Slots.len() + id] { return Void }
+    func address_type(view self, layouts: view[Vec[Layout]], ready: view[Ready], id: usize, project: bool) -> usize {
+        if id >= self.code.len() || !ready.get(self.Slots.len() + id) { return Void }
         s := self.code.as_view()[id]
         if !address(s.op) { return Void }
         offsets_only := project && inline_storage(layouts, s.ty)
@@ -153,13 +153,13 @@ impl Function {
             field = 0usize
             if base.op == FieldPtr { field = base.y + 1usize }
             if base.op == PtrBorrow || base.op == CallAddr || base.op == IndirectAddr || base.op == TableAddr { return s.ty }
-            if base.x >= self.code.len() || !ready[self.Slots.len() + base.x] { return Void }
+            if base.x >= self.code.len() || !ready.get(self.Slots.len() + base.x) { return Void }
             base = self.code.as_view()[base.x]
             if base.op == PtrSpan || base.op == AccessPart || base.op == Load || base.op == Bytes || base.op == Call || base.op == Indirect { return s.ty }
             if !address(base.op) && base.op != Slice && base.op != VecView { return Void }
         }
-        if !ready[base.x] && !offsets_only {
-            if field == 0usize || !self.Slots.as_view()[base.x].Output || !ready[self.field_start(layouts, base.x) + field - 1usize] { return Void }
+        if !ready.get(base.x) && !offsets_only {
+            if field == 0usize || !self.Slots.as_view()[base.x].Output || !ready.get(self.field_start(layouts, base.x) + field - 1usize) { return Void }
         }
         return s.ty
     }
@@ -203,7 +203,7 @@ impl Function {
         return false
     }
 
-    func valid_vector(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
+    func valid_vector(view self, p: view[Program], s: Step, ready: view[Ready]) -> bool {
         ty := s.ty
         if s.op != VecNew { ty = self.pointee(p.Layouts, ready, s.x) }
         if ty < Aggregate || p.Layouts.get(ty - Aggregate).Kind != Vector { return false }
@@ -241,7 +241,7 @@ impl Function {
         return false
     }
 
-    func valid_memory(view self, p: view[Program], s: Step, ready: view[]bool) -> bool {
+    func valid_memory(view self, p: view[Program], s: Step, ready: view[Ready]) -> bool {
         op := s.op
         if op == Bytes {
             return sequence(p.Layouts, s.ty) && p.Layouts.get(s.ty - Aggregate).Fields.as_view()[0usize] == Byte && s.x < self.Strings.len()
@@ -271,7 +271,7 @@ impl Function {
         if op == SlotAddr || op == Move || op == Drop || op == Load {
             if s.x >= self.Slots.len() { return false }
             slot := self.Slots.as_view()[s.x]
-            if !ready[s.x] && (op != SlotAddr || (!slot.Output && !inline_storage(p.Layouts, slot.ty))) { return false }
+            if !ready.get(s.x) && (op != SlotAddr || (!slot.Output && !inline_storage(p.Layouts, slot.ty))) { return false }
             if op != Load && sequence(p.Layouts, slot.ty) { return false }
             if op == Move || op == Drop {
                 if (slot.Borrowed && !slot.Output) || !Owns(p.Layouts, slot.ty) { return false }
@@ -315,9 +315,9 @@ impl Function {
             }
         }
         base := self.address_type(p.Layouts, ready, s.x, op == FieldPtr)
-        if base == Void && op == FieldPtr && s.x < self.code.len() && ready[self.Slots.len() + s.x] {
+        if base == Void && op == FieldPtr && s.x < self.code.len() && ready.get(self.Slots.len() + s.x) {
             root := self.code.as_view()[s.x]
-            if root.op == SlotAddr && self.Slots.as_view()[root.x].Output && s.y < output_width(p.Layouts, root.ty) && ready[self.field_start(p.Layouts, root.x) + s.y] {
+            if root.op == SlotAddr && self.Slots.as_view()[root.x].Output && s.y < output_width(p.Layouts, root.ty) && ready.get(self.field_start(p.Layouts, root.x) + s.y) {
                 base = root.ty
             }
         }
@@ -347,16 +347,16 @@ impl Function {
 
     // A transfer consumes the SSA owner. In particular, passing the same
     // owner twice in one argument list cannot pass validation.
-    func consume(view self, owners: view[]bool, ready: edit[Vec[bool]], id: usize) -> bool {
+    func consume(view self, owners: view[]bool, ready: edit[Ready], id: usize) -> bool {
         pos := self.Slots.len() + id
         if owners[pos] {
-            if !ready.as_view()[pos] { return false }
-            with bit := ready.at(pos) { bit = false }
+            if !ready.get(pos) { return false }
+            ready.set(pos, false)
         }
         return true
     }
 
-    func transfer(view self, owners: view[]bool, ready: edit[Vec[bool]], s: Step) -> bool {
+    func transfer(view self, owners: view[]bool, ready: edit[Ready], s: Step) -> bool {
         if s.op == PtrStore || s.op == InitOut || s.op == Store || s.op == Write || s.op == Exchange || s.op == VecPush { return self.consume(owners, ready, s.y) }
         if (s.op == HandleNew || s.op == HandleTry) && s.x != 0usize { return self.consume(owners, ready, s.x) }
         if s.op == WorkerJoin || s.op == BoxNew || s.op == BoxBuild || s.op == Unbox { return self.consume(owners, ready, s.x) }
@@ -373,7 +373,7 @@ impl Function {
             // Only slots and SSA results belong to this frame. Live
             // output fields pass to the caller on a successful return.
             for i in 0usize..(self.Slots.len() + self.code.len()) {
-                if owners[i] && ready.as_view()[i] { return false }
+                if owners[i] && ready.get(i) { return false }
             }
         }
         return true

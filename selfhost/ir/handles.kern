@@ -30,7 +30,7 @@ impl Function {
         return 0usize
     }
 
-    func valid_handle(view self, layouts: view[Vec[Layout]], ready: view[]bool, s: Step) -> bool {
+    func valid_handle(view self, layouts: view[Vec[Layout]], ready: view[Ready], s: Step) -> bool {
         if s.op == CondWait || s.op == CondWaitNs {
             if self.pointee(layouts, ready, s.y) == Void || self.code.as_view()[s.y].op != GuardPtr { return false }
             if s.op == CondWaitNs {
