@@ -175,7 +175,7 @@ extern "C" func ring_run(
 }
 `
 
-const wasmRingHost = `
+const wasmRingHost = wasmCallerCheck + `
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {openLibrary} from "../examples/wasm64/host.mjs";
@@ -345,12 +345,7 @@ function expectCommitTrap(label, cfg) {
   const memBase = inst.reserve(131072);
   assert.throws(
     () => prepareAndCall(label, {...cfg, inst, memBase}),
-    err => {
-      assert.equal(err.kind, "explicit", label);
-      assert.match(err.file, /std\/ring\.kern$/, label);
-      assert.ok(err.start < err.end, label + " trap span");
-      return true;
-    },
+    err => checkCaller(err, "r.commit(io_len)"),
     label,
   );
 }

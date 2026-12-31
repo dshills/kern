@@ -475,7 +475,7 @@ impl Function {
 }
 
 impl Program {
-    func host_declarations(view self, o: edit[str.String], unit: usize, part: view[Partition], sites: view[CallSites]) {
+    func host_declarations(view self, o: edit[str.String], unit: usize, part: view[Partition]) {
         for id in 1usize..Hosts {
             if !part.needs(unit, part.hosts, id) { continue }
             h := signature(id)
@@ -502,6 +502,9 @@ impl Program {
             }
             o.push_str(")\n")
         }
+    }
+
+    func site_declarations(view self, o: edit[str.String], unit: usize, part: view[Partition], sites: view[CallSites]) {
         for id in 0usize..self.Funcs.len() {
             if part.count > 1usize && self.Funcs.get(id).Omitted { continue }
             local := part.contains(unit, id, self.Entry, self.Funcs.get(id).CName.len() != 0usize) || part.imports(unit, id)

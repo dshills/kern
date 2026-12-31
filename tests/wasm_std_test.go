@@ -35,3 +35,16 @@ func testWasmStdTarget(t *testing.T, arch, library, host string) {
 		}
 	}
 }
+
+// Trap offsets are byte offsets, including when the source contains UTF-8.
+const wasmCallerCheck = `
+import {dirname, join} from "node:path";
+const source = readFileSync(join(dirname(process.argv[1]), "lib.kern"));
+function checkCaller(err, expected) {
+  assert.equal(err.kind, "explicit");
+  assert.match(err.file, /(?:^|\/)lib\.kern$/);
+  assert.ok(0n <= err.start && err.start < err.end && err.end <= source.length);
+  assert.equal(source.subarray(Number(err.start), Number(err.end)).toString(), expected);
+  return true;
+}
+`

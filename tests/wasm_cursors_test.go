@@ -35,7 +35,7 @@ func scan_buf(mode: u32, ptr: RawPtr[u8], n: usize, at: usize) -> u64 {
 extern "C" func scan(mode: u32, ptr: RawPtr[u8], n: usize, at: usize) -> u64 { return scan_buf(mode, ptr, n, at) }
 `
 
-const wasmCursorsHost = `
+const wasmCursorsHost = wasmCallerCheck + `
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {openLibrary} from "../examples/wasm64/host.mjs";
@@ -81,10 +81,10 @@ for (const align of [0, 1, 7]) {
   assert.deepEqual(walk(RUNS, new Uint8Array(0), align, 0, 0xff), []);
   assert.deepEqual(walk(LINES, new Uint8Array(0), align, 0, 0x0a), []);
 }
-for (const [kind, file] of [[RUNS, /std\/bytes\.kern$/], [LINES, /std\/lines\.kern$/]]) for (const n of [0, 5]) {
+for (const kind of [RUNS, LINES]) for (const n of [0, 5]) {
   const inst = open(), p = inst.reserve(64);
   assert.throws(() => inst.call("scan", kind, p + word(1), word(n), word(n + 1)),
-    err => err.kind === "explicit" && file.test(err.file));
+    err => checkCaller(err, "cur.next(s)"));
 }
 
 // Hand-checked anchors: unaligned high-byte word runs and mixed line endings.

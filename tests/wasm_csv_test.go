@@ -218,7 +218,7 @@ extern "C" func stream(
 }
 `
 
-const wasmCSVHost = `
+const wasmCSVHost = wasmCallerCheck + `
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {openLibrary} from "../examples/wasm64/host.mjs";
@@ -236,11 +236,8 @@ assert.equal(open().call("round_trip"), 0);
 for (const name of ["reader", "writer"]) {
   for (const delimiter of [0, 9, 44, 255]) open().call(name, delimiter);
   for (const delimiter of [10, 13, 34]) {
-    assert.throws(() => open().call(name, delimiter), err => {
-      assert.equal(err.kind, "explicit", name + " " + delimiter);
-      assert.match(err.file, /std\/csv\.kern$/);
-      return true;
-    });
+    assert.throws(() => open().call(name, delimiter),
+      err => checkCaller(err, name === "reader" ? "csv.Reader.new(u8(delimiter))" : "csv.Writer.new(u8(delimiter), false)"));
   }
 }
 
@@ -531,11 +528,8 @@ for (const [label, input, ops] of [
   ["shrink-seen", "abcdef", [AP(6), NP(false), SHRINK(5), NP(false)]],
 ]) {
   const inst = open(), memBase = inst.reserve(131072);
-  assert.throws(() => runStream(label, {input, ops, inst, memBase}), err => {
-    assert.equal(err.kind, "explicit", label);
-    assert.match(err.file, /std\/csv\.kern$/, label);
-    return true;
-  });
+  assert.throws(() => runStream(label, {input, ops, inst, memBase}),
+    err => checkCaller(err, label === "shrink-seen" ? "r.next_part(win, arg != 0u32)" : "r.discard(n)"));
 }
 `
 

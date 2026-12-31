@@ -256,8 +256,8 @@ func testWasmRelocation(t *testing.T, arch string) {
 		}
 		sourceCommand(t, project, nil, 0, "build", "--target="+arch, "--opt=release", "--std", std, "-o", "box.wasm")
 		wasm := read(filepath.Join(project, "box.wasm"))
-		if bytes.Contains(wasm, []byte(root)) || !bytes.Contains(wasm, []byte("main.kern")) || !bytes.Contains(wasm, []byte("std/scene.kern")) {
-			t.Fatal("expected portable project and standard library trap paths")
+		if bytes.Contains(wasm, []byte(root)) || !bytes.Contains(wasm, []byte("main.kern")) || bytes.Contains(wasm, []byte("std/scene.kern")) {
+			t.Fatal("expected scene traps to reference only the portable caller path")
 		}
 		if first != nil && !bytes.Equal(first, wasm) {
 			t.Fatal("relocating the scene and standard library changed the module")

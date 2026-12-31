@@ -584,7 +584,9 @@ impl Function {
             // Reserve the complete frame before checking it. Only access
             // parameters and captures on the successful edge.
             if options.Wasm {
-                options.wasm_stack(o, self.File, self.Declaration, false)
+                file := self.File
+                if self.caller_site { file = CallerFile }
+                options.wasm_stack(o, file, self.Declaration, false)
             } else {
                 o.push_str("  %sp = call ptr @llvm.stacksave.p0()\n  %lim = load ptr, ptr @kern_stack_limit\n")
                 o.push_str("  %ovf = icmp ult ptr %sp, %lim\n  br i1 %ovf, label %stackovf, label %frame\nstackovf:\n")
@@ -785,7 +787,8 @@ impl Program {
         }
         self.emit_layouts(o, unaligned, options, unit, part)
         self.emit_adapters(o, unit, part, sites)
-        if !options.Wasm { self.host_declarations(o, unit, part, sites) }
+        if !options.Wasm { self.host_declarations(o, unit, part) }
+        self.site_declarations(o, unit, part, sites)
         // LLVM requires a complete type at the caller's alloca.
         for id in 0usize..self.Funcs.len() {
             with fn := self.Funcs.get(id) {

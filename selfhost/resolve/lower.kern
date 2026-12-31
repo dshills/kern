@@ -329,13 +329,12 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     if emit == EMIT_LLVM && !g.release && !wasm {
         with start := g.native.lock() { start.begin() }
     }
-    if !wasm {
-        libraries := Vec[bool].new()
-        for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
-        libraries.push(true)
-        program.library_sites(libraries.as_view())
-        program.bulk_results(options)
-    }
+    // Standard-library traps report the user call on every target.
+    libraries := Vec[bool].new()
+    for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
+    libraries.push(true)
+    program.library_sites(libraries.as_view())
+    if !wasm { program.bulk_results(options) }
     if split {
         jobs := 0usize
         if !g.release && dev_worker_path().len() != 0usize { jobs = codegen_jobs() }

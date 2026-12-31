@@ -74,6 +74,8 @@ extern "C" func offset(a: u64, b: u64, n: usize, index: usize) -> u64 {
 const wasmUTF8Host = `
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
+import {dirname, join} from "node:path";
+const source = readFileSync(join(dirname(process.argv[1]), "text.kern"));
 const word = process.argv[2] === "wasm64" ? BigInt : Number;
 const mod = new WebAssembly.Module(readFileSync(process.argv[1]));
 const load = trap => new WebAssembly.Instance(mod, {env: {kern_trap: trap}}).exports;
@@ -119,7 +121,7 @@ for (const [name, bytes, last] of [
   assert.equal(e.offset(...s, word(2)), bad(1), name + " offset");
 }
 
-// A cursor beyond the text traps once, in the library.
+// A cursor beyond the text traps once at the call into std/utf8.
 for (const name of ["next", "prev"]) {
   const traps = [];
   const x = load((...record) => { traps.push(record); });
@@ -127,7 +129,9 @@ for (const name of ["next", "prev"]) {
   assert.equal(traps.length, 1, name + " trap count");
   const data = new Uint8Array(x.memory.buffer), file = Number(traps[0][3]);
   const path = new TextDecoder().decode(data.subarray(file, data.indexOf(0, file)));
-  assert.ok(path.endsWith("std/utf8.kern"), name + " trapped in " + path);
+  assert.match(path, /(?:^|\/)text\.kern$/);
+  const [, start, end] = traps[0];
+  assert.equal(source.subarray(Number(start), Number(end)).toString(), "cur." + name + "(text[0usize:n])");
 }
 `
 
