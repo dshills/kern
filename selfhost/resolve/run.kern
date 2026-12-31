@@ -281,12 +281,10 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     if cfg.interp_tests {
         check := executable.vm_check()
         if check.Kind == ir.VmUnsupported { return vm_unsupported(cfg, check) }
-        if release { cfg.release_trial = executable.trial_image(tag, true) } else {
-            cfg.debug_trial = executable.trial_image(tag, false)
-        }
+        cfg.store_trial(executable, tag, release)
         return Ok(0i32)
     }
-    if emit == INTERPRET { return run_interpreted(cfg, executable) }
+    if emit == INTERPRET { return run_interpreted(cfg, executable, ir.NoCoverage()) }
     if inspection(emit) { return report_analysis(cfg, report.as_view()) }
     if emit == EMIT_ASM { return assembly(cfg, report.as_view(), release) }
     if emit == EMIT_IR || emit == EMIT_IR_JSON { return report_emission(cfg, report.as_view()) }

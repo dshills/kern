@@ -1,0 +1,71 @@
+// The guest threads share a single scheduler. A hit is complete before
+// another thread can run. A shared file keeps the bits visible to the
+// supervisor even if it has to stop a trial at its deadline.
+module ir
+import "std/io"
+import "std/mem"
+
+struct VmCoverage nocopy {
+    bitmap: Option[mem.Mapping]
+    edges: Vec[Vec[usize]]
+}
+
+func NoCoverage() -> VmCoverage {
+    return VmCoverage { bitmap: None, edges: Vec[Vec[usize]].new() }
+}
+
+impl Program {
+    func coverage_bytes(view self) -> usize { return (self.edge_count + 7usize) / 8usize }
+
+    // Rebuild the same dense IDs as the native emitter. Only the original
+    // driver knows which functions were generated, so do this before
+    // replacing Entry with the selected target.
+    func trial_coverage(edit self, libraries: view[]bool, path: view[]u8) -> Result[VmCoverage, io.IoErr] {
+        if !self.cover_tests(self.Entry, libraries) || self.edge_count == 0usize { return Err(io.err_of(5i32)) }
+        opts := io.options()
+        opts.read = true
+        opts.write = true
+        opts.create_new = true
+        file := io.open(path, opts)?
+        empty := Vec[u8].new()
+        empty.resize(self.coverage_bytes(), 0u8)
+        file.write_all(empty.as_view())?
+        mapped := mem.map_file(file, true)?
+        if mapped.len() != empty.len() { return Err(io.err_of(5i32)) }
+        indices := Vec[Vec[usize]].new()
+        for fn in self.Funcs.as_view() {
+            ids := Vec[usize].new()
+            edge := fn.edge_base
+            if edge != 0usize {
+                ids.reserve(fn.code.len())
+                for s in fn.code.as_view() {
+                    ids.push(edge)
+                    edge = edge + edge_width(s)
+                }
+            }
+            indices.push(ids)
+        }
+        return Ok(VmCoverage { bitmap: Some(mapped), edges: indices })
+    }
+}
+
+impl VmCoverage {
+    func hit(edit self, id: usize) {
+        match self.bitmap {
+            Some(m) => {
+                with bytes := m.bytes_mut() {
+                    index := id / 8usize
+                    bytes[index] = bytes[index] | (1u8 << u32(id % 8usize))
+                }
+            }
+            None => {}
+        }
+    }
+
+    func branch(edit self, f: VmFrame, s: Step, label: usize) {
+        if self.edges.get(f.id).len() == 0usize { return }
+        id := self.edges.get(f.id).as_view()[f.pc]
+        if s.op == Branch && label != s.y { id = id + 1usize }
+        self.hit(id)
+    }
+}

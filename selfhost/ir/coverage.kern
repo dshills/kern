@@ -15,7 +15,7 @@ impl Program {
         count := 0usize
         for i in 0usize..functions {
             with fn := self.Funcs.at(i) {
-                if fn.Imported || fn.Omitted || libraries[fn.File] { continue }
+                if fn.Imported || fn.Omitted || fn.TestWrapper || libraries[fn.File] { continue }
                 // Zero disables instrumentation. The first ID in the
                 // function belongs to its entry from the caller.
                 fn.edge_base = count + 1usize

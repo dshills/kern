@@ -220,18 +220,19 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         errors.add("", 0usize, 0usize, "IR_INVALID", "loop guard failed validation")
         return
     }
-    if emit == INTERPRET || (g.interp_tests && emit == EMIT_TESTS) { return }
+    if emit == INTERPRET { return }
     if emit == EMIT_IR || emit == EMIT_IR_JSON {
         program.dump(text)
         return
     }
-    if (!g.release && executable) || (emit == EMIT_TESTS && g.guided) {
+    debug_native := !g.release && executable && !g.interp_tests
+    if debug_native || (emit == EMIT_TESTS && g.guided) {
         libraries := Vec[bool].new()
         for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
         libraries.push(true)
         // Debug builds keep all bodies. A rename of an unreachable
         // helper must not change the executable's location table.
-        if !g.release && executable {
+        if debug_native {
             live := program.live_functions(libraries.as_view(), true)
             for i in 0usize..live.len() {
                 if !live.as_view()[i] {
@@ -245,6 +246,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
             return
         }
     }
+    if g.interp_tests && emit == EMIT_TESTS { return }
     // Use the selected target for both the runtime text section and the
     // narrow C argument convention. Leave implicit LLVM triples implicit.
     actual := str.String.from(g.codegen_target.as_view())

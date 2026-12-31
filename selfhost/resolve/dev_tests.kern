@@ -1,4 +1,5 @@
 module resolve
+import "ir"
 import "std/str"
 import "std/io"
 
@@ -30,6 +31,12 @@ func dev_directory(dir: view[]u8, saved: bool, key: edit[str.String]) -> bool {
 // The executable lives in memory between requests. Never trust an old
 // output path, and never cache test outcomes or a regression inventory.
 func dev_runtime(cfg: view[Driver], testing: bool, key: edit[str.String]) -> bool {
+    if testing && cfg.interp_tests {
+        // The interpreter lives in the running compiler. Native runtime
+        // and linker inputs cannot affect this test image.
+        dev_part(key, "interp")
+        return true
+    }
     dir := io.join(cfg.home.as_view(), "runtime/hosted/src")
     if !dev_directory(dir.as_view(), false, key) { return false }
     if !testing { return true }
@@ -77,7 +84,22 @@ impl DevSession {
                 emit := CHECK_ONLY
                 if testing || application { emit = cfg.emit }
                 split := incremental && !c.graph.release
-                check_with_units(c.graph, idx, false, emit, llvm, tests, cfg.filter, c.errors, split, units)
+                if c.graph.interp_tests {
+                    program := ir.New()
+                    gate := new_gate_baseline()
+                    typing := new_typing(c.graph, idx, c.errors)
+                    check_into(c.graph, idx, typing, false, emit, llvm, tests, cfg.filter, c.errors, false, units, gate, program)
+                    if c.errors.len() == 0usize && tests.len() != 0usize {
+                        check := program.vm_check()
+                        if check.Kind == ir.VmUnsupported {
+                            c.errors.add(check.Path.as_view(), check.At.Start, check.At.End, "CLI_INVALID_FLAGS", vm_limitation(check).as_view())
+                        } else {
+                            cfg.store_trial(program, trial_sources(c.graph), c.graph.release)
+                        }
+                    }
+                } else {
+                    check_with_units(c.graph, idx, false, emit, llvm, tests, cfg.filter, c.errors, split, units)
+                }
             }
         }
         self.valid = c.errors.len() == 0usize
@@ -87,7 +109,7 @@ impl DevSession {
         if testing && cfg.affected { self.baseline.select_tests(c, cfg, tests) }
         dir := io.make_temp_dir("kern-dev-")?
         binary := io.join(dir.as_view(), "suite")
-        if units.len() == 0usize && !c.cached { units.push(replace(llvm, str.String.new())) }
+        if !c.graph.interp_tests && units.len() == 0usize && !c.cached { units.push(replace(llvm, str.String.new())) }
         cfg.output = str.String.from(binary.as_view())
         result := self.execute_binary(cfg, c, tests, units, incremental, dir.as_view(), binary.as_view())
         discard_file(binary.as_view())
@@ -112,7 +134,11 @@ impl DevSession {
     func execute_binary(edit self, cfg: view[Driver], c: edit[DevCycle], tests: edit[Vec[TestSpec]],
                    units: edit[Vec[str.String]], incremental: bool, dir: view[]u8, binary: view[]u8) -> Result[(), io.IoErr] {
         testing := c.action.equals("test")
-        if !testing || tests.len() != 0usize {
+        if c.graph.interp_tests {
+            // Reuse compilation only. Selection, retries, saved inputs and
+            // the guide are rebuilt on every request, including cache hits.
+            self.current = incremental
+        } else if !testing || tests.len() != 0usize {
             if !c.cached && incremental {
                 c.cached = self.objects.matches_build(units, self.runtime.as_view(), c.graph.release)
             }

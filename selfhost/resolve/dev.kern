@@ -138,6 +138,7 @@ impl DevCycle {
         self.graph.release = cfg.opt == RELEASE_BUILD
         self.graph.supervised = self.action.equals("test")
         self.graph.guided = cfg.guided && self.graph.supervised
+        self.graph.interp_tests = cfg.interp_tests && self.graph.supervised
         self.graph.enforce_budgets = true
         self.graph.stack_bytes = defaults.stack
         self.graph.backtrace = cfg.backtrace

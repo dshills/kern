@@ -228,7 +228,10 @@ func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, release: 
 // other workers never mutate their process-wide environment.
 func run_observed(cfg: view[Driver], binary: view[]u8, path: view[]u8, ordinal: usize,
                   timeout: view[]u8, release: bool, property: bool, tape: view[]u8, guided: bool) -> Result[Observation, io.IoErr] {
-    if cfg.interp_tests { return vm_observation(cfg, ordinal, release, None, property, tape) }
+    if cfg.interp_tests {
+        if guided { return vm_observation(cfg, ordinal, release, None, property, tape, path) }
+        return vm_observation(cfg, ordinal, release, None, property, tape, "")
+    }
     index := str.String.new()
     index.push_u64(u64(ordinal))
     cmd := process.Command.new(binary)
@@ -269,7 +272,7 @@ func observe(cfg: view[Driver], data: view[]u8, stderr: view[]u8, release: bool,
         coverage.extend(data[13usize:13usize + bytes])
         captured.extend(data[13usize + bytes:])
     } else { captured.extend(data[5usize:]) }
-    run := Observation { interpreted: cfg.interp_tests, deadlock: false, release: release, outcome: str.String.from("return"), status: i32(data[0usize]), millis: ms,
+    run := Observation { interpreted: cfg.interp_tests && cfg.emit == EMIT_TESTS, deadlock: false, release: release, outcome: str.String.from("return"), status: i32(data[0usize]), millis: ms,
         kind: str.String.new(), file: str.String.new(), start: 0usize, end: 0usize, line: 0u64, col: 0u64, message: str.String.new(),
         thread: None, trace: None, coverage: coverage, output: captured, truncated: data[3usize] != 0u8, different: data[4usize] != 0u8 }
     if data[2usize] != 0u8 {

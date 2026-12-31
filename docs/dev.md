@@ -16,8 +16,12 @@ Its selector [can save time on test execution](reports/dev.md#native-test-select
 It measures changes since the last completed test run, so intermediate
 `check` commands preserve them.
 The Kern-built driver also supports [guided property testing](../selfhost/PLAN.md#native-property-tests)
-with `--fuzz`. It measures native control flow. The two drivers share
-replay tapes and saved cases, though their coverage counts can differ.
+with `--fuzz`. It measures native control flow by default. Use
+`dev --engine=interp --fuzz` to run the search without invoking Clang.
+The test program stays in memory between unchanged requests. Each trial
+runs in a separate process. Application `run` and `build` commands remain
+native. The two drivers share replay tapes and saved cases, though their
+coverage counts can differ.
 
 Build the driver from this checkout and start it in a project directory.
 

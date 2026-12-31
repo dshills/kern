@@ -119,13 +119,28 @@ func run_trial(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]]
         with f := graph.files.get(j) { program.Files.push(ir.Source(f.path.as_view(), f.ast.source())) }
     }
     with core := graph.files.get(0usize) { program.Files.push(ir.Source(core.path.as_view(), core.ast.source())) }
-    if !program.read_trial(data, tag, graph.release) || !program.select_test(ordinal) { return Ok(3i32) }
+    if !program.read_trial(data, tag, graph.release) { return Ok(3i32) }
+    coverage := ir.NoCoverage()
+    if cfg.hit_path.len() != 0usize {
+        libraries := Vec[bool].new()
+        for j in 1usize..graph.files.len() { libraries.push(graph.files.get(j).standard) }
+        libraries.push(true)
+        coverage = program.trial_coverage(libraries.as_view(), cfg.hit_path.as_view())?
+    }
+    if !program.select_test(ordinal) { return Ok(3i32) }
     ready := trial_ready()
     io.write_stderr(ready.as_view())?
-    return run_interpreted(cfg, program)
+    return run_interpreted(cfg, program, coverage)
 }
 
 impl Driver {
+    func store_trial(edit self, program: view[ir.Program], tag: u64, release: bool) {
+        self.hit_bytes = program.coverage_bytes()
+        if release { self.release_trial = program.trial_image(tag, true) } else {
+            self.debug_trial = program.trial_image(tag, false)
+        }
+    }
+
     func trial_input(view self, release: bool) -> view[]u8 {
         if release { return self.release_trial.as_view() }
         return self.debug_trial.as_view()
@@ -137,13 +152,36 @@ impl Driver {
 // A trap, exit, blocked syscall or change to signal dispositions belongs
 // to this trial only. No shell, native linker or Go executable is needed.
 func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Option[u64],
-                    property: bool, tape: view[]u8) -> Result[Observation, io.IoErr] {
+                    property: bool, tape: view[]u8, hits: view[]u8) -> Result[Observation, io.IoErr] {
     args := io.args()
     cmd := process.Command.new(args.get(0usize).as_view())
-    for i in 1usize..args.len() { cmd.arg(args.get(i).as_view()) }
-    if cfg.auto_tests { cmd.arg("--engine=interp") }
+    if cfg.dev {
+        // A dev child executes one test. It must never start another
+        // watch session or consume the supervisor's command stream.
+        cmd.arg("test")
+        cmd.arg("--engine=interp")
+        cmd.arg("--root"); cmd.arg(cfg.home.as_view())
+        cmd.arg("--std"); cmd.arg(cfg.std.as_view())
+        if cfg.backtrace { cmd.arg("--backtrace") }
+        if cfg.trim_prefix.len() != 0usize { cmd.arg("--trim-paths") }
+        if cfg.guided { cmd.arg("--fuzz") }
+        match cfg.clock {
+            Some(n) => {
+                clock := str.String.from("--clock-ns=")
+                clock.push_u64(n)
+                cmd.arg(clock.as_view())
+            }
+            None => {}
+        }
+        for file in cfg.arguments.as_view() { cmd.arg(file.as_view()) }
+    } else {
+        for i in 1usize..args.len() { cmd.arg(args.get(i).as_view()) }
+        if cfg.auto_tests { cmd.arg("--engine=interp") }
+    }
+    cmd.env_remove("KERN_ALLOC_REPORT")
     index := str.String.from("--kern-trial=")
     index.push_u64(u64(ordinal))
+    if len(hits) != 0usize { index.push(44u8); index.push_str(hits) }
     cmd.arg(index.as_view())
     if release { cmd.arg("--opt=release") } else { cmd.arg("--opt=debug") }
     match seed {
@@ -179,7 +217,22 @@ func vm_observation(cfg: view[Driver], ordinal: usize, release: bool, seed: Opti
             stderr = take(raw.stderr)
         }
     }
-    return Ok(observe(cfg, data.as_view(), stderr.as_view()[offset:], release, started.elapsed().as_millis(), 0usize))
+    row := observe(cfg, data.as_view(), stderr.as_view()[offset:], release, started.elapsed().as_millis(), 0usize)
+    if len(hits) != 0usize {
+        // A deadline can expire before the worker finishes creating the
+        // map. Count only a complete bitmap, never part of the guest log.
+        match io.read_file(hits) {
+            Ok(bits) => {
+                if bits.len() == cfg.hit_bytes { row.coverage = bits } else {
+                    drop(bits)
+                    if !row.outcome.equals("timeout") { return Err(io.err_of(5i32)) }
+                }
+            }
+            Err(e) => { if !row.outcome.equals("timeout") { return Err(e) } }
+        }
+        discard_file(hits)
+    }
+    return Ok(row)
 }
 
 func run_schedules(cfg: view[Driver], test: edit[TestSpec]) -> Result[Vec[Observation], io.IoErr] {
@@ -189,9 +242,9 @@ func run_schedules(cfg: view[Driver], test: edit[TestSpec]) -> Result[Vec[Observ
     for i in 0usize..test.schedule.runs {
         runs.clear()
         seed := wrapping_add(test.schedule.seed, u64(i))
-        if cfg.opt != RELEASE_BUILD { runs.push(vm_observation(cfg, test.ordinal, false, Some(seed), false, "")?) }
+        if cfg.opt != RELEASE_BUILD { runs.push(vm_observation(cfg, test.ordinal, false, Some(seed), false, "", "")?) }
         if cfg.opt != DEBUG_BUILD && test.expected != 8usize {
-            runs.push(vm_observation(cfg, test.ordinal, true, Some(seed), false, "")?)
+            runs.push(vm_observation(cfg, test.ordinal, true, Some(seed), false, "", "")?)
         }
         result := verdict(expected.as_view(), runs)
         if !result.equals("pass") {

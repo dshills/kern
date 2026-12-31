@@ -59,6 +59,7 @@ A passing retry leaves the full set of scheduled cases intact. The session
 reports retries separately in `property_retries`.
 
 For guided trials, try `(cd examples/property_lab && kern test --fuzz --human)`.
+Add `--engine=interp` to `test` or `dev` for a search without Clang.
 The compiler instruments user functions and follows new paths by changing
 one input at a time. To try a failing case, make a copy of that directory
 and change `return d == 4u8` to `return false` in its `lab.kern`. Run
@@ -136,8 +137,8 @@ kern guide --search bounds
 The starter has one test and prints `42`. The test supplies its own input,
 so editing the readings in `main` changes the output independently.
 Use `kern guide costs` to inspect the zero-allocation budget on `total`.
-The native kit needs Clang for tests and runs. The interpreter mentioned
-in the shared guide ships with the Go CLI.
+The kit uses Clang for native execution. To run without a linker,
+use `kern run --engine=interp` or `kern test --engine=interp`.
 
 ## Check unsaved edits
 

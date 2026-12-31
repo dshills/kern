@@ -199,6 +199,10 @@ func discover_tests(g: view[Graph], checking: bool, tests: edit[Vec[TestSpec]], 
             name.push(46u8)
             name.push_str(f.ast.spelling(n))
             if !filter.accepts(name.as_view(), scratch) { continue }
+            if schedule.runs != 0usize && g.guided {
+                f.error(n, "CLI_INVALID_FLAGS", "det_sched cannot run with --fuzz", errors)
+                continue
+            }
             if schedule.runs != 0usize && !g.interp_tests {
                 f.error(n, "IR_TEST", "det_sched requires test --engine=interp", errors)
                 continue

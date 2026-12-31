@@ -606,6 +606,7 @@ compiler="$PWD/dist/bootstrap/kern-self"
 (cd examples/properties && "$compiler" test --human --seed=42 --cases=100 --capture)
 (cd examples/properties && "$compiler" test --human --run=round_trip --replay=ff,1,1)
 (cd examples/property_lab && "$compiler" test --human --fuzz)
+(cd examples/property_lab && "$compiler" test --engine=interp --fuzz --run=marker)
 (cd examples/property_lab && "$compiler" dev --once --json --fuzz --run=marker)
 ```
 
@@ -618,7 +619,9 @@ The [shrinker](resolve/trials.kern) tries up to 256 probes, retaining the
 observed failure and its output. `--replay` runs one hexadecimal choice
 tape exactly. Use `-` for the empty tape.
 
-`test --fuzz` and `dev --fuzz` run one native configuration. The default
+`test --fuzz` and `dev --fuzz` run one configuration. Kern defaults to
+native execution. Use `--engine=interp` to search without Clang. The
+`--clock-ns=N` flag also selects the interpreter. The default build mode
 is debug unless the manifest or `--opt` selects release. Select at least
 one runnable property. Use `--replay` separately to run a known input.
 The [guide](resolve/guide.kern) keeps the first seven generated trials
@@ -629,12 +632,13 @@ the search. Shrink probes do not contribute to the coverage numbers.
 
 [Instrumentation](ir/coverage.kern) assigns distinct IDs to user function
 entries and control-flow edges after Kern optimization and before object
-splitting. The [test runner](test_runner.c) collects hits from all threads
-in a fresh shared bitmap per trial, including trials that trap. The limit
+splitting. The [native runner](test_runner.c) and the
+[interpreter](ir/interpret_coverage.kern) use the same numbering rules.
+Each trial records hits from all threads in a fresh shared bitmap, so a
+trap or timeout preserves the edges already executed. The limit
 is 8 MiB per bitmap. Ordinary builds emit no instrumentation. The JSON
 report includes `edges`, `corpus` and `mutations` in `tests[].prop.coverage`
-or in `result.coverage` keyed by property name for `dev`. The native and
-interpreter graphs can differ. Use the saved tape to reproduce an input
+or in `result.coverage` keyed by property name for `dev`. The Go and Kern compilers can produce different control-flow graphs. Use the saved tape to reproduce an input
 across compilers or optimization levels.
 
 [Saved inputs](resolve/regression.kern) run in filename order before new
@@ -678,7 +682,7 @@ number. Check `ok` and `diagnostics` on every response.
 | Request | Work |
 | --- | --- |
 | `check` | Rediscover imports and test siblings. Check the current snapshot including tests. |
-| `test` | Run native tests in fresh processes. Use startup flags such as `--run=REGEXP`, `--jobs=N`, `--cases=N`, `--seed=N`, `--replay=TAPE` and `--capture`. Read saved cases again on each request. |
+| `test` | Run tests in fresh processes. Use `--engine=interp` at startup for interpreted tests. Use startup flags such as `--run=REGEXP`, `--jobs=N`, `--cases=N`, `--seed=N`, `--replay=TAPE` and `--capture`. Read saved cases again on each request. |
 | `capture` | Save the last failing property's minimized input without rerunning it. Send this before the next cycle. |
 | `run` | Run the application in a new process. Optionally send `run {"args":["one"],"stdin":"two\n"}`. |
 | `build` | Publish the application to the output set by `dev --stdio -o PATH`. A failed compile leaves the prior executable in place. |
@@ -720,8 +724,11 @@ whose bodies were reused. `rechecked` lists the remaining modules.
 `initializers` lists constants and thread-local variables whose values
 changed. A `check` compares with the last successful check or compilation.
 A `test` with `--affected` compares with the last completed test run.
-`binary_reused` reports reuse of an in-memory executable after validating
+`binary_reused` reports reuse of an in-memory program. Native runs check
 the sources, manifest, runtime and, for tests, the native test helper.
+For `dev --engine=interp`, the session keeps the compiled test IR while the
+project and manifest match. Each request starts a fresh property search.
+Application `run` and `build` requests still use the native toolchain.
 The session always executes the requested tests or application again.
 
 For isolated tests, use `dev --affected` or `dev --stdio --affected`.
@@ -1367,7 +1374,8 @@ fingerprint and build mode, then validates the IR before selecting the
 test. A source change aborts the run. The per-test timeout includes
 transfer and startup. Test hooks, ordinary property
 trials and saved cases use the same test report as native execution.
-C companions and guided `--fuzz` trials still need native execution.
+C companions still need native execution. Guided `--fuzz` searches cannot
+be combined with schedule replay.
 
 ```sh
 dist/bootstrap/kern-self test --engine=interp --human examples/testing/app.kern

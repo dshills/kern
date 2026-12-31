@@ -18,6 +18,9 @@ func TestSelfhostGuided(t *testing.T) {
 	t.Run("inputs", guidedInputs)
 	t.Run("edges", guidedEdges)
 	t.Run("flags", guidedFlags)
+	t.Run("interpreter", guidedInterpreter)
+	t.Run("interpreterSession", guidedInterpreterSession)
+	t.Run("interpreterSelection", guidedInterpreterSelection)
 }
 
 func guidedEdges(t *testing.T) {
@@ -47,12 +50,17 @@ func test_thread() {
 }
 `)
 	dev := nativeDev(t, dir, "--stdio", "--fuzz", "--cases=9")
+	vm := nativeDev(t, dir, "--stdio", "--engine=interp", "--fuzz", "--cases=9")
 	for i := range 2 {
 		r := dev("test")
 		if !r.OK || r.Result == nil || r.Result.Reused != (i != 0) {
 			t.Fatal(r)
 		}
 		c := r.Result.Coverage
+		v := vm("test")
+		if !v.OK || v.Result == nil || v.Result.Reused != (i != 0) || !reflect.DeepEqual(v.Result.Coverage, c) {
+			t.Fatalf("interpreted coverage differs on run %d: %+v", i, v)
+		}
 		if len(c) != 3 || c["app.test_one"] == nil || c["app.test_one"].Edges != 1 ||
 			c["app.test_both"] == nil || c["app.test_both"].Corpus != 2 || c["app.test_both"].Edges < 4 ||
 			c["app.test_thread"] == nil || c["app.test_thread"].Edges < 8 {
@@ -95,6 +103,12 @@ func guidedMarker(t *testing.T) {
 	c := p.Coverage
 	if p.Replay != replay || p.Seed != 42 || c == nil || c.Corpus < 3 || c.Mutations == 0 || c.Edges < c.Corpus {
 		t.Fatalf("guided run: %+v, coverage %+v", p, c)
+	}
+	var interpreted testrun.Result
+	run(1, &interpreted, "test", "--engine=interp", "--run=marker", "--fuzz")
+	if len(interpreted.Configurations) != 1 || interpreted.Configurations[0].Engine != "interp" ||
+		len(interpreted.Tests) != 1 || !reflect.DeepEqual(interpreted.Tests[0].Prop, p) {
+		t.Fatalf("interpreted marker search differs from native %+v: %+v", p, interpreted)
 	}
 	if again := search(1, "--fuzz"); !reflect.DeepEqual(again, p) {
 		t.Fatalf("search changed: %+v / %+v, coverage %+v / %+v", p, again, c, again.Coverage)
@@ -147,7 +161,17 @@ func test_ordinary() { print_str("ordinary") }
 		len(r.Tests) != 3 || r.Summary.Pass != 3 {
 		t.Fatalf("expected three release passes: %+v", r)
 	}
-	for _, test := range r.Tests {
+	var interpreted testrun.Result
+	run(0, &interpreted, "test", "--engine=interp", "--fuzz", "--opt=release", "--cases=16", "--seed=0", "p_test.kern")
+	if len(interpreted.Tests) != len(r.Tests) || interpreted.Summary != r.Summary {
+		t.Fatalf("interpreted release result: %+v", interpreted)
+	}
+	for i, test := range r.Tests {
+		other := interpreted.Tests[i]
+		if other.Name != test.Name || !reflect.DeepEqual(other.Prop, test.Prop) || len(other.Runs) != 1 ||
+			other.Runs[0].Engine != "interp" || other.Runs[0].Stdout != test.Runs[0].Stdout {
+			t.Fatalf("interpreted %s: %+v / %+v", test.Name, other, test)
+		}
 		// The supervisor's bitmap must never appear in the captured output.
 		if len(test.Runs) != 1 || test.Runs[0].Stdout != strings.TrimPrefix(test.Name, "lab.test_") {
 			t.Fatalf("bad stdout: %+v", test)
@@ -172,6 +196,10 @@ func guidedFlags(t *testing.T) {
 	write("p_test.kern", "module lab\n//! prop:\nfunc test_prop(x: u8) {}\nfunc test_plain() {}\n")
 	for _, args := range [][]string{
 		{"test", "--fuzz", "--replay=1"},
+		{"test", "--engine=interp", "--fuzz", "--replay=1"},
+		{"test", "--engine=interp", "--fuzz", "--det-runs=2"},
+		{"dev", "--json", "--once", "--engine=interp", "--check-only"},
+		{"dev", "--json", "--once", "--engine=native", "--clock-ns=0"},
 		{"dev", "--json", "--once", "--fuzz", "--replay=1"},
 		{"dev", "--json", "--once", "--check-only", "--fuzz"},
 		{"test", "--fuzz", "--run=plain"},
@@ -184,5 +212,111 @@ func guidedFlags(t *testing.T) {
 		if strings.HasPrefix(args[2], "--run=") && !strings.Contains(ds[0].Message, "--fuzz selected no runnable properties") {
 			t.Fatal(ds)
 		}
+	}
+}
+
+func guidedInterpreter(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	write("p_test.kern", `module m
+import "std/time"
+//! prop: cases=9
+func test_clock(x: u8) {
+    expect(now_ns() == 7u64)
+    time.sleep(time.seconds(100u64))
+    expect(now_ns() == 100000000007u64)
+    print_str("ok")
+}
+//! prop: cases=1
+func test_stuck(x: u8) {
+    while now_ns() == 7u64 { yield_now() }
+}
+`)
+	var r testrun.Result
+	run(1, &r, "test", "--clock-ns=7", "--fuzz", "--timeout=2", "p_test.kern")
+	if len(r.Tests) != 2 || r.Tests[0].Status != "pass" || r.Tests[0].Runs[0].Stdout != "ok" || r.Tests[1].Status != "timeout" {
+		t.Fatal(r)
+	}
+	for _, test := range r.Tests {
+		if test.Prop == nil || test.Prop.Coverage == nil || test.Prop.Coverage.Edges == 0 || test.Prop.Coverage.Corpus != 1 {
+			t.Fatalf("missing coverage for %s: %+v", test.Name, test.Prop)
+		}
+	}
+	if paths, _ := filepath.Glob(filepath.Join(dir, "kern-tests-*")); len(paths) != 0 {
+		t.Fatalf("leaked trial files %v", paths)
+	}
+	write("p_test.kern", `module m
+//! det_sched: runs=1
+func test_sched() {}
+//! prop: cases=1
+func test_prop(x: u8) {}
+`)
+	if ds := run(2, nil, "test", "--fuzz", "--engine=interp", "p_test.kern"); len(ds) != 1 || ds[0].Code != "CLI_INVALID_FLAGS" {
+		t.Fatal(ds)
+	}
+	run(0, &r, "test", "--fuzz", "--engine=interp", "--run=test_prop", "p_test.kern")
+}
+
+func guidedInterpreterSession(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	const source = `module m
+import "std/time"
+//! prop: cases=9
+func test_clock(x: u8) {
+    expect(now_ns() == 5u64)
+    time.sleep(time.seconds(60u64))
+    expect(x != 0u8)
+}
+`
+	write("p_test.kern", source)
+	dev := nativeDev(t, dir, "--stdio", "--clock-ns=5", "--fuzz", "--timeout=3", "p_test.kern")
+	first := dev("test")
+	if first.OK || first.Result == nil || first.Result.Reused || len(first.Result.Failures) != 1 ||
+		first.Result.Failures[0].Prop == nil || first.Result.Failures[0].Prop.Replay != "-" || first.Result.Coverage["m.test_clock"] == nil {
+		t.Fatalf("first %+v %v", first.Result, first.Diagnostics)
+	}
+	retry := dev("test")
+	if retry.OK || retry.Result == nil || !retry.Result.Reused || retry.Result.Retries != 1 || retry.Result.Cases != 0 ||
+		!reflect.DeepEqual(first.Result.Coverage, retry.Result.Coverage) {
+		t.Fatalf("retry %+v %v", retry.Result, retry.Diagnostics)
+	}
+	saved := dev("capture")
+	if !saved.OK || saved.Result == nil || len(saved.Result.Captured) != 1 {
+		t.Fatalf("saved %+v %v", saved.Result, saved.Diagnostics)
+	}
+	reg := dev("test")
+	if reg.OK || reg.Result == nil || !reg.Result.Reused || reg.Result.Regressions != 1 || reg.Result.Retries != 0 || reg.Result.Cases != 0 ||
+		!reflect.DeepEqual(first.Result.Coverage, reg.Result.Coverage) {
+		t.Fatalf("reg %+v %v", reg.Result, reg.Diagnostics)
+	}
+	write("p_test.kern", strings.Replace(source, "x != 0u8", "now_ns() == 60000000005u64", 1))
+	fixed := dev("test")
+	if !fixed.OK || fixed.Result == nil || fixed.Result.Reused || fixed.Result.Regressions != 1 || fixed.Result.Cases != 9 ||
+		fixed.Result.Coverage["m.test_clock"] == nil || fixed.Result.Coverage["m.test_clock"].Mutations == 0 {
+		t.Fatalf("fixed %+v %v", fixed.Result, fixed.Diagnostics)
+	}
+}
+
+func guidedInterpreterSelection(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("app.kern", "module app\nfunc main() -> i32 { return 0i32 }\nfunc value() -> u8 { return 3u8 }\n")
+	write("app_test.kern", `module app
+//! prop: cases=3
+func test_first(x: u8) { expect(true) }
+//! prop: cases=3
+func test_second(x: u8) { expect(value() == 3u8) }
+`)
+	session := nativeDev(t, dir, "--stdio", "--engine=interp", "--fuzz", "--affected", "app.kern")
+	initial := session("test")
+	if !initial.OK || initial.Result == nil || len(initial.Result.Coverage) != 2 || initial.Result.Cases != 6 {
+		t.Fatalf("initial %+v %v", initial.Result, initial.Diagnostics)
+	}
+	if r := session("run"); !r.OK || r.Result == nil || r.Result.Run == nil || r.Result.Run.Engine != "native" {
+		t.Fatalf("app %+v %v", r.Result, r.Diagnostics)
+	}
+	write("app.kern", "module app\nfunc main() -> i32 { return 0i32 }\nfunc value() -> u8 { return 4u8 }\n")
+	edited := session("test")
+	if edited.OK || edited.Result == nil || edited.Result.Omitted != 1 || len(edited.Result.Failures) != 1 ||
+		edited.Result.Failures[0].Name != "app.test_second" || len(edited.Result.Coverage) != 1 || edited.Result.Coverage["app.test_second"] == nil {
+		t.Fatalf("edited %+v %v", edited.Result, edited.Diagnostics)
 	}
 }

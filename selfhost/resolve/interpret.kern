@@ -13,7 +13,7 @@ func interpreted_status(cfg: view[Driver], code: i32) -> Result[i32, io.IoErr] {
     return Ok(i32(truncate[u32](code) & 255u32))
 }
 
-func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32, io.IoErr] {
+func run_interpreted(cfg: view[Driver], program: view[ir.Program], coverage: own ir.VmCoverage) -> Result[i32, io.IoErr] {
     stack := cfg.stack
     match process.env("KERN_STACK_BYTES") {
         Some(value) => {
@@ -43,7 +43,7 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32
             None => {}
         }
     }
-    result := program.interpret(stack, cfg.hooks, arguments, cfg.prefix.as_view(), cfg.trim_prefix.as_view(), trace, cfg.det_seed, tape.as_view(), cfg.clock)
+    result := program.interpret(stack, cfg.hooks, arguments, cfg.prefix.as_view(), cfg.trim_prefix.as_view(), trace, cfg.det_seed, tape.as_view(), cfg.clock, coverage)
     if result.Kind == ir.NormalReturn { return interpreted_status(cfg, result.Status) }
     if result.Kind == ir.VmUnsupported { return vm_unsupported(cfg, result) }
     kinds := trap_kinds()
@@ -79,9 +79,14 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32
     return interpreted_status(cfg, result.Status)
 }
 
-func vm_unsupported(cfg: view[Driver], result: view[ir.Execution]) -> Result[i32, io.IoErr] {
+func vm_limitation(result: view[ir.Execution]) -> str.String {
     msg := str.String.from("--engine=interp does not yet support ")
     msg.push_str(ir.VmFeature(result.Operation).as_view())
     msg.push_str(". Use --engine=native for this program.")
+    return msg
+}
+
+func vm_unsupported(cfg: view[Driver], result: view[ir.Execution]) -> Result[i32, io.IoErr] {
+    msg := vm_limitation(result)
     return problem_at(cfg, result.Path.as_view(), result.At.Start, result.At.End, "CLI_INVALID_FLAGS", msg.as_view(), 2i32)
 }

@@ -310,6 +310,7 @@ impl Machine {
                     label = s.z
                     if self.memory.as_view()[self.operand(f, s.x)] != 0u8 { label = s.y }
                 }
+                if self.coverage.edges.len() != 0usize { self.coverage.branch(f, s, label) }
                 self.jump(p.Funcs.get(f.id).labels.as_view()[label] + 1usize)
             } else if op == PtrInit || (op == BoxBuild && s.z != BoxTry) {
                 kind := self.initialize(p, f, s)
@@ -410,7 +411,7 @@ func new_machine(limit: usize, hooks: bool) -> Machine {
     scratch.push(0u64)
     return Machine { scratch: scratch, memory: Vec[u8].new(), fields: Vec[Vec[FieldLocation]].new(), strings: Vec[Vec[usize]].new(),
         initial: Vec[usize].new(), active: vm_stack(limit), suspended: suspended, workers: workers, vacant: Vec[usize].new(),
-        clock: None, tape: Vec[u64].new(), seeded: false, rng: 0u64, choices: Vec[usize].new(),
+        coverage: NoCoverage(), clock: None, tape: Vec[u64].new(), seeded: false, rng: 0u64, choices: Vec[usize].new(),
         requests: Vec[VmRequest].new(), running: 1usize, current: 0usize, next_thread: 1usize, quantum: VmQuantum, fail_spawn: false, free: Vec[VmRange].new(),
         mappings: Vec[VmMapping].new(), map_fault: NormalReturn,
         blocks: Vec[VmBlock].new(), host: new_host(), handler: 0usize, identity: 1u32, next_mutex: 1usize, hooks: hooks, fail_next: false }
@@ -434,12 +435,13 @@ impl Program {
 
     func entry_path(view self) -> view[]u8 { return self.Files.get(0usize).path.as_view() }
 
-    func interpret(view self, stack: u64, hooks: bool, arguments: view[Vec[str.String]], prefix: view[]u8, trim: view[]u8, trace: bool, seed: Option[u64], tape: view[]u64, clock: Option[u64]) -> Execution {
+    func interpret(view self, stack: u64, hooks: bool, arguments: view[Vec[str.String]], prefix: view[]u8, trim: view[]u8, trace: bool, seed: Option[u64], tape: view[]u64, clock: Option[u64], coverage: own VmCoverage) -> Execution {
         check := self.vm_check()
         if check.Kind != NormalReturn { return check }
         limit := usize(stack)
         if limit == 0usize { limit = 8388608usize }
         vm := new_machine(limit, hooks)
+        vm.coverage = coverage
         vm.clock = clock
         vm.tape.extend(tape)
         match seed {

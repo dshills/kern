@@ -219,6 +219,12 @@ compiler="$PWD/bin/kern"
 (
     cd "$tmp/lab"
     status=0
+    # The installed interpreter needs neither a linker nor a Go tool.
+    PATH= "$compiler" test --engine=interp --run=marker --fuzz > "$tmp/interpreted" || status=$?
+    test "$status" = 1
+    grep -Fq '"replay":"1,2,3,4"' "$tmp/interpreted"
+    grep -Fq '"mutations":65' "$tmp/interpreted"
+    status=0
     "$compiler" test --run=marker --fuzz --capture > "$tmp/marker" || status=$?
     test "$status" = 1
     grep -Fq '"replay":"1,2,3,4"' "$tmp/marker"

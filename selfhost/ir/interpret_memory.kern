@@ -17,6 +17,7 @@ struct Machine nocopy {
     suspended: Vec[VmStack]
     workers: Vec[VmWorker]
     requests: Vec[VmRequest]; running: usize
+    coverage: VmCoverage
     clock: Option[u64]
     tape: Vec[u64]; seeded: bool; rng: u64; choices: Vec[usize]
     vacant: Vec[usize]
@@ -166,6 +167,7 @@ impl Machine {
                 with pos := self.active.locations.at(i) { pos = pos + mark }
             }
             self.active.used = self.active.used + overhead + size
+            if fn.edge_base != 0usize { self.coverage.hit(fn.edge_base - 1usize) }
             self.active.frames.push(VmFrame { id: id, pc: 0usize, base: base, regs: regs, mark: mark, size: size, charge: overhead + size, clone_index: 0usize })
         }
         return true

@@ -1278,9 +1278,14 @@ to `clone`. IR validation rejects a handle value in place of the borrow.
   and the incorrect stack pop to `1,3,2`. On macOS arm64 and Linux x86-64
   each compiler replayed the other compiler's saved cases, then passed
   both repaired properties in release. The failing marker covered ten
-  native edges and eight interpreter edges. The [integration tests](../../tests/selfhost_guided_test.go)
-  check saved-case priority, deterministic search, worker-thread hits,
-  split objects, library exclusion and unmodified test output.
+  edges in the native Kern build and eight in the Go debug interpreter.
+  In a later run the Kern interpreter matched native Kern in debug
+  and release, with ten edges, five retained inputs and 65 mutations.
+  The [integration tests](../../tests/selfhost_guided_test.go) compare
+  both Kern engines on the marker, worker threads, split objects, typed
+  and generator inputs, library exclusion and unmodified test output.
+  They also check coverage after timeout, retry and capture, and verify
+  selection after interleaving interpreted tests with a native run.
 - The [package test](../../scripts/selfhost-package-test.sh) ran on Apple
   Silicon and Linux x86-64. On each host an unpacked kit built the same
   executable and a byte-identical archive in a different directory with
