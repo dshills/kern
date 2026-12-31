@@ -78,6 +78,12 @@ func (r devReply) checkedFunctions() []string {
 // responding would deadlock a real editor even if a shell pipeline works.
 func nativeDev(t *testing.T, dir string, args ...string) func(string) devReply {
 	t.Helper()
+	// Two live sessions may share a project. Check only this session at EOF.
+	return nativeDevWithScratch(t, dir, t.TempDir(), args...)
+}
+
+func nativeDevWithScratch(t *testing.T, dir, scratch string, args ...string) func(string) devReply {
+	t.Helper()
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
@@ -89,7 +95,7 @@ func nativeDev(t *testing.T, dir string, args ...string) func(string) devReply {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	cmd := exec.CommandContext(ctx, bin, append([]string{"dev"}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "KERN_ROOT="+root, "TMPDIR="+dir, "KERN_ALLOC_REPORT=1")
+	cmd.Env = append(os.Environ(), "KERN_ROOT="+root, "TMPDIR="+scratch, "KERN_ALLOC_REPORT=1")
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -116,6 +122,9 @@ func nativeDev(t *testing.T, dir string, args ...string) func(string) devReply {
 			_ = cmd.Process.Signal(os.Interrupt)
 		}
 		err := cmd.Wait()
+		if paths, _ := filepath.Glob(filepath.Join(scratch, "kern-dev-*")); len(paths) > 0 {
+			t.Errorf("leaked scratch %v", paths)
+		}
 		if err == nil && supplied && stderr.Len() == 0 {
 			// Confirm that this compiler also omits the report on a clean
 			// exit outside dev. A missing debug report is still a failure.
@@ -128,9 +137,6 @@ func nativeDev(t *testing.T, dir string, args ...string) func(string) devReply {
 		}
 		if err != nil || !strings.Contains(stderr.String(), `"live":0,"live_bytes":0`) {
 			t.Errorf("dev at EOF: %v %.480s", err, stderr.String())
-		}
-		if paths, _ := filepath.Glob(filepath.Join(dir, "kern-dev-*")); len(paths) > 0 {
-			t.Errorf("leaked scratch %v", paths)
 		}
 	})
 	lines := bufio.NewReader(output)

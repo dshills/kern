@@ -37,7 +37,7 @@ func jitProject(t *testing.T, src string, args ...string) (string, func(string),
 	dir, write, _ := selfhostJSONProject(t)
 	write("kern.mod", `{"entry":"app.kern"}`)
 	write("app.kern", src)
-	return dir, func(s string) { write("app.kern", s) }, nativeDev(t, dir, append([]string{"--stdio"}, args...)...)
+	return dir, func(s string) { write("app.kern", s) }, nativeDevWithScratch(t, dir, dir, append([]string{"--stdio"}, args...)...)
 }
 
 // Both engines run the same objects, and either reuses the other's.
@@ -262,7 +262,7 @@ func jitTests(t *testing.T, app, tests string, args ...string) (string, func(str
 	write("kern.mod", `{"entry":"app.kern"}`)
 	write("app.kern", app)
 	write("app_test.kern", tests)
-	return dir, write, nativeDev(t, dir, append([]string{"--stdio"}, args...)...)
+	return dir, write, nativeDevWithScratch(t, dir, dir, append([]string{"--stdio"}, args...)...)
 }
 
 // Every verdict, and everything a test can observe about its process.

@@ -16,7 +16,7 @@ func TestSelfhostDevLaunchImage(t *testing.T) {
 	write("kern.mod", `{"entry":"app.kern"}`)
 	edit := func(n int) { write("app.kern", fmt.Sprintf("module app\nfunc main(){ print_u64(%du64) }\n", n)) }
 	edit(10)
-	dev := nativeDev(t, dir, "--stdio", "-o", "product")
+	dev := nativeDevWithScratch(t, dir, dir, "--stdio", "-o", "product")
 	run := func(n int, reused bool) {
 		t.Helper()
 		r := dev("run")
@@ -94,7 +94,7 @@ func TestSelfhostDevLaunchRetests(t *testing.T) {
 	}
 	dir, write, _ := selfhostJSONProject(t)
 	write("a_test.kern", "module app\nimport \"std/io\"\nfunc test_ready(){ expect(io.exists(\"ready\")) }\n")
-	dev := nativeDev(t, dir, "--stdio", "a_test.kern")
+	dev := nativeDevWithScratch(t, dir, dir, "--stdio", "a_test.kern")
 	if r := dev("test"); r.OK || r.Result == nil || r.Result.Tests == nil || r.Result.Tests.Fail != 1 {
 		t.Fatalf("first test %+v", r)
 	}
@@ -110,7 +110,7 @@ func TestSelfhostDevParallelRetests(t *testing.T) {
 	}
 	dir, write, _ := selfhostJSONProject(t)
 	write("a_test.kern", "module app\nfunc test_left(){ expect(true) }\nfunc test_right(){ expect(true) }\n")
-	dev := nativeDev(t, dir, "--stdio", "a_test.kern")
+	dev := nativeDevWithScratch(t, dir, dir, "--stdio", "a_test.kern")
 	for i := 0; i < 12; i++ {
 		r := dev("test")
 		if !r.OK || r.Result == nil || r.Result.Tests == nil || r.Result.Tests.Pass != 2 || r.Result.ImageReused != (i != 0) {
