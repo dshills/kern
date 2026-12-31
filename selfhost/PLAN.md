@@ -1174,6 +1174,10 @@ capability's interface. Explicit type arguments and ordinary call arguments
 keep their original positions. A method or function can forward a requirement
 through another call. A closure can capture it.
 
+A plain function pointer cannot carry those providers. When a callback
+requires capabilities, both compilers report `TYPE_MISMATCH` before
+checking generic arity. Supplying a type argument cannot supply a provider.
+
 `provide` checks every initializer in the enclosing scope, then makes the
 new providers available together. Nested blocks can replace one provider
 while leaving the others in place. The checker matches requirements by

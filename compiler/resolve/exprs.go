@@ -210,6 +210,16 @@ func (c *fnCtx) expr(sc *scope, e ast.Expr, want Type) Type {
 	return c.record(e, &Bad{})
 }
 
+// A plain function pointer cannot carry providers. Reject it before
+// checking arity so hidden provider types never appear as missing arguments.
+func (c *fnCtx) needsProviders(f *FuncDecl, pos ast.Pos, name string) bool {
+	if len(f.Needs) == 0 {
+		return false
+	}
+	c.errorf("TYPE_MISMATCH", pos, "%s requires capabilities and cannot be used as a function value. Wrap the call in a closure or function", name)
+	return true
+}
+
 // valueFunc reports whether f can be a function value. A function the
 // runtime provides has no body to refer to: a call of it is compiled in
 // place, so as a value it is refused (it was accepted, and failed in both
@@ -224,10 +234,6 @@ func (c *fnCtx) valueFunc(f *FuncDecl, pos ast.Pos, name string) bool {
 			// nothing after it failing for want of a type
 			c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", pos, "using extern function %s as a function value requires unsafe", name)
 		}
-	}
-	if len(f.Needs) > 0 {
-		c.errorf("TYPE_MISMATCH", pos, "%s requires capabilities and cannot be used as a function value; wrap it in a closure or function", name)
-		return false
 	}
 	// A plain function value carries no release hook. Losing it would
 	// silently skip cleanup when the returned access ends.
@@ -357,6 +363,9 @@ func (c *fnCtx) ident(sc *scope, x *ast.Ident, want Type) Type {
 	case SymConst, SymGlobal:
 		return sym.Type
 	case SymFunc:
+		if c.needsProviders(sym.Func, x.Pos, x.Name) {
+			return &Bad{}
+		}
 		if len(sym.Func.TypeParams) > 0 {
 			c.errorf("TYPE_INFER_FAILED", x.Pos, "generic function %s used as a value needs explicit type arguments", x.Name)
 		}
@@ -539,6 +548,9 @@ func (c *fnCtx) memberValue(sc *scope, field *ast.FieldExpr, index *ast.IndexExp
 	}
 	if len(fd.Params) > 0 && fd.Params[0].Self {
 		c.errorf("TYPE_MISMATCH", pos, "%s is a method; call it on a value", name)
+		return &Bad{}
+	}
+	if c.needsProviders(fd, pos, name) {
 		return &Bad{}
 	}
 	if len(owner) != len(fd.OwnerParams) || index == nil && fd.ExplicitTypeParams != 0 {
@@ -769,6 +781,9 @@ func (c *fnCtx) index(sc *scope, x *ast.IndexExpr, want Type) Type {
 	if id, ok := x.X.(*ast.Ident); ok && sc.lookup(id.Name) == nil {
 		if f, ok := c.m.Funcs[id.Name]; ok {
 			c.r.prog.Info.Idents[id] = &Symbol{Kind: SymFunc, Name: id.Name, Func: f}
+			if c.needsProviders(f, x.Pos, f.Name) {
+				return &Bad{}
+			}
 			args := c.typeArgsOf(sc, x.Args)
 			if len(args) != len(f.TypeParams) {
 				c.errorf("TYPE_ARITY", x.Pos, "%s expects %d type arguments, got %d", f.Name, len(f.TypeParams), len(args))

@@ -62,6 +62,33 @@ ordering, missing imports in partial examples and differences in how many
 follow-on errors each compiler reports. These strings include fragments
 of larger projects and do not establish whole-project parity.
 
+### Capability callbacks and diagnostic replay
+
+The Go checker counted a function's hidden provider among its generic
+parameters. Passing that function as a callback could produce two errors,
+one asking for type arguments that could never fix the call. Kern could
+omit the capability diagnostic entirely. Both now report one
+`TYPE_MISMATCH` at the function value. [Seven cases](../../tests/selfhost_recovery_test.go)
+cover local and imported functions, explicit specialization and a static
+method.
+
+Replaying the same 1,094 inputs on Linux after this change gave 1,066
+exact matches on status, diagnostic codes and spans. All acceptance
+decisions still matched on those inputs. Of the 28 differences, 11
+involved missing modules and 14 involved unresolved names in isolated
+snippets. The other three were the order of invalid budget items, an
+additional invalid atomic ordering found during error recovery, and
+the bounds proof in the [rank example](../../compiler/analysis/budget_test.go).
+
+Changing the rank budget from zero to **one** exposes an acceptance
+difference outside that sample. With the function retained in the program,
+Go counts two bounds checks and rejects it. Kern proves the last-element
+access after the empty-slice test and accepts it. On both hosts the Kern
+LLVM contained one runtime bounds branch in debug and release. For an
+empty slice and four searches of `[1, 3, 5]`, the executables returned
+the expected insertion positions 0, 0, 1, 2 and 3. A project with a tight
+budget can therefore pass in Kern and still fail in the shipping Go CLI.
+
 ## Compiler review after Wasm32 support
 
 The review started at `b535eb5`. Severity here reflects the consequence

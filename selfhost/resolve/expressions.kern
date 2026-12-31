@@ -3,6 +3,14 @@ import "std/str"
 import "syntax"
 
 impl Typing {
+    // A function pointer cannot carry providers. Check this before
+    // asking for type arguments, since specializing cannot supply them.
+    func needs_providers(view self, f: view[Unit], n: usize, needs: usize, errors: edit[Diagnostics]) -> bool {
+        if needs == 0usize { return false }
+        f.error(n, "TYPE_MISMATCH", "function requires capabilities. Wrap the call in a closure or function", errors)
+        return true
+    }
+
     // A callback is a single code pointer. An intrinsic has no address,
     // and an indirect call has nowhere to carry a release obligation.
     func callback_value(view self, f: view[Unit], n: usize, intrinsic: bool, releases: bool, errors: edit[Diagnostics]) -> bool {
@@ -76,10 +84,6 @@ impl Typing {
     // specialization must be fully known before the first indirect call.
     func specialize_callback(edit self, f: view[Unit], site: usize, selected: Selection, errors: edit[Diagnostics]) -> usize {
         list := f.ast.child(site, 1usize)
-        if selected.needs_head != 0usize {
-            f.error(site, "TYPE_MISMATCH", "function requires capabilities, wrap its call in a closure", errors)
-            return 0usize
-        }
         if selected.owner_params != 0usize && selected.owner_args == 0usize {
             f.error(site, "TYPE_INFER_FAILED", "static function value needs all owner type arguments", errors)
             return 0usize
@@ -159,7 +163,8 @@ impl Typing {
                         call.owner = recv
                     }
                 }
-                if kind == syntax.N_FIELD && site == n && (result.params != 0usize || result.owner_params != 0usize || result.needs_head != 0usize) {
+                if kind == syntax.N_FIELD && self.needs_providers(f, site, result.needs_head, errors) { return zero[Selection]() }
+                if kind == syntax.N_FIELD && site == n && (result.params != 0usize || result.owner_params != 0usize) {
                     f.error(n, "TYPE_INFER_FAILED", "static function value needs all type arguments", errors)
                     return zero[Selection]()
                 }
@@ -284,8 +289,9 @@ impl Typing {
                 f.error(n, "TYPE_INFER_FAILED", "variant needs an expected type", errors)
                 return 0usize
             }
-            if sym.kind == syntax.N_FUNC && (sym.params != 0usize || sym.needs_head != 0usize) {
-                f.error(n, "TYPE_INFER_FAILED", "generic function value needs type arguments and cannot require capabilities", errors)
+            if sym.kind == syntax.N_FUNC && self.needs_providers(f, n, sym.needs_head, errors) { return 0usize }
+            if sym.kind == syntax.N_FUNC && sym.params != 0usize {
+                f.error(n, "TYPE_INFER_FAILED", "generic function value needs explicit type arguments", errors)
                 return 0usize
             }
             if sym.foreign { self.record_unsafe(n, false) }
@@ -323,27 +329,11 @@ impl Typing {
         if k == syntax.N_INDEX {
             base_sym := self.symbol(a)
             if base_sym.kind == syntax.N_FUNC {
-                if f.ast.kind(a) == syntax.N_IDENT && base_sym.needs_head != 0usize {
-                    // Like the seed, count hidden parameters for an explicit
-                    // function value, then reject even a fully bound value.
-                    vars := self.count(base_sym.params)
-                    need := base_sym.needs_head
-                    while need != 0usize {
-                        vars = vars + 1usize
-                        need = self.symbols.as_view()[need].next_need
-                    }
-                    if vars != f.ast.child_count(b) {
-                        f.error(n, "TYPE_ARITY", "wrong number of type arguments", errors)
-                    } else {
-                        f.error(n, "TYPE_MISMATCH", "function requires capabilities, wrap its call in a closure", errors)
-                    }
-                    return 0usize
-                }
+                if self.needs_providers(f, n, base_sym.needs_head, errors) { return 0usize }
                 if !self.callback_value(f, n, base_sym.intrinsic, base_sym.releases, errors) { return 0usize }
                 function := zero[Selection]()
                 function.ty = base_sym.ty
                 function.params = base_sym.params
-                function.needs_head = base_sym.needs_head
                 return self.specialize_callback(f, n, function, errors)
             }
             if type_kind(base_sym.kind) { return self.read_type(f, n, errors) }

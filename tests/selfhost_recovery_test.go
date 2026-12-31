@@ -2,6 +2,8 @@ package tests
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -244,6 +246,45 @@ func TestSelfhostArrayRecovery(t *testing.T) {
 				want = append(want, flowFinding{w.code, diag.Span{Start: start, End: start + len(w.text)}})
 			}
 			checkFlowFindings(t, prefix+tc.stmt+" }\n", want)
+		})
+	}
+}
+
+// Implicit providers are not type arguments a user can add to a callback.
+// Report the missing environment once, even for an explicit specialization.
+func TestSelfhostCapabilityCallbacks(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	const defs = `interface Meter { func get(view self) -> u64 }
+capability Current: Meter
+func Read() -> u64 needs { Current } { return Current.get() }
+func ReadAs[T: Copy]() -> u64 needs { Current } { return Read() }
+struct Device {}
+impl Device { func Read() -> u64 needs { Current } { return Current.get() } }
+`
+	if err := os.Mkdir(filepath.Join(dir, "meters"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write("meters/values.kern", "module meters\n"+defs)
+	const local = "module app\n" + defs
+	const imported = "module app\nimport \"meters\"\n"
+	for _, expr := range []string{"Read", "ReadAs", "ReadAs[u64]", "Device.Read", "meters.Read", "meters.ReadAs", "meters.ReadAs[u64]"} {
+		t.Run(expr, func(t *testing.T) {
+			src := local
+			if strings.HasPrefix(expr, "meters.") {
+				src = imported
+			}
+			src += "func take_fn(cb: func() -> u64) -> u64 { return cb() }\nfunc main() { n := take_fn(" + expr + ") }\n"
+			write("main.kern", src)
+			pr := project.Load(dir, []string{"main.kern"})
+			if len(pr.Diags) != 0 {
+				t.Fatal(pr.Diags)
+			}
+			start := strings.LastIndex(src, expr)
+			for _, ds := range [][]diag.Diagnostic{checkFiles(pr.Files), run(2, &diag.CheckResult{}, "check", "main.kern")} {
+				if len(ds) != 1 || ds[0].Code != "TYPE_MISMATCH" || ds[0].Span.Start != start || ds[0].Span.End != start+len(expr) || !strings.Contains(ds[0].Message, "capabilities") {
+					t.Fatalf("expected a single capability diagnostic at %q, got %+v", expr, ds)
+				}
+			}
 		})
 	}
 }
