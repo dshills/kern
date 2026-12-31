@@ -7,6 +7,8 @@ The [native kit](PACKAGE.md) can check and interpret projects without Go.
 Hosted builds use Clang and the C runtime. The Go implementation remains
 the reference. See the [qualification results](../docs/reports/selfhost-correctness.md#native-release-candidate-assessment)
 and [paired compiler measurements](../docs/reports/selfhost-benchmarks.md).
+The [compile-speed plan](../docs/reports/selfhost-compile.md) tracks
+changes since RC1 and the cost of the generated executables.
 
 ## Try it
 
