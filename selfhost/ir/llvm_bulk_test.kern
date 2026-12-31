@@ -102,6 +102,17 @@ func test_bulk_lowering() {
     expect(!bulk_has(text, "insertvalue %t13"))
 }
 
+// Unoptimized builds also avoid splitting large records into scalars.
+func test_bulk_unoptimized() {
+    p := bulk_program(false, false)
+    options := optimized_code()
+    options.Optimized = false
+    text := bulk_text(p, options)
+    expect(p.Funcs.get(1usize).bulk_result && p.Funcs.get(2usize).bulk_input(0usize))
+    expect(bulk_has(text, "call void @llvm.memcpy.p0.p0.i64(ptr %copy"))
+    expect(!bulk_has(text, "load %t13") && !bulk_has(text, "insertvalue %t13"))
+}
+
 // A store between the read and the call can replace the source, so the
 // value has to be read where the program reads it.
 func test_bulk_order() {
@@ -118,15 +129,14 @@ func test_bulk_order() {
     expect(seen)
 }
 
-// An indirect caller only knows the ordinary convention. Debug and other
+// An indirect caller only knows the ordinary convention. DWARF and other
 // special builds keep that convention for every function.
 func test_bulk_convention() {
     p := bulk_program(true, false)
     p.bulk_results(optimized_code())
     expect(p.Funcs.get(1usize).bulk_result && !p.Funcs.get(2usize).bulk_input(0usize))
-    for k in 0usize..5usize {
+    for k in 1usize..5usize {
         options := optimized_code()
-        if k == 0usize { options.Optimized = false }
         if k == 1usize { options.DebugInfo = true }
         if k == 2usize { options.Profile = true }
         if k == 3usize { options.Freestanding = true }

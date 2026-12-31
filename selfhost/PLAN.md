@@ -462,11 +462,11 @@ adding C sources also keeps the module together. The automatic clean
 build split does not apply to test runners, profiling, freestanding
 images or WebAssembly.
 
-### Large values in release LLVM
+### Large values in hosted LLVM
 
 LLVM splits a first-class aggregate into scalar fields. A record holding
 arrays can become thousands of values, and instruction selection slows
-down sharply with their number. In optimized hosted code the
+down sharply with their number. In both debug and release builds the
 [bulk lowering](ir/llvm_bulk.kern) keeps values over 128 bytes in memory
 when a single step consumes them. It writes zeros, constructed records
 and copies straight into the destination. A read stays in place if any
@@ -479,7 +479,7 @@ argument position. A fallible return that controls cleanup of owning
 output parameters still materializes the result for its tag check.
 Functions whose address is taken, destructors, C
 bridges, closures and the entry point keep the ordinary convention.
-Debug, profiling, freestanding and WebAssembly output does too, as does
+DWARF (`--debug`), profiling, freestanding and WebAssembly output does too, as does
 any program with a packed layout.
 
 To inspect individual Clang jobs on a split build, run this from the

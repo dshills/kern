@@ -126,7 +126,7 @@ hashing pipelines, and that single Clang job sets the pace.
   before, even in large programs.
 - **Keeping large values in memory.** Kzip returns an 11,652-byte
   record that LLVM expanded into scalar values. See
-  [large values](../../selfhost/PLAN.md#large-values-in-release-llvm).
+  [large values](../../selfhost/PLAN.md#large-values-in-hosted-llvm).
 
 ### Execution speed
 

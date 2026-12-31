@@ -843,3 +843,43 @@ fresh rounds with its built compiler and library paths gave 1.413× C and
 packet parsing at 0.65× Blood, arena AST at 0.77× Rattle and the three
 concurrency rows at 0.76–0.88× Rattle. The lock-free queue took 940 and
 941 ms to compile in debug, despite LLVM emission taking only 5 ms.
+
+### Debug compilation of large records · 2026-12-31
+
+The lock-free queue carries a 4,096-element array. LLVM instruction
+selection at -O0 spent most of a second expanding its scalar components
+on Linux. Reuse the hosted release lowering for ordinary debug builds.
+Keep the original conventions for DWARF, profiling, packed layouts,
+freestanding, Wasm and indirect interfaces. Skip the pass altogether
+when no aggregate exceeds 128 bytes.
+
+Nine measured pairs after warmup, alternating compiler order, warm
+runtime, no project cache. All executables ran and matched checksums.
+Median debug build ms, followed by median in-program ms on Linux.
+
+| Workload | Linux build | Linux execution | M4 Pro build |
+| --- | ---: | ---: | ---: |
+| Lock-free queue | 954.89 → 95.57 | 38.66 → 39.13 | 249.44 → 201.78 |
+| Buffer pool | 153.26 → 79.81 | 436.98 → 327.38 | 170.18 → 176.70 |
+| Page frame allocator | 117.38 → 46.76 | 150.72 → 150.49 | 153.09 → 152.85 |
+| Thread pool | 98.72 → 95.04 | 70.68 → 69.89 | 183.69 → 158.65 |
+| Vector | 46.74 → 46.57 | 91.56 → 91.65 | 125.35 → 126.44 |
+
+Linux won every build pair for the first four workloads. Shared Mac
+results were mixed, including two median regressions. The final early
+exit preserved identical Linux LLVM for all five workloads. Both hosts
+passed 175 compiler tests and targeted debug, backtrace, inline and dev
+object checks. Linux snapshot (25de1b8 plus compiler changes) passed
+739 fixtures with 1,536 executions. Mac included the new ratelimit case
+and passed 740 with 1,540 executions. One TSan-only skip each, no QEMU.
+
+### Rejected shared trap block · 2026-12-31
+
+Tested a narrower version of the trap-merging proposal from ff82065d
+on top of the current inliner. Emit branches and source-location phi
+nodes directly for small optimized functions, keeping existing alias
+and inlining rules. Linux hash table went from 251.30 to 262.04 ms
+(C 232.37), losing all 12 pairs. The loaded Mac won 8/12, 403.06 to
+350.15 ms, but individual baseline runs varied from 313 to 798 ms.
+Discarded the prototype. The full proposal used an older baseline and
+also changed pointer assumptions and regressed the AST workload.

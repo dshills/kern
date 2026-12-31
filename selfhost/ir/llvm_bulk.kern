@@ -1,6 +1,6 @@
 // LLVM splits a first-class aggregate into its scalar fields. A record that
 // holds arrays then turns into thousands of values, and instruction selection
-// takes time quadratic in their number. In optimized hosted code, keep large
+// takes time quadratic in their number. In ordinary hosted code, keep large
 // values in memory from the step that makes them to the one that stores them.
 module ir
 import "std/str"
@@ -13,7 +13,7 @@ func bulky(layouts: view[Vec[Layout]], ty: usize) -> bool {
 
 impl HostedCode {
     func keeps_bulk(view self) -> bool {
-        return self.Optimized && !self.DebugInfo && !self.Profile && !self.Freestanding && !self.Wasm
+        return !self.DebugInfo && !self.Profile && !self.Freestanding && !self.Wasm
     }
 }
 
@@ -23,10 +23,13 @@ impl Program {
     // of a function whose every reference is a direct call.
     func bulk_results(edit self, options: HostedCode) {
         if !options.keeps_bulk() { return }
+        needed := false
         for layout in self.Layouts.as_view() {
             // Packed fields need unaligned accesses throughout the program.
             if layout.Packed { return }
+            if layout.ABI.Size > BulkBytes { needed = true }
         }
+        if !needed { return }
         other := Vec[bool].new()
         other.resize(self.Funcs.len(), false)
         for layout in self.Layouts.as_view() {
