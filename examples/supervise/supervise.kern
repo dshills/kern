@@ -312,10 +312,59 @@ func ended(status: process.ExitStatus, sink: view[Mutex[Sink]], service: usize) 
     return !status.success()
 }
 
+// Bound the work after child exit even if a descendant keeps writing.
+// Bytes beyond this budget may be dropped, including part of a line.
+const drain_limit: usize = 1048576usize
+
+// drain passes on what is in the pipe of a child that has ended, without
+// waiting for more. Something the child started may still have the pipe
+// open: when it is quiet the pipe is empty and the read says so at once,
+// and when it never stops writing the loop ends once limit bytes have
+// been read.
+func drain(pipe: edit[process.Pipe], lines: edit[io.LineBuf], sink: view[Mutex[Sink]], service: usize, limit: usize) {
+    var buf: [4096]u8 = zero()
+    var total: usize = 0usize
+    while total < limit {
+        size := limit - total
+        if size > len(buf) { size = len(buf) }
+        match pipe.read_timeout(buf[0usize:size], time.nanos(0u64)) {
+            Ok(got) => {
+                match got {
+                    Some(n) => {
+                        if n == 0usize { return }
+                        lines.feed(buf[0usize:n])
+                        pass_on(lines, sink, service)
+                        total = total + n
+                    }
+                    None => { return }
+                }
+            }
+            Err(e) => { return }
+        }
+    }
+}
+
+// still_running looks at the child after a read. A child can write and end
+// between a read that found nothing and this look, so once it has ended
+// its pipe is drained before the answer is false.
+func still_running(child: edit[process.Child], pipe: edit[process.Pipe], lines: edit[io.LineBuf], sink: view[Mutex[Sink]], service: usize) -> bool {
+    match child.try_wait() {
+        Ok(st) => {
+            match st {
+                Some(status) => { }
+                None => { return true }
+            }
+        }
+        Err(e) => { }
+    }
+    drain(pipe, lines, sink, service, drain_limit)
+    return false
+}
+
 // attend stays with a running child until it has ended, and is true when
-// it failed. It reads the child's output until the pipe is closed, then
-// waits for its status; once the stop flag is up it sends Terminate, and
-// Kill when the grace has passed.
+// it failed. It reads the child's output until the pipe is closed or the
+// child has ended, then waits for its status; once the stop flag is up it
+// sends Terminate, and Kill when the grace has passed.
 func attend(child: own process.Child, service: usize, grace_ms: u64, stop: view[Atomic[u32]], sink: view[Mutex[Sink]]) -> bool {
     var reading: bool = true
     var asked: bool = false
@@ -338,22 +387,16 @@ func attend(child: own process.Child, service: usize, grace_ms: u64, stop: view[
                                         pass_on(lines, sink, service)
                                     }
                                 }
-                                None => {
-                                    // quiet: a child that has ended while something
-                                    // it started keeps the pipe open is not read further
-                                    match child.try_wait() {
-                                        Ok(st) => {
-                                            match st {
-                                                Some(status) => { reading = false }
-                                                None => { }
-                                            }
-                                        }
-                                        Err(e) => { reading = false }
-                                    }
-                                }
+                                None => { }
                             }
                         }
                         Err(e) => { reading = false }
+                    }
+                    // looked at after every read, not only a quiet one: what
+                    // the child started may keep the pipe busy for ever
+                    if reading && !still_running(child, pipe, lines, sink, service) {
+                        reading = false
+                        continue  // collect the status before considering another signal
                     }
                 } else {
                     match child.wait_timeout(time.millis(50u64)) {

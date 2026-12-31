@@ -1,0 +1,118 @@
+// Tests of how the supervisor reads a child's last output. None of them
+// depends on how long anything takes: a hang is the test runner's timeout.
+module supervise
+import "std/io"
+import "std/process"
+import "std/str"
+import "std/time"
+
+func config_of(script: view[]u8) -> Config {
+    svc := Service { name: bytes_of("svc"), command: Vec[Vec[u8]].new(), restart: 0u8, max_restarts: 0u64, backoff_ms: 0u64, dir: Vec[u8].new(), env: Vec[Pair].new() }
+    svc.command.push(bytes_of("/bin/sh"))
+    svc.command.push(bytes_of("-c"))
+    svc.command.push(bytes_of(script))
+    cfg := Config { services: Vec[Service].new(), grace_ms: 300u64 }
+    cfg.services.push(svc)
+    return cfg
+}
+
+// noted reports whether line k of the sink is text.
+func noted(sink: view[Mutex[Sink]], k: usize, text: view[]u8) -> bool {
+    with s := sink.lock() {
+        if k >= s.lines.len() { return false }
+        return str.equal(s.lines.get(k).text.as_view(), text)
+    }
+}
+
+// after_exit waits for the child before its pipe is read at all. That is
+// what attend meets when a child writes and ends between a read that timed
+// out and the look at its status. held is whether something else must
+// still have the pipe open afterwards.
+func after_exit(script: view[]u8, held: bool) -> Result[(), io.IoErr] {
+    cfg := config_of(script)
+    sink := Mutex[Sink].new(new_sink(cfg, false))
+    cmd := command_of(cfg.services.get(0usize))
+    cmd.stdin(process.Stdio.Piped)
+    cmd.stderr(process.Stdio.Null)
+    child := cmd.spawn()?
+    input := child.take_stdin()?
+    pipe := child.take_stdout()?
+    match child.wait_timeout(time.seconds(30u64))? {
+        Some(status) => expect(status.success())
+        None => trap()
+    }
+
+    lines := io.LineBuf.new()
+    expect(!still_running(child, pipe, lines, sink, 0usize))
+    expect(noted(sink, 0usize, "| LAST"))
+    last := Vec[u8].new()
+    expect(lines.take_rest(last))
+    expect(last.len() == 5000usize)
+
+    // Only a held pipe is certain to say so: a test runner that starts
+    // another process at this moment can hold any pipe for an instant.
+    if held {
+        var buf: [1]u8 = zero()
+        match pipe.read_timeout(buf, time.nanos(0u64))? {
+            Some(n) => trap()
+            None => { }
+        }
+    }
+    drop(input)
+    return Ok(())
+}
+
+func done(r: own Result[(), io.IoErr]) {
+    match r {
+        Ok(x) => { }
+        Err(e) => trap()
+    }
+}
+
+// The unfinished line is longer than one read of drain, and all of the
+// output fits in a pipe of 8 KiB, so the child can end before it is read.
+func test_last_output_is_drained() {
+    done(after_exit("echo LAST; printf %05000d 7", false))
+}
+
+// cat inherits the pipe and says nothing until its input is closed, which
+// the test does when it is done.
+func test_quiet_inherited_pipe() {
+    done(after_exit("exec 3<&0; cat <&3 & echo LAST; printf %05000d 7", true))
+}
+
+func drain_some() -> Result[(), io.IoErr] {
+    cfg := config_of("printf %05000d 7")
+    sink := Mutex[Sink].new(new_sink(cfg, false))
+    cmd := command_of(cfg.services.get(0usize))
+    cmd.stderr(process.Stdio.Null)
+    child := cmd.spawn()?
+    pipe := child.take_stdout()?
+    match child.wait_timeout(time.seconds(30u64))? {
+        Some(status) => expect(status.success())
+        None => trap()
+    }
+    lines := io.LineBuf.new()
+    drain(pipe, lines, sink, 0usize, 4097usize)
+    expect(lines.pending() == 4097usize)
+    return Ok(())
+}
+
+// drain stops at its limit although the pipe holds more.
+func test_drain_is_bounded() { done(drain_some()) }
+
+func attend_busy() -> Result[(), io.IoErr] {
+    cfg := config_of("echo LAST; yes $(printf %01000d 7) & exit 0")
+    sink := Mutex[Sink].new(new_sink(cfg, false))
+    stop := Atomic[u32].new(0u32)
+    cmd := command_of(cfg.services.get(0usize))
+    cmd.stderr(process.Stdio.Null)
+    child := cmd.spawn()?
+    expect(!attend(child, 0usize, 300u64, stop, sink))
+    expect(noted(sink, 0usize, "| LAST"))
+    return Ok(())
+}
+
+// yes inherits the pipe and never stops writing; it ends when attend
+// closes the pipe.
+func test_busy_inherited_pipe() { done(attend_busy()) }
