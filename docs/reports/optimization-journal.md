@@ -1143,3 +1143,29 @@ Linux qualification at 4be6cff1 produced identical LLVM across all three
 stages and identical stage 2 and 3 binaries. All 182 compiler tests passed
 with zero live allocations, as did the targeted diagnostic, span, trial,
 object reuse, analysis, LLVM, checker, resolver and hosted runtime tests.
+
+### Mac JIT startup experiments and M1 Pro follow-up
+
+Twenty alternating pairs on the M4 Pro after two warmups, output and
+test results checked on every request. Trying eight immediate status
+checks before the first post-EOF sleep moved four-test reruns 3.62 →
+3.49 ms, winning only 9 pairs, and edits 6.26 → 6.45. Forcing the test
+scratch directory to /tmp instead of the external drive gave mixed
+results too, including krg repairs 25.54 → 27.43. Keep honoring TMPDIR.
+
+In a separate instrumented JIT runner, median symbol resolution took
+about 160 µs of 276 µs inside the runner for four tests, and 161 µs of
+446 µs for krg. An experimental prebound table of libSystem symbols
+moved work to dyld. Four-test reruns slowed 3.28 → 3.45 ms and 64 tests
+18.50 → 20.12. Reversing the variants over 30 pairs reproduced the loss
+(3.41 → 3.77 and 17.48 → 18.76 ms). Discarded all three experiments.
+
+M1 Pro, Apple Clang 21, 16 measured rounds after two warmups. Applying
+noinline separately at each short call and disabling the SIMD rewrite
+recovered SIMD 174.41 → 156.60 ms but hurt scalar 161.89 → 177.97.
+An emitted-IR experiment restricted to functions with only short callers
+and no SIMD rewrite took 156.07 SIMD and 161.06 scalar vs 178.74 and
+159.72. A constant-width clone with no SIMD rewrite took 151.57 and
+158.71. All 216 runs in the latter series verified the operation count
+and checksum. These last two prototypes are hypotheses for compiler
+testing, not results for a shipped compiler.
