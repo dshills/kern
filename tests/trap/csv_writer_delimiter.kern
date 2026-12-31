@@ -1,0 +1,7 @@
+//! phase: 6
+//! expect: trap explicit
+module t
+import "std/csv"
+func main() {
+    w := csv.Writer.new(10u8, false)
+}

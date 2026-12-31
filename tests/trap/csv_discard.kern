@@ -1,0 +1,8 @@
+//! phase: 6
+//! expect: trap explicit
+module t
+import "std/csv"
+func main() {
+    r := csv.Reader.new(44u8)
+    r.discard(1usize)
+}

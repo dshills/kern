@@ -277,7 +277,11 @@ func trip(x: view[]u8, y: view[]u8, crlf: bool, buf: edit[]u8) -> Result[bool, c
     w.field(buf, y)?
     w.field(buf, "")?
     w.field(buf, x)?
-    w.end_record(buf)?
+    // Flush just before the terminator. The next buffer starts where
+    // the first ended, so read_all sees the two writes together.
+    flushed := w.written()
+    w.rewind()
+    w.end_record(buf[flushed:len(buf)])?
     want := Vec[u8].new()
     token(want, x, true)
     token(want, x, false)
@@ -285,7 +289,7 @@ func trip(x: view[]u8, y: view[]u8, crlf: bool, buf: edit[]u8) -> Result[bool, c
     token(want, y, false)
     token(want, "", false)
     token(want, x, true)
-    got := read_all(buf[0usize:w.written()], 44u8)
+    got := read_all(buf[0usize:flushed + w.written()], 44u8)
     return Ok(str.equal(got.as_view(), want.as_view()))
 }
 
@@ -373,6 +377,8 @@ func main() -> i32 {
     for b in small { b = 46u8 }
     v := csv.Writer.new(44u8, false)
     wrote(v.field(small, "abcd"), v.written())
+    // A shorter buffer must report Full without disturbing the record.
+    wrote(v.end_record(small[0usize:3usize]), v.written())
     wrote(v.field(small, "x\"y"), v.written())
     shown(small)
     println()

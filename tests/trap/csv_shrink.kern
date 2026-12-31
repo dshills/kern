@@ -1,0 +1,9 @@
+//! phase: 6
+//! expect: trap explicit
+module t
+import "std/csv"
+func main() {
+    r := csv.Reader.new(44u8)
+    partial := r.next_part("abc", false)
+    shorter := r.next_part("ab", false)
+}
