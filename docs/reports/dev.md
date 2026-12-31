@@ -216,6 +216,30 @@ from 192.43 to 171.39 ms and repair time from 191.50 to 165.71 ms.
 A small program built with both drivers at the same output path produced
 byte-identical executables that passed strict code signature verification.
 
+### Clang startup in macOS debug sessions
+
+On the M4 Pro, system Clang 21 starts a separate compiler process for a
+single LLVM file by default. For that driver, Kern tries
+`-fintegrated-cc1` for changed debug LLVM objects and retries the ordinary
+command on failure or diagnostics. The two modes produced byte-identical
+objects from the same debug `ksort` IR. Homebrew Clang 23 already runs cc1
+in process. For a driver under `/opt/homebrew/`, Kern now asks `xcrun` to
+locate the linker concurrently with Clang's link probe. There is no
+persistent toolchain cache. Release builds and C compilation are unchanged.
+
+Median edit-to-result times in ms, comparing `53407fd` with this change.
+The [test benchmark](../../bench/dev/selfhost_tests.py) alternated request
+order over 12 warm edits per suite. The [krg benchmark](../../bench/dev/realworld.md)
+alternated six pairs of sessions, with two measured repairs in each.
+
+| Compiler | 4 tests | 64 tests | 25 property cases | krg repair |
+| --- | ---: | ---: | ---: | ---: |
+| [Apple Clang](dev/m4pro-startup-usr.csv) | 104.22 → 97.85 | 103.98 → 100.51 | 207.85 → 203.99 | [153.94 → 150.60](dev/m4pro-startup-usr-krg.csv) |
+| [Homebrew Clang](dev/m4pro-startup-llvm.csv) | 100.82 → 98.85 | 105.43 → 101.85 | 190.89 → 186.72 | [159.70 → 158.29](dev/m4pro-startup-llvm-krg.csv) |
+
+The improvement is small on `krg`, where four units compile in parallel.
+The sub-100 ms medians apply only to the four-test workload.
+
 ### Initial direct linking measurements
 
 In a persistent debug session the Kern-built compiler asks Clang for
