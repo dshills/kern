@@ -149,6 +149,8 @@ impl Typing {
         for i in 0usize..f.ast.child_count(list) {
             n := f.ast.child(list, i)
             kind := f.ast.kind(n)
+            // Marker assertions are checked with signatures. They have no code.
+            if kind == syntax.N_ASSERT { continue }
             if kind == syntax.N_CAP || kind == syntax.N_INTERFACE || kind == syntax.N_CONST || kind == syntax.N_GLOBAL || ((kind == syntax.N_STRUCT || kind == syntax.N_UNION) && ctx.records.as_view()[self.id(n)]) {
                 continue
             }

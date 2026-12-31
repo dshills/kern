@@ -54,6 +54,28 @@ func TestSelfhostIR(t *testing.T) {
 		}
 		return out.String()
 	}
+	// Marker assertions constrain type checking but have no runtime body.
+	// The ThreadSanitizer fixture deliberately races, so only compile it.
+	t.Run("marker assertions", func(t *testing.T) {
+		for _, command := range []string{"emit-ir", "emit-llvm"} {
+			emit(t, ".", command, "", "concurrency/race_raw_ptr.kern")
+			for _, tc := range []struct{ kind, code string }{{"send", "SEND_NOT_SEND"}, {"share", "SHARE_NOT_SHARE"}} {
+				dir := t.TempDir()
+				for _, suffix := range []string{"_ok", ""} {
+					src, err := os.ReadFile(filepath.Join("negative", "assert_where_"+tc.kind+suffix+".kern"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					write(t, filepath.Join(dir, "main.kern"), string(src)+"\nfunc main() {}\n")
+					failure := ""
+					if suffix == "" {
+						failure = tc.code
+					}
+					emit(t, dir, command, failure, "main.kern")
+				}
+			}
+		}
+	})
 	// Each pair is fully initialized at the join. The order of writes
 	// across parameters has no bearing on destruction within a parameter.
 	t.Run("output joins", func(t *testing.T) {

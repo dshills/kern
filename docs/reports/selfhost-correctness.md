@@ -10,6 +10,25 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Ownership reports
+
+The [ownership tests](../../tests/selfhost_explain_test.go) compare all
+fields returned by `explain-ownership` on 183 run, 115 trap and 28 concurrency
+fixtures. They also check declarations and byte ranges against the source.
+The Go reference used to assign an inner variable's drop to a shadowed
+outer variable. The Kern report could miss the assignment that destroyed
+a previous value. Both reports now use declaration identity and prefer the
+first explicit drop or replacement in source order over an implicit cleanup.
+The [hover test](../../compiler/lsp/features_test.go) checks that the editor
+distinguishes a replacement from a nested drop after an early return.
+
+The concurrency corpus exposed a lowering failure on an accepted
+`unsafe assert Send` declaration. Marker assertions are checked when the
+compiler reads type signatures and produce no executable instructions.
+The [IR tests](../../tests/selfhost_ir_test.go) compile the marker fixture
+without running it and check both accepting and rejecting conditional
+`Send` and `Share` examples through IR and LLVM emission.
+
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)

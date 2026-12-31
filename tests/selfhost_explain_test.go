@@ -213,17 +213,21 @@ func TestSelfhostExplainOwnershipErrors(t *testing.T) {
 	}
 }
 
-// Compare every field in every run fixture. Also check the original
-// declarations independently so agreement cannot hide missing variables.
+// Inspect hosted fixtures without executing them. Check declarations
+// independently so agreement cannot hide missing variables.
 func TestSelfhostExplainOwnershipCorpus(t *testing.T) {
 	dir, write, _ := selfhostJSONProject(t)
-	files, err := filepath.Glob("run/*.kern")
-	if err != nil || len(files) == 0 {
-		t.Fatalf("run fixtures: %v", err)
+	var files []string
+	for _, group := range []string{"run", "trap", "concurrency"} {
+		paths, err := filepath.Glob(filepath.Join(group, "*.kern"))
+		if err != nil || len(paths) == 0 {
+			t.Fatalf("%s fixtures: %v", group, err)
+		}
+		files = append(files, paths...)
 	}
 	const name = "app.kern"
 	for _, path := range files {
-		t.Run(filepath.Base(path), func(t *testing.T) {
+		t.Run(filepath.ToSlash(path), func(t *testing.T) {
 			src, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)

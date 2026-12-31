@@ -401,7 +401,8 @@ Both compilers use declaration IDs to keep shadowed locals distinct.
 They omit synthetic cursor temporaries and report the edit access for a
 destructor receiver once per instantiation. The
 [tests](../tests/selfhost_explain_test.go) compare every reported field
-across the run corpus and independently check source declarations and states.
+across the single-file run, trap and concurrency fixtures. They also check
+source declarations and states independently.
 
 ### Inspecting effects
 
