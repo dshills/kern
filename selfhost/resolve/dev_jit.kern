@@ -143,9 +143,10 @@ func jit_result(cfg: view[Driver], binary: view[]u8, started: time.Instant, resu
 
 // Idle helpers have no bundle and no project state. Each accepts one
 // request. Dropping a spare closes stdin and reaps it via CompilerChild.
-func standby(path: view[]u8) -> Result[CompilerChild, io.IoErr] {
+func standby(path: view[]u8, tape: view[]u8) -> Result[CompilerChild, io.IoErr] {
     cmd := process.Command.new(path)
     cmd.arg("--kern-standby")
+    if len(tape) != 0usize { cmd.env_set("KERN_PROP_TAPE", tape) }
     cmd.stdin(process.Stdio.Piped)
     cmd.stdout(process.Stdio.Piped)
     cmd.stderr(process.Stdio.Piped)
@@ -192,7 +193,7 @@ impl TrialSpares {
         self.stamp = str.String.new()
         if !stamp_tool(runner.as_view(), self.stamp) { return }
         while self.waiting.len() < jobs {
-            match standby(runner.as_view()) {
+            match standby(runner.as_view(), "") {
                 Ok(worker) => self.waiting.push(worker)
                 Err(e) => break
             }
@@ -222,7 +223,7 @@ func offer_trial(worker: edit[CompilerChild], so: edit[process.Pipe], binary: vi
     return Ok(true)
 }
 
-func dispatch_trial(cfg: view[Driver], worker: own CompilerChild, binary: view[]u8, ordinal: usize) -> Result[Option[Observation], io.IoErr] {
+func dispatch_trial(cfg: view[Driver], worker: edit[CompilerChild], binary: view[]u8, ordinal: usize) -> Result[Option[Observation], io.IoErr] {
     started := time.now()
     end := time.after(time.seconds(cfg.timeout))
     so := worker.child.take_stdout()?

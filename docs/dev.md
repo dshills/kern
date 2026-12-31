@@ -301,7 +301,7 @@ output match the native engine. Application requests in the same session
 still choose their own engine.
 
 For short edit loops on Apple silicon, you can opt into starting fresh
-helpers between requests. Rebuild the runner alongside the compiler.
+helpers ahead of time. Rebuild the runner alongside the compiler.
 
 ```sh
 KERN_DEV_JIT_PREWARM=1 ../../dist/bootstrap/kern dev --stdio --engine=jit --affected
@@ -309,11 +309,17 @@ KERN_DEV_JIT_PREWARM=1 ../../dist/bootstrap/kern dev --stdio --engine=jit --affe
 
 After a test reply the session can keep up to eight idle processes,
 bounded by the job count. They load no project code until the next
-validated test request. Each runs at most one ordinary test. Properties,
-scheduled tests and application runs keep their usual launch path. If a
-helper fails before dispatch, the session disables prewarming and starts
-the test normally. After dispatch it never retries. Closing the session
-reaps idle helpers. Restart the session if you replace the runner.
+validated test request. Each runs at most one test or property case.
+If a helper fails before dispatch, the session disables prewarming and
+starts the test normally. After dispatch it never retries. Closing the
+session reaps idle helpers. Restart the session if you replace the runner.
+
+For generated properties, Kern can start up to four runners within the
+same job limit, including the current case. They receive their inputs
+at startup, but only the next case gets the program. Cases execute in
+seed order. On the first failure, Kern discards unused runners before
+shrinking. Saved cases, retries, explicit replays and shrinking still
+start one process at a time. Application runs are unchanged.
 
 Each test gets a fresh process and links the program again, so a crash,
 an exit or a leaked thread stays with its test. The `--timeout` deadline
@@ -324,8 +330,9 @@ process fails to load the program, the request reports a diagnostic and no
 test results, even if other tests finished. Kern does not repeat them.
 
 Repeated runs without an edit are usually faster too, since a native test
-launches its executable twice. Property suites take about as long with
-either engine.
+launches its executable twice. To compare property runs with and without
+prewarming, run `python3 bench/dev/jit_standby.py --workloads properties property_lab`
+from the repository root.
 
 `--fuzz`, `--clock-ns`, `--once`, `--opt=release` and `det_sched` tests are
 rejected with `--engine=jit`. `kern test` does not accept it.

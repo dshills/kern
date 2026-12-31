@@ -1528,3 +1528,48 @@ All replies agreed. This short run identifies the next bottleneck.
 Property cases still launch one runner at a time. Explore preparing
 single-use processes ahead of dispatch, keeping test execution ordered,
 including the first failure, saved cases and shrinking.
+
+### Ordered property cases with overlapping runner startup
+
+With `KERN_DEV_JIT_PREWARM=1`, generate a bounded queue of deterministic
+inputs and start a fresh helper for each. A helper gets its own input
+through the same environment entry as a cold start. Only the oldest
+helper receives the program. Drop the rest at the first failure, before
+shrinking. Saved inputs, retries, replay, guided cases and shrink probes
+keep the existing path. A failed handshake can fall back before dispatch.
+A submitted case is never repeated to recover from a runner failure.
+
+On M4 Pro the byte-packing example took 177.58 ms on af7c8eb1, then
+91.44, 67.54 and 66.52 ms with two, three and four slots respectively
+(nine rotating rounds, prototype). Use at most four slots including the
+active case and count ordinary idle runners against the job limit.
+Extra starts are wasted on early failures. No change to the default.
+
+Same release compiler and runner with prewarming off and on, M4 Pro,
+LLVM worker enabled, four alternating blocks, two warmup rounds and
+three measured rounds per block. Median request time in ms. Reproduce
+with `python3 bench/dev/jit_standby.py --workloads props-4x25 properties property_lab --rounds 3`
+and the built compiler and runner paths. The examples are unmodified
+and the benchmark checks case counts and normalized replies.
+
+| Request | Off | On | Faster |
+| --- | ---: | ---: | ---: |
+| Four properties × 25 cases, edit | 182.46 | 72.55 | 12/12 |
+| Four properties × 25 cases, rerun | 180.17 | 68.62 | 12/12 |
+| Byte packing, 100 cases, rerun | 178.37 | 67.07 | 12/12 |
+| Property lab, 400 cases, rerun | 821.75 | 286.24 | 12/12 |
+
+The 400-case example also exercises manual generators and a stateful
+stack. A separate cold/warm test compares the actual sequence of file
+writes through a failure, shrinking, retry, capture, saved input and
+repair. It requires fresh thread-local state and EOF on stdin. Tested
+dead and incompatible helpers as well as death after accepting a frame.
+A first test inferred dispatch from process startup and failed once.
+It now inspects what the helper actually received, since the greeting
+can time out before the driver sends any input.
+
+Focused M4 Pro tests passed with release and debug compilers, including
+debug allocation checks. Linux passed applicable regression tests plus
+183 self-hosted tests in each mode. The Linux path does not run this JIT.
+No laptop timing for this change. The remaining cost includes a separate
+link, guest execution, process exit and collection per generated case.

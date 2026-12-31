@@ -208,7 +208,7 @@ func observe_suite_at(cfg: view[Driver], root: view[]u8, debug: view[]u8, releas
         }
         if tests.get(i).property.cases == 0usize { continue }
         path := overflow_path(probes, i)
-        runs := run_property(cfg, tests.at(i), debug, release, path.as_view())?
+        runs := run_property(cfg, tests.at(i), debug, release, path.as_view(), spares)?
         with row := rows.at(i) { row = runs }
     }
     // A program that never linked is no evidence against a property.

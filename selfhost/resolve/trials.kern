@@ -185,7 +185,29 @@ func magnitude(v: u64, mask: u64, negative: bool) -> u64 {
     return v
 }
 
-func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, release: view[]u8, path: view[]u8) -> Result[Vec[Observation], io.IoErr] {
+// Starting a runner may overlap an earlier case. Linking and running
+// stay strictly serial: only the front of this queue gets a bundle.
+struct PendingCase nocopy { tape: Vec[u64]; worker: CompilerChild }
+
+func next_case(p: view[Property], k: usize, runner: view[]u8, depth: usize,
+               queue: edit[Vec[PendingCase]]) -> Option[PendingCase] {
+    // Each tape depends only on its index, seed and declared inputs.
+    // Keep the tape with its child so fallback uses exactly that input.
+    while queue.len() < depth && k + queue.len() < p.cases {
+        tape := p.trial(k + queue.len())
+        text := format_tape(tape.as_view())
+        if text.len() == 0usize { break }
+        match standby(runner, text.as_view()) {
+            Err(e) => break
+            Ok(worker) => queue.push(PendingCase { tape: tape, worker: worker })
+        }
+    }
+    // Oldest first. At most four slots, including the case being run.
+    for i in 1usize..queue.len() { swap_at(queue.as_edit(), i - 1usize, i) }
+    return queue.pop()
+}
+
+func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, release: view[]u8, path: view[]u8, spares: edit[TrialSpares]) -> Result[Vec[Observation], io.IoErr] {
     kinds := trap_kinds()
     timeout := str.String.new()
     timeout.push_u64(cfg.timeout)
@@ -231,15 +253,44 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
     // retry must not advance the case index or perturb the seeded stream.
     extra := 0usize
     if !cfg.replay && test.property.retry.len() != 0usize { extra = 1usize }
+    queue := Vec[PendingCase].new()
+    depth := 0usize
+    runner := str.String.new()
+    // Count ordinary standbys against the session limit. Neither retries
+    // nor saved, guided, replayed or shrink inputs use speculative starts.
+    if cfg.jit_tests && !cfg.guided && !cfg.replay && trials.modes.len() == 1usize &&
+       test.property.cases > 1usize && spares.limit > spares.waiting.len() + 1usize {
+        depth = spares.limit - spares.waiting.len()
+        if depth > 4usize { depth = 4usize }
+        runner = jit_runner()
+    }
     for k in 0usize..(test.property.cases + extra) {
         tape := Vec[u64].new()
+        rows := Vec[Observation].new()
         retry := k < extra
         if retry { tape = take(test.property.retry) } else if cfg.replay {
             tape.extend(cfg.tape.as_view())
         } else if cfg.guided {
             tape = guide.next(test.property, k - extra)
+        } else if depth != 0usize {
+            match next_case(test.property, k - extra, runner.as_view(), depth, queue) {
+                None => { depth = 0usize; tape = test.property.trial(k - extra) }
+                Some(next) => {
+                    tape = take(next.tape)
+                    discard_file(trials.paths.get(0usize).as_view())
+                    match dispatch_trial(cfg, next.worker, debug, test.ordinal)? {
+                        Some(run) => rows.push(run)
+                        None => {
+                            queue.clear()
+                            depth = 0usize
+                            spares.limit = 0usize
+                            spares.waiting.clear()
+                        }
+                    }
+                }
+            }
         } else { tape = test.property.trial(k - extra) }
-        rows := trials.observe_case(cfg, tape.as_view(), 0usize, cfg.replay, cfg.guided)?
+        if rows.len() == 0usize { rows = trials.observe_case(cfg, tape.as_view(), 0usize, cfg.replay, cfg.guided)? }
         if cfg.guided {
             hits := take(rows.at(0usize).coverage)
             guide.observe(tape.as_view(), hits.as_view())
@@ -251,6 +302,7 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
             if retry { test.property.previous = str.String.from("pass") } else { test.property.passed = test.property.passed + 1usize }
             continue
         }
+        queue.clear()
         if retry { test.property.previous = str.String.from("fail") }
         test.property.failed = true
         test.property.tape = tape
