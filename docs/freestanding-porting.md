@@ -191,8 +191,10 @@ thread and no operating system, so a call that reaches something only
 the hosted runtime has is refused at compile time, with a diagnostic
 naming the call: `thread.spawn`, `Mutex`, `Condvar`, `park`, and whatever
 in `std/io`, `std/process`, `std/net`, `std/signal`, `std/sync` and
-`std/mem` asks the system for something. What asks for nothing still
-works: `net.parse_addr`, for one, is plain code.
+`std/mem` asks the system for something. Use `net.parse_ip` to read a numeric address and
+`net.addr` or `net.addr_scoped` to add a port. Both `net.format_ip` and
+`net.format_addr` work here. The compiler rejects `net.parse_addr` even
+for numeric input because it can look up an interface name on the host.
 
 ## Trying a port
 

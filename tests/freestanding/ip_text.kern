@@ -1,0 +1,42 @@
+//! phase: 6
+//! expect: output ip_text
+//! env: freestanding
+// std/net's address text on bare metal: parse_ip, format_ip and
+// format_addr are plain code over the allocator a Vec needs. parse_addr is
+// not among them: a scope may name an interface, so it reaches the hosted
+// runtime's kern_net_if_index and is refused here (Rule 6.8). A port is
+// joined to a parsed address with net.addr or net.addr_scoped instead.
+module fs
+import "std/net"
+
+// show prints an address's canonical text, then the text with a port and
+// a scope, which an IPv4 address drops.
+func show(text: view[]u8) {
+    print_str(text)
+    print_str(" => ")
+    match net.parse_ip(text) {
+        Some(ip) => {
+            bare := net.format_ip(ip)
+            print_str(bare.as_view())
+            print_str(" ")
+            full := net.format_addr(net.addr_scoped(ip, 65535u16, 4294967295u32))
+            print_str(full.as_view())
+        }
+        None => print_str("none")
+    }
+    println()
+}
+
+func main() -> i32 {
+    show("192.0.2.255")
+    show("::")
+    show("2001:0DB8:0:0:1:0:0:1")
+    show("::ffff:192.0.2.1")
+    show("256.0.0.1")
+    show("1::2::3")
+    show("[::1]")
+    plain := net.format_addr(net.loopback_v6(0u16))
+    print_str(plain.as_view())
+    println()
+    return 0i32
+}
