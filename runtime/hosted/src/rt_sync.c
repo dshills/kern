@@ -120,24 +120,24 @@ int32_t kern_park_ns(_Atomic(uint32_t) *w, uint32_t expect, uint64_t ns) {
 #error "kern: no park primitive for this platform (os_sync_wait_on_address on macOS 14.4+, futex on Linux)"
 #endif
 
-struct kern_mutex { _Atomic(uint32_t) state; _Atomic(uintptr_t) owner; int64_t size; char data[]; };
-_Static_assert(offsetof(kern_mutex, state) == 0 && offsetof(kern_mutex, owner) == 8 && offsetof(kern_mutex, size) == 16 && offsetof(kern_mutex, data) == 24 && sizeof(uintptr_t) == 8 && sizeof(pthread_t) == 8, "the state and the owner share the first 16 bytes (specs/perf-gaps/SPEC.md R6) and match inline Mutex fast paths");
+struct kern_mutex { _Atomic(uint32_t) state; _Atomic(uintptr_t) owner; uint64_t identity; char data[]; };
+_Static_assert(offsetof(kern_mutex, state) == 0 && offsetof(kern_mutex, owner) == 8 && offsetof(kern_mutex, identity) == 16 && offsetof(kern_mutex, data) == 24 && sizeof(uintptr_t) == 8 && sizeof(pthread_t) == 8, "the state and the owner share the first 16 bytes (specs/perf-gaps/SPEC.md R6) and match inline Mutex fast paths");
 static inline uintptr_t kern_self(void) { return (uintptr_t)pthread_self(); }
-void *kern_mutex_new(int64_t size, const void *src, const kern_loc *at) {
-    kern_mutex *mx = kern_alloc(sizeof *mx + (size_t)size, at);
+static void kern_mutex_init(kern_mutex *mx, int64_t size, const void *src) {
     atomic_init(&mx->state, 0);
     atomic_init(&mx->owner, 0);
-    mx->size = size;
+    mx->identity = 0;
     kern_copy(mx->data, src, (size_t)size);
+}
+void *kern_mutex_new(int64_t size, const void *src, const kern_loc *at) {
+    kern_mutex *mx = kern_alloc(sizeof *mx + (size_t)size, at);
+    kern_mutex_init(mx, size, src);
     return mx;
 }
 void kern_mutex_try_new(int64_t size, void *src, void (*glue)(void *), char *out, int64_t off, const kern_loc *at) {
     kern_mutex *mx = kern_try_alloc(sizeof *mx + (size_t)size, at);
     if (mx == NULL) { kern_try_failed(glue, src, out); return; }
-    atomic_init(&mx->state, 0);
-    atomic_init(&mx->owner, 0);
-    mx->size = size;
-    kern_copy(mx->data, src, (size_t)size);
+    kern_mutex_init(mx, size, src);
     out[0] = 0;
     memcpy(out + off, &mx, sizeof mx);
 }
@@ -207,7 +207,27 @@ void kern_mutex_drop(kern_mutex *mx, kern_glue g) { if (mx == NULL) return; if (
 // notify is a spurious wakeup, which the spec permits, and a multiple
 // of 2^32 notifies between the read and the park is the accepted
 // limitation of every 32-bit sequence (specs/perf-gaps/SPEC.md §2).
-struct kern_condvar { _Atomic(uint32_t) seq; _Atomic(uintptr_t) mutex; };
+struct kern_condvar { _Atomic(uint32_t) seq; _Atomic(uint64_t) mutex; };
+
+// A condition variable can outlive its mutex. Give the mutex an identity
+// on its first wait so allocator reuse cannot make a different lock match.
+// The caller holds mx. Only first waits on different locks can race to
+// bind cv, and only those first waits need a global identity allocation.
+static _Atomic uint64_t kern_next_mutex_id = 1;
+static int kern_condvar_bind(kern_condvar *cv, kern_mutex *mx) {
+    if (!mx->identity) {
+        uint64_t id = atomic_load_explicit(&kern_next_mutex_id, memory_order_relaxed);
+        do {
+            if (!id) return 0;
+        } while (!atomic_compare_exchange_weak_explicit(&kern_next_mutex_id, &id, id + 1,
+                                                        memory_order_relaxed, memory_order_relaxed));
+        mx->identity = id;
+    }
+    uint64_t bound = atomic_load_explicit(&cv->mutex, memory_order_relaxed);
+    if (!bound && atomic_compare_exchange_strong_explicit(&cv->mutex, &bound, mx->identity,
+                                                         memory_order_relaxed, memory_order_relaxed)) return 1;
+    return bound == mx->identity;
+}
 void *kern_condvar_new(const kern_loc *at) {
     kern_condvar *cv = kern_alloc(sizeof *cv, at);
     atomic_init(&cv->seq, 0);
@@ -228,8 +248,7 @@ void kern_condvar_try_new(char *out, int64_t off, const kern_loc *at) {
 static kern_mutex *kern_condvar_enter(kern_condvar *cv, void *data, uintptr_t self, const kern_loc *at) {
     kern_mutex *mx = (kern_mutex *)((char *)data - offsetof(kern_mutex, data));
     if (atomic_load_explicit(&mx->owner, memory_order_relaxed) != self) kern_trap_loc(11, at); // the lock is not held by this thread
-    uintptr_t bound = atomic_load_explicit(&cv->mutex, memory_order_relaxed), want = 0;
-    if (bound != (uintptr_t)mx && !atomic_compare_exchange_strong(&cv->mutex, &want, (uintptr_t)mx) && want != (uintptr_t)mx) kern_trap_loc(11, at); // a second Mutex on one Condvar
+    if (!kern_condvar_bind(cv, mx)) kern_trap_loc(11, at); // a second Mutex on one Condvar
     return mx;
 }
 void kern_condvar_wait(kern_condvar *cv, void *data, const kern_loc *at) {

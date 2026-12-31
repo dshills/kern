@@ -75,6 +75,18 @@ int main(void) {
     assert(kern_mutex_try_lock(mx));
     assert(*(uint64_t *)kern_mutex_data(mx) == 80042);
     kern_mutex_unlock(mx);
+    // Reinitialize exactly the same storage to model allocator reuse.
+    // A fresh mutex at that address must not match the old binding.
+    kern_condvar *cv = kern_condvar_new(NULL);
+    kern_mutex_lock(mx, NULL);
+    assert(kern_condvar_bind(cv, mx));
+    assert(kern_condvar_bind(cv, mx));
+    kern_mutex_unlock(mx);
+    kern_mutex_init(mx, sizeof initial, &initial);
+    kern_mutex_lock(mx, NULL);
+    assert(!kern_condvar_bind(cv, mx));
+    kern_mutex_unlock(mx);
+    kern_condvar_drop(cv);
     kern_mutex_drop(mx, NULL);
     return 0;
 }

@@ -41,6 +41,15 @@ wait operations must trap before parking in that case. Additional cases
 check that the interpreter rejects a new mutex after the old one is
 dropped and that the last shared owner destroys a nested value exactly once. Spawn, join and interleaving are still outside this coverage.
 
+The [native runtime](../../runtime/hosted/src/rt_sync.c) used a mutex address
+to identify the lock bound to a condition variable. On both hosts, dropping
+the lock and allocating another at the same address let a second timed wait
+return normally. The runtime now assigns an identity on the first wait
+under the lock. The [regression test](../../runtime/hosted/mutex_test.go)
+reinitializes the same storage to exercise reuse independently of the
+allocator. In debug and release, the Go and Kern interpreters and both
+native builds now report the same explicit trap at the second wait.
+
 The stream tests check binary stdin and stdout, separate stderr, and
 descriptor ownership. They cross-read gzip streams between interpreted
 [`kzip`](../../examples/kzip/kzip.kern) and Go's `compress/gzip` in both
