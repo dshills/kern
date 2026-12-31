@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" href="data:," /><title>Freefall · Des Moines, Iowa</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #1e2c35;
+      color: white;
+      font:
+        13px system-ui,
+        sans-serif;
+      --accent: #ffd598;
+      --pad: clamp(20px, 3.4vw, 65px);
+      overflow: hidden;
+    }
+    canvas,
+    main {
+      width: 100vw;
+      height: 100dvh;
+      display: block;
+      touch-action: none;
+    }
+    canvas {
+      cursor: grab;
+    }
+    canvas:active {
+      cursor: grabbing;
+    }
+    header,
+    footer {
+      position: fixed;
+      left: 0;
+      right: 0;
+      pointer-events: none;
+      padding: calc(var(--pad) * 0.75) var(--pad);
+      text-shadow: 0 1px 7px #0d1a25a4;
+      transition: opacity 0.3s;
+    }
+    header {
+      top: 0;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      background: linear-gradient(#0d1d2b75, transparent);
+      padding-bottom: 65px;
+    }
+    header > svg {
+      color: var(--accent);
+      width: 42px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 650;
+      letter-spacing: 0.22em;
+    }
+    small,
+    #status,
+    #height,
+    .readout {
+      font:
+        500 10px Menlo,
+        monospace;
+      letter-spacing: 0.16em;
+    }
+    small {
+      display: block;
+      margin-top: 5px;
+      opacity: 0.87;
+    }
+    #kern {
+      position: fixed;
+      top: calc(var(--pad) * 0.75);
+      right: var(--pad);
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 10px 15px 10px 12px;
+      border-radius: 10px;
+      background: #0b1524dd;
+      box-shadow: inset 0 0 0 1px #ffffff26, 0 2px 10px #0002;
+      text-decoration: none;
+      font: 600 15px/1.25 system-ui, sans-serif;
+      transition: background 0.2s;
+    }
+    #kern img { width: 32px; height: 32px }
+    #kern span { display: block; color: #cbd5e5; font: 12px/1.4 Menlo, monospace }
+    #kern:hover, #kern:focus-visible { background: #101d32 }
+    #kern:hover span, #kern:focus-visible span { text-decoration: underline }
+    body.clean #kern { display: none }
+    @media (max-width: 650px) {
+      #kern { gap: 7px; padding: 7px 9px; font-size: 12px }
+      #kern span { font-size: 10px }
+      #kern img { width: 25px; height: 25px }
+      header #status { position: absolute; top: calc(var(--pad) * 0.75 + 48px); left: var(--pad) }
+    }
+    @media (max-width: 365px) {
+      header > svg { display: none }
+      header h1 { font-size: 12px }
+    }
+    #status {
+      margin-left: 4px;
+      padding: 7px 11px;
+      border: 1px solid #ffffff52;
+      border-radius: 20px;
+      background: #1424383b;
+    }
+    #status:before {
+      content: '';
+      width: 6px;
+      height: 6px;
+      background: var(--accent);
+      display: inline-block;
+      margin-right: 8px;
+      border-radius: 50%;
+      vertical-align: 1px;
+    }
+    footer {
+      bottom: 0;
+      background: linear-gradient(transparent, #071622b8);
+      padding-top: 75px;
+      opacity: 0;
+    }
+    .ready footer {
+      opacity: 1;
+    }
+    .controls, #chapter, #height {
+      transition: opacity .3s;
+    }
+    body.idle header,
+    body.idle #chapter,
+    body.idle #height,
+    body.idle .controls,
+    body.clean footer,
+    body.clean header {
+      opacity: 0;
+    }
+    .row {
+      display: flex;
+      gap: 18px;
+      align-items: center;
+    }
+    #chapter {
+      font:
+        400 clamp(24px, 2.2vw, 42px) Georgia,
+        serif;
+      letter-spacing: -0.02em;
+    }
+    #height {
+      border-left: 1px solid #ffffff85;
+      padding-left: 18px;
+      color: var(--accent);
+    }
+    button,
+    input,
+    a {
+      pointer-events: auto;
+      cursor: pointer;
+      color: inherit;
+    }
+    button {
+      display: grid;
+      place-items: center;
+      background: none;
+      padding: 0;
+      border: 0;
+      width: 30px;
+      height: 36px;
+    }
+    [hidden], body.clean #launch, body:not(.ready) #launch { display:none }
+    #launch {
+      position: fixed;
+      left: var(--pad);
+      bottom: max(155px, 22vh);
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      width: auto;
+      height: 46px;
+      padding: 0 22px;
+      border-radius: 26px;
+      background: var(--accent);
+      color: #142033;
+      font: 600 14px system-ui, sans-serif;
+      box-shadow: 0 2px 18px #06142047;
+    }
+    #launch:hover { background:white }
+    #launch[hidden], #sound[aria-pressed=true] .off, #sound[aria-pressed=false] .on { display:none }
+    button:hover {
+      color: var(--accent);
+    }
+    svg {
+      width: 21px;
+      display: block;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.6;
+    }
+    #play svg {
+      fill: currentColor;
+      stroke: none;
+    }
+    .paused .pause,
+    #play:not(.paused) .start {
+      display: none;
+    }
+    input {
+      flex: 1;
+      appearance: none;
+      min-width: 0;
+      height: 24px;
+      margin: 0;
+      background: linear-gradient(to right, var(--accent) var(--done), #ffffff60 var(--done)) no-repeat
+        center/100% 3px;
+    }
+    input::-webkit-slider-thumb {
+      appearance: none;
+      width: 11px;
+      height: 11px;
+      background: #fff;
+      border-radius: 50%;
+      box-shadow: 0 1px 4px #0003;
+    }
+    .readout {
+      letter-spacing: 0.06em;
+      font-size: 12px;
+    }
+    #time {
+      color: var(--accent);
+    }
+    .credit {
+      margin-left: auto;
+      opacity: 0.84;
+      font-size: 10px;
+    }
+    .controls {
+      margin-top: 13px;
+    }
+    #loading {
+      position: absolute;
+      top: 50%;
+      width: 100%;
+      text-align: center;
+      letter-spacing: 0.18em;
+    }
+    .ready #loading {
+      display: none;
+    }
+    body.clean #hide {
+      opacity: 0;
+    }
+    body.idle .controls *,
+    body.clean footer,
+    body.clean header,
+    body.clean footer * {
+      pointer-events: none;
+    }
+    body.idle footer {
+      background: transparent;
+    }
+    body.idle .credit {
+      position: absolute;
+      right: var(--pad);
+      bottom: 12px;
+      text-align: right;
+    }
+    @media (max-width: 1000px) {
+      .credit {
+        position: absolute;
+        bottom: 2px;
+        right: 20px;
+        left: 20px;
+        font-size: 8px;
+      }
+      #height,
+      #full {
+        display: none;
+      }
+      header,
+      .row {
+        gap: 10px;
+      }
+      h1 {
+        font-size: 14px;
+      }
+      small {
+        font-size: 9px;
+      }
+      header > svg {
+        width: 30px;
+      }
+      #status {
+        font-size: 9px;
+      }
+      #chapter {
+        font-size: 23px;
+      }
+    }
+  </style>
+  <main id="stage"></main>
+  <div id="loading">PREPARING FLIGHT</div>
+  <header>
+    <svg viewBox="0 0 48 40" stroke-width="2">
+      <path d="M2 33H46M8 29V18H14V29M19 29V9L24 3L29 9V29M24 11V29M35 29V14H40V29M7 38H41" />
+    </svg>
+    <div>
+      <h1>DES MOINES</h1>
+      <small>IOWA &nbsp; / &nbsp; FREEFALL</small>
+    </div>
+    <div id="status">LOADING</div>
+  </header>
+  <a id="kern" href="https://kernlang.org/" target="_blank" rel="noopener">
+    <img alt="" src="KERN_MARK" />
+    <div>Made with Kern<span>kernlang.org</span></div>
+  </a>
+  <button hidden id="launch">▶ &nbsp; Play with score</button>
+  <audio id="score" loop preload="auto"></audio>
+  <footer>
+    <div class="row">
+      <span id="chapter"></span><span id="height" title="Height above river"></span>
+      <span class="credit"
+        ><a href="https://commons.wikimedia.org/wiki/File:Morning_Skyline_-_Des_Moines,_Iowa_-_Winter_on_the_Des_Moines_River_(24805016620)_(cropped).jpg" target="_blank" rel="noopener">Façades adapted from Tony Webster</a>
+        <a href="https://creativecommons.org/licenses/by/2.0/" target="_blank" rel="noopener">CC BY 2.0</a> · USDA NAIP · USGS 3DEP ·
+        <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener"
+          >© OpenStreetMap contributors</a
+        >
+        · <a href="https://openfreemap.org/" target="_blank" rel="noopener">OpenFreeMap</a> ·
+        <a href="https://openmaptiles.org/" target="_blank" rel="noopener">© OpenMapTiles</a></span
+      >
+    </div>
+    <div class="row controls">
+      <button id="play" aria-label="Pause" title="Play or pause (space)">
+        <svg viewBox="0 0 24 24">
+          <path class="pause" d="M5 3H10V21H5ZM14 3H19V21H14Z" />
+          <path class="start" d="M5 2L22 12L5 22Z" />
+        </svg>
+      </button>
+      <span class="readout" id="time"></span
+      ><input aria-label="Flight time" type="range" min="0" max="136" step=".01" id="seek" /><span
+        class="readout"
+        id="end">2:16</span
+      >
+      <button hidden id="sound" aria-label="Score" aria-pressed="true" title="Toggle score (M)">
+        <svg viewBox="0 0 24 24">
+          <path d="M2 9H6L12 4V20L6 15H2Z"/>
+          <path class="on" d="M15 8Q19 12 15 16 M18 5Q25 12 18 19"/>
+          <path class="off" d="M16 9L22 15 M16 15L22 9"/>
+        </svg>
+      </button>
+      <button id="hide" aria-label="Hide controls" title="Toggle controls (H)">
+        <svg viewBox="0 0 24 24">
+          <path d="M1 12Q12 -5 23 12Q12 29 1 12Z" />
+          <circle cx="12" cy="12" r="3" />
+        </svg>
+      </button>
+      <button id="full" aria-label="Fullscreen" title="Fullscreen">
+        <svg viewBox="0 0 24 24"><path d="M3 9V3H9 M15 3H21V9 M21 15V21H15 M9 21H3V15" /></svg>
+      </button>
+    </div>
+  </footer>
+  <script>
+    if (new URLSearchParams(location.search).has('clean')) document.body.classList.add('clean'); /*APP*/
+  </script>
+</html>

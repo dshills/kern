@@ -18,6 +18,11 @@ port, predict the result of a burn and trace an unpowered relative orbit.
 Run `npm --prefix examples/web-graphics run dev:orbital` after installing
 the dependencies below.
 
+**[Des Moines](des-moines/README.md)** opens with *Freefall*, a 60-second flight
+with an original score. Dive down Grand Avenue, climb past 801 Grand
+and skim the river under four bridges. Two longer tours are also available. Run `npm --prefix examples/web-graphics run
+dev:des-moines` after installing the dependencies below.
+
 ## Run the examples
 
 Use a recent Node with npm, Go, Clang with a WebAssembly backend and

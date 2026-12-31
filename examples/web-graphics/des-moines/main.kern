@@ -1,0 +1,2538 @@
+module desmoines
+import "std/scene"
+
+// Sine of a fractional turn. Fold to a quarter wave before approximation.
+func wave(t: f32) -> f32 {
+    p := t - f32(u32(t))
+    if p > 0.75f32 { p = p - 1.0f32 }
+    if p > 0.25f32 { p = 0.5f32 - p }
+    x := p * 6.283185307f32
+    q := x * x
+    return x * (1.0f32 - q * (0.16666667f32 - q * (0.008333333f32 - q * (0.000198413f32 - q * 0.00000275573f32))))
+}
+
+// Bin details by material. Only the matrices for a populated bin cross
+// the Wasm boundary, and only on the first frame.
+struct Batch {
+    slots: [16][1800]scene.Matrix
+    count: [16]usize
+    id: u32
+}
+impl Batch {
+    func part(edit self, m: u32, p: scene.Vec3, q: scene.Quaternion, size: scene.Vec3) {
+        k := usize(m - 10u32)
+        j := self.count[k]
+        self.slots[k][j] = scene.matrix(scene.trs(p, q, size))
+        self.count[k] = j + 1usize
+    }
+    func box(edit self, m: u32, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) {
+        self.part(m, scene.xyz(x, y, z), scene.identity_rotation(), scene.xyz(w, h, d))
+    }
+    func send(edit self, s: edit[scene.Writer], parent: u32) -> Result[(), scene.Error] {
+        for k in 0usize..16usize {
+            n := self.count[k]
+            if n > 0usize {
+                self.id = self.id + 1u32
+                s.instances(scene.node(self.id), scene.node(parent), scene.geometry(1u32), scene.material(u32(k) + 10u32), self.slots[k][:n])?
+                self.count[k] = 0usize
+            }
+        }
+        return Ok(())
+    }
+}
+
+const stone: u32 = 10u32
+const bronze: u32 = 11u32
+const glass: u32 = 12u32
+const gold: u32 = 13u32
+const verdigris: u32 = 14u32
+const cream: u32 = 15u32
+const soffit: u32 = 16u32
+const zinc: u32 = 17u32
+const chalk: u32 = 18u32
+const black: u32 = 19u32
+const lane: u32 = 20u32
+const leaf: u32 = 21u32
+
+func yaw(t: f32) -> scene.Quaternion {
+    return scene.quat(0.0f32, wave(1.0f32 + t * 0.5f32), 0.0f32, wave(1.25f32 + t * 0.5f32))
+}
+
+func site(s: edit[scene.Writer], id: u32, x: f32, y: f32, z: f32, turn: f32) -> Result[(), scene.Error] {
+    s.group(scene.node(id), scene.root())?
+    return s.transform(scene.node(id), scene.trs(scene.xyz(x, y, z), yaw(turn), scene.uniform(1.0f32)))
+}
+
+// Revolve a surveyed or architectural section. Each span has its own
+// normals so the lip of a cornice stays sharp beside a curved surface.
+func profile(s: edit[scene.Writer], id: u32, sides: usize, section: view[][2]f32) -> Result[(), scene.Error] {
+    var vs: [4608]scene.Vertex = zero()
+    var ix: [6912]u32 = zero()
+    var n: usize = 0usize
+    for j in 1usize..len(section) {
+        low := section[j - 1usize]
+        high := section[j]
+        dy := high[0] - low[0]
+        dr := low[1] - high[1]
+        mag := sqrt(dy * dy + dr * dr)
+        for i in 0usize..sides {
+            for k in 0usize..2usize {
+                t := (f32(i + k) + 0.5f32) / f32(sides)
+                a := wave(t + 0.25f32)
+                c := wave(t)
+                mid := (f32(i) + 1.0f32) / f32(sides)
+                if sides > 12usize { mid = t }
+                normal := scene.xyz(wave(mid + 0.25f32) * dy / mag, dr / mag, wave(mid) * dy / mag)
+                vs[4usize * n + k] = scene.vertex(scene.xyz(low[1] * a, low[0], low[1] * c), normal)
+                vs[4usize * n + k + 2usize] = scene.vertex(scene.xyz(high[1] * a, high[0], high[1] * c), normal)
+            }
+            pos := 6usize * n
+            for offset in [0u32, 2u32, 1u32, 1u32, 2u32, 3u32] {
+                ix[pos] = u32(n) * 4u32 + offset
+                pos = pos + 1usize
+            }
+            n = n + 1usize
+        }
+    }
+    return s.indexed(scene.geometry(id), vs[:n * 4usize], ix[:n * 6usize])
+}
+
+func turned(s: edit[scene.Writer], parent: u32, id: u32, shape: u32, m: u32, x: f32, y: f32, z: f32, r: f32, h: f32) -> Result[(), scene.Error] {
+    s.mesh(scene.node(id), scene.node(parent), scene.geometry(shape), scene.material(m))?
+    return s.transform(scene.node(id), scene.trs(scene.xyz(x, y, z), scene.identity_rotation(), scene.xyz(r, h, r)))
+}
+
+// Eight lobes alternate with recessed valleys in the roof survey.
+// Split vertices at every hip so the copper folds catch the sun.
+func crown(s: edit[scene.Writer], id: u32, rows: view[][3]f32) -> Result[(), scene.Error] {
+    var vs: [512]scene.Vertex = zero()
+    var ix: [768]u32 = zero()
+    var n: usize = 0usize
+    for j in 1usize..len(rows) {
+        for i in 0usize..16usize {
+            var pts: [4]scene.Vec3 = zero()
+            for k in 0usize..4usize {
+                p := i + k / 2usize
+                t := f32(p) / 16.0f32
+                row := rows[j - 1usize + k % 2usize]
+                r := row[1usize + p % 2usize]
+                pts[k] = scene.xyz(r * wave(t + 0.25f32), row[0usize], r * wave(t))
+            }
+            dx := pts[1usize].x - pts[0usize].x
+            dy := pts[1usize].y - pts[0usize].y
+            dz := pts[1usize].z - pts[0usize].z
+            u := pts[2usize].x - pts[0usize].x
+            v := pts[2usize].z - pts[0usize].z
+            a := dy * v
+            b := dz * u - dx * v
+            c := -dy * u
+            mag := sqrt(a * a + b * b + c * c)
+            for k in 0usize..4usize {
+                vs[4usize * n + k] = scene.vertex(pts[k], scene.xyz(a / mag, b / mag, c / mag))
+            }
+            pos := n * 6usize
+            for offset in [0u32, 1u32, 2u32, 1u32, 3u32, 2u32] {
+                ix[pos] = u32(4usize * n) + offset
+                pos = pos + 1usize
+            }
+            n = n + 1usize
+        }
+    }
+    return s.indexed(scene.geometry(id), vs[:4usize * n], ix[:n * 6usize])
+}
+
+// 801 Grand. Upper setbacks follow the east elevation. The same bays
+// continue around the shaft where the skyline photograph is occluded.
+func grand(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    site(s, 30u32, -715.0f32, 12.0f32, -4.0f32, 0.0415f32)?
+    b.box(glass, 0.0f32, 80.0f32, 0.0f32, 35.5f32, 160.0f32, 35.5f32)
+    for j in 0usize..4usize {
+        t := f32(j) * 0.25f32
+        a := wave(t + 0.25f32)
+        c := wave(t)
+        // Faces perpendicular to the street, alternating with chamfers.
+        for i in 0usize..3usize {
+            w := [43.8f32, 27.25f32, 13.6f32][i]
+            d := [15.4f32, 21.25f32, 25.12f32][i]
+            h := [110.0f32, 151.2f32, 159.4f32][i]
+            b.part(glass, scene.xyz(c * (d - 3.9f32), h * 0.5f32, a * (d - 3.9f32)), yaw(t), scene.xyz(w, h, 7.8f32))
+            b.part(cream, scene.xyz(c * (d - 3.9f32), h, a * (d - 3.9f32)), yaw(t), scene.xyz(w + 0.18f32, 0.51f32, 8.1f32))
+            for side in [-1.0f32, 1.0f32] {
+                u := side * (w * 0.5f32 - 0.14f32)
+                b.part(stone, scene.xyz(a * u + c * d, h * 0.5f32, a * d - c * u), yaw(t), scene.xyz(0.33f32, h, 0.26f32))
+            }
+        }
+        m := wave(t + 0.125f32)
+        n := wave(t + 0.375f32)
+        b.part(glass, scene.xyz(m * 21.0f32, 79.0f32, n * 21.0f32), yaw(t + 0.125f32), scene.xyz(10.6f32, 158.0f32, 8.1f32))
+        b.part(cream, scene.xyz(m * 21.0f32, 158.0f32, n * 21.0f32), yaw(t + 0.125f32), scene.xyz(10.9f32, 0.65f32, 8.25f32))
+    }
+    lantern := [[157.7f32, 22.8f32, 17.5f32], [165.1f32, 22.8f32, 17.5f32], [166.0f32, 23.3f32, 17.9f32], [167.5f32, 23.3f32, 17.9f32], [167.8f32, 18.2f32, 14.0f32], [175.5f32, 18.2f32, 14.0f32], [176.4f32, 19.0f32, 14.5f32]]
+    crown(s, 40u32, lantern)?
+    roof := [[176.25f32, 19.4f32, 14.85f32], [176.68f32, 19.4f32, 14.85f32], [190.85f32, 0.47f32, 0.39f32], [191.5f32, 0.08f32, 0.06f32]]
+    crown(s, 41u32, roof)?
+    turned(s, 30u32, 42u32, 40u32, glass, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32)?
+    turned(s, 30u32, 43u32, 41u32, verdigris, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32)?
+    // Metal battens follow the ridge lines, with narrow cap flashings.
+    for k in 0usize..8usize {
+        t := f32(k) * 0.125f32
+        b.part(zinc, scene.xyz(9.65f32 * wave(t), 183.98f32, 9.65f32 * wave(t + 0.25f32)), scene.quat(0.321f32 * wave(t * 0.5f32 + 0.25f32), 0.947f32 * wave(t * 0.5f32), -0.321f32 * wave(t * 0.5f32), 0.947f32 * wave(t * 0.5f32 + 0.25f32)), scene.xyz(0.099f32, 0.12f32, 23.78f32))
+    }
+    b.box(zinc, 0.0f32, 191.74f32, 0.0f32, 0.22f32, 2.4f32, 0.22f32)
+    b.send(s, 30u32)?
+    return grandElevation(s, b)
+}
+
+// Granite piers and spandrels leave actual openings. The back of the
+// glass sits on the earlier massing model, 29 cm behind the outer face.
+// Rows above the podium follow the 30-pixel pitch of the skyline photo.
+func officeStack(b: edit[Batch], turn: f32, center: f32, plane: f32, bays: usize, floors: usize) {
+    pitch := 3.91f32
+    top := 15.9f32 + f32(floors - 1usize) * pitch + 2.49f32
+    width := 3.4f32 * f32(bays)
+    for i in 0usize..bays + 1usize {
+        u := center - width * 0.5f32 + 3.4f32 * f32(i)
+        pier := 0.98f32
+        if i == 0usize { u = u + 0.245f32; pier = 0.49f32 }
+        if i == bays { u = u - 0.245f32; pier = 0.49f32 }
+        facade(b, stone, 0.0f32, 0.0f32, turn, u, (top + 13.94f32) * 0.5f32, plane + 0.153f32, pier, top - 13.94f32, 0.39f32)
+    }
+    for j in 0usize..floors {
+        y := 15.9f32 + pitch * f32(j)
+        for i in 0usize..bays {
+            u := center - width * 0.5f32 + 3.4f32 * (f32(i) + 0.5f32)
+            facade(b, glass, 0.0f32, 0.0f32, turn, u, y, plane + 0.039f32, 2.44f32, 2.13f32, 0.055f32)
+            facade(b, stone, 0.0f32, 0.0f32, turn, u, y + 1.955f32, plane + 0.146f32, 2.426f32, 1.84f32, 0.386f32)
+            facade(b, bronze, 0.0f32, 0.0f32, turn, u, y - 1.018f32, plane + 0.218f32, 2.43f32, 0.068f32, 0.343f32)
+            facade(b, black, 0.0f32, 0.0f32, turn, u, y, plane + 0.093f32, 0.059f32, 2.105f32, 0.089f32)
+        }
+    }
+    facade(b, stone, 0.0f32, 0.0f32, turn, center, 14.43f32, plane + 0.132f32, width, 0.93f32, 0.394f32)
+    facade(b, cream, 0.0f32, 0.0f32, turn, center, top + 0.06f32, plane + 0.163f32, width + 0.1f32, 0.21f32, 0.55f32)
+    facade(b, soffit, 0.0f32, 0.0f32, turn, center, 13.88f32, plane + 0.158f32, width, 0.19f32, 0.5f32)
+}
+
+func grandElevation(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    s.group(scene.node(38u32), scene.node(30u32))?
+    for side in 0usize..4usize {
+        t := f32(side) * 0.25f32
+        officeStack(b, t, 0.0f32, 25.12f32, 4usize, 37usize)
+        for dir in [-1.0f32, 1.0f32] {
+            officeStack(b, t, dir * 10.2f32, 21.25f32, 2usize, 35usize)
+            // Stone returns along the shoulders of the central stack.
+            facade(b, stone, 0.0f32, 0.0f32, t, dir * 6.82f32, 82.74f32, 23.49f32, 0.18f32, 137.56f32, 3.98f32)
+            facade(b, soffit, 0.0f32, 0.0f32, t, dir * 6.93f32, 82.74f32, 21.76f32, 0.11f32, 137.56f32, 0.36f32)
+        }
+        // Chamfered corner glazing, capped by a narrow parapet.
+        corner := t + 0.125f32
+        for i in 0usize..7usize {
+            u := (f32(i) - 3.0f32) * 1.71f32
+            facade(b, bronze, 0.0f32, 0.0f32, corner, u, 86.0f32, 25.114f32, 0.105f32, 144.0f32, 0.19f32)
+        }
+        for i in 0usize..37usize {
+            y := 15.9f32 + 3.91f32 * f32(i)
+            facade(b, black, 0.0f32, 0.0f32, corner, 0.0f32, y + 1.07f32, 25.079f32, 10.55f32, 0.078f32, 0.086f32)
+        }
+        // Full-height glazing and aligned transoms at the podium.
+        for i in 0usize..9usize {
+            facade(b, stone, 0.0f32, 0.0f32, t, (f32(i) - 4.0f32) * 1.68f32, 7.0f32, 25.21f32, 0.21f32, 14.0f32, 0.324f32)
+        }
+        for y in [4.58f32, 9.18f32, 13.78f32] { facade(b, stone, 0.0f32, 0.0f32, t, 0.0f32, y, 25.25f32, 13.81f32, 0.39f32, 0.51f32) }
+        b.send(s, 38u32)?
+    }
+    return Ok(())
+}
+
+// The Capitol is laid out along two axes, with a recessed central range,
+// projecting entrances and four square towers. A local face points along
+// +Z at zero turns. The other elevations share the same bay details.
+func facade(b: edit[Batch], m: u32, x: f32, z: f32, t: f32, u: f32, y: f32, d: f32, w: f32, h: f32, depth: f32) {
+    a := wave(t)
+    c := wave(t + 0.25f32)
+    b.part(m, scene.xyz(x + c * u + a * d, y, z - a * u + c * d), yaw(t), scene.xyz(w, h, depth))
+}
+
+func arched(b: edit[Batch], x: f32, z: f32, t: f32, u: f32, y: f32, d: f32, w: f32, h: f32) {
+    r := w * 0.5f32
+    facade(b, glass, x, z, t, u, y + h * 0.5f32, d, w, h, 0.18f32)
+    for side in [-1.0f32, 1.0f32] {
+        facade(b, chalk, x, z, t, u + side * (r + 0.089f32), y + h * 0.5f32, d + 0.067f32, 0.18f32, h, 0.32f32)
+    }
+    for i in 0usize..9usize {
+        a := (f32(i) + 0.5f32) / 9.0f32
+        rise := r * sqrt(1.0f32 - (2.0f32 * a - 1.0f32) * (2.0f32 * a - 1.0f32))
+        facade(b, glass, x, z, t, u + (a - 0.5f32) * w, y + h + rise * 0.5f32, d - 0.021f32, w / 8.85f32, rise, 0.18f32)
+        facade(b, chalk, x, z, t, u + (a - 0.5f32) * (w + 0.29f32), y + h + rise, d + 0.09f32, (w + 0.3f32) / 8.85f32, 0.34f32, 0.29f32)
+    }
+    facade(b, chalk, x, z, t, u, y + (h + r) * 0.5f32, d + 0.13f32, 0.106f32, h + r, 0.15f32)
+    facade(b, chalk, x, z, t, u, y + h, d + 0.14f32, w, 0.137f32, 0.14f32)
+    facade(b, cream, x, z, t, u, y - 0.14f32, d + 0.08f32, w + 0.64f32, 0.31f32, 0.62f32)
+}
+
+// Raking cornice and recessed tympanum on the porticoes and towers.
+func gable(b: edit[Batch], x: f32, z: f32, t: f32, d: f32, y: f32, half: f32) {
+    for k in 0usize..15usize {
+        h := (f32(k) + 0.5f32) / 15.0f32
+        facade(b, cream, x, z, t, 0.0f32, y + half * h * 0.318f32, d, 2.0f32 * half * (1.0f32 - h), half * 0.023f32, 0.59f32)
+    }
+    for side in [-1.0f32, 1.0f32] {
+        a := wave(t * 0.5f32)
+        c := wave(t * 0.5f32 + 0.25f32)
+        q := scene.quat(-a * side * 0.153f32, a * 0.98823f32, -c * side * 0.153f32, c * 0.98823f32)
+        u := side * half * 0.5f32
+        b.part(chalk, scene.xyz(x + wave(t + 0.25f32) * u + wave(t) * d, y + half * 0.16f32, z - wave(t) * u + wave(t + 0.25f32) * d), q, scene.xyz(half * 1.084f32, half * 0.044f32, 1.08f32))
+    }
+    facade(b, chalk, x, z, t, 0.0f32, y, d, half * 2.08f32, 0.36f32, 1.19f32)
+}
+
+func capitol(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    site(s, 31u32, 1354.0f32, 34.5f32, -406.0f32, 0.0407f32)?
+    b.box(cream, 0.0f32, 10.4f32, 0.0f32, 30.4f32, 26.0f32, 100.6f32)
+    b.box(cream, 0.0f32, 10.5f32, 0.0f32, 65.2f32, 26.0f32, 36.2f32)
+    for side in [-1.0f32, 1.0f32] {
+        t := 0.25f32
+        if side < 0.0f32 { t = 0.75f32 }
+        // East has an enclosed vestibule above the arcade. The west
+        // portico is open between its columns.
+        b.box(soffit, side * 34.0f32, 2.24f32, 0.0f32, 4.2f32, 9.6f32, 24.0f32)
+        if side > 0.0f32 { b.box(cream, 34.0f32, 15.5f32, 0.0f32, 5.4f32, 16.8f32, 24.9f32) }
+        for i in 0usize..6usize {
+            u := (f32(i) - 2.5f32) * 4.35f32
+            b.box(soffit, side * 36.37f32, 3.8f32, u, 1.47f32, 7.6f32, 1.77f32)
+            b.box(cream, side * 36.7f32, 15.4f32, u, 1.28f32, 15.2f32, 1.13f32)
+            for y in [7.77f32, 8.42f32, 21.97f32, 22.49f32] {
+                b.box(chalk, side * 36.72f32, y, u, 1.84f32, 0.44f32, 1.65f32)
+            }
+        }
+        for i in 0usize..5usize {
+            u := (f32(i) - 2.0f32) * 4.35f32
+            facade(b, black, 0.0f32, 0.0f32, t, u, 4.65f32, 36.18f32, 2.55f32, 5.2f32, 0.28f32)
+            if side > 0.0f32 {
+                arched(b, 0.0f32, 0.0f32, t, u, 15.06f32, 36.75f32, 2.43f32, 5.24f32)
+                arched(b, 0.0f32, 0.0f32, t, u, 9.06f32, 36.75f32, 2.4f32, 3.78f32)
+            }
+        }
+        b.box(cream, side * 35.0f32, 23.0f32, 0.0f32, 6.0f32, 1.44f32, 25.2f32)
+        for y in [7.31f32, 22.54f32, 23.69f32] { b.box(chalk, side * 35.0f32, y, 0.0f32, 6.04f32, 0.51f32, 25.72f32) }
+        gable(b, 0.0f32, 0.0f32, t, 37.4f32, 23.9f32, 12.55f32)
+        for j in 0usize..20usize {
+            b.box(soffit, side * (37.33f32 + f32(j) * 0.47f32), 1.62f32 - f32(j) * 0.23f32, 0.0f32, 0.53f32, 4.86f32, 17.4f32)
+        }
+        for wing in [-1.0f32, 1.0f32] {
+            // Tall paired storeys between the projecting pavilions.
+            for k in 0usize..5usize {
+                z := wing * (20.36f32 + 4.0f32 * f32(k))
+                arched(b, 0.0f32, z, t, 0.0f32, 11.74f32, 15.28f32, 2.59f32, 8.29f32)
+                b.box(glass, side * 15.28f32, 7.5f32, z, 0.28f32, 4.62f32, 2.31f32)
+                b.box(cream, side * 15.46f32, 7.5f32, z, 0.21f32, 4.64f32, 0.16f32)
+                b.box(stone, side * 15.46f32, 14.2f32, z + wing * 1.91f32, 0.72f32, 16.4f32, 0.78f32)
+                b.box(black, side * 15.27f32, 1.22f32, z, 0.19f32, 2.33f32, 1.48f32)
+            }
+            for i in 0usize..3usize {
+                z := wing * (13.42f32 + f32(i) * 1.8f32)
+                arched(b, 0.0f32, z, t, 0.0f32, 13.8f32, 32.69f32, 1.26f32, 6.83f32)
+            }
+        }
+        for y in [3.5f32, 10.8f32, 22.46f32, 23.4f32] {
+            b.box(soffit, side * 15.29f32, y, 0.0f32, 1.48f32, 0.46f32, 89.0f32)
+            b.box(chalk, side * 32.85f32, y, 0.0f32, 1.05f32, 0.52f32, 36.98f32)
+        }
+        // Two runs of pale stone treads and the bronze handrails.
+        for j in 0usize..20usize {
+            x := 37.33f32 + f32(j) * 0.47f32
+            y := 4.08f32 - f32(j) * 0.23f32
+            b.box(chalk, side * x, y, 0.0f32, 0.54f32, 0.075f32, 17.5f32)
+            if j % 4usize == 0usize {
+                for u in [-8.1f32, -2.96f32, 2.96f32, 8.1f32] {
+                    b.box(bronze, side * x, y + 0.49f32, u, 0.078f32, 1.03f32, 0.078f32)
+                }
+            }
+        }
+        for u in [-8.1f32, -2.96f32, 2.96f32, 8.1f32] {
+            beam(b, bronze, scene.xyz(side * 37.15f32, 5.15f32, u), scene.xyz(side * 46.1f32, 0.77f32, u), 0.089f32, 0.092f32)
+        }
+        b.box(chalk, side * 37.12f32, 4.027f32, 0.0f32, 1.92f32, 0.14f32, 18.45f32)
+        // The terrain falls away much faster on the east side. Continue
+        // past the first landing and sink the footings into the slope.
+        if side > 0.0f32 {
+            b.box(chalk, 47.64f32, -1.4f32, 0.0f32, 2.51f32, 2.21f32, 17.61f32)
+            for j in 0usize..8usize {
+                x := 49.09f32 + f32(j) * 0.412f32
+                y := -0.46f32 - f32(j) * 0.163f32
+                b.box(soffit, x, y - 0.95f32, 0.0f32, 0.452f32, 1.83f32, 17.42f32)
+                b.box(chalk, x, y, 0.0f32, 0.465f32, 0.08f32, 17.56f32)
+            }
+            for u in [-8.1f32, -2.96f32, 2.96f32, 8.1f32] {
+                beam(b, bronze, scene.xyz(46.1f32, 0.77f32, u), scene.xyz(48.85f32, 0.77f32, u), 0.089f32, 0.092f32)
+                beam(b, bronze, scene.xyz(48.85f32, 0.77f32, u), scene.xyz(51.79f32, -0.46f32, u), 0.089f32, 0.092f32)
+                for x in [46.1f32, 48.85f32] { b.box(bronze, x, 0.245f32, u, 0.083f32, 1.12f32, 0.083f32) }
+                b.box(bronze, 51.79f32, -1.01f32, u, 0.085f32, 1.16f32, 0.085f32)
+            }
+        }
+        for wing in [-1.0f32, 1.0f32] {
+            b.box(cream, side * 42.12f32, 0.68f32, wing * 8.82f32, 2.37f32, 3.08f32, 1.33f32)
+            b.box(chalk, side * 42.12f32, 2.34f32, wing * 8.82f32, 2.61f32, 0.34f32, 1.64f32)
+        }
+        // Stone returns and paired attic windows on the projecting block.
+        for wing in [-1.0f32, 1.0f32] {
+            for i in 0usize..3usize {
+                u := side * (19.73f32 + f32(i) * 4.88f32)
+                b.box(chalk, u, 14.46f32, wing * 18.33f32, 0.86f32, 16.56f32, 0.86f32)
+                b.box(cream, u, 21.86f32, wing * 18.44f32, 1.64f32, 0.94f32, 1.06f32)
+            }
+            for level in [4.0f32, 8.18f32, 11.06f32, 22.86f32, 23.45f32] {
+                b.box(soffit, side * 24.03f32, level, wing * 18.25f32, 18.9f32, 0.43f32, 1.16f32)
+            }
+            for step in 0usize..9usize {
+                b.box(cream, side * 35.18f32, 6.58f32 + f32(step) * 1.87f32, wing * 12.48f32, 4.06f32, 0.34f32, 0.52f32)
+            }
+            b.box(cream, side * 35.0f32, 14.89f32, wing * 12.67f32, 1.32f32, 15.21f32, 0.83f32)
+            b.box(soffit, side * 39.28f32, 1.66f32, wing * 8.88f32, 6.82f32, 2.82f32, 0.94f32)
+            b.box(chalk, side * 39.28f32, 3.14f32, wing * 8.88f32, 6.96f32, 0.27f32, 1.18f32)
+            // A line of dentils below the attic cornice.
+            for k in 0usize..33usize {
+                b.box(chalk, side * 15.91f32, 22.07f32, wing * (18.67f32 + f32(k) * 0.602f32), 0.48f32, 0.47f32, 0.29f32)
+            }
+        }
+        for k in 0usize..42usize {
+            b.box(chalk, side * 37.98f32, 23.27f32, f32(k) * 0.591f32 - 12.11f32, 0.42f32, 0.46f32, 0.32f32)
+        }
+        // The end walls project beyond the line of the corner towers.
+        b.box(cream, 0.0f32, 10.62f32, side * 51.55f32, 17.4f32, 25.7f32, 7.4f32)
+        end := 0.0f32
+        if side < 0.0f32 { end = 0.5f32 }
+        for k in 0usize..5usize {
+            u := (f32(k) - 2.0f32) * 3.34f32
+            arched(b, 0.0f32, 0.0f32, end, u, 12.0f32, 55.33f32, 2.12f32, 8.2f32)
+            facade(b, glass, 0.0f32, 0.0f32, end, u, 7.54f32, 55.34f32, 2.1f32, 4.31f32, 0.23f32)
+        }
+        for y in [4.0f32, 10.8f32, 22.7f32, 23.42f32] {
+            b.box(chalk, 0.0f32, y, side * 55.27f32, 18.56f32, 0.52f32, 1.3f32)
+        }
+        b.send(s, 31u32)?
+    }
+    return Ok(())
+}
+
+// Shortest rotation taking the local X axis to an eastbound strut.
+func beam(b: edit[Batch], m: u32, p: scene.Vec3, q: scene.Vec3, h: f32, w: f32) {
+    x := q.x - p.x
+    y := q.y - p.y
+    z := q.z - p.z
+    length := sqrt(x * x + y * y + z * z)
+    k := sqrt(2.0f32 * length * (length + x))
+    b.part(m, scene.xyz((p.x + q.x) * 0.5f32, (p.y + q.y) * 0.5f32, (p.z + q.z) * 0.5f32), scene.quat(0.0f32, -z / k, y / k, (length + x) / k), scene.xyz(length + 0.08f32, h, w))
+}
+
+func arch(x: f32) -> scene.Vec3 {
+    return scene.xyz(x, 9.0f32 + 30.0f32 * (1.0f32 - x * x / 4900.0f32), 0.0f32)
+}
+
+func riverwalk(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    site(s, 32u32, 117.0f32, 0.0f32, -493.0f32, 0.0195f32)?
+    for i in 0usize..40usize {
+        x := f32(i) * 3.5f32 - 70.0f32
+        r := x + 3.5f32
+        beam(b, chalk, arch(x), arch(r), 1.56f32, 1.65f32)
+        for side in [-1.0f32, 1.0f32] {
+            za := side * 12.0f32 * (1.0f32 - x * x / 4900.0f32)
+            zb := side * 12.0f32 * (1.0f32 - r * r / 4900.0f32)
+            beam(b, cream, scene.xyz(x, 8.0f32, za), scene.xyz(r, 8.0f32, zb), 1.65f32, 5.6f32)
+            beam(b, soffit, scene.xyz(x, 8.88f32, za), scene.xyz(r, 8.88f32, zb), 0.2f32, 4.6f32)
+            for edge in [-2.55f32, 2.55f32] {
+                for y in [7.46f32, 8.62f32, 9.33f32, 9.72f32] {
+                    beam(b, zinc, scene.xyz(x, y, za + edge * 1.093f32), scene.xyz(r, y, zb + edge * 1.093f32), 0.085f32, 0.092f32)
+                }
+                for j in 0usize..5usize {
+                    u := f32(j) * 0.2f32
+                    b.box(zinc, x + 3.5f32 * u, 9.52f32, za + (zb - za) * u + edge, 0.05f32, 1.03f32, 0.053f32)
+                }
+                beam(b, chalk, scene.xyz(x, 10.1f32, za + edge), scene.xyz(r, 10.1f32, zb + edge), 0.15f32, 0.17f32)
+                b.box(zinc, x, 9.5f32, za + edge, 0.11f32, 1.4f32, 0.11f32)
+            }
+            if i % 2usize == 0usize && i > 2usize && i < 38usize {
+                b.box(zinc, x, 8.98f32, za, 0.41f32, 0.73f32, 0.61f32)
+                b.box(soffit, x, 7.2f32, za, 0.37f32, 0.61f32, 5.58f32)
+                beam(b, cream, arch(x - 8.0f32), scene.xyz(x, 8.8f32, za), 0.13f32, 0.13f32)
+                beam(b, cream, scene.xyz(x, 8.8f32, za), arch(x + 8.0f32), 0.13f32, 0.13f32)
+            }
+        }
+    }
+    b.box(cream, 0.0f32, 8.0f32, 0.0f32, 9.0f32, 1.7f32, 24.0f32)
+    for side in [-1.0f32, 1.0f32] { b.box(soffit, side * 70.0f32, 3.0f32, 0.0f32, 6.0f32, 11.0f32, 10.0f32) }
+    return b.send(s, 32u32)
+}
+
+// Locust, Grand, Walnut, Court, the river trail, rail and MLK crossings.
+func bridges(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    crossings := [[173.0f32, -203.5f32, 145.0f32, 0.041f32, 22.0f32], [194.0f32, -99.0f32, 145.0f32, 0.038f32, 21.0f32], [228.0f32, 2.0f32, 156.0f32, 0.043f32, 24.0f32], [275.0f32, 155.0f32, 158.0f32, 0.039f32, 26.0f32], [297.0f32, 246.0f32, 168.0f32, 0.0415f32, 7.0f32], [315.0f32, 305.0f32, 192.0f32, 0.043f32, 6.0f32], [398.0f32, 579.0f32, 241.0f32, -0.002f32, 41.0f32], [157.0f32, -746.0f32, 330.0f32, 0.004f32, 43.0f32]]
+    for i in 0usize..8usize {
+        v := crossings[i]
+        id := 70u32 + u32(i)
+        site(s, id, v[0], 0.0f32, v[1], v[3])?
+        w := v[4]
+        length := v[2]
+        b.box(soffit, 0.0f32, 6.24f32, 0.0f32, length, 2.08f32, w)
+        b.box(black, 0.0f32, 7.32f32, 0.0f32, length, 0.18f32, w - 2.0f32)
+        for j in 1usize..6usize {
+            x := (f32(j) / 6.0f32 - 0.5f32) * length
+            b.box(soffit, x, 2.2f32, 0.0f32, 3.4f32, 8.0f32, w - 2.5f32)
+            b.box(cream, x, 4.7f32, 0.0f32, 6.0f32, 1.4f32, w - 1.0f32)
+        }
+        for side in [-1.0f32, 1.0f32] {
+            z := side * (w * 0.5f32 - 0.3f32)
+            b.box(cream, 0.0f32, 7.53f32, z, length, 1.46f32, 0.53f32)
+            b.box(zinc, 0.0f32, 8.33f32, z, length, 0.18f32, 0.52f32)
+            if w > 10.0f32 {
+                b.box(cream, 0.0f32, 7.39f32, z - side * 1.3f32, length, 0.39f32, 2.5f32)
+                b.box(lane, 0.0f32, 7.43f32, side * 0.17f32, length, 0.04f32, 0.12f32)
+                for j in 0usize..16usize {
+                    x := length * ((f32(j) + 0.5f32) / 16.0f32 - 0.5f32)
+                    b.box(chalk, x, 7.43f32, side * 3.36f32, 3.2f32, 0.04f32, 0.12f32)
+                    if j % 2usize == 0usize {
+                        b.box(zinc, x, 10.4f32, z, 0.18f32, 6.0f32, 0.18f32)
+                        b.box(black, x, 13.4f32, z - side * 0.6f32, 0.45f32, 0.25f32, 1.5f32)
+                    }
+                }
+            } else {
+                for j in 0usize..42usize {
+                    x := length * (f32(j) / 42.0f32 - 0.5f32)
+                    b.box(bronze, x, 8.86f32, z, 0.33f32, 3.5f32, 0.31f32)
+                }
+                b.box(bronze, 0.0f32, 10.6f32, z, length, 0.42f32, 0.4f32)
+            }
+        }
+        for side in [-1.0f32, 1.0f32] {
+            start := side * length * 0.5f32
+            beam(b, soffit, scene.xyz(start, 6.19f32, 0.0f32), scene.xyz(start + side * 27.0f32, 3.64f32, 0.0f32), 2.29f32, w)
+            beam(b, black, scene.xyz(start, 7.31f32, 0.0f32), scene.xyz(start + side * 27.0f32, 4.76f32, 0.0f32), 0.21f32, w - 2.0f32)
+        }
+        b.send(s, id)?
+    }
+    return Ok(())
+}
+
+func traffic(s: edit[scene.Writer], t: f32, setup: bool) -> Result[(), scene.Error] {
+    for i in 0usize..5usize {
+        var vehicles: [10]scene.Matrix = zero()
+        for j in 0usize..10usize {
+            a := t * (7.0f32 + f32((i + j) % 4usize)) / 136.0f32 + f32(j) * 0.338f32 + f32(i) * 0.17f32
+            side := 1.0f32
+            if j % 2usize == 0usize { side = -1.0f32 }
+            x := side * (a - f32(u32(a)) - 0.5f32) * 184.0f32
+            y := 7.4f32
+            if x * x > 5184.0f32 { y = y - (sqrt(x * x) - 72.0f32) * 0.099f32 }
+            z := 1.65f32 + f32((j / 2usize) % 2usize) * 3.3f32
+            if i == 4usize {
+                x = 2.0f32 * x
+                y = 7.42f32
+                if x * x > 27225.0f32 { y = y - (sqrt(x * x) - 165.0f32) * 0.099f32 }
+                z = 1.87f32 + f32((j / 2usize) % 4usize) * 3.64f32
+            }
+            vehicles[j] = scene.matrix(scene.trs(scene.xyz(x, y, side * z), yaw((1.0f32 - side) * 0.25f32), scene.uniform(0.93f32 + 0.04f32 * f32(j % 4usize))))
+        }
+        id := scene.node(80u32 + u32(i))
+        parent := 70u32 + u32(i)
+        if i == 4usize { parent = 77u32 }
+        if setup { s.instances(id, scene.node(parent), scene.geometry(700u32), scene.material(zinc), vehicles)? } else { s.instance_transforms(id, vehicles)? }
+    }
+    return streetCars(s, t, setup)
+}
+
+func code(c: u8) -> f32 {
+    if c == 120u8 { return 52.0f32 }
+    return f32(c - 40u8)
+}
+
+// A lidar high point can be one of several lobes of a single crown.
+// Keep the taller peaks first so a low return cannot displace an old tree.
+struct Grove {
+    peaks: [384]scene.Vec3
+    count: usize
+}
+impl Grove {
+    func add(edit self, x: f32, z: f32, h: f32) {
+        i := self.count
+        while i > 0usize {
+            if self.peaks[i - 1usize].y >= h { break }
+            self.peaks[i] = self.peaks[i - 1usize]
+            i = i - 1usize
+        }
+        self.peaks[i] = scene.xyz(x, h, z)
+        self.count = self.count + 1usize
+    }
+    func plant(edit self, s: edit[scene.Writer], heights: view[]u8) -> Result[(), scene.Error] {
+        var poses: [4][128]scene.Matrix = zero()
+        var counts: [4]usize = zero()
+        used := 0usize
+        for i in 0usize..self.count {
+            p := self.peaks[i]
+            crowded := false
+            for k in 0usize..used {
+                q := self.peaks[k]
+                dx := p.x - q.x
+                dz := p.z - q.z
+                gap := (q.y + p.y) * 0.226f32 + 1.52f32
+                if dx * dx + dz * dz < gap * gap { crowded = true; break }
+            }
+            if !crowded {
+                self.peaks[used] = p
+                variant := (used * 13usize + 3usize * (i / 7usize)) % 4usize
+                a := f32(used) * 0.618034f32 + 0.073f32
+                w := p.y * (0.118f32 + 0.013f32 * wave(a * 1.26f32))
+                base := hill(heights, p.x, p.z)
+                scale := scene.xyz(w, p.y * 0.1f32, w * (0.93f32 + 0.105f32 * wave(a * 0.52f32)))
+                poses[variant][counts[variant]] = scene.matrix(scene.trs(scene.xyz(p.x, base, p.z), yaw(a), scale))
+                counts[variant] = counts[variant] + 1usize
+                used = used + 1usize
+            }
+        }
+        for k in 0usize..4usize {
+            if counts[k] > 0usize {
+                id := 870u32 + 2u32 * u32(k)
+                s.instances(scene.node(id), scene.node(850u32), scene.geometry(10u32 + id), scene.material(black), poses[k][:counts[k]])?
+                s.instances(scene.node(id + 1u32), scene.node(850u32), scene.geometry(10u32 + id + 1u32), scene.material(leaf), poses[k][:counts[k]])?
+            }
+        }
+        return Ok(())
+    }
+}
+
+// The south walk runs through a continuous band of high returns. Infer
+// separate stems on the lawn to either side, clear of the walk and curb.
+func parkPeak(g: edit[Grove], x: f32, z: f32, h: f32) -> bool {
+    if x < -268.0f32 || x > 174.0f32 || z < -150.0f32 || z > 153.0f32 { return false }
+    if z > 124.0f32 && z < 145.0f32 || z > -121.0f32 && z < -99.0f32 || x > -164.0f32 && x < -144.0f32 { return true }
+    if x > -20.0f32 && x < 19.0f32 && z > 80.0f32 && z < 125.0f32 { return true }
+    if x > -3.0f32 && x < 3.0f32 && (z > 58.0f32 || z < -57.0f32) { return true }
+    if x > 63.0f32 && x < 178.0f32 && z > -30.0f32 && z < 34.0f32 { return true }
+    if x > 111.0f32 && z > 34.0f32 && z < 121.0f32 { return true }
+    // The survey locates the crown peak. Infer trunk positions on the
+    // lawn side of the perimeter walks and the two curving approaches.
+    u := x
+    v := z
+    if z > 113.2f32 && z < 120.5f32 { v = 112.0f32 }
+    if z < -93.0f32 && z > -99.0f32 { v = -91.0f32 }
+    if x > -52.0f32 && x < 45.0f32 && z > -69.0f32 && z < -54.0f32 { v = z + 5.0f32 }
+    if x > -37.0f32 && x < 38.0f32 && z > 63.0f32 && z < 71.0f32 { v = z + 5.0f32 }
+    if x > -116.0f32 && x < -72.0f32 && z > 92.0f32 && z < 114.0f32 {
+        u = x + 9.0f32
+        v = z + 3.0f32
+        if x < -106.0f32 { v = 120.0f32 }
+    }
+    if x > -60.0f32 && x < -46.0f32 && z > 42.0f32 && z < 80.0f32 {
+        u = x + 5.0f32
+        if z > 51.0f32 && z < 58.0f32 { v = z + 4.0f32 }
+    }
+    if x > -62.0f32 && x < -52.0f32 && z > -58.0f32 && z < -48.0f32 { u = x + 7.0f32; v = z + 6.0f32 }
+    if x > -50.0f32 && x < -40.0f32 && z > -15.0f32 && z < 15.0f32 { return true }
+    if x > -8.0f32 && x < 10.0f32 && z > -74.0f32 && z < -50.0f32 { return true }
+    if x > -8.0f32 && x < 10.0f32 && z > 58.0f32 && z < 72.0f32 { return true }
+    if x > 63.0f32 && x < 69.0f32 && z > 91.0f32 && z < 123.0f32 { u = x - 5.0f32 }
+    if x > -200.0f32 && x < -185.0f32 && z > 55.0f32 && z < 110.0f32 { u = x + 8.0f32 }
+    if x > 39.0f32 && x < 45.0f32 && z > -66.0f32 && z < -60.0f32 { u = x - 2.0f32; v = z + 7.0f32 }
+    if x > 19.0f32 && x < 25.0f32 && z > -66.0f32 && z < -60.0f32 { u = x + 1.0f32; v = z + 3.0f32 }
+    g.add(u, v, h)
+    return true
+}
+
+// Sample every route once at setup. The largest apparent height a tree
+// can reach determines its mesh for the entire film, even after a seek.
+struct Sightlines {
+    eyes: [256][4]f32
+}
+impl Sightlines {
+    func sample(edit self) {
+        for j in 0usize..120usize {
+            p := actionPose(f32(j) * 0.5f32)
+            self.eyes[j] = [p[1], p[2], p[3], p[7] * p[7]]
+        }
+        for j in 0usize..68usize {
+            c := classicPose(f32(j) * 2.0f32)
+            self.eyes[120usize + j] = [c[0], c[1], c[2], c[6] * c[6]]
+            t := tourPose(f32(j) * 2.0f32)
+            self.eyes[188usize + j] = [t[0], t[1], t[2], t[5] * t[5]]
+        }
+    }
+    func detail(view self, x: f32, y: f32, z: f32, h: f32) -> usize {
+        level := 2usize
+        for p in self.eyes {
+            dx := x - p[0]
+            dy := y + h * 0.625f32 - p[1]
+            dz := z - p[2]
+            size := (dx * dx + dy * dy + dz * dz) * p[3]
+            if size < 100.0f32 * h * h { return 0usize }
+            if size < 729.0f32 * h * h { level = 1usize }
+        }
+        return level
+    }
+}
+
+// One-based links leave zero as the end marker. Each 16 m cell need
+// only check its eight neighbors, even for two 32 m trees.
+struct Stand {
+    heads: [98304]usize
+    next: [32768]usize
+    points: [32768][4]f32
+    first: [96]usize
+    links: [32768]usize
+    count: usize
+}
+impl Stand {
+    func place(edit self, rail: view[Sightlines], x: f32, y: f32, z: f32, h: f32) {
+        cell := usize((x + 3072.0f32) / 16.0f32) + 384usize * usize((z + 2048.0f32) / 16.0f32)
+        for j in 0usize..3usize {
+            for i in 0usize..3usize {
+                k := self.heads[cell + j * 384usize + i - 385usize]
+                while k != 0usize {
+                    p := self.points[k - 1usize]
+                    gap := 1.52f32 + 0.226f32 * (p[3] + h)
+                    dx := x - p[0]
+                    dz := z - p[2]
+                    if dx * dx + dz * dz < gap * gap { return }
+                    k = self.next[k - 1usize]
+                }
+            }
+        }
+        n := self.count
+        self.points[n] = [x, y, z, h]
+        self.next[n] = self.heads[cell]
+        self.heads[cell] = n + 1usize
+        self.count = n + 1usize
+
+        // Split the city into sectors for frustum culling. Keep related
+        // branches and leaves in matching batches of identical matrices.
+        tile := usize((x + 3072.0f32) / 1536.0f32) + 4usize * usize((z + 2048.0f32) / 2048.0f32)
+        variant := (n * 13usize + 3usize * (n / 7usize)) % 4usize
+        key := 32usize * rail.detail(x, y, z, h) + 8usize * variant + tile
+        self.links[n] = self.first[key]
+        self.first[key] = n + 1usize
+    }
+    func emit(view self, s: edit[scene.Writer]) -> Result[(), scene.Error] {
+        var batch: [1024]scene.Matrix = zero()
+        id := 1000u32
+        for bin in 0usize..96usize {
+            pairID := 880u32 + 2u32 * u32(bin / 8usize)
+            k := self.first[bin]
+            used := 0usize
+            while k != 0usize {
+                p := self.points[k - 1usize]
+                // Reduce large angles before converting to single precision.
+                a := f32((k * 4787usize) % 8192usize) / 8192.0f32
+                w := p[3] * (0.111f32 + 0.013f32 * wave(a * 5.0f32))
+                scale := scene.xyz(w, p[3] * 0.1f32, w * (0.93f32 + 0.096f32 * wave(a * 7.0f32)))
+                batch[used] = scene.matrix(scene.trs(scene.xyz(p[0], p[1], p[2]), yaw(a), scale))
+                k = self.links[k - 1usize]
+                used = used + 1usize
+                if used == 1024usize || k == 0usize {
+                    s.instances(scene.node(id), scene.root(), scene.geometry(pairID), scene.material(black), batch[:used])?
+                    s.instances(scene.node(id + 1u32), scene.root(), scene.geometry(pairID + 1u32), scene.material(leaf), batch[:used])?
+                    id = id + 2u32
+                    used = 0usize
+                }
+            }
+        }
+        return Ok(())
+    }
+}
+
+// The build packs two base-80 digits per horizontal coordinate, two
+// for the base elevation and one for height in half-metre increments.
+func trees(s: edit[scene.Writer], data: view[]u8, heights: view[]u8) -> Result[(), scene.Error] {
+    var park: Grove = zero()
+    for stem in [[-6.8f32, 88.2f32, 25.9f32], [8.9f32, 96.6f32, 22.3f32], [-7.8f32, 100.0f32, 23.7f32], [9.8f32, 113.0f32, 20.8f32], [-6.2f32, 112.75f32, 19.7f32], [-19.8f32, 111.3f32, 16.3f32]] {
+        park.add(stem[0], stem[1], stem[2])
+    }
+    spillway(s, "")?
+    var rail: Sightlines = zero()
+    rail.sample()
+    var forest: Stand = zero()
+    for j in 0usize..len(data) / 7usize {
+        i := j * 7usize
+        x := pair(data, i) * 2.0f32 - 3071.0f32
+        z := pair(data, i + 2usize) * 2.0f32 - 2047.0f32
+        y := pair(data, i + 4usize) / 80.0f32 - 10.0f32
+        h := code(data[i + 6usize]) * 0.5f32
+        east := (x - 1354.0f32) * 0.96748f32 - (z + 406.0f32) * 0.25294752f32
+        south := (x - 1354.0f32) * 0.25294752f32 + (z + 406.0f32) * 0.96748f32
+        if !parkPeak(park, east, south, h) { forest.place(rail, x, y, z, h) }
+    }
+    park.plant(s, heights)?
+    return forest.emit(s)
+}
+
+func setup(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    s.model(scene.node(2u32), scene.root(), scene.asset(1u32))?
+    s.group(scene.node(4u32), scene.root())?
+    s.group(scene.node(36u32), scene.root())?
+    s.box(scene.geometry(1u32), 1.0f32, 1.0f32, 1.0f32)?
+    colors := [[0.56f32, 0.34f32, 0.22f32], [0.29f32, 0.135f32, 0.083f32], [0.034f32, 0.072f32, 0.11f32], [0.99f32, 0.56f32, 0.087f32], [0.062f32, 0.215f32, 0.19f32], [0.57f32, 0.46f32, 0.32f32], [0.245f32, 0.219f32, 0.19f32], [0.135f32, 0.17f32, 0.175f32], [0.83f32, 0.81f32, 0.74f32], [0.055f32, 0.059f32, 0.064f32], [0.76f32, 0.53f32, 0.15f32], [0.057f32, 0.14f32, 0.021f32]]
+    for i in 0usize..12usize {
+        v := colors[i]
+        m := u32(i) + 10u32
+        rough := 0.76f32
+        metal := 0.03f32
+        if m == gold || m == glass || m == verdigris { rough = 0.26f32; metal = 0.73f32 }
+        s.standard(scene.material(m), scene.rgb(v[0], v[1], v[2]), rough, metal)?
+    }
+    s.standard(scene.material(5u32), scene.rgb(0.06f32, 0.121f32, 0.12f32), 0.23f32, 0.35f32)?
+    s.mesh(scene.node(6u32), scene.root(), scene.geometry(1u32), scene.material(5u32))?
+    s.transform(scene.node(6u32), scene.trs(scene.xyz(0.0f32, -0.5f32, 0.0f32), scene.identity_rotation(), scene.xyz(6144.0f32, 1.0f32, 4096.0f32)))?
+    s.directional(scene.node(7u32), scene.rgb(1.0f32, 0.727f32, 0.485f32), 5.3f32, scene.xyz(0.535f32, -0.176f32, -0.8263165f32))?
+    s.ambient(scene.node(8u32), scene.rgb(0.58f32, 0.716f32, 1.0f32), 0.74f32)?
+    var b: Batch = zero()
+    b.id = 100u32
+    for i in 0usize..3usize { carShape(s, i, 700u32 + u32(i))? }
+    grand(s, b)?
+    capitol(s, b)?
+    riverwalk(s, b)?
+    bridges(s, b)?
+    portico(s, b)?
+    statehouse(s, b)?
+    embankment(s, b)?
+    // Crown the two setbacks visible above the south financial district.
+    // A shallow vault runs across the 40 m face of the western tower.
+    site(s, 97u32, -506.0f32, 107.1f32, 243.0f32, 0.0415f32)?
+    for i in 0usize..25usize {
+        u := (f32(i) - 12.0f32) / 12.0f32
+        rise := 7.4f32 - 6.95f32 * u * u
+        b.box(glass, u * 18.8f32, rise * 0.5f32, 0.0f32, 1.62f32, rise, 20.15f32)
+        b.box(zinc, u * 18.8f32, rise, 0.0f32, 1.68f32, 0.16f32, 20.3f32)
+        for side in [-1.0f32, 1.0f32] {
+            b.box(zinc, u * 18.8f32, rise * 0.5f32, side * 10.12f32, 0.14f32, rise, 0.15f32)
+        }
+    }
+    b.send(s, 97u32)?
+    site(s, 98u32, -461.0f32, 92.0f32, 161.0f32, 0.0415f32)?
+    pyramid := [[-0.4f32, 15.8f32], [0.3f32, 15.8f32], [5.9f32, 0.36f32]]
+    profile(s, 99u32, 4usize, pyramid)?
+    turned(s, 98u32, 100u32, 99u32, verdigris, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32)?
+    // Surveyed plant on the podium opposite the tower. Pair fan caps and
+    // cooling racks, connecting the equipment back to the mechanical core.
+    site(s, 35u32, -635.0f32, 50.5f32, -136.0f32, 0.0415f32)?
+    for i in 0usize..3usize {
+        x := f32(i) * 8.35f32 - 16.0f32
+        for j in 0usize..2usize {
+            z := f32(j) * 9.5f32 - 4.6f32
+            b.box(soffit, x, 1.06f32, z, 7.65f32, 2.12f32, 8.78f32)
+            b.box(zinc, x, 2.1f32, z, 7.8f32, 0.17f32, 8.92f32)
+            for k in 0usize..12usize {
+                b.box(black, x + f32(k) * 0.57f32 - 3.2f32, 2.21f32, z, 0.4f32, 0.1f32, 8.1f32)
+            }
+        }
+    }
+    for i in 0usize..3usize {
+        z := -11.0f32 + 7.62f32 * f32(i)
+        b.box(zinc, -25.0f32, 1.4f32, z, 6.6f32, 2.8f32, 7.4f32)
+        for j in 0usize..9usize {
+            b.part(black, scene.xyz(-25.0f32, 2.91f32, z), yaw(f32(j) / 18.0f32), scene.xyz(0.91f32, 0.17f32, 5.35f32))
+        }
+        b.box(soffit, -25.0f32, 3.04f32, z, 1.15f32, 0.16f32, 1.16f32)
+    }
+    for j in 0usize..4usize {
+        b.box(zinc, -7.0f32, 0.63f32, 12.0f32 + f32(j) * 0.86f32, 38.0f32, 0.49f32, 0.6f32)
+    }
+    b.send(s, 35u32)?
+    for i in 0usize..12usize { shadeTree(s, 880u32 + u32(i) * 2u32, i % 4usize, i / 4usize)? }
+    avenue(s, b)?
+    mechanical(s, b, "")?
+    canopy(s)?
+    return grounds(s, b, "")
+}
+
+struct Flight { seconds: f32; paused: bool; look: f32; mode: u32 }
+
+func spline(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    return b + 0.5f32 * t * (c - a + t * (2.0f32 * a - 5.0f32 * b + 4.0f32 * c - d + t * (3.0f32 * (b - c) + d - a)))
+}
+
+// Aerial edit. Every 17 s take has one focal length. Quadratic control
+// points keep the velocity changing smoothly through a tracking pan.
+// Each row holds three eye positions, an aim point and vertical FOV.
+func classicPose(seconds: f32) -> [7]f32 {
+    takes := [[340.0f32, 72.0f32, -712.0f32, 202.0f32, 60.0f32, -679.0f32, 150.0f32, 52.0f32, -603.0f32, 83.0f32, 24.0f32, -466.0f32, 0.689f32], [172.0f32, 27.0f32, -237.0f32, 148.0f32, 18.0f32, -325.0f32, 102.0f32, 14.0f32, -379.0f32, 117.0f32, 15.0f32, -493.0f32, 0.646f32], [633.0f32, 85.0f32, -143.0f32, 486.0f32, 109.0f32, -86.0f32, 382.0f32, 139.0f32, 45.0f32, -404.0f32, 63.0f32, 59.0f32, 0.46f32], [-307.0f32, 133.0f32, 446.0f32, -492.0f32, 156.0f32, 383.0f32, -670.0f32, 159.0f32, 327.0f32, -648.0f32, 126.0f32, 21.0f32, 0.659f32], [-970.0f32, 268.0f32, 67.0f32, -1008.0f32, 256.0f32, -143.0f32, -822.0f32, 194.0f32, -224.0f32, -685.0f32, 124.0f32, -1.0f32, 0.71f32], [497.0f32, 79.0f32, -337.0f32, 669.0f32, 84.0f32, -419.0f32, 828.0f32, 97.0f32, -424.0f32, 1354.0f32, 59.0f32, -406.0f32, 0.37f32], [1113.0f32, 71.0f32, -279.0f32, 1129.0f32, 86.0f32, -401.0f32, 1162.0f32, 107.0f32, -524.0f32, 1354.0f32, 74.0f32, -406.0f32, 0.546f32], [1592.0f32, 101.0f32, -462.0f32, 1566.0f32, 124.0f32, -339.0f32, 1508.0f32, 139.0f32, -266.0f32, 1354.0f32, 79.0f32, -406.0f32, 0.578f32]]
+    k := seconds / 17.0f32
+    i := usize(k)
+    u := k - f32(i)
+    v := 1.0f32 - u
+    row := takes[i]
+    var p: [3]f32 = zero()
+    for j in 0usize..3usize {
+        p[j] = v * v * row[j] + 2.0f32 * v * u * row[j + 3usize] + u * u * row[j + 6usize]
+    }
+    return [p[0], p[1], p[2], row[9], row[10], row[11], row[12]]
+}
+
+func film(s: edit[scene.Writer], f: view[Flight], aspect: f32) -> Result[(), scene.Error] {
+    p := classicPose(f.seconds)
+    heading := 1.0f32 + f.look / 360.0f32
+    a := wave(heading + 0.25f32)
+    b := wave(heading)
+    dx := p[3usize] - p[0usize]
+    dz := p[5usize] - p[2usize]
+    eye := scene.xyz(p[0usize], p[1usize], p[2usize])
+    aim := scene.xyz(eye.x + a * dx - b * dz, p[4usize], eye.z + b * dx + a * dz)
+    angle := p[6usize]
+    if aspect < 1.5f32 { angle = angle + (1.5f32 - aspect) * 0.48f32 }
+    return s.camera(scene.node(3u32), eye, aim, angle, 0.72f32, 6800.0f32)
+}
+
+// A continuous closed camera rail. Four seconds per knot. Coordinates
+// are metres east, up from river datum, south, then unwrapped heading,
+// vertical sight-line slope and vertical field of view in radians.
+func tourPose(seconds: f32) -> [6]f32 {
+    rail := [[442.0f32, 155.0f32, 436.0f32, 205.0f32, -0.135f32, 0.68f32], [288.0f32, 133.0f32, 387.0f32, 206.0f32, -0.124f32, 0.68f32], [115.0f32, 127.0f32, 328.0f32, 206.0f32, -0.106f32, 0.69f32], [-83.0f32, 136.0f32, 292.0f32, 208.0f32, -0.11f32, 0.73f32], [-278.0f32, 157.0f32, 255.0f32, 215.0f32, -0.137f32, 0.76f32], [-475.0f32, 174.0f32, 212.0f32, 229.0f32, -0.127f32, 0.78f32], [-662.0f32, 181.0f32, 167.0f32, 259.0f32, -0.154f32, 0.81f32], [-824.0f32, 184.0f32, 115.0f32, 311.0f32, -0.186f32, 0.82f32], [-889.0f32, 191.0f32, -26.0f32, 365.0f32, -0.225f32, 0.85f32], [-806.0f32, 190.0f32, -180.0f32, 400.0f32, -0.24f32, 0.83f32], [-614.0f32, 165.0f32, -278.0f32, 393.0f32, -0.245f32, 0.79f32], [-384.0f32, 134.0f32, -332.0f32, 367.0f32, -0.207f32, 0.75f32], [-138.0f32, 107.0f32, -378.0f32, 353.0f32, -0.166f32, 0.68f32], [106.0f32, 84.0f32, -418.0f32, 357.0f32, -0.103f32, 0.62f32], [370.0f32, 79.0f32, -433.0f32, 361.0f32, -0.057f32, 0.54f32], [628.0f32, 85.0f32, -430.0f32, 362.0f32, -0.06f32, 0.49f32], [879.0f32, 95.0f32, -433.0f32, 363.0f32, -0.069f32, 0.48f32], [1100.0f32, 110.0f32, -462.0f32, 373.0f32, -0.12f32, 0.56f32], [1287.0f32, 121.0f32, -538.0f32, 424.0f32, -0.254f32, 0.71f32], [1446.0f32, 119.0f32, -530.0f32, 485.0f32, -0.247f32, 0.72f32], [1526.0f32, 115.0f32, -396.0f32, 530.0f32, -0.212f32, 0.71f32], [1420.0f32, 118.0f32, -249.0f32, 559.0f32, -0.191f32, 0.75f32], [1215.0f32, 124.0f32, -199.0f32, 547.0f32, -0.17f32, 0.69f32], [972.0f32, 121.0f32, -288.0f32, 538.0f32, -0.11f32, 0.54f32], [738.0f32, 109.0f32, -461.0f32, 521.0f32, -0.09f32, 0.53f32], [502.0f32, 87.0f32, -607.0f32, 512.0f32, -0.082f32, 0.55f32], [292.0f32, 67.0f32, -671.0f32, 499.0f32, -0.155f32, 0.72f32], [148.0f32, 55.0f32, -594.0f32, 467.0f32, -0.231f32, 0.85f32], [125.0f32, 49.0f32, -463.0f32, 448.0f32, -0.218f32, 0.86f32], [158.0f32, 40.0f32, -302.0f32, 441.0f32, -0.142f32, 0.77f32], [203.0f32, 37.0f32, -139.0f32, 455.0f32, -0.054f32, 0.77f32], [255.0f32, 50.0f32, 41.0f32, 498.0f32, 0.014f32, 0.78f32], [358.0f32, 90.0f32, 222.0f32, 541.0f32, -0.04f32, 0.74f32], [487.0f32, 137.0f32, 385.0f32, 563.0f32, -0.106f32, 0.69f32]]
+    k := seconds / 4.0f32 + 26.0f32
+    if k >= 34.0f32 { k = k - 34.0f32 }
+    i := usize(k)
+    u := k - f32(i)
+    var v: [6]f32 = zero()
+    n := len(rail)
+    for j in 0usize..6usize {
+        a := rail[(i + n - 1usize) % n][j]
+        c := rail[(i + 1usize) % n][j]
+        d := rail[(i + 2usize) % n][j]
+        if j == 3usize {
+            if i == 0usize { a = a - 360.0f32 }
+            if i + 1usize >= n { c = c + 360.0f32 }
+            if i + 2usize >= n { d = d + 360.0f32 }
+        }
+        v[j] = spline(a, rail[i][j], c, d, u)
+    }
+    return v
+}
+
+func fly(s: edit[scene.Writer], f: view[Flight], aspect: f32) -> Result[(), scene.Error] {
+    v := tourPose(f.seconds)
+    heading := 3.0f32 + (v[3] + f.look) / 360.0f32
+    eye := scene.xyz(v[0], v[1], v[2])
+    aim := scene.xyz(v[0] + 100.0f32 * wave(heading + 0.25f32), v[1] + v[4] * 100.0f32, v[2] + 100.0f32 * wave(heading))
+    angle := v[5]
+    if aspect < 1.5f32 { angle = angle + (1.5f32 - aspect) * 0.48f32 }
+    return s.camera(scene.node(3u32), eye, aim, angle, 0.72f32, 6800.0f32)
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], f: edit[Flight]) -> Result[(), scene.Error] {
+    if frame.setup { setup(s)? }
+    if frame.pick || (frame.pointer && frame.x == -1.0f32) { f.paused = !f.paused }
+    if frame.pointer && frame.x == -3.0f32 { f.mode = u32(frame.y) }
+    if frame.pointer && frame.x == -2.0f32 { f.look = frame.y }
+    duration := 60.0f32
+    if f.mode != 0u32 { duration = 136.0f32 }
+    // Follow the media clock without cancelling a drag to look around.
+    if frame.pointer && frame.x == -4.0f32 && !f.paused && frame.y >= 0.0f32 && frame.y <= duration {
+        f.seconds = frame.y
+    } else if frame.pointer && frame.x >= 0.0f32 && frame.x <= duration {
+        f.seconds = frame.x
+        f.look = 0.0f32
+    } else if !f.paused { f.seconds = f.seconds + frame.delta }
+    if f.seconds >= duration { f.seconds = f.seconds - duration }
+    paused := 0.0f32
+    if f.paused { paused = 1.0f32 }
+    s.transform(scene.node(4u32), scene.translation(scene.xyz(f.seconds, paused, f.look)))?
+    traffic(s, f.seconds, frame.setup)?
+    pedestrians(s, f.seconds, frame.setup)?
+    aspect := f32(frame.width) / f32(frame.height)
+    if f.mode == 0u32 { return freefall(s, f, aspect) }
+    if f.mode == 1u32 { return fly(s, f, aspect) }
+    return film(s, f, aspect)
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return 16u32 }
+extern "C" func scene_output_bytes() -> u32 { return 9437184u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}
+
+// Forty-eight small sprays of leaves grow at distinct depths and
+// inclinations. The normal follows the crown, not the individual card.
+// Each consecutive group of four vertices carries one square of foliage.
+func canopy(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var v: [208]scene.Vertex = zero()
+    var ix: [312]u32 = zero()
+    for j in 0usize..52usize {
+        t := f32(j) * 0.381966f32
+        tier := (f32(j) + 0.5f32) / 48.0f32
+        spread := sqrt(tier * (1.09f32 - tier)) * 1.62f32
+        angle := wave(t + 0.25f32)
+        side := wave(t)
+        twist := t * 0.747f32
+        rx := wave(twist)
+        rz := wave(twist + 0.25f32)
+        extent := 0.424f32 + 0.128f32 * wave(t * 0.83f32)
+        rise := 0.136f32 + 0.062f32 * wave(t * 1.3601f32)
+        lean := 0.259f32 * wave(t * 0.78f32)
+        for k in 0usize..4usize {
+            u := -1.0f32
+            a := -1.0f32
+            if k % 2usize == 1usize { u = 1.0f32 }
+            if k >= 2usize { a = 1.0f32 }
+            x := spread * angle + u * extent * rx + a * lean * rz
+            y := 0.296f32 + 0.615f32 * tier + a * rise + u * lean * 0.31f32
+            z := spread * side + u * extent * rz - a * lean * rx
+            if j >= 48usize {
+                // Crossed trunk and forks continue into the shaded core.
+                y = 0.123f32 + a * 0.392f32
+                x = u * 0.037f32 * angle
+                z = u * 0.037f32 * side
+                if j >= 50usize {
+                    y = 0.416f32 + a * 0.177f32
+                    x = x + side * (a + 1.0f32) * 0.26f32
+                    z = z + angle * (a + 1.0f32) * 0.26f32
+                }
+            }
+            h := (y - 0.53f32) * 4.0f32
+            mag := sqrt(x * x + z * z + h * h)
+            v[j * 4usize + k] = scene.vertex(scene.xyz(x, y, z), scene.xyz(x / mag, h / mag, z / mag))
+        }
+        i := j * 6usize
+        for offset in [0u32, 1u32, 2u32, 2u32, 1u32, 3u32] {
+            ix[i] = u32(j) * 4u32 + offset
+            i = i + 1usize
+        }
+    }
+    return s.indexed(scene.geometry(90u32), v, ix)
+}
+
+func pair(data: view[]u8, i: usize) -> f32 { return code(data[i]) * 80.0f32 + code(data[i + 1usize]) }
+
+// Place access penthouses, intake grilles and ventilation equipment
+// only where a surveyed roof has enough clearance around its centroid.
+func mechanical(s: edit[scene.Writer], b: edit[Batch], data: view[]u8) -> Result[(), scene.Error] {
+    for j in 0usize..len(data) / 7usize {
+        i := 7usize * j
+        x := pair(data, i) - 2000.0f32
+        z := pair(data, i + 2usize) - 2000.0f32
+        y := pair(data, i + 4usize) * 0.1f32
+        size := code(data[i + 6usize])
+        h := 1.35f32 + size * 0.028f32
+        w := 2.7f32 + size * 0.076f32
+        q := yaw(0.041f32)
+        b.part(soffit, scene.xyz(x, y + h * 0.46f32, z), q, scene.xyz(w, h, 4.4f32))
+        b.part(zinc, scene.xyz(x, y + h, z), q, scene.xyz(w + 0.45f32, 0.25f32, 4.67f32))
+        for a in [-1.0f32, 1.0f32] {
+            b.part(black, scene.xyz(x + a * w * 0.217f32, y + h + 0.19f32, z), q, scene.xyz(w * 0.38f32, 0.18f32, 2.9f32))
+            b.part(cream, scene.xyz(x + a * w * 0.217f32, y + h + 0.33f32, z), q, scene.xyz(0.42f32, 0.17f32, 2.9f32))
+        }
+        if size > 32.0f32 {
+            b.part(zinc, scene.xyz(x + 4.0f32, y + 0.49f32, z + 3.0f32), q, scene.xyz(7.2f32, 1.06f32, 1.1f32))
+            b.part(soffit, scene.xyz(x + 7.5f32, y + 0.65f32, z + 2.2f32), q, scene.xyz(1.82f32, 1.49f32, 2.36f32))
+            b.box(black, x - 3.0f32, y + 2.87f32, z + 2.0f32, 0.16f32, 5.9f32, 0.16f32)
+        }
+        if j % 180usize == 179usize { b.send(s, 0u32)? }
+    }
+    return b.send(s, 0u32)
+}
+
+// Stepped promenade walls along the surveyed riverbanks. Longitudinal
+// rails, joints and light posts give the low pass a scale reference.
+func bankLine(side: f32) -> [27]f32 {
+    west := [122.0f32, 101.0f32, 81.0f32, 65.0f32, 58.0f32, 60.0f32, 60.0f32, 72.0f32, 83.0f32, 98.0f32, 106.0f32, 115.0f32, 127.0f32, 140.0f32, 150.0f32, 159.0f32, 173.0f32, 190.0f32, 205.0f32, 218.0f32, 231.0f32, 243.0f32, 256.0f32, 269.0f32, 282.0f32, 295.0f32, 308.0f32]
+    east := [257.0f32, 237.0f32, 220.0f32, 203.0f32, 185.0f32, 183.0f32, 184.0f32, 191.0f32, 203.0f32, 216.0f32, 229.0f32, 242.0f32, 251.0f32, 263.0f32, 278.0f32, 292.0f32, 309.0f32, 328.0f32, 341.0f32, 355.0f32, 368.0f32, 381.0f32, 394.0f32, 406.0f32, 419.0f32, 432.0f32, 453.0f32]
+    if side > 0.0f32 { return east }
+    return west
+}
+
+func embankment(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    for side in [-1.0f32, 1.0f32] {
+        edge := bankLine(side)
+        for j in 1usize..len(edge) {
+            x := edge[j - 1usize]
+            xx := edge[j]
+            z := -800.0f32 + f32(j) * 50.0f32
+            off := side * 0.7f32
+            a := scene.xyz(x - off, 0.45f32, z)
+            c := scene.xyz(xx - off, 0.45f32, z + 50.0f32)
+            beam(b, soffit, a, c, 4.3f32, 5.7f32)
+            beam(b, cream, scene.xyz(x - off, 2.69f32, z), scene.xyz(xx - off, 2.69f32, z + 50.0f32), 0.24f32, 6.0f32)
+            beam(b, zinc, scene.xyz(x - 3.0f32 * off, 3.78f32, z), scene.xyz(xx - 3.0f32 * off, 3.78f32, z + 50.0f32), 0.145f32, 0.16f32)
+            for k in 0usize..12usize {
+                f := f32(k) / 12.0f32
+                p := x + (xx - x) * f
+                b.box(zinc, p - 3.0f32 * off, 3.21f32, z + 50.0f32 * f, 0.13f32, 1.1f32, 0.13f32)
+                if k == 6usize {
+                    b.box(black, p, 4.94f32, z + 25.0f32, 0.155f32, 4.6f32, 0.155f32)
+                    b.box(cream, p, 7.28f32, z + 25.0f32, 0.47f32, 0.34f32, 0.47f32)
+                }
+            }
+        }
+        b.send(s, 0u32)?
+    }
+    // The Center Street Dam turns upstream across the river.
+    for j in 0usize..24usize {
+        x := 58.0f32 + 5.4f32 * f32(j)
+        xx := x + 5.4f32
+        z := -451.0f32 - (x - 120.0f32) * 0.137f32 + (x - 120.0f32) * (x - 120.0f32) * 0.00235f32
+        zz := -451.0f32 - (xx - 120.0f32) * 0.137f32 + (xx - 120.0f32) * (xx - 120.0f32) * 0.00235f32
+        beam(b, soffit, scene.xyz(x, 0.35f32, z), scene.xyz(xx, 0.35f32, zz), 1.27f32, 2.68f32)
+        beam(b, chalk, scene.xyz(x, 0.94f32, z), scene.xyz(xx, 0.94f32, zz), 0.15f32, 2.96f32)
+    }
+    // Ribbed barrel roof of the events arena.
+    site(s, 34u32, -88.0f32, 6.0f32, -577.0f32, 0.04f32)?
+    for j in 0usize..30usize {
+        x := f32(j) * 3.0f32 - 45.0f32
+        xx := x + 3.0f32
+        y := 42.0f32 - 0.0039f32 * x * x
+        yy := 42.0f32 - 0.0039f32 * xx * xx
+        beam(b, cream, scene.xyz(x, y, 0.0f32), scene.xyz(xx, yy, 0.0f32), 1.62f32, 109.0f32)
+        b.box(zinc, x, y + 0.86f32, 0.0f32, 0.14f32, 0.23f32, 108.0f32)
+    }
+    return b.send(s, 34u32)
+}
+
+// Four pitched ranges surround the raised octagonal platform. The
+// ridges and roof lights follow the Legislature's roof plan (sheet 22).
+func hip(mesh: edit[Surface], x: f32, z: f32, y: f32, w: f32, d: f32, h: f32, rx: f32, rz: f32) {
+    for k in 0usize..4usize {
+        t := f32(k) * 0.25f32
+        a := wave(t)
+        c := wave(t + 0.25f32)
+        q := mesh.count
+        for j in 0usize..4usize {
+            u := f32(j % 2usize) * 2.0f32 - 1.0f32
+            f := f32(j / 2usize)
+            px := x + (a + u * c) * (w + (rx - w) * f)
+            pz := z + (c - u * a) * (d + (rz - d) * f)
+            mesh.point(scene.xyz(px, y + h * f, pz), a * h, (w - rx) * a * a + (d - rz) * c * c, c * h)
+        }
+        mesh.join(q, q + 1usize, 2usize)
+    }
+}
+
+func portico(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    var roof: Surface = zero()
+    b.box(soffit, 34.75f32, 31.41f32, 0.0f32, 0.118f32, 9.73f32, 0.118f32)
+    b.box(gold, 34.75f32, 36.39f32, 0.0f32, 0.23f32, 0.23f32, 0.23f32)
+    for side in [-1.0f32, 1.0f32] {
+        hip(roof, 0.0f32, side * 31.45f32, 23.65f32, 15.65f32, 20.23f32, 5.85f32, 0.01f32, 10.65f32)
+        hip(roof, 0.0f32, side * 50.46f32, 23.61f32, 9.1f32, 5.48f32, 3.98f32, 0.01f32, 0.01f32)
+        hip(roof, side * 21.92f32, 0.0f32, 23.52f32, 11.46f32, 18.62f32, 5.98f32, 1.71f32, 0.01f32)
+        hip(roof, side * 28.0f32, 0.0f32, 23.9f32, 9.1f32, 12.9f32, 4.02f32, 8.92f32, 0.01f32)
+        b.box(zinc, 0.0f32, 29.53f32, side * 31.3f32, 0.46f32, 0.32f32, 22.0f32)
+        for k in [-1.0f32, 1.0f32] {
+            // Glazed ridge vents, divided by standing bars.
+            b.part(glass, scene.xyz(k * 1.48f32, 29.18f32, side * 26.1f32), scene.quat(0.0f32, 0.0f32, -k * 0.178f32, 0.98403f32), scene.xyz(3.16f32, 0.15f32, 5.85f32))
+            for i in 0usize..7usize {
+                b.part(black, scene.xyz(k * 1.48f32, 29.28f32, side * 26.1f32 + f32(i) * 0.93f32 - 2.79f32), scene.quat(0.0f32, 0.0f32, -k * 0.178f32, 0.98403f32), scene.xyz(3.25f32, 0.1f32, 0.076f32))
+            }
+            b.part(glass, scene.xyz(side * 22.31f32, 29.24f32, k * 1.38f32), scene.quat(k * 0.154f32, 0.0f32, 0.0f32, 0.98807f32), scene.xyz(4.74f32, 0.14f32, 2.91f32))
+            for j in 0usize..6usize {
+                b.part(black, scene.xyz(side * 22.31f32 + f32(j) * 0.91f32 - 2.28f32, 29.33f32, k * 1.38f32), scene.quat(k * 0.154f32, 0.0f32, 0.0f32, 0.98807f32), scene.xyz(0.093f32, 0.095f32, 2.97f32))
+            }
+        }
+        for k in 0usize..6usize {
+            x := 18.73f32 + f32(k) * 2.49f32
+            for dir in [-1.0f32, 1.0f32] {
+                b.box(glass, side * x, 15.42f32, dir * 18.12f32, 1.6f32, 10.56f32, 0.26f32)
+                b.box(chalk, side * x, 15.21f32, dir * 18.32f32, 1.79f32, 0.43f32, 0.25f32)
+            }
+        }
+        // Railings step around the portico and turn back at the gable.
+        for wing in [-1.0f32, 1.0f32] {
+            for k in 0usize..25usize {
+                b.box(bronze, side * (16.0f32 + f32(k) * 0.713f32), 24.5f32, wing * 18.47f32, 0.09f32, 1.32f32, 0.12f32)
+            }
+            for y in [23.95f32, 24.41f32, 25.11f32] {
+                b.box(bronze, side * 24.48f32, y, wing * 18.47f32, 17.19f32, 0.102f32, 0.15f32)
+                b.box(bronze, side * 33.14f32, y, wing * 15.54f32, 0.13f32, 0.12f32, 5.91f32)
+            }
+            for i in 0usize..9usize {
+                b.box(bronze, side * 33.14f32, 24.5f32, wing * (12.73f32 + f32(i) * 0.69f32), 0.14f32, 1.32f32, 0.12f32)
+            }
+        }
+        // Balustrade, piers and coping along the eaves.
+        for axis in [0.25f32, 0.75f32] {
+            for k in 0usize..22usize {
+                u := side * (17.54f32 + f32(k) * 1.05f32)
+                d := 15.52f32
+                facade(b, bronze, 0.0f32, 0.0f32, axis, u, 24.48f32, d, 0.12f32, 1.46f32, 0.14f32)
+            }
+            for y in [23.91f32, 25.15f32] {
+                facade(b, bronze, 0.0f32, 0.0f32, axis, side * 28.0f32, y, 15.52f32, 22.0f32, 0.135f32, 0.2f32)
+            }
+        }
+    }
+    s.indexed(scene.geometry(710u32), roof.v[:roof.count], roof.ix[:roof.n])?
+    s.mesh(scene.node(711u32), scene.node(31u32), scene.geometry(710u32), scene.material(zinc))?
+    return b.send(s, 31u32)
+}
+
+func pavilion(s: edit[scene.Writer], b: edit[Batch], x: f32, z: f32) -> Result[(), scene.Error] {
+    b.box(cream, x, 10.3f32, z, 13.61f32, 26.6f32, 13.61f32)
+    b.box(soffit, x, 0.64f32, z, 14.12f32, 6.41f32, 14.12f32)
+    for y in [3.98f32, 10.68f32, 21.91f32, 22.42f32, 23.51f32] {
+        b.box(chalk, x, y, z, 14.66f32, 0.44f32, 14.66f32)
+    }
+    b.box(zinc, x, 23.78f32, z, 14.4f32, 0.29f32, 14.4f32)
+    b.box(cream, x, 26.2f32, z, 11.65f32, 5.1f32, 11.65f32)
+    b.box(chalk, x, 28.54f32, z, 12.04f32, 0.52f32, 12.04f32)
+    for t in [0.0f32, 0.25f32, 0.5f32, 0.75f32] {
+        gable(b, x, z, t, 5.95f32, 28.93f32, 4.4f32)
+        for side in [-1.0f32, 1.0f32] {
+            facade(b, stone, x, z, t, side * 5.77f32, 13.05f32, 6.849f32, 1.03f32, 17.57f32, 0.81f32)
+            facade(b, cream, x, z, t, side * 4.18f32, 13.07f32, 7.03f32, 0.89f32, 17.47f32, 0.75f32)
+            facade(b, chalk, x, z, t, side * 4.18f32, 21.29f32, 7.05f32, 1.41f32, 0.87f32, 1.08f32)
+            arched(b, x, z, t, side * 1.34f32, 24.16f32, 5.86f32, 1.82f32, 2.95f32)
+            facade(b, cream, x, z, t, side * 4.1f32, 26.28f32, 5.91f32, 0.58f32, 4.48f32, 0.75f32)
+            facade(b, chalk, x, z, t, side * 5.93f32, 24.25f32, 6.19f32, 0.79f32, 1.47f32, 0.8f32)
+        }
+        for u in [-2.13f32, 0.0f32, 2.13f32] {
+            arched(b, x, z, t, u, 15.2f32, 6.89f32, 1.37f32, 4.71f32)
+            facade(b, glass, x, z, t, u, 7.4f32, 6.87f32, 1.48f32, 4.28f32, 0.25f32)
+            facade(b, chalk, x, z, t, u, 7.41f32, 7.02f32, 0.133f32, 4.29f32, 0.147f32)
+            facade(b, stone, x, z, t, u, 13.46f32, 6.91f32, 1.78f32, 2.19f32, 0.29f32)
+            facade(b, cream, x, z, t, u, 13.47f32, 7.06f32, 1.42f32, 1.86f32, 0.16f32)
+            facade(b, black, x, z, t, u, 1.44f32, 7.09f32, 1.21f32, 2.37f32, 0.21f32)
+        }
+    }
+    return b.send(s, 31u32)
+}
+
+// Transverse sections run from the rear bumper to the nose. Each row
+// gives X, half-track, height of the shoulder, and three roof heights
+// (saloon, crossover, fastback). The front and rear faces have their own
+// normals so reflections break cleanly at the edge of the trunk and hood.
+struct Surface {
+    v: [2400]scene.Vertex
+    ix: [12000]u32
+    count: usize
+    n: usize
+}
+impl Surface {
+    func point(edit self, p: scene.Vec3, a: f32, b: f32, c: f32) {
+        mag := sqrt(a * a + b * b + c * c)
+        self.v[self.count] = scene.vertex(p, scene.xyz(a / mag, b / mag, c / mag))
+        self.count = self.count + 1usize
+    }
+    func triangle(edit self, a: usize, b: usize, c: usize) {
+        self.ix[self.n] = u32(a)
+        self.ix[self.n + 1usize] = u32(b)
+        self.ix[self.n + 2usize] = u32(c)
+        self.n = self.n + 3usize
+    }
+    func join(edit self, a: usize, b: usize, step: usize) {
+        self.triangle(a, b, a + step)
+        self.triangle(b, b + step, a + step)
+    }
+    // Rounded mirror pods and small raised trim pieces.
+    func oval(edit self, p: scene.Vec3, size: scene.Vec3) {
+        start := self.count
+        for j in 0usize..5usize {
+            t := 0.751f32 + f32(j) * 0.1245f32
+            h := wave(t)
+            r := wave(t + 0.25f32)
+            for k in 0usize..10usize {
+                angle := f32(k) * 0.1f32
+                u := wave(angle + 0.25f32) * r
+                w := wave(angle) * r
+                self.point(scene.xyz(p.x + size.x * u, p.y + size.y * h, p.z + size.z * w), u / size.x, h / size.y, w / size.z)
+                if j < 4usize {
+                    a := start + j * 10usize
+                    self.join(a + (k + 1usize) % 10usize, a + k, 10usize)
+                }
+            }
+        }
+    }
+}
+
+func carShape(s: edit[scene.Writer], shape: usize, id: u32) -> Result[(), scene.Error] {
+    rows := [[-2.32f32, 0.72f32, 0.814f32, 0.91f32, 0.94f32, 0.86f32], [-2.28f32, 0.82f32, 0.84f32, 0.969f32, 1.017f32, 0.91f32], [-2.16f32, 0.89f32, 0.874f32, 0.988f32, 1.45f32, 0.95f32], [-2.02f32, 0.92f32, 0.88f32, 0.981f32, 1.63f32, 0.98f32], [-1.79f32, 0.936f32, 0.89f32, 1.007f32, 1.694f32, 1.04f32], [-1.63f32, 0.942f32, 0.89f32, 1.071f32, 1.705f32, 1.09f32], [-1.32f32, 0.94f32, 0.887f32, 1.267f32, 1.714f32, 1.209f32], [-1.02f32, 0.93f32, 0.88f32, 1.41f32, 1.724f32, 1.331f32], [-0.8f32, 0.92f32, 0.872f32, 1.462f32, 1.725f32, 1.387f32], [-0.47f32, 0.913f32, 0.863f32, 1.487f32, 1.721f32, 1.43f32], [-0.15f32, 0.911f32, 0.854f32, 1.49f32, 1.71f32, 1.443f32], [0.11f32, 0.912f32, 0.841f32, 1.47f32, 1.683f32, 1.429f32], [0.28f32, 0.916f32, 0.835f32, 1.42f32, 1.622f32, 1.39f32], [0.54f32, 0.921f32, 0.83f32, 1.26f32, 1.43f32, 1.23f32], [0.98f32, 0.936f32, 0.824f32, 0.98f32, 1.051f32, 0.946f32], [1.12f32, 0.943f32, 0.816f32, 0.938f32, 0.99f32, 0.882f32], [1.49f32, 0.946f32, 0.802f32, 0.897f32, 0.967f32, 0.833f32], [1.92f32, 0.921f32, 0.762f32, 0.862f32, 0.932f32, 0.801f32], [2.12f32, 0.876f32, 0.708f32, 0.802f32, 0.88f32, 0.76f32], [2.239f32, 0.769f32, 0.668f32, 0.74f32, 0.845f32, 0.714f32], [2.28f32, 0.623f32, 0.61f32, 0.71f32, 0.826f32, 0.667f32]]
+    var mesh: Surface = zero()
+    // Start on the left sill and walk over the roof to the right sill.
+    ring := 24usize
+    for i in 0usize..len(rows) {
+        row := rows[i]
+        a := i
+        b := i
+        if i > 0usize { a = i - 1usize }
+        if i + 1usize < len(rows) { b = i + 1usize }
+        span := rows[b][0] - rows[a][0]
+        slope := (rows[a][3usize + shape] - rows[b][3usize + shape]) / span
+        curve := (rows[a][1] - rows[b][1]) / span
+        w := row[1]
+        shoulder := row[2]
+        top := row[3usize + shape]
+        inset := (top - shoulder) * 0.238f32
+        // Half width, height, vertical component, transverse component.
+        half := [[w - 0.122f32, 0.175f32, -1.0f32, 0.1f32], [w - 0.04f32, 0.209f32, -0.42f32, 0.9f32], [w - 0.036f32, 0.264f32, 0.14f32, 1.0f32], [w - 0.048f32, 0.311f32, -0.21f32, 1.0f32], [w - 0.009f32, 0.515f32, -0.106f32, 1.0f32], [w, shoulder - 0.071f32, 0.09f32, 1.0f32], [w - 0.016f32, shoulder, 0.51f32, 1.0f32], [w - 0.06f32, shoulder + 0.026f32, 0.67f32, 1.0f32], [w - inset - 0.054f32, top - 0.088f32, 0.35f32, 1.0f32], [w - inset - 0.105f32, top - 0.037f32, 0.91f32, 0.65f32], [w - inset - 0.188f32, top - 0.016f32, 1.0f32, 0.128f32], [w * 0.37f32, top, 1.0f32, 0.027f32]]
+        for k in 0usize..ring {
+            sign := -1.0f32
+            j := k
+            if k >= 12usize { sign = 1.0f32; j = ring - k - 1usize }
+            q := half[j]
+            dx := curve * q[3]
+            if j >= 8usize { dx = dx + slope * q[2] }
+            mesh.point(scene.xyz(row[0], q[1], sign * q[0]), dx, q[2], sign * q[3])
+            if i + 1usize < len(rows) {
+                mesh.join(i * ring + k, i * ring + (k + 1usize) % ring, ring)
+            }
+        }
+    }
+    for end in [0usize, len(rows) - 1usize] {
+        root := mesh.count
+        sign := -1.0f32
+        if end > 0usize { sign = 1.0f32 }
+        mesh.point(scene.xyz(rows[end][0], 0.455f32, 0.0f32), sign, 0.0f32, 0.0f32)
+        for j in 0usize..ring {
+            p := mesh.v[end * ring + j].position
+            mesh.point(p, sign, 0.0f32, 0.0f32)
+            a := root + 1usize + j
+            b := root + 1usize + (j + 1usize) % ring
+            if end > 0usize { mesh.triangle(root, a, b) } else { mesh.triangle(root, b, a) }
+        }
+    }
+    for side in [-1.0f32, 1.0f32] {
+        mesh.oval(scene.xyz(0.772f32, 0.904f32, 0.931f32 * side), scene.xyz(0.08f32, 0.037f32, 0.127f32))
+        mesh.oval(scene.xyz(0.759f32, 0.95f32, 1.032f32 * side), scene.xyz(0.097f32, 0.075f32, 0.147f32))
+        for x in [-1.036f32, -0.023f32] {
+            mesh.oval(scene.xyz(x, 0.763f32, 0.927f32 * side), scene.xyz(0.092f32, 0.018f32, 0.024f32))
+        }
+        if shape == 1usize {
+            mesh.oval(scene.xyz(-0.85f32, 1.698f32, 0.551f32 * side), scene.xyz(1.03f32, 0.066f32, 0.04f32))
+        }
+    }
+    if shape == 1usize { mesh.oval(scene.xyz(-2.011f32, 1.634f32, 0.0f32), scene.xyz(0.217f32, 0.045f32, 0.726f32)) }
+    return s.indexed(scene.geometry(id), mesh.v[:mesh.count], mesh.ix[:mesh.n])
+}
+
+// One fixed set of profiles for the rotunda, four copper domes and
+// lanterns. Heights are above the local grade or the individual spring
+// lines. The centre drum has a 78 ft 6 in exterior diameter.
+func domeProfiles(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    drum := [[26.0f32, 15.42f32], [28.88f32, 15.42f32], [29.21f32, 15.77f32], [29.54f32, 15.77f32], [29.72f32, 12.33f32], [31.86f32, 12.33f32], [32.35f32, 12.78f32], [32.87f32, 12.78f32], [33.02f32, 11.96f32], [42.73f32, 11.96f32], [43.14f32, 12.83f32], [43.46f32, 13.36f32], [43.97f32, 13.36f32], [44.04f32, 11.83f32], [48.76f32, 11.83f32], [49.07f32, 12.33f32], [49.52f32, 12.33f32], [49.77f32, 12.81f32], [50.14f32, 12.81f32], [50.32f32, 12.23f32], [51.7f32, 12.23f32]]
+    profile(s, 44u32, 48usize, drum)?
+    shell := [[0.0f32, 12.21f32], [0.31f32, 12.31f32], [2.4f32, 12.2f32], [4.8f32, 11.78f32], [6.6f32, 11.19f32], [8.24f32, 10.46f32], [9.9f32, 9.53f32], [11.4f32, 8.31f32], [12.68f32, 7.01f32], [13.69f32, 5.66f32], [14.46f32, 4.22f32], [15.2f32, 2.31f32]]
+    profile(s, 45u32, 96usize, shell)?
+    lantern := [[-1.1f32, 3.96f32], [-0.56f32, 3.28f32], [0.0f32, 3.01f32], [0.47f32, 2.98f32], [0.6f32, 3.27f32], [0.91f32, 3.27f32], [1.09f32, 2.32f32], [6.6f32, 2.32f32], [6.75f32, 2.95f32], [7.15f32, 3.13f32], [7.36f32, 3.31f32], [7.6f32, 3.31f32], [7.86f32, 2.6f32]]
+    profile(s, 46u32, 36usize, lantern)?
+    finial := [[7.8f32, 2.76f32], [8.18f32, 2.72f32], [8.72f32, 2.56f32], [9.24f32, 2.21f32], [9.79f32, 1.61f32], [10.21f32, 0.68f32], [10.82f32, 0.45f32], [11.07f32, 0.84f32], [11.41f32, 0.91f32], [11.81f32, 0.82f32], [12.2f32, 0.51f32], [12.37f32, 0.16f32], [15.14f32, 0.11f32], [15.47f32, 0.31f32], [15.79f32, 0.105f32], [17.02f32, 0.021f32]]
+    profile(s, 47u32, 24usize, finial)?
+    // Annular frames stand proud of the dome and cast their own shadows.
+    rim := [[-1.45f32, 1.44f32], [0.08f32, 1.44f32], [0.23f32, 1.56f32], [0.36f32, 1.53f32], [0.49f32, 1.29f32], [0.35f32, 1.14f32], [0.42f32, 1.06f32], [0.37f32, 0.93f32], [-0.63f32, 0.93f32]]
+    profile(s, 48u32, 32usize, rim)?
+    pane := [[-0.11f32, 1.04f32], [0.125f32, 1.04f32], [0.13f32, 0.0f32]]
+    return profile(s, 49u32, 32usize, pane)
+}
+
+func rotunda(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    // Broad clipped corners, railing and projecting caps above the
+    // roof hips. The circular drum sits inside this polygonal deck.
+    platform := [[26.0f32, 16.42f32], [29.22f32, 16.42f32], [29.32f32, 16.69f32], [29.52f32, 16.69f32], [29.54f32, 0.0f32]]
+    profile(s, 712u32, 8usize, platform)?
+    turned(s, 31u32, 713u32, 712u32, zinc, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32)?
+    for k in 0usize..8usize {
+        t := f32(k) / 8.0f32
+        for y in [29.94f32, 30.62f32] {
+            facade(b, bronze, 0.0f32, 0.0f32, t, 0.0f32, y, 15.22f32, 12.64f32, 0.087f32, 0.115f32)
+        }
+        for j in 0usize..18usize {
+            facade(b, bronze, 0.0f32, 0.0f32, t, f32(j) * 0.7f32 - 5.95f32, 30.12f32, 15.22f32, 0.092f32, 1.16f32, 0.103f32)
+        }
+        facade(b, cream, 0.0f32, 0.0f32, t, 6.18f32, 30.03f32, 15.01f32, 0.63f32, 1.32f32, 0.55f32)
+    }
+    turned(s, 31u32, 50u32, 44u32, cream, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32)?
+    for i in 0usize..12usize {
+        t := f32(i) / 12.0f32
+        arched(b, 0.0f32, 0.0f32, t, 0.0f32, 33.94f32, 12.04f32, 2.91f32, 6.17f32)
+        arched(b, 0.0f32, 0.0f32, t, 0.0f32, 44.62f32, 11.89f32, 2.36f32, 2.4f32)
+        facade(b, chalk, 0.0f32, 0.0f32, t, 0.0f32, 36.86f32, 12.28f32, 2.99f32, 0.18f32, 0.16f32)
+        // Paired columns straddle each projecting sandstone buttress.
+        mid := t + 1.0f32 / 24.0f32
+        facade(b, stone, 0.0f32, 0.0f32, mid, 0.0f32, 37.26f32, 12.57f32, 2.65f32, 13.1f32, 1.36f32)
+        facade(b, cream, 0.0f32, 0.0f32, mid, 0.0f32, 37.22f32, 13.27f32, 1.92f32, 12.72f32, 0.36f32)
+        for side in [-1.0f32, 1.0f32] {
+            facade(b, cream, 0.0f32, 0.0f32, mid, side * 1.04f32, 37.82f32, 13.53f32, 0.65f32, 9.45f32, 0.7f32)
+            facade(b, chalk, 0.0f32, 0.0f32, mid, side * 1.04f32, 37.8f32, 13.89f32, 0.33f32, 9.28f32, 0.12f32)
+            facade(b, chalk, 0.0f32, 0.0f32, mid, side * 1.04f32, 42.15f32, 13.58f32, 0.96f32, 0.69f32, 0.98f32)
+            facade(b, soffit, 0.0f32, 0.0f32, mid, side * 1.04f32, 33.36f32, 13.59f32, 0.82f32, 0.76f32, 0.91f32)
+        }
+        for y in [32.68f32, 42.69f32, 43.59f32] { facade(b, chalk, 0.0f32, 0.0f32, mid, 0.0f32, y, 13.11f32, 3.64f32, 0.49f32, 2.25f32) }
+        facade(b, stone, 0.0f32, 0.0f32, mid, 0.0f32, 46.53f32, 11.88f32, 2.07f32, 4.91f32, 0.77f32)
+        for k in 0usize..8usize {
+            a := t + f32(k) / 96.0f32
+            facade(b, chalk, 0.0f32, 0.0f32, a, 0.0f32, 49.42f32, 12.39f32, 0.35f32, 0.51f32, 0.55f32)
+            facade(b, verdigris, 0.0f32, 0.0f32, a, 0.0f32, 51.02f32, 12.22f32, 0.84f32, 1.36f32, 0.19f32)
+            facade(b, gold, 0.0f32, 0.0f32, a, 0.0f32, 51.02f32, 12.38f32, 0.09f32, 1.06f32, 0.11f32)
+        }
+    }
+    return b.send(s, 31u32)
+}
+
+func statehouse(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    domeProfiles(s)?
+    rotunda(s, b)?
+    for j in 0usize..5usize {
+        x := 0.0f32
+        z := 0.0f32
+        spring := 51.6f32
+        r := 1.0f32
+        h := 1.0f32
+        bays := 12usize
+        metal := gold
+        if j > 0usize {
+            x = 19.8f32
+            z = 45.38f32
+            if j % 2usize == 0usize { x = -x }
+            if j > 2usize { z = -z }
+            spring = 28.82f32
+            r = 0.5f32
+            h = 0.582f32
+            bays = 8usize
+            metal = verdigris
+            pavilion(s, b, x, z)?
+        }
+        foot := spring + 15.2f32 * r
+        id := 51u32 + 3u32 * u32(j)
+        turned(s, 31u32, id, 45u32, metal, x, spring, z, r, r)?
+        turned(s, 31u32, id + 1u32, 46u32, chalk, x, foot, z, r, h)?
+        turned(s, 31u32, id + 2u32, 47u32, gold, x, foot, z, r, h)?
+        for i in 0usize..bays {
+            t := f32(i) / f32(bays)
+            mid := t + 0.5f32 / f32(bays)
+            a := wave(t)
+            c := wave(t + 0.25f32)
+            // Rotate the frame's Y axis outwards. Each frame and glass
+            // disk sit perpendicular to the ground like dormer windows.
+            q := scene.quat(wave(t * 0.5f32 + 0.25f32) * 0.707107f32, wave(t * 0.5f32) * 0.707107f32, -wave(t * 0.5f32) * 0.707107f32, wave(t * 0.5f32 + 0.25f32) * 0.707107f32)
+            for k in 0usize..2usize {
+                node := scene.node(720u32 + u32(j) * 24u32 + u32(i) * 2u32 + u32(k))
+                m := metal
+                if k == 1usize { m = black }
+                s.mesh(node, scene.node(31u32), scene.geometry(48u32 + u32(k)), scene.material(m))?
+                s.transform(node, scene.trs(scene.xyz(x + a * 11.98f32 * r, spring + 5.68f32 * r, z + c * 11.98f32 * r), q, scene.uniform(r)))?
+            }
+            facade(b, metal, x, z, t, 0.0f32, spring + 4.43f32 * r, 12.11f32 * r, 3.23f32 * r, 0.47f32 * r, 0.55f32 * r)
+            facade(b, gold, x, z, t, 0.0f32, spring + 7.32f32 * r, 11.94f32 * r, 0.46f32 * r, 0.67f32 * r, 0.38f32 * r)
+            // Gilded brow, sill and crest above the projecting window.
+            for dir in [-1.0f32, 1.0f32] {
+                facade(b, metal, x, z, t, dir * 1.281f32 * r, spring + 5.16f32 * r, 12.064f32 * r, 0.35f32 * r, 1.45f32 * r, 0.61f32 * r)
+                facade(b, gold, x, z, t, dir * 0.254f32 * r, spring + 7.19f32 * r, 11.99f32 * r, 0.28f32 * r, 0.29f32 * r, 0.57f32 * r)
+            }
+            facade(b, metal, x, z, t, 0.0f32, spring + 4.13f32 * r, 12.15f32 * r, 2.96f32 * r, 0.19f32 * r, 0.51f32 * r)
+            facade(b, gold, x, z, t, 0.0f32, spring + 7.83f32 * r, 11.94f32 * r, 0.12f32 * r, 0.54f32 * r, 0.18f32 * r)
+            for k in 0usize..7usize {
+                u := (f32(k) - 3.0f32) * 0.15f32
+                facade(b, chalk, x, z, t, u * r, foot + (6.07f32 + sqrt(0.25f32 - u * u)) * h, 2.485f32 * r, 0.16f32 * r, 0.27f32 * h, 0.18f32 * r)
+            }
+            facade(b, chalk, x, z, t, 0.0f32, foot + 3.95f32 * h, 2.503f32 * r, 0.072f32 * r, 4.97f32 * h, 0.112f32 * r)
+            facade(b, glass, x, z, t, 0.0f32, foot + 3.93f32 * h, 2.36f32 * r, 0.96f32 * r, 4.62f32 * h, 0.22f32 * r)
+            facade(b, chalk, x, z, t, 0.0f32, foot + 4.26f32 * h, 2.49f32 * r, 1.08f32 * r, 0.14f32 * h, 0.18f32 * r)
+            facade(b, chalk, x, z, mid, 0.0f32, foot + 3.77f32 * h, 2.55f32 * r, 0.29f32 * r, 5.41f32 * h, 0.61f32 * r)
+            facade(b, chalk, x, z, mid, 0.0f32, foot + 6.49f32 * h, 2.64f32 * r, 0.59f32 * r, 0.6f32 * h, 0.69f32 * r)
+            facade(b, bronze, x, z, t, 0.0f32, foot + 1.74f32 * h, 3.08f32 * r, 1.74f32 * r, 0.105f32 * h, 0.11f32 * r)
+            facade(b, bronze, x, z, mid, 0.0f32, foot + 1.34f32 * h, 3.08f32 * r, 0.089f32 * r, 0.93f32 * h, 0.09f32 * r)
+            if i % 2usize == 0usize {
+                for k in 0usize..6usize {
+                    u := f32(k) / 5.0f32
+                    y := 13.65f32 - 0.87f32 * (u - 0.53f32) * (u - 0.53f32)
+                    facade(b, gold, x, z, t, 0.0f32, foot + y * h, (0.17f32 + u * 1.44f32) * r, 0.12f32 * r, 0.14f32 * h, 0.33f32 * r)
+                    facade(b, gold, x, z, t, 0.0f32, foot + (12.17f32 + u * 1.35f32) * h, (0.42f32 + 0.51f32 * u * u) * r, 0.138f32 * r, 0.32f32 * h, 0.21f32 * r)
+                }
+                facade(b, gold, x, z, t, 0.0f32, foot + 13.34f32 * h, 1.67f32 * r, 0.31f32 * r, 0.58f32 * h, 0.33f32 * r)
+            }
+        }
+        b.send(s, 31u32)?
+    }
+    return Ok(())
+}
+
+// Cross-sections follow the dam crest. The downstream hydraulic jump
+// breaks into ridges before it merges with the reflective river sheet.
+func spillway(s: edit[scene.Writer], banks: view[]u8) -> Result[(), scene.Error] {
+    var verts: [8481]scene.Vertex = zero()
+    var faces: [49152]u32 = zero()
+    var n: usize = 0usize
+    for i in 0usize..257usize {
+        x := 59.0f32 + f32(i) * 0.49f32
+        z := -451.0f32 - (x - 120.0f32) * 0.137f32 + (x - 120.0f32) * (x - 120.0f32) * 0.00235f32
+        for j in 0usize..33usize {
+            v := f32(j) / 32.0f32
+            d := 15.0f32 * v - 2.4f32
+            noise := wave(0.393f32 * f32(i) + 0.29f32 * f32(j)) + wave(0.102f32 * f32(i) + 0.16f32 * f32(j))
+            y := (1.0f32 - v) * (0.48f32 + 0.175f32 * noise) - 0.13f32
+            if d < 2.0f32 { y = 1.1f32 - 0.11f32 * d * d + 0.04f32 * noise }
+            if j == 0usize { y = -0.13f32 }
+            m := i * 33usize + j
+            verts[m] = scene.vertex(scene.xyz(x, y, z + d), scene.xyz(0.0f32, 1.0f32, 0.0f32))
+            if i < 256usize && j < 32usize {
+                for offset in [0u32, 1u32, 33u32, 1u32, 34u32, 33u32] {
+                    faces[n] = u32(m) + offset
+                    n = n + 1usize
+                }
+            }
+        }
+    }
+    s.indexed(scene.geometry(94u32), verts[:8481usize], faces)?
+    s.mesh(scene.node(95u32), scene.root(), scene.geometry(94u32), scene.material(chalk))?
+    // Low planting beds along the banks and at both bridge landings.
+    var shrubs: [480]scene.Matrix = zero()
+    plantIndex := 0usize
+    for side in [-1.0f32, 1.0f32] {
+        edge := bankLine(side)
+        for i in 0usize..240usize {
+            k := f32(i)
+            t := k * 0.173f32 + 0.26f32 * side + 1.0f32
+            z := -576.0f32 + 1.27f32 * k + 1.46f32 * wave(t * 2.67f32)
+            // Leave a gap at the two ends of the pedestrian bridge.
+            landing := -493.0f32 - 8.6f32 * side
+            if z < landing { z = z - 7.5f32 } else { z = z + 7.5f32 }
+            q := (z + 750.0f32) / 50.0f32
+            j := usize(q)
+            center := edge[j] + (edge[j + 1usize] - edge[j]) * (q - f32(j))
+            x := center + side * (9.16f32 + 2.15f32 * wave(t) + 1.32f32 * wave(t * 0.472f32))
+            y := surfaceGrade(banks, (x + 3070.0f32) / 8.0f32 - 383.0f32, (z + 2046.0f32) / 8.0f32 - 178.0f32, 40usize)
+            h := 2.36f32 + 0.96f32 * wave(t * 0.273f32) + 0.74f32 * wave(t * 1.331f32)
+            width := 0.293f32 + 0.079f32 * wave(t * 0.89f32)
+            shrubs[plantIndex] = scene.matrix(scene.trs(scene.xyz(x, y - h * 0.37f32, z), yaw(t), scene.xyz(width, h * 0.126f32, width * 0.93f32)))
+            plantIndex = plantIndex + 1usize
+        }
+    }
+    return s.instances(scene.node(96u32), scene.root(), scene.geometry(889u32), scene.material(leaf), shrubs)
+}
+
+// Limit slopes at extrema. A uniform Catmull-Rom spline can overshoot
+// below the river when a fast dive meets a nearly level run.
+func rate(a: f32, b: f32) -> f32 {
+    if a * b <= 0.0f32 { return 0.0f32 }
+    return 2.0f32 * a * b / (a + b)
+}
+
+// Seconds, east, elevation, south, heading, pitch, bank, vertical lens angle.
+// Keep heading unwrapped during the corkscrew past the crown.
+func actionPose(t: f32) -> [8]f32 {
+    var track: [24][8]f32 = zero()
+    n := 0usize
+    if t < 30.0f32 {
+        n = 20usize
+        track[0usize] = [0.0f32, -243.806f32, 228.0f32, -34.646f32, 174.0f32, -9.0f32, 0.0f32, 0.57f32]
+        track[1usize] = [4.75f32, -282.734f32, 222.0f32, -59.176f32, 172.0f32, -12.0f32, 2.0f32, 0.57f32]
+        track[2usize] = [6.25f32, -297.926f32, 220.0f32, -65.358f32, 169.0f32, -18.0f32, 4.0f32, 0.61f32]
+        track[3usize] = [7.5f32, -312.054f32, 217.0f32, -67.684f32, 165.0f32, -41.0f32, 13.0f32, 0.74f32]
+        track[4usize] = [8.8f32, -330.47f32, 182.0f32, -66.752f32, 163.0f32, -66.0f32, 19.0f32, 0.96f32]
+        track[5usize] = [10.4f32, -353.872f32, 89.0f32, -61.332f32, 165.0f32, -64.0f32, 0.0f32, 1.1f32]
+        track[6usize] = [11.5f32, -375.08f32, 36.0f32, -55.48f32, 167.0f32, -37.0f32, -9.0f32, 1.13f32]
+        track[7usize] = [12.4f32, -393.5556f32, 18.0f32, -51.0044f32, 166.0f32, -12.0f32, -5.0f32, 1.07f32]
+        track[8usize] = [13.125f32, -411.9248f32, 14.25f32, -46.1432f32, 165.0f32, -2.0f32, 0.0f32, 1.0f32]
+        track[9usize] = [14.8f32, -460.7696f32, 13.52f32, -31.4204f32, 164.0f32, 1.0f32, 3.0f32, 0.97f32]
+        track[10usize] = [16.875f32, -525.6768f32, 13.1f32, -14.7552f32, 167.0f32, 2.0f32, -4.0f32, 1.01f32]
+        track[11usize] = [18.7f32, -585.099f32, 13.95f32, 2.99f32, 164.0f32, 4.0f32, 4.0f32, 0.99f32]
+        track[12usize] = [19.9f32, -625.6402f32, 14.9f32, 13.9692f32, 170.0f32, 9.0f32, 7.0f32, 1.01f32]
+        track[13usize] = [20.625f32, -649.82f32, 17.0f32, 20.33f32, 187.0f32, 27.0f32, 16.0f32, 1.03f32]
+        track[14usize] = [21.9f32, -687.848f32, 54.0f32, 32.898f32, 231.0f32, 65.0f32, 27.0f32, 1.12f32]
+        track[15usize] = [23.2f32, -719.926f32, 127.0f32, 40.712f32, 275.0f32, 55.0f32, 20.0f32, 1.06f32]
+        track[16usize] = [24.6f32, -749.578f32, 194.0f32, 38.52f32, 307.0f32, -3.0f32, 8.0f32, 0.93f32]
+        track[17usize] = [26.25f32, -781.06f32, 240.0f32, 10.898f32, 346.0f32, -36.0f32, -10.0f32, 0.88f32]
+        track[18usize] = [28.0f32, -794.426f32, 254.0f32, -30.022f32, 374.0f32, -39.0f32, -14.0f32, 0.87f32]
+        track[19usize] = [30.0f32, -790.972f32, 251.0f32, -77.658f32, 403.0f32, -32.0f32, -7.0f32, 0.83f32]
+    } else if t < 50.625f32 {
+        n = 17usize
+        track[0usize] = [30.0f32, 90.0f32, 165.0f32, -707.0f32, 76.0f32, -21.0f32, -13.0f32, 0.78f32]
+        track[1usize] = [31.5f32, 113.0f32, 155.0f32, -671.0f32, 80.0f32, -39.0f32, -25.0f32, 0.93f32]
+        track[2usize] = [32.8f32, 123.0f32, 100.0f32, -631.0f32, 89.0f32, -50.0f32, -15.0f32, 1.04f32]
+        track[3usize] = [34.0f32, 115.0f32, 38.0f32, -580.0f32, 94.0f32, -26.0f32, 8.0f32, 1.08f32]
+        track[4usize] = [34.9f32, 112.0f32, 10.5f32, -537.0f32, 87.0f32, -9.0f32, 6.0f32, 1.09f32]
+        track[5usize] = [35.4f32, 115.0f32, 3.7f32, -511.0f32, 83.0f32, -1.0f32, 2.0f32, 1.12f32]
+        track[6usize] = [35.8f32, 118.0f32, 3.1f32, -489.0f32, 84.0f32, 1.0f32, -2.0f32, 1.1f32]
+        track[7usize] = [36.5f32, 121.0f32, 3.45f32, -451.0f32, 81.0f32, 1.0f32, -6.0f32, 1.03f32]
+        track[8usize] = [37.8f32, 134.0f32, 2.25f32, -379.0f32, 78.0f32, 2.0f32, -5.0f32, 0.98f32]
+        track[9usize] = [39.375f32, 155.0f32, 2.8f32, -286.0f32, 82.0f32, 1.0f32, 5.0f32, 1.04f32]
+        track[10usize] = [40.9f32, 161.0f32, 2.75f32, -201.0f32, 80.0f32, 0.0f32, -3.0f32, 1.07f32]
+        track[11usize] = [42.75f32, 182.0f32, 2.55f32, -96.0f32, 76.0f32, 2.0f32, -4.0f32, 1.06f32]
+        track[12usize] = [44.625f32, 215.0f32, 2.5f32, 5.0f32, 71.0f32, 4.0f32, -7.0f32, 1.04f32]
+        track[13usize] = [45.4f32, 229.0f32, 4.9f32, 46.0f32, 78.0f32, 13.0f32, 1.0f32, 1.04f32]
+        track[14usize] = [46.875f32, 244.0f32, 44.0f32, 112.0f32, 119.0f32, 15.0f32, 21.0f32, 0.96f32]
+        track[15usize] = [48.4f32, 222.0f32, 105.0f32, 164.0f32, 157.0f32, -9.0f32, 10.0f32, 0.86f32]
+        track[16usize] = [50.625f32, 165.0f32, 164.0f32, 205.0f32, 189.0f32, -10.0f32, 0.0f32, 0.74f32]
+    } else {
+        n = 5usize
+        track[0usize] = [50.625f32, 1440.0f32, 107.0f32, -443.0f32, 156.0f32, 0.0f32, -10.0f32, 0.85f32]
+        track[1usize] = [52.6f32, 1462.0f32, 115.0f32, -395.0f32, 181.0f32, -6.0f32, -4.0f32, 0.8f32]
+        track[2usize] = [56.25f32, 1568.0f32, 144.0f32, -335.0f32, 197.0f32, -17.8f32, 2.0f32, 0.735f32]
+        track[3usize] = [58.3f32, 1611.0f32, 154.0f32, -320.0f32, 198.0f32, -18.45f32, 1.0f32, 0.748f32]
+        track[4usize] = [60.0f32, 1616.0f32, 155.0f32, -318.0f32, 198.0f32, -18.45f32, 0.0f32, 0.75f32]
+    }
+    i := 0usize
+    for j in 1usize..n - 1usize {
+        if t >= track[j][0usize] { i = j }
+    }
+    a := track[i]
+    b := track[i + 1usize]
+    span := b[0usize] - a[0usize]
+    u := (t - a[0usize]) / span
+    v := 1.0f32 - u
+    var p: [8]f32 = zero()
+    for k in 1usize..8usize {
+        d := (b[k] - a[k]) / span
+        m := d
+        r := d
+        if i > 0usize {
+            left := track[i - 1usize]
+            m = rate((a[k] - left[k]) / (a[0usize] - left[0usize]), d)
+        }
+        if i + 2usize < n {
+            right := track[i + 2usize]
+            r = rate(d, (right[k] - b[k]) / (right[0usize] - b[0usize]))
+        }
+        p[k] = a[k] + (b[k] - a[k]) * u * u * (1.0f32 + 2.0f32 * v) + span * u * v * (v * m - u * r)
+    }
+    return p
+}
+
+func freefall(s: edit[scene.Writer], f: view[Flight], aspect: f32) -> Result[(), scene.Error] {
+    p := actionPose(f.seconds)
+    yawAngle := 2.0f32 + (p[4usize] + f.look) / 360.0f32
+    tilt := 1.0f32 + p[5usize] / 360.0f32
+    reach := 100.0f32 * wave(tilt + 0.25f32)
+    eye := scene.xyz(p[1usize], p[2usize], p[3usize])
+    aim := scene.xyz(eye.x + reach * wave(yawAngle + 0.25f32), eye.y + 100.0f32 * wave(tilt), eye.z + reach * wave(yawAngle))
+    angle := p[7usize]
+    if aspect < 1.5f32 { angle = angle + (1.5f32 - aspect) * 0.41f32 }
+    s.transform(scene.node(36u32), scene.translation(scene.xyz(p[6usize] * 0.017453293f32, 0.0f32, 0.0f32)))?
+    return s.camera(scene.node(3u32), eye, aim, angle, 0.26f32, 6800.0f32)
+}
+
+// The low pass needs metre-scale features. This is an illustrative
+// streetscape in the avenue's local axes, with east along +X.
+const asphalt: u32 = 22u32
+const signal: u32 = 23u32
+const signage: u32 = 24u32
+const headlamp: u32 = 25u32
+
+// Group the bays in pairs and vary the rhythm of the entries by block.
+// Dimensions are relative to the street deck, with the walk at +0.32 m.
+func shopfronts(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    s.group(scene.node(39u32), scene.node(37u32))?
+    var block: usize = 0usize
+    for start in [-107.0f32, 0.0f32, 107.0f32, 211.0f32] {
+        for side in [-1.0f32, 1.0f32] {
+            // The north and south walls follow different building lines.
+            z := 11.62f32
+            if side < 0.0f32 {
+                if start == 0.0f32 { z = 10.48f32 }
+                if start == 107.0f32 { z = 10.9f32 }
+            }
+            for j in 0usize..8usize {
+                x := start + 16.75f32 + f32(j) * 10.0f32
+                kind := (j / 2usize + block * 3usize) % 4usize
+                wall := soffit
+                frame := black
+                if kind == 1usize { wall = cream }
+                if kind == 2usize {
+                    wall = stone
+                    frame = bronze
+                }
+                if kind == 3usize { wall = zinc }
+                entry := (j + block) % 2usize == 0usize
+                b.box(wall, x, 4.27f32, side * (z + 1.68f32), 10.0f32, 0.89f32, 4.19f32)
+                b.box(frame, x, 3.81f32, side * (z - 0.12f32), 10.0f32, 0.12f32, 0.53f32)
+                b.box(wall, x, 4.72f32, side * (z - 0.23f32), 10.0f32, 0.17f32, 0.64f32)
+                // Shallow pilasters with a darker plinth, stone returns and paving joints.
+                for edge in [-1.0f32, 1.0f32] {
+                    u := x + 4.78f32 * edge
+                    b.box(wall, u, 2.13f32, side * (z + 0.82f32), 0.44f32, 3.58f32, 2.37f32)
+                    b.box(black, u, 0.59f32, side * (z - 0.22f32), 0.46f32, 0.54f32, 0.38f32)
+                }
+                for k in 0usize..4usize {
+                    b.box(zinc, x - 5.0f32 + 2.5f32 * f32(k), 0.32f32, side * 10.0f32, 0.024f32, 0.012f32, 3.7f32)
+                }
+                for k in 0usize..5usize {
+                    u := x + (f32(k) - 2.0f32) * 1.82f32
+                    b.box(glass, u, 3.27f32, side * z, 1.81f32, 1.0f32, 0.06f32)
+                    b.box(frame, u - 0.91f32, 2.05f32, side * (z - 0.043f32), 0.078f32, 3.48f32, 0.16f32)
+                    if k == 2usize && entry {
+                        for edge in [-1.0f32, 1.0f32] {
+                            b.box(frame, u + edge * 0.87f32, 1.54f32, side * (z + 0.103f32), 0.094f32, 2.44f32, 0.41f32)
+                            b.box(glass, u + edge * 0.43f32, 1.54f32, side * (z + 0.24f32), 0.84f32, 2.42f32, 0.06f32)
+                            b.box(bronze, u + edge * 0.12f32, 1.48f32, side * (z + 0.125f32), 0.041f32, 0.77f32, 0.065f32)
+                        }
+                        b.box(frame, u, 1.54f32, side * (z + 0.197f32), 0.083f32, 2.44f32, 0.08f32)
+                        b.box(zinc, u, 0.35f32, side * z, 1.83f32, 0.07f32, 0.68f32)
+                    } else {
+                        b.box(glass, u, 1.63f32, side * z, 1.82f32, 2.25f32, 0.074f32)
+                        b.box(frame, u, 0.44f32, side * (z - 0.05f32), 1.82f32, 0.25f32, 0.24f32)
+                    }
+                }
+                b.box(frame, x, 2.76f32, side * (z - 0.025f32), 9.2f32, 0.11f32, 0.27f32)
+                if entry {
+                    // Paired fascia and blade in atlas order. The blade hangs
+                    // beyond the canopy edge on two steel standoffs.
+                    u := x + 4.78f32
+                    b.box(signage, x, 4.27f32, side * (z - 0.48f32), 6.2f32, 0.76f32, 0.12f32)
+                    b.box(signage, u, 3.84f32, side * (z - 1.29f32), 0.19f32, 1.28f32, 1.28f32)
+                    for h in [3.41f32, 4.27f32] {
+                        b.box(black, u, h, side * (z - 0.51f32), 0.088f32, 0.074f32, 0.48f32)
+                    }
+                    width := 4.32f32
+                    if kind == 1usize || kind == 3usize { width = 8.85f32 }
+                    b.box(frame, x, 3.15f32, side * (z - 0.88f32), width, 0.14f32, 1.85f32)
+                    b.box(zinc, x, 3.25f32, side * (z - 1.78f32), width, 0.16f32, 0.085f32)
+                    for edge in [-1.0f32, 1.0f32] {
+                        b.box(frame, x + edge * width * 0.4f32, 3.58f32, side * (z - 1.46f32), 0.042f32, 0.76f32, 0.042f32)
+                        b.box(headlamp, x + edge * 1.25f32, 3.07f32, side * (z - 1.13f32), 0.165f32, 0.03f32, 0.165f32)
+                    }
+                }
+            }
+            block = block + 1usize
+        }
+    }
+    return b.send(s, 39u32)
+}
+
+// Curbside objects use the same deck datum as the tree grates. Keep
+// the long axis of the benches parallel to the street, facing the shops.
+func bench(b: edit[Batch], x: f32, side: f32) {
+    for j in 0usize..6usize {
+        b.box(bronze, x, 0.77f32, side * (8.41f32 + f32(j) * 0.086f32), 1.92f32, 0.045f32, 0.076f32)
+    }
+    for j in 0usize..4usize {
+        b.box(bronze, x, 0.924f32 + f32(j) * 0.093f32, side * (8.403f32 - f32(j) * 0.014f32), 1.92f32, 0.078f32, 0.042f32)
+    }
+    for dir in [-1.0f32, 1.0f32] {
+        u := x + dir * 0.76f32
+        b.box(black, u, 0.348f32, side * 8.61f32, 0.13f32, 0.056f32, 0.51f32)
+        b.box(black, u, 0.54f32, side * 8.61f32, 0.082f32, 0.39f32, 0.14f32)
+        b.box(black, u, 0.72f32, side * 8.60f32, 0.081f32, 0.069f32, 0.59f32)
+        b.box(black, u, 0.961f32, side * 8.337f32, 0.065f32, 0.53f32, 0.058f32)
+        b.box(black, u, 0.9f32, side * 8.78f32, 0.048f32, 0.23f32, 0.05f32)
+        b.box(black, u, 1.015f32, side * 8.59f32, 0.055f32, 0.052f32, 0.51f32)
+    }
+    b.box(leaf, x, 0.331f32, side * 8.61f32, 2.74f32, 0.002f32, 1.09f32)
+}
+
+// Three inverted U stands with bolted shoes and a bent steel top.
+func cycleStands(b: edit[Batch], x: f32, side: f32) {
+    for offset in [-0.94f32, 0.0f32, 0.94f32] {
+        u := x + offset
+        z := side * 8.64f32
+        for dir in [-1.0f32, 1.0f32] {
+            b.box(zinc, u, 0.34f32, z + dir * 0.291f32, 0.14f32, 0.04f32, 0.14f32)
+            b.box(verdigris, u, 0.66f32, z + dir * 0.291f32, 0.054f32, 0.64f32, 0.054f32)
+        }
+        for i in 0usize..10usize {
+            t := f32(i) * 0.05f32
+            a := scene.xyz(u, 0.98f32 + 0.291f32 * wave(t), z + 0.291f32 * wave(t + 0.25f32))
+            c := scene.xyz(u, 0.98f32 + 0.291f32 * wave(t + 0.05f32), z + 0.291f32 * wave(t + 0.30f32))
+            beam(b, verdigris, a, c, 0.052f32, 0.052f32)
+        }
+        b.box(leaf, u, 0.331f32, z, 0.68f32, 0.002f32, 1.07f32)
+    }
+}
+
+func streetFurniture(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    parent := scene.node(930u32)
+    s.group(parent, scene.node(37u32))?
+    // Hollow rolled lip, liner, recessed foot and separate vertical ribs.
+    liner := [[0.0f32, 0.26f32], [0.083f32, 0.26f32], [0.11f32, 0.314f32], [0.81f32, 0.314f32], [0.82f32, 0.344f32], [0.89f32, 0.344f32], [0.92f32, 0.292f32], [0.92f32, 0.218f32], [0.76f32, 0.212f32], [0.76f32, 0.001f32]]
+    profile(s, 931u32, 24usize, liner)?
+    barrel := [[0.0f32, 0.184f32], [0.065f32, 0.184f32], [0.086f32, 0.132f32], [0.58f32, 0.132f32], [0.59f32, 0.173f32], [0.65f32, 0.173f32], [0.66f32, 0.145f32], [0.73f32, 0.117f32], [0.78f32, 0.052f32], [0.78f32, 0.001f32]]
+    profile(s, 932u32, 20usize, barrel)?
+    s.standard(scene.material(933u32), scene.rgb(0.73f32, 0.076f32, 0.023f32), 0.42f32, 0.23f32)?
+    var bins: [8]scene.Matrix = zero()
+    var hydrants: [8]scene.Matrix = zero()
+    var n: usize = 0usize
+    for start in [-107.0f32, 0.0f32, 107.0f32, 211.0f32] {
+        for side in [-1.0f32, 1.0f32] {
+            seat := start + 31.0f32
+            rack := start + 51.0f32
+            tap := start + 80.5f32
+            stop := start + 73.0f32
+            if n % 4usize == 1usize || n % 4usize == 2usize {
+                seat = start + 51.0f32
+                rack = start + 72.0f32
+                tap = start + 13.0f32
+                stop = start + 30.0f32
+            }
+            // Leave the parked car at +80 clear of the hydrant.
+            if start == 0.0f32 && side > 0.0f32 { tap = start + 13.0f32 }
+            bench(b, seat, side)
+            cycleStands(b, rack, side)
+            z := side * 8.64f32
+            bin := seat + 1.76f32
+            bins[n] = scene.matrix(scene.trs(scene.xyz(bin, 0.32f32, z), scene.identity_rotation(), scene.uniform(1.0f32)))
+            for i in 0usize..24usize {
+                t := f32(i) / 24.0f32
+                b.part(black, scene.xyz(bin + 0.313f32 * wave(t), 0.78f32, z + 0.313f32 * wave(t + 0.25f32)), yaw(t), scene.xyz(0.046f32, 0.71f32, 0.042f32))
+            }
+            b.box(leaf, bin, 0.331f32, z, 1.24f32, 0.002f32, 1.15f32)
+            hydrants[n] = scene.matrix(scene.trs(scene.xyz(tap, 0.32f32, z), scene.identity_rotation(), scene.uniform(1.0f32)))
+            b.box(gold, tap, 0.77f32, z, 0.445f32, 0.127f32, 0.127f32)
+            b.box(zinc, tap, 1.135f32, z, 0.073f32, 0.084f32, 0.073f32)
+            for dir in [-1.0f32, 1.0f32] {
+                b.box(black, tap + dir * 0.212f32, 0.77f32, z, 0.047f32, 0.148f32, 0.148f32)
+                b.box(zinc, tap + dir * 0.25f32, 0.77f32, z, 0.056f32, 0.061f32, 0.061f32)
+            }
+            b.box(leaf, tap, 0.331f32, z, 0.86f32, 0.002f32, 0.69f32)
+            if side < 0.0f32 {
+                // Transit flag and timetable face down the avenue.
+                b.box(zinc, stop, 1.78f32, z, 0.077f32, 2.92f32, 0.077f32)
+                b.box(black, stop, 0.41f32, z, 0.176f32, 0.18f32, 0.176f32)
+                b.box(black, stop, 2.83f32, z, 0.099f32, 0.88f32, 0.624f32)
+                b.box(lane, stop + 0.055f32, 2.83f32, z, 0.022f32, 0.84f32, 0.59f32)
+                b.box(zinc, stop + 0.048f32, 1.625f32, z, 0.095f32, 0.69f32, 0.352f32)
+                b.box(chalk, stop + 0.101f32, 1.625f32, z, 0.018f32, 0.62f32, 0.3f32)
+            } else {
+                // Pay station on the parking side, controls facing the walk.
+                b.box(black, stop, 1.13f32, z, 0.43f32, 1.62f32, 0.31f32)
+                b.box(zinc, stop, 0.39f32, z, 0.51f32, 0.14f32, 0.38f32)
+                b.box(zinc, stop, 1.95f32, z, 0.49f32, 0.09f32, 0.41f32)
+                b.box(glass, stop + 0.22f32, 1.71f32, z, 0.018f32, 0.35f32, 0.29f32)
+                b.box(soffit, stop, 1.37f32, z + 0.16f32, 0.36f32, 0.83f32, 0.041f32)
+                b.box(black, stop, 1.56f32, z + 0.19f32, 0.27f32, 0.19f32, 0.031f32)
+                b.box(black, stop, 1.17f32, z + 0.19f32, 0.22f32, 0.058f32, 0.035f32)
+            }
+            b.box(leaf, stop, 0.331f32, z, 0.75f32, 0.002f32, 0.57f32)
+            n = n + 1usize
+        }
+    }
+    s.instances(scene.node(934u32), parent, scene.geometry(931u32), scene.material(zinc), bins)?
+    s.instances(scene.node(935u32), parent, scene.geometry(932u32), scene.material(933u32), hydrants)?
+    return b.send(s, 930u32)
+}
+
+func avenue(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    site(s, 37u32, -645.0f32, 10.65f32, 19.0f32, 0.04285f32)?
+    s.standard(scene.material(asphalt), scene.rgb(0.07f32, 0.068f32, 0.064f32), 0.85f32, 0.0f32)?
+    s.standard(scene.material(signal), scene.rgb(0.01f32, 0.94f32, 0.34f32), 0.22f32, 0.0f32)?
+    s.standard(scene.material(signage), scene.rgb(0.1f32, 0.1f32, 0.1f32), 0.5f32, 0.0f32)?
+    s.standard(scene.material(headlamp), scene.rgb(1.0f32, 0.86f32, 0.64f32), 0.3f32, 0.0f32)?
+    b.box(asphalt, 100.0f32, 0.0f32, 0.0f32, 504.0f32, 0.38f32, 16.0f32)
+    for x in [-107.0f32, 0.0f32, 107.0f32, 211.0f32, 317.0f32] {
+        b.box(chalk, x + 13.5f32, 0.2f32, 0.0f32, 0.42f32, 0.02f32, 14.4f32)
+        for sign in [-1.0f32, 1.0f32] {
+            b.box(asphalt, x, 0.0f32, sign * 13.0f32, 16.0f32, 0.38f32, 10.0f32)
+
+            for j in 0usize..16usize {
+                b.box(chalk, x + 10.3f32 * sign, 0.2f32, f32(j) - 7.5f32, 3.0f32, 0.02f32, 0.49f32)
+            }
+            // Mast arms, backplates, lenses and signal boxes.
+            u := x - 9.0f32
+            b.box(zinc, u, 3.6f32, -8.7f32 * sign, 0.21f32, 7.2f32, 0.21f32)
+            b.box(zinc, u, 7.0f32, -4.5f32 * sign, 0.18f32, 0.16f32, 8.5f32)
+            for k in [1.65f32, 4.85f32] {
+                b.box(black, u, 6.46f32, -sign * k, 0.45f32, 1.32f32, 0.56f32)
+                b.box(signal, u + 0.24f32, 6.08f32, -sign * k, 0.045f32, 0.28f32, 0.28f32)
+            }
+        }
+    }
+    for start in [-107.0f32, 0.0f32, 107.0f32, 211.0f32] {
+        span := 107.0f32
+        if start == 107.0f32 { span = 104.0f32 }
+        x := start + span * 0.5f32
+        for sign in [-1.0f32, 1.0f32] {
+            b.box(chalk, x, 0.201f32, sign * 5.27f32, span - 28.0f32, 0.022f32, 0.103f32)
+            b.box(chalk, x, 0.202f32, sign * 7.47f32, span - 25.0f32, 0.024f32, 0.113f32)
+            b.box(soffit, x, 0.0f32, sign * 10.12f32, span - 16.0f32, 0.64f32, 4.3f32)
+            b.box(cream, x, 0.27f32, sign * 8.0f32, span - 16.0f32, 0.14f32, 0.27f32)
+            for j in 0usize..8usize {
+                p := start + 17.0f32 + 10.0f32 * f32(j)
+                b.box(chalk, p, 0.2f32, sign * 1.75f32, 3.3f32, 0.02f32, 0.14f32)
+                b.box(black, p, 0.2f32, sign * 7.78f32, 0.65f32, 0.019f32, 0.3f32)
+                if j % 3usize == 0usize {
+                    b.box(zinc, p, 3.93f32, sign * 8.49f32, 0.14f32, 7.56f32, 0.14f32)
+                    b.box(zinc, p, 7.71f32, sign * 7.6f32, 0.14f32, 0.125f32, 2.0f32)
+                    b.box(headlamp, p, 7.59f32, sign * 6.67f32, 0.41f32, 0.14f32, 0.95f32)
+                }
+            }
+        }
+    }
+    // A glass skywalk gives the pull-up a foreground wipe.
+    b.box(soffit, 55.0f32, 6.65f32, 0.0f32, 5.3f32, 0.63f32, 29.0f32)
+    b.box(zinc, 55.0f32, 9.98f32, 0.0f32, 5.4f32, 0.37f32, 29.0f32)
+    for side in [-1.0f32, 1.0f32] {
+        face := 55.0f32 + side * 2.5f32
+        b.box(black, face, 7.05f32, 0.0f32, 0.23f32, 0.22f32, 29.0f32)
+        b.box(black, face, 9.56f32, 0.0f32, 0.18f32, 0.15f32, 29.0f32)
+        b.box(zinc, face, 8.03f32, 0.0f32, 0.14f32, 0.075f32, 29.0f32)
+        b.box(bronze, face - side * 0.28f32, 8.08f32, 0.0f32, 0.074f32, 0.068f32, 29.0f32)
+        for i in 0usize..23usize {
+            v := (f32(i) - 11.0f32) * 1.27f32
+            b.box(glass, face, 8.42f32, v, 0.04f32, 2.69f32, 1.27f32)
+            b.box(black, face, 8.36f32, v - 0.635f32, 0.15f32, 2.9f32, 0.082f32)
+            if i % 3usize == 0usize {
+                b.box(soffit, face - side * 0.23f32, 8.36f32, v - 0.635f32, 0.18f32, 2.92f32, 0.18f32)
+                b.box(headlamp, face - side * 1.3f32, 9.76f32, v, 0.16f32, 0.09f32, 1.71f32)
+            }
+        }
+    }
+    for i in 0usize..16usize {
+        b.box(zinc, 55.0f32, 6.32f32, 1.84f32 * (f32(i) - 7.5f32), 5.32f32, 0.14f32, 0.16f32)
+    }
+    plantings(s, b)?
+    b.send(s, 37u32)?
+    shopfronts(s, b)?
+    return streetFurniture(s, b)
+}
+
+// Westbound traffic leaves the centre lane open for the camera. Parked
+// cars follow the same curb direction. Each model has its own batch.
+func streetCars(s: edit[scene.Writer], t: f32, setup: bool) -> Result[(), scene.Error] {
+    var wheels: [108]scene.Matrix = zero()
+    var bodies: [3][9]scene.Matrix = zero()
+    var shadows: [27]scene.Matrix = zero()
+    parked := [-71.0f32, -57.0f32, 26.0f32, 35.0f32, 80.0f32, 138.0f32, 145.0f32, 174.0f32, 252.0f32]
+    for j in 0usize..27usize {
+        group := j / 3usize
+        laneIndex := j % 3usize
+        shape := (group + 2usize * laneIndex) % 3usize
+        x := parked[group]
+        z := 6.45f32
+        travel := 0.0f32
+        if laneIndex != 2usize {
+            speed := 10.6f32 + f32(laneIndex) * 2.4f32
+            travel := speed * t
+            phase := (travel + f32(group) * 50.0f32 + f32((j * 5usize) % 21usize) + f32(laneIndex) * 31.0f32) / 450.0f32
+            x = 323.0f32 - (phase - f32(u32(phase))) * 450.0f32
+            z = -3.57f32 + f32(laneIndex) * 6.98f32 + 0.13f32 * wave(phase * 3.0f32)
+        }
+        size := scene.xyz(1.0f32, 1.0f32, 1.0f32)
+        if shape == 1usize { size = scene.xyz(1.053f32, 1.0f32, 1.046f32) }
+        if shape == 2usize { size = scene.xyz(0.952f32, 1.0f32, 0.984f32) }
+        bodies[shape][group] = scene.matrix(scene.trs(scene.xyz(x, 0.195f32, z), yaw(0.5f32), size))
+        shadows[j] = scene.matrix(scene.trs(scene.xyz(x, 0.223f32, z), scene.identity_rotation(), scene.xyz(6.2f32 * size.x, 0.002f32, 3.46f32 * size.z)))
+        // Roll the wheels about their axles by arc length / radius.
+        turn := travel / 4.272566f32
+        sn := wave(turn) * 0.70710678f32
+        cs := wave(turn + 0.25f32) * 0.70710678f32
+        spin := scene.quat(cs, sn, sn, cs)
+        for k in 0usize..4usize {
+            hub := scene.xyz(x + (f32(k / 2usize) * 2.86f32 - 1.43f32) * size.x, 0.531f32, z + (f32(k % 2usize) * 2.0f32 - 1.0f32) * (size.z * 0.94f32 - 0.105f32))
+            wheels[j * 4usize + k] = scene.matrix(scene.trs(hub, spin, scene.uniform(1.0f32)))
+        }
+    }
+    for shape in 0usize..3usize {
+        id := scene.node(85u32 + u32(shape))
+        if setup {
+            s.instances(id, scene.node(37u32), scene.geometry(700u32 + u32(shape)), scene.material(zinc), bodies[shape])?
+        } else { s.instance_transforms(id, bodies[shape])? }
+    }
+    if setup {
+        tire := [[-0.101f32, 0.0f32], [-0.105f32, 0.211f32], [-0.119f32, 0.23f32], [-0.121f32, 0.292f32], [-0.092f32, 0.337f32], [-0.062f32, 0.34f32], [0.062f32, 0.34f32], [0.092f32, 0.337f32], [0.121f32, 0.292f32], [0.119f32, 0.23f32], [0.105f32, 0.211f32], [0.101f32, 0.0f32]]
+        profile(s, 89u32, 32usize, tire)?
+        s.instances(scene.node(88u32), scene.node(37u32), scene.geometry(89u32), scene.material(black), wheels)?
+        s.instances(scene.node(703u32), scene.node(37u32), scene.geometry(1u32), scene.material(black), shadows)?
+    } else {
+        s.instance_transforms(scene.node(88u32), wheels)?
+        s.instance_transforms(scene.node(703u32), shadows)?
+    }
+    return Ok(())
+}
+
+// Taper between branch junctions. Horizontal rings overlap at forks.
+func limb(mesh: edit[Surface], start: scene.Vec3, end: scene.Vec3, low: f32, high: f32, sides: usize) {
+    first := mesh.count
+    for j in 0usize..2usize {
+        p := start
+        r := low
+        if j == 1usize { p = end; r = high }
+        for k in 0usize..sides {
+            u := wave(f32(k) / f32(sides) + 0.25f32)
+            v := wave(f32(k) / f32(sides))
+            tilt := (u * (start.x - end.x) + v * (start.z - end.z)) / (end.y - start.y)
+            mesh.point(scene.xyz(p.x + r * u, p.y, p.z + r * v), u, tilt, v)
+            if j == 0usize { mesh.join(first + (k + 1usize) % sides, first + k, sides) }
+        }
+    }
+}
+
+func plantings(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    var poses: [4][8]scene.Matrix = zero()
+    var shade: [32]scene.Matrix = zero()
+    var n: usize = 0usize
+    for start in [-107.0f32, 0.0f32, 107.0f32, 211.0f32] {
+        for side in [-1.0f32, 1.0f32] {
+            for delta in [24.0f32, 38.0f32, 66.0f32, 87.0f32] {
+                x := start + delta + side * 1.72f32 + 1.39f32 * wave(f32(n) * 0.717f32)
+                z := side * 9.12f32
+                w := 0.866f32 + 0.097f32 * wave(f32(n) * 0.323f32)
+                h := 0.912f32 + 0.103f32 * wave(f32(n) * 0.74f32)
+                // Keep the crown narrow across the pavement, with more
+                // growing room down the block. Offset opposite rows.
+                kind := (n + n / 4usize) % 4usize
+                depth := 0.595f32
+                if kind == 3usize { depth = 0.487f32 }
+                if kind == 1usize { depth = 0.532f32 }
+                if kind == 0usize { h = h + 0.095f32 }
+                turn := 1.0f32 + 0.5f32 * f32(n % 2usize) + 0.031f32 * wave(f32(n) * 0.37f32)
+                poses[kind][n / 4usize] = scene.matrix(scene.trs(scene.xyz(x, 0.325f32, z), yaw(turn), scene.xyz(w, h, depth)))
+                shade[n] = scene.matrix(scene.trs(scene.xyz(x, 0.351f32, z), scene.identity_rotation(), scene.xyz(w * 6.9f32, 0.002f32, 3.31f32)))
+                b.box(black, x, 0.327f32, z, 1.77f32, 0.022f32, 1.39f32)
+                for k in 0usize..11usize {
+                    b.box(zinc, x + 0.147f32 * (f32(k) - 5.0f32), 0.337f32, z, 0.076f32, 0.012f32, 1.34f32)
+                }
+                n = n + 1usize
+            }
+        }
+    }
+    for i in 0usize..4usize {
+        id := 910u32 + 2u32 * u32(i)
+        geo := 880u32 + 2u32 * u32(i)
+        s.instances(scene.node(id), scene.node(37u32), scene.geometry(geo), scene.material(black), poses[i])?
+        s.instances(scene.node(id + 1u32), scene.node(37u32), scene.geometry(geo + 1u32), scene.material(leaf), poses[i])?
+    }
+    return s.instances(scene.node(918u32), scene.node(37u32), scene.geometry(1u32), scene.material(black), shade)
+}
+
+// The campus rotates with node 31. Resolve each spot against the exact
+// triangle of the 8 m terrain below it, in the cropped survey from build.mjs.
+func hill(data: view[]u8, x: f32, z: f32) -> f32 {
+    if len(data) == 0usize { return 0.0f32 }
+    gx := (4424.0f32 + 0.96748f32 * x + 0.25294752f32 * z) / 8.0f32 - 500.0f32
+    gz := (1640.0f32 - 0.25294752f32 * x + 0.96748f32 * z) / 8.0f32 - 178.0f32
+    return surfaceGrade(data, gx, gz, 84usize) - 34.5f32
+}
+
+func surfaceGrade(data: view[]u8, gx: f32, gz: f32, width: usize) -> f32 {
+    if len(data) == 0usize { return 0.0f32 }
+    i := usize(gx)
+    j := usize(gz)
+    u := gx - f32(i)
+    v := gz - f32(j)
+    p := 2usize * (j * width + i)
+    a := pair(data, p)
+    b := pair(data, p + 2usize)
+    c := pair(data, p + width * 2usize)
+    d := pair(data, p + width * 2usize + 2usize)
+    if u + v <= 1.0f32 { return (a - 100.0f32 + u * (b - a) + v * (c - a)) * 0.1f32 }
+    return (d - 100.0f32 + (1.0f32 - u) * (c - d) + (1.0f32 - v) * (b - d)) * 0.1f32
+}
+
+struct Parking {
+    bodies: [3][160]scene.Matrix
+    used: [3]usize
+    wheels: [1536]scene.Matrix
+    shadows: [384]scene.Matrix
+    count: usize
+}
+
+impl Parking {
+    func park(edit self, data: view[]u8, east: f32, south: f32, heading: f32, seed: usize) {
+        shape := (seed * 19usize % 113usize) % 3usize
+        r := f32(seed)
+        x := east + 0.135f32 * wave(r * 0.16375f32)
+        z := south + 0.124f32 * wave(r * 0.3013f32)
+        y := hill(data, x, z)
+        t := heading + 0.004f32 * wave(r * 0.416f32)
+        if seed % 7usize < 2usize { t = t + 0.5f32 }
+        // Tilt up to the pavement normal before applying the local heading.
+        dx := hill(data, x + 0.5f32, z) - hill(data, x - 0.5f32, z)
+        dz := hill(data, x, z + 0.5f32) - hill(data, x, z - 0.5f32)
+        h := sqrt(1.0f32 + dx * dx + dz * dz)
+        k := sqrt(2.0f32 * h * (h + 1.0f32))
+        sn := wave(1.0f32 + t * 0.5f32)
+        cs := wave(1.25f32 + t * 0.5f32)
+        q := scene.quat((-dz * cs - dx * sn) / k, (h + 1.0f32) * sn / k, (dx * cs - dz * sn) / k, (h + 1.0f32) * cs / k)
+        size := scene.uniform(1.0f32)
+        if shape == 1usize { size = scene.xyz(1.053f32, 1.0f32, 1.046f32) }
+        if shape == 2usize { size = scene.xyz(0.952f32, 1.0f32, 0.984f32) }
+        j := self.count
+        self.bodies[shape][self.used[shape]] = scene.matrix(scene.trs(scene.xyz(x, y + 0.01f32, z), q, size))
+        self.used[shape] = self.used[shape] + 1usize
+        self.shadows[j] = scene.matrix(scene.trs(scene.xyz(x, y + 0.059f32, z), q, scene.xyz(6.2f32 * size.x, 0.002f32, 3.46f32 * size.z)))
+        spin := scene.quat(cs * 0.70710678f32, sn * 0.70710678f32, -sn * 0.70710678f32, cs * 0.70710678f32)
+        for w in 0usize..4usize {
+            u := (f32(w / 2usize) * 2.86f32 - 1.43f32) * size.x
+            v := (f32(w % 2usize) * 2.0f32 - 1.0f32) * (size.z * 0.94f32 - 0.105f32)
+            wx := x + wave(1.25f32 + t) * u + wave(1.0f32 + t) * v
+            wz := z - wave(1.0f32 + t) * u + wave(1.25f32 + t) * v
+            hub := scene.xyz(wx, hill(data, wx, wz) + 0.335f32, wz)
+            self.wheels[4usize * j + w] = scene.matrix(scene.trs(hub, spin, scene.uniform(1.0f32)))
+        }
+        self.count = j + 1usize
+    }
+    func row(edit self, data: view[]u8, x: f32, z: f32, side: f32, bays: usize, start: usize, row: usize) {
+        for i in start..bays {
+            seed := row * 31usize + i + 1usize
+            // Vary occupancy along a row. Leave more spaces at the far end.
+            if (seed * seed * 13usize + seed * 73usize) % 101usize < 72usize - i {
+                self.park(data, x + 1.51f32 + 2.8f32 * f32(i), z, 0.5f32 + 0.25f32 * side, seed)
+            }
+        }
+    }
+}
+
+func grounds(s: edit[scene.Writer], b: edit[Batch], data: view[]u8) -> Result[(), scene.Error] {
+    parent := scene.node(850u32)
+    s.group(parent, scene.node(31u32))?
+    var cars: Parking = zero()
+    // The double rows share the stripe coordinates of grounds.svg. Keep
+    // the east crosswalk, hatched transfer aisles and stair landings clear.
+    for i in 0usize..6usize {
+        side := f32(i % 2usize) * 2.0f32 - 1.0f32
+        z := (f32(i / 2usize) - 1.0f32) * 19.0f32 + side * 2.7f32
+        start := 0usize
+        if i >= 2usize && i <= 4usize { start = 2usize }
+        cars.row(data, 76.0f32, z, side, 30usize, start, i)
+        cars.row(data, 115.0f32, z + 93.0f32, side, 20usize, 0usize, i + 6usize)
+        if i != 2usize && i != 5usize { cars.park(data, 61.0f32, 12.71f32 + 2.8f32 * f32(i), 1.0f32, 502usize + i) }
+        if i != 1usize && i != 3usize { cars.park(data, 61.0f32, -12.49f32 - 2.8f32 * f32(i), 1.0f32, 522usize + i) }
+    }
+    cars.row(data, 117.6f32, -50.3f32, -1.0f32, 11usize, 0usize, 12usize)
+    cars.row(data, 117.6f32, -39.3f32, 1.0f32, 11usize, 0usize, 13usize)
+    cars.row(data, 114.8f32, 40.7f32, -1.0f32, 20usize, 0usize, 14usize)
+    cars.row(data, 114.8f32, 55.7f32, 1.0f32, 20usize, 0usize, 15usize)
+    for i in 0usize..3usize {
+        s.instances(scene.node(851u32 + u32(i)), parent, scene.geometry(700u32 + u32(i)), scene.material(zinc), cars.bodies[i][:cars.used[i]])?
+    }
+    tire := [[-0.11f32, 0.0f32], [-0.11f32, 0.34f32], [0.11f32, 0.34f32], [0.11f32, 0.0f32]]
+    profile(s, 859u32, 12usize, tire)?
+    s.instances(scene.node(854u32), parent, scene.geometry(859u32), scene.material(black), cars.wheels[:cars.count * 4usize])?
+    s.instances(scene.node(855u32), parent, scene.geometry(1u32), scene.material(black), cars.shadows[:cars.count])?
+    gardens(s, b, data)?
+    return trees(s, "", data)
+}
+
+func gardens(s: edit[scene.Writer], b: edit[Batch], data: view[]u8) -> Result[(), scene.Error] {
+    var plants: [384]scene.Matrix = zero()
+    n := 0usize
+    for side in [-1.0f32, 1.0f32] {
+        // Oval beds flanking the east portico, edged with low clipped shrubs.
+        for i in 0usize..48usize {
+            t := f32(i) / 48.0f32
+            x := 43.8f32 + 7.3f32 * wave(t)
+            z := side * (22.45f32 + 3.05f32 * wave(t + 0.25f32) - 1.2f32 * wave(t))
+            y := hill(data, x, z)
+            plants[n] = scene.matrix(scene.trs(scene.xyz(x, y - 0.22f32, z), yaw(t * 11.0f32), scene.xyz(0.93f32, 1.42f32 + 0.21f32 * wave(t * 9.0f32), 0.94f32)))
+            n = n + 1usize
+            b.box(cream, x, y + 0.046f32, z, 1.08f32, 0.21f32, 0.91f32)
+        }
+        for i in 0usize..7usize {
+            x := 38.0f32 + 1.9f32 * f32(i)
+            z := side * (23.0f32 + wave(0.32f32 * f32(i)))
+            plants[n] = scene.matrix(scene.trs(scene.xyz(x, hill(data, x, z), z), yaw(f32(i) * 0.612f32), scene.xyz(1.56f32, 2.96f32 + wave(f32(i) * 0.28f32), 1.4f32)))
+            n = n + 1usize
+        }
+        // Foundation planting along both wings, with irregular ornamental crowns.
+        for i in 0usize..15usize {
+            x := 20.7f32 + wave(f32(i) * 0.61f32)
+            z := side * (22.0f32 + f32(i) * 1.05f32)
+            h := 2.04f32 + 0.44f32 * wave(0.17f32 * f32(i))
+            plants[n] = scene.matrix(scene.trs(scene.xyz(x, hill(data, x, z) - 0.33f32, z), yaw(f32(i) * 0.39f32), scene.xyz(1.64f32, h, 1.43f32)))
+            n = n + 1usize
+        }
+        for loc in [[24.0f32, 28.0f32, 6.7f32], [25.0f32, 36.0f32, 5.3f32], [44.0f32, 44.0f32, 7.4f32], [72.0f32, 39.0f32, 6.2f32], [68.0f32, 48.0f32, 8.4f32]] {
+            x := loc[0]
+            z := side * loc[1]
+            h := loc[2]
+            plants[n] = scene.matrix(scene.trs(scene.xyz(x, hill(data, x, z), z), yaw(h), scene.xyz(0.45f32 * h, h, 0.41f32 * h)))
+            n = n + 1usize
+        }
+        // West promenade, stair gardens, and planted dividers between lots.
+        for center in [[-85.0f32, 16.5f32], [-248.0f32, 15.0f32]] {
+            for i in 0usize..24usize {
+                t := f32(i) / 24.0f32
+                x := center[0] + 2.55f32 * wave(t)
+                offset := 3.0f32
+                if center[0] > -100.0f32 { offset = 1.5f32 }
+                z := side * center[1] + offset + 2.55f32 * wave(t + 0.25f32)
+                plants[n] = scene.matrix(scene.trs(scene.xyz(x, hill(data, x, z) - 0.18f32, z), yaw(t * 9.0f32), scene.xyz(1.04f32, 1.4f32, 1.04f32)))
+                n = n + 1usize
+            }
+        }
+        for i in 0usize..36usize {
+            x := 121.8f32 + 1.45f32 * f32(i)
+            z := 48.5f32 + side * 13.5f32
+            y := hill(data, x, z)
+            plants[n] = scene.matrix(scene.trs(scene.xyz(x, y - 0.29f32, z), yaw(f32(i) * 0.61f32), scene.xyz(1.22f32, 1.53f32 + 0.34f32 * wave(f32(i) * 0.37f32), 0.87f32)))
+            n = n + 1usize
+            b.box(cream, x, y + 0.03f32, z, 1.48f32, 0.19f32, 1.56f32)
+        }
+        for i in 0usize..6usize {
+            z := side * (12.6f32 + f32(i) * 2.8f32)
+            b.box(lane, 57.9f32, hill(data, 57.9f32, z) + 0.05f32, z, 0.38f32, 0.24f32, 2.81f32)
+            b.box(cream, 58.74f32, hill(data, 58.74f32, z) + 0.063f32, z, 0.22f32, 0.19f32, 1.78f32)
+            // Cast metal bollards along the apron.
+            v := side * (1.75f32 + f32(i) * 1.59f32)
+            h := hill(data, 56.5f32, v)
+            b.box(black, 56.5f32, h + 0.51f32, v, 0.23f32, 1.12f32, 0.23f32)
+            b.box(bronze, 56.5f32, h + 1.04f32, v, 0.27f32, 0.094f32, 0.27f32)
+        }
+        for x in [75.0f32, 108.2f32, 161.3f32] {
+            z := side * 19.0f32
+            y := hill(data, x, z)
+            b.box(cream, x, y + 0.38f32, z, 0.61f32, 0.92f32, 0.61f32)
+            b.box(black, x, y + 4.6f32, z, 0.155f32, 8.1f32, 0.155f32)
+            b.box(black, x, y + 8.59f32, z, 0.2f32, 0.16f32, 2.65f32)
+            for dir in [-1.0f32, 1.0f32] {
+                b.box(zinc, x, y + 8.6f32, z + dir * 1.21f32, 0.54f32, 0.29f32, 0.93f32)
+                b.box(chalk, x, y + 8.45f32, z + dir * 1.21f32, 0.47f32, 0.083f32, 0.78f32)
+            }
+        }
+        for loc in [[53.4f32, 10.0f32], [53.4f32, 28.0f32], [33.6f32, 18.0f32], [-54.0f32, 13.0f32], [-71.0f32, 11.5f32], [-96.0f32, 11.5f32], [-124.0f32, 11.5f32]] {
+            x := loc[0]
+            z := side * loc[1]
+            y := hill(data, x, z)
+            b.box(soffit, x, y + 0.17f32, z, 0.62f32, 0.48f32, 0.62f32)
+            b.box(black, x, y + 0.68f32, z, 0.34f32, 0.67f32, 0.34f32)
+            b.box(black, x, y + 2.34f32, z, 0.155f32, 3.52f32, 0.155f32)
+            b.box(bronze, x, y + 3.92f32, z, 0.47f32, 0.15f32, 0.47f32)
+            b.box(chalk, x, y + 4.25f32, z, 0.43f32, 0.54f32, 0.43f32)
+            b.box(black, x, y + 4.55f32, z, 0.53f32, 0.1f32, 0.53f32)
+        }
+    }
+    s.instances(scene.node(497u32), scene.node(850u32), scene.geometry(90u32), scene.material(leaf), plants[:n])?
+    return b.send(s, 850u32)
+}
+
+// Four deciduous habits share a ten-metre reference height. Branches
+// sweep outward from a crooked leader into offset, unevenly lit lobes.
+func shadeTree(s: edit[scene.Writer], id: u32, kind: usize, detail: usize) -> Result[(), scene.Error] {
+    var wood: Surface = zero()
+    var leaves: Surface = zero()
+    phase := 1.22f32 + f32(kind) * 0.731f32
+    base := scene.xyz(0.0f32, -0.34f32, 0.0f32)
+    flare := scene.xyz(0.025f32, 0.41f32, -0.018f32)
+    leader := scene.xyz(-0.136f32, 1.95f32, 0.061f32)
+    // Keep round trunks at street level. The thinnest twigs and the
+    // distant trunks need only three faces with smooth vertex normals.
+    trunk := 7usize
+    if detail == 1usize { trunk = 4usize }
+    if detail == 2usize {
+        limb(wood, base, scene.xyz(0.0f32, 6.9f32, 0.0f32), 0.21f32, 0.102f32, 3usize)
+    } else {
+        limb(wood, base, flare, 0.36f32, 0.208f32, trunk)
+        limb(wood, flare, leader, 0.21f32, 0.174f32, trunk)
+    }
+    for i in 0usize..15usize {
+        level := f32(i) / 14.0f32
+        a := phase + f32(i) * 0.381966f32
+        t := a + 0.045f32 * wave(a * 2.8f32)
+        dx := wave(t + 0.25f32)
+        dz := wave(t)
+        next := scene.xyz(0.22f32 * wave(a * 0.316f32), 2.31f32 + level * 5.96f32, 0.24f32 * wave(a * 0.221f32))
+        if detail != 2usize { limb(wood, leader, next, 0.173f32 - 0.137f32 * level, 0.164f32 - 0.138f32 * level, trunk) }
+        leader = next
+        // Wide low limbs, a high vase, an upright crown and a spreading oval.
+        span := 3.47f32 - 2.94f32 * level * level
+        lift := 0.27f32
+        if kind == 1usize { span = 1.97f32 + 5.52f32 * level - 6.98f32 * level * level; lift = 1.25f32 }
+        if kind == 2usize { span = 2.19f32 + 1.21f32 * level - 3.1f32 * level * level; lift = 0.21f32 }
+        if kind == 3usize { span = 2.93f32 + 2.91f32 * level - 5.26f32 * level * level; lift = 0.65f32 }
+        span = span * (0.95f32 + 0.173f32 * wave(t * 1.73f32))
+        rise := 1.25f32 + (lift + 0.44f32 * wave(a * 0.73f32)) * (1.0f32 - level)
+        elbow := scene.xyz(leader.x + dx * span * 0.38f32, leader.y + rise * 0.43f32, leader.z + dz * span * 0.38f32)
+        joint := scene.xyz(elbow.x + dx * span * 0.32f32 + dz * 0.217f32, leader.y + rise * 0.66f32, elbow.z + dz * span * 0.32f32 - dx * 0.217f32)
+        if detail == 0usize {
+            limb(wood, leader, elbow, 0.115f32 - level * 0.075f32, 0.069f32 - level * 0.034f32, 5usize)
+            limb(wood, elbow, joint, 0.071f32 - level * 0.034f32, 0.042f32 - level * 0.012f32, 4usize)
+        } else if detail == 1usize {
+            limb(wood, leader, joint, 0.094f32 - level * 0.052f32, 0.035f32, 3usize)
+        }
+        twigs := 5usize
+        sprays := 8usize
+        if detail == 1usize { sprays = 2usize }
+        if detail == 2usize { twigs = 3usize; sprays = 1usize }
+        for j in 0usize..twigs {
+            b := t + f32(j) * 0.317f32
+            u := span * (0.85f32 + 0.195f32 * wave(b))
+            v := 0.83f32 * wave(b + 0.25f32)
+            y := leader.y + rise + 0.29f32 * wave(b * 1.81f32)
+            tip := scene.xyz(leader.x + dx * u + dz * v, y, leader.z + dz * u - dx * v)
+            if detail == 0usize { limb(wood, joint, tip, 0.035f32, 0.008f32, 3usize) }
+            for k in 0usize..sprays {
+                // Tilt the sprays toward the sky, keeping a few nearly
+                // horizontal so a descending camera sees the crown surface.
+                angle := b + f32(k) * 0.381966f32
+                rx := wave(angle + 0.25f32)
+                rz := wave(angle)
+                roll := wave(angle * 1.723f32)
+                pitch := 0.16f32 + wave(angle * 0.701f32) * 0.78f32
+                extent := 0.624f32 + 0.219f32 * wave(angle * 1.34f32)
+                radius := 0.553f32 + 0.187f32 * wave(angle * 0.938f32)
+                if detail == 1usize { extent = extent * 1.58f32; radius = radius * 0.75f32 }
+                if detail == 2usize { extent = extent * 2.58f32; radius = radius * 0.58f32 }
+                cx := tip.x + radius * rx
+                cy := tip.y + 0.424f32 * roll
+                cz := tip.z + radius * rz
+                start := leaves.count
+                for corner in 0usize..4usize {
+                    across := (f32(corner % 2usize) * 2.0f32 - 1.0f32) * extent
+                    along := (f32(corner / 2usize) * 2.0f32 - 1.0f32) * extent
+                    px := across * rz + along * pitch * rx
+                    pz := -across * rx + along * pitch * rz
+                    py := along * sqrt(1.0f32 - pitch * pitch) + across * roll * 0.42f32
+                    normalY := 0.34f32 + (cy - 6.0f32) * 0.14f32 + roll * 0.71f32 + py
+                    leaves.point(scene.xyz(cx + px, cy + py, cz + pz), dx * 0.55f32 + rx * 0.78f32 + px, normalY, dz * 0.55f32 + rz * 0.78f32 + pz)
+                }
+                leaves.join(start, start + 1usize, 2usize)
+            }
+        }
+    }
+    s.indexed(scene.geometry(id), wood.v[:wood.count], wood.ix[:wood.n])?
+    return s.indexed(scene.geometry(id + 1u32), leaves.v[:leaves.count], leaves.ix[:leaves.n])
+}
+
+// Horizontal sections in metres, looking along +X. A row holds height,
+// forward offset, depth radius and lateral radius. Smooth the longitudinal
+// derivative across rings without smoothing away the chin or shoe sole.
+func garment(s: edit[scene.Writer], id: u32, rows: view[][4]f32) -> Result[(), scene.Error] {
+    var mesh: Surface = zero()
+    sides := 16usize
+    if id == 959u32 { sides = 32usize }
+    for j in 0usize..len(rows) {
+        r := rows[j]
+        a := j
+        c := j
+        if j > 0usize { a = j - 1usize }
+        if j + 1usize < len(rows) { c = j + 1usize }
+        for k in 0usize..sides {
+            t := f32(k) / f32(sides)
+            u := wave(t + 0.25f32)
+            w := wave(t)
+            nx := u / r[2]
+            nz := w / r[3]
+            dx := rows[c][1] - rows[a][1] + u * (rows[c][2] - rows[a][2])
+            dz := w * (rows[c][3] - rows[a][3])
+            mesh.point(scene.xyz(r[1] + u * r[2], r[0], w * r[3]), nx, -(nx * dx + nz * dz) / (rows[c][0] - rows[a][0]), nz)
+            if j + 1usize < len(rows) { mesh.join(j * sides + (k + 1usize) % sides, j * sides + k, sides) }
+        }
+    }
+    return s.indexed(scene.geometry(id), mesh.v[:mesh.count], mesh.ix[:mesh.n])
+}
+
+// Head sections in millimetres: height, nape, facial plane, half-width
+// and bridge projection. The nose shares the skin mesh down to the
+// philtrum. Recompute normals from the sculpted surface.
+func faceWeight(x: f32, radius: f32) -> f32 {
+    a := x / radius
+    b := 1.0f32 - a * a
+    if b < 0.0f32 { return 0.0f32 }
+    return b * b
+}
+
+func headShape(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    rows := [[-39.0f32, -62.0f32, 58.0f32, 58.0f32, 0.0f32], [25.0f32, -57.0f32, 57.0f32, 51.0f32, 0.0f32], [58.0f32, -55.0f32, 62.0f32, 50.0f32, 0.0f32], [67.0f32, -55.0f32, 88.0f32, 51.0f32, 0.0f32], [74.0f32, -56.0f32, 107.0f32, 53.0f32, 0.0f32], [82.0f32, -58.0f32, 115.0f32, 55.0f32, 0.0f32], [92.0f32, -62.0f32, 114.0f32, 58.0f32, 0.0f32], [100.0f32, -67.0f32, 112.0f32, 61.0f32, 0.0f32], [106.0f32, -71.0f32, 115.0f32, 63.0f32, 0.0f32], [111.0f32, -74.0f32, 117.0f32, 64.0f32, 0.0f32], [115.0f32, -76.0f32, 115.0f32, 65.0f32, 0.0f32], [120.0f32, -78.0f32, 117.0f32, 67.0f32, 0.0f32], [126.0f32, -80.0f32, 114.0f32, 68.0f32, 0.0f32], [132.0f32, -82.0f32, 113.0f32, 69.0f32, 1.0f32], [137.0f32, -84.0f32, 113.0f32, 70.0f32, 9.0f32], [142.0f32, -86.0f32, 113.0f32, 72.0f32, 19.0f32], [148.0f32, -88.0f32, 113.0f32, 74.0f32, 24.0f32], [154.0f32, -89.0f32, 113.0f32, 75.0f32, 23.0f32], [162.0f32, -90.0f32, 112.0f32, 76.0f32, 19.0f32], [171.0f32, -91.0f32, 111.0f32, 77.0f32, 15.0f32], [179.0f32, -92.0f32, 111.0f32, 78.0f32, 11.0f32], [187.0f32, -92.0f32, 113.0f32, 78.0f32, 7.0f32], [195.0f32, -92.0f32, 116.0f32, 78.0f32, 3.0f32], [203.0f32, -92.0f32, 117.0f32, 79.0f32, 0.0f32], [214.0f32, -91.0f32, 116.0f32, 80.0f32, 0.0f32], [232.0f32, -87.0f32, 111.0f32, 79.0f32, 0.0f32], [249.0f32, -79.0f32, 104.0f32, 75.0f32, 0.0f32], [266.0f32, -69.0f32, 93.0f32, 69.0f32, 0.0f32], [280.0f32, -53.0f32, 79.0f32, 57.0f32, 0.0f32], [292.0f32, -33.0f32, 59.0f32, 41.0f32, 0.0f32], [299.0f32, -13.0f32, 38.0f32, 23.0f32, 0.0f32], [302.0f32, 10.0f32, 12.0f32, 1.0f32, 0.0f32]]
+    var mesh: Surface = zero()
+    sides := 48usize
+    for j in 0usize..len(rows) {
+        r := rows[j]
+        for k in 0usize..sides {
+            t := f32(k) / f32(sides)
+            u := wave(t + 0.25f32)
+            z := wave(t) * r[3]
+            y := r[0]
+            x := (r[1] + r[2] + u * (r[2] - r[1])) * 0.5f32
+            if u > 0.0f32 {
+                lateral := z
+                if z < 0.0f32 { lateral = -z }
+                cheek := faceWeight(lateral - 42.0f32, 34.0f32)
+                socket := faceWeight(lateral - 32.0f32, 25.0f32)
+                x = x + cheek * (9.0f32 * faceWeight(y - 151.0f32, 47.0f32) + 5.0f32 * faceWeight(y - 197.0f32, 20.0f32))
+                x = x - socket * 4.0f32 * faceWeight(y - 178.0f32, 17.0f32)
+                x = x + r[4] * faceWeight(z, 19.0f32) + 9.0f32 * faceWeight(lateral - 12.0f32, 12.0f32) * faceWeight(y - 143.0f32, 10.0f32)
+                x = x + 4.0f32 * faceWeight(lateral - 30.0f32, 29.0f32) * faceWeight(y - 100.0f32, 31.0f32)
+            }
+            mesh.point(scene.xyz(x * 0.001f32, y * 0.001f32, z * 0.001f32), u, 0.0f32, wave(t))
+        }
+    }
+    for j in 0usize..len(rows) {
+        low := j
+        high := j
+        if j > 0usize { low = j - 1usize }
+        if j + 1usize < len(rows) { high = j + 1usize }
+        for k in 0usize..sides {
+            i := j * sides + k
+            next := j * sides + (k + 1usize) % sides
+            a := mesh.v[j * sides + (k + sides - 1usize) % sides].position
+            b := mesh.v[next].position
+            c := mesh.v[low * sides + k].position
+            d := mesh.v[high * sides + k].position
+            nx := (d.y - c.y) * (b.z - a.z) - (d.z - c.z) * (b.y - a.y)
+            ny := (d.z - c.z) * (b.x - a.x) - (d.x - c.x) * (b.z - a.z)
+            nz := (d.x - c.x) * (b.y - a.y) - (d.y - c.y) * (b.x - a.x)
+            mag := sqrt(nx * nx + ny * ny + nz * nz)
+            mesh.v[i] = scene.vertex(mesh.v[i].position, scene.xyz(nx / mag, ny / mag, nz / mag))
+            if high > j { mesh.join(next, i, sides) }
+        }
+    }
+    for dir in [-1.0f32, 1.0f32] {
+        mesh.oval(scene.xyz(0.005f32, 0.164f32, dir * 0.076f32), scene.xyz(0.017f32, 0.03f32, 0.012f32))
+    }
+    return s.indexed(scene.geometry(951u32), mesh.v[:mesh.count], mesh.ix[:mesh.n])
+}
+
+func pedestrianShapes(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    coat := [[-0.081f32, 0.0f32, 0.01f32, 0.03f32], [-0.073f32, 0.0f32, 0.129f32, 0.183f32], [0.025f32, -0.01f32, 0.142f32, 0.19f32], [0.15f32, 0.004f32, 0.119f32, 0.155f32], [0.26f32, 0.008f32, 0.132f32, 0.165f32], [0.376f32, 0.011f32, 0.136f32, 0.193f32], [0.475f32, -0.002f32, 0.11f32, 0.213f32], [0.524f32, 0.0f32, 0.083f32, 0.156f32], [0.55f32, 0.01f32, 0.066f32, 0.074f32], [0.557f32, 0.01f32, 0.017f32, 0.029f32]]
+    thigh := [[-0.041f32, 0.0f32, 0.018f32, 0.019f32], [0.0f32, 0.0f32, 0.069f32, 0.066f32], [0.115f32, -0.006f32, 0.083f32, 0.078f32], [0.325f32, 0.0f32, 0.106f32, 0.091f32], [0.417f32, -0.012f32, 0.118f32, 0.096f32], [0.494f32, 0.0f32, 0.042f32, 0.045f32]]
+    shin := [[-0.02f32, 0.0f32, 0.064f32, 0.057f32], [0.044f32, -0.01f32, 0.059f32, 0.054f32], [0.118f32, 0.0f32, 0.053f32, 0.052f32], [0.283f32, -0.015f32, 0.078f32, 0.066f32], [0.4f32, 0.0f32, 0.066f32, 0.064f32], [0.45f32, 0.0f32, 0.069f32, 0.065f32], [0.491f32, 0.0f32, 0.013f32, 0.018f32]]
+    shoe := [[0.0f32, 0.056f32, 0.127f32, 0.049f32], [0.026f32, 0.056f32, 0.139f32, 0.056f32], [0.058f32, 0.051f32, 0.136f32, 0.054f32], [0.091f32, 0.009f32, 0.092f32, 0.05f32], [0.124f32, 0.0f32, 0.05f32, 0.044f32]]
+    sleeve := [[-0.044f32, 0.0f32, 0.021f32, 0.02f32], [0.0f32, 0.0f32, 0.055f32, 0.053f32], [0.194f32, 0.0f32, 0.073f32, 0.065f32], [0.287f32, 0.0f32, 0.079f32, 0.073f32], [0.335f32, 0.0f32, 0.059f32, 0.054f32], [0.363f32, 0.0f32, 0.005f32, 0.008f32]]
+    arm := [[-0.012f32, 0.0f32, 0.038f32, 0.033f32], [0.152f32, 0.0f32, 0.048f32, 0.045f32], [0.219f32, 0.0f32, 0.057f32, 0.051f32], [0.283f32, 0.0f32, 0.046f32, 0.047f32], [0.318f32, 0.0f32, 0.009f32, 0.01f32]]
+    hand := [[-0.149f32, 0.015f32, 0.009f32, 0.011f32], [-0.118f32, 0.005f32, 0.036f32, 0.024f32], [-0.056f32, 0.0f32, 0.044f32, 0.027f32], [0.009f32, 0.0f32, 0.028f32, 0.024f32]]
+    pack := [[-0.01f32, 0.0f32, 0.024f32, 0.055f32], [0.02f32, 0.0f32, 0.085f32, 0.139f32], [0.22f32, 0.0f32, 0.092f32, 0.143f32], [0.354f32, 0.008f32, 0.062f32, 0.109f32], [0.391f32, 0.009f32, 0.028f32, 0.051f32]]
+    garment(s, 950u32, coat)?
+    headShape(s)?
+    garment(s, 952u32, thigh)?
+    garment(s, 953u32, shin)?
+    garment(s, 954u32, shoe)?
+    garment(s, 955u32, sleeve)?
+    garment(s, 956u32, arm)?
+    garment(s, 957u32, hand)?
+    garment(s, 958u32, pack)?
+    // Swept hair with an asymmetric fall at the nape.
+    hair := [[-0.034f32, -0.095f32, 0.014f32, 0.063f32], [0.036f32, -0.078f32, 0.052f32, 0.101f32], [0.147f32, -0.051f32, 0.068f32, 0.097f32], [0.196f32, -0.04f32, 0.079f32, 0.095f32], [0.225f32, -0.023f32, 0.087f32, 0.092f32], [0.244f32, -0.003f32, 0.108f32, 0.09f32], [0.259f32, 0.003f32, 0.102f32, 0.086f32], [0.278f32, 0.005f32, 0.092f32, 0.079f32], [0.295f32, 0.003f32, 0.074f32, 0.067f32], [0.308f32, 0.001f32, 0.049f32, 0.047f32], [0.315f32, 0.0f32, 0.009f32, 0.01f32]]
+    return garment(s, 959u32, hair)
+}
+
+// Compose heading about Y with a local Z rotation. All parts of a
+// person share the same origin and stature, including the foot targets.
+struct Walker {
+    x: f32
+    z: f32
+    h: f32
+    turn: f32
+}
+impl Walker {
+    func pose(view self, x: f32, y: f32, z: f32, tilt: f32, width: f32) -> scene.Matrix {
+        sy := wave(self.turn * 0.5f32)
+        cy := wave(self.turn * 0.5f32 + 0.25f32)
+        sz := wave(1.0f32 + tilt * 0.5f32)
+        cz := wave(1.25f32 + tilt * 0.5f32)
+        p := scene.xyz(self.x + self.h * (x * wave(self.turn + 0.25f32) + z * wave(self.turn)), 0.32f32 + self.h * y, self.z + self.h * (z * wave(self.turn + 0.25f32) - x * wave(self.turn)))
+        return scene.matrix(scene.trs(p, scene.quat(sy * sz, sy * cz, cy * sz, cy * cz), scene.xyz(self.h * width, self.h, self.h * width)))
+    }
+}
+
+// atan of the half angle, expressed in turns for pose(). Both legs
+// point up from the distal joint so the argument stays near [-1,1].
+func limbAngle(dx: f32, dy: f32) -> f32 {
+    a := -dx / (sqrt(dx * dx + dy * dy) + dy)
+    k := a
+    if k < 0.0f32 { k = -k }
+    return a * (0.25f32 + (1.0f32 - k) * (0.078f32 + 0.021f32 * k))
+}
+
+func pedestrians(s: edit[scene.Writer], t: f32, setup: bool) -> Result[(), scene.Error] {
+    if setup { pedestrianShapes(s)? }
+    var parts: [12][72]scene.Matrix = zero()
+    var locks: usize = 0usize
+    var packs: usize = 0usize
+    for i in 0usize..36usize {
+        seated := i >= 32usize
+        block := i / 8usize
+        if seated { block = i - 32usize }
+        start := 107.0f32 * (f32(block) - 1.0f32)
+        if block == 3usize { start = 211.0f32 }
+        side := -1.0f32
+        if i % 8usize >= 4usize || (seated && i % 2usize == 1usize) { side = 1.0f32 }
+        seed := f32(i) * 0.618034f32
+        height := 0.981f32 + 0.071f32 * wave(seed)
+        width := 1.0f32 + 0.136f32 * wave(seed * 1.71f32)
+        // Each pedestrian traverses a separate stretch of sidewalk.
+        // Integrate the gait from distance, slowing into each turn.
+        // On wider frontages companions share a path but have their own
+        // stride length and phase. Stagger their shoulders slightly.
+        route := i
+        if i == 7usize || i == 15usize || i == 22usize { route = i - 1usize }
+        pathSeed := f32(route) * 0.618034f32
+        clock := 2.0f32 + (t - 17.0f32) * (0.023f32 + 0.003f32 * wave(pathSeed * 3.1f32))
+        direction := 1.0f32
+        if route % 3usize == 1usize { direction = -1.0f32 }
+        travel := direction * 7.92f32 * wave(clock)
+        // Accumulate full half-trips before the current partial arc.
+        // Rotate through the reversal without resetting the limb phase.
+        trip := u32(clock * 2.0f32 + 0.5f32)
+        arc := direction * travel
+        if trip % 2u32 == 1u32 { arc = -arc }
+        distance := (f32(trip) - 4.0f32) * 15.84f32 + arc
+        turn := 0.5f32 - direction * wave(clock + 0.25f32) * 6.0f32
+        if turn < 0.0f32 { turn = 0.0f32 }
+        if turn > 1.0f32 { turn = 1.0f32 }
+        heading := 0.5f32 * turn * turn * (3.0f32 - 2.0f32 * turn)
+        x := start + 21.0f32 + 20.7f32 * f32(route % 4usize) + travel + 1.15f32 * wave(pathSeed * 1.33f32)
+        z := side * (9.68f32 + 0.063f32 * wave(seed * 2.6f32))
+        if route != i {
+            x = x + 0.34f32
+            z = 10.49f32
+        }
+        if seated {
+            x = start + 31.0f32
+            z = side * 8.58f32
+            heading = 0.25f32
+            if side > 0.0f32 { heading = 0.75f32 }
+            height = 1.0f32
+        }
+        walker := Walker { x: x, z: z, h: height, turn: heading }
+        stride := 1.285f32 + 0.078f32 * wave(seed * 0.81f32)
+        cycle := 32.0f32 + seed + distance / (height * stride)
+        hip := 0.932f32 - 0.026f32 * wave(2.0f32 * cycle + 0.25f32)
+        sway := 0.029f32 * wave(cycle)
+        lean := 0.013f32 + 0.006f32 * wave(seed)
+        if seated {
+            hip = 0.566f32
+            sway = 0.0f32
+            lean = 0.041f32 + 0.009f32 * wave(t * 0.19f32 + seed)
+        }
+        parts[0][i] = walker.pose(0.0f32, hip, sway, -lean, width)
+        glance := walker
+        glance.turn = heading + 1.0f32 + 0.034f32 * wave(t * 0.21f32 + seed)
+        if route != i { glance.turn = glance.turn + 0.029f32 * wave(t * 0.13f32 + seed) }
+        parts[1][i] = glance.pose(0.011f32 + 3.2f32 * lean, hip + 0.522f32, sway, -lean + 0.009f32 * wave(t * 0.41f32 + seed), 0.99f32 + 0.063f32 * wave(seed * 1.18f32))
+        if i % 3usize == 1usize {
+            parts[10usize][locks] = parts[1usize][i]
+            locks = locks + 1usize
+        }
+        if !seated && i % 3usize == 0usize {
+            parts[8][packs] = walker.pose(-0.16f32 * width, hip + 0.095f32, sway, -lean, 1.0f32)
+            packs = packs + 1usize
+        }
+        parts[9][i] = scene.matrix(scene.trs(scene.xyz(x, 0.344f32, z), yaw(heading), scene.xyz(1.32f32, 0.002f32, 0.815f32)))
+        for k in 0usize..2usize {
+            j := 2usize * i + k
+            dir := 2.0f32 * f32(k) - 1.0f32
+            phase := cycle + f32(k) * 0.5f32
+            p := phase - f32(u32(phase))
+            swing := 0.0f32
+            if p > 0.5f32 { swing = 2.0f32 * p - 1.0f32 }
+            // During stance the local foot exactly cancels root motion.
+            foot := stride * (0.25f32 - p + swing * swing * (3.0f32 - 2.0f32 * swing))
+            lift := 0.119f32 * wave(0.5f32 * swing) * (1.0f32 - 0.5f32 * swing)
+            if seated {
+                foot = 0.51f32 + 0.054f32 * dir
+                lift = 0.0f32
+            }
+            ankle := lift + 0.091f32
+            dy := hip - ankle
+            length2 := dy * dy + foot * foot
+            bend := 0.443f32 * 0.443f32 / length2 - 0.25f32
+            if bend < 0.0f32 { bend = 0.0f32 }
+            knee := 0.5f32 * foot + dy * sqrt(bend)
+            ky := ankle + 0.5f32 * dy + foot * sqrt(bend)
+            leg := dir * 0.094f32 * width
+            parts[2][j] = walker.pose(knee, ky, leg + sway * 0.5f32, limbAngle(-knee, hip - ky), width)
+            parts[3][j] = walker.pose(foot, ankle, leg, limbAngle(knee - foot, ky - ankle), width)
+            parts[4][j] = walker.pose(foot, lift, leg, -0.26f32 * lift, 1.0f32)
+            // A soft contact patch contracts under the trailing foot.
+            contact := walker.pose(foot + 0.046f32, 0.019f32, leg, 0.0f32, 1.0f32)
+            parts[11usize][j] = scene.matrix(scene.trs(scene.xyz(contact.values[12usize], 0.339f32, contact.values[14usize]), yaw(heading), scene.xyz(0.52f32 - lift * 3.0f32, 0.002f32, 0.244f32 - lift * 1.7f32)))
+            shoulder := sway + dir * 0.206f32 * width
+            reach := 0.108f32 * wave(phase + 0.25f32)
+            elbow := 2.8f32 * lean - reach - 0.042f32
+            wrist := elbow + 0.087f32 - reach
+            if seated {
+                elbow = 0.14f32
+                wrist = 0.392f32
+            }
+            ey := hip + 0.462f32 - sqrt(0.09f32 - (elbow - 2.8f32 * lean) * (elbow - 2.8f32 * lean))
+            wy := ey - sqrt(0.0784f32 - (elbow - wrist) * (elbow - wrist))
+            if seated { wy = hip + 0.142f32 }
+            parts[5][j] = walker.pose(elbow, ey, shoulder, limbAngle(2.8f32 * lean - elbow, hip + 0.462f32 - ey), width)
+            parts[6][j] = walker.pose(wrist, wy, shoulder, limbAngle(elbow - wrist, ey - wy), width)
+            parts[7][j] = walker.pose(wrist, wy, shoulder, limbAngle(elbow - wrist, ey - wy) * 0.68f32, 1.0f32)
+        }
+    }
+    for i in 0usize..12usize {
+        id := scene.node(960u32 + u32(i))
+        count := 36usize
+        if i >= 2usize && i < 8usize { count = 72usize }
+        if i == 8usize { count = packs }
+        geometry := 950u32 + u32(i)
+        if i == 9usize { geometry = 1u32 }
+        if i == 10usize { geometry = 959u32; count = locks }
+        if i == 11usize { geometry = 1u32; count = 72usize }
+        if setup {
+            s.instances(id, scene.node(37u32), scene.geometry(geometry), scene.material(black), parts[i][:count])?
+        } else { s.instance_transforms(id, parts[i][:count])? }
+    }
+    return Ok(())
+}

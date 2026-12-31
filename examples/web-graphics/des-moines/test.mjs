@@ -1,0 +1,722 @@
+// Run after build.mjs. Exercise every second of the rail independently of
+// browser frame rate, then verify picking and playback through the real host.
+import assert from 'node:assert/strict';
+import {gunzipSync} from 'node:zlib';
+import {readFileSync} from 'node:fs';
+import {openScene} from '../scene-session.mjs';
+import {withBrowser} from '../test/launch.mjs';
+const dir = new URL('../../../dist/des-moines/', import.meta.url);
+// Check that the supplied survey really contains the new roof coordinates
+// and each projected skyline strip. A stale map otherwise loads silently.
+const map = gunzipSync(readFileSync(new URL('survey.gz', import.meta.url)));
+const startBuildings = 8 + map.readUInt32LE(0) * 6 + map.readUInt32LE(4) * 4;
+const total = map.readUInt32LE(startBuildings);
+const codes = new Set();
+let roofs = 0;
+for (let j = 0; j < total; j++) {
+  const base = startBuildings + 8 + j * 12;
+  const code = map.readInt16LE(base + 10) / 10;
+  codes.add(code);
+  if (code === -1) {
+    roofs++;
+    const east = map.readInt16LE(base) + map.readInt16LE(base + 6);
+    const south = map.readInt16LE(base + 4) + map.readInt16LE(base + 8);
+    assert.ok(east >= -13440 && east < 17280 && south >= -9280 && south < 6080);
+  }
+}
+assert.ok(roofs > 1000);
+for (const code of [13, 14, 15, 16, 17, 18]) assert.ok(codes.has(code));
+const s = openScene(readFileSync(new URL('scene.wasm', dir)), {assets: [1]});
+const width = 1280,
+  height = 720;
+function step(options) {
+  const f = s.step({width, height, ...options});
+  f.commit();
+  return f.records;
+}
+const first = step();
+const cityTrees = first.filter((r) => r.op === 5 && r.id >= 1000 && r.id % 2 === 0);
+const count = cityTrees.reduce((n, r) => n + r.matrices.length / 16, 0);
+assert.ok(count > 20000);
+const camera = (rs) => rs.find((r) => r.op === 9);
+assert.equal(first.find((r) => r.op === 5 && r.id === 96).matrices.length / 16, 480);
+// Check real instance transforms, including all four rotations. The
+// outer edge of each sill must project past its matching pane.
+function boxes(parent, material) {
+  return first
+    .filter((r) => r.op === 5 && r.parent === parent && r.geometry === 1 && r.material === material)
+    .flatMap(({matrices: m}) =>
+      Array.from({length: m.length / 16}, (_, i) => m.subarray(i * 16, i * 16 + 16)),
+    );
+}
+const grandPanes = boxes(38, 12);
+const sills = boxes(38, 11).filter((m) => m[5] < 0.1);
+assert.equal(grandPanes.length, 4 * (37 * 4 + 35 * 4));
+assert.equal(sills.length, grandPanes.length);
+const grandLevels = new Map();
+for (const [i, pane] of grandPanes.entries()) {
+  const y = pane[13].toFixed(2);
+  grandLevels.set(y, (grandLevels.get(y) ?? 0) + 1);
+  const sill = sills[i];
+  assert.ok(Math.abs(pane[13] - sill[13] - 1.018) < 0.002);
+  const normalLength = Math.hypot(pane[8], pane[10]);
+  const offset = ((sill[12] - pane[12]) * pane[8] + (sill[14] - pane[14]) * pane[10]) / normalLength;
+  const lip = offset + (Math.hypot(sill[8], sill[10]) - normalLength) / 2;
+  assert.ok(lip > 0.3 && lip < 0.35, 'Sill must project beyond the glass');
+}
+assert.deepEqual(
+  [...grandLevels.values()].sort((a, b) => a - b),
+  [16, 16, ...Array(35).fill(32)],
+);
+const storefrontGlass = boxes(39, 12);
+assert.equal(storefrontGlass.length, 4 * 2 * (8 * 10 + 4));
+assert.ok(storefrontGlass.every((m) => Math.abs(m[14]) > 10 && m[13] - m[5] / 2 > 0.31));
+const doors = storefrontGlass.filter((m) => m[0] < 1);
+assert.equal(doors.length, 4 * 2 * 4 * 2);
+for (const door of doors) {
+  const transom = storefrontGlass.find(
+    (m) => m[13] > 3 && Math.sign(m[14]) === Math.sign(door[14]) && Math.abs(m[12] - door[12]) < 0.5,
+  );
+  assert.ok(transom && Math.abs(door[14]) - Math.abs(transom[14]) > 0.2, 'Entry should be recessed');
+}
+// The renderer indexes one artwork row for each fascia/blade pair.
+const signs = boxes(39, 24);
+assert.equal(signs.length, 64);
+for (let i = 0; i < signs.length; i += 2) {
+  const fascia = signs[i],
+    blade = signs[i + 1];
+  assert.ok(fascia[0] > 6 && blade[0] < 0.2 && blade[10] > 1);
+  assert.ok(blade[13] - blade[5] / 2 > 3.1 && Math.abs(blade[14]) - blade[10] / 2 > 8.5);
+  assert.ok(Math.abs(blade[12] - fascia[12] - 4.78) < 0.001);
+  assert.equal(Math.sign(blade[14]), Math.sign(fascia[14]));
+  assert.equal(
+    doors.filter((m) => Math.abs(m[12] - fascia[12]) < 0.5 && Math.sign(m[14]) === Math.sign(fascia[14]))
+      .length,
+    2,
+  );
+}
+const skywalk = boxes(37, 12);
+for (const x of [52.5, 57.5]) assert.equal(skywalk.filter((m) => m[12] === x && m[0] < 0.06).length, 23);
+// Check the Statehouse against the published heights of the five
+// finials, using actual transformed vertices rather than keyframe data.
+const capitolMeshes = first.filter((r) => r.op === 4 && r.parent === 31);
+const transforms = new Map(first.filter((r) => r.op === 6).map((r) => [r.id, r]));
+const finials = capitolMeshes.filter((r) => r.geometry === 47);
+const shellMeshes = capitolMeshes.filter((r) => r.geometry === 45);
+const windows = capitolMeshes.filter((r) => r.geometry === 48);
+assert.equal(finials.length, 5);
+assert.equal(shellMeshes.length, 5);
+assert.equal(windows.length, 12 + 4 * 8);
+const finialShape = first.find((r) => r.op === 2 && r.id === 47);
+let tip = 0;
+for (let i = 1; i < finialShape.vertices.length; i += 6) tip = Math.max(tip, finialShape.vertices[i]);
+const locations = new Set();
+for (const shell of shellMeshes) {
+  const {
+    translation: [x, , z],
+    scale,
+  } = transforms.get(shell.id);
+  const main = x === 0 && z === 0;
+  locations.add(Math.sign(x) + ',' + Math.sign(z));
+  const finish = finials.find(({id}) => {
+    const {
+      translation: [cx, , cz],
+    } = transforms.get(id);
+    return x === cx && z === cz;
+  });
+  const pose = transforms.get(finish.id);
+  const height = pose.translation[1] + tip * pose.scale[1];
+  assert.ok(Math.abs(height - 0.3048 * (main ? 275 : 152)) < 0.03, 'Capitol finial height');
+  const panes = windows.filter(({id}) => {
+    const [px, , pz] = transforms.get(id).translation;
+    return Math.abs(Math.hypot(px - x, pz - z) - 11.98 * scale[0]) < 0.025;
+  });
+  assert.equal(panes.length, main ? 12 : 8);
+}
+assert.equal(locations.size, 5);
+
+// The elevation mesh uses an 8 m grid, split along the NE/SW diagonal.
+// Sample in the same world coordinates and triangle as the renderer.
+function gradeAtEastSteps(east, south) {
+  const {
+    translation: [x, y, z],
+    rotation: [, q, , w],
+  } = transforms.get(31);
+  const c = 1 - 2 * q * q,
+    s = 2 * q * w;
+  return grade(x + east * c + south * s, z - east * s + south * c) - y;
+}
+function grade(x, z) {
+  const gx = (x + 3070) / 8,
+    gz = (z + 2046) / 8;
+  const i = Math.floor(gx),
+    j = Math.floor(gz),
+    u = gx - i,
+    v = gz - j;
+  const height = (dx, dz) => map.readInt16LE(10 + 6 * ((j + dz) * 768 + i + dx)) / 10;
+  return u + v <= 1
+    ? height(0, 0) * (1 - u - v) + height(1, 0) * u + height(0, 1) * v
+    : height(1, 1) * (u + v - 1) + height(0, 1) * (1 - u) + height(1, 0) * (1 - v);
+}
+let foundations = 0;
+for (const batch of first.filter((r) => r.op === 5 && r.parent === 31 && r.geometry === 1)) {
+  const m = batch.matrices;
+  for (let i = 0; i < m.length; i += 16) {
+    const x = m[i + 12],
+      y = m[i + 13],
+      width = m[i + 10],
+      height = m[i + 5];
+    if (x < 47 || width < 17 || height < 0.25) continue;
+    for (const z of [-width / 2, 0, width / 2]) {
+      assert.ok(y - height / 2 < gradeAtEastSteps(x, z), 'Floating east stair foundation');
+    }
+    foundations++;
+  }
+}
+assert.equal(foundations, 9);
+
+// Project the parked vehicles back onto the original terrain, independent
+// of the packed heights and transforms used in the wasm module.
+const campusMatrices = (id) => first.find((r) => r.op === 5 && r.parent === 850 && r.id === id).matrices;
+// Compare trunk and leaf transforms, then check the reconstructed grove
+// against the ground mesh. A cluster of survey returns must not become a
+// pile of trees growing out of the same spot.
+const stems = [];
+for (let id = 870; id < 878; id += 2) {
+  const wood = campusMatrices(id);
+  assert.deepEqual(wood, campusMatrices(id + 1));
+  assert.ok(wood.length > 0);
+  for (let i = 0; i < wood.length; i += 16) {
+    const x = wood[i + 12],
+      y = wood[i + 13],
+      z = wood[i + 14],
+      height = wood[i + 5] * 10;
+    assert.ok(Math.abs(y - gradeAtEastSteps(x, z)) < 0.002, 'Park tree off grade');
+    for (const [u, v, h] of stems)
+      assert.ok(Math.hypot(u - x, v - z) > 0.22 * (h + height) + 1.5, 'Duplicate crown');
+    stems.push([x, z, height]);
+  }
+}
+assert.equal(stems.length, 174);
+const grove = stems.filter(([x, z]) => Math.abs(x) < 20 && z > 80 && z < 125);
+// One of the six candidate stems sits under the tallest crown.
+assert.equal(grove.length, 5);
+assert.ok(grove.every(([x]) => Math.abs(x) > 4));
+const parked = [];
+for (const id of [851, 852, 853]) {
+  const m = campusMatrices(id);
+  assert.ok(m.length > 0);
+  for (let i = 0; i < m.length; i += 16) {
+    const x = m[i + 12],
+      y = m[i + 13],
+      z = m[i + 14];
+    assert.ok(Math.abs(y - gradeAtEastSteps(x, z) - 0.01) < 0.002, 'Chassis height');
+    const apron = x < 65;
+    assert.ok(apron ? Math.abs(z) > 11 && Math.abs(z) < 28 : x > 76, 'Blocked entrance');
+    assert.ok(Math.abs(m[i]) > 0.9 === apron, 'Car facing across a stall');
+    if (!apron && x < 81.6) assert.ok(z < -13 || z > 19, 'Blocked access aisle');
+    for (const [u, v] of parked) {
+      const dx = Math.abs(x - u),
+        dz = Math.abs(z - v);
+      assert.ok(apron ? dx > 5 || dz > 2.3 : dz > 5 || dx > 2.3, 'Overlapping parking bays');
+    }
+    parked.push([x, z]);
+  }
+}
+assert.ok(parked.length > 160 && parked.length < 300);
+assert.ok(parked.some(([x, z]) => z > 90) && parked.some(([x, z]) => z < -40));
+assert.equal(campusMatrices(855).length, parked.length * 16);
+assert.equal(campusMatrices(497).length / 16, 318);
+const hubs = campusMatrices(854);
+assert.equal(hubs.length, parked.length * 4 * 16);
+for (let i = 0; i < hubs.length; i += 16) {
+  const x = hubs[i + 12],
+    y = hubs[i + 13],
+    z = hubs[i + 14];
+  assert.ok(Math.abs(y - gradeAtEastSteps(x, z) - 0.335) < 0.002, 'Floating or buried tire');
+}
+
+// Check the emitted geometry independently of the offline survey filter.
+// Bulk tree matrices are world-space, while plantings and traffic use
+// the local coordinates of Grand Avenue (node 37).
+function positions(records, id) {
+  const {matrices: m} = records.find((r) => r.id === id);
+  return Array.from({length: m.length / 16}, (_, i) => [m[i * 16 + 12], m[i * 16 + 14]]);
+}
+function avenue(x, z) {
+  const a = 2 * Math.PI * 0.04285;
+  const c = Math.cos(a),
+    s = Math.sin(a);
+  return [(x + 645) * c - (z - 19) * s, (x + 645) * s + (z - 19) * c];
+}
+const corners = [-107, 0, 107, 211, 317];
+// Check the actual curbside footprints, including rotated rack sections.
+// Dimensions and positions are local to Grand Avenue, as are the doors.
+const grates = boxes(37, 19).filter((m) => Math.abs(m[0] - 1.77) < 0.001);
+const lamps = boxes(37, 17).filter((m) => Math.abs(m[5] - 7.56) < 0.001);
+assert.equal(grates.length, 32);
+assert.equal(lamps.length, 24);
+assert.equal(boxes(930, 11).length, 8 * 10);
+assert.equal(boxes(930, 14).length, 24 * 12);
+assert.equal(boxes(930, 20).length, 4);
+assert.equal(boxes(930, 12).length, 4);
+assert.equal(positions(first, 934).length, 8);
+const hydrants = positions(first, 935);
+assert.equal(hydrants.length, 8);
+const curbCars = positions(first, 703).filter(([, z]) => z > 6);
+assert.equal(curbCars.length, 9);
+for (const [x, z] of hydrants) {
+  if (z > 0)
+    assert.ok(
+      curbCars.every(([u]) => Math.abs(x - u) > 5),
+      'Parked car beside hydrant',
+    );
+}
+for (const batch of first.filter((r) => r.op === 5 && r.parent === 930 && r.material !== 21)) {
+  const m = batch.matrices;
+  for (let i = 0; i < m.length; i += 16) {
+    const x = m[i + 12],
+      z = m[i + 14];
+    const radius = (axis) =>
+      batch.geometry === 1
+        ? (Math.abs(m[i + axis]) + Math.abs(m[i + axis + 4]) + Math.abs(m[i + axis + 8])) / 2
+        : batch.id === 934
+          ? 0.344
+          : 0.184;
+    assert.ok(
+      Math.abs(z) - radius(2) > 8.16 && Math.abs(z) + radius(2) < 9.05,
+      'Outside furniture strip',
+    );
+    assert.ok(
+      corners.every((c) => Math.abs(x - c) - radius(0) > 12),
+      'Blocked corner',
+    );
+    for (const obstacle of [...grates, ...lamps, ...doors]) {
+      if (Math.sign(z) !== Math.sign(obstacle[14])) continue;
+      assert.ok(
+        Math.abs(x - obstacle[12]) > radius(0) + obstacle[0] / 2 + 0.15,
+        'Blocked door, lamp or grate',
+      );
+    }
+  }
+}
+
+// Match the emitted trees against raw lidar returns. Every omitted
+// non-campus peak must lie in the crown of an equally tall or taller tree.
+const raw = readFileSync(new URL('canopy.txt', import.meta.url));
+const digit = (i) => (raw[i] === 120 ? 52 : raw[i] - 40);
+const peaks = new Map();
+for (let i = 0; i < raw.length; i += 6) {
+  const x = (80 * digit(i) + digit(i + 1)) * 2 - 3071;
+  const z = (80 * digit(i + 2) + digit(i + 3)) * 2 - 2047;
+  const east = (x - 1354) * 0.96748 - (z + 406) * 0.25294752;
+  const south = (x - 1354) * 0.25294752 + (z + 406) * 0.96748;
+  if (east >= -268 && east <= 174 && south >= -150 && south <= 153) continue;
+  peaks.set(x + ',' + z, {x, z, h: digit(i + 5) / 2});
+}
+const levels = [0, 0, 0];
+const cells = new Map();
+const key = (x, z) => Math.floor(x / 20) + ',' + Math.floor(z / 20);
+for (const r of cityTrees) {
+  const leaves = first.find((record) => record.id === r.id + 1);
+  assert.equal(leaves.geometry, r.geometry + 1);
+  assert.deepEqual(leaves.matrices, r.matrices);
+  const tier = Math.floor((r.geometry - 880) / 8);
+  levels[tier] += r.matrices.length / 16;
+  const m = r.matrices;
+  for (let j = 0; j < m.length; j += 16) {
+    const x = m[j + 12],
+      y = m[j + 13],
+      z = m[j + 14];
+    const tree = peaks.get(x + ',' + z);
+    assert.ok(tree && !tree.used, 'Missing or repeated survey peak');
+    tree.used = true;
+    assert.ok(Math.abs(m[j + 5] * 10 - tree.h) < 0.001);
+    assert.ok(Math.abs(y - grade(x, z)) < 0.001, 'Tree base off terrain');
+    const k = key(x, z);
+    if (!cells.has(k)) cells.set(k, []);
+    cells.get(k).push(tree);
+  }
+  for (const item of positions(first, r.id)) {
+    const [x, z] = avenue(...item);
+    assert.ok(x < -152 || x > 352 || Math.abs(z) > 8, 'Tree in Grand Avenue');
+    assert.ok(Math.abs(z) > 18 || corners.every((u) => Math.abs(x - u) > 8), 'Tree in cross street');
+  }
+}
+assert.ok(levels.every((n) => n > 0) && levels.reduce((a, b) => a + b) === count);
+for (const point of peaks.values()) {
+  const {x, z, h} = point;
+  let covered = false;
+  for (let dx = -20; dx <= 20; dx += 20)
+    for (let dz = -20; dz <= 20; dz += 20) {
+      for (const neighbor of cells.get(key(x + dx, z + dz)) ?? []) {
+        if (point === neighbor || neighbor.h < h) continue;
+        if (Math.hypot(x - neighbor.x, z - neighbor.z) < 1.52 + 0.226 * (h + neighbor.h)) covered = true;
+      }
+    }
+  assert.equal(covered, !point.used, 'Incorrect crown spacing at ' + x + ',' + z);
+}
+const shrubs = first.find((r) => r.id === 96).matrices;
+for (let j = 0; j < shrubs.length; j += 16) {
+  const x = shrubs[j + 12],
+    z = shrubs[j + 14];
+  assert.ok(
+    Math.abs(grade(x, z) - shrubs[j + 13] - (shrubs[j + 5] * 0.37) / 0.126) < 0.002,
+    'Riverbank grade',
+  );
+  assert.ok(Math.abs(z + 493 + (x < 120 ? -8.6 : 8.6)) >= 7.49, 'Blocked bridge approach');
+}
+const planted = [];
+for (const id of [910, 912, 914, 916]) {
+  const wood = first.find((r) => r.id === id),
+    leaves = first.find((r) => r.id === id + 1);
+  assert.deepEqual(wood.matrices, leaves.matrices);
+  planted.push(...positions(first, id));
+  // Inspect transformed crown corners against the storefronts and car roofs.
+  const v = first.find((r) => r.op === 2 && r.id === leaves.geometry).vertices;
+  const m = wood.matrices;
+  for (let i = 0; i < m.length; i += 16)
+    for (let j = 0; j < v.length; j += 6) {
+      const y = m[i + 13] + m[i + 5] * v[j + 1];
+      const z = Math.abs(m[i + 14] + m[i + 2] * v[j] + m[i + 10] * v[j + 2]);
+      assert.ok(z < 11.82 && (z > 7.65 || y > 2.1), 'Street tree clearance');
+    }
+}
+assert.equal(planted.length, 32);
+assert.deepEqual(planted.sort(), positions(first, 918).sort());
+for (const [x, z] of planted) {
+  assert.ok(Math.abs(z) > 8.7 && Math.abs(z) < 11, 'Trunk must be inside the sidewalk');
+  assert.ok(
+    corners.every((u) => Math.abs(x - u) > 14),
+    'Trunk in intersection',
+  );
+  assert.ok(Math.abs(x - 55) > 5, 'Trunk too close to skywalk');
+}
+assert.equal(positions(first, 88).length, 108);
+let lastCars;
+function checkTraffic(records, eye, t) {
+  const cars = [85, 86, 87].flatMap((id) => positions(records, id));
+  assert.equal(cars.length, 27);
+  assert.equal(positions(records, 703).length, cars.length);
+  const lanes = [[], [], []];
+  const [cx, cz] = avenue(eye[0], eye[2]);
+  for (const [id, [x, z]] of cars.entries()) {
+    const lane = [-3.57, 3.41, 6.45].findIndex((v) => Math.abs(z - v) < 0.15);
+    assert.ok(lane >= 0, 'Vehicle outside its lane');
+    lanes[lane].push(x);
+    if (lastCars) {
+      const dx = (lastCars[id][0] - x + 450) % 450;
+      assert.ok(Math.abs(dx - [10.6, 13, 0][lane] / 48) < 0.002, 'Unexpected westbound speed at ' + t);
+    }
+    if (eye[1] < 15 && Math.abs(x - cx) < 2.7)
+      assert.ok(Math.abs(z - cz) > 1.5, 'Camera clearance at ' + t);
+  }
+  for (const lane of lanes) {
+    assert.equal(lane.length, 9);
+    lane.sort((a, b) => a - b);
+    for (let i = 1; i < lane.length; i++) assert.ok(lane[i] - lane[i - 1] > 5, 'Overlapping vehicles');
+  }
+  lastCars = cars;
+}
+
+// Check the scored cut at export cadence, including the seam. In bridge
+// coordinates the route should thread the span just west of the centre pier.
+// Inspect the emitted poses rather than duplicating Kern's gait math.
+const countPeople = (id) => positions(first, id).length;
+assert.equal(countPeople(960), 36);
+assert.equal(countPeople(968), 11);
+assert.equal(countPeople(970), 12);
+// Sample the skin surface at matching heights across the nose and
+// orbit. Both should be part of the face, with finite unit normals.
+const heads = first.find((r) => r.op === 5 && r.id === 961);
+assert.equal(heads.matrices.length / 16, 36);
+const skinMesh = first.find((r) => r.op === 2 && r.id === heads.geometry);
+const facePoints = [];
+for (let j = 0; j < skinMesh.vertices.length; j += 6) {
+  const [x, y, z, nx, ny, nz] = skinMesh.vertices.subarray(j, j + 6);
+  assert.ok(Math.abs(Math.hypot(nx, ny, nz) - 1) < 0.001);
+  if (x > 0) facePoints.push([x, y, Math.abs(z)]);
+}
+function frontDepth(y, z) {
+  const slice = facePoints.filter((p) => Math.abs(p[1] - y) < 0.002 && Math.abs(p[2] - z) < 0.005);
+  assert.ok(slice.length > 0);
+  return Math.max(...slice.map((p) => p[0]));
+}
+assert.ok(frontDepth(0.148, 0) - frontDepth(0.148, 0.02) > 0.016);
+assert.ok(frontDepth(0.195, 0.03) - frontDepth(0.179, 0.03) > 0.006);
+const stepsTaken = new Uint16Array(32);
+let previousFeet;
+function checkWalkers(records, t) {
+  const bodies = positions(records, 960);
+  const shoes = records.find((r) => r.id === 964).matrices;
+  assert.equal(shoes.length, 72 * 16);
+  for (const [i, [x, z]] of bodies.entries()) {
+    const walking = i < 32;
+    if (walking) {
+      assert.ok(Math.abs(z) > 9.58 && Math.abs(z) < 10.6, 'Walker outside sidewalk path ' + i + ' ' + z);
+      assert.ok(
+        corners.every((c) => Math.abs(x - c) > 11.8),
+        'Walker in intersection',
+      );
+      assert.ok(
+        planted.every(([u, v]) => Math.hypot(x - u, z - v) > 0.46),
+        'Walker at tree trunk ' + i + ' ' + x + ' ' + z,
+      );
+      for (let j = 0; j < i; j++)
+        assert.ok(Math.hypot(x - bodies[j][0], z - bodies[j][1]) > 0.67, 'Overlapping walkers');
+    } else {
+      assert.ok(
+        boxesOnBenches.some((m) => Math.abs(m[12] - x) < 0.01 && Math.abs(m[14] - z) < 0.06),
+        'Missing seat',
+      );
+    }
+    let grounded = false;
+    for (const k of [32 * i, 32 * i + 16]) {
+      const y = shoes[k + 13];
+      assert.ok(y >= 0.3199 && y < 0.46);
+      if (Math.abs(y - 0.32) > 0.00001) continue;
+      grounded = true;
+      if (previousFeet && walking) {
+        if (previousFeet[k + 13] > 0.322) stepsTaken[i]++;
+        if (Math.abs(previousFeet[k + 13] - 0.32) < 0.00001)
+          assert.ok(Math.abs(shoes[k + 12] - previousFeet[k + 12]) < 0.0003, 'Sliding foot at ' + t);
+      }
+    }
+    assert.ok(grounded, 'Both feet airborne');
+  }
+  previousFeet = shoes.slice();
+}
+const boxesOnBenches = boxes(930, 11);
+
+let previous = camera(first);
+const passages = new Set();
+const spans = [
+  [173, -203.5, 145, 0.041, 22],
+  [194, -99, 145, 0.038, 21],
+  [228, 2, 156, 0.043, 24],
+];
+for (let n = 1; n <= 2880; n++) {
+  const t = n / 48;
+  const records = step({pointer: [-4, t]});
+  const pose = camera(records);
+  if (t >= 13.125 && t <= 20.625) checkWalkers(records, t);
+  if (t < 60) checkTraffic(records, pose.eye, t);
+  const [x, y, z] = pose.eye;
+  const distance = Math.hypot(...pose.eye.map((v, i) => v - previous.eye[i]));
+  const cut = t === 30 || t === 50.625 || t === 60;
+  assert.ok(cut ? distance > 100 : distance < 2, 'Travel at ' + t + ' was ' + distance);
+  assert.ok(y > 2 && y < 270);
+  if (t >= 13.125 && t <= 19.5) {
+    const lateral = (x + 645) * 0.266 + (z - 19) * 0.964;
+    assert.ok(Math.abs(lateral) < 2 && y > 12.8 && y < 16, 'Street clearance at ' + t);
+  }
+  if (t > 35 && t < 46) {
+    for (const [cx, cz, length, turn, width] of spans) {
+      const a = turn * 2 * Math.PI;
+      const along = (x - cx) * Math.cos(a) - (z - cz) * Math.sin(a);
+      const cross = (x - cx) * Math.sin(a) + (z - cz) * Math.cos(a);
+      if (Math.abs(cross) > width / 2) continue;
+      passages.add(cx);
+      assert.ok(y < 4 && along < -3 && along > 3 - length / 6, 'Bridge clearance at ' + t);
+    }
+  }
+  previous = pose;
+}
+assert.ok(stepsTaken.every((n) => n >= 6));
+assert.equal(passages.size, 3);
+assert.deepEqual(previous, camera(first));
+for (const continuous of [false, true]) {
+  const start = camera(step({pointer: [-3, continuous ? 1 : 2]}));
+  let prev = start;
+  for (let n = 1; n <= 1360; n++) {
+    const next = step({pointer: [n / 10, 0]});
+    assert.ok(next.every((r) => [6, 9, 12].includes(r.op)));
+    const pose = camera(next);
+    const distance = Math.hypot(...pose.eye.map((x, i) => x - prev.eye[i]));
+    assert.ok(
+      pose.eye[1] > (continuous ? 30 : 12) && pose.eye[1] < (continuous ? 210 : 270),
+      'Height at sample ' + n + ' was ' + pose.eye[1],
+    );
+    if (continuous || n % 170) {
+      assert.ok(distance < (continuous ? 8 : 2.8), 'Jump at sample ' + n + ' was ' + distance);
+    } else assert.ok(distance > 10, 'Expected a cut at sample ' + n);
+    prev = pose;
+  }
+  assert.deepEqual(prev, start);
+}
+s.dispose();
+console.log(
+  'Freefall, eight classic shots, continuous tour, ' +
+    count +
+    ' city trees (' +
+    levels.join('/') +
+    '), ' +
+    stems.length +
+    ' Capitol trees, ' +
+    parked.length +
+    ' parked cars',
+);
+await withBrowser(async (browser, modes) => {
+  for (const mode of modes.length ? modes : ['auto', 'webgpu', 'webgl2']) {
+    const page = await browser.newPage({viewport: {width, height}, reducedMotion: 'reduce'});
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('console', (m) => {
+      if (m.type() === 'error') errors.push(m.text().slice(0, 200));
+    });
+    try {
+      // Sample the same vector artwork shipped in the build, independently
+      // of the Kern corrections for sidewalks, driveways and parking.
+      await page.context().setOffline(true);
+      const onPavement = await page.evaluate(
+        async ({stems, svg}) => {
+          const image = new Image();
+          image.src = 'data:image/svg+xml;base64,' + svg;
+          await image.decode();
+          const c = document.createElement('canvas');
+          c.width = image.width;
+          c.height = image.height;
+          const context = c.getContext('2d', {willReadFrequently: true});
+          context.drawImage(image, 0, 0);
+          return stems.filter(([x, z]) => {
+            const [r, g, b, a] = context.getImageData(
+              ((x + 384) * c.width) / 576,
+              ((z + 124) * c.height) / 288,
+              1,
+              1,
+            ).data;
+            return a > 128 && (g <= r || g <= b);
+          });
+        },
+        {stems, svg: readFileSync(new URL('grounds.svg', import.meta.url)).toString('base64')},
+      );
+      assert.deepEqual(onPavement, [], 'Park tree on pavement');
+      await page.goto(new URL('index.html?renderer=' + mode, dir).href);
+      await page.waitForFunction(() => document.querySelector('#status').textContent !== 'LOADING');
+      const brand = page.locator('#kern');
+      assert.equal(
+        await brand.locator('div').evaluate((el) => el.firstChild.textContent),
+        'Made with Kern',
+      );
+      assert.equal(await brand.locator('span').textContent(), 'kernlang.org');
+      assert.ok(
+        await brand.locator('img').evaluate(async (el) => {
+          await el.decode();
+          return el.naturalWidth > 0;
+        }),
+      );
+      assert.equal(await brand.getAttribute('href'), 'https://kernlang.org/');
+      const backend = await page.locator('#status').textContent();
+      console.log(mode, backend);
+      if (mode === 'auto') assert.match(backend, /^WEB(GPU|GL2)$/);
+      else assert.equal(backend, mode.toUpperCase());
+      await page.waitForTimeout(400);
+      await page.screenshot({path: new URL('flight-' + mode + '.png', dir).pathname});
+      // The compositor can present a WebGPU canvas after the DOM has
+      // changed. Sample just the image, clear of the player overlay.
+      const patch = async () => {
+        const png = await page.screenshot({clip: {x: 460, y: 140, width: 340, height: 250}});
+        return page.evaluate(async (base64) => {
+          const image = new Image();
+          image.src = 'data:image/png;base64,' + base64;
+          await image.decode();
+          const ctx = document.createElement('canvas').getContext('2d');
+          ctx.drawImage(image, 0, 0, 12, 8);
+          return Array.from(ctx.getImageData(0, 0, 12, 8).data);
+        }, png.toString('base64'));
+      };
+      const opening = await patch();
+      const play = page.locator('#play');
+      assert.equal(await play.getAttribute('aria-label'), 'Play');
+      assert.equal(await page.locator('#seek').getAttribute('max'), '60');
+      await page.locator('#launch').click();
+      const score = page.locator('#score');
+      await page.waitForFunction(() => document.querySelector('#score').currentTime > 0.15);
+      assert.ok(
+        await score.evaluate((el) => !el.paused && !el.muted && Math.abs(el.duration - 60) < 0.1),
+      );
+      await page.keyboard.press('m');
+      assert.ok(await score.evaluate((el) => el.muted));
+      await page.locator('#sound').click();
+      assert.ok(await score.evaluate((el) => !el.muted));
+      await page.waitForFunction(() => +document.querySelector('#seek').value > 0);
+      await page.keyboard.press('Space');
+      assert.equal(await play.getAttribute('aria-label'), 'Play');
+      await page.locator('#seek').evaluate((el) => {
+        el.value = '24';
+        el.dispatchEvent(new Event('input'));
+      });
+      assert.ok(await score.evaluate((el) => el.paused && Math.abs(el.currentTime - 24) < 0.05));
+      assert.equal(await page.locator('#chapter').textContent(), '801 Grand');
+      let change = 0;
+      for (let i = 0; i < 12 && change < 18; i++) {
+        await page.waitForTimeout(160);
+        const next = await patch();
+        change = next.reduce((sum, value, k) => sum + Math.abs(value - opening[k]), 0) / next.length;
+      }
+      assert.ok(change >= 18, 'Tower frame did not replace the opening');
+      await page.screenshot({path: new URL('downtown-' + mode + '.png', dir).pathname});
+      await page.locator('#seek').evaluate((el) => {
+        el.value = '15.7';
+        el.dispatchEvent(new Event('input'));
+      });
+      assert.equal(await page.locator('#chapter').textContent(), 'Grand Avenue');
+      await page.waitForTimeout(300);
+      await page.screenshot({path: new URL('street-' + mode + '.png', dir).pathname});
+      await page.locator('#seek').evaluate((el) => {
+        el.value = '22.45';
+        el.dispatchEvent(new Event('input'));
+      });
+      assert.equal(await page.locator('#chapter').textContent(), '801 Grand');
+      await page.waitForTimeout(350);
+      await page.screenshot({path: new URL('facade-' + mode + '.png', dir).pathname});
+      await page.locator('#seek').evaluate((el) => {
+        el.value = '55';
+        el.dispatchEvent(new Event('input'));
+      });
+      assert.match(await page.locator('#chapter').textContent(), /Capitol/);
+      await page.waitForTimeout(350);
+      await page.screenshot({path: new URL('capitol-' + mode + '.png', dir).pathname});
+      await page.locator('#seek').evaluate((el) => {
+        el.value = '59';
+        el.dispatchEvent(new Event('input'));
+      });
+      await page.waitForTimeout(350);
+      await page.screenshot({path: new URL('grounds-' + mode + '.png', dir).pathname});
+      await page.keyboard.press('ArrowLeft');
+      assert.equal(await page.locator('#seek').inputValue(), '54');
+      await page.mouse.click(640, 430);
+      await page.waitForFunction(() => document.querySelector('#score').currentTime > 54.2);
+      assert.ok(
+        await score.evaluate(
+          (el) => Math.abs(el.currentTime - Number(document.querySelector('#seek').value)) < 0.5,
+        ),
+      );
+      await page.keyboard.press('Space');
+      await page.mouse.move(520, 320);
+      await page.mouse.down();
+      await page.mouse.move(730, 320);
+      await page.mouse.up();
+      await page.keyboard.press('h');
+      assert.ok(await page.locator('body').evaluate((el) => el.classList.contains('clean')));
+      assert.ok(await brand.isHidden());
+      await page.keyboard.press('h');
+      assert.ok(await brand.isVisible());
+      await page.setViewportSize({width: 410, height: 840});
+      await page.waitForFunction(
+        () => document.querySelector('canvas').height > document.querySelector('canvas').width,
+      );
+      const titleBounds = await page.locator('h1').boundingBox();
+      const creditBounds = await brand.boundingBox();
+      assert.ok(
+        titleBounds.x + titleBounds.width < creditBounds.x && creditBounds.x + creditBounds.width <= 410,
+      );
+      await page.evaluate(() => document.body.classList.add('idle'));
+      await page.waitForTimeout(350);
+      assert.equal(await brand.evaluate((el) => getComputedStyle(el).opacity), '1');
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  }
+});

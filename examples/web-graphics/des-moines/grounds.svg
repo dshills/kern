@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+  width="4032" height="2016" viewBox="-384 -124 576 288">
+  <!-- Albedo in local metres, traced against the Des Moines survey.
+       X points east and Y points south. Kern supplies the raised features. -->
+  <defs>
+    <pattern id="panels" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="4" fill="#b9ae97"/>
+      <path d="M0 4V0H4" stroke="#877f6d" stroke-width=".14" fill="none"/>
+    </pattern>
+    <pattern id="walk" width="2.2" height="2.2" patternUnits="userSpaceOnUse">
+      <rect width="2.2" height="2.2" fill="#cec2a8"/>
+      <path d="M0 2.2V0H2.2" stroke="#938875" stroke-width=".105" fill="none"/>
+    </pattern>
+    <pattern id="slabs" width="6" height="5" patternUnits="userSpaceOnUse">
+      <rect width="6" height="5" fill="#a5a19a"/>
+      <path d="M0 5V0H6" stroke="#746e67" stroke-width=".17" fill="none"/>
+    </pattern>
+    <pattern id="bay" width="2.8" height="5.4" patternUnits="userSpaceOnUse">
+      <path d="M.11 0V5.4" fill="none" stroke="#f4eacd" stroke-width=".2"/>
+    </pattern>
+    <pattern id="diagonal" width="1.08" height="1.08" patternUnits="userSpaceOnUse">
+      <path d="M0 0L1.08 1.08" stroke="#f4da72" stroke-width=".21"/>
+    </pattern>
+    <path id="arrow" d="M-2 -.19H.56V-.82L2.2 0 .56 .82V.19H-2Z" fill="#e6d8a6"/>
+    <g id="tracks" stroke="#453f38" fill="none" opacity=".14">
+      <path d="M68 0Q67 -8 76 -8H157Q169 -8 169 -18 M70 0Q69 -6.3 76 -6.3H157Q171 -6.3 171 -18" stroke-width=".61"/>
+      <path d="M70 3Q70 -10 80 -10H156Q167 -10 167 -18 M68 3Q68 -11.8 80 -11.8H156Q165 -11.8 165 -18" stroke-width=".82"/>
+    </g>
+    <g id="double">
+      <path d="M0 -5.4H84V5.4H0Z" fill="#494641" opacity=".18"/>
+      <rect y="-5.4" width="84.21" height="10.8" fill="url(#bay)"/>
+      <path d="M0 0H84" stroke="#eadfbf" stroke-width=".19"/>
+      <path d="M-2 -2Q-4 0 -2 2M86 -2Q88 0 86 2" fill="none" stroke="#dec277" stroke-width=".24"/>
+    </g>
+    <g id="short">
+      <rect y="-5.4" width="56.21" height="10.8" fill="url(#bay)"/>
+      <path d="M0 0H56" stroke="#eadfbf" stroke-width=".19"/>
+    </g>
+    <g id="access">
+      <rect width="2.8" height="5.4" fill="url(#diagonal)"/>
+      <rect x="2.9" width="2.62" height="5.4" fill="#426182"/>
+      <path d="M4.75 3.1a.61 .61 0 1 1-.8-.6M4.14 1.91v1h.65l.26.72" fill="none" stroke="#fff" stroke-width=".14"/>
+    </g>
+    <path id="drive" d="M-139 -110C-82 -79 -61 -71 -61 -17V32Q-61 91 -128 128"/>
+    <path id="walks" d="M-154 -97H132V-39 M-154 126H180 M-154 116H180 M-118 -99Q-73 -81 -53 -49Q-30 -70 0 -69Q54 -69 55 -31V30Q45 67 1 68Q-38 69 -57 46 M-56 -48V46M-4 -102V-62 M0 57V126 M-50 54Q-88 103 -110 117 M-49 80Q-51 54 -4 58Q55 58 66 108L67 117 M2 -68Q51 -72 62 -97 M55 29Q84 59 111 20 M58 -27Q31 -42 30 -13V13Q34 49 58 25"/>
+    <path id="mallwalk" d="M-327 -102Q-343 -57 -305 -48Q-287 -45 -287 -25V38 M-287 -36Q-267 -52 -251 -34 M-208 55Q-242 51 -236 100 M-208 -31V33Q-186 62 -186 90Q-185 117 -157 115 M-209 -26L-175 -72 M-161 -99V117H-352 M-165 38Q-187 60 -208 55 M-205 64Q-234 51 -237 77"/>
+    <g id="parterre">
+      <path d="M-36 -10H-15V10H-36A10 10 0 0 0 -36 -10M36 -10H15V10H36A10 10 0 0 1 36 -10" fill="#5e7036" stroke="#9e906e" stroke-width=".8"/>
+      <path d="M-33 0H33 M0 -18V18" stroke="#cbbfa6" stroke-width="2.8" fill="none"/>
+      <rect x="-9" y="-9" width="18" height="18" rx="2.5" fill="#597234" stroke="#857556" stroke-width=".6"/>
+      <g fill="url(#walk)" stroke="#a29277" stroke-width=".56">
+        <circle cy="-15" r="8.5"/><circle cy="15" r="8.5"/>
+      </g>
+      <g fill="#454d24"><circle cy="-15" r="3.1"/><circle cy="15" r="3.1"/></g>
+      <path d="M-20 -13V-31 M20 -13V-31 M-20 13V31 M20 13V31" stroke="#a68b56" stroke-width="7.2"/>
+      <path d="M-20 -13V-31 M20 -13V-31 M-20 13V31 M20 13V31" stroke="#354628" stroke-width="5.6" stroke-dasharray="1.45 .4"/>
+    </g>
+  </defs>
+  <path fill="#65763c" d="M-360 -105H184V126H-370Z"/>
+  <!-- West mall, two promenade crossings, formal beds and the west terrace. -->
+  <path d="M-355 3H-70" stroke="url(#panels)" stroke-width="24"/>
+  <path d="M-356 -8H-70M-356 14H-70" stroke="#948469" stroke-width=".72"/>
+  <use xlink:href="#mallwalk" stroke="#cabb9d" stroke-width="2.25" fill="none"/>
+  <use xlink:href="#parterre" x="-248" y="3"/>
+  <path d="M-323 -5H-298A8 8 0 0 1-298 11H-323Q-316 4 -323 -5 M-188 11Q-204 3 -188 -5H-163V11Z" fill="#697d39"/>
+  <path d="M-307 3H-293M-302 -2V8" fill="none" stroke="#c4b598" stroke-width="2"/>
+  <path d="M-116 -5H-97V13H-116Z" fill="#49562c" stroke="#a18b66"/>
+  <g fill="url(#walk)" stroke="#9b8b72" stroke-width=".6">
+    <circle cx="-85" cy="-15" r="9"/><circle cx="-85" cy="18" r="9"/>
+    <rect x="-97" y="-10" width="54" height="24"/>
+  </g>
+  <use xlink:href="#drive" stroke="#b4a990" stroke-width="9.4" fill="none"/>
+  <use xlink:href="#drive" stroke="#9e9786" stroke-width="7" fill="none"/>
+  <use xlink:href="#walks" stroke="#47532c" stroke-width="3.25" fill="none"/>
+  <use xlink:href="#walks" stroke="url(#walk)" stroke-width="2.64" fill="none"/>
+  <path d="M-6 -100H9V-53H-6Z M-5 48H9V80H-5Z M-51 -23H-30V24H-51Z" fill="url(#panels)"/>
+  <!-- East entrance, garden loops, apron and Lot 13. -->
+  <path d="M25 -16H46Q57 -16 57 -10V10Q57 16 46 16H25Z" fill="url(#walk)"/>
+  <path d="M30 -18V-42Q32 -55 18 -58H7 M30 18V42Q32 55 18 58H7 M10 -71V-78Q13 -86 31 -86H49 M-47 10V26Q-47 30 -42 30H-25" stroke="url(#walk)" fill="none" stroke-width="2.65"/>
+  <path d="M15 -21H22Q27 -28 22 -38H15Z M15 21H22Q27 28 22 38H15Z" fill="#414c27" stroke="#57402c" stroke-width="1.25"/>
+  <path d="M32 -22Q49 -37 53 -18Q44 -17 32 -22 M32 22Q50 36 53 18Q44 17 32 22" fill="#475724" stroke="#795838" stroke-width="1"/>
+  <path d="M52 -31H66V33H52V9H44V-9H52Z" fill="url(#walk)"/>
+  <path d="M58 -30H64V-10H58Z M58 10H64V30H58Z" fill="#7f807a"/>
+  <g fill="url(#slabs)" stroke="#b4afa0" stroke-width=".61" stroke-linejoin="round">
+    <path d="M64 -30H68V-36H74V-30H82V-36H113V-54H152V-30H177V34H64Z"/>
+    <path d="M111 34H177V61H111Z M111 63H178V120H111Z"/>
+  </g>
+  <path d="M70 -30H174 M70 34H108 M113 62H174" stroke="#ded5b9" stroke-width="1.7"/>
+  <g transform="translate(76 0)">
+    <use xlink:href="#double" y="-19"/><use xlink:href="#double"/><use xlink:href="#double" y="19"/>
+    <use xlink:href="#access" y="-5.4"/><use xlink:href="#access"/><use xlink:href="#access" y="13.6"/>
+  </g>
+  <!-- Two-way aisles wear to a darker aggregate in the wheel paths. -->
+  <use xlink:href="#tracks"/><use xlink:href="#tracks" transform="scale(1 -1)"/>
+  <g opacity=".89">
+    <use xlink:href="#arrow" x="83" y="-7.6"/><use xlink:href="#arrow" x="150" y="-7.6"/>
+    <use xlink:href="#arrow" x="83" y="11.4"/><use xlink:href="#arrow" x="150" y="11.4"/>
+    <g transform="rotate(180)">
+      <use xlink:href="#arrow" x="-83" y="11.4"/><use xlink:href="#arrow" x="-150" y="11.4"/>
+      <use xlink:href="#arrow" x="-83" y="-7.6"/><use xlink:href="#arrow" x="-150" y="-7.6"/>
+    </g>
+  </g>
+  <path d="M54 -5H75 M54 5H75" stroke="#f0e3af" stroke-width=".21"/>
+  <path d="M65 -4.8H73.5" stroke="#eadbaf" stroke-dasharray="1.25 1" stroke-width="9.6"/>
+  <path d="M57.8 -29V-9M57.8 9V29" stroke="#d6a343" stroke-width=".52"/>
+  <g transform="translate(63.7 0) rotate(90)" fill="url(#bay)">
+    <rect x="-28" width="17.02" height="5.4"/>
+    <rect x="11.2" width="17.02" height="5.4"/>
+  </g>
+  <g fill="url(#bay)">
+    <rect x="117.6" y="-53" width="30.8" height="5.4"/>
+    <rect x="117.6" y="-42" width="30.8" height="5.4"/>
+    <rect x="114.8" y="38" width="56" height="5.4"/>
+    <rect x="114.8" y="53" width="56" height="5.4"/>
+  </g>
+  <g transform="translate(115 0)">
+    <use xlink:href="#short" y="74"/><use xlink:href="#short" y="93"/><use xlink:href="#short" y="112"/>
+  </g>
+  <path d="M121 35H173M114 62H175" stroke="#5b612f" stroke-width="1.56"/>
+  <!-- Through streets and perimeter sidewalks. -->
+  <path d="M-369 -109H208 M-368 135H209 M-154 -120V137M189 -115V135 M-368 57L-315 -114" fill="none" stroke="#afa998" stroke-width="21"/>
+  <path d="M-369 -109H208 M-368 135H209 M-154 -120V137M189 -115V135 M-368 57L-315 -114" fill="none" stroke="#686764" stroke-width="16"/>
+  <path d="M171 -27H188 M171 28H188 M171 48H188 M171 83H188 M171 102H188" stroke="url(#slabs)" stroke-width="8"/>
+  <path d="M176 -31H182 M176 -23H182 M176 24H182 M176 32H182 M176 44H182 M176 52H182 M176 79H182 M176 87H182 M176 98H182 M176 106H182" stroke="#bfbbb1" stroke-width=".57"/>
+  <path d="M157 34V32H173V34 M166 -30V-32H174V-30" fill="#778041"/>
+  <path d="M-275 135H-178 M-134 135H-15 M15 135H170" stroke="#e3b756" stroke-width=".34"/>
+  <path d="M-275 131H-178 M-134 131H-15 M15 131H170 M-275 139H-178 M-134 139H-15 M15 139H170" fill="none" stroke-width=".2" stroke="#e8e0d1" stroke-dasharray="3 6"/>
+  <path d="M-165 127V143 M-143 127V143 M0 127V143 M-162 123H-146 M-162 -97H-146 M-8 -101V-117 M10 -101V-117" fill="none" stroke="#dcd3ba" stroke-width="3.8" stroke-dasharray=".66 .55"/>
+  <path d="M-129 128Q-124 126 -122 123 M-122 131Q-119 126 -116 124" stroke="#a39c8c" stroke-width="5" fill="none"/>
+  <g fill="none" stroke-width=".19">
+    <path d="M-379 -109H196 M-154 -114V139 M188 -115V135" stroke="#f2c453"/>
+    <path d="M-379 -105H196 M-379 -113H196 M-150 -114V139 M-158 -114V139" stroke="#fff9d8" stroke-dasharray="3 6"/>
+  </g>
+</svg>
