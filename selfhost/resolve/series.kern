@@ -1,4 +1,4 @@
-// Keep the supervisor for one property only. Each trial still executes
+// Keep the supervisor for one property or one native test worker. Each trial still executes
 // in a fresh process with a separate process group and timeout.
 module resolve
 import "std/io"
@@ -21,10 +21,14 @@ func series_read(pipe: edit[process.Pipe], data: edit[]u8, seconds: u64) -> Resu
 }
 
 func start_series(binary: view[]u8, timeout: view[]u8, ordinal: usize) -> Result[CompilerChild, io.IoErr] {
+    return open_series(binary, timeout, ordinal, "--kern-property-series", "KPS1")
+}
+
+func open_series(binary: view[]u8, timeout: view[]u8, ordinal: usize, flag: view[]u8, greeting: view[]u8) -> Result[CompilerChild, io.IoErr] {
     index := str.String.new()
     index.push_u64(u64(ordinal))
     cmd := process.Command.new(binary)
-    cmd.arg("--kern-property-series")
+    cmd.arg(flag)
     cmd.arg(timeout)
     cmd.arg("n")
     cmd.arg("")
@@ -37,7 +41,7 @@ func start_series(binary: view[]u8, timeout: view[]u8, ordinal: usize) -> Result
     output := proc.child.take_stdout()?
     var hello: [4]u8 = zero()
     series_read(output, hello[:], 10u64)?
-    if !str.equal(hello[:], "KPS1") { return Err(io.err_of(5i32)) }
+    if !str.equal(hello[:], greeting) { return Err(io.err_of(5i32)) }
     proc.pipes.push(input)
     proc.pipes.push(output)
     return Ok(proc)

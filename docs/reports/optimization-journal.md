@@ -699,3 +699,37 @@ arguments reported as edits and missing cleanup on forwarded Results.
 A separate M4 Pro run using /tmp gave 270.38 to 153.02 ms for krg
 and 234.78 to 152.89 ms for kload, also 9/9 wins each. The differing
 load between runs prevents attributing the difference to storage.
+
+## 2026-12-31 · One supervisor per native test worker
+
+For single-mode native dev runs with more tests than jobs, keep one
+supervisor per worker for that run. Each ordinary test still starts a
+fresh process with its own process group, timeout, EOF on stdin and
+bounded stdout and stderr. No pass results are cached. A versioned
+handshake allows fallback to an older runner before submitting a test.
+A failed exchange after submission is an error. Retrying could execute
+a test's side effects twice. Properties retain their separate protocol.
+
+Alternating warm reruns of the compiler's 174 tests after an initial
+build, with binary reuse and all 174 passes checked on every response.
+Nine pairs per row, all 36 pairs faster. Median wall-clock milliseconds.
+
+| Host | Workers | Before | Reused supervisor |
+| --- | --- | ---: | ---: |
+| Linux | Default | 20.56 | 12.89 |
+| Linux | 4 | 35.65 | 19.63 |
+| M4 Pro | Default | 100.97 | 61.08 |
+| M4 Pro | 4 | 236.98 | 139.76 |
+
+Synthetic suites with a thread-local isolation assertion, 16 pairs
+after two warmups, default workers. Linux 16/64/128 tests went from
+1.57/4.53/8.31 to 1.59/2.38/3.80 ms. The 16-test suite fits the Linux
+worker count and stays on the original path. The Mac moved from
+16.39/39.03/67.50 to 14.13/24.55/39.25 ms. Both hosts won 16/16
+pairs for each of the two larger sizes. Process startup remains the
+floor. The 3 ms rerun goal depends strongly on suite size and host.
+
+Tests exercised isolated state, stdin EOF, ordinal assignment,
+failure attribution, fallback to one-shot runners and a broken
+supervisor after submission. The Mac focused tests and Linux dev,
+guided and property protocol groups passed.

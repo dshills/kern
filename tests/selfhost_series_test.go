@@ -138,3 +138,75 @@ int main(int argc, char **argv) {
 		t.Fatalf("%d trailing bytes", len(data))
 	}
 }
+
+// One supervisor serves the worker, but each test has a new address space,
+// its own ordinal and an empty stdin. A silent fallback must fail this test.
+func TestSelfhostDevTestSeries(t *testing.T) {
+	for _, mode := range []string{"current", "legacy", "broken"} {
+		t.Run(mode, func(t *testing.T) {
+			dir, write, _ := selfhostJSONProject(t)
+			write("app_test.kern", `module app
+import "std/io"
+thread_local seen: bool = false
+func isolated() {
+    expect(!seen)
+    seen = true
+    match io.read_stdin() {
+        Ok(data) => expect(data.len() == 0usize)
+        Err(e) => expect(false)
+    }
+}
+func test_first() { isolated() }
+func test_second() { isolated(); expect(false) }
+func test_third() { isolated() }
+`)
+			root, std, runner := privateRuntime(t, dir, write)
+			runner = strings.Replace(runner, "return observe_tests(argv);", `
+        FILE *log = fopen("calls.log", "a");
+        if (!log) return 1;
+        fputc('S', log);
+        fclose(log);
+        return observe_tests(argv);`, 1)
+			runner = strings.Replace(runner, "return observe(argv, -1, environ);", `
+        FILE *log = fopen("calls.log", "a");
+        if (!log) return 1;
+        fputc('O', log);
+        fclose(log);
+        return observe(argv, -1, environ);`, 1)
+			want := "SS"
+			switch mode {
+			case "legacy":
+				runner = strings.ReplaceAll(runner, "--kern-test-series", "--unsupported")
+				want = "OOOOOO"
+			case "broken":
+				runner = strings.Replace(runner, "if (series_case(argv, environ)) return 1;", "return 1;", 1)
+				want = "S"
+			}
+			write("private/selfhost/test_runner.c", runner)
+			args := []string{"--stdio", "--jobs=1", "--root", root, "--std", std, "app_test.kern"}
+			if mode == "broken" {
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, frontBinary(t), append([]string{"dev"}, args...)...)
+				cmd.Dir = dir
+				cmd.Stdin = strings.NewReader("test\n")
+				out, err := cmd.Output()
+				if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 3 || !bytes.Contains(out, []byte(`"ok":false`)) {
+					t.Fatalf("missing transport failure: %v %.300s", err, out)
+				}
+			} else {
+				dev := nativeDev(t, dir, args...)
+				for i := range 2 {
+					r := dev("test")
+					if r.OK || r.Result == nil || r.Result.Tests == nil || r.Result.Tests.Pass != 2 ||
+						len(r.Result.Failures) != 1 || !strings.HasSuffix(r.Result.Failures[0].Name, "test_second") || r.Result.Reused != (i != 0) {
+						t.Fatalf("round %d: %+v %v", i, r.Result, r.Diagnostics)
+					}
+				}
+			}
+			if log, err := os.ReadFile(filepath.Join(dir, "calls.log")); err != nil || string(log) != want {
+				t.Fatalf("supervisor calls %q, want %q: %v", log, want, err)
+			}
+		})
+	}
+}

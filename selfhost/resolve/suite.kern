@@ -231,17 +231,19 @@ func execute_tests(cfg: view[Driver], binary: view[]u8, debug: view[]u8, mode: T
     jobs := cfg.jobs
     if jobs == 0usize { jobs = thread.available_parallelism() }
     if jobs > tests.len() { jobs = tests.len() }
+    batch := cfg.dev && !cfg.jit_tests && !mode.interpreted && !cfg.dual_tests && cfg.opt != 0usize &&
+        cfg.companions.len() == 0usize && tests.len() > jobs
     with q := pool.lock() { q.next = 0usize }
     with scope := thread.scope() {
         // The caller participates. If a worker cannot start, the remaining
         // threads can still drain the queue without losing a test.
         for i in 1usize..jobs {
-            match scope.spawn(test_worker, cfg, binary, debug, mode, tests, pool) {
+            match scope.spawn(test_worker, cfg, binary, debug, mode, tests, pool, batch) {
                 Ok(handle) => drop(handle)
                 Err(e) => break
             }
         }
-        test_worker(cfg, binary, debug, mode, tests, pool)
+        test_worker(cfg, binary, debug, mode, tests, pool, batch)
     }
     with q := pool.lock() {
         match q.failure { Some(err) => return Err(err); None => {} }
@@ -250,7 +252,9 @@ func execute_tests(cfg: view[Driver], binary: view[]u8, debug: view[]u8, mode: T
 }
 
 func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, mode: TestMode,
-                 tests: view[Vec[TestSpec]], pool: view[Mutex[SuiteQueue]]) {
+                 tests: view[Vec[TestSpec]], pool: view[Mutex[SuiteQueue]], batch: bool) {
+    supervisors := Vec[CompilerChild].new()
+    attempted := false
     timeout := str.String.new()
     timeout.push_u64(cfg.timeout)
     while true {
@@ -261,6 +265,22 @@ func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, mode: Tes
             q.next = i + 1usize
         }
         if tests.get(i).schedule.runs != 0usize || tests.get(i).property.cases != 0usize || (mode.release && tests.get(i).expected == 8usize) { continue }
+        if batch && !attempted {
+            attempted = true
+            match open_series(binary, timeout.as_view(), 0usize, "--kern-test-series", "KTS1") {
+                Ok(worker) => supervisors.push(worker)
+                Err(e) => {} // Older test runners only support one-shot supervision.
+            }
+        }
+        if supervisors.len() != 0usize {
+            index := str.String.new()
+            index.push_u64(u64(tests.get(i).ordinal))
+            match series_trial(supervisors.at(0usize), cfg, index.as_view(), mode.release) {
+                Ok(run) => { with q := pool.lock() { q.rows.at(i).push(run) } }
+                Err(err) => { stop_suite(pool, err); return }
+            }
+            continue
+        }
         path := overflow_path(debug, i)
         match run_observed(cfg, binary, path.as_view(), tests.get(i).ordinal, timeout.as_view(), mode, false, "", false) {
             Ok(run) => { with q := pool.lock() { q.rows.at(i).push(run) } }

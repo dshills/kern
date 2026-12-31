@@ -306,6 +306,30 @@ done:
     return result;
 }
 
+// Only the supervisor is shared. Give every test its own EOF pipe and
+// process group, without passing the command stream to the test.
+static int series_case(char **argv, char **envp) {
+    int fd[2];
+    if (pipe(fd)) return 1;
+    close(fd[1]);
+    int failed = observe(argv, fd[0], envp);
+    close(fd[0]);
+    return failed;
+}
+
+static int observe_tests(char **argv) {
+    if (fputs("KTS1", stdout) == EOF || fflush(stdout)) return 1;
+    char index[32];
+    while (fgets(index, sizeof index, stdin)) {
+        size_t n = strspn(index, "0123456789");
+        if (!n || index[n] != '\n') return 2;
+        index[n] = 0;
+        argv[5] = index;
+        if (series_case(argv, environ)) return 1;
+    }
+    return ferror(stdin) ? 1 : 0;
+}
+
 // Only single-mode native properties use this protocol. Each line is one
 // canonical tape. No trial is started until the compiler sends a full line.
 static int observe_series(char **argv) {
@@ -328,12 +352,7 @@ static int observe_series(char **argv) {
         size_t n = strspn(tape, "0123456789abcdef,");
         if (tape[n] != '\n') { result = 2; goto done; }
         tape[n] = 0;
-        int fd[2];
-        if (pipe(fd)) goto done;
-        close(fd[1]);
-        int failed = observe(argv, fd[0], envp);
-        close(fd[0]);
-        if (failed) goto done;
+        if (series_case(argv, envp)) goto done;
     }
     result = ferror(stdin) ? 1 : 0;
 done:
@@ -348,6 +367,10 @@ int32_t kern_test_main(int32_t argc, char **argv, int32_t (*driver)(void),
     if (argc == 6 && strcmp(argv[1], "--kern-observe") == 0) {
         if (!*argv[5] || argv[5][strspn(argv[5], "0123456789")]) return 2;
         return observe(argv, -1, environ);
+    }
+    if (argc == 6 && strcmp(argv[1], "--kern-test-series") == 0) {
+        if (strcmp(argv[3], "n")) return 2;
+        return observe_tests(argv);
     }
     if (argc == 6 && strcmp(argv[1], "--kern-property-series") == 0) {
         if (strcmp(argv[3], "n") || !*argv[5] || argv[5][strspn(argv[5], "0123456789")]) return 2;
