@@ -87,7 +87,8 @@ check the order, binary input, digests, medians and failure paths.
 
 The native driver handles `new`, `guide` and `doctor` before loading a
 project. The kit includes the same three starter files as the Go CLI and
-six shared guide topics. `kern new DIR` reads the starter before creating
+all seven shared guide topics. `kern guide verification` covers virtual
+time and finite-state exploration. `kern new DIR` reads the starter before creating
 the directory and opens each destination exclusively. An existing directory
 or symlink is an error. Guide searches fold ASCII case and match the topic
 name or body. The native driver accepts `COMMAND --help` for all three.

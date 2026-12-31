@@ -88,7 +88,7 @@ func guide_title(name: view[]u8, body: view[]u8, term: view[]u8, o: edit[str.Str
             Some(pos) => {}
         }
     }
-    label_column(o, name, 12usize)
+    label_column(o, name, 14usize)
     start := 0usize
     if str.starts_with(body, "# ") { start = 2usize }
     end := start
@@ -115,6 +115,7 @@ func guide_command(root: view[]u8, args: view[Vec[Vec[u8]]], cfg: view[Driver]) 
     topics.push(str.String.from("performance"))
     topics.push(str.String.from("start"))
     topics.push(str.String.from("testing"))
+    topics.push(str.String.from("verification"))
     rows := str.String.new()
     for name in topics.as_view() {
         if args.len() == 3usize && !name.equals(args.get(2usize).as_view()) { continue }

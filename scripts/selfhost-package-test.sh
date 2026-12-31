@@ -77,7 +77,11 @@ bin/kern dev --help | cmp - "$tmp/help"
 (
     export PATH="$PWD/bin:$PATH"
     cd "$tmp"
-    kern guide start | cmp - "$root/cmd/kern/guide/start.md"
+    for topic in "$root"/cmd/kern/guide/*.md; do
+        name_md=${topic##*/}
+        kern guide "${name_md%.md}" | cmp - "$topic"
+    done
+    kern guide --search 'virtual' | grep -F 'verification' > "$tmp/time-topic"
     kern guide --search BoUnDs > "$tmp/topics"
     grep -Fq 'costs' "$tmp/topics"
     kern doctor --json --target=native > "$tmp/tools"

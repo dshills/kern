@@ -3,6 +3,7 @@ package tests
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -44,9 +45,16 @@ func TestSelfhostOnboarding(t *testing.T) {
 	}
 	assets := filepath.Join("..", "cmd", "kern", "guide")
 	index := run(0, "guide")
-	for _, name := range []string{"agents", "costs", "ownership", "performance", "start", "testing"} {
-		body := read(filepath.Join(assets, name+".md"))
-		if !strings.Contains(index, "  "+name+" ") || run(0, "guide", name) != string(body) {
+	topics, err := filepath.Glob(filepath.Join(assets, "*.md"))
+	if err != nil || len(topics) == 0 {
+		t.Fatalf("guide topics: %v (%v)", topics, err)
+	}
+	for _, path := range topics {
+		name := strings.TrimSuffix(filepath.Base(path), ".md")
+		body := read(path)
+		title, _, _ := strings.Cut(string(body), "\n")
+		row := fmt.Sprintf("  %-12s  %s\n", name, strings.TrimPrefix(title, "# "))
+		if !strings.Contains(index, row) || run(0, "guide", name) != string(body) {
 			t.Errorf("missing or stale topic %q", name)
 		}
 	}
