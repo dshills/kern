@@ -1,10 +1,50 @@
 # Self-hosted compile speed after RC1
 
-Our first target is a median clean release build under **500 ms** on
-the M4 Pro for the 20,304-line compile stress program. Compare the two
-Kern compilers on identical source. Measure the Go language separately
-using the equivalent generated Go program. Keep fresh checks, debug
-builds and persistent edits separate from release builds.
+The 20,304-line compile stress program now builds in **384 ms** on the
+Linux Ryzen 7 9800X3D with a warm C runtime cache. Across two runs,
+all 18 builds with that cache finished in 378.2–398.5 ms. The M4 Pro
+still exceeds its 500 ms target. These measurements compare two
+self-hosted Kern compilers on identical source.
+
+## Limiting repeated arithmetic inlining
+
+On 31 December 2026 we compared `65ee0a6` and `1f15c48`. Both
+use Clang `-O2`. Each build starts a fresh compiler process with a new
+output path and no application object cache. The first two rows reuse
+the cached C runtime. The third gives each invocation an empty
+`XDG_CACHE_HOME` so that it must also build the runtime.
+
+| Median time in ms | Pairs | Linux, Clang 18.1.3 | M4 Pro, Clang 23.1.8 |
+| --- | ---: | ---: | ---: |
+| Stress release | 12 | [609.00 → 383.51](dev/linux-fanout-release.csv) | [659.98 → 571.18](dev/m4pro-fanout-release.csv) |
+| Stress release, separate run | 6 | [607.89 → 391.00](dev/linux-fanout-paired.csv) | [648.98 → 580.01](dev/m4pro-fanout-paired.csv) |
+| Stress release, empty runtime cache | 4 | [874.73 → 730.10](dev/linux-fanout-cold.csv) | [897.77 → 797.06](dev/m4pro-fanout-cold.csv) |
+| Run the 512-iteration program | 24 | [33.89 → 35.08](dev/linux-fanout-paired.csv) | [36.40 → 37.06](dev/m4pro-fanout-paired.csv) |
+| Build the compiler | 6 | [2,091.53 → 2,088.90](dev/linux-fanout-self-build.csv) | [2,198.58 → 2,163.07](dev/m4pro-fanout-self-build.csv) |
+
+The main Linux series cut build time by **37%**. The tradeoff is
+measurable. The 512-iteration executable took **3.5% longer on Linux**
+and **1.8% longer on the Mac**. It ran slower in every Linux pair.
+Rebuilding the compiler itself showed little change.
+
+The [inlining policy](../../selfhost/ir/inline.kern) counts direct
+calls after Kern inlining and before LLVM partitions import any bodies.
+It targets single-block integer helpers with at least eight arithmetic
+or bitwise operations and 1,024 live call sites. In functions with
+six or more calls to such helpers, Kern keeps those calls out of line
+and also limits further expansion of functions that call them repeatedly.
+ARM64 keeps more small helpers eligible because retaining those calls
+slowed the Mac runtime control. The import planner and the LLVM emitter
+use the same decision. This policy only applies to automatic parallel
+release builds.
+
+We discarded a warmup pair and alternated order in each series.
+The [paired driver](#reproduce) runs every program and checks its
+checksum outside the build timer. The 12-pair and empty-cache runs use
+the same `measure` function for release builds only. Each compiler
+rebuild used `--opt=release --trim-paths` on the same updated sources.
+We checked that every resulting compiler emitted identical trimmed
+release LLVM for those sources.
 
 ## Cross-unit LLVM declarations
 
@@ -521,10 +561,13 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Profile repeated helper definitions.** Measure how much Clang work
+1. **Reduce the first build cost.** Measure shipping precompiled runtime
+   objects in native kits. Check toolchain compatibility and fall back to
+   compiling from source whenever the runtime inputs differ.
+2. **Profile repeated helper definitions.** Measure how much Clang work
    goes to generated drop and collection helpers in each unit before
    deciding whether to specialize their emission.
-2. **Measure the remaining cost on real projects.** Repeat on the compiler
+3. **Measure the remaining cost on real projects.** Repeat on the compiler
    itself, a small CLI and a vector-heavy application. Include a one-body
    edit with `kern dev` open. Check generated code, trap locations, bounds
    reports and execution speed before accepting a faster build.
