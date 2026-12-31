@@ -1,10 +1,55 @@
 # Self-hosted compile speed after RC1
 
-With an empty user cache, a locally rebuilt Kern compiler now builds
-the 20,304-line compile stress program in **377 ms** on the Linux
-Ryzen 7 9800X3D. This uses a verified runtime installed during the
-compiler rebuild. Compiling the runtime from source in the same timed
-build took **731 ms** in the reference series.
+With an empty user cache, a freshly extracted development kit built the
+20,304-line stress program in **376 ms** on the Linux Ryzen 7 9800X3D.
+The locally rebuilt compiler took **383 ms** in the same comparison.
+
+## First release build from an extracted kit
+
+On 31 December 2026 we tested development kits built from `5002781`.
+They include the release runtime checked during packaging. Moving the kit
+no longer changes the runtime key just because Clang recorded the original
+directory in line markers. The Clang job, tool metadata, preprocessed
+sources and object checksum still have to match. Each kit was extracted
+on its build host at a new path. The hit rate across independently
+provisioned machines remains unmeasured.
+
+| Median release build, 12 pairs each | Linux, Clang 18.1.3 | M4 Pro, Clang 23.1.8 |
+| --- | ---: | ---: |
+| Previous kit → extracted kit | [733.07 → 374.47 ms](dev/linux-relocated-kit.csv) | [583.26 → 450.14 ms](dev/m4pro-relocated-kit.csv) |
+| Local rebuild → extracted kit | [382.58 → 376.33 ms](dev/linux-relocated-local.csv) | [662.07 → 674.90 ms](dev/m4pro-relocated-local.csv) |
+| Changed driver, previous kit → refreshed runtime | [735.01 → 376.70 ms](dev/linux-relocated-driver.csv) | [577.98 → 474.76 ms](dev/m4pro-relocated-driver.csv) |
+
+The first two comparisons required no setup after extraction. All 24
+Linux kit builds finished in 371–393 ms. The Mac varied considerably
+between series and stayed above 400 ms. Compare the two medians within
+each cell. Every executable returned the
+expected checksum. With the same `--std` path for embedded diagnostics,
+the local and kit builds produced identical binaries on each host.
+
+For the third comparison a forwarding wrapper changed the Clang driver
+path while keeping the compiler version fixed. We observed one runtime
+compilation on the first build. Running
+`scripts/selfhost-rebuild.sh --runtime-only` once in the writable kit
+took 0.57 s on Linux and 0.63 s on macOS, outside the build timings.
+The next empty-cache build skipped C compilation and produced the same
+executable. The compiler stayed untouched. Ordinary users with a
+persistent cache can just let Kern compile and cache the runtime once.
+
+We used the previous development kit and local rebuild from `0807f29`.
+Each series alternated order, discarded one warmup pair and used fresh
+processes, output paths and user caches. The benchmark checks output
+outside the timer and counts runtime objects written by each build.
+To repeat the direct comparison, generate the input [below](#reproduce)
+and set `KIT` to the extracted kit directory and `LOCAL` to the locally
+rebuilt compiler. For the previous kit comparison use its `bin/kern` as
+the reference and replace `--both-installed` with `--installed`.
+
+```sh
+unset KERN_ROOT KERN_FRONT KERN_FRONT_SHA256
+python3 bench/dev/runtime_reuse.py "$work/generated/kern/stress.kern" \
+  --reference "$LOCAL" --selfhost "$KIT/bin/kern" --both-installed
+```
 
 ## First release build after a local compiler rebuild
 
@@ -13,8 +58,8 @@ The [rebuild script](../../scripts/selfhost-rebuild.sh) saves the runtime
 object from the example it compiles and executes before publishing the
 compiler. Ordinary release builds can use it after checking the Clang
 job, preprocessed source and object checksum. A mismatch falls back to
-source compilation. The compiler kit omits this machine-specific file
-when packaged for distribution.
+source compilation. At that revision the compiler kit omitted the
+runtime object when packaged for distribution.
 
 | Median time | Pairs | Linux, Clang 18.1.3 | M4 Pro, Clang 23.1.8 |
 | --- | ---: | ---: | ---: |
@@ -640,9 +685,9 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Reduce first-build time for downloaded kits.** Measure whether an
-   install step can build the runtime locally without rebuilding the
-   compiler or weakening the toolchain and source checks.
+1. **Test across independent installations.** Measure runtime hit rates
+   with separately installed Clang packages and headers. Profile the
+   source fallback on hosts that cannot reuse the bundled object.
 2. **Profile repeated helper definitions.** Measure how much Clang work
    goes to generated drop and collection helpers in each unit before
    deciding whether to specialize their emission.

@@ -31,8 +31,8 @@ def runtime_entries(cache):
     return len(list(support.glob("*.obj")))
 
 
-def installed(writer, drivers, directory, source, expected):
-    """Compare the source fallback and a locally installed release runtime."""
+def installed(writer, drivers, directory, source, expected, both_installed):
+    """Time fresh release builds and verify the expected runtime cache activity."""
     writer.writerow(["pair", "reference_ns", "selfhost_ns"])
     samples = []
     for i in range(13):
@@ -41,14 +41,14 @@ def installed(writer, drivers, directory, source, expected):
             cache = directory / f"cache-{i}-{j}"
             out = directory / f"app-{i}-{j}"
             values[j] = build(drivers[j], source, "release", out, cache, expected)
-            # The reference must build and store the runtime. The local
-            # installation should leave the new runtime directory empty.
-            if runtime_entries(cache) != 1 - j:
-                raise ValueError(f"expected source then installed runtime, check {drivers[j]}")
+            entries = 0 if both_installed or j else 1
+            if runtime_entries(cache) != entries:
+                raise ValueError(f"expected {entries} runtime entries, check {drivers[j]}")
         if i:
             writer.writerow([i, *values])
             samples.append(values)
-    print("release median ms (source, installed)",
+    reference = "installed" if both_installed else "source"
+    print(f"release median ms ({reference}, installed)",
           *[round(statistics.median(v) / 1e6, 3) for v in zip(*samples)], file=sys.stderr)
 
 
@@ -82,14 +82,18 @@ def main():
     parser.add_argument("stress", type=Path)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--selfhost", type=Path, required=True)
-    parser.add_argument("--installed", action="store_true",
-                        help="compare 12 empty-cache release builds with a pre-installation compiler")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--installed", action="store_true",
+                      help="compare 12 empty-cache release builds with a pre-installation compiler")
+    mode.add_argument("--both-installed", action="store_true",
+                      help="compare 12 empty-cache builds with two installed release runtimes")
     args = parser.parse_args()
     drivers = [args.reference.resolve(), args.selfhost.resolve(), args.selfhost.resolve()]
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    if args.installed:
+    if args.installed or args.both_installed:
         with tempfile.TemporaryDirectory() as tmp:
-            installed(writer, drivers, Path(tmp), args.stress, b"checksum=12749891652333117353")
+            installed(writer, drivers, Path(tmp), args.stress, b"checksum=12749891652333117353",
+                      args.both_installed)
         return
     writer.writerow(["program", "opt", "round", "reference_ns", "cold_ns", "warm_ns"])
     for name, source, expected in [
