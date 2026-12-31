@@ -572,6 +572,7 @@ impl Program {
     func tables(view self, o: edit[str.String], trim_prefix: view[]u8, part: view[Partition], wasm: bool) {
         i := 0usize
         for file in self.Files.as_view() {
+            if part.index != 0usize && !part.needs(part.files, i) { i = i + 1usize; continue }
             ref(o, "@file.", i)
             // Only rewrite the runtime file table. Import lookup,
             // compiler diagnostics and user literals keep their paths.
@@ -619,7 +620,7 @@ impl Program {
         o.push_str("]\n")
     }
 
-    func llvm_part(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: view[Partition]) {
+    func llvm_part(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: view[Partition], sites: view[CallSites]) {
         if len(target) != 0usize {
             o.push_str("target triple = \"")
             o.push_str(target)
@@ -675,7 +676,7 @@ impl Program {
             if layout.Packed { unaligned = true; break }
         }
         self.emit_layouts(o, unaligned, options)
-        sites := self.call_sites(o, part)
+        self.emit_adapters(o, part, sites)
         if !options.Wasm { self.host_declarations(o, part, sites) }
         // LLVM requires a complete type at the caller's alloca.
         for id in 0usize..self.Funcs.len() {
@@ -708,6 +709,7 @@ impl Program {
             }
             local := part.contains(i, self.Entry, self.Funcs.get(i).CName.len() != 0usize)
             if !local && !part.imports(i) {
+                if !part.needs(part.targets, i) { i = i + 1usize; continue }
                 with fn := self.Funcs.get(i) {
                     o.push_str("declare hidden ")
                     fn.function_header(i, o, fn.argument_count(self.Layouts))

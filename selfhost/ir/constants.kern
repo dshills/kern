@@ -154,6 +154,7 @@ impl Program {
 
     func constant_tables(view self, o: edit[str.String], llvm: bool, part: view[Partition]) {
         for i in 0usize..self.Tables.len() {
+            if part.index != 0usize && !part.needs(part.tables, i) { continue }
             table := self.Tables.as_view()[i]
             ref(o, "@table.", i)
             if part.count > 1usize {

@@ -60,7 +60,9 @@ func unpack_site(o: edit[str.String]) {
 
 // Function values keep their ordinary one-pointer ABI. Only signatures
 // with a library value need to distinguish it from a user callback.
+struct AdapterRef { id: usize; layout: usize }
 struct CallSites nocopy {
+    refs: Vec[AdapterRef]
     direct: Vec[bool]
     callbacks: Vec[bool]
 }
@@ -72,42 +74,28 @@ impl Function {
 }
 
 impl Program {
-    func call_sites(view self, o: edit[str.String], part: view[Partition]) -> CallSites {
-        sites := CallSites { direct: Vec[bool].new(), callbacks: Vec[bool].new() }
-        sites.callbacks.resize(self.Layouts.len(), false)
-        for fn in self.Funcs.as_view() { sites.direct.push(fn.caller_site) }
-        refs := Vec[usize].new()
-        types := Vec[usize].new()
-        seen := Vec[bool].new()
-        seen.resize(self.Funcs.len(), false)
-        for fn in self.Funcs.as_view() {
-            for s in fn.code.as_view() {
-                if s.op != FunctionRef || !sites.direct.as_view()[s.x] || seen.as_view()[s.x] { continue }
-                seen.as_edit()[s.x] = true
-                refs.push(s.x)
-                types.push(s.ty - Aggregate)
+    func emit_adapters(view self, o: edit[str.String], part: view[Partition], sites: view[CallSites]) {
+        if sites.refs.len() == 0usize { return }
+        for k in 0usize..sites.refs.len() {
+            item := sites.refs.as_view()[k]
+            id := item.id
+            if part.contains(id, self.Entry, false) || part.needs(part.adapters, id) {
+                self.Layouts.get(item.layout).site_adapter(o, id, self.Funcs.get(id), part, self.Entry)
             }
-        }
-        if refs.len() == 0usize { return sites }
-        for k in 0usize..refs.len() {
-            id := refs.as_view()[k]
-            self.Layouts.get(types.as_view()[k]).site_adapter(o, id, self.Funcs.get(id), part, self.Entry)
         }
         for j in 0usize..self.Layouts.len() {
             with layout := self.Layouts.get(j) {
-                if layout.Kind != Callback { continue }
-                for id in refs.as_view() {
+                if !sites.callbacks.as_view()[j] || !part.needs(part.indirect, j) { continue }
+                o.push_str("define internal ")
+                layout.callback_result(o)
+                ref(o, " @dispatch.", Aggregate + j)
+                o.push_str("(ptr %callee, ptr %site")
+                if layout.Params.len() != 0usize { o.push_str(", ") }
+                layout.callback_args(o)
+                o.push_str(") {\nentry:\n")
+                for item in sites.refs.as_view() {
+                    id := item.id
                     if !layout.matches(self.Funcs.get(id)) { continue }
-                    if !sites.callbacks.as_view()[j] {
-                        sites.callbacks.as_edit()[j] = true
-                        o.push_str("define internal ")
-                        layout.callback_result(o)
-                        ref(o, " @dispatch.", Aggregate + j)
-                        o.push_str("(ptr %callee, ptr %site")
-                        if layout.Params.len() != 0usize { o.push_str(", ") }
-                        layout.callback_args(o)
-                        o.push_str(") {\nentry:\n")
-                    }
                     ref(o, "  %is.", id)
                     ref(o, " = icmp eq ptr %callee, @ref.", id)
                     ref(o, "\n  br i1 %is.", id)
@@ -119,13 +107,10 @@ impl Program {
                     ref(o, "next.", id)
                     o.push_str(":\n")
                 }
-                if sites.callbacks.as_view()[j] {
-                    layout.callback_return(o, self.Funcs.len(), false)
-                    o.push_str("}\n")
-                }
+                layout.callback_return(o, self.Funcs.len(), false)
+                o.push_str("}\n")
             }
         }
-        return sites
     }
 }
 

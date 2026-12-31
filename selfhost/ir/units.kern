@@ -7,29 +7,120 @@ struct Partition nocopy {
     index: usize; count: usize
     owners: Vec[usize]
     copies: Vec[usize] // Per-function bit mask of units that import the body.
+    // Each bit identifies a unit that references the corresponding symbol.
+    targets: Vec[usize]; files: Vec[usize]; tables: Vec[usize]; hosts: Vec[usize]
+    indirect: Vec[usize]; adapters: Vec[usize]
 }
 
 func partition(count: usize) -> Partition {
-    return Partition { index: 0usize, count: count, owners: Vec[usize].new(), copies: Vec[usize].new() }
+    return Partition { index: 0usize, count: count, owners: Vec[usize].new(), copies: Vec[usize].new(),
+        targets: Vec[usize].new(), files: Vec[usize].new(), tables: Vec[usize].new(), hosts: Vec[usize].new(),
+        indirect: Vec[usize].new(), adapters: Vec[usize].new() }
 }
 
 impl Partition {
-    func contains(view self, id: usize, entry: usize, foreign: bool) -> bool {
+    func owner(view self, id: usize, entry: usize, foreign: bool) -> usize {
         // Keep test dispatch and all duplicate C imports/exports together.
-        if id == entry || foreign { return self.index == 0usize }
-        if self.owners.len() != 0usize { return self.owners.as_view()[id] == self.index }
-        return id % self.count == self.index
+        if id == entry || foreign { return 0usize }
+        if self.owners.len() != 0usize { return self.owners.as_view()[id] }
+        return id % self.count
+    }
+
+    func contains(view self, id: usize, entry: usize, foreign: bool) -> bool {
+        return self.owner(id, entry, foreign) == self.index
+    }
+
+    func needs(view self, masks: view[Vec[usize]], id: usize) -> bool {
+        return self.count == 1usize || (masks.as_view()[id] & (1usize << u32(self.index))) != 0usize
     }
 
     func imports(view self, id: usize) -> bool {
         return self.copies.len() != 0usize && (self.copies.as_view()[id] & (1usize << u32(self.index))) != 0usize
     }
+
+    func collect_references(edit self, fn: view[Function], mask: usize, sites: edit[CallSites]) {
+        if self.count > 1usize {
+            with bits := self.files.at(fn.File) { bits = bits | mask }
+        }
+        for k in 0usize..fn.code.len() {
+            s := fn.code.as_view()[k]
+            if s.op == FunctionRef && sites.direct.as_view()[s.x] {
+                if self.adapters.as_view()[s.x] == 0usize {
+                    sites.refs.push(AdapterRef { id: s.x, layout: s.ty - Aggregate })
+                }
+                with bits := self.adapters.at(s.x) { bits = bits | mask }
+                continue
+            }
+            if self.count == 1usize { continue }
+            if s.origin != 0usize {
+                with bits := self.files.at(s.origin - 1usize) { bits = bits | mask }
+            }
+            if function_reference(s.op) {
+                with bits := self.targets.at(s.x) { bits = bits | mask }
+            } else if s.op == TableAddr {
+                with bits := self.tables.at(s.x) { bits = bits | mask }
+            } else if s.op == HostCall {
+                with bits := self.hosts.at(s.x) { bits = bits | mask }
+            } else if indirect_call(s.op) {
+                ty := fn.code.as_view()[s.x].ty
+                with bits := self.indirect.at(ty - Aggregate) { bits = bits | mask }
+            }
+        }
+    }
 }
 
 impl Program {
+    // Walk the IR once after choosing imports. An imported body needs its
+    // own direct dependencies declared even if it is never inlined.
+    func plan_declarations(view self, part: edit[Partition]) -> CallSites {
+        sites := CallSites { direct: Vec[bool].new(), callbacks: Vec[bool].new(), refs: Vec[AdapterRef].new() }
+        sites.callbacks.resize(self.Layouts.len(), false)
+        for fn in self.Funcs.as_view() { sites.direct.push(fn.caller_site) }
+        part.adapters.resize(self.Funcs.len(), 0usize)
+        if part.count > 1usize {
+            part.targets.resize(self.Funcs.len(), 0usize)
+            part.files.resize(self.Files.len(), 0usize)
+            part.tables.resize(self.Tables.len(), 0usize)
+            part.hosts.resize(Hosts, 0usize)
+            part.indirect.resize(self.Layouts.len(), 0usize)
+            // Drop glue is emitted in every unit.
+            for layout in self.Layouts.as_view() {
+                if layout.Destructor != 0usize {
+                    part.targets.as_edit()[layout.Destructor - 1usize] = (1usize << u32(part.count)) - 1usize
+                }
+            }
+        }
+        for id in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.get(id) {
+                if part.count > 1usize && fn.Omitted { continue }
+                mask := 1usize << u32(part.owner(id, self.Entry, fn.CName.len() != 0usize))
+                if part.copies.len() != 0usize { mask = mask | part.copies.as_view()[id] }
+                part.collect_references(fn, mask, sites)
+            }
+        }
+        // A dispatcher compares the adapter address and calls the library
+        // body directly. The function value may originate in another unit.
+        if sites.refs.len() == 0usize { return sites }
+        for j in 0usize..self.Layouts.len() {
+            mask := 1usize
+            if part.count > 1usize { mask = part.indirect.as_view()[j] }
+            if mask == 0usize { continue }
+            for item in sites.refs.as_view() {
+                if !self.Layouts.get(j).matches(self.Funcs.get(item.id)) { continue }
+                sites.callbacks.as_edit()[j] = true
+                if part.count > 1usize {
+                    with bits := part.adapters.at(item.id) { bits = bits | mask }
+                    with bits := part.targets.at(item.id) { bits = bits | mask }
+                }
+            }
+        }
+        return sites
+    }
+
     func llvm(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
         part := partition(1usize)
-        self.llvm_part(o, options, trim_prefix, target, part)
+        sites := self.plan_declarations(part)
+        self.llvm_part(o, options, trim_prefix, target, part, sites)
     }
 
     func object_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
@@ -44,10 +135,11 @@ impl Program {
     }
 
     func emit_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: edit[Partition]) {
+        sites := self.plan_declarations(part)
         for i in 0usize..part.count {
             part.index = i
             text := str.String.new()
-            self.llvm_part(text, options, trim_prefix, target, part)
+            self.llvm_part(text, options, trim_prefix, target, part, sites)
             units.push(text)
         }
     }

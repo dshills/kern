@@ -104,3 +104,65 @@ func test_unit_import_loops() {
     expect(copies[1usize] == 1usize && copies[3usize] == 1usize)
     expect(copies[0usize] == 0usize && copies[2usize] == 0usize && copies[4usize] == 0usize)
 }
+
+// The copied body, not just its owner, needs the target of its call,
+// its table and any location inherited from an expanded helper.
+func test_unit_declarations() {
+    p := New()
+    p.Files.push(Source("main.kern", ""))
+    p.Files.push(Source("helper.kern", ""))
+    p.Files.push(Source("expanded.kern", ""))
+    p.Tables.push(zero[Table]())
+    at := zero[Span]()
+    p.Funcs.push(NewFunction(str.String.new(), 0usize, Void, 0usize))
+    helper := NewFunction(str.String.new(), 1usize, Void, 0usize)
+    call := Op(Call, Void, 2usize, 0usize, 0usize, at)
+    call.origin = 3usize
+    helper.code.push(call)
+    helper.effect(TableAddr, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(helper)
+    target := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    target.effect(HostCall, NowNs, 0usize, 0usize, at)
+    p.Funcs.push(target)
+    p.Funcs.push(NewFunction(str.String.new(), 0usize, Void, 0usize))
+    layout := NewLayout(Record, "resource", 0usize, true)
+    layout.Destructor = 4usize
+    p.Layouts.push(layout)
+
+    part := partition(4usize)
+    part.copies.resize(4usize, 0usize)
+    part.copies.as_edit()[1usize] = 1usize
+    sites := p.plan_declarations(part)
+    expect(sites.refs.len() == 0usize)
+    expect(part.targets.as_view()[2usize] == 3usize)
+    expect(part.targets.as_view()[3usize] == 15usize)
+    expect(part.targets.as_view()[0usize] == 0usize)
+    expect(part.files.as_view()[1usize] == 3usize && part.files.as_view()[2usize] == 3usize)
+    expect(part.tables.as_view()[0usize] == 3usize)
+    expect(part.hosts.as_view()[NowNs] == 4usize)
+}
+
+// Unit zero takes a library function's address. Only the indirect caller
+// in unit one needs both the adapter and the underlying library body.
+func test_unit_callback_declarations() {
+    p := New()
+    p.Files.push(Source("main.kern", ""))
+    p.Layouts.push(NewLayout(Callback, "callback", 0usize, false))
+    at := zero[Span]()
+    main := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    main.code.push(Op(FunctionRef, Aggregate, 2usize, 0usize, 0usize, at))
+    p.Funcs.push(main)
+    invoke := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    value := invoke.emit(Op(Load, Aggregate, 0usize, 0usize, 0usize, at))
+    invoke.effect(Indirect, value, 0usize, 0usize, at)
+    p.Funcs.push(invoke)
+    library := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    library.caller_site = true
+    p.Funcs.push(library)
+    part := partition(4usize)
+    sites := p.plan_declarations(part)
+    expect(sites.refs.len() == 1usize && sites.callbacks.as_view()[0usize])
+    expect(part.adapters.as_view()[2usize] == 3usize)
+    expect(part.targets.as_view()[2usize] == 2usize)
+    expect(part.indirect.as_view()[0usize] == 2usize)
+}

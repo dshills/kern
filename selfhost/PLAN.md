@@ -397,6 +397,16 @@ A reverse walk treats instructions between a back edge and its target
 as potentially repeated. This is a cost estimate and leaves control
 flow untouched. See the [import measurements](../docs/reports/selfhost-compile.md#limiting-imported-function-copies).
 
+Once imports are fixed, a single pass over the IR records which units
+need each function signature, host call, static table and source file.
+Every body contributes references to its owner and to each unit that
+imports it. The planner keeps the original file of inlined instructions
+and includes destructor calls from generated drop code. A library
+callback can cross units. Taking its address requires the adapter, while
+dispatching it also needs the underlying function. Both cached and
+load-balanced units use this [declaration plan](ir/units.kern).
+Function IDs and frame slots remain global across units.
+
 The [object workers](resolve/object_cache.kern) run up to 16 LLVM jobs,
 limited by available CPUs and the number of units. A separate worker
 can compile the C runtime. Kern waits for every worker, then links in

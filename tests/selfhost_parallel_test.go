@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -49,7 +50,9 @@ case " $* " in
         fi
         for arg do
             case "$arg" in
-                *.ll) if grep -q '^define available_externally hidden ' "$arg"; then echo import >> jobs; fi ;;
+                *program.ll*.o.ll)
+                    cp "$arg" "${arg##*/}" || exit 8
+                    if grep -q '^define available_externally hidden ' "$arg"; then echo import >> jobs; fi ;;
             esac
         done
         ;;
@@ -131,6 +134,38 @@ func mix(x: u64) -> u64 {
 	}
 	if jobs := build("2", false); strings.Count(jobs, "unit\n") != 2 || !strings.Contains(jobs, "import\n") || !strings.HasSuffix(jobs, "ordered\n") {
 		t.Fatalf("expected two units, imported helper and deterministic link, got %q", jobs)
+	}
+	// Clang rejects missing declarations. Also catch the opposite regression
+	// where both units get every signature, even for unrelated functions.
+	symbol := regexp.MustCompile(`@f\.\d+\b`)
+	declared := 0
+	for i := 0; i < 2; i++ {
+		data, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("program.ll%d.o.ll", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		used := make(map[string]bool)
+		var declarations []string
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "declare hidden ") {
+				if name := symbol.FindString(line); name != "" {
+					declarations = append(declarations, name)
+				}
+			} else {
+				for _, name := range symbol.FindAllString(line, -1) {
+					used[name] = true
+				}
+			}
+		}
+		for _, name := range declarations {
+			if !used[name] {
+				t.Fatalf("unit %d declares unused function %s", i, name)
+			}
+		}
+		declared += len(declarations)
+	}
+	if declared == 0 {
+		t.Fatal("fixture did not exercise a cross-unit declaration")
 	}
 	if jobs := build("1", false); jobs != "whole\n" {
 		t.Fatalf("single worker: %q", jobs)

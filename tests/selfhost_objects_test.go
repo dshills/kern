@@ -297,3 +297,24 @@ func TestSelfhostDevObjectsUnusedTLS(t *testing.T) {
 	dev("run", true, 2, 0, 0)
 	dev("run", true, 0, 0, 0)
 }
+
+// An equal-width source edit changes the LLVM signature and its caller,
+// but leaves the file and location tables stable. Unrelated units should
+// not inherit a changed declaration and lose their cached objects.
+func TestSelfhostDevObjectsSignature(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	var src strings.Builder
+	src.WriteString(`module app
+func main() { print_u64(u64(answer())) }
+func answer() -> u32 { return 42u32 }
+`)
+	for i := 0; i < 512; i++ {
+		fmt.Fprintf(&src, "func spare%d() {}\n", i)
+	}
+	write("app.kern", src.String())
+	dev := objectSession(t, dir)
+	dev("run", true, 8, 0, 0)
+	write("app.kern", strings.ReplaceAll(src.String(), "u32", "u16"))
+	dev("run", true, 8, 6, 1)
+}
