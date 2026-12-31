@@ -1,0 +1,77 @@
+planned capacity, pushes at both ends
+  ok
+  ok
+  ok
+  ok
+  len 4 cap 4: 1 2 3 4
+  past the capacity
+  drop 90
+  err out of memory
+  len 4 cap 4: 1 2 3 4
+  retry
+  ok
+  len 5 cap 8: 1 2 3 4 5
+  drain
+  drop 1
+  drop 2
+  drop 3
+  drop 4
+  drop 5
+planning
+  err out of memory
+  drop 91
+  err out of memory
+  len 0 cap 0:
+  ok
+  len 1 cap 4: 1
+  drain
+  drop 1
+wrapped growth at the back
+  drop 1
+  drop 2
+  len 4 cap 4: 3 4 5 6
+  drop 92
+  err out of memory
+  len 4 cap 4: 3 4 5 6
+  drop 93
+  err out of memory
+  len 4 cap 4: 3 4 5 6
+  retry
+  ok
+  len 5 cap 8: 3 4 5 6 7
+  drain
+  drop 3
+  drop 4
+  drop 5
+  drop 6
+  drop 7
+wrapped growth at the front
+  drop 1
+  drop 2
+  len 4 cap 4: 3 4 5 6
+  drop 94
+  err out of memory
+  len 4 cap 4: 3 4 5 6
+  drop 95
+  err out of memory
+  len 4 cap 4: 3 4 5 6
+  retry
+  ok
+  len 5 cap 8: 2 3 4 5 6
+  drain
+  drop 2
+  drop 3
+  drop 4
+  drop 5
+  drop 6
+failed growth, then the end of the deque
+  drop 1
+  drop 2
+  drop 96
+  err out of memory
+  end of scope
+  drop 4
+  drop 3
+  drop 6
+  drop 5
+end

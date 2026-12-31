@@ -1,0 +1,164 @@
+//! phase: 6
+//! expect: output deque_alloc_fail
+//! test-hooks: true
+// std/deque when an allocation fails, for planned and for wrapped buffers
+// (deque.kern fails the growth of an unwrapped one). A push within the
+// capacity allocates nothing: the failure armed before such pushes is still
+// armed after them, and the first push past the capacity is what meets it.
+// A failed growth, at either end of a full buffer that wraps, keeps the
+// length, the capacity and the order, and destroys the rejected element
+// once, before the result is printed; the same push then succeeds. Every
+// element owns a Box, so one lost or destroyed twice is also a fault of the
+// heap. Elements are made before the failure is armed, as making one
+// allocates. The hook exists at debug only.
+module run
+import "std/deque"
+
+struct Tok nocopy { id: Box[u64] }
+impl Tok {
+    destructor(edit self) { print_str("  drop "); print_u64(self.id.get()); println() }
+}
+func tok(id: u64) -> Tok { return Tok { id: Box[u64].new(id) } }
+
+func label(s: view[]u8) { print_str(s); println() }
+
+func result(r: Result[(), AllocErr]) {
+    match r {
+        Ok(u) => label("  ok")
+        Err(e) => label("  err out of memory")
+    }
+}
+
+// show prints the length, the capacity and the ids from front to back. It
+// takes each element from the front and puts it at the back, once round, so
+// the order ends as it was; a full buffer also ends with its first element
+// in the slot it had. No push here needs room, so none may fail.
+func show(d: edit[deque.Deque[Tok]]) {
+    print_str("  len ")
+    print_u64(u64(d.len()))
+    print_str(" cap ")
+    print_u64(u64(d.capacity()))
+    print_str(":")
+    for i in 0usize..d.len() {
+        match d.pop_front() {
+            Some(t) => {
+                print_str(" ")
+                print_u64(t.id.get())
+                d.push_back(t)
+            }
+            None => print_str(" none")
+        }
+    }
+    println()
+}
+
+func drain(d: edit[deque.Deque[Tok]]) {
+    label("  drain")
+    while d.len() > 0usize { gone := d.pop_front(); drop(gone) }
+}
+
+// wrapped is a full buffer of 4 holding 3, 4, 5, 6 with 3 in slot 2.
+func wrapped() -> deque.Deque[Tok] {
+    d := deque.Deque[Tok].with_capacity(4usize)
+    for i in 1u64..5u64 { d.push_back(tok(i)) }
+    for i in 0usize..2usize { gone := d.pop_front(); drop(gone) }
+    d.push_back(tok(5u64))
+    d.push_back(tok(6u64))
+    return d
+}
+
+func planned() {
+    label("planned capacity, pushes at both ends")
+    d := deque.Deque[Tok].with_capacity(4usize)
+    a := tok(1u64)
+    b := tok(2u64)
+    c := tok(3u64)
+    e := tok(4u64)
+    over := tok(90u64)
+    testing.fail_next_alloc()
+    result(d.try_push_back(b))
+    result(d.try_push_front(a))
+    result(d.try_push_back(c))
+    result(d.try_push_back(e))
+    // Popping and refilling a full buffer needs no allocation either.
+    show(d)
+    label("  past the capacity")
+    result(d.try_push_back(over))
+    show(d)
+    label("  retry")
+    result(d.try_push_back(tok(5u64)))
+    show(d)
+    drain(d)
+}
+
+func planning() {
+    label("planning")
+    testing.fail_next_alloc()
+    match deque.Deque[Tok].try_with_capacity(3usize) {
+        Ok(d) => label("  ok")
+        Err(e) => label("  err out of memory")
+    }
+    // A capacity of 0 allocates nothing, so the first push meets the failure.
+    over := tok(91u64)
+    testing.fail_next_alloc()
+    z := deque.Deque[Tok].with_capacity(0usize)
+    result(z.try_push_front(over))
+    show(z)
+    result(z.try_push_front(tok(1u64)))
+    show(z)
+    drain(z)
+}
+
+func grow_back() {
+    label("wrapped growth at the back")
+    d := wrapped()
+    show(d)
+    // Two failures: the first leaves a buffer the second can fail on.
+    for i in 92u64..94u64 {
+        over := tok(i)
+        testing.fail_next_alloc()
+        result(d.try_push_back(over))
+        show(d)
+    }
+    label("  retry")
+    result(d.try_push_back(tok(7u64)))
+    show(d)
+    drain(d)
+}
+
+func grow_front() {
+    label("wrapped growth at the front")
+    d := wrapped()
+    show(d)
+    for i in 94u64..96u64 {
+        over := tok(i)
+        testing.fail_next_alloc()
+        result(d.try_push_front(over))
+        show(d)
+    }
+    label("  retry")
+    result(d.try_push_front(tok(2u64)))
+    show(d)
+    drain(d)
+}
+
+// The deque destroys what it kept when no retry follows: its slots from the
+// last to the first, which hold 5, 6, 3, 4, so the buffer still wraps.
+func abandoned() {
+    label("failed growth, then the end of the deque")
+    d := wrapped()
+    over := tok(96u64)
+    testing.fail_next_alloc()
+    result(d.try_push_back(over))
+    label("  end of scope")
+}
+
+func main() -> i32 {
+    planned()
+    planning()
+    grow_back()
+    grow_front()
+    abandoned()
+    label("end")
+    return 0i32
+}

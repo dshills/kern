@@ -1,0 +1,14 @@
+//! phase: 6
+//! expect: trap oom
+//! test-hooks: true
+// The last free slot needs no allocation. Growing the full deque must trap.
+module t
+import "std/deque"
+func main() -> i32 {
+    d := deque.Deque[u64].with_capacity(1usize)
+    testing.fail_next_alloc()
+    d.push_front(1u64)
+    print_u64(u64(d.len())); println()
+    d.push_front(2u64)
+    return 0i32
+}
