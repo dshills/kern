@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -269,6 +270,135 @@ func TestStdoutBrokenPipe(t *testing.T) {
 			t.Fatalf("status %v stderr %q, want the failure reported once and exit 0", ws, stderr)
 		}
 	})
+}
+
+// brokenPipeProgram writes to a pipe nobody reads on the thread, and by
+// the path, that its arguments choose, and reports a write that returned.
+const brokenPipeProgram = `module t
+import "std/io"
+import "std/process"
+import "std/signal"
+import "std/str"
+import "std/time"
+func note(e: view[io.IoErr]) {
+    match e {
+        Other(c) => { if c == process.proc_errno(3u8) { eprint_str("broken pipe\n") } else { eprint_str("other\n") } }
+        NotFound => eprint_str("not found\n")
+        Permission => eprint_str("permission\n")
+        Exists => eprint_str("exists\n")
+    }
+}
+func by_buffer() {
+    print_str("x\n")
+    match io.flush_stdout() { Ok(u) => eprint_str("ok\n"); Err(e) => note(e) }
+}
+func by_file() {
+    match io.open_append("/dev/fd/1") {
+        Ok(f) => { match f.write("x\n") { Ok(n) => eprint_str("ok\n"); Err(e) => note(e) } }
+        Err(e) => eprint_str("open failed\n")
+    }
+}
+func on_worker(f: func()) {
+    match thread.spawn(f) { Ok(t) => t.join(); Err(e) => trap() }
+}
+func has(args: view[Vec[Vec[u8]]], name: view[]u8) -> bool {
+    for a in args.as_view() { if str.equal(a.as_view(), name) { return true } }
+    return false
+}
+func main() {
+    args := io.args()
+    f := by_buffer
+    if has(args, "file") { f = by_file }
+    if has(args, "catch") {
+        with s := signal.catch(signal.Signal.Pipe) {
+            if has(args, "worker") { on_worker(f) } else { f() }
+            // another thread may still be running the handler
+            match s.wait_timeout(time.seconds(10u64)) { Some(x) => eprint_str("caught\n"); None => eprint_str("missed\n") }
+        }
+        return
+    }
+    if has(args, "worker") { on_worker(f) } else { f() }
+}
+`
+
+// sigpipeLauncher sets how the program starts: SIGPIPE's disposition and
+// mask, and whether standard output asks for no signal.
+const sigpipeLauncher = `#include <fcntl.h>
+#include <signal.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    signal(SIGPIPE, strcmp(argv[1], "ignored") == 0 ? SIG_IGN : SIG_DFL);
+    sigprocmask(strcmp(argv[1], "blocked") == 0 ? SIG_BLOCK : SIG_UNBLOCK, &set, NULL);
+#ifdef F_SETNOSIGPIPE
+    if (strcmp(argv[1], "nosigpipe") == 0) fcntl(1, F_SETNOSIGPIPE, 1);
+#endif
+    execv(argv[2], argv + 2);
+    return 127;
+}
+`
+
+// RB3: SIGPIPE at its default ends the program before the write returns,
+// on any thread. macOS may deliver the signal to a thread other than the
+// writer, which then reported a broken pipe first. A program that ignores,
+// blocks or catches the signal, or whose descriptor raises none, gets the
+// error and goes on.
+func TestBrokenPipeOnAnyThread(t *testing.T) {
+	plain := buildProgram(t, brokenPipeProgram, native.Options{})
+	stack := buildProgram(t, brokenPipeProgram, native.Options{StackBytes: 1 << 20})
+	dir := t.TempDir()
+	launcher := filepath.Join(dir, "launch")
+	if err := os.WriteFile(launcher+".c", []byte(sigpipeLauncher), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("clang", "-o", launcher, launcher+".c").CombinedOutput(); err != nil {
+		t.Fatalf("launcher: %v %s", err, out)
+	}
+	starts := []string{"default", "ignored", "blocked"}
+	if runtime.GOOS == "darwin" {
+		starts = append(starts, "nosigpipe")
+	}
+	for _, p := range []struct{ name, exe, thread string }{
+		{"main", plain, ""}, {"main with a stack size", stack, ""}, {"worker", plain, "worker"},
+	} {
+		for _, path := range []string{"buffer", "file"} {
+			for _, start := range append(starts, "catch") {
+				t.Run(p.name+"/"+path+"/"+start, func(t *testing.T) {
+					// The two threads race, so try the fatal case repeatedly.
+					tries, want := 1, "broken pipe\n"
+					switch start {
+					case "default":
+						tries, want = 20, ""
+					case "catch":
+						want += "caught\n"
+					}
+					for range tries {
+						r, w, err := os.Pipe()
+						if err != nil {
+							t.Fatal(err)
+						}
+						_ = r.Close() // nobody reads
+						cmd := exec.Command(launcher, start, p.exe, path, p.thread, start)
+						var eb bytes.Buffer
+						cmd.Stdout, cmd.Stderr = w, &eb
+						err = cmd.Run()
+						_ = w.Close()
+						if cmd.ProcessState == nil {
+							t.Fatal(err)
+						}
+						ws := cmd.ProcessState.Sys().(syscall.WaitStatus)
+						died := ws.Signaled() && ws.Signal() == syscall.SIGPIPE
+						if died != (start == "default") || !died && ws.ExitStatus() != 0 || eb.String() != want {
+							t.Fatalf("status %v stderr %q, want stderr %q", ws, eb.String(), want)
+						}
+					}
+				})
+			}
+		}
+	}
 }
 
 // RB3: a standard output that is a non-blocking pipe loses nothing: the

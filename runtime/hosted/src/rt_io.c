@@ -124,7 +124,7 @@ int64_t kern_io_write(int32_t fd, const char *p, int64_t n) {
     size_t want = n > 0 ? kern_io_chunk((size_t)n) : (size_t)n;
     ssize_t r;
     do r = write(fd, p, want); while (r < 0 && errno == EINTR);
-    return r < 0 ? -errno : (int64_t)r;
+    return r < 0 ? -kern_write_errno(fd) : (int64_t)r;
 }
 // kern_io_close closes a descriptor the program opened (the kern side never
 // passes the standard streams); a delayed write error surfaces here.

@@ -46,7 +46,7 @@ static int kern_write_all(int fd, const char *p, size_t n) {
             if (poll(&pf, 1, -1) < 0 && errno != EINTR) return errno;
             continue;
         }
-        return w < 0 ? errno : EIO; // a write of 0 bytes for n > 0 makes no progress
+        return w < 0 ? kern_write_errno(fd) : EIO; // a write of 0 bytes for n > 0 makes no progress
     }
     return 0;
 }

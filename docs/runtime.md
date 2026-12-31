@@ -106,8 +106,9 @@ one system call each. The default trap handler writes there.
 before the program waits.
 
 `SIGPIPE` is left as the program found it: with the default disposition a
-write to a pipe nobody reads ends the process, as for any program of the
-system; with the signal ignored or caught (`std/signal`) the write is the
+write to a pipe nobody reads ends the process before the write returns,
+whichever thread made it (macOS may hand the signal to another thread, so
+the runtime raises it again on the writer); with the signal ignored or caught (`std/signal`) the write is the
 recorded failure. Writes to sockets and to a child's pipes never raise
 it.
 
@@ -392,7 +393,7 @@ is named).
 | `SIGSEGV`, `SIGBUS` | handled on the thread's alternate stack: a fault in the stack's guard range is a `stack` trap, any other an `unreachable` trap |
 | `SIGABRT` | given the default action and raised to end a trapped program |
 | `SIGCHLD` | given the default disposition at startup (a program started with it ignored could not wait for its children) |
-| `SIGPIPE` | untouched; never raised by the runtime's writes to sockets and child pipes |
+| `SIGPIPE` | its disposition is untouched; on macOS, raised again on the writing thread when a write has raised it at its default; never raised by the runtime's writes to sockets and child pipes |
 | the eight of `std/signal` | whatever the program asks: ignored, default, or recorded |
 | every other | untouched |
 
