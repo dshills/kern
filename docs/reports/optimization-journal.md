@@ -883,3 +883,58 @@ and inlining rules. Linux hash table went from 251.30 to 262.04 ms
 350.15 ms, but individual baseline runs varied from 313 to 798 ms.
 Discarded the prototype. The full proposal used an older baseline and
 also changed pointer assumptions and regressed the AST workload.
+
+### M1 Pro recheck of f4d7e6f · 2026-12-31
+
+Fresh release compilers from 25de1b8 and f4d7e6f, same f4d7e6f sources,
+Apple Clang 21, warm runtime and no project cache or helpers. All 80
+benchmark executions matched checksums and operation counts. All 40
+test binaries passed (220 test executions). Nine alternating measured
+pairs after warmup. Debug build medians in ms.
+
+| Program | Before | After | Wins |
+| --- | ---: | ---: | ---: |
+| Lock-free queue | 109.88 | 89.46 | 9 |
+| Buffer pool | 85.98 | 81.99 | 8 |
+| Page frame allocator | 81.79 | 80.95 | 6 |
+| Vector | 81.05 | 81.68 | 3 |
+| Testing suite | 115.16 | 85.64 | 9 |
+| kload suite | 132.46 | 116.43 | 9 |
+
+Vector's small regression needs more samples. Test builds won every pair.
+
+### LLVM worker and test observation · 2026-12-31
+
+Reuse the configured target machine across requests. Discard it on error,
+verify each module in a new context, and reply after the object is written
+but before tearing down that context. In 200 paired M4 Pro rounds the
+slowest of four edited krg units fell from 6.28 to 5.82 ms. Earlier static
+LLVM, priority and instruction selector experiments showed no benefit.
+The new session test passed with Linux LLVM 18 and Apple silicon LLVM 23.
+It checks object bytes after changing modules, diagnostics and recovery
+after invalid input, assembly failure and an unwritable destination.
+
+JIT observations now send EOF without starting a writer thread for an
+empty input. Wait for the worker's stderr marker or pipe closure instead
+of sleeping a full millisecond, with a bounded short retry after EOF.
+Keep the writer for interpreter images. Local JIT and both hosts'
+interpreter, guided, backtrace and dev object selections passed.
+
+Combined changes, 25 alternating pairs after two warmups, LLVM and LLD
+workers, matching normalized responses. Median request latency in ms.
+
+| Request | Linux native before / after | M4 Pro JIT before / after |
+| --- | ---: | ---: |
+| Edit affecting four tests | 4.89 / 4.77 | 7.32 / 6.56 |
+| Four tests unchanged | 0.89 / 0.89 | 4.16 / 3.75 |
+| krg break | 25.23 / 24.76 | 23.99 / 23.43 |
+| krg repair | 24.93 / 24.21 | 23.88 / 23.42 |
+| krg rerun | 1.65 / 1.62 | 7.62 / 6.42 |
+| 64 tests edit | 8.58 / 8.44 | 29.11 / 27.78 |
+| 64 tests rerun | 2.50 / 2.49 | 23.52 / 22.06 |
+
+A second 20-pair run explicitly required worker activity on every edit.
+Linux krg remained under 25 ms at 24.71 and 24.60 ms. The shared M4 Pro
+rose to 28.04 and 26.72 ms (baseline 28.65 and 28.99), with 3.62 ms for
+four unchanged tests. Both measurements overlapped other local work.
+The Mac targets remain open.

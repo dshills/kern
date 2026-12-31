@@ -87,6 +87,19 @@ impl TrialLog {
         self.errors.extend(chunk)
     }
 
+    func capture(edit self, child: edit[process.Child], end: time.Deadline, path: view[]u8) -> Result[(), io.IoErr] {
+        match self.drain(child, end, path) {
+            Err(e) => {
+                match child.try_wait()? {
+                    None => { stopped := stop_trial(child) }
+                    Some(st) => {}
+                }
+                return Err(e)
+            }
+            Ok(u) => return Ok(())
+        }
+    }
+
     func drain(edit self, child: edit[process.Child], end: time.Deadline, path: view[]u8) -> Result[(), io.IoErr] {
         so := child.take_stdout()?
         err := child.take_stderr()?
@@ -94,14 +107,26 @@ impl TrialLog {
         var buf: [8192]u8 = zero()
         done := false
         limit := end
+        retries := 0usize
         while true {
             progress := false
             match so.read_timeout(buf, time.nanos(0u64))? {
                 Some(n) => { if n != 0usize { self.append_output(buf[:n], path)?; progress = true } }
                 None => {}
             }
-            match err.read_timeout(buf, time.nanos(0u64))? {
-                Some(n) => { if n != 0usize { self.append_error(buf[:n], ready.len()); progress = true } }
+            // A worker announces entry on stderr. Wait on that pipe
+            // instead of sleeping through its first output or exit.
+            wait := !done && !progress
+            eof := false
+            delay := time.nanos(0u64)
+            if wait { delay = time.millis(1u64) }
+            match err.read_timeout(buf, delay)? {
+                Some(n) => {
+                    if n == 0usize { eof = true } else {
+                        self.append_error(buf[:n], ready.len())
+                        progress = true
+                    }
+                }
                 None => {}
             }
             if done {
@@ -124,7 +149,13 @@ impl TrialLog {
                         stop_trial(child)?
                         with header := self.data.as_edit() { header[2usize] = 1u8 }
                         done = true
-                    } else if !progress { time.sleep(time.millis(1u64)) }
+                    } else if eof && !progress {
+                        // Pipe EOF can precede waitpid readiness.
+                        if retries < 4usize {
+                            retries = retries + 1usize
+                            time.sleep(time.nanos(50000u64))
+                        } else { time.sleep(time.millis(1u64)) }
+                    }
                 }
             }
             if done { limit = time.after(time.millis(100u64)) }
@@ -146,22 +177,19 @@ func collect_trial(cmd: edit[process.Command], image: view[]u8, timeout: u64, pa
     log := TrialLog { data: Vec[u8].new(), errors: Vec[u8].new(), spill: io.file_of(-1i32), opened: false, writing: writing }
     log.data.resize(5usize, 0u8)
     input := child.take_stdin()?
-    with scope := thread.scope() {
-        match scope.spawn(trial_input_worker, input, image) {
-            Err(e) => { stop_trial(child)?; return Err(io.err_of(5i32)) }
-            Ok(writer) => {
-                match log.drain(child, end, path) {
-                    Err(e) => {
-                        match child.try_wait()? {
-                            None => { stopped := stop_trial(child) }
-                            Some(st) => {}
-                        }
-                        return Err(e)
-                    }
-                    Ok(u) => {}
+    if len(image) == 0usize {
+        // JIT tests need only EOF. Close the pipe before reading output.
+        drop(input)
+        log.capture(child, end, path)?
+    } else {
+        with scope := thread.scope() {
+            match scope.spawn(trial_input_worker, input, image) {
+                Err(e) => { stop_trial(child)?; return Err(io.err_of(5i32)) }
+                Ok(writer) => {
+                    log.capture(child, end, path)?
+                    sent := writer.get()
+                    if log.data.as_view()[2usize] == 0u8 { sent? }
                 }
-                sent := writer.get()
-                if log.data.as_view()[2usize] == 0u8 { sent? }
             }
         }
     }

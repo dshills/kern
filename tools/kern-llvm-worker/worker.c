@@ -45,7 +45,19 @@ typedef struct {
     char *triple;       // what LLVM compiles for, with a macOS version
     char *module_triple; // comparable form, see comparable_triple
     const char *cpu;
+    // Kept between requests, because each new machine rebuilds its subtarget
+    // tables. A failed request drops it. May be NULL.
+    LLVMTargetMachineRef machine;
 } Config;
+
+// What one request leaves to free. The caller frees it after replying, so
+// nobody waits for the teardown.
+typedef struct {
+    LLVMContextRef ctx;
+    LLVMModuleRef module;
+    LLVMMemoryBufferRef object;
+    bool failed; // an error diagnostic was reported
+} Unit;
 
 static void complain(const char *what, const char *detail) {
     fprintf(stderr, "kern-llvm-worker: %s%s%s\n", what, detail ? ": " : "", detail ? detail : "");
@@ -144,9 +156,8 @@ static void configure(Config *cfg, const char *triple) {
         complain_llvm("unsupported target", message);
         exit(2);
     }
-    LLVMTargetMachineRef machine = new_machine(cfg);
-    if (!machine) { complain("cannot create a target machine for", triple); exit(2); }
-    LLVMDisposeTargetMachine(machine);
+    cfg->machine = new_machine(cfg);
+    if (!cfg->machine) { complain("cannot create a target machine for", triple); exit(2); }
 }
 
 // ---- Compilation ----
@@ -213,19 +224,20 @@ static bool parse(LLVMContextRef ctx, const char *path, LLVMModuleRef *module) {
     return true;
 }
 
-static bool emit(const Config *cfg, LLVMContextRef ctx, LLVMModuleRef module, const bool *failed, const char *output) {
+static bool emit(Config *cfg, Unit *unit, const char *output) {
+    LLVMModuleRef module = unit->module;
     if (!triple_matches(cfg, module)) return false;
-    LLVMTargetMachineRef machine = new_machine(cfg);
+    if (!cfg->machine) cfg->machine = new_machine(cfg);
+    LLVMTargetMachineRef machine = cfg->machine;
     if (!machine) { complain("cannot create a target machine", NULL); return false; }
     LLVMSetTarget(module, cfg->triple);
     LLVMTargetDataRef layout = LLVMCreateTargetDataLayout(machine);
     LLVMSetModuleDataLayout(module, layout);
     LLVMDisposeTargetData(layout);
-    keep_frame_pointers(ctx, module);
+    keep_frame_pointers(unit->ctx, module);
 
     bool ok = false;
     char *message = NULL;
-    LLVMMemoryBufferRef object = NULL;
     if (LLVMVerifyModule(module, LLVMReturnStatusAction, &message)) {
         complain("invalid module", message);
     } else {
@@ -241,31 +253,31 @@ static bool emit(const Config *cfg, LLVMContextRef ctx, LLVMModuleRef module, co
             char *detail = LLVMGetErrorMessage(error);
             complain("cannot discard unused helpers", detail);
             LLVMDisposeErrorMessage(detail);
-        } else if (LLVMTargetMachineEmitToMemoryBuffer(machine, module, LLVMObjectFile, &message, &object)) {
+        } else if (LLVMTargetMachineEmitToMemoryBuffer(machine, module, LLVMObjectFile, &message, &unit->object)) {
             complain("cannot emit an object", message);
         } else {
-            ok = !*failed && write_object(output, object);
+            ok = !unit->failed && write_object(output, unit->object);
         }
     }
     if (message) LLVMDisposeMessage(message);
-    if (object) LLVMDisposeMemoryBuffer(object);
-    LLVMDisposeTargetMachine(machine);
     return ok;
 }
 
-static bool compile(const Config *cfg, const char *input, const char *output) {
+// The unit must outlive the call: its context reports diagnostics to it.
+static bool compile(Config *cfg, Unit *unit, const char *input, const char *output) {
     if (input[0] != '/' || output[0] != '/') {
         complain("paths must be absolute", input[0] != '/' ? input : output);
         return false;
     }
-    bool failed = false;
-    LLVMContextRef ctx = LLVMContextCreate();
-    LLVMContextSetDiagnosticHandler(ctx, on_diagnostic, &failed);
-    LLVMModuleRef module = NULL;
-    bool ok = parse(ctx, input, &module) && emit(cfg, ctx, module, &failed, output);
-    if (module) LLVMDisposeModule(module);
-    LLVMContextDispose(ctx);
-    return ok;
+    unit->ctx = LLVMContextCreate();
+    LLVMContextSetDiagnosticHandler(unit->ctx, on_diagnostic, &unit->failed);
+    return parse(unit->ctx, input, &unit->module) && emit(cfg, unit, output);
+}
+
+static void dispose_unit(Unit *unit) {
+    if (unit->object) LLVMDisposeMemoryBuffer(unit->object);
+    if (unit->module) LLVMDisposeModule(unit->module);
+    if (unit->ctx) LLVMContextDispose(unit->ctx);
 }
 
 // ---- Protocol ----
@@ -313,12 +325,18 @@ int main(int argc, char **argv) {
     char *input;
     while ((input = read_path(true))) {
         char *output = read_path(false);
-        char reply = compile(&cfg, input, output) ? '1' : '0';
+        Unit unit = {0};
+        char reply = compile(&cfg, &unit, input, output) ? '1' : '0';
         free(input);
         free(output);
         ssize_t n;
         do n = write(replies, &reply, 1); while (n < 0 && errno == EINTR);
         if (n != 1) { complain("cannot reply", strerror(errno)); return 2; }
+        dispose_unit(&unit);
+        if (reply == '0' && cfg.machine) {
+            LLVMDisposeTargetMachine(cfg.machine);
+            cfg.machine = NULL;
+        }
     }
     return 0;
 }
