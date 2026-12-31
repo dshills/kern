@@ -15,8 +15,8 @@
 //   finite IEEE-754 `f64` (`x - x == 0.0f64`, i.e., neither NaN nor
 //   +/-Infinity). Non-finite values violate the precondition: they never cause
 //   memory unsafety or traps, but they propagate NaN or Infinity into `mean`,
-//   `m2`, and variances, and NaN is ignored by IEEE-754 `<` / `>` min/max
-//   comparisons.
+//   `m2`, and variances, and a leading NaN sticks in both extrema. Later NaNs
+//   do not change either extremum.
 // - `Summary` invariants are maintained by `Summary.new`, `Summary.from_slice`,
 //   `push`, `extend`, `merge`, and `stats.merge`. Mutating fields directly can
 //   break those invariants.
@@ -51,11 +51,25 @@
 //   `sqrt`.
 module stats
 
+// TwoSum keeps the part of a mean update that rounded away. Include it in
+// the next deviation as well as the next update. Otherwise a long stream
+// can leave the mean stationary while the observations change.
+struct MeanParts { value: f64; residual: f64 }
+
+func advance(base: f64, residual: f64, step: f64) -> MeanParts {
+    increment := residual + step
+    value := base + increment
+    applied := value - base
+    rest := (base - (value - applied)) + (increment - applied)
+    return MeanParts { value: value, residual: rest }
+}
+
 // Summary holds the O(1) online Welford state for a stream of finite `f64`
 // values. It is a plain `Copy` value and performs no heap allocation.
 struct Summary {
     n: u64
     avg: f64
+    residual: f64
     sum_sq: f64
     lo: f64
     hi: f64
@@ -67,6 +81,7 @@ impl Summary {
         return Summary {
             n: 0u64,
             avg: 0.0f64,
+            residual: 0.0f64,
             sum_sq: 0.0f64,
             lo: 0.0f64,
             hi: 0.0f64
@@ -88,34 +103,31 @@ impl Summary {
         if self.n == 0u64 {
             self.n = 1u64
             self.avg = x
+            self.residual = 0.0f64
             self.sum_sq = 0.0f64
             self.lo = x
             self.hi = x
             return
         }
         self.n = self.n + 1u64
-        delta := x - self.avg
+        delta := (x - self.avg) - self.residual
         if delta - delta == 0.0f64 {
-            self.avg = self.avg + delta / f64(self.n)
-            delta2 := x - self.avg
-            // If the mean rounded to x, subtraction erased the residual.
-            // Recover it from the old delta and the prior sample weight.
-            if delta2 == 0.0f64 && delta != 0.0f64 {
-                delta2 = delta * (f64(self.n - 1u64) / f64(self.n))
-            }
-            next_m2 := self.sum_sq + delta * delta2
-            if next_m2 < 0.0f64 {
-                self.sum_sq = 0.0f64
-            } else {
-                self.sum_sq = next_m2
-            }
+            mean := advance(self.avg, self.residual, delta / f64(self.n))
+            self.avg = mean.value
+            self.residual = mean.residual
+            // Derive the new deviation from the old one. Subtracting the
+            // rounded midpoint can double the variance of adjacent values.
+            weight := f64(self.n - 1u64) / f64(self.n)
+            self.sum_sq = self.sum_sq + delta * (delta * weight)
         } else {
             // `x - avg` overflowed. Halving both operands is exact at this
             // scale and keeps the difference finite; `n >= 2`, so dividing by
             // `n / 2` cannot overflow either. The squared deviation exceeds
             // DBL_MAX. A non-finite `x` still propagates into the mean.
             half_delta := x * 0.5f64 - self.avg * 0.5f64
-            self.avg = self.avg + half_delta / (f64(self.n) * 0.5f64)
+            mean := advance(self.avg, self.residual, half_delta / (f64(self.n) * 0.5f64))
+            self.avg = mean.value
+            self.residual = mean.residual
             self.sum_sq = self.sum_sq + delta * delta
         }
         if x < self.lo { self.lo = x }
@@ -139,6 +151,7 @@ impl Summary {
         if self.n == 0u64 {
             self.n = other.n
             self.avg = other.avg
+            self.residual = other.residual
             self.sum_sq = other.sum_sq
             self.lo = other.lo
             self.hi = other.hi
@@ -148,27 +161,20 @@ impl Summary {
         fa := f64(self.n)
         fb := f64(other.n)
         ft := f64(total)
-        delta := other.avg - self.avg
-        // Anchor the combined mean on the larger partition so imbalanced
-        // merges on large-offset streams take a small step from the heavier
-        // mean rather than a large step from the lighter one.
-        // When `delta` overflows, use the exact-halving form as in `push`: the
-        // lighter partition's weight is at most 1/2, so doubling it gives at
-        // most 1 and the step stays finite.
-        var combined_mean: f64 = 0.0f64
-        if delta - delta == 0.0f64 {
-            if self.n >= other.n {
-                combined_mean = self.avg + delta * (fb / ft)
-            } else {
-                combined_mean = other.avg - delta * (fa / ft)
-            }
+        delta := (other.avg - self.avg) + (other.residual - self.residual)
+        // Step from the heavier partition so even a half-scale difference
+        // can be weighted without overflowing.
+        step := delta
+        scale := 1.0f64
+        if delta - delta != 0.0f64 {
+            step = other.avg * 0.5f64 - self.avg * 0.5f64
+            scale = 2.0f64
+        }
+        var combined_mean: MeanParts = zero()
+        if self.n >= other.n {
+            combined_mean = advance(self.avg, self.residual, step * (scale * (fb / ft)))
         } else {
-            half_delta := other.avg * 0.5f64 - self.avg * 0.5f64
-            if self.n >= other.n {
-                combined_mean = self.avg + half_delta * (2.0f64 * (fb / ft))
-            } else {
-                combined_mean = other.avg - half_delta * (2.0f64 * (fa / ft))
-            }
+            combined_mean = advance(other.avg, other.residual, -step * (scale * (fa / ft)))
         }
         // fa * fb <= (2^64)^2 (~3.4e38) << DBL_MAX, and w = (fa * fb) / ft <=
         // 2^63 (~9.2e18). Multiplying `delta * (delta * w)` avoids spurious
@@ -181,7 +187,8 @@ impl Summary {
             combined_m2 = 0.0f64
         }
         self.n = total
-        self.avg = combined_mean
+        self.avg = combined_mean.value
+        self.residual = combined_mean.residual
         self.sum_sq = combined_m2
         if other.lo < self.lo { self.lo = other.lo }
         if other.hi > self.hi { self.hi = other.hi }
@@ -282,9 +289,8 @@ func merge(a: Summary, b: Summary) -> Summary {
 //   relative error is unbounded when the covariance is small beside
 //   `stddev(x) * stddev(y)`.
 // - Large offsets: only deviations from the means are multiplied, which avoids
-//   the cancellation of `sum(x*y)/n - mean_x*mean_y`. The means are still
-//   rounded to `f64`, so accuracy falls as `|mean| / stddev` grows in either
-//   variable, and is lost as that ratio approaches 2^53.
+//   the cancellation of `sum(x*y)/n - mean_x*mean_y`. Each mean retains a rounding
+//   residual, but input differences already lost to rounding cannot be recovered.
 // - Overflow: if a product or the accumulated co-moment exceeds DBL_MAX, the
 //   covariance becomes +/-Infinity, even if later pairs would have cancelled
 //   it. Adding an overflow of the opposite sign gives NaN. The means stay
@@ -297,20 +303,22 @@ struct Covariance {
     n: u64
     avg_x: f64
     avg_y: f64
+    residual_x: f64
+    residual_y: f64
     co_sum: f64
 }
 
 impl Covariance {
     // new returns an empty accumulator with count 0.
     func new() -> Covariance {
-        return Covariance { n: 0u64, avg_x: 0.0f64, avg_y: 0.0f64, co_sum: 0.0f64 }
+        return Covariance { n: 0u64, avg_x: 0.0f64, avg_y: 0.0f64, residual_x: 0.0f64, residual_y: 0.0f64, co_sum: 0.0f64 }
     }
 
     // push incorporates one pair of finite `f64` observations.
     // Precondition: `x` and `y` are finite.
     // Traps overflow if `self.count()` is already `u64` max.
     func push(edit self, x: f64, y: f64) {
-        self.merge(Covariance { n: 1u64, avg_x: x, avg_y: y, co_sum: 0.0f64 })
+        self.merge(Covariance { n: 1u64, avg_x: x, avg_y: y, residual_x: 0.0f64, residual_y: 0.0f64, co_sum: 0.0f64 })
     }
 
     // merge combines `other` into `self` in place using the Chan-Golub-LeVeque
@@ -329,7 +337,9 @@ impl Covariance {
         if light.n == 0u64 {
             self.n = heavy.n
             self.avg_x = heavy.avg_x
+            self.residual_x = heavy.residual_x
             self.avg_y = heavy.avg_y
+            self.residual_y = heavy.residual_y
             self.co_sum = heavy.co_sum
             return
         }
@@ -337,13 +347,13 @@ impl Covariance {
         // When a difference overflows, use the exact difference at half scale
         // and double it later. The light share is at most 1/2, so doubling it
         // gives at most 1 and the mean stays finite.
-        var dx: f64 = light.avg_x - heavy.avg_x
+        var dx: f64 = (light.avg_x - heavy.avg_x) + (light.residual_x - heavy.residual_x)
         var scale_x: f64 = 1.0f64
         if dx - dx != 0.0f64 {
             dx = light.avg_x * 0.5f64 - heavy.avg_x * 0.5f64
             scale_x = 2.0f64
         }
-        var dy: f64 = light.avg_y - heavy.avg_y
+        var dy: f64 = (light.avg_y - heavy.avg_y) + (light.residual_y - heavy.residual_y)
         var scale_y: f64 = 1.0f64
         if dy - dy != 0.0f64 {
             dy = light.avg_y * 0.5f64 - heavy.avg_y * 0.5f64
@@ -358,8 +368,12 @@ impl Covariance {
         // 1, so no intermediate overflows unless the product itself does.
         product := dx * (dy * heavy_share) * scale_x * scale_y * light_n
         self.n = total
-        self.avg_x = heavy.avg_x + dx * (scale_x * light_share)
-        self.avg_y = heavy.avg_y + dy * (scale_y * light_share)
+        mean_x := advance(heavy.avg_x, heavy.residual_x, dx * (scale_x * light_share))
+        self.avg_x = mean_x.value
+        self.residual_x = mean_x.residual
+        mean_y := advance(heavy.avg_y, heavy.residual_y, dy * (scale_y * light_share))
+        self.avg_y = mean_y.value
+        self.residual_y = mean_y.residual
         self.co_sum = heavy.co_sum + light.co_sum + product
     }
 

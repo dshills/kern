@@ -44,3 +44,6 @@ extreme_merge_heavy_left ok
 extreme_merge_heavy_right ok
 extreme_m2_push ok
 extreme_m2_merge ok
+shifted true
+rounded pair true
+merged residuals true

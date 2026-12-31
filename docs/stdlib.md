@@ -393,8 +393,10 @@ For paired finite observations, start with `c := stats.Covariance.new()`
 and call `c.push(x, y)`. Use `c.merge(other)` for disjoint batches.
 `population_covariance()` returns `None` for an empty stream and zero for
 a single pair. `sample_covariance()` needs at least two pairs. Both use
-constant space. Large offsets can reduce precision, and products of
-extreme deviations can overflow.
+constant space. Both accumulators carry a rounding residual per mean
+across pushes and merges. This preserves small updates at large offsets,
+but cannot recover input differences already lost to rounding. Products
+of extreme deviations can overflow.
 
 ## Procedural textures and media output
 

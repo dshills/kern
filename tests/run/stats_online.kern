@@ -462,4 +462,47 @@ func main() {
     wide_pos := stats.Summary.from_slice(wide_pos_vals)
     wide_merge := stats.merge(wide_neg, wide_pos)
     verify_overflow("extreme_m2_merge", wide_merge, 2u64, 0.0f64, -wide, wide, 0.0f64)
+
+    // Each increment is smaller than half a unit in the last place of base.
+    base := 281474976710656.0f64
+    shifted := stats.Summary.new()
+    paired := stats.Covariance.new()
+    for i in 0usize..128usize {
+        shifted.push(base)
+        paired.push(base, -base)
+    }
+    for i in 0usize..128usize {
+        shifted.push(base + 1.0f64)
+        paired.push(base + 1.0f64, -base - 1.0f64)
+    }
+    print_str("shifted ")
+    print_bool(opt_near(shifted.mean(), base + 0.5f64, 0.0f64) &&
+        opt_near(shifted.population_variance(), 0.25f64, 0.0000000000001f64) &&
+        opt_near(paired.population_covariance(), -0.25f64, 0.0000000000001f64))
+    println()
+
+    // The midpoint of each adjacent pair is not representable. Both
+    // midpoints round to a, but their true difference is two.
+    a := 10000000000000000.0f64
+    left := stats.Summary.new()
+    right := stats.Summary.new()
+    lc := stats.Covariance.new()
+    rc := stats.Covariance.new()
+    for i in 0usize..2usize {
+        x := a - 2.0f64 * f64(u64(i))
+        y := a + 2.0f64 * f64(u64(i))
+        left.push(x)
+        right.push(y)
+        lc.push(x, x)
+        rc.push(y, y)
+    }
+    print_str("rounded pair ")
+    print_bool(opt_near(right.population_variance(), 1.0f64, 0.0f64))
+    println()
+    combined := stats.merge(left, right)
+    lc.merge(rc)
+    print_str("merged residuals ")
+    print_bool(opt_near(combined.population_variance(), 2.0f64, 0.0f64) &&
+        opt_near(lc.population_covariance(), 2.0f64, 0.0f64))
+    println()
 }
