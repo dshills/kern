@@ -1,0 +1,87 @@
+//! phase: 6
+//! expect: output graph_many
+//! env: freestanding
+// std/graph.Distances.measure_many on bare metal: one workspace, reserved
+// before the first search, measures a tiny directed graph from several
+// sources, in any order, repeated beyond one for each node, and from none.
+// Bad offsets, targets and sources are reported in that order and leave no
+// stale distances, and the workspace is then used again, also for a smaller
+// graph.
+module fs
+import "std/graph"
+
+func put_at(what: view[]u8, at: usize) {
+    print_str(what); print_str(" at "); print_u64(u64(at))
+}
+
+func put_err(e: graph.GraphErr) {
+    match e {
+        BadOffset(at) => put_at("bad offset", at)
+        BadPrereq(at) => put_at("bad target", at)
+        BadRoot(at) => put_at("bad source", at)
+        Cycle => print_str("cycle")
+        NoMemory => print_str("no memory")
+    }
+}
+
+// show measures, then prints the outcome and the distance to each of the six
+// nodes of the larger graph and one past them, with - for None. A distance
+// left over from an earlier search would be seen.
+func show(label: view[]u8, d: edit[graph.Distances], offsets: view[]usize, targets: view[]usize, sources: view[]usize) {
+    print_str(label); print_str(": ")
+    match d.measure_many(offsets, targets, sources) {
+        Ok(u) => print_str("ok")
+        Err(e) => put_err(e)
+    }
+    print_str(" [")
+    for v in 0usize..7usize {
+        if v > 0usize { print_str(" ") }
+        match d.to(v) {
+            Some(n) => print_u64(u64(n))
+            None => print_str("-")
+        }
+    }
+    print_str("]"); println()
+}
+
+func main() -> i32 {
+    d := graph.Distances.new()
+    match d.try_reserve(6usize) {
+        Ok(u) => { print_str("reserved 6"); println() }
+        Err(e) => { print_str("reserve failed"); println(); return 1i32 }
+    }
+
+    // 0 -> 1 -> 2 -> 3 -> 1 and 4 -> 3; 5 is isolated.
+    offsets := [0usize, 1usize, 2usize, 3usize, 4usize, 5usize, 5usize]
+    targets := [1usize, 2usize, 3usize, 1usize, 3usize]
+    none := Vec[usize].new()
+    pair := [0usize, 4usize]
+    turned := [4usize, 0usize]
+    repeated := [4usize, 0usize, 4usize, 4usize, 0usize, 4usize, 0usize, 0usize]
+    inner := [2usize, 2usize]
+    show("two sources", d, offsets, targets, pair)
+    show("other order", d, offsets, targets, turned)
+    show("repeated", d, offsets, targets, repeated)
+    show("inside the cycle", d, offsets, targets, inner)
+    show("no sources", d, offsets, targets, none.as_view())
+
+    // Each refusal follows a success, whose distances must not remain.
+    bad_sources := [0usize, 6usize, 9usize]
+    bad_targets := [1usize, 2usize, 6usize, 1usize, 3usize]
+    bad_offsets := [0usize, 1usize, 3usize, 2usize, 4usize, 5usize, 5usize]
+    show("before", d, offsets, targets, pair)
+    show("source 1 of 3", d, offsets, targets, bad_sources)
+    show("before", d, offsets, targets, pair)
+    show("target before source", d, offsets, bad_targets, bad_sources)
+    show("before", d, offsets, targets, pair)
+    show("offset before target", d, bad_offsets, bad_targets, bad_sources)
+    show("no offsets", d, none.as_view(), none.as_view(), none.as_view())
+
+    // 1 -> 0 alone, then the larger graph once more.
+    small_offsets := [0usize, 0usize, 1usize]
+    small_targets := [0usize]
+    ones := [1usize, 1usize, 1usize]
+    show("smaller graph", d, small_offsets, small_targets, ones)
+    show("larger again", d, offsets, targets, pair)
+    return 0i32
+}

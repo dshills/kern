@@ -1,0 +1,16 @@
+reserved 6
+two sources: ok [0 1 2 1 0 - -]
+other order: ok [0 1 2 1 0 - -]
+repeated: ok [0 1 2 1 0 - -]
+inside the cycle: ok [- 2 0 1 - - -]
+no sources: ok [- - - - - - -]
+before: ok [0 1 2 1 0 - -]
+source 1 of 3: bad source at 1 [- - - - - - -]
+before: ok [0 1 2 1 0 - -]
+target before source: bad target at 2 [- - - - - - -]
+before: ok [0 1 2 1 0 - -]
+offset before target: bad offset at 3 [- - - - - - -]
+no offsets: bad offset at 0 [- - - - - - -]
+smaller graph: ok [1 0 - - - - -]
+larger again: ok [0 1 2 1 0 - -]
+{"halt":{"code":0}}
