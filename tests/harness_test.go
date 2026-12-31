@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dshills/kern/compiler/analysis"
 	"github.com/dshills/kern/compiler/ast"
@@ -52,6 +53,7 @@ type header struct {
 	config    string // config: opt=debug|release — the fixture is valid in that configuration only
 	noRecord  bool   // trap-record: none — a custom handler writes no default record
 	trapFile  string // trap-file: the file the trap record must name (a suffix), for a multi-file fixture
+	message   []byte // expect-message: a JSON string — the message expect_msg writes before the trap record, nil for none
 	cfile     string // c: the C counterpart of an FFI fixture (native-only execution)
 	native    bool   // native-only: true — the interpreter cannot execute it (inline assembly)
 	env       string // env: freestanding — run under the freestanding emulation and build bare-metal
@@ -111,6 +113,18 @@ func readHeader(f *source.File) (header, error) {
 			h.noRecord = val == "none"
 		case "trap-file":
 			h.trapFile = val
+		case "expect-message":
+			// a JSON string, so that quotes, control bytes and an empty
+			// message can be written. Declare the emitted bytes after
+			// expect_msg applies its 4096-byte limit.
+			if h.message != nil {
+				return h, fmt.Errorf("%s: more than one expect-message", f.Name)
+			}
+			var msg *string
+			if err := json.Unmarshal([]byte(val), &msg); err != nil || msg == nil || !utf8.ValidString(val) {
+				return h, fmt.Errorf("%s: expect-message is not a JSON string: %s", f.Name, val)
+			}
+			h.message = []byte(*msg) // not nil when empty
 		case "c":
 			h.cfile = val
 		case "native-only":
@@ -123,7 +137,44 @@ func readHeader(f *source.File) (header, error) {
 			h.target = val
 		}
 	}
+	// refused where the message would not be checked
+	if h.message != nil && (h.expect != "trap" || h.code != "explicit" || h.noRecord || h.cfile != "" || h.native || h.env == "freestanding" || h.tsan != "") {
+		return h, fmt.Errorf("%s: expect-message requires a hosted differential fixture with expect: trap explicit and a trap record", f.Name)
+	}
 	return h, nil
+}
+
+// cutMessage removes the line expect_msg writes before the trap record
+// from the start of a run's standard error, leaving the record to the
+// checks every trap fixture has. The line must be exactly the one
+// std/core.kern writes for the message the fixture declares. A fixture
+// that declares none keeps its standard error whole.
+func (h header) cutMessage(stderr []byte) ([]byte, error) {
+	if h.message == nil {
+		return stderr, nil
+	}
+	var line strings.Builder
+	line.WriteString(`{"expect":{"message":"`)
+	for _, b := range h.message {
+		switch {
+		case b == '"' || b == '\\':
+			line.WriteByte('\\')
+			line.WriteByte(b)
+		case b < 0x20:
+			fmt.Fprintf(&line, `\u%04x`, b)
+		default:
+			line.WriteByte(b)
+		}
+	}
+	line.WriteString("\"}}\n")
+	rest, ok := bytes.CutPrefix(stderr, []byte(line.String()))
+	if !ok {
+		return nil, fmt.Errorf("expected standard error to start with %q, got %q", line.String(), stderr)
+	}
+	if len(rest) > 0 && rest[0] != '{' {
+		return nil, fmt.Errorf("expected trap record immediately after expect message")
+	}
+	return rest, nil
 }
 
 func fixText(fix *diag.StructuredEdit) string {
@@ -563,14 +614,19 @@ func execute(t *testing.T, path string, files []*source.File, h header, ahead *a
 		return
 	}
 	status := it.Run()
+	stderr := errb.Bytes()
 	switch h.expect {
 	case "trap":
 		if status != 134 {
-			t.Fatalf("expected trap %s (status 134), got status %d, stderr %q", h.code, status, errb.String())
+			t.Fatalf("expected trap %s (status 134), got status %d, stderr %q", h.code, status, stderr)
+		}
+		var err error
+		if stderr, err = h.cutMessage(stderr); err != nil {
+			t.Fatalf("interpreter: %v", err)
 		}
 		if h.noRecord {
-			if errb.Len() != 0 {
-				t.Fatalf("expected no trap record (custom handler), got %q", errb.String())
+			if len(stderr) != 0 {
+				t.Fatalf("expected no trap record (custom handler), got %q", stderr)
 			}
 			break
 		}
@@ -580,15 +636,15 @@ func execute(t *testing.T, path string, files []*source.File, h header, ahead *a
 				File string `json:"file"`
 			} `json:"trap"`
 		}
-		line := bytes.SplitN(errb.Bytes(), []byte("\n"), 2)[0]
+		line := bytes.SplitN(stderr, []byte("\n"), 2)[0]
 		if err := json.Unmarshal(line, &rec); err != nil || rec.Trap.Kind != h.code {
-			t.Fatalf("expected trap record of kind %s, got %q", h.code, errb.String())
+			t.Fatalf("expected trap record of kind %s, got %q", h.code, stderr)
 		}
 		if h.trapFile != "" && !strings.HasSuffix(rec.Trap.File, h.trapFile) {
-			t.Fatalf("expected the trap record to name %s, got %q", h.trapFile, errb.String())
+			t.Fatalf("expected the trap record to name %s, got %q", h.trapFile, stderr)
 		}
-		if bytes.Count(bytes.TrimSpace(errb.Bytes()), []byte("\n")) != 0 {
-			t.Fatalf("expected exactly one trap record, got %q", errb.String())
+		if bytes.Count(bytes.TrimSpace(stderr), []byte("\n")) != 0 {
+			t.Fatalf("expected exactly one trap record, got %q", stderr)
 		}
 		// a trap fixture may say what the program wrote before it
 		// trapped, in a file of its own name: what a trap must not run
@@ -623,7 +679,7 @@ func execute(t *testing.T, path string, files []*source.File, h header, ahead *a
 	}
 	// every executable fixture also runs natively, with or without an
 	// expected-output file
-	nativeRun(t, path, files, h, out.Bytes(), errb.Bytes(), status, ahead)
+	nativeRun(t, path, files, h, out.Bytes(), stderr, status, ahead)
 	if h.tsan == "clean" {
 		tsanRun(t, files, h)
 	}
@@ -892,7 +948,7 @@ func nativeRun(t *testing.T, path string, files []*source.File, h header, wantOu
 	t.Helper()
 	for _, level := range nativeLevels(h) {
 		if b := ahead.take(t, path, level); b != nil {
-			nativeCompareInput(t, b.exe, b.ds, b.err, h.input, wantOut, wantErr, wantStatus)
+			nativeCompareInput(t, b.exe, b.ds, b.err, h, wantOut, wantErr, wantStatus)
 			continue
 		}
 		nativeRunOpt(t, files, h, wantOut, wantErr, wantStatus, level)
@@ -925,17 +981,20 @@ func nativeRunOpt(t *testing.T, files []*source.File, h header, wantOut, wantErr
 	}
 	exe := filepath.Join(t.TempDir(), "prog")
 	ds, err := native.Build(files, exe, nativeOptions(h, optLevel))
-	nativeCompareInput(t, exe, ds, err, h.input, wantOut, wantErr, wantStatus)
+	nativeCompareInput(t, exe, ds, err, h, wantOut, wantErr, wantStatus)
 }
 
 // nativeCompare runs the executable a build made, when the build
 // succeeded, and compares the run with the interpreter's.
 func nativeCompare(t *testing.T, exe string, ds []diag.Diagnostic, err error, wantOut, wantErr []byte, wantStatus int) {
 	t.Helper()
-	nativeCompareInput(t, exe, ds, err, nil, wantOut, wantErr, wantStatus)
+	nativeCompareInput(t, exe, ds, err, header{}, wantOut, wantErr, wantStatus)
 }
 
-func nativeCompareInput(t *testing.T, exe string, ds []diag.Diagnostic, err error, input, wantOut, wantErr []byte, wantStatus int) {
+// nativeCompareInput is nativeCompare for a fixture's header: its input,
+// and the message expected before the trap record, which wantErr no longer
+// holds.
+func nativeCompareInput(t *testing.T, exe string, ds []diag.Diagnostic, err error, h header, wantOut, wantErr []byte, wantStatus int) {
 	t.Helper()
 	if err != nil {
 		t.Fatalf("native build: %v", err)
@@ -947,8 +1006,8 @@ func nativeCompareInput(t *testing.T, exe string, ds []diag.Diagnostic, err erro
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe)
 	var out, errb bytes.Buffer
-	if input != nil {
-		cmd.Stdin = bytes.NewReader(input)
+	if h.input != nil {
+		cmd.Stdin = bytes.NewReader(h.input)
 	}
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
@@ -977,7 +1036,11 @@ func nativeCompareInput(t *testing.T, exe string, ds []diag.Diagnostic, err erro
 	if !bytes.Equal(out.Bytes(), wantOut) {
 		t.Fatalf("native output differs from the interpreter's:\n--- interpreter\n%s\n--- native\n%s", wantOut, out.String())
 	}
-	compareTrapRecords(t, wantErr, errb.Bytes())
+	gotErr, err := h.cutMessage(errb.Bytes())
+	if err != nil {
+		t.Fatalf("native: %v", err)
+	}
+	compareTrapRecords(t, wantErr, gotErr)
 }
 
 type trapRecord struct {
