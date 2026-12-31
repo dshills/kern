@@ -19,7 +19,7 @@ struct Machine nocopy {
     free: Vec[VmRange]
     blocks: Vec[VmBlock]
     host: VmHost
-    hooks: bool; fail_next: bool; identity: u32
+    hooks: bool; fail_next: bool; identity: u32; next_mutex: usize
     actions: Vec[VmAction]
 }
 

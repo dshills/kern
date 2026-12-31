@@ -149,7 +149,7 @@ impl Function {
             return
         }
         ty := Void
-        if s.op == BoxBuild && s.z == BoxTry { ty = self.code.as_view()[s.x].ty }
+        if (s.op == BoxBuild && s.z == BoxTry) || (s.op == HandleTry && s.x != 0usize) { ty = self.code.as_view()[s.x].ty }
         if s.op == Drop { ty = self.Slots.as_view()[s.x].ty }
         if s.op == DropField {
             owner := self.Slots.as_view()[s.x].ty

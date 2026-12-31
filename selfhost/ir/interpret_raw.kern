@@ -32,11 +32,16 @@ impl Machine {
         return b.start == addr && b.size == size && b.alignment == alignment
     }
 
-    func heap_alloc(edit self, size: usize, alignment: usize) -> usize {
-        // Interpreter bookkeeping and guest calls never consume a hook.
+    // Only allocations requested by guest code consume the failure hook.
+    // Private runtime structures stay outside the raw pointer block table.
+    func runtime_alloc(edit self, size: usize, alignment: usize) -> usize {
         if self.fail_next { self.fail_next = false; return 0usize }
         if size > MaxVmData { return 0usize }
-        addr := self.allocate(size, alignment)
+        return self.allocate(size, alignment)
+    }
+
+    func heap_alloc(edit self, size: usize, alignment: usize) -> usize {
+        addr := self.runtime_alloc(size, alignment)
         if addr == 0usize { return 0usize }
         i := self.block_end(addr)
         j := self.blocks.len()

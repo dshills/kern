@@ -48,10 +48,10 @@ impl Program {
             index := queue.as_view()[i]
             i = i + 1usize
             kind := self.Layouts.get(index).Kind
-            if sync_handle(kind) || worker_handle(kind) { return false }
+            if kind == ThreadHandle || kind == JoinHandle { return false }
             dtor := self.Layouts.get(index).Destructor
             if dtor != 0usize { keep_function(live, pending, dtor - 1usize) }
-            if kind == ReleaseGuard { continue }
+            if kind == ReleaseGuard || kind == Guard { continue }
             for j in 0usize..self.Layouts.get(index).Fields.len() {
                 field := self.Layouts.get(index).Fields.as_view()[j]
                 if Owns(self.Layouts, field) { keep_function(seen, queue, field - Aggregate) }
@@ -102,7 +102,7 @@ impl Function {
         if op >= SimdAdd && op <= SimdReduce {
             return !Floating(layouts.get(self.step_type(s.x) - Aggregate).Fields.as_view()[0usize])
         }
-        if op == MakeClosure { return true }
+        if op == MakeClosure || op == NewScope || (op >= AtomicNew && op <= NotifyAll) { return true }
         if op == HostCall { return vm_host_supported(s.x) }
         return (op >= Label && op <= StoreBE) || op == Saturating || (op >= OutAddr && op <= Indirect) ||
             op == IndirectAddr || op == SizeOf || op == AlignOf || op == Swap || (op >= Jump && op <= Trap)
@@ -277,9 +277,16 @@ impl Machine {
                     code := load_le[u32](self.memory.as_view(), self.operand(f, i))
                     return vm_exit(truncate[i32](code))
                 }
-                if s.x == FailNextAlloc || s.x == RequireHooks {
+                if s.x == FailNextAlloc || s.x == RequireHooks || s.x == SeedSharedCount {
                     if !self.hooks { return p.vm_trap(self.frames.as_view(), s, 11usize) }
                     if s.x == FailNextAlloc { self.fail_next = true }
+                    if s.x == SeedSharedCount {
+                        with args := p.Funcs.get(f.id).Args.as_view() {
+                            block := self.word(f, args[s.y])
+                            count := self.word(f, args[s.y + 1usize])
+                            self.put_pointer(block, count)
+                        }
+                    }
                 } else if s.x == NextIdentity {
                     dst := self.operand(f, f.pc)
                     store_le(self.memory.as_edit(), dst, self.identity)
@@ -304,7 +311,7 @@ impl Machine {
 func new_machine(limit: usize, hooks: bool) -> Machine {
     return Machine { memory: Vec[u8].new(), locations: Vec[usize].new(), fields: Vec[Vec[FieldLocation]].new(),
         strings: Vec[Vec[usize]].new(), tables: Vec[usize].new(), frames: Vec[VmFrame].new(), free: Vec[VmRange].new(),
-        blocks: Vec[VmBlock].new(), host: new_host(), identity: 1u32, hooks: hooks, fail_next: false, actions: Vec[VmAction].new(), limit: limit, used: 0usize }
+        blocks: Vec[VmBlock].new(), host: new_host(), identity: 1u32, next_mutex: 1usize, hooks: hooks, fail_next: false, actions: Vec[VmAction].new(), limit: limit, used: 0usize }
 }
 
 impl Program {

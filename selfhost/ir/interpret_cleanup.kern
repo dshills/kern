@@ -9,6 +9,7 @@ const VmElements: usize = 3usize
 const VmFree: usize = 4usize
 const VmCopy: usize = 5usize
 const VmReturn: usize = 6usize
+const VmRelease: usize = 7usize
 struct VmAction { depth: usize; op: usize; addr: usize; ty: usize; count: usize; src: usize }
 
 impl Machine {
@@ -27,6 +28,10 @@ impl Machine {
     func drop_fields(edit self, p: view[Program], ty: usize, addr: usize) {
         index := ty - Aggregate
         kind := p.Layouts.get(index).Kind
+        if sync_handle(kind) || kind == ScopeHandle {
+            self.drop_handle(p.Layouts, ty, addr)
+            return
+        }
         first := 0usize
         end := p.Layouts.get(index).Fields.len()
         if kind == Tagged {
@@ -60,6 +65,8 @@ impl Machine {
         self.actions.resize(self.actions.len() - 1usize, zero[VmAction]())
         if task.op == VmFree {
             self.heap_free(task.addr)
+        } else if task.op == VmRelease {
+            self.release_range(task.addr, task.count)
         } else if task.op == VmCopy {
             vm_copy(self.memory.as_edit(), task.addr, task.src, task.count)
         } else if task.op == VmReturn {

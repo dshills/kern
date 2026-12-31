@@ -102,53 +102,57 @@ func TestSelfhostInterpreter(t *testing.T) {
 	for group, names := range map[string]string{
 		"run": `
         arena_alloc_with arena_alloc_with_ctx arenain_poolin arith_forms
-        assign_destroys_previous bitcount box_new_with box_new_with_ctx box_try_new
-        box_try_new_oom capability_basic capability_stdlib closure_basic const_array
-        const_owners destruction_order eq_glue exit_code exit_runs_no_destructors
-        expect_true field_slots for_binding_copy for_binding_edit for_cursor
-        for_cursor_nested for_index for_nested_sequence held_values hello
-        iface_static_call in_alloc_with inline_const_order inlined_params io_buffered
-        io_file io_line_scan io_linebuf io_lock_opens io_paths io_pipe_streams io_tree
-        load_order map_in map_rebuild_small map_reserve map_try map_try_oom
-        match_accessor_field match_binding_edit match_binding_free match_owned_payload
-        match_replace_owned match_try_owned match_try_variable net_addrs net_descriptors
-        net_options net_poller net_poller_many net_scopes net_timeouts net_udp
-        out_destructor out_paths out_result out_scalar out_struct out_whole_then_err
-        packed pool_alloc_with pool_alloc_with_ctx pool_alloc_with_ctx_oom
-        pool_alloc_with_oom pool_handles pool_slots poolin_get2 process_child_id
-        projection_targets prove_forms prove_forms_not rand_os rand_os_fails rand_rng
-        raw_ptr raw_take regex_cost regex_groups regex_match regex_noalloc regex_syntax
+        assign_destroys_previous atomic_in_vec atomic_widths bitcount box_new_with
+        box_new_with_ctx box_try_new box_try_new_oom capability_basic capability_stdlib
+        closure_basic const_array const_owners destruction_order eq_glue exit_code
+        exit_runs_no_destructors expect_true field_slots for_binding_copy
+        for_binding_edit for_cursor for_cursor_nested for_index for_nested_sequence
+        held_values hello iface_static_call in_alloc_with inline_const_order
+        inlined_params io_buffered io_file io_line_scan io_linebuf io_lock_opens io_paths
+        io_pipe_streams io_tree load_order map_in map_rebuild_small map_reserve map_try
+        map_try_oom match_accessor_field match_binding_edit match_binding_free
+        match_owned_payload match_replace_owned match_try_owned match_try_variable
+        net_addrs net_descriptors net_options net_poller net_poller_many net_scopes
+        net_timeouts net_udp out_destructor out_paths out_result out_scalar out_struct
+        out_whole_then_err packed pool_alloc_with pool_alloc_with_ctx
+        pool_alloc_with_ctx_oom pool_alloc_with_oom pool_handles pool_slots poolin_get2
+        process_child_id projection_targets prove_forms prove_forms_not rand_os
+        rand_os_fails rand_rng raw_ptr raw_take regex_cost regex_groups regex_match
+        regex_noalloc regex_syntax release_accessor runtime_try_new runtime_try_new_oom
         scope_exits short_circuit simd_and simd_mul simd_or simd_shuffle simd_sub
         simd_xor static_func_value std_dirs std_io std_io_streams std_json std_map
         std_map_borrow std_map_remove_borrow std_process_env std_process_first_err
         std_process_pipes std_process_raw std_process_run std_str std_str_format std_time
         std_timeouts_pipe std_timeouts_wait std_utf8 store_order str_edges str_word_scan
-        string_escapes string_try string_try_oom swap_at temp_member_drop
-        temp_receiver_drop try_in_arguments two_phase_edit variant_by_expected_type
-        vec_extend vec_remove_prefix vec_reserved_append vec_resize vec_try vec_try_oom
-        vec_try_size vecin_budget vecin_edges vecin_exhaust vecin_guard vecin_system
-        where_method word_sum wrapping `,
+        string_escapes string_try string_try_oom swap_at sync_basics sync_bounds_ok
+        temp_member_drop temp_receiver_drop try_in_arguments two_phase_edit
+        variant_by_expected_type vec_extend vec_remove_prefix vec_reserved_append
+        vec_resize vec_try vec_try_oom vec_try_size vecin_budget vecin_edges
+        vecin_exhaust vecin_guard vecin_system where_method word_sum wrapping `,
 		"trap": `
         arena_foreign_bounds bounds bounds_const_guard bounds_const_guard_ok bounds_guard
         bounds_guard_ok bounds_ok box_new_with_trap boxin_released boxin_released_ok
-        conversion conversion_ok destructor_traps disjoint disjoint_ok div_zero
-        div_zero_ok div_zero_rem div_zero_signed expect_false explicit explicit_ok
-        generation generation_ok identity identity_ok inlined_bounds inlined_bounds_ok
-        load_order_bounds load_order_bounds_ok map_value_at_past map_value_at_vacant
-        map_with_bits_over map_with_bits_zero oom oom_ok oom_vec_grow overflow
-        overflow_add_signed overflow_min_div overflow_min_rem overflow_mul overflow_neg
-        overflow_ok overflow_sub pool_alloc_with_stale pool_foreign_bounds
-        pool_free_reused pool_get2_first_vacant pool_get2_same_vacant
-        pool_get2_second_stale pool_get_freed pool_slot_retired poolin_get2_same
-        poolin_get2_stale poolin_stale rand_below_zero rand_below_zero_ok
-        rand_from_state_zero rand_u64_source_fails rand_u64_source_ok
-        regex_noalloc_control release_not_on_trap shift shift_ok shift_signed_out
-        shift_signed_out_ok simd_shuffle_bounds stack stack_big_frame stack_big_frame_ok
-        stack_ok store_order_bounds store_order_bounds_ok swap_at_bounds
-        swap_at_bounds_ok sysalloc_checked_ok sysalloc_free_twice
-        sysalloc_free_unallocated sysalloc_free_wrong_align sysalloc_free_wrong_size
-        sysalloc_obligation sysalloc_realloc_wrong_size time_overflow time_overflow_ok
-        vacant vacant_ok vec_remove_prefix_bounds vecin_bounds vecin_bounds_ok `,
+        condvar_wait_ns_mismatch condvar_wait_ns_mismatch_ok conversion conversion_ok
+        destructor_traps disjoint disjoint_ok div_zero div_zero_ok div_zero_rem
+        div_zero_signed expect_false explicit explicit_ok generation generation_ok
+        identity identity_ok inlined_bounds inlined_bounds_ok load_order_bounds
+        load_order_bounds_ok map_value_at_past map_value_at_vacant map_with_bits_over
+        map_with_bits_zero mutex_recursive mutex_recursive_ok oom oom_condvar_new
+        oom_mutex_new oom_ok oom_shared_new oom_vec_grow overflow overflow_add_signed
+        overflow_min_div overflow_min_rem overflow_mul overflow_neg overflow_ok
+        overflow_sub pool_alloc_with_stale pool_foreign_bounds pool_free_reused
+        pool_get2_first_vacant pool_get2_same_vacant pool_get2_second_stale
+        pool_get_freed pool_slot_retired poolin_get2_same poolin_get2_stale poolin_stale
+        rand_below_zero rand_below_zero_ok rand_from_state_zero rand_u64_source_fails
+        rand_u64_source_ok regex_noalloc_control release_not_on_trap shared_overflow
+        shift shift_ok shift_signed_out shift_signed_out_ok simd_shuffle_bounds stack
+        stack_big_frame stack_big_frame_ok stack_ok store_order_bounds
+        store_order_bounds_ok swap_at_bounds swap_at_bounds_ok sync_channel_zero_capacity
+        sync_waitgroup_add_overflow sync_waitgroup_done_below_zero sysalloc_checked_ok
+        sysalloc_free_twice sysalloc_free_unallocated sysalloc_free_wrong_align
+        sysalloc_free_wrong_size sysalloc_obligation sysalloc_realloc_wrong_size
+        time_overflow time_overflow_ok vacant vacant_ok vec_remove_prefix_bounds
+        vecin_bounds vecin_bounds_ok `,
 		"freestanding": `
         hello stack trap_bounds `,
 	} {
@@ -183,6 +187,74 @@ func TestSelfhostInterpreter(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestSelfhostInterpreterSynchronization(t *testing.T) {
+	bin := frontBinary(t)
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	// A guard in scope is insufficient if another alias already unlocked it.
+	for _, wait := range []string{"cv.wait(g)", "woken := cv.wait_ns(g, 0u64)"} {
+		write("app.kern", `module app
+func main() {
+    a := Shared[Mutex[u64]].new(Mutex[u64].new(1u64))
+    b := a.clone()
+    cv := Condvar.new()
+    with g := a.get().lock() {
+        b.get().unlock()
+        `+wait+`
+    }
+}
+`)
+		for _, level := range []string{"debug", "release"} {
+			out, errs := interpretSource(t, bin, dir, 134, "--opt="+level)
+			if len(out) != 0 || parseTrap(t, string(errs)).Trap.Kind != "explicit" {
+				t.Fatalf("%s %s after unlock: %q %q", level, wait, out, errs)
+			}
+		}
+	}
+	// Both calls allocate their mutex at the same guest address. A condition
+	// variable binds to the object, not the storage recycled after its drop.
+	write("app.kern", `module app
+func once(cv: view[Condvar]) {
+    m := Mutex[u64].new(0u64)
+    with g := m.lock() {
+        if !cv.wait_ns(g, 0u64) { print_str("timeout") }
+    }
+}
+func main() {
+    cv := Condvar.new()
+    once(cv)
+    once(cv)
+}
+`)
+	for _, level := range []string{"debug", "release"} {
+		out, errs := interpretSource(t, bin, dir, 134, "--opt="+level)
+		if string(out) != "timeout" || parseTrap(t, string(errs)).Trap.Kind != "explicit" {
+			t.Fatalf("%s recycled mutex: %q %q", level, out, errs)
+		}
+	}
+	write("app.kern", `module app
+struct Ticket nocopy { id: u64 }
+impl Ticket {
+    destructor(edit self) { print_u64(self.id) }
+}
+func main() {
+    with owner := Shared[Mutex[Ticket]].new(Mutex[Ticket].new(Ticket { id: 3u64 })) {
+        with other := owner.clone() {
+            with g := other.get().lock() { g.id = g.id + 1u64 }
+        }
+        print_str("last")
+    }
+    print_str("done")
+}
+`)
+	for _, level := range []string{"debug", "release"} {
+		out, errs := interpretSource(t, bin, dir, 0, "--opt="+level)
+		if string(out) != "last4done" || len(errs) != 0 {
+			t.Fatalf("%s nested handle destruction: %q %q", level, out, errs)
 		}
 	}
 }

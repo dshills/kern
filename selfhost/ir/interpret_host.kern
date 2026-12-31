@@ -23,7 +23,7 @@ func new_host() -> VmHost {
 
 func vm_host_supported(id: usize) -> bool {
     return (id >= IoOpen && id <= IoErrKind) || id == IoErrCode ||
-        (id >= FailNextAlloc && id <= ProcFaultTake) || (id >= SetStack && id <= FailRandom) || id == RandFill ||
+        (id >= FailNextAlloc && id <= ProcFaultTake) || (id >= SetStack && id <= FailRandom) || id == RandFill || id == SeedSharedCount ||
         (id >= NetTcpListen && id <= NetResolve)
 }
 

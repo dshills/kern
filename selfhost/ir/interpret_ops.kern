@@ -74,6 +74,8 @@ impl Machine {
         op := s.op
         dst := self.operand(f, f.pc)
         size := representation(layouts, s.ty).Size
+        if op >= AtomicNew && op <= WakeAll { return self.atomic_step(fn, layouts, f, s, dst) }
+        if op == NewScope || (op >= HandleNew && op <= NotifyAll) { return self.handle_step(fn, layouts, f, s, dst) }
         if op >= PtrNull && op <= SysFree { return self.raw_step(fn, layouts, f, s, dst) }
         if (op >= VecNew && op <= VecResize) || op == VecRemovePrefix || op == VecPop {
             return self.vector_step(fn, layouts, f, s, dst)

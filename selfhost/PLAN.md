@@ -1425,6 +1425,11 @@ KERN_ROOT="$PWD" dist/bootstrap/kern-self run --engine=interp --test-hooks tests
 a function or appending within reserved capacity leaves the hook armed.
 Debug programs can also simulate a failed random request or pipe operation.
 
+Single-threaded programs can use atomics, shared values, mutexes,
+condition variables and the synchronization library. Timed waits can
+expire. An untimed wait that needs another thread to wake it will block.
+Use native execution for programs that spawn workers.
+
 Hosted programs can read and write files, use standard streams, query
 the environment and clocks, launch child processes, and use sockets and
 pollers. These operations have real effects on the host. The interpreter

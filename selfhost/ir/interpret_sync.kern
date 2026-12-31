@@ -1,0 +1,150 @@
+// A guest atomic operation executes in a single interpreter step. The
+// resulting total order is valid for every memory order allowed by the IR.
+module ir
+import "std/time"
+
+const VmHandleHeader: usize = 16usize
+
+impl Machine {
+    func atomic_step(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step, dst: usize) -> usize {
+        op := s.op
+        if op == Fence || op == WakeOne || op == WakeAll { return NormalReturn }
+        cell := self.operand(f, s.x)
+        width := representation(layouts, fn.step_type(s.x)).Size
+        old := vm_read(self.memory.as_view(), cell, width)
+        if op == AtomicNew || op == AtomicLoad {
+            vm_write(self.memory.as_edit(), dst, width, old)
+            return NormalReturn
+        }
+        arg := vm_read(self.memory.as_view(), self.operand(f, s.y), width)
+        if op == Park || op == ParkNs {
+            if old == arg { self.wait_timeout(f, s) }
+            if op == ParkNs { vm_write(self.memory.as_edit(), dst, 1usize, vm_bool(old != arg).bits) }
+            return NormalReturn
+        }
+        if op == AtomicCas || op == AtomicWeak {
+            // Weak CAS may succeed without a spurious failure.
+            tag := 1usize
+            if old == arg {
+                tag = 0usize
+                src := self.operand(f, s.z)
+                vm_copy(self.memory.as_edit(), cell, src, width)
+            }
+            payload := dst + self.offset(layouts, s.ty, tag)
+            vm_write(self.memory.as_edit(), dst, 1usize, u64(tag))
+            vm_write(self.memory.as_edit(), payload, width, old)
+            return NormalReturn
+        }
+        next := arg
+        if op == AtomicAdd { next = wrapping_add(old, arg) }
+        if op == AtomicSub { next = wrapping_sub(old, arg) }
+        if op == AtomicAnd { next = old & arg }
+        if op == AtomicOr { next = old | arg }
+        if op == AtomicXor { next = old ^ arg }
+        vm_write(self.memory.as_edit(), cell, width, next)
+        if op != AtomicStore { vm_write(self.memory.as_edit(), dst, width, old) }
+        return NormalReturn
+    }
+
+    // With no guest workers an unmatched wait has no possible notifier.
+    func wait_timeout(view self, f: VmFrame, s: Step) {
+        if s.op == ParkNs || s.op == CondWaitNs {
+            time.time_sleep_ns(u64(self.word(f, s.z)))
+            return
+        }
+        while true { time.time_sleep_ns(1000000000u64) }
+    }
+
+    // The first word is a reference count, lock owner or bound mutex ID.
+    // A mutex gets a fresh ID even if its allocation reuses an old address.
+    func make_sync(edit self, layouts: view[Vec[Layout]], f: VmFrame, s: Step, dst: usize) -> usize {
+        ty := s.ty
+        if s.op == HandleTry { ty = handle_type(layouts, s) }
+        kind := layouts.get(ty - Aggregate).Kind
+        elem := Void
+        size := 0usize
+        if kind == SharedHandle || kind == MutexHandle {
+            elem = layouts.get(ty - Aggregate).Fields.as_view()[0usize]
+            size = representation(layouts, elem).Size
+        }
+        block := self.runtime_alloc(VmHandleHeader + size, 16usize)
+        target := dst
+        if s.op == HandleTry {
+            vm_zero(self.memory.as_edit(), dst, representation(layouts, s.ty).Size)
+            if block == 0usize {
+                vm_write(self.memory.as_edit(), dst, 1usize, 1u64)
+                if Owns(layouts, elem) { self.schedule(VmDestroy, self.operand(f, s.x), elem, 0usize, 0usize) }
+                return NormalReturn
+            }
+            target = dst + self.offset(layouts, s.ty, 0usize)
+        } else if block == 0usize { return 9usize }
+        self.put_pointer(target, block)
+        if kind == SharedHandle { self.put_pointer(block, 1usize) }
+        if kind == MutexHandle {
+            self.put_pointer(block + 8usize, self.next_mutex)
+            self.next_mutex = self.next_mutex + 1usize
+        }
+        if elem != Void {
+            src := self.operand(f, s.x)
+            vm_copy(self.memory.as_edit(), block + VmHandleHeader, src, size)
+        }
+        return NormalReturn
+    }
+
+    func drop_handle(edit self, layouts: view[Vec[Layout]], ty: usize, addr: usize) {
+        kind := layouts.get(ty - Aggregate).Kind
+        block := self.pointer(addr)
+        if kind == Guard { self.put_pointer(block, 0usize); return }
+        if kind == SharedHandle && self.pointer(block) > 1usize {
+            self.put_pointer(block, self.pointer(block) - 1usize)
+            return
+        }
+        size := VmHandleHeader
+        elem := Void
+        if kind == MutexHandle || kind == SharedHandle {
+            elem = layouts.get(ty - Aggregate).Fields.as_view()[0usize]
+            size = size + representation(layouts, elem).Size
+        }
+        self.schedule(VmRelease, block, Void, size, 0usize)
+        if Owns(layouts, elem) { self.schedule(VmDestroy, block + VmHandleHeader, elem, 0usize, 0usize) }
+    }
+
+    func handle_step(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step, dst: usize) -> usize {
+        op := s.op
+        if op == HandleNew || op == HandleTry || op == NewScope { return self.make_sync(layouts, f, s, dst) }
+        block := self.word(f, s.x)
+        if op == SharedPtr || op == GuardPtr || op == MutexData {
+            self.point(f.regs + f.pc, block + VmHandleHeader)
+        } else if op == SharedClone {
+            count := self.pointer(block)
+            if count == 18446744073709551615usize { return 1usize }
+            self.put_pointer(block, count + 1usize)
+            self.put_pointer(dst, block)
+        } else if op == MutexLock || op == MutexTry {
+            free := self.pointer(block) == 0usize
+            if op == MutexTry {
+                vm_write(self.memory.as_edit(), dst, 1usize, vm_bool(free).bits)
+            } else {
+                if !free { return 11usize }
+                self.put_pointer(dst, block)
+            }
+            if free { self.put_pointer(block, 1usize) }
+        } else if op == MutexUnlock {
+            self.put_pointer(block, 0usize)
+        } else if op == CondWait || op == CondWaitNs {
+            mutex := self.word(f, fn.code.as_view()[s.y].x)
+            // A second Shared owner can release the lock while the
+            // original guard is still in scope. Check before parking.
+            if self.pointer(mutex) != 1usize { return 11usize }
+            id := self.pointer(mutex + 8usize)
+            bound := self.pointer(block)
+            if bound != 0usize && bound != id { return 11usize }
+            self.put_pointer(block, id)
+            self.put_pointer(mutex, 0usize)
+            self.wait_timeout(f, s)
+            self.put_pointer(mutex, 1usize)
+            if op == CondWaitNs { vm_write(self.memory.as_edit(), dst, 1usize, 0u64) }
+        }
+        return NormalReturn
+    }
+}

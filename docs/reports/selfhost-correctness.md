@@ -13,16 +13,17 @@ accepted it. Agreement alone would have missed the bug.
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)
-matched the Go reference for 234 of 298 single-file hosted fixtures in
-`tests/run` and `tests/trap` in debug. It rejected 64 as unsupported.
+matched the Go reference for 252 of 298 single-file hosted fixtures in
+`tests/run` and `tests/trap` in debug. It rejected 46 as unsupported.
 The release comparison excluded the 29 fixtures that require debug test
-hooks. Of the remaining 269, 216 matched and 53 were unsupported.
-Threads and synchronization were the first unsupported operations
-in 35 of the 64 remaining debug fixtures.
+hooks. Of the remaining 269, 229 matched and 40 were unsupported.
+Of the 46 unsupported debug cases, 17 stopped at worker operations, 18
+at runtime calls, seven at floating point, three at other type operations
+and one at inline assembly.
 These counts apply to interpreted execution only.
 
 The [regression tests](../../tests/selfhost_interpreter_test.go) pin the
-144 run and 90 trap fixtures, three freestanding examples and 48 generated
+151 run and 101 trap fixtures, three freestanding examples and 48 generated
 arithmetic programs. They use the suite's build modes for each fixture.
 The identity trap, for example, is a debug check. The tests compare exit
 status and both output streams, including trap locations. The compiler
@@ -30,6 +31,15 @@ runs with an empty `PATH` except for process fixtures that need a private
 directory of command links. A separate case checks that reachable inline
 assembly prevents even the first print while an unused function containing
 that assembly leaves execution unaffected.
+
+The [synchronization tests](../../tests/run/sync_basics.kern) cover one
+guest thread. They exercise timed waits, lock guards, channels, and
+release on early return. [Atomic tests](../../tests/run/atomic_widths.kern)
+check wrapping integer updates and compare-exchange results. A guard
+can remain in scope after another shared owner unlocks the mutex. Both
+wait operations must trap before parking in that case. Additional cases
+check that the interpreter rejects a new mutex after the old one is
+dropped and that the last shared owner destroys a nested value exactly once. Spawn, join and interleaving are still outside this coverage.
 
 The stream tests check binary stdin and stdout, separate stderr, and
 descriptor ownership. They cross-read gzip streams between interpreted
