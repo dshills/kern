@@ -9,13 +9,13 @@ struct Partition nocopy {
     copies: Vec[usize] // Per-function bit mask of units that import the body.
     // Each bit identifies a unit that references the corresponding symbol.
     targets: Vec[usize]; files: Vec[usize]; tables: Vec[usize]; hosts: Vec[usize]
-    indirect: Vec[usize]; adapters: Vec[usize]
+    indirect: Vec[usize]; constructors: Vec[usize]; adapters: Vec[usize]
 }
 
 func partition(count: usize) -> Partition {
     return Partition { index: 0usize, count: count, owners: Vec[usize].new(), copies: Vec[usize].new(),
         targets: Vec[usize].new(), files: Vec[usize].new(), tables: Vec[usize].new(), hosts: Vec[usize].new(),
-        indirect: Vec[usize].new(), adapters: Vec[usize].new() }
+        indirect: Vec[usize].new(), constructors: Vec[usize].new(), adapters: Vec[usize].new() }
 }
 
 impl Partition {
@@ -38,7 +38,7 @@ impl Partition {
         return self.copies.len() != 0usize && (self.copies.as_view()[id] & (1usize << u32(self.index))) != 0usize
     }
 
-    func collect_references(edit self, fn: view[Function], mask: usize, sites: edit[CallSites]) {
+    func collect_references(edit self, fn: view[Function], layouts: view[Vec[Layout]], mask: usize, sites: edit[CallSites]) {
         if self.count > 1usize {
             with bits := self.files.at(fn.File) { bits = bits | mask }
         }
@@ -52,6 +52,15 @@ impl Partition {
                 continue
             }
             if self.count == 1usize { continue }
+            // Constructor calls return the step type. Fallible box initialization
+            // also constructs the nested error before wrapping it in Result.
+            if s.ty >= Aggregate && s.ty - Aggregate < layouts.len() {
+                with bits := self.constructors.at(s.ty - Aggregate) { bits = bits | mask }
+                if s.op == BoxBuild && s.z == BoxTryInit {
+                    err := layouts.get(s.ty - Aggregate).Fields.as_view()[1usize]
+                    with bits := self.constructors.at(err - Aggregate) { bits = bits | mask }
+                }
+            }
             if s.origin != 0usize {
                 with bits := self.files.at(s.origin - 1usize) { bits = bits | mask }
             }
@@ -83,6 +92,7 @@ impl Program {
             part.tables.resize(self.Tables.len(), 0usize)
             part.hosts.resize(Hosts, 0usize)
             part.indirect.resize(self.Layouts.len(), 0usize)
+            part.constructors.resize(self.Layouts.len(), 0usize)
             // Drop glue is emitted in every unit.
             for layout in self.Layouts.as_view() {
                 if layout.Destructor != 0usize {
@@ -95,7 +105,7 @@ impl Program {
                 if part.count > 1usize && fn.Omitted { continue }
                 mask := 1usize << u32(part.owner(id, self.Entry, fn.CName.len() != 0usize))
                 if part.copies.len() != 0usize { mask = mask | part.copies.as_view()[id] }
-                part.collect_references(fn, mask, sites)
+                part.collect_references(fn, self.Layouts, mask, sites)
             }
         }
         // A dispatcher compares the adapter address and calls the library

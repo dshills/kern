@@ -105,7 +105,7 @@ func scramble(x: u64, salt: u64) -> u64 {
 		}
 		src.WriteString(" return x\n}\n")
 	}
-	src.WriteString("func main() {\n args := io.args()\n x := u64(args.len()) + 2u64\n")
+	src.WriteString("func main() {\n args := io.args()\n x := 0u64\n match checked_add(u64(args.len()), 2u64) {\n Some(v) => x = v\n None => trap()\n }\n")
 	for i := 0; i < functions; i++ {
 		fmt.Fprintf(&src, " x = body%d(x)\n", i)
 	}
@@ -157,10 +157,22 @@ func scramble(x: u64, salt: u64) -> u64 {
 	retained := regexp.MustCompile(`call i64 @f\.\d+\(i64 %v\d+, i64 %v\d+\) noinline`)
 	kept := 0
 	declared := 0
+	// Only the entry unit should need the checked addition's Option constructor.
+	constructor := regexp.MustCompile(`call %t[0-9]+ (@make\.[0-9]+\.0)\(`)
+	var option string
 	for i := 0; i < 2; i++ {
 		data, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("program.ll%d.o.ll", i)))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if i == 0 {
+			match := constructor.FindSubmatch(data)
+			if match == nil {
+				t.Fatal("entry unit did not construct an option")
+			}
+			option = string(match[1]) + "("
+		} else if strings.Contains(string(data), option) {
+			t.Fatalf("unit %d duplicates entry-only constructor %s", i, option)
 		}
 		kept += len(retained.FindAll(data, -1))
 		used := make(map[string]bool)

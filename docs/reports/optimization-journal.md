@@ -56,3 +56,22 @@ Remaining work includes cutting the cost of emitting and parsing unused
 IR, reducing the number of units affected by source shifts, and measuring
 first launch separately from code generation. The krg target is 25 ms
 end to end with correct test selection and source locations.
+
+### Skip unrelated tagged constructors in partitioned IR
+
+Extend the declaration pass to mark aggregate step result types for both
+local and imported functions. Fallible box initialization also constructs
+the nested error. Keep single-unit and WebAssembly emission unchanged.
+
+Linux default Clang path, no persistent helpers, identical sources and
+toolchains. Four alternating pairs of krg-edit-test runs with three measured
+edits each and one warmup per run. All samples verified the expected tests
+and four cache hits. Median failure fell from 76.58 to 69.89 ms and repair
+from 76.59 to 68.72 ms. A separate six-round smoke run with globaldce
+measured 50.77 ms repair, giving no evidence of an additional worker win.
+
+The new parallel-codegen assertion failed on the original compiler and
+passed on Linux and the M4 Pro with the change. Linux dev tests passed.
+Trimmed bootstrap emitted identical LLVM across all three compilers,
+identical stage 2 and 3 binaries, and passed 158 tests with zero live
+allocations. Drop and vector helpers still duplicate across units.

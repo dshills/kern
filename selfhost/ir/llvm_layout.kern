@@ -156,7 +156,7 @@ impl Layout {
 }
 
 impl Program {
-    func emit_layouts(view self, o: edit[str.String], unaligned: bool, options: HostedCode) {
+    func emit_layouts(view self, o: edit[str.String], unaligned: bool, options: HostedCode, part: view[Partition]) {
         if options.Narrow {
             o.push_str("declare void @llvm.memmove.p0.p0.i32(ptr, ptr, i32, i1)\n")
             o.push_str("declare void @llvm.memcpy.p0.p0.i32(ptr, ptr, i32, i1)\n")
@@ -177,7 +177,9 @@ impl Program {
         if heap || vectors { allocator(o) }
         if vectors { vector_helpers(o, unaligned) }
         for i in 0usize..self.Layouts.len() {
-            if self.Layouts.get(i).Kind == Tagged { self.Layouts.get(i).variant_helpers(o, i + Aggregate, self.Layouts, options) }
+            if self.Layouts.get(i).Kind == Tagged && part.needs(part.constructors, i) {
+                self.Layouts.get(i).variant_helpers(o, i + Aggregate, self.Layouts, options)
+            }
             if self.Layouts.get(i).Kind == Vector {
                 elem := self.Layouts.get(i).Fields.as_view()[0usize]
                 clear_vector(o, i + Aggregate, elem, Owns(self.Layouts, elem), unaligned, options)

@@ -684,7 +684,7 @@ impl Program {
         for layout in self.Layouts.as_view() {
             if layout.Packed { unaligned = true; break }
         }
-        self.emit_layouts(o, unaligned, options)
+        self.emit_layouts(o, unaligned, options, part)
         self.emit_adapters(o, part, sites)
         if !options.Wasm { self.host_declarations(o, part, sites) }
         // LLVM requires a complete type at the caller's alloca.
