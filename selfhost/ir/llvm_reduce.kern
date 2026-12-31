@@ -1,0 +1,799 @@
+// Vector fast-path lowering for pure counted byte-slice word-accumulation
+// loops (both wrapping scalar sums and lane-wise integer SimdAdd loops).
+// Emits contiguous 16-byte/32-byte LLVM vector loads before the original
+// loop, which remains intact to handle the short tail and any edge traps.
+module ir
+import "std/str"
+
+const ReduceScalar: usize = 1usize
+const ReduceSimd: usize = 2usize
+
+struct ReduceLoop {
+    kind: usize       // 0 = none, 1 = scalar Wrapping(Add), 2 = SimdAdd
+    entry_pos: usize  // index of Jump(head_lbl) immediately before the loop
+    head_lbl: usize
+    i_slot: usize     // unaliased usize cursor slot
+    acc_slot: usize   // unaliased accumulator slot (u32/u64 or [L]u32/[L]u64)
+    seq_is_slot: bool // true if seq comes from Load(seq_ref), else SSA step seq_ref
+    seq_ref: usize
+    seq_ty: usize     // Slice of Byte layout type
+    n_is_slot: bool   // true if n comes from Load(n_ref), else SSA step n_ref
+    n_ref: usize
+    elem_ty: usize    // Byte, U16, or U32
+    lane_ty: usize    // U32 or U64
+    lanes: usize      // 1 for scalar; 2/4/8/16 for SimdAdd
+    stride: usize     // bytes consumed per original loop iteration
+    swap: bool        // true for LoadBE with width(elem_ty) > 8
+}
+
+struct ByteLoad {
+    ok: bool
+    seq_is_slot: bool
+    seq_ref: usize
+    seq_ty: usize
+    elem_ty: usize
+    swap: bool
+}
+
+impl Function {
+    // True when head_lbl has exactly two incoming control edges: entry_pos
+    // and latch_pos, and body_lbl has only the Branch at br_pos.
+    func isolated_while(view self, head_lbl: usize, body_lbl: usize, entry_pos: usize, br_pos: usize, latch_pos: usize) -> bool {
+        with code := self.code.as_view() {
+            for i in 0usize..len(code) {
+                s := code[i]
+                if s.op == Jump {
+                    if s.x == head_lbl && i != entry_pos && i != latch_pos { return false }
+                    if s.x == body_lbl { return false }
+                } else if s.op == Branch {
+                    if s.y == head_lbl || s.z == head_lbl { return false }
+                    if i != br_pos && (s.y == body_lbl || s.z == body_lbl) { return false }
+                }
+            }
+        }
+        return true
+    }
+
+    // Match an index expression equal to Load(i_slot) + expect_off.
+    func cursor_offset(view self, step_id: usize, i_slot: usize, body_start: usize, expect_off: usize) -> bool {
+        if step_id <= body_start { return false }
+        s := self.code.as_view()[step_id]
+        if expect_off == 0usize {
+            return s.op == Load && s.x == i_slot
+        }
+        if s.op != Add || s.x <= body_start || s.y <= body_start { return false }
+        lx := self.code.as_view()[s.x]
+        ly := self.code.as_view()[s.y]
+        if lx.op == Load && lx.x == i_slot && ly.op == Literal && !ly.negative && ly.magnitude == u64(expect_off) { return true }
+        if ly.op == Load && ly.x == i_slot && lx.op == Literal && !lx.negative && lx.magnitude == u64(expect_off) { return true }
+        return false
+    }
+
+    func match_byte_load(view self, load_id: usize, body_start: usize, head_pos: usize, i_slot: usize, expect_off: usize,
+                         exposed: view[]bool, layouts: view[Vec[Layout]]) -> ByteLoad {
+        none := zero[ByteLoad]()
+        if load_id <= body_start { return none }
+        s := self.code.as_view()[load_id]
+        if s.op != LoadBE && s.op != LoadLE { return none }
+        ety := s.ty
+        if ety != Byte && ety != U16 && ety != U32 { return none }
+        is_swap := s.op == LoadBE && width(ety) > 8usize
+        if !self.cursor_offset(s.y, i_slot, body_start, expect_off) { return none }
+
+        base := self.code.as_view()[s.x]
+        bty := base.ty
+        if bty < Aggregate || bty - Aggregate >= layouts.len() { return none }
+        ok_slice := false
+        with l := layouts.get(bty - Aggregate) {
+            ok_slice = l.Kind == Sequence && l.Fields.len() == 1usize && l.Fields.as_view()[0usize] == Byte
+        }
+        if !ok_slice { return none }
+        is_slot := false
+        sref := 0usize
+        if base.op == Load && s.x > body_start {
+            if exposed[base.x] { return none }
+            is_slot = true
+            sref = base.x
+        } else if s.x < head_pos {
+            is_slot = false
+            sref = s.x
+        } else { return none }
+
+        return ByteLoad { ok: true, seq_is_slot: is_slot, seq_ref: sref, seq_ty: bty, elem_ty: ety, swap: is_swap }
+    }
+
+    func reduce_loops(view self, layouts: view[Vec[Layout]], options: HostedCode) -> Vec[ReduceLoop] {
+        found := Vec[ReduceLoop].new()
+        if !options.Optimized || options.Wasm || options.DebugInfo || options.Profile || options.Freestanding ||
+            self.edge_base != 0usize || self.labels.len() < 4usize { return found }
+        // Most functions never read a byte word. Avoid full def-use
+        // validation and slot analysis when there is no candidate.
+        candidate := false
+        for step in self.code.as_view() {
+            if step.op == LoadLE || step.op == LoadBE { candidate = true; break }
+        }
+        if !candidate || !self.ordered() { return found }
+        exposed := self.exposed_slots(layouts)
+        word := Word(false)
+        n_code := self.code.len()
+
+        for entry_pos in 1usize..n_code {
+            jmp := self.code.as_view()[entry_pos]
+            if jmp.op != Jump { continue }
+            head_lbl := jmp.x
+            if head_lbl == 0usize || head_lbl >= self.labels.len() { continue }
+            head_pos := self.labels.as_view()[head_lbl]
+            if head_pos != entry_pos + 1usize { continue }
+
+            // Scan straight-line header up to Branch: only pure bounds check
+            // steps (Load, Literal, Add, Lt/Le, Branch) and a single Add.
+            br_pos := 0usize
+            hdr_adds := 0usize
+            hdr_ok := true
+            p := head_pos + 1usize
+            while p < n_code && p <= head_pos + 16usize {
+                st := self.code.as_view()[p]
+                if st.op == Branch { br_pos = p; break }
+                if st.op == Add {
+                    hdr_adds = hdr_adds + 1usize
+                } else if st.op != Load && st.op != Literal && st.op != Lt && st.op != Le {
+                    hdr_ok = false; break
+                }
+                p = p + 1usize
+            }
+            if !hdr_ok || br_pos == 0usize || hdr_adds != 1usize { continue }
+            br := self.code.as_view()[br_pos]
+            body_lbl := br.y
+            exit_lbl := br.z
+            if body_lbl == head_lbl || exit_lbl == head_lbl || body_lbl == exit_lbl { continue }
+            if br.x <= head_pos { continue }
+            cmp := self.code.as_view()[br.x]
+            if cmp.op != Lt && cmp.op != Le { continue }
+            if cmp.x <= head_pos { continue }
+            add_step := self.code.as_view()[cmp.x]
+            if add_step.op != Add || add_step.ty != word || add_step.x <= head_pos || add_step.y <= head_pos { continue }
+            i_load := self.code.as_view()[add_step.x]
+            c_lit := self.code.as_view()[add_step.y]
+            if i_load.op != Load || i_load.ty != word || exposed.as_view()[i_load.x] { continue }
+            if c_lit.op != Literal || c_lit.negative || c_lit.magnitude > 64u64 { continue }
+            i_slot := i_load.x
+            stride := usize(c_lit.magnitude)
+            if cmp.op == Lt { stride = stride + 1usize }
+            if stride == 0usize || stride > 16usize { continue }
+
+            // Check upper bound n_val: either Load(n_slot) or SSA step defined before head_pos.
+            n_is_slot := false
+            n_ref := 0usize
+            if cmp.y < head_pos {
+                if self.code.as_view()[cmp.y].ty != word { continue }
+                n_is_slot = false
+                n_ref = cmp.y
+            } else {
+                ns := self.code.as_view()[cmp.y]
+                if ns.op != Load || ns.ty != word || exposed.as_view()[ns.x] || ns.x == i_slot { continue }
+                n_is_slot = true
+                n_ref = ns.x
+            }
+
+            // Scan straight-line body up to Jump(head_lbl) and count every
+            // potentially-trapping Add and LoadBE/LoadLE so no hidden trap
+            // can exist outside the matched reduction expression.
+            body_pos := self.labels.as_view()[body_lbl]
+            latch_pos := 0usize
+            acc_store := 0usize
+            i_store := 0usize
+            body_adds := 0usize
+            body_loads := 0usize
+            body_ok := true
+            q := body_pos + 1usize
+            while q < n_code && q <= body_pos + 64usize {
+                st := self.code.as_view()[q]
+                if st.op == Jump {
+                    if st.x == head_lbl { latch_pos = q } else { body_ok = false }
+                    break
+                }
+                if st.op >= Jump || st.op == Label || invocation(st.op) || st.op == Trap {
+                    body_ok = false; break
+                }
+                // Every matched index must see the loop-entry cursor.
+                // A later load sees the next iteration's offset and can trap.
+                if i_store != 0usize && st.op == Load && st.x == i_slot { body_ok = false; break }
+                if st.op == Add { body_adds = body_adds + 1usize }
+                if st.op == LoadBE || st.op == LoadLE { body_loads = body_loads + 1usize }
+                if st.op == Store {
+                    if st.x == i_slot {
+                        if i_store != 0usize { body_ok = false; break }
+                        i_store = q
+                    } else {
+                        if acc_store != 0usize { body_ok = false; break }
+                        acc_store = q
+                    }
+                } else if st.op != Load && st.op != Literal && st.op != Add && st.op != LoadBE && st.op != LoadLE &&
+                    st.op != Widen && st.op != Wrapping && st.op != Construct && st.op != SimdAdd {
+                    body_ok = false; break
+                }
+                q = q + 1usize
+            }
+            if !body_ok || latch_pos == 0usize || acc_store == 0usize || i_store == 0usize { continue }
+            if !self.isolated_while(head_lbl, body_lbl, entry_pos, br_pos, latch_pos) { continue }
+
+            // Verify cursor update: i = i + stride.
+            if !self.cursor_offset(self.code.as_view()[i_store].y, i_slot, body_pos, stride) { continue }
+            acc_slot := self.code.as_view()[acc_store].x
+            if exposed.as_view()[acc_slot] || acc_slot == i_slot || (n_is_slot && acc_slot == n_ref) { continue }
+
+            acc_val_id := self.code.as_view()[acc_store].y
+            if acc_val_id <= body_pos { continue }
+            acc_val := self.code.as_view()[acc_val_id]
+
+            // Case 1: scalar Wrapping(Add, U32/U64, Load(acc_slot), Widen(LoadBE/LoadLE)).
+            if acc_val.op == Wrapping && acc_val.z == Add && (acc_val.ty == U32 || acc_val.ty == U64) {
+                if body_adds != 1usize || body_loads != 1usize { continue }
+                widen_id := 0usize
+                if acc_val.x > body_pos && self.code.as_view()[acc_val.x].op == Load && self.code.as_view()[acc_val.x].x == acc_slot {
+                    widen_id = acc_val.y
+                } else if acc_val.y > body_pos && self.code.as_view()[acc_val.y].op == Load && self.code.as_view()[acc_val.y].x == acc_slot {
+                    widen_id = acc_val.x
+                } else { continue }
+                if widen_id <= body_pos || self.code.as_view()[widen_id].op != Widen { continue }
+                load_id := self.code.as_view()[widen_id].x
+                bl := self.match_byte_load(load_id, body_pos, head_pos, i_slot, 0usize, exposed.as_view(), layouts)
+                if !bl.ok { continue }
+                if bl.seq_is_slot && (bl.seq_ref == i_slot || bl.seq_ref == acc_slot) { continue }
+                if width(bl.elem_ty) >= width(acc_val.ty) || width(bl.elem_ty) / 8usize != stride { continue }
+                found.push(ReduceLoop {
+                    kind: ReduceScalar, entry_pos: entry_pos, head_lbl: head_lbl,
+                    i_slot: i_slot, acc_slot: acc_slot,
+                    seq_is_slot: bl.seq_is_slot, seq_ref: bl.seq_ref, seq_ty: bl.seq_ty,
+                    n_is_slot: n_is_slot, n_ref: n_ref,
+                    elem_ty: bl.elem_ty, lane_ty: acc_val.ty, lanes: 1usize, stride: stride, swap: bl.swap
+                })
+                continue
+            }
+
+            // Case 2: SimdAdd([L]lane_ty, Load(acc_slot), Construct([Widen(LoadBE/LoadLE(p, i+j*w)), ...])).
+            if acc_val.op == SimdAdd {
+                ctor_id := 0usize
+                if acc_val.x > body_pos && self.code.as_view()[acc_val.x].op == Load && self.code.as_view()[acc_val.x].x == acc_slot {
+                    ctor_id = acc_val.y
+                } else if acc_val.y > body_pos && self.code.as_view()[acc_val.y].op == Load && self.code.as_view()[acc_val.y].x == acc_slot {
+                    ctor_id = acc_val.x
+                } else { continue }
+                if ctor_id <= body_pos || self.code.as_view()[ctor_id].op != Construct { continue }
+                aty := acc_val.ty
+                if aty < Aggregate { continue }
+                n_lanes := 0usize
+                lane_ty := 0usize
+                with l := layouts.get(aty - Aggregate) {
+                    if l.Kind == Fixed && !l.Owned && l.Fields.len() == 1usize {
+                        n_lanes = l.Count
+                        lane_ty = l.Fields.as_view()[0usize]
+                    }
+                }
+                if (n_lanes != 2usize && n_lanes != 4usize && n_lanes != 8usize) || (lane_ty != U32 && lane_ty != U64) { continue }
+                if body_adds != n_lanes || body_loads != n_lanes { continue }
+                ctor := self.code.as_view()[ctor_id]
+                if ctor.y != n_lanes { continue }
+                ok_lanes := true
+                first_bl := zero[ByteLoad]()
+                for j in 0usize..n_lanes {
+                    wid := self.Args.as_view()[ctor.x + j]
+                    if wid <= body_pos || self.code.as_view()[wid].op != Widen { ok_lanes = false; break }
+                    lid := self.code.as_view()[wid].x
+                    if j == 0usize {
+                        first_bl = self.match_byte_load(lid, body_pos, head_pos, i_slot, 0usize, exposed.as_view(), layouts)
+                        if !first_bl.ok { ok_lanes = false; break }
+                    } else {
+                        eb := width(first_bl.elem_ty) / 8usize
+                        bl := self.match_byte_load(lid, body_pos, head_pos, i_slot, j * eb, exposed.as_view(), layouts)
+                        if !bl.ok || bl.seq_is_slot != first_bl.seq_is_slot || bl.seq_ref != first_bl.seq_ref ||
+                            bl.seq_ty != first_bl.seq_ty || bl.elem_ty != first_bl.elem_ty || bl.swap != first_bl.swap {
+                            ok_lanes = false; break
+                        }
+                    }
+                }
+                if !ok_lanes { continue }
+                if first_bl.seq_is_slot && (first_bl.seq_ref == i_slot || first_bl.seq_ref == acc_slot) { continue }
+                eb := width(first_bl.elem_ty) / 8usize
+                if width(first_bl.elem_ty) >= width(lane_ty) || n_lanes * eb != stride { continue }
+                if stride != 4usize && stride != 8usize && stride != 16usize { continue }
+                found.push(ReduceLoop {
+                    kind: ReduceSimd, entry_pos: entry_pos, head_lbl: head_lbl,
+                    i_slot: i_slot, acc_slot: acc_slot,
+                    seq_is_slot: first_bl.seq_is_slot, seq_ref: first_bl.seq_ref, seq_ty: first_bl.seq_ty,
+                    n_is_slot: n_is_slot, n_ref: n_ref,
+                    elem_ty: first_bl.elem_ty, lane_ty: lane_ty, lanes: n_lanes, stride: stride, swap: first_bl.swap
+                })
+            }
+        }
+        return found
+    }
+}
+
+func emit_bswap_vec_decl(o: edit[str.String], seen_bswap: edit[[17]u64], count: usize, elem_ty: usize) {
+    bit := 1u64 << u32(elem_ty)
+    if (seen_bswap[count] & bit) != 0u64 { return }
+    seen_bswap[count] = seen_bswap[count] | bit
+    o.push_str("declare ")
+    lanes(o, count, elem_ty)
+    ref(o, " @llvm.bswap.v", count)
+    type_name(o, lane_type(elem_ty), false)
+    o.push(40u8)
+    lanes(o, count, elem_ty)
+    o.push_str(")\n")
+}
+
+func emit_reduce_vec_decl(o: edit[str.String], seen_red: edit[[17]u64], count: usize, lane: usize) {
+    lt := lane_type(lane)
+    bit := 1u64 << u32(lt)
+    if (seen_red[count] & bit) != 0u64 { return }
+    seen_red[count] = seen_red[count] | bit
+    o.push_str("declare ")
+    reduction_name(o, count, lt)
+    o.push(40u8)
+    lanes(o, count, lt)
+    o.push_str(")\n")
+}
+
+impl Program {
+    func reduce_declarations(view self, o: edit[str.String], seen_red: edit[[17]u64], options: HostedCode) {
+        if !options.Optimized || options.Wasm || options.DebugInfo || options.Profile || options.Freestanding { return }
+        seen_bswap := zero[[17]u64]()
+        for fn in self.Funcs.as_view() {
+            if fn.Omitted || fn.Imported { continue }
+            loops := fn.reduce_loops(self.Layouts, options)
+            for rl in loops.as_view() {
+                eb := width(rl.elem_ty) / 8usize
+                if rl.kind == ReduceScalar {
+                    k16 := 16usize / eb
+                    if rl.swap { emit_bswap_vec_decl(o, seen_bswap, k16, rl.elem_ty) }
+                    emit_reduce_vec_decl(o, seen_red, k16, rl.lane_ty)
+                    if eb <= 2usize {
+                        k8 := 8usize / eb
+                        if rl.swap { emit_bswap_vec_decl(o, seen_bswap, k8, rl.elem_ty) }
+                        emit_reduce_vec_decl(o, seen_red, k8, rl.lane_ty)
+                    }
+                } else {
+                    k2 := rl.lanes * 2usize
+                    if rl.swap { emit_bswap_vec_decl(o, seen_bswap, k2, rl.elem_ty) }
+                }
+            }
+        }
+    }
+}
+
+func emit_load_widen_vec(o: edit[str.String], pfx: view[]u8, id: usize, sub: view[]u8, ptr_name: view[]u8,
+                         count: usize, elem_ty: usize, dst_ty: usize, swap: bool) {
+    o.push_str("  %")
+    o.push_str(pfx)
+    num(o, id)
+    o.push_str(sub)
+    o.push_str(".ld = load ")
+    lanes(o, count, elem_ty)
+    o.push_str(", ptr ")
+    o.push_str(ptr_name)
+    o.push_str(", align 1\n")
+    if swap {
+        o.push_str("  %")
+        o.push_str(pfx)
+        num(o, id)
+        o.push_str(sub)
+        o.push_str(".sw = call ")
+        lanes(o, count, elem_ty)
+        ref(o, " @llvm.bswap.v", count)
+        type_name(o, lane_type(elem_ty), false)
+        o.push(40u8)
+        lanes(o, count, elem_ty)
+        o.push_str(" %")
+        o.push_str(pfx)
+        num(o, id)
+        o.push_str(sub)
+        o.push_str(".ld)\n")
+    }
+    o.push_str("  %")
+    o.push_str(pfx)
+    num(o, id)
+    o.push_str(sub)
+    o.push_str(" = zext ")
+    lanes(o, count, elem_ty)
+    o.push_str(" %")
+    o.push_str(pfx)
+    num(o, id)
+    o.push_str(sub)
+    if swap { o.push_str(".sw") } else { o.push_str(".ld") }
+    o.push_str(" to ")
+    lanes(o, count, dst_ty)
+    o.push(10u8)
+}
+
+func emit_reduce_fast_path(o: edit[str.String], rl: ReduceLoop) {
+    id := rl.entry_pos
+    eb := width(rl.elem_ty) / 8usize
+    // Load base pointer, slice length, loop limit n, and initial cursor i.
+    if rl.seq_is_slot {
+        ref(o, "  %rl.seq.", id)
+        ref(o, " = load %t", rl.seq_ty)
+        ref(o, ", ptr %s", rl.seq_ref)
+        o.push(10u8)
+        ref(o, "  %rl.data.", id)
+        ref(o, " = extractvalue %t", rl.seq_ty)
+        ref(o, " %rl.seq.", id)
+        o.push_str(", 0\n")
+        ref(o, "  %rl.slen.", id)
+        ref(o, " = extractvalue %t", rl.seq_ty)
+        ref(o, " %rl.seq.", id)
+        o.push_str(", 1\n")
+    } else {
+        ref(o, "  %rl.data.", id)
+        ref(o, " = extractvalue %t", rl.seq_ty)
+        ref(o, " %v", rl.seq_ref)
+        o.push_str(", 0\n")
+        ref(o, "  %rl.slen.", id)
+        ref(o, " = extractvalue %t", rl.seq_ty)
+        ref(o, " %v", rl.seq_ref)
+        o.push_str(", 1\n")
+    }
+    if rl.n_is_slot {
+        ref(o, "  %rl.n.", id)
+        ref(o, " = load i64, ptr %s", rl.n_ref)
+        o.push(10u8)
+    } else {
+        ref(o, "  %rl.n.", id)
+        ref(o, " = add i64 %v", rl.n_ref)
+        o.push_str(", 0\n")
+    }
+    ref(o, "  %rl.i0.", id)
+    ref(o, " = load i64, ptr %s", rl.i_slot)
+    ref(o, "\n  %rl.nok.", id)
+    ref(o, " = icmp ule i64 %rl.n.", id)
+    ref(o, ", %rl.slen.", id)
+    ref(o, "\n  %rl.iok.", id)
+    ref(o, " = icmp ule i64 %rl.i0.", id)
+    ref(o, ", %rl.n.", id)
+    ref(o, "\n  %rl.ok.", id)
+    ref(o, " = and i1 %rl.nok.", id)
+    ref(o, ", %rl.iok.", id)
+    ref(o, "\n  br i1 %rl.ok.", id)
+    ref(o, ", label %rl.pre.", id)
+    ref(o, ", label %b", rl.head_lbl)
+    ref(o, "\nrl.pre.", id)
+    o.push_str(":\n")
+
+    if rl.kind == ReduceScalar {
+        k16 := 16usize / eb
+        has8 := eb <= 2usize
+        k8 := 8usize / eb
+        ref(o, "  %rl.s0.", id)
+        o.push_str(" = load ")
+        type_name(o, rl.lane_ty, true)
+        ref(o, ", ptr %s", rl.acc_slot)
+        ref(o, "\n  %rl.rem0.", id)
+        ref(o, " = sub nuw i64 %rl.n.", id)
+        ref(o, ", %rl.i0.", id)
+        ref(o, "\n  %rl.do32.", id)
+        ref(o, " = icmp uge i64 %rl.rem0.", id)
+        o.push_str(", 32\n")
+        ref(o, "  br i1 %rl.do32.", id)
+        ref(o, ", label %rl.v32.", id)
+        if has8 { ref(o, ", label %rl.chk8.", id) } else { ref(o, ", label %rl.done.", id) }
+        ref(o, "\nrl.v32.", id)
+        o.push_str(":\n")
+        ref(o, "  %rl.i32.", id)
+        ref(o, " = phi i64 [ %rl.i0.", id)
+        ref(o, ", %rl.pre.", id)
+        ref(o, " ], [ %rl.i32n.", id)
+        ref(o, ", %rl.v32.", id)
+        o.push_str(" ]\n")
+        ref(o, "  %rl.a32.", id)
+        o.push_str(" = phi ")
+        lanes(o, k16, rl.lane_ty)
+        ref(o, " [ zeroinitializer, %rl.pre.", id)
+        ref(o, " ], [ %rl.a32n.", id)
+        ref(o, ", %rl.v32.", id)
+        o.push_str(" ]\n")
+        ref(o, "  %rl.p0.", id)
+        ref(o, " = getelementptr inbounds i8, ptr %rl.data.", id)
+        ref(o, ", i64 %rl.i32.", id)
+        ref(o, "\n  %rl.p1.", id)
+        ref(o, " = getelementptr inbounds i8, ptr %rl.p0.", id)
+        o.push_str(", i64 16\n")
+        p0 := str.String.new()
+        ref(p0, "%rl.p0.", id)
+        p1 := str.String.new()
+        ref(p1, "%rl.p1.", id)
+        emit_load_widen_vec(o, "rl.w0.", id, "", p0.as_view(), k16, rl.elem_ty, rl.lane_ty, rl.swap)
+        emit_load_widen_vec(o, "rl.w1.", id, "", p1.as_view(), k16, rl.elem_ty, rl.lane_ty, rl.swap)
+        ref(o, "  %rl.pair.", id)
+        o.push_str(" = add ")
+        lanes(o, k16, rl.lane_ty)
+        ref(o, " %rl.w0.", id)
+        ref(o, ", %rl.w1.", id)
+        ref(o, "\n  %rl.a32n.", id)
+        o.push_str(" = add ")
+        lanes(o, k16, rl.lane_ty)
+        ref(o, " %rl.a32.", id)
+        ref(o, ", %rl.pair.", id)
+        ref(o, "\n  %rl.i32n.", id)
+        ref(o, " = add nuw i64 %rl.i32.", id)
+        ref(o, ", 32\n  %rl.rem32.", id)
+        ref(o, " = sub nuw i64 %rl.n.", id)
+        ref(o, ", %rl.i32n.", id)
+        ref(o, "\n  %rl.m32.", id)
+        ref(o, " = icmp uge i64 %rl.rem32.", id)
+        o.push_str(", 32\n")
+        ref(o, "  br i1 %rl.m32.", id)
+        ref(o, ", label %rl.v32.", id)
+        ref(o, ", label %rl.r32.", id)
+        ref(o, "\nrl.r32.", id)
+        o.push_str(":\n")
+        ref(o, "  %rl.sum32.", id)
+        o.push_str(" = call ")
+        reduction_name(o, k16, lane_type(rl.lane_ty))
+        o.push(40u8)
+        lanes(o, k16, rl.lane_ty)
+        ref(o, " %rl.a32n.", id)
+        ref(o, ")\n  %rl.s32.", id)
+        o.push_str(" = add ")
+        type_name(o, rl.lane_ty, true)
+        ref(o, " %rl.s0.", id)
+        ref(o, ", %rl.sum32.", id)
+        o.push(10u8)
+        if has8 {
+            ref(o, "  br label %rl.chk8.", id)
+            ref(o, "\nrl.chk8.", id)
+            o.push_str(":\n")
+            ref(o, "  %rl.i80.", id)
+            ref(o, " = phi i64 [ %rl.i0.", id)
+            ref(o, ", %rl.pre.", id)
+            ref(o, " ], [ %rl.i32n.", id)
+            ref(o, ", %rl.r32.", id)
+            o.push_str(" ]\n")
+            ref(o, "  %rl.s80.", id)
+            o.push_str(" = phi ")
+            type_name(o, rl.lane_ty, true)
+            ref(o, " [ %rl.s0.", id)
+            ref(o, ", %rl.pre.", id)
+            ref(o, " ], [ %rl.s32.", id)
+            ref(o, ", %rl.r32.", id)
+            o.push_str(" ]\n")
+            ref(o, "  %rl.rem80.", id)
+            ref(o, " = sub nuw i64 %rl.n.", id)
+            ref(o, ", %rl.i80.", id)
+            ref(o, "\n  %rl.do8.", id)
+            ref(o, " = icmp uge i64 %rl.rem80.", id)
+            o.push_str(", 8\n")
+            ref(o, "  br i1 %rl.do8.", id)
+            ref(o, ", label %rl.v8.", id)
+            ref(o, ", label %rl.done.", id)
+            ref(o, "\nrl.v8.", id)
+            o.push_str(":\n")
+            ref(o, "  %rl.i8.", id)
+            ref(o, " = phi i64 [ %rl.i80.", id)
+            ref(o, ", %rl.chk8.", id)
+            ref(o, " ], [ %rl.i8n.", id)
+            ref(o, ", %rl.v8.", id)
+            o.push_str(" ]\n")
+            ref(o, "  %rl.a8.", id)
+            o.push_str(" = phi ")
+            lanes(o, k8, rl.lane_ty)
+            ref(o, " [ zeroinitializer, %rl.chk8.", id)
+            ref(o, " ], [ %rl.a8n.", id)
+            ref(o, ", %rl.v8.", id)
+            o.push_str(" ]\n")
+            ref(o, "  %rl.p8.", id)
+            ref(o, " = getelementptr inbounds i8, ptr %rl.data.", id)
+            ref(o, ", i64 %rl.i8.", id)
+            o.push(10u8)
+            p8 := str.String.new()
+            ref(p8, "%rl.p8.", id)
+            emit_load_widen_vec(o, "rl.w8.", id, "", p8.as_view(), k8, rl.elem_ty, rl.lane_ty, rl.swap)
+            ref(o, "  %rl.a8n.", id)
+            o.push_str(" = add ")
+            lanes(o, k8, rl.lane_ty)
+            ref(o, " %rl.a8.", id)
+            ref(o, ", %rl.w8.", id)
+            ref(o, "\n  %rl.i8n.", id)
+            ref(o, " = add nuw i64 %rl.i8.", id)
+            ref(o, ", 8\n  %rl.rem8.", id)
+            ref(o, " = sub nuw i64 %rl.n.", id)
+            ref(o, ", %rl.i8n.", id)
+            ref(o, "\n  %rl.m8.", id)
+            ref(o, " = icmp uge i64 %rl.rem8.", id)
+            o.push_str(", 8\n")
+            ref(o, "  br i1 %rl.m8.", id)
+            ref(o, ", label %rl.v8.", id)
+            ref(o, ", label %rl.r8.", id)
+            ref(o, "\nrl.r8.", id)
+            o.push_str(":\n")
+            ref(o, "  %rl.sum8.", id)
+            o.push_str(" = call ")
+            reduction_name(o, k8, lane_type(rl.lane_ty))
+            o.push(40u8)
+            lanes(o, k8, rl.lane_ty)
+            ref(o, " %rl.a8n.", id)
+            ref(o, ")\n  %rl.s8.", id)
+            o.push_str(" = add ")
+            type_name(o, rl.lane_ty, true)
+            ref(o, " %rl.s80.", id)
+            ref(o, ", %rl.sum8.", id)
+            ref(o, "\n  br label %rl.done.", id)
+            ref(o, "\nrl.done.", id)
+            o.push_str(":\n")
+            ref(o, "  %rl.if.", id)
+            ref(o, " = phi i64 [ %rl.i80.", id)
+            ref(o, ", %rl.chk8.", id)
+            ref(o, " ], [ %rl.i8n.", id)
+            ref(o, ", %rl.r8.", id)
+            o.push_str(" ]\n")
+            ref(o, "  %rl.sf.", id)
+            o.push_str(" = phi ")
+            type_name(o, rl.lane_ty, true)
+            ref(o, " [ %rl.s80.", id)
+            ref(o, ", %rl.chk8.", id)
+            ref(o, " ], [ %rl.s8.", id)
+            ref(o, ", %rl.r8.", id)
+            o.push_str(" ]\n")
+        } else {
+            ref(o, "  br label %rl.done.", id)
+            ref(o, "\nrl.done.", id)
+            o.push_str(":\n")
+            ref(o, "  %rl.if.", id)
+            ref(o, " = phi i64 [ %rl.i0.", id)
+            ref(o, ", %rl.pre.", id)
+            ref(o, " ], [ %rl.i32n.", id)
+            ref(o, ", %rl.r32.", id)
+            o.push_str(" ]\n")
+            ref(o, "  %rl.sf.", id)
+            o.push_str(" = phi ")
+            type_name(o, rl.lane_ty, true)
+            ref(o, " [ %rl.s0.", id)
+            ref(o, ", %rl.pre.", id)
+            ref(o, " ], [ %rl.s32.", id)
+            ref(o, ", %rl.r32.", id)
+            o.push_str(" ]\n")
+        }
+        ref(o, "  store i64 %rl.if.", id)
+        ref(o, ", ptr %s", rl.i_slot)
+        o.push_str("\n  store ")
+        type_name(o, rl.lane_ty, true)
+        ref(o, " %rl.sf.", id)
+        ref(o, ", ptr %s", rl.acc_slot)
+        ref(o, "\n  br label %b", rl.head_lbl)
+        o.push(10u8)
+        return
+    }
+
+    // ReduceSimd: unroll 4x (for stride 4 or 8) or 2x (for stride 16),
+    // preserving exact lane-by-lane wrapping addition mod 2^width(lane_ty).
+    unroll := 4usize
+    if rl.stride == 16usize { unroll = 2usize }
+    step_bytes := unroll * rl.stride
+    k2 := rl.lanes * 2usize
+    mid_ty := rl.lane_ty
+    if width(rl.elem_ty) <= 16usize && rl.lane_ty == U64 { mid_ty = U32 }
+
+    ref(o, "  %rl.rem0.", id)
+    ref(o, " = sub nuw i64 %rl.n.", id)
+    ref(o, ", %rl.i0.", id)
+    ref(o, "\n  %rl.do.", id)
+    ref(o, " = icmp uge i64 %rl.rem0.", id)
+    ref(o, ", ", step_bytes)
+    ref(o, "\n  br i1 %rl.do.", id)
+    ref(o, ", label %rl.enter.", id)
+    ref(o, ", label %b", rl.head_lbl)
+    ref(o, "\nrl.enter.", id)
+    o.push_str(":\n")
+    ref(o, "  %rl.acc0.", id)
+    o.push_str(" = load ")
+    lanes(o, rl.lanes, rl.lane_ty)
+    ref(o, ", ptr %s", rl.acc_slot)
+    ref(o, ", align 1\n  br label %rl.loop.", id)
+    ref(o, "\nrl.loop.", id)
+    o.push_str(":\n")
+    ref(o, "  %rl.i.", id)
+    ref(o, " = phi i64 [ %rl.i0.", id)
+    ref(o, ", %rl.enter.", id)
+    ref(o, " ], [ %rl.in.", id)
+    ref(o, ", %rl.loop.", id)
+    o.push_str(" ]\n")
+    ref(o, "  %rl.acc.", id)
+    o.push_str(" = phi ")
+    lanes(o, rl.lanes, rl.lane_ty)
+    ref(o, " [ %rl.acc0.", id)
+    ref(o, ", %rl.enter.", id)
+    ref(o, " ], [ %rl.accn.", id)
+    ref(o, ", %rl.loop.", id)
+    o.push_str(" ]\n")
+    ref(o, "  %rl.p0.", id)
+    ref(o, " = getelementptr inbounds i8, ptr %rl.data.", id)
+    ref(o, ", i64 %rl.i.", id)
+    o.push(10u8)
+    p0 := str.String.new()
+    ref(p0, "%rl.p0.", id)
+    emit_load_widen_vec(o, "rl.q0.", id, "", p0.as_view(), k2, rl.elem_ty, mid_ty, rl.swap)
+    if unroll == 4usize {
+        ref(o, "  %rl.p1.", id)
+        ref(o, " = getelementptr inbounds i8, ptr %rl.p0.", id)
+        ref(o, ", i64 ", rl.stride * 2usize)
+        o.push(10u8)
+        p1 := str.String.new()
+        ref(p1, "%rl.p1.", id)
+        emit_load_widen_vec(o, "rl.q1.", id, "", p1.as_view(), k2, rl.elem_ty, mid_ty, rl.swap)
+        ref(o, "  %rl.qsum.", id)
+        o.push_str(" = add ")
+        lanes(o, k2, mid_ty)
+        ref(o, " %rl.q0.", id)
+        ref(o, ", %rl.q1.", id)
+        o.push(10u8)
+    }
+    // Fold high L lanes onto low L lanes, preserving each lane index 0..L-1.
+    ref(o, "  %rl.lo.", id)
+    o.push_str(" = shufflevector ")
+    lanes(o, k2, mid_ty)
+    if unroll == 4usize { ref(o, " %rl.qsum.", id) } else { ref(o, " %rl.q0.", id) }
+    o.push_str(", ")
+    lanes(o, k2, mid_ty)
+    o.push_str(" poison, ")
+    lanes(o, rl.lanes, U32)
+    o.push_str(" <")
+    for j in 0usize..rl.lanes {
+        if j != 0usize { o.push_str(", ") }
+        ref(o, "i32 ", j)
+    }
+    o.push_str(">\n")
+    ref(o, "  %rl.hi.", id)
+    o.push_str(" = shufflevector ")
+    lanes(o, k2, mid_ty)
+    if unroll == 4usize { ref(o, " %rl.qsum.", id) } else { ref(o, " %rl.q0.", id) }
+    o.push_str(", ")
+    lanes(o, k2, mid_ty)
+    o.push_str(" poison, ")
+    lanes(o, rl.lanes, U32)
+    o.push_str(" <")
+    for j in 0usize..rl.lanes {
+        if j != 0usize { o.push_str(", ") }
+        ref(o, "i32 ", rl.lanes + j)
+    }
+    o.push_str(">\n")
+    ref(o, "  %rl.mid.", id)
+    o.push_str(" = add ")
+    lanes(o, rl.lanes, mid_ty)
+    ref(o, " %rl.lo.", id)
+    ref(o, ", %rl.hi.", id)
+    o.push(10u8)
+    if mid_ty != rl.lane_ty {
+        ref(o, "  %rl.ext.", id)
+        o.push_str(" = zext ")
+        lanes(o, rl.lanes, mid_ty)
+        ref(o, " %rl.mid.", id)
+        o.push_str(" to ")
+        lanes(o, rl.lanes, rl.lane_ty)
+        o.push(10u8)
+    }
+    ref(o, "  %rl.accn.", id)
+    o.push_str(" = add ")
+    lanes(o, rl.lanes, rl.lane_ty)
+    ref(o, " %rl.acc.", id)
+    if mid_ty != rl.lane_ty { ref(o, ", %rl.ext.", id) } else { ref(o, ", %rl.mid.", id) }
+    ref(o, "\n  %rl.in.", id)
+    ref(o, " = add nuw i64 %rl.i.", id)
+    ref(o, ", ", step_bytes)
+    ref(o, "\n  %rl.rem.", id)
+    ref(o, " = sub nuw i64 %rl.n.", id)
+    ref(o, ", %rl.in.", id)
+    ref(o, "\n  %rl.more.", id)
+    ref(o, " = icmp uge i64 %rl.rem.", id)
+    ref(o, ", ", step_bytes)
+    ref(o, "\n  br i1 %rl.more.", id)
+    ref(o, ", label %rl.loop.", id)
+    ref(o, ", label %rl.exit.", id)
+    ref(o, "\nrl.exit.", id)
+    o.push_str(":\n  store ")
+    lanes(o, rl.lanes, rl.lane_ty)
+    ref(o, " %rl.accn.", id)
+    ref(o, ", ptr %s", rl.acc_slot)
+    ref(o, ", align 1\n  store i64 %rl.in.", id)
+    ref(o, ", ptr %s", rl.i_slot)
+    ref(o, "\n  br label %b", rl.head_lbl)
+    o.push(10u8)
+}

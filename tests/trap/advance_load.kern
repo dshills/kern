@@ -1,0 +1,24 @@
+//! phase: 3
+//! expect: trap bounds
+//! twin: advance_load_ok
+module run
+
+// Cursor advances BEFORE the load: sums words at 2,4,...,n.
+func late(p: view[]u8, n: usize) -> u32 {
+    s := 0u32
+    i := 0usize
+    while i + 2usize <= n {
+        i = i + 2usize
+        s = wrapping_add(s, u32(load_le[u16](p, i)))
+    }
+    return s
+}
+
+func main() -> i32 {
+    buf := Vec[u8].new()
+    for i in 0usize..64usize { buf.push(truncate[u8](u64(i))) }
+    with b := buf.as_view() {
+        print_u64(u64(late(b, 64usize)))
+    }
+    return 0i32
+}

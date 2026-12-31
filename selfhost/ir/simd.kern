@@ -65,7 +65,7 @@ func lane_type(ty: usize) -> usize {
 }
 
 impl Program {
-    func reduction_declarations(view self, o: edit[str.String]) {
+    func reduction_declarations(view self, o: edit[str.String], options: HostedCode) {
         seen := zero[[17]u64]()
         for fn in self.Funcs.as_view() {
             for i in 0usize..fn.code.len() {
@@ -84,6 +84,7 @@ impl Program {
                 o.push_str(")\n")
             }
         }
+        self.reduce_declarations(o, seen, options)
     }
 }
 

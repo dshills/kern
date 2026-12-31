@@ -1028,3 +1028,39 @@ cache, no project cache or workers. krg 117.95 → 106.87, kload 98.07 →
 improved. Process traces confirmed direct frontend jobs. The 100 ms
 debug goal remains open. Linux before that adjustment reproduced all
 three IR stages and stages 2/3 binaries, passing 177 compiler tests.
+
+### M1 Pro final driver recheck · 2026-12-31
+
+With cef6f3ed, same protocol as above and identical app sources for each
+pair, krg debug 116.92 → 106.19 ms, kload 96.41 → 91.64, kawk 132.43 →
+121.09. All 108 outputs agreed, 47/48 wins, including 15/16 for kawk.
+The new warning check passed and process traces confirmed frontend jobs.
+
+### Byte-slice reductions · 2026-12-31
+
+Isolated the reduction pass from e7e0a90f. The larger experimental bundle
+took Linux packet_parser from 81.49 to 45.14 ms and packet_parser_simd
+from 75.09 to 46.96, but miscompiled loops that advanced the cursor before
+reading. One such loop returned 263136 instead of 279584 and missed a
+bounds trap on a shorter slice. Rejected that version. Reject any loop
+that reloads the cursor after updating it. Keep the original loop for
+short tails and traps. Deferred unrelated tagged joins and arithmetic
+changes. The final matching pass skips analysis without byte loads and
+consumes plans in instruction order.
+
+16 alternating release pairs after two warmups. Both parsers returned
+9459311143157445824 throughout. Median elapsed ms and candidate wins:
+
+| Host | packet_parser | packet_parser_simd |
+| --- | ---: | ---: |
+| Linux x86-64 | 81.26 → 52.91 (16) | 75.10 → 54.64 (16) |
+| M4 Pro | 74.89 → 71.15 (16) | 81.95 → 71.66 (15) |
+
+Linux timed the corrected version before the matcher cleanup. On Mac,
+that cleanup produced byte-identical release IR for both parsers, the
+three new fixtures and Kern itself. All 280 scalar and SIMD loop cases
+matched debug output. Both machines passed the three new fixtures in
+four modes and 178 compiler tests. Linux reproduced the stage 2 and 3
+compiler binary. Mac kzip passed gzip interoperability, corruption and
+multi-member tests with identical compressed output to the baseline.
+These checks do not establish an overall runtime ratio against C.

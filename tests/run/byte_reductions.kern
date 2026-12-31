@@ -1,0 +1,143 @@
+//! phase: 2
+//! expect: output byte_reductions
+module run
+
+func sum_be16_from(p: view[]u8, start: usize, init: u32) -> u32 {
+    s := init
+    n := len(p)
+    i := start
+    while i + 1usize < n {
+        s = wrapping_add(s, u32(load_be[u16](p, i)))
+        i = i + 2usize
+    }
+    return s
+}
+
+func sum_le16(p: view[]u8) -> u32 {
+    s := 0u32
+    n := len(p)
+    i := 0usize
+    while i + 2usize <= n {
+        s = wrapping_add(s, u32(load_le[u16](p, i)))
+        i = i + 2usize
+    }
+    return s
+}
+
+func sum_le32(p: view[]u8) -> u64 {
+    s := 0u64
+    n := len(p)
+    i := 0usize
+    while i + 4usize <= n {
+        s = wrapping_add(s, u64(load_le[u32](p, i)))
+        i = i + 4usize
+    }
+    return s
+}
+
+func sum_u8(p: view[]u8) -> u32 {
+    s := 0u32
+    n := len(p)
+    i := 0usize
+    while i + 1usize <= n {
+        s = wrapping_add(s, u32(load_be[u8](p, i)))
+        i = i + 1usize
+    }
+    return s
+}
+
+// Return all 4 lanes individually (no simd_reduce_add) to prove exact
+// lane-by-lane preservation across 32-byte unrolled SIMD loop and tail.
+func simd_be16_lanes(p: view[]u8, init: [4]u64) -> [4]u64 {
+    acc := init
+    n := len(p)
+    i := 0usize
+    while i + 8usize <= n {
+        acc = simd_add(acc, [
+            u64(load_be[u16](p, i)),
+            u64(load_be[u16](p, i + 2usize)),
+            u64(load_be[u16](p, i + 4usize)),
+            u64(load_be[u16](p, i + 6usize)),
+        ])
+        i = i + 8usize
+    }
+    return acc
+}
+
+func simd_le16_u32(p: view[]u8) -> u32 {
+    var acc: [4]u32 = zero()
+    n := len(p)
+    i := 0usize
+    while i + 8usize <= n {
+        acc = simd_add(acc, [
+            u32(load_le[u16](p, i)),
+            u32(load_le[u16](p, i + 2usize)),
+            u32(load_le[u16](p, i + 4usize)),
+            u32(load_le[u16](p, i + 6usize)),
+        ])
+        i = i + 8usize
+    }
+    return simd_reduce_add(acc)
+}
+
+func simd_be16_v2(p: view[]u8) -> u64 {
+    var acc: [2]u64 = zero()
+    n := len(p)
+    i := 0usize
+    while i + 4usize <= n {
+        acc = simd_add(acc, [
+            u64(load_be[u16](p, i)),
+            u64(load_be[u16](p, i + 2usize)),
+        ])
+        i = i + 4usize
+    }
+    return simd_reduce_add(acc)
+}
+
+func main() -> i32 {
+    buf := Vec[u8].new()
+    for i in 0usize..145usize {
+        buf.push(truncate[u8](u64(i * 37usize + 11usize)))
+    }
+    lens := [0usize, 1usize, 2usize, 7usize, 8usize, 15usize, 16usize, 31usize, 32usize, 33usize, 63usize, 64usize, 65usize, 143usize]
+
+    with view_buf := buf.as_view() {
+        // 1. Scalar reductions across boundary lengths + wrap-around + non-zero cursor
+        acc_be16 := 0u64
+        acc_le16 := 0u64
+        acc_le32 := 0u64
+        acc_u8 := 0u64
+        for n in lens {
+            with s := view_buf[0usize : n] {
+                acc_be16 = wrapping_add(acc_be16, u64(sum_be16_from(s, 0usize, 4294967200u32)))
+                acc_le16 = wrapping_add(acc_le16, u64(sum_le16(s)))
+                acc_le32 = wrapping_add(acc_le32, sum_le32(s))
+                acc_u8 = wrapping_add(acc_u8, u64(sum_u8(s)))
+            }
+        }
+        // Non-zero start offset
+        acc_be16 = wrapping_add(acc_be16, u64(sum_be16_from(view_buf[0usize : 71usize], 3usize, 100u32)))
+        print_u64(acc_be16); println()
+        print_u64(acc_le16); println()
+        print_u64(acc_le32); println()
+        print_u64(acc_u8); println()
+
+        // 2. Lane-exact SIMD [4]u64, [4]u32, [2]u64 reductions
+        init := [10u64, 20u64, 30u64, 40u64]
+        lane_mix := 0u64
+        simd32_mix := 0u64
+        simd2_mix := 0u64
+        for n in lens {
+            with s := view_buf[0usize : n] {
+                ls := simd_be16_lanes(s, init)
+                lane_mix = wrapping_add(lane_mix, ls[0usize] * 1u64 + ls[1usize] * 3u64 + ls[2usize] * 7u64 + ls[3usize] * 11u64)
+                simd32_mix = wrapping_add(simd32_mix, u64(simd_le16_u32(s)))
+                simd2_mix = wrapping_add(simd2_mix, simd_be16_v2(s))
+            }
+        }
+        print_u64(lane_mix); println()
+        print_u64(simd32_mix); println()
+        print_u64(simd2_mix); println()
+    }
+    return 0i32
+}

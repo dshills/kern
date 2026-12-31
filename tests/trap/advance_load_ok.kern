@@ -1,0 +1,40 @@
+//! phase: 3
+//! expect: output advance_load_ok
+//! twin: advance_load
+module run
+
+// Cursor advances BEFORE the load: sums words at 2,4,...,n.
+func late(p: view[]u8, n: usize) -> u32 {
+    s := 0u32
+    i := 0usize
+    while i + 2usize <= n {
+        i = i + 2usize
+        s = wrapping_add(s, u32(load_le[u16](p, i)))
+    }
+    return s
+}
+
+func lanes(p: view[]u8, n: usize) -> u64 {
+    acc := [0u64, 0u64, 0u64, 0u64]
+    i := 0usize
+    while i + 8usize <= n {
+        i = i + 8usize
+        acc = simd_add(acc, [
+            u64(load_le[u16](p, i)),
+            u64(load_le[u16](p, i + 2usize)),
+            u64(load_le[u16](p, i + 4usize)),
+            u64(load_le[u16](p, i + 6usize)),
+        ])
+    }
+    return simd_reduce_add(acc)
+}
+
+func main() -> i32 {
+    buf := Vec[u8].new()
+    for i in 0usize..100usize { buf.push(truncate[u8](u64(i))) }
+    with b := buf.as_view() {
+        print_u64(u64(late(b, 64usize))); println()
+        print_u64(lanes(b, 64usize)); println()
+    }
+    return 0i32
+}
