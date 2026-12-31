@@ -36,8 +36,27 @@ impl Function {
         return source_file(self.File, s)
     }
 
-    func site_pointer(view self, o: edit[str.String], id: usize, i: usize) {
-        if self.caller_site { o.push_str("ptr %site") } else { indexed_name(o, "ptr @loc.", id, i) }
+    func site_pointer(view self, o: edit[str.String], id: usize, i: usize, loc: usize) {
+        if self.caller_site { o.push_str("ptr %site"); return }
+        if loc == 0usize { indexed_name(o, "ptr @loc.", id, i); return }
+        if loc == 1usize { ref(o, "ptr @locs.", id); return }
+        ref(o, "ptr getelementptr ({ i64, i64, ptr }, ptr @locs.", id)
+        ref(o, ", i64 ", loc - 1usize)
+        o.push(41u8)
+    }
+}
+
+struct RelSite {
+    file: usize
+    base: usize
+    slot: usize // 1-based @kern.locations index; 0 means absolute spans.
+    loc: usize // 1-based @locs.<id> index; 0 means per-step @loc.<id>.<i>.
+    split_unit: bool // Non-zero unit with split source records.
+}
+
+impl RelSite {
+    func matches(view self, file: usize, at: Span) -> bool {
+        return self.slot != 0usize && file == self.file && at.End != 0usize && at.Start >= self.base && at.End >= self.base
     }
 }
 
@@ -49,6 +68,22 @@ func site_values(o: edit[str.String], file: usize, at: Span) {
         ref(o, ", i64 ", at.End)
         ref(o, ", ptr @file.", file)
     }
+}
+
+func site_values_rel(o: edit[str.String], file: usize, at: Span, rel: RelSite) {
+    if !rel.split_unit {
+        site_values(o, file, at)
+        return
+    }
+    if rel.matches(file, at) {
+        ref(o, ", i64 ", at.Start - rel.base)
+        ref(o, ", i64 ", at.End - rel.base)
+        ref(o, ", ptr @file.", file)
+        ref(o, ", i64 ", rel.slot - 1usize)
+        return
+    }
+    site_values(o, file, at)
+    o.push_str(", i64 -1")
 }
 
 func unpack_site(o: edit[str.String]) {
@@ -82,6 +117,15 @@ impl Program {
             id := item.id
             if part.contains(unit, id, self.Entry, false) || part.needs(unit, part.adapters, id) {
                 self.Layouts.get(item.layout).site_adapter(o, id, self.Funcs.get(id), unit, part, self.Entry)
+            }
+            if part.split_sites && unit == 0usize && !part.contains(0usize, id, self.Entry, false) {
+                with fn := self.Funcs.get(id) {
+                    ref(o, "@fallback.", id)
+                    ref(o, " = hidden constant { i64, i64, ptr } { i64 ", fn.Declaration.Start)
+                    ref(o, ", i64 ", fn.Declaration.End)
+                    ref(o, ", ptr @file.", fn.File)
+                    o.push_str(" }\n")
+                }
             }
         }
         for j in 0usize..self.Layouts.len() {
@@ -160,6 +204,11 @@ impl Layout {
         ref(o, "", id)
         o.push_str(", i64 0\n")
         self.callback_return(o, id, true)
+        if part.split_sites && unit != 0usize {
+            ref(o, "}\n@fallback.", id)
+            o.push_str(" = external hidden constant { i64, i64, ptr }\n")
+            return
+        }
         ref(o, "}\n@fallback.", id)
         ref(o, " = private constant { i64, i64, ptr } { i64 ", fn.Declaration.Start)
         ref(o, ", i64 ", fn.Declaration.End)

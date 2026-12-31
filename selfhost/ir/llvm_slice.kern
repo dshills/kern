@@ -6,7 +6,7 @@ func range_end(o: edit[str.String], bound: usize, i: usize, upper: bool) {
 }
 
 impl Function {
-    func sequence_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], proven: bool, narrow: bool) {
+    func sequence_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], proven: bool, narrow: bool, rel: RelSite) {
         if s.op == Bytes {
             result_name(o, i)
             ref(o, "insertvalue %t", s.ty)
@@ -61,7 +61,7 @@ impl Function {
                 ref(o, "\n  %bad1.", i)
                 word_ref(o, narrow, " = icmp ult ", " %last", i)
                 ref(o, ", %v", s.y)
-                guard(o, self.trap_file(s), i, s, 1usize)
+                guard(o, self.trap_file(s), i, s, 1usize, rel)
             }
             if proven {
                 o.push(10u8)
@@ -94,7 +94,7 @@ impl Function {
                 ref(o, ", label %bounds", i)
                 ref(o, "\nbounds", i)
                 o.push_str(":\n")
-                trap_call(o, self.trap_file(s), s.at, 0usize)
+                trap_call_rel(o, self.trap_file(s), s.at, 0usize, rel)
                 ref(o, "ok", i)
                 o.push_str(":\n")
             }

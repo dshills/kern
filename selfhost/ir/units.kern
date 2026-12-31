@@ -7,6 +7,7 @@ struct Partition nocopy {
     count: usize
     prune: bool // Drop helpers that the unit never uses.
     small: bool // Recover whole-module inlining despite the split.
+    split_sites: bool // Group source records in unit zero and emit relative trap spans.
     owners: Vec[usize]
     copies: Vec[usize] // Per-function bit mask of units that import the body.
     // Each bit identifies a unit that references the corresponding symbol.
@@ -15,7 +16,7 @@ struct Partition nocopy {
 }
 
 func partition(count: usize) -> Partition {
-    return Partition { count: count, prune: false, small: false, owners: Vec[usize].new(), copies: Vec[usize].new(),
+    return Partition { count: count, prune: false, small: false, split_sites: false, owners: Vec[usize].new(), copies: Vec[usize].new(),
         targets: Vec[usize].new(), files: Vec[usize].new(), tables: Vec[usize].new(), hosts: Vec[usize].new(),
         indirect: Vec[usize].new(), constructors: Vec[usize].new(), adapters: Vec[usize].new() }
 }
@@ -192,6 +193,7 @@ impl Program {
         // A split duplicates helper bodies across objects. For a single
         // cached unit the scan costs more than it saves on small edits.
         part.prune = count > 1usize && !options.Optimized && !options.DebugInfo && !options.Profile
+        part.split_sites = count > 1usize && self.Entry < self.Funcs.len() && !options.Optimized && !options.DebugInfo && !options.Profile && !options.Freestanding && !options.Wasm
         self.emit_units(units, options, trim_prefix, target, part, Vec[Expansion].new(), worker_jobs)
     }
 

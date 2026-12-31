@@ -1101,3 +1101,21 @@ responses and requiring equality in every round. Interpreter only.
 
 Trial inventory, application, guided tests, schedules and types passed
 on both hosts. Mac also passed 179 compiler tests without live allocations.
+
+### Reuse code after line shifts · 2026-12-31
+
+Group debug call sites in the first object and make trap offsets
+relative to function starts in the remaining objects. The array declarations
+and definitions use identical types across objects. This applies only to
+split hosted debug builds without profiling or DWARF. New live functions
+can still renumber subsequent units. A call-site change in another unit
+can now require rebuilding the first unit too.
+
+krg edits with 32 units and LLVM workers now reuse 31 instead of 28.
+Twenty alternating pairs after two warmups, all normalized replies matched.
+Linux native with LLD failure/repair 26.53/26.40 → 20.66/20.20 ms (all
+pairs won), rerun 1.59 → 1.57. M4 Pro JIT 23.80/23.07 → 21.41/21.40 ms
+(18 and 14 wins), rerun 6.94 → 6.84. Four-test edits essentially flat
+on both hosts. The Mac was busy and an earlier pass took 29 ms per edit.
+Both passed exact trap spans, backtraces, cache reuse and worker tests.
+Mac passed JIT and 180 compiler tests. Linux skipped macOS JIT cases.

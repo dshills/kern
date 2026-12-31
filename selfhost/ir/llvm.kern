@@ -42,10 +42,23 @@ func parameter_store(o: edit[str.String], ty: usize, i: usize) {
     o.push(10u8)
 }
 
-func trap_call(o: edit[str.String], file: usize, at: Span, kind: usize) {
+func trap_call_rel(o: edit[str.String], file: usize, at: Span, kind: usize, rel: RelSite) {
+    if rel.matches(file, at) {
+        ref(o, "  call void @kern.trap.rel(i32 ", kind)
+        ref(o, ", i64 ", at.Start - rel.base)
+        ref(o, ", i64 ", at.End - rel.base)
+        ref(o, ", i64 ", rel.slot - 1usize)
+        ref(o, ", ptr @file.", file)
+        o.push_str(")\n  unreachable\n")
+        return
+    }
     ref(o, "  call void @kern_trap(i32 ", kind)
     site_values(o, file, at)
     o.push_str(")\n  unreachable\n")
+}
+
+func trap_call(o: edit[str.String], file: usize, at: Span, kind: usize) {
+    trap_call_rel(o, file, at, kind, zero[RelSite]())
 }
 
 func whole_store(s: Step) -> bool {
@@ -89,7 +102,7 @@ impl Function {
     }
 }
 
-func checked(o: edit[str.String], file: usize, i: usize, s: Step) {
+func checked(o: edit[str.String], file: usize, i: usize, s: Step, rel: RelSite) {
     ref(o, "  %pair", i)
     o.push_str(" = call ")
     pair(o, s.ty)
@@ -115,13 +128,13 @@ func checked(o: edit[str.String], file: usize, i: usize, s: Step) {
     ref(o, ", label %ok", i)
     ref(o, "\noverflow", i)
     o.push_str(":\n")
-    trap_call(o, file, s.at, 1usize)
+    trap_call_rel(o, file, s.at, 1usize, rel)
     ref(o, "ok", i)
     o.push_str(":\n")
 }
 
 impl Function {
-    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, options: HostedCode, sites: view[CallSites], limits: view[InlineLimits], funcs: view[Vec[Function]], held: view[]bool, bulk: bool) {
+    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, options: HostedCode, sites: view[CallSites], limits: view[InlineLimits], funcs: view[Vec[Function]], held: view[]bool, bulk: bool, rel: RelSite) {
         narrow := options.Narrow
         op := s.op
         if self.bulk_step(o, i, s, layouts, held) { return }
@@ -158,10 +171,10 @@ impl Function {
                 return
             }
         }
-        if op >= HandleNew && op <= NotifyAll { self.handle_op(o, id, i, s, layouts, unaligned); return }
+        if op >= HandleNew && op <= NotifyAll { self.handle_op(o, id, i, s, layouts, unaligned, rel.loc); return }
         if op >= AtomicNew && op <= WakeAll { self.atomic(o, i, s, layouts); return }
-        if op >= NewScope && op <= WorkerJoin { self.worker(o, id, i, s, layouts, unaligned); return }
-        if op >= SimdAdd && op <= SimdReduce { self.simd(o, i, s, layouts); return }
+        if op >= NewScope && op <= WorkerJoin { self.worker(o, id, i, s, layouts, unaligned, rel.loc); return }
+        if op >= SimdAdd && op <= SimdReduce { self.simd(o, i, s, layouts, rel); return }
         if op == Swap {
             // Both checked indices are in the same sequence. The addresses
             // are identical or disjoint, including for non-Copy elements.
@@ -177,18 +190,18 @@ impl Function {
             return
         }
         if (op >= Slice && op <= PrintBytes) || op == IndexPtr || (op >= LoadLE && op <= StoreBE) {
-            self.sequence_op(o, id, i, s, layouts, proven, narrow)
+            self.sequence_op(o, id, i, s, layouts, proven, narrow, rel)
             return
         }
         if op == Decimal || op == FloatNeg || op == ToFloat || op == FromFloat || op == Sqrt || ((op == Divide || op == Rem) && Floating(s.ty)) {
-            self.float_op(o, i, s)
+            self.float_op(o, i, s, rel)
             return
         }
         if op >= SizeOf && op <= PtrInit { self.raw_op(o, i, s, layouts, narrow); return }
-        if op >= SysNew && op <= SysFree { self.system_op(o, id, i, s, unaligned); return }
+        if op >= SysNew && op <= SysFree { self.system_op(o, id, i, s, unaligned, rel.loc); return }
         if op == BoxBuild { self.box_build_call(o, id, i, s); return }
         if op == ArrayClone { array_clone(o, i, s, layouts.get(s.ty - Aggregate)); return }
-        if op == OutAddr { self.memory(o, i, s, layouts, unaligned); return }
+        if op == OutAddr { self.memory(o, i, s, layouts, unaligned, rel); return }
         if op == InitOut { self.init_output(o, i, s, layouts, unaligned); return }
         if op == OutReady { return }
         if op == AccessPart {
@@ -228,13 +241,13 @@ impl Function {
             o.push_str(", 0\n")
         }
         if op == Return { self.failed_outputs(o, i, s, layouts) }
-        if op == HostCall { self.host_call(o, id, i, s); return }
+        if op == HostCall { self.host_call(o, id, i, s, rel.loc); return }
         if op == CountBits { bit_count(o, i, s, self.code.as_view()[s.x].ty); return }
         if op == Optional || op == Wrapping || op == Saturating { self.arithmetic_form(o, i, s); return }
-        if op == VecRemovePrefix || op == VecPop || (op >= VecNew && op <= VecResize) { self.vector_op(o, i, s, layouts, unaligned, options); return }
-        if op >= BitAnd && op <= Truncate { self.integer(o, i, s); return }
+        if op == VecRemovePrefix || op == VecPop || (op >= VecNew && op <= VecResize) { self.vector_op(o, i, s, layouts, unaligned, options, rel); return }
+        if op >= BitAnd && op <= Truncate { self.integer(o, i, s, rel); return }
         if op >= Variant && op <= Unpack { self.tagged_op(o, i, s, layouts, unaligned); return }
-        if op >= Construct && op <= Exchange { self.memory(o, i, s, layouts, unaligned); return }
+        if op >= Construct && op <= Exchange { self.memory(o, i, s, layouts, unaligned, rel); return }
         if op == Label { ref(o, "b", s.x); o.push_str(":\n"); return }
         if (op == Eq || op == Ne) && self.code.as_view()[s.x].ty >= Aggregate {
             ty := self.code.as_view()[s.x].ty
@@ -279,12 +292,12 @@ impl Function {
             o.push_str(" = icmp ult ")
             value(o, s.ty, i)
             ref(o, ", %v", s.x)
-            guard(o, self.trap_file(s), i, s, 1usize)
+            guard(o, self.trap_file(s), i, s, 1usize, rel)
             return
         }
-        if op >= Add && op <= Mul { checked(o, self.trap_file(s), i, s); return }
+        if op >= Add && op <= Mul { checked(o, self.trap_file(s), i, s, rel); return }
         if direct_call(op) { self.bulk_arguments(o, s, layouts, funcs, held) }
-        if op == Trap { trap_call(o, self.trap_file(s), s.at, s.x); return }
+        if op == Trap { trap_call_rel(o, self.trap_file(s), s.at, s.x, rel); return }
         o.push_str("  ")
         if s.ty != Void && !bulk { ref(o, "%v", i); o.push_str(" = ") }
         if op == Literal {
@@ -322,7 +335,7 @@ impl Function {
                 ref(o, " @dispatch.", self.code.as_view()[s.x].ty)
                 ref(o, "(ptr %callee", i)
                 o.push_str(", ")
-                self.site_pointer(o, id, i)
+                self.site_pointer(o, id, i, rel.loc)
                 if s.z != 0usize { o.push_str(", ") }
             } else if indirect_call(op) {
                 ref(o, " %callee", i)
@@ -352,7 +365,7 @@ impl Function {
             }
             if !indirect_call(op) && sites.direct.as_view()[s.x] {
                 if s.z != 0usize { o.push_str(", ") }
-                self.site_pointer(o, id, i)
+                self.site_pointer(o, id, i, rel.loc)
             }
             o.push(41u8)
             if self.retain_call(i, s, limits, layouts, id, sites.expansion.as_view()) { o.push_str(" noinline") }
@@ -467,15 +480,24 @@ impl Function {
         }
     }
 
-    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], funcs: view[Vec[Function]], unaligned: bool, split: bool, imported: bool, hint: bool, options: HostedCode, location: usize, files: view[Vec[File]], names: view[Vec[DebugName]], info: edit[DebugInfo], sites: view[CallSites]) {
+    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], funcs: view[Vec[Function]], unaligned: bool, split: bool, imported: bool, hint: bool, split_sites: bool, unit_zero: bool, options: HostedCode, location: usize, files: view[Vec[File]], names: view[Vec[DebugName]], info: edit[DebugInfo], sites: view[CallSites]) {
         if self.CName.len() != 0usize && (!options.Wasm || self.Root) {
             self.c_bridge(id, o, split, layouts, options)
             if self.Imported { return }
         }
+        rel := zero[RelSite]()
+        if split_sites && !unit_zero {
+            rel.split_unit = true
+            if location != 0usize {
+                rel.file = self.File
+                rel.base = self.Declaration.Start
+                rel.slot = location
+            }
+        }
         i := 0usize
         for j in 0usize..self.code.len() {
             step := self.code.as_view()[j]
-            if step.op == BoxBuild { self.box_builder(o, id, j, step, layouts) }
+            if step.op == BoxBuild { self.box_builder(o, id, j, step, layouts, rel) }
         }
         for text in self.Strings.as_view() {
             ref(o, "@str.", id)
@@ -566,7 +588,7 @@ impl Function {
             } else {
                 o.push_str("  %sp = call ptr @llvm.stacksave.p0()\n  %lim = load ptr, ptr @kern_stack_limit\n")
                 o.push_str("  %ovf = icmp ult ptr %sp, %lim\n  br i1 %ovf, label %stackovf, label %frame\nstackovf:\n")
-                trap_call(o, self.File, self.Declaration, 10usize)
+                trap_call_rel(o, self.File, self.Declaration, 10usize, rel)
                 o.push_str("frame:\n")
             }
             if self.ClosureType != Void { self.unpack_environment(o, id, count) }
@@ -595,12 +617,18 @@ impl Function {
         limits := self.inline_limits(layouts, options)
         latch := self.unroll_latch(layouts, options)
         reduction := 0usize
+        site_ord := 0usize
         while i < self.code.len() {
-            if omit.len() != 0usize && omit.as_view()[i] { i = i + 1usize; continue }
-            bulk := self.code.as_view()[i].op == Call && funcs.get(self.code.as_view()[i].x).bulk_result
-            if held.len() != 0usize && held.as_view()[i] && !bulk { i = i + 1usize; continue }
-            if edge != 0usize { edge = trace_edges(o, self.code.as_view()[i], edge) }
             step := self.code.as_view()[i]
+            rel.loc = 0usize
+            if split_sites && !self.caller_site && self.needs_site(step, sites) {
+                site_ord = site_ord + 1usize
+                rel.loc = site_ord
+            }
+            if omit.len() != 0usize && omit.as_view()[i] { i = i + 1usize; continue }
+            bulk := step.op == Call && funcs.get(step.x).bulk_result
+            if held.len() != 0usize && held.as_view()[i] && !bulk { i = i + 1usize; continue }
+            if edge != 0usize { edge = trace_edges(o, step, edge) }
             proven := proofs.len() != 0usize && proofs.as_view()[i]
             if i == latch && step.op == Jump {
                 loop := info.fresh()
@@ -616,10 +644,10 @@ impl Function {
                 emit_reduce_fast_path(o, reduces.as_view()[reduction])
                 reduction = reduction + 1usize
             } else if scope == 0usize || step.op == Label {
-                self.instruction(o, id, i, step, layouts, unaligned, proven, options, sites, limits, funcs, held.as_view(), bulk)
+                self.instruction(o, id, i, step, layouts, unaligned, proven, options, sites, limits, funcs, held.as_view(), bulk, rel)
             } else {
                 fragment.clear()
-                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options, sites, limits, funcs, held.as_view(), bulk)
+                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options, sites, limits, funcs, held.as_view(), bulk, rel)
                 file := source_file(self.File, step)
                 block := scope
                 if file != self.File {
@@ -723,6 +751,9 @@ impl Program {
             if !options.Freestanding { o.push_str("declare void @kern_set_args(i32, ptr)\n") }
             o.push_str("declare void @kern_set_file(ptr)\ndeclare void @kern_set_lines(ptr, i64)\n")
             o.push_str("declare void @kern_trap(i32, i64, i64, ptr) noreturn cold\ndeclare void @print_i64(i64)\ndeclare void @print_u64(i64)\n")
+            if part.split_sites && unit != 0usize {
+                o.push_str("declare hidden void @kern.trap.rel(i32, i64, i64, i64, ptr) noreturn cold\n")
+            }
             o.push_str("declare void @print_bool(i8)\ndeclare void @print_str(ptr, i64)\ndeclare void @eprint_str(ptr, i64)\ndeclare void @println()\n")
         }
         for op in Add..(Mul + 1usize) {
@@ -800,7 +831,7 @@ impl Program {
                 self.Funcs.get(i).bridge_signature(i, o, true, false, self.Layouts, options)
                 o.push(10u8)
             }
-            self.Funcs.get(i).emit_function(i, o, self.Layouts, self.Funcs, unaligned, (part.count > 1usize && !part.private_body(unit, i)) || (!options.Wasm && self.Entry == self.Funcs.len()), !local, part.small && self.Funcs.get(i).code.len() <= HelperSteps && self.Funcs.get(i).share_body(), options, location, self.Files, self.DebugNames, info, sites)
+            self.Funcs.get(i).emit_function(i, o, self.Layouts, self.Funcs, unaligned, (part.count > 1usize && !part.private_body(unit, i)) || (!options.Wasm && self.Entry == self.Funcs.len()), !local, part.small && self.Funcs.get(i).code.len() <= HelperSteps && self.Funcs.get(i).share_body(), part.split_sites, unit == 0usize, options, location, self.Files, self.DebugNames, info, sites)
             i = i + 1usize
         }
         o.push_str(info.nodes.as_view())
@@ -813,6 +844,12 @@ impl Program {
         if isolated { self.Funcs.get(self.Entry).test_table(o) }
         locations := 0usize
         if !options.Freestanding { locations = self.locations(o) }
+        if part.split_sites && !options.Freestanding {
+            o.push_str("define hidden void @kern.trap.rel(i32 %kind, i64 %dstart, i64 %dend, i64 %slot, ptr %file) noreturn cold \"frame-pointer\"=\"all\" {\nentry:\n")
+            o.push_str("  %p = getelementptr { i64, i64, ptr, ptr }, ptr @kern.locations, i64 %slot, i32 0\n")
+            o.push_str("  %base = load i64, ptr %p\n  %start = add i64 %base, %dstart\n  %end = add i64 %base, %dend\n")
+            o.push_str("  call void @kern_trap(i32 %kind, i64 %start, i64 %end, ptr %file)\n  unreachable\n}\n")
+        }
         if options.Backtrace { o.push_str("declare void @kern_set_backtrace(i32)\n") }
         o.push_str("define internal i32 @kern.entry()")
         thunk := 0usize

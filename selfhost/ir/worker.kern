@@ -144,14 +144,14 @@ impl Function {
         return str.String.from("kern_thread_spawn")
     }
 
-    func worker(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
+    func worker(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, loc: usize) {
         if s.op == NewScope {
             ref(o, "  %scope", i)
             symbol := self.worker_entry(s, layouts)
             o.push_str(" = call ptr @")
             o.push_str(symbol.as_view())
             o.push(40u8)
-            self.site_pointer(o, id, i)
+            self.site_pointer(o, id, i, loc)
             o.push_str(")\n")
             result_name(o, i)
             ref(o, "insertvalue %t", s.ty)
@@ -174,7 +174,7 @@ impl Function {
             ref(o, ", i64 ", representation(layouts, s.ty).Size)
             o.push_str(")\n")
         } else {
-            self.start_worker(o, id, i, s, layouts, unaligned)
+            self.start_worker(o, id, i, s, layouts, unaligned, loc)
         }
         result_name(o, i)
         o.push_str("load ")
@@ -183,7 +183,7 @@ impl Function {
         o.push(10u8)
     }
 
-    func start_worker(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
+    func start_worker(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, loc: usize) {
         fn := self.Args.as_view()[s.y]
         cb := self.code.as_view()[fn].ty
         ref(o, "  %worker.fn", i)
@@ -236,7 +236,7 @@ impl Function {
         ref(o, ", ptr %worker.result", i)
         ref(o, ", i64 ", layouts.get(s.ty - Aggregate).Offsets.as_view()[0usize])
         o.push_str(", ")
-        self.site_pointer(o, id, i)
+        self.site_pointer(o, id, i, loc)
         o.push_str(")\n")
         if !drops { return }
         ref(o, "  %tag.spawn", i)

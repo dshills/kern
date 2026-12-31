@@ -10,7 +10,7 @@ func size_align(o: edit[str.String], ty: usize) {
     layout_amount(o, ty, true)
 }
 
-func allocator(o: edit[str.String]) {
+func allocator(o: edit[str.String], rel_unit: bool) {
     o.push_str("declare void @kern_sysalloc_alloc_zeroed(ptr, i64, i64, ptr, i64, ptr)\n")
     o.push_str("declare void @kern_sysalloc_realloc(ptr, ptr, i64, i64, i64, ptr, i64, ptr)\n")
     o.push_str("declare ptr @kern_sysalloc_new()\n")
@@ -23,9 +23,17 @@ func allocator(o: edit[str.String]) {
     o.push_str("  %tag = load i8, ptr %out\n  %ok = icmp eq i8 %tag, 0\n  br i1 %ok, label %success, label %oom\n")
     o.push_str("oom:\n  ret ptr null\n")
     o.push_str("success:\n  %addr = getelementptr { i8, ptr }, ptr %out, i32 0, i32 1\n  %p = load ptr, ptr %addr\n  ret ptr %p\n}\n")
-    o.push_str("define internal ptr @box.alloc(i64 %size, i64 %align, i64 %start, i64 %end, ptr %file) {\n")
-    o.push_str("  %p = call ptr @box.try(i64 %size, i64 %align)\n  %ok = icmp ne ptr %p, null\n  br i1 %ok, label %success, label %oom\n")
-    o.push_str("oom:\n  call void @kern_trap(i32 9, i64 %start, i64 %end, ptr %file)\n  unreachable\nsuccess:\n  ret ptr %p\n}\n")
+    if rel_unit {
+        o.push_str("define internal ptr @box.alloc(i64 %size, i64 %align, i64 %start, i64 %end, ptr %file, i64 %slot) \"frame-pointer\"=\"all\" {\n")
+        o.push_str("  %p = call ptr @box.try(i64 %size, i64 %align)\n  %ok = icmp ne ptr %p, null\n  br i1 %ok, label %success, label %oom\n")
+        o.push_str("oom:\n  %rel = icmp sge i64 %slot, 0\n  br i1 %rel, label %oom.rel, label %oom.abs\n")
+        o.push_str("oom.rel:\n  call void @kern.trap.rel(i32 9, i64 %start, i64 %end, i64 %slot, ptr %file)\n  unreachable\n")
+        o.push_str("oom.abs:\n  call void @kern_trap(i32 9, i64 %start, i64 %end, ptr %file)\n  unreachable\nsuccess:\n  ret ptr %p\n}\n")
+    } else {
+        o.push_str("define internal ptr @box.alloc(i64 %size, i64 %align, i64 %start, i64 %end, ptr %file) {\n")
+        o.push_str("  %p = call ptr @box.try(i64 %size, i64 %align)\n  %ok = icmp ne ptr %p, null\n  br i1 %ok, label %success, label %oom\n")
+        o.push_str("oom:\n  call void @kern_trap(i32 9, i64 %start, i64 %end, ptr %file)\n  unreachable\nsuccess:\n  ret ptr %p\n}\n")
+    }
     o.push_str("define internal void @box.free(ptr %p, i64 %size, i64 %align) {\n  %a = call ptr @kern_sysalloc_new()\n")
     o.push_str("  call void @kern_sysalloc_free(ptr %a, ptr %p, i64 %size, i64 %align, ptr null)\n  ret void\n}\n")
 }
@@ -174,8 +182,9 @@ impl Program {
             if self.Layouts.get(i).Kind == Heap || self.Layouts.get(i).Kind == System { heap = true }
         }
         if options.Wasm { self.wasm_helpers(o, unaligned, options); return }
-        if heap || vectors { allocator(o) }
-        if vectors { vector_helpers(o, unaligned) }
+        rel_unit := part.split_sites && unit != 0usize
+        if heap || vectors { allocator(o, rel_unit) }
+        if vectors { vector_helpers(o, unaligned, rel_unit) }
         for i in 0usize..self.Layouts.len() {
             if self.Layouts.get(i).Kind == Tagged && part.needs(unit, part.constructors, i) {
                 self.Layouts.get(i).variant_helpers(o, i + Aggregate, self.Layouts, options)

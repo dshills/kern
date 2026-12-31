@@ -67,7 +67,7 @@ impl Function {
     }
 }
 
-func make_handle(fn: view[Function], o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]]) {
+func make_handle(fn: view[Function], o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], loc: usize) {
     ty := handle_type(layouts, s)
     kind := layouts.get(ty - Aggregate).Kind
     elem := Void
@@ -103,7 +103,7 @@ func make_handle(fn: view[Function], o: edit[str.String], id: usize, i: usize, s
         ref(o, ", i64 ", layouts.get(s.ty - Aggregate).Offsets.as_view()[0usize])
         o.push_str(", ")
     }
-    fn.site_pointer(o, id, i)
+    fn.site_pointer(o, id, i, loc)
     o.push_str(")\n")
     if s.op == HandleTry {
         result_name(o, i)
@@ -114,9 +114,9 @@ func make_handle(fn: view[Function], o: edit[str.String], id: usize, i: usize, s
 }
 
 impl Function {
-    func handle_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
+    func handle_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, loc: usize) {
         op := s.op
-        if op == HandleNew || op == HandleTry { make_handle(self, o, id, i, s, layouts); return }
+        if op == HandleNew || op == HandleTry { make_handle(self, o, id, i, s, layouts, loc); return }
         if op == GuardPtr {
             lock := self.locked_data(i)
             if lock != 0usize {
@@ -148,7 +148,7 @@ impl Function {
         ref(o, "(ptr %handle", i)
         if op == CondWait || op == CondWaitNs { ref(o, ", ptr %v", s.y) }
         if op == CondWaitNs { ref(o, ", i64 %v", s.z) }
-        if handle_location(op) { o.push_str(", "); self.site_pointer(o, id, i) }
+        if handle_location(op) { o.push_str(", "); self.site_pointer(o, id, i, loc) }
         o.push_str(")\n")
         if op == MutexLock { wrap_handle(o, i, s.ty, "%handle") }
         if op == SharedClone { wrap_handle(o, i, s.ty, "%clone") }

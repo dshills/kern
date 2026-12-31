@@ -128,7 +128,7 @@ impl Function {
 
     // The hosted allocator writes an i8 status and a pointer at offset
     // eight. Clear the scratch slot first: failure writes only the status.
-    func system_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, unaligned: bool) {
+    func system_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, unaligned: bool, loc: usize) {
         if s.op == SysNew {
             ref(o, "  %ptr", i)
             o.push_str(" = call ptr @kern_sysalloc_new()\n")
@@ -160,7 +160,7 @@ impl Function {
             o.push_str(", i64 8")
         }
         o.push_str(", ")
-        self.site_pointer(o, id, i)
+        self.site_pointer(o, id, i, loc)
         o.push_str(")\n")
         if s.op == SysFree { return }
         ref(o, "  %pair", i)

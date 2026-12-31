@@ -71,7 +71,7 @@ impl Function {
     // Use a helper so temporary storage for an owned input on allocation
     // failure never accumulates in a loop. The initializer writes directly
     // into the heap allocation. On error it already cleaned its own output.
-    func box_builder(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]]) {
+    func box_builder(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], rel: RelSite) {
         box := layouts.get(s.ty - Aggregate).Fields.as_view()[0usize]
         elem := layouts.get(box - Aggregate).Fields.as_view()[0usize]
         err := layouts.get(s.ty - Aggregate).Fields.as_view()[1usize]
@@ -89,7 +89,7 @@ impl Function {
         o.push_str(")\n  %null = icmp eq ptr %p, null\n  br i1 %null, label %oom, label %allocated\noom:\n")
         if s.z == BoxInit {
             if self.caller_site { unpack_site(o) }
-            trap_call(o, self.trap_file(s), s.at, 9usize)
+            trap_call_rel(o, self.trap_file(s), s.at, 9usize, rel)
         } else {
             if s.z == BoxTry && Owns(layouts, elem) {
                 ref(o, "  %tmp = alloca %t", elem)

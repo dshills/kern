@@ -338,3 +338,109 @@ func test_object_source_prefixes() {
     expect(p.Files.get(1usize).size == 5usize && p.Files.get(1usize).lines.len() == 3usize)
     expect(p.Files.get(2usize).size == 0usize && p.Files.get(2usize).lines.len() == 1usize)
 }
+
+func make_shift_program(shift: usize) -> Program {
+    p := New()
+    prefix := str.String.new()
+    for i in 0usize..shift { prefix.push(32u8) }
+    prefix.push_str("module app\nfunc f() {\n  a := b + c\n  trap()\n}\n")
+    p.Files.push(Source("app.kern", prefix.as_view()))
+    p.Files.push(Source("lib.kern", "module lib\nfunc helper() {}\n"))
+    cb := NewLayout(Callback, "cb", 0usize, false)
+    cb.ABI = cb.measure(p.Layouts)
+    p.Layouts.push(cb)
+    box := NewLayout(Heap, "box", 1usize, true)
+    box.Fields.push(U64)
+    box.ABI = box.measure(p.Layouts)
+    p.Layouts.push(box)
+    vec := NewLayout(Vector, "vec", 0usize, true)
+    vec.Fields.push(U64)
+    vec.ABI = vec.measure(p.Layouts)
+    p.Layouts.push(vec)
+
+    // Function 0: main (unit 0).
+    main := NewFunction(str.String.from("app.main"), 0usize, Void, 0usize)
+    main.Declaration = Span { Start: shift, End: shift + 10usize }
+    m0 := main.label()
+    main.start(m0, Span { Start: shift, End: shift + 10usize })
+    main.effect(Return, 0usize, 0usize, 0usize, Span { Start: shift, End: shift + 10usize })
+    p.Funcs.push(main)
+
+    // Function 1: user function in unit 1 with arithmetic trap, VecPush,
+    // BoxNew, library call (@locs.1), and library callback ref (@fallback.2).
+    fn := NewFunction(str.String.from("app.work"), 0usize, Void, 0usize)
+    fn.Declaration = Span { Start: shift + 11usize, End: shift + 45usize }
+    vslot := fn.slot(1usize, Aggregate + 2usize)
+    bslot := fn.slot(2usize, Aggregate + 1usize)
+    l0 := fn.label()
+    fn.start(l0, Span { Start: shift + 11usize, End: shift + 15usize })
+    one := fn.literal(U64, 1u64, false, Span { Start: shift + 20usize, End: shift + 21usize })
+    sum := fn.emit(Op(Add, U64, one, one, 0usize, Span { Start: shift + 24usize, End: shift + 30usize }))
+    v0 := fn.emit(Op(VecNew, Aggregate + 2usize, 0usize, 0usize, 0usize, Span { Start: shift + 25usize, End: shift + 28usize }))
+    fn.effect(Store, vslot, v0, 0usize, Span { Start: shift + 25usize, End: shift + 28usize })
+    vp := fn.emit(Op(SlotAddr, Aggregate + 2usize, vslot, 0usize, 0usize, Span { Start: shift + 25usize, End: shift + 28usize }))
+    fn.effect(VecPush, vp, sum, 0usize, Span { Start: shift + 26usize, End: shift + 31usize })
+    bx := fn.emit(Op(BoxNew, Aggregate + 1usize, sum, 0usize, 0usize, Span { Start: shift + 27usize, End: shift + 32usize }))
+    fn.effect(Store, bslot, bx, 0usize, Span { Start: shift + 27usize, End: shift + 32usize })
+    fn.effect(Call, 2usize, 0usize, 0usize, Span { Start: shift + 33usize, End: shift + 39usize })
+    fn.effect(Call, 2usize, 0usize, 0usize, Span { Start: shift + 34usize, End: shift + 40usize })
+    fref := fn.emit(Op(FunctionRef, Aggregate, 2usize, 0usize, 0usize, Span { Start: shift + 35usize, End: shift + 41usize }))
+    fn.effect(Indirect, fref, 0usize, 0usize, Span { Start: shift + 36usize, End: shift + 42usize })
+    fn.effect(Drop, bslot, 0usize, 0usize, Span { Start: shift + 42usize, End: shift + 43usize })
+    fn.effect(Drop, vslot, 0usize, 0usize, Span { Start: shift + 43usize, End: shift + 44usize })
+    fn.effect(Return, 0usize, 0usize, 0usize, Span { Start: shift + 44usize, End: shift + 45usize })
+    p.Funcs.push(fn)
+
+    // Function 2: library function (unit 0).
+    lib := NewFunction(str.String.from("lib.helper"), 1usize, Void, 0usize)
+    lib.Declaration = Span { Start: 11usize, End: 25usize }
+    lib.caller_site = true
+    g0 := lib.label()
+    lib.start(g0, Span { Start: 11usize, End: 25usize })
+    lib.effect(Return, 0usize, 0usize, 0usize, Span { Start: 11usize, End: 25usize })
+    p.Funcs.push(lib)
+
+    // Pad to >= 32 functions so object_units splits into 2 units.
+    for i in 3usize..34usize {
+        pad := NewFunction(str.String.from("app.pad"), 0usize, Void, 0usize)
+        pad.Declaration = Span { Start: shift + 45usize, End: shift + 46usize }
+        p0 := pad.label()
+        pad.start(p0, Span { Start: shift + 45usize, End: shift + 46usize })
+        pad.effect(Return, 0usize, 0usize, 0usize, Span { Start: shift + 45usize, End: shift + 46usize })
+        p.Funcs.push(pad)
+    }
+    p.Entry = 0usize
+    return p
+}
+
+func has_ir_text(text: view[]u8, needle: view[]u8) -> bool {
+    match str.find(text, needle) {
+        Some(i) => return true
+        None => return false
+    }
+}
+
+// Shifting every byte offset in a file must leave non-zero debug object
+// units byte-identical while keeping unit zero's source tables exact.
+func test_object_units_shift_invariance() {
+    opts := zero[HostedCode]()
+    opts.StackCheck = true
+    p0 := make_shift_program(0usize)
+    p1 := make_shift_program(48usize)
+    u0 := Vec[str.String].new()
+    u1 := Vec[str.String].new()
+    p0.object_units(u0, opts, "", "aarch64-apple-macosx", 0usize)
+    p1.object_units(u1, opts, "", "aarch64-apple-macosx", 0usize)
+    expect(u0.len() == 2usize && u1.len() == 2usize)
+    expect(!u0.get(0usize).equals(u1.get(0usize).as_view()))
+    expect(u0.get(1usize).equals(u1.get(1usize).as_view()))
+    with unit0 := u0.get(0usize).as_view() {
+        expect(has_ir_text(unit0, "define hidden void @kern.trap.rel("))
+        expect(has_ir_text(unit0, "@locs.1 = hidden constant [3 x { i64, i64, ptr }]"))
+    }
+    with unit1 := u0.get(1usize).as_view() {
+        expect(has_ir_text(unit1, "declare hidden void @kern.trap.rel("))
+        expect(has_ir_text(unit1, "@locs.1 = external hidden constant [3 x { i64, i64, ptr }]"))
+        expect(has_ir_text(unit1, "call void @kern.trap.rel("))
+    }
+}

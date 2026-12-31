@@ -14,7 +14,7 @@ func result_name(o: edit[str.String], i: usize) {
 }
 
 impl Function {
-    func memory(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool) {
+    func memory(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, rel: RelSite) {
         op := s.op
         if op == Zero || (op == Construct && s.y == 0usize) {
             result_name(o, i)
@@ -90,7 +90,7 @@ impl Function {
             ref(o, "  %box", i)
             o.push_str(" = call ptr @box.alloc(")
             size_align(o, ty)
-            site_values(o, self.trap_file(s), s.at)
+            site_values_rel(o, self.trap_file(s), s.at, rel)
             o.push_str(")\n")
             if representation(layouts, ty).Size != 0usize {
                 o.push_str("  store ")

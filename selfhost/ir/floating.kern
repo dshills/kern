@@ -2,7 +2,7 @@ module ir
 import "std/str"
 
 impl Function {
-    func float_op(view self, o: edit[str.String], i: usize, s: Step) {
+    func float_op(view self, o: edit[str.String], i: usize, s: Step, rel: RelSite) {
         if s.op == Decimal {
             // LLVM accepts a decimal float only when it represents an
             // exact f32. Match the seed's decimal -> f64 -> f32 rounding.
@@ -15,7 +15,7 @@ impl Function {
         }
         src := self.code.as_view()[s.x].ty
         if s.op == FromFloat {
-            self.checked_float_cast(o, i, s, src)
+            self.checked_float_cast(o, i, s, src, rel)
             return
         }
         result_name(o, i)
@@ -42,7 +42,7 @@ impl Function {
     // Compare the truncated value with the half-open target range before
     // fptosi/fptoui. Widening an f32 is exact. Unordered comparisons also
     // reject NaN, and powers of two give exact endpoints even for u64.
-    func checked_float_cast(view self, o: edit[str.String], i: usize, s: Step, src: usize) {
+    func checked_float_cast(view self, o: edit[str.String], i: usize, s: Step, src: usize, rel: RelSite) {
         if src == Single {
             ref(o, "  %widefp", i)
             ref(o, " = fpext float %v", s.x)
@@ -70,7 +70,7 @@ impl Function {
         ref(o, ".0\n  %bad4.", i)
         ref(o, " = or i1 %below", i)
         ref(o, ", %above", i)
-        guard(o, self.trap_file(s), i, s, 4usize)
+        guard(o, self.trap_file(s), i, s, 4usize, rel)
         result_name(o, i)
         if unsigned(s.ty) { o.push_str("fptoui ") } else { o.push_str("fptosi ") }
         ref(o, "double %whole", i)

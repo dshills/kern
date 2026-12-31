@@ -32,13 +32,13 @@ func indexed_name(o: edit[str.String], prefix: view[]u8, kind: usize, i: usize) 
     ref(o, ".", i)
 }
 
-func guard(o: edit[str.String], file: usize, i: usize, s: Step, kind: usize) {
+func guard(o: edit[str.String], file: usize, i: usize, s: Step, kind: usize, rel: RelSite) {
     indexed_name(o, "\n  br i1 %bad", kind, i)
     indexed_name(o, ", label %fail", kind, i)
     indexed_name(o, ", label %pass", kind, i)
     indexed_name(o, "\nfail", kind, i)
     o.push_str(":\n")
-    trap_call(o, file, s.at, kind)
+    trap_call_rel(o, file, s.at, kind, rel)
     indexed_name(o, "pass", kind, i)
     o.push_str(":\n")
 }
@@ -48,7 +48,7 @@ func shift_amount(o: edit[str.String], i: usize, s: Step) {
 }
 
 impl Function {
-    func integer(view self, o: edit[str.String], i: usize, s: Step) {
+    func integer(view self, o: edit[str.String], i: usize, s: Step, rel: RelSite) {
         op := s.op
         src := self.code.as_view()[s.x].ty
         if op == Divide || op == Rem {
@@ -56,7 +56,7 @@ impl Function {
             o.push_str(" = icmp eq ")
             value(o, src, s.y)
             o.push_str(", 0")
-            guard(o, self.trap_file(s), i, s, 2usize)
+            guard(o, self.trap_file(s), i, s, 2usize, rel)
             if !unsigned(src) {
                 ref(o, "  %min", i)
                 o.push_str(" = icmp eq ")
@@ -69,11 +69,11 @@ impl Function {
                 ref(o, ", -1\n  %bad1.", i)
                 ref(o, " = and i1 %min", i)
                 ref(o, ", %minusone", i)
-                guard(o, self.trap_file(s), i, s, 1usize)
+                guard(o, self.trap_file(s), i, s, 1usize, rel)
             }
         }
         if op == Narrow || op == Truncate {
-            conversion(o, self.trap_file(s), i, s, src)
+            conversion(o, self.trap_file(s), i, s, src, rel)
             return
         }
         shift := op == ShiftLeft || op == ShiftRight
@@ -81,7 +81,7 @@ impl Function {
             ref(o, "  %bad3.", i)
             ref(o, " = icmp uge i32 %v", s.y)
             ref(o, ", ", width(src))
-            guard(o, self.trap_file(s), i, s, 3usize)
+            guard(o, self.trap_file(s), i, s, 3usize, rel)
             if width(src) != 32usize {
                 ref(o, "  %amount", i)
                 if width(src) < 32usize { o.push_str(" = trunc ") } else { o.push_str(" = zext ") }
@@ -110,7 +110,7 @@ impl Function {
             o.push_str(" = icmp ne ")
             value(o, src, s.x)
             ref(o, ", %back", i)
-            guard(o, self.trap_file(s), i, s, 1usize)
+            guard(o, self.trap_file(s), i, s, 1usize, rel)
         }
         o.push(10u8)
     }
@@ -186,7 +186,7 @@ func Conversion(src: usize, dst: usize, truncate_bits: bool) -> usize {
     return Narrow
 }
 
-func conversion(o: edit[str.String], file: usize, i: usize, s: Step, src: usize) {
+func conversion(o: edit[str.String], file: usize, i: usize, s: Step, src: usize, rel: RelSite) {
     from := width(src)
     to := width(s.ty)
     if s.op == Narrow {
@@ -220,7 +220,7 @@ func conversion(o: edit[str.String], file: usize, i: usize, s: Step, src: usize)
             o.push_str(", ")
             o.push_u64(limit)
         }
-        guard(o, file, i, s, 4usize)
+        guard(o, file, i, s, 4usize, rel)
     }
     result_name(o, i)
     if from == to {

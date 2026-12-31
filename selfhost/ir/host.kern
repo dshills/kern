@@ -387,7 +387,7 @@ impl Function {
         return true
     }
 
-    func host_call(view self, o: edit[str.String], id: usize, i: usize, s: Step) {
+    func host_call(view self, o: edit[str.String], id: usize, i: usize, s: Step, loc: usize) {
         h := signature(s.x)
         for j in 0usize..s.z {
             arg := self.Args.as_view()[s.y + j]
@@ -456,7 +456,7 @@ impl Function {
         }
         if h.location {
             if s.z != 0usize { o.push_str(", ") }
-            self.site_pointer(o, id, i)
+            self.site_pointer(o, id, i, loc)
         }
         o.push_str(")\n")
         if host_pointer(h.result) { wrap_pointer(o, i, s.ty) }
@@ -465,6 +465,12 @@ impl Function {
             ref(o, "icmp ne i32 %flag", i)
             o.push_str(", 0\n")
         }
+    }
+    func needs_site(view self, s: Step, sites: view[CallSites]) -> bool {
+        if s.op == Call || s.op == CallAddr { return sites.direct.as_view()[s.x] }
+        if indirect_call(s.op) { return self.dispatch(s, sites) }
+        if s.op == HostCall { return signature(s.x).location }
+        return handle_location(s.op) || s.op == Spawn || s.op == NewScope || (s.op >= SysAlloc && s.op <= SysFree)
     }
 }
 
@@ -498,19 +504,42 @@ impl Program {
         }
         for id in 0usize..self.Funcs.len() {
             if part.count > 1usize && self.Funcs.get(id).Omitted { continue }
-            if !part.contains(unit, id, self.Entry, self.Funcs.get(id).CName.len() != 0usize) && !part.imports(unit, id) { continue }
+            local := part.contains(unit, id, self.Entry, self.Funcs.get(id).CName.len() != 0usize) || part.imports(unit, id)
+            if !local && !(part.split_sites && unit == 0usize) { continue }
             with fn := self.Funcs.get(id) {
                 if fn.caller_site { continue }
+                if part.split_sites {
+                    count := 0usize
+                    for i in 0usize..fn.code.len() {
+                        if fn.needs_site(fn.code.as_view()[i], sites) { count = count + 1usize }
+                    }
+                    if count == 0usize { continue }
+                    ref(o, "@locs.", id)
+                    if unit != 0usize {
+                        ref(o, " = external hidden constant [", count)
+                        o.push_str(" x { i64, i64, ptr }]\n")
+                        continue
+                    }
+                    if local { o.push_str(" = private constant [") } else { o.push_str(" = hidden constant [") }
+                    o.push_u64(u64(count))
+                    o.push_str(" x { i64, i64, ptr }] [")
+                    first := true
+                    for i in 0usize..fn.code.len() {
+                        s := fn.code.as_view()[i]
+                        if !fn.needs_site(s, sites) { continue }
+                        if !first { o.push_str(", ") }
+                        ref(o, "{ i64, i64, ptr } { i64 ", s.at.Start)
+                        ref(o, ", i64 ", s.at.End)
+                        ref(o, ", ptr @file.", source_file(fn.File, s))
+                        o.push_str(" }")
+                        first = false
+                    }
+                    o.push_str("]\n")
+                    continue
+                }
                 for i in 0usize..fn.code.len() {
                     s := fn.code.as_view()[i]
-                    if s.op == Call || s.op == CallAddr {
-                        if !sites.direct.as_view()[s.x] { continue }
-                    } else if indirect_call(s.op) {
-                        if !fn.dispatch(s, sites) { continue }
-                    } else if s.op == HostCall {
-                        h := signature(s.x)
-                        if !h.location { continue }
-                    } else if !handle_location(s.op) && s.op != Spawn && s.op != NewScope && (s.op < SysAlloc || s.op > SysFree) { continue }
+                    if !fn.needs_site(s, sites) { continue }
                     ref(o, "@loc.", id)
                     ref(o, ".", i)
                     ref(o, " = private constant { i64, i64, ptr } { i64 ", s.at.Start)
