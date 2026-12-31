@@ -1,0 +1,49 @@
+empty 0..0 len=0 empty=true match_bounds=true
+single:before 0..0 len=0 empty=true match_bounds=true
+single:eq 0..1 len=1 empty=false match_bounds=true
+single:after 1..1 len=0 empty=true match_bounds=true
+dups:before 0..0 len=0 empty=true match_bounds=true
+dups:10 0..2 len=2 empty=false match_bounds=true
+dups:15 2..2 len=0 empty=true match_bounds=true
+dups:20 2..5 len=3 empty=false match_bounds=true
+dups:25 5..5 len=0 empty=true match_bounds=true
+dups:30 5..6 len=1 empty=false match_bounds=true
+dups:35 6..6 len=0 empty=true match_bounds=true
+dups:40 6..8 len=2 empty=false match_bounds=true
+dups:after 8..8 len=0 empty=true match_bounds=true
+alleq:before 0..0 len=0 empty=true match_bounds=true
+alleq:eq 0..4 len=4 empty=false match_bounds=true
+alleq:after 4..4 len=0 empty=true match_bounds=true
+desc:before 0..0 len=0 empty=true match_bounds=true
+desc:40 0..2 len=2 empty=false match_bounds=true
+desc:35 2..2 len=0 empty=true match_bounds=true
+desc:30 2..4 len=2 empty=false match_bounds=true
+desc:25 4..4 len=0 empty=true match_bounds=true
+desc:20 4..5 len=1 empty=false match_bounds=true
+desc:10 5..6 len=1 empty=false match_bounds=true
+desc:after 6..6 len=0 empty=true match_bounds=true
+rec:before 0..0 len=0 empty=true match_bounds=true tags=[]
+rec:-5 0..1 len=1 empty=false match_bounds=true tags=[1]
+rec:0 1..4 len=3 empty=false match_bounds=true tags=[10,20,30]
+rec:between 4..4 len=0 empty=true match_bounds=true tags=[]
+rec:4 4..6 len=2 empty=false match_bounds=true tags=[99,100]
+rec:after 6..6 len=0 empty=true match_bounds=true tags=[]
+dec:0s 0..3 len=3 empty=false match_bounds=true
+dec:10s_absent 3..3 len=0 empty=true match_bounds=true
+dec:20s 3..6 len=3 empty=false match_bounds=true
+dec:30s_absent 6..6 len=0 empty=true match_bounds=true
+dec:40s 6..7 len=1 empty=false match_bounds=true
+dec:50s_absent 7..7 len=0 empty=true match_bounds=true
+cmp:empty 0..0 ok=true
+cmp:single_eq 0..1 ok=true
+cmp:single_absent 0..0 ok=true
+cmp:4096:before 0..0 ok=true
+cmp:4096:first 0..8 ok=true
+cmp:4096:mid 2048..2056 ok=true
+cmp:4096:gap 2056..2056 ok=true
+cmp:4096:last 4088..4096 ok=true
+cmp:4096:after 4096..4096 ok=true
+cmp:flat:before 0..0 ok=true
+cmp:flat:all 0..4096 ok=true
+cmp:flat:after 4096..4096 ok=true
+range:inv len=0 empty=true

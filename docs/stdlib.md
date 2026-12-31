@@ -38,6 +38,9 @@ Use the same comparator as `sort.by` on a sorted view of Copy values.
 `lower_bound` finds the first possible insertion index, `upper_bound` the
 index past the last equivalent element, and `binary_search` returns the first
 equivalent index as an `Option[usize]`. The bounds can equal the slice length.
+`r := search.equal_range(xs, key, less)` gives both bounds. The slice
+`xs[r.lo:r.hi]` contains all matches. If no element matches, both bounds
+equal the insertion index and `r.is_empty()` is true.
 Each search uses logarithmically many comparisons and allocates nothing.
 
 ## Queues
@@ -585,7 +588,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/ppm` | Hosted & freestanding | Binary P6 pixmap headers and packed RGB images. |
 | `std/pack` | Hosted & freestanding | `Reader` and `Writer` for fixed-width big-endian and little-endian integers in caller buffers |
 | `std/path` | Hosted & freestanding | Lexical POSIX path splitting, joining and normalization, without file access. `join` and `normalize` allocate and have `try_` forms. |
-| `std/search` | Hosted & freestanding | `lower_bound`, `upper_bound` and `binary_search` on sorted views of Copy values, without allocation |
+| `std/search` | Hosted & freestanding | `lower_bound`, `upper_bound`, `equal_range` and `binary_search` on sorted views of Copy values, without allocation |
 | `std/sort` | Hosted & freestanding | `sort.by`, an unstable in-place sort of Copy values with O(n log n) worst-case time and constant extra space |
 | `std/spatial` | Hosted & freestanding | Axis-aligned boxes, rays and their intersection intervals, over `std/geometry` vectors |
 | `std/window` | Hosted & freestanding | Moving mean of up to 4,194,304 recent `i32` samples in caller-owned storage, with an exact `i64` sum and constant-time updates. |

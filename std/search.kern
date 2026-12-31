@@ -64,3 +64,41 @@ func binary_search[T: Copy](xs: view[]T, key: T, less: func(T, T) -> bool) -> Op
     }
     return None
 }
+
+// Range is a half-open index interval `[lo..hi)` into a searched sequence view,
+// with `lo <= hi <= len(xs)`. It is empty when `lo == hi`, in which case `lo`
+// is the insertion index where `key` can be inserted without violating order.
+struct Range { lo: usize; hi: usize }
+
+impl Range {
+    // len returns the number of elements in the range (`hi - lo`, or `0` when
+    // `hi <= lo`).
+    func len(view self) -> usize {
+        if self.hi <= self.lo { return 0usize }
+        return self.hi - self.lo
+    }
+
+    // is_empty reports whether the range contains no elements (`lo >= hi`).
+    func is_empty(view self) -> bool {
+        return self.lo >= self.hi
+    }
+}
+
+// equal_range returns the half-open index range `Range { lo, hi }` of all
+// elements in `xs` equivalent to `key` under `less`
+// (`!less(x, key) && !less(key, x)`).
+//
+// When `xs` is ordered under `less`, `lo == lower_bound(xs, key, less)` and
+// `hi == upper_bound(xs, key, less)`: if no equivalent element exists, the
+// returned range is empty (`lo == hi`) at the insertion index where `key`
+// could be inserted without violating order; otherwise `xs[r.lo : r.hi]` is
+// the contiguous slice of all elements equivalent to `key`.
+func equal_range[T: Copy](xs: view[]T, key: T, less: func(T, T) -> bool) -> Range {
+    lo := lower_bound[T](xs, key, less)
+    if lo >= len(xs) || less(key, xs[lo]) {
+        return Range { lo: lo, hi: lo }
+    }
+    next := lo + 1usize
+    hi := next + upper_bound[T](xs[next:len(xs)], key, less)
+    return Range { lo: lo, hi: hi }
+}

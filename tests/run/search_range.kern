@@ -1,0 +1,273 @@
+//! phase: 6
+//! expect: output
+module search_range
+import "std/search"
+import "std/sort"
+
+struct Record { key: i64; tag: u64 }
+struct Counted { key: i64; ops: RawPtr[u64] }
+
+func less_i64(a: i64, b: i64) -> bool { return a < b }
+func greater_i64(a: i64, b: i64) -> bool { return a > b }
+func less_record(a: Record, b: Record) -> bool { return a.key < b.key }
+func less_decade(a: i64, b: i64) -> bool { return (a / 10i64) < (b / 10i64) }
+
+contract { requires "returns a null sentinel pointer never dereferenced" }
+func null_u64_ptr() -> RawPtr[u64] {
+    unsafe { return ptr_null[u64]() }
+}
+
+contract { requires "any non-null ops pointer targets a live aligned u64 counter in the caller" }
+func less_counted(a: Counted, b: Counted) -> bool {
+    unsafe {
+        if ptr_addr(a.ops) != 0usize {
+            n := ptr_load[u64](a.ops)
+            ptr_store[u64](a.ops, n + 1u64)
+        } else if ptr_addr(b.ops) != 0usize {
+            n := ptr_load[u64](b.ops)
+            ptr_store[u64](b.ops, n + 1u64)
+        }
+    }
+    return a.key < b.key
+}
+
+func print_range(label: view[]u8, r: search.Range, lb: usize, ub: usize) {
+    print_str(label)
+    print_str(" ")
+    print_u64(u64(r.lo))
+    print_str("..")
+    print_u64(u64(r.hi))
+    print_str(" len=")
+    print_u64(u64(r.len()))
+    print_str(" empty=")
+    print_bool(r.is_empty())
+    print_str(" match_bounds=")
+    print_bool(r.lo == lb && r.hi == ub)
+    println()
+}
+
+func probe_i64(label: view[]u8, xs: view[]i64, key: i64, less: func(i64, i64) -> bool) {
+    r := search.equal_range[i64](xs, key, less)
+    lb := search.lower_bound[i64](xs, key, less)
+    ub := search.upper_bound[i64](xs, key, less)
+    // Verify the subslice xs[r.lo:r.hi] consists solely of elements equivalent to key.
+    var all_eq: bool = false
+    with sub := xs[r.lo:r.hi] {
+        all_eq = len(sub) == r.len()
+        var i: usize = 0usize
+        while i < len(sub) {
+            if less(sub[i], key) || less(key, sub[i]) {
+                all_eq = false
+            }
+            i = i + 1usize
+        }
+    }
+    print_range(label, r, lb, ub)
+    if !all_eq {
+        print_str("FAIL equiv ")
+        print_str(label)
+        println()
+    }
+}
+
+func probe_record(label: view[]u8, xs: view[]Record, key: Record) {
+    r := search.equal_range[Record](xs, key, less_record)
+    lb := search.lower_bound[Record](xs, key, less_record)
+    ub := search.upper_bound[Record](xs, key, less_record)
+    print_str(label)
+    print_str(" ")
+    print_u64(u64(r.lo))
+    print_str("..")
+    print_u64(u64(r.hi))
+    print_str(" len=")
+    print_u64(u64(r.len()))
+    print_str(" empty=")
+    print_bool(r.is_empty())
+    print_str(" match_bounds=")
+    print_bool(r.lo == lb && r.hi == ub)
+    print_str(" tags=[")
+    with sub := xs[r.lo:r.hi] {
+        var i: usize = 0usize
+        while i < len(sub) {
+            if i > 0usize { print_str(",") }
+            print_u64(sub[i].tag)
+            i = i + 1usize
+        }
+    }
+    print_str("]")
+    println()
+}
+
+func ceil_log2_plus1(n: usize) -> u64 {
+    // Returns ceil(log2(n + 1)), i.e. the bit length of n.
+    var k: u64 = 0u64
+    var x: usize = n
+    while x > 0usize {
+        x = x >> 1u32
+        k = k + 1u64
+    }
+    return k
+}
+
+contract { requires "ops_vec has at least one live u64 element for the duration of the call" }
+func check_counted(label: view[]u8, xs: view[]Counted, key: i64, want_lo: usize, want_hi: usize, ops_vec: edit[Vec[u64]]) {
+    ops_ptr := ops_vec.ptr_at(0usize)
+    unsafe { ptr_store[u64](ops_ptr, 0u64) }
+    r := search.equal_range[Counted](xs, Counted { key: key, ops: ops_ptr }, less_counted)
+    var cmp_eq: u64 = 0u64
+    unsafe { cmp_eq = ptr_load[u64](ops_ptr) }
+
+    // Cross-check against lower_bound and upper_bound without counting them into cmp_eq.
+    lb := search.lower_bound[Counted](xs, Counted { key: key, ops: null_u64_ptr() }, less_counted)
+    ub := search.upper_bound[Counted](xs, Counted { key: key, ops: null_u64_ptr() }, less_counted)
+
+    b := ceil_log2_plus1(len(xs))
+    // Logarithmic upper bound: at most 2 * ceil(log2(n + 1)) + 1 comparisons
+    // (0 for empty, and at most ceil(log2(n + 1)) + 1 when absent).
+    var limit: u64 = 0u64
+    var min_cmp: u64 = 0u64
+    if len(xs) > 0usize {
+        min_cmp = 1u64
+        if r.is_empty() {
+            limit = b + 1u64
+        } else {
+            limit = 2u64 * b + 1u64
+        }
+    }
+    ok := r.lo == want_lo && r.hi == want_hi && r.lo == lb && r.hi == ub && cmp_eq >= min_cmp && cmp_eq <= limit
+    print_str(label)
+    print_str(" ")
+    print_u64(u64(r.lo))
+    print_str("..")
+    print_u64(u64(r.hi))
+    print_str(" ok=")
+    print_bool(ok)
+    if !ok {
+        print_str(" cmp=")
+        print_u64(cmp_eq)
+        print_str(" limit=")
+        print_u64(limit)
+    }
+    println()
+}
+
+func main() {
+    // 1. Empty slice.
+    empty := Vec[i64].new()
+    probe_i64("empty", empty.as_view(), 0i64, less_i64)
+
+    // 2. Singleton slice: before, equal, after.
+    single := [10i64]
+    probe_i64("single:before", single, 5i64, less_i64)
+    probe_i64("single:eq", single, 10i64, less_i64)
+    probe_i64("single:after", single, 15i64, less_i64)
+
+    // 3. Duplicates at start, middle, end, plus absent keys at every gap.
+    dups := [10i64, 10i64, 20i64, 20i64, 20i64, 30i64, 40i64, 40i64]
+    probe_i64("dups:before", dups, 5i64, less_i64)
+    probe_i64("dups:10", dups, 10i64, less_i64)
+    probe_i64("dups:15", dups, 15i64, less_i64)
+    probe_i64("dups:20", dups, 20i64, less_i64)
+    probe_i64("dups:25", dups, 25i64, less_i64)
+    probe_i64("dups:30", dups, 30i64, less_i64)
+    probe_i64("dups:35", dups, 35i64, less_i64)
+    probe_i64("dups:40", dups, 40i64, less_i64)
+    probe_i64("dups:after", dups, 50i64, less_i64)
+
+    // 4. All-equal slice.
+    alleq := [7i64, 7i64, 7i64, 7i64]
+    probe_i64("alleq:before", alleq, 6i64, less_i64)
+    probe_i64("alleq:eq", alleq, 7i64, less_i64)
+    probe_i64("alleq:after", alleq, 8i64, less_i64)
+
+    // 5. Descending order (matching std/sort.by with greater_i64).
+    desc := Vec[i64].new()
+    desc.push(20i64)
+    desc.push(40i64)
+    desc.push(30i64)
+    desc.push(10i64)
+    desc.push(30i64)
+    desc.push(40i64)
+    sort.by[i64](desc.as_edit(), greater_i64)
+    with dv := desc.as_view() {
+        probe_i64("desc:before", dv, 50i64, greater_i64)
+        probe_i64("desc:40", dv, 40i64, greater_i64)
+        probe_i64("desc:35", dv, 35i64, greater_i64)
+        probe_i64("desc:30", dv, 30i64, greater_i64)
+        probe_i64("desc:25", dv, 25i64, greater_i64)
+        probe_i64("desc:20", dv, 20i64, greater_i64)
+        probe_i64("desc:10", dv, 10i64, greater_i64)
+        probe_i64("desc:after", dv, 0i64, greater_i64)
+    }
+
+    // 6. Comparator equivalence: struct ordered by key field only.
+    recs := [Record { key: -5i64, tag: 1u64 }, Record { key: 0i64, tag: 10u64 }, Record { key: 0i64, tag: 20u64 }, Record { key: 0i64, tag: 30u64 }, Record { key: 4i64, tag: 99u64 }, Record { key: 4i64, tag: 100u64 }]
+    probe_record("rec:before", recs, Record { key: -9i64, tag: 0u64 })
+    probe_record("rec:-5", recs, Record { key: -5i64, tag: 555u64 })
+    probe_record("rec:0", recs, Record { key: 0i64, tag: 777u64 })
+    probe_record("rec:between", recs, Record { key: 2i64, tag: 0u64 })
+    probe_record("rec:4", recs, Record { key: 4i64, tag: 888u64 })
+    probe_record("rec:after", recs, Record { key: 9i64, tag: 0u64 })
+
+    // 7. Coarse equivalence classes: integers grouped by decade (a / 10).
+    decades := [0i64, 3i64, 9i64, 20i64, 24i64, 29i64, 41i64]
+    probe_i64("dec:0s", decades, 5i64, less_decade)
+    probe_i64("dec:10s_absent", decades, 17i64, less_decade)
+    probe_i64("dec:20s", decades, 25i64, less_decade)
+    probe_i64("dec:30s_absent", decades, 33i64, less_decade)
+    probe_i64("dec:40s", decades, 48i64, less_decade)
+    probe_i64("dec:50s_absent", decades, 50i64, less_decade)
+
+    // 8. Logarithmic comparison counts on empty, singleton, large duplicates, and large all-equal.
+    ops := Vec[u64].new()
+    ops.push(0u64)
+
+    empty_c := Vec[Counted].new()
+    check_counted("cmp:empty", empty_c.as_view(), 0i64, 0usize, 0usize, ops)
+
+    single_c := Vec[Counted].new()
+    single_c.push(Counted { key: 10i64, ops: null_u64_ptr() })
+    check_counted("cmp:single_eq", single_c.as_view(), 10i64, 0usize, 1usize, ops)
+    check_counted("cmp:single_absent", single_c.as_view(), 5i64, 0usize, 0usize, ops)
+
+    // 4096 elements: 512 distinct even keys (0, 2, 4, ..., 1022), each repeated 8 times.
+    big := Vec[Counted].new()
+    var g: usize = 0usize
+    while g < 512usize {
+        var rep: usize = 0usize
+        while rep < 8usize {
+            big.push(Counted { key: i64(g * 2usize), ops: null_u64_ptr() })
+            rep = rep + 1usize
+        }
+        g = g + 1usize
+    }
+    with bv := big.as_view() {
+        check_counted("cmp:4096:before", bv, -1i64, 0usize, 0usize, ops)
+        check_counted("cmp:4096:first", bv, 0i64, 0usize, 8usize, ops)
+        check_counted("cmp:4096:mid", bv, 512i64, 2048usize, 2056usize, ops)
+        check_counted("cmp:4096:gap", bv, 513i64, 2056usize, 2056usize, ops)
+        check_counted("cmp:4096:last", bv, 1022i64, 4088usize, 4096usize, ops)
+        check_counted("cmp:4096:after", bv, 1024i64, 4096usize, 4096usize, ops)
+    }
+
+    // 4096 identical elements.
+    flat := Vec[Counted].new()
+    var k: usize = 0usize
+    while k < 4096usize {
+        flat.push(Counted { key: 42i64, ops: null_u64_ptr() })
+        k = k + 1usize
+    }
+    with fv := flat.as_view() {
+        check_counted("cmp:flat:before", fv, 41i64, 0usize, 0usize, ops)
+        check_counted("cmp:flat:all", fv, 42i64, 0usize, 4096usize, ops)
+        check_counted("cmp:flat:after", fv, 43i64, 4096usize, 4096usize, ops)
+    }
+
+    // 9. Defensive Range methods on an inverted manual Range.
+    inv := search.Range { lo: 5usize, hi: 2usize }
+    print_str("range:inv len=")
+    print_u64(u64(inv.len()))
+    print_str(" empty=")
+    print_bool(inv.is_empty())
+    println()
+}
