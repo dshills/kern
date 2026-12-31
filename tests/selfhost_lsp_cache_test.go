@@ -115,5 +115,15 @@ func TestSelfhostLSPRecheck(t *testing.T) {
 	compare(printing, false)
 	write("kern.mod", manifest)
 	compare(printing, true)
+
+	// A value edit in an unsaved caller can reuse the successful generic
+	// check. A type change may publish a new diagnostic in the library.
+	write(lib, library+"func Dup[T](x: view[T]) -> T { return copy(x) }\n")
+	caller := body + "func main() { x := Box.new(1u8); y := lib.Dup(x) }\n"
+	compare(caller, true)
+	compare(strings.Replace(caller, "1u8", "200u8", 1), true)
+	compare(strings.Replace(caller, "1u8", "256u8", 1), false)
+	compare(strings.Replace(caller, "Box.new", "Mutex.new", 1), false)
+	compare(caller, true)
 	stop(hot)
 }
