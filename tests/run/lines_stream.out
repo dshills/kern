@@ -1,0 +1,17 @@
+empty: 0 bytes, 0 lines, 1 partitions, 0 wrong
+only_lf: 1 bytes, 1 lines, 1 partitions, 0 wrong
+only_cr: 1 bytes, 1 lines, 1 partitions, 0 wrong
+only_nul: 1 bytes, 1 lines, 1 partitions, 0 wrong
+only_crlf: 2 bytes, 1 lines, 2 partitions, 0 wrong
+empty_lines_mixed: 7 bytes, 5 lines, 64 partitions, 0 wrong
+cr_clusters: 8 bytes, 3 lines, 128 partitions, 0 wrong
+mixed_term_eof: 9 bytes, 3 lines, 256 partitions, 0 wrong
+mixed_crlf_eof: 9 bytes, 3 lines, 256 partitions, 0 wrong
+mixed_unterm_eof: 10 bytes, 4 lines, 512 partitions, 0 wrong
+nul_terminators: 9 bytes, 3 lines, 256 partitions, 0 wrong
+nul_between_cr_lf: 10 bytes, 4 lines, 512 partitions, 0 wrong
+swar_boundary: 10 bytes, 2 lines, 512 partitions, 0 wrong
+exhaustive feed: 341 inputs, 2341 partitions, 4012 lines, 0 wrong
+exhaustive read_line: 341 inputs, 2341 partitions, 4012 lines, 0 wrong
+compaction splits: 1 inputs, 128 partitions, 640 lines, 0 wrong
+reused buffer: 8 inputs, 8 partitions, 10 lines, 0 wrong

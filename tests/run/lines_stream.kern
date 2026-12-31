@@ -1,0 +1,398 @@
+//! phase: 6
+//! expect: output lines_stream
+// Cross-check std/lines.Cursor on complete input against std/io.LineBuf fed
+// all short chunk partitions of the same bytes, via both feed/next_line/
+// take_rest and read_line over a partitioned io.Reader. Covers mixed LF,
+// CRLF, bare CR, consecutive CRs, empty lines, embedded NUL, empty feeds,
+// compaction across LineBuf's 4096-byte threshold, and terminated vs
+// unterminated EOF.
+module t
+import "std/io"
+import "std/lines"
+
+struct Tally {
+    inputs: u64
+    partitions: u64
+    lines: u64
+    bad: u64
+}
+
+func tally_new() -> Tally {
+    return Tally { inputs: 0u64, partitions: 0u64, lines: 0u64, bad: 0u64 }
+}
+
+func note(t: edit[Tally], ok: bool) {
+    if !ok { t.bad = t.bad + 1u64 }
+}
+
+func equal_bytes(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// collect_cursor collects all lines produced by std/lines.Cursor on complete
+// input and checks cursor offset invariants along the way.
+func collect_cursor(input: view[]u8, dst: edit[Vec[lines.Line]], t: edit[Tally]) {
+    dst.clear()
+    cur := lines.Cursor.new()
+    pos := 0usize
+    while true {
+        match cur.next(input) {
+            Some(l) => {
+                note(t, l.lo == pos)
+                note(t, l.lo <= l.hi && l.hi + l.terminator <= len(input))
+                note(t, cur.at == l.hi + l.terminator)
+                if l.terminator == 0usize {
+                    note(t, cur.at == len(input))
+                }
+                pos = cur.at
+                dst.push(l)
+            }
+            None => {
+                note(t, pos == len(input) && cur.at == len(input))
+                break
+            }
+        }
+    }
+    match cur.next(input) {
+        Some(l) => note(t, false)
+        None => note(t, cur.at == len(input))
+    }
+}
+
+// PartitionReader yields input in the exact chunk boundaries given by mask:
+// bit i set means end a chunk after byte i.
+struct PartitionReader {
+    buf: [16]u8
+    len: usize
+    pos: usize
+    mask: usize
+}
+
+func partition_reader(input: view[]u8, mask: usize) -> PartitionReader {
+    expect(len(input) <= 16usize)
+    var buf: [16]u8 = zero()
+    for i in 0usize..len(input) { buf[i] = input[i] }
+    return PartitionReader { buf: buf, len: len(input), pos: 0usize, mask: mask }
+}
+
+impl io.Reader for PartitionReader {
+    func read(edit self, dst: edit[]u8) -> Result[usize, io.IoErr] {
+        if len(dst) == 0usize || self.pos >= self.len { return Ok(0usize) }
+        end := self.pos + 1usize
+        while end < self.len && ((self.mask >> u32(end - 1usize)) & 1usize) == 0usize {
+            end = end + 1usize
+        }
+        n := end - self.pos
+        if n > len(dst) { n = len(dst) }
+        for i in 0usize..n { dst[i] = self.buf[self.pos + i] }
+        self.pos = self.pos + n
+        return Ok(n)
+    }
+}
+
+// check_feed_partition feeds input into LineBuf using the chunk boundaries in
+// mask, draining all complete lines after each chunk and calling take_rest at
+// EOF. It verifies exact bytes, earliest-chunk delivery, pending() counts, and
+// unchanged output buffers when no line is ready.
+// The mask starts at prefix_len. The prefix and first chunk arrive together.
+func check_feed_partition(
+    lb: edit[io.LineBuf],
+    input: view[]u8,
+    want: view[]lines.Line,
+    prefix_len: usize,
+    mask: usize,
+    empty_feeds: bool,
+    t: edit[Tally],
+) {
+    line := Vec[u8].new()
+    idx := 0usize
+    consumed := 0usize
+    n := len(input)
+
+    if empty_feeds {
+        lb.feed("")
+        line.push(63u8)
+        note(t, !lb.next_line(line) && line.len() == 1usize)
+        line.clear()
+        note(t, lb.pending() == 0usize)
+    }
+
+    if n > 0usize {
+        chunk_lo := 0usize
+        rem := mask
+        for i in prefix_len..n {
+            cut := i + 1usize == n || (rem & 1usize) != 0usize
+            rem = rem >> 1u32
+            if cut {
+                chunk_hi := i + 1usize
+                lb.feed(input[chunk_lo:chunk_hi])
+                if empty_feeds { lb.feed("") }
+                while true {
+                    line.clear()
+                    if !lb.next_line(line) {
+                        note(t, line.len() == 0usize)
+                        break
+                    }
+                    if idx >= len(want) {
+                        note(t, false)
+                    } else {
+                        w := want[idx]
+                        note(t, w.terminator > 0usize)
+                        note(t, w.hi + w.terminator <= chunk_hi)
+                        note(t, equal_bytes(line.as_view(), input[w.lo:w.hi]))
+                        consumed = w.hi + w.terminator
+                        idx = idx + 1usize
+                        t.lines = t.lines + 1u64
+                    }
+                }
+                note(t, lb.pending() == chunk_hi - consumed)
+                if idx < len(want) {
+                    nw := want[idx]
+                    note(t, nw.terminator == 0usize || nw.hi + nw.terminator > chunk_hi)
+                }
+                chunk_lo = chunk_hi
+            }
+        }
+    }
+
+    // EOF: take_rest must yield the final unterminated line iff Cursor had one.
+    line.clear()
+    got_rest := lb.take_rest(line)
+    if idx < len(want) {
+        w := want[idx]
+        note(t, got_rest && w.terminator == 0usize)
+        note(t, equal_bytes(line.as_view(), input[w.lo:w.hi]))
+        idx = idx + 1usize
+        t.lines = t.lines + 1u64
+    } else {
+        note(t, !got_rest && line.len() == 0usize)
+    }
+    note(t, idx == len(want))
+    note(t, lb.pending() == 0usize)
+
+    // Repeated EOF calls must return false without mutating line.
+    line.clear()
+    line.push(63u8)
+    note(t, !lb.next_line(line) && line.len() == 1usize)
+    note(t, !lb.take_rest(line) && line.len() == 1usize)
+    t.partitions = t.partitions + 1u64
+}
+
+// check_read_line_partition drives LineBuf.read_line over PartitionReader for
+// the same chunk partition and compares every returned line with Cursor.
+func check_read_line_partition(
+    input: view[]u8,
+    want: view[]lines.Line,
+    mask: usize,
+    t: edit[Tally],
+) {
+    r := partition_reader(input, mask)
+    lb := io.LineBuf.new()
+    line := Vec[u8].new()
+    idx := 0usize
+    while true {
+        line.clear()
+        match lb.read_line(r, line) {
+            Ok(more) => {
+                if !more {
+                    note(t, line.len() == 0usize)
+                    break
+                }
+                if idx >= len(want) {
+                    note(t, false)
+                } else {
+                    w := want[idx]
+                    note(t, equal_bytes(line.as_view(), input[w.lo:w.hi]))
+                    idx = idx + 1usize
+                    t.lines = t.lines + 1u64
+                }
+            }
+            Err(e) => {
+                note(t, false)
+                break
+            }
+        }
+    }
+    note(t, idx == len(want))
+    note(t, lb.pending() == 0usize)
+
+    // A read_line past EOF must return Ok(false) and leave line untouched.
+    line.clear()
+    line.push(63u8)
+    match lb.read_line(r, line) {
+        Ok(more) => note(t, !more && line.len() == 1usize)
+        Err(e) => note(t, false)
+    }
+    t.partitions = t.partitions + 1u64
+}
+
+func partition_count(n: usize) -> usize {
+    if n <= 1usize { return 1usize }
+    return 1usize << u32(n - 1usize)
+}
+
+func report_case(label: view[]u8, n: usize, line_count: usize, parts: usize, bad: u64) {
+    print_str(label)
+    print_str(": ")
+    print_u64(u64(n))
+    print_str(" bytes, ")
+    print_u64(u64(line_count))
+    print_str(" lines, ")
+    print_u64(u64(parts))
+    print_str(" partitions, ")
+    print_u64(bad)
+    print_str(" wrong")
+    println()
+}
+
+func report_tally(label: view[]u8, t: Tally) {
+    print_str(label)
+    print_str(": ")
+    print_u64(t.inputs)
+    print_str(" inputs, ")
+    print_u64(t.partitions)
+    print_str(" partitions, ")
+    print_u64(t.lines)
+    print_str(" lines, ")
+    print_u64(t.bad)
+    print_str(" wrong")
+    println()
+}
+
+func check_case(label: view[]u8, input: view[]u8) {
+    t := tally_new()
+    want := Vec[lines.Line].new()
+    collect_cursor(input, want, t)
+    parts := partition_count(len(input))
+    with w := want.as_view() {
+        for mask in 0usize..parts {
+            lb := io.LineBuf.new()
+            check_feed_partition(lb, input, w, 0usize, mask, mask % 7usize == 0usize, t)
+            check_read_line_partition(input, w, mask, t)
+        }
+    }
+    report_case(label, len(input), want.len(), parts, t.bad)
+}
+
+// check_short_exhaustive tests every byte sequence of length 0..=max_len over
+// {CR, LF, 'a', NUL} across every chunk partition of that sequence.
+func check_short_exhaustive(max_len: usize) {
+    alphabet := [13u8, 10u8, 97u8, 0u8]
+    feed_tally := tally_new()
+    read_tally := tally_new()
+    want := Vec[lines.Line].new()
+    var buf: [8]u8 = zero()
+    total := 1usize
+    for n in 0usize..max_len + 1usize {
+        parts := partition_count(n)
+        for code in 0usize..total {
+            rest := code
+            for i in 0usize..n {
+                buf[i] = alphabet[rest % 4usize]
+                rest = rest / 4usize
+            }
+            with input := buf[0usize:n] {
+                collect_cursor(input, want, feed_tally)
+                feed_tally.inputs = feed_tally.inputs + 1u64
+                read_tally.inputs = read_tally.inputs + 1u64
+                with w := want.as_view() {
+                    for mask in 0usize..parts {
+                        lb := io.LineBuf.new()
+                        check_feed_partition(lb, input, w, 0usize, mask, false, feed_tally)
+                        check_read_line_partition(input, w, mask, read_tally)
+                    }
+                }
+            }
+        }
+        total = total * 4usize
+    }
+    report_tally("exhaustive feed", feed_tally)
+    report_tally("exhaustive read_line", read_tally)
+}
+
+// check_compaction_splits feeds a 4096-byte line (with embedded NUL and bare
+// CR) followed by a dense 8-byte tail in all 128 chunk partitions. Including
+// the first chunk of the tail in the initial feed leaves self.start >= 4096
+// un-reset after the first line is consumed, so the next chunk forces LineBuf
+// compaction—including directly between the CR and LF of a split CRLF.
+func check_compaction_splits(tail: view[]u8) {
+    prefix_len := 4097usize
+    full := Vec[u8].new()
+    for i in 0usize..4096usize {
+        if i % 17usize == 0usize {
+            full.push(0u8)
+        } else if i % 13usize == 0usize {
+            full.push(13u8)
+        } else {
+            full.push(97u8)
+        }
+    }
+    full.push(10u8)
+    full.extend(tail)
+
+    t := tally_new()
+    want := Vec[lines.Line].new()
+    with input := full.as_view() {
+        collect_cursor(input, want, t)
+        t.inputs = 1u64
+        parts := partition_count(len(tail))
+        with w := want.as_view() {
+            for mask in 0usize..parts {
+                lb := io.LineBuf.new()
+                check_feed_partition(lb, input, w, prefix_len, mask, false, t)
+            }
+        }
+    }
+    report_tally("compaction splits", t)
+}
+
+// feed_reused runs one input through an existing LineBuf a byte at a time
+// and compares against a fresh Cursor, checking that EOF completely resets
+// LineBuf state (e.g. a trailing CR in stream 1 cannot pair with a leading
+// LF in stream 2).
+func feed_reused(lb: edit[io.LineBuf], input: view[]u8, t: edit[Tally]) {
+    want := Vec[lines.Line].new()
+    collect_cursor(input, want, t)
+    with w := want.as_view() {
+        check_feed_partition(lb, input, w, 0usize, partition_count(len(input)) - 1usize, false, t)
+    }
+    t.inputs = t.inputs + 1u64
+}
+
+func check_reuse() {
+    lb := io.LineBuf.new()
+    t := tally_new()
+    feed_reused(lb, "\r", t)
+    feed_reused(lb, "\n", t)
+    feed_reused(lb, "\r\n", t)
+    feed_reused(lb, "\x00\r", t)
+    feed_reused(lb, "\n\x00", t)
+    feed_reused(lb, "", t)
+    feed_reused(lb, "\r\x00\n\r", t)
+    feed_reused(lb, "a\r\nb", t)
+    report_tally("reused buffer", t)
+}
+
+func main() -> i32 {
+    check_case("empty", "")
+    check_case("only_lf", "\n")
+    check_case("only_cr", "\r")
+    check_case("only_nul", "\x00")
+    check_case("only_crlf", "\r\n")
+    check_case("empty_lines_mixed", "\n\r\n\n\r\n\r")
+    check_case("cr_clusters", "\r\r\n\r\r\r\n\r")
+    check_case("mixed_term_eof", "a\nb\r\nc\rd\n")
+    check_case("mixed_crlf_eof", "a\rb\n\r\n\x00\r\n")
+    check_case("mixed_unterm_eof", "a\r\n\nb\rc\r\nd")
+    check_case("nul_terminators", "\x00\n\x00\r\n\x00\r\x00\r")
+    check_case("nul_between_cr_lf", "\r\x00\n\r\r\n\n\r\x00\r")
+    check_case("swar_boundary", "\x00a\rbc\x00d\r\n\x00")
+    check_short_exhaustive(4usize)
+    check_compaction_splits("\r\n\x00\r\x00\n\n\r")
+    check_reuse()
+    return 0i32
+}
