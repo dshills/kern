@@ -262,6 +262,48 @@ func check_no_write_on_short() {
     println()
 }
 
+// Each value is the smallest positive unsigned number needing this many bytes.
+// Its wire form is zero or more continuation bytes followed by 1.
+// The same bytes encode a positive signed number for lengths 2 through 10.
+func check_windows() {
+    var buf: [16]u8 = zero()
+    for k in 0u32..10u32 {
+        v := 1u64 << (7u32 * k)
+        n := usize(k) + 1usize
+        signed := varint.zigzag_decode(v)
+        expect(varint.zigzag_encode(signed) == v)
+        for i in 0usize..16usize { buf[i] = 165u8 }
+        // Start after a complete two-byte value and keep it intact.
+        buf[0usize] = 128u8
+        buf[1usize] = 1u8
+        for cap in 0usize..n {
+            match varint.encode_i64(signed, buf[2usize:2usize + cap]) {
+                Some(written) => trap()
+                None => {}
+            }
+            expect(buf[0usize] == 128u8 && buf[1usize] == 1u8)
+            for i in 2usize..16usize { expect(buf[i] == 165u8) }
+        }
+        match varint.encode_i64(signed, buf[2usize:2usize + n]) {
+            Some(written) => expect(written == n)
+            None => trap()
+        }
+        for i in 2usize..1usize + n { expect(buf[i] == 128u8) }
+        expect(buf[1usize + n] == 1u8)
+        // The terminator is still in storage, outside each truncated view.
+        for cap in 0usize..n {
+            match varint.decode_u64(buf[2usize:2usize + cap]) {
+                Some(d) => trap()
+                None => {}
+            }
+            match varint.decode_i64(buf[2usize:2usize + cap]) {
+                Some(d) => trap()
+                None => {}
+            }
+        }
+    }
+}
+
 func check_tenth_byte_exhaustive() {
     var bad: u64 = 0u64
     var low_seq: [11]u8 = zero()
@@ -489,6 +531,7 @@ func main() {
 
     check_boundaries()
     check_no_write_on_short()
+    check_windows()
     check_tenth_byte_exhaustive()
     check_trailing_and_stream()
 }
