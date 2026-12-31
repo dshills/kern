@@ -1,0 +1,228 @@
+// std/stats: safe, allocation-free online summary statistics for finite f64
+// values. Imported with `import "std/stats"`.
+//
+// `Summary` maintains count, minimum, maximum, running mean, and M2 (the sum
+// of squared deviations from the mean) in O(1) space using Welford's
+// single-pass recurrence, and combines two disjoint summaries with the
+// Chan-Golub-LeVeque parallel update formula.
+//
+// Finite input precondition:
+// - Every observation passed to `push`, `extend`, or `from_slice` must be a
+//   finite IEEE-754 `f64` (`x - x == 0.0f64`, i.e., neither NaN nor
+//   +/-Infinity). Non-finite values violate the precondition: they never cause
+//   memory unsafety or traps, but they propagate NaN or Infinity into `mean`,
+//   `m2`, and variances, and NaN is ignored by IEEE-754 `<` / `>` min/max
+//   comparisons.
+// - `Summary` invariants are maintained by `Summary.new`, `Summary.from_slice`,
+//   `push`, `extend`, `merge`, and `stats.merge`. Mutating fields directly can
+//   break those invariants.
+//
+// Numerical limits:
+// - Count (`n`) is a `u64`. Pushing past `u64` max or merging counts whose sum
+//   exceeds `u64` max traps on checked integer overflow.
+// - Counts convert to `f64` exactly up to 2^53 (9,007,199,254,740,992). Above
+//   2^53, `f64(n)` rounds to the nearest representable `f64`, slightly
+//   perturbing update weights and variance divisors.
+// - Large offsets: Welford's update and Chan-Golub-LeVeque merging square only
+//   deviations from the mean rather than raw observations, avoiding the
+//   catastrophic cancellation of naive `sum(x^2)/n - mean^2` formulas.
+//   Accuracy is still bounded by the 53-bit `f64` significand of the inputs
+//   themselves: once `|mean| / |x - mean|` approaches 2^53, the deviations
+//   lose precision in the input values.
+// - Overflow: if `|x - mean|` or `|mean_b - mean_a|` exceeds DBL_MAX
+//   (~1.7977e308), differences overflow to +/-Infinity. If squared deviations
+//   or accumulated M2 exceed DBL_MAX (roughly `|x - mean| > 1.34e154` or
+//   `n * variance > 1.7977e308`), `m2` and variances overflow to +Infinity.
+// - Underflow: tiny deviations below ~1.49e-154 have squared deviations that
+//   underflow toward subnormals or `0.0f64`, so `m2` and variances may
+//   underflow to `0.0f64` for extremely small-scale data.
+// - Order dependence: in exact arithmetic, `merge` is associative and
+//   commutative and matches sequential `push`; under IEEE-754 rounding,
+//   different ingestion or merge orders can differ by a few ULPs.
+// - Non-negativity: `m2` and variance results are clamped at `0.0f64` so
+//   floating-point rounding never yields a negative variance or NaN from
+//   `sqrt`.
+module stats
+
+// Summary holds the O(1) online Welford state for a stream of finite `f64`
+// values. It is a plain `Copy` value and performs no heap allocation.
+struct Summary {
+    n: u64
+    avg: f64
+    sum_sq: f64
+    lo: f64
+    hi: f64
+}
+
+impl Summary {
+    // new returns an empty summary with count 0.
+    func new() -> Summary {
+        return Summary {
+            n: 0u64,
+            avg: 0.0f64,
+            sum_sq: 0.0f64,
+            lo: 0.0f64,
+            hi: 0.0f64
+        }
+    }
+
+    // from_slice returns the summary of every finite `f64` value in `xs`.
+    // Precondition: every element of `xs` is finite.
+    func from_slice(xs: view[]f64) -> Summary {
+        var s: Summary = Summary.new()
+        s.extend(xs)
+        return s
+    }
+
+    // push incorporates one finite `f64` observation via Welford's recurrence.
+    // Precondition: `x` is finite (`x - x == 0.0f64`).
+    // Traps overflow if `self.count()` is already `u64` max.
+    func push(edit self, x: f64) {
+        if self.n == 0u64 {
+            self.n = 1u64
+            self.avg = x
+            self.sum_sq = 0.0f64
+            self.lo = x
+            self.hi = x
+            return
+        }
+        self.n = self.n + 1u64
+        delta := x - self.avg
+        self.avg = self.avg + delta / f64(self.n)
+        delta2 := x - self.avg
+        next_m2 := self.sum_sq + delta * delta2
+        if next_m2 < 0.0f64 {
+            self.sum_sq = 0.0f64
+        } else {
+            self.sum_sq = next_m2
+        }
+        if x < self.lo { self.lo = x }
+        if x > self.hi { self.hi = x }
+    }
+
+    // extend incorporates every finite `f64` value in `xs` in order.
+    // Precondition: every element of `xs` is finite.
+    func extend(edit self, xs: view[]f64) {
+        for x in xs {
+            self.push(x)
+        }
+    }
+
+    // merge combines `other` into `self` in place using the Chan-Golub-LeVeque
+    // parallel formula for disjoint summaries.
+    // Precondition: both summaries were built from finite observations.
+    // Traps overflow if `self.count() + other.count()` exceeds `u64` max.
+    func merge(edit self, other: Summary) {
+        if other.n == 0u64 { return }
+        if self.n == 0u64 {
+            self.n = other.n
+            self.avg = other.avg
+            self.sum_sq = other.sum_sq
+            self.lo = other.lo
+            self.hi = other.hi
+            return
+        }
+        total := self.n + other.n
+        fa := f64(self.n)
+        fb := f64(other.n)
+        ft := f64(total)
+        delta := other.avg - self.avg
+        // Anchor the combined mean on the larger partition so imbalanced
+        // merges on large-offset streams take a small step from the heavier
+        // mean rather than a large step from the lighter one.
+        var combined_mean: f64 = 0.0f64
+        if self.n >= other.n {
+            combined_mean = self.avg + delta * (fb / ft)
+        } else {
+            combined_mean = other.avg - delta * (fa / ft)
+        }
+        // fa * fb <= (2^64)^2 (~3.4e38) << DBL_MAX, and w = (fa * fb) / ft <=
+        // 2^63 (~9.2e18). Multiplying `delta * (delta * w)` avoids spurious
+        // intermediate overflow of `delta * delta` when `w < 1` (n_a == n_b
+        // == 1) and improves underflow resistance for tiny `delta`.
+        w := (fa * fb) / ft
+        combined_m2 := self.sum_sq + other.sum_sq + delta * (delta * w)
+        if combined_m2 < 0.0f64 {
+            combined_m2 = 0.0f64
+        }
+        self.n = total
+        self.avg = combined_mean
+        self.sum_sq = combined_m2
+        if other.lo < self.lo { self.lo = other.lo }
+        if other.hi > self.hi { self.hi = other.hi }
+    }
+
+    // count returns the number of observations incorporated so far.
+    func count(view self) -> u64 { return self.n }
+
+    // is_empty reports whether no observations have been incorporated.
+    func is_empty(view self) -> bool { return self.n == 0u64 }
+
+    // mean returns the arithmetic mean, or `None` when the summary is empty.
+    func mean(view self) -> Option[f64] {
+        if self.n == 0u64 { return None }
+        return Some(self.avg)
+    }
+
+    // m2 returns the sum of squared deviations from the mean,
+    // `sum((x_i - mean)^2)`. Returns `0.0f64` when `count() <= 1`.
+    func m2(view self) -> f64 {
+        if self.n <= 1u64 { return 0.0f64 }
+        return self.sum_sq
+    }
+
+    // min returns the minimum observation, or `None` when the summary is empty.
+    func min(view self) -> Option[f64] {
+        if self.n == 0u64 { return None }
+        return Some(self.lo)
+    }
+
+    // max returns the maximum observation, or `None` when the summary is empty.
+    func max(view self) -> Option[f64] {
+        if self.n == 0u64 { return None }
+        return Some(self.hi)
+    }
+
+    // population_variance returns `M2 / n`, or `None` when the summary is empty.
+    func population_variance(view self) -> Option[f64] {
+        if self.n == 0u64 { return None }
+        v := self.sum_sq / f64(self.n)
+        if v < 0.0f64 { return Some(0.0f64) }
+        return Some(v)
+    }
+
+    // sample_variance returns `M2 / (n - 1)` (Bessel-corrected unbiased sample
+    // variance), or `None` when fewer than 2 observations exist.
+    func sample_variance(view self) -> Option[f64] {
+        if self.n < 2u64 { return None }
+        v := self.sum_sq / f64(self.n - 1u64)
+        if v < 0.0f64 { return Some(0.0f64) }
+        return Some(v)
+    }
+
+    // population_stddev returns `sqrt(population_variance)`, or `None` when the
+    // summary is empty.
+    func population_stddev(view self) -> Option[f64] {
+        match self.population_variance() {
+            Some(v) => return Some(sqrt(v))
+            None => return None
+        }
+    }
+
+    // sample_stddev returns `sqrt(sample_variance)`, or `None` when fewer than
+    // 2 observations exist.
+    func sample_stddev(view self) -> Option[f64] {
+        match self.sample_variance() {
+            Some(v) => return Some(sqrt(v))
+            None => return None
+        }
+    }
+}
+
+// merge returns the combined summary of `a` and `b` using the
+// Chan-Golub-LeVeque parallel formula without modifying either input.
+func merge(a: Summary, b: Summary) -> Summary {
+    var acc: Summary = a
+    acc.merge(b)
+    return acc
+}

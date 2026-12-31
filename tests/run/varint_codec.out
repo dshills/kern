@@ -1,0 +1,51 @@
+max_len=10
+u 0 len=1 bytes=[00] dec=0 read=1 ok=true
+u 1 len=1 bytes=[01] dec=1 read=1 ok=true
+u 127 len=1 bytes=[7f] dec=127 read=1 ok=true
+u 128 len=2 bytes=[80 01] dec=128 read=2 ok=true
+u 300 len=2 bytes=[ac 02] dec=300 read=2 ok=true
+u 16383 len=2 bytes=[ff 7f] dec=16383 read=2 ok=true
+u 16384 len=3 bytes=[80 80 01] dec=16384 read=3 ok=true
+u 2^63-1 len=9 bytes=[ff ff ff ff ff ff ff ff 7f] dec=9223372036854775807 read=9 ok=true
+u 2^63 len=10 bytes=[80 80 80 80 80 80 80 80 80 01] dec=9223372036854775808 read=10 ok=true
+u max len=10 bytes=[ff ff ff ff ff ff ff ff ff 01] dec=18446744073709551615 read=10 ok=true
+i 0 zz=0 len=1 bytes=[00] dec=0 read=1 ok=true
+i -1 zz=1 len=1 bytes=[01] dec=-1 read=1 ok=true
+i 1 zz=2 len=1 bytes=[02] dec=1 read=1 ok=true
+i -2 zz=3 len=1 bytes=[03] dec=-2 read=1 ok=true
+i 63 zz=126 len=1 bytes=[7e] dec=63 read=1 ok=true
+i -64 zz=127 len=1 bytes=[7f] dec=-64 read=1 ok=true
+i 64 zz=128 len=2 bytes=[80 01] dec=64 read=2 ok=true
+i -65 zz=129 len=2 bytes=[81 01] dec=-65 read=2 ok=true
+i 2^62-1 zz=9223372036854775806 len=9 bytes=[fe ff ff ff ff ff ff ff 7f] dec=4611686018427387903 read=9 ok=true
+i -2^62 zz=9223372036854775807 len=9 bytes=[ff ff ff ff ff ff ff ff 7f] dec=-4611686018427387904 read=9 ok=true
+i 2^62 zz=9223372036854775808 len=10 bytes=[80 80 80 80 80 80 80 80 80 01] dec=4611686018427387904 read=10 ok=true
+i -2^62-1 zz=9223372036854775809 len=10 bytes=[81 80 80 80 80 80 80 80 80 01] dec=-4611686018427387905 read=10 ok=true
+i max zz=18446744073709551614 len=10 bytes=[fe ff ff ff ff ff ff ff ff 01] dec=9223372036854775807 read=10 ok=true
+i min+1 zz=18446744073709551613 len=10 bytes=[fd ff ff ff ff ff ff ff ff 01] dec=-9223372036854775807 read=10 ok=true
+i min zz=18446744073709551615 len=10 bytes=[ff ff ff ff ff ff ff ff ff 01] dec=-9223372036854775808 read=10 ok=true
+reject empty u=true i=true
+reject unterm 1b 80 u=true i=true
+reject unterm 1b ff u=true i=true
+reject unterm 2b u=true i=true
+reject unterm 9b u=true i=true
+reject unterm 10b u=true i=true
+reject nonmin 0 2b u=true i=true
+reject nonmin 1 2b u=true i=true
+reject nonmin 127 2b u=true i=true
+reject nonmin 3b u=true i=true
+reject nonmin 3b trail u=true i=true
+reject nonmin 9b u=true i=true
+reject nonmin 10b 00 u=true i=true
+reject nonmin 10b ff00 u=true i=true
+reject overflow 10b 02 u=true i=true
+reject overflow 10b 7f u=true i=true
+reject overflow 11b 80 00 u=true i=true
+reject overflow 11b 81 01 u=true i=true
+boundaries u_bad=0 i_bad=0
+short_buf bad=0
+tenth_byte_exhaustive bad=0
+trail u0 val=0 read=1
+trail u300 val=300 read=2
+trail imin val=-9223372036854775808 read=10
+stream total=63 consumed=63 bad=0

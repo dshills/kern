@@ -1,0 +1,494 @@
+//! phase: 6
+//! expect: output varint_codec
+// std/varint: canonical unsigned LEB128 (u64) and ZigZag LEB128 (i64)
+// covering exact wire vectors, all 7-bit length boundaries, signed extrema,
+// no-write-on-short-buffer guarantees, exhaustive malformed 10th bytes,
+// unterminated/non-minimal/overflow rejections, and trailing-byte streaming.
+module t
+import "std/varint"
+
+func hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { return 48u8 + n }
+    return 87u8 + n
+}
+
+func print_hex(bs: view[]u8) {
+    var pair: [2]u8 = [0u8, 0u8]
+    for i in 0usize..len(bs) {
+        if i > 0usize { print_str(" ") }
+        b := bs[i]
+        pair[0usize] = hex_nibble(b >> 4u32)
+        pair[1usize] = hex_nibble(b & 15u8)
+        print_str(pair[0usize:2usize])
+    }
+}
+
+func show_u64(label: view[]u8, v: u64) {
+    var buf: [12]u8 = zero()
+    print_str(label)
+    print_str(" len=")
+    print_u64(u64(varint.encoded_len_u64(v)))
+    match varint.encode_u64(v, buf[0usize:12usize]) {
+        Some(n) => {
+            print_str(" bytes=[")
+            print_hex(buf[0usize:n])
+            print_str("]")
+            match varint.decode_u64(buf[0usize:n]) {
+                Some(d) => {
+                    print_str(" dec=")
+                    print_u64(d.value)
+                    print_str(" read=")
+                    print_u64(u64(d.len))
+                    print_str(" ok=")
+                    print_bool(d.value == v && d.len == n && n == varint.encoded_len_u64(v))
+                }
+                None => print_str(" dec=none")
+            }
+        }
+        None => print_str(" enc=none")
+    }
+    println()
+}
+
+func show_i64(label: view[]u8, v: i64) {
+    var buf: [12]u8 = zero()
+    print_str(label)
+    print_str(" zz=")
+    print_u64(varint.zigzag_encode(v))
+    print_str(" len=")
+    print_u64(u64(varint.encoded_len_i64(v)))
+    match varint.encode_i64(v, buf[0usize:12usize]) {
+        Some(n) => {
+            print_str(" bytes=[")
+            print_hex(buf[0usize:n])
+            print_str("]")
+            match varint.decode_i64(buf[0usize:n]) {
+                Some(d) => {
+                    print_str(" dec=")
+                    print_i64(d.value)
+                    print_str(" read=")
+                    print_u64(u64(d.len))
+                    print_str(" ok=")
+                    print_bool(d.value == v && d.len == n && n == varint.encoded_len_i64(v))
+                }
+                None => print_str(" dec=none")
+            }
+        }
+        None => print_str(" enc=none")
+    }
+    println()
+}
+
+func check_reject_both(label: view[]u8, src: view[]u8) {
+    var u_none: bool = false
+    var i_none: bool = false
+    match varint.decode_u64(src) {
+        Some(d) => u_none = false
+        None => u_none = true
+    }
+    match varint.decode_i64(src) {
+        Some(d) => i_none = false
+        None => i_none = true
+    }
+    print_str("reject ")
+    print_str(label)
+    print_str(" u=")
+    print_bool(u_none)
+    print_str(" i=")
+    print_bool(i_none)
+    println()
+}
+
+func check_boundaries() {
+    var u_bad: u64 = 0u64
+    var i_bad: u64 = 0u64
+    var buf: [16]u8 = zero()
+
+    // Unsigned 7-bit boundaries: 2^(7*k) - 1 has length k, 2^(7*k) has length k+1.
+    for k in 1u32..10u32 {
+        shift := k * 7u32
+        hi := 1u64 << shift
+        lo := hi - 1u64
+        need_lo := usize(k)
+        need_hi := usize(k + 1u32)
+
+        if varint.encoded_len_u64(lo) != need_lo { u_bad = u_bad + 1u64 }
+        if varint.encoded_len_u64(hi) != need_hi { u_bad = u_bad + 1u64 }
+
+        match varint.encode_u64(lo, buf[0usize:16usize]) {
+            Some(n) => {
+                if n != need_lo { u_bad = u_bad + 1u64 }
+                match varint.decode_u64(buf[0usize:n]) {
+                    Some(d) => if d.value != lo || d.len != need_lo { u_bad = u_bad + 1u64 }
+                    None => u_bad = u_bad + 1u64
+                }
+            }
+            None => u_bad = u_bad + 1u64
+        }
+
+        match varint.encode_u64(hi, buf[0usize:16usize]) {
+            Some(n) => {
+                if n != need_hi { u_bad = u_bad + 1u64 }
+                match varint.decode_u64(buf[0usize:n]) {
+                    Some(d) => if d.value != hi || d.len != need_hi { u_bad = u_bad + 1u64 }
+                    None => u_bad = u_bad + 1u64
+                }
+            }
+            None => u_bad = u_bad + 1u64
+        }
+    }
+
+    // Signed ZigZag boundaries: for k in 1..9,
+    //   pos_lo = 2^(7k-1) - 1  -> zz = 2^(7k) - 2 (len k)
+    //   neg_lo = -2^(7k-1)     -> zz = 2^(7k) - 1 (len k)
+    //   pos_hi = 2^(7k-1)      -> zz = 2^(7k)     (len k+1)
+    //   neg_hi = -2^(7k-1) - 1 -> zz = 2^(7k) + 1 (len k+1)
+    for k in 1u32..10u32 {
+        shift := k * 7u32 - 1u32
+        pos_hi := i64(1u64 << shift)
+        pos_lo := pos_hi - 1i64
+        neg_lo := 0i64 - pos_hi
+        neg_hi := neg_lo - 1i64
+        need_lo := usize(k)
+        need_hi := usize(k + 1u32)
+
+        vals := [pos_lo, neg_lo, pos_hi, neg_hi]
+        needs := [need_lo, need_lo, need_hi, need_hi]
+        for j in 0usize..4usize {
+            v := vals[j]
+            need := needs[j]
+            if varint.zigzag_decode(varint.zigzag_encode(v)) != v { i_bad = i_bad + 1u64 }
+            if varint.encoded_len_i64(v) != need { i_bad = i_bad + 1u64 }
+            match varint.encode_i64(v, buf[0usize:16usize]) {
+                Some(n) => {
+                    if n != need { i_bad = i_bad + 1u64 }
+                    match varint.decode_i64(buf[0usize:n]) {
+                        Some(d) => if d.value != v || d.len != need { i_bad = i_bad + 1u64 }
+                        None => i_bad = i_bad + 1u64
+                    }
+                }
+                None => i_bad = i_bad + 1u64
+            }
+        }
+    }
+
+    print_str("boundaries u_bad=")
+    print_u64(u_bad)
+    print_str(" i_bad=")
+    print_u64(i_bad)
+    println()
+}
+
+func check_no_write_on_short() {
+    var bad: u64 = 0u64
+    var buf: [16]u8 = zero()
+    sentinel := 165u8
+
+    // Test every canonical length 1..=10 for both u64 and i64.
+    u_samples := [
+        0u64,
+        128u64,
+        16384u64,
+        2097152u64,
+        268435456u64,
+        34359738368u64,
+        4398046511104u64,
+        562949953421312u64,
+        72057594037927936u64,
+        18446744073709551615u64
+    ]
+    i_min := -9223372036854775807i64 - 1i64
+    i_samples := [
+        -1i64,
+        -65i64,
+        -8193i64,
+        -1048577i64,
+        -134217729i64,
+        -17179869185i64,
+        -2199023255553i64,
+        -281474976710657i64,
+        -36028797018963969i64,
+        i_min
+    ]
+
+    for idx in 0usize..10usize {
+        need := idx + 1usize
+        uv := u_samples[idx]
+        iv := i_samples[idx]
+
+        // Every cap < need must return None and leave every byte untouched.
+        for cap in 0usize..need {
+            for j in 0usize..16usize { buf[j] = sentinel }
+            match varint.encode_u64(uv, buf[0usize:cap]) {
+                Some(n) => bad = bad + 1u64
+                None => {}
+            }
+            for j in 0usize..16usize {
+                if buf[j] != sentinel { bad = bad + 1u64 }
+            }
+
+            for j in 0usize..16usize { buf[j] = sentinel }
+            match varint.encode_i64(iv, buf[0usize:cap]) {
+                Some(n) => bad = bad + 1u64
+                None => {}
+            }
+            for j in 0usize..16usize {
+                if buf[j] != sentinel { bad = bad + 1u64 }
+            }
+        }
+
+        // Exact cap == need and cap == 16 must succeed and preserve tail bytes.
+        for j in 0usize..16usize { buf[j] = sentinel }
+        match varint.encode_u64(uv, buf[0usize:need]) {
+            Some(n) => if n != need { bad = bad + 1u64 }
+            None => bad = bad + 1u64
+        }
+        for j in need..16usize {
+            if buf[j] != sentinel { bad = bad + 1u64 }
+        }
+
+        for j in 0usize..16usize { buf[j] = sentinel }
+        match varint.encode_i64(iv, buf[0usize:16usize]) {
+            Some(n) => if n != need { bad = bad + 1u64 }
+            None => bad = bad + 1u64
+        }
+        for j in need..16usize {
+            if buf[j] != sentinel { bad = bad + 1u64 }
+        }
+    }
+
+    print_str("short_buf bad=")
+    print_u64(bad)
+    println()
+}
+
+func check_tenth_byte_exhaustive() {
+    var bad: u64 = 0u64
+    var low_seq: [11]u8 = zero()
+    var high_seq: [11]u8 = zero()
+    for i in 0usize..9usize {
+        low_seq[i] = 128u8
+        high_seq[i] = 255u8
+    }
+    low_seq[10usize] = 0u8
+    high_seq[10usize] = 1u8
+
+    i_min := -9223372036854775807i64 - 1i64
+    for b_idx in 0u32..256u32 {
+        b := truncate[u8](b_idx)
+        low_seq[9usize] = b
+        high_seq[9usize] = b
+
+        if b == 1u8 {
+            // Only 0x01 is valid as the 10th byte (both 10-byte and 11-byte with trailing byte).
+            match varint.decode_u64(low_seq[0usize:10usize]) {
+                Some(d) => if d.value != 9223372036854775808u64 || d.len != 10usize { bad = bad + 1u64 }
+                None => bad = bad + 1u64
+            }
+            match varint.decode_u64(low_seq[0usize:11usize]) {
+                Some(d) => if d.value != 9223372036854775808u64 || d.len != 10usize { bad = bad + 1u64 }
+                None => bad = bad + 1u64
+            }
+            match varint.decode_i64(low_seq[0usize:10usize]) {
+                Some(d) => if d.value != 4611686018427387904i64 || d.len != 10usize { bad = bad + 1u64 }
+                None => bad = bad + 1u64
+            }
+            match varint.decode_u64(high_seq[0usize:10usize]) {
+                Some(d) => if d.value != 18446744073709551615u64 || d.len != 10usize { bad = bad + 1u64 }
+                None => bad = bad + 1u64
+            }
+            match varint.decode_i64(high_seq[0usize:11usize]) {
+                Some(d) => if d.value != i_min || d.len != 10usize { bad = bad + 1u64 }
+                None => bad = bad + 1u64
+            }
+        } else {
+            // 0x00 (non-minimal), 0x02..0x7f (overflow), 0x80..0xff (continuation/overflow)
+            // must all be rejected in both 10-byte and 11-byte slices.
+            match varint.decode_u64(low_seq[0usize:10usize]) {
+                Some(d) => bad = bad + 1u64
+                None => {}
+            }
+            match varint.decode_u64(low_seq[0usize:11usize]) {
+                Some(d) => bad = bad + 1u64
+                None => {}
+            }
+            match varint.decode_i64(low_seq[0usize:10usize]) {
+                Some(d) => bad = bad + 1u64
+                None => {}
+            }
+            match varint.decode_u64(high_seq[0usize:10usize]) {
+                Some(d) => bad = bad + 1u64
+                None => {}
+            }
+            match varint.decode_u64(high_seq[0usize:11usize]) {
+                Some(d) => bad = bad + 1u64
+                None => {}
+            }
+            match varint.decode_i64(high_seq[0usize:11usize]) {
+                Some(d) => bad = bad + 1u64
+                None => {}
+            }
+        }
+    }
+
+    print_str("tenth_byte_exhaustive bad=")
+    print_u64(bad)
+    println()
+}
+
+func check_trailing_and_stream() {
+    var stream: [96]u8 = zero()
+    var pos: usize = 0usize
+
+    i_min := -9223372036854775807i64 - 1i64
+    i_max := 9223372036854775807i64
+
+    // Trailing bytes after single values (including high-bit and zero bytes).
+    match varint.decode_u64("\x00\xff\x80\x01") {
+        Some(d) => {
+            print_str("trail u0 val=")
+            print_u64(d.value)
+            print_str(" read=")
+            print_u64(u64(d.len))
+            println()
+        }
+        None => { print_str("trail u0 none"); println() }
+    }
+
+    match varint.decode_u64("\xac\x02\xde\xad\xbe\xef") {
+        Some(d) => {
+            print_str("trail u300 val=")
+            print_u64(d.value)
+            print_str(" read=")
+            print_u64(u64(d.len))
+            println()
+        }
+        None => { print_str("trail u300 none"); println() }
+    }
+
+    match varint.decode_i64("\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x80\x00\xff") {
+        Some(d) => {
+            print_str("trail imin val=")
+            print_i64(d.value)
+            print_str(" read=")
+            print_u64(u64(d.len))
+            println()
+        }
+        None => { print_str("trail imin none"); println() }
+    }
+
+    // Encode a mixed stream of u64 and i64 values back-to-back, followed by 2 sentinel tail bytes.
+    u_vals := [0u64, 127u64, 128u64, 300u64, 9223372036854775807u64, 9223372036854775808u64, 18446744073709551615u64]
+    i_vals := [0i64, -1i64, 1i64, -64i64, 64i64, -65i64, i_max, i_min]
+
+    for k in 0usize..7usize {
+        match varint.encode_u64(u_vals[k], stream[pos:94usize]) {
+            Some(n) => pos = pos + n
+            None => {}
+        }
+    }
+    for k in 0usize..8usize {
+        match varint.encode_i64(i_vals[k], stream[pos:94usize]) {
+            Some(n) => pos = pos + n
+            None => {}
+        }
+    }
+    encoded_total := pos
+    stream[pos] = 202u8
+    stream[pos + 1usize] = 254u8
+    full_len := pos + 2usize
+
+    // Decode the entire stream from the front and verify exact cursor advance and tail.
+    var cur: usize = 0usize
+    var stream_bad: u64 = 0u64
+    for k in 0usize..7usize {
+        match varint.decode_u64(stream[cur:full_len]) {
+            Some(d) => {
+                if d.value != u_vals[k] { stream_bad = stream_bad + 1u64 }
+                cur = cur + d.len
+            }
+            None => stream_bad = stream_bad + 1u64
+        }
+    }
+    for k in 0usize..8usize {
+        match varint.decode_i64(stream[cur:full_len]) {
+            Some(d) => {
+                if d.value != i_vals[k] { stream_bad = stream_bad + 1u64 }
+                cur = cur + d.len
+            }
+            None => stream_bad = stream_bad + 1u64
+        }
+    }
+    if cur != encoded_total { stream_bad = stream_bad + 1u64 }
+    if stream[cur] != 202u8 || stream[cur + 1usize] != 254u8 { stream_bad = stream_bad + 1u64 }
+
+    print_str("stream total=")
+    print_u64(u64(encoded_total))
+    print_str(" consumed=")
+    print_u64(u64(cur))
+    print_str(" bad=")
+    print_u64(stream_bad)
+    println()
+}
+
+func main() {
+    print_str("max_len=")
+    print_u64(u64(varint.max_len))
+    println()
+
+    // Canonical unsigned LEB128 vectors.
+    show_u64("u 0", 0u64)
+    show_u64("u 1", 1u64)
+    show_u64("u 127", 127u64)
+    show_u64("u 128", 128u64)
+    show_u64("u 300", 300u64)
+    show_u64("u 16383", 16383u64)
+    show_u64("u 16384", 16384u64)
+    show_u64("u 2^63-1", 9223372036854775807u64)
+    show_u64("u 2^63", 9223372036854775808u64)
+    show_u64("u max", 18446744073709551615u64)
+
+    // Canonical ZigZag signed LEB128 vectors including extrema.
+    i_min := -9223372036854775807i64 - 1i64
+    i_max := 9223372036854775807i64
+    show_i64("i 0", 0i64)
+    show_i64("i -1", -1i64)
+    show_i64("i 1", 1i64)
+    show_i64("i -2", -2i64)
+    show_i64("i 63", 63i64)
+    show_i64("i -64", -64i64)
+    show_i64("i 64", 64i64)
+    show_i64("i -65", -65i64)
+    show_i64("i 2^62-1", 4611686018427387903i64)
+    show_i64("i -2^62", -4611686018427387904i64)
+    show_i64("i 2^62", 4611686018427387904i64)
+    show_i64("i -2^62-1", -4611686018427387905i64)
+    show_i64("i max", i_max)
+    show_i64("i min+1", i_min + 1i64)
+    show_i64("i min", i_min)
+
+    // Reject empty, unterminated, non-minimal, and overflow forms.
+    check_reject_both("empty", "")
+    check_reject_both("unterm 1b 80", "\x80")
+    check_reject_both("unterm 1b ff", "\xff")
+    check_reject_both("unterm 2b", "\x80\x80")
+    check_reject_both("unterm 9b", "\xff\xff\xff\xff\xff\xff\xff\xff\xff")
+    check_reject_both("unterm 10b", "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80")
+    check_reject_both("nonmin 0 2b", "\x80\x00")
+    check_reject_both("nonmin 1 2b", "\x81\x00")
+    check_reject_both("nonmin 127 2b", "\xff\x00")
+    check_reject_both("nonmin 3b", "\x80\x80\x00")
+    check_reject_both("nonmin 3b trail", "\x80\x00\x01")
+    check_reject_both("nonmin 9b", "\xff\xff\xff\xff\xff\xff\xff\xff\x00")
+    check_reject_both("nonmin 10b 00", "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00")
+    check_reject_both("nonmin 10b ff00", "\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00")
+    check_reject_both("overflow 10b 02", "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02")
+    check_reject_both("overflow 10b 7f", "\xff\xff\xff\xff\xff\xff\xff\xff\xff\x7f")
+    check_reject_both("overflow 11b 80 00", "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00")
+    check_reject_both("overflow 11b 81 01", "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x81\x01")
+
+    check_boundaries()
+    check_no_write_on_short()
+    check_tenth_byte_exhaustive()
+    check_trailing_and_stream()
+}

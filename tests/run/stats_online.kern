@@ -1,0 +1,313 @@
+//! phase: 6
+//! expect: output
+module stats_online
+import "std/stats"
+import "std/str"
+
+func abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { return -x }
+    return x
+}
+
+func is_finite(x: f64) -> bool {
+    return x - x == 0.0f64
+}
+
+func near(actual: f64, expected: f64, tol: f64) -> bool {
+    return is_finite(actual) && abs_f64(actual - expected) <= tol
+}
+
+func is_none(o: Option[f64]) -> bool {
+    match o {
+        None => return true
+        Some(v) => return false
+    }
+}
+
+func opt_near(o: Option[f64], expected: f64, tol: f64) -> bool {
+    match o {
+        Some(v) => return near(v, expected, tol)
+        None => return false
+    }
+}
+
+func show_f64(v: f64) {
+    s := str.String.new()
+    s.push_f64(v)
+    print_str(s.as_view())
+}
+
+func check_opt(label: view[]u8, field: view[]u8, o: Option[f64], expected: f64, tol: f64) -> bool {
+    if opt_near(o, expected, tol) { return true }
+    print_str("FAIL ")
+    print_str(label)
+    print_str(".")
+    print_str(field)
+    print_str(" got=")
+    match o {
+        Some(v) => show_f64(v)
+        None => print_str("None")
+    }
+    print_str(" expected=")
+    show_f64(expected)
+    println()
+    return false
+}
+
+func check_f64(label: view[]u8, field: view[]u8, actual: f64, expected: f64, tol: f64) -> bool {
+    if near(actual, expected, tol) { return true }
+    print_str("FAIL ")
+    print_str(label)
+    print_str(".")
+    print_str(field)
+    print_str(" got=")
+    show_f64(actual)
+    print_str(" expected=")
+    show_f64(expected)
+    println()
+    return false
+}
+
+func verify_nonempty(
+    label: view[]u8,
+    s: stats.Summary,
+    want_n: u64,
+    want_mean: f64,
+    want_m2: f64,
+    want_min: f64,
+    want_max: f64,
+    want_pvar: f64,
+    want_svar: Option[f64],
+    tol: f64
+) {
+    var ok: bool = true
+    if s.count() != want_n || s.is_empty() {
+        print_str("FAIL ")
+        print_str(label)
+        print_str(".count got=")
+        print_u64(s.count())
+        println()
+        ok = false
+    }
+    if !check_opt(label, "mean", s.mean(), want_mean, tol) { ok = false }
+    if !check_f64(label, "m2", s.m2(), want_m2, tol) { ok = false }
+    if !check_opt(label, "min", s.min(), want_min, tol) { ok = false }
+    if !check_opt(label, "max", s.max(), want_max, tol) { ok = false }
+    if !check_opt(label, "pvar", s.population_variance(), want_pvar, tol) { ok = false }
+    if !check_opt(label, "psd", s.population_stddev(), sqrt(want_pvar), tol) { ok = false }
+    match want_svar {
+        Some(sv) => {
+            if !check_opt(label, "svar", s.sample_variance(), sv, tol) { ok = false }
+            if !check_opt(label, "ssd", s.sample_stddev(), sqrt(sv), tol) { ok = false }
+        }
+        None => {
+            if !is_none(s.sample_variance()) || !is_none(s.sample_stddev()) {
+                print_str("FAIL ")
+                print_str(label)
+                print_str(".svar expected None")
+                println()
+                ok = false
+            }
+        }
+    }
+    print_str(label)
+    if ok {
+        print_str(" ok")
+    } else {
+        print_str(" fail")
+    }
+    println()
+}
+
+func main() {
+    // 1. Empty summary and empty + empty merge.
+    empty := stats.Summary.new()
+    empty_ok := empty.count() == 0u64 &&
+        empty.is_empty() &&
+        empty.m2() == 0.0f64 &&
+        is_none(empty.mean()) &&
+        is_none(empty.min()) &&
+        is_none(empty.max()) &&
+        is_none(empty.population_variance()) &&
+        is_none(empty.sample_variance()) &&
+        is_none(empty.population_stddev()) &&
+        is_none(empty.sample_stddev())
+    print_str("empty ")
+    print_bool(empty_ok)
+    println()
+
+    empty_merged := stats.merge(empty, stats.Summary.new())
+    empty_merged_ok := empty_merged.count() == 0u64 &&
+        empty_merged.is_empty() &&
+        empty_merged.m2() == 0.0f64 &&
+        is_none(empty_merged.mean()) &&
+        is_none(empty_merged.min()) &&
+        is_none(empty_merged.max()) &&
+        is_none(empty_merged.population_variance()) &&
+        is_none(empty_merged.sample_variance())
+    print_str("empty_merge ")
+    print_bool(empty_merged_ok)
+    println()
+
+    empty_vec := Vec[f64].new()
+    empty_slice := stats.Summary.from_slice(empty_vec.as_view())
+    print_str("empty_from_slice ")
+    print_bool(empty_slice.is_empty() && empty_slice.count() == 0u64 && is_none(empty_slice.mean()))
+    println()
+
+    // 2. Singleton summaries (positive and negative).
+    var single_pos: stats.Summary = stats.Summary.new()
+    single_pos.push(42.5f64)
+    verify_nonempty("singleton_pos", single_pos, 1u64, 42.5f64, 0.0f64, 42.5f64, 42.5f64, 0.0f64, None, 0.0f64)
+
+    var single_neg: stats.Summary = stats.Summary.new()
+    single_neg.push(-7.25f64)
+    verify_nonempty("singleton_neg", single_neg, 1u64, -7.25f64, 0.0f64, -7.25f64, -7.25f64, 0.0f64, None, 0.0f64)
+
+    // 3. Repeated identical values (exact binary and non-binary 0.1).
+    rep_exact_vals := [3.25f64, 3.25f64, 3.25f64, 3.25f64, 3.25f64]
+    rep_exact := stats.Summary.from_slice(rep_exact_vals)
+    verify_nonempty("repeated_exact", rep_exact, 5u64, 3.25f64, 0.0f64, 3.25f64, 3.25f64, 0.0f64, Some(0.0f64), 0.0f64)
+
+    var rep_tenth: stats.Summary = stats.Summary.new()
+    for k in 0usize..100usize {
+        rep_tenth.push(0.1f64)
+    }
+    verify_nonempty("repeated_tenth", rep_tenth, 100u64, 0.1f64, 0.0f64, 0.1f64, 0.1f64, 0.0f64, Some(0.0f64), 0.0f64)
+
+    // 4. Negative values (all-negative and mixed-sign).
+    // [-10, -4, -4, -2]: mean=-5, devs=(-5,1,1,3), M2=36, pvar=9, svar=12.
+    neg_all_vals := [-10.0f64, -4.0f64, -4.0f64, -2.0f64]
+    neg_all := stats.Summary.from_slice(neg_all_vals)
+    verify_nonempty("negative_all", neg_all, 4u64, -5.0f64, 36.0f64, -10.0f64, -2.0f64, 9.0f64, Some(12.0f64), 0.000000000001f64)
+
+    // [-3, -1, 0, 1, 3]: mean=0, M2=20, pvar=4, svar=5.
+    neg_mixed_vals := [-3.0f64, -1.0f64, 0.0f64, 1.0f64, 3.0f64]
+    neg_mixed := stats.Summary.from_slice(neg_mixed_vals)
+    verify_nonempty("negative_mixed", neg_mixed, 5u64, 0.0f64, 20.0f64, -3.0f64, 3.0f64, 4.0f64, Some(5.0f64), 0.000000000001f64)
+
+    // 5. Large offsets (catastrophic cancellation tests).
+    // 1e9 + {4, 7, 13, 16}: mean=1e9+10, devs=(-6,-3,3,6), M2=90, pvar=22.5, svar=30.
+    base9 := 1000000000.0f64
+    large9_vals := [base9 + 4.0f64, base9 + 7.0f64, base9 + 13.0f64, base9 + 16.0f64]
+    large9 := stats.Summary.from_slice(large9_vals)
+    verify_nonempty("large_offset_1e9", large9, 4u64, base9 + 10.0f64, 90.0f64, base9 + 4.0f64, base9 + 16.0f64, 22.5f64, Some(30.0f64), 0.0000000001f64)
+
+    // 1e12 + {1..10}: mean=1e12+5.5, M2=82.5, pvar=8.25, svar=82.5/9.
+    base12 := 1000000000000.0f64
+    var large12: stats.Summary = stats.Summary.new()
+    for i in 1u64..11u64 {
+        large12.push(base12 + f64(i))
+    }
+    verify_nonempty("large_offset_1e12", large12, 10u64, base12 + 5.5f64, 82.5f64, base12 + 1.0f64, base12 + 10.0f64, 8.25f64, Some(82.5f64 / 9.0f64), 0.0000001f64)
+
+    // 6. Merged partitions.
+    // 6a. Identity merges with empty on left and right.
+    m_left_empty := stats.merge(empty, neg_all)
+    verify_nonempty("merge_empty_left", m_left_empty, 4u64, -5.0f64, 36.0f64, -10.0f64, -2.0f64, 9.0f64, Some(12.0f64), 0.000000000001f64)
+    m_right_empty := stats.merge(neg_all, empty)
+    verify_nonempty("merge_empty_right", m_right_empty, 4u64, -5.0f64, 36.0f64, -10.0f64, -2.0f64, 9.0f64, Some(12.0f64), 0.000000000001f64)
+
+    // 6b. Two singletons merged: [2.0] and [6.0] -> mean=4, M2=8, pvar=4, svar=8.
+    var s2: stats.Summary = stats.Summary.new()
+    s2.push(2.0f64)
+    var s6: stats.Summary = stats.Summary.new()
+    s6.push(6.0f64)
+    m_two_single := stats.merge(s2, s6)
+    verify_nonempty("merge_two_singletons", m_two_single, 2u64, 4.0f64, 8.0f64, 2.0f64, 6.0f64, 4.0f64, Some(8.0f64), 0.000000000001f64)
+    // Pure merge leaves inputs unchanged.
+    print_str("merge_preserves_inputs ")
+    print_bool(s2.count() == 1u64 && s6.count() == 1u64)
+    println()
+
+    // 6c. 12-value dataset partitioned in multiple ways, compared against exact
+    // known results and sequential Welford.
+    // Values: [-8, -5, -2, -1, 0, 1, 2, 3, 5, 7, 10, 12]
+    // sum = 24, n = 12, mean = 2.0
+    // devs = (-10,-7,-4,-3,-2,-1,0,1,3,5,8,10)
+    // M2 = 100+49+16+9+4+1+0+1+9+25+64+100 = 378.0
+    // pvar = 378 / 12 = 31.5, svar = 378 / 11
+    full := [-8.0f64, -5.0f64, -2.0f64, -1.0f64, 0.0f64, 1.0f64, 2.0f64, 3.0f64, 5.0f64, 7.0f64, 10.0f64, 12.0f64]
+    seq_full := stats.Summary.from_slice(full)
+    verify_nonempty("seq_12", seq_full, 12u64, 2.0f64, 378.0f64, -8.0f64, 12.0f64, 31.5f64, Some(378.0f64 / 11.0f64), 0.000000000001f64)
+
+    // Two-way split (5 + 7) merged forward and reversed.
+    p_a_vals := [-8.0f64, -5.0f64, -2.0f64, -1.0f64, 0.0f64]
+    p_b_vals := [1.0f64, 2.0f64, 3.0f64, 5.0f64, 7.0f64, 10.0f64, 12.0f64]
+    p_a := stats.Summary.from_slice(p_a_vals)
+    p_b := stats.Summary.from_slice(p_b_vals)
+    m_ab := stats.merge(p_a, p_b)
+    verify_nonempty("merge_2way_ab", m_ab, 12u64, 2.0f64, 378.0f64, -8.0f64, 12.0f64, 31.5f64, Some(378.0f64 / 11.0f64), 0.000000000001f64)
+    m_ba := stats.merge(p_b, p_a)
+    verify_nonempty("merge_2way_ba", m_ba, 12u64, 2.0f64, 378.0f64, -8.0f64, 12.0f64, 31.5f64, Some(378.0f64 / 11.0f64), 0.000000000001f64)
+
+    // Three-way uneven split (1 + 8 + 3) testing associativity ((c1+c2)+c3 vs c1+(c2+c3)).
+    c1_vals := [-8.0f64]
+    c2_vals := [-5.0f64, -2.0f64, -1.0f64, 0.0f64, 1.0f64, 2.0f64, 3.0f64, 5.0f64]
+    c3_vals := [7.0f64, 10.0f64, 12.0f64]
+    c1 := stats.Summary.from_slice(c1_vals)
+    c2 := stats.Summary.from_slice(c2_vals)
+    c3 := stats.Summary.from_slice(c3_vals)
+    m_left_assoc := stats.merge(stats.merge(c1, c2), c3)
+    m_right_assoc := stats.merge(c1, stats.merge(c2, c3))
+    verify_nonempty("merge_3way_left", m_left_assoc, 12u64, 2.0f64, 378.0f64, -8.0f64, 12.0f64, 31.5f64, Some(378.0f64 / 11.0f64), 0.000000000001f64)
+    verify_nonempty("merge_3way_right", m_right_assoc, 12u64, 2.0f64, 378.0f64, -8.0f64, 12.0f64, 31.5f64, Some(378.0f64 / 11.0f64), 0.000000000001f64)
+
+    // In-place fold of singletons in interleaved order.
+    var fold_acc: stats.Summary = stats.Summary.new()
+    for i in 0usize..12usize {
+        var one: stats.Summary = stats.Summary.new()
+        one.push(full[11usize - i])
+        fold_acc.merge(one)
+    }
+    verify_nonempty("merge_singleton_fold", fold_acc, 12u64, 2.0f64, 378.0f64, -8.0f64, 12.0f64, 31.5f64, Some(378.0f64 / 11.0f64), 0.000000000001f64)
+
+    // 6d. Imbalanced large-offset merge: 100 values (1e9 + 1..100) merged with
+    // 1 value (1e9 + 101), in both directions.
+    // Known exact results for 1e9 + {1..101}:
+    // n=101, mean=1e9+51, min=1e9+1, max=1e9+101,
+    // M2 = 101*(101^2 - 1)/12 = 85850.0, pvar = 850.0, svar = 858.5.
+    var big_part: stats.Summary = stats.Summary.new()
+    for i in 1u64..101u64 {
+        big_part.push(base9 + f64(i))
+    }
+    var tail_part: stats.Summary = stats.Summary.new()
+    tail_part.push(base9 + 101.0f64)
+
+    m_big_small := stats.merge(big_part, tail_part)
+    verify_nonempty("merge_large_offset_big_small", m_big_small, 101u64, base9 + 51.0f64, 85850.0f64, base9 + 1.0f64, base9 + 101.0f64, 850.0f64, Some(858.5f64), 0.0000001f64)
+
+    m_small_big := stats.merge(tail_part, big_part)
+    verify_nonempty("merge_large_offset_small_big", m_small_big, 101u64, base9 + 51.0f64, 85850.0f64, base9 + 1.0f64, base9 + 101.0f64, 850.0f64, Some(858.5f64), 0.0000001f64)
+
+    // 6e. Multi-partition interleaved large-offset merge (even vs odd indices
+    // of 1e9 + {1..101}, 50 + 51 values).
+    var evens: stats.Summary = stats.Summary.new()
+    var odds: stats.Summary = stats.Summary.new()
+    for i in 1u64..102u64 {
+        if i % 2u64 == 0u64 {
+            evens.push(base9 + f64(i))
+        } else {
+            odds.push(base9 + f64(i))
+        }
+    }
+    m_interleaved := stats.merge(evens, odds)
+    verify_nonempty("merge_large_offset_interleaved", m_interleaved, 101u64, base9 + 51.0f64, 85850.0f64, base9 + 1.0f64, base9 + 101.0f64, 850.0f64, Some(858.5f64), 0.0000001f64)
+
+    // 6f. Self-merge (duplicating sample doubles count and M2, preserves mean/pvar/min/max).
+    var dup_neg: stats.Summary = neg_all
+    dup_neg.merge(dup_neg)
+    verify_nonempty("merge_self_duplicate", dup_neg, 8u64, -5.0f64, 72.0f64, -10.0f64, -2.0f64, 9.0f64, Some(72.0f64 / 7.0f64), 0.000000000001f64)
+
+    // 6g. Negative large-offset partitioned merge: -1e9 - {1..101}.
+    var neg_hi: stats.Summary = stats.Summary.new()
+    var neg_lo: stats.Summary = stats.Summary.new()
+    for i in 1u64..41u64 {
+        neg_hi.push(-base9 - f64(i))
+    }
+    for i in 41u64..102u64 {
+        neg_lo.push(-base9 - f64(i))
+    }
+    m_neg_large := stats.merge(neg_hi, neg_lo)
+    verify_nonempty("merge_neg_large_offset", m_neg_large, 101u64, -base9 - 51.0f64, 85850.0f64, -base9 - 101.0f64, -base9 - 1.0f64, 850.0f64, Some(858.5f64), 0.0000001f64)
+}

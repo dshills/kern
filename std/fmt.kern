@@ -1,0 +1,123 @@
+// std/fmt: a formatting writer over a caller's buffer. Imported with
+// `import "std/fmt"`. It writes byte text and integers one call at a time;
+// there are no format strings, and nothing here allocates:
+//
+//     w := fmt.Writer.new()
+//     w.text(buf, "id=")?
+//     w.int(buf, -42i64, fmt.zeros(6usize))?
+//     w.text(buf, " mask=0x")?
+//     w.hex(buf, 255u64, fmt.none())?
+//     // buf[0:w.written()] is `id=-00042 mask=0xff`
+//
+// A write that does not fit returns Full and changes neither the buffer nor
+// the writer. To go on, use buf[0:w.written()], call reset and repeat the write.
+module fmt
+
+// Pad is the least number of bytes a value takes and what fills the rest,
+// always on the left. A value longer than width is written whole, never cut.
+struct Pad {
+    width: usize
+    zeros: bool  // fill with `0`, not with spaces
+}
+
+// none adds no padding.
+func none() -> Pad { return Pad { width: 0usize, zeros: false } }
+
+// spaces fills with spaces, before the sign of a negative number: "   -42".
+func spaces(width: usize) -> Pad { return Pad { width: width, zeros: false } }
+
+// zeros fills with `0`, after the sign of a negative number: "-00042". The
+// sign counts toward width.
+func zeros(width: usize) -> Pad { return Pad { width: width, zeros: true } }
+
+// Full reports a buffer without room for a write. need is the number of free
+// bytes the write takes, padding included.
+struct Full { need: usize }
+
+// Writer is a position in a buffer. A struct cannot hold an edit, so every
+// write takes the buffer: pass each one the same buffer until reset. Another
+// one is safe, but gets its bytes at this position, or Full if it is shorter.
+struct Writer nocopy {
+    at: usize  // the number of bytes written
+}
+
+impl Writer {
+    // new starts at the front of a buffer.
+    func new() -> Writer { return Writer { at: 0usize } }
+
+    // text writes the bytes of s as they are; they need not be UTF-8.
+    func text(edit self, buf: edit[]u8, s: view[]u8) -> Result[(), Full] {
+        return self.emit(buf, false, s, none())
+    }
+
+    // text_padded writes s right-aligned in pad. The width counts bytes, not
+    // characters, and a `-` in s is not a sign: zeros go before it.
+    func text_padded(edit self, buf: edit[]u8, s: view[]u8, pad: Pad) -> Result[(), Full] {
+        return self.emit(buf, false, s, pad)
+    }
+
+    // uint writes v in decimal.
+    func uint(edit self, buf: edit[]u8, v: u64, pad: Pad) -> Result[(), Full] {
+        return self.number(buf, false, v, 10u64, pad)
+    }
+
+    // int writes v in decimal, with a leading `-` when it is negative.
+    func int(edit self, buf: edit[]u8, v: i64, pad: Pad) -> Result[(), Full] {
+        if v < 0i64 {
+            // Negating v + 1 keeps the minimum i64 in range.
+            return self.number(buf, true, u64(0i64 - (v + 1i64)) + 1u64, 10u64, pad)
+        }
+        return self.number(buf, false, u64(v), 10u64, pad)
+    }
+
+    // hex writes v in lowercase hexadecimal without a prefix.
+    func hex(edit self, buf: edit[]u8, v: u64, pad: Pad) -> Result[(), Full] {
+        return self.number(buf, false, v, 16u64, pad)
+    }
+
+    // written is the number of bytes at the front of the buffer that hold
+    // output, counted from the last reset.
+    func written(view self) -> usize { return self.at }
+
+    // reset makes the next write go to the front of the buffer again. It
+    // does not clear the bytes already there.
+    func reset(edit self) { self.at = 0usize }
+
+    // number writes magnitude in base, which is 10 or 16.
+    func number(edit self, buf: edit[]u8, negative: bool, magnitude: u64, base: u64, pad: Pad) -> Result[(), Full] {
+        var digits: [20]u8 = zero()  // the maximum u64 has 20 decimal digits
+        first := 20usize
+        x := magnitude
+        while true {
+            first = first - 1usize
+            d := truncate[u8](x % base)
+            if d < 10u8 { digits[first] = d + 48u8 } else { digits[first] = d + 87u8 }
+            x = x / base
+            if x == 0u64 { break }
+        }
+        return self.emit(buf, negative, digits[first:20usize], pad)
+    }
+
+    // emit writes body, with its sign and padding, or nothing. All bounds
+    // are settled before the first byte is stored, and the comparison
+    // subtracts rather than adds, so no width can overflow it.
+    func emit(edit self, buf: edit[]u8, negative: bool, body: view[]u8, pad: Pad) -> Result[(), Full] {
+        size := len(body)
+        if negative { size = size + 1usize }
+        need := size
+        if pad.width > need { need = pad.width }
+        if self.at > len(buf) || len(buf) - self.at < need { return Err(Full { need: need }) }
+        if negative && pad.zeros { self.put(buf, 45u8) }
+        fill := 32u8
+        if pad.zeros { fill = 48u8 }
+        for i in 0usize..need - size { self.put(buf, fill) }
+        if negative && !pad.zeros { self.put(buf, 45u8) }
+        for i in 0usize..len(body) { self.put(buf, body[i]) }
+        return Ok(())
+    }
+
+    func put(edit self, buf: edit[]u8, b: u8) {
+        buf[self.at] = b
+        self.at = self.at + 1usize
+    }
+}

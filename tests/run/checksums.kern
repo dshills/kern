@@ -1,0 +1,257 @@
+//! phase: 6
+//! expect: output checksums
+// std/checksum: IEEE CRC-32 (gzip) and Adler-32 (zlib) one-shot and
+// incremental updates across empty, standard check vectors, binary bytes
+// (embedded NULs, high bytes, >5552-byte Adler-32 deferred-modulo boundary),
+// unaligned slice offsets, and exhaustive chunk split equivalence.
+module t
+import "std/checksum"
+
+const hex_digits: view[]u8 = "0123456789abcdef"
+const digits: view[]u8 = "123456789"
+
+func print_hex32(v: u32) {
+    var buf: [8]u8 = zero()
+    for k in 0usize..8usize {
+        shift := u32((7usize - k) * 4usize)
+        buf[k] = hex_digits[usize((v >> shift) & 15u32)]
+    }
+    print_str(buf)
+}
+
+func show(label: view[]u8, c: u32, a: u32) {
+    print_str(label)
+    print_str(" crc32=")
+    print_u64(u64(c))
+    print_str(" (0x")
+    print_hex32(c)
+    print_str(") adler32=")
+    print_u64(u64(a))
+    print_str(" (0x")
+    print_hex32(a)
+    print_str(")")
+    println()
+}
+
+func report(label: view[]u8, bad: u64) {
+    print_str(label)
+    print_str(" bad=")
+    print_u64(bad)
+    println()
+}
+
+// Reference bit-by-bit IEEE CRC-32 (polynomial 0xEDB88320).
+func ref_crc32(data: view[]u8) -> u32 {
+    var v: u32 = 4294967295u32
+    for b in data {
+        v = v ^ u32(b)
+        for k in 0u32..8u32 {
+            if (v & 1u32) == 1u32 {
+                v = 3988292384u32 ^ (v >> 1u32)
+            } else {
+                v = v >> 1u32
+            }
+        }
+    }
+    return v ^ 4294967295u32
+}
+
+// Reference byte-by-byte Adler-32 (RFC 1950, modulus 65521).
+func ref_adler32(data: view[]u8) -> u32 {
+    var s1: u32 = 1u32
+    var s2: u32 = 0u32
+    for b in data {
+        s1 = (s1 + u32(b)) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+    }
+    return (s2 << 16u32) | s1
+}
+
+// Statically assert that both one-shot and incremental calls allocate nothing.
+budget { allocations 0 }
+func zero_alloc_check(a: view[]u8, b: view[]u8) -> u32 {
+    c := checksum.crc32_update(checksum.crc32_init, a)
+    c = checksum.crc32_update(c, b)
+    d := checksum.adler32_update(checksum.adler32_init, a)
+    d = checksum.adler32_update(d, b)
+    return (c ^ checksum.crc32(a)) ^ (d ^ checksum.adler32(b))
+}
+
+func check_fixed_splits(data: view[]u8, step: usize, want_c: u32, want_a: u32) -> u64 {
+    var c: u32 = checksum.crc32_init
+    var a: u32 = checksum.adler32_init
+    var pos: usize = 0usize
+    n := len(data)
+    while pos < n {
+        var end: usize = n
+        if n - pos > step { end = pos + step }
+        c = checksum.crc32_update(c, data[pos:end])
+        a = checksum.adler32_update(a, data[pos:end])
+        pos = end
+    }
+    var bad: u64 = 0u64
+    if c != want_c { bad = bad + 1u64 }
+    if a != want_a { bad = bad + 1u64 }
+    return bad
+}
+
+func main() -> i32 {
+    // 1. Initial values and empty views.
+    show("init", checksum.crc32_init, checksum.adler32_init)
+    show("empty", checksum.crc32(""), checksum.adler32(""))
+
+    empty_vec := Vec[u8].new()
+    var empty_bad: u64 = 0u64
+    if checksum.crc32(empty_vec.as_view()) != checksum.crc32_init { empty_bad = empty_bad + 1u64 }
+    if checksum.adler32(empty_vec.as_view()) != checksum.adler32_init { empty_bad = empty_bad + 1u64 }
+    if checksum.crc32_update(checksum.crc32_init, "") != checksum.crc32_init { empty_bad = empty_bad + 1u64 }
+    if checksum.adler32_update(checksum.adler32_init, "") != checksum.adler32_init { empty_bad = empty_bad + 1u64 }
+    if checksum.crc32("123456789"[4usize:4usize]) != 0u32 { empty_bad = empty_bad + 1u64 }
+    if checksum.adler32("123456789"[4usize:4usize]) != 1u32 { empty_bad = empty_bad + 1u64 }
+    report("empty_checks", empty_bad)
+
+    // 2. Standard check vectors.
+    c_digits := checksum.crc32(digits)
+    a_digits := checksum.adler32(digits)
+    show("123456789", c_digits, a_digits)
+    show("Wikipedia", checksum.crc32("Wikipedia"), checksum.adler32("Wikipedia"))
+
+    // 3. Binary inputs: embedded NULs, high bytes, all-0xFF, 0x00..0xFF.
+    nul1 := [0u8]
+    ff1 := [255u8]
+    nul4 := [0u8, 0u8, 0u8, 0u8]
+    ff4 := [255u8, 255u8, 255u8, 255u8]
+    bin_hdr := [0u8, 1u8, 2u8, 127u8, 128u8, 254u8, 255u8, 0u8, 170u8, 85u8]
+    show("nul1", checksum.crc32(nul1), checksum.adler32(nul1))
+    show("ff1", checksum.crc32(ff1), checksum.adler32(ff1))
+    show("nul4", checksum.crc32(nul4), checksum.adler32(nul4))
+    show("ff4", checksum.crc32(ff4), checksum.adler32(ff4))
+    show("bin_hdr", checksum.crc32(bin_hdr), checksum.adler32(bin_hdr))
+
+    var all256: [256]u8 = zero()
+    for i in 0usize..256usize {
+        all256[i] = truncate[u8](i)
+    }
+    c_all256 := checksum.crc32(all256)
+    a_all256 := checksum.adler32(all256)
+    show("all256", c_all256, a_all256)
+
+    // 4. Large binary input (6000 bytes of 0xFF) crossing Adler-32 NMAX=5552.
+    var ff6000: [6000]u8 = zero()
+    for i in 0usize..6000usize {
+        ff6000[i] = 255u8
+    }
+    c_ff6000 := checksum.crc32(ff6000)
+    a_ff6000 := checksum.adler32(ff6000)
+    show("ff6000", c_ff6000, a_ff6000)
+
+    // 5. Reference cross-check across unaligned offsets 0..7 and lengths 0..33.
+    var pat: [48]u8 = zero()
+    for i in 0usize..48usize {
+        pat[i] = truncate[u8]((i * 73usize + 19usize) & 255usize)
+    }
+    var ref_bad: u64 = 0u64
+    for off in 0usize..8usize {
+        for n in 0usize..34usize {
+            with sub := pat[off:off + n] {
+                if checksum.crc32(sub) != ref_crc32(sub) { ref_bad = ref_bad + 1u64 }
+                if checksum.adler32(sub) != ref_adler32(sub) { ref_bad = ref_bad + 1u64 }
+            }
+        }
+    }
+    if c_all256 != ref_crc32(all256) { ref_bad = ref_bad + 1u64 }
+    if a_all256 != ref_adler32(all256) { ref_bad = ref_bad + 1u64 }
+    if c_ff6000 != ref_crc32(ff6000) { ref_bad = ref_bad + 1u64 }
+    if a_ff6000 != ref_adler32(ff6000) { ref_bad = ref_bad + 1u64 }
+    report("ref_checks", ref_bad)
+
+    // 6. Chunk split equivalence on "123456789".
+    var split_digits_bad: u64 = 0u64
+    for k in 0usize..10usize {
+        c := checksum.crc32_update(checksum.crc32_init, digits[0usize:k])
+        c = checksum.crc32_update(c, digits[k:9usize])
+        if c != c_digits { split_digits_bad = split_digits_bad + 1u64 }
+
+        a := checksum.adler32_update(checksum.adler32_init, digits[0usize:k])
+        a = checksum.adler32_update(a, digits[k:9usize])
+        if a != a_digits { split_digits_bad = split_digits_bad + 1u64 }
+    }
+    // Byte-by-byte and interleaved empty chunks.
+    split_digits_bad = split_digits_bad + check_fixed_splits(digits, 1usize, c_digits, a_digits)
+    var mc: u32 = checksum.crc32_init
+    var ma: u32 = checksum.adler32_init
+    mc = checksum.crc32_update(mc, "")
+    mc = checksum.crc32_update(mc, "1")
+    mc = checksum.crc32_update(mc, "")
+    mc = checksum.crc32_update(mc, "23")
+    mc = checksum.crc32_update(mc, "")
+    mc = checksum.crc32_update(mc, "456")
+    mc = checksum.crc32_update(mc, "")
+    mc = checksum.crc32_update(mc, "789")
+    mc = checksum.crc32_update(mc, "")
+    ma = checksum.adler32_update(ma, "")
+    ma = checksum.adler32_update(ma, "1")
+    ma = checksum.adler32_update(ma, "")
+    ma = checksum.adler32_update(ma, "23")
+    ma = checksum.adler32_update(ma, "")
+    ma = checksum.adler32_update(ma, "456")
+    ma = checksum.adler32_update(ma, "")
+    ma = checksum.adler32_update(ma, "789")
+    ma = checksum.adler32_update(ma, "")
+    if mc != c_digits { split_digits_bad = split_digits_bad + 1u64 }
+    if ma != a_digits { split_digits_bad = split_digits_bad + 1u64 }
+    report("split_123456789", split_digits_bad)
+
+    // 7. Chunk split equivalence on binary 0x00..0xFF for every step 1..33
+    //    plus irregular chunks with empty chunks interleaved.
+    var split_bin_bad: u64 = 0u64
+    for step in 1usize..34usize {
+        split_bin_bad = split_bin_bad + check_fixed_splits(all256, step, c_all256, a_all256)
+    }
+    cuts := [0usize, 0usize, 1usize, 3usize, 6usize, 10usize, 15usize, 15usize, 22usize, 35usize, 52usize, 52usize, 128usize, 199usize, 253usize, 256usize, 256usize]
+    var bc: u32 = checksum.crc32_init
+    var ba: u32 = checksum.adler32_init
+    for idx in 0usize..16usize {
+        lo := cuts[idx]
+        hi := cuts[idx + 1usize]
+        bc = checksum.crc32_update(bc, all256[lo:hi])
+        ba = checksum.adler32_update(ba, all256[lo:hi])
+    }
+    if bc != c_all256 { split_bin_bad = split_bin_bad + 1u64 }
+    if ba != a_all256 { split_bin_bad = split_bin_bad + 1u64 }
+    report("split_binary", split_bin_bad)
+
+    // 8. Chunk split equivalence across the Adler-32 NMAX=5552 boundary.
+    var split_nmax_bad: u64 = 0u64
+    var nc: u32 = checksum.crc32_init
+    var na: u32 = checksum.adler32_init
+    nc = checksum.crc32_update(nc, ff6000[0usize:5551usize])
+    nc = checksum.crc32_update(nc, ff6000[5551usize:5552usize])
+    nc = checksum.crc32_update(nc, ff6000[5552usize:5553usize])
+    nc = checksum.crc32_update(nc, ff6000[5553usize:6000usize])
+    na = checksum.adler32_update(na, ff6000[0usize:5551usize])
+    na = checksum.adler32_update(na, ff6000[5551usize:5552usize])
+    na = checksum.adler32_update(na, ff6000[5552usize:5553usize])
+    na = checksum.adler32_update(na, ff6000[5553usize:6000usize])
+    if nc != c_ff6000 { split_nmax_bad = split_nmax_bad + 1u64 }
+    if na != a_ff6000 { split_nmax_bad = split_nmax_bad + 1u64 }
+    split_nmax_bad = split_nmax_bad + check_fixed_splits(ff6000, 5551usize, c_ff6000, a_ff6000)
+    split_nmax_bad = split_nmax_bad + check_fixed_splits(ff6000, 5552usize, c_ff6000, a_ff6000)
+    split_nmax_bad = split_nmax_bad + check_fixed_splits(ff6000, 5553usize, c_ff6000, a_ff6000)
+    split_nmax_bad = split_nmax_bad + check_fixed_splits(ff6000, 997usize, c_ff6000, a_ff6000)
+    report("split_nmax", split_nmax_bad)
+
+    // 9. Non-canonical Adler-32 normalization and zero-alloc wrapper sanity.
+    var norm_bad: u64 = 0u64
+    if checksum.adler32_update(65521u32, "") != 0u32 { norm_bad = norm_bad + 1u64 }
+    if checksum.adler32_update(65522u32, digits) != a_digits { norm_bad = norm_bad + 1u64 }
+    norm_ff := checksum.adler32_update(4294967295u32, ff6000)
+    canon_ff := checksum.adler32_update((14u32 << 16u32) | 14u32, ff6000)
+    if norm_ff != canon_ff { norm_bad = norm_bad + 1u64 }
+    if zero_alloc_check("1234", "56789") != ((c_digits ^ checksum.crc32("1234")) ^ (a_digits ^ checksum.adler32("56789"))) {
+        norm_bad = norm_bad + 1u64
+    }
+    report("norm_and_budget", norm_bad)
+
+    return 0i32
+}

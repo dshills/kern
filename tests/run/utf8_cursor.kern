@@ -1,0 +1,191 @@
+//! phase: 6
+//! expect: output utf8_cursor
+// std/utf8: Cursor.next and Cursor.prev over scalars of one to four bytes,
+// the empty text and malformed text (stray, truncated, overlong, surrogate,
+// out of range), then count and offset. walk steps over each malformed byte
+// and checks that both directions report the same things.
+module run
+import "std/utf8"
+
+func hex(v: u32) {
+    shift := 24u32
+    while shift > 0u32 {
+        shift = shift - 4u32
+        d := usize((v >> shift) & 15u32)
+        print_str("0123456789ABCDEF"[d:d + 1usize])
+    }
+}
+
+func show(c: utf8.Scalar) {
+    print_str(" ")
+    hex(c.code)
+    print_str("@")
+    print_u64(u64(c.lo))
+    print_str("..")
+    print_u64(u64(c.hi))
+}
+
+func bad(at: usize) { print_str(" bad@"); print_u64(u64(at)) }
+
+// walk prints every step of s in both directions. A malformed byte at i is
+// recorded as code 0xFFFFFFFF over i..i+1.
+func walk(name: view[]u8, s: view[]u8) {
+    print_str(name)
+    println()
+    seen := Vec[utf8.Scalar].new()
+    print_str("  next:")
+    cur := utf8.Cursor.new(0usize)
+    while true {
+        before := cur.at
+        match cur.next(s) {
+            Ok(step) => match step {
+                Some(c) => {
+                    expect(c.lo == before && c.hi == cur.at)
+                    show(c)
+                    seen.push(c)
+                }
+                None => break
+            }
+            Err(e) => {
+                expect(cur.at == before && e.at == before)
+                bad(e.at)
+                seen.push(utf8.Scalar { code: 4294967295u32, lo: e.at, hi: e.at + 1usize })
+                cur.at = e.at + 1usize
+            }
+        }
+    }
+    expect(cur.at == len(s))
+    print_str(" end")
+    println()
+
+    print_str("  prev:")
+    left := seen.len()
+    while true {
+        before := cur.at
+        var got: utf8.Scalar = utf8.Scalar { code: 4294967295u32, lo: 0usize, hi: 0usize }
+        match cur.prev(s) {
+            Ok(step) => match step {
+                Some(c) => {
+                    expect(c.hi == before && c.lo == cur.at)
+                    show(c)
+                    got = c
+                }
+                None => break
+            }
+            Err(e) => {
+                expect(cur.at == before && e.at + 1usize == before)
+                bad(e.at)
+                got.lo = e.at
+                got.hi = before
+                cur.at = e.at
+            }
+        }
+        expect(left > 0usize)
+        left = left - 1usize
+        want := seen.as_view()[left]
+        expect(got.code == want.code && got.lo == want.lo && got.hi == want.hi)
+    }
+    expect(cur.at == 0usize && left == 0usize)
+    print_str(" start")
+    println()
+
+    print_str("  count:")
+    match utf8.count(s) {
+        Ok(n) => { print_str(" "); print_u64(u64(n)) }
+        Err(e) => bad(e.at)
+    }
+    println()
+}
+
+func offsets(name: view[]u8, s: view[]u8, upto: usize) {
+    print_str(name)
+    print_str(" offsets:")
+    i := 0usize
+    while i <= upto {
+        match utf8.offset(s, i) {
+            Ok(o) => match o {
+                Some(at) => { print_str(" "); print_u64(u64(at)) }
+                None => print_str(" none")
+            }
+            Err(e) => bad(e.at)
+        }
+        i = i + 1usize
+    }
+    println()
+}
+
+func positions(s: view[]u8) {
+    // Inside the bytes of a scalar neither direction finds one, even though
+    // the text is well-formed.
+    cur := utf8.Cursor.new(4usize)
+    print_str("inside:")
+    match cur.next(s) {
+        Ok(c) => print_str(" ok")
+        Err(e) => bad(e.at)
+    }
+    match cur.prev(s) {
+        Ok(c) => print_str(" ok")
+        Err(e) => bad(e.at)
+    }
+    println()
+
+    // A saved position is returned to, and next undoes prev.
+    cur.at = 6usize
+    mark := cur
+    match cur.prev(s) {
+        Ok(c) => { }
+        Err(e) => expect(false)
+    }
+    expect(cur.at == 3usize && mark.at == 6usize)
+    match cur.next(s) {
+        Ok(c) => { }
+        Err(e) => expect(false)
+    }
+    expect(cur.at == mark.at)
+}
+
+func main() -> i32 {
+    walk("empty", "")
+    walk("mixed", "aé€😀")
+    t1 := [0u8, 127u8, 194u8, 128u8, 223u8, 191u8, 224u8, 160u8, 128u8, 237u8, 159u8, 191u8, 238u8, 128u8, 128u8, 239u8, 191u8, 191u8, 240u8, 144u8, 128u8, 128u8, 244u8, 143u8, 191u8, 191u8]
+    walk("first and last of each length", t1)
+    t2 := [101u8, 204u8, 129u8]
+    walk("combining", t2)  // e and U+0301
+
+    t3 := [97u8, 128u8, 98u8]
+    walk("stray continuation", t3)
+    t4 := [195u8, 169u8, 191u8]
+    walk("continuation after a scalar", t4)
+    t5 := [128u8, 128u8, 128u8, 128u8, 128u8]
+    walk("five continuations", t5)
+    t6 := [192u8, 193u8, 245u8, 254u8, 255u8]
+    walk("never valid", t6)
+    t7 := [97u8, 237u8, 160u8, 128u8, 237u8, 191u8, 191u8, 98u8]
+    walk("surrogates D800 DFFF", t7)
+    t8 := [192u8, 175u8, 47u8]
+    walk("overlong 2", t8)
+    t9 := [224u8, 159u8, 191u8, 47u8]
+    walk("overlong 3", t9)
+    t10 := [240u8, 143u8, 191u8, 191u8, 47u8]
+    walk("overlong 4", t10)
+    t11 := [244u8, 144u8, 128u8, 128u8]
+    walk("above 10FFFF", t11)
+    t12 := [97u8, 195u8]
+    walk("truncated 2 at end", t12)
+    t13 := [97u8, 226u8, 130u8]
+    walk("truncated 3 at end", t13)
+    t14 := [97u8, 240u8, 159u8, 152u8]
+    walk("truncated 4 at end", t14)
+    t15 := [226u8, 130u8, 195u8, 169u8]
+    walk("truncated 3 before a scalar", t15)
+    t16 := [240u8, 159u8, 152u8, 97u8]
+    walk("truncated 4 before ascii", t16)
+
+    offsets("mixed", "aé€😀", 5usize)
+    offsets("empty", "", 1usize)
+    t17 := [195u8, 169u8, 97u8, 255u8, 98u8]
+    offsets("malformed", t17, 3usize)
+
+    positions("aé€😀")
+    return 0
+}

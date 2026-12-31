@@ -1,0 +1,133 @@
+// std/utf8: a cursor over the scalar values of UTF-8 text. Imported with
+// `import "std/utf8"`. It steps forward and backward through a view of
+// bytes, giving each scalar value with its byte bounds and the offset of
+// any byte that is not part of well-formed UTF-8. Nothing here allocates.
+//
+// A cursor is only a position: a view cannot be stored in a struct, so
+// every call takes the text. "aé€😀" is 10 bytes holding four scalars:
+//
+//     byte    0    1 2    3 4 5    6 7 8 9
+//     scalar  a    é      €        😀
+//
+//     func each(s: view[]u8) -> Result[(), utf8.Malformed] {
+//         cur := utf8.Cursor.new(0usize)
+//         while true {
+//             match cur.next(s)? {
+//                 Some(c) => use(c.code, s[c.lo:c.hi])
+//                 None => break // the end of s
+//             }
+//         }
+//         return Ok(())
+//     }
+//
+// Here next gives 0x61 at 0..1, 0xE9 at 1..3, 0x20AC at 3..6 and 0x1F600
+// at 6..10, then None. From Cursor.new(len(s)), prev gives the same four in
+// reverse, then None. utf8.offset(s, 2usize) is Ok(Some(3)).
+//
+// The end of the text is Ok(None) and malformed text is Err, so neither can
+// be taken for the other. What is well-formed is str.utf8_decode's to say:
+// overlong forms, surrogates, values above 0x10FFFF, truncated sequences
+// and stray continuation bytes are not.
+//
+// An error leaves the cursor where it was, so repeating the call repeats
+// the error. To go on, step over the one byte it names: set cur.at to
+// e.at + 1 after next, or to e.at after prev. Well-formed sequences never
+// overlap, so walking a whole text this way finds the same scalars and the
+// same malformed bytes in both directions. A malformed sequence of several
+// bytes is that many errors, not one.
+//
+// A scalar value is not always what a reader calls a character: "é" can
+// also be written as two, e and U+0301. Nothing here groups them.
+module utf8
+
+import "std/str"
+
+// Scalar is one scalar value, encoded by the bytes lo..hi of the text.
+struct Scalar { code: u32; lo: usize; hi: usize }
+
+// Malformed is the offset of a byte that is not part of well-formed UTF-8:
+// from next, the byte at the cursor, where no scalar starts; from prev, the
+// byte before the cursor, where no scalar ends.
+struct Malformed { at: usize }
+
+// Cursor is a position between two bytes of a text. at may be read, to save
+// a position, and set, to return to one. It should be a scalar's boundary:
+// from inside a scalar both directions report a malformed byte.
+struct Cursor { at: usize }
+
+impl Cursor {
+    // new is a cursor at byte offset at: 0 to go forward from the start,
+    // len(s) to go backward from the end.
+    func new(at: usize) -> Cursor { return Cursor { at: at } }
+
+    // next gives the scalar that starts at the cursor and moves past it, or
+    // None at the end of s. It traps if the cursor is beyond the end.
+    func next(edit self, s: view[]u8) -> Result[Option[Scalar], Malformed] {
+        lo := self.at
+        expect_msg(lo <= len(s), "the cursor is beyond the end of the text")
+        if lo == len(s) { return Ok(None) }
+        match str.utf8_decode(s, lo) {
+            Some(r) => {
+                hi := lo + r.len
+                self.at = hi
+                return Ok(Some(Scalar { code: r.code, lo: lo, hi: hi }))
+            }
+            None => return Err(Malformed { at: lo })
+        }
+    }
+
+    // prev gives the scalar that ends at the cursor and moves before it, or
+    // None at the start of s. It reads no byte at or after the cursor, and
+    // at most four before it. It traps if the cursor is beyond the end.
+    func prev(edit self, s: view[]u8) -> Result[Option[Scalar], Malformed] {
+        hi := self.at
+        expect_msg(hi <= len(s), "the cursor is beyond the end of the text")
+        if hi == 0usize { return Ok(None) }
+        // Back over continuation bytes (10xxxxxx) to where a scalar ending
+        // at hi would have to start.
+        lo := hi - 1usize
+        while lo > 0usize && hi - lo < 4usize && (s[lo] & 192u8) == 128u8 { lo = lo - 1usize }
+        match str.utf8_decode(s[0usize:hi], lo) {
+            Some(r) => {
+                // A shorter scalar leaves stray continuation bytes before hi.
+                if lo + r.len == hi {
+                    self.at = lo
+                    return Ok(Some(Scalar { code: r.code, lo: lo, hi: hi }))
+                }
+            }
+            None => { }
+        }
+        return Err(Malformed { at: hi - 1usize })
+    }
+}
+
+// count is the number of scalar values in s, or its first malformed byte.
+// str.utf8_count is the same count without the offset.
+func count(s: view[]u8) -> Result[usize, Malformed] {
+    cur := Cursor.new(0usize)
+    n := 0usize
+    while true {
+        match cur.next(s)? {
+            Some(c) => { n = n + 1usize }
+            None => break
+        }
+    }
+    return Ok(n)
+}
+
+// offset is the byte offset at which scalar number index of s starts,
+// counting from 0. The index one past the last scalar gives len(s), and any
+// larger one None. It reads s from the start, in time proportional to the
+// offset, and no further than the answer: Err is a malformed byte before
+// it, and one at or after it goes unreported.
+func offset(s: view[]u8, index: usize) -> Result[Option[usize], Malformed] {
+    cur := Cursor.new(0usize)
+    n := 0usize
+    while n < index {
+        match cur.next(s)? {
+            Some(c) => { n = n + 1usize }
+            None => return Ok(None)
+        }
+    }
+    return Ok(Some(cur.at))
+}

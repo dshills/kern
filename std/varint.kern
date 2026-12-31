@@ -1,0 +1,132 @@
+// std/varint: safe, allocation-free canonical LEB128 variable-length integer
+// codecs for `u64` and ZigZag-mapped `i64`. Imported with `import "std/varint"`;
+// every declaration is exported (spec/types.md §1).
+//
+// Unsigned values (`u64`) use canonical unsigned LEB128: little-endian 7-bit
+// payload groups with bit 7 set on every byte except the last, and no
+// redundant trailing zero byte on multi-byte encodings. Signed values (`i64`)
+// map bijectively onto `u64` via ZigZag (`0 -> 0`, `-1 -> 1`, `1 -> 2`,
+// `-2 -> 3`, ..., `i64::MAX -> u64::MAX - 1`, `i64::MIN -> u64::MAX`) and
+// reuse canonical unsigned LEB128.
+//
+// All operations work directly on caller-provided views (`view[]u8`) and
+// mutable byte slices (`edit[]u8`), perform no allocation, use no `unsafe`,
+// and never trap. Encoding writes nothing when `dst` is too short; decoding
+// rejects empty, unterminated, overflowing, and non-minimal inputs with `None`.
+module varint
+
+// max_len is the maximum number of bytes required to encode any `u64` or
+// ZigZag `i64` in canonical LEB128 (ceil(64 / 7) == 10).
+const max_len: usize = 10usize
+
+// Decoded holds a decoded integer value together with the exact number of
+// leading bytes consumed from the input view (`1 <= len <= max_len`).
+struct Decoded[T: Copy] {
+    value: T
+    len: usize
+}
+
+// zigzag_encode maps a signed 64-bit integer bijectively to `u64` so values
+// with small magnitude have small unsigned encodings: `0 -> 0`, `-1 -> 1`,
+// `1 -> 2`, `-2 -> 3`, ..., `9223372036854775807 -> 18446744073709551614`,
+// `-9223372036854775808 -> 18446744073709551615`.
+func zigzag_encode(v: i64) -> u64 {
+    bits := truncate[u64](v)
+    return wrapping_shl(bits, 1u32) ^ wrapping_neg(bits >> 63u32)
+}
+
+// zigzag_decode is the exact inverse of `zigzag_encode`, mapping every `u64`
+// back to its signed `i64` value without overflow or traps.
+func zigzag_decode(u: u64) -> i64 {
+    return truncate[i64]((u >> 1u32) ^ wrapping_neg(u & 1u64))
+}
+
+// encoded_len_u64 returns the exact canonical unsigned LEB128 byte length of
+// `v`, always in `1..=max_len`.
+func encoded_len_u64(v: u64) -> usize {
+    return usize((70u32 - count_leading_zeros(v | 1u64)) / 7u32)
+}
+
+// encoded_len_i64 returns the exact canonical ZigZag LEB128 byte length of
+// `v`, always in `1..=max_len`.
+func encoded_len_i64(v: i64) -> usize {
+    return encoded_len_u64(zigzag_encode(v))
+}
+
+// encode_u64 writes the canonical unsigned LEB128 encoding of `v` into the
+// leading bytes of `dst` and returns `Some(n)` with `n == encoded_len_u64(v)`.
+//
+// Returns `None` without modifying any byte of `dst` if `len(dst) < n`.
+// Trailing bytes in `dst[n:len(dst)]` are left untouched.
+func encode_u64(v: u64, dst: edit[]u8) -> Option[usize] {
+    need := encoded_len_u64(v)
+    if len(dst) < need { return None }
+    var x: u64 = v
+    var i: usize = 0usize
+    while x >= 128u64 && i < len(dst) {
+        dst[i] = truncate[u8](x & 127u64) | 128u8
+        x = x >> 7u32
+        i = i + 1usize
+    }
+    if i < len(dst) {
+        dst[i] = truncate[u8](x)
+    }
+    return Some(need)
+}
+
+// decode_u64 decodes one canonical unsigned LEB128 `u64` from the start of
+// `src`, returning `Some(Decoded { value, len })` on success. Trailing bytes
+// after the terminating byte are ignored and remain at `src[len:len(src)]`.
+//
+// Returns `None` if `src` is empty, unterminated (reaches the end of `src`
+// while continuation bit 7 is set), overflows `u64` (more than 10 bytes or a
+// 10th byte greater than `1u8`), or is non-minimal (any multi-byte sequence
+// whose final byte is `0u8`).
+func decode_u64(src: view[]u8) -> Option[Decoded[u64]] {
+    n := len(src)
+    if n == 0usize { return None }
+    var acc: u64 = 0u64
+    var shift: u32 = 0u32
+    var i: usize = 0usize
+    while i < n {
+        b := src[i]
+        if i == 9usize {
+            if b != 1u8 { return None }
+            acc = acc | 9223372036854775808u64
+            return Some(Decoded[u64] { value: acc, len: 10usize })
+        }
+        if (b & 128u8) == 0u8 {
+            if i > 0usize && b == 0u8 { return None }
+            acc = acc | (u64(b) << shift)
+            return Some(Decoded[u64] { value: acc, len: i + 1usize })
+        }
+        acc = acc | (u64(b & 127u8) << shift)
+        shift = shift + 7u32
+        i = i + 1usize
+    }
+    return None
+}
+
+// encode_i64 writes the canonical ZigZag + unsigned LEB128 encoding of `v`
+// into the leading bytes of `dst` and returns `Some(n)` with
+// `n == encoded_len_i64(v)`.
+//
+// Returns `None` without modifying any byte of `dst` if `len(dst) < n`.
+// Trailing bytes in `dst[n:len(dst)]` are left untouched.
+func encode_i64(v: i64, dst: edit[]u8) -> Option[usize] {
+    return encode_u64(zigzag_encode(v), dst)
+}
+
+// decode_i64 decodes one canonical ZigZag + unsigned LEB128 `i64` from the
+// start of `src`, returning `Some(Decoded { value, len })` on success.
+// Trailing bytes after the terminating byte are ignored and remain at
+// `src[len:len(src)]`.
+//
+// Returns `None` for the same malformed inputs rejected by `decode_u64`:
+// empty, unterminated, overflowing, or non-minimal encodings.
+func decode_i64(src: view[]u8) -> Option[Decoded[i64]] {
+    match decode_u64(src) {
+        Some(d) => return Some(Decoded[i64] { value: zigzag_decode(d.value), len: d.len })
+        None => return None
+    }
+}

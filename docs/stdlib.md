@@ -178,6 +178,60 @@ A filtered record returns `Ok(false)`. Invalid UTF-8 or insufficient
 storage fails before writing. A writer failure can leave a partial line.
 The caller handles flushing and synchronization.
 
+## Formatting into fixed storage
+
+Use `fmt.Writer.new()` with a caller-owned byte buffer. The writer remembers
+the offset. Pass the same buffer to `text`, `text_padded`, `int`, `uint` and
+`hex`. Select `fmt.none()`, `fmt.spaces(width)` or `fmt.zeros(width)`.
+A negative sign precedes zero padding. Width counts bytes. A failed write
+reports the space required and changes neither the buffer nor the offset.
+`written()` returns the current length and `reset()` sets it to zero.
+
+## Directory traversal
+
+`fs.walk(root)` visits directories before their contents, sorting siblings
+by byte name. Call `next()` for each entry or error, and `skip_subtree()`
+after receiving a directory to avoid opening it. Stop by dropping the
+walker. Symlink entries are visited without descending through them.
+Earlier components of the root can resolve through links, and concurrent
+changes to the directory tree may affect what the walker opens.
+
+## Variable-length integers
+
+`varint.encode_u64` writes unsigned LEB128. `encode_i64` first maps the
+signed value using ZigZag. Ten bytes suffice for either type. A short
+buffer returns `None` without changing the buffer. The matching decoders
+return the decoded value and number of bytes consumed, leaving any suffix
+to the caller. They reject non-minimal, truncated and overflowing encodings.
+
+## Base64 and checksums
+
+`base64.encode` and `base64.decode` use the standard padded alphabet.
+Decoding rejects whitespace, malformed padding and nonzero unused bits.
+Both return the number of bytes written or `None` without modifying the
+output on failure.
+
+`checksum.crc32` computes the IEEE CRC used in gzip. `checksum.adler32`
+computes the zlib checksum. For incremental operation, pass the previous
+result to `crc32_update` or `adler32_update`, starting with `crc32_init`
+or `adler32_init`. These checksums detect accidental corruption.
+
+## UTF-8 traversal
+
+Start `utf8.Cursor.new` at zero to walk forward with `next` or at the
+byte length to walk backward with `prev`. Pass the same input view each
+time. A scalar carries its code point and byte bounds. Malformed input
+returns a byte offset and leaves the cursor in place. `utf8.count` counts
+Unicode scalars, which can differ from visible characters.
+
+## Streaming statistics
+
+Push finite values into `stats.Summary.new()` or initialize with
+`Summary.from_slice`. Merge disjoint samples with `stats.merge(a, b)`.
+Means and population variances require at least one observation. Sample
+variance requires two. Undefined results return `None`. Floating-point
+rounding can depend on merge order, and extreme values may overflow.
+
 ## Prelude (`std/core.kern`)
 
 Implicitly imported in every program.

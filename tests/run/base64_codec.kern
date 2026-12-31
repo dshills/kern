@@ -1,0 +1,408 @@
+//! phase: 6
+//! expect: output base64_codec
+// std/base64: RFC 4648 §4 standard padded Base64 encode/decode test vectors,
+// full alphabet and binary roundtrips, exhaustive pad-bit and alphabet checks,
+// malformed inputs, capacity limits, and no-mutation-on-error guarantees.
+module t
+import "std/base64"
+
+func bytes_eq(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    var i: usize = 0usize
+    while i < len(a) {
+        if a[i] != b[i] { return false }
+        i = i + 1usize
+    }
+    return true
+}
+
+func fill_sentinel(buf: edit[]u8, v: u8) {
+    var i: usize = 0usize
+    while i < len(buf) {
+        buf[i] = v
+        i = i + 1usize
+    }
+}
+
+func all_eq(buf: view[]u8, v: u8) -> bool {
+    var i: usize = 0usize
+    while i < len(buf) {
+        if buf[i] != v { return false }
+        i = i + 1usize
+    }
+    return true
+}
+
+func check_vector(label: view[]u8, raw: view[]u8, want_b64: view[]u8) {
+    var enc: [64]u8 = zero()
+    var dec: [64]u8 = zero()
+    fill_sentinel(enc[0usize:64usize], 165u8)
+    fill_sentinel(dec[0usize:64usize], 90u8)
+
+    var ok: bool = true
+    match base64.encode(raw, enc[0usize:64usize]) {
+        Some(n) => {
+            if n != len(want_b64) { ok = false }
+            if !bytes_eq(enc[0usize:n], want_b64) { ok = false }
+            if !all_eq(enc[n:64usize], 165u8) { ok = false }
+        }
+        None => ok = false
+    }
+    match base64.decode(want_b64, dec[0usize:64usize]) {
+        Some(n) => {
+            if n != len(raw) { ok = false }
+            if !bytes_eq(dec[0usize:n], raw) { ok = false }
+            if !all_eq(dec[n:64usize], 90u8) { ok = false }
+        }
+        None => ok = false
+    }
+
+    print_str("vec ")
+    print_str(label)
+    print_str(" ")
+    print_bool(ok)
+    println()
+}
+
+func check_decode_err(label: view[]u8, bad: view[]u8, cap: usize) {
+    var dst: [32]u8 = zero()
+    fill_sentinel(dst[0usize:32usize], 165u8)
+    var ok: bool = false
+    match base64.decode(bad, dst[0usize:cap]) {
+        None => {
+            if all_eq(dst[0usize:32usize], 165u8) { ok = true }
+        }
+        Some(n) => ok = false
+    }
+    print_str("dec_err ")
+    print_str(label)
+    print_str(" ")
+    print_bool(ok)
+    println()
+}
+
+func check_encode_err(label: view[]u8, src: view[]u8, cap: usize) {
+    var dst: [32]u8 = zero()
+    fill_sentinel(dst[0usize:32usize], 90u8)
+    var ok: bool = false
+    match base64.encode(src, dst[0usize:cap]) {
+        None => {
+            if all_eq(dst[0usize:32usize], 90u8) { ok = true }
+        }
+        Some(n) => ok = false
+    }
+    print_str("enc_err ")
+    print_str(label)
+    print_str(" ")
+    print_bool(ok)
+    println()
+}
+
+func check_roundtrips() {
+    var raw: [256]u8 = zero()
+    var enc: [360]u8 = zero()
+    var dec: [256]u8 = zero()
+    var bad: u64 = 0u64
+
+    // Empty src with empty dst succeeds for both encode and decode.
+    match base64.encode(raw[0usize:0usize], enc[0usize:0usize]) {
+        Some(n) => { if n != 0usize { bad = bad + 1u64 } }
+        None => bad = bad + 1u64
+    }
+    match base64.decode(enc[0usize:0usize], dec[0usize:0usize]) {
+        Some(n) => { if n != 0usize { bad = bad + 1u64 } }
+        None => bad = bad + 1u64
+    }
+
+    // All 256 single-byte values roundtrip cleanly.
+    var b: usize = 0usize
+    while b < 256usize {
+        raw[0usize] = truncate[u8](b)
+        fill_sentinel(enc[0usize:8usize], 170u8)
+        match base64.encode(raw[0usize:1usize], enc[0usize:8usize]) {
+            Some(en) => {
+                if en != 4usize || enc[2usize] != 61u8 || enc[3usize] != 61u8 || !all_eq(enc[4usize:8usize], 170u8) {
+                    bad = bad + 1u64
+                }
+                fill_sentinel(dec[0usize:4usize], 85u8)
+                match base64.decode(enc[0usize:en], dec[0usize:4usize]) {
+                    Some(dn) => {
+                        if dn != 1usize || dec[0usize] != truncate[u8](b) || !all_eq(dec[1usize:4usize], 85u8) {
+                            bad = bad + 1u64
+                        }
+                    }
+                    None => bad = bad + 1u64
+                }
+            }
+            None => bad = bad + 1u64
+        }
+        b = b + 1usize
+    }
+
+    // Lengths 0..=64 with varied binary bytes (including 0x00 and 0xff):
+    // test exact capacity, cap - 1 failure with no dst mutation, and roundtrip.
+    var i: usize = 0usize
+    while i < 256usize {
+        raw[i] = truncate[u8]((i * 37usize + 13usize) & 255usize)
+        i = i + 1usize
+    }
+    var n: usize = 0usize
+    while n <= 64usize {
+        want_en := ((n + 2usize) / 3usize) * 4usize
+        if want_en > 0usize {
+            fill_sentinel(enc[0usize:want_en], 165u8)
+            match base64.encode(raw[0usize:n], enc[0usize:want_en - 1usize]) {
+                None => {
+                    if !all_eq(enc[0usize:want_en], 165u8) { bad = bad + 1u64 }
+                }
+                Some(k) => bad = bad + 1u64
+            }
+        }
+        fill_sentinel(enc[0usize:want_en + 4usize], 165u8)
+        match base64.encode(raw[0usize:n], enc[0usize:want_en]) {
+            Some(en) => {
+                if en != want_en || !all_eq(enc[want_en:want_en + 4usize], 165u8) {
+                    bad = bad + 1u64
+                }
+                if n > 0usize {
+                    fill_sentinel(dec[0usize:n], 90u8)
+                    match base64.decode(enc[0usize:en], dec[0usize:n - 1usize]) {
+                        None => {
+                            if !all_eq(dec[0usize:n], 90u8) { bad = bad + 1u64 }
+                        }
+                        Some(k) => bad = bad + 1u64
+                    }
+                }
+                fill_sentinel(dec[0usize:n + 4usize], 90u8)
+                match base64.decode(enc[0usize:en], dec[0usize:n]) {
+                    Some(dn) => {
+                        if dn != n || !bytes_eq(dec[0usize:dn], raw[0usize:n]) || !all_eq(dec[n:n + 4usize], 90u8) {
+                            bad = bad + 1u64
+                        }
+                    }
+                    None => bad = bad + 1u64
+                }
+            }
+            None => bad = bad + 1u64
+        }
+        n = n + 1usize
+    }
+
+    // All 256 byte values in sequence (0x00..=0xff -> 344 bytes -> 256 bytes).
+    i = 0usize
+    while i < 256usize {
+        raw[i] = truncate[u8](i)
+        i = i + 1usize
+    }
+    match base64.encode(raw[0usize:256usize], enc[0usize:360usize]) {
+        Some(en) => {
+            if en != 344usize { bad = bad + 1u64 }
+            match base64.decode(enc[0usize:en], dec[0usize:256usize]) {
+                Some(dn) => {
+                    if dn != 256usize || !bytes_eq(dec[0usize:dn], raw[0usize:256usize]) {
+                        bad = bad + 1u64
+                    }
+                }
+                None => bad = bad + 1u64
+            }
+        }
+        None => bad = bad + 1u64
+    }
+
+    // Full 64-symbol standard alphabet decode -> re-encode roundtrip.
+    with alpha := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" {
+        match base64.decode(alpha, dec[0usize:48usize]) {
+            Some(dn) => {
+                if dn != 48usize { bad = bad + 1u64 }
+                match base64.encode(dec[0usize:dn], enc[0usize:64usize]) {
+                    Some(en) => {
+                        if en != 64usize || !bytes_eq(enc[0usize:en], alpha) {
+                            bad = bad + 1u64
+                        }
+                    }
+                    None => bad = bad + 1u64
+                }
+            }
+            None => bad = bad + 1u64
+        }
+    }
+
+    print_str("roundtrips bad ")
+    print_u64(bad)
+    println()
+}
+
+func check_exhaustive_rules() {
+    var src8: [8]u8 = zero()
+    var src4: [4]u8 = zero()
+    var dst: [8]u8 = zero()
+
+    // Exhaustive 256-byte alphabet check in non-final quantum ("<b\>AAAAAAA")
+    // and final quantum ("<b\>AAA"): exactly 64 accepted, 192 rejected with
+    // dst untouched.
+    var accept_early: u64 = 0u64
+    var accept_tail: u64 = 0u64
+    var dirty_bad: u64 = 0u64
+    var k: usize = 0usize
+    while k < 8usize { src8[k] = 65u8; k = k + 1usize }
+    k = 0usize
+    while k < 4usize { src4[k] = 65u8; k = k + 1usize }
+
+    var b: usize = 0usize
+    while b < 256usize {
+        src8[0usize] = truncate[u8](b)
+        fill_sentinel(dst[0usize:8usize], 204u8)
+        match base64.decode(src8[0usize:8usize], dst[0usize:8usize]) {
+            Some(n) => {
+                if n == 6usize { accept_early = accept_early + 1u64 } else { dirty_bad = dirty_bad + 1u64 }
+            }
+            None => {
+                if !all_eq(dst[0usize:8usize], 204u8) { dirty_bad = dirty_bad + 1u64 }
+            }
+        }
+
+        src4[0usize] = truncate[u8](b)
+        fill_sentinel(dst[0usize:8usize], 204u8)
+        match base64.decode(src4[0usize:4usize], dst[0usize:8usize]) {
+            Some(n) => {
+                if n == 3usize { accept_tail = accept_tail + 1u64 } else { dirty_bad = dirty_bad + 1u64 }
+            }
+            None => {
+                if !all_eq(dst[0usize:8usize], 204u8) { dirty_bad = dirty_bad + 1u64 }
+            }
+        }
+        b = b + 1usize
+    }
+
+    // Exhaustive pad-bit check across all 64 alphabet symbols:
+    //   - "A<c>==" must accept only the 4 symbols with (v1 & 0x0f) == 0.
+    //   - "AA<c>=" must accept only the 16 symbols with (v2 & 0x03) == 0.
+    var pad2_ok: u64 = 0u64
+    var pad1_ok: u64 = 0u64
+    with alpha := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" {
+        var idx: usize = 0usize
+        while idx < 64usize {
+            src4[0usize] = 65u8
+            src4[1usize] = alpha[idx]
+            src4[2usize] = 61u8
+            src4[3usize] = 61u8
+            fill_sentinel(dst[0usize:8usize], 187u8)
+            match base64.decode(src4[0usize:4usize], dst[0usize:8usize]) {
+                Some(n) => {
+                    if (idx & 15usize) != 0usize || n != 1usize { dirty_bad = dirty_bad + 1u64 }
+                    pad2_ok = pad2_ok + 1u64
+                }
+                None => {
+                    if (idx & 15usize) == 0usize { dirty_bad = dirty_bad + 1u64 }
+                    if !all_eq(dst[0usize:8usize], 187u8) { dirty_bad = dirty_bad + 1u64 }
+                }
+            }
+
+            src4[0usize] = 65u8
+            src4[1usize] = 65u8
+            src4[2usize] = alpha[idx]
+            src4[3usize] = 61u8
+            fill_sentinel(dst[0usize:8usize], 187u8)
+            match base64.decode(src4[0usize:4usize], dst[0usize:8usize]) {
+                Some(n) => {
+                    if (idx & 3usize) != 0usize || n != 2usize { dirty_bad = dirty_bad + 1u64 }
+                    pad1_ok = pad1_ok + 1u64
+                }
+                None => {
+                    if (idx & 3usize) == 0usize { dirty_bad = dirty_bad + 1u64 }
+                    if !all_eq(dst[0usize:8usize], 187u8) { dirty_bad = dirty_bad + 1u64 }
+                }
+            }
+            idx = idx + 1usize
+        }
+    }
+
+    print_str("alphabet early "); print_u64(accept_early); println()
+    print_str("alphabet tail "); print_u64(accept_tail); println()
+    print_str("pad2 accepted "); print_u64(pad2_ok); println()
+    print_str("pad1 accepted "); print_u64(pad1_ok); println()
+    print_str("exhaustive dirty bad "); print_u64(dirty_bad); println()
+}
+
+func main() {
+    // ---- RFC 4648 §10 standard test vectors ----
+    check_vector("empty", "", "")
+    check_vector("f", "f", "Zg==")
+    check_vector("fo", "fo", "Zm8=")
+    check_vector("foo", "foo", "Zm9v")
+    check_vector("foob", "foob", "Zm9vYg==")
+    check_vector("fooba", "fooba", "Zm9vYmE=")
+    check_vector("foobar", "foobar", "Zm9vYmFy")
+
+    // ---- Binary and boundary vectors (+, /, NUL, 0xff) ----
+    check_vector("nul1", "\x00", "AA==")
+    check_vector("nul2", "\x00\x00", "AAA=")
+    check_vector("nul3", "\x00\x00\x00", "AAAA")
+    check_vector("ff1", "\xff", "/w==")
+    check_vector("ff2", "\xff\xff", "//8=")
+    check_vector("ff3", "\xff\xff\xff", "////")
+    check_vector("plus4", "\xfb\xef\xbe", "++++")
+    check_vector("rfc_bin6", "\x14\xfb\x9c\x03\xd9\x7e", "FPucA9l+")
+    check_vector("rfc_bin5", "\x14\xfb\x9c\x03\xd9", "FPucA9k=")
+    check_vector("rfc_bin4", "\x14\xfb\x9c\x03", "FPucAw==")
+
+    // ---- Invalid lengths & missing padding ----
+    check_decode_err("len1", "A", 32usize)
+    check_decode_err("len2_unpadded", "Zg", 32usize)
+    check_decode_err("len3_unpadded", "Zm8", 32usize)
+    check_decode_err("len3_one_pad", "Zg=", 32usize)
+    check_decode_err("len5", "Zm9vA", 32usize)
+    check_decode_err("len5_trailing", "Zg==A", 32usize)
+    check_decode_err("len6", "Zm9vYg", 32usize)
+    check_decode_err("len7", "Zm9vYmE", 32usize)
+
+    // ---- Misplaced & excessive padding ----
+    check_decode_err("pad_all4", "====", 32usize)
+    check_decode_err("pad_pos0", "=AAA", 32usize)
+    check_decode_err("pad_pos1", "A===", 32usize)
+    check_decode_err("pad_pos2_only", "AA=A", 32usize)
+    check_decode_err("pad_pos12", "A==A", 32usize)
+    check_decode_err("pad_early_qq", "Zg==Zg==", 32usize)
+    check_decode_err("pad_early_q1", "Zm8=Zm9v", 32usize)
+    check_decode_err("pad_middle_q", "Zm9vZg==YmFy", 32usize)
+
+    // ---- Invalid alphabet (URL-safe, whitespace, control, high bytes) ----
+    check_decode_err("url_dash", "-AAA", 32usize)
+    check_decode_err("url_under", "_AAA", 32usize)
+    check_decode_err("url_dash_tail", "AA-=", 32usize)
+    check_decode_err("url_under_tail", "AA_=", 32usize)
+    check_decode_err("space_lead", " Zg==", 32usize)
+    check_decode_err("space_mid", "Zm 9", 32usize)
+    check_decode_err("newline", "Zm\n9", 32usize)
+    check_decode_err("crlf", "Zm\r\n", 32usize)
+    check_decode_err("nul_byte", "\x00AAA", 32usize)
+    check_decode_err("high_byte", "\xffAAA", 32usize)
+    check_decode_err("late_invalid", "Zm9vYmFy!!!!", 32usize)
+    check_decode_err("mid_invalid", "Zm9v!!!!YmFy", 32usize)
+
+    // ---- Nonzero pad bits (single and multi-quantum) ----
+    check_decode_err("padbits_2_low", "AB==", 32usize)
+    check_decode_err("padbits_2_hi", "AI==", 32usize)
+    check_decode_err("padbits_2_all", "AP==", 32usize)
+    check_decode_err("padbits_1_b0", "AAB=", 32usize)
+    check_decode_err("padbits_1_b1", "AAC=", 32usize)
+    check_decode_err("padbits_1_both", "AAD=", 32usize)
+    check_decode_err("padbits_late_2", "Zm9vYmFyAB==", 32usize)
+    check_decode_err("padbits_late_1", "Zm9vYmFyAAB=", 32usize)
+
+    // ---- Insufficient destination capacity (dst unchanged) ----
+    check_encode_err("cap0", "f", 0usize)
+    check_encode_err("cap3_1", "f", 3usize)
+    check_encode_err("cap3_2", "fo", 3usize)
+    check_encode_err("cap3_3", "foo", 3usize)
+    check_encode_err("cap7_4", "foob", 7usize)
+    check_decode_err("cap0_pad2", "Zg==", 0usize)
+    check_decode_err("cap1_pad1", "Zm8=", 1usize)
+    check_decode_err("cap2_pad0", "Zm9v", 2usize)
+    check_decode_err("cap3_multi_pad2", "Zm9vYg==", 3usize)
+    check_decode_err("cap4_multi_pad1", "Zm9vYmE=", 4usize)
+    check_decode_err("cap5_multi_pad0", "Zm9vYmFy", 5usize)
+
+    check_roundtrips()
+    check_exhaustive_rules()
+}

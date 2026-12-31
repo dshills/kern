@@ -1,0 +1,208 @@
+//! phase: 6
+//! expect: output fmt_buffer
+// std/fmt: text, decimal and hexadecimal with and without padding, the
+// extremes of i64 and u64, concatenation and reset; and writes that do not
+// fit, by one byte or by a width near the maximum usize, which must leave
+// the buffer and the position alone. A sweep checks every width and buffer
+// size up to 24 against text built separately in a String.
+module t
+import "std/fmt"
+import "std/str"
+
+func num(n: usize) { print_u64(u64(n)) }
+
+func dots(buf: edit[]u8) { for i in 0usize..len(buf) { buf[i] = 46u8 } }
+
+// line prints the outcome of a write, the bytes written in brackets, then
+// the rest of the buffer, which holds dots where nothing was stored.
+func line(label: view[]u8, r: Result[(), fmt.Full], w: view[fmt.Writer], buf: view[]u8) {
+    print_str(label)
+    match r {
+        Ok(done) => print_str(" ok ")
+        Err(e) => {
+            print_str(" full need ")
+            num(e.need)
+            print_str(" ")
+        }
+    }
+    num(w.written())
+    print_str(" [")
+    print_str(buf[0usize:w.written()])
+    print_str("]")
+    print_str(buf[w.written():len(buf)])
+    println()
+}
+
+func int(label: view[]u8, v: i64, pad: fmt.Pad) {
+    var buf: [24]u8 = zero()
+    dots(buf)
+    w := fmt.Writer.new()
+    r := w.int(buf, v, pad)
+    line(label, r, w, buf)
+}
+
+func uint(label: view[]u8, v: u64, pad: fmt.Pad) {
+    var buf: [24]u8 = zero()
+    dots(buf)
+    w := fmt.Writer.new()
+    r := w.uint(buf, v, pad)
+    line(label, r, w, buf)
+}
+
+func hex(label: view[]u8, v: u64, pad: fmt.Pad) {
+    var buf: [24]u8 = zero()
+    dots(buf)
+    w := fmt.Writer.new()
+    r := w.hex(buf, v, pad)
+    line(label, r, w, buf)
+}
+
+func text(label: view[]u8, s: view[]u8, pad: fmt.Pad) {
+    var buf: [24]u8 = zero()
+    dots(buf)
+    w := fmt.Writer.new()
+    r := w.text_padded(buf, s, pad)
+    line(label, r, w, buf)
+}
+
+// example is the one in the module's comment.
+func example(w: edit[fmt.Writer], buf: edit[]u8) -> Result[(), fmt.Full] {
+    w.text(buf, "id=")?
+    w.int(buf, -42i64, fmt.zeros(6usize))?
+    w.text(buf, " mask=0x")?
+    w.hex(buf, 255u64, fmt.none())?
+    return Ok(())
+}
+
+// sweep writes v after one byte of text, in every width and buffer size up
+// to 24, and compares with the same text put together by hand.
+func sweep(v: i64, zeros: bool) -> usize {
+    bad := 0usize
+    plain := str.String.new()
+    plain.push_i64(v)
+    for width in 0usize..25usize {
+        want := str.String.from("x")
+        fill := 0usize
+        if width > plain.len() { fill = width - plain.len() }
+        skip := 0usize
+        if zeros && v < 0i64 { want.push(45u8); skip = 1usize }
+        for i in 0usize..fill { if zeros { want.push(48u8) } else { want.push(32u8) } }
+        want.push_str(plain.as_view()[skip:plain.len()])
+        pad := fmt.spaces(width)
+        if zeros { pad = fmt.zeros(width) }
+        for size in 1usize..25usize {
+            var buf: [24]u8 = zero()
+            dots(buf)
+            w := fmt.Writer.new()
+            match w.text(buf[0usize:size], "x") {
+                Ok(done) => { }
+                Err(e) => { bad = bad + 1usize }
+            }
+            end := 1usize
+            match w.int(buf[0usize:size], v, pad) {
+                Ok(done) => {
+                    end = want.len()
+                    if size < end { bad = bad + 1usize }
+                }
+                Err(e) => { if size >= want.len() || e.need != want.len() - 1usize { bad = bad + 1usize } }
+            }
+            if w.written() != end || !str.equal(buf[0usize:end], want.as_view()[0usize:end]) { bad = bad + 1usize }
+            for i in end..24usize { if buf[i] != 46u8 { bad = bad + 1usize } }
+        }
+    }
+    return bad
+}
+
+func main() {
+    low := -9223372036854775807i64 - 1i64
+    high := 9223372036854775807i64
+    top := 18446744073709551615u64
+    huge := 18446744073709551615usize
+
+    var room: [24]u8 = zero()
+    dots(room)
+    w := fmt.Writer.new()
+    e := example(w, room)
+    line("example", e, w, room)
+
+    // Empty text and empty buffers.
+    text("empty text", "", fmt.none())
+    text("empty padded", "", fmt.spaces(3usize))
+    var small: [5]u8 = zero()
+    dots(small)
+    n := fmt.Writer.new()
+    e0 := n.text(small[0usize:0usize], "")
+    line("no room, no text", e0, n, small)
+    e1 := n.uint(small[0usize:0usize], 0u64, fmt.none())
+    line("no room, zero", e1, n, small)
+
+    // Exact size, then full, then a write that still fits: nothing.
+    x1 := n.int(small, -1234i64, fmt.none())
+    line("exact", x1, n, small)
+    x2 := n.text(small, "!")
+    line("after exact", x2, n, small)
+    x3 := n.text(small, "")
+    line("nothing after exact", x3, n, small)
+
+    // One byte short, for each kind of write, then one that fits.
+    n.reset()
+    dots(small)
+    s0 := n.text(small, "ab")
+    line("start", s0, n, small)
+    s1 := n.text(small, "cdef")
+    line("short text", s1, n, small)
+    s2 := n.int(small, -123i64, fmt.none())
+    line("short sign", s2, n, small)
+    s3 := n.uint(small, 7u64, fmt.spaces(4usize))
+    line("short spaces", s3, n, small)
+    s4 := n.hex(small, 7u64, fmt.zeros(4usize))
+    line("short zeros", s4, n, small)
+    s5 := n.hex(small, 7u64, fmt.zeros(3usize))
+    line("fits", s5, n, small)
+    s6 := n.text(small[0usize:3usize], "")
+    line("shorter buffer", s6, n, small)
+
+    // reset keeps the old bytes until they are written over.
+    n.reset()
+    line("reset", Ok(()), n, small)
+    s7 := n.text(small, "Z")
+    line("reuse", s7, n, small)
+
+    // Widths no buffer has, at the front and further on.
+    h1 := n.int(small, -1i64, fmt.zeros(huge))
+    line("huge zeros", h1, n, small)
+    h2 := n.text_padded(small, "a", fmt.spaces(huge))
+    line("huge spaces", h2, n, small)
+    int("huge at front", low, fmt.spaces(huge - 1usize))
+
+    int("int zero", 0i64, fmt.none())
+    int("int min", low, fmt.none())
+    int("int min spaces", low, fmt.spaces(23usize))
+    int("int min zeros", low, fmt.zeros(23usize))
+    int("int min width 20", low, fmt.zeros(20usize))
+    int("int min narrow", low, fmt.zeros(3usize))
+    int("int max", high, fmt.none())
+    int("int max zeros", high, fmt.zeros(20usize))
+    int("int -1 zeros 2", -1i64, fmt.zeros(2usize))
+    int("int -1 zeros 3", -1i64, fmt.zeros(3usize))
+    int("int -1 spaces 3", -1i64, fmt.spaces(3usize))
+    uint("uint zero", 0u64, fmt.zeros(4usize))
+    uint("uint max", top, fmt.none())
+    uint("uint max spaces", top, fmt.spaces(22usize))
+    hex("hex zero", 0u64, fmt.none())
+    hex("hex digits", 81985529216486895u64, fmt.zeros(16usize))
+    hex("hex max", top, fmt.spaces(18usize))
+    text("text zeros", "-5", fmt.zeros(4usize))
+    text("text wide", "abcdef", fmt.spaces(4usize))
+
+    bad := 0usize
+    for zeros in 0usize..2usize {
+        bad = bad + sweep(low, zeros == 1usize)
+        bad = bad + sweep(high, zeros == 1usize)
+        bad = bad + sweep(-10i64, zeros == 1usize)
+        bad = bad + sweep(0i64, zeros == 1usize)
+    }
+    print_str("sweep mismatches ")
+    num(bad)
+    println()
+}

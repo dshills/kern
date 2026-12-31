@@ -1,0 +1,166 @@
+// std/base64: safe, allocation-free RFC 4648 standard padded Base64 encoding
+// and decoding. Imported with `import "std/base64"`; every declaration is
+// exported (spec/types.md §1).
+//
+// Both encode and decode implement the RFC 4648 §4 standard alphabet
+// ('A'..'Z', 'a'..'z', '0'..'9', '+', '/') with mandatory '=' padding to
+// 4-byte quanta. URL-safe symbols ('-', '_'), unpadded inputs, and embedded
+// whitespace are rejected. Neither function allocates, and on any error both
+// return None without modifying dst.
+module base64
+
+// encode writes the RFC 4648 §4 standard padded Base64 encoding of src into
+// dst and returns Some(written).
+//
+// An empty src writes 0 bytes and returns Some(0usize), even when dst is
+// empty. Non-empty input produces 4 * ceil(len(src) / 3) bytes. Returns None
+// without modifying dst if the encoded length would overflow usize or exceeds
+// len(dst). Bytes in dst at or past the returned length are left untouched.
+func encode(src: view[]u8, dst: edit[]u8) -> Option[usize] {
+    n := len(src)
+    if n == 0usize { return Some(0usize) }
+    full := n / 3usize
+    rem := n % 3usize
+    var groups: usize = full
+    if rem > 0usize { groups = groups + 1usize }
+    var out_len: usize = 0usize
+    match checked_mul(groups, 4usize) {
+        Some(v) => out_len = v
+        None => return None
+    }
+    if len(dst) < out_len { return None }
+    with alpha := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" {
+        var g: usize = 0usize
+        while g < full {
+            si := g * 3usize
+            di := g * 4usize
+            b0 := src[si]
+            b1 := src[si + 1usize]
+            b2 := src[si + 2usize]
+            dst[di] = alpha[usize(b0 >> 2u32)]
+            dst[di + 1usize] = alpha[usize(((b0 & 3u8) << 4u32) | (b1 >> 4u32))]
+            dst[di + 2usize] = alpha[usize(((b1 & 15u8) << 2u32) | (b2 >> 6u32))]
+            dst[di + 3usize] = alpha[usize(b2 & 63u8)]
+            g = g + 1usize
+        }
+        if rem == 1usize {
+            si := full * 3usize
+            di := full * 4usize
+            b0 := src[si]
+            dst[di] = alpha[usize(b0 >> 2u32)]
+            dst[di + 1usize] = alpha[usize((b0 & 3u8) << 4u32)]
+            dst[di + 2usize] = 61u8
+            dst[di + 3usize] = 61u8
+        } else if rem == 2usize {
+            si := full * 3usize
+            di := full * 4usize
+            b0 := src[si]
+            b1 := src[si + 1usize]
+            dst[di] = alpha[usize(b0 >> 2u32)]
+            dst[di + 1usize] = alpha[usize(((b0 & 3u8) << 4u32) | (b1 >> 4u32))]
+            dst[di + 2usize] = alpha[usize((b1 & 15u8) << 2u32)]
+            dst[di + 3usize] = 61u8
+        }
+    }
+    return Some(out_len)
+}
+
+// decode writes the decoded bytes of RFC 4648 §4 standard padded Base64 input
+// src into dst and returns Some(written).
+//
+// An empty src writes 0 bytes and returns Some(0usize), even when dst is
+// empty. Returns None without modifying dst when:
+//   - len(src) is not a multiple of 4 (including missing padding),
+//   - any non-padding byte is outside the standard alphabet
+//     ('A'..'Z', 'a'..'z', '0'..'9', '+', '/'),
+//   - '=' appears outside the final two bytes of src or at len(src) - 2
+//     without a trailing '=' at len(src) - 1,
+//   - unused trailing pad bits in a padded final quantum are non-zero, or
+//   - len(dst) is smaller than the exact decoded length.
+//
+// Validation and capacity checking complete before any byte of dst is
+// written, and bytes in dst at or past the returned length are left untouched.
+func decode(src: view[]u8, dst: edit[]u8) -> Option[usize] {
+    n := len(src)
+    if n == 0usize { return Some(0usize) }
+    if n % 4usize != 0usize { return None }
+    groups := n / 4usize
+    tail := n - 4usize
+
+    // Validate the final 4-byte quantum, canonical padding, and pad bits,
+    // and determine the exact decoded length before scanning earlier quanta.
+    v0 := decode_sextet(src[tail])
+    v1 := decode_sextet(src[tail + 1usize])
+    if v0 == 255u8 || v1 == 255u8 { return None }
+
+    var v2: u8 = 0u8
+    var v3: u8 = 0u8
+    var pad: usize = 0usize
+    c2 := src[tail + 2usize]
+    c3 := src[tail + 3usize]
+    if c3 == 61u8 {
+        if c2 == 61u8 {
+            if (v1 & 15u8) != 0u8 { return None }
+            pad = 2usize
+        } else {
+            v2 = decode_sextet(c2)
+            if v2 == 255u8 || (v2 & 3u8) != 0u8 { return None }
+            pad = 1usize
+        }
+    } else {
+        v2 = decode_sextet(c2)
+        v3 = decode_sextet(c3)
+        if v2 == 255u8 || v3 == 255u8 { return None }
+    }
+
+    // groups = n / 4, so groups * 3 <= n never overflows usize, and
+    // groups >= 1 guarantees groups * 3 >= 3 >= pad.
+    out_len := groups * 3usize - pad
+    if len(dst) < out_len { return None }
+
+    // Validate every preceding quantum before mutating dst so any error
+    // leaves dst completely unchanged. Padding ('=') is invalid here.
+    var i: usize = 0usize
+    while i < tail {
+        if decode_sextet(src[i]) == 255u8 { return None }
+        i = i + 1usize
+    }
+
+    // Decode all non-final 4-byte quanta into 3-byte output blocks.
+    full_groups := groups - 1usize
+    var g: usize = 0usize
+    while g < full_groups {
+        si := g * 4usize
+        di := g * 3usize
+        a := decode_sextet(src[si])
+        b := decode_sextet(src[si + 1usize])
+        c := decode_sextet(src[si + 2usize])
+        d := decode_sextet(src[si + 3usize])
+        dst[di] = (a << 2u32) | (b >> 4u32)
+        dst[di + 1usize] = ((b & 15u8) << 4u32) | (c >> 2u32)
+        dst[di + 2usize] = ((c & 3u8) << 6u32) | d
+        g = g + 1usize
+    }
+
+    // Decode the validated final quantum (1, 2, or 3 output bytes).
+    di := full_groups * 3usize
+    dst[di] = (v0 << 2u32) | (v1 >> 4u32)
+    if pad < 2usize {
+        dst[di + 1usize] = ((v1 & 15u8) << 4u32) | (v2 >> 2u32)
+    }
+    if pad == 0usize {
+        dst[di + 2usize] = ((v2 & 3u8) << 6u32) | v3
+    }
+    return Some(out_len)
+}
+
+// decode_sextet maps a byte in the RFC 4648 §4 standard Base64 alphabet to
+// its 6-bit value (0..63), or 255u8 for any other byte (including '=').
+func decode_sextet(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b - 65u8 }
+    if b >= 97u8 && b <= 122u8 { return b - 71u8 }
+    if b >= 48u8 && b <= 57u8 { return b + 4u8 }
+    if b == 43u8 { return 62u8 }
+    if b == 47u8 { return 63u8 }
+    return 255u8
+}

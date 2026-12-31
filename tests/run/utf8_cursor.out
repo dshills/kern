@@ -1,0 +1,76 @@
+empty
+  next: end
+  prev: start
+  count: 0
+mixed
+  next: 000061@0..1 0000E9@1..3 0020AC@3..6 01F600@6..10 end
+  prev: 01F600@6..10 0020AC@3..6 0000E9@1..3 000061@0..1 start
+  count: 4
+first and last of each length
+  next: 000000@0..1 00007F@1..2 000080@2..4 0007FF@4..6 000800@6..9 00D7FF@9..12 00E000@12..15 00FFFF@15..18 010000@18..22 10FFFF@22..26 end
+  prev: 10FFFF@22..26 010000@18..22 00FFFF@15..18 00E000@12..15 00D7FF@9..12 000800@6..9 0007FF@4..6 000080@2..4 00007F@1..2 000000@0..1 start
+  count: 10
+combining
+  next: 000065@0..1 000301@1..3 end
+  prev: 000301@1..3 000065@0..1 start
+  count: 2
+stray continuation
+  next: 000061@0..1 bad@1 000062@2..3 end
+  prev: 000062@2..3 bad@1 000061@0..1 start
+  count: bad@1
+continuation after a scalar
+  next: 0000E9@0..2 bad@2 end
+  prev: bad@2 0000E9@0..2 start
+  count: bad@2
+five continuations
+  next: bad@0 bad@1 bad@2 bad@3 bad@4 end
+  prev: bad@4 bad@3 bad@2 bad@1 bad@0 start
+  count: bad@0
+never valid
+  next: bad@0 bad@1 bad@2 bad@3 bad@4 end
+  prev: bad@4 bad@3 bad@2 bad@1 bad@0 start
+  count: bad@0
+surrogates D800 DFFF
+  next: 000061@0..1 bad@1 bad@2 bad@3 bad@4 bad@5 bad@6 000062@7..8 end
+  prev: 000062@7..8 bad@6 bad@5 bad@4 bad@3 bad@2 bad@1 000061@0..1 start
+  count: bad@1
+overlong 2
+  next: bad@0 bad@1 00002F@2..3 end
+  prev: 00002F@2..3 bad@1 bad@0 start
+  count: bad@0
+overlong 3
+  next: bad@0 bad@1 bad@2 00002F@3..4 end
+  prev: 00002F@3..4 bad@2 bad@1 bad@0 start
+  count: bad@0
+overlong 4
+  next: bad@0 bad@1 bad@2 bad@3 00002F@4..5 end
+  prev: 00002F@4..5 bad@3 bad@2 bad@1 bad@0 start
+  count: bad@0
+above 10FFFF
+  next: bad@0 bad@1 bad@2 bad@3 end
+  prev: bad@3 bad@2 bad@1 bad@0 start
+  count: bad@0
+truncated 2 at end
+  next: 000061@0..1 bad@1 end
+  prev: bad@1 000061@0..1 start
+  count: bad@1
+truncated 3 at end
+  next: 000061@0..1 bad@1 bad@2 end
+  prev: bad@2 bad@1 000061@0..1 start
+  count: bad@1
+truncated 4 at end
+  next: 000061@0..1 bad@1 bad@2 bad@3 end
+  prev: bad@3 bad@2 bad@1 000061@0..1 start
+  count: bad@1
+truncated 3 before a scalar
+  next: bad@0 bad@1 0000E9@2..4 end
+  prev: 0000E9@2..4 bad@1 bad@0 start
+  count: bad@0
+truncated 4 before ascii
+  next: bad@0 bad@1 bad@2 000061@3..4 end
+  prev: 000061@3..4 bad@2 bad@1 bad@0 start
+  count: bad@0
+mixed offsets: 0 1 3 6 10 none
+empty offsets: 0 none
+malformed offsets: 0 2 3 bad@3
+inside: bad@4 bad@3

@@ -1,0 +1,194 @@
+//! phase: 6
+//! expect: output fs_walk
+// std/fs's directory walker: order, depth and kinds, links not followed,
+// skipped subtrees, stopping early, and every failure reported with its
+// path while the walk goes on. Everything is made in, and removed from, one
+// fresh temporary directory, whose path is never printed.
+module t
+import "std/io"
+import "std/fs"
+import "std/path"
+import "std/str"
+
+func say(s: view[]u8) { print_str(s); println() }
+func kind_name(k: io.ErrKind) {
+    match k {
+        NotFound => print_str("NotFound")
+        NotADirectory => print_str("NotADirectory")
+        _ => print_str("another kind")
+    }
+}
+
+// show prints a path with the temporary directory cut off its front.
+func show(dir: view[]u8, p: view[]u8) {
+    if !str.starts_with(p, dir) { print_str("(outside) "); return }
+    print_str("<tmp>")
+    print_str(p[len(dir):len(p)])
+}
+
+func show_step(dir: view[]u8, step: view[Result[fs.Entry, fs.WalkError]]) {
+    match step {
+        Ok(e) => {
+            print_u64(u64(e.depth))
+            print_str(" ")
+            show(dir, e.path.as_view())
+            match e.meta.kind {
+                RegularFile => { print_str(" file "); print_u64(e.meta.size) }
+                Directory => print_str(" dir")
+                Symlink => print_str(" link")
+                OtherFile => print_str(" other")
+            }
+        }
+        Err(bad) => {
+            print_str("! ")
+            show(dir, bad.path.as_view())
+            print_str(" ")
+            kind_name(io.kind(bad.err))
+        }
+    }
+    println()
+}
+
+// named reports whether a step is the entry with this basename.
+func named(step: view[Result[fs.Entry, fs.WalkError]], name: view[]u8) -> bool {
+    match step {
+        Ok(e) => { return str.equal(path.basename(e.path.as_view()), name) }
+        Err(bad) => { return false }
+    }
+}
+
+// Act is what walk_with does on reaching the entry named `at`.
+union Act { Nothing; Skip; Stop; Remove; Swap }
+
+func act(w: edit[fs.Walker], dir: view[]u8, a: Act) -> Result[bool, io.IoErr] {
+    match a {
+        Nothing => { }
+        Skip => { w.skip_subtree() }
+        Stop => { return Ok(false) }
+        Remove => { io.remove_dir_all(io.join(dir, "tree/a").as_view())? }
+        Swap => {
+            a_dir := io.join(dir, "tree/a")
+            io.remove_dir_all(a_dir.as_view())?
+            io.symlink("../kept", a_dir.as_view())?
+        }
+    }
+    return Ok(true)
+}
+
+func walk_with(dir: view[]u8, root: view[]u8, at: view[]u8, a: Act) -> Result[(), io.IoErr] {
+    w := fs.walk(root)
+    var more: bool = true
+    while more {
+        match w.next() {
+            Some(step) => {
+                show_step(dir, step)
+                if named(step, at) { more = act(w, dir, a)? }
+            }
+            None => { more = false }
+        }
+    }
+    return Ok(())
+}
+
+// make_a makes tree/a: a file, and a directory with a file.
+func make_a(dir: view[]u8) -> Result[(), io.IoErr] {
+    io.create_dir_all(io.join(dir, "tree/a/deep").as_view())?
+    io.write_file(io.join(dir, "tree/a/deep/leaf").as_view(), "leaf")?
+    io.write_file(io.join(dir, "tree/a/x").as_view(), "xx")?
+    return Ok(())
+}
+
+// run does the walks; root is dir/tree.
+func run(dir: view[]u8, root: view[]u8) -> Result[(), io.IoErr] {
+    say("-- a missing root")
+    walk_with(dir, root, "", Nothing)?
+    walk_with(dir, "", "", Nothing)?
+
+    io.make_dir(io.join(dir, "kept").as_view())?
+    io.write_file(io.join(dir, "kept/precious").as_view(), "untouched")?
+    make_a(dir)?
+    io.make_dir(io.join(root, "empty").as_view())?
+    io.write_file(io.join(root, "a-b").as_view(), "")?
+    io.write_file(io.join(root, "Z").as_view(), "zed")?
+    io.symlink("../kept", io.join(root, "out").as_view())?
+    io.symlink(".", io.join(root, "loop").as_view())?
+    io.symlink("nowhere", io.join(root, "dangling").as_view())?
+
+    say("-- the whole tree")
+    walk_with(dir, root, "", Nothing)?
+    say("-- a file as the root")
+    walk_with(dir, io.join(root, "Z").as_view(), "", Nothing)?
+    say("-- a link as the root, with slashes at its end")
+    walk_with(dir, io.join(root, "out//").as_view(), "", Nothing)?
+
+    say("-- skipping a")
+    walk_with(dir, root, "a", Skip)?
+    say("-- skipping at a file does nothing")
+    walk_with(dir, io.join(root, "a").as_view(), "leaf", Skip)?
+    say("-- skipping the root")
+    walk_with(dir, root, "tree", Skip)?
+    say("-- stopping at leaf")
+    walk_with(dir, root, "leaf", Stop)?
+
+    say("-- a removed before it is read")
+    walk_with(dir, root, "a", Remove)?
+    make_a(dir)?
+    say("-- a removed after its names are read")
+    walk_with(dir, root, "leaf", Remove)?
+    make_a(dir)?
+    say("-- a replaced by a link before it is read")
+    walk_with(dir, root, "a", Swap)?
+
+    say("-- a deep tree")
+    deep := io.join(dir, "deep")
+    for i in 0usize..60usize { deep.extend("/d") }
+    io.create_dir_all(deep.as_view())?
+    w := fs.walk(io.join(dir, "deep").as_view())
+    var entries: usize = 0usize
+    var deepest: usize = 0usize
+    var more: bool = true
+    while more {
+        match w.next() {
+            Some(step) => {
+                match step {
+                    Ok(e) => { entries = entries + 1usize; deepest = e.depth }
+                    Err(bad) => say("a failure")
+                }
+            }
+            None => { more = false }
+        }
+    }
+    print_u64(u64(entries))
+    print_str(" entries, the last at depth ")
+    print_u64(u64(deepest))
+    println()
+    match w.next() {
+        Some(step) => say("more after the end")
+        None => say("still over")
+    }
+
+    say("-- cleanup")
+    io.remove_dir_all(root)?
+    back := io.read_file(io.join(dir, "kept/precious").as_view())?
+    print_str("what the links pointed to is ")
+    say(back.as_view())
+    return Ok(())
+}
+
+func main() -> i32 {
+    match io.make_temp_dir("kern-walk-") {
+        Ok(dir) => {
+            match run(dir.as_view(), io.join(dir.as_view(), "tree").as_view()) {
+                Ok(u) => { }
+                Err(e) => { print_str("failed: "); kind_name(io.kind(e)); println() }
+            }
+            match io.remove_dir_all(dir.as_view()) {
+                Ok(u) => { }
+                Err(e) => say("could not remove the directory")
+            }
+            walk_with(dir.as_view(), dir.as_view(), "", Nothing)
+        }
+        Err(e) => say("no temporary directory")
+    }
+    return 0i32
+}

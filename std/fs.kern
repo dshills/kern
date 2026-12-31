@@ -1,0 +1,146 @@
+// std/fs: walking a directory tree, for hosted programs. Imported with
+// `import "std/fs"`.
+//
+//     w := fs.walk("src")
+//     while true {
+//         match w.next() {
+//             None => { break }
+//             Some(step) => {
+//                 match step {
+//                     Ok(e) => { ... e.path, e.depth, e.meta.kind ... }
+//                     Err(bad) => { ... bad.path, bad.err ... }
+//                 }
+//             }
+//         }
+//     }
+//
+// The walk is pulled by the caller, one entry a call. After a directory is
+// returned, skip_subtree leaves out what is under it. To stop early, stop
+// calling next: a Walker holds memory only, never an open directory.
+//
+// Order: a directory comes before what it holds, and siblings come in
+// bytewise order of their names, so an unchanged tree is always walked the
+// same way. That is not the bytewise order of whole paths: "a/x" comes
+// before "a-b", because "a" sorts before "a-b".
+//
+// Symbolic links are returned as entries of kind Symlink and never
+// followed, the root included, so a cycle of links cannot trap the walk.
+// Only the last component of the root is meant: links in the components
+// before it are resolved by the system as in any path.
+//
+// Failures do not end the walk. Each is returned with the path it is about,
+// and the next call goes on with the rest of the tree.
+//
+// The tree may change during the walk. A directory's names are read when
+// the walk enters it: a name added later is missed, and one removed before
+// its turn is reported as an error of kind NotFound. A directory is checked
+// again just before it is read, and one replaced by a link is reported as
+// NotADirectory; but the check and the read are two system calls on a path,
+// so this is no defence against someone swapping directories for links
+// between them.
+//
+// Memory is the names still to visit in each directory from the root to the
+// current one. The walk does not recurse, so depth costs no stack; a path
+// longer than the system accepts is reported as an error. As in std/io,
+// running out of memory traps oom.
+module fs
+import "std/io"
+
+// Entry is one thing found: its path (the root as given, without slashes at
+// its end, then the names below it), its depth (0 for the root) and its
+// metadata, a symbolic link's being the link's own.
+struct Entry { path: Vec[u8]; depth: usize; meta: io.Metadata }
+
+// WalkError is one failure: err is why path could not be examined or, when
+// path was returned as a directory just before, why it could not be read.
+struct WalkError { path: Vec[u8]; err: io.IoErr }
+
+// Frame is a directory being walked and the names in it still to visit, in
+// reverse order so that pop takes the next.
+struct Frame { dir: Vec[u8]; names: Vec[Vec[u8]] }
+
+// Walker is a walk in progress; its fields are private to this module.
+// root is the root until it is visited. below is the directory returned by
+// the last call, to be read by the next unless skip_subtree clears it.
+// stack holds the directories from the root to the current one.
+struct Walker nocopy { root: Option[Vec[u8]]; below: Option[Vec[u8]]; stack: Vec[Frame] }
+
+// walk starts a walk at root, which may name anything: a root that is not a
+// directory is the only entry, and one that is missing is the only error.
+// It reads nothing itself; the first call of next does.
+func walk(root: view[]u8) -> Walker {
+    // With a slash at its end the system would follow a link at the root.
+    end := len(root)
+    while end > 1usize && root[end - 1usize] == 47u8 { end = end - 1usize }
+    path := Vec[u8].new()
+    path.extend(root[0usize:end])
+    return Walker { root: Some(path), below: None, stack: Vec[Frame].new() }
+}
+
+impl Walker {
+    // next is the next entry or failure, None when the walk is over and
+    // on every call after that.
+    func next(edit self) -> Option[Result[Entry, WalkError]] {
+        match replace(self.root, None) {
+            Some(path) => { return Some(self.visit(path)) }
+            None => { }
+        }
+        match replace(self.below, None) {
+            Some(dir) => {
+                match names_in(dir.as_view()) {
+                    Ok(names) => { self.stack.push(Frame { dir: dir, names: names }) }
+                    Err(e) => { return Some(Err(WalkError { path: dir, err: e })) }
+                }
+            }
+            None => { }
+        }
+        while self.stack.len() > 0usize {
+            top := self.stack.len() - 1usize
+            match self.stack.at(top).names.pop() {
+                Some(name) => {
+                    path := io.join(self.stack.get(top).dir.as_view(), name.as_view())
+                    return Some(self.visit(path))
+                }
+                None => { done := self.stack.pop() }
+            }
+        }
+        return None
+    }
+
+    // skip_subtree keeps the walk out of the directory the last call of
+    // next returned: it is not read at all. It does nothing when that call
+    // returned anything else.
+    func skip_subtree(edit self) { self.below = None }
+
+    // visit makes the entry at path, noting a directory as the one to read
+    // next.
+    func visit(edit self, path: own Vec[u8]) -> Result[Entry, WalkError] {
+        match io.symlink_metadata(path.as_view()) {
+            Ok(m) => {
+                match m.kind {
+                    Directory => { self.below = Some(path.clone()) }
+                    _ => { }
+                }
+                return Ok(Entry { path: path, depth: self.stack.len(), meta: m })
+            }
+            Err(e) => { return Err(WalkError { path: path, err: e }) }
+        }
+    }
+}
+
+// names_in is the names in the directory at dir, the last first. (Not
+// io.read_dir, which leaves out the entries it cannot examine.)
+func names_in(dir: view[]u8) -> Result[Vec[Vec[u8]], io.IoErr] {
+    m := io.symlink_metadata(dir)?
+    match m.kind {
+        Directory => { }
+        _ => { return Err(io.error_of(io.ErrKind.NotADirectory)) }
+    }
+    names := io.list_dir(dir)?
+    // Reverse in place so pop returns the next name in lexical order.
+    n := names.len()
+    for i in 0usize..n / 2usize {
+        swap_at(names.as_edit(), i, n - 1usize - i)
+    }
+    return Ok(names)
+}

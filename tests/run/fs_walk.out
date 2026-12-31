@@ -1,0 +1,79 @@
+-- a missing root
+! <tmp>/tree NotFound
+! (outside)  NotFound
+-- the whole tree
+0 <tmp>/tree dir
+1 <tmp>/tree/Z file 3
+1 <tmp>/tree/a dir
+2 <tmp>/tree/a/deep dir
+3 <tmp>/tree/a/deep/leaf file 4
+2 <tmp>/tree/a/x file 2
+1 <tmp>/tree/a-b file 0
+1 <tmp>/tree/dangling link
+1 <tmp>/tree/empty dir
+1 <tmp>/tree/loop link
+1 <tmp>/tree/out link
+-- a file as the root
+0 <tmp>/tree/Z file 3
+-- a link as the root, with slashes at its end
+0 <tmp>/tree/out link
+-- skipping a
+0 <tmp>/tree dir
+1 <tmp>/tree/Z file 3
+1 <tmp>/tree/a dir
+1 <tmp>/tree/a-b file 0
+1 <tmp>/tree/dangling link
+1 <tmp>/tree/empty dir
+1 <tmp>/tree/loop link
+1 <tmp>/tree/out link
+-- skipping at a file does nothing
+0 <tmp>/tree/a dir
+1 <tmp>/tree/a/deep dir
+2 <tmp>/tree/a/deep/leaf file 4
+1 <tmp>/tree/a/x file 2
+-- skipping the root
+0 <tmp>/tree dir
+-- stopping at leaf
+0 <tmp>/tree dir
+1 <tmp>/tree/Z file 3
+1 <tmp>/tree/a dir
+2 <tmp>/tree/a/deep dir
+3 <tmp>/tree/a/deep/leaf file 4
+-- a removed before it is read
+0 <tmp>/tree dir
+1 <tmp>/tree/Z file 3
+1 <tmp>/tree/a dir
+! <tmp>/tree/a NotFound
+1 <tmp>/tree/a-b file 0
+1 <tmp>/tree/dangling link
+1 <tmp>/tree/empty dir
+1 <tmp>/tree/loop link
+1 <tmp>/tree/out link
+-- a removed after its names are read
+0 <tmp>/tree dir
+1 <tmp>/tree/Z file 3
+1 <tmp>/tree/a dir
+2 <tmp>/tree/a/deep dir
+3 <tmp>/tree/a/deep/leaf file 4
+! <tmp>/tree/a/x NotFound
+1 <tmp>/tree/a-b file 0
+1 <tmp>/tree/dangling link
+1 <tmp>/tree/empty dir
+1 <tmp>/tree/loop link
+1 <tmp>/tree/out link
+-- a replaced by a link before it is read
+0 <tmp>/tree dir
+1 <tmp>/tree/Z file 3
+1 <tmp>/tree/a dir
+! <tmp>/tree/a NotADirectory
+1 <tmp>/tree/a-b file 0
+1 <tmp>/tree/dangling link
+1 <tmp>/tree/empty dir
+1 <tmp>/tree/loop link
+1 <tmp>/tree/out link
+-- a deep tree
+61 entries, the last at depth 60
+still over
+-- cleanup
+what the links pointed to is untouched
+! <tmp> NotFound
