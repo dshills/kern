@@ -1,0 +1,25 @@
+module forge
+import "std/map"
+import "std/str"
+
+func test_history_boundaries() {
+    h := History { records: map.Map[str.String, str.String].new() }
+    load_history("forge-v0\nx\tstale\n", h)
+    load_history("forge-v1\nmalformed\na\tA\t1\t|echo ok\nb\tB\nx\tpartial", h)
+    expect(h.records.len() == 2usize)
+    match map.find_text(h.records, "a") {
+        Some(slot) => { expect(h.records.value_at(slot).equals("A\t1\t|echo ok")) }
+        None => { expect(false) }
+    }
+    match map.find_text(h.records, "b") {
+        Some(slot) => { expect(h.records.value_at(slot).equals("B")) }
+        None => { expect(false) }
+    }
+}
+
+func test_reserved_paths() {
+    expect(reserved(".forge"))
+    expect(reserved(".forge/state"))
+    expect(!reserved(".forgefile"))
+    expect(!reserved("folder/.forge"))
+}

@@ -1,0 +1,384 @@
+// Parallel process scheduler for Forge.
+//
+// Executes dirty rules from a topologically ordered Plan with bounded
+// parallelism via std/process (spawn + try_wait), an O(1) FIFO ready queue,
+// CSR reverse-dependency edges (no level barriers), and exponential-backoff
+// polling to avoid busy waiting.
+module forge
+import "std/io"
+import "std/process"
+import "std/str"
+import "std/time"
+
+const EXEC_BACKOFF_MIN_NS: u64 = 250000u64
+const EXEC_BACKOFF_MAX_NS: u64 = 10000000u64
+
+func exec_append_io_err(msg: edit[str.String], e: view[io.IoErr]) {
+    match e {
+        NotFound => msg.push_str("not found")
+        Permission => msg.push_str("permission denied")
+        Exists => msg.push_str("already exists")
+        Other(code) => {
+            msg.push_str("errno ")
+            msg.push_i64(i64(code))
+        }
+    }
+}
+
+func exec_check_target(target: view[]u8) -> bool {
+    match io.metadata(target) {
+        Ok(m) => {
+            match m.kind {
+                RegularFile => return true
+                Directory => {
+                    msg := str.String.from("forge: target '")
+                    msg.push_str(target)
+                    msg.push_str("' is a directory, expected regular file\n")
+                    eprint_str(msg.as_view())
+                    return false
+                }
+                _ => {
+                    msg := str.String.from("forge: target '")
+                    msg.push_str(target)
+                    msg.push_str("' is not a regular file\n")
+                    eprint_str(msg.as_view())
+                    return false
+                }
+            }
+        }
+        Err(e) => {
+            msg := str.String.from("forge: target '")
+            msg.push_str(target)
+            match e {
+                NotFound => msg.push_str("' was not created\n")
+                _ => {
+                    msg.push_str("' could not be verified (")
+                    exec_append_io_err(msg, e)
+                    msg.push_str(")\n")
+                }
+            }
+            eprint_str(msg.as_view())
+            return false
+        }
+    }
+}
+
+func exec_report_status(target: view[]u8, st: process.ExitStatus) -> bool {
+    match st {
+        Exited(code) => {
+            if code == 0i32 {
+                return exec_check_target(target)
+            }
+            msg := str.String.from("forge: target '")
+            msg.push_str(target)
+            msg.push_str("' failed with exit status ")
+            msg.push_i64(i64(code))
+            msg.push_str("\n")
+            eprint_str(msg.as_view())
+            return false
+        }
+        Signaled(sig) => {
+            msg := str.String.from("forge: target '")
+            msg.push_str(target)
+            msg.push_str("' terminated by signal ")
+            msg.push_i64(i64(sig))
+            msg.push_str("\n")
+            eprint_str(msg.as_view())
+            return false
+        }
+    }
+}
+
+func exec_report_spawn_err(target: view[]u8, e: view[io.IoErr]) {
+    msg := str.String.from("forge: failed to start rule for target '")
+    msg.push_str(target)
+    msg.push_str("' (")
+    exec_append_io_err(msg, e)
+    msg.push_str(")\n")
+    eprint_str(msg.as_view())
+}
+
+func exec_report_wait_err(target: view[]u8, e: view[io.IoErr]) {
+    msg := str.String.from("forge: failed to wait for target '")
+    msg.push_str(target)
+    msg.push_str("' (")
+    exec_append_io_err(msg, e)
+    msg.push_str(")\n")
+    eprint_str(msg.as_view())
+}
+
+func exec_spawn_rule(rule: view[Rule]) -> Result[process.Child, io.IoErr] {
+    print_str(rule.command.as_view())
+    println()
+    io.flush_stdout()?
+
+    cmd := process.Command.new("/bin/sh")
+    cmd.arg("-c")
+    cmd.arg(rule.command.as_view())
+    cmd.stdin(process.Stdio.Null)
+    cmd.stdout(process.Stdio.Inherit)
+    cmd.stderr(process.Stdio.Inherit)
+    return cmd.spawn()
+}
+
+func exec_pop_child(active_children: edit[Vec[process.Child]], idx: usize) -> process.Child {
+    last := active_children.len() - 1usize
+    if idx < last {
+        with s := active_children.as_edit() { swap_at(s, idx, last) }
+    }
+    match active_children.pop() {
+        Some(child) => return child
+        None => trap_kind(unreachable)
+    }
+}
+
+func exec_pop_rule(active_rules: edit[Vec[usize]], idx: usize) -> usize {
+    last := active_rules.len() - 1usize
+    if idx < last {
+        with s := active_rules.as_edit() { swap_at(s, idx, last) }
+    }
+    match active_rules.pop() {
+        Some(rule_idx) => return rule_idx
+        None => trap_kind(unreachable)
+    }
+}
+
+func exec_drain_active(p: view[Plan], active_rules: edit[Vec[usize]], active_children: edit[Vec[process.Child]]) {
+    while active_children.len() > 0usize {
+        last := active_children.len() - 1usize
+        rule_idx := exec_pop_rule(active_rules, last)
+        child := exec_pop_child(active_children, last)
+        with rule := p.rules.get(rule_idx) {
+            match child.wait() {
+                Ok(st) => {
+                    ok := exec_report_status(rule.target.as_view(), st)
+                }
+                Err(e) => {
+                    exec_report_wait_err(rule.target.as_view(), e)
+                }
+            }
+        }
+    }
+}
+
+func execute(p: view[Plan], dirty: view[]bool, jobs: usize) -> bool {
+    n := p.rules.len()
+    if len(dirty) != n {
+        eprint_str("forge: dirty mask length does not match plan length\n")
+        return false
+    }
+    if n == 0usize { return true }
+
+    var max_jobs: usize = jobs
+    if max_jobs == 0usize { max_jobs = 1usize }
+
+    var dirty_count: usize = 0usize
+    var total_edges: usize = 0usize
+    pending := Vec[usize].new()
+    pending.resize(n, 0usize)
+    out_deg := Vec[usize].new()
+    out_deg.resize(n, 0usize)
+
+    for i in 0usize..n {
+        if !dirty[i] { continue }
+        dirty_count = dirty_count + 1usize
+        var bad_parent: bool = false
+        with parents := p.rules.get(i).parents.as_view() {
+            var dep_count: usize = 0usize
+            for parent_idx in parents {
+                if parent_idx >= n || parent_idx == i {
+                    bad_parent = true
+                    break
+                }
+                if dirty[parent_idx] {
+                    dep_count = dep_count + 1usize
+                    with d := out_deg.at(parent_idx) { d = d + 1usize }
+                    total_edges = total_edges + 1usize
+                }
+            }
+            with pend := pending.at(i) { pend = dep_count }
+        }
+        if bad_parent {
+            msg := str.String.from("forge: invalid parent index for target '")
+            msg.push_str(p.rules.get(i).target.as_view())
+            msg.push_str("'\n")
+            eprint_str(msg.as_view())
+            return false
+        }
+    }
+
+    if dirty_count == 0usize { return true }
+
+    // Build CSR reverse-dependency edges: for each dirty parent u,
+    // edges[offsets[u]..offsets[u + 1]] holds the dirty rules blocked on u.
+    offsets := Vec[usize].new()
+    offsets.resize(n + 1usize, 0usize)
+    cursor := Vec[usize].new()
+    cursor.resize(n, 0usize)
+    var sum: usize = 0usize
+    for i in 0usize..n {
+        with o := offsets.at(i) { o = sum }
+        with c := cursor.at(i) { c = sum }
+        sum = sum + out_deg.get(i)
+    }
+    with o_end := offsets.at(n) { o_end = sum }
+
+    edges := Vec[usize].new()
+    edges.resize(total_edges, 0usize)
+    for i in 0usize..n {
+        if !dirty[i] { continue }
+        with parents := p.rules.get(i).parents.as_view() {
+            for parent_idx in parents {
+                if dirty[parent_idx] {
+                    var pos: usize = 0usize
+                    with c := cursor.at(parent_idx) {
+                        pos = c
+                        c = c + 1usize
+                    }
+                    with e := edges.at(pos) { e = i }
+                }
+            }
+        }
+    }
+
+    // Seed the FIFO ready queue with all dirty rules whose dirty parents are 0.
+    // Every dirty rule enters ready at most once, so capacity dirty_count suffices.
+    ready := Vec[usize].with_capacity(dirty_count)
+    var ready_head: usize = 0usize
+    for i in 0usize..n {
+        if dirty[i] && pending.get(i) == 0usize {
+            ready.push(i)
+        }
+    }
+
+    var active_cap: usize = max_jobs
+    if active_cap > dirty_count { active_cap = dirty_count }
+    active_rules := Vec[usize].with_capacity(active_cap)
+    active_children := Vec[process.Child].with_capacity(active_cap)
+
+    var failed: bool = false
+    var completed: usize = 0usize
+    var backoff_ns: u64 = EXEC_BACKOFF_MIN_NS
+
+    while true {
+        var launched: bool = false
+        while !failed && active_children.len() < max_jobs && ready_head < ready.len() {
+            rule_idx := ready.get(ready_head)
+            ready_head = ready_head + 1usize
+            with rule := p.rules.get(rule_idx) {
+                match exec_spawn_rule(rule) {
+                    Ok(child) => {
+                        active_rules.push(rule_idx)
+                        active_children.push(child)
+                        launched = true
+                    }
+                    Err(e) => {
+                        exec_report_spawn_err(rule.target.as_view(), e)
+                        failed = true
+                    }
+                }
+            }
+        }
+
+        if failed { break }
+        if active_children.len() == 0usize { break }
+        if launched { backoff_ns = EXEC_BACKOFF_MIN_NS }
+
+        var made_progress: bool = false
+        var i: usize = 0usize
+        while i < active_children.len() {
+            var state: u8 = 0u8
+            var status: process.ExitStatus = process.ExitStatus.Exited(0i32)
+            var wait_err: io.IoErr = io.IoErr.NotFound
+            with child := active_children.at(i) {
+                match child.try_wait() {
+                    Ok(opt) => {
+                        match opt {
+                            Some(st) => {
+                                status = st
+                                state = 1u8
+                            }
+                            None => { state = 0u8 }
+                        }
+                    }
+                    Err(e) => {
+                        wait_err = e
+                        state = 2u8
+                    }
+                }
+            }
+
+            if state == 0u8 {
+                i = i + 1usize
+                continue
+            }
+
+            made_progress = true
+            rule_idx := exec_pop_rule(active_rules, i)
+            child := exec_pop_child(active_children, i)
+            if state == 2u8 {
+                with rule := p.rules.get(rule_idx) {
+                    exec_report_wait_err(rule.target.as_view(), wait_err)
+                }
+                failed = true
+                break
+            }
+
+            // Already reaped by try_wait; wait() returns immediately and flushes
+            // inherited output in the interpreter.
+            flushed_wait := child.wait()
+
+            var ok: bool = false
+            with rule := p.rules.get(rule_idx) {
+                ok = exec_report_status(rule.target.as_view(), status)
+            }
+            if !ok {
+                failed = true
+                break
+            }
+
+            completed = completed + 1usize
+            start_edge := offsets.get(rule_idx)
+            end_edge := offsets.get(rule_idx + 1usize)
+            var k: usize = start_edge
+            while k < end_edge {
+                child_idx := edges.get(k)
+                var rem: usize = 0usize
+                with pend := pending.at(child_idx) {
+                    pend = pend - 1usize
+                    rem = pend
+                }
+                if rem == 0usize {
+                    ready.push(child_idx)
+                }
+                k = k + 1usize
+            }
+        }
+
+        if failed { break }
+
+        if made_progress {
+            backoff_ns = EXEC_BACKOFF_MIN_NS
+        } else {
+            time.sleep(time.nanos(backoff_ns))
+            if backoff_ns < EXEC_BACKOFF_MAX_NS {
+                backoff_ns = backoff_ns * 2u64
+                if backoff_ns > EXEC_BACKOFF_MAX_NS {
+                    backoff_ns = EXEC_BACKOFF_MAX_NS
+                }
+            }
+        }
+    }
+
+    if failed {
+        exec_drain_active(p, active_rules, active_children)
+        return false
+    }
+
+    if completed != dirty_count {
+        eprint_str("forge: dependency cycle prevented executing all dirty rules\n")
+        return false
+    }
+
+    return true
+}

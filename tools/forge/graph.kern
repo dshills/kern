@@ -1,0 +1,272 @@
+// Forgefile parsing and dependency planning. Everything here is a function
+// of the file's bytes and the requested targets: no filesystem, no shell.
+module forge
+import "std/str"
+import "std/map"
+
+// Rule is one generated target. deps keeps every input path as written,
+// repeats included. parents holds the rules of this plan that generate
+// those inputs, each once, as indices smaller than the rule's own.
+struct Rule { target: str.String; command: str.String; deps: Vec[str.String]; parents: Vec[usize] }
+
+// Plan lists rules in a topological order: running them front to back
+// always finds generated inputs already built.
+struct Plan { rules: Vec[Rule] }
+
+// GraphFile is a parsed Forgefile: rules in file order, and the rule that
+// generates each target path.
+struct GraphFile { rules: Vec[Rule]; ids: map.Map[str.String, usize] }
+
+// GraphEdges holds generated dependencies in one flat array. Rule i's are
+// to[start[i]:start[i + 1]], as rule indices in file order.
+struct GraphEdges { start: Vec[usize]; to: Vec[usize] }
+
+// A reported cycle names at most this many paths, so that a cycle through
+// a whole generated file still gives a readable message.
+const GRAPH_CYCLE_SHOWN: usize = 12usize
+
+func graph_blank(b: u8) -> bool { return b == 32u8 || b == 9u8 }
+
+func graph_trim(s: view[]u8) -> view[]u8 {
+    var lo: usize = 0usize
+    var hi: usize = len(s)
+    while lo < hi && graph_blank(s[lo]) { lo = lo + 1usize }
+    while hi > lo && graph_blank(s[hi - 1usize]) { hi = hi - 1usize }
+    return s[lo:hi]
+}
+
+// graph_line_error describes a problem on one line of the file, quoting
+// the text at fault when there is any.
+func graph_line_error(line: usize, what: view[]u8, text: view[]u8) -> str.String {
+    msg := str.String.from("line ")
+    msg.push_u64(u64(line))
+    msg.push_str(": ")
+    msg.push_str(what)
+    if len(text) > 0usize {
+        msg.push_str(": ")
+        msg.push_str(text)
+    }
+    return msg
+}
+
+// graph_path_ok accepts relative paths with exactly one spelling. Without
+// that, `a` and `./a` would be two targets naming one file.
+func graph_path_ok(p: view[]u8) -> bool {
+    n := len(p)
+    if n == 0usize { return false }
+    var start: usize = 0usize
+    var i: usize = 0usize
+    while i <= n {
+        if i == n || p[i] == 47u8 {
+            size := i - start
+            if size == 0usize { return false }
+            if size == 1usize && p[start] == 46u8 { return false }
+            if size == 2usize && p[start] == 46u8 && p[start + 1usize] == 46u8 { return false }
+            start = i + 1usize
+        } else {
+            b := p[i]
+            // NUL, tab through carriage return, space, #, : and |.
+            if b == 0u8 || (b >= 9u8 && b <= 13u8) || b == 32u8 || b == 35u8 || b == 58u8 || b == 124u8 { return false }
+        }
+        i = i + 1usize
+    }
+    return true
+}
+
+// graph_add_rule checks the parts of one line, already trimmed except for
+// inputs, and adds the rule they describe.
+func graph_add_rule(file: edit[GraphFile], number: usize, target: view[]u8, inputs: view[]u8, command: view[]u8) -> Result[(), str.String] {
+    if len(target) == 0usize { return Err(graph_line_error(number, "missing output path", "")) }
+    if !graph_path_ok(target) { return Err(graph_line_error(number, "invalid output path", target)) }
+    if len(command) == 0usize { return Err(graph_line_error(number, "missing command", "")) }
+    match str.find_byte(command, 0u8) {
+        Some(at) => return Err(graph_line_error(number, "command contains a NUL byte", ""))
+        None => { }
+    }
+
+    deps := Vec[str.String].new()
+    var at: usize = 0usize
+    while at < len(inputs) {
+        if graph_blank(inputs[at]) {
+            at = at + 1usize
+            continue
+        }
+        start := at
+        while at < len(inputs) && !graph_blank(inputs[at]) { at = at + 1usize }
+        if !graph_path_ok(inputs[start:at]) { return Err(graph_line_error(number, "invalid input path", inputs[start:at])) }
+        deps.push(str.String.from(inputs[start:at]))
+    }
+
+    match map.find_text(file.ids, target) {
+        Some(slot) => return Err(graph_line_error(number, "duplicate target", target))
+        None => { }
+    }
+    old := file.ids.insert(str.String.from(target), file.rules.len())
+    file.rules.push(Rule { target: str.String.from(target), command: str.String.from(command), deps: deps, parents: Vec[usize].new() })
+    return Ok(())
+}
+
+// graph_parse_line adds the rule on one trimmed line, if it has one.
+func graph_parse_line(file: edit[GraphFile], number: usize, line: view[]u8) -> Result[(), str.String] {
+    if len(line) == 0usize || line[0usize] == 35u8 { return Ok(()) }
+    // Only the first | separates: the rest belong to the shell.
+    var bar: usize = 0usize
+    match str.find_byte(line, 124u8) {
+        Some(at) => { bar = at }
+        None => return Err(graph_line_error(number, "expected `output: inputs | command`", ""))
+    }
+    var colon: usize = 0usize
+    match str.find_byte(line[0usize:bar], 58u8) {
+        Some(at) => { colon = at }
+        None => return Err(graph_line_error(number, "missing `:` after the output", ""))
+    }
+    return graph_add_rule(file, number, graph_trim(line[0usize:colon]), line[colon + 1usize:bar], graph_trim(line[bar + 1usize:len(line)]))
+}
+
+func graph_parse(data: view[]u8) -> Result[GraphFile, str.String] {
+    file := GraphFile { rules: Vec[Rule].new(), ids: map.Map[str.String, usize].new() }
+    total := len(data)
+    var start: usize = 0usize
+    var number: usize = 1usize
+    while start < total {
+        var end: usize = start
+        while end < total && data[end] != 10u8 { end = end + 1usize }
+        var stop: usize = end
+        if stop > start && data[stop - 1usize] == 13u8 { stop = stop - 1usize }
+        graph_parse_line(file, number, graph_trim(data[start:stop]))?
+        start = end
+        if start < total { start = start + 1usize }
+        number = number + 1usize
+    }
+    if file.rules.len() == 0usize { return Err(str.String.from("no rules")) }
+    return Ok(file)
+}
+
+// graph_edges resolves inputs to the rules that generate them. Inputs
+// without a rule are source files, which the planner leaves alone.
+func graph_edges(file: view[GraphFile]) -> GraphEdges {
+    edges := GraphEdges { start: Vec[usize].with_capacity(file.rules.len() + 1usize), to: Vec[usize].new() }
+    for rule in file.rules.as_view() {
+        edges.start.push(edges.to.len())
+        for dep in rule.deps.as_view() {
+            match map.find_text(file.ids, dep.as_view()) {
+                Some(slot) => { edges.to.push(file.ids.value_at(slot)) }
+                None => { }
+            }
+        }
+    }
+    edges.start.push(edges.to.len())
+    return edges
+}
+
+// graph_cycle_error names the cycle closed by an edge from the top of the
+// walk's stack back to rule `again`, which is on the stack.
+func graph_cycle_error(file: view[GraphFile], stack: view[]usize, again: usize) -> str.String {
+    msg := str.String.from("dependency cycle: ")
+    var from: usize = 0usize
+    while stack[from] != again { from = from + 1usize }
+    var shown: usize = 0usize
+    while from < len(stack) && shown < GRAPH_CYCLE_SHOWN {
+        msg.push_str(file.rules.get(stack[from]).target.as_view())
+        msg.push_str(" -> ")
+        from = from + 1usize
+        shown = shown + 1usize
+    }
+    if from < len(stack) { msg.push_str("... -> ") }
+    msg.push_str(file.rules.get(again).target.as_view())
+    return msg
+}
+
+// graph_visit appends root and everything it needs to order, inputs first.
+// The stack is explicit because a generated chain can be deeper than the
+// native one. seen is 0 for a new rule, 1 on the stack and 2 when ordered;
+// next is each rule's first edge not yet followed.
+func graph_visit(file: view[GraphFile], edges: view[GraphEdges], root: usize, seen: edit[]u8, next: edit[]usize, order: edit[Vec[usize]]) -> Result[(), str.String] {
+    if seen[root] != 0u8 { return Ok(()) }
+    stack := Vec[usize].new()
+    stack.push(root)
+    seen[root] = 1u8
+    while stack.len() > 0usize {
+        rule := stack.get(stack.len() - 1usize)
+        if next[rule] == edges.start.get(rule + 1usize) {
+            seen[rule] = 2u8
+            order.push(rule)
+            done := stack.pop()
+            continue
+        }
+        dep := edges.to.get(next[rule])
+        next[rule] = next[rule] + 1usize
+        if seen[dep] == 1u8 { return Err(graph_cycle_error(file, stack.as_view(), dep)) }
+        if seen[dep] == 0u8 {
+            seen[dep] = 1u8
+            stack.push(dep)
+        }
+    }
+    return Ok(())
+}
+
+// plan parses a Forgefile and returns the rules needed for targets, or for
+// the file's first target when none are requested. Targets are taken in the
+// order requested and inputs in the order written, so equal inputs give
+// equal plans. A duplicate or a cycle anywhere in the file is an error,
+// whether or not the requested targets reach it.
+func plan(data: view[]u8, targets: view[Vec[str.String]]) -> Result[Plan, str.String] {
+    file := graph_parse(data)?
+    count := file.rules.len()
+
+    roots := Vec[usize].new()
+    for target in targets.as_view() {
+        match map.find_text(file.ids, target.as_view()) {
+            Some(slot) => { roots.push(file.ids.value_at(slot)) }
+            None => {
+                msg := str.String.from("unknown target: ")
+                msg.push_str(target.as_view())
+                return Err(msg)
+            }
+        }
+    }
+    if roots.len() == 0usize { roots.push(0usize) }
+
+    edges := graph_edges(file)
+    seen := Vec[u8].new()
+    seen.resize(count, 0u8)
+    next := edges.start.clone()
+    order := Vec[usize].with_capacity(count)
+    for root in roots.as_view() {
+        graph_visit(file, edges, root, seen.as_edit(), next.as_edit(), order)?
+    }
+    // Everything ordered so far is the plan; the rest is walked for cycles.
+    needed := order.len()
+    var i: usize = 0usize
+    while i < count {
+        graph_visit(file, edges, i, seen.as_edit(), next.as_edit(), order)?
+        i = i + 1usize
+    }
+
+    // place is each rule's index in the plan. used is one more than the
+    // last plan index to record a rule as a parent, which drops repeats
+    // without searching.
+    place := Vec[usize].new()
+    place.resize(count, 0usize)
+    used := Vec[usize].new()
+    used.resize(count, 0usize)
+    rules := Vec[Rule].with_capacity(needed)
+    i = 0usize
+    while i < needed {
+        id := order.get(i)
+        place.at(id) = i
+        rule := replace(file.rules.at(id), Rule { target: str.String.new(), command: str.String.new(), deps: Vec[str.String].new(), parents: Vec[usize].new() })
+        var e: usize = edges.start.get(id)
+        while e < edges.start.get(id + 1usize) {
+            dep := edges.to.get(e)
+            if used.get(dep) != i + 1usize {
+                used.at(dep) = i + 1usize
+                rule.parents.push(place.get(dep))
+            }
+            e = e + 1usize
+        }
+        rules.push(rule)
+        i = i + 1usize
+    }
+    return Ok(Plan { rules: rules })
+}

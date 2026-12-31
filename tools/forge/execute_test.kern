@@ -1,0 +1,466 @@
+// Unit and integration tests for Forge's parallel execution engine.
+module forge
+import "std/io"
+import "std/str"
+
+// Each test uses a deterministic directory path guarded by an exclusive flock
+// so `kern test` can run interp/debug, interp/release, native/debug, and
+// native/release concurrently while producing identical launched-command stdout.
+struct ExecTestDir nocopy {
+    lock: io.File
+    path: str.String
+}
+
+func exec_test_open_lock(path: view[]u8) -> io.File {
+    opts := io.options()
+    opts.write = true
+    opts.create = true
+    match io.open(path, opts) {
+        Ok(f) => return f
+        Err(e) => { expect_msg(false, "failed to open test lock file"); trap_kind(explicit) }
+    }
+}
+
+func exec_test_dir(name: view[]u8) -> ExecTestDir {
+    lock_path := str.String.from("/tmp/forge_exec_test_")
+    lock_path.push_str(name)
+    lock_path.push_str(".lock")
+
+    lock_file := exec_test_open_lock(lock_path.as_view())
+    match lock_file.lock(true) {
+        Ok(u) => { }
+        Err(e) => { expect_msg(false, "failed to lock test lock file"); trap_kind(explicit) }
+    }
+
+    dir_path := str.String.from("/tmp/forge_exec_test_")
+    dir_path.push_str(name)
+    // Never remove a pre-existing directory. Only clean up after make_dir succeeds.
+    match io.make_dir(dir_path.as_view()) {
+        Ok(u) => { }
+        Err(e) => { expect_msg(false, "failed to create test dir"); trap_kind(explicit) }
+    }
+    return ExecTestDir { lock: lock_file, path: dir_path }
+}
+
+func exec_test_dir_cleanup(d: own ExecTestDir) {
+    r := io.remove_dir_all(d.path.as_view())
+}
+
+func exec_test_path(dir: view[]u8, name: view[]u8) -> str.String {
+    joined := io.join(dir, name)
+    return str.String.from(joined.as_view())
+}
+
+func exec_test_rule(target: own str.String, command: own str.String, parents: own Vec[usize]) -> Rule {
+    return Rule {
+        target: target,
+        command: command,
+        deps: Vec[str.String].new(),
+        parents: parents,
+    }
+}
+
+func exec_test_cmd_write(path: view[]u8, body: view[]u8) -> str.String {
+    cmd := str.String.from("printf '%s' '")
+    cmd.push_str(body)
+    cmd.push_str("' > '")
+    cmd.push_str(path)
+    cmd.push_str("'")
+    return cmd
+}
+
+func exec_test_is_regular(path: view[]u8) -> bool {
+    match io.metadata(path) {
+        Ok(m) => {
+            match m.kind {
+                RegularFile => return true
+                _ => return false
+            }
+        }
+        Err(e) => return false
+    }
+}
+
+func exec_test_is_dir(path: view[]u8) -> bool {
+    match io.metadata(path) {
+        Ok(m) => {
+            match m.kind {
+                Directory => return true
+                _ => return false
+            }
+        }
+        Err(e) => return false
+    }
+}
+
+func exec_test_read_str(path: view[]u8) -> str.String {
+    match io.read_file(path) {
+        Ok(bytes) => return str.String.from(bytes.as_view())
+        Err(e) => {
+            expect_msg(false, "failed to read expected output file")
+            return str.String.new()
+        }
+    }
+}
+
+func test_exec_empty_and_all_clean() {
+    empty_plan := Plan { rules: Vec[Rule].new() }
+    empty_dirty := Vec[bool].new()
+    expect_msg(execute(empty_plan, empty_dirty.as_view(), 4usize), "empty plan should succeed")
+
+    // All-clean plan must not run any commands even if they would fail.
+    rules := Vec[Rule].new()
+    rules.push(exec_test_rule(str.String.from("clean_a"), str.String.from("exit 99"), Vec[usize].new()))
+    p1 := Vec[usize].new()
+    p1.push(0usize)
+    rules.push(exec_test_rule(str.String.from("clean_b"), str.String.from("exit 99"), p1))
+    plan := Plan { rules: rules }
+
+    dirty := Vec[bool].new()
+    dirty.push(false)
+    dirty.push(false)
+    expect_msg(execute(plan, dirty.as_view(), 2usize), "all-clean plan should skip all rules and succeed")
+}
+
+func test_exec_diamond_and_partial_skip() {
+    td := exec_test_dir("diamond")
+    a_path := exec_test_path(td.path.as_view(), "a.txt")
+    b_path := exec_test_path(td.path.as_view(), "b.txt")
+    c_path := exec_test_path(td.path.as_view(), "c.txt")
+    d_path := exec_test_path(td.path.as_view(), "d.txt")
+
+    // Pre-create clean parent a.txt; its rule command would fail if executed.
+    match io.write_file(a_path.as_view(), "A") {
+        Ok(u) => { }
+        Err(e) => { exec_test_dir_cleanup(td); expect_msg(false, "write a.txt failed"); return }
+    }
+
+    cmd_b := str.String.from("printf '%sB' \"$(cat '")
+    cmd_b.push_str(a_path.as_view())
+    cmd_b.push_str("')\" > '")
+    cmd_b.push_str(b_path.as_view())
+    cmd_b.push_str("'")
+
+    cmd_c := str.String.from("printf '%sC' \"$(cat '")
+    cmd_c.push_str(a_path.as_view())
+    cmd_c.push_str("')\" > '")
+    cmd_c.push_str(c_path.as_view())
+    cmd_c.push_str("'")
+
+    cmd_d := str.String.from("printf '%s+%s' \"$(cat '")
+    cmd_d.push_str(b_path.as_view())
+    cmd_d.push_str("')\" \"$(cat '")
+    cmd_d.push_str(c_path.as_view())
+    cmd_d.push_str("')\" > '")
+    cmd_d.push_str(d_path.as_view())
+    cmd_d.push_str("'")
+
+    rules := Vec[Rule].new()
+    rules.push(exec_test_rule(str.String.from(a_path.as_view()), str.String.from("exit 99"), Vec[usize].new()))
+
+    pb := Vec[usize].new()
+    pb.push(0usize)
+    rules.push(exec_test_rule(str.String.from(b_path.as_view()), cmd_b, pb))
+
+    pc := Vec[usize].new()
+    pc.push(0usize)
+    rules.push(exec_test_rule(str.String.from(c_path.as_view()), cmd_c, pc))
+
+    pd := Vec[usize].new()
+    pd.push(1usize)
+    pd.push(2usize)
+    rules.push(exec_test_rule(str.String.from(d_path.as_view()), cmd_d, pd))
+
+    plan := Plan { rules: rules }
+    dirty := Vec[bool].new()
+    dirty.push(false)
+    dirty.push(true)
+    dirty.push(true)
+    dirty.push(true)
+
+    ok := execute(plan, dirty.as_view(), 2usize)
+    var d_body: str.String = str.String.new()
+    if ok { d_body = exec_test_read_str(d_path.as_view()) }
+    exec_test_dir_cleanup(td)
+
+    expect_msg(ok, "diamond DAG with clean parent should succeed")
+    expect_msg(str.equal(d_body.as_view(), "AB+AC"), "diamond final target content mismatch")
+}
+
+func test_exec_no_level_barriers_and_concurrency() {
+    td := exec_test_dir("nobarrier")
+    a_path := exec_test_path(td.path.as_view(), "a.out")
+    b_path := exec_test_path(td.path.as_view(), "b.out")
+    c_path := exec_test_path(td.path.as_view(), "c.out")
+
+    // Rule 0 (level 0) waits until Rule 2 (level 1, child of Rule 1) produces c.out.
+    // With jobs=2, this succeeds only if Rule 0 and Rule 1 run concurrently AND
+    // Rule 2 launches immediately after Rule 1 without waiting for Rule 0 (no level barrier).
+    cmd_a := str.String.from("i=0; while [ ! -f '")
+    cmd_a.push_str(c_path.as_view())
+    cmd_a.push_str("' ]; do i=$((i + 1)); [ $i -ge 300 ] && exit 1; sleep 0.01; done; printf 'A' > '")
+    cmd_a.push_str(a_path.as_view())
+    cmd_a.push_str("'")
+
+    cmd_b := exec_test_cmd_write(b_path.as_view(), "B")
+
+    cmd_c := str.String.from("[ -f '")
+    cmd_c.push_str(b_path.as_view())
+    cmd_c.push_str("' ] && printf 'C' > '")
+    cmd_c.push_str(c_path.as_view())
+    cmd_c.push_str("'")
+
+    rules := Vec[Rule].new()
+    rules.push(exec_test_rule(str.String.from(a_path.as_view()), cmd_a, Vec[usize].new()))
+    rules.push(exec_test_rule(str.String.from(b_path.as_view()), cmd_b, Vec[usize].new()))
+    pc := Vec[usize].new()
+    pc.push(1usize)
+    rules.push(exec_test_rule(str.String.from(c_path.as_view()), cmd_c, pc))
+
+    plan := Plan { rules: rules }
+    dirty := Vec[bool].new()
+    dirty.push(true)
+    dirty.push(true)
+    dirty.push(true)
+
+    ok := execute(plan, dirty.as_view(), 2usize)
+    all_exist := exec_test_is_regular(a_path.as_view()) && exec_test_is_regular(b_path.as_view()) && exec_test_is_regular(c_path.as_view())
+    exec_test_dir_cleanup(td)
+
+    expect_msg(ok, "no-level-barrier concurrent graph should succeed")
+    expect_msg(all_exist, "all targets should be produced")
+}
+
+func test_exec_bounded_parallelism() {
+    td := exec_test_dir("bound")
+    lock_path := exec_test_path(td.path.as_view(), "lock")
+    cur_path := exec_test_path(td.path.as_view(), "cur")
+    max_path := exec_test_path(td.path.as_view(), "max")
+
+    match io.write_file(cur_path.as_view(), "0") {
+        Ok(u) => { }
+        Err(e) => { exec_test_dir_cleanup(td); expect_msg(false, "write cur failed"); return }
+    }
+    match io.write_file(max_path.as_view(), "0") {
+        Ok(u) => { }
+        Err(e) => { exec_test_dir_cleanup(td); expect_msg(false, "write max failed"); return }
+    }
+
+    rules := Vec[Rule].new()
+    dirty := Vec[bool].new()
+    var i: usize = 0usize
+    while i < 4usize {
+        name := str.String.from("t")
+        name.push_u64(u64(i))
+        name.push_str(".out")
+        t_path := exec_test_path(td.path.as_view(), name.as_view())
+
+        cmd := str.String.from("while ! mkdir '")
+        cmd.push_str(lock_path.as_view())
+        cmd.push_str("' 2>/dev/null; do sleep 0.002; done; ")
+        cmd.push_str("c=$(($(cat '")
+        cmd.push_str(cur_path.as_view())
+        cmd.push_str("') + 1)); printf '%d' \"$c\" > '")
+        cmd.push_str(cur_path.as_view())
+        cmd.push_str("'; m=$(cat '")
+        cmd.push_str(max_path.as_view())
+        cmd.push_str("'); [ \"$c\" -gt \"$m\" ] && printf '%d' \"$c\" > '")
+        cmd.push_str(max_path.as_view())
+        cmd.push_str("'; rmdir '")
+        cmd.push_str(lock_path.as_view())
+        cmd.push_str("'; sleep 0.08; ")
+        cmd.push_str("while ! mkdir '")
+        cmd.push_str(lock_path.as_view())
+        cmd.push_str("' 2>/dev/null; do sleep 0.002; done; ")
+        cmd.push_str("c=$(($(cat '")
+        cmd.push_str(cur_path.as_view())
+        cmd.push_str("') - 1)); printf '%d' \"$c\" > '")
+        cmd.push_str(cur_path.as_view())
+        cmd.push_str("'; rmdir '")
+        cmd.push_str(lock_path.as_view())
+        cmd.push_str("'; printf 'ok' > '")
+        cmd.push_str(t_path.as_view())
+        cmd.push_str("'")
+
+        rules.push(exec_test_rule(t_path, cmd, Vec[usize].new()))
+        dirty.push(true)
+        i = i + 1usize
+    }
+
+    plan := Plan { rules: rules }
+    ok2 := execute(plan, dirty.as_view(), 2usize)
+    max2 := exec_test_read_str(max_path.as_view())
+    cur2 := exec_test_read_str(cur_path.as_view())
+
+    // Reset counters and verify jobs=1 never exceeds 1 concurrent child.
+    r1 := io.write_file(cur_path.as_view(), "0")
+    r2 := io.write_file(max_path.as_view(), "0")
+    ok1 := execute(plan, dirty.as_view(), 1usize)
+    max1 := exec_test_read_str(max_path.as_view())
+    cur1 := exec_test_read_str(cur_path.as_view())
+
+    exec_test_dir_cleanup(td)
+
+    expect_msg(ok2, "jobs=2 bounded run should succeed")
+    expect_msg(str.equal(max2.as_view(), "2"), "jobs=2 should reach peak concurrency 2 and never exceed 2")
+    expect_msg(str.equal(cur2.as_view(), "0"), "jobs=2 active counter should return to 0")
+    expect_msg(ok1, "jobs=1 run should succeed")
+    expect_msg(str.equal(max1.as_view(), "1"), "jobs=1 should never exceed peak concurrency 1")
+    expect_msg(str.equal(cur1.as_view(), "0"), "jobs=1 active counter should return to 0")
+}
+
+func test_exec_failure_stops_launch_and_drains() {
+    td := exec_test_dir("fail")
+    fail_path := exec_test_path(td.path.as_view(), "fail.out")
+    slow_path := exec_test_path(td.path.as_view(), "slow.out")
+    never_dep_path := exec_test_path(td.path.as_view(), "never_dep.out")
+    never_q_path := exec_test_path(td.path.as_view(), "never_queued.out")
+
+    // With jobs=2, rules 0 and 1 start together.
+    // Rule 0 fails quickly; Rule 1 takes 150ms and produces slow.out.
+    // Rule 2 (child of Rule 1) and Rule 3 (queued behind 0 & 1) must never start.
+    // Rule 1 must be drained before execute returns, and slow.out must remain intact.
+    cmd_fail := str.String.from("sleep 0.02; exit 7")
+    cmd_slow := str.String.from("sleep 0.15; printf 'drained' > '")
+    cmd_slow.push_str(slow_path.as_view())
+    cmd_slow.push_str("'")
+
+    rules := Vec[Rule].new()
+    rules.push(exec_test_rule(str.String.from(fail_path.as_view()), cmd_fail, Vec[usize].new()))
+    rules.push(exec_test_rule(str.String.from(slow_path.as_view()), cmd_slow, Vec[usize].new()))
+    p_dep := Vec[usize].new()
+    p_dep.push(1usize)
+    rules.push(exec_test_rule(str.String.from(never_dep_path.as_view()), exec_test_cmd_write(never_dep_path.as_view(), "bad"), p_dep))
+    rules.push(exec_test_rule(str.String.from(never_q_path.as_view()), exec_test_cmd_write(never_q_path.as_view(), "bad"), Vec[usize].new()))
+
+    plan := Plan { rules: rules }
+    dirty := Vec[bool].new()
+    dirty.push(true)
+    dirty.push(true)
+    dirty.push(true)
+    dirty.push(true)
+
+    ok := execute(plan, dirty.as_view(), 2usize)
+    slow_ok := exec_test_is_regular(slow_path.as_view())
+    var slow_body: str.String = str.String.new()
+    if slow_ok { slow_body = exec_test_read_str(slow_path.as_view()) }
+    never_dep_exists := io.exists(never_dep_path.as_view())
+    never_q_exists := io.exists(never_q_path.as_view())
+
+    exec_test_dir_cleanup(td)
+
+    expect_msg(!ok, "failing rule should make execute return false")
+    expect_msg(slow_ok, "already-started child must be drained before execute returns")
+    expect_msg(str.equal(slow_body.as_view(), "drained"), "drained child output must not be deleted")
+    expect_msg(!never_dep_exists, "downstream rule must not launch after failure")
+    expect_msg(!never_q_exists, "queued rule must not launch after failure")
+}
+
+func test_exec_missing_and_nonregular_outputs() {
+    td := exec_test_dir("out")
+
+    // Case 1: command exits 0 without creating target; earlier target preserved, downstream skipped.
+    good_path := exec_test_path(td.path.as_view(), "good.out")
+    miss_path := exec_test_path(td.path.as_view(), "missing.out")
+    after_path := exec_test_path(td.path.as_view(), "after.out")
+
+    rules1 := Vec[Rule].new()
+    rules1.push(exec_test_rule(str.String.from(good_path.as_view()), exec_test_cmd_write(good_path.as_view(), "good"), Vec[usize].new()))
+    pm := Vec[usize].new()
+    pm.push(0usize)
+    rules1.push(exec_test_rule(str.String.from(miss_path.as_view()), str.String.from("true"), pm))
+    pa := Vec[usize].new()
+    pa.push(1usize)
+    rules1.push(exec_test_rule(str.String.from(after_path.as_view()), exec_test_cmd_write(after_path.as_view(), "no"), pa))
+
+    plan1 := Plan { rules: rules1 }
+    dirty1 := Vec[bool].new()
+    dirty1.push(true)
+    dirty1.push(true)
+    dirty1.push(true)
+
+    ok1 := execute(plan1, dirty1.as_view(), 2usize)
+    good_kept := exec_test_is_regular(good_path.as_view())
+    after_skipped := !io.exists(after_path.as_view())
+
+    // Case 2: command exits 0 after creating a directory at target; fails and keeps directory.
+    dir_target := exec_test_path(td.path.as_view(), "dir_target")
+    after_dir := exec_test_path(td.path.as_view(), "after_dir.out")
+    cmd_mkdir := str.String.from("mkdir -p '")
+    cmd_mkdir.push_str(dir_target.as_view())
+    cmd_mkdir.push_str("'")
+
+    rules2 := Vec[Rule].new()
+    rules2.push(exec_test_rule(str.String.from(dir_target.as_view()), cmd_mkdir, Vec[usize].new()))
+    pad := Vec[usize].new()
+    pad.push(0usize)
+    rules2.push(exec_test_rule(str.String.from(after_dir.as_view()), exec_test_cmd_write(after_dir.as_view(), "no"), pad))
+
+    plan2 := Plan { rules: rules2 }
+    dirty2 := Vec[bool].new()
+    dirty2.push(true)
+    dirty2.push(true)
+
+    ok2 := execute(plan2, dirty2.as_view(), 2usize)
+    dir_kept := exec_test_is_dir(dir_target.as_view())
+    after_dir_skipped := !io.exists(after_dir.as_view())
+
+    exec_test_dir_cleanup(td)
+
+    expect_msg(!ok1, "missing target after exit 0 must fail")
+    expect_msg(good_kept, "earlier target must not be deleted on later failure")
+    expect_msg(after_skipped, "downstream of missing target must not run")
+    expect_msg(!ok2, "directory target after exit 0 must fail")
+    expect_msg(dir_kept, "directory target must not be deleted")
+    expect_msg(after_dir_skipped, "downstream of directory target must not run")
+}
+
+func test_exec_stdin_null_and_signal_failure() {
+    td := exec_test_dir("sig")
+
+    // Stdin must be Null: `cat > target` gets immediate EOF and succeeds.
+    stdin_path := exec_test_path(td.path.as_view(), "stdin.out")
+    cmd_cat := str.String.from("cat > '")
+    cmd_cat.push_str(stdin_path.as_view())
+    cmd_cat.push_str("'")
+
+    rules_in := Vec[Rule].new()
+    rules_in.push(exec_test_rule(str.String.from(stdin_path.as_view()), cmd_cat, Vec[usize].new()))
+    plan_in := Plan { rules: rules_in }
+    dirty_in := Vec[bool].new()
+    dirty_in.push(true)
+
+    ok_in := execute(plan_in, dirty_in.as_view(), 1usize)
+    stdin_body := exec_test_read_str(stdin_path.as_view())
+
+    // Signal termination must fail and skip downstream.
+    sig_path := exec_test_path(td.path.as_view(), "sig.out")
+    after_sig := exec_test_path(td.path.as_view(), "after_sig.out")
+    rules_sig := Vec[Rule].new()
+    rules_sig.push(exec_test_rule(str.String.from(sig_path.as_view()), str.String.from("kill -TERM $$"), Vec[usize].new()))
+    ps := Vec[usize].new()
+    ps.push(0usize)
+    rules_sig.push(exec_test_rule(str.String.from(after_sig.as_view()), exec_test_cmd_write(after_sig.as_view(), "no"), ps))
+    plan_sig := Plan { rules: rules_sig }
+    dirty_sig := Vec[bool].new()
+    dirty_sig.push(true)
+    dirty_sig.push(true)
+
+    ok_sig := execute(plan_sig, dirty_sig.as_view(), 2usize)
+    after_sig_skipped := !io.exists(after_sig.as_view())
+
+    exec_test_dir_cleanup(td)
+
+    expect_msg(ok_in, "stdin Null should give EOF to cat")
+    expect_msg(stdin_body.len() == 0usize, "stdin.out should be empty")
+    expect_msg(!ok_sig, "signaled rule should fail")
+    expect_msg(after_sig_skipped, "downstream of signaled rule should not run")
+}
+
+func test_exec_dirty_length_mismatch() {
+    rules := Vec[Rule].new()
+    rules.push(exec_test_rule(str.String.from("x"), str.String.from("true"), Vec[usize].new()))
+    plan := Plan { rules: rules }
+    dirty := Vec[bool].new()
+    expect_msg(!execute(plan, dirty.as_view(), 1usize), "mismatched dirty length should return false")
+}

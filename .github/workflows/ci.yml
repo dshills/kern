@@ -76,6 +76,15 @@ jobs:
           python3 examples/kroute/test_kroute.py
           python3 examples/kload/test_kload.py --kern "$KERN"
 
+      - name: Test Forge and its incremental scheduler
+        run: |
+          kern="$RUNNER_TEMP/kern"
+          (cd tools/forge && "$kern" test --human)
+          for mode in debug release; do
+            (cd tools/forge && "$kern" build --opt="$mode" -o "$RUNNER_TEMP/forge")
+            python3 tools/forge/check.py "$RUNNER_TEMP/forge"
+          done
+
   wasm64:
     name: wasm64 (ubuntu-24.04)
     runs-on: ubuntu-24.04

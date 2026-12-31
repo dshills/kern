@@ -1,0 +1,186 @@
+// Tests of Forgefile parsing and planning.
+module forge
+import "std/str"
+
+// graph_show renders a plan as `target<inputs>[parents]{command}` lines.
+// want is a space-separated list of targets; empty asks for the default.
+func graph_show(data: view[]u8, want: view[]u8) -> str.String {
+    targets := Vec[str.String].new()
+    var start: usize = 0usize
+    var i: usize = 0usize
+    while i <= len(want) {
+        if i == len(want) || want[i] == 32u8 {
+            if i > start { targets.push(str.String.from(want[start:i])) }
+            start = i + 1usize
+        }
+        i = i + 1usize
+    }
+    text := str.String.new()
+    match plan(data, targets) {
+        Ok(p) => {
+            for rule in p.rules.as_view() {
+                text.push_str(rule.target.as_view())
+                text.push(60u8)
+                var n: usize = 0usize
+                for dep in rule.deps.as_view() {
+                    if n > 0usize { text.push(32u8) }
+                    text.push_str(dep.as_view())
+                    n = n + 1usize
+                }
+                text.push_str(">[")
+                n = 0usize
+                for parent in rule.parents.as_view() {
+                    if n > 0usize { text.push(32u8) }
+                    text.push_u64(u64(parent))
+                    n = n + 1usize
+                }
+                text.push_str("]{")
+                text.push_str(rule.command.as_view())
+                text.push_str("}\n")
+            }
+        }
+        Err(e) => {
+            text.push_str("error: ")
+            text.push_str(e.as_view())
+        }
+    }
+    return text
+}
+
+func graph_expect(data: view[]u8, want: view[]u8, result: view[]u8) {
+    got := graph_show(data, want)
+    if !got.equals(result) {
+        print_str(got.as_view())
+        println()
+    }
+    expect_msg(got.equals(result), "plan differs")
+}
+
+// graph_bad_path expects p to be refused both as an output and as an input.
+func graph_bad_path(p: view[]u8) {
+    out_line := str.String.from(p)
+    out_line.push_str(": | c")
+    out_want := str.String.from("error: line 1: invalid output path: ")
+    out_want.push_str(p)
+    graph_expect(out_line.as_view(), "", out_want.as_view())
+    in_line := str.String.from("x: ")
+    in_line.push_str(p)
+    in_line.push_str(" | c")
+    in_want := str.String.from("error: line 1: invalid input path: ")
+    in_want.push_str(p)
+    graph_expect(in_line.as_view(), "", in_want.as_view())
+}
+
+func test_graph_parse() {
+    graph_expect("a: b c | cc b c", "", "a<b c>[]{cc b c}\n")
+    graph_expect("a:|c", "", "a<>[]{c}\n")
+    graph_expect("\n \t\n# note: x | y\n\t # indented\n \ta \t:\tb\t c  |\t run it \t\n", "", "a<b c>[]{run it}\n")
+    graph_expect("a: b | one\r\n\r\n# x\r\nb: | two\r\n", "", "b<>[]{two}\na<b>[0]{one}\n")
+    graph_expect("a: | c\r", "", "a<>[]{c}\n")
+}
+
+func test_graph_command_is_verbatim() {
+    graph_expect("a: b | cat b | sort > $OUT # x: 'y'", "", "a<b>[]{cat b | sort > $OUT # x: 'y'}\n")
+}
+
+func test_graph_paths() {
+    graph_expect("out/.x/a..b: ..c/d. ... -f | c", "", "out/.x/a..b<..c/d. ... -f>[]{c}\n")
+    graph_bad_path("/a")
+    graph_bad_path("/")
+    graph_bad_path(".")
+    graph_bad_path("..")
+    graph_bad_path("./a")
+    graph_bad_path("a/./b")
+    graph_bad_path("a/../b")
+    graph_bad_path("a/..")
+    graph_bad_path("a//b")
+    graph_bad_path("a/")
+    graph_bad_path("a#b")
+    graph_bad_path("a\rb")
+    graph_bad_path("a\0b")
+    graph_expect("a b: | c", "", "error: line 1: invalid output path: a b")
+    graph_expect("a: b:c | d", "", "error: line 1: invalid input path: b:c")
+}
+
+func test_graph_malformed() {
+    graph_expect("", "", "error: no rules")
+    graph_expect("\n# only\n\r\n", "", "error: no rules")
+    graph_expect("a: | c\n\nb: c", "", "error: line 3: expected `output: inputs | command`")
+    graph_expect("a b | c: d", "", "error: line 1: missing `:` after the output")
+    graph_expect(" : b | c", "", "error: line 1: missing output path")
+    graph_expect("a: b | \t", "", "error: line 1: missing command")
+    graph_expect("a: | c\0d", "", "error: line 1: command contains a NUL byte")
+    graph_expect("a: | c\nb: | d\na: | e", "b", "error: line 3: duplicate target: a")
+}
+
+// graph_sample is a small C-shaped build with a shared generated header.
+func graph_sample() -> str.String {
+    return str.String.from("app: main.o util.o | link\nmain.o: main.c gen.h | cc main\nutil.o: gen.h util.c | cc util\ngen.h: spec | gen\nextra: app | x\n")
+}
+
+func test_graph_closure_and_order() {
+    file := graph_sample()
+    graph_expect(file.as_view(), "", "gen.h<spec>[]{gen}\nmain.o<main.c gen.h>[0]{cc main}\nutil.o<gen.h util.c>[0]{cc util}\napp<main.o util.o>[1 2]{link}\n")
+    graph_expect(file.as_view(), "util.o", "gen.h<spec>[]{gen}\nutil.o<gen.h util.c>[0]{cc util}\n")
+    graph_expect(file.as_view(), "util.o main.o util.o", "gen.h<spec>[]{gen}\nutil.o<gen.h util.c>[0]{cc util}\nmain.o<main.c gen.h>[0]{cc main}\n")
+    graph_expect(file.as_view(), "main.c", "error: unknown target: main.c")
+    graph_expect(file.as_view(), "app nope", "error: unknown target: nope")
+}
+
+func test_graph_repeated_inputs() {
+    graph_expect("a: b s c b s | x\nb: | y\nc: b | z", "", "b<>[]{y}\nc<b>[0]{z}\na<b s c b s>[0 1]{x}\n")
+}
+
+func test_graph_cycles() {
+    graph_expect("a: a | c", "", "error: dependency cycle: a -> a")
+    graph_expect("r: a | c\na: b | c\nb: s c | c\nc: a | c", "", "error: dependency cycle: a -> b -> c -> a")
+    // Not reached from the requested target, and still an error.
+    graph_expect("ok: | c\na: b | c\nb: a | c", "ok", "error: dependency cycle: a -> b -> a")
+}
+
+// graph_chain writes n rules, each needing the next, so that a recursive
+// walk from the first would nest n deep. close makes the last need the first.
+func graph_chain(n: usize, close: bool) -> str.String {
+    text := str.String.new()
+    var i: usize = 0usize
+    while i < n {
+        text.push_str("t")
+        text.push_u64(u64(i))
+        text.push_str(": ")
+        if i + 1usize < n {
+            text.push_str("t")
+            text.push_u64(u64(i) + 1u64)
+        } else if close {
+            text.push_str("t0")
+        }
+        text.push_str(" | c\n")
+        i = i + 1usize
+    }
+    return text
+}
+
+func test_graph_deep_chain() {
+    // Keep interpreter runs short. check.py exercises 10,000 rules natively.
+    n := 128usize
+    text := graph_chain(n, false)
+    targets := Vec[str.String].new()
+    match plan(text.as_view(), targets) {
+        Ok(p) => {
+            expect(p.rules.len() == n)
+            expect(p.rules.get(0usize).parents.len() == 0usize)
+            expect(p.rules.get(n - 1usize).target.equals("t0"))
+            var i: usize = 1usize
+            while i < n {
+                expect(p.rules.get(i).parents.len() == 1usize)
+                expect(p.rules.get(i).parents.get(0usize) == i - 1usize)
+                i = i + 1usize
+            }
+        }
+        Err(e) => { expect_msg(false, "chain refused") }
+    }
+}
+
+func test_graph_long_cycle_is_shortened() {
+    text := graph_chain(40usize, true)
+    graph_expect(text.as_view(), "", "error: dependency cycle: t0 -> t1 -> t2 -> t3 -> t4 -> t5 -> t6 -> t7 -> t8 -> t9 -> t10 -> t11 -> ... -> t0")
+}

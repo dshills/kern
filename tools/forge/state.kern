@@ -1,0 +1,195 @@
+module forge
+import "std/io"
+import "std/map"
+import "std/str"
+
+// Each record is target TAB signature LF. Paths contain no whitespace,
+// commands occupy the rest of their line. Unknown formats rebuild safely.
+struct History { records: map.Map[str.String, str.String] }
+
+func load_history(data: view[]u8, h: edit[History]) {
+    if !str.starts_with(data, "forge-v1\n") { return }
+    start := 9usize
+    for i in start..len(data) {
+        if data[i] == 10u8 {
+            match str.find_byte(data[start:i], 9u8) {
+                Some(n) => {
+                    old := h.records.insert(str.String.from(data[start:start+n]), str.String.from(data[start+n+1usize:i]))
+                }
+                None => { }
+            }
+            start = i + 1usize
+        }
+    }
+}
+
+func save_history(h: view[History]) -> Result[(), io.IoErr] {
+    text := str.String.from("forge-v1\n")
+    i := h.records.cursor_first()
+    while i != h.records.cursor_end() {
+        text.push_str(h.records.key_at(i).as_view())
+        text.push(9u8)
+        text.push_str(h.records.value_at(i).as_view())
+        text.push(10u8)
+        i = h.records.cursor_next(i)
+    }
+    io.write_file(".forge/state.new", text.as_view())?
+    return io.rename(".forge/state.new", ".forge/state")
+}
+
+func reserved(path: view[]u8) -> bool {
+    return str.equal(path, ".forge") || str.starts_with(path, ".forge/")
+}
+
+func stamp(path: view[]u8, text: edit[str.String]) -> bool {
+    match io.metadata(path) {
+        Err(e) => return false
+        Ok(m) => {
+            match m.kind {
+                RegularFile => { }
+                _ => return false
+            }
+            text.push_str(path)
+            text.push(9u8)
+            text.push_u64(m.size)
+            text.push(9u8)
+            text.push_u64(m.modified_ns)
+            text.push(9u8)
+            return true
+        }
+    }
+}
+
+// Include both sides of each rule. Replacing an output or changing the
+// dependency list invalidates a record even when no input is newer.
+func signature(r: view[Rule]) -> Option[str.String] {
+    text := str.String.new()
+    if !stamp(r.target.as_view(), text) { return None }
+    for i in 0usize..r.deps.len() {
+        if !stamp(r.deps.as_view()[i].as_view(), text) { return None }
+    }
+    text.push(124u8)
+    text.push_str(r.command.as_view())
+    return Some(text)
+}
+
+func current(r: view[Rule], h: view[History]) -> bool {
+    match h.records.find(r.target) {
+        None => return false
+        Some(slot) => {
+            match signature(r) {
+                None => return false
+                Some(s) => return h.records.value_at(slot).equals(s.as_view())
+            }
+        }
+    }
+}
+
+func run_build(p: view[Plan], jobs: usize, dry: bool, force: bool) -> i32 {
+    h := History { records: map.Map[str.String, str.String].new() }
+    match io.read_file(".forge/state") {
+        Ok(data) => { load_history(data.as_view(), h) }
+        Err(e) => {
+            match e {
+                NotFound => { }
+                _ => return complaint("cannot read .forge/state", "")
+            }
+        }
+    }
+    dirty := Vec[bool].new()
+    generated := map.Map[str.String, usize].new()
+    inputs := History { records: map.Map[str.String, str.String].new() }
+    count := 0usize
+    for i in 0usize..p.rules.len() {
+        with r := p.rules.get(i) {
+            if reserved(r.target.as_view()) { return complaint("reserved output: ", r.target.as_view()) }
+            for dep in r.deps.as_view() {
+                if reserved(dep.as_view()) { return complaint("reserved input: ", dep.as_view()) }
+                pending := false
+                match generated.find(dep) {
+                    Some(slot) => { pending = dirty.as_view()[generated.value_at(slot)] }
+                    None => { }
+                }
+                if !pending {
+                    match inputs.records.find(dep) {
+                        Some(slot) => { }
+                        None => {
+                            before := str.String.new()
+                            if !stamp(dep.as_view(), before) { return complaint("missing or invalid input: ", dep.as_view()) }
+                            previous := inputs.records.insert(dep.clone(), before)
+                        }
+                    }
+                }
+            }
+            old := generated.insert(r.target.clone(), i)
+            rebuild := force
+            for parent in r.parents.as_view() {
+                if dirty.as_view()[parent] { rebuild = true }
+            }
+            if !rebuild { rebuild = !current(r, h) }
+            dirty.push(rebuild)
+            if rebuild {
+                count = count + 1usize
+                if dry { print_str(r.command.as_view()); println() }
+                removed := h.records.remove_ref(r.target)
+            }
+        }
+    }
+    if count == 0usize { print_str("forge: up to date\n"); return 0i32 }
+    if dry { return 0i32 }
+
+    // Invalidate before launching. A failed recipe can leave a plausible
+    // output behind, even with the same size and timestamp as before.
+    match save_history(h) {
+        Err(e) => return complaint("cannot invalidate .forge/state", "")
+        Ok(u) => { }
+    }
+    if !execute(p, dirty.as_view(), jobs) { return 1i32 }
+    for i in 0usize..p.rules.len() {
+        if dirty.as_view()[i] {
+            with r := p.rules.get(i) {
+                match signature(r) {
+                    Some(s) => { old := h.records.insert(r.target.clone(), s) }
+                    None => return complaint("cannot record output or inputs for ", r.target.as_view())
+                }
+            }
+        }
+    }
+    // Check after computing all new signatures so an edit during a recipe
+    // cannot make a stale output appear to have used the updated source.
+    slot := inputs.records.cursor_first()
+    while slot != inputs.records.cursor_end() {
+        after := str.String.new()
+        with path := inputs.records.key_at(slot).as_view() {
+            if !stamp(path, after) { return complaint("input disappeared: ", path) }
+        }
+        if !inputs.records.value_at(slot).equals(after.as_view()) {
+            return complaint("input changed during build: ", inputs.records.key_at(slot).as_view())
+        }
+        slot = inputs.records.cursor_next(slot)
+    }
+    match save_history(h) {
+        Err(e) => return complaint("cannot save .forge/state", "")
+        Ok(u) => return 0i32
+    }
+}
+
+func build(p: view[Plan], jobs: usize, dry: bool, force: bool) -> i32 {
+    if dry { return run_build(p, jobs, dry, force) }
+    match io.create_dir_all(".forge") {
+        Err(e) => return complaint("cannot create .forge", "")
+        Ok(u) => { }
+    }
+    match io.open_append(".forge/lock") {
+        Err(e) => return complaint("cannot open .forge/lock", "")
+        Ok(file) => {
+            match file.try_lock(true) {
+                Ok(held) => {
+                    if !held { return complaint("another build is running", "") }
+                    return run_build(p, jobs, dry, force)
+                }
+                Err(e) => return complaint("cannot lock .forge/lock", "")
+            }
+        }
+    }
+}

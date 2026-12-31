@@ -2,6 +2,7 @@
 /harness
 /kern
 /dist/
+.forge/
 /bench/.build/
 
 # local tooling and OS artifacts

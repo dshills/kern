@@ -249,6 +249,10 @@ printf 'print((6 + 4) * 3)\n' > "$work/math"
 
 </details>
 
+[Forge](tools/forge/README.md) builds two Kern applications in parallel,
+runs their input fixtures and combines the results. Its sample build shows
+how deleting one intermediate file changes which commands run.
+
 ## Build something you can see
 
 ### Orbital

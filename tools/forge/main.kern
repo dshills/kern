@@ -1,0 +1,66 @@
+module forge
+import "std/io"
+import "std/str"
+
+func complaint(msg: view[]u8, path: view[]u8) -> i32 {
+    eprint_str("forge: ")
+    eprint_str(msg)
+    eprint_str(path)
+    eprint_str("\n")
+    return 1i32
+}
+
+func main() -> i32 {
+    args := io.args()
+    requested := Vec[str.String].new()
+    file := str.String.from("Forgefile")
+    jobs := 4usize
+    dry := false
+    force := false
+    flags := true
+    i := 1usize
+    while i < args.len() {
+        arg := str.String.from(args.as_view()[i].as_view())
+        with a := arg.as_view() {
+            if !flags || !str.starts_with(a, "-") {
+                requested.push(str.String.from(a))
+            } else if str.equal(a, "--") {
+                flags = false
+            } else if str.equal(a, "-n") {
+                dry = true
+            } else if str.equal(a, "-B") {
+                force = true
+            } else if str.equal(a, "-h") || str.equal(a, "--help") {
+                print_str("usage: forge [-f FILE] [-j N] [-n] [-B] [--] [TARGET ...]\n")
+                print_str("  -f FILE   read FILE instead of Forgefile\n  -j N      run up to N commands concurrently (default 4)\n  -n        print pending commands without building\n  -B        rebuild all selected rules\n")
+                return 0i32
+            } else if str.equal(a, "-f") && i + 1usize < args.len() {
+                i = i + 1usize
+                file = str.String.from(args.as_view()[i].as_view())
+            } else if str.starts_with(a, "-j") && (len(a) > 2usize || i + 1usize < args.len()) {
+                if len(a) == 2usize { i = i + 1usize }
+                with v := args.as_view()[i].as_view() {
+                    start := 0usize
+                    if len(a) > 2usize { start = 2usize }
+                    match str.parse_u64(v[start:len(v)]) {
+                        Some(n) => {
+                            if n == 0u64 || n > 1024u64 { return complaint("expected 1..1024 jobs, got ", v) }
+                            jobs = usize(n)
+                        }
+                        None => return complaint("invalid job count: ", v)
+                    }
+                }
+            } else { return complaint("invalid or incomplete option: ", a) }
+        }
+        i = i + 1usize
+    }
+    match io.read_file(file.as_view()) {
+        Err(e) => return complaint("cannot read ", file.as_view())
+        Ok(data) => {
+            match plan(data.as_view(), requested) {
+                Err(msg) => return complaint("", msg.as_view())
+                Ok(p) => return build(p, jobs, dry, force)
+            }
+        }
+    }
+}

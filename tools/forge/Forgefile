@@ -1,0 +1,6 @@
+# Run from the repository root with dist/forge -f tools/forge/Forgefile
+dist/forge-demo.txt: dist/kroute.txt dist/kload.txt | cat dist/kroute.txt dist/kload.txt > dist/forge-demo.txt
+dist/kroute.txt: dist/forge-route examples/kroute/kroute.in | dist/forge-route < examples/kroute/kroute.in > dist/kroute.txt
+dist/kload.txt: dist/forge-load examples/kload/kload.in | dist/forge-load < examples/kload/kload.in > dist/kload.txt
+dist/forge-route: examples/kroute/kroute.kern dist/kern | dist/kern build --opt=release -o dist/forge-route examples/kroute/kroute.kern
+dist/forge-load: examples/kload/kload.kern dist/kern | dist/kern build --opt=release -o dist/forge-load examples/kload/kload.kern
