@@ -39,6 +39,30 @@
 //     and a byte order mark is part of the first field, so slice it off.
 //
 // Anything else is an error; see ErrKind.
+//
+// next reads an input that is all in memory. next_part reads one that
+// arrives in pieces, from a window: the bytes received and not yet dropped,
+// contiguous and in order. When it returns None, drop what is consumed,
+// append what comes next and call it again:
+//
+//     scan := csv.Reader.new(44u8)
+//     window := Vec[u8].new()
+//     ended := false
+//     while true {
+//         match scan.next_part(window.as_view(), ended)? {
+//             Some(f) => use_field(csv.text(window.as_view(), f))  // or unescape
+//             None => {
+//                 if ended { break }
+//                 used := scan.consumed()
+//                 scan.discard(used)
+//                 window.remove_prefix(used)
+//                 ended = !receive(window)  // appends, false at the end
+//             }
+//         }
+//     }
+//
+// The window has to hold the longest field with its quotes and the
+// delimiter or line ending after it, not a whole record.
 module csv
 
 import "std/str"
@@ -103,11 +127,17 @@ union ErrKind {
 // Unterminated, that is the opening quote.
 struct Error { kind: ErrKind; at: usize }
 
-// Reader is a position in an input. Pass every call of next the same input.
+// Reader is a position in an input. Pass every call of next the same input,
+// and every call of next_part the same window, grown at its end or shortened
+// at its front as discard describes.
 struct Reader nocopy {
-    at: usize  // the byte to read next
+    at: usize  // the byte to read next; those before it are consumed
     delimiter: u8
     open: bool  // a delimiter was just read, so a field follows even at the end
+    // What next_part knows of the field at `at` when it asks for more input.
+    // Both are relative to the field, so discard leaves them alone.
+    seen: usize  // bytes of it that need no second look
+    escaped: bool  // they hold a doubled quote
 }
 
 impl Reader {
@@ -115,29 +145,56 @@ impl Reader {
     // valid_delimiter(delimiter).
     func new(delimiter: u8) -> Reader {
         expect(valid_delimiter(delimiter))
-        return Reader { at: 0usize, delimiter: delimiter, open: false }
+        return Reader { at: 0usize, delimiter: delimiter, open: false, seen: 0usize, escaped: false }
     }
 
     // next returns the next field, or None after the last record. An error
     // is final: the reader does not move past it, and every later call
     // returns it again.
     func next(edit self, input: view[]u8) -> Result[Option[Field], Error] {
+        return self.next_part(input, true)
+    }
+
+    // next_part returns the next field of a window onto an input that may
+    // not have arrived in full. ended says that nothing follows the window.
+    //
+    // While ended is false, None asks for more input: call again with bytes
+    // appended or with ended set. A field is returned only once the byte
+    // that ends it is in the window, which for CRLF is the LF, and never in
+    // part. When ended is true, None means that there are no more records.
+    // Fields and errors are the ones next finds in the whole input, however
+    // it is divided; an error is returned as soon as its byte is seen, and
+    // is final.
+    //
+    // Offsets count from the front of the window passed to this call. A
+    // Field stays good while the window grows, but not across discard.
+    //
+    // Bytes already searched are not searched again, except for up to two
+    // at the end of the window, so the total time is linear in the input
+    // even if it arrives a byte at a time. The search resumes where it
+    // stopped: do not change unconsumed bytes between calls. It traps if the
+    // window has lost bytes that it has searched.
+    func next_part(edit self, input: view[]u8, ended: bool) -> Result[Option[Field], Error] {
         start := self.at
-        if start >= len(input) {
-            if !self.open { return Ok(None) }
+        expect(start <= len(input) && self.seen <= len(input) - start)
+        if start == len(input) {
+            if !ended || !self.open { return Ok(None) }
             self.open = false
             return Ok(Some(Field { lo: start, hi: start, quoted: false, escaped: false, last: true }))
         }
-        f := Field { lo: start, hi: start, quoted: false, escaped: false, last: true }
-        end := start  // the first byte after the field, closing quote included
+        f := Field { lo: start, hi: start, quoted: false, escaped: self.escaped, last: true }
+        end := start + self.seen  // the first byte after the field, closing quote included
         if input[start] == 34u8 {
             f.quoted = true
             f.lo = start + 1usize
-            end = f.lo
+            if end < f.lo { end = f.lo }
             while true {
                 match str.find_byte(input[end:len(input)], 34u8) {
                     Some(k) => { end = end + k + 1usize }
-                    None => return Err(Error { kind: ErrKind.Unterminated, at: start })
+                    None => {
+                        if ended { return Err(Error { kind: ErrKind.Unterminated, at: start }) }
+                        return self.more(len(input), f.escaped)
+                    }
                 }
                 if end >= len(input) || input[end] != 34u8 { break }
                 f.escaped = true
@@ -153,11 +210,16 @@ impl Reader {
             }
             f.hi = end
         }
-        if end < len(input) {
+        // Resuming at f.hi finds the closing quote again, which may yet turn
+        // out to be the first of a doubled one, or the CR of a CRLF.
+        if end >= len(input) {
+            if !ended { return self.more(f.hi, f.escaped) }
+        } else {
             b := input[end]
             if b == self.delimiter {
                 f.last = false
             } else if b == 13u8 {
+                if end + 1usize >= len(input) && !ended { return self.more(f.hi, f.escaped) }
                 if end + 1usize >= len(input) || input[end + 1usize] != 10u8 {
                     return Err(Error { kind: ErrKind.BareReturn, at: end })
                 }
@@ -169,7 +231,29 @@ impl Reader {
         }
         self.at = end
         self.open = !f.last
+        self.seen = 0usize
+        self.escaped = false
         return Ok(Some(f))
+    }
+
+    // consumed is the number of bytes at the front of the input that belong
+    // to fields already returned, delimiters and line endings included.
+    func consumed(view self) -> usize { return self.at }
+
+    // discard tells the reader that the caller has removed the first n bytes
+    // of the window, so that what followed them is now at its front. Only
+    // consumed bytes can go: it traps if n is more than consumed(). Offsets
+    // from before, in a Field or an Error, are then n too high.
+    func discard(edit self, n: usize) {
+        expect(n <= self.at)
+        self.at = self.at - n
+    }
+
+    // more records that the search resumes at offset `to` and asks for input.
+    func more(edit self, to: usize, escaped: bool) -> Result[Option[Field], Error] {
+        self.seen = to - self.at
+        self.escaped = escaped
+        return Ok(None)
     }
 }
 

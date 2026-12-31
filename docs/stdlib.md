@@ -157,6 +157,15 @@ contents with `csv.text` and use `csv.unescape` for doubled quotes when
 carry byte offsets and end the scan. Further calls repeat the error.
 The reader accepts LF and CRLF.
 
+For streaming input, call `next_part(window, ended)` until it returns
+`None`. If `ended` is true, parsing is complete. Otherwise, remove up to
+`consumed()` bytes from the front, call `discard(n)` with the number
+removed, and append more input. Keep the unfinished field contiguous
+and unchanged. The buffer must hold that field and its terminator.
+Field and error offsets are relative to the current window, so use them
+before removing bytes. Set `ended` on the final call even if no new bytes
+arrive, then drain any remaining fields.
+
 `Writer.new(delimiter, crlf)` writes fields into a caller-supplied buffer.
 After a successful `end_record`, use `written()` to select the output.
 If a write reports `Full`, flush the existing bytes, rewind the writer

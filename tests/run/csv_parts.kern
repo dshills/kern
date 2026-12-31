@@ -1,0 +1,443 @@
+//! phase: 6
+//! expect: output csv_parts
+// std/csv: next_part over a growing window against next over the whole input.
+// The literal inputs of csv_fields arrive with every length of first piece
+// and of the pieces after it; every input of up to five bytes over
+// `a , " CR LF` arrives with every split in two and a byte at a time. The
+// consumed bytes are kept, half discarded or discarded, and a field has to
+// come back at the first possible byte. A fourth kind of run overwrites all
+// but the last two bytes already searched, which a second search of them
+// would notice. The splits of the short inputs take turns among the four;
+// everything else runs in all of them.
+module t
+import "std/csv"
+import "std/str"
+
+func num(n: usize) { print_u64(u64(n)) }
+
+func shown(s: view[]u8) {
+    for i in 0usize..len(s) {
+        if s[i] == 13u8 {
+            print_str("\\r")
+        } else if s[i] == 10u8 {
+            print_str("\\n")
+        } else {
+            print_str(s[i:i + 1usize])
+        }
+    }
+}
+
+// Item is what a call found, at offsets into the whole input.
+struct Item {
+    code: usize  // 0 for a field, 1 to 4 for an error
+    lo: usize  // the error's offset, too
+    hi: usize
+    quoted: bool
+    escaped: bool
+    last: bool
+}
+
+func same(a: Item, b: Item) -> bool {
+    if a.code != b.code || a.lo != b.lo || a.hi != b.hi { return false }
+    return a.quoted == b.quoted && a.escaped == b.escaped && a.last == b.last
+}
+
+func field(f: csv.Field, base: usize) -> Item {
+    return Item { code: 0usize, lo: base + f.lo, hi: base + f.hi, quoted: f.quoted, escaped: f.escaped, last: f.last }
+}
+
+func fault(e: csv.Error, base: usize) -> Item {
+    code := 0usize
+    match e.kind {
+        StrayQuote => code = 1usize
+        AfterQuote => code = 2usize
+        Unterminated => code = 3usize
+        BareReturn => code = 4usize
+    }
+    return Item { code: code, lo: base + e.at, hi: 0usize, quoted: false, escaped: false, last: false }
+}
+
+// whole lists what next finds in the input.
+func whole(input: view[]u8, delimiter: u8, items: edit[Vec[Item]]) {
+    items.clear()
+    scan := csv.Reader.new(delimiter)
+    while true {
+        match scan.next(input) {
+            Ok(found) => match found {
+                Some(f) => items.push(field(f, 0usize))
+                None => return
+            }
+            Err(e) => {
+                items.push(fault(e, 0usize))
+                return
+            }
+        }
+    }
+}
+
+// due is the length of the shortest window in which an item is certain, or
+// one more than the input if only its end decides. after is where the next
+// field starts.
+func due(input: view[]u8, x: Item) -> usize {
+    size := len(input)
+    if x.code == 3usize { return size + 1usize }
+    if x.code == 4usize { return x.lo + 2usize }  // the byte after the CR
+    if x.code != 0usize { return x.lo + 1usize }
+    end := x.hi
+    if x.quoted { end = end + 1usize }
+    if end >= size { return size + 1usize }
+    if input[end] == 13u8 { return end + 2usize }
+    return end + 1usize
+}
+
+// keep: what to do with the consumed bytes when more input is needed. Spoil
+// keeps them and overwrites bytes that must not be searched again.
+union Keep { All; Half; Nothing; Spoil }
+
+// spoil overwrites window[lo:hi] with a mix of `"` and x, which is an error
+// in a bare field and ends a quoted one early.
+func spoil(window: edit[]u8, lo: usize, hi: usize) {
+    i := lo
+    while i < hi {
+        if (i - lo) % 2usize == 0usize { window[i] = 34u8 } else { window[i] = 120u8 }
+        i = i + 1usize
+    }
+}
+
+// feed reads input through a window that starts with `first` bytes and grows
+// by `step`. late says that the end is announced by a call of its own, not
+// with the last bytes. It returns 0, or the number of the check that failed.
+func feed(input: view[]u8, delimiter: u8, want: view[]Item, first: usize, step: usize, late: bool, keep: Keep) -> usize {
+    window := Vec[u8].new()
+    window.extend(input[0usize:first])
+    have := first  // bytes of the input received
+    base := 0usize  // bytes of the input discarded
+    ended := have == len(input) && !late
+    scan := csv.Reader.new(delimiter)
+    count := 0usize
+    while true {
+        match scan.next_part(window.as_view(), ended) {
+            Ok(found) => match found {
+                Some(f) => {
+                    if count >= len(want) { return 1usize }
+                    if !same(field(f, base), want[count]) { return 2usize }
+                    spoiled := false
+                    match keep {
+                        Spoil => spoiled = true
+                        _ => { }
+                    }
+                    if !spoiled && !str.equal(csv.text(window.as_view(), f), input[base + f.lo:base + f.hi]) {
+                        return 3usize
+                    }
+                    if !ended && due(input, want[count]) > have { return 4usize }
+                    count = count + 1usize
+                }
+                None => {
+                    if ended {
+                        if count != len(want) { return 5usize }
+                        return 0usize
+                    }
+                    // nothing certain may be held back
+                    if count < len(want) && due(input, want[count]) <= have { return 6usize }
+                    n := 0usize
+                    match keep {
+                        All => { }
+                        Half => n = (scan.consumed() + 1usize) / 2usize
+                        Nothing => n = scan.consumed()
+                        // the opening byte tells a quoted field from a bare one
+                        Spoil => {
+                            if window.len() > 2usize {
+                                lo := scan.consumed() + 1usize
+                                hi := window.len() - 2usize
+                                with bytes := window.as_edit() { spoil(bytes, lo, hi) }
+                            }
+                        }
+                    }
+                    scan.discard(n)
+                    window.remove_prefix(n)
+                    base = base + n
+                    if have == len(input) {
+                        ended = true
+                    } else {
+                        more := step
+                        if more > len(input) - have { more = len(input) - have }
+                        window.extend(input[have:have + more])
+                        have = have + more
+                        ended = have == len(input) && !late
+                    }
+                }
+            }
+            Err(e) => {
+                if count + 1usize != len(want) { return 8usize }
+                if !same(fault(e, base), want[count]) { return 9usize }
+                if !ended && due(input, want[count]) > have { return 10usize }
+                // the error stays, also once the consumed bytes are gone
+                n := scan.consumed()
+                scan.discard(n)
+                window.remove_prefix(n)
+                base = base + n
+                for i in 0usize..2usize {
+                    match scan.next_part(window.as_view(), ended) {
+                        Ok(found) => return 11usize
+                        Err(again) => { if !same(fault(again, base), want[count]) { return 12usize } }
+                    }
+                }
+                return 0usize
+            }
+        }
+    }
+    return 13usize
+}
+
+struct Tally { runs: usize; wrong: usize }
+
+// run feeds the input in one of the four ways of Keep, or in all for 4.
+func run(tally: edit[Tally], input: view[]u8, delimiter: u8, want: view[]Item, first: usize, step: usize, late: bool, only: usize) {
+    keeps := [Keep.All, Keep.Half, Keep.Nothing, Keep.Spoil]
+    for k in 0usize..4usize {
+        if only < 4usize && k != only { continue }
+        check := feed(input, delimiter, want, first, step, late, keeps[k])
+        tally.runs = tally.runs + 1usize
+        if check != 0usize {
+            tally.wrong = tally.wrong + 1usize
+            if tally.wrong < 5usize {
+                print_str("check ")
+                num(check)
+                print_str(" {")
+                shown(input)
+                print_str("} first ")
+                num(first)
+                print_str(" step ")
+                num(step)
+                println()
+            }
+        }
+    }
+}
+
+func report(label: view[]u8, inputs: usize, tally: view[Tally]) {
+    print_str(label)
+    print_str(": ")
+    num(inputs)
+    print_str(" inputs, ")
+    num(tally.runs)
+    print_str(" runs, ")
+    num(tally.wrong)
+    print_str(" wrong")
+    println()
+}
+
+// anchor runs one literal input in pieces of every size.
+func anchor(tally: edit[Tally], count: edit[usize], input: view[]u8, delimiter: u8) {
+    want := Vec[Item].new()
+    whole(input, delimiter, want)
+    count = count + 1usize
+    for first in 0usize..len(input) + 1usize {
+        // a longer step than the rest is the same run again
+        most := len(input) - first
+        if most == 0usize { most = 1usize }
+        for step in 1usize..most + 1usize {
+            run(tally, input, delimiter, want.as_view(), first, step, false, 4usize)
+            run(tally, input, delimiter, want.as_view(), first, step, true, 4usize)
+        }
+    }
+}
+
+func anchors() {
+    tally := Tally { runs: 0usize, wrong: 0usize }
+    count := 0usize
+    anchor(tally, count, "a", 44u8)
+    anchor(tally, count, "a,b\nc,d\n", 44u8)
+    anchor(tally, count, "a,b\r\nc,d\r\n", 44u8)
+    anchor(tally, count, "a\r\nb\nc", 44u8)
+    anchor(tally, count, "a,b\nc,d", 44u8)
+    anchor(tally, count, ",,\n,x,", 44u8)
+    anchor(tally, count, "a,\nb,\r\n", 44u8)
+    anchor(tally, count, "\n\r\na\n\n", 44u8)
+    anchor(tally, count, "\"a,b\",\"\",\"c\"", 44u8)
+    anchor(tally, count, "a,\"\"\n\"b\"\r\n", 44u8)
+    anchor(tally, count, "\"say \"\"hi\"\"\",\"\"\"\"", 44u8)
+    anchor(tally, count, "\"a\nb\r\nc\rd\",e\n", 44u8)
+    anchor(tally, count, " a , b ", 44u8)
+    anchor(tally, count, "a,b\t\"c\td\"\t\n", 9u8)
+    anchor(tally, count, "a|\"b|c\"|d,e", 124u8)
+    anchor(tally, count, "ab,c\"d\"", 44u8)
+    anchor(tally, count, "a, \"b\"", 44u8)
+    anchor(tally, count, "\"a\"b,c", 44u8)
+    anchor(tally, count, "x\n\"a\" ,c", 44u8)
+    anchor(tally, count, "a,\"bc\nd", 44u8)
+    anchor(tally, count, "\"a\"\"", 44u8)
+    anchor(tally, count, "a\n\"", 44u8)
+    anchor(tally, count, "a\rb", 44u8)
+    anchor(tally, count, "a,b\r", 44u8)
+    anchor(tally, count, "\"a\"\r", 44u8)
+    report("anchors", count, tally)
+}
+
+// sweep runs every input of up to five bytes over the alphabet.
+func sweep() {
+    letters := [97u8, 44u8, 34u8, 13u8, 10u8]
+    tally := Tally { runs: 0usize, wrong: 0usize }
+    s := Vec[u8].new()
+    want := Vec[Item].new()
+    total := 0usize
+    count := 1usize
+    for n in 0usize..6usize {
+        for code in 0usize..count {
+            s.clear()
+            rest := code
+            for i in 0usize..n {
+                s.push(letters[rest % 5usize])
+                rest = rest / 5usize
+            }
+            whole(s.as_view(), 44u8, want)
+            late := code % 2usize == 0usize
+            run(tally, s.as_view(), 44u8, want.as_view(), 0usize, 1usize, late, 4usize)
+            for first in 1usize..n + 1usize {
+                run(tally, s.as_view(), 44u8, want.as_view(), first, 5usize, late, (code / 2usize + first) % 4usize)
+            }
+            total = total + 1usize
+        }
+        count = count * 5usize
+    }
+    report("sweep", total, tally)
+}
+
+// arrivals prints, for an input that comes a byte at a time, how many bytes
+// had come when each field was returned; `end` is the call that ends it.
+func arrivals(input: view[]u8) {
+    print_str("{")
+    shown(input)
+    print_str("}")
+    scan := csv.Reader.new(44u8)
+    have := 0usize
+    ended := false
+    done := false
+    while true {
+        match scan.next_part(input[0usize:have], ended) {
+            Ok(found) => match found {
+                Some(f) => {
+                    print_str(" [")
+                    shown(csv.text(input, f))
+                    print_str("]")
+                    if f.last { print_str("|") }
+                }
+                None => {
+                    if ended { break }
+                    if have == len(input) { ended = true } else { have = have + 1usize }
+                    continue
+                }
+            }
+            Err(e) => {
+                print_str(" error ")
+                num(fault(e, 0usize).code)
+                print_str(" at ")
+                num(e.at)
+                done = true
+            }
+        }
+        print_str(" @")
+        if ended { print_str("end") } else { num(have) }
+        if done { break }
+    }
+    println()
+}
+
+// long reads one quoted field of 5,000 bytes that comes a byte at a time.
+// Bytes are spoiled as soon as two have followed them.
+func long() {
+    clean := Vec[u8].new()
+    window := Vec[u8].new()
+    scan := csv.Reader.new(44u8)
+    early := 0usize
+    clean.push(34u8)
+    window.push(34u8)
+    for i in 0usize..5000usize {
+        b := 34u8 + truncate[u8]((i / 2usize) % 2usize)
+        clean.push(b)
+        window.push(b)
+        match scan.next_part(window.as_view(), false) {
+            Ok(found) => match found {
+                Some(f) => early = early + 1usize
+                None => {
+                    k := window.len() - 2usize
+                    if k > 1usize {
+                        with bytes := window.as_edit() { bytes[k - 1usize] = 34u8 + truncate[u8](k % 2usize) * 86u8 }
+                    }
+                }
+            }
+            Err(e) => early = early + 1usize
+        }
+    }
+    clean.extend("\"\r\nz")
+    window.extend("\"\r\nz")
+    print_str("long: early ")
+    num(early)
+    match scan.next_part(window.as_view(), false) {
+        Ok(found) => match found {
+            Some(f) => {
+                print_str(", field ")
+                num(f.lo)
+                print_str("..")
+                num(f.hi)
+                print_str(" of ")
+                num(csv.unescaped_len(csv.text(clean.as_view(), f)))
+                if f.escaped && f.last { print_str(" escaped, last") }
+            }
+            None => print_str(", none")
+        }
+        Err(e) => print_str(", error")
+    }
+    println()
+}
+
+// handover changes from next_part to next in the middle of a field, when the
+// rest has come, and back to a new window after a record.
+func handover(input: view[]u8) {
+    scan := csv.Reader.new(44u8)
+    match scan.next_part(input[0usize:4usize], false) {
+        Ok(found) => match found {
+            Some(f) => print_str("early ")
+            None => print_str("handover:")
+        }
+        Err(e) => print_str("error ")
+    }
+    while true {
+        match scan.next(input) {
+            Ok(found) => match found {
+                Some(f) => {
+                    print_str(" ")
+                    if f.escaped { print_str("e") }
+                    print_str("[")
+                    print_str(csv.text(input, f))
+                    print_str("]")
+                }
+                None => break
+            }
+            Err(e) => {
+                print_str(" error")
+                break
+            }
+        }
+    }
+    println()
+}
+
+func main() -> i32 {
+    arrivals("")
+    arrivals("a,b\nc\r\n")
+    arrivals("\"a\"\"b\",\"\"\r\n\"c\"")
+    arrivals("\"a\r\nb\",\n")
+    arrivals("a,")
+    arrivals("a\r\n,")
+    arrivals("ab\"c")
+    arrivals("\"a\"b")
+    arrivals("x,\"a\"\"")
+    arrivals("a\rb")
+    arrivals("a,b\r")
+    anchors()
+    sweep()
+    long()
+    handover("\"a\"\"b\",c\r\nd")
+    return 0i32
+}
