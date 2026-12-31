@@ -1616,3 +1616,32 @@ search costs. Unchanged reruns need a separate improvement.
 Linux passed the focused bounds and budget suite and all 184 self-host
 tests in debug and release. M4 Pro passed all 184 in debug. The new
 test covers reordered, shortened and empty incoming sets.
+
+### Bounds join follow-up on M1 Pro and local experiments
+
+The laptop compared the bounds patch against the same sources without
+the IR changes, including the same CSV library update. Release LLVM
+emission fell from 40.71 to 35.57 ms on krg and 408.22 to 328.65 ms on
+selfhost (ten alternating pairs after two warmups, all outputs identical).
+The reordered-facts test passed in both interpreter and native modes,
+debug and release. Prewarmed krg JIT medians in 20 pairs with matching
+replies were 24.54 to 23.27 ms on failure, 23.23 to 22.34 on repair
+and 8.61 to 8.17 on rerun. The worker ran on every measured edit.
+The rerun target remains open.
+
+Two M4 Pro scratch experiments stayed out of main.
+
+* Transferring buffers to the first incoming block instead of copying
+  them left the krg cycle essentially flat (41.26 to 41.23 ms) and
+  selfhost IR emission went from 253.81 to 255.18 ms. An initial parity
+  run overlapped a source edit and failed. With fixed inputs the IR
+  matched across all ten measured pairs. Keep the simpler borrowed API.
+* A dev test prototype retained std ownership results after successful
+  analysis with unchanged configuration, retained library trees and
+  project body edits only. Four blocks of 12 prewarmed JIT iterations
+  matched normalized replies. Affected krg repair went from 17.62 to
+  16.98 ms and four-test edits from 4.63 to 4.38, but full krg repair
+  went from 19.53 to 20.31. The affected cycle was flat at 42.54 vs
+  42.52. Require repeatable cycle savings and invalidation tests for
+  library edits, new imports, manifest changes and failed checks before
+  shipping any reuse of ownership results.
