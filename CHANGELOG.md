@@ -8,46 +8,62 @@ section of this file into a GitHub release is `docs/releasing.md`.
 
 ## [Unreleased]
 
-Use the [reference CLI](docs/getting-started.md) or build the
-[self-hosted compiler](docs/self-hosting.md) from this checkout to try
-these changes.
+## [v0.4.0-rc.1] - 2026-12-31
+
+Kern can now compile itself. This release candidate includes incremental
+development sessions, automatic regression capture and WebAssembly library
+targets.
+
+### Choose a compiler
+
+- For the self-hosted compiler, download the `kern-self-` kit for macOS
+  arm64 or Linux amd64 and its matching `.sha256` file. Verify the checksum,
+  extract the archive and keep the directory together. Add its `bin` directory
+  to your PATH and run `kern --version`. Look for `self-hosted` in the output.
+  Native builds require Clang and a system linker.
+- The `kern-v0.4.0-rc.1-` archives contain the Go-built reference compiler
+  for both arm64 and amd64 on macOS and Linux. Verify these with `SHA256SUMS`.
+  The two compilers can report different optimization costs. Keep separate
+  baselines when using `kern gate`.
+
+The machine API still accepts schemas 0.2 through 0.6. The default is 0.6.
 
 ### Development and testing
 
 - Self-hosted `kern test` and `kern dev` now handle Unicode case folding,
   character classes, word boundaries and scoped flags in `--run`. Previously
   a case-insensitive filter could silently skip matching tests.
-- [`kern dev`](docs/dev.md) checks edits, runs interpreter tests or rebuilds
+- [`kern dev`](https://github.com/dshills/kern/blob/v0.4.0-rc.1/docs/dev.md) checks edits, runs interpreter tests or rebuilds
   hosted applications. Editors and AI coding agents can [keep a session
-  open](docs/ai-coding.md), request checks over stdin and inspect the
+  open](https://github.com/dshills/kern/blob/v0.4.0-rc.1/docs/ai-coding.md), request checks over stdin and inspect the
   dependency path behind each affected test.
-- Property tests support [coverage-guided input selection](docs/dev.md#coverage-guided-testing),
-  [saved failures](docs/dev.md#keeping-a-regression), [composable generators](docs/generators.md)
-  and [stateful models](docs/stateful-testing.md).
+- Property tests support [coverage-guided input selection](https://github.com/dshills/kern/blob/v0.4.0-rc.1/docs/dev.md#coverage-guided-testing),
+  [saved failures](https://github.com/dshills/kern/blob/v0.4.0-rc.1/docs/dev.md#keeping-a-regression), [composable generators](https://github.com/dshills/kern/blob/v0.4.0-rc.1/docs/generators.md)
+  and [stateful models](https://github.com/dshills/kern/blob/v0.4.0-rc.1/docs/stateful-testing.md).
 - The self-hosted `kern test` compares ordinary tests and properties
   across interpreter and native execution in debug and release. It
   reports skipped native runs when Clang is missing. Timed-out
   interpreter tests preserve partial output and stop their process group.
 - The self-hosted language server now offers completion and
-  [workspace rename](docs/editors.md#rename-across-programs). Rename
+  [workspace rename](https://github.com/dshills/kern/blob/v0.4.0-rc.1/docs/editors.md#rename-across-programs). Rename
   checks unsaved edits and refuses changes that redirect a reference.
   It considers up to 200 sorted workspace entry paths, warns when more
   exist and skips programs that fail to load.
 
 ### Compilers and targets
 
-- The experimental [Kern-built compiler](docs/self-hosting.md) can rebuild
+- The experimental [Kern-built compiler](https://github.com/dshills/kern/blob/v0.4.0-rc.1/docs/self-hosting.md) can rebuild
   itself, check hosted projects, report layouts and source sites, preview
-  edits and run tests. The [development kit](selfhost/PACKAGE.md)
+  edits and run tests. The [development kit](https://github.com/dshills/kern/blob/v0.4.0-rc.1/selfhost/PACKAGE.md)
   supports rebuilding from a trusted native seed without Go.
 - The Kern-built driver supports `build --debug` for hosted and bare-metal
   targets. It runs freestanding projects in the interpreter and can
   inspect them before board files are available.
-- Both compilers can check and build [wasm32 and wasm64 libraries](examples/wasm64/README.md).
-  The experimental [scene library and Three.js host](examples/web-graphics/README.md)
+- Both compilers can check and build [wasm32 and wasm64 libraries](https://github.com/dshills/kern/blob/v0.4.0-rc.1/examples/wasm64/README.md).
+  The experimental [scene library and Three.js host](https://github.com/dshills/kern/blob/v0.4.0-rc.1/examples/web-graphics/README.md)
   package interactive scenes for WebGPU and WebGL 2. See the
-  [desktop results and remaining qualification work](docs/reports/web-graphics.md).
-- [Diagnostic lockfile](spec/rules.lock) additions since v0.3.0 include
+  [desktop results and remaining qualification work](https://github.com/dshills/kern/blob/v0.4.0-rc.1/docs/reports/web-graphics.md).
+- [Diagnostic lockfile](https://github.com/dshills/kern/blob/v0.4.0-rc.1/spec/rules.lock) additions since v0.3.0 include
   `TEST_REGRESSION` (P.5), `WASM_ABI`, `WASM_ENTRY`, `WASM_SYMBOL`,
   `WASM_UNAVAILABLE` (6.11), `WASM_OUTPUT` and `WASM_TOOLCHAIN` (P.6).
 
@@ -895,7 +911,8 @@ intend to. Diagnostic codes stay frozen to their rule numbers in
 machine-API versions a release answers, and any change to either is listed
 here.
 
-[Unreleased]: https://github.com/dshills/kern/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/dshills/kern/compare/v0.4.0-rc.1...HEAD
+[v0.4.0-rc.1]: https://github.com/dshills/kern/releases/tag/v0.4.0-rc.1
 [v0.3.0]: https://github.com/dshills/kern/releases/tag/v0.3.0
 [v0.2.3]: https://github.com/dshills/kern/releases/tag/v0.2.3
 [v0.2.2]: https://github.com/dshills/kern/releases/tag/v0.2.2
