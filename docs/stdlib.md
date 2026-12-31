@@ -14,8 +14,9 @@ see [`docs/reports/freestanding-availability.md`](reports/freestanding-availabil
 ## Sorting (`std/sort`)
 
 `sort.by[T](items, less)` sorts an editable slice of Copy values in place.
-The comparator must define a strict weak ordering. Heap sort uses constant
-extra space and O(n log n) worst-case time. Equal values may change order.
+The comparator must define a strict weak ordering. Iterative pattern-defeating
+quicksort falls back to heapsort for O(n log n) worst-case time and uses
+constant extra space. Equal values may change order.
 
 ```kern
 import "std/sort"
@@ -172,6 +173,15 @@ preserves the input without validating the host or resolving references.
 `url.decode` rejects malformed escapes and treats a plus sign literally.
 Check `encoded_len` or `decoded_len` before reserving space. Both return a
 result. Encoding and decoding leave the destination untouched on error.
+
+## Reading lines across errors
+
+`io.BufReader.read_line` can consume and append part of a line before
+returning an error. If a read may need to be retried, keep an
+`io.LineBuf` and call `lines.read_line(reader, line)`. It retains the
+partial line internally and leaves the destination unchanged on error.
+Retry with the same reader and line buffer so a CR and LF split across
+reads still form one terminator.
 
 ## Structured logging
 
@@ -358,7 +368,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/scene` | WebAssembly and native | [Scene writer](../std/scene.kern) for meshes, instances, materials, lights, cameras and model placements. The [browser starter](../examples/web-graphics/README.md) supplies storage and a Three.js renderer. |
 | `std/str` | Hosted & freestanding | Owned `String` with 23-byte small-string optimization (zero heap allocations up to 23 bytes), decimal, signed, hexadecimal, padded and round-trip floating-point formatting, and fallible `try_` appends. Byte-view helpers cover search, prefix and suffix tests, trimming, `split_once`, and `parse_u64`, `parse_i64` and `parse_f64`. `try_join` and `try_replace` build new strings. UTF-8 decoding, validation, counting and encoding. |
 | `std/set` | Hosted & freestanding | `HashSet[K]` owns `map.Hashable` keys. `insert` reports a new key, `contains` and `remove` borrow named keys, and `for k in s` visits read-only views in unspecified order. `try_new` and `try_insert` report allocation failure. `try_insert` consumes its key even on `Err`, which leaves the set unchanged. The key may already be present, because the table can grow before the lookup, so `Err` does not mean the key was absent. |
-| `std/map` | Hosted & freestanding | Hash map over `Hashable` keys (`Map` and `MapIn` over a caller's allocator), borrowed-key lookup and removal (`get`, `get_mut`, `remove_ref`, `remove_at`), `String`-key lookup and removal by `view[]u8` (`get_text`, `get_text_mut`, `remove_text`, `remove_text_in`), closure visits (`each`/`each_mut`), `for k, v in m` cursor iteration, and `reserve`/`try_reserve` |
+| `std/map` | Hosted & freestanding | Hash map over `Hashable` keys (`Map` and `MapIn` over a caller's allocator), borrowed-key lookup and removal (`find`, `remove_ref`), slot access (`value_at`, `value_at_mut`, `remove_at`), `String`-key lookup and removal by `view[]u8` (`find_text`, `find_text_in`, `remove_text`, `remove_text_in`), closure visits (`each`/`each_mut`), `for k, v in m` cursor iteration, and `reserve`/`try_reserve` |
 | `std/json` | Hosted & freestanding | JSON values, a parser that keeps numbers' text and rejects invalid UTF-8, numbers read and written as integers or floats, and a writer |
 | `std/regex` | Hosted & freestanding | Regular expressions over bytes in POSIX extended syntax, written in kern with no `unsafe` ([`docs/regex.md`](regex.md), [`specs/std-regex/SPEC.md`](../specs/std-regex/SPEC.md)) |
 | `std/animation` | Hosted & freestanding | Easing curves, `smoothstep`, interpolation and cubic splines on finite `f64` values, without allocation |
