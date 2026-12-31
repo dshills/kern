@@ -143,7 +143,7 @@ func test_after() { print_str("after\n") }
 	run(2, "", "CLI_INVALID_FLAGS", "test", "--opt=release", "--test-hooks")
 	run(2, "", "CLI_INVALID_FLAGS", "check", "--unexpected")
 	write("kern.mod", `{"entry":"app.kern","env":"freestanding"}`)
-	run(1, "", "PROJECT_INVALID", "run")
+	run(1, "", "ENV_HOSTED_ONLY", "run")
 	write("kern.mod", manifest)
 	write("broken.c", "this is not C\n")
 	run(1, "", "BUILD_LINK", "build", "--c-source=broken.c")

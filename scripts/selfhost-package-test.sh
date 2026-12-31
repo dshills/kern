@@ -208,6 +208,7 @@ test "$(find "$tmp/object cache/kern-runtime-v1" -name '*.obj' | wc -l)" -eq 2
 # Exercise the relocated runtime sources and the default bare-metal target.
 printf 'module tiny\nfunc main() { println() }\n' > "$tmp/tiny.kern"
 bin/kern check --env=freestanding "$tmp/tiny.kern" > "$tmp/tiny-check"
+PATH='' bin/kern run --env=freestanding "$tmp/tiny.kern" | cmp - <(printf '\n{"halt":{"code":0}}\n')
 bin/kern build --env=freestanding -o "$tmp/tiny" "$tmp/tiny.kern"
 test -s "$tmp/tiny"
 bin/kern check selfhost/main.kern > "$tmp/check"

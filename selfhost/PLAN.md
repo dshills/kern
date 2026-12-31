@@ -144,7 +144,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `emit-ir --json [FILE...]` | Return validated semantic IR in `result.ir`. Plain `emit-ir` retains the bootstrap text format and requires a main function. |
 | `emit-asm [--target=TRIPLE] [--backtrace] [--human] [FILE...]` | Return `result.target` and `result.asm`. Use `--human` for assembly text suitable for Clang. |
 | `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [--debug] [--backtrace] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
-| `run [--engine=native\|interp] [--target=TRIPLE] [--backtrace] [FILE...] [-- ARG...]` | By default, compile in a temporary directory and forward arguments and standard streams. Return the child's exit code or 128 plus the signal number. [Interpret supported programs](#running-without-clang) in process with `--engine=interp`. |
+| `run [--engine=native\|interp] [--target=TRIPLE] [--backtrace] [FILE...] [-- ARG...]` | Hosted programs compile in a temporary directory by default. Bare-metal programs use the interpreter. Return the child's exit code or 128 plus the signal number. [Interpret supported programs](#running-without-clang) in process with `--engine=interp`. |
 | `debug [--opt=LEVEL] [FILE...] [-- ARG...]` | Build with source information and open LLDB with `kern-own`. Without LLDB, keep the files for a manual session. |
 | `test [--target=TRIPLE] [--engine=native\|interp] [--clock-ns=N] [--det-sched] [--det-runs=N] [--det-seed=N] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare interpreter and native execution at both optimization levels. Select an engine and an optimization level independently. |
 
@@ -1699,9 +1699,12 @@ Use QEMU to test actual image startup.
 
 ## Freestanding images
 
-`check`, `build` and `run --engine=interp` accept `--env=freestanding` or `"env":"freestanding"`
-in `kern.mod`. The default is `aarch64-unknown-none-elf` on QEMU virt.
-Use `--target=x86_64-unknown-none-elf` for q35. Native `run`, `test`
+`check`, `build`, `run` and inspection commands accept `--env=freestanding`
+or `"env":"freestanding"` in `kern.mod`. The default is
+`aarch64-unknown-none-elf` on QEMU virt. Use `--target=x86_64-unknown-none-elf`
+for q35. `run` selects the interpreter automatically. Inspection and
+interpreted execution require no board files. Only an image build reads
+the board, startup and linker inputs. Explicit native execution, `test`
 and `dev` execution still require hosted programs. When `kern.mod` selects
 freestanding, `dev --check-only` and the `check` request over `dev --stdio`
 check production code for hosted calls. Unchanged sources can reuse a

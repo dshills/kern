@@ -203,6 +203,11 @@ It defaults to the working compiler. For example, run
 The native driver supports hosted `dev`, `format`, `apply-structured-edit`,
 `check`, `explain-ownership`, `show-layout`, `show-effects`, `show-reach`, `show-allocations`, `show-copies`,
 `show-bounds-checks`, `gate`, `build`, `run` and `test`.
+For a quick bare-metal run use `bin/kern run --env=freestanding app.kern`.
+This uses the interpreter and prints a halt record on exit. A freestanding
+manifest also selects the interpreter. To exercise board startup, build
+an image and boot it on hardware or in QEMU.
+
 For a bare-metal image use `bin/kern build --env=freestanding -o image app.kern`.
 The kit includes the ARM64 and x86-64 board sources. Install Clang and
 `ld.lld` for a linked image, plus `llvm-objcopy` for x86-64. Without

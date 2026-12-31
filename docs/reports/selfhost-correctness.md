@@ -613,6 +613,30 @@ QEMU. A custom startup, board and script passed the stack probe on both
 architectures. A 65,537-byte request trapped and 1 MiB produced 501.
 Invalid board source left the previous image intact.
 
+### Freestanding project commands
+
+At `a3bba02`, `run`, `test` and several inspection commands reported
+`PROJECT_INVALID` for valid freestanding manifests. The driver checked
+whether a command allowed board options while parsing the manifest.
+It now validates the manifest first and selects the execution engine
+after applying command-line overrides. A hosted-only test request gets
+`CLI_INVALID_FLAGS` even with an empty filter selection.
+
+The [project regression](../../tests/selfhost_freestanding_test.go)
+uses valid board paths with no files behind them. Both bare-metal
+targets support inspection and interpreted execution in that project.
+The test checks the halt record and exit status with an empty `PATH`.
+An image build still needs the named files. Invalid heap sizes remain
+manifest errors.
+
+On macOS arm64 and Linux x86-64, both drivers matched on 72 combinations
+of eight manifest variants and nine commands or flag selections. This
+comparison checked exit status, diagnostic codes and test configurations.
+Across the 18 freestanding source fixtures at both optimization levels,
+all 36 runs also agreed on exit status and stderr. Successful and trapped
+runs matched stdout exactly. For rejected inputs the comparison used
+diagnostic codes, paths and spans.
+
 ## Source debugging in the native driver
 
 The first implementation of `kern debug` lost all Kern line information

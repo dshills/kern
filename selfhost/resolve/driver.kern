@@ -22,7 +22,7 @@ struct Driver nocopy {
     cases: usize; seed: Option[u64]; capture: bool; replay: bool; guided: bool; tape: Vec[u64]
     machine: bool; wire: str.String; write_format: bool; timeout: u64; jobs: usize; prefix: str.String; trim_prefix: str.String
     filter: TestFilter; flag_error: str.String; target: str.String
-    native: bool; check: bool; build: bool; run: bool; debugger: bool; debug_info: bool; profile: bool; test: bool
+    native: bool; check: bool; build: bool; run: bool; auto_run: bool; debugger: bool; debug_info: bool; profile: bool; test: bool
     types: bool; bindings: bool; show: bool; emit: usize
     opt: usize; hooks: bool; stack: u64; backtrace: bool
     home: str.String; std: str.String; output: str.String; llvm: str.String; cache: str.String
@@ -60,7 +60,7 @@ func new_driver(cmd: view[]u8) -> Driver {
         image: new_image(), rules: NameTable.new(), baseline: str.String.new(), update: false, reach_roots: Vec[str.String].new(), ownership: new_ownership_request(), dev: dev, destination: str.String.new(), stdio: false, once: false, affected: false, explain: false, cases: 0usize, seed: None, capture: false, replay: false, tape: Vec[u64].new(),
         guided: false, machine: DriverCommand(cmd) && !dev && emit != EMIT_IR, wire: str.String.from(CURRENT_SCHEMA), write_format: false, timeout: 10u64, jobs: 0usize, prefix: str.String.new(), trim_prefix: str.String.new(),
         filter: TestFilter { pattern: None }, flag_error: str.String.new(), target: str.String.new(), native: DriverCommand(cmd), check: str.equal(cmd, "check"), build: str.equal(cmd, "build"),
-        debugger: debugger, debug_info: debugger, run: debugger || profile || str.equal(cmd, "run"), profile: profile, test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
+        debugger: debugger, debug_info: debugger, auto_run: false, run: debugger || profile || str.equal(cmd, "run"), profile: profile, test: dev || str.equal(cmd, "test"), types: str.equal(cmd, "types"),
         bindings: false, show: false, emit: emit, opt: 0usize, hooks: false, stack: 0u64, backtrace: false,
         home: str.String.new(), std: str.String.new(), output: str.String.new(), llvm: str.String.new(), cache: str.String.new(),
         files: Vec[str.String].new(), companions: Vec[str.String].new(), arguments: Vec[str.String].new() }
@@ -132,7 +132,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 cfg.target = canonical_target(arg[9usize:])
             } else if !cfg.dev && (source || cfg.query() || cfg.codegen()) && str.equal(arg, "--env=wasm") {
                 cfg.image.selected = true; cfg.image.enabled = false; cfg.image.wasm = true
-            } else if !cfg.dev && (source || cfg.check || cfg.build || cfg.run) && str.equal(arg, "--env=freestanding") {
+            } else if !cfg.dev && (source || cfg.query() || cfg.build || cfg.run) && str.equal(arg, "--env=freestanding") {
                 cfg.image.selected = true
                 cfg.image.enabled = true; cfg.image.wasm = false
             } else if cfg.build && !cfg.dev && str.starts_with(arg, "--board=") {
@@ -337,7 +337,8 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
         cfg.flag_error = str.String.from("interpreted tests do not support C companions")
         return false
     }
-    if cfg.run && cfg.image.enabled && cfg.emit != INTERPRET { return false }
+    cfg.auto_run = cfg.run && !cfg.profile && !cfg.debugger && !engine
+    if cfg.run && !cfg.auto_run && cfg.image.enabled && cfg.emit != INTERPRET { return false }
     if cfg.emit == INTERPRET && cfg.companions.len() != 0usize {
         cfg.flag_error = str.String.from("the interpreter does not yet support C sources")
         return false

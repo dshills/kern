@@ -8,8 +8,9 @@ section of this file into a GitHub release is `docs/releasing.md`.
 
 ## [Unreleased]
 
-Build the [reference CLI from source](docs/getting-started.md) to try
-these changes. The programs below use the current checkout.
+Use the [reference CLI](docs/getting-started.md) or build the
+[self-hosted compiler](docs/self-hosting.md) from this checkout to try
+these changes.
 
 ### Development and testing
 
@@ -20,6 +21,10 @@ these changes. The programs below use the current checkout.
 - Property tests support [coverage-guided input selection](docs/dev.md#coverage-guided-testing),
   [saved failures](docs/dev.md#keeping-a-regression), [composable generators](docs/generators.md)
   and [stateful models](docs/stateful-testing.md).
+- The self-hosted `kern test` compares ordinary tests and properties
+  across interpreter and native execution in debug and release. It
+  reports skipped native runs when Clang is missing. Timed-out
+  interpreter tests preserve partial output and stop their process group.
 - The self-hosted language server now offers completion and
   [workspace rename](docs/editors.md#rename-across-programs). Rename
   checks unsaved edits and refuses changes that redirect a reference.
@@ -30,9 +35,12 @@ these changes. The programs below use the current checkout.
 
 - The experimental [Kern-built compiler](docs/self-hosting.md) can rebuild
   itself, check hosted projects, report layouts and source sites, preview
-  edits and run native tests. The [development kit](selfhost/PACKAGE.md)
+  edits and run tests. The [development kit](selfhost/PACKAGE.md)
   supports rebuilding from a trusted native seed without Go.
-- The reference CLI can check and build [wasm32 and wasm64 libraries](examples/wasm64/README.md).
+- The Kern-built driver supports `build --debug` for hosted and bare-metal
+  targets. It runs freestanding projects in the interpreter and can
+  inspect them before board files are available.
+- Both compilers can check and build [wasm32 and wasm64 libraries](examples/wasm64/README.md).
   The experimental [scene library and Three.js host](examples/web-graphics/README.md)
   package interactive scenes for WebGPU and WebGL 2. See the
   [desktop results and remaining qualification work](docs/reports/web-graphics.md).

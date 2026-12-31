@@ -7,7 +7,7 @@ then ask its child to do it again. The rebuild compares the emitted LLVM,
 compares the two binaries and runs the compiler's own tests before
 installing `dist/bootstrap/kern-self`.
 
-The Kern-built driver uses Clang for native execution by default.
+The Kern-built driver defaults to Clang for hosted programs.
 For a quick run without a linker, try
 [`run --engine=interp`](../selfhost/PLAN.md#running-without-clang).
 The two interpreters agree on the [single-file hosted fixture suite](reports/selfhost-correctness.md#interpreted-execution).
@@ -202,6 +202,18 @@ x86-64 and ARM64 on Linux and macOS. Use the host target for `run`,
 `test` and `dev`. Without a target, hosted builds follow the running
 compiler's CPU. For example, an Intel compiler running under Rosetta
 produces an Intel executable even if Clang defaults to Apple silicon.
+
+**Try a bare-metal program without a board.** From the checkout root,
+run the example in the interpreter with Clang absent from `PATH`.
+
+```sh
+PATH='' "$compiler" run --env=freestanding tests/freestanding/hello.kern || test "$?" -eq 7
+```
+
+The program prints a greeting, 42 and a halt record with code 7.
+A project with `"env":"freestanding"` in `kern.mod` selects the interpreter
+automatically. This checks the program logic. Use QEMU or hardware for
+the startup code, linker script and board.
 
 **Boot an image without an OS.** The Kern-built driver checks calls against
 the bare-metal runtime before linking. From the repository root, try

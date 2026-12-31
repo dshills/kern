@@ -110,7 +110,9 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     root := root_dir(cwd, first.as_view())
     m := io.join(root.as_view(), "kern.mod")
     entries := Vec[str.String].new()
-    defaults := new_defaults(cfg.check || cfg.build || cfg.emit == INTERPRET)
+    // Parse the project independently of the action. A valid board
+    // project may still be incompatible with a hosted-only command.
+    defaults := new_defaults(cfg.native)
     manifest_found := regular(m.as_view())
     if cfg.emit == GATE && cfg.baseline.len() == 0usize {
         if !manifest_found {
@@ -139,6 +141,15 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     }
     if !cfg.select_target(defaults) {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "Wasm requires wasm32-unknown-unknown or wasm64-unknown-unknown and a compatible environment", 2i32)
+    }
+    if cfg.test && defaults.image.enabled {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "kern test requires a hosted project", 2i32)
+    }
+    if cfg.run && cfg.image.enabled {
+        if cfg.auto_run { cfg.emit = INTERPRET }
+        if cfg.emit != INTERPRET {
+            return problem(cfg, "", "CLI_INVALID_FLAGS", "freestanding programs require the interpreter or a board image", 2i32)
+        }
     }
     wasm := wasm_target(cfg.target.as_view())
     if cfg.build && !wasm && (cfg.output.equals(cfg.llvm.as_view()) || cfg.output.equals(m.as_view()) || cfg.llvm.equals(m.as_view())) {

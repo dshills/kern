@@ -140,6 +140,56 @@ func main() -> i32 {
 	run(0, new(any), "check", "app.kern", "app_test.kern")
 }
 
+// The emulator and queries need the target but never link board inputs.
+// A hosted-only action must distinguish an incompatible command from a
+// malformed project, even when the test filter would select nothing.
+func TestSelfhostFreestandingProject(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	write("app.kern", "module fs\nfunc main() -> i32 { print_str(\"works\"); return 7i32 }\n")
+	const want = "works{\"halt\":{\"code\":7}}\n"
+	for _, triple := range fsTriples {
+		write("kern.mod", `{"entry":"app.kern","env":"freestanding","target":"`+triple+`","board":"missing.c","linker_script":"missing.ld","startup":"missing.S","heap_bytes":32768}`)
+		for _, action := range []string{"show-layout", "show-effects", "show-copies", "emit-asm"} {
+			var result struct{ Target string }
+			run(0, &result, action)
+			if result.Target != triple {
+				t.Fatalf("%s: expected %s, got %s", action, triple, result.Target)
+			}
+		}
+		for _, args := range [][]string{{"test"}, {"test", "--engine=interp"}, {"test", "--engine=native"}, {"test", "--env=hosted"}, {"test", "--run=missing"}, {"run", "--engine=native"}, {"debug"}, {"profile"}, {"build", "-o", "image"}} {
+			if ds := run(2, nil, args...); len(ds) != 1 || ds[0].Code != "CLI_INVALID_FLAGS" {
+				t.Fatalf("%s: %+v", args, ds)
+			}
+		}
+		t.Run(triple, func(t *testing.T) {
+			t.Setenv("PATH", t.TempDir())
+			for _, args := range [][]string{{"run"}, {"run", "--engine=interp"}} {
+				if got := sourceCommand(t, dir, nil, 7, args...); string(got) != want {
+					t.Fatalf("%s: %q", args, got)
+				}
+			}
+			for _, action := range []string{"check", "show-allocations", "show-bounds-checks", "emit-ir"} {
+				run(0, new(any), action, "--json")
+			}
+		})
+	}
+	write("kern.mod", `{"entry":"app.kern","env":"freestanding","heap_bytes":17}`)
+	for _, action := range []string{"test", "run", "show-layout"} {
+		if ds := run(2, nil, action); ds[0].Code != "PROJECT_INVALID" {
+			t.Fatalf("%s: %+v", action, ds)
+		}
+	}
+	write("kern.mod", `{"entry":"app.kern","env":"hosted"}`)
+	t.Setenv("PATH", t.TempDir())
+	if got := sourceCommand(t, dir, nil, 7, "run", "--env=freestanding"); string(got) != want {
+		t.Fatalf("explicit bare-metal run: %q", got)
+	}
+	write("kern.mod", `{"entry":"app.kern","env":"freestanding"}`)
+	if got := sourceCommand(t, dir, nil, 7, "run", "--env=hosted", "--engine=interp"); string(got) != "works" {
+		t.Fatalf("hosted override: %q", got)
+	}
+}
+
 func TestSelfhostFreestandingOptions(t *testing.T) {
 	dir, write, run := selfhostJSONProject(t)
 	write("app.kern", boardProgram)

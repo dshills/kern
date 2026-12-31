@@ -94,7 +94,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str("and --trim-paths to remove the project path from trap records.\n")
         message.push_str("Use --backtrace to print call frames after a trap. KERN_BACKTRACE=0 or 1 overrides this at runtime.\n")
         if str.equal(cmd, "run") {
-            message.push_str("Native is the default. --engine=interp runs supported IR directly, including --env=freestanding.\n")
+            message.push_str("Hosted runs default to native. Freestanding runs use the interpreter. Use --engine=interp to run supported IR directly.\n")
             message.push_str("Use native for C sources. Inline assembly traps when reached in the interpreter. Use --test-hooks in debug for allocation failure tests.\n")
         }
         if str.equal(cmd, "debug") { message.push_str("Use kern-own in LLDB to inspect the current line. Without LLDB, keep the executable and command file.\n") }
