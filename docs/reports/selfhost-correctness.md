@@ -10,6 +10,25 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Interpreted execution
+
+On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)
+matched the Go reference for 117 of 298 single-file hosted fixtures in
+`tests/run` and `tests/trap` in both debug and release. It rejected the
+other 181 as unsupported. The largest remaining group involves calls
+to the host runtime. These counts apply to interpreted execution only.
+
+The [regression tests](../../tests/selfhost_interpreter_test.go) pin the
+68 run and 49 trap fixtures, three freestanding examples and 48 generated
+arithmetic programs. They compare exit status and both output streams,
+including trap locations. The child runs with an empty `PATH`. A separate
+case checks that an unsupported call prevents even the first print while
+an unused function containing that call leaves execution unaffected.
+
+```sh
+KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./tests -run '^TestSelfhostInterpreter'
+```
+
 ## Freestanding images
 
 The [boot tests](../../tests/selfhost_freestanding_test.go) compare the

@@ -31,7 +31,7 @@ func configure_image(cfg: edit[Driver], defaults: edit[ImageOptions]) -> bool {
     if cfg.emit == EMIT_TESTS || cfg.companions.len() != 0usize || cfg.cache.len() != 0usize || cfg.backtrace || cfg.hooks { return false }
     if cfg.target.len() == 0usize { cfg.target = str.String.from("aarch64-unknown-none-elf") }
     if !cfg.target.equals("aarch64-unknown-none-elf") && !cfg.target.equals("x86_64-unknown-none-elf") { return false }
-    if cfg.check { return true }
+    if cfg.check || cfg.emit == INTERPRET { return true }
     if cfg.image.heap == 0u64 { cfg.image.heap = defaults.heap }
     if cfg.image.board.len() == 0usize { cfg.image.board = replace(defaults.board, str.String.new()) }
     if cfg.image.startup.len() == 0usize { cfg.image.startup = replace(defaults.startup, str.String.new()) }

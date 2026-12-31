@@ -1,4 +1,5 @@
 module resolve
+import "ir"
 import "std/io"
 import "std/str"
 
@@ -17,10 +18,11 @@ const EXPLAIN_OWNERSHIP: usize = 12usize
 const SHOW_REACH: usize = 13usize
 const GATE: usize = 14usize
 const CHECK_POLICY: usize = 15usize
+const INTERPRET: usize = 16usize
 
 impl Driver {
     func codegen(view self) -> bool {
-        return self.emit == EMIT_LLVM || self.emit == EMIT_TESTS || self.emit == EMIT_ASM
+        return self.emit == INTERPRET || self.emit == EMIT_LLVM || self.emit == EMIT_TESTS || self.emit == EMIT_ASM
     }
 
     // Project queries do not link. Gate takes its input only from flags and files.
@@ -92,7 +94,7 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     root := root_dir(cwd, first.as_view())
     m := io.join(root.as_view(), "kern.mod")
     entries := Vec[str.String].new()
-    defaults := new_defaults(cfg.check || cfg.build)
+    defaults := new_defaults(cfg.check || cfg.build || cfg.emit == INTERPRET)
     manifest_found := regular(m.as_view())
     if cfg.emit == GATE && cfg.baseline.len() == 0usize {
         if !manifest_found {
@@ -132,7 +134,7 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
             return problem(cfg, "", "CLI_INVALID_FLAGS", "emission requires a supported 64-bit Linux or macOS target", 2i32)
         }
     }
-    if (cfg.run || cfg.test) && cfg.target.len() != 0usize {
+    if !cfg.image.enabled && (cfg.run || cfg.test) && cfg.target.len() != 0usize {
         host := host_target()?
         if !cfg.target.equals(host.as_view()) {
             return problem(cfg, "", "CLI_INVALID_FLAGS", "run and test require the host target", 2i32)
@@ -204,6 +206,7 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
             }
         }
     }
+    executable := ir.New()
     report := str.String.new()
     units := Vec[str.String].new()
     cached := cfg.cache.len() != 0usize && cfg.llvm.len() == 0usize && cfg.companions.len() == 0usize
@@ -232,7 +235,11 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
         }
         if (cfg.types || cfg.check || emit != 0usize) && errors.len() == 0usize {
             if cfg.check { emit = CHECK_ONLY }
-            check_with_units(g, idx, cfg.show, emit, report, tests, cfg.filter, errors, cached, units)
+            if emit == INTERPRET {
+                gate := new_gate_baseline()
+                c := new_typing(g, idx, errors)
+                check_into(g, idx, c, false, emit, report, tests, cfg.filter, errors, false, units, gate, executable)
+            } else { check_with_units(g, idx, cfg.show, emit, report, tests, cfg.filter, errors, cached, units) }
         }
     }
     if emit == EMIT_TESTS && errors.len() == 0usize && tests.len() == 0usize {
@@ -247,6 +254,7 @@ func compile(cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], 
         return Ok(1i32)
     }
     if cfg.check { return Ok(0i32) }
+    if emit == INTERPRET { return run_interpreted(cfg, executable) }
     if inspection(emit) { return report_analysis(cfg, report.as_view()) }
     if emit == EMIT_ASM { return assembly(cfg, report.as_view(), release) }
     if emit == EMIT_IR || emit == EMIT_IR_JSON { return report_emission(cfg, report.as_view()) }

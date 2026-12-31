@@ -65,6 +65,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
     cfg.prefix.push_str(cwd)
     if len(cwd) > 1usize { cfg.prefix.push(47u8) }
     i := 2usize
+    engine := false
     while i < args.len() {
         value := str.String.from(args.get(i).as_view())
         with arg := value.as_view() {
@@ -123,7 +124,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     return false
                 }
                 cfg.target = str.String.from(arg[9usize:])
-            } else if !cfg.dev && (cfg.check || cfg.build) && str.equal(arg, "--env=freestanding") {
+            } else if !cfg.dev && (cfg.check || cfg.build || cfg.run) && str.equal(arg, "--env=freestanding") {
                 cfg.image.selected = true
                 cfg.image.enabled = true
             } else if cfg.build && !cfg.dev && str.starts_with(arg, "--board=") {
@@ -142,6 +143,10 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 }
             } else if cfg.build && !cfg.dev && str.equal(arg, "--unsafe-no-stack-check") {
                 cfg.image.unchecked = true
+            } else if cfg.run && !cfg.debugger && !cfg.profile && (str.equal(arg, "--engine=interp") || str.equal(arg, "--engine=native")) {
+                if engine { return false }
+                engine = true
+                if str.equal(arg, "--engine=interp") { cfg.emit = INTERPRET }
             } else if (cfg.test && str.equal(arg, "--engine=native")) || ((cfg.test || cfg.query() || cfg.codegen()) && str.equal(arg, "--env=hosted")) {
                 if str.equal(arg, "--env=hosted") { cfg.image.selected = true; cfg.image.enabled = false }
             } else if cfg.test && str.equal(arg, "--fuzz") {
@@ -255,6 +260,11 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
             cfg.flag_error = str.String.from("gate takes its roots from the baseline; --root goes with --update")
             return false
         }
+    }
+    if cfg.run && cfg.image.enabled && cfg.emit != INTERPRET { return false }
+    if cfg.emit == INTERPRET && (cfg.companions.len() != 0usize || cfg.hooks || cfg.backtrace) {
+        cfg.flag_error = str.String.from("the interpreter does not yet support C sources, test hooks or backtraces")
+        return false
     }
     if cfg.dev {
         if cfg.stdio { cfg.machine = true }

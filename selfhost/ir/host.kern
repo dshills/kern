@@ -10,6 +10,9 @@ const UintSpan: usize = 103usize
 const BytePointer: usize = 104usize
 const HandlerPointer: usize = 105usize
 const SharedBorrow: usize = 106usize
+const ArgCount: usize = 7usize
+const ArgBytes: usize = 8usize
+const ProcessExit: usize = 21usize
 const FailNextAlloc: usize = 18usize
 const NextIdentity: usize = 19usize
 const RequireHooks: usize = 40usize
@@ -49,8 +52,8 @@ func signature(id: usize) -> Signature {
     if id == 4usize { return host("io_close", S32, S32, Void, Void) }
     if id == 5usize { return host("io_kind", S32, ByteSpan, Void, Void) }
     if id == 6usize { return host("io_list", S64, ByteSpan, ByteSpan, Void) }
-    if id == 7usize { return host("io_argc", U64, Void, Void, Void) }
-    if id == 8usize { return host("io_arg", U64, U64, ByteSpan, Void) }
+    if id == ArgCount { return host("io_argc", U64, Void, Void, Void) }
+    if id == ArgBytes { return host("io_arg", U64, U64, ByteSpan, Void) }
     if id == 9usize { return host("io_getcwd", S64, ByteSpan, Void, Void) }
     if id == 10usize { return host("io_readlink", S64, ByteSpan, ByteSpan, Void) }
     if id == 11usize { return host("io_realpath", S64, ByteSpan, ByteSpan, Void) }
@@ -64,7 +67,7 @@ func signature(id: usize) -> Signature {
     if id == FailNextAlloc { return host("test_fail_next_alloc", Void, Void, Void, Void) }
     if id == RequireHooks { return host("test_require_hooks", Void, Void, Void, Void) }
     if id == 20usize { return host("now_ns", U64, Void, Void, Void) }
-    if id == 21usize { return host("exit", Void, S32, Void, Void) }
+    if id == ProcessExit { return host("exit", Void, S32, Void, Void) }
     if id == 22usize { return host("time_sleep_ns", Void, U64, Void, Void) }
     if id == 23usize { return host("time_wall_ns", U64, Void, Void, Void) }
     if id == 24usize { return host("io_sync", S32, S32, Void, Void) }

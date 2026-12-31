@@ -137,7 +137,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `emit-ir --json [FILE...]` | Return validated semantic IR in `result.ir`. Plain `emit-ir` retains the bootstrap text format and requires a main function. |
 | `emit-asm [--target=TRIPLE] [--backtrace] [--human] [FILE...]` | Return `result.target` and `result.asm`. Use `--human` for assembly text suitable for Clang. |
 | `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [--backtrace] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
-| `run [--target=TRIPLE] [--backtrace] [FILE...] [-- ARG...]` | Compile in a temporary directory. Forward the program's arguments and standard streams. Return the child's exit code or 128 plus the signal number. |
+| `run [--engine=native\|interp] [--target=TRIPLE] [--backtrace] [FILE...] [-- ARG...]` | By default, compile in a temporary directory and forward arguments and standard streams. Return the child's exit code or 128 plus the signal number. [Interpret supported programs](#running-without-clang) in process with `--engine=interp`. |
 | `debug [--opt=LEVEL] [FILE...] [-- ARG...]` | Build with source information and open LLDB with `kern-own`. Without LLDB, keep the files for a manual session. |
 | `test [--target=TRIPLE] [--engine=native] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
 
@@ -826,8 +826,8 @@ alone. A missing file or syntax error prevents all writes. A disk error
 can leave earlier files updated. With `--human`, successful writes are
 silent. JSON still includes the formatted text of every requested entry.
 
-The Go CLI still provides the full request API, the
-interpreter, schedule exploration and other targets. The Kern driver
+The Go CLI still provides the full request API, broader
+interpreter coverage, schedule exploration and other targets. The Kern driver
 reports related locations for budget violations. Diagnostic wording can
 differ from Go.
 
@@ -1395,15 +1395,41 @@ independently recorded digest.
 The tested hosts are macOS arm64 and Linux x86-64. Building requires the
 host Clang toolchain and system headers. The scripts use Bash, `shasum`,
 tar and gzip. Reproducibility here means two builds on the same host
-with the same sources and toolchain. The Go CLI still provides the
-interpreter, deterministic scheduling and Wasm.
+with the same sources and toolchain. Use the Go CLI for deterministic
+scheduling and Wasm.
+
+## Running without Clang
+
+Once you have built the compiler, run this from the checkout root.
+
+```sh
+KERN_ROOT="$PWD" dist/bootstrap/kern-self run --engine=interp tests/run/hello.kern
+```
+
+The program prints `hello, kern` and then `7`. The driver checks the source
+and executes validated IR directly. It needs the standard library sources.
+It skips LLVM generation, assembly and linking. Use `--` to pass arguments
+and `--opt=debug` or `--opt=release` to select the optimization level.
+
+The interpreter supports integer arithmetic, control flow, slices,
+aggregates, closures, vectors, boxes and destructors. It checks reachable
+functions before running the program. Unsupported instructions produce
+`CLI_INVALID_FLAGS` with a source location. There is no automatic fallback.
+Use native execution for floating point, raw memory, most host I/O, threads,
+C companions, backtraces and test hooks. The interpreter is available
+only for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
+
+The interpreter limits guest storage for static data, frames and heap
+objects to 256 MiB in total. The stack limit applies separately. Frame
+sizes can differ from native code. With `--env=freestanding`, trap and
+halt records go to standard output. Use QEMU to test actual image startup.
 
 ## Freestanding images
 
-`check` and `build` accept `--env=freestanding` or `"env":"freestanding"`
+`check`, `build` and `run --engine=interp` accept `--env=freestanding` or `"env":"freestanding"`
 in `kern.mod`. The default is `aarch64-unknown-none-elf` on QEMU virt.
-Use `--target=x86_64-unknown-none-elf` for q35. Other commands including
-`run`, `test` and `dev` still require hosted programs.
+Use `--target=x86_64-unknown-none-elf` for q35. Native `run`, `test`
+and `dev` still require hosted programs.
 
 `build` accepts `--board=FILE`, `--startup=FILE`, `--linker-script=FILE`,
 `--heap-bytes=N` and `--stack-bytes=N`. Manifest names are `board`,

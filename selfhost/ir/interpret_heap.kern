@@ -1,0 +1,149 @@
+module ir
+
+// One address space for the guest stack and heap. A vector allocated in a
+// callee may survive its return, so reclaim frame ranges independently.
+struct VmRange { start: usize; size: usize }
+
+impl Machine {
+    func allocate(edit self, requested: usize) -> usize {
+        size := requested
+        if size == 0usize { size = 1usize }
+        for i in 0usize..self.free.len() {
+            gap := self.free.as_view()[i]
+            if gap.size < size { continue }
+            if gap.size == size { self.remove_gap(i) } else {
+                with left := self.free.at(i) { left.start = gap.start + size; left.size = gap.size - size }
+            }
+            vm_zero(self.memory.as_edit(), gap.start, size)
+            return gap.start
+        }
+        start := self.memory.len()
+        if start > MaxVmData || size > MaxVmData - start { return 0usize }
+        self.memory.resize(start + size, 0u8)
+        return start
+    }
+
+    func remove_gap(edit self, index: usize) {
+        for i in (index + 1usize)..self.free.len() {
+            swap_at(self.free.as_edit(), i - 1usize, i)
+        }
+        self.free.resize(self.free.len() - 1usize, zero[VmRange]())
+    }
+
+    func release_range(edit self, start: usize, requested: usize) {
+        if start == 0usize { return }
+        size := requested
+        if size == 0usize { size = 1usize }
+        first := start
+        end := start + size
+        i := 0usize
+        while i < self.free.len() && self.free.as_view()[i].start < start { i = i + 1usize }
+        if i > 0usize {
+            prev := self.free.as_view()[i - 1usize]
+            if prev.start + prev.size == start {
+                i = i - 1usize
+                first = prev.start
+                self.remove_gap(i)
+            }
+        }
+        if i < self.free.len() && self.free.as_view()[i].start == end {
+            end = end + self.free.as_view()[i].size
+            self.remove_gap(i)
+        }
+        if end == self.memory.len() {
+            self.memory.resize(first, 0u8)
+            return
+        }
+        j := self.free.len()
+        self.free.push(VmRange { start: first, size: end - first })
+        while j > i { swap_at(self.free.as_edit(), j, j - 1usize); j = j - 1usize }
+    }
+
+    func pointer(view self, addr: usize) -> usize {
+        return usize(load_le[u64](self.memory.as_view(), addr))
+    }
+
+    func put_pointer(edit self, addr: usize, value: usize) {
+        store_le(self.memory.as_edit(), addr, u64(value))
+    }
+
+    func reserve_items(edit self, header: usize, stride: usize, wanted: usize, grow: bool) -> bool {
+        capacity := self.pointer(header + 16usize)
+        if wanted <= capacity { return true }
+        next := wanted
+        if grow {
+            if capacity > 9223372036854775807usize { return false }
+            doubled := capacity * 2usize
+            if capacity == 0usize {
+                doubled = 4usize
+                if stride != 0usize && stride < 4usize { doubled = 16usize / stride }
+            }
+            if next < doubled { next = doubled }
+        }
+        if stride != 0usize && next > MaxVmData / stride { return false }
+        allocated := self.allocate(next * stride)
+        if allocated == 0usize { return false }
+        old := self.pointer(header)
+        if old != 0usize {
+            length := self.pointer(header + 8usize)
+            vm_copy(self.memory.as_edit(), allocated, old, length * stride)
+            self.release_range(old, capacity * stride)
+        }
+        self.put_pointer(header, allocated)
+        self.put_pointer(header + 16usize, next)
+        return true
+    }
+
+    func vector_step(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step, dst: usize) -> usize {
+        op := s.op
+        if op == VecNew { vm_zero(self.memory.as_edit(), dst, 24usize); return NormalReturn }
+        header := self.operand(f, s.x)
+        elem := layouts.get(fn.step_type(s.x) - Aggregate).Fields.as_view()[0usize]
+        stride := representation(layouts, elem).Size
+        data := self.pointer(header)
+        count := self.pointer(header + 8usize)
+        if op == VecLen || op == VecCap {
+            pos := header + 8usize
+            if op == VecCap { pos = pos + 8usize }
+            vm_copy(self.memory.as_edit(), dst, pos, 8usize)
+        } else if op == VecView { vm_slice(self.memory.as_edit(), dst, data, count) } else if op == VecClear || op == VecRemovePrefix {
+            n := count
+            if op == VecRemovePrefix { n = self.word(f, s.y) }
+            if n > count { return 0usize }
+            self.defer_copy(data, data + stride * n, (count - n) * stride)
+            self.drop_array(layouts, elem, data, n)
+            self.put_pointer(header + 8usize, count - n)
+        } else if op == VecPop {
+            if count == 0usize { vm_write(self.memory.as_edit(), dst, 1usize, 1u64) } else {
+                vm_write(self.memory.as_edit(), dst, 1usize, 0u64)
+                target := dst + self.offset(layouts, s.ty, 0usize)
+                vm_copy(self.memory.as_edit(), target, data + (count - 1usize) * stride, stride)
+                self.put_pointer(header + 8usize, count - 1usize)
+            }
+        } else {
+            next := 0usize
+            grow := op == VecPush || op == VecExtend
+            if grow {
+                n := 1usize
+                if op == VecExtend { n = self.pointer(self.operand(f, s.y) + 8usize) }
+                if n > 18446744073709551615usize - count { return 1usize }
+                next = count + n
+            } else { next = self.word(f, s.y) }
+            if !self.reserve_items(header, stride, next, grow) { return 9usize }
+            if op == VecReserve { return NormalReturn }
+            data = self.pointer(header)
+            if op == VecResize {
+                if stride != 0usize && next > count {
+                    src := self.operand(f, s.z)
+                    for j in count..next { vm_copy(self.memory.as_edit(), data + j * stride, src, stride) }
+                }
+            } else {
+                src := self.operand(f, s.y)
+                if op == VecExtend { src = self.pointer(src) }
+                vm_copy(self.memory.as_edit(), data + count * stride, src, (next - count) * stride)
+            }
+            self.put_pointer(header + 8usize, next)
+        }
+        return NormalReturn
+    }
+}

@@ -1,0 +1,175 @@
+// Guest addresses are offsets, so growing the vectors cannot invalidate a
+// reference. The same ABI offsets describe records, arrays and union payloads
+// in the interpreter and LLVM. Each activation owns its slots and SSA results.
+module ir
+
+struct VmFrame {
+    id: usize; pc: usize; base: usize; regs: usize; mark: usize; size: usize; charge: usize
+}
+
+struct Machine nocopy {
+    memory: Vec[u8]
+    locations: Vec[usize]
+    fields: Vec[Vec[FieldLocation]]
+    strings: Vec[Vec[usize]]
+    tables: Vec[usize]
+    frames: Vec[VmFrame]
+    limit: usize
+    used: usize
+    free: Vec[VmRange]
+    actions: Vec[VmAction]
+}
+
+func vm_read(mem: view[]u8, at: usize, size: usize) -> u64 {
+    if size == 8usize { return load_le[u64](mem, at) }
+    if size == 4usize { return u64(load_le[u32](mem, at)) }
+    if size == 2usize { return u64(load_le[u16](mem, at)) }
+    return u64(mem[at])
+}
+
+func vm_write(mem: edit[]u8, at: usize, size: usize, v: u64) {
+    if size == 8usize { store_le(mem, at, v); return }
+    if size == 4usize { store_le(mem, at, truncate[u32](v)); return }
+    if size == 2usize { store_le(mem, at, truncate[u16](v)); return }
+    mem[at] = truncate[u8](v)
+}
+
+func vm_copy(mem: edit[]u8, dst: usize, src: usize, size: usize) {
+    if dst == src { return }
+    if dst > src && dst - src < size {
+        i := size
+        while i != 0usize { i = i - 1usize; mem[dst + i] = mem[src + i] }
+    } else {
+        for i in 0usize..size { mem[dst + i] = mem[src + i] }
+    }
+}
+
+func vm_zero(mem: edit[]u8, dst: usize, size: usize) {
+    for i in 0usize..size { mem[dst + i] = 0u8 }
+}
+
+func vm_slice(mem: edit[]u8, dst: usize, data: usize, size: usize) {
+    store_le(mem, dst, u64(data))
+    store_le(mem, dst + 8usize, u64(size))
+}
+
+func vm_literal(mem: edit[]u8, dst: usize, size: usize, s: Step) {
+    value := s.magnitude
+    if s.negative { value = wrapping_sub(0u64, value) }
+    vm_write(mem, dst, size, value)
+}
+
+impl Machine {
+    func point(edit self, slot: usize, at: usize) {
+        with addr := self.locations.at(slot) { addr = at }
+    }
+
+    func offset(view self, layouts: view[Vec[Layout]], ty: usize, field: usize) -> usize {
+        if layouts.get(ty - Aggregate).Kind == Fixed {
+            element := layouts.get(ty - Aggregate).Fields.as_view()[0usize]
+            return field * representation(layouts, element).Size
+        }
+        return self.fields.get(ty - Aggregate).as_view()[field].Offset
+    }
+
+    func prepare(edit self, p: view[Program]) -> bool {
+        self.memory.push(0u8) // zero is the empty allocation
+        for i in 0usize..p.Layouts.len() { self.fields.push(FieldLocations(p.Layouts, Aggregate + i)) }
+        for fn in p.Funcs.as_view() {
+            starts := Vec[usize].new()
+            for literal in fn.Strings.as_view() {
+                if literal.len() > MaxVmData - self.memory.len() { return false }
+                starts.push(self.memory.len())
+                self.memory.extend(literal.as_view())
+            }
+            self.strings.push(starts)
+        }
+        // Every table gets its own storage, including two globals whose
+        // initializers refer to the same constant.
+        constants := Vec[usize].new()
+        constants.push(0usize)
+        for i in 0usize..p.Data.Values.len() {
+            s := p.Data.Values.as_view()[i]
+            at := self.memory.len()
+            size := representation(p.Layouts, s.ty).Size
+            if size > MaxVmData || at > MaxVmData - size { return false }
+            self.memory.resize(at + size, 0u8)
+            constants.push(at)
+            if s.op == Literal { vm_literal(self.memory.as_edit(), at, size, s) }
+            if s.op == Bytes {
+                with literal := p.Data.Strings.get(s.x) {
+                    if literal.len() > MaxVmData - self.memory.len() { return false }
+                    vm_slice(self.memory.as_edit(), at, at + size, literal.len())
+                    self.memory.extend(literal.as_view())
+                }
+            }
+            if s.op == Construct {
+                for j in 0usize..s.y {
+                    id := p.Data.Children.as_view()[s.x + j]
+                    field := p.Data.Values.as_view()[id - 1usize].ty
+                    dst := at + self.offset(p.Layouts, s.ty, j)
+                    vm_copy(self.memory.as_edit(), dst, constants.as_view()[id], representation(p.Layouts, field).Size)
+                }
+            }
+        }
+        for table in p.Tables.as_view() {
+            at := self.memory.len()
+            size := representation(p.Layouts, table.Ty).Size
+            if size > MaxVmData || at > MaxVmData - size { return false }
+            self.tables.push(at)
+            self.memory.resize(at + size, 0u8)
+            vm_copy(self.memory.as_edit(), at, constants.as_view()[table.Root], size)
+        }
+        return true
+    }
+
+    func enter(edit self, p: view[Program], id: usize) -> bool {
+        with fn := p.Funcs.get(id) {
+            base := self.locations.len()
+            regs := base + fn.Slots.len()
+            size := 0usize
+            // Budget the activation itself and one address per local and
+            // result, in addition to the bytes of each inline value.
+            overhead := 64usize + 8usize * (fn.Slots.len() + fn.code.len())
+            if overhead > self.limit - self.used { return false }
+            available := self.limit - self.used - overhead
+            for slot in fn.Slots.as_view() {
+                self.locations.push(size)
+                if !slot.Borrowed { size = size + representation(p.Layouts, slot.ty).Size }
+                if size > available { return false }
+            }
+            for s in fn.code.as_view() {
+                self.locations.push(size)
+                if s.op == MakeClosure { size = size + 8usize * s.z }
+                if s.ty != Void && !address(s.op) { size = size + representation(p.Layouts, s.ty).Size }
+                if size > available { return false }
+            }
+            mark := self.allocate(size)
+            if mark == 0usize { return false }
+            for i in base..self.locations.len() {
+                with pos := self.locations.at(i) { pos = pos + mark }
+            }
+            self.used = self.used + overhead + size
+            self.frames.push(VmFrame { id: id, pc: 0usize, base: base, regs: regs, mark: mark, size: size, charge: overhead + size })
+        }
+        return true
+    }
+
+    func leave(edit self, f: VmFrame) {
+        self.locations.resize(f.base, 0usize)
+        self.release_range(f.mark, f.size)
+        self.used = self.used - f.charge
+        self.frames.resize(self.frames.len() - 1usize, zero[VmFrame]())
+    }
+
+    func operand(view self, f: VmFrame, i: usize) -> usize {
+        return self.locations.as_view()[f.regs + i]
+    }
+
+    func word(view self, f: VmFrame, i: usize) -> usize {
+        return usize(load_le[u64](self.memory.as_view(), self.operand(f, i)))
+    }
+}
+
+// Bound the byte arena separately from guest stack accounting.
+const MaxVmData: usize = 268435456usize

@@ -1,0 +1,306 @@
+module ir
+
+impl Machine {
+    func number(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step, dst: usize) -> usize {
+        t := fn.step_type(s.x)
+        size := representation(layouts, t).Size
+        x := vm_read(self.memory.as_view(), self.operand(f, s.x), size)
+        y := 0u64
+        if s.op != Widen && s.op != Truncate && s.op != Narrow && s.op != CountBits {
+            y = vm_read(self.memory.as_view(), self.operand(f, s.y), representation(layouts, fn.step_type(s.y)).Size)
+        }
+        result := vm_integer(s, t, x, y)
+        if s.op == Optional {
+            tag := 0u64
+            if result.trap != NormalReturn { tag = 1u64 }
+            vm_write(self.memory.as_edit(), dst, 1usize, tag)
+            field := dst + self.offset(layouts, s.ty, 0usize)
+            vm_write(self.memory.as_edit(), field, size, result.bits)
+            return NormalReturn
+        }
+        if result.trap != NormalReturn { return result.trap }
+        vm_write(self.memory.as_edit(), dst, representation(layouts, s.ty).Size, result.bits)
+        return NormalReturn
+    }
+
+    func sequence_step(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step, dst: usize) -> usize {
+        base := self.operand(f, s.x)
+        ty := fn.step_type(s.x)
+        elem := layouts.get(ty - Aggregate).Fields.as_view()[0usize]
+        count := layouts.get(ty - Aggregate).Count
+        data := base
+        if sequence(layouts, ty) {
+            count = usize(load_le[u64](self.memory.as_view(), base + 8usize))
+            data = usize(load_le[u64](self.memory.as_view(), base))
+        }
+        if s.op == PrintBytes {
+            if s.y == 0usize { print_str(self.memory.as_view()[data:data + count]) } else {
+                eprint_str(self.memory.as_view()[data:data + count])
+            }
+        } else if s.op == Length {
+            store_le(self.memory.as_edit(), dst, u64(count))
+        } else if s.op == IndexPtr {
+            index := self.word(f, s.y)
+            if index >= count { return 0usize }
+            self.point(f.regs + f.pc, data + index * representation(layouts, elem).Size)
+        } else if s.op == Slice {
+            lo := 0usize
+            hi := count
+            if s.y != 0usize { lo = self.word(f, s.y) }
+            if s.z != 0usize { hi = self.word(f, s.z) }
+            if hi > count || lo > hi { return 0usize }
+            vm_slice(self.memory.as_edit(), dst, data + lo * representation(layouts, elem).Size, hi - lo)
+        } else {
+            word := s.ty
+            if s.op >= StoreLE { word = fn.step_type(s.z) }
+            size := representation(layouts, word).Size
+            index := self.word(f, s.y)
+            if index > 18446744073709551615usize - (size - 1usize) { return 1usize }
+            if index >= count || size > count - index { return 0usize }
+            src := data + index
+            target := dst
+            if s.op >= StoreLE { target = src; src = self.operand(f, s.z) }
+            for j in 0usize..size {
+                k := j
+                if s.op == LoadBE || s.op == StoreBE { k = size - 1usize - j }
+                v := self.memory.as_view()[src + k]
+                with b := self.memory.at(target + j) { b = v }
+            }
+        }
+        return NormalReturn
+    }
+
+    func step(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step) -> usize {
+        op := s.op
+        dst := self.operand(f, f.pc)
+        size := representation(layouts, s.ty).Size
+        if (op >= VecNew && op <= VecResize) || op == VecRemovePrefix || op == VecPop {
+            return self.vector_step(fn, layouts, f, s, dst)
+        }
+        if (op == Eq || op == Ne) && fn.step_type(s.x) >= Aggregate {
+            same := self.same_value(layouts, fn.step_type(s.x), self.operand(f, s.x), self.operand(f, s.y))
+            vm_write(self.memory.as_edit(), dst, 1usize, vm_bool(same == (op == Eq)).bits)
+        } else if op == Drop || op == DropField {
+            ty := fn.slot_type(s.x)
+            addr := self.locations.as_view()[f.base + s.x]
+            if op == DropField {
+                addr = addr + self.offset(layouts, ty, s.z - 1usize)
+                ty = layouts.get(ty - Aggregate).Fields.as_view()[s.z - 1usize]
+            }
+            self.schedule(VmDestroy, addr, ty, 0usize, 0usize)
+        } else if op == BoxNew || op == BoxBuild {
+            src := self.operand(f, s.x)
+            ty := fn.step_type(s.x)
+            bytes := representation(layouts, ty).Size
+            ptr := self.allocate(bytes)
+            target := dst
+            if op == BoxBuild {
+                vm_zero(self.memory.as_edit(), dst, size)
+                if ptr == 0usize {
+                    vm_write(self.memory.as_edit(), dst, 1usize, 1u64)
+                    if Owns(layouts, ty) { self.schedule(VmDestroy, src, ty, 0usize, 0usize) }
+                    return NormalReturn
+                }
+                target = dst + self.offset(layouts, s.ty, 0usize)
+            }
+            if ptr == 0usize { return 9usize }
+            vm_copy(self.memory.as_edit(), ptr, src, bytes)
+            self.put_pointer(target, ptr)
+        } else if op == BoxPtr {
+            ptr := self.word(f, s.x)
+            self.point(f.regs + f.pc, ptr)
+        } else if op == Unbox {
+            ptr := self.word(f, s.x)
+            vm_copy(self.memory.as_edit(), dst, ptr, size)
+            self.release_range(ptr, size)
+        } else if op == DeferAccess {
+            receiver := self.operand(f, s.x)
+            self.put_pointer(dst, receiver)
+        } else if op == Literal {
+            vm_literal(self.memory.as_edit(), dst, size, s)
+        } else if op == Zero {
+            vm_zero(self.memory.as_edit(), dst, size)
+        } else if op == SlotAddr || op == OutAddr {
+            target := self.locations.as_view()[f.base + s.x]
+            self.point(f.regs + f.pc, target)
+        } else if op == TableAddr {
+            target := self.tables.as_view()[s.x]
+            self.point(f.regs + f.pc, target)
+        } else if op == Load || op == Move {
+            src := self.locations.as_view()[f.base + s.x]
+            vm_copy(self.memory.as_edit(), dst, src, size)
+        } else if op == Read {
+            src := self.operand(f, s.x)
+            vm_copy(self.memory.as_edit(), dst, src, size)
+        } else if op == Store || op == InitOut || op == Exchange || op == Write {
+            target := 0usize
+            if op == Store || op == InitOut {
+                target = self.locations.as_view()[f.base + s.x]
+                if op == InitOut && s.z != 0usize { target = target + self.offset(layouts, fn.slot_type(s.x), s.z - 1usize) }
+            } else { target = self.operand(f, s.x) }
+            if op == Exchange { vm_copy(self.memory.as_edit(), dst, target, size) }
+            src := self.operand(f, s.y)
+            ty := fn.step_type(s.y)
+            bytes := representation(layouts, ty).Size
+            if op == Write && Owns(layouts, ty) {
+                self.defer_copy(target, src, bytes)
+                self.schedule(VmDestroy, target, ty, 0usize, 0usize)
+            } else { vm_copy(self.memory.as_edit(), target, src, bytes) }
+        } else if op == Swap {
+            left := self.operand(f, s.x)
+            right := self.operand(f, s.y)
+            for j in 0usize..representation(layouts, fn.step_type(s.x)).Size {
+                swap_at(self.memory.as_edit(), left + j, right + j)
+            }
+        } else if op == Print {
+            ty := fn.step_type(s.x)
+            if ty == Bool {
+                print_bool(self.memory.as_view()[self.operand(f, s.x)] != 0u8)
+            } else if ty == U64 {
+                print_u64(u64(self.word(f, s.x)))
+            } else { print_i64(truncate[i64](self.word(f, s.x))) }
+        } else if op == Text { print_str(fn.Strings.get(s.x).as_view()) } else if op == Newline { println() } else if op == Bytes {
+            base := self.strings.get(f.id).as_view()[s.x]
+            vm_slice(self.memory.as_edit(), dst, base, fn.Strings.get(s.x).len())
+        } else if op == PrintBytes || op == Length || op == Slice || op == IndexPtr || (op >= LoadLE && op <= StoreBE) {
+            return self.sequence_step(fn, layouts, f, s, dst)
+        } else if op == Construct || op == Variant {
+            start := 0usize
+            if op == Variant {
+                with layout := layouts.get(s.ty - Aggregate) {
+                    start = layout.Starts.as_view()[s.z]
+                    vm_write(self.memory.as_edit(), dst, layout.tag_bytes(), u64(s.z))
+                }
+            }
+            for j in 0usize..s.y {
+                a := fn.Args.as_view()[s.x + j]
+                src := self.operand(f, a)
+                field := dst + self.offset(layouts, s.ty, start + j)
+                vm_copy(self.memory.as_edit(), field, src, representation(layouts, fn.step_type(a)).Size)
+            }
+        } else if op == FieldPtr || op == PayloadPtr {
+            addr := self.operand(f, s.x) + self.offset(layouts, fn.step_type(s.x), s.y)
+            self.point(f.regs + f.pc, addr)
+        } else if op == Tag {
+            bytes := layouts.get(fn.step_type(s.x) - Aggregate).tag_bytes()
+            tag := vm_read(self.memory.as_view(), self.operand(f, s.x), bytes)
+            vm_write(self.memory.as_edit(), dst, size, tag)
+        } else if op == Unpack {
+            base := self.locations.as_view()[f.base + s.x]
+            with layout := layouts.get(fn.slot_type(s.x) - Aggregate) {
+                start := layout.Starts.as_view()[s.z]
+                for j in start..layout.Starts.as_view()[s.z + 1usize] {
+                    src := base + layout.Offsets.as_view()[j]
+                    target := self.locations.as_view()[f.base + s.y + (j - start)]
+                    n := self.fields.get(fn.slot_type(s.x) - Aggregate).as_view()[j].Size
+                    vm_copy(self.memory.as_edit(), target, src, n)
+                }
+            }
+        } else if op == FunctionRef || op == MakeClosure {
+            store_le(self.memory.as_edit(), dst, u64(s.x))
+            if op == MakeClosure {
+                // The environment stays in the creating activation. The
+                // validator only permits nonescaping closure references.
+                store_le(self.memory.as_edit(), dst + 8usize, u64(dst + 16usize))
+                for j in 0usize..s.z {
+                    captured := self.operand(f, fn.Args.as_view()[s.y + j])
+                    store_le(self.memory.as_edit(), dst + 16usize + j * 8usize, u64(captured))
+                }
+            }
+        } else if op == SizeOf || op == AlignOf {
+            abi := representation(layouts, s.x)
+            n := abi.Size
+            if op == AlignOf { n = abi.Alignment }
+            store_le(self.memory.as_edit(), dst, u64(n))
+        } else if op >= SimdAdd && op <= SimdReduce {
+            return self.lanes_step(fn, layouts, f, s, dst)
+        } else if op != OutReady { return self.number(fn, layouts, f, s, dst) }
+        return NormalReturn
+    }
+}
+
+impl Machine {
+    func lanes_step(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step, dst: usize) -> usize {
+        ty := fn.step_type(s.x)
+        count := layouts.get(ty - Aggregate).Count
+        lane := layouts.get(ty - Aggregate).Fields.as_view()[0usize]
+        stride := representation(layouts, lane).Size
+        left := self.operand(f, s.x)
+        sum := 0u64
+        for j in 0usize..count {
+            x := vm_read(self.memory.as_view(), left + j * stride, stride)
+            if s.op == SimdReduce { sum = wrapping_add(sum, x); continue }
+            right := self.operand(f, s.y)
+            y := vm_read(self.memory.as_view(), right + j * stride, stride)
+            v := 0u64
+            if s.op == SimdShuffle {
+                n := usize(load_le[u32](self.memory.as_view(), self.operand(f, s.z) + j * 4usize))
+                if n >= 2usize * count { return 0usize }
+                src := left
+                if n >= count { src = right; n = n - count }
+                v = vm_read(self.memory.as_view(), src + n * stride, stride)
+            } else if s.op == SimdAdd {
+                v = wrapping_add(x, y)
+            } else if s.op == SimdSub {
+                v = wrapping_sub(x, y)
+            } else if s.op == SimdMul {
+                v = wrapping_mul(x, y)
+            } else if s.op == SimdAnd {
+                v = x & y
+            } else if s.op == SimdOr {
+                v = x | y
+            } else { v = x ^ y }
+            vm_write(self.memory.as_edit(), dst + j * stride, stride, v)
+        }
+        if s.op == SimdReduce { vm_write(self.memory.as_edit(), dst, stride, sum) }
+        return NormalReturn
+    }
+}
+
+// Compare only the active variant and the declared fields. Padding and
+// bytes left over from a previous iteration are not part of the value.
+impl Machine {
+    func same_value(view self, layouts: view[Vec[Layout]], ty: usize, a: usize, b: usize) -> bool {
+        if ty < Aggregate {
+            size := representation(layouts, ty).Size
+            return vm_read(self.memory.as_view(), a, size) == vm_read(self.memory.as_view(), b, size)
+        }
+        index := ty - Aggregate
+        kind := layouts.get(index).Kind
+        if kind == Fixed {
+            elem := layouts.get(index).Fields.as_view()[0usize]
+            stride := representation(layouts, elem).Size
+            if stride == 0usize { return true }
+            for j in 0usize..layouts.get(index).Count {
+                if !self.same_value(layouts, elem, a + j * stride, b + j * stride) { return false }
+            }
+            return true
+        }
+        first := 0usize
+        end := layouts.get(index).Fields.len()
+        if kind == Tagged {
+            bytes := layouts.get(index).tag_bytes()
+            tag := vm_read(self.memory.as_view(), a, bytes)
+            if tag != vm_read(self.memory.as_view(), b, bytes) { return false }
+            first = layouts.get(index).Starts.as_view()[usize(tag)]
+            end = layouts.get(index).Starts.as_view()[usize(tag) + 1usize]
+        }
+        for j in first..end {
+            offset := self.fields.get(index).as_view()[j].Offset
+            field := layouts.get(index).Fields.as_view()[j]
+            if !self.same_value(layouts, field, a + offset, b + offset) { return false }
+        }
+        return true
+    }
+}
+
+func vm_comparable(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    if ty < Aggregate { return !Floating(ty) }
+    kind := layouts.get(ty - Aggregate).Kind
+    if kind != Fixed && kind != Record && kind != Tagged { return false }
+    for j in 0usize..layouts.get(ty - Aggregate).Fields.len() {
+        field := layouts.get(ty - Aggregate).Fields.as_view()[j]
+        if !vm_comparable(layouts, field) { return false }
+    }
+    return true
+}

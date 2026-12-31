@@ -1,0 +1,55 @@
+module resolve
+import "ir"
+import "std/io"
+import "std/process"
+import "std/str"
+
+func interpreted_status(cfg: view[Driver], code: i32) -> Result[i32, io.IoErr] {
+    if cfg.image.enabled {
+        print_str("{\"halt\":{\"code\":")
+        print_u64(u64(truncate[u32](code)))
+        print_str("}}\n")
+    }
+    return Ok(i32(truncate[u32](code) & 255u32))
+}
+
+func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32, io.IoErr] {
+    stack := cfg.stack
+    match process.env("KERN_STACK_BYTES") {
+        Some(value) => {
+            match str.parse_u64(value.as_view()) {
+                Some(n) => { if valid_stack(n) { stack = n } }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    arguments := Vec[str.String].new()
+    arguments.push(display_name(cfg, program.entry_path()))
+    for arg in cfg.arguments.as_view() { arguments.push(str.String.from(arg.as_view())) }
+    result := program.interpret(stack, arguments)
+    if result.Kind == ir.NormalReturn { return interpreted_status(cfg, result.Status) }
+    if result.Kind == ir.VmUnsupported {
+        msg := str.String.from("--engine=interp does not yet support ")
+        msg.push_str(ir.VmFeature(result.Operation).as_view())
+        msg.push_str(". Use --engine=native for this program.")
+        return problem_at(cfg, result.Path.as_view(), result.At.Start, result.At.End, "CLI_INVALID_FLAGS", msg.as_view(), 2i32)
+    }
+    kinds := trap_kinds()
+    name := trap_name(result.Kind + 1usize, kinds.as_view())
+    record := str.String.from("{\"trap\":{\"kind\":\"")
+    record.push_str(name.as_view())
+    record.push_str("\",")
+    path := display_name(cfg, result.Path.as_view())
+    if cfg.trim_prefix.len() != 0usize && str.starts_with(result.Path.as_view(), cfg.trim_prefix.as_view()) {
+        path = str.String.from(result.Path.as_view()[cfg.trim_prefix.len():])
+    }
+    json_location(path.as_view(), result.At.Start, result.At.End, record)
+    record.push_str(",\"line\":")
+    record.push_u64(u64(result.Line))
+    record.push_str(",\"col\":")
+    record.push_u64(u64(result.Column))
+    record.push_str(",\"thread\":0}}\n")
+    if cfg.image.enabled { print_str(record.as_view()) } else { io.write_stderr(record.as_view())? }
+    return interpreted_status(cfg, result.Status)
+}

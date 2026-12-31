@@ -1,0 +1,124 @@
+// Integer registers contain the low bits of the declared type. Arithmetic
+// on the interpreter's own u64 must never trap before the guest operation.
+module ir
+
+struct VmNumber { bits: u64; trap: usize }
+
+func vm_mask(t: usize) -> u64 { return sign_bit(t) + (sign_bit(t) - 1u64) }
+
+func vm_extend(t: usize, bits: u64) -> u64 {
+    if unsigned(t) || (bits & sign_bit(t)) == 0u64 { return bits }
+    return bits | (18446744073709551615u64 ^ vm_mask(t))
+}
+
+func vm_ok(value: u64) -> VmNumber { return VmNumber { bits: value, trap: NormalReturn } }
+
+func vm_bool(value: bool) -> VmNumber {
+    if value { return vm_ok(1u64) }
+    return vm_ok(0u64)
+}
+
+func vm_convert(s: Step, src: usize, x: u64) -> VmNumber {
+    bits := vm_extend(src, x)
+    result := bits & vm_mask(s.ty)
+    if s.op == Narrow {
+        negative := !unsigned(src) && x >= sign_bit(src)
+        if negative != (!unsigned(s.ty) && result >= sign_bit(s.ty)) || vm_extend(s.ty, result) != bits {
+            return VmNumber { bits: 0u64, trap: 4usize }
+        }
+    }
+    return vm_ok(result)
+}
+
+func vm_integer(s: Step, t: usize, x: u64, y: u64) -> VmNumber {
+    op := s.op
+    if op == Truncate || op == Widen || op == Narrow { return vm_convert(s, t, x) }
+    if op == Eq { return vm_bool(x == y) }
+    if op == Ne { return vm_bool(x != y) }
+    if op == BitAnd { return vm_ok(x & y) }
+    if op == BitOr { return vm_ok(x | y) }
+    if op == BitXor { return vm_ok(x ^ y) }
+    if op == CountBits {
+        if s.y == 0usize { return vm_ok(u64(count_ones(x))) }
+        if x == 0u64 { return vm_ok(u64(width(t))) }
+        if s.y == 1usize { return vm_ok(u64(count_leading_zeros(x)) - (64u64 - u64(width(t)))) }
+        return vm_ok(u64(count_trailing_zeros(x)))
+    }
+    signed := !unsigned(t)
+    sign := sign_bit(t)
+    mask := vm_mask(t)
+    a := vm_extend(t, x)
+    b := vm_extend(t, y)
+    if op >= Lt && op <= Ge {
+        less := x < y
+        if signed { less = (x ^ sign) < (y ^ sign) }
+        if op == Lt { return vm_bool(less) }
+        if op == Le { return vm_bool(less || x == y) }
+        if op == Gt { return vm_bool(!less && x != y) }
+        return vm_bool(!less)
+    }
+    if op == Wrapping || op == Saturating || op == Optional { op = s.z }
+    if op == ShiftLeft || op == ShiftRight {
+        if s.op != Wrapping && y >= u64(width(t)) { return VmNumber { bits: 0u64, trap: 3usize } }
+        n := u32(y & (u64(width(t)) - 1u64))
+        if op == ShiftRight {
+            if signed { return vm_ok(truncate[u64](truncate[i64](a) >> n) & mask) }
+            return vm_ok(x >> n)
+        }
+        shifted := wrapping_shl(x, n) & mask
+        if s.op != Wrapping && (shifted >> n) != x { return VmNumber { bits: 0u64, trap: 1usize } }
+        return vm_ok(shifted)
+    }
+    if op == Divide || op == Rem {
+        if y == 0u64 { return VmNumber { bits: 0u64, trap: 2usize } }
+        if !signed {
+            if op == Divide { return vm_ok(x / y) }
+            return vm_ok(x % y)
+        }
+        if x == sign && y == mask { return VmNumber { bits: 0u64, trap: 1usize } }
+        if op == Divide { return vm_ok(truncate[u64](truncate[i64](a) / truncate[i64](b)) & mask) }
+        return vm_ok(truncate[u64](truncate[i64](a) % truncate[i64](b)) & mask)
+    }
+    v := 0u64
+    overflow := false
+    low := false
+    if op == Add {
+        v = wrapping_add(x, y) & mask
+        overflow = v < x
+        if signed {
+            overflow = ((x ^ v) & (y ^ v) & sign) != 0u64
+            low = x >= sign
+        }
+    } else if op == Sub {
+        v = wrapping_sub(x, y) & mask
+        overflow = x < y
+        low = true
+        if signed {
+            overflow = ((x ^ v) & (x ^ y) & sign) != 0u64
+            low = x >= sign
+        }
+    } else {
+        v = wrapping_mul(x, y) & mask
+        left := x
+        right := y
+        limit := mask
+        if signed {
+            if x >= sign { left = wrapping_sub(0u64, a) }
+            if y >= sign { right = wrapping_sub(0u64, b) }
+            low = (x >= sign) != (y >= sign)
+            limit = sign - 1u64
+            if low { limit = sign }
+        }
+        overflow = right != 0u64 && left > limit / right
+    }
+    if !overflow || s.op == Wrapping { return vm_ok(v) }
+    if s.op == Saturating {
+        if signed {
+            if low { return vm_ok(sign) }
+            return vm_ok(sign - 1u64)
+        }
+        if low { return vm_ok(0u64) }
+        return vm_ok(mask)
+    }
+    return VmNumber { bits: 0u64, trap: 1usize }
+}

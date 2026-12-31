@@ -39,12 +39,16 @@ func generate(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, co
 // Keep ownership indexed by declaration until the CLI needs source order.
 // Editor hovers consume the same rows directly, without a JSON round trip.
 func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline], places: edit[OwnershipReport]) {
+    program := ir.New()
+    generate_into(g, idx, c, emit, costs, text, tests, errors, split, units, gate, places, program)
+}
+
+func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline], places: edit[OwnershipReport], program: edit[ir.Program]) {
     if c.deferred != 0usize {
         errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types")
         return
     }
     production := emit == CHECK_ONLY && costs == ProgramCosts
-    program := ir.New()
     ctx := lowering(g, c)
     if emit == EXPLAIN_OWNERSHIP { ctx.report.select(g.files.get(g.ownership.file), g.ownership, idx, c) }
     ctx.source_effects = inspection(emit) || emit == CHECK_POLICY
@@ -177,7 +181,7 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
         program.name_closures(roots.as_view())
     }
     sites := inspection(emit) && emit != SHOW_EFFECTS
-    check_image := g.freestanding && (production || emit == EMIT_LLVM)
+    check_image := g.freestanding && (production || emit == EMIT_LLVM || emit == INTERPRET)
     if check_image || sites || g.release || (costs != NoCosts && ctx.budgets.len() != 0usize) {
         libraries := Vec[bool].new()
         for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
@@ -216,6 +220,7 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
         errors.add("", 0usize, 0usize, "IR_INVALID", "loop guard failed validation")
         return
     }
+    if emit == INTERPRET { return }
     if emit == EMIT_IR || emit == EMIT_IR_JSON {
         program.dump(text)
         return

@@ -1,0 +1,101 @@
+module ir
+
+// Cleanup can call user code. Keep pending work on the guest stack so
+// traps stop cleanup and a destructor may itself call functions or drop
+// other values. Arrays add just one pending range regardless of length.
+const VmDestroy: usize = 1usize
+const VmFields: usize = 2usize
+const VmElements: usize = 3usize
+const VmFree: usize = 4usize
+const VmCopy: usize = 5usize
+const VmReturn: usize = 6usize
+struct VmAction { depth: usize; op: usize; addr: usize; ty: usize; count: usize; src: usize }
+
+impl Machine {
+    func schedule(edit self, op: usize, addr: usize, ty: usize, count: usize, src: usize) {
+        self.actions.push(VmAction { depth: self.frames.len(), op: op, addr: addr, ty: ty, count: count, src: src })
+    }
+
+    func defer_copy(edit self, dst: usize, src: usize, size: usize) {
+        if size != 0usize { self.schedule(VmCopy, dst, Void, size, src) }
+    }
+
+    func drop_array(edit self, layouts: view[Vec[Layout]], elem: usize, data: usize, count: usize) {
+        if count != 0usize && Owns(layouts, elem) { self.schedule(VmElements, data, elem, count, 0usize) }
+    }
+
+    func drop_fields(edit self, p: view[Program], ty: usize, addr: usize) {
+        index := ty - Aggregate
+        kind := p.Layouts.get(index).Kind
+        first := 0usize
+        end := p.Layouts.get(index).Fields.len()
+        if kind == Tagged {
+            tag := usize(vm_read(self.memory.as_view(), addr, p.Layouts.get(index).tag_bytes()))
+            first = p.Layouts.get(index).Starts.as_view()[tag]
+            end = p.Layouts.get(index).Starts.as_view()[tag + 1usize]
+        }
+        if kind == Tagged || kind == Record {
+            for j in first..end {
+                field := p.Layouts.get(index).Fields.as_view()[j]
+                if Owns(p.Layouts, field) {
+                    pos := addr + self.offset(p.Layouts, ty, j)
+                    self.schedule(VmDestroy, pos, field, 0usize, 0usize)
+                }
+            }
+        } else if kind == Vector || kind == Heap || kind == Fixed {
+            elem := p.Layouts.get(index).Fields.as_view()[0usize]
+            data := addr
+            n := p.Layouts.get(index).Count
+            if kind != Fixed {
+                data = self.pointer(addr)
+                cap := 1usize
+                n = 1usize
+                if kind == Vector { cap = self.pointer(addr + 16usize); n = self.pointer(addr + 8usize) }
+                self.schedule(VmFree, data, Void, cap * representation(p.Layouts, elem).Size, 0usize)
+            }
+            self.drop_array(p.Layouts, elem, data, n)
+        }
+    }
+
+    func cleanup_step(edit self, p: view[Program], f: VmFrame, task: VmAction) -> bool {
+        self.actions.resize(self.actions.len() - 1usize, zero[VmAction]())
+        if task.op == VmFree {
+            self.release_range(task.addr, task.count)
+        } else if task.op == VmCopy {
+            vm_copy(self.memory.as_edit(), task.addr, task.src, task.count)
+        } else if task.op == VmReturn {
+            self.resume(p, f, p.Funcs.get(f.id).code.as_view()[f.pc - 1usize])
+        } else if task.op == VmElements {
+            n := task.count - 1usize
+            self.drop_array(p.Layouts, task.ty, task.addr, n)
+            item := task.addr + n * representation(p.Layouts, task.ty).Size
+            self.schedule(VmDestroy, item, task.ty, 0usize, 0usize)
+        } else {
+            dtor := p.Layouts.get(task.ty - Aggregate).Destructor
+            if task.op == VmDestroy && dtor != 0usize {
+                receiver := task.addr
+                if p.Layouts.get(task.ty - Aggregate).Kind == ReleaseGuard {
+                    receiver = self.pointer(task.addr)
+                } else { self.schedule(VmFields, task.addr, task.ty, 0usize, 0usize) }
+                param := self.locations.len()
+                if !self.enter(p, dtor - 1usize) { return false }
+                self.point(param, receiver)
+            } else { self.drop_fields(p, task.ty, task.addr) }
+        }
+        return true
+    }
+
+    func return_outputs(edit self, fn: view[Function], layouts: view[Vec[Layout]], f: VmFrame, s: Step) -> bool {
+        if !fn.fallible_output(layouts) || fn.code.as_view()[s.x].op == Variant ||
+            self.memory.as_view()[self.operand(f, s.x)] == 0u8 { return false }
+        self.schedule(VmReturn, 0usize, Void, 0usize, 0usize)
+        for i in 0usize..fn.params {
+            slot := fn.Slots.as_view()[i]
+            if slot.Output && Owns(layouts, slot.ty) {
+                at := self.locations.as_view()[f.base + i]
+                self.schedule(VmDestroy, at, slot.ty, 0usize, 0usize)
+            }
+        }
+        return true
+    }
+}

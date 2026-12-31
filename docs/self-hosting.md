@@ -7,9 +7,11 @@ then ask its child to do it again. The rebuild compares the emitted LLVM,
 compares the two binaries and runs the compiler's own tests before
 installing `dist/bootstrap/kern-self`.
 
-The Go implementation remains the reference. Use it for the interpreter,
-full editor support, deterministic scheduling, freestanding emulation and Wasm.
-The Kern-built driver compiles hosted programs with Clang, even for `run`.
+The Kern-built driver uses Clang for native execution by default.
+For a quick run without a linker, try
+[`run --engine=interp`](../selfhost/PLAN.md#running-without-clang).
+The Go implementation remains the reference for full interpreter coverage,
+editor support, deterministic scheduling, freestanding emulation and Wasm.
 Both drivers support
 [editor diagnostics and formatting](editors.md#choose-a-server),
 [development sessions](dev.md), [guided property tests](../selfhost/PLAN.md#native-property-tests), diagnostics,

@@ -1,6 +1,7 @@
 // Types are interned in one arena per project. Zero means no type is
 // known yet. Unit is a real type, including for calls returning nothing.
 module resolve
+import "ir"
 import "std/str"
 import "syntax"
 
@@ -402,6 +403,11 @@ func check_program(g: view[Graph], idx: view[Index], show: bool, emit: usize, re
 }
 
 func check_typed_program(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline]) {
+    executable := ir.New()
+    check_into(g, idx, c, show, emit, report, tests, filter, errors, split, units, gate, executable)
+}
+
+func check_into(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline], executable: edit[ir.Program]) {
     check_semantics(g, idx, c, show, emit, report, errors)
     if errors.len() != 0usize { return }
     if emit == CHECK_ONLY || emit == EMIT_TESTS {
@@ -446,7 +452,12 @@ func check_typed_program(g: view[Graph], idx: view[Index], c: edit[Typing], show
         if errors.len() == 0usize {
             costs := NoCosts
             if g.enforce_budgets && emit != EMIT_TESTS && c.has_budgets { costs = ProgramCosts }
-            generate(g, idx, c, emit, costs, report, tests, errors, split, units, gate)
+            if emit == INTERPRET {
+                places := new_ownership_report()
+                generate_into(g, idx, c, emit, costs, report, tests, errors, split, units, gate, places, executable)
+            } else {
+                generate(g, idx, c, emit, costs, report, tests, errors, split, units, gate)
+            }
         }
         return
     }

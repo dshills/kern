@@ -1,0 +1,259 @@
+// Execute validated IR without generating a host executable. Calls push
+// explicit activations. A trap or return unwinds the guest, never the host.
+module ir
+import "std/str"
+
+const VmUnsupported: usize = 14usize
+struct Execution { Kind: usize; Status: i32; Path: str.String; At: Span; Line: usize; Column: usize; Operation: usize }
+
+func vm_exit(status: i32) -> Execution {
+    return Execution { Kind: NormalReturn, Status: status, Path: str.String.new(), At: zero[Span](), Line: 0usize, Column: 0usize, Operation: 0usize }
+}
+
+impl Program {
+    func vm_failure(view self, id: usize, s: Step, kind: usize) -> Execution {
+        result := vm_exit(134i32)
+        result.Kind = kind
+        result.Operation = s.op
+        result.At = s.at
+        with file := self.Files.get(source_file(self.Funcs.get(id).File, s)) {
+            result.Path = str.String.from(file.path.as_view())
+            if s.at.End != 0usize {
+                result.Line = file.debug_line(s.at.Start)
+                result.Column = s.at.Start - file.lines.as_view()[result.Line - 1usize] + 1usize
+            }
+        }
+        return result
+    }
+
+    // A standard-library trap is reported at the outer user call, even
+    // if one library helper called another or the caller was inlined.
+    func vm_trap(view self, frames: view[]VmFrame, s: Step, kind: usize) -> Execution {
+        i := len(frames) - 1usize
+        site := s
+        while i > 0usize && self.Funcs.get(frames[i].id).Declaration.End == 0usize {
+            i = i - 1usize
+            caller := frames[i]
+            site = self.Funcs.get(caller.id).code.as_view()[caller.pc - 1usize]
+        }
+        return self.vm_failure(frames[i].id, site, kind)
+    }
+
+    // Include custom destructors even when a nested value is their only caller.
+    func vm_cleanup(view self, root: usize, seen: edit[Vec[bool]], live: edit[Vec[bool]], pending: edit[Vec[usize]]) -> bool {
+        queue := Vec[usize].new()
+        keep_function(seen, queue, root)
+        i := 0usize
+        while i < queue.len() {
+            index := queue.as_view()[i]
+            i = i + 1usize
+            kind := self.Layouts.get(index).Kind
+            if sync_handle(kind) || worker_handle(kind) { return false }
+            dtor := self.Layouts.get(index).Destructor
+            if dtor != 0usize { keep_function(live, pending, dtor - 1usize) }
+            if kind == ReleaseGuard { continue }
+            for j in 0usize..self.Layouts.get(index).Fields.len() {
+                field := self.Layouts.get(index).Fields.as_view()[j]
+                if Owns(self.Layouts, field) { keep_function(seen, queue, field - Aggregate) }
+            }
+        }
+        return true
+    }
+
+    // Check reachable callees and callback targets before any output.
+    func vm_check(view self) -> Execution {
+        live := Vec[bool].new()
+        live.resize(self.Funcs.len(), false)
+        pending := Vec[usize].new()
+        keep_function(live, pending, self.Entry)
+        layouts := Vec[bool].new()
+        layouts.resize(self.Layouts.len(), false)
+        i := 0usize
+        while i < pending.len() {
+            id := pending.as_view()[i]
+            i = i + 1usize
+            if self.Funcs.get(id).Imported {
+                return self.vm_failure(id, Op(Call, Void, 0usize, 0usize, 0usize, self.Funcs.get(id).Declaration), VmUnsupported)
+            }
+            targets := Vec[usize].new()
+            for j in 0usize..self.Funcs.get(id).code.len() {
+                s := self.Funcs.get(id).code.as_view()[j]
+                if !self.Funcs.get(id).vm_supported(self.Layouts, s) { return self.vm_failure(id, s, VmUnsupported) }
+                self.Funcs.get(id).cleanup_targets(self.Layouts, self.Funcs.len(), s, targets)
+                for target in targets.as_view() {
+                    if target < self.Funcs.len() { keep_function(live, pending, target) } else if !self.vm_cleanup(target - self.Funcs.len(), layouts, live, pending) {
+                        return self.vm_failure(id, s, VmUnsupported)
+                    }
+                }
+                if s.op == Call || s.op == CallAddr || s.op == FunctionRef || s.op == MakeClosure { keep_function(live, pending, s.x) }
+            }
+        }
+        return vm_exit(0i32)
+    }
+}
+
+impl Function {
+    func vm_supported(view self, layouts: view[Vec[Layout]], s: Step) -> bool {
+        op := s.op
+        if Floating(s.ty) { return false }
+        if op == DeferAccess || op == DropField || op == VecRemovePrefix { return true }
+        if op == BoxBuild { return s.z == BoxTry }
+        if op >= Eq && op <= Ge { return vm_comparable(layouts, self.step_type(s.x)) }
+        if op >= SimdAdd && op <= SimdReduce {
+            return !Floating(layouts.get(self.step_type(s.x) - Aggregate).Fields.as_view()[0usize])
+        }
+        if op == MakeClosure { return true }
+        if op == HostCall { return s.x == ProcessExit || s.x == ArgCount || s.x == ArgBytes }
+        return (op >= Label && op <= StoreBE) || op == Saturating || (op >= OutAddr && op <= Indirect) ||
+            op == IndirectAddr || op == SizeOf || op == AlignOf || op == Swap || (op >= Jump && op <= Trap)
+    }
+}
+
+impl Machine {
+    func jump(edit self, pc: usize) {
+        with top := self.frames.at(self.frames.len() - 1usize) { top.pc = pc }
+    }
+
+    func invoke(edit self, p: view[Program], f: VmFrame, s: Step, id: usize) -> bool {
+        base := self.locations.len()
+        if !self.enter(p, id) { return false }
+        for j in 0usize..p.Funcs.get(id).params {
+            src := 0usize
+            if j < s.z {
+                arg := p.Funcs.get(f.id).Args.as_view()[s.y + j]
+                src = self.operand(f, arg)
+            } else {
+                environment := usize(load_le[u64](self.memory.as_view(), self.operand(f, s.x) + 8usize))
+                src = usize(load_le[u64](self.memory.as_view(), environment + 8usize * (j - s.z)))
+            }
+            param := p.Funcs.get(id).Slots.as_view()[j]
+            if param.Borrowed { self.point(base + j, src) } else {
+                dst := self.locations.as_view()[base + j]
+                vm_copy(self.memory.as_edit(), dst, src, representation(p.Layouts, param.ty).Size)
+            }
+        }
+        return true
+    }
+
+    func resume(edit self, p: view[Program], f: VmFrame, s: Step) {
+        parent := self.frames.as_view()[self.frames.len() - 2usize]
+        target := parent.regs + parent.pc - 1usize
+        with fn := p.Funcs.get(f.id) {
+            if fn.Result != Void {
+                src := self.operand(f, s.x)
+                if fn.ReturnsAddress { self.point(target, src) } else {
+                    dst := self.locations.as_view()[target]
+                    vm_copy(self.memory.as_edit(), dst, src, representation(p.Layouts, fn.Result).Size)
+                }
+            }
+        }
+        self.leave(f)
+    }
+
+    func read_argument(edit self, fn: view[Function], f: VmFrame, s: Step, arguments: view[Vec[str.String]]) {
+        n := arguments.len()
+        if s.x == ArgBytes {
+            i := self.word(f, fn.Args.as_view()[s.y])
+            n = 0usize
+            if i < arguments.len() {
+                descriptor := self.operand(f, fn.Args.as_view()[s.y + 1usize])
+                addr := self.pointer(descriptor)
+                size := self.pointer(descriptor + 8usize)
+                with arg := arguments.get(i).as_view() {
+                    n = len(arg)
+                    if size > n { size = n }
+                    for j in 0usize..size {
+                        with b := self.memory.at(addr + j) { b = arg[j] }
+                    }
+                }
+            }
+        }
+        dst := self.operand(f, f.pc)
+        self.put_pointer(dst, n)
+    }
+
+    func execute(edit self, p: view[Program], arguments: view[Vec[str.String]]) -> Execution {
+        entry := Op(Call, Void, 0usize, 0usize, 0usize, p.Funcs.get(p.Entry).Declaration)
+        if !self.prepare(p) { return p.vm_failure(p.Entry, entry, 9usize) }
+        if !self.enter(p, p.Entry) { return p.vm_failure(p.Entry, entry, 10usize) }
+        while self.frames.len() != 0usize {
+            f := self.frames.as_view()[self.frames.len() - 1usize]
+            if self.actions.len() != 0usize {
+                task := self.actions.as_view()[self.actions.len() - 1usize]
+                if task.depth == self.frames.len() {
+                    if !self.cleanup_step(p, f, task) {
+                        return p.vm_trap(self.frames.as_view(), p.Funcs.get(f.id).code.as_view()[f.pc - 1usize], 10usize)
+                    }
+                    continue
+                }
+            }
+            s := p.Funcs.get(f.id).code.as_view()[f.pc]
+            op := s.op
+            self.jump(f.pc + 1usize)
+            if op == Label { continue }
+            if op == Jump || op == Branch {
+                label := s.x
+                if op == Branch {
+                    label = s.z
+                    if self.memory.as_view()[self.operand(f, s.x)] != 0u8 { label = s.y }
+                }
+                self.jump(p.Funcs.get(f.id).labels.as_view()[label] + 1usize)
+            } else if invocation(op) {
+                id := s.x
+                if indirect_call(op) { id = self.word(f, s.x) }
+                if !self.invoke(p, f, s, id) {
+                    call := Op(Call, Void, 0usize, 0usize, 0usize, p.Funcs.get(id).Declaration)
+                    return p.vm_failure(id, call, 10usize)
+                }
+            } else if op == Return {
+                if self.frames.len() == 1usize {
+                    ty := p.Funcs.get(f.id).Result
+                    if ty == Void { return vm_exit(0i32) }
+                    value := vm_read(self.memory.as_view(), self.operand(f, s.x), representation(p.Layouts, ty).Size)
+                    return vm_exit(truncate[i32](vm_extend(ty, value)))
+                }
+                if !self.return_outputs(p.Funcs.get(f.id), p.Layouts, f, s) { self.resume(p, f, s) }
+            } else if op == HostCall {
+                if s.x == ProcessExit {
+                    i := p.Funcs.get(f.id).Args.as_view()[s.y]
+                    code := load_le[u32](self.memory.as_view(), self.operand(f, i))
+                    return vm_exit(truncate[i32](code))
+                }
+                self.read_argument(p.Funcs.get(f.id), f, s, arguments)
+            } else if op == Trap {
+                return p.vm_trap(self.frames.as_view(), s, s.x)
+            } else {
+                kind := self.step(p.Funcs.get(f.id), p.Layouts, f, s)
+                if kind != NormalReturn { return p.vm_trap(self.frames.as_view(), s, kind) }
+            }
+        }
+        return vm_exit(0i32)
+    }
+}
+
+impl Program {
+    func entry_path(view self) -> view[]u8 { return self.Files.get(0usize).path.as_view() }
+
+    func interpret(view self, stack: u64, arguments: view[Vec[str.String]]) -> Execution {
+        check := self.vm_check()
+        if check.Kind != NormalReturn { return check }
+        limit := usize(stack)
+        if limit == 0usize { limit = 8388608usize }
+        vm := Machine { memory: Vec[u8].new(), locations: Vec[usize].new(), fields: Vec[Vec[FieldLocation]].new(),
+            strings: Vec[Vec[usize]].new(), tables: Vec[usize].new(), frames: Vec[VmFrame].new(), free: Vec[VmRange].new(), actions: Vec[VmAction].new(), limit: limit, used: 0usize }
+        return vm.execute(self, arguments)
+    }
+}
+
+func VmFeature(op: usize) -> str.String {
+    if op == HostCall { return str.String.from("this runtime call") }
+    if op == InlineAsm { return str.String.from("inline assembly") }
+    if op >= PtrNull && op <= SysFree { return str.String.from("raw memory operations") }
+    if op >= NewScope && op <= NotifyAll { return str.String.from("threads or synchronization") }
+    if op == Decimal || op == ToFloat || op == FromFloat || op == Sqrt || (op >= SimdAdd && op <= SimdReduce) {
+        return str.String.from("floating-point operations")
+    }
+    if op == Eq || op == Ne { return str.String.from("this comparison") }
+    if op == Call || op == CallAddr { return str.String.from("this call or its return type") }
+    return str.String.from("this value type or its cleanup")
+}
