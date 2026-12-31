@@ -97,6 +97,7 @@ func link_direct(cfg: view[Driver], release: bool, units: view[Vec[str.String]],
             // No worker could start, so nothing vouches for the backend.
             // Let Clang build everything and link.
             if tool.path.len() != 0usize {
+                for path in paths.as_view() { discard_file(path.as_view()) }
                 paths.clear()
                 none := no_backend()
                 status := compile_program(cfg, release, none, units, input, paths)?
@@ -118,6 +119,7 @@ func link_prepared(cfg: view[Driver], release: bool, tool: view[Backend], tools:
     }
     marker := native_marker(binary)
     if tool.path.len() != 0usize && !tool.matches(tools.plan.code, marker.as_view()) {
+        for path in paths.as_view() { discard_file(path.as_view()) }
         paths.clear()
         none := no_backend()
         code := compile_program(cfg, release, none, units, input, paths)?

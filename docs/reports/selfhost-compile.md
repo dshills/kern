@@ -76,6 +76,39 @@ but did not run them there. The direct link and `llc` apply only to macOS.
 LLVM's older instruction selector (`-global-isel=0`) was slower, 123 ms
 against 110 ms for krg. Skipping the link's UUID or signature saved nothing.
 
+### With Apple Clang
+
+Apple's tools include no `llc`. On the same day we compared `25de1b8` with a
+compiler that starts Apple's `clang -cc1` itself for each debug LLVM unit.
+The initial prototype ran on the same M4 Pro with Apple Clang 21.0.0 from Xcode, under
+heavy load from other work (load average above 30). Treat the fastest
+builds as lower bounds on that host. Builds alternated
+after a warmup with a warm runtime cache.
+
+| Program | Pairs | Median before → after | Fastest before → after | CPU before → after | Pairs improved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hello | 81 | 72 → 73 ms | 64 → 62 ms | 139 → 130 ms | 52 |
+| kload | 81 | 80 → 81 ms | 72 → 69 ms | 204 → 190 ms | 56 |
+| krg | 81 | 110 → 92 ms | 86 → 75 ms | 315 → 275 ms | 71 |
+| Forge | 31 | 105 → 99 ms | 78 → 70 ms | 221 → 204 ms | 23 |
+| kawk | 31 | 135 → 116 ms | 101 → 86 ms | 480 → 377 ms | 26 |
+| Kern itself | 11 | 381 → 365 ms | 364 → 340 ms | 2,208 → 2,030 ms | 7 |
+
+For the largest krg unit, `/usr/bin/clang` took 47 ms, the compiler it
+selects 39 ms and that compiler's own `-cc1` job 35 ms. All three wrote the
+same object. Small programs gain little time because preprocessing the
+runtime, which still goes through `/usr/bin/clang`, now finishes last.
+
+Executables have the same size and, for 16 applications, the same bytes
+apart from the linker's UUID and the signature of its page. Apple's linker
+derives that UUID from temporary paths. For the compiler it also sometimes
+orders import stubs differently under load, with either version of Kern.
+Homebrew builds did not change in debug or release mode.
+
+Units of 3,000 or 4,500 instructions used more CPU for kawk without a
+consistent gain. Dropping the LTO library or the outlining option from the
+link saved nothing, and `-global-isel=0` was slower here too.
+
 ## Release builds of real applications
 
 On 31 December 2026 we compared `0b4ddc0` with prototype `cc4ddd9` on

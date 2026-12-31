@@ -3,6 +3,7 @@ package tests
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -132,5 +133,123 @@ int main(int argc, char **argv) {
 	build(filepath.Join(root, "examples/hello/hello.kern"), "", true, 0)
 	if data, err := os.ReadFile(log); err != nil || len(data) == 0 {
 		t.Fatalf("logging proxy did not run on valid input: %v", err)
+	}
+}
+
+// Apple's linker derives LC_UUID from the paths of its temporary inputs, so
+// it changes on every build. Clear it, and the signature's hash of its page.
+func maskBuildID(t *testing.T, data []byte) []byte {
+	t.Helper()
+	data = bytes.Clone(data)
+	const headerSize, uuidCommand, signatureCommand = 32, 0x1b, 0x1d
+	at, signature := headerSize, 0
+	for range binary.LittleEndian.Uint32(data[16:]) {
+		switch binary.LittleEndian.Uint32(data[at:]) {
+		case uuidCommand:
+			clear(data[at+8 : at+24])
+		case signatureCommand:
+			signature = int(binary.LittleEndian.Uint32(data[at+8:]))
+		}
+		at += int(binary.LittleEndian.Uint32(data[at+4:]))
+	}
+	if signature == 0 {
+		t.Fatal("executable is not signed")
+	}
+	offset := bytes.Index(data[signature:], []byte{0xfa, 0xde, 0x0c, 0x02})
+	if offset < 0 {
+		t.Fatal("signature has no code directory")
+	}
+	directory := signature + offset
+	hashes := directory + int(binary.BigEndian.Uint32(data[directory+16:]))
+	clear(data[hashes : hashes+32])
+	return data
+}
+
+// The same check for the clang that ships with macOS developer tools. Kern
+// starts Apple's compiler without its driver there.
+func TestSelfhostAppleDebugBackend(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("needs macOS on Apple silicon")
+	}
+	if err := exec.Command("/usr/bin/clang", "--version").Run(); err != nil {
+		t.Skip("Apple Clang not available")
+	}
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	front := frontBinary(t)
+	dir := t.TempDir()
+	scratch := filepath.Join(dir, "scratch")
+	wrapper := filepath.Join(dir, "bin")
+	for _, path := range []string{scratch, wrapper} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wrapper, "clang"), []byte("#!/bin/sh\nexec /usr/bin/clang \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var diagnostics []byte
+	build := func(source, override, path string) []byte {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		product := filepath.Join(dir, "product")
+		cmd := exec.CommandContext(ctx, front, "build", "--human", "--opt=debug", "--trim-paths", "-o", product, filepath.Base(source))
+		cmd.Dir = filepath.Dir(source)
+		cmd.Env = append(os.Environ(), "PATH="+path, "KERN_ROOT="+root, "TMPDIR="+scratch,
+			"CCC_OVERRIDE_OPTIONS="+override, "KERN_CODEGEN_JOBS=4", "KERN_NO_RUNTIME_CACHE=")
+		out, err := cmd.CombinedOutput()
+		diagnostics = out
+		if err != nil {
+			t.Fatalf("%s: %v %.400s", source, err, out)
+		}
+		if files, err := os.ReadDir(scratch); err != nil || len(files) != 0 {
+			t.Fatalf("leftover files %v %v", files, err)
+		}
+		data, err := os.ReadFile(product)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return maskBuildID(t, data)
+	}
+	const system = "/usr/bin:/bin"
+	for _, source := range []string{"examples/hello/hello.kern", "examples/ksort/ksort.kern"} {
+		source = filepath.Join(root, source)
+		// A driver diagnostic must survive the speculative compilation.
+		// Warm each runtime cache first. A cold C compilation can
+		// independently issue the same warning.
+		const warn = "#+-I/tmp"
+		build(source, warn, system)
+		build(source, warn, wrapper+":"+system)
+		build(source, warn, wrapper+":"+system)
+		want := bytes.Count(diagnostics, []byte("-Wunused-command-line-argument"))
+		build(source, warn, system)
+		if got := bytes.Count(diagnostics, []byte("-Wunused-command-line-argument")); got != want {
+			t.Errorf("%s: got %d unused argument warnings, want %d", source, got, want)
+		}
+		var plain []byte
+		for _, override := range []string{"", "#+-mllvm +-global-isel=0"} {
+			// On a busy machine Apple's linker can order import stubs
+			// differently for the same objects. Different objects never
+			// give equal executables, however often we link them.
+			same := false
+			var direct []byte
+			for range 5 {
+				direct = build(source, override, system)
+				if same = bytes.Equal(direct, build(source, override, wrapper+":"+system)); same {
+					break
+				}
+			}
+			if !same {
+				t.Errorf("%s: executable differs from Clang's with override %q", source, override)
+			}
+			if override == "" {
+				plain = direct
+			} else if bytes.Equal(plain, direct) {
+				t.Errorf("%s: ignored an option from the environment", source)
+			}
+		}
 	}
 }

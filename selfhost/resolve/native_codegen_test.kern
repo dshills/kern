@@ -1,4 +1,5 @@
 module resolve
+import "std/io"
 import "std/str"
 
 func test_host_macos() {
@@ -18,8 +19,12 @@ func no_version(plist: view[]u8) {
 }
 
 func kit_backend() -> Backend {
-    return Backend { path: str.String.from("/opt/homebrew/Cellar/llvm/23.1.8/bin/llc"), compiler: str.String.from("/opt/homebrew/Cellar/llvm/23.1.8/bin/clang-23"),
-        triple: str.String.from("arm64-apple-macosx27.2.0") }
+    return Backend {
+        path: str.String.from("/opt/homebrew/Cellar/llvm/23.1.8/bin/llc"),
+        compiler: str.String.from("/opt/homebrew/Cellar/llvm/23.1.8/bin/clang-23"),
+        triple: str.String.from("arm64-apple-macosx27.2.0"),
+        apple: false,
+    }
 }
 
 func add_words(o: edit[str.String], words: view[]u8) {
@@ -57,7 +62,7 @@ func clang_job(triple: view[]u8, cpu: view[]u8, count: usize, extra: view[]u8) -
     add_words(o, cpu)
     features(o, count)
     if len(extra) != 0usize { add_words(o, extra) }
-    add_words(o, "-target-abi darwinpcs -tune-cpu apple-m5 -o /t/program-1a.o -x ir /t/program.inputs.ll")
+    add_words(o, "-target-abi darwinpcs -Wno-override-module -tune-cpu apple-m5 -o /t/program-1a.o -x ir /t/program.inputs.ll")
     return o
 }
 
@@ -111,10 +116,119 @@ func test_native_plan() {
     expect(plan.object.equals("/t/program-1a.o") && plan.link.args.len() == 5usize && plan.link.configs.len() == 1usize)
     tool := kit_backend()
     expect(tool.matches(plan.code, "/t/program.inputs.ll"))
+    warned := str.String.from(text.as_view())
+    warned.push_str("clang: warning: unused argument\n")
+    rejected := native_plan(warned.as_view(), "/t/program")
+    expect(rejected.code.len() == 0usize && rejected.link.args.len() == 0usize)
     // Two compile jobs or a link without one are not a job we know.
     text.push_str(job.as_view())
     twice := native_plan(text.as_view(), "/t/program")
     expect(twice.code.len() == 0usize && twice.link.args.len() == 0usize)
     alone := native_plan(link.as_view(), "/t/program")
     expect(alone.code.len() == 0usize && alone.link.args.len() == 0usize)
+}
+
+// Clang 21 from Xcode, as it reports the job for the IR marker. Only the
+// directories are shortened.
+func apple_job(extra: view[]u8) -> str.String {
+    o := str.String.new()
+    add_words(o, "/D/usr/bin/clang -cc1 -triple arm64-apple-macosx27.2.0 -O0 -Wundef-prefix=TARGET_OS_ -Wdeprecated-objc-isa-usage -Werror=deprecated-objc-isa-usage -Werror=implicit-function-declaration -emit-obj -disable-free -clear-ast-before-backend -disable-llvm-verifier -discard-value-names -main-file-name program.inputs.ll -mrelocation-model pic -pic-level 2 -mframe-pointer=non-leaf -fno-strict-return -ffp-contract=on -fno-rounding-math -funwind-tables=1 -fobjc-msgsend-selector-stubs -fno-sized-deallocation -target-sdk-version=27.3 -fdepfile-entry=/D/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/SDKSettings.json -fvisibility-inlines-hidden-static-local-var -fno-modulemap-allow-subdirectory-search -fdefine-target-os-macros -fno-assume-unique-vtables -fno-modulemap-allow-subdirectory-search -enable-tlsdesc -target-cpu apple-m1")
+    add_words(o, "-target-feature +v8.5a")
+    all := str.String.new()
+    features(all, 27usize)
+    with rest := all.as_view() { o.push_str(rest[len(" \"-target-feature\" \"+v8.4a\""):]) }
+    if len(extra) != 0usize { add_words(o, extra) }
+    add_words(o, "-target-abi darwinpcs -debugger-tuning=lldb -fdebug-compilation-dir=/work -target-linker-version 27033.1 -fcoverage-compilation-dir=/work -resource-dir /D/usr/lib/clang/21 -Wno-override-module -Wno-elaborated-enum-base -ferror-limit 19 -stack-protector 1 -fstack-check -mdarwin-stkchk-strong-link -fblocks -fencode-extended-block-signature -fregister-global-dtors-with-atexit -fgnuc-version=4.2.1 -fskip-odr-check-in-gmf -fmax-type-align=16 -fcommon -clang-vendor-feature=+disableNonDependentMemberExprInCurrentInstantiation -fno-odr-hash-protocols -clang-vendor-feature=+enableAggressiveVLAFolding -clang-vendor-feature=+revert09abecef7bbf -clang-vendor-feature=+thisNoAlignAttr -clang-vendor-feature=+thisNoNullAttr -clang-vendor-feature=+disableAtImportPrivateFrameworkInImplementationError -Wno-error=allocator-wrappers -fdwarf2-cfi-asm -o /t/program-1a.o -x ir /t/program.inputs.ll")
+    return o
+}
+
+func check_apple(job: view[str.String], want: bool) {
+    tool := kit_backend()
+    words := quoted_words(job.as_view())
+    expect(words.len() != 0usize)
+    // The job never suits llc.
+    expect(!tool.matches(words, "/t/program.inputs.ll"))
+    tool.apple = true
+    expect(!tool.matches(words, "/t/program.inputs.ll"))
+    tool.compiler = str.String.from("/D/usr/bin/clang")
+    expect(tool.matches(words, "/t/program.inputs.ll") == want)
+}
+
+func test_apple_job() {
+    good := apple_job("")
+    check_apple(good, true)
+    reject_apple("-mllvm -global-isel=0")
+    reject_apple("-target-feature +sve")
+    reject_apple("-fsanitize=address")
+    reject_apple("-O0")
+    reject_apple("-mframe-pointer=non-leaf-no-reserve")
+    reject_apple("-mframe-pointer=non-leaf")
+    reject_apple("-fstack-check")
+    reject_apple("-mdarwin-stkchk-strong-link")
+    // A Homebrew job names other features, even from the same compiler.
+    tool := kit_backend()
+    tool.apple = true
+    brew := clang_job("arm64-apple-macosx27.2.0", "apple-m1", 27usize, "")
+    words := quoted_words(brew.as_view())
+    expect(!tool.matches(words, "/t/program.inputs.ll"))
+}
+
+func reject_apple(extra: view[]u8) {
+    job := apple_job(extra)
+    check_apple(job, false)
+}
+
+func place(dir: view[]u8, name: view[]u8, mode: u32) {
+    path := io.join(dir, name)
+    match io.create_dir_all(path.as_view()[0usize:base(path.as_view())]) {
+        Ok(u) => { }
+        Err(e) => expect(false)
+    }
+    match io.write_file(path.as_view(), "x") {
+        Ok(u) => { }
+        Err(e) => expect(false)
+    }
+    match io.set_mode(path.as_view(), mode) {
+        Ok(u) => { }
+        Err(e) => expect(false)
+    }
+}
+
+func found_compiler(dir: view[]u8, name: view[]u8) {
+    tool := apple_backend(dir)
+    if len(name) == 0usize { expect(tool.path.len() == 0usize); return }
+    path := io.join(dir, name)
+    match io.canonicalize(path.as_view()) {
+        Err(e) => expect(false)
+        Ok(real) => expect(tool.apple && tool.path.equals(real.as_view()) && tool.compiler.equals(real.as_view()))
+    }
+}
+
+func test_apple_backend() {
+    found_compiler("", "")
+    found_compiler("relative", "")
+    match io.make_temp_dir("kern-apple-") {
+        Err(e) => expect(false)
+        Ok(dir) => {
+            with root := dir.as_view() {
+                found_compiler(root, "")
+                // An unknown release keeps using the ordinary driver.
+                place(root, "usr/bin/clang", 493u32)
+                place(root, "usr/lib/clang/22/lib/darwin/libclang_rt.osx.a", 420u32)
+                found_compiler(root, "")
+                place(root, "usr/lib/clang/21/lib/darwin/libclang_rt.osx.a", 420u32)
+                found_compiler(root, "usr/bin/clang")
+                // A toolchain comes first, but not one that cannot run.
+                place(root, "Toolchains/XcodeDefault.xctoolchain/usr/bin/clang", 420u32)
+                found_compiler(root, "usr/bin/clang")
+                place(root, "Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/21/lib/darwin/libclang_rt.osx.a", 420u32)
+                place(root, "Toolchains/XcodeDefault.xctoolchain/usr/bin/clang", 493u32)
+                found_compiler(root, "Toolchains/XcodeDefault.xctoolchain/usr/bin/clang")
+            }
+            match io.remove_dir_all(dir.as_view()) {
+                Ok(u) => { }
+                Err(e) => expect(false)
+            }
+        }
+    }
 }

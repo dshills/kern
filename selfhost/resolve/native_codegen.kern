@@ -1,16 +1,19 @@
 // Homebrew Clang loads its C++ front end even to compile LLVM IR. The llc
-// next to it starts faster and shares the same code generator. For debug
-// builds, start llc with the job we expect from Clang while Clang prints
-// its actual job. Keep the objects only if the two describe the same work.
+// next to it starts faster and shares the same code generator. Apple ships
+// no llc, but /usr/bin/clang first looks up the real compiler, which then
+// works out its own -cc1 job. Both steps repeat for every LLVM unit. For
+// debug builds, start the job we expect while Clang prints its actual job.
+// Keep the objects only if the two describe the same work.
 module resolve
 import "std/io"
 import "std/process"
 import "std/str"
 
-struct Backend nocopy { path: str.String; compiler: str.String; triple: str.String }
+// An Apple backend runs the compiler itself, so both paths are equal.
+struct Backend nocopy { path: str.String; compiler: str.String; triple: str.String; apple: bool }
 
 func no_backend() -> Backend {
-    return Backend { path: str.String.new(), compiler: str.String.new(), triple: str.String.new() }
+    return Backend { path: str.String.new(), compiler: str.String.new(), triple: str.String.new(), apple: false }
 }
 
 // The object records a minimum system version. Clang takes the major and
@@ -18,8 +21,14 @@ func no_backend() -> Backend {
 func host_macos(plist: view[]u8) -> str.String {
     result := str.String.new()
     pos := 0usize
-    match str.find(plist, "<key>ProductVersion</key>") { Some(i) => { pos = i + 25usize }; None => return result }
-    match str.find(plist[pos:], "<string>") { Some(i) => { pos = pos + i + 8usize }; None => return result }
+    match str.find(plist, "<key>ProductVersion</key>") {
+        Some(i) => { pos = i + 25usize }
+        None => return result
+    }
+    match str.find(plist[pos:], "<string>") {
+        Some(i) => { pos = pos + i + 8usize }
+        None => return result
+    }
     dots := 0usize
     for k in pos..len(plist) {
         c := plist[k]
@@ -34,32 +43,80 @@ func host_macos(plist: view[]u8) -> str.String {
     return result
 }
 
+func executable(path: view[]u8) -> bool {
+    match io.metadata(path) {
+        Err(e) => return false
+        Ok(info) => return regular(path) && (info.mode & 73u32) != 0u32
+    }
+}
+
+// Homebrew's driver and the llc in the same directory.
+func brew_backend(clang: view[]u8) -> Backend {
+    if !str.starts_with(clang, "/opt/homebrew/Cellar/llvm/") { return no_backend() }
+    path := str.String.from(clang[0usize:base(clang)])
+    path.push_str("llc")
+    if !executable(path.as_view()) { return no_backend() }
+    return Backend { path: path, compiler: str.String.from(clang), triple: str.String.new(), apple: false }
+}
+
+// Predict which compiler /usr/bin/clang starts: the one in the selected
+// developer directory. This only reads the selection. Clang's own job
+// names the compiler it really used, so a wrong guess is never kept.
+func apple_backend(developer: view[]u8) -> Backend {
+    if !str.starts_with(developer, "/") { return no_backend() }
+    usr := io.join(developer, "Toolchains/XcodeDefault.xctoolchain/usr")
+    path := io.join(usr.as_view(), "bin/clang")
+    if !executable(path.as_view()) {
+        // The command line tools have no toolchain directories.
+        usr = io.join(developer, "usr")
+        path = io.join(usr.as_view(), "bin/clang")
+        if !executable(path.as_view()) { return no_backend() }
+    }
+    // The lists below describe this release. Do not compile everything
+    // twice with every other one.
+    known := io.join(usr.as_view(), "lib/clang/21/lib/darwin/libclang_rt.osx.a")
+    if !regular(known.as_view()) { return no_backend() }
+    match io.canonicalize(path.as_view()) {
+        Err(e) => return no_backend()
+        Ok(name) => return Backend { path: str.String.from(name.as_view()), compiler: str.String.from(name.as_view()), triple: str.String.new(), apple: true }
+    }
+}
+
+func developer_dir() -> str.String {
+    match process.env("DEVELOPER_DIR") {
+        Some(dir) => { if dir.len() != 0usize { return str.String.from(dir.as_view()) } }
+        None => { }
+    }
+    match io.read_link("/var/db/xcode_select_link") {
+        Ok(dir) => return str.String.from(dir.as_view())
+        Err(e) => return str.String.new()
+    }
+}
+
 func find_backend(cfg: view[Driver], release: bool) -> Backend {
-    none := no_backend()
-    if release || cfg.cache.len() != 0usize || !cfg.target.equals("aarch64-apple-macosx") { return none }
+    if release || cfg.cache.len() != 0usize || !cfg.target.equals("aarch64-apple-macosx") { return no_backend() }
+    tool := no_backend()
     found := clang_path()
-    match io.canonicalize(found.as_view()) {
-        Err(e) => return none
-        Ok(clang) => {
-            if !str.starts_with(clang.as_view(), "/opt/homebrew/Cellar/llvm/") { return none }
-            path := str.String.from(clang.as_view()[0usize:base(clang.as_view())])
-            path.push_str("llc")
-            match io.metadata(path.as_view()) {
-                Err(e) => return none
-                Ok(info) => { if !regular(path.as_view()) || (info.mode & 73u32) == 0u32 { return none } }
-            }
-            match io.read_file("/System/Library/CoreServices/SystemVersion.plist") {
-                Err(e) => return none
-                Ok(plist) => {
-                    version := host_macos(plist.as_view())
-                    if version.len() < 3usize { return none }
-                    triple := str.String.from("arm64-apple-macosx")
-                    triple.push_str(version.as_view())
-                    return Backend { path: path, compiler: str.String.from(clang.as_view()), triple: triple }
-                }
-            }
+    if found.equals("/usr/bin/clang") {
+        developer := developer_dir()
+        tool = apple_backend(developer.as_view())
+    } else {
+        match io.canonicalize(found.as_view()) {
+            Err(e) => { }
+            Ok(clang) => { tool = brew_backend(clang.as_view()) }
         }
     }
+    if tool.path.len() == 0usize { return tool }
+    match io.read_file("/System/Library/CoreServices/SystemVersion.plist") {
+        Err(e) => return no_backend()
+        Ok(plist) => {
+            version := host_macos(plist.as_view())
+            if version.len() < 3usize { return no_backend() }
+            tool.triple.push_str("arm64-apple-macosx")
+            tool.triple.push_str(version.as_view())
+        }
+    }
+    return tool
 }
 
 impl Backend {
@@ -68,6 +125,54 @@ impl Backend {
     func compile(view self, input: view[]u8, output: view[]u8) -> bool {
         if self.path.len() == 0usize { return false }
         cc := process.Command.new(self.path.as_view())
+        if self.apple { self.frontend_job(cc) } else { self.llc_job(cc) }
+        cc.arg(input)
+        cc.arg("-o")
+        cc.arg(output)
+        match cc.output("") {
+            Ok(result) => {
+                if result.status.success() && result.stderr.len() == 0usize && result.stdout.len() == 0usize && regular(output) { return true }
+            }
+            Err(e) => {}
+        }
+        discard_file(output)
+        return false
+    }
+
+    // The options of Clang's job that can affect Kern's IR.
+    func frontend_job(view self, cc: edit[process.Command]) {
+        cc.arg("-cc1")
+        cc.arg("-triple")
+        cc.arg(self.triple.as_view())
+        cc.arg("-O0")
+        cc.arg("-emit-obj")
+        cc.arg("-disable-free")
+        cc.arg("-disable-llvm-verifier")
+        cc.arg("-mrelocation-model")
+        cc.arg("pic")
+        cc.arg("-pic-level")
+        cc.arg("2")
+        cc.arg("-mframe-pointer=non-leaf")
+        cc.arg("-fstack-check")
+        cc.arg("-mdarwin-stkchk-strong-link")
+        cc.arg("-target-cpu")
+        cc.arg("apple-m1")
+        i := 0usize
+        while true {
+            name := self.feature(i)
+            if name.len() == 0usize { break }
+            cc.arg("-target-feature")
+            cc.arg(name.as_view())
+            i = i + 1usize
+        }
+        cc.arg("-target-abi")
+        cc.arg("darwinpcs")
+        cc.arg("-Wno-override-module")
+        cc.arg("-x")
+        cc.arg("ir")
+    }
+
+    func llc_job(view self, cc: edit[process.Command]) {
         triple := str.String.from("-mtriple=")
         triple.push_str(self.triple.as_view())
         cc.arg("-O0")
@@ -77,13 +182,13 @@ impl Backend {
         cc.arg(triple.as_view())
         // Kern validates its own IR. Clang skips this pass as well.
         cc.arg("-disable-verify")
-        cc.arg(input)
-        cc.arg("-o")
-        cc.arg(output)
-        match cc.output("") {
-            Ok(result) => return result.status.success() && result.stderr.len() == 0usize
-            Err(e) => return false
-        }
+    }
+
+    // Apple's compiler counts the M1 as a later architecture version. The
+    // other features are the same. An empty name marks the end.
+    func feature(view self, i: usize) -> str.String {
+        if self.apple && i == 0usize { return str.String.from("+v8.5a") }
+        return feature_name(i)
     }
 
     // Every option must either match what compile passes or be known to have
@@ -94,26 +199,50 @@ impl Backend {
         if !job.get(0usize).equals(self.compiler.as_view()) || !job.get(1usize).equals("-cc1") { return false }
         features := 0usize
         seen := 0usize
+        frame := false
+        stack_check := false
+        strong_link := false
         last := job.len() - 1usize
         i := 2usize
         while i < last {
             name := str.String.from(job.get(i).as_view())
             i = i + 1usize
+            if self.apple {
+                if name.equals("-mframe-pointer=non-leaf-no-reserve") { return false }
+                if name.equals("-mframe-pointer=non-leaf") {
+                    if frame { return false }
+                    frame = true
+                    continue
+                }
+                if name.equals("-fstack-check") {
+                    if stack_check { return false }
+                    stack_check = true
+                    continue
+                }
+                if name.equals("-mdarwin-stkchk-strong-link") {
+                    if strong_link { return false }
+                    strong_link = true
+                    continue
+                }
+            }
             if option_in(BACKEND_FLAGS, name.as_view()) {
                 flag := 0usize
                 if name.equals("-O0") { flag = 1usize }
                 if name.equals("-emit-obj") { flag = 2usize }
                 if name.equals("-disable-llvm-verifier") { flag = 4usize }
+                if name.equals("-Wno-override-module") { flag = 512usize }
                 if (seen & flag) != 0usize { return false }
                 seen = seen | flag
                 continue
             }
             if option_prefix(BACKEND_PREFIXES, name.as_view()) { continue }
+            if self.apple && (option_in(APPLE_FLAGS, name.as_view()) || option_prefix(APPLE_PREFIXES, name.as_view())) { continue }
             if i >= last { return false }
             value := str.String.from(job.get(i).as_view())
             i = i + 1usize
             if name.equals("-target-feature") {
-                if !feature_at(features, value.as_view()) { return false }
+                want := self.feature(features)
+                if want.len() == 0usize || !want.equals(value.as_view()) { return false }
                 features = features + 1usize
                 continue
             }
@@ -130,23 +259,35 @@ impl Backend {
             seen = seen | flag
         }
         // A duplicate option must never stand in for a missing requirement.
-        return i == last && seen == 511usize && feature_at(features, "") && job.get(last).equals(input)
+        if self.apple && !(frame && stack_check && strong_link) { return false }
+        rest := self.feature(features)
+        return i == last && seen == 1023usize && rest.len() == 0usize && job.get(last).equals(input)
     }
 }
 
 // Lists use a space on both sides of every name.
 const BACKEND_FLAGS: view[]u8 = " -O0 -emit-obj -disable-llvm-verifier -disable-free -clear-ast-before-backend -discard-value-names -Wdeprecated-objc-isa-usage -fno-rounding-math -fobjc-msgsend-selector-stubs -fobjc-msgsend-class-selector-stubs -fcompatibility-qualified-id-block-type-checking -fvisibility-inlines-hidden-static-local-var -fdefine-target-os-macros -fno-modulemap-allow-subdirectory-search -enable-tlsdesc -Wno-override-module -fblocks -fencode-extended-block-signature -fregister-global-dtors-with-atexit -fskip-odr-check-in-gmf -fdwarf2-cfi-asm -mframe-pointer=non-leaf-no-reserve -ffp-contract=on -funwind-tables=1 -debugger-tuning=lldb -gsimple-template-names=simple -debug-forward-template-params -fmax-type-align=16 -Wundef-prefix=TARGET_OS_ -Werror=undef-prefix -Werror=deprecated-objc-isa-usage "
 const BACKEND_PREFIXES: view[]u8 = " -target-sdk-version= -fdepfile-entry= -fdebug-compilation-dir= -fcoverage-compilation-dir= -fgnuc-version= "
+// Apple's driver adds options for compiling C, C++ and Objective-C. None
+// reach the code generator when the input is already LLVM IR.
+const APPLE_FLAGS: view[]u8 = " -Werror=implicit-function-declaration -Wno-elaborated-enum-base -Wno-error=allocator-wrappers -fno-strict-return -fno-sized-deallocation -fno-assume-unique-vtables -fcommon -fno-odr-hash-protocols "
+const APPLE_PREFIXES: view[]u8 = " -clang-vendor-feature= "
 const BACKEND_VALUES: view[]u8 = " -dumpdir -main-file-name -tune-cpu -target-linker-version -resource-dir -ferror-limit -o "
 // These are the features that -mcpu=apple-m1 selects.
 const BACKEND_FEATURES: view[]u8 = "+v8.4a +aes +altnzcv +ccdp +ccpp +complxnum +crc +dotprod +flagm +fp-armv8 +fp16fml +fptoint +fullfp16 +jsconv +lse +neon +pauth +perfmon +predres +ras +rcpc +rdm +sb +sha2 +sha3 +specrestrict +ssbs"
 
 func option_in(list: view[]u8, name: view[]u8) -> bool {
-    match str.find_byte(name, 32u8) { Some(i) => return false; None => {} }
+    match str.find_byte(name, 32u8) {
+        Some(i) => return false
+        None => { }
+    }
     word := str.String.from(" ")
     word.push_str(name)
     word.push(32u8)
-    match str.find(list, word.as_view()) { Some(i) => return true; None => return false }
+    match str.find(list, word.as_view()) {
+        Some(i) => return true
+        None => return false
+    }
 }
 
 func option_prefix(list: view[]u8, name: view[]u8) -> bool {
@@ -156,17 +297,17 @@ func option_prefix(list: view[]u8, name: view[]u8) -> bool {
     }
 }
 
-// The name must be the i-th feature. An empty name asks for the end.
-func feature_at(i: usize, name: view[]u8) -> bool {
+// The i-th feature, or an empty name after the last one.
+func feature_name(i: usize) -> str.String {
     n := 0usize
     start := 0usize
     for end in 0usize..(len(BACKEND_FEATURES) + 1usize) {
         if end < len(BACKEND_FEATURES) && BACKEND_FEATURES[end] != 32u8 { continue }
-        if n == i { return str.equal(BACKEND_FEATURES[start:end], name) }
+        if n == i { return str.String.from(BACKEND_FEATURES[start:end]) }
         n = n + 1usize
         start = end + 1usize
     }
-    return n == i && len(name) == 0usize
+    return str.String.new()
 }
 
 // Split one quoted diagnostic line. Any other format gives no words.
@@ -217,6 +358,9 @@ func native_plan(text: view[]u8, output: view[]u8) -> NativePlan {
     }
     if jobs != 1usize || object.len() == 0usize { return empty_native_plan() }
     args := link_job(rest.as_view(), object.as_view(), output)
+    // An unrecognized link report can contain driver warnings that
+    // compiling the IR directly would suppress. Replay the full job.
+    if args.len() == 0usize { return empty_native_plan() }
     return NativePlan { link: probed_plan(rest.as_view(), args), code: code, object: object }
 }
 
@@ -229,7 +373,7 @@ func probe_native(cc: own process.Command, output: own str.String) -> NativePlan
             resolve_ld(plan.link.args, ld.as_view())
             return plan
         }
-        Err(e) => {}
+        Err(e) => { }
     }
     text := probe_clang(cc)
     return native_plan(text.as_view(), output.as_view())

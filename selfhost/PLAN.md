@@ -454,6 +454,15 @@ or that cannot affect Kern's IR. After any other option, a failure or a
 warning, Clang compiles the units instead. `TestSelfhostDebugBackend` requires
 the same executable bytes from both paths.
 
+Apple's tools have no `llc`. When `clang` is `/usr/bin/clang`, Kern reads
+the selected developer directory (`DEVELOPER_DIR`, then `xcode-select`) and
+starts that compiler's `-cc1` job itself. This skips the launcher's tool
+lookup and the driver in every unit. The same comparison guards it,
+including the compiler's path. Kern tries this only with Clang 21, whose
+options it knows. For a new release, check its `clang -###` job and update
+the lists and `apple_backend`. `TestSelfhostAppleDebugBackend` compares
+executables without the linker's UUID and the signature that covers it.
+
 Set `KERN_CODEGEN_JOBS` to a positive integer to lower the LLVM worker
 limit. Invalid values and zero keep the default. For a single LLVM
 module use `KERN_CODEGEN_JOBS=1` without `--cache`. Saving LLVM with

@@ -1008,3 +1008,23 @@ inlining both fast paths in LLVM (pool 15.56 → 15.86 ms, map 47.11 →
 51.93 ms). Unlock-only helped the map but hurt the pool. Hosted tests
 passed locally and on Linux, including 12 Linux handoff repetitions
 and eight checked mutex fixture executions.
+
+### Apple Clang 21 debug jobs · 2026-12-31
+
+Start the selected compiler's frontend while the driver describes its
+job. Require matching compiler, target, features, frame and stack options
+and warning settings. Reject unrecognized link reports. Remove speculative
+objects before fallback. The prototype missed driver warnings from an
+unused include path. Reproduced and added a direct versus wrapped Clang
+warning comparison, warming both runtime caches to avoid counting a
+separate C compilation. The stricter local build passed backend, cache,
+dev object and 177 compiler tests. Local M4 Pro krg debug build median
+130.13 → 118.41 ms, 16 wins in 20 alternating pairs, output verified.
+
+M1 Pro prior to the warning fallback change, Apple Clang 21.0.0 and Xcode
+27.3 SDK, 16 alternating pairs per project after two warmups, warm runtime
+cache, no project cache or workers. krg 117.95 → 106.87, kload 98.07 →
+93.52, kawk 130.99 → 118.83 ms. All 108 outputs agreed, 47 of 48 pairs
+improved. Process traces confirmed direct frontend jobs. The 100 ms
+debug goal remains open. Linux before that adjustment reproduced all
+three IR stages and stages 2/3 binaries, passing 177 compiler tests.
