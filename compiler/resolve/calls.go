@@ -498,6 +498,23 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 	return retType(info.Ret)
 }
 
+// A view parameter needs only shared access when slicing a mutable
+// place. Record that on the slice itself so both checking and lowering
+// open a view from the start. Never weaken a call producing the base,
+// or an edit used to evaluate a bound.
+func (c *fnCtx) viewSliceArgument(e ast.Expr) {
+	switch x := e.(type) {
+	case *ast.Paren:
+		c.viewSliceArgument(x.X)
+		c.record(e, c.r.prog.Info.Types[x.X])
+	case *ast.SliceExpr:
+		if a, ok := c.r.prog.Info.Types[x].(*Access); ok {
+			c.record(x, &Access{Seq: true, Elem: a.Elem})
+		}
+		c.viewSliceArgument(x.X)
+	}
+}
+
 // checkArgs checks arguments against parameter conventions and types,
 // unifying generic parameters when params/m are given.
 func (c *fnCtx) checkArgs(sc *scope, x *ast.CallExpr, info *CallInfo, fps []FuncParam, args []*ast.Arg, params map[string]bool, m map[string]Type) {
@@ -552,6 +569,9 @@ func (c *fnCtx) checkArgs(sc *scope, x *ast.CallExpr, info *CallInfo, fps []Func
 			}
 			at := c.expr(sc, a.X, pt)
 			if acc, ok := at.(*Access); ok {
+				if p.Conv == ast.ConvView && acc.Seq && acc.Edit {
+					c.viewSliceArgument(a.X)
+				}
 				if p.Conv == ast.ConvEdit && !acc.Edit {
 					c.errorf("ACC_PERMISSION_ESCALATION", a.Pos, "edit parameter given a view")
 				}

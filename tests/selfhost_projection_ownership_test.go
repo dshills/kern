@@ -206,6 +206,7 @@ func bump(v: edit[Vec[u64]]) -> usize { v.push(2u64); return 0usize }
 func read(v: view[Vec[u64]]) -> usize { return 0usize }
 func set(a: edit[u64], b: edit[u64]) { a = 3u64; b = 4u64 }
 func ranges(a: edit[]u64, b: edit[]u64) { a[0usize] = b[0usize] }
+func overlap(a: view[]u64, b: view[]u64) -> u64 { return a[0usize] + b[0usize] }
 func main() {
     p := Pair { left: Vec[u64].new(), right: Vec[u64].new() }
     p.left.push(5u64)
@@ -218,6 +219,8 @@ func main() {
     a := [0u64, 0u64]
     set(a[((0usize))], a[(1usize)])
     print_u64(a[0usize])
+    print_u64(overlap(a, a[0usize:1usize]))
+    print_u64(overlap(a[0usize:2usize], (a[0usize:1usize])))
     ranges(a[(0usize):(1usize)], a[(1usize):(2usize)])
     print_u64(a[0usize])
     points := [Point { x: 0u64, y: 0u64 }]
@@ -233,7 +236,7 @@ func main() {
     print_u64(boxes.get(0usize).get())
 }
 `
-	checkOutputTrace(t, src, []byte("55033434667"))
+	checkOutputTrace(t, src, []byte("5503366434667"))
 }
 
 func TestSelfhostDevProjectionOwnership(t *testing.T) {

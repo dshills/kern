@@ -290,7 +290,9 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 			if projection {
 				r.isAccess = true
 				r.acc = &access{pl: *p, kind: accView, start: f.tick(), end: forever, pos: e.Span(), release: release}
-				if p.perm == ast.ConvEdit {
+				// The resolver may narrow a mutable slice to the view
+				// requested by its parameter. Respect both permissions.
+				if a, ok := t.(*resolve.Access); p.perm == ast.ConvEdit && (!ok || a.Edit) {
 					r.acc.kind = accEdit
 				}
 				f.accs = append(f.accs, r.acc)
