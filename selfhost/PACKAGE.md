@@ -2,8 +2,9 @@
 
 This development build contains a hosted Kern compiler, its source,
 standard library, C runtime and native test runner. Use it on the same
-operating system and architecture as the package. You need Clang, a
-linker and system headers. Go is unnecessary.
+operating system and architecture as the package. Native builds require
+Clang, a linker and system headers. Checking a project and running the
+starter with the interpreter work without those tools. Go is unnecessary.
 
 Verify the archive against a digest from a trusted source before extracting
 it into an empty directory. A checksum bundled with an untrusted download
@@ -108,10 +109,9 @@ kern gate --human examples/testing/app.kern
 ```
 
 `kern --version`, `kern version` and `kern doctor` report the kit label,
-which defaults to `devel`. Rebuilding and repacking keep that label even
-if you edit the sources. Use the trusted archive digest to identify an
-exact build. The JSON `commit` and `go` fields remain empty because the
-kit embeds neither a revision nor a Go runtime.
+which defaults to `devel`. A kit built directly from a working directory
+has an empty `commit` field unless its sources already carry a snapshot
+revision. Use the trusted archive digest to identify an exact build.
 
 Preview a file with `kern format --human app.kern`. Use
 `kern format --human -w app.kern` to rewrite it quietly. The formatter
@@ -142,8 +142,13 @@ kern guide --search bounds
 The starter has one test and prints `42`. The test supplies its own input,
 so editing the readings in `main` changes the output independently.
 Use `kern guide costs` to inspect the zero-allocation budget on `total`.
-The kit uses Clang for native execution. To run without a linker,
-use `kern run --engine=interp` or `kern test --engine=interp`.
+Without Clang, use `kern doctor` for tool discovery, then run the starter
+from the `hello` directory with the interpreter.
+
+```sh
+kern dev --once --engine=interp
+kern run --engine=interp
+```
 
 ## Check unsaved edits
 

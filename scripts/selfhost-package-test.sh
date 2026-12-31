@@ -77,6 +77,7 @@ bin/kern dev --help | cmp - "$tmp/help"
 (
     export PATH="$PWD/bin:$PATH"
     cd "$tmp"
+    kern guide start | cmp - "$root/cmd/kern/guide/start.md"
     kern guide --search BoUnDs > "$tmp/topics"
     grep -Fq 'costs' "$tmp/topics"
     kern doctor --json --target=native > "$tmp/tools"

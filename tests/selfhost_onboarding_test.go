@@ -46,7 +46,7 @@ func TestSelfhostOnboarding(t *testing.T) {
 	index := run(0, "guide")
 	for _, name := range []string{"agents", "costs", "ownership", "performance", "start", "testing"} {
 		body := read(filepath.Join(assets, name+".md"))
-		if !strings.Contains(index, "  "+name+" ") || !strings.HasPrefix(run(0, "guide", name), string(body)) {
+		if !strings.Contains(index, "  "+name+" ") || run(0, "guide", name) != string(body) {
 			t.Errorf("missing or stale topic %q", name)
 		}
 	}
@@ -68,6 +68,19 @@ func TestSelfhostOnboarding(t *testing.T) {
 	if got := string(sourceCommand(t, project, nil, 0, "run")); got != "42\n" {
 		t.Fatalf("starter output: %q", got)
 	}
+	t.Run("without Clang", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		advice := string(sourceCommand(t, project, nil, 0, "doctor"))
+		if !strings.Contains(advice, "install Clang") || !strings.Contains(advice, "kern dev --once --engine=interp") || !strings.Contains(advice, "kern run --engine=interp") {
+			t.Fatalf("unexpected doctor advice %s", advice)
+		}
+		if got := sourceCommand(t, project, nil, 0, "dev", "--once", "--engine=interp"); !bytes.Contains(got, []byte("1 passed")) {
+			t.Fatalf("interpreted starter test: %s", got)
+		}
+		if got := string(sourceCommand(t, project, nil, 0, "run", "--engine=interp")); got != "42\n" {
+			t.Fatalf("interpreted starter output: %q", got)
+		}
+	})
 	app := filepath.Join(project, "app.kern")
 	write(app, "keep", 0600)
 	run(2, "new", name)
@@ -81,9 +94,6 @@ func TestSelfhostOnboarding(t *testing.T) {
 
 	tools := t.TempDir()
 	t.Setenv("PATH", tools)
-	if got := run(0, "doctor"); !strings.Contains(got, "install Clang") || strings.Contains(got, "Interpreter ready") {
-		t.Fatalf("unexpected doctor advice %s", got)
-	}
 	check := func(status int, target string, native, wasm32 bool) {
 		t.Helper()
 		var report struct {

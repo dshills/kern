@@ -126,9 +126,6 @@ func guide_command(root: view[]u8, args: view[Vec[Vec[u8]]], cfg: view[Driver]) 
             Ok(body) => {
                 if args.len() == 3usize {
                     io.write_stdout(body.as_view())?
-                    if name.equals("start") {
-                        io.write_stdout("\nThis native kit requires Clang for run, test and build. It has no interpreter.\n")?
-                    }
                     return Ok(0i32)
                 }
                 guide_title(name.as_view(), body.as_view(), term.as_view(), rows)

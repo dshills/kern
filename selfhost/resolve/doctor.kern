@@ -116,7 +116,9 @@ func doctor_command(args: view[Vec[Vec[u8]]], cfg: view[Driver]) -> Result[i32, 
             o.push(10u8)
         }
     }
-    if machine { o.push_str("}}\n") }
+    if machine { o.push_str("}}\n") } else if clang.len() == 0usize {
+        o.push_str("Without Clang, try kern dev --once --engine=interp and kern run --engine=interp.\n")
+    }
     io.write_stdout(o.as_view())?
     return Ok(status)
 }
