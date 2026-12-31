@@ -253,7 +253,13 @@ func main() {
     two := [0usize, 1usize]
     narrow := [0usize, 2usize]
     empty := [0usize]
+    nonzero := [1usize, 1usize]
+    past_end := [0usize, 3usize, 2usize]
+    leftover := [0usize, 1usize, 1usize]
     refuse("no offsets", work(6usize, 6usize, 6usize, 6usize), none.as_view(), none.as_view(), first)
+    refuse("nonzero start", work(2usize, 2usize, 2usize, 2usize), nonzero, two[0usize:1usize], first)
+    refuse("past end", work(2usize, 2usize, 2usize, 2usize), past_end, two, first)
+    refuse("leftover edge", work(2usize, 2usize, 2usize, 2usize), leftover, two, first)
     refuse("offset before root", work(0usize, 0usize, 0usize, 0usize), falling, two, wild)
     refuse("prereq before root", work(0usize, 0usize, 0usize, 0usize), narrow, two, wild)
     refuse("root before space", work(0usize, 0usize, 0usize, 0usize), offsets, prereqs, outside)

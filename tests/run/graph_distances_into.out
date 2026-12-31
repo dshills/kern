@@ -11,6 +11,9 @@ queue: short, needs 6
 no space: short, needs 6
 no sources, no space: short, needs 6
 no offsets: bad offset at 0
+nonzero start: bad offset at 0
+past end: bad offset at 1
+leftover edge: bad offset at 2
 offset before source: bad offset at 2
 target before source: bad target at 1
 source before space: bad source at 1
