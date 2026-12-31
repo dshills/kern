@@ -1,0 +1,23 @@
+granted in order: 70
+acquire: full
+found when full: 0
+release 68: ok
+release 3: ok
+acquire: 3
+acquire: 68
+acquire: full
+release 64: ok
+release 63: ok
+release 69: ok
+acquire: 69
+acquire: 63
+release 63: ok
+acquire: 64
+acquire: 63
+acquire: full
+release 5: ok
+release 5: refused
+release 70: refused
+acquire: 5
+busy: 70
+{"halt":{"code":0}}

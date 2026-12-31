@@ -1,0 +1,131 @@
+//! phase: 6
+//! expect: output bitset_slots
+//! env: freestanding
+// A device with 70 request slots on bare metal, one bit each. The search
+// for a free slot starts after the last one granted and wraps once, so a
+// released slot rests as long as it can. 70 bits leave 58 of padding in the
+// second word, which read as clear and must never be granted. Only main
+// allocates.
+module fs
+import "std/bitset"
+
+const SLOTS: usize = 70usize
+
+struct Slots nocopy {
+    busy: bitset.BitSet
+    cursor: usize // the slot after the last grant; may equal busy.len()
+}
+
+impl Slots {
+    // next_free returns the first free slot at or after the cursor, or else
+    // the first free slot of all. None means every slot is busy.
+    budget { allocations 0 }
+    func next_free(view self) -> Option[usize] {
+        match self.busy.next_clear(self.cursor) {
+            Some(slot) => return Some(slot)
+            None => return self.busy.next_clear(0usize)
+        }
+    }
+
+    budget { allocations 0 }
+    func acquire(edit self) -> Option[usize] {
+        match self.next_free() {
+            Some(slot) => {
+                self.busy.set(slot)
+                self.cursor = slot + 1usize
+                return Some(slot)
+            }
+            None => return None
+        }
+    }
+
+    // release frees a slot, or returns false if it is not a busy one.
+    budget { allocations 0 }
+    func release(edit self, slot: usize) -> bool {
+        if slot >= self.busy.len() || !self.busy.get(slot) { return false }
+        self.busy.clear(slot)
+        return true
+    }
+}
+
+budget { allocations 0 }
+func acquire(s: edit[Slots]) {
+    print_str("acquire: ")
+    match s.acquire() {
+        Some(slot) => print_u64(u64(slot))
+        None => print_str("full")
+    }
+    println()
+}
+
+budget { allocations 0 }
+func release(s: edit[Slots], slot: usize) {
+    print_str("release ")
+    print_u64(u64(slot))
+    if s.release(slot) { print_str(": ok") } else { print_str(": refused") }
+    println()
+}
+
+budget { allocations 0 }
+func run(s: edit[Slots]) {
+    // A new pool grants every slot once, in order.
+    var in_order: usize = 0usize
+    for want in 0usize..SLOTS {
+        match s.acquire() {
+            Some(slot) => { if slot == want { in_order = in_order + 1usize } }
+            None => { }
+        }
+    }
+    print_str("granted in order: ")
+    print_u64(u64(in_order))
+    println()
+
+    // Full: no start finds a slot, in the padding or past the last word.
+    acquire(s)
+    var found: usize = 0usize
+    for start in 0usize..130usize {
+        match s.busy.next_clear(start) {
+            Some(slot) => { found = found + 1usize }
+            None => { }
+        }
+    }
+    print_str("found when full: ")
+    print_u64(u64(found))
+    println()
+
+    // The cursor is at the end, so the search wraps to 3; from there it
+    // crosses into the second word for 68.
+    release(s, 68usize)
+    release(s, 3usize)
+    acquire(s)
+    acquire(s)
+    acquire(s)
+
+    // The cursor is at 69: the last slot comes before the lower ones, and
+    // 63 and 64 lie on either side of the word boundary.
+    release(s, 64usize)
+    release(s, 63usize)
+    release(s, 69usize)
+    acquire(s)
+    acquire(s)
+    // 63 is free again, but the cursor has passed it.
+    release(s, 63usize)
+    acquire(s)
+    acquire(s)
+    acquire(s)
+
+    // Neither a free slot nor a padding bit can be released.
+    release(s, 5usize)
+    release(s, 5usize)
+    release(s, SLOTS)
+    acquire(s)
+    print_str("busy: ")
+    print_u64(u64(s.busy.count()))
+    println()
+}
+
+func main() -> i32 {
+    s := Slots { busy: bitset.BitSet.new(SLOTS), cursor: 0usize }
+    run(s)
+    return 0i32
+}
