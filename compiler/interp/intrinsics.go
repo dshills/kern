@@ -701,7 +701,13 @@ func init() {
 			if it.sh.handler != nil {
 				prev = *it.sh.handler
 			}
-			it.sh.handler = &f
+			// The initial exchange returns the zero function value. Installing
+			// it again restores the default record writer.
+			if f.Name == "" {
+				it.sh.handler = nil
+			} else {
+				it.sh.handler = &f
+			}
 			it.sh.mu.Unlock()
 			return []Value{prev}
 		},

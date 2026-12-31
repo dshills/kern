@@ -64,6 +64,21 @@ func main() -> i32 {
 	}
 }
 
+func TestRestoreDefaultTrapHandler(t *testing.T) {
+	code, out, errb := runInterpSrc(t, `module t
+func report(info: view[TrapInfo]) { print_str("unexpected") }
+func main() {
+    initial := trap.set_handler(report)
+    replaced := trap.set_handler(initial)
+    trap()
+}
+`)
+	if code != 134 || out != "" || strings.Count(errb, "\n") != 1 ||
+		!strings.Contains(errb, `"trap":{"kind":"explicit","file":"wave4.kern"`) {
+		t.Fatalf("restored handler: code=%d out=%q err=%q", code, out, errb)
+	}
+}
+
 // Custom trap handler in interpreter must receive a non-null NUL-terminated
 // TrapInfo.file matching the source file name.
 func TestTrapHandlerFileNonNull(t *testing.T) {
