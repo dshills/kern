@@ -786,7 +786,10 @@ environment, override it on the command line too.
 `kern check` and `kern dev --check-only` check eligibility without external
 tools. The entry module must define at least one export and omit `main`.
 Code reachable from exports cannot depend on system allocation, I/O,
-threads, foreign imports, inline assembly or explicit SIMD. The
+threads, foreign imports, inline assembly or explicit SIMD. The check
+includes cleanup code. Even an empty `Vec` or `Deque` can require the
+system deallocator. See [standard library availability](stdlib.md#modules)
+for options that use caller-owned storage. The
 [full rules](../specs/wasm64/SPEC.md) cover indirect calls and cleanups.
 
 `kern emit-asm` requires Clang. `kern build` also requires `wasm-ld` and

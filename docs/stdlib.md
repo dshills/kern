@@ -6,7 +6,9 @@ Higher-level containers such as `HashSet` reuse that storage through safe APIs.
 Many container and String operations have [fallible alternatives](reports/fallible-alloc.md)
 that return `Err(OutOfMemory)`. Check each API before relying on recovery.
 For example, `fs.walk`, `Walker.next`, `cli.flag`, and `cli.value` can trap
-on allocation failure.
+on allocation failure. In a Wasm library, reachable calls that need the
+system allocator fail at compile time with `WASM_UNAVAILABLE`, even when
+the API has a `try_` prefix.
 
 For the exact list of library functions that reach hosted-only runtime entries,
 see [`docs/reports/freestanding-availability.md`](reports/freestanding-availability.md).
@@ -67,6 +69,8 @@ Each search uses logarithmically many comparisons and allocates nothing.
   `Some`, or `None` for an empty deque. Neither removes the element.
   Pop explicitly if destruction order matters. Remaining values are dropped
   in storage order, which can differ from queue order after wrapping.
+  Even an empty deque needs the system allocator for cleanup. For a byte
+  queue in Wasm, use `ring.Ring`.
 - `ring.Ring.new(storage)` in `std/ring` queues bytes in a fixed buffer.
   Pass the same storage to each read or write. For a partial writer, use
   `peek` to copy the next bytes, then `discard` only the number accepted.
@@ -74,7 +78,8 @@ Each search uses logarithmically many comparisons and allocates nothing.
   For direct transfers, slice the same storage with `front()` for output
   or `back()` for input. Check each count against the span length, then
   call `discard(k)` after writing or `commit(n)` after reading. Get fresh
-  spans after each change. See the [relay example](../tests/run/ring_relay.kern).
+  spans after each change. The ring works in Wasm. The
+  [hosted relay example](../tests/run/ring_relay.kern) shows how to handle partial writes.
 
 ## Lexical paths (`std/path`)
 
@@ -179,6 +184,13 @@ Read `sorted[0:count]` on `Ok(count)` or `path[loop.from:loop.to]` on
 `Cyclic(loop)`. The function checks the graph and roots before reporting
 `Short(nodes)`. Invalid input and short buffers leave storage unchanged.
 You can reuse all four buffers without clearing them.
+
+Wasm libraries cannot use `Sorter`, `Distances`, `transpose` or `DisjointSets`
+because they need the system allocator. For shortest paths in Wasm, use
+`graph.check(offsets, targets)` to validate the graph and get the node
+count `n`. Check that `source < n`, fill `n` distance entries with
+`graph.unreached`, and provide `n` queue slots. Then call
+`graph.spread(offsets, targets, source, dist, queue)`.
 
 For shortest paths in an unweighted graph, create `d := graph.Distances.new()`
 and call `d.measure(offsets, targets, source)`. The search follows outgoing
@@ -389,6 +401,19 @@ returns a byte offset and leaves the cursor in place. To skip a malformed
 byte after `next`, set `cur.at = e.at + 1usize`. After `prev`, use
 `cur.at = e.at`. Retrying without moving repeats the error. `utf8.count` counts
 Unicode scalars, which can differ from visible characters.
+
+## Moving windows (`std/window`)
+
+Use `window.Mean.new(storage)` for the moving average of `i32` samples
+or `window.Rms.new(storage)` for the root mean square of `i16` samples.
+Both work in Wasm and use the buffer length as the window size. Pass the
+same buffer to each `push(storage, sample)` and leave it untouched between
+calls. A different length returns `WrongSize`. A different buffer of the
+same length cannot be detected.
+
+Before the first sample or after `clear()`, `mean()` and `rms()` return
+`None`. A partial window uses only the samples received. Once full, each
+push replaces the oldest sample. A zero-length window drops every sample.
 
 ## Streaming statistics
 
@@ -656,6 +681,10 @@ Implicitly imported in every program.
 - **Testing & diagnostics**: `expect`, `expect_msg`, `trap_kind`.
 
 ## Modules
+
+In this table, freestanding means a bare-metal image with a heap.
+WebAssembly libraries have no system allocator. Use caller-owned buffers
+or a container such as `VecIn` with a caller-supplied allocator.
 
 For WebAssembly libraries, the compiler checks the operations reachable
 from exports. An unused hosted helper may remain in a module. A reachable
