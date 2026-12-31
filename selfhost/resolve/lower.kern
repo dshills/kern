@@ -49,8 +49,9 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         return
     }
     program.Narrow = c.narrow
-    production := emit == CHECK_ONLY && costs == ProgramCosts
-    wasm := wasm_target(g.codegen_target.as_view()) && (production || emit == EMIT_LLVM || emit == EMIT_ASM)
+    checking := emit == CHECK_ONLY || emit == CHECK_SOURCE
+    production := checking && costs == ProgramCosts
+    wasm := wasm_target(g.codegen_target.as_view()) && ((production && emit == CHECK_ONLY) || emit == EMIT_LLVM || emit == EMIT_ASM)
     ctx := lowering(g, c)
     // Textual IR exposes the original C names, even without a library entry.
     if emit == EMIT_IR || emit == EMIT_IR_JSON { ctx.wasm = false }
@@ -99,7 +100,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         if errors.len() != 0usize { return }
     }
     scope := ctx.targets.as_view()[entry]
-    inspect := emit == CHECK_ONLY || emit == CHECK_POLICY || inspection(emit)
+    inspect := checking || emit == CHECK_POLICY || inspection(emit)
     missing := wasm || (!inspect && emit != EMIT_TESTS && scope == 0usize)
     if !inspect && emit != EMIT_TESTS && !missing {
         main := ctx.templates.as_view()[scope]
@@ -225,7 +226,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         if errors.len() != 0usize { return }
     }
     if wasm_errors.len() != 0usize { errors.append_all(wasm_errors); return }
-    if emit == CHECK_ONLY { return }
+    if checking { return }
     if emit == SHOW_EFFECTS { effect_rows(g, ctx, program, text); return }
     if missing && !library {
         errors.add("", 0usize, 0usize, "IR_ENTRY", "program has no main function")

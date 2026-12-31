@@ -44,13 +44,20 @@ the session.
 | `kern dev --cases=250 --seed=42` | Run up to 250 trials per selected property with a fixed seed. |
 | `kern dev --fuzz` | Use interpreter coverage to guide property inputs. Combine with `--cases=N`, `--seed=N` and `--capture`. |
 | `kern dev --capture` | Save new failing property inputs in the project's `kern.regressions/` directory. |
-| `kern dev --check-only` | Diagnose edits without executing tests. Works with freestanding projects too. |
+| `kern dev --check-only` | Diagnose edits without executing tests. Both drivers support Wasm libraries. The Go driver also supports freestanding projects. |
 | `kern dev --build -o ./app` | Build the hosted application, excluding automatically discovered tests. Requires Clang. |
 
 Use `--once` to run one cycle and exit. Add `--json` for one compact response
 per cycle. Pass source files after the options or use the project's
 `kern.mod` entry. A successful check with zero selected tests is possible.
 Read the test counts when a specific test must run.
+
+For a WebAssembly library, set `"target":"wasm32"` or `"target":"wasm64"`
+in `kern.mod`. Run `kern dev --check-only` or send `check` to
+`kern dev --stdio`. After an edit, the Kern-built driver checks the full
+graph reachable from exports, including unchanged callers. Repeating a
+successful check with unchanged inputs can reuse it. Run the resulting
+library in a WebAssembly host.
 
 ### Choosing which tests run
 

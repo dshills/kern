@@ -45,7 +45,7 @@ func reject_edit(cfg: view[Driver], req: view[MachineRequest], path: view[]u8, f
 func recheck_edits(cfg: view[Driver], root: view[]u8, original: view[Graph], req: view[MachineRequest], pieces: view[]Piece, rules: view[NameTable], entries: view[Vec[str.String]]) -> Result[i32, io.IoErr] {
     errors := new_diagnostics()
     updated := new_graph()
-    updated.enforce_budgets = true
+    updated.codegen_target = str.String.from(cfg.target.as_view())
     core := library(cfg.std.as_view(), "core")
     if !updated.add(core.as_view(), "core", true, errors) {
         return edit_error(cfg, "API_FILE_NOT_FOUND", "missing prelude")
@@ -85,7 +85,7 @@ func recheck_edits(cfg: view[Driver], root: view[]u8, original: view[Graph], req
         if errors.len() == 0usize {
             tests := Vec[TestSpec].new()
             report := str.String.new()
-            check_types(updated, idx, false, CHECK_ONLY, report, tests, cfg.filter, errors)
+            check_types(updated, idx, false, CHECK_SOURCE, report, tests, cfg.filter, errors)
         }
     }
     return edit_response(cfg, result.as_view(), errors, None)
@@ -97,7 +97,7 @@ func edit_project(cfg: edit[Driver], req: view[MachineRequest], cwd: view[]u8, f
     root := root_dir(cwd, first.as_view())
     m := io.join(root.as_view(), "kern.mod")
     entries := Vec[str.String].new()
-    defaults := new_defaults(false)
+    defaults := new_defaults(true)
     if regular(m.as_view()) {
         data := io.read_file(m.as_view())?
         valid := parse_manifest(data.as_view(), root.as_view(), entries, defaults, true, true)
@@ -108,8 +108,12 @@ func edit_project(cfg: edit[Driver], req: view[MachineRequest], cwd: view[]u8, f
         return edit_error(cfg, "API_NO_FILES", "no project or request files")
     }
     if cfg.files.len() != 0usize { entries = replace(cfg.files, Vec[str.String].new()) }
+    if !cfg.select_target(defaults) {
+        return edit_error(cfg, "CLI_INVALID_FLAGS", "Wasm requires wasm32-unknown-unknown or wasm64-unknown-unknown and a compatible environment")
+    }
     if formatting { return format_entries(cfg, entries) }
     original := new_graph()
+    original.codegen_target = str.String.from(cfg.target.as_view())
     original.snapshot = true
     errors := new_diagnostics()
     load(original, root.as_view(), cfg.std.as_view(), entries, false, errors)

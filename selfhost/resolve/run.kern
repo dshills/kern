@@ -19,8 +19,21 @@ const SHOW_REACH: usize = 13usize
 const GATE: usize = 14usize
 const CHECK_POLICY: usize = 15usize
 const INTERPRET: usize = 16usize
+// Editors and edit previews need target semantics without requiring a
+// finished library. Only editor diagnostics request budget evaluation.
+const CHECK_SOURCE: usize = 17usize
 
 impl Driver {
+    func select_target(edit self, defaults: edit[Defaults]) -> bool {
+        if self.target.len() == 0usize { self.target = replace(defaults.target, str.String.new()) }
+        if !self.image.selected {
+            self.image.wasm = defaults.image.wasm
+            self.image.selected = defaults.image.selected
+            self.image.enabled = defaults.image.enabled
+        }
+        return valid_wasm_selection(self.target.as_view(), self.image, defaults)
+    }
+
     func codegen(view self) -> bool {
         return self.emit == INTERPRET || self.emit == EMIT_LLVM || self.emit == EMIT_TESTS || self.emit == EMIT_ASM
     }
@@ -121,15 +134,12 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     if cfg.build && cfg.output.len() == 0usize {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "build needs -o FILE or a manifest output", 2i32)
     }
-    if cfg.target.len() == 0usize { cfg.target = replace(defaults.target, str.String.new()) }
+    if !cfg.select_target(defaults) {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "Wasm requires wasm32-unknown-unknown or wasm64-unknown-unknown and a compatible environment", 2i32)
+    }
     wasm := wasm_target(cfg.target.as_view())
     if cfg.build && !wasm && (cfg.output.equals(cfg.llvm.as_view()) || cfg.output.equals(m.as_view()) || cfg.llvm.equals(m.as_view())) {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "output paths must be distinct from each other and kern.mod", 2i32)
-    }
-    if !cfg.image.selected {
-        cfg.image.wasm = defaults.image.wasm
-        cfg.image.selected = defaults.image.selected
-        cfg.image.enabled = defaults.image.enabled
     }
     if wasm {
         if !configure_wasm(cfg, defaults, entries) {
@@ -138,8 +148,6 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
         if cfg.build && manifest_found && wasm_output_conflict(cfg, m.as_view()) {
             return wasm_output_error(cfg, "output aliases input", m.as_view())
         }
-    } else if cfg.image.wasm || str.starts_with(cfg.target.as_view(), "wasm") {
-        return problem(cfg, "", "CLI_INVALID_FLAGS", "Wasm requires --target=wasm32 or --target=wasm64", 2i32)
     } else if !configure_image(cfg, defaults.image) {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "invalid freestanding target, board inputs or build options", 2i32)
     }

@@ -411,14 +411,19 @@ func check_typed_program(g: view[Graph], idx: view[Index], c: edit[Typing], show
 func check_into(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline], executable: edit[ir.Program]) {
     check_semantics(g, idx, c, show, emit, report, errors)
     if errors.len() != 0usize { return }
-    if emit == CHECK_ONLY || emit == EMIT_TESTS {
-        discover_tests(g, emit == CHECK_ONLY, tests, filter, errors)
+    checking := emit == CHECK_ONLY || emit == CHECK_SOURCE
+    if checking || emit == EMIT_TESTS {
+        discover_tests(g, checking, tests, filter, errors)
     }
     wasm_errors := new_diagnostics()
-    if errors.len() == 0usize && (emit == CHECK_ONLY || (emit == EMIT_TESTS && g.enforce_budgets)) {
+    if errors.len() == 0usize && (emit == CHECK_ONLY || ((emit == EMIT_TESTS || emit == CHECK_SOURCE) && g.enforce_budgets)) {
         // A test-only instantiation or caller cannot change the budget
         // of a production declaration. Lower each inventory only on demand.
-        if c.has_budgets || g.freestanding || wasm_target(g.codegen_target.as_view()) { generate(g, idx, c, CHECK_ONLY, ProgramCosts, report, tests, errors, false, units, gate) }
+        if c.has_budgets || g.freestanding || (emit != CHECK_SOURCE && wasm_target(g.codegen_target.as_view())) {
+            mode := CHECK_ONLY
+            if emit == CHECK_SOURCE { mode = CHECK_SOURCE }
+            generate(g, idx, c, mode, ProgramCosts, report, tests, errors, false, units, gate)
+        }
         // Source policy and test budgets take precedence over target diagnostics.
         if errors.len() != 0usize && str.starts_with(errors.items.get(0usize).code.as_view(), "WASM_") {
             wasm_errors.append_all(errors)
@@ -446,9 +451,9 @@ func check_into(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, e
         if emit == CHECK_POLICY || errors.len() != 0usize { return }
     }
     if errors.len() == 0usize { errors.append_all(wasm_errors) }
-    if emit == CHECK_ONLY || (emit == EMIT_TESTS && g.supervised && g.enforce_budgets) {
+    if checking || (emit == EMIT_TESTS && g.supervised && g.enforce_budgets) {
         if errors.len() == 0usize && c.deferred != 0usize { errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types") }
-        if emit == CHECK_ONLY { return }
+        if checking { return }
     }
     if emit == SHOW_LAYOUT {
         if errors.len() == 0usize { layout_rows(g, idx, c, report, errors) }

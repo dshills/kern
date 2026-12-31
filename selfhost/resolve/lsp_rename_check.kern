@@ -85,6 +85,7 @@ impl RenamePlan {
     // sources. Do not reopen any files between the two analyses.
     func preview(view self, g: view[Graph], name: view[]u8, after: edit[Graph]) -> bool {
         after.enforce_budgets = g.enforce_budgets
+        after.codegen_target = str.String.from(g.codegen_target.as_view())
         after.allowed.extend(g.allowed.as_view())
         after.edges.extend(g.edges.as_view())
         for source in g.sources.as_view() { after.sources.push(str.String.from(source.as_view())) }

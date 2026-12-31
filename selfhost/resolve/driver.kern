@@ -67,6 +67,7 @@ func new_driver(cmd: view[]u8) -> Driver {
 }
 
 func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> bool {
+    source := str.equal(args.get(1usize).as_view(), "format") || str.equal(args.get(1usize).as_view(), "apply-structured-edit")
     cfg.prefix.push_str(cwd)
     if len(cwd) > 1usize { cfg.prefix.push(47u8) }
     i := 2usize
@@ -123,15 +124,15 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     cfg.flag_error = str.String.from("--line must be a positive integer")
                     return false
                 }
-            } else if (cfg.query() || cfg.codegen()) && str.starts_with(arg, "--target=") {
+            } else if (source || cfg.query() || cfg.codegen()) && str.starts_with(arg, "--target=") {
                 if len(arg) == 9usize {
                     cfg.flag_error = str.String.from("--target requires a value")
                     return false
                 }
                 cfg.target = canonical_target(arg[9usize:])
-            } else if !cfg.dev && (cfg.query() || cfg.codegen()) && str.equal(arg, "--env=wasm") {
+            } else if !cfg.dev && (source || cfg.query() || cfg.codegen()) && str.equal(arg, "--env=wasm") {
                 cfg.image.selected = true; cfg.image.enabled = false; cfg.image.wasm = true
-            } else if !cfg.dev && (cfg.check || cfg.build || cfg.run) && str.equal(arg, "--env=freestanding") {
+            } else if !cfg.dev && (source || cfg.check || cfg.build || cfg.run) && str.equal(arg, "--env=freestanding") {
                 cfg.image.selected = true
                 cfg.image.enabled = true; cfg.image.wasm = false
             } else if cfg.build && !cfg.dev && str.starts_with(arg, "--board=") {
@@ -187,7 +188,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     Some(n) => cfg.trial = Some(usize(n))
                     None => return false
                 }
-            } else if (cfg.test || cfg.query() || cfg.codegen()) && str.equal(arg, "--env=hosted") {
+            } else if !cfg.dev && (source || cfg.test || cfg.query() || cfg.codegen()) && str.equal(arg, "--env=hosted") {
                 cfg.image.selected = true; cfg.image.enabled = false; cfg.image.wasm = false
             } else if cfg.test && str.equal(arg, "--fuzz") {
                 cfg.guided = true

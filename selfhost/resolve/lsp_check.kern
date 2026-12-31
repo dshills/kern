@@ -43,7 +43,7 @@ impl LspSession {
         root := root_dir(path[:end], path)
         dev_part(config, root.as_view())
         manifest_path := io.join(root.as_view(), "kern.mod")
-        defaults := new_defaults(false)
+        defaults := new_defaults(true)
         if regular(manifest_path.as_view()) {
             valid := false
             match io.read_file(manifest_path.as_view()) {
@@ -58,6 +58,7 @@ impl LspSession {
                 errors.add(manifest_path.as_view(), 0usize, 0usize, "PROJECT_INVALID", "invalid project manifest")
                 return
             }
+            if wasm_target(defaults.target.as_view()) { g.codegen_target = replace(defaults.target, str.String.new()) }
         }
         entries := Vec[str.String].new()
         lsp_siblings(g, path[:end], path, entries)
@@ -85,7 +86,7 @@ impl LspSession {
             if errors.len() == 0usize {
                 tests := Vec[TestSpec].new()
                 report := str.String.new()
-                check_types(g, idx, false, CHECK_ONLY, report, tests, cfg.filter, errors)
+                check_types(g, idx, false, CHECK_SOURCE, report, tests, cfg.filter, errors)
             }
         }
         if keep {

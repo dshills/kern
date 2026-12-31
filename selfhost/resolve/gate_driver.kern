@@ -114,6 +114,7 @@ func run_gate(cfg: edit[Driver], cwd: view[]u8, root: view[]u8, entries: view[Ve
         }
     }
     g.release = current.release
+    g.codegen_target = str.String.from(cfg.target.as_view())
     g.trim_prefix = str.String.from(cfg.prefix.as_view())
     errors := new_diagnostics()
     load(g, root, cfg.std.as_view(), entries, false, errors)

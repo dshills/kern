@@ -10,6 +10,47 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Compiler review after Wasm32 support
+
+The review started at `b535eb5`. Severity here reflects the consequence
+of each finding. The two IR cases were reproduced with constructed
+instructions. They do not establish that a source program could emit
+those invalid instructions.
+
+| Priority | Finding | Regression |
+| --- | --- | --- |
+| High | The validator accepted an endian store through an immutable byte sequence. | [Both store orders](../../selfhost/ir/validate_storage_test.kern) reject literals and nested views of constant tables. A mutable thread-local table remains writable. |
+| High | After output specialization, a join could lose track of an owned field initialized by one predecessor. Overwriting the field would skip its destructor. | [Both branch orders](../../selfhost/ir/validate_storage_test.kern) fail validation until the output pass specializes the join. |
+| Medium | Inference lost the receiver type in a generic interface method bound such as `Source[Self, K]`. | [Static and instance calls](../../tests/selfhost_interface_self_test.go) return 70009 and 70007 respectively. Invalid caller bounds fail at the call site. |
+| Medium | Both drivers checked edited source using the host word size. Editor caches could also reuse results for a different target. | [Edit previews and live diagnostics](../../tests/selfhost_wasm_editor_test.go) reject `4294967296usize` on Wasm32 and accept it on Wasm64. [Go editor tests](../../compiler/lsp/cache_test.go) exercise cache hits, fallback, hover and navigation. |
+| Medium | The native development session rejected a Wasm manifest before checking the library, and the cost gate rejected the same target. | [Session checks](../../tests/selfhost_dev_wasm_library_test.go) follow a changed helper from an unchanged export. The [gate](../../tests/selfhost_wasm_editor_test.go) checks the selected word size. |
+| Low | An identity trap test skipped in release reappeared as a previous failure. | [Affected test selection](../../tests/selfhost_affected_skip_test.go) distinguishes a skipped test from a real failure on both engines. |
+
+On macOS arm64 and Linux x86-64, the parser comparison covered 1,063
+files. The hosted JSON comparison covered 685 fixtures per mode. In
+debug, 520 passed and 165 were rejected. In release, 521 passed and 164
+were rejected. The comparison checks the accepted file lists and the
+ordered diagnostics, including spans and fixes, excluding message text.
+
+Both hosts passed all 239 top-level self-hosting tests in the review
+snapshot, including 649 IR subtests and 66 QEMU boots per host. Each
+host also passed 480 differential comparisons using seeds 1501 through
+1548 at both `-O0` and `-O2`.
+
+Each host reproduced the compiler from a previously verified Kern seed
+and from the pinned Go bootstrap. The resulting executables matched on
+the same host. All 126 compiler tests ran natively and in the interpreter
+in debug and release. AddressSanitizer covered the condition-variable
+handoff and ThreadSanitizer covered message passing. Both programs
+reported zero live allocations at exit.
+
+The private release rehearsal used the shipping Go driver at `d0ef0ab`.
+Linux built reproducible binaries for all four release targets. The
+unpacked Linux x86-64 and macOS arm64 archives created a project, ran
+its tests, printed 42 through both execution paths and diagnosed the
+Wasm32 edit. Linux arm64 and macOS x86-64 binaries were cross-built only.
+This rehearsal did not publish a tag or replace the release driver.
+
 ## Wasm32 object sizes
 
 The [width regressions](../../tests/selfhost_wasm_library_test.go) cover

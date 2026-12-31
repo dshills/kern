@@ -83,7 +83,7 @@ func lsp_analyze_at(g: edit[Graph], cfg: view[Driver], completing: view[]u8, cur
         tests := Vec[TestSpec].new()
         units := Vec[str.String].new()
         gate := new_gate_baseline()
-        check_typed_program(g, idx, c, false, CHECK_ONLY, report, tests, cfg.filter, findings, false, units, gate)
+        check_typed_program(g, idx, c, false, CHECK_SOURCE, report, tests, cfg.filter, findings, false, units, gate)
     } else {
         check_semantics(g, idx, c, false, 0usize, report, findings)
     }

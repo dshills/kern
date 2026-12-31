@@ -66,7 +66,7 @@ func TestSelfhostDevTargetNamedFile(t *testing.T) {
 	write("app.kern", "module app\nfunc main() {}\n")
 	write("kern.mod", `{"target":"wasm32"}`)
 	ds := run(2, &struct{}{}, "dev", "--json", "--once", "--check-only", "app.kern")
-	if len(ds) != 1 || ds[0].Code != "PROJECT_INVALID" || ds[0].File != "kern.mod" {
+	if len(ds) != 1 || ds[0].Code != "WASM_ENTRY" || ds[0].File != "app.kern" {
 		t.Fatalf("named entry ignored manifest target: %v", ds)
 	}
 	ds = run(2, nil, "dev", "--json", "--once", "--check-only", "--target="+native.HostTriple(), "app.kern")

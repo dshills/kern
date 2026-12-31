@@ -20,9 +20,17 @@ func image_inputs(image: view[ImageOptions]) -> bool {
         image.startup.len() != 0usize || image.linker.len() != 0usize
 }
 
+// Validate the merged target and environment even for commands that
+// never lower a library. A request may override either manifest field.
+func valid_wasm_selection(target: view[]u8, image: view[ImageOptions], defaults: view[Defaults]) -> bool {
+    if !wasm_target(target) {
+        return !image.wasm && !str.starts_with(target, "wasm32-") && !str.starts_with(target, "wasm64-")
+    }
+    return (!image.selected || image.wasm) && !image_inputs(image) && !image_inputs(defaults.image)
+}
+
 func configure_wasm(cfg: edit[Driver], defaults: view[Defaults], entries: view[Vec[str.String]]) -> bool {
-    if (cfg.image.selected && !cfg.image.wasm) || image_inputs(cfg.image) || image_inputs(defaults.image) ||
-        cfg.run || cfg.test || cfg.emit == EMIT_TESTS || cfg.emit == GATE ||
+    if cfg.run || cfg.test || cfg.emit == EMIT_TESTS ||
         cfg.companions.len() != 0usize || cfg.backtrace || cfg.hooks || cfg.arguments.len() != 0usize ||
         (cfg.build && cfg.cache.len() != 0usize) { return false }
     if cfg.codegen() {

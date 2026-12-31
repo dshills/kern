@@ -130,7 +130,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `show-layout [--target=TRIPLE] [FILE...]` | List concrete struct and union sizes, alignments, field offsets and sizes. |
 | `show-effects [--target=TRIPLE] [FILE...]` | Report allocation, traps, spawning, unsafe operations and confidence for each function. Works without a main function. |
 | `show-reach --root=NAME... [--opt=LEVEL] [FILE...]` | List the declarations and source costs reachable from each live root. Requires schema 0.6. |
-| `gate [--baseline=PATH] [--human] [--update] [FILE...]` | Check a cost baseline or record one using `--update`, `--root=NAME` and `--opt=LEVEL`. |
+| `gate [--target=TRIPLE] [--baseline=PATH] [--human] [--update] [FILE...]` | Check a cost baseline or record one using `--update`, `--root=NAME` and `--opt=LEVEL`. |
 | `show-allocations [FILE...]` | Locate constructors and calls that can allocate. Show the payload size when known. |
 | `show-copies [--target=TRIPLE] [FILE...]` | Report aggregate loads and explicit deep copies with type, byte size and heap flag. |
 | `show-bounds-checks [FILE...]` | Locate bounds, overflow, generation and disjointness checks. Explain proofs and remaining bounds checks. |
@@ -1483,6 +1483,12 @@ A Wasm32 library rejects live objects of 4 GiB or more. Before emitting
 LLVM, the compiler rejects individual stack slots of 2 GiB or more.
 Clang checks the final frame size after optimization and register spills.
 
+Use `dev --check-only` with a Wasm target in `kern.mod` to validate
+the library after each edit. The language server and structured edit
+previews apply the target's word size before the first export exists.
+The cost gate also accepts the target from the manifest or `--target`.
+It still needs a live root.
+
 ## Running without Clang
 
 Once you have built the compiler, run this from the checkout root.
@@ -1588,7 +1594,7 @@ halt records go to standard output. Use QEMU to test actual image startup.
 `check`, `build` and `run --engine=interp` accept `--env=freestanding` or `"env":"freestanding"`
 in `kern.mod`. The default is `aarch64-unknown-none-elf` on QEMU virt.
 Use `--target=x86_64-unknown-none-elf` for q35. Native `run`, `test`
-and `dev` still require hosted programs.
+and `dev` execution still require hosted programs.
 
 `build` accepts `--board=FILE`, `--startup=FILE`, `--linker-script=FILE`,
 `--heap-bytes=N` and `--stack-bytes=N`. Manifest names are `board`,

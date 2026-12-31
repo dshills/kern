@@ -60,6 +60,7 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
         message.push_str(" [--once] [--check-only | --build -o PATH] [FILE...]\n")
         message.push_str("       kern dev --stdio [-o PATH] [FILE...]\n\n")
         message.push_str("Watch and test after edits. Use --once for one cycle or --json for structured output.\n")
+        message.push_str("For a Wasm target in kern.mod, use --check-only or send check over --stdio.\n")
         message.push_str("In a persistent test session, --affected selects tests after edits. Add --explain to see why.\n")
         message.push_str("Use --engine=interp to run tests without Clang. --clock-ns=N starts each trial at N nanoseconds.\n")
         message.push_str("Use --fuzz to guide property trials with coverage. Add --capture to save failures.\n")
@@ -109,15 +110,15 @@ func help_text(cmd: view[]u8, message: edit[str.String]) -> bool {
     } else if str.equal(cmd, "version") {
         message.push_str(" [--human]\n")
     } else if str.equal(cmd, "format") {
-        message.push_str(" [-w | --write] [--human] [FILE...]\nPreview by default. Use -w to update files.\n")
+        message.push_str(" [-w | --write] [--human] [--target=TRIPLE] [FILE...]\nPreview by default. Use -w to update files.\n")
     } else if str.equal(cmd, "apply-structured-edit") {
-        message.push_str("\nRead one JSON request on stdin and check the edited project in memory.\n")
+        message.push_str(" [--target=TRIPLE]\nRead one JSON request on stdin and check the edited project in memory.\n")
     } else if str.equal(cmd, "explain-ownership") {
         message.push_str(" [--line=N] [FILE...]\n")
     } else if str.equal(cmd, "show-reach") {
-        message.push_str(" --root=NAME... [--opt=debug|release] [--target=TRIPLE] [--env=hosted] [FILE...]\n")
+        message.push_str(" --root=NAME... [--opt=debug|release] [--target=TRIPLE] [--env=hosted|wasm] [FILE...]\n")
     } else if str.equal(cmd, "gate") {
-        message.push_str(" [--baseline=PATH] [--update [--root=NAME...] [--opt=debug|release]] [FILE...]\n")
+        message.push_str(" [--target=TRIPLE] [--baseline=PATH] [--update [--root=NAME...] [--opt=debug|release]] [FILE...]\n")
     } else if str.equal(cmd, "emit-ir") {
         message.push_str(" [--json] [FILE...]\n")
     } else if str.equal(cmd, "emit-llvm") || str.equal(cmd, "emit-tests") {

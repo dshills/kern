@@ -96,7 +96,7 @@ impl DevCycle {
     func read_project(edit self, cfg: edit[Driver], host: edit[str.String], opt: usize) {
         cfg.target.clear()
         entries := Vec[str.String].new()
-        defaults := new_defaults(false)
+        defaults := new_defaults(true)
         m := io.join(self.root.as_view(), "kern.mod")
         if regular(m.as_view()) {
             valid := false
@@ -107,11 +107,28 @@ impl DevCycle {
                 }
                 Err(e) => {}
             }
-            if !valid || defaults.image.wasm || (cfg.files.len() == 0usize && entries.len() == 0usize) {
+            if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
                 self.errors.add("kern.mod", 0usize, 0usize, "PROJECT_INVALID", "invalid manifest or missing entry")
                 return
             }
-            if defaults.target.len() != 0usize {
+            if !valid_wasm_selection(defaults.target.as_view(), defaults.image, defaults) {
+                self.errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", "WebAssembly requires wasm32-unknown-unknown or wasm64-unknown-unknown and compatible library options")
+                return
+            }
+            if wasm_target(defaults.target.as_view()) {
+                if !self.action.equals("check") {
+                    self.errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", "A WebAssembly host calls library exports. Use dev --check-only to check the library")
+                    return
+                }
+                if cfg.backtrace {
+                    self.errors.add("", 0usize, 0usize, "CLI_INVALID_FLAGS", "WebAssembly libraries do not support --backtrace")
+                    return
+                }
+                self.graph.codegen_target = replace(defaults.target, str.String.new())
+            } else if defaults.image.enabled || image_inputs(defaults.image) {
+                self.errors.add("kern.mod", 0usize, 0usize, "PROJECT_INVALID", "dev requires a hosted project or a WebAssembly library")
+                return
+            } else if defaults.target.len() != 0usize {
                 if host.len() == 0usize {
                     match host_target() {
                         Ok(triple) => host.push_str(triple.as_view())
@@ -232,7 +249,10 @@ impl DevSession {
         had_valid := self.valid
         eligible := had_valid && c.errors.len() == 0usize && self.config.equals(c.manifest_data.as_view())
         same := eligible && c.graph.reused == c.graph.files.len() && c.graph.prior.len() == c.graph.files.len()
-        partial := !same && eligible && c.action.equals("check") && c.graph.allowed.len() == 0usize && c.graph.can_recheck(c.names, c.initializers)
+        // Wasm eligibility lowers the entire export graph, including unchanged
+        // callers. A partial check would leave those bodies without type facts.
+        partial := !same && eligible && c.action.equals("check") && c.graph.allowed.len() == 0usize &&
+            !wasm_target(c.graph.codegen_target.as_view()) && c.graph.can_recheck(c.names, c.initializers)
         if !partial { c.names.clear(); c.initializers.clear() }
         if !same { self.current = false }
         self.valid = false
