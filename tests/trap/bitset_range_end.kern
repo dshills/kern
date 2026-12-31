@@ -1,0 +1,9 @@
+//! phase: 6
+//! expect: trap bounds
+// The end may equal the length but not pass it, even inside the last word.
+module t
+import "std/bitset"
+func main() {
+    bits := bitset.BitSet.new(65usize)
+    count := bits.count_range(0usize, 66usize)
+}

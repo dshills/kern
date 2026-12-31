@@ -1,0 +1,9 @@
+//! phase: 6
+//! expect: trap bounds
+// A reversed range traps rather than counting as empty.
+module t
+import "std/bitset"
+func main() {
+    bits := bitset.BitSet.new(65usize)
+    count := bits.count_range(2usize, 1usize)
+}

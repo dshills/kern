@@ -144,7 +144,10 @@ returns just the remaining bytes of that run.
 `try_new` reports allocation failure. `get`, `set` and `clear` require an
 index below `len()`. `next_set(i)` returns the first set index at or after
 `i`, or `None` if no such index exists. `count()` counts the set bits and
-`clear_all()` resets them without changing the length.
+`clear_all()` resets them without changing the length. Use
+`count_range(lo, hi)` to count set bits from `lo` up to but excluding `hi`.
+An empty range returns zero. Reversed ranges and endpoints beyond `len()`
+trap with `bounds`.
 
 For sets of equal length, `a.union_with(b)`, `a.intersect_with(b)` and
 `a.difference_with(b)` update `a` in place without allocating. The last

@@ -164,6 +164,34 @@ impl BitSet {
         return total
     }
 
+    // count_range returns the number of set bits with indices in the half-open
+    // range lo..hi, reading only the words the range touches and without
+    // allocating. The range is empty when lo == hi, including at self.len().
+    // Traps bounds when lo > hi or hi > self.len().
+    func count_range(view self, lo: usize, hi: usize) -> usize {
+        if lo > hi || hi > self.nbits { trap_kind(bounds) }
+        if lo == hi { return 0usize }
+        // Working from the last included bit keeps both shifts in 0..=63 when
+        // an endpoint is word-aligned, and never reads the word at hi / 64
+        // when the range stops just short of it. head drops set bits by
+        // design, which a checked << would trap as overflow.
+        end := hi - 1usize
+        first := lo >> 6u32
+        last := end >> 6u32
+        head := wrapping_shl(18446744073709551615u64, truncate[u32](lo & 63usize))
+        tail := 18446744073709551615u64 >> truncate[u32](63usize - (end & 63usize))
+        with words := self.words.as_view() {
+            if first == last {
+                return usize(count_ones(words[first] & head & tail))
+            }
+            var total: usize = usize(count_ones(words[first] & head))
+            for w in words[first + 1usize:last] {
+                total = total + usize(count_ones(w))
+            }
+            return total + usize(count_ones(words[last] & tail))
+        }
+    }
+
     // next_set returns the smallest set bit index >= start, or None if no
     // bit at or after start is set (including when start >= self.len()).
     func next_set(view self, start: usize) -> Option[usize] {

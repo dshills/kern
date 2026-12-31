@@ -1,0 +1,54 @@
+//! phase: 6
+//! expect: output bitset_range
+// std/bitset: BitSet.count_range over every half-open range of sets whose
+// lengths sit on and beside word boundaries. The expected value is a running
+// count of the pattern that filled the set, one bit at a time, so it shares
+// no code with the packed representation.
+module run
+import "std/bitset"
+
+// pattern decides bit i of the filling: all ones, only the bits beside word
+// boundaries, or an irregular mix.
+func pattern(kind: usize, i: usize) -> bool {
+    if kind == 0usize { return true }
+    if kind == 1usize { return i % 64usize == 0usize || i % 64usize == 63usize }
+    return (i * i + i / 3usize) % 5usize < 2usize
+}
+
+func check(n: usize, kind: usize) {
+    bits := bitset.BitSet.new(n)
+    for i in 0usize..n {
+        if pattern(kind, i) { bits.set(i) }
+    }
+    var ranges: usize = 0usize
+    var wrong: usize = 0usize
+    for lo in 0usize..n + 1usize {
+        var expected: usize = 0usize
+        for hi in lo..n + 1usize {
+            if hi > lo && pattern(kind, hi - 1usize) { expected = expected + 1usize }
+            if bits.count_range(lo, hi) != expected { wrong = wrong + 1usize }
+            ranges = ranges + 1usize
+        }
+    }
+    print_str("len=")
+    print_u64(u64(n))
+    print_str(" pattern=")
+    print_u64(u64(kind))
+    print_str(" ranges=")
+    print_u64(u64(ranges))
+    print_str(" all=")
+    print_u64(u64(bits.count_range(0usize, n)))
+    print_str(" wrong=")
+    print_u64(u64(wrong))
+    println()
+}
+
+func main() -> i32 {
+    lengths := [0usize, 1usize, 63usize, 64usize, 65usize, 127usize, 128usize, 129usize]
+    for n in lengths {
+        for kind in 0usize..3usize { check(n, kind) }
+    }
+    // Ranges spanning several whole interior words.
+    check(193usize, 2usize)
+    return 0
+}
