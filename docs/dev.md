@@ -64,6 +64,16 @@ Use the same check commands to catch calls to hosted services before
 linking. Test files may use those services. Use `kern build` to produce
 the image.
 
+### Checks from separate processes
+
+If your tool launches a new process for every check, both drivers accept
+`kern check --cache=DIR`. Use a private directory and keep using the
+same path between calls. The [Kern-built driver](../selfhost/PLAN.md#reusing-checks-across-processes)
+checks the current files and directory listings before reusing a result.
+This works best on larger projects. On small ones, verifying the compiler
+and inputs can take longer than a fresh check. For frequent edits, keep
+`kern dev --stdio` open so it can reuse parsed files in memory.
+
 ### Choosing which tests run
 
 By default, each request reruns every test matching `--run`, even when

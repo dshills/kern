@@ -122,7 +122,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | --- | --- |
 | `help [COMMAND]` | Print native commands or command options without loading the project. Also accepts `-h` and `--help` alone or after a command. |
 | `version [--human]` | List the host and supported schema versions. `--version` prints the same single line as `version --human`. |
-| `check [FILE...]` | Check names, types, ownership, test declarations and declared budgets. Report project files and diagnostics. |
+| `check [--cache=DIR] [FILE...]` | Check names, types, ownership, test declarations and declared budgets. Optionally reuse successful checks across processes. |
 | `dev [--stdio \| --once] [--check-only \| --build -o PATH] [--affected [--explain]] [--backtrace] [--trim-paths] [FILE...]` | Watch a project, run one cycle or accept commands on stdin. |
 | `format [-w \| --write] [--human] [FILE...]` | Preview formatted entry files as JSON or print source with `--human`. Add `-w` to write changes. |
 | `apply-structured-edit` | Read one JSON request on stdin, apply all operations in memory and check the resulting project. |
@@ -310,6 +310,36 @@ Violations report `CAP_DENIED` before linking or executing the program.
 Structured edit previews report violations in the proposed source.
 Restricted projects recheck all bodies on a changed snapshot in `dev`.
 The session can still reuse unchanged objects and select affected tests.
+
+### Reusing checks across processes
+
+Use `kern check --cache=DIR` to reuse a successful check when a tool
+starts a new compiler for each request. Choose a private directory you
+trust. The Kern compiler uses `kern-check-v1` inside that directory.
+Deleting it just makes the next check start from scratch.
+
+The [inventory](resolve/check_inventory.kern) records each directory
+scan and source file in discovery order. A fresh process reads the
+manifest, selects the target and checks the compiler executable,
+wire schema, configuration and entry paths. It repeats the directory
+scans, including searches that previously found no tests, and compares
+the source bytes by digest. An exact match skips parsing and semantic
+work. Modification times alone never establish a hit.
+
+On a changed hosted project, the [module cache](resolve/check_cache.kern)
+can skip type and ownership checks of unchanged function bodies. The
+compiler resolves the current files and checks declarations and
+initializers again. A module depends on the interfaces of direct and
+indirect imports, including private types, generic bodies, constants,
+contracts and possible effects. Ordinary function bodies in an import
+can change without invalidating callers when the interface stays the
+same. Methods and destructors contribute their full text.
+
+Budget checks, restricted capabilities, Wasm and freestanding projects
+need the whole program after edits. A failed check never replaces a
+successful inventory. Damaged entries or unavailable storage fall
+back to checking. The cache stores file paths and digests. It never
+restores syntax trees, diagnostics or machine code.
 
 ### Reusing objects across builds
 
@@ -839,8 +869,9 @@ alone. A missing file or syntax error prevents all writes. A disk error
 can leave earlier files updated. With `--human`, successful writes are
 silent. JSON still includes the formatted text of every requested entry.
 
-The Go CLI provides the full request API and a persistent module cache
-for `check`. For repeated checks with the Kern driver, use `dev --stdio`.
+The Go CLI provides the full request API. Both drivers support
+`check --cache=DIR` with separate on-disk formats. For interactive
+checks, keep a `dev --stdio` session open to reuse parsed files.
 The Kern driver reports related locations for budget violations.
 Diagnostic wording can differ from Go.
 

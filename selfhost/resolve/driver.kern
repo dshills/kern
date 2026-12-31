@@ -258,7 +258,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                 // on whether the caller named the first file absolutely.
                 cfg.trim_prefix = str.String.from(cwd)
                 if len(cwd) > 1usize { cfg.trim_prefix.push(47u8) }
-            } else if !cfg.dev && cfg.build && str.starts_with(arg, "--cache=") {
+            } else if !cfg.dev && (cfg.build || cfg.check) && str.starts_with(arg, "--cache=") {
                 if len(arg) == 8usize {
                     cfg.flag_error = str.String.from("--cache requires a directory")
                     return false

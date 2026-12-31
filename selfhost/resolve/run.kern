@@ -212,6 +212,11 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     g.trim_prefix = str.String.from(cfg.trim_prefix.as_view())
     if inspection(emit) { g.trim_prefix = str.String.from(cfg.prefix.as_view()) }
     errors := new_diagnostics()
+    checks := CheckCache.new()
+    if cfg.check && cfg.cache.len() != 0usize && checks.lookup(cfg, root, entries, g) {
+        if cfg.machine { return respond(cfg, errors, g.sources) }
+        return Ok(0i32)
+    }
     load(g, root, cfg.std.as_view(), entries, emit == EMIT_TESTS || cfg.check, errors)
     g.permissions(cfg.rules, entries)
     if emit == EXPLAIN_OWNERSHIP && errors.len() == 0usize {
@@ -240,8 +245,9 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     executable := ir.New()
     report := str.String.new()
     units := Vec[str.String].new()
-    cached := cfg.cache.len() != 0usize && cfg.llvm.len() == 0usize && cfg.companions.len() == 0usize
+    cached := cfg.build && cfg.cache.len() != 0usize && cfg.llvm.len() == 0usize && cfg.companions.len() == 0usize
     if errors.len() == 0usize {
+        if checks.graph.len() != 0usize { checks.prepare(cfg, g) }
         idx := resolve_graph(g, errors)
         if emit == 0usize && !cfg.check {
             fid := 0usize
@@ -279,6 +285,7 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
             } else { check_with_units(g, idx, cfg.show, emit, report, tests, cfg.filter, errors, cached, units) }
         }
     }
+    if checks.graph.len() != 0usize && errors.len() == 0usize { checks.save(g) }
     tag := 0u64
     if cfg.interp_tests && errors.len() == 0usize {
         tag = trial_sources(g)

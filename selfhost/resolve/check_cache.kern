@@ -1,0 +1,234 @@
+// Persistent certificates for successful checks. Never import syntax trees,
+// type IDs or diagnostics from disk. The current loader always decides the
+// file list, including test siblings and the selected standard library.
+module resolve
+import "std/io"
+import "std/str"
+import "syntax"
+
+struct CheckCache nocopy {
+    config: str.String; graph: str.String
+    pending: Vec[str.String]
+}
+
+func check_compiler() -> str.String {
+    // Linux gives us the actual running file, even across a rename.
+    path := str.String.from("/proc/self/exe")
+    if !regular(path.as_view()) {
+        args := io.args()
+        if args.len() == 0usize { return str.String.new() }
+        with name := args.get(0usize).as_view() {
+            if base(name) == 0usize { path = tool_path(name, true) } else { path = str.String.from(name) }
+        }
+    }
+    if !regular(path.as_view()) { return str.String.new() }
+    match io.read_file(path.as_view()) {
+        Ok(data) => return object_digest("kern-check-v1", data.as_view())
+        Err(e) => return str.String.new()
+    }
+}
+
+// Keep the entire declaration, including contracts, generic bodies, private
+// fields, constants, and all impls. For ordinary functions only the signature
+// and possible effects cross the module boundary. Calls may have every effect.
+func check_effects(f: view[Unit], body: usize) -> u8 {
+    mask := 0u8
+    nodes := Vec[usize].new()
+    nodes.push(body)
+    while nodes.len() != 0usize {
+        match nodes.pop() {
+            None => break
+            Some(n) => {
+                k := f.ast.kind(n)
+                if k == syntax.N_CALL { return 15u8 }
+                if k == syntax.N_UNSAFE { mask = mask | 8u8 }
+                if k == syntax.N_BINARY || k == syntax.N_INDEX || k == syntax.N_SLICEX || k == syntax.N_TRAP {
+                    mask = mask | 2u8
+                }
+                for i in 0usize..f.ast.child_count(n) {
+                    child := f.ast.child(n, i)
+                    if child != 0usize { nodes.push(child) }
+                }
+            }
+        }
+    }
+    return mask
+}
+
+func check_interface(f: view[Unit], key: edit[str.String]) -> bool {
+    bodies := Vec[DevBody].new()
+    if !f.spans(f.ast.declarations(), 0usize, false, bodies) { return false }
+    start := 0usize
+    for body in bodies.as_view() {
+        n := body.node
+        if f.ast.kind(n) != syntax.N_FUNC || body.owner != 0usize ||
+            f.ast.child_count(f.ast.child(n, 1usize)) != 0usize { continue }
+        if body.start < start { return false }
+        dev_part(key, f.ast.source()[start:body.start])
+        key.push(check_effects(f, f.ast.child(n, 5usize)))
+        start = body.end
+    }
+    dev_part(key, f.ast.source()[start:])
+    return true
+}
+
+// Include the transitive interface of each import. An inferred type can
+// change ownership even when its name in the direct import stays the same.
+// Interface implementations and marker assertions are visible across the
+// graph, so include their defining modules in every lookup.
+func check_dependencies(g: view[Graph], mid: usize, shared: view[]bool, interfaces: view[Vec[str.String]], key: edit[str.String]) {
+    seen := Vec[bool].new()
+    seen.extend(shared)
+    seen.as_edit()[mid] = true
+    changed := true
+    while changed {
+        changed = false
+        for edge in g.edges.as_view() {
+            if seen.as_view()[edge.source] && !seen.as_view()[edge.target] {
+                seen.as_edit()[edge.target] = true
+                changed = true
+            }
+        }
+    }
+    for i in 0usize..seen.len() {
+        if i != mid && seen.as_view()[i] && !g.files.get(i).standard {
+            dev_part(key, interfaces.get(i).as_view())
+        }
+    }
+}
+
+func check_entry(dir: view[]u8, config: view[]u8, key: view[]u8, suffix: view[]u8) -> str.String {
+    name := object_digest(config, key)
+    name.push_str(suffix)
+    path := io.join(dir, name.as_view())
+    return str.String.from(path.as_view())
+}
+
+func checked_entry(path: view[]u8) -> bool {
+    match io.symlink_metadata(path) {
+        Err(e) => return false
+        Ok(info) => {
+            match info.kind { RegularFile => {}; _ => return false }
+            if info.size != 64u64 { return false }
+        }
+    }
+    match io.read_file(path) {
+        Err(e) => return false
+        Ok(data) => {
+            stamp := object_digest("checked:", path[base(path):])
+            return stamp.equals(data.as_view())
+        }
+    }
+}
+
+impl CheckCache {
+    func new() -> CheckCache {
+        return CheckCache { config: str.String.new(), graph: str.String.new(), pending: Vec[str.String].new() }
+    }
+
+    func lookup(edit self, cfg: view[Driver], root: view[]u8, entries: view[Vec[str.String]], g: edit[Graph]) -> bool {
+        dir := io.join(cfg.cache.as_view(), "kern-check-v1")
+        if !private_cache(cfg.cache.as_view(), dir.as_view()) { return false }
+        config := check_compiler()
+        if config.len() == 0usize { return false }
+        dev_part(config, cfg.wire.as_view())
+        dev_part(config, cfg.target.as_view())
+        if g.release { config.push(1u8) } else { config.push(0u8) }
+        if g.freestanding { config.push(1u8) } else { config.push(0u8) }
+        config.push_u64(cfg.stack)
+        config.push(0u8)
+        dev_part(config, root)
+        dev_part(config, cfg.std.as_view())
+        for rule in cfg.rules.entries.as_view() {
+            dev_part(config, rule.name.as_view())
+            config.push_u64(u64(rule.id))
+            config.push(0u8)
+        }
+        self.config = object_digest("settings:", config.as_view())
+        names := str.String.new()
+        for file in entries.as_view() { dev_part(names, file.as_view()) }
+        self.graph = check_entry(dir.as_view(), self.config.as_view(), names.as_view(), ".graph")
+        if restore_check(self.graph.as_view(), g) { return true }
+        g.check_listing = Some(str.String.new())
+        return false
+    }
+
+    func prepare(edit self, cfg: view[Driver], g: edit[Graph]) {
+        // A changed graph needs complete type facts when lowered for
+        // budgets, capabilities or target availability checks.
+        if g.freestanding || wasm_target(cfg.target.as_view()) || g.allowed.len() != 0usize { return }
+        lib := str.String.new()
+        for f in g.files.as_view() {
+            if f.standard {
+                dev_part(lib, f.path.as_view())
+                dev_part(lib, f.ast.source())
+            }
+        }
+        context := object_digest(self.config.as_view(), lib.as_view())
+        dir := io.join(cfg.cache.as_view(), "kern-check-v1")
+        self.modules(g, dir.as_view(), context.as_view())
+    }
+
+    func modules(edit self, g: edit[Graph], dir: view[]u8, config: view[]u8) {
+        interfaces := Vec[str.String].new()
+        shared := Vec[bool].new()
+        for i in 0usize..g.files.len() {
+            interfaces.push(str.String.new())
+            shared.push(false)
+        }
+        for f in g.files.as_view() {
+            if f.standard { continue }
+            with key := interfaces.at(f.mid) {
+                dev_part(key, f.path.as_view())
+                if !check_interface(f, key) { return }
+            }
+            list := f.ast.declarations()
+            for j in 0usize..f.ast.child_count(list) {
+                n := f.ast.child(list, j)
+                k := f.ast.kind(n)
+                if k == syntax.N_ASSERT || (k == syntax.N_IMPL && f.ast.child(n, 1usize) != 0usize) {
+                    shared.as_edit()[f.mid] = true
+                }
+            }
+        }
+        hits := Vec[bool].new()
+        for i in 0usize..g.files.len() {
+            hits.push(false)
+            if g.files.get(i).standard || g.files.get(i).mid != i { continue }
+            key := str.String.new()
+            for f in g.files.as_view() {
+                if f.mid == i {
+                    dev_part(key, f.path.as_view())
+                    dev_part(key, f.ast.source())
+                }
+            }
+            key.push(0u8)
+            check_dependencies(g, i, shared.as_view(), interfaces, key)
+            entry := check_entry(dir, config, key.as_view(), ".ok")
+            if checked_entry(entry.as_view()) { hits.as_edit()[i] = true } else { self.pending.push(replace(entry, str.String.new())) }
+        }
+        for i in 0usize..g.files.len() {
+            with f := g.files.at(i) { f.partial = hits.as_view()[f.mid] }
+        }
+    }
+
+    func save(view self, g: view[Graph]) {
+        match g.check_listing { None => return; Some(log) => {} }
+        match io.make_temp_dir("kern-check-") {
+            Err(e) => return
+            Ok(dir) => {
+                temp := io.join(dir.as_view(), "entry")
+                for path in self.pending.as_view() {
+                    stamp := object_digest("checked:", path.as_view()[base(path.as_view()):])
+                    if !save_check(temp.as_view(), path.as_view(), stamp.as_view()) { break }
+                }
+                inventory := checked_inventory(g, self.graph.as_view())
+                if inventory.len() != 0usize {
+                    saved := save_check(temp.as_view(), self.graph.as_view(), inventory.as_view())
+                }
+                discard_file(temp.as_view())
+                match io.remove_dir(dir.as_view()) { Ok(u) => {}; Err(e) => {} }
+            }
+        }
+    }
+}

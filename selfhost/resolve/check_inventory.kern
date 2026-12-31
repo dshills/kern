@@ -1,0 +1,106 @@
+// A graph entry records each directory scan (even an empty one) and
+// each source file in discovery order. Paths are NUL terminated, so
+// spaces and line breaks in file names are unambiguous. Never accept
+// an unchanged mtime or file length as proof of unchanged input bytes.
+module resolve
+import "std/io"
+import "std/str"
+
+const CHECK_TEST_DIR: u8 = 1u8
+const CHECK_MODULE_DIR: u8 = 2u8
+const CHECK_CORE: u8 = 3u8
+const CHECK_STD: u8 = 4u8
+const CHECK_SOURCE_FILE: u8 = 5u8
+
+func save_check(temp: view[]u8, path: view[]u8, bytes: view[]u8) -> bool {
+    match io.write_file(temp, bytes) { Err(e) => return false; Ok(u) => {} }
+    match io.set_mode(temp, 384u32) { Err(e) => return false; Ok(u) => {} }
+    match publish(temp, path) { Err(e) => return false; Ok(u) => return true }
+}
+
+func listing_digest(paths: view[Vec[Vec[u8]]]) -> str.String {
+    key := str.String.new()
+    for path in paths.as_view() { dev_part(key, path.as_view()) }
+    return object_digest("directory:", key.as_view())
+}
+
+func record_directory(log: edit[str.String], dir: view[]u8, tests: bool, paths: view[Vec[Vec[u8]]]) {
+    if tests { log.push(CHECK_TEST_DIR) } else { log.push(CHECK_MODULE_DIR) }
+    log.push_str(dir)
+    log.push(0u8)
+    log.push_str(listing_digest(paths).as_view())
+}
+
+func checked_inventory(g: view[Graph], entry: view[]u8) -> str.String {
+    data := str.String.new()
+    match g.check_listing { None => return data; Some(log) => data.push_str(log.as_view()) }
+    for i in 0usize..g.files.len() {
+        with f := g.files.get(i) {
+            if i == 0usize { data.push(CHECK_CORE) } else if f.standard { data.push(CHECK_STD) } else { data.push(CHECK_SOURCE_FILE) }
+            data.push_str(f.path.as_view())
+            data.push(0u8)
+            data.push_str(object_digest("source:", f.ast.source()).as_view())
+        }
+    }
+    result := object_digest(entry[base(entry):], data.as_view())
+    result.push_str(data.as_view())
+    return result
+}
+
+func current_check_input(tag: u8, path: view[]u8, expected: view[]u8, release: bool) -> bool {
+    if tag == CHECK_TEST_DIR || tag == CHECK_MODULE_DIR {
+        match module_paths(path, tag == CHECK_TEST_DIR) {
+            Err(e) => return false
+            Ok(paths) => return listing_digest(paths).equals(expected)
+        }
+    }
+    if tag < CHECK_CORE || tag > CHECK_SOURCE_FILE || !regular(path) { return false }
+    match io.read_file(path) {
+        Err(e) => return false
+        Ok(src) => {
+            if tag == CHECK_CORE {
+                if release { select_prelude(src.as_edit(), "//@debug") } else { select_prelude(src.as_edit(), "//@release") }
+            }
+            return object_digest("source:", src.as_view()).equals(expected)
+        }
+    }
+}
+
+func restore_check(entry: view[]u8, g: edit[Graph]) -> bool {
+    match io.symlink_metadata(entry) {
+        Err(e) => return false
+        Ok(info) => {
+            match info.kind { RegularFile => {}; _ => return false }
+            if info.size <= 64u64 || info.size > 16777216u64 { return false }
+        }
+    }
+    match io.read_file(entry) {
+        Err(e) => return false
+        Ok(bytes) => {
+            if bytes.len() <= 64usize { return false }
+            with data := bytes.as_view() {
+                stamp := object_digest(entry[base(entry):], data[64usize:])
+                if !stamp.equals(data[0usize:64usize]) { return false }
+                names := Vec[str.String].new()
+                i := 64usize
+                while i < len(data) {
+                    tag := data[i]
+                    i = i + 1usize
+                    match str.find_byte(data[i:], 0u8) {
+                        None => return false
+                        Some(n) => {
+                            end := i + n
+                            if n == 0usize || len(data) - end < 65usize { return false }
+                            if !current_check_input(tag, data[i:end], data[end+1usize:end+65usize], g.release) { return false }
+                            if tag == CHECK_SOURCE_FILE { names.push(str.String.from(data[i:end])) }
+                            i = end + 65usize
+                        }
+                    }
+                }
+                if names.len() == 0usize { return false }
+                g.sources = take(names)
+                return true
+            }
+        }
+    }
+}

@@ -7,6 +7,35 @@ inside one function of the 20,304-line stress program in **11.66 ms**,
 down from **35.89 ms** for a fresh process. Rebuilding the native executable
 saved only about 6 ms. Both builds already had a warm LLVM object cache.
 
+## Repeated checks from separate processes
+
+With the Kern-built driver, an unchanged check of the compiler took
+**19.0 ms on macOS** and **14.4 ms on Linux** using
+[`check --cache=DIR`](../../selfhost/PLAN.md#reusing-checks-across-processes).
+Each check started a new process. Verifying the executable, directory
+scans and source bytes cost more than a fresh check of the small example.
+The cache also slowed the first check after each edit in both examples.
+For an editor, I recommend [keeping a session open](../dev.md).
+
+| Host and raw samples | Project | Fresh (ms) | Cached after edit (ms) | Cached unchanged (ms) |
+| --- | --- | ---: | ---: | ---: |
+| [macOS arm64](dev/macos-check-cache.csv) | `selfhost` | 110.304 | 123.567 | 19.040 |
+| [Linux x86-64](dev/linux-check-cache.csv) | `selfhost` | 137.870 | 145.513 | 14.357 |
+| [macOS arm64](dev/macos-check-cache.csv) | `examples/testing` | 5.883 | 11.389 | 8.146 |
+| [Linux x86-64](dev/linux-check-cache.csv) | `examples/testing` | 3.541 | 10.672 | 6.903 |
+
+The [benchmark](../../bench/dev/selfhost_check_cache.py) reports medians
+of 16 rounds after priming a private cache. Each round changes a literal
+in a disposable copy, checks with the cache twice and compares both JSON
+responses with a fresh check. The fresh check alternates between first
+and last. The edit to the compiler is in `resolve/dev.kern`, so the
+changed module includes most of the checker. These times exclude editing,
+code generation and linking.
+
+```sh
+python3 -B bench/dev/selfhost_check_cache.py --rounds 16 > samples.csv
+```
+
 ## Member lookup in fresh compiler processes
 
 The native checker now looks up fields, methods and variants in

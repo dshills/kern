@@ -33,7 +33,7 @@ func configure_image(cfg: edit[Driver], defaults: edit[ImageOptions]) -> bool {
         return !cfg.image.unchecked && cfg.image.heap == 0u64 && cfg.image.board.len() == 0usize &&
             cfg.image.startup.len() == 0usize && cfg.image.linker.len() == 0usize
     }
-    if cfg.emit == EMIT_TESTS || cfg.companions.len() != 0usize || cfg.cache.len() != 0usize || cfg.backtrace || cfg.hooks { return false }
+    if cfg.emit == EMIT_TESTS || cfg.companions.len() != 0usize || (!cfg.check && cfg.cache.len() != 0usize) || cfg.backtrace || cfg.hooks { return false }
     if !image_target(cfg.target) { return false }
     if cfg.check || cfg.emit == INTERPRET { return true }
     if cfg.image.heap == 0u64 { cfg.image.heap = defaults.heap }

@@ -83,20 +83,23 @@ func object_job(cfg: view[Driver], release: bool, dir: view[]u8, language: view[
     cc.arg("unit.o")
     job := probe_clang(cc)
     if !stamp_job(job.as_view(), key) { return str.String.new() }
-    match io.create_dir_all(cfg.cache.as_view()) { Err(e) => return str.String.new(); Ok(u) => {} }
-    match io.make_dir(dir) {
-        Ok(u) => { match io.set_mode(dir, 448u32) { Err(e) => return str.String.new(); Ok(v) => {} } }
-        Err(e) => { match e { Exists => {}; _ => return str.String.new() } }
-    }
-    match io.symlink_metadata(dir) {
-        Err(e) => return str.String.new()
-        Ok(info) => {
-            match info.kind { Directory => {}; _ => return str.String.new() }
-            if (info.mode & 63u32) != 0u32 { return str.String.new() }
-        }
-    }
+    if !private_cache(cfg.cache.as_view(), dir) { return str.String.new() }
     key.push(0u8)
     return key
+}
+
+func private_cache(root: view[]u8, dir: view[]u8) -> bool {
+    match io.create_dir_all(root) { Err(e) => return false; Ok(u) => {} }
+    match io.make_dir(dir) {
+        Ok(u) => { match io.set_mode(dir, 448u32) { Err(e) => return false; Ok(v) => {} } }
+        Err(e) => { match e { Exists => {}; _ => return false } }
+    }
+    match io.symlink_metadata(dir) {
+        Err(e) => return false
+        Ok(info) => {
+            match info.kind { Directory => return (info.mode & 63u32) == 0u32; _ => return false }
+        }
+    }
 }
 
 func object_entry(dir: view[]u8, job: view[]u8, source: view[]u8) -> str.String {

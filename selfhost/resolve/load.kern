@@ -14,6 +14,7 @@ struct Ref { file: usize; node: usize }
 struct Edge { origin: Ref; source: usize; target: usize }
 struct SourceOverlay nocopy { path: str.String; data: Vec[u8] }
 struct Graph nocopy {
+    check_listing: Option[str.String]
     overlays: Vec[SourceOverlay]
     prelude_tag: u64; guided: bool
     allowed: Vec[usize]
@@ -29,7 +30,7 @@ struct Graph nocopy {
 }
 
 func new_graph() -> Graph {
-    return Graph { freestanding: false, stack_check: false, overlays: Vec[SourceOverlay].new(), prelude_tag: 0u64, guided: false, allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), codegen_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
+    return Graph { check_listing: None, freestanding: false, stack_check: false, overlays: Vec[SourceOverlay].new(), prelude_tag: 0u64, guided: false, allowed: Vec[usize].new(), reach_roots: Vec[str.String].new(), ownership: zero[OwnershipSpan](), codegen_target: str.String.new(), sources: Vec[str.String].new(), files: Vec[Unit].new(), edges: Vec[Edge].new(),
         edits: Vec[Ref].new(), prior: Vec[Option[Unit]].new(), reused: 0usize, snapshot: false, originals: Vec[Vec[u8]].new(), release: false, supervised: false, interp_tests: false, legacy_effects: false, legacy_checks: false,
         enforce_budgets: false, stack_bytes: 0u64, backtrace: false, profile: false, debugger: false, trim_prefix: str.String.new() }
 }
@@ -183,25 +184,36 @@ func library(dir: view[]u8, name: view[]u8) -> str.String {
     return s
 }
 
-func directory(g: edit[Graph], dir: view[]u8, alias: view[]u8, tests: bool, errors: edit[Diagnostics]) -> bool {
-    found := false
-    match io.list_dir(dir) {
-        Err(e) => return false
-        Ok(names) => {
-            for item in names.as_view() {
-                with name := item.as_view() {
-                    if str.ends_with(name, ".kern") && str.ends_with(name, "_test.kern") == tests {
-                        path := io.join(dir, name)
-                        if regular(path.as_view()) {
-                            if !g.add(path.as_view(), alias, false, errors) { return false }
-                            found = true
-                        }
-                    }
-                }
+// Use the same enumeration on initial discovery and when validating a
+// cached inventory. The test scan and production scan have distinct filters.
+func module_paths(dir: view[]u8, tests: bool) -> Result[Vec[Vec[u8]], io.IoErr] {
+    names := io.list_dir(dir)?
+    paths := Vec[Vec[u8]].new()
+    for item in names.as_view() {
+        with name := item.as_view() {
+            if str.ends_with(name, ".kern") && str.ends_with(name, "_test.kern") == tests {
+                path := io.join(dir, name)
+                if regular(path.as_view()) { paths.push(take(path)) }
             }
         }
     }
-    return found
+    return Ok(paths)
+}
+
+func directory(g: edit[Graph], dir: view[]u8, alias: view[]u8, tests: bool, errors: edit[Diagnostics]) -> bool {
+    match module_paths(dir, tests) {
+        Err(e) => { g.check_listing = None; return false }
+        Ok(paths) => {
+            match g.check_listing {
+                Some(log) => record_directory(log, dir, tests, paths)
+                None => {}
+            }
+            for path in paths.as_view() {
+                if !g.add(path.as_view(), alias, false, errors) { g.check_listing = None; return false }
+            }
+            return paths.len() != 0usize
+        }
+    }
 }
 
 func follow(g: edit[Graph], root: view[]u8, std: view[]u8, at: Ref, path: view[]u8, visited: edit[Vec[str.String]], frozen: bool, errors: edit[Diagnostics]) {
