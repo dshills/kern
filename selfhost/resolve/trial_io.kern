@@ -87,8 +87,8 @@ impl TrialLog {
         self.errors.extend(chunk)
     }
 
-    func capture(edit self, child: edit[process.Child], end: time.Deadline, path: view[]u8) -> Result[(), io.IoErr] {
-        match self.drain(child, end, path) {
+    func capture(edit self, child: edit[process.Child], so: edit[process.Pipe], end: time.Deadline, path: view[]u8) -> Result[(), io.IoErr] {
+        match self.drain(child, so, end, path) {
             Err(e) => {
                 match child.try_wait()? {
                     None => { stopped := stop_trial(child) }
@@ -100,8 +100,7 @@ impl TrialLog {
         }
     }
 
-    func drain(edit self, child: edit[process.Child], end: time.Deadline, path: view[]u8) -> Result[(), io.IoErr] {
-        so := child.take_stdout()?
+    func drain(edit self, child: edit[process.Child], so: edit[process.Pipe], end: time.Deadline, path: view[]u8) -> Result[(), io.IoErr] {
         err := child.take_stderr()?
         ready := trial_ready()
         var buf: [8192]u8 = zero()
@@ -176,17 +175,18 @@ func collect_trial(cmd: edit[process.Command], image: view[]u8, timeout: u64, pa
     child := cmd.spawn()?
     log := TrialLog { data: Vec[u8].new(), errors: Vec[u8].new(), spill: io.file_of(-1i32), opened: false, writing: writing }
     log.data.resize(5usize, 0u8)
+    so := child.take_stdout()?
     input := child.take_stdin()?
     if len(image) == 0usize {
         // JIT tests need only EOF. Close the pipe before reading output.
         drop(input)
-        log.capture(child, end, path)?
+        log.capture(child, so, end, path)?
     } else {
         with scope := thread.scope() {
             match scope.spawn(trial_input_worker, input, image) {
                 Err(e) => { stop_trial(child)?; return Err(io.err_of(5i32)) }
                 Ok(writer) => {
-                    log.capture(child, end, path)?
+                    log.capture(child, so, end, path)?
                     sent := writer.get()
                     if log.data.as_view()[2usize] == 0u8 { sent? }
                 }

@@ -211,7 +211,8 @@ impl DevSession {
         if !cfg.replay { self.retries.prepare(c.root.as_view(), tests) }
         if supervisor.len() == 0usize { supervisor.push_str(binary) }
         rows := Vec[Vec[Observation]].new()
-        match observe_suite_at(cfg, c.root.as_view(), supervisor.as_view(), supervisor.as_view(), binary, tests, c.errors) {
+        if self.spares.waiting.len() != 0usize { self.spares.validate_runner() }
+        match observe_suite_at(cfg, c.root.as_view(), supervisor.as_view(), supervisor.as_view(), binary, tests, c.errors, self.spares) {
             Ok(done) => rows = done
             Err(e) => { if !self.jit || jit_reason(binary).len() == 0usize { return Err(e) } }
         }
@@ -222,6 +223,13 @@ impl DevSession {
             if reason.len() != 0usize {
                 c.errors.add("", 0usize, 0usize, "BUILD_LINK", reason.as_view())
                 return Ok(())
+            }
+        }
+        if self.spares.limit != 0usize {
+            for test in tests.as_view() {
+                if test.schedule.runs != 0usize || test.property.cases != 0usize { continue }
+                self.spares.demand = self.spares.demand + 1usize
+                if self.spares.demand == self.spares.limit { break }
             }
         }
         c.test_report(cfg, tests, rows)

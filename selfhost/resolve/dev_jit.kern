@@ -116,7 +116,11 @@ func jit_observation(cfg: view[Driver], binary: view[]u8, ordinal: usize, proper
     cmd.arg(index.as_view())
     if property { cmd.env_set("KERN_PROP_TAPE", tape) }
     started := time.now()
-    match collect_trial(cmd, "", cfg.timeout, "", false) {
+    return jit_result(cfg, binary, started, collect_trial(cmd, "", cfg.timeout, "", false))
+}
+
+func jit_result(cfg: view[Driver], binary: view[]u8, started: time.Instant, result: own Result[TrialLog, io.IoErr]) -> Result[Observation, io.IoErr] {
+    match move result {
         Err(e) => {
             record_failure(binary, "could not start or watch the helper, check KERN_DEV_JIT\n")
             return Err(e)
@@ -135,4 +139,104 @@ func jit_observation(cfg: view[Driver], binary: view[]u8, ordinal: usize, proper
             return Ok(run)
         }
     }
+}
+
+// Idle helpers have no bundle and no project state. Each accepts one
+// request. Dropping a spare closes stdin and reaps it via CompilerChild.
+func standby(path: view[]u8) -> Result[CompilerChild, io.IoErr] {
+    cmd := process.Command.new(path)
+    cmd.arg("--kern-standby")
+    cmd.stdin(process.Stdio.Piped)
+    cmd.stdout(process.Stdio.Piped)
+    cmd.stderr(process.Stdio.Piped)
+    worker := CompilerChild { child: cmd.spawn()?, pipes: Vec[process.Pipe].new() }
+    input := worker.child.take_stdin()?
+    worker.pipes.push(input)
+    return Ok(worker)
+}
+
+func trial_limit_for(cfg: view[Driver]) -> usize {
+    match process.env("KERN_DEV_JIT_PREWARM") {
+        None => return 0usize
+        Some(v) => { if !str.equal(v.as_view(), "1") { return 0usize } }
+    }
+    jobs := cfg.jobs
+    if jobs == 0usize { jobs = thread.available_parallelism() }
+    if jobs > 8usize { return 8usize }
+    return jobs
+}
+
+struct TrialSpares nocopy {
+    waiting: Vec[CompilerChild]; demand: usize; limit: usize; stamp: str.String
+}
+
+func empty_spares() -> TrialSpares {
+    return TrialSpares { waiting: Vec[CompilerChild].new(), demand: 0usize, limit: 0usize, stamp: str.String.new() }
+}
+
+impl TrialSpares {
+    // Discard helpers left from a different build of the runner.
+    func validate_runner(edit self) {
+        runner := jit_runner()
+        key := str.String.new()
+        if !stamp_tool(runner.as_view(), key) || !self.stamp.equals(key.as_view()) {
+            self.waiting.clear()
+        }
+    }
+
+    func prepare_trials(edit self) {
+        jobs := self.demand
+        self.demand = 0usize
+        runner := jit_runner()
+        if self.waiting.len() != 0usize { self.validate_runner() }
+        self.stamp = str.String.new()
+        if !stamp_tool(runner.as_view(), self.stamp) { return }
+        while self.waiting.len() < jobs {
+            match standby(runner.as_view()) {
+                Ok(worker) => self.waiting.push(worker)
+                Err(e) => break
+            }
+        }
+    }
+}
+
+// Older helpers, dead children and exhausted pipes can be discarded
+// until we submit a complete frame. An incomplete frame cannot run.
+func offer_trial(worker: edit[CompilerChild], so: edit[process.Pipe], binary: view[]u8, ordinal: usize, end: time.Deadline) -> Result[bool, io.IoErr] {
+    var hello: [1]u8 = zero()
+    // A helper unaware of the protocol may itself be waiting on stdin.
+    wait := end.remaining()
+    if wait.as_millis() > 50u64 { wait = time.millis(50u64) }
+    match so.read_timeout(hello, wait)? {
+        Some(n) => { if n != 1usize || hello[0usize] != 49u8 { return Ok(false) } }
+        None => return Ok(false)
+    }
+    if len(binary) > 4080usize { return Ok(false) }
+    frame := Vec[u8].new()
+    frame.resize(16usize, 0u8)
+    store_le(frame.as_edit(), 0usize, u64(ordinal))
+    store_le(frame.as_edit(), 8usize, u64(len(binary)))
+    frame.extend(binary)
+    worker.pipes.at(0usize).write_all(frame.as_view())?
+    worker.pipes.clear()
+    return Ok(true)
+}
+
+func dispatch_trial(cfg: view[Driver], worker: own CompilerChild, binary: view[]u8, ordinal: usize) -> Result[Option[Observation], io.IoErr] {
+    started := time.now()
+    end := time.after(time.seconds(cfg.timeout))
+    so := worker.child.take_stdout()?
+    match offer_trial(worker, so, binary, ordinal, end) {
+        Err(e) => return Ok(None)
+        Ok(sent) => { if !sent { return Ok(None) } }
+    }
+    // No retry after dispatch, even if the child exits before its marker.
+    log := TrialLog { data: Vec[u8].new(), errors: Vec[u8].new(), spill: io.file_of(-1i32), opened: false, writing: false }
+    log.data.resize(5usize, 0u8)
+    match log.capture(worker.child, so, end, "") {
+        Err(e) => { record_failure(binary, "could not watch the helper\n"); return Err(e) }
+        Ok(done) => {}
+    }
+    run := jit_result(cfg, binary, started, Ok(log))?
+    return Ok(Some(run))
 }

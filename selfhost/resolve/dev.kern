@@ -11,6 +11,7 @@ struct DevSession nocopy {
     failed: Vec[TestSpec]; failure_root: str.String; retries: RetryInputs
     seq: u64; opt: usize; valid: bool; last: Vec[Option[Unit]]
     config: str.String; runtime: str.String; current: bool
+    spares: TrialSpares
     baseline: TestBaseline; objects: DevObjects
     images: Vec[DevImage]; newest: usize
     watch: str.String; pending: str.String
@@ -29,6 +30,7 @@ func new_dev(opt: usize) -> DevSession {
         failed: Vec[TestSpec].new(), failure_root: str.String.new(), retries: new_retries(),
         seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
         config: str.String.new(), runtime: str.String.new(), current: false,
+        spares: empty_spares(),
         baseline: new_baseline(), objects: empty_objects(), images: Vec[DevImage].new(), newest: 0usize,
         watch: str.String.new(), pending: str.String.new(), check_cache: None }
 }
@@ -39,6 +41,7 @@ func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
     session := new_dev(cfg.opt)
     session.jit = cfg.jit_tests
     if cfg.stdio {
+        if session.jit { session.spares.limit = trial_limit_for(cfg) }
         app := new_dev(cfg.opt)
         input := io.BufReader[io.Stdin].new(io.stdin())
         line := Vec[u8].new()
@@ -72,6 +75,8 @@ func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
             }
             io.flush_stdout()?
             if code == 3i32 { return Ok(code) }
+            // Only speculate after the client has received the current result.
+            if session.spares.demand != 0usize { session.spares.prepare_trials() }
         }
         return Ok(0i32)
     }

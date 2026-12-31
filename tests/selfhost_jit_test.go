@@ -390,6 +390,7 @@ func test_quick() { expect(true) }
 // as they do natively. The same session still runs applications natively.
 func TestSelfhostJITTestSession(t *testing.T) {
 	jitRunner(t)
+	t.Setenv("KERN_DEV_JIT_PREWARM", "0")
 	app := func(a, b int) string {
 		return fmt.Sprintf("module app\nfunc one() -> u64 { return %du64 }\nfunc two() -> u64 { return %du64 }\nfunc main() { print_u64(two()) }\n", a, b)
 	}
@@ -401,6 +402,10 @@ func TestSelfhostJITTestSession(t *testing.T) {
 	for _, engine := range []string{"native", "jit"} {
 		t.Run(engine, func(t *testing.T) { jitTestSession(t, engine, app, src.String()) })
 	}
+	t.Run("standby", func(t *testing.T) {
+		t.Setenv("KERN_DEV_JIT_PREWARM", "1")
+		jitTestSession(t, "jit", app, src.String())
+	})
 }
 
 func jitTestSession(t *testing.T, engine string, app func(int, int) string, src string) {
@@ -443,6 +448,62 @@ func jitTestSession(t *testing.T, engine string, app func(int, int) string, src 
 	}
 	if r := dev("check"); r.OK || len(r.Diagnostics) == 0 {
 		t.Errorf("broken check: %+v", r.Result)
+	}
+}
+
+// Before a full request, losing a spare is harmless. After it, retrying
+// could repeat effects even if no result was returned.
+func TestSelfhostJITStandbyLoss(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("macOS arm64 only")
+	}
+	for _, tc := range []struct {
+		name, standby string
+		submitted     bool
+	}{
+		{"unsupported", "exit 125", false},
+		{"dead", "kill -9 $$", false},
+		{"no-greeting", "cat >/dev/null; exit 125", false},
+		{"submitted", "printf 1; cat >/dev/null; exit 125", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := filepath.Join(t.TempDir(), "runner")
+			script := "#!/bin/sh\n" + `echo "$1" >> starts
+if [ "$1" = --kern-standby ]; then
+` + tc.standby + `
+fi
+echo kern-test-ready >&2
+exit 0
+`
+			if err := os.WriteFile(runner, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("KERN_DEV_JIT", runner)
+			t.Setenv("KERN_DEV_JIT_PREWARM", "1")
+			dir, _, dev := jitTests(t, "module app\nfunc main() {}\n", "module app\nfunc test_one() { expect(true) }\n", "--engine=jit")
+			if r := dev("test"); !r.OK {
+				t.Fatal(r.Diagnostics)
+			}
+			r := dev("test")
+			want := "--kern-observed\n--kern-standby\n"
+			if tc.submitted {
+				if r.OK || len(r.Diagnostics) != 1 || r.Diagnostics[0].Code != "INTERNAL" || !strings.Contains(r.Diagnostics[0].Message, "BUILD_LINK") {
+					t.Fatal(r)
+				}
+			} else {
+				if !r.OK {
+					t.Fatal(r.Diagnostics)
+				}
+				if r := dev("test"); !r.OK {
+					t.Fatal(r.Diagnostics)
+				}
+				want += "--kern-observed\n--kern-observed\n"
+			}
+			starts, err := os.ReadFile(filepath.Join(dir, "starts"))
+			if err != nil || string(starts) != want {
+				t.Fatalf("starts %q, want %q, err %v", starts, want, err)
+			}
+		})
 	}
 }
 
@@ -884,6 +945,36 @@ int main(void) { write(1, "running", 7); sleep(5); write(1, "late", 4); return 1
 		if err := os.WriteFile(path+".objects", data, 0600); err != nil {
 			t.Fatal(err)
 		}
+		t.Run("standby", func(t *testing.T) {
+			t.Setenv("KERN_DEV_JIT_PREWARM", "1")
+			frame := func(path string) string {
+				header := make([]byte, 16)
+				binary.LittleEndian.PutUint64(header[8:], uint64(len(path)))
+				return string(header) + path
+			}
+			// No request means the session closed before dispatch.
+			for _, tc := range []struct {
+				name, frame, stdout, stderr string
+				status                      int
+			}{
+				{"idle", "", "", "", 0},
+				{"partial", frame(path)[:17], "", "invalid test request", 125},
+				{"truncated", "short", "", "invalid test request", 125},
+				{"relative", frame("relative"), "", "invalid test request", 125},
+				{"nul", frame("/path\x00extra"), "", "invalid test request", 125},
+				{"oversize", frame("/" + strings.Repeat("x", 4080)), "", "invalid test request", 125},
+				{"dispatch", frame(path), "1", "kern-test-ready\n", 4},
+			} {
+				cmd := exec.Command(runner, "--kern-standby")
+				cmd.Stdin = strings.NewReader(tc.frame)
+				var stdout, stderr strings.Builder
+				cmd.Stdout, cmd.Stderr = &stdout, &stderr
+				err := cmd.Run()
+				if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.status || stdout.String() != "1"+tc.stdout || (tc.status == 125 && !strings.Contains(stderr.String(), tc.stderr)) || (tc.status != 125 && stderr.String() != tc.stderr) {
+					t.Errorf("%s: %v %q %q", tc.name, err, stdout.String(), stderr.String())
+				}
+			}
+		})
 		// Only a watched process leads a group and reports its start.
 		if out, errs, status := start(path, "--kern-observed", "0"); out != "1" || errs != "kern-test-ready\n" || status != 4 {
 			t.Errorf("watched: %q %q %d", out, errs, status)

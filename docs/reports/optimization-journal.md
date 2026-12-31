@@ -1409,3 +1409,49 @@ showed little change. No clear M4 Pro JIT win in 30 pairs, 64 tests
 19.10 → 19.23 ms, four 3.69 → 3.66 and krg 6.61 → 6.20. Both hosts passed
 test driver, dev tests, watch, capture, properties, interpreted suite,
 guided and applicable JIT test cases. The Mac startup target remains open.
+
+## 2026-12-31 · Starting single-use macOS test runners between edits
+
+Opt in with `KERN_DEV_JIT_PREWARM=1` in JIT stdio sessions. The savings
+come from moving process startup outside the request. Every test still
+links and runs in a fresh process. The session can retain up to eight
+idle runners (about 1.7 MB resident each in a review sample, including
+shared pages). A final batch may start and never be used. No clean build
+or runtime speedup is implied.
+
+Discarding unclaimed runners on each request made a narrow failing krg
+edit slower in the first pilot (22.87 → 32.45 ms). Keep the unused
+processes. A killed runner or an older helper also broke the next request.
+Require a greeting before sending the test, disable speculation if the
+handoff fails and never retry a submitted test. The final defensive change
+caps the greeting wait at 50 ms for helpers waiting on stdin.
+
+Medians in ms, two warmups per session, four blocks with alternating
+session order, persistent LLVM worker, baseline compiler versus handshake
+candidate using the same rebuilt helper. These measurements precede the
+50 ms cap. Compared normalized replies including expected failures and
+repairs. Neither session ran alongside its competitor.
+
+| Request | M4 Pro continuous (40) | M1 Pro continuous (24) | M1 Pro 25 ms pause (24) |
+| --- | ---: | ---: | ---: |
+| Four edit | 5.87 → 4.81 | 7.21 → 6.00 | 12.47 → 8.67 |
+| Four rerun | 3.14 → 2.54 | 4.14 → 3.33 | 7.26 → 3.59 |
+| krg fail | 18.86 → 19.02 | 25.94 → 25.16 | 26.08 → 24.05 |
+| krg repair | 19.01 → 17.94 | 26.52 → 23.39 | 26.24 → 24.23 |
+| krg rerun | 5.47 → 5.25 | 9.41 → 8.12 | 10.26 → 7.41 |
+| 64 edit | 20.23 → 20.31 | 28.72 → 28.10 | 30.59 → 28.13 |
+| 64 rerun | 15.86 → 16.09 | 23.71 → 23.18 | 25.24 → 22.88 |
+
+For same-compiler off/on comparisons run `python3 bench/dev/jit_standby.py`
+with `--compiler` and `--runner`, then repeat with `--gap-ms 25`. Under
+concurrent regression suites on the M4 Pro, the capped version moved
+continuous four-test reruns 3.32 → 2.86 but krg repairs 23.34 → 37.92
+and 64 reruns 26.25 → 26.94. Load varied substantially between blocks.
+Keep this opt-in. The 3 ms target remains open on M1 Pro. Larger suites
+still pay for every launch beyond the first eight.
+
+M1 Pro passed the JIT suite including loss before and after handoff.
+M4 Pro passed focused JIT, dev, guided, property and test driver gates
+and JIT with the option unset. Linux passed the applicable focused tests
+and 183 compiler tests in both debug and release, zero live debug
+allocations. Linux does not use the macOS runner.

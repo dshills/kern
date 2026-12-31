@@ -794,9 +794,47 @@ int main(int argc, char **argv) {
     char *path = allocate<char>(size + 1);
     if (_NSGetExecutablePath(path, &size) != 0) fail("cannot find the executable path");
     if (path[0] != '/') fail("Kern starts this helper by its absolute path");
+    const char *runner = getenv("KERN_DEV_JIT");
+    const char *warm = getenv("KERN_DEV_JIT_PREWARM");
+    bool standby = argc == 2 && !strcmp(argv[1], "--kern-standby") && warm && !strcmp(warm, "1") &&
+                   runner && !strcmp(runner, argv[0]) && !strcmp(runner, path);
+    char *args[4] = {};
+    char index[32];
+    if (standby) {
+        // Protocol 1. Only a complete request followed by EOF may run.
+        // The driver consumes the greeting before capturing guest output.
+        if (write(STDOUT_FILENO, "1", 1) != 1) return 125;
+        char frame[4097];
+        size_t used = 0;
+        while (used < sizeof frame) {
+            ssize_t n = read(STDIN_FILENO, frame + used, sizeof frame - used);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) fail("cannot receive test request");
+            if (!n) break;
+            used += (size_t)n;
+        }
+        if (!used) return 0;
+        if (used <= 16 || used == sizeof frame) fail("invalid test request");
+        uint64_t length;
+        memcpy(&length, frame + 8, 8);
+        if (length != used - 16 || frame[16] != '/' || memchr(frame + 16, 0, used - 16))
+            fail("invalid test request");
+        uint64_t ordinal;
+        memcpy(&ordinal, frame, 8);
+        snprintf(index, sizeof index, "%llu", (unsigned long long)ordinal);
+        frame[used] = 0;
+        path = strdup(frame + 16);
+        if (!path) fail("out of memory");
+        args[0] = path;
+        args[1] = const_cast<char *>("--kern-observed");
+        args[2] = index;
+        argv = args;
+        argc = 3;
+    }
     self = path;
     Bytes bundle = read_bundle(beside(".objects"));
     bool testing = bundle.size >= 9 && !memcmp(bundle.data, "KERNTST1\n", 9);
+    if (standby && !testing) fail("expected a test bundle");
     if (!testing && (bundle.size < 9 || memcmp(bundle.data, "KERNJIT1\n", 9))) fail("not a Kern object bundle");
     Program &linker = *new (allocate<Program>(1)) Program;
     linker.read({bundle.data + 9, bundle.size - 9});

@@ -300,6 +300,21 @@ krg reached its test results in 31 ms instead of 107. Test records have
 output match the native engine. Application requests in the same session
 still choose their own engine.
 
+For short edit loops on Apple silicon, you can opt into starting fresh
+helpers between requests. Rebuild the runner alongside the compiler.
+
+```sh
+KERN_DEV_JIT_PREWARM=1 ../../dist/bootstrap/kern dev --stdio --engine=jit --affected
+```
+
+After a test reply the session can keep up to eight idle processes,
+bounded by the job count. They load no project code until the next
+validated test request. Each runs at most one ordinary test. Properties,
+scheduled tests and application runs keep their usual launch path. If a
+helper fails before dispatch, the session disables prewarming and starts
+the test normally. After dispatch it never retries. Closing the session
+reaps idle helpers. Restart the session if you replace the runner.
+
 Each test gets a fresh process and links the program again, so a crash,
 an exit or a leaked thread stays with its test. The `--timeout` deadline
 includes linking and ends the test's whole process group. A monitor
