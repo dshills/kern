@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -125,6 +126,19 @@ func f() {
     if true { v := Vec[u8].new(); drop(v) }
     v.push(1u8)
 }
+func replace_owner(early: bool) {
+    w := Vec[u8].new()
+    if early { return }
+    w = Vec[u8].new()
+    drop(w)
+}
+func reset() {
+    a := Vec[u8].new()
+    a.push(1u8)
+    b := move a
+    a = Vec[u8].new()
+    a.push(2u8)
+}
 `
 	write("app.kern", src)
 	// Check against the actual declarations. Matching by spelling alone
@@ -139,7 +153,9 @@ func f() {
 		}
 		return result.Places[0]
 	}
-	if p := places(4); p.State != "access" || len(p.Accesses) != 0 {
+	// The destructor receiver opens one edit, just like an edit parameter.
+	if p := places(4); p.State != "access" || len(p.Accesses) != 1 ||
+		p.Accesses[0].Kind != "edit" || p.Accesses[0].Span != p.Loc.Span || p.Accesses[0].Root != p.Loc {
 		t.Fatal(p)
 	}
 	outer, inner := places(7), places(8)
@@ -148,6 +164,21 @@ func f() {
 	}
 	if len(inner.Accesses) != 0 || inner.DropAt == nil || inner.DropAt.Span.Start != strings.Index(src, "drop(v)") {
 		t.Fatal(inner)
+	}
+	// Neither the early cleanup nor the later explicit drop should hide
+	// the assignment that destroys the original value.
+	w := places(12)
+	if w.DropAt == nil || src[w.DropAt.Span.Start:w.DropAt.Span.End] != "w = Vec[u8].new()" {
+		t.Fatal(w)
+	}
+	// Moving, then reinitializing, does not destroy the moved value.
+	// The consume points to the declaration but sorts at the move.
+	a := places(18)
+	if a.DropAt == nil || *a.DropAt != a.Loc || len(a.Accesses) != 3 ||
+		a.Accesses[0].Kind != "edit" || a.Accesses[0].Span.Start != strings.Index(src, "a.push(1") ||
+		a.Accesses[1].Kind != "consume" || a.Accesses[1].Span != a.Loc.Span ||
+		a.Accesses[2].Kind != "edit" || a.Accesses[2].Span.Start != strings.Index(src, "a.push(2") {
+		t.Fatal(a)
 	}
 }
 
@@ -182,9 +213,8 @@ func TestSelfhostExplainOwnershipErrors(t *testing.T) {
 	}
 }
 
-// Inspect every run fixture without executing it. Reference lowering adds
-// synthetic cursor locals and can merge shadowed names. Independently
-// require one row per source declaration and valid, rooted locations.
+// Compare every field in every run fixture. Also check the original
+// declarations independently so agreement cannot hide missing variables.
 func TestSelfhostExplainOwnershipCorpus(t *testing.T) {
 	dir, write, _ := selfhostJSONProject(t)
 	files, err := filepath.Glob("run/*.kern")
@@ -213,7 +243,18 @@ func TestSelfhostExplainOwnershipCorpus(t *testing.T) {
 				t.Fatalf("bad response %.260s", data)
 			}
 			file := source.File{Name: name, Bytes: src}
-			want := sourcePlaceStates(t, dir, name)
+			want, prog := sourcePlaceStates(t, dir, name)
+			mod, ds := frontend.Lower(prog, nil, lower.Options{})
+			if len(ds) != 0 {
+				t.Fatal(ds)
+			}
+			if errs := ir.Validate(mod); len(errs) != 0 {
+				t.Fatal(errs)
+			}
+			ref := analysis.ExplainOwnership(prog, mod, name, diag.Span{End: len(src)})
+			if len(result.Places) != len(ref.Places) {
+				t.Fatalf("got %d places, Go reports %d", len(result.Places), len(ref.Places))
+			}
 			checkSpan := func(span diag.Span) {
 				t.Helper()
 				if span.Start >= span.End || !file.OnBoundary(span.Start) || !file.OnBoundary(span.End) {
@@ -222,7 +263,10 @@ func TestSelfhostExplainOwnershipCorpus(t *testing.T) {
 			}
 
 			prev := 0
-			for _, p := range result.Places {
+			for i, p := range result.Places {
+				if !reflect.DeepEqual(p, ref.Places[i]) {
+					t.Fatalf("place %d: Kern %+v; Go %+v", i, p, ref.Places[i])
+				}
 				checkSpan(p.Loc.Span)
 				if state, ok := want[p.Loc.Span]; !ok || state != p.State {
 					t.Fatalf("unexpected state %q at %v, want %q (present %v)", p.State, p.Loc, state, ok)
@@ -253,7 +297,7 @@ func TestSelfhostExplainOwnershipCorpus(t *testing.T) {
 }
 
 // The Go resolver prefixes its synthetic cursor variables with #.
-func sourcePlaceStates(t *testing.T, dir, name string) map[diag.Span]string {
+func sourcePlaceStates(t *testing.T, dir, name string) (map[diag.Span]string, *resolve.Program) {
 	t.Helper()
 	pr := project.Load(dir, []string{name})
 	if len(pr.Diags) != 0 {
@@ -277,5 +321,5 @@ func sourcePlaceStates(t *testing.T, dir, name string) map[diag.Span]string {
 		}
 		want[diag.Span{Start: sym.Pos.Start, End: sym.Pos.End}] = state
 	}
-	return want
+	return want, prog
 }

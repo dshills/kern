@@ -44,8 +44,7 @@ func explainOwnership(req Request, wire string, srcs []*source.File, stdout, std
 		return internal(req, wire, &InternalError{Err: fmt.Errorf("%s", lds[0].Message)}, stdout, stderr)
 	}
 	// ownership is explained on the lowered IR as written: inlining would
-	// rename a helper's locals and drop its body, and the symbols below
-	// are matched to IR locals by name
+	// merge declaration IDs from distinct function bodies
 	if errs := ir.Validate(mod); len(errs) > 0 {
 		return internal(req, wire, &InternalError{Err: fmt.Errorf("IR validation: %v", errs[0])}, stdout, stderr)
 	}

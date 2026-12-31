@@ -80,6 +80,39 @@ func TestHover(t *testing.T) {
 	}
 }
 
+func TestHoverShadowedDrops(t *testing.T) {
+	const src = `module app
+func f(early: bool) {
+    v := Vec[u8].new()
+    if early { return }
+    if true {
+        v := Vec[u8].new()
+        drop(v)
+    }
+    v.push(1u8)
+    v = Vec[u8].new()
+    drop(v)
+}
+`
+	dir := writeTree(t, map[string]string{"app.kern": src})
+	uri := URIOf(filepath.Join(dir, "app.kern"))
+	c := start(t, Options{})
+	c.initialize(nil, true)
+	c.open(uri, src)
+	for i, want := range []string{
+		"state: owned\n\n- edit at line 9\n\ndropped at line 10\n",
+		"state: owned\n\ndropped at line 7\n",
+	} {
+		h, e := c.hoverAt(uri, at(src, "v :=", i, 0))
+		if e != nil || h == nil || !strings.HasSuffix(h.Contents.Value, want) {
+			t.Errorf("declaration %d: %+v %+v, want suffix %q", i, h, e, want)
+		}
+	}
+	if s := c.stop(); s != 0 {
+		t.Errorf("status %d", s)
+	}
+}
+
 // A match arm's Copy binding is reported as what the arm makes it: an edit
 // binding where the arm writes it, a local where it only reads
 // (specs/match-bindings A5).

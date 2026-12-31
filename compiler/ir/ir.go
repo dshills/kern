@@ -158,6 +158,9 @@ type Local struct {
 	Type resolve.Type
 	Conv ast.Conv // ConvValue (owned), ConvOwn, ConvView, ConvEdit, ConvOut
 	Temp bool
+	// DeclID identifies the source symbol within its declaring function
+	// before inlining. Temporaries and captured slots have no declaration.
+	DeclID int `json:"-"`
 }
 
 // Value is an SSA temporary identified by index.
@@ -276,6 +279,7 @@ type Store struct {
 // the local becomes moved (spec §5.1); for a sub-place (take/replace, match
 // on an owned subject) the lowering immediately refills or destroys it.
 type Move struct {
+	Pos ast.Pos `json:"-"` // source order for ownership inspection before optimization
 	Dst *Value
 	Src Place
 }

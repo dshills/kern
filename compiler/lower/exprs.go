@@ -63,7 +63,7 @@ func (fl *fnLower) toValue(r operand, e ast.Expr) *ir.Value {
 			// never moved: it is second-class and dies with its call
 			fl.emit(&ir.Load{Dst: v, Place: r.pl, Pos: e.Span()})
 		} else {
-			fl.emit(&ir.Move{Dst: v, Src: r.pl})
+			fl.emit(&ir.Move{Dst: v, Src: r.pl, Pos: e.Span()})
 		}
 		if r.access != nil && r.ownsAccess {
 			fl.endAccess(r.access)
@@ -200,7 +200,7 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 			fl.fail(x.Pos, "move of unknown %s", x.Name)
 		}
 		v := fl.newValue(t)
-		fl.emit(&ir.Move{Dst: v, Src: ir.Place{Local: fl.local(sym)}})
+		fl.emit(&ir.Move{Dst: v, Src: ir.Place{Local: fl.local(sym)}, Pos: x.Pos})
 		return operand{val: v, owned: true}
 	case *ast.Copy:
 		r := fl.place(x.X)
@@ -224,7 +224,7 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 	case *ast.Take:
 		r := fl.place(x.Place)
 		v := fl.newValue(t)
-		fl.emit(&ir.Move{Dst: v, Src: r.pl})
+		fl.emit(&ir.Move{Dst: v, Src: r.pl, Pos: x.Pos})
 		fl.emit(&ir.Store{Place: r.pl, Src: fl.defaultValue(t, x.Pos)})
 		if r.access != nil && r.ownsAccess {
 			fl.endAccess(r.access)
@@ -237,7 +237,7 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 		r := fl.place(x.Place)
 		fl.release(mark)
 		v := fl.newValue(t)
-		fl.emit(&ir.Move{Dst: v, Src: r.pl})
+		fl.emit(&ir.Move{Dst: v, Src: r.pl, Pos: x.Pos})
 		fl.emit(&ir.Store{Place: r.pl, Src: nv})
 		if r.access != nil && r.ownsAccess {
 			fl.endAccess(r.access)

@@ -388,18 +388,20 @@ printf '%s\n' '{"schema_version":"0.6","command":"explain-ownership","files":["e
 The query selects declarations that intersect the range. A line that
 only uses a variable can return an empty `places` array. Each row lists
 the declaration's state, borrows and moves across concrete instances,
-the first static drop point and any function contract. A consume entry
-points to the declaration. An explicit drop points to the drop expression.
-An implicit scope cleanup points to the declaration.
+the static drop point and any function contract. Accesses follow source
+order, including moves. A consume entry still points to the declaration.
+When several paths destroy a value, `drop_at` prefers the first explicit
+drop or whole-value replacement in source order. An implicit cleanup
+alone points to the declaration. Reinitializing a moved local does not
+destroy the moved value.
 
 The [report](resolve/explain.kern) records access modes during lowering
 and reads cleanup from validated IR before inlining, even in release mode.
-Declaration IDs keep shadowed locals distinct. The native report omits
-synthetic cursor temporaries and reports a destructor receiver once.
-The [tests](../tests/selfhost_explain_test.go) compare source declarations
-and states across the run corpus and complete responses on focused cases.
-Full response parity remains open, including access ordering across
-branches and cleanup locations on paths with early returns.
+Both compilers use declaration IDs to keep shadowed locals distinct.
+They omit synthetic cursor temporaries and report the edit access for a
+destructor receiver once per instantiation. The
+[tests](../tests/selfhost_explain_test.go) compare every reported field
+across the run corpus and independently check source declarations and states.
 
 ### Inspecting effects
 

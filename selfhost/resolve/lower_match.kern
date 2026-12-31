@@ -122,7 +122,7 @@ impl Typing {
                         if self.borrowed_element(decl) {
                             if ctx.report.active {
                                 mode := self.symbols.as_view()[decl].convention
-                                ctx.report.record(self.local_root(f, subject), mode, binding_span(f, f.ast.child(names, j - start)))
+                                self.explain_borrow(f, subject, f.ast.child(names, j - start), mode, ctx.report)
                             }
                             ctx.aliases.push(Alias { decl: decl, addr: ptr })
                         } else {

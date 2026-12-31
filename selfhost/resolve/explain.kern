@@ -116,8 +116,6 @@ impl OwnershipReport {
             if row.access { return }
             if mode == 0usize {
                 if row.explicit_drop.End == 0usize { row.explicit_drop = site }
-            } else if mode == 3usize {
-                row.events.push(PlaceEvent { mode: mode, at: row.at })
             } else {
                 row.events.push(PlaceEvent { mode: mode, at: site })
             }
@@ -134,18 +132,15 @@ impl OwnershipReport {
             sym := c.symbols.as_view()[slot.Decl]
             with row := self.rows.at(pos - 1usize) {
                 row.contract_node = contract_id
-                if row.access && (sym.kind == syntax.N_PARAM || sym.kind == syntax.N_CAPREF) {
+                if sym.kind == syntax.N_DESTRUCTOR {
+                    row.events.push(PlaceEvent { mode: 2usize, at: row.at })
+                } else if row.access && (sym.kind == syntax.N_PARAM || sym.kind == syntax.N_CAPREF) {
                     row.events.push(PlaceEvent { mode: sym.convention, at: row.at })
                 }
-                if row.cleanup.End == 0usize {
-                    if slot.Dropped {
-                        row.cleanup = row.at
-                        if (sym.convention == 4usize && slot.FirstDrop.End != 0usize) ||
-                            (row.explicit_drop.End != 0usize && slot.FirstDrop.Start == row.explicit_drop.Start && slot.FirstDrop.End == row.explicit_drop.End) {
-                            row.cleanup = slot.FirstDrop
-                        }
-                    } else if row.explicit_drop.End != 0usize { row.cleanup = row.explicit_drop }
-                }
+                if slot.Dropped && row.cleanup.End == 0usize { row.cleanup = row.at }
+                row.note_drop(slot.Direct)
+                // A drop of a Copy value has no runtime instruction.
+                row.note_drop(row.explicit_drop)
             }
         }
     }
@@ -197,7 +192,7 @@ impl Typing {
             id := self.id(n)
             sym := self.symbols.as_view()[id]
             if sym.kind == syntax.N_PBIND && sym.origin != 0usize { id = sym.origin }
-            report.record(id, mode, ir_span(f, site))
+            report.record(id, mode, owner_span(f, site))
         }
     }
 }
@@ -226,6 +221,33 @@ impl PlaceEvent {
 }
 
 impl PlaceRow {
+    func note_drop(edit self, site: ir.Span) {
+        if site.End == 0usize { return }
+        if self.cleanup.End == 0usize || self.cleanup == self.at || site.Start < self.cleanup.Start {
+            self.cleanup = site
+        }
+    }
+
+    // Sort on the actual access before rendering consumes at the declaration.
+    // Events are normally already in order except across branches and calls.
+    func finish_events(edit self) {
+        for i in 1usize..self.events.len() {
+            j := i
+            site := self.events.as_view()[i].at
+            while j > 0usize {
+                prev := self.events.as_view()[j - 1usize].at
+                if prev.Start < site.Start || (prev.Start == site.Start && prev.End <= site.End) { break }
+                swap_at(self.events.as_edit(), j, j - 1usize)
+                j = j - 1usize
+            }
+        }
+        for i in 0usize..self.events.len() {
+            with event := self.events.at(i) {
+                if event.mode == 3usize { event.at = self.at }
+            }
+        }
+    }
+
     func write(view self, f: view[Unit], path: view[]u8, o: edit[str.String]) {
         o.push_str("{\"loc\":")
         place_location(path, self.at, o)
@@ -271,6 +293,7 @@ func finish_ownership(g: view[Graph], ctx: view[Lowering], program: view[ir.Prog
             report.frame = ir_span(f, def.node)
             report.finish_frame(f, def.node, program.Funcs.get(i), c)
         }
+        for i in 0usize..report.rows.len() { report.rows.at(i).finish_events() }
     }
 }
 

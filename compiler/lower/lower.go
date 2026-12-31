@@ -444,7 +444,7 @@ func (fl *fnLower) exit(list []*resolve.Symbol, upto int) {
 		for _, sym := range list {
 			if fr.syms[sym] && !seen[sym] {
 				seen[sym] = true
-				fl.dropSym(sym)
+				fl.dropSym(sym, sym.Pos)
 			}
 		}
 		for j := len(fr.accs) - 1; j >= 0; j-- {
@@ -459,7 +459,7 @@ func (fl *fnLower) exit(list []*resolve.Symbol, upto int) {
 	}
 	for _, sym := range list {
 		if !seen[sym] {
-			fl.dropSym(sym)
+			fl.dropSym(sym, sym.Pos)
 		}
 	}
 }
@@ -534,7 +534,7 @@ func (fl *fnLower) local(sym *resolve.Symbol) *ir.Local {
 	if loc, ok := fl.locals[sym]; ok {
 		return loc
 	}
-	loc := &ir.Local{ID: len(fl.f.Locals), Name: sym.Name, Type: fl.ty(sym.Type), Conv: sym.Conv}
+	loc := &ir.Local{ID: len(fl.f.Locals), Name: sym.Name, Type: fl.ty(sym.Type), Conv: sym.Conv, DeclID: sym.ID}
 	if sym.Kind == resolve.SymLocal {
 		loc.Conv = ast.ConvValue
 	}
@@ -556,6 +556,7 @@ func (l *lowerer) lowerFunc(f *ir.Func, p *pending) {
 		loc.ID = len(f.Locals)
 		f.Locals = append(f.Locals, loc)
 		if sym != nil {
+			loc.DeclID = sym.ID
 			fl.locals[sym] = loc
 			fl.bindSym(sym)
 			if pd.Conv == ast.ConvView || pd.Conv == ast.ConvEdit {
@@ -598,6 +599,7 @@ func (l *lowerer) lowerDestructor(f *ir.Func, p *pending) {
 	f.Locals = append(f.Locals, loc)
 	fl.pushFrame()
 	if self := l.info.Decls[d]; self != nil {
+		loc.DeclID = self.ID
 		fl.locals[self] = loc
 		fl.bindSym(self)
 		v := fl.newValue(&resolve.Access{Edit: true, Elem: n})
@@ -616,7 +618,7 @@ func sortBlocks(f *ir.Func) {
 }
 
 // dropSym emits the access end (with release) or drop for one symbol.
-func (fl *fnLower) dropSym(sym *resolve.Symbol) {
+func (fl *fnLower) dropSym(sym *resolve.Symbol, pos ast.Pos) {
 	if sym.Kind == resolve.SymAccess {
 		if v, ok := fl.accs[sym]; ok {
 			fl.endAccess(v)
@@ -627,7 +629,7 @@ func (fl *fnLower) dropSym(sym *resolve.Symbol) {
 		return // nothing to destroy: a closure parameter is its function and environment
 	}
 	loc := fl.local(sym)
-	fl.emitDrop(ir.Place{Local: loc}, loc.Type, sym.Pos)
+	fl.emitDrop(ir.Place{Local: loc}, loc.Type, pos)
 }
 
 // isClosure reports a closure type (spec §4): second-class, never owned.
@@ -900,6 +902,7 @@ func (fl *fnLower) closure(x *ast.ClosureExpr) operand {
 	}
 	for j, sym := range info.Params {
 		loc := cf.Params[len(info.Captures)+j]
+		loc.DeclID = sym.ID
 		loc.ID = len(cf.Locals)
 		cf.Locals = append(cf.Locals, loc)
 		fl2.locals[sym] = loc

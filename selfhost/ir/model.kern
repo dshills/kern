@@ -338,19 +338,23 @@ impl Function {
     }
 }
 
-// Source ownership inspection needs the first static cleanup of each
-// slot, including cleanups on return edges and output failure paths.
-struct OwnershipSlot { Decl: usize; Dropped: bool; FirstDrop: Span }
+// Preserve the earliest source drop or replacement even if a cleanup on
+// an early exit comes first in the instruction stream. An empty Direct
+// span with Dropped set denotes implicit cleanup only.
+struct OwnershipSlot { Decl: usize; Dropped: bool; Direct: Span }
 impl Function {
     func ownership_slots(view self) -> Vec[OwnershipSlot] {
         slots := Vec[OwnershipSlot].new()
         for slot in self.Slots.as_view() {
-            slots.push(OwnershipSlot { Decl: slot.decl, Dropped: false, FirstDrop: zero[Span]() })
+            slots.push(OwnershipSlot { Decl: slot.decl, Dropped: false, Direct: zero[Span]() })
         }
         for s in self.code.as_view() {
             if s.op == Drop {
                 with slot := slots.at(s.x) {
-                    if !slot.Dropped { slot.Dropped = true; slot.FirstDrop = s.at }
+                    slot.Dropped = true
+                    if !s.internal && s.at.End != 0usize && (slot.Direct.End == 0usize || s.at.Start < slot.Direct.Start) {
+                        slot.Direct = s.at
+                    }
                 }
             }
         }

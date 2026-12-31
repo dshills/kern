@@ -164,8 +164,8 @@ One place for every place that intersects the request `span` (`API_MISSING_SPAN`
 | `Loc` | `loc` | loc |  |
 | `Owner` | `owner` | loc |  |
 | `State` | `state` | string | `owned`, `moved`, `uninitialized` or `access`. |
-| `Accesses` | `accesses` | [`AccessEntry`] |  |
-| `DropAt` | `drop_at` | loc \| null | Where the static drop occurs, or `null`. |
+| `Accesses` | `accesses` | [`AccessEntry`] | In source order. A consume sorts at the move but points to the declaration. |
+| `DropAt` | `drop_at` | loc \| null | First explicit drop or whole-value replacement in source order, otherwise the declaration for implicit cleanup, or `null` if there is no drop. |
 | `Contract` | `contract` | `Contract` \| null | The contract block in scope, or `null`. |
 | `Label` | `label` | label |  |
 

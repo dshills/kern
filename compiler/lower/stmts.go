@@ -143,7 +143,7 @@ func (fl *fnLower) assign(s *ast.Assign) {
 		fl.outputPoint(outputWrite, target.pl, s.Pos)
 	} else {
 		for _, sym := range fl.l.info.Drops[s] {
-			fl.dropSym(sym)
+			fl.dropSym(sym, s.Pos)
 		}
 	}
 	if !output && fl.l.info.AssignDrop[s] {
@@ -248,7 +248,7 @@ func (fl *fnLower) match(s *ast.Match) {
 		if owned && r.pl.Local != nil && len(r.pl.Path) == 0 {
 			tmp = fl.newTemp(r.pl.Local.Type)
 			mv := fl.newValue(r.pl.Local.Type)
-			fl.emit(&ir.Move{Dst: mv, Src: r.pl})
+			fl.emit(&ir.Move{Dst: mv, Src: r.pl, Pos: s.Subject.Span()})
 			fl.emit(&ir.Store{Place: ir.Place{Local: tmp}, Src: mv})
 			fl.emit(&ir.Init{Place: ir.Place{Local: tmp}})
 			subj = ir.Place{Local: tmp}
