@@ -322,7 +322,7 @@ func (p *printer) decl(d ast.Decl) {
 		}
 		p.funcDeclLines(d)
 	case *ast.ConstDecl:
-		p.beforeItem(d.Start, d.End)
+		p.beforeItem(d.Start, p.expressionHeaderEnd(d.Value, d.End))
 		p.w("const ")
 		p.w(d.Name)
 		p.w(": ")
@@ -331,7 +331,7 @@ func (p *printer) decl(d ast.Decl) {
 		p.expr(d.Value)
 		p.afterItem(d.End)
 	case *ast.GlobalDecl:
-		p.beforeItem(d.Start, d.End)
+		p.beforeItem(d.Start, p.expressionHeaderEnd(d.Value, d.End))
 		p.w("thread_local ")
 		p.w(d.Name)
 		p.w(": ")
@@ -714,35 +714,46 @@ func (p *printer) block(b *ast.Block) {
 // ---- statements ----
 
 // headerEnd returns the end of a statement's header: the part before its
-// first nested block (including closure bodies and multi-line struct
+// first nested block (including closure bodies and multi-line
 // literals), or the whole statement when it has none.
 func (p *printer) headerEnd(s ast.Stmt) int {
 	switch s := s.(type) {
 	case *ast.If:
-		return s.Then.Start
+		return p.expressionHeaderEnd(s.Cond, s.Then.Start)
 	case *ast.While:
-		return s.Body.Start
+		return p.expressionHeaderEnd(s.Cond, s.Body.Start)
 	case *ast.For:
-		return s.Body.Start
+		return p.expressionHeaderEnd(s.Iter, s.Body.Start)
 	case *ast.With:
-		return s.Body.Start
+		return p.expressionHeaderEnd(s.Subject, s.Body.Start)
 	case *ast.Match:
-		return s.Subject.Span().End
+		return p.expressionHeaderEnd(s.Subject, s.Subject.Span().End)
 	case *ast.Unsafe:
 		return s.Body.Start
 	case *ast.Provide:
-		return s.Body.Start
+		return p.expressionHeaderEnd(s.Binds, s.Body.Start)
 	case *ast.Block:
 		return s.Start
 	}
-	end := s.Span().End
-	ast.Walk(s, func(n any) bool {
+	return p.expressionHeaderEnd(s, s.Span().End)
+}
+
+func (p *printer) expressionHeaderEnd(node any, end int) int {
+	if p.ci == len(p.comments) || p.comments[p.ci].Start >= end {
+		return end
+	}
+	ast.Walk(node, func(n any) bool {
 		switch x := n.(type) {
 		case *ast.ClosureExpr:
 			if x.Body != nil && x.Body.Start < end {
 				end = x.Body.Start
 			}
 			return true
+		case *ast.ArrayLit:
+			if x.Start < end && p.hasCommentIn(x.Start, x.End) {
+				end = x.Start
+				return true
+			}
 		case *ast.StructLit:
 			if x.End <= len(p.src) && bytes.IndexByte(p.src[x.Start:x.End], '\n') >= 0 {
 				if br := bytes.IndexByte(p.src[x.Type.End:x.End], '{'); br >= 0 {
@@ -851,7 +862,7 @@ func (p *printer) ifStmt(s *ast.If) {
 	switch e := s.Else.(type) {
 	case *ast.If:
 		p.w(" else ")
-		p.headerPending(e.Then.Start)
+		p.headerPending(p.headerEnd(e))
 		p.ifStmt(e)
 	case *ast.Block:
 		p.w(" else ")
@@ -1144,6 +1155,25 @@ func (p *printer) expr(e ast.Expr) {
 		p.structLit(e)
 	case *ast.ArrayLit:
 		p.w("[")
+		if p.hasCommentIn(e.Start, e.End) {
+			p.nl()
+			p.indent++
+			p.allowBlank = false
+			for i, el := range e.Elems {
+				span := el.Span()
+				p.beforeItem(span.Start, p.expressionHeaderEnd(el, span.End))
+				p.expr(el)
+				if i+1 < len(e.Elems) {
+					p.w(",")
+				}
+				p.afterItem(span.End)
+			}
+			p.flushBefore(e.End)
+			p.indent--
+			p.ind()
+			p.w("]")
+			return
+		}
 		for i, el := range e.Elems {
 			if i > 0 {
 				p.w(", ")
@@ -1190,7 +1220,7 @@ func (p *printer) structLit(e *ast.StructLit) {
 		p.indent++
 		p.allowBlank = false
 		for _, f := range e.Fields {
-			p.beforeItem(f.Start, f.End)
+			p.beforeItem(f.Start, p.expressionHeaderEnd(f.Value, f.End))
 			p.w(f.Name)
 			p.w(": ")
 			p.expr(f.Value)

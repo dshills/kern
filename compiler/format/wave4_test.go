@@ -89,3 +89,23 @@ func mk() -> S {
 		t.Fatalf("struct literal trailing comment moved before field:\n%s", sgot)
 	}
 }
+
+func TestArrayElementComments(t *testing.T) {
+	got := formatText(t, `module t
+func main() {
+    vals := [
+        // first pair
+        [
+            1u64, // one
+            2u64  // two
+        ], // pair
+        [3u64, 4u64]
+    ]
+}
+`)
+	for _, want := range []string{"// first pair\n        [", "1u64,  // one\n", "2u64  // two\n", "],  // pair\n", "[3u64, 4u64]"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in formatted array:\n%s", want, got)
+		}
+	}
+}
