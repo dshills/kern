@@ -149,7 +149,7 @@ func f(c: bool) -> u64 { var x: u64; if c { x = 1u64 } else { x = 2u64 }; return
 Rejected:
 ```kern
 module m
-func f(c: bool) -> u64 { var x: u64; if c { x = 1u64 }; return x }    // INIT_UNINITIALIZED_READ: x is uninitialized when c is false
+func f() -> u64 { var x: u64; return x }    // INIT_UNINITIALIZED_READ: x has no initial value
 ```
 
 ### Rule 5.1.8 — Whole-value initialization of locals
@@ -226,7 +226,7 @@ module m
 union E { Bad }
 func make(o: out Box[u64]) -> Result[(), E] { o = Box.new(1u64); return Ok(()) }
 func f() -> Result[(), E] { var b: Box[u64]; make(out b)?; return Ok(()) }
-func g() { var b: Box[u64]; match make(out b) { Ok(_) => {}; Err(_) => return; } }
+func g() { var b: Box[u64]; match make(out b) { Ok(v) => {}; Err(e) => return; } }
 ```
 Rejected:
 ```kern
@@ -234,7 +234,7 @@ module m
 union E { Bad }
 func make(o: out Box[u64]) -> Result[(), E] { o = Box.new(1u64); return Ok(()) }
 func f() -> Result[(), E] { var b: Box[u64]; r := make(out b); return Ok(()) }    // INIT_OUT_RESULT_UNHANDLED: result stored, not consumed by ? or match
-func g() { var b: Box[u64]; match make(out b) { Ok(_) => {}; Err(_) => {}; } }    // INIT_CONDITIONAL: b initialized on the Ok path only
+func g() { var b: Box[u64]; match make(out b) { Ok(v) => {}; Err(e) => {}; } }    // INIT_CONDITIONAL: b initialized on the Ok path only
 ```
 
 ### Rule 5.2.4 — Scalar and sequence access
@@ -268,18 +268,18 @@ func f(s: own Slot) { match move s { Full(b) => drop(b); Empty => {}; } }    // 
 ```
 
 ### Rule 5.3.2 — No reference locals
-There are no reference-typed `:=` locals. Binding a projection with `:=` is an error; write `with`, or consume the projection in the same statement.
+There are no reference-typed `:=` locals. For a `Copy` value, `:=` copies the projected value into an independent local. For a move-only value, use `with` to bind the access or consume the projection in the same statement.
 Diagnostics: `ACC_UNBOUND_PROJECTION`
 Accepted:
 ```kern
 module m
-struct Node { n: u64 }
+struct Node { n: u64; payload: Box[u64] }
 func f(p: edit[Pool[Node]], id: PoolId[Node]) { with e := p.at(id) { e.n = 1u64 } }
 ```
 Rejected:
 ```kern
 module m
-struct Node { n: u64 }
+struct Node { n: u64; payload: Box[u64] }
 func f(p: edit[Pool[Node]], id: PoolId[Node]) { e := p.at(id); e.n = 1u64 }    // ACC_UNBOUND_PROJECTION: at returns an access
 ```
 
@@ -408,7 +408,7 @@ func f(r: Raw) -> Result[u64, SpawnErr] { t := thread.spawn(work, r)?; return Ok
 ```
 
 ### Rule 5.5.3 — Scoped sharing
-`with s := thread.scope() { ... s.spawn(f, args...) ... }`: `s.spawn` returns `Result[Join[R], SpawnErr]` and `R` must be `Send`; on `Err`, `own` arguments have been destroyed, `view`/`edit` arguments are released, and no thread exists. Arguments is permitted to be `view` (requires `Share`), `edit` (requires `Send`) or `own` (requires `Send`). Every access passed to `s.spawn` is treated as live until the end of the enclosing `with s` block, which joins every thread it spawned before the block exits, including when a later `s.spawn` returns `Err`. Therefore each such access must be rooted in a variable or binding whose scope encloses the `with s` block; an access rooted in a variable or binding declared inside the block (including one from an inner `with`/`match`/`for`, whose release function would run before the join) is an error. This block-long extension is the only cross-thread borrow in the language. `Join[R].get(own self) -> R` blocks until that thread completes, inside or after the block; `Join[R]` is `Send`. At block exit the scope joins each thread; a live `Join[R]` stores the result for a later `get` or destroys it when destroyed, and a `Join[R]` destroyed earlier makes the scope destroy the result at the join. (Scoped parallel sum, evaluation §8.4.)
+`with s := thread.scope() { ... s.spawn(f, args...) ... }`: `s.spawn` returns `Result[Join[R], SpawnErr]` and `R` must be `Send`; on `Err`, `own` arguments have been destroyed, `view`/`edit` arguments are released, and no thread exists. Arguments may be `view` (requires `Share`), `edit` (requires `Send`) or `own` (requires `Send`). Every access passed to `s.spawn` is treated as live until the end of the enclosing `with s` block, which joins every thread it spawned before the block exits, including when a later `s.spawn` returns `Err`. The underlying storage must outlive the scope. An inner `with` can name a slice of an outer parameter, provided no release runs before the join. Storage created inside the scope or protected by a guard released before the join cannot be borrowed by the thread. This block-long extension is the only cross-thread borrow in the language. `Join[R].get(own self) -> R` blocks until that thread completes, inside or after the block; `Join[R]` is `Send`. At block exit the scope joins each thread; a live `Join[R]` stores the result for a later `get` or destroys it when destroyed, and a `Join[R]` destroyed earlier makes the scope destroy the result at the join. (Scoped parallel sum, evaluation §8.4.)
 Diagnostics: `ACC_LIVE_ACROSS_SPAWN`, `SHARE_NOT_SHARE`
 Accepted:
 ```kern
@@ -435,14 +435,23 @@ Rejected:
 module par
 struct Raw { p: RawPtr[u8] }
 func peek(r: view[Raw]) {}
-func sum_part(data: view[]u64) -> u64 { total := 0u64; for b in data { total = total + b }; return total }
-func par_sum(data: view[]u64, raw: Raw) -> Result[u64, SpawnErr] {
+func share_raw(raw: Raw) -> Result[(), SpawnErr] {
     with s := thread.scope() {
-        j := s.spawn(peek, raw)?                                 // SHARE_NOT_SHARE: a view of Raw crosses threads
-        var a: Join[u64]
-        with lo := data[0:2] { a = s.spawn(sum_part, lo)? }      // ACC_LIVE_ACROSS_SPAWN: lo ends before the scope joins
-        b := s.spawn(sum_part, data[2:4])?
-        return Ok(a.get() + b.get())
+        j := s.spawn(peek, raw)?    // SHARE_NOT_SHARE: Raw contains a raw pointer
+        return Ok(())
+    }
+}
+```
+
+Rejected:
+```kern
+module par
+func sum_part(data: view[]u64) -> u64 { total := 0u64; for b in data { total = total + b }; return total }
+func borrow_local() -> Result[u64, SpawnErr] {
+    with s := thread.scope() {
+        data := Vec[u64].new()
+        j := s.spawn(sum_part, data.as_view())?    // ACC_LIVE_ACROSS_SPAWN: data is local to the scope
+        return Ok(j.get())
     }
 }
 ```
@@ -594,8 +603,8 @@ Rejected:
 // In a dependency module under "dependencies": ["clock"]
 module dep
 import "std/io"
-func read_secret() {
-    _ := io.read_file("/etc/hosts")   // CAP_DENIED: module "dep" uses capability "fs"
+func ReadSecret() {
+    result := io.read_file("/etc/hosts")   // CAP_DENIED: module "dep" uses capability "fs"
 }
 ```
 
@@ -693,4 +702,4 @@ func at_mid(xs: view[]u64) -> u64 {
 ## Trap handlers
 A trap (§6) runs no destructors and no release functions, unwinds no frames, and must not be caught or resumed. `trap.set_handler(f: func(view TrapInfo)) -> func(view TrapInfo)` installs `f` process-wide as a single atomic `seq_cst` exchange and returns the previously installed handler; a trapping thread selects the handler by one `seq_cst` load at the moment of the trap, runs it at most once, and then terminates (halt in freestanding mode, process abort in hosted mode). A trap inside the handler terminates immediately. **Handler obligation (ADR-012):** a custom handler is a trusted boundary. It may run in signal context on an interrupted thread (a hosted stack trap is a guard-page fault), so it must not allocate, take a lock, spawn, perform buffered I/O, or call FFI or a custom allocator that does any of these; the guaranteed-safe operations are the runtime's unbuffered `print_*` output, atomics, and computation on `TrapInfo` and pre-existing data. The obligation applies to every trap kind and the runtime performs no checks for it: a violation may deadlock the process or trap a second time, in which case the nested-trap path terminates it by `SIGABRT`; memory safety is unaffected. **The default handler's record** is one line on standard error (the console in freestanding mode): `{"trap":{"kind":K,"file":F,"span":{"start":S,"end":E},"line":L,"col":C,"thread":T}}`, where `S` and `E` are byte offsets in `F`, `L` is the 1-based line of byte `S` and `C` its 1-based byte column. `L` and `C` are 0 when the program has no line table for `F`, when `S` is past the file's end, and for the span 0-0, which stands for "no location". The interpreter and the two runtimes write the same record for the same trap. **Backtrace:** a hosted native program run with `KERN_BACKTRACE=1`, or built with `--backtrace` and not run with `KERN_BACKTRACE=0`, follows the record with one line `{"backtrace":{"thread":T,"frames":[{"function":N,"file":F,"line":L},...]}}`: the kern functions on the trapping thread's stack, innermost first, each with its qualified name and its declaration's file and line, at most 64 (then `"truncated":true` follows `frames`). Library and C frames are left out, and a function the optimizer inlined has no frame of its own; a debug build made with `--backtrace` keeps every user function's frame, so its line lists the calls as written. `kern run --backtrace` makes the interpreter write a line of the same shape. A custom handler gets no backtrace (`specs/runtime` RE1 to RE3).
 
-**Obligation on custom handlers (ADR-012).** A custom trap handler is a documented trusted-boundary obligation, not a runtime-enforced restriction. The handler is permitted to run in signal context on an interrupted thread (for example after a stack trap taken while the thread holds a `Mutex` or is in the middle of buffered output), so it must not allocate, take a lock, spawn, perform buffered I/O, or call FFI or a custom allocator that does any of these. The only guaranteed-safe operations are `write(2)`-based unbuffered output, atomics, and computation on `TrapInfo` and pre-existing data. The obligation applies uniformly to every trap kind (`bounds`, `overflow`, `div_zero`, `shift`, `conversion`, `generation`, `vacant`, `identity`, `disjoint`, `oom`, `stack`, `explicit`, `unreachable`), and the runtime performs no checks for it. Violating it is permitted to deadlock the process or trap a second time, in which case the nested-trap path terminates the process; memory safety is unaffected. The default handler and `std/testing.console_trap_handler` satisfy the obligation by construction. The trap handler is the only cleanup hook: programs that must flush or release external resources on failure do so there, within this obligation, without relying on destructors.
+**Obligation on custom handlers (ADR-012).** A custom trap handler is a documented trusted-boundary obligation, not a runtime-enforced restriction. The handler is permitted to run in signal context on an interrupted thread (for example after a stack trap taken while the thread holds a `Mutex` or is in the middle of buffered output), so it must not allocate, take a lock, spawn, perform buffered I/O, or call FFI or a custom allocator that does any of these. The only guaranteed-safe operations are `write(2)`-based unbuffered output, atomics, and computation on `TrapInfo` and pre-existing data. The obligation applies uniformly to every trap kind (`bounds`, `overflow`, `div_zero`, `shift`, `conversion`, `generation`, `vacant`, `identity`, `disjoint`, `oom`, `stack`, `explicit`, `unreachable`), and the runtime performs no checks for it. Violating it is permitted to deadlock the process or trap a second time, in which case the nested-trap path terminates the process; memory safety is unaffected. The default handler satisfies the obligation by construction. The trap handler is the only cleanup hook: programs that must flush or release external resources on failure do so there, within this obligation, without relying on destructors.

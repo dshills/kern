@@ -6,6 +6,7 @@ same in the interpreter, in a native build and on a freestanding target.
 The contract is `specs/std-regex/SPEC.md`; this page is the short form.
 
 ```kern
+module demo
 import "std/regex"
 
 func main() -> i32 {

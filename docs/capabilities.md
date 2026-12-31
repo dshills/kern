@@ -104,8 +104,8 @@ func test_stamp() {
     mfs := io.MemFs.new()
     provide { time.clock = fc, io.fs = mfs } {
         match save_stamp("log.txt") {
-            Ok(_) => { }
-            Err(_) => trap()
+            Ok(v) => { }
+            Err(e) => trap()
         }
         expect(fs.exists("log.txt"))
     }
