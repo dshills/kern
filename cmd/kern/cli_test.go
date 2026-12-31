@@ -630,3 +630,38 @@ func TestBuildHelp(t *testing.T) {
 		}
 	}
 }
+
+// Capture the actual driver options without depending on a specific
+// instruction selection or assembler syntax.
+func TestEmitAsmOptimization(t *testing.T) {
+	dir := t.TempDir()
+	const driver = `#!/bin/sh
+args="$*"
+while [ "$#" -gt 1 ]; do
+    if [ "$1" = "-o" ]; then echo "$args" > "$2"; exit 0; fi
+    shift
+done
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(dir, "clang"), []byte(driver), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	hello := filepath.Join("..", "..", "tests", "run", "hello.kern")
+	for _, tc := range []struct{ opt, level string }{{"debug", "-O0"}, {"release", "-O2"}} {
+		code, resp, _ := runWith(t, []string{"emit-asm", "--opt=" + tc.opt, hello}, "")
+		if code != 0 || !resp.OK {
+			t.Fatalf("%s: %+v", tc.opt, resp)
+		}
+		args := strings.Fields(resp.Result.(map[string]any)["asm"].(string))
+		var levels []string
+		for _, arg := range args {
+			if strings.HasPrefix(arg, "-O") {
+				levels = append(levels, arg)
+			}
+		}
+		if len(levels) != 1 || levels[0] != tc.level {
+			t.Errorf("%s: expected %s, got %v", tc.opt, tc.level, levels)
+		}
+	}
+}

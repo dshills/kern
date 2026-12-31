@@ -1305,3 +1305,15 @@ Ten harness rounds with matching checksums (Clang 18.1.3, lock specifies
 Kern 69.7 / 97.5 / 1046.3, Rattle 85.0 / 113.2 / 1186.8, Blood
 11.2 / 11.1 / 907.5, Go 42.9 / 42.4 / 594.0, C 20.6 / 24.9 / 800.6.
 Rattle still leads all three. The queue does not exercise the mutex.
+
+### Assembly inspection in the Go bootstrap compiler
+
+A recording Clang driver confirmed that both debug and release emit-asm
+used -O1. Release inspection also missed release prelude selection and
+optimization passes. Share native program preparation and optimization
+level selection with build, retaining inspection without a main function.
+The self-hosted compiler already selected its native flags. Real Clang
+produced distinct debug and release assembly for tests/run/bitset_ops.kern
+on Linux x86-64 and macOS arm64. Both cmd/kern and compiler/backend/native
+test suites passed on both hosts. This improves profiling accuracy.
+Single-module assembly can still differ from a partitioned executable.

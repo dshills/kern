@@ -208,8 +208,8 @@ func classifyChecks(classify analysis.Classifier, prog *resolve.Program, srcs []
 	return res, nil
 }
 
-func emitAsm(req Request, wire, _ string, srcs []*source.File, stdout, stderr io.Writer) int {
-	asm, ds, err := native.EmitAsm(srcs, req.Target)
+func emitAsm(req Request, wire, level string, srcs []*source.File, stdout, stderr io.Writer) int {
+	asm, ds, err := native.EmitAsmWithOptions(srcs, native.Options{Triple: req.Target, Opt: level})
 	if err != nil {
 		return internal(req, wire, &InternalError{Err: err}, stdout, stderr)
 	}

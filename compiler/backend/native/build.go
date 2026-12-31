@@ -168,7 +168,7 @@ func Available() bool {
 // Build compiles srcs to the executable at out. Diagnostics are the user's
 // errors; the error is a toolchain or backend failure.
 func Build(srcs []*source.File, out string, opts Options) ([]diag.Diagnostic, error) {
-	_, mod, ds, err := prepare(srcs, opts, false)
+	_, mod, ds, err := prepare(srcs, opts, false, check.Entry)
 	if err != nil || len(ds) > 0 {
 		return ds, err
 	}
@@ -179,12 +179,12 @@ func Build(srcs []*source.File, out string, opts Options) ([]diag.Diagnostic, er
 // session can retain the checked declarations and reuse validated bodies
 // on the next edit before calling BuildModule.
 func Prepare(srcs []*source.File, opts Options) (*resolve.Program, *ir.Module, []diag.Diagnostic, error) {
-	return prepare(srcs, opts, opts.Opt == "debug")
+	return prepare(srcs, opts, opts.Opt == "debug", check.Entry)
 }
 
-func prepare(srcs []*source.File, opts Options, incremental bool) (*resolve.Program, *ir.Module, []diag.Diagnostic, error) {
+func prepare(srcs []*source.File, opts Options, incremental bool, entry func(*resolve.Program) []diag.Diagnostic) (*resolve.Program, *ir.Module, []diag.Diagnostic, error) {
 	prog := resolve.ResolveWithTokens(srcs, opts.Opt == "release", opts.Tokens)
-	mod, ds := frontend.Lower(prog, check.Entry, lower.Options{Incremental: incremental})
+	mod, ds := frontend.Lower(prog, entry, lower.Options{Incremental: incremental})
 	if len(ds) > 0 {
 		return nil, nil, ds, nil
 	}
@@ -249,10 +249,9 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 	// Debug compiles user IR at -O0 for fast build turnaround while keeping
 	// the cached C runtime compiled at -O1 (-O2 in release) so runtime helpers
 	// remain fast and runtime cache keys are unchanged.
-	progLevel := "-O0"
+	progLevel := programLevel(opts.Opt)
 	rtLevel := "-O1"
 	if opts.Opt == "release" {
-		progLevel = "-O2"
 		rtLevel = "-O2"
 	}
 	// the runtime's own flags, everything its object depends on; frame
@@ -725,26 +724,31 @@ func filesUnchanged(lines string) bool {
 	return true
 }
 
-// EmitAsm compiles srcs to target assembly text (the emit-asm command).
+func programLevel(level string) string {
+	if level == "release" {
+		return "-O2"
+	}
+	return "-O0"
+}
+
+// EmitAsm emits debug assembly for the given target.
 func EmitAsm(srcs []*source.File, triple string) (string, []diag.Diagnostic, error) {
-	prog := resolve.Resolve(srcs)
-	if len(prog.Diags) > 0 {
-		return "", prog.Diags, nil
+	return EmitAsmWithOptions(srcs, Options{Triple: triple, Opt: "debug"})
+}
+
+// EmitAsmWithOptions follows the native build pipeline for the requested
+// triple and optimization level. Assembly inspection also accepts libraries,
+// so it skips the executable entry check and emits a single module.
+func EmitAsmWithOptions(srcs []*source.File, opts Options) (string, []diag.Diagnostic, error) {
+	_, mod, ds, err := prepare(srcs, opts, false, nil)
+	if err != nil || len(ds) != 0 {
+		return "", ds, err
 	}
-	if ds := check.Check(prog); len(ds) > 0 {
-		return "", ds, nil
-	}
-	mod, ds := lower.Lower(prog)
-	if len(ds) > 0 {
-		return "", ds, nil
-	}
-	if err := opt.Run(mod, opt.Options{}); err != nil {
-		return "", nil, fmt.Errorf("ir: %v", err)
-	}
+	triple := opts.Triple
 	if triple == "" {
 		triple = HostTriple()
 	}
-	text, errs := llvm.Emit(mod, triple)
+	text, errs := llvm.EmitWith(mod, llvm.Options{Triple: triple, Release: opts.Opt == "release"})
 	if len(errs) > 0 {
 		return "", nil, fmt.Errorf("backend: %v", errs[0])
 	}
@@ -762,7 +766,7 @@ func EmitAsm(srcs []*source.File, triple string) (string, []diag.Diagnostic, err
 	if err := os.WriteFile(ll, []byte(text), 0o644); err != nil {
 		return "", nil, err
 	}
-	args := []string{"-O1", "-Wno-override-module", "-ffp-model=strict", "-S", "-o", asm, ll}
+	args := []string{programLevel(opts.Opt), "-Wno-override-module", "-ffp-model=strict", "-fno-omit-frame-pointer", "-S", "-o", asm, ll}
 	if triple != HostTriple() {
 		args = append(args, "-target", triple)
 	}
