@@ -1,0 +1,364 @@
+// std/histogram: safe fixed-bucket frequency counts over caller-specified
+// strictly increasing `i64` boundaries. Imported with `import "std/histogram"`.
+//
+// Bucket semantics and inclusive edge behavior:
+// - A histogram is configured with `k >= 1` strictly increasing `i64` upper
+//   boundaries `b[0] < b[1] < ... < b[k - 1]`.
+// - Those `k` boundaries define `k + 1` fixed buckets indexed `0..=k`:
+//   - Bucket `0`: `x <= b[0]`, i.e., `(-inf, b[0]]` (upper-inclusive).
+//   - Bucket `i` (`1 <= i < k`): `b[i - 1] < x <= b[i]`, i.e.,
+//     `(b[i - 1], b[i]]` (lower-exclusive, upper-inclusive).
+//   - Bucket `k` (the overflow bucket, `overflow_index() == k`):
+//     `x > b[k - 1]`, i.e., `(b[k - 1], +inf)`.
+// - Every boundary `b[i]` belongs to bucket `i` (inclusive upper edge). A
+//   value `b[i] + 1` belongs to bucket `i + 1` (or the overflow bucket `k`
+//   when `i == k - 1`).
+// - Every `i64` observation maps to exactly one bucket in `O(log k)` time
+//   using `<` comparisons only (`std/search.lower_bound`), with no boundary
+//   subtraction and no signed integer overflow even at `i64` min/max.
+// - If `b[0] == i64_min`, bucket `0` counts only `x == i64_min`.
+// - If `b[k - 1] == i64_max`, no `i64` exceeds `b[k - 1]`, so `overflow()`
+//   remains `0`.
+//
+// Overflow handling:
+// - Value overflow: observations strictly greater than `b[k - 1]` are counted
+//   in the dedicated overflow bucket (`overflow()`, `counts()[overflow_index()]`)
+//   and included in `total()`.
+// - Counter overflow: all bucket counts and `total()` are exact `u64` values
+//   maintaining `total() == sum(counts()) <= u64_max`. Recording and merging
+//   pre-check `checked_add[u64]` against `total()` before mutating any bucket;
+//   if an operation would exceed `u64_max`, it returns `Err(CountOverflow)`
+//   and leaves the histogram completely unchanged.
+//
+// Scope and allocation:
+// - `std/histogram` records only exact frequency and cumulative bucket counts.
+//   It intentionally does not duplicate `std/stats.Summary` (mean, min, max,
+//   M2, variance, stddev); pair `Histogram` with `std/stats.Summary` when
+//   online moments are also needed.
+// - Only `Histogram.new`, `Histogram.from_slice`, and `Histogram.try_clone`
+//   allocate, and all three return `Err(NoMemory)` on allocation failure.
+//   Every recording, merging, reset, and query operation performs zero heap
+//   allocations.
+module histogram
+
+import "std/search"
+
+// HistogramErr reports why a histogram could not be constructed, updated,
+// merged, or cloned. Every error leaves an existing `Histogram` unchanged.
+union HistogramErr {
+    // No boundaries were provided; a histogram requires at least one upper
+    // boundary.
+    EmptyBounds
+    // `bounds[at] <= bounds[at - 1]`; boundaries must be strictly increasing.
+    // `at` is the first offending index (`at >= 1`).
+    NotIncreasing(usize)
+    // Backing storage could not be allocated (or `len(bounds) + 1` exceeds
+    // `usize` max).
+    NoMemory
+    // Adding observations or merging would overflow a `u64` count.
+    CountOverflow
+    // Merging two histograms whose boundary arrays differ in length or value.
+    IncompatibleBounds
+}
+
+// Bucket describes one fixed bucket of a `Histogram`.
+// `lower` is the exclusive lower bound (`None` for bucket 0).
+// `upper` is the inclusive upper bound (`None` for the overflow bucket).
+// `count` is the number of observations recorded in this bucket.
+struct Bucket {
+    lower: Option[i64]
+    upper: Option[i64]
+    count: u64
+}
+
+func less_i64(a: i64, b: i64) -> bool {
+    return a < b
+}
+
+// check_bounds validates that `bounds` is non-empty and strictly increasing.
+// Returns `Err(EmptyBounds)` if `len(bounds) == 0`, or `Err(NotIncreasing(i))`
+// at the first index `i >= 1` where `bounds[i] <= bounds[i - 1]`.
+func check_bounds(bounds: view[]i64) -> Result[(), HistogramErr] {
+    n := len(bounds)
+    if n == 0usize { return Err(EmptyBounds) }
+    var prev: i64 = bounds[0usize]
+    for i in 1usize..n {
+        cur := bounds[i]
+        if cur <= prev { return Err(NotIncreasing(i)) }
+        prev = cur
+    }
+    return Ok(())
+}
+
+// valid_bounds reports whether `bounds` is non-empty and strictly increasing.
+func valid_bounds(bounds: view[]i64) -> bool {
+    match check_bounds(bounds) {
+        Ok(u) => return true
+        Err(e) => return false
+    }
+}
+
+// Histogram holds fixed strictly increasing `i64` upper boundaries and `u64`
+// frequency counts for `len(bounds) + 1` buckets (including one overflow
+// bucket for values strictly greater than the highest boundary).
+//
+// Invariants maintained by all methods:
+// - `len(bounds_buf) >= 1` and `bounds_buf` is strictly increasing.
+// - `len(counts_buf) == len(bounds_buf) + 1`.
+// - `n == sum(counts_buf)` and `n <= u64_max`.
+struct Histogram nocopy {
+    bounds_buf: Vec[i64]
+    counts_buf: Vec[u64]
+    n: u64
+}
+
+impl Histogram {
+    // new allocates an empty histogram with the given strictly increasing
+    // upper boundaries and `len(bounds) + 1` zero-initialized buckets.
+    // Returns `Err(EmptyBounds)`, `Err(NotIncreasing(i))`, or `Err(NoMemory)`.
+    func new(bounds: view[]i64) -> Result[Histogram, HistogramErr] {
+        check_bounds(bounds)?
+        k := len(bounds)
+        var nbuckets: usize = 0usize
+        match checked_add(k, 1usize) {
+            Some(v) => nbuckets = v
+            None => return Err(NoMemory)
+        }
+        var b: Vec[i64] = Vec[i64].new()
+        match Vec[i64].try_with_capacity(k) {
+            Ok(v) => b = v
+            Err(e) => return Err(NoMemory)
+        }
+        match b.try_extend(bounds) {
+            Ok(u) => { }
+            Err(e) => return Err(NoMemory)
+        }
+        c := Vec[u64].new()
+        match c.try_resize(nbuckets, 0u64) {
+            Ok(u) => { }
+            Err(e) => return Err(NoMemory)
+        }
+        return Ok(Histogram { bounds_buf: b, counts_buf: c, n: 0u64 })
+    }
+
+    // from_slice constructs a histogram with `bounds` and records every value
+    // in `values`.
+    func from_slice(bounds: view[]i64, values: view[]i64) -> Result[Histogram, HistogramErr] {
+        h := Histogram.new(bounds)?
+        h.record_slice(values)?
+        return Ok(h)
+    }
+
+    // try_clone returns an independent copy of `self` with identical
+    // boundaries and bucket counts, or `Err(NoMemory)` on allocation failure.
+    func try_clone(view self) -> Result[Histogram, HistogramErr] {
+        var b: Vec[i64] = Vec[i64].new()
+        with sb := self.bounds_buf.as_view() {
+            match Vec[i64].try_with_capacity(len(sb)) {
+                Ok(v) => b = v
+                Err(e) => return Err(NoMemory)
+            }
+            match b.try_extend(sb) {
+                Ok(u) => { }
+                Err(e) => return Err(NoMemory)
+            }
+        }
+        var c: Vec[u64] = Vec[u64].new()
+        with sc := self.counts_buf.as_view() {
+            match Vec[u64].try_with_capacity(len(sc)) {
+                Ok(v) => c = v
+                Err(e) => return Err(NoMemory)
+            }
+            match c.try_extend(sc) {
+                Ok(u) => { }
+                Err(e) => return Err(NoMemory)
+            }
+        }
+        return Ok(Histogram { bounds_buf: b, counts_buf: c, n: self.n })
+    }
+
+    // bounds returns the strictly increasing upper boundaries (`len >= 1`).
+    func bounds(view self) -> view[]i64 {
+        return self.bounds_buf.as_view()
+    }
+
+    // counts returns all `len(bounds) + 1` bucket frequency counts in bucket
+    // order. `counts()[0..len(bounds)]` are the bounded buckets and
+    // `counts()[overflow_index()]` is the overflow bucket.
+    func counts(view self) -> view[]u64 {
+        return self.counts_buf.as_view()
+    }
+
+    // bucket_count returns the total number of buckets (`len(bounds) + 1`),
+    // including the overflow bucket.
+    func bucket_count(view self) -> usize {
+        return self.counts_buf.len()
+    }
+
+    // overflow_index returns the index of the overflow bucket in `counts()`,
+    // equal to `len(self.bounds())`.
+    func overflow_index(view self) -> usize {
+        return self.bounds_buf.len()
+    }
+
+    // overflow returns the count of observations strictly greater than the
+    // highest boundary.
+    func overflow(view self) -> u64 {
+        return self.counts_buf.as_view()[self.bounds_buf.len()]
+    }
+
+    // total returns the sum of all bucket counts, including overflow.
+    func total(view self) -> u64 {
+        return self.n
+    }
+
+    // is_empty reports whether no observations have been recorded.
+    func is_empty(view self) -> bool {
+        return self.n == 0u64
+    }
+
+    // bucket_of returns the bucket index `0..=overflow_index()` that `value`
+    // maps to under upper-inclusive boundary rules. Never allocates or traps.
+    func bucket_of(view self, value: i64) -> usize {
+        return search.lower_bound[i64](self.bounds_buf.as_view(), value, less_i64)
+    }
+
+    // count_at returns `Some(count)` for bucket `index`, or `None` when
+    // `index >= self.bucket_count()`.
+    func count_at(view self, index: usize) -> Option[u64] {
+        with c := self.counts_buf.as_view() {
+            if index >= len(c) { return None }
+            return Some(c[index])
+        }
+    }
+
+    // bucket returns the bounds and count for bucket `index`, or `None` when
+    // `index >= self.bucket_count()`.
+    func bucket(view self, index: usize) -> Option[Bucket] {
+        with b := self.bounds_buf.as_view() {
+            with c := self.counts_buf.as_view() {
+                if index >= len(c) { return None }
+                var lo: Option[i64] = None
+                if index > 0usize {
+                    lo = Some(b[index - 1usize])
+                }
+                var hi: Option[i64] = None
+                if index < len(b) {
+                    hi = Some(b[index])
+                }
+                return Some(Bucket { lower: lo, upper: hi, count: c[index] })
+            }
+        }
+    }
+
+    // cumulative_at returns the cumulative count of buckets `0..=index`, or
+    // `None` when `index >= self.bucket_count()`.
+    // For `index < len(self.bounds())`, this is the exact count of recorded
+    // observations `<= self.bounds()[index]`. For `index == overflow_index()`,
+    // this equals `self.total()`.
+    func cumulative_at(view self, index: usize) -> Option[u64] {
+        with c := self.counts_buf.as_view() {
+            if index >= len(c) { return None }
+            var sum: u64 = 0u64
+            for i in 0usize..index + 1usize {
+                sum = sum + c[i]
+            }
+            return Some(sum)
+        }
+    }
+
+    // record adds one observation of `value` to its bucket and returns the
+    // bucket index (`0..=overflow_index()`).
+    // Returns `Err(CountOverflow)` without modifying `self` if `self.total()`
+    // is already `u64` max.
+    func record(edit self, value: i64) -> Result[usize, HistogramErr] {
+        return self.record_count(value, 1u64)
+    }
+
+    // record_count adds `count` observations of `value` to its bucket and
+    // returns the bucket index (`0..=overflow_index()`).
+    // When `count == 0`, returns `Ok(bucket_of(value))` without modifying
+    // counts and never overflows. If `self.total() + count` would overflow
+    // `u64`, returns `Err(CountOverflow)` and leaves `self` unchanged.
+    func record_count(edit self, value: i64, count: u64) -> Result[usize, HistogramErr] {
+        idx := self.bucket_of(value)
+        if count == 0u64 { return Ok(idx) }
+        var next_total: u64 = 0u64
+        match checked_add(self.n, count) {
+            Some(t) => next_total = t
+            None => return Err(CountOverflow)
+        }
+        with c := self.counts_buf.at(idx) {
+            c = c + count
+        }
+        self.n = next_total
+        return Ok(idx)
+    }
+
+    // record_slice atomically incorporates every value in `values`.
+    // If `self.total() + len(values)` would overflow `u64`, returns
+    // `Err(CountOverflow)` and leaves `self` completely unchanged.
+    func record_slice(edit self, values: view[]i64) -> Result[(), HistogramErr] {
+        add := u64(len(values))
+        if add == 0u64 { return Ok(()) }
+        var next_total: u64 = 0u64
+        match checked_add(self.n, add) {
+            Some(t) => next_total = t
+            None => return Err(CountOverflow)
+        }
+        with b := self.bounds_buf.as_view() {
+            with c := self.counts_buf.as_edit() {
+                for v in values {
+                    idx := search.lower_bound[i64](b, v, less_i64)
+                    c[idx] = c[idx] + 1u64
+                }
+            }
+        }
+        self.n = next_total
+        return Ok(())
+    }
+
+    // merge adds every bucket count from `other` into `self` in place.
+    // Boundary compatibility is checked first: if `self.bounds()` and
+    // `other.bounds()` differ in length or value, returns
+    // `Err(IncompatibleBounds)` (even if either histogram is empty) and leaves
+    // `self` unchanged.
+    // If `self.total() + other.total()` would overflow `u64`, returns
+    // `Err(CountOverflow)` and leaves `self` unchanged.
+    func merge(edit self, other: view[Histogram]) -> Result[(), HistogramErr] {
+        with sb := self.bounds_buf.as_view() {
+            with ob := other.bounds_buf.as_view() {
+                if len(sb) != len(ob) { return Err(IncompatibleBounds) }
+                for i in 0usize..len(sb) {
+                    if sb[i] != ob[i] { return Err(IncompatibleBounds) }
+                }
+            }
+        }
+        var next_total: u64 = 0u64
+        match checked_add(self.n, other.n) {
+            Some(t) => next_total = t
+            None => return Err(CountOverflow)
+        }
+        if other.n == 0u64 { return Ok(()) }
+        with oc := other.counts_buf.as_view() {
+            with sc := self.counts_buf.as_edit() {
+                for i in 0usize..len(sc) {
+                    sc[i] = sc[i] + oc[i]
+                }
+            }
+        }
+        self.n = next_total
+        return Ok(())
+    }
+
+    // reset zeroes all bucket counts and `total()` while retaining the fixed
+    // boundaries and allocated storage. Never allocates or fails.
+    func reset(edit self) {
+        with sc := self.counts_buf.as_edit() {
+            for i in 0usize..len(sc) {
+                sc[i] = 0u64
+            }
+        }
+        self.n = 0u64
+    }
+}

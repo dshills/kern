@@ -1,0 +1,573 @@
+//! phase: 6
+//! expect: output
+//! test-hooks: true
+// std/histogram: fixed-bucket frequency counts over caller-specified strictly
+// increasing i64 boundaries, covering validation errors, upper-inclusive edge
+// behavior, i64 min/max extremes, value overflow bucket, u64 counter overflow
+// atomicity, merge/clone/reset, allocation failure, zero-allocation updates,
+// and a 256-boundary linear-scan oracle.
+module run
+import "std/histogram"
+
+func err_name(e: histogram.HistogramErr) {
+    match e {
+        EmptyBounds => print_str("EmptyBounds")
+        NotIncreasing(at) => {
+            print_str("NotIncreasing(")
+            print_u64(u64(at))
+            print_str(")")
+        }
+        NoMemory => print_str("NoMemory")
+        CountOverflow => print_str("CountOverflow")
+        IncompatibleBounds => print_str("IncompatibleBounds")
+    }
+}
+
+func print_opt_i64(o: Option[i64]) {
+    match o {
+        Some(v) => print_i64(v)
+        None => print_str("none")
+    }
+}
+
+func print_opt_u64(o: Option[u64]) {
+    match o {
+        Some(v) => print_u64(v)
+        None => print_str("none")
+    }
+}
+
+func print_counts(h: view[histogram.Histogram]) {
+    print_str("[")
+    with cs := h.counts() {
+        for i in 0usize..len(cs) {
+            if i > 0usize { print_str(",") }
+            print_u64(cs[i])
+        }
+    }
+    print_str("] total=")
+    print_u64(h.total())
+    print_str(" ovf=")
+    print_u64(h.overflow())
+    print_str(" empty=")
+    print_bool(h.is_empty())
+}
+
+func print_bucket(label: view[]u8, ob: Option[histogram.Bucket]) {
+    print_str(label)
+    print_str("=")
+    match ob {
+        None => print_str("none")
+        Some(b) => {
+            print_str("(")
+            print_opt_i64(b.lower)
+            print_str(",")
+            print_opt_i64(b.upper)
+            print_str("]:")
+            print_u64(b.count)
+        }
+    }
+}
+
+func check_err_case(label: view[]u8, bounds: view[]i64) {
+    print_str(label)
+    print_str(" valid=")
+    print_bool(histogram.valid_bounds(bounds))
+    print_str(" chk=")
+    match histogram.check_bounds(bounds) {
+        Ok(u) => print_str("ok")
+        Err(e) => err_name(e)
+    }
+    print_str(" res=")
+    match histogram.Histogram.new(bounds) {
+        Ok(h) => {
+            print_str("ok(")
+            print_u64(u64(h.bucket_count()))
+            print_str(")")
+        }
+        Err(e) => err_name(e)
+    }
+    println()
+}
+
+func check_ok_bool(label: view[]u8, ok: bool) {
+    print_str(label)
+    print_str(" ")
+    print_bool(ok)
+    println()
+}
+
+func linear_bucket(bounds: view[]i64, x: i64) -> usize {
+    for i in 0usize..len(bounds) {
+        if x <= bounds[i] { return i }
+    }
+    return len(bounds)
+}
+
+func run_all() -> Result[(), histogram.HistogramErr] {
+    i64_min := -9223372036854775807i64 - 1i64
+    i64_max := 9223372036854775807i64
+    u64_max := wrapping_sub(0u64, 1u64)
+    usize_max := wrapping_sub(0usize, 1usize)
+
+    // 1. Boundary validation: empty, duplicates, decreasing, extremes.
+    empty_i64 := Vec[i64].new()
+    check_err_case("bounds_empty", empty_i64.as_view())
+    dup_start := [5i64, 5i64]
+    check_err_case("bounds_dup_start", dup_start)
+    dup_mid := [-10i64, 0i64, 0i64, 10i64]
+    check_err_case("bounds_dup_mid", dup_mid)
+    dup_end := [-10i64, 0i64, 10i64, 10i64]
+    check_err_case("bounds_dup_end", dup_end)
+    dec_start := [10i64, 5i64]
+    check_err_case("bounds_dec_start", dec_start)
+    dec_mid := [0i64, 10i64, 9i64, 20i64]
+    check_err_case("bounds_dec_mid", dec_mid)
+    dec_neg := [-5i64, -10i64]
+    check_err_case("bounds_dec_neg", dec_neg)
+    dec_ext := [i64_max, i64_min]
+    check_err_case("bounds_dec_ext", dec_ext)
+
+    single_b := [0i64]
+    check_err_case("bounds_single", single_b)
+    adj_b := [-1i64, 0i64, 1i64]
+    check_err_case("bounds_adj", adj_b)
+    full_b := [i64_min, -1i64, 0i64, 1i64, i64_max]
+    check_err_case("bounds_full", full_b)
+
+    // 2. Empty histogram & out-of-range accessors.
+    std_b := [-10i64, 0i64, 10i64]
+    h := histogram.Histogram.new(std_b)?
+    print_str("fresh ")
+    print_counts(h)
+    print_str(" nb=")
+    print_u64(u64(h.bucket_count()))
+    print_str(" ovf_idx=")
+    print_u64(u64(h.overflow_index()))
+    println()
+    print_str("fresh_oob count=")
+    print_opt_u64(h.count_at(4usize))
+    print_str(" max=")
+    print_opt_u64(h.count_at(usize_max))
+    print_str(" cum=")
+    print_opt_u64(h.cumulative_at(4usize))
+    print_str(" ")
+    print_bucket("b", h.bucket(4usize))
+    println()
+
+    // 3. Inclusive upper-edge routing & overflow bucket on [-10, 0, 10].
+    // Expected buckets:
+    //   0: (-inf, -10] -> i64_min, -11, -10 (3)
+    //   1: (-10, 0]    -> -9, -1, 0         (3)
+    //   2: (0, 10]     -> 1, 9, 10          (3)
+    //   3: (10, +inf)  -> 11, 100, i64_max  (3)
+    samples := [i64_min, -11i64, -10i64, -9i64, -1i64, 0i64, 1i64, 9i64, 10i64, 11i64, 100i64, i64_max]
+    expected_idx := [0usize, 0usize, 0usize, 1usize, 1usize, 1usize, 2usize, 2usize, 2usize, 3usize, 3usize, 3usize]
+    var routing_ok: bool = true
+    for i in 0usize..len(samples) {
+        v := samples[i]
+        want := expected_idx[i]
+        if h.bucket_of(v) != want { routing_ok = false }
+        match h.record(v) {
+            Ok(got) => { if got != want { routing_ok = false } }
+            Err(e) => { routing_ok = false }
+        }
+    }
+    check_ok_bool("edge_routing", routing_ok)
+    print_str("edge_counts ")
+    print_counts(h)
+    println()
+    print_str("edge_cum ")
+    for i in 0usize..h.bucket_count() {
+        if i > 0usize { print_str(",") }
+        print_opt_u64(h.cumulative_at(i))
+    }
+    println()
+    print_str("edge_buckets ")
+    for i in 0usize..h.bucket_count() {
+        if i > 0usize { print_str(" ") }
+        print_bucket("b", h.bucket(i))
+    }
+    println()
+
+    // 4. Single boundary [0] and adjacent boundaries [-1, 0, 1].
+    single_vals := [i64_min, -1i64, 0i64, 1i64, i64_max]
+    hs := histogram.Histogram.from_slice(single_b, single_vals)?
+    print_str("single ")
+    print_counts(hs)
+    println()
+    print_str("single_buckets ")
+    print_bucket("b0", hs.bucket(0usize))
+    print_str(" ")
+    print_bucket("b1", hs.bucket(1usize))
+    println()
+
+    adj_vals := [-2i64, -1i64, 0i64, 0i64, 1i64, 2i64, 3i64]
+    ha := histogram.Histogram.from_slice(adj_b, adj_vals)?
+    print_str("adjacent ")
+    print_counts(ha)
+    println()
+
+    // 5. Extreme i64 boundaries: [i64_min, 0], [0, i64_max], [i64_min, i64_max].
+    b_min := [i64_min, 0i64]
+    min_vals := [i64_min, i64_min + 1i64, -1i64, 0i64, 1i64, i64_max]
+    hmin := histogram.Histogram.from_slice(b_min, min_vals)?
+    print_str("ext_min ")
+    print_counts(hmin)
+    println()
+
+    b_max := [0i64, i64_max]
+    max_vals := [i64_min, 0i64, 1i64, i64_max - 1i64, i64_max]
+    hmax := histogram.Histogram.from_slice(b_max, max_vals)?
+    print_str("ext_max ")
+    print_counts(hmax)
+    println()
+
+    b_both := [i64_min, i64_max]
+    both_vals := [i64_min, i64_min + 1i64, 0i64, i64_max]
+    hboth := histogram.Histogram.from_slice(b_both, both_vals)?
+    print_str("ext_both ")
+    print_counts(hboth)
+    println()
+
+    // 6. from_slice empty, record_count (including 0), and reset reuse.
+    he := histogram.Histogram.from_slice(std_b, empty_i64.as_view())?
+    rc0 := he.record_count(100i64, 0u64)?
+    print_str("zero_count idx=")
+    print_u64(u64(rc0))
+    print_str(" ")
+    print_counts(he)
+    println()
+    rc5 := he.record_count(0i64, 5u64)?
+    print_str("five_count idx=")
+    print_u64(u64(rc5))
+    print_str(" ")
+    print_counts(he)
+    println()
+    he.reset()
+    print_str("after_reset ")
+    print_counts(he)
+    print_str(" blen=")
+    print_u64(u64(len(he.bounds())))
+    println()
+    _idx_reuse := he.record(11i64)?
+    print_str("after_reuse ")
+    print_counts(he)
+    println()
+
+    // 7. Counter u64 overflow handling (atomic, no partial mutations).
+    sat := histogram.Histogram.new(std_b)?
+    _idx_sat := sat.record_count(-10i64, u64_max - 2u64)?
+    // Slice of 3 exceeds u64_max by 1 -> must fail atomically with no changes.
+    ovf3 := [-10i64, 0i64, 11i64]
+    print_str("ovf_slice3 ")
+    match sat.record_slice(ovf3) {
+        Ok(u) => print_str("unexpected_ok")
+        Err(e) => err_name(e)
+    }
+    print_str(" ")
+    print_counts(sat)
+    println()
+    // Slice of 2 reaches u64_max exactly -> must succeed.
+    ovf2 := [0i64, 11i64]
+    sat.record_slice(ovf2)?
+    print_str("ovf_exact ")
+    print_counts(sat)
+    println()
+    // At saturation: record, record_count(>0), record_slice(nonempty) fail;
+    // record_count(0) and record_slice([]) succeed without modifying counts.
+    var sat_ok: bool = true
+    match sat.record(-10i64) {
+        Ok(u) => { sat_ok = false }
+        Err(e) => {
+            match e {
+                CountOverflow => { }
+                EmptyBounds => { sat_ok = false }
+                NotIncreasing(at) => { sat_ok = false }
+                NoMemory => { sat_ok = false }
+                IncompatibleBounds => { sat_ok = false }
+            }
+        }
+    }
+    match sat.record(999i64) {
+        Ok(u) => { sat_ok = false }
+        Err(e) => {
+            match e {
+                CountOverflow => { }
+                EmptyBounds => { sat_ok = false }
+                NotIncreasing(at) => { sat_ok = false }
+                NoMemory => { sat_ok = false }
+                IncompatibleBounds => { sat_ok = false }
+            }
+        }
+    }
+    match sat.record_count(5i64, 1u64) {
+        Ok(u) => { sat_ok = false }
+        Err(e) => {
+            match e {
+                CountOverflow => { }
+                EmptyBounds => { sat_ok = false }
+                NotIncreasing(at) => { sat_ok = false }
+                NoMemory => { sat_ok = false }
+                IncompatibleBounds => { sat_ok = false }
+            }
+        }
+    }
+    one_val := [5i64]
+    match sat.record_slice(one_val) {
+        Ok(u) => { sat_ok = false }
+        Err(e) => {
+            match e {
+                CountOverflow => { }
+                EmptyBounds => { sat_ok = false }
+                NotIncreasing(at) => { sat_ok = false }
+                NoMemory => { sat_ok = false }
+                IncompatibleBounds => { sat_ok = false }
+            }
+        }
+    }
+    match sat.record_count(5i64, 0u64) {
+        Ok(idx) => { if idx != 2usize { sat_ok = false } }
+        Err(e) => { sat_ok = false }
+    }
+    match sat.record_slice(empty_i64.as_view()) {
+        Ok(u) => { }
+        Err(e) => { sat_ok = false }
+    }
+    sat_ok = sat_ok && sat.total() == u64_max && sat.overflow() == 1u64
+    with sc := sat.counts() {
+        sat_ok = sat_ok && sc[0usize] == u64_max - 2u64 && sc[1usize] == 1u64 && sc[2usize] == 0u64
+    }
+    check_ok_bool("saturated_ops", sat_ok)
+
+    // 8. Clone and merge (compatible, empty, incompatible, counter overflow).
+    h_clone := h.try_clone()?
+    _idx_cl := h_clone.record(1000i64)?
+    print_str("clone_orig ")
+    print_counts(h)
+    println()
+    print_str("clone_copy ")
+    print_counts(h_clone)
+    println()
+
+    m_dst := h.try_clone()?
+    m_dst.merge(h_clone)?
+    print_str("merge_compat ")
+    print_counts(m_dst)
+    println()
+
+    m_empty := histogram.Histogram.new(std_b)?
+    m_dst.merge(m_empty)?
+    m_empty.merge(h)?
+    print_str("merge_empty_src ")
+    print_counts(m_dst)
+    println()
+    print_str("merge_empty_dst ")
+    print_counts(m_empty)
+    println()
+
+    // Incompatible bounds: different length, different value, and empty source.
+    short_b := [-10i64, 0i64]
+    diff_b := [-10i64, 0i64, 11i64]
+    h_short := histogram.Histogram.new(short_b)?
+    h_diff := histogram.Histogram.new(diff_b)?
+    _idx_d := h_diff.record(5i64)?
+    print_str("merge_incompat_len ")
+    match m_empty.merge(h_short) {
+        Ok(u) => print_str("unexpected_ok")
+        Err(e) => err_name(e)
+    }
+    print_str(" merge_incompat_val ")
+    match m_empty.merge(h_diff) {
+        Ok(u) => print_str("unexpected_ok")
+        Err(e) => err_name(e)
+    }
+    print_str(" unchanged=")
+    print_bool(m_empty.total() == 12u64)
+    println()
+
+    // Merge counter overflow across disjoint buckets -> atomic no-op.
+    ma := histogram.Histogram.new(std_b)?
+    _idx_ma := ma.record_count(-10i64, u64_max - 3u64)?
+    mb_over := histogram.Histogram.new(std_b)?
+    _idx_mbo := mb_over.record_count(100i64, 4u64)?
+    print_str("merge_ovf ")
+    match ma.merge(mb_over) {
+        Ok(u) => print_str("unexpected_ok")
+        Err(e) => err_name(e)
+    }
+    print_str(" ")
+    print_counts(ma)
+    println()
+
+    mb_fit := histogram.Histogram.new(std_b)?
+    _idx_mbf := mb_fit.record_count(100i64, 3u64)?
+    ma.merge(mb_fit)?
+    print_str("merge_exact ")
+    print_counts(ma)
+    println()
+
+    // Empty merge into saturated histogram succeeds.
+    m_zero := histogram.Histogram.new(std_b)?
+    ma.merge(m_zero)?
+    check_ok_bool("merge_saturated_empty", ma.total() == u64_max && ma.overflow() == 3u64)
+
+    // Incompatible non-empty merge into saturated histogram reports
+    // IncompatibleBounds before CountOverflow and leaves destination unchanged.
+    print_str("merge_sat_incompat ")
+    match ma.merge(h_diff) {
+        Ok(u) => print_str("unexpected_ok")
+        Err(e) => err_name(e)
+    }
+    print_str(" unchanged=")
+    print_bool(ma.total() == u64_max && ma.overflow() == 3u64)
+    println()
+
+    // 9. OOM handling and zero-allocation proof for post-construction ops.
+    testing.fail_next_alloc()
+    print_str("oom_new ")
+    match histogram.Histogram.new(std_b) {
+        Ok(x) => print_str("unexpected_ok")
+        Err(e) => err_name(e)
+    }
+    println()
+
+    oom_vals := [1i64, 2i64]
+    testing.fail_next_alloc()
+    print_str("oom_from_slice ")
+    match histogram.Histogram.from_slice(std_b, oom_vals) {
+        Ok(x) => print_str("unexpected_ok")
+        Err(e) => err_name(e)
+    }
+    println()
+
+    testing.fail_next_alloc()
+    print_str("oom_clone ")
+    match h.try_clone() {
+        Ok(x) => print_str("unexpected_ok")
+        Err(e) => err_name(e)
+    }
+    println()
+
+    // Arm fail_next_alloc, exercise all post-construction operations, then
+    // verify the failure is still armed for the next allocation.
+    z1 := histogram.Histogram.new(std_b)?
+    z2_vals := [-20i64, 0i64, 20i64]
+    z2 := histogram.Histogram.from_slice(std_b, z2_vals)?
+    z1_slice := [1i64, 15i64]
+    testing.fail_next_alloc()
+    _z_r1 := z1.record(-10i64)?
+    _z_r2 := z1.record_count(10i64, 2u64)?
+    z1.record_slice(z1_slice)?
+    z1.merge(z2)?
+    bi := z1.bucket_of(0i64)
+    ca := z1.count_at(0usize)
+    bk := z1.bucket(0usize)
+    cu := z1.cumulative_at(3usize)
+    z1.reset()
+    var zero_alloc_ok: bool = z1.is_empty() && bi == 1usize
+    match ca {
+        Some(v) => { if v != 2u64 { zero_alloc_ok = false } }
+        None => { zero_alloc_ok = false }
+    }
+    match bk {
+        Some(b) => { if b.count != 2u64 { zero_alloc_ok = false } }
+        None => { zero_alloc_ok = false }
+    }
+    match cu {
+        Some(v) => { if v != 8u64 { zero_alloc_ok = false } }
+        None => { zero_alloc_ok = false }
+    }
+    match histogram.Histogram.new(std_b) {
+        Ok(x) => { zero_alloc_ok = false }
+        Err(e) => {
+            match e {
+                NoMemory => { }
+                EmptyBounds => { zero_alloc_ok = false }
+                NotIncreasing(at) => { zero_alloc_ok = false }
+                CountOverflow => { zero_alloc_ok = false }
+                IncompatibleBounds => { zero_alloc_ok = false }
+            }
+        }
+    }
+    check_ok_bool("zero_alloc_ops", zero_alloc_ok)
+
+    // 10. 256-boundary oracle comparison against linear scan.
+    big_b := Vec[i64].new()
+    for i in 0usize..256usize {
+        big_b.push(i64(i) * 10i64 - 1280i64)
+    }
+    big_h := histogram.Histogram.new(big_b.as_view())?
+    ref_counts := Vec[u64].new()
+    ref_counts.resize(257usize, 0u64)
+    var ref_total: u64 = 0u64
+
+    var oracle_ok: bool = true
+    with bv := big_b.as_view() {
+        for i in 0usize..len(bv) {
+            edge := bv[i]
+            probes := [edge - 1i64, edge, edge + 1i64]
+            for p in probes {
+                want := linear_bucket(bv, p)
+                if big_h.bucket_of(p) != want { oracle_ok = false }
+                got := big_h.record(p)?
+                if got != want { oracle_ok = false }
+                with rc := ref_counts.at(want) {
+                    rc = rc + 1u64
+                }
+                ref_total = ref_total + 1u64
+            }
+        }
+        extremes := [i64_min, i64_max]
+        for p in extremes {
+            want := linear_bucket(bv, p)
+            got := big_h.record(p)?
+            if got != want { oracle_ok = false }
+            with rc := ref_counts.at(want) {
+                rc = rc + 1u64
+            }
+            ref_total = ref_total + 1u64
+        }
+    }
+
+    if big_h.total() != ref_total { oracle_ok = false }
+    if big_h.overflow() != ref_counts.as_view()[256usize] { oracle_ok = false }
+    with got_cs := big_h.counts() {
+        with ref_cs := ref_counts.as_view() {
+            if len(got_cs) != len(ref_cs) { oracle_ok = false }
+            for i in 0usize..len(ref_cs) {
+                if got_cs[i] != ref_cs[i] { oracle_ok = false }
+            }
+        }
+    }
+    var running: u64 = 0u64
+    with ref_cs := ref_counts.as_view() {
+        for i in 0usize..len(ref_cs) {
+            running = running + ref_cs[i]
+            match big_h.cumulative_at(i) {
+                Some(c) => { if c != running { oracle_ok = false } }
+                None => { oracle_ok = false }
+            }
+        }
+    }
+    print_str("oracle_256 ok=")
+    print_bool(oracle_ok)
+    print_str(" total=")
+    print_u64(big_h.total())
+    print_str(" ovf=")
+    print_u64(big_h.overflow())
+    println()
+    return Ok(())
+}
+
+func main() {
+    match run_all() {
+        Ok(u) => { }
+        Err(e) => {
+            print_str("UNEXPECTED ERROR: ")
+            err_name(e)
+            println()
+            trap_kind(explicit)
+        }
+    }
+}

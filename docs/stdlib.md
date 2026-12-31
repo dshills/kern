@@ -296,6 +296,14 @@ Use quadratic or cubic easing, `smoothstep`, or `smootherstep` to
 shape progress. `lerp` allows extrapolation. `cubic_bezier` and
 `catmull_rom` clamp their time parameter and operate on one f64 channel.
 
+## Histograms (`std/histogram`)
+
+`Histogram.new(bounds)` copies a nonempty, strictly increasing slice of
+i64 upper bounds. With bounds [10, 20], the three buckets count values
+up to 10, 11 through 20, and above 20. `record_count` adds a weighted
+observation. `merge` requires identical bounds. Overflow leaves all
+counts unchanged.
+
 ## Prelude (`std/core.kern`)
 
 Implicitly imported in every program.
