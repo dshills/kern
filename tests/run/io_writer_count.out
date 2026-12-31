@@ -1,0 +1,42 @@
+-- write_to: one too many, the largest, after a short write
+  write_to: Other
+  holds [] calls 1
+  write_to: Other
+  holds [] calls 1
+  write_to: Other
+  holds [ab] calls 2
+  write_to: Other
+  holds [ab] calls 2
+-- an exact count is no failure
+  write_to: no failure
+  holds [] calls 1
+-- flush: the same
+  flush: Other
+  buffered 6
+  buffered after a good flush 0
+  holds [abcdef] calls 4
+  flush: Other
+  buffered 6
+  buffered after a good flush 0
+  holds [abcdef] calls 4
+  flush: Other
+  buffered 4
+  buffered after a good flush 0
+  holds [abcdef] calls 4
+  flush: Other
+  buffered 4
+  buffered after a good flush 0
+  holds [abcdef] calls 4
+-- a write past the buffer
+  write: Other
+  buffered 0
+  the next write returns 6
+  holds [ghijkl] calls 2
+  write: Other
+  buffered 0
+  the next write returns 6
+  holds [ghijkl] calls 2
+-- a write that must drain first
+  write: Other
+  buffered 3
+  holds [abc] calls 2

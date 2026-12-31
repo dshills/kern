@@ -384,7 +384,8 @@ interface Reader {
 }
 
 // Writer is a sink of bytes. write takes at most len(data) bytes and
-// returns how many it took; flush hands whatever the writer buffers to
+// returns how many it took: write_to and BufWriter refuse a larger count
+// with an error of kind Other. flush hands whatever the writer buffers to
 // what lies under it.
 interface Writer {
     func write(edit self, data: view[]u8) -> Result[usize, IoErr]
@@ -392,13 +393,13 @@ interface Writer {
 }
 
 // write_to writes all of data to a Writer, calling write until it is
-// taken. A write that takes nothing of a non-empty rest is an error of
-// kind Other.
+// taken. A write that takes nothing of a non-empty rest, or reports more
+// bytes than it was given, is an error of kind Other.
 func write_to[W: Writer](w: edit[W], data: view[]u8) -> Result[(), IoErr] {
     var off: usize = 0usize
     while off < len(data) {
         n := w.write(data[off : len(data)])?
-        if n == 0usize { return Err(error_of(ErrKind.Other)) }
+        if n == 0usize || n > len(data) - off { return Err(error_of(ErrKind.Other)) }
         off = off + n
     }
     return Ok(())
@@ -1053,7 +1054,8 @@ impl[W: Writer] BufWriter[W] {
     func buffered(view self) -> usize { return self.buf.len() }
 
     // drain writes the buffered bytes to the writer. On failure the bytes
-    // the writer did not take stay buffered.
+    // the writer did not take stay buffered; a write that reports more
+    // bytes than it was given is a failure that took none.
     func drain(edit self) -> Result[(), IoErr] {
         var done: usize = 0usize
         var failed: Option[IoErr] = None
@@ -1063,7 +1065,7 @@ impl[W: Writer] BufWriter[W] {
                     while done < len(b) {
                         match w.write(b[done : len(b)]) {
                             Ok(n) => {
-                                if n == 0usize {
+                                if n == 0usize || n > len(b) - done {
                                     failed = Some(error_of(ErrKind.Other))
                                     break
                                 }
@@ -1125,12 +1127,17 @@ impl[W: Writer] BufWriter[W] {
 impl[W: Writer] Writer for BufWriter[W] {
     // write buffers data and returns len(data); data at least as large as
     // the buffer goes straight to the writer once the buffer is empty,
-    // and the result is then what the writer took.
+    // and the result is then what the writer took. A writer that reports
+    // more than len(data) is an error of kind Other.
     func write(edit self, data: view[]u8) -> Result[usize, IoErr] {
         if self.buf.len() + len(data) > self.cap { self.drain()? }
         if len(data) >= self.cap {
             match self.w {
-                Some(w) => { return w.write(data) }
+                Some(w) => {
+                    n := w.write(data)?
+                    if n > len(data) { return Err(error_of(ErrKind.Other)) }
+                    return Ok(n)
+                }
                 None => { return Err(error_of(BrokenPipe)) }
             }
         }

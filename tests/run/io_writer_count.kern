@@ -1,0 +1,124 @@
+//! phase: 6
+//! expect: output io_writer_count
+// A Writer that reports more bytes than it was given breaks its contract:
+// write_to and BufWriter refuse the count with kind Other before they
+// count with it, for one byte too many and for the largest usize, on the
+// first write and after a short one. What a BufWriter holds stays held.
+module t
+import "std/io"
+
+const HUGE: usize = 18446744073709551615usize
+
+func num(label: view[]u8, n: u64) { print_str(label); print_str(" "); print_u64(n); println() }
+func result[T](label: view[]u8, r: own Result[T, io.IoErr]) {
+    print_str(label)
+    match r {
+        Ok(v) => print_str(": no failure")
+        Err(e) => {
+            match io.kind(e) {
+                Other => print_str(": Other")
+                _ => print_str(": another kind")
+            }
+        }
+    }
+    println()
+}
+
+// Liar takes at most limit bytes a call and reports what it took, except
+// for call number lie (from 1), which takes nothing and reports the
+// length it was given plus extra, or HUGE when extra is HUGE.
+struct Liar nocopy { got: Vec[u8]; limit: usize; lie: u64; extra: usize; calls: u64 }
+func liar(limit: usize, lie: u64, extra: usize) -> Liar {
+    return Liar { got: Vec[u8].new(), limit: limit, lie: lie, extra: extra, calls: 0u64 }
+}
+impl io.Writer for Liar {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        self.calls = self.calls + 1u64
+        if self.calls == self.lie {
+            if self.extra == HUGE { return Ok(HUGE) }
+            return Ok(len(data) + self.extra)
+        }
+        var n: usize = len(data)
+        if n > self.limit { n = self.limit }
+        self.got.extend(data[0usize : n])
+        return Ok(n)
+    }
+    func flush(edit self) -> Result[(), io.IoErr] { return Ok(()) }
+}
+impl Liar {
+    func report(view self) {
+        print_str("  holds [")
+        print_str(self.got.as_view())
+        print_str("]")
+        num(" calls", self.calls)
+    }
+}
+
+func direct(lie: u64, extra: usize) {
+    w := liar(2usize, lie, extra)
+    result("  write_to", io.write_to(w, "abcdef"))
+    w.report()
+}
+
+// drained fails one flush, then flushes what stayed buffered.
+func drained(lie: u64, extra: usize) -> Result[(), io.IoErr] {
+    w := io.BufWriter[Liar].with_capacity(liar(2usize, lie, extra), 16usize)
+    w.write("abcdef")?
+    result("  flush", w.flush())
+    num("  buffered", u64(w.buffered()))
+    w.flush()?
+    num("  buffered after a good flush", u64(w.buffered()))
+    inner := w.into_inner()?
+    inner.report()
+    return Ok(())
+}
+
+// through writes past the buffer, straight to the writer.
+func through(extra: usize) -> Result[(), io.IoErr] {
+    w := io.BufWriter[Liar].with_capacity(liar(64usize, 1u64, extra), 4usize)
+    result("  write", w.write("abcdef"))
+    num("  buffered", u64(w.buffered()))
+    num("  the next write returns", u64(w.write("ghijkl")?))
+    inner := w.into_inner()?
+    inner.report()
+    return Ok(())
+}
+
+// refilled makes room for a small write, which fails and is not buffered.
+func refilled() -> Result[(), io.IoErr] {
+    w := io.BufWriter[Liar].with_capacity(liar(64usize, 1u64, 1usize), 4usize)
+    w.write("abc")?
+    result("  write", w.write("de"))
+    num("  buffered", u64(w.buffered()))
+    inner := w.into_inner()?
+    inner.report()
+    return Ok(())
+}
+
+func step(label: view[]u8, r: own Result[(), io.IoErr]) {
+    match r {
+        Ok(u) => { }
+        Err(e) => { print_str("unexpected failure: "); print_str(label); println() }
+    }
+}
+
+func main() -> i32 {
+    print_str("-- write_to: one too many, the largest, after a short write"); println()
+    direct(1u64, 1usize)
+    direct(1u64, HUGE)
+    direct(2u64, 1usize)
+    direct(2u64, HUGE)
+    print_str("-- an exact count is no failure"); println()
+    direct(1u64, 0usize)
+    print_str("-- flush: the same"); println()
+    step("drained", drained(1u64, 1usize))
+    step("drained", drained(1u64, HUGE))
+    step("drained", drained(2u64, 1usize))
+    step("drained", drained(2u64, HUGE))
+    print_str("-- a write past the buffer"); println()
+    step("through", through(1usize))
+    step("through", through(HUGE))
+    print_str("-- a write that must drain first"); println()
+    step("refilled", refilled())
+    return 0i32
+}
