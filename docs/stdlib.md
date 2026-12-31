@@ -54,7 +54,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 
 For a component that accepts a clock, use `time.FakeClock` to control its
 readings. For existing code that calls the clock directly, run
-`kern test --clock-ns=17 --human` with the reference driver. Each interpreter
+`kern test --clock-ns=17 --human` with either driver. Each interpreter
 test, property attempt and replay starts again at 17 nanoseconds. Both
 `now_ns()` and `time.wall_nanos()` read the same clock. A call to
 `time.sleep(time.seconds(2u64))` advances it to 2000000017 immediately.

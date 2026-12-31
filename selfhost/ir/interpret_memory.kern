@@ -17,6 +17,7 @@ struct Machine nocopy {
     suspended: Vec[VmStack]
     workers: Vec[VmWorker]
     requests: Vec[VmRequest]; running: usize
+    clock: Option[u64]
     tape: Vec[u64]; seeded: bool; rng: u64; choices: Vec[usize]
     vacant: Vec[usize]
     current: usize; next_thread: usize; quantum: usize; fail_spawn: bool

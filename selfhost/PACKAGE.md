@@ -185,6 +185,8 @@ For a bare-metal image use `bin/kern build --env=freestanding -o image app.kern`
 The kit includes the ARM64 and x86-64 board sources. Install Clang and
 `ld.lld` for a linked image, plus `llvm-objcopy` for x86-64. Without
 `ld.lld`, the compiler creates an object archive.
-The Go toolchain still provides additional commands, deterministic
-scheduling, the interpreter and Wasm. This kit is a development
-snapshot and does not replace the official distribution.
+For interpreted tests, try `bin/kern test --engine=interp examples/testing/app.kern`.
+Use `--det-seed=N` to replay a thread schedule and `--clock-ns=N` to start
+each trial with a virtual clock. Wasm still requires the Go driver.
+This kit is a development snapshot and does not replace the official
+distribution.

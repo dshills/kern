@@ -106,6 +106,14 @@ that changes the test source must stop the next seed before it runs.
 See [schedule replay](../../selfhost/PLAN.md#interpreted-tests-and-schedule-replay)
 for the limits of reproducibility.
 
+The [virtual clock tests](../../tests/selfhost_clock_test.go) give a guest
+worker a 30-second sleep and the supervisor a three-second deadline. A
+second thread advances the same clock by three nanoseconds. After the
+join, both clocks must report the exact sum plus the initial offset.
+Each property input and schedule replay starts from the original time.
+Advancing past the largest unsigned 64-bit value traps with overflow.
+A guest polling a frozen clock still reaches its real timeout.
+
 The [native runtime](../../runtime/hosted/src/rt_sync.c) used a mutex address
 to identify the lock bound to a condition variable. On both hosts, dropping
 the lock and allocating another at the same address let a second timed wait

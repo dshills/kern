@@ -97,8 +97,22 @@ impl Machine {
         } else if id == StrF64Digits {
             number := self.unpack64(args[0usize].bits)
             value = u64(str.str_f64_digits(number, output_bytes(self.memory.as_edit(), args[1usize])))
-        } else if id == NowNs { value = now_ns() } else if id == TimeWallNs { value = time.time_wall_ns() } else if id == TimeSleepNs {
-            self.sleep_for(args[0usize].bits)
+        } else if id == NowNs || id == TimeWallNs {
+            match self.clock {
+                Some(n) => value = n
+                None => { if id == NowNs { value = now_ns() } else { value = time.time_wall_ns() } }
+            }
+        } else if id == TimeSleepNs {
+            // Only explicit guest sleeps advance virtual time. The scheduler,
+            // host I/O and the supervisor keep using real deadlines.
+            delta := args[0usize].bits
+            match self.clock {
+                Some(n) => {
+                    if delta > 18446744073709551615u64 - n { return 1usize }
+                    self.clock = Some(n + delta)
+                }
+                None => self.sleep_for(delta)
+            }
         } else if id == SetStack {
             n := usize(args[0usize].bits)
             if n >= 65536usize && n <= 1073741824usize { self.host.spawn_stack = n; value = 1u64 }

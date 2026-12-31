@@ -139,7 +139,7 @@ printf 'oak 7\nelm 5\n' | "$compiler" run examples/kawk/kawk.kern -- '{ print $2
 | `build [--target=TRIPLE] [-o FILE] [--cache=DIR] [--emit-llvm=FILE] [--tests] [--backtrace] [FILE...]` | Enforce budgets and link a hosted executable. Optionally cache LLVM and runtime objects, save the LLVM passed to Clang or build a test runner. |
 | `run [--engine=native\|interp] [--target=TRIPLE] [--backtrace] [FILE...] [-- ARG...]` | By default, compile in a temporary directory and forward arguments and standard streams. Return the child's exit code or 128 plus the signal number. [Interpret supported programs](#running-without-clang) in process with `--engine=interp`. |
 | `debug [--opt=LEVEL] [FILE...] [-- ARG...]` | Build with source information and open LLDB with `kern-own`. Without LLDB, keep the files for a manual session. |
-| `test [--target=TRIPLE] [--engine=native\|interp] [--det-sched] [--det-runs=N] [--det-seed=N] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
+| `test [--target=TRIPLE] [--engine=native\|interp] [--clock-ns=N] [--det-sched] [--det-runs=N] [--det-seed=N] [--run=REGEXP] [--jobs=N] [--timeout=SECONDS] [--backtrace] [--trim-paths] [FILE...]` | Compare debug and release tests by default. An explicit optimization setting selects one mode. |
 
 The hosted commands read `entry`, `output`, `opt`, `stack_bytes`, `target`, `caps` and
 `env` from `kern.mod`. An empty manifest marks the project
@@ -1375,6 +1375,12 @@ dist/bootstrap/kern-self test --det-runs=8 --seed=3 --opt=debug examples/testing
 dist/bootstrap/kern-self test --det-seed=6 --run='test_push' examples/testing/app.kern
 ```
 
+Use [virtual time](../docs/stdlib.md#deterministic-time-in-tests) with
+`test --clock-ns=17`. This selects the interpreter and resets its clock
+for each trial, including individual property inputs and schedule seeds.
+Threads share one clock. Explicit sleeps advance it immediately. Host I/O
+and the supervisor timeout still use real time.
+
 For a concurrent test, put `//! det_sched: runs=25 seed=1` immediately
 above its declaration. A selected directive switches the suite to the
 interpreter unless you explicitly requested native execution, which
@@ -1437,8 +1443,7 @@ independently recorded digest.
 The tested hosts are macOS arm64 and Linux x86-64. Building requires the
 host Clang toolchain and system headers. The scripts use Bash, `shasum`,
 tar and gzip. Reproducibility here means two builds on the same host
-with the same sources and toolchain. Use the Go CLI for deterministic
-scheduling and Wasm.
+with the same sources and toolchain. Use the Go CLI for Wasm.
 
 ## Running without Clang
 
