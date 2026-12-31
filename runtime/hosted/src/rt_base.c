@@ -1,14 +1,6 @@
 // kern hosted runtime: standard output, the output buffer and exit.
 // Included by kern_rt.c; see kern_rt.h for the entries.
 
-// kern_copy is memcpy for bytes that come from compiled kern code: a
-// sequence of length 0 may carry a null pointer, which memcpy must not be
-// given even with a length of 0 (found by the sanitized fixture run,
-// specs/runtime RA5).
-static inline void kern_copy(void *dst, const void *src, size_t n) {
-    if (n != 0) memcpy(dst, src, n);
-}
-
 // ---- output (write(2)-based so the trap path never touches stdio) ----
 //
 // Standard output is buffered (specs/runtime RB2): bytes reach descriptor 1
@@ -39,11 +31,6 @@ static int kern_out_tty = 0;
 // was last taken (RB3): io.flush_stdout returns and clears it
 static _Atomic int kern_out_err = 0;
 
-// kern_io_chunk caps a single read/write/send/recv count to 2 GiB - 4 KiB:
-// macOS rejects transfer counts > INT_MAX with EINVAL, while Linux already
-// caps to 0x7ffff000 and returns a short count.
-static size_t kern_io_chunk(size_t n) { return n > 0x7ffff000u ? 0x7ffff000u : n; }
-
 // kern_write_all writes the n bytes at p to fd (RB3): an interrupted write
 // is retried, a short one continued, and a descriptor that is non-blocking
 // and not ready is waited for. Any other failure ends the write, dropping
@@ -72,7 +59,7 @@ static void kern_out_write(const char *p, size_t n) {
     }
 }
 static void kern_flush_locked(void) { kern_out_write(kern_outbuf, kern_outlen); kern_outlen = 0; }
-static void kern_flush(void) { kern_out_lock(); kern_flush_locked(); kern_out_unlock(); }
+void kern_flush(void) { kern_out_lock(); kern_flush_locked(); kern_out_unlock(); }
 // kern_flush_try flushes without blocking and without touching pthread
 // locks, called only by kern_die right before abort: it uses only a
 // lock-free atomic try-lock and write(2), so it is async-signal-safe. If
@@ -86,7 +73,7 @@ static void kern_flush_try(void) {
         kern_flush_locked();
     }
 }
-static void kern_out(const char *p, size_t n) {
+void kern_out(const char *p, size_t n) {
     if (n == 0) return; // an empty sequence may carry a null pointer (kern_copy)
     kern_out_lock();
     if (n > sizeof kern_outbuf) { kern_flush_locked(); kern_out_write(p, n); }

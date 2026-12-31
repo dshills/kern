@@ -137,7 +137,7 @@ func parseABI(line string) (kind, name string, sig abiSig, internal, ok bool) {
 	}
 	pre := strings.Fields(m[2])
 	for _, tok := range pre {
-		if tok == "internal" || tok == "private" {
+		if tok == "internal" || tok == "private" || tok == "hidden" { // hidden: shared by runtime units (rt_local.h)
 			internal = true
 		}
 	}

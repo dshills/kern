@@ -1,4 +1,5 @@
 module resolve
+import "std/io"
 import "std/str"
 
 func test_runtime_markers() {
@@ -14,4 +15,90 @@ func test_runtime_markers() {
     other := str.String.from("# 27 \"/usr/include/stdio.h\" 3\n# 8 \"/my kit/other.c\"\nconst char *p = \"/my kit/runtime/hosted/src/kern_rt.c\";\n# ")
     kept := runtime_markers(other.as_view(), "/my kit")
     expect(str.equal(kept.as_view(), other.as_view()))
+}
+
+// A reduced preprocessed runtime. Each unit holds one line of its own.
+func parts_fixture(names: view[]u8) -> str.String {
+    src := str.String.from("# 1 \"runtime/hosted/src/kern_rt.c\"\nprefix\n")
+    start := 0usize
+    for end in 0usize..len(names) {
+        if names[end] != 32u8 { continue }
+        src.push_str("# 1 \"runtime/hosted/src/rt_")
+        src.push_str(names[start:end])
+        src.push_str(".c\" 1\n")
+        src.push_str(names[start:end])
+        src.push_str(" body\n# 20 \"runtime/hosted/src/kern_rt.c\" 2\n")
+        start = end + 1usize
+    }
+    src.push_str("tail\n")
+    return src
+}
+
+func test_runtime_parts() {
+    all := parts_fixture("base io proc trap net new signal rand start ")
+    parts := runtime_parts(all.as_view())
+    expect(parts.len() == RUNTIME_PARTS)
+    // Unknown units and text after the last one stay in the first part.
+    first := parts_fixture("base trap new start ")
+    expect(str.equal(parts.get(0usize).as_view(), first.as_view()))
+    for i in 1usize..RUNTIME_PARTS {
+        want := parts_fixture("io proc ")
+        if i == 2usize { want = parts_fixture("net signal rand ") }
+        with text := want.as_view() {
+            expect(str.equal(parts.get(i).as_view(), text[0usize:len(text) - len("tail\n")]))
+        }
+    }
+}
+
+func test_runtime_parts_unknown_layout() {
+    // Missing, repeated or reordered units compile as one translation unit.
+    missing := parts_fixture("base io proc trap net signal start ")
+    expect(runtime_parts(missing.as_view()).len() == 0usize)
+    twice := parts_fixture("base io proc net signal rand io ")
+    expect(runtime_parts(twice.as_view()).len() == 0usize)
+    moved := parts_fixture("base net io proc signal rand ")
+    expect(runtime_parts(moved.as_view()).len() == 0usize)
+    late := parts_fixture("io base proc net signal rand ")
+    expect(runtime_parts(late.as_view()).len() == 0usize)
+    expect(runtime_parts("").len() == 0usize)
+    // A runtime outside the kit keeps absolute paths in its markers.
+    absolute := str.String.from("# 1 \"/kit/runtime/hosted/src/rt_base.c\" 1\n")
+    expect(runtime_parts(absolute.as_view()).len() == 0usize)
+}
+
+func rejected(bytes: view[]u8, path: view[]u8) -> bool {
+    match unpack_parts(bytes, path) { Ok(done) => return !done; Err(e) => return false }
+}
+
+func test_runtime_parts_container() {
+    match io.make_temp_dir("kern-parts-") {
+        Err(e) => expect(false)
+        Ok(dir) => {
+            path := io.join(dir.as_view(), "unit.o")
+            // Bad lengths, missing objects and trailing bytes are misses.
+            expect(rejected("", path.as_view()))
+            expect(rejected("1", path.as_view()))
+            expect(rejected("1\na", path.as_view()))
+            expect(rejected("1\na1\nb", path.as_view()))
+            expect(rejected("0\n1\nb1\nc", path.as_view()))
+            expect(rejected("1\na1\nb2\nc", path.as_view()))
+            expect(rejected("x\na1\nb1\nc", path.as_view()))
+            expect(rejected("1\na1\nb1\ncd", path.as_view()))
+            expect(rejected("18446744073709551615\na1\nb1\nc", path.as_view()))
+            match unpack_parts("1\na2\n\n\n3\nccc", path.as_view()) { Ok(done) => expect(done); Err(e) => expect(false) }
+            match pack_parts(path.as_view()) {
+                Ok(bytes) => expect(str.equal(bytes.as_view(), "1\na2\n\n\n3\nccc"))
+                Err(e) => expect(false)
+            }
+            match io.remove_dir_all(dir.as_view()) { Ok(u) => {}; Err(e) => expect(false) }
+        }
+    }
+}
+
+func test_runtime_parallelism() {
+    expect(runtime_parallelism("x86_64-unknown-linux-gnu", 16usize, 16usize, false))
+    expect(!runtime_parallelism("x86_64-unknown-linux-gnu", 16usize, 16usize, true))
+    expect(!runtime_parallelism("x86_64-unknown-linux-gnu", 3usize, 1usize, false))
+    expect(runtime_parallelism("x86_64-unknown-linux-gnu", 4usize, 1usize, true))
+    expect(!runtime_parallelism("aarch64-apple-macosx", 16usize, 16usize, false))
 }

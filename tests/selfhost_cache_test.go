@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -240,6 +242,19 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 		cache = filepath.Join(dir, "private objects")
 		args = append(args, "--cache=private objects")
 	}
+	// A cold release build compiles the runtime in three parts when each
+	// has a CPU. An explicit cache overlaps them with one LLVM unit.
+	t.Setenv("KERN_CODEGEN_JOBS", "")
+	cold, coldCache := 1, 1
+	if runtime.NumCPU() >= 3 {
+		cold = 3
+	}
+	if runtime.NumCPU() >= 4 {
+		coldCache = 3
+	}
+	if explicit {
+		cold = coldCache
+	}
 	compile := func(ctx context.Context, flags ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, front, append(args, flags...)...)
 		cmd.Dir = dir
@@ -288,13 +303,13 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 	build("44", 1)
 	build("144", 1, "--test-hooks")
 	build("144", 0, "--test-hooks")
-	build("1044", 1, "--opt=release")
+	build("1044", cold, "--opt=release")
 	build("1044", 0, "--opt=release")
 	if !explicit {
 		// Reproduce the local compiler installation using an isolated
 		// smoke build. Keep the user cache empty for the first link.
 		seed := t.TempDir()
-		build("1044", 1, "--opt=release", "--cache="+seed)
+		build("1044", coldCache, "--opt=release", "--cache="+seed)
 		files, err := filepath.Glob(filepath.Join(seed, "kern-runtime-v1/*.obj"))
 		if err != nil || len(files) != 1 {
 			t.Fatalf("smoke build objects: %v, %v", files, err)
@@ -307,30 +322,30 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 		if err := os.Rename(files[0], installed); err != nil {
 			t.Fatal(err)
 		}
-		cold := t.TempDir()
-		t.Setenv("XDG_CACHE_HOME", cold)
+		empty := t.TempDir()
+		t.Setenv("XDG_CACHE_HOME", empty)
 		build("1044", 0, "--opt=release")
-		if entries, err := os.ReadDir(filepath.Join(cold, "kern-runtime-v1")); err != nil || len(entries) != 0 {
+		if entries, err := os.ReadDir(filepath.Join(empty, "kern-runtime-v1")); err != nil || len(entries) != 0 {
 			t.Fatalf("expected empty runtime cache: %v, %v", entries, err)
 		}
-		build("1044", 1, "--opt=release", "--cache="+seed)
+		build("1044", coldCache, "--opt=release", "--cache="+seed)
 		disable = "1"
 		build("1044", 1, "--opt=release")
 		disable = ""
 		build("144", 1, "--test-hooks")
 		write("new-job", "")
-		build("1044", 1, "--opt=release")
+		build("1044", cold, "--opt=release")
 		if err := os.Remove(filepath.Join(dir, "new-job")); err != nil {
 			t.Fatal(err)
 		}
 		write(src+"local_marker.h", "#undef VALUE\n#define VALUE 45\n")
-		build("1045", 1, "--opt=release")
+		build("1045", cold, "--opt=release")
 		write(src+"local_marker.h", "#undef VALUE\n#define VALUE 44\n")
 		build("1044", 0, "--opt=release")
 		if err := os.WriteFile(installed, []byte("truncated"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		build("1044", 1, "--opt=release")
+		build("1044", cold, "--opt=release")
 		build("1044", 0, "--opt=release")
 		t.Setenv("XDG_CACHE_HOME", cache)
 	}
@@ -370,6 +385,160 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 	}
 	write("no-preprocess", "")
 	build("999", 1)
+}
+
+// Parts are an implementation detail of a cold miss. Any problem with one
+// has to end in the ordinary whole compilation, and every cached form has
+// to link the same program.
+func TestSelfhostRuntimeParts(t *testing.T) {
+	if runtime.NumCPU() < 4 {
+		t.Skip("needs a CPU for the LLVM unit and each runtime part")
+	}
+	dir, write, _ := selfhostJSONProject(t)
+	root, std, _ := privateRuntime(t, dir, write)
+	front := frontBinary(t)
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Runtime inputs end in .o.i for a part and in .i for the whole.
+	write("clang", `#!/bin/sh
+case " $* " in
+    *" -### "*|*" -E "*) ;;
+    *" -x cpp-output "*".o.i "*)
+        echo part >> jobs
+        case " $* " in *".1.o.i "*)
+            if test -f fail-part; then echo "broken part" >&2; exit 1; fi
+            if test -f warn-part; then echo "suspicious part" >&2; fi
+        esac ;;
+    *" -x cpp-output "*) echo whole >> jobs ;;
+esac
+exec "$REAL_CLANG" "$@"
+`)
+	if err := os.Chmod(filepath.Join(dir, "clang"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Reach state that one part defines and another uses.
+	write("app.kern", `module app
+import "std/io"
+import "std/process"
+func main() {
+    print_str("first ")
+    match process.Command.new("true").status() {
+        Ok(s) => { if s.success() { print_str("child ") } }
+        Err(e) => print_str("failed ")
+    }
+    match io.write_stdout("last") { Ok(u) => {}; Err(e) => {} }
+}
+`)
+	build := func(cache, jobs, want string) {
+		t.Helper()
+		write("jobs", "")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, front, "build", "--root", root, "--std", std, "--opt=release", "--cache="+cache, "-o", "app", "app.kern")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "REAL_CLANG="+clang, "PATH="+dir+":"+os.Getenv("PATH"),
+			"KERN_NO_RUNTIME_CACHE=", "KERN_CODEGEN_JOBS="+jobs, "KERN_ALLOC_REPORT=0")
+		if output, err := cmd.CombinedOutput(); err != nil || len(output) != 0 {
+			t.Fatalf("build: %v %.500s", err, output)
+		}
+		if output, err := exec.CommandContext(ctx, filepath.Join(dir, "app")).Output(); err != nil || string(output) != "first child last" {
+			t.Fatalf("program: %q, %v", output, err)
+		}
+		log, err := os.ReadFile(filepath.Join(dir, "jobs"))
+		if err != nil || string(log) != want {
+			t.Fatalf("job log: got %q, %v, want %q", log, err, want)
+		}
+	}
+	entry := func(cache string) string {
+		t.Helper()
+		files, err := filepath.Glob(filepath.Join(cache, "kern-runtime-v1", "*.obj"))
+		if err != nil || len(files) != 1 {
+			t.Fatalf("runtime entries: %v, %v", files, err)
+		}
+		return files[0]
+	}
+	const parts, whole = "part\npart\npart\n", "whole\n"
+	split := t.TempDir()
+	build(split, "", parts)
+	build(split, "", "")
+	build(split, "1", "")
+
+	// Mutable state must have one definition across the parts.
+	data, err := os.ReadFile(entry(split))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = data[64:]
+	owner := map[string]int{}
+	for i := 0; i < 3; i++ {
+		head, tail, ok := bytes.Cut(data, []byte("\n"))
+		size, err := strconv.Atoi(string(head))
+		if !ok || err != nil || size > len(tail) {
+			t.Fatalf("part %d: bad length %.20q", i, head)
+		}
+		object := filepath.Join(dir, "part.o")
+		if err := os.WriteFile(object, tail[:size], 0600); err != nil {
+			t.Fatal(err)
+		}
+		data = tail[size:]
+		symbols, err := exec.CommandContext(t.Context(), "nm", object).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(symbols), "\n") {
+			f := strings.Fields(line)
+			if len(f) < 2 || !strings.Contains("bBdDsSC", f[len(f)-2]) || !strings.Contains(f[len(f)-1], "kern_") {
+				continue
+			}
+			if first, dup := owner[f[len(f)-1]]; dup {
+				t.Errorf("%s has a copy in parts %d and %d", f[len(f)-1], first, i)
+			}
+			owner[f[len(f)-1]] = i
+		}
+	}
+	if len(data) != 0 || len(owner) < 10 {
+		t.Fatalf("%d trailing bytes, %d variables", len(data), len(owner))
+	}
+
+	build(t.TempDir(), "4", parts)
+	// Without a spare CPU for each part the runtime stays in one process.
+	// Its object remains valid when more jobs are allowed again.
+	capped := t.TempDir()
+	build(capped, "3", whole)
+	build(capped, "", "")
+	entry(capped)
+	for _, problem := range []string{"fail-part", "warn-part"} {
+		write(problem, "")
+		cache := t.TempDir()
+		build(cache, "", parts+whole)
+		build(cache, "", "")
+		entry(cache)
+		if err := os.Remove(filepath.Join(dir, problem)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A damaged packed entry is replaced, never linked.
+	if err := os.Truncate(entry(split), 4096); err != nil {
+		t.Fatal(err)
+	}
+	build(split, "", parts)
+	build(split, "", "")
+	// An unknown layout compiles as one unit.
+	main := filepath.Join(root, "runtime", "hosted", "src", "kern_rt.c")
+	text, err := os.ReadFile(main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inline, err := os.ReadFile(filepath.Join(filepath.Dir(main), "rt_rand.c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(main, bytes.Replace(text, []byte("#include \"rt_rand.c\"\n"), inline, 1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	build(t.TempDir(), "", whole)
 }
 
 // Two projects can share the hosted runtime without sharing any application

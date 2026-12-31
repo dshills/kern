@@ -15,8 +15,8 @@
 // such a stream closed. The program's own reads of it see end of file and
 // its writes succeed, as in the interpreter, where Go's runtime reopens
 // closed standard descriptors on /dev/null.
-static int kern_std_closed[3];
-static void kern_std_init(void) {
+int kern_std_closed[3];
+void kern_std_init(void) {
     for (int i = 0; i < 3; i++) {
         if (fcntl(i, F_GETFD) >= 0) continue;
         kern_std_closed[i] = 1;
@@ -31,7 +31,7 @@ static void kern_std_init(void) {
 // kern_open_above2 opens path (flags include O_CLOEXEC) and returns a
 // descriptor numbered 3 or more, or -errno: a descriptor below 3 arises
 // only when the program closed a standard one itself.
-static int kern_open_above2(const char *path, int flags, mode_t mode) {
+int kern_open_above2(const char *path, int flags, mode_t mode) {
     int fd = open(path, flags, mode);
     if (fd < 0) return -errno;
     if (fd < 3) {
@@ -91,7 +91,6 @@ int64_t kern_io_read(int32_t fd, char *buf, int64_t n) {
 // every errno) when fd was not ready in time (nothing is read), or -errno
 // (specs/std-timeouts). poll waits whole
 // milliseconds, rounded up; EINTR is retried with the time left.
-#define KERN_TIMED_OUT (-((int64_t)1 << 32))
 int64_t kern_io_read_timeout(int32_t fd, char *buf, int64_t n, uint64_t ns) {
     if (n <= 0) return 0;
     if (fd < 0) return -EBADF;

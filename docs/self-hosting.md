@@ -203,7 +203,10 @@ Ordinary native builds automatically reuse the compiled C runtime
 across projects. Local rebuilds and new native kits include a tested
 release runtime. With an empty user cache, release builds can use it
 when the Clang job, tool metadata and preprocessed sources still match.
-On a mismatch Kern compiles the runtime automatically. To update the
+On a mismatch Kern compiles the runtime automatically. Release builds
+can split the preprocessed C into three jobs and cache the results as a
+single verified entry. If the source layout is unfamiliar or a job emits
+diagnostics, Kern retries the whole file. To update the
 object in a writable kit, run `scripts/selfhost-rebuild.sh --runtime-only`
 in the extracted directory. This leaves the compiler intact.
 Set `KERN_NO_RUNTIME_CACHE=1` to compile the C runtime directly.

@@ -17,7 +17,7 @@ static uint64_t kern_env_hash(const char *e, size_t k) {
     for (size_t i = 0; i < k; i++) h = (h ^ (uint8_t)e[i]) * 1099511628211ull;
     return h;
 }
-static void kern_env_init(void) {
+void kern_env_init(void) {
     size_t n = 0;
     while (environ != NULL && environ[n] != NULL) n++;
     kern_env = malloc((n + 1) * sizeof(char *));
@@ -73,7 +73,7 @@ int64_t kern_proc_env_at(int64_t i, char *buf, int64_t n) {
 // SIGCHLD also discards the signal, and children get the default too, as
 // in the interpreter, where Go always installs its own SIGCHLD handler.
 static sigset_t kern_sig_ignored;
-static void kern_sig_init(void) {
+void kern_sig_init(void) {
     sigemptyset(&kern_sig_ignored);
     for (int sig = 1; sig < NSIG; sig++) {
         struct sigaction old;
@@ -89,7 +89,7 @@ static void kern_sig_init(void) {
 
 // kern_null is /dev/null, opened for reading and writing above 2 by
 // kern_start, before any thread exists: the source of every Null stream.
-static int kern_null = -1;
+int kern_null = -1;
 
 // kern_pipe makes a pipe whose ends are close-on-exec and numbered 3 or
 // more: 0, or -errno. Linux sets the flag atomically; macOS has no pipe2,

@@ -4,10 +4,11 @@
 // modules and the test hooks. Linked by `kern build` with every program.
 // The containers (Box, Vec, Pool, Arena) are kern code in std/core.kern.
 //
-// This file is the one translation unit clang compiles: the interface,
-// then each unit in an order that puts every static helper before its
-// uses.
+// This file is one translation unit: the interface, what the units share,
+// then each unit in an order that puts every static helper before its uses.
+// A cold release build can compile three parts of it at once (rt_local.h).
 #include "kern_rt.h"
+#include "rt_local.h"
 #include "rt_base.c"
 #include "rt_io.c"
 #include "rt_proc.c"

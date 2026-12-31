@@ -128,30 +128,64 @@ func object_entry(dir: view[]u8, job: view[]u8, source: view[]u8) -> str.String 
 }
 
 // The digest includes the expected job/source key, even when the file
-// has a fixed installation name. Always link a verified private copy.
-func restore_object(file: view[]u8, entry: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
+// has a fixed installation name. An invalid entry returns no bytes.
+func verified_entry(file: view[]u8, entry: view[]u8) -> Result[Vec[u8], io.IoErr] {
     meta := io.symlink_metadata(file)?
-    match meta.kind { RegularFile => {}; _ => return Ok(false) }
+    match meta.kind { RegularFile => {}; _ => return Ok(Vec[u8].new()) }
     data := io.read_file(file)?
-    if data.len() <= 64usize { return Ok(false) }
+    if data.len() <= 64usize { return Ok(Vec[u8].new()) }
+    valid := false
     with bytes := data.as_view() {
         digest := object_digest(entry[base(entry):], bytes[64usize:])
-        if !digest.equals(bytes[0usize:64usize]) { return Ok(false) }
-        io.write_file(path, bytes[64usize:])?
+        valid = digest.equals(bytes[0usize:64usize])
     }
+    if !valid { return Ok(Vec[u8].new()) }
+    return Ok(data)
+}
+
+// Always link a verified private copy.
+func restore_object(file: view[]u8, entry: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
+    data := verified_entry(file, entry)?
+    if data.len() == 0usize { return Ok(false) }
+    with bytes := data.as_view() { io.write_file(path, bytes[64usize:])? }
     return Ok(true)
 }
 
 func save_object(entry: view[]u8, path: view[]u8, temp: view[]u8) -> Result[(), io.IoErr] {
     code := io.read_file(path)?
     if code.len() == 0usize { return Ok(()) }
-    digest := object_digest(entry[base(entry):], code.as_view())
+    return save_entry(entry, code.as_view(), temp)
+}
+
+func save_entry(entry: view[]u8, code: view[]u8, temp: view[]u8) -> Result[(), io.IoErr] {
+    digest := object_digest(entry[base(entry):], code)
     bytes := Vec[u8].new()
     bytes.extend(digest.as_view())
-    bytes.extend(code.as_view())
+    bytes.extend(code)
     io.write_file(temp, bytes.as_view())?
     io.set_mode(temp, 384u32)?
     return publish(temp, entry)
+}
+
+// The local compiler rebuild installs the release runtime it linked into
+// its smoke test. Explicit caches stay self-contained.
+func installed_runtime(cfg: view[Driver], release: bool, language: view[]u8) -> str.String {
+    if !release || cfg.cache.len() != 0usize || !str.equal(language, "cpp-output") { return str.String.new() }
+    path := io.join(cfg.home.as_view(), "dist/bootstrap/kern-runtime-release.obj")
+    return str.String.from(path.as_view())
+}
+
+func reuse_object(cfg: view[Driver], release: bool, language: view[]u8, entry: view[]u8, path: view[]u8) -> bool {
+    match restore_object(entry, entry, path) {
+        Ok(hit) => { if hit { return true } }
+        Err(e) => {}
+    }
+    installed := installed_runtime(cfg, release, language)
+    if installed.len() == 0usize { return false }
+    match restore_object(installed.as_view(), entry, path) {
+        Ok(hit) => return hit
+        Err(e) => return false
+    }
 }
 
 // Compile exactly the bytes used to select the entry. The scratch input
@@ -159,29 +193,20 @@ func save_object(entry: view[]u8, path: view[]u8, temp: view[]u8) -> Result[(), 
 func compile_object(cfg: view[Driver], release: bool, language: view[]u8, dir: view[]u8, job: view[]u8,
                     source: view[]u8, input: view[]u8, path: view[]u8) -> Result[i32, io.IoErr] {
     entry := object_entry(dir, job, source)
-    if entry.len() != 0usize {
-        match restore_object(entry.as_view(), entry.as_view(), path) {
-            Ok(hit) => { if hit { return Ok(0i32) } }
-            Err(e) => {}
-        }
-        // The local compiler rebuild installs the release runtime it
-        // linked into its smoke test. Explicit caches stay self-contained.
-        if release && cfg.cache.len() == 0usize && str.equal(language, "cpp-output") {
-            installed := io.join(cfg.home.as_view(), "dist/bootstrap/kern-runtime-release.obj")
-            match restore_object(installed.as_view(), entry.as_view(), path) {
-                Ok(hit) => { if hit { return Ok(0i32) } }
-                Err(e) => {}
-            }
-        }
-    }
+    return compile_entry(cfg, release, language, entry.as_view(), source, input, path)
+}
+
+func compile_entry(cfg: view[Driver], release: bool, language: view[]u8, entry: view[]u8,
+                   source: view[]u8, input: view[]u8, path: view[]u8) -> Result[i32, io.IoErr] {
+    if len(entry) != 0usize && reuse_object(cfg, release, language, entry, path) { return Ok(0i32) }
     io.write_file(input, source)?
     cc := object_command(cfg, release, language)
     cc.arg(input)
     cc.arg("-o")
     cc.arg(path)
     code := invoke(cc)?
-    if code == 0i32 && entry.len() != 0usize {
-        match save_object(entry.as_view(), path, input) { Ok(u) => {}; Err(e) => {} }
+    if code == 0i32 && len(entry) != 0usize {
+        match save_object(entry, path, input) { Ok(u) => {}; Err(e) => {} }
     }
     return Ok(code)
 }
@@ -238,6 +263,218 @@ func preprocess(cfg: view[Driver], release: bool, src: view[]u8) -> Vec[u8] {
     return Vec[u8].new()
 }
 
+// A cold release runtime spends most of its time in one optimizer thread.
+// Cut the already hashed text at Clang's own line markers and compile the
+// parts at once. Each part repeats the text before the first unit, which
+// holds only types, prototypes and pure helpers (rt_local.h). Everything
+// not named here, including a unit added later, stays in the first part.
+const RUNTIME_PARTS: usize = 3usize
+
+func part_units(part: usize) -> str.String {
+    if part == 1usize { return str.String.from("rt_io.c rt_proc.c ") }
+    return str.String.from("rt_net.c rt_signal.c rt_rand.c ")
+}
+
+// The unit's text from the marker that enters it through the one that
+// returns to kern_rt.c. Anything but one such section is not a layout we
+// know. Only relocated markers match, so a runtime that keeps absolute
+// paths is compiled whole.
+func unit_section(source: view[]u8, unit: view[]u8) -> Option[str.Bounds] {
+    enter := str.String.from("\n# 1 \"runtime/hosted/src/")
+    enter.push_str(unit)
+    enter.push_str("\" 1\n")
+    leave := str.String.from("\"runtime/hosted/src/kern_rt.c\" 2\n")
+    match str.find(source, enter.as_view()) {
+        None => return None
+        Some(offset) => {
+            lo := offset + 1usize
+            body := offset + enter.len()
+            match str.find(source[body:], enter.as_view()) { Some(n) => return None; None => {} }
+            match str.find(source[body:], leave.as_view()) {
+                None => return None
+                Some(n) => return Some(str.Bounds { lo: lo, hi: body + n + leave.len() })
+            }
+        }
+    }
+}
+
+// No parts means that the runtime must be compiled as one unit.
+func runtime_parts(source: view[]u8) -> Vec[Vec[u8]] {
+    parts := Vec[Vec[u8]].new()
+    prefix := 0usize
+    match unit_section(source, "rt_base.c") {
+        None => return parts
+        Some(span) => { prefix = span.lo }
+    }
+    rest := Vec[u8].new()
+    parts.push(Vec[u8].new())
+    pos := 0usize
+    for part in 1usize..RUNTIME_PARTS {
+        text := Vec[u8].new()
+        text.extend(source[0usize:prefix])
+        names := part_units(part)
+        start := 0usize
+        for end in 0usize..names.len() {
+            if names.as_view()[end] != 32u8 { continue }
+            match unit_section(source, names.as_view()[start:end]) {
+                None => return Vec[Vec[u8]].new()
+                Some(span) => {
+                    // Keep the parts in source order, without overlap.
+                    if span.lo < prefix || span.lo < pos { return Vec[Vec[u8]].new() }
+                    rest.extend(source[pos:span.lo])
+                    text.extend(source[span.lo:span.hi])
+                    pos = span.hi
+                }
+            }
+            start = end + 1usize
+        }
+        parts.push(text)
+    }
+    rest.extend(source[pos:])
+    with first := parts.at(0usize) { first = rest }
+    return parts
+}
+
+func part_path(path: view[]u8, part: usize) -> str.String {
+    result := str.String.from(path)
+    result.push(46u8)
+    result.push_u64(u64(part))
+    result.push_str(".o")
+    return result
+}
+
+// Discard any diagnostics. The caller compiles the whole runtime after a
+// failure, so messages, warnings and exit status come from that job.
+func compile_part(cfg: view[Driver], source: view[]u8, path: view[]u8) -> bool {
+    input := str.String.from(path)
+    input.push_str(".i")
+    match io.write_file(input.as_view(), source) { Err(e) => return false; Ok(u) => {} }
+    cc := object_command(cfg, true, "cpp-output")
+    cc.arg(input.as_view())
+    cc.arg("-o")
+    cc.arg(path)
+    match cc.output("") {
+        Ok(result) => return result.status.success() && result.stderr.len() == 0usize
+        Err(e) => return false
+    }
+}
+
+func compile_parts(cfg: view[Driver], source: view[]u8, path: view[]u8) -> bool {
+    parts := runtime_parts(source)
+    if parts.len() != RUNTIME_PARTS { return false }
+    first := part_path(path, 0usize)
+    second := part_path(path, 1usize)
+    third := part_path(path, 2usize)
+    done := true
+    with scope := thread.scope() {
+        a := scope.spawn(compile_part, cfg, parts.get(1usize).as_view(), second.as_view())
+        b := scope.spawn(compile_part, cfg, parts.get(2usize).as_view(), third.as_view())
+        done = compile_part(cfg, parts.get(0usize).as_view(), first.as_view())
+        match move a {
+            Ok(handle) => { if !handle.get() { done = false } }
+            Err(e) => { done = false }
+        }
+        match move b {
+            Ok(handle) => { if !handle.get() { done = false } }
+            Err(e) => { done = false }
+        }
+    }
+    return done
+}
+
+// One entry holds every part, so a cache or an installed runtime can never
+// mix parts of two builds. Each object follows its decimal length and a
+// newline. The entry's digest already covers the lengths.
+func pack_parts(path: view[]u8) -> Result[Vec[u8], io.IoErr] {
+    bytes := str.String.new()
+    for part in 0usize..RUNTIME_PARTS {
+        name := part_path(path, part)
+        code := io.read_file(name.as_view())?
+        bytes.push_u64(u64(code.len()))
+        bytes.push(10u8)
+        bytes.push_str(code.as_view())
+    }
+    result := Vec[u8].new()
+    result.extend(bytes.as_view())
+    return Ok(result)
+}
+
+func unpack_parts(bytes: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
+    pos := 0usize
+    for part in 0usize..RUNTIME_PARTS {
+        match str.find_byte(bytes[pos:], 10u8) {
+            None => return Ok(false)
+            Some(n) => {
+                match str.parse_u64(bytes[pos:pos + n]) {
+                    None => return Ok(false)
+                    Some(size) => {
+                        pos = pos + n + 1usize
+                        if size == 0u64 || size > u64(len(bytes) - pos) { return Ok(false) }
+                        name := part_path(path, part)
+                        io.write_file(name.as_view(), bytes[pos:pos + usize(size)])?
+                        pos = pos + usize(size)
+                    }
+                }
+            }
+        }
+    }
+    return Ok(pos == len(bytes))
+}
+
+func restore_parts(file: view[]u8, entry: view[]u8, path: view[]u8) -> bool {
+    match verified_entry(file, entry) {
+        Err(e) => return false
+        Ok(data) => {
+            if data.len() == 0usize { return false }
+            with bytes := data.as_view() {
+                match unpack_parts(bytes[64usize:], path) { Ok(done) => return done; Err(e) => return false }
+            }
+        }
+    }
+}
+
+// A saturated LLVM queue can hide the C job on Apple silicon. On
+// 16-thread Linux x86-64 the whole C job still finishes last. Allow
+// overlap there by default, but honor an explicit job budget.
+func runtime_parallelism(target: view[]u8, jobs: usize, units: usize, capped: bool) -> bool {
+    if jobs >= units + RUNTIME_PARTS { return true }
+    return !capped && jobs >= 16usize && str.equal(target, "x86_64-unknown-linux-gnu")
+}
+
+// Append the parts' paths and return true when the runtime is ready.
+// Otherwise the caller compiles it whole. Derive the packed entry's name
+// from the whole object's to hash the source only once. The names differ,
+// so compilers that expect a plain object never read a packed entry.
+// Change the prefix with the packed format.
+func split_runtime(cfg: view[Driver], units: usize, whole: view[]u8, source: view[]u8, path: view[]u8,
+                   paths: edit[Vec[str.String]]) -> bool {
+    entry := object_entry(whole[0usize:base(whole)], "runtime parts 1", whole[base(whole):])
+    ready := restore_parts(entry.as_view(), entry.as_view(), path)
+    if !ready {
+        installed := installed_runtime(cfg, true, "cpp-output")
+        if installed.len() != 0usize { ready = restore_parts(installed.as_view(), entry.as_view(), path) }
+    }
+    if !ready {
+        // Reuse a whole object from an earlier compiler or fallback.
+        if reuse_object(cfg, true, "cpp-output", whole, path) {
+            paths.push(str.String.from(path))
+            return true
+        }
+        capped := false
+        match process.env("KERN_CODEGEN_JOBS") {
+            Some(value) => capped = value.len() != 0usize
+            None => {}
+        }
+        if !runtime_parallelism(cfg.target.as_view(), codegen_jobs(), units, capped) || !compile_parts(cfg, source, path) { return false }
+        match pack_parts(path) {
+            Ok(bytes) => { match save_entry(entry.as_view(), bytes.as_view(), path) { Ok(u) => {}; Err(e) => {} } }
+            Err(e) => return false
+        }
+    }
+    for part in 0usize..RUNTIME_PARTS { paths.push(part_path(path, part)) }
+    return true
+}
+
 // Automatic reuse is confined to support objects. Never set cfg.cache
 // here: doing so would change LLVM partitioning and persist project code.
 func runtime_root(cfg: view[Driver]) -> str.String {
@@ -266,7 +503,7 @@ func runtime_root(cfg: view[Driver]) -> str.String {
     return str.String.new()
 }
 
-func runtime_objects(cfg: view[Driver], release: bool, parallel: bool, input: view[]u8,
+func runtime_objects(cfg: view[Driver], release: bool, units: usize, input: view[]u8,
                      paths: edit[Vec[str.String]]) -> Result[i32, io.IoErr] {
     root := runtime_root(cfg)
     dir := io.join(root.as_view(), "kern-runtime-v1")
@@ -288,7 +525,7 @@ func runtime_objects(cfg: view[Driver], release: bool, parallel: bool, input: vi
     if job.len() == 0usize {
         // Preserve overlap for large native builds without usable storage.
         // Other builds can pass the C sources directly to the final link.
-        if !parallel || cfg.cache.len() != 0usize { return Ok(0i32) }
+        if units == 0usize || cfg.cache.len() != 0usize { return Ok(0i32) }
         src := cfg.support_source(0usize)
         path := str.String.from(input)
         path.push_str(".o")
@@ -312,7 +549,11 @@ func runtime_objects(cfg: view[Driver], release: bool, parallel: bool, input: vi
         path := str.String.from(input)
         path.push_u64(u64(i))
         path.push_str(".o")
-        code := compile_object(cfg, release, "cpp-output", dir.as_view(), job.as_view(), source.as_view(), input, path.as_view())?
+        entry := object_entry(dir.as_view(), job.as_view(), source.as_view())
+        if release && i == 0usize && split_runtime(cfg, units, entry.as_view(), source.as_view(), path.as_view(), paths) {
+            continue
+        }
+        code := compile_entry(cfg, release, "cpp-output", entry.as_view(), source.as_view(), input, path.as_view())?
         if code != 0i32 { return Ok(code) }
         paths.push(path)
     }
@@ -420,14 +661,14 @@ func link_units(cfg: view[Driver], release: bool, units: view[Vec[str.String]], 
         // Let Clang compile the single LLVM module and link in one job.
         linker.arg(input)
         if runtime_cache_enabled() {
-            status := runtime_objects(cfg, release, false, c_input.as_view(), support)?
+            status := runtime_objects(cfg, release, 0usize, c_input.as_view(), support)?
             if status != 0i32 { return Ok(status) }
         }
     } else if runtime_cache_enabled() {
         // Preprocessing and LLVM work use separate scratch files. The scope
         // joins the worker before cleanup even if an LLVM job fails.
         with scope := thread.scope() {
-            worker := scope.spawn(runtime_objects, cfg, release, true, c_input.as_view(), support)
+            worker := scope.spawn(runtime_objects, cfg, release, units.len(), c_input.as_view(), support)
             code := program_objects(cfg, release, units, input, linker)?
             if code != 0i32 { return Ok(code) }
             match move worker {
