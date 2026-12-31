@@ -113,7 +113,7 @@ emit() {
 # Match the driver basename. On macOS the linker uses it as the
 # identifier in the ad hoc signature, so it affects the final bytes.
 link_compiler() {
-    clang -target "$target" -Wno-override-module -fno-omit-frame-pointer -O2 "$tmp/program.ll" \
+    clang -target "$target" -Wno-override-module -fno-omit-frame-pointer -O2 -DKERN_RELEASE "$tmp/program.ll" \
         "$root/runtime/hosted/src/kern_rt.c" -lpthread -lm -o "$tmp/program"
     mv "$tmp/program" "$1"
 }
@@ -143,11 +143,19 @@ if cmp -s "$tmp/stage2" "$tmp/stage3"; then echo 'Stage 2 and 3 binaries match';
 (cd selfhost && "$tmp/stage3" types --std ../std > "$tmp/types")
 grep ' deferred=0$' "$tmp/types"
 build_runtime "$tmp/stage3"
-# Require all compiler tests, including those in imported modules.
-"$tmp/stage3" build --root "$root" -o "$tmp/tests" --tests --opt=release selfhost/main.kern
-KERN_ALLOC_REPORT=1 "$tmp/tests" > "$tmp/results" 2> "$tmp/report" || { cat "$tmp/report" >&2; exit 1; }
+# Run the optimized suite and separately check every debug allocation
+# balance. A release runtime must never produce an allocation report.
 expected=$(awk '/^func test_/ { n++ } END { print n+0 }' selfhost/*_test.kern selfhost/*/*_test.kern)
 if [[ $expected == 0 ]]; then echo 'Missing compiler tests.' >&2; exit 1; fi
+"$tmp/stage3" build --root "$root" -o "$tmp/tests" --tests --opt=release selfhost/main.kern
+KERN_ALLOC_REPORT=1 "$tmp/tests" > "$tmp/results" 2> "$tmp/report" || { cat "$tmp/report" >&2; exit 1; }
+if [[ -s $tmp/report || $(grep -c '^PASS ' "$tmp/results" || true) != "$expected" ]]; then
+    cat "$tmp/report" >&2
+    echo "Expected $expected passing release tests and no allocation reports" >&2
+    exit 1
+fi
+"$tmp/stage3" build --root "$root" -o "$tmp/tests" --tests --opt=debug selfhost/main.kern
+KERN_ALLOC_REPORT=1 "$tmp/tests" > "$tmp/results" 2> "$tmp/report" || { cat "$tmp/report" >&2; exit 1; }
 # The suite process and each isolated child must report their own balance.
 reports=$(grep -c '"live":0,"live_bytes":0' "$tmp/report" || true)
 if [[ $reports != $((expected+1)) ]] || grep -v '"live":0,"live_bytes":0' "$tmp/report" >/dev/null; then

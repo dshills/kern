@@ -169,6 +169,16 @@ func testRuntimeCache(t *testing.T, explicit bool) {
 		t.Fatal(err)
 	}
 	write("clang", `#!/bin/sh
+# Only the separate runtime job should optimize for size. Its probe,
+# preprocessing and compilation must use the same release flags.
+case " $* " in
+    *" -E "*|*" -x cpp-output "*)
+        case " $* " in
+            *" -DKERN_RELEASE "*) case " $* " in *" -Os "*) ;; *) exit 91 ;; esac ;;
+            *" -Os "*) exit 92 ;;
+        esac ;;
+    *" -Os "*) exit 92 ;;
+esac
 case " $* " in
     *" -### "*)
         if test -f new-job; then echo "changed compilation job" >&2; fi
@@ -204,6 +214,8 @@ exec "$REAL_CLANG" "$@"
 #include "local_marker.h"
 #endif
 uint64_t runtime_mark(void) {
+    // Identity tags are zero only when the release runtime was selected.
+    if (kern_next_identity() == 0) return VALUE + 1000;
 #ifdef KERN_TEST_HOOKS
     return VALUE + 100;
 #else
@@ -276,13 +288,13 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 	build("44", 1)
 	build("144", 1, "--test-hooks")
 	build("144", 0, "--test-hooks")
-	build("44", 1, "--opt=release")
-	build("44", 0, "--opt=release")
+	build("1044", 1, "--opt=release")
+	build("1044", 0, "--opt=release")
 	if !explicit {
 		// Reproduce the local compiler installation using an isolated
 		// smoke build. Keep the user cache empty for the first link.
 		seed := t.TempDir()
-		build("44", 1, "--opt=release", "--cache="+seed)
+		build("1044", 1, "--opt=release", "--cache="+seed)
 		files, err := filepath.Glob(filepath.Join(seed, "kern-runtime-v1/*.obj"))
 		if err != nil || len(files) != 1 {
 			t.Fatalf("smoke build objects: %v, %v", files, err)
@@ -297,29 +309,29 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 		}
 		cold := t.TempDir()
 		t.Setenv("XDG_CACHE_HOME", cold)
-		build("44", 0, "--opt=release")
+		build("1044", 0, "--opt=release")
 		if entries, err := os.ReadDir(filepath.Join(cold, "kern-runtime-v1")); err != nil || len(entries) != 0 {
 			t.Fatalf("expected empty runtime cache: %v, %v", entries, err)
 		}
-		build("44", 1, "--opt=release", "--cache="+seed)
+		build("1044", 1, "--opt=release", "--cache="+seed)
 		disable = "1"
-		build("44", 1, "--opt=release")
+		build("1044", 1, "--opt=release")
 		disable = ""
 		build("144", 1, "--test-hooks")
 		write("new-job", "")
-		build("44", 1, "--opt=release")
+		build("1044", 1, "--opt=release")
 		if err := os.Remove(filepath.Join(dir, "new-job")); err != nil {
 			t.Fatal(err)
 		}
 		write(src+"local_marker.h", "#undef VALUE\n#define VALUE 45\n")
-		build("45", 1, "--opt=release")
+		build("1045", 1, "--opt=release")
 		write(src+"local_marker.h", "#undef VALUE\n#define VALUE 44\n")
-		build("44", 0, "--opt=release")
+		build("1044", 0, "--opt=release")
 		if err := os.WriteFile(installed, []byte("truncated"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		build("44", 1, "--opt=release")
-		build("44", 0, "--opt=release")
+		build("1044", 1, "--opt=release")
+		build("1044", 0, "--opt=release")
 		t.Setenv("XDG_CACHE_HOME", cache)
 	}
 	const pass = "PASS app.test_ok\n"

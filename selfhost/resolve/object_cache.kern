@@ -63,8 +63,9 @@ func stamp_job(job: view[]u8, key: edit[str.String]) -> bool {
 // Keep the probe and compilation flags identical. The runtime has no
 // project-local debug info. Avoid a different cc1 job for each project.
 func object_command(cfg: view[Driver], release: bool, language: view[]u8) -> process.Command {
-    cc := native_command(cfg, release)
-    if str.equal(language, "cpp-output") { cc.arg("-ffile-compilation-dir=.") }
+    runtime_only := str.equal(language, "cpp-output")
+    cc := clang_command(cfg, release, runtime_only)
+    if runtime_only { cc.arg("-ffile-compilation-dir=.") }
     cc.arg("-x")
     cc.arg(language)
     cc.arg("-c")
@@ -220,7 +221,7 @@ func runtime_markers(source: view[]u8, home: view[]u8) -> Vec[u8] {
 // headers, include search order, predefined macros and __has_include.
 // Preserve diagnostics by using the ordinary C path on warnings or errors.
 func preprocess(cfg: view[Driver], release: bool, src: view[]u8) -> Vec[u8] {
-    cc := native_command(cfg, release)
+    cc := clang_command(cfg, release, true)
     cc.arg("-E")
     cc.arg(src)
     match cc.output("") {
@@ -291,7 +292,7 @@ func runtime_objects(cfg: view[Driver], release: bool, parallel: bool, input: vi
         src := cfg.support_source(0usize)
         path := str.String.from(input)
         path.push_str(".o")
-        cc := native_command(cfg, release)
+        cc := clang_command(cfg, release, true)
         cc.arg("-c")
         cc.arg(src.as_view())
         cc.arg("-o")

@@ -508,6 +508,12 @@ that were absent on the previous build. A miss compiles the exact
 preprocessed bytes used to select the entry. This keeps an edit made
 after preprocessing from changing the object stored under the old key.
 
+Hosted release builds define `KERN_RELEASE`, so the runtime omits the
+debug allocation table and issues zero identity tags. In the separate
+preprocessed C job, `-Os` limits the cost of expanding helpers into
+diagnostics. Preprocessing and the probe use the same flags as compilation.
+Application LLVM units retain the regular `-O2` pipeline.
+
 On an automatic release cache miss Kern also checks the local compiler's
 `dist/bootstrap/kern-runtime-release.obj`. The rebuild script saves this
 object from the example it built and ran in a fresh explicit cache.
@@ -1602,8 +1608,9 @@ dist/bootstrap/stack-tests 1  # run just the second test
 Invoking a test binary without arguments runs the suite. A single decimal
 argument selects the zero-based test in discovery order and exposes the
 raw outcome, including a trap if the test expects one. An invalid selector
-returns status 2. The bootstrap checks the runner's allocation report and
-one additional report per compiler test.
+returns status 2. The rebuild runs every compiler test in both modes.
+It checks the debug runner's allocation report and one additional report
+per compiler test. The release suite must produce no allocation reports.
 
 ### Interpreted tests and schedule replay
 

@@ -27,6 +27,8 @@ commit=$(sed -n 's/^const KIT_COMMIT: view\[\]u8 = "\([^"]*\)"$/\1/p' "$root/$so
 if [[ -n $commit && ! $commit =~ ^[0-9a-f]{12}$ ]]; then
     echo 'Invalid native kit revision.' >&2; exit 2
 fi
+# shellcheck source=scripts/selfhost-xcode.sh
+source "$root/scripts/selfhost-xcode.sh" "$version"
 case $(uname -s) in
     Darwin) os=darwin ;;
     Linux) os=linux ;;
@@ -55,6 +57,9 @@ KERN_NO_RUNTIME_CACHE='' KERN_FRONT=${KERN_FRONT:-"$root/dist/bootstrap/kern-sel
     "$tree/scripts/selfhost-rebuild.sh" --trim-paths
 cd "$tmp"
 boot="$name/dist/bootstrap"
+if [[ $os == darwin && $version != devel && ! -s $boot/kern-runtime-release.obj ]]; then
+    echo 'Expected a verified Xcode runtime in the macOS release kit.' >&2; exit 1
+fi
 if [[ -f $boot/kern-runtime-release.obj ]] && grep -aFq "$tree/" "$boot/kern-runtime-release.obj"; then
     echo 'Runtime contains the staging path.' >&2; exit 1
 fi

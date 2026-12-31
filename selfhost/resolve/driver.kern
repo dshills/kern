@@ -564,6 +564,10 @@ func finish_copy(file: own io.File, data: view[]u8, mode: u32, temp: view[]u8, d
 }
 
 func native_command(cfg: view[Driver], release: bool) -> process.Command {
+    return clang_command(cfg, release, false)
+}
+
+func clang_command(cfg: view[Driver], release: bool, runtime_only: bool) -> process.Command {
     cc := process.Command.new("clang")
     cc.arg("-target")
     cc.arg(cfg.target.as_view())
@@ -573,7 +577,16 @@ func native_command(cfg: view[Driver], release: bool) -> process.Command {
     // A saved --debug build keeps Kern's chosen semantics but lets the
     // debugger see source locals. An explicitly optimized LLDB session
     // continues to exercise the optimized executable.
-    if release && !(cfg.build && cfg.debug_info) { cc.arg("-O2") } else { cc.arg("-O0") }
+    // Keep application LLVM at -O2. On a separate C job, optimizing
+    // for size avoids expanding the same helpers at each diagnostic site.
+    if !release || (cfg.build && cfg.debug_info) {
+        cc.arg("-O0")
+    } else if runtime_only {
+        cc.arg("-Os")
+    } else { cc.arg("-O2") }
+    // Match the hosted runtime used by the bootstrap driver. Release
+    // programs do not maintain the debug allocation table or identity tags.
+    if release { cc.arg("-DKERN_RELEASE") }
     if cfg.hooks { cc.arg("-DKERN_TEST_HOOKS") }
     return cc
 }

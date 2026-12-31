@@ -13,6 +13,9 @@ if (( $# != 0 )) && [[ $# != 2 || $1 != --version ]]; then
 fi
 version=${2-devel}
 root=$(cd "$(dirname "$0")/.." && pwd -P)
+# The package, rebuild and byte-for-byte repack must use the same SDK.
+# shellcheck source=scripts/selfhost-xcode.sh
+source "$root/scripts/selfhost-xcode.sh" "$version"
 commit=$(sed -n 's/^const KIT_COMMIT: view\[\]u8 = "\([^"]*\)"$/\1/p' "$root/selfhost/resolve/version.kern")
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -32,7 +35,17 @@ for invalid in '' '../other' 'v1.2.3/' 'v1.2.3-rc"' 'v1.2.3-' 'v01.2.3' 'v1.2.3-
         exit 1
     fi
 done
-"$root/scripts/selfhost-package.sh" "$@" "$tmp/one"
+if [[ $(uname -s) == Darwin && $version != devel ]]; then
+    if DEVELOPER_DIR="$tmp/no-xcode" "$root/scripts/selfhost-package.sh" "$@" "$tmp/rejected" > "$tmp/log" 2>&1; then
+        echo 'Packaged a macOS release without Xcode.' >&2
+        exit 1
+    fi
+    grep -Fq 'require full Xcode' "$tmp/log"
+    # A stale SDKROOT from the calling shell must not make it into a kit.
+    SDKROOT="$tmp/stale-sdk" "$root/scripts/selfhost-package.sh" "$@" "$tmp/one"
+else
+    "$root/scripts/selfhost-package.sh" "$@" "$tmp/one"
+fi
 unset KERN_FRONT KERN_FRONT_SHA256 KERN_ROOT
 cd "$tmp/one"
 shasum -a 256 -c ./*.tar.gz.sha256

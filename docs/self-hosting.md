@@ -11,7 +11,7 @@ and skip the bootstrap.
 | --- | --- |
 | 0 → 1 | [Bootstrap](../scripts/bootstrap.sh) checks the pinned inputs, builds the Go reference compiler and uses it to compile `kern-front`. A trusted native seed can replace this step. |
 | 1 → 2 → 3 | [Rebuild](../scripts/selfhost-rebuild.sh) blocks Go, builds two successive compilers and checks that they emit identical LLVM for the same source. |
-| Install | Stage 3 runs a sample program and builds the compiler test suite. The script requires every test to pass and checks for zero live allocations before installing `dist/bootstrap/kern-self`. |
+| Install | Stage 3 runs a sample program and builds the compiler test suite in release and debug modes. Both must pass. Debug runs must report zero live allocations and release runs must omit allocation reports. |
 
 The same source now doubles as a [benchmark](reports/selfhost-benchmarks.md).
 On an M4 Pro, checking one edit to the compiler took **18.72 ms** with
@@ -406,7 +406,9 @@ library, the hosted C runtime and the native test runner. Read the
 [recovery procedure](../selfhost/PLAN.md#rebuilding-without-go) before
 replacing your only working compiler.
 
-For a local test build, give the kit a version label.
+For a local test build, give the kit a version label. On macOS,
+[versioned kits use Xcode's SDK](releasing.md#local-native-release-rehearsal).
+Unversioned development kits keep the current shell's toolchain.
 
 ```sh
 scripts/selfhost-package.sh --version v0.0.0-rc.1

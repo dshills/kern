@@ -70,7 +70,9 @@ func nativeDev(t *testing.T, dir string, args ...string) func(string) devReply {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Only the debug runtime emits the allocation report checked at EOF.
+	// Build a debug compiler by default. An explicit KERN_FRONT may point
+	// at a packaged release, which never emits allocation reports.
+	supplied := os.Getenv("KERN_FRONT") != ""
 	bin := frontBinaryAt(t, "debug")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	cmd := exec.CommandContext(ctx, bin, append([]string{"dev"}, args...)...)
@@ -102,6 +104,16 @@ func nativeDev(t *testing.T, dir string, args ...string) func(string) devReply {
 			_ = cmd.Process.Signal(os.Interrupt)
 		}
 		err := cmd.Wait()
+		if err == nil && supplied && stderr.Len() == 0 {
+			// Confirm that this compiler also omits the report on a clean
+			// exit outside dev. A missing debug report is still a failure.
+			probe := exec.CommandContext(ctx, bin, "--version")
+			probe.Dir, probe.Env, probe.Stderr = dir, cmd.Env, &stderr
+			if err := probe.Run(); err == nil && stderr.Len() == 0 {
+				return
+			}
+			t.Fatalf("dev omitted the allocation report, version probe: %s", stderr.String())
+		}
 		if err != nil || !strings.Contains(stderr.String(), `"live":0,"live_bytes":0`) {
 			t.Errorf("dev at EOF: %v %.480s", err, stderr.String())
 		}

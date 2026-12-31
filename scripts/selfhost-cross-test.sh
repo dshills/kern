@@ -48,10 +48,13 @@ check_cpu "$tmp/ffi"
 # Select each compiler test by ordinal so the emulator can run it directly.
 "$@" "$tmp/next" build --tests --opt=release -o "$tmp/tests" selfhost/main.kern
 check_cpu "$tmp/tests"
+"$@" "$tmp/next" build --tests --opt=debug -o "$tmp/debug-tests" selfhost/main.kern
+check_cpu "$tmp/debug-tests"
 count=$(awk '/^func test_/ { n++ } END { print n+0 }' selfhost/*_test.kern selfhost/*/*_test.kern)
 (( count > 0 ))
 for ((i=0; i<count; i++)); do
-    if ! KERN_ALLOC_REPORT=1 "$@" "$tmp/tests" "$i" 2>"$tmp/report" ||
+    if ! KERN_ALLOC_REPORT=1 "$@" "$tmp/tests" "$i" 2>"$tmp/report" || [[ -s $tmp/report ]] ||
+        ! KERN_ALLOC_REPORT=1 "$@" "$tmp/debug-tests" "$i" 2>"$tmp/report" ||
         ! grep -q '"live":0,"live_bytes":0' "$tmp/report"; then
         cat "$tmp/report" >&2
         echo "Compiler test $i failed on $target" >&2

@@ -53,6 +53,15 @@ and untracked changes are excluded. The default seed is the local
 `dist/bootstrap/kern-self`. To use another seed, set `KERN_FRONT` to its
 path and `KERN_FRONT_SHA256` to its independently recorded digest.
 
+Versioned native macOS kits require full Xcode. Packaging selects
+`/usr/bin/clang` and the unversioned `MacOSX.sdk` inside the selected
+Xcode, overriding a Homebrew Clang or inherited `SDKROOT` for this build.
+Set `DEVELOPER_DIR` to the desired Xcode's `Contents/Developer` to select
+a specific installation. If only Command Line Tools are selected, the
+script looks for `/Applications/Xcode.app`. It leaves the system selection
+unchanged and checks that the relocated kit reuses its bundled runtime.
+See the [SDK transfer measurements](reports/selfhost-compile.md#kits-on-independently-provisioned-machines).
+
 ```bash
 scripts/release.sh --selfhost v0.0.0-local.1 "dist/native trial"
 cd "dist/native trial"

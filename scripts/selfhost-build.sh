@@ -25,7 +25,7 @@ while (( $# )); do
     case "$1" in
         --tests) emitter=emit-tests ;;
         --test-hooks) runtime_flags+=(-DKERN_TEST_HOOKS) ;;
-        --release) level=-O2; front_flags+=(--release) ;;
+        --release) level=-O2; front_flags+=(--release); runtime_flags+=(-DKERN_RELEASE) ;;
         --stack-bytes=*) front_flags+=("$1") ;;
         --c-source=*)
             source_file=${1#*=}
