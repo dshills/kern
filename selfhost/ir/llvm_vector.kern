@@ -10,12 +10,19 @@ func header_op(o: edit[str.String], text: view[]u8, unaligned: bool) {
     o.push(10u8)
 }
 
-func vector_helpers(o: edit[str.String], unaligned: bool, rel_unit: bool) {
-    if rel_unit {
-        o.push_str("define internal ptr @vec.reserve(ptr %v, i64 %n, i1 %grow, i64 %stride, i64 %align, i64 %start, i64 %end, ptr %file, i64 %slot) \"frame-pointer\"=\"all\" {\n")
-    } else {
-        o.push_str("define internal ptr @vec.reserve(ptr %v, i64 %n, i1 %grow, i64 %stride, i64 %align, i64 %start, i64 %end, ptr %file) {\n")
+impl HostedCode {
+    func zero_reserve(view self) -> bool {
+        return self.Optimized && !self.Wasm && !self.Freestanding
     }
+}
+
+func vector_helpers(o: edit[str.String], unaligned: bool, rel_unit: bool, zero_reserve: bool) {
+    o.push_str("define internal ptr @vec.reserve(ptr %v, i64 %n, i1 %grow, ")
+    if zero_reserve { o.push_str("i1 %zero, ") }
+    o.push_str("i64 %stride, i64 %align, i64 %start, i64 %end, ptr %file")
+    if rel_unit {
+        o.push_str(", i64 %slot) \"frame-pointer\"=\"all\" {\n")
+    } else { o.push_str(") {\n") }
     o.push_str("entry:\n")
     o.push_str("  %capaddr = getelementptr { ptr, i64, i64 }, ptr %v, i32 0, i32 2\n")
     header_op(o, "  %cap = load i64, ptr %capaddr", unaligned)
@@ -48,6 +55,13 @@ func vector_helpers(o: edit[str.String], unaligned: bool, rel_unit: bool) {
     o.push_str("  %a = call ptr @kern_sysalloc_new()\n")
     o.push_str("  br i1 %empty, label %fresh, label %resize\n")
     o.push_str("fresh:\n")
+    if zero_reserve {
+        o.push_str("  br i1 %zero, label %clear, label %plain\n")
+        o.push_str("clear:\n")
+        o.push_str("  call void @kern_sysalloc_alloc_zeroed(ptr %a, i64 %size, i64 %align, ptr %out, i64 8, ptr null)\n")
+        o.push_str("  br label %test\n")
+        o.push_str("plain:\n")
+    }
     o.push_str("  call void @kern_sysalloc_alloc(ptr %a, i64 %size, i64 %align, ptr %out, i64 8, ptr null)\n")
     o.push_str("  br label %test\n")
     o.push_str("resize:\n")
@@ -265,6 +279,24 @@ impl Function {
             ref(o, ", %old", i)
             guard(o, self.trap_file(s), i, s, 1usize, rel)
         }
+        // A zero fill can use the allocator's lazy zero pages on the first
+        // allocation. A cleared or truncated vector can still own storage.
+        zero_fill := false
+        if op == VecResize && unsigned(elem) && options.zero_reserve() {
+            fill := self.code.as_view()[s.z]
+            zero_fill = fill.op == Literal && fill.magnitude == 0u64
+        }
+        if zero_fill {
+            ref(o, "  %capptr", i)
+            ref(o, " = getelementptr %t", ty)
+            ref(o, ", ptr %v", s.x)
+            ref(o, ", i32 0, i32 2\n  %oldcap", i)
+            ref(o, " = load i64, ptr %capptr", i)
+            access_alignment(o, unaligned)
+            ref(o, "\n  %fresh", i)
+            ref(o, " = icmp eq i64 %oldcap", i)
+            o.push_str(", 0\n")
+        }
         ref(o, "  %buffer", i)
         ref(o, " = call ptr @vec.reserve(ptr %v", s.x)
         if grow {
@@ -273,6 +305,9 @@ impl Function {
         } else {
             ref(o, ", i64 %v", s.y)
             o.push_str(", i1 false, ")
+        }
+        if options.zero_reserve() {
+            if zero_fill { o.push_str("i1 true, ") } else { o.push_str("i1 false, ") }
         }
         size_align(o, elem)
         site_values_rel(o, self.trap_file(s), s.at, rel)
@@ -296,7 +331,11 @@ impl Function {
             return
         }
         if op == VecResize {
-            ref(o, "  br label %fillstart", i)
+            if zero_fill {
+                ref(o, "  br i1 %fresh", i)
+                ref(o, ", label %filled", i)
+                ref(o, ", label %fillstart", i)
+            } else { ref(o, "  br label %fillstart", i) }
             ref(o, "\nfillstart", i)
             ref(o, ":\n  br label %filltest", i)
             ref(o, "\nfilltest", i)

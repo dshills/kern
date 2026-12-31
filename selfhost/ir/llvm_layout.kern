@@ -184,7 +184,7 @@ impl Program {
         if options.Wasm { self.wasm_helpers(o, unaligned, options); return }
         rel_unit := part.split_sites && unit != 0usize
         if heap || vectors { allocator(o, rel_unit) }
-        if vectors { vector_helpers(o, unaligned, rel_unit) }
+        if vectors { vector_helpers(o, unaligned, rel_unit, options.zero_reserve()) }
         for i in 0usize..self.Layouts.len() {
             if self.Layouts.get(i).Kind == Tagged && part.needs(unit, part.constructors, i) {
                 self.Layouts.get(i).variant_helpers(o, i + Aggregate, self.Layouts, options)

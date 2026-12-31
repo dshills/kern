@@ -1201,3 +1201,69 @@ experimental memory64 could not run the full memory API tests.
 The macOS closed-pipe tests also passed with a configured stack and a
 worker thread, including ignored, blocked, caught and suppressed signals.
 The kawk integration run matched all 562 cases and both closed-pipe tests.
+
+### Full Linux comparison at 4ab1a0ce
+
+Ryzen 7 9800X3D, Ubuntu Clang 18.1.3 (the lock specifies 23.1.4),
+Go 1.27.3. The self-hosted compiler SHA-256 starts with 747df310e06f.
+Ten interleaved rounds of bench/harness with -lang c,go,kern. Checksums
+matched across all 13 main programs. Geometric mean of the 13 ratios
+of mean release throughput was 1.45× C, computed from the displayed
+Mops/s, with one main implementation per language. Every paired
+throughput interval met the harness's 10% target. This does not imply
+parity on every application, memory metric, or tail latency.
+
+| Main program | Kern / C throughput | Kern / Go throughput |
+| --- | ---: | ---: |
+| vector | 1.93 | 3.46 |
+| hash_table | 0.91 | 1.14 |
+| btree | 0.97 | 1.26 |
+| arena_ast | 1.39 | 2.98 |
+| ring_buffer | 1.45 | 1.42 |
+| wal | 0.96 | 1.20 |
+| packet_parser | 2.46 | 6.24 |
+| buffer_pool | 0.96 | 1.18 |
+| page_frame_allocator | 1.03 | 1.14 |
+| intrusive_run_queue | 0.99 | 1.14 |
+| thread_pool | 3.27 | 1.61 |
+| lock_protected_map | 3.56 | 2.08 |
+| lock_free_queue | 1.31 | 1.78 |
+
+The pool and locked map p99s were 2,172 and 2,098 ns vs Go's 879 and
+1,639 ns. In a separate ten-round comparison using the same compiler,
+Blood 0.0.26 and Rattle 3237c1496bb7 (--unproved -O3), checksums agreed.
+
+| Mops/s | Kern | Blood | Rattle |
+| --- | ---: | ---: | ---: |
+| thread_pool | 68.2 | 10.9 | 84.7 |
+| lock_protected_map | 91.5 | 11.0 | 113.2 |
+| lock_free_queue | 1,034.5 | 911.6 | 1,169.1 |
+
+### M1 Pro at 0eb2bfc3
+
+Fresh bootstrap and the broken pipe and kawk suites passed. Nine measured
+pairs after warmup with portable helpers. JIT won all 45 pairs, with
+matching normalized results. Native → JIT in ms, krg break 130.35 → 28.53,
+repair 121.66 → 27.72, rerun 15.21 → 11.40. Four tests edited 102.46 →
+8.79 and unchanged 8.47 → 5.17. The edit target for small tests holds.
+The 25 ms krg and 3 ms rerun goals remain open here.
+
+### Fresh vector storage for zero literals
+
+For optimized hosted native code, use the zeroed allocator for a first
+resize with an unsigned integer zero literal. Only skip initialization
+when capacity was zero. Nonempty vectors preserve their old prefixes,
+and previously cleared storage must still be overwritten. The final
+version preserves the debug helper ABI. Compared with the trial version,
+release IR matched for vec_resize, hash_table and kzip. Debug IR matched
+the original for all three.
+
+Twelve alternating pairs after two warmups, all operations and checksums
+matched. Linux hash_table 251.34 → 244.63 ms (12/12 wins), M4 Pro
+348.12 → 352.69 (5/12). No clear Mac gain. On Linux vector 14.82 → 14.36,
+buffer_pool 114.04 → 114.19, wal 369.41 → 369.58, packet_parser
+52.91 → 52.91 and arena_ast 9.13 → 9.25. Mac wal moved 295.75 → 304.29
+(5/12). kzip matched exact compressed bytes and passed gzip interoperability,
+concatenation and malformed data checks on both machines. Ten paired runs
+of mixed and random input showed no consistent compression or decompression
+gain across hosts. Linux passed all 183 compiler tests with final emission.
