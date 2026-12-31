@@ -1,0 +1,282 @@
+//! phase: 6
+//! expect: output io_fixed_writer
+// io.FixedWriter over a caller's storage: when bytes reach the writer, what
+// stays after a failure and is tried again, the wrong storage, an empty
+// storage, and the same calls and results as BufWriter over a flaky writer.
+module t
+import "std/io"
+
+const HUGE: usize = 18446744073709551615usize
+
+// Sink takes at most limit bytes a call. Call number bad (from 1) takes
+// nothing: it fails with Other(77), or returns count when that is not 1.
+struct Sink nocopy {
+    got: [64]u8
+    n: usize
+    limit: usize
+    bad: u64
+    count: usize
+    calls: u64
+    flushes: u64
+}
+func sink(limit: usize, bad: u64, count: usize) -> Sink {
+    return Sink { got: zero(), n: 0usize, limit: limit, bad: bad, count: count, calls: 0u64, flushes: 0u64 }
+}
+impl io.Writer for Sink {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        self.calls = self.calls + 1u64
+        if self.calls == self.bad {
+            if self.count == 1usize { return Err(io.IoErr.Other(77i32)) }
+            return Ok(self.count)
+        }
+        var n: usize = len(data)
+        if n > self.limit { n = self.limit }
+        for i in 0usize..n { self.got[self.n + i] = data[i] }
+        self.n = self.n + n
+        return Ok(n)
+    }
+    func flush(edit self) -> Result[(), io.IoErr] {
+        self.flushes = self.flushes + 1u64
+        return Ok(())
+    }
+}
+
+func fail(e: own io.IoErr) {
+    match e {
+        Other(c) => { print_str("Other "); print_i64(i64(c)) }
+        _ => print_str("another kind")
+    }
+}
+func wrote(r: own Result[usize, io.IoErr]) {
+    print_str("  write ")
+    match r {
+        Ok(n) => print_u64(u64(n))
+        Err(e) => fail(e)
+    }
+}
+func did(label: view[]u8, r: own Result[(), io.IoErr]) {
+    print_str("  ")
+    print_str(label)
+    print_str(" ")
+    match r {
+        Ok(u) => print_str("ok")
+        Err(e) => fail(e)
+    }
+}
+func state(b: view[io.FixedWriter], storage: view[]u8, s: view[Sink]) {
+    print_str(" | waiting [")
+    print_str(storage[0usize:b.buffered()])
+    print_str("] sink [")
+    print_str(s.got[0usize:s.n])
+    print_str("] calls ")
+    print_u64(s.calls)
+    print_str(" flushes ")
+    print_u64(s.flushes)
+    println()
+}
+
+func plain() {
+    print_str("-- fill, spill, straight through, flush")
+    println()
+    var storage: [4]u8 = zero()
+    s := sink(64usize, 0u64, 0usize)
+    b := io.FixedWriter.new(storage)
+    wrote(b.write(storage, s, "ab"))
+    state(b, storage, s)
+    wrote(b.write(storage, s, "cd"))
+    state(b, storage, s)
+    wrote(b.write(storage, s, ""))
+    state(b, storage, s)
+    wrote(b.write(storage, s, "e"))
+    state(b, storage, s)
+    wrote(b.write(storage, s, "fghi"))
+    state(b, storage, s)
+    wrote(b.write(storage, s, "jk"))
+    state(b, storage, s)
+    did("drain", b.drain(storage, s))
+    state(b, storage, s)
+    wrote(b.write(storage, s, "l"))
+    state(b, storage, s)
+    did("flush", b.flush(storage, s))
+    state(b, storage, s)
+    did("flush", b.flush(storage, s))
+    state(b, storage, s)
+}
+
+// retried drains five bytes, two a call; the second call goes wrong.
+func retried(count: usize) {
+    var storage: [6]u8 = zero()
+    s := sink(2usize, 2u64, count)
+    b := io.FixedWriter.new(storage)
+    wrote(b.write(storage, s, "abcde"))
+    state(b, storage, s)
+    did("flush", b.flush(storage, s))
+    state(b, storage, s)
+    wrote(b.write(storage, s, "fgh"))
+    state(b, storage, s)
+    did("flush", b.flush(storage, s))
+    state(b, storage, s)
+}
+
+// refused is a write that must drain first, and cannot: none is taken.
+func refused() {
+    print_str("-- a write that cannot make room")
+    println()
+    var storage: [4]u8 = zero()
+    s := sink(1usize, 2u64, 1usize)
+    b := io.FixedWriter.new(storage)
+    wrote(b.write(storage, s, "abc"))
+    state(b, storage, s)
+    wrote(b.write(storage, s, "de"))
+    state(b, storage, s)
+    wrote(b.write(storage, s, "de"))
+    state(b, storage, s)
+    did("flush", b.flush(storage, s))
+    state(b, storage, s)
+}
+
+// through is a write as large as the storage: the writer's own result.
+func through(bad: u64, count: usize) {
+    var storage: [4]u8 = zero()
+    s := sink(3usize, bad, count)
+    b := io.FixedWriter.new(storage)
+    wrote(b.write(storage, s, "abcdef"))
+    state(b, storage, s)
+    wrote(b.write(storage, s, "def"))
+    state(b, storage, s)
+    did("flush", b.flush(storage, s))
+    state(b, storage, s)
+}
+
+func wrong_size() {
+    print_str("-- storage of another length")
+    println()
+    var storage: [4]u8 = zero()
+    var other: [5]u8 = zero()
+    s := sink(64usize, 0u64, 0usize)
+    b := io.FixedWriter.new(storage)
+    wrote(b.write(storage, s, "ab"))
+    state(b, storage, s)
+    wrote(b.write(other, s, "cdefgh"))
+    state(b, storage, s)
+    wrote(b.write(other, s, ""))
+    state(b, storage, s)
+    did("drain", b.drain(storage[0usize:3usize], s))
+    state(b, storage, s)
+    did("flush", b.flush(other, s))
+    state(b, storage, s)
+    did("flush", b.flush(storage, s))
+    state(b, storage, s)
+}
+
+func empty() {
+    print_str("-- an empty storage")
+    println()
+    var one: [1]u8 = zero()
+    s := sink(2usize, 3u64, 1usize)
+    b := io.FixedWriter.new(one[0usize:0usize])
+    print_str("  capacity ")
+    print_u64(u64(b.capacity()))
+    println()
+    wrote(b.write(one[0usize:0usize], s, ""))
+    state(b, one, s)
+    wrote(b.write(one[0usize:0usize], s, "a"))
+    state(b, one, s)
+    wrote(b.write(one[0usize:0usize], s, "bcd"))
+    state(b, one, s)
+    wrote(b.write(one[0usize:0usize], s, "d"))
+    state(b, one, s)
+    did("flush", b.flush(one[0usize:0usize], s))
+    state(b, one, s)
+}
+
+func code(r: own Result[usize, io.IoErr]) -> i64 {
+    match r {
+        Ok(n) => { return i64(n) }
+        Err(e) => match e {
+            Other(c) => { return -1i64 - i64(c) }
+            _ => { return -1000i64 }
+        }
+    }
+}
+func unit(r: own Result[(), io.IoErr]) -> i64 {
+    match r {
+        Ok(u) => { return 0i64 }
+        Err(e) => { return code(Err(e)) }
+    }
+}
+
+// same runs the same writes through both buffers, and compares every
+// result, the bytes held after it, and what the writers saw in the end.
+func same(text: view[]u8, size: usize, limit: usize, bad: u64, count: usize) -> bool {
+    var room: [8]u8 = zero()
+    s := sink(limit, bad, count)
+    f := io.FixedWriter.new(room[0usize:size])
+    b := io.BufWriter[Sink].with_capacity(sink(limit, bad, count), size)
+    var at: usize = 0usize
+    for i in 0usize..8usize {
+        n := (i * 3usize + size) % 5usize
+        x := code(f.write(room[0usize:size], s, text[at:at + n]))
+        y := code(b.write(text[at:at + n]))
+        if x != y || f.buffered() != b.buffered() { return false }
+        if x > 0i64 { at = at + n }
+        if i == 4usize {
+            if unit(f.flush(room[0usize:size], s)) != unit(b.flush()) { return false }
+            if f.buffered() != b.buffered() { return false }
+        }
+    }
+    // the one bad call may be here, so flush twice
+    if unit(f.flush(room[0usize:size], s)) != unit(b.flush()) { return false }
+    if unit(f.flush(room[0usize:size], s)) != unit(b.flush()) { return false }
+    match b.into_inner() {
+        Ok(t) => {
+            // into_inner flushed once more
+            if s.n != t.n || s.calls != t.calls || s.flushes + 1u64 != t.flushes { return false }
+            for i in 0usize..s.n { if s.got[i] != t.got[i] { return false } }
+            return true
+        }
+        Err(e) => { return false }
+    }
+}
+
+func main() -> i32 {
+    plain()
+    print_str("-- a drain that fails part way: an error, 0, too many, the largest")
+    println()
+    retried(1usize)
+    retried(0usize)
+    retried(4usize)
+    retried(HUGE)
+    refused()
+    print_str("-- straight through: short, an error, 0, too many, the largest")
+    println()
+    through(0u64, 0usize)
+    through(1u64, 1usize)
+    through(1u64, 0usize)
+    through(1u64, 7usize)
+    through(1u64, HUGE)
+    wrong_size()
+    empty()
+    print_str("-- the same as BufWriter")
+    println()
+    var cases: u64 = 0u64
+    var differ: u64 = 0u64
+    for size in 1usize..9usize {
+        for limit in 1usize..5usize {
+            for bad in 0u64..10u64 {
+                for kind in 0usize..3usize {
+                    var count: usize = kind
+                    if kind == 2usize { count = HUGE }
+                    cases = cases + 1u64
+                    if !same("abcdefghijklmnopqrstuvwxyz", size, limit, bad, count) { differ = differ + 1u64 }
+                }
+            }
+        }
+    }
+    print_str("  cases ")
+    print_u64(cases)
+    print_str(" differ ")
+    print_u64(differ)
+    println()
+    return 0i32
+}

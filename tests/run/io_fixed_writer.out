@@ -1,0 +1,65 @@
+-- fill, spill, straight through, flush
+  write 2 | waiting [ab] sink [] calls 0 flushes 0
+  write 2 | waiting [abcd] sink [] calls 0 flushes 0
+  write 0 | waiting [abcd] sink [] calls 0 flushes 0
+  write 1 | waiting [e] sink [abcd] calls 1 flushes 0
+  write 4 | waiting [] sink [abcdefghi] calls 3 flushes 0
+  write 2 | waiting [jk] sink [abcdefghi] calls 3 flushes 0
+  drain ok | waiting [] sink [abcdefghijk] calls 4 flushes 0
+  write 1 | waiting [l] sink [abcdefghijk] calls 4 flushes 0
+  flush ok | waiting [] sink [abcdefghijkl] calls 5 flushes 1
+  flush ok | waiting [] sink [abcdefghijkl] calls 5 flushes 2
+-- a drain that fails part way: an error, 0, too many, the largest
+  write 5 | waiting [abcde] sink [] calls 0 flushes 0
+  flush Other 77 | waiting [cde] sink [ab] calls 2 flushes 0
+  write 3 | waiting [cdefgh] sink [ab] calls 2 flushes 0
+  flush ok | waiting [] sink [abcdefgh] calls 5 flushes 1
+  write 5 | waiting [abcde] sink [] calls 0 flushes 0
+  flush Other 0 | waiting [cde] sink [ab] calls 2 flushes 0
+  write 3 | waiting [cdefgh] sink [ab] calls 2 flushes 0
+  flush ok | waiting [] sink [abcdefgh] calls 5 flushes 1
+  write 5 | waiting [abcde] sink [] calls 0 flushes 0
+  flush Other 0 | waiting [cde] sink [ab] calls 2 flushes 0
+  write 3 | waiting [cdefgh] sink [ab] calls 2 flushes 0
+  flush ok | waiting [] sink [abcdefgh] calls 5 flushes 1
+  write 5 | waiting [abcde] sink [] calls 0 flushes 0
+  flush Other 0 | waiting [cde] sink [ab] calls 2 flushes 0
+  write 3 | waiting [cdefgh] sink [ab] calls 2 flushes 0
+  flush ok | waiting [] sink [abcdefgh] calls 5 flushes 1
+-- a write that cannot make room
+  write 3 | waiting [abc] sink [] calls 0 flushes 0
+  write Other 77 | waiting [bc] sink [a] calls 2 flushes 0
+  write 2 | waiting [bcde] sink [a] calls 2 flushes 0
+  flush ok | waiting [] sink [abcde] calls 6 flushes 1
+-- straight through: short, an error, 0, too many, the largest
+  write 3 | waiting [] sink [abc] calls 1 flushes 0
+  write 3 | waiting [def] sink [abc] calls 1 flushes 0
+  flush ok | waiting [] sink [abcdef] calls 2 flushes 1
+  write Other 77 | waiting [] sink [] calls 1 flushes 0
+  write 3 | waiting [def] sink [] calls 1 flushes 0
+  flush ok | waiting [] sink [def] calls 2 flushes 1
+  write 0 | waiting [] sink [] calls 1 flushes 0
+  write 3 | waiting [def] sink [] calls 1 flushes 0
+  flush ok | waiting [] sink [def] calls 2 flushes 1
+  write Other 0 | waiting [] sink [] calls 1 flushes 0
+  write 3 | waiting [def] sink [] calls 1 flushes 0
+  flush ok | waiting [] sink [def] calls 2 flushes 1
+  write Other 0 | waiting [] sink [] calls 1 flushes 0
+  write 3 | waiting [def] sink [] calls 1 flushes 0
+  flush ok | waiting [] sink [def] calls 2 flushes 1
+-- storage of another length
+  write 2 | waiting [ab] sink [] calls 0 flushes 0
+  write Other 0 | waiting [ab] sink [] calls 0 flushes 0
+  write Other 0 | waiting [ab] sink [] calls 0 flushes 0
+  drain Other 0 | waiting [ab] sink [] calls 0 flushes 0
+  flush Other 0 | waiting [ab] sink [] calls 0 flushes 0
+  flush ok | waiting [] sink [ab] calls 1 flushes 1
+-- an empty storage
+  capacity 0
+  write 0 | waiting [] sink [] calls 0 flushes 0
+  write 1 | waiting [] sink [a] calls 1 flushes 0
+  write 2 | waiting [] sink [abc] calls 2 flushes 0
+  write Other 77 | waiting [] sink [abc] calls 3 flushes 0
+  flush ok | waiting [] sink [abc] calls 3 flushes 1
+-- the same as BufWriter
+  cases 960 differ 0

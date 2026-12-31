@@ -227,6 +227,21 @@ partial line internally and leaves the destination unchanged on error.
 Retry with the same reader and line buffer so a CR and LF split across
 reads still form one terminator.
 
+## Buffered output without a heap
+
+Use `b := io.FixedWriter.new(storage)` with a caller-owned byte array.
+Pass the same storage and writer to each `b.write(storage, w, data)`.
+The returned count tells you how much input was accepted. A large write
+can go straight to the writer and accept only part of the input.
+Zero capacity sends all nonempty writes directly to the writer.
+
+Call `b.flush(storage, w)` before changing writers or dropping the buffer.
+If draining fails, the first `b.buffered()` bytes of storage hold the
+unwritten suffix for retry. Passing the wrong storage length returns
+`Other(0)` without writing. A different buffer of the same length cannot
+be detected. Unlike `BufWriter`, `FixedWriter` works in Wasm libraries
+with a heap-free writer and never flushes on drop.
+
 ## Structured logging
 
 `log.Logger.new(storage, minimum)` takes ownership of a byte vector and
@@ -603,7 +618,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/time` | Mixed | Durations, and a monotonic clock, deadlines and sleep that also work on bare metal ([`docs/reports/freestanding-clock.md`](reports/freestanding-clock.md)). The wall clock (`wall_nanos`) is hosted only. The `Clock` capability (`time.clock`) has `SystemClock`, whose `wall_nanos` is hosted only, and `FakeClock`, which needs no platform clock ([`docs/capabilities.md`](capabilities.md), [`docs/reports/std-time.md`](reports/std-time.md)). WebAssembly libraries have no platform clock or sleep. |
 | `std/prop` | Mixed | [Shrinkable generators](generators.md) for scalars, bytes, ASCII, Unicode (`rune`, `utf8`), vectors (`vec`, `vec_u64`, `vec_i64`) and optional values (`optional`). Compose callbacks to build records. `Gen.new` reads the test runner's environment and is hosted only. `Gen.from_seed` also works on bare metal. |
 | `std/stateful` | Mixed | [Stateful tests](stateful-testing.md) with named operations and invariant checks. `run` creates a generator with `Gen.new` and is hosted only. `run_with` continues an existing generator and `explore` enumerates a finite state model, and both also work on bare metal. |
-| `std/io` | Mixed | In-memory readers and writers, `BufReader`, `BufWriter`, `write_to`, `LineBuf` and `MemFs` work freestanding. Hosted operations include error-code translation and `File` with `OpenOptions`, seeking, `sync`, `set_len`, advisory file/range locks; metadata, links, renames, `canonicalize`, `copy_file`; directories (`read_dir`, `create_dir_all`, `remove_dir_all`) and temporary files; `Reader`/`Writer` interfaces, `BufReader`, `BufWriter`, and non-owning `LineBuf`; standard streams, arguments, portable `ErrKind`, and the `Fs` capability (`io.fs`, `HostFs`, `MemFs`; [`docs/capabilities.md`](capabilities.md), [`docs/reports/runtime-files.md`](reports/runtime-files.md)) |
+| `std/io` | Mixed | In-memory readers and writers, `BufReader`, `BufWriter`, `FixedWriter`, `write_to`, `LineBuf` and `MemFs` work freestanding. Hosted operations include error-code translation and `File` with `OpenOptions`, seeking, `sync`, `set_len`, advisory file/range locks; metadata, links, renames, `canonicalize`, `copy_file`; directories (`read_dir`, `create_dir_all`, `remove_dir_all`) and temporary files; `Reader`/`Writer` interfaces, `BufReader`, `BufWriter`, and non-owning `LineBuf`; standard streams, arguments, portable `ErrKind`, and the `Fs` capability (`io.fs`, `HostFs`, `MemFs`; [`docs/capabilities.md`](capabilities.md), [`docs/reports/runtime-files.md`](reports/runtime-files.md)) |
 | `std/fs` | Hosted only | `Walker`, a sorted, depth-first directory traversal with `skip_subtree`, over `std/io` |
 | `std/log` | Hosted & freestanding | `Logger` builds JSON-line records in caller-supplied storage and writes them to an `io.Writer`. The writer determines whether a host is required. |
 | `std/process` | Hosted only | Child processes with arguments, environment edits, working directory, inherited, null or piped streams, and [file-backed stdin](reports/std-process.md#file-backed-stdin). Supports waiting, polling, signals, deadlock-free `output` and process environment. |

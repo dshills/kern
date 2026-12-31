@@ -399,13 +399,26 @@ interface Writer {
 // taken. A write that takes nothing of a non-empty rest, or reports more
 // bytes than it was given, is Other(0), an error of kind Other.
 func write_to[W: Writer](w: edit[W], data: view[]u8) -> Result[(), IoErr] {
-    var off: usize = 0usize
-    while off < len(data) {
-        n := w.write(data[off : len(data)])?
-        if n == 0usize || n > len(data) - off { return Err(Other(0i32)) }
-        off = off + n
+    var done: usize = 0usize
+    return write_from(w, data, done)
+}
+
+// write_from is write_to for data[done:]. It moves done past every byte
+// the writer takes, so after a failure data[done:] is what is left to
+// write. A write that breaks the contract took nothing.
+func write_from[W: Writer](w: edit[W], data: view[]u8, done: edit[usize]) -> Result[(), IoErr] {
+    while done < len(data) {
+        n := w.write(data[done : len(data)])?
+        if n == 0usize || n > len(data) - done { return Err(Other(0i32)) }
+        done = done + n
     }
     return Ok(())
+}
+
+// drop_front moves b[n:] to the front of b, over its first n bytes.
+func drop_front(b: edit[]u8, n: usize) {
+    if n == 0usize { return }
+    for i in n..len(b) { b[i - n] = b[i] }
 }
 
 // read_to_end reads a Reader to its end, appending to into, and returns
@@ -1069,41 +1082,20 @@ impl[W: Writer] BufWriter[W] {
     // bytes than it was given is a failure that took none.
     func drain(edit self) -> Result[(), IoErr] {
         var done: usize = 0usize
-        var failed: Option[IoErr] = None
+        var res: Result[(), IoErr] = Ok(())
         match self.w {
             Some(w) => {
-                with b := self.buf.as_view() {
-                    while done < len(b) {
-                        match w.write(b[done : len(b)]) {
-                            Ok(n) => {
-                                if n == 0usize || n > len(b) - done {
-                                    failed = Some(Other(0i32))
-                                    break
-                                }
-                                done = done + n
-                            }
-                            Err(e) => {
-                                failed = Some(e)
-                                break
-                            }
-                        }
-                    }
-                }
+                with b := self.buf.as_view() { res = write_from(w, b, done) }
             }
             None => { }
         }
         // keep what was not written at the front of the buffer
-        left := self.buf.len() - done
         if done > 0usize {
-            with b := self.buf.as_edit() {
-                for i in 0usize..left { b[i] = b[done + i] }
-            }
+            left := self.buf.len() - done
+            with b := self.buf.as_edit() { drop_front(b, done) }
             self.buf.resize(left, 0u8)
         }
-        match failed {
-            Some(e) => { return Err(e) }
-            None => { return Ok(()) }
-        }
+        return res
     }
 
     // into_inner flushes and gives the writer back. When the flush fails
@@ -1164,6 +1156,95 @@ impl[W: Writer] Writer for BufWriter[W] {
             Some(w) => { return w.flush() }
             None => { return Ok(()) }
         }
+    }
+}
+
+// FixedWriter is BufWriter over a caller's buffer. It allocates nothing and
+// calls nothing hosted, so it also works in a Wasm library:
+//
+//     var storage: [256]u8 = zero()
+//     b := io.FixedWriter.new(storage)
+//     n := b.write(storage, w, data)?  // data[0:n] is taken
+//     b.flush(storage, w)?             // w has every byte taken so far
+//
+// It is only positions: a struct cannot hold an edit, so each call that
+// moves bytes takes the storage and the writer. That makes these the
+// caller's part:
+//
+// - Storage: the whole of it is the capacity, and its length must be the one
+//   given to new. Any other is Other(0), and that call changes nothing and
+//   does not reach the writer. Another buffer of the same length cannot be
+//   told apart. storage[0:buffered()] are the bytes waiting, oldest first:
+//   do not swap or change them, or the writer gets the wrong bytes. That is
+//   memory safe. The rest of the storage is free for any use between calls.
+// - Writer: the waiting bytes go to whichever writer the next draining call
+//   is given. Flush before changing writers.
+// - Flushing: nothing is flushed by itself. There is no destructor, so bytes
+//   still waiting when a FixedWriter is dropped are lost: end with flush.
+//
+// An empty storage buffers nothing: each write that is not empty goes
+// straight to the writer. (BufWriter.with_capacity(w, 0) has one byte.)
+//
+// Use new and the methods below to maintain the invariant held <= size. It
+// is move-only, since two of them over one storage would overwrite each
+// other's bytes.
+struct FixedWriter nocopy {
+    size: usize  // the length of the storage
+    held: usize  // the number of bytes waiting, at the front of the storage
+}
+
+impl FixedWriter {
+    // new is an empty buffer of len(storage) bytes. It does not read or
+    // clear the storage.
+    func new(storage: view[]u8) -> FixedWriter {
+        return FixedWriter { size: len(storage), held: 0usize }
+    }
+
+    // capacity is the most bytes that can wait in the storage.
+    func capacity(view self) -> usize { return self.size }
+
+    // buffered is the number of bytes waiting in the storage.
+    func buffered(view self) -> usize { return self.held }
+
+    // drain writes the waiting bytes to w and does not flush w. On failure
+    // the bytes w did not take stay, at the front of the storage, and the
+    // next call tries them again; a write that reports more bytes than it
+    // was given is a failure that took none.
+    func drain[W: Writer](edit self, storage: edit[]u8, w: edit[W]) -> Result[(), IoErr] {
+        if len(storage) != self.size { return Err(Other(0i32)) }
+        var done: usize = 0usize
+        res := write_from(w, storage[0usize : self.held], done)
+        drop_front(storage[0usize : self.held], done)
+        self.held = self.held - done
+        return res
+    }
+
+    // write buffers data and returns len(data), draining first when data
+    // does not fit. Data at least as large as the storage goes straight to
+    // w once the storage is drained, and the result is then what w took,
+    // which can be less than len(data): write the rest again. On failure
+    // none of data was taken. A w that reports more than len(data) is
+    // Other(0). Empty data is Ok(0) and does not reach w.
+    func write[W: Writer](edit self, storage: edit[]u8, w: edit[W], data: view[]u8) -> Result[usize, IoErr] {
+        if len(storage) != self.size { return Err(Other(0i32)) }
+        if len(data) == 0usize { return Ok(0usize) }
+        if len(data) > self.size - self.held { self.drain(storage, w)? }
+        if len(data) >= self.size {
+            n := w.write(data)?
+            if n > len(data) { return Err(Other(0i32)) }
+            return Ok(n)
+        }
+        at := self.held
+        for i in 0usize..len(data) { storage[at + i] = data[i] }
+        self.held = at + len(data)
+        return Ok(len(data))
+    }
+
+    // flush drains the waiting bytes to w and flushes it. When draining
+    // fails, w is not flushed.
+    func flush[W: Writer](edit self, storage: edit[]u8, w: edit[W]) -> Result[(), IoErr] {
+        self.drain(storage, w)?
+        return w.flush()
     }
 }
 
