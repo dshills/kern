@@ -54,7 +54,17 @@ Every value has exactly one owner: a variable, a field, an array element, or a s
 Integer, float and `bool` types, raw pointers, function pointers, and container handles (Rule 5.6.1) are `Copy`. A struct, union or array type is `Copy` iff it declares no destructor (Rule 5.7.1), does not opt out of `Copy`, and every field or element type is `Copy`. Every other type is **move-only**. A field is an **owning field** iff its type is move-only; an aggregate is move-only iff it has a destructor, opts out, or has an owning field. `Copy` values are duplicated bitwise on use.
 
 ### Rule 5.1.3 — Explicit deep copies
-Deep copies are explicit: `copy(x)` or a `clone` method. There is no implicit deep copy and no hidden heap promotion.
+Use `copy(x)` or a `clone` method for an explicit deep copy. For a user
+record, `copy` copies each field. For a union, every variant must support
+copying, and only the active payload is copied. A `Vec` or `Box` copies
+its contents. A `Shared` handle retains the same allocation.
+
+An owning library type needs clone support. For example,
+`copy(mutex)` and `copy(files)` for a `Vec[io.File]` report
+`CONSTRAINT_UNSATISFIED`. The same restriction applies when cloning a
+box or vector, or using `Vec.resize` to duplicate a fill value.
+Use a borrow to inspect the original, move it to transfer ownership,
+or share a lock through `Shared[Mutex[T]]`.
 
 ### Rule 5.1.4 — Moves
 Moves are implicit at any by-value use of a move-only value: passing to an `own` parameter, assignment, return, or storing into a field or container; `move x` names the move explicitly. A move invalidates the source, and any later access to a moved variable is an error. (A conflict between a `consume` of a variable and another live access, Rule 5.4.4, is reported here too.)

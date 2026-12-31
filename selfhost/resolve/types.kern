@@ -142,7 +142,7 @@ struct Typing nocopy {
     call_modes: Vec[CallMode]
     facts: Vec[usize]
     offset: usize
-    generic_default: bool; has_budgets: bool
+    check_instances: bool; has_budgets: bool
     test_budgets: bool
     std_files: usize; std_calls: usize; std_instances: usize
     std_bodies: usize
@@ -162,7 +162,7 @@ func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> 
         second: Vec[SecondBinding].new(), members: Vec[MemberType].new(), member_lists: Vec[MemberList].new(), receiver: 0usize,
         arena: Vec[Ty].new(), type_slots: Vec[usize].new(), labels: Vec[str.String].new(), prefixes: Vec[str.String].new(), symbols: Vec[SymbolType].new(), offsets: Vec[usize].new(),
         ids: Vec[usize].new(), call_modes: Vec[CallMode].new(), facts: Vec[usize].new(), offset: 0usize,
-        generic_default: false, has_budgets: false, test_budgets: false, std_files: 0usize, std_calls: 0usize, std_instances: 0usize, std_bodies: 0usize, signatures: 0usize, calls: 0usize, instances: 0usize, pending: Vec[usize].new(), deferred: 0usize
+        check_instances: false, has_budgets: false, test_budgets: false, std_files: 0usize, std_calls: 0usize, std_instances: 0usize, std_bodies: 0usize, signatures: 0usize, calls: 0usize, instances: 0usize, pending: Vec[usize].new(), deferred: 0usize
     }
     if g.files.len() != 0usize && g.files.get(0usize).standard {
         c.core = spawn_types(idx)
@@ -416,9 +416,9 @@ func check_into(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, e
         discover_tests(g, checking, tests, filter, errors)
     }
     wasm_errors := new_diagnostics()
-    // Generic take and zero can depend on the substituted type. Walk
+    // Generic defaults and deep copies depend on the substituted type. Walk
     // the same specializations as emission, including test-only callers.
-    if checking && c.generic_default && errors.len() == 0usize {
+    if checking && c.check_instances && errors.len() == 0usize {
         generate(g, idx, c, CHECK_ONLY, NoCosts, report, tests, errors, false, units, gate)
         if errors.len() != 0usize { return }
     }

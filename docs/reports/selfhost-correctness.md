@@ -289,6 +289,39 @@ in a single `kern dev` session and with the on-disk check cache. When a
 generic body may require a default, Kern conservatively rechecks the
 specializations after edits. This can add work to an incremental check.
 
+## Deep copies of library owners
+
+Both checkers accepted `copy` on a mutex. Kern failed during lowering,
+and the Go backend could reach its unsupported intrinsic or load a
+library record's backing pointers as a plain value. Both compilers now
+diagnose unsupported copies at the user expression before emitting IR.
+The check follows user fields, variants and array elements. For
+`Vec.clone`, `Box.clone` and `Vec.resize` the diagnostic points to the
+method call even when the element becomes concrete only after specialization.
+
+The [native regressions](../../tests/selfhost_take_test.go) change a
+generic caller between a vector of shared mutexes and a vector of
+mutexes in the same development session. The [Go checks](../../cmd/kern/take_test.go)
+also exercise cached requests. In the execution test, one shared handle
+writes 42 through a lock and the other reads it after the writer drops.
+Copying a recursive tree with a boxed 5 leaves the original at 5 when
+the copy changes to 6. Both execution engines must print `4256`.
+
+For a timing check, a single file contained 200 functions returning
+their argument plus a literal. Each request changed one literal in
+`main` and sent `check` to the same native `dev --stdio` process.
+After five warmups, the median of 30 requests in milliseconds was
+
+| Program | macOS arm64 before / after | Linux x86-64 before / after |
+| --- | ---: | ---: |
+| Ordinary integer local | 0.62 / 0.57 | 0.79 / 0.78 |
+| Generic `copy` of a box | 0.58 / 1.16 | 0.78 / 1.72 |
+
+The second program rechecks specializations even when only an unrelated
+literal changes. These figures measure one small project. Reusing the
+previous check would require proving that the reachable type arguments
+and their copy behavior stayed the same.
+
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)

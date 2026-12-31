@@ -244,7 +244,7 @@ impl Typing {
                 f.error(n, "ACC_PERMISSION_ESCALATION", "cannot modify a read-only binding", errors)
             } else if k == syntax.N_TAKE && errors.len() == before && value != 0usize {
                 kind := self.take_default(value)
-                if kind == TAKE_DEFERRED { self.generic_default = true }
+                if kind == TAKE_DEFERRED { self.check_instances = true }
                 if kind == TAKE_MISSING {
                     f.error(n, "CONSTRAINT_UNSATISFIED", "type has no default for take, use replace with an explicit value", errors)
                 }
@@ -256,7 +256,9 @@ impl Typing {
         }
         if k == syntax.N_COPY {
             inner := self.expr(f, a, want, errors)
-            return self.value(inner)
+            ty := self.value(inner)
+            if errors.len() == 0usize { self.check_copy(f, n, ty, errors) }
+            return ty
         }
         if k == syntax.N_PAREN {
             return self.expr(f, a, want, errors)

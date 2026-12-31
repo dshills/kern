@@ -203,6 +203,7 @@ func (fl *fnLower) expr(e ast.Expr, want resolve.Type) operand {
 		fl.emit(&ir.Move{Dst: v, Src: ir.Place{Local: fl.local(sym)}, Pos: x.Pos})
 		return operand{val: v, owned: true}
 	case *ast.Copy:
+		fl.requireDeepCopy(t, x.Pos)
 		r := fl.place(x.X)
 		if r.val != nil {
 			if resolve.IsCopy(t) {
@@ -667,6 +668,9 @@ func (fl *fnLower) call(x *ast.CallExpr, want resolve.Type) operand {
 	t := fl.typeOf(x)
 	if info == nil {
 		fl.fail(x.Pos, "unresolved call")
+	}
+	if resolve.CopiesElement(info.Fn) {
+		fl.requireDeepCopy(fl.ty(info.TypeArgs["T"]), x.Pos)
 	}
 	switch info.Intrinsic {
 	case "simd_reduce_add":
@@ -1332,6 +1336,14 @@ func (fl *fnLower) trapKindArg(x *ast.CallExpr) string {
 	}
 	fl.fail(x.Pos, "trap_kind requires a literal trap kind")
 	return ""
+}
+
+// A generic body may have been resolved before the concrete type was
+// known. Reject unsupported owners before emitting any storage loads.
+func (fl *fnLower) requireDeepCopy(t resolve.Type, pos ast.Pos) {
+	if !resolve.CanDeepCopy(t) {
+		panic(lowerError{code: "CONSTRAINT_UNSATISFIED", file: fl.file, pos: pos, msg: t.String() + " does not support a deep copy"})
+	}
 }
 
 // copyPlace keeps a single evaluation of the source. A whole-record

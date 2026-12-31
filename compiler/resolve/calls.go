@@ -425,6 +425,11 @@ func (c *fnCtx) callFunc(sc *scope, x *ast.CallExpr, info *CallInfo, f *FuncDecl
 			c.r.checkConstraints(c.file, pos, t, tp, m)
 		}
 	}
+	if CopiesElement(f) {
+		if elem := m["T"]; elem != nil && !CanDeepCopy(elem) {
+			c.errorf("CONSTRAINT_UNSATISFIED", x.Pos, "%s does not support a deep copy", elem)
+		}
+	}
 	if f.Name == "zero" && f.Module == "core" {
 		if zt, ok := m["T"]; ok && !IsZeroable(zt) {
 			c.errorf("CONSTRAINT_UNSATISFIED", x.Pos, "%s is not zeroable (it contains a function type)", typeString(zt))

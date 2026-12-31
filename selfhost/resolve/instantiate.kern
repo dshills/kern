@@ -313,7 +313,7 @@ impl Typing {
                     if !self.has_marker(v.actual, NO_FUNCTION) {
                         f.error(n, "CONSTRAINT_UNSATISFIED", "zero cannot initialize a function value", errors)
                     } else if !f.standard && self.uses_parameter(v.actual) && self.shape(v.actual).tag != PTR {
-                        self.generic_default = true
+                        self.check_instances = true
                     }
                 }
             }
@@ -328,6 +328,10 @@ impl Typing {
         if subst.len() != 0usize {
             self.instances = self.instances + 1usize
             fn = self.substitute(fn, subst)
+        }
+        owner := self.call_modes.as_view()[self.offset + n].owner
+        if owner != 0usize && errors.len() == before && self.copies_element(owner, f.ast.spelling(name)) {
+            self.check_copy(f, n, owner, errors)
         }
         if inferred_scope != 0usize && self.core_owner(n, "Atomic") {
             elem := self.shape(self.shape(self.shape(fn).b).a).a

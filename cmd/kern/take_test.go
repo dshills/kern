@@ -69,3 +69,30 @@ func TestGenericZero(t *testing.T) {
 		}
 	}
 }
+
+func TestDeepCopyChecks(t *testing.T) {
+	inProject(t, map[string]string{"kern.mod": `{"entry":"app.kern"}`})
+	cache := "--cache=" + t.TempDir()
+	for _, expr := range []string{"copy(x)", "x.clone()"} {
+		head := "module app\nimport \"std/io\"\nstruct Row { guard: Mutex[u8] }\nfunc dup[T](x: view[Vec[T]]) -> Vec[T] { return "
+		for _, ty := range []string{"Shared[Mutex[u8]]", "Mutex[u8]", "Box[Row]", "Option[[2]io.File]", "Pool[u8]", "Atomic[u64]"} {
+			src := head + expr + " }\nfunc main() { x := Vec[" + ty + "].new(); y := dup(x) }\n"
+			if err := os.WriteFile("app.kern", []byte(src), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{{"check"}, {"check", cache}, {"check", cache}, {"emit-ir"}} {
+				code, out, _ := invoke(t, "", args...)
+				if ty == "Shared[Mutex[u8]]" || ty == "Atomic[u64]" {
+					if code != 0 {
+						t.Fatalf("%s %v: %d %s", ty, args, code, out)
+					}
+					continue
+				}
+				ds := response(t, out).Diagnostics
+				if code != 2 || len(ds) != 1 || ds[0].Code != "CONSTRAINT_UNSATISFIED" || ds[0].File != "app.kern" || ds[0].Span != (diag.Span{Start: len(head), End: len(head) + len(expr)}) {
+					t.Fatalf("%s %v: %d %s", ty, args, code, out)
+				}
+			}
+		}
+	}
+}

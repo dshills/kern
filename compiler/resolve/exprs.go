@@ -151,8 +151,12 @@ func (c *fnCtx) expr(sc *scope, e ast.Expr, want Type) Type {
 		c.r.prog.Info.Consumed[x] = id
 		return c.record(e, sym.Type)
 	case *ast.Copy:
-		t := c.expr(sc, x.X, nil)
-		return c.record(e, valueOf(t))
+		before := len(c.r.prog.Diags)
+		t := valueOf(c.expr(sc, x.X, nil))
+		if len(c.r.prog.Diags) == before && !CanDeepCopy(t) {
+			c.errorf("CONSTRAINT_UNSATISFIED", x.Pos, "%s does not support a deep copy", t)
+		}
+		return c.record(e, t)
 	case *ast.Take:
 		before := len(c.r.prog.Diags)
 		c.demandEdit(sc, x.Place)

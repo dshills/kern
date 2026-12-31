@@ -144,3 +144,81 @@ func main() {}
 		t.Fatal(ds)
 	}
 }
+
+// Shared retains the allocation. Vec and Box must be able to clone their
+// contents, even through an array or an inactive union variant.
+func TestSelfhostDeepCopy(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	cache := "--cache=" + t.TempDir()
+	dev := nativeDev(t, dir, "--stdio", "app.kern")
+	const prelude = "module app\nimport \"std/io\"\nstruct Row { guard: Mutex[u8] }\n"
+	for _, tc := range []struct{ body, site string }{
+		{"func f(x: view[Pool[u8]]) { c := copy(x) }", "copy(x)"},
+		{"func f(x: view[io.File]) { c := copy(x) }", "copy(x)"},
+		{"func f(x: view[[2]Option[Row]]) { c := copy(x) }", "copy(x)"},
+		{"func f(x: view[Box[Row]]) { c := x.clone() }", "x.clone()"},
+		{"func f(x: view[Vec[Row]]) { c := copy(x) }", "copy(x)"},
+		{"func f(x: edit[Vec[Mutex[u8]]]) { x.resize(2usize, Mutex.new(1u8)) }", "x.resize(2usize, Mutex.new(1u8))"},
+	} {
+		src := prelude + tc.body + "\nfunc main() {}\n"
+		write("app.kern", src)
+		for _, ds := range [][]diag.Diagnostic{
+			run(2, &diag.CheckResult{}, "check", "app.kern"),
+			run(2, nil, "emit-ir", "--json", "--opt=release", "app.kern"),
+		} {
+			requireCopyError(t, src, tc.site, ds)
+		}
+	}
+	for _, expr := range []string{"copy(x)", "x.clone()"} {
+		head := prelude + "func duplicate[T](x: view[Vec[T]]) -> Vec[T] { return " + expr + " }\n"
+		for _, ty := range []string{"Shared[Mutex[u8]]", "Mutex[u8]", "Mutex[u8]", "Shared[Mutex[u8]]"} {
+			src := head + "func main() { x := Vec[" + ty + "].new(); y := duplicate(x) }\n"
+			write("app.kern", src)
+			status := 0
+			if ty == "Mutex[u8]" {
+				status = 2
+			}
+			ds := run(status, &diag.CheckResult{}, "check", cache, "app.kern")
+			live := dev("check")
+			if status == 0 {
+				if len(ds) != 0 || !live.OK {
+					t.Fatalf("%v %v", ds, live.Diagnostics)
+				}
+			} else {
+				requireCopyError(t, src, expr, ds)
+				requireCopyError(t, src, expr, live.Diagnostics)
+				requireCopyError(t, src, expr, run(2, nil, "emit-ir", "--json", "app.kern"))
+			}
+		}
+	}
+	write("app.kern", `module app
+struct Tree { children: Vec[Tree]; item: Box[u64] }
+func main() {
+    a := Shared.new(Mutex.new(1u64))
+    b := copy(a)
+    with n := b.get().lock() { n = 42u64 }
+    drop(b)
+    with n := a.get().lock() { print_u64(n) }
+    tree := Tree { children: Vec[Tree].new(), item: Box.new(5u64) }
+    other := copy(tree)
+    with n := other.item.at() { n = 6u64 }
+    print_u64(tree.item.get())
+    print_u64(other.item.get())
+}
+`)
+	for _, opt := range []string{"--opt=debug", "--opt=release"} {
+		for _, engine := range []string{"--engine=interp", "--engine=native"} {
+			if got := sourceCommand(t, dir, nil, 0, "run", engine, opt, "app.kern"); string(got) != "4256" {
+				t.Fatalf("%s %s: %q", engine, opt, got)
+			}
+		}
+	}
+}
+
+func requireCopyError(t *testing.T, src, site string, ds []diag.Diagnostic) {
+	t.Helper()
+	start := strings.Index(src, site)
+	if start < 0 || len(ds) != 1 || ds[0].Code != "CONSTRAINT_UNSATISFIED" || ds[0].File != "app.kern" || ds[0].Span != (diag.Span{Start: start, End: start + len(site)}) {
+		t.Fatalf("wanted one deep copy diagnostic at %s in %s, got %v", site, src, ds)
+	}
+}

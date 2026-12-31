@@ -61,6 +61,7 @@ impl Typing {
         }
         owner := self.substitute(mode_info.owner, ctx.bindings)
         if owner != 0usize {
+            if self.copies_element(owner, f.ast.spelling(a)) && !self.check_copy(f, n, owner, errors) { return 0usize }
             base := self.shape(self.value(owner))
             if base.tag == NAMED && base.key == self.core.thread {
                 if str.equal(f.ast.spelling(a), "scope") {

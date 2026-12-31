@@ -31,6 +31,7 @@ const NO_FUNCTION: usize = 4usize
 const NO_INLINE_ATOMIC: usize = 5usize
 const VALID_PACKED_LAYOUT: usize = 6usize
 const FFI_VALUE: usize = 7usize
+const DEEP_COPY: usize = 8usize
 struct Visit { ty: usize; marker: usize; ok: bool }
 struct MarkerWalk nocopy { entries: Vec[Visit]; depth: usize }
 
@@ -42,6 +43,21 @@ func marker_id(name: view[]u8) -> usize {
 }
 
 impl Typing {
+    // Vec and Box clone their elements. Shared only retains its handle.
+    func copies_element(view self, owner: usize, name: view[]u8) -> bool {
+        if str.equal(name, "clone") { return self.is_vec(owner) || self.is_box(owner) }
+        return str.equal(name, "resize") && self.is_vec(owner)
+    }
+
+    func check_copy(edit self, f: view[Unit], n: usize, ty: usize, errors: edit[Diagnostics]) -> bool {
+        if !self.has_marker(ty, DEEP_COPY) {
+            f.error(n, "CONSTRAINT_UNSATISFIED", "type does not support a deep copy", errors)
+            return false
+        }
+        if !f.standard && self.uses_parameter(ty) { self.check_instances = true }
+        return true
+    }
+
     // Zero means no assertion. UNIT terminates a list of conditions and
     // on its own represents an unconditional assertion.
     func assert_marker(edit self, f: view[Unit], n: usize, errors: edit[Diagnostics]) {
@@ -118,9 +134,9 @@ impl Typing {
         }
         if t.tag == FUNCTION { return marker != NO_FUNCTION && t.key == 0usize }
         if t.tag == ARRAY || t.tag == SLICE { return self.marker_of(t.a, marker, path) }
-        if t.tag == PTR { return marker == COPY_BOUND || marker == NO_FUNCTION }
+        if t.tag == PTR { return marker == COPY_BOUND || marker == NO_FUNCTION || marker == DEEP_COPY }
         if t.tag == PARAM {
-            if marker == NO_FUNCTION { return true }
+            if marker == NO_FUNCTION || marker == DEEP_COPY { return true }
             return self.satisfies(id, Bound { args: 0usize, variable: id, marker: marker, iface: 0usize, scope: 0usize })
         }
         if t.tag != NAMED { return marker == NO_FUNCTION }
@@ -142,6 +158,15 @@ impl Typing {
 
     func named_marker(edit self, t: Ty, marker: usize, path: edit[MarkerWalk]) -> bool {
         sym := self.symbols.as_view()[t.key]
+        if marker == DEEP_COPY && sym.standard && sym.kind == syntax.N_STRUCT {
+            if sym.prelude && (self.labels.get(t.key).equals("Box") || self.labels.get(t.key).equals("Vec")) {
+                return self.marker_of(self.shape(t.a).a, marker, path)
+            }
+            // Only user records are copied field by field. Library owners
+            // must supply a clone for their private representation.
+            if self.member_index(t.key, "clone", syntax.N_FUNC) != self.members.len() { return true }
+            return self.named_marker(t, COPY_BOUND, path)
+        }
         if sym.prelude && (marker == NO_INLINE_ATOMIC || marker == VALID_PACKED_LAYOUT) {
             if self.labels.get(t.key).equals("Atomic") { return marker != NO_INLINE_ATOMIC }
             if out_of_line(self.labels.get(t.key).as_view()) {

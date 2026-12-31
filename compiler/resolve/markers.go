@@ -12,6 +12,25 @@ import (
 // IsCopy reports whether t is Copy.
 func IsCopy(t Type) bool { return markerOf(t, markerCopy, nil) }
 
+// CanDeepCopy reports whether an explicit copy can reconstruct t. Open
+// type parameters are checked again when the caller specializes the body.
+func CanDeepCopy(t Type) bool { return markerOf(t, markerDeepCopy, nil) }
+
+// CopiesElement identifies prelude methods that duplicate their element
+// even when the source never spells copy at the call site.
+func CopiesElement(f *FuncDecl) bool {
+	if f == nil || f.Module != "core" || f.Receiver == nil || !f.Receiver.Std {
+		return false
+	}
+	switch f.Receiver.Name {
+	case "Box":
+		return f.Name == "clone"
+	case "Vec":
+		return f.Name == "clone" || f.Name == "resize"
+	}
+	return false
+}
+
 // NeedsDrop reports whether destroying a value of t does anything: t is
 // neither Copy nor the unit type. It is what the needs_drop intrinsic
 // answers in every engine.
@@ -140,6 +159,7 @@ const (
 	markerShare
 	markerInterior
 	markerDestructor
+	markerDeepCopy
 )
 
 // maxExpansion bounds how many instantiations of one declaration may be
@@ -184,7 +204,7 @@ func markerOf(t Type, mk marker, visiting map[string]bool) bool {
 		return !mk.existential()
 	case *RawPtr:
 		switch mk {
-		case markerCopy:
+		case markerCopy, markerDeepCopy:
 			return true
 		case markerSend, markerShare:
 			return false
@@ -196,6 +216,8 @@ func markerOf(t Type, mk marker, visiting map[string]bool) bool {
 		return markerOf(x.Elem, mk, visiting)
 	case *TypeParamType:
 		switch mk {
+		case markerDeepCopy:
+			return true
 		case markerCopy:
 			return hasMarker(x, "Copy")
 		case markerSend:
@@ -217,6 +239,15 @@ func namedMarker(n *Named, mk marker, visiting map[string]bool) bool {
 			return n.Args[i]
 		}
 		return &Bad{}
+	}
+	if mk == markerDeepCopy && d.Std && d.Kind == KindStruct {
+		// User records and union payloads are rebuilt field by field.
+		// Owning library records require a real clone. Shared retains
+		// its handle, whereas Vec and Box copy their elements.
+		if d.Module == "core" && (d.Name == "Box" || d.Name == "Vec") {
+			return markerOf(arg(0), mk, visiting)
+		}
+		return d.Methods["clone"] != nil || IsCopy(n)
 	}
 	// Special library rules (spec §5.5): Shared/Mutex/Atomic.
 	if d.Module == "core" {

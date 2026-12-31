@@ -49,6 +49,7 @@ impl Typing {
             }
         }
         if k == syntax.N_COPY {
+            if !self.check_copy(f, n, self.value(actual), errors) { return 0usize }
             ty := self.lower_type(f, n, self.value(actual), ctx, errors)
             // Attribute an aggregate load to the explicit copy, keeping
             // checks on any projected operand at their own source spans.

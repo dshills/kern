@@ -390,8 +390,8 @@ func checkExtras(srcs []*source.File, ds []diag.Diagnostic, cfg incremental.Conf
 		_, _, ds, err := prepareWasm(project.Result{Files: srcs, Manifest: deps.manifest, Entry: deps.entryCount}, cfg.Opt, cfg.Target)
 		return ds, err
 	}
-	if len(ds) == 0 && requestHasGenericDefault(srcs) {
-		ds = checkGenericDefaults(srcs, cfg)
+	if len(ds) == 0 && needsSpecializationCheck(srcs) {
+		ds = checkSpecializations(srcs, cfg)
 	}
 	if len(ds) == 0 {
 		bds, err := budgetDiags(srcs, cfg.Opt, cfg.Target, deps.budget)
