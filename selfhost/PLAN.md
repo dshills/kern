@@ -1002,6 +1002,15 @@ executable even after an intervening error or an edit to unused code.
 It still runs the selected tests. An executable hit sets `binary_reused`
 and omits the object counters.
 
+On macOS, each persistent native debug session can retain the last two
+[launched images](resolve/dev_launch.kern) up to 16 MiB each. Matching
+the first page only selects a candidate. Kern creates a hard link in
+the new request directory, checks the file type, mode, size and every
+byte against the current in-memory executable, then uses that link for
+the launch. Missing or changed files and unsupported filesystems fall
+back to a fresh executable. Eviction and session teardown remove retained
+files. This optimization never shares files with published builds.
+
 For a fresh link, `result.objects` reports `units` and `hits` for LLVM
 modules and `support_units` and `support_hits` for C inputs. In persistent
 debug sessions, Kern asks Clang for a [linker command](resolve/dev_link.kern)

@@ -170,6 +170,43 @@ python3 bench/dev/selfhost_tests.py --before /path/to/previous/kern-self --round
 
 ## Self-hosted debug linking
 
+### macOS executable startup
+
+On an M4 Pro, a new executable took about 64 ms to launch in a small
+standalone probe. A new copy of that executable took about 32 ms.
+Relaunching the same file through a hard link took about 3 ms. A separate
+launcher loading a newly built dynamic library saw a similar first-use
+delay to the executable. We did not establish the OS-level cause.
+
+We compared `3834857` with private executable reuse in native debug
+sessions. Each cell shows median request-to-result time in milliseconds
+before and after the change. The [default toolchain](dev/m4pro-launch-default.csv)
+used Homebrew Clang and Xcode's linker. The [worker runs](dev/m4pro-launch-workers.csv)
+enabled both the LLVM and LLD helpers.
+
+| Request | New executable | Unchanged rerun | Revert after an edit |
+| --- | ---: | ---: | ---: |
+| Default run | 131.11 → 135.44 | 43.11 → 5.63 | 105.92 → 66.85 |
+| Default test | 127.37 → 128.51 | 38.95 → 6.50 | 101.72 → 65.88 |
+| Workers run | 88.17 → 93.09 | 45.71 → 6.03 | 61.99 → 24.58 |
+| Workers test | 87.98 → 87.34 | 40.22 → 7.21 | 56.26 → 23.88 |
+
+The [benchmark](../../bench/dev/startup.py) alternated driver order
+over 12 pairs after a warmup. Each session ran a new program, repeated
+it, changed the return value and restored the previous source. The two
+drivers used distinct constants to avoid launching each other's binaries.
+All 48 reruns and all 48 reversions improved. Fresh executable launches
+were mixed, with 23 of 48 faster and three of four medians slower.
+The optimization helps only when executable bytes recur. A revert still
+compiles and links the changed code before checking the result.
+
+```sh
+python3 bench/dev/startup.py --before /path/to/previous/kern-self --seed 672000
+KERN_LLVM_WORKER="$PWD/dist/bootstrap/kern-llvm-worker" \
+KERN_DEV_LINKER="$PWD/dist/bootstrap/kern-lld-worker" \
+  python3 bench/dev/startup.py --before /path/to/previous/kern-self --seed 567000
+```
+
 ### Persistent LLD
 
 On 31 December 2026 we compared the default linker with the

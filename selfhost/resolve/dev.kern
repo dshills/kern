@@ -12,6 +12,7 @@ struct DevSession nocopy {
     seq: u64; opt: usize; valid: bool; last: Vec[Option[Unit]]
     config: str.String; runtime: str.String; current: bool
     baseline: TestBaseline; objects: DevObjects
+    images: Vec[DevImage]; newest: usize
     watch: str.String; pending: str.String
 }
 
@@ -19,7 +20,7 @@ struct DevCycle nocopy {
     action: str.String; started: time.Instant; root: str.String; manifest_data: str.String
     graph: Graph; errors: Diagnostics; names: Vec[str.String]; modules: usize; rechecked: Vec[str.String]
     next: TestBaseline; mode: str.String; initializers: Vec[str.String]
-    extra: str.String; status: i32; cached: bool
+    extra: str.String; status: i32; cached: bool; retain_image: bool
 }
 
 func new_dev(opt: usize) -> DevSession {
@@ -27,7 +28,8 @@ func new_dev(opt: usize) -> DevSession {
         failed: Vec[TestSpec].new(), failure_root: str.String.new(), retries: new_retries(),
         seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
         config: str.String.new(), runtime: str.String.new(), current: false,
-        baseline: new_baseline(), objects: empty_objects(), watch: str.String.new(), pending: str.String.new() }
+        baseline: new_baseline(), objects: empty_objects(), images: Vec[DevImage].new(), newest: 0usize,
+        watch: str.String.new(), pending: str.String.new() }
 }
 
 func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
@@ -240,7 +242,7 @@ impl DevSession {
         c := DevCycle { action: str.String.from(action), started: started, root: root_dir(cwd, first.as_view()),
             graph: g, manifest_data: str.String.new(), errors: new_diagnostics(), names: Vec[str.String].new(),
             next: new_baseline(), mode: str.String.new(), initializers: Vec[str.String].new(),
-            modules: 0usize, rechecked: Vec[str.String].new(), extra: str.String.new(), status: 0i32, cached: false }
+            modules: 0usize, rechecked: Vec[str.String].new(), extra: str.String.new(), status: 0i32, cached: false, retain_image: false }
         c.read_project(cfg, host, self.opt, self.interpret)
         if watch {
             key := c.key()

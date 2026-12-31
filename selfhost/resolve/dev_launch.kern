@@ -1,0 +1,98 @@
+// macOS charges a first-launch cost even for a byte-identical copy.
+// Retain private links to the last two native images for reruns and
+// edit/revert cycles. The in-memory executable remains authoritative.
+module resolve
+import "std/io"
+import "std/str"
+
+struct DevImage nocopy {
+    dir: str.String
+    file: str.String
+    size: usize
+    prefix: str.String
+    mode: u32
+}
+
+impl DevImage {
+    destructor(edit self) {
+        discard_file(self.file.as_view())
+        match io.remove_dir(self.dir.as_view()) { Ok(u) => {}; Err(e) => {} }
+    }
+
+    // Check the new directory entry, not just the old pathname. Do not
+    // follow a replacement symlink or accept changed permissions or bytes.
+    func restore(view self, alias: view[]u8, binary: view[]u8, expected: view[]u8) -> bool {
+        // The first page normally includes LC_UUID. This is a fast miss
+        // check only. Always verify the complete file before a hit.
+        if len(expected) != self.size || !self.prefix.equals(expected[0usize:self.prefix.len()]) { return false }
+        match io.hard_link(self.file.as_view(), alias) {
+            Err(e) => return false
+            Ok(u) => {}
+        }
+        if launch_matches(alias, expected, self.mode) {
+            match io.rename(alias, binary) {
+                Ok(u) => return true
+                Err(e) => {}
+            }
+        }
+        discard_file(alias)
+        return false
+    }
+}
+
+func launch_matches(path: view[]u8, expected: view[]u8, mode: u32) -> bool {
+    match io.symlink_metadata(path) {
+        Err(e) => return false
+        Ok(meta) => {
+            match meta.kind { RegularFile => {}; _ => return false }
+            if meta.size != u64(len(expected)) || meta.mode != mode { return false }
+        }
+    }
+    match io.read_file(path) {
+        Err(e) => return false
+        Ok(data) => return str.equal(data.as_view(), expected)
+    }
+}
+
+impl DevSession {
+    func restore_launch(edit self, dir: view[]u8, binary: view[]u8) -> bool {
+        if self.images.len() == 0usize { return false }
+        alias := io.join(dir, "candidate")
+        for offset in 0usize..self.images.len() {
+            i := (self.newest + offset) % self.images.len()
+            if self.images.get(i).restore(alias.as_view(), binary, self.objects.binary.as_view()) {
+                self.newest = i
+                return true
+            }
+        }
+        return false
+    }
+
+    // Keep the original private directory on misses. The request already
+    // removed its object files and still cleans up all observation files.
+    func retain_launch(edit self, dir: view[]u8, binary: view[]u8) -> bool {
+        size := self.objects.binary.len()
+        if size == 0usize || size > 16777216usize { return false }
+        mode := 0u32
+        match io.symlink_metadata(binary) {
+            Err(e) => return false
+            Ok(meta) => {
+                match meta.kind { RegularFile => {}; _ => return false }
+                mode = meta.mode
+                if (mode & 3584u32) != 0u32 || (mode & 64u32) == 0u32 { return false }
+            }
+        }
+        n := size
+        if n > 4096usize { n = 4096usize }
+        image := DevImage { dir: str.String.from(dir), file: str.String.from(binary),
+            size: size, prefix: str.String.from(self.objects.binary.as_view()[0usize:n]), mode: mode }
+        if self.images.len() < 2usize {
+            self.newest = self.images.len()
+            self.images.push(image)
+        } else {
+            self.newest = 1usize - self.newest
+            with slot := self.images.at(self.newest) { slot = image }
+        }
+        return true
+    }
+}

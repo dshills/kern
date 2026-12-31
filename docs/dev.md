@@ -21,6 +21,10 @@ For native builds the self-hosted driver can avoid a full rebuild.
 After source edits it rechecks the program, regenerates LLVM
 and [reuses matching objects](reports/dev.md#native-object-reuse).
 If all build inputs match, it can skip the link and rerun the executable.
+On macOS, native debug sessions also keep up to two private executable
+files each for applications and tests. This speeds up [reruns and
+reversions](reports/dev.md#macos-executable-startup) when the executable
+bytes match. Every request still starts a fresh process.
 For debug builds it [prepares the link](reports/dev.md#self-hosted-debug-linking)
 while compiling changed objects in parallel. On supported macOS and Linux
 x86-64 toolchains, later edits reuse the validated linker command with
@@ -440,6 +444,11 @@ response. The timing here is illustrative.
   Kern still links the current objects on each such request.
   Only run the output after a successful response. A failed
   build leaves the previous executable in place.
+- On macOS, `result.image_reused` means a native `run` or `test` launched
+  an existing file after verifying it against the expected executable.
+  A revert can require a fresh link and still match a previously launched
+  file. `binary_reused` reports whether Kern skipped compilation and linking.
+  Published builds always get independent files.
 
 Watch and stdin sessions continue through ordinary diagnostics and failing
 tests. A normal session shutdown exits 0 even after a failed cycle. With
