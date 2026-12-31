@@ -2,6 +2,9 @@
 // process, even if the parent has a configured main thread or live workers.
 // The handler sends the TrapInfo kind over a separate pipe. Neither an exit
 // code nor text written by the test can stand in for that notification.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -19,6 +22,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 
 extern char **environ;
@@ -91,7 +95,7 @@ static int32_t run_child(void) {
     return 1; // A normal return never satisfies an expected trap.
 }
 
-// The machine driver starts this supervisor once per test. A test can
+// Each observation gets a fresh child, even in a property series. A test can
 // spawn children that inherit its pipes. Give it a fresh process group
 // and a monotonic deadline, independent of activity on either pipe.
 enum { capture_limit = 65536 };
@@ -146,7 +150,7 @@ static int64_t monotonic_ms(void) {
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-static int observe(char **argv) {
+static int observe(char **argv, int empty_input, char **envp) {
     char *end;
     long seconds = strtol(argv[2], &end, 10);
     if (*end || seconds < 1 || seconds > 3600 || strlen(argv[3]) != 1 ||
@@ -159,6 +163,7 @@ static int observe(char **argv) {
     int fd[2][2] = {{-1, -1}, {-1, -1}};
     int result = 1, status = 0, timeout = 0, pending[2] = {-1, -1};
     pid_t child = -1;
+    int exit_fd = -1;
     posix_spawnattr_t attr;
     posix_spawn_file_actions_t actions;
     if (posix_spawnattr_init(&attr)) return 1;
@@ -168,7 +173,11 @@ static int observe(char **argv) {
     }
     if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP) ||
         posix_spawnattr_setpgroup(&attr, 0)) goto done;
-    struct pollfd p[2];
+    // A trial must see EOF, never the supervisor's request stream.
+    if (empty_input >= 0 &&
+        (posix_spawn_file_actions_adddup2(&actions, empty_input, STDIN_FILENO) ||
+         posix_spawn_file_actions_addclose(&actions, empty_input))) goto done;
+    struct pollfd p[3];
     for (int i = 0; i < 2; i++) {
         if (pipe(fd[i]) || fcntl(fd[i][0], F_SETFL, O_NONBLOCK) < 0 ||
             posix_spawn_file_actions_addclose(&actions, fd[i][0]) ||
@@ -190,10 +199,17 @@ static int observe(char **argv) {
         args[1] = "--kern-guided";
     }
     int64_t start = monotonic_ms();
-    if (start < 0 || posix_spawnp(&child, executable, &actions, &attr, args, environ)) {
+    if (start < 0 || posix_spawnp(&child, executable, &actions, &attr, args, envp)) {
         child = -1;
         goto done;
     }
+#if defined(__linux__) && defined(SYS_pidfd_open)
+    // Pipe closure can precede a waitable exit. Wake on the child as
+    // well, including when descendants still hold the pipes open.
+    // Older kernels retain the bounded waitpid polling path.
+    exit_fd = (int)syscall(SYS_pidfd_open, child, 0);
+#endif
+    p[2] = (struct pollfd){.fd = exit_fd, .events = POLLIN};
     for (int i = 0; i < 2; i++) { close(fd[i][1]); fd[i][1] = -1; }
     for (;;) {
         int64_t now = monotonic_ms();
@@ -224,7 +240,7 @@ static int observe(char **argv) {
         int wait = p[0].fd < 0 && p[1].fd < 0 ? 1 : 20;
         if (left < wait) wait = left > 0 ? (int)left : 0;
         if (child < 0) wait = 0;
-        int ready = poll(p, 2, wait);
+        int ready = poll(p, child > 0 && exit_fd >= 0 ? 3 : 2, wait);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) goto done;
         if (child < 0 && !ready) break;
@@ -251,6 +267,17 @@ static int observe(char **argv) {
         WIFSIGNALED(status) ? WTERMSIG(status) : 0, timeout, c.truncated, c.different};
     size_t endpos = c.err % capture_limit;
     if (bytes && !timeout && !bitmap[bytes]) goto done;
+    FILE *errors = stderr;
+    if (empty_input >= 0) {
+        unsigned char lengths[8];
+        size_t tail = c.err < capture_limit ? c.err : capture_limit;
+        for (int i = 0; i < 4; i++) {
+            lengths[i] = (unsigned char)(c.out >> (8 * i));
+            lengths[i + 4] = (unsigned char)(tail >> (8 * i));
+        }
+        if (fwrite(lengths, 1, sizeof lengths, stdout) != sizeof lengths) goto done;
+        errors = stdout;
+    }
     if (fwrite(header, 1, sizeof header, stdout) != sizeof header) goto done;
     if (bytes) {
         unsigned char length[8];
@@ -260,10 +287,11 @@ static int observe(char **argv) {
     }
     if (fwrite(c.head, 1, c.out, stdout) != c.out || fflush(stdout)) goto done;
     if (c.err >= capture_limit &&
-        fwrite(c.tail + endpos, 1, capture_limit - endpos, stderr) != capture_limit - endpos) goto done;
-    if (fwrite(c.tail, 1, endpos, stderr) != endpos || fflush(stderr)) goto done;
+        fwrite(c.tail + endpos, 1, capture_limit - endpos, errors) != capture_limit - endpos) goto done;
+    if (fwrite(c.tail, 1, endpos, errors) != endpos || fflush(errors)) goto done;
     result = 0;
 done:
+    if (exit_fd >= 0) close(exit_fd);
     if (child > 0) {
         kill(-child, SIGKILL);
         while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
@@ -278,13 +306,52 @@ done:
     return result;
 }
 
+// Only single-mode native properties use this protocol. Each line is one
+// canonical tape. No trial is started until the compiler sends a full line.
+static int observe_series(char **argv) {
+    // Build a private child environment once. Repeated setenv calls can
+    // retain every distinct tape for the lifetime of a long series.
+    char entry[sizeof("KERN_PROP_TAPE=") + 4096] = "KERN_PROP_TAPE=";
+    const size_t prefix = sizeof("KERN_PROP_TAPE=") - 1;
+    char *tape = entry + prefix;
+    size_t count = 0, used = 0;
+    while (environ[count]) count++;
+    char **envp = calloc(count + 2, sizeof(*envp));
+    if (!envp) return 1;
+    for (size_t i = 0; i < count; i++)
+        if (strncmp(environ[i], entry, prefix)) envp[used++] = environ[i];
+    envp[used] = entry;
+
+    int result = 1;
+    if (fputs("KPS1", stdout) == EOF || fflush(stdout)) goto done;
+    while (fgets(tape, 4096, stdin)) {
+        size_t n = strspn(tape, "0123456789abcdef,");
+        if (tape[n] != '\n') { result = 2; goto done; }
+        tape[n] = 0;
+        int fd[2];
+        if (pipe(fd)) goto done;
+        close(fd[1]);
+        int failed = observe(argv, fd[0], envp);
+        close(fd[0]);
+        if (failed) goto done;
+    }
+    result = ferror(stdin) ? 1 : 0;
+done:
+    free(envp);
+    return result;
+}
+
 int32_t kern_test_main(int32_t argc, char **argv, int32_t (*driver)(void),
                        void (*const *cases)(void), uint64_t count) {
     if (argc < 1) return 1;
     executable = argv[0];
     if (argc == 6 && strcmp(argv[1], "--kern-observe") == 0) {
         if (!*argv[5] || argv[5][strspn(argv[5], "0123456789")]) return 2;
-        return observe(argv);
+        return observe(argv, -1, environ);
+    }
+    if (argc == 6 && strcmp(argv[1], "--kern-property-series") == 0) {
+        if (strcmp(argv[3], "n") || !*argv[5] || argv[5][strspn(argv[5], "0123456789")]) return 2;
+        return observe_series(argv);
     }
     kern_set_args(1, argv);
     if (argc == 1) return kern_run_main(driver);

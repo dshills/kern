@@ -5,6 +5,7 @@ import "std/io"
 import "std/str"
 
 struct Trials nocopy {
+    series: Vec[CompilerChild]
     modes: Vec[TestMode]; debug: str.String; release: str.String; paths: Vec[str.String]; active: usize; timeout: str.String
     ordinal: usize; expected: str.String; skip_release: bool
     remaining: usize; runs: Vec[Observation]
@@ -27,7 +28,10 @@ func same_failure(a: view[Observation], b: view[Observation]) -> bool {
 }
 
 impl Trials {
-    func run_mode(view self, cfg: view[Driver], text: view[]u8, slot: usize, mode: TestMode, guided: bool) -> Result[Observation, io.IoErr] {
+    func run_mode(edit self, cfg: view[Driver], text: view[]u8, slot: usize, mode: TestMode, guided: bool) -> Result[Observation, io.IoErr] {
+        if self.series.len() != 0usize && len(text) < 4086usize {
+            return series_trial(self.series.at(0usize), cfg, text, mode.release)
+        }
         if mode.release {
             return run_observed(cfg, self.release.as_view(), self.paths.get(slot).as_view(), self.ordinal,
                 self.timeout.as_view(), mode, true, text, guided)
@@ -36,7 +40,7 @@ impl Trials {
             self.timeout.as_view(), mode, true, text, guided)
     }
 
-    func observe_case(view self, cfg: view[Driver], tape: view[]u64, slot: usize, exact: bool, guided: bool) -> Result[Vec[Observation], io.IoErr] {
+    func observe_case(edit self, cfg: view[Driver], tape: view[]u64, slot: usize, exact: bool, guided: bool) -> Result[Vec[Observation], io.IoErr] {
         // A rejected shrink probe must never replace the accepted spill.
         discard_file(self.paths.get(slot).as_view())
         text := format_tape(tape)
@@ -190,12 +194,21 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
     spare := str.String.from(path)
     spare.push_str(".probe")
     paths.push(spare)
-    trials := Trials { modes: cfg.test_modes(), debug: str.String.from(debug), release: str.String.from(release), paths: paths, active: 0usize,
+    trials := Trials { series: Vec[CompilerChild].new(), modes: cfg.test_modes(), debug: str.String.from(debug), release: str.String.from(release), paths: paths, active: 0usize,
         timeout: timeout, ordinal: test.ordinal, expected: trap_name(test.expected, kinds.as_view()),
         skip_release: test.expected == 8usize, remaining: 256usize, runs: Vec[Observation].new() }
     if cfg.cases != 0usize { test.property.cases = cfg.cases }
     if cfg.replay { test.property.cases = 1usize }
     match cfg.seed { Some(seed) => test.property.seed = seed; None => {} }
+    // Older runner sources and other configurations keep the one-shot
+    // path. The handshake occurs before a test can start.
+    if cfg.dev && cfg.companions.len() == 0usize && !cfg.guided && !cfg.interp_tests && !cfg.dual_tests && cfg.opt != 0usize &&
+       trials.modes.len() == 1usize && test.property.cases > 1usize {
+        match start_series(debug, trials.timeout.as_view(), test.ordinal) {
+            Ok(worker) => trials.series.push(worker)
+            Err(e) => {}
+        }
+    }
     guide := new_guide(test.property.seed)
     for i in 0usize..test.property.saved.len() {
         if cfg.replay { break }

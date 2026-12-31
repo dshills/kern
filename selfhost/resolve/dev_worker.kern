@@ -14,6 +14,12 @@ struct CompilerChild nocopy {
 impl CompilerChild {
     destructor(edit self) {
         self.pipes.clear()
+        // Most idle workers exit promptly on EOF. Give them one short
+        // wait before the regular millisecond backoff.
+        match self.child.wait_timeout(time.micros(100u64)) {
+            Ok(status) => { match status { Some(done) => return; None => {} } }
+            Err(e) => {}
+        }
         match self.child.wait_timeout(time.millis(100u64)) {
             Ok(status) => { match status { Some(done) => return; None => {} } }
             Err(e) => {}

@@ -315,3 +315,43 @@ Mac reruns miss the 3 ms target even for a single test. Tried waiting
 on EVFILT_PROC after pipe EOF. Over 32 alternating pairs the 1/4/16/64
 medians moved from 5.23/5.85/11.13/32.97 to 5.19/5.69/11.06/32.23 ms.
 The 64-test p95 worsened from 38.79 to 39.78. Discarded the experiment.
+
+### Reuse one supervisor per native dev property
+
+Each property case still starts a child process and has its own process
+group, input, output capture and timeout. The compiler keeps the supervisor
+for one property. A handshake permits older test runners to fall back
+before execution. Never retry a submitted trial on transport failure.
+Guided, replay, companion C, dual-engine and interpreted tests continue
+to use their existing paths. Give idle workers a 100 microsecond wait
+before std/process's usual millisecond backoff at shutdown.
+
+The first Linux experiment regressed 100 cases from 63.94 to 131.77 ms.
+With a fast supervisor the pipes often closed just before waitpid could
+reap the child. Polling a Linux pidfd alongside the pipes removed the
+sleep. Platforms without pidfd keep bounded polling. A second experiment
+compared the new supervisor with and without the short shutdown wait,
+32 pairs of 25-case edits. Medians were 10.48 and 9.66 ms. The 100-case
+median was 23.66 ms across 12 pairs. Both used LLVM and LLD helpers.
+
+Use bench/dev/property_pairs.py with --before and --before-root pointing
+to the original compiler and its source tree, and --compiler pointing to
+the candidate. This matters because the runner lives in the source tree.
+Two warmups and eight alternating pairs edit examples/properties. Every
+repair ran 100 cases and replayed the previous counterexample. Every
+failure shrank to 0,1,1 with matching reports.
+
+| Host | Repair before / after (ms) | Failure before / after (ms) |
+| --- | ---: | ---: |
+| Linux | 51.33 / 24.05 | 11.68 / 6.82 |
+| M4 Pro | 566.73 / 324.50 | 59.34 / 44.61 |
+| M1 Pro prototype | 498.17 / 274.10 | 61.26 / 44.60 |
+
+The M1 Pro ran the earlier prototype. Review and local testing found
+that sharing an empty pipe allowed file flags to persist between cases.
+The final version opens a fresh EOF pipe per trial and passes a private
+environment to spawn, avoiding retention of prior tapes. Both Linux and
+M4 passed the isolation and protocol tests, including nonblocking flags,
+explicit exit, output overflow, timeout after EOF, and supervisor counts.
+The M1 Pro passed four focused tests on the prototype. A clean Go
+bootstrap also verified the refreshed pin for the standard library.
