@@ -1,0 +1,198 @@
+//! phase: 6
+//! expect: output
+// std/units: every unit's size and symbol, conversions on both sides of
+// overflow, the texts parse accepts and refuses, and IEC and SI sizes around
+// each unit's boundary, padded, and in a buffer one byte too small.
+module t
+import "std/fmt"
+import "std/str"
+import "std/units"
+
+const top: u64 = 18446744073709551615u64
+
+func show(v: Option[u64]) {
+    match v {
+        Some(n) => print_u64(n)
+        None => print_str("none")
+    }
+}
+
+func parse(s: view[]u8) {
+    print_str("[")
+    print_str(s)
+    print_str("] ")
+    match units.parse(s) {
+        Ok(n) => print_u64(n)
+        Err(e) => {
+            match e {
+                Number => print_str("number")
+                Unit => print_str("unit")
+                Overflow => print_str("overflow")
+            }
+        }
+    }
+    println()
+}
+
+func both(w: edit[fmt.Writer], buf: edit[]u8, bytes: u64, pad: fmt.Pad) -> Result[(), fmt.Full] {
+    units.write_iec(w, buf, bytes, pad)?
+    w.text(buf, "|")?
+    return units.write_si(w, buf, bytes, pad)
+}
+
+func sizes(bytes: u64, pad: fmt.Pad) {
+    var buf: [40]u8 = zero()
+    w := fmt.Writer.new()
+    r := both(w, buf, bytes, pad)
+    print_u64(bytes)
+    print_str(" [")
+    print_str(buf[0usize:w.written()])
+    match r {
+        Ok(done) => print_str("]")
+        Err(e) => print_str("] full")
+    }
+    println()
+}
+
+func symbol(unit: units.Unit) {
+    var buf: [3]u8 = zero()
+    w := fmt.Writer.new()
+    match units.write_symbol(w, buf, unit) {
+        Ok(done) => print_str(buf[0usize:w.written()])
+        Err(e) => print_str("full")
+    }
+}
+
+// whole checks that a whole number of units is written so that parse gives
+// the same size back.
+func whole(unit: units.Unit, si: bool) -> bool {
+    var buf: [16]u8 = zero()
+    w := fmt.Writer.new()
+    bytes := units.size(unit) * 7u64
+    if si {
+        match units.write_si(w, buf, bytes, fmt.none()) {
+            Ok(done) => { }
+            Err(e) => return false
+        }
+    } else {
+        match units.write_iec(w, buf, bytes, fmt.none()) {
+            Ok(done) => { }
+            Err(e) => return false
+        }
+    }
+    match units.parse(buf[0usize:w.written()]) {
+        Ok(n) => return n == bytes
+        Err(e) => return false
+    }
+}
+
+func main() -> i32 {
+    all := [units.Unit.B, units.Unit.KiB, units.Unit.MiB, units.Unit.GiB, units.Unit.TiB, units.Unit.PiB, units.Unit.EiB, units.Unit.KB, units.Unit.MB, units.Unit.GB, units.Unit.TB, units.Unit.PB, units.Unit.EB]
+    for i in 0usize..len(all) {
+        unit := all[i]
+        symbol(unit)
+        print_str(" ")
+        print_u64(units.size(unit))
+        // the largest count that fits, and one more
+        most := top / units.size(unit)
+        print_str(" most ")
+        print_u64(most)
+        print_str(" ")
+        show(units.to_bytes(most, unit))
+        if most < top {
+            print_str(" then ")
+            show(units.to_bytes(most + 1u64, unit))
+        }
+        print_str(" whole ")
+        print_bool(whole(unit, i > 6usize))
+        println()
+    }
+
+    show(units.from_bytes(0u64, units.Unit.EiB))
+    print_str(" ")
+    show(units.from_bytes(3072u64, units.Unit.KiB))
+    print_str(" ")
+    show(units.from_bytes(3071u64, units.Unit.KiB))
+    print_str(" ")
+    show(units.from_bytes(3000u64, units.Unit.KB))
+    print_str(" ")
+    show(units.from_bytes(top, units.Unit.B))
+    println()
+
+    parse("0B")
+    parse("0 EiB")
+    parse("64KiB")
+    parse("64 KiB")
+    parse("1 kB")
+    parse("2 MB")
+    parse("007 GiB")
+    parse("18446744073709551615 B")
+    parse("00000000000000000000000001 B")
+    parse("15 EiB")
+    parse("18 EB")
+
+    parse("")
+    parse(" ")
+    parse("B")
+    parse("KiB")
+    parse(" 1 B")
+    parse("-1 B")
+    parse("+1 B")
+    parse("64")
+    parse("64 ")
+    parse("64  KiB")
+    parse("64\tKiB")
+    parse("64 KiB ")
+    parse("64 KiB\n")
+    parse("64 KiBs")
+    parse("64 KiB 1")
+    parse("1.5 KiB")
+    parse("1_000 B")
+    parse("1,000 B")
+    parse("0x10 B")
+    parse("64 KB")
+    parse("64 kib")
+    parse("64 K")
+    parse("64 b")
+    parse("64 ZiB")
+    parse("1e3 B")
+
+    parse("18446744073709551616 B")
+    parse("99999999999999999999999 B")
+    parse("16 EiB")
+    parse("19 EB")
+    parse("18014398509481984 KiB")
+    parse("99999999999999999999999 X")
+
+    plain := fmt.none()
+    values := [0u64, 1u64, 999u64, 1000u64, 1001u64, 1023u64, 1024u64, 1025u64, 1500u64, 1536u64, 999999u64, 1000000u64, 1048575u64, 1048576u64, 1099511627775u64, 1099511627776u64, 999999999999999999u64, 1000000000000000000u64, 1152921504606846975u64, 1152921504606846976u64, top]
+    for v in values { sizes(v, plain) }
+    sizes(1536u64, fmt.spaces(12usize))
+    sizes(1048575u64, fmt.spaces(3usize))
+
+    // One byte short: nothing is written, and the position stays.
+    var small: [9]u8 = [46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8]
+    w := fmt.Writer.new()
+    match w.text(small, "ab") {
+        Ok(done) => { }
+        Err(e) => print_str("full ")
+    }
+    match units.write_iec(w, small, 12800u64, plain) {
+        Ok(done) => print_str("ok ")
+        Err(e) => {
+            print_str("full need ")
+            print_u64(u64(e.need))
+            print_str(" ")
+        }
+    }
+    print_u64(u64(w.written()))
+    print_str(" ")
+    print_str(small)
+    match units.write_iec(w, small, 1536u64, plain) {
+        Ok(done) => print_str(" ok ")
+        Err(e) => print_str(" full ")
+    }
+    print_str(small)
+    println()
+    return 0i32
+}

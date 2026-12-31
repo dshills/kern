@@ -261,6 +261,18 @@ Means and population variances require at least one observation. Sample
 variance requires two. Undefined results return `None`. Floating-point
 rounding can depend on merge order, and extreme values may overflow.
 
+## Byte sizes (`std/units`)
+
+`units.parse` accepts a whole number and a case-sensitive symbol, with an
+optional space between them. For example, `64KiB` is 65,536 bytes and
+`64 kB` is 64,000 bytes. Ambiguous `KB`, missing units and fractional
+counts are rejected. `to_bytes` checks for overflow and `from_bytes`
+requires an exact multiple of the unit.
+
+Use `write_iec` or `write_si` with a `fmt.Writer` for display. Both round
+fractional counts down to one decimal place, so 1,536 and 1,600 bytes
+both display as `1.5 KiB` with `write_iec`. Keep the byte count for storage.
+
 ## UUIDs (`std/uuid`)
 
 `uuid.parse` accepts exactly 36 bytes of hyphenated hex in either case.
@@ -397,6 +409,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/sort` | Hosted & freestanding | `sort.by`, an unstable in-place sort of Copy values with O(n log n) worst-case time and constant extra space |
 | `std/spatial` | Hosted & freestanding | Axis-aligned boxes, rays and their intersection intervals, over `std/geometry` vectors |
 | `std/stats` | Hosted & freestanding | `Summary`, a mergeable running count, minimum, maximum, mean and variance of finite `f64` values, without allocation |
+| `std/units` | Hosted & freestanding | Checked byte-size conversions, integer parsing and IEC or SI display without allocation. |
 | `std/url` | Hosted & freestanding | URI reference splitting and percent-encoding, without allocation or name resolution |
 | `std/utf8` | Hosted & freestanding | `Cursor` for forward and backward traversal of Unicode scalars with byte bounds, and `count`. It reports the offset of malformed bytes. |
 | `std/uuid` | Hosted & freestanding | UUID parsing, formatting and byte conversion. It does not generate UUIDs. |

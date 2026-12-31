@@ -1,0 +1,165 @@
+// std/units: byte sizes with units. Imported with `import "std/units"`. It
+// converts between bytes and a unit, parses sizes such as "64 KiB", and writes
+// them through a fmt.Writer. Sizes are u64 on every target, nothing here
+// allocates or traps, and an overflow is always reported:
+//
+//     units.to_bytes(64u64, units.Unit.KiB)   // Some(65536)
+//     units.parse("64 KiB")                   // Ok(65536)
+//     units.write_iec(w, buf, 1536u64, fmt.none())?   // 1.5 KiB
+//
+// IEC units (KiB, MiB, ...) are powers of 1024 and SI units (kB, MB, ...)
+// powers of 1000. EiB and EB are the largest whose size fits in a u64.
+module units
+import "std/ascii"
+import "std/fmt"
+import "std/str"
+
+union Unit { B; KiB; MiB; GiB; TiB; PiB; EiB; KB; MB; GB; TB; PB; EB }
+
+// size is the number of bytes in one unit.
+func size(unit: Unit) -> u64 {
+    match unit {
+        B => return 1u64
+        KiB => return 1024u64
+        MiB => return 1048576u64
+        GiB => return 1073741824u64
+        TiB => return 1099511627776u64
+        PiB => return 1125899906842624u64
+        EiB => return 1152921504606846976u64
+        KB => return 1000u64
+        MB => return 1000000u64
+        GB => return 1000000000u64
+        TB => return 1000000000000u64
+        PB => return 1000000000000000u64
+        EB => return 1000000000000000000u64
+    }
+}
+
+// write_symbol writes the unit as parse reads it: "B", "KiB", "MB". Unit.KB is
+// "kB", with the lowercase k of SI.
+func write_symbol(w: edit[fmt.Writer], buf: edit[]u8, unit: Unit) -> Result[(), fmt.Full] {
+    match unit {
+        B => return w.text(buf, "B")
+        KiB => return w.text(buf, "KiB")
+        MiB => return w.text(buf, "MiB")
+        GiB => return w.text(buf, "GiB")
+        TiB => return w.text(buf, "TiB")
+        PiB => return w.text(buf, "PiB")
+        EiB => return w.text(buf, "EiB")
+        KB => return w.text(buf, "kB")
+        MB => return w.text(buf, "MB")
+        GB => return w.text(buf, "GB")
+        TB => return w.text(buf, "TB")
+        PB => return w.text(buf, "PB")
+        EB => return w.text(buf, "EB")
+    }
+}
+
+// from_symbol is the unit that write_symbol writes as exactly s, case
+// included. "KB" is None: some programs mean 1000 bytes by it, others 1024.
+func from_symbol(s: view[]u8) -> Option[Unit] {
+    if str.equal(s, "B") { return Some(Unit.B) }
+    if str.equal(s, "KiB") { return Some(Unit.KiB) }
+    if str.equal(s, "MiB") { return Some(Unit.MiB) }
+    if str.equal(s, "GiB") { return Some(Unit.GiB) }
+    if str.equal(s, "TiB") { return Some(Unit.TiB) }
+    if str.equal(s, "PiB") { return Some(Unit.PiB) }
+    if str.equal(s, "EiB") { return Some(Unit.EiB) }
+    if str.equal(s, "kB") { return Some(Unit.KB) }
+    if str.equal(s, "MB") { return Some(Unit.MB) }
+    if str.equal(s, "GB") { return Some(Unit.GB) }
+    if str.equal(s, "TB") { return Some(Unit.TB) }
+    if str.equal(s, "PB") { return Some(Unit.PB) }
+    if str.equal(s, "EB") { return Some(Unit.EB) }
+    return None
+}
+
+// to_bytes is count units in bytes, or None when that does not fit in a u64.
+func to_bytes(count: u64, unit: Unit) -> Option[u64] {
+    return checked_mul(count, size(unit))
+}
+
+// from_bytes is the number of units that make up exactly bytes, or None when
+// bytes is not a whole number of them. For a count rounded down, divide by
+// size(unit).
+func from_bytes(bytes: u64, unit: Unit) -> Option[u64] {
+    if bytes % size(unit) != 0u64 { return None }
+    return Some(bytes / size(unit))
+}
+
+// ParseErr is why parse refused a text. Where several apply, it is the first
+// in this order.
+union ParseErr {
+    Number  // the text does not start with a decimal digit
+    Unit  // what follows the digits is not a unit, or there is nothing
+    Overflow  // the size does not fit in a u64
+}
+
+// parse reads the whole of s as a size in bytes: decimal digits, at most one
+// space, and a unit's symbol, as in "64KiB" or "64 KiB". The unit is required,
+// so "64" is refused, as are signs, fractions, digit separators, and
+// whitespace or anything else before or after the size.
+func parse(s: view[]u8) -> Result[u64, ParseErr] {
+    n := 0usize
+    while n < len(s) && ascii.is_digit(s[n]) { n = n + 1usize }
+    if n == 0usize { return Err(ParseErr.Number) }
+    at := n
+    if at < len(s) && s[at] == 32u8 { at = at + 1usize }
+    match from_symbol(s[at:len(s)]) {
+        Some(unit) => {
+            // s[0:n] is all digits, so None here can only be an overflow.
+            match str.parse_u64(s[0usize:n]) {
+                Some(count) => {
+                    match to_bytes(count, unit) {
+                        Some(bytes) => return Ok(bytes)
+                        None => return Err(ParseErr.Overflow)
+                    }
+                }
+                None => return Err(ParseErr.Overflow)
+            }
+        }
+        None => return Err(ParseErr.Unit)
+    }
+}
+
+// write_iec writes bytes in the largest IEC unit that is not larger than it,
+// as "0 B", "1023 B", "1 KiB" or "1.5 KiB". A size that is not a whole number
+// of units gets one decimal, rounded down: 1048575 is "1023.9 KiB". So a
+// number without a decimal is always exact, and parse reads it back.
+// Both 1536 and 1600 display as "1.5 KiB". parse rejects decimals.
+//
+// The size is padded as one text, so spaces line sizes up on the right.
+// The longest is 10 bytes. Full leaves buf and w as they were.
+func write_iec(w: edit[fmt.Writer], buf: edit[]u8, bytes: u64, pad: fmt.Pad) -> Result[(), fmt.Full] {
+    return write_scaled(w, buf, bytes, [Unit.EiB, Unit.PiB, Unit.TiB, Unit.GiB, Unit.MiB, Unit.KiB], pad)
+}
+
+// write_si is write_iec with SI units: 1500 is "1.5 kB".
+func write_si(w: edit[fmt.Writer], buf: edit[]u8, bytes: u64, pad: fmt.Pad) -> Result[(), fmt.Full] {
+    return write_scaled(w, buf, bytes, [Unit.EB, Unit.PB, Unit.TB, Unit.GB, Unit.MB, Unit.KB], pad)
+}
+
+// write_scaled writes bytes in the first of scales, which go from large to
+// small, that is not larger than it, or in B.
+func write_scaled(w: edit[fmt.Writer], buf: edit[]u8, bytes: u64, scales: [6]Unit, pad: fmt.Pad) -> Result[(), fmt.Full] {
+    unit := Unit.B
+    for scale in scales {
+        if bytes >= size(scale) {
+            unit = scale
+            break
+        }
+    }
+    // The size is put together here first, so that buf gets all of it or none.
+    var text: [16]u8 = zero()
+    t := fmt.Writer.new()
+    t.uint(text, bytes / size(unit), fmt.none())?
+    rest := bytes % size(unit)
+    if rest != 0u64 {
+        t.text(text, ".")?
+        // rest is below 2^60, so ten times it fits in a u64.
+        t.uint(text, rest * 10u64 / size(unit), fmt.none())?
+    }
+    t.text(text, " ")?
+    write_symbol(t, text, unit)?
+    return w.text_padded(buf, text[0usize:t.written()], pad)
+}
