@@ -78,6 +78,26 @@ impl [T: Copy] Heap[T] {
             }
         }
     }
+
+    // replace_top puts value in place of the one pop would return and
+    // returns that earlier value: pop followed by push, with one sift-down
+    // and no allocation. On an empty heap it returns None and value is not
+    // added. O(log n), with at most two calls to less per level.
+    //
+    // The replacement is unconditional: less only decides where value
+    // settles, and a value that comes before the earlier first one becomes
+    // the new first. To keep the best k values of a stream, order the heap
+    // so that the worst one kept comes first (`a < b` keeps the k largest),
+    // push the first k, then call replace_top only for a value v where
+    // less(peek, v) holds. Under a strict weak ordering that skips values
+    // equal to the worst one kept.
+    func replace_top(edit self, value: T) -> Option[T] {
+        if self.items.len() == 0usize { return None }
+        first := self.items.as_view()[0usize]
+        less := self.less
+        sift_down[T](self.items.as_edit(), value, less)
+        return Some(first)
+    }
 }
 
 // sift_up restores the heap order after an append: xs is a heap but for its

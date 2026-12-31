@@ -53,6 +53,10 @@ Each search uses logarithmically many comparisons and allocates nothing.
   takes ownership of the vector and builds the heap in linear time. It reuses
   the existing storage, including spare capacity, and makes at most two
   comparisons per element on average.
+  `replace_top(value)` returns the previous root and restores heap order
+  without allocating. An empty heap stays empty and returns `None`.
+  To keep the largest k values, build a min-heap from the first k and
+  replace the root only when the next value is larger.
 - `deque.Deque[T].new()` in `std/deque` accepts move-only elements.
   `push_front`, `push_back`, `pop_front` and `pop_back` take amortized
   constant time. The fallible pushes consume the argument even on failure.

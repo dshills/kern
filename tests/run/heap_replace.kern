@@ -1,0 +1,199 @@
+//! phase: 6
+//! expect: output heap_replace
+//! test-hooks: true
+// std/collections Heap.replace_top: an empty heap and one value, duplicates,
+// the k largest values of random streams against a selection from the whole
+// stream, and no allocation. For the last, testing.fail_next_alloc() makes
+// the program's next allocation call fail; try_push on a new vector must
+// still return Err after the replacements, so none of them made one.
+module run
+import "std/collections"
+
+func ascending(a: u64, b: u64) -> bool { return a < b }
+func descending(a: u64, b: u64) -> bool { return a > b }
+
+// A record ordered by key alone, so records with different tags are equal.
+struct Item { key: u32; tag: u32 }
+func by_key(a: Item, b: Item) -> bool { return a.key < b.key }
+
+func label(s: view[]u8) { print_str(s); println() }
+func show(o: Option[u64]) {
+    match o {
+        Some(v) => { print_str(" "); print_u64(v) }
+        None => print_str(" none")
+    }
+}
+func drain(h: edit[collections.Heap[u64]]) {
+    print_str("  len ")
+    print_u64(u64(h.len()))
+    print_str(":")
+    while h.len() > 0usize { show(h.pop()) }
+    println()
+}
+
+func empty_and_singleton() {
+    label("empty")
+    h := collections.Heap[u64].new(ascending)
+    print_str(" ")
+    show(h.replace_top(4u64))
+    show(h.peek())
+    println()
+    drain(h)
+    label("singleton")
+    h.push(7u64)
+    print_str(" ")
+    show(h.replace_top(9u64))
+    show(h.replace_top(2u64))
+    show(h.peek())
+    println()
+    drain(h)
+    label("empty again")
+    print_str(" ")
+    show(h.replace_top(1u64))
+    println()
+    drain(h)
+}
+
+func duplicates() {
+    label("duplicates")
+    h := collections.Heap[u64].new(ascending)
+    for x in [3u64, 1u64, 3u64, 1u64, 2u64, 1u64] { h.push(x) }
+    print_str(" ")
+    // equal to the first, after every value, between, and before every value
+    for x in [1u64, 3u64, 2u64, 3u64, 0u64, 2u64] { show(h.replace_top(x)) }
+    println()
+    drain(h)
+    label("equal keys, each tag once")
+    q := collections.Heap[Item].new(by_key)
+    for i in 0u32..5u32 { q.push(Item { key: 4u32, tag: i }) }
+    var seen: [8]u32 = zero()
+    for i in 5u32..8u32 {
+        match q.replace_top(Item { key: 4u32, tag: i }) {
+            Some(t) => { seen[usize(t.tag)] = seen[usize(t.tag)] + 1u32 }
+            None => print_str("missing")
+        }
+    }
+    while true {
+        match q.pop() {
+            Some(t) => { seen[usize(t.tag)] = seen[usize(t.tag)] + 1u32 }
+            None => break
+        }
+    }
+    print_str(" ")
+    for n in seen { print_str(" "); print_u64(u64(n)) }
+    println()
+}
+
+// take_first removes the first value under less from m by a linear scan.
+func take_first(m: edit[Vec[u64]], less: func(u64, u64) -> bool) -> Option[u64] {
+    if m.len() == 0usize { return None }
+    with xs := m.as_edit() {
+        var best: usize = 0usize
+        for i in 1usize..len(xs) { if less(xs[i], xs[best]) { best = i } }
+        swap_at(xs, best, len(xs) - 1usize)
+    }
+    return m.pop()
+}
+func same(a: Option[u64], b: Option[u64]) -> bool {
+    match a {
+        None => match b {
+            None => return true
+            Some(y) => return false
+        }
+        Some(x) => match b {
+            None => return false
+            Some(y) => return x == y
+        }
+    }
+}
+
+// top_k keeps the k largest of n values below span (a small span makes many
+// duplicates) and returns the number of answers that differ from the
+// reference, which picks the largest left of the whole stream k times.
+func top_k(seed: u64, k: usize, n: usize, span: u64) -> u64 {
+    initial := Vec[u64].new()
+    all := Vec[u64].new()
+    var s: u64 = seed
+    var wrong: u64 = 0u64
+    for i in 0usize..n {
+        s = wrapping_add(wrapping_mul(s, 6364136223846793005u64), 1442695040888963407u64)
+        x := (s >> 24u32) % span
+        all.push(x)
+        if i < k { initial.push(x) }
+    }
+    h := collections.Heap[u64].from_vec(initial, ascending)
+    if k < n {
+        for i in k..n {
+            x := all.get(i)
+            worst := h.peek()
+            match worst {
+                Some(w) => {
+                    if ascending(w, x) && !same(h.replace_top(x), worst) { wrong = wrong + 1u64 }
+                }
+                None => { wrong = wrong + 1u64 }
+            }
+            if h.len() != k { wrong = wrong + 1u64 }
+        }
+    }
+    // the heap gives the worst first, so read what it kept from the back
+    kept := Vec[u64].new()
+    while h.len() > 0usize {
+        match h.pop() {
+            Some(x) => kept.push(x)
+            None => { wrong = wrong + 1u64 }
+        }
+    }
+    var want: usize = k
+    if n < k { want = n }
+    if kept.len() != want { wrong = wrong + 1u64 }
+    while kept.len() > 0usize {
+        if !same(kept.pop(), take_first(all, descending)) { wrong = wrong + 1u64 }
+    }
+    return wrong
+}
+
+func bounded() {
+    label("k largest against a selection from the whole stream")
+    var wrong: u64 = 0u64
+    for k in [1usize, 2usize, 3usize, 7usize, 8usize, 20usize] {
+        wrong = wrong + top_k(u64(k) * 7919u64, k, 120usize, 10u64)
+        wrong = wrong + top_k(u64(k) * 104729u64, k, 120usize, 1000000u64)
+        wrong = wrong + top_k(u64(k) * 31u64, k, 5usize, 100u64)
+    }
+    print_str("  wrong ")
+    print_u64(wrong)
+    println()
+}
+
+func no_allocation() {
+    label("no allocation")
+    none := collections.Heap[u64].new(ascending)
+    h := collections.Heap[u64].new(ascending)
+    // the lengths pass through every power of two up to 16, so whatever the
+    // growth policy some of the replacements are made with no room to spare
+    var clean: u64 = 0u64
+    for n in 1u64..17u64 {
+        h.push(n)
+        testing.fail_next_alloc()
+        none.replace_top(n)
+        for x in 0u64..20u64 { h.replace_top((x * 7u64) % 11u64) }
+        probe := Vec[u64].new()
+        match probe.try_push(1u64) {
+            Ok(u) => print_str(" allocated")
+            Err(e) => { clean = clean + 1u64 }
+        }
+    }
+    print_str("  still armed ")
+    print_u64(clean)
+    print_str(" of 16, len ")
+    print_u64(u64(h.len()))
+    println()
+}
+
+func main() -> i32 {
+    empty_and_singleton()
+    duplicates()
+    bounded()
+    no_allocation()
+    return 0i32
+}

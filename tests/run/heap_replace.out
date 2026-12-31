@@ -1,0 +1,18 @@
+empty
+  none none
+  len 0:
+singleton
+  7 9 2
+  len 1: 2
+empty again
+  none
+  len 0:
+duplicates
+  1 1 1 1 2 0
+  len 6: 2 2 3 3 3 3
+equal keys, each tag once
+  1 1 1 1 1 1 1 1
+k largest against a selection from the whole stream
+  wrong 0
+no allocation
+  still armed 16 of 16, len 16
