@@ -255,6 +255,21 @@ interval of nonnegative parameters inside an axis-aligned box. Touching
 counts as a hit. Invalid inputs and misses return `None`. Supply a
 custom `Interval` to limit the search.
 
+## Path matching (`std/glob`)
+
+`glob.matches(pattern, path)` matches the entire slash-separated path.
+`?` consumes one byte, `*` stays inside one component, and a standalone
+`**` component consumes zero or more components. Leading dots are ordinary
+bytes. Use `glob.check` to validate a pattern independently. Both calls
+report malformed patterns with a byte offset.
+
+## Color (`std/color`)
+
+`Rgba8` uses straight alpha. `pack_rgba` produces `0xRRGGBBAA`.
+`parse_hex` accepts `#RRGGBB` and `#RRGGBBAA` in either case.
+`over(src, dst)` composites directly in the supplied channel space and
+returns transparent black when both alpha values are zero.
+
 ## Prelude (`std/core.kern`)
 
 Implicitly imported in every program.
@@ -282,6 +297,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 |---|---|---|
 | `std/scene` | WebAssembly and native | [Scene writer](../std/scene.kern) for meshes, instances, materials, lights, cameras and model placements. The [browser starter](../examples/web-graphics/README.md) supplies storage and a Three.js renderer. |
 | `std/str` | Hosted & freestanding | Owned `String` with 23-byte small-string optimization (zero heap allocations up to 23 bytes), decimal, signed, hexadecimal, padded and round-trip floating-point formatting, `parse_f64`, fallible `try_` appends, byte-view helpers, and UTF-8 decoding, validation, counting and encoding |
+| `std/set` | Hosted & freestanding | `HashSet[K]` owns `map.Hashable` keys. `insert` reports a new key, `contains` and `remove` borrow named keys, and `for k in s` visits read-only views in unspecified order. Use `try_new` and `try_insert` to handle allocation failure, even on duplicate insertion. |
 | `std/map` | Hosted & freestanding | Hash map over `Hashable` keys (`Map` and `MapIn` over a caller's allocator), borrowed-key lookup and removal (`get`, `get_mut`, `remove_ref`, `remove_at`), `String`-key lookup and removal by `view[]u8` (`get_text`, `get_text_mut`, `remove_text`, `remove_text_in`), closure visits (`each`/`each_mut`), `for k, v in m` cursor iteration, and `reserve`/`try_reserve` |
 | `std/json` | Hosted & freestanding | JSON values, a parser that keeps numbers' text and rejects invalid UTF-8, numbers read and written as integers or floats, and a writer |
 | `std/regex` | Hosted & freestanding | Regular expressions over bytes in POSIX extended syntax, written in kern with no `unsafe` ([`docs/regex.md`](regex.md), [`specs/std-regex/SPEC.md`](../specs/std-regex/SPEC.md)) |

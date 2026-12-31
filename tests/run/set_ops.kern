@@ -1,0 +1,154 @@
+//! phase: 6
+//! expect: output set_ops
+//! test-hooks: true
+// std/set's HashSet: inserts of new and duplicate keys, lookups and
+// removes of present and missing ones, growth past several tables with
+// every element kept, iteration, and owned keys. A String key is borrowed
+// by contains and remove and usable afterwards. Tok prints its
+// destruction: a duplicate insert destroys the key it was given and keeps
+// the element, remove destroys the element alone, and the set destroys
+// what it still holds. A refused growth is an Err that destroys the key
+// and leaves the set as it was, for a duplicate key too.
+module run
+import "std/map"
+import "std/set"
+import "std/str"
+
+// Tok is equal to every Tok of its id; tag tells equal ones apart.
+struct Tok nocopy { id: u64; tag: u64 }
+impl Tok {
+    destructor(edit self) { print_str("  drop "); print_u64(self.id); print_str("/"); print_u64(self.tag); println() }
+}
+impl map.Hashable for Tok {
+    func hash(view self) -> u64 { return map.mix(self.id) }
+    func eq(view self, other: view[Tok]) -> bool { return self.id == other.id }
+}
+
+func flag(label: view[]u8, b: bool) { print_str(label); print_str(" "); print_bool(b); println() }
+func num(label: view[]u8, n: u64) { print_str(label); print_str(" "); print_u64(n); println() }
+
+func numbers() {
+    s := set.HashSet[u64].new()
+    seven := 7u64
+    num("empty len", u64(s.len()))
+    flag("missing contains", s.contains(seven))
+    flag("missing remove", s.remove(seven))
+    flag("insert 7", s.insert(7u64))
+    flag("insert 7 again", s.insert(7u64))
+    num("len", u64(s.len()))
+    flag("contains 7", s.contains(seven))
+    flag("remove 7", s.remove(seven))
+    flag("remove 7 again", s.remove(seven))
+    flag("contains 7", s.contains(seven))
+    flag("insert 7 after remove", s.insert(7u64))
+    num("len", u64(s.len()))
+}
+
+func growth() {
+    s := set.HashSet[u64].new()
+    before := s.cursor_end()
+    fresh := 0u64
+    for k in 0u64..500u64 { if s.insert(k * 3u64) { fresh = fresh + 1u64 } }
+    for k in 0u64..500u64 { if s.insert(k * 3u64) { fresh = fresh + 1u64 } }
+    num("new inserts", fresh)
+    flag("grew", s.cursor_end() > before)
+    hits := 0u64
+    for k in 0u64..1500u64 { if s.contains(k) { hits = hits + 1u64 } }
+    num("hits", hits)
+    for k in 0u64..250u64 {
+        six := k * 6u64
+        if !s.remove(six) { trap() }
+    }
+    num("len after removes", u64(s.len()))
+    // the 250 odd multiples of 3 below 1500 are left
+    seen := 0u64
+    sum := 0u64
+    for k in s { seen = seen + 1u64; sum = sum + k }
+    num("iterated", seen)
+    num("sum", sum)
+}
+
+func texts() {
+    s := set.HashSet[str.String].new()
+    flag("insert pear", s.insert(str.String.from("pear")))
+    flag("insert fig", s.insert(str.String.from("fig")))
+    flag("insert pear again", s.insert(str.String.from("pear")))
+    key := str.String.from("pear")
+    flag("contains pear", s.contains(key))
+    flag("remove pear", s.remove(key))
+    flag("contains pear", s.contains(key))
+    print_str("key kept: ")
+    print_str(key.as_view())
+    println()
+    for k in s { print_str("left: "); print_str(k.as_view()); println() }
+}
+
+func owned() {
+    s := set.HashSet[Tok].new()
+    flag("insert 1/1", s.insert(Tok { id: 1u64, tag: 1u64 }))
+    flag("insert 2/1", s.insert(Tok { id: 2u64, tag: 1u64 }))
+    flag("insert 1/2", s.insert(Tok { id: 1u64, tag: 2u64 }))
+    key := Tok { id: 1u64, tag: 3u64 }
+    flag("contains 1", s.contains(key))
+    flag("remove 1", s.remove(key))
+    flag("remove 1 again", s.remove(key))
+    num("len", u64(s.len()))
+    print_str("end")
+    println()
+}
+
+func attempt(s: edit[set.HashSet[Tok]], id: u64, tag: u64) {
+    match s.try_insert(Tok { id: id, tag: tag }) {
+        Ok(fresh) => flag("  new", fresh)
+        Err(e) => { print_str("  out of memory"); println() }
+    }
+    num("  len", u64(s.len()))
+}
+
+func refused() -> Result[(), AllocErr] {
+    s := set.HashSet[Tok].try_new()?
+    // eleven elements fill 16 slots to the 3/4 mark: the next insert rebuilds
+    for k in 0u64..11u64 { ok := s.try_insert(Tok { id: k, tag: 0u64 })? }
+    print_str("absent key, refused")
+    println()
+    testing.fail_next_alloc()
+    attempt(s, 50u64, 1u64)
+    print_str("duplicate key, refused")
+    println()
+    testing.fail_next_alloc()
+    attempt(s, 5u64, 1u64)
+    kept := 0u64
+    for t in s { if t.tag == 0u64 { kept = kept + 1u64 } }
+    num("elements kept", kept)
+    print_str("absent key, granted")
+    println()
+    attempt(s, 50u64, 2u64)
+    print_str("duplicate key, granted")
+    println()
+    attempt(s, 5u64, 2u64)
+    print_str("end")
+    println()
+    return Ok(())
+}
+
+func no_table() -> Result[(), AllocErr] {
+    testing.fail_next_alloc()
+    s := set.HashSet[u64].try_new()?
+    return Ok(())
+}
+
+func main() -> i32 {
+    numbers()
+    growth()
+    texts()
+    owned()
+    match refused() {
+        Ok(u) => { }
+        Err(e) => { print_str("unexpected refusal"); println() }
+    }
+    match no_table() {
+        Ok(u) => { print_str("unexpected table"); println() }
+        Err(e) => { print_str("try_new refused"); println() }
+    }
+    return 0i32
+}

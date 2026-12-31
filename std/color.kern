@@ -1,0 +1,166 @@
+// std/color: safe, allocation-free 8-bit RGBA color packing, straight-alpha
+// source-over compositing, and hex text parsing and formatting.
+// Imported with `import "std/color"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Channel order conventions:
+//   - `Rgba8` stores straight (unpremultiplied) 8-bit channels `r`, `g`, `b`,
+//     and `a`, each in `0..=255` (`a == 0` fully transparent, `a == 255`
+//     fully opaque).
+//   - `pack_rgba` and `unpack_rgba` use a `u32` word in `0xRRGGBBAA` order:
+//     red in bits 31..24, green in bits 23..16, blue in bits 15..8, and alpha
+//     in bits 7..0.
+//   - `to_bytes` and `from_bytes` use `[4]u8` in `[r, g, b, a]` order
+//     (index 0 red, index 1 green, index 2 blue, index 3 alpha), matching the
+//     big-endian bytes of `pack_rgba`.
+//   - `parse_hex`, `format_hex_rgb`, and `format_hex_rgba` use `#RRGGBB`
+//     (opaque, alpha 255) and `#RRGGBBAA` ASCII hex notation.
+//
+// Every function in this module is pure, allocates nothing, uses no `unsafe`,
+// and never traps.
+module color
+
+import "std/hex"
+
+// Rgba8 is an 8-bit-per-channel straight-alpha (unpremultiplied) RGBA color.
+// Every channel ranges over 0..=255, with alpha 0 fully transparent and 255
+// fully opaque.
+struct Rgba8 {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+// rgba constructs an Rgba8 color from red, green, blue, and alpha channels.
+func rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba8 {
+    return Rgba8 { r: r, g: g, b: b, a: a }
+}
+
+// rgb constructs an opaque Rgba8 color (`a = 255`) from red, green, and blue
+// channels.
+func rgb(r: u8, g: u8, b: u8) -> Rgba8 {
+    return Rgba8 { r: r, g: g, b: b, a: 255u8 }
+}
+
+// pack_rgba packs c into a 32-bit word in `0xRRGGBBAA` channel order:
+// red in bits 31..24, green in bits 23..16, blue in bits 15..8, and alpha
+// in bits 7..0. For example, `rgba(0x12, 0x34, 0x56, 0x78)` packs to
+// `0x12345678u32`.
+func pack_rgba(c: Rgba8) -> u32 {
+    return (u32(c.r) << 24u32) | (u32(c.g) << 16u32) | (u32(c.b) << 8u32) | u32(c.a)
+}
+
+// unpack_rgba unpacks a 32-bit word in `0xRRGGBBAA` channel order into an
+// Rgba8 color: bits 31..24 as red, bits 23..16 as green, bits 15..8 as blue,
+// and bits 7..0 as alpha. Inverse of `pack_rgba`.
+func unpack_rgba(packed: u32) -> Rgba8 {
+    return Rgba8 {
+        r: truncate[u8](packed >> 24u32),
+        g: truncate[u8]((packed >> 16u32) & 255u32),
+        b: truncate[u8]((packed >> 8u32) & 255u32),
+        a: truncate[u8](packed & 255u32)
+    }
+}
+
+// to_bytes packs c into four bytes in `[r, g, b, a]` order (red at index 0,
+// green at index 1, blue at index 2, alpha at index 3), matching the
+// big-endian byte layout of `pack_rgba(c)`.
+func to_bytes(c: Rgba8) -> [4]u8 {
+    return [c.r, c.g, c.b, c.a]
+}
+
+// from_bytes unpacks four bytes in `[r, g, b, a]` order (index 0 red,
+// index 1 green, index 2 blue, index 3 alpha) into an Rgba8 color.
+// Inverse of `to_bytes`.
+func from_bytes(bytes: [4]u8) -> Rgba8 {
+    return Rgba8 { r: bytes[0usize], g: bytes[1usize], b: bytes[2usize], a: bytes[3usize] }
+}
+
+// over composites straight-alpha `src` over straight-alpha `dst` using the
+// Porter-Duff source-over operator with integer rounding:
+//
+//     ws    = 255 * src.a
+//     wd    = dst.a * (255 - src.a)
+//     a_num = ws + wd
+//     out.a = (a_num + 127) / 255                            (nearest integer)
+//     out.c = (src.c * ws + dst.c * wd + a_num / 2) / a_num  (round half up)
+//
+// Transparent zero output: when both `src.a == 0` and `dst.a == 0` (`a_num == 0`,
+// so output alpha is 0), returns transparent black `Rgba8 { r: 0, g: 0, b: 0, a: 0 }`
+// regardless of the input RGB channels. When only one input has alpha 0, that
+// input carries zero weight and the other color is returned unchanged. When
+// `src.a == 255`, `src` is returned unchanged. All intermediate values fit in
+// `u32` (maximum numerator 16,613,887) and every output channel is guaranteed
+// to lie in `0..=255`.
+func over(src: Rgba8, dst: Rgba8) -> Rgba8 {
+    sa := u32(src.a)
+    da := u32(dst.a)
+    inv_sa := 255u32 - sa
+    ws := sa * 255u32
+    wd := da * inv_sa
+    a_num := ws + wd
+    if a_num == 0u32 {
+        return Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+    }
+    half := a_num / 2u32
+    r := (u32(src.r) * ws + u32(dst.r) * wd + half) / a_num
+    g := (u32(src.g) * ws + u32(dst.g) * wd + half) / a_num
+    b := (u32(src.b) * ws + u32(dst.b) * wd + half) / a_num
+    a := (a_num + 127u32) / 255u32
+    return Rgba8 {
+        r: truncate[u8](r),
+        g: truncate[u8](g),
+        b: truncate[u8](b),
+        a: truncate[u8](a)
+    }
+}
+
+// parse_hex parses an ASCII hex color in `#RRGGBB` (7 bytes, opaque alpha 255)
+// or `#RRGGBBAA` (9 bytes) form, accepting lowercase, uppercase, and mixed-case
+// ASCII hex digits (`0`-`9`, `a`-`f`, `A`-`F`).
+//
+// Returns `None` for any other length, missing or wrong `#` prefix, shorthand
+// forms (`#RGB`, `#RGBA`), surrounding whitespace, signs, non-hex digits, NUL
+// bytes, or non-ASCII bytes.
+func parse_hex(s: view[]u8) -> Option[Rgba8] {
+    n := len(s)
+    if n != 7usize && n != 9usize { return None }
+    if s[0usize] != 35u8 { return None }
+    var bytes: [4]u8 = [0u8, 0u8, 0u8, 255u8]
+    want := (n - 1usize) / 2usize
+    match hex.decode(s[1usize:n], bytes[0usize:want]) {
+        Some(wrote) => {
+            if wrote != want { return None }
+            return Some(from_bytes(bytes))
+        }
+        None => return None
+    }
+}
+
+// format_hex_rgb formats c's red, green, and blue channels as 7 lowercase
+// ASCII bytes `#rrggbb`, omitting `c.a`. Round-trips with `parse_hex` when
+// `c.a == 255`.
+func format_hex_rgb(c: Rgba8) -> [7]u8 {
+    var buf: [7]u8 = zero()
+    buf[0usize] = 35u8
+    src := [c.r, c.g, c.b]
+    match hex.encode(src[0usize:3usize], buf[1usize:7usize]) {
+        Some(wrote) => {}
+        None => {}
+    }
+    return buf
+}
+
+// format_hex_rgba formats all four channels of c as 9 lowercase ASCII bytes
+// `#rrggbbaa`. Round-trips losslessly with `parse_hex` for every Rgba8 value.
+func format_hex_rgba(c: Rgba8) -> [9]u8 {
+    var buf: [9]u8 = zero()
+    buf[0usize] = 35u8
+    src := to_bytes(c)
+    match hex.encode(src[0usize:4usize], buf[1usize:9usize]) {
+        Some(wrote) => {}
+        None => {}
+    }
+    return buf
+}

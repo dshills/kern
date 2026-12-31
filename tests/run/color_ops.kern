@@ -1,0 +1,283 @@
+//! phase: 6
+//! expect: output color_ops
+// std/color: RGBA8 packing/unpacking in documented 0xRRGGBBAA and [r, g, b, a]
+// order, all channel extremes, straight-alpha source-over compositing
+// (transparent zero output, transparent/opaque identities, half blends, exact
+// half-tie and alpha rounding boundaries), hex #RRGGBB and #RRGGBBAA
+// parsing/formatting round trips, and invalid hex rejection.
+module t
+
+import "std/color"
+
+func show_rgba(c: color.Rgba8) {
+    print_str("rgba(")
+    print_u64(u64(c.r))
+    print_str(",")
+    print_u64(u64(c.g))
+    print_str(",")
+    print_u64(u64(c.b))
+    print_str(",")
+    print_u64(u64(c.a))
+    print_str(")")
+}
+
+func show_pack(label: view[]u8, c: color.Rgba8) {
+    packed := color.pack_rgba(c)
+    unpacked := color.unpack_rgba(packed)
+    bytes := color.to_bytes(c)
+    from_b := color.from_bytes(bytes)
+    rgb_hex := color.format_hex_rgb(c)
+    rgba_hex := color.format_hex_rgba(c)
+    print_str(label)
+    print_str(" ")
+    show_rgba(c)
+    print_str(" u32=")
+    print_u64(u64(packed))
+    print_str(" rgb=")
+    print_str(rgb_hex)
+    print_str(" rgba=")
+    print_str(rgba_hex)
+    print_str(" rt=")
+    rt_ok := (unpacked == c) && (from_b == c)
+    match color.parse_hex(rgba_hex) {
+        Some(parsed) => { if parsed != c { rt_ok = false } }
+        None => rt_ok = false
+    }
+    print_bool(rt_ok)
+    println()
+}
+
+func show_over(label: view[]u8, src: color.Rgba8, dst: color.Rgba8) {
+    res := color.over(src, dst)
+    print_str(label)
+    print_str(" ")
+    show_rgba(res)
+    println()
+}
+
+func show_parse(label: view[]u8, s: view[]u8) {
+    print_str(label)
+    print_str(" ")
+    match color.parse_hex(s) {
+        Some(c) => {
+            show_rgba(c)
+            print_str(" ")
+            h := color.format_hex_rgba(c)
+            print_str(h)
+        }
+        None => print_str("none")
+    }
+    println()
+}
+
+func is_hex_byte(c: u8) -> bool {
+    return (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+func main() {
+    print_str("-- extremes & channel order\n")
+    show_pack("zero", color.rgba(0u8, 0u8, 0u8, 0u8))
+    show_pack("max", color.rgba(255u8, 255u8, 255u8, 255u8))
+    show_pack("only_r", color.rgba(255u8, 0u8, 0u8, 0u8))
+    show_pack("only_g", color.rgba(0u8, 255u8, 0u8, 0u8))
+    show_pack("only_b", color.rgba(0u8, 0u8, 255u8, 0u8))
+    show_pack("only_a", color.rgba(0u8, 0u8, 0u8, 255u8))
+    show_pack("drop_r", color.rgba(0u8, 255u8, 255u8, 255u8))
+    show_pack("drop_g", color.rgba(255u8, 0u8, 255u8, 255u8))
+    show_pack("drop_b", color.rgba(255u8, 255u8, 0u8, 255u8))
+    show_pack("drop_a", color.rgba(255u8, 255u8, 255u8, 0u8))
+    show_pack("distinct", color.rgba(18u8, 52u8, 86u8, 120u8))
+    show_pack("rgb_ctor", color.rgb(171u8, 205u8, 239u8))
+
+    // Verify all 16 {0, 255}^4 extremes and all 256 values in every channel.
+    var ext_bad: u64 = 0u64
+    var mask: u32 = 0u32
+    while mask < 16u32 {
+        var r: u8 = 0u8
+        var g: u8 = 0u8
+        var b: u8 = 0u8
+        var a: u8 = 0u8
+        if (mask & 8u32) != 0u32 { r = 255u8 }
+        if (mask & 4u32) != 0u32 { g = 255u8 }
+        if (mask & 2u32) != 0u32 { b = 255u8 }
+        if (mask & 1u32) != 0u32 { a = 255u8 }
+        c := color.rgba(r, g, b, a)
+        packed := color.pack_rgba(c)
+        if color.unpack_rgba(packed) != c { ext_bad = ext_bad + 1u64 }
+        bytes := color.to_bytes(c)
+        if bytes[0usize] != r || bytes[1usize] != g || bytes[2usize] != b || bytes[3usize] != a {
+            ext_bad = ext_bad + 1u64
+        }
+        if color.from_bytes(bytes) != c { ext_bad = ext_bad + 1u64 }
+        hex8 := color.format_hex_rgba(c)
+        match color.parse_hex(hex8) {
+            Some(p) => { if p != c { ext_bad = ext_bad + 1u64 } }
+            None => ext_bad = ext_bad + 1u64
+        }
+        hex6 := color.format_hex_rgb(c)
+        match color.parse_hex(hex6) {
+            Some(p) => { if p != color.rgb(r, g, b) { ext_bad = ext_bad + 1u64 } }
+            None => ext_bad = ext_bad + 1u64
+        }
+        mask = mask + 1u32
+    }
+    print_str("extremes_16 bad="); print_u64(ext_bad); println()
+
+    var sweep_bad: u64 = 0u64
+    var v: u32 = 0u32
+    while v < 256u32 {
+        r := truncate[u8](v)
+        g := truncate[u8]((v + 64u32) & 255u32)
+        b := truncate[u8]((v + 128u32) & 255u32)
+        a := truncate[u8]((v + 192u32) & 255u32)
+        c := color.rgba(r, g, b, a)
+        if color.unpack_rgba(color.pack_rgba(c)) != c { sweep_bad = sweep_bad + 1u64 }
+        if color.from_bytes(color.to_bytes(c)) != c { sweep_bad = sweep_bad + 1u64 }
+        h8 := color.format_hex_rgba(c)
+        match color.parse_hex(h8) {
+            Some(p) => { if p != c { sweep_bad = sweep_bad + 1u64 } }
+            None => sweep_bad = sweep_bad + 1u64
+        }
+        op := color.rgb(r, g, b)
+        h6 := color.format_hex_rgb(op)
+        match color.parse_hex(h6) {
+            Some(p) => { if p != op { sweep_bad = sweep_bad + 1u64 } }
+            None => sweep_bad = sweep_bad + 1u64
+        }
+        v = v + 1u32
+    }
+    print_str("sweep_256 bad="); print_u64(sweep_bad); println()
+
+    print_str("-- over: transparent & opaque\n")
+    show_over("trans_over_trans_zero", color.rgba(0u8, 0u8, 0u8, 0u8), color.rgba(0u8, 0u8, 0u8, 0u8))
+    show_over("trans_over_trans_rgb", color.rgba(255u8, 128u8, 64u8, 0u8), color.rgba(10u8, 20u8, 30u8, 0u8))
+    show_over("trans_over_trans_maxrgb", color.rgba(255u8, 255u8, 255u8, 0u8), color.rgba(255u8, 255u8, 255u8, 0u8))
+    show_over("trans_over_opaque", color.rgba(255u8, 255u8, 255u8, 0u8), color.rgba(12u8, 34u8, 56u8, 255u8))
+    show_over("trans_over_semi", color.rgba(255u8, 0u8, 128u8, 0u8), color.rgba(100u8, 150u8, 200u8, 77u8))
+    show_over("trans_over_min_a", color.rgba(255u8, 255u8, 255u8, 0u8), color.rgba(1u8, 2u8, 3u8, 1u8))
+    show_over("opaque_over_trans", color.rgba(12u8, 34u8, 56u8, 255u8), color.rgba(255u8, 255u8, 255u8, 0u8))
+    show_over("semi_over_trans", color.rgba(100u8, 150u8, 200u8, 77u8), color.rgba(255u8, 0u8, 128u8, 0u8))
+    show_over("min_a_over_trans", color.rgba(1u8, 2u8, 3u8, 1u8), color.rgba(255u8, 255u8, 255u8, 0u8))
+    show_over("opaque_over_opaque", color.rgba(0u8, 0u8, 0u8, 255u8), color.rgba(255u8, 255u8, 255u8, 255u8))
+    show_over("opaque_over_semi", color.rgba(12u8, 34u8, 56u8, 255u8), color.rgba(200u8, 150u8, 100u8, 128u8))
+
+    print_str("-- over: half & rounding\n")
+    show_over("half128_over_opaque", color.rgba(255u8, 0u8, 0u8, 128u8), color.rgba(0u8, 0u8, 255u8, 255u8))
+    show_over("half127_over_opaque", color.rgba(255u8, 0u8, 0u8, 127u8), color.rgba(0u8, 0u8, 255u8, 255u8))
+    show_over("half128_white_black", color.rgba(255u8, 255u8, 255u8, 128u8), color.rgba(0u8, 0u8, 0u8, 255u8))
+    show_over("half128_over_half128", color.rgba(255u8, 0u8, 0u8, 128u8), color.rgba(0u8, 255u8, 0u8, 128u8))
+    show_over("half127_over_half127", color.rgba(255u8, 0u8, 0u8, 127u8), color.rgba(0u8, 255u8, 0u8, 127u8))
+    show_over("exact_half_tie_up", color.rgba(1u8, 3u8, 255u8, 102u8), color.rgba(0u8, 2u8, 254u8, 170u8))
+    show_over("alpha_rem128_up", color.rgba(10u8, 20u8, 30u8, 1u8), color.rgba(10u8, 20u8, 30u8, 127u8))
+    show_over("alpha_rem127_down", color.rgba(10u8, 20u8, 30u8, 1u8), color.rgba(10u8, 20u8, 30u8, 128u8))
+    show_over("min_a_over_min_a", color.rgba(255u8, 0u8, 0u8, 1u8), color.rgba(0u8, 255u8, 0u8, 1u8))
+
+    // Same-color invariance across selected alphas.
+    alphas := [0u8, 1u8, 64u8, 127u8, 128u8, 191u8, 254u8, 255u8]
+    var same_bad: u64 = 0u64
+    var i: usize = 0usize
+    while i < 8usize {
+        var j: usize = 0usize
+        while j < 8usize {
+            sa := alphas[i]
+            da := alphas[j]
+            res := color.over(color.rgba(37u8, 128u8, 241u8, sa), color.rgba(37u8, 128u8, 241u8, da))
+            if sa == 0u8 && da == 0u8 {
+                if res != color.rgba(0u8, 0u8, 0u8, 0u8) { same_bad = same_bad + 1u64 }
+            } else {
+                if res.r != 37u8 || res.g != 128u8 || res.b != 241u8 || res.a == 0u8 {
+                    same_bad = same_bad + 1u64
+                }
+            }
+            j = j + 1usize
+        }
+        i = i + 1usize
+    }
+    print_str("same_color_inv bad="); print_u64(same_bad); println()
+
+    print_str("-- hex valid & case\n")
+    show_parse("rgb_lo", "#000000")
+    show_parse("rgb_hi", "#ffffff")
+    show_parse("rgb_upper", "#ABCDEF")
+    show_parse("rgb_mixed", "#a1B2c3")
+    show_parse("rgba_zero", "#00000000")
+    show_parse("rgba_max", "#ffffffff")
+    show_parse("rgba_upper", "#DEADBEEF")
+    show_parse("rgba_mixed", "#01aB23cD")
+
+    // format_hex_rgb drops alpha while format_hex_rgba preserves it.
+    sample := color.rgba(222u8, 173u8, 190u8, 16u8)
+    s_rgb := color.format_hex_rgb(sample)
+    s_rgba := color.format_hex_rgba(sample)
+    print_str("drop_alpha_fmt ")
+    print_str(s_rgb)
+    print_str(" ")
+    print_str(s_rgba)
+    println()
+    show_parse("drop_alpha_reparse", s_rgb)
+    show_parse("keep_alpha_reparse", s_rgba)
+
+    print_str("-- hex invalid\n")
+    show_parse("empty", "")
+    show_parse("hash_only", "#")
+    show_parse("short_3", "#fff")
+    show_parse("short_4", "#ffff")
+    show_parse("len_5", "#12345")
+    show_parse("len_7", "#1234567")
+    show_parse("len_9", "#123456789")
+    show_parse("no_hash_6", "112233")
+    show_parse("no_hash_8", "11223344")
+    show_parse("0x_prefix", "0x112233")
+    show_parse("wrong_prefix", "$112233")
+    show_parse("double_hash", "##112233")
+    show_parse("lead_space", " #112233")
+    show_parse("trail_space", "#112233 ")
+    show_parse("trail_nl", "#11223344\n")
+    show_parse("bad_g_lo", "#11223g")
+    show_parse("bad_G_up", "#11223G")
+    show_parse("bad_slash", "#11223/")
+    show_parse("bad_colon", "#11223:")
+    show_parse("bad_at", "#11223@")
+    show_parse("bad_lbrack", "#11223[")
+    show_parse("bad_backtick", "#11223`")
+    show_parse("bad_lbrace", "#11223{")
+    show_parse("bad_sign", "#+12233")
+    show_parse("bad_space_in", "#11 233")
+    show_parse("bad_nul_6", "#1122\x003")
+    show_parse("bad_nul_8", "#1122334\x00")
+    show_parse("bad_alpha_char", "#112233zz")
+
+    // Exhaustive single-byte check across all 256 byte values in prefix and digit slots.
+    var s7: [7]u8 = [35u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8]
+    var s9: [9]u8 = [35u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8]
+    var prefix_bad: u64 = 0u64
+    var digit7_bad: u64 = 0u64
+    var digit9_bad: u64 = 0u64
+    v = 0u32
+    while v < 256u32 {
+        ch := truncate[u8](v)
+        s7[0usize] = ch
+        s7[1usize] = 48u8
+        match color.parse_hex(s7) {
+            Some(c) => { if ch != 35u8 { prefix_bad = prefix_bad + 1u64 } }
+            None => { if ch == 35u8 { prefix_bad = prefix_bad + 1u64 } }
+        }
+        s7[0usize] = 35u8
+        s7[1usize] = ch
+        valid := is_hex_byte(ch)
+        match color.parse_hex(s7) {
+            Some(c) => { if !valid { digit7_bad = digit7_bad + 1u64 } }
+            None => { if valid { digit7_bad = digit7_bad + 1u64 } }
+        }
+        s9[8usize] = ch
+        match color.parse_hex(s9) {
+            Some(c) => { if !valid { digit9_bad = digit9_bad + 1u64 } }
+            None => { if valid { digit9_bad = digit9_bad + 1u64 } }
+        }
+        v = v + 1u32
+    }
+    print_str("exhaustive prefix_bad="); print_u64(prefix_bad)
+    print_str(" digit7_bad="); print_u64(digit7_bad)
+    print_str(" digit9_bad="); print_u64(digit9_bad)
+    println()
+}

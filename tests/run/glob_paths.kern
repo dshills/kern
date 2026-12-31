@@ -1,0 +1,366 @@
+//! phase: 6
+//! expect: output glob_paths
+// std/glob: every wildcard, "**" over zero or more components, empty
+// components, malformed patterns, failed matches that take exponential time
+// when each star is tried recursively, and every short pattern against
+// every short path compared with a direct recursive definition.
+module t
+import "std/glob"
+import "std/str"
+
+func say(s: view[]u8) {
+    print_str(s)
+    println()
+}
+
+func fault(name: view[]u8, at: usize) {
+    print_str(name)
+    print_str(" ")
+    print_u64(u64(at))
+}
+
+func error(e: glob.Error) {
+    match e {
+        TrailingEscape(at) => fault("trailing escape", at)
+        UnclosedClass(at) => fault("unclosed class", at)
+        ReversedRange(at) => fault("reversed range", at)
+        NamedClass(at) => fault("named class", at)
+    }
+}
+
+// verdict prints yes, no or the error.
+func verdict(pattern: view[]u8, path: view[]u8) {
+    match glob.matches(pattern, path) {
+        Ok(hit) => { if hit { print_str("yes") } else { print_str("no") } }
+        Err(e) => error(e)
+    }
+}
+
+func show(pattern: view[]u8, path: view[]u8) {
+    print_str("<")
+    print_str(pattern)
+    print_str("> <")
+    print_str(path)
+    print_str("> ")
+    verdict(pattern, path)
+    println()
+}
+
+// bad checks a pattern, and matches it with a path that fails at once: the
+// error has to be the same.
+func bad(pattern: view[]u8) {
+    print_str("<")
+    print_str(pattern)
+    print_str("> ")
+    match glob.check(pattern) {
+        Ok(u) => print_str("ok")
+        Err(e) => error(e)
+    }
+    print_str(", ")
+    verdict(pattern, "zzz/zzz")
+    println()
+}
+
+// members counts the bytes that a one-byte pattern matches.
+func members(name: view[]u8, pattern: view[]u8) {
+    n := 0u64
+    for k in 0usize..256usize {
+        var b: [1]u8 = zero()
+        b[0usize] = truncate[u8](k)
+        match glob.matches(pattern, b[0usize:1usize]) {
+            Ok(hit) => { if hit { n = n + 1u64 } }
+            Err(e) => error(e)
+        }
+    }
+    print_str(name)
+    print_str(" ")
+    print_u64(n)
+    println()
+}
+
+func repeat(part: view[]u8, times: usize, last: view[]u8) -> str.String {
+    s := str.String.new()
+    for k in 0usize..times { s.push_str(part) }
+    s.push_str(last)
+    return s
+}
+
+func long(name: view[]u8, pattern: view[]u8, path: view[]u8) {
+    print_str(name)
+    print_str(" ")
+    verdict(pattern, path)
+    println()
+}
+
+// ---- the reference: the definition written out, for "a", "*" and "/" ----
+
+func cut(s: view[]u8) -> usize {
+    match str.find_byte(s, 47u8) {
+        Some(k) => return k
+        None => return len(s)
+    }
+}
+
+func ref_component(p: view[]u8, s: view[]u8) -> bool {
+    if len(p) == 0usize { return len(s) == 0usize }
+    if p[0usize] == 42u8 {
+        for k in 0usize..len(s) + 1usize {
+            if ref_component(p[1usize:len(p)], s[k:len(s)]) { return true }
+        }
+        return false
+    }
+    return len(s) > 0usize && s[0usize] == p[0usize] && ref_component(p[1usize:len(p)], s[1usize:len(s)])
+}
+
+// ref_path matches lists of components, each ended by a "/".
+func ref_path(p: view[]u8, s: view[]u8) -> bool {
+    if len(p) == 0usize { return len(s) == 0usize }
+    pe := cut(p)
+    if str.equal(p[0usize:pe], "**") {
+        if ref_path(p[pe + 1usize:len(p)], s) { return true }
+        return len(s) > 0usize && ref_path(p, s[cut(s) + 1usize:len(s)])
+    }
+    if len(s) == 0usize { return false }
+    se := cut(s)
+    return ref_component(p[0usize:pe], s[0usize:se]) && ref_path(p[pe + 1usize:len(p)], s[se + 1usize:len(s)])
+}
+
+// spell writes the text numbered n of size letters and returns its end,
+// with a "/" after it unless it is empty.
+func spell(n: usize, size: usize, letters: view[]u8, text: edit[]u8) -> usize {
+    left := n
+    for k in 0usize..size {
+        text[k] = letters[left % len(letters)]
+        left = left / len(letters)
+    }
+    if size == 0usize { return 0usize }
+    text[size] = 47u8
+    return size + 1usize
+}
+
+func power(base: usize, n: usize) -> usize {
+    r := 1usize
+    for k in 0usize..n { r = r * base }
+    return r
+}
+
+func exhaustive() {
+    tried := 0u64
+    hits := 0u64
+    wrong := 0u64
+    for pn in 0usize..6usize {
+        for pi in 0usize..power(3usize, pn) {
+            var pb: [8]u8 = zero()
+            pe := spell(pi, pn, "a*/", pb[0usize:8usize])
+            for sn in 0usize..5usize {
+                for si in 0usize..power(2usize, sn) {
+                    var sb: [8]u8 = zero()
+                    se := spell(si, sn, "a/", sb[0usize:8usize])
+                    want := ref_path(pb[0usize:pe], sb[0usize:se])
+                    tried = tried + 1u64
+                    if want { hits = hits + 1u64 }
+                    match glob.matches(pb[0usize:pn], sb[0usize:sn]) {
+                        Ok(got) => {
+                            if got != want {
+                                wrong = wrong + 1u64
+                                show(pb[0usize:pn], sb[0usize:sn])
+                            }
+                        }
+                        Err(e) => wrong = wrong + 1u64
+                    }
+                }
+            }
+        }
+    }
+    print_str("tried ")
+    print_u64(tried)
+    print_str(" matched ")
+    print_u64(hits)
+    print_str(" wrong ")
+    print_u64(wrong)
+    println()
+}
+
+func main() {
+    say("literals")
+    show("", "")
+    show("", "a")
+    show("a", "")
+    show("abc", "abc")
+    show("abc", "ab")
+    show("abc", "abcd")
+    show("a/b", "a/b")
+    show("a]b-{c,d}", "a]b-{c,d}")
+    say("one byte")
+    show("a?c", "abc")
+    show("a?c", "ac")
+    show("a?c", "a/c")
+    show("?", "")
+    show("?", "\xc3\xa9")
+    show("??", "\xc3\xa9")
+    say("star")
+    show("*", "")
+    show("*", "abc")
+    show("*", ".git")
+    show("*", "a/b")
+    show("a*", "a")
+    show("*.kern", "glob.kern")
+    show("*.kern", "std/glob.kern")
+    show("a*b*c", "a-b-b-c")
+    show("a*b*c", "a-b-c-d")
+    show("a*c", "a/c")
+    show("*/*", "a/b")
+    show("*/*", "a/b/c")
+    say("repeated stars")
+    show("***", "abc")
+    show("***", "a/b")
+    show("a**", "abc")
+    show("a**", "a/b")
+    show("**b/c", "ab/c")
+    show("**b/c", "a/b/c")
+    show("****a****", "bab")
+    show("*?*?*", "a")
+    show("*?*?*", "ab")
+    say("brackets")
+    show("[abc]", "b")
+    show("[abc]", "d")
+    show("[abc]", "")
+    show("[abc]", "ab")
+    show("[a-cx-z]", "y")
+    show("[a-cx-z]", "m")
+    show("[a-a]", "a")
+    show("[!a-c]", "b")
+    show("[!a-c]", "d")
+    show("[^a-c]", "d")
+    show("[a!]", "!")
+    show("[a^]", "^")
+    show("[]]", "]")
+    show("[!]]", "]")
+    show("[!]]", "a")
+    show("[]-a]", "^")
+    show("[-a]", "-")
+    show("[a-]", "-")
+    show("[a-]", "b")
+    show("[a-c-e]", "-")
+    show("[a-c-e]", "d")
+    show("[*?]", "*")
+    show("[*?]", "a")
+    show("[[]", "[")
+    show("a[!b]c", "a/c")
+    show("a[+-9]c", "a/c")
+    show("*[0-9].log", "run12.log")
+    members("any", "?")
+    members("a-z", "[a-z]")
+    members("not a-z", "[!a-z]")
+    members("high", "[\x80-\xff]")
+    members("all but slash", "[\x00-\xff]")
+    say("escapes")
+    show("\\*", "*")
+    show("\\*", "a")
+    show("\\?\\[\\\\", "?[\\")
+    show("\\a", "a")
+    show("[\\]]", "]")
+    show("[a\\-c]", "b")
+    show("[a\\-c]", "-")
+    show("[\\!a]", "!")
+    show("[\\[:]", ":")
+    show("\\**", "*abc")
+    show("\\**", "a/b")
+    show("*\\*", "a/b")
+    say("components")
+    show("**", "")
+    show("**", "a")
+    show("**", "a/b/c")
+    show("**", "/")
+    show("**/a", "a")
+    show("**/a", "x/a")
+    show("**/a", "x/y/a")
+    show("**/a", "/a")
+    show("**/a", "xa")
+    show("**/a", "a/x")
+    show("**/a", "")
+    show("a/**", "a")
+    show("a/**", "a/")
+    show("a/**", "a/x/y")
+    show("a/**", "ab")
+    show("a/**/b", "a/b")
+    show("a/**/b", "a/x/y/b")
+    show("a/**/b", "a/x/y/c")
+    show("a/**/b", "ab")
+    show("**/a/**", "a")
+    show("**/a/**", "x/a/y")
+    show("**/a/**", "x/y")
+    show("**/**", "")
+    show("**/**/a", "a")
+    show("**/*", "")
+    show("**/*", "a/b")
+    show("**/a/*/c", "a/a/b/c")
+    show("**/a/b/**/c", "a/x/a/b/y/a/c")
+    show("src/**/*.kern", "src/glob.kern")
+    show("src/**/*.kern", "src/a/b/glob.kern")
+    show("src/**/*.kern", "src/a/b/glob.go")
+    say("slashes")
+    show("/a", "/a")
+    show("/a", "a")
+    show("*/a", "/a")
+    show("a", "a/")
+    show("a/", "a/")
+    show("a/*", "a/")
+    show("a/?", "a/")
+    show("a/b", "a//b")
+    show("a/*/b", "a//b")
+    show("a/**/b", "a//b")
+    show("/**", "/")
+    show("/**", "/a/b")
+    show("/**", "a")
+    show("/**", "")
+    show("**/", "a/b/")
+    show("**/", "a/b")
+    show("a/../b", "a/../b")
+
+    say("malformed")
+    bad("\\")
+    bad("ab\\")
+    bad("a\\/b")
+    bad("[")
+    bad("a[")
+    bad("[]")
+    bad("[!")
+    bad("[!]")
+    bad("[^]")
+    bad("[a")
+    bad("[a-")
+    bad("[a-z")
+    bad("[a/b]")
+    bad("[/]")
+    bad("[a-/]")
+    bad("x/[ab/c]")
+    bad("[a\\")
+    bad("[a\\/]")
+    bad("[a\\]")
+    bad("[z-a]")
+    bad("[abz-a]")
+    bad("[a-\\Z]")
+    bad("[[:alpha:]]")
+    bad("[a[.x.]]")
+    bad("[a-[=x=]]")
+    bad("ok/**/[b-a]/[")
+    bad("[[]")
+    bad("]")
+
+    say("long failed matches")
+    with a := repeat("a", 400usize, "") {
+        long("stars", repeat("a*", 40usize, "b").as_view(), a.as_view())
+        long("stars and classes", repeat("*[a-c]", 40usize, "b").as_view(), a.as_view())
+        long("stars that fit", repeat("a*", 40usize, "a").as_view(), a.as_view())
+        long("one long tail", repeat("", 0usize, "*aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab").as_view(), a.as_view())
+    }
+    with deep := repeat("a/", 200usize, "a") {
+        long("globstars", repeat("**/a/", 40usize, "b").as_view(), deep.as_view())
+        long("globstars and stars", repeat("**/*a*/", 40usize, "b").as_view(), deep.as_view())
+        long("globstars that fit", repeat("**/a/", 40usize, "a").as_view(), deep.as_view())
+        long("only globstars", repeat("**/", 200usize, "b").as_view(), deep.as_view())
+    }
+    say("exhaustive")
+    exhaustive()
+}

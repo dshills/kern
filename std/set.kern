@@ -1,0 +1,82 @@
+// std/set: a hash set. Imported with `import "std/set"`.
+//
+// HashSet[K] is the keys of a std/map Map whose values hold no bytes. The
+// hash, equality, probe, growth rule and slot order are the map's; this
+// module adds none of its own and holds no unsafe code.
+//
+// A set exists for every K, and is usable for a map.Hashable one, owned
+// keys such as str.String included. The set owns the keys it holds: an
+// insert gives it the key, the lookups and remove borrow theirs, and the
+// set destroys every key it still holds when it is destroyed.
+module set
+import "std/map"
+
+// HashSet's one entry per element maps the element to ().
+struct HashSet[K] nocopy { m: map.Map[K, ()] }
+
+impl HashSet[K] {
+    // new is an empty set. It allocates its first table, as Map.new does,
+    // and traps oom when it cannot.
+    func new() -> HashSet[K] { return HashSet[K] { m: map.Map[K, ()].new() } }
+
+    // try_new is new returning Err(OutOfMemory) where new traps.
+    func try_new() -> Result[HashSet[K], AllocErr] {
+        m := map.Map[K, ()].try_new()?
+        return Ok(HashSet[K] { m: m })
+    }
+
+    // len is the number of elements.
+    func len(view self) -> usize { return self.m.len() }
+
+    // contains reports whether the set holds an element equal to key. It
+    // borrows key: the caller keeps it, and a literal or a computed key is
+    // bound to a name first. It allocates nothing.
+    func contains(view self, key: view[K]) -> bool where K: map.Hashable {
+        match self.m.find(key) {
+            Some(slot) => return true
+            None => return false
+        }
+    }
+
+    // insert gives key to the set and reports whether it is new. When an
+    // equal element is there already, that element stays, key is destroyed
+    // and the result is false. The table is grown before the lookup when
+    // its slots are running out, so an insert of a duplicate may allocate
+    // too; a table that cannot be allocated traps oom.
+    func insert(edit self, key: own K) -> bool where K: map.Hashable {
+        match self.m.insert(key, ()) {
+            Some(old) => return false
+            None => return true
+        }
+    }
+
+    // try_insert is insert returning Err(OutOfMemory) where insert traps.
+    // On Err key is destroyed and the set is unchanged, which may happen
+    // for a duplicate too: Err does not say that key was absent.
+    func try_insert(edit self, key: own K) -> Result[bool, AllocErr] where K: map.Hashable {
+        match self.m.try_insert(key, ())? {
+            Some(old) => return Ok(false)
+            None => return Ok(true)
+        }
+    }
+
+    // remove destroys the element equal to key and reports whether there
+    // was one. It borrows key: the caller keeps it. It allocates nothing,
+    // and the table keeps its size.
+    func remove(edit self, key: view[K]) -> bool where K: map.Hashable {
+        match self.m.remove_ref(key) {
+            Some(old) => return true
+            None => return false
+        }
+    }
+
+    // The cursor protocol (spec/types.md §7): `for k in s` views every
+    // element in the map's slot order, which is not the order of the
+    // inserts and may change when the set grows. There is no cursor_get_mut:
+    // an element edited in place could stop matching its slot. cursor_get
+    // traps as Map.key_at does at a position that is not live.
+    func cursor_first(view self) -> usize { return self.m.cursor_first() }
+    func cursor_next(view self, at: usize) -> usize { return self.m.cursor_next(at) }
+    func cursor_end(view self) -> usize { return self.m.cursor_end() }
+    func cursor_get(view self, at: usize) -> view[K] { return self.m.key_at(at) }
+}

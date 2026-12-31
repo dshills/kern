@@ -1,0 +1,248 @@
+// std/glob: shell-style wildcards matched against whole slash-separated
+// paths. Imported with `import "std/glob"`; every declaration is exported
+// (spec/types.md §1).
+//
+//     match glob.matches("src/**/*.kern", name) {
+//         Ok(hit) => { if hit { print_str(name) } }
+//         Err(e) => print_str("bad pattern")
+//     }
+//
+// A pattern matches all of a path or none of it. Both are bytes, which need
+// not be UTF-8, and only the text counts: nothing here reads the filesystem.
+//
+// Pattern and path are each divided at every "/" into components, and these
+// are matched one to one:
+//
+//   ?         one byte, whatever it is; a two-byte character takes "??"
+//   *         any number of bytes, none included, in one component
+//   [a-z_]    one byte that is listed or in a range, ends included
+//   [!a-z_]   one byte that is not; [^a-z_] is the same
+//   \x        the byte x itself, in or out of brackets
+//   **        as a whole component, any number of components, none included
+//
+// Every other byte stands for itself, "]" and "-" outside brackets too.
+//
+//   - No wildcard matches a "/" but "**", which takes whole components with
+//     the slashes between them: "**/a" matches "a" and "x/y/a" but not "xa",
+//     "a/**" matches "a" and "a/x", and "a/**/b" matches "a/b".
+//   - Stars that are not exactly a component "**" are ordinary ones: "a**"
+//     and "***" stay in one component.
+//   - In brackets a "]" that comes first is a member, as is a "-" that is
+//     first, last or right after a range. Ranges compare byte values.
+//   - A leading dot is not special: "*" matches ".git".
+//   - Slashes are not tidied. "a//b" has an empty component in the middle,
+//     which "*" and "**" match and "?" does not; "/a" begins with one and
+//     "a/" ends with one, so "a" does not match "a/". "." and ".." are
+//     components like others. path.normalize tidies a path first.
+//   - The empty path has no components. Only the empty pattern and "**",
+//     alone or repeated ("**/**"), match it.
+//
+// Not supported: "{a,b}", whose bytes stand for themselves, a leading "!"
+// that negates a pattern, ignoring case, and named classes ("[[:alpha:]]"),
+// which are reported as an error.
+//
+// Limits: neither function allocates, recurses or limits the length of its
+// arguments. The state is a fixed number of indices, whatever the pattern.
+// The time of matches is at most in proportion to (len(pattern) + 1) *
+// (len(path) + 1), and that of check to len(pattern) + 1.
+module glob
+
+import "std/str"
+
+// Error is what is wrong with a pattern, with an index into it.
+union Error {
+    TrailingEscape(usize) // "\" here ends the pattern or stands before "/"
+    UnclosedClass(usize)  // "[" here has no "]" before the next "/" or the end
+    ReversedRange(usize)  // the range that begins here has its ends reversed
+    NamedClass(usize)     // "[:", "[." or "[=" here, in brackets; write "\["
+}
+
+// check reports the first error in pattern. A "/" always divides components,
+// so it can be neither escaped nor put in brackets.
+func check(pattern: view[]u8) -> Result[(), Error] {
+    i := 0usize
+    while i < len(pattern) {
+        c := pattern[i]
+        if c == 91u8 {
+            i = class(pattern, i, 0u8)?.next
+        } else if c == 92u8 {
+            i = escaped(pattern, i)?.next
+        } else {
+            i = i + 1usize
+        }
+    }
+    return Ok(())
+}
+
+// matches reports whether pattern matches the whole of path. The pattern is
+// checked first, all of it, so an error does not depend on path.
+func matches(pattern: view[]u8, path: view[]u8) -> Result[bool, Error] {
+    check(pattern)?
+    // p and s are where the next components begin. Past the length there
+    // are none left; an index equal to it begins an empty last component.
+    p := first(pattern)
+    s := first(path)
+    // After a "**", where to resume when what follows it fails: the pattern
+    // after it, and the path with one more component given to it. Only the
+    // latest "**" matters. What precedes it matched as early as it could, so
+    // giving an earlier one more would leave this one less to choose from.
+    starred := false
+    after := 0usize
+    taken := 0usize
+    while true {
+        if p <= len(pattern) {
+            pe := component_end(pattern, p)
+            if str.equal(pattern[p:pe], "**") {
+                p = pe + 1usize
+                starred = true
+                after = p
+                taken = s
+                continue
+            }
+            if s > len(path) { return Ok(false) }
+            se := component_end(path, s)
+            if component_matches(pattern[p:pe], path[s:se]) {
+                p = pe + 1usize
+                s = se + 1usize
+                continue
+            }
+        } else if s > len(path) || (starred && after > len(pattern)) {
+            // both ended, or a last "**" takes what is left
+            return Ok(true)
+        }
+        if !starred { return Ok(false) }
+        taken = component_end(path, taken) + 1usize
+        p = after
+        s = taken
+    }
+    return Ok(false)
+}
+
+// first is where the first component of text begins: past the end for the
+// empty text, which has none.
+func first(text: view[]u8) -> usize {
+    if len(text) == 0usize { return 1usize }
+    return 0usize
+}
+
+// component_end is the index of the first "/" of text at or after from, or
+// the length.
+func component_end(text: view[]u8, from: usize) -> usize {
+    i := from
+    while i < len(text) && text[i] != 47u8 { i = i + 1usize }
+    return i
+}
+
+// component_matches matches one component of a checked pattern with one of
+// a path, going back to the latest "*" as matches does to the latest "**".
+func component_matches(pattern: view[]u8, text: view[]u8) -> bool {
+    p := 0usize
+    s := 0usize
+    starred := false
+    after := 0usize
+    taken := 0usize
+    while true {
+        if p < len(pattern) && pattern[p] == 42u8 {
+            p = p + 1usize
+            if p == len(pattern) { return true }
+            starred = true
+            after = p
+            taken = s
+            continue
+        }
+        // With no text left the pattern has to be at its end: a "*" that
+        // took more would leave even less.
+        if s >= len(text) { return p >= len(pattern) }
+        if p < len(pattern) {
+            match one(pattern, p, text[s]) {
+                Some(next) => {
+                    p = next
+                    s = s + 1usize
+                    continue
+                }
+                None => {}
+            }
+        }
+        if !starred { return false }
+        taken = taken + 1usize
+        p = after
+        s = taken
+    }
+    return false
+}
+
+// one matches b with the element of a checked pattern at i, which is not a
+// "*", and returns the index after the element.
+func one(pattern: view[]u8, i: usize, b: u8) -> Option[usize] {
+    c := pattern[i]
+    if c == 91u8 {
+        match class(pattern, i, b) {
+            Ok(set) => { if set.hit { return Some(set.next) } }
+            Err(e) => {}
+        }
+        return None
+    }
+    if c == 92u8 {
+        match escaped(pattern, i) {
+            Ok(x) => { if x.byte == b { return Some(x.next) } }
+            Err(e) => {}
+        }
+        return None
+    }
+    if c == 63u8 || c == b { return Some(i + 1usize) }
+    return None
+}
+
+// Literal is a byte the pattern stands for and the index after it.
+struct Literal { byte: u8; next: usize }
+
+// Class is whether a bracket expression has a byte and the index after it.
+struct Class { hit: bool; next: usize }
+
+// escaped reads the escape whose "\" is at i.
+func escaped(pattern: view[]u8, i: usize) -> Result[Literal, Error] {
+    at := i + 1usize
+    if at >= len(pattern) || pattern[at] == 47u8 { return Err(TrailingEscape(i)) }
+    return Ok(Literal { byte: pattern[at], next: at + 1usize })
+}
+
+// class reads the bracket expression whose "[" is at open, all of it, and
+// looks for b in it.
+func class(pattern: view[]u8, open: usize, b: u8) -> Result[Class, Error] {
+    i := open + 1usize
+    negated := false
+    if i < len(pattern) && (pattern[i] == 33u8 || pattern[i] == 94u8) {
+        negated = true
+        i = i + 1usize
+    }
+    start := i
+    hit := false
+    while i < len(pattern) && (pattern[i] != 93u8 || i == start) {
+        at := i
+        lo := member(pattern, open, i)?
+        i = lo.next
+        hi := lo.byte
+        // a "-" before the closing "]" is a member, not a range
+        if i + 1usize < len(pattern) && pattern[i] == 45u8 && pattern[i + 1usize] != 93u8 {
+            end := member(pattern, open, i + 1usize)?
+            if end.byte < lo.byte { return Err(ReversedRange(at)) }
+            hi = end.byte
+            i = end.next
+        }
+        if lo.byte <= b && b <= hi { hit = true }
+    }
+    if i >= len(pattern) { return Err(UnclosedClass(open)) }
+    return Ok(Class { hit: hit != negated, next: i + 1usize })
+}
+
+// member reads the byte at i, or its escape, in the brackets opened at open.
+func member(pattern: view[]u8, open: usize, i: usize) -> Result[Literal, Error] {
+    c := pattern[i]
+    if c == 47u8 { return Err(UnclosedClass(open)) }
+    if c == 92u8 { return escaped(pattern, i) }
+    if c == 91u8 && i + 1usize < len(pattern) {
+        d := pattern[i + 1usize]
+        if d == 58u8 || d == 46u8 || d == 61u8 { return Err(NamedClass(i)) }
+    }
+    return Ok(Literal { byte: c, next: i + 1usize })
+}

@@ -1,0 +1,68 @@
+empty len 0
+missing contains false
+missing remove false
+insert 7 true
+insert 7 again false
+len 1
+contains 7 true
+remove 7 true
+remove 7 again false
+contains 7 false
+insert 7 after remove true
+len 1
+new inserts 500
+grew true
+hits 500
+len after removes 250
+iterated 250
+sum 187500
+insert pear true
+insert fig true
+insert pear again false
+contains pear true
+remove pear true
+contains pear false
+key kept: pear
+left: fig
+insert 1/1 true
+insert 2/1 true
+  drop 1/2
+insert 1/2 false
+contains 1 true
+  drop 1/1
+remove 1 true
+remove 1 again false
+len 1
+end
+  drop 1/3
+  drop 2/1
+absent key, refused
+  drop 50/1
+  out of memory
+  len 11
+duplicate key, refused
+  drop 5/1
+  out of memory
+  len 11
+elements kept 11
+absent key, granted
+  new true
+  len 12
+duplicate key, granted
+  drop 5/2
+  new false
+  len 12
+end
+  drop 8/0
+  drop 50/2
+  drop 3/0
+  drop 6/0
+  drop 1/0
+  drop 9/0
+  drop 4/0
+  drop 7/0
+  drop 2/0
+  drop 10/0
+  drop 5/0
+  drop 0/0
+try_new refused

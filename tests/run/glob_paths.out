@@ -1,0 +1,175 @@
+literals
+<> <> yes
+<> <a> no
+<a> <> no
+<abc> <abc> yes
+<abc> <ab> no
+<abc> <abcd> no
+<a/b> <a/b> yes
+<a]b-{c,d}> <a]b-{c,d}> yes
+one byte
+<a?c> <abc> yes
+<a?c> <ac> no
+<a?c> <a/c> no
+<?> <> no
+<?> <é> no
+<??> <é> yes
+star
+<*> <> no
+<*> <abc> yes
+<*> <.git> yes
+<*> <a/b> no
+<a*> <a> yes
+<*.kern> <glob.kern> yes
+<*.kern> <std/glob.kern> no
+<a*b*c> <a-b-b-c> yes
+<a*b*c> <a-b-c-d> no
+<a*c> <a/c> no
+<*/*> <a/b> yes
+<*/*> <a/b/c> no
+repeated stars
+<***> <abc> yes
+<***> <a/b> no
+<a**> <abc> yes
+<a**> <a/b> no
+<**b/c> <ab/c> yes
+<**b/c> <a/b/c> no
+<****a****> <bab> yes
+<*?*?*> <a> no
+<*?*?*> <ab> yes
+brackets
+<[abc]> <b> yes
+<[abc]> <d> no
+<[abc]> <> no
+<[abc]> <ab> no
+<[a-cx-z]> <y> yes
+<[a-cx-z]> <m> no
+<[a-a]> <a> yes
+<[!a-c]> <b> no
+<[!a-c]> <d> yes
+<[^a-c]> <d> yes
+<[a!]> <!> yes
+<[a^]> <^> yes
+<[]]> <]> yes
+<[!]]> <]> no
+<[!]]> <a> yes
+<[]-a]> <^> yes
+<[-a]> <-> yes
+<[a-]> <-> yes
+<[a-]> <b> no
+<[a-c-e]> <-> yes
+<[a-c-e]> <d> no
+<[*?]> <*> yes
+<[*?]> <a> no
+<[[]> <[> yes
+<a[!b]c> <a/c> no
+<a[+-9]c> <a/c> no
+<*[0-9].log> <run12.log> yes
+any 255
+a-z 26
+not a-z 229
+high 128
+all but slash 255
+escapes
+<\*> <*> yes
+<\*> <a> no
+<\?\[\\> <?[\> yes
+<\a> <a> yes
+<[\]]> <]> yes
+<[a\-c]> <b> no
+<[a\-c]> <-> yes
+<[\!a]> <!> yes
+<[\[:]> <:> yes
+<\**> <*abc> yes
+<\**> <a/b> no
+<*\*> <a/b> no
+components
+<**> <> yes
+<**> <a> yes
+<**> <a/b/c> yes
+<**> </> yes
+<**/a> <a> yes
+<**/a> <x/a> yes
+<**/a> <x/y/a> yes
+<**/a> </a> yes
+<**/a> <xa> no
+<**/a> <a/x> no
+<**/a> <> no
+<a/**> <a> yes
+<a/**> <a/> yes
+<a/**> <a/x/y> yes
+<a/**> <ab> no
+<a/**/b> <a/b> yes
+<a/**/b> <a/x/y/b> yes
+<a/**/b> <a/x/y/c> no
+<a/**/b> <ab> no
+<**/a/**> <a> yes
+<**/a/**> <x/a/y> yes
+<**/a/**> <x/y> no
+<**/**> <> yes
+<**/**/a> <a> yes
+<**/*> <> no
+<**/*> <a/b> yes
+<**/a/*/c> <a/a/b/c> yes
+<**/a/b/**/c> <a/x/a/b/y/a/c> yes
+<src/**/*.kern> <src/glob.kern> yes
+<src/**/*.kern> <src/a/b/glob.kern> yes
+<src/**/*.kern> <src/a/b/glob.go> no
+slashes
+</a> </a> yes
+</a> <a> no
+<*/a> </a> yes
+<a> <a/> no
+<a/> <a/> yes
+<a/*> <a/> yes
+<a/?> <a/> no
+<a/b> <a//b> no
+<a/*/b> <a//b> yes
+<a/**/b> <a//b> yes
+</**> </> yes
+</**> </a/b> yes
+</**> <a> no
+</**> <> no
+<**/> <a/b/> yes
+<**/> <a/b> no
+<a/../b> <a/../b> yes
+malformed
+<\> trailing escape 0, trailing escape 0
+<ab\> trailing escape 2, trailing escape 2
+<a\/b> trailing escape 1, trailing escape 1
+<[> unclosed class 0, unclosed class 0
+<a[> unclosed class 1, unclosed class 1
+<[]> unclosed class 0, unclosed class 0
+<[!> unclosed class 0, unclosed class 0
+<[!]> unclosed class 0, unclosed class 0
+<[^]> unclosed class 0, unclosed class 0
+<[a> unclosed class 0, unclosed class 0
+<[a-> unclosed class 0, unclosed class 0
+<[a-z> unclosed class 0, unclosed class 0
+<[a/b]> unclosed class 0, unclosed class 0
+<[/]> unclosed class 0, unclosed class 0
+<[a-/]> unclosed class 0, unclosed class 0
+<x/[ab/c]> unclosed class 2, unclosed class 2
+<[a\> trailing escape 2, trailing escape 2
+<[a\/]> trailing escape 2, trailing escape 2
+<[a\]> unclosed class 0, unclosed class 0
+<[z-a]> reversed range 1, reversed range 1
+<[abz-a]> reversed range 3, reversed range 3
+<[a-\Z]> reversed range 1, reversed range 1
+<[[:alpha:]]> named class 1, named class 1
+<[a[.x.]]> named class 2, named class 2
+<[a-[=x=]]> named class 3, named class 3
+<ok/**/[b-a]/[> reversed range 7, reversed range 7
+<[[]> ok, no
+<]> ok, no
+long failed matches
+stars no
+stars and classes no
+stars that fit yes
+one long tail no
+globstars no
+globstars and stars no
+globstars that fit yes
+only globstars no
+exhaustive
+tried 11284 matched 1087 wrong 0
