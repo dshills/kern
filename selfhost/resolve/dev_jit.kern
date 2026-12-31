@@ -240,3 +240,32 @@ func dispatch_trial(cfg: view[Driver], worker: own CompilerChild, binary: view[]
     run := jit_result(cfg, binary, started, Ok(log))?
     return Ok(Some(run))
 }
+
+// Only the current request can consume this speculative bundle. A changed
+// input or any early exit discards it without starting a guest.
+struct PendingSuite nocopy { dir: Vec[u8] }
+
+impl PendingSuite {
+    destructor(edit self) {
+        if self.dir.len() == 0usize { return }
+        binary := io.join(self.dir.as_view(), "suite")
+        discard_jit(binary.as_view())
+        discard_file(binary.as_view())
+        removed := io.remove_dir(self.dir.as_view())
+    }
+}
+
+func stage_suite(objects: view[DevObjects]) -> PendingSuite {
+    match io.make_temp_dir("kern-dev-") {
+        Ok(dir) => {
+            pending := PendingSuite { dir: dir }
+            binary := io.join(pending.dir.as_view(), "suite")
+            match objects.stage_jit(binary.as_view(), true) {
+                Ok(u) => return pending
+                Err(e) => {}
+            }
+        }
+        Err(e) => {}
+    }
+    return PendingSuite { dir: Vec[u8].new() }
+}

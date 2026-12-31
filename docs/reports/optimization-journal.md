@@ -1455,3 +1455,57 @@ M4 Pro passed focused JIT, dev, guided, property and test driver gates
 and JIT with the option unset. Linux passed the applicable focused tests
 and 183 compiler tests in both debug and release, zero live debug
 allocations. Linux does not use the macOS runner.
+
+### JIT bundle staging during runtime validation
+
+M4 Pro, opt-in prewarmed sessions. An independent instrumented run
+measured about 0.54 ms for input validation, 0.48 for staging and
+cleanup, and 0.98 for four parallel trials. Capturing a finished child
+added only about 4 µs after reaping. Concentrate on staging.
+
+Tried three other approaches in scratch.
+
+- Parallel runner startup improved a first four-test burst (2.77 → 2.56
+  ms rerun), then 2.71 → 2.75. A background refill thread helped some
+  bursts but not consistently. In a reversed-order repeat four-test
+  reruns moved 5.38 → 5.55 and krg repairs 20.93 → 21.65. Neither landed.
+- Writing the next bundle and prelinking guests between requests reached
+  1.45 ms instead of 2.38 on four tests with a pause in the independent
+  prototype. Bursts went 2.70 → 2.97. Rejected keeping mutable artifacts
+  across idle periods and doing link work before a request.
+- Staging every request on an additional thread improved paused reruns
+  (2.54 → 2.09, 36/42), but paid to stage stale objects on edits
+  (5.34 → 6.00 ms). Dropped the extra thread and the work on source edits.
+
+Instead build a fresh private bundle once the project and manifest match,
+while the existing runtime reader finishes. Use it only after the same
+complete byte checks as before. Drop it on any invalidation or early
+return. A test changes the C test runner to reverse a verdict with the
+project unchanged, repeats the request, restores the runner and repeats
+again. It also changes a same-length header while preserving mtime.
+
+Compared against d7268d8d, with the persistent LLVM worker, two warmups
+per session and matching normalized replies. Medians in ms. Alternating
+session order in four blocks, then repeating with compiler order reversed.
+Measured before extracting the shared eligibility predicate.
+
+| Continuous requests | 48 samples | 40 samples, reversed |
+| --- | ---: | ---: |
+| Four edit | 4.91 → 4.65 | 4.90 → 4.69 |
+| Four rerun | 2.65 → 2.54 | 2.60 → 2.52 |
+| krg fail | 19.92 → 20.09 | 19.60 → 19.32 |
+| krg repair | 18.97 → 18.99 | 18.43 → 18.31 |
+| krg rerun | 6.03 → 5.76 | 5.83 → 5.44 |
+
+Four-test reruns won 34/48 and 30/40. With 25 ms pauses the same
+comparison was flat (2.73 → 2.73, 12/24), and krg reruns went 5.25 →
+5.46. A separate alternating-request run with pauses gave four-test
+reruns 2.20 → 2.00 and krg 5.55 → 5.73. Host load fluctuated. Source
+edits skip staging so don't attribute shorter edit times to this change.
+No M1 Pro timing for this refinement. Linux has no macOS JIT path.
+
+The final version passed the local JIT suite, targeted development and
+diagnostic checks, and Go tests lint. Linux passed the applicable focused
+tests plus 183 compiler tests each in debug and release. A debug Mac
+compiler also passed JIT session, runtime mutation and helper loss tests
+with the allocation-report checks enabled.

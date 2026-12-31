@@ -22,7 +22,7 @@ struct DevCycle nocopy {
     action: str.String; started: time.Instant; root: str.String; manifest_data: str.String
     graph: Graph; errors: Diagnostics; names: Vec[str.String]; modules: usize; rechecked: Vec[str.String]
     next: TestBaseline; mode: str.String; initializers: Vec[str.String]
-    runtime_key: str.String; extra: str.String; status: i32; cached: bool; retain_image: bool
+    runtime_key: str.String; pending: PendingSuite; extra: str.String; status: i32; cached: bool; retain_image: bool
 }
 
 func new_dev(opt: usize) -> DevSession {
@@ -196,6 +196,10 @@ impl DevCycle {
         }
     }
 
+    func unchanged(view self) -> bool {
+        return self.graph.reused == self.graph.files.len() && self.graph.prior.len() == self.graph.files.len()
+    }
+
     func inventory(edit self, same: bool, partial: bool) {
         for i in 0usize..self.graph.files.len() {
             if self.graph.files.get(i).standard || self.graph.files.get(i).mid != i { continue }
@@ -240,6 +244,10 @@ impl DevCycle {
 }
 
 impl DevSession {
+    func eligible(view self, c: view[DevCycle]) -> bool {
+        return self.valid && c.errors.len() == 0usize && self.config.equals(c.manifest_data.as_view())
+    }
+
     func cycle(edit self, cfg: edit[Driver], host: edit[str.String], cwd: view[]u8, action: view[]u8, watch: bool) -> Result[i32, io.IoErr] {
         started := time.now()
         if !watch && str.equal(action, "check") && self.valid {
@@ -257,7 +265,8 @@ impl DevSession {
         c := DevCycle { action: str.String.from(action), started: started, root: root_dir(cwd, first.as_view()),
             graph: g, manifest_data: str.String.new(), errors: new_diagnostics(), names: Vec[str.String].new(),
             next: new_baseline(), mode: str.String.new(), initializers: Vec[str.String].new(),
-            modules: 0usize, rechecked: Vec[str.String].new(), runtime_key: str.String.new(), extra: str.String.new(), status: 0i32, cached: false, retain_image: false }
+            modules: 0usize, rechecked: Vec[str.String].new(), runtime_key: str.String.new(),
+            pending: PendingSuite { dir: Vec[u8].new() }, extra: str.String.new(), status: 0i32, cached: false, retain_image: false }
         // Read independent test inputs concurrently on repeat requests.
         // A failed read or spawn falls back to the normal validation path.
         if cfg.stdio && self.current && !self.interpret && !cfg.interp_tests && c.action.equals("test") {
@@ -265,6 +274,11 @@ impl DevSession {
             with scope := thread.scope() {
                 worker := scope.spawn(test_runtime, home.as_view())
                 c.read_project(cfg, host, self.opt, self.interpret)
+                // Stage only when every project file matched. Runtime
+                // validation is still running and can veto this bundle.
+                if self.jit && self.spares.limit != 0usize && self.eligible(c) && c.unchanged() {
+                    c.pending = stage_suite(self.objects)
+                }
                 match move worker {
                     Ok(h) => c.runtime_key = h.get()
                     Err(e) => {}
@@ -292,8 +306,8 @@ impl DevSession {
         }
         self.seq = self.seq + 1u64
         had_valid := self.valid
-        eligible := had_valid && c.errors.len() == 0usize && self.config.equals(c.manifest_data.as_view())
-        same := eligible && c.graph.reused == c.graph.files.len() && c.graph.prior.len() == c.graph.files.len()
+        eligible := self.eligible(c)
+        same := eligible && c.unchanged()
         // Target availability checks lower unchanged callers too. A partial
         // check would leave those bodies without type facts.
         partial := !same && eligible && c.action.equals("check") && c.graph.allowed.len() == 0usize &&

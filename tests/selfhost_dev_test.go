@@ -623,6 +623,16 @@ func TestSelfhostDevDependencies(t *testing.T) {
 }
 
 func TestSelfhostDevRuntimeInputs(t *testing.T) {
+	testDevRuntimeInputs(t, "native")
+}
+
+func TestSelfhostJITRuntimeInputs(t *testing.T) {
+	jitRunner(t)
+	t.Setenv("KERN_DEV_JIT_PREWARM", "1")
+	testDevRuntimeInputs(t, "jit")
+}
+
+func testDevRuntimeInputs(t *testing.T, engine string) {
 	dir, write, _ := selfhostJSONProject(t)
 	root := t.TempDir()
 	runtime := filepath.Join(root, "runtime/hosted/src")
@@ -648,7 +658,7 @@ func TestSelfhostDevRuntimeInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	write("a_test.kern", "module app\nimport \"std/io\"\nfunc test_marker() { expect(io.exists(\"marker\")) }\n")
-	session := nativeDev(t, dir, "--stdio", "--root", root, "--std", std, "a_test.kern")
+	session := nativeDev(t, dir, "--stdio", "--engine="+engine, "--root", root, "--std", std, "a_test.kern")
 	test := func(ok, cached bool) {
 		t.Helper()
 		r := session("test")
@@ -686,6 +696,24 @@ func TestSelfhostDevRuntimeInputs(t *testing.T) {
 	}
 	test(true, false)
 	test(true, true)
+	if engine == "jit" {
+		// Change a verdict without changing the project. A stale bundle
+		// could still pass even if the reply claimed a cache miss.
+		changed := bytes.Replace(helper, []byte("selected();\n    return 0;"), []byte("selected();\n    return 1;"), 1)
+		if bytes.Equal(changed, helper) {
+			t.Fatal("normal test entry not found")
+		}
+		if err := os.WriteFile(runner, changed, 0600); err != nil {
+			t.Fatal(err)
+		}
+		test(false, false)
+		test(false, true)
+		if err := os.WriteFile(runner, helper, 0600); err != nil {
+			t.Fatal(err)
+		}
+		test(true, false)
+		test(true, true)
+	}
 }
 
 func TestSelfhostDevInterpretedApplication(t *testing.T) {
