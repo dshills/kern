@@ -20,6 +20,22 @@ func TestMutexContendedHandoff(t *testing.T) {
 	const driver = `
 #include <assert.h>
 
+// A newly created thread can acquire immediately, even after a previous
+// thread using the same pthread ID has exited. Alternate both entry paths.
+static void *first_lock(void *arg) {
+    kern_mutex *mx = arg;
+    uintptr_t self = (uintptr_t)pthread_self();
+    for (int i = 0; i < 3; ++i) {
+        if (i == 1) { assert(kern_mutex_try_lock(mx)); }
+        else { assert(kern_mutex_lock(mx, NULL) == mx->data); }
+        assert(atomic_load(&mx->owner) == self);
+        assert(atomic_load(&mx->state) == 1);
+        kern_mutex_unlock(mx);
+        assert(!atomic_load(&mx->owner));
+    }
+    return NULL;
+}
+
 static void *take_after_wait(void *arg) {
     kern_mutex *mx = arg;
     uint64_t *value = kern_mutex_lock(mx, NULL);
@@ -55,6 +71,10 @@ int main(void) {
     kern_mutex_release(mx);
 #endif
     pthread_t waiter;
+    for (int i = 0; i < 4; ++i) {
+        assert(pthread_create(&waiter, NULL, first_lock, mx) == 0);
+        assert(pthread_join(waiter, NULL) == 0);
+    }
     uint64_t *value = kern_mutex_lock(mx, NULL);
     assert(atomic_load(&mx->state) == 1);
     assert(pthread_create(&waiter, NULL, take_after_wait, mx) == 0);

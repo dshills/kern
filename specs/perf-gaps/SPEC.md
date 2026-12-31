@@ -179,9 +179,11 @@ of scope here.
 - **R4.** After the recursive check, a fresh contender whose failed
   runtime compare-and-swap observed 1 may make one more acquire
   compare-and-swap from 0 to 1. Before this retry it executes a bounded
-  batch of processor hints without reading the lock word. Linux x86-64
-  uses 160 PAUSE instructions and macOS arm64 uses 2,048 YIELD
-  instructions. Other targets and callers that observed 2 skip this
+  sequence of processor hints. Linux x86-64 probes the state after 144
+  PAUSE instructions, then up to three more times at intervals of 224
+  PAUSE instructions while the state remains 1. It retries only if it
+  observes 0. macOS arm64 uses 2,048 YIELD instructions before its
+  retry. Other targets and callers that observed 2 skip this
   retry. Success follows R3. On failure or when the retry is skipped,
   the thread goes directly to the parking protocol.
 
@@ -198,7 +200,7 @@ of scope here.
   no system call when the state it released was 1.
 - **R6.** The Mutex's allocation begins with a header of exactly 24
   bytes: the state at offset 0 (4 bytes), 4 bytes of padding, the owner
-  at offset 8 (8 bytes) and the element size at offset 16 (8 bytes); the
+  at offset 8 (8 bytes) and the Condvar binding identity at offset 16 (8 bytes); the
   data begins at offset 24. The allocation comes from the runtime's
   allocator (`malloc`), whose alignment is 16 bytes on every target the
   backend names (`arm64-apple-macosx`, `x86_64-apple-macosx`,

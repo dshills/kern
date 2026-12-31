@@ -150,8 +150,10 @@ static inline int kern_mutex_retry(kern_mutex *mx, uint32_t observed) {
 #if defined(__linux__) && defined(__x86_64__)
     // Give short holders a chance to finish, but join the parking
     // protocol as soon as another waiter has marked the lock contended.
-    for (unsigned rounds = 4; rounds; --rounds) {
-        for (unsigned i = 0; i < 160; ++i) __builtin_ia32_pause();
+    // Probe early for a short handoff, then space out the remaining
+    // probes to avoid sending a burst of contenders straight to futex.
+    for (unsigned rounds = 4, delay = 144; rounds; --rounds, delay = 224) {
+        for (unsigned i = 0; i < delay; ++i) __builtin_ia32_pause();
         uint32_t state = atomic_load_explicit(&mx->state, memory_order_relaxed);
         if (state == 0) break;
         if (state != 1 || rounds == 1) return 0;
@@ -172,13 +174,35 @@ static inline int kern_mutex_retry(kern_mutex *mx, uint32_t observed) {
 static void kern_mutex_acquire(kern_mutex *mx) {
     while (atomic_exchange_explicit(&mx->state, 2, memory_order_acquire) != 0) kern_park(&mx->state, 2);
 }
-void *kern_mutex_lock(kern_mutex *mx, const kern_loc *at) {
+static inline void kern_mutex_contend(kern_mutex *mx, const kern_loc *at, uint32_t s, uintptr_t self) {
+    if (atomic_load_explicit(&mx->owner, memory_order_relaxed) == self) kern_trap_loc(11, at); // recursive acquisition
+    if (!kern_mutex_retry(mx, s)) kern_mutex_acquire(mx);
+}
+#if defined(__linux__) && defined(__x86_64__)
+// Keep the ordinary acquisition a leaf. Cache the pthread identity itself:
+// a try_lock, Condvar wait or compiler-inlined lock uses the same value.
+static _Thread_local uintptr_t kern_lock_owner;
+static __attribute__((noinline, cold)) void *kern_mutex_slow(kern_mutex *mx, const kern_loc *at, uint32_t s) {
     uintptr_t self = kern_self();
+    kern_lock_owner = self;
+    // On a thread's first acquisition the strong CAS may already have
+    // succeeded. Only a nonzero observation requires the waiting protocol.
+    if (s != 0) kern_mutex_contend(mx, at, s, self);
+    atomic_store_explicit(&mx->owner, self, memory_order_relaxed);
+    return mx->data;
+}
+#endif
+void *kern_mutex_lock(kern_mutex *mx, const kern_loc *at) {
     uint32_t s = 0;
-    if (!atomic_compare_exchange_strong_explicit(&mx->state, &s, 1, memory_order_acquire, memory_order_relaxed)) {
-        if (atomic_load_explicit(&mx->owner, memory_order_relaxed) == self) kern_trap_loc(11, at); // recursive acquisition
-        if (!kern_mutex_retry(mx, s)) kern_mutex_acquire(mx);
-    }
+#if defined(__linux__) && defined(__x86_64__)
+    if (!atomic_compare_exchange_strong_explicit(&mx->state, &s, 1, memory_order_acquire, memory_order_relaxed) || !kern_lock_owner)
+        return kern_mutex_slow(mx, at, s);
+    uintptr_t self = kern_lock_owner;
+#else
+    uintptr_t self = kern_self();
+    if (!atomic_compare_exchange_strong_explicit(&mx->state, &s, 1, memory_order_acquire, memory_order_relaxed))
+        kern_mutex_contend(mx, at, s, self);
+#endif
     atomic_store_explicit(&mx->owner, self, memory_order_relaxed);
     return mx->data;
 }

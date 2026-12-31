@@ -1267,3 +1267,41 @@ buffer_pool 114.04 → 114.19, wal 369.41 → 369.58, packet_parser
 concatenation and malformed data checks on both machines. Ten paired runs
 of mixed and random input showed no consistent compression or decompression
 gain across hosts. Linux passed all 183 compiler tests with final emission.
+
+### Linux x86-64 mutex handoff
+
+Against 0731568e on the Ryzen, cache pthread_self per thread and keep
+first use and contention out of the common path. Disassembly confirms
+the steady uncontended path has no calls. Preserve the single extra CAS
+for fresh contenders and the existing wake chain for parked waiters.
+
+Four equal 144-pause intervals won the pool and map benchmarks but lost
+all 12 pairs at 16 and 32 workers on 1,048,576 locked increments (16.09
+→ 19.17 and 16.37 → 19.96 ms). Four intervals of 192 recovered throughput
+but pushed pool p99 from 2.17 to 2.57 µs. Use 144 then up to three
+intervals of 224. This trades a longer maximum spin for an earlier first
+probe. Other CPUs may have different PAUSE costs.
+
+Release builds, 40 alternating pairs after two warmups, matching operation
+counts and checksums. Medians in ms except p99 in µs.
+
+| Workload | Elapsed | Process CPU | p99 | Wins |
+| --- | --- | --- | --- | --- |
+| thread_pool | 14.589 → 14.266 | 58.271 → 56.547 | 2.18 → 1.98 | 40 |
+| lock_protected_map | 43.540 → 41.115 | 162.793 → 151.722 | 2.10 → 1.90 | 40 |
+| lock_free_queue control | 7.668 → 7.587 | 15.583 → 15.458 | 0.03 → 0.02 | 20 |
+
+Pool voluntary context switches rose from 2,765 to 3,070. In 12 pairs the
+increment driver won every pair at 1, 2, 4, 8, 16 and 32 workers, including
+15.923 → 14.519 and 15.917 → 15.040 ms at 16 and 32. ksearch over selfhost
+and std returned identical 450,142 bytes. End-to-end medians with 1, 4
+and 16 workers were 12.267 → 11.916, 3.836 → 3.717 and 2.689 → 2.665 ms.
+Linux and M4 Pro passed hosted tests, 12 handoff repetitions, scoped
+mutex and stack trap tests and 132 fixture executions each. The TSan-only
+fixture was skipped. No speed claim for macOS.
+
+Ten harness rounds with matching checksums (Clang 18.1.3, lock specifies
+23.1.4). Pool, map and queue respectively in Mops/s for release builds:
+Kern 69.7 / 97.5 / 1046.3, Rattle 85.0 / 113.2 / 1186.8, Blood
+11.2 / 11.1 / 907.5, Go 42.9 / 42.4 / 594.0, C 20.6 / 24.9 / 800.6.
+Rattle still leads all three. The queue does not exercise the mutex.
