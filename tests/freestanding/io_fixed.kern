@@ -1,0 +1,240 @@
+//! phase: 6
+//! expect: output io_fixed
+//! env: freestanding
+// A streaming relay on bare metal with no heap: FixedReader and FixedWriter
+// over arrays on the stack, between a port that delivers uneven bursts and
+// one that takes uneven bites, both busy now and then. The buffers, the
+// piece passed between them and the message share no length, so the relay
+// ends with a partly filled buffer that only flush sends. A busy port is
+// asked again and must cost no byte and repeat none. The budgets hold each
+// function that moves bytes to no allocation sites of its own.
+module fs
+import "std/io"
+
+const BUSY: i32 = 11i32
+const TEXT: view[]u8 = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+// Port is a device with a 64-byte memory: a source of data[at:n], or a sink
+// that appends at n. Call k moves at most 1 + k * stride % 7 bytes, and every
+// busy-th call moves none and fails with Other(BUSY); busy 0 is never.
+struct Port nocopy {
+    data: [64]u8
+    n: usize
+    at: usize
+    stride: u64
+    busy: u64
+    calls: u64
+    flushes: u64
+}
+
+func port(text: view[]u8, stride: u64, busy: u64) -> Port {
+    var data: [64]u8 = zero()
+    for i in 0usize..len(text) { data[i] = text[i] }
+    return Port { data: data, n: len(text), at: 0usize, stride: stride, busy: busy, calls: 0u64, flushes: 0u64 }
+}
+
+impl Port {
+    // turn counts a call and returns the most it may move, 0 when busy.
+    func turn(edit self) -> usize {
+        self.calls = self.calls + 1u64
+        if self.busy != 0u64 && self.calls % self.busy == 0u64 { return 0usize }
+        return usize(1u64 + self.calls * self.stride % 7u64)
+    }
+}
+
+impl io.Reader for Port {
+    budget { allocations 0 }
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        most := self.turn()
+        if most == 0usize { return Err(io.IoErr.Other(BUSY)) }
+        var n: usize = self.n - self.at
+        if n > most { n = most }
+        if n > len(buf) { n = len(buf) }
+        for i in 0usize..n { buf[i] = self.data[self.at + i] }
+        self.at = self.at + n
+        return Ok(n)
+    }
+}
+
+impl io.Writer for Port {
+    budget { allocations 0 }
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        most := self.turn()
+        if most == 0usize { return Err(io.IoErr.Other(BUSY)) }
+        var n: usize = len(data)
+        if n > most { n = most }
+        for i in 0usize..n { self.data[self.n + i] = data[i] }
+        self.n = self.n + n
+        return Ok(n)
+    }
+    func flush(edit self) -> Result[(), io.IoErr] {
+        self.flushes = self.flushes + 1u64
+        return Ok(())
+    }
+}
+
+func is_busy(e: view[io.IoErr]) -> bool {
+    match e {
+        Other(code) => return code == BUSY
+        _ => return false
+    }
+}
+
+// Tally is what the relay saw: pieces read, bytes moved, busy answers.
+struct Tally { pieces: u64; bytes: usize; busy: u64 }
+
+// relay moves everything from src to b, a piece at a time, and leaves the
+// last bytes waiting in b. It asks a busy port again.
+budget { allocations 0 }
+func relay(a: edit[io.FixedReader], in_room: edit[]u8, src: edit[Port], b: edit[io.FixedWriter], out_room: edit[]u8, dst: edit[Port], piece: edit[]u8) -> Result[Tally, io.IoErr] {
+    var t: Tally = Tally { pieces: 0u64, bytes: 0usize, busy: 0u64 }
+    while true {
+        var n: usize = 0usize
+        match a.read(in_room, src, piece) {
+            Ok(got) => {
+                if got == 0usize { return Ok(t) }
+                n = got
+            }
+            Err(e) => {
+                if !is_busy(e) { return Err(e) }
+                t.busy = t.busy + 1u64
+                continue
+            }
+        }
+        t.pieces = t.pieces + 1u64
+        t.bytes = t.bytes + n
+        var done: usize = 0usize
+        while done < n {
+            match b.write(out_room, dst, piece[done:n]) {
+                Ok(took) => {
+                    if took == 0usize { return Err(io.IoErr.Other(0i32)) }
+                    done = done + took
+                }
+                Err(e) => {
+                    if !is_busy(e) { return Err(e) }
+                    t.busy = t.busy + 1u64
+                }
+            }
+        }
+    }
+}
+
+// finish flushes b and returns how often dst was busy first.
+budget { allocations 0 }
+func finish(b: edit[io.FixedWriter], out_room: edit[]u8, dst: edit[Port]) -> Result[u64, io.IoErr] {
+    var busy: u64 = 0u64
+    while true {
+        match b.flush(out_room, dst) {
+            Ok(u) => return Ok(busy)
+            Err(e) => {
+                if !is_busy(e) { return Err(e) }
+                busy = busy + 1u64
+            }
+        }
+    }
+}
+
+func num(label: view[]u8, n: u64) { print_str(label); print_u64(n) }
+
+func state(b: view[io.FixedWriter], out_room: view[]u8, dst: view[Port]) {
+    print_str("  sent [")
+    print_str(dst.data[0usize:dst.n])
+    print_str("] waiting [")
+    print_str(out_room[0usize:b.buffered()])
+    num("] calls ", dst.calls)
+    num(" flushes ", dst.flushes)
+    println()
+}
+
+// shown relays one message through buffers of 7 and 11 bytes in pieces of 5.
+// Its last flush finds the port busy with part of the tail already sent.
+func shown() -> bool {
+    var in_room: [7]u8 = zero()
+    var out_room: [11]u8 = zero()
+    var piece: [5]u8 = zero()
+    src := port("The quick brown fox jumps over the lazy dog", 3u64, 4u64)
+    dst := port("", 5u64, 3u64)
+    a := io.FixedReader.new(in_room)
+    b := io.FixedWriter.new(out_room)
+    match relay(a, in_room, src, b, out_room, dst, piece) {
+        Ok(t) => {
+            num("relayed ", u64(t.bytes))
+            num(" pieces ", t.pieces)
+            num(" busy ", t.busy)
+            println()
+        }
+        Err(e) => return false
+    }
+    state(b, out_room, dst)
+    match b.flush(out_room, dst) {
+        Ok(u) => print_str("flush ok")
+        Err(e) => {
+            if !is_busy(e) { return false }
+            print_str("flush busy")
+        }
+    }
+    println()
+    state(b, out_room, dst)
+    match finish(b, out_room, dst) {
+        Ok(busy) => num("flushed, busy ", busy)
+        Err(e) => return false
+    }
+    println()
+    state(b, out_room, dst)
+    return true
+}
+
+// exact relays text through buffers of the given lengths. The bytes sent and
+// those waiting must make up the text before the flush, and the sink alone
+// must hold it after. tails counts the runs that ended with bytes waiting.
+func exact(text: view[]u8, in_len: usize, out_len: usize, piece_len: usize, tails: edit[u64]) -> bool {
+    var in_room: [9]u8 = zero()
+    var out_room: [12]u8 = zero()
+    var piece: [14]u8 = zero()
+    src := port(text, 3u64, 4u64)
+    dst := port("", 5u64, 3u64)
+    a := io.FixedReader.new(in_room[0usize:in_len])
+    b := io.FixedWriter.new(out_room[0usize:out_len])
+    match relay(a, in_room[0usize:in_len], src, b, out_room[0usize:out_len], dst, piece[0usize:piece_len]) {
+        Ok(t) => { if t.bytes != len(text) { return false } }
+        Err(e) => return false
+    }
+    held := b.buffered()
+    if a.buffered() != 0usize || dst.n + held != len(text) || dst.flushes != 0u64 { return false }
+    for i in 0usize..held {
+        if out_room[i] != text[dst.n + i] { return false }
+    }
+    if held > 0usize { tails = tails + 1u64 }
+    match finish(b, out_room[0usize:out_len], dst) {
+        Ok(busy) => { }
+        Err(e) => return false
+    }
+    if b.buffered() != 0usize || dst.n != len(text) || dst.flushes != 1u64 { return false }
+    for i in 0usize..len(text) {
+        if dst.data[i] != text[i] { return false }
+    }
+    return true
+}
+
+func main() -> i32 {
+    if !shown() { return 1i32 }
+    // Every mix of lengths, with empty buffers, pieces larger than both
+    // buffers, and an empty message among them.
+    var runs: u64 = 0u64
+    var wrong: u64 = 0u64
+    var tails: u64 = 0u64
+    for in_len in 0usize..10usize {
+        for out_len in 0usize..13usize {
+            for piece_len in 1usize..15usize {
+                runs = runs + 1u64
+                size := (in_len * 5usize + out_len * 7usize + piece_len) % 37usize
+                if !exact(TEXT[0usize:size], in_len, out_len, piece_len, tails) { wrong = wrong + 1u64 }
+            }
+        }
+    }
+    num("runs ", runs)
+    num(" wrong ", wrong)
+    num(" partial tails ", tails)
+    println()
+    return 0i32
+}
