@@ -348,13 +348,28 @@ impl Function {
     func solve_bounds(view self, layouts: view[Vec[Layout]], details: edit[Vec[CheckProof]]) -> Vec[bool] {
         proven := Vec[bool].new()
         needed := false
+        constant := details.len() == 0usize
         vectors := false
-        for s in self.code.as_view() {
-            if bounds_check(s.op) { needed = true }
+        // Validation guarantees all blocks are reachable. If every access
+        // is safe from its literal operands and fixed layout alone, no
+        // predecessor or back edge can change any proof. A single unknown
+        // access still needs the full analysis, including facts learned
+        // from the constant accesses. Keep detailed reporting on that path.
+        for i in 0usize..self.code.len() {
+            s := self.code.as_view()[i]
             if s.op == VecLen { vectors = true }
+            if !bounds_check(s.op) { continue }
+            needed = true
+            if constant && !self.constant_access(layouts, s) { constant = false }
         }
         if !needed { return proven }
         proven.resize(self.code.len(), false)
+        if constant {
+            for i in 0usize..self.code.len() {
+                if bounds_check(self.code.as_view()[i].op) { with bit := proven.at(i) { bit = true } }
+            }
+            return proven
+        }
         exposed := self.exposed_slots(layouts)
         word := Word(layouts.len() != 0usize && layouts.get(0usize).Narrow)
         limits := self.cursor_limits(exposed.as_view(), word)

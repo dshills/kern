@@ -1,6 +1,45 @@
 module ir
 import "std/str"
 
+// The fast path can prove the whole function only in the first case.
+// Compare every bit with the full solver used by the source reporter.
+func test_bounds_fixed_accesses() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    array := NewLayout(Fixed, "array", 8usize, false)
+    array.Fields.push(Byte)
+    p.Layouts.push(array)
+    seq := NewLayout(Sequence, "slice", 0usize, false)
+    seq.Fields.push(Byte)
+    p.Layouts.push(seq)
+    fn := NewFunction(str.String.from("demo.fixed"), 0usize, Void, 2usize)
+    fn.borrow_slot(1usize, Aggregate)
+    fn.slot(2usize, U64)
+    at := zero[Span]()
+    entry := fn.label()
+    fn.start(entry, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate, 0usize, 0usize, 0usize, at))
+    offset := fn.literal(U64, 0u64, false, at)
+    last := fn.literal(U64, 7u64, false, at)
+    past := fn.literal(U64, 8u64, false, at)
+    unknown := fn.emit(Op(Load, U64, 1usize, 0usize, 0usize, at))
+    full := fn.emit(Op(Slice, Aggregate + 1usize, addr, 0usize, 0usize, at))
+    word := fn.emit(Op(LoadLE, U64, full, offset, 0usize, at))
+    index := fn.emit(Op(IndexPtr, Byte, addr, last, 0usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    for id in [last, past, unknown] {
+        with s := fn.code.at(index) { s.y = id }
+        expect(fn.validate(p))
+        proof := fn.bounds(p.Layouts)
+        checks := fn.check_proofs(p.Layouts)
+        expect(proof.as_view()[full] && proof.as_view()[word])
+        expect(proof.as_view()[index] == (id == last))
+        for pos in 0usize..fn.code.len() {
+            expect(proof.as_view()[pos] == checks.as_view()[pos].Proven)
+        }
+    }
+}
+
 func test_bounds_details() {
     p := New()
     p.Files.push(Source("test.kern", ""))
