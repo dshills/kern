@@ -121,9 +121,10 @@ func checked(o: edit[str.String], file: usize, i: usize, s: Step) {
 }
 
 impl Function {
-    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, options: HostedCode, sites: view[CallSites], limits: view[InlineLimits]) {
+    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, options: HostedCode, sites: view[CallSites], limits: view[InlineLimits], funcs: view[Vec[Function]], held: view[]bool, bulk: bool) {
         narrow := options.Narrow
         op := s.op
+        if self.bulk_step(o, i, s, layouts, held) { return }
         // Empty records and unit have a value but no bytes to transfer.
         // A zero-width LLVM access can still trigger instrumentation at
         // the end of an allocation. Keep evaluation and ownership in IR.
@@ -282,9 +283,10 @@ impl Function {
             return
         }
         if op >= Add && op <= Mul { checked(o, self.trap_file(s), i, s); return }
+        if direct_call(op) { self.bulk_arguments(o, s, layouts, funcs, held) }
         if op == Trap { trap_call(o, self.trap_file(s), s.at, s.x); return }
         o.push_str("  ")
-        if s.ty != Void { ref(o, "%v", i); o.push_str(" = ") }
+        if s.ty != Void && !bulk { ref(o, "%v", i); o.push_str(" = ") }
         if op == Literal {
             o.push_str("add ")
             type_name(o, s.ty, true)
@@ -315,7 +317,7 @@ impl Function {
             access_alignment(o, unaligned && self.Slots.as_view()[s.x].Borrowed)
         } else if invocation(op) {
             o.push_str("call ")
-            if op == CallAddr || op == IndirectAddr { o.push_str("ptr") } else { type_name(o, s.ty, true) }
+            if bulk { o.push_str("void") } else if op == CallAddr || op == IndirectAddr { o.push_str("ptr") } else { type_name(o, s.ty, true) }
             if self.dispatch(s, sites) {
                 ref(o, " @dispatch.", self.code.as_view()[s.x].ty)
                 ref(o, "(ptr %callee", i)
@@ -328,6 +330,11 @@ impl Function {
             } else {
                 ref(o, " @f.", s.x)
                 o.push(40u8)
+                if bulk {
+                    ref(o, "ptr noalias sret(%t", s.ty)
+                    ref(o, ") %bulk", i)
+                    if s.z != 0usize || sites.direct.as_view()[s.x] { o.push_str(", ") }
+                }
             }
             if indirect_call(op) && closure_type(layouts, self.code.as_view()[s.x].ty) {
                 ref(o, "ptr %context", i)
@@ -337,7 +344,10 @@ impl Function {
             while j < s.z {
                 if j != 0usize { o.push_str(", ") }
                 arg := self.Args.as_view()[s.y + j]
-                if address(self.code.as_view()[arg].op) { ref(o, "ptr %v", arg) } else { value(o, self.code.as_view()[arg].ty, arg) }
+                if direct_call(op) && funcs.get(s.x).bulk_input(j) {
+                    o.push_str("ptr noalias ")
+                    bulk_copy(o, self.code.as_view()[arg].ty, j)
+                } else if address(self.code.as_view()[arg].op) { ref(o, "ptr %v", arg) } else { value(o, self.code.as_view()[arg].ty, arg) }
                 j = j + 1usize
             }
             if !indirect_call(op) && sites.direct.as_view()[s.x] {
@@ -346,6 +356,12 @@ impl Function {
             }
             o.push(41u8)
             if self.retain_call(i, s, limits, layouts, id, sites.expansion.as_view()) { o.push_str(" noinline") }
+            if bulk && (len(held) == 0usize || !held[i]) {
+                o.push(10u8)
+                result_name(o, i)
+                ref(o, "load %t", s.ty)
+                ref(o, ", ptr %bulk", i)
+            }
         } else if op == Print {
             ty := self.code.as_view()[s.x].ty
             if ty == Bool {
@@ -420,9 +436,14 @@ impl Function {
     // Definitions and declarations must agree even for borrowed returns
     // and closures with a hidden environment parameter.
     func function_header(view self, id: usize, o: edit[str.String], count: usize) {
-        if self.ReturnsAddress { o.push_str("ptr") } else { type_name(o, self.Result, true) }
+        if self.bulk_result { o.push_str("void") } else if self.ReturnsAddress { o.push_str("ptr") } else { type_name(o, self.Result, true) }
         ref(o, " @f.", id)
         o.push(40u8)
+        if self.bulk_result {
+            ref(o, "ptr noalias sret(%t", self.Result)
+            o.push_str(") %ret")
+            if count != 0usize || self.caller_site { o.push_str(", ") }
+        }
         if self.ClosureType != Void {
             o.push_str("ptr %env")
             if count != 0usize { o.push_str(", ") }
@@ -430,7 +451,9 @@ impl Function {
         i := 0usize
         while i < count {
             if i != 0usize { o.push_str(", ") }
-            if self.Slots.as_view()[i].Borrowed {
+            if self.bulk_input(i) {
+                ref(o, "ptr noalias %s", i)
+            } else if self.Slots.as_view()[i].Borrowed {
                 ref(o, "ptr %s", i)
             } else {
                 type_name(o, self.Slots.as_view()[i].ty, true)
@@ -444,7 +467,7 @@ impl Function {
         }
     }
 
-    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool, split: bool, imported: bool, options: HostedCode, location: usize, files: view[Vec[File]], names: view[Vec[DebugName]], info: edit[DebugInfo], sites: view[CallSites]) {
+    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], funcs: view[Vec[Function]], unaligned: bool, split: bool, imported: bool, hint: bool, options: HostedCode, location: usize, files: view[Vec[File]], names: view[Vec[DebugName]], info: edit[DebugInfo], sites: view[CallSites]) {
         if self.CName.len() != 0usize && (!options.Wasm || self.Root) {
             self.c_bridge(id, o, split, layouts, options)
             if self.Imported { return }
@@ -467,6 +490,7 @@ impl Function {
         if imported { o.push_str("define available_externally hidden ") } else if split { o.push_str("define hidden ") } else { o.push_str("define internal ") }
         self.function_header(id, o, count)
         o.push(41u8)
+        if hint { o.push_str(" inlinehint") }
         options.marker(o, location)
         scope := 0usize
         if options.DebugInfo && location != 0usize {
@@ -479,7 +503,7 @@ impl Function {
         if !guarded && self.ClosureType != Void { self.unpack_environment(o, id, count) }
         i = 0usize
         for slot in self.Slots.as_view() {
-            if slot.Borrowed { i = i + 1usize; continue }
+            if slot.Borrowed || (i < self.bulk_inputs.len() && self.bulk_inputs.as_view()[i]) { i = i + 1usize; continue }
             ref(o, "  %s", i)
             o.push_str(" = alloca ")
             type_name(o, slot.ty, true)
@@ -489,8 +513,27 @@ impl Function {
             }
             i = i + 1usize
         }
+        held := self.bulk_values(layouts, funcs)
+        copies := Vec[BulkSlot].new()
         for j in 0usize..self.code.len() {
             op := self.code.as_view()[j].op
+            if op == Call && funcs.get(self.code.as_view()[j].x).bulk_result {
+                ref(o, "  %bulk", j)
+                ref(o, " = alloca %t", self.code.as_view()[j].ty)
+                o.push(10u8)
+            }
+            if direct_call(op) {
+                call := self.code.as_view()[j]
+                for k in 0usize..call.z {
+                    if !funcs.get(call.x).bulk_input(k) { continue }
+                    ty := self.code.as_view()[self.Args.as_view()[call.y + k]].ty
+                    if !reserve_bulk(copies, ty, k) { continue }
+                    o.push_str("  ")
+                    bulk_copy(o, ty, k)
+                    ref(o, " = alloca %t", ty)
+                    o.push(10u8)
+                }
+            }
             if op == ArrayClone {
                 ref(o, "  %scratch", j)
                 ref(o, " = alloca %t", self.code.as_view()[j].ty)
@@ -528,7 +571,7 @@ impl Function {
             if self.ClosureType != Void { self.unpack_environment(o, id, count) }
             for j in 0usize..self.params {
                 slot := self.Slots.as_view()[j]
-                if !slot.Borrowed && representation(layouts, slot.ty).Size != 0usize { parameter_store(o, slot.ty, j) }
+                if !slot.Borrowed && !self.bulk_input(j) && representation(layouts, slot.ty).Size != 0usize { parameter_store(o, slot.ty, j) }
             }
         }
         if scope != 0usize { info.variables(self, scope, count, files.get(self.File), names, o) }
@@ -552,6 +595,8 @@ impl Function {
         latch := self.unroll_latch(layouts, options)
         while i < self.code.len() {
             if omit.len() != 0usize && omit.as_view()[i] { i = i + 1usize; continue }
+            bulk := self.code.as_view()[i].op == Call && funcs.get(self.code.as_view()[i].x).bulk_result
+            if held.len() != 0usize && held.as_view()[i] && !bulk { i = i + 1usize; continue }
             if edge != 0usize { edge = trace_edges(o, self.code.as_view()[i], edge) }
             step := self.code.as_view()[i]
             proven := proofs.len() != 0usize && proofs.as_view()[i]
@@ -564,10 +609,10 @@ impl Function {
                 ref(info.nodes, " = distinct !{!", loop)
                 info.nodes.push_str(", !{!\"llvm.loop.unroll.count\", i32 4}}\n")
             } else if scope == 0usize || step.op == Label {
-                self.instruction(o, id, i, step, layouts, unaligned, proven, options, sites, limits)
+                self.instruction(o, id, i, step, layouts, unaligned, proven, options, sites, limits, funcs, held.as_view(), bulk)
             } else {
                 fragment.clear()
-                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options, sites, limits)
+                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options, sites, limits, funcs, held.as_view(), bulk)
                 file := source_file(self.File, step)
                 block := scope
                 if file != self.File {
@@ -748,7 +793,7 @@ impl Program {
                 self.Funcs.get(i).bridge_signature(i, o, true, false, self.Layouts, options)
                 o.push(10u8)
             }
-            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize || (!options.Wasm && self.Entry == self.Funcs.len()), !local, options, location, self.Files, self.DebugNames, info, sites)
+            self.Funcs.get(i).emit_function(i, o, self.Layouts, self.Funcs, unaligned, (part.count > 1usize && !part.private_body(unit, i)) || (!options.Wasm && self.Entry == self.Funcs.len()), !local, part.small && self.Funcs.get(i).code.len() <= HelperSteps && self.Funcs.get(i).share_body(), options, location, self.Files, self.DebugNames, info, sites)
             i = i + 1usize
         }
         o.push_str(info.nodes.as_view())

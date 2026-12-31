@@ -377,15 +377,24 @@ restores syntax trees, diagnostics or machine code.
 
 For an ordinary hosted `build`, Kern checks and optimizes the whole
 program before [partitioning the IR](ir/units.kern). Programs with
-fewer than 32 live functions or 24,000 IR instructions stay together.
-Above that threshold Kern targets 6,000 instructions per release unit
+fewer than 32 live functions stay together, as do release programs
+under 2,000 IR instructions and debug programs under 24,000. Above
+that threshold Kern targets 2,500 instructions per release unit
 and 16,000 per debug unit. Unit zero reserves space for the entry
 point and C bridges. Kern then assigns the most expensive remaining
-function to the least loaded unit, breaking ties by source order
-and unit number. In debug mode the estimate counts IR instructions.
+group of functions to the least loaded unit, breaking ties by source
+order and unit number. In debug mode the estimate counts IR instructions.
 Release estimates also account for basic blocks, possible inlining
 of short direct callees and large aggregate returns. Each function
 has one owning definition even when LLVM sees its body in other units.
+
+In debug mode every function is its own group. A release build first
+joins functions that LLVM would optimize together in a single module.
+The strongest ties go first: a caller with the function it passes as
+a callback, a sole reference inside a loop, any other sole reference,
+then calls in loops to bodies too large to import from a single site.
+A group stops growing at 4,000 estimated steps, or a quarter of
+an average unit when that is larger.
 
 After assignment the release planner decides which other units get
 an `available_externally` copy for inlining. Eligible helpers up to 32
@@ -395,7 +404,15 @@ shares a bit mask per callee across all callers, so a site in a second
 unit cannot promote the first. It skips sites marked `noinline`.
 A reverse walk treats instructions between a back edge and its target
 as potentially repeated. This is a cost estimate and leaves control
-flow untouched. See the [import measurements](../docs/reports/selfhost-compile.md#limiting-imported-function-copies).
+flow untouched. Calls that return a borrowed address follow the same
+rules. An imported body also brings along the direct callees of up to
+64 steps that are eligible for import, one level deep.
+
+Below 24,000 instructions, a function whose references all fall in its
+own unit keeps `internal` linkage, so LLVM can inline its last call and
+drop the body. Eligible helpers of up to 64 steps also get `inlinehint`.
+Larger programs skip both because they add more LLVM work than they save.
+See the [import measurements](../docs/reports/selfhost-compile.md#limiting-imported-function-copies).
 
 Once imports are fixed, a single pass over the IR records which units
 need each function signature, host call, static table and source file.
@@ -408,11 +425,20 @@ load-balanced units use this [declaration plan](ir/units.kern).
 Function IDs and frame slots remain global across units.
 
 The [object workers](resolve/object_cache.kern) run up to 16 LLVM jobs,
-limited by available CPUs and the number of units. A separate worker
+limited by available CPUs and the number of units. Kern also emits LLVM
+in parallel for at least four optimized units or eight debug units when
+the job limit permits it. A separate worker
 can compile the C runtime. Kern waits for every worker, then links in
 unit order. Without `--cache`, application objects stay in the build's
 temporary directory. The number of units can affect memory use, inlining and
 binary layout. See the [measurements](../docs/reports/selfhost-compile.md#parallel-code-generation).
+
+On macOS an ordinary release build also overlaps application compilation,
+runtime preparation and a `clang -###` query for the link command. The
+[release linker](resolve/native_link.kern) then runs that command directly.
+It omits the LTO library only for the recognized Homebrew command with
+native Mach-O inputs. Unfamiliar commands, bitcode or a failed link go
+back to Clang. Adding C sources or requesting `--debug` also uses Clang.
 
 Set `KERN_CODEGEN_JOBS` to a positive integer to lower the LLVM worker
 limit. Invalid values and zero keep the default. For a single LLVM
@@ -421,6 +447,26 @@ module use `KERN_CODEGEN_JOBS=1` without `--cache`. Saving LLVM with
 adding C sources also keeps the module together. The automatic clean
 build split does not apply to test runners, profiling, freestanding
 images or WebAssembly.
+
+### Large values in release LLVM
+
+LLVM splits a first-class aggregate into scalar fields. A record holding
+arrays can become thousands of values, and instruction selection slows
+down sharply with their number. In optimized hosted code the
+[bulk lowering](ir/llvm_bulk.kern) keeps values over 128 bytes in memory
+when a single step consumes them. It writes zeros, constructed records
+and copies straight into the destination. A read stays in place if any
+step before its use might change memory.
+
+A function referenced only by direct calls returns such a value through
+`sret` storage and receives each large owned argument as the address
+of a private copy. Calls within one frame reuse copy storage by type and
+argument position. A fallible return that controls cleanup of owning
+output parameters still materializes the result for its tag check.
+Functions whose address is taken, destructors, C
+bridges, closures and the entry point keep the ordinary convention.
+Debug, profiling, freestanding and WebAssembly output does too, as does
+any program with a packed layout.
 
 To inspect individual Clang jobs on a split build, run this from the
 checkout root with a Clang that supports `-ftime-trace`.

@@ -1,0 +1,126 @@
+// Release builds on macOS overlap three independent jobs: compiling the
+// application, preparing the C runtime and asking Clang for its linker
+// command. Then run that command directly. Starting Clang again only to
+// link costs more than the link. Anything unfamiliar goes back to Clang.
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+
+func direct_release(cfg: view[Driver], release: bool) -> bool {
+    return release && !cfg.debug_info && cfg.companions.len() == 0usize && runtime_cache_enabled() &&
+        str.ends_with(cfg.target.as_view(), "-apple-macosx") && direct_clang()
+}
+
+// The optimized job is the recognized debug job without -no_deduplicate.
+func brew_release_job(args: view[Vec[str.String]], marker: view[]u8) -> bool {
+    if args.len() != 22usize { return false }
+    full := Vec[str.String].new()
+    for i in 0usize..args.len() {
+        if i == 4usize { full.push(str.String.from("-no_deduplicate")) }
+        full.push(str.String.from(args.get(i).as_view()))
+    }
+    return brew_native_job(full, marker)
+}
+
+// Runtime preparation can hand back a C source, and an object can hold
+// bitcode. Both still need Clang or its LTO library.
+func native_objects(paths: view[Vec[str.String]]) -> bool {
+    for path in paths.as_view() {
+        match io.open_read(path.as_view()) {
+            Err(e) => return false
+            Ok(file) => {
+                var header: [32]u8 = zero()
+                match file.read(header[:]) {
+                    Ok(n) => { if n != 32usize || !native_macho(header[:]) { return false } }
+                    Err(e) => return false
+                }
+            }
+        }
+    }
+    return paths.len() != 0usize
+}
+
+// Forward linker warnings, which Clang would also have shown.
+func run_linker(plan: view[DevLinkPlan], marker: view[]u8, binary: view[]u8, paths: view[Vec[str.String]]) -> bool {
+    if plan.args.len() == 0usize || !native_objects(paths) { return false }
+    omit_lto := brew_release_job(plan.args, marker)
+    ld := process.Command.new(plan.args.get(0usize).as_view())
+    for i in 1usize..plan.args.len() {
+        if omit_lto && (i == 2usize || i == 3usize) { continue }
+        with arg := plan.args.get(i) {
+            if arg.equals(marker) {
+                for path in paths.as_view() { ld.arg(path.as_view()) }
+            } else { ld.arg(arg.as_view()) }
+        }
+    }
+    match ld.output("") {
+        Ok(result) => {
+            if !result.status.success() || !regular(binary) { return false }
+            match io.write_stderr(result.stderr.as_view()) { Ok(u) => {}; Err(e) => {} }
+            return true
+        }
+        Err(e) => return false
+    }
+}
+
+func compile_module(cfg: view[Driver], input: view[]u8, paths: edit[Vec[str.String]]) -> Result[i32, io.IoErr] {
+    path := unit_path(input, 0usize)
+    cc := object_command(cfg, true, "ir")
+    cc.arg(input)
+    cc.arg("-o")
+    cc.arg(path.as_view())
+    paths.push(path)
+    return invoke(cc)
+}
+
+func release_objects(cfg: view[Driver], units: view[Vec[str.String]], input: view[]u8, binary: view[]u8,
+                     paths: edit[Vec[str.String]], support: edit[Vec[str.String]]) -> Result[i32, io.IoErr] {
+    c_input := str.String.from(binary)
+    c_input.push_str(".i")
+    with scope := thread.scope() {
+        worker := scope.spawn(runtime_objects, cfg, true, units.len(), c_input.as_view(), support)
+        code := 0i32
+        if units.len() == 0usize { code = compile_module(cfg, input, paths)? } else { code = program_objects(cfg, true, units, input, paths)? }
+        if code != 0i32 { return Ok(code) }
+        match move worker {
+            Ok(handle) => return handle.get()
+            Err(e) => {}
+        }
+    }
+    return Ok(0i32)
+}
+
+func link_release(cfg: view[Driver], units: view[Vec[str.String]], input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+    marker := str.String.from(binary)
+    marker.push_str(".inputs.o")
+    io.write_file(marker.as_view(), "")?
+    cc := native_command(cfg, true)
+    cc.arg("-###")
+    cc.arg(marker.as_view())
+    link_flags(cfg, cc, binary)
+    paths := Vec[str.String].new()
+    support := Vec[str.String].new()
+    plan := empty_link_plan()
+    code := 0i32
+    match thread.spawn(probe_dev_link, cc, str.String.from(marker.as_view()), str.String.from(binary), true) {
+        Ok(worker) => {
+            // Always join, even if an object failed to compile.
+            result := release_objects(cfg, units, input, binary, paths, support)
+            plan = worker.join()
+            code = result?
+        }
+        Err(e) => { code = release_objects(cfg, units, input, binary, paths, support)? }
+    }
+    if code != 0i32 { return Ok(code) }
+    prepared := support.len() != 0usize
+    for path in support.as_view() { paths.push(str.String.from(path.as_view())) }
+    if prepared {
+        if run_linker(plan, marker.as_view(), binary, paths) { return Ok(0i32) }
+        discard_file(binary)
+        return link_objects(cfg, true, paths, binary)
+    }
+    linker := native_command(cfg, true)
+    for path in paths.as_view() { linker.arg(path.as_view()) }
+    return link_runtime(cfg, linker, binary)
+}

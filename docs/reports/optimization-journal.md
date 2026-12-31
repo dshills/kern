@@ -355,3 +355,62 @@ M4 passed the isolation and protocol tests, including nonblocking flags,
 explicit exit, output overflow, timeout after EOF, and supervisor counts.
 The M1 Pro passed four focused tests on the prototype. A clean Go
 bootstrap also verified the refreshed pin for the standard library.
+
+## 2026-12-31 · Release partitioning and aggregate lowering
+
+Integrated the [prototype experiments](selfhost-compile.md#release-builds-of-real-applications)
+with the parallel emitter. Smaller release programs now split work across
+LLVM processes, while grouping closely related functions and keeping
+large direct-call values in memory. macOS can prepare a native link
+while compilation runs. Unknown commands still go through Clang.
+
+### Isolating the parallel emitter
+
+Alternated serial and parallel LLVM text emission on the integrated
+prototype, with identical trimmed binaries at the same output path.
+These medians in ms precede the two correctness repairs below. Two
+warmups, then 12 pairs for krg, ten for Forge and three for the compiler.
+
+| Application | M4 Pro serial → parallel | Linux serial → parallel |
+| --- | ---: | ---: |
+| krg | 216.65 → 207.72 | 230.81 → 224.95 |
+| Forge | 201.06 → 198.76 | 244.86 → 241.47 |
+| Kern compiler | 2129 → 1981 | 2969 → 2810 |
+
+The small krg gain was noisy (8/12 and 7/12 wins respectively).
+Optimized builds now emit concurrently starting at four units. Debug
+retains the eight-unit threshold. Both respect the job limit.
+
+### Correctness findings
+
+A returned large Result still needs a tag when it controls owning
+output cleanup. Forwarding it without materializing the value produced
+an undefined LLVM reference. A new run fixture covers that path.
+Allocating large argument copies per call site also exhausted a recursive
+program's stack. Reusing storage by type and argument position within a
+frame passed the 6,000-level reproducer on Linux and macOS. A compiler
+test checks allocation count across 13 calls.
+
+### Integrated validation
+
+Both Linux and the M4 Pro passed 688 fixtures (1,358 executions each,
+one TSan-only skip, no QEMU or TSan coverage in these runs) and focused
+cache, parallel codegen, worker, link and property tests. Linux produced
+identical LLVM at all three stages and identical stage 2 and 3 binaries,
+with 168 compiler tests passing and zero live allocations. A separate
+Mac bootstrap from the Go seed and ksort and kzip oracle checks passed.
+
+[realworld.py](../../bench/dev/realworld.py) ran two warmups and eight
+measured rounds with a warm runtime cache and no application build cache.
+Each release verified the search output. Each development edit reused
+28/32 objects and omitted eight unaffected tests with the optional LLVM
+and LLD workers enabled. Wall-clock milliseconds, median and release range.
+
+| Machine | krg clean release | Failing edit | Repair |
+| --- | ---: | ---: | ---: |
+| Ryzen 7 9800X3D, Clang 18 | 219.91 (205.48–234.36) | 23.67 | 23.76 |
+| M4 Pro, Homebrew Clang 23 | 234.75 (217.01–251.29) | 105.05 | 107.20 |
+
+Both release medians meet 250 ms on this workload. The Mac still
+misses 25 ms for edits. An earlier M1 Pro prototype measured 258.19 ms
+release and 93.51/92.54 ms for edits before the final repairs.

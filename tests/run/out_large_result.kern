@@ -1,0 +1,44 @@
+//! phase: 6
+//! expect: output out_large_result
+// A forwarded Result has two consumers: the caller and the cleanup
+// branch which must drop the initialized output if the result is Err.
+module out_large_result
+struct Big { a: [40]u64; n: u64 }
+struct Token nocopy { id: u64 }
+impl Token { destructor(edit self) { print_str("drop "); print_u64(self.id); println() } }
+
+func pick(k: u64) -> Result[Big, u64] {
+    if k == 3u64 { return Err(9u64) }
+    var b: Big = zero()
+    b.n = k
+    return Ok(b)
+}
+
+func forward(o: out Token, k: u64) -> Result[Big, u64] {
+    o = Token { id: k }
+    return pick(k)
+}
+
+func local(o: out Token, k: u64) -> Result[Big, u64] {
+    r := pick(k)
+    o = Token { id: k }
+    return r
+}
+
+func check(k: u64) {
+    var a: Token
+    match forward(out a, k) {
+        Ok(v) => { print_u64(v.n); println() }
+        Err(e) => { print_u64(e); println(); return }
+    }
+}
+
+func check_local(k: u64) {
+    var b: Token
+    match local(out b, k) {
+        Ok(v) => { print_u64(v.n); println() }
+        Err(e) => { print_u64(e); println(); return }
+    }
+}
+
+func main() { for k in 2u64..4u64 { check(k); check_local(k) } }

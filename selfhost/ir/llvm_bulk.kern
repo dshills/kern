@@ -1,0 +1,240 @@
+// LLVM splits a first-class aggregate into its scalar fields. A record that
+// holds arrays then turns into thousands of values, and instruction selection
+// takes time quadratic in their number. In optimized hosted code, keep large
+// values in memory from the step that makes them to the one that stores them.
+module ir
+import "std/str"
+
+const BulkBytes: usize = 128usize
+
+func bulky(layouts: view[Vec[Layout]], ty: usize) -> bool {
+    return ty >= Aggregate && representation(layouts, ty).Size > BulkBytes
+}
+
+impl HostedCode {
+    func keeps_bulk(view self) -> bool {
+        return self.Optimized && !self.DebugInfo && !self.Profile && !self.Freestanding && !self.Wasm
+    }
+}
+
+impl Program {
+    // Return a large result through the caller's storage and pass a large
+    // argument as the address of a private copy. Only change the convention
+    // of a function whose every reference is a direct call.
+    func bulk_results(edit self, options: HostedCode) {
+        if !options.keeps_bulk() { return }
+        for layout in self.Layouts.as_view() {
+            // Packed fields need unaligned accesses throughout the program.
+            if layout.Packed { return }
+        }
+        other := Vec[bool].new()
+        other.resize(self.Funcs.len(), false)
+        for layout in self.Layouts.as_view() {
+            if layout.Destructor != 0usize { other.as_edit()[layout.Destructor - 1usize] = true }
+        }
+        for fn in self.Funcs.as_view() {
+            for s in fn.code.as_view() {
+                if s.op != Call && function_reference(s.op) { other.as_edit()[s.x] = true }
+            }
+        }
+        for i in 0usize..self.Funcs.len() {
+            large := bulky(self.Layouts, self.Funcs.get(i).Result)
+            inputs := Vec[bool].new()
+            for j in 0usize..self.Funcs.get(i).params {
+                slot := self.Funcs.get(i).Slots.as_view()[j]
+                inputs.push(!slot.Borrowed && !slot.Output && bulky(self.Layouts, slot.ty))
+            }
+            with fn := self.Funcs.at(i) {
+                fn.keeps_bulk = true
+                direct := i != self.Entry && !other.as_view()[i] && !fn.Imported && fn.CName.len() == 0usize &&
+                    fn.ClosureType == Void && !fn.TestWrapper
+                fn.bulk_result = direct && large && !fn.ReturnsAddress
+                if !direct { inputs.clear() }
+                fn.bulk_inputs = inputs
+            }
+        }
+    }
+}
+
+// Steps that can sit between a read and its use without changing memory.
+func leaves_memory(op: usize) -> bool {
+    return op == Literal || op == Load || op == Read || op == Move || op == SlotAddr || op == FieldPtr || op == Zero ||
+        op == Construct || op == Bytes || op == TableAddr || op == Length || op == AccessPart
+}
+
+impl Function {
+    func bulk_input(view self, j: usize) -> bool { return j < self.bulk_inputs.len() && self.bulk_inputs.as_view()[j] }
+
+    func bulk_argument(view self, s: Step, id: usize, funcs: view[Vec[Function]]) -> bool {
+        if !direct_call(s.op) { return false }
+        for j in 0usize..s.z {
+            if self.Args.as_view()[s.y + j] == id { return funcs.get(s.x).bulk_input(j) }
+        }
+        return false
+    }
+
+    // Find large values with a single use that can take them from memory.
+    // Emit nothing at the definition of such a value. Its user writes it
+    // straight into the destination with bulk_into.
+    func bulk_values(view self, layouts: view[Vec[Layout]], funcs: view[Vec[Function]]) -> Vec[bool] {
+        held := Vec[bool].new()
+        if !self.keeps_bulk { return held }
+        found := false
+        for s in self.code.as_view() { if bulky(layouts, s.ty) { found = true; break } }
+        if !found { return held }
+        uses := Vec[usize].new()
+        users := Vec[usize].new()
+        uses.resize(self.code.len(), 0usize)
+        users.resize(self.code.len(), 0usize)
+        for i in 0usize..self.code.len() {
+            s := self.code.as_view()[i]
+            mask := result_fields(s.op)
+            if mask == 8usize { return held }
+            if (mask & 1usize) != 0usize { bulk_use(uses, users, s.x, i) }
+            if (mask & 2usize) != 0usize { bulk_use(uses, users, s.y, i) }
+            if (mask & 4usize) != 0usize { bulk_use(uses, users, s.z, i) }
+            args := arg_range(s)
+            for j in 0usize..args[1usize] { bulk_use(uses, users, self.Args.as_view()[args[0usize] + j], i) }
+        }
+        // failed_outputs also reads the tag of a forwarded Result to
+        // decide whether to destroy initialized owning outputs.
+        inspect_result := false
+        if self.fallible_output(layouts) {
+            for j in 0usize..self.params {
+                if self.owns_output(layouts, j) { inspect_result = true; break }
+            }
+        }
+        held.resize(self.code.len(), false)
+        // Users follow definitions, so nested records resolve in one pass.
+        i := self.code.len()
+        while i != 0usize {
+            i = i - 1usize
+            s := self.code.as_view()[i]
+            if uses.as_view()[i] != 1usize || !bulky(layouts, s.ty) { continue }
+            j := users.as_view()[i]
+            user := self.code.as_view()[j]
+            if user.op == Return && inspect_result { continue }
+            final := ((user.op == Store || user.op == Write) && user.y == i) || (user.op == Return && self.bulk_result) ||
+                self.bulk_argument(user, i, funcs)
+            fresh := s.op == Zero || (s.op == Construct && s.y != 0usize) || (s.op == Call && funcs.get(s.x).bulk_result)
+            // A read must not move past a store to the same memory. Dropping
+            // the old value of a Write could also change what it reads.
+            stored := (s.op == Load || s.op == Read || s.op == Move) &&
+                (user.op == Store || direct_call(user.op) || (user.op == Write && !Owns(layouts, s.ty)) ||
+                 (user.op == Return && s.op != Read && !self.Slots.as_view()[s.x].Borrowed))
+            if stored {
+                for k in (i + 1usize)..j { if !leaves_memory(self.code.as_view()[k].op) { stored = false; break } }
+            }
+            if (fresh && (final || (user.op == Construct && held.as_view()[j]))) || (stored && final) {
+                held.as_edit()[i] = true
+            }
+        }
+        return held
+    }
+
+    func bulk_into(view self, o: edit[str.String], i: usize, dst: view[]u8, layouts: view[Vec[Layout]], held: view[]bool) {
+        s := self.code.as_view()[i]
+        size := representation(layouts, s.ty).Size
+        if len(held) == 0usize || !held[i] {
+            if size == 0usize { return }
+            o.push_str("  store ")
+            value(o, s.ty, i)
+            o.push_str(", ptr ")
+            o.push_str(dst)
+            o.push(10u8)
+            return
+        }
+        if s.op == Zero {
+            o.push_str("  call void @llvm.memset.p0.i64(ptr ")
+            o.push_str(dst)
+            ref(o, ", i8 0, i64 ", size)
+            o.push_str(", i1 false)\n")
+            return
+        }
+        if s.op == Construct {
+            array := layouts.get(s.ty - Aggregate).Kind == Fixed
+            for j in 0usize..s.y {
+                arg := self.Args.as_view()[s.x + j]
+                if representation(layouts, self.code.as_view()[arg].ty).Size == 0usize { continue }
+                field := str.String.from("%into")
+                field.push_u64(u64(i))
+                field.push(46u8)
+                field.push_u64(u64(j))
+                o.push_str("  ")
+                o.push_str(field.as_view())
+                ref(o, " = getelementptr inbounds %t", s.ty)
+                o.push_str(", ptr ")
+                o.push_str(dst)
+                o.push_str(", i32 0, i32 ")
+                if array { o.push_str("0, i32 ") }
+                o.push_u64(u64(j))
+                o.push(10u8)
+                self.bulk_into(o, arg, field.as_view(), layouts, held)
+            }
+            return
+        }
+        o.push_str("  call void @llvm.memcpy.p0.p0.i64(ptr ")
+        o.push_str(dst)
+        if s.op == Call { ref(o, ", ptr %bulk", i) } else if s.op == Read { ref(o, ", ptr %v", s.x) } else { ref(o, ", ptr %s", s.x) }
+        ref(o, ", i64 ", size)
+        o.push_str(", i1 false)\n")
+    }
+
+    // Give each large argument its own copy, as passing it by value would.
+    // The callee owns that copy and uses it as the parameter's storage.
+    func bulk_arguments(view self, o: edit[str.String], s: Step, layouts: view[Vec[Layout]], funcs: view[Vec[Function]], held: view[]bool) {
+        for j in 0usize..s.z {
+            if !funcs.get(s.x).bulk_input(j) { continue }
+            dst := str.String.new()
+            arg := self.Args.as_view()[s.y + j]
+            bulk_copy(dst, self.code.as_view()[arg].ty, j)
+            self.bulk_into(o, arg, dst.as_view(), layouts, held)
+        }
+    }
+
+    // Lower a step that consumes a held value, or returns through memory.
+    func bulk_step(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], held: view[]bool) -> bool {
+        if s.op == Return && self.bulk_result {
+            self.failed_outputs(o, i, s, layouts)
+            self.bulk_into(o, s.x, "%ret", layouts, held)
+            o.push_str("  ret void\n")
+            return true
+        }
+        if (s.op != Store && s.op != Write) || len(held) == 0usize || !held[s.y] { return false }
+        dst := str.String.from("%s")
+        if s.op == Write { dst = str.String.from("%v") }
+        dst.push_u64(u64(s.x))
+        ty := self.code.as_view()[s.y].ty
+        if s.op == Write && Owns(layouts, ty) {
+            ref(o, "  call void @drop.", ty)
+            ref(o, "(ptr %v", s.x)
+            o.push_str(")\n")
+        }
+        self.bulk_into(o, s.y, dst.as_view(), layouts, held)
+        return true
+    }
+}
+
+func bulk_use(uses: edit[Vec[usize]], users: edit[Vec[usize]], id: usize, user: usize) {
+    if id == 0usize { return }
+    with n := uses.at(id) { n = n + 1usize }
+    users.as_edit()[id] = user
+}
+
+// A private by-value argument lives from the copy immediately before
+// its call until that call returns. Calls in one frame cannot overlap.
+// Distinguish positions so f(x, x) still receives two independent copies.
+struct BulkSlot { ty: usize; position: usize }
+
+func reserve_bulk(slots: edit[Vec[BulkSlot]], ty: usize, position: usize) -> bool {
+    for slot in slots.as_view() {
+        if slot.ty == ty && slot.position == position { return false }
+    }
+    slots.push(BulkSlot { ty: ty, position: position })
+    return true
+}
+
+func bulk_copy(o: edit[str.String], ty: usize, j: usize) {
+    ref(o, "%copy", ty)
+    ref(o, ".", j)
+}

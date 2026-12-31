@@ -29,6 +29,92 @@ and printed the expected checksum. With matching bundled runtimes, a separate
 and new Linux test kits measured 363.93 and 364.00 ms respectively.
 The M1 Pro numbers below predate these changes.
 
+## Release builds of real applications
+
+On 31 December 2026 we compared `0b4ddc0` with prototype `cc4ddd9` on
+the same application sources from that experiment. The prototype links
+directly on macOS, splits smaller programs and keeps large values in
+memory. The host was an M4 Pro with Clang 23.1.8. Builds alternated
+between compilers after a warmup, with a warm runtime cache and no
+application cache. Other work was running on the machine, so compare
+within each row. Median milliseconds over seven pairs, or three for
+the last three rows. Every pair improved except one compiler rebuild.
+
+| Program | Before | After | Change in time | CPU before → after |
+| --- | ---: | ---: | ---: | ---: |
+| hello | 180 | 83 | −51% | 233 → 216 |
+| krg | 797 | 207 | −74% | 840 → 1,289 |
+| ksort | 511 | 212 | −58% | 566 → 773 |
+| kawk | 464 | 294 | −35% | 1,633 → 2,011 |
+| kdb | 473 | 169 | −65% | 519 → 726 |
+| kload | 325 | 185 | −43% | 381 → 419 |
+| kroute | 309 | 171 | −44% | 368 → 409 |
+| klisp | 442 | 182 | −59% | 497 → 650 |
+| ksearch | 327 | 153 | −52% | 375 → 461 |
+| kray | 351 | 170 | −53% | 408 → 446 |
+| kq | 351 | 154 | −57% | 400 → 497 |
+| kvm | 587 | 186 | −68% | 640 → 950 |
+| ksim | 568 | 183 | −67% | 619 → 923 |
+| kzip | 5,514 | 161 | −97% | 5,380 → 506 |
+| ksum | 2,244 | 555 | −76% | 2,245 → 1,949 |
+| Kern itself | 1,693 | 1,652 | −4% | 12,544 → 12,033 |
+
+CPU is the lowest total across a build. Most applications trade
+extra CPU for the shorter wait. Kawk, ksum and the compiler still
+miss a 250 ms target. In ksum one function inlines six
+hashing pipelines, and that single Clang job sets the pace.
+
+### What helped
+
+- **Linking directly.** Starting Clang to link took 75 ms, against
+  21 ms for its linker command without the unused LTO library. That
+  command and the runtime now overlap application compilation. All
+  ten applications compared had byte-identical executables, about
+  100 ms sooner.
+- **Splitting smaller programs.** Naive splitting ran 15% slower
+  overall and up to 2.9 times slower on klisp and BLAKE2s. LLVM had
+  lost private linkage, sole callers and callbacks. Grouping related
+  functions and importing accessors that return borrowed addresses
+  recovered that speed. The planner had overlooked those accessors
+  before, even in large programs.
+- **Keeping large values in memory.** Kzip returns an 11,652-byte
+  record that LLVM expanded into scalar values. See
+  [large values](../../selfhost/PLAN.md#large-values-in-release-llvm).
+
+### Execution speed
+
+Across 22 workloads from 13 applications, seven interleaved rounds gave
+geometric means of −1.0% wall time, −1.3% cycles and −0.8% instructions.
+All outputs matched. Cycles ranged from −12.3% (kload) to +4.2% (SHA-256
+in ksum). The SHA-256 instruction count did not change. Relinking
+the original objects in another order also cost 4.6%, and two of four
+new link orders matched the original within 0.2%, so we attribute that
+result to code layout. A dense krg regular expression stayed 1–2% slower
+in cycles across four link orders while executing 1% fewer
+instructions. Ksim's network workload ran 10.6% more instructions
+for 1.5% more cycles.
+
+Debug LLVM was byte-identical for the 15 applications and the compiler.
+We compiled split units of four applications for AArch64 and x86-64
+Linux and found no missing or duplicate symbols, but did not run
+them there. The direct link applies only to macOS.
+
+The integrated compiler also parallelizes LLVM emission and fixes large
+argument storage and fallible output cleanup. The current kzip initializes
+tables in place. See the [journal](optimization-journal.md) for subsequent
+measurements.
+
+### What did not help
+
+- Sharing constant table initializers between units had no effect.
+- Larger import limits and helper imports three levels deep matched
+  the smaller settings.
+- `inlinehint` and private linkage in the compiler build added 2.7 s
+  and 0.8 s of CPU time. Both now apply only to small programs.
+- Units of 1,000 or 1,500 instructions used more CPU without
+  finishing sooner. Group limits of 2,000 and 2,500 steps gave up the
+  klisp and BLAKE2s gains, and 8,000 did no better than 4,000.
+
 ## Release kits and first builds from source
 
 On 31 December 2026 we compared the previous `5002781` kits with

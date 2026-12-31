@@ -68,6 +68,11 @@ func test_unit_import_sites() {
     b.TestWrapper = false
     b.plan_imports(2usize, share[:], seen[:], copies[:], p.Layouts, opts, 0usize, plan.as_view())
     expect(copies[1usize] == 2usize)
+    // An accessor that returns a borrowed address is a call as well.
+    c := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    c.effect(CallAddr, 0usize, 0usize, 0usize, at)
+    c.plan_imports(4usize, share[:], seen[:], copies[:], p.Layouts, opts, 0usize, plan.as_view())
+    expect(copies[0usize] == 7usize)
 }
 
 // A single call between a loop header and its back edge may run many
@@ -105,6 +110,99 @@ func test_unit_import_loops() {
     fn.plan_imports(1usize, share[:], seen[:], copies[:], p.Layouts, opts, 0usize, plan.as_view())
     expect(copies[1usize] == 1usize && copies[3usize] == 1usize)
     expect(copies[0usize] == 0usize && copies[2usize] == 0usize && copies[4usize] == 0usize)
+}
+
+func group_program(sizes: view[]usize) -> Program {
+    p := New()
+    p.Layouts.push(NewLayout(Callback, "callback", 0usize, false))
+    at := zero[Span]()
+    for n in sizes {
+        fn := NewFunction(str.String.new(), 0usize, Void, 0usize)
+        entry := fn.label()
+        fn.start(entry, at)
+        for i in 1usize..n { fn.literal(U64, 1u64, false, at) }
+        p.Funcs.push(fn)
+    }
+    return p
+}
+
+// Keep a sole callee with its caller, whether the call returns a value or
+// a borrowed address. Shared helpers can move, as callers import them.
+func test_unit_call_groups() {
+    sizes := [100usize, 200usize, 300usize, 20usize]
+    p := group_program(sizes[:])
+    at := zero[Span]()
+    with fn := p.Funcs.at(0usize) {
+        fn.effect(Call, 1usize, 0usize, 0usize, at)
+        fn.effect(Call, 3usize, 0usize, 0usize, at)
+    }
+    with fn := p.Funcs.at(1usize) {
+        fn.effect(CallAddr, 2usize, 0usize, 0usize, at)
+        fn.effect(Call, 3usize, 0usize, 0usize, at)
+    }
+    roots := p.call_groups(2usize, sizes[:], sizes[:])
+    want := [0usize, 0usize, 0usize, 3usize]
+    for i in 0usize..4usize { expect(group_root(roots.as_view(), i) == want[i]) }
+    // Debug builds do not inline, so they keep every body separate.
+    none := Vec[usize].new()
+    plain := p.call_groups(2usize, sizes[:], none.as_view())
+    for i in 0usize..4usize { expect(plain.as_view()[i] == i) }
+    // A group cannot outgrow its limit. The first of two calls wins.
+    large := [100usize, 200usize, GroupWork, 20usize]
+    capped := p.call_groups(2usize, large[:], sizes[:])
+    expect(group_root(capped.as_view(), 1usize) == 0usize)
+    expect(group_root(capped.as_view(), 2usize) == 2usize)
+}
+
+// Passing a function joins the caller, the body it passes and the callee,
+// even when each has other references.
+func test_unit_callback_groups() {
+    sizes := [100usize, 200usize, 300usize, 100usize]
+    p := group_program(sizes[:])
+    at := zero[Span]()
+    with fn := p.Funcs.at(0usize) {
+        body := fn.emit(Op(FunctionRef, Aggregate, 2usize, 0usize, 0usize, at))
+        fn.Args.push(body)
+        fn.effect(Call, 1usize, 0usize, 1usize, at)
+    }
+    with fn := p.Funcs.at(3usize) {
+        fn.effect(Call, 1usize, 0usize, 0usize, at)
+        fn.effect(Call, 2usize, 0usize, 0usize, at)
+    }
+    roots := p.call_groups(2usize, sizes[:], sizes[:])
+    expect(group_root(roots.as_view(), 1usize) == 0usize)
+    expect(group_root(roots.as_view(), 2usize) == 0usize)
+}
+
+// An accessor brings its short helper into the importing unit. The owner
+// already has the body, and a longer helper stays behind.
+func test_unit_import_helpers() {
+    sizes := [100usize, 20usize, 20usize, 65usize]
+    p := group_program(sizes[:])
+    at := zero[Span]()
+    with fn := p.Funcs.at(1usize) {
+        fn.effect(CallAddr, 2usize, 0usize, 0usize, at)
+        fn.effect(Call, 3usize, 0usize, 0usize, at)
+    }
+    part := partition(3usize)
+    for unit in [0usize, 1usize, 2usize, 1usize] { part.owners.push(unit) }
+    part.copies.resize(4usize, 0usize)
+    part.copies.as_edit()[1usize] = 5usize
+    p.import_helpers(part, sizes[:])
+    expect(part.copies.as_view()[2usize] == 1usize)
+    expect(part.copies.as_view()[3usize] == 0usize)
+}
+
+// Internal linkage is safe only when no other unit can name the body.
+func test_unit_private_body() {
+    part := partition(2usize)
+    part.small = true
+    for mask in [0usize, 2usize, 3usize, 2usize] { part.targets.push(mask) }
+    for mask in [0usize, 0usize, 0usize, 1usize] { part.copies.push(mask) }
+    expect(part.private_body(1usize, 0usize) && part.private_body(1usize, 1usize))
+    expect(!part.private_body(1usize, 2usize) && !part.private_body(1usize, 3usize))
+    part.small = false
+    expect(!part.private_body(1usize, 1usize))
 }
 
 // The copied body, not just its owner, needs the target of its call,

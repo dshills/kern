@@ -1,0 +1,53 @@
+module resolve
+import "std/io"
+import "std/str"
+
+func release_job(extra: view[]u8) -> Vec[str.String] {
+    line := str.String.from(" \"/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld\" \"-demangle\" \"-lto_library\" \"/opt/homebrew/Cellar/llvm/23/lib/libLTO.dylib\" ")
+    line.push_str(extra)
+    line.push_str("\"-dynamic\" \"-arch\" \"arm64\" \"-platform_version\" \"macos\" \"27.2.0\" \"27.2\" \"-syslibroot\" \"/sdk\" \"-mllvm\" \"-enable-linkonceodr-outlining\" \"-o\" \"/out\" \"/in.o\" \"-lpthread\" \"-lm\" \"-lSystem\" \"/opt/homebrew/Cellar/llvm/23/lib/clang/23/lib/darwin/libclang_rt.osx.a\"")
+    return link_job(line.as_view(), "/in.o", "/out")
+}
+
+// Only the exact optimized job may drop its LTO library. A debug job or
+// one with another plugin needs whatever Clang asked for.
+func test_brew_release_job() {
+    args := release_job("")
+    expect(args.len() == 22usize && brew_release_job(args, "/in.o"))
+    expect(!brew_release_job(args, "/other.o"))
+    with last := args.at(21usize) { last.clear(); last.push_str("/plugin.bc") }
+    expect(!brew_release_job(args, "/in.o"))
+    debug := release_job("\"-no_deduplicate\" ")
+    expect(debug.len() == 23usize && !brew_release_job(debug, "/in.o"))
+}
+
+// A runtime source or a bitcode object must go through Clang.
+func test_native_objects() {
+    paths := Vec[str.String].new()
+    expect(!native_objects(paths))
+    match io.make_temp_dir("kern-native-link-") {
+        Err(e) => expect(false)
+        Ok(root) => {
+            object := io.join(root.as_view(), "a.o")
+            source := io.join(root.as_view(), "rt.c")
+            var header: [32]u8 = zero()
+            header[0usize] = 207u8
+            header[1usize] = 250u8
+            header[2usize] = 237u8
+            header[3usize] = 254u8
+            header[12usize] = 1u8
+            match io.write_file(object.as_view(), header[:]) { Ok(u) => {}; Err(e) => expect(false) }
+            match io.write_file(source.as_view(), "int kern_runtime_source_text(void);\n") { Ok(u) => {}; Err(e) => expect(false) }
+            paths.push(str.String.from(object.as_view()))
+            expect(native_objects(paths))
+            // The linker never runs without a recognized plan.
+            plan := empty_link_plan()
+            expect(!run_linker(plan, "/in.o", "/out", paths))
+            paths.push(str.String.from(source.as_view()))
+            expect(!native_objects(paths))
+            with path := paths.at(1usize) { path.push_str(".missing") }
+            expect(!native_objects(paths))
+            match io.remove_dir_all(root.as_view()) { Ok(u) => {}; Err(e) => {} }
+        }
+    }
+}

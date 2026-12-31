@@ -329,6 +329,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
         libraries.push(true)
         program.library_sites(libraries.as_view())
+        program.bulk_results(options)
     }
     if split {
         jobs := 0usize

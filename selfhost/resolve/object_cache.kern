@@ -613,7 +613,7 @@ func object_worker(cfg: view[Driver], release: bool, units: view[Vec[str.String]
 }
 
 func program_objects(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8,
-                     linker: edit[process.Command]) -> Result[i32, io.IoErr] {
+                     paths: edit[Vec[str.String]]) -> Result[i32, io.IoErr] {
     job := str.String.new()
     if cfg.cache.len() != 0usize {
         dir := io.join(cfg.cache.as_view(), "kern-llvm-v1")
@@ -639,8 +639,7 @@ func program_objects(cfg: view[Driver], release: bool, units: view[Vec[str.Strin
     }
     // Keep link order independent of completion order.
     for i in 0usize..units.len() {
-        path := unit_path(input, i)
-        linker.arg(path.as_view())
+        paths.push(unit_path(input, i))
     }
     return Ok(0i32)
 }
@@ -653,7 +652,9 @@ func runtime_cache_enabled() -> bool {
 }
 
 func link_units(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+    if direct_release(cfg, release) { return link_release(cfg, units, input, binary) }
     linker := native_command(cfg, release)
+    objects := Vec[str.String].new()
     support := Vec[str.String].new()
     c_input := str.String.from(binary)
     c_input.push_str(".i")
@@ -669,7 +670,7 @@ func link_units(cfg: view[Driver], release: bool, units: view[Vec[str.String]], 
         // joins the worker before cleanup even if an LLVM job fails.
         with scope := thread.scope() {
             worker := scope.spawn(runtime_objects, cfg, release, units.len(), c_input.as_view(), support)
-            code := program_objects(cfg, release, units, input, linker)?
+            code := program_objects(cfg, release, units, input, objects)?
             if code != 0i32 { return Ok(code) }
             match move worker {
                 Ok(handle) => {
@@ -680,9 +681,10 @@ func link_units(cfg: view[Driver], release: bool, units: view[Vec[str.String]], 
             }
         }
     } else {
-        code := program_objects(cfg, release, units, input, linker)?
+        code := program_objects(cfg, release, units, input, objects)?
         if code != 0i32 { return Ok(code) }
     }
+    for path in objects.as_view() { linker.arg(path.as_view()) }
     if support.len() == 0usize { return link_runtime(cfg, linker, binary) }
     for path in support.as_view() { linker.arg(path.as_view()) }
     return finish_link(cfg, linker, binary)

@@ -1,0 +1,180 @@
+module ir
+import "std/str"
+
+// make returns a large record, take receives one by value, and main moves
+// a record from the first to the second through a local.
+func bulk_program(escapes: bool, stores: bool) -> Program {
+    p := New()
+    p.Files.push(Source("demo.kern", "func main() {}"))
+    array := NewLayout(Fixed, "bytes", 4096usize, false)
+    array.Fields.push(Byte)
+    array.ABI = array.measure(p.Layouts)
+    p.Layouts.push(array)
+    batch := NewLayout(Record, "Batch", 2usize, false)
+    batch.Fields.push(Aggregate)
+    batch.Fields.push(U64)
+    batch.ABI = batch.measure(p.Layouts)
+    p.Layouts.push(batch)
+    ty := Aggregate + 1usize
+    at := Span { Start: 0usize, End: 14usize }
+
+    main := NewFunction(str.String.from("demo.main"), 0usize, Void, 0usize)
+    main.Declaration = at
+    local := main.slot(1usize, ty)
+    entry := main.label()
+    main.start(entry, at)
+    made := main.emit(Op(Call, ty, 1usize, 0usize, 0usize, at))
+    main.effect(Store, local, made, 0usize, at)
+    read := main.emit(Op(Load, ty, local, 0usize, 0usize, at))
+    if stores {
+        empty := main.emit(Op(Zero, ty, 0usize, 0usize, 0usize, at))
+        main.effect(Store, local, empty, 0usize, at)
+    }
+    main.Args.push(read)
+    main.effect(Call, 2usize, 0usize, 1usize, at)
+    main.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(main)
+
+    maker := NewFunction(str.String.from("demo.make"), 0usize, ty, 0usize)
+    maker.Declaration = at
+    first := maker.label()
+    maker.start(first, at)
+    bytes := maker.emit(Op(Zero, Aggregate, 0usize, 0usize, 0usize, at))
+    count := maker.literal(U64, 7u64, false, at)
+    maker.Args.push(bytes)
+    maker.Args.push(count)
+    record := maker.emit(Op(Construct, ty, 0usize, 2usize, 0usize, at))
+    maker.effect(Return, record, 0usize, 0usize, at)
+    p.Funcs.push(maker)
+
+    taker := NewFunction(str.String.from("demo.take"), 0usize, Void, 1usize)
+    taker.Declaration = at
+    taker.slot(2usize, ty)
+    start := taker.label()
+    taker.start(start, at)
+    taker.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(taker)
+    if escapes {
+        kind := NewLayout(Callback, "callback", 1usize, false)
+        kind.Fields.push(ty)
+        kind.Fields.push(Void)
+        kind.ABI = kind.measure(p.Layouts)
+        p.Layouts.push(kind)
+        with fn := p.Funcs.at(0usize) {
+            end := fn.code.pop()
+            fn.emit(Op(FunctionRef, Aggregate + 2usize, 2usize, 0usize, 0usize, at))
+            fn.effect(Return, 0usize, 0usize, 0usize, at)
+        }
+    }
+    p.Entry = 0usize
+    return p
+}
+
+func bulk_text(p: edit[Program], options: HostedCode) -> str.String {
+    p.bulk_results(options)
+    text := str.String.new()
+    p.llvm(text, options, "", "aarch64-apple-macosx")
+    return text
+}
+
+func bulk_has(text: view[str.String], needle: view[]u8) -> bool {
+    with bytes := text.as_view() { return llvm_position(bytes, needle) < len(bytes) }
+}
+
+func optimized_code() -> HostedCode {
+    options := zero[HostedCode]()
+    options.Optimized = true
+    options.StackBytes = 65536u64
+    return options
+}
+
+// No step may carry the record as a value. The result is written field by
+// field into the caller's storage and each argument gets its own copy.
+func test_bulk_lowering() {
+    p := bulk_program(false, false)
+    text := bulk_text(p, optimized_code())
+    expect(p.Funcs.get(1usize).bulk_result && p.Funcs.get(2usize).bulk_input(0usize))
+    expect(bulk_has(text, "getelementptr inbounds %t13, ptr %ret, i32 0, i32 0"))
+    expect(bulk_has(text, "call void @llvm.memset.p0.i64("))
+    expect(bulk_has(text, "call void @llvm.memcpy.p0.p0.i64(ptr %copy"))
+    expect(!bulk_has(text, "load %t13"))
+    expect(!bulk_has(text, "store %t13"))
+    expect(!bulk_has(text, "insertvalue %t13"))
+}
+
+// A store between the read and the call can replace the source, so the
+// value has to be read where the program reads it.
+func test_bulk_order() {
+    p := bulk_program(false, true)
+    p.bulk_results(optimized_code())
+    held := p.Funcs.get(0usize).bulk_values(p.Layouts, p.Funcs)
+    seen := false
+    for i in 0usize..held.len() {
+        if p.Funcs.get(0usize).code.as_view()[i].op == Load {
+            seen = true
+            expect(!held.as_view()[i])
+        }
+    }
+    expect(seen)
+}
+
+// An indirect caller only knows the ordinary convention. Debug and other
+// special builds keep that convention for every function.
+func test_bulk_convention() {
+    p := bulk_program(true, false)
+    p.bulk_results(optimized_code())
+    expect(p.Funcs.get(1usize).bulk_result && !p.Funcs.get(2usize).bulk_input(0usize))
+    for k in 0usize..5usize {
+        options := optimized_code()
+        if k == 0usize { options.Optimized = false }
+        if k == 1usize { options.DebugInfo = true }
+        if k == 2usize { options.Profile = true }
+        if k == 3usize { options.Freestanding = true }
+        if k == 4usize { options.Wasm = true }
+        q := bulk_program(false, false)
+        q.bulk_results(options)
+        expect(!q.Funcs.get(0usize).keeps_bulk && !q.Funcs.get(1usize).bulk_result && !q.Funcs.get(2usize).bulk_input(0usize))
+    }
+    // Packed fields need unaligned accesses, which bulk copies assume away.
+    r := bulk_program(false, false)
+    with layout := r.Layouts.at(1usize) { layout.Packed = true }
+    r.bulk_results(optimized_code())
+    expect(!r.Funcs.get(0usize).keeps_bulk && !r.Funcs.get(1usize).bulk_result)
+}
+
+// A recursive function with many call sites must not reserve a full
+// argument copy for each call. Reuse storage across calls, never within one.
+func test_bulk_copy_slots() {
+    slots := Vec[BulkSlot].new()
+    expect(reserve_bulk(slots, Aggregate, 0usize))
+    expect(reserve_bulk(slots, Aggregate, 1usize))
+    expect(reserve_bulk(slots, Aggregate + 1usize, 0usize))
+    expect(!reserve_bulk(slots, Aggregate, 0usize))
+    p := bulk_program(false, false)
+    with fn := p.Funcs.at(0usize) {
+        end := fn.code.pop()
+        at := fn.Declaration
+        for i in 0usize..12usize {
+            arg := fn.emit(Op(Zero, Aggregate + 1usize, 0usize, 0usize, 0usize, at))
+            start := fn.Args.len()
+            fn.Args.push(arg)
+            fn.effect(Call, 2usize, start, 1usize, at)
+        }
+        fn.effect(Return, 0usize, 0usize, 0usize, at)
+    }
+    text := bulk_text(p, optimized_code())
+    count := 0usize
+    with data := text.as_view() {
+        start := 0usize
+        for i in 0usize..len(data) {
+            if data[i] != 10u8 { continue }
+            with line := data[start:i] {
+                if str.starts_with(line, "  %copy") && llvm_position(line, " = alloca ") < len(line) {
+                    count = count + 1usize
+                }
+            }
+            start = i + 1usize
+        }
+    }
+    expect(count == 1usize)
+}

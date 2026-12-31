@@ -5,6 +5,7 @@ import "std/str"
 
 struct Partition nocopy {
     count: usize
+    small: bool // Recover whole-module inlining despite the split.
     owners: Vec[usize]
     copies: Vec[usize] // Per-function bit mask of units that import the body.
     // Each bit identifies a unit that references the corresponding symbol.
@@ -13,7 +14,7 @@ struct Partition nocopy {
 }
 
 func partition(count: usize) -> Partition {
-    return Partition { count: count, owners: Vec[usize].new(), copies: Vec[usize].new(),
+    return Partition { count: count, small: false, owners: Vec[usize].new(), copies: Vec[usize].new(),
         targets: Vec[usize].new(), files: Vec[usize].new(), tables: Vec[usize].new(), hosts: Vec[usize].new(),
         indirect: Vec[usize].new(), constructors: Vec[usize].new(), adapters: Vec[usize].new() }
 }
@@ -36,6 +37,14 @@ impl Partition {
 
     func imports(view self, unit: usize, id: usize) -> bool {
         return self.copies.len() != 0usize && (self.copies.as_view()[id] & (1usize << u32(unit))) != 0usize
+    }
+
+    // Every reference sits in the owner's unit, so LLVM can treat the body
+    // like one in a whole-program module: inline its last call, drop it and
+    // specialize its arguments.
+    func private_body(view self, unit: usize, id: usize) -> bool {
+        return self.small && self.copies.as_view()[id] == 0usize &&
+            (self.targets.as_view()[id] | (1usize << u32(unit))) == (1usize << u32(unit))
     }
 
     func collect_references(edit self, fn: view[Function], layouts: view[Vec[Layout]], mask: usize, sites: edit[CallSites]) {
@@ -176,7 +185,7 @@ impl Program {
     func emit_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: edit[Partition], expansion: own Vec[Expansion], jobs: usize) {
         sites := self.plan_declarations(part)
         sites.expansion = expansion
-        if jobs < 2usize || part.count < 8usize {
+        if jobs < 2usize || part.count < 4usize || (!options.Optimized && part.count < 8usize) {
             for i in 0usize..part.count {
                 text := str.String.new()
                 self.llvm_part(text, options, trim_prefix, target, i, part, sites)
@@ -240,22 +249,28 @@ impl Function {
         return true
     }
 
+    // Walking backwards, a back edge covers the steps down to its target.
+    // The earliest target seen so far handles nested and disjoint loops.
+    func loop_head(view self, s: Step, head: usize) -> usize {
+        first := head
+        if s.op == Jump && self.labels.as_view()[s.x] < first { first = self.labels.as_view()[s.x] }
+        if s.op == Branch {
+            if self.labels.as_view()[s.y] < first { first = self.labels.as_view()[s.y] }
+            if self.labels.as_view()[s.z] < first { first = self.labels.as_view()[s.z] }
+        }
+        return first
+    }
+
     func plan_imports(view self, mask: usize, share: view[]usize, seen: edit[]usize, copies: edit[]usize,
                       layouts: view[Vec[Layout]], options: HostedCode, id: usize, plan: view[]Expansion) {
         limits := self.inline_limits(layouts, options)
-        // Walk backwards. A back edge covers the steps down to its target.
-        // The earliest target seen so far handles nested and disjoint loops.
         i := self.code.len()
         head := i
         while i != 0usize {
             i = i - 1usize
             s := self.code.as_view()[i]
-            if s.op == Jump && self.labels.as_view()[s.x] < head { head = self.labels.as_view()[s.x] }
-            if s.op == Branch {
-                if self.labels.as_view()[s.y] < head { head = self.labels.as_view()[s.y] }
-                if self.labels.as_view()[s.z] < head { head = self.labels.as_view()[s.z] }
-            }
-            if s.op != Call || share[s.x] == 0usize || (copies[s.x] & mask) != 0usize { continue }
+            head = self.loop_head(s, head)
+            if !direct_call(s.op) || share[s.x] == 0usize || (copies[s.x] & mask) != 0usize { continue }
             if self.retain_call(i, s, limits, layouts, id, plan) { continue }
             if i < head && share[s.x] > SingleSiteSteps && (seen[s.x] & mask) == 0usize {
                 seen[s.x] = seen[s.x] | mask
@@ -265,6 +280,18 @@ impl Function {
         }
     }
 }
+
+// CallAddr returns a borrowed address, as most container accessors do.
+func direct_call(op: usize) -> bool { return op == Call || op == CallAddr }
+
+func group_root(roots: view[]usize, id: usize) -> usize {
+    i := id
+    while roots[i] != i { i = roots[i] }
+    return i
+}
+
+const HelperSteps: usize = 64usize
+const GroupWork: usize = 4000usize
 
 struct UnitWork { id: usize; cost: usize }
 
@@ -299,7 +326,7 @@ impl Program {
         if len(share) == 0usize { return cost }
         cost = cost + self.Funcs.get(id).labels.len() * 4usize
         for s in self.Funcs.get(id).code.as_view() {
-            if s.op != Call || share[s.x] == 0usize { continue }
+            if !direct_call(s.op) || share[s.x] == 0usize { continue }
             steps := share[s.x]
             if steps > 128usize { steps = 128usize }
             cost = cost + steps / 4usize
@@ -314,16 +341,98 @@ impl Program {
         return cost
     }
 
+    func passes_callback(view self, id: usize, s: Step) -> bool {
+        if !direct_call(s.op) { return false }
+        with fn := self.Funcs.get(id) {
+            for j in 0usize..s.z {
+                ty := fn.code.as_view()[fn.Args.as_view()[s.y + j]].ty
+                if ty < Aggregate { continue }
+                kind := self.Layouts.get(ty - Aggregate).Kind
+                if kind == Callback || kind == Closure { return true }
+            }
+        }
+        return false
+    }
+
+    // Splitting a call from its only caller, or from a loop, hides the body
+    // from LLVM when it is too large to import. Join such functions while
+    // the group still fits in one unit's share of the work. Strongest ties
+    // first: a sole reference in a loop, any sole reference, then loops.
+    func call_groups(view self, count: usize, costs: view[]usize, share: view[]usize) -> Vec[usize] {
+        roots := Vec[usize].new()
+        for i in 0usize..self.Funcs.len() { roots.push(i) }
+        if len(share) == 0usize { return roots }
+        uses := Vec[usize].new()
+        uses.resize(self.Funcs.len(), 0usize)
+        loads := Vec[usize].new()
+        loads.extend(costs)
+        limit := 0usize
+        for i in 0usize..self.Funcs.len() {
+            limit = limit + costs[i]
+            if self.Funcs.get(i).Omitted { continue }
+            for s in self.Funcs.get(i).code.as_view() {
+                if function_reference(s.op) { with n := uses.at(s.x) { n = n + 1usize } }
+            }
+        }
+        limit = limit / (count * 4usize)
+        if limit < GroupWork { limit = GroupWork }
+        for pass in 0usize..4usize {
+            for i in 0usize..self.Funcs.len() {
+                if self.Funcs.get(i).Omitted { continue }
+                k := self.Funcs.get(i).code.len()
+                head := k
+                while k != 0usize {
+                    k = k - 1usize
+                    s := self.Funcs.get(i).code.as_view()[k]
+                    head = self.Funcs.get(i).loop_head(s, head)
+                    // LLVM must see the caller, the body it passes and every
+                    // callee along the way to inline a callback.
+                    passes := s.op == FunctionRef || s.op == MakeClosure || self.passes_callback(i, s)
+                    if (!direct_call(s.op) && !passes) || s.x == i || self.Funcs.get(s.x).Imported { continue }
+                    sole := passes || uses.as_view()[s.x] == 1usize
+                    large := share[s.x] == 0usize || share[s.x] > SingleSiteSteps
+                    rank := 3usize
+                    if passes || (sole && k >= head) { rank = 0usize } else if sole { rank = 1usize } else if k >= head { rank = 2usize }
+                    if rank != pass || (!sole && !large) { continue }
+                    a := group_root(roots.as_view(), i)
+                    b := group_root(roots.as_view(), s.x)
+                    load := loads.as_view()[a] + loads.as_view()[b]
+                    if a == b || load > limit { continue }
+                    // The lower ID stays the root to keep the order stable.
+                    if b < a { a = b; b = group_root(roots.as_view(), i) }
+                    roots.as_edit()[b] = a
+                    loads.as_edit()[a] = load
+                }
+            }
+        }
+        return roots
+    }
+
     func balance_units(view self, part: edit[Partition], share: view[]usize) {
+        costs := Vec[usize].new()
+        for i in 0usize..self.Funcs.len() {
+            if self.Funcs.get(i).Omitted { costs.push(0usize) } else { costs.push(self.unit_cost(i, share)) }
+        }
+        roots := self.call_groups(part.count, costs.as_view(), share)
+        groups := Vec[usize].new()
+        groups.resize(self.Funcs.len(), 0usize)
+        pinned := Vec[bool].new()
+        pinned.resize(self.Funcs.len(), false)
+        for i in 0usize..self.Funcs.len() {
+            root := group_root(roots.as_view(), i)
+            with load := groups.at(root) { load = load + costs.as_view()[i] }
+            if i == self.Entry || self.Funcs.get(i).CName.len() != 0usize { with pin := pinned.at(root) { pin = true } }
+        }
         work := Vec[UnitWork].new()
         loads := Vec[usize].new()
         loads.resize(part.count, 0usize)
-        part.owners.resize(self.Funcs.len(), 0usize)
+        homes := Vec[usize].new()
+        homes.resize(self.Funcs.len(), 0usize)
         for i in 0usize..self.Funcs.len() {
-            if self.Funcs.get(i).Omitted { continue }
-            cost := self.unit_cost(i, share)
+            if roots.as_view()[i] != i || self.Funcs.get(i).Omitted { continue }
+            cost := groups.as_view()[i]
             // Reserve every pinned body before assigning any movable one.
-            if i == self.Entry || self.Funcs.get(i).CName.len() != 0usize {
+            if pinned.as_view()[i] {
                 with load := loads.at(0usize) { load = load + cost }
             } else { work.push(UnitWork { id: i, cost: cost }) }
         }
@@ -335,8 +444,25 @@ impl Program {
             for j in 1usize..part.count {
                 if loads.as_view()[j] < loads.as_view()[best] { best = j }
             }
-            part.owners.as_edit()[item.id] = best
+            homes.as_edit()[item.id] = best
             with load := loads.at(best) { load = load + item.cost }
+        }
+        for i in 0usize..self.Funcs.len() {
+            part.owners.push(homes.as_view()[group_root(roots.as_view(), i)])
+        }
+    }
+
+    // An imported accessor is only as good as the short helper it calls.
+    // Bring that helper along to the same units. One level is enough.
+    func import_helpers(view self, part: edit[Partition], share: view[]usize) {
+        for i in 0usize..self.Funcs.len() {
+            mask := part.copies.as_view()[i]
+            if mask == 0usize { continue }
+            for s in self.Funcs.get(i).code.as_view() {
+                if !direct_call(s.op) || share[s.x] == 0usize || share[s.x] > HelperSteps { continue }
+                held := part.copies.as_view()[s.x] | (1usize << u32(part.owners.as_view()[s.x]))
+                part.copies.as_edit()[s.x] = part.copies.as_view()[s.x] | (mask ^ (mask & held))
+            }
         }
     }
 
@@ -353,15 +479,21 @@ impl Program {
                 live = live + 1usize
             }
         }
-        if live < 32usize || total < 24000usize { return }
+        floor := 24000usize
+        if options.Optimized { floor = 2000usize }
+        if live < 32usize || total < floor { return }
         size := 16000usize
-        if options.Optimized { size = 6000usize }
+        if options.Optimized { size = 2500usize }
         count := (total + size - 1usize) / size
         // The caller caps jobs at 16, so each unit fits in a single mask.
         if count > jobs { count = jobs }
         if count < 2usize { return }
 
         part := partition(count)
+        // In one module, private linkage makes a body cheaper to inline.
+        // Restore it where possible and hint the short bodies that lose it.
+        // Both add too much LLVM work to a large program.
+        part.small = options.Optimized && total < 24000usize
         // Estimate potential inlining before assigning callers to units.
         // Zero denotes a body that callers cannot import.
         share := Vec[usize].new()
@@ -389,6 +521,7 @@ impl Program {
                 self.Funcs.get(i).plan_imports(mask, share.as_view(), seen.as_edit(), part.copies.as_edit(), self.Layouts, options, i, expansion.as_view())
             }
         }
-        self.emit_units(units, options, trim_prefix, target, part, expansion, 1usize)
+        if options.Optimized { self.import_helpers(part, share.as_view()) }
+        self.emit_units(units, options, trim_prefix, target, part, expansion, jobs)
     }
 }
