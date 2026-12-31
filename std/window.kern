@@ -28,8 +28,9 @@
 // must be the one given to new; any other is WrongSize, and that push changes
 // nothing. Another buffer of the same length cannot be told apart. Do not
 // swap or change the storage while samples are held in it: push would take
-// away values that were never added. That is memory safe, but the sum is
-// wrong from then on, and could in time trap on overflow.
+// away values that were never added. This can corrupt the sum. For Rms,
+// subtracting a larger square than the total can trap on the very next
+// push because the unsigned sum would underflow.
 //
 // Rms is the level of an audio or sensor signal, and follows the same rules:
 //

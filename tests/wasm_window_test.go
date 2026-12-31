@@ -281,7 +281,7 @@ func TestWasmWindow(t *testing.T) {
 	testWasmStdLibrary(t, wasmWindowLibrary, wasmWindowHost)
 }
 
-// Rms takes each op as an i32: an i16 sample to push, or 65536 to clear.
+// Rms takes each op as an i32: an i16 sample, 65536 to clear, or 65537 for a wrong-size push.
 const wasmWindowRmsLibrary = `module lib
 import "std/window"
 
@@ -302,6 +302,20 @@ func do_rms(buf: RawPtr[i16], cap: usize, ops: RawPtr[i32], n: usize, meta: RawP
                 unsafe { with s := ptr_view_seq(ops, n) { op = s[i] } }
                 if op == 65536i32 {
                     w.clear()
+                } else if op == 65537i32 {
+                    // Pass a shorter slice of the actual storage. The next
+                    // eviction also checks that the refused push wrote nothing.
+                    if cap == 0usize { return 3u32 }
+                    unsafe {
+                        with storage := ptr_edit_seq(buf, cap) {
+                            match w.push(storage[0usize:cap - 1usize], 123i16) {
+                                Ok(u) => return 4u32
+                                Err(e) => {
+                                    if e.want != cap || e.have != cap - 1usize { return 5u32 }
+                                }
+                            }
+                        }
+                    }
                 } else {
                     unsafe {
                         with storage := ptr_edit_seq(buf, cap) {
@@ -347,7 +361,7 @@ const [path, arch] = process.argv.slice(1);
 const word = arch === "wasm64" ? BigInt : Number;
 const lib = openLibrary(new WebAssembly.Module(readFileSync(path)), {rms_ops: Array(6).fill("usize")}, arch, {rms_ops: "u32"});
 
-const LOW = -32768, HIGH = 32767, CLEAR = 65536, GUARD = 0x5a5a, MAX_CAP = 17, MAX_OPS = 256;
+const LOW = -32768, HIGH = 32767, CLEAR = 65536, WRONG = 65537, GUARD = 0x5a5a, MAX_CAP = 17, MAX_OPS = 256;
 const meta = lib.reserve(28 * MAX_OPS + 2 * (MAX_CAP + 2));
 const levels = meta + word(16 * MAX_OPS), ops = levels + word(8 * MAX_OPS), guard = ops + word(4 * MAX_OPS);
 const at = (ptr, bytes, align) => {
@@ -368,7 +382,7 @@ function check(cap, stream) {
   const metaView = at(meta, 16 * stream.length, 8), levelView = at(levels, 8 * stream.length, 8);
   let held = [];
   stream.forEach((x, i) => {
-    held = x === CLEAR || cap === 0 ? [] : [...held, BigInt(x)].slice(-cap);
+    if (x !== WRONG) held = x === CLEAR || cap === 0 ? [] : [...held, BigInt(x)].slice(-cap);
     const n = held.length, squares = held.reduce((sum, v) => sum + v * v, 0n);
     const step = "cap " + cap + " step " + i + " op " + x;
     const flags = (n === cap ? 1n : 0n) | (n > 0 ? 2n : 0n);
@@ -385,6 +399,7 @@ function check(cap, stream) {
 let seed = 0x9e3779b9;
 const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 16;
 for (const cap of [0, 1, 2, 3, 5, 8, MAX_CAP]) {
+  if (cap > 0) check(cap, [WRONG, 1, WRONG, ...Array(cap - 1).fill(LOW), WRONG, HIGH, 2, 3]);
   const lap = (x) => Array(cap + 2).fill(x);
   // Full laps of each extreme (past 2^32 from capacity 4), clear when empty,
   // full and partly filled, then a mixed stream that goes round many times.
