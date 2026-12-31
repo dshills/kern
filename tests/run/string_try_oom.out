@@ -16,3 +16,15 @@ try_push on a full heap string
   abcdefghijklmnopqrstuvwx len 24 cap 24
   err out of memory
   abcdefghijklmnopqrstuvwx len 24 cap 24
+try_reserve on a heap string, then a retry
+  abcdefghijklmnopqrstuvwx len 24 cap 24
+  err out of memory
+  abcdefghijklmnopqrstuvwx len 24 cap 24
+  ok
+  abcdefghijklmnopqrstuvwx len 24 cap 64
+try_push_str on a full heap string, then a retry
+  abcdefghijklmnopqrstuvwx len 24 cap 24
+  err out of memory
+  abcdefghijklmnopqrstuvwx len 24 cap 24
+  ok
+  abcdefghijklmnopqrstuvwx, world len 31 cap 48

@@ -10,6 +10,12 @@ push
 push_str
   ok hello, world len 12 cap 23
   ok hello, world len 12 cap 23
+push from 23 to 24 bytes
+  ok abcdefghijklmnopqrstuvwx len 24 cap 48
+  ok abcdefghijklmnopqrstuvwx len 24 cap 48
+push_str from 23 to 24 bytes
+  ok abcdefghijklmnopqrstuvwx len 24 cap 48
+  ok abcdefghijklmnopqrstuvwx len 24 cap 48
 try_reserve
   ok hi len 2 cap 32
   ok hi! len 3 cap 32

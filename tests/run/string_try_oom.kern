@@ -4,7 +4,8 @@
 // Every failure of a fallible String form leaves the string's bytes, len
 // and capacity as they were (specs/fallible-alloc/SPEC.md R6): each case
 // prints the string, arms testing.fail_next_alloc(), calls, and prints the
-// result and the string again.
+// result and the string again. The last two cases then retry the call,
+// which succeeds.
 module t
 import "std/str"
 func show(s: view[str.String]) {
@@ -42,5 +43,13 @@ func main() -> i32 {
     say("try_push on a full heap string")
     d := str.String.from("abcdefghijklmnopqrstuvwx"); show(d)
     testing.fail_next_alloc(); res(d.try_push(121u8)); show(d)
+    say("try_reserve on a heap string, then a retry")
+    e := str.String.from("abcdefghijklmnopqrstuvwx"); show(e)
+    testing.fail_next_alloc(); res(e.try_reserve(64usize)); show(e)
+    res(e.try_reserve(64usize)); show(e)
+    say("try_push_str on a full heap string, then a retry")
+    f := str.String.from("abcdefghijklmnopqrstuvwx"); show(f)
+    testing.fail_next_alloc(); res(f.try_push_str(", world")); show(f)
+    res(f.try_push_str(", world")); show(f)
     return 0i32
 }

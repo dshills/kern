@@ -2,8 +2,9 @@
 //! expect: output string_try
 // The fallible String forms leave a string as their mirrored operations do
 // (specs/fallible-alloc/SPEC.md R6): each pair prints its result, the
-// bytes, len and capacity, so the two lines of a pair are equal; capacity
-// and try_reserve are those of the byte vector.
+// bytes, len and capacity, so the two lines of a pair are equal. Capacity
+// is 23 while the bytes are inline and the byte vector's once a 24th byte
+// or a larger try_reserve moves them to the heap.
 module t
 import "std/str"
 func show(s: view[str.String]) {
@@ -44,6 +45,12 @@ func main() -> i32 {
     say("push_str")
     a2 := str.String.from("hello"); a2.push_str(", world"); ok(); show(a2)
     b2 := str.String.from("hello"); res(b2.try_push_str(", world")); show(b2)
+    say("push from 23 to 24 bytes")
+    a5 := str.String.from("abcdefghijklmnopqrstuvw"); a5.push(120u8); ok(); show(a5)
+    b5 := str.String.from("abcdefghijklmnopqrstuvw"); res(b5.try_push(120u8)); show(b5)
+    say("push_str from 23 to 24 bytes")
+    a6 := str.String.from("abcdefghijklmnopqrstuvw"); a6.push_str("x"); ok(); show(a6)
+    b6 := str.String.from("abcdefghijklmnopqrstuvw"); res(b6.try_push_str("x")); show(b6)
     say("try_reserve")
     b3 := str.String.from("hi"); res(b3.try_reserve(32usize)); show(b3)
     b3.push_str("!"); ok(); show(b3)
