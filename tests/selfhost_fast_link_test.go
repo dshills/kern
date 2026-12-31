@@ -42,7 +42,8 @@ func TestSelfhostDevFastLinker(t *testing.T) {
 		runSession(t, worker, false, 30, 31)
 	})
 	t.Run("invalid-output", func(t *testing.T) {
-		if !(runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" || runtime.GOOS == "linux" && runtime.GOARCH == "amd64") {
+		host := runtime.GOOS + "/" + runtime.GOARCH
+		if host != "darwin/arm64" && host != "linux/amd64" {
 			t.Skip("unsupported host")
 		}
 		worker := filepath.Join(t.TempDir(), "bad linker")

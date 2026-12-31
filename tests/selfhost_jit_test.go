@@ -836,19 +836,26 @@ int main(void) { write(1, "running", 7); sleep(5); write(1, "late", 4); return 1
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer in.Close()
+		defer func() { _ = in.Close() }()
 		r, w, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer r.Close()
+		defer func() { _ = r.Close() }()
 		cmd.Stdout = w
 		if err := cmd.Start(); err != nil {
-			w.Close()
+			_ = w.Close()
 			t.Fatal(err)
 		}
-		w.Close()
-		defer cmd.Process.Kill()
+		defer func() {
+			if cmd.ProcessState == nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		}()
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
 		if err := r.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
