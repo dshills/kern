@@ -1,0 +1,30 @@
+module ir
+import "std/signal"
+
+// A run owns the process. The runtime owns the signal pipe for its
+// lifetime. Expose a stable guest key only to the poller, never as an
+// owned file that a guest close or the handle table could tear down.
+const VmSignalSource: i32 = 2147483647i32
+
+impl VmHost {
+    func poll_source(view self, key: i32) -> i32 {
+        if key == VmSignalSource { return signal.signal_fd() }
+        return self.file(key)
+    }
+}
+
+func vm_signal(id: usize, args: view[]VmArg) -> u64 {
+    if id == SignalOpen { return vm_status(signal.signal_open()) }
+    if id == SignalClose { signal.signal_close(); return 0u64 }
+    if id == SignalFd {
+        if signal.signal_fd() < 0i32 { return vm_status(-1i32) }
+        return vm_status(VmSignalSource)
+    }
+    which := truncate[u32](args[0usize].bits)
+    if id == SignalCatch { return vm_status(signal.signal_catch(which)) }
+    if id == SignalSet { return vm_status(signal.signal_set(which, args[1usize].signed())) }
+    if id == SignalRaise { return vm_status(signal.signal_raise(which)) }
+    // A worker can be the source of the next delivery. With multiple
+    // runnable guests this wait runs on an I/O helper off the scheduler.
+    return truncate[u64](signal.signal_wait(which, args[1usize].bits, args[2usize].bits != 0u64))
+}

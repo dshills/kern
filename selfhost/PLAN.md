@@ -1455,6 +1455,11 @@ For example, pipe compressed data into the system gzip reader.
 printf 'hello from Kern\n' | KERN_ROOT="$PWD" dist/bootstrap/kern-self run --engine=interp examples/kzip/kzip.kern -- -c | gzip -dc
 ```
 
+[Signals](ir/interpret_signal.kern) use the running process's dispositions.
+A blocking signal wait can run on a helper thread so that another guest
+worker can raise the signal. The runtime owns the signal pipe. A guest
+can watch it with a poller without taking ownership of the descriptor.
+
 [Page allocations and mapped files](ir/interpret_map.kern) use page-aligned
 guest addresses. Anonymous pages start zeroed. File mappings use shared
 OS memory and outlive the open file. A write through one mapping is visible
@@ -1479,8 +1484,8 @@ data. The interpreter does not enforce these restrictions.
 
 The interpreter checks reachable functions before execution. Unsupported
 instructions produce `CLI_INVALID_FLAGS` with a source location. There is
-no automatic fallback. Use native execution for inline assembly, signals
-and C companions.
+no automatic fallback. Use native execution for inline assembly and
+C companions.
 The interpreter is available only for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
 
 The interpreter limits guest storage for static data, frames and heap

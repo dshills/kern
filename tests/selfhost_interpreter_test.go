@@ -36,7 +36,7 @@ func interpretSource(t *testing.T, bin, dir string, status int, args ...string) 
 func guestUtilities(t *testing.T, name string) string {
 	t.Helper()
 	switch name {
-	case "std_process_output", "std_process_output_faults", "std_process_threads", "std_timeouts_output",
+	case "signal_basics", "signal_children", "std_process_output", "std_process_output_faults", "std_process_threads", "std_timeouts_output",
 		"process_child_id", "io_pipe_streams", "std_process_env", "std_process_pipes", "std_process_run", "std_timeouts_pipe", "std_timeouts_wait":
 	default:
 		return ""
@@ -210,6 +210,77 @@ func TestSelfhostInterpreter(t *testing.T) {
 	}
 }
 
+// Signals are process-wide. Run each fixture in a separate process to
+// keep its dispositions independent of the Go test runner.
+func TestSelfhostInterpreterSignals(t *testing.T) {
+	bin := frontBinary(t)
+	for _, name := range []string{
+		"run/signal_basics", "run/signal_children",
+		"trap/signal_ignore_held", "trap/signal_ignore_held_ok",
+		"trap/signal_second_catch", "trap/signal_second_catch_ok",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := name + ".kern"
+			entry, _ := loadFixture(t, path)
+			h := parseHeader(t, entry)
+			tools := guestUtilities(t, filepath.Base(name))
+			for _, level := range []string{"debug", "release"} {
+				args := []string{"--opt=" + level, path}
+				if h.expect == "trap" {
+					out, errs := interpretWithPath(t, bin, ".", tools, 134, args...)
+					if len(out) != 0 || parseTrap(t, string(errs)).Trap.Kind != h.code {
+						t.Fatalf("%s: got %q %q, want %s", level, out, errs, h.code)
+					}
+					continue
+				}
+				want, err := os.ReadFile(expectedOutput(path, filepath.Base(name)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, errs := interpretWithPath(t, bin, ".", tools, 0, args...)
+				if !bytes.Equal(out, want) || len(errs) != 0 {
+					t.Fatalf("%s: got %q %q, want %q", level, out, errs, want)
+				}
+			}
+		})
+	}
+
+	// Only the sleeping worker can wake this wait. Its User2 bit (32)
+	// must survive the I/O bridge without descriptor translation.
+	dir, write, _ := selfhostJSONProject(t)
+	write("wait.kern", `module app
+import "std/io"
+import "std/signal"
+import "std/time"
+func send() -> u64 {
+    time.sleep(time.millis(10u64))
+    signal.raise(signal.Signal.User2)
+    return 42u64
+}
+func main() {
+    expect(signal.signal_fd() < 0i32)
+    sigs := signal.catch(signal.Signal.User2)
+    key := signal.signal_fd()
+    expect(key >= 0i32 && io.io_close(key) < 0i32 && signal.signal_fd() == key)
+    match thread.spawn(send) {
+        Ok(w) => {
+            match sigs.wait() {
+                User2 => print_u64(w.join())
+                _ => trap()
+            }
+        }
+        Err(e) => trap()
+    }
+}
+`)
+	for _, level := range []string{"debug", "release"} {
+		out, errs := interpretSource(t, bin, dir, 0, "--opt="+level, "wait.kern")
+		if string(out) != "42" || len(errs) != 0 {
+			t.Fatalf("%s: got %q %q", level, out, errs)
+		}
+	}
+}
+
 // Compare concurrency fixtures against the checked-in answers. Guest worker
 // schedules need not match the Go interpreter or the native runtime.
 func TestSelfhostInterpreterWorkers(t *testing.T) {
@@ -219,7 +290,8 @@ func TestSelfhostInterpreterWorkers(t *testing.T) {
         litmus/message_passing litmus/store_buffering mutex_counter mutex_parked
         net_poller_threads net_sockets_move net_tcp_echo net_unix net_unix_dgram
         net_write_timeout owners_across_threads regex_shared scoped_handles scoped_handles_moved
-        shared_handoff sync_channel_pool sync_timeouts sync_types thread_detach_stress
+        shared_handoff signal_interrupts signal_poller signal_poller_wakes
+        sync_channel_pool sync_timeouts sync_types thread_detach_stress
         thread_detached_result yield_spin`
 	for _, name := range strings.Fields(fixtures) {
 		t.Run(name, func(t *testing.T) {

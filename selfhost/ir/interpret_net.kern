@@ -72,7 +72,10 @@ impl VmHost {
             }
             return truncate[u64](r)
         }
-        if id == NetPollerSet { return vm_status(net.net_poller_set(fd, self.file(y.signed()), z.bits, a[3usize].signed())) }
+        if id == NetPollerSet {
+            source := self.poll_source(y.signed())
+            return vm_status(net.net_poller_set(fd, source, z.bits, a[3usize].signed()))
+        }
         if id == NetPollerWait {
             // A report is two words. The runtime returns at most 128
             // reports. Guest words may start at an unaligned byte offset.

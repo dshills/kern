@@ -13,15 +13,14 @@ accepted it. Agreement alone would have missed the bug.
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)
-matched the Go reference for 291 of 298 single-file hosted fixtures in
+matched the Go reference for 297 of 298 single-file hosted fixtures in
 `tests/run` and `tests/trap` in debug. The release comparison excluded 29
-fixtures that require debug test hooks and matched 262 of 269. Both modes
-rejected the same seven programs before execution. Six need signals.
-One uses inline assembly.
+fixtures that require debug test hooks and matched 268 of 269. Both modes
+rejected the inline assembly fixture before execution.
 These counts apply to interpreted execution only.
 
 The [regression tests](../../tests/selfhost_interpreter_test.go) pin the
-180 run and 111 trap fixtures, three freestanding examples and 48 generated
+182 run and 115 trap fixtures, three freestanding examples and 48 generated
 arithmetic programs. They use the suite's build modes for each fixture.
 The identity trap, for example, is a debug check. The tests compare exit
 status and both output streams, including trap locations. The compiler
@@ -63,8 +62,15 @@ wait operations must trap before parking in that case. Additional cases
 check that the interpreter rejects a new mutex after the old one is
 dropped and that the last shared owner destroys a nested value exactly once.
 
+Each [signal test](../../tests/run/signal_basics.kern) uses a separate
+process to isolate signal dispositions. The tests check delivery order,
+coalescing, timeouts, restoration and child process behavior. They also
+check that a guest worker can [wake a blocked poller](../../tests/concurrency/signal_poller_wakes.kern)
+and a blocked `Signals.wait`. The interpreter exposes the runtime's signal
+pipe to the poller while keeping it out of the table of guest-owned files.
+
 The [worker tests](../../tests/selfhost_interpreter_test.go) also compare
-26 programs from [tests/concurrency](../../tests/concurrency) against
+29 programs from [tests/concurrency](../../tests/concurrency) against
 their expected output in both modes. They cover scoped handles that move
 between workers, detached result destruction, shared counters, timed
 waits, channels, file locks, sockets and two memory-ordering tests.
