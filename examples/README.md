@@ -91,8 +91,15 @@ kern build --opt=release -o dist/kawk examples/kawk/kawk.kern
 printf 'oak 7\nelm 5\n' | dist/kawk '{ total += $2 } END { print total }'
 ```
 
+If an AWK program pipes output to a command such as `print $1 | "head -1"`
+and that command closes its input early, a failed write produces a diagnostic
+and exit status 2. Kern reports broken pipes to child processes as write errors.
+For a shell pipeline such as `dist/kawk '{print}' file | head -1`, the default
+`SIGPIPE` action still ends `kawk` silently.
+
 | Area | Programs |
 | --- | --- |
+| Graphs | [Minimum spanning forest](minimum-forest/README.md) uses Kruskal’s algorithm to connect seven nodes in three components. |
 | Languages | [kawk](kawk/) with its [comparison corpus](kawk/corpus/README.md), [klisp](klisp/) with a collected heap, and [kvm](kvm/) with a compiler and stack VM |
 | Data and storage | [kq](kq/) for JSON queries, [kdb](kdb/) for a paged B+ tree, [ksort](ksort/) for external merge sorting under a memory budget |
 | Files and processes | [ksearch](ksearch/) for parallel search over mapped files, [krg](../tools/krg/) for recursive regex search, [ksum](ksum/) for pipelined file digests, [supervise](supervise/) for child process management |
