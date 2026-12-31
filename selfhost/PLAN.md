@@ -387,6 +387,16 @@ Release estimates also account for basic blocks, possible inlining
 of short direct callees and large aggregate returns. Each function
 has one owning definition even when LLVM sees its body in other units.
 
+After assignment the release planner decides which other units get
+an `available_externally` copy for inlining. Eligible helpers up to 32
+IR steps need one direct call. Larger eligible helpers up to 256 steps
+need two call sites in that unit or one inside a loop. The planner
+shares a bit mask per callee across all callers, so a site in a second
+unit cannot promote the first. It skips sites marked `noinline`.
+A reverse walk treats instructions between a back edge and its target
+as potentially repeated. This is a cost estimate and leaves control
+flow untouched. See the [import measurements](../docs/reports/selfhost-compile.md#limiting-imported-function-copies).
+
 The [object workers](resolve/object_cache.kern) run up to 16 LLVM jobs,
 limited by available CPUs and the number of units. A separate worker
 can compile the C runtime. Kern waits for every worker, then links in

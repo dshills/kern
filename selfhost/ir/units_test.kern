@@ -39,3 +39,68 @@ func test_unit_cost() {
     expect(p.unit_cost(0usize, shared[:]) > p.unit_cost(0usize, none[:]))
     expect(p.unit_cost(1usize, shared[:]) > p.unit_cost(0usize, shared[:]))
 }
+
+// Share across callers in one unit, never across unrelated units. Count
+// only sites that can inline and keep the existing eligibility exclusions.
+func test_unit_import_sites() {
+    p := New()
+    at := zero[Span]()
+    opts := zero[HostedCode]()
+    opts.Optimized = true
+    share := [32usize, 33usize, 0usize]
+    var seen: [3]usize = zero()
+    var copies: [3]usize = zero()
+    a := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    a.effect(Call, 0usize, 0usize, 0usize, at)
+    a.effect(Call, 1usize, 0usize, 0usize, at)
+    a.effect(Call, 2usize, 0usize, 0usize, at)
+    a.effect(Call, 2usize, 0usize, 0usize, at)
+    for mask in [1usize, 2usize] {
+        a.plan_imports(mask, share[:], seen[:], copies[:], p.Layouts, opts)
+    }
+    expect(copies[0usize] == 3usize && copies[1usize] == 0usize && copies[2usize] == 0usize)
+    b := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    b.effect(Call, 1usize, 0usize, 0usize, at)
+    b.TestWrapper = true
+    b.plan_imports(1usize, share[:], seen[:], copies[:], p.Layouts, opts)
+    expect(copies[1usize] == 0usize)
+    b.TestWrapper = false
+    b.plan_imports(2usize, share[:], seen[:], copies[:], p.Layouts, opts)
+    expect(copies[1usize] == 2usize)
+}
+
+// A single call between a loop header and its back edge may run many
+// times. Calls before, between and after two loops still need two sites.
+func test_unit_import_loops() {
+    p := New()
+    at := zero[Span]()
+    opts := zero[HostedCode]()
+    opts.Optimized = true
+    share := [64usize, 64usize, 64usize, 64usize, 64usize]
+    var seen: [5]usize = zero()
+    var copies: [5]usize = zero()
+    fn := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    entry := fn.label()
+    first := fn.label()
+    between := fn.label()
+    second := fn.label()
+    done := fn.label()
+    fn.start(entry, at)
+    cond := fn.literal(Bool, 1u64, false, at)
+    fn.effect(Call, 0usize, 0usize, 0usize, at)
+    fn.effect(Jump, first, 0usize, 0usize, at)
+    fn.start(first, at)
+    fn.effect(Call, 1usize, 0usize, 0usize, at)
+    fn.effect(Branch, cond, first, between, at)
+    fn.start(between, at)
+    fn.effect(Call, 2usize, 0usize, 0usize, at)
+    fn.effect(Branch, cond, second, done, at)
+    fn.start(second, at)
+    fn.effect(Call, 3usize, 0usize, 0usize, at)
+    fn.effect(Jump, second, 0usize, 0usize, at)
+    fn.start(done, at)
+    fn.effect(Call, 4usize, 0usize, 0usize, at)
+    fn.plan_imports(1usize, share[:], seen[:], copies[:], p.Layouts, opts)
+    expect(copies[1usize] == 1usize && copies[3usize] == 1usize)
+    expect(copies[0usize] == 0usize && copies[2usize] == 0usize && copies[4usize] == 0usize)
+}

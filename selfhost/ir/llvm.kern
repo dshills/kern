@@ -329,8 +329,7 @@ impl Function {
                 self.site_pointer(o, id, i)
             }
             o.push(41u8)
-            if self.TestWrapper || limits.setup.contains(i, s) || limits.arms.contains(i, s) ||
-                (limits.records != 0usize && i >= limits.records && self.record_call(s, layouts)) { o.push_str(" noinline") }
+            if self.retain_call(i, s, limits, layouts) { o.push_str(" noinline") }
         } else if op == Print {
             ty := self.code.as_view()[s.x].ty
             if ty == Bool {

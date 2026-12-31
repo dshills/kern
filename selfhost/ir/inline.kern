@@ -28,6 +28,12 @@ impl CallRange {
 }
 
 impl Function {
+    // Keep the import planner and the call-site LLVM attribute in sync.
+    func retain_call(view self, i: usize, s: Step, limits: view[InlineLimits], layouts: view[Vec[Layout]]) -> bool {
+        return self.TestWrapper || limits.setup.contains(i, s) || limits.arms.contains(i, s) ||
+            (limits.records != 0usize && i >= limits.records && self.record_call(s, layouts))
+    }
+
     func inline_limits(view self, layouts: view[Vec[Layout]], options: HostedCode) -> InlineLimits {
         limits := zero[InlineLimits]()
         if !options.Optimized || options.DebugInfo || options.Profile || options.Freestanding || options.Wasm ||

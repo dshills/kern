@@ -53,6 +53,10 @@ impl Program {
     }
 }
 
+// Larger eligible bodies need two sites in the same unit or a call in
+// a loop. Clang usually inlines small helpers even at a single site.
+const SingleSiteSteps: usize = 32usize
+
 // Make short helpers available for inlining in their callers' units.
 // available_externally preserves one address and one emitted definition.
 // Leave private storage, wrappers and generated glue with the owner.
@@ -65,6 +69,31 @@ impl Function {
                 s.op == RunTest || s.op == FunctionRef || s.op == HostCall { return false }
         }
         return true
+    }
+
+    func plan_imports(view self, mask: usize, share: view[]usize, seen: edit[]usize, copies: edit[]usize,
+                      layouts: view[Vec[Layout]], options: HostedCode) {
+        limits := self.inline_limits(layouts, options)
+        // Walk backwards. A back edge covers the steps down to its target.
+        // The earliest target seen so far handles nested and disjoint loops.
+        i := self.code.len()
+        head := i
+        while i != 0usize {
+            i = i - 1usize
+            s := self.code.as_view()[i]
+            if s.op == Jump && self.labels.as_view()[s.x] < head { head = self.labels.as_view()[s.x] }
+            if s.op == Branch {
+                if self.labels.as_view()[s.y] < head { head = self.labels.as_view()[s.y] }
+                if self.labels.as_view()[s.z] < head { head = self.labels.as_view()[s.z] }
+            }
+            if s.op != Call || share[s.x] == 0usize || (copies[s.x] & mask) != 0usize { continue }
+            if self.retain_call(i, s, limits, layouts) { continue }
+            if i < head && share[s.x] > SingleSiteSteps && (seen[s.x] & mask) == 0usize {
+                seen[s.x] = seen[s.x] | mask
+                continue
+            }
+            copies[s.x] = copies[s.x] | mask
+        }
     }
 }
 
@@ -164,7 +193,7 @@ impl Program {
         if count < 2usize { return }
 
         part := partition(count)
-        // Use the same eligibility decision for estimation and imports.
+        // Estimate potential inlining before assigning callers to units.
         // Zero denotes a body that callers cannot import.
         share := Vec[usize].new()
         if options.Optimized {
@@ -174,15 +203,15 @@ impl Program {
         }
         self.balance_units(part, share.as_view())
         if options.Optimized {
+            // Each bit records the first eligible site across all callers
+            // assigned to that unit, independent of sites in other units.
+            seen := Vec[usize].new()
+            seen.resize(self.Funcs.len(), 0usize)
             part.copies.resize(self.Funcs.len(), 0usize)
             for i in 0usize..self.Funcs.len() {
                 if self.Funcs.get(i).Omitted { continue }
                 mask := 1usize << u32(part.owners.as_view()[i])
-                for s in self.Funcs.get(i).code.as_view() {
-                    if s.op == Call && share.as_view()[s.x] != 0usize {
-                        with bits := part.copies.at(s.x) { bits = bits | mask }
-                    }
-                }
+                self.Funcs.get(i).plan_imports(mask, share.as_view(), seen.as_edit(), part.copies.as_edit(), self.Layouts, options)
             }
         }
         self.emit_units(units, options, trim_prefix, target, part)
