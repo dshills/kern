@@ -1169,3 +1169,15 @@ and no SIMD rewrite took 156.07 SIMD and 161.06 scalar vs 178.74 and
 158.71. All 216 runs in the latter series verified the operation count
 and checksum. These last two prototypes are hypotheses for compiler
 testing, not results for a shipped compiler.
+
+### Fixed-input inlining policy on the M4 Pro
+
+A scratch implementation kept short reductions out of line when every
+direct call supplied a constant slice of at most 32 bytes. Mixed callers
+retained the normal inlining policy. Sixteen rotating rounds after two
+warmups, identical packet parser checksums throughout. With Apple Clang,
+scalar was nearly flat (74.95 → 75.69 ms), but SIMD slowed 70.29 → 79.39
+and disabling the SIMD rewrite as well cost 81.42. With Homebrew LLVM,
+scalar was 67.49 → 67.02 and SIMD 71.51 → 79.54, or 83.04 with the
+rewrite disabled. The M1 Pro result does not generalize. No policy change.
+A clone for a known input width remains a separate experiment.
