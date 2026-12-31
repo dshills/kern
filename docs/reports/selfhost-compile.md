@@ -1,10 +1,49 @@
 # Self-hosted compile speed after RC1
 
-The 20,304-line compile stress program now builds in **384 ms** on the
-Linux Ryzen 7 9800X3D with a warm C runtime cache. Across two runs,
-all 18 builds with that cache finished in 378.2–398.5 ms. The M4 Pro
-still exceeds its 500 ms target. These measurements compare two
-self-hosted Kern compilers on identical source.
+The 20,304-line compile stress program now builds in **377 ms** on the
+Linux Ryzen 7 9800X3D with a warm C runtime cache. All 12 measured
+builds finished in 368.6–385.3 ms. The M4 Pro median was **480 ms**.
+The 512-iteration runtime control recovered the performance lost in the
+previous inlining change on both hosts.
+
+## Unrolling short fixed-array loops
+
+On 31 December 2026 we tested three self-hosted compilers on identical
+source. The columns below correspond to the original compiler
+(`65ee0a6`), the compiler with limited inlining (`f32d095`), and the
+compiler with both changes (`568c8c8`). All use Clang `-O2`.
+
+| Host and task | Original | Limited inlining | With loop hint |
+| --- | ---: | ---: | ---: |
+| [Linux release build](dev/linux-unroll-release.csv) | 604.59 ms | 387.39 ms | 376.91 ms |
+| [Linux runtime](dev/linux-unroll-runtime.csv) | 34.05 ms | 35.12 ms | 33.80 ms |
+| [M4 Pro release build](dev/m4pro-unroll-release.csv) | 564.45 ms | 502.78 ms | 479.55 ms |
+| [M4 Pro runtime](dev/m4pro-unroll-runtime.csv) | 36.01 ms | 36.61 ms | 35.06 ms |
+
+The new executable ran faster than the limited-inlining version in
+all 30 rounds on each host. The median runtime fell 3.8% on Linux and
+4.2% on the Mac. The Linux executable grew from 690,472 to 710,952
+bytes. The Mac executable stayed at 621,112 bytes. Rebuilding the same
+updated compiler source with the last two compilers produced identical
+native binaries within each host using `--opt=release --trim-paths`.
+
+The [loop recognizer](../../selfhost/ir/llvm_loop.kern) asks LLVM to
+unroll by four in small integer-returning functions with a single
+straight-line loop, fixed-array indexing and two or three direct calls.
+It looks for a zero-based range of 8 to 32 iterations divisible by four.
+The parallel build keeps these bodies in their owning compilation unit
+so that LLVM only has to optimize them once. The hint leaves the checks
+and the order of operations in Kern IR unchanged.
+
+We used the [paired driver's](../../bench/dev/compile_drivers.py)
+`measure`, `runtime_programs` and `execute` functions with three
+compilers. After one warmup round we cycled through all six launch
+orders twice for builds and five times for runtime. Each build started
+a fresh process and used a new output path without an application
+object cache. The C runtime was cached throughout. The driver checked
+every checksum. The tables report medians on Linux with Clang 18.1.3
+and macOS with Clang 23.1.8. Compare within this series because host
+load varied between experiments.
 
 ## Limiting repeated arithmetic inlining
 
