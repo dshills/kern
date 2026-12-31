@@ -659,7 +659,14 @@ func fill(x: out u8) { x = 1 }
 			{"same field", "ACC_CONFLICT", "j := s.spawn(write, p.a)?; p.a = 2"},
 			{"disjoint parent index", "", "j := s.spawn(write, a[0usize])?; a[1usize] = 2"},
 			{"dynamic parent index", "ACC_CONFLICT", "j := s.spawn(write, a[0usize])?; a[i] = 2"},
-			{"editable slice projection", "ACC_CONFLICT", "j := s.spawn(scan, a[0usize:1usize])?"},
+			{"worker shared slices", "", "j := s.spawn(scan, a[0usize:2usize])?; k := s.spawn(scan, a[1usize:2usize])?; n := a[0usize]"},
+			{"worker slice disjoint write", "", "j := s.spawn(scan, a[0usize:1usize])?; a[1usize] = 2"},
+			{"worker slice write after drop", "ACC_CONFLICT", "j := s.spawn(scan, a[0usize:1usize])?; drop(j); a[0usize] = 2"},
+			{"worker slice dynamic write", "ACC_CONFLICT", "j := s.spawn(scan, a[0usize:1usize])?; a[i] = 2"},
+			{"worker slice edit accessor", "ACC_CONFLICT", "j := s.spawn(scan, all(a)[0usize:1usize])?"},
+			{"worker slice inner array", "ACC_LIVE_ACROSS_SPAWN", "b := zero[[2]u8](); j := s.spawn(scan, b[0usize:1usize])?"},
+			{"grouped shared slice", "", "j := s.spawn(scan, (a[0usize:1usize]))?"},
+			{"shared array worker", "", "j := s.spawn(scan, a)?; scan(a[0usize:1usize])"},
 			{"disjoint parent slice", "", "j := s.spawn(write, a[0usize])?; scan(a[1usize:2usize])"},
 			{"overlapping parent slice", "ACC_CONFLICT", "j := s.spawn(write, a[0usize])?; scan(a[0usize:2usize])"},
 			{"inner guarded storage", "ACC_LIVE_ACROSS_SPAWN", "with g := m.lock() { j := s.spawn(write, g)? }"},
@@ -681,6 +688,7 @@ func fill(x: out u8) { x = 1 }
 				check(t, workers+`struct P { a: u8; b: u8 }
 func both(x: edit[u8], n: u8) { x = n }
 func scan(xs: view[]u8) {}
+func all(xs: edit[]u8) -> edit[]u8 { return xs }
 func inspect(xs: view[Vec[u8]]) {}
 func observe(m: view[Mutex[u8]]) {}
 func run(fn: closure()) { fn() }

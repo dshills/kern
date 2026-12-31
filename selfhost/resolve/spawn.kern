@@ -133,6 +133,20 @@ impl Typing {
         return false
     }
 
+    // A view parameter can open a slice of a place as shared. Stop at
+    // calls: an accessor may already have acquired an exclusive loan.
+    func direct_slice(view self, f: view[Unit], expr: usize) -> bool {
+        n := ungroup(f, expr)
+        if f.ast.kind(n) != syntax.N_SLICEX { return false }
+        while n != 0usize {
+            k := f.ast.kind(n)
+            if k == syntax.N_IDENT || self.qualified_place(f, n) { return true }
+            if k != syntax.N_FIELDX && k != syntax.N_INDEX && k != syntax.N_SLICEX && k != syntax.N_PAREN { return false }
+            n = f.ast.child(n, 0usize)
+        }
+        return false
+    }
+
     // Worker borrows belong to the lexical scope, outside the statement's
     // temporary holds. They are active immediately, even while later spawn
     // arguments are evaluated. Dropping a Join does not release them.
@@ -151,9 +165,7 @@ impl Typing {
             f.error(arg, "ACC_LIVE_ACROSS_SPAWN", "borrowed storage would be released before the scope joins", errors)
             return
         }
-        // An edit projection (including a slice of a mutable array)
-        // already has exclusive access in the spawning statement.
-        if self.shape(self.fact(x)).tag == EDIT {
+        if self.shape(self.fact(x)).tag == EDIT && (mutable || !self.direct_slice(f, x)) {
             f.error(x, "ACC_CONFLICT", "bind the edit projection before spawning a worker", errors)
             return
         }
