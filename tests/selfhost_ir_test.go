@@ -472,8 +472,9 @@ __attribute__((constructor)) static void arm(void) { kern_test_fail_next_alloc()
 			if log, err := exec.Command("clang", "-DKERN_TEST_HOOKS", "-c", "../runtime/hosted/src/kern_rt.c", "-o", hooks).CombinedOutput(); err != nil {
 				t.Fatalf("runtime hooks: %v: %s", err, log)
 			}
-			// Check the actual call site, even when the trap comes from C.
-			t.Run("sync traps", func(t *testing.T) {
+			// Check the actual call site, even when the trap comes from C or
+			// from the body of a library function.
+			t.Run("library traps", func(t *testing.T) {
 				for _, tc := range []struct{ name, expr string }{
 					{"oom_shared_new", "Shared[u64].new(1u64)"},
 					{"oom_mutex_new", "Mutex[u64].new(1u64)"},
@@ -481,6 +482,7 @@ __attribute__((constructor)) static void arm(void) { kern_test_fail_next_alloc()
 					{"mutex_recursive", "b.get().lock()"},
 					{"condvar_mismatch", "p.cv.wait(h)"},
 					{"condvar_wait_ns_mismatch", "x.cv.wait_ns(h, 1000000u64)"},
+					{"ring_commit", "r.commit(b.hi - b.lo + 1usize)"},
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						path, err := filepath.Abs(filepath.Join("trap", tc.name+".kern"))
@@ -496,13 +498,18 @@ __attribute__((constructor)) static void arm(void) { kern_test_fail_next_alloc()
 						if err != nil {
 							t.Fatal(err)
 						}
+						// Without an output file, the program must print nothing.
+						out, err := os.ReadFile(expectedOutput(path, tc.name))
+						if err != nil && !os.IsNotExist(err) {
+							t.Fatal(err)
+						}
 						start := bytes.Index(body, []byte(tc.expr))
 						if start < 0 || bytes.Count(body, []byte(tc.expr)) != 1 || h.expect != "trap" {
 							t.Fatal("expected a unique trap site")
 						}
 						want := fmt.Sprintf("{\"trap\":{\"kind\":%q,\"file\":%q,\"span\":{\"start\":%d,\"end\":%d}}}", h.code, path, start, start+len(tc.expr))
 						dir := t.TempDir()
-						ll, exe := filepath.Join(dir, "sync.ll"), filepath.Join(dir, "app")
+						ll, exe := filepath.Join(dir, "trap.ll"), filepath.Join(dir, "app")
 						for _, level := range []string{"-O0", "-O2"} {
 							args := []string{path}
 							if level == "-O2" {
@@ -512,7 +519,7 @@ __attribute__((constructor)) static void arm(void) { kern_test_fail_next_alloc()
 							if log, err := exec.Command("clang", "-Wno-override-module", level, ll, hooks, "-lpthread", "-lm", "-o", exe).CombinedOutput(); err != nil {
 								t.Fatalf("clang %s: %v: %s", level, err, log)
 							}
-							nativeCompare(t, exe, nil, nil, nil, []byte(want), 134)
+							nativeCompare(t, exe, nil, nil, out, []byte(want), 134)
 						}
 					})
 				}
@@ -656,6 +663,11 @@ __attribute__((constructor)) static void arm(void) { kern_test_fail_next_alloc()
 						}
 					}
 				})
+			}
+
+			// Exercise the valid twins of the library traps above at both levels.
+			for _, name := range []string{"mutex_recursive", "condvar_mismatch", "condvar_wait_ns_mismatch", "ring_commit"} {
+				run(t, "trap", filepath.Join("trap", name+"_ok.kern"))
 			}
 
 			// Use the execution harness's entire inventory, including multi-file
