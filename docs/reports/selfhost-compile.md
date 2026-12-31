@@ -1,9 +1,32 @@
 # Self-hosted compile speed after RC1
 
-With an empty user cache, a versioned test kit built the 20,304-line
-stress program in **361 ms** on the Linux Ryzen 7 9800X3D when the
-bundled runtime matched. Compiling the runtime from source took
-**543 ms**, down from **740 ms**.
+## Parallel development builds and runtime compilation
+
+On 31 December 2026 we timed a real edit to `krg.ascii_lower` with
+[`kern dev --stdio --affected`](../../bench/dev/realworld.md). Each edit
+moved later source locations. Introducing the bug failed three tests,
+repairing it passed all four selected tests, and both omitted eight.
+These are median request times including compilation, linking and tests.
+
+| Host | Introduce bug | Repair |
+| --- | ---: | ---: |
+| [Linux Ryzen 7 9800X3D, Clang 18](dev/linux-krg-edits.csv) | 170.46 → 84.31 ms | 169.21 → 83.54 ms |
+| [M4 Pro, Apple Clang 21](dev/m4pro-krg-edits.csv) | 217.47 → 162.89 ms | 215.19 → 161.35 ms |
+
+We alternated driver order across six pairs of sessions. Each session
+ran one warmup cycle and two measured cycles. Both drivers used the same
+runtime sources. The old driver compiled two of four units sequentially.
+The new driver compiled four of eight concurrently. This edit still needs
+new code. A comment after the final emitted source span can now reuse
+the executable and run the tests again.
+
+A separate [12-pair Linux run](dev/linux-runtime-parts.csv) compared the
+`8e20c57` compiler and runtime with the parallel build on the 20,304-line
+stress program. The median release build with a fresh runtime cache and
+no installed object fell from **544.26 to 434.69 ms**. Every output ran
+and printed the expected checksum. This measures the cost of compiling
+the runtime from source. The installed kit measurements below cover
+a different path. The M1 Pro numbers below predate these changes.
 
 ## Release kits and first builds from source
 
