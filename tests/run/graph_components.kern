@@ -1,0 +1,239 @@
+//! phase: 6
+//! expect: output
+//! test-hooks: true
+// std/graph DisjointSets: joins, sizes and representatives, nodes out of
+// range, allocation failure, no allocation once made, long chains, and
+// generated edges compared with a partition kept by relabelling every node.
+module run
+import "std/graph"
+
+func check(ok: bool, what: view[]u8) {
+    if !ok {
+        print_str("FAILED: ")
+        print_str(what)
+        println()
+    }
+}
+
+func make(nodes: usize) -> graph.DisjointSets {
+    match graph.DisjointSets.try_new(nodes) {
+        Ok(sets) => return sets
+        Err(e) => trap_kind(unreachable)
+    }
+}
+
+func print_bad(e: graph.SetErr) {
+    match e {
+        BadNode(node) => {
+            print_str("bad node ")
+            print_u64(u64(node))
+        }
+    }
+}
+
+func show_bool(label: view[]u8, r: Result[bool, graph.SetErr]) {
+    print_str(label)
+    print_str(": ")
+    match r {
+        Ok(yes) => { if yes { print_str("true") } else { print_str("false") } }
+        Err(e) => print_bad(e)
+    }
+    println()
+}
+
+func show_node(label: view[]u8, r: Result[usize, graph.SetErr]) {
+    print_str(label)
+    print_str(": ")
+    match r {
+        Ok(n) => print_u64(u64(n))
+        Err(e) => print_bad(e)
+    }
+    println()
+}
+
+// show prints representative/size for each node, and the number of sets.
+func show(label: view[]u8, sets: edit[graph.DisjointSets]) {
+    print_str(label)
+    print_str(":")
+    for v in 0usize..sets.len() {
+        print_str(" ")
+        print_u64(u64(find(sets, v)))
+        print_str("/")
+        print_u64(u64(size(sets, v)))
+    }
+    print_str(" count=")
+    print_u64(u64(sets.count()))
+    println()
+}
+
+func find(sets: edit[graph.DisjointSets], v: usize) -> usize {
+    match sets.find(v) {
+        Ok(root) => return root
+        Err(e) => trap_kind(unreachable)
+    }
+}
+
+func size(sets: edit[graph.DisjointSets], v: usize) -> usize {
+    match sets.size(v) {
+        Ok(n) => return n
+        Err(e) => trap_kind(unreachable)
+    }
+}
+
+func join(sets: edit[graph.DisjointSets], a: usize, b: usize) -> bool {
+    match sets.join(a, b) {
+        Ok(apart) => return apart
+        Err(e) => trap_kind(unreachable)
+    }
+}
+
+func same(sets: edit[graph.DisjointSets], a: usize, b: usize) -> bool {
+    match sets.same(a, b) {
+        Ok(yes) => return yes
+        Err(e) => trap_kind(unreachable)
+    }
+}
+
+func roll(seed: edit[u64], bound: usize) -> usize {
+    seed = wrapping_add(wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+    return usize((seed >> 33u32) % u64(bound))
+}
+
+func members(labels: view[]usize, label: usize) -> usize {
+    var n: usize = 0usize
+    for l in labels { if l == label { n = n + 1usize } }
+    return n
+}
+
+// The reference gives each node the representative of its set, and a join
+// rewrites the label of every node of the set that loses its own.
+func generated() {
+    var seed: u64 = 11u64
+    var joined: usize = 0usize
+    var already: usize = 0usize
+    for round in 0usize..30usize {
+        n := 1usize + roll(seed, 12usize)
+        sets := make(n)
+        labels := Vec[usize].new()
+        for v in 0usize..n { labels.push(v) }
+        var count: usize = n
+        for step in 0usize..n + 2usize {
+            a := roll(seed, n)
+            b := roll(seed, n)
+            la := labels.get(a)
+            lb := labels.get(b)
+            check(join(sets, a, b) == (la != lb), "wrong join verdict")
+            if la != lb {
+                a_stays := members(labels.as_view(), la) >= members(labels.as_view(), lb)
+                var keep: usize = lb
+                var lose: usize = la
+                if a_stays {
+                    keep = la
+                    lose = lb
+                }
+                for v in 0usize..n { if labels.get(v) == lose { labels.at(v) = keep } }
+                count = count - 1usize
+                joined = joined + 1usize
+            } else {
+                already = already + 1usize
+            }
+            check(sets.count() == count, "wrong count")
+            // Look only sometimes, so that uncompressed trees are joined too.
+            if roll(seed, 3usize) == 0usize || step == n + 1usize {
+                for v in 0usize..n {
+                    check(find(sets, v) == labels.get(v), "wrong representative")
+                    check(size(sets, v) == members(labels.as_view(), labels.get(v)), "wrong size")
+                    w := roll(seed, n)
+                    check(same(sets, v, w) == (labels.get(v) == labels.get(w)), "wrong same")
+                }
+            }
+        }
+    }
+    print_str("generated: joined=")
+    print_u64(u64(joined))
+    print_str(" already=")
+    print_u64(u64(already))
+    println()
+}
+
+// large joins neighbours in a chain, then equal blocks pairwise, which makes
+// the deepest trees that joining by size allows.
+func large() {
+    n := 4096usize
+    chain := make(n)
+    for v in 1usize..n { check(join(chain, v, v - 1usize), "a chain link was already there") }
+    check(chain.count() == 1usize, "a chain is not one set")
+    check(size(chain, n - 1usize) == n, "a chain is the wrong size")
+    check(find(chain, 0usize) == 1usize, "a chain changed representative")
+
+    blocks := make(n)
+    var width: usize = 1usize
+    while width < n {
+        var at: usize = 0usize
+        while at < n {
+            check(join(blocks, at, at + width), "blocks were already joined")
+            at = at + 2usize * width
+        }
+        width = 2usize * width
+        check(blocks.count() == n / width, "wrong number of blocks")
+    }
+    for v in 0usize..n { check(find(blocks, v) == 0usize, "a block has a stray node") }
+    check(size(blocks, n - 1usize) == n, "the blocks are the wrong size")
+    print_str("large: ")
+    print_u64(u64(size(blocks, 0usize)))
+    println()
+}
+
+func main() {
+    sets := make(6usize)
+    show("fresh", sets)
+    show_bool("join 4 1", sets.join(4usize, 1usize))
+    show_bool("join 1 4", sets.join(1usize, 4usize))
+    show_bool("join 3 3", sets.join(3usize, 3usize))
+    show_bool("join 0 1", sets.join(0usize, 1usize))
+    show_bool("join 2 5", sets.join(2usize, 5usize))
+    show("three sets", sets)
+    show_bool("same 0 4", sets.same(0usize, 4usize))
+    show_bool("same 0 5", sets.same(0usize, 5usize))
+    show_bool("same 3 3", sets.same(3usize, 3usize))
+
+    show_node("find 6", sets.find(6usize))
+    show_node("size 7", sets.size(7usize))
+    show_bool("join 6 0", sets.join(6usize, 0usize))
+    show_bool("join 0 6", sets.join(0usize, 6usize))
+    show_bool("join 8 7", sets.join(8usize, 7usize))
+    show_bool("join 9 9", sets.join(9usize, 9usize))
+    show_bool("same 6 0", sets.same(6usize, 0usize))
+    show_bool("same 0 7", sets.same(0usize, 7usize))
+    show("unchanged", sets)
+
+    none := make(0usize)
+    show("no nodes", none)
+    show_node("find 0", none.find(0usize))
+    one := make(1usize)
+    show_bool("join 0 0", one.join(0usize, 0usize))
+    show("one node", one)
+
+    testing.fail_next_alloc()
+    match graph.DisjointSets.try_new(4usize) {
+        Ok(s) => check(false, "try_new did not allocate")
+        Err(e) => {
+            print_str("oom")
+            println()
+        }
+    }
+    // The failure stays pending until something allocates: no operation may.
+    testing.fail_next_alloc()
+    show_bool("join 5 4", sets.join(5usize, 4usize))
+    show_bool("join 3 0", sets.join(3usize, 0usize))
+    show_bool("same 3 2", sets.same(3usize, 2usize))
+    show_node("find 10", sets.find(10usize))
+    show("one set", sets)
+    match graph.DisjointSets.try_new(4usize) {
+        Ok(s) => check(false, "an operation allocated")
+        Err(e) => { }
+    }
+
+    generated()
+    large()
+}

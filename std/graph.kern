@@ -1,4 +1,4 @@
-// std/graph: dependency order over dense node ids.
+// std/graph: dependency order and connected components over dense node ids.
 // Imported with `import "std/graph"`.
 //
 // A graph of n nodes, named 0..n, is two arrays in compressed sparse row
@@ -17,7 +17,15 @@
 //     }
 //
 // Every operation is iterative, so depth is limited by memory and not by
-// the native stack, and takes O(V + E) time and O(V) space.
+// the native stack. Ordering takes O(V + E) time and O(V) space.
+//
+// DisjointSets answers which nodes are connected as undirected edges are
+// added, and needs no arrays from the caller:
+//
+//     sets := graph.DisjointSets.try_new(4usize)?
+//     sets.join(0usize, 2usize)?          // true: they were apart
+//     sets.same(2usize, 0usize)?          // true
+//     sets.count()                        // 3
 module graph
 
 // GraphErr is why a graph could not be ordered.
@@ -219,6 +227,108 @@ impl Sorter {
                 return Err(Cycle)
             }
         }
+        return Ok(())
+    }
+}
+
+// SetErr is why an operation on DisjointSets was refused.
+union SetErr {
+    // The argument with this value is not a node; the first such argument.
+    BadNode(usize)
+}
+
+// DisjointSets partitions the nodes 0..n into sets that can be joined but
+// not split: the connected components of an undirected graph whose edges are
+// given to join. It has a fixed number of nodes, and only try_new allocates.
+//
+// Sets are joined by size and paths are compressed, so a run of m operations
+// takes O(m * a(n)) time, where a, the inverse Ackermann function, is below 5
+// for any n that fits in memory. Lookups compress too, and so edit the sets.
+//
+// An operation given a node outside 0..n returns BadNode and changes nothing.
+struct DisjointSets nocopy {
+    // parent[v] is a node nearer the root of v's tree, or v if it is a root.
+    parent: Vec[usize]
+    // sizes[r] is the number of nodes in the set of the root r; the entries
+    // of other nodes are out of date.
+    sizes: Vec[usize]
+    sets: usize
+}
+
+impl DisjointSets {
+    // try_new creates one singleton set for each node.
+    func try_new(nodes: usize) -> Result[DisjointSets, AllocErr] {
+        parent := Vec[usize].new()
+        sizes := Vec[usize].new()
+        parent.try_resize(nodes, 0usize)?
+        sizes.try_resize(nodes, 1usize)?
+        with slots := parent.as_edit() {
+            for v in 0usize..len(slots) { slots[v] = v }
+        }
+        return Ok(DisjointSets { parent: parent, sizes: sizes, sets: nodes })
+    }
+
+    // len is the number of nodes, which never changes.
+    func len(view self) -> usize { return self.parent.len() }
+
+    // count is the number of sets.
+    func count(view self) -> usize { return self.sets }
+
+    // find is the representative of node's set: the member that find returns
+    // for every member. It changes only when join says so.
+    func find(edit self, node: usize) -> Result[usize, SetErr] {
+        if node >= self.parent.len() { return Err(BadNode(node)) }
+        var root: usize = node
+        with parent := self.parent.as_edit() {
+            while parent[root] != root { root = parent[root] }
+            // Link each node on the path directly to the representative.
+            var at: usize = node
+            while parent[at] != root {
+                next := parent[at]
+                parent[at] = root
+                at = next
+            }
+        }
+        return Ok(root)
+    }
+
+    // join merges the sets of a and b, and returns whether they were apart.
+    // The merged set keeps the representative of the larger one, or of a's
+    // if they are the same size.
+    func join(edit self, a: usize, b: usize) -> Result[bool, SetErr] {
+        self.check_pair(a, b)?
+        var into: usize = self.find(a)?
+        var from: usize = self.find(b)?
+        if into == from { return Ok(false) }
+        if self.sizes.get(into) < self.sizes.get(from) {
+            smaller := into
+            into = from
+            from = smaller
+        }
+        total := self.sizes.get(into) + self.sizes.get(from)
+        self.parent.at(from) = into
+        self.sizes.at(into) = total
+        self.sets = self.sets - 1usize
+        return Ok(true)
+    }
+
+    // same is whether a and b are in one set.
+    func same(edit self, a: usize, b: usize) -> Result[bool, SetErr] {
+        self.check_pair(a, b)?
+        left := self.find(a)?
+        right := self.find(b)?
+        return Ok(left == right)
+    }
+
+    // size is the number of nodes in node's set, itself included.
+    func size(edit self, node: usize) -> Result[usize, SetErr] {
+        root := self.find(node)?
+        return Ok(self.sizes.get(root))
+    }
+
+    func check_pair(view self, a: usize, b: usize) -> Result[(), SetErr] {
+        if a >= self.parent.len() { return Err(BadNode(a)) }
+        if b >= self.parent.len() { return Err(BadNode(b)) }
         return Ok(())
     }
 }

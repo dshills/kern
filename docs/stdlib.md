@@ -139,6 +139,15 @@ error, `cycle()` lists the loop without repeating its first node. A cycle
 outside the requested closure is only reported by a full sort. To reject
 all cycles before planning selected targets, run the full sort first.
 
+For undirected connectivity, `graph.DisjointSets.try_new(n)` creates one
+set per node in `0..n`. No later operation allocates. `join(a, b)` returns
+`Ok(true)` when it merges two sets. The larger set keeps its representative,
+with ties going to the first argument's set. Use `same(a, b)` for membership,
+`find(v)` for the representative, `size(v)` for the component size and
+`count()` for the number of components. Lookups need edit access because
+they shorten paths. An invalid index returns `BadNode` without changing
+the sets.
+
 ## ASCII and hexadecimal bytes
 
 `std/ascii` tests individual bytes for letters, digits, whitespace and
@@ -559,7 +568,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/fmt` | Hosted & freestanding | `Writer` for padded text, integers and hexadecimal in a caller buffer, without allocation |
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
 | `std/glob` | Hosted & freestanding | Wildcard matching of whole slash-separated paths, including `**`, without allocation or file access |
-| `std/graph` | Hosted & freestanding | `Sorter` for dependency order, dependency closure and cycle reporting, with reusable storage |
+| `std/graph` | Hosted & freestanding | `Sorter` for dependency order, dependency closure and cycle reporting. `DisjointSets` for incremental undirected connectivity. |
 | `std/hex` | Hosted & freestanding | Hexadecimal encoding and decoding into caller buffers, without allocation |
 | `std/histogram` | Hosted & freestanding | `Histogram`, exact `u64` counts over fixed `i64` buckets with inclusive upper bounds and an overflow bucket. Supports weighted recording, cumulative counts and merging. Construction and `try_clone` allocate and report failure. An overflowing operation reports `histogram.HistogramErr.CountOverflow` and changes nothing. |
 | `std/math` | Hosted & freestanding | Classification, magnitude, min, max and clamp for `f32` and `f64`, plus rounding and `lerp` for `f64` |
