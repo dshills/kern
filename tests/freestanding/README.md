@@ -1,4 +1,6 @@
-# Freestanding fixtures (PLAN.md 3.1)
+# Freestanding fixtures
+
+See [the initial plan, section 3.1](../../specs/initial/PLAN.md#31-freestanding-mode).
 
 Every fixture here carries `//! env: freestanding`. The harness runs it in the
 interpreter's freestanding emulation (`kern run --env=freestanding`): the

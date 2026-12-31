@@ -1,0 +1,17 @@
+memfs:true true
+removed:false true not_found
+memfs_len:1
+direct:4 abcd
+buffered:2 ef
+inner_pos:6
+br:one
+br:two
+br:three
+pending:6
+lb:alpha
+lb:beta
+rest:tail
+lr:one
+lr:two
+lr:three
+{"halt":{"code":0}}

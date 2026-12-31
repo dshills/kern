@@ -55,6 +55,10 @@ Each search uses logarithmically many comparisons and allocates nothing.
   Pass the same storage to each read or write. For a partial writer, use
   `peek` to copy the next bytes, then `discard` only the number accepted.
   If the writer blocks, leave the bytes queued and retry later.
+  For direct transfers, slice the same storage with `front()` for output
+  or `back()` for input. Check each count against the span length, then
+  call `discard(k)` after writing or `commit(n)` after reading. Get fresh
+  spans after each change. See the [relay example](../tests/run/ring_relay.kern).
 
 ## Lexical paths (`std/path`)
 
@@ -162,6 +166,9 @@ For streaming input, call `next_part(window, ended)` until it returns
 `consumed()` bytes from the front, call `discard(n)` with the number
 removed, and append more input. Keep the unfinished field contiguous
 and unchanged. The buffer must hold that field and its terminator.
+Never infer EOF from reading into an empty slice. If the window fills,
+grow it within your size limit or probe with one extra byte to distinguish
+an exact fit at EOF from an oversized field. Handle read errors separately.
 Field and error offsets are relative to the current window, so use them
 before removing bytes. Set `ended` on the final call even if no new bytes
 arrive, then drain any remaining fields.
@@ -545,17 +552,17 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/wav` | Hosted & freestanding | Mono or stereo 16-bit PCM in a RIFF/WAVE buffer. |
 | `std/uuid` | Hosted & freestanding | UUID parsing, formatting and byte conversion. It does not generate UUIDs. |
 | `std/varint` | Hosted & freestanding | Canonical LEB128 for `u64` and ZigZag-mapped `i64` |
-| `std/rand` | Mixed | `Rng`, a seeded generator whose sequence is identical everywhere (`below`, `fill`, `shuffle`, usable on bare metal); system CSPRNG (`fill`, `u64`, `below`, hosted only; [`docs/reports/runtime-signal-rand.md`](reports/runtime-signal-rand.md)) |
+| `std/rand` | Mixed | `Rng`, a seeded generator whose sequence is identical everywhere (`below`, `fill`, `shuffle`, usable on bare metal); system CSPRNG (`Rng.from_os`, `fill`, `u64`, `below`, hosted only; [`docs/reports/runtime-signal-rand.md`](reports/runtime-signal-rand.md)) |
 | `std/time` | Mixed | Durations, and a monotonic clock, deadlines and sleep that also work on bare metal ([`docs/reports/freestanding-clock.md`](reports/freestanding-clock.md)). The wall clock (`wall_nanos`) is hosted only. The `Clock` capability (`time.clock`) has `SystemClock`, whose `wall_nanos` is hosted only, and `FakeClock`, which needs no platform clock ([`docs/capabilities.md`](capabilities.md), [`docs/reports/std-time.md`](reports/std-time.md)). WebAssembly libraries have no platform clock or sleep. |
 | `std/prop` | Mixed | [Shrinkable generators](generators.md) for scalars, bytes, ASCII, Unicode (`rune`, `utf8`), vectors (`vec`, `vec_u64`, `vec_i64`) and optional values (`optional`). Compose callbacks to build records. `Gen.new` reads the test runner's environment and is hosted only. `Gen.from_seed` also works on bare metal. |
 | `std/stateful` | Mixed | [Stateful tests](stateful-testing.md) with named operations and invariant checks. `run` creates a generator with `Gen.new` and is hosted only. `run_with` continues an existing generator and `explore` enumerates a finite state model, and both also work on bare metal. |
-| `std/io` | Hosted only | `File` with `OpenOptions`, seeking, `sync`, `set_len`, advisory file/range locks; metadata, links, renames, `canonicalize`, `copy_file`; directories (`read_dir`, `create_dir_all`, `remove_dir_all`) and temporary files; `Reader`/`Writer` interfaces, `BufReader`, `BufWriter`, and non-owning `LineBuf`; standard streams, arguments, portable `ErrKind`, and the `Fs` capability (`io.fs`, `HostFs`, `MemFs`; [`docs/capabilities.md`](capabilities.md), [`docs/reports/runtime-files.md`](reports/runtime-files.md)) |
+| `std/io` | Mixed | In-memory readers, `BufReader`, `LineBuf` and `MemFs` work freestanding. Hosted operations include `write_to`, `BufWriter`, error-code translation and `File` with `OpenOptions`, seeking, `sync`, `set_len`, advisory file/range locks; metadata, links, renames, `canonicalize`, `copy_file`; directories (`read_dir`, `create_dir_all`, `remove_dir_all`) and temporary files; `Reader`/`Writer` interfaces, `BufReader`, `BufWriter`, and non-owning `LineBuf`; standard streams, arguments, portable `ErrKind`, and the `Fs` capability (`io.fs`, `HostFs`, `MemFs`; [`docs/capabilities.md`](capabilities.md), [`docs/reports/runtime-files.md`](reports/runtime-files.md)) |
 | `std/fs` | Hosted only | `Walker`, a sorted, depth-first directory traversal with `skip_subtree`, over `std/io` |
 | `std/log` | Hosted only | `Logger` builds JSON-line records in caller-supplied storage and writes them to an `io.Writer`. `emit` needs the hosted runtime whatever the writer. |
 | `std/process` | Hosted only | Child processes with arguments, environment edits, working directory, inherited, null or piped streams, and [file-backed stdin](reports/std-process.md#file-backed-stdin). Supports waiting, polling, signals, deadlock-free `output` and process environment. |
 | `std/sync` | Hosted only | `RwLock`, `Once`, `WaitGroup`, and bounded `Channel`, written in kern over the prelude's `park` and `Atomic` ([`docs/reports/runtime-sync.md`](reports/runtime-sync.md)) |
 | `std/mem` | Hosted only | Page size, `PageAllocator` (OS-mapped allocations), and `map_file` ([`docs/reports/runtime-memory.md`](reports/runtime-memory.md)) |
-| `std/net` | Hosted only | IPv4/IPv6 parsing, formatting, scoped link-local addresses and system resolver; `TcpListener`, `TcpStream`, `UdpSocket`, `UnixListener`, `UnixStream`, `UnixDatagram` with timed waits, socket options, fd passing, and peer credentials; `Poller` multiplexing sockets and caught signals; streams implement `io.Reader` and `io.Writer` ([`docs/reports/runtime-net.md`](reports/runtime-net.md), [`docs/reports/std-streams.md`](reports/std-streams.md)) |
+| `std/net` | Mixed | `parse_ip`, `format_ip` and `format_addr` work freestanding. `parse_addr`, interface lookups, the resolver and sockets require a host. `TcpListener`, `TcpStream`, `UdpSocket`, `UnixListener`, `UnixStream`, `UnixDatagram` with timed waits, socket options, fd passing, and peer credentials; `Poller` multiplexing sockets and caught signals; streams implement `io.Reader` and `io.Writer` ([`docs/reports/runtime-net.md`](reports/runtime-net.md), [`docs/reports/std-streams.md`](reports/std-streams.md)) |
 | `std/signal` | Hosted only | Signals caught, ignored, reset, and raised; caught signals are queued and delivered synchronously via `wait` or `net.Poller` ([`docs/reports/runtime-signal-rand.md`](reports/runtime-signal-rand.md)) |
 
 ### Deterministic time in tests

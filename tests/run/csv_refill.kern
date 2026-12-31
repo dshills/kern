@@ -1,0 +1,247 @@
+//! phase: 6
+//! expect: output csv_refill
+// Bounded csv.Reader.next_part refill loop over a scripted short-read io.Reader.
+// Demonstrates fixed-capacity compaction, distinguishing a full incomplete field
+// from EOF via a single-byte probe, exact-capacity last fields, escaped quotes,
+// and CRLF split across reads.
+module t
+import "std/csv"
+import "std/io"
+
+func num(n: usize) { print_u64(u64(n)) }
+
+func shown(s: view[]u8) {
+    for i in 0usize..len(s) {
+        if s[i] == 13u8 {
+            print_str("\\r")
+        } else if s[i] == 10u8 {
+            print_str("\\n")
+        } else {
+            print_str(s[i:i + 1usize])
+        }
+    }
+}
+
+func shown_byte(b: u8) {
+    var one: [1]u8 = [b]
+    shown(one)
+}
+
+// ScriptReader serves bytes according to a repeating schedule of short-read
+// limits. It honors io.Reader's contract by returning 0 for an empty buffer or
+// at EOF.
+struct ScriptReader nocopy {
+    data: Vec[u8]
+    pos: usize
+    steps: Vec[usize]
+    turn: usize
+    reads: usize
+}
+
+func script_reader(input: view[]u8, steps: view[]usize) -> ScriptReader {
+    expect(len(steps) > 0usize)
+    data := Vec[u8].new()
+    data.extend(input)
+    sched := Vec[usize].new()
+    for i in 0usize..len(steps) {
+        expect(steps[i] > 0usize)
+        sched.push(steps[i])
+    }
+    return ScriptReader { data: data, pos: 0usize, steps: sched, turn: 0usize, reads: 0usize }
+}
+
+impl io.Reader for ScriptReader {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        self.reads = self.reads + 1usize
+        if len(buf) == 0usize || self.pos >= self.data.len() { return Ok(0usize) }
+        limit := self.steps.get(self.turn % self.steps.len())
+        self.turn = self.turn + 1usize
+        n := self.data.len() - self.pos
+        if n > limit { n = limit }
+        if n > len(buf) { n = len(buf) }
+        with src := self.data.as_view() {
+            for i in 0usize..n { buf[i] = src[self.pos + i] }
+        }
+        self.pos = self.pos + n
+        return Ok(n)
+    }
+}
+
+union Outcome {
+    Done
+    TooLong(held: usize, next: u8)
+    Csv(err: csv.Error)
+    Io(err: io.IoErr)
+}
+
+func emit_field(win: view[]u8, f: csv.Field, scratch: edit[Vec[u8]]) {
+    print_str(" ")
+    if f.quoted { print_str("q") }
+    if f.escaped { print_str("e") }
+    print_str("[")
+    with raw := csv.text(win, f) {
+        if f.escaped {
+            var out_len: Option[usize] = None
+            with dst := scratch.as_edit() { out_len = csv.unescape(raw, dst) }
+            match out_len {
+                Some(n) => with dst := scratch.as_view() { shown(dst[0usize:n]) }
+                None => trap()
+            }
+        } else {
+            shown(raw)
+        }
+    }
+    print_str("]")
+    if f.last { print_str("|") }
+}
+
+// drain_csv parses CSV from r using a fixed window of exactly cap bytes.
+// When the window is full of an unconsumed incomplete field, it probes r with
+// a single extra byte: 0 means true EOF (so an exact-capacity last field or
+// EOF-dependent CSV error can complete), while 1 means the field exceeds cap.
+func drain_csv[R: io.Reader](r: edit[R], cap: usize, probes: edit[usize]) -> Outcome {
+    expect(cap > 0usize)
+    buf := Vec[u8].new()
+    buf.resize(cap, 0u8)
+    scratch := Vec[u8].new()
+    scratch.resize(cap, 0u8)
+    scan := csv.Reader.new(44u8)
+    have := 0usize
+    ended := false
+    while true {
+        var step: Result[Option[csv.Field], csv.Error] = Ok(None)
+        with w := buf.as_view() {
+            step = scan.next_part(w[0usize:have], ended)
+        }
+        match step {
+            Ok(found) => match found {
+                Some(f) => with w := buf.as_view() {
+                    emit_field(w[0usize:have], f, scratch)
+                }
+                None => {
+                    if ended {
+                        expect(buf.len() == cap)
+                        return Done
+                    }
+                    used := scan.consumed()
+                    if used > 0usize {
+                        scan.discard(used)
+                        keep := have - used
+                        with b := buf.as_edit() {
+                            for i in 0usize..keep { b[i] = b[used + i] }
+                        }
+                        have = keep
+                    }
+                    if have == cap {
+                        probes = probes + 1usize
+                        var extra: [1]u8 = zero()
+                        match r.read(extra) {
+                            Ok(n) => {
+                                if n > 1usize { return Io(io.IoErr.Other(0i32)) }
+                                if n == 0usize {
+                                    ended = true
+                                } else {
+                                    expect(buf.len() == cap)
+                                    return TooLong(have, extra[0usize])
+                                }
+                            }
+                            Err(e) => return Io(e)
+                        }
+                    } else {
+                        var got: Result[usize, io.IoErr] = Ok(0usize)
+                        with b := buf.as_edit() {
+                            got = r.read(b[have:cap])
+                        }
+                        match got {
+                            Ok(n) => {
+                                if n > cap - have { return Io(io.IoErr.Other(0i32)) }
+                                if n == 0usize {
+                                    ended = true
+                                } else {
+                                    have = have + n
+                                }
+                            }
+                            Err(e) => return Io(e)
+                        }
+                    }
+                }
+            }
+            Err(e) => return Csv(e)
+        }
+    }
+    return Done
+}
+
+func run_case(label: view[]u8, cap: usize, steps: view[]usize, input: view[]u8) {
+    print_str(label)
+    print_str(" (cap=")
+    num(cap)
+    print_str("):")
+    r := script_reader(input, steps)
+    probes := 0usize
+    res := drain_csv(r, cap, probes)
+    print_str(" -> ")
+    match res {
+        Done => print_str("done")
+        TooLong(held, next) => {
+            print_str("too_long(held=")
+            num(held)
+            print_str(", next=")
+            shown_byte(next)
+            print_str(")")
+        }
+        Csv(e) => {
+            print_str("csv_err(")
+            match e.kind {
+                StrayQuote => print_str("stray_quote")
+                AfterQuote => print_str("after_quote")
+                Unterminated => print_str("unterminated")
+                BareReturn => print_str("bare_return")
+            }
+            print_str("@")
+            num(e.at)
+            print_str(")")
+        }
+        Io(e) => print_str("io_err")
+    }
+    print_str(" [reads=")
+    num(r.reads)
+    print_str(", probes=")
+    num(probes)
+    print_str("]")
+    println()
+}
+
+func main() -> i32 {
+    s213 := [2usize, 1usize, 3usize]
+    s12 := [1usize, 2usize]
+    s32 := [3usize, 2usize]
+
+    // Short reads splitting escaped quotes, CRLF (inside quotes and as record end),
+    // and field boundaries that leave unconsumed bytes to compact.
+    run_case("crlf_escaped_short", 11usize, s12, "id,\"a\"\"b\"\r\n\"x\r\n\"\"y\"\"\",z\r\n")
+
+    // Exact-capacity unquoted last field at EOF (1-byte probe confirms EOF).
+    run_case("exact_cap_bare_eof", 8usize, s213, "a,b\r\n12345678")
+
+    // Same 8-byte prefix followed by more data: full incomplete field != EOF.
+    run_case("full_incomplete_bare", 8usize, s213, "a,b\r\n123456789")
+
+    // Exact-capacity field followed by CRLF needs room for terminator too.
+    run_case("full_incomplete_crlf", 8usize, s32, "12345678\r\n")
+    run_case("exact_cap_with_crlf", 10usize, s32, "12345678\r\n")
+
+    // Exact-capacity quoted field with escaped quotes at EOF vs continued quote.
+    run_case("exact_cap_quoted_eof", 8usize, s12, "x\r\n\"a\"\"b\"\"\"")
+    run_case("full_incomplete_quoted", 8usize, s12, "x\r\n\"a\"\"b\"\"\"\"c\"")
+    run_case("exact_cap_quoted_11", 11usize, s12, "x\r\n\"a\"\"b\"\"\"\"c\"")
+
+    // Exact-capacity malformed EOF-dependent fields report CSV errors, not too_long.
+    run_case("exact_cap_unterminated", 6usize, s12, "\"abcde")
+    run_case("exact_cap_bare_cr", 6usize, s12, "abcde\r")
+    run_case("full_incomplete_cr_lf", 6usize, s12, "abcde\r\n")
+
+    // Trailing delimiter fills exact capacity, then compacts before reading EOF.
+    run_case("trailing_delim_exact", 6usize, s213, "abcde,")
+    return 0i32
+}

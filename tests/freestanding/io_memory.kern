@@ -1,0 +1,164 @@
+//! phase: 6
+//! expect: output io_memory
+//! env: freestanding
+// In-memory std/io on bare metal: MemFs (through the io.fs capability),
+// BufReader over an in-memory Reader (direct read, buffered read,
+// into_inner and read_line across refills), and LineBuf (feed, pending,
+// next_line, take_rest and read_line). None of these reach a hosted
+// runtime entry, so the interpreter's emulation and both QEMU targets
+// must print the same.
+module fs
+import "std/io"
+
+struct MemReader nocopy { data: Vec[u8]; pos: usize; step: usize }
+
+impl MemReader {
+    func from_bytes(src: view[]u8, step: usize) -> MemReader {
+        buf := Vec[u8].new()
+        buf.extend(src)
+        return MemReader { data: buf, pos: 0usize, step: step }
+    }
+}
+
+impl io.Reader for MemReader {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        rem := self.data.len() - self.pos
+        if rem == 0usize || len(buf) == 0usize { return Ok(0usize) }
+        var n: usize = rem
+        if n > self.step { n = self.step }
+        if n > len(buf) { n = len(buf) }
+        with d := self.data.as_view() {
+            for i in 0usize..n { buf[i] = d[self.pos + i] }
+        }
+        self.pos = self.pos + n
+        return Ok(n)
+    }
+}
+
+func write_entry(path: view[]u8, data: view[]u8) -> bool needs { io.fs } {
+    match io.fs.write(path, data) {
+        Ok(u) => return true
+        Err(e) => return false
+    }
+}
+
+func print_line(tag: view[]u8, line: view[]u8) {
+    print_str(tag)
+    print_str(":")
+    print_str(line)
+    println()
+}
+
+func main() -> i32 {
+    // 1. MemFs via io.fs capability: write, overwrite, read, remove, NotFound.
+    mfs := io.MemFs.new()
+    payload := Vec[u8].new()
+    provide { io.fs = mfs } {
+        if !write_entry("a.txt", "stale") { return 1i32 }
+        if !write_entry("b.txt", "keep") { return 2i32 }
+        if !write_entry("a.txt", "one\r\ntwo\nthree") { return 3i32 }
+        print_str("memfs:")
+        print_bool(io.fs.exists("a.txt"))
+        print_str(" ")
+        print_bool(io.fs.exists("b.txt"))
+        println()
+        match io.fs.read("a.txt") {
+            Ok(data) => payload.extend(data.as_view())
+            Err(e) => return 4i32
+        }
+        match io.fs.remove("a.txt") {
+            Ok(u) => { }
+            Err(e) => return 5i32
+        }
+        print_str("removed:")
+        print_bool(io.fs.exists("a.txt"))
+        print_str(" ")
+        print_bool(io.fs.exists("b.txt"))
+        print_str(" ")
+        match io.fs.read("a.txt") {
+            Ok(data) => return 6i32
+            Err(e) => {
+                match e {
+                    io.IoErr.NotFound => print_str("not_found")
+                    _ => return 7i32
+                }
+            }
+        }
+        println()
+    }
+    print_str("memfs_len:")
+    print_u64(u64(mfs.len()))
+    println()
+
+    // 2. BufReader over an in-memory Reader: direct read, buffered read,
+    //    into_inner and read_line across refills (\r\n, \n, unterminated tail).
+    br_direct := io.BufReader[MemReader].with_capacity(MemReader.from_bytes("abcdef", 4usize), 3usize)
+    var big: [4]u8 = zero()
+    match br_direct.read(big) {
+        Ok(n) => {
+            print_str("direct:")
+            print_u64(u64(n))
+            print_str(" ")
+            print_str(big[0usize : n])
+            println()
+        }
+        Err(e) => return 8i32
+    }
+    var small: [2]u8 = zero()
+    match br_direct.read(small) {
+        Ok(n) => {
+            print_str("buffered:")
+            print_u64(u64(n))
+            print_str(" ")
+            print_str(small[0usize : n])
+            println()
+        }
+        Err(e) => return 9i32
+    }
+    inner := br_direct.into_inner()
+    print_str("inner_pos:")
+    print_u64(u64(inner.pos))
+    println()
+
+    br := io.BufReader[MemReader].with_capacity(MemReader.from_bytes(payload.as_view(), 2usize), 3usize)
+    line := Vec[u8].new()
+    while true {
+        line.clear()
+        match br.read_line(line) {
+            Ok(got) => {
+                if !got { break }
+                print_line("br", line.as_view())
+            }
+            Err(e) => return 10i32
+        }
+    }
+
+    // 3. LineBuf: feed/pending/next_line/take_rest and read_line over MemReader.
+    lb := io.LineBuf.new()
+    lb.feed("al")
+    lb.feed("pha\r")
+    print_str("pending:")
+    print_u64(u64(lb.pending()))
+    println()
+    lb.feed("\nbeta\ntail")
+    while true {
+        line.clear()
+        if !lb.next_line(line) { break }
+        print_line("lb", line.as_view())
+    }
+    line.clear()
+    if lb.take_rest(line) { print_line("rest", line.as_view()) }
+
+    lr := MemReader.from_bytes(payload.as_view(), 3usize)
+    while true {
+        line.clear()
+        match lb.read_line(lr, line) {
+            Ok(got) => {
+                if !got { break }
+                print_line("lr", line.as_view())
+            }
+            Err(e) => return 11i32
+        }
+    }
+    return 0i32
+}
