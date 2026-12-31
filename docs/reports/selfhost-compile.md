@@ -6,6 +6,63 @@ Kern compilers on identical source. Measure the Go language separately
 using the equivalent generated Go program. Keep fresh checks, debug
 builds and persistent edits separate from release builds.
 
+## Limiting imported function copies
+
+On 31 December 2026 we compared the compiler at `32a60f3` with the
+new [import planner](../../selfhost/ir/units.kern). Both compiled
+the same updated source. For parallel release builds the planner
+imports an eligible helper up to 32 IR steps at the first direct call.
+Larger helpers need two eligible calls in the same unit or one in a
+loop. Calls marked `noinline` never request a copy. The owning unit
+still emits the function. Debug, explicit object cache and single-unit
+builds keep their previous policies.
+
+### How much work did we avoid?
+
+| Host | Workload | Imported bodies | Copies without an inline remark | Clang work on imports |
+| --- | --- | ---: | ---: | ---: |
+| [Linux](dev/linux-imports-copies.csv) | Compiler | 3,148 → 2,626 | 1,137 → 758 | [2,957 → 1,958 ms](dev/linux-imports-self.csv) |
+| Ryzen 7 9800X3D | Stress | 1,501 → 885 | 597 → 33 | — |
+| [Mac](dev/m4pro-imports-copies.csv) | Compiler | 2,997 → 2,511 | 1,052 → 706 | [1,729 → 1,210 ms](dev/m4pro-imports-self.csv) |
+| M4 Pro | Stress | 1,325 → 798 | 533 → 50 | — |
+
+For each unit we matched `available_externally` definitions against
+Clang's `-Rpass=inline` remarks for that unit. A body counts once even
+when inlined at several sites. A missing remark does not rule out
+other optimizations. For the compiler we also ran the
+[function profiler](#reproduce-the-profile) with `--reference` and
+`--rounds 3`. The last column shows the median sum of `import_work_us`
+across parallel jobs. The sum fell **34% on Linux** and **30% on Mac**.
+
+### Untraced build and runtime checks
+
+Median milliseconds after one warmup, with alternating launch order,
+fresh application objects and a warm runtime cache. We used Clang
+18.1.3 on Linux and 23.1.8 on Mac. Both hosts passed the same
+[stress checksums](#reproduce).
+
+| Task | Pairs | Linux before → after | Mac before → after |
+| --- | ---: | ---: | ---: |
+| Build Kern | 6 | [2,186 → 2,094](dev/linux-imports-self-build.csv) | [2,698 → 2,606](dev/m4pro-imports-self-build.csv) |
+| Stress release | 6 | [704 → 608](dev/linux-imports-paired.csv) | [885 → 1,046](dev/m4pro-imports-paired.csv) |
+| Stress release repeat | 12 | [705 → 610](dev/linux-imports-release.csv) | [765 → 758](dev/m4pro-imports-release.csv) |
+| Run 512 stress iterations | 24 | 34.04 → 33.93 | 38.31 → 38.50 |
+| Rebuilt compiler checks itself | 12 | [154.1 → 154.5](dev/linux-imports-compiler-runtime.csv) | [131.4 → 132.5](dev/m4pro-imports-compiler-runtime.csv) |
+| Rebuilt compiler emits LLVM | 12 | 388.2 → 390.9 | 397.8 → 395.6 |
+
+The Linux compiler rebuild improved in all six pairs and the Linux
+stress release improved in all 18. Mac stress timings varied widely.
+The first six pairs showed an 18% slowdown and the repeat showed a
+1% improvement. We cannot establish a Mac stress speedup. The first
+series also showed a 6% slower Mac debug build.
+
+For each compiler pair we timed `build --opt=release --trim-paths` on
+`selfhost/main.kern`. Every resulting executable emitted identical
+trimmed release LLVM for that source on its host. We timed the last
+pair running `check` and `emit-llvm --release --trim-paths` on the
+same source, capturing and comparing stdout. Linux LLVM emission took
+0.7% longer, with a slowdown in ten of twelve pairs.
+
 ## Profiling the compiler by function
 
 On 31 December 2026 we profiled the self-hosted compiler at `5239a91`
@@ -46,10 +103,8 @@ host. Durations exclude queueing and the final link.
 
 Across the 16 Linux jobs, Clang processed 3,109 imported function bodies
 per build. The median share of attributed work spent on imported
-copies was **14.6% on Linux** and **12.2% on Mac**. Inlining those copies
-can improve runtime. The next experiment should limit imports for
-functions that have few call sites per importing unit and measure
-untraced builds and runtime before changing the default.
+copies was **14.6% on Linux** and **12.2% on Mac**. This motivated the
+[import experiment](#limiting-imported-function-copies) above.
 
 ### Reproduce the profile
 
@@ -398,10 +453,10 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Measure the value of imported functions.** Compare fewer imports
-   against the current policy on the slowest compiler units and the
-   release stress build. Check the Linux debug result separately with
-   front-end and Clang timings.
+1. **Measure the remaining cost of emitting LLVM.** Profile the time Kern
+   spends assembling parallel units, including repeated declarations,
+   and separate that from Clang time. Recheck Mac release and debug
+   builds under steady load.
 2. **Measure the remaining cost on real projects.** Repeat on the compiler
    itself, a small CLI and a vector-heavy application. Include a one-body
    edit with `kern dev` open. Check generated code, trap locations, bounds
