@@ -180,6 +180,20 @@ func preprocess(cfg: view[Driver], release: bool, src: view[]u8) -> Vec[u8] {
 
 func runtime_objects(cfg: view[Driver], release: bool, input: view[]u8,
                      paths: edit[Vec[str.String]]) -> Result[i32, io.IoErr] {
+    if cfg.cache.len() == 0usize {
+        // An uncached build has one runtime source and no persistent state.
+        src := cfg.support_source(0usize)
+        path := str.String.from(input)
+        path.push_str(".o")
+        cc := native_command(cfg, release)
+        cc.arg("-c")
+        cc.arg(src.as_view())
+        cc.arg("-o")
+        cc.arg(path.as_view())
+        code := invoke(cc)?
+        paths.push(path)
+        return Ok(code)
+    }
     dir := io.join(cfg.cache.as_view(), "kern-runtime-v1")
     job := object_job(cfg, release, dir.as_view(), "cpp-output")
     if job.len() == 0usize { return Ok(0i32) }
@@ -200,16 +214,86 @@ func runtime_objects(cfg: view[Driver], release: bool, input: view[]u8,
     return Ok(0i32)
 }
 
+func codegen_jobs() -> usize {
+    jobs := thread.available_parallelism()
+    if jobs > 16usize { jobs = 16usize }
+    match process.env("KERN_CODEGEN_JOBS") {
+        Some(value) => {
+            match str.parse_u64(value.as_view()) {
+                Some(n) => { if n > 0u64 && n < u64(jobs) { jobs = usize(n) } }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return jobs
+}
+
+struct ObjectQueue { next: usize; code: i32; failure: Option[io.IoErr] }
+
+func unit_path(input: view[]u8, i: usize) -> str.String {
+    path := str.String.from(input)
+    path.push_u64(u64(i))
+    path.push_str(".o")
+    return path
+}
+
+func object_worker(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8,
+                   job: view[]u8, pool: view[Mutex[ObjectQueue]]) {
+    dir := io.join(cfg.cache.as_view(), "kern-llvm-v1")
+    while true {
+        i := 0usize
+        with q := pool.lock() {
+            i = q.next
+            if i >= units.len() { return }
+            q.next = i + 1usize
+        }
+        path := unit_path(input, i)
+        source := str.String.from(path.as_view())
+        source.push_str(".ll")
+        match compile_object(cfg, release, "ir", dir.as_view(), job, units.get(i).as_view(), source.as_view(), path.as_view()) {
+            Ok(code) => {
+                if code != 0i32 {
+                    with q := pool.lock() { q.code = code; q.next = units.len() }
+                    return
+                }
+            }
+            Err(e) => {
+                with q := pool.lock() { q.failure = Some(e); q.next = units.len() }
+                return
+            }
+        }
+    }
+}
+
 func program_objects(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8,
                      linker: edit[process.Command]) -> Result[i32, io.IoErr] {
-    dir := io.join(cfg.cache.as_view(), "kern-llvm-v1")
-    job := object_job(cfg, release, dir.as_view(), "ir")
+    job := str.String.new()
+    if cfg.cache.len() != 0usize {
+        dir := io.join(cfg.cache.as_view(), "kern-llvm-v1")
+        job = object_job(cfg, release, dir.as_view(), "ir")
+    }
+    jobs := codegen_jobs()
+    if jobs > units.len() { jobs = units.len() }
+    pool := Mutex[ObjectQueue].new(ObjectQueue { next: 0usize, code: 0i32, failure: None })
+    // Only the claim and error publication need a lock. The caller drains
+    // remaining jobs even when the system cannot start another worker.
+    with scope := thread.scope() {
+        for i in 1usize..jobs {
+            match scope.spawn(object_worker, cfg, release, units, input, job.as_view(), pool) {
+                Ok(handle) => drop(handle)
+                Err(e) => break
+            }
+        }
+        object_worker(cfg, release, units, input, job.as_view(), pool)
+    }
+    with q := pool.lock() {
+        match q.failure { Some(e) => return Err(e); None => {} }
+        if q.code != 0i32 { return Ok(q.code) }
+    }
+    // Keep link order independent of completion order.
     for i in 0usize..units.len() {
-        path := str.String.from(input)
-        path.push_u64(u64(i))
-        path.push_str(".o")
-        code := compile_object(cfg, release, "ir", dir.as_view(), job.as_view(), units.get(i).as_view(), input, path.as_view())?
-        if code != 0i32 { return Ok(code) }
+        path := unit_path(input, i)
         linker.arg(path.as_view())
     }
     return Ok(0i32)
@@ -222,7 +306,7 @@ func runtime_cache_enabled() -> bool {
     }
 }
 
-func link_cached(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+func link_units(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
     linker := native_command(cfg, release)
     support := Vec[str.String].new()
     if runtime_cache_enabled() {

@@ -1,21 +1,35 @@
-// Debug dev sessions and explicit --cache builds split the validated
-// module after Kern optimization. Ordinary builds keep whole-program LLVM.
+// Split after validation and Kern optimization. Stable cache partitions
+// and load-balanced clean builds use the same LLVM ownership rules.
 module ir
 import "std/str"
 
-struct Partition { index: usize; count: usize }
+struct Partition nocopy {
+    index: usize; count: usize
+    owners: Vec[usize]
+    copies: Vec[usize] // Per-function bit mask of units that import the body.
+}
+
+func partition(count: usize) -> Partition {
+    return Partition { index: 0usize, count: count, owners: Vec[usize].new(), copies: Vec[usize].new() }
+}
 
 impl Partition {
     func contains(view self, id: usize, entry: usize, foreign: bool) -> bool {
         // Keep test dispatch and all duplicate C imports/exports together.
         if id == entry || foreign { return self.index == 0usize }
+        if self.owners.len() != 0usize { return self.owners.as_view()[id] == self.index }
         return id % self.count == self.index
+    }
+
+    func imports(view self, id: usize) -> bool {
+        return self.copies.len() != 0usize && (self.copies.as_view()[id] & (1usize << u32(self.index))) != 0usize
     }
 }
 
 impl Program {
     func llvm(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
-        self.llvm_part(o, options, trim_prefix, target, Partition { index: 0usize, count: 1usize })
+        part := partition(1usize)
+        self.llvm_part(o, options, trim_prefix, target, part)
     }
 
     func object_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
@@ -25,10 +39,91 @@ impl Program {
         if self.Funcs.len() >= 32usize { count = 2usize }
         if self.Funcs.len() >= 128usize { count = 4usize }
         if self.Funcs.len() >= 512usize { count = 8usize }
-        for i in 0usize..count {
+        part := partition(count)
+        self.emit_units(units, options, trim_prefix, target, part)
+    }
+
+    func emit_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: edit[Partition]) {
+        for i in 0usize..part.count {
+            part.index = i
             text := str.String.new()
-            self.llvm_part(text, options, trim_prefix, target, Partition { index: i, count: count })
+            self.llvm_part(text, options, trim_prefix, target, part)
             units.push(text)
         }
+    }
+}
+
+// Make short helpers available for inlining in their callers' units.
+// available_externally preserves one address and one emitted definition.
+// Leave private storage, wrappers and generated glue with the owner.
+impl Function {
+    func share_body(view self) -> bool {
+        if self.code.len() > 256usize || self.ClosureType != Void || self.CName.len() != 0usize ||
+            self.TestWrapper || self.Strings.len() != 0usize || self.edge_base != 0usize { return false }
+        for s in self.code.as_view() {
+            if s.op == InlineAsm || s.op == BoxBuild || s.op == Spawn || s.op == MakeClosure ||
+                s.op == RunTest || s.op == FunctionRef || s.op == HostCall { return false }
+        }
+        return true
+    }
+}
+
+impl Program {
+    func parallel_units(view self, units: edit[Vec[str.String]], options: HostedCode,
+                        trim_prefix: view[]u8, target: view[]u8, jobs: usize) {
+        if self.Funcs.len() < 32usize || options.Freestanding || options.Wasm || options.DebugInfo || options.Profile { return }
+        // Below this floor, duplicating module metadata and launching Clang
+        // costs more than splitting the native work is likely to save.
+        total := 0usize
+        live := 0usize
+        for fn in self.Funcs.as_view() {
+            if !fn.Omitted && !fn.Imported {
+                total = total + fn.code.len()
+                live = live + 1usize
+            }
+        }
+        if live < 32usize || total < 24000usize { return }
+        size := 16000usize
+        if options.Optimized { size = 6000usize }
+        count := (total + size - 1usize) / size
+        // The caller caps jobs at 16, so each unit fits in a single mask.
+        if count > jobs { count = jobs }
+        if count < 2usize { return }
+
+        part := partition(count)
+        loads := Vec[usize].new()
+        loads.resize(count, 0usize)
+        part.owners.resize(self.Funcs.len(), 0usize)
+        // Place large bodies first. Stable source order breaks ties.
+        for large in [true, false] {
+            for i in 0usize..self.Funcs.len() {
+                with fn := self.Funcs.get(i) {
+                    if fn.Omitted || (fn.code.len() >= 512usize) != large { continue }
+                    best := 0usize
+                    if i != self.Entry && fn.CName.len() == 0usize {
+                        for j in 1usize..count {
+                            if loads.as_view()[j] < loads.as_view()[best] { best = j }
+                        }
+                    }
+                    part.owners.as_edit()[i] = best
+                    with weight := loads.at(best) { weight = weight + fn.code.len() }
+                }
+            }
+        }
+        if options.Optimized {
+            share := Vec[bool].new()
+            for fn in self.Funcs.as_view() { share.push(!fn.Omitted && fn.share_body()) }
+            part.copies.resize(self.Funcs.len(), 0usize)
+            for i in 0usize..self.Funcs.len() {
+                if self.Funcs.get(i).Omitted { continue }
+                mask := 1usize << u32(part.owners.as_view()[i])
+                for s in self.Funcs.get(i).code.as_view() {
+                    if s.op == Call && share.as_view()[s.x] {
+                        with bits := part.copies.at(s.x) { bits = bits | mask }
+                    }
+                }
+            }
+        }
+        self.emit_units(units, options, trim_prefix, target, part)
     }
 }

@@ -152,7 +152,7 @@ impl Program {
         if llvm && self.Layouts.get(s.ty - Aggregate).Packed { o.push(62u8) }
     }
 
-    func constant_tables(view self, o: edit[str.String], llvm: bool, part: Partition) {
+    func constant_tables(view self, o: edit[str.String], llvm: bool, part: view[Partition]) {
         for i in 0usize..self.Tables.len() {
             table := self.Tables.as_view()[i]
             ref(o, "@table.", i)

@@ -428,7 +428,7 @@ impl Function {
         }
     }
 
-    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool, split: bool, options: HostedCode, location: usize, files: view[Vec[File]], names: view[Vec[DebugName]], info: edit[DebugInfo], sites: view[CallSites]) {
+    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], unaligned: bool, split: bool, imported: bool, options: HostedCode, location: usize, files: view[Vec[File]], names: view[Vec[DebugName]], info: edit[DebugInfo], sites: view[CallSites]) {
         if self.CName.len() != 0usize && (!options.Wasm || self.Root) {
             self.c_bridge(id, o, split, layouts, options)
             if self.Imported { return }
@@ -448,7 +448,7 @@ impl Function {
             i = i + 1usize
         }
         count := self.argument_count(layouts)
-        if split { o.push_str("define hidden ") } else { o.push_str("define internal ") }
+        if imported { o.push_str("define available_externally hidden ") } else if split { o.push_str("define hidden ") } else { o.push_str("define internal ") }
         self.function_header(id, o, count)
         o.push(41u8)
         options.marker(o, location)
@@ -569,7 +569,7 @@ impl Function {
 impl Program {
     // The hosted runtime uses pointer identity for file names. Keep the
     // same constant in the line table and every trap in the file.
-    func tables(view self, o: edit[str.String], trim_prefix: view[]u8, part: Partition, wasm: bool) {
+    func tables(view self, o: edit[str.String], trim_prefix: view[]u8, part: view[Partition], wasm: bool) {
         i := 0usize
         for file in self.Files.as_view() {
             ref(o, "@file.", i)
@@ -619,7 +619,7 @@ impl Program {
         o.push_str("]\n")
     }
 
-    func llvm_part(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: Partition) {
+    func llvm_part(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: view[Partition]) {
         if len(target) != 0usize {
             o.push_str("target triple = \"")
             o.push_str(target)
@@ -706,7 +706,8 @@ impl Program {
                 next_location = next_location + 1usize
                 location = next_location
             }
-            if !part.contains(i, self.Entry, self.Funcs.get(i).CName.len() != 0usize) {
+            local := part.contains(i, self.Entry, self.Funcs.get(i).CName.len() != 0usize)
+            if !local && !part.imports(i) {
                 with fn := self.Funcs.get(i) {
                     o.push_str("declare hidden ")
                     fn.function_header(i, o, fn.argument_count(self.Layouts))
@@ -720,7 +721,7 @@ impl Program {
                 self.Funcs.get(i).bridge_signature(i, o, true, false, self.Layouts, options)
                 o.push(10u8)
             }
-            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize || (!options.Wasm && self.Entry == self.Funcs.len()), options, location, self.Files, self.DebugNames, info, sites)
+            self.Funcs.get(i).emit_function(i, o, self.Layouts, unaligned, part.count > 1usize || (!options.Wasm && self.Entry == self.Funcs.len()), !local, options, location, self.Files, self.DebugNames, info, sites)
             i = i + 1usize
         }
         if options.DebugInfo { o.push_str(info.nodes.as_view()) }

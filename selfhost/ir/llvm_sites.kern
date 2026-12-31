@@ -72,7 +72,7 @@ impl Function {
 }
 
 impl Program {
-    func call_sites(view self, o: edit[str.String], part: Partition) -> CallSites {
+    func call_sites(view self, o: edit[str.String], part: view[Partition]) -> CallSites {
         sites := CallSites { direct: Vec[bool].new(), callbacks: Vec[bool].new() }
         sites.callbacks.resize(self.Layouts.len(), false)
         for fn in self.Funcs.as_view() { sites.direct.push(fn.caller_site) }
@@ -162,7 +162,7 @@ impl Layout {
 
     // Callbacks invoked without a Kern caller (e.g. a new worker) use
     // the library declaration. The adapter has one identity across units.
-    func site_adapter(view self, o: edit[str.String], id: usize, fn: view[Function], part: Partition, entry: usize) {
+    func site_adapter(view self, o: edit[str.String], id: usize, fn: view[Function], part: view[Partition], entry: usize) {
         local := part.contains(id, entry, false)
         if !local { o.push_str("declare hidden ") } else if part.count > 1usize { o.push_str("define hidden ") } else { o.push_str("define internal ") }
         self.callback_result(o)

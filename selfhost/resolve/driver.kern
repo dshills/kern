@@ -491,7 +491,7 @@ func discard_file(path: view[]u8) {
 }
 
 func link_inputs(cfg: view[Driver], llvm: view[]u8, units: view[Vec[str.String]], release: bool, input: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
-    if units.len() != 0usize { return link_cached(cfg, release, units, input, binary) }
+    if units.len() != 0usize { return link_units(cfg, release, units, input, binary) }
     io.write_file(input, llvm)?
     if cfg.image.enabled { return link_image(cfg, release, input, binary) }
     return link_native(cfg, release, input, binary)

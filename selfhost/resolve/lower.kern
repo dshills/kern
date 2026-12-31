@@ -332,7 +332,12 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     }
     if split {
         program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view())
-    } else { program.llvm(text, options, g.trim_prefix.as_view(), g.codegen_target.as_view()) }
+    } else {
+        if g.codegen_jobs > 1usize {
+            program.parallel_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), g.codegen_jobs)
+        }
+        if units.len() == 0usize { program.llvm(text, options, g.trim_prefix.as_view(), g.codegen_target.as_view()) }
+    }
 }
 
 // Only a reachable break can leave an unconditional loop. Allocate

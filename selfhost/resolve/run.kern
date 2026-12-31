@@ -271,7 +271,11 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     executable := ir.New()
     report := str.String.new()
     units := Vec[str.String].new()
-    cached := cfg.build && !cfg.debug_info && cfg.cache.len() != 0usize && cfg.llvm.len() == 0usize && cfg.companions.len() == 0usize
+    objects := cfg.build && !cfg.debug_info && cfg.llvm.len() == 0usize && cfg.companions.len() == 0usize
+    cached := objects && cfg.cache.len() != 0usize
+    if objects && !cached && !cfg.dev && !cfg.image.enabled && !wasm && emit == EMIT_LLVM {
+        g.codegen_jobs = codegen_jobs()
+    }
     if errors.len() == 0usize {
         if checks.graph.len() != 0usize { checks.prepare(cfg, g) }
         idx := resolve_graph(g, errors)

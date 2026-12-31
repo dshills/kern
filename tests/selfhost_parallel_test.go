@@ -1,0 +1,148 @@
+package tests
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Require two Clang jobs to rendezvous before either can finish. A serial
+// implementation must fail even on a host where compilation is very fast.
+func TestSelfhostParallelCodegen(t *testing.T) {
+	if runtime.NumCPU() < 2 {
+		t.Skip("needs two available CPUs")
+	}
+	dir, write, _ := selfhostJSONProject(t)
+	front := frontBinary(t)
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("clang", `#!/bin/sh
+case " $* " in
+    *" -x ir -c "*)
+        echo unit >> jobs
+        if mkdir first 2>/dev/null; then
+            n=0
+            until test -f second; do
+                n=$((n+1))
+                if test "$n" -gt 200; then echo "no concurrent peer" >&2; exit 6; fi
+                sleep 0.05
+            done
+            if test -f fail; then exit 7; fi
+        else
+            touch second
+        fi
+        for arg do
+            case "$arg" in
+                *.ll) if grep -q '^define available_externally hidden ' "$arg"; then echo import >> jobs; fi ;;
+            esac
+        done
+        ;;
+    *" -c "*) ;;
+    *)
+        case " $* " in
+            *program.ll0.o*program.ll1.o*) echo ordered >> jobs ;;
+            *) echo whole >> jobs ;;
+        esac
+        ;;
+esac
+exec "$REAL_CLANG" "$@"
+`)
+	if err := os.Chmod(filepath.Join(dir, "clang"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the functions live, share one helper across units, and read the
+	// same thread-local storage from both sides of the partition.
+	var src strings.Builder
+	src.WriteString(`module app
+import "std/io"
+thread_local bias: u64 = 17u64
+func mix(x: u64) -> u64 {
+    if x == 4u64 { trap() }
+    return wrapping_mul(x ^ bias, 31u64)
+}
+`)
+	want := uint64(3)
+	const functions = 64
+	for i := 0; i < functions; i++ {
+		fmt.Fprintf(&src, "func body%d(seed: u64) -> u64 {\n x := mix(seed)\n", i)
+		want = (want ^ 17) * 31
+		for j := 0; j < 100; j++ {
+			fmt.Fprintf(&src, " x = wrapping_add(x ^ %du64, %du64)\n", i, j)
+			want = (want ^ uint64(i)) + uint64(j)
+		}
+		src.WriteString(" return x\n}\n")
+	}
+	src.WriteString("func main() {\n args := io.args()\n x := u64(args.len()) + 2u64\n")
+	for i := 0; i < functions; i++ {
+		fmt.Fprintf(&src, " x = body%d(x)\n", i)
+	}
+	src.WriteString(" print_u64(x)\n}\n")
+	write("app.kern", src.String())
+	build := func(jobs string, fail bool, flags ...string) string {
+		t.Helper()
+		write("jobs", "")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		args := append([]string{"build", "--human", "--trim-paths", "-o", "product", "--opt=release"}, flags...)
+		cmd := exec.CommandContext(ctx, front, append(args, "app.kern")...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "KERN_ROOT="+root, "TMPDIR="+dir, "REAL_CLANG="+clang, "KERN_CODEGEN_JOBS="+jobs, "KERN_ALLOC_REPORT=0")
+		out, err := cmd.CombinedOutput()
+		if (!fail && err != nil) || (fail && (cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 || !strings.Contains(string(out), "BUILD_LINK"))) {
+			t.Fatalf("jobs=%s, fail=%t: %v %.400s", jobs, fail, err, out)
+		}
+		result, err := exec.CommandContext(ctx, filepath.Join(dir, "product")).Output()
+		if err != nil || string(result) != fmt.Sprint(want) {
+			t.Fatalf("product: %v %q, want %d", err, result, want)
+		}
+		trapRun := exec.CommandContext(ctx, filepath.Join(dir, "product"), "trap")
+		trapRun.Env = append(os.Environ(), "KERN_ALLOC_REPORT=0")
+		stderr, err := trapRun.CombinedOutput()
+		if err == nil {
+			t.Fatal("expected a trap")
+		}
+		if trap := parseTrap(t, string(stderr)).Trap; trap.Kind != "explicit" || trap.File != "app.kern" || trap.Line != 5 {
+			t.Fatalf("wrong trap location: %s", stderr)
+		}
+		if files, err := filepath.Glob(filepath.Join(dir, "kern-build-*")); err != nil || len(files) != 0 {
+			t.Fatalf("scratch: %v %v", files, err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "jobs"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	if jobs := build("2", false); strings.Count(jobs, "unit\n") != 2 || !strings.Contains(jobs, "import\n") || !strings.HasSuffix(jobs, "ordered\n") {
+		t.Fatalf("expected two units, imported helper and deterministic link, got %q", jobs)
+	}
+	if jobs := build("1", false); jobs != "whole\n" {
+		t.Fatalf("single worker: %q", jobs)
+	}
+	if jobs := build("2", false, "--emit-llvm=program.ll"); jobs != "whole\n" {
+		t.Fatalf("LLVM snapshot: %q", jobs)
+	}
+	for _, path := range []string{"first", "second"} {
+		if err := os.Remove(filepath.Join(dir, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("fail", "")
+	// A failed compilation must leave the previously published product intact.
+	write("app.kern", strings.Replace(src.String(), "17u64", "18u64", 1))
+	if jobs := build("2", true); strings.Count(jobs, "unit\n") != 2 || strings.Contains(jobs, "ordered") || strings.Contains(jobs, "whole") {
+		t.Fatalf("unexpected link after failure: %q", jobs)
+	}
+}
