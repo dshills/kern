@@ -26,17 +26,17 @@
 </p>
 
 <p align="center">
-  <a href="docs/images/nightline.mp4">
+  <a href="https://kernlang.org/freefall.html">
     <picture>
-      <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/nightline.jpg">
-      <img src="docs/images/nightline.webp" width="100%" alt="Nightline. A silver coupe with neon wheels races down a rain-slick expressway toward a striped sunset.">
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/freefall.jpg">
+      <img src="docs/images/freefall.webp" width="100%" alt="Freefall. Dive past 801 Grand, race through downtown Des Moines and skim the river before the Iowa State Capitol comes into view.">
     </picture>
   </a>
   <br>
-  <strong>Nightline</strong> · Kern on WebAssembly · Three.js<br>
-  <a href="docs/images/nightline.mp4">Watch the 8-second film</a> ·
-  <a href="examples/web-graphics/nightline/README.md">Run the scene</a> ·
-  <a href="examples/web-graphics/nightline/main.kern">Read the Kern source</a>
+  <strong>Freefall · Des Moines, Iowa</strong> · Kern on WebAssembly · Three.js<br>
+  <a href="https://kernlang.org/freefall.html">Fly the full 60 seconds with music</a> ·
+  <a href="examples/web-graphics/des-moines/README.md">How the city was built</a> ·
+  <a href="examples/web-graphics/des-moines/main.kern">Read the Kern source</a>
 </p>
 
 ## Kern builds Kern
@@ -288,6 +288,24 @@ In the [seed 42 experiment](docs/reports/metropolis.md#one-intervention-two-runs
 closing Central sent five extra cars across the other two bridges over
 90 simulated seconds. The native, wasm32 and wasm64 runs agreed at every
 recorded checkpoint.
+
+### Nightline
+
+[Drive through the neon city](https://kernlang.org/nightline.html) and tap
+the coupe to change its finish, or watch the original short below.
+
+<p align="center">
+  <a href="docs/images/nightline.mp4">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/nightline.jpg">
+      <img src="docs/images/nightline.webp" width="100%" alt="Nightline. A silver coupe with neon wheels races down a rain-slick expressway toward a striped sunset.">
+    </picture>
+  </a>
+  <br>
+  <a href="docs/images/nightline.mp4">Watch the 8-second film</a> ·
+  <a href="examples/web-graphics/nightline/README.md">Run it locally</a> ·
+  <a href="examples/web-graphics/nightline/main.kern">Read the Kern source</a>
+</p>
 
 ### Ray tracing with kray
 
