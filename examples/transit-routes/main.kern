@@ -1,0 +1,301 @@
+//! phase: 6
+//! expect: output
+// transit-routes: fewest-hop routes to a destination on a fictional transit
+// map with a one-way link and an isolated station, with std/graph Distances.
+//
+// Distances measures from one node to all others. Measuring from the
+// destination on the links turned around gives the hops left from every
+// station, and a route then follows the links as they run, always to a
+// station with one hop less.
+module transit_routes
+import "std/graph"
+
+const STATIONS: usize = 6usize
+const ALDER: usize = 0usize
+const BIRCH: usize = 1usize
+const CEDAR: usize = 2usize
+const DUNE: usize = 3usize
+const ELM: usize = 4usize
+const FERN: usize = 5usize
+
+func print_station(station: usize) {
+    if station == ALDER { print_str("Alder") }
+    if station == BIRCH { print_str("Birch") }
+    if station == CEDAR { print_str("Cedar") }
+    if station == DUNE { print_str("Dune") }
+    if station == ELM { print_str("Elm") }
+    if station == FERN { print_str("Fern") }
+}
+
+// Link lets passengers ride from one station to another, but not back.
+struct Link { from: usize; to: usize }
+
+func link(from: usize, to: usize) -> Link { return Link { from: from, to: to } }
+
+// Lines holds links in the form std/graph reads: those of station v lead to
+// targets[offsets[v]:offsets[v + 1]].
+struct Lines nocopy { offsets: Vec[usize]; targets: Vec[usize] }
+
+// turned is the same links with their ends exchanged.
+func turned(links: view[]Link) -> Vec[Link] {
+    ends := Vec[Link].with_capacity(len(links))
+    for l in links { ends.push(link(l.to, l.from)) }
+    return ends
+}
+
+// lines sorts links by the station they leave.
+func lines(stations: usize, links: view[]Link) -> Lines {
+    offsets := Vec[usize].new()
+    targets := Vec[usize].new()
+    offsets.resize(stations + 1usize, 0usize)
+    targets.resize(len(links), 0usize)
+    for l in links {
+        offsets.at(l.from) = offsets.get(l.from) + 1usize
+    }
+    // Turn each count into the end of the station's range. Filling a range
+    // from its end then leaves its offset at the start.
+    var end: usize = 0usize
+    for v in 0usize..stations + 1usize {
+        end = end + offsets.get(v)
+        offsets.at(v) = end
+    }
+    for l in links {
+        at := offsets.get(l.from) - 1usize
+        offsets.at(l.from) = at
+        targets.at(at) = l.to
+    }
+    return Lines { offsets: offsets, targets: targets }
+}
+
+// Network is a map with its links both as they run and turned around.
+struct Network nocopy { ahead: Lines; back: Lines }
+
+impl Network {
+    func new(stations: usize, links: view[]Link) -> Network {
+        back := turned(links)
+        return Network { ahead: lines(stations, links), back: lines(stations, back.as_view()) }
+    }
+
+    // measure finds the hops left to destination from every station.
+    func measure(view self, left: edit[graph.Distances], destination: usize) -> Result[(), graph.GraphErr] {
+        return left.measure(self.back.offsets.as_view(), self.back.targets.as_view(), destination)
+    }
+
+    // route returns the stations from start to the destination left was
+    // measured for, both included, or None if no route leads there. Of the
+    // stations one hop nearer, it always takes the lowest numbered.
+    func route(view self, left: view[graph.Distances], start: usize) -> Option[Vec[usize]] {
+        match left.to(start) {
+            Some(total) => {
+                stops := Vec[usize].with_capacity(total + 1usize)
+                stops.push(start)
+                var at: usize = start
+                var hops: usize = total
+                while hops > 0usize {
+                    hops = hops - 1usize
+                    at = self.nearer(left, at, hops)
+                    stops.push(at)
+                }
+                return Some(stops)
+            }
+            None => return None
+        }
+    }
+
+    // nearer is the lowest numbered station linked from at with hops left.
+    // A shortest route from at begins with such a link, so there is one.
+    func nearer(view self, left: view[graph.Distances], at: usize, hops: usize) -> usize {
+        var best: usize = self.ahead.offsets.len()
+        first := self.ahead.offsets.get(at)
+        end := self.ahead.offsets.get(at + 1usize)
+        for e in first..end {
+            next := self.ahead.targets.get(e)
+            match left.to(next) {
+                Some(n) => { if n == hops && next < best { best = next } }
+                None => { }
+            }
+        }
+        if best == self.ahead.offsets.len() { trap_kind(unreachable) }
+        return best
+    }
+}
+
+// rides is whether a link runs from each stop to the one after it.
+func rides(links: view[]Link, stops: view[]usize) -> bool {
+    for i in 1usize..len(stops) {
+        var found: bool = false
+        for l in links {
+            if l.from == stops[i - 1usize] && l.to == stops[i] {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    return true
+}
+
+// first_route is the reference: it tries every list of stops from start to
+// destination, shorter lists first and lists of one length in station order,
+// and returns the first that rides the links. A shortest route repeats no
+// station, so it has fewer hops than there are stations.
+func first_route(stations: usize, links: view[]Link, start: usize, destination: usize) -> Option[Vec[usize]] {
+    if start == destination {
+        stay := Vec[usize].new()
+        stay.push(start)
+        return Some(stay)
+    }
+    stops := Vec[usize].with_capacity(stations)
+    var lists: usize = 1usize  // stations to the power hops - 1
+    for hops in 1usize..stations {
+        for code in 0usize..lists {
+            // The digits of code in base stations are the stops between.
+            stops.clear()
+            stops.push(start)
+            var place: usize = lists
+            var rest: usize = code
+            for i in 1usize..hops {
+                place = place / stations
+                stops.push(rest / place)
+                rest = rest % place
+            }
+            stops.push(destination)
+            if rides(links, stops.as_view()) { return Some(stops) }
+        }
+        lists = lists * stations
+    }
+    return None
+}
+
+func same(a: view[Option[Vec[usize]]], b: view[Option[Vec[usize]]]) -> bool {
+    match a {
+        Some(x) => match b {
+            Some(y) => {
+                if x.len() != y.len() { return false }
+                for i in 0usize..x.len() {
+                    if x.get(i) != y.get(i) { return false }
+                }
+                return true
+            }
+            None => return false
+        }
+        None => match b {
+            Some(y) => return false
+            None => return true
+        }
+    }
+}
+
+// agrees compares the routes to destination from every station with the
+// reference.
+func agrees(left: edit[graph.Distances], stations: usize, links: view[]Link, destination: usize) -> Result[bool, graph.GraphErr] {
+    network := Network.new(stations, links)
+    network.measure(left, destination)?
+    for start in 0usize..stations {
+        found := network.route(left, start)
+        wanted := first_route(stations, links, start, destination)
+        if !same(found, wanted) { return Ok(false) }
+    }
+    return Ok(true)
+}
+
+// check_all tries every map of up to 4 stations, with or without a link from
+// each station to each other one. The last station is the destination: a tie
+// is between stations equally far from it, so its own number breaks none.
+// It returns the number of maps, or None at the first disagreement.
+func check_all(left: edit[graph.Distances]) -> Result[Option[u64], graph.GraphErr] {
+    var maps: u64 = 0u64
+    for stations in 1usize..5usize {
+        pairs := stations * (stations - 1usize)
+        for chosen in 0u32..1u32 << u32(pairs) {
+            links := Vec[Link].new()
+            var rest: u32 = chosen
+            for from in 0usize..stations {
+                for to in 0usize..stations {
+                    if from == to { continue }
+                    if rest % 2u32 == 1u32 { links.push(link(from, to)) }
+                    rest = rest / 2u32
+                }
+            }
+            if !agrees(left, stations, links.as_view(), stations - 1usize)? { return Ok(None) }
+            maps = maps + 1u64
+        }
+    }
+    return Ok(Some(maps))
+}
+
+// report prints the route to destination from every station.
+func report(left: edit[graph.Distances], network: view[Network], destination: usize) -> Result[(), graph.GraphErr] {
+    network.measure(left, destination)?
+    print_str("to ")
+    print_station(destination)
+    println()
+    for start in 0usize..STATIONS {
+        print_str("  ")
+        match network.route(left, start) {
+            Some(stops) => {
+                print_u64(u64(stops.len() - 1usize))
+                print_str(": ")
+                for i in 0usize..stops.len() {
+                    if i > 0usize { print_str(" > ") }
+                    print_station(stops.get(i))
+                }
+            }
+            None => {
+                print_str("-: ")
+                print_station(start)
+                print_str(" has no route")
+            }
+        }
+        println()
+    }
+    return Ok(())
+}
+
+// run returns whether every route agrees with the reference.
+func run() -> Result[bool, graph.GraphErr] {
+    // No link serves Fern.
+    links := [
+        link(ALDER, CEDAR),
+        link(CEDAR, ALDER),
+        link(ALDER, BIRCH),
+        link(BIRCH, ALDER),
+        link(CEDAR, DUNE),
+        link(DUNE, CEDAR),
+        link(BIRCH, DUNE),
+        link(DUNE, BIRCH),
+        link(DUNE, ELM),
+        link(ELM, DUNE),
+        link(ELM, ALDER)  // one way: nothing runs from Alder to Elm
+    ]
+    network := Network.new(STATIONS, links)
+    left := graph.Distances.new()
+    report(left, network, ELM)?
+    report(left, network, ALDER)?
+    report(left, network, FERN)?
+    for destination in 0usize..STATIONS {
+        if !agrees(left, STATIONS, links, destination)? { return Ok(false) }
+    }
+    match check_all(left)? {
+        Some(maps) => {
+            print_str("reference agrees on this map and ")
+            print_u64(maps)
+            print_str(" small ones")
+            println()
+            return Ok(true)
+        }
+        None => return Ok(false)
+    }
+}
+
+func main() -> i32 {
+    match run() {
+        Ok(agreed) => {
+            if agreed { return 0i32 }
+            print_str("reference disagrees")
+            println()
+        }
+        Err(e) => eprint_str("transit-routes: could not measure the map\n")
+    }
+    return 1i32
+}

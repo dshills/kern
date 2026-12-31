@@ -1,0 +1,22 @@
+to Elm
+  3: Alder > Birch > Dune > Elm
+  2: Birch > Dune > Elm
+  2: Cedar > Dune > Elm
+  1: Dune > Elm
+  0: Elm
+  -: Fern has no route
+to Alder
+  0: Alder
+  1: Birch > Alder
+  1: Cedar > Alder
+  2: Dune > Birch > Alder
+  1: Elm > Alder
+  -: Fern has no route
+to Fern
+  -: Alder has no route
+  -: Birch has no route
+  -: Cedar has no route
+  -: Dune has no route
+  -: Elm has no route
+  0: Fern
+reference agrees on this map and 4165 small ones

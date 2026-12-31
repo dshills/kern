@@ -101,7 +101,7 @@ For a shell pipeline such as `dist/kawk '{print}' file | head -1`, the default
 | --- | --- |
 | Bytes | [Byte splice](byte-splice/README.md) finds and applies the smallest single replacement between two byte arrays. |
 | Collections | [Top K](top-k/README.md) keeps the best K records in a stream and breaks ties by arrival order. [Rolling peak](rolling-peak/README.md) finds the maximum in each sliding window with a deque. |
-| Graphs | [Minimum spanning forest](minimum-forest/README.md) uses Kruskal’s algorithm to connect seven nodes in three components. |
+| Graphs | [Minimum spanning forest](minimum-forest/README.md) uses Kruskal’s algorithm to connect seven nodes in three components. [Transit routes](transit-routes/README.md) finds the fewest hops to a destination with one reverse search. |
 | Languages | [kawk](kawk/) with its [comparison corpus](kawk/corpus/README.md), [klisp](klisp/) with a collected heap, and [kvm](kvm/) with a compiler and stack VM |
 | Data and storage | [kq](kq/) for JSON queries, [kdb](kdb/) for a paged B+ tree, [ksort](ksort/) for external merge sorting under a memory budget |
 | Streaming | [Stream log](stream-log/README.md) checks addresses from standard input against an IPv4 or IPv6 prefix and writes JSON lines. |
