@@ -121,7 +121,7 @@ func checked(o: edit[str.String], file: usize, i: usize, s: Step) {
 }
 
 impl Function {
-    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, narrow: bool, sites: view[CallSites]) {
+    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, narrow: bool, sites: view[CallSites], setup: view[EntryCalls]) {
         op := s.op
         // Empty records and unit have a value but no bytes to transfer.
         // A zero-width LLVM access can still trigger instrumentation at
@@ -329,7 +329,7 @@ impl Function {
                 self.site_pointer(o, id, i)
             }
             o.push(41u8)
-            if self.TestWrapper { o.push_str(" noinline") }
+            if self.TestWrapper || (i >= setup.first && i < setup.end) { o.push_str(" noinline") }
         } else if op == Print {
             ty := self.code.as_view()[s.x].ty
             if ty == Bool {
@@ -532,16 +532,17 @@ impl Function {
         i = 0usize
         proofs := self.bounds(layouts)
         omit := self.memset_only(layouts)
+        setup := self.entry_calls(options)
         while i < self.code.len() {
             if omit.len() != 0usize && omit.as_view()[i] { i = i + 1usize; continue }
             if edge != 0usize { edge = trace_edges(o, self.code.as_view()[i], edge) }
             step := self.code.as_view()[i]
             proven := proofs.len() != 0usize && proofs.as_view()[i]
             if scope == 0usize || step.op == Label {
-                self.instruction(o, id, i, step, layouts, unaligned, proven, options.Narrow, sites)
+                self.instruction(o, id, i, step, layouts, unaligned, proven, options.Narrow, sites, setup)
             } else {
                 fragment.clear()
-                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options.Narrow, sites)
+                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options.Narrow, sites, setup)
                 file := source_file(self.File, step)
                 block := scope
                 if file != self.File {

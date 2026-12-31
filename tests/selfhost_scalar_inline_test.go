@@ -10,6 +10,54 @@ import (
 	"github.com/dshills/kern/compiler/diag"
 )
 
+// Exercise the LLVM call-site budget without relying on LLVM version,
+// optimizer timings or function IDs. The last call runs inside the loop.
+func TestSelfhostEntryCallBudget(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	const prefix = `module demo
+func step(x: u64) -> u64 { return wrapping_add(x ^ 1u64, 3u64) }
+func other(x: u64) -> u64 { return wrapping_add(x ^ 2u64, 3u64) }
+func main() {
+    x := 0u64
+`
+	const call = "    x = step(x)\n"
+	const branch = "    if x == 0u64 { x = 1u64 }\n"
+	for _, tc := range []struct {
+		name, setup string
+		branches    int
+		loop        bool
+		want        int
+	}{
+		{"repeated", strings.Repeat(call, 8), 128, true, 4},
+		{"short", strings.Repeat(call, 7), 128, true, 0},
+		{"mixed", strings.Repeat(call, 8) + strings.Repeat("    x = other(x)\n", 2), 128, true, 0},
+		{"small", strings.Repeat(call, 8), 1, true, 0},
+		{"straight", strings.Repeat(call, 8), 128, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.Repeat(branch, tc.branches) + call
+			if tc.loop {
+				body = "    for i in 0usize..2usize {\n" + body + "    }\n"
+			}
+			write("main.kern", prefix+tc.setup+body+"    print_u64(x)\n}\n")
+			llvm := string(sourceCommand(t, dir, nil, 0, "emit-llvm", "--release", "main.kern"))
+			if got := strings.Count(llvm, ") noinline"); got != tc.want {
+				t.Fatalf("got %d retained calls, want %d", got, tc.want)
+			}
+			if tc.want == 0 {
+				return
+			}
+			debug := string(sourceCommand(t, dir, nil, 0, "emit-llvm", "main.kern"))
+			if strings.Contains(debug, ") noinline") {
+				t.Fatal("release budget affected debug emission")
+			}
+			if got := string(sourceCommand(t, dir, nil, 0, "run", "--opt=release", "main.kern")); got != "40" {
+				t.Fatalf("expected ten calls, got %q", got)
+			}
+		})
+	}
+}
+
 // The caller already has a closure and a similarly named local. The
 // copied environment must still refer to the helper's own mutable slot
 // and its scalar parameter, with the original lexical name in effects.

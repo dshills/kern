@@ -11,6 +11,40 @@ const InlineGrowth: usize = 512usize
 const InlineSharedSites: usize = 4usize
 const InlineFanout: usize = 4096usize
 
+// LLVM's SLP vectorizer can spend seconds comparing repeated scalar
+// expressions from inlined setup calls in large, branchy loops. Keep a
+// short prefix eligible for inlining. Only calls in the half-open range
+// below get noinline, so the same helper remains eligible in the loop.
+struct EntryCalls { first: usize; end: usize }
+const EntryInlineBudget: usize = 4usize
+
+impl Function {
+    func entry_calls(view self, options: HostedCode) -> EntryCalls {
+        none := zero[EntryCalls]()
+        if !options.Optimized || options.DebugInfo || options.Profile || options.Freestanding || options.Wasm ||
+            self.code.len() < 1024usize || self.labels.len() < 32usize { return none }
+        first := 0usize
+        callee := 0usize
+        calls := 0usize
+        for i in 1usize..self.code.len() {
+            s := self.code.as_view()[i]
+            if s.op >= Jump {
+                if calls >= 2usize * EntryInlineBudget && self.has_back_edge() {
+                    return EntryCalls { first: first, end: i }
+                }
+                break
+            }
+            if !invocation(s.op) { continue }
+            if s.op != Call || s.ty < S32 || s.ty >= Float { return none }
+            if calls != 0usize && s.x != callee { return none }
+            callee = s.x
+            calls = calls + 1usize
+            if calls == EntryInlineBudget { first = i + 1usize }
+        }
+        return none
+    }
+}
+
 // Which of x, y, z name instruction results? All other fields (including
 // slot, function and label IDs, argument-list offsets and orderings) keep
 // their meaning when the caller's instructions move. Zero is the sentinel
