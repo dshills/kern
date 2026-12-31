@@ -4,7 +4,7 @@ module ir
 import "std/str"
 
 struct Partition nocopy {
-    index: usize; count: usize
+    count: usize
     owners: Vec[usize]
     copies: Vec[usize] // Per-function bit mask of units that import the body.
     // Each bit identifies a unit that references the corresponding symbol.
@@ -13,7 +13,7 @@ struct Partition nocopy {
 }
 
 func partition(count: usize) -> Partition {
-    return Partition { index: 0usize, count: count, owners: Vec[usize].new(), copies: Vec[usize].new(),
+    return Partition { count: count, owners: Vec[usize].new(), copies: Vec[usize].new(),
         targets: Vec[usize].new(), files: Vec[usize].new(), tables: Vec[usize].new(), hosts: Vec[usize].new(),
         indirect: Vec[usize].new(), constructors: Vec[usize].new(), adapters: Vec[usize].new() }
 }
@@ -26,16 +26,16 @@ impl Partition {
         return id % self.count
     }
 
-    func contains(view self, id: usize, entry: usize, foreign: bool) -> bool {
-        return self.owner(id, entry, foreign) == self.index
+    func contains(view self, unit: usize, id: usize, entry: usize, foreign: bool) -> bool {
+        return self.owner(id, entry, foreign) == unit
     }
 
-    func needs(view self, masks: view[Vec[usize]], id: usize) -> bool {
-        return self.count == 1usize || (masks.as_view()[id] & (1usize << u32(self.index))) != 0usize
+    func needs(view self, unit: usize, masks: view[Vec[usize]], id: usize) -> bool {
+        return self.count == 1usize || (masks.as_view()[id] & (1usize << u32(unit))) != 0usize
     }
 
-    func imports(view self, id: usize) -> bool {
-        return self.copies.len() != 0usize && (self.copies.as_view()[id] & (1usize << u32(self.index))) != 0usize
+    func imports(view self, unit: usize, id: usize) -> bool {
+        return self.copies.len() != 0usize && (self.copies.as_view()[id] & (1usize << u32(unit))) != 0usize
     }
 
     func collect_references(edit self, fn: view[Function], layouts: view[Vec[Layout]], mask: usize, sites: edit[CallSites]) {
@@ -130,7 +130,7 @@ impl Program {
     func llvm(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
         part := partition(1usize)
         sites := self.plan_declarations(part)
-        self.llvm_part(o, options, trim_prefix, target, part, sites)
+        self.llvm_part(o, options, trim_prefix, target, 0usize, part, sites)
     }
 
     // Only the prefix through the last emitted span can affect a trap or
@@ -156,7 +156,7 @@ impl Program {
         }
     }
 
-    func object_units(edit self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, persistent: bool) {
+    func object_units(edit self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, worker_jobs: usize) {
         self.trim_object_sources()
         // A separate object has a fixed clang startup cost. Bound both
         // the number of processes and duplicated declarations and glue.
@@ -167,20 +167,57 @@ impl Program {
             count = 8usize
             // Persistent workers pay startup once. Use smaller cache entries
             // for large programs, keeping the same cap on concurrent jobs.
-            if persistent { count = 32usize }
+            if worker_jobs != 0usize { count = 32usize }
         }
         part := partition(count)
-        self.emit_units(units, options, trim_prefix, target, part, Vec[Expansion].new())
+        self.emit_units(units, options, trim_prefix, target, part, Vec[Expansion].new(), worker_jobs)
     }
 
-    func emit_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: edit[Partition], expansion: own Vec[Expansion]) {
+    func emit_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: edit[Partition], expansion: own Vec[Expansion], jobs: usize) {
         sites := self.plan_declarations(part)
         sites.expansion = expansion
-        for i in 0usize..part.count {
-            part.index = i
-            text := str.String.new()
-            self.llvm_part(text, options, trim_prefix, target, part, sites)
-            units.push(text)
+        if jobs < 2usize || part.count < 8usize {
+            for i in 0usize..part.count {
+                text := str.String.new()
+                self.llvm_part(text, options, trim_prefix, target, i, part, sites)
+                units.push(text)
+            }
+            return
+        }
+        // Only scheduling and publication mutate shared data. Every writer
+        // sees the same import plan and owns its output until publication.
+        rows := Vec[str.String].new()
+        for i in 0usize..part.count { rows.push(str.String.new()) }
+        pool := Mutex[EmissionQueue].new(EmissionQueue { next: 0usize, rows: rows })
+        with scope := thread.scope() {
+            for i in 1usize..jobs {
+                if i >= part.count { break }
+                match scope.spawn(emit_worker, self, options, trim_prefix, target, part, sites, pool) {
+                    Ok(handle) => drop(handle)
+                    Err(e) => break
+                }
+            }
+            emit_worker(self, options, trim_prefix, target, part, sites, pool)
+        }
+        with q := pool.lock() { units = take(q.rows) }
+    }
+}
+
+struct EmissionQueue nocopy { next: usize; rows: Vec[str.String] }
+
+func emit_worker(program: view[Program], options: HostedCode, trim_prefix: view[]u8, target: view[]u8,
+                 part: view[Partition], sites: view[CallSites], pool: view[Mutex[EmissionQueue]]) {
+    while true {
+        i := 0usize
+        with q := pool.lock() {
+            if q.next >= part.count { return }
+            i = q.next
+            q.next = i + 1usize
+        }
+        text := str.String.new()
+        program.llvm_part(text, options, trim_prefix, target, i, part, sites)
+        with q := pool.lock() {
+            with dest := q.rows.at(i) { dest = text }
         }
     }
 }
@@ -352,6 +389,6 @@ impl Program {
                 self.Funcs.get(i).plan_imports(mask, share.as_view(), seen.as_edit(), part.copies.as_edit(), self.Layouts, options, i, expansion.as_view())
             }
         }
-        self.emit_units(units, options, trim_prefix, target, part, expansion)
+        self.emit_units(units, options, trim_prefix, target, part, expansion, 1usize)
     }
 }

@@ -99,3 +99,25 @@ workloads with widespread invalidation or repeated helper failures.
 Linux dev and parallel tests passed. A new 200-function regression test
 on Linux and the M4 Pro checks that a change to one leaf produces the
 new result with one new object and no additional worker processes.
+
+### Parallel LLVM text emission
+
+Instrumented Linux repairs spent about 10.7 ms emitting LLVM text,
+2.4 ms checking semantics and 12.6 ms compiling and linking objects.
+The partition plan is now immutable during emission. Scoped threads claim
+indices and publish independent buffers in index order. Thread creation
+failure leaves work for the caller. The configured job limit applies.
+
+Against `46c179d` with both helpers, six alternating pairs and 18 measured
+edits per phase, median initial krg tests took 112.03 ms (previously
+123.92), failure 26.21 (34.20), repair 25.19 (33.43). Both edit phases
+remain above 25 ms. Capturing all 32 modules from a common project
+path gave byte-identical IR with 1, 2 and 16 jobs. Distinct temporary
+project paths correctly change the embedded file names in unit zero.
+
+Linux dev and parallel tests, M4 Pro worker and parallel tests, and
+Linux bootstrap passed (identical LLVM, matching stage 2/3, 158 tests
+with zero live allocations). Clean release trial medians overlapped
+at 989–994 ms, so the change is confined to persistent debug workers.
+Separating library units at 32 partitions (29.20 ms repair) and adding
+mem2reg after globaldce (26.02 ms) did not improve the result.

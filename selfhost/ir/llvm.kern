@@ -578,10 +578,10 @@ impl Function {
 impl Program {
     // The hosted runtime uses pointer identity for file names. Keep the
     // same constant in the line table and every trap in the file.
-    func tables(view self, o: edit[str.String], trim_prefix: view[]u8, part: view[Partition], wasm: bool) {
+    func tables(view self, o: edit[str.String], trim_prefix: view[]u8, unit: usize, part: view[Partition], wasm: bool) {
         i := 0usize
         for file in self.Files.as_view() {
-            if part.index != 0usize && !part.needs(part.files, i) { i = i + 1usize; continue }
+            if unit != 0usize && !part.needs(unit, part.files, i) { i = i + 1usize; continue }
             ref(o, "@file.", i)
             // Only rewrite the runtime file table. Import lookup,
             // compiler diagnostics and user literals keep their paths.
@@ -589,7 +589,7 @@ impl Program {
             if len(trim_prefix) != 0usize && str.starts_with(file.path.as_view(), trim_prefix) {
                 start = len(trim_prefix)
             }
-            if part.index != 0usize {
+            if unit != 0usize {
                 ref(o, " = external hidden constant [", file.path.len() - start + 1usize)
                 o.push_str(" x i8]\n")
                 i = i + 1usize
@@ -613,7 +613,7 @@ impl Program {
             o.push_str("]\n")
             i = i + 1usize
         }
-        if wasm || part.index != 0usize { return }
+        if wasm || unit != 0usize { return }
         ref(o, "@kern.files = private constant [", self.Files.len())
         o.push_str(" x { ptr, ptr, i64, i64 }] [")
         i = 0usize
@@ -629,7 +629,7 @@ impl Program {
         o.push_str("]\n")
     }
 
-    func llvm_part(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: view[Partition], sites: view[CallSites]) {
+    func llvm_part(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, unit: usize, part: view[Partition], sites: view[CallSites]) {
         if len(target) != 0usize {
             o.push_str("target triple = \"")
             o.push_str(target)
@@ -637,7 +637,7 @@ impl Program {
         }
         if self.edge_count != 0usize {
             o.push_str("declare void @kern_test_edge(i64)\n")
-            if part.index == 0usize {
+            if unit == 0usize {
                 ref(o, "@kern_test_edge_count = constant i64 ", self.edge_count)
                 o.push(10u8)
             }
@@ -674,7 +674,7 @@ impl Program {
         o.push_str("declare float @llvm.sqrt.f32(float)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.trunc.f64(double)\n")
         bit_declarations(o)
         if !options.Wasm { self.reduction_declarations(o) }
-        self.tables(o, trim_prefix, part, options.Wasm)
+        self.tables(o, trim_prefix, unit, part, options.Wasm)
         if !options.Wasm {
             if options.StackBytes != 0u64 { o.push_str("declare void @kern_set_stack_bytes(i64)\n") }
         }
@@ -684,9 +684,9 @@ impl Program {
         for layout in self.Layouts.as_view() {
             if layout.Packed { unaligned = true; break }
         }
-        self.emit_layouts(o, unaligned, options, part)
-        self.emit_adapters(o, part, sites)
-        if !options.Wasm { self.host_declarations(o, part, sites) }
+        self.emit_layouts(o, unaligned, options, unit, part)
+        self.emit_adapters(o, unit, part, sites)
+        if !options.Wasm { self.host_declarations(o, unit, part, sites) }
         // LLVM requires a complete type at the caller's alloca.
         for id in 0usize..self.Funcs.len() {
             with fn := self.Funcs.get(id) {
@@ -700,7 +700,7 @@ impl Program {
             sync_declarations(o)
         }
         self.emit_equality(o, options)
-        if !options.Wasm { self.constant_tables(o, true, part) }
+        if !options.Wasm { self.constant_tables(o, true, unit, part) }
         info := DebugInfo { nodes: str.String.new(), next: 0usize, types: 0usize, entry: self.Entry }
         if options.DebugInfo {
             info.open(self, options.Optimized)
@@ -716,9 +716,9 @@ impl Program {
                 next_location = next_location + 1usize
                 location = next_location
             }
-            local := part.contains(i, self.Entry, self.Funcs.get(i).CName.len() != 0usize)
-            if !local && !part.imports(i) {
-                if !part.needs(part.targets, i) { i = i + 1usize; continue }
+            local := part.contains(unit, i, self.Entry, self.Funcs.get(i).CName.len() != 0usize)
+            if !local && !part.imports(unit, i) {
+                if !part.needs(unit, part.targets, i) { i = i + 1usize; continue }
                 with fn := self.Funcs.get(i) {
                     o.push_str("declare hidden ")
                     fn.function_header(i, o, fn.argument_count(self.Layouts))
@@ -738,7 +738,7 @@ impl Program {
         o.push_str(info.nodes.as_view())
         if self.Entry == self.Funcs.len() { return }
         isolated := self.Funcs.get(self.Entry).has_tests()
-        if part.index != 0usize {
+        if unit != 0usize {
             if isolated { o.push_str("declare i64 @kern_test_input(i64)\n") }
             return
         }

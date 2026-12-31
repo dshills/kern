@@ -331,7 +331,9 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         program.library_sites(libraries.as_view())
     }
     if split {
-        program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), !g.release && dev_worker_path().len() != 0usize)
+        jobs := 0usize
+        if !g.release && dev_worker_path().len() != 0usize { jobs = codegen_jobs() }
+        program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), jobs)
     } else {
         if g.codegen_jobs > 1usize {
             program.parallel_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), g.codegen_jobs)

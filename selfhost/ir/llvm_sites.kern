@@ -75,18 +75,18 @@ impl Function {
 }
 
 impl Program {
-    func emit_adapters(view self, o: edit[str.String], part: view[Partition], sites: view[CallSites]) {
+    func emit_adapters(view self, o: edit[str.String], unit: usize, part: view[Partition], sites: view[CallSites]) {
         if sites.refs.len() == 0usize { return }
         for k in 0usize..sites.refs.len() {
             item := sites.refs.as_view()[k]
             id := item.id
-            if part.contains(id, self.Entry, false) || part.needs(part.adapters, id) {
-                self.Layouts.get(item.layout).site_adapter(o, id, self.Funcs.get(id), part, self.Entry)
+            if part.contains(unit, id, self.Entry, false) || part.needs(unit, part.adapters, id) {
+                self.Layouts.get(item.layout).site_adapter(o, id, self.Funcs.get(id), unit, part, self.Entry)
             }
         }
         for j in 0usize..self.Layouts.len() {
             with layout := self.Layouts.get(j) {
-                if !sites.callbacks.as_view()[j] || !part.needs(part.indirect, j) { continue }
+                if !sites.callbacks.as_view()[j] || !part.needs(unit, part.indirect, j) { continue }
                 o.push_str("define internal ")
                 layout.callback_result(o)
                 ref(o, " @dispatch.", Aggregate + j)
@@ -148,8 +148,8 @@ impl Layout {
 
     // Callbacks invoked without a Kern caller (e.g. a new worker) use
     // the library declaration. The adapter has one identity across units.
-    func site_adapter(view self, o: edit[str.String], id: usize, fn: view[Function], part: view[Partition], entry: usize) {
-        local := part.contains(id, entry, false)
+    func site_adapter(view self, o: edit[str.String], id: usize, fn: view[Function], unit: usize, part: view[Partition], entry: usize) {
+        local := part.contains(unit, id, entry, false)
         if !local { o.push_str("declare hidden ") } else if part.count > 1usize { o.push_str("define hidden ") } else { o.push_str("define internal ") }
         self.callback_result(o)
         ref(o, " @ref.", id)

@@ -469,9 +469,9 @@ impl Function {
 }
 
 impl Program {
-    func host_declarations(view self, o: edit[str.String], part: view[Partition], sites: view[CallSites]) {
+    func host_declarations(view self, o: edit[str.String], unit: usize, part: view[Partition], sites: view[CallSites]) {
         for id in 1usize..Hosts {
-            if !part.needs(part.hosts, id) { continue }
+            if !part.needs(unit, part.hosts, id) { continue }
             h := signature(id)
             o.push_str("declare ")
             host_result(o, h.result)
@@ -498,7 +498,7 @@ impl Program {
         }
         for id in 0usize..self.Funcs.len() {
             if part.count > 1usize && self.Funcs.get(id).Omitted { continue }
-            if !part.contains(id, self.Entry, self.Funcs.get(id).CName.len() != 0usize) && !part.imports(id) { continue }
+            if !part.contains(unit, id, self.Entry, self.Funcs.get(id).CName.len() != 0usize) && !part.imports(unit, id) { continue }
             with fn := self.Funcs.get(id) {
                 if fn.caller_site { continue }
                 for i in 0usize..fn.code.len() {

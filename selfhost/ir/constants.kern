@@ -152,16 +152,16 @@ impl Program {
         if llvm && self.Layouts.get(s.ty - Aggregate).Packed { o.push(62u8) }
     }
 
-    func constant_tables(view self, o: edit[str.String], llvm: bool, part: view[Partition]) {
+    func constant_tables(view self, o: edit[str.String], llvm: bool, unit: usize, part: view[Partition]) {
         for i in 0usize..self.Tables.len() {
-            if part.index != 0usize && !part.needs(part.tables, i) { continue }
+            if unit != 0usize && !part.needs(unit, part.tables, i) { continue }
             table := self.Tables.as_view()[i]
             ref(o, "@table.", i)
             if part.count > 1usize {
                 // The definition controls visibility for the whole link.
                 // An unused hidden TLS declaration alone can emit a non-TLS
                 // undefined symbol on ELF. Keep local binding without it.
-                if part.index == 0usize {
+                if unit == 0usize {
                     o.push_str(" = hidden ")
                 } else if table.ThreadLocal {
                     o.push_str(" = external dso_local ")
@@ -171,7 +171,7 @@ impl Program {
                 if llvm { o.push_str(" = internal thread_local global ") } else { o.push_str(" = thread_local ") }
             } else if llvm { o.push_str(" = private constant ") } else { o.push_str(" = const ") }
             type_name(o, table.Ty, llvm)
-            if part.index != 0usize { o.push(10u8); continue }
+            if unit != 0usize { o.push(10u8); continue }
             o.push(32u8)
             self.initializer(o, table.Root, llvm)
             o.push(10u8)

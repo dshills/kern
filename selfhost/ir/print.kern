@@ -83,7 +83,7 @@ impl Program {
             }
         }
         part := partition(1usize)
-        self.constant_tables(o, false, part)
+        self.constant_tables(o, false, 0usize, part)
         id := 0usize
         while id < self.Funcs.len() {
             if !self.Funcs.get(id).Omitted { self.dump_function(self.Funcs.get(id), o) }
