@@ -10,6 +10,38 @@ emission and execution. It also checked the Go seed against the same examples.
 The most useful counterexample was a write through `Vec.get`. Both compilers
 accepted it. Agreement alone would have missed the bug.
 
+## Testing the installed compiler without Go
+
+The [fixture runner](../../tools/kern-fixtures/main.kern) is written in
+Kern. The [script](../../scripts/selfhost-fixtures.sh) builds it with the
+compiler under test. Run it from a checkout with `KERN_FRONT` pointing
+to an unpacked kit.
+
+```sh
+KERN_JOBS=6 scripts/selfhost-fixtures.sh --qemu --tsan
+```
+
+On macOS arm64 and Linux x86-64 each kit passed all 686 fixtures in the
+nine test directories with Go blocked. Each run covered 1,346 program
+executions, 66 QEMU boots, 29 ThreadSanitizer runs, 654 source checks,
+18 in-memory repairs and 656 rejected IR emissions. The runner checked
+that rejected programs left stdout empty and named the expected error.
+The deliberate race produced the expected report. The other 28
+instrumented programs ran cleanly. These counts exclude examples and
+the separate browser and Wasm engine suites.
+
+Two gaps showed up outside the checkout. At `cbadebc` the installed
+`emit-llvm` looked for the prelude in the working directory while
+`check` found it in the kit. The [relocation test](../../scripts/selfhost-package-test.sh)
+now runs the inspection commands with an empty local `std` directory
+and verifies that an explicit override takes precedence. The other
+gap was [console emulation](#freestanding-images).
+
+On each host, stages 2 and 3 produced the same compiler binary, 127
+native compiler tests finished with zero live allocations, and all
+253 top-level self-hosting tests passed. Both kits reproduced their
+archives after relocation and recovered from a broken source update.
+
 ## Native trap locations through library calls
 
 At `1b051d9`, the [hosted runner](../../scripts/selfhost-fixtures.sh)
@@ -252,7 +284,7 @@ The tests also check that a branch can skip that instruction, earlier
 output is preserved and a custom handler sees the trap.
 
 The [regression tests](../../tests/selfhost_interpreter_test.go) pin the
-183 run and 115 trap fixtures, three freestanding examples and 48 generated
+183 run and 115 trap fixtures, 17 freestanding examples and 48 generated
 arithmetic programs. They use the suite's build modes for each fixture.
 The identity trap, for example, is a debug check. The tests compare exit
 status and both output streams, including trap locations. The compiler
@@ -390,6 +422,14 @@ KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 ./tests -run '^TestS
 ```
 
 ## Freestanding images
+
+The [console fixture](../../tests/freestanding/mmio.kern) booted under
+QEMU but trapped in the Kern interpreter on both hosts. The interpreter
+treated a write to the PL011 data register as a store outside a live
+allocation. The fix forwards the low byte of volatile integer stores
+to the emulated console in freestanding mode. The [interpreter tests](../../tests/selfhost_interpreter_test.go)
+cover byte and word stores, a neighboring address, an ordinary store,
+a volatile load and hosted execution.
 
 The [boot tests](../../tests/selfhost_freestanding_test.go) compare the
 whole console transcript and halt status. Both macOS arm64 and Linux

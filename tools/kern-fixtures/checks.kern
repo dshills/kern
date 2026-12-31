@@ -123,6 +123,7 @@ func checked_mode(front: view[]u8, dir: view[]u8, c: view[Case], expect: view[]u
     cmd := process.Command.new(front)
     cmd.dir(dir)
     cmd.arg("check")
+    if c.bare { cmd.arg("--env=freestanding") }
     if c.wasm {
         if narrow { cmd.arg("--target=wasm32") } else { cmd.arg("--target=wasm64") }
     }
@@ -140,8 +141,8 @@ func checked_mode(front: view[]u8, dir: view[]u8, c: view[Case], expect: view[]u
     }
     totals.checks = totals.checks + 1u64
     // Budget enforcement belongs to check/build. The hosted emitters
-    // cannot diagnose a target-specific Wasm rejection.
-    if c.wasm || !str.starts_with(expect, "reject ") || str.equal(expected_code(expect), "BUDGET_EXCEEDED") { return Ok(true) }
+    // cannot diagnose a target-specific rejection.
+    if c.bare || c.wasm || !str.starts_with(expect, "reject ") || str.equal(expected_code(expect), "BUDGET_EXCEEDED") { return Ok(true) }
     marker := str.String.from(" ")
     marker.push_str(expected_code(expect))
     marker.push_str(" ")

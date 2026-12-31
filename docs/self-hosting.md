@@ -298,7 +298,7 @@ For a longer experiment, try the [native edit loop](../selfhost/PLAN.md#native-d
 [release inliner tests](../tests/selfhost_inline_test.go) or
 [ownership checks](../selfhost/PLAN.md#ownership-and-initialization).
 
-## Run the hosted fixtures without Go
+## Run the compiler fixtures without Go
 
 From the checkout, point `KERN_FRONT` at a trusted unpacked kit or leave it
 unset to test `dist/bootstrap/kern-self`. The selected compiler builds the
@@ -308,6 +308,7 @@ unset to test `dist/bootstrap/kern-self`. The selected compiler builds the
 scripts/selfhost-fixtures.sh tests/trap/time_overflow.kern tests/trap/import_oom
 scripts/selfhost-fixtures.sh --front-end
 KERN_JOBS=6 scripts/selfhost-fixtures.sh
+KERN_JOBS=6 scripts/selfhost-fixtures.sh --qemu --tsan
 ```
 
 Use `--front-end` for the positive, negative and adversarial fixtures.
@@ -316,17 +317,25 @@ applies suggested fixes in memory and checks that rejected input produces
 no partial IR. Wasm fixtures use both target widths. The six output cases
 in the positive directory also run their programs.
 
-With no paths, the script also runs the hosted output, trap and concurrency
-fixtures, including multi-file projects and litmus tests. The default is
-four parallel jobs. Each fixture runs in a temporary directory. Use trusted
-inputs because the runner executes native programs.
+With no paths, the script also runs hosted programs, trap cases, concurrency
+and litmus tests, native C interop and interpreted freestanding programs.
+The default is four parallel jobs. Each fixture runs in a temporary directory.
+Use trusted inputs because the runner executes native programs.
 
 The runner checks exit status and expected output, then compares trap kinds,
 files and byte ranges across the interpreter and native code in debug and
 release. Fixture headers can restrict the configurations. Stack exhaustion
 can occur in different frames, so the runner checks only the trap kind
-for stack faults. The deliberate data race needs a separate ThreadSanitizer
-run and appears as a skip. Any failure or missing result fails the script.
+for stack faults. Any failure or missing result fails the script.
+
+- `--qemu` also boots freestanding images in debug and release. Install
+  `ld.lld`, `llvm-objcopy`, `qemu-system-aarch64` and `qemu-system-x86_64`
+  alongside a Clang with both targets. The runner checks the full console
+  transcript and the exit status for each [board](../tests/freestanding/README.md).
+- `--tsan` uses the checkout's build helper and Clang's ThreadSanitizer
+  runtime. Fixtures marked clean must run without reporting a race. The
+  intentional race must produce a data race report. Without this flag,
+  the intentional race appears as a skip.
 
 ## Keep a working seed
 

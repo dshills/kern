@@ -1647,7 +1647,11 @@ objects to 256 MiB in total. The stack limit applies separately. The
 interpreter calculates fixed slot and instruction offsets once per
 function. Each call pays for its own frame, inline data and dynamic
 addresses. Frame sizes can differ from native code. With `--env=freestanding`, trap and
-halt records go to standard output. Use QEMU to test actual image startup.
+halt records go to standard output. The interpreter also emulates the
+PL011 console on QEMU virt. A volatile integer store to its data register
+at `0x0900_0000` writes the low byte to standard output. A live guest
+allocation at that address retains ordinary memory semantics.
+Use QEMU to test actual image startup.
 
 ## Freestanding images
 
@@ -2046,8 +2050,10 @@ scripts/selfhost-fixtures.sh
 ```
 
 The coverage script checks LLVM emission and compilation. The
-[hosted fixture runner](../docs/self-hosting.md#run-the-hosted-fixtures-without-go)
-also executes programs and compares their output and trap locations without Go.
+[fixture runner](../docs/self-hosting.md#run-the-compiler-fixtures-without-go)
+also checks diagnostics and repairs, executes programs and compares their
+output and trap locations without Go. Add `--qemu --tsan` for image boots
+and the instrumented concurrency tests.
 
 The [command comparison](../tests/selfhost_front_test.go) uses the exact
 binary named by `KERN_FRONT`. Leave it unset to build the compiler from

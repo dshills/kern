@@ -1,0 +1,138 @@
+// Freestanding fixtures include the final halt record in their console
+// transcripts. Compare the entire stream, plus the host process status.
+module fixtures
+import "std/io"
+import "std/json"
+import "std/process"
+import "std/str"
+import "std/time"
+
+func halt_code(text: view[]u8) -> Option[i32] {
+    end := len(text)
+    while end != 0usize && text[end - 1usize] == 10u8 { end = end - 1usize }
+    start := end
+    while start != 0usize && text[start - 1usize] != 10u8 { start = start - 1usize }
+    match json.parse(text[start:end]) {
+        Ok(record) => {
+            halt := take_field(record, "halt")
+            code := take_field(halt, "code")
+            match json.as_i64(code) {
+                Some(n) => return Some(i32(n & 255i64))
+                None => return None
+            }
+        }
+        Err(e) => return None
+    }
+}
+
+func console_equal(output: view[]u8, want: view[]u8, serial: bool) -> bool {
+    i := 0usize
+    for byte in want {
+        if i >= len(output) { return false }
+        if serial && byte == 10u8 && output[i] == 13u8 {
+            i = i + 1usize
+            if i == len(output) { return false }
+        }
+        if output[i] != byte { return false }
+        i = i + 1usize
+    }
+    return i == len(output)
+}
+
+func console_run(cmd: view[process.Command], want: view[]u8, status: i32, serial: bool) -> Result[bool, io.IoErr] {
+    match cmd.output_timeout("", time.seconds(300u64))? {
+        None => { print_str("console timeout "); return Ok(false) }
+        Some(result) => {
+            if exited(result, status) && (serial || result.stderr.len() == 0usize) &&
+                console_equal(result.stdout.as_view(), want, serial) { return Ok(true) }
+            io.write_stderr(result.stderr.as_view())?
+            io.write_stderr(result.stdout.as_view())?
+            return Ok(false)
+        }
+    }
+}
+
+func boot(front: view[]u8, dir: view[]u8, file: view[]u8, opt: view[]u8, want: view[]u8, code: i32, arm: bool) -> Result[bool, io.IoErr] {
+    build := process.Command.new(front)
+    build.dir(dir)
+    build.arg("build")
+    build.arg("--env=freestanding")
+    build.arg("--trim-paths")
+    build.arg(opt)
+    if arm { build.arg("--target=aarch64-unknown-none-elf") } else { build.arg("--target=x86_64-unknown-none-elf") }
+    build.arg("-o")
+    build.arg("image")
+    build.arg(file)
+    match build.output_timeout("", time.seconds(60u64))? {
+        None => return Ok(false)
+        Some(result) => {
+            if !exited(result, 0i32) {
+                io.write_stderr(result.stderr.as_view())?
+                io.write_stderr(result.stdout.as_view())?
+                return Ok(false)
+            }
+        }
+    }
+    program := str.String.from("qemu-system-aarch64")
+    if !arm { program = str.String.from("qemu-system-x86_64") }
+    cmd := process.Command.new(program.as_view())
+    cmd.dir(dir)
+    cmd.arg("-M")
+    status := 0i32
+    if arm {
+        cmd.arg("virt")
+        cmd.arg("-cpu")
+        cmd.arg("cortex-a72")
+    } else {
+        cmd.arg("q35")
+        cmd.arg("-device")
+        cmd.arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
+        status = (code * 2i32 + 1i32) & 255i32
+    }
+    cmd.arg("-serial"); cmd.arg("stdio")
+    cmd.arg("-display"); cmd.arg("none")
+    cmd.arg("-no-reboot")
+    cmd.arg("-kernel"); cmd.arg("image")
+    return console_run(cmd, want, status, true)
+}
+
+func bare_case(front: view[]u8, path: view[]u8, dir: view[]u8, c: view[Case], qemu: bool) -> Result[bool, io.IoErr] {
+    want := io.read_file(c.output.as_view())?
+    code := 0i32
+    match halt_code(want.as_view()) { Some(n) => code = n; None => return Ok(false) }
+    // The stored trap paths are relative to tests/. Recreate that layout
+    // privately, so trimming yields the same path on every host.
+    folder := io.join(dir, "freestanding")
+    io.make_dir(folder.as_view())?
+    file := io.join(folder.as_view(), path[basename(path):])
+    copied := io.copy_file(path, file.as_view())?
+    boots := 0u64
+    for release in [false, true] {
+        opt := str.String.from("--opt=debug")
+        if release { opt = str.String.from("--opt=release") }
+        cmd := process.Command.new(front)
+        cmd.dir(dir)
+        cmd.arg("run")
+        cmd.arg("--engine=interp")
+        cmd.arg("--env=freestanding")
+        cmd.arg("--trim-paths")
+        cmd.arg(opt.as_view())
+        cmd.arg(file.as_view())
+        if !console_run(cmd, want.as_view(), code, false)? {
+            print_str("interp "); print_str(opt.as_view()); print_str(" ")
+            return Ok(false)
+        }
+        if !qemu { continue }
+        for arm in [true, false] {
+            if !arm && c.arm_only { continue }
+            if !boot(front, dir, file.as_view(), opt.as_view(), want.as_view(), code, arm)? {
+                if arm { print_str("aarch64 ") } else { print_str("x86_64 ") }
+                print_str(opt.as_view()); print_str(" ")
+                return Ok(false)
+            }
+            boots = boots + 1u64
+        }
+    }
+    print_str("BARE 2 "); print_u64(boots); print_str(" "); print_str(path); println()
+    return Ok(true)
+}

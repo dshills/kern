@@ -1,4 +1,4 @@
-// One hosted fixture, run from scripts/selfhost-fixtures.sh. Keep the
+// One fixture, run from scripts/selfhost-fixtures.sh. Keep the
 // expected behavior independent of the compiler and its interpreter.
 module fixtures
 import "std/io"
@@ -13,6 +13,9 @@ struct Case nocopy {
     release: str.String
     fix: str.String
     wasm: bool
+    bare: bool
+    arm_only: bool
+    companion: str.String
     origin: str.String
     output: str.String
     hooks: bool
@@ -20,6 +23,7 @@ struct Case nocopy {
     debug_only: bool
     no_record: bool
     race: bool
+    tsan: bool
 }
 
 func basename(path: view[]u8) -> usize {
@@ -48,7 +52,8 @@ func fixture(path: view[]u8) -> Result[Case, io.IoErr] {
     data := io.read_file(files.get(0usize).as_view())?
     c := Case { files: files, kind: str.String.new(), origin: str.String.new(), output: str.String.new(),
         release: str.String.new(), fix: str.String.new(), wasm: false,
-        hooks: false, native_only: false, debug_only: false, no_record: false, race: false }
+        bare: false, arm_only: false, companion: str.String.new(),
+        hooks: false, native_only: false, debug_only: false, no_record: false, race: false, tsan: false }
     with src := data.as_view() {
         start := 0usize
         while start < len(src) {
@@ -60,12 +65,21 @@ func fixture(path: view[]u8) -> Result[Case, io.IoErr] {
                 if str.starts_with(line, "//! expect-release: ") { c.release = str.String.from(line[20usize:]) }
                 if str.starts_with(line, "//! fix: ") { c.fix = str.String.from(line[9usize:]) }
                 if str.equal(line, "//! env: wasm") { c.wasm = true }
+                if str.equal(line, "//! env: freestanding") { c.bare = true }
+                if str.equal(line, "//! target: aarch64") { c.arm_only = true }
+                if str.starts_with(line, "//! c: ") {
+                    c.native_only = true
+                    c.companion.push_str("--c-source=")
+                    c.companion.push_str(path[:basename(path)])
+                    c.companion.push_str(line[7usize:])
+                }
                 if str.starts_with(line, "//! trap-file: ") { c.origin = str.String.from(line[15usize:]) }
                 if str.equal(line, "//! trap-record: none") { c.no_record = true }
                 if str.equal(line, "//! test-hooks: true") { c.hooks = true }
                 if str.equal(line, "//! native-only: true") { c.native_only = true }
                 if str.equal(line, "//! config: opt=debug") { c.debug_only = true }
-                if str.equal(line, "//! tsan: race") { c.race = true }
+                if str.equal(line, "//! tsan: race") { c.race = true; c.tsan = true }
+                if str.equal(line, "//! tsan: clean") { c.tsan = true }
             }
             start = end + 1usize
         }
@@ -170,9 +184,9 @@ func verify(c: view[Case], result: view[process.Output], first: edit[Location], 
     }
 }
 
-func exercise(front: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
+func exercise(front: view[]u8, path: view[]u8, qemu: bool, builder: view[]u8) -> Result[bool, io.IoErr] {
     c := fixture(path)?
-    if c.race {
+    if c.race && len(builder) == 0usize {
         print_str("SKIP tsan-only "); print_str(path); println()
         return Ok(true)
     }
@@ -180,6 +194,9 @@ func exercise(front: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
     if !str.ends_with(path, ".kern") {
         dir.clear()
         dir.extend(path)
+    }
+    if c.bare && (c.kind.equals("accept") || str.starts_with(c.kind.as_view(), "output ")) {
+        return bare_case(front, path, dir.as_view(), c, qemu)
     }
     if c.kind.equals("accept") || str.starts_with(c.kind.as_view(), "reject ") {
         return check_case(front, path, dir.as_view(), c)
@@ -190,7 +207,13 @@ func exercise(front: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
     first := Location { file: str.String.new(), start: 0u64, end: 0u64 }
     output := Vec[u8].new()
     count := 0u64
+    sanitized := 0u64
+    if c.tsan && len(builder) != 0usize {
+        if !sanitize(front, builder, dir.as_view(), c)? { print_str("tsan "); return Ok(false) }
+        sanitized = 1u64
+    }
     for native in [false, true] {
+        if c.race { break }
         if !native && c.native_only { continue }
         for release in [false, true] {
             if release && c.debug_only { continue }
@@ -200,6 +223,7 @@ func exercise(front: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
             if native { cmd.arg("--engine=native") } else { cmd.arg("--engine=interp") }
             if release { cmd.arg("--opt=release") } else { cmd.arg("--opt=debug") }
             if c.hooks { cmd.arg("--test-hooks") }
+            if c.companion.len() != 0usize { cmd.arg(c.companion.as_view()) }
             for file in c.files.as_view() { cmd.arg(file.as_view()) }
             match cmd.output_timeout("", time.seconds(60u64))? {
                 None => { print_str("timeout "); return Ok(false) }
@@ -226,16 +250,18 @@ func exercise(front: view[]u8, path: view[]u8) -> Result[bool, io.IoErr] {
             count = count + 1u64
         }
     }
-    print_str("PASS "); print_u64(count); print_str(" "); print_str(path); println()
+    print_str("PASS "); print_u64(count); print_str(" "); print_u64(sanitized)
+    print_str(" "); print_str(path); println()
     return Ok(true)
 }
 
 func main() -> i32 {
     args := io.args()
-    if args.len() != 3usize { return 2i32 }
-    path_arg := str.String.from(args.get(2usize).as_view())
+    if args.len() != 5usize { return 2i32 }
+    qemu := str.equal(args.get(2usize).as_view(), "--qemu")
+    path_arg := str.String.from(args.get(4usize).as_view())
     with path := path_arg.as_view() {
-        match exercise(args.get(1usize).as_view(), path) {
+        match exercise(args.get(1usize).as_view(), path, qemu, args.get(3usize).as_view()) {
             Ok(ok) => { if ok { return 0i32 } }
             Err(e) => print_str("I/O error ")
         }

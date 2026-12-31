@@ -1,0 +1,43 @@
+// The deliberate race must be reported by an instrumented executable.
+// Clean programs must also produce the expected output under TSan.
+module fixtures
+import "std/io"
+import "std/process"
+import "std/str"
+import "std/time"
+
+func sanitize(front: view[]u8, builder: view[]u8, dir: view[]u8, c: view[Case]) -> Result[bool, io.IoErr] {
+    exe := io.join(dir, "instrumented")
+    build := process.Command.new(builder)
+    build.dir(dir)
+    build.env_set("KERN_FRONT", front)
+    build.arg("-o")
+    build.arg(exe.as_view())
+    build.arg("--sanitize=thread")
+    if c.hooks { build.arg("--test-hooks") }
+    for file in c.files.as_view() { build.arg(file.as_view()) }
+    match build.output_timeout("", time.seconds(60u64))? {
+        None => return Ok(false)
+        Some(result) => {
+            if !exited(result, 0i32) { io.write_stderr(result.stderr.as_view())?; return Ok(false) }
+        }
+    }
+    cmd := process.Command.new(exe.as_view())
+    cmd.dir(dir)
+    match cmd.output_timeout("", time.seconds(120u64))? {
+        None => return Ok(false)
+        Some(result) => {
+            if c.race {
+                match str.find(result.stderr.as_view(), "WARNING: ThreadSanitizer: data race") {
+                    Some(i) => return Ok(true)
+                    None => {}
+                }
+            } else if exited(result, 0i32) && result.stderr.len() == 0usize {
+                want := io.read_file(c.output.as_view())?
+                return Ok(str.equal(want.as_view(), result.stdout.as_view()))
+            }
+            io.write_stderr(result.stderr.as_view())?
+            return Ok(false)
+        }
+    }
+}
