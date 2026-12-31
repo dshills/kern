@@ -162,9 +162,9 @@ impl Reader {
     // appended or with ended set. A field is returned only once the byte
     // that ends it is in the window, which for CRLF is the LF, and never in
     // part. When ended is true, None means that there are no more records.
-    // Fields and errors are the ones next finds in the whole input, however
-    // it is divided; an error is returned as soon as its byte is seen, and
-    // is final.
+    // Fields and errors match next on the whole input. Errors are final.
+    // A trailing CR outside quotes needs another byte or ended to decide
+    // between CRLF and BareReturn. Unterminated requires ended.
     //
     // Offsets count from the front of the window passed to this call. A
     // Field stays good while the window grows, but not across discard.
@@ -172,8 +172,9 @@ impl Reader {
     // Bytes already searched are not searched again, except for up to two
     // at the end of the window, so the total time is linear in the input
     // even if it arrives a byte at a time. The search resumes where it
-    // stopped: do not change unconsumed bytes between calls. It traps if the
-    // window has lost bytes that it has searched.
+    // stopped. Keep all unconsumed bytes unchanged between calls. A window
+    // shorter than the saved resume position traps, but losing bytes that
+    // the reader plans to recheck can go undetected.
     func next_part(edit self, input: view[]u8, ended: bool) -> Result[Option[Field], Error] {
         start := self.at
         expect(start <= len(input) && self.seen <= len(input) - start)

@@ -252,7 +252,11 @@ For streaming input, call `next_part(window, ended)` until it returns
 `None`. If `ended` is true, parsing is complete. Otherwise, remove up to
 `consumed()` bytes from the front, call `discard(n)` with the number
 removed, and append more input. Keep the unfinished field contiguous
-and unchanged. The buffer must hold that field and its terminator.
+and unchanged, including a trailing quote or carriage return. The reader
+may recheck those bytes and cannot detect every accidental removal.
+A trailing CR outside quotes needs the next byte or EOF to distinguish
+CRLF from `BareReturn`. An open quoted field becomes `Unterminated` only
+at EOF. The buffer must hold the field and its terminator.
 Never infer EOF from reading into an empty slice. If the window fills,
 grow it within your size limit or probe with one extra byte to distinguish
 an exact fit at EOF from an oversized field. Handle read errors separately.
