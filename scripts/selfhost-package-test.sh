@@ -59,6 +59,8 @@ fi
 tar -xzf "$name.tar.gz" -C "$tmp/another location"
 cd "$tmp/another location/$name"
 cmp "$root/CHANGELOG.md" CHANGELOG.md
+test -x scripts/setup-dev.sh
+cmp "$root/scripts/setup-dev.sh" scripts/setup-dev.sh
 for source in kern-llvm-worker/worker.c kern-lld-worker/worker.cpp kern-jit-runner/runner.cpp; do
     builder="tools/${source%/*}/build.sh"
     test -x "$builder"

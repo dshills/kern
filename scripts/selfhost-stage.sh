@@ -24,6 +24,7 @@ cp runtime/freestanding/src/*.[chS] runtime/freestanding/src/*.ld "$tree/runtime
 cp compiler/backend/llvm/wasm/support.c "$tree/compiler/backend/llvm/wasm/"
 cp runtime/hosted/src/*.[ch] "$tree/runtime/hosted/src/"
 cp scripts/selfhost-{build,rebuild,recovery,stage,package,xcode}.sh "$tree/scripts/"
+cp scripts/setup-dev.sh "$tree/scripts/"
 cp tests/run/capability_stdlib.{kern,out} "$tree/tests/run/"
 cp tests/ffi/roundtrip.{kern,c,out} "$tree/tests/ffi/"
 # Include only the optional worker sources. Recipients can build helpers

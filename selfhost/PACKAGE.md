@@ -194,45 +194,35 @@ to load. Check the editor log for discovery warnings.
 
 ## Faster edit and test sessions
 
-The kit includes source for three optional helpers. Build them from the
-verified kit directory. Each helper is independent. The environment
-variables below select trusted executables by absolute path, so set them
-again if you move the kit. Ordinary builds need none of these steps.
+From the verified kit directory, run one setup command for the launcher
+you want. Both launchers take the same arguments as `kern dev`, use
+the compiler beside them and keep their settings local to the session.
+They work after moving the kit. Keep using `kern dev` for the defaults.
 
-For repeated debug builds, keep LLVM loaded between edits. This needs
-a C compiler and LLVM 18 or newer with development headers, shared
-libraries and `llvm-config`. Set `LLVM_CONFIG` to its path if needed.
-
-```sh
-tools/kern-llvm-worker/build.sh "$PWD/bin/kern-llvm-worker"
-export KERN_LLVM_WORKER="$PWD/bin/kern-llvm-worker"
-```
-
-For native tests on Apple silicon or Linux x86-64, you can also keep
-LLD loaded. Use matching LLVM and LLD development packages and a C++20
-compiler. Linux also needs zlib and Zstandard development libraries.
-Set `LLD_PREFIX` to the directory containing LLD's include and lib
-directories if it is installed separately.
+For native development on Linux x86-64 or Apple silicon, keep LLVM and
+LLD loaded between edits. With the kit's `bin` on your PATH, try
 
 ```sh
-tools/kern-lld-worker/build.sh "$PWD/bin/kern-lld-worker"
-export KERN_DEV_LINKER="$PWD/bin/kern-lld-worker"
-(cd examples/testing && printf 'test\ntest\n' | kern dev --stdio --affected)
+scripts/setup-dev.sh
+(cd examples/testing && printf 'test\ntest\n' | kern-dev --stdio --affected)
 ```
 
-On Apple silicon, try in-memory linking for debug tests with a C++20
-compiler. This path uses the JIT runner instead of LLD. Prewarming starts
-a fresh process ahead of the next test and consumes additional memory.
+For faster debug tests on Apple silicon, you can instead use LLVM and a
+prewarmed in-memory linker. This selects `--engine=jit` for tests.
+Use native sessions for release builds or projects with C companions.
 
 ```sh
-tools/kern-jit-runner/build.sh "$PWD/bin/kern-jit-runner"
-export KERN_DEV_JIT="$PWD/bin/kern-jit-runner"
-(cd examples/testing && printf 'test\ntest\n' | KERN_DEV_JIT_PREWARM=1 kern dev --stdio --affected --engine=jit)
+scripts/setup-dev.sh --jit
+(cd examples/testing && printf 'test\ntest\n' | kern-dev-jit --stdio --affected)
 ```
 
-To return to the default toolchain, unset `KERN_LLVM_WORKER`,
-`KERN_DEV_LINKER` and `KERN_DEV_JIT` and start a new session without
-`--engine=jit`.
+Both setups require C and C++20 compilers, LLVM 18 or newer with
+development headers, shared libraries and `llvm-config`. Native setup
+also requires matching LLD development libraries and, on Linux, zlib
+and Zstandard development libraries. Set `LLVM_CONFIG` or `LLD_PREFIX`
+for nonstandard locations. Rerun setup after upgrading those libraries.
+You can install both launchers. To avoid extra idle processes, set
+`KERN_DEV_JIT_PREWARM=0` when launching `kern-dev-jit`.
 
 ## Rebuild
 

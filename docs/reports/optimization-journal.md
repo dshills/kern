@@ -1962,3 +1962,37 @@ and local development libraries. Two successive example test requests
 passed on each platform, with worker activity and native fast linking
 confirmed. Apple silicon also passed both JIT requests. These optional
 configurations meet 25 ms for krg. Default native sessions still miss it.
+
+### One-command development setup
+
+Added optional `scripts/setup-dev.sh` for the native LLVM and LLD
+launcher and `scripts/setup-dev.sh --jit` for prewarmed Apple silicon
+tests. The launchers resolve the compiler and helpers from their own
+directory. No exported shell settings or system installation needed.
+The compiler and test selection policies are unchanged.
+
+Both hosts produced byte-identical development archives after relocation
+and passed failed-update recovery and sanitizer checks. Built helpers
+from the extracted archives, moved the installations to paths with spaces
+and invoked the launchers by name from a separate project. A forced C++
+build failure preserved existing binaries in the checkout tests.
+
+Twenty measured cycles after two warmups per session. Each cycle broke
+and repaired krg.ascii_lower with line shifts or changed the expected
+product in the stack example, then requested a rerun and check with no
+added delay. Checked test counts, actual engine on failures, worker
+activity and fast linking for native edits. Wall-clock medians in ms.
+These measure the new launchers directly, without a comparison to the
+same settings selected by hand.
+
+| Machine and launcher | Workload | Failure | Repair | Rerun | Check |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Linux kern-dev | krg | 18.03 | 17.83 | 1.44 | 0.14 |
+| Linux kern-dev | stack | 5.26 | 5.21 | 0.85 | 0.09 |
+| M4 Pro kern-dev | krg | 73.46 | 75.38 | 11.05 | 0.56 |
+| M4 Pro kern-dev | stack | 20.39 | 21.16 | 8.44 | 0.28 |
+| M4 Pro kern-dev-jit | krg | 15.97 | 16.40 | 7.60 | 1.71 |
+| M4 Pro kern-dev-jit | stack | 4.87 | 4.56 | 3.17 | 0.79 |
+
+Mac reruns still exceed 3 ms. The JIT runner starts fresh isolated
+processes after each reply, so the next request can wait on replenishment.

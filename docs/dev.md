@@ -168,6 +168,24 @@ to group nearby saves. It checks again as soon as each cycle finishes.
 Watch mode's `elapsed_ms` starts at the poll that detected the last edit,
 so it excludes the wait for that poll. See [measured save latency](reports/dev.md).
 
+## Set up a fast development session
+
+From a trusted Kern checkout with a rebuilt self-hosted compiler, install
+the optional helpers and a launcher beside `dist/bootstrap/kern`.
+In a native kit the same commands install into `bin`. Use the launcher's
+absolute path or put that directory on your PATH.
+
+| Platform | One-time setup | Start in your project |
+| --- | --- | --- |
+| Linux x86-64 or Apple silicon | `scripts/setup-dev.sh` | `kern-dev --stdio --affected` |
+| Apple silicon, JIT tests | `scripts/setup-dev.sh --jit` | `kern-dev-jit --stdio --affected` |
+
+The native launcher uses the LLVM and LLD workers. The JIT launcher uses
+the LLVM worker and a prewarmed JIT runner for debug tests. Both require
+LLVM development files and a C++20 compiler. Only native setup requires
+LLD. See below for dependencies, engine limitations and individual setup.
+Use `kern dev` for the ordinary session. No shell profile changes are needed.
+
 ## Optional persistent LLVM worker
 
 In a self-hosted native debug session, you can keep LLVM loaded across
