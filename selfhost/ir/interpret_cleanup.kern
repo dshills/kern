@@ -76,7 +76,7 @@ impl Machine {
         } else if task.op == VmRelease {
             self.release_range(task.addr, task.count)
         } else if task.op == VmCopy {
-            vm_copy(self.memory.as_edit(), task.addr, task.src, task.count)
+            self.copy_bytes(task.addr, task.src, task.count)
         } else if task.op == VmReturn {
             self.resume(p, f, p.Funcs.get(f.id).code.as_view()[f.pc - 1usize])
         } else if task.op == VmElements {

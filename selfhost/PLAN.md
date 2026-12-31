@@ -1455,10 +1455,17 @@ For example, pipe compressed data into the system gzip reader.
 printf 'hello from Kern\n' | KERN_ROOT="$PWD" dist/bootstrap/kern-self run --engine=interp examples/kzip/kzip.kern -- -c | gzip -dc
 ```
 
+[Page allocations and mapped files](ir/interpret_map.kern) use page-aligned
+guest addresses. Anonymous pages start zeroed. File mappings use shared
+OS memory and outlive the open file. A write through one mapping is visible
+through the others before `sync()`. The interpreter reserves the length
+of each mapping in its guest storage budget. It copies the affected bytes
+between the file mapping and guest storage on access.
+
 The interpreter checks reachable functions before execution. Unsupported
 instructions produce `CLI_INVALID_FLAGS` with a source location. There is
-no automatic fallback. Use native execution for inline assembly, memory
-mapping, signals, trap handlers, C companions and backtraces.
+no automatic fallback. Use native execution for inline assembly, signals,
+trap handlers, C companions and backtraces.
 The interpreter is available only for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
 
 The interpreter limits guest storage for static data, frames and heap

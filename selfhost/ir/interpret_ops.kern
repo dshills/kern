@@ -38,6 +38,7 @@ impl Machine {
             data = usize(load_le[u64](self.memory.as_view(), base))
         }
         if s.op == PrintBytes {
+            self.mapped_bytes(data, count, false)
             if s.y == 0usize { print_str(self.memory.as_view()[data:data + count]) } else {
                 eprint_str(self.memory.as_view()[data:data + count])
             }
@@ -64,12 +65,14 @@ impl Machine {
             src := data + index
             target := dst
             if s.op >= StoreLE { target = src; src = self.operand(f, s.z) }
+            self.mapped_bytes(src, size, false)
             for j in 0usize..size {
                 k := j
                 if s.op == LoadBE || s.op == StoreBE { k = size - 1usize - j }
                 v := self.memory.as_view()[src + k]
                 with b := self.memory.at(target + j) { b = v }
             }
+            self.mapped_bytes(target, size, true)
         }
         return NormalReturn
     }
@@ -111,14 +114,14 @@ impl Machine {
                 target = dst + self.offset(layouts, s.ty, 0usize)
             }
             if ptr == 0usize { return 9usize }
-            vm_copy(self.memory.as_edit(), ptr, src, bytes)
+            self.copy_bytes(ptr, src, bytes)
             self.put_pointer(target, ptr)
         } else if op == BoxPtr {
             ptr := self.word(f, s.x)
             self.point(f.regs + f.pc, ptr)
         } else if op == Unbox {
             ptr := self.word(f, s.x)
-            vm_copy(self.memory.as_edit(), dst, ptr, size)
+            self.copy_bytes(dst, ptr, size)
             self.heap_free(ptr)
         } else if op == DeferAccess {
             receiver := self.operand(f, s.x)
@@ -138,30 +141,35 @@ impl Machine {
             self.point(f.regs + f.pc, target)
         } else if op == Load || op == Move {
             src := self.active.locations.as_view()[f.base + s.x]
-            vm_copy(self.memory.as_edit(), dst, src, size)
+            self.copy_bytes(dst, src, size)
         } else if op == Read {
             src := self.operand(f, s.x)
-            vm_copy(self.memory.as_edit(), dst, src, size)
+            self.copy_bytes(dst, src, size)
         } else if op == Store || op == InitOut || op == Exchange || op == Write {
             target := 0usize
             if op == Store || op == InitOut {
                 target = self.active.locations.as_view()[f.base + s.x]
                 if op == InitOut && s.z != 0usize { target = target + self.offset(layouts, fn.slot_type(s.x), s.z - 1usize) }
             } else { target = self.operand(f, s.x) }
-            if op == Exchange { vm_copy(self.memory.as_edit(), dst, target, size) }
+            if op == Exchange { self.copy_bytes(dst, target, size) }
             src := self.operand(f, s.y)
             ty := fn.step_type(s.y)
             bytes := representation(layouts, ty).Size
             if op == Write && Owns(layouts, ty) {
                 self.defer_copy(target, src, bytes)
                 self.schedule(VmDestroy, target, ty, 0usize, 0usize)
-            } else { vm_copy(self.memory.as_edit(), target, src, bytes) }
+            } else { self.copy_bytes(target, src, bytes) }
         } else if op == Swap {
             left := self.operand(f, s.x)
             right := self.operand(f, s.y)
-            for j in 0usize..representation(layouts, fn.step_type(s.x)).Size {
+            bytes := representation(layouts, fn.step_type(s.x)).Size
+            self.mapped_bytes(left, bytes, false)
+            self.mapped_bytes(right, bytes, false)
+            for j in 0usize..bytes {
                 swap_at(self.memory.as_edit(), left + j, right + j)
             }
+            self.mapped_bytes(left, bytes, true)
+            self.mapped_bytes(right, bytes, true)
         } else if op == Print {
             ty := fn.step_type(s.x)
             if ty == Bool {
@@ -186,13 +194,14 @@ impl Machine {
                 a := fn.Args.as_view()[s.x + j]
                 src := self.operand(f, a)
                 field := dst + self.offset(layouts, s.ty, start + j)
-                vm_copy(self.memory.as_edit(), field, src, representation(layouts, fn.step_type(a)).Size)
+                self.copy_bytes(field, src, representation(layouts, fn.step_type(a)).Size)
             }
         } else if op == FieldPtr || op == PayloadPtr || op == AccessPart {
             addr := self.operand(f, s.x) + self.offset(layouts, fn.step_type(s.x), s.y)
             self.point(f.regs + f.pc, addr)
         } else if op == Tag {
             bytes := layouts.get(fn.step_type(s.x) - Aggregate).tag_bytes()
+            self.mapped_bytes(self.operand(f, s.x), bytes, false)
             tag := vm_read(self.memory.as_view(), self.operand(f, s.x), bytes)
             vm_write(self.memory.as_edit(), dst, size, tag)
         } else if op == Unpack {
@@ -203,7 +212,7 @@ impl Machine {
                     src := base + layout.Offsets.as_view()[j]
                     target := self.active.locations.as_view()[f.base + s.y + (j - start)]
                     n := self.fields.get(fn.slot_type(s.x) - Aggregate).as_view()[j].Size
-                    vm_copy(self.memory.as_edit(), target, src, n)
+                    self.copy_bytes(target, src, n)
                 }
             }
         } else if op == FunctionRef || op == MakeClosure {

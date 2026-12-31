@@ -21,6 +21,7 @@ struct Machine nocopy {
     current: usize; next_thread: usize; quantum: usize; fail_spawn: bool
     free: Vec[VmRange]
     blocks: Vec[VmBlock]
+    mappings: Vec[VmMapping]; map_fault: usize
     host: VmHost
     hooks: bool; fail_next: bool; identity: u32; next_mutex: usize
 }

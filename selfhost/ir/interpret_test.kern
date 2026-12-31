@@ -104,10 +104,11 @@ func test_interpreter_host_signatures() {
     for id in 1usize..Hosts {
         if !vm_host_supported(id) { continue }
         sig := signature(id)
-        expect(sig.result < Aggregate && (!Floating(sig.result) || id == StrParseF64))
+        expect((sig.result < Aggregate && (!Floating(sig.result) || id == StrParseF64)) ||
+            (id == MemMap && sig.result == BytePointer))
         for arg in sig.args {
             expect((arg < Aggregate && (!Floating(arg) || id == StrF64Digits)) || span_element(arg) != Void ||
-                (id == SeedSharedCount && arg == SharedBorrow))
+                ((id == MemUnmap || id == MemSync) && arg == BytePointer) || (id == SeedSharedCount && arg == SharedBorrow))
         }
     }
     expect(!vm_host_supported(0usize) && !vm_host_supported(Hosts))
@@ -129,4 +130,24 @@ func test_interpreter_float_bits() {
     expect(vm_from_float(S8, -128.75f64).bits == 128u64)
     expect(vm_from_float(S8, 128.0f64).trap == 4usize)
     expect(vm_from_float(U64, sqrt(-1.0f64)).trap == 4usize)
+}
+
+func test_interpreter_page_lifetime() {
+    vm := new_machine(65536usize, true)
+    vm.memory.push(0u8)
+    expect(vm.pages(0usize) == 0usize && vm.pages(17usize) == 0usize)
+    page := 65536usize
+    a := vm.pages(page)
+    expect(a != 0usize && vm.contains_bytes(a, page))
+    vm_write(vm.memory.as_edit(), a + page - 1usize, 1usize, 255u64)
+    expect(!vm.unmap(a, page - 1usize) && !vm.unmap(a + 1usize, page))
+    expect(vm.unmap(a, page) && !vm.unmap(a, page))
+    expect(!vm.contains_bytes(a, page))
+    b := vm.pages(page)
+    expect(b != 0usize && vm_read(vm.memory.as_view(), b + page - 1usize, 1usize) == 0u64)
+    expect(vm.unmap(b, page))
+    c := vm.heap_alloc(page, 4096usize)
+    expect(!vm.unmap(c, page) && vm.exact_block(c, page, 4096usize))
+    vm.heap_free(c)
+    expect(vm.memory.len() == 1usize)
 }

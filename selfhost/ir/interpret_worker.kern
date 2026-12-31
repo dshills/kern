@@ -97,7 +97,7 @@ impl Machine {
                 size := representation(p.Layouts, table.Ty).Size
                 at = self.allocate(size, 1usize)
                 if at == 0usize { return false }
-                vm_copy(self.memory.as_edit(), at, self.initial.as_view()[i], size)
+                self.copy_bytes(at, self.initial.as_view()[i], size)
             }
             self.active.tables.push(at)
         }
@@ -108,7 +108,7 @@ impl Machine {
             param := p.Funcs.get(id).Slots.as_view()[j - 1usize]
             if param.Borrowed { self.point(j - 1usize, src) } else {
                 target := self.active.locations.as_view()[j - 1usize]
-                vm_copy(self.memory.as_edit(), target, src, representation(p.Layouts, param.ty).Size)
+                self.copy_bytes(target, src, representation(p.Layouts, param.ty).Size)
             }
         }
         self.quantum = VmQuantum
@@ -119,7 +119,7 @@ impl Machine {
         worker := self.workers.as_view()[self.current]
         if worker.ty != Void {
             src := self.operand(f, s.x)
-            vm_copy(self.memory.as_edit(), worker.result, src, representation(p.Layouts, worker.ty).Size)
+            self.copy_bytes(worker.result, src, representation(p.Layouts, worker.ty).Size)
         }
         // A detached thread owns cleanup while still running. Keep its
         // root frame and thread locals until the destructor has returned.
@@ -159,7 +159,7 @@ impl Machine {
         size := representation(layouts, worker.ty).Size
         if worker.ty != Void {
             dst := self.operand(f, f.pc)
-            vm_copy(self.memory.as_edit(), dst, worker.result, size)
+            self.copy_bytes(dst, worker.result, size)
         }
         self.release_range(worker.result, size)
         with slot := self.workers.at(i) { slot.taken = true }

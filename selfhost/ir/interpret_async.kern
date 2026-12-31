@@ -31,6 +31,20 @@ func vm_output(id: usize, arg: usize) -> bool {
         id == NetUnixRecvFrom || id == NetRecvFrom || id == NetRecvFd || id == NetPollerWait)
 }
 
+// A blocked reader owns only the prefix that it actually filled. In
+// particular the rest of a shared file mapping can change while it waits.
+func vm_received(id: usize, value: u64, index: usize, buf: view[]u8) -> usize {
+    if index == 2usize && id == NetRecvFd && len(buf) >= 4usize { return 4usize }
+    if truncate[i64](value) < 0i64 || len(buf) == 0usize { return 0usize }
+    n := usize(value)
+    if index == 2usize {
+        n = 23usize
+        if id == NetUnixRecvFrom { n = 1usize + usize(buf[0usize]) }
+    } else if id == NetPollerWait { n = n * 16usize }
+    if n > len(buf) { return len(buf) }
+    return n
+}
+
 func vm_io_run(job: own VmIoJob, ready: own Shared[Atomic[bool]]) -> VmIoJob {
     // The first two keys are borrowed from the guest. Newly opened or
     // received files stay owned by the job until the scheduler takes them.
@@ -106,9 +120,11 @@ impl Machine {
                     store_le(job.bytes.as_edit(), src, file)
                 }
             }
-            for j in 0usize..output.size {
+            n := vm_received(job.id, job.value, output.index, job.bytes.as_view()[src:src + output.size])
+            for j in 0usize..n {
                 with b := self.memory.at(output.addr + j) { b = job.bytes.as_view()[src + j] }
             }
+            self.mapped_bytes(output.addr, n, true)
         }
         vm_write(self.memory.as_edit(), req.dst, req.size, job.value)
         with slot := self.workers.at(req.index) { slot.state = VmReady }

@@ -14,6 +14,7 @@ impl Machine {
             return NormalReturn
         }
         width := representation(layouts, fn.step_type(s.x)).Size
+        self.mapped_bytes(cell, width, false)
         old := vm_read(self.memory.as_view(), cell, width)
         if op == AtomicNew || op == AtomicLoad {
             vm_write(self.memory.as_edit(), dst, width, old)
@@ -32,7 +33,7 @@ impl Machine {
             if old == arg {
                 tag = 0usize
                 src := self.operand(f, s.z)
-                vm_copy(self.memory.as_edit(), cell, src, width)
+                self.copy_bytes(cell, src, width)
             }
             payload := dst + self.offset(layouts, s.ty, tag)
             vm_write(self.memory.as_edit(), dst, 1usize, u64(tag))
@@ -46,6 +47,7 @@ impl Machine {
         if op == AtomicOr { next = old | arg }
         if op == AtomicXor { next = old ^ arg }
         vm_write(self.memory.as_edit(), cell, width, next)
+        self.mapped_bytes(cell, width, true)
         if op != AtomicStore { vm_write(self.memory.as_edit(), dst, width, old) }
         return NormalReturn
     }
@@ -81,7 +83,7 @@ impl Machine {
         }
         if elem != Void {
             src := self.operand(f, s.x)
-            vm_copy(self.memory.as_edit(), block + VmHandleHeader, src, size)
+            self.copy_bytes(block + VmHandleHeader, src, size)
         }
         return NormalReturn
     }

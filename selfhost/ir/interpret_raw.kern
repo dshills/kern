@@ -3,7 +3,7 @@
 // Frames and constant data never enter this table.
 module ir
 
-struct VmBlock { start: usize; size: usize; alignment: usize }
+struct VmBlock { start: usize; size: usize; alignment: usize; pages: bool }
 
 impl Machine {
     // Upper bound also gives the insertion point for a new allocation.
@@ -29,7 +29,7 @@ impl Machine {
         i := self.block_end(addr)
         if i == 0usize { return false }
         b := self.blocks.as_view()[i - 1usize]
-        return b.start == addr && b.size == size && b.alignment == alignment
+        return !b.pages && b.start == addr && b.size == size && b.alignment == alignment
     }
 
     // Only allocations requested by guest code consume the failure hook.
@@ -42,10 +42,14 @@ impl Machine {
 
     func heap_alloc(edit self, size: usize, alignment: usize) -> usize {
         addr := self.runtime_alloc(size, alignment)
+        return self.track_block(addr, size, alignment, false)
+    }
+
+    func track_block(edit self, addr: usize, size: usize, alignment: usize, pages: bool) -> usize {
         if addr == 0usize { return 0usize }
         i := self.block_end(addr)
         j := self.blocks.len()
-        self.blocks.push(VmBlock { start: addr, size: size, alignment: alignment })
+        self.blocks.push(VmBlock { start: addr, size: size, alignment: alignment, pages: pages })
         while j > i { swap_at(self.blocks.as_edit(), j, j - 1usize); j = j - 1usize }
         return addr
     }
@@ -81,7 +85,7 @@ impl Machine {
         if s.op == SysRealloc {
             n := a[1usize]
             if n > size { n = size }
-            vm_copy(self.memory.as_edit(), ptr, a[0usize], n)
+            self.copy_bytes(ptr, a[0usize], n)
             self.heap_free(a[0usize])
         }
         self.put_pointer(dst + self.offset(layouts, s.ty, 0usize), ptr)
@@ -118,7 +122,7 @@ impl Machine {
                 vm_slice(self.memory.as_edit(), dst, addr, count)
             } else {
                 if op == PtrCopy && !self.contains_bytes(src, bytes) { return 11usize }
-                vm_copy(self.memory.as_edit(), addr, src, bytes)
+                self.copy_bytes(addr, src, bytes)
             }
             return NormalReturn
         }
@@ -127,9 +131,9 @@ impl Machine {
             self.point(f.regs + f.pc, addr)
         } else if op == PtrStore || op == PtrStoreVolatile {
             src := self.operand(f, s.y)
-            vm_copy(self.memory.as_edit(), addr, src, stride)
+            self.copy_bytes(addr, src, stride)
         } else {
-            vm_copy(self.memory.as_edit(), dst, addr, stride)
+            self.copy_bytes(dst, addr, stride)
         }
         return NormalReturn
     }

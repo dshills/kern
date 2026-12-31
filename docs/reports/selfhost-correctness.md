@@ -13,15 +13,15 @@ accepted it. Agreement alone would have missed the bug.
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)
-matched the Go reference for 281 of 298 single-file hosted fixtures in
+matched the Go reference for 286 of 298 single-file hosted fixtures in
 `tests/run` and `tests/trap` in debug. The release comparison excluded 29
-fixtures that require debug test hooks and matched 252 of 269. Both modes
-rejected the same 17 programs before execution. Sixteen need memory
-mapping, signals or trap handlers. One uses inline assembly.
+fixtures that require debug test hooks and matched 257 of 269. Both modes
+rejected the same 12 programs before execution. Eleven need signals or
+trap handlers. One uses inline assembly.
 These counts apply to interpreted execution only.
 
 The [regression tests](../../tests/selfhost_interpreter_test.go) pin the
-177 run and 104 trap fixtures, three freestanding examples and 48 generated
+180 run and 106 trap fixtures, three freestanding examples and 48 generated
 arithmetic programs. They use the suite's build modes for each fixture.
 The identity trap, for example, is a debug check. The tests compare exit
 status and both output streams, including trap locations. The compiler
@@ -36,6 +36,14 @@ failed conversions. The [floating-point implementation](../../selfhost/ir/interp
 also has bit-level round-trip tests for negative zero, subnormal values
 and NaN payloads. The array copy test repeatedly clones nested arrays of
 boxes, mutates one copy and checks the original and its siblings.
+
+The [mapping tests](../../tests/run/mem_map_shared.kern) check visibility
+between shared mappings and ordinary file reads before sync. Other cases
+cover page alignment and reuse, permissions, empty files, and access after
+closing a file. The interpreter regression also reads a single byte from
+a socket into an eight-byte mapping. A second worker changes the last
+byte through a separate mapping before sending. The test checks that both
+writes reach a read-only mapping and the file on disk.
 
 The [synchronization tests](../../tests/run/sync_basics.kern) cover one
 guest thread. They exercise timed waits, lock guards, channels, and

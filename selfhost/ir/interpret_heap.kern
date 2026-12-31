@@ -89,7 +89,7 @@ impl Machine {
         old := self.pointer(header)
         if old != 0usize {
             length := self.pointer(header + 8usize)
-            vm_copy(self.memory.as_edit(), allocated, old, length * stride)
+            self.copy_bytes(allocated, old, length * stride)
             self.heap_free(old)
         }
         self.put_pointer(header, allocated)
@@ -108,7 +108,7 @@ impl Machine {
         if op == VecLen || op == VecCap {
             pos := header + 8usize
             if op == VecCap { pos = pos + 8usize }
-            vm_copy(self.memory.as_edit(), dst, pos, 8usize)
+            self.copy_bytes(dst, pos, 8usize)
         } else if op == VecView { vm_slice(self.memory.as_edit(), dst, data, count) } else if op == VecClear || op == VecRemovePrefix {
             n := count
             if op == VecRemovePrefix { n = self.word(f, s.y) }
@@ -120,7 +120,7 @@ impl Machine {
             if count == 0usize { vm_write(self.memory.as_edit(), dst, 1usize, 1u64) } else {
                 vm_write(self.memory.as_edit(), dst, 1usize, 0u64)
                 target := dst + self.offset(layouts, s.ty, 0usize)
-                vm_copy(self.memory.as_edit(), target, data + (count - 1usize) * stride, stride)
+                self.copy_bytes(target, data + (count - 1usize) * stride, stride)
                 self.put_pointer(header + 8usize, count - 1usize)
             }
         } else {
@@ -138,12 +138,12 @@ impl Machine {
             if op == VecResize {
                 if stride != 0usize && next > count {
                     src := self.operand(f, s.z)
-                    for j in count..next { vm_copy(self.memory.as_edit(), data + j * stride, src, stride) }
+                    for j in count..next { self.copy_bytes(data + j * stride, src, stride) }
                 }
             } else {
                 src := self.operand(f, s.y)
                 if op == VecExtend { src = self.pointer(src) }
-                vm_copy(self.memory.as_edit(), data + count * stride, src, (next - count) * stride)
+                self.copy_bytes(data + count * stride, src, (next - count) * stride)
             }
             self.put_pointer(header + 8usize, next)
         }

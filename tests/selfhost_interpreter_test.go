@@ -114,28 +114,28 @@ func TestSelfhostInterpreter(t *testing.T) {
         io_pipe_streams io_tree json_float large_aggregates load_order map_in map_in_diff
         map_order_kept map_rebuild_small map_reserve map_try map_try_oom
         match_accessor_field match_binding_edit match_binding_free match_owned_payload
-        match_replace_owned match_try_owned match_try_variable net_addrs net_descriptors
-        net_options net_poller net_poller_many net_scopes net_timeouts net_udp
-        out_destructor out_paths out_result out_scalar out_struct out_whole_then_err
-        packed pool_alloc_with pool_alloc_with_ctx pool_alloc_with_ctx_oom
-        pool_alloc_with_oom pool_handles pool_slots poolin_get2 process_child_id
-        projection_targets prove_forms prove_forms_not rand_os rand_os_fails rand_rng
-        raw_ptr raw_take regex_cost regex_groups regex_match regex_noalloc regex_syntax
-        release_accessor runtime_try_new runtime_try_new_oom scope_exits
-        scope_spawn_alloc_fails scoped_edit scoped_nested scoped_sum short_circuit
-        simd_add simd_and simd_mul simd_or simd_reduce_add simd_shuffle simd_sub simd_xor
-        spawn_alloc_fails spawn_fail_drop sqrt static_func_value std_dirs std_io
-        std_io_streams std_json std_map std_map_borrow std_map_remove_borrow
-        std_process_env std_process_first_err std_process_output
-        std_process_output_faults std_process_pipes std_process_raw std_process_run
-        std_process_threads std_str std_str_format std_time std_timeouts_output
-        std_timeouts_pipe std_timeouts_wait std_utf8 store_order str_edges str_word_scan
-        string_escapes string_sso string_try string_try_oom swap_at sync_basics
-        sync_bounds_ok temp_member_drop temp_receiver_drop thread_queries tls
-        try_in_arguments two_phase_edit variant_by_expected_type vec_extend
-        vec_remove_prefix vec_reserved_append vec_resize vec_try vec_try_oom vec_try_size
-        vecin_budget vecin_edges vecin_exhaust vecin_guard vecin_system where_method
-        word_sum wrapping `,
+        match_replace_owned match_try_owned match_try_variable mem_map_file
+        mem_map_shared mem_pages net_addrs net_descriptors net_options net_poller
+        net_poller_many net_scopes net_timeouts net_udp out_destructor out_paths
+        out_result out_scalar out_struct out_whole_then_err packed pool_alloc_with
+        pool_alloc_with_ctx pool_alloc_with_ctx_oom pool_alloc_with_oom pool_handles
+        pool_slots poolin_get2 process_child_id projection_targets prove_forms
+        prove_forms_not rand_os rand_os_fails rand_rng raw_ptr raw_take regex_cost
+        regex_groups regex_match regex_noalloc regex_syntax release_accessor
+        runtime_try_new runtime_try_new_oom scope_exits scope_spawn_alloc_fails
+        scoped_edit scoped_nested scoped_sum short_circuit simd_add simd_and simd_mul
+        simd_or simd_reduce_add simd_shuffle simd_sub simd_xor spawn_alloc_fails
+        spawn_fail_drop sqrt static_func_value std_dirs std_io std_io_streams std_json
+        std_map std_map_borrow std_map_remove_borrow std_process_env
+        std_process_first_err std_process_output std_process_output_faults
+        std_process_pipes std_process_raw std_process_run std_process_threads std_str
+        std_str_format std_time std_timeouts_output std_timeouts_pipe std_timeouts_wait
+        std_utf8 store_order str_edges str_word_scan string_escapes string_sso string_try
+        string_try_oom swap_at sync_basics sync_bounds_ok temp_member_drop
+        temp_receiver_drop thread_queries tls try_in_arguments two_phase_edit
+        variant_by_expected_type vec_extend vec_remove_prefix vec_reserved_append
+        vec_resize vec_try vec_try_oom vec_try_size vecin_budget vecin_edges
+        vecin_exhaust vecin_guard vecin_system where_method word_sum wrapping `,
 		"trap": `
         arena_foreign_bounds bounds bounds_const_guard bounds_const_guard_ok bounds_guard
         bounds_guard_ok bounds_ok box_new_with_trap boxin_released boxin_released_ok
@@ -144,14 +144,15 @@ func TestSelfhostInterpreter(t *testing.T) {
         disjoint_ok div_zero div_zero_ok div_zero_rem div_zero_signed expect_false
         explicit explicit_ok generation generation_ok identity identity_ok inlined_bounds
         inlined_bounds_ok load_order_bounds load_order_bounds_ok map_value_at_past
-        map_value_at_vacant map_with_bits_over map_with_bits_zero mutex_recursive
-        mutex_recursive_ok oom oom_condvar_new oom_mutex_new oom_ok oom_scope
-        oom_shared_new oom_vec_grow overflow overflow_add_signed overflow_min_div
-        overflow_min_rem overflow_mul overflow_neg overflow_ok overflow_sub
-        pool_alloc_with_stale pool_foreign_bounds pool_free_reused pool_get2_first_vacant
-        pool_get2_same_vacant pool_get2_second_stale pool_get_freed pool_slot_retired
-        poolin_get2_same poolin_get2_stale poolin_stale rand_below_zero
-        rand_below_zero_ok rand_from_state_zero rand_u64_source_fails rand_u64_source_ok
+        map_value_at_vacant map_with_bits_over map_with_bits_zero mem_map_readonly_mut
+        mem_map_readonly_ok mutex_recursive mutex_recursive_ok oom oom_condvar_new
+        oom_mutex_new oom_ok oom_scope oom_shared_new oom_vec_grow overflow
+        overflow_add_signed overflow_min_div overflow_min_rem overflow_mul overflow_neg
+        overflow_ok overflow_sub pool_alloc_with_stale pool_foreign_bounds
+        pool_free_reused pool_get2_first_vacant pool_get2_same_vacant
+        pool_get2_second_stale pool_get_freed pool_slot_retired poolin_get2_same
+        poolin_get2_stale poolin_stale rand_below_zero rand_below_zero_ok
+        rand_from_state_zero rand_u64_source_fails rand_u64_source_ok
         regex_noalloc_control release_not_on_trap shared_overflow shift shift_ok
         shift_signed_out shift_signed_out_ok simd_shuffle_bounds stack stack_big_frame
         stack_big_frame_ok stack_ok store_order_bounds store_order_bounds_ok
@@ -678,6 +679,73 @@ func main() {
 		out, errs := interpretSource(t, bin, dir, 0, "--opt="+level)
 		if string(out) != "ok" || len(errs) != 0 {
 			t.Fatalf("%s nested copy: %q %q", level, out, errs)
+		}
+	}
+}
+
+func TestSelfhostInterpreterMappings(t *testing.T) {
+	bin := frontBinary(t)
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	// The peer writes to the last byte while the first mapping is the
+	// destination of a short socket read. The kernel should see both.
+	write("app.kern", `module app
+import "std/io"
+import "std/mem"
+import "std/net"
+import "std/str"
+func peer(sock: own net.UnixStream) -> Result[(), io.IoErr] {
+    o := io.options()
+    o.read = true
+    o.write = true
+    f := io.open("data", o)?
+    other := mem.map_file(f, true)?
+    with b := other.bytes_mut() { b[7usize] = 90u8 }
+    sock.write_all("Q")?
+    return Ok(())
+}
+func run() -> Result[(), io.IoErr] {
+    o := io.options()
+    o.read = true
+    o.write = true
+    f := io.open("data", o)?
+    m := mem.map_file(f, true)?
+    read_only := mem.map_file(f, false)?
+    f.close()?
+    with b := m.bytes_mut() { expect(str.str_f64_digits(1.0f64, b) == 5usize) }
+    with b := read_only.bytes() { expect(str.equal(b[:5usize], "1e+00")) }
+    with b := m.bytes_mut() {
+        expect(io.io_arg(1usize, b[6usize:]) == 1usize)
+        store_be(b, 2usize, 16909060u32)
+    }
+    with b := read_only.bytes() { expect(load_le[u32](b, 2usize) == 67305985u32) }
+    src := io.open_read("input")?
+    with b := m.bytes_mut() { expect(src.read(b[1usize:])? == 1usize) }
+    match net.UnixStream.pair()? {
+        Ends(rx, tx) => {
+            match thread.spawn(peer, tx) {
+                Ok(w) => {
+                    with b := m.bytes_mut() { expect(rx.read(b)? == 1usize) }
+                    w.join()?
+                }
+                Err(e) => trap()
+            }
+        }
+    }
+    with b := read_only.bytes() { io.write_stdout(b)? }
+    m.sync()?
+    return Ok(())
+}
+func main() { match run() { Ok(u) => {}; Err(e) => trap() } }
+`)
+	const want = "QX\x01\x02\x03\x04YZ"
+	for _, level := range []string{"debug", "release"} {
+		write("data", "abcdefgh")
+		write("input", "X")
+		out, errs := interpretSource(t, bin, dir, 0, "--opt="+level, "--", "Y")
+		got, err := os.ReadFile(filepath.Join(dir, "data"))
+		if err != nil || string(out) != want || string(got) != want || len(errs) != 0 {
+			t.Fatalf("%s shared memory: stdout %q, file %q (%v), stderr %q", level, out, got, err, errs)
 		}
 	}
 }

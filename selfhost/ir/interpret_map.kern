@@ -1,0 +1,126 @@
+// A guest address is always an offset. File bytes live in a shared OS
+// mapping, even after the guest closes its descriptor. The byte arena
+// stages just the range touched by an instruction or host call.
+module ir
+import "std/io"
+import "std/mem"
+import "std/process"
+
+struct VmMapping nocopy {
+    start: usize; size: usize; writable: bool; base: RawPtr[u8]
+}
+
+impl VmMapping {
+    contract { requires "base owns size bytes returned by mem_map_file" }
+    func release(edit self) {
+        unsafe { mem.mem_unmap(self.base, self.size) }
+    }
+
+    destructor(edit self) { self.release() }
+
+    contract { requires "base is a live file mapping of size bytes" }
+    func sync(view self) -> i32 {
+        unsafe { return mem.mem_sync(self.base, self.size) }
+    }
+
+    contract { requires "base is live and the range fits both the mapping and guest arena" }
+    func transfer(view self, arena: edit[Vec[u8]], at: usize, n: usize, write: bool) {
+        first := arena.ptr_at(at)
+        unsafe {
+            p := ptr_offset(self.base, isize(at - self.start))
+            if write { ptr_copy(p, first, n) } else { ptr_copy(first, p, n) }
+        }
+    }
+}
+
+impl Machine {
+    // Anonymous pages use the ordinary zeroed guest arena. They are
+    // distinct from allocator blocks even if size and alignment match.
+    func pages(edit self, n: usize) -> usize {
+        page := mem.page_size()
+        if n == 0usize || n > MaxVmData || n % page != 0usize { return 0usize }
+        addr := self.allocate(n, page)
+        return self.track_block(addr, n, page, true)
+    }
+
+    contract { ensures "only a successful host mapping enters the owning table and no host address reaches guest code" }
+    func map_file(edit self, key: i32, n: usize, writable: bool) -> u64 {
+        fd := self.host.file(key)
+        if fd < 0i32 { return vm_status(0i32 - process.proc_errno(2u8)) }
+        if n == 0usize || n > 9223372036854775807usize { return vm_status(0i32 - process.proc_errno(0u8)) }
+        if n > MaxVmData { return vm_status(0i32 - io.io_err_code(17i32)) }
+        unsafe {
+            result := mem.mem_map_file(fd, n, writable)
+            if result < 0i64 { return truncate[u64](result) }
+            page := mem.page_size()
+            start := self.allocate(n, page)
+            mapping := VmMapping { start: start, size: n, writable: writable, base: ptr_from_addr[u8](usize(result)) }
+            if start == 0usize { return vm_status(0i32 - io.io_err_code(17i32)) }
+            self.mappings.push(mapping)
+            return u64(self.track_block(start, n, page, true))
+        }
+    }
+
+    func unmap(edit self, addr: usize, size: usize) -> bool {
+        end := self.block_end(addr)
+        if end == 0usize { return false }
+        b := self.blocks.as_view()[end - 1usize]
+        if !b.pages || b.start != addr || b.size != size { return false }
+        for i in 0usize..self.mappings.len() {
+            if self.mappings.get(i).start != addr { continue }
+            last := self.mappings.len() - 1usize
+            swap_at(self.mappings.as_edit(), i, last)
+            self.mappings.pop()
+            break
+        }
+        self.heap_free(addr)
+        return true
+    }
+
+    func map_call(edit self, id: usize, args: view[]VmArg) -> VmNumber {
+        if id == MemPageSize { return vm_ok(u64(mem.page_size())) }
+        addr := usize(args[0usize].bits)
+        n := usize(args[1usize].bits)
+        if id == MemMap { return vm_ok(u64(self.pages(addr))) }
+        if id == MemMapFile { return vm_ok(self.map_file(args[0usize].signed(), n, args[2usize].bits != 0u64)) }
+        if id == MemUnmap {
+            if !self.unmap(addr, n) { return VmNumber { bits: 0u64, trap: 11usize } }
+        } else {
+            for m in self.mappings.as_view() {
+                if m.start == addr { return vm_ok(vm_status(m.sync())) }
+            }
+        }
+        return vm_ok(0u64)
+    }
+
+    func mapped_bytes(edit self, at: usize, n: usize, write: bool) -> bool {
+        if n == 0usize || self.mappings.len() == 0usize { return false }
+        for m in self.mappings.as_view() {
+            if at < m.start || at - m.start >= m.size { continue }
+            if n > m.size - (at - m.start) || at >= self.memory.len() || n > self.memory.len() - at {
+                self.map_fault = 11usize
+                return false
+            }
+            if write && !m.writable { self.map_fault = 12usize; return false }
+            m.transfer(self.memory, at, n, write)
+            return true
+        }
+        return false
+    }
+
+    func publish_changes(edit self, start: usize, before: view[]u8) {
+        i := 0usize
+        while i < len(before) {
+            if before[i] == self.memory.as_view()[start + i] { i = i + 1usize; continue }
+            first := i
+            while i < len(before) && before[i] != self.memory.as_view()[start + i] { i = i + 1usize }
+            self.mapped_bytes(start + first, i - first, true)
+        }
+    }
+
+    func copy_bytes(edit self, dst: usize, src: usize, size: usize) {
+        if self.mappings.len() != 0usize { self.mapped_bytes(src, size, false) }
+        vm_copy(self.memory.as_edit(), dst, src, size)
+        if self.mappings.len() != 0usize { self.mapped_bytes(dst, size, true) }
+    }
+}

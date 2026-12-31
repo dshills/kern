@@ -129,7 +129,7 @@ impl Machine {
             param := p.Funcs.get(id).Slots.as_view()[j]
             if param.Borrowed { self.point(base + j, src) } else {
                 dst := self.active.locations.as_view()[base + j]
-                vm_copy(self.memory.as_edit(), dst, src, representation(p.Layouts, param.ty).Size)
+                self.copy_bytes(dst, src, representation(p.Layouts, param.ty).Size)
             }
         }
         return true
@@ -184,7 +184,7 @@ impl Machine {
         }
         cause := layouts.get(result - Aggregate).Fields.as_view()[1usize]
         from := src + self.offset(layouts, result, 1usize)
-        vm_copy(self.memory.as_edit(), target, from, representation(layouts, cause).Size)
+        self.copy_bytes(target, from, representation(layouts, cause).Size)
     }
 
     func resume(edit self, p: view[Program], f: VmFrame, s: Step) {
@@ -207,7 +207,7 @@ impl Machine {
                             if caller.clone_index < count { caller.pc = parent.pc - 1usize } else { caller.clone_index = 0usize }
                         }
                     }
-                    vm_copy(self.memory.as_edit(), dst, src, size)
+                    self.copy_bytes(dst, src, size)
                 }
             }
         }
@@ -230,6 +230,7 @@ impl Machine {
                         with b := self.memory.at(addr + j) { b = arg[j] }
                     }
                 }
+                self.mapped_bytes(addr, size, true)
             }
         }
         dst := self.operand(f, f.pc)
@@ -249,6 +250,9 @@ impl Machine {
                 if task.depth == self.active.frames.len() {
                     if !self.cleanup_step(p, f, task) {
                         return p.vm_trap(self.active.frames.as_view(), p.Funcs.get(f.id).code.as_view()[f.pc - 1usize], 10usize)
+                    }
+                    if self.map_fault != NormalReturn {
+                        return p.vm_trap(self.active.frames.as_view(), p.Funcs.get(f.id).code.as_view()[f.pc - 1usize], self.map_fault)
                     }
                     continue
                 }
@@ -336,6 +340,7 @@ impl Machine {
                 kind := self.step(p.Funcs.get(f.id), p.Layouts, f, s)
                 if kind != NormalReturn { return p.vm_trap(self.active.frames.as_view(), s, kind) }
             }
+            if self.map_fault != NormalReturn { return p.vm_trap(self.active.frames.as_view(), s, self.map_fault) }
         }
     }
 }
@@ -350,6 +355,7 @@ func new_machine(limit: usize, hooks: bool) -> Machine {
     return Machine { scratch: scratch, memory: Vec[u8].new(), fields: Vec[Vec[FieldLocation]].new(), strings: Vec[Vec[usize]].new(),
         initial: Vec[usize].new(), active: vm_stack(limit), suspended: suspended, workers: workers, vacant: Vec[usize].new(),
         requests: Vec[VmRequest].new(), running: 1usize, current: 0usize, next_thread: 1usize, quantum: VmQuantum, fail_spawn: false, free: Vec[VmRange].new(),
+        mappings: Vec[VmMapping].new(), map_fault: NormalReturn,
         blocks: Vec[VmBlock].new(), host: new_host(), identity: 1u32, next_mutex: 1usize, hooks: hooks, fail_next: false }
 }
 
